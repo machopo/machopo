@@ -12,6 +12,8 @@
 | `CompositorMsg` | Browser/Viz -> Compositor | 4 | 1 | 1 |
 | `RendererHostMsg` | Renderer -> Browser | 101 | 65 | 18 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 0 |
+| `VizHostMsg` | Viz -> Browser | 7 | 4 | 0 |
+| `ToGpu` | Browser -> GPU process | 7 | 2 | 0 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 11 | 8 | 0 |
 | `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 11 | 0 |
 | `BlobHostRequest` | Renderer -> Browser (Blob) | 4 | 3 | 2 |
@@ -244,6 +246,34 @@
 | `DidNotProduceFrame` | `fixed` | — | — | — |
 | `CreateSharedImage` | `region(256KiB)` | — | viz-surface | view-sinks |
 | `DestroySharedImage` | `fixed` | — | — | — |
+
+## `VizHostMsg`（Viz -> Browser）
+
+定義於 `crates/protocol/src/viz.rs`。
+
+| 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
+| --- | --- | --- | --- | --- |
+| `FirstSurfaceActivation` | `fixed` | — | — | — |
+| `FrameTokenChanged` | `fixed` | — | — | — |
+| `AggregatedHitTestRegionListUpdated` | `bounded(676KiB)` | — | none | gpu-process |
+| `BadMessage` | `fixed` | — | — | — |
+| `CopyOutputResult` | `bounded(128MiB)` | — | none | gpu-process |
+| `GpuFailed` | `bounded(1KiB)` | — | none | gpu-process |
+| `GpuInfo` | `bounded(5KiB)` | — | none | gpu-process |
+
+## `ToGpu`（Browser -> GPU process）
+
+定義於 `crates/protocol/src/gpu_channel.rs`。
+
+| 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
+| --- | --- | --- | --- | --- |
+| `FrameSink` | `bounded(89MiB)` | — | viz-surface | browser |
+| `CreateSharedImage` | `bounded(256KiB)` | — | viz-surface | browser |
+| `Display` | `fixed` | — | — | — |
+| `RegisterFrameSinkId` | `fixed` | — | — | — |
+| `InvalidateFrameSinkId` | `fixed` | — | — | — |
+| `RegisterFrameSinkHierarchy` | `fixed` | — | — | — |
+| `UnregisterFrameSinkHierarchy` | `fixed` | — | — | — |
 
 ## `IdbHostRequest`（Renderer -> Browser (IndexedDB)）
 

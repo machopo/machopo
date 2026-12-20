@@ -11,11 +11,10 @@ use browser::{
     ContentsEvent, ContentsEventCallback, GpuHost, GpuLauncher, NetworkContextParams,
     RenderProcessHosts, RendererFlags, StoragePartition, WebContents,
 };
-use crossbeam_channel::Sender;
 use gfx::{Color, Size};
 use protocol::TabId;
 use protocol::renderer::RendererHostMsg;
-use protocol::viz::{CopyOutputResult, DisplayMsg, GpuInfo, VizInit, VizMsg};
+use protocol::viz::{CopyOutputResult, DisplayMsg, GpuInfo, VizInit, VizMsg, VizSender};
 
 use crate::browser_view::{BROWSER_FRAME_SINK, BrowserView, TabFactory, UiFrameSinkEvent};
 use crate::omnibox::Clipboard;
@@ -81,7 +80,6 @@ impl BrowserWindow {
         on_message: ContentsEventCallback,
         on_ui_frame_sink: Box<dyn Fn(UiFrameSinkEvent) + Send + Sync>,
     ) -> Result<Self, String> {
-        let (viz_tx, viz_rx) = crossbeam_channel::unbounded();
         // The one user agent: requests send it, and pages read it.
         let user_agent = browser::user_agent();
         let network = NetworkContextParams {
@@ -98,6 +96,31 @@ impl BrowserWindow {
         let tile_memory_limit = browser::tile_memory_limit(options.screen.unwrap_or(size), memory);
         let shared_image_limits = browser::shared_image_limits(tile_memory_limit, memory);
         tracing::debug!(tile_memory_limit, ?shared_image_limits, "the GPU's memory");
+        let on_message = Arc::new(Mutex::new(on_message));
+
+        // The browser's own frame is the root; it embeds the active tab's.
+        // Each tab's renderer asks Viz for `BeginFrame`s; the browser's UI
+        // subscribes to `BeginFrame`s while coalescing interactive resizes and
+        // submits immediately for other UI updates. What Viz tells the
+        // browser goes to the UI thread, to the tab whose sink it names
+        // (`HostFrameSinkManager`, on Chromium's UI thread too). Started
+        // first, so its process starts as the first tab's renderer does.
+        let viz_host = Arc::clone(&on_message);
+        let gpu_host = GpuHost::launch(
+            gpu,
+            VizInit {
+                root_frame_sink: BROWSER_FRAME_SINK,
+                shared_image_limits,
+            },
+            Arc::new(move |msg| {
+                if let Some((tab, event)) = browser::viz_host_event(msg) {
+                    let on_message = viz_host.lock().unwrap_or_else(|e| e.into_inner());
+                    on_message(tab, event);
+                }
+            }),
+        )
+        .map_err(|e| format!("start Viz: {e}"))?;
+
         let mut tabs = WindowTabs {
             launcher: crate::renderer_launcher(options.process_per_tab, options.test_fonts),
             flags: RendererFlags {
@@ -119,42 +142,17 @@ impl BrowserWindow {
                 parser_budget: Default::default(),
                 new_content_rendering_delay: browser::NEW_CONTENT_RENDERING_DELAY,
             },
-            viz: viz_tx.clone(),
+            viz: gpu_host.viz().clone(),
             partition: partition.clone(),
-            on_message: Arc::new(Mutex::new(on_message)),
+            on_message,
         };
         let mut hosts = RenderProcessHosts::new();
-        // Registered with Viz before it starts: the message waits for it.
         let web_contents = tabs.create(&mut hosts, TabId(0))?;
-
-        // The browser's own frame is the root; it embeds the active tab's.
-        // Each tab's renderer asks Viz for `BeginFrame`s; the browser's UI
-        // subscribes to `BeginFrame`s while coalescing interactive resizes and
-        // submits immediately for other UI updates. What Viz tells the
-        // browser goes to the UI thread, to the tab whose sink it names
-        // (`HostFrameSinkManager`, on Chromium's UI thread too).
-        let viz_host = Arc::clone(&tabs.on_message);
-        let gpu_host = GpuHost::launch(
-            gpu,
-            viz_tx.clone(),
-            viz_rx,
-            VizInit {
-                root_frame_sink: BROWSER_FRAME_SINK,
-                shared_image_limits,
-            },
-            Arc::new(move |msg| {
-                if let Some((tab, event)) = browser::viz_host_event(msg) {
-                    let on_message = viz_host.lock().unwrap_or_else(|e| e.into_inner());
-                    on_message(tab, event);
-                }
-            }),
-        )
-        .map_err(|e| format!("start Viz: {e}"))?;
 
         let mut view = BrowserView::new_with_ui_frame_sink(
             web_contents,
             hosts,
-            viz_tx.clone(),
+            gpu_host.viz().clone(),
             options.test_fonts,
             clipboard,
             on_ui_frame_sink,
@@ -177,7 +175,7 @@ impl BrowserWindow {
     }
 
     /// Viz's end, for what the window asks of the display.
-    pub fn viz(&self) -> &Sender<VizMsg> {
+    pub fn viz(&self) -> &VizSender {
         self.gpu_host.viz()
     }
 
@@ -210,6 +208,11 @@ impl BrowserWindow {
     /// The GPU Viz draws with, as it last said.
     pub fn gpu_info(&self) -> Option<&GpuInfo> {
         self.gpu_host.gpu_info()
+    }
+
+    /// The GPU process's id, while Viz runs in one.
+    pub fn gpu_process_id(&self) -> Option<u32> {
+        self.gpu_host.gpu_process_id()
     }
 
     /// The output is now `size` physical px, at `scale` (immediate path:
@@ -418,7 +421,7 @@ impl FullscreenLatch {
 struct WindowTabs {
     launcher: browser::RendererLauncher,
     flags: RendererFlags,
-    viz: Sender<VizMsg>,
+    viz: VizSender,
     /// The window's profile's storage, which holds the profile (its
     /// folder the window's while it is up).
     partition: StoragePartition,
@@ -528,7 +531,7 @@ mod tests {
                 parser_budget: Default::default(),
                 new_content_rendering_delay: browser::NEW_CONTENT_RENDERING_DELAY,
             },
-            viz,
+            viz: viz.into(),
             partition: StoragePartition::new(
                 &browser::Profile::in_memory(),
                 NetworkContextParams {

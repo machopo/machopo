@@ -8,7 +8,7 @@
 //! drawing without waiting for the main thread. So time is real, and checks
 //! wait for what they expect.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use base::numerics::clamp_round;
 use browser::{ContentsEvent, ContentsEventCallback};
@@ -35,15 +35,19 @@ pub struct Options {
     pub width: f32,
     pub height: f32,
     pub scale: f32,
+    /// Viz is a GPU process of its own, this executable (machopo's)
+    /// started as one; `None`: threads of this process.
+    pub gpu_process: Option<PathBuf>,
 }
 
 impl Default for Options {
-    /// 800×600 at 1x, as WPT's window.
+    /// 800×600 at 1x, as WPT's window, Viz in this process.
     fn default() -> Self {
         Self {
             width: 800.0,
             height: 600.0,
             scale: 1.0,
+            gpu_process: None,
         }
     }
 }
@@ -76,27 +80,37 @@ pub fn run_file(
 
 /// A browser window without the platform's window, `size` physical px:
 /// Viz draws into a texture of its own, which frames are read back from,
-/// on the process's GPU device, and the tiles go straight onto it as in the
-/// window (Chromium's shared images). What Viz tells the browser's own
-/// compositor comes by the receiver, for [`drive`].
+/// on its process's GPU device, and the tiles go straight onto it as in
+/// the window (Chromium's shared images). Viz is a GPU process of its own,
+/// `gpu_process` started as one, or threads of this process. What Viz
+/// tells the browser's own compositor comes by the receiver, for
+/// [`drive`].
 pub fn start(
     options: browser_window::Options,
     size: Size,
     scale: f32,
+    gpu_process: Option<PathBuf>,
     clipboard: Box<dyn Clipboard>,
     on_message: ContentsEventCallback,
 ) -> Result<(BrowserWindow, Receiver<UiFrameSinkEvent>), String> {
     let (ui_tx, ui_rx) = unbounded();
-    let browser = BrowserWindow::start(
-        options,
-        size,
-        scale,
-        browser::GpuLauncher::InProcess {
+    let gpu = match gpu_process {
+        Some(executable) => crate::gpu_process_launcher(
+            executable,
+            protocol::gpu_channel::GpuOutput::Offscreen(size),
+        ),
+        None => browser::GpuLauncher::InProcess {
             make_renderer: Box::new(move || {
                 viz::WgpuRenderer::offscreen(size, viz::GpuSharedImages::new())
             }),
             vsync: Box::new(viz::SoftwareVSyncSource::default_60hz()),
         },
+    };
+    let browser = BrowserWindow::start(
+        options,
+        size,
+        scale,
+        gpu,
         clipboard,
         on_message,
         Box::new(move |event| {
@@ -133,6 +147,7 @@ pub fn run(scenario: &Scenario, context: &Context, options: &Options) -> Result<
         width: window.size.map_or(options.width, |(width, _)| width),
         height: window.size.map_or(options.height, |(_, height)| height),
         scale: window.scale.unwrap_or(options.scale),
+        gpu_process: options.gpu_process.clone(),
     };
     let size = physical(options.width, options.height, options.scale);
     let (host_tx, host_rx) = unbounded();
@@ -140,6 +155,7 @@ pub fn run(scenario: &Scenario, context: &Context, options: &Options) -> Result<
         browser_options(&window),
         size,
         options.scale,
+        options.gpu_process,
         Box::new(MemoryClipboard::default()),
         Box::new(move |tab, msg| {
             let _ = host_tx.send((tab, msg));

@@ -4,7 +4,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base::{AtomicSequenceNumber, SequenceNumber};
-use crossbeam_channel::Sender;
 use gfx::{PointF, RectF, Size, SizeF};
 use ipc::TimeTicks;
 use protocol::content_security_policy::WireCspViolation;
@@ -25,6 +24,7 @@ use protocol::request::{RequestFailure, RequestOwner, RequestRoute, Responder};
 use protocol::viz::{
     AggregatedHitTestRegion, ChildProcessId, DisplayMsg, EmbedToken, FrameSinkClient, FrameSinkId,
     LocalSurfaceId, ParentLocalSurfaceIdAllocator, SurfaceId, SurfaceRange, VizHostMsg, VizMsg,
+    VizSender,
 };
 use protocol::{
     DevToolsFrameToken, FrameToken, LocalFrameToken, PageToken, RemoteFrameToken, TabId,
@@ -328,7 +328,7 @@ pub fn viz_host_event(msg: VizHostMsg) -> Option<(Option<TabId>, ContentsEvent)>
             ContentsEvent::FrameTokenChanged(sink, token, local_surface_id),
         )),
         VizHostMsg::AggregatedHitTestRegionListUpdated(regions) => {
-            Some((None, ContentsEvent::HitTestRegions(regions)))
+            Some((None, ContentsEvent::HitTestRegions(regions.into_regions())))
         }
         VizHostMsg::BadMessage(sink) => Some((
             Some(tab_of_frame_sink(sink)?),
@@ -338,9 +338,10 @@ pub fn viz_host_event(msg: VizHostMsg) -> Option<(Option<TabId>, ContentsEvent)>
             None,
             ContentsEvent::Gpu(GpuHostEvent::CopyOutputResult(request, copy)),
         )),
-        VizHostMsg::GpuFailed(error) => {
-            Some((None, ContentsEvent::Gpu(GpuHostEvent::GpuFailed(error))))
-        }
+        VizHostMsg::GpuFailed(error) => Some((
+            None,
+            ContentsEvent::Gpu(GpuHostEvent::GpuFailed(error.into_inner())),
+        )),
         VizHostMsg::GpuInfo(info) => Some((None, ContentsEvent::Gpu(GpuHostEvent::GpuInfo(info)))),
     }
 }
@@ -448,7 +449,7 @@ pub struct WebContents {
     /// The profile's storage: its network context and its `localStorage`.
     partition: StoragePartition,
     /// For the debug URLs that act on Viz.
-    viz: Sender<VizMsg>,
+    viz: VizSender,
     local_surface_id_allocator: ParentLocalSurfaceIdAllocator,
     visual_properties: VisualProperties,
     /// Latest interactive `(viewport_size, device_scale_factor)` deferred while
@@ -1046,7 +1047,7 @@ struct Launch {
 impl Launch {
     fn process(
         &self,
-        viz: &Sender<VizMsg>,
+        viz: &VizSender,
         partition: &StoragePartition,
     ) -> std::io::Result<RenderProcessHost> {
         let on_event = self.on_event.clone();
@@ -1605,7 +1606,7 @@ impl WebContents {
         hosts: &mut RenderProcessHosts,
         flags: RendererFlags,
         launcher: RendererLauncher,
-        viz: Sender<VizMsg>,
+        viz: impl Into<VizSender>,
         partition: StoragePartition,
         on_event: ContentsEventCallback,
     ) -> std::io::Result<Self> {
@@ -1634,10 +1635,11 @@ impl WebContents {
         browsing_instance: BrowsingInstanceId,
         flags: RendererFlags,
         launcher: RendererLauncher,
-        viz: Sender<VizMsg>,
+        viz: impl Into<VizSender>,
         partition: StoragePartition,
         on_event: ContentsEventCallback,
     ) -> std::io::Result<Self> {
+        let viz = viz.into();
         // One frame sink per renderer instance (client 0 is the browser's own).
         let client_id = frame_sink_client_id(tab);
         let mut sink_ids = SequenceNumber::starting_at(1);
@@ -1783,12 +1785,13 @@ impl WebContents {
         params: &NewWindowParams,
         flags: RendererFlags,
         launcher: RendererLauncher,
-        viz: Sender<VizMsg>,
+        viz: impl Into<VizSender>,
         on_event: ContentsEventCallback,
     ) -> Option<(Self, u64)> {
         if params.noopener {
             return None;
         }
+        let viz = viz.into();
         #[expect(
             clippy::arithmetic_side_effects,
             reason = "tab ids count the tabs opened: far fewer than u32::MAX"
@@ -17892,7 +17895,9 @@ mod tests {
         ));
         let regions: Arc<[AggregatedHitTestRegion]> = Arc::from([]);
         assert!(matches!(
-            viz_host_event(VizHostMsg::AggregatedHitTestRegionListUpdated(regions)),
+            viz_host_event(VizHostMsg::AggregatedHitTestRegionListUpdated(
+                protocol::viz::AggregatedHitTestRegions::new(regions).unwrap()
+            )),
             Some((None, ContentsEvent::HitTestRegions(_)))
         ));
         let request = protocol::viz::CopyOutputRequestId(4);
@@ -17901,7 +17906,7 @@ mod tests {
             Some((None, ContentsEvent::Gpu(GpuHostEvent::CopyOutputResult(r, None)))) if r == request
         ));
         assert!(matches!(
-            viz_host_event(VizHostMsg::GpuFailed("lost".into())),
+            viz_host_event(VizHostMsg::GpuFailed(protocol::viz::gpu_text("lost"))),
             Some((None, ContentsEvent::Gpu(GpuHostEvent::GpuFailed(e)))) if e == "lost"
         ));
         let info = protocol::viz::GpuInfo {

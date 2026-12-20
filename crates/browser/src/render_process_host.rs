@@ -6,7 +6,6 @@ use std::time::Instant;
 
 use base::AtomicSequenceNumber;
 use bytes::Bytes;
-use crossbeam_channel::Sender;
 use ipc::core::channel::Gone;
 use ipc::core::frame::BadMessage;
 use ipc::endpoint::{self, Handler, IoLoop, LoopHandle, Received};
@@ -28,7 +27,7 @@ use protocol::renderer::{
 use protocol::request::{RequestIds, RequestOwner, RequestRoute, Responder};
 use protocol::viz::{
     CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, CompositorFrameSinkSender, EmbedToken,
-    FrameSinkClient, FrameSinkId, InvalidFrameSinkMsg, ToSink, VizMsg,
+    FrameSinkClient, FrameSinkId, InvalidFrameSinkMsg, ToSink, VizMsg, VizSender,
 };
 use protocol::{
     DedicatedWorkerToken, DevToolsFrameToken, LocalFrameToken, PageToken, RemoteFrameToken,
@@ -354,11 +353,11 @@ fn check_frame_sink(
     }
 }
 
-/// The browser's IO thread for its renderer processes (`BrowserThread::IO`):
-/// one for the process, which waits on every renderer's channel, started
-/// with the first renderer process and never stopped. `None` when the
-/// system gives no way to wait, or no thread.
-fn io_thread() -> Option<&'static LoopHandle<Channel>> {
+/// The browser's IO thread for its child processes (`BrowserThread::IO`):
+/// one for the process, which waits on every renderer's channel and the
+/// GPU process's, started with the first child process and never stopped.
+/// `None` when the system gives no way to wait, or no thread.
+pub(crate) fn io_thread() -> Option<&'static LoopHandle<Channel>> {
     static IO: OnceLock<Option<LoopHandle<Channel>>> = OnceLock::new();
     IO.get_or_init(|| {
         let (io, handle) = IoLoop::new()?;
@@ -378,7 +377,7 @@ struct ChannelHost {
     /// None once the channel is over.
     host: Option<IoThreadHost>,
     view_sinks: ViewSinks,
-    viz: Sender<VizMsg>,
+    viz: VizSender,
 }
 
 impl Handler<Channel> for ChannelHost {
@@ -402,14 +401,7 @@ impl Handler<Channel> for ChannelHost {
                 // message, and Viz never has it. Embedded child surfaces must
                 // match an authorized `(child_sink, embed_token)` pair.
                 match check_frame_sink(&self.view_sinks, to_sink) {
-                    Ok(Some((frame_sink_id, msg))) => {
-                        // Viz gone: the browser is ending.
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "legacy unhandled send result"
-                        )]
-                        let _ = self.viz.send(VizMsg::FrameSink(frame_sink_id, msg));
-                    }
+                    Ok(Some((frame_sink_id, msg))) => relay_to_viz(&self.viz, frame_sink_id, msg),
                     Ok(None) => {
                         // In-flight frame for a retired local root sink: drop
                         // silently without forwarding to Viz.
@@ -451,6 +443,28 @@ impl Handler<Channel> for ChannelHost {
             }
             host.on_channel_closed();
         }
+    }
+}
+
+/// A renderer's message to its sink, checked, on to Viz from the browser's
+/// IO thread. With Viz in a GPU process this is, for now, the one way a
+/// renderer's frames get there, and costs a copy: a new tile's pixels are
+/// in a region of the renderer's channel, which the GPU process can't
+/// read, and are copied into one of the GPU process's channel (or into the
+/// message) as they are sent on. It goes, and the copy with it, once a
+/// renderer has a channel of its own to the GPU process; a frame a
+/// renderer sends the browser is then a bad message while Viz is a process
+/// of its own. With Viz threads of the browser's process, the message is
+/// moved, as it always will be.
+fn relay_to_viz(viz: &VizSender, frame_sink_id: FrameSinkId, msg: CompositorFrameSinkMsg) {
+    let _span = trace_event::trace_event!("RelayToViz");
+    // Viz gone: the browser is ending, and hears it from Viz's host.
+    if let Err(error) = viz.send(VizMsg::FrameSink(frame_sink_id, msg)) {
+        tracing::debug!(
+            ?error,
+            ?frame_sink_id,
+            "a renderer's message for Viz after it went"
+        );
     }
 }
 
@@ -2210,11 +2224,11 @@ impl RenderProcessHost {
     pub fn launch(
         flags: RendererFlags,
         launcher: &RendererLauncher,
-        viz: Sender<VizMsg>,
+        viz: impl Into<VizSender>,
         partition: StoragePartition,
         on_message: RendererMessageCallback,
     ) -> std::io::Result<Self> {
-        Self::launch_inner(flags, launcher, viz, partition, on_message, false)
+        Self::launch_inner(flags, launcher, viz.into(), partition, on_message, false)
     }
 
     /// Launches a worker-only renderer (no `LocalRoot`, no GPU shared memory;
@@ -2223,17 +2237,17 @@ impl RenderProcessHost {
     pub fn launch_worker_only(
         flags: RendererFlags,
         launcher: &RendererLauncher,
-        viz: Sender<VizMsg>,
+        viz: impl Into<VizSender>,
         partition: StoragePartition,
         on_message: RendererMessageCallback,
     ) -> std::io::Result<Self> {
-        Self::launch_inner(flags, launcher, viz, partition, on_message, true)
+        Self::launch_inner(flags, launcher, viz.into(), partition, on_message, true)
     }
 
     fn launch_inner(
         flags: RendererFlags,
         launcher: &RendererLauncher,
-        viz: Sender<VizMsg>,
+        viz: VizSender,
         partition: StoragePartition,
         on_message: RendererMessageCallback,
         worker_only: bool,

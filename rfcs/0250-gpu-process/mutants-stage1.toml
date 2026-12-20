@@ -1,0 +1,325 @@
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "gpu_process::"]
+timeout = 600
+
+# --- protocol: the browser's way to a GPU process ---
+
+[[mutant]]
+name = "a client isn't kept as its sink is registered"
+file = "crates/protocol/src/viz.rs"
+from = '''                    clients.insert(sink, client);'''
+to = '''                    drop((sink, client));'''
+
+[[mutant]]
+name = "an invalidated sink's client is kept"
+file = "crates/protocol/src/viz.rs"
+from = '''if let Some(sink) = invalidated.or(registered.filter(|_| sent.is_err())) {'''
+to = '''if let Some(sink) = registered.filter(|_| sent.is_err()) {'''
+
+[[mutant]]
+name = "a registration that didn't go keeps its client"
+file = "crates/protocol/src/viz.rs"
+from = '''if let Some(sink) = invalidated.or(registered.filter(|_| sent.is_err())) {'''
+to = '''if let Some(sink) = invalidated {'''
+
+[[mutant]]
+name = "a client isn't told what Viz tells it"
+file = "crates/protocol/src/viz.rs"
+from = '''        client.is_some_and(|client| {
+            client.send(msg);'''
+to = '''        client.is_some_and(|client| {
+            drop((client, msg));'''
+
+[[mutant]]
+name = "a hit-test list past the limit is made"
+file = "crates/protocol/src/viz.rs"
+from = '''(regions.len() <= MAX_AGGREGATED_HIT_TEST_REGIONS).then_some(Self(regions))'''
+to = '''Some(Self(regions))'''
+test = ["cargo", "test", "-q", "-p", "protocol", "--test", "it", "boundary::"]
+
+[[mutant]]
+name = "a hit-test list past the limit is read"
+file = "crates/protocol/src/viz.rs"
+from = '''            MAX_AGGREGATED_HIT_TEST_REGIONS,
+        >::deserialize(deserializer)?;'''
+to = '''            { MAX_AGGREGATED_HIT_TEST_REGIONS + 1 },
+        >::deserialize(deserializer)?;'''
+test = ["cargo", "test", "-q", "-p", "protocol", "--test", "it", "boundary::"]
+
+[[mutant]]
+name = "a hit-test list past the limit is read (from a GPU process)"
+file = "crates/protocol/src/viz.rs"
+from = '''            MAX_AGGREGATED_HIT_TEST_REGIONS,
+        >::deserialize(deserializer)?;'''
+to = '''            { MAX_AGGREGATED_HIT_TEST_REGIONS + 1 },
+        >::deserialize(deserializer)?;'''
+
+[[mutant]]
+name = "the GPU's text isn't cut, and is lost"
+file = "crates/protocol/src/viz.rs"
+from = '''        text,
+        MAX_GPU_TEXT_BYTES,
+    ))'''
+to = '''        text,
+        MAX_GPU_TEXT_BYTES + 1,
+    ))'''
+test = ["cargo", "test", "-q", "-p", "protocol", "--test", "it", "boundary::"]
+
+[[mutant]]
+name = "a shared buffer past its limit is made"
+file = "crates/protocol/src/bounded.rs"
+from = '''    pub fn try_new(buffer: impl Into<SharedBuffer>) -> Result<Self, TooLong> {
+        let buffer = buffer.into();
+        if buffer.len() > MAX_BYTES {'''
+to = '''    pub fn try_new(buffer: impl Into<SharedBuffer>) -> Result<Self, TooLong> {
+        let buffer = buffer.into();
+        if buffer.len() > MAX_BYTES + 1 {'''
+test = ["cargo", "test", "-q", "-p", "protocol"]
+
+[[mutant]]
+name = "a shared buffer past its limit is read"
+file = "crates/protocol/src/bounded.rs"
+from = '''        let buffer = SharedBuffer::deserialize(deserializer)?;
+        if buffer.len() > MAX_BYTES {'''
+to = '''        let buffer = SharedBuffer::deserialize(deserializer)?;
+        if buffer.len() > MAX_BYTES + 1 {'''
+test = ["cargo", "test", "-q", "-p", "protocol", "--lib", "bounded::"]
+
+[[mutant]]
+name = "a registration crosses without its sink's client kept"
+file = "crates/protocol/src/gpu_channel.rs"
+from = '''                Self::RegisterFrameSinkId(sink, process),
+                Some((sink, client)),'''
+to = '''                Self::RegisterFrameSinkId(sink, process),
+                { drop(client); None },'''
+
+# --- viz: the GPU process ---
+
+[[mutant]]
+name = "Viz tells a client by the browser's destination"
+file = "crates/viz/src/viz_main.rs"
+from = '''send_over(&link, to_browser::CLIENT, &ToClient { frame_sink_id, msg })'''
+to = '''send_over(&link, to_browser::HOST, &ToClient { frame_sink_id, msg })'''
+
+[[mutant]]
+name = "Viz tells the browser by a client's destination"
+file = "crates/viz/src/viz_main.rs"
+from = '''send_over(&host_link, to_browser::HOST, &msg)'''
+to = '''send_over(&host_link, to_browser::CLIENT, &msg)'''
+
+[[mutant]]
+name = "the channel over doesn't shut Viz down"
+file = "crates/viz/src/viz_main.rs"
+from = '''            && viz.send(VizMsg::Display(DisplayMsg::Shutdown)).is_err()'''
+to = '''            && { std::mem::forget(viz); false }'''
+
+[[mutant]]
+name = "a second first message is taken"
+file = "crates/viz/src/viz_main.rs"
+from = '''let init = self.init.take().ok_or(BadMessage::Rejected)?;'''
+to = '''let init = self.init.clone().ok_or(BadMessage::Rejected)?;'''
+
+[[mutant]]
+name = "a message for Viz isn't passed on"
+file = "crates/viz/src/viz_main.rs"
+from = '''                if let Some(viz) = &self.viz
+                    && viz.send(msg).is_err()'''
+to = '''                if let Some(viz) = &self.viz
+                    && { drop((viz, msg)); false }'''
+
+# --- browser: GpuHost ---
+
+[[mutant]]
+name = "shutdown doesn't close the channel"
+file = "crates/browser/src/gpu_host.rs"
+from = '''                link.close();
+                end_gpu_process(child, Some(crate::shutdown::LIMIT));'''
+to = '''                drop(link);
+                end_gpu_process(child, Some(crate::shutdown::LIMIT));'''
+
+[[mutant]]
+name = "shutdown kills the GPU process at once"
+file = "crates/browser/src/gpu_host.rs"
+from = '''end_gpu_process(child, Some(crate::shutdown::LIMIT));'''
+to = '''end_gpu_process(child, None);'''
+
+[[mutant]]
+name = "the GPU process isn't waited for"
+file = "crates/browser/src/gpu_host.rs"
+from = '''Ok(None) if asked.elapsed() < wait => {'''
+to = '''Ok(None) if asked.elapsed() < wait && false => {'''
+
+[[mutant]]
+name = "the GPU process isn't killed"
+file = "crates/browser/src/gpu_host.rs"
+from = '''        drop(child.kill());
+        child.wait().ok()'''
+to = '''        child.wait().ok()'''
+
+[[mutant]]
+name = "a failed GPU process is waited for"
+file = "crates/browser/src/gpu_host.rs"
+from = '''                        link.close();
+                        end_gpu_process(child, None);'''
+to = '''                        link.close();
+                        end_gpu_process(child, Some(crate::shutdown::LIMIT));'''
+
+[[mutant]]
+name = "a failed GPU process is kept"
+file = "crates/browser/src/gpu_host.rs"
+from = '''.take_if(|running| !matches!(running, Running::Thread(_)))'''
+to = '''.take_if(|_| false)'''
+
+[[mutant]]
+name = "the browser closing the channel is Viz failing"
+file = "crates/browser/src/gpu_host.rs"
+from = '''            Gone::Closed => return,'''
+to = '''            Gone::Closed => "closed",'''
+
+[[mutant]]
+name = "the GPU process's end isn't Viz failing"
+file = "crates/browser/src/gpu_host.rs"
+from = '''        if let Some(host) = self.host.take() {
+            host(VizHostMsg::GpuFailed(gpu_text(why)));'''
+to = '''        if let Some(host) = self.host.take() {
+            drop((host, why));'''
+
+[[mutant]]
+name = "what Viz tells a client is dropped"
+file = "crates/browser/src/gpu_host.rs"
+from = '''if !self.clients.send(frame_sink_id, msg) {'''
+to = '''if { drop((frame_sink_id, msg)); true } {'''
+
+[[mutant]]
+name = "what Viz tells the browser is dropped"
+file = "crates/browser/src/gpu_host.rs"
+from = '''                if let Some(host) = &self.host {
+                    host(msg);'''
+to = '''                if let Some(host) = &self.host {
+                    drop((host, msg));'''
+
+[[mutant]]
+name = "a renderer's frame isn't relayed"
+file = "crates/browser/src/render_process_host.rs"
+from = '''    if let Err(error) = viz.send(VizMsg::FrameSink(frame_sink_id, msg)) {'''
+to = '''    if let Err(error) = { drop((viz, frame_sink_id, msg)); Err::<(), _>("relayed") } {'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "renderer_process::"]
+
+# --- shell: the switches and the launcher ---
+
+[[mutant]]
+name = "the GPU process isn't started as one"
+file = "crates/shell/src/lib.rs"
+from = '''            command.arg(GPU_PROCESS_SWITCH);'''
+to = '''            command.arg("--type=renderer");'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "windowless::viz_in_a_gpu_process"]
+
+[[mutant]]
+name = "windowless ignores the GPU process it is given"
+file = "crates/shell/src/windowless.rs"
+from = '''    let gpu = match gpu_process {'''
+to = '''    let gpu = match gpu_process.filter(|_| false) {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "windowless::viz_in_a_gpu_process"]
+
+[[mutant]]
+name = "a run ignores the GPU process it is given"
+file = "crates/shell/src/windowless.rs"
+from = '''        options.scale,
+        options.gpu_process,'''
+to = '''        options.scale,
+        options.gpu_process.filter(|_| false),'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "windowless::viz_in_a_gpu_process"]
+
+[[mutant]]
+name = "--type=gpu isn't the GPU process"
+file = "crates/shell/src/main.rs"
+from = '''        Some(shell::GPU_PROCESS_SWITCH) => return gpu_process(),'''
+to = '''        Some("--type=no-gpu") => return gpu_process(),'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "windowless::viz_in_a_gpu_process"]
+
+[[mutant]]
+name = "--gpu-process with --single-process is taken"
+file = "crates/shell/src/main.rs"
+from = '''    if gpu_process_switch && single_process {'''
+to = '''    if gpu_process_switch && single_process && false {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--bin", "machopo", "where_viz_runs"]
+
+[[mutant]]
+name = "--gpu-process with --in-process-gpu is taken"
+file = "crates/shell/src/main.rs"
+from = '''    if gpu_process_switch && in_process_gpu {'''
+to = '''    if gpu_process_switch && in_process_gpu && false {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--bin", "machopo", "where_viz_runs"]
+
+[[mutant]]
+name = "--single-process leaves Viz to the default"
+file = "crates/shell/src/main.rs"
+from = '''(in_process_gpu || single_process).then_some(false)'''
+to = '''in_process_gpu.then_some(false)'''
+test = ["cargo", "test", "-q", "-p", "shell", "--bin", "machopo", "where_viz_runs"]
+
+[[mutant]]
+name = "a window takes --gpu-process"
+file = "crates/shell/src/main.rs"
+from = '''    if !headless {
+        return Err(
+            "--gpu-process: a window's GPU process'''
+to = '''    if !headless && false {
+        return Err(
+            "--gpu-process: a window's GPU process'''
+test = ["cargo", "test", "-q", "-p", "shell", "--bin", "machopo", "where_viz_runs"]
+
+# --- browser: a GPU process with nothing at its end (the fuzzer's) ---
+
+[[mutant]]
+name = "a detached GPU process's messages go to no client"
+file = "crates/browser/src/gpu_host.rs"
+from = '''                Running::Detached(Some(GpuChannelHost {
+                    host: Some(client),'''
+to = '''                Running::Detached(Some(GpuChannelHost {
+                    host: {
+                        drop(client);
+                        None
+                    },'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "gpu_message_fuzz::"]
+
+[[mutant]]
+name = "what is handed in isn't read"
+file = "crates/browser/src/gpu_host.rs"
+from = '''        codec::decode(self.0, &mut NoRegions)'''
+to = '''        drop(self.0);
+        Err(BadMessage::Rejected)'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "gpu_message_fuzz::"]
+
+[[mutant]]
+name = "a detached GPU process stays after a bad message"
+file = "crates/browser/src/gpu_host.rs"
+from = '''        if let Err(bad) = taken
+            && let Some(mut host) = channel.take()
+        {
+            host.gone(Gone::BadMessage(bad));
+        }'''
+to = '''        if let Err(bad) = taken {
+            drop(bad);
+        }'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "gpu_message_fuzz::"]
+
+[[mutant]]
+name = "a detached GPU process's end isn't told"
+file = "crates/browser/src/gpu_host.rs"
+from = '''            host.gone(Gone::PeerClosed);'''
+to = '''            drop(host);'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "gpu_message_fuzz::"]
+
+[[mutant]]
+name = "a detached GPU process stays after Viz fails"
+file = "crates/browser/src/gpu_host.rs"
+from = '''.take_if(|running| !matches!(running, Running::Thread(_)))'''
+to = '''.take_if(|running| matches!(running, Running::Process { .. }))'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "gpu_message_fuzz::"]
+
+[[mutant]]
+name = "a message off the channel is read for the browser whatever its destination"
+file = "crates/browser/src/gpu_host.rs"
+from = '''        self.take(destination, &mut message)'''
+to = '''        drop(destination);
+        self.take(to_browser::HOST, &mut message)'''

@@ -23,7 +23,7 @@ use browser::{
 };
 use crossbeam_channel::{Receiver, unbounded};
 use protocol::renderer::{RendererHostMsg, RendererMsg};
-use protocol::viz::VizMsg;
+use protocol::viz::{VizMsg, VizSender};
 use protocol::{LocalFrameToken, TabId};
 use serde::ser::{self, Serialize, Serializer};
 
@@ -34,7 +34,8 @@ pub struct FakeRenderer {
     pub web_contents: WebContents,
     pub hosts: RenderProcessHosts,
     events: Receiver<ContentsEvent>,
-    _viz: Receiver<VizMsg>,
+    /// Viz's queue, when the tab has one of its own.
+    _viz: Option<Receiver<VizMsg>>,
     /// What the browser found wrong with what it was sent, in order.
     pub refused: Vec<BadMessageReason>,
     /// The IDs in what the browser sent.
@@ -58,6 +59,13 @@ impl FakeRenderer {
     /// A tab of `partition`, its renderer not yet told of anything.
     pub fn new(partition: StoragePartition) -> Self {
         let (viz, viz_rx) = unbounded();
+        let mut renderer = Self::with_viz(partition, viz);
+        renderer._viz = Some(viz_rx);
+        renderer
+    }
+
+    /// A tab of `partition` whose way to Viz is `viz`.
+    pub fn with_viz(partition: StoragePartition, viz: impl Into<VizSender>) -> Self {
         let (events, events_rx) = unbounded();
         let events = Arc::new(Mutex::new(events));
         let mut hosts = RenderProcessHosts::new();
@@ -92,7 +100,7 @@ impl FakeRenderer {
             web_contents,
             hosts,
             events: events_rx,
-            _viz: viz_rx,
+            _viz: None,
             refused: Vec::new(),
             given: Given::default(),
             heard: Vec::new(),
@@ -192,6 +200,13 @@ impl FakeRenderer {
     /// The tab is closed.
     pub fn shutdown(mut self) {
         self.web_contents.shutdown(&mut self.hosts);
+    }
+
+    /// Does with `event`, from elsewhere than the tab (what Viz told the
+    /// browser of it), what an embedder does, then handles what follows.
+    pub fn take(&mut self, event: ContentsEvent) {
+        self.handle(event);
+        self.settle();
     }
 
     /// Handles what has come, and reads what the browser sent.

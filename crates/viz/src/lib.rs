@@ -9,9 +9,11 @@
 //! process's one device ([`gpu_context`]). There is no software
 //! compositing: without a GPU, wgpu's CPU adapter draws.
 //!
-//! In Chromium this lives in the GPU process. For the MVP it runs on a
-//! dedicated thread in the browser ("VizCompositorThread"), matching
-//! Chromium's in-process Viz configuration.
+//! As in Chromium, it runs in a GPU process of its own
+//! ([`run_gpu_process`], Chromium's `VizMainImpl`), or on threads of the
+//! browser's ("VizCompositorThread" and "CrGpuMain", Chromium's
+//! `--in-process-gpu`): the same threads either way, which know nothing of
+//! which process they are in.
 
 // What a renderer sends Viz reaches this crate's code in the browser's process, where a
 // panic ends every tab: each place that can panic says why it doesn't
@@ -52,6 +54,7 @@ pub mod hit_test;
 mod rounded_corner;
 pub mod surface_aggregator;
 mod thread;
+mod viz_main;
 mod wgpu_renderer;
 
 pub use begin_frame_source::{BeginFrameClient, BeginFrameSource};
@@ -66,6 +69,7 @@ pub use surface_aggregator::{
 pub use thread::{
     FrameSinkManagerClient, spawn_viz_compositor_thread, spawn_viz_compositor_thread_with_vsync,
 };
+pub use viz_main::{GpuExit, run_gpu_process};
 pub use wgpu_renderer::{GpuSharedImages, MakeSurface, WgpuRenderer};
 // What drives `VizCompositorThread`'s `BeginFrame`s, for whoever starts it.
 pub use viz_platform::{SoftwareVSyncSource, VSyncSource};

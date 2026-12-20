@@ -12,14 +12,16 @@ use std::sync::Arc;
 
 use gfx::{PointF, RectF, Transform};
 use protocol::viz::{
-    AggregatedHitTestRegion, CompositorFrame, FrameSinkId, HitTestFlags, MAX_HIT_TEST_REGIONS,
+    AggregatedHitTestRegion, CompositorFrame, FrameSinkId, HitTestFlags,
+    MAX_AGGREGATED_HIT_TEST_REGIONS,
 };
 
 use crate::surface_aggregator::SurfaceManager;
 
 /// Maximum total entries in one aggregated hit-test snapshot. Keeps memory
-/// bounded and prevents `u32` `child_count` overflow even under deep nesting.
-const MAX_AGGREGATED_REGIONS: usize = MAX_HIT_TEST_REGIONS.saturating_mul(4);
+/// bounded and prevents `u32` `child_count` overflow even under deep nesting;
+/// the browser refuses a longer one from a GPU process.
+const MAX_AGGREGATED_REGIONS: usize = MAX_AGGREGATED_HIT_TEST_REGIONS;
 
 /// Projected depth tie-breaking tolerance (in parent physical pixel units)
 /// within which coplanar sibling hit-test regions in the same 3D sorting

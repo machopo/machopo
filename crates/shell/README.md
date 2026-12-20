@@ -90,13 +90,22 @@ UI 的深淺色跟著系統，系統切換時跟著換；`--ui-theme=light` 或 
 `machopo --type=renderer` 是 Browser 啟動自己的 renderer 用的（Chromium 的 `--type=renderer`），不是給人下的：只在它是第一個參數時才算，這樣 process 在讀別的東西之前就知道自己是什麼。這時不解析其他參數、不開視窗、不讀 profile：`shell::renderer_main` 用 `ipc::platform::inherited` 拿到 Browser 留給它的那一端，交給 `browser::run_child_process`（`renderer` 的），script engine 是這個執行檔的 `SCRIPT_ENGINES`。其餘的設定都從通道的第一則訊息來。
 
 - 手動執行（沒有 Browser 留給它的一端）：在 stderr 說明、以 2 結束。
-- 第一個參數是 `--type=` 加上 machopo 不啟動的種類（`renderer` 和測 sandbox 用的 `renderer-sandbox-probe` 以外的）：在 stderr 說明、以 2 結束，和打錯參數一樣。`main` 在一個地方照種類分派。
+- 第一個參數是 `--type=` 加上 machopo 不啟動的種類（`renderer`、`gpu` 和測 sandbox 用的 `renderer-sandbox-probe` 以外的）：在 stderr 說明、以 2 結束，和打錯參數一樣。`main` 在一個地方照種類分派。
 - stdin 是 `/dev/null`、stdout 是 Browser 的 stderr、stderr 繼承（`shell::renderer_launcher`）：automation pipe 只在 Browser 手上。照 Browser 說的結束時停自己的 thread、寫完 trace；它送給別的 renderer、Browser 還沒拉完的內容，IO thread 照樣讓 Browser 拉，等到拉完（最多 5 秒），然後直接結束（不跑解構子，和 Browser 一樣，`docs/architecture.md` 的「machopo 怎麼結束」）；Browser 關掉分頁時等它 5 秒（被要求卸載的等 500 毫秒，手上還有它送的、還沒拉完的內容時延長到 5 秒），machopo 結束時所有的 renderer 合計等 2 秒（這時沒拉完的就不等了），到了 kill 掉。
 - 結束的代碼：0 是照 Browser 說的結束，或 Browser 不在了（main thread 卡住的也是：macOS 和 Linux 上由它的 IO thread 當場結束 process，Windows 上由 Browser 的 job 結束）；3 是啟動不了；4 是 renderer 的 main thread panic。
 - namespace 和 chroot：Linux 上機器允許時（Browser 第一次啟動 renderer 之前試一次，`renderer_sandbox::linux::namespaces`），renderer process 在它自己的 user 和 network namespace 裡啟動（只有 loopback、和 Browser 同一個使用者，只帶著 chroot 的權限），進 sandbox 時 chroot 到一個已經不在的目錄、丟掉全部的權限；時區由 Browser 給名字（`TZ`），找不到名字的機器不 chroot。不允許時照只有 Landlock 加 seccomp 啟動，Browser 在 stderr 說一次。`--no-sandbox` 的不給。
 - 環境：只有 Browser 的環境裡清單上的那幾個（`renderer_sandbox::passes_to_renderer`：`MACHOPO_`、`MIMALLOC_` 開頭的，Rust 的幾個，語系和時區；Linux 的 `LD_PRELOAD`、`LD_LIBRARY_PATH`，macOS 的 `DYLD_INSERT_LIBRARIES`、`DYLD_LIBRARY_PATH`、`__CF_USER_TEXT_ENCODING` 和 samply 的 `SAMPLY_BOOTSTRAP_SERVER_NAME`，Windows 的 `SystemRoot`、`SystemDrive`），`--no-sandbox` 的也是；Windows 上名字不分大小寫（mimalloc 在那裡讀小寫的 `mimalloc_` 開頭的），Windows 的 ICU 照系統的設定、不讀語系和時區的變數。renderer 要讀一個新的、不是 `MACHOPO_` 開頭的變數時，要加進清單，不然它只在 process 的 renderer 上是空的。
 - log 照 `RUST_LOG`，寫到 stderr；trace（`MACHOPO_TRACE`）寫到自己的檔：Browser 的那個檔名後面加這個 process 的 pid（一個 trace 是一個 process 的，兩個 process 寫同一個檔會壞）。兩邊的時間是同一個時鐘。
 - `machopo`（視窗和 `--remote-debugging-pipe`）預設就啟動它：每個分頁的 renderer 是一個這樣的 process（`shell::renderer_launcher`，用的是正在跑的這個執行檔；`--process-per-tab` 是同一件事說出來）。`--single-process` 時 renderer 是 machopo 自己的 thread。兩個一起給是錯誤。跨網站的 `<iframe>` 一律在它的網站自己的 renderer（`--single-process` 時是自己的一組 thread）：以各 frame 自己的網站／origin 執行 `ProcessLock`，透過 128-bit `EmbedToken` 與 Browser／Viz 雙層 `FrameSinkHierarchy` 驗證把子 surface 嵌回父頁面（含透明子根層、離屏節流、崩潰局部 sad frame 與多 sink 視覺同步），並以 Viz `HitTestAggregator`／Browser `InputRouter` 與 `CursorManager` 支援跨行程指標命中（含非同步 `HitTestAt` 精確解析）、全鍵 pointer capture、`MouseLeave`、per-local-root 游標、跨行程滾輪冒泡（`BubbledScroll` 與 `<iframe scrolling="no">`），以及 Browser 權威 `focused_frame` 與三態焦點同步（跨行程鍵盤路由、`Tab`／`Shift+Tab` 順序焦點交棒、`BubbledKeyScroll` 跨行程鍵盤捲動冒泡與單一 active 選取／caret）；可與 `--single-process` 並用，此時各網站拆為獨立 renderer thread 而無 OS sandbox 隔離。測試在 `crates/shell/tests/it/renderer_process.rs`、`crates/shell/tests/it/site_per_process.rs` 與 `tests/scenarios/oopif-focus-and-tab.txt`；`crates/shell/tests/it/automation_pipe.rs` 的測試和 `tests/scenarios/` 在視窗裡跑的情境在環境變數 `MACHOPO_SINGLE_PROCESS` 設了的時候加上 `--single-process`（`test.py` 的 `--single-process`）。
+
+## 當成 GPU process（`--type=gpu`）
+
+`machopo --type=gpu` 是 Browser 啟動自己的 GPU process 用的（Chromium 的 `--type=gpu-process`），和 `--type=renderer` 一樣只在它是第一個參數時才算、不是給人下的：`shell::gpu_main` 用 `ipc::platform::inherited` 拿到 Browser 留給它的那一端，交給 `viz::run_gpu_process`，Viz 從通道的第一則訊息知道它的 root 的 sink、shared image 的上限和輸出的大小，之後和在 Browser 的 process 裡一樣跑。
+
+- Browser 什麼時候啟動它：`--gpu-process`（`shell::gpu_process_launcher`，用的是正在跑的這個執行檔），現在只有 `--remote-debugging-pipe --headless`；有平台視窗時加它，machopo 在 stderr 說明、以 2 結束。`--in-process-gpu` 是 Browser 的 process 裡的 thread，什麼都不給時照平台的預設（現在都是 thread；`--help` 標著哪個是預設）。`--single-process` 也是 thread，和 `--gpu-process` 一起給是錯誤，`--gpu-process` 和 `--in-process-gpu` 一起給也是。
+- 手動執行（沒有 Browser 留給它的一端）：在 stderr 說明、以 2 結束。
+- stdin 是 `/dev/null`，stdout、stderr 繼承 Browser 的。通道結束（Browser 關掉或不在了）時 Viz 畫完、放掉 device，process 以 0 結束；Viz 啟動不了是 3。
+- log 照 `RUST_LOG`；trace（`MACHOPO_TRACE`）的檔名後面加這個 process 的 pid，和 renderer process 一樣。
 
 ## 自動化的 pipe
 

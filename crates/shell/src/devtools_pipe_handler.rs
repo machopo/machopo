@@ -85,6 +85,9 @@ pub struct Options {
     pub profile: browser::Profile,
     /// `--hang-timeout`'s: a test's in place of the defaults.
     pub hang_timeouts: Option<browser::HangTimeouts>,
+    /// `--gpu-process`: Viz is a GPU process of its own, this executable
+    /// started as one; `None`: threads of this process.
+    pub gpu_process: Option<std::path::PathBuf>,
 }
 
 impl Default for Options {
@@ -105,6 +108,7 @@ impl Default for Options {
             remote_debugging: None,
             profile: browser::Profile::in_memory(),
             hang_timeouts: None,
+            gpu_process: None,
         }
     }
 }
@@ -264,6 +268,7 @@ pub fn run(pipe: Pipe, options: Options) -> Result<(), String> {
         },
         size,
         options.scale,
+        options.gpu_process,
         Box::new(MemoryClipboard::default()),
         Box::new(move |tab, msg| {
             let _ = host_tx.send((tab, msg));

@@ -26,6 +26,6 @@ description: >-
 
 - 必跑：`python3 scripts/sanity.py unsafe`、`python3 scripts/sanity.py numerics` 與 `python3 scripts/sanity.py boundary`。
 - 動到 `ipc` 核心：照 `docs/testing.md` 的「測試的種類」中 `ipc` 項目，在本機跑相關的 `python3 scripts/test.py ipc fuzz` / `miri` / `models` / `verus` / `tla`（CI 不跑這五項）。
-- 動到 Browser 處理 renderer 訊息：改動後在本機跑 `python3 scripts/test.py browser fuzz`（每天的 CI 也跑，但只在 `main` 上、每天 30 分鐘）。
+- 動到 Browser 處理 renderer 或 GPU process 的訊息：改動後在本機跑 `python3 scripts/test.py browser fuzz`（每天的 CI 也跑，但只在 `main` 上、每天 30 分鐘）。
 - 動到 GC：不在本機跑 `matrix` / `fuzz`，merge 後在 GitHub Actions 手動開始 `nightly.yml`（選 `gc`）並追蹤結果。
 - 動到 `renderer_sandbox` policy：跑 machopo 的 `renderer_sandbox_*` 和 `ipc` 測試。

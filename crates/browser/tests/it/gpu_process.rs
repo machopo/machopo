@@ -1,0 +1,420 @@
+//! Viz in a GPU process of its own: the test starts itself again as the
+//! GPU process (`child`, below), as an embedder starts its own executable.
+//! The browser's side is the same `GpuHost` as with Viz in its process,
+//! and a client of Viz's is the test: it registers a sink, sends it
+//! frames and shared images, and reads back what was drawn.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use browser::{GpuHost, GpuHostEvent, GpuLauncher};
+use crossbeam_channel::{Receiver, unbounded};
+use gfx::{Color, RectF, Size};
+use ipc::endpoint::{self, Handler, IoLoop, Received};
+use ipc::platform::Channel;
+use protocol::gpu_channel::{self, GpuOutput, to_browser};
+use protocol::viz::{
+    AggregatedHitTestRegion, ChildProcessId, CompositorFrame, CompositorFrameMetadata,
+    CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, CompositorFrameSinkSender,
+    CompositorRenderPass, CopyOutputResult, DrawQuad, FrameSinkClient, FrameSinkId, HitTestFlags,
+    LocalSurfaceId, MAX_AGGREGATED_HIT_TEST_REGIONS, Mailbox, Material, RenderPassId,
+    ResourceFormat, ResourceId, SharedImage, SharedQuadState, TransferableResource, VizHostMsg,
+    VizInit, VizMsg,
+};
+
+use crate::navigation::TIMEOUT;
+
+/// Set in the test run that is to be the GPU process.
+const GPU: &str = "MACHOPO_TEST_GPU";
+
+/// Where the GPU process writes how Viz ended, if it is set: as it exits
+/// by itself, and not if it is killed.
+const ENDED: &str = "MACHOPO_TEST_GPU_ENDED";
+
+/// The GPU process's side: is the GPU process when `GPU` says so, or one
+/// that isn't Viz, and exits. Without it (the test run itself) it does
+/// nothing.
+#[test]
+fn child() {
+    let Some(role) = std::env::var_os(GPU) else {
+        return;
+    };
+    // Whatever it is, it ends by itself in the end: one the browser's side
+    // failed to end keeps the test run's output open.
+    std::thread::spawn(|| {
+        std::thread::sleep(TIMEOUT * 3);
+        std::process::exit(9);
+    });
+    // None when the browser's side ended before it was taken (a test that
+    // shuts its GPU process down at once).
+    let Some(channel) = ipc::platform::inherited() else {
+        std::process::exit(2);
+    };
+    match role.to_str() {
+        Some("viz") => {
+            let exit = viz::run_gpu_process(channel);
+            if let Some(ended) = std::env::var_os(ENDED) {
+                std::fs::write(ended, format!("{exit:?}")).expect("how it ended, written");
+            }
+            std::process::exit(if exit == viz::GpuExit::Ended { 0 } else { 3 });
+        }
+        // Not Viz: what no Viz sends, and then it stays.
+        Some("garbage") => rogue(channel, |link| {
+            let _ = link.send(to_browser::HOST, "no message of Viz's");
+        }),
+        // A hit-test list longer than Viz makes one.
+        Some("a hit-test list past the limit") => rogue(channel, |link| {
+            let region = AggregatedHitTestRegion {
+                frame_sink_id: FrameSinkId {
+                    client_id: 1,
+                    sink_id: 1,
+                },
+                flags: HitTestFlags::MINE,
+                rect: RectF::default(),
+                child_count: 0,
+                transform: gfx::Transform::IDENTITY,
+                device_scale_factor: 1.0,
+                sorting_context_id: 0,
+            };
+            let longer = vec![region; MAX_AGGREGATED_HIT_TEST_REGIONS + 1];
+            let _ = link.send(to_browser::HOST, &UncheckedHitTest::List(longer));
+        }),
+        // Gone at once.
+        Some("gone") => std::process::exit(0),
+        other => panic!("no such role: {other:?}"),
+    }
+}
+
+/// `VizHostMsg::AggregatedHitTestRegionListUpdated` as it is on the wire,
+/// without its limit.
+#[derive(serde::Serialize)]
+enum UncheckedHitTest {
+    #[expect(dead_code, reason = "a variant before the one sent, for its index")]
+    FirstSurfaceActivation,
+    #[expect(dead_code, reason = "a variant before the one sent, for its index")]
+    FrameTokenChanged,
+    List(Vec<AggregatedHitTestRegion>),
+}
+
+/// A GPU process that isn't Viz: it reads nothing and does what `act`
+/// says with its end, then stays, its channel over or not, until the
+/// browser kills it.
+fn rogue(channel: Channel, act: impl FnOnce(&protocol::control_channel::ChannelLink)) -> ! {
+    struct Deaf;
+    impl Handler<Channel> for Deaf {
+        fn message(
+            &mut self,
+            _: Received<'_, Channel>,
+        ) -> Result<(), ipc::core::frame::BadMessage> {
+            Ok(())
+        }
+        fn gone(&mut self, _: ipc::core::channel::Gone) {}
+    }
+    let (link, endpoint) = endpoint::endpoint(channel, gpu_channel::config(false));
+    let (io, handle) = IoLoop::new().expect("an IO loop");
+    handle.serve(endpoint, Deaf);
+    std::thread::spawn(move || io.run());
+    act(&link);
+    loop {
+        std::thread::park();
+    }
+}
+
+/// Starts this test binary again as what `role` says ([`child`]), drawing
+/// into `size`, writing how Viz ended to `ended` if it is given.
+fn launching(role: &'static str, size: Size, ended: Option<PathBuf>) -> GpuLauncher {
+    GpuLauncher::Process {
+        start: Box::new(move || {
+            let mut command = Command::new(std::env::current_exe().expect("the test's own path"));
+            command
+                .args([
+                    "--exact",
+                    "gpu_process::child",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(GPU, role);
+            if let Some(ended) = ended {
+                command.env(ENDED, ended);
+            }
+            browser::ChildProcess::new(command)
+        }),
+        output: GpuOutput::Offscreen(size),
+    }
+}
+
+const ROOT: FrameSinkId = FrameSinkId {
+    client_id: 0,
+    sink_id: 1,
+};
+
+/// A `GpuHost` with Viz in a process that `role` says, drawing into
+/// `size`, and what Viz tells the browser.
+fn launched(role: &'static str, size: Size) -> (GpuHost, Receiver<VizHostMsg>) {
+    launched_noting_its_end(role, size, None)
+}
+
+/// [`launched`], the GPU process writing how Viz ended to `ended` if it is
+/// given.
+fn launched_noting_its_end(
+    role: &'static str,
+    size: Size,
+    ended: Option<PathBuf>,
+) -> (GpuHost, Receiver<VizHostMsg>) {
+    let (told, from_viz) = unbounded();
+    let host = GpuHost::launch(
+        launching(role, size, ended),
+        VizInit {
+            root_frame_sink: ROOT,
+            shared_image_limits: Default::default(),
+        },
+        Arc::new(move |msg| drop(told.send(msg))),
+    )
+    .expect("the GPU process starts");
+    (host, from_viz)
+}
+
+/// The next of what Viz tells the browser that `pick` takes.
+fn next<T>(from_viz: &Receiver<VizHostMsg>, mut pick: impl FnMut(VizHostMsg) -> Option<T>) -> T {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let msg = from_viz
+            .recv_deadline(deadline)
+            .expect("Viz tells the browser in time");
+        if let Some(picked) = pick(msg) {
+            return picked;
+        }
+    }
+}
+
+/// The next frame Viz draws, read back through `host`.
+fn copy(host: &mut GpuHost, from_viz: &Receiver<VizHostMsg>) -> Option<CopyOutputResult> {
+    let (answer, answered) = unbounded();
+    host.request_copy_of_output(move |copy| drop(answer.send(copy)));
+    let event = next(from_viz, |msg| match msg {
+        VizHostMsg::CopyOutputResult(request, copy) => {
+            Some(GpuHostEvent::CopyOutputResult(request, copy))
+        }
+        _ => None,
+    });
+    assert_eq!(host.on_event(event), None);
+    answered.try_recv().expect("the copy is answered")
+}
+
+/// A frame of `size`, a quad over all of it of `material`, which uses
+/// `resources`.
+fn frame(
+    frame_token: u64,
+    size: Size,
+    material: Material,
+    resources: Vec<TransferableResource>,
+) -> CompositorFrame {
+    let rect = RectF::new(0.0, 0.0, size.width as f32, size.height as f32);
+    CompositorFrame {
+        metadata: CompositorFrameMetadata {
+            device_scale_factor: 1.0,
+            frame_token,
+            root_background_color: Color::WHITE,
+            ..Default::default()
+        },
+        resource_list: resources,
+        render_pass_list: vec![CompositorRenderPass {
+            filters: Vec::new(),
+            backdrop_filters: Vec::new(),
+            backdrop_filter_bounds: None,
+            id: RenderPassId(1),
+            output_rect: rect,
+            damage_rect: rect,
+            shared_quad_state_list: vec![SharedQuadState::default()],
+            quad_list: vec![DrawQuad {
+                rect,
+                shared_quad_state: 0,
+                material,
+            }],
+        }],
+        hit_test: None,
+    }
+}
+
+/// Viz in a GPU process draws a client's frames, its shared images too,
+/// and the browser reads back what it drew: the client's messages cross
+/// on the GPU process's channel (a shared image's pixels in a region of
+/// it), what Viz tells the client comes back to the client's end the
+/// browser kept, and what Viz tells the browser to the browser.
+#[test]
+fn viz_in_a_gpu_process_draws_a_clients_frames() {
+    let size = Size::new(4, 2);
+    let ended =
+        std::env::temp_dir().join(format!("machopo-gpu-process-ended-{}", std::process::id()));
+    drop(std::fs::remove_file(&ended));
+    let (mut host, from_viz) = launched_noting_its_end("viz", size, Some(ended.clone()));
+    // What Viz says of its GPU, first.
+    next(&from_viz, |msg| match msg {
+        VizHostMsg::GpuInfo(info) => Some(info),
+        _ => None,
+    });
+    let (to_client, told_client) = unbounded();
+    let client = FrameSinkClient::new(move |msg| drop(to_client.send(msg)));
+    host.viz()
+        .send(VizMsg::RegisterFrameSinkId(
+            ROOT,
+            ChildProcessId::BROWSER,
+            client,
+        ))
+        .unwrap();
+    let sink = CompositorFrameSinkSender::new(ROOT, host.viz().clone());
+    sink.send(CompositorFrameSinkMsg::SetNeedsBeginFrame(true))
+        .unwrap();
+    let begin_frame = told_client.recv_timeout(TIMEOUT).expect("a BeginFrame");
+    assert!(matches!(
+        begin_frame,
+        CompositorFrameSinkClientMsg::OnBeginFrame(_)
+    ));
+    sink.send(CompositorFrameSinkMsg::SetNeedsBeginFrame(false))
+        .unwrap();
+
+    let red = Color::rgba(255, 0, 0, 255);
+    sink.send(CompositorFrameSinkMsg::SubmitCompositorFrame {
+        local_surface_id: LocalSurfaceId::default(),
+        frame: frame(1, size, Material::SolidColor { color: red }, Vec::new()),
+    })
+    .unwrap();
+    let drawn = copy(&mut host, &from_viz).expect("a copy");
+    assert_eq!(drawn.size, size);
+    assert_eq!(drawn.pixels[..], [255, 0, 0, 255].repeat(8)[..]);
+
+    // A shared image the browser's own compositor made, its pixels the
+    // browser's: copied into a region of the GPU process's channel.
+    let blue = [0, 0, 255, 255].repeat(8);
+    sink.send(CompositorFrameSinkMsg::CreateSharedImage {
+        mailbox: Mailbox(1),
+        size,
+        pixels: protocol::RegionBuffer::from(bytes::Bytes::from(blue.clone())),
+    })
+    .unwrap();
+    let returned = told_client.recv_timeout(TIMEOUT).expect("its pixels back");
+    assert_eq!(
+        returned,
+        CompositorFrameSinkClientMsg::SharedImagePixelsReturned(Mailbox(1))
+    );
+    sink.send(CompositorFrameSinkMsg::SubmitCompositorFrame {
+        local_surface_id: LocalSurfaceId::default(),
+        frame: frame(
+            2,
+            size,
+            Material::Texture {
+                resource_id: ResourceId(1),
+                tex_coord_rect: RectF::new(0.0, 0.0, 1.0, 1.0),
+                nearest_neighbor: true,
+            },
+            vec![TransferableResource {
+                id: ResourceId(1),
+                size,
+                format: ResourceFormat::Rgba8Premul,
+                shared_image: SharedImage::from_mailbox(Mailbox(1)),
+            }],
+        ),
+    })
+    .unwrap();
+    let drawn = copy(&mut host, &from_viz).expect("a copy");
+    assert_eq!(drawn.pixels[..], blue[..]);
+
+    // Ended, Viz finishes and the process exits by itself: the browser
+    // kills one only once it has waited as long as a shutdown may for it.
+    let started = Instant::now();
+    host.shutdown();
+    assert!(started.elapsed() < browser::shutdown::LIMIT);
+    assert!(!host.runs_viz());
+    let how = std::fs::read_to_string(&ended);
+    drop(std::fs::remove_file(&ended));
+    assert_eq!(how.ok().as_deref(), Some("Ended"));
+    // Its end is no failure of Viz's.
+    assert!(
+        from_viz
+            .try_iter()
+            .all(|msg| !matches!(msg, VizHostMsg::GpuFailed(_)))
+    );
+}
+
+/// The browser keeps a sink's client's end while the sink is registered
+/// with a GPU process, and lets go of it as the sink is invalidated, or
+/// if it isn't registered after all (the GPU process has gone).
+#[test]
+fn a_sinks_client_is_kept_while_it_is_registered() {
+    let (mut host, _from_viz) = launched("viz", Size::new(1, 1));
+    let held = Arc::new(());
+    let client = |held: &Arc<()>| {
+        let held = held.clone();
+        FrameSinkClient::new(move |_| {
+            let _ = &held;
+        })
+    };
+    let sink = FrameSinkId {
+        client_id: 3,
+        sink_id: 1,
+    };
+    host.viz()
+        .send(VizMsg::RegisterFrameSinkId(
+            sink,
+            ChildProcessId::BROWSER,
+            client(&held),
+        ))
+        .unwrap();
+    assert_eq!(Arc::strong_count(&held), 2);
+    host.viz()
+        .send(VizMsg::InvalidateFrameSinkId(sink))
+        .unwrap();
+    assert_eq!(Arc::strong_count(&held), 1);
+
+    host.shutdown();
+    let refused = host.viz().send(VizMsg::RegisterFrameSinkId(
+        sink,
+        ChildProcessId::BROWSER,
+        client(&held),
+    ));
+    assert!(refused.is_err());
+    assert_eq!(Arc::strong_count(&held), 1);
+}
+
+/// A GPU process that has gone, or sends what Viz never does, is Viz
+/// failing: the browser is told once, and ends the process as it is.
+#[test]
+fn a_gpu_process_gone_or_bad_is_viz_failing() {
+    for (role, why) in [
+        ("gone", "the GPU process has gone"),
+        ("garbage", "the GPU process sent a bad message"),
+        (
+            "a hit-test list past the limit",
+            "the GPU process sent a bad message",
+        ),
+    ] {
+        let (mut host, from_viz) = launched(role, Size::new(1, 1));
+        let failed = next(&from_viz, |msg| match msg {
+            VizHostMsg::GpuFailed(error) => Some(error.into_inner()),
+            _ => None,
+        });
+        assert_eq!(failed, why, "{role}");
+        let started = Instant::now();
+        assert_eq!(
+            host.on_event(GpuHostEvent::GpuFailed(failed)).as_deref(),
+            Some(why)
+        );
+        // Ended there and then, not waited for.
+        assert!(!host.runs_viz(), "{role}");
+        assert!(started.elapsed() < Duration::from_secs(1), "{role}");
+        assert!(
+            host.viz()
+                .send(VizMsg::InvalidateFrameSinkId(ROOT))
+                .is_err()
+        );
+        // Said once.
+        assert!(
+            from_viz
+                .try_iter()
+                .all(|msg| !matches!(msg, VizHostMsg::GpuFailed(_))),
+            "{role}"
+        );
+    }
+}

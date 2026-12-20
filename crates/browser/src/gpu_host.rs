@@ -4,10 +4,24 @@
 
 use std::collections::HashMap;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use base::SequenceNumber;
-use crossbeam_channel::{Receiver, Sender};
-use protocol::viz::{CopyOutputRequestId, CopyOutputResult, DisplayMsg, GpuInfo, VizInit, VizMsg};
+use ipc::codec::{self, NoRegions};
+use ipc::core::channel::Gone;
+use ipc::core::frame::BadMessage;
+use ipc::endpoint::{self, Handler, Received};
+use ipc::platform::Channel;
+use protocol::control_channel::{ChannelLink, send_over};
+use protocol::gpu_channel::{self, GpuInit, GpuOutput, ToClient, to_browser, to_gpu};
+use protocol::viz::{
+    CopyOutputRequestId, CopyOutputResult, DisplayMsg, FrameSinkClients, GpuInfo, VizHostMsg,
+    VizInit, VizMsg, VizSender, gpu_text,
+};
+
+use serde::de::DeserializeOwned;
+
+use crate::child_process_launcher::{self, ChildProcess};
 
 /// How Viz is run (Chromium's `GpuProcessHost`, whose GPU side is a thread
 /// of the browser's with `--in-process-gpu`, or a process of its own).
@@ -20,6 +34,23 @@ pub enum GpuLauncher {
     InProcess {
         make_renderer: Box<dyn FnOnce() -> Result<viz::WgpuRenderer, String> + Send>,
         vsync: Box<dyn viz::VSyncSource>,
+    },
+    /// As a process of its own, which `start` gives the embedder's way to
+    /// start (this executable again, as the GPU process), drawing into
+    /// `output`: its messages are serialized, and what it sends is read on
+    /// the browser's IO thread, as a renderer's is.
+    Process {
+        start: Box<dyn FnOnce() -> ChildProcess + Send>,
+        output: GpuOutput,
+    },
+    /// A GPU process with nothing at the other end, for tests and fuzzing:
+    /// what the browser sends Viz goes to `sent`, for the caller to read
+    /// (or nobody), and the GPU process's messages are whatever the caller
+    /// hands in ([`GpuHost::deliver_from_gpu_process`]), each taken before
+    /// the call returns by the same object that reads a GPU process's
+    /// channel on the browser's IO thread.
+    Detached {
+        sent: crossbeam_channel::Sender<VizMsg>,
     },
 }
 
@@ -36,10 +67,25 @@ pub type CopyOutputCallback = Box<dyn FnOnce(Option<CopyOutputResult>)>;
 pub enum GpuHostEvent {
     /// The answer to the copy request with that number.
     CopyOutputResult(CopyOutputRequestId, Option<CopyOutputResult>),
-    /// Viz has no GPU device that draws: machopo is to end.
+    /// Viz has no GPU device that draws, or its process has gone:
+    /// machopo is to end.
     GpuFailed(String),
     /// The GPU Viz draws with now.
     GpuInfo(GpuInfo),
+}
+
+/// The Viz a host started.
+enum Running {
+    /// Viz's thread, in this process.
+    Thread(JoinHandle<()>),
+    /// The GPU process, and this end of its channel.
+    Process {
+        child: ipc::platform::Child,
+        link: ChannelLink,
+    },
+    /// A GPU process with nothing at the other end: its channel's side,
+    /// `None` once it has gone.
+    Detached(Option<GpuChannelHost>),
 }
 
 /// The browser's side of Viz on the UI thread (Chromium's
@@ -50,9 +96,9 @@ pub enum GpuHostEvent {
 /// its callback, once; and keeps what Viz last said of its GPU. The UI
 /// thread's alone, so no lock.
 pub struct GpuHost {
-    viz: Sender<VizMsg>,
+    viz: VizSender,
     /// The Viz it started, till it is shut down.
-    viz_thread: Option<JoinHandle<()>>,
+    running: Option<Running>,
     copy_requests: HashMap<CopyOutputRequestId, CopyOutputCallback>,
     next_copy_request: SequenceNumber<u64>,
     gpu_info: Option<GpuInfo>,
@@ -60,10 +106,10 @@ pub struct GpuHost {
 
 impl GpuHost {
     /// Asks Viz by `viz`, a Viz it didn't start.
-    pub fn new(viz: Sender<VizMsg>) -> Self {
+    pub fn new(viz: impl Into<VizSender>) -> Self {
         Self {
-            viz,
-            viz_thread: None,
+            viz: viz.into(),
+            running: None,
             copy_requests: HashMap::new(),
             next_copy_request: SequenceNumber::starting_at(1),
             gpu_info: None,
@@ -71,52 +117,94 @@ impl GpuHost {
     }
 
     /// Starts Viz as `launcher` says, with `init` (Chromium's
-    /// `GpuProcessHost::Init`), and asks it by `viz`: Viz reads what is
-    /// sent by it from `from_browser`, its other end, so what was sent
-    /// before waits for it. What Viz tells the browser goes to `client`.
+    /// `GpuProcessHost::Init`), and the way to it ([`Self::viz`]), which
+    /// what is sent before Viz reads waits in. What Viz tells the browser
+    /// goes to `client`: on Viz's thread, or the browser's IO thread from a
+    /// GPU process.
     pub fn launch(
         launcher: GpuLauncher,
-        viz: Sender<VizMsg>,
-        from_browser: Receiver<VizMsg>,
         init: VizInit,
         client: viz::FrameSinkManagerClient,
     ) -> std::io::Result<Self> {
-        let viz_thread = match launcher {
+        let (viz, running) = match launcher {
             GpuLauncher::InProcess {
                 make_renderer,
                 vsync,
-            } => viz::spawn_viz_compositor_thread_with_vsync(
-                from_browser,
-                init,
-                client,
-                vsync,
-                make_renderer,
-            )?,
+            } => {
+                // Viz's queue, as Chromium's mojo pipes to it are: what
+                // the browser sends it has no limit but the browser's own.
+                let (viz, from_browser) = crossbeam_channel::unbounded();
+                let thread = viz::spawn_viz_compositor_thread_with_vsync(
+                    from_browser,
+                    init,
+                    client,
+                    vsync,
+                    make_renderer,
+                )?;
+                (VizSender::from(viz), Running::Thread(thread))
+            }
+            GpuLauncher::Process { start, output } => {
+                let (viz, child, link) = launch_gpu_process(start(), init, output, client)?;
+                (viz, Running::Process { child, link })
+            }
+            GpuLauncher::Detached { sent } => (
+                VizSender::from(sent),
+                Running::Detached(Some(GpuChannelHost {
+                    host: Some(client),
+                    clients: FrameSinkClients::default(),
+                })),
+            ),
         };
         let mut host = Self::new(viz);
-        host.viz_thread = Some(viz_thread);
+        host.running = Some(running);
         Ok(host)
     }
 
     /// The way to Viz.
-    pub fn viz(&self) -> &Sender<VizMsg> {
+    pub fn viz(&self) -> &VizSender {
         &self.viz
     }
 
     /// Whether the Viz it started still runs: it hasn't shut it down.
     pub fn runs_viz(&self) -> bool {
-        self.viz_thread.is_some()
+        self.running.is_some()
+    }
+
+    /// The GPU process's id while Viz runs in one (Chromium's
+    /// `GpuProcessHost::process_id`); `None` for Viz as threads of this
+    /// process.
+    pub fn gpu_process_id(&self) -> Option<u32> {
+        match &self.running {
+            Some(Running::Process { child, .. }) => Some(child.id()),
+            Some(Running::Thread(_) | Running::Detached(_)) | None => None,
+        }
     }
 
     /// Ends the Viz it started, if it still runs, and is back once Viz has
-    /// ended (what it drew is finished, its GPU device let go); the copies
-    /// still waiting get none.
+    /// ended (what it drew is finished, its GPU device let go), or, in a
+    /// process that doesn't end in time, is killed; the copies still
+    /// waiting get none.
     pub fn shutdown(&mut self) {
-        if let Some(viz_thread) = self.viz_thread.take() {
-            // Viz that has gone already has nothing to be told, and one
-            // that panicked has ended all the same.
-            drop(self.viz.send(VizMsg::Display(DisplayMsg::Shutdown)));
-            drop(viz_thread.join());
+        match self.running.take() {
+            Some(Running::Thread(viz_thread)) => {
+                // Viz that has gone already has nothing to be told, and one
+                // that panicked has ended all the same.
+                if self
+                    .viz
+                    .send(VizMsg::Display(DisplayMsg::Shutdown))
+                    .is_err()
+                {
+                    tracing::debug!("Viz had gone before it was shut down");
+                }
+                drop(viz_thread.join());
+            }
+            // The GPU process ends Viz as its channel is over, and then
+            // itself.
+            Some(Running::Process { child, link }) => {
+                link.close();
+                end_gpu_process(child, Some(crate::shutdown::LIMIT));
+            }
+            Some(Running::Detached(_)) | None => {}
         }
         self.viz_gone();
     }
@@ -143,7 +231,9 @@ impl GpuHost {
     /// there is one waiting: an answer to no request (one answered
     /// already, or a number never given) is dropped; one whose pixels
     /// aren't as many as its size says is no copy. Viz's failure is
-    /// returned, for the embedder to end machopo as closing it does.
+    /// returned, for the embedder to end machopo as closing it does; a GPU
+    /// process is ended there and then, whatever it was doing (it has
+    /// gone, or sent what it can't have, or draws nothing more).
     #[must_use]
     pub fn on_event(&mut self, event: GpuHostEvent) -> Option<String> {
         match event {
@@ -153,7 +243,19 @@ impl GpuHost {
                 }
                 None
             }
-            GpuHostEvent::GpuFailed(error) => Some(error),
+            GpuHostEvent::GpuFailed(error) => {
+                if let Some(running) = self
+                    .running
+                    .take_if(|running| !matches!(running, Running::Thread(_)))
+                {
+                    if let Running::Process { child, link } = running {
+                        link.close();
+                        end_gpu_process(child, None);
+                    }
+                    self.viz_gone();
+                }
+                Some(error)
+            }
             GpuHostEvent::GpuInfo(info) => {
                 self.gpu_info = Some(info);
                 None
@@ -164,6 +266,40 @@ impl GpuHost {
     /// The GPU Viz draws with, as it last said; `None` till it has said.
     pub fn gpu_info(&self) -> Option<&GpuInfo> {
         self.gpu_info.as_ref()
+    }
+
+    /// Hands the browser `payload`, a message for `destination`, from a GPU
+    /// process with nothing at the other end ([`GpuLauncher::Detached`]):
+    /// it is read as one off its channel is, its large bytes in it (there
+    /// are no regions), and goes where a GPU process's does, before the
+    /// call returns. A message its channel would refuse is the error, and
+    /// the GPU process goes with it, as one that sends it does. `None` if
+    /// there is no such GPU process to send it: another, or one gone.
+    pub fn deliver_from_gpu_process(
+        &mut self,
+        destination: u32,
+        payload: &[u8],
+    ) -> Option<Result<(), BadMessage>> {
+        let Some(Running::Detached(channel)) = &mut self.running else {
+            return None;
+        };
+        let taken = channel.as_mut()?.take(destination, &mut Inline(payload));
+        if let Err(bad) = taken
+            && let Some(mut host) = channel.take()
+        {
+            host.gone(Gone::BadMessage(bad));
+        }
+        Some(taken)
+    }
+
+    /// The GPU process with nothing at the other end goes, as one whose
+    /// channel is over.
+    pub fn deliver_gpu_process_gone(&mut self) {
+        if let Some(Running::Detached(channel)) = &mut self.running
+            && let Some(mut host) = channel.take()
+        {
+            host.gone(Gone::PeerClosed);
+        }
     }
 
     /// Viz has gone: the copies still waiting get none, as they would
@@ -179,6 +315,156 @@ impl GpuHost {
 impl Drop for GpuHost {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// Starts the GPU process `process` (Chromium's `GpuProcessHost::Init`
+/// and `LaunchGpuProcess`): its channel's first message is what Viz
+/// starts with, and drawing into `output`; what the process sends is read
+/// on the browser's IO thread, Viz's own messages to `client`, a sink's
+/// client's to the client's end the browser kept. Returns the way to its
+/// Viz, the process and this end of its channel.
+fn launch_gpu_process(
+    process: ChildProcess,
+    init: VizInit,
+    output: GpuOutput,
+    client: viz::FrameSinkManagerClient,
+) -> std::io::Result<(VizSender, ipc::platform::Child, ChannelLink)> {
+    let io = crate::render_process_host::io_thread()
+        .ok_or_else(|| std::io::Error::other("the browser has no IO thread"))?;
+    let (child, channel) = child_process_launcher::launch(process)?;
+    let (link, endpoint) = endpoint::endpoint(channel, gpu_channel::config(true));
+    if send_over(&link, to_gpu::INIT, &GpuInit { viz: init, output }).is_err() {
+        link.close();
+        end_gpu_process(child, None);
+        return Err(std::io::Error::other(
+            "the GPU process can't be told how to start",
+        ));
+    }
+    let clients = FrameSinkClients::default();
+    io.serve(
+        endpoint,
+        GpuChannelHost {
+            host: Some(client),
+            clients: clients.clone(),
+        },
+    );
+    Ok((VizSender::over(link.clone(), clients), child, link))
+}
+
+/// Ends the GPU process: waits `wait` for it to exit by itself (its
+/// channel is over), then kills it.
+fn end_gpu_process(mut child: ipc::platform::Child, wait: Option<Duration>) {
+    let asked = Instant::now();
+    let exited = wait.is_some_and(|wait| {
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break true,
+                Ok(None) if asked.elapsed() < wait => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                _ => break false,
+            }
+        }
+    });
+    let status = if exited {
+        child.try_wait().ok().flatten()
+    } else {
+        if wait.is_some() {
+            crate::shutdown::gave_up("the GPU process", "its exit", asked.elapsed());
+        }
+        drop(child.kill());
+        child.wait().ok()
+    };
+    tracing::info!(
+        pid = child.id(),
+        ?status,
+        killed = !exited,
+        "the GPU process ended"
+    );
+}
+
+/// The browser's IO thread's side of the GPU process's channel
+/// (Chromium's `GpuHostImpl` and `HostFrameSinkManager` as the
+/// `FrameSinkManagerClient` they are, and the clients' remotes): Viz's
+/// messages to the browser go to its client, a sink's client's to the
+/// client's end the browser kept for it. What the GPU process sends is
+/// read here and checked, and its channel's end ends machopo as Viz's
+/// failure does.
+struct GpuChannelHost {
+    /// None once the channel is over.
+    host: Option<viz::FrameSinkManagerClient>,
+    clients: FrameSinkClients,
+}
+
+impl GpuChannelHost {
+    /// What the GPU process sent to `destination`, read from `payload` as
+    /// the type the destination takes. An error is a bad message.
+    fn take(&mut self, destination: u32, payload: &mut impl Payload) -> Result<(), BadMessage> {
+        let _span = trace_event::trace_event!("GpuChannelHost::OnMessage");
+        match destination {
+            to_browser::HOST => {
+                let msg = payload.decode::<VizHostMsg>()?;
+                if let Some(host) = &self.host {
+                    host(msg);
+                }
+            }
+            to_browser::CLIENT => {
+                let ToClient { frame_sink_id, msg } = payload.decode::<ToClient>()?;
+                // A sink invalidated as Viz told its client: the client
+                // has gone with it.
+                if !self.clients.send(frame_sink_id, msg) {
+                    tracing::debug!(?frame_sink_id, "Viz told a sink with no client");
+                }
+            }
+            _ => return Err(BadMessage::Rejected),
+        }
+        Ok(())
+    }
+}
+
+impl Handler<Channel> for GpuChannelHost {
+    fn message(&mut self, mut message: Received<'_, Channel>) -> Result<(), BadMessage> {
+        let destination = message.destination();
+        self.take(destination, &mut message)
+    }
+
+    fn gone(&mut self, gone: Gone) {
+        let why = match gone {
+            // The browser closed it: Viz is shut down.
+            Gone::Closed => return,
+            Gone::PeerClosed => "the GPU process has gone",
+            Gone::BadMessage(_) => "the GPU process sent a bad message",
+            Gone::QueueFull => "the GPU process isn't reading what the browser sends it",
+        };
+        tracing::warn!(?gone, "{why}");
+        // Said once, as Viz's failure is: machopo ends.
+        if let Some(host) = self.host.take() {
+            host(VizHostMsg::GpuFailed(gpu_text(why)));
+        }
+    }
+}
+
+/// A message's payload, which the destination's type is read from: off the
+/// GPU process's channel, or handed in for one with nothing at the other
+/// end.
+trait Payload {
+    fn decode<T: DeserializeOwned>(&mut self) -> Result<T, BadMessage>;
+}
+
+impl Payload for Received<'_, Channel> {
+    fn decode<T: DeserializeOwned>(&mut self) -> Result<T, BadMessage> {
+        Received::decode(self)
+    }
+}
+
+/// Bytes handed in: with no channel, there are no regions, and what is
+/// large is in them.
+struct Inline<'a>(&'a [u8]);
+
+impl Payload for Inline<'_> {
+    fn decode<T: DeserializeOwned>(&mut self) -> Result<T, BadMessage> {
+        codec::decode(self.0, &mut NoRegions)
     }
 }
 
@@ -216,7 +502,7 @@ mod tests {
     fn copy(width: u32, height: u32, bytes: usize) -> CopyOutputResult {
         CopyOutputResult {
             size: Size::new(width, height),
-            pixels: vec![7; bytes].into(),
+            pixels: protocol::BoundedBigBuffer::try_new(vec![7; bytes]).unwrap(),
         }
     }
 
@@ -295,15 +581,12 @@ mod tests {
     /// reads what is sent it.
     #[test]
     fn the_host_starts_viz_as_the_launcher_says_and_ends_it() {
-        let (viz_tx, from_browser) = crossbeam_channel::unbounded();
         let (to_test, told) = crossbeam_channel::unbounded();
         let mut host = GpuHost::launch(
             GpuLauncher::InProcess {
                 make_renderer: Box::new(|| Err("no adapter".into())),
                 vsync: Box::new(viz::SoftwareVSyncSource::default_60hz()),
             },
-            viz_tx,
-            from_browser,
             VizInit {
                 root_frame_sink: FrameSinkId {
                     client_id: 0,
@@ -315,7 +598,9 @@ mod tests {
         )
         .unwrap();
         assert!(host.runs_viz());
-        assert!(matches!(told.recv(), Ok(VizHostMsg::GpuFailed(error)) if error == "no adapter"));
+        assert!(
+            matches!(told.recv(), Ok(VizHostMsg::GpuFailed(error)) if error.as_str() == "no adapter")
+        );
         host.shutdown();
         assert!(!host.runs_viz());
         assert!(
@@ -332,7 +617,6 @@ mod tests {
     /// time to be back first.
     #[test]
     fn a_host_dropped_waits_for_its_viz_to_end() {
-        let (viz_tx, from_browser) = crossbeam_channel::unbounded();
         let (to_test, told) = crossbeam_channel::unbounded();
         let (open, gate) = crossbeam_channel::bounded::<()>(0);
         let host = GpuHost::launch(
@@ -345,8 +629,6 @@ mod tests {
                 }),
                 vsync: Box::new(viz::SoftwareVSyncSource::default_60hz()),
             },
-            viz_tx,
-            from_browser,
             VizInit {
                 root_frame_sink: FrameSinkId {
                     client_id: 0,

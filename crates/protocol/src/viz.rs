@@ -1111,7 +1111,7 @@ pub struct BeginFrameArgs {
 }
 
 /// Browser -> Viz (`viz.mojom.DisplayPrivate`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, MaxWireLen)]
 pub enum DisplayMsg {
     /// The output surface (window) changed size, in physical pixels.
     Resize(Size),
@@ -1196,12 +1196,91 @@ impl std::fmt::Debug for FrameSinkClient {
     }
 }
 
+/// The most regions Viz's aggregated hit-test list has: four times what one
+/// frame may have ([`MAX_HIT_TEST_REGIONS`]), past which Viz stops adding
+/// (the regions behind are hit as the surface they are in).
+pub const MAX_AGGREGATED_HIT_TEST_REGIONS: usize = MAX_HIT_TEST_REGIONS * 4;
+
+/// Viz's aggregated hit-test regions
+/// (`VizHostMsg::AggregatedHitTestRegionListUpdated`), no more than
+/// [`MAX_AGGREGATED_HIT_TEST_REGIONS`]: shared, not copied, from Viz's
+/// thread to the browser's UI thread within a process, and refused past
+/// the limit when read from a GPU process.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct AggregatedHitTestRegions(Arc<[AggregatedHitTestRegion]>);
+
+impl AggregatedHitTestRegions {
+    /// `regions`, if there are no more than the limit.
+    pub fn new(regions: Arc<[AggregatedHitTestRegion]>) -> Option<Self> {
+        (regions.len() <= MAX_AGGREGATED_HIT_TEST_REGIONS).then_some(Self(regions))
+    }
+
+    pub fn into_regions(self) -> Arc<[AggregatedHitTestRegion]> {
+        self.0
+    }
+}
+
+impl std::ops::Deref for AggregatedHitTestRegions {
+    type Target = [AggregatedHitTestRegion];
+
+    fn deref(&self) -> &[AggregatedHitTestRegion] {
+        &self.0
+    }
+}
+
+/// Read as a list of the limit's length at most: a longer one is a GPU
+/// process's bad message.
+impl<'de> Deserialize<'de> for AggregatedHitTestRegions {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let regions = crate::BoundedVec::<
+            AggregatedHitTestRegion,
+            MAX_AGGREGATED_HIT_TEST_REGIONS,
+        >::deserialize(deserializer)?;
+        Ok(Self(Arc::from(regions.into_inner())))
+    }
+}
+
+/// Audited by hand, as its list's limit is its constructor's and its
+/// reader's: at most [`MAX_AGGREGATED_HIT_TEST_REGIONS`] regions, each as
+/// long as a region can be (`the_longest_hit_test_list_is_as_long_as_its_bound`).
+impl MaxWireLen for AggregatedHitTestRegions {
+    const MAX_WIRE_LEN: usize = list_max_wire_len(
+        MAX_AGGREGATED_HIT_TEST_REGIONS,
+        AggregatedHitTestRegion::MAX_WIRE_LEN,
+    );
+}
+
+/// The most bytes of text Viz tells the browser of its GPU: why it can't
+/// draw, and each of what its adapter says of itself. Longer is cut.
+pub const MAX_GPU_TEXT_BYTES: usize = 1024;
+
+/// Text Viz tells the browser of its GPU ([`MAX_GPU_TEXT_BYTES`] at most).
+pub type GpuText = crate::BoundedString<MAX_GPU_TEXT_BYTES>;
+
+/// `text` as Viz tells it the browser: cut to [`MAX_GPU_TEXT_BYTES`], at a
+/// character's end.
+pub fn gpu_text(text: &str) -> GpuText {
+    GpuText::try_new(crate::bounded::truncate_utf8_bytes(
+        text,
+        MAX_GPU_TEXT_BYTES,
+    ))
+    .unwrap_or_default()
+}
+
+/// The most bytes of pixels a copy of the output has: what one message
+/// holds (a little less than its limit, for the rest of it), 33 million
+/// pixels and more (an 8K screen's 7680 by 4320 is 33.2 million). Viz has
+/// no copy of a larger output, in a process of its own or not.
+pub const MAX_COPY_OUTPUT_BYTES: usize = crate::bounded::MAX_MESSAGE_WIRE_LEN - 1024;
+
 /// Viz -> browser (`viz.mojom.FrameSinkManagerClient`): what Viz tells the
 /// browser, each of a frame sink the browser registered. The browser, which
 /// keeps whose each sink is, takes it to them on its UI thread; one of a
 /// sink it doesn't know (invalidated already, or a number it never gave)
 /// is dropped.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, MaxWireLen)]
+#[wire_len(check_message_limit)]
 pub enum VizHostMsg {
     /// `OnFirstSurfaceActivation`: the sink's first frame has come, once
     /// for each time it is registered. What showed in its place may go.
@@ -1214,51 +1293,67 @@ pub enum VizHostMsg {
     /// hit-test regions changed. Sent before the `FrameTokenChanged` of the
     /// activation that changed them, so input that follows a frame token
     /// sees the new regions.
-    AggregatedHitTestRegionListUpdated(Arc<[AggregatedHitTestRegion]>),
+    /// @boundary size=bounded(676KiB); retain=none; auth=gpu-process
+    AggregatedHitTestRegionListUpdated(AggregatedHitTestRegions),
     /// The sink's process asked Viz for more shared images than it may
     /// have, which its compositor, keeping to its own tile memory, never
     /// does (Chromium's `mojo::ReportBadMessage`): the browser ends the
     /// process it has that sink in.
     BadMessage(FrameSinkId),
     /// The copy the request with this number asked for, of the next frame
-    /// drawn; `None` if the output can't be read back (Chromium's
+    /// drawn; `None` if the output can't be read back, or is larger than a
+    /// copy may be ([`MAX_COPY_OUTPUT_BYTES`]; Chromium's
     /// `CopyOutputResultSender`).
+    /// @boundary size=bounded(128MiB); retain=none; auth=gpu-process
     CopyOutputResult(CopyOutputRequestId, Option<CopyOutputResult>),
     /// Viz has no GPU device that draws, and draws nothing more: none
     /// could be made, or a lost one's next one can't draw (Chromium's GPU
     /// process ends itself so, `GpuHostImpl::DidFailInitialize`). The
     /// browser ends as closing it does.
-    GpuFailed(String),
+    /// @boundary size=bounded(1KiB); retain=none; auth=gpu-process
+    GpuFailed(GpuText),
     /// The GPU Viz draws with: once it has a device, and again each time it
     /// takes a new one (Chromium's `GpuHostImpl::DidInitialize`).
+    /// @boundary size=bounded(5KiB); retain=none; auth=gpu-process
     GpuInfo(GpuInfo),
 }
 
 /// `viz::CopyOutputResult`: the output as drawn, in physical pixels.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, MaxWireLen)]
 pub struct CopyOutputResult {
     pub size: Size,
     /// RGBA8, premultiplied, tightly packed: `size`'s width times its
     /// height times 4 bytes, which the browser checks.
-    pub pixels: BigBuffer,
+    pub pixels: crate::BoundedBigBuffer<MAX_COPY_OUTPUT_BYTES>,
+}
+
+impl CopyOutputResult {
+    /// A copy of `size` whose pixels are `pixels`; `None` if they are more
+    /// than a copy may have ([`MAX_COPY_OUTPUT_BYTES`]).
+    pub fn new(size: Size, pixels: impl Into<BigBuffer>) -> Option<Self> {
+        Some(Self {
+            size,
+            pixels: crate::BoundedBigBuffer::try_new(pixels).ok()?,
+        })
+    }
 }
 
 /// The GPU Viz draws with, as its adapter says (Chromium's
 /// `gpu::GPUInfo::GPUDevice`, with what else machopo knows of it).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct GpuInfo {
     /// PCI ids; 0 where the platform has none.
     pub vendor_id: u32,
     pub device_id: u32,
     /// The adapter's name.
-    pub device_string: String,
+    pub device_string: GpuText,
     /// The driver's name, and its version or what else it says of itself.
-    pub driver_vendor: String,
-    pub driver_version: String,
+    pub driver_vendor: GpuText,
+    pub driver_version: GpuText,
     /// What kind of adapter: integrated, discrete, a CPU...
-    pub adapter_type: String,
+    pub adapter_type: GpuText,
     /// The graphics API drawn with: Vulkan, Metal, DX12...
-    pub backend: String,
+    pub backend: GpuText,
 }
 
 /// Everything the Viz thread receives. In Chromium these arrive on separate
@@ -1290,6 +1385,129 @@ pub enum VizMsg {
     },
 }
 
+/// The browser's way to Viz (Chromium's `HostFrameSinkManager`'s
+/// `mojom::FrameSinkManager` remote, and the GPU process's channel under
+/// it), from any of its threads, without waiting: Viz's queue when Viz is
+/// threads of the browser's process, where the message is moved; the
+/// channel to the GPU process when it is a process of its own, where it is
+/// written by the sending thread (`crate::gpu_channel`). A client's end
+/// that comes with a sink (`VizMsg::RegisterFrameSinkId`) doesn't cross: it
+/// stays in the browser, in the table the GPU process's messages for the
+/// sink's client are taken to by ([`FrameSinkClients`]).
+#[derive(Clone)]
+pub struct VizSender(VizWay);
+
+#[derive(Clone)]
+enum VizWay {
+    Queue(crossbeam_channel::Sender<VizMsg>),
+    Channel {
+        link: ChannelLink,
+        clients: FrameSinkClients,
+    },
+}
+
+impl VizSender {
+    /// Over the channel to a GPU process whose end `link` is; the clients'
+    /// ends it is sent go to `clients`.
+    pub fn over(link: ChannelLink, clients: FrameSinkClients) -> Self {
+        Self(VizWay::Channel { link, clients })
+    }
+
+    /// Sends `msg` to Viz. Fails once Viz has gone, or the way to it, or if
+    /// the channel refuses the message; it is dropped. A client's end it
+    /// brings is kept for the sink before the message goes, so the first
+    /// message Viz tells the client finds it, and let go when the sink is
+    /// invalidated.
+    pub fn send(&self, msg: VizMsg) -> Result<(), SendError> {
+        match &self.0 {
+            VizWay::Queue(viz) => viz.send(msg).map_err(|_| SendError::Gone),
+            VizWay::Channel { link, clients } => {
+                let invalidated = match &msg {
+                    VizMsg::InvalidateFrameSinkId(sink) => Some(*sink),
+                    _ => None,
+                };
+                let Some((wire, client)) = crate::gpu_channel::ToGpu::from_viz_msg(msg) else {
+                    tracing::error!("a shared image larger than a tile doesn't cross");
+                    return Err(SendError::Refused);
+                };
+                let registered = client.map(|(sink, client)| {
+                    clients.insert(sink, client);
+                    sink
+                });
+                let sent = send_over(link, crate::gpu_channel::to_gpu::VIZ, &wire);
+                if let Some(sink) = invalidated.or(registered.filter(|_| sent.is_err())) {
+                    clients.remove(sink);
+                }
+                sent
+            }
+        }
+    }
+}
+
+/// Viz as threads of the browser's process, whose queue `viz` is.
+impl From<crossbeam_channel::Sender<VizMsg>> for VizSender {
+    fn from(viz: crossbeam_channel::Sender<VizMsg>) -> Self {
+        Self(VizWay::Queue(viz))
+    }
+}
+
+impl std::fmt::Debug for VizSender {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.0 {
+            VizWay::Queue(_) => "VizSender(queue)",
+            VizWay::Channel { .. } => "VizSender(channel)",
+        })
+    }
+}
+
+/// The clients' ends of the sinks registered with a GPU process, by sink,
+/// in the browser (Chromium's GPU process holds each client's
+/// `CompositorFrameSinkClient` remote; here the end is the browser's, and
+/// what the GPU process tells a client comes to the browser with the
+/// sink's number). Kept by [`VizSender`] as it sends the sink, read by the
+/// browser's IO thread as the GPU process's messages come: shared between
+/// them, so in a lock, taken once a message and never held while one is
+/// sent.
+#[derive(Clone, Default)]
+pub struct FrameSinkClients(
+    Arc<std::sync::Mutex<std::collections::HashMap<FrameSinkId, FrameSinkClient>>>,
+);
+
+impl FrameSinkClients {
+    fn clients(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<FrameSinkId, FrameSinkClient>> {
+        // A thread that panicked holding it left a whole map: nothing is
+        // half done between taking it and letting it go.
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn insert(&self, sink: FrameSinkId, client: FrameSinkClient) {
+        self.clients().insert(sink, client);
+    }
+
+    fn remove(&self, sink: FrameSinkId) {
+        self.clients().remove(&sink);
+    }
+
+    /// Tells `sink`'s client `msg`; `false` if it has none (the sink was
+    /// invalidated, or never registered), and the message is dropped.
+    pub fn send(&self, sink: FrameSinkId, msg: CompositorFrameSinkClientMsg) -> bool {
+        let client = self.clients().get(&sink).cloned();
+        client.is_some_and(|client| {
+            client.send(msg);
+            true
+        })
+    }
+
+    /// Whether `sink` has a client here.
+    pub fn contains(&self, sink: FrameSinkId) -> bool {
+        self.clients().contains_key(&sink)
+    }
+}
+
 /// A client's way to its `CompositorFrameSink` in Viz (a
 /// `mojom::CompositorFrameSink` remote, which the browser's
 /// `FrameSinkManager` binds to the client's `FrameSinkId`): the browser
@@ -1302,11 +1520,12 @@ pub struct CompositorFrameSinkSender(Way);
 
 #[derive(Clone)]
 enum Way {
-    /// A client in the browser's process: the message is moved. `None`
-    /// while held as a process-level template before [`for_sink`] binds it.
+    /// A client in the browser's process: the message goes by the
+    /// browser's way to Viz. `None` while held as a process-level template
+    /// before [`for_sink`] binds it.
     Local {
         frame_sink_id: Option<FrameSinkId>,
-        viz: crossbeam_channel::Sender<VizMsg>,
+        viz: VizSender,
     },
     /// A renderer in a process of its own: the message is written to its
     /// channel in a [`ToSink`] envelope once [`for_sink`] binds a sink.
@@ -1335,20 +1554,20 @@ pub struct ToSink {
 }
 
 impl CompositorFrameSinkSender {
-    /// For the browser: `frame_sink_id`'s way to Viz, at `viz`.
-    pub fn new(frame_sink_id: FrameSinkId, viz: crossbeam_channel::Sender<VizMsg>) -> Self {
+    /// For the browser: `frame_sink_id`'s way to Viz, by `viz`.
+    pub fn new(frame_sink_id: FrameSinkId, viz: impl Into<VizSender>) -> Self {
         Self(Way::Local {
             frame_sink_id: Some(frame_sink_id),
-            viz,
+            viz: viz.into(),
         })
     }
 
     /// Process-level factory for a renderer in the browser's process:
     /// unbound until [`for_sink`](Self::for_sink) binds a local root's sink.
-    pub fn local_factory(viz: crossbeam_channel::Sender<VizMsg>) -> Self {
+    pub fn local_factory(viz: impl Into<VizSender>) -> Self {
         Self(Way::Local {
             frame_sink_id: None,
-            viz,
+            viz: viz.into(),
         })
     }
 
@@ -1394,9 +1613,7 @@ impl CompositorFrameSinkSender {
             Way::Local {
                 frame_sink_id: Some(frame_sink_id),
                 viz,
-            } => viz
-                .send(VizMsg::FrameSink(*frame_sink_id, msg))
-                .map_err(|_| SendError::Gone),
+            } => viz.send(VizMsg::FrameSink(*frame_sink_id, msg)),
             Way::Channel(link, Some(frame_sink_id)) => {
                 let to_sink = ToSink {
                     frame_sink_id: *frame_sink_id,
@@ -1630,6 +1847,29 @@ mod tests {
     /// it is counted. A frame's passes but its root have no quads, so
     /// their lists' lengths take a byte each, not the most a frame's quads
     /// can make them.
+    /// Viz's longest aggregated hit-test list, each region as long as one
+    /// can be, is as long as the list's bound.
+    #[test]
+    fn the_longest_hit_test_list_is_as_long_as_its_bound() {
+        let region = AggregatedHitTestRegion {
+            frame_sink_id: FrameSinkId {
+                client_id: u32::MAX,
+                sink_id: u32::MAX,
+            },
+            flags: HitTestFlags::ASK,
+            rect: RectF::default(),
+            child_count: u32::MAX,
+            transform: Transform::IDENTITY,
+            device_scale_factor: 1.0,
+            sorting_context_id: u32::MAX,
+        };
+        assert_eq!(wire_len(&region), AggregatedHitTestRegion::MAX_WIRE_LEN);
+        let longest =
+            AggregatedHitTestRegions::new(Arc::from(vec![region; MAX_AGGREGATED_HIT_TEST_REGIONS]))
+                .unwrap();
+        assert_eq!(wire_len(&longest), AggregatedHitTestRegions::MAX_WIRE_LEN);
+    }
+
     #[test]
     fn a_frame_at_every_limit_is_as_long_as_its_bound() {
         let quad = DrawQuad {

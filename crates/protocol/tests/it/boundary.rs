@@ -12,6 +12,7 @@ use serde::de::DeserializeOwned;
 use protocol::blob::{BlobClientEvent, BlobHostRequest};
 use protocol::bounded::{MAX_MESSAGE_WIRE_LEN, ROUTED_ENVELOPE_MAX_LEN, WireBudgetError};
 use protocol::broadcast_channel::{BroadcastChannelEvent, BroadcastChannelHostRequest};
+use protocol::gpu_channel::{GpuInit, ToClient, ToGpu};
 use protocol::indexed_db::{
     BoundedIdbDatabases, BoundedIdbMetadata, BoundedIdbName, BoundedIdbOp, BoundedIdbOpResult,
     BoundedIdbScope, IdbClientEvent, IdbHostRequest, IdbKeyPath, IdbKeyRange, IdbString,
@@ -26,9 +27,12 @@ use protocol::renderer::{
     RendererMsg, Routed, TextInputState,
 };
 use protocol::viz::{
-    AggregatedHitTestRegion, BeginFrameArgs, CompositorFrameSinkClientMsg, CompositorFrameSinkMsg,
-    CopyOutputRequestId, CopyOutputResult, FrameSinkId, GpuInfo, HitTestFlags, LocalSurfaceId,
-    Mailbox, SharedImageLimits, ToSink, VizHostMsg, VizInit, VizMsg,
+    AggregatedHitTestRegion, AggregatedHitTestRegions, BeginFrameArgs,
+    CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, CopyOutputRequestId, CopyOutputResult,
+    DisplayMsg, FrameSinkClient, FrameSinkId, GpuInfo, HitTestFlags, LocalSurfaceId,
+    MAX_AGGREGATED_HIT_TEST_REGIONS, MAX_COPY_OUTPUT_BYTES, MAX_GPU_TEXT_BYTES,
+    MAX_SHARED_IMAGE_BYTES, Mailbox, SharedImageLimits, ToSink, VizHostMsg, VizInit, VizMsg,
+    gpu_text,
 };
 use protocol::webdriver::WebDriverCommand;
 use protocol::websocket::{WebSocketClientEvent, WebSocketHostRequest};
@@ -73,10 +77,15 @@ fn the_messages_across_the_boundary_can_be_serialized() {
     // Viz -> the client, by the client's end.
     crosses_wire::<CompositorFrameSinkClientMsg>();
     // Viz -> browser.
-    crosses::<VizHostMsg>();
+    crosses_wire::<VizHostMsg>();
     crosses_wire::<CopyOutputRequestId>();
     // Browser -> Viz, as it starts.
     crosses_wire::<VizInit>();
+    // Browser <-> a GPU process.
+    crosses_wire::<GpuInit>();
+    crosses_wire::<ToGpu>();
+    crosses_wire::<ToClient>();
+    crosses_wire::<DisplayMsg>();
     // In-process browser <-> Viz queue (holds the clients' ends, which are
     // `#[serde(skip)]`).
     crosses::<VizMsg>();
@@ -119,29 +128,214 @@ fn what_viz_tells_the_client_and_the_browser_round_trips() {
     for msg in [
         VizHostMsg::FirstSurfaceActivation(sink),
         VizHostMsg::FrameTokenChanged(sink, 42, local_surface_id),
-        VizHostMsg::AggregatedHitTestRegionListUpdated(std::sync::Arc::from([region, region])),
+        VizHostMsg::AggregatedHitTestRegionListUpdated(
+            AggregatedHitTestRegions::new(std::sync::Arc::from([region, region])).unwrap(),
+        ),
         VizHostMsg::BadMessage(sink),
         VizHostMsg::CopyOutputResult(
             CopyOutputRequestId(7),
-            Some(CopyOutputResult {
-                size: gfx::Size::new(2, 1),
-                pixels: vec![1, 2, 3, 4, 5, 6, 7, 8].into(),
-            }),
+            CopyOutputResult::new(gfx::Size::new(2, 1), vec![1, 2, 3, 4, 5, 6, 7, 8]),
         ),
         VizHostMsg::CopyOutputResult(CopyOutputRequestId(8), None),
-        VizHostMsg::GpuFailed("no adapter".into()),
+        VizHostMsg::GpuFailed(gpu_text("no adapter")),
         VizHostMsg::GpuInfo(GpuInfo {
             vendor_id: 0x1002,
             device_id: 0x150e,
-            device_string: "AMD Radeon 890M".into(),
-            driver_vendor: "radv".into(),
-            driver_version: "Mesa".into(),
-            adapter_type: "IntegratedGpu".into(),
-            backend: "Vulkan".into(),
+            device_string: gpu_text("AMD Radeon 890M"),
+            driver_vendor: gpu_text("radv"),
+            driver_version: gpu_text("Mesa"),
+            adapter_type: gpu_text("IntegratedGpu"),
+            backend: gpu_text("Vulkan"),
         }),
     ] {
         assert_eq!(round_trip(&msg), msg);
     }
+}
+
+/// What a GPU process tells the browser past its limits isn't read: a
+/// hit-test list longer than Viz makes one, text longer than Viz cuts its
+/// own to.
+#[test]
+fn what_viz_tells_the_browser_past_its_limits_isnt_read() {
+    let region = AggregatedHitTestRegion {
+        frame_sink_id: FrameSinkId {
+            client_id: 1,
+            sink_id: 1,
+        },
+        flags: HitTestFlags::MINE,
+        rect: gfx::RectF::default(),
+        child_count: 0,
+        transform: gfx::Transform::IDENTITY,
+        device_scale_factor: 1.0,
+        sorting_context_id: 0,
+    };
+    let regions = vec![region; MAX_AGGREGATED_HIT_TEST_REGIONS];
+    let longest = VizHostMsg::AggregatedHitTestRegionListUpdated(
+        AggregatedHitTestRegions::new(std::sync::Arc::from(regions.clone())).unwrap(),
+    );
+    assert_eq!(round_trip(&longest), longest);
+    let mut longer = regions;
+    longer.push(region);
+    assert!(AggregatedHitTestRegions::new(std::sync::Arc::from(longer.clone())).is_none());
+    let wire = encode(&Unchecked::HitTest(longer));
+    assert!(decode::<VizHostMsg>(&wire).is_err());
+
+    let longest = "é".repeat(MAX_GPU_TEXT_BYTES / 2);
+    assert_eq!(gpu_text(&longest).as_str(), longest);
+    assert_eq!(gpu_text(&format!("{longest}é")).as_str(), longest);
+    // Cut at a character's end.
+    assert_eq!(
+        gpu_text(&format!("a{longest}")).len(),
+        MAX_GPU_TEXT_BYTES - 1
+    );
+    let wire = encode(&Unchecked::GpuFailed(format!("{longest}é")));
+    assert!(decode::<VizHostMsg>(&wire).is_err());
+    let wire = encode(&Unchecked::GpuFailed(longest.clone()));
+    assert_eq!(
+        decode::<VizHostMsg>(&wire).unwrap(),
+        VizHostMsg::GpuFailed(gpu_text(&longest))
+    );
+
+    // A copy's pixels are no more than a message holds: an output past
+    // them has no copy.
+    let size = gfx::Size::new(1, 1);
+    assert!(CopyOutputResult::new(size, vec![0; MAX_COPY_OUTPUT_BYTES]).is_some());
+    assert!(CopyOutputResult::new(size, vec![0; MAX_COPY_OUTPUT_BYTES + 1]).is_none());
+}
+
+/// `VizHostMsg`'s variants as they are on the wire, without their limits:
+/// what a GPU process that doesn't keep to them sends.
+#[derive(Serialize)]
+enum Unchecked {
+    #[expect(
+        dead_code,
+        reason = "a variant before the ones sent, for their indices"
+    )]
+    FirstSurfaceActivation,
+    #[expect(
+        dead_code,
+        reason = "a variant before the ones sent, for their indices"
+    )]
+    FrameTokenChanged,
+    HitTest(Vec<AggregatedHitTestRegion>),
+    #[expect(
+        dead_code,
+        reason = "a variant before the ones sent, for their indices"
+    )]
+    BadMessage,
+    #[expect(
+        dead_code,
+        reason = "a variant before the ones sent, for their indices"
+    )]
+    CopyOutputResult,
+    GpuFailed(String),
+}
+
+/// `value`, encoded as a message is.
+fn encode<T: Serialize>(value: &T) -> Vec<u8> {
+    let mut wire = Vec::new();
+    ipc::codec::encode(value, &mut ipc::codec::NoRegions, &mut wire).unwrap();
+    wire
+}
+
+fn decode<T: DeserializeOwned>(wire: &[u8]) -> Result<T, ipc::core::frame::BadMessage> {
+    ipc::codec::decode(wire, &mut ipc::codec::NoRegions)
+}
+
+/// A message to Viz crosses to a GPU process as it is but a sink's
+/// client's end, which stays in the browser, and a shared image's pixels,
+/// which go as bytes; read there, it is the message again, with the
+/// GPU process's own client's end.
+#[test]
+fn what_the_browser_tells_a_gpu_process_is_its_message() {
+    let sink = FrameSinkId {
+        client_id: 2,
+        sink_id: 5,
+    };
+    let other = FrameSinkId {
+        client_id: 3,
+        sink_id: 1,
+    };
+    let across = |msg: VizMsg| {
+        let (wire, client) = ToGpu::from_viz_msg(msg).unwrap();
+        let read: ToGpu = round_trip(&wire);
+        let mut made_for = None;
+        let msg = read.into_viz_msg(|sink| {
+            made_for = Some(sink);
+            FrameSinkClient::new(|_| {})
+        });
+        (msg, client.map(|(sink, _)| sink), made_for)
+    };
+    let (msg, kept, made) = across(VizMsg::RegisterFrameSinkId(
+        sink,
+        protocol::viz::ChildProcessId::BROWSER,
+        FrameSinkClient::new(|_| {}),
+    ));
+    assert!(matches!(msg, VizMsg::RegisterFrameSinkId(s, _, _) if s == sink));
+    assert_eq!((kept, made), (Some(sink), Some(sink)));
+    let (msg, kept, made) = across(VizMsg::FrameSink(
+        sink,
+        CompositorFrameSinkMsg::CreateSharedImage {
+            mailbox: Mailbox(9),
+            size: gfx::Size::new(1, 2),
+            pixels: protocol::RegionBuffer::from(bytes::Bytes::from_static(&[1; 8])),
+        },
+    ));
+    assert!(matches!(
+        msg,
+        VizMsg::FrameSink(s, CompositorFrameSinkMsg::CreateSharedImage { mailbox: Mailbox(9), size, pixels })
+            if s == sink
+                && size == gfx::Size::new(1, 2)
+                && pixels.as_bytes().is_some_and(|bytes| bytes[..] == [1; 8])
+    ));
+    assert_eq!((kept, made), (None, None));
+    for (msg, expected) in [
+        (
+            VizMsg::FrameSink(sink, CompositorFrameSinkMsg::SetNeedsBeginFrame(true)),
+            "FrameSink",
+        ),
+        (
+            VizMsg::Display(DisplayMsg::RequestCopyOfOutput(CopyOutputRequestId(3))),
+            "Display",
+        ),
+        (VizMsg::InvalidateFrameSinkId(sink), "InvalidateFrameSinkId"),
+        (
+            VizMsg::RegisterFrameSinkHierarchy {
+                parent: other,
+                child: sink,
+            },
+            "RegisterFrameSinkHierarchy",
+        ),
+        (
+            VizMsg::UnregisterFrameSinkHierarchy {
+                parent: other,
+                child: sink,
+            },
+            "UnregisterFrameSinkHierarchy",
+        ),
+    ] {
+        let before = format!("{msg:?}");
+        let (msg, kept, made) = across(msg);
+        assert_eq!(format!("{msg:?}"), before);
+        assert!(before.starts_with(expected));
+        assert_eq!((kept, made), (None, None));
+    }
+    // A shared image larger than a tile doesn't cross.
+    assert!(
+        ToGpu::from_viz_msg(VizMsg::FrameSink(
+            sink,
+            CompositorFrameSinkMsg::CreateSharedImage {
+                mailbox: Mailbox(10),
+                size: gfx::Size::new(1, 1),
+                pixels: protocol::RegionBuffer::from(bytes::Bytes::from(vec![
+                    0;
+                    MAX_SHARED_IMAGE_BYTES
+                        + 1
+                ])),
+            },
+        ))
+        .is_none()
+    );
 }
 
 #[test]

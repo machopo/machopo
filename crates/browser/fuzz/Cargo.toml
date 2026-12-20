@@ -13,7 +13,8 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 browser = { path = ".." }
 # What the checks name besides `browser` (`tests/it/renderer_message_fuzz.rs`,
-# `tests/it/compromised_renderer_fuzz.rs` and what they share).
+# `tests/it/compromised_renderer_fuzz.rs`, `tests/it/gpu_message_fuzz.rs` and
+# what they share).
 base = { path = "../../base" }
 gfx = { path = "../../gfx" }
 ipc = { path = "../../ipc" }
@@ -34,6 +35,13 @@ bench = false
 [[bin]]
 name = "compromised_renderer"
 path = "fuzz_targets/compromised_renderer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gpu_message"
+path = "fuzz_targets/gpu_message.rs"
 test = false
 doc = false
 bench = false

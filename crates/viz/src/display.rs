@@ -1174,10 +1174,7 @@ mod tests {
     }
 
     fn copy_of(color: [u8; 4]) -> Option<CopyOutputResult> {
-        Some(CopyOutputResult {
-            size: Size::new(2, 1),
-            pixels: color.repeat(2).into(),
-        })
+        CopyOutputResult::new(Size::new(2, 1), color.repeat(2))
     }
 
     /// A closed tab's surface goes, and what is left is drawn again.

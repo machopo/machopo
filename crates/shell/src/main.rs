@@ -57,6 +57,7 @@ usage: machopo [--ui-layout LAYOUT] [--ui-theme THEME] [--scale F] [--test-fonts
            [--num-raster-threads N] [--num-style-threads N]
            [--num-image-decode-threads N] [--user-data-dir DIR]
            [--use-mock-keychain] [--single-process | --process-per-tab] [--no-sandbox]
+           [--in-process-gpu]
            [--remote-debugging-port PORT [--remote-allow-origins ORIGINS]]
            [URL|PATH]
        machopo --remote-debugging-pipe [--headless [--hang-timeout MS]
@@ -66,6 +67,7 @@ usage: machopo [--ui-layout LAYOUT] [--ui-theme THEME] [--scale F] [--test-fonts
            [--num-raster-threads N] [--num-style-threads N]
            [--num-image-decode-threads N] [--user-data-dir DIR]
            [--use-mock-keychain] [--single-process | --process-per-tab] [--no-sandbox]
+           [--gpu-process | --in-process-gpu]
            [--remote-debugging-port PORT [--remote-allow-origins ORIGINS]]
 
 Options that take a value take it as --name VALUE or --name=VALUE.";
@@ -109,7 +111,14 @@ Options:
                       as Chromium's switch: a tab's, and the one each site
                       of its iframes has. They are then outside the
                       operating system's sandbox, and no site is kept from
-                      another's memory.
+                      another's memory. Viz is threads of it too.
+  --gpu-process       Viz, which draws what the tabs and the UI show, is a
+                      process of its own (machopo started again with
+                      --type=gpu). Only with --remote-debugging-pipe
+                      --headless for now: a window's can't show what it
+                      draws yet.
+  --in-process-gpu    Viz is threads of machopo's own process, as
+                      Chromium's switch. The default.
   --no-sandbox        A renderer process isn't put in the operating
                       system's sandbox, as Chromium's switch: a page that
                       takes over its renderer then has what machopo has.
@@ -301,6 +310,9 @@ struct Args {
     /// Not `--single-process`: each tab's renderer is a process of its
     /// own.
     process_per_tab: bool,
+    /// `--gpu-process` (`true`), `--in-process-gpu` or `--single-process`
+    /// (`false`); `None`: the platform's default.
+    gpu_process: Option<bool>,
     /// `--no-sandbox`: the renderer processes aren't put in a sandbox.
     no_sandbox: bool,
     /// `--allow-third-party-modules`: a renderer process may load DLLs
@@ -378,6 +390,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
     let mut single_process = false;
     let mut process_per_tab = false;
     let mut no_sandbox = false;
+    let mut gpu_process_switch = false;
+    let mut in_process_gpu = false;
     let mut allow_third_party_modules = false;
     let mut remote_debugging_port = None;
     let mut remote_allow_origins = None;
@@ -452,6 +466,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
             }
             "--single-process" => single_process = true,
             "--process-per-tab" => process_per_tab = true,
+            "--gpu-process" => gpu_process_switch = true,
+            "--in-process-gpu" => in_process_gpu = true,
             "--no-sandbox" => no_sandbox = true,
             "--allow-third-party-modules" => allow_third_party_modules = true,
             "--remote-debugging-pipe" => pipe = true,
@@ -533,6 +549,23 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
     }
     // A process a tab unless told otherwise, as Chromium.
     let process_per_tab = !single_process;
+    if gpu_process_switch && in_process_gpu {
+        return Err(
+            "--gpu-process and --in-process-gpu say opposite things: give one of them".into(),
+        );
+    }
+    if gpu_process_switch && single_process {
+        return Err(
+            "--single-process keeps Viz in machopo's own process too: it and --gpu-process say \
+             opposite things"
+                .into(),
+        );
+    }
+    let gpu_process = if gpu_process_switch {
+        Some(true)
+    } else {
+        (in_process_gpu || single_process).then_some(false)
+    };
     if pipe && ui_layout.is_some() {
         return Err(
             "--ui-layout only applies to a window: what drives the pipe starts horizontal, so \
@@ -604,6 +637,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
         num_style_threads,
         num_image_decode_threads,
         process_per_tab,
+        gpu_process,
         no_sandbox,
         allow_third_party_modules,
         remote_debugging,
@@ -808,6 +842,32 @@ fn sandbox_warning(no_sandbox: bool, process_per_tab: bool) -> Option<&'static s
 /// the browser's with this process's id after it: a trace is one
 /// process's, and two writing one file would spoil it. The two are on one
 /// clock, the machine's.
+/// The GPU process: its log and its trace (a file of its own, as a
+/// renderer process's is), then Viz until its browser goes. It has no
+/// sandbox yet.
+fn gpu_process() -> ExitCode {
+    let file = std::env::var_os("MACHOPO_TRACE").map(|file| {
+        let mut file = file;
+        file.push(format!(".{}", std::process::id()));
+        std::path::PathBuf::from(file)
+    });
+    let opened = file.as_deref().and_then(open_trace);
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| DEFAULT_LOG_FILTER.into());
+    let log_records = filter
+        .max_level_hint()
+        .unwrap_or(LevelFilter::TRACE)
+        .as_log();
+    // Ended, and its last events written, as the process ends.
+    let (trace, trace_end) = start_trace_into(opened);
+    tracing_subscriber::registry()
+        .with(log_layer(filter))
+        .with(trace)
+        .init();
+    tracing_log::log::set_max_level(log_records);
+    end(shell::gpu_main(), trace_end);
+}
+
 fn renderer_process() -> ExitCode {
     // What it writes is opened first, while it has the file system:
     // its census's file, a file of its own as its trace is, and its
@@ -871,6 +931,7 @@ fn main() -> ExitCode {
     let first = std::env::args_os().nth(1);
     match first.as_deref().and_then(std::ffi::OsStr::to_str) {
         Some(shell::RENDERER_PROCESS_SWITCH) => return renderer_process(),
+        Some(shell::GPU_PROCESS_SWITCH) => return gpu_process(),
         Some(shell::renderer_sandbox::PROBE_SWITCH) => {
             shell::renderer_sandbox::probe(std::env::args_os().skip(2))
         }
@@ -888,6 +949,19 @@ fn main() -> ExitCode {
         }
         Err(e) => {
             eprintln!("machopo: {e}\n\n{USAGE}\n\nRun machopo --help for the details.");
+            return ExitCode::from(2);
+        }
+    };
+    // Viz as a GPU process of its own: this executable again. A window's
+    // can't show what it draws yet, which is said rather than drawn
+    // another way.
+    let gpu_process = match gpu_executable(
+        args.gpu_process.unwrap_or(shell::GPU_PROCESS_BY_DEFAULT),
+        args.pipe.as_ref().is_some_and(|pipe| pipe.headless),
+    ) {
+        Ok(gpu_process) => gpu_process,
+        Err(e) => {
+            eprintln!("machopo: {e}");
             return ExitCode::from(2);
         }
     };
@@ -987,6 +1061,7 @@ fn main() -> ExitCode {
                     input: limit,
                     commit: limit,
                 }),
+                gpu_process,
                 ..Default::default()
             },
         ),
@@ -1014,6 +1089,25 @@ fn main() -> ExitCode {
         }
     };
     end(code, trace_end)
+}
+
+/// The executable a GPU process is started from, when Viz is one
+/// (`gpu_process`): this one, as it was started. Only a window without the
+/// platform's (`headless`) has one for now.
+fn gpu_executable(gpu_process: bool, headless: bool) -> Result<Option<PathBuf>, String> {
+    if !gpu_process {
+        return Ok(None);
+    }
+    if !headless {
+        return Err(
+            "--gpu-process: a window's GPU process can't show what it draws on this platform \
+             yet; --remote-debugging-pipe --headless runs one"
+                .into(),
+        );
+    }
+    std::env::current_exe()
+        .map(Some)
+        .map_err(|e| format!("--gpu-process: this executable's path: {e}"))
 }
 
 /// The pipe this process was started with, for `--remote-debugging-pipe`
@@ -1194,6 +1288,30 @@ mod tests {
             Some(std::env::current_dir().unwrap().join("profile"))
         );
         assert_eq!(profile_dir(&piped), Some(absolute));
+    }
+
+    /// Viz is a GPU process of its own or threads of machopo's as the
+    /// switches say, the platform's default without them; the switches
+    /// that say opposite things are refused, and a window can't have one
+    /// yet.
+    #[test]
+    fn where_viz_runs() {
+        assert_eq!(run(&[]).gpu_process, None);
+        assert_eq!(run(&["--gpu-process"]).gpu_process, Some(true));
+        assert_eq!(run(&["--in-process-gpu"]).gpu_process, Some(false));
+        assert_eq!(run(&["--single-process"]).gpu_process, Some(false));
+        assert!(parse(&["--gpu-process", "--in-process-gpu"]).is_err());
+        assert!(parse(&["--gpu-process", "--single-process"]).is_err());
+        assert!(help().contains("--gpu-process"));
+        assert!(help().contains("--in-process-gpu"));
+
+        assert_eq!(gpu_executable(false, false), Ok(None));
+        assert_eq!(gpu_executable(false, true), Ok(None));
+        assert!(gpu_executable(true, false).is_err());
+        assert_eq!(
+            gpu_executable(true, true),
+            Ok(Some(std::env::current_exe().unwrap()))
+        );
     }
 
     #[test]

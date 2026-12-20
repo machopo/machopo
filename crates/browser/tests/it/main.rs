@@ -21,6 +21,8 @@ mod devtools_session;
 mod dom_storage;
 mod fake_renderer;
 mod fullscreen;
+mod gpu_message_fuzz;
+mod gpu_process;
 mod hsts;
 mod loaders;
 mod message_generator;

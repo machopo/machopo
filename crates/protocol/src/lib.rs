@@ -60,6 +60,7 @@ pub mod content_security_policy;
 pub mod control_channel;
 pub mod devtools_network;
 pub mod font;
+pub mod gpu_channel;
 pub mod header_list;
 pub mod indexed_db;
 pub mod input;
@@ -81,12 +82,12 @@ pub mod websocket;
 pub use big_buffer::BigBuffer;
 pub use bounded::{
     BLOCKED_URL, BoundedBigBuffer, BoundedFrameName, BoundedHistoryBlobs, BoundedHistoryState,
-    BoundedRelayBuffer, BoundedSrcdoc, BoundedStorageString, BoundedString, BoundedTitle,
-    BoundedUrl, BoundedVec, BoundedWire, FailedSubresourceList, MAX_FAILED_SUBRESOURCE_URL_BYTES,
-    MAX_FAILED_SUBRESOURCES, MAX_FRAME_NAME_BYTES, MAX_HISTORY_STATE_BLOBS,
-    MAX_HISTORY_STATE_BYTES, MAX_SESSION_HISTORY_ENTRIES, MAX_SRCDOC_BYTES,
-    MAX_STORAGE_ENTRY_UTF8_BYTES, MAX_TITLE_UTF8_BYTES, MAX_TITLE_UTF16_UNITS, MAX_URL_BYTES,
-    MaxWireLen, TooLong, WireBudgetError, blocked_url, bounded_failed_subresources,
+    BoundedRelayBuffer, BoundedSharedBuffer, BoundedSrcdoc, BoundedStorageString, BoundedString,
+    BoundedTitle, BoundedUrl, BoundedVec, BoundedWire, FailedSubresourceList,
+    MAX_FAILED_SUBRESOURCE_URL_BYTES, MAX_FAILED_SUBRESOURCES, MAX_FRAME_NAME_BYTES,
+    MAX_HISTORY_STATE_BLOBS, MAX_HISTORY_STATE_BYTES, MAX_SESSION_HISTORY_ENTRIES,
+    MAX_SRCDOC_BYTES, MAX_STORAGE_ENTRY_UTF8_BYTES, MAX_TITLE_UTF8_BYTES, MAX_TITLE_UTF16_UNITS,
+    MAX_URL_BYTES, MaxWireLen, TooLong, WireBudgetError, blocked_url, bounded_failed_subresources,
     bounded_frame_name, bounded_same_document_url, truncate_utf8_bytes, truncate_utf16_units,
     utf16_len_within,
 };

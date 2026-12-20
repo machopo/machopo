@@ -4,7 +4,7 @@ renderer 和 Browser、Viz、network service 之間常走的路：一個子資�
 
 吞吐量和延遲（一個大的 body 多快到頁面、一則小訊息來回多久）不在這裡，用 `bench.py ipc` 量（`docs/benchmarks.md`）。
 
-數字是 renderer 在自己的 process 時（`machopo` 的預設）的；renderer 是 Browser 的 thread 時（`--single-process`）沒有兩邊的 IO thread 那一站，訊息裡的位元組大多不複製，不一樣的地方寫在那一列。Chromium 那一欄是讀它的 main 的原始碼（2026-12-13）得來的，沒有量。
+數字是 renderer 在自己的 process 時（`machopo` 的預設）的；renderer 是 Browser 的 thread 時（`--single-process`）沒有兩邊的 IO thread 那一站，訊息裡的位元組大多不複製，不一樣的地方寫在那一列。Viz 是 Browser 的 thread 時（預設）的；`--gpu-process` 時 Viz 和 Browser 之間的每一則多經過一次通道（GPU process 的 IO thread，回來的經過 Browser 的 IO thread），renderer 給 Viz 的在 Browser 的 IO thread 上再編碼一次、新的 tile 的像素在那裡複製一次（renderer 直連 GPU process 之前）。Chromium 那一欄是讀它的 main 的原始碼（2026-12-13）得來的，沒有量。
 
 ## 怎麼數
 

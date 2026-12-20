@@ -519,6 +519,15 @@ impl From<Writer> for RegionBuffer {
     }
 }
 
+/// Any buffer, for a message within the process (a region a peer wrote,
+/// taken on to another thread): sent, it crosses only if it is a region
+/// this end wrote, as any other `RegionBuffer`.
+impl From<SharedBuffer> for RegionBuffer {
+    fn from(buffer: SharedBuffer) -> Self {
+        Self(buffer)
+    }
+}
+
 impl From<RegionBuffer> for SharedBuffer {
     fn from(buffer: RegionBuffer) -> Self {
         buffer.0

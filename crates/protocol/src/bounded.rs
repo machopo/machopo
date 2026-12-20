@@ -11,7 +11,8 @@
 //!
 //! Two tracks enforce message size bounds at compile time:
 //! - **Track 1 (independent per-field bounds)**: [`BoundedString`],
-//!   [`BoundedVec`], [`BoundedBigBuffer`], and [`BoundedRelayBuffer`].
+//!   [`BoundedVec`], [`BoundedBigBuffer`], [`BoundedSharedBuffer`] and
+//!   [`BoundedRelayBuffer`].
 //! - **Track 2 (joint-budget or recursive values)**: [`BoundedWire`] (pre-encoded
 //!   wire payload bounded as a whole, e.g. recursive JSON/WebDriver values) or
 //!   an audited manual `impl MaxWireLen` backed by a worst-case unit test for
@@ -29,7 +30,7 @@ use bytes::Bytes;
 use serde::de::{self, DeserializeOwned, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::{BigBuffer, RelayBuffer};
+use crate::{BigBuffer, RelayBuffer, SharedBuffer};
 
 /// Worst-case wire length of `Routed<M>`'s envelope (`Option<LocalFrameToken>`
 /// = 1-byte discriminant + 16-byte token). `ToSink`'s `FrameSinkId` (10 bytes)
@@ -879,6 +880,76 @@ impl<const MAX_BYTES: usize> MaxWireLen for BoundedBigBuffer<MAX_BYTES> {
     const MAX_WIRE_LEN: usize = codec_bytes_max_wire_len(MAX_BYTES);
 }
 
+/// [`SharedBuffer`] whose byte length is at most `MAX_BYTES` on both
+/// construction and deserialization: in a region of the channel's when one
+/// is free (a region a peer wrote, sent on again, is copied into one of
+/// this channel's), in the message otherwise.
+#[derive(Clone)]
+pub struct BoundedSharedBuffer<const MAX_BYTES: usize>(SharedBuffer);
+
+impl<const MAX_BYTES: usize> BoundedSharedBuffer<MAX_BYTES> {
+    pub fn try_new(buffer: impl Into<SharedBuffer>) -> Result<Self, TooLong> {
+        let buffer = buffer.into();
+        if buffer.len() > MAX_BYTES {
+            return Err(TooLong {
+                len: buffer.len(),
+                max: MAX_BYTES,
+            });
+        }
+        Ok(Self(buffer))
+    }
+
+    pub fn as_buffer(&self) -> &SharedBuffer {
+        &self.0
+    }
+
+    pub fn into_buffer(self) -> SharedBuffer {
+        self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl<const MAX_BYTES: usize> fmt::Debug for BoundedSharedBuffer<MAX_BYTES> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "BoundedSharedBuffer({}/{} bytes)",
+            self.0.len(),
+            MAX_BYTES
+        )
+    }
+}
+
+impl<const MAX_BYTES: usize> Serialize for BoundedSharedBuffer<MAX_BYTES> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de, const MAX_BYTES: usize> Deserialize<'de> for BoundedSharedBuffer<MAX_BYTES> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let buffer = SharedBuffer::deserialize(deserializer)?;
+        if buffer.len() > MAX_BYTES {
+            return Err(de::Error::custom(TooLong {
+                len: buffer.len(),
+                max: MAX_BYTES,
+            }));
+        }
+        Ok(Self(buffer))
+    }
+}
+
+impl<const MAX_BYTES: usize> MaxWireLen for BoundedSharedBuffer<MAX_BYTES> {
+    const MAX_WIRE_LEN: usize = codec_bytes_max_wire_len(MAX_BYTES);
+}
+
 /// [`RelayBuffer`] whose byte length is at most `MAX_BYTES` on both construction
 /// and deserialization. Preserves zero-copy lane relay across renderers.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -1324,6 +1395,33 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn bounded_shared_buffer_enforces_limits() {
+        let at = BoundedSharedBuffer::<16>::try_new(bytes::Bytes::from(vec![9u8; 16])).unwrap();
+        assert_tight_bound("BoundedSharedBuffer<16>", &at);
+        assert_eq!(
+            BoundedSharedBuffer::<16>::try_new(bytes::Bytes::from(vec![9u8; 17])).unwrap_err(),
+            TooLong { len: 17, max: 16 }
+        );
+        let mut over_wire = Vec::new();
+        ipc::codec::encode(
+            &SharedBuffer::from(bytes::Bytes::from(vec![9u8; 17])),
+            &mut ipc::codec::NoRegions,
+            &mut over_wire,
+        )
+        .unwrap();
+        assert!(
+            ipc::codec::decode::<BoundedSharedBuffer<16>>(&over_wire, &mut ipc::codec::NoRegions)
+                .is_err()
+        );
+        let mut at_wire = Vec::new();
+        ipc::codec::encode(&at, &mut ipc::codec::NoRegions, &mut at_wire).unwrap();
+        let read =
+            ipc::codec::decode::<BoundedSharedBuffer<16>>(&at_wire, &mut ipc::codec::NoRegions)
+                .unwrap();
+        assert_eq!(read.len(), 16);
     }
 
     #[test]

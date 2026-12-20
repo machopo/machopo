@@ -4,7 +4,7 @@
 //! time.
 
 use std::cell::Cell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -227,6 +227,52 @@ fn screenshots_are_saved_at_the_windows_size() {
     };
     assert_eq!(size("first.png"), (800, 600));
     assert_eq!(size("small.png"), (300, 200));
+}
+
+/// Viz in a GPU process of its own, machopo started as one: input finds
+/// the page's element by the hit-test regions the GPU process sends, and
+/// the screenshot read back from it has the page as drawn.
+#[test]
+fn viz_in_a_gpu_process_draws_the_window() {
+    let temp = pages("gpu-process", &[("one.html", BUTTON)]);
+    let dir = temp.path();
+    let options = Options {
+        gpu_process: Some(PathBuf::from(env!("CARGO_BIN_EXE_machopo"))),
+        ..Options::default()
+    };
+    run_with_options(
+        dir,
+        "navigate one.html\nwait-loaded\nclick #b\nwait-text #out \"clicked 1\"\nscreenshot drawn",
+        false,
+        &options,
+    )
+    .unwrap();
+    let (pixels, _) = screenshot(dir, "drawn");
+    let blue = pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| **pixel == [0, 0, 255, 255])
+        .count();
+    // #b, 100 by 40 CSS px at 1x.
+    assert_eq!(blue, 100 * 40);
+
+    // The run starts the one it is told: there is none at this path.
+    let missing = Options {
+        gpu_process: Some(dir.join("no machopo")),
+        ..Options::default()
+    };
+    assert!(run_with_options(dir, "navigate one.html", false, &missing).is_err());
+
+    // The window has one, as it was told; and none unless it is told.
+    let machopo = PathBuf::from(env!("CARGO_BIN_EXE_machopo"));
+    let (mut window, _, _) = browser_with(1.0, Some(machopo));
+    let gpu_process = window.gpu_process_id();
+    assert!(gpu_process.is_some_and(|pid| pid != std::process::id()));
+    window.shutdown();
+    let (mut window, _, _) = browser();
+    assert_eq!(window.gpu_process_id(), None);
+    window.shutdown();
 }
 
 /// A `wait-change` right after input compares with the element before the
@@ -481,6 +527,12 @@ fn browser() -> Browser {
 
 /// [`browser`], 400×300 physical px at `scale`.
 fn browser_at(scale: f32) -> Browser {
+    browser_with(scale, None)
+}
+
+/// [`browser_at`], Viz a GPU process of its own started from
+/// `gpu_process` if it is given.
+fn browser_with(scale: f32, gpu_process: Option<PathBuf>) -> Browser {
     let size = Size::new(400, 300);
     let (host_tx, host_rx) = unbounded();
     let (browser, ui_frame_sink) = windowless::start(
@@ -491,6 +543,7 @@ fn browser_at(scale: f32) -> Browser {
         },
         size,
         scale,
+        gpu_process,
         Box::new(NoClipboard),
         Box::new(move |tab, msg| {
             let _ = host_tx.send((tab, msg));

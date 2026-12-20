@@ -27,6 +27,7 @@
 | `BoundedVec<T, MAX_LEN>` | 有上限元素列表（`T: MaxWireLen`） | 元素個數 |
 | `BoundedBigBuffer<MAX_BYTES>` | 經共用記憶體／inline 傳送的有上限位元組 | 位元組數 |
 | `BoundedRelayBuffer<MAX_BYTES>` | Browser 轉手、不檢視內容的有上限位元組 | 位元組數 |
+| `BoundedSharedBuffer<MAX_BYTES>` | 收的一端直接從共用記憶體讀的有上限位元組，放不進共用記憶體時在訊息裡（GPU process 的 `CreateSharedImage`） | 位元組數 |
 
 - 只走共用記憶體的位元組用 `RegionBuffer`（`ipc::shared_buffer`）：線上只有 region 的編號和長度（最多 11 位元組），位元組不進訊息（送的一端拒絕放進去，收的一端解到放在訊息裡的是壞訊息），所以沒有上限參數；內容的長度由訊息自己檢查（`CreateSharedImage` 最多一塊 tile）。
 - 建構一律使用 `try_new(...) -> Result<Self, TooLong>`：超過上限就建不出來，不提供靜默截短，強迫呼叫端依規範報錯、丟例外或明確截短。
@@ -37,7 +38,7 @@
 當上限不在單一欄位、而在跨欄位總和或遞迴深度時，依路徑性質二選一：
 
 1. **`BoundedWire<T, MAX_WIRE>`（預編碼封裝）**：於建構時以 `postcard` 編碼並確認位元組數不超過 `MAX_WIRE`，反序列化時同樣檢查上限與巢狀深度。適合遞迴結構或中小型複合資料。
-2. **經審計的手寫 `impl MaxWireLen`**：僅保留給上限由收的一方的檢查定、而且是幾個欄位合起來算的複合結構：每個畫面都送、不能先編碼一次的熱路徑（`viz::CompositorFrame`：quad 和 shared quad state 不論在哪個 render pass 一起算，各個個數由 `CompositorFrameSinkMsg::check` 查，上限是個數乘上各自的大小，每個 pass 除了 quad 以外的部分照最多的 pass 數算），和 renderer 之間的訊息（`renderer::CloneableMessage`、`TransferableMessage`：放在訊息裡的位元組合計 `MAX_MESSAGE_INLINE_BYTES`、物件合計 `MAX_MESSAGE_OBJECTS`，由 `check` 查；大的內容只算它在訊息裡的名字）；須登記於 `scripts/sanity.py` 的 `PROTOCOL_MANUAL_MAX_WIRE_LEN` 審計清單，並撰寫以真實 `ipc::codec::encode(..., NoRegions)` 驗證最壞線材長度的單元測試（每個個數放到上限、每個元素最長，編碼後的長度等於算出來的上限，struct literal 寫出每個欄位，新的欄位不算進去就編譯不過）。
+2. **經審計的手寫 `impl MaxWireLen`**：僅保留給上限由收的一方的檢查定、而且是幾個欄位合起來算的複合結構：每個畫面都送、不能先編碼一次的熱路徑（`viz::CompositorFrame`：quad 和 shared quad state 不論在哪個 render pass 一起算，各個個數由 `CompositorFrameSinkMsg::check` 查，上限是個數乘上各自的大小，每個 pass 除了 quad 以外的部分照最多的 pass 數算），Viz 告訴 Browser 的 hit test（`viz::AggregatedHitTestRegions`：region 的個數由建構和讀的時候查，上限是個數乘上一個 region 的大小），和 renderer 之間的訊息（`renderer::CloneableMessage`、`TransferableMessage`：放在訊息裡的位元組合計 `MAX_MESSAGE_INLINE_BYTES`、物件合計 `MAX_MESSAGE_OBJECTS`，由 `check` 查；大的內容只算它在訊息裡的名字）；須登記於 `scripts/sanity.py` 的 `PROTOCOL_MANUAL_MAX_WIRE_LEN` 審計清單，並撰寫以真實 `ipc::codec::encode(..., NoRegions)` 驗證最壞線材長度的單元測試（每個個數放到上限、每個元素最長，編碼後的長度等於算出來的上限，struct literal 寫出每個欄位，新的欄位不算進去就編譯不過）。
 3. **多段位元組接成一塊、各段只帶長度**：多段位元組的合計有上限時（`network::RequestBody`：上傳的 body 放在訊息裡的合計最多 64 KiB），把它們接成一塊 `BoundedBigBuffer`，各段只帶自己的長度，解碼時（`#[serde(try_from)]`）檢查各段的長度加起來正好是那一塊，不然解不出來。derive 出來的上限就是那一塊加上段數乘一段的上限，不是段數乘一塊。
 
 ## 精簡邊界標註與 `MESSAGES.md`

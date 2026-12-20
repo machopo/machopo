@@ -791,10 +791,9 @@ impl Runner<'_> {
         let pixels = base64::engine::general_purpose::STANDARD
             .decode(&frame.data)
             .map_err(|e| format!("Machopo.captureWindow: {e}"))?;
-        Ok(Some(CopyOutputResult {
-            size: Size::new(frame.width, frame.height),
-            pixels: pixels.into(),
-        }))
+        CopyOutputResult::new(Size::new(frame.width, frame.height), pixels)
+            .map(Some)
+            .ok_or_else(|| "Machopo.captureWindow: larger than a copy may be".to_owned())
     }
 
     /// Where `target` is, once it has a box. An element is scrolled into
@@ -936,10 +935,7 @@ mod tests {
             let i = (y as usize * 4 + x as usize) * 4;
             pixels[i] = 255;
         }
-        CopyOutputResult {
-            size: Size::new(4, 2),
-            pixels: pixels.into(),
-        }
+        CopyOutputResult::new(Size::new(4, 2), pixels).unwrap()
     }
 
     #[test]
@@ -980,10 +976,7 @@ mod tests {
         for (x, y) in [(1, 1), (2, 2)] {
             pixels[(y * 3 + x) * 4] = 255;
         }
-        let bigger = CopyOutputResult {
-            size: Size::new(3, 3),
-            pixels: pixels.into(),
-        };
+        let bigger = CopyOutputResult::new(Size::new(3, 3), pixels).unwrap();
         let top_left = Some(RectF::new(0.0, 0.0, 2.0, 2.0));
         assert!(!differs(&before, &bigger, top_left));
         // (2, 1) is black in both; (2, 2) is outside the smaller frame.

@@ -1059,11 +1059,11 @@ fn drive_with_partition(
         }
     }
     let (size, pixels) = match copied {
-        Some(copied) => (copied.size, copied.pixels.into()),
+        Some(copied) => (copied.size, copied.pixels.into_big_buffer().into()),
         None => (viewport_size, vec![0; transparent_len(viewport_size)]),
     };
     let first_pixels = first_copy
-        .map(|copied| copied.pixels.into())
+        .map(|copied| copied.pixels.into_big_buffer().into())
         .unwrap_or_default();
     let frames_drawn_after_load = load_token.map_or(0, |load| {
         drawn_tokens.iter().filter(|&&token| token > load).count()
@@ -1287,10 +1287,11 @@ mod tests {
             frame: &viz::AggregatedFrame<'_>,
         ) -> Result<CopyOutputResult, viz::CopyFailure> {
             self.draws = self.draws.saturating_add(1);
-            Ok(CopyOutputResult {
-                size: Size::new(1, 1),
-                pixels: frame.background_color.premultiplied().to_vec().into(),
-            })
+            Ok(CopyOutputResult::new(
+                Size::new(1, 1),
+                frame.background_color.premultiplied().to_vec(),
+            )
+            .unwrap())
         }
         fn create_shared_image(
             &mut self,

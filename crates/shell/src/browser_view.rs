@@ -28,7 +28,6 @@ use compositor::{
     ClipNode, ClipNodeId, Layer, LayerId, LayerProperties, LayerTreeHost, LayerTreeSettings,
     PictureLayer, PropertyTrees, SingleThreadProxy, SurfaceLayer, TransformNodeId,
 };
-use crossbeam_channel::Sender;
 use gfx::{Color, PointF, Rect, RectF, Size, SizeF};
 use protocol::control_channel::SendError;
 use protocol::input::{InputEvent, Modifiers, MouseButton, ScrollDelta};
@@ -37,7 +36,7 @@ use protocol::renderer::{CursorType, PopupMenuResult, RendererHostMsg, WindowOpe
 use protocol::viz::{
     AggregatedHitTestRegion, ChildProcessId, CompositorFrameSinkClientMsg,
     CompositorFrameSinkSender, DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES, FrameSinkClient, FrameSinkId,
-    ParentLocalSurfaceIdAllocator, SurfaceRange, VizMsg,
+    ParentLocalSurfaceIdAllocator, SurfaceRange, VizMsg, VizSender,
 };
 use protocol::{LocalFrameToken, TabId};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
@@ -338,7 +337,7 @@ pub struct BrowserView {
     /// Device scale factor at which `surfaces_drawn` was last submitted.
     scale_drawn: f32,
     /// Viz channel for `BROWSER_FRAME_SINK`'s `FrameSinkHierarchy` updates.
-    viz: Sender<VizMsg>,
+    viz: VizSender,
     /// Child sinks currently registered under `BROWSER_FRAME_SINK` in Viz.
     registered_hierarchy: HashSet<FrameSinkId>,
     /// Physical px.
@@ -429,7 +428,7 @@ impl BrowserView {
     pub fn new(
         web_contents: WebContents,
         hosts: RenderProcessHosts,
-        viz: Sender<VizMsg>,
+        viz: impl Into<VizSender>,
         test_fonts: bool,
         clipboard: Box<dyn Clipboard>,
     ) -> Self {
@@ -449,11 +448,12 @@ impl BrowserView {
     pub fn new_with_ui_frame_sink(
         web_contents: WebContents,
         hosts: RenderProcessHosts,
-        viz: Sender<VizMsg>,
+        viz: impl Into<VizSender>,
         test_fonts: bool,
         clipboard: Box<dyn Clipboard>,
         on_ui_frame_sink: Box<dyn Fn(UiFrameSinkEvent) + Send + Sync>,
     ) -> Self {
+        let viz = viz.into();
         // `BROWSER_FRAME_SINK` with Viz, so interactive resize coalescing
         // can follow Viz's 60 Hz `BeginFrame`s, and the buffers of the
         // toolbar's shared images come back to their pool when Viz is done

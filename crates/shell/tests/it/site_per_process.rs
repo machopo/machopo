@@ -3617,7 +3617,11 @@ impl OopifDisplayHarness {
             .expect("copy output result")
             .1
             .expect("offscreen copy succeeds");
-        (copy.size.width, copy.size.height, copy.pixels.into())
+        (
+            copy.size.width,
+            copy.size.height,
+            copy.pixels.into_big_buffer().into(),
+        )
     }
 
     fn shutdown(mut self) {

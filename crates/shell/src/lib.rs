@@ -65,9 +65,56 @@ pub const PROCESS_TYPE_SWITCH: &str = "--type=";
 /// `--type=renderer`): [`PROCESS_TYPE_SWITCH`] and the kind.
 pub const RENDERER_PROCESS_SWITCH: &str = "--type=renderer";
 
-/// What the executable exits with as a renderer process that had no
-/// channel to a browser (it was started by hand).
+/// What tells the executable it is to be the GPU process (Chromium's
+/// `--type=gpu-process`): [`PROCESS_TYPE_SWITCH`] and the kind.
+pub const GPU_PROCESS_SWITCH: &str = "--type=gpu";
+
+/// What the executable exits with as a renderer process or the GPU
+/// process that had no channel to a browser (it was started by hand).
 pub const NO_CHANNEL_EXIT: u8 = 2;
+
+/// Whether Viz is a GPU process of its own when neither `--gpu-process`
+/// nor `--in-process-gpu` says (Chromium's is everywhere but Android
+/// WebView): threads of the browser's process on every platform for now,
+/// where a window's GPU process can't show what it draws yet.
+pub const GPU_PROCESS_BY_DEFAULT: bool = false;
+
+/// Is the GPU process until it ends (Chromium's `GpuMain`): the end of
+/// the channel its browser started it with, and Viz run on it. What the
+/// process exits with.
+pub fn gpu_main() -> u8 {
+    let Some(channel) = ipc::platform::inherited() else {
+        eprintln!(
+            "machopo: {GPU_PROCESS_SWITCH} is how machopo starts its own GPU process: there is \
+             no browser to draw for"
+        );
+        return NO_CHANNEL_EXIT;
+    };
+    match viz::run_gpu_process(channel) {
+        viz::GpuExit::Ended => 0,
+        viz::GpuExit::NotStarted => 3,
+    }
+}
+
+/// Viz as a GPU process of its own, `executable` started again as one
+/// ([`GPU_PROCESS_SWITCH`]), drawing into `output`. It has the browser's
+/// environment, and no sandbox.
+pub fn gpu_process_launcher(
+    executable: std::path::PathBuf,
+    output: protocol::gpu_channel::GpuOutput,
+) -> browser::GpuLauncher {
+    browser::GpuLauncher::Process {
+        start: Box::new(move || {
+            let mut command = std::process::Command::new(executable);
+            command.arg(GPU_PROCESS_SWITCH);
+            // Its input is nothing, its output and errors the browser's,
+            // as a renderer process's.
+            command.stdin(std::process::Stdio::null());
+            browser::ChildProcess::new(command)
+        }),
+        output,
+    }
+}
 
 /// A renderer process as it has started, before it is anything else: in
 /// its sandbox.

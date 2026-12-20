@@ -850,18 +850,24 @@ def cmd_scenarios(args: argparse.Namespace) -> int:
     window and, on Linux, the platform layer's tests against the Wayland
     compositor. Needs a display and a GPU. Each tab's renderer is a process of
     its own, machopo's default; with `--single-process` too, threads of
-    machopo's (as for the wptrunner commands)."""
+    machopo's (as for the wptrunner commands).
+
+    With `--gpu-process`, Viz is a process of its own (machopo's, started
+    again), with `--in-process-gpu` threads of the browser's; by default the
+    platform's. A real window has no GPU process yet: machopo refuses it."""
+    env = gpu_process_env(args.gpu_process)
     if not args.window:
         if args.single_process:
             print("--single-process is for --window: without it the scenarios run in the test's own process")
             return 1
-        return run_slow_test("scenarios", args.filter, None)
+        return run_slow_test("scenarios", args.filter, env)
     # The display stays on while this runs (macOS): once it sleeps, the
     # window is occluded, Viz draws nothing, and a capture waits for a frame
     # that never comes. `caffeinate -i` alone keeps only the system awake.
     if sys.platform == "darwin":
         subprocess.Popen(["caffeinate", "-d", "-i", "-w", str(os.getpid())])
-    env = {SINGLE_PROCESS_ENV: "1"} if args.single_process else None
+    if args.single_process:
+        env[SINGLE_PROCESS_ENV] = "1"
     failures = 1 if run_slow_test("scenarios", ["--window", *args.filter], env) else 0
     # `machopo --remote-debugging-pipe` (the real window): the pipe's test that needs the window.
     if not args.filter or any(f in "pipe" for f in args.filter):
@@ -1193,6 +1199,20 @@ def processes_for_gpu(machopo: Path) -> list[str]:
 # they see it.
 SINGLE_PROCESS_ENV = "MACHOPO_SINGLE_PROCESS"
 
+# Set for a run with Viz as a GPU process of its own (`1`, machopo's
+# `--gpu-process`) or threads of the browser's (`0`, `--in-process-gpu`);
+# unset, the platform's default. The wptrunner product and shell's
+# scenarios add the switch, or start the GPU process, when they see it.
+GPU_PROCESS_ENV = "MACHOPO_GPU_PROCESS"
+
+
+def gpu_process_env(gpu_process: bool | None) -> dict[str, str]:
+    """The environment that says where Viz runs: `gpu_process`, or the
+    platform's default when it is `None`."""
+    if gpu_process is None:
+        return {}
+    return {GPU_PROCESS_ENV: "1" if gpu_process else "0"}
+
 
 @dataclass
 class Build:
@@ -1205,6 +1225,9 @@ class Build:
     build: bool = True
     # Each tab's renderer in machopo's own process, not one of its own.
     single_process: bool = False
+    # Viz a process of its own (`True`), threads of machopo's (`False`), or
+    # the platform's default.
+    gpu_process: bool | None = None
 
     def binaries(self) -> Path:
         # Cargo's directory for a profile is its name, but `dev`'s.
@@ -1212,7 +1235,7 @@ class Build:
 
     @staticmethod
     def of(args: argparse.Namespace) -> Build:
-        return Build(args.profile, not args.no_build, args.single_process)
+        return Build(args.profile, not args.no_build, args.single_process, args.gpu_process)
 
 
 def run_wptrunner(
@@ -1304,6 +1327,7 @@ def run_wptrunner(
     env.setdefault("RUST_LOG", "warn")
     if build.single_process:
         env[SINGLE_PROCESS_ENV] = "1"
+    env.update(gpu_process_env(build.gpu_process))
     status = subprocess.run(cmd, cwd=WPTRUNNER, env=env).returncode
     if not checkout_untouched():
         return 1
@@ -1887,24 +1911,28 @@ def is_failure(artifact: Path) -> bool:
 
 
 BROWSER_FUZZ = ROOT / "crates" / "browser" / "fuzz"
-BROWSER_FUZZ_TARGETS = ["renderer_message", "compromised_renderer"]
+BROWSER_FUZZ_TARGETS = ["renderer_message", "compromised_renderer", "gpu_message"]
 
 
 def cmd_browser(args: argparse.Namespace) -> int:
     """`fuzz`: the browser's fuzzers (`crates/browser/fuzz`, cargo-fuzz on
     the nightly its rust-toolchain.toml pins, with ASan), each for M
-    minutes (default 5), against the browser's side of a tab: a renderer
+    minutes (default 5): against the browser's side of a tab, a renderer
     whose messages are bytes decoded, whatever they name
     (`crates/browser/tests/it/renderer_message_fuzz.rs`), and one taken
     over, which starts from a page it committed and sends messages made as
     their types say, naming what the browser gave it
-    (`compromised_renderer_fuzz.rs`). Nothing they do reaches the network
-    (the page is a server's in the process). On a failure it prints where
-    the input is: put it in crates/browser/fuzz/regressions/ (the second's
-    in its `compromised_renderer/`) with the fix, and `cargo test -p
-    browser` replays it. Needs `cargo install cargo-fuzz`.
+    (`compromised_renderer_fuzz.rs`); against the browser's side of a GPU
+    process, one whose messages are made, naming what the browser told
+    Viz, or bytes as they come (`gpu_message_fuzz.rs`). Nothing they do
+    reaches the network (the page is a server's in the process). On a
+    failure it prints where the input is: put it in
+    crates/browser/fuzz/regressions/ (the second's in its
+    `compromised_renderer/`, the third's in its `gpu_message/`) with the
+    fix, and `cargo test -p browser` replays it. Needs `cargo install
+    cargo-fuzz`.
 
-    The nightly run (`nightly.yml`) runs the two side by side
+    The nightly run (`nightly.yml`) runs the three side by side
     (`--side-by-side`), each in two processes (`--jobs 2`), for 30
     minutes, and shrinks the corpora after (`--shrink`), which it keeps
     from day to day.
@@ -2117,6 +2145,7 @@ def main() -> int:
             help="run those already in the profile's target directory (built elsewhere), without cargo",
         )
         single_process_argument(parser)
+        gpu_process_argument(parser)
 
     def single_process_argument(parser: argparse.ArgumentParser) -> None:
         parser.add_argument(
@@ -2124,6 +2153,24 @@ def main() -> int:
             action="store_true",
             help="run machopo with --single-process: each tab's renderer in machopo's own process, "
             "not the process of its own it is by default",
+        )
+
+    def gpu_process_argument(parser: argparse.ArgumentParser) -> None:
+        where = parser.add_mutually_exclusive_group()
+        where.add_argument(
+            "--gpu-process",
+            dest="gpu_process",
+            action="store_const",
+            const=True,
+            help="run machopo with --gpu-process: Viz a process of its own (sets MACHOPO_GPU_PROCESS=1)",
+        )
+        where.add_argument(
+            "--in-process-gpu",
+            dest="gpu_process",
+            action="store_const",
+            const=False,
+            help="run machopo with --in-process-gpu: Viz threads of machopo's own process (sets "
+            "MACHOPO_GPU_PROCESS=0); without either, the platform's default",
         )
 
     command("matrix", cmd_matrix, "GC tests under each pool size, then under fixed stress flags")
@@ -2200,6 +2247,7 @@ def main() -> int:
         "the window and on Linux the platform layer's; needs a display and a GPU",
     )
     single_process_argument(scenarios)
+    gpu_process_argument(scenarios)
     scenarios.add_argument(
         "filter",
         nargs="*",

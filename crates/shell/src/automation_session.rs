@@ -4402,7 +4402,9 @@ fn copy_page(browser: &mut BrowserWindow, capture: PageCapture) {
     }
     browser.request_copy_of_output(move |result: Option<CopyOutputResult>| {
         let Some(frame) = result else {
-            return reply.answer(Err(unable("this window can't read back what it draws")));
+            return reply.answer(Err(unable(
+                "this window can't read back what it draws, or not at this size",
+            )));
         };
         let (right, bottom) = (right.min(frame.size.width), bottom.min(frame.size.height));
         if right <= left || bottom <= top {
@@ -4456,7 +4458,7 @@ fn copy_output(browser: &mut BrowserWindow, reply: Reply) {
             .map_err(|err| Error::new(SERVER_ERROR, err.to_string())),
             None => Err(Error::new(
                 SERVER_ERROR,
-                "this window can't read back what it draws",
+                "this window can't read back what it draws, or not at this size",
             )),
         });
     });

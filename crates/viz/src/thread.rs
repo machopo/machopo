@@ -28,9 +28,9 @@ use gfx::Size;
 use protocol::SharedBuffer;
 use protocol::message_name::Named;
 use protocol::viz::{
-    CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, CopyOutputRequestId, DisplayMsg,
-    FrameSinkClient, FrameSinkId, Mailbox, ResourceId, TransferableResource, VizHostMsg, VizInit,
-    VizMsg,
+    AggregatedHitTestRegions, CompositorFrameSinkClientMsg, CompositorFrameSinkMsg,
+    CopyOutputRequestId, DisplayMsg, FrameSinkClient, FrameSinkId, Mailbox, ResourceId,
+    TransferableResource, VizHostMsg, VizInit, VizMsg, gpu_text,
 };
 use viz_platform::{DEFAULT_VSYNC_INTERVAL, SoftwareVSyncSource, VSyncSource, VSyncTick};
 
@@ -334,7 +334,7 @@ fn run_gpu_main<R: DirectRenderer>(
                     }
                 }
                 if let Some(error) = renderer.take_failure() {
-                    host(VizHostMsg::GpuFailed(error));
+                    host(VizHostMsg::GpuFailed(gpu_text(&error)));
                 }
                 if tx
                     .send(GpuToViz::SwapAck {
@@ -407,7 +407,7 @@ where
                         Ok(r) => r,
                         Err(e) => {
                             tracing::error!("viz: failed to create renderer: {e}");
-                            gpu_host(VizHostMsg::GpuFailed(e));
+                            gpu_host(VizHostMsg::GpuFailed(gpu_text(&e)));
                             return;
                         }
                     };
@@ -432,7 +432,10 @@ where
             core.set_shared_image_limits(init.shared_image_limits);
             let hit_test_host = Arc::clone(&host);
             core.set_hit_test_observer(Arc::new(move |regions| {
-                hit_test_host(VizHostMsg::AggregatedHitTestRegionListUpdated(regions));
+                // The aggregation stops adding at the limit.
+                if let Some(regions) = AggregatedHitTestRegions::new(regions) {
+                    hit_test_host(VizHostMsg::AggregatedHitTestRegionListUpdated(regions));
+                }
             }));
             let mut scheduler = DisplayScheduler::new();
             let mut begin_frames = BeginFrameSource::new();
@@ -984,10 +987,11 @@ mod tests {
             &mut self,
             frame: &AggregatedFrame<'_>,
         ) -> Result<CopyOutputResult, crate::CopyFailure> {
-            Ok(CopyOutputResult {
-                size: Size::new(1, 1),
-                pixels: frame.background_color.premultiplied().to_vec().into(),
-            })
+            Ok(CopyOutputResult::new(
+                Size::new(1, 1),
+                frame.background_color.premultiplied().to_vec(),
+            )
+            .unwrap())
         }
     }
 
@@ -1467,7 +1471,7 @@ mod tests {
         );
         assert_eq!(
             news.recv_timeout(Duration::from_secs(10)).unwrap(),
-            VizHostMsg::GpuFailed("no device".into())
+            VizHostMsg::GpuFailed(gpu_text("no device"))
         );
         tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
         thread.join().unwrap();
@@ -1488,7 +1492,7 @@ mod tests {
         drop(tx);
         assert_eq!(
             news.try_iter().collect::<Vec<_>>(),
-            [VizHostMsg::GpuFailed("no adapter".into())]
+            [VizHostMsg::GpuFailed(gpu_text("no adapter"))]
         );
     }
 
@@ -2145,10 +2149,7 @@ mod tests {
                 frame: &AggregatedFrame<'_>,
             ) -> Result<CopyOutputResult, CopyFailure> {
                 self.draw_frame(frame);
-                Ok(CopyOutputResult {
-                    size: Size::new(1, 1),
-                    pixels: vec![0, 0, 0, 255].into(),
-                })
+                Ok(CopyOutputResult::new(Size::new(1, 1), vec![0, 0, 0, 255]).unwrap())
             }
         }
 
@@ -2290,10 +2291,11 @@ mod tests {
             ) -> Result<CopyOutputResult, CopyFailure> {
                 self.drew.store(true, Ordering::Relaxed);
                 if self.shown.load(Ordering::SeqCst) {
-                    Ok(CopyOutputResult {
-                        size: Size::new(1, 1),
-                        pixels: frame.background_color.premultiplied().to_vec().into(),
-                    })
+                    Ok(CopyOutputResult::new(
+                        Size::new(1, 1),
+                        frame.background_color.premultiplied().to_vec(),
+                    )
+                    .unwrap())
                 } else {
                     Err(CopyFailure::NotDrawn)
                 }

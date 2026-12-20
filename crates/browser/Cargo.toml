@@ -44,6 +44,9 @@ getrandom.workspace = true
 viz.workspace = true
 # Browser-side DevTools URL breakpoint tracking across renderer swaps.
 serde_json.workspace = true
+# What a GPU process sends, read as the type its destination takes off its
+# channel or from bytes handed in (`GpuHost::deliver_from_gpu_process`).
+serde.workspace = true
 # The contents renderers send one another that come after their messages,
 # pulled on the network service's runtime (`RelayContents`).
 tokio = { workspace = true, features = ["time"] }
@@ -51,6 +54,3 @@ tokio = { workspace = true, features = ["time"] }
 [dev-dependencies]
 # The tests pick the renderer's script engine.
 dom_js.workspace = true
-# The IDs in what the browser sends a renderer the tests speak for, read
-# from the messages' `Serialize`.
-serde.workspace = true

@@ -296,14 +296,20 @@ PROTOCOL_ALLOWED = {
             "zero-sized type marker for `BoundedWire`, not a runtime function pointer",
     },
     "crates/protocol/src/viz.rs": {
-        # Between the browser and Viz, which stays in the browser process.
+        # Between the browser and Viz within a process: a GPU process's
+        # `gpu_channel::ToGpu` has none of it.
         "#[serde(skip)]": "the client's end, `FrameSinkClient`",
-        # A client's end within the browser process; a channel's end once
-        # Viz is in a process of its own.
+        # A client's end within the process Viz is in: the browser's, or
+        # the GPU process's, which writes to the channel back.
         "send: Option<Arc<dyn Fn(CompositorFrameSinkClientMsg) + Send + Sync>>,":
-            "the client's end within the browser process",
+            "the client's end within the process Viz is in",
         "pub fn new(send: impl Fn(CompositorFrameSinkClientMsg) + Send + Sync + 'static) -> Self {":
-            "the client's end within the browser process",
+            "the client's end within the process Viz is in",
+    },
+    "crates/protocol/src/gpu_channel.rs": {
+        "pub fn into_viz_msg(self, client: impl FnOnce(FrameSinkId) -> FrameSinkClient) -> VizMsg {":
+            "the GPU process makes a registered sink's client's end as it reads the message: a "
+            "function's argument, not a message",
     },
     "crates/protocol/src/prescan.rs": {
         "mut found: impl FnMut(&[(Vec<u8>, Vec<u8>)]) -> Option<T>,":
@@ -470,12 +476,8 @@ PROTOCOL_WIRE_LEN_SKIP_FILES = (
 # `MaxWireLen`. Shrink-only: stale entries fail.
 PROTOCOL_NO_MAX_WIRE_LEN_ALLOWED = {
     "crates/protocol/src/viz.rs": {
-        "DisplayMsg": "in-process browser -> Viz control messages",
-        "FrameSinkClient": "a client's end within the browser process, handed to Viz",
-        "VizHostMsg": "in-process Viz -> browser; bounded once it crosses a process",
-        "CopyOutputResult": "in-process Viz -> browser screenshot pixels",
-        "GpuInfo": "in-process Viz -> browser; bounded once it crosses a process",
-        "VizMsg": "in-process browser <-> Viz thread queue",
+        "FrameSinkClient": "a client's end within the process Viz is in, handed to Viz",
+        "VizMsg": "browser -> Viz within a process; `gpu_channel::ToGpu` crosses to a GPU process",
     },
 }
 
@@ -518,7 +520,8 @@ PROTOCOL_ROOT_MESSAGE_LIMIT = {
     "crates/protocol/src/broadcast_channel.rs": ("BroadcastChannelHostRequest", "BroadcastChannelEvent"),
     "crates/protocol/src/indexed_db.rs": ("IdbHostRequest", "IdbClientEvent"),
     "crates/protocol/src/renderer.rs": ("RendererMsg", "CompositorMsg", "RendererHostMsg"),
-    "crates/protocol/src/viz.rs": ("CompositorFrameSinkMsg",),
+    "crates/protocol/src/gpu_channel.rs": ("ToGpu", "ToClient"),
+    "crates/protocol/src/viz.rs": ("CompositorFrameSinkMsg", "VizHostMsg"),
     "crates/protocol/src/webdriver.rs": ("WebDriverCommand",),
     "crates/protocol/src/websocket.rs": ("WebSocketHostRequest", "WebSocketClientEvent"),
 }
@@ -548,6 +551,9 @@ PROTOCOL_MANUAL_MAX_WIRE_LEN: dict[tuple[str, str], str] = {
         "`check`'s limit of activation dependencies; `a_frame_at_every_limit_is_as_long_as_its_bound`",
     ("crates/protocol/src/viz.rs", "HitTestRegionList"):
         "`check`'s limit of hit-test regions; `a_frame_at_every_limit_is_as_long_as_its_bound`",
+    ("crates/protocol/src/viz.rs", "AggregatedHitTestRegions"):
+        "the aggregation's limit of regions, which its constructor and its reader keep; "
+        "`the_longest_hit_test_list_is_as_long_as_its_bound`",
     ("crates/protocol/src/renderer.rs", "CloneableMessage"):
         "`check`'s limits of `ImageBitmap`s and blobs, and its bytes in the message (each buffer's "
         "when it has them there, its blobs' types, names and bytes) together; "
@@ -850,7 +856,7 @@ LET_UNDERSCORE_EXPECT_ALLOWED = {
     "crates/browser/src/content_settings.rs": 2,
     "crates/browser/src/font_data_service.rs": 1,
     "crates/browser/src/port_router.rs": 1,
-    "crates/browser/src/render_process_host.rs": 7,
+    "crates/browser/src/render_process_host.rs": 6,
     "crates/browser/src/web_contents.rs": 15,
     "crates/compositor/src/begin_frame_observers.rs": 4,
     "crates/compositor/src/mojo_embedder.rs": 2,
@@ -968,18 +974,21 @@ def let_underscore_must_use_problems(
 BROWSER_UNBOUNDED_CHANNELS_ALLOWED = {
     "crates/browser/src/content_settings.rs": 1,
     "crates/browser/src/font_data_service.rs": 1,
+    # Viz's queue within the browser's process, as Chromium's pipes to it.
+    "crates/browser/src/gpu_host.rs": 1,
     "crates/browser/src/render_process_host.rs": 1,
     "crates/net/src/cookies/sqlite_persistent_cookie_store.rs": 1,
     "crates/net/src/http_cache/sql_store.rs": 1,
     "crates/net/src/lib.rs": 2,
     "crates/net/src/websocket.rs": 1,
-    "crates/shell/src/browser_window.rs": 1,
     "crates/shell/src/devtools_http_handler.rs": 1,
     "crates/shell/src/devtools_pipe_handler.rs": 5,
     "crates/shell/src/headless.rs": 2,
     "crates/shell/src/window.rs": 1,
     "crates/shell/src/windowless.rs": 5,
     "crates/viz/src/thread.rs": 2,
+    # Viz's queue in the GPU process, which only the browser sends to.
+    "crates/viz/src/viz_main.rs": 1,
     "crates/viz/src/wgpu_renderer.rs": 1,
 }
 
@@ -995,9 +1004,14 @@ UNBOUNDED_CHANNEL_CALL = re.compile(
 # New cross-process channels must go through review and be registered here.
 CROSS_PROCESS_CHANNELS_ALLOWED = {
     "crates/browser/src/child_process_launcher.rs": 2,
+    # The GPU process's channel, served by the browser's IO thread.
+    "crates/browser/src/gpu_host.rs": 1,
     "crates/browser/src/render_process_host.rs": 2,
     "crates/renderer/src/child_process.rs": 2,
-    "crates/shell/src/lib.rs": 1,
+    # The renderer's and the GPU process's ends.
+    "crates/shell/src/lib.rs": 2,
+    # The GPU process's end, and its IO thread.
+    "crates/viz/src/viz_main.rs": 2,
 }
 
 CROSS_PROCESS_CHANNEL_CALL = re.compile(
@@ -1124,6 +1138,8 @@ PROTOCOL_ROOT_MESSAGE_ENUMS = (
     ("crates/protocol/src/renderer.rs", "CompositorMsg", "Browser/Viz -> Compositor"),
     ("crates/protocol/src/renderer.rs", "RendererHostMsg", "Renderer -> Browser"),
     ("crates/protocol/src/viz.rs", "CompositorFrameSinkMsg", "Compositor -> Viz"),
+    ("crates/protocol/src/viz.rs", "VizHostMsg", "Viz -> Browser"),
+    ("crates/protocol/src/gpu_channel.rs", "ToGpu", "Browser -> GPU process"),
     ("crates/protocol/src/indexed_db.rs", "IdbHostRequest", "Renderer -> Browser (IndexedDB)"),
     ("crates/protocol/src/indexed_db.rs", "IdbClientEvent", "Browser -> Renderer (IndexedDB)"),
     ("crates/protocol/src/blob.rs", "BlobHostRequest", "Renderer -> Browser (Blob)"),

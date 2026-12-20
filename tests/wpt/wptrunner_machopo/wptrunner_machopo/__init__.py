@@ -45,6 +45,14 @@ def machopo_args(ca_cert_path):
     # is a process of its own.
     if os.environ.get("MACHOPO_SINGLE_PROCESS"):
         args.append("--single-process")
+    # Viz as a process of its own, or threads of machopo's, when the
+    # environment says (`test.py`'s `--gpu-process` and `--in-process-gpu`);
+    # by default the platform's.
+    gpu_process = os.environ.get("MACHOPO_GPU_PROCESS")
+    if gpu_process == "1":
+        args.append("--gpu-process")
+    elif gpu_process == "0":
+        args.append("--in-process-gpu")
     return [part for arg in args for part in ("--binary-arg", arg)]
 
 

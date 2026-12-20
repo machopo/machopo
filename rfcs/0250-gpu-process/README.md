@@ -1,7 +1,7 @@
 # RFC 0250：GPU process
 
 - 開始日期：2026-12-20
-- 狀態：🚧 已排程：2026-12-20（已決定的事項第 1 到 7 條）
+- 狀態：🚧 已排程：2026-12-20（已決定的事項第 1 到 8 條）
 - 路線圖：RFC 0245 的 G2（`../0245-gpu-process-roadmap/roadmap.md`）
 - 細節：`details.md`
 - 進度和驗收：`progress.md`
@@ -160,11 +160,11 @@ Browser ──（特權的通道，Browser 是 host）──► GPU process
 
 macOS 上依序做（已決定的事項第 1 條）；每個階段開始前只定那一階段的事。做的期間預設是 thread 模式，所以每個階段做完可以先 merge。
 
-1. **GPU process 起得來**（不分平台的程式，沒有平台視窗）：`--type=gpu`、`GpuLauncher` 的第二種、特權的通道接上 `VizInit`、`VizMsg`、`VizHostMsg`；client 只有 Browser 這一側的（Browser 自己的 UI、測試的 client）。renderer 是自己的 process 時還不能用。
-2. **renderer 直連**（不分平台的程式）：channel end、`SinkAuth` 搬到 GPU process、tile 的 region 由 GPU process 給、兩條通道的先後。做完之後沒有平台視窗的模式在 process 模式下整個能用：情境和 WPT 可以用開關跑。
+1. **GPU process 起得來**（不分平台的程式，沒有平台視窗）：`--type=gpu`、`GpuLauncher` 的第二種、特權的通道接上 `VizInit`、`VizMsg`、`VizHostMsg`，給 client 的訊息帶著 sink 的號碼經過它回到 Browser；兩個開關和 `test.py` 的選項。renderer 的 frame 照舊先到 Browser 的 IO thread，經過特權的通道轉給 GPU process，新的 tile 的像素在那裡複製一次（已決定的事項第 8 條）。做完之後沒有平台視窗的模式在 process 模式下整個能用：情境、reftest 和 WPT 可以用 `--gpu-process` 跑。
+2. **renderer 直連**（不分平台的程式）：channel end、`SinkAuth` 搬到 GPU process、tile 的 region 由 GPU process 給、兩條通道的先後；**拿掉第 1 階段的複製**，GPU 是 process 時 renderer 再從控制通道送 frame 給 Browser 是壞訊息（第 8 條）。
 3. **macOS 的視窗**：交畫面（先做原型、定 A 或 B）和 VSync。
 4. **macOS 的 sandbox**。
-5. **當掉、卡住、重開、退回 thread 模式**；`about:gpucrash`；macOS 的預設換成 GPU process。
+5. **當掉、卡住、重開、退回 thread 模式**；`about:gpucrash`；macOS 的預設換成 GPU process（第 2 階段做完才換：第 8 條）。在這之前，GPU process 不在了或送了壞訊息時 Browser 結束它，machopo 照「GPU 畫不了」的路結束。
 
 之後各自的機器上做，開始時再排細的：
 
@@ -188,7 +188,8 @@ macOS 上依序做（已決定的事項第 1 條）；每個階段開始前只�
 
 - **三個平台一起做**（每個階段三個平台都做完才往下）。不選（已決定的事項第 1 條）：每個階段都要等另外兩台機器，最大的一份 RFC 會拖很久；thread 模式留著，沒做的平台不會壞。
 - **不分平台的部分先在三個平台都做完，再做每個平台的視窗**。不選：macOS 上要等到最後才看得到真的視窗，交畫面是風險最大的一段，應該早一點碰到。折衷是 Linux 和 Windows 開始時先跑第 1、2、5 階段的測試。
-- **第 1 階段就讓 renderer 的 frame 經過 Browser 轉送給 GPU process**（先不直連）。不選：tile 的像素在 renderer 和 Browser 之間的 region 裡，轉送要多一條 renderer 寫、GPU process 讀的通道（lane），第 2 階段就丟掉。
+- **第 1 階段的轉送用通道（lane）不複製**：renderer 寫、GPU process 讀的 region。不選：要多一套 lane 的管理，第 2 階段就丟掉；複製只要一個函式（第 8 條）。
+- **第 1 階段不開放開關、只用整合測試驗證**。不選（第 8 條）：第 1 階段改到的東西只有整合測試守，情境和 WPT 要等第 2 階段才在 process 模式下跑到。
 - **frame 的檢查留在 Browser、GPU process 只收檢查過的**：等於不直連，RFC 0245 第 3 條已經不選。
 - **不做**：驅動的問題照樣帶走 Browser；WebGL、WebGPU、GPU raster 做的時候 renderer 送來的指令直接在 Browser 的 process 裡執行。
 
@@ -218,13 +219,15 @@ RFC 0245 的 `../0245-gpu-process-roadmap/details.md` 讀了三家的原始碼�
 
 7. **每個 Browser 一個 GPU process，測試也是；`cargo test` 裡在測試的 process 內開 browser 的測試照舊是 thread 模式**。只有專門測 GPU process 的測試（把測試自己的執行檔再跑一次當 GPU process，`browser` 測 renderer process 現在的做法）和設了 `MACHOPO_GPU_PROCESS=1` 的整輪才啟動。測到的就是正式的結構；`about:gpucrash` 這類測試只影響自己的 GPU process。WPT 和 reftest 在 process 模式下同時跑的數目照現有的規則（只有 CPU 的 adapter 時降）。不選測試的 process 裡共用一個 GPU process：它要同時服務好幾個 Browser，正式執行沒有這種結構，一個測試讓它當掉其他的一起受影響。不選現在就加同時啟動數的上限：還不知道需不需要，第 2 階段做完、整輪跑得起來時量一次，太慢或不穩再加。代價：process 模式的整輪比較慢（每個 browser 多一次啟動和約 180 ms 的 device），同時跑的 process 數大約加倍；差多少量了記進 `progress.md`。
 
+8. **第 1 階段就開放 `--gpu-process`；renderer 的 frame 經過 Browser 轉給 GPU process，新的 tile 的像素在 Browser 的 IO thread 上複製一次，第 2 階段直連時拿掉。** 第 1 階段 renderer 的 frame 照舊先到 Browser 的 IO thread（照舊照 `SinkAuth` 檢查），再經過特權的通道轉給 GPU process。tile 的像素是 renderer 寫在 Browser 給它的 region 裡的 `RegionBuffer`，`ipc` 不讓別人寫的這種 buffer 再送上另一條通道（讀的一端拿著的永遠不超過它自己給的 region），所以 Browser 從 GPU 通道拿一塊自己的 region、把像素複製進去再送（256 KiB 的 tile 約 5 µs，只在 process 模式）。這樣第 1 階段就能用 `--gpu-process` 跑情境、reftest、WPT，Browser 和 GPU process 之間的整條路被整套測試守住，第 2 階段的改動只剩直連。**拿掉複製不會被忘掉**：`progress.md` 的驗收先寫「GPU 是 process 時 renderer 的 frame 不經過 Browser 的 IO thread」，標第 2 階段，沒驗證過 RFC 不能收尾；第 2 階段起 GPU 是 process 時 renderer 從控制通道送 frame 給 Browser 是壞訊息，複製的路不會再有人走；暫時的程式集中在一個函式，註解寫明拿掉的時機；預設換成 GPU process（第 5 階段）以第 2 階段做完為前提。GPU 是 thread 時 renderer 的 frame 照舊經過 Browser，那條路本來就要留。不選第 1 階段不開放開關、只用整合測試：第 1 階段改到的東西（往 Viz 的路、client 的表、截圖、hit test、GPU 的資訊）只有整合測試守，第 2 階段出錯時分不出是直連還是第 1 階段的問題。不選用 lane 轉送：多一套 lane 的管理，第 2 階段就丟掉。不選開放開關但不轉 tile：頁面只畫得出純色，會誤導。Chromium 沒有這種中間狀態。代價：每個新的 tile 在 Browser 的 IO thread 上多一次複製；一段第 2 階段會刪掉的程式。
+
 繼承 RFC 0245 的：切法照 Chromium（第 1 條）、renderer 直連而 GPU process 是能附 handle 的一端（第 3 條）、三種執行的組合（第 4 條）、Browser 不信任 GPU process 的位元組（第 5 條）。
 
 ## 待決定
 
 每個階段開始時定那一階段的。先記下來的（RFC 0245 的 `../0245-gpu-process-roadmap/roadmap.md` 和 RFC 0247 的 `../0247-viz-process-boundary/README.md` 的「之後的可能」列的，加上寫這份時看到的）：
 
-**第 1 階段**：都定了（已決定的事項第 2 到 7 條）。
+**第 1 階段**：都定了（已決定的事項第 2 到 8 條）。
 
 **第 2 階段**
 

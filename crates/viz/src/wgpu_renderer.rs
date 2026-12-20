@@ -21,8 +21,9 @@ use std::time::Duration;
 use base::numerics::{f32_from_f64, saturated_cast};
 use gfx::{PointF, RRectF, RectF, Size, Transform};
 use protocol::viz::{
-    BlendMode, CompositorRenderPass, CopyOutputResult, FilterOperation, GpuInfo, MAX_TEXTURE_SIZE,
-    Material, RenderPassId, ResourceId, SharedQuadState,
+    BlendMode, CompositorRenderPass, CopyOutputResult, FilterOperation, GpuInfo,
+    MAX_COPY_OUTPUT_BYTES, MAX_TEXTURE_SIZE, Material, RenderPassId, ResourceId, SharedQuadState,
+    gpu_text,
 };
 pub use viz_platform::MakeSurface;
 #[cfg(test)]
@@ -2012,11 +2013,11 @@ impl DirectRenderer for WgpuRenderer {
         Some(GpuInfo {
             vendor_id: adapter.vendor,
             device_id: adapter.device,
-            device_string: adapter.name,
-            driver_vendor: adapter.driver,
-            driver_version: adapter.driver_info,
-            adapter_type: format!("{:?}", adapter.device_type),
-            backend: format!("{:?}", adapter.backend),
+            device_string: gpu_text(&adapter.name),
+            driver_vendor: gpu_text(&adapter.driver),
+            driver_version: gpu_text(&adapter.driver_info),
+            adapter_type: gpu_text(&format!("{:?}", adapter.device_type)),
+            backend: gpu_text(&format!("{:?}", adapter.backend)),
         })
     }
 
@@ -2041,8 +2042,15 @@ impl DirectRenderer for WgpuRenderer {
             return Err(CopyFailure::Unsupported);
         }
         // The device may be made again by the draw, and its output made as
-        // it was.
-        if !self.output().readback() {
+        // it was. An output larger than a copy may be (one message's
+        // worth, which only a window past 8K is) has none, in a GPU process
+        // or not: read back, it would be thrown away.
+        let output = self.output();
+        let too_large = output
+            .size()
+            .checked_byte_size()
+            .is_none_or(|bytes| bytes > MAX_COPY_OUTPUT_BYTES);
+        if !output.readback() || too_large {
             self.draw_frame(frame);
             return Err(CopyFailure::Unsupported);
         }
@@ -3222,10 +3230,7 @@ impl Readback {
         let pixels = tightly_packed_rgba(&view, self.size, self.stride, self.bgra);
         drop(view);
         self.buffer.unmap();
-        Some(CopyOutputResult {
-            size: self.size,
-            pixels: pixels.into(),
-        })
+        CopyOutputResult::new(self.size, pixels)
     }
 }
 

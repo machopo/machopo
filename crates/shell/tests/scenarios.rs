@@ -101,7 +101,10 @@ fn main() -> ExitCode {
         return run_in_windows(&dir, &scenarios);
     }
     let results = workspace().join("target/scenario-results");
-    let options = Options::default();
+    let options = Options {
+        gpu_process: gpu_process().then(|| PathBuf::from(env!("CARGO_BIN_EXE_machopo"))),
+        ..Options::default()
+    };
     let mut runs = Vec::new();
     for path in &scenarios {
         let name = path.file_stem().unwrap().to_string_lossy().into_owned();
@@ -156,6 +159,17 @@ fn main() -> ExitCode {
     }
     println!("\n{} runs, {failed} failed", outcomes.len());
     judge(&dir, &runs, &outcomes)
+}
+
+/// Whether Viz is a GPU process of its own in the windowless runs, as the
+/// run says (`test.py scenarios --gpu-process`, `MACHOPO_GPU_PROCESS`):
+/// machopo's, started again, as the test's own executable can't be one.
+fn gpu_process() -> bool {
+    match std::env::var("MACHOPO_GPU_PROCESS").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => shell::GPU_PROCESS_BY_DEFAULT,
+    }
 }
 
 /// The scenarios known to fail (`known-failures.txt`, without `.txt`).
@@ -277,6 +291,13 @@ fn run_in_window(scenario: &scenario::Scenario, path: &Path, out: &Path) -> Resu
         // (`test.py scenarios --window --single-process`); by default it
         // is a process of its own.
         .args(std::env::var_os("MACHOPO_SINGLE_PROCESS").map(|_| "--single-process"))
+        // Viz where the run says (`test.py scenarios --gpu-process`), which
+        // a real window has no GPU process for yet: machopo says so.
+        .args(match std::env::var("MACHOPO_GPU_PROCESS").as_deref() {
+            Ok("1") => Some("--gpu-process"),
+            Ok("0") => Some("--in-process-gpu"),
+            _ => None,
+        })
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log);

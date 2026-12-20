@@ -14,7 +14,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crossbeam_channel::Sender;
 use net::{AtRedirects, BlobPartition, LoadHandle, UrlLoaderClient};
 use protocol::content_security_policy::WireCspViolations;
 use protocol::network::{
@@ -23,7 +22,7 @@ use protocol::network::{
 };
 use protocol::renderer::{RendererMsg, Routed, SharedWorkerInit};
 use protocol::request::Responder;
-use protocol::viz::VizMsg;
+use protocol::viz::VizSender;
 use protocol::{LocalFrameToken, PortId, SharedWorkerToken, WorkerToken};
 use renderer::{RendererFlags, RendererSender};
 
@@ -98,7 +97,7 @@ struct PendingClient {
 pub(crate) struct WorkerProcessLaunch {
     pub(crate) flags: RendererFlags,
     pub(crate) launcher: RendererLauncher,
-    pub(crate) viz: Sender<VizMsg>,
+    pub(crate) viz: VizSender,
     pub(crate) partition: StoragePartition,
     pub(crate) on_event: Arc<Mutex<ContentsEventCallback>>,
 }
@@ -1405,7 +1404,7 @@ mod tests {
     struct Fixture {
         hosts: RenderProcessHosts,
         partition: StoragePartition,
-        viz_tx: Sender<VizMsg>,
+        viz_tx: VizSender,
         on_event: Arc<Mutex<ContentsEventCallback>>,
         events: Receiver<ContentsEvent>,
         _sites: Vec<std::rc::Rc<crate::SiteInstance>>,
@@ -1425,7 +1424,7 @@ mod tests {
             Self {
                 hosts: RenderProcessHosts::new(),
                 partition,
-                viz_tx,
+                viz_tx: viz_tx.into(),
                 on_event,
                 events,
                 _sites: Vec::new(),
