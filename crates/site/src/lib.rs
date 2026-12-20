@@ -17,6 +17,7 @@
 )]
 
 pub mod csp;
+pub mod hsts;
 pub mod image_mime;
 pub mod mime;
 pub mod mixed_content;

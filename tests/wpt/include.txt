@@ -1256,6 +1256,11 @@ subresource-integrity/subresource-integrity.html
 mixed-content/
 upgrade-insecure-requests/
 
+# Dynamic HSTS (`Strict-Transport-Security`) anti-supercookie boundary:
+# cross-site third-party subresources and subframes do not write or trigger
+# HSTS upgrades.
+hsts/third-party-subframe-hsts-upgrade.tentative.sub.html
+
 # W3C Reporting API v1 (`Reporting-Endpoints`, `ReportingObserver`, and
 # WebDriver `generate_test_report`) with CSP violation reporting (`report-to`
 # and `CSPViolationReportBody`). Tests waiting on deprecation reports or

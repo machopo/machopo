@@ -89,6 +89,7 @@ mod request_groups;
 mod sec_fetch;
 mod security;
 pub mod test_server;
+mod transport_security;
 mod url_loader;
 mod websocket;
 
@@ -555,6 +556,10 @@ pub struct NetworkContext {
     cookie_store: Option<Arc<cookies::sqlite_persistent_cookie_store::CookieStoreThread>>,
     /// The HTTP cache's database's thread, the same.
     http_cache_store: Option<Arc<http_cache::sql_store::SqlStoreThread>>,
+    /// The HSTS (`TransportSecurity`) database owner: kept on `NetworkContext`
+    /// handles alone so dropping the last handle flushes and joins any active
+    /// background store thread.
+    transport_security_owner: Arc<transport_security::TransportSecurityOwner>,
     /// Optional browser-side delegate invoked when a response carries
     /// `Clear-Site-Data` (`"storage"` or `"cache"` / `"*"`).
     clear_site_data_delegate: Arc<OnceLock<Arc<dyn ClearSiteDataDelegate>>>,
@@ -606,6 +611,9 @@ impl NetworkContext {
             }
             None => (http_cache::HttpCache::default(), None),
         };
+        let (transport_security, transport_security_owner) =
+            transport_security::TransportSecurityState::open(params.data_directory.as_deref())?;
+        let transport_security_owner = Arc::new(transport_security_owner);
         let clear_site_data_delegate: Arc<OnceLock<Arc<dyn ClearSiteDataDelegate>>> =
             Arc::new(OnceLock::new());
         let service_delegate = Arc::clone(&clear_site_data_delegate);
@@ -652,6 +660,7 @@ impl NetworkContext {
                         cookies: cookies.clone(),
                         cache: cache.clone(),
                         preflight_cache: preflight_cache.clone(),
+                        transport_security: transport_security.clone(),
                         client_hints_config: client_hints_config.clone(),
                         clear_site_data_delegate: Arc::clone(&service_delegate),
                         internal_tx: reporting_internal_tx.clone(),
@@ -708,8 +717,12 @@ impl NetworkContext {
                             Job::WebSocket(ws_job) => {
                                 let websockets = websockets.clone();
                                 let cookies = cookies.clone();
+                                let transport_security = transport_security.clone();
                                 tokio::spawn(websocket::run_connection(
-                                    websockets, cookies, ws_job,
+                                    websockets,
+                                    cookies,
+                                    transport_security,
+                                    ws_job,
                                 ));
                                 continue;
                             }
@@ -741,6 +754,7 @@ impl NetworkContext {
                         let cookies = cookies.clone();
                         let cache = cache.clone();
                         let preflight_cache = preflight_cache.clone();
+                        let transport_security = transport_security.clone();
                         let client_hints_config = client_hints_config.clone();
                         let clear_site_data_delegate = Arc::clone(&service_delegate);
                         let reporting_internal = reporting_internal_tx.clone();
@@ -781,6 +795,7 @@ impl NetworkContext {
                             cookies,
                             cache,
                             preflight_cache,
+                            transport_security,
                             client_hints_config,
                             clear_site_data_delegate,
                             reporting_internal,
@@ -812,6 +827,7 @@ impl NetworkContext {
             blob_urls: blob::BlobUrlRegistry::default(),
             cookie_store,
             http_cache_store,
+            transport_security_owner,
             clear_site_data_delegate,
             blocked_loopback,
             request_groups,
@@ -879,6 +895,7 @@ impl NetworkContext {
         if let Some(store) = &self.http_cache_store {
             store.close();
         }
+        self.transport_security_owner.close();
     }
 
     /// Waits until `deadline` for the databases [`close`](Self::close)
@@ -894,6 +911,9 @@ impl NetworkContext {
             && !store.ended_by(deadline)
         {
             late.push("the HTTP cache's database");
+        }
+        if !self.transport_security_owner.ended_by(deadline) {
+            late.push("the transport security database");
         }
         late
     }
@@ -1491,6 +1511,7 @@ async fn run(
     cookies: cookies::CookieJar,
     cache: http_cache::HttpCache,
     preflight_cache: cors_preflight_cache::CorsPreflightCache,
+    transport_security: transport_security::TransportSecurityState,
     client_hints_config: client_hints::ClientHintConfig,
     clear_site_data_delegate: Arc<OnceLock<Arc<dyn ClearSiteDataDelegate>>>,
     reporting_internal: mpsc::Sender<reporting::ReportingInternalEvent>,
@@ -1522,6 +1543,7 @@ async fn run(
             &cookies,
             &cache,
             &preflight_cache,
+            &transport_security,
             &client_hints_config,
             &clear_site_data_delegate,
             &reporting_internal,

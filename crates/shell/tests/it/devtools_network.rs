@@ -1588,3 +1588,84 @@ fn devtools_cache_controls_apply_to_cors_preflight_cache() {
     fire_put(&mut page, "5");
     assert_eq!(options_count(), 3);
 }
+
+/// DevTools reports an HSTS upgrade as a synthetic `307 Internal Redirect`
+/// `redirectResponse` carrying `Non-Authoritative-Reason: HSTS`.
+#[test]
+fn hsts_internal_redirect_is_reported_in_devtools_network_events() {
+    let certs = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../third_party/wpt/tools/certs");
+    let ca_path = certs.join("cacert.pem");
+    let leaf = std::fs::read(certs.join("web-platform.test.pem")).expect("wpt leaf cert");
+    let key = std::fs::read(certs.join("web-platform.test.key")).expect("wpt leaf key");
+    let https = net::test_server::TestServer::start_https(
+        [
+            (
+                "/enable".to_owned(),
+                Route::ok("text/html", "<!DOCTYPE html><p>hsts enabled</p>")
+                    .with_header("Strict-Transport-Security", "max-age=3600"),
+            ),
+            (
+                "/target".to_owned(),
+                Route::ok("text/html", "<!DOCTYPE html><p>upgraded</p>"),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        &leaf,
+        &key,
+    )
+    .expect("https test server starts");
+    let https_port = url::Url::parse(&https.url("/"))
+        .expect("url")
+        .port()
+        .expect("port");
+    let ca_str = ca_path.to_str().expect("utf-8 ca path");
+    let machopo = Machopo::start_with(&[
+        "--host-resolver-rules",
+        "MAP *.test 127.0.0.1",
+        "--additional-trust-anchors",
+        ca_str,
+    ]);
+    let (mut page, _) = page(&machopo);
+    let enabled = page.call(None, "Network.enable", json!({}));
+    assert!(enabled.get("result").is_some(), "{enabled}");
+
+    // 1. Prime HSTS over HTTPS.
+    load(
+        &mut page,
+        &https.url_for_host("web-platform.test", "/enable"),
+    );
+    let _ = network_events(&mut page, 1);
+
+    // 2. Navigate to `http://web-platform.test:{port}/target`: DevTools sees
+    // the synthetic `307 Internal Redirect` with `Non-Authoritative-Reason: HSTS`
+    // and the final `200` on `https://`.
+    let http_target = format!("http://web-platform.test:{https_port}/target");
+    let https_target = format!("https://web-platform.test:{https_port}/target");
+    load(&mut page, &http_target);
+    let events = network_events(&mut page, 1);
+
+    let redirect_sent = events
+        .iter()
+        .find(|event| {
+            event["method"] == "Network.requestWillBeSent"
+                && event["params"].get("redirectResponse").is_some()
+        })
+        .unwrap_or_else(|| panic!("expected HSTS redirectResponse event: {events:#?}"));
+    let params = &redirect_sent["params"];
+    assert_eq!(params["request"]["url"], https_target, "{params}");
+    let redirect = &params["redirectResponse"];
+    assert_eq!(redirect["status"], 307, "{redirect}");
+    assert_eq!(redirect["statusText"], "Internal Redirect", "{redirect}");
+    assert_eq!(
+        redirect["headers"]["non-authoritative-reason"], "HSTS",
+        "{redirect}"
+    );
+    assert_eq!(redirect["headers"]["location"], https_target, "{redirect}");
+
+    let id = &params["requestId"];
+    let final_resp = of(&events, "Network.responseReceived", id);
+    assert_eq!(final_resp["response"]["url"], https_target, "{final_resp}");
+    assert_eq!(final_resp["response"]["status"], 200, "{final_resp}");
+}

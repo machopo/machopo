@@ -49,6 +49,12 @@ impl DatabaseThread {
         )
     }
 
+    /// Clones the channel disconnected when the thread ends so callers can
+    /// await termination without holding a lock around `self`.
+    pub(crate) fn ended_receiver(&self) -> Receiver<()> {
+        self.ended.clone()
+    }
+
     /// Waits for the thread to end (it has been told to), unless it was
     /// told to close as machopo ends and hasn't yet: that one was given up
     /// on, and machopo ends without it, else the end would wait for a

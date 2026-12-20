@@ -203,6 +203,7 @@ pub(crate) async fn load(
     cookies: &crate::cookies::CookieJar,
     cache: &crate::http_cache::HttpCache,
     preflight_cache: &CorsPreflightCache,
+    transport_security: &crate::transport_security::TransportSecurityState,
     client_hints_config: &crate::client_hints::ClientHintConfig,
     clear_site_data_delegate: &std::sync::OnceLock<
         std::sync::Arc<dyn crate::clear_site_data::ClearSiteDataDelegate>,
@@ -368,288 +369,242 @@ pub(crate) async fn load(
                 format!("{wire_url}: blocked loopback port"),
             ));
         }
-        let hop_referer = current_referrer.as_ref().and_then(|source| {
-            crate::referrer::determine_referrer(source, &wire_url, current_policy)
-        });
-        // Update the candidate referrer immediately so subsequent redirects can
-        // only keep or further strip it, never restore stripped path/query
-        // components after a looser `Referrer-Policy` redirect header.
-        current_referrer = hop_referer
-            .as_deref()
-            .and_then(|value| Url::parse(value).ok());
-        // Fetch's "append a request `Origin` header", afresh for each hop:
-        // the tainting, the origin, and the referrer policy may change on a redirect.
-        let mut sent = headers.clone();
-        // Fetch's "include credentials" for this hop: `include`, or
-        // `same-origin` while the response would be basic (of the
-        // initiator's origin, or the browser's own request).
-        let credentials =
-            match request.credentials {
-                protocol::network::CredentialsMode::Include => true,
-                protocol::network::CredentialsMode::SameOrigin => cors
-                    .as_ref()
-                    .is_none_or(|cors| cors.tainting == ResponseTainting::Basic),
-                protocol::network::CredentialsMode::Omit => false,
-            } && embedder_policy_allows_credentials(request, embedder, &url_chain, &wire_url);
-        if credentials {
-            // The profile's cookies first.
-            cookies.wait_for_load().await;
-        }
-        let sa_status = if credentials {
-            cookies.storage_access_status(
-                &wire_url,
-                request.trusted.as_ref(),
-                &url_chain,
-                sa_retry_active,
-                sa_hop_kind,
-            )
+        // RFC 6797 §8.3 / Chromium `URLRequestHttpJob::ShouldUpgradeToSSL`:
+        // upgrade eligible plaintext `http:` hops via a synthetic `307 Internal
+        // Redirect` before computing `hop_referer` / overwriting
+        // `current_referrer` (preserving an `https:` initiator's `Referer` for
+        // the upgraded `https:` hop) and before HTTP cache, cookies, or CORS
+        // preflight.
+        let hsts_allowed =
+            crate::transport_security::allows_hsts_for_trusted(&wire_url, request.trusted.as_ref());
+        let hsts_redirect = if wire_url.scheme() == "http" && hsts_allowed {
+            transport_security.wait_for_load().await;
+            if transport_security.should_upgrade(&wire_url) {
+                match site::mixed_content::upgrade_insecure_url(&wire_url) {
+                    Some(upgraded) if upgraded.as_str().len() > protocol::MAX_URL_BYTES => {
+                        return Err(NetError::new(
+                            NetErrorCode::InvalidUrl,
+                            "upgraded HSTS URL exceeds maximum length",
+                        ));
+                    }
+                    Some(upgraded) => Some(synthetic_hsts_redirect(&wire_url, &upgraded)),
+                    None => None,
+                }
+            } else {
+                None
+            }
         } else {
             None
         };
-        if credentials
-            && let Some(cookie) = cookies.cookie_header(
-                &wire_url,
-                request.trusted.as_ref(),
-                &method,
-                &url_chain,
-                sa_retry_active,
-                sa_hop_kind,
-            )
+        let (raw, hop_referer, credentials, sa_status, hsts_synthetic) = if let Some(synthetic) =
+            hsts_redirect
         {
-            sent.push(("cookie".to_owned(), cookie));
-        }
-        if let Some(cors) = &cors {
-            cors.add_origin(&method, &wire_url, current_policy, &mut sent);
-            // Fetch's "CORS-preflight fetch" backed by `CorsPreflightCache`
-            // (Chromium's `PreflightController`): skip `OPTIONS` when an
-            // unexpired partitioned entry covers the method and unsafe headers
-            // and load flags do not bypass the cache.
-            if let Some(mut preflight) = cors.preflight(&method, &headers) {
-                let cache_key =
-                    PreflightCacheKey::for_request(request, &wire_url, cors.request_origin());
-                let cache_hit = !CorsPreflightCache::should_bypass_lookup(request)
-                    && cache_key.as_ref().is_some_and(|key| {
-                        preflight_cache.allows(key, &method, &headers, Instant::now())
-                    });
-                if !cache_hit {
-                    if let Some(referer) = &hop_referer {
-                        preflight.push(("referer".to_owned(), referer.clone()));
-                    }
-                    crate::sec_fetch::add_preflight_headers(
-                        request,
-                        &url_chain,
-                        &wire_url,
-                        &mut preflight,
-                    );
-                    // Its body isn't read (Chromium's isn't either): one that
-                    // never ends mustn't stall the request.
-                    let answer = match transport
-                        .send(
-                            "OPTIONS",
+            (synthetic, None, false, None, true)
+        } else {
+            let hop_referer = current_referrer.as_ref().and_then(|source| {
+                crate::referrer::determine_referrer(source, &wire_url, current_policy)
+            });
+            // Update the candidate referrer immediately so subsequent
+            // redirects can only keep or further strip it, never restore
+            // stripped path/query components after a looser
+            // `Referrer-Policy` redirect header.
+            current_referrer = hop_referer
+                .as_deref()
+                .and_then(|value| Url::parse(value).ok());
+            // Fetch's "append a request `Origin` header", afresh for each
+            // hop: the tainting, the origin, and the referrer policy may
+            // change on a redirect.
+            let mut sent = headers.clone();
+            // Fetch's "include credentials" for this hop: `include`, or
+            // `same-origin` while the response would be basic (of the
+            // initiator's origin, or the browser's own request).
+            let credentials =
+                match request.credentials {
+                    protocol::network::CredentialsMode::Include => true,
+                    protocol::network::CredentialsMode::SameOrigin => cors
+                        .as_ref()
+                        .is_none_or(|cors| cors.tainting == ResponseTainting::Basic),
+                    protocol::network::CredentialsMode::Omit => false,
+                } && embedder_policy_allows_credentials(request, embedder, &url_chain, &wire_url);
+            if credentials {
+                // The profile's cookies first.
+                cookies.wait_for_load().await;
+            }
+            let sa_status = if credentials {
+                cookies.storage_access_status(
+                    &wire_url,
+                    request.trusted.as_ref(),
+                    &url_chain,
+                    sa_retry_active,
+                    sa_hop_kind,
+                )
+            } else {
+                None
+            };
+            if credentials
+                && let Some(cookie) = cookies.cookie_header(
+                    &wire_url,
+                    request.trusted.as_ref(),
+                    &method,
+                    &url_chain,
+                    sa_retry_active,
+                    sa_hop_kind,
+                )
+            {
+                sent.push(("cookie".to_owned(), cookie));
+            }
+            if let Some(cors) = &cors {
+                cors.add_origin(&method, &wire_url, current_policy, &mut sent);
+                // Fetch's "CORS-preflight fetch" backed by
+                // `CorsPreflightCache` (Chromium's `PreflightController`):
+                // skip `OPTIONS` when an unexpired partitioned entry covers
+                // the method and unsafe headers and load flags do not
+                // bypass the cache.
+                if let Some(mut preflight) = cors.preflight(&method, &headers) {
+                    let cache_key =
+                        PreflightCacheKey::for_request(request, &wire_url, cors.request_origin());
+                    let cache_hit = !CorsPreflightCache::should_bypass_lookup(request)
+                        && cache_key.as_ref().is_some_and(|key| {
+                            preflight_cache.allows(key, &method, &headers, Instant::now())
+                        });
+                    if !cache_hit {
+                        if let Some(referer) = &hop_referer {
+                            preflight.push(("referer".to_owned(), referer.clone()));
+                        }
+                        crate::sec_fetch::add_preflight_headers(
+                            request,
+                            &url_chain,
                             &wire_url,
-                            "*/*",
-                            &preflight,
-                            None,
-                            Some(crate::http::DEFAULT_READ_TIMEOUT),
-                        )
-                        .await
-                    {
-                        Ok(answer) => answer,
-                        Err(err) => {
-                            if let Some(key) = &cache_key {
-                                preflight_cache.remove(key);
+                            &mut preflight,
+                        );
+                        // Its body isn't read (Chromium's isn't either):
+                        // one that never ends mustn't stall the request.
+                        let answer = match transport
+                            .send(
+                                "OPTIONS",
+                                &wire_url,
+                                "*/*",
+                                &preflight,
+                                None,
+                                Some(crate::http::DEFAULT_READ_TIMEOUT),
+                            )
+                            .await
+                        {
+                            Ok(answer) => answer,
+                            Err(err) => {
+                                if let Some(key) = &cache_key {
+                                    preflight_cache.remove(key);
+                                }
+                                return Err(err);
                             }
-                            return Err(err);
+                        };
+                        let parsed =
+                            match cors.check_preflight(&wire_url, &answer, &method, &headers) {
+                                Ok(parsed) => parsed,
+                                Err(err) => {
+                                    if let Some(key) = &cache_key {
+                                        preflight_cache.remove(key);
+                                    }
+                                    return Err(err);
+                                }
+                            };
+                        if !CorsPreflightCache::should_skip_store(request)
+                            && let Some(key) = cache_key
+                        {
+                            preflight_cache.insert(key, wire_url.origin(), parsed, Instant::now());
                         }
-                    };
-                    let parsed = match cors.check_preflight(&wire_url, &answer, &method, &headers) {
-                        Ok(parsed) => parsed,
-                        Err(err) => {
-                            if let Some(key) = &cache_key {
-                                preflight_cache.remove(key);
-                            }
-                            return Err(err);
-                        }
-                    };
-                    if !CorsPreflightCache::should_skip_store(request)
-                        && let Some(key) = cache_key
-                    {
-                        preflight_cache.insert(key, wire_url.origin(), parsed, Instant::now());
                     }
                 }
+            } else if request.mode == protocol::network::RequestMode::Navigate
+                && !matches!(method.as_str(), "GET" | "HEAD")
+            {
+                let initiator = request
+                    .trusted
+                    .as_ref()
+                    .and_then(|trusted| trusted.initiator.as_deref())
+                    .or(request.initiator.as_deref())
+                    .unwrap_or("null");
+                let tainted = is_redirect_tainted_origin(initiator, &url_chain, &wire_url);
+                crate::cors::append_non_cors_origin(
+                    initiator,
+                    tainted,
+                    &method,
+                    &wire_url,
+                    current_policy,
+                    &mut sent,
+                );
             }
-        } else if request.mode == protocol::network::RequestMode::Navigate
-            && !matches!(method.as_str(), "GET" | "HEAD")
-        {
-            let initiator = request
+            // Attach `Origin` for Storage Access Headers (W3C Storage
+            // Access Headers §3.1) when `Sec-Fetch-Storage-Access` is
+            // `inactive` or `active`, and maintain Fetch's tainted
+            // `Origin: null` across any subsequent cross-origin redirect
+            // after `Origin` was attached.
+            let sa_initiator = request
                 .trusted
                 .as_ref()
                 .and_then(|trusted| trusted.initiator.as_deref())
-                .or(request.initiator.as_deref())
-                .unwrap_or("null");
-            let tainted = is_redirect_tainted_origin(initiator, &url_chain, &wire_url);
-            crate::cors::append_non_cors_origin(
-                initiator,
-                tainted,
-                &method,
+                .or(request.initiator.as_deref());
+            let sa_tainted = sa_initiator.is_some_and(|initiator| {
+                is_redirect_tainted_origin(initiator, &url_chain, &wire_url)
+            });
+            if (matches!(
+                sa_status,
+                Some(
+                    crate::cookies::StorageAccessStatus::Inactive
+                        | crate::cookies::StorageAccessStatus::Active
+                )
+            ) || sa_origin_sent)
+                && let Some(initiator) = sa_initiator
+                && !sent
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("origin"))
+            {
+                let value = if sa_tainted { "null" } else { initiator };
+                sent.push(("origin".to_owned(), value.to_owned()));
+                sa_origin_sent = true;
+            }
+            // Attach `Referer`, Fetch Metadata (`Sec-Fetch-*`),
+            // `Accept-Language`, and `Sec-CH-UA*` after CORS preflight
+            // evaluation and before the HTTP cache so `Vary` matching sees
+            // the exact hop headers.
+            if let Some(referer) = &hop_referer {
+                sent.push(("referer".to_owned(), referer.clone()));
+            }
+            crate::sec_fetch::add_headers(request, &url_chain, &wire_url, sa_status, &mut sent);
+            crate::client_hints::add_headers(
+                client_hints_config,
+                client_hints,
+                request,
                 &wire_url,
-                current_policy,
                 &mut sent,
             );
-        }
-        // Attach `Origin` for Storage Access Headers (W3C Storage Access
-        // Headers §3.1) when `Sec-Fetch-Storage-Access` is `inactive` or
-        // `active`, and maintain Fetch's tainted `Origin: null` across any
-        // subsequent cross-origin redirect after `Origin` was attached.
-        let sa_initiator = request
-            .trusted
-            .as_ref()
-            .and_then(|trusted| trusted.initiator.as_deref())
-            .or(request.initiator.as_deref());
-        let sa_tainted = sa_initiator
-            .is_some_and(|initiator| is_redirect_tainted_origin(initiator, &url_chain, &wire_url));
-        if (matches!(
-            sa_status,
-            Some(
-                crate::cookies::StorageAccessStatus::Inactive
-                    | crate::cookies::StorageAccessStatus::Active
-            )
-        ) || sa_origin_sent)
-            && let Some(initiator) = sa_initiator
-            && !sent
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case("origin"))
-        {
-            let value = if sa_tainted { "null" } else { initiator };
-            sent.push(("origin".to_owned(), value.to_owned()));
-            sa_origin_sent = true;
-        }
-        // Attach `Referer`, Fetch Metadata (`Sec-Fetch-*`), `Accept-Language`,
-        // and `Sec-CH-UA*` after CORS preflight evaluation and before the HTTP
-        // cache so `Vary` matching sees the exact hop headers.
-        if let Some(referer) = &hop_referer {
-            sent.push(("referer".to_owned(), referer.clone()));
-        }
-        crate::sec_fetch::add_headers(request, &url_chain, &wire_url, sa_status, &mut sent);
-        crate::client_hints::add_headers(
-            client_hints_config,
-            client_hints,
-            request,
-            &wire_url,
-            &mut sent,
-        );
-        // W3C Upgrade Insecure Requests §3.1 (Chromium's `navigation_request.cc`):
-        // attach `Upgrade-Insecure-Requests: 1` to navigation requests before
-        // the HTTP cache so `Vary: Upgrade-Insecure-Requests` matches cleanly.
-        if request.mode == protocol::network::RequestMode::Navigate
-            && !sent
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case("upgrade-insecure-requests"))
-        {
-            sent.push(("upgrade-insecure-requests".to_owned(), "1".to_owned()));
-        }
-        if let Some(id) = request
-            .event_source
-            .as_ref()
-            .and_then(|es| es.last_event_id.as_deref())
-            .filter(|id| !id.is_empty())
-        {
-            // Appended after CORS preflight evaluation per HTML §9.2.2
-            // (Chromium's `CorsPreflightPolicy::kPreventPreflight`); UTF-8
-            // octets are isomorphic-encoded as a `ByteString` for wire output.
-            let encoded: String = id.as_bytes().iter().map(|&b| char::from(b)).collect();
-            sent.push(("last-event-id".to_owned(), encoded));
-        }
-        let hop_body = upload_body.as_ref();
-        let mut raw = crate::http_cache::transaction::send(
-            cache,
-            transport,
-            request,
-            crate::http_cache::transaction::Hop {
-                credentials,
-                method: &method,
-                url: &wire_url,
-                accept,
-                headers: &sent,
-                body: hop_body,
-                bypass_cache: sa_retry_active,
-            },
-        )
-        .await?;
-        // A redirect's or 401 challenge's cookies are kept too, before it is
-        // followed, retried, or refused by CORS (Chromium's `URLRequestHttpJob`
-        // keeps them before its checks). `Clear-Site-Data` runs immediately
-        // after `Set-Cookie` and before any redirect/retry/response delivery so
-        // same-response cookies and cacheable entries never survive a clear.
-        if credentials {
-            cookies.set_from_response(
-                &wire_url,
-                request.trusted.as_ref(),
-                &raw.headers,
-                &url_chain,
-                sa_retry_active,
-                sa_hop_kind,
-            );
-        }
-        crate::clear_site_data::apply(
-            request,
-            &wire_url,
-            credentials,
-            &url_chain,
-            sa_retry_active,
-            &raw.headers,
-            cookies,
-            cache,
-            preflight_cache,
-            client_hints_config,
-            clear_site_data_delegate,
-            reporting_internal,
-        )
-        .await;
-        // W3C Storage Access Headers: when a third-party request with an
-        // unexpired grant was sent with `Sec-Fetch-Storage-Access: inactive`
-        // and the server replies with `Activate-Storage-Access: retry` matching
-        // the request's initiator, retry this hop at most once with
-        // `Sec-Fetch-Storage-Access: active` and unpartitioned cookies.
-        let effective_sa_initiator = (!sa_tainted)
-            .then_some(
-                request
-                    .trusted
-                    .as_ref()
-                    .and_then(|t| t.initiator.as_deref()),
-            )
-            .flatten();
-        if credentials
-            && !sa_retry_active
-            && sa_status == Some(crate::cookies::StorageAccessStatus::Inactive)
-            && let Some(trusted) = request.trusted.as_ref()
-            && let Some(crate::cookies::ActivateStorageAccess::Retry { allowed_origin }) =
-                crate::cookies::parse_activate_storage_access(&raw.headers)
-            && allowed_origin.matches(effective_sa_initiator, &wire_url)
-        {
-            drop(raw);
-            sa_retry_active = true;
-            sent.retain(|(name, _)| {
-                !name.eq_ignore_ascii_case("cookie")
-                    && !name.eq_ignore_ascii_case("sec-fetch-storage-access")
-            });
-            if let Some(cookie) = cookies.cookie_header(
-                &wire_url,
-                Some(trusted),
-                &method,
-                &url_chain,
-                true,
-                sa_hop_kind,
-            ) {
-                sent.push(("cookie".to_owned(), cookie));
+            // W3C Upgrade Insecure Requests §3.1 (Chromium's
+            // `navigation_request.cc`): attach
+            // `Upgrade-Insecure-Requests: 1` to navigation requests before
+            // the HTTP cache so `Vary: Upgrade-Insecure-Requests` matches
+            // cleanly.
+            if request.mode == protocol::network::RequestMode::Navigate
+                && !sent
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("upgrade-insecure-requests"))
+            {
+                sent.push(("upgrade-insecure-requests".to_owned(), "1".to_owned()));
             }
-            sent.push((
-                "Sec-Fetch-Storage-Access".to_owned(),
-                crate::cookies::StorageAccessStatus::Active
-                    .header_value()
-                    .to_owned(),
-            ));
-            raw = crate::http_cache::transaction::send(
+            if let Some(id) = request
+                .event_source
+                .as_ref()
+                .and_then(|es| es.last_event_id.as_deref())
+                .filter(|id| !id.is_empty())
+            {
+                // Appended after CORS preflight evaluation per HTML §9.2.2
+                // (Chromium's `CorsPreflightPolicy::kPreventPreflight`);
+                // UTF-8 octets are isomorphic-encoded as a `ByteString`
+                // for wire output.
+                let encoded: String = id.as_bytes().iter().map(|&b| char::from(b)).collect();
+                sent.push(("last-event-id".to_owned(), encoded));
+            }
+            let hop_body = upload_body.as_ref();
+            let mut raw = crate::http_cache::transaction::send(
                 cache,
                 transport,
                 request,
@@ -660,83 +615,19 @@ pub(crate) async fn load(
                     accept,
                     headers: &sent,
                     body: hop_body,
-                    bypass_cache: true,
-                },
-            )
-            .await?;
-            cookies.set_from_response(
-                &wire_url,
-                Some(trusted),
-                &raw.headers,
-                &url_chain,
-                true,
-                sa_hop_kind,
-            );
-            crate::clear_site_data::apply(
-                request,
-                &wire_url,
-                credentials,
-                &url_chain,
-                true,
-                &raw.headers,
-                cookies,
-                cache,
-                preflight_cache,
-                client_hints_config,
-                clear_site_data_delegate,
-                reporting_internal,
-            )
-            .await;
-        }
-        // Per Fetch §4.5 ("HTTP-network-or-cache fetch"), URL credentials are
-        // only turned into `Authorization: Basic` in response to a `401` Basic
-        // challenge, never preemptively, and an explicit author `Authorization`
-        // header always takes precedence. Retry at most once per hop so wrong
-        // credentials return the second `401` rather than looping.
-        let author_has_authorization = headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
-        let same_origin_hop = cors
-            .as_ref()
-            .is_none_or(|cors| cors.tainting == ResponseTainting::Basic);
-        if raw.status == 401
-            && same_origin_hop
-            && credentials
-            && !author_has_authorization
-            && let Some(auth_value) = hop_basic_auth
-            && has_basic_auth_challenge(&raw.headers)
-        {
-            drop(raw);
-            let mut retry_headers = sent;
-            // Refresh `Cookie` after the 401 response's `Set-Cookie` and
-            // `Clear-Site-Data` processing before re-sending the hop.
-            retry_headers.retain(|(name, _)| !name.eq_ignore_ascii_case("cookie"));
-            if let Some(cookie) = cookies.cookie_header(
-                &wire_url,
-                request.trusted.as_ref(),
-                &method,
-                &url_chain,
-                sa_retry_active,
-                sa_hop_kind,
-            ) {
-                retry_headers.push(("cookie".to_owned(), cookie));
-            }
-            retry_headers.push(("authorization".to_owned(), auth_value));
-            raw = crate::http_cache::transaction::send(
-                cache,
-                transport,
-                request,
-                crate::http_cache::transaction::Hop {
-                    credentials,
-                    method: &method,
-                    url: &wire_url,
-                    accept,
-                    headers: &retry_headers,
-                    body: hop_body,
                     bypass_cache: sa_retry_active,
                 },
             )
             .await?;
+            if wire_url.scheme() == "https" && !raw.from_cache && hsts_allowed {
+                transport_security.update_from_response(&wire_url, &raw.headers);
+            }
+            // A redirect's or 401 challenge's cookies are kept too, before
+            // it is followed, retried, or refused by CORS (Chromium's
+            // `URLRequestHttpJob` keeps them before its checks).
+            // `Clear-Site-Data` runs immediately after `Set-Cookie` and
+            // before any redirect/retry/response delivery so same-response
+            // cookies and cacheable entries never survive a clear.
             if credentials {
                 cookies.set_from_response(
                     &wire_url,
@@ -762,9 +653,178 @@ pub(crate) async fn load(
                 reporting_internal,
             )
             .await;
-        }
+            // W3C Storage Access Headers: when a third-party request with
+            // an unexpired grant was sent with
+            // `Sec-Fetch-Storage-Access: inactive` and the server replies
+            // with `Activate-Storage-Access: retry` matching the request's
+            // initiator, retry this hop at most once with
+            // `Sec-Fetch-Storage-Access: active` and unpartitioned
+            // cookies.
+            let effective_sa_initiator = (!sa_tainted)
+                .then_some(
+                    request
+                        .trusted
+                        .as_ref()
+                        .and_then(|t| t.initiator.as_deref()),
+                )
+                .flatten();
+            if credentials
+                && !sa_retry_active
+                && sa_status == Some(crate::cookies::StorageAccessStatus::Inactive)
+                && let Some(trusted) = request.trusted.as_ref()
+                && let Some(crate::cookies::ActivateStorageAccess::Retry { allowed_origin }) =
+                    crate::cookies::parse_activate_storage_access(&raw.headers)
+                && allowed_origin.matches(effective_sa_initiator, &wire_url)
+            {
+                drop(raw);
+                sa_retry_active = true;
+                sent.retain(|(name, _)| {
+                    !name.eq_ignore_ascii_case("cookie")
+                        && !name.eq_ignore_ascii_case("sec-fetch-storage-access")
+                });
+                if let Some(cookie) = cookies.cookie_header(
+                    &wire_url,
+                    Some(trusted),
+                    &method,
+                    &url_chain,
+                    true,
+                    sa_hop_kind,
+                ) {
+                    sent.push(("cookie".to_owned(), cookie));
+                }
+                sent.push((
+                    "Sec-Fetch-Storage-Access".to_owned(),
+                    crate::cookies::StorageAccessStatus::Active
+                        .header_value()
+                        .to_owned(),
+                ));
+                raw = crate::http_cache::transaction::send(
+                    cache,
+                    transport,
+                    request,
+                    crate::http_cache::transaction::Hop {
+                        credentials,
+                        method: &method,
+                        url: &wire_url,
+                        accept,
+                        headers: &sent,
+                        body: hop_body,
+                        bypass_cache: true,
+                    },
+                )
+                .await?;
+                if wire_url.scheme() == "https" && !raw.from_cache && hsts_allowed {
+                    transport_security.update_from_response(&wire_url, &raw.headers);
+                }
+                cookies.set_from_response(
+                    &wire_url,
+                    Some(trusted),
+                    &raw.headers,
+                    &url_chain,
+                    true,
+                    sa_hop_kind,
+                );
+                crate::clear_site_data::apply(
+                    request,
+                    &wire_url,
+                    credentials,
+                    &url_chain,
+                    true,
+                    &raw.headers,
+                    cookies,
+                    cache,
+                    preflight_cache,
+                    client_hints_config,
+                    clear_site_data_delegate,
+                    reporting_internal,
+                )
+                .await;
+            }
+            // Per Fetch §4.5 ("HTTP-network-or-cache fetch"), URL
+            // credentials are only turned into `Authorization: Basic` in
+            // response to a `401` Basic challenge, never preemptively, and
+            // an explicit author `Authorization` header always takes
+            // precedence. Retry at most once per hop so wrong credentials
+            // return the second `401` rather than looping.
+            let author_has_authorization = headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+            let same_origin_hop = cors
+                .as_ref()
+                .is_none_or(|cors| cors.tainting == ResponseTainting::Basic);
+            if raw.status == 401
+                && same_origin_hop
+                && credentials
+                && !author_has_authorization
+                && let Some(auth_value) = hop_basic_auth
+                && has_basic_auth_challenge(&raw.headers)
+            {
+                drop(raw);
+                let mut retry_headers = sent;
+                // Refresh `Cookie` after the 401 response's `Set-Cookie`
+                // and `Clear-Site-Data` processing before re-sending the
+                // hop.
+                retry_headers.retain(|(name, _)| !name.eq_ignore_ascii_case("cookie"));
+                if let Some(cookie) = cookies.cookie_header(
+                    &wire_url,
+                    request.trusted.as_ref(),
+                    &method,
+                    &url_chain,
+                    sa_retry_active,
+                    sa_hop_kind,
+                ) {
+                    retry_headers.push(("cookie".to_owned(), cookie));
+                }
+                retry_headers.push(("authorization".to_owned(), auth_value));
+                raw = crate::http_cache::transaction::send(
+                    cache,
+                    transport,
+                    request,
+                    crate::http_cache::transaction::Hop {
+                        credentials,
+                        method: &method,
+                        url: &wire_url,
+                        accept,
+                        headers: &retry_headers,
+                        body: hop_body,
+                        bypass_cache: sa_retry_active,
+                    },
+                )
+                .await?;
+                if wire_url.scheme() == "https" && !raw.from_cache && hsts_allowed {
+                    transport_security.update_from_response(&wire_url, &raw.headers);
+                }
+                if credentials {
+                    cookies.set_from_response(
+                        &wire_url,
+                        request.trusted.as_ref(),
+                        &raw.headers,
+                        &url_chain,
+                        sa_retry_active,
+                        sa_hop_kind,
+                    );
+                }
+                crate::clear_site_data::apply(
+                    request,
+                    &wire_url,
+                    credentials,
+                    &url_chain,
+                    sa_retry_active,
+                    &raw.headers,
+                    cookies,
+                    cache,
+                    preflight_cache,
+                    client_hints_config,
+                    clear_site_data_delegate,
+                    reporting_internal,
+                )
+                .await;
+            }
+            (raw, hop_referer, credentials, sa_status, false)
+        };
+        let mut raw = raw;
         url = wire_url;
-        if let Some(cors) = &cors {
+        if !hsts_synthetic && let Some(cors) = &cors {
             cors.check(&url, &raw)?;
         }
         // A renderer's `no-cors` request (one with an initiator: the
@@ -868,7 +928,7 @@ pub(crate) async fn load(
                 } else {
                     still_permanent = false;
                 }
-                if let Some(cors) = &mut cors {
+                if !hsts_synthetic && let Some(cors) = &mut cors {
                     cors.redirect(&url, &next)?;
                 }
                 // Fetch's "HTTP-redirect fetch": a 301 or 302 of a `POST`,
@@ -988,6 +1048,31 @@ pub(crate) async fn load(
         NetErrorCode::TooManyRedirects,
         request.url.clone(),
     ))
+}
+
+/// Builds Chromium's synthetic `307 Internal Redirect` response for an HSTS
+/// upgrade from `original` (`http:`) to `upgraded` (`https:`), carrying
+/// `Non-Authoritative-Reason: HSTS` and `Cross-Origin-Resource-Policy:
+/// cross-origin` so COEP `require-corp` contexts never block the internal hop.
+fn synthetic_hsts_redirect(original: &Url, upgraded: &Url) -> RawResponse {
+    RawResponse {
+        status: 307,
+        status_text: "Internal Redirect".to_owned(),
+        headers: vec![
+            ("location".to_owned(), upgraded.to_string()),
+            ("non-authoritative-reason".to_owned(), "HSTS".to_owned()),
+            (
+                "cross-origin-resource-policy".to_owned(),
+                "cross-origin".to_owned(),
+            ),
+        ],
+        body: HttpBody::stored(original.clone(), Vec::new(), None),
+        timing: local_timing(TimeTicks::now()),
+        remote_address: None,
+        protocol: "",
+        encoded_headers_length: 0,
+        from_cache: false,
+    }
 }
 
 /// Encodes percent-decoded URL userinfo as an HTTP Basic `Authorization` header

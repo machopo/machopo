@@ -21,6 +21,7 @@ mod cookies;
 mod cors_preflight_cache;
 mod embedder_policy;
 mod event_source;
+mod hsts;
 mod http_cache;
 mod keepalive;
 mod load;

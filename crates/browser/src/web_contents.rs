@@ -4571,6 +4571,7 @@ impl WebContents {
                 let navigation = NavigationRequest {
                     id: navigation_id,
                     begin: asked.begin,
+                    current_url: url.clone(),
                     url,
                     redirects: RedirectChain::default(),
                     commit_params,
@@ -4763,6 +4764,7 @@ impl WebContents {
         let navigation = NavigationRequest {
             id: navigation_id,
             begin: asked.begin,
+            current_url: url.clone(),
             url,
             redirects: RedirectChain::default(),
             commit_params,
@@ -7463,6 +7465,7 @@ impl WebContents {
                         if let Some(navigation) =
                             self.frame_tree.navigation_mut(frame, navigation_id)
                         {
+                            navigation.current_url = redirect.new_url.clone();
                             navigation.load.follow_redirect();
                         }
                         return;
@@ -7691,9 +7694,9 @@ impl WebContents {
         let error = status.error.unwrap_or_else(|| {
             NetError::new(NetErrorCode::Failed, "the load ended without a response")
         });
-        tracing::warn!(url = %navigation.url, code = error.code.name(), detail = %error.detail, "navigation failed");
+        tracing::warn!(url = %navigation.current_url, code = error.code.name(), detail = %error.detail, "navigation failed");
         let document = CommittedDocument::error_page(
-            navigation.url.clone(),
+            navigation.current_url.clone(),
             crate::loader::error_page(&error),
         );
         let source = CommitSource {

@@ -111,6 +111,12 @@ pub(crate) struct NavigationRequest {
     pub(crate) id: u64,
     pub(crate) begin: Option<BeginSource>,
     pub(crate) url: String,
+    /// The URL of the navigation's current hop (updated when an accepted
+    /// redirect is followed, such as an HSTS `307 Internal Redirect`), so a
+    /// navigation that fails without a response commits its error page at the
+    /// final attempted URL while [`url`](Self::url) stays the initial URL for
+    /// CORP and CSP `asked` checks.
+    pub(crate) current_url: String,
     /// The redirects it followed, kept browser-side until commit summarizes
     /// them for the final committed origin.
     pub(crate) redirects: RedirectChain,

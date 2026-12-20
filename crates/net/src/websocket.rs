@@ -698,6 +698,7 @@ impl PipeState {
 pub(crate) async fn run_connection(
     ctx: WebSocketContext,
     cookies: CookieJar,
+    transport_security: crate::transport_security::TransportSecurityState,
     mut job: WebSocketJob,
 ) {
     let socket_id = job.open.socket_id;
@@ -709,8 +710,14 @@ pub(crate) async fn run_connection(
         emit_closed(&flow, on_event, socket_id, true, false, 1006, String::new());
         return;
     }
-    let Some((is_tls, ws_wire, http_url, unbracketed_host, host_header, port)) =
-        prepare_urls(&job.open.url)
+    let Some((
+        mut is_tls,
+        mut ws_wire,
+        mut http_url,
+        mut unbracketed_host,
+        mut host_header,
+        mut port,
+    )) = prepare_urls(&job.open.url)
     else {
         emit_closed(&flow, on_event, socket_id, true, false, 1006, String::new());
         return;
@@ -728,6 +735,42 @@ pub(crate) async fn run_connection(
     {
         emit_closed(&flow, on_event, socket_id, true, false, 1006, String::new());
         return;
+    }
+    // RFC 6797 §8.3: upgrade eligible plaintext `ws:` connections to `wss:`
+    // when the target host (or an `includeSubDomains` ancestor) has an active
+    // HSTS policy, clearing `:80` to default `443` and preserving custom ports.
+    if !is_tls
+        && crate::transport_security::allows_hsts_for_trusted(&http_url, Some(&job.open.trusted))
+    {
+        transport_security.wait_for_load().await;
+        if transport_security.should_upgrade(&http_url) {
+            let Some(upgraded_ws) = site::mixed_content::upgrade_insecure_url(&job.open.url) else {
+                emit_closed(&flow, on_event, socket_id, true, false, 1006, String::new());
+                return;
+            };
+            let Some((
+                next_tls,
+                next_ws_wire,
+                next_http_url,
+                next_unbracketed,
+                next_host_header,
+                next_port,
+            )) = prepare_urls(&upgraded_ws)
+            else {
+                emit_closed(&flow, on_event, socket_id, true, false, 1006, String::new());
+                return;
+            };
+            if is_blocked_port(next_port) {
+                emit_closed(&flow, on_event, socket_id, true, false, 1006, String::new());
+                return;
+            }
+            is_tls = next_tls;
+            ws_wire = next_ws_wire;
+            http_url = next_http_url;
+            unbracketed_host = next_unbracketed;
+            host_header = next_host_header;
+            port = next_port;
+        }
     }
 
     let sa_status = cookies.storage_access_status(

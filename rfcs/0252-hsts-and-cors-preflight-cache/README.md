@@ -1,7 +1,7 @@
 # RFC 0252：HSTS（`Strict-Transport-Security`）與 CORS Preflight Cache（`Access-Control-Max-Age`）
 
 - 開始日期：2026-12-20
-- 狀態：🚧 已排程：2026-12-20（已決定的事項第 1 到 5 條）
+- 狀態：✅ 已完成：2026-12-20（兩階段全數完成於 Windows 11；驗收與突變測試結果見 `progress.md`，剩餘限制見 `docs/limitations.md`）
 - 細節：`details.md`
 - 進度：`progress.md`
 
@@ -32,7 +32,7 @@
 
 ### 不在範圍內
 
-- **靜態 HSTS Preload List**（如 Chromium 的 `transport_security_state_static.json` 與建置期壓縮表）：留於「之後的可能」（見待決定第 1 條）。
+- **靜態 HSTS Preload List**（如 Chromium 的 `transport_security_state_static.json` 與建置期壓縮表）：留於「之後的可能」（見已決定的事項第 1 條）。
 - **HPKP（`Public-Key-Pins`）與 Expect-CT**：三家皆已廢除，不做。
 - **HTTPS-First Mode / 自動 HTTPS 升級**：屬瀏覽器 UX 升級策略，與 HSTS 不同，不做。
 - **DevTools 專屬 HSTS 檢視頁（`chrome://net-internals/#hsts`）或獨立的 CORS Preflight Network 面板列**：前者不在範圍內，後者屬 DevTools Network 面板既有已知限制。
@@ -113,18 +113,18 @@
   - `TransportSecurityState`（對應 Chromium `net::TransportSecurityState`）：
     - 記憶體表 `HashMap<[u8; 32], DynamicStsEntry>`（key 為 `SHA-256(canonical_host)`，`DynamicStsEntry { expiry_us: i64, include_sub_domains: bool, last_observed_us: i64 }`，時間沿用 `crate::cookies::Time` UTC 微秒，上限 `MAX_DYNAMIC_STS_ENTRIES = 16_384`）。
     - 預留 `static_sts` 查詢點（目前為空，日後接入 Preload List 不必改動呼叫端）。
-    - `TransportSecurityStore`（對應 Chromium `net::TransportSecurityPersister`）：當 `NetworkContextParams.data_directory` 為 `Some(dir)` 時，透過既有 `crates/sql` ＋ `crates/net/src/database_thread.rs` 於背景執行緒開啟 `TransportSecurity` SQLite 資料庫（schema v1：`sts_entries(host_hash BLOB PRIMARY KEY, expiry_us INTEGER NOT NULL, include_sub_domains INTEGER NOT NULL, last_observed_us INTEGER NOT NULL)`），啟動時載入未過期條目、寫入採批次非同步落盤、`NetworkContext::close()`／`closed_by()` 限時 flush。`data_directory == None` 時純記憶體零磁碟 I/O。
+    - `TransportSecurityStore`（對應 Chromium `net::TransportSecurityPersister`）：當 `NetworkContextParams.data_directory` 為 `Some(dir)` 時，透過既有 `crates/sql` ＋ `crates/net/src/database_thread.rs` 管理 `TransportSecurity` SQLite 資料庫（schema v1：`sts_entries(host_hash BLOB PRIMARY KEY, expiry_us INTEGER NOT NULL, include_sub_domains INTEGER NOT NULL, last_observed_us INTEGER NOT NULL)`）。啟動時採惰性策略（`2-1A`）：若磁碟尚無 `TransportSecurity` 檔則不開 SQLite、不 spawn 背景執行緒（零啟動成本），待首次收到有效 `Strict-Transport-Security` 標頭要落盤時才惰性 spawn 背景 `DatabaseThread`；若已有檔案則於背景執行緒非同步載入未過期條目，僅明文 `http:`／`ws:` 請求在查詢前 `wait_for_load()`（`https:`／`wss:` 與記憶體 profile 零等待）。寫入採非同步落盤、`NetworkContext::close()`／`closed_by()` 限時 flush。`data_directory == None` 時純記憶體零磁碟 I/O。
 - **標頭寫入點（`crates/net/src/url_loader.rs`）**：
   - 於三處取得 `RawResponse`（主請求、Storage Access retry、401 Basic retry）後，若 `wire_url.scheme() == "https"` 且 `!raw.from_cache`（且依決策 3 符合允許寫入之上下文，如頂層導覽或第一方同站請求），解析 `Strict-Transport-Security` 並更新 `TransportSecurityState`（`max_age == 0` 立即刪除；否則以 `now + min(max_age, MAX_STS_MAX_AGE)` 寫入）。
   - machopo 的 `HttpTransport` 與 `WebSocket` 不提供憑證錯誤覆寫，凡成功回傳 `Ok` 的 HTTPS 回應皆已通過嚴格 TLS 驗證，滿足 RFC 6797 §8.1 前提。
 - **升級攔截點（`crates/net/src/url_loader.rs` 與 `crates/net/src/websocket.rs`）**：
   - 在 `url_loader.rs` 的 `for hops in 0..=MAX_REDIRECTS` 迴圈中：
     1. 維持 `strip_credentials` → `is_blocked_port` → `is_mixed_content_for_context` → `check_event_source_security` → `blocks_url_host` 在前（確保 Mixed Content 仍先於 HSTS 封鎖，且 bad port／blocked loopback 無法繞過）。
-    2. **在覆寫 `current_referrer` 之前**（且在 HTTP cache、cookies、CORS preflight 之前）：若 `wire_url.scheme() == "http"`、上下文符合決策 3 的升級範圍、且 `transport_security.should_upgrade(&wire_url)` 為 `true`，以 `site::mixed_content::upgrade_insecure_url(&url)` 產出目標 `https:` URL（`:80` → 預設 443，保留自訂埠與原本 userinfo／path／query），建構合成 `RawResponse`（`status: 307`、`status_text: "Internal Redirect"`、`headers`: `location`、`non-authoritative-reason: HSTS`、`cross-origin-resource-policy: cross-origin`、`from_cache: false`），走既有 redirect 分支（含 `RedirectMode::{Follow, Error, Manual}`、`cors.redirect`、保留 `POST` 與 `UploadBody`、`redirects.check`、`redirects.wait_at`、`url_chain.push` 與 `cors.start(&next)`）。
+    2. **在覆寫 `current_referrer` 之前**（且在 HTTP cache、cookies、CORS preflight 之前）：若 `wire_url.scheme() == "http"`、上下文符合已決定的事項第 3 條的升級範圍、且 `transport_security.should_upgrade(&wire_url)` 為 `true`，以 `site::mixed_content::upgrade_insecure_url(&wire_url)` 產出目標 `https:` URL（`:80` → 預設 443，保留自訂埠與 path／query／fragment，並維持 `wire_url` 去 credentials 避免憑證洩漏至合成 `Location`／DevTools），建構合成 `RawResponse`（`status: 307`、`status_text: "Internal Redirect"`、`headers`: `location`、`non-authoritative-reason: HSTS`、`cross-origin-resource-policy: cross-origin`、`from_cache: false`），跳過合成 307 本身的 `cors.check` 與 `cors.redirect` origin tainting（不讓第一方跨源 CORS 請求誤污染為 `Origin: null`），其餘走既有 redirect 分支（含 `RedirectMode::{Follow, Error, Manual}`、保留 `POST` 與 `UploadBody`、`redirects.check`、`redirects.wait_at`、`url_chain.push` 與 `cors.start(&next)`）。
     3. 因為未進入 `determine_referrer` 覆寫 `current_referrer`，升級後的 `https:` 跳仍保有原本的 `Referer`（不會因經過 `http:` 跳被提前降級剝光）。
   - 在 `crates/net/src/websocket.rs`：傳入 `TransportSecurityState`，於 `run_connection` 檢查 `is_blocked_port` 與 `is_mixed_content` 之後（且上下文符合決策 3 升級範圍時），若 `ws:` 命中 HSTS 則直接升級為 `wss:`（`:80` → 預設 443，保留自訂埠）。
-- **Browser 錯誤頁小修補（`crates/browser/src/web_contents.rs`）**：
-  - 於導覽狀態另記 `current_url`（隨 `on_navigation_redirected` 更新），當 HSTS 升級成 `https://` 後發生 TLS／網路失敗而無回應時，錯誤頁顯示最後一跳的 `https://` URL，不誤顯示舊的 `http://` URL（既有 `navigation.url` 維持初始 URL 供 CORP／CSP `asked` 使用）。
+- **Browser 錯誤頁小修補（`crates/browser/src/web_contents.rs`、`crates/browser/src/navigation_request.rs`）**：
+  - 於 `NavigationRequest` 另記 `current_url`（僅於 `on_navigation_redirected` 通過 COEP／COOP／CSP／Mixed Content 檢查並實際跟隨 redirect 時更新），當 HSTS 升級成 `https://` 後發生 TLS／網路失敗而無回應時，錯誤頁顯示最後一跳的 `https://` URL，不誤顯示舊的 `http://` URL（既有 `navigation.url` 維持初始 URL 供 CORP／CSP `asked` 使用，被拒絕的轉址亦不誤改錯誤頁網址）。
 
 ### 測試
 
@@ -182,10 +182,12 @@
 4. **`4A` — HSTS 升級機制：HTTP(S) 於 `url_loader` 產出合成 `307 Internal Redirect`（於覆寫 `current_referrer` 前執行，帶 `Non-Authoritative-Reason: HSTS` 與 `Cross-Origin-Resource-Policy: cross-origin`，零新 IPC），WebSocket 於 `websocket.rs` 直接 `ws:`→`wss:`，並修補 `web_contents.rs` 導覽錯誤頁 URL**。理由：完全對齊 Chromium `URLRequestHttpJob` 與 Fetch §4.1，保留 `POST`／`UploadBody` 並自然接通 Browser CSP、COOP、NavigationTiming、網址列與 DevTools `redirectResponse`。不選 `4B`（靜默改寫 URL，導致 Browser 導覽狀態、DevTools 與 `RedirectMode` 行為脫節）。
 5. **`5A` — CORS Preflight Cache 設計：對齊 Chromium `PreflightCache` 與 `PreflightController`（純記憶體上限 4,096 筆、三鍵 `CachePartition` + `(origin, url_without_fragment, credentials)`、預設 5s／上限 7,200s／`0` 與非法值不快取並清舊鍵、`Authorization` 不適用 `*`、`LoadFlags` 略過與不寫回、`Clear-Site-Data: "cache"` 與 `Network.clearBrowserCache` 清除）**。理由：零跨站側通道、複用既有 `partition_for` 與 `LoadFlags`、完整覆蓋既有與新納管 WPT。不選 `5B`（不分區且不接 `LoadFlags`，會引入跨站側通道且無法通過分區 WPT）。
 6. **`1-1A` — 第 1 階段同鍵寫入策略：同一 `(partition, origin, url, credentials)` 鍵保留單一 `PreflightResult`，新 preflight 成功時直接覆寫（對齊 Chromium `PreflightCache::AppendEntry`），`max-age=0`／非法值或 preflight 失敗時移除舊鍵**。理由：記憶體精確受限於 4,096 筆、無內部 map 膨脹、行為完全對齊 Chromium 且全部既有與新納管 WPT 皆通過。不選 `1-1B`（同鍵內逐 method／header 各自記 expiry 合併，結構較重且須額外限單鍵條目數）。
+7. **`2-1A` — 第 2 階段啟動載入與惰性執行緒策略：磁碟 profile 啟動時先檢查 `TransportSecurity` 檔是否存在，無檔時不開 SQLite、不 spawn 背景執行緒（待首次寫入 HSTS 時才惰性啟動），已有檔案時背景非同步載入並僅於明文 `http:`／`ws:` 查詢前 `wait_for_load()`（`https:`／`wss:` 與記憶體 profile 零等待）**。理由：消除全新 profile 啟動時的執行緒 spawn 與空庫 I/O 成本，同時保證既有 profile 啟動瞬間的首批 `http:`／`ws:` 請求不會在資料庫讀完前漏送明文。不選 `2-1B`（不等待載入，剛啟動時可能漏送一次明文請求）與併入 `CookieStore` 執行緒（避免被 `os_crypt` 金鑰庫拖慢或受其 fail-closed 影響）。
+8. **`2-2A` — 第 2 階段 HSTS `max-age` 上限與自訂埠規則：`max-age` 夾限為 1 年（`31_536_000` 秒，對齊 Chromium `kMaxHSTSAgeSecs`），host key 依 RFC 6797 §8.1 不含埠號，升級複用 `site::mixed_content::upgrade_insecure_url`（顯式 `:80` 改預設 `443`，其他自訂埠保留）**。理由：防止超長期限或時間溢位並與 Chromium 與既有升級邏輯完全一致。不選 `2-2B`（不設 1 年上限）。
 
 ## 待決定
 
-高層架構決定（`1A`–`5A`）與第 1 階段細部決定（`1-1A`）已全部確認；第 2 階段開工前再確認 HSTS 啟動載入等待與 `max-age` 上限等細部選項。
+無（全部設計決定已確認）。
 
 ## 之後的可能
 

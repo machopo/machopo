@@ -3965,6 +3965,7 @@ mod tests {
             id: 42,
             begin: None,
             url: "https://example.test/".into(),
+            current_url: "https://example.test/".into(),
             redirects: crate::origin_bound::RedirectChain::default(),
             commit_params: crate::render_process_host::CommitParams::new(
                 None,
@@ -4473,6 +4474,7 @@ mod tests {
                     ),
                 )),
                 url: "https://example.test/".into(),
+                current_url: "https://example.test/".into(),
                 redirects: crate::origin_bound::RedirectChain::default(),
                 commit_params: crate::render_process_host::CommitParams::new(
                     Some(begin_id),
@@ -5140,6 +5142,7 @@ mod tests {
             id,
             begin: None,
             url: format!("https://example.test/{id}"),
+            current_url: format!("https://example.test/{id}"),
             redirects: crate::origin_bound::RedirectChain::default(),
             commit_params: crate::render_process_host::CommitParams::new(
                 None,
