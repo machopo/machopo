@@ -403,6 +403,9 @@ pub struct ImageFetch {
     /// Snapshotted referrer policy (`<img>`'s `referrerpolicy` falling back to
     /// its document's policy; `Default` for stylesheet background images).
     pub referrer_policy: crate::ReferrerPolicy,
+    /// Whether `ResourceRequest::upgrade_if_insecure` must be set so `net`
+    /// upgrades insecure redirect hops.
+    pub upgrade_if_insecure: bool,
 }
 
 /// What an element's image task does (`Cx::queue_image_task`).
@@ -982,13 +985,16 @@ impl<'gc> Cx<'_, 'gc> {
         // the list here: its request, made in the microtask, is upgraded or
         // refused there (and told once).
         let listed = selected.clone().filter(|key| {
-            self.mixed_content_would_autoupgrade(
-                document,
-                site::mixed_content::ResourceKind::Image,
-                key.cors.is_none(),
-                &key.url,
-            )
-            .is_none()
+            self.would_upgrade_insecure_request(document, &key.url)
+                .is_none()
+                && self
+                    .mixed_content_would_autoupgrade(
+                        document,
+                        site::mixed_content::ResourceKind::Image,
+                        key.cors.is_none(),
+                        &key.url,
+                    )
+                    .is_none()
                 && self.mixed_content_would_allow_request(document, &key.url)
                 && self.csp_would_allow_request(
                     document,
@@ -1073,7 +1079,10 @@ impl<'gc> Cx<'_, 'gc> {
                     rejected
                 });
                 self.reject_decodes(element, &rejected);
-                self.wait_for_image(element, key);
+                let upgrade_if_insecure = self
+                    .document_insecure_requests_policy(document)
+                    .upgrades_insecure_requests();
+                self.wait_for_image(element, key, upgrade_if_insecure);
                 self.set_needs_reattach(element);
             }
             self.set_delaying(loader, element, true);
@@ -1551,42 +1560,44 @@ impl<'gc> Cx<'_, 'gc> {
         key: ImageCacheKey,
     ) {
         // Fetch §4.1 order before consulting the shared list of available
-        // images: (1) Mixed Content Level 2 autoupgrade, (2) CSP, (3) Mixed
-        // Content block. A refused request is a broken image, as one whose
-        // load failed.
+        // images: (1) upgrade-insecure-requests / Mixed Content Level 2
+        // autoupgrade, (2) CSP (Report-Only on pre-upgrade URL, Enforce on
+        // effective URL), (3) Mixed Content block. A refused request is a
+        // broken image, as one whose load failed.
         let at = crate::CspContext::document(self.document_of(element));
-        let effective_url = self.autoupgrade_mixed_content_url(
+        let prepared = self.prepare_request_url(
             at,
             site::mixed_content::ResourceKind::Image,
             key.cors.is_none(),
             &key.url,
         );
         let fetch_key =
-            if effective_url != key.url {
+            if prepared.url != key.url {
                 self.with_requests(loader, |requests| {
                     if let Some(pending) = requests.pending.as_mut().filter(|r| {
                         r.matches_key(&key) && r.state == ImageRequestState::Unavailable
                     }) {
-                        pending.fetch_url = Some(effective_url.clone());
+                        pending.fetch_url = Some(prepared.url.clone());
                     } else if requests.current.matches_key(&key)
                         && requests.current.state == ImageRequestState::Unavailable
                     {
-                        requests.current.fetch_url = Some(effective_url.clone());
+                        requests.current.fetch_url = Some(prepared.url.clone());
                     }
                 });
                 ImageCacheKey {
-                    url: effective_url,
+                    url: prepared.url,
                     cors: key.cors,
                     origin: key.origin,
                 }
             } else {
                 key
             };
-        if !self.csp_allows_request(
+        if !self.csp_allows_request_with_pre_upgrade(
             at,
             site::csp::RequestDestination::Image,
             &site::csp::FetchMetadata::default(),
             &fetch_key.url,
+            prepared.pre_upgrade_url.as_deref(),
         ) || !self.mixed_content_allows_request(
             at,
             site::mixed_content::ResourceKind::Image,
@@ -1601,14 +1612,14 @@ impl<'gc> Cx<'_, 'gc> {
             }
             None => {
                 self.set_delaying(loader, element, true);
-                self.wait_for_image(element, fetch_key);
+                self.wait_for_image(element, fetch_key, prepared.upgrade_if_insecure);
                 self.set_needs_reattach(element);
             }
         }
     }
 
     /// `element`'s request waits for `key`: fetched unless it is already.
-    fn wait_for_image(&self, element: NodeRef<'gc>, key: ImageCacheKey) {
+    fn wait_for_image(&self, element: NodeRef<'gc>, key: ImageCacheKey, upgrade_if_insecure: bool) {
         self.hold_pending_image(element);
         let id = self.node_id(element);
         let doc = self.document_of(element);
@@ -1637,6 +1648,7 @@ impl<'gc> Cx<'_, 'gc> {
                     document,
                     initiator: crate::LoadInitiator::Element(id),
                     referrer_policy,
+                    upgrade_if_insecure,
                 });
             }
         }
@@ -1669,31 +1681,28 @@ impl<'gc> Cx<'_, 'gc> {
     ) -> Result<Option<Image>, RefusedByPolicy> {
         let doc = self.node_by_id(document);
         // Fetch §4.1 order before consulting the shared list of available
-        // images: autoupgrade `no-cors` CSS background images, then check CSP,
-        // then Mixed Content.
-        let effective_url = if let Some(doc) = doc {
+        // images: upgrade-insecure-requests / Mixed Content autoupgrade, then
+        // CSP (Report-Only on pre-upgrade URL), then Mixed Content.
+        let (effective_url, upgrade_if_insecure) = if let Some(doc) = doc {
             let at = crate::CspContext::document(doc);
-            let upgraded = self.autoupgrade_mixed_content_url(
-                at,
-                site::mixed_content::ResourceKind::Image,
-                true,
-                url,
-            );
-            if !self.csp_allows_request(
+            let prepared =
+                self.prepare_request_url(at, site::mixed_content::ResourceKind::Image, true, url);
+            if !self.csp_allows_request_with_pre_upgrade(
                 at,
                 site::csp::RequestDestination::Image,
                 &site::csp::FetchMetadata::default(),
-                &upgraded,
+                &prepared.url,
+                prepared.pre_upgrade_url.as_deref(),
             ) || !self.mixed_content_allows_request(
                 at,
                 site::mixed_content::ResourceKind::Image,
-                &upgraded,
+                &prepared.url,
             ) {
                 return Err(RefusedByPolicy);
             }
-            upgraded
+            (prepared.url, prepared.upgrade_if_insecure)
         } else {
-            url.to_owned()
+            (url.to_owned(), false)
         };
         let doc_policy = doc
             .map(|doc| self.document_referrer_policy(doc))
@@ -1723,6 +1732,7 @@ impl<'gc> Cx<'_, 'gc> {
                         crate::LoadInitiator::Stylesheet(referrer.clone())
                     }),
                     referrer_policy: effective_policy,
+                    upgrade_if_insecure,
                 });
                 cache.wait_as_background(key, document);
                 None
@@ -1747,12 +1757,15 @@ impl<'gc> Cx<'_, 'gc> {
         cors: Option<ScriptCors>,
     ) -> Option<Image> {
         let effective_url = self
-            .mixed_content_would_autoupgrade(
-                document,
-                site::mixed_content::ResourceKind::Image,
-                cors.is_none(),
-                url,
-            )
+            .would_upgrade_insecure_request(document, url)
+            .or_else(|| {
+                self.mixed_content_would_autoupgrade(
+                    document,
+                    site::mixed_content::ResourceKind::Image,
+                    cors.is_none(),
+                    url,
+                )
+            })
             .unwrap_or_else(|| url.to_owned());
         let key = self.image_cache_key(document, effective_url, cors);
         self.available_image(&key).map(|(image, _)| image)

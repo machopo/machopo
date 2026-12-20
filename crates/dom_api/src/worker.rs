@@ -394,7 +394,22 @@ pub(crate) fn construct<'gc, O: OpFront>(
             format!("Failed to construct 'Worker': The URL '{script_url}' is invalid."),
         )
     })?;
-    let allowed = csp_allows_worker(cx, context, &url)
+    let (url, pre_upgrade_url) = match cx.csp_context(context) {
+        Some(at) => {
+            let prepared = cx.prepare_request_url(
+                at,
+                site::mixed_content::ResourceKind::Worker,
+                false,
+                url.as_str(),
+            );
+            (
+                Url::parse(&prepared.url).unwrap_or(url),
+                prepared.pre_upgrade_url,
+            )
+        }
+        None => (url, None),
+    };
+    let allowed = csp_allows_worker(cx, context, &url, pre_upgrade_url.as_deref())
         && mixed_content_allows_worker(
             cx,
             context,
@@ -455,13 +470,15 @@ fn csp_allows_worker<'gc>(
     cx: &ApiCx<'_, 'gc>,
     context: Gc<'gc, ExecutionContext>,
     url: &Url,
+    pre_upgrade_url: Option<&str>,
 ) -> bool {
     cx.csp_context(context).is_none_or(|at| {
-        cx.csp_allows_request(
+        cx.csp_allows_request_with_pre_upgrade(
             at,
             site::csp::RequestDestination::Worker,
             &site::csp::FetchMetadata::default(),
             url.as_str(),
+            pre_upgrade_url,
         )
     })
 }
@@ -526,7 +543,22 @@ pub(crate) fn construct_shared<'gc, O: OpFront>(
             format!("Failed to construct 'SharedWorker': The URL '{script_url}' is invalid."),
         )
     })?;
-    let allowed = csp_allows_worker(cx, context, &url)
+    let (url, pre_upgrade_url) = match cx.csp_context(context) {
+        Some(at) => {
+            let prepared = cx.prepare_request_url(
+                at,
+                site::mixed_content::ResourceKind::SharedWorker,
+                false,
+                url.as_str(),
+            );
+            (
+                Url::parse(&prepared.url).unwrap_or(url),
+                prepared.pre_upgrade_url,
+            )
+        }
+        None => (url, None),
+    };
+    let allowed = csp_allows_worker(cx, context, &url, pre_upgrade_url.as_deref())
         && mixed_content_allows_worker(
             cx,
             context,
@@ -705,25 +737,35 @@ pub(crate) fn import_scripts<H: ScriptHost>(
         })
         .collect::<Result<Vec<_>, _>>()?;
     for url in &parsed {
-        // The worker's Content Security Policy (`script-src-elem`) before
-        // it is asked for: one refused fails as one that couldn't be had
-        // (Blink's `WorkerClassicScriptLoader` asks its fetch context's,
-        // the worker's).
-        let allowed = host.mutate(|cx| {
+        // Fetch §4.1: `upgrade-insecure-requests`, then `script-src-elem` CSP
+        // (`Report-Only` on pre-upgrade URL), then Mixed Content (Blink's
+        // `WorkerClassicScriptLoader`).
+        let (effective_url, allowed) = host.mutate(|cx| {
             let at = dom::CspContext::worker(this.get(cx.gc));
-            cx.csp_allows_request(
+            let prepared = cx.prepare_request_url(
+                at,
+                site::mixed_content::ResourceKind::Script,
+                false,
+                url.as_str(),
+            );
+            let ok = cx.csp_allows_request_with_pre_upgrade(
                 at,
                 site::csp::RequestDestination::Script,
                 &site::csp::FetchMetadata::default(),
-                url.as_str(),
+                &prepared.url,
+                prepared.pre_upgrade_url.as_deref(),
             ) && cx.mixed_content_allows_request(
                 at,
                 site::mixed_content::ResourceKind::Script,
-                url.as_str(),
+                &prepared.url,
+            );
+            (
+                Url::parse(&prepared.url).unwrap_or_else(|_| url.clone()),
+                ok,
             )
         });
         let imported = if allowed {
-            host.import_script(url)
+            host.import_script(&effective_url)
         } else {
             Err(ImportError::Failed)
         };

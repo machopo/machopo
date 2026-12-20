@@ -135,6 +135,7 @@ fn a_request_waits_for_its_fetch_and_delays_the_load_event() {
             document: id,
             initiator: dom::LoadInitiator::Element(asker),
             referrer_policy: dom::ReferrerPolicy::StrictOriginWhenCrossOrigin,
+            upgrade_if_insecure: false,
         }]
     );
 }

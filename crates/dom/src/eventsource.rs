@@ -84,6 +84,7 @@ pub enum EventSourceCommand {
         initiator: String,
         referrer: Option<String>,
         referrer_policy: ReferrerPolicy,
+        upgrade_if_insecure: bool,
     },
     Cancel {
         connection_id: u64,

@@ -1173,6 +1173,9 @@ struct GlobalHost {
     /// Whether this worker prohibits mixed security contexts, checked on
     /// redirects of synchronous loads (`importScripts`, sync XHR).
     prohibits_mixed_security_contexts: bool,
+    /// Effective `InsecureRequestPolicy` (`upgrade-insecure-requests` /
+    /// `block-all-mixed-content`) of this worker's global.
+    insecure_requests_policy: site::mixed_content::InsecureRequestPolicy,
     /// Its creator's, which its module worker's static imports are asked
     /// of; shared with its loop, which asks them of their redirects.
     outside_csp: Rc<OutsideCsp>,
@@ -1194,6 +1197,7 @@ struct GlobalHost {
 struct OutsideCsp {
     policies: Arc<[site::csp::Policy]>,
     prohibits_mixed_security_contexts: bool,
+    insecure_requests_policy: site::mixed_content::InsecureRequestPolicy,
     tell: OutsideCspTell,
 }
 
@@ -1219,7 +1223,21 @@ impl OutsideCsp {
     /// (first asked for as `asked`; `redirected` there), each violation
     /// told to its creator. A URL that doesn't parse is let through: its
     /// load fails by itself.
+    #[cfg(test)]
     fn allows(&self, asked: &str, url: &str, redirected: bool) -> bool {
+        self.allows_with_pre_upgrade(asked, url, redirected, None)
+    }
+
+    /// Like [`Self::allows`], supplying `pre_upgrade_url` when
+    /// `upgrade-insecure-requests` rewrote the request or redirect target so
+    /// `Report-Only` policies evaluate the pre-upgrade URL (W3C UIR §3.4).
+    fn allows_with_pre_upgrade(
+        &self,
+        asked: &str,
+        url: &str,
+        redirected: bool,
+        pre_upgrade_url: Option<&str>,
+    ) -> bool {
         // Most creators have none: nothing to parse the URLs for.
         if self.policies.is_empty() {
             return true;
@@ -1227,12 +1245,14 @@ impl OutsideCsp {
         let (Ok(asked), Ok(url)) = (url::Url::parse(asked), url::Url::parse(url)) else {
             return true;
         };
-        let violations = site::csp::violations_of_request(
+        let pre_upgrade = pre_upgrade_url.and_then(|raw| url::Url::parse(raw).ok());
+        let violations = site::csp::violations_of_request_with_pre_upgrade(
             &self.policies,
             site::csp::RequestDestination::Worker,
             &site::csp::FetchMetadata::default(),
             &url,
             &asked,
+            pre_upgrade.as_ref(),
             redirected,
         );
         let allowed = !violations.iter().any(site::csp::Violation::blocks);
@@ -1371,8 +1391,23 @@ impl GlobalHost {
                         redirect,
                         ..
                     } if redirected == request_id => {
-                        let found =
-                            self.csp_violations_of_redirect(destination, &url, &redirect.new_url);
+                        let pre_upgrade = redirect
+                            .insecure_scheme_was_upgraded
+                            .then(|| {
+                                url::Url::parse(&redirect.new_url)
+                                    .ok()
+                                    .and_then(|u| {
+                                        site::mixed_content::downgrade_https_url_to_http(&u)
+                                    })
+                                    .map(String::from)
+                            })
+                            .flatten();
+                        let found = self.csp_violations_of_redirect(
+                            destination,
+                            &url,
+                            &redirect.new_url,
+                            pre_upgrade.as_deref(),
+                        );
                         refused = found.iter().any(site::csp::Violation::blocks);
                         csp_violations.extend(found);
                         if refused {
@@ -1437,16 +1472,19 @@ impl GlobalHost {
         destination: site::csp::RequestDestination,
         asked: &str,
         url: &str,
+        pre_upgrade_url: Option<&str>,
     ) -> Vec<site::csp::Violation> {
         let (Ok(asked), Ok(url)) = (url::Url::parse(asked), url::Url::parse(url)) else {
             return Vec::new();
         };
-        site::csp::violations_of_request(
+        let pre_upgrade = pre_upgrade_url.and_then(|raw| url::Url::parse(raw).ok());
+        site::csp::violations_of_request_with_pre_upgrade(
             &self.content_security_policies,
             destination,
             &site::csp::FetchMetadata::default(),
             &url,
             &asked,
+            pre_upgrade.as_ref(),
             true,
         )
     }
@@ -1527,6 +1565,7 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
             RequestDestination::Script,
             request.initiator.as_deref(),
         );
+        request.upgrade_if_insecure = self.insecure_requests_policy.upgrades_insecure_requests();
         let loaded = self.load_with_timeout(request, site::csp::RequestDestination::Script, None);
         let script = match loaded.load {
             SyncLoad::Done(result) => imported_worker_script(&result),
@@ -1661,15 +1700,38 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         };
         // A static import of its graph, its creator's policies' before it
         // is sent (its `import()`'s were its realm's, in its DOM).
+        let mut effective_url = url.clone();
         if outside {
-            if !self.outside_csp.allows(url.as_str(), url.as_str(), false) {
-                self.refuse_module(request_id, url, outside, NetErrorCode::BlockedByCsp);
-                return request_id;
+            let mut pre_upgrade: Option<String> = None;
+            if site::mixed_content::should_upgrade_insecure_request(
+                self.outside_csp.insecure_requests_policy,
+                url,
+            ) && let Some(upgraded) = site::mixed_content::upgrade_insecure_url(url)
+            {
+                pre_upgrade = Some(url.as_str().to_owned());
+                effective_url = upgraded;
             }
-            if !self.outside_csp.allows_mixed_content(url.as_str()) {
+            if !self.outside_csp.allows_with_pre_upgrade(
+                effective_url.as_str(),
+                effective_url.as_str(),
+                false,
+                pre_upgrade.as_deref(),
+            ) {
                 self.refuse_module(
                     request_id,
-                    url,
+                    &effective_url,
+                    outside,
+                    NetErrorCode::BlockedByCsp,
+                );
+                return request_id;
+            }
+            if !self
+                .outside_csp
+                .allows_mixed_content(effective_url.as_str())
+            {
+                self.refuse_module(
+                    request_id,
+                    &effective_url,
                     outside,
                     NetErrorCode::BlockedByMixedContent,
                 );
@@ -1677,10 +1739,10 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
             }
         }
         let fetch = ModuleFetch {
-            url: url.as_str().to_owned(),
+            url: effective_url.as_str().to_owned(),
             outside,
         };
-        let Ok(mut request) = ResourceRequest::try_new(url.as_str(), destination) else {
+        let Ok(mut request) = ResourceRequest::try_new(effective_url.as_str(), destination) else {
             let earlier = self.module_fetches.borrow_mut().insert(request_id, fetch);
             debug_assert!(earlier.is_none(), "request {request_id} sent twice");
             self.not_sent(
@@ -1691,6 +1753,13 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         };
         request.mode = RequestMode::Cors;
         request.credentials = crate::loader::script_credentials(credentials);
+        request.upgrade_if_insecure = if outside {
+            self.outside_csp
+                .insecure_requests_policy
+                .upgrades_insecure_requests()
+        } else {
+            self.insecure_requests_policy.upgrades_insecure_requests()
+        };
         request.initiator = Some(if outside {
             self.owner_origin.clone()
         } else {
@@ -2022,6 +2091,7 @@ fn run(thread: WorkerThread) {
     let outside_csp = Rc::new(OutsideCsp {
         policies: Arc::clone(&start.owner_content_security_policies),
         prohibits_mixed_security_contexts: start.owner_prohibits_mixed_security_contexts,
+        insecure_requests_policy: start.owner_insecure_requests_policy,
         tell: OutsideCspTell::Owner {
             owner,
             scheduler: scheduler.clone(),
@@ -2052,6 +2122,7 @@ fn run(thread: WorkerThread) {
         module_fetches: module_fetches.clone(),
         content_security_policies,
         prohibits_mixed_security_contexts: worker_prohibits_mixed,
+        insecure_requests_policy: worker_insecure_requests_policy,
         outside_csp: Rc::clone(&outside_csp),
         blob_urls: RefCell::new(HashSet::new()),
         idb_throttle: Rc::clone(&idb_throttle),
@@ -2364,9 +2435,14 @@ fn run_shared(thread: SharedWorkerThread) {
     let outside_prohibits_mixed = init.prohibits_mixed_security_contexts
         || url::Url::parse(&init.owner_origin)
             .is_ok_and(|u| site::mixed_content::prohibits_mixed_security_contexts_for_url(&u));
+    let owner_content_security_policies: Arc<[site::csp::Policy]> =
+        init.owner_content_security_policies.to_site().into();
+    let outside_insecure_policy =
+        site::csp::insecure_requests_policy_of(&owner_content_security_policies);
     let outside_csp = Rc::new(OutsideCsp {
-        policies: init.owner_content_security_policies.to_site().into(),
+        policies: owner_content_security_policies,
         prohibits_mixed_security_contexts: outside_prohibits_mixed,
+        insecure_requests_policy: outside_insecure_policy,
         tell: OutsideCspTell::Browser {
             to_browser: to_browser.clone(),
             worker: token,
@@ -2393,6 +2469,7 @@ fn run_shared(thread: SharedWorkerThread) {
         module_fetches: module_fetches.clone(),
         content_security_policies,
         prohibits_mixed_security_contexts: init.prohibits_mixed_security_contexts,
+        insecure_requests_policy: init.insecure_requests_policy,
         outside_csp: Rc::clone(&outside_csp),
         blob_urls: RefCell::new(HashSet::new()),
         idb_throttle: Rc::clone(&idb_throttle),
@@ -3253,6 +3330,7 @@ fn run_worker_loop(
                     worker_token,
                     request_id,
                     &redirect.new_url,
+                    redirect.insecure_scheme_was_upgraded,
                 ),
                 // What its policies found at a redirect the browser followed
                 // of an `EventSource`'s connection.
@@ -3370,6 +3448,7 @@ fn worker_redirect_received(
     worker_token: WorkerToken,
     request_id: u64,
     url: &str,
+    insecure_scheme_was_upgraded: bool,
 ) {
     // What it asked for, whether its graph's static import (its creator's
     // policies'), whether it is a `fetch()`/XHR (`Empty` destination), whether
@@ -3396,8 +3475,16 @@ fn worker_redirect_received(
     let Some((asked, outside, is_fetch, streaming, kind)) = asked else {
         return;
     };
+    let pre_upgrade = insecure_scheme_was_upgraded
+        .then(|| {
+            url::Url::parse(url)
+                .ok()
+                .and_then(|u| site::mixed_content::downgrade_https_url_to_http(&u))
+                .map(String::from)
+        })
+        .flatten();
     let refused_code = if outside {
-        if !outside_csp.allows(&asked, url, true) {
+        if !outside_csp.allows_with_pre_upgrade(&asked, url, true, pre_upgrade.as_deref()) {
             Some(NetErrorCode::BlockedByCsp)
         } else if !outside_csp.allows_mixed_content(url) {
             Some(NetErrorCode::BlockedByMixedContent)
@@ -3410,7 +3497,12 @@ fn worker_redirect_received(
         } else {
             site::csp::RequestDestination::Script
         };
-        if !engine.csp_allows_redirect(destination, &asked, url) {
+        if !engine.csp_allows_redirect_with_pre_upgrade(
+            destination,
+            &asked,
+            url,
+            pre_upgrade.as_deref(),
+        ) {
             Some(NetErrorCode::BlockedByCsp)
         } else if !engine.mixed_content_allows_redirect(kind, url) {
             Some(NetErrorCode::BlockedByMixedContent)
@@ -3497,6 +3589,9 @@ fn script_request(start: &WorkerStart) -> Option<ResourceRequest> {
     } else {
         protocol::network::ReferrerPolicy::Default
     };
+    request.upgrade_if_insecure = start
+        .owner_insecure_requests_policy
+        .upgrades_insecure_requests();
     Some(request)
 }
 
@@ -4082,9 +4177,13 @@ mod tests {
             module_fetches: Rc::default(),
             content_security_policies: Arc::default(),
             prohibits_mixed_security_contexts: false,
+            insecure_requests_policy:
+                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
             outside_csp: Rc::new(OutsideCsp {
                 policies: Arc::default(),
                 prohibits_mixed_security_contexts: false,
+                insecure_requests_policy:
+                    site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
                 tell: OutsideCspTell::Owner {
                     owner: Owner::Main,
                     scheduler: scheduler.clone(),
@@ -4115,6 +4214,7 @@ mod tests {
             referrer_policy: dom::ReferrerPolicy::Default,
             keepalive: false,
             use_cors_preflight: false,
+            upgrade_if_insecure: false,
             is_xhr,
             is_beacon: false,
             integrity: String::new(),
@@ -4228,6 +4328,7 @@ mod tests {
                 new_url: to.to_owned(),
                 new_method: "GET".to_owned(),
                 response: *crate::body_collector::tests::head(&[]),
+                insecure_scheme_was_upgraded: false,
             }),
         }))
     }
@@ -4363,6 +4464,8 @@ mod tests {
         host.outside_csp = Rc::new(OutsideCsp {
             policies: policies("worker-src 'self'", site::csp::Disposition::Enforce),
             prohibits_mixed_security_contexts: false,
+            insecure_requests_policy:
+                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
             tell: OutsideCspTell::Owner {
                 owner: Owner::Main,
                 scheduler: renderer.scheduler.clone(),
@@ -4440,6 +4543,8 @@ mod tests {
         let shared = OutsideCsp {
             policies: policies("worker-src 'self'", site::csp::Disposition::Report),
             prohibits_mixed_security_contexts: false,
+            insecure_requests_policy:
+                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
             tell: OutsideCspTell::Browser {
                 to_browser: to_browser.into(),
                 worker,
@@ -4504,6 +4609,8 @@ mod tests {
         let outside = OutsideCsp {
             policies: policies("worker-src 'self'", site::csp::Disposition::Enforce),
             prohibits_mixed_security_contexts: false,
+            insecure_requests_policy:
+                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
             tell: OutsideCspTell::Owner {
                 owner: Owner::Main,
                 scheduler: renderer.scheduler.clone(),
@@ -4553,6 +4660,7 @@ mod tests {
                 token,
                 id,
                 url,
+                false,
             );
         };
         redirect(1, "https://a.example/g");
@@ -4992,6 +5100,8 @@ mod tests {
         let outside = OutsideCsp {
             policies: Arc::default(),
             prohibits_mixed_security_contexts: true,
+            insecure_requests_policy:
+                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
             tell: OutsideCspTell::Owner {
                 owner: Owner::Main,
                 scheduler: renderer.scheduler.clone(),
@@ -5026,6 +5136,7 @@ mod tests {
             token,
             1,
             "http://insecure.example/f",
+            false,
         );
         worker_redirect_received(
             &mut engine,
@@ -5037,6 +5148,7 @@ mod tests {
             token,
             2,
             "http://insecure.example/s.js",
+            false,
         );
         let cancels = browser
             .try_iter()
@@ -5061,5 +5173,216 @@ mod tests {
                     if e.code == NetErrorCode::BlockedByMixedContent
             )
         ));
+    }
+
+    #[test]
+    fn upgrade_insecure_requests_for_worker_static_imports_and_redirects() {
+        use dom_api::WorkerGlobalHost;
+        use site::csp::Disposition;
+        use site::mixed_content::InsecureRequestPolicy;
+
+        let (_to_renderer, _compositor, renderer) = crate::task_queue::channel();
+        let (to_browser, browser) =
+            crossbeam_channel::unbounded::<protocol::renderer::Routed<RendererHostMsg>>();
+        let mut host = worker_host(&renderer.scheduler, to_browser);
+        let own = site::csp::SelfSource::new("https", "a.example", Some(443));
+        let outside_policies: Arc<[site::csp::Policy]> = vec![
+            site::csp::Policy::parse(
+                "upgrade-insecure-requests; worker-src https:",
+                Disposition::Enforce,
+                site::csp::Delivery::Header,
+                &own,
+            ),
+            site::csp::Policy::parse(
+                "worker-src https:",
+                Disposition::Report,
+                site::csp::Delivery::Header,
+                &own,
+            ),
+        ]
+        .into();
+        host.outside_csp = Rc::new(OutsideCsp {
+            policies: Arc::clone(&outside_policies),
+            prohibits_mixed_security_contexts: true,
+            insecure_requests_policy: InsecureRequestPolicy::UPGRADE_INSECURE_REQUESTS,
+            tell: OutsideCspTell::Owner {
+                owner: Owner::Main,
+                scheduler: renderer.scheduler.clone(),
+                id: 11,
+            },
+        });
+        host.content_security_policies = vec![
+            site::csp::Policy::parse(
+                "upgrade-insecure-requests; connect-src https:",
+                Disposition::Enforce,
+                site::csp::Delivery::Header,
+                &own,
+            ),
+            site::csp::Policy::parse(
+                "connect-src https:",
+                Disposition::Report,
+                site::csp::Delivery::Header,
+                &own,
+            ),
+        ]
+        .into();
+        host.insecure_requests_policy = InsecureRequestPolicy::UPGRADE_INSECURE_REQUESTS;
+
+        // 1. Static outside module import upgrades http:// -> https://, sets upgrade_if_insecure,
+        // passes Enforce worker-src https:, and reports pre-upgrade http:// to Report-Only.
+        let insecure_mod = url::Url::parse("http://a.example/static.js").unwrap();
+        let id = host.start_module_fetch(
+            &insecure_mod,
+            dom::ScriptCors::Anonymous,
+            true,
+            None,
+            dom::ReferrerPolicy::Default,
+        );
+        let sent_req = browser
+            .try_iter()
+            .find_map(|routed| match routed.msg {
+                RendererHostMsg::FetchResource {
+                    request_id,
+                    request,
+                    ..
+                } if request_id == id => Some(request),
+                _ => None,
+            })
+            .expect("upgraded static module fetch sent");
+        assert_eq!(sent_req.url.as_str(), "https://a.example/static.js");
+        assert!(sent_req.upgrade_if_insecure);
+        let report_task = renderer
+            .scheduler
+            .try_next(crate::task_queue::TaskQueues::ALL);
+        let Some(crate::task_queue::MainThreadTask::Worker {
+            id: 11,
+            event: WorkerEvent::CspViolations(vs),
+        }) = report_task
+        else {
+            panic!("expected outside Report-Only violation");
+        };
+        assert_eq!(vs.len(), 1);
+        assert_eq!(vs[0].disposition, Disposition::Report);
+        assert_eq!(vs[0].blocked, site::csp::Blocked::Url(insecure_mod));
+
+        // 2. `worker_redirect_received` forwards reconstructed pre-upgrade URL to
+        // both `WorkerEngine::csp_allows_redirect_with_pre_upgrade` and `OutsideCsp`.
+        #[derive(Default)]
+        struct PreUpgradeSpy(Vec<(String, Option<String>)>);
+        impl WorkerEngine for PreUpgradeSpy {
+            idle_engine!();
+            fn csp_allows_redirect_with_pre_upgrade(
+                &mut self,
+                _: site::csp::RequestDestination,
+                _: &str,
+                url: &str,
+                pre_upgrade_url: Option<&str>,
+            ) -> bool {
+                self.0
+                    .push((url.to_owned(), pre_upgrade_url.map(str::to_owned)));
+                true
+            }
+        }
+        let fetches = RefCell::new(HashMap::from([(
+            50,
+            WorkerFetch {
+                id: 50,
+                keepalive: false,
+                is_xhr: false,
+                url: "https://a.example/start".to_owned(),
+            },
+        )]));
+        let modules = RefCell::new(HashMap::from([(
+            51,
+            ModuleFetch {
+                url: "https://a.example/mod.js".to_owned(),
+                outside: true,
+            },
+        )]));
+        let mut spy = PreUpgradeSpy::default();
+        worker_redirect_received(
+            &mut spy,
+            &host.tasks,
+            &fetches,
+            &modules,
+            &host.outside_csp,
+            &host.to_browser,
+            host.token,
+            50,
+            "https://other.example/hop",
+            true,
+        );
+        assert_eq!(
+            spy.0,
+            [(
+                "https://other.example/hop".to_owned(),
+                Some("http://other.example/hop".to_owned()),
+            )]
+        );
+        worker_redirect_received(
+            &mut spy,
+            &host.tasks,
+            &fetches,
+            &modules,
+            &host.outside_csp,
+            &host.to_browser,
+            host.token,
+            51,
+            "https://other.example/redir.js",
+            true,
+        );
+        let Some(crate::task_queue::MainThreadTask::Worker {
+            id: 11,
+            event: WorkerEvent::CspViolations(redir_vs),
+        }) = renderer
+            .scheduler
+            .try_next(crate::task_queue::TaskQueues::ALL)
+        else {
+            panic!("expected outside redirect Report-Only violation");
+        };
+        assert_eq!(redir_vs.len(), 1);
+        assert_eq!(redir_vs[0].disposition, Disposition::Report);
+        assert_eq!(
+            redir_vs[0].blocked,
+            site::csp::Blocked::Url(url::Url::parse("https://a.example/mod.js").unwrap())
+        );
+
+        // 3. Sync `load_with_timeout` uses `insecure_scheme_was_upgraded` for Report-Only.
+        let token = host.token;
+        let mut req = fetch_request(true);
+        req.upgrade_if_insecure = true;
+        let expected_id = host.scheduler.next_request_id() + 1;
+        post_task(
+            &host.tasks,
+            WorkerTask::Browser(Box::new(RendererMsg::ReceivedRedirect {
+                request_id: expected_id,
+                worker: Some(token),
+                redirect: Box::new(protocol::network::RedirectInfo {
+                    new_url: "https://other.example/sync-hop".to_owned(),
+                    new_method: "GET".to_owned(),
+                    response: *crate::body_collector::tests::head(&[]),
+                    insecure_scheme_was_upgraded: true,
+                }),
+            })),
+        );
+        post_task(
+            &host.tasks,
+            WorkerTask::Browser(Box::new(RendererMsg::ResourceResponse {
+                request_id: expected_id,
+                worker: Some(token),
+                result: Ok(protocol::network::ResourceResponse {
+                    head: *crate::body_collector::tests::head(&[]),
+                    encoded_body_length: 0,
+                    body: protocol::BigBuffer::default(),
+                }),
+            })),
+        );
+        let answer = host.fetch_xhr_sync(&req, Some(std::time::Duration::from_secs(2)));
+        assert!(matches!(
+            answer.outcome,
+            dom_api::SyncXhrOutcome::Response { .. }
+        ));
+        assert_eq!(answer.csp_violations.len(), 1);
+        assert_eq!(answer.csp_violations[0].disposition, Disposition::Report);
     }
 }

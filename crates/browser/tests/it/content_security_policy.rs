@@ -2420,3 +2420,324 @@ fn mixed_content_enforces_subframes_ancestors_oopif_autoupgrade_forms_and_file()
     );
     let _ = std::fs::remove_file(&tmp);
 }
+
+#[test]
+fn upgrade_insecure_requests_end_to_end_headers_reporting_navigations_set_oopif_sandbox_and_meta() {
+    use net::test_server::TestServer;
+
+    let certs = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../third_party/wpt/tools/certs");
+    let ca = std::fs::read(certs.join("cacert.pem")).expect("wpt ca cert");
+    let leaf = std::fs::read(certs.join("web-platform.test.pem")).expect("wpt leaf cert");
+    let key = std::fs::read(certs.join("web-platform.test.key")).expect("wpt leaf key");
+
+    let https_partition = || {
+        let mut params = NetworkContextParams {
+            user_agent: browser::user_agent(),
+            host_resolver_rules: HostMappingRules::parse(
+                "MAP *.test 127.0.0.1, MAP *.localhost 127.0.0.1",
+            )
+            .expect("host mapping parses"),
+            ..Default::default()
+        };
+        params.add_trust_anchors_pem(&ca).expect("ca parses");
+        StoragePartition::new(&Profile::in_memory(), params).expect("partition starts")
+    };
+
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8,
+        0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99, 0x3D, 0x1D, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    // Secondary HTTPS server hosting upgraded subresources and subframes.
+    let https_target = TestServer::start_https(
+        [
+            ("/pic.png".to_owned(), ServerRoute::ok("image/png", PNG_1X1)),
+            (
+                "/subframe".to_owned(),
+                ServerRoute::ok("text/html", "<title>SUB_UPGRADED</title>"),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        &leaf,
+        &key,
+    )
+    .expect("target https server starts");
+    let target_port = url::Url::parse(&https_target.url("/"))
+        .unwrap()
+        .port()
+        .unwrap();
+
+    // Plain HTTP server for:
+    // - third-party non-upgraded top-level destination (`outside.test`)
+    // - potentially trustworthy `localhost` target (must NOT upgrade)
+    let plain_http = server(&[
+        (
+            "/outside",
+            ServerRoute::ok("text/html", "<title>STAYED_HTTP</title>"),
+        ),
+        (
+            "/local-sub",
+            ServerRoute::ok("text/html", "<title>LOCAL_HTTP</title>"),
+        ),
+    ]);
+    let outside_http = plain_http.url_for_host("outside.test", "/outside");
+    let local_http = plain_http.url_for_host("localhost", "/local-sub");
+    let local_port = url::Url::parse(&plain_http.url("/"))
+        .unwrap()
+        .port()
+        .unwrap();
+
+    // Cross-origin HTTPS server (`www1.web-platform.test`) that navigates
+    // `top.location.href` to the URL passed in `location.hash`.
+    let oopif_server = TestServer::start_https(
+        [(
+            "/nav-top".to_owned(),
+            ServerRoute::ok(
+                "text/html",
+                "<!DOCTYPE html><script>top.location.href = location.hash.slice(1);</script>",
+            ),
+        )]
+        .into_iter()
+        .collect(),
+        &leaf,
+        &key,
+    )
+    .expect("oopif https server starts");
+    let oopif_nav_base = oopif_server.url_for_host("www1.web-platform.test", "/nav-top");
+
+    // Primary HTTPS server hosting `web-platform.test:<main_port>`.
+    let uir_page_html = format!(
+        "<!DOCTYPE html><script>\
+         var seen = [];\
+         document.addEventListener('securitypolicyviolation', function(e) {{\
+           seen.push(e.disposition + ':' + e.effectiveDirective + ':' + e.blockedURI);\
+           if (seen.length >= 3) document.title = 'RPTS=' + seen.sort().join('|');\
+         }});\
+         </script>\
+         <img src='http://web-platform.test:{target_port}/pic.png'>\
+         <iframe src='http://web-platform.test:{target_port}/subframe'></iframe>\
+         <iframe src='{local_http}'></iframe>"
+    );
+    let sandbox_host_html = format!(
+        "<!DOCTYPE html><body><script>\
+         var f = document.createElement('iframe');\
+         f.setAttribute('sandbox', 'allow-scripts allow-top-navigation');\
+         f.src = '{oopif_nav_base}#http://' + location.host + '/target-self';\
+         document.body.appendChild(f);\
+         </script></body>"
+    );
+    let outside_host_html =
+        format!("<!DOCTYPE html><iframe src='{oopif_nav_base}#{outside_http}'></iframe>");
+    let main_https = TestServer::start_https(
+        [
+            (
+                "/uir-page".to_owned(),
+                ServerRoute::ok("text/html", uir_page_html)
+                    .with_header(
+                        CSP,
+                        &format!(
+                            "upgrade-insecure-requests; img-src https:; frame-src https: http://localhost:{local_port}"
+                        ),
+                    )
+                    .with_header(
+                        "Content-Security-Policy-Report-Only",
+                        "img-src https:; frame-src https:",
+                    ),
+            ),
+            (
+                "/sandbox-host".to_owned(),
+                ServerRoute::ok("text/html", sandbox_host_html)
+                    .with_header(CSP, "upgrade-insecure-requests"),
+            ),
+            (
+                "/outside-host".to_owned(),
+                ServerRoute::ok("text/html", outside_host_html)
+                    .with_header(CSP, "upgrade-insecure-requests"),
+            ),
+            (
+                "/target-self".to_owned(),
+                ServerRoute::ok("text/html", "<title>SELF_UPGRADED</title>"),
+            ),
+            (
+                "/meta".to_owned(),
+                ServerRoute::ok(
+                    "text/html",
+                    format!(
+                        "<!DOCTYPE html><head></head><body><script>\
+                         var m = document.createElement('meta');\
+                         m.httpEquiv = 'Content-Security-Policy';\
+                         m.content = 'upgrade-insecure-requests';\
+                         document.head.appendChild(m);\
+                         var f = document.createElement('iframe');\
+                         f.src = 'http://web-platform.test:{target_port}/subframe';\
+                         document.body.appendChild(f);\
+                         </script></body>"
+                    ),
+                ),
+            ),
+            (
+                "/meta-form".to_owned(),
+                ServerRoute::ok(
+                    "text/html",
+                    "<!DOCTYPE html><head>\
+                     <meta http-equiv='Content-Security-Policy' content='upgrade-insecure-requests'>\
+                     </head><body>\
+                     <form id='f' method='GET'></form>\
+                     <script>\
+                     var f = document.getElementById('f');\
+                     f.action = 'http://' + location.host + '/form-target';\
+                     f.submit();\
+                     </script></body>",
+                ),
+            ),
+            (
+                "/form-target".to_owned(),
+                ServerRoute::ok("text/html", "<title>FORM_UPGRADED</title>"),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        &leaf,
+        &key,
+    )
+    .expect("main https server starts");
+    let main_port = url::Url::parse(&main_https.url("/"))
+        .unwrap()
+        .port()
+        .unwrap();
+
+    // 1. Subresource & subframe upgrade, Upgrade-Insecure-Requests: 1 only on navigations,
+    // Report-Only fires against pre-upgrade URLs, and localhost iframe stays HTTP.
+    let mut tabs = Tabs::new();
+    let mut tab = tabs.tab_in(0, https_partition());
+    tabs.load(
+        0,
+        &mut [&mut tab],
+        &main_https.url_for_host("web-platform.test", "/uir-page"),
+    );
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        let t = &*tabs[0];
+        let c0_ok = child(t, 0).and_then(|f| t.frame_tree().url(f))
+            == Some(format!("https://web-platform.test:{target_port}/subframe").as_str());
+        let c1_ok = child(t, 1).and_then(|f| t.frame_tree().url(f)) == Some(local_http.as_str());
+        t.title().starts_with("RPTS=") && c0_ok && c1_ok
+    });
+    let title = tab.title().to_owned();
+    assert!(
+        title.contains(&format!(
+            "report:img-src:http://web-platform.test:{target_port}/pic.png"
+        )),
+        "missing Report-Only img violation with pre-upgrade URL: {title}"
+    );
+    assert!(
+        title.contains(&format!(
+            "report:frame-src:http://web-platform.test:{target_port}"
+        )),
+        "missing Report-Only frame violation with pre-upgrade URL: {title}"
+    );
+    assert!(
+        main_https
+            .requests()
+            .iter()
+            .any(|r| r.target == "/uir-page" && r.header("upgrade-insecure-requests") == Some("1")),
+        "top-level navigation must send Upgrade-Insecure-Requests: 1"
+    );
+    assert!(
+        https_target
+            .requests()
+            .iter()
+            .any(|r| r.target == "/subframe" && r.header("upgrade-insecure-requests") == Some("1")),
+        "iframe navigation must send Upgrade-Insecure-Requests: 1"
+    );
+    assert!(
+        https_target
+            .requests()
+            .iter()
+            .any(|r| r.target == "/pic.png" && r.header("upgrade-insecure-requests").is_none()),
+        "subresource image must NOT send Upgrade-Insecure-Requests"
+    );
+
+    // 2. Sandboxed cross-origin OOPIF (`www1.web-platform.test`, opaque origin) inherits
+    // parent's `upgrade_insecure_navigations_set` (`web-platform.test:<main_port>`) and
+    // upgrades top-level navigation to `https://web-platform.test:<main_port>/target-self`.
+    tabs.load(
+        0,
+        &mut [&mut tab],
+        &main_https.url_for_host("web-platform.test", "/sandbox-host"),
+    );
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        tabs[0].title() == "SELF_UPGRADED"
+    });
+    assert_eq!(
+        tab.frame_tree().url(tab.frame_tree().root()),
+        Some(format!("https://web-platform.test:{main_port}/target-self").as_str()),
+        "sandboxed cross-origin OOPIF must upgrade top-level nav to host in parent's navigations set"
+    );
+
+    // 3. Cross-origin OOPIF navigating top-level to host OUTSIDE set stays HTTP.
+    tabs.load(
+        0,
+        &mut [&mut tab],
+        &main_https.url_for_host("web-platform.test", "/outside-host"),
+    );
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        tabs[0].title() == "STAYED_HTTP"
+    });
+    assert_eq!(
+        tab.frame_tree().url(tab.frame_tree().root()),
+        Some(outside_http.as_str()),
+        "top-level navigation to host outside upgrade_insecure_navigations_set must stay HTTP"
+    );
+
+    // 4. Dynamic `<meta http-equiv="Content-Security-Policy" content="upgrade-insecure-requests">`
+    // updates parent's `upgrade_insecure_navigations_set` and upgrades subsequent child iframe.
+    tabs.load(
+        0,
+        &mut [&mut tab],
+        &main_https.url_for_host("web-platform.test", "/meta"),
+    );
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        child(tabs[0], 0).and_then(|f| tabs[0].frame_tree().url(f))
+            == Some(format!("https://web-platform.test:{target_port}/subframe").as_str())
+    });
+    let meta_root = tab.frame_tree().root();
+    assert!(
+        tab.frame_tree()
+            .policy_container(meta_root)
+            .insecure_requests_policy
+            .upgrades_insecure_requests()
+    );
+    assert!(
+        !tab.frame_tree()
+            .policy_container(meta_root)
+            .upgrade_insecure_navigations_set
+            .is_empty(),
+        "dynamic <meta> must record document host in upgrade_insecure_navigations_set"
+    );
+
+    // 5. `<meta>` UIR upgrades top-level `<form action="http://...">` targeting host in set.
+    tabs.load(
+        0,
+        &mut [&mut tab],
+        &main_https.url_for_host("web-platform.test", "/meta-form"),
+    );
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        tabs[0].title() == "FORM_UPGRADED"
+    });
+    assert_eq!(
+        tab.frame_tree().url(tab.frame_tree().root()),
+        Some(format!("https://web-platform.test:{main_port}/form-target?").as_str()).or_else(
+            || tab.frame_tree().url(tab.frame_tree().root()).filter(|u| {
+                u.starts_with(&format!(
+                    "https://web-platform.test:{main_port}/form-target"
+                ))
+            })
+        ),
+        "form targeting host in upgrade_insecure_navigations_set must upgrade to HTTPS"
+    );
+}

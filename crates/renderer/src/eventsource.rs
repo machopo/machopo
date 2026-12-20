@@ -110,6 +110,7 @@ impl EventSourceManager {
                 initiator,
                 referrer,
                 referrer_policy,
+                upgrade_if_insecure,
             } => {
                 let Some((resolved_loader, worker)) = (match self.worker {
                     Some((token, worker_loader)) => Some((worker_loader, Some(token))),
@@ -148,6 +149,7 @@ impl EventSourceManager {
                     request.initiator.as_deref(),
                 );
                 request.referrer_policy = referrer_policy;
+                request.upgrade_if_insecure = upgrade_if_insecure;
                 request.load_flags = LoadFlags {
                     disable_cache: true,
                     bypass_cache: true,
@@ -444,6 +446,7 @@ mod tests {
             initiator: "https://example.test".to_owned(),
             referrer: Some("https://example.test/index.html".to_owned()),
             referrer_policy: ReferrerPolicy::Default,
+            upgrade_if_insecure: false,
         }
     }
 

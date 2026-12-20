@@ -940,16 +940,27 @@ impl WorkerEngine for V8WorkerEngine {
         asked: &str,
         url: &str,
     ) -> bool {
+        self.csp_allows_redirect_with_pre_upgrade(destination, asked, url, None)
+    }
+
+    fn csp_allows_redirect_with_pre_upgrade(
+        &mut self,
+        destination: site::csp::RequestDestination,
+        asked: &str,
+        url: &str,
+        pre_upgrade_url: Option<&str>,
+    ) -> bool {
         let Some(global) = self.global.clone() else {
             return true;
         };
         self.state().dom.mutate(|cx| {
-            cx.csp_allows_redirect(
+            cx.csp_allows_redirect_with_pre_upgrade(
                 dom::CspContext::worker(global.get(cx.gc)),
                 destination,
                 &site::csp::FetchMetadata::default(),
                 asked,
                 url,
+                pre_upgrade_url,
             )
         })
     }

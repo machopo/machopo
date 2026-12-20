@@ -728,50 +728,60 @@ pub fn send_script_fetches_for(
             }),
         };
         origin.referrer_policy = fetch.request.referrer_policy;
+        let (mut fetch_request, refusal) = (fetch.request, None);
         let refusal = dom.read(|cx| {
             let document = cx.node_by_id(fetch.document)?;
             let at = dom::CspContext::document(document);
-            if !cx.csp_allows_request(
+            let prepared = cx.prepare_request_url(
+                at,
+                site::mixed_content::ResourceKind::Script,
+                false,
+                &fetch_request.url,
+            );
+            fetch_request.url = prepared.url;
+            origin.upgrade_if_insecure = prepared.upgrade_if_insecure;
+            if !cx.csp_allows_request_with_pre_upgrade(
                 at,
                 site::csp::RequestDestination::Script,
-                &fetch.request.metadata,
-                &fetch.request.url,
+                &fetch_request.metadata,
+                &fetch_request.url,
+                prepared.pre_upgrade_url.as_deref(),
             ) {
                 Some(dom::RefusalReason::Csp)
             } else if !cx.mixed_content_allows_request(
                 at,
                 site::mixed_content::ResourceKind::Script,
-                &fetch.request.url,
+                &fetch_request.url,
             ) {
                 Some(dom::RefusalReason::MixedContent)
             } else {
-                None
+                refusal
             }
         });
         let sent = match refusal {
             None => sink.start_script_fetch(
                 frame,
                 fetch.document,
-                &fetch.request,
+                &fetch_request,
                 request_origin.as_deref(),
                 &origin,
             ),
             Some(reason) => {
-                sink.refuse_subresource(frame, fetch.document, &fetch.request.url, reason)
+                sink.refuse_subresource(frame, fetch.document, &fetch_request.url, reason)
             }
         };
         if let Some(request_id) = sent {
             dom.note_script_sent(
                 request_id,
                 dom::SentScript {
-                    url: fetch.request.url,
+                    url: fetch_request.url,
                     key: fetch.key,
                     document: fetch.document,
-                    charset: fetch.request.charset,
+                    charset: fetch_request.charset,
                     module: fetch.module,
                     wasm: fetch.wasm,
-                    metadata: fetch.request.metadata,
-                    integrity: fetch.request.integrity,
+                    metadata: fetch_request.metadata,
+                    integrity: fetch_request.integrity,
                 },
             );
         }

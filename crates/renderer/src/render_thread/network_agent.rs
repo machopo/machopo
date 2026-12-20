@@ -874,6 +874,7 @@ mod tests {
             new_url: "https://a.test/t.css".into(),
             new_method: "GET".into(),
             response: response("https://a.test/s.css", "text/html", b"").head,
+            insecure_scheme_was_upgraded: false,
         };
         agent.did_redirect(7, &redirect);
         agent.did_finish(

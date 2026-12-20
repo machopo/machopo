@@ -464,6 +464,7 @@ pub(crate) fn fetch_resource_request(request: &dom::FetchRequest) -> Option<Reso
     resource.load_flags = cache_load_flags(request.cache);
     resource.keepalive = request.keepalive;
     resource.use_cors_preflight = request.use_cors_preflight;
+    resource.upgrade_if_insecure = request.upgrade_if_insecure;
     // Async `fetch()` and async `XMLHttpRequest` stream their response to the
     // script that reads it, except beacons (no reader) and `fetch()` with
     // recognized SRI metadata (buffered whole via `BodyCollector` so integrity
@@ -962,6 +963,7 @@ mod tests {
             referrer_policy: dom::ReferrerPolicy::Default,
             keepalive: true,
             use_cors_preflight: false,
+            upgrade_if_insecure: false,
             is_xhr: false,
             is_beacon: true,
             integrity: String::new(),
@@ -1007,6 +1009,7 @@ mod tests {
             referrer_policy: dom::ReferrerPolicy::Default,
             keepalive: false,
             use_cors_preflight: false,
+            upgrade_if_insecure: false,
             is_xhr: false,
             is_beacon: false,
             integrity: String::new(),
@@ -1155,6 +1158,7 @@ mod tests {
             referrer_policy: dom::ReferrerPolicy::Default,
             keepalive: false,
             use_cors_preflight: false,
+            upgrade_if_insecure: false,
             is_xhr: false,
             is_beacon: false,
             integrity: String::new(),

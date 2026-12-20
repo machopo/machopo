@@ -301,6 +301,7 @@ mod tests {
             new_url: "https://a.test/dest".to_owned(),
             new_method: "GET".to_owned(),
             response: head,
+            insecure_scheme_was_upgraded: false,
         }
     }
 

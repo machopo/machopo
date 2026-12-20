@@ -535,6 +535,7 @@ fn fetch_request(id: u64, document: Option<dom::NodeId>, url: &str) -> FetchRequ
         is_xhr: false,
         is_beacon: false,
         integrity: String::new(),
+        upgrade_if_insecure: false,
     }
 }
 
@@ -1026,4 +1027,186 @@ fn mixed_content_images_autoupgrade_before_csp_and_respect_block_all_and_cors() 
     });
     assert_eq!(csp_reason, RefusalReason::Csp);
     assert_eq!(mixed_reason, RefusalReason::MixedContent);
+}
+
+#[test]
+fn upgrade_insecure_requests_upgrades_subresources_reports_pre_upgrade_and_supports_meta() {
+    use site::mixed_content::InsecureRequestPolicy;
+
+    let mut dom = crate::run::dom();
+    let (doc, doc_id) = dom.mutate(|cx| {
+        let doc = document(
+            cx,
+            &[
+                (
+                    "upgrade-insecure-requests; block-all-mixed-content; img-src https: http://localhost; connect-src https: http://localhost:8080",
+                    Disposition::Enforce,
+                ),
+                (
+                    "img-src https:; connect-src https:",
+                    Disposition::Report,
+                ),
+            ],
+        );
+        cx.set_document_prohibits_mixed_security_contexts(doc, true);
+        cx.set_document_insecure_requests_policy(
+            doc,
+            InsecureRequestPolicy::UPGRADE_INSECURE_REQUESTS
+                | InsecureRequestPolicy::BLOCK_ALL_MIXED_CONTENT,
+        );
+        let html = cx.create_element(doc, QualName::html("html"));
+        let body = cx.create_element(doc, QualName::html("body"));
+        let _ = cx.append_child(doc, html);
+        let _ = cx.append_child(html, body);
+
+        // 1. Plain <img>, crossorigin <img>, raw IP <img>, https <img>, and http://localhost <img>.
+        let plain = img(cx, doc, "http://cdn.test/plain.png");
+        let cors = cx.create_element(doc, QualName::html("img"));
+        cx.set_attribute(cors, "crossorigin", "anonymous");
+        cx.set_attribute(cors, "src", "http://cdn.test/cors.png");
+        let ip = img(cx, doc, "http://192.0.2.1/ip.png");
+        let secure = img(cx, doc, "https://cdn.test/https.png");
+        let local = img(cx, doc, "http://localhost/local.png");
+        for el in [plain, cors, ip, secure, local] {
+            let _ = cx.append_child(body, el);
+        }
+        (cx.root(doc), cx.node_id(doc))
+    });
+
+    dom.mutate(run_updates);
+    let fetches = dom.take_image_fetches();
+    let urls: Vec<(&str, bool)> = fetches
+        .iter()
+        .map(|f| (f.key.url.as_str(), f.upgrade_if_insecure))
+        .collect();
+    assert_eq!(
+        urls,
+        [
+            ("https://cdn.test/plain.png", true),
+            ("https://cdn.test/cors.png", true),
+            ("https://192.0.2.1/ip.png", true),
+            ("https://cdn.test/https.png", true),
+            ("http://localhost/local.png", true),
+        ],
+        "UIR must upgrade plain/cors/IP even under block-all-mixed-content, skip localhost, and set upgrade_if_insecure even for https hop 0"
+    );
+
+    // Report-Only CSP must report the pre-upgrade http:// URLs (plain, cors, ip, local),
+    // never the already-https URL, and Enforce CSP must not block any of them.
+    let notes = dom.take_console_notes();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.text.contains("http://cdn.test/plain.png") && n.text.contains("report-only")),
+        "missing Report-Only note for upgraded plain img: {notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.text.contains("http://cdn.test/cors.png") && n.text.contains("report-only")),
+        "missing Report-Only note for upgraded cors img: {notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.text.contains("http://192.0.2.1/ip.png") && n.text.contains("report-only")),
+        "missing Report-Only note for upgraded IP img: {notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .all(|n| !n.text.contains("https://cdn.test/https.png")),
+        "already-https img must not violate Report-Only img-src https:"
+    );
+
+    // 2. CSS background-image upgrades, reports pre-upgrade URL, and `cached_image_for` finds it.
+    let bg_res = dom.mutate(|cx| {
+        cx.background_image_with_policy(
+            "http://cdn.test/bg.png",
+            doc_id,
+            None,
+            dom::ReferrerPolicy::Default,
+        )
+    });
+    assert!(matches!(bg_res, Ok(None)));
+    let bg_fetches = dom.take_image_fetches();
+    assert_eq!(bg_fetches.len(), 1);
+    assert_eq!(bg_fetches[0].key.url, "https://cdn.test/bg.png");
+    assert!(bg_fetches[0].upgrade_if_insecure);
+    dom.mutate(|cx| cx.image_fetched_for(&bg_fetches[0].key, Some(image()), true));
+    assert!(dom.read(|cx| {
+        cx.cached_image_for(doc.get(cx.gc), "http://cdn.test/bg.png", None)
+            .is_some()
+    }));
+    let bg_notes = dom.take_console_notes();
+    assert!(
+        bg_notes
+            .iter()
+            .any(|n| n.text.contains("http://cdn.test/bg.png") && n.text.contains("report-only")),
+        "background-image must report pre-upgrade URL to Report-Only CSP: {bg_notes:?}"
+    );
+
+    // 3. `fetch()` upgrades, preserves `upgrade_if_insecure`, passes Enforce CSP, and reports pre-upgrade.
+    let fetch_reqs = dom.mutate(|cx| {
+        let document = doc.get(cx.gc);
+        let window = cx.window_of(document).unwrap();
+        let context = cx.window_context(window);
+        cx.request_fetch(
+            context,
+            fetch_request(20, Some(doc_id), "http://api.test/v1"),
+        );
+        cx.request_fetch(
+            context,
+            fetch_request(21, Some(doc_id), "http://localhost:8080/local"),
+        );
+        cx.take_fetch_requests()
+    });
+    match fetch_reqs.as_slice() {
+        [FetchHostRequest::Start(r1), FetchHostRequest::Start(r2)] => {
+            assert_eq!(r1.url, "https://api.test/v1");
+            assert!(r1.upgrade_if_insecure);
+            assert_eq!(r2.url, "http://localhost:8080/local");
+            assert!(r2.upgrade_if_insecure);
+        }
+        other => panic!("expected two started fetches, got {other:?}"),
+    }
+    let fetch_notes = dom.take_console_notes();
+    assert!(
+        fetch_notes
+            .iter()
+            .any(|n| n.text.contains("http://api.test/v1") && n.text.contains("report-only")),
+        "fetch() must report pre-upgrade URL to Report-Only CSP: {fetch_notes:?}"
+    );
+
+    // 4. Dynamic `<meta http-equiv="Content-Security-Policy" content="upgrade-insecure-requests">`
+    // immediately activates upgrading on a document that started without it.
+    let mut dom2 = crate::run::dom();
+    dom2.mutate(|cx| {
+        let doc2 = document(cx, &[]);
+        let html = cx.create_element(doc2, QualName::html("html"));
+        let head = cx.create_element(doc2, QualName::html("head"));
+        let body = cx.create_element(doc2, QualName::html("body"));
+        let _ = cx.append_child(doc2, html);
+        let _ = cx.append_child(html, head);
+        let _ = cx.append_child(html, body);
+        assert!(
+            !cx.document_insecure_requests_policy(doc2)
+                .upgrades_insecure_requests()
+        );
+        let meta = cx.create_element(doc2, QualName::html("meta"));
+        cx.set_attribute(meta, "http-equiv", "Content-Security-Policy");
+        cx.set_attribute(meta, "content", "upgrade-insecure-requests");
+        let _ = cx.append_child(head, meta);
+        assert!(
+            cx.document_insecure_requests_policy(doc2)
+                .upgrades_insecure_requests()
+        );
+        let i = img(cx, doc2, "http://meta.test/a.png");
+        let _ = cx.append_child(body, i);
+        run_updates(cx);
+    });
+    let meta_fetches = dom2.take_image_fetches();
+    assert_eq!(meta_fetches.len(), 1);
+    assert_eq!(meta_fetches[0].key.url, "https://meta.test/a.png");
+    assert!(meta_fetches[0].upgrade_if_insecure);
 }

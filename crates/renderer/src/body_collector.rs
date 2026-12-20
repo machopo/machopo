@@ -593,6 +593,7 @@ pub(crate) mod tests {
             new_url: "https://a.example/big.js".to_owned(),
             new_method: "GET".to_owned(),
             response: *head(&[]),
+            insecure_scheme_was_upgraded: false,
         };
         let sync = |collector: &BodyCollector| {
             let (mut producer, consumer) = data_pipe::create(64);

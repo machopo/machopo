@@ -43,6 +43,21 @@ pub enum RefusalReason {
     MixedContent,
 }
 
+/// Output of applying W3C Upgrade Insecure Requests §4.1 and Mixed Content
+/// Level 2 §4.2 to an outgoing URL before CSP and Mixed Content checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedRequestUrl {
+    /// Effective URL to fetch (upgraded to `https:`/`wss:` if applicable).
+    pub url: String,
+    /// Original pre-upgrade URL when `upgrade-insecure-requests` rewrote the
+    /// scheme, evaluated by `Content-Security-Policy-Report-Only` per W3C UIR
+    /// §3.4 ("Reporting Upgrades").
+    pub pre_upgrade_url: Option<String>,
+    /// Whether `ResourceRequest::upgrade_if_insecure` must be set so `net`
+    /// upgrades subsequent insecure HTTP redirect hops too.
+    pub upgrade_if_insecure: bool,
+}
+
 /// Whose policies a request is asked of, and where what they refuse is
 /// told (CSP3's violation's global object; Blink's `ExecutionContext`,
 /// whose `ExecutionContextCSPDelegate` dispatches the event): a document,
@@ -332,53 +347,104 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
-    /// Mixed Content Level 2 §4.2: autoupgrades an eligible `http:` request
-    /// (currently `no-cors` images on non-IP hosts when `block-all-mixed-content`
-    /// is not set), logging a security console warning and returning the
-    /// upgraded URL; otherwise returns `url` unchanged. Runs before CSP per
-    /// Fetch §4.1.
-    pub fn autoupgrade_mixed_content_url(
+    /// Applies Fetch §4.1 steps 1–2 (`upgrade-insecure-requests`, then Mixed
+    /// Content Level 2 autoupgrade) to `url` before CSP and Mixed Content
+    /// blocking checks.
+    ///
+    /// - When `upgrade-insecure-requests` is active, `upgrade_if_insecure` is
+    ///   always `true` (so redirect hops are upgraded even if hop 0 was
+    ///   already `https:`), insecure non-trustworthy `http:`/`ws:` URLs are
+    ///   rewritten to `https:`/`wss:` with `pre_upgrade_url` preserved for
+    ///   `Report-Only` CSP (§3.4), and no Mixed Content warning is logged.
+    /// - Otherwise, eligible `no-cors` images in a mixed-content-prohibiting
+    ///   context are autoupgraded with a Security Warning console note.
+    pub fn prepare_request_url(
         &self,
         at: CspContext<'gc>,
         kind: site::mixed_content::ResourceKind,
         is_no_cors: bool,
         url: &str,
-    ) -> String {
+    ) -> PreparedRequestUrl {
+        let policy = self.mixed_content_policy(at);
         let prohibits = self.mixed_content_prohibits(at);
-        if !prohibits {
-            return url.to_owned();
+        if !policy.upgrades_insecure_requests() && !prohibits {
+            return PreparedRequestUrl {
+                url: url.to_owned(),
+                pre_upgrade_url: None,
+                upgrade_if_insecure: false,
+            };
         }
         let Ok(parsed) = Url::parse(url) else {
-            return url.to_owned();
+            return PreparedRequestUrl {
+                url: url.to_owned(),
+                pre_upgrade_url: None,
+                upgrade_if_insecure: policy.upgrades_insecure_requests(),
+            };
         };
-        if !site::mixed_content::should_autoupgrade_mixed_content(
-            prohibits,
-            kind,
-            is_no_cors,
-            &parsed,
-            self.mixed_content_policy(at),
-        ) {
-            return url.to_owned();
+        if policy.upgrades_insecure_requests() {
+            if site::mixed_content::should_upgrade_insecure_request(policy, &parsed)
+                && let Some(upgraded) = site::mixed_content::upgrade_insecure_url(&parsed)
+            {
+                return PreparedRequestUrl {
+                    url: upgraded.into(),
+                    pre_upgrade_url: Some(url.to_owned()),
+                    upgrade_if_insecure: true,
+                };
+            }
+            return PreparedRequestUrl {
+                url: url.to_owned(),
+                pre_upgrade_url: None,
+                upgrade_if_insecure: true,
+            };
         }
-        let Some(upgraded) = site::mixed_content::upgrade_insecure_url(&parsed) else {
-            return url.to_owned();
-        };
-        let (document, page_url) = self.mixed_content_context_url(at);
-        let text = site::mixed_content::autoupgraded_message(&page_url, kind, &parsed);
-        self.add_console_note(ConsoleNote {
-            document,
-            source: ConsoleSource::Security,
-            level: ConsoleLevel::Warning,
-            text,
-            url: page_url,
-            line: None,
-        });
-        upgraded.into()
+        if site::mixed_content::should_autoupgrade_mixed_content(
+            prohibits, kind, is_no_cors, &parsed, policy,
+        ) && let Some(upgraded) = site::mixed_content::upgrade_insecure_url(&parsed)
+        {
+            let (document, page_url) = self.mixed_content_context_url(at);
+            let text = site::mixed_content::autoupgraded_message(&page_url, kind, &parsed);
+            self.add_console_note(ConsoleNote {
+                document,
+                source: ConsoleSource::Security,
+                level: ConsoleLevel::Warning,
+                text,
+                url: page_url,
+                line: None,
+            });
+            return PreparedRequestUrl {
+                url: upgraded.into(),
+                pre_upgrade_url: None,
+                upgrade_if_insecure: true,
+            };
+        }
+        PreparedRequestUrl {
+            url: url.to_owned(),
+            pre_upgrade_url: None,
+            upgrade_if_insecure: false,
+        }
     }
 
-    /// Silent check whether [`Self::autoupgrade_mixed_content_url`] would
-    /// rewrite `url` for `document`, returning the upgraded URL without
-    /// emitting a console warning.
+    /// Silent check whether `upgrade-insecure-requests` would rewrite `url`
+    /// for `document`, returning the upgraded URL without side effects.
+    pub fn would_upgrade_insecure_request(
+        &self,
+        document: NodeRef<'gc>,
+        url: &str,
+    ) -> Option<String> {
+        let policy = self.document_insecure_requests_policy(document);
+        if !policy.upgrades_insecure_requests() {
+            return None;
+        }
+        let parsed = Url::parse(url).ok()?;
+        if !site::mixed_content::should_upgrade_insecure_request(policy, &parsed) {
+            return None;
+        }
+        site::mixed_content::upgrade_insecure_url(&parsed).map(String::from)
+    }
+
+    /// Silent check whether Mixed Content Level 2 autoupgrade would rewrite
+    /// `url` for `document`, returning the upgraded URL without emitting a
+    /// console warning.
     pub fn mixed_content_would_autoupgrade(
         &self,
         document: NodeRef<'gc>,
@@ -468,6 +534,20 @@ impl<'gc> Cx<'_, 'gc> {
         metadata: &FetchMetadata,
         url: &str,
     ) -> bool {
+        self.csp_allows_request_with_pre_upgrade(at, destination, metadata, url, None)
+    }
+
+    /// Like [`Self::csp_allows_request`], also evaluating `Report-Only`
+    /// policies against `pre_upgrade_url` when `upgrade-insecure-requests`
+    /// rewrote the URL (W3C Upgrade Insecure Requests §3.4).
+    pub fn csp_allows_request_with_pre_upgrade(
+        &self,
+        at: CspContext<'gc>,
+        destination: RequestDestination,
+        metadata: &FetchMetadata,
+        url: &str,
+        pre_upgrade_url: Option<&str>,
+    ) -> bool {
         let policies = self.csp_policies(at);
         // Most documents have none: nothing to parse the URL for.
         if policies.is_empty() {
@@ -476,7 +556,17 @@ impl<'gc> Cx<'_, 'gc> {
         let Ok(url) = Url::parse(url) else {
             return true;
         };
-        self.csp_check(at, &policies, destination, metadata, &url, &url, false)
+        let pre_upgrade = pre_upgrade_url.and_then(|raw| Url::parse(raw).ok());
+        self.csp_check(
+            at,
+            &policies,
+            destination,
+            metadata,
+            &url,
+            &url,
+            pre_upgrade.as_ref(),
+            false,
+        )
     }
 
     /// Whether `document`'s policies let a form of it send its data to
@@ -513,6 +603,21 @@ impl<'gc> Cx<'_, 'gc> {
         asked: &str,
         url: &str,
     ) -> bool {
+        self.csp_allows_redirect_with_pre_upgrade(at, destination, metadata, asked, url, None)
+    }
+
+    /// Like [`Self::csp_allows_redirect`], passing `pre_upgrade_url` when
+    /// `net::url_loader` upgraded the redirect target for
+    /// `upgrade-insecure-requests` (W3C UIR §3.4).
+    pub fn csp_allows_redirect_with_pre_upgrade(
+        &self,
+        at: CspContext<'gc>,
+        destination: RequestDestination,
+        metadata: &FetchMetadata,
+        asked: &str,
+        url: &str,
+        pre_upgrade_url: Option<&str>,
+    ) -> bool {
         let policies = self.csp_policies(at);
         if policies.is_empty() {
             return true;
@@ -523,7 +628,17 @@ impl<'gc> Cx<'_, 'gc> {
         // What was asked for parsed as it was sent; were it not to, the
         // redirect's own URL stands for it.
         let asked = Url::parse(asked).unwrap_or_else(|_| url.clone());
-        self.csp_check(at, &policies, destination, metadata, &url, &asked, true)
+        let pre_upgrade = pre_upgrade_url.and_then(|raw| Url::parse(raw).ok());
+        self.csp_check(
+            at,
+            &policies,
+            destination,
+            metadata,
+            &url,
+            &asked,
+            pre_upgrade.as_ref(),
+            true,
+        )
     }
 
     /// `violations` of `at`'s policies, found where no `Cx` was at hand
@@ -918,14 +1033,16 @@ impl<'gc> Cx<'_, 'gc> {
         metadata: &FetchMetadata,
         url: &Url,
         before_redirects: &Url,
+        pre_upgrade_url: Option<&Url>,
         redirected: bool,
     ) -> bool {
-        let violations = site::csp::violations_of_request(
+        let violations = site::csp::violations_of_request_with_pre_upgrade(
             policies,
             destination,
             metadata,
             url,
             before_redirects,
+            pre_upgrade_url,
             redirected,
         );
         let allowed = !violations.iter().any(Violation::blocks);

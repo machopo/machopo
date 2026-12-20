@@ -2433,6 +2433,58 @@ fn insecure_requests_policy_of_unions_enforced_directives_and_ignores_report_onl
     );
 }
 
+#[test]
+fn report_only_policies_evaluate_pre_upgrade_url_while_enforce_evaluates_upgraded() {
+    let own = SelfSource::new("https", "a.example", Some(443));
+    let enforce = Policy::parse(
+        "img-src https:; frame-src https:",
+        Disposition::Enforce,
+        Delivery::Header,
+        &own,
+    );
+    let report_only = Policy::parse(
+        "img-src https:; frame-src https:",
+        Disposition::Report,
+        Delivery::Header,
+        &own,
+    );
+    let policies = [enforce, report_only];
+    let orig = Url::parse("http://a.example/pic.png").unwrap();
+    let upgraded = Url::parse("https://a.example/pic.png").unwrap();
+
+    let req_violations = violations_of_request_with_pre_upgrade(
+        &policies,
+        RequestDestination::Image,
+        &FetchMetadata::default(),
+        &upgraded,
+        &upgraded,
+        Some(&orig),
+        false,
+    );
+    assert_eq!(req_violations.len(), 1);
+    assert_eq!(req_violations[0].disposition, Disposition::Report);
+    assert!(!req_violations[0].blocks());
+    assert_eq!(req_violations[0].blocked, Blocked::Url(orig.clone()));
+
+    let receiver = Url::parse("https://a.example/").unwrap().origin();
+    let nav_violations = violations_of_navigation_with_pre_upgrade(
+        &policies,
+        NavigationCheck::Frame,
+        &upgraded,
+        &upgraded,
+        Some(&orig),
+        false,
+        &receiver,
+    );
+    assert_eq!(nav_violations.len(), 1);
+    assert_eq!(nav_violations[0].disposition, Disposition::Report);
+    assert!(!nav_violations[0].blocks());
+    assert_eq!(
+        nav_violations[0].blocked,
+        Blocked::Url(Url::parse("http://a.example/").unwrap())
+    );
+}
+
 /// A hash source's digest, as the content's would be.
 fn digest_of(source: &str) -> Hash {
     parse_hash(source).unwrap()

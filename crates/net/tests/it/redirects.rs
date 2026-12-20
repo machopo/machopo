@@ -255,7 +255,7 @@ type Asked = Arc<Mutex<Vec<String>>>;
 fn refusing(refused: &'static str) -> (net::RedirectCheck, Asked) {
     let asked = Asked::default();
     let kept = asked.clone();
-    let check: net::RedirectCheck = Box::new(move |next: &url::Url| {
+    let check: net::RedirectCheck = Box::new(move |next: &url::Url, _| {
         kept.lock().unwrap().push(next.path().to_owned());
         if next.path() == refused {
             return Err(NetError::new(NetErrorCode::BlockedByCsp, next.as_str()));

@@ -1296,6 +1296,12 @@ impl Worker {
                 .get()
                 .copied()
                 .unwrap_or(self.params.policy_container.insecure_requests_policy),
+            upgrade_insecure_navigations_set: Arc::clone(
+                &self
+                    .params
+                    .policy_container
+                    .upgrade_insecure_navigations_set,
+            ),
         }
     }
 
@@ -4162,13 +4168,14 @@ impl RedirectCsp {
         self,
         mut tell: impl FnMut(Vec<Violation>) + Send + 'static,
     ) -> net::RedirectCheck {
-        Box::new(move |next| {
-            let violations = site::csp::violations_of_request(
+        Box::new(move |next, pre_upgrade| {
+            let violations = site::csp::violations_of_request_with_pre_upgrade(
                 &self.policies,
                 self.destination,
                 &site::csp::FetchMetadata::default(),
                 next,
                 &self.asked,
+                pre_upgrade,
                 true,
             );
             let refused = violations.iter().any(Violation::blocks);
@@ -4781,6 +4788,14 @@ impl IoThreadHost {
                         };
                         request.trusted = Some(created.trusted);
                         request.referrer = None;
+                        if created
+                            .owner_params
+                            .policy_container
+                            .insecure_requests_policy
+                            .upgrades_insecure_requests()
+                        {
+                            request.upgrade_if_insecure = true;
+                        }
                         // A worker's script is fetched with no body
                         // (Chromium's browser makes that request itself):
                         // one a renderer sent isn't kept for the load, nor
@@ -4854,6 +4869,7 @@ impl IoThreadHost {
                                     .owner_params
                                     .policy_container
                                     .insecure_requests_policy,
+                                upgrade_insecure_navigations: Arc::from([]),
                             },
                             Some(check),
                             Arc::clone(
@@ -5499,6 +5515,12 @@ impl IoThreadHost {
         };
         request.trusted = Some(checked.trusted);
         request.referrer = None;
+        if checked
+            .insecure_requests_policy
+            .upgrades_insecure_requests()
+        {
+            request.upgrade_if_insecure = true;
+        }
         let coep_reporting = checked
             .coep_reporting
             .map(|spec| Box::new(spec.into_net_context(&self.to_renderer)));
@@ -5514,6 +5536,7 @@ impl IoThreadHost {
                 coep_reporting,
                 prohibits_mixed_security_contexts: checked.prohibits_mixed_security_contexts,
                 insecure_requests_policy: checked.insecure_requests_policy,
+                upgrade_insecure_navigations: Arc::from([]),
             },
             checked.content_security_policies,
         );
@@ -9165,6 +9188,7 @@ pub(crate) mod tests {
                 new_url: "https://a.example/to".to_owned(),
                 new_method: "GET".to_owned(),
                 response,
+                insecure_scheme_was_upgraded: false,
             }),
         }
     }

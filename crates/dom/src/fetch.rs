@@ -275,6 +275,9 @@ pub struct FetchRequest {
     /// Snapshotted Subresource Integrity metadata (`Request.integrity`): empty
     /// when absent (and for XHR / `sendBeacon`).
     pub integrity: String,
+    /// Whether `ResourceRequest::upgrade_if_insecure` must be set so `net`
+    /// upgrades insecure redirect hops under `upgrade-insecure-requests`.
+    pub upgrade_if_insecure: bool,
 }
 
 /// What the host is to do with `fetch()`'s requests, in order: the DOM's
@@ -854,10 +857,15 @@ impl<'gc> Cx<'_, 'gc> {
             .is_none_or(|at| self.mixed_content_allows_request(at, kind, &request.url))
     }
 
-    /// A request of `context`'s for the host, queued; one its Content
-    /// Security Policy (`connect-src`) or Mixed Content policy refuses is
+    /// A request of `context`'s for the host, queued; applies Fetch §4.1
+    /// (`upgrade-insecure-requests`, then `connect-src` CSP with `Report-Only`
+    /// on the pre-upgrade URL, then Mixed Content). Refused requests are
     /// recorded as refused, never sent (Blink's `FetchManager::Loader::Start`).
-    pub fn request_fetch(&self, context: Gc<'gc, crate::ExecutionContext>, request: FetchRequest) {
+    pub fn request_fetch(
+        &self,
+        context: Gc<'gc, crate::ExecutionContext>,
+        mut request: FetchRequest,
+    ) {
         let kind = if request.is_xhr {
             site::mixed_content::ResourceKind::Xhr
         } else if request.is_beacon {
@@ -865,7 +873,23 @@ impl<'gc> Cx<'_, 'gc> {
         } else {
             site::mixed_content::ResourceKind::Fetch
         };
-        let request = if !self.csp_allows_fetch(context, &request) {
+        let mut pre_upgrade_url: Option<String> = None;
+        if let Some(at) = self.csp_context(context) {
+            let prepared = self.prepare_request_url(at, kind, false, &request.url);
+            request.url = prepared.url;
+            request.upgrade_if_insecure = prepared.upgrade_if_insecure;
+            pre_upgrade_url = prepared.pre_upgrade_url;
+        }
+        let csp_ok = self.csp_context(context).is_none_or(|at| {
+            self.csp_allows_request_with_pre_upgrade(
+                at,
+                site::csp::RequestDestination::Empty,
+                &site::csp::FetchMetadata::default(),
+                &request.url,
+                pre_upgrade_url.as_deref(),
+            )
+        });
+        let request = if !csp_ok {
             FetchHostRequest::Refused(request, crate::RefusalReason::Csp)
         } else if !self.mixed_content_allows_fetch(context, kind, &request) {
             FetchHostRequest::Refused(request, crate::RefusalReason::MixedContent)

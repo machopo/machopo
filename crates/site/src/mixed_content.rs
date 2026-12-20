@@ -21,13 +21,129 @@
 )]
 
 use std::ops::{BitOr, BitOrAssign};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
 /// Maximum number of `(host, port)` entries retained in a document's
-/// `upgrade_insecure_navigations_set` across IPC boundaries.
+/// `upgrade_insecure_navigations_set` (`PolicyContainer` / `LoadOptions`).
 pub const MAX_UPGRADE_INSECURE_NAVIGATIONS: usize = 256;
+
+/// Maximum UTF-8 byte length of a host stored in
+/// [`UpgradeInsecureNavigationHost`] (matches `csp::MAX_SELF_HOST_BYTES`).
+pub const MAX_UPGRADE_INSECURE_NAVIGATION_HOST_BYTES: usize = 255;
+
+/// One normalized `(host, port)` entry in a document's
+/// `upgrade_insecure_navigations_set` (W3C Upgrade Insecure Requests §3.1).
+///
+/// Default ports (`http:` port 80 and `https:` port 443) normalize to `None` so
+/// `https://example.test` matches `http://example.test` and
+/// `http://example.test:80`, while custom ports (such as `:8443`) are preserved
+/// verbatim so unrelated ports do not collide.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct UpgradeInsecureNavigationHost {
+    host: String,
+    port: Option<u16>,
+}
+
+impl UpgradeInsecureNavigationHost {
+    /// Constructs a validated `(host, port)` entry, returning `None` if `host`
+    /// is empty or exceeds [`MAX_UPGRADE_INSECURE_NAVIGATION_HOST_BYTES`].
+    #[must_use]
+    pub fn try_new(host: String, port: Option<u16>) -> Option<Self> {
+        if host.is_empty() || host.len() > MAX_UPGRADE_INSECURE_NAVIGATION_HOST_BYTES {
+            return None;
+        }
+        Some(Self { host, port })
+    }
+
+    /// Extracts a normalized `(host, port)` entry from an `http:` or `https:`
+    /// URL (W3C Upgrade Insecure Requests §3.1: reads from the document URL so
+    /// sandboxed iframes with opaque origins still record their host/port).
+    #[must_use]
+    pub fn from_url(url: &Url) -> Option<Self> {
+        if !matches!(url.scheme(), "http" | "https") {
+            return None;
+        }
+        let host = url.host_str()?;
+        let port = normalize_navigation_port(url.scheme(), url.port());
+        Self::try_new(host.to_owned(), port)
+    }
+
+    /// Extracts a normalized `(host, port)` entry from an `http:` or `https:`
+    /// tuple origin.
+    #[must_use]
+    pub fn from_origin(origin: &url::Origin) -> Option<Self> {
+        let url::Origin::Tuple(scheme, host, port) = origin else {
+            return None;
+        };
+        if !matches!(scheme.as_str(), "http" | "https") {
+            return None;
+        }
+        let port = normalize_navigation_port(scheme, Some(*port));
+        Self::try_new(host.to_string(), port)
+    }
+
+    /// Normalized ASCII host string (lowercase / punycode / bracketed IPv6).
+    #[must_use]
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// Custom port, or `None` for the scheme's default port (`80`/`443`).
+    #[must_use]
+    pub const fn port(&self) -> Option<u16> {
+        self.port
+    }
+}
+
+const fn normalize_navigation_port(scheme: &str, port: Option<u16>) -> Option<u16> {
+    match (scheme.as_bytes(), port) {
+        (b"http", Some(80)) | (b"https", Some(443)) => None,
+        (_, other) => other,
+    }
+}
+
+/// Merges `extra` entries into `existing` while deduplicating and enforcing
+/// [`MAX_UPGRADE_INSECURE_NAVIGATIONS`]. Returns an empty `Arc` without
+/// allocation when both inputs are empty.
+#[must_use]
+pub fn merge_upgrade_insecure_navigations(
+    existing: &[UpgradeInsecureNavigationHost],
+    extra: impl IntoIterator<Item = UpgradeInsecureNavigationHost>,
+) -> Arc<[UpgradeInsecureNavigationHost]> {
+    let mut extra = extra.into_iter().peekable();
+    if existing.is_empty() && extra.peek().is_none() {
+        return Arc::from([]);
+    }
+    let mut merged: Vec<UpgradeInsecureNavigationHost> = existing
+        .iter()
+        .take(MAX_UPGRADE_INSECURE_NAVIGATIONS)
+        .cloned()
+        .collect();
+    for entry in extra {
+        if merged.len() >= MAX_UPGRADE_INSECURE_NAVIGATIONS {
+            break;
+        }
+        if !merged.contains(&entry) {
+            merged.push(entry);
+        }
+    }
+    Arc::from(merged)
+}
+
+/// Whether `url`'s normalized `(host, port)` is present in `set`.
+#[must_use]
+pub fn navigations_set_contains_url(set: &[UpgradeInsecureNavigationHost], url: &Url) -> bool {
+    if set.is_empty() {
+        return false;
+    }
+    let Some(target) = UpgradeInsecureNavigationHost::from_url(url) else {
+        return false;
+    };
+    set.contains(&target)
+}
 
 /// Bitmask of insecure-request policies active on a document or worker
 /// (Chromium's `blink::mojom::InsecureRequestPolicy`): propagated across
@@ -210,6 +326,50 @@ pub fn upgrade_insecure_url(url: &Url) -> Option<Url> {
     }
     upgraded.set_scheme(new_scheme).ok()?;
     Some(upgraded)
+}
+
+/// Whether an outgoing subresource, WebSocket, or nested-frame request to `url`
+/// must be upgraded from `http:`/`ws:` to `https:`/`wss:` under W3C Upgrade
+/// Insecure Requests §4.1:
+///
+/// - `upgrade-insecure-requests` is enforced on the requesting context,
+/// - `url` uses `http:` or `ws:`,
+/// - `url` is not already potentially trustworthy (`localhost` / `*.localhost` /
+///   loopback stay untouched per §4.1 step 3).
+#[must_use]
+pub fn should_upgrade_insecure_request(policy: InsecureRequestPolicy, url: &Url) -> bool {
+    policy.upgrades_insecure_requests()
+        && matches!(url.scheme(), "http" | "ws")
+        && !crate::is_potentially_trustworthy_url(url)
+}
+
+/// Whether a top-level or popup navigation to `url` must be upgraded from
+/// `http:` to `https:` under W3C Upgrade Insecure Requests §4.1:
+///
+/// - `url` uses `http:` and is not already potentially trustworthy,
+/// - `url`'s normalized `(host, port)` is present in the initiator's
+///   `upgrade_insecure_navigations_set`.
+#[must_use]
+pub fn should_upgrade_top_level_navigation(
+    set: &[UpgradeInsecureNavigationHost],
+    url: &Url,
+) -> bool {
+    url.scheme() == "http"
+        && !crate::is_potentially_trustworthy_url(url)
+        && navigations_set_contains_url(set, url)
+}
+
+/// Reconstructs the pre-upgrade `http:` URL from an `https:` URL that
+/// `net::url_loader` upgraded during a redirect, for W3C Upgrade Insecure
+/// Requests §3.4 `Content-Security-Policy-Report-Only` checks.
+#[must_use]
+pub fn downgrade_https_url_to_http(url: &Url) -> Option<Url> {
+    if url.scheme() != "https" {
+        return None;
+    }
+    let mut original = url.clone();
+    original.set_scheme("http").ok()?;
+    Some(original)
 }
 
 /// Whether a request should be automatically upgraded from `http:` to `https:`
@@ -584,5 +744,157 @@ mod tests {
         let form = mixed_form_warning_message("https://a.test/", &url("http://b.test/submit"));
         assert!(form.contains("Mixed Content:"));
         assert!(form.contains("form that targets an insecure endpoint 'http://b.test/submit'"));
+    }
+
+    #[test]
+    fn upgrade_insecure_navigation_host_normalizes_default_ports_and_enforces_cap() {
+        let https_default = UpgradeInsecureNavigationHost::from_url(&url("https://example.test/a"))
+            .expect("https default");
+        let https_443 = UpgradeInsecureNavigationHost::from_url(&url("https://example.test:443/b"))
+            .expect("https 443");
+        let http_default = UpgradeInsecureNavigationHost::from_url(&url("http://example.test/c"))
+            .expect("http default");
+        let http_80 = UpgradeInsecureNavigationHost::from_url(&url("http://example.test:80/d"))
+            .expect("http 80");
+        assert_eq!(https_default.port(), None);
+        assert_eq!(https_default, https_443);
+        assert_eq!(https_default, http_default);
+        assert_eq!(https_default, http_80);
+
+        let custom =
+            UpgradeInsecureNavigationHost::from_url(&url("https://web-platform.test:8443/"))
+                .expect("custom port");
+        assert_eq!(custom.host(), "web-platform.test");
+        assert_eq!(custom.port(), Some(8443));
+        assert_eq!(
+            UpgradeInsecureNavigationHost::from_url(&url("http://web-platform.test:8443/p")),
+            Some(custom.clone())
+        );
+        assert_ne!(
+            UpgradeInsecureNavigationHost::from_url(&url("http://web-platform.test:8000/p")),
+            Some(custom.clone())
+        );
+        assert_eq!(
+            UpgradeInsecureNavigationHost::from_origin(&url("https://example.test/").origin()),
+            Some(https_default.clone())
+        );
+        assert_eq!(
+            UpgradeInsecureNavigationHost::from_origin(&url::Origin::new_opaque()),
+            None
+        );
+        assert_eq!(
+            UpgradeInsecureNavigationHost::from_url(&url("data:text/html,hi")),
+            None
+        );
+        assert_eq!(
+            UpgradeInsecureNavigationHost::try_new(
+                "a".repeat(MAX_UPGRADE_INSECURE_NAVIGATION_HOST_BYTES + 1),
+                None
+            ),
+            None
+        );
+
+        let empty = merge_upgrade_insecure_navigations(&[], []);
+        assert!(empty.is_empty());
+
+        let merged = merge_upgrade_insecure_navigations(
+            std::slice::from_ref(&https_default),
+            [https_default.clone(), custom.clone()],
+        );
+        assert_eq!(merged.len(), 2);
+        assert!(navigations_set_contains_url(
+            &merged,
+            &url("http://example.test:80/next")
+        ));
+        assert!(navigations_set_contains_url(
+            &merged,
+            &url("http://web-platform.test:8443/next")
+        ));
+        assert!(!navigations_set_contains_url(
+            &merged,
+            &url("http://web-platform.test:8000/next")
+        ));
+
+        let capped = merge_upgrade_insecure_navigations(
+            &[],
+            (0..MAX_UPGRADE_INSECURE_NAVIGATIONS + 20).map(|i| {
+                UpgradeInsecureNavigationHost::try_new(format!("h{i}.test"), None).unwrap()
+            }),
+        );
+        assert_eq!(capped.len(), MAX_UPGRADE_INSECURE_NAVIGATIONS);
+    }
+
+    #[test]
+    fn should_upgrade_insecure_request_and_top_level_navigation_skip_trustworthy() {
+        let none = InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE;
+        let upgrade = InsecureRequestPolicy::UPGRADE_INSECURE_REQUESTS;
+        let both = upgrade | InsecureRequestPolicy::BLOCK_ALL_MIXED_CONTENT;
+
+        assert!(!should_upgrade_insecure_request(
+            none,
+            &url("http://example.test/a.js")
+        ));
+        assert!(should_upgrade_insecure_request(
+            upgrade,
+            &url("http://example.test/a.js")
+        ));
+        assert!(should_upgrade_insecure_request(
+            both,
+            &url("http://192.0.2.1/a.png")
+        ));
+        assert!(should_upgrade_insecure_request(
+            upgrade,
+            &url("ws://example.test/ws")
+        ));
+        for skipped in [
+            "https://example.test/a.js",
+            "wss://example.test/ws",
+            "http://localhost:8000/a.js",
+            "http://sub.localhost/a.js",
+            "http://127.0.0.1:8000/a.js",
+            "http://[::1]:8000/a.js",
+            "ws://localhost:8888/ws",
+            "data:text/plain,hi",
+        ] {
+            assert!(
+                !should_upgrade_insecure_request(upgrade, &url(skipped)),
+                "expected no UIR upgrade: {skipped}"
+            );
+        }
+
+        let set = merge_upgrade_insecure_navigations(
+            &[],
+            [
+                UpgradeInsecureNavigationHost::from_url(&url("https://example.test:8443/"))
+                    .unwrap(),
+                UpgradeInsecureNavigationHost::from_url(&url("http://localhost:8000/")).unwrap(),
+            ],
+        );
+        assert!(should_upgrade_top_level_navigation(
+            &set,
+            &url("http://example.test:8443/next")
+        ));
+        assert!(!should_upgrade_top_level_navigation(
+            &set,
+            &url("http://example.test:8000/next")
+        ));
+        assert!(!should_upgrade_top_level_navigation(
+            &set,
+            &url("http://other.test:8443/next")
+        ));
+        assert!(!should_upgrade_top_level_navigation(
+            &set,
+            &url("http://localhost:8000/next")
+        ));
+        assert_eq!(
+            downgrade_https_url_to_http(&url("https://example.test:8443/a?x=1"))
+                .unwrap()
+                .as_str(),
+            "http://example.test:8443/a?x=1"
+        );
+        assert_eq!(
+            downgrade_https_url_to_http(&url("http://example.test/a")),
+            None
+        );
     }
 }

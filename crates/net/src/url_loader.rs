@@ -208,6 +208,7 @@ pub(crate) async fn load(
     coep_reporting: Option<&crate::reporting::CoepReportingContext>,
     prohibits_mixed_security_contexts: bool,
     insecure_requests_policy: site::mixed_content::InsecureRequestPolicy,
+    upgrade_insecure_navigations: &[site::mixed_content::UpgradeInsecureNavigationHost],
     request: &ResourceRequest,
     mut upload_body: Option<crate::blob_source::UploadBody>,
     mut redirects: Redirects<'_>,
@@ -501,6 +502,16 @@ pub(crate) async fn load(
             &wire_url,
             &mut sent,
         );
+        // W3C Upgrade Insecure Requests §3.1 (Chromium's `navigation_request.cc`):
+        // attach `Upgrade-Insecure-Requests: 1` to navigation requests before
+        // the HTTP cache so `Vary: Upgrade-Insecure-Requests` matches cleanly.
+        if request.mode == protocol::network::RequestMode::Navigate
+            && !sent
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("upgrade-insecure-requests"))
+        {
+            sent.push(("upgrade-insecure-requests".to_owned(), "1".to_owned()));
+        }
         if let Some(id) = request
             .event_source
             .as_ref()
@@ -798,13 +809,20 @@ pub(crate) async fn load(
                 // before CORS tainting, browser CSP redirect checks, or
                 // notifying the renderer so every downstream check sees the
                 // effective target URL.
+                let mut insecure_scheme_was_upgraded = false;
+                let mut pre_upgrade_next: Option<Url> = None;
                 if let Some(upgraded) = maybe_upgrade_redirect_url(
                     request,
                     prohibits_mixed_security_contexts,
                     insecure_requests_policy,
+                    upgrade_insecure_navigations,
                     &next,
                 )? {
-                    next = upgraded;
+                    if upgraded.by_upgrade_insecure_requests {
+                        pre_upgrade_next = Some(next);
+                        insecure_scheme_was_upgraded = true;
+                    }
+                    next = upgraded.url;
                 }
                 if still_permanent && matches!(raw.status, 301 | 308) {
                     permanent_redirect_url = Some(next.to_string());
@@ -847,7 +865,7 @@ pub(crate) async fn load(
                 // Asked as the client would be told of it, where a client
                 // that follows it asks the same (Blink's
                 // `ResourceLoader::WillFollowRedirect`).
-                redirects.check(&next)?;
+                redirects.check(&next, pre_upgrade_next.as_ref())?;
                 // Its body isn't read: dropping it closes the connection,
                 // and gives its group's turn back, before waiting for the
                 // client.
@@ -862,8 +880,10 @@ pub(crate) async fn load(
                                 new_url: next.to_string(),
                                 new_method: method.clone(),
                                 response,
+                                insecure_scheme_was_upgraded,
                             },
                             &next,
+                            pre_upgrade_next.as_ref(),
                         )
                         .await?;
                 }
@@ -1302,29 +1322,44 @@ fn check_event_source_security(request: &ResourceRequest, target: &Url) -> Resul
     Ok(())
 }
 
-/// Applies explicit `upgrade-insecure-requests` (`request.upgrade_if_insecure`)
-/// or Mixed Content Level 2 §4.2 image autoupgrading to a redirect target URL.
+struct UpgradedRedirect {
+    url: Url,
+    by_upgrade_insecure_requests: bool,
+}
+
+/// Applies explicit `upgrade-insecure-requests` (`request.upgrade_if_insecure`
+/// or `upgrade_insecure_navigations` for navigations) or Mixed Content Level 2
+/// §4.2 image autoupgrading to a redirect target URL.
 fn maybe_upgrade_redirect_url(
     request: &ResourceRequest,
     prohibits_mixed_security_contexts: bool,
     insecure_requests_policy: site::mixed_content::InsecureRequestPolicy,
+    upgrade_insecure_navigations: &[site::mixed_content::UpgradeInsecureNavigationHost],
     next: &Url,
-) -> Result<Option<Url>, NetError> {
-    if next.scheme() != "http" {
+) -> Result<Option<UpgradedRedirect>, NetError> {
+    if next.scheme() != "http" || site::is_potentially_trustworthy_url(next) {
         return Ok(None);
     }
-    let should_upgrade = request.upgrade_if_insecure
-        || (request.destination == RequestDestination::Image
-            && site::mixed_content::should_autoupgrade_mixed_content(
-                prohibits_mixed_security_contexts,
-                site::mixed_content::ResourceKind::Image,
-                request.mode == protocol::network::RequestMode::NoCors,
-                next,
-                insecure_requests_policy,
-            ));
+    let by_uir_nav = request.mode == protocol::network::RequestMode::Navigate
+        && site::mixed_content::should_upgrade_top_level_navigation(
+            upgrade_insecure_navigations,
+            next,
+        );
+    let by_mc2_image = request.destination == RequestDestination::Image
+        && site::mixed_content::should_autoupgrade_mixed_content(
+            prohibits_mixed_security_contexts,
+            site::mixed_content::ResourceKind::Image,
+            request.mode == protocol::network::RequestMode::NoCors,
+            next,
+            insecure_requests_policy,
+        );
+    let should_upgrade = request.upgrade_if_insecure || by_uir_nav || by_mc2_image;
     if !should_upgrade {
         return Ok(None);
     }
+    let by_upgrade_insecure_requests = by_uir_nav
+        || (request.upgrade_if_insecure
+            && (insecure_requests_policy.upgrades_insecure_requests() || !by_mc2_image));
     let Some(upgraded) = site::mixed_content::upgrade_insecure_url(next) else {
         return Ok(None);
     };
@@ -1334,7 +1369,10 @@ fn maybe_upgrade_redirect_url(
             "upgraded redirect URL exceeds maximum length",
         ));
     }
-    Ok(Some(upgraded))
+    Ok(Some(UpgradedRedirect {
+        url: upgraded,
+        by_upgrade_insecure_requests,
+    }))
 }
 
 /// The final response: its head, once its type is known from `Content-Type`.

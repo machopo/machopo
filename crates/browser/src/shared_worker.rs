@@ -157,7 +157,7 @@ enum HostState {
         creator: ClientEntry,
         pending: Vec<PendingClient>,
         owner_params: Box<LoaderParams>,
-        blob_maker: Option<net::policy_container::PolicyContainer>,
+        blob_maker: Option<Box<net::policy_container::PolicyContainer>>,
         launch: Box<WorkerProcessLaunch>,
         is_data_url: bool,
     },
@@ -357,6 +357,13 @@ impl SharedWorkerService {
             .as_deref()
             .and_then(protocol::network::sanitize_referrer_url);
         resource_request.trusted = Some(trusted);
+        if owner_params
+            .policy_container
+            .insecure_requests_policy
+            .upgrades_insecure_requests()
+        {
+            resource_request.upgrade_if_insecure = true;
+        }
 
         let is_blob = is_blob_url(parsed_url.as_str());
         let network = launch.partition.network().clone();
@@ -424,6 +431,7 @@ impl SharedWorkerService {
                     insecure_requests_policy: owner_params
                         .policy_container
                         .insecure_requests_policy,
+                    upgrade_insecure_navigations: Arc::from([]),
                 },
                 AtRedirects::Follow,
                 script_client,
@@ -446,7 +454,7 @@ impl SharedWorkerService {
                     creator: waiting.client,
                     pending: vec![waiting],
                     owner_params: Box::new(owner_params),
-                    blob_maker,
+                    blob_maker: blob_maker.map(Box::new),
                     launch: Box::new(launch),
                     is_data_url,
                 },
@@ -507,14 +515,14 @@ impl SharedWorkerService {
             &response.head.url,
             &response.head.headers,
             &owner_params.policy_container,
-            blob_maker.as_ref(),
+            blob_maker.as_deref(),
         );
         let embedder_policy = embedder_policy_full.value;
         let referrer_policy = resolve_worker_referrer_policy(
             &response.head.url,
             &response.head.headers,
             &owner_params.policy_container,
-            blob_maker.as_ref(),
+            blob_maker.as_deref(),
         );
         // Its script's response with more policies than a worker carries
         // fails as a script that didn't load.
@@ -522,7 +530,7 @@ impl SharedWorkerService {
             &response.head.url,
             &response.head.headers,
             &owner_params.policy_container,
-            blob_maker.as_ref(),
+            blob_maker.as_deref(),
         ) else {
             tracing::warn!(url = %response.head.url, "a shared worker's policies refused");
             fail_all(self, pending);
@@ -553,7 +561,7 @@ impl SharedWorkerService {
         let parsed_response_url = url::Url::parse(&response.head.url).ok();
         let worker_prohibits_mixed = if is_blob {
             blob_maker
-                .as_ref()
+                .as_deref()
                 .unwrap_or(&owner_params.policy_container)
                 .prohibits_mixed_security_contexts
         } else if is_data_url || parsed_response_url.as_ref().map(url::Url::scheme) == Some("about")
@@ -568,7 +576,7 @@ impl SharedWorkerService {
         };
         let worker_inherited_insecure_policy = if is_blob {
             blob_maker
-                .as_ref()
+                .as_deref()
                 .unwrap_or(&owner_params.policy_container)
                 .insecure_requests_policy
         } else if is_data_url || parsed_response_url.as_ref().map(url::Url::scheme) == Some("about")

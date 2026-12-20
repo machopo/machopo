@@ -48,6 +48,12 @@ pub struct PolicyContainer {
     /// `blink::mojom::InsecureRequestPolicy`), inherited across child frames
     /// (including cross-origin OOPIFs), local schemes, and dedicated workers.
     pub insecure_requests_policy: site::mixed_content::InsecureRequestPolicy,
+    /// Normalized `(host, port)` set for top-level / popup navigation upgrading
+    /// (W3C Upgrade Insecure Requests §3.1; Chromium's
+    /// `insecure_navigations_set`), inherited across child frames (including
+    /// cross-origin OOPIFs) and local schemes. Empty by default (zero
+    /// allocation), capped at `site::mixed_content::MAX_UPGRADE_INSECURE_NAVIGATIONS`.
+    pub upgrade_insecure_navigations_set: Arc<[site::mixed_content::UpgradeInsecureNavigationHost]>,
     /// Its Content Security Policies (Chromium's `PolicyContainerPolicies::
     /// content_security_policies`), within the limits a document carries
     /// (`site::csp::fit`). The list never changes: a `<meta>`'s policy

@@ -523,6 +523,7 @@ fn resolve_fetch_target(
         frame_token: Some(devtools_token.to_string()),
         document_url,
         cache_mode,
+        upgrade_if_insecure: request.upgrade_if_insecure,
         stack: state
             .dom
             .take_request_stack(dom::StackAsker::Fetch(request.id)),

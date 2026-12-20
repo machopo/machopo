@@ -142,38 +142,47 @@ pub fn send_sheet_fetches(
             parser_inserted: false,
             integrity: Vec::new(),
         };
-        let refusal = dom.read(|cx| {
+        let (effective_url, refusal) = dom.read(|cx| {
             let at = dom::CspContext::document(document.get(cx.gc));
-            if !cx.csp_allows_request(
+            let prepared = cx.prepare_request_url(
+                at,
+                site::mixed_content::ResourceKind::Style,
+                false,
+                url.as_str(),
+            );
+            origin.upgrade_if_insecure = prepared.upgrade_if_insecure;
+            let refusal = if !cx.csp_allows_request_with_pre_upgrade(
                 at,
                 site::csp::RequestDestination::Style,
                 &metadata,
-                url.as_str(),
+                &prepared.url,
+                prepared.pre_upgrade_url.as_deref(),
             ) {
                 Some(dom::RefusalReason::Csp)
             } else if !cx.mixed_content_allows_request(
                 at,
                 site::mixed_content::ResourceKind::Style,
-                url.as_str(),
+                &prepared.url,
             ) {
                 Some(dom::RefusalReason::MixedContent)
             } else {
                 None
-            }
+            };
+            (prepared.url, refusal)
         });
         let sent = match refusal {
             None => sink.start_sheet_fetch(
                 frame,
                 document_id,
-                url.as_str(),
+                &effective_url,
                 link.cors,
                 request_origin.as_deref(),
                 &origin,
             ),
-            Some(reason) => sink.refuse_subresource(frame, document_id, url.as_str(), reason),
+            Some(reason) => sink.refuse_subresource(frame, document_id, &effective_url, reason),
         };
         let Some(request_id) = sent else {
-            dom.mutate(|cx| cx.note_load_failed(document.get(cx.gc), url.to_string()));
+            dom.mutate(|cx| cx.note_load_failed(document.get(cx.gc), effective_url));
             continue;
         };
         dom.mutate(|cx| {
@@ -183,7 +192,7 @@ pub fn send_sheet_fetches(
                 SentSheet {
                     link: link.id,
                     document: document_id,
-                    url: url.to_string(),
+                    url: effective_url,
                     blocks_render: !link.blocks_nothing,
                     blocks_scripts,
                     metadata,

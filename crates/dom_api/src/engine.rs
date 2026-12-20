@@ -966,6 +966,9 @@ pub struct FetchOrigin {
     pub referrer: Option<String>,
     /// Snapshotted request-level referrer policy for subresource loads.
     pub referrer_policy: protocol::network::ReferrerPolicy,
+    /// Whether `ResourceRequest::upgrade_if_insecure` must be set so `net`
+    /// upgrades subsequent insecure HTTP redirect hops.
+    pub upgrade_if_insecure: bool,
 }
 
 /// The frame a document's load goes from, as an engine finds it for the
@@ -1061,6 +1064,7 @@ pub(crate) fn load_origin(
         cache_mode,
         referrer: None,
         referrer_policy: protocol::network::ReferrerPolicy::Default,
+        upgrade_if_insecure: false,
     };
     (origin, request_origin)
 }
@@ -3010,6 +3014,20 @@ pub trait WorkerEngine {
     ) -> bool {
         let _ = (destination, asked, url);
         true
+    }
+
+    /// Like [`Self::csp_allows_redirect`], passing `pre_upgrade_url` when
+    /// `net::url_loader` upgraded the redirect target for
+    /// `upgrade-insecure-requests` (W3C UIR §3.4).
+    fn csp_allows_redirect_with_pre_upgrade(
+        &mut self,
+        destination: site::csp::RequestDestination,
+        asked: &str,
+        url: &str,
+        pre_upgrade_url: Option<&str>,
+    ) -> bool {
+        let _ = pre_upgrade_url;
+        self.csp_allows_redirect(destination, asked, url)
     }
 
     /// Whether Mixed Content Level 2 lets the worker follow a redirect to

@@ -55,6 +55,7 @@ fn fetch_request(id: u64) -> FetchRequest {
         is_xhr: false,
         is_beacon: false,
         integrity: String::new(),
+        upgrade_if_insecure: false,
     }
 }
 
@@ -238,6 +239,7 @@ fn fetches_say_who_asked() {
                 document,
                 initiator: LoadInitiator::Element(img),
                 referrer_policy: dom::ReferrerPolicy::StrictOriginWhenCrossOrigin,
+                upgrade_if_insecure: false,
             },
             ImageFetch {
                 key: dom::ImageCacheKey {
@@ -248,6 +250,7 @@ fn fetches_say_who_asked() {
                 document,
                 initiator: LoadInitiator::Stylesheet(Arc::from("https://example.test/s.css")),
                 referrer_policy: dom::ReferrerPolicy::StrictOriginWhenCrossOrigin,
+                upgrade_if_insecure: false,
             },
             ImageFetch {
                 key: dom::ImageCacheKey {
@@ -258,6 +261,7 @@ fn fetches_say_who_asked() {
                 document,
                 initiator: LoadInitiator::Other,
                 referrer_policy: dom::ReferrerPolicy::StrictOriginWhenCrossOrigin,
+                upgrade_if_insecure: false,
             },
         ]
     );

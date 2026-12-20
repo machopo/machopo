@@ -96,22 +96,35 @@ pub(crate) fn construct<'gc, O: OpFront>(
 ) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
     let context = crate::request::current_context(op, cx, "WebSocket")?;
     let base_url = cx.context_base_url(context);
-    let (url, origin) = resolve_websocket_url(raw_url, base_url.as_ref())?;
+    let (mut url, mut origin) = resolve_websocket_url(raw_url, base_url.as_ref())?;
     if !is_valid_subprotocol_list(protocols) {
         return Err(syntax_error(
             "The subprotocol list contains an invalid, duplicate, or oversized entry.",
         ));
     }
     let loader = cx.websocket_loader(context);
-    // Its document's or its worker's Content Security Policy
-    // (`connect-src`), before the handshake: one refused fails as the
-    // network failing it would (Blink's `WebSocketCommon::Connect`).
+    // Fetch §4.1: `upgrade-insecure-requests` (`ws:` -> `wss:`), then
+    // `connect-src` CSP (`Report-Only` on pre-upgrade URL), then Mixed Content
+    // before the handshake (Blink's `DOMWebSocket::Connect`).
     let refused = cx.csp_context(context).is_some_and(|at| {
-        !cx.csp_allows_request(
+        let prepared = cx.prepare_request_url(
+            at,
+            site::mixed_content::ResourceKind::WebSocket,
+            false,
+            &url,
+        );
+        if prepared.url != url {
+            if let Ok(parsed) = url::Url::parse(&prepared.url) {
+                origin = parsed.origin().ascii_serialization();
+            }
+            url = prepared.url;
+        }
+        !cx.csp_allows_request_with_pre_upgrade(
             at,
             site::csp::RequestDestination::Empty,
             &site::csp::FetchMetadata::default(),
             &url,
+            prepared.pre_upgrade_url.as_deref(),
         ) || !cx.mixed_content_allows_request(
             at,
             site::mixed_content::ResourceKind::WebSocket,

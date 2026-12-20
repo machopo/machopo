@@ -4743,15 +4743,23 @@ impl ActiveRoot<'_> {
                 url: url.to_owned(),
             })
         })?;
+        let pre_upgrade_url = redirect.insecure_scheme_was_upgraded.then(|| {
+            url::Url::parse(&redirect.new_url)
+                .ok()
+                .and_then(|u| site::mixed_content::downgrade_https_url_to_http(&u))
+                .map(String::from)
+        });
+        let pre_upgrade_url = pre_upgrade_url.flatten();
         dom.mutate(|cx| {
             let document = cx.node_by_id(sent.document)?;
             let at = dom::CspContext::document(document);
-            if !cx.csp_allows_redirect(
+            if !cx.csp_allows_redirect_with_pre_upgrade(
                 at,
                 sent.destination,
                 &sent.metadata,
                 &sent.url,
                 &redirect.new_url,
+                pre_upgrade_url.as_deref(),
             ) {
                 Some(protocol::network::NetErrorCode::BlockedByCsp)
             } else if !cx.mixed_content_allows_redirect(at, sent.resource_kind, &redirect.new_url) {
@@ -6332,6 +6340,7 @@ mod tests {
                 initiator: "https://a.test".to_owned(),
                 referrer: None,
                 referrer_policy: dom::ReferrerPolicy::Default,
+                upgrade_if_insecure: false,
             });
         let Some(RendererHostMsg::FetchResource {
             request_id: events, ..

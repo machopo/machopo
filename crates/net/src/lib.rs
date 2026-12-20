@@ -165,7 +165,8 @@ pub trait UrlLoaderClient: Send {
 /// IsRedirectAllowedByCSP` for one: the request's Content Security
 /// Policy). One it refuses ends the load with the error it gives, as a
 /// load that failed there; called on the `NetworkService` thread.
-pub type RedirectCheck = Box<dyn FnMut(&url::Url) -> Result<(), NetError> + Send>;
+pub type RedirectCheck =
+    Box<dyn FnMut(&url::Url, Option<&url::Url>) -> Result<(), NetError> + Send>;
 
 /// What a load does at a redirect it would follow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,6 +219,10 @@ pub struct LoadOptions {
     /// Authoritative `block-all-mixed-content` / `upgrade-insecure-requests`
     /// policy for redirect upgrading in `url_loader`.
     pub insecure_requests_policy: site::mixed_content::InsecureRequestPolicy,
+    /// Initiator's `upgrade_insecure_navigations_set` for upgrading insecure
+    /// redirect hops of navigation requests whose target `(host, port)` is in
+    /// the set (W3C Upgrade Insecure Requests §4.1).
+    pub upgrade_insecure_navigations: Arc<[site::mixed_content::UpgradeInsecureNavigationHost]>,
 }
 
 struct Load {
@@ -229,6 +234,7 @@ struct Load {
     coep_reporting: Option<Box<CoepReportingContext>>,
     prohibits_mixed_security_contexts: bool,
     insecure_requests_policy: site::mixed_content::InsecureRequestPolicy,
+    upgrade_insecure_navigations: Arc<[site::mixed_content::UpgradeInsecureNavigationHost]>,
     listener: Listener,
     state: Arc<Mutex<LoadState>>,
 }
@@ -275,10 +281,11 @@ impl Redirects<'_> {
         self.tell.is_some()
     }
 
-    /// Its check's answer for a redirect to `next`, as it is about to be
-    /// told of or followed. A load detached since asks the check its
-    /// detach brought.
-    fn check(&mut self, next: &url::Url) -> Result<(), NetError> {
+    /// Its check's answer for a redirect to `next` (with `pre_upgrade` set
+    /// when `upgrade-insecure-requests` rewrote its scheme), as it is about to
+    /// be told of or followed. A load detached since asks the check its detach
+    /// brought.
+    fn check(&mut self, next: &url::Url, pre_upgrade: Option<&url::Url>) -> Result<(), NetError> {
         if let Some(check) = self
             .state
             .lock()
@@ -289,7 +296,7 @@ impl Redirects<'_> {
             self.check = Some(check);
         }
         match &mut self.check {
-            Some(check) => check(next),
+            Some(check) => check(next, pre_upgrade),
             None => Ok(()),
         }
     }
@@ -297,7 +304,12 @@ impl Redirects<'_> {
     /// Tells of `redirect`, to `next`, and waits until the load's handle
     /// follows it; one detached as it waits is followed by no one, and its
     /// detach's check is asked of it.
-    async fn wait_at(&mut self, redirect: RedirectInfo, next: &url::Url) -> Result<(), NetError> {
+    async fn wait_at(
+        &mut self,
+        redirect: RedirectInfo,
+        next: &url::Url,
+        pre_upgrade: Option<&url::Url>,
+    ) -> Result<(), NetError> {
         let Some(tell) = self.tell.as_mut() else {
             return Ok(());
         };
@@ -321,7 +333,7 @@ impl Redirects<'_> {
             .unwrap_or_else(|e| e.into_inner())
             .detached;
         if detached {
-            return self.check(next);
+            return self.check(next, pre_upgrade);
         }
         Ok(())
     }
@@ -773,6 +785,7 @@ impl NetworkContext {
                             job.coep_reporting,
                             job.prohibits_mixed_security_contexts,
                             job.insecure_requests_policy,
+                            job.upgrade_insecure_navigations,
                             job.listener,
                             job.state.clone(),
                         );
@@ -946,6 +959,7 @@ impl NetworkContext {
             coep_reporting: options.coep_reporting,
             prohibits_mixed_security_contexts: options.prohibits_mixed_security_contexts,
             insecure_requests_policy: options.insecure_requests_policy,
+            upgrade_insecure_navigations: options.upgrade_insecure_navigations,
             listener,
             state: state.clone(),
         });
@@ -1480,6 +1494,7 @@ async fn run(
     coep_reporting: Option<Box<reporting::CoepReportingContext>>,
     prohibits_mixed_security_contexts: bool,
     insecure_requests_policy: site::mixed_content::InsecureRequestPolicy,
+    upgrade_insecure_navigations: Arc<[site::mixed_content::UpgradeInsecureNavigationHost]>,
     listener: Listener,
     state: Arc<Mutex<LoadState>>,
 ) {
@@ -1506,6 +1521,7 @@ async fn run(
             coep_reporting.as_deref(),
             prohibits_mixed_security_contexts,
             insecure_requests_policy,
+            &upgrade_insecure_navigations,
             &request,
             upload_body,
             redirects,

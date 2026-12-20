@@ -4404,7 +4404,7 @@ impl WebContents {
         } else {
             (asked.post_data.clone(), None)
         };
-        let (url, page) = if url.len() > protocol::MAX_URL_BYTES {
+        let (mut url, page) = if url.len() > protocol::MAX_URL_BYTES {
             let error = NetError::new(NetErrorCode::InvalidUrl, "URL exceeds maximum length");
             let html = crate::loader::error_page(&error);
             let document = CommittedDocument::error_page(protocol::BLOCKED_URL.to_owned(), html);
@@ -4423,6 +4423,84 @@ impl WebContents {
             );
             (url, page)
         };
+        // W3C Upgrade Insecure Requests §4.1: upgrade navigation URLs before
+        // computing site-for-cookies, enforced CSP, Mixed Content, and
+        // `NavigationStarted`, while preserving `pre_upgrade_url` for
+        // `Content-Security-Policy-Report-Only` checks (§3.4).
+        let parent_insecure_policy = if main_frame {
+            site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE
+        } else {
+            self.frame_tree.parent(frame).map_or(
+                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
+                |parent| {
+                    self.frame_tree
+                        .policy_container(parent)
+                        .insecure_requests_policy
+                },
+            )
+        };
+        let parent_prohibits_mixed = !main_frame
+            && self.frame_tree.parent(frame).is_some_and(|parent| {
+                self.frame_tree
+                    .policy_container(parent)
+                    .prohibits_mixed_security_contexts
+            });
+        let mut pre_upgrade_url: Option<String> = None;
+        let mut nav_upgrade_if_insecure = false;
+        let mut nav_upgrade_set: Arc<[site::mixed_content::UpgradeInsecureNavigationHost]> =
+            Arc::from([]);
+        if page.is_none() {
+            let initiator_nav_set: Arc<[site::mixed_content::UpgradeInsecureNavigationHost]> =
+                if asked.renderer_initiated || asked.elsewhere.is_some() {
+                    asked
+                        .initiator
+                        .map(|initiator| {
+                            Arc::clone(
+                                &self
+                                    .frame_tree
+                                    .policy_container(initiator)
+                                    .upgrade_insecure_navigations_set,
+                            )
+                        })
+                        .or_else(|| {
+                            asked.elsewhere.as_ref().map(|elsewhere| {
+                                Arc::clone(
+                                    &elsewhere.policy_container.upgrade_insecure_navigations_set,
+                                )
+                            })
+                        })
+                        .unwrap_or_else(|| Arc::from([]))
+                } else {
+                    Arc::from([])
+                };
+            if !main_frame && parent_insecure_policy.upgrades_insecure_requests() {
+                nav_upgrade_if_insecure = true;
+                if let Ok(parsed) = url::Url::parse(&url)
+                    && site::mixed_content::should_upgrade_insecure_request(
+                        parent_insecure_policy,
+                        &parsed,
+                    )
+                    && let Some(upgraded) = site::mixed_content::upgrade_insecure_url(&parsed)
+                    && upgraded.as_str().len() <= protocol::MAX_URL_BYTES
+                {
+                    pre_upgrade_url = Some(url);
+                    url = upgraded.into();
+                }
+            } else if !initiator_nav_set.is_empty() {
+                nav_upgrade_set = initiator_nav_set;
+                if let Ok(parsed) = url::Url::parse(&url)
+                    && site::mixed_content::should_upgrade_top_level_navigation(
+                        &nav_upgrade_set,
+                        &parsed,
+                    )
+                    && let Some(upgraded) = site::mixed_content::upgrade_insecure_url(&parsed)
+                    && upgraded.as_str().len() <= protocol::MAX_URL_BYTES
+                {
+                    pre_upgrade_url = Some(url);
+                    url = upgraded.into();
+                }
+            }
+        }
         // Its parent's `frame-src` and its form's `form-action`, asked as
         // it loads and at each redirect (Chromium's `CheckCSPDirectives`
         // as it begins); a page of the browser's own is asked of none,
@@ -4548,6 +4626,7 @@ impl WebContents {
         let mut request = ResourceRequest::new(bounded_url, destination);
         request.mode = protocol::network::RequestMode::Navigate;
         request.referrer_policy = nav_request_policy;
+        request.upgrade_if_insecure = nav_upgrade_if_insecure;
         let mut trusted = self
             .frame_tree
             .navigation_params(frame, &url, asked.initiator);
@@ -4675,7 +4754,8 @@ impl WebContents {
             main_frame.then(|| self.opener_policy_status(hosts, peers, &url, nav_initiator_origin));
         let current_url_credentials =
             crate::render_process_host::EmbeddedCredentials::from_url_str(&url);
-        let csp_outcome = self.check_navigation_csp(hosts, &csp, &url, &url, false);
+        let csp_outcome =
+            self.check_navigation_csp(hosts, &csp, &url, &url, pre_upgrade_url.as_deref(), false);
         let mixed_form = (asked.form_submission && main_frame)
             .then(|| self.navigation_mixed_form(asked.initiator, asked.elsewhere.as_ref()))
             .flatten();
@@ -4784,7 +4864,9 @@ impl WebContents {
                     top_frame: None,
                     redirect_check: None,
                     coep_reporting: None,
-                    ..net::LoadOptions::default()
+                    prohibits_mixed_security_contexts: parent_prohibits_mixed,
+                    insecure_requests_policy: parent_insecure_policy,
+                    upgrade_insecure_navigations: nav_upgrade_set,
                 },
                 net::AtRedirects::Wait,
                 client,
@@ -6652,6 +6734,13 @@ impl WebContents {
             site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
             |parent| parent.insecure_requests_policy,
         );
+        let own_insecure_policy = if document.error_page {
+            site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE
+        } else {
+            site::csp::insecure_requests_policy_of(
+                &document.policy_container.content_security_policies,
+            )
+        };
         document.policy_container.insecure_requests_policy = if document.error_page {
             parent_insecure_policy
         } else {
@@ -6660,11 +6749,34 @@ impl WebContents {
             } else {
                 site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE
             };
-            let own_insecure_policy = site::csp::insecure_requests_policy_of(
-                &document.policy_container.content_security_policies,
-            );
             parent_insecure_policy | inherited_insecure_policy | own_insecure_policy
         };
+        // W3C Upgrade Insecure Requests §3.1: inherit parent's
+        // `upgrade_insecure_navigations_set` across frames (including
+        // cross-origin OOPIFs) and local schemes, and add this document's own
+        // normalized `(host, port)` from its URL when its own enforced CSP sets
+        // `upgrade-insecure-requests` (using URL so sandboxed iframes work).
+        let parent_nav_set = parent_pc
+            .as_ref()
+            .map_or(&[][..], |parent| &parent.upgrade_insecure_navigations_set);
+        let inherited_nav_set = if !document.error_page && doc_is_local {
+            &document.policy_container.upgrade_insecure_navigations_set[..]
+        } else {
+            &[][..]
+        };
+        let own_nav_host =
+            if !document.error_page && own_insecure_policy.upgrades_insecure_requests() {
+                parsed_doc_url
+                    .as_ref()
+                    .and_then(site::mixed_content::UpgradeInsecureNavigationHost::from_url)
+            } else {
+                None
+            };
+        document.policy_container.upgrade_insecure_navigations_set =
+            site::mixed_content::merge_upgrade_insecure_navigations(
+                parent_nav_set,
+                inherited_nav_set.iter().cloned().chain(own_nav_host),
+            );
         // A document of a local scheme (but `about:srcdoc`, its parent's
         // again) keeps its policy container in its history item, for a
         // traversal to it.
@@ -7305,8 +7417,23 @@ impl WebContents {
                 let checks = std::mem::take(&mut navigation.csp);
                 let asked = navigation.url.clone();
                 self.dispatch_coop_reports(coop_reports);
-                let outcome =
-                    self.check_navigation_csp(hosts, &checks, &redirect.new_url, &asked, true);
+                let pre_upgrade_url = redirect
+                    .insecure_scheme_was_upgraded
+                    .then(|| {
+                        url::Url::parse(&redirect.new_url)
+                            .ok()
+                            .and_then(|u| site::mixed_content::downgrade_https_url_to_http(&u))
+                            .map(String::from)
+                    })
+                    .flatten();
+                let outcome = self.check_navigation_csp(
+                    hosts,
+                    &checks,
+                    &redirect.new_url,
+                    &asked,
+                    pre_upgrade_url.as_deref(),
+                    true,
+                );
                 let Some(navigation) = self.frame_tree.navigation_mut(frame, navigation_id) else {
                     return;
                 };
@@ -7889,6 +8016,7 @@ impl WebContents {
         checks: &[NavigationCsp],
         url: &str,
         asked: &str,
+        pre_upgrade_url: Option<&str>,
         redirected: bool,
     ) -> NavigationCspOutcome {
         if checks.is_empty() {
@@ -7897,14 +8025,16 @@ impl WebContents {
         let (Ok(url), Ok(asked)) = (url::Url::parse(url), url::Url::parse(asked)) else {
             return NavigationCspOutcome::Allowed;
         };
+        let pre_upgrade = pre_upgrade_url.and_then(|raw| url::Url::parse(raw).ok());
         let mut found: Vec<(&NavigationCsp, site::csp::Violation)> = checks
             .iter()
             .flat_map(|check| {
-                site::csp::violations_of_navigation(
+                site::csp::violations_of_navigation_with_pre_upgrade(
                     &check.policies,
                     check.check,
                     &url,
                     &asked,
+                    pre_upgrade.as_ref(),
                     redirected,
                     &check.receiver,
                 )

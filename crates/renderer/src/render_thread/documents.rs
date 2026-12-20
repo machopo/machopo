@@ -5266,6 +5266,7 @@ impl ActiveRoot<'_> {
                 request.initiator = Some(request_origin);
                 request.referrer = referrer.clone().map(protocol::Unverified::new);
                 request.referrer_policy = referrer_policy;
+                request.upgrade_if_insecure = item.upgrade_if_insecure;
                 let origin = dom_api::FetchOrigin {
                     loader,
                     frame_token: frame_token.clone(),
@@ -5277,6 +5278,7 @@ impl ActiveRoot<'_> {
                     cache_mode,
                     referrer: referrer.map(protocol::BoundedString::into_inner),
                     referrer_policy,
+                    upgrade_if_insecure: item.upgrade_if_insecure,
                 };
                 sink.send(request_id, item.document, request, &origin);
             }
@@ -7796,6 +7798,7 @@ impl dom_api::LoadSink for RendererLoadSink {
             Some(request_origin),
         );
         request.referrer_policy = origin.referrer_policy;
+        request.upgrade_if_insecure = origin.upgrade_if_insecure;
         // By CORS when `crossorigin` is set, making allowed responses
         // origin-clean and disallowed ones network errors.
         if let Some(cors) = cors {
@@ -7844,6 +7847,7 @@ impl dom_api::LoadSink for RendererLoadSink {
             Some(request_origin),
         );
         request.referrer_policy = origin.referrer_policy;
+        request.upgrade_if_insecure = origin.upgrade_if_insecure;
         // A module's (and a `crossorigin` one's) by CORS, its credentials
         // mode the module map's or the attribute's.
         if let Some(cors) = script.cors {
@@ -7874,6 +7878,7 @@ impl dom_api::LoadSink for RendererLoadSink {
             Some(request_origin),
         );
         request.referrer_policy = origin.referrer_policy;
+        request.upgrade_if_insecure = origin.upgrade_if_insecure;
         // By CORS, which an origin that allows it makes origin-clean (and
         // one that doesn't, a network error).
         if let Some(cors) = cors {
@@ -8569,6 +8574,7 @@ mod tests {
             referrer_policy: dom::ReferrerPolicy::Default,
             keepalive: false,
             use_cors_preflight: false,
+            upgrade_if_insecure: false,
             is_xhr: true,
             is_beacon: false,
             integrity: String::new(),

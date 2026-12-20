@@ -2195,3 +2195,294 @@ fn mixed_content_blocks_worker_import_scripts_fetch_and_dynamic_import() {
         )
     );
 }
+
+#[test]
+fn upgrade_insecure_requests_upgrades_window_and_worker_apis_and_reports_pre_upgrade() {
+    use dom_api::{
+        ClassicScript, EngineSettings, WorkerEngine, WorkerGlobalHost, WorkerGlobalParams,
+    };
+    use site::csp::{Delivery, Disposition, Policy, SelfSource};
+    use site::mixed_content::InsecureRequestPolicy;
+
+    #[derive(Default)]
+    struct RecordingWorkerHost {
+        started: RefCell<Vec<String>>,
+        started_shared: RefCell<Vec<String>>,
+    }
+    struct RecordingOwner(Rc<RecordingWorkerHost>);
+    impl dom_api::WorkerHost for RecordingOwner {
+        fn start_worker(&self, start: dom_api::WorkerStart) -> u64 {
+            let mut s = self.0.started.borrow_mut();
+            s.push(start.url.to_string());
+            s.len() as u64
+        }
+        fn refuse_worker(&self) -> u64 {
+            panic!("upgraded Worker must not be refused");
+        }
+        fn start_shared_worker(&self, start: dom_api::SharedWorkerStart) -> Option<u64> {
+            let mut s = self.0.started_shared.borrow_mut();
+            s.push(start.url.to_string());
+            Some(s.len() as u64)
+        }
+        fn refuse_shared_worker(&self, _: dom_api::SharedWorkerStart) -> Option<u64> {
+            panic!("upgraded SharedWorker must not be refused");
+        }
+        fn post_to_worker(&self, _: u64, _: dom::SerializedMessage) {}
+        fn terminate_worker(&self, _: u64) {}
+    }
+
+    let (mut page, _told) = page("https://example.test/dir/page.html");
+    let doc = document(&mut page);
+    let own = SelfSource::new("https", "example.test", Some(443));
+    let policies: Arc<[Policy]> = vec![
+        Policy::parse(
+            "upgrade-insecure-requests; default-src https: wss: http://localhost ws://localhost",
+            Disposition::Enforce,
+            Delivery::Header,
+            &own,
+        ),
+        Policy::parse(
+            "default-src https: wss:",
+            Disposition::Report,
+            Delivery::Header,
+            &own,
+        ),
+    ]
+    .into();
+    page.engine.dom_mut().mutate(|cx| {
+        let d = doc.get(cx.gc);
+        cx.set_document_content_security_policies(d, policies);
+        cx.set_document_prohibits_mixed_security_contexts(d, true);
+        cx.set_document_insecure_requests_policy(
+            d,
+            InsecureRequestPolicy::UPGRADE_INSECURE_REQUESTS,
+        );
+    });
+    let sink = crate::fetch::Sink::on(&mut page);
+    let sources = Rc::new(RefCell::new(Vec::new()));
+    let sockets = Rc::new(RefCell::new(Vec::new()));
+    let workers = Rc::new(RecordingWorkerHost::default());
+    page.engine
+        .set_worker_host(Box::new(RecordingOwner(workers.clone())));
+    {
+        let sources = sources.clone();
+        page.engine
+            .dom_mut()
+            .set_event_source_submitter(Box::new(move |command| {
+                sources.borrow_mut().push(command);
+            }));
+        let sockets = sockets.clone();
+        page.engine
+            .dom_mut()
+            .set_websocket_submitter(Box::new(move |command| {
+                sockets.borrow_mut().push(command);
+            }));
+    }
+
+    page.exec(
+        "fetch('http://remote.test/f').catch(() => {}); \
+         var x = new XMLHttpRequest(); x.open('GET', 'http://remote.test/x'); x.send(); \
+         navigator.sendBeacon('http://remote.test/b', 'data'); \
+         var s = new XMLHttpRequest(); s.open('GET', 'http://remote.test/sync', false); \
+         try { s.send(); } catch (e) {} \
+         new EventSource('http://remote.test/es'); \
+         new WebSocket('ws://remote.test/ws'); \
+         new WebSocket('ws://localhost/local-ws'); \
+         new Worker('http://example.test/w.js'); \
+         new SharedWorker('http://example.test/sw.js'); \
+         var sc = document.createElement('script'); sc.src = 'http://remote.test/s.js'; document.head.appendChild(sc);",
+    );
+    let _ = turn(&mut page);
+
+    let recorded: Vec<String> = sink
+        .take()
+        .into_iter()
+        .map(|sent| match sent {
+            crate::fetch::Sent::Fetch(request, _) => {
+                format!("fetch {} uir={}", request.url, request.upgrade_if_insecure)
+            }
+            crate::fetch::Sent::Sync(url) => format!("sync {url}"),
+            crate::fetch::Sent::Script(request, origin) => {
+                format!("script {} uir={}", request.url, origin.upgrade_if_insecure)
+            }
+            other => format!("other {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        recorded,
+        [
+            "fetch https://remote.test/f uir=true",
+            "fetch https://remote.test/x uir=true",
+            "fetch https://remote.test/b uir=true",
+            "sync https://remote.test/sync",
+            "script https://remote.test/s.js uir=true",
+        ]
+    );
+    let es_cmds: Vec<_> = sources
+        .take()
+        .into_iter()
+        .map(|cmd| match cmd {
+            dom::EventSourceCommand::Connect {
+                url,
+                upgrade_if_insecure,
+                ..
+            } => (url, upgrade_if_insecure),
+            other => panic!("expected EventSource Connect, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(es_cmds, [("https://remote.test/es".to_owned(), true)]);
+    let ws_cmds: Vec<_> = sockets
+        .take()
+        .into_iter()
+        .map(|cmd| match cmd {
+            dom::WebSocketCommand::Open { url, .. } => url,
+            other => panic!("expected WebSocket Open, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        ws_cmds,
+        [
+            "wss://remote.test/ws".to_owned(),
+            "ws://localhost/local-ws".to_owned(),
+        ]
+    );
+    assert_eq!(*workers.started.borrow(), ["https://example.test/w.js"]);
+    assert_eq!(
+        *workers.started_shared.borrow(),
+        ["https://example.test/sw.js"]
+    );
+
+    // Report-Only CSP must fire with pre-upgrade URLs while Enforce blocks nothing.
+    let events = log(&mut page);
+    assert!(
+        !events.contains("enforce"),
+        "Enforce CSP must not block upgraded requests: {events}"
+    );
+    assert!(events.contains("http://remote.test/f"), "{events}");
+    assert!(events.contains("http://remote.test/s.js"), "{events}");
+    assert!(events.contains("ws://remote.test/ws"), "{events}");
+    assert!(events.contains("http://example.test/w.js"), "{events}");
+
+    // Worker global with `upgrade-insecure-requests` upgrades importScripts, fetch, and import(),
+    // while skipping `http://localhost`.
+    #[derive(Default)]
+    struct WorkerUirRec {
+        imported: RefCell<Vec<String>>,
+        fetches: RefCell<Vec<(String, bool)>>,
+        modules: RefCell<Vec<String>>,
+    }
+    struct WorkerUirHost(Rc<WorkerUirRec>);
+    impl WorkerGlobalHost for WorkerUirHost {
+        fn post_to_owner(&self, _: dom::SerializedMessage) {}
+        fn close(&self) {}
+        fn report_error(&self, _: dom_api::WorkerError) {}
+        fn fetch_script(&self, url: &url::Url) -> dom_api::FetchedScript {
+            self.0.imported.borrow_mut().push(url.to_string());
+            dom_api::FetchedScript::default()
+        }
+        fn start_fetch(&self, req: &dom::FetchRequest) {
+            self.0
+                .fetches
+                .borrow_mut()
+                .push((req.url.clone(), req.upgrade_if_insecure));
+        }
+        fn refuse_fetch(&self, req: &dom::FetchRequest, reason: dom::RefusalReason) {
+            panic!("upgraded worker fetch {} refused: {reason:?}", req.url);
+        }
+        fn cancel_fetch(&self, _: u64) {}
+        fn start_module_fetch(
+            &self,
+            url: &url::Url,
+            _: dom::ScriptCors,
+            _: bool,
+            _: Option<&url::Url>,
+            _: dom::ReferrerPolicy,
+        ) -> u64 {
+            let mut m = self.0.modules.borrow_mut();
+            m.push(url.to_string());
+            m.len() as u64
+        }
+        fn refuse_module_fetch(&self, url: &url::Url, reason: dom::RefusalReason) -> u64 {
+            panic!("upgraded worker import {url} refused: {reason:?}");
+        }
+        fn register_blob_url(&self, _: &str, _: &dom::BlobData) {}
+        fn revoke_blob_url(&self, _: &str) {}
+    }
+
+    let mut engine = dom_js::V8WorkerEngine::new(
+        EngineSettings { web_tests: true },
+        dom::WorkerKind::Dedicated,
+    );
+    let rec = Rc::new(WorkerUirRec::default());
+    let url = url::Url::parse("https://example.test/w.js").unwrap();
+    let worker_policies: Arc<[Policy]> = vec![
+        Policy::parse(
+            "upgrade-insecure-requests; default-src https: http://localhost",
+            Disposition::Enforce,
+            Delivery::Header,
+            &own,
+        ),
+        Policy::parse(
+            "default-src https:",
+            Disposition::Report,
+            Delivery::Header,
+            &own,
+        ),
+    ]
+    .into();
+    engine.create_global(
+        WorkerGlobalParams {
+            url: url.clone(),
+            origin: url.origin(),
+            name: String::new(),
+            time_origin: std::time::Instant::now(),
+            user_agent: "Machopo/1".to_owned(),
+            webdriver: false,
+            module: false,
+            cross_origin_isolated: false,
+            is_secure_context: true,
+            prohibits_mixed_security_contexts: true,
+            insecure_requests_policy: InsecureRequestPolicy::UPGRADE_INSECURE_REQUESTS,
+            agent_cluster: dom::AgentCluster::origin_keyed(0, url.origin()),
+            referrer_policy: dom::ReferrerPolicy::Default,
+            content_security_policies: worker_policies,
+        },
+        Box::new(WorkerUirHost(rec.clone())),
+    );
+    engine.run_classic_script(&ClassicScript {
+        source: "try { importScripts('http://remote.test/imp.js'); } catch (e) {} \
+                 fetch('http://remote.test/data').catch(() => {}); \
+                 fetch('http://localhost/local').catch(() => {}); \
+                 import('http://remote.test/mod.js').catch(() => {});",
+        url: url.as_str(),
+        base_url: None,
+        line: 1,
+        muted: false,
+        use_credentials: false,
+        referrer_policy: dom::ReferrerPolicy::Default,
+        nonce: "",
+        parser_inserted: false,
+    });
+    assert_eq!(*rec.imported.borrow(), ["https://remote.test/imp.js"]);
+    assert_eq!(
+        *rec.fetches.borrow(),
+        [
+            ("https://remote.test/data".to_owned(), true),
+            ("http://localhost/local".to_owned(), true),
+        ]
+    );
+    assert_eq!(*rec.modules.borrow(), ["https://remote.test/mod.js"]);
+    let w_notes = engine.take_console_notes();
+    assert!(
+        w_notes
+            .iter()
+            .any(|n| n.text.contains("http://remote.test/imp.js") && n.text.contains("report-only")),
+        "worker importScripts must report pre-upgrade URL: {w_notes:?}"
+    );
+    assert!(
+        w_notes
+            .iter()
+            .any(|n| n.text.contains("http://remote.test/mod.js") && n.text.contains("report-only")),
+        "worker dynamic import() must report pre-upgrade URL: {w_notes:?}"
+    );
+}

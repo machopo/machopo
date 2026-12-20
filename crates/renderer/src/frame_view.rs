@@ -2489,6 +2489,10 @@ impl FrameView {
                 .map(|url| url.to_string())
                 .unwrap_or_default(),
         );
+        web_fonts.set_insecure_requests_policy(
+            self.document_node,
+            cx.document_insecure_requests_policy(doc_ref),
+        );
         drop(web_fonts);
         let font_rules = style.document_font_faces();
         // The images the backgrounds styled since show: those the list of
@@ -5051,6 +5055,10 @@ impl dom_api::FontLoadingHost for Frame {
                     cx.document_url(doc)
                         .map(|url| url.to_string())
                         .unwrap_or_default(),
+                );
+                web_fonts.set_insecure_requests_policy(
+                    document,
+                    cx.document_insecure_requests_policy(doc),
                 );
                 drop(web_fonts);
                 crate::web_fonts::origin_key_for(cx, doc)

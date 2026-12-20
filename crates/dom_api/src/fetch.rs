@@ -281,6 +281,7 @@ fn start<'gc, O: OpFront>(
             is_xhr: false,
             is_beacon: false,
             integrity: data.integrity,
+            upgrade_if_insecure: false,
         },
     );
     Ok(FetchStartOutcome {
@@ -395,6 +396,7 @@ pub(crate) fn send_beacon<'gc, O: OpFront>(
             is_xhr: false,
             is_beacon: true,
             integrity: String::new(),
+            upgrade_if_insecure: false,
         },
     );
     Ok(true)

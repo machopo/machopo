@@ -2008,8 +2008,21 @@ impl FrameTree {
             .chain(added.into_iter().map(Policy::without_errors))
             .collect();
         node.policy_container.content_security_policies = std::sync::Arc::clone(&policies);
-        node.policy_container.insecure_requests_policy |=
-            site::csp::insecure_requests_policy_of(&policies);
+        let added_insecure = site::csp::insecure_requests_policy_of(&policies);
+        node.policy_container.insecure_requests_policy |= added_insecure;
+        if added_insecure.upgrades_insecure_requests()
+            && let Some(host) = node
+                .url
+                .as_deref()
+                .and_then(|raw| url::Url::parse(raw).ok())
+                .and_then(|url| site::mixed_content::UpgradeInsecureNavigationHost::from_url(&url))
+        {
+            node.policy_container.upgrade_insecure_navigations_set =
+                site::mixed_content::merge_upgrade_insecure_navigations(
+                    &node.policy_container.upgrade_insecure_navigations_set,
+                    [host],
+                );
+        }
         Ok(node.current_loader.map(|(renderer, loader)| AddedPolicies {
             renderer,
             loader,

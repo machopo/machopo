@@ -1085,6 +1085,11 @@ pub struct RedirectInfo {
     /// initiator); its body isn't read.
     #[wire_len(legacy_unbounded)]
     pub response: ResponseHead,
+    /// Whether `net::url_loader` upgraded an insecure `http:` redirect target
+    /// to `https:` due to `upgrade-insecure-requests` (Chromium's
+    /// `net::RedirectInfo::insecure_scheme_was_upgraded`), used by
+    /// `Content-Security-Policy-Report-Only` checks per W3C UIR §3.4.
+    pub insecure_scheme_was_upgraded: bool,
 }
 
 /// When the parts of one request happened (`net::LoadTimingInfo`), on the

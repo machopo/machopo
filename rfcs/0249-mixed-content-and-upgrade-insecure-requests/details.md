@@ -144,8 +144,8 @@ Fetch §4.1（main fetch，每次初始請求與每次 HTTP-redirect fetch 皆�
 - **預計納管的新目錄**（檔案數引自 RFC 0237 `details.md` 的盤點）：
   - `mixed-content/`（532 檔，含 support 與產生器測試）：覆蓋 blockable、optionally-blockable／autoupgrade、`block-all-mixed-content`、嵌套 iframe、worker、redirect。預期不支援項目（`<audio>`/`<video>`/`<object>`/Service Worker/Worklet/`prefetch`/`@import`）以最小 `.ini` 紀錄。
   - `upgrade-insecure-requests/`（253 檔）：覆蓋 HTTP header／`<meta>`、子資源、WebSocket、iframe、跨源 iframe 繼承、worker、redirect、`Upgrade-Insecure-Requests: 1` 標頭與導覽集合。
-- **既已納管且受本 RFC 直接改善的 3 份 `.ini`**：
-  - `tests/wpt/metadata/content-security-policy/securitypolicyviolation/upgrade-insecure-requests-reporting.https.html.ini`：目前整檔 `TIMEOUT`／`FAIL`（3 個子測試驗證升級後圖片與 iframe 的 CSP 違規回報），第 2 階段完成後應轉綠刪除。
+- **既已納管且受本 RFC 直接改善的 3 份測試**：
+  - `content-security-policy/securitypolicyviolation/upgrade-insecure-requests-reporting.https.html`：原整檔 `TIMEOUT`／`FAIL`（3 個子測試驗證升級後圖片與 iframe 的 CSP 違規回報），第 2 階段已完成轉綠並移除其 `.ini`。
   - `tests/wpt/metadata/content-security-policy/reporting/report-original-url-on-mixed-content-frame.https.sub.html.ini`：目前標註 mixed-content iframe 尚未接線，第 1 階段後複驗。
   - `tests/wpt/metadata/websockets/mixed-content.https.any.js.ini`：既有僅停用 serviceworker 變體，維持全綠回歸檢查。
 

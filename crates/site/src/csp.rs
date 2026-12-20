@@ -1333,18 +1333,52 @@ pub fn violations_of_request(
     before_redirects: &Url,
     redirected: bool,
 ) -> Vec<Violation> {
+    violations_of_request_with_pre_upgrade(
+        policies,
+        destination,
+        metadata,
+        url,
+        before_redirects,
+        None,
+        redirected,
+    )
+}
+
+/// Like [`violations_of_request`], also supporting W3C Upgrade Insecure
+/// Requests §3.4 ("Reporting Upgrades"): when `pre_upgrade_url` is `Some`,
+/// monitored (`Disposition::Report`) policies evaluate the pre-upgrade URL
+/// while enforced (`Disposition::Enforce`) policies evaluate `url`.
+#[must_use]
+pub fn violations_of_request_with_pre_upgrade(
+    policies: &[Policy],
+    destination: RequestDestination,
+    metadata: &FetchMetadata,
+    url: &Url,
+    before_redirects: &Url,
+    pre_upgrade_url: Option<&Url>,
+    redirected: bool,
+) -> Vec<Violation> {
     let effective = destination.directive();
     policies
         .iter()
         .filter_map(|policy| {
-            let (refusal, note) = refusal_of_request(policy, effective, metadata, url, redirected)?;
+            let checked_url = match (policy.disposition, pre_upgrade_url) {
+                (Disposition::Report, Some(orig)) => orig,
+                _ => url,
+            };
+            let blocked_url = match (policy.disposition, pre_upgrade_url, redirected) {
+                (Disposition::Report, Some(orig), false) => orig,
+                _ => before_redirects,
+            };
+            let (refusal, note) =
+                refusal_of_request(policy, effective, metadata, checked_url, redirected)?;
             Some(Violation {
                 effective_directive: effective,
                 original_policy: policy.text.clone(),
                 disposition: policy.disposition,
-                blocked: Blocked::Url(before_redirects.clone()),
+                blocked: Blocked::Url(blocked_url.clone()),
                 sample: String::new(),
-                message: url_violation_message(policy, effective, &refusal, note, url),
+                message: url_violation_message(policy, effective, &refusal, note, checked_url),
                 report_to: policy.report_to().map(str::to_owned),
                 report_uris: policy.effective_report_uris().to_vec(),
             })
@@ -1393,22 +1427,56 @@ pub fn violations_of_navigation(
     redirected: bool,
     receiver: &url::Origin,
 ) -> Vec<Violation> {
+    violations_of_navigation_with_pre_upgrade(
+        policies,
+        check,
+        url,
+        before_redirects,
+        None,
+        redirected,
+        receiver,
+    )
+}
+
+/// Like [`violations_of_navigation`], supporting W3C Upgrade Insecure Requests
+/// §3.4 ("Reporting Upgrades") by evaluating `Disposition::Report` policies
+/// against `pre_upgrade_url` when present and `Disposition::Enforce` policies
+/// against the upgraded `url`.
+#[must_use]
+pub fn violations_of_navigation_with_pre_upgrade(
+    policies: &[Policy],
+    check: NavigationCheck,
+    url: &Url,
+    before_redirects: &Url,
+    pre_upgrade_url: Option<&Url>,
+    redirected: bool,
+    receiver: &url::Origin,
+) -> Vec<Violation> {
     let effective = check.directive();
-    let blocked_url = match check {
-        NavigationCheck::FormSubmission => before_redirects.clone(),
-        NavigationCheck::Frame if url.origin() == *receiver => url.clone(),
-        NavigationCheck::Frame => origin_as_url(url),
-    };
     policies
         .iter()
         .filter_map(|policy| {
-            let refusal = policy.refuses_url(effective, url, redirected)?;
+            let checked_url = match (policy.disposition, pre_upgrade_url) {
+                (Disposition::Report, Some(orig)) => orig,
+                _ => url,
+            };
+            let refusal = policy.refuses_url(effective, checked_url, redirected)?;
+            let blocked_url = match check {
+                NavigationCheck::FormSubmission => {
+                    match (policy.disposition, pre_upgrade_url, redirected) {
+                        (Disposition::Report, Some(orig), false) => orig.clone(),
+                        _ => before_redirects.clone(),
+                    }
+                }
+                NavigationCheck::Frame if checked_url.origin() == *receiver => checked_url.clone(),
+                NavigationCheck::Frame => origin_as_url(checked_url),
+            };
             Some(Violation {
                 effective_directive: effective,
                 original_policy: policy.text.clone(),
                 disposition: policy.disposition,
                 message: navigation_violation_message(policy, effective, &refusal, &blocked_url),
-                blocked: Blocked::Url(blocked_url.clone()),
+                blocked: Blocked::Url(blocked_url),
                 sample: String::new(),
                 report_to: policy.report_to().map(str::to_owned),
                 report_uris: policy.effective_report_uris().to_vec(),

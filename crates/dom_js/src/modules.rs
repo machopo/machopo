@@ -106,6 +106,7 @@ impl ModuleHost for Host<'_, '_, '_, '_> {
                 // queued: one refused fails as one that couldn't be had. Its
                 // module worker's graph's static imports its host asks of its
                 // creator's (`worker-src`; HTML's outside settings).
+                let mut effective_url = url.clone();
                 let refusal = if delays_load {
                     None
                 } else {
@@ -113,17 +114,27 @@ impl ModuleHost for Host<'_, '_, '_, '_> {
                         let global = realm.global.clone();
                         state.dom.mutate(|cx| {
                             let at = dom::CspContext::worker(global.get(cx.gc));
-                            if !cx.csp_allows_request(
+                            let prepared = cx.prepare_request_url(
+                                at,
+                                site::mixed_content::ResourceKind::Script,
+                                false,
+                                url.as_str(),
+                            );
+                            if let Ok(parsed) = Url::parse(&prepared.url) {
+                                effective_url = parsed;
+                            }
+                            if !cx.csp_allows_request_with_pre_upgrade(
                                 at,
                                 site::csp::RequestDestination::Script,
                                 metadata,
-                                url.as_str(),
+                                effective_url.as_str(),
+                                prepared.pre_upgrade_url.as_deref(),
                             ) {
                                 Some(dom::RefusalReason::Csp)
                             } else if !cx.mixed_content_allows_request(
                                 at,
                                 site::mixed_content::ResourceKind::Script,
-                                url.as_str(),
+                                effective_url.as_str(),
                             ) {
                                 Some(dom::RefusalReason::MixedContent)
                             } else {
@@ -136,13 +147,13 @@ impl ModuleHost for Host<'_, '_, '_, '_> {
                     0,
                     |host| match refusal {
                         None => host.start_module_fetch(
-                            url,
+                            &effective_url,
                             credentials,
                             delays_load,
                             importer,
                             referrer_policy,
                         ),
-                        Some(reason) => host.refuse_module_fetch(url, reason),
+                        Some(reason) => host.refuse_module_fetch(&effective_url, reason),
                     },
                 );
             }

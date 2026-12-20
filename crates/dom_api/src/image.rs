@@ -98,6 +98,7 @@ pub fn send_image_fetches_for(
             }
             _ => {}
         }
+        origin.upgrade_if_insecure = fetch.upgrade_if_insecure;
         match sink.start_image_fetch(
             frame,
             fetch.document,

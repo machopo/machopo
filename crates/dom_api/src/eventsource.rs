@@ -88,15 +88,26 @@ fn build_connect_command<'gc>(
     } else {
         dom::ReferrerPolicy::Default
     };
-    // Its document's or its worker's Content Security Policy (`connect-src`)
-    // and Mixed Content Level 2, as it is made and as it reconnects (Blink's
-    // `EventSource::Connect`).
+    // Fetch §4.1: `upgrade-insecure-requests`, then `connect-src` CSP
+    // (`Report-Only` on pre-upgrade URL), then Mixed Content Level 2, as it
+    // is made and as it reconnects (Blink's `EventSource::Connect`).
+    let mut url = url;
+    let mut upgrade_if_insecure = false;
     if let Some(at) = cx.csp_context(context) {
-        if !cx.csp_allows_request(
+        let prepared = cx.prepare_request_url(
+            at,
+            site::mixed_content::ResourceKind::EventSource,
+            false,
+            &url,
+        );
+        url = prepared.url;
+        upgrade_if_insecure = prepared.upgrade_if_insecure;
+        if !cx.csp_allows_request_with_pre_upgrade(
             at,
             site::csp::RequestDestination::Empty,
             &site::csp::FetchMetadata::default(),
             &url,
+            prepared.pre_upgrade_url.as_deref(),
         ) {
             return EventSourceCommand::Refused {
                 connection_id,
@@ -124,6 +135,7 @@ fn build_connect_command<'gc>(
         initiator,
         referrer,
         referrer_policy,
+        upgrade_if_insecure,
     }
 }
 

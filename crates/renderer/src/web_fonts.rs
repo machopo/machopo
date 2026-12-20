@@ -126,6 +126,7 @@ pub(crate) struct QueuedFontFetch {
     pub(crate) key: FontCacheKey,
     pub(crate) referrer: Option<String>,
     pub(crate) referrer_policy: ReferrerPolicy,
+    pub(crate) upgrade_if_insecure: bool,
 }
 
 /// A delayed `font-display` transition waiting to be posted to the scheduler.
@@ -553,6 +554,10 @@ pub(crate) struct WebFontStore {
     /// for Mixed Content console errors when `@font-face` / `FontFace` tries
     /// an insecure remote source.
     prohibits_mixed: NodeIdHashMap<String>,
+    /// Each document's effective `InsecureRequestPolicy` (`upgrade-insecure-requests`
+    /// / `block-all-mixed-content`), applied to remote font sources before CSP
+    /// and Mixed Content checks.
+    insecure_requests_policy: NodeIdHashMap<site::mixed_content::InsecureRequestPolicy>,
     /// Mixed Content security console notes queued during font candidate
     /// selection, drained by `start_font_fetches`.
     mixed_content_notes: Vec<dom::ConsoleNote>,
@@ -582,6 +587,7 @@ impl Default for WebFontStore {
             policies: NodeIdHashMap::default(),
             csp_violations: Vec::new(),
             prohibits_mixed: NodeIdHashMap::default(),
+            insecure_requests_policy: NodeIdHashMap::default(),
             mixed_content_notes: Vec::new(),
             next_face_id: SequenceNumber::starting_at(1),
             next_decode_id: SequenceNumber::starting_at(1),
@@ -690,6 +696,20 @@ impl WebFontStore {
             self.prohibits_mixed.insert(document, document_url);
         } else {
             self.prohibits_mixed.remove(&document);
+        }
+    }
+
+    /// Updates `document`'s effective `InsecureRequestPolicy` before evaluating
+    /// font sources.
+    pub(crate) fn set_insecure_requests_policy(
+        &mut self,
+        document: NodeId,
+        policy: site::mixed_content::InsecureRequestPolicy,
+    ) {
+        if policy == site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE {
+            self.insecure_requests_policy.remove(&document);
+        } else {
+            self.insecure_requests_policy.insert(document, policy);
         }
     }
 
@@ -1421,6 +1441,7 @@ impl WebFontStore {
         self.policies.remove(&document);
         self.csp_violations.retain(|(owner, _)| *owner != document);
         self.prohibits_mixed.remove(&document);
+        self.insecure_requests_policy.remove(&document);
         self.mixed_content_notes
             .retain(|note| note.document != Some(document));
         self.font_api_active.remove(&document);
@@ -1591,6 +1612,30 @@ impl WebFontStore {
                     referrer,
                     referrer_policy,
                 } => {
+                    // W3C Upgrade Insecure Requests §4.1 before CSP (`font-src`)
+                    // and Mixed Content Level 2 §4.3. Keep the pre-upgrade URL
+                    // so `Content-Security-Policy-Report-Only` checks it (UIR §3.4).
+                    let insecure_policy = self
+                        .insecure_requests_policy
+                        .get(&document)
+                        .copied()
+                        .unwrap_or(
+                        site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
+                    );
+                    let upgrade_if_insecure = insecure_policy.upgrades_insecure_requests();
+                    let mut pre_upgrade_url: Option<url::Url> = None;
+                    let url = if let Ok(parsed) = url::Url::parse(&url)
+                        && site::mixed_content::should_upgrade_insecure_request(
+                            insecure_policy,
+                            &parsed,
+                        )
+                        && let Some(upgraded) = site::mixed_content::upgrade_insecure_url(&parsed)
+                    {
+                        pre_upgrade_url = Some(parsed);
+                        upgraded.to_string()
+                    } else {
+                        url
+                    };
                     // Its document's Content Security Policy (`font-src`),
                     // before the cache an origin's documents share is
                     // looked at: a font another document was allowed isn't
@@ -1600,12 +1645,13 @@ impl WebFontStore {
                     if let Some(policies) = self.policies.get(&document)
                         && let Ok(parsed) = url::Url::parse(&url)
                     {
-                        let violations = site::csp::violations_of_request(
+                        let violations = site::csp::violations_of_request_with_pre_upgrade(
                             policies,
                             site::csp::RequestDestination::Font,
                             &site::csp::FetchMetadata::default(),
                             &parsed,
                             &parsed,
+                            pre_upgrade_url.as_ref(),
                             false,
                         );
                         if !violations.is_empty() {
@@ -1689,6 +1735,7 @@ impl WebFontStore {
                             key: key.clone(),
                             referrer,
                             referrer_policy,
+                            upgrade_if_insecure,
                         });
                     }
                     let (started_at, limit) = match prev_started {
@@ -2880,5 +2927,73 @@ mod tests {
         assert_eq!(notes[0].level, dom::ConsoleLevel::Error);
         assert!(notes[0].text.contains("http://insecure.example/a.ttf"));
         assert!(notes[0].text.contains("font"));
+    }
+
+    #[test]
+    fn upgrade_insecure_requests_upgrades_font_before_csp_and_reports_pre_upgrade() {
+        let mut store = WebFontStore::default();
+        let now = Instant::now();
+        let origin = FontOriginKey::Tuple("https://a.example".to_owned());
+        let own = site::csp::SelfSource::new("https", "a.example", Some(443));
+        let policies: Arc<[site::csp::Policy]> = vec![
+            site::csp::Policy::parse(
+                "upgrade-insecure-requests; font-src https: http://localhost",
+                site::csp::Disposition::Enforce,
+                site::csp::Delivery::Header,
+                &own,
+            ),
+            site::csp::Policy::parse(
+                "font-src https:",
+                site::csp::Disposition::Report,
+                site::csp::Delivery::Header,
+                &own,
+            ),
+        ]
+        .into();
+        let document = doc(31);
+        store.set_content_security_policies(document, policies);
+        store.set_mixed_content_context(document, true, "https://a.example/index.html".to_owned());
+        store.set_insecure_requests_policy(
+            document,
+            site::mixed_content::InsecureRequestPolicy::UPGRADE_INSECURE_REQUESTS,
+        );
+        let rules = parse_rules(
+            r#"@font-face { font-family: Upgraded; src: url("http://cdn.example/a.ttf"); }
+               @font-face { font-family: Local; src: url("http://localhost/local.ttf"); }"#,
+        );
+        store.sync_rules(document, rules);
+        let ids = face_ids(&store, document);
+        store.activate_faces(document, &ids, &origin, now, |_| None);
+
+        let queued = store.take_queued_fetches_matching(|_| true);
+        assert_eq!(queued.len(), 2);
+        assert_eq!(queued[0].key.url, "https://cdn.example/a.ttf");
+        assert!(queued[0].upgrade_if_insecure);
+        assert_eq!(queued[1].key.url, "http://localhost/local.ttf");
+        assert!(queued[1].upgrade_if_insecure);
+        assert!(
+            store.take_mixed_content_notes().is_empty(),
+            "upgraded font and localhost font must not emit Mixed Content errors"
+        );
+        let violations = store.take_csp_violations();
+        assert_eq!(violations.len(), 2);
+        let blocked_urls: Vec<String> = violations
+            .into_iter()
+            .flat_map(|(_, vs)| vs)
+            .map(|v| {
+                assert_eq!(v.disposition, site::csp::Disposition::Report);
+                match v.blocked {
+                    site::csp::Blocked::Url(u) => u.to_string(),
+                    other => panic!("expected URL blocked, got {other:?}"),
+                }
+            })
+            .collect();
+        assert_eq!(
+            blocked_urls,
+            [
+                "http://cdn.example/a.ttf".to_owned(),
+                "http://localhost/local.ttf".to_owned(),
+            ]
+        );
     }
 }

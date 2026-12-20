@@ -148,20 +148,43 @@ impl ThenScript for SendScriptRoot {
         if self.synchronous {
             let timeout = (self.timeout_ms > 0)
                 .then(|| std::time::Duration::from_millis(u64::from(self.timeout_ms)));
-            // Its document's or its worker's Content Security Policy
-            // refuses it before it blocks: a network error, never sent.
+            // Fetch §4.1: apply `upgrade-insecure-requests`, then `connect-src`
+            // CSP (`Report-Only` on pre-upgrade URL), then Mixed Content before
+            // blocking.
+            let mut request = self.request;
             let allowed = host.mutate(|cx| {
                 cx.xhr_context(self.xhr.get(cx.gc)).is_none_or(|context| {
-                    cx.csp_allows_fetch(context, &self.request)
+                    let mut pre_upgrade_url = None;
+                    if let Some(at) = cx.csp_context(context) {
+                        let prepared = cx.prepare_request_url(
+                            at,
+                            site::mixed_content::ResourceKind::Xhr,
+                            false,
+                            &request.url,
+                        );
+                        request.url = prepared.url;
+                        request.upgrade_if_insecure = prepared.upgrade_if_insecure;
+                        pre_upgrade_url = prepared.pre_upgrade_url;
+                    }
+                    let csp_ok = cx.csp_context(context).is_none_or(|at| {
+                        cx.csp_allows_request_with_pre_upgrade(
+                            at,
+                            site::csp::RequestDestination::Empty,
+                            &site::csp::FetchMetadata::default(),
+                            &request.url,
+                            pre_upgrade_url.as_deref(),
+                        )
+                    });
+                    csp_ok
                         && cx.mixed_content_allows_fetch(
                             context,
                             site::mixed_content::ResourceKind::Xhr,
-                            &self.request,
+                            &request,
                         )
                 })
             });
             let answer = if allowed {
-                host.fetch_xhr_sync(&self.request, timeout)
+                host.fetch_xhr_sync(&request, timeout)
             } else {
                 SyncXhrOutcome::NetworkError.into()
             };
@@ -183,7 +206,7 @@ impl ThenScript for SendScriptRoot {
                 host,
                 &self.xhr,
                 self.generation,
-                &self.request.url,
+                &request.url,
                 answer.outcome,
             );
             return;
@@ -948,6 +971,7 @@ pub(crate) fn send<'gc, O: OpFront>(
         is_xhr: true,
         is_beacon: false,
         integrity: String::new(),
+        upgrade_if_insecure: false,
     };
 
     Ok(Some(SendScript {
