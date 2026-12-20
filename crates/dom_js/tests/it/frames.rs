@@ -357,6 +357,38 @@ fn a_document_navigated_from_is_no_longer_fully_active() {
     assert_eq!(log(&mut engine), "null / NotAllowedError");
 }
 
+/// What was sent of an iframe's policy is kept while it has a frame: it
+/// goes with the iframe, with the document it is in as that one's frame
+/// navigates, and with its local root.
+#[test]
+fn an_iframes_policy_sent_goes_with_its_frame() {
+    let mut engine = engine();
+    run(
+        &mut engine,
+        "var f = document.body.appendChild(document.createElement('iframe'));
+         var d = f.contentDocument;
+         d.body.appendChild(d.createElement('iframe'));
+         d.body.appendChild(d.createElement('iframe')).allow = 'geolocation';
+         var g = document.body.appendChild(document.createElement('iframe'));
+         var h = document.body.appendChild(document.createElement('iframe'));
+         f.src = 'https://other.test/';",
+    );
+    assert_eq!(engine.sent_frame_policies(), 5);
+    engine.take_frame_requests();
+    let frame = crate::child_frames(&mut engine)[0];
+    drop(
+        engine
+            .create_window(frame, "https://other.test/", Instant::now())
+            .expect("its frame"),
+    );
+    assert_eq!(engine.sent_frame_policies(), 3);
+    run(&mut engine, "g.remove();");
+    assert_eq!(engine.sent_frame_policies(), 2);
+    let top = engine.top_frame();
+    drop(engine.destroy_local_root(top));
+    assert_eq!(engine.sent_frame_policies(), 0);
+}
+
 /// A document may have its origin from another (an `about:blank` from
 /// its initiator, as its host commits it), as that one has it:
 /// from another origin's, it is of that origin, in the DOM and in V8; from

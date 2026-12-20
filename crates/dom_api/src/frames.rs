@@ -235,6 +235,29 @@ impl<E: FrameEngine> Frames<E> {
         self.sent_frame_policies.remove(&owner);
     }
 
+    /// The policies sent for `<iframe>`s whose frame went, forgotten: an
+    /// iframe removed forgets its own, but those in a document that goes
+    /// (its frame navigated, or its local root destroyed) hear nothing,
+    /// and their numbers are never used again. One with no frame is not
+    /// told its policy (`sync_iframe_frame_policy`), and a frame made for
+    /// it is told as it is made: nothing is sent again for this, but for
+    /// a remote frame taking a local one's place, whose policy the browser
+    /// keeps (`swap_local_to_remote` keeps what was sent).
+    pub(crate) fn forget_policies_of_frameless_owners(&mut self, dom: &Dom) {
+        dom.read(|cx| {
+            self.sent_frame_policies.retain(|&owner, _| {
+                cx.node_by_id(owner)
+                    .is_some_and(|owner| cx.content_frame(owner).is_some())
+            });
+        });
+    }
+
+    /// How many `<iframe>`s' sent policies it keeps (tests).
+    #[doc(hidden)]
+    pub fn sent_frame_policies_len(&self) -> usize {
+        self.sent_frame_policies.len()
+    }
+
     /// The documents of the main frames here of `pages`, in that order.
     pub fn main_documents_of(&self, dom: &Dom, pages: &[PageId]) -> Vec<NodeRoot> {
         let mains: Vec<FrameId> = dom.read(|cx| {

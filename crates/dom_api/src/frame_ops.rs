@@ -302,7 +302,11 @@ pub fn frames_gone<H: FrameHost>(
         host.with_frames(|frames, _| frames.take_pending_fullscreen_promises_for_frames(gone));
     let (sa_has, sa_req) =
         host.with_frames(|frames, _| frames.take_pending_storage_access_promises_for_frames(gone));
-    let removed = host.with_frames(|frames, _| frames.take_gone(local_root, direct, gone));
+    let removed = host.with_frames(|frames, dom| {
+        let removed = frames.take_gone(local_root, direct, gone);
+        frames.forget_policies_of_frameless_owners(dom);
+        removed
+    });
     let documents: Vec<NodeRoot> = removed.iter().map(|frame| frame.document.clone()).collect();
     host.mutate(|cx| {
         for document in &documents {
@@ -360,7 +364,7 @@ pub fn destroy_local_root<H: FrameHost>(
     let (data, removed) = host.with_frames(|frames, dom| frames.remove_local_root(dom, root))?;
     let documents: Vec<NodeRoot> = removed.iter().map(|frame| frame.document.clone()).collect();
     host.terminate_workers(&documents);
-    host.with_frames(|_, dom| {
+    host.with_frames(|frames, dom| {
         dom.mutate(|cx| {
             // Every frame below goes with it, its document discarded;
             // the root's leaves its remote parent's children.
@@ -368,6 +372,7 @@ pub fn destroy_local_root<H: FrameHost>(
                 cx.detach_frame(frame);
             }
         });
+        frames.forget_policies_of_frameless_owners(dom);
     });
     if let Some(sink) = &data.load_sink {
         for frame in &removed {
@@ -639,6 +644,13 @@ pub fn swap_local_to_remote<H: FrameHost>(
                 .collect()
         })
     });
+    // The browser keeps the frame's policy as the remote frame takes its
+    // place: what was sent for its iframe stays sent, though the iframe
+    // has no frame meanwhile (`frames_gone` forgets those of such).
+    let sent_policy = host.with_frames(|frames, dom| {
+        let owner = dom.read(|cx| cx.node_id(owner.get(cx.gc)));
+        Some((owner, frames.sent_frame_policy(owner)?.clone()))
+    });
     // The browser swapped it: nothing of it is told back. Its record is
     // kept for its realm, whose global proxy the remote window takes.
     let removed = frames_gone(host, local_root, &[], &gone);
@@ -664,6 +676,9 @@ pub fn swap_local_to_remote<H: FrameHost>(
             surface_id: None,
             crashed: false,
         });
+        if let Some((owner, (sandbox, container_policy))) = sent_policy {
+            frames.record_sent_frame_policy(owner, sandbox, container_policy);
+        }
         if let Some(client) = frames
             .local_root_data_mut(local_root)
             .and_then(|data| data.client.as_mut())

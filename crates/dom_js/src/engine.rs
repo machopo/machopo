@@ -82,6 +82,11 @@ impl V8Engine {
         self.state().caches.streams.active_stream_ports()
     }
 
+    #[doc(hidden)]
+    pub fn sent_frame_policies(&mut self) -> usize {
+        self.state().frames.sent_frame_policies_len()
+    }
+
     fn state(&mut self) -> &mut State {
         bindings::isolate_state_mut::<State>(self.data.isolate()).expect("the engine's DOM")
     }
