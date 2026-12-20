@@ -11,7 +11,7 @@
 | 1 GPU process 起得來（沒有平台視窗；renderer 的 frame 經過 Browser） | ✅ | 2026-12-20 |
 | 2a 授權變成訊息，檢查搬到 Viz（frame 照舊經過 Browser） | ✅ | 2026-12-20 |
 | 2b renderer 直連 | ✅ | 2026-12-20 |
-| 2c 收尾：拿掉第 1 階段的複製、fuzzer、量測 | | |
+| 2c 收尾：拿掉第 1 階段的複製、fuzzer、量測 | ✅ | 2026-12-20 |
 | 3 macOS 的視窗：交畫面和 VSync | | |
 | 4 macOS 的 sandbox | | |
 | 5 當掉、卡住、重開；macOS 的預設換過來 | | |
@@ -31,7 +31,8 @@
 | 情境、reftest、WPT 用 `--gpu-process` 跑，結果和 thread 一樣 | `python3 scripts/test.py scenarios --gpu-process`、`python3 scripts/test.py reftest --gpu-process`、`python3 scripts/test.py wpt --gpu-process <目錄>` |
 | renderer process 送給 Viz 的照 Browser 告訴 Viz 的授權查（兩種模式都是）：sink 是那個 process 的才收；嵌的 surface（quad、hit test、等著的）要是給過的 token，撤銷之後還在路上的照收、frame 說聽到了才放掉；退休的 sink 的訊息丟掉，process 回 ack 之後再送的是壞訊息；Viz 查到的告訴 Browser、Browser 結束那個 renderer、Viz 之後丟掉它送的；process 的兩端都結束了 Viz 才忘掉它的授權 | `cargo test -p viz --lib -- sink_auth:: thread::`、`cargo test -p browser --test it renderer_process::`、`cargo test -p browser --lib -- render_process_host:: web_contents::` |
 | GPU 是 process 時 renderer process 和它之間有自己的通道（Browser 啟動 renderer 時建、兩端分別交出去）：frame、tile 的像素（region 由 GPU process 給）和收回退休 sink 的 ack 直接到 GPU process，Viz 對它的 sink 說的從同一條通道回到 compositor thread、交給畫進那個 sink 的 local root；renderer 等 GPU process 有了它知道的授權才送，通道來之前、號碼對不上時留在自己這邊；通道上的壞訊息、不讀的 renderer 由 GPU process 告訴 Browser，Browser 結束它 | `cargo test -p protocol --lib frame_sink_channel::`、`cargo test -p viz --lib viz_main::`、`cargo test -p compositor --lib proxy_main::`、`cargo test -p browser --lib render_process_host::`、`cargo test -p browser --test it renderer_process::`、`cargo test -p browser --test it site_per_process::a_renderer_process_tells_viz_the_epoch_it_acknowledged`、`cargo test -p shell --test it automation_pipe::renderers_draw_by_their_own_channels_to_a_gpu_process` |
-| GPU 是 process 時 renderer 的 frame 不經過 Browser 的 IO thread：第 1 階段的複製拿掉了，renderer 從控制通道送 frame 給 Browser 是壞訊息（已決定的事項第 8 條） | 第 2 階段 |
+| GPU 是 process 時 renderer 的 frame 不經過 Browser 的 IO thread：第 1 階段的複製拿掉了，renderer 從控制通道送 frame 或 ack 給 Browser 是壞訊息（`Channel`）；`ToGpu` 沒有 renderer 的訊息，`VizSender` 拒絕；建不出或交不出直連通道的 renderer 不啟動、已經起來的 process 被結束（已決定的事項第 8、18 到 20 條） | `cargo test -p browser --test it renderer_process::`、`cargo test -p protocol --test it boundary::what_the_browser_tells_a_gpu_process_is_its_message` |
+| renderer 從直連通道送的任何訊息（照型別產生、sink 大多是給過的，或原樣的位元組），和 Browser 的授權交錯，都不讓 GPU process 的 IO thread panic；Viz 收下的只有給過它的 sink 的，回報的只有送的那個 process，Viz 還沒拿到授權就送來的被回報，renderer 聽到的授權號碼照順序 | `cargo test -p browser --test it renderer_to_gpu_fuzz::`；`python3 scripts/test.py browser fuzz` |
 
 ## 做過的檢查
 
@@ -141,3 +142,35 @@
 **不穩定的測試**：2a 記的 `shell` 的 `webdriver::frames_of_another_site_are_worked_in` 在整個 `cargo test -p shell` 裡又失敗一次（同樣的 `element not interactable`），單獨跑通過。
 
 **檢查**：`cargo test -p protocol -p viz -p compositor -p renderer -p browser -p shell`：`protocol` 119 + 25 + 8 個（doctest）、`viz` 196 個、`compositor` 244 個、`renderer` 357 個、`browser` 348 + 457 個、`shell` 128 + 17 + 1,123 個，都通過，除了上面那個不穩的 `webdriver::`（1,122 個通過；cargo 在那裡停下，`viz` 和 doctest 另外跑）；`cargo fmt --check`；`cargo clippy -p protocol -p viz -p browser -p renderer -p compositor -p shell --all-targets -- -D warnings`；`sanity.py` 的 deps、spans、boundary、unsafe、tests、numerics、tla、docs；`protocol_overview.py --check`。Browser 收 renderer 訊息的 fuzzer、process 邊界的壓力測試和整個 workspace 的檢查在 2c 做完時跑。
+
+### 第 2c 段（2026-12-20，macOS 26、Apple M4）
+
+**新的測試**：`browser` 的 `renderer_process::with_a_gpu_process_a_renderers_frames_to_the_browser_are_bad_messages`（真的 GPU process；renderer 從控制通道送 frame、送 ack 都是 `Channel`）、`renderer_process::a_renderer_with_no_channel_to_the_gpu_process_doesnt_start`（GPU process 已經結束時 renderer 不啟動，已經起來的 process 被結束）；第四個 fuzzer 的 harness `renderer_to_gpu_fuzz::`（3 個：一步一步的結果、照型別產生的訊息大多名字是給過的 sink、重放找到過的輸入）。改的：`protocol` 的 `boundary::what_the_browser_tells_a_gpu_process_is_its_message`，renderer 的訊息（`FrameSinkFrom`、`RetiredAckFrom`）不再過 Browser 和 GPU process 之間的通道。`viz` 多一個 `serve_gpu_channel`（GPU process 的 IO thread 那一側，任何平台）：`run_gpu_process` 和 `viz_main::` 的測試也用它，harness 在 `ipc::local` 上用。
+
+**mutation test**：10 條，都抓到（spec 在 `mutants-stage2c.toml`）。
+
+| 弄壞的 | 抓到的測試 |
+| --- | --- |
+| Browser：GPU 是 process 時照轉控制通道上的 frame；建不出直連通道也啟動 renderer；不啟動時不結束已經起來的 process | `browser` 的 `renderer_process::`（第一條要等測試的 30 秒，102 秒抓到） |
+| Browser 告訴 renderer 它的 frame 走 Browser（`ChildInit::gpu_process` 一律是 false；2b 沒抓到的那條） | `shell` 的 `automation_pipe::renderers_draw_by_their_own_channels_to_a_gpu_process` |
+| renderer 的訊息拿掉 process、當成 Browser 自己的過通道 | `protocol` 的 `boundary::` |
+| fuzzer 的檢查：GPU process 的 IO thread 回報別的 process、renderer 的訊息當成 Browser 的或別的 process 的給 Viz、數給 renderer 的號碼多數；Viz 收下沒給過的 sink 的訊息 | `browser` 的 `renderer_to_gpu_fuzz::` |
+
+- 沒測的：Browser 建出通道、但從控制通道交給 renderer 時送不出去（renderer 剛啟動就不在了）時不啟動。和建不出通道走同一條路，做不出那個時間點。
+
+**fuzzer**：`python3 scripts/test.py browser fuzz --side-by-side`（四個同時、各一個 process、各 5 分鐘）：`renderer_message` 161,353 次、`compromised_renderer` 113,944 次、`gpu_message` 347,275 次、`renderer_to_gpu` 446,839 次（每秒約 1,500 次，走到 6,710 條邊），沒有找到東西。之前一輪 3 分鐘的也沒有。
+
+**量測**（已決定的事項第 17 條）：情境、reftest、相關的 WPT 目錄（`css/css-transforms uievents pointerevents html/semantics/embedded-content/the-iframe-element`）和 process 邊界的壓力測試（`ci`，`test.py boundary` 加了 `--gpu-process`、`--in-process-gpu`），每輪 thread 模式（`--in-process-gpu`）和 process 模式（`--gpu-process`）接著跑，跑三輪；先編好，計時的不編（`--no-build`）。秒數是三輪的：
+
+| 跑什麼 | thread 模式 | process 模式 | 結果 |
+| --- | --- | --- | --- |
+| `scenarios` | 27、26、26 | 24、24、24 | 兩種都是 153 次、0 失敗 |
+| `reftest` | 10、9、9 | 8、8、7 | 兩種都是 168 個、都和預期一樣 |
+| `wpt`（四個目錄） | 69、69、69 | 69、69、68 | 1,047 個測試、7,389 項；非預期 thread 19、17、17 項，process 17、17、17 項，都在 `the-iframe-element` 的 sandbox 的彈出視窗和下載（2b 記的那些；多的 2 項是那個時有時無的逾時） |
+| `boundary`（84 個） | 494、492、494 | 492、495、492 | 各 1 個非預期，三輪一樣：thread 是 `canvases-past-the-regions-every-frame` 的 Browser 長了 139、141、157 MiB（第 1 階段查過，這個 RFC 之前就有）；process 是 `render-passes` 非預期的通過（預期 Browser 的記憶體超過，thread 模式長 1,383 MiB）。process 模式下兩個都是 Browser 長 0 MiB：Viz 的記憶體在 GPU process 裡，這個測試只算 Browser 的 process |
+
+process 模式沒有比較慢（情境和 reftest 少一到三秒），沒有只在 process 模式出現的失敗。
+
+**不穩定的測試**：`shell` 的 `webdriver::frames_of_another_site_are_worked_in` 在 `cargo test --workspace` 裡又失敗一次（同樣的 `element not interactable`），單獨跑通過。
+
+**檢查**：`cargo test --workspace --no-fail-fast`：71 組、8,688 個通過，只有上面那個不穩的失敗（改到的 crate：`protocol` 119 + 25 + 8 個（doctest）、`viz` 196 個、`compositor` 244 個、`renderer` 357 個、`browser` 348 + 462 個、`shell` 128 + 17 + 1,123 個）；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 的 deps、spans、boundary、unsafe、tests、numerics、tla、docs；`protocol_overview.py --check`；`scripts/fuzz_runner_test.py`、`scripts/boundary/boundary_test.py`；`python3 scripts/test.py boundary --explore 20`：20 個新的 seed，0 非預期；`--gpu-process` 的情境、reftest、WPT 和整套 `boundary` 是上面量測的那幾輪。

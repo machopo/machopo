@@ -16,15 +16,18 @@ against its budgets, and, its tabs closed but a blank one, whether the
 renderers that ended gave it all back. Then the browser is closed.
 
 "The browser" is the process that isn't a renderer's: machopo's one
-process (its network and Viz are threads of it), and all of Chrome's
-processes but its renderers (its network service and GPU process are
-processes of their own), summed. Which processes are renderers the
+process (its network and Viz are threads of it; with `MACHOPO_GPU_PROCESS`
+set, `test.py`'s `--gpu-process` or `--in-process-gpu`, machopo is started
+with that switch, and a GPU process of its own isn't counted), and all of
+Chrome's processes but its renderers (its network service and GPU process
+are processes of their own), summed. Which processes are renderers the
 browser says (`SystemInfo.getProcessInfo`), asked again at each sample
 but waited for only briefly: a browser too busy to answer keeps the list
 it last gave, and its memory is still read.
 """
 
 import collections
+import os
 import shutil
 import subprocess
 import sys
@@ -61,6 +64,10 @@ GIVEN_BACK_SECONDS = 5.0
 # names them.
 HOST_RESOLVER_RULES = "MAP *.test 127.0.0.1"
 
+# Where machopo's Viz runs, as `test.py` says (`MACHOPO_GPU_PROCESS`): a
+# process of its own, threads of the browser's, or, unset, the default.
+GPU_PROCESS_SWITCHES = {"1": ["--gpu-process"], "0": ["--in-process-gpu"]}
+
 
 class Browser:
     """A browser started for one scenario: `kind` is `machopo` or `chrome`."""
@@ -71,7 +78,8 @@ class Browser:
         if kind == "machopo":
             command = [*processes.limit_wrapper(HARD_LIMIT_MIB), str(binary), "--remote-debugging-pipe",
                        "--headless", "--user-data-dir", str(profile), "--use-mock-keychain",
-                       "--host-resolver-rules", HOST_RESOLVER_RULES]
+                       "--host-resolver-rules", HOST_RESOLVER_RULES,
+                       *GPU_PROCESS_SWITCHES.get(os.environ.get("MACHOPO_GPU_PROCESS", ""), [])]
         else:
             command = [*processes.limit_wrapper(HARD_LIMIT_MIB), str(common.chrome_binary()),
                        "--remote-debugging-pipe", "--headless=new", "--no-first-run", "--no-default-browser-check",

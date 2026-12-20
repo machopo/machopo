@@ -245,7 +245,14 @@ RFC 0245 的 `../0245-gpu-process-roadmap/details.md` 讀了三家的原始碼�
 
 15. **Browser 不看 renderer 直接給 GPU process 的東西**（2026-12-20，第 2 階段）。要看就得另外送一份，等於不直連（RFC 0245 第 3 條已經不選）。Browser 現在轉送 frame 的那一段除了檢查和轉送沒有別的作用，它沒有從 frame 取出自己要用的東西；少掉的只有 Browser 的 IO thread 上那幾個 trace 的 span，process 模式下改在 GPU process 收訊息的地方記（2b）。
 16. **GPU process 收 renderer 訊息的那一層的 fuzzer 是 `crates/browser/fuzz` 的第四個 target**（2026-12-20，第 2 階段的 2c），harness 放在 `browser` 的測試裡（它已經依賴 `viz`）：renderer 從直連的通道送任意的位元組、和 Browser 的授權訊息交錯，GPU process 不 panic、只回報送的那個 process；不等「套用了」就送的被回報。不選 `viz` 自己的 fuzz（新的目錄、lockfile、toolchain 的釘選、`test.py` 的指令、CI 的 job）：多一套設定要維護。代價：測 `viz` 的測試放在 `browser` 裡；每天的 CI 上四個 target 分同一台機器的時間，每個跑到的次數變少。
-17. **同時啟動幾個 GPU process 的上限現在不定，2c 做完時量了再定**（2026-12-20）。量法：情境、reftest、相關的 WPT 目錄、process 邊界的壓力測試，thread 模式和 process 模式各跑三次，記總時間和只在 process 模式出現的失敗，數字寫進 `progress.md`。不先訂門檻：第 1 階段的數字包含多出來的那次複製，不能代表直連之後。
+17. **同時啟動幾個 GPU process 的上限現在不定，2c 做完時量了再定**（2026-12-20；量了之後定為不加，第 21 條）。量法：情境、reftest、相關的 WPT 目錄、process 邊界的壓力測試，thread 模式和 process 模式各跑三次，記總時間和只在 process 模式出現的失敗，數字寫進 `progress.md`。不先訂門檻：第 1 階段的數字包含多出來的那次複製，不能代表直連之後。
+
+18. **GPU 是 process 時，renderer 從控制通道送的 frame 和收回退休 sink 的 ack 是通道的壞訊息**（2026-12-20，第 2 階段的 2c）：Browser 的 IO thread 不收這兩個目的地，和不認得的目的地一樣（`BadMessageReason::Channel`，第 14 條的「目的地不對」）。Chromium 的 mojo 在沒有綁定的介面收到訊息時也是壞訊息。不選新加一個理由：只有被攻破的 renderer 走得到，分得出來的用處不大。代價：automation 的 `Target.targetCrashed` 和 crash key 分不出是送錯了目的地還是別的通道錯誤。
+
+19. **建不出直連通道的 renderer 是啟動失敗**（2026-12-20，第 2 階段的 2c）：GPU 是 process、renderer 不是只有 worker，而 Browser 建不出它和 GPU process 之間的通道（作業系統的資源用完，或 GPU process 已經不在、machopo 正要結束）或交不出去時，`RenderProcessHost::launch` 失敗，走現有的啟動失敗的路（記一行錯誤、那次導覽不進行）。各平台都建得出這種通道（`ipc` 的 `channel_ends`）。不選照舊轉送當成備用：第 8 條要拿掉的複製就得留著，那條路也只剩這種少見的情況走得到。不選照樣啟動、沒有通道：renderer 等不到通道，畫不出東西，等 tile 的 region 的 compositor thread 卡住。代價：資源用完時分頁開不出來，而不是開出來畫不了。
+
+20. **Browser 和 GPU process 之間的通道不再帶 renderer 的訊息**（2026-12-20，第 2 階段的 2c）：拿掉 `ToGpu::FrameSinkFrom`、`ToGpu::RetiredAckFrom` 和 `CreateSharedImage` 的 `from`，renderer 的訊息只從它自己的通道進 GPU process，Browser 的通道（GPU process 信任它）只帶 Browser 自己的。process 模式下 `VizSender` 收到這兩種時不送、回錯誤、記一行（照這個設計沒有人這樣送）。不選留著：GPU process 會繼續從被信任的通道收到被當成不可信的內容，兩種路的分辨（`from`）要一直維護。代價：thread 模式的 `VizMsg` 還有這兩種，`VizSender` 的兩種方式能送的不一樣。
+21. **同時啟動幾個 GPU process 不加上限**（2026-12-20，第 2 階段的 2c 量了之後；第 7、17 條）：WPT 和 reftest 同時跑的數目照現有的規則，每個 browser 一個 GPU process。量測（2c 的，寫在 `progress.md`）：情境、reftest、相關的 WPT 目錄和 process 邊界的壓力測試在 process 模式下沒有比較慢（情境和 reftest 少一到三秒，WPT 和壓力測試一樣），也沒有只在 process 模式出現的失敗。Chromium 的 wptrunner 同時跑幾個 Chrome 也只看 `--processes`，每個 Chrome 有自己的 GPU process。不選加上限（例如 process 模式時同時跑的數目減半）：沒有量到需要它的理由，只讓整輪變慢、多一段設定。代價：量的是 Apple M4；每天的 CI（4 個 CPU、只有 CPU 的 adapter）不跑 process 模式，沒量過，CI 開始跑 process 模式時再量一次。
 
 繼承 RFC 0245 的：切法照 Chromium（第 1 條）、renderer 直連而 GPU process 是能附 handle 的一端（第 3 條）、三種執行的組合（第 4 條）、Browser 不信任 GPU process 的位元組（第 5 條）。
 
@@ -255,7 +262,7 @@ RFC 0245 的 `../0245-gpu-process-roadmap/details.md` 讀了三家的原始碼�
 
 **第 1 階段**：都定了（已決定的事項第 2 到 8 條）。
 
-**第 2 階段**：都定了（已決定的事項第 9 到 17 條）；同時啟動幾個 GPU process 的上限在 2c 量了之後定（第 17 條）。
+**第 2 階段**：都定了（已決定的事項第 9 到 21 條）。
 
 **第 3 階段（macOS 的視窗）**
 

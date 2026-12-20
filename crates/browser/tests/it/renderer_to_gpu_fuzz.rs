@@ -1,0 +1,592 @@
+//! A renderer process taken over, against the GPU process's side of its
+//! channel there: the checks the fourth fuzzer runs
+//! (`fuzz/fuzz_targets/renderer_to_gpu.rs`), which are these, so what it
+//! finds is replayed here (`fuzz/regressions/renderer_to_gpu/`).
+//!
+//! The GPU process's IO thread is its own (`viz::serve_gpu_channel`), on a
+//! platform within this process (`ipc::local`); the harness is what is
+//! around it: the browser at the other end of its channel, two renderer
+//! processes at the other ends of theirs, and Viz, which checks what the
+//! IO thread posts it by what the browser let each process do
+//! (`viz::SinkGrants`), as Viz's thread does, and draws nothing (what Viz
+//! does with what it takes isn't what is fuzzed here). The first renderer
+//! is the one taken over; the second only has sinks, which the first
+//! names.
+//!
+//! An input is steps, each settled before the next (what it sent has
+//! reached Viz): the browser grants the first renderer something (made as
+//! a grant's type says, naming what the browser gave either renderer most
+//! of the time), tells it of a sink of its own before it grants Viz the
+//! sink (as the browser does: the renderer is told first), grants that
+//! sink, gives the second a sink, or lets go of the first; the first sends
+//! its sinks what it likes (made as its type says, naming what it was told
+//! most of the time), an acknowledgement, or bytes as they come, to
+//! whichever destination.
+//!
+//! What it looks for: a panic, which would end the GPU process and every
+//! tab's drawing with it; a message of the first renderer's that Viz takes
+//! as a sink's it was never given, or a report that names any process but
+//! the first; and a message for a sink it was told of, sent before the
+//! grant reached Viz (not waiting for the GPU process to say it has it),
+//! that isn't reported.
+
+use std::collections::{HashSet, VecDeque};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use ipc::channel_end::ChannelEnd;
+use ipc::core::channel::Gone;
+use ipc::core::frame::BadMessage;
+use ipc::endpoint::{self, Handler, IoLoop, Link, LoopHandle, Received};
+use ipc::local::{self, Local};
+use protocol::frame_sink_channel::{self, to_renderer};
+use protocol::gpu_channel::{self, RendererChannel, ToGpu, to_browser, to_gpu};
+use protocol::viz::{
+    ChildProcessId, FrameSinkBadMessage, FrameSinkId, SinkGrant, ToSink, VizHostMsg, VizMsg,
+};
+use serde::Serialize;
+use serde::ser::SerializeTuple;
+use viz::{Checked, SinkGrants};
+
+use crate::fake_renderer::Given;
+use crate::message_generator::{Context, generate};
+
+/// The renderer process taken over.
+const TAKEN_OVER: ChildProcessId = ChildProcessId(2);
+
+/// The other, which sends nothing.
+const OTHER: ChildProcessId = ChildProcessId(3);
+
+/// Longer than the GPU process's IO thread takes to read a message on a
+/// machine as busy as it gets: past it, what it was to do it didn't do.
+const WAIT: Duration = Duration::from_secs(30);
+
+/// What an input came to.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Outcome {
+    /// How many of the first renderer's messages Viz took, as its sinks'.
+    pub taken: usize,
+    /// What the first renderer was reported for, in order: by the GPU
+    /// process's IO thread, which ends its channel, or by Viz.
+    pub refused: Vec<FrameSinkBadMessage>,
+    /// How many grants the first renderer heard Viz had.
+    pub granted: u64,
+}
+
+/// `bytes` as they are, with nothing around them: a tuple of bytes is
+/// each of them, as the channel's codec writes it.
+struct Raw<'a>(&'a [u8]);
+
+impl Serialize for Raw<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut tuple = serializer.serialize_tuple(self.0.len())?;
+        for byte in self.0 {
+            tuple.serialize_element(byte)?;
+        }
+        tuple.end()
+    }
+}
+
+/// The browser's end of the GPU process's channel: what the GPU process
+/// tells the browser goes to the harness. One it can't read is the GPU
+/// process's mistake, not the renderer's: the run fails.
+struct Browser(Sender<VizHostMsg>);
+
+impl Handler<Local> for Browser {
+    fn message(&mut self, mut message: Received<'_, Local>) -> Result<(), BadMessage> {
+        match message.destination() {
+            to_browser::HOST => {
+                let told = message.decode::<VizHostMsg>()?;
+                self.0.send(told).expect("the harness hears it");
+            }
+            // A sink's client the browser kept: none here.
+            to_browser::CLIENT => {}
+            _ => return Err(BadMessage::Rejected),
+        }
+        Ok(())
+    }
+
+    fn gone(&mut self, gone: Gone) {
+        assert!(
+            !matches!(gone, Gone::BadMessage(_)),
+            "the GPU process sent the browser what it doesn't take"
+        );
+    }
+}
+
+/// A renderer's end of its channel to the GPU process: it reads what it
+/// is told, and the counts of the grants Viz has go to the harness.
+struct Renderer(Sender<u64>);
+
+impl Handler<Local> for Renderer {
+    fn message(&mut self, mut message: Received<'_, Local>) -> Result<(), BadMessage> {
+        if message.destination() == to_renderer::GRANTED {
+            let granted = message.decode::<u64>()?;
+            self.0.send(granted).expect("the harness hears it");
+        }
+        Ok(())
+    }
+
+    fn gone(&mut self, _: Gone) {}
+}
+
+/// The GPU process's IO thread, and what is around it.
+struct Gpu {
+    io: LoopHandle<Local>,
+    io_thread: Option<JoinHandle<()>>,
+    /// The browser's end of the GPU process's channel.
+    browser: Link<Local>,
+    /// What the GPU process tells the browser.
+    told_browser: Receiver<VizHostMsg>,
+    /// Viz's queue, and what Viz checks what comes by.
+    viz: Receiver<VizMsg>,
+    grants: SinkGrants,
+    /// The first renderer's end of its channel; none once the GPU process
+    /// ended it.
+    taken_over: Option<Link<Local>>,
+    /// What it heard of the grants Viz has.
+    heard_granted: Receiver<u64>,
+    /// The other's end, which sends nothing, and what it heard.
+    _other: (Link<Local>, Receiver<u64>),
+    /// What the browser gave the renderers, which the first names.
+    given: Given,
+    /// The sinks the browser told the first of and hasn't granted Viz yet,
+    /// first told first.
+    told: VecDeque<FrameSinkId>,
+    /// The sinks the first was ever granted, and those of them retired
+    /// (what it sends for one Viz drops, not reports, till it says it
+    /// heard).
+    owned_ever: HashSet<FrameSinkId>,
+    retired_ever: HashSet<FrameSinkId>,
+    /// The number of the next sink the browser makes, for either.
+    next_sink: u32,
+    /// How many numbered grants of the first's the browser sent before it
+    /// let go of it.
+    numbered: u64,
+    /// The browser let go of the first: it grants it nothing more.
+    let_go: bool,
+    outcome: Outcome,
+}
+
+impl Gpu {
+    fn new() -> Self {
+        let (io, handle) = IoLoop::<Local>::new().expect("an IO loop");
+        let io_thread = std::thread::spawn(move || io.run());
+        let (browser_end, gpu_end) = local::pair(None);
+        let (browser, browser_endpoint) =
+            endpoint::endpoint(browser_end, gpu_channel::config(true));
+        let (gpu, gpu_endpoint) = endpoint::endpoint(gpu_end, gpu_channel::config(false));
+        let (to_viz, viz) = unbounded();
+        viz::serve_gpu_channel(&handle, gpu_endpoint, gpu, None, to_viz);
+        let (told, told_browser) = unbounded();
+        handle.serve(browser_endpoint, Browser(told));
+        let connect = |process| {
+            let (gpu_end, renderer_end) = local::pair(None);
+            browser
+                .send(
+                    to_gpu::RENDERER,
+                    &RendererChannel {
+                        process,
+                        end: ChannelEnd::<Local>::new(gpu_end),
+                    },
+                )
+                .expect("the GPU process's channel takes it");
+            let (link, endpoint) =
+                endpoint::endpoint(renderer_end, frame_sink_channel::config(false));
+            let (heard, granted) = unbounded();
+            handle.serve(endpoint, Renderer(heard));
+            (link, granted)
+        };
+        let (taken_over, heard_granted) = connect(TAKEN_OVER);
+        let other = connect(OTHER);
+        Self {
+            io: handle,
+            io_thread: Some(io_thread),
+            browser,
+            told_browser,
+            viz,
+            grants: SinkGrants::default(),
+            taken_over: Some(taken_over),
+            heard_granted,
+            _other: other,
+            given: Given::default(),
+            told: VecDeque::new(),
+            owned_ever: HashSet::new(),
+            retired_ever: HashSet::new(),
+            next_sink: 1,
+            numbered: 0,
+            let_go: false,
+            outcome: Outcome::default(),
+        }
+    }
+
+    /// The next message the IO thread posted Viz.
+    fn next_for_viz(&self) -> VizMsg {
+        self.viz
+            .recv_timeout(WAIT)
+            .expect("the GPU process's IO thread posts Viz what it read")
+    }
+
+    /// Viz takes `msg`, checked as its thread checks it.
+    fn viz_takes(&mut self, msg: VizMsg) {
+        match self.grants.check(msg) {
+            Checked::Take(VizMsg::FrameSink(sink, msg)) => {
+                assert!(
+                    self.owned_ever.contains(&sink),
+                    "Viz took a message for a sink the renderer was never given: {sink:?} {msg:?}"
+                );
+                self.outcome.taken += 1;
+            }
+            Checked::Take(msg) => panic!("Viz took what no renderer's message is: {msg:?}"),
+            Checked::Drop => {}
+            Checked::Refuse(told) => self.reported(told),
+        }
+    }
+
+    /// The browser is told `told` of a renderer: the first's bad message.
+    fn reported(&mut self, told: VizHostMsg) {
+        match told {
+            VizHostMsg::BadMessage(process, bad) => {
+                assert_eq!(process, TAKEN_OVER, "another process reported for {bad:?}");
+                self.outcome.refused.push(bad);
+            }
+            told => panic!("not a renderer's bad message: {told:?}"),
+        }
+    }
+
+    /// The browser grants `process` `grant`, and Viz has it.
+    fn grant(&mut self, process: ChildProcessId, grant: SinkGrant) {
+        self.browser
+            .send(to_gpu::VIZ, &ToGpu::Grant(process, grant))
+            .expect("the GPU process's channel takes it");
+        match self.next_for_viz() {
+            VizMsg::Grant(p, g) if p == process && g == grant => {
+                self.viz_takes(VizMsg::Grant(p, g));
+            }
+            msg => panic!("Viz was posted {msg:?}, not the grant"),
+        }
+        if process == TAKEN_OVER {
+            match grant {
+                SinkGrant::Own(sink) => {
+                    self.owned_ever.insert(sink);
+                }
+                SinkGrant::Retire { sink, .. } => {
+                    self.retired_ever.insert(sink);
+                }
+                SinkGrant::HostGone => self.let_go = true,
+                _ => {}
+            }
+            if grant.is_numbered() {
+                // One a step: never near the end of a `u64`.
+                self.numbered = self.numbered.saturating_add(1);
+            }
+        }
+        self.given.hear(&grant);
+    }
+
+    /// A sink the browser makes for `process`.
+    fn new_sink(&mut self, process: ChildProcessId) -> FrameSinkId {
+        let sink = FrameSinkId {
+            client_id: u32::try_from(process.0).expect("a small number"),
+            sink_id: self.next_sink,
+        };
+        // One a step: never near the end of a `u32`.
+        self.next_sink = self.next_sink.saturating_add(1);
+        sink
+    }
+
+    /// The first renderer sends `msg` to `destination` on its channel, and
+    /// what came of it is settled: Viz was posted it, or the GPU process
+    /// ended the channel for it and told the browser why. Nothing is sent
+    /// (false) once the channel is over, or if its own end refuses it (too
+    /// long).
+    fn send<T: Serialize + ?Sized>(&mut self, destination: u32, msg: &T) -> bool {
+        let Some(link) = &self.taken_over else {
+            return false;
+        };
+        if link.send(destination, msg).is_err() {
+            return false;
+        }
+        match self.next_for_viz() {
+            VizMsg::Grant(process, SinkGrant::ChannelGone) => {
+                assert_eq!(process, TAKEN_OVER, "another's channel ended");
+                self.viz_takes(VizMsg::Grant(process, SinkGrant::ChannelGone));
+                // It reads what it is told, and doesn't end its channel:
+                // ended for what it sent, which the browser is told.
+                let told = self
+                    .told_browser
+                    .recv_timeout(WAIT)
+                    .expect("the GPU process tells the browser why it ended the channel");
+                self.reported(told);
+                self.taken_over = None;
+            }
+            msg @ (VizMsg::FrameSinkFrom(process, ..) | VizMsg::RetiredAckFrom(process, _)) => {
+                assert_eq!(process, TAKEN_OVER, "posted Viz as another's: {msg:?}");
+                self.viz_takes(msg);
+            }
+            msg => panic!("Viz was posted {msg:?} for the renderer's message"),
+        }
+        true
+    }
+
+    /// The end of an input: the first heard each grant Viz had, in order,
+    /// as long as its channel was there.
+    fn end(mut self) -> Outcome {
+        let mut heard = Vec::new();
+        if self.taken_over.is_some() {
+            while u64::try_from(heard.len()).expect("a small number") < self.numbered {
+                heard.push(
+                    self.heard_granted
+                        .recv_timeout(WAIT)
+                        .expect("the renderer is told each grant Viz has"),
+                );
+            }
+        }
+        heard.extend(self.heard_granted.try_iter());
+        let counted: Vec<u64> = (1..=self.numbered).take(heard.len()).collect();
+        assert_eq!(heard, counted, "the counts of the grants Viz has");
+        self.outcome.granted = u64::try_from(heard.len()).expect("a small number");
+        // Nothing more is read: what the GPU process was told is over.
+        self.browser.close();
+        self.io.stop();
+        if let Some(io_thread) = self.io_thread.take() {
+            io_thread
+                .join()
+                .expect("the GPU process's IO thread didn't panic");
+        }
+        assert!(
+            self.told_browser.try_recv().is_err(),
+            "the browser was told what the harness didn't hear"
+        );
+        self.outcome
+    }
+}
+
+/// One input: steps of an operation, a length (two bytes) and that many
+/// bytes, which a message is made from.
+pub fn run(data: &[u8]) -> Outcome {
+    let mut gpu = Gpu::new();
+    let mut rest = data;
+    while let [op, low, high, after @ ..] = rest {
+        let len = usize::from(u16::from_le_bytes([*low, *high])).min(after.len());
+        let (bytes, after) = after.split_at(len);
+        rest = after;
+        match op % 10 {
+            // A grant, made: of the first's sinks, or naming what either
+            // was given, as the browser grants a renderer (never another's
+            // sink to own or embed into, never the ends of its grants,
+            // which come of the process ending).
+            0 | 1 => {
+                let context = Context {
+                    given: &gpu.given,
+                    page: None,
+                };
+                let other = u32::try_from(OTHER.0).expect("a small number");
+                let made = generate::<SinkGrant>(bytes, &context).filter(|grant| match grant {
+                    SinkGrant::Own(sink) | SinkGrant::Retire { sink, .. } => {
+                        sink.client_id != other
+                    }
+                    SinkGrant::Embed { parent, .. }
+                    | SinkGrant::RevokeEmbed { parent, .. }
+                    | SinkGrant::RevokeAllEmbeds { parent, .. } => parent.client_id != other,
+                    SinkGrant::HostGone | SinkGrant::ChannelGone => false,
+                });
+                if let Some(grant) = made
+                    && !gpu.let_go
+                {
+                    gpu.grant(TAKEN_OVER, grant);
+                }
+            }
+            // The browser tells the first of a sink of its own, which it
+            // grants Viz after.
+            2 => {
+                let sink = gpu.new_sink(TAKEN_OVER);
+                gpu.given.hear(&sink);
+                gpu.told.push_back(sink);
+            }
+            // Viz is granted the sink the first was told of first.
+            3 => {
+                if !gpu.let_go
+                    && let Some(sink) = gpu.told.pop_front()
+                {
+                    gpu.grant(TAKEN_OVER, SinkGrant::Own(sink));
+                }
+            }
+            // The other is given a sink.
+            4 => {
+                let sink = gpu.new_sink(OTHER);
+                gpu.grant(OTHER, SinkGrant::Own(sink));
+            }
+            // The first sends a sink what it likes, made: one it wasn't
+            // given yet (it didn't wait for Viz to have it) is reported.
+            5 | 6 => {
+                let context = Context {
+                    given: &gpu.given,
+                    page: None,
+                };
+                if let Some(to_sink) = generate::<ToSink>(bytes, &context) {
+                    let sink = to_sink.frame_sink_id;
+                    let not_given =
+                        !gpu.owned_ever.contains(&sink) && !gpu.retired_ever.contains(&sink);
+                    let sent = gpu.send(frame_sink_channel::to_gpu::FRAME_SINK, &to_sink);
+                    assert!(
+                        !(sent && not_given) || !gpu.outcome.refused.is_empty(),
+                        "a message for {sink:?}, which it wasn't given, not reported"
+                    );
+                }
+            }
+            // Its acknowledgement of the local roots it shut down, made.
+            7 => {
+                let context = Context {
+                    given: &gpu.given,
+                    page: None,
+                };
+                if let Some(epoch) = generate::<u64>(bytes, &context) {
+                    gpu.send(frame_sink_channel::to_gpu::ACK_RETIRED, &epoch);
+                }
+            }
+            // Bytes as they come, to the destination the first is: one of
+            // the GPU process's, or one it hasn't.
+            8 => {
+                let (destination, payload) = bytes.split_first().map_or(
+                    (frame_sink_channel::to_gpu::FRAME_SINK, bytes),
+                    |(first, payload)| (u32::from(*first), payload),
+                );
+                gpu.send(destination, &Raw(payload));
+            }
+            // The browser lets go of the first.
+            _ => {
+                if !gpu.let_go {
+                    gpu.grant(TAKEN_OVER, SinkGrant::HostGone);
+                }
+            }
+        }
+    }
+    gpu.end()
+}
+
+/// An operation's step: `op`, and `payload`'s length and bytes.
+fn step(op: u8, payload: &[u8]) -> Vec<u8> {
+    let mut step = vec![op];
+    step.extend_from_slice(
+        &u16::try_from(payload.len())
+            .expect("a short payload")
+            .to_le_bytes(),
+    );
+    step.extend_from_slice(payload);
+    step
+}
+
+/// The bytes the channel's codec writes `msg` as.
+fn encoded<T: Serialize>(msg: &T) -> Vec<u8> {
+    let mut payload = Vec::new();
+    ipc::codec::encode(msg, &mut ipc::codec::NoRegions, &mut payload).expect("it serializes");
+    payload
+}
+
+#[test]
+fn an_inputs_steps_are_taken() {
+    // Nothing sent: nothing taken, nothing reported.
+    assert_eq!(run(&[]), Outcome::default());
+    // A sink told and granted, and a message for it, which Viz takes; the
+    // renderer heard Viz has the one grant.
+    let sink = FrameSinkId {
+        client_id: 2,
+        sink_id: 1,
+    };
+    let begin_frame = ToSink {
+        frame_sink_id: sink,
+        msg: protocol::viz::CompositorFrameSinkMsg::SetNeedsBeginFrame(true),
+    };
+    let mut input = step(2, &[]);
+    input.extend(step(3, &[]));
+    input.extend(step(8, &[&[0][..], &encoded(&begin_frame)].concat()));
+    assert_eq!(
+        run(&input),
+        Outcome {
+            taken: 1,
+            granted: 1,
+            ..Outcome::default()
+        }
+    );
+    // Sent once it was told, not once Viz has it: reported, and nothing
+    // more of it is taken.
+    let mut input = step(2, &[]);
+    input.extend(step(8, &[&[0][..], &encoded(&begin_frame)].concat()));
+    input.extend(step(3, &[]));
+    input.extend(step(8, &[&[0][..], &encoded(&begin_frame)].concat()));
+    assert_eq!(
+        run(&input),
+        Outcome {
+            refused: vec![FrameSinkBadMessage::UnknownFrameSink],
+            granted: 1,
+            ..Outcome::default()
+        }
+    );
+    // The other's sink, named: the first's bad message, not the other's.
+    let others = ToSink {
+        frame_sink_id: FrameSinkId {
+            client_id: 3,
+            sink_id: 1,
+        },
+        ..begin_frame.clone()
+    };
+    let mut input = step(4, &[]);
+    input.extend(step(8, &[&[0][..], &encoded(&others)].concat()));
+    assert_eq!(
+        run(&input),
+        Outcome {
+            refused: vec![FrameSinkBadMessage::UnknownFrameSink],
+            ..Outcome::default()
+        }
+    );
+    // Bytes that are no message, and a destination there is none of: the
+    // channel's, which ends it; what it sends after goes nowhere.
+    for bytes in [vec![0, 0xff, 0xff, 0xff], vec![9, 1]] {
+        let mut input = step(8, &bytes);
+        input.extend(step(8, &[&[0][..], &encoded(&begin_frame)].concat()));
+        assert_eq!(
+            run(&input),
+            Outcome {
+                refused: vec![FrameSinkBadMessage::Channel],
+                ..Outcome::default()
+            },
+            "{bytes:?}"
+        );
+    }
+    // An acknowledgement, and the browser letting go: nothing taken.
+    let mut input = step(8, &[&[1][..], &encoded(&5_u64)].concat());
+    input.extend(step(9, &[]));
+    input.extend(step(3, &[]));
+    assert_eq!(run(&input), Outcome::default());
+}
+
+#[test]
+fn made_messages_name_what_the_renderer_was_given() {
+    // Messages made for a sink once one is granted: most name it, and Viz
+    // takes some (the rest can't be right, or name the other's).
+    let mut taken = 0;
+    for seed in 0..50 {
+        let mut input = step(2, &[]);
+        input.extend(step(3, &[]));
+        input.extend(step(4, &[]));
+        for n in 0..4 {
+            input.extend(step(5, &crate::message_generator::bytes(seed * 4 + n, 64)));
+        }
+        taken += run(&input).taken;
+    }
+    assert!(taken > 0, "{taken}");
+}
+
+#[test]
+fn regressions_run() {
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/regressions/renderer_to_gpu");
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "bin") {
+            run(&std::fs::read(&path).unwrap());
+        }
+    }
+}

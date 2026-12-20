@@ -1911,7 +1911,7 @@ def is_failure(artifact: Path) -> bool:
 
 
 BROWSER_FUZZ = ROOT / "crates" / "browser" / "fuzz"
-BROWSER_FUZZ_TARGETS = ["renderer_message", "compromised_renderer", "gpu_message"]
+BROWSER_FUZZ_TARGETS = ["renderer_message", "compromised_renderer", "gpu_message", "renderer_to_gpu"]
 
 
 def cmd_browser(args: argparse.Namespace) -> int:
@@ -1924,15 +1924,18 @@ def cmd_browser(args: argparse.Namespace) -> int:
     their types say, naming what the browser gave it
     (`compromised_renderer_fuzz.rs`); against the browser's side of a GPU
     process, one whose messages are made, naming what the browser told
-    Viz, or bytes as they come (`gpu_message_fuzz.rs`). Nothing they do
-    reaches the network (the page is a server's in the process). On a
-    failure it prints where the input is: put it in
+    Viz, or bytes as they come (`gpu_message_fuzz.rs`); against the GPU
+    process's side of a renderer's channel there, a renderer taken over
+    whose messages are made, naming what the browser granted it, or bytes
+    as they come, in between the grants (`renderer_to_gpu_fuzz.rs`).
+    Nothing they do reaches the network (the page is a server's in the
+    process). On a failure it prints where the input is: put it in
     crates/browser/fuzz/regressions/ (the second's in its
-    `compromised_renderer/`, the third's in its `gpu_message/`) with the
-    fix, and `cargo test -p browser` replays it. Needs `cargo install
-    cargo-fuzz`.
+    `compromised_renderer/`, the third's in its `gpu_message/`, the
+    fourth's in its `renderer_to_gpu/`) with the fix, and `cargo test -p
+    browser` replays it. Needs `cargo install cargo-fuzz`.
 
-    The nightly run (`nightly.yml`) runs the three side by side
+    The nightly run (`nightly.yml`) runs the four side by side
     (`--side-by-side`), each in two processes (`--jobs 2`), for 30
     minutes, and shrinks the corpora after (`--shrink`), which it keeps
     from day to day.
@@ -1979,6 +1982,7 @@ def cmd_boundary(args: argparse.Namespace) -> int:
     if args.explore and args.scenarios:
         print("--explore runs new seeds of the random actions, not scenarios by name")
         return 2
+    os.environ.update(gpu_process_env(args.gpu_process))
     return boundary.main(args.scenarios, args.browser, not args.no_build, args.explore)
 
 
@@ -2321,6 +2325,7 @@ def main() -> int:
     boundary.add_argument("--explore", type=int, default=0, metavar="N",
                           help="run N new seeds of the random actions instead, each expected to pass or to fail "
                                "as the suite's seeds are expected to")
+    gpu_process_argument(boundary)
 
     cdp = command("cdp", cmd_cdp, "machopo's answers to DevTools' domains against Chrome's")
     cdp.add_argument("cases", nargs="*", metavar="CASE", help="run only these cases (default: all)")

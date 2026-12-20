@@ -1549,7 +1549,10 @@ impl VizSender {
     }
 
     /// Sends `msg` to Viz. Fails once Viz has gone, or the way to it, or if
-    /// the channel refuses the message; it is dropped. A client's end it
+    /// the channel refuses the message; it is dropped. To a GPU process a
+    /// renderer process's message is refused: it goes by the renderer's
+    /// own channel there, not this, which the GPU process trusts. A
+    /// client's end it
     /// brings is kept for the sink before the message goes, so the first
     /// message Viz tells the client finds it, and let go when the sink is
     /// invalidated.
@@ -1561,8 +1564,17 @@ impl VizSender {
                     VizMsg::InvalidateFrameSinkId(sink) => Some(*sink),
                     _ => None,
                 };
+                let renderers =
+                    matches!(msg, VizMsg::FrameSinkFrom(..) | VizMsg::RetiredAckFrom(..));
                 let Some((wire, client)) = crate::gpu_channel::ToGpu::from_viz_msg(msg) else {
-                    tracing::error!("a shared image larger than a tile doesn't cross");
+                    if renderers {
+                        tracing::error!(
+                            "a renderer process's message for Viz goes by its own channel to the \
+                             GPU process, not the browser's"
+                        );
+                    } else {
+                        tracing::error!("a shared image larger than a tile doesn't cross");
+                    }
                     return Err(SendError::Refused);
                 };
                 let registered = client.map(|(sink, client)| {

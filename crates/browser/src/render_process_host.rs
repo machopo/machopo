@@ -321,7 +321,9 @@ pub(crate) fn io_thread() -> Option<&'static LoopHandle<Channel>> {
 
 /// The IO thread's side of a renderer process's channel: what it sends
 /// the browser goes to the object that checks it, and what it sends Viz
-/// is checked can be right and goes on to Viz as the process's.
+/// (with Viz threads of the browser's process) is checked can be right and
+/// goes on to Viz as the process's. With Viz in a GPU process, it sends
+/// Viz nothing here.
 struct ChannelHost {
     /// None once the channel is over.
     host: Option<IoThreadHost>,
@@ -344,6 +346,12 @@ impl Handler<Channel> for ChannelHost {
                 if let Some(host) = &mut self.host {
                     host.on_message(routed);
                 }
+            }
+            // With Viz in a GPU process, what a renderer sends Viz goes by
+            // its own channel there: on this one it is sent where nothing
+            // takes it, as a destination there is none of.
+            to_browser::FRAME_SINK | to_browser::ACK_RETIRED if self.viz.is_process() => {
+                return Err(BadMessage::Rejected);
             }
             to_browser::FRAME_SINK => {
                 let to_sink = message.decode::<ToSink>()?;
@@ -411,15 +419,9 @@ impl Handler<Channel> for ChannelHost {
 }
 
 /// A renderer's message to its sink, checked, on to Viz from the browser's
-/// IO thread. With Viz in a GPU process this is, for now, the one way a
-/// renderer's frames get there, and costs a copy: a new tile's pixels are
-/// in a region of the renderer's channel, which the GPU process can't
-/// read, and are copied into one of the GPU process's channel (or into the
-/// message) as they are sent on. It goes, and the copy with it, once a
-/// renderer has a channel of its own to the GPU process; a frame a
-/// renderer sends the browser is then a bad message while Viz is a process
-/// of its own. With Viz threads of the browser's process, the message is
-/// moved, as it always will be.
+/// IO thread: with Viz threads of the browser's process, the message is
+/// moved into Viz's queue. (With Viz in a GPU process, the renderer sends
+/// it there by a channel of its own.)
 fn relay_to_viz(viz: &VizSender, process: ChildProcessId, to_sink: ToSink) {
     let _span = trace_event::trace_event!("RelayToViz");
     let ToSink { frame_sink_id, msg } = to_sink;
@@ -2364,14 +2366,26 @@ impl RenderProcessHost {
                         endpoint::endpoint(channel, control_channel::config(true));
                     let process = RendererId(renderer_id).child_process_id();
                     // With Viz in a GPU process, the renderer's own channel
-                    // there, which what it sends its sinks goes by; a
-                    // worker-only renderer draws nothing. None made, the
-                    // GPU process had gone (the browser hears it from its
-                    // host), and the renderer's frames go by the browser.
+                    // there, which what it sends its sinks goes by (it has
+                    // no other); a worker-only renderer draws nothing.
+                    // None made (the system's out of what a channel takes,
+                    // or the GPU process has gone and machopo is ending),
+                    // the renderer doesn't start, and is ended: started, it
+                    // could draw nothing, and waiting for a region of a
+                    // channel that never comes would hold its compositor
+                    // thread.
                     let gpu_process = viz.is_process();
-                    let to_viz = (gpu_process && !worker_only)
-                        .then(|| viz.connect_renderer(process, &link))
-                        .flatten();
+                    let to_viz = if gpu_process && !worker_only {
+                        let Some(end) = viz.connect_renderer(process, &link) else {
+                            end_child(child, &link, None);
+                            return Err(std::io::Error::other(
+                                "no channel to the GPU process for the renderer",
+                            ));
+                        };
+                        Some(end)
+                    } else {
+                        None
+                    };
                     // What the renderer starts with, before anything else is
                     // sent it: its own first message.
                     let init = ChildInit {
@@ -2385,19 +2399,30 @@ impl RenderProcessHost {
                         reason = "legacy unhandled send result"
                     )]
                     let _ = send_over(&link, to_renderer::MAIN, &init);
-                    // Not sent, the renderer has gone; its end of the
-                    // channel is dropped, and the GPU process hears it.
-                    let to_viz_direct = to_viz.is_some_and(|end| {
-                        send_over(&link, to_renderer::VIZ, &FromBrowser::Channel(end)).is_ok()
-                    });
+                    // Not sent, the renderer has gone (its end of the
+                    // channel is dropped, and the GPU process hears it):
+                    // it hasn't started.
+                    let to_viz_direct = match to_viz {
+                        Some(end) => {
+                            if let Err(error) =
+                                send_over(&link, to_renderer::VIZ, &FromBrowser::Channel(end))
+                            {
+                                end_child(child, &link, None);
+                                return Err(std::io::Error::other(format!(
+                                    "the renderer's channel to the GPU process not sent: {error:?}"
+                                )));
+                            }
+                            true
+                        }
+                        None => false,
+                    };
                     // Shared memory for the tiles it draws, so their pixels
                     // cross without being copied: enough for a frame's worth
                     // of new tiles; with none free, it asks for more, and
                     // past its limit waits for Viz to let go of one. With
                     // Viz in a GPU process its tiles go by its channel
                     // there, which the GPU process gives regions for: none
-                    // is kept here for them (one that draws by this channel
-                    // all the same asks).
+                    // is kept here for them.
                     if !gpu_process {
                         for _ in 0..TILE_REGIONS {
                             link.grant_to_peer(TILE_REGION_LEN);

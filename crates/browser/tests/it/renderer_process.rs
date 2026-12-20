@@ -320,20 +320,45 @@ fn launching(role: &'static str) -> RendererLauncher {
 fn launching_in(role: &'static str, sandbox: Option<ipc::platform::Sandbox>) -> RendererLauncher {
     RendererLauncher::Process {
         start: Arc::new(move || {
-            let mut command = Command::new(std::env::current_exe().expect("the test's own path"));
-            command
-                .args([
-                    "--exact",
-                    "renderer_process::child",
-                    "--nocapture",
-                    "--test-threads=1",
-                ])
-                .env(RENDERER, role);
-            let mut process = browser::ChildProcess::new(command);
+            let mut process = process_as(role);
             process.sandbox.clone_from(&sandbox);
             process
         }),
         wasm_engine: false,
+    }
+}
+
+/// This test binary, to be started again as what `role` says ([`child`]).
+fn process_as(role: &'static str) -> browser::ChildProcess {
+    let mut command = Command::new(std::env::current_exe().expect("the test's own path"));
+    command
+        .args([
+            "--exact",
+            "renderer_process::child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(RENDERER, role);
+    browser::ChildProcess::new(command)
+}
+
+/// What a renderer the test starts by itself (not a tab's) is given.
+fn flags() -> browser::RendererFlags {
+    browser::RendererFlags {
+        test_fonts: false,
+        web_tests: false,
+        hide_scrollbars: false,
+        wait_for_all_pipeline_stages_before_draw: false,
+        automation: false,
+        user_agent: browser::user_agent(),
+        system_colors: gfx::SystemColors::DEFAULT,
+        num_raster_threads: None,
+        num_style_threads: None,
+        num_image_decode_threads: None,
+        tile_memory_limit: None,
+        caret_blink_interval: None,
+        parser_budget: Default::default(),
+        new_content_rendering_delay: browser::NEW_CONTENT_RENDERING_DELAY,
     }
 }
 
@@ -1058,22 +1083,7 @@ fn what_viz_is_sent_that_cant_be_right_ends_its_renderer() {
 fn a_renderers_ack_for_viz_goes_on_as_its_processs() {
     let (viz_tx, viz_rx) = crossbeam_channel::unbounded();
     let host = browser::RenderProcessHost::launch_worker_only(
-        browser::RendererFlags {
-            test_fonts: false,
-            web_tests: false,
-            hide_scrollbars: false,
-            wait_for_all_pipeline_stages_before_draw: false,
-            automation: false,
-            user_agent: browser::user_agent(),
-            system_colors: gfx::SystemColors::DEFAULT,
-            num_raster_threads: None,
-            num_style_threads: None,
-            num_image_decode_threads: None,
-            tile_memory_limit: None,
-            caret_blink_interval: None,
-            parser_budget: Default::default(),
-            new_content_rendering_delay: browser::NEW_CONTENT_RENDERING_DELAY,
-        },
+        flags(),
         &launching("an ack for Viz"),
         viz_tx,
         in_memory(),
@@ -1088,6 +1098,77 @@ fn a_renderers_ack_for_viz_goes_on_as_its_processs() {
     }
     // The rogue renderer is ended as the browser lets go of it.
     drop(hosts);
+}
+
+/// With Viz in a GPU process, what a renderer sends Viz goes by its own
+/// channel there: a frame or an ack on its channel to the browser is sent
+/// where nothing takes it, the channel's bad message.
+#[test]
+fn with_a_gpu_process_a_renderers_frames_to_the_browser_are_bad_messages() {
+    let (gpu, _from_viz) = crate::gpu_process::launched("viz", gfx::Size::new(1, 1));
+    for role in ["an unknown frame sink", "an ack for Viz"] {
+        let (told, refused) = crossbeam_channel::unbounded();
+        let host = browser::RenderProcessHost::launch_worker_only(
+            flags(),
+            &launching(role),
+            gpu.viz().clone(),
+            in_memory(),
+            Box::new(move |_, msg| {
+                // Heard after the test is over, it goes nowhere.
+                if let Err(reason) = msg {
+                    let _ = told.send(reason);
+                }
+            }),
+        )
+        .expect("the renderer starts");
+        let mut hosts = browser::RenderProcessHosts::new();
+        hosts.add_worker_host(host);
+        assert_eq!(
+            refused.recv_timeout(TIMEOUT),
+            Ok(browser::BadMessageReason::Channel),
+            "{role}"
+        );
+        drop(hosts);
+    }
+}
+
+/// With Viz in a GPU process, a renderer the browser can make no channel
+/// there for (here the GPU process has gone, as when machopo ends) doesn't
+/// start, and the process started for it is ended: it could draw nothing.
+#[cfg(unix)]
+#[test]
+fn a_renderer_with_no_channel_to_the_gpu_process_doesnt_start() {
+    let (mut gpu, from_viz) = crate::gpu_process::launched("gone", gfx::Size::new(1, 1));
+    let failed = crate::gpu_process::next(&from_viz, |msg| match msg {
+        protocol::viz::VizHostMsg::GpuFailed(error) => Some(error.into_inner()),
+        _ => None,
+    });
+    drop(gpu.on_event(browser::GpuHostEvent::GpuFailed(failed)));
+    let (started, pid) = crossbeam_channel::unbounded();
+    let launcher = RendererLauncher::Process {
+        start: Arc::new(move || {
+            let mut process = process_as("a renderer");
+            let started = started.clone();
+            process.started = Some(Box::new(move |pid| {
+                started.send(pid).expect("the test hears");
+            }));
+            process
+        }),
+        wasm_engine: false,
+    };
+    let launched = browser::RenderProcessHost::launch(
+        flags(),
+        &launcher,
+        gpu.viz().clone(),
+        in_memory(),
+        Box::new(|_, _| {}),
+    );
+    assert!(
+        launched.is_err(),
+        "a renderer with no channel to Viz started"
+    );
+    let pid = pid.try_recv().expect("its process was started");
+    assert_eq!(state_of(pid), None, "its process is there still");
 }
 
 /// A renderer process sending a Viz frame on a `FrameSinkId` that was not

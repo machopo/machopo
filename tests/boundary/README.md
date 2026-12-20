@@ -10,12 +10,16 @@ python3 scripts/test.py boundary                    # all of them
 python3 scripts/test.py boundary image              # names containing "image"
 python3 scripts/test.py boundary --browser chrome   # in Chrome for Testing, as a reference
 python3 scripts/test.py boundary --explore 20       # 20 new seeds of the random actions
+python3 scripts/test.py boundary --gpu-process      # Viz a process of its own (--in-process-gpu: threads)
 python3 scripts/boundary/boundary_test.py           # the harness's own tests
 ```
 
 Each scenario runs in a machopo of its own, as the `ci` profile builds it
 (release, with debug assertions and overflow checks: some scenarios end
 otherwise in a debug build), headless, driven through its DevTools pipe.
+With `--gpu-process`, Viz is a GPU process of its own, whose memory isn't
+the browser's: the scenarios' expectations of the browser's memory are
+those of Viz as threads of it.
 Its tab loads the page from the suite's server; once a second the harness
 reads the browser's memory and open files. The run ends a moment after the
 page says it is done, at the scenario's timeout, or a moment after the

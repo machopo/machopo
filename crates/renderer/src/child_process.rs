@@ -43,10 +43,9 @@ pub struct ChildInit {
     pub worker_only: bool,
     /// Viz is in a GPU process, and the renderer's channel there comes
     /// next ([`FromBrowser::Channel`]): what its compositors send their
-    /// sinks goes by it. False with Viz threads of the browser's, for a
-    /// worker-only renderer (which draws nothing), and if the GPU process
-    /// had gone as the renderer started: it goes by the channel to the
-    /// browser then.
+    /// sinks goes by it, and by nothing else. False with Viz threads of the
+    /// browser's (it goes by the channel to the browser then), and for a
+    /// worker-only renderer, which draws nothing.
     pub gpu_process: bool,
 }
 

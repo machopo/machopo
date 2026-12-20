@@ -152,7 +152,7 @@ const ROOT: FrameSinkId = FrameSinkId {
 
 /// A `GpuHost` with Viz in a process that `role` says, drawing into
 /// `size`, and what Viz tells the browser.
-fn launched(role: &'static str, size: Size) -> (GpuHost, Receiver<VizHostMsg>) {
+pub(crate) fn launched(role: &'static str, size: Size) -> (GpuHost, Receiver<VizHostMsg>) {
     launched_noting_its_end(role, size, None)
 }
 
@@ -177,7 +177,10 @@ fn launched_noting_its_end(
 }
 
 /// The next of what Viz tells the browser that `pick` takes.
-fn next<T>(from_viz: &Receiver<VizHostMsg>, mut pick: impl FnMut(VizHostMsg) -> Option<T>) -> T {
+pub(crate) fn next<T>(
+    from_viz: &Receiver<VizHostMsg>,
+    mut pick: impl FnMut(VizHostMsg) -> Option<T>,
+) -> T {
     let deadline = Instant::now() + TIMEOUT;
     loop {
         let msg = from_viz

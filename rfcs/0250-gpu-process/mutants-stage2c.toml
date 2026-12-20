@@ -1,0 +1,85 @@
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "renderer_to_gpu_fuzz::"]
+timeout = 900
+
+# --- browser: no relay with a GPU process ---
+
+[[mutant]]
+name = "a renderer's frames on its channel to the browser are relayed with a GPU process"
+file = "crates/browser/src/render_process_host.rs"
+from = '''            to_browser::FRAME_SINK | to_browser::ACK_RETIRED if self.viz.is_process() => {'''
+to = '''            to_browser::FRAME_SINK | to_browser::ACK_RETIRED if false => {'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "renderer_process::with_a_gpu_process_a_renderers_frames_to_the_browser_are_bad_messages"]
+
+[[mutant]]
+name = "a renderer starts with no channel to the GPU process"
+file = "crates/browser/src/render_process_host.rs"
+from = '''                        let Some(end) = viz.connect_renderer(process, &link) else {
+                            end_child(child, &link, None);
+                            return Err(std::io::Error::other(
+                                "no channel to the GPU process for the renderer",
+                            ));
+                        };
+                        Some(end)'''
+to = '''                        viz.connect_renderer(process, &link)'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "renderer_process::a_renderer_with_no_channel_to_the_gpu_process_doesnt_start"]
+
+[[mutant]]
+name = "a renderer that doesn't start is left running"
+file = "crates/browser/src/render_process_host.rs"
+from = '''                        let Some(end) = viz.connect_renderer(process, &link) else {
+                            end_child(child, &link, None);'''
+to = '''                        let Some(end) = viz.connect_renderer(process, &link) else {
+                            drop(child);'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "renderer_process::a_renderer_with_no_channel_to_the_gpu_process_doesnt_start"]
+
+[[mutant]]
+name = "the renderer is told its frames go by the browser"
+file = "crates/browser/src/render_process_host.rs"
+from = '''                        gpu_process: to_viz.is_some(),'''
+to = '''                        gpu_process: false,'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "automation_pipe::renderers_draw_by_their_own_channels_to_a_gpu_process"]
+
+# --- protocol: a renderer's message doesn't cross on the browser's channel ---
+
+[[mutant]]
+name = "a renderer's message crosses as the browser's"
+file = "crates/protocol/src/gpu_channel.rs"
+from = '''            VizMsg::FrameSinkFrom(..) | VizMsg::RetiredAckFrom(..) => return None,'''
+to = '''            VizMsg::FrameSinkFrom(_, sink, msg) => (Self::FrameSink(sink, msg), None),
+            VizMsg::RetiredAckFrom(..) => return None,'''
+test = ["cargo", "test", "-q", "-p", "protocol", "--test", "it", "boundary::what_the_browser_tells_a_gpu_process_is_its_message"]
+
+# --- the fuzzer's checks: what the GPU process gets wrong, they find ---
+
+[[mutant]]
+name = "the GPU process reports another process"
+file = "crates/viz/src/viz_main.rs"
+from = '''                &VizHostMsg::BadMessage(self.process, bad),'''
+to = '''                &VizHostMsg::BadMessage(ChildProcessId(self.process.0.wrapping_add(1)), bad),'''
+
+[[mutant]]
+name = "a renderer's message goes to Viz as the browser's"
+file = "crates/viz/src/viz_main.rs"
+from = '''                VizMsg::FrameSinkFrom(self.process, frame_sink_id, msg)'''
+to = '''                VizMsg::FrameSink(frame_sink_id, msg)'''
+
+[[mutant]]
+name = "a renderer's message goes to Viz as another's"
+file = "crates/viz/src/viz_main.rs"
+from = '''                VizMsg::FrameSinkFrom(self.process, frame_sink_id, msg)'''
+to = '''                VizMsg::FrameSinkFrom(ChildProcessId(self.process.0.wrapping_add(1)), frame_sink_id, msg)'''
+
+[[mutant]]
+name = "the renderer is told of grants Viz doesn't have"
+file = "crates/viz/src/viz_main.rs"
+from = '''        renderer.granted = renderer.granted.saturating_add(1);'''
+to = '''        renderer.granted = renderer.granted.saturating_add(2);'''
+
+[[mutant]]
+name = "Viz takes a renderer's message for a sink it wasn't given"
+file = "crates/viz/src/sink_auth.rs"
+from = '''            return Err(FrameSinkBadMessage::UnknownFrameSink);
+        }
+        if let CompositorFrameSinkMsg::SubmitCompositorFrame { frame, .. } = msg {'''
+to = '''        }
+        if let CompositorFrameSinkMsg::SubmitCompositorFrame { frame, .. } = msg {'''

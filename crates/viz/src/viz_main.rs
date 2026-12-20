@@ -18,7 +18,7 @@ use std::sync::Arc;
 use crossbeam_channel::Sender;
 use ipc::core::channel::Gone;
 use ipc::core::frame::BadMessage;
-use ipc::endpoint::{self, Handler, IoLoop, Link, LoopHandle, Platform, Received};
+use ipc::endpoint::{self, Endpoint, Handler, IoLoop, Link, LoopHandle, Platform, Received};
 use ipc::platform::Channel;
 use protocol::frame_sink_channel::{self, TILE_REGION_LEN, TILE_REGIONS};
 use protocol::gpu_channel::{
@@ -302,6 +302,31 @@ impl<P: Platform> Handler<P> for FromRenderer<P> {
     }
 }
 
+/// Serves the GPU process's end of its channel to the browser (`link`'s,
+/// read by `endpoint`) on `io`, the process's IO thread, as
+/// [`run_gpu_process`] does: the first message goes to `init`, if it is
+/// given, and what is for Viz to `viz`, Viz's queue, a renderer process's
+/// checked can be right as it is read. On a platform of their own, a test
+/// or a fuzzer is the browser, the renderers and Viz around it.
+pub fn serve_gpu_channel<P: Platform>(
+    io: &LoopHandle<P>,
+    endpoint: Endpoint<P>,
+    link: Link<P>,
+    init: Option<Sender<GpuInit>>,
+    viz: Sender<VizMsg>,
+) {
+    io.serve(
+        endpoint,
+        GpuChannel {
+            init,
+            viz: Some(viz),
+            link,
+            io: io.clone(),
+            renderers: HashMap::new(),
+        },
+    );
+}
+
 /// Runs Viz in this process until its channel is over: `channel` is the
 /// process's end of the channel to its browser
 /// (`ipc::platform::inherited`). Returns on the thread it was called on,
@@ -317,16 +342,7 @@ pub fn run_gpu_process(channel: Channel) -> GpuExit {
     let (to_viz, from_browser) = crossbeam_channel::unbounded();
     // The one first message.
     let (init, first) = crossbeam_channel::bounded(1);
-    io_handle.serve(
-        endpoint,
-        GpuChannel {
-            init: Some(init),
-            viz: Some(to_viz),
-            link: link.clone(),
-            io: io_handle.clone(),
-            renderers: HashMap::new(),
-        },
-    );
+    serve_gpu_channel(&io_handle, endpoint, link.clone(), Some(init), to_viz);
     // Chromium's `Chrome_ChildIOThread`.
     let Ok(io_thread) = std::thread::Builder::new()
         .name("Chrome_ChildIOThread".into())
@@ -453,16 +469,7 @@ mod tests {
             let (link, gpu_endpoint) = endpoint::endpoint(gpu_end, gpu_channel::config(false));
             let (to_viz, viz) = unbounded();
             let (told, heard) = unbounded();
-            handle.serve(
-                gpu_endpoint,
-                GpuChannel {
-                    init: None,
-                    viz: Some(to_viz),
-                    link,
-                    io: handle.clone(),
-                    renderers: HashMap::new(),
-                },
-            );
+            serve_gpu_channel(&handle, gpu_endpoint, link, None, to_viz);
             handle.serve(
                 browser_endpoint,
                 Hears {

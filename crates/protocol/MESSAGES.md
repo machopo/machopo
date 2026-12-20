@@ -13,7 +13,7 @@
 | `RendererHostMsg` | Renderer -> Browser | 101 | 65 | 18 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 0 |
 | `VizHostMsg` | Viz -> Browser | 7 | 4 | 0 |
-| `ToGpu` | Browser -> GPU process | 10 | 3 | 0 |
+| `ToGpu` | Browser -> GPU process | 8 | 2 | 0 |
 | `FromBrowser` | Browser -> Renderer (Viz's way) | 2 | 1 | 0 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 11 | 8 | 0 |
 | `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 11 | 0 |
@@ -269,14 +269,12 @@
 | 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
 | --- | --- | --- | --- | --- |
 | `FrameSink` | `bounded(89MiB)` | — | viz-surface | browser |
-| `FrameSinkFrom` | `bounded(89MiB)` | — | viz-surface | browser |
 | `CreateSharedImage` | `bounded(256KiB)` | — | viz-surface | browser |
 | `Display` | `fixed` | — | — | — |
 | `RegisterFrameSinkId` | `fixed` | — | — | — |
 | `InvalidateFrameSinkId` | `fixed` | — | — | — |
 | `RegisterFrameSinkHierarchy` | `fixed` | — | — | — |
 | `UnregisterFrameSinkHierarchy` | `fixed` | — | — | — |
-| `RetiredAckFrom` | `fixed` | — | — | — |
 | `Grant` | `fixed` | — | — | — |
 
 ## `FromBrowser`（Browser -> Renderer (Viz's way)）

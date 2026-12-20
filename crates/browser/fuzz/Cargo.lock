@@ -432,6 +432,7 @@ dependencies = [
  "protocol",
  "serde",
  "url",
+ "viz",
 ]
 
 [[package]]
@@ -4743,6 +4744,7 @@ dependencies = [
  "ipc",
  "pollster",
  "protocol",
+ "serde",
  "trace_event",
  "tracing",
  "vello_common",

@@ -325,25 +325,29 @@ fn what_the_browser_tells_a_gpu_process_is_its_message() {
                 && pixels.as_bytes().is_some_and(|bytes| bytes[..] == [1; 8])
     ));
     assert_eq!((kept, made), (None, None));
-    // A renderer process's, its pixels as bytes too, and still its.
-    let (msg, kept, made) = across(VizMsg::FrameSinkFrom(
-        process,
-        sink,
-        CompositorFrameSinkMsg::CreateSharedImage {
-            mailbox: Mailbox(9),
-            size: gfx::Size::new(1, 2),
-            pixels: protocol::RegionBuffer::from(bytes::Bytes::from_static(&[1; 8])),
-        },
-    ));
-    assert!(matches!(
-        msg,
-        VizMsg::FrameSinkFrom(p, s, CompositorFrameSinkMsg::CreateSharedImage { mailbox: Mailbox(9), size, pixels })
-            if p == process
-                && s == sink
-                && size == gfx::Size::new(1, 2)
-                && pixels.as_bytes().is_some_and(|bytes| bytes[..] == [1; 8])
-    ));
-    assert_eq!((kept, made), (None, None));
+    // A renderer process's doesn't cross: it goes by the renderer's own
+    // channel to the GPU process, not the browser's, which the GPU process
+    // trusts.
+    for msg in [
+        VizMsg::FrameSinkFrom(
+            process,
+            sink,
+            CompositorFrameSinkMsg::CreateSharedImage {
+                mailbox: Mailbox(9),
+                size: gfx::Size::new(1, 2),
+                pixels: protocol::RegionBuffer::from(bytes::Bytes::from_static(&[1; 8])),
+            },
+        ),
+        VizMsg::FrameSinkFrom(
+            process,
+            sink,
+            CompositorFrameSinkMsg::SetNeedsBeginFrame(true),
+        ),
+        VizMsg::RetiredAckFrom(process, 3),
+    ] {
+        let before = format!("{msg:?}");
+        assert!(ToGpu::from_viz_msg(msg).is_none(), "{before}");
+    }
     let grants = [
         protocol::viz::SinkGrant::Own(sink),
         protocol::viz::SinkGrant::Retire {
@@ -382,15 +386,6 @@ fn what_the_browser_tells_a_gpu_process_is_its_message() {
             VizMsg::FrameSink(sink, CompositorFrameSinkMsg::SetNeedsBeginFrame(true)),
             "FrameSink",
         ),
-        (
-            VizMsg::FrameSinkFrom(
-                process,
-                sink,
-                CompositorFrameSinkMsg::SetNeedsBeginFrame(true),
-            ),
-            "FrameSinkFrom",
-        ),
-        (VizMsg::RetiredAckFrom(process, 3), "RetiredAckFrom"),
         (
             VizMsg::Display(DisplayMsg::RequestCopyOfOutput(CopyOutputRequestId(3))),
             "Display",
