@@ -1641,6 +1641,22 @@ impl<'gc> Cx<'_, 'gc> {
         self.available_image(&key).map(|(image, _)| image)
     }
 
+    /// Whether the list of available images is fetching `(url, cors)` for
+    /// `document`: one it neither fetches nor has (`cached_image_for`)
+    /// failed to load or decode, and left it.
+    pub fn image_loading_for(
+        &self,
+        document: NodeRef<'gc>,
+        url: &str,
+        cors: Option<ScriptCors>,
+    ) -> bool {
+        let key = self.image_cache_key(document, url.to_owned(), cors);
+        matches!(
+            self.changes.images.borrow().entries.get(&key),
+            Some(CacheEntry::Loading(_))
+        )
+    }
+
     /// The host fetched `key` (`Dom::take_image_fetches`): its image, or
     /// none for one that failed to load or decode, which leaves the list
     /// (Blink drops an errored resource from its memory cache); whether it

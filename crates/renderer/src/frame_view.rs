@@ -161,12 +161,15 @@ pub(crate) struct FrameView {
     /// `images_changed`; those elements paint anew, as Blink's
     /// `ImageChanged`).
     background_images: HashMap<String, dom::Image>,
-    awaited_backgrounds: HashMap<String, Vec<NodeId>>,
-    /// Those its document's Content Security Policy refused: not asked
-    /// for again (style lists a URL each time it styles an element with
-    /// it, and each asking tells the console), nor looked for in the
-    /// list, which has what other documents were allowed.
-    refused_backgrounds: std::collections::HashSet<String>,
+    awaited_backgrounds: HashMap<String, dom::NodeIdHashSet>,
+    /// Those not asked for again while it shows its document (style lists
+    /// a URL each time it styles an element with it): those its Content
+    /// Security Policy refused (each asking tells the console; nor looked
+    /// for in the list, which has what other documents were allowed), and
+    /// those that failed to load or decode (each asking fetches again).
+    /// Blink keeps a failed image on the declaration's value, so a new
+    /// declaration of the URL fetches again; here the next document does.
+    given_up_backgrounds: std::collections::HashSet<String>,
     images_came: bool,
     /// How many times it was pre-painted (`pre_paints`).
     pre_paints: u64,
@@ -563,7 +566,7 @@ impl FrameView {
             composition: None,
             background_images: HashMap::new(),
             awaited_backgrounds: HashMap::new(),
-            refused_backgrounds: std::collections::HashSet::new(),
+            given_up_backgrounds: std::collections::HashSet::new(),
             images_came: false,
             pre_paints: 0,
             canvases: HashMap::new(),
@@ -2464,19 +2467,22 @@ impl FrameView {
                 document,
                 awaited_backgrounds,
                 background_images,
+                given_up_backgrounds,
                 paint_controller,
                 ..
             } = self;
             let document = document.get(cx.gc);
             let mut showing = Vec::new();
             awaited_backgrounds.retain(|url, elements| {
-                match cx.cached_image_for(document, url, None) {
-                    Some(image) => {
-                        background_images.insert(url.clone(), image);
-                        showing.append(elements);
-                        false
-                    }
-                    None => true,
+                if let Some(image) = cx.cached_image_for(document, url, None) {
+                    background_images.insert(url.clone(), image);
+                    showing.extend(elements.drain());
+                    false
+                } else if cx.image_loading_for(document, url, None) {
+                    true
+                } else {
+                    given_up_backgrounds.insert(url.clone());
+                    false
                 }
             });
             if !showing.is_empty() {
@@ -2664,8 +2670,15 @@ impl FrameView {
         let document_id = cx.node_id(self.document.get(cx.gc));
         for (element, image) in background_urls {
             let url = String::from(&*image.url);
-            if self.background_images.contains_key(&url) || self.refused_backgrounds.contains(&url)
+            if self.background_images.contains_key(&url) || self.given_up_backgrounds.contains(&url)
             {
+                continue;
+            }
+            // Asked for already: loading, or come or failed since (looked
+            // for once `images_came`); asking again would fetch a failed
+            // one again.
+            if let Some(elements) = self.awaited_backgrounds.get_mut(&url) {
+                elements.insert(element);
                 continue;
             }
             match cx.background_image_with_policy(
@@ -2677,13 +2690,14 @@ impl FrameView {
                 Ok(Some(image)) => {
                     self.background_images.insert(url, image);
                 }
-                Ok(None) => self
-                    .awaited_backgrounds
-                    .entry(url)
-                    .or_default()
-                    .push(element),
+                Ok(None) => {
+                    self.awaited_backgrounds
+                        .entry(url)
+                        .or_default()
+                        .insert(element);
+                }
                 Err(dom::RefusedByPolicy) => {
-                    self.refused_backgrounds.insert(url);
+                    self.given_up_backgrounds.insert(url);
                 }
             }
         }
@@ -6672,6 +6686,104 @@ mod tests {
         assert_eq!(images_drawn(&page), 1);
         assert!(page.dom.take_image_fetches().is_empty());
         assert!(refusals(&page).is_empty());
+    }
+
+    /// A background whose image failed to load is not fetched again as
+    /// its element is styled again, nor waited for: style lists it each
+    /// time, and the list of available images has dropped it.
+    #[test]
+    fn a_background_whose_image_failed_is_not_fetched_again() {
+        let mut page = Page::new(
+            "<!doctype html><style>.b { width: 20px; height: 10px; background-image: url(a.png) } \
+             .x { color: red }</style><body style='margin: 0'><div class=b></div>",
+        );
+        let document = page.view.document.clone();
+        page.dom.mutate(|cx| {
+            cx.set_document_url(document.get(cx.gc), "https://example.test/");
+        });
+        page.update(SIZE, 1.0);
+        assert_eq!(page.dom.take_image_fetches().len(), 1);
+        // It fails as the element is styled again, in one frame (style
+        // lists it before the failure is looked at), then twice more; one
+        // asked for again would fail again.
+        let mut fetched = Vec::new();
+        for class in ["b x", "b", "b x"] {
+            page.dom.mutate(|cx| {
+                cx.image_fetched("https://example.test/a.png", None, true);
+                let document = document.get(cx.gc);
+                let body = cx.last_child(cx.last_child(document).unwrap()).unwrap();
+                let div = cx.first_child(body).unwrap();
+                cx.set_attribute(div, "class", class);
+            });
+            page.view.images_changed();
+            page.update(SIZE, 1.0);
+            fetched.extend(page.dom.take_image_fetches().into_iter().map(|f| f.key.url));
+        }
+        assert!(fetched.is_empty(), "{fetched:?}");
+        assert!(
+            page.view.awaited_backgrounds.is_empty(),
+            "{:?}",
+            page.view.awaited_backgrounds
+        );
+        assert_eq!(images_drawn(&page), 0);
+    }
+
+    /// Elements styled with a background while its image loads wait for
+    /// it with the first, each once, without asking for it again, and are
+    /// drawn as it comes; another image coming first leaves it waited for.
+    #[test]
+    fn backgrounds_styled_while_their_image_loads_wait_for_it() {
+        let mut page = Page::new(
+            "<!doctype html><style>.b { width: 20px; height: 10px; background-image: url(a.png) } \
+             .c { width: 20px; height: 10px; background-image: url(c.png) } \
+             .x { color: red }</style><body style='margin: 0'><div class=b></div><div class=c></div>",
+        );
+        let document = page.view.document.clone();
+        page.dom.mutate(|cx| {
+            cx.set_document_url(document.get(cx.gc), "https://example.test/");
+        });
+        page.update(SIZE, 1.0);
+        assert_eq!(page.dom.take_image_fetches().len(), 2);
+        // Another element of it, and the first styled again, as it loads.
+        page.dom.mutate(|cx| {
+            let document = document.get(cx.gc);
+            let body = cx.last_child(cx.last_child(document).unwrap()).unwrap();
+            let first = cx.first_child(body).unwrap();
+            cx.set_attribute(first, "class", "b x");
+            let other = cx.create_element(document, dom::QualName::html("div"));
+            cx.set_attribute(other, "class", "b");
+            cx.append_child(body, other).unwrap();
+        });
+        page.update(SIZE, 1.0);
+        assert!(page.dom.take_image_fetches().is_empty());
+        assert_eq!(
+            page.view.awaited_backgrounds["https://example.test/a.png"].len(),
+            2
+        );
+        let image = || {
+            dom::Image::Raster(
+                gfx::ImageData::new(vec![0u8; 4]),
+                gfx::Size {
+                    width: 2,
+                    height: 1,
+                },
+            )
+        };
+        page.dom
+            .mutate(|cx| cx.image_fetched("https://example.test/a.png", Some(image()), true));
+        page.view.images_changed();
+        page.update(SIZE, 1.0);
+        assert_eq!(images_drawn(&page), 2);
+        assert_eq!(
+            page.view.awaited_backgrounds.keys().collect::<Vec<_>>(),
+            ["https://example.test/c.png"]
+        );
+        page.dom
+            .mutate(|cx| cx.image_fetched("https://example.test/c.png", Some(image()), true));
+        page.view.images_changed();
+        page.update(SIZE, 1.0);
+        assert_eq!(images_drawn(&page), 3);
+        assert!(page.view.awaited_backgrounds.is_empty());
     }
 
     /// How many backgrounds the last paint filled with an SVG image's paint.
