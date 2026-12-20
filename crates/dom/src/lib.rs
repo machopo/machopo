@@ -391,9 +391,10 @@ pub struct Node {
     /// direct child used explicit `inherit`
     /// (`style::CHILD_HAS_EXPLICIT_INHERITANCE`): the byte is full.
     more: Cell<u8>,
-    /// Per-node style recalc scratch bits in the remaining 2-byte padding
-    /// (keeps `size_of::<Node>() == 56`): currently `style::LOCAL_RECALC`
-    /// (`StyleFlags::LOCAL_STYLE_RECALC`, Blink's `kLocalStyleChange`).
+    /// Per-node style recalc scratch bits, in the padding too (keeps
+    /// `size_of::<Node>() == 56`, one byte of it left): currently
+    /// `style::LOCAL_RECALC` (`StyleFlags::LOCAL_STYLE_RECALC`, Blink's
+    /// `kLocalStyleChange`).
     recalc: Cell<u8>,
     /// The bits of its subtree's attribute names and classes (`bloom`,
     /// Blink's `attribute_or_class_bloom_`): room the ring of previous

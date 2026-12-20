@@ -1,8 +1,9 @@
 //! The DOM's strings (Blink's `String` and `AtomicString`): immutable,
 //! shared by a reference count, outside the GC's heap, so that an engine
 //! can hold one past an operation. The count isn't atomic (Blink's
-//! `StringImpl`'s isn't either): a string is its thread's, not `Send`, so
-//! the compiler keeps every clone and drop on it. Where one ends is on it
+//! `StringImpl`'s is, as its threads share one atom table; here each
+//! thread has its own): a string is its thread's, not `Send`, so the
+//! compiler keeps every clone and drop on it. Where one ends is on it
 //! too: the heap objects that hold strings finalize on the heap's thread
 //! (`elise::LocalExternal`, which a `Send` value's `External` doesn't, its
 //! finalizer on the sweep's worker), and an engine copies a string into its
