@@ -401,6 +401,23 @@ pub fn is_javascript_mime_type(essence: &str) -> bool {
         .any(|known| known.eq_ignore_ascii_case(essence))
 }
 
+/// MIME Sniffing §4.3 JSON MIME type essences, ASCII case-insensitively:
+/// `application/json`, `text/json`, or any valid HTTP-token `*/*+json`.
+pub fn is_json_mime_type(essence: &str) -> bool {
+    let Some((ty, sub)) = essence.split_once('/') else {
+        return false;
+    };
+    if !is_http_token(ty) || !is_http_token(sub) {
+        return false;
+    }
+    ((ty.eq_ignore_ascii_case("application") || ty.eq_ignore_ascii_case("text"))
+        && sub.eq_ignore_ascii_case("json"))
+        || sub
+            .as_bytes()
+            .last_chunk::<5>()
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(b"+json"))
+}
+
 fn extract_mime_type_from_split(items: &[String]) -> Option<ParsedMimeType> {
     let mut mime_type: Option<ParsedMimeType> = None;
     let mut charset: Option<String> = None;
@@ -593,5 +610,42 @@ mod tests {
         )]))
         .unwrap();
         assert_eq!(p.essence, "text/event-stream");
+    }
+
+    #[test]
+    fn json_mime_type_matches_mime_sniffing_spec() {
+        for valid in [
+            "application/json",
+            "APPLICATION/JSON",
+            "text/json",
+            "Text/Json",
+            "text/html+json",
+            "image/svg+json",
+            "application/vnd.api+json",
+            "text/html+xml+json",
+            "application/+JSON",
+        ] {
+            assert!(is_json_mime_type(valid), "expected valid: {valid}");
+        }
+        for invalid in [
+            "",
+            "application/json+protobuf",
+            "text/x-json",
+            "text/json+blah",
+            "application/blahjson",
+            "image/json",
+            "text+json",
+            "json+json",
+            "text/json/json+json",
+            "text/html;+json",
+            "text/html+json+xml",
+            "text/javascript",
+            "/vnd.api+json",
+            "application/vnd api+json",
+            "application/vnd\"api\"+json",
+            "application/\x00vnd+json",
+        ] {
+            assert!(!is_json_mime_type(invalid), "expected invalid: {invalid}");
+        }
     }
 }

@@ -182,6 +182,7 @@ pub use blob::{
 pub use canvas::flush_dirty_placeholders;
 pub use computed_style::{computed_style_for_devtools, computed_values_for_devtools};
 pub use cookie::{CookieCall, CookieHost, CookieReply};
+pub use css_style_sheet::create_css_module_sheet;
 pub use declare::{
     Interface, InterfaceDesc, Member, MemberKind, Named, Param, TypeDesc, overload_interfaces,
     resolve_overload,
@@ -281,7 +282,7 @@ pub use lifecycle::{
 };
 pub use link_style::send_sheet_fetches;
 pub use location::call_remote_navigate;
-pub use media_query_list::report_media_query_changes;
+pub use media_query_list::{matches_media, report_media_query_changes};
 pub use menu_list::{
     PopupItem, PopupItemKind, PopupResult, can_keep_popup, popup_items, popup_menu_closed,
 };

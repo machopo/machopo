@@ -331,6 +331,7 @@ fn an_external_scripts_fetch() {
         referrer_policy: dom::ReferrerPolicy::StrictOriginWhenCrossOrigin,
         metadata: Default::default(),
         integrity: String::new(),
+        module: None,
     };
     assert_eq!(
         requests,
@@ -784,7 +785,13 @@ fn an_external_module_scripts_graph() {
     let roots = fetches(&mut engine);
     let requests: Vec<(&str, Option<ScriptCors>, bool)> = roots
         .iter()
-        .map(|fetch| (fetch.request.url.as_str(), fetch.request.cors, fetch.module))
+        .map(|fetch| {
+            (
+                fetch.request.url.as_str(),
+                fetch.request.cors,
+                fetch.module.is_some(),
+            )
+        })
         .collect();
     assert_eq!(
         requests,
@@ -1032,8 +1039,8 @@ fn a_modules_dynamic_imports_and_import_meta_resolve() {
 /// `<link rel=modulepreload>` (one of `rel`'s keywords, ASCII
 /// case-insensitively) connected: its module alone fetched (by CORS,
 /// `crossorigin`'s credentials), `load` once it came, `error` if it
-/// failed; again as its `href` changes (not for the same value); `as` not
-/// script-like: `error`, nothing fetched; one in a shadow tree, or out of
+/// failed; again as its `href` changes (not for the same value); unsupported
+/// `as`: `error`, nothing fetched; one in a shadow tree, or out of
 /// the document, is nothing. The module is in the map for a script after.
 #[test]
 fn module_preloads() {
@@ -1051,7 +1058,7 @@ fn module_preloads() {
          };
          document.body.appendChild(link('p.mjs', {crossorigin: 'use-credentials'}));
          document.body.appendChild(link('gone.mjs', {rel: 'preload ModulePreload'}));
-         document.body.appendChild(link('s.css', {as: 'style'}));
+         document.body.appendChild(link('p.png', {as: 'image'}));
          document.createElement('div').appendChild(link('out.mjs'));
          document.body.appendChild(document.createElement('div')).attachShadow({mode: 'open'}).appendChild(link('shadow.mjs'));
          window.changing = document.body.appendChild(link('first.mjs'));
@@ -1061,7 +1068,13 @@ fn module_preloads() {
     let preloads = fetches(&mut engine);
     let requests: Vec<(&str, Option<ScriptCors>, bool)> = preloads
         .iter()
-        .map(|fetch| (fetch.request.url.as_str(), fetch.request.cors, fetch.module))
+        .map(|fetch| {
+            (
+                fetch.request.url.as_str(),
+                fetch.request.cors,
+                fetch.module.is_some(),
+            )
+        })
         .collect();
     assert_eq!(
         requests,
@@ -1113,7 +1126,7 @@ fn module_preloads() {
     engine.run_due_tasks();
     assert_eq!(
         log(&mut engine),
-        "error s.css / load p.mjs / error gone.mjs / load second.mjs / p ran"
+        "error p.png / load p.mjs / error gone.mjs / load second.mjs / p ran"
     );
 }
 

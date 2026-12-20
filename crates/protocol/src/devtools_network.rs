@@ -21,7 +21,7 @@ pub fn resource_type(destination: RequestDestination) -> &'static str {
         | RequestDestination::Worker
         | RequestDestination::SharedWorker => "Script",
         RequestDestination::Report => "Ping",
-        RequestDestination::Empty => "Fetch",
+        RequestDestination::Json | RequestDestination::Empty => "Fetch",
     }
 }
 

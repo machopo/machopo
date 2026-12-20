@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>JSON &amp; CSS Modules Scenario</title>
+<link rel="modulepreload" as="json" href="data:application/json,%7B%22name%22%3A%22machopo%22%2C%22count%22%3A42%7D" media="all">
+<link rel="modulepreload" as="style" href="./json-css-modules-theme.css" media="all">
+<div id="box">Styled box</div>
+<p id="result">pending</p>
+<script type="importmap">
+{
+  "imports": {
+    "demo-cfg": "data:application/json,%7B%22name%22%3A%22machopo%22%2C%22count%22%3A42%7D",
+    "demo-theme": "./json-css-modules-theme.css"
+  }
+}
+</script>
+<script type="module">
+  import cfg from "demo-cfg" with { type: "json" };
+  import sheet from "demo-theme" with { type: "css" };
+
+  (async () => {
+    const dynCfg = await import("demo-cfg", { with: { type: "json" } });
+    const dynSheet = await import("./json-css-modules-theme.css", { with: { type: "css" } });
+    document.adoptedStyleSheets = [sheet];
+    const bg = getComputedStyle(document.getElementById("box")).backgroundColor;
+    const workerMsg = await new Promise((resolve, reject) => {
+      const w = new Worker("./json-css-modules-worker.js", { type: "module" });
+      w.onmessage = (e) => resolve(e.data);
+      w.onerror = (e) => reject(new Error(e.message || "worker error"));
+    });
+    document.getElementById("result").textContent =
+      `json=${cfg.name}:${cfg.count} sameJson=${cfg === dynCfg.default} css=${sheet instanceof CSSStyleSheet} sameCss=${sheet === dynSheet.default} bg=${bg} worker=${workerMsg}`;
+  })().catch((err) => {
+    document.getElementById("result").textContent = `ERR:${err.name}:${err.message}`;
+  });
+</script>

@@ -696,6 +696,7 @@ fn wasm_script_sri_verification() {
                 referrer_policy: dom::ReferrerPolicy::Default,
                 metadata: Default::default(),
                 integrity: integrity.clone(),
+                module: None,
             };
             cx.queue_parser_script(s, req, true);
         }
@@ -1083,6 +1084,7 @@ fn fetch_sri_in_dedicated_and_shared_worker() {
         fn start_module_fetch(
             &self,
             _: &url::Url,
+            _: dom::ModuleType,
             _: dom::ScriptCors,
             _: bool,
             _: Option<&url::Url>,

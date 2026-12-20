@@ -702,6 +702,7 @@ impl dom_api::WorkerGlobalHost for NoopWorkerHost {
     fn start_module_fetch(
         &self,
         _: &url::Url,
+        _: dom::ModuleType,
         _: dom::ScriptCors,
         _: bool,
         _: Option<&url::Url>,

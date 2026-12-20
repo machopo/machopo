@@ -60,6 +60,7 @@ mod indexed_query;
 mod info_front;
 mod inner_text;
 mod intersection_observers;
+mod json_css_modules;
 mod links;
 mod markup;
 mod media_queries;

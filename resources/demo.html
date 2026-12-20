@@ -1506,6 +1506,40 @@
         });
       })();
     </script>
+    <div class="script" id="json-css-modules-demo">
+      <p>JSON &amp; CSS Module Scripts (<code>with { type: "json" | "css" }</code> and
+         <code>document.adoptedStyleSheets</code>): click to import a <code>data:</code> JSON
+         config and a <code>data:</code> CSS module, adopt the stylesheet, and verify computed
+         styling and module identity.</p>
+      <p>
+        <button id="json-css-btn" type="button">Load JSON &amp; CSS Modules</button>
+        <span id="json-css-badge" style="padding: 2px 8px; margin-left: 8px;">Unstyled</span>
+      </p>
+      <p id="json-css-note">JSON &amp; CSS modules not loaded yet.</p>
+    </div>
+    <script>
+      (() => {
+        const note = document.getElementById("json-css-note");
+        const badge = document.getElementById("json-css-badge");
+        const jsonUrl =
+          'data:application/json,{"label":"JSON%20ready","count":3}';
+        const cssUrl =
+          "data:text/css,%23json-css-badge%20%7B%20background-color%3A%20rgb(22%2C%20163%2C%2074)%3B%20color%3A%20rgb(255%2C%20255%2C%20255)%3B%20%7D";
+        document.getElementById("json-css-btn").addEventListener("click", async () => {
+          const [j1, j2, c1, c2] = await Promise.all([
+            import(jsonUrl, { with: { type: "json" } }),
+            import(jsonUrl, { with: { type: "json" } }),
+            import(cssUrl, { with: { type: "css" } }),
+            import(cssUrl, { with: { type: "css" } }),
+          ]);
+          document.adoptedStyleSheets = [...document.adoptedStyleSheets, c1.default];
+          badge.textContent = j1.default.label;
+          const bg = getComputedStyle(badge).backgroundColor;
+          note.textContent =
+            `json=${j1.default.label}:${j1.default.count} sameJson=${j1.default === j2.default} css=${c1.default instanceof CSSStyleSheet} sameCss=${c1.default === c2.default} bg=${bg}`;
+        });
+      })();
+    </script>
     <div class="script" id="websocket-demo">
       <p>WebSocket API (<code>WebSocket</code> and <code>CloseEvent</code>): click to verify the
          constructors, readyState constants, synchronous URL fragment and duplicate subprotocol

@@ -198,6 +198,7 @@ pub trait WorkerGlobalHost {
     fn start_module_fetch(
         &self,
         url: &Url,
+        module_type: dom::ModuleType,
         credentials: dom::ScriptCors,
         outside: bool,
         importer: Option<&Url>,

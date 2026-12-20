@@ -409,7 +409,7 @@ pub struct SentScript {
     pub key: u64,
     pub document: crate::NodeId,
     pub charset: Option<String>,
-    pub module: bool,
+    pub module: Option<crate::ModuleType>,
     pub wasm: bool,
     /// What its document's policies were asked of besides its URL, asked
     /// again at each redirect.
@@ -506,7 +506,7 @@ impl<'gc> Cx<'_, 'gc> {
             }
             let sent = self.changes.sent_scripts.borrow_mut().remove(&request_id);
             if let Some(sent) = sent
-                && !sent.module
+                && sent.module.is_none()
             {
                 self.changes.scripts.forget_fetch(sent.key);
             }

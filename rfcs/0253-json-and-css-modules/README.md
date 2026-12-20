@@ -1,7 +1,7 @@
 # RFC 0253：JSON 與 CSS Module Scripts（`with { type: "json" | "css" }`）
 
 - 開始日期：2026-12-20
-- 狀態：🚧 已排程：2026-12-20（已決定的事項第 1 到 5 條）
+- 狀態：✅ 已完成：2026-12-20（實作平台：Linux x86_64；已決定的事項第 1 到 5 條；進度與驗收見 `progress.md`）
 - 細節：`details.md`
 - 進度和驗收：`progress.md`
 
@@ -71,7 +71,7 @@
 
 ### 1. V8 Synthetic Module（`crates/bindings`）
 
-2026-12-20 的看法：**採選項 1A**（`Strong` 持有 1 元素 `v8::Array` box 的 `v8::Global<v8::Array>`、`Linkage` 僅持有 `v8::Weak<v8::Array>`）。
+採用選項 1A（`Strong` 持有 1 元素 `v8::Array` box 的 `v8::Global<v8::Array>`、`Linkage` 僅持有 `v8::Weak<v8::Array>`）：
 
 - `crates/bindings/src/module_record.rs` 新增：
   - `ModuleRecords::compile_synthetic(&mut self, scope, url: &str, base_url: &str, default_export: v8::Local<'_, v8::Value>) -> Compiled`：
@@ -89,7 +89,7 @@
 
 ### 2. `ModuleType`、Module Map 鍵值與請求解析（`site` / `dom` / `dom_api`）
 
-2026-12-20 的看法：**採選項 2A**（`dom::ModuleType` 貫穿 `Modulator`、`ScriptFetch`、`SentScript`、`subresource::module_loaded` 與 `WorkerGlobalHost`，JSON 直接用 `v8::json::parse`，CSS 直接建 constructed `CssStyleSheet`）。
+採用選項 2A（`dom::ModuleType` 貫穿 `Modulator`、`ScriptRequest`、`ScriptFetch`、`SentScript`、`subresource::module_loaded` 與 `WorkerGlobalHost`，JSON 直接用 `v8::json::parse`，CSS 直接建 constructed `CssStyleSheet`）：
 
 - **`crates/site/src/mime.rs`**：新增 `is_json_mime_type(essence: &str) -> bool`，實作 MIME Sniffing §4.3：確認 `type/subtype` 兩段皆為合法 HTTP token，且為 `application/json`、`text/json`（ASCII 不分大小寫）或 `subtype` 以 `+json` 結尾（ASCII 不分大小寫）。（既有 `extract_mime_type` 已先拒絕含控制字元、分隔字元、空白或非 ASCII 的無效 `Content-Type`。）
 - **`crates/dom/src/script.rs` 與 `crates/dom/src/fetch.rs`**：
@@ -115,7 +115,7 @@
 - **JSON Module（`crates/dom_js/src/modules.rs`）**：
   - `Host::compile` 收到 `ModuleType::Json` 時，於 `self.context` 的 `ContextScope` + `TryCatch` 內以 `v8::String::new(tc, source)` 與 `v8::json::parse(tc, code)` 解析。
   - 解析成功：呼叫 `self.records.compile_synthetic(tc, url.as_str(), base_url.as_str(), value)`。
-  - 解析失敗：取出 `tc.exception()`（`SyntaxError`；若字串過大無例外則建 `RangeError`），呼叫 `self.records.compile_error(tc, base_url.as_str(), error)`。
+  - 解析失敗：取出 `tc.exception()`（`SyntaxError`；若字串過大無例外則建 `RangeError`），以 `v8::Private` 符號（`machopo:module:error_url`）附掛來源 URL（供 `listeners::Thrown::of` 在 V8 匿名內部 script 無 `resource_name` 時填入 `ErrorEvent.filename`，同時 `Thrown::of` 僅對具備字串 `resource_name` 的跨源 classic script 靜音為 `Script error.`），再呼叫 `self.records.compile_error(tc, base_url.as_str(), error)`。
 - **CSS Module（`crates/dom_api/src/css_style_sheet.rs` 與 `crates/dom_js/src/modules.rs`）**：
   - `dom_api::css_style_sheet` 新增 `create_css_module_sheet<'gc>(cx: &dom::Cx<'_, 'gc>, document: NodeRef<'gc>, source: &str, base_url: &Url) -> Gc<'gc, dom::CssStyleSheet>`：
     - 建立 `css::UrlContext`（以轉址後的 `base_url` 為 base，保留文件的 `for_document` URL，確保 `url('./image.png')` 依回應 URL 解析）。
@@ -125,7 +125,7 @@
 
 ### 4. 網路標頭、CSP、Mixed Content 與 Worker（`protocol` / `net` / `dom` / `dom_api` / `renderer`）
 
-2026-12-20 的看法：**採選項 3A**（在 `protocol::network::RequestDestination` 新增 `Json`，不觸動任何既有 IPC 訊息欄位或 Browser／Shell 邏輯）。
+採用選項 3A（在 `protocol::network::RequestDestination` 新增 `Json`，不觸動任何既有 IPC 訊息欄位或 Browser／Shell 邏輯）：
 
 - **`crates/protocol/src/network.rs` 與 `devtools_network.rs`**：
   - `RequestDestination` 新增 `Json` variant：
@@ -144,14 +144,14 @@
   - `dom_js/src/modules.rs` 與 `renderer/src/worker_thread.rs`（Worker JSON module）：
     - `WorkerGlobalHost::start_module_fetch` 與 `ModuleFetch` 攜帶 `dom::ModuleType`。
     - 網路 `RequestDestination`：`ModuleType::Json` 固定為 `RequestDestination::Json`（不論靜態 `outside` 或動態 `import()`，依 HTML §8.1.6.5 "module type to destination"）；`ModuleType::JavaScript` 維持 `outside` 用 `Worker`/`SharedWorker`、動態用 `Script`。
-    - CSP：動態 `import(..., { with: { type: "json" } })` 於 `dom_js` 檢查 worker 自身的 `connect-src`（`site::csp::RequestDestination::Empty`）與 `ResourceKind::Fetch`；靜態 `import ... with { type: "json" }`（`outside == true`）由 `OutsideCsp` 檢查建立者的 `connect-src` 與 Mixed Content（含轉址重檢）；回應到達時以 `crate::loader::module_loaded(&result, fetch.module_type)` 驗證 MIME。
+    - CSP：動態 `import(..., { with: { type: "json" } })` 於 `dom_js` 檢查 worker 自身的 `connect-src`（`site::csp::RequestDestination::Empty`）與 `ResourceKind::Fetch`；靜態 `import ... with { type: "json" }`（`outside == true`）由 `OutsideCsp` 檢查建立者的 `connect-src` 與 Mixed Content（含轉址重檢）；回應到達時於 `worker_thread.rs` 先結束 `module_fetches.borrow_mut().remove(&request_id)` 借用再呼叫 `engine.module_fetched`（避免微任務立即觸發下一筆動態 `import()` 時二次借用 `RefCell`），並以 `crate::loader::module_loaded(&result, fetch.module_type)` 驗證 MIME。
 
 ### 5. `<link rel="modulepreload">` 擴充（`dom` / `dom_js`）
 
-2026-12-20 的看法：**採選項 4A**（同時支援 `as="json"`、`as="style"` 與 `media` 屬性篩選）。
+採用選項 4A（同時支援 `as="json"`、`as="style"` 與 `media` 屬性篩選）：
 
 - `crates/dom_js/src/modules.rs` `preload()`：
-  - 先評估 `media` 屬性（若存在且非空）：透過 `state.layout` 取得文件的 `MediaEnvironment`，以 `css::media::MediaQueryList::parse(&media).matches(environment)` 判斷；不匹配時直接返回（不送請求，不派發 `load` 或 `error`，符合 HTML §4.6.6.11）。
+  - 先評估 `media` 屬性（若存在且非空）：透過 `dom_api::ApiCx::with_layouts` 呼叫 `dom_api::matches_media`，重用 `environment_for` 與 `css::media::MediaQueryList` 判斷；不匹配時直接返回（不送請求，不派發 `load` 或 `error`，符合 HTML §4.6.6.11）。
   - 依 `as` 屬性（ASCII 不分大小寫）決定 `ModuleType`：
     - 缺省、空字串、無效 destination 或 script-like destination（`script`、`worker`、`sharedworker`、`serviceworker`、`audioworklet`、`paintworklet`）→ `ModuleType::JavaScript`。
     - `"json"` → `ModuleType::Json`。
@@ -231,6 +231,5 @@
 ## 之後的可能
 
 - Text Module Scripts（`with { type: "text" }` 與 `<link rel="modulepreload" as="text">`）：有了 `dom::ModuleType` 與 `compile_synthetic` 底座後只需補一種 variant 與 `text/*` MIME 規則即可落地。
-- JSON module `parse-error-location.tentative.html` 錯誤檔名附帶（在 `ErrorEvent.filename` 填入發生語法錯誤的 `.json` URL）。
 - HTTP `Link: <...>; rel=modulepreload` 回應標頭與 Resource Timing（`PerformanceResourceTiming`）。
 - WebAssembly ESM Integration（`import ... from "./mod.wasm"`）與 `import defer`。

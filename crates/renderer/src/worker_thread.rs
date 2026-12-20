@@ -1225,14 +1225,23 @@ impl OutsideCsp {
     /// load fails by itself.
     #[cfg(test)]
     fn allows(&self, asked: &str, url: &str, redirected: bool) -> bool {
-        self.allows_with_pre_upgrade(asked, url, redirected, None)
+        self.allows_with_pre_upgrade(
+            site::csp::RequestDestination::Worker,
+            asked,
+            url,
+            redirected,
+            None,
+        )
     }
 
-    /// Like [`Self::allows`], supplying `pre_upgrade_url` when
-    /// `upgrade-insecure-requests` rewrote the request or redirect target so
-    /// `Report-Only` policies evaluate the pre-upgrade URL (W3C UIR §3.4).
+    /// Like [`Self::allows`], supplying `destination` (`Worker` for JavaScript
+    /// static imports, `Empty` / `connect-src` for JSON modules) and
+    /// `pre_upgrade_url` when `upgrade-insecure-requests` rewrote the request
+    /// or redirect target so `Report-Only` policies evaluate the pre-upgrade
+    /// URL (W3C UIR §3.4).
     fn allows_with_pre_upgrade(
         &self,
+        destination: site::csp::RequestDestination,
         asked: &str,
         url: &str,
         redirected: bool,
@@ -1248,7 +1257,7 @@ impl OutsideCsp {
         let pre_upgrade = pre_upgrade_url.and_then(|raw| url::Url::parse(raw).ok());
         let violations = site::csp::violations_of_request_with_pre_upgrade(
             &self.policies,
-            site::csp::RequestDestination::Worker,
+            destination,
             &site::csp::FetchMetadata::default(),
             &url,
             &asked,
@@ -1514,9 +1523,17 @@ impl GlobalHost {
     /// Module request `request_id` for `url`, which a policy refused
     /// before it was sent: after the tasks posted before, it fails as the
     /// browser refusing it would have answered (`ERR_BLOCKED_BY_CSP`).
-    fn refuse_module(&self, request_id: u64, url: &url::Url, outside: bool, code: NetErrorCode) {
+    fn refuse_module(
+        &self,
+        request_id: u64,
+        url: &url::Url,
+        module_type: dom::ModuleType,
+        outside: bool,
+        code: NetErrorCode,
+    ) {
         let fetch = ModuleFetch {
             url: url.as_str().to_owned(),
+            module_type,
             outside,
         };
         let earlier = self.module_fetches.borrow_mut().insert(request_id, fetch);
@@ -1699,6 +1716,7 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
     fn start_module_fetch(
         &self,
         url: &url::Url,
+        module_type: dom::ModuleType,
         credentials: dom::ScriptCors,
         outside: bool,
         importer: Option<&url::Url>,
@@ -1708,18 +1726,24 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         if self.shared.stopping() {
             return request_id;
         }
-        let destination = if outside {
-            match self.token {
+        let destination = match module_type {
+            dom::ModuleType::Json => RequestDestination::Json,
+            dom::ModuleType::Css => RequestDestination::Style,
+            dom::ModuleType::JavaScript if outside => match self.token {
                 WorkerToken::Dedicated(_) => RequestDestination::Worker,
                 WorkerToken::Shared(_) => RequestDestination::SharedWorker,
-            }
-        } else {
-            RequestDestination::Script
+            },
+            dom::ModuleType::JavaScript => RequestDestination::Script,
         };
         // A static import of its graph, its creator's policies' before it
         // is sent (its `import()`'s were its realm's, in its DOM).
         let mut effective_url = url.clone();
         if outside {
+            let outside_csp_dest = match module_type {
+                dom::ModuleType::Json => site::csp::RequestDestination::Empty,
+                dom::ModuleType::Css => site::csp::RequestDestination::Style,
+                dom::ModuleType::JavaScript => site::csp::RequestDestination::Worker,
+            };
             let mut pre_upgrade: Option<String> = None;
             if site::mixed_content::should_upgrade_insecure_request(
                 self.outside_csp.insecure_requests_policy,
@@ -1730,6 +1754,7 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
                 effective_url = upgraded;
             }
             if !self.outside_csp.allows_with_pre_upgrade(
+                outside_csp_dest,
                 effective_url.as_str(),
                 effective_url.as_str(),
                 false,
@@ -1738,6 +1763,7 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
                 self.refuse_module(
                     request_id,
                     &effective_url,
+                    module_type,
                     outside,
                     NetErrorCode::BlockedByCsp,
                 );
@@ -1751,6 +1777,7 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
                 self.refuse_module(
                     request_id,
                     &effective_url,
+                    module_type,
                     outside,
                     NetErrorCode::BlockedByMixedContent,
                 );
@@ -1759,6 +1786,7 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         }
         let fetch = ModuleFetch {
             url: effective_url.as_str().to_owned(),
+            module_type,
             outside,
         };
         let Ok(mut request) = ResourceRequest::try_new(effective_url.as_str(), destination) else {
@@ -1816,7 +1844,13 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         if self.shared.stopping() {
             return request_id;
         }
-        self.refuse_module(request_id, url, false, crate::loader::refusal_code(reason));
+        self.refuse_module(
+            request_id,
+            url,
+            dom::ModuleType::JavaScript,
+            false,
+            crate::loader::refusal_code(reason),
+        );
         request_id
     }
 
@@ -2058,9 +2092,8 @@ fn run(thread: WorkerThread) {
     // module worker's graph's root (JavaScript MIME type, whatever its URL).
     let main = match start.module {
         None => classic_worker_script(&result).map(MainScript::Classic),
-        Some(credentials) => {
-            crate::loader::module_loaded(&result).map(|root| MainScript::Module(root, credentials))
-        }
+        Some(credentials) => crate::loader::module_loaded(&result, dom::ModuleType::JavaScript)
+            .map(|root| MainScript::Module(root, credentials)),
     };
     let Some(main) = main else {
         owner.post(&scheduler, id, WorkerEvent::ScriptFailed);
@@ -2814,6 +2847,8 @@ impl WorkerFetch {
 struct ModuleFetch {
     /// What it asked for, which its redirects' violations name.
     url: String,
+    /// JavaScript, JSON, or CSS module script type.
+    module_type: dom::ModuleType,
     /// Of its module worker's graph (HTML's outside settings), not an
     /// `import()`'s.
     outside: bool,
@@ -3309,29 +3344,37 @@ fn run_worker_loop(
                     let fetch = fetches.borrow_mut().remove(&request_id);
                     if let Some(fetch) = fetch {
                         engine.fetch_response(fetch.id, crate::loader::fetched_response(&result));
-                    } else if module_fetches.borrow_mut().remove(&request_id).is_some() {
-                        let module = crate::loader::module_loaded(&result);
-                        // Its graph, if it was the last of it: its
-                        // `Worker`'s messages may come now.
-                        match engine.module_fetched(request_id, module) {
-                            Some(true) => {
-                                if !ran {
-                                    ran = true;
-                                    if !closing.get()
-                                        && let WorkerToken::Shared(token) = worker_token
-                                    {
-                                        start.tell(
-                                            to_browser,
-                                            RendererHostMsg::SharedWorkerStarted { worker: token },
-                                        );
+                    } else {
+                        // Drop the `RefMut` guard before calling `engine.module_fetched`
+                        // because settling a dynamic `import()` runs microtasks that may
+                        // synchronously start another module fetch and borrow `module_fetches`.
+                        let module_fetch = module_fetches.borrow_mut().remove(&request_id);
+                        if let Some(fetch) = module_fetch {
+                            let module = crate::loader::module_loaded(&result, fetch.module_type);
+                            // Its graph, if it was the last of it: its
+                            // `Worker`'s messages may come now.
+                            match engine.module_fetched(request_id, module) {
+                                Some(true) => {
+                                    if !ran {
+                                        ran = true;
+                                        if !closing.get()
+                                            && let WorkerToken::Shared(token) = worker_token
+                                        {
+                                            start.tell(
+                                                to_browser,
+                                                RendererHostMsg::SharedWorkerStarted {
+                                                    worker: token,
+                                                },
+                                            );
+                                        }
                                     }
                                 }
+                                Some(false) => {
+                                    failed = true;
+                                    break;
+                                }
+                                None => {}
                             }
-                            Some(false) => {
-                                failed = true;
-                                break;
-                            }
-                            None => {}
                         }
                     }
                 }
@@ -3470,28 +3513,46 @@ fn worker_redirect_received(
     insecure_scheme_was_upgraded: bool,
 ) {
     // What it asked for, whether its graph's static import (its creator's
-    // policies'), whether it is a `fetch()`/XHR (`Empty` destination), whether
-    // its response streams, and its Mixed Content resource kind.
+    // policies'), its CSP destination, whether its response streams, and its
+    // Mixed Content resource kind.
     let fetch = fetches.borrow().get(&request_id).map(|fetch| {
         let kind = if fetch.is_xhr {
             site::mixed_content::ResourceKind::Xhr
         } else {
             site::mixed_content::ResourceKind::Fetch
         };
-        (fetch.url.clone(), false, true, fetch.streaming, kind)
+        (
+            fetch.url.clone(),
+            false,
+            site::csp::RequestDestination::Empty,
+            fetch.streaming,
+            kind,
+        )
     });
     let asked = fetch.or_else(|| {
         module_fetches.borrow().get(&request_id).map(|module| {
-            (
-                module.url.clone(),
-                module.outside,
-                false,
-                false,
-                site::mixed_content::ResourceKind::Script,
-            )
+            let (csp_dest, kind) = match module.module_type {
+                dom::ModuleType::Json => (
+                    site::csp::RequestDestination::Empty,
+                    site::mixed_content::ResourceKind::Fetch,
+                ),
+                dom::ModuleType::Css => (
+                    site::csp::RequestDestination::Style,
+                    site::mixed_content::ResourceKind::Style,
+                ),
+                dom::ModuleType::JavaScript => (
+                    if module.outside {
+                        site::csp::RequestDestination::Worker
+                    } else {
+                        site::csp::RequestDestination::Script
+                    },
+                    site::mixed_content::ResourceKind::Script,
+                ),
+            };
+            (module.url.clone(), module.outside, csp_dest, false, kind)
         })
     });
-    let Some((asked, outside, is_fetch, streaming, kind)) = asked else {
+    let Some((asked, outside, csp_dest, streaming, kind)) = asked else {
         return;
     };
     let pre_upgrade = insecure_scheme_was_upgraded
@@ -3503,31 +3564,25 @@ fn worker_redirect_received(
         })
         .flatten();
     let refused_code = if outside {
-        if !outside_csp.allows_with_pre_upgrade(&asked, url, true, pre_upgrade.as_deref()) {
+        if !outside_csp.allows_with_pre_upgrade(csp_dest, &asked, url, true, pre_upgrade.as_deref())
+        {
             Some(NetErrorCode::BlockedByCsp)
         } else if !outside_csp.allows_mixed_content(&asked, url, true) {
             Some(NetErrorCode::BlockedByMixedContent)
         } else {
             None
         }
+    } else if !engine.csp_allows_redirect_with_pre_upgrade(
+        csp_dest,
+        &asked,
+        url,
+        pre_upgrade.as_deref(),
+    ) {
+        Some(NetErrorCode::BlockedByCsp)
+    } else if !engine.mixed_content_allows_redirect(kind, &asked, url) {
+        Some(NetErrorCode::BlockedByMixedContent)
     } else {
-        let destination = if is_fetch {
-            site::csp::RequestDestination::Empty
-        } else {
-            site::csp::RequestDestination::Script
-        };
-        if !engine.csp_allows_redirect_with_pre_upgrade(
-            destination,
-            &asked,
-            url,
-            pre_upgrade.as_deref(),
-        ) {
-            Some(NetErrorCode::BlockedByCsp)
-        } else if !engine.mixed_content_allows_redirect(kind, &asked, url) {
-            Some(NetErrorCode::BlockedByMixedContent)
-        } else {
-            None
-        }
+        None
     };
     let msg = if refused_code.is_none() {
         RendererHostMsg::FollowRedirect {
@@ -3635,7 +3690,7 @@ pub(crate) fn decode_classic_worker_script(result: &LoadResult) -> Option<(Strin
 /// JavaScript MIME type per HTML's "fetch a single module script") and decodes
 /// it as UTF-8 with BOM removal. Returns `(source, final_url)`.
 pub(crate) fn decode_module_worker_script(result: &LoadResult) -> Option<(String, url::Url)> {
-    let fetched = crate::loader::module_loaded(result)?;
+    let fetched = crate::loader::module_loaded(result, dom::ModuleType::JavaScript)?;
     Some((fetched.source, fetched.url))
 }
 
@@ -4497,9 +4552,30 @@ mod tests {
         let own = url::Url::parse("https://a.example/m.js").unwrap();
         let credentials = dom::ScriptCors::Anonymous;
         let policy = dom::ReferrerPolicy::Default;
-        let refused = host.start_module_fetch(&other, credentials, true, None, policy);
-        let sent = host.start_module_fetch(&own, credentials, true, None, policy);
-        let dynamic = host.start_module_fetch(&other, credentials, false, None, policy);
+        let refused = host.start_module_fetch(
+            &other,
+            dom::ModuleType::JavaScript,
+            credentials,
+            true,
+            None,
+            policy,
+        );
+        let sent = host.start_module_fetch(
+            &own,
+            dom::ModuleType::JavaScript,
+            credentials,
+            true,
+            None,
+            policy,
+        );
+        let dynamic = host.start_module_fetch(
+            &other,
+            dom::ModuleType::JavaScript,
+            credentials,
+            false,
+            None,
+            policy,
+        );
         let asked: Vec<_> = browser
             .try_iter()
             .filter_map(|routed| match routed.msg {
@@ -4594,6 +4670,331 @@ mod tests {
         assert_eq!(violation.disposition, site::csp::Disposition::Report);
     }
 
+    #[test]
+    fn worker_json_module_uses_json_destination_and_connect_src_csp() {
+        use dom_api::WorkerGlobalHost;
+
+        let (_to_renderer, _compositor, renderer) = crate::task_queue::channel();
+        let (to_browser, browser) =
+            crossbeam_channel::unbounded::<protocol::renderer::Routed<RendererHostMsg>>();
+        let mut host = worker_host(&renderer.scheduler, to_browser);
+        // Allow worker-src everywhere, restrict connect-src to 'self'.
+        host.outside_csp = Rc::new(OutsideCsp {
+            policies: policies(
+                "worker-src *; connect-src 'self'",
+                site::csp::Disposition::Enforce,
+            ),
+            prohibits_mixed_security_contexts: false,
+            insecure_requests_policy:
+                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
+            tell: OutsideCspTell::Owner {
+                owner: Owner::Main,
+                scheduler: renderer.scheduler.clone(),
+                id: 12,
+            },
+        });
+        let own = url::Url::parse("https://a.example/data.json").unwrap();
+        let other = url::Url::parse("https://other.example/data.json").unwrap();
+        let credentials = dom::ScriptCors::Anonymous;
+        let policy = dom::ReferrerPolicy::Default;
+
+        // Static JSON import to cross-origin is blocked by outside `connect-src`.
+        let refused = host.start_module_fetch(
+            &other,
+            dom::ModuleType::Json,
+            credentials,
+            true,
+            None,
+            policy,
+        );
+        // Static and dynamic same-origin JSON imports both use `RequestDestination::Json`.
+        let sent_static =
+            host.start_module_fetch(&own, dom::ModuleType::Json, credentials, true, None, policy);
+        let sent_dynamic = host.start_module_fetch(
+            &own,
+            dom::ModuleType::Json,
+            credentials,
+            false,
+            None,
+            policy,
+        );
+        let asked: Vec<_> = browser
+            .try_iter()
+            .filter_map(|routed| match routed.msg {
+                RendererHostMsg::FetchResource {
+                    request_id,
+                    request,
+                    ..
+                } => Some((request_id, request.destination)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                (sent_static, RequestDestination::Json),
+                (sent_dynamic, RequestDestination::Json),
+            ]
+        );
+        assert!(matches!(
+            host.tasks.try_next(|_| true),
+            Some(WorkerTask::Browser(msg)) if matches!(
+                &*msg,
+                RendererMsg::ResourceResponse { request_id, result: Err(error), .. }
+                    if *request_id == refused && error.code == NetErrorCode::BlockedByCsp
+            )
+        ));
+        let Some(crate::task_queue::MainThreadTask::Worker {
+            id: 12,
+            event: WorkerEvent::CspViolations(violations),
+        }) = renderer
+            .scheduler
+            .try_next(crate::task_queue::TaskQueues::ALL)
+        else {
+            panic!("expected outside connect-src violation");
+        };
+        assert_eq!(violations.len(), 1);
+        assert_eq!(
+            violations[0].effective_directive,
+            site::csp::Directive::ConnectSrc
+        );
+    }
+
+    #[test]
+    fn worker_reentrant_module_fetch_does_not_double_borrow() {
+        struct Reentrant {
+            host: Option<Box<dyn dom_api::WorkerGlobalHost>>,
+            step: u8,
+        }
+
+        impl WorkerEngine for Reentrant {
+            fn create_global(
+                &mut self,
+                _: dom_api::WorkerGlobalParams,
+                host: Box<dyn dom_api::WorkerGlobalHost>,
+            ) {
+                self.host = Some(host);
+            }
+
+            fn run_classic_script(&mut self, _: &ClassicScript<'_>) -> ScriptRunOutcome {
+                ScriptRunOutcome::Ran
+            }
+
+            fn run_module_graph(
+                &mut self,
+                _: &url::Url,
+                _: dom_api::module::FetchedModule,
+                credentials: dom::ScriptCors,
+            ) -> Option<bool> {
+                let first = url::Url::parse("https://a.test/first.json").unwrap();
+                self.host.as_ref().unwrap().start_module_fetch(
+                    &first,
+                    dom::ModuleType::Json,
+                    credentials,
+                    false,
+                    None,
+                    dom::ReferrerPolicy::Default,
+                );
+                None
+            }
+
+            fn module_fetched(
+                &mut self,
+                _: u64,
+                _: Option<dom_api::module::FetchedModule>,
+            ) -> Option<bool> {
+                self.step += 1;
+                if self.step == 1 {
+                    let second = url::Url::parse("https://a.test/second.json").unwrap();
+                    self.host.as_ref().unwrap().start_module_fetch(
+                        &second,
+                        dom::ModuleType::Json,
+                        dom::ScriptCors::Anonymous,
+                        false,
+                        None,
+                        dom::ReferrerPolicy::Default,
+                    );
+                    Some(true)
+                } else {
+                    self.host.as_ref().unwrap().close();
+                    None
+                }
+            }
+
+            fn post_message(&mut self, _: dom::SerializedMessage) {}
+            fn fetch_response(&mut self, _: u64, _: Result<dom_api::FetchedResponse, ()>) {}
+            fn set_task_waker(&mut self, _: dom::TaskWaker) {}
+            fn set_crypto_submitter(&mut self, _: dom::CryptoSubmitter) {}
+            fn crypto_ready(&mut self, _: u64, _: dom::CryptoOutcome) {}
+            fn set_websocket_ids(&mut self, _: dom::WebSocketIds) {}
+            fn set_websocket_submitter(&mut self, _: dom::WebSocketSubmitter) {}
+            fn queue_websocket_event(&mut self, _: u64, _: dom::WebSocketEvent) -> bool {
+                false
+            }
+            fn abort_all_websockets(&mut self) {}
+            fn set_event_source_submitter(&mut self, _: dom::EventSourceSubmitter) {}
+            fn event_source_response_head(
+                &mut self,
+                _: u64,
+                _: protocol::network::ResponseHead,
+            ) -> bool {
+                false
+            }
+            fn event_source_chunk(&mut self, _: u64, _: &[u8]) -> bool {
+                false
+            }
+            fn event_source_complete(&mut self, _: u64, _: Option<protocol::network::NetError>) {}
+            fn abort_all_event_sources(&mut self) {}
+            fn set_broadcast_channel_id_counter(
+                &mut self,
+                _: std::sync::Arc<base::AtomicSequenceNumber<u64>>,
+            ) {
+            }
+            fn set_broadcast_channel_submitter(&mut self, _: dom::BroadcastChannelSubmitter) {}
+            fn set_broadcast_channel_close_hook(&mut self, _: dom::BroadcastChannelCloseHook) {}
+            fn queue_broadcast_channel_delivery(
+                &mut self,
+                _: u64,
+                _: String,
+                _: std::sync::Arc<dom::BroadcastMessageData>,
+            ) -> bool {
+                false
+            }
+            fn abort_all_broadcast_channels(&mut self) {}
+            fn run_dom_task(&mut self, _: u64) -> bool {
+                false
+            }
+            fn port_messages_arrived(&mut self) {}
+            fn has_dom_task_due_for(&mut self, _: f64) -> bool {
+                false
+            }
+            fn terminator(&mut self) -> Box<dyn Fn() + Send> {
+                Box::new(|| {})
+            }
+            fn set_console_sink(&mut self, _: dom_api::ConsoleSink) {}
+            fn take_harness_results(&mut self) -> Option<String> {
+                None
+            }
+        }
+
+        fn make_reentrant(_: EngineSettings, _: dom::WorkerKind) -> Box<dyn WorkerEngine> {
+            Box::new(Reentrant {
+                host: None,
+                step: 0,
+            })
+        }
+
+        let scheduler = Arc::new(MainThreadScheduler::default());
+        let (to_browser, from_renderer) = crossbeam_channel::unbounded();
+        let to_browser: protocol::control_channel::BrowserSender = to_browser.into();
+        let mut workers = SharedWorkers::new(
+            Some(make_reentrant),
+            EngineSettings { web_tests: false },
+            Agent::default(),
+            WorkerFonts::new(true, Arc::new(SystemFontSource::None)),
+            Arc::new(CanvasEncoder::new(scheduler.clone())),
+            Arc::new(CryptoWorker::new(scheduler.clone())),
+            Arc::new(crate::blob::RendererBlobTransport::new(
+                to_browser.clone(),
+                scheduler.request_ids(),
+            )),
+            scheduler,
+            to_browser,
+        );
+        let token = SharedWorkerToken([9; 16]);
+        workers.create(SharedWorkerInit {
+            worker: token,
+            browser_request_id: 1,
+            request_url: "https://a.test/worker.mjs".to_owned(),
+            name: String::new(),
+            origin: "https://a.test".to_owned(),
+            owner_origin: "https://a.test".to_owned(),
+            opaque: false,
+            module: true,
+            credentials: protocol::network::CredentialsMode::SameOrigin,
+            result: Ok(protocol::network::ResourceResponse {
+                head: protocol::network::ResponseHead {
+                    url: "https://a.test/worker.mjs".to_owned(),
+                    mime_type: "text/javascript".to_owned(),
+                    ..*crate::body_collector::tests::head(&[])
+                },
+                encoded_body_length: 0,
+                body: protocol::BigBuffer::from_static(b""),
+            }),
+            body_pipe: None,
+            cross_origin_isolated: false,
+            is_secure_context: true,
+            prohibits_mixed_security_contexts: false,
+            insecure_requests_policy:
+                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
+            owner_insecure_requests_policy:
+                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
+            referrer_policy: protocol::network::ReferrerPolicy::Default,
+            owner_referrer_policy: protocol::network::ReferrerPolicy::Default,
+            response_referrer_policy: None,
+            content_security_policies: Default::default(),
+            owner_content_security_policies: Default::default(),
+        });
+
+        let wait_fetch = |expected_url: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                let routed = from_renderer
+                    .recv_timeout(left)
+                    .expect("expected FetchResource");
+                if let RendererHostMsg::FetchResource {
+                    request_id,
+                    request,
+                    ..
+                } = routed.msg
+                {
+                    assert_eq!(request.url, expected_url);
+                    assert_eq!(request.destination, RequestDestination::Json);
+                    return request_id;
+                }
+            }
+        };
+
+        let first_id = wait_fetch("https://a.test/first.json");
+        let tasks = workers.running[&token].tasks.clone();
+        post_task(
+            &tasks,
+            WorkerTask::Browser(Box::new(RendererMsg::ResourceResponse {
+                request_id: first_id,
+                worker: Some(WorkerToken::Shared(token)),
+                result: Ok(protocol::network::ResourceResponse {
+                    head: protocol::network::ResponseHead {
+                        url: "https://a.test/first.json".to_owned(),
+                        mime_type: "application/json".to_owned(),
+                        ..*crate::body_collector::tests::head(&[])
+                    },
+                    encoded_body_length: 2,
+                    body: protocol::BigBuffer::from_static(b"{}"),
+                }),
+            })),
+        );
+
+        let second_id = wait_fetch("https://a.test/second.json");
+        post_task(
+            &tasks,
+            WorkerTask::Browser(Box::new(RendererMsg::ResourceResponse {
+                request_id: second_id,
+                worker: Some(WorkerToken::Shared(token)),
+                result: Ok(protocol::network::ResourceResponse {
+                    head: protocol::network::ResponseHead {
+                        url: "https://a.test/second.json".to_owned(),
+                        mime_type: "application/json".to_owned(),
+                        ..*crate::body_collector::tests::head(&[])
+                    },
+                    encoded_body_length: 2,
+                    body: protocol::BigBuffer::from_static(b"{}"),
+                }),
+            })),
+        );
+        workers.terminate_all();
+    }
+
     /// An engine whose policies refuse any redirect off `https://a.example`,
     /// recording what it was asked.
     #[derive(Default)]
@@ -4662,6 +5063,7 @@ mod tests {
         ]));
         let module = |url: &str, outside| ModuleFetch {
             url: url.to_owned(),
+            module_type: dom::ModuleType::JavaScript,
             outside,
         };
         let modules = RefCell::new(HashMap::from([
@@ -4935,6 +5337,7 @@ mod tests {
             3,
             ModuleFetch {
                 url: "https://a.example/m.js".to_owned(),
+                module_type: dom::ModuleType::JavaScript,
                 outside: true,
             },
         )]);
@@ -5144,6 +5547,7 @@ mod tests {
             2,
             ModuleFetch {
                 url: "https://a.example/s.js".to_owned(),
+                module_type: dom::ModuleType::JavaScript,
                 outside: true,
             },
         )]));
@@ -5256,6 +5660,7 @@ mod tests {
         let insecure_mod = url::Url::parse("http://a.example/static.js").unwrap();
         let id = host.start_module_fetch(
             &insecure_mod,
+            dom::ModuleType::JavaScript,
             dom::ScriptCors::Anonymous,
             true,
             None,
@@ -5320,6 +5725,7 @@ mod tests {
             51,
             ModuleFetch {
                 url: "https://a.example/mod.js".to_owned(),
+                module_type: dom::ModuleType::JavaScript,
                 outside: true,
             },
         )]));

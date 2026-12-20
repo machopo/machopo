@@ -20,6 +20,8 @@ pub enum RequestDestination {
     Image,
     Font,
     Script,
+    /// A JSON module script (`with { type: "json" }`, Fetch's `json`).
+    Json,
     /// A dedicated worker's script (Fetch's `worker`).
     Worker,
     /// A shared worker's script (Fetch's `sharedworker`).
@@ -39,7 +41,10 @@ impl RequestDestination {
     /// opaque contexts).
     #[must_use]
     pub const fn allows_cross_origin_referrer(self) -> bool {
-        matches!(self, Self::Style | Self::Image | Self::Font | Self::Script)
+        matches!(
+            self,
+            Self::Style | Self::Image | Self::Font | Self::Script | Self::Json
+        )
     }
 
     /// Fetch request destination string for COEP `corp` reports (unlike
@@ -53,6 +58,7 @@ impl RequestDestination {
             Self::Image => "image",
             Self::Font => "font",
             Self::Script => "script",
+            Self::Json => "json",
             Self::Worker => "worker",
             Self::SharedWorker => "sharedworker",
             Self::Report => "report",
@@ -1712,12 +1718,14 @@ mod post_data_tests {
             RequestDestination::Image,
             RequestDestination::Font,
             RequestDestination::Script,
+            RequestDestination::Json,
         ] {
             assert!(
                 allowed.allows_cross_origin_referrer(),
                 "{allowed:?} should allow cross-origin referrer (CSS / module imports)"
             );
         }
+        assert_eq!(RequestDestination::Json.as_report_str(), "json");
         for locked in [
             RequestDestination::Empty,
             RequestDestination::Document,

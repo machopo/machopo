@@ -1094,6 +1094,7 @@ fn worker_import_meta_resolve_keeps_url_like_and_spec_properties() {
         fn start_module_fetch(
             &self,
             _: &url::Url,
+            _: dom::ModuleType,
             _: dom::ScriptCors,
             _: bool,
             _: Option<&url::Url>,

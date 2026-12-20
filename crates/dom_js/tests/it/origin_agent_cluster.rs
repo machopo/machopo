@@ -182,6 +182,7 @@ fn window_origin_agent_cluster_reflects_commit_and_is_absent_on_worker() {
         fn start_module_fetch(
             &self,
             _: &url::Url,
+            _: dom::ModuleType,
             _: dom::ScriptCors,
             _: bool,
             _: Option<&url::Url>,

@@ -31,6 +31,11 @@ struct Strong {
     record: Option<v8::Global<v8::Module>>,
     parse_error: Option<v8::Global<v8::Value>>,
     error_to_rethrow: Option<v8::Global<v8::Value>>,
+    /// Single-element JS array boxing a synthetic module's `default` export
+    /// value (kept alive for the realm's lifetime so `Linked::synthetic_export`'s
+    /// weak reference stays valid, including for primitives like `null`,
+    /// booleans, and Smis).
+    _synthetic_export: Option<v8::Global<v8::Array>>,
 }
 
 /// The context's slot: what the callbacks look up, by the record.
@@ -61,6 +66,10 @@ struct Linked {
     requests: Vec<Request>,
     /// The module each request resolved to, once the embedder says.
     resolved: Vec<usize>,
+    /// Weak reference to [`Strong::synthetic_export`], read once by
+    /// `evaluate_synthetic_module` without placing a strong `v8::Global` root
+    /// in the context's slot.
+    synthetic_export: Option<v8::Weak<v8::Array>>,
 }
 
 impl Linkage {
@@ -195,12 +204,14 @@ impl ModuleRecords {
                 record: None,
                 parse_error: Some(v8::Global::new(tc, error)),
                 error_to_rethrow: None,
+                _synthetic_export: None,
             });
             self.linkage.borrow_mut().modules.push(Linked {
                 record: None,
                 url: base_url.to_owned(),
                 requests: Vec::new(),
                 resolved: Vec::new(),
+                synthetic_export: None,
             });
             return Compiled {
                 module,
@@ -212,6 +223,7 @@ impl ModuleRecords {
             record: Some(v8::Global::new(tc, record)),
             parse_error: None,
             error_to_rethrow: None,
+            _synthetic_export: None,
         });
         let weak = v8::Weak::new(tc, record);
         let mut linkage = self.linkage.borrow_mut();
@@ -220,6 +232,7 @@ impl ModuleRecords {
             url: base_url.to_owned(),
             requests: requests.clone(),
             resolved: Vec::new(),
+            synthetic_export: None,
         });
         linkage
             .by_hash
@@ -229,6 +242,82 @@ impl ModuleRecords {
         Compiled {
             module,
             requests: Some(requests),
+        }
+    }
+
+    /// Creates a V8 Synthetic Module with a single `"default"` export bound to
+    /// `default_export` on evaluation (Blink's
+    /// `ValueWrapperSyntheticModuleScript`, for JSON and CSS module scripts).
+    pub fn compile_synthetic(
+        &mut self,
+        scope: &mut v8::PinScope<'_, '_>,
+        url: &str,
+        base_url: &str,
+        default_export: v8::Local<'_, v8::Value>,
+    ) -> Compiled {
+        let _span = trace_event::trace_event!("ModuleRecords::compile_synthetic", url);
+        let module_name = v8::String::new(scope, url).unwrap_or_else(|| v8::String::empty(scope));
+        let default_name = v8::String::new(scope, "default").expect("a short string");
+        let record = v8::Module::create_synthetic_module(
+            scope,
+            module_name,
+            &[default_name],
+            evaluate_synthetic_module,
+        );
+        let boxed = v8::Array::new_with_elements(scope, &[default_export]);
+        let module = self.modules.len();
+        self.modules.push(Strong {
+            record: Some(v8::Global::new(scope, record)),
+            parse_error: None,
+            error_to_rethrow: None,
+            _synthetic_export: Some(v8::Global::new(scope, boxed)),
+        });
+        let weak_record = v8::Weak::new(scope, record);
+        let weak_export = v8::Weak::new(scope, boxed);
+        let mut linkage = self.linkage.borrow_mut();
+        linkage.modules.push(Linked {
+            record: Some(weak_record),
+            url: base_url.to_owned(),
+            requests: Vec::new(),
+            resolved: Vec::new(),
+            synthetic_export: Some(weak_export),
+        });
+        linkage
+            .by_hash
+            .entry(record.get_identity_hash().get())
+            .or_default()
+            .push(module);
+        Compiled {
+            module,
+            requests: Some(Vec::new()),
+        }
+    }
+
+    /// Records a module that failed to parse before a V8 module record could
+    /// be created (for example, invalid JSON in a JSON module script).
+    pub fn compile_error(
+        &mut self,
+        scope: &mut v8::PinScope<'_, '_>,
+        base_url: &str,
+        error: v8::Local<'_, v8::Value>,
+    ) -> Compiled {
+        let module = self.modules.len();
+        self.modules.push(Strong {
+            record: None,
+            parse_error: Some(v8::Global::new(scope, error)),
+            error_to_rethrow: None,
+            _synthetic_export: None,
+        });
+        self.linkage.borrow_mut().modules.push(Linked {
+            record: None,
+            url: base_url.to_owned(),
+            requests: Vec::new(),
+            resolved: Vec::new(),
+            synthetic_export: None,
+        });
+        Compiled {
+            module,
+            requests: None,
         }
     }
 
@@ -567,6 +656,36 @@ fn attributes(
     keys.zip(values)
         .map(|(key, value)| (string(scope, key), string(scope, value)))
         .collect()
+}
+
+/// V8's `SyntheticModuleEvaluationSteps` (Blink's
+/// `ValueWrapperSyntheticModuleScript::EvaluationSteps`): binds the module's
+/// boxed value to its `"default"` export and returns an already-resolved
+/// promise so `Module::evaluate` uniformly returns a `v8::Promise` for both
+/// static dependencies and dynamic `import()` roots.
+fn evaluate_synthetic_module<'s>(
+    context: v8::Local<'s, v8::Context>,
+    module: v8::Local<'s, v8::Module>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    // SAFETY: V8 calls this synchronously on the isolate's thread, inside
+    // `Module::evaluate` in `context` (which `Evaluation::evaluate` called
+    // with a scope of it), so a callback scope may be opened on it.
+    v8::callback_scope!(unsafe scope, context);
+    let value = context.get_slot::<RefCell<Linkage>>().and_then(|linkage| {
+        let linkage = linkage.borrow();
+        let index = linkage.find(scope, module)?;
+        let boxed = linkage.modules[index]
+            .synthetic_export
+            .as_ref()?
+            .to_local(scope)?;
+        boxed.get_index(scope, 0)
+    })?;
+    let default_name = v8::String::new(scope, "default").expect("a short string");
+    module.set_synthetic_module_export(scope, default_name, value)?;
+    let resolver = v8::PromiseResolver::new(scope)?;
+    let undefined = v8::undefined(scope).into();
+    resolver.resolve(scope, undefined)?;
+    Some(resolver.get_promise(scope).into())
 }
 
 /// V8's `ResolveModuleCallback` (Blink's `ModuleRecord::ResolveModuleCallback`

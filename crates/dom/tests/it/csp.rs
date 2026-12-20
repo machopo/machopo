@@ -784,7 +784,7 @@ fn a_sent_requests_redirects_are_asked_by_what_it_is_for() {
             key: 7,
             document,
             charset: None,
-            module: false,
+            module: None,
             wasm: false,
             metadata: carried.clone(),
             integrity: String::new(),

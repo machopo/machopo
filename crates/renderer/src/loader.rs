@@ -607,8 +607,11 @@ pub(crate) fn sync_xhr_outcome(result: LoadResult) -> dom_api::SyncXhrOutcome {
 
 /// A module's response as HTML's "fetch a single module script" takes it
 /// (`dom_api::subresource::module_loaded`).
-pub(crate) fn module_loaded(result: &LoadResult) -> Option<dom_api::module::FetchedModule> {
-    dom_api::subresource::module_loaded(&subresource(result, ""), "")
+pub(crate) fn module_loaded(
+    result: &LoadResult,
+    module_type: dom::ModuleType,
+) -> Option<dom_api::module::FetchedModule> {
+    dom_api::subresource::module_loaded(&subresource(result, ""), "", module_type)
         .ok()
         .flatten()
 }

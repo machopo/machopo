@@ -299,7 +299,8 @@ pub use resize::{
 };
 pub use screen::{BarProp, BarPropKind, Screen};
 pub use script::{
-    LoadedScript, PendingScript, ReadyScript, ScriptCors, ScriptFetch, ScriptRequest, ScriptResult,
+    LoadedScript, ModuleType, PendingScript, ReadyScript, ScriptCors, ScriptFetch, ScriptRequest,
+    ScriptResult,
 };
 pub use select::{ListBox, ListBoxState, Output, PopupRequest};
 pub use selection::Selection;

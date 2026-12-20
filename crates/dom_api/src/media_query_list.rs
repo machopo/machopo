@@ -44,6 +44,17 @@ pub(crate) fn environment_for<'gc>(
     found.unwrap_or_else(|| MediaEnvironment::new(0.0, 0.0, 1.0))
 }
 
+/// Whether `query` matches `document`'s current media environment (used by
+/// `<link rel="modulepreload" media="...">`). An empty or whitespace-only query
+/// always matches.
+pub fn matches_media<'gc>(cx: &ApiCx<'_, 'gc>, document: NodeRef<'gc>, query: &str) -> bool {
+    let queries = MediaQueryList::parse(query);
+    if queries.is_empty() {
+        return true;
+    }
+    queries.matches(&environment_for(cx, document, queries.uses_font_metrics()))
+}
+
 /// `window.matchMedia(query)`: a new list of the window's document, with
 /// the queries `query` parses into and their result now.
 pub(crate) fn match_media<'gc>(

@@ -2157,6 +2157,7 @@ fn mixed_content_blocks_worker_import_scripts_fetch_and_dynamic_import() {
         fn start_module_fetch(
             &self,
             _: &url::Url,
+            _: dom::ModuleType,
             _: dom::ScriptCors,
             _: bool,
             _: Option<&url::Url>,
@@ -2435,6 +2436,7 @@ fn upgrade_insecure_requests_upgrades_window_and_worker_apis_and_reports_pre_upg
         fn start_module_fetch(
             &self,
             url: &url::Url,
+            _: dom::ModuleType,
             _: dom::ScriptCors,
             _: bool,
             _: Option<&url::Url>,

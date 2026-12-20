@@ -160,6 +160,7 @@ pub fn prepare_wasm_script<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>) -> Prepa
         referrer_policy,
         metadata: fetch_metadata(cx, script, flags.parser_inserted, &integrity),
         integrity,
+        module: None,
     })
 }
 
@@ -332,6 +333,7 @@ fn prepare_with<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>, flags: &mut ScriptF
         referrer_policy,
         metadata: fetch_metadata(cx, script, flags.parser_inserted, &integrity),
         integrity,
+        module: None,
     };
     // HTML's step that picks the list it waits in.
     if flags.parser_inserted && !is_async {
@@ -810,7 +812,7 @@ pub fn send_script_fetches_for(
             &fetch.initiator,
         );
         origin.referrer = match fetch.importer.as_deref() {
-            Some(importer) if fetch.module => {
+            Some(importer) if fetch.module.is_some() => {
                 if url::Url::parse(importer)
                     .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
                 {
@@ -830,30 +832,36 @@ pub fn send_script_fetches_for(
             }),
         };
         origin.referrer_policy = fetch.request.referrer_policy;
+        let (csp_destination, resource_kind) = match fetch.module {
+            Some(dom::ModuleType::Json) => (
+                site::csp::RequestDestination::Empty,
+                site::mixed_content::ResourceKind::Fetch,
+            ),
+            Some(dom::ModuleType::Css) => (
+                site::csp::RequestDestination::Style,
+                site::mixed_content::ResourceKind::Style,
+            ),
+            Some(dom::ModuleType::JavaScript) | None => (
+                site::csp::RequestDestination::Script,
+                site::mixed_content::ResourceKind::Script,
+            ),
+        };
         let (mut fetch_request, refusal) = (fetch.request, None);
         let refusal = dom.read(|cx| {
             let document = cx.node_by_id(fetch.document)?;
             let at = dom::CspContext::document(document);
-            let prepared = cx.prepare_request_url(
-                at,
-                site::mixed_content::ResourceKind::Script,
-                &fetch_request.url,
-            );
+            let prepared = cx.prepare_request_url(at, resource_kind, &fetch_request.url);
             fetch_request.url = prepared.url;
             origin.upgrade_if_insecure = prepared.upgrade_if_insecure;
             if !cx.csp_allows_request_with_pre_upgrade(
                 at,
-                site::csp::RequestDestination::Script,
+                csp_destination,
                 &fetch_request.metadata,
                 &fetch_request.url,
                 prepared.pre_upgrade_url.as_deref(),
             ) {
                 Some(dom::RefusalReason::Csp)
-            } else if !cx.mixed_content_allows_request(
-                at,
-                site::mixed_content::ResourceKind::Script,
-                &fetch_request.url,
-            ) {
+            } else if !cx.mixed_content_allows_request(at, resource_kind, &fetch_request.url) {
                 Some(dom::RefusalReason::MixedContent)
             } else {
                 refusal

@@ -501,6 +501,7 @@ impl WorkerGlobalHost for NoopWorkerHost {
     fn start_module_fetch(
         &self,
         _url: &url::Url,
+        _module_type: dom::ModuleType,
         _credentials: dom::ScriptCors,
         _outside: bool,
         _referrer: Option<&url::Url>,

@@ -7833,8 +7833,12 @@ impl dom_api::LoadSink for RendererLoadSink {
             return Some(request_id);
         }
         let request_origin = request_origin?;
-        let Ok(mut request) = ResourceRequest::try_new(&script.url, RequestDestination::Script)
-        else {
+        let destination = match script.module {
+            Some(dom::ModuleType::Json) => RequestDestination::Json,
+            Some(dom::ModuleType::Css) => RequestDestination::Style,
+            Some(dom::ModuleType::JavaScript) | None => RequestDestination::Script,
+        };
+        let Ok(mut request) = ResourceRequest::try_new(&script.url, destination) else {
             self.request_urls
                 .sent_by_sink(request_id, self.local_root, false);
             self.scheduler.post_request_failed(request_id, "");
@@ -7843,7 +7847,7 @@ impl dom_api::LoadSink for RendererLoadSink {
         request.initiator = Some(request_origin.to_owned());
         request.referrer = crate::loader::sanitize_referrer_for_request(
             origin.referrer.as_deref(),
-            RequestDestination::Script,
+            destination,
             Some(request_origin),
         );
         request.referrer_policy = origin.referrer_policy;

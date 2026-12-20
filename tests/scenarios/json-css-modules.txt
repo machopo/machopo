@@ -1,0 +1,14 @@
+# about:demo's inline JSON & CSS Module Scripts panel (data: JSON/CSS modules,
+# adoptedStyleSheets styling, and module identity) plus a loopback HTTP page
+# exercising modulepreload (as="json"|"style" with media), Import Map bare
+# specifiers, static/dynamic JSON and CSS module imports, and Worker JSON
+# support / CSS rejection.
+window size=800x1000
+navigate about:demo
+wait-loaded
+scroll-to #json-css-modules-demo
+click #json-css-btn
+wait-text #json-css-note "json=JSON ready:3 sameJson=true css=true sameCss=true bg=rgb(22, 163, 74)"
+navigate-site a.test pages/json-css-modules.html
+wait-loaded
+wait-text #result "json=machopo:42 sameJson=true css=true sameCss=true bg=rgb(37, 99, 235) worker=machopo:42:TypeError"

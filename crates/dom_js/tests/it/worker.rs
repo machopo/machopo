@@ -109,6 +109,7 @@ impl WorkerGlobalHost for Host {
     fn start_module_fetch(
         &self,
         url: &url::Url,
+        _: dom::ModuleType,
         credentials: dom::ScriptCors,
         outside: bool,
         _: Option<&url::Url>,

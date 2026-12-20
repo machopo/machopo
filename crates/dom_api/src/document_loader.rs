@@ -566,12 +566,12 @@ pub fn script_fetched(
             note_load_failed(engine.dom_mut(), document, subresource::failed_url(result));
         }
     };
-    if sent.module {
+    if let Some(module_type) = sent.module {
         let module = unwrap_loaded(
             engine.as_mut(),
             document,
             result,
-            subresource::module_loaded(result, &sent.integrity),
+            subresource::module_loaded(result, &sent.integrity, module_type),
         );
         if module.is_none() {
             note_failed(engine.as_mut());

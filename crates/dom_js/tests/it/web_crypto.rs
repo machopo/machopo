@@ -125,6 +125,7 @@ fn secure_context_gates_subtle_interfaces_and_digest_in_workers() {
         fn start_module_fetch(
             &self,
             _: &url::Url,
+            _: dom::ModuleType,
             _: dom::ScriptCors,
             _: bool,
             _: Option<&url::Url>,

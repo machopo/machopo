@@ -143,18 +143,24 @@ pub fn wasm_loaded(
 
 /// A module's response as HTML's "fetch a single module script" and W3C SRI
 /// take it: `Ok(None)` for a failed load, a status that isn't ok, or a MIME
-/// type that isn't JavaScript's; `Err(console_message)` when blocked by
-/// Subresource Integrity; else its text, UTF-8, and its URL after redirects
-/// (its base URL).
+/// type that doesn't match `module_type` (JavaScript essence, MIME Sniffing
+/// §4.3 JSON MIME type, or strict `text/css`); `Err(console_message)` when
+/// blocked by Subresource Integrity; else its text, decoded as UTF-8 with only
+/// a leading UTF-8 BOM stripped, and its URL after redirects (its base URL).
 pub fn module_loaded(
     result: &SubresourceResult<'_>,
     integrity: &str,
+    module_type: dom::ModuleType,
 ) -> Result<Option<crate::module::FetchedModule>, String> {
     let Ok(response) = result.as_ref() else {
         return Ok(None);
     };
-    if !(200..300).contains(&response.status) || !crate::is_javascript_mime_type(response.mime_type)
-    {
+    let mime_ok = match module_type {
+        dom::ModuleType::JavaScript => crate::is_javascript_mime_type(response.mime_type),
+        dom::ModuleType::Json => site::mime::is_json_mime_type(response.mime_type),
+        dom::ModuleType::Css => response.mime_type.eq_ignore_ascii_case("text/css"),
+    };
+    if !(200..300).contains(&response.status) || !mime_ok {
         return Ok(None);
     }
     check_subresource_integrity(response, integrity)?;
@@ -395,9 +401,58 @@ mod tests {
             .is_some()
         );
         assert!(
-            module_loaded(&response(200, "text/javascript", false, false), &sha512)
-                .unwrap()
-                .is_some()
+            module_loaded(
+                &response(200, "text/javascript", false, false),
+                &sha512,
+                dom::ModuleType::JavaScript
+            )
+            .unwrap()
+            .is_some()
+        );
+        assert!(
+            module_loaded(
+                &response(200, "application/json", false, false),
+                &sha512,
+                dom::ModuleType::Json
+            )
+            .unwrap()
+            .is_some()
+        );
+        assert!(
+            module_loaded(
+                &response(200, "application/vnd.api+json", false, false),
+                "",
+                dom::ModuleType::Json
+            )
+            .unwrap()
+            .is_some()
+        );
+        assert!(
+            module_loaded(
+                &response(200, "text/javascript", false, false),
+                "",
+                dom::ModuleType::Json
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            module_loaded(
+                &response(200, "text/css", false, false),
+                &sha512,
+                dom::ModuleType::Css
+            )
+            .unwrap()
+            .is_some()
+        );
+        assert!(
+            module_loaded(
+                &response(200, "application/css", false, false),
+                "",
+                dom::ModuleType::Css
+            )
+            .unwrap()
+            .is_none()
         );
         assert!(
             wasm_loaded(&response(200, "application/wasm", false, false), &sha256)
@@ -447,7 +502,8 @@ mod tests {
         assert!(
             module_loaded(
                 &response(200, "text/javascript", false, false),
-                &stronger_bad
+                &stronger_bad,
+                dom::ModuleType::JavaScript
             )
             .is_err()
         );

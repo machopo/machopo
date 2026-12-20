@@ -290,8 +290,9 @@ fn import_meta_url_is_the_modules_url() {
     );
 }
 
-/// A realm's modules hold its context until they go: dropping both lets V8
-/// collect the context, and what only a module's environment held.
+/// A realm's modules (including synthetic modules whose boxed default export
+/// references the realm's global) hold its context until they go: dropping both
+/// lets V8 collect the context, and what only a module's environment held.
 #[test]
 fn modules_go_with_their_realm() {
     let mut modules = Modules::new();
@@ -299,8 +300,25 @@ fn modules_go_with_their_realm() {
         "main",
         "const held = { big: new Array(1000).fill(1) }; export function get() { return held; }",
     )]);
+    {
+        let isolate = modules.data.isolate();
+        v8::scope_with_context!(let scope, isolate, modules.state.context());
+        let obj = v8::Object::new(scope);
+        let key = v8::String::new(scope, "g").unwrap();
+        let global = scope.get_current_context().global(scope);
+        obj.set(scope, key.into(), global.into());
+        let compiled = modules.records.compile_synthetic(
+            scope,
+            "https://a.test/data.json",
+            "https://a.test/data.json",
+            obj.into(),
+        );
+        modules.urls.insert("json".into(), compiled.module);
+    }
     modules.link("main", None);
     assert_eq!(modules.run("main"), "fulfilled");
+    modules.link("json", None);
+    assert_eq!(modules.run("json"), "fulfilled");
     let context = v8::Weak::new(modules.data.isolate(), modules.state.context());
     let Modules {
         records,
@@ -431,4 +449,150 @@ fn import_meta_resolve_has_spec_properties_and_is_not_a_constructor() {
         out,
         "function|resolve|1|false|true|https://a.test/mod.mjs::ok|true"
     );
+}
+
+#[test]
+fn synthetic_module_supports_static_dynamic_primitives_and_identity() {
+    let mut modules = Modules::new();
+    let (obj_mod, null_mod, smi_mod, err_mod) = {
+        let isolate = modules.data.isolate();
+        v8::scope_with_context!(let scope, isolate, modules.state.context());
+        let json_str = v8::String::new(scope, r#"{"k":42}"#).unwrap();
+        let parsed = v8::json::parse(scope, json_str).unwrap();
+        let obj = modules
+            .records
+            .compile_synthetic(
+                scope,
+                "https://a.test/o.json",
+                "https://a.test/o.json",
+                parsed,
+            )
+            .module;
+        let null_val = v8::null(scope).into();
+        let null_m = modules
+            .records
+            .compile_synthetic(
+                scope,
+                "https://a.test/n.json",
+                "https://a.test/n.json",
+                null_val,
+            )
+            .module;
+        let smi_val = v8::Integer::new(scope, 7).into();
+        let smi_m = modules
+            .records
+            .compile_synthetic(
+                scope,
+                "https://a.test/s.json",
+                "https://a.test/s.json",
+                smi_val,
+            )
+            .module;
+        let msg = v8::String::new(scope, "bad json").unwrap();
+        let err = v8::Exception::syntax_error(scope, msg);
+        let err_m = modules
+            .records
+            .compile_error(scope, "https://a.test/bad.json", err)
+            .module;
+        (obj, null_m, smi_m, err_m)
+    };
+    let main_mod = {
+        let isolate = modules.data.isolate();
+        v8::scope_with_context!(let scope, isolate, modules.state.context());
+        let loc = ScriptLocation {
+            url: "https://a.test/main.mjs",
+            line: 1,
+            base_url: None,
+        };
+        let compiled = modules.records.compile(
+            scope,
+            "import o from './o.json' with { type: 'json' };
+             import n from './n.json' with { type: 'json' };
+             import s from './s.json' with { type: 'json' };
+             globalThis.staticObj = o;
+             globalThis.summary = [o.k, n === null, s].join(',');",
+            loc,
+            "https://a.test/main.mjs",
+        );
+        assert_eq!(compiled.requests.as_ref().unwrap().len(), 3);
+        compiled.module
+    };
+    modules
+        .records
+        .set_requests(main_mod, vec![obj_mod, null_mod, smi_mod]);
+    modules.urls.insert("main".into(), main_mod);
+    modules.urls.insert("err".into(), err_mod);
+    modules.link("main", None);
+    assert_eq!(modules.run("main"), "fulfilled");
+    assert_eq!(modules.eval("summary"), "42,true,7");
+
+    // Dynamic evaluation of the same synthetic module returns a Promise and
+    // preserves object identity with the static import.
+    let same = {
+        let isolate = modules.data.isolate();
+        v8::scope_with_context!(let scope, isolate, modules.state.context());
+        let eval1 = modules
+            .records
+            .dynamic_import_evaluation(scope, obj_mod, None);
+        let p1 = eval1.evaluate(scope).unwrap();
+        assert_eq!(p1.state(), v8::PromiseState::Fulfilled);
+        let eval2 = modules
+            .records
+            .dynamic_import_evaluation(scope, obj_mod, None);
+        let p2 = eval2.evaluate(scope).unwrap();
+        assert_eq!(p2.state(), v8::PromiseState::Fulfilled);
+        let ns = match &eval2 {
+            bindings::Evaluation::Run(r) => v8::Local::new(scope, r).get_module_namespace(),
+            bindings::Evaluation::Rethrow(_) => unreachable!(),
+        };
+        let ns_obj = v8::Local::<v8::Object>::try_from(ns).unwrap();
+        let def_key = v8::String::new(scope, "default").unwrap();
+        let dyn_val = ns_obj.get(scope, def_key.into()).unwrap();
+        let static_key = v8::String::new(scope, "staticObj").unwrap();
+        let global = scope.get_current_context().global(scope);
+        let static_val = global.get(scope, static_key.into()).unwrap();
+        dyn_val.strict_equals(static_val)
+    };
+    assert!(
+        same,
+        "dynamic and static imports share the exact default export"
+    );
+
+    // Direct evaluation of a fresh (never-statically-imported) synthetic module
+    // must also return a fulfilled Promise with the expected default export.
+    let fresh_ok = {
+        let isolate = modules.data.isolate();
+        v8::scope_with_context!(let scope, isolate, modules.state.context());
+        let val = v8::String::new(scope, "fresh-val").unwrap().into();
+        let fresh = modules
+            .records
+            .compile_synthetic(
+                scope,
+                "https://a.test/fresh.json",
+                "https://a.test/fresh.json",
+                val,
+            )
+            .module;
+        let eval = modules
+            .records
+            .dynamic_import_evaluation(scope, fresh, None);
+        let p = eval.evaluate(scope).expect("returns a Promise");
+        assert_eq!(p.state(), v8::PromiseState::Fulfilled);
+        let ns = match &eval {
+            bindings::Evaluation::Run(r) => v8::Local::new(scope, r).get_module_namespace(),
+            bindings::Evaluation::Rethrow(_) => unreachable!(),
+        };
+        let ns_obj = v8::Local::<v8::Object>::try_from(ns).unwrap();
+        let def_key = v8::String::new(scope, "default").unwrap();
+        ns_obj
+            .get(scope, def_key.into())
+            .unwrap()
+            .to_rust_string_lossy(scope)
+            == "fresh-val"
+    };
+    assert!(fresh_ok);
+
+    // `compile_error` surfaces its parse error as a rejected evaluation promise.
+    modules.link("err", Some("err"));
+    assert_eq!(modules.run("err"), "SyntaxError: bad json");
 }

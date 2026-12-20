@@ -374,6 +374,7 @@ fn the_sheets_and_scripts_of_a_discarded_document_are_unwanted() {
             referrer_policy: dom::ReferrerPolicy::Default,
             metadata: Default::default(),
             integrity: String::new(),
+            module: None,
         };
         cx.queue_script(script, request, false);
         cx.root(document)
@@ -387,7 +388,7 @@ fn the_sheets_and_scripts_of_a_discarded_document_are_unwanted() {
             key: fetch.key,
             document: id,
             charset: None,
-            module: false,
+            module: None,
             wasm: false,
             metadata: Default::default(),
             integrity: String::new(),

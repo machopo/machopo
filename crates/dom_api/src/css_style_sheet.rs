@@ -46,6 +46,27 @@ fn url_context<'gc>(
     })
 }
 
+/// HTML's "create a CSS module script": a constructed `CSSStyleSheet` owned by
+/// `document` whose relative `url()` values resolve against `base_url` (the
+/// response URL after redirects), parsed synchronously with `@import` skipped.
+pub fn create_css_module_sheet<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    document: NodeRef<'gc>,
+    source: &str,
+    base_url: &url::Url,
+) -> Gc<'gc, CssStyleSheet> {
+    let context = match cx.parsed_document_url(document) {
+        Some(url) => css::UrlContext::new(base_url.clone(), url.as_str()),
+        None => css::UrlContext::of_sheet(base_url.clone()),
+    };
+    cx.create_style_sheet(
+        document,
+        Arc::new(StyleSheetContents::parse(source, Some(context))),
+        "",
+        false,
+    )
+}
+
 /// `new CSSStyleSheet(options)`: an empty sheet of the current realm's
 /// document (its constructor document), with the options' `media` and
 /// `disabled`, whose `url()`s resolve against `baseURL` (parsed against

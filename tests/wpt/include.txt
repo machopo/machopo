@@ -405,6 +405,8 @@ selection/
 html/semantics/scripting-1/the-script-element/module/
 html/semantics/scripting-1/the-script-element/microtasks/
 html/semantics/scripting-1/the-script-element/import-attributes/
+html/semantics/scripting-1/the-script-element/json-module/
+html/semantics/scripting-1/the-script-element/css-module/
 html/semantics/scripting-1/the-script-element/historical.html
 html/semantics/scripting-1/the-script-element/load-error-events-2.html
 html/semantics/scripting-1/the-script-element/nomodule-set-on-async-classic-script.html
@@ -522,9 +524,8 @@ html/semantics/document-metadata/the-base-element/
 # the whole directory, passing with no `.ini` expectations.
 import-maps/
 
-# `<link rel=modulepreload>`, the files of `preload/` that test it. Most fail
-# for missing Resource Timing (`performance.getEntriesByName`) and module types
-# machopo doesn't support yet (JSON, CSS, text).
+# `<link rel=modulepreload>`, the files of `preload/` that test it. What still
+# fails needs Resource Timing (`performance.getEntriesByName`) or text modules.
 preload/avoid-delaying-onload-link-modulepreload-exec.html
 preload/avoid-delaying-onload-link-modulepreload.html
 preload/link-header-modulepreload.html
@@ -1140,6 +1141,8 @@ fetch/metadata/generated/element-script.https.sub.html
 fetch/metadata/generated/element-script.sub.html
 fetch/metadata/generated/script-module-import-static.https.sub.html
 fetch/metadata/generated/script-module-import-static.sub.html
+fetch/metadata/generated/script-json-module-import-static.https.sub.html
+fetch/metadata/generated/script-json-module-import-static.sub.html
 fetch/metadata/generated/script-module-import-dynamic.https.sub.html
 fetch/metadata/generated/script-module-import-dynamic.sub.html
 fetch/metadata/generated/worker-dedicated-constructor.https.sub.html

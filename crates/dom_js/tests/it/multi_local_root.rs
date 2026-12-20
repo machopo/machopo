@@ -437,6 +437,7 @@ fn two_pages_and_two_local_roots_isolate_state_layouts_subtrees_and_fetches() {
                 referrer_policy: dom::ReferrerPolicy::Default,
                 metadata: Default::default(),
                 integrity: String::new(),
+                module: None,
             },
             false,
         );
@@ -449,6 +450,7 @@ fn two_pages_and_two_local_roots_isolate_state_layouts_subtrees_and_fetches() {
                 referrer_policy: dom::ReferrerPolicy::Default,
                 metadata: Default::default(),
                 integrity: String::new(),
+                module: None,
             },
             false,
         );

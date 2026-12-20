@@ -12,9 +12,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use base::SequenceNumber;
 
+pub use dom::ModuleType;
 use dom::ScriptCors as CredentialsMode;
 use site::csp::FetchMetadata;
 use url::Url;
+
+/// HTML §8.1.6.5 module map key: `(request URL, module type)`.
+type ModuleKey = (Url, ModuleType);
 
 /// A module of a realm, by the engine's number for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -82,6 +86,7 @@ pub trait ModuleHost {
     fn fetch(
         &mut self,
         url: &Url,
+        module_type: ModuleType,
         delays_load: bool,
         credentials: CredentialsMode,
         importer: Option<&Url>,
@@ -89,9 +94,9 @@ pub trait ModuleHost {
         metadata: &FetchMetadata,
         integrity: &str,
     ) -> u64;
-    /// Compiles a module (its URL, base URL, first line), whose fetch
-    /// options are `credentials`, `referrer_policy` and `metadata` (what an
-    /// `import()` in it fetches with).
+    /// Compiles a module (its URL, base URL, first line, and `module_type`),
+    /// whose fetch options are `credentials`, `referrer_policy` and `metadata`
+    /// (what an `import()` in it fetches with).
     #[expect(
         clippy::too_many_arguments,
         reason = "a module and HTML's fetch options for it: each is the module's"
@@ -102,6 +107,7 @@ pub trait ModuleHost {
         url: &Url,
         base_url: &Url,
         line: u32,
+        module_type: ModuleType,
         credentials: CredentialsMode,
         referrer_policy: dom::ReferrerPolicy,
         metadata: &FetchMetadata,
@@ -112,6 +118,11 @@ pub trait ModuleHost {
     fn set_requests(&mut self, module: ModuleScriptId, resolved: Vec<ModuleScriptId>);
     /// `ScriptEngine::link_module`.
     fn link(&mut self, root: ModuleScriptId, parse_error: Option<ModuleScriptId>);
+    /// Whether this realm allows CSS module scripts (HTML §8.1.6.5 "module type
+    /// allowed": true for `Window` realms, false for Workers).
+    fn allow_css_modules(&self) -> bool {
+        true
+    }
     /// HTML's "resolve a module specifier" in this realm (including the
     /// `Window`'s import map and `resolved_module_set` updates). Defaults to
     /// URL-like resolution without import maps (used by Workers and unit tests).
@@ -184,10 +195,10 @@ struct ModuleScript {
     /// `Referrer-Policy` header if valid, else inherited from the fetch options
     /// that fetched it; `Default` inherits the fetch client's policy container).
     referrer_policy: dom::ReferrerPolicy,
-    /// The URL each request resolved to, in the order of the engine's
-    /// requests; `None` if it has a parse error (whose descendants aren't
-    /// fetched).
-    children: Option<Vec<Url>>,
+    /// The `(URL, ModuleType)` each request resolved to, in the order of the
+    /// engine's requests; `None` if it has a parse error (whose descendants
+    /// aren't fetched).
+    children: Option<Vec<ModuleKey>>,
     /// The engine knows what its requests resolved to.
     requests_set: bool,
 }
@@ -216,34 +227,34 @@ struct Linker {
     metadata: FetchMetadata,
     /// `None` until the root is fetched.
     root: Option<ModuleScriptId>,
-    /// The URLs it has asked for (HTML's visited set), so a cycle, or a
-    /// module two others import, is fetched once.
-    visited: HashSet<Url>,
+    /// The `(URL, ModuleType)` pairs it has asked for (HTML's visited set), so
+    /// a cycle, or a module two others import with the same type, is fetched
+    /// once while the same URL with a different type is fetched separately.
+    visited: HashSet<ModuleKey>,
     /// Modules it asked for that haven't arrived.
     incomplete: usize,
 }
 
-/// A module request in flight: its URL, and the fetch options the module
-/// gets (the first linker's).
+/// A module request in flight: its `(URL, ModuleType)` key, and the fetch
+/// options the module gets (the first linker's).
 #[derive(Debug)]
 struct PendingFetch {
-    url: Url,
+    key: ModuleKey,
     credentials: CredentialsMode,
     referrer_policy: dom::ReferrerPolicy,
     metadata: FetchMetadata,
 }
 
-/// The module system of a document.
+/// The module system of a document or worker realm.
 #[derive(Debug, Default)]
 pub struct Modulator {
-    /// HTML's module map, by request URL (the only module type is
-    /// JavaScript's).
-    map: HashMap<Url, Entry>,
+    /// HTML §8.1.6.5 module map, keyed by `(request URL, ModuleType)`.
+    map: HashMap<ModuleKey, Entry>,
     modules: HashMap<ModuleScriptId, ModuleScript>,
     linkers: HashMap<u64, Linker>,
     linker_ids: SequenceNumber<u64>,
-    /// The URL each module request in flight is for, and its fetch
-    /// options (the first linker's: the module's).
+    /// The `(URL, ModuleType)` each module request in flight is for, and its
+    /// fetch options (the first linker's: the module's).
     fetches: HashMap<u64, PendingFetch>,
     /// Modules a linker waits for that have arrived (none: failed), to
     /// hand it in order (not from inside another linker's step).
@@ -266,6 +277,7 @@ impl Modulator {
         self.fetch_tree_with_referrer(
             host,
             url,
+            ModuleType::JavaScript,
             target,
             credentials,
             None,
@@ -275,19 +287,21 @@ impl Modulator {
         )
     }
 
-    /// [`Self::fetch_tree`] carrying an explicit referencing script `importer`
-    /// URL (for dynamic `import()`), fetch options' `referrer_policy` (from
-    /// `<script referrerpolicy>`, `<link rel=modulepreload referrerpolicy>`, or
-    /// the referencing script's fetch options), `metadata` (the element's, or
-    /// the referencing script's), and `integrity` (`Some(val)` when the root
-    /// element explicitly carries an `integrity` attribute, including `Some("")`
-    /// which suppresses import map fallback; `None` when absent or for
-    /// dynamic `import()`, falling back to `ModuleHost::resolve_integrity`).
+    /// [`Self::fetch_tree`] carrying an explicit `module_type`, referencing
+    /// script `importer` URL (for dynamic `import()`), fetch options'
+    /// `referrer_policy` (from `<script referrerpolicy>`,
+    /// `<link rel=modulepreload referrerpolicy>`, or the referencing script's
+    /// fetch options), `metadata` (the element's, or the referencing script's),
+    /// and `integrity` (`Some(val)` when the root element explicitly carries an
+    /// `integrity` attribute, including `Some("")` which suppresses import map
+    /// fallback; `None` when absent or for dynamic `import()`, falling back to
+    /// `ModuleHost::resolve_integrity`).
     #[expect(clippy::too_many_arguments, reason = "HTML's own: each is the graph's")]
     pub fn fetch_tree_with_referrer(
         &mut self,
         host: &mut dyn ModuleHost,
         url: Url,
+        module_type: ModuleType,
         target: GraphFor,
         credentials: CredentialsMode,
         importer: Option<&Url>,
@@ -296,17 +310,26 @@ impl Modulator {
         integrity: Option<&str>,
     ) -> Vec<Finished> {
         let linker = self.new_linker(target, credentials, metadata);
+        let key = (url.clone(), module_type);
         let entry = self.linkers.get_mut(&linker).expect("just made");
-        entry.visited.insert(url.clone());
+        entry.visited.insert(key);
         entry.incomplete = 1;
-        self.fetch_single(host, url, linker, importer, referrer_policy, integrity);
+        self.fetch_single(
+            host,
+            url,
+            module_type,
+            linker,
+            importer,
+            referrer_policy,
+            integrity,
+        );
         self.run(host)
     }
 
     /// HTML "fetch a module worker script graph", its root fetched already
     /// (the browser loads a worker's main script, as Chromium's
-    /// `WorkerScriptFetcher`): `root` goes in the map as the module at
-    /// `url` (its request's URL; the response's is its base URL), and its
+    /// `WorkerScriptFetcher`): `root` goes in the map as the JavaScript module
+    /// at `url` (its request's URL; the response's is its base URL), and its
     /// descendants are fetched by CORS with `credentials` (with no nonce,
     /// not the parser's: HTML's "fetch a module worker script graph").
     pub fn fetch_worker_tree(
@@ -323,14 +346,16 @@ impl Modulator {
             &root.url,
             &root.url,
             1,
+            ModuleType::JavaScript,
             credentials,
             root_policy,
             &FetchMetadata::default(),
         );
-        self.map.insert(url.clone(), Entry::Fetched(module));
+        let key = (url, ModuleType::JavaScript);
+        self.map.insert(key.clone(), Entry::Fetched(module));
         let linker = self.new_linker(GraphFor::Worker, credentials, FetchMetadata::default());
         let entry = self.linkers.get_mut(&linker).expect("just made");
-        entry.visited.insert(url);
+        entry.visited.insert(key);
         entry.root = Some(module);
         self.fetch_descendants(host, linker, module);
         let done = self.check_done(host, linker);
@@ -388,6 +413,7 @@ impl Modulator {
             url,
             base_url,
             line,
+            ModuleType::JavaScript,
             credentials,
             referrer_policy,
             &metadata,
@@ -412,11 +438,12 @@ impl Modulator {
         response: Option<FetchedModule>,
     ) -> Option<Vec<Finished>> {
         let PendingFetch {
-            url,
+            key,
             credentials,
             referrer_policy: options_policy,
             metadata,
         } = self.fetches.remove(&request_id)?;
+        let module_type = key.1;
         let module = response.map(|module| {
             let policy = module.referrer_policy.unwrap_or(options_policy);
             self.create(
@@ -425,6 +452,7 @@ impl Modulator {
                 &module.url,
                 &module.url,
                 1,
+                module_type,
                 credentials,
                 policy,
                 &metadata,
@@ -432,13 +460,13 @@ impl Modulator {
         });
         let entry = match module {
             Some(module) => std::mem::replace(
-                self.map.get_mut(&url).expect("fetching"),
+                self.map.get_mut(&key).expect("fetching"),
                 Entry::Fetched(module),
             ),
-            None => self.map.remove(&url).expect("fetching"),
+            None => self.map.remove(&key).expect("fetching"),
         };
         let Entry::Fetching(waiting) = entry else {
-            panic!("fetched twice: {url}");
+            panic!("fetched twice: {} ({:?})", key.0, key.1);
         };
         self.arrived
             .extend(waiting.into_iter().map(|linker| (linker, module)));
@@ -475,16 +503,22 @@ impl Modulator {
     /// it is there (or on its way), else fetched. `integrity` is applied to
     /// this fetch alone (and its CSP `FetchMetadata`), not stored on
     /// `PendingFetch` for descendant `import()` options.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "HTML's fetch-a-single-module-script arguments"
+    )]
     fn fetch_single(
         &mut self,
         host: &mut dyn ModuleHost,
         url: Url,
+        module_type: ModuleType,
         linker: u64,
         importer: Option<&Url>,
         referrer_policy: dom::ReferrerPolicy,
         integrity: Option<&str>,
     ) {
-        match self.map.get_mut(&url) {
+        let key = (url.clone(), module_type);
+        match self.map.get_mut(&key) {
             Some(Entry::Fetching(waiting)) => waiting.push(linker),
             Some(Entry::Fetched(module)) => self.arrived.push_back((linker, Some(*module))),
             None => {
@@ -511,6 +545,7 @@ impl Modulator {
                 };
                 let request_id = host.fetch(
                     &url,
+                    module_type,
                     delays_load,
                     credentials,
                     importer,
@@ -521,19 +556,19 @@ impl Modulator {
                 self.fetches.insert(
                     request_id,
                     PendingFetch {
-                        url: url.clone(),
+                        key: key.clone(),
                         credentials,
                         referrer_policy,
                         metadata: base_metadata,
                     },
                 );
-                self.map.insert(url, Entry::Fetching(vec![linker]));
+                self.map.insert(key, Entry::Fetching(vec![linker]));
             }
         }
     }
 
-    /// HTML "create a JavaScript module script": compiled, with each
-    /// request resolved, or a parse error.
+    /// HTML "create a JavaScript / JSON / CSS module script": compiled, with
+    /// each request resolved, or a parse error.
     #[expect(
         clippy::too_many_arguments,
         reason = "HTML's own: each is the module's"
@@ -545,15 +580,18 @@ impl Modulator {
         url: &Url,
         base_url: &Url,
         line: u32,
+        module_type: ModuleType,
         credentials: CredentialsMode,
         referrer_policy: dom::ReferrerPolicy,
         metadata: &FetchMetadata,
     ) -> ModuleScriptId {
+        let allow_css = host.allow_css_modules();
         let compiled = host.compile(
             source,
             url,
             base_url,
             line,
+            module_type,
             credentials,
             referrer_policy,
             metadata,
@@ -566,6 +604,7 @@ impl Modulator {
                         base_url,
                         &request.specifier,
                         &request.attributes,
+                        allow_css,
                         |base, spec| host.resolve_specifier(base, spec),
                     )
                 })
@@ -649,9 +688,9 @@ impl Modulator {
         };
         let importer = self.modules[&module].url.clone();
         let policy = self.modules[&module].referrer_policy;
-        for child in children {
+        for (child_url, child_type) in children {
             let entry = self.linkers.get_mut(&linker).expect("a linker");
-            if entry.visited.insert(child.clone()) {
+            if entry.visited.insert((child_url.clone(), child_type)) {
                 #[expect(
                     clippy::arithmetic_side_effects,
                     reason = "one per module of the graph, each in memory: fewer than usize::MAX"
@@ -659,7 +698,15 @@ impl Modulator {
                 {
                     entry.incomplete += 1;
                 }
-                self.fetch_single(host, child, linker, Some(&importer), policy, None);
+                self.fetch_single(
+                    host,
+                    child_url,
+                    child_type,
+                    linker,
+                    Some(&importer),
+                    policy,
+                    None,
+                );
             }
         }
     }
@@ -740,31 +787,40 @@ impl Modulator {
     }
 }
 
-/// The URL a module's request is for, or the parse error it gives: HTML
-/// "create a JavaScript module script"'s checks of each request, resolving the
-/// specifier with `resolve` (which consults the `Window`'s import map when one
-/// is present).
+/// The `(URL, ModuleType)` a module's request is for, or the parse error it
+/// gives: HTML §8.1.6.5 "create a JavaScript module script"'s checks of each
+/// request, resolving the specifier with `resolve` (which consults the
+/// `Window`'s import map when one is present). `allow_css` is true for `Window`
+/// realms and false for Workers (HTML "module type allowed").
 pub fn resolve_request_with(
     base_url: &Url,
     specifier: &str,
     attributes: &[(String, String)],
+    allow_css: bool,
     resolve: impl FnOnce(&Url, &str) -> Result<Url, String>,
-) -> Result<Url, ModuleParseError> {
+) -> Result<(Url, ModuleType), ModuleParseError> {
     if let Some((key, _)) = attributes.iter().find(|(key, _)| key != "type") {
         return Err(ModuleParseError::Syntax(format!(
             "Import attribute \"{key}\" is not supported"
         )));
     }
     let url = resolve(base_url, specifier).map_err(ModuleParseError::Type)?;
-    // Only JavaScript modules: `type` asks for another (JSON, CSS), which
-    // HTML would fetch as such. (`javascript` itself isn't a type to ask
-    // for.)
-    if let Some((_, module_type)) = attributes.first() {
-        return Err(ModuleParseError::Type(format!(
-            "Module type \"{module_type}\" is not supported"
-        )));
-    }
-    Ok(url)
+    let module_type = match attributes.first().map(|(_, value)| value.as_str()) {
+        None => ModuleType::JavaScript,
+        Some("json") => ModuleType::Json,
+        Some("css") if allow_css => ModuleType::Css,
+        Some("css") => {
+            return Err(ModuleParseError::Type(
+                "CSS modules are not supported in workers".to_owned(),
+            ));
+        }
+        Some(other) => {
+            return Err(ModuleParseError::Type(format!(
+                "Module type \"{other}\" is not supported"
+            )));
+        }
+    };
+    Ok((url, module_type))
 }
 
 /// [`resolve_request_with`] without import maps (URL-like resolution only).
@@ -772,8 +828,9 @@ pub fn resolve_request(
     base_url: &Url,
     specifier: &str,
     attributes: &[(String, String)],
-) -> Result<Url, ModuleParseError> {
-    resolve_request_with(base_url, specifier, attributes, |base, spec| {
+    allow_css: bool,
+) -> Result<(Url, ModuleType), ModuleParseError> {
+    resolve_request_with(base_url, specifier, attributes, allow_css, |base, spec| {
         resolve_module_specifier(base, spec).ok_or_else(|| {
             format!(
                 "Failed to resolve module specifier \"{spec}\". Relative references must start with either \"/\", \"./\", or \"../\"."
@@ -789,11 +846,14 @@ pub fn resolve_dynamic_request_with(
     base_url: &Url,
     specifier: &str,
     attributes: &[(String, String)],
+    allow_css: bool,
     resolve: impl FnOnce(&Url, &str) -> Result<Url, String>,
-) -> Result<Url, ModuleParseError> {
-    resolve_request_with(base_url, specifier, attributes, resolve).map_err(|error| match error {
-        ModuleParseError::Syntax(message) => ModuleParseError::Type(message),
-        error => error,
+) -> Result<(Url, ModuleType), ModuleParseError> {
+    resolve_request_with(base_url, specifier, attributes, allow_css, resolve).map_err(|error| {
+        match error {
+            ModuleParseError::Syntax(message) => ModuleParseError::Type(message),
+            error => error,
+        }
     })
 }
 
@@ -803,8 +863,9 @@ pub fn resolve_dynamic_request(
     base_url: &Url,
     specifier: &str,
     attributes: &[(String, String)],
-) -> Result<Url, ModuleParseError> {
-    resolve_request(base_url, specifier, attributes).map_err(|error| match error {
+    allow_css: bool,
+) -> Result<(Url, ModuleType), ModuleParseError> {
+    resolve_request(base_url, specifier, attributes, allow_css).map_err(|error| match error {
         ModuleParseError::Syntax(message) => ModuleParseError::Type(message),
         error => error,
     })
@@ -828,6 +889,7 @@ mod tests {
     #[derive(Default)]
     struct Host {
         fetched: Vec<Url>,
+        fetched_types: Vec<ModuleType>,
         /// Each fetch's importer.
         importers: Vec<Option<Url>>,
         /// Whether each fetch delays the document's `load`.
@@ -841,6 +903,7 @@ mod tests {
         /// What each fetch carries for Subresource Integrity.
         integrities: Vec<String>,
         compiled: Vec<(Url, Url, u32)>,
+        compiled_types: Vec<ModuleType>,
         /// Each compiled module's fetch options.
         compiled_credentials: Vec<CredentialsMode>,
         /// Each compiled module's effective fetch-options referrer policy.
@@ -853,12 +916,14 @@ mod tests {
         next_module: u32,
         specifiers: HashMap<String, Result<Url, String>>,
         import_map_integrity: HashMap<Url, String>,
+        disallow_css: bool,
     }
 
     impl ModuleHost for Host {
         fn fetch(
             &mut self,
             url: &Url,
+            module_type: ModuleType,
             delays_load: bool,
             credentials: CredentialsMode,
             importer: Option<&Url>,
@@ -870,6 +935,7 @@ mod tests {
             self.integrities.push(integrity.to_owned());
             self.importers.push(importer.cloned());
             self.fetched.push(url.clone());
+            self.fetched_types.push(module_type);
             self.delays_load.push(delays_load);
             self.credentials.push(credentials);
             self.referrer_policies.push(referrer_policy);
@@ -882,17 +948,22 @@ mod tests {
             url: &Url,
             base_url: &Url,
             line: u32,
+            module_type: ModuleType,
             credentials: CredentialsMode,
             referrer_policy: dom::ReferrerPolicy,
             metadata: &FetchMetadata,
         ) -> CompiledModule {
             self.compiled_metadata.push(metadata.clone());
             self.compiled.push((url.clone(), base_url.clone(), line));
+            self.compiled_types.push(module_type);
             self.compiled_credentials.push(credentials);
             self.compiled_referrer_policies.push(referrer_policy);
             let id = ModuleScriptId::new(self.next_module);
             self.next_module += 1;
             let requests = (!source.contains('!')).then(|| {
+                if module_type != ModuleType::JavaScript {
+                    return Vec::new();
+                }
                 source
                     .lines()
                     .filter(|line| !line.trim().is_empty())
@@ -913,6 +984,10 @@ mod tests {
                     .collect()
             });
             CompiledModule { id, requests }
+        }
+
+        fn allow_css_modules(&self) -> bool {
+            !self.disallow_css
         }
 
         fn set_parse_error(&mut self, module: ModuleScriptId, error: ModuleParseError) {
@@ -1200,45 +1275,88 @@ mod tests {
     #[test]
     fn requests_are_checked_and_resolved_as_html_says() {
         let base = url("m.mjs");
-        let resolve = |specifier: &str, attributes: &[(&str, &str)]| {
+        let resolve = |specifier: &str, attributes: &[(&str, &str)], allow_css: bool| {
             let attributes: Vec<(String, String)> = attributes
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect();
-            resolve_request(&base, specifier, &attributes)
+            resolve_request(&base, specifier, &attributes, allow_css)
         };
-        assert_eq!(resolve("./x.mjs", &[]), Ok(url("x.mjs")));
-        assert_eq!(resolve("../x.mjs", &[]), Ok(url("/x.mjs")));
-        assert_eq!(resolve("/x.mjs", &[]), Ok(url("/x.mjs")));
         assert_eq!(
-            resolve("https://b.test/x.mjs", &[]),
-            Ok(Url::parse("https://b.test/x.mjs").unwrap())
+            resolve("./x.mjs", &[], true),
+            Ok((url("x.mjs"), ModuleType::JavaScript))
+        );
+        assert_eq!(
+            resolve("../x.mjs", &[], true),
+            Ok((url("/x.mjs"), ModuleType::JavaScript))
+        );
+        assert_eq!(
+            resolve("/x.mjs", &[], true),
+            Ok((url("/x.mjs"), ModuleType::JavaScript))
+        );
+        assert_eq!(
+            resolve("https://b.test/x.mjs", &[], true),
+            Ok((
+                Url::parse("https://b.test/x.mjs").unwrap(),
+                ModuleType::JavaScript
+            ))
         );
         for bare in ["x.mjs", "lodash", ".x.mjs", ""] {
             assert!(
-                matches!(resolve(bare, &[]), Err(ModuleParseError::Type(_))),
+                matches!(resolve(bare, &[], true), Err(ModuleParseError::Type(_))),
                 "{bare:?}"
             );
         }
+        assert_eq!(
+            resolve("./x.json", &[("type", "json")], true),
+            Ok((url("x.json"), ModuleType::Json))
+        );
+        assert_eq!(
+            resolve("./x.json", &[("type", "json")], false),
+            Ok((url("x.json"), ModuleType::Json))
+        );
+        assert_eq!(
+            resolve("./x.css", &[("type", "css")], true),
+            Ok((url("x.css"), ModuleType::Css))
+        );
+        // Workers forbid CSS modules before fetching.
         assert!(matches!(
-            resolve("./x.json", &[("type", "json")]),
+            resolve("./x.css", &[("type", "css")], false),
             Err(ModuleParseError::Type(_))
         ));
+        for unsupported in ["", "javascript", "js", "text", "unknown"] {
+            assert!(
+                matches!(
+                    resolve("./x", &[("type", unsupported)], true),
+                    Err(ModuleParseError::Type(_))
+                ),
+                "{unsupported:?}"
+            );
+        }
         // An unknown key is checked first, even for a bare specifier.
         assert!(matches!(
-            resolve("lodash", &[("type", "json"), ("x", "y")]),
+            resolve("lodash", &[("type", "json"), ("x", "y")], true),
             Err(ModuleParseError::Syntax(_))
         ));
         // An `import()`'s is a `TypeError`.
         let attributes = [("x".to_owned(), "y".to_owned())];
         assert!(matches!(
-            resolve_dynamic_request(&base, "./x.mjs", &attributes),
+            resolve_dynamic_request(&base, "./x.mjs", &attributes, true),
             Err(ModuleParseError::Type(_))
         ));
         assert_eq!(
-            resolve_dynamic_request(&base, "./x.mjs", &[]),
-            Ok(url("x.mjs"))
+            resolve_dynamic_request(&base, "./x.mjs", &[], true),
+            Ok((url("x.mjs"), ModuleType::JavaScript))
         );
+        let css_attrs = [("type".to_owned(), "css".to_owned())];
+        assert_eq!(
+            resolve_dynamic_request(&base, "./x.css", &css_attrs, true),
+            Ok((url("x.css"), ModuleType::Css))
+        );
+        assert!(matches!(
+            resolve_dynamic_request(&base, "./x.css", &css_attrs, false),
+            Err(ModuleParseError::Type(_))
+        ));
     }
 
     /// An inline module script: compiled with the document's URL and line
@@ -1491,6 +1609,7 @@ mod tests {
         modulator.fetch_tree_with_referrer(
             &mut host,
             url("root.mjs"),
+            ModuleType::JavaScript,
             GraphFor::Script(1),
             SAME,
             None,
@@ -1564,6 +1683,7 @@ mod tests {
         modulator.fetch_tree_with_referrer(
             &mut host,
             url("dyn.mjs"),
+            ModuleType::JavaScript,
             GraphFor::Import(3),
             SAME,
             Some(&url("caller.mjs")),
@@ -1617,6 +1737,7 @@ mod tests {
         modulator.fetch_tree_with_referrer(
             &mut host,
             url("root.mjs"),
+            ModuleType::JavaScript,
             GraphFor::Script(1),
             SAME,
             None,
@@ -1709,6 +1830,7 @@ mod tests {
         modulator.fetch_tree_with_referrer(
             &mut host,
             url("root.mjs"),
+            ModuleType::JavaScript,
             GraphFor::Script(1),
             SAME,
             None,
@@ -1741,6 +1863,7 @@ mod tests {
         modulator.fetch_tree_with_referrer(
             &mut host,
             url("root-fallback.mjs"),
+            ModuleType::JavaScript,
             GraphFor::Script(2),
             SAME,
             None,
@@ -1776,6 +1899,7 @@ mod tests {
         modulator.fetch_tree_with_referrer(
             &mut host,
             url("root-empty-attr.mjs"),
+            ModuleType::JavaScript,
             GraphFor::Script(5),
             SAME,
             None,
@@ -1791,6 +1915,7 @@ mod tests {
         modulator.fetch_tree_with_referrer(
             &mut host,
             url("dyn.mjs"),
+            ModuleType::JavaScript,
             GraphFor::Import(3),
             SAME,
             Some(&url("root.mjs")),
@@ -1807,6 +1932,7 @@ mod tests {
         modulator.fetch_tree_with_referrer(
             &mut host,
             url("preload.mjs"),
+            ModuleType::JavaScript,
             GraphFor::Preload(4),
             SAME,
             None,
@@ -1819,5 +1945,87 @@ mod tests {
             host.metadata[5].integrity,
             site::sri::parse_metadata(preload_map)
         );
+    }
+
+    #[test]
+    fn module_map_is_keyed_by_url_and_module_type_and_workers_forbid_css() {
+        let mut modulator = Modulator::default();
+        let mut host = Host::default();
+
+        // Same URL imported as JavaScript and as JSON produces two separate
+        // fetches and two distinct module ids.
+        modulator.fetch_inline_tree(
+            &mut host,
+            "./same\n./same type=json\n./style.css type=css",
+            &url("page.html"),
+            &url("page.html"),
+            1,
+            1,
+            SAME,
+        );
+        assert_eq!(host.fetched, [url("same"), url("same"), url("style.css")]);
+        assert_eq!(
+            host.fetched_types,
+            [ModuleType::JavaScript, ModuleType::Json, ModuleType::Css]
+        );
+        // Answer the three fetches in order: 101 (JS), 102 (JSON), 103 (CSS).
+        let ok = |path: &str| {
+            Some(FetchedModule {
+                url: url(path),
+                source: String::new(),
+                referrer_policy: None,
+            })
+        };
+        assert_eq!(modulator.fetched(&mut host, 101, ok("same")), Some(vec![]));
+        assert_eq!(modulator.fetched(&mut host, 102, ok("same")), Some(vec![]));
+        assert_eq!(
+            modulator.fetched(&mut host, 103, ok("style.css")),
+            Some(vec![done(1, 0)])
+        );
+        assert_eq!(
+            host.compiled_types,
+            [
+                ModuleType::JavaScript,
+                ModuleType::JavaScript,
+                ModuleType::Json,
+                ModuleType::Css
+            ]
+        );
+        // Root's requests resolved to distinct module ids 1, 2, 3.
+        assert_eq!(host.requests[0], (0, vec![1, 2, 3]));
+
+        // Worker realm (`disallow_css = true`) rejects static CSS import as a
+        // TypeError parse error without issuing any fetch.
+        let mut worker_mod = Modulator::default();
+        let mut worker_host = Host {
+            disallow_css: true,
+            ..Host::default()
+        };
+        let finished = worker_mod.fetch_worker_tree(
+            &mut worker_host,
+            url("w.mjs"),
+            FetchedModule {
+                url: url("w.mjs"),
+                source: "./sheet.css type=css".to_owned(),
+                referrer_policy: None,
+            },
+            SAME,
+        );
+        assert!(
+            worker_host.fetched.is_empty(),
+            "worker must not fetch CSS module"
+        );
+        assert_eq!(
+            finished,
+            [Finished {
+                target: GraphFor::Worker,
+                root: Some(ModuleScriptId::new(0)),
+                parse_error: Some(ModuleScriptId::new(0)),
+            }]
+        );
+        assert!(matches!(
+            worker_host.parse_errors.as_slice(),
+            [(0, ModuleParseError::Type(_))]
+        ));
     }
 }

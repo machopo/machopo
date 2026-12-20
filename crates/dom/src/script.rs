@@ -36,9 +36,22 @@ use crate::{
     form, names, sites,
 };
 
-/// What fetching a classic script asks (HTML's "fetch a classic script"):
-/// its URL, its CORS settings (none: `no-cors`), and the encoding its
-/// `charset` attribute names, the fallback for a response that says none.
+/// HTML §8.1.6.5 module script type (Blink's `ModuleType`): determines
+/// module map keying (`(Url, ModuleType)`), network destination (`script` /
+/// `json` / `style`), CSP directive (`script-src-elem` / `connect-src` /
+/// `style-src-elem`), MIME validation, and how the fetched source is compiled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ModuleType {
+    #[default]
+    JavaScript,
+    Json,
+    Css,
+}
+
+/// What fetching a script or module asks (HTML's "fetch a classic script" and
+/// "fetch a single module script"): its URL, its CORS settings (none:
+/// `no-cors`), the encoding its `charset` attribute names, and its module type
+/// (`None` for classic/wasm scripts).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptRequest {
     pub url: String,
@@ -55,6 +68,9 @@ pub struct ScriptRequest {
     /// `<link rel=modulepreload integrity>`): empty when absent or for
     /// non-root module descendants.
     pub integrity: String,
+    /// `Some(kind)` for a module fetch (JavaScript, JSON, or CSS), `None` for
+    /// classic or wasm scripts.
+    pub module: Option<ModuleType>,
 }
 
 /// A `crossorigin` attribute's credentials mode (HTML's CORS settings
@@ -105,7 +121,7 @@ pub struct ScriptFetch {
     pub key: u64,
     pub request: ScriptRequest,
     pub document: NodeId,
-    pub module: bool,
+    pub module: Option<ModuleType>,
     pub wasm: bool,
     pub initiator: crate::LoadInitiator,
     /// Referencing script URL for module imports (static and dynamic
@@ -316,7 +332,7 @@ impl<'gc> Cx<'_, 'gc> {
             key,
             request,
             document: self.node_id(document),
-            module: false,
+            module: None,
             wasm: false,
             initiator: crate::LoadInitiator::Element(id),
             importer: None,
@@ -343,7 +359,7 @@ impl<'gc> Cx<'_, 'gc> {
             key,
             request,
             document: self.node_id(document),
-            module: false,
+            module: None,
             wasm,
             initiator: crate::LoadInitiator::Element(id),
             importer: None,
@@ -378,18 +394,20 @@ impl<'gc> Cx<'_, 'gc> {
     pub fn queue_module_fetch(
         &self,
         document: NodeRef<'gc>,
-        request: ScriptRequest,
+        mut request: ScriptRequest,
+        module_type: ModuleType,
         initiator: crate::LoadInitiator,
         importer: Option<String>,
     ) -> u64 {
         let state = &self.changes.scripts;
         let key = state.keys.get().wrapping_add(1);
         state.keys.set(key);
+        request.module = Some(module_type);
         state.fetches.borrow_mut().push(ScriptFetch {
             key,
             request,
             document: self.node_id(document),
-            module: true,
+            module: Some(module_type),
             wasm: false,
             initiator,
             importer,
@@ -580,9 +598,9 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// A connected element's attribute `name` changed from `old` to `new`
     /// (`frame::frame_owner_attribute_changed`): a modulepreload link's
-    /// `rel`, `href`, `as`, `crossorigin` or `integrity` to another value
-    /// recorded (the same value isn't processed again: whatwg/html#11400, as
-    /// Blink's `HTMLLinkElementAttributeValueChanges`).
+    /// `rel`, `href`, `as`, `media`, `crossorigin` or `integrity` to another
+    /// value recorded (the same value isn't processed again: whatwg/html#11400,
+    /// as Blink's `HTMLLinkElementAttributeValueChanges`).
     pub(crate) fn link_attribute_changed(
         &self,
         element: NodeRef<'gc>,
@@ -594,6 +612,7 @@ impl<'gc> Cx<'_, 'gc> {
             names::local::REL,
             names::local::HREF,
             names::local::AS,
+            names::local::MEDIA,
             names::local::CROSSORIGIN,
             names::local::INTEGRITY,
         ]

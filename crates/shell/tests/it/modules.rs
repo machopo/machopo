@@ -542,9 +542,10 @@ Promise.all(errors).then(([a, b, c, d]) =>
 /// `<link rel=modulepreload>` (any case, among other tokens) fetches its
 /// module alone, not what it imports, and fires `load` once it has (a
 /// syntax error is fetched all the same), `error` if the fetch fails or
-/// the response isn't JavaScript's. `as` names the destination: a
-/// script-like one or none is a module, another (`image`) or a module
-/// type machopo hasn't (`json`) is an `error` without a fetch. One without an
+/// the response's MIME type doesn't match the module type. `as` names the
+/// destination: a script-like one or none is a JavaScript module, `json`
+/// and `style` are JSON and CSS modules, and another (`image`) or a module
+/// type machopo hasn't (`text`) is an `error` without a fetch. One without an
 /// `href` gets nothing.
 #[test]
 fn modulepreload_fetches_the_module_alone() {
@@ -554,7 +555,7 @@ fn modulepreload_fetches_the_module_alone() {
 document.documentElement.classList.add("reftest-wait");
 const expected = [
   "main:load", "gone:error", "text:error", "syntax:load", "image:error",
-  "bogus:load", "worker:load", "json:error",
+  "bogus:load", "worker:load", "json:load", "style:load", "textmod:error",
 ];
 const seen = [];
 for (const type of ["load", "error"])
@@ -572,7 +573,9 @@ for (const type of ["load", "error"])
 <link id="image" rel="modulepreload" href="/main.mjs?image" as="image">
 <link id="bogus" rel="modulepreload" href="/main.mjs?bogus" as="bogus">
 <link id="worker" rel="modulepreload" href="/main.mjs?worker" as="WORKER">
-<link id="json" rel="modulepreload" href="/main.mjs?json" as="json">
+<link id="json" rel="modulepreload" href="/data.json" as="json">
+<link id="style" rel="modulepreload" href="/theme.css" as="style">
+<link id="textmod" rel="modulepreload" href="/main.mjs?textmod" as="text">
 <link id="none" rel="modulepreload">
 <link id="empty" rel="modulepreload" href="">
 <body>"#
@@ -584,6 +587,11 @@ for (const type of ["load", "error"])
         ("/gone.mjs", Route::new(404, "")),
         ("/text.mjs", Route::ok("text/plain", "export {};")),
         ("/syntax.mjs", js("export const = ;")),
+        ("/data.json", Route::ok("application/json", r#"{"ok":1}"#)),
+        (
+            "/theme.css",
+            Route::ok("text/css", "body { color: green; }"),
+        ),
     ]);
     let frame = render(&server.url("/"));
     assert_eq!(pixel(&frame, 10, 10), GREEN);
@@ -597,12 +605,14 @@ for (const type of ["load", "error"])
     assert_eq!(
         targets,
         [
+            "/data.json",
             "/gone.mjs",
             "/main.mjs",
             "/main.mjs?bogus",
             "/main.mjs?worker",
             "/syntax.mjs",
-            "/text.mjs"
+            "/text.mjs",
+            "/theme.css",
         ]
     );
 }

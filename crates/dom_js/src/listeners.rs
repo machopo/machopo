@@ -2342,6 +2342,39 @@ fn report_caught_of(
     report(&mut scope, global, thrown);
 }
 /// `value`, a module's evaluation's rejection, reported at the window
+/// Private symbol storing a synthetic module's parse-error source URL on V8
+/// `SyntaxError`s thrown by `v8::json::parse` (which creates an anonymous
+/// internal script without a resource name).
+pub(crate) fn set_error_source_url(
+    scope: &mut v8::PinScope<'_, '_>,
+    error: v8::Local<'_, v8::Value>,
+    url: &str,
+) {
+    let Ok(object) = v8::Local::<v8::Object>::try_from(error) else {
+        return;
+    };
+    let Some(name) = v8::String::new(scope, "machopo:module:error_url") else {
+        return;
+    };
+    let key = v8::Private::for_api(scope, Some(name));
+    if let Some(value) = v8::String::new(scope, url) {
+        object.set_private(scope, key, value.into());
+    }
+}
+
+fn error_source_url(
+    scope: &mut v8::PinScope<'_, '_>,
+    exception: v8::Local<'_, v8::Value>,
+) -> Option<String> {
+    let object = v8::Local::<v8::Object>::try_from(exception).ok()?;
+    let name = v8::String::new(scope, "machopo:module:error_url")?;
+    let key = v8::Private::for_api(scope, Some(name));
+    let value = object.get_private(scope, key)?;
+    v8::Local::<v8::String>::try_from(value)
+        .ok()
+        .map(|s| s.to_rust_string_lossy(scope))
+}
+
 /// `global` is (HTML's "report the exception"), from V8's message made of
 /// it (where an error was made; muted if its script's errors are).
 pub(crate) fn report_value(
@@ -2420,8 +2453,17 @@ impl Thrown {
         // HTML's muted errors (Blink's `SanitizeScriptErrors`): another
         // origin's script fetched `no-cors` isn't shared cross-origin; what
         // it throws is reported as `Script error.`, from nowhere, its value
-        // null.
-        if message.is_some_and(|message| !message.is_shared_cross_origin()) {
+        // null. V8's `v8::json::parse` attaches an internal anonymous script
+        // with `resource_name = undefined` and `is_shared_cross_origin = false`,
+        // whereas every muted classic script has a string URL resource name,
+        // so only messages with a string resource name are muted.
+        let is_muted_script = message.is_some_and(|message| {
+            !message.is_shared_cross_origin()
+                && message
+                    .get_script_resource_name(tc)
+                    .is_some_and(|name| name.is_string())
+        });
+        if is_muted_script {
             let null: v8::Local<'_, v8::Value> = v8::null(tc).into();
             return Self {
                 exception: v8::Global::new(tc, null),
@@ -2437,7 +2479,12 @@ impl Thrown {
         // The exception as a string after `Uncaught ` (`Uncaught Error:
         // boom`, V8's message's and so Blink's), the script's URL, and where
         // in it (none for an error made without a position).
-        let place = crate::devtools::Place::of_message(tc, message);
+        let mut place = crate::devtools::Place::of_message(tc, message);
+        if place.url.is_empty()
+            && let Some(url) = error_source_url(tc, exception)
+        {
+            place.url = url;
+        }
         let info = ErrorInfo {
             message: format!("Uncaught {}", exception.to_rust_string_lossy(tc))
                 .as_str()

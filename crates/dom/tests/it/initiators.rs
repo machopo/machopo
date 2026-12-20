@@ -212,11 +212,13 @@ fn fetches_say_who_asked() {
             referrer_policy: dom::ReferrerPolicy::Default,
             metadata: Default::default(),
             integrity: String::new(),
+            module: None,
         };
         cx.queue_script(script, request("https://example.test/a.js"), false);
         cx.queue_module_fetch(
             document,
             request("https://example.test/m.js"),
+            dom::ModuleType::JavaScript,
             LoadInitiator::Import("https://example.test/root.js".into()),
             Some("https://example.test/root.js".into()),
         );

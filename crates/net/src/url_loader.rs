@@ -1186,6 +1186,7 @@ fn accept_for(destination: RequestDestination) -> &'static str {
             "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8"
         }
         RequestDestination::Style => "text/css,*/*;q=0.1",
+        RequestDestination::Json => "application/json,*/*;q=0.5",
         RequestDestination::Image => {
             "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
         }
@@ -1517,6 +1518,10 @@ mod tests {
             accept_for(RequestDestination::Document)
         );
         assert_eq!(accept_for(RequestDestination::Style), "text/css,*/*;q=0.1");
+        assert_eq!(
+            accept_for(RequestDestination::Json),
+            "application/json,*/*;q=0.5"
+        );
         assert_eq!(accept_for(RequestDestination::Script), "*/*");
     }
 }

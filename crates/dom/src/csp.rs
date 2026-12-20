@@ -259,10 +259,24 @@ impl crate::Dom {
             });
         }
         if let Some(script) = self.sent_script(request_id) {
+            let (destination, resource_kind) = match script.module {
+                Some(crate::ModuleType::Json) => (
+                    RequestDestination::Empty,
+                    site::mixed_content::ResourceKind::Fetch,
+                ),
+                Some(crate::ModuleType::Css) => (
+                    RequestDestination::Style,
+                    site::mixed_content::ResourceKind::Style,
+                ),
+                Some(crate::ModuleType::JavaScript) | None => (
+                    RequestDestination::Script,
+                    site::mixed_content::ResourceKind::Script,
+                ),
+            };
             return Some(SentRequest {
                 document: script.document,
-                destination: RequestDestination::Script,
-                resource_kind: site::mixed_content::ResourceKind::Script,
+                destination,
+                resource_kind,
                 metadata: script.metadata,
                 url: script.url,
             });

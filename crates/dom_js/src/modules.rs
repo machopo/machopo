@@ -90,6 +90,7 @@ impl ModuleHost for Host<'_, '_, '_, '_> {
     fn fetch(
         &mut self,
         url: &Url,
+        module_type: dom::ModuleType,
         delays_load: bool,
         credentials: ScriptCors,
         importer: Option<&Url>,
@@ -101,11 +102,22 @@ impl ModuleHost for Host<'_, '_, '_, '_> {
             Realm::Document(document) => document,
             Realm::Worker => {
                 let (state, _) = self.scope.state_mut();
-                // An `import()`'s graph's, its realm's own (`script-src-elem`),
-                // asked before it is sent, as a document's are as they are
-                // queued: one refused fails as one that couldn't be had. Its
-                // module worker's graph's static imports its host asks of its
-                // creator's (`worker-src`; HTML's outside settings).
+                // An `import()`'s graph's, its realm's own (`script-src-elem`
+                // for JavaScript, `connect-src` for JSON), asked before it is
+                // sent, as a document's are as they are queued: one refused
+                // fails as one that couldn't be had. Its module worker's
+                // graph's static imports its host asks of its creator's
+                // (`worker-src` / `connect-src`; HTML's outside settings).
+                let (csp_destination, resource_kind) = match module_type {
+                    dom::ModuleType::Json => (
+                        site::csp::RequestDestination::Empty,
+                        site::mixed_content::ResourceKind::Fetch,
+                    ),
+                    dom::ModuleType::JavaScript | dom::ModuleType::Css => (
+                        site::csp::RequestDestination::Script,
+                        site::mixed_content::ResourceKind::Script,
+                    ),
+                };
                 let mut effective_url = url.clone();
                 let refusal = if delays_load {
                     None
@@ -114,17 +126,13 @@ impl ModuleHost for Host<'_, '_, '_, '_> {
                         let global = realm.global.clone();
                         state.dom.mutate(|cx| {
                             let at = dom::CspContext::worker(global.get(cx.gc));
-                            let prepared = cx.prepare_request_url(
-                                at,
-                                site::mixed_content::ResourceKind::Script,
-                                url.as_str(),
-                            );
+                            let prepared = cx.prepare_request_url(at, resource_kind, url.as_str());
                             if let Ok(parsed) = Url::parse(&prepared.url) {
                                 effective_url = parsed;
                             }
                             if !cx.csp_allows_request_with_pre_upgrade(
                                 at,
-                                site::csp::RequestDestination::Script,
+                                csp_destination,
                                 metadata,
                                 effective_url.as_str(),
                                 prepared.pre_upgrade_url.as_deref(),
@@ -132,7 +140,7 @@ impl ModuleHost for Host<'_, '_, '_, '_> {
                                 Some(dom::RefusalReason::Csp)
                             } else if !cx.mixed_content_allows_request(
                                 at,
-                                site::mixed_content::ResourceKind::Script,
+                                resource_kind,
                                 effective_url.as_str(),
                             ) {
                                 Some(dom::RefusalReason::MixedContent)
@@ -147,6 +155,7 @@ impl ModuleHost for Host<'_, '_, '_, '_> {
                     |host| match refusal {
                         None => host.start_module_fetch(
                             &effective_url,
+                            module_type,
                             credentials,
                             delays_load,
                             importer,
@@ -170,6 +179,7 @@ impl ModuleHost for Host<'_, '_, '_, '_> {
             referrer_policy: snapshotted_policy,
             metadata: metadata.clone(),
             integrity: integrity.to_owned(),
+            module: Some(module_type),
         };
         let importer_url = importer.map(|importer| importer.as_str().to_owned());
         let initiator = if matches!(self.root, LoadInitiator::Script(_)) {
@@ -180,7 +190,13 @@ impl ModuleHost for Host<'_, '_, '_, '_> {
                 .map_or_else(|| self.root.clone(), |u| LoadInitiator::Import(u.clone()))
         };
         let key = state.dom.mutate(|cx| {
-            cx.queue_module_fetch(document.get(cx.gc), request, initiator, importer_url)
+            cx.queue_module_fetch(
+                document.get(cx.gc),
+                request,
+                module_type,
+                initiator,
+                importer_url,
+            )
         });
         // Requested now, as Blink's module map fetches as it is asked.
         crate::frames::send_all_script_fetches(state);
@@ -193,46 +209,123 @@ impl ModuleHost for Host<'_, '_, '_, '_> {
         url: &Url,
         base_url: &Url,
         line: u32,
+        module_type: dom::ModuleType,
         credentials: ScriptCors,
         referrer_policy: dom::ReferrerPolicy,
         metadata: &site::csp::FetchMetadata,
     ) -> CompiledModule {
-        let scope = self.scope.scope();
-        let context = v8::Local::new(scope, self.context);
-        let scope = &mut v8::ContextScope::new(scope, context);
-        let location = ScriptLocation {
-            url: url.as_str(),
-            line,
-            base_url: Some(base_url.as_str()),
-        };
-        let policy_str = match referrer_policy {
-            dom::ReferrerPolicy::Default => None,
-            other => Some(other.as_str()),
-        };
-        let compiled = self.records.compile_with(
-            scope,
-            source,
-            location,
-            base_url.as_str(),
-            &bindings::ReferrerFetchOptions {
-                credentials: Some(credentials_name(credentials)),
-                referrer_policy: policy_str,
-                nonce: &metadata.nonce,
-                parser_inserted: metadata.parser_inserted,
-            },
-        );
-        CompiledModule {
-            id: id(compiled.module),
-            requests: compiled.requests.map(|requests| {
-                requests
-                    .into_iter()
-                    .map(|request| ModuleRequest {
-                        specifier: request.specifier,
-                        attributes: request.attributes,
+        match module_type {
+            dom::ModuleType::JavaScript => {
+                let scope = self.scope.scope();
+                let context = v8::Local::new(scope, self.context);
+                let scope = &mut v8::ContextScope::new(scope, context);
+                let location = ScriptLocation {
+                    url: url.as_str(),
+                    line,
+                    base_url: Some(base_url.as_str()),
+                };
+                let policy_str = match referrer_policy {
+                    dom::ReferrerPolicy::Default => None,
+                    other => Some(other.as_str()),
+                };
+                let compiled = self.records.compile_with(
+                    scope,
+                    source,
+                    location,
+                    base_url.as_str(),
+                    &bindings::ReferrerFetchOptions {
+                        credentials: Some(credentials_name(credentials)),
+                        referrer_policy: policy_str,
+                        nonce: &metadata.nonce,
+                        parser_inserted: metadata.parser_inserted,
+                    },
+                );
+                CompiledModule {
+                    id: id(compiled.module),
+                    requests: compiled.requests.map(|requests| {
+                        requests
+                            .into_iter()
+                            .map(|request| ModuleRequest {
+                                specifier: request.specifier,
+                                attributes: request.attributes,
+                            })
+                            .collect()
+                    }),
+                }
+            }
+            dom::ModuleType::Json => {
+                let scope = self.scope.scope();
+                let context = v8::Local::new(scope, self.context);
+                let scope = &mut v8::ContextScope::new(scope, context);
+                v8::tc_scope!(let tc, scope);
+                let parsed = v8::String::new(tc, source).and_then(|code| v8::json::parse(tc, code));
+                let compiled = match parsed {
+                    Some(value) => {
+                        self.records
+                            .compile_synthetic(tc, url.as_str(), base_url.as_str(), value)
+                    }
+                    None => {
+                        let error = match tc.exception() {
+                            Some(exception) => exception,
+                            None => {
+                                let message = v8::String::new(tc, "source too large")
+                                    .expect("a short string");
+                                v8::Exception::range_error(tc, message)
+                            }
+                        };
+                        crate::listeners::set_error_source_url(tc, error, url.as_str());
+                        self.records.compile_error(tc, base_url.as_str(), error)
+                    }
+                };
+                CompiledModule {
+                    id: id(compiled.module),
+                    requests: compiled.requests.map(|_| Vec::new()),
+                }
+            }
+            dom::ModuleType::Css => {
+                let Realm::Document(document) = self.realm else {
+                    let scope = self.scope.scope();
+                    let context = v8::Local::new(scope, self.context);
+                    let scope = &mut v8::ContextScope::new(scope, context);
+                    let error = new_error(
+                        scope,
+                        ModuleParseError::Type("Module type \"css\" is not supported".to_owned()),
+                    );
+                    let compiled = self.records.compile_error(scope, base_url.as_str(), error);
+                    return CompiledModule {
+                        id: id(compiled.module),
+                        requests: None,
+                    };
+                };
+                let sheet_root = {
+                    let (state, _) = self.scope.state_mut();
+                    state.dom.mutate(|cx| {
+                        let doc = document.get(cx.gc);
+                        let sheet = dom_api::create_css_module_sheet(cx, doc, source, base_url);
+                        cx.root_object(dom::ObjectRef::CssStyleSheet(sheet))
                     })
-                    .collect()
-            }),
+                };
+                let scope = self.scope.scope();
+                let context = v8::Local::new(scope, self.context);
+                let scope = &mut v8::ContextScope::new(scope, context);
+                let wrapper = {
+                    let mut state_scope = crate::state::scope(scope).expect("the isolate's state");
+                    crate::listeners::wrap_object(&mut state_scope, &sheet_root)
+                        .expect("CSSStyleSheet wrapper")
+                };
+                let compiled =
+                    self.records
+                        .compile_synthetic(scope, url.as_str(), base_url.as_str(), wrapper);
+                CompiledModule {
+                    id: id(compiled.module),
+                    requests: compiled.requests.map(|_| Vec::new()),
+                }
+            }
         }
+    }
+
+    fn allow_css_modules(&self) -> bool {
+        matches!(self.realm, Realm::Document(_))
     }
 
     /// The error HTML makes: a `SyntaxError` or a `TypeError`.
@@ -817,6 +910,7 @@ pub(crate) fn import_dynamically<'s>(
                         &base,
                         &specifier,
                         &attributes,
+                        true,
                         |base_url, spec| {
                             let Some(window) = cx.window_of(document.get(cx.gc)) else {
                                 return dom_api::import_map::resolve_specifier_with_map(
@@ -831,7 +925,7 @@ pub(crate) fn import_dynamically<'s>(
                 })
             }
             Realm::Worker => {
-                dom_api::module::resolve_dynamic_request(&base, &specifier, &attributes)
+                dom_api::module::resolve_dynamic_request(&base, &specifier, &attributes, false)
             }
         });
     // Script asked for its graph, as it runs: its stack, if DevTools wants
@@ -842,7 +936,7 @@ pub(crate) fn import_dynamically<'s>(
         .flatten()
         .map_or(LoadInitiator::Other, LoadInitiator::Script);
     match resolved {
-        Ok(url) => with_modules(
+        Ok((url, module_type)) => with_modules(
             &mut state_scope,
             &realm,
             true,
@@ -852,6 +946,7 @@ pub(crate) fn import_dynamically<'s>(
                 map.fetch_tree_with_referrer(
                     host,
                     url,
+                    module_type,
                     GraphFor::Import(import),
                     credentials,
                     importer.as_ref(),
@@ -918,6 +1013,7 @@ pub(crate) fn start_graph(scope: &mut Scope<'_, '_, '_>, document: &NodeRoot, st
                     Ok(url) => map.fetch_tree_with_referrer(
                         host,
                         url,
+                        dom::ModuleType::JavaScript,
                         GraphFor::Script(start.key),
                         start.credentials,
                         None,
@@ -952,15 +1048,17 @@ pub(crate) fn start_graph(scope: &mut Scope<'_, '_, '_>, document: &NodeRoot, st
 
 /// HTML's processing of a `<link rel=modulepreload>` (Blink's
 /// `PreloadHelper::ModulePreloadIfNeeded`): its `href` resolved against
-/// its document's base URL (none, or one that doesn't parse: nothing); its `as`
-/// a destination (`script` for none), `error` if it isn't script-like
-/// (machopo has only JavaScript modules: no JSON or CSS ones); else the module
-/// alone fetched into the map with `crossorigin`'s credentials mode, its
-/// `load` or `error` after.
+/// its document's base URL (none, or one that doesn't parse: nothing); its
+/// `media` matched against the document's media environment (non-matching:
+/// nothing); its `as` a destination (`script` for none), mapped to JavaScript
+/// (script-like), JSON (`"json"`), or CSS (`"style"`), `error` otherwise; else
+/// the module alone fetched into the map with `crossorigin`'s credentials mode,
+/// its `load` or `error` after.
 pub(crate) fn preload(scope: &mut Scope<'_, '_, '_>, link: &NodeRoot) {
     let found = {
         let (state, _) = scope.state_mut();
-        state.dom.mutate(|cx| {
+        let crate::state::State { dom, layouts, .. } = state;
+        dom.mutate(|cx| {
             let element = link.get(cx.gc);
             let attr = |name| {
                 cx.attribute_value_by_id(element, name)
@@ -970,13 +1068,25 @@ pub(crate) fn preload(scope: &mut Scope<'_, '_, '_>, link: &NodeRoot) {
             let base = cx.document_base_url(document)?;
             let href = attr(names::local::HREF).filter(|href| !href.is_empty())?;
             let url = base.join(&href).ok()?;
+            if let Some(media) = attr(names::local::MEDIA) {
+                let api_cx = dom_api::ApiCx::with_layouts(cx, layouts);
+                if !dom_api::matches_media(&api_cx, document, &media) {
+                    return None;
+                }
+            }
             let destination = attr(names::local::AS)
                 .and_then(|value| destination(&value))
                 .unwrap_or("script");
-            if !is_script_like(destination) {
+            let module_type = if is_script_like(destination) {
+                dom::ModuleType::JavaScript
+            } else if destination == "json" {
+                dom::ModuleType::Json
+            } else if destination == "style" {
+                dom::ModuleType::Css
+            } else {
                 cx.queue_element_task(element, names::event::ERROR);
                 return None;
-            }
+            };
             let credentials = match attr(names::local::CROSSORIGIN) {
                 Some(value) if value.eq_ignore_ascii_case("use-credentials") => {
                     ScriptCors::UseCredentials
@@ -995,6 +1105,7 @@ pub(crate) fn preload(scope: &mut Scope<'_, '_, '_>, link: &NodeRoot) {
             Some((
                 cx.root(document),
                 url,
+                module_type,
                 credentials,
                 referrer_policy,
                 metadata,
@@ -1008,7 +1119,8 @@ pub(crate) fn preload(scope: &mut Scope<'_, '_, '_>, link: &NodeRoot) {
         let (state, _) = scope.state();
         LoadInitiator::Element(state.dom.read(|cx| cx.node_id(link.get(cx.gc))))
     };
-    let Some((document, url, credentials, referrer_policy, metadata, integrity, link)) = found
+    let Some((document, url, module_type, credentials, referrer_policy, metadata, integrity, link)) =
+        found
     else {
         return;
     };
@@ -1021,6 +1133,7 @@ pub(crate) fn preload(scope: &mut Scope<'_, '_, '_>, link: &NodeRoot) {
             map.fetch_tree_with_referrer(
                 host,
                 url,
+                module_type,
                 GraphFor::Preload(link),
                 credentials,
                 None,
