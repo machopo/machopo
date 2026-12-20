@@ -420,7 +420,7 @@ fn end_if_closed<H: ScriptHost>(host: &mut H, document: &NodeRoot, frame: FrameI
         {
             return None;
         }
-        let parser = loader.parser.take()?;
+        let parser = loader.parser.take()?.into_html()?;
         loader.end_pending = true;
         Some(parser)
     });
@@ -571,7 +571,9 @@ fn insert<H: ScriptHost>(host: &mut H, document: &NodeRoot, frame: FrameId, text
     let written = Written::new(text);
     if let Some(written) = tokenize(host, document, frame, written) {
         host.with_frames(|frames, _| {
-            if let Some(parser) = loader_of(frames, frame).and_then(|loader| loader.parser.as_mut())
+            if let Some(parser) = loader_of(frames, frame)
+                .and_then(|loader| loader.parser.as_mut())
+                .and_then(|parser| parser.as_html_mut())
             {
                 parser.write_later(written);
             }
@@ -594,7 +596,7 @@ fn tokenize<H: ScriptHost>(
             if loader.blocking.is_some() {
                 return None;
             }
-            Some(loader.parser.as_mut()?.write(dom, &written))
+            Some(loader.parser.as_mut()?.as_html_mut()?.write(dom, &written))
         });
         let Some(state) = fed else {
             return Some(written);

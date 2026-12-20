@@ -846,3 +846,58 @@ fn inherited_svg_change_propagates_to_children() {
         "rgb(0, 0, 255)"
     );
 }
+
+#[test]
+fn root_svg_fills_viewport_and_presentation_attributes_override_it() {
+    // Standalone root `<svg>` (XML document root) gets UA `width: 100%; height: 100%`.
+    let mut dom = dom::Dom::new();
+    let mut token = dom::LocalToken::new();
+    let mut engine = style::StyleEngine::new();
+    let doc = dom.mutate(|cx| {
+        html::parser::parse_xml_document_in(cx, "<svg xmlns=\"http://www.w3.org/2000/svg\"/>")
+            .unwrap()
+            .pipe(|d| cx.root(d))
+    });
+    let (w, h) = dom.mutate(|cx| {
+        let document = doc.get(cx.gc);
+        engine.recalc_style(cx, &mut token, document, None);
+        let root = cx.first_child(document).unwrap();
+        let style = cx.computed_style(root, &token).unwrap();
+        (
+            computed_value(style, "width").unwrap(),
+            computed_value(style, "height").unwrap(),
+        )
+    });
+    assert_eq!((w.as_str(), h.as_str()), ("100%", "100%"));
+
+    // Explicit presentation attributes override UA 100%.
+    let doc_sized = dom.mutate(|cx| {
+        let d = html::parser::parse_xml_document_in(
+            cx,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"120\" height=\"60\"/>",
+        )
+        .unwrap();
+        cx.root(d)
+    });
+    let mut engine2 = style::StyleEngine::new();
+    let (w2, h2) = dom.mutate(|cx| {
+        let document = doc_sized.get(cx.gc);
+        engine2.recalc_style(cx, &mut token, document, None);
+        let root = cx.first_child(document).unwrap();
+        let style = cx.computed_style(root, &token).unwrap();
+        (
+            computed_value(style, "width").unwrap(),
+            computed_value(style, "height").unwrap(),
+        )
+    });
+    assert_eq!((w2.as_str(), h2.as_str()), ("120px", "60px"));
+    drop(doc_sized);
+    drop(doc);
+}
+
+trait PipeExt: Sized {
+    fn pipe<R>(self, f: impl FnOnce(Self) -> R) -> R {
+        f(self)
+    }
+}
+impl<T> PipeExt for T {}

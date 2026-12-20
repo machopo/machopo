@@ -443,11 +443,12 @@ fn cdata_sections_and_xml_documents() {
     );
 }
 
-/// `DOMParser`: HTML parsed into a new document (no scripts run,
+/// `DOMParser`: HTML and XML types parsed into a new document (no scripts run,
 /// declarative shadow roots stay templates) at the realm's document's URL;
-/// XML's types a `NotSupportedError`, another a `TypeError`.
+/// malformed XML produces a `<parsererror>` document; unknown types throw
+/// `TypeError`.
 #[test]
-fn a_dom_parser_parses_html() {
+fn a_dom_parser_parses_html_and_xml() {
     let mut env = window();
     check(
         &mut env,
@@ -459,8 +460,30 @@ fn a_dom_parser_parses_html() {
                 "true,hi,https://example.test/a/page.html,text/html,undefined,,true,",
             ),
             (
-                "[error(() => p.parseFromString('<a/>', 'text/xml')), error(() => p.parseFromString('', 'text/plain'))].join()",
-                "NotSupportedError,TypeError",
+                "var x = p.parseFromString('<root xmlns=\"urn:t\"><![CDATA[<ok/>]]></root>', 'application/xml'); \
+                 [x instanceof Document, x instanceof XMLDocument, x.contentType, x.characterSet, x.location, \
+                  x.documentElement.namespaceURI, x.documentElement.localName, x.documentElement.firstChild.nodeType, \
+                  x.documentElement.firstChild.data].join('|')",
+                "true|false|application/xml|UTF-8||urn:t|root|4|<ok/>",
+            ),
+            (
+                "var e = p.parseFromString('<bad><unclosed>', 'image/svg+xml'); \
+                 [e instanceof Document, e instanceof XMLDocument, e.contentType, e.documentElement.namespaceURI, \
+                  e.documentElement.localName, e.getElementsByTagName('parsererror').length].join('|')",
+                "true|false|image/svg+xml|http://www.mozilla.org/newlayout/xml/parsererror.xml|parsererror|1",
+            ),
+            (
+                "error(() => p.parseFromString('', 'text/plain'))",
+                "TypeError",
+            ),
+            (
+                "var s = new XMLSerializer(); \
+                 var d2 = p.parseFromString('<root xmlns=\"urn:bar\"><outer xmlns=\"\"><inner>v</inner></outer></root>', 'text/xml'); \
+                 var d3 = p.parseFromString('<r xmlns:xx=\"uri\"/>', 'text/xml'); \
+                 d3.documentElement.setAttributeNS('uri2', 'xx:a', '1'); \
+                 [s instanceof XMLSerializer, s.serializeToString(d2.documentElement), s.serializeToString(d3.documentElement), \
+                  s.serializeToString(document.createAttribute('x'))].join('|')",
+                "true|<root xmlns=\"urn:bar\"><outer xmlns=\"\"><inner>v</inner></outer></root>|<r xmlns:xx=\"uri\" xmlns:ns1=\"uri2\" ns1:a=\"1\"/>|",
             ),
         ],
     );

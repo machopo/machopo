@@ -523,8 +523,10 @@ pub struct ElementData {
     pub(crate) class_list: Member<DomTokenList>,
     pub(crate) dataset: Member<DomStringMap>,
     pub(crate) style_declaration: Member<CssStyleDeclaration>,
-    /// An SVG element's `className`, once script asked for it.
+    /// An SVG element's `className` and `href` tear-offs, once script asked
+    /// for them (`[SameObject]`).
     pub(crate) svg_class_name: Member<crate::SvgAnimatedString>,
+    pub(crate) svg_href: Member<crate::SvgAnimatedString>,
     /// An `<iframe>`'s frame (`frame_tree`): where its content document
     /// is read from, or, while its document is in another process, its
     /// browsing context's window (`contentDocument` is null then, while
@@ -611,6 +613,7 @@ impl<'gc> Cx<'_, 'gc> {
                 dataset: None,
                 style_declaration: None,
                 svg_class_name: None,
+                svg_href: None,
                 content_frame: None,
                 permissions_policy: None,
                 attr_nodes: None,
@@ -1388,10 +1391,16 @@ impl<'gc> Cx<'_, 'gc> {
         self.siblings_changed(previous, next);
     }
 
-    /// Whether `node` is an HTML or SVG `<style>` or an HTML `<link>`: its
-    /// sheets are its document's.
+    /// Whether `node` is an HTML or SVG `<style>`, an HTML `<link>`, or an
+    /// `<?xml-stylesheet?>` processing instruction: its sheets are its
+    /// document's.
     #[inline]
     fn owns_style_sheets(&self, node: NodeRef<'gc>) -> bool {
+        if self.kind(node) == NodeKind::ProcessingInstruction {
+            return self
+                .target(node)
+                .is_some_and(|t| &*t.to_str() == "xml-stylesheet");
+        }
         matches!(
             node.qualified_name(),
             STYLE_ELEMENT | SVG_STYLE_ELEMENT | LINK_ELEMENT
@@ -1504,6 +1513,9 @@ impl<'gc> Cx<'_, 'gc> {
         }
         if removed {
             self.sheet_owner_removed(at);
+        } else if self.kind(at) == NodeKind::ProcessingInstruction {
+            // Prolog `<?xml-stylesheet?>`: document sheets changed so
+            // `send_sheet_fetches` discovers it.
         } else if at.qualified_name() == LINK_ELEMENT {
             // Script that connected a `<link>` asked for its sheet.
             self.element_asked_for_load(at, false);
@@ -1963,6 +1975,15 @@ impl<'gc> Cx<'_, 'gc> {
             // `viewBox`): what layout captured of its `<svg>` is out of date.
             if element.qualified_name().namespace() == names::SVG_NAMESPACE {
                 self.set_needs_reattach(element);
+                if new.is_some()
+                    && self.has_seen(crate::form::SCRIPTS_SEEN)
+                    && self.is_svg_script(element)
+                    && name.local() == names::local::HREF
+                    && (name.namespace() == names::NONE
+                        || name.namespace() == names::XLINK_NAMESPACE)
+                {
+                    self.record_script(element);
+                }
             }
             if self.has_seen_uses() {
                 self.svg_use_attribute_changed(element, name);
@@ -2509,6 +2530,11 @@ impl<'gc> Cx<'_, 'gc> {
     #[cold]
     #[inline(never)]
     fn other_data_changed(&self, node: NodeRef<'gc>) {
+        if self.kind(node) == NodeKind::ProcessingInstruction && self.owns_style_sheets(node) {
+            self.clear_sheet_requested(node);
+            self.sheet_owner_removed(node);
+            self.style_sheets_changed(node);
+        }
         let Some(parent) = self.parent(node) else {
             return;
         };

@@ -163,6 +163,52 @@ impl<'gc> Cx<'_, 'gc> {
         self.qualified_name(node) == Some(QualifiedName::html(names::local::LINK))
     }
 
+    /// Whether `node` is a prolog `<?xml-stylesheet ...?>` processing
+    /// instruction in an XML document (direct child of `Document` appearing
+    /// before any root `Element`, per W3C Associating Style Sheets 1.0 §2).
+    pub fn is_xml_stylesheet_pi(&self, node: NodeRef<'gc>) -> bool {
+        if self.kind(node) != NodeKind::ProcessingInstruction {
+            return false;
+        }
+        let Some(parent) = self.parent(node) else {
+            return false;
+        };
+        if self.kind(parent) != NodeKind::Document || self.is_html_document(parent) {
+            return false;
+        }
+        if !self
+            .target(node)
+            .is_some_and(|t| &*t.to_str() == "xml-stylesheet")
+        {
+            return false;
+        }
+        // Only PIs before the document element associate stylesheets.
+        let mut prev = self.previous_sibling(node);
+        while let Some(sib) = prev {
+            if self.kind(sib) == NodeKind::Element {
+                return false;
+            }
+            prev = self.previous_sibling(sib);
+        }
+        true
+    }
+
+    /// Parsed pseudo-attributes of a prolog `<?xml-stylesheet?>` PI if valid
+    /// and targeting CSS.
+    fn xml_stylesheet_pi(&self, node: NodeRef<'gc>) -> Option<XmlStylesheetPi> {
+        if !self.is_xml_stylesheet_pi(node) {
+            return None;
+        }
+        let data = self.data(node)?;
+        parse_xml_stylesheet_pi(&data.to_str())
+    }
+
+    /// Whether `node` is an external stylesheet owner (`<link>` or a prolog
+    /// `<?xml-stylesheet?>` processing instruction).
+    pub fn is_external_stylesheet_owner(&self, node: NodeRef<'gc>) -> bool {
+        self.is_link_element(node) || self.is_xml_stylesheet_pi(node)
+    }
+
     /// Whether `node`'s `type` is CSS's: none, empty, or `text/css`
     /// (HTML ASCII case-insensitive match without trimming whitespace).
     fn is_css_type(&self, node: NodeRef<'gc>) -> bool {
@@ -181,11 +227,14 @@ impl<'gc> Cx<'_, 'gc> {
         })
     }
 
-    /// The `href` of `node` if it is a `<link>` whose sheet is loaded: `rel`
-    /// has `stylesheet` (an alternate one too, loaded but applied only if
-    /// of the preferred set, as in Chrome), its `type` is CSS's, it isn't
-    /// `disabled`, and `href` isn't empty.
+    /// The `href` of `node` if it is a `<link>` or prolog `<?xml-stylesheet?>`
+    /// whose sheet is loaded: `rel` has `stylesheet` (an alternate one too,
+    /// loaded but applied only if of the preferred set, as in Chrome), its
+    /// `type` is CSS's, it isn't `disabled`, and `href` isn't empty.
     pub fn stylesheet_link_href(&self, node: NodeRef<'gc>) -> Option<String> {
+        if self.kind(node) == NodeKind::ProcessingInstruction {
+            return self.xml_stylesheet_pi(node).map(|pi| pi.href);
+        }
         if !self.is_link_element(node)
             || !self.link_rel_has(node, "stylesheet")
             || !self.is_css_type(node)
@@ -198,9 +247,36 @@ impl<'gc> Cx<'_, 'gc> {
             .filter(|href| !href.trim().is_empty())
     }
 
-    /// Whether `node` is a `<link>` whose `rel` has `alternate`.
+    /// Whether `node` is an alternate stylesheet (`<link rel="alternate ...">`
+    /// or `<?xml-stylesheet alternate="yes" ...?>`).
     pub fn is_alternate_stylesheet(&self, node: NodeRef<'gc>) -> bool {
+        if self.kind(node) == NodeKind::ProcessingInstruction {
+            return self.xml_stylesheet_pi(node).is_some_and(|pi| pi.alternate);
+        }
         self.is_link_element(node) && self.link_rel_has(node, "alternate")
+    }
+
+    /// The stylesheet `title` of `<link>` or `<?xml-stylesheet?>` (none if
+    /// absent or empty).
+    pub fn stylesheet_title(&self, node: NodeRef<'gc>) -> Option<String> {
+        if self.kind(node) == NodeKind::ProcessingInstruction {
+            return self.xml_stylesheet_pi(node).and_then(|pi| pi.title);
+        }
+        self.get_attribute(node, "title")
+            .map(|title| title.to_str().into_owned())
+            .filter(|title| !title.is_empty())
+    }
+
+    /// The stylesheet `media` query string of `<link>` or `<?xml-stylesheet?>`.
+    pub fn stylesheet_media(&self, node: NodeRef<'gc>) -> Option<String> {
+        if self.kind(node) == NodeKind::ProcessingInstruction {
+            return self
+                .xml_stylesheet_pi(node)
+                .map(|pi| pi.media)
+                .filter(|media| !media.is_empty());
+        }
+        self.get_attribute(node, "media")
+            .map(|media| media.to_str().into_owned())
     }
 
     /// Whether `node` has a sheet, or will once loaded: a `<style>` of
@@ -259,6 +335,31 @@ impl<'gc> Cx<'_, 'gc> {
         href: &str,
         origin_clean: bool,
     ) {
+        if self.kind(link) == NodeKind::ProcessingInstruction {
+            self.detach_pi_sheet(link);
+            let sheet = self.new_style_sheet(
+                self.document_of(link),
+                contents.clone(),
+                &self.owner_media(link),
+                SheetSource::Loaded(contents),
+                Some(href),
+                origin_clean,
+            );
+            sheet.owner.set(self.gc, Some(link));
+            let doc = self.document_of(link);
+            let data = self.ensure_document_data(doc);
+            let list = match data.pi_sheets.get(self.gc) {
+                Some(list) => list,
+                None => {
+                    let list = elise::HeapVector::new(self.gc, 1);
+                    data.pi_sheets.set(self.gc, Some(list));
+                    list
+                }
+            };
+            list.push(self.gc, sheet);
+            self.owner_sheet_changed(link);
+            return;
+        }
         let data = self.element_data(link);
         if let Some(old) = data.sheet.get(self.gc) {
             old.owner.set(self.gc, None);
@@ -275,17 +376,61 @@ impl<'gc> Cx<'_, 'gc> {
         self.owner_sheet_changed(link);
     }
 
-    /// `owner`'s `media` attribute (none: the empty string).
+    fn pi_sheet(&self, pi: NodeRef<'gc>) -> Option<Gc<'gc, CssStyleSheet>> {
+        let doc = self.document_of(pi);
+        let list = self.document_data(doc)?.pi_sheets.get(self.gc)?;
+        (0..list.len()).find_map(|i| {
+            let sheet = list.get(self.gc, i)?;
+            sheet
+                .owner
+                .get(self.gc)
+                .is_some_and(|owner| Gc::ptr_eq(owner, pi))
+                .then_some(sheet)
+        })
+    }
+
+    fn detach_pi_sheet(&self, pi: NodeRef<'gc>) {
+        let doc = self.document_of(pi);
+        let Some(list) = self
+            .document_data(doc)
+            .and_then(|data| data.pi_sheets.get(self.gc))
+        else {
+            return;
+        };
+        let mut i = 0;
+        while i < list.len() {
+            if let Some(sheet) = list.get(self.gc, i)
+                && sheet
+                    .owner
+                    .get(self.gc)
+                    .is_some_and(|owner| Gc::ptr_eq(owner, pi))
+            {
+                sheet.owner.set(self.gc, None);
+                list.remove(self.gc, i);
+            } else {
+                i = i.saturating_add(1);
+            }
+        }
+    }
+
+    /// `owner`'s `media` attribute or `<?xml-stylesheet media="..."?>` (none:
+    /// the empty string).
     fn owner_media(&self, owner: NodeRef<'gc>) -> String {
-        self.get_attribute(owner, "media")
-            .map(|media| media.to_str().into_owned())
-            .unwrap_or_default()
+        self.stylesheet_media(owner).unwrap_or_default()
     }
 
     /// `owner`'s sheet (LinkStyle's `sheet`): none if it isn't connected or
-    /// of a sheet, or is a `<link>` not loaded; the one it has if that is
-    /// still its, else a new one.
+    /// of a sheet, or is a `<link>` / `<?xml-stylesheet?>` not loaded; the one
+    /// it has if that is still its, else a new one.
     pub fn owner_sheet(&self, owner: NodeRef<'gc>) -> Option<Gc<'gc, CssStyleSheet>> {
+        if self.kind(owner) == NodeKind::ProcessingInstruction {
+            let current = self.pi_sheet(owner);
+            if !self.is_connected(owner) || !self.owns_sheet(owner) {
+                self.detach_pi_sheet(owner);
+                return None;
+            }
+            return current;
+        }
         let current = self
             .existing_element_data(owner)
             .and_then(|data| data.sheet.get(self.gc));
@@ -460,6 +605,10 @@ impl<'gc> Cx<'_, 'gc> {
     /// `owner` (an element of a sheet) taken out of its document: its sheet
     /// no longer its, a new one made if it is put back.
     pub(crate) fn sheet_owner_removed(&self, owner: NodeRef<'gc>) {
+        if self.kind(owner) == NodeKind::ProcessingInstruction {
+            self.detach_pi_sheet(owner);
+            return;
+        }
         if let Some(sheet) = self
             .existing_element_data(owner)
             .and_then(|data| data.sheet.get(self.gc))
@@ -508,13 +657,11 @@ impl<'gc> Cx<'_, 'gc> {
         sheet.into_ref().href.get().as_deref()
     }
 
-    /// `sheet`'s `title`: its element's, while it is its sheet, if not
-    /// empty.
+    /// `sheet`'s `title`: its element's or `<?xml-stylesheet?>` PI's, while it
+    /// is its sheet, if not empty.
     pub fn style_sheet_title(&self, sheet: Gc<'gc, CssStyleSheet>) -> Option<String> {
         let owner = self.style_sheet_owner(sheet)?;
-        self.get_attribute(owner, "title")
-            .map(|title| title.to_str().into_owned())
-            .filter(|title| !title.is_empty())
+        self.stylesheet_title(owner)
     }
 
     /// Whether `sheet` is a constructed one (CSSOM's constructed flag).
@@ -534,8 +681,10 @@ impl<'gc> Cx<'_, 'gc> {
         let mut sheets = Vec::new();
         let mut node = self.first_child(scope);
         while let Some(at) = node {
-            if self.kind(at) == NodeKind::Element
-                && let Some(sheet) = self.owner_sheet(at)
+            if matches!(
+                self.kind(at),
+                NodeKind::Element | NodeKind::ProcessingInstruction
+            ) && let Some(sheet) = self.owner_sheet(at)
             {
                 sheets.push(sheet);
             }
@@ -1052,6 +1201,126 @@ fn replace_font_face_in_rule(
     None
 }
 
+/// Parsed pseudo-attributes of an `<?xml-stylesheet ...?>` processing
+/// instruction targeting CSS (W3C Associating Style Sheets 1.0 §4).
+struct XmlStylesheetPi {
+    href: String,
+    media: String,
+    title: Option<String>,
+    alternate: bool,
+}
+
+fn parse_xml_stylesheet_pi(data: &str) -> Option<XmlStylesheetPi> {
+    let mut rest = data.trim_start_matches([' ', '\t', '\r', '\n']);
+    let mut href: Option<String> = None;
+    let mut ty: Option<String> = None;
+    let mut media: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut alternate: Option<String> = None;
+    let mut seen: Vec<&str> = Vec::new();
+    let mut first = true;
+
+    while !rest.is_empty() {
+        if !first {
+            if !rest
+                .chars()
+                .next()
+                .is_some_and(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+            {
+                return None;
+            }
+            rest = rest.trim_start_matches([' ', '\t', '\r', '\n']);
+            if rest.is_empty() {
+                break;
+            }
+        }
+        first = false;
+        let name_end = rest.find(['=', ' ', '\t', '\r', '\n'])?;
+        let name = rest.get(..name_end)?;
+        if name.is_empty() || seen.contains(&name) {
+            return None;
+        }
+        seen.push(name);
+        rest = rest
+            .get(name_end..)?
+            .trim_start_matches([' ', '\t', '\r', '\n'])
+            .strip_prefix('=')?
+            .trim_start_matches([' ', '\t', '\r', '\n']);
+        let quote = rest.chars().next().filter(|&c| c == '"' || c == '\'')?;
+        let after_quote = rest.get(1..)?;
+        let close = after_quote.find(quote)?;
+        let raw_val = after_quote.get(..close)?;
+        let val = decode_pi_pseudo_attr(raw_val)?;
+        match name {
+            "href" => href = Some(val),
+            "type" => ty = Some(val),
+            "media" => media = Some(val),
+            "title" => title = Some(val),
+            "alternate" => alternate = Some(val),
+            _ => {}
+        }
+        rest = after_quote.get(close.saturating_add(1)..)?;
+    }
+
+    let href = href.filter(|h| !h.trim().is_empty())?;
+    if let Some(ty) = ty.as_deref() {
+        let trimmed = ty.trim();
+        if !trimmed.is_empty() {
+            let parsed = site::mime::parse_mime_type(trimmed)?;
+            if !parsed.essence.eq_ignore_ascii_case("text/css") {
+                return None;
+            }
+        }
+    }
+    let is_alternate = match alternate.as_deref() {
+        None | Some("no") => false,
+        Some("yes") => true,
+        Some(_) => return None,
+    };
+    let title = title.filter(|t| !t.is_empty());
+    if is_alternate && title.is_none() {
+        return None;
+    }
+    Some(XmlStylesheetPi {
+        href,
+        media: media.unwrap_or_default(),
+        title,
+        alternate: is_alternate,
+    })
+}
+
+fn decode_pi_pseudo_attr(raw: &str) -> Option<String> {
+    if !raw.contains('&') {
+        return Some(raw.to_owned());
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(rest.get(..amp)?);
+        let after = rest.get(amp.saturating_add(1)..)?;
+        let (body, tail) = after.split_once(';')?;
+        match body {
+            "amp" => out.push('&'),
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            _ => {
+                let num = body.strip_prefix('#')?;
+                let cp = if let Some(hex) = num.strip_prefix('x') {
+                    u32::from_str_radix(hex, 16).ok()?
+                } else {
+                    num.parse::<u32>().ok()?
+                };
+                out.push(char::from_u32(cp)?);
+            }
+        }
+        rest = tail;
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{Dom, QualName};
@@ -1094,6 +1363,72 @@ mod tests {
                 cx.stylesheet_link_href(make_link(Some(" text/css ")))
                     .is_none()
             );
+        });
+    }
+
+    #[test]
+    fn xml_stylesheet_pi_parsing_and_prolog_scoping() {
+        let mut dom = Dom::new();
+        dom.mutate(|cx| {
+            let xml = cx.create_document(false);
+            let pi = cx.create_processing_instruction(
+                xml,
+                "xml-stylesheet",
+                "type=\"text/css\" href=\"a.css?x=1&amp;y=2\" media=\"screen\" title=\"main\"",
+            );
+            cx.insert(xml, pi, None);
+            let root = cx.create_element(xml, QualName::local("root"));
+            cx.insert(xml, root, None);
+            let late_pi = cx.create_processing_instruction(
+                xml,
+                "xml-stylesheet",
+                "type=\"text/css\" href=\"late.css\"",
+            );
+            cx.insert(xml, late_pi, None);
+            let xsl_pi = cx.create_processing_instruction(
+                xml,
+                "xml-stylesheet",
+                "type=\"text/xsl\" href=\"style.xsl\"",
+            );
+            cx.insert(xml, xsl_pi, Some(root));
+
+            assert_eq!(
+                cx.stylesheet_link_href(pi).as_deref(),
+                Some("a.css?x=1&y=2")
+            );
+            assert_eq!(cx.stylesheet_media(pi).as_deref(), Some("screen"));
+            assert_eq!(cx.stylesheet_title(pi).as_deref(), Some("main"));
+            assert!(!cx.is_alternate_stylesheet(pi));
+            assert!(cx.stylesheet_link_href(late_pi).is_none());
+            assert!(cx.stylesheet_link_href(xsl_pi).is_none());
+
+            // Alternate requires non-empty title.
+            let alt_bad = cx.create_processing_instruction(
+                xml,
+                "xml-stylesheet",
+                "href=\"alt.css\" alternate=\"yes\"",
+            );
+            cx.insert(xml, alt_bad, Some(root));
+            assert!(cx.stylesheet_link_href(alt_bad).is_none());
+
+            let alt_ok = cx.create_processing_instruction(
+                xml,
+                "xml-stylesheet",
+                "href=\"alt.css\" alternate=\"yes\" title=\"Alt\"",
+            );
+            cx.insert(xml, alt_ok, Some(root));
+            assert_eq!(cx.stylesheet_link_href(alt_ok).as_deref(), Some("alt.css"));
+            assert!(cx.is_alternate_stylesheet(alt_ok));
+
+            // HTML document ignores xml-stylesheet PI.
+            let html = cx.create_document(true);
+            let html_pi = cx.create_processing_instruction(
+                html,
+                "xml-stylesheet",
+                "type=\"text/css\" href=\"h.css\"",
+            );
+            cx.insert(html, html_pi, None);
+            assert!(cx.stylesheet_link_href(html_pi).is_none());
         });
     }
 }

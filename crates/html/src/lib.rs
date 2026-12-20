@@ -1,10 +1,12 @@
-//! HTML parser (`blink/renderer/core/html/parser`).
+//! HTML and XML parsers (`blink/renderer/core/html/parser`, `core/xml/parser`).
 //!
-//! html5ever does the tokenizing and tree construction; [`parser`] holds its
+//! html5ever does HTML tokenizing and tree construction; [`parser`] holds its
 //! `TreeSink` over the DOM (`dom`), a document's parser, which stops
 //! at every `</script>` so the caller can run the script, HTML's fragment
 //! parsing algorithm and fragment serializing (`innerHTML` and the like),
-//! and XML's parse (SVG files, as images) with xml5ever into the same sink.
+//! and [`xml`] provides a pure-Rust strict streaming XML 1.0 + Namespaces 1.0
+//! parser for XML documents, `DOMParser`, `XHR.responseXML`, XML fragments,
+//! and SVG images.
 //!
 //! [`srcset`] parses `srcset` and `sizes`, for the DOM's images.
 

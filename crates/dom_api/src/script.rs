@@ -165,7 +165,13 @@ pub fn prepare_wasm_script<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>) -> Prepa
 }
 
 /// The steps of `prepare_script` past "already started", on `flags`.
+/// Handles both HTML `<script>` and SVG `<script>` (SVG 2 §15.2 / HTML
+/// §4.12.1.1): SVG `<script>` reads external URLs from `href` (falling back to
+/// `xlink:href`, never `src`), ignores `language`/`nomodule`/`defer`/`async`/
+/// `for`/`event`/`charset`/`importmap`, and supports classic and module scripts
+/// with `crossorigin`, CSP, SRI, and `currentScript`.
 fn prepare_with<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>, flags: &mut ScriptFlags) -> Prepared {
+    let is_svg = cx.is_svg_script(script);
     let attr = |name| {
         cx.attribute_value_by_id(script, name)
             .map(|value| value.borrow().to_str().into_owned())
@@ -173,11 +179,18 @@ fn prepare_with<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>, flags: &mut ScriptF
     // The parser document goes, for good if this returns before the type
     // is known: script changing the element prepares it then.
     let parser_inserted = std::mem::take(&mut flags.parser_inserted);
-    let is_async = attr(names::local::ASYNC).is_some();
+    let is_async = !is_svg && attr(names::local::ASYNC).is_some();
     if parser_inserted && !is_async {
         flags.non_blocking = true;
     }
-    let src = attr(names::local::SRC);
+    let src = if is_svg {
+        attr(names::local::HREF).or_else(|| {
+            cx.attribute_value_ns(script, Some("http://www.w3.org/1999/xlink"), "href")
+                .map(|value| value.borrow().to_str().into_owned())
+        })
+    } else {
+        attr(names::local::SRC)
+    };
     let source = cx.child_text_content(script);
     if src.is_none() && source.is_empty() {
         return Prepared::Nothing;
@@ -187,14 +200,12 @@ fn prepare_with<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>, flags: &mut ScriptF
         return Prepared::Nothing;
     }
     let type_attr = attr(names::local::TYPE);
-    let kind = if is_classic(
-        type_attr.as_deref(),
-        attr(names::local::LANGUAGE).as_deref(),
-    ) {
+    let language_attr = (!is_svg).then(|| attr(names::local::LANGUAGE)).flatten();
+    let kind = if is_classic(type_attr.as_deref(), language_attr.as_deref()) {
         ScriptKind::Classic
     } else if type_attr.as_deref().is_some_and(is_module_type) {
         ScriptKind::Module
-    } else if type_attr.as_deref().is_some_and(is_importmap_type) {
+    } else if !is_svg && type_attr.as_deref().is_some_and(is_importmap_type) {
         ScriptKind::ImportMap
     } else {
         return Prepared::Nothing;
@@ -212,8 +223,8 @@ fn prepare_with<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>, flags: &mut ScriptF
         return Prepared::Nothing;
     }
     // A browser that runs modules leaves the fallback for those that
-    // don't.
-    if kind == ScriptKind::Classic && attr(names::local::NOMODULE).is_some() {
+    // don't (HTML `<script>` only).
+    if !is_svg && kind == ScriptKind::Classic && attr(names::local::NOMODULE).is_some() {
         return Prepared::Nothing;
     }
     // External import maps are not supported (HTML §4.12.1.1 step 28):
@@ -245,8 +256,10 @@ fn prepare_with<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>, flags: &mut ScriptF
     {
         return Prepared::Nothing;
     }
-    // The old way of running a classic script only for `window`'s `load`.
-    if kind == ScriptKind::Classic
+    // The old way of running a classic script only for `window`'s `load`
+    // (HTML `<script>` only).
+    if !is_svg
+        && kind == ScriptKind::Classic
         && let (Some(event), Some(target)) = (attr(names::local::EVENT), attr(names::local::FOR))
     {
         let trim = |value: &str| {
@@ -329,7 +342,7 @@ fn prepare_with<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>, flags: &mut ScriptF
     let request = ScriptRequest {
         url: url.into(),
         cors,
-        charset: attr(names::local::CHARSET),
+        charset: (!is_svg).then(|| attr(names::local::CHARSET)).flatten(),
         referrer_policy,
         metadata: fetch_metadata(cx, script, flags.parser_inserted, &integrity),
         integrity,
@@ -337,7 +350,7 @@ fn prepare_with<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>, flags: &mut ScriptF
     };
     // HTML's step that picks the list it waits in.
     if flags.parser_inserted && !is_async {
-        return if attr(names::local::DEFER).is_some() {
+        return if !is_svg && attr(names::local::DEFER).is_some() {
             Prepared::Defer(request)
         } else {
             Prepared::Blocking(request)

@@ -146,11 +146,10 @@ f.onload = () => {
     );
 }
 
-/// Malformed XML is drawn as xml5ever recovers it, where Chrome breaks the
-/// image at the first error; only a root that isn't an SVG `<svg>` breaks
-/// it. A file of another MIME type isn't taken for SVG, whatever is in it.
+/// Malformed XML breaks an SVG image at the first error, matching Chrome's
+/// libxml2 behavior. A file of another MIME type isn't taken for SVG either.
 #[test]
-fn malformed_svg_images_still_load() {
+fn malformed_svg_images_fail_to_load() {
     let url = page(
         "svg-malformed.html",
         r##"<!DOCTYPE html><script>
@@ -159,6 +158,7 @@ const cases = {
   mismatch: ["image/svg+xml", `<svg ${NS} width="20" height="10"><g></svg>`],
   unclosed: ["image/svg+xml", `<svg ${NS} width="20" height="10"><g>`],
   plain: ["text/plain", `<svg ${NS} width="20" height="10"/>`],
+  valid: ["image/svg+xml", `<svg ${NS} width="20" height="10"/>`],
 };
 const out = [];
 let pending = Object.keys(cases).length;
@@ -174,7 +174,10 @@ for (const [name, [type, svg]] of Object.entries(cases)) {
 }
 </script>"##,
     );
-    assert_eq!(report(&url), "mismatch: 20x10 plain: error unclosed: 20x10");
+    assert_eq!(
+        report(&url),
+        "mismatch: error plain: error unclosed: error valid: 20x10"
+    );
 }
 
 /// An `<img>` nothing holds (a `new Image()` in a function's variable)

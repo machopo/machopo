@@ -440,13 +440,20 @@ html/semantics/scripting-1/the-script-element/data-url.html
 html/semantics/scripting-1/the-script-element/dynamically-created-defer-script.html
 html/semantics/scripting-1/the-script-element/emptyish-script-elements.html
 html/semantics/scripting-1/the-script-element/moving-between-documents-during-evaluation.html
+html/semantics/scripting-1/the-script-element/module/module-in-xhtml.xhtml
 html/semantics/scripting-1/the-script-element/nomodule-reflect.html
 html/semantics/scripting-1/the-script-element/script-crossorigin.html
+html/semantics/scripting-1/the-script-element/script-defer-xhtml.xhtml
 html/semantics/scripting-1/the-script-element/script-for-event.html
+html/semantics/scripting-1/the-script-element/script-for-event-xhtml.xhtml
+html/semantics/scripting-1/the-script-element/script-noembed-noframes-iframe.xhtml
 html/semantics/scripting-1/the-script-element/script-referrerpolicy-idl.html
 html/semantics/scripting-1/the-script-element/script-supports.html
 html/semantics/scripting-1/the-script-element/script-text.html
+html/semantics/scripting-1/the-script-element/script-text-xhtml.xhtml
 html/semantics/scripting-1/the-script-element/script-type-and-language-js.html
+html/semantics/scripting-1/the-script-element/script-type-and-language-js-svg.svg
+html/semantics/scripting-1/the-script-element/script-type-and-language-js-xhtml.xhtml
 html/semantics/scripting-1/the-script-element/svg-script-fragment-parsed-not-executed-on-clone.html
 
 # With wptserve (2026-10-08): the files of scripts that script inserts left out
@@ -2094,11 +2101,18 @@ svg/text/reftests/text-huge-font-size-crash.html
 svg/text/reftests/transform-dynamic-change.html
 svg/text/scripted/reattach-crash.html
 
-# `document.title`. The `document.title-*` files of
-# `html/dom/documents/dom-tree-accessors/`, but the two `.xhtml` ones (an
-# XML document: machopo has no XML parser).
+# SVG `<script>` behaviour in `svg/scripted/` (excluding `fetchPriority` and
+# `SVGAnimatedLengthList` tests for `<text>`/`<tspan>`).
+svg/scripted/script-invalid-script-type.html
+svg/scripted/script-runs-in-shadow-tree.html
+svg/scripted/script-style-attribute-csp.html
+
+# `document.title`. All `document.title-*` files of
+# `html/dom/documents/dom-tree-accessors/` (HTML and XHTML).
 html/dom/documents/dom-tree-accessors/document.title-01.html
+html/dom/documents/dom-tree-accessors/document.title-02.xhtml
 html/dom/documents/dom-tree-accessors/document.title-03.html
+html/dom/documents/dom-tree-accessors/document.title-04.xhtml
 html/dom/documents/dom-tree-accessors/document.title-05.html
 html/dom/documents/dom-tree-accessors/document.title-06.html
 html/dom/documents/dom-tree-accessors/document.title-07.html
@@ -2515,9 +2529,8 @@ css/selectors/active-after-relayouts.html
 
 # `:lang()`: the language from `lang` and `xml:lang` up the ancestors,
 # then the document's content language, matched by extended filtering.
-# `i18n/` whole, but for what needs window's named properties
-# or an XML parser (machopo reads `.xhtml` with the HTML parser, so `xml:lang`
-# isn't in the XML namespace).
+# `i18n/` whole, except for what needs window's named properties or empty
+# `xml:lang=""` selector matching.
 css/selectors/i18n/
 css/selectors/selectors-4/lang-000.html
 css/selectors/selectors-4/lang-001.html
@@ -2588,16 +2601,14 @@ html/webappapis/scripting/reporterror-in-detached-window-crash.html
 html/semantics/interfaces.html
 
 # Tables' caption, sections, rows and cells, and their methods. They fail
-# where they parse XML (machopo has no XML parser), list an `HTMLCollection`'s
-# named properties among its own, or reach an element through the window
-# by its `id`, which machopo doesn't have.
+# where they list an `HTMLCollection`'s named properties among its own, or
+# reach an element through the window by its `id`, which machopo doesn't have.
 html/semantics/tabular-data/
 
 # HTML elements' global attributes (the reflection files of `html/dom/`
 # test them on every element, with each element's own interface and
 # members, as above), `translate`, `contentEditable`, `spellcheck` and
-# `autocapitalize`; `document.dir` and `getElementsByName()`, but the
-# `.xhtml` files (machopo has no XML parser).
+# `autocapitalize`; `document.dir` and `getElementsByName()` (HTML and XHTML).
 html/dom/reflection-embedded.html
 html/dom/reflection-grouping.html
 html/dom/reflection-metadata.html
@@ -2622,13 +2633,19 @@ html/editing/editing-0/contenteditable/user-interaction-editing-contenteditable.
 html/editing/editing-0/spelling-and-grammar-checking/spellcheck-enumerated-ascii-case-insensitive.html
 html/editing/editing-0/spelling-and-grammar-checking/user-interaction-editing-spellcheck.html
 html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-case.html
+html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-case-xhtml.xhtml
 html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-id.html
+html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-id-xhtml.xhtml
 html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-interface.html
 html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-liveness.html
 html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-namespace.html
+html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-namespace-xhtml.xhtml
 html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-newelements.html
+html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-newelements-xhtml.xhtml
 html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-null-undef.html
+html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-null-undef-xhtml.xhtml
 html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-param.html
+html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-param-xhtml.xhtml
 html/dom/documents/dom-tree-accessors/document.getElementsByName/document.getElementsByName-same.html
 
 # `<a>` and `<area>` (`HTMLAnchorElement`, `HTMLAreaElement` and their
@@ -3853,12 +3870,12 @@ css/CSS2/visufx/visibility-descendants-003.html
 # svg: inline SVG's drawing (shapes, paths, strokes and dashes, `viewBox`,
 # nested `<svg>`, transforms, overflow, `<use>` and `<symbol>`, gradients,
 # text),
-# the candidates in HTML (the `.svg` files need an XML parser) that pass
-# without what machopo doesn't draw yet (markers, patterns, clipping,
-# masks, filters): those pass with nothing drawn on either side.
-# The `<use>` ones left out reference other documents (machopo has no XML
-# parser), need `:hover` on a copy, `document.styleSheets`, the `load`
-# event of an `<svg>`, or the listeners of what a `<use>` copies.
+# the candidates in HTML that pass without what machopo doesn't draw yet
+# (markers, patterns, clipping, masks, filters): those pass with nothing
+# drawn on either side.
+# The `<use>` ones left out reference external documents, need `:hover` on
+# a copy, `document.styleSheets`, the `load` event of an `<svg>`, or the
+# listeners of what a `<use>` copies.
 svg/coordinate-systems/abspos.html
 svg/coordinate-systems/viewBox-change-repaint-001.html
 svg/coordinate-systems/viewBox-scaling-text-001.html

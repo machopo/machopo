@@ -19,8 +19,8 @@ mod dynamic_markup;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use dom::{Dom, NodeRoot};
-use html::parser::{Parser, ParserState};
+use dom::{Dom, NodeKind, NodeRoot};
+use html::parser::{Parser, ParserState, XmlParseError, XmlParser, XmlParserState};
 
 use crate::encoding::DocumentDecoder;
 use crate::{ClassicScript, FrameId, Prepared, ScriptEngine};
@@ -31,6 +31,35 @@ pub(crate) use dynamic_markup::{close, end_closed_document, open, open_window, w
 /// A parser `document.open()` made.
 pub(crate) type ScriptParser = Parser<dyn ScriptEngine>;
 
+/// Either an HTML document parser or a strict streaming XML 1.0 document parser.
+enum DocumentParser {
+    Html(Box<Parser<dyn ScriptEngine>>),
+    Xml(Box<XmlParser<dyn ScriptEngine>>),
+}
+
+impl DocumentParser {
+    fn push(&mut self, text: &str) {
+        match self {
+            Self::Html(p) => p.push(text),
+            Self::Xml(p) => p.push(text),
+        }
+    }
+
+    fn as_html_mut(&mut self) -> Option<&mut Parser<dyn ScriptEngine>> {
+        match self {
+            Self::Html(p) => Some(p),
+            Self::Xml(_) => None,
+        }
+    }
+
+    fn into_html(self) -> Option<Parser<dyn ScriptEngine>> {
+        match self {
+            Self::Html(p) => Some(*p),
+            Self::Xml(_) => None,
+        }
+    }
+}
+
 /// A frame's document's loading: its decoder, its markup's filter, what
 /// its parser hasn't been given yet, its parser, and its text so far; the
 /// parser's script it waits for, and those to run after parsing.
@@ -40,7 +69,7 @@ pub struct DocumentLoader {
     markup: MarkupFilter,
     input: ParserInput,
     /// None while a run has it, and once it is finished.
-    parser: Option<Parser<dyn ScriptEngine>>,
+    parser: Option<DocumentParser>,
     /// The body has all come (its load ended): once its input is spent,
     /// the parser finishes; aborted if it stopped short (an error, or its
     /// load was stopped).
@@ -170,15 +199,31 @@ impl DocumentLoader {
         more: bool,
         parent_encoding: Option<&'static encoding_rs::Encoding>,
     ) -> Self {
+        let is_xml = !srcdoc
+            && site::mime::parse_mime_type(mime_type)
+                .is_some_and(|parsed| site::mime::is_xml_mime_type(&parsed.essence));
+        dom.read(|cx| cx.set_html_document(document.get(cx.gc), !is_xml));
         // Scripting as the document is sandboxed (its host sandboxes it
         // before it is loaded).
         let scripting = dom.read(|cx| !crate::frame::scripting_disabled(cx, document.get(cx.gc)));
-        let parser = Parser::with_scripting(dom, document, srcdoc, scripting);
+        let parser = if is_xml {
+            DocumentParser::Xml(Box::new(XmlParser::with_scripting(
+                dom, document, scripting,
+            )))
+        } else {
+            DocumentParser::Html(Box::new(Parser::with_scripting(
+                dom, document, srcdoc, scripting,
+            )))
+        };
         let parent_encoding = (!srcdoc).then_some(parent_encoding).flatten();
         Self {
             document: document.clone(),
             decoder: DocumentDecoder::new(mime_type, charset, start, more, parent_encoding),
-            markup: MarkupFilter::new(mime_type),
+            markup: if is_xml {
+                MarkupFilter::Xml
+            } else {
+                MarkupFilter::new(mime_type)
+            },
             input: ParserInput::default(),
             parser: Some(parser),
             ended: false,
@@ -209,7 +254,7 @@ impl DocumentLoader {
             decoder: DocumentDecoder::new("text/html", Some("utf-8"), &[], false, None),
             markup: MarkupFilter::new("text/html"),
             input: ParserInput::default(),
-            parser: Some(parser),
+            parser: Some(DocumentParser::Html(Box::new(parser))),
             ended: false,
             aborted: false,
             wasm: false,
@@ -244,7 +289,7 @@ impl DocumentLoader {
             .chain(self.deferred.drain(..))
             .collect();
         self.input = ParserInput::default();
-        self.parser = Some(parser);
+        self.parser = Some(DocumentParser::Html(Box::new(parser)));
         self.ended = false;
         self.aborted = false;
         self.body_parsed = false;
@@ -399,12 +444,42 @@ pub fn parse(
             }
             continue;
         }
-        let Some(mut parser) = loader.parser.take() else {
+        let Some(parser) = loader.parser.take() else {
             return (ParseOutcome::Stopped, engine);
         };
+        enum StepResult {
+            NeedsInput,
+            Script {
+                element: html::parser::SinkHandle,
+                line: u64,
+            },
+            XmlError(XmlParseError),
+            XmlFinished,
+        }
         // The engine lent to the parser for its run (it constructs the
         // custom elements it defines at once), and given back.
-        let (state, lent) = parser.resume(engine);
+        let (step, parser, lent) = match parser {
+            DocumentParser::Html(mut p) => {
+                let (state, lent) = p.resume(engine);
+                let step = match state {
+                    ParserState::NeedsInput => StepResult::NeedsInput,
+                    ParserState::Script { element, line } => StepResult::Script { element, line },
+                };
+                (step, DocumentParser::Html(p), lent)
+            }
+            DocumentParser::Xml(mut p) => {
+                let (state, lent) = p.resume(engine);
+                let step = match state {
+                    XmlParserState::NeedsInput => StepResult::NeedsInput,
+                    XmlParserState::Script { element, line } => {
+                        StepResult::Script { element, line }
+                    }
+                    XmlParserState::Error(err) => StepResult::XmlError(err),
+                    XmlParserState::Finished => StepResult::XmlFinished,
+                };
+                (step, DocumentParser::Xml(p), lent)
+            }
+        };
         engine = lent;
         let Some(loader) = engine.document_loader(frame) else {
             return (ParseOutcome::Stopped, engine);
@@ -415,8 +490,8 @@ pub fn parse(
             return (ParseOutcome::Stopped, engine);
         }
         loader.parser = Some(parser);
-        match state {
-            ParserState::NeedsInput => {
+        match step {
+            StepResult::NeedsInput => {
                 let has_input = !loader.input.is_empty();
                 let ended = loader.ended;
                 if has_input {
@@ -453,11 +528,65 @@ pub fn parse(
                 else {
                     return (ParseOutcome::Stopped, engine);
                 };
-                let mut engine = parser.finish(engine);
+                match parser {
+                    DocumentParser::Html(p) => {
+                        let mut engine = p.finish(engine);
+                        parsed(engine.as_mut(), frame, &document);
+                        return (ParseOutcome::Parsed, engine);
+                    }
+                    DocumentParser::Xml(mut p) => {
+                        let (state, lent) = p.finish(engine);
+                        engine = lent;
+                        match state {
+                            XmlParserState::Finished | XmlParserState::NeedsInput => {
+                                parsed(engine.as_mut(), frame, &document);
+                                return (ParseOutcome::Parsed, engine);
+                            }
+                            XmlParserState::Error(err) => {
+                                insert_xml_parsererror(engine.dom_mut(), &document, &err);
+                                parsed(engine.as_mut(), frame, &document);
+                                return (ParseOutcome::Parsed, engine);
+                            }
+                            XmlParserState::Script { element, line } => {
+                                if let Some(loader) = engine.document_loader(frame) {
+                                    loader.parser = Some(DocumentParser::Xml(p));
+                                }
+                                let element = element.root().clone();
+                                if let Some(root) = engine.local_root_of(frame) {
+                                    engine.local_root_tell_title(root);
+                                }
+                                engine.perform_microtask_checkpoint();
+                                if engine
+                                    .document_loader(frame)
+                                    .is_none_or(|loader| loader.generation != generation)
+                                {
+                                    return (ParseOutcome::Stopped, engine);
+                                }
+                                let line = u32::try_from(line).unwrap_or(u32::MAX);
+                                stopped_at_script(engine.as_mut(), frame, &document, element, line);
+                            }
+                        }
+                    }
+                }
+            }
+            StepResult::XmlFinished => {
+                if let Some(loader) = engine.document_loader(frame) {
+                    loader.parser = None;
+                }
                 parsed(engine.as_mut(), frame, &document);
                 return (ParseOutcome::Parsed, engine);
             }
-            ParserState::Script { element, line } => {
+            StepResult::XmlError(err) => {
+                if let Some(loader) = engine.document_loader(frame) {
+                    loader.parser = None;
+                    loader.input = ParserInput::default();
+                    loader.ended = true;
+                }
+                insert_xml_parsererror(engine.dom_mut(), &document, &err);
+                parsed(engine.as_mut(), frame, &document);
+                return (ParseOutcome::Parsed, engine);
+            }
+            StepResult::Script { element, line } => {
                 let element = element.root().clone();
                 // The title parsed so far goes before the script runs
                 // (Blink tells it as its `<title>` ends; a script may set
@@ -958,9 +1087,22 @@ fn body_parsed(engine: &mut dyn ScriptEngine, frame: FrameId) -> bool {
         return true;
     }
     let document = loader.document.clone();
-    let parsed = engine
-        .dom_mut()
-        .read(|cx| cx.body(document.get(cx.gc)).is_some());
+    let parsed = engine.dom_mut().read(|cx| {
+        let doc = document.get(cx.gc);
+        if cx.body(doc).is_some() {
+            return true;
+        }
+        if !cx.is_html_document(doc) {
+            let mut child = cx.first_child(doc);
+            while let Some(node) = child {
+                if cx.kind(node) == NodeKind::Element {
+                    return true;
+                }
+                child = cx.next_sibling(node);
+            }
+        }
+        false
+    });
     if parsed && let Some(loader) = engine.document_loader(frame) {
         loader.body_parsed = true;
     }
@@ -1389,55 +1531,65 @@ fn release_scripts(cx: &dom::Cx<'_, '_>, scripts: &[ParserScript]) {
     }
 }
 
-/// A document's text as the HTML parser reads it, a piece at a time as
-/// it comes: HTML as it is; XHTML through the HTML parser too (there is no
-/// XML parser for documents yet, and the WPT tests we run are well-formed
-/// documents it reads the same, except for CDATA sections, usually around
-/// `<style>` contents, whose markers an XML parser drops: so they are
-/// dropped first); any other type as text in a `<pre>` (Blink's
+/// Inserts a Blink-style `<parsererror>` block into a navigated XML document
+/// after a fatal well-formedness error (Blink `XMLDocumentParser::InsertErrorMessageBlock`):
+/// if no root element was built yet, `<parsererror>` becomes the root; if an
+/// HTML `<body>` exists inside an XHTML root, it is inserted as its first
+/// child; otherwise as the first child of the root element.
+fn insert_xml_parsererror(dom: &mut Dom, document: &NodeRoot, error: &XmlParseError) {
+    dom.mutate(|cx| {
+        let doc = document.get(cx.gc);
+        let err_el = crate::attr::create_parsererror_element(cx, doc, error);
+        let target = cx.body(doc).or_else(|| {
+            let mut child = cx.first_child(doc);
+            while let Some(node) = child {
+                if cx.kind(node) == NodeKind::Element {
+                    return Some(node);
+                }
+                child = cx.next_sibling(node);
+            }
+            None
+        });
+        match target {
+            Some(parent) => {
+                let first = cx.first_child(parent);
+                cx.insert(parent, err_el, first);
+            }
+            None => cx.insert(doc, err_el, None),
+        }
+    });
+}
+
+/// A document's text as its parser reads it, a piece at a time as it comes:
+/// HTML and XML verbatim; any other type as text in a `<pre>` (Blink's
 /// `TextDocumentParser`).
 pub(crate) enum MarkupFilter {
     Html,
-    /// The end of what came that may be the start of a CDATA marker, held
-    /// for what comes next.
-    Xhtml {
-        held: String,
-    },
+    Xml,
     /// Whether the `<pre>` has gone.
     Text {
         started: bool,
     },
 }
 
-const CDATA_START: &str = "<![CDATA[";
-const CDATA_END: &str = "]]>";
-
 impl MarkupFilter {
     pub(crate) fn new(mime_type: &str) -> Self {
-        match mime_type {
-            "text/html" => Self::Html,
-            "application/xhtml+xml" => Self::Xhtml {
-                held: String::new(),
-            },
-            _ => Self::Text { started: false },
+        if mime_type.eq_ignore_ascii_case("text/html") {
+            Self::Html
+        } else if site::mime::parse_mime_type(mime_type)
+            .is_some_and(|parsed| site::mime::is_xml_mime_type(&parsed.essence))
+        {
+            Self::Xml
+        } else {
+            Self::Text { started: false }
         }
     }
 
     /// The markup of the text's next piece, `text` (`last`: the end of
     /// it).
-    pub(crate) fn push(&mut self, text: &str, last: bool) -> String {
+    pub(crate) fn push(&mut self, text: &str, _last: bool) -> String {
         match self {
-            Self::Html => text.to_owned(),
-            Self::Xhtml { held } => {
-                let mut markup = std::mem::take(held);
-                markup.push_str(text);
-                let mut markup = markup.replace(CDATA_START, "").replace(CDATA_END, "");
-                if !last {
-                    let keep = marker_start_at_end(&markup);
-                    *held = markup.split_off(markup.len().saturating_sub(keep));
-                }
-                markup
-            }
+            Self::Html | Self::Xml => text.to_owned(),
             Self::Text { started } => {
                 let escaped = text
                     .replace('&', "&amp;")
@@ -1453,17 +1605,6 @@ impl MarkupFilter {
             }
         }
     }
-}
-
-/// How long the end of `markup` is that starts a CDATA marker (and
-/// isn't one): 0 if none does. The markers are ASCII, so it ends at a
-/// character's boundary.
-fn marker_start_at_end(markup: &str) -> usize {
-    [CDATA_START, CDATA_END]
-        .iter()
-        .flat_map(|marker| (1..marker.len()).filter(|&len| markup.ends_with(&marker[..len])))
-        .max()
-        .unwrap_or(0)
 }
 
 /// A document's markup its parser hasn't been given yet, in the pieces it
@@ -1536,16 +1677,20 @@ mod tests {
     }
 
     #[test]
-    fn xhtml_drops_cdata_markers_cut_between_pieces() {
-        let mut filter = MarkupFilter::new("application/xhtml+xml");
-        let pieces = ["<style><![CD", "ATA[p{}]", "]></style>]", "]"];
-        let markup: String = pieces
-            .iter()
-            .enumerate()
-            .map(|(at, piece)| filter.push(piece, at + 1 == pieces.len()))
-            .collect();
-        // What only looked like a marker's start comes out at the end.
-        assert_eq!(markup, "<style>p{}</style>]]");
+    fn xml_mimes_pass_through_verbatim_without_stripping_cdata() {
+        for mime in [
+            "application/xhtml+xml",
+            "image/svg+xml",
+            "text/xml",
+            "application/xml",
+            "application/rss+xml",
+        ] {
+            let mut filter = MarkupFilter::new(mime);
+            assert_eq!(
+                filter.push("<a/><![CDATA[<b/>]]>", true),
+                "<a/><![CDATA[<b/>]]>"
+            );
+        }
     }
 
     /// Given in slices of whole characters, the pieces' text as it was.

@@ -15,10 +15,7 @@ pub(crate) fn of_preferred_set<'gc>(
     if cx.link_explicitly_enabled(owner) {
         return true;
     }
-    let title = cx
-        .get_attribute(owner, "title")
-        .map(|title| title.to_str().into_owned())
-        .filter(|title| !title.is_empty());
+    let title = cx.stylesheet_title(owner);
     let alternate = cx.is_alternate_stylesheet(owner);
     match title {
         Some(title) => {

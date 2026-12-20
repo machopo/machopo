@@ -72,15 +72,33 @@ pub(crate) fn class_name<'gc>(
     Ok(cx.svg_class_name(this))
 }
 
-/// `baseVal`: its attribute's value, the empty string without one.
+/// `href`: the same `SVGAnimatedString` over the `href` attribute (with
+/// `xlink:href` fallback on read) each time.
+pub(crate) fn href<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: NodeRef<'gc>,
+) -> Result<Gc<'gc, SvgAnimatedString>, ApiError> {
+    Ok(cx.svg_href(this))
+}
+
+/// `baseVal`: its attribute's value, the empty string without one (`href`
+/// falls back to `xlink:href` when no-namespace `href` is absent per SVG 2
+/// `SVGURIReference`).
 pub(crate) fn base_val<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, SvgAnimatedString>,
 ) -> Result<DomStr<'gc>, ApiError> {
     let (element, attribute) = cx.svg_animated_string_attribute(this);
-    let value = cx
+    let raw = cx
         .attribute_value_by_id(element, attribute.local())
-        .map_or_else(|| DomString::from(""), |value| value.to_owned());
+        .or_else(|| {
+            (attribute.local() == names::local::HREF)
+                .then(|| {
+                    cx.attribute_value_ns(element, Some("http://www.w3.org/1999/xlink"), "href")
+                })
+                .flatten()
+        });
+    let value = raw.map_or_else(|| DomString::from(""), |value| value.to_owned());
     Ok(DomStr::Owned(value))
 }
 

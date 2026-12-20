@@ -1,0 +1,18 @@
+# about:demo's inline XML Document Pipeline & SVG <script> panel (DOMParser,
+# <parsererror>, XMLSerializer, XML innerHTML namespace inheritance, and
+# embedded + dynamic SVG <script>) plus loopback HTTP navigation to a
+# standalone application/xhtml+xml page with prolog <?xml-stylesheet?> and a
+# standalone image/svg+xml document with inline + external SVG <script> and
+# viewport-filling root <svg>.
+window size=800x1000
+navigate about:demo
+wait-loaded
+scroll-to #xml-svg-script-demo
+click #xml-svg-btn
+wait-text #xml-svg-note "xml=<ok> parsererror=true serialized=true fragNs=http://www.w3.org/2000/svg fragErr=SyntaxError svgScript=parser+dynamic"
+navigate-site a.test pages/xml-stylesheet.xhtml
+wait-loaded
+wait-text #result "ct=application/xhtml+xml xmlDoc=false pi=true color=rgb(22, 163, 74)"
+navigate-site a.test pages/xml-svg-script.svg
+wait-loaded
+wait-text #result "ct=image/svg+xml root=true log=inline+ext fills=true"

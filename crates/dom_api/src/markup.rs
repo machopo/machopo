@@ -1,14 +1,13 @@
 //! Markup in and out of the tree (HTML's "DOM parsing and serialization"):
-//! `innerHTML`, `outerHTML` and `insertAdjacentHTML`. The parsing (HTML's
-//! fragment parsing algorithm, in the member's operation) and serializing
-//! are `html`'s; this is the DOM side, Blink's `Element` members and
-//! `editing/serializers/serialization.cc`.
-//!
-//! An XML document's markup would be XML's (its parser and serializer),
-//! which machopo doesn't have: the members there are a `NotSupportedError`.
+//! `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `setHTMLUnsafe`, `getHTML`,
+//! and `Document.parseHTMLUnsafe`. HTML parsing and serializing and strict XML
+//! 1.0 fragment parsing and W3C DOM Parsing XML serializing live in `html`;
+//! this is the DOM side (Blink's `Element` members and
+//! `editing/serializers/serialization.cc`).
 
 use dom::{NewFragment, NodeKind, NodeRef, QualName, names};
 use elise::Gc;
+use html::parser::InScopeNamespaces;
 
 use crate::exception::{DomException, ExceptionName};
 use crate::typed::DomStr;
@@ -28,20 +27,82 @@ fn error(name: ExceptionName, message: String) -> ApiError {
     ApiError::Dom(DomException { name, message })
 }
 
-/// The `NotSupportedError` of markup in an XML document (`what` is the
-/// member); `Ok` in an HTML one.
-pub(crate) fn html_only<'gc>(
+/// Collects in-scope namespace declarations along `context` and its ancestors
+/// for XML fragment parsing (W3C DOM Parsing §3.2.2).
+pub(crate) fn collect_in_scope_namespaces<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    node: NodeRef<'gc>,
-    what: &str,
-) -> Result<(), ApiError> {
-    if cx.is_html_document(cx.document_of(node)) {
-        return Ok(());
+    context: NodeRef<'gc>,
+) -> InScopeNamespaces {
+    let mut chain = Vec::new();
+    let mut cur = Some(context);
+    while let Some(at) = cur {
+        if cx.kind(at) == NodeKind::Element {
+            chain.push(at);
+        }
+        cur = cx.parent(at);
     }
-    Err(error(
-        ExceptionName::NotSupported,
-        format!("{what}: markup in an XML document needs an XML parser, which there isn't"),
-    ))
+    let mut default_namespace: Option<String> = None;
+    let mut prefixes: Vec<(String, String)> = Vec::new();
+    for el in chain.into_iter().rev() {
+        let mut explicit_default = None;
+        for idx in 0..cx.attribute_count(el) {
+            let Some(attr) = cx.attribute_at(el, idx) else {
+                continue;
+            };
+            if attr.name.namespace != names::XMLNS_NAMESPACE {
+                continue;
+            }
+            let local = names::get(attr.name.local);
+            let value = attr.value.to_str().into_owned();
+            if attr.name.prefix == names::NONE && &*local == "xmlns" {
+                explicit_default = Some(value);
+            } else if attr.name.prefix != names::NONE
+                && &*names::get(attr.name.prefix) == "xmlns"
+                && !value.is_empty()
+                && &*local != "xml"
+                && &*local != "xmlns"
+            {
+                prefixes.push((local.to_string(), value));
+            }
+        }
+        if let Some(val) = explicit_default {
+            default_namespace = (!val.is_empty()).then_some(val);
+        } else if let Some(name) = cx.element_name(el) {
+            if name.prefix == names::NONE {
+                default_namespace =
+                    (name.namespace != names::NONE).then(|| names::get(name.namespace).to_string());
+            } else if name.namespace != names::NONE {
+                let p = names::get(name.prefix).to_string();
+                let u = names::get(name.namespace).to_string();
+                if p != "xml" && p != "xmlns" {
+                    prefixes.push((p, u));
+                }
+            }
+        }
+    }
+    InScopeNamespaces {
+        default_namespace,
+        prefixes,
+    }
+}
+
+/// Parses an XML fragment in `document`, optionally inheriting namespaces from
+/// `context`, mapping any well-formedness error to `SyntaxError`.
+pub(crate) fn parse_xml_fragment<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    document: NodeRef<'gc>,
+    context: Option<NodeRef<'gc>>,
+    markup: &str,
+) -> Result<NodeRef<'gc>, ApiError> {
+    let in_scope = context
+        .map(|el| collect_in_scope_namespaces(cx, el))
+        .unwrap_or_default();
+    html::parser::parse_xml_fragment_in(cx, document, &in_scope, markup).map_err(|err| {
+        error(
+            ExceptionName::Syntax,
+            format!("XML fragment parse error: {err}"),
+        )
+    })
 }
 
 /// HTML's fragment parsing algorithm with `context`, into a new fragment
@@ -70,14 +131,20 @@ pub(crate) fn body_of<'gc>(cx: &ApiCx<'_, 'gc>, node: NodeRef<'gc>) -> NodeRef<'
     cx.create_element(cx.document_of(node), QualName::html("body"))
 }
 
-/// `innerHTML`'s getter: the HTML fragment serialization of `this`'s
-/// children (a `<template>`'s contents).
+/// `innerHTML`'s getter: HTML fragment serialization in an HTML document, or
+/// strict W3C DOM Parsing XML fragment serialization (`InvalidStateError` if
+/// not well-formed XML) in an XML document.
 pub(crate) fn inner_html<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: NodeRef<'gc>,
 ) -> Result<DomStr<'gc>, ApiError> {
-    html_only(cx, this, "innerHTML")?;
-    let markup = html::parser::serialize_children(cx, this, scripting_enabled(cx, this));
+    let doc = cx.document_of(this);
+    let markup = if cx.is_html_document(doc) {
+        html::parser::serialize_children(cx, this, scripting_enabled(cx, this))
+    } else {
+        html::parser::serialize_xml_children(cx, this, true)
+            .map_err(|err| error(ExceptionName::InvalidState, err.to_string()))?
+    };
     Ok(DomStr::fresh(markup))
 }
 
@@ -88,8 +155,12 @@ pub(crate) fn set_inner_html<'gc>(
     this: NodeRef<'gc>,
     value: &str,
 ) -> Result<(), ApiError> {
-    html_only(cx, this, "innerHTML")?;
-    let fragment = parse_new_fragment(cx, this, value);
+    let doc = cx.document_of(this);
+    let fragment = if cx.is_html_document(doc) {
+        parse_new_fragment(cx, this, value)
+    } else {
+        NewFragment::inserted(parse_xml_fragment(cx, doc, Some(this), value)?)
+    };
     let parent = cx.template_content(this).unwrap_or(this);
     cx.replace_all_new(parent, fragment);
     Ok(())
@@ -103,45 +174,61 @@ pub(crate) fn set_shadow_inner_html<'gc>(
     value: &str,
 ) -> Result<(), ApiError> {
     let host = cx.shadow_host(root).expect("a shadow root has its host");
-    html_only(cx, host, "innerHTML")?;
-    let fragment = parse_new_fragment(cx, host, value);
+    let doc = cx.document_of(host);
+    let fragment = if cx.is_html_document(doc) {
+        parse_new_fragment(cx, host, value)
+    } else {
+        NewFragment::inserted(parse_xml_fragment(cx, doc, Some(host), value)?)
+    };
     cx.replace_all_new(root, fragment);
     Ok(())
 }
 
-/// `outerHTML`'s getter: the serialization of `this` itself.
+/// `outerHTML`'s getter: HTML or strict XML serialization of `this` itself.
 pub(crate) fn outer_html<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: NodeRef<'gc>,
 ) -> Result<DomStr<'gc>, ApiError> {
-    html_only(cx, this, "outerHTML")?;
-    let markup = html::parser::serialize_node(cx, this, scripting_enabled(cx, this));
+    let doc = cx.document_of(this);
+    let markup = if cx.is_html_document(doc) {
+        html::parser::serialize_node(cx, this, scripting_enabled(cx, this))
+    } else {
+        html::parser::serialize_xml_node(cx, this, true)
+            .map_err(|err| error(ExceptionName::InvalidState, err.to_string()))?
+    };
     Ok(DomStr::fresh(markup))
 }
 
 /// `outerHTML`'s setter: nothing with no parent; a document parent is a
 /// `NoModificationAllowedError`; else `value` parsed with the parent as
-/// the context (a new `<body>` for a fragment) replaces `this`.
+/// the context (a new `<body>` for a fragment in HTML, or empty namespaces in
+/// XML) replaces `this`.
 pub(crate) fn set_outer_html<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: NodeRef<'gc>,
     value: &str,
 ) -> Result<(), ApiError> {
-    html_only(cx, this, "outerHTML")?;
     let Some(parent) = cx.parent(this) else {
         return Ok(());
     };
-    let context = match cx.kind(parent) {
-        NodeKind::Document => {
-            return Err(error(
-                ExceptionName::NoModificationAllowed,
-                "outerHTML: the element's parent is a document".to_owned(),
-            ));
-        }
-        NodeKind::DocumentFragment => body_of(cx, this),
-        _ => parent,
+    if cx.kind(parent) == NodeKind::Document {
+        return Err(error(
+            ExceptionName::NoModificationAllowed,
+            "outerHTML: the element's parent is a document".to_owned(),
+        ));
+    }
+    let doc = cx.document_of(this);
+    let fragment = if cx.is_html_document(doc) {
+        let context = if cx.kind(parent) == NodeKind::DocumentFragment {
+            body_of(cx, this)
+        } else {
+            parent
+        };
+        parse_new_fragment(cx, context, value)
+    } else {
+        let context = (cx.kind(parent) == NodeKind::Element).then_some(parent);
+        NewFragment::inserted(parse_xml_fragment(cx, doc, context, value)?)
     };
-    let fragment = parse_new_fragment(cx, context, value);
     cx.replace_with_new(this, fragment);
     Ok(())
 }
@@ -157,10 +244,9 @@ enum Position {
 
 /// `insertAdjacentHTML(position, string)`: `string` parsed with `this`
 /// (`afterbegin`, `beforeend`) or its parent (`beforebegin`, `afterend`;
-/// none or a document is a `NoModificationAllowedError`) as the context,
-/// a new `<body>` for one that isn't an element or is an HTML document's
-/// `<html>`; then inserted there (DOM's "pre-insert": it may throw). Any
-/// other position is a `SyntaxError`.
+/// none or a document is a `NoModificationAllowedError`) as the context; then
+/// inserted there (DOM's "pre-insert": it may throw). Any other position is a
+/// `SyntaxError`.
 pub(crate) fn insert_adjacent_html<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: NodeRef<'gc>,
@@ -179,7 +265,6 @@ pub(crate) fn insert_adjacent_html<'gc>(
             ));
         }
     };
-    html_only(cx, this, "insertAdjacentHTML")?;
     let context = if matches!(position, Position::BeforeBegin | Position::AfterEnd) {
         match cx.parent(this) {
             Some(parent) if cx.kind(parent) != NodeKind::Document => parent,
@@ -193,15 +278,21 @@ pub(crate) fn insert_adjacent_html<'gc>(
     } else {
         this
     };
-    let is_html_root = cx.element_name(context).is_some_and(|name| {
-        name.namespace == names::HTML_NAMESPACE && name.local == names::local::HTML
-    }) && cx.is_html_document(cx.document_of(context));
-    let context = if cx.kind(context) != NodeKind::Element || is_html_root {
-        body_of(cx, this)
+    let doc = cx.document_of(this);
+    let fragment = if cx.is_html_document(doc) {
+        let is_html_root = cx.element_name(context).is_some_and(|name| {
+            name.namespace == names::HTML_NAMESPACE && name.local == names::local::HTML
+        });
+        let context = if cx.kind(context) != NodeKind::Element || is_html_root {
+            body_of(cx, this)
+        } else {
+            context
+        };
+        parse_new_fragment(cx, context, string)
     } else {
-        context
+        let context = (cx.kind(context) == NodeKind::Element).then_some(context);
+        NewFragment::inserted(parse_xml_fragment(cx, doc, context, string)?)
     };
-    let fragment = parse_new_fragment(cx, context, string);
     let parent = cx.parent(this);
     match position {
         Position::BeforeBegin => {
@@ -220,16 +311,15 @@ pub(crate) fn insert_adjacent_html<'gc>(
     Ok(())
 }
 
-/// `setHTMLUnsafe(html)` (HTML's "unsafely set HTML"): `html` parsed with
-/// `this` as the context, its `<template shadowrootmode>`s attaching
-/// declarative shadow roots, and `this`'s children (a `<template>`'s
-/// contents) replaced with it. An XML document's isn't supported.
+/// `setHTMLUnsafe(html)` (HTML's "unsafely set HTML"): always uses the HTML
+/// fragment parser (even in XML documents per HTML §8.8.1), attaching
+/// declarative shadow roots, replacing `this`'s children (a `<template>`'s
+/// contents).
 pub(crate) fn set_html_unsafe<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: NodeRef<'gc>,
     html: &str,
 ) -> Result<(), ApiError> {
-    html_only(cx, this, "setHTMLUnsafe")?;
     let fragment =
         html::parser::parse_fragment_unsafe_in(cx, this, html, scripting_enabled(cx, this));
     let parent = cx.template_content(this).unwrap_or(this);
@@ -245,7 +335,6 @@ pub(crate) fn set_shadow_html_unsafe<'gc>(
     html: &str,
 ) -> Result<(), ApiError> {
     let host = cx.shadow_host(root).expect("a shadow root has its host");
-    html_only(cx, host, "setHTMLUnsafe")?;
     let fragment =
         html::parser::parse_fragment_unsafe_in(cx, host, html, scripting_enabled(cx, host));
     cx.replace_all(root, Some(fragment));
@@ -273,17 +362,15 @@ pub(crate) fn parse_html_unsafe<'gc>(
     Ok(document)
 }
 
-/// `getHTML(options)`: the HTML fragment serialization of `this`'s children
-/// (a `<template>`'s contents), the shadow roots of `this` and its
-/// descendants written as `<template shadowrootmode>`s if serializable
-/// (with `serializableShadowRoots`) or among `shadowRoots`.
+/// `getHTML(options)`: always uses the HTML fragment serializer (even in XML
+/// documents per HTML §8.8.1), writing `this`'s children (a `<template>`'s
+/// contents) and requested shadow roots as `<template shadowrootmode>`.
 pub(crate) fn get_html<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: NodeRef<'gc>,
     options: crate::typed::GetHtmlOptions<'gc>,
 ) -> Result<DomStr<'gc>, ApiError> {
     let context = cx.shadow_host(this).unwrap_or(this);
-    html_only(cx, context, "getHTML")?;
     let shadows = html::parser::ShadowRoots {
         serializable: options.serializable_shadow_roots,
         listed: &options.shadow_roots,

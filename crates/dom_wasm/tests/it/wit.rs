@@ -286,6 +286,7 @@ fn a_guest_gets_the_plain_members() {
             "SVGSVGElement",
             "SVGStyleElement",
             "SVGTextContentElement",
+            "SVGScriptElement",
             "TextMetrics",
             "Path2D",
             "CanvasPattern",
@@ -303,6 +304,7 @@ fn a_guest_gets_the_plain_members() {
             "Text",
             "NamedNodeMap",
             "DOMParser",
+            "XMLSerializer",
             "AbstractRange",
             "StaticRange",
             "Range",
@@ -310,6 +312,7 @@ fn a_guest_gets_the_plain_members() {
             "NodeIterator",
             "TreeWalker",
             "Comment",
+            "ProcessingInstruction",
             "TextDecoder",
             "TextEncoder",
             "FormDataEvent",
@@ -425,6 +428,8 @@ fn a_guest_gets_the_plain_members() {
                 "DocumentType" | "CharacterData" => &["before", "after", "replaceWith"],
                 // The constructors (the caller's realm's document).
                 "Text" | "Comment" => &["constructor"],
+                // CSSOM `LinkStyle`: returns a `CSSStyleSheet`, not a node.
+                "ProcessingInstruction" => &["sheet"],
                 // Whole: its kind, a fragment's, doesn't tell a shadow root.
                 "ShadowRoot" => &[
                     "styleSheets",

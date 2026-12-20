@@ -827,9 +827,10 @@ fn a_contextual_fragment_is_parsed_in_the_ranges_element() {
                 "made,true",
             ),
             (
-                "var xml = document.implementation.createDocument(null, 'root'); var xr = xml.createRange(); xr.selectNodeContents(xml.documentElement); \
-              error(() => xr.createContextualFragment('<a/>'))",
-                "NotSupportedError",
+                "var xml = document.implementation.createDocument('urn:test', 'root'); var xr = xml.createRange(); xr.selectNodeContents(xml.documentElement); \
+              var xf = xr.createContextualFragment('<a/>'); \
+              [xf.firstChild.localName, xf.firstChild.namespaceURI, error(() => xr.createContextualFragment('<a>'))].join()",
+                "a,urn:test,SyntaxError",
             ),
         ],
     );

@@ -1,17 +1,34 @@
-//! The XML parser: SVG files into the DOM, with xml5ever, the entities a
-//! DOCTYPE declares expanded first (as libxml2, Chrome's, does).
+//! Strict streaming XML 1.0 + Namespaces 1.0 parser tests.
 
 use std::time::{Duration, Instant};
 
-use dom::Dom;
+use dom::{Dom, NodeKind, NodeRoot, QualName};
+use html::parser::{InScopeNamespaces, ParserHost, XmlParser, XmlParserState};
 
-/// The tree of `input` parsed as an SVG file, in html5lib's format (an SVG
-/// element as `<svg name>`, an attribute's namespace before its name), and
-/// the document's content type, as an SVG image's document is given it.
-/// No HTML document: an element's names are as written.
-fn parse(input: &str) -> (String, String) {
+struct TestHost {
+    dom: Dom,
+}
+
+impl ParserHost for TestHost {
+    fn parser_dom(&mut self) -> &mut Dom {
+        &mut self.dom
+    }
+
+    fn create_custom_element(
+        &mut self,
+        _document: &NodeRoot,
+        _local: &str,
+        _attributes: &[(QualName<'_>, &str)],
+    ) -> Option<NodeRoot> {
+        None
+    }
+
+    fn run_custom_element_reactions(&mut self) {}
+}
+
+fn parse_image(input: &str) -> (String, String) {
     let mut dom = Dom::new();
-    let document = html::parser::parse_xml_document(&mut dom, input);
+    let document = html::parser::parse_xml_image_document(&mut dom, input).expect("valid XML");
     let content_type = dom.mutate(|cx| {
         let document = document.root().get(cx.gc);
         assert!(!cx.is_html_document(document));
@@ -22,20 +39,15 @@ fn parse(input: &str) -> (String, String) {
 }
 
 #[test]
-fn an_svg_file_becomes_a_tree() {
-    let (dump, content_type) = parse(
+fn an_svg_file_becomes_a_tree_with_xmlns_and_cdata() {
+    let (dump, content_type) = parse_image(
         "\u{FEFF}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!-- before -->\n\
          <?xml-stylesheet href=\"a.css\"?>\n\
          <svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"10\">\
-         <use xlink:href=\"#a\"/><text>a&amp;b&#65;<![CDATA[<c>]]></text></svg>",
+         <use xlink:href=\"#a\"/><text>a&amp;b&#65;<![CDATA[<c>]]>tail</text></svg>",
     );
     assert_eq!(content_type, "image/svg+xml");
-    // No byte order mark, no node for the XML declaration; the namespaces
-    // as declared, the declarations themselves not kept as attributes
-    // (libxml2 keeps them; a document an image is made of is script's to
-    // see no more than xml5ever's); a CDATA section as text (xml5ever makes
-    // no nodes of them).
     assert_eq!(
         dump,
         "\
@@ -43,22 +55,21 @@ fn an_svg_file_becomes_a_tree() {
 | <?xml-stylesheet href=\"a.css\">
 | <svg svg>
 |   width=\"10\"
+|   xmlns xlink=\"http://www.w3.org/1999/xlink\"
+|   xmlns xmlns=\"http://www.w3.org/2000/svg\"
 |   <svg use>
 |     xlink href=\"#a\"
 |   <svg text>
-|     \"a&bA<c>\"
+|     \"a&bA\"
+|     <![CDATA[<c>]]>
+|     \"tail\"
 "
     );
 }
 
-/// A DOCTYPE's general entities, as Illustrator writes them (the SVG
-/// namespace as one), expanded in content and attribute values, in each
-/// other, not in comments, CDATA sections or processing instructions; the
-/// internal subset gone from the DOCTYPE. External and parameter entities,
-/// and undeclared ones, are left as they are; the first declaration wins.
 #[test]
-fn a_doctypes_entities_are_expanded() {
-    let (dump, _) = parse(
+fn doctype_internal_entities_expand_and_external_skipped_in_content() {
+    let (dump, _) = parse_image(
         "<?xml version=\"1.0\"?>\n\
          <!-- a comment --><?pi before?>\n\
          <!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"svg[11].dtd\" [\n\
@@ -71,7 +82,7 @@ fn a_doctypes_entities_are_expanded() {
          \t<!ENTITY % p \"parameter\">\n\
          \t<!ENTITY ext SYSTEM \"ext.xml\">\n\
          ]>\n\
-         <svg xmlns=\"&ns_svg;\" width=\"&w;\"><!-- &w; --><text>&w;&ext;&p;<![CDATA[&w;]]></text><?pi &w;?></svg>",
+         <svg xmlns=\"&ns_svg;\" width=\"&w;\"><!-- &w; --><text>&w;&ext;<![CDATA[&w;]]></text><?pi &w;?></svg>",
     );
     assert_eq!(
         dump,
@@ -81,19 +92,18 @@ fn a_doctypes_entities_are_expanded() {
 | <!DOCTYPE svg \"-//W3C//DTD SVG 1.1//EN\" \"svg[11].dtd\">
 | <svg svg>
 |   width=\"10\"
+|   xmlns xmlns=\"http://www.w3.org/2000/svg\"
 |   <!--  &w;  -->
 |   <svg text>
-|     \"10&ext;&p;&w;\"
+|     \"10\"
+|     <![CDATA[&w;]]>
 |   <?pi &w;>
 "
     );
 }
 
-/// An entity made of ten of another, ten levels deep ("billion laughs"),
-/// stops expanding when its expansion grows too big, rather than taking
-/// gigabytes: the rest of the references are left as they are.
 #[test]
-fn entities_stop_expanding_when_too_big() {
+fn billion_laughs_and_circular_entities_fail_fast() {
     let mut subset = String::from("<!ENTITY l0 \"lol\">");
     for level in 1..10 {
         subset.push_str(&format!(
@@ -101,29 +111,48 @@ fn entities_stop_expanding_when_too_big() {
             format!("&l{};", level - 1).repeat(10)
         ));
     }
-    let input = format!(
+    let billion_laughs = format!(
         "<!DOCTYPE svg [{subset}]><svg xmlns=\"http://www.w3.org/2000/svg\"><text>&l9;</text></svg>"
     );
     let start = Instant::now();
-    let (dump, _) = parse(&input);
-    assert!(start.elapsed() < Duration::from_secs(5));
-    assert!(dump.len() < 4 << 20, "{} bytes", dump.len());
-    assert!(dump.contains("lollol"), "some of it expanded");
-    assert!(dump.contains("&l"), "the rest left as references");
+    let mut dom = Dom::new();
+    let err =
+        dom.mutate(|cx| html::parser::parse_xml_document_in(cx, &billion_laughs).unwrap_err());
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert!(
+        err.message.contains("size limit") || err.message.contains("depth"),
+        "{err}"
+    );
+
+    let circular = "<!DOCTYPE svg [<!ENTITY a \"x&b;\"><!ENTITY b \"&a;\">]><svg>&a;</svg>";
+    let err = dom.mutate(|cx| html::parser::parse_xml_document_in(cx, circular).unwrap_err());
+    assert!(err.message.contains("Circular"), "{err}");
+
+    let circular_attr = "<!DOCTYPE svg [<!ENTITY a \"x&b;\"><!ENTITY b \"&a;\">]><svg v=\"&a;\"/>";
+    let err = dom.mutate(|cx| html::parser::parse_xml_document_in(cx, circular_attr).unwrap_err());
+    assert!(err.message.contains("Circular"), "{err}");
 }
 
-/// Malformed XML is parsed as xml5ever recovers it (Chrome breaks the image
-/// at the first error): a missing end tag, an end tag of another element.
 #[test]
-fn malformed_xml_is_recovered() {
-    let (dump, _) = parse("<svg xmlns=\"http://www.w3.org/2000/svg\"><g><rect/></svg><circle/>");
-    assert!(
-        dump.starts_with("| <svg svg>\n|   <svg g>\n|     <svg rect>\n"),
-        "{dump}"
-    );
-    // An element out of the SVG namespace is in none.
+fn malformed_svg_image_returns_none() {
     let mut dom = Dom::new();
-    let document = html::parser::parse_xml_document(&mut dom, "<svg/>");
+    assert!(
+        html::parser::parse_xml_image_document(
+            &mut dom,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><g><rect/></svg>"
+        )
+        .is_none()
+    );
+    assert!(
+        html::parser::parse_xml_image_document(
+            &mut dom,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><g>"
+        )
+        .is_none()
+    );
+
+    // An element without an SVG namespace declaration stays in no namespace.
+    let document = html::parser::parse_xml_image_document(&mut dom, "<svg/>").unwrap();
     dom.read(|cx| {
         let root = cx.first_child(document.root().get(cx.gc)).unwrap();
         let namespace = cx.element_name(root).unwrap().namespace;
@@ -131,17 +160,269 @@ fn malformed_xml_is_recovered() {
     });
 }
 
-/// An entity that refers to itself, or to one that refers back, stops
-/// expanding some levels down rather than for ever.
 #[test]
-fn entities_referring_to_themselves_stop() {
-    let (dump, _) = parse(
-        "<!DOCTYPE svg [<!ENTITY a \"x&b;\"><!ENTITY b \"&a;\">]>\
-         <svg xmlns=\"http://www.w3.org/2000/svg\"><text>&a;</text></svg>",
+fn xhtml_public_ids_enable_html_named_entities_and_plain_xml_rejects_them() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        // Without an XHTML DOCTYPE public ID, `&times;` and `&nbsp;` are errors.
+        assert!(html::parser::parse_xml_document_in(cx, "<foo>&times;</foo>").is_err());
+        assert!(
+            html::parser::parse_xml_document_in(
+                cx,
+                "<!DOCTYPE html PUBLIC \"-//CUSTOM//DTD FOO//EN\" \"foo.dtd\"><foo>&nbsp;</foo>"
+            )
+            .is_err()
+        );
+
+        // With any of the 9 HTML §13.3 XHTML/MathML public IDs, HTML entities work.
+        let xhtml = "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Strict//EN\" \
+                     \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd\">\
+                     <html xmlns=\"http://www.w3.org/1999/xhtml\"><body>&times;&nbsp;&copy;</body></html>";
+        let doc = html::parser::parse_xml_document_in(cx, xhtml).expect("XHTML entities");
+        let html_el = cx.first_child(doc).and_then(|dt| cx.next_sibling(dt)).unwrap();
+        let body = cx.first_child(html_el).unwrap();
+        let text = cx.first_child(body).unwrap();
+        assert_eq!(cx.data(text).unwrap().to_str(), "\u{00D7}\u{00A0}\u{00A9}");
+    });
+}
+
+#[test]
+fn strict_xml_and_namespaces_errors_match_domparser_wpt_cases() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        for bad in [
+            "",
+            "   \n\t ",
+            "plain text",
+            "<a/>trailing",
+            "leading<a/>",
+            "<a/><b/>",
+            "<a><b></a>",
+            "<a>unclosed",
+            "<?xml version=\"1.0\"<a/>",
+            " <?xml version=\"1.0\"?><a/>",
+            "<?XML version=\"1.0\"?><a/>",
+            "<?xml version=\"2.0\"?><a/>",
+            "<?xml encoding=\"UTF-8\" version=\"1.0\"?><a/>",
+            "<a attr=\"unterminated/>",
+            "<a x=\"1\" x=\"2\"/>",
+            "<a><!-- bad -- comment --></a>",
+            "<a><!-- bad ---></a>",
+            "<a>&undeclared;</a>",
+            "<a>\u{000B}</a>",
+            "<a>\u{000C}</a>",
+            "<a>&#0;</a>",
+            "<a>&#xFFFE;</a>",
+            "<a>]]></a>",
+            "<a x=\"1<2\"/>",
+            "<a x=\"1\"y=\"2\"/>",
+            // WPT DOMParser-parseFromString-xml-parsererror.html cases:
+            "<span x:test=\"testing\">1</span>",
+            "< span>2</span>",
+            "<span :test=\"testing\">3</span>",
+            "<span><em>4</span></em>",
+            "<span>5",
+            "6</span>",
+            "<span>7< /span>",
+            "<span>8</ span>",
+            "<span novalue>9</span>",
+            "<span =\"noattr\">10</span>",
+            "<span ::=\"test\">11</span>",
+            "<span xmlns:=\"urn:x-test:test\">12</span>",
+            "<span xmlns:xmlns=\"\">13</span>",
+            "<span data-test=testing>14</span>",
+            "15<span",
+            "<8:test xmlns:8=\"urn:x-test:test\">16</8:test>",
+            "<span xmlns:p1 xmlns:p2=\"urn:x-test:test\"/>",
+            // Namespaces in XML 1.0 strict rules:
+            "<a xmlns:p=\"\"/>",
+            "<a xmlns:p=\"http://www.w3.org/2000/xmlns/\"/>",
+            "<a xmlns:p=\"http://www.w3.org/XML/1998/namespace\"/>",
+            "<a xmlns:xml=\"urn:wrong\"/>",
+            "<a xmlns=\"http://www.w3.org/2000/xmlns/\"/>",
+            "<a xmlns=\"http://www.w3.org/XML/1998/namespace\"/>",
+            "<xmlns:a/>",
+            "<a xmlns:p=\"urn:x\" xmlns:q=\"urn:x\" p:k=\"1\" q:k=\"2\"/>",
+            "<![CDATA[top]]><a/>",
+            "<?a:b data?><a/>",
+            "<!DOCTYPE a><!DOCTYPE a><a/>",
+        ] {
+            assert!(
+                html::parser::parse_xml_document_in(cx, bad).is_err(),
+                "expected fatal XML error for: {bad:?}"
+            );
+            assert!(
+                html::parser::parse_xml_document_checked_in(cx, bad).is_none(),
+                "expected None for checked XML: {bad:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn streaming_xml_parser_byte_by_byte_matches_oneshot_and_pauses_only_on_html_and_svg_scripts() {
+    let doc_src = "\u{FEFF}<?xml version=\"1.0\"?>\r\n\
+        <html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:svg=\"http://www.w3.org/2000/svg\" xmlns:other=\"urn:other\">\r\n\
+        <head><script>a = 1;</script></head>\r\n\
+        <body>\r\n\
+        <other:script>not a browser script</other:script>\r\n\
+        <svg:svg><svg:script><![CDATA[b = 2;]]></svg:script><svg:script href=\"ext.js\"/></svg:svg>\r\n\
+        <template><p>inside template</p></template>\r\n\
+        </body></html>";
+
+    let mut dom = Dom::new();
+    let doc_root = dom.mutate(|cx| cx.root(cx.create_document(false)));
+    let mut parser = XmlParser::<TestHost>::new(&dom, &doc_root);
+    let mut host = Box::new(TestHost { dom });
+    let mut paused_scripts: Vec<(String, String)> = Vec::new();
+
+    // Feed 1 UTF-8 char at a time to stress every chunk boundary.
+    for ch in doc_src.chars() {
+        let mut buf = [0u8; 4];
+        parser.push(ch.encode_utf8(&mut buf));
+        loop {
+            let (state, back) = parser.resume(host);
+            host = back;
+            match state {
+                XmlParserState::NeedsInput => break,
+                XmlParserState::Script { element, .. } => {
+                    let info = host.dom.read(|cx| {
+                        let el = element.root().get(cx.gc);
+                        let name = cx.element_name(el).unwrap();
+                        (
+                            dom::names::get(name.namespace).to_string(),
+                            dom::names::get(name.local).to_string(),
+                        )
+                    });
+                    paused_scripts.push(info);
+                }
+                XmlParserState::Error(err) => panic!("unexpected XML error: {err}"),
+                XmlParserState::Finished => break,
+            }
+        }
+    }
+    loop {
+        let (state, back) = parser.finish(host);
+        host = back;
+        match state {
+            XmlParserState::Finished => break,
+            XmlParserState::Script { element, .. } => {
+                let info = host.dom.read(|cx| {
+                    let el = element.root().get(cx.gc);
+                    let name = cx.element_name(el).unwrap();
+                    (
+                        dom::names::get(name.namespace).to_string(),
+                        dom::names::get(name.local).to_string(),
+                    )
+                });
+                paused_scripts.push(info);
+            }
+            XmlParserState::Error(err) => panic!("unexpected XML error at EOF: {err}"),
+            XmlParserState::NeedsInput => panic!("NeedsInput after finish"),
+        }
+    }
+
+    assert_eq!(
+        paused_scripts,
+        vec![
+            (
+                "http://www.w3.org/1999/xhtml".to_owned(),
+                "script".to_owned()
+            ),
+            ("http://www.w3.org/2000/svg".to_owned(), "script".to_owned()),
+            ("http://www.w3.org/2000/svg".to_owned(), "script".to_owned()),
+        ]
     );
-    assert!(dump.contains("xxxx"), "{dump}");
-    assert!(dump.contains("&"), "the last reference left as it is");
-    assert!(dump.len() < 1000, "{} bytes", dump.len());
+
+    // Verify `<template>` children landed inside `template_content`.
+    host.dom.read(|cx| {
+        let doc = doc_root.get(cx.gc);
+        let html = cx.first_child(doc).unwrap();
+        let body = cx.last_child(html).unwrap();
+        let mut cursor = cx.first_child(body);
+        let mut found_template = false;
+        while let Some(node) = cursor {
+            if cx.kind(node) == NodeKind::Element
+                && cx
+                    .element_name(node)
+                    .is_some_and(|n| &*dom::names::get(n.local) == "template")
+            {
+                found_template = true;
+                assert!(
+                    cx.first_child(node).is_none(),
+                    "template has no direct children"
+                );
+                let content = cx
+                    .template_content(node)
+                    .expect("template content fragment");
+                let p = cx.first_child(content).expect("p inside template content");
+                assert_eq!(&*dom::names::get(cx.element_name(p).unwrap().local), "p");
+            }
+            cursor = cx.next_sibling(node);
+        }
+        assert!(found_template);
+    });
+    // Drop roots held by the parser and test before `host.dom` is dropped.
+    drop(parser);
+    drop(doc_root);
+    drop(host);
+}
+
+#[test]
+fn xml_fragment_inherits_in_scope_namespaces() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let doc = cx.create_document(false);
+        let in_scope = InScopeNamespaces {
+            default_namespace: Some("http://www.w3.org/1999/xhtml".to_owned()),
+            prefixes: vec![("s".to_owned(), "http://www.w3.org/2000/svg".to_owned())],
+        };
+        let frag = html::parser::parse_xml_fragment_in(cx, doc, &in_scope, "hello<span/><s:rect/>")
+            .expect("valid XML fragment");
+        let first = cx.first_child(frag).unwrap();
+        assert_eq!(cx.data(first).unwrap().to_str(), "hello");
+        let span = cx.next_sibling(first).unwrap();
+        assert_eq!(
+            &*dom::names::get(cx.element_name(span).unwrap().namespace),
+            "http://www.w3.org/1999/xhtml"
+        );
+        let rect = cx.next_sibling(span).unwrap();
+        assert_eq!(
+            &*dom::names::get(cx.element_name(rect).unwrap().namespace),
+            "http://www.w3.org/2000/svg"
+        );
+        assert_eq!(
+            &*dom::names::get(cx.element_name(rect).unwrap().local),
+            "rect"
+        );
+
+        // Undeclared prefix or DOCTYPE in fragment fails.
+        assert!(html::parser::parse_xml_fragment_in(cx, doc, &in_scope, "<u:x/>").is_err());
+        assert!(
+            html::parser::parse_xml_fragment_in(cx, doc, &in_scope, "<!DOCTYPE a><a/>").is_err()
+        );
+    });
+}
+
+#[test]
+fn attribute_whitespace_normalization_preserves_char_refs() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let doc = html::parser::parse_xml_document_in(
+            cx,
+            "<a literal=\"x\ty\r\nz\" charref=\"x&#9;y&#10;z&#13;w\"/>",
+        )
+        .unwrap();
+        let root = cx.first_child(doc).unwrap();
+        assert_eq!(
+            cx.get_attribute_ns(root, None, "literal").unwrap().to_str(),
+            "x y z"
+        );
+        assert_eq!(
+            cx.get_attribute_ns(root, None, "charref").unwrap().to_str(),
+            "x\ty\nz\rw"
+        );
+    });
 }
 
 #[test]
@@ -172,50 +453,6 @@ fn xml_declaration_encoding_extracts_label() {
         html::parser::xml_declaration_encoding(b"<?xml version=\"1.0\" encoding=\"latin1\""),
         None
     );
-}
-
-#[test]
-fn parse_xml_document_checked_accepts_well_formed_and_rejects_malformed() {
-    let mut dom = Dom::new();
-    dom.mutate(|cx| {
-        let doc = html::parser::parse_xml_document_checked_in(
-            cx,
-            "\u{FEFF}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- c --><root a=\"1\"><child>x &amp; y</child><br/></root>\n",
-        )
-        .expect("well-formed XML");
-        assert!(!cx.is_html_document(doc));
-        assert!(cx.is_xml_document_interface(doc));
-        let serialized = html::parser::serialize_xml_document(cx, doc);
-        assert_eq!(
-            serialized,
-            "<!-- c --><root a=\"1\"><child>x &amp; y</child><br/></root>"
-        );
-
-        for bad in [
-            "",
-            "   \n\t ",
-            "plain text",
-            "<a/>trailing",
-            "leading<a/>",
-            "<a/><b/>",
-            "<a><b></a>",
-            "<a>unclosed",
-            "<?xml version=\"1.0\"<a/>",
-            " <?xml version=\"1.0\"?><a/>",
-            "<a attr=\"unterminated/>",
-            "<a x=\"1\" x=\"2\"/>",
-            "<a><!-- bad -- comment --></a>",
-            "<a>&undeclared;</a>",
-            "<a>\u{000B}</a>",
-            "<a x=\"1<2\"/>",
-            "<a x=\"1\"y=\"2\"/>",
-        ] {
-            assert!(
-                html::parser::parse_xml_document_checked_in(cx, bad).is_none(),
-                "expected None for malformed XML: {bad:?}"
-            );
-        }
-    });
 }
 
 #[test]
@@ -258,6 +495,155 @@ fn serialize_xml_document_handles_namespaces_escaping_pi_and_doctype() {
              <plain xmlns=\"\">1&lt;2&amp;3&gt;4&#13;5</plain>\
              <p:item xmlns:p=\"http://other.test/p\"/>\
              </root>"
+        );
+    });
+}
+
+#[test]
+fn serialize_xml_edge_cases_prefix_fixup_template_html_void_and_well_formed_errors() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let doc = cx.create_document(false);
+
+        // 1) Shadowed prefix rebinding on a child element must generate `ns1`
+        //    rather than reusing the rebound prefix `p`.
+        let parent = cx.create_element(
+            doc,
+            dom::QualName {
+                namespace: Some("urn:a"),
+                prefix: Some("p"),
+                local: "outer",
+            },
+        );
+        cx.set_attribute_ns(
+            parent,
+            dom::QualName {
+                namespace: Some("http://www.w3.org/2000/xmlns/"),
+                prefix: Some("xmlns"),
+                local: "p",
+            },
+            "urn:a",
+        );
+        let child = cx.create_element(
+            doc,
+            dom::QualName {
+                namespace: Some("urn:a"),
+                prefix: Some("p"),
+                local: "inner",
+            },
+        );
+        cx.set_attribute_ns(
+            child,
+            dom::QualName {
+                namespace: Some("http://www.w3.org/2000/xmlns/"),
+                prefix: Some("xmlns"),
+                local: "p",
+            },
+            "urn:b",
+        );
+        cx.append_child(parent, child).unwrap();
+        assert_eq!(
+            html::parser::serialize_xml_node(cx, parent, false).unwrap(),
+            "<p:outer xmlns:p=\"urn:a\"><ns1:inner xmlns:ns1=\"urn:a\" xmlns:p=\"urn:b\"/></p:outer>"
+        );
+
+        // 2) Preferred prefix preserves element's own bound prefix when multiple
+        //    prefixes map to the same URI.
+        let multi = cx.create_element(
+            doc,
+            dom::QualName {
+                namespace: Some("urn:same"),
+                prefix: Some("a"),
+                local: "el",
+            },
+        );
+        cx.set_attribute_ns(
+            multi,
+            dom::QualName {
+                namespace: Some("http://www.w3.org/2000/xmlns/"),
+                prefix: Some("xmlns"),
+                local: "a",
+            },
+            "urn:same",
+        );
+        cx.set_attribute_ns(
+            multi,
+            dom::QualName {
+                namespace: Some("http://www.w3.org/2000/xmlns/"),
+                prefix: Some("xmlns"),
+                local: "b",
+            },
+            "urn:same",
+        );
+        assert_eq!(
+            html::parser::serialize_xml_node(cx, multi, false).unwrap(),
+            "<a:el xmlns:a=\"urn:same\" xmlns:b=\"urn:same\"/>"
+        );
+
+        // 3) HTML void element uses ` />`, non-void uses `></tag>`, `<template>`
+        //    serializes its template content, non-HTML uses `/>`.
+        let wrap = cx.create_element(doc, dom::QualName::html("div"));
+        let br = cx.create_element(doc, dom::QualName::html("br"));
+        let span = cx.create_element(doc, dom::QualName::html("span"));
+        let tmpl = cx.create_element(doc, dom::QualName::html("template"));
+        let tmpl_p = cx.create_element(doc, dom::QualName::html("p"));
+        let tmpl_txt = cx.create_text(doc, "hi");
+        cx.append_child(tmpl_p, tmpl_txt).unwrap();
+        cx.append_child(cx.template_content(tmpl).unwrap(), tmpl_p)
+            .unwrap();
+        cx.append_child(wrap, br).unwrap();
+        cx.append_child(wrap, span).unwrap();
+        cx.append_child(wrap, tmpl).unwrap();
+        assert_eq!(
+            html::parser::serialize_xml_node(cx, wrap, true).unwrap(),
+            "<div xmlns=\"http://www.w3.org/1999/xhtml\"><br /><span></span><template><p>hi</p></template></div>"
+        );
+        assert_eq!(
+            html::parser::serialize_xml_children(cx, tmpl, true).unwrap(),
+            "<p xmlns=\"http://www.w3.org/1999/xhtml\">hi</p>"
+        );
+
+        // 4) `require_well_formed = true` rejects invalid comments, CDATA,
+        //    NUL text, and empty documents, while `false` succeeds.
+        let bad_comment = cx.create_comment(doc, "a--b");
+        assert!(html::parser::serialize_xml_node(cx, bad_comment, true).is_err());
+        assert_eq!(
+            html::parser::serialize_xml_node(cx, bad_comment, false).unwrap(),
+            "<!--a--b-->"
+        );
+        let trailing_dash = cx.create_comment(doc, "end-");
+        assert!(html::parser::serialize_xml_node(cx, trailing_dash, true).is_err());
+
+        let bad_text = cx.create_text(doc, "a\x00b");
+        assert!(html::parser::serialize_xml_node(cx, bad_text, true).is_err());
+
+        let empty_doc = cx.create_document(false);
+        assert!(html::parser::serialize_xml_node(cx, empty_doc, true).is_err());
+        assert_eq!(
+            html::parser::serialize_xml_node(cx, empty_doc, false).unwrap(),
+            ""
+        );
+
+        // 5) Attribute in an undeclared non-XML namespace generates `ns1:` and
+        //    `Attr` nodes serialize to `""`.
+        let attr_el = cx.create_element(doc, dom::QualName::local("x"));
+        cx.set_attribute_ns(
+            attr_el,
+            dom::QualName {
+                namespace: Some("urn:attr"),
+                prefix: Some("q"),
+                local: "k",
+            },
+            "v",
+        );
+        assert_eq!(
+            html::parser::serialize_xml_node(cx, attr_el, false).unwrap(),
+            "<x xmlns:ns1=\"urn:attr\" ns1:k=\"v\"/>"
+        );
+        let attr_node = cx.create_attr(doc, dom::QualName::local("k"), "v");
+        assert_eq!(
+            html::parser::serialize_xml_node(cx, attr_node, false).unwrap(),
+            ""
         );
     });
 }

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<?xml-stylesheet type="text/css" href="xml-stylesheet.css" title="Main"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head>
+  <title>XHTML + xml-stylesheet scenario</title>
+</head>
+<body>
+  <p id="styled">Styled via prolog PI</p>
+  <p id="result">pending</p>
+  <script><![CDATA[
+    const pi = document.firstChild;
+    const sheet = document.styleSheets[0];
+    const color = getComputedStyle(document.getElementById("styled")).color;
+    document.getElementById("result").textContent =
+      `ct=${document.contentType} xmlDoc=${document instanceof XMLDocument} pi=${pi.sheet === sheet && sheet.ownerNode === pi} color=${color}`;
+  ]]></script>
+</body>
+</html>

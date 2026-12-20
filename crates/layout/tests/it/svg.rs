@@ -1304,3 +1304,62 @@ fn the_pages_scroll_and_svg_geometry() {
         }
     });
 }
+
+/// A standalone `<svg>` document root resolves its UA `width: 100%; height: 100%`
+/// against `LAYOUT_VIEW`'s definite viewport height instead of falling back to
+/// the 300×150 default replaced size, while explicit `width`/`height` attributes
+/// override it.
+#[test]
+fn standalone_root_svg_fills_viewport_height() {
+    let viewport = gfx::SizeF::new(640.0, 480.0);
+    let lay_out_xml = |xml: &str| {
+        let mut dom = dom::Dom::new();
+        let document = dom.mutate(|cx| {
+            let doc = html::parser::parse_xml_document_in(cx, xml).expect("well-formed svg");
+            cx.root(doc)
+        });
+        let mut engine = style::StyleEngine::new();
+        engine.set_viewport(viewport, 1.0);
+        let mut token = dom::LocalToken::new();
+        dom.read(|cx| {
+            let doc = document.get(cx.gc);
+            engine.recalc_style(cx, &mut token, doc, None);
+        });
+        let mut text = layout::TextContext::new(true);
+        let mut tree = dom.read(|cx| {
+            let doc = document.get(cx.gc);
+            layout::BoxTree::build(cx, &token, doc, &mut text)
+        });
+        let view = tree.layout(viewport, &mut text);
+        let root_id = dom.read(|cx| {
+            let doc = document.get(cx.gc);
+            let mut c = cx.first_child(doc);
+            while let Some(at) = c {
+                if cx.kind(at) == dom::NodeKind::Element {
+                    return cx.node_id(at);
+                }
+                c = cx.next_sibling(at);
+            }
+            panic!("svg root")
+        });
+        view.children
+            .iter()
+            .find(|link| link.fragment.node == Some(root_id))
+            .expect("root svg box")
+            .fragment
+            .size
+    };
+
+    assert_eq!(
+        lay_out_xml(
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>"#
+        ),
+        viewport
+    );
+    assert_eq!(
+        lay_out_xml(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="120"><rect/></svg>"#
+        ),
+        gfx::SizeF::new(200.0, 120.0)
+    );
+}

@@ -8156,6 +8156,20 @@ impl ObjectType for dom::DomParser {
     }
 }
 
+impl ObjectType for dom::XmlSerializer {
+    type Ref<'gc> = Gc<'gc, dom::XmlSerializer>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::XmlSerializer>(cx)
+            .expect("the front end's checks: `this` is an XMLSerializer")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::XmlSerializer(object)
+    }
+}
+
 impl ObjectType for dom::TextDecoder {
     type Ref<'gc> = Gc<'gc, dom::TextDecoder>;
 
@@ -10880,6 +10894,7 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         }
         ObjectRef::NamedNodeMap(_) => const { crate::declare::interface_index("NamedNodeMap") },
         ObjectRef::DomParser(_) => const { crate::declare::interface_index("DOMParser") },
+        ObjectRef::XmlSerializer(_) => const { crate::declare::interface_index("XMLSerializer") },
         ObjectRef::TextDecoder(_) => const { crate::declare::interface_index("TextDecoder") },
         ObjectRef::TextEncoder(_) => const { crate::declare::interface_index("TextEncoder") },
         ObjectRef::Range(range) => {

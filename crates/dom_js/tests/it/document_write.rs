@@ -917,15 +917,16 @@ fn a_deferred_script_has_no_insertion_point() {
 }
 
 /// An XHTML document's throws too, in a script its parser runs: it is
-/// an XML document to script.
+/// an XML document to script (and `<script>` content in XML is parsed as
+/// markup unless escaped or wrapped in `<![CDATA[...]]>`).
 #[test]
 fn an_xhtml_document_throws() {
     let mut page = Page::of_type("application/xhtml+xml");
     page.body(
-        "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><script>\
+        "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><script><![CDATA[\
          var thrown = 'none';\
          try { document.write('<i id=\"w\"></i>'); } catch (e) { thrown = e.name; }\
-         </script></body></html>",
+         ]]></script></body></html>",
         true,
     );
     page.parse();

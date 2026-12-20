@@ -1139,6 +1139,7 @@ fn visible_overflow(style: &ComputedStyle) -> Arc<ComputedStyle> {
 /// natural ratio. Only then: taffy applies the ratio to the border box.
 fn replaced_taffy_style(
     style: &ComputedStyle,
+    role: BoxRole,
     replaced: &Replaced,
     container: Option<&ComputedStyle>,
     calcs: &CalcValues,
@@ -1234,28 +1235,30 @@ fn replaced_taffy_style(
     // `min-width` or `max-width` may change the width taffy lays it out at.
     let width_is_clamped = style.box_data.max_width != MaxSize::None
         || style.box_data.min_width != Size::Auto && style.box_data.min_width != Size::Px(0.0);
-    // An out-of-flow containing block always has a definite height, so a
-    // percentage/`stretch` height (notably UA `:not(:root):fullscreen`'s
-    // `height: 100% !important` on `<iframe>`/`<img>`/`<canvas>`) stays on
-    // `taffy_style` to resolve against the containing block instead of falling
-    // back to the intrinsic/default replaced height (e.g. 150px).
+    // An out-of-flow or root (`LAYOUT_VIEW` ICB) containing block always has a
+    // definite height, so a percentage/`stretch` height (notably UA
+    // `:not(:root):fullscreen`'s `height: 100% !important` and standalone
+    // `svg|svg:root`'s `height: 100%`) stays on `taffy_style` to resolve
+    // against the containing block instead of falling back to the
+    // intrinsic/default replaced height (e.g. 150px).
     // Otherwise, an `auto` height follows the width through the ratio where the
     // width isn't known here: a percentage, `stretch`, or what `max-width` and
     // `min-width` leave of it (CSS 2 § 10.4's table: a `max-width: 100%`
     // image or `<svg>` shrinks keeping its shape).
-    taffy_style.size.height = if style.is_out_of_flow() && height_depends_on_parent {
-        taffy_style.size.height
-    } else {
-        match ratio {
-            Some(ratio) if !height_is_px && (width_depends_on_parent || width_is_clamped) => {
-                taffy_style.aspect_ratio = Some(ratio);
-                Dimension::auto()
+    taffy_style.size.height =
+        if (style.is_out_of_flow() || role == BoxRole::RootElement) && height_depends_on_parent {
+            taffy_style.size.height
+        } else {
+            match ratio {
+                Some(ratio) if !height_is_px && (width_depends_on_parent || width_is_clamped) => {
+                    taffy_style.aspect_ratio = Some(ratio);
+                    Dimension::auto()
+                }
+                _ => Dimension::length(
+                    known.height + if border_box_ratio { pad_border_y } else { 0.0 },
+                ),
             }
-            _ => {
-                Dimension::length(known.height + if border_box_ratio { pad_border_y } else { 0.0 })
-            }
-        }
-    };
+        };
     taffy_style
 }
 
@@ -1659,8 +1662,13 @@ impl BoxTree {
                 .as_ref()
                 .or(b.control.as_ref().and_then(|c| c.sizing.as_ref()));
             if let Some(sizing) = sizing {
-                b.taffy_style =
-                    replaced_taffy_style(&b.style, sizing, container.as_deref(), &self.calcs);
+                b.taffy_style = replaced_taffy_style(
+                    &b.style,
+                    b.role,
+                    sizing,
+                    container.as_deref(),
+                    &self.calcs,
+                );
             } else if b.button {
                 b.taffy_style =
                     button_taffy_style(&b.style, b.role, container.is_some(), &self.calcs);

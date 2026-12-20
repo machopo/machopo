@@ -1559,9 +1559,13 @@ impl BoxTree {
                 // A replaced box is sized from its content, not stretched
                 // to its containing block as other blocks are.
                 b.taffy_style = match &b.replaced {
-                    Some(replaced) => {
-                        crate::replaced_taffy_style(&style, replaced, container.as_deref(), calcs)
-                    }
+                    Some(replaced) => crate::replaced_taffy_style(
+                        &style,
+                        b.role,
+                        replaced,
+                        container.as_deref(),
+                        calcs,
+                    ),
                     None => role_taffy_style(&style, b.role, calcs),
                 };
                 if b.webkit_box_item
@@ -1735,6 +1739,7 @@ impl BoxTree {
                     .filter(|parent| parent.display.is_flexible_or_grid());
                 let taffy_style = crate::replaced_taffy_style(
                     &self.boxes[index].style,
+                    self.boxes[index].role,
                     &replaced,
                     container.as_deref(),
                     &self.calcs,
@@ -1826,7 +1831,7 @@ impl BoxTree {
             self.note_svg_client(id, lookups);
             // As a flex item, its parent's `set_content` makes it again.
             layout_box.taffy_style =
-                crate::replaced_taffy_style(&style, &replaced, None, &self.calcs);
+                crate::replaced_taffy_style(&style, role, &replaced, None, &self.calcs);
             layout_box.replaced = Some(replaced);
             let index = self.allocate(layout_box);
             self.elements.insert(id, index);

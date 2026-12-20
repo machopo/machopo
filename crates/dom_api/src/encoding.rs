@@ -67,13 +67,8 @@ impl DocumentDecoder {
 /// Whether `mime_type` (with optional parameters) is an XML MIME type per
 /// MIME Sniffing (`text/xml`, `application/xml`, or `*+xml`).
 fn is_xml_mime(mime_type: &str) -> bool {
-    let essence = mime_type.split(';').next().unwrap_or("").trim();
-    essence.eq_ignore_ascii_case("text/xml")
-        || essence.eq_ignore_ascii_case("application/xml")
-        || essence.eq_ignore_ascii_case("application/xhtml+xml")
-        || essence
-            .get(essence.len().saturating_sub(4)..)
-            .is_some_and(|tail| tail.eq_ignore_ascii_case("+xml"))
+    site::mime::parse_mime_type(mime_type)
+        .is_some_and(|parsed| site::mime::is_xml_mime_type(&parsed.essence))
 }
 
 /// HTML's "encoding sniffing algorithm", in order: a BOM, the transport's

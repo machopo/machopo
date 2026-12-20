@@ -236,8 +236,6 @@ crossbeam-channel = "0.5"
 # The compositor's raster workers (in the tree already, through wasmtime).
 rayon = "1.12"
 html5ever = "0.40"
-# SVG files as images: XML from the same project, the same `TreeSink`.
-xml5ever = "0.40"
 # `selectors` 0.40 is built on `cssparser` 0.37, not the newest 0.38.
 cssparser = "0.37"
 selectors = "0.40"

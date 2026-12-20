@@ -2427,6 +2427,8 @@ crate::declare! {
         attribute doctype: Option<DocumentType>, get = document::doctype;
         attribute head: Option<HTMLElement>, get = document::head;
         attribute documentElement: Option<Element>, get = document::document_element;
+        // SVG 2 `Document.rootElement`.
+        attribute rootElement: Option<SVGSVGElement>, get = document::root_element;
         // HTML's.
         #[ce_reactions]
         attribute body: Option<HTMLElement>, get = document::body, set = document::set_body;
@@ -4455,7 +4457,7 @@ crate::declare! {
     interface StyleSheet [type = dom::CssStyleSheet] {
         attribute type: DomString, get = css_style_sheet::type_;
         attribute href: Option<DomString>, get = css_style_sheet::href;
-        attribute ownerNode: Option<Element>, get = css_style_sheet::owner_node;
+        attribute ownerNode: Option<Node>, get = css_style_sheet::owner_node;
         attribute parentStyleSheet: Option<CSSStyleSheet>, get = css_style_sheet::parent_style_sheet;
         attribute title: Option<DomString>, get = css_style_sheet::title;
         attribute media: MediaList, get = css_style_sheet::media, set: DomString = css_style_sheet::set_media;
@@ -5674,7 +5676,15 @@ crate::declare! {
     interface SVGRadialGradientElement : SVGGradientElement [element svg radialGradient] {}
     interface SVGStopElement : SVGElement [element svg stop] {}
     interface SVGPatternElement : SVGElement [element svg pattern] {}
-    interface SVGScriptElement : SVGElement [element svg script] {}
+    interface SVGScriptElement : SVGElement [element svg script] {
+        #[ce_reactions]
+        attribute type: DomString, get = reflect::string::<{ local::TYPE }>,
+            set = reflect::set_string::<{ local::TYPE }>;
+        #[ce_reactions]
+        attribute crossOrigin: Option<DomString>, get = image::cross_origin,
+            set = image::set_cross_origin;
+        attribute href: SVGAnimatedString, get = svg::href;
+    }
     interface SVGAElement : SVGGraphicsElement [element svg a] {}
     interface SVGViewElement : SVGElement [element svg view] {}
     interface SVGClipPathElement : SVGElement [element svg clipPath] {}
@@ -6125,6 +6135,11 @@ crate::declare! {
         method parseFromString(string: DomString, r#type: DomString) -> Document = attr::parse_from_string;
     }
 
+    interface XMLSerializer [type = dom::XmlSerializer] {
+        constructor() = attr::construct_xml_serializer;
+        method serializeToString(root: Node) -> DomString = attr::serialize_to_string;
+    }
+
     interface CDATASection : Text [] {}
 
     interface AbstractRange [type = dom::Range] {
@@ -6309,6 +6324,8 @@ crate::declare! {
 
     interface ProcessingInstruction : CharacterData [ProcessingInstruction] {
         attribute target: DomString, get = document_type::name;
+        // CSSOM `LinkStyle` mixin (for prolog `<?xml-stylesheet?>` PIs).
+        attribute sheet: Option<CSSStyleSheet>, get = css_style_sheet::sheet;
     }
 
     #[expect(non_snake_case, reason = "WebIDL's member names")]

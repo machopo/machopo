@@ -1,13 +1,13 @@
 # RFC 0254：XML 文件管線（導覽、`DOMParser`、`XMLSerializer`、XML Fragment）與 SVG `<script>`
 
 - 開始日期：2026-12-20
-- 狀態：🚧 已排程：2026-12-20（確認決定 `1A`–`6A`，分三階段；進度與驗收見 `progress.md`）
+- 狀態：✅ 已完成：2026-12-20（三階段全數完成於 Linux x86_64，確認決定 `1A`–`6A` 與 `A1`／`B1`／`C1`／`D1`；進度與驗收見 `progress.md`）
 - 細節：`details.md`
 - 進度和驗收：`progress.md`
 
 ## 摘要
 
-補齊 machopo 的完整 **XML 文件管線**與 **SVG `<script>` 執行能力**：於 `crates/html/src/xml.rs` 拆建純 safe Rust 串流式嚴格 **XML 1.0 + Namespaces 1.0 解析器**（取代僅做寬鬆 XML5 修復且無法產生 `CDATASection` 的 `xml5ever`），統一承載 XML 導覽（`application/xhtml+xml`、`image/svg+xml`、`text/xml`、`application/xml` 與 `*+xml`，含 `<?xml-stylesheet?>`）、`DOMParser.parseFromString` 四種 XML MIME 類型（含標準 `<parsererror>`）、`XHR.responseXML`、XML Fragment 解析（`innerHTML`／`outerHTML`／`insertAdjacentHTML`／`Range.createContextualFragment`）與 `SVGImage`；同時依 W3C DOM Parsing 實作完整 **`XMLSerializer.serializeToString()`**（含命名空間前綴修補與 `require_well_formed` 模式），並補齊 **`SVGScriptElement`** 的 IDL 屬性（`type`、`crossOrigin`、`href` `SVGAnimatedString` 含 `xlink:href` 回退）、classic 與 module 腳本執行、HTML 外來內容與 XML parser 暫停（以零 fork `TokenSink` 包裝層繞過 `html5ever` `#118`），以及獨立 `.svg` 文件的根 `<svg>` 視口樣式。整體改動集中在 `site`、`html`、`dom`、`dom_api`、`dom_js`、`style_resolver` 與 `renderer`，不碰 `viz`、`viz_platform`、`ipc`、`compositor`、`net`、`browser` 與 `shell`，與進行中的 GPU process（RFC 0250）100% 零衝突。
+補齊 machopo 的完整 **XML 文件管線**與 **SVG `<script>` 執行能力**：於 `crates/html/src/xml.rs` 拆建純 safe Rust 串流式嚴格 **XML 1.0 + Namespaces 1.0 解析器**（取代僅做寬鬆 XML5 修復且無法產生 `CDATASection` 的 `xml5ever`），統一承載 XML 導覽（`application/xhtml+xml`、`image/svg+xml`、`text/xml`、`application/xml` 與 `*+xml`，含 `<?xml-stylesheet?>`）、`DOMParser.parseFromString` 四種 XML MIME 類型（含標準 `<parsererror>`）、`XHR.responseXML`、XML Fragment 解析（`innerHTML`／`outerHTML`／`insertAdjacentHTML`／`Range.createContextualFragment`）與 `SVGImage`；同時依 W3C DOM Parsing 實作完整 **`XMLSerializer.serializeToString()`**（含命名空間前綴修補與 `require_well_formed` 模式），並補齊 **`SVGScriptElement`** 的 IDL 屬性（`type`、`crossOrigin`、`href` `SVGAnimatedString` 含 `xlink:href` 回退）、classic 與 module 腳本執行、HTML 外來內容與 XML parser 暫停（以零 fork `TokenSink` 包裝層繞過 `html5ever` `#118`），以及獨立 `.svg` 文件的根 `<svg>` 視口樣式。整體改動集中在 `site`、`html`、`dom`、`dom_api`、`dom_js`、`style`、`style_resolver`、`layout`、`renderer` 與 `shell` 的測試工具（`automation.rs` MIME 表與 `tests/`），不碰 `viz`、`viz_platform`、`ipc`、`compositor`、`net`、`browser` 或 `shell` 的 Viz／GPU 路徑，與進行中的 GPU process（RFC 0250）100% 零衝突。
 
 ## 動機
 
@@ -243,11 +243,15 @@ doc.documentElement.innerHTML = `<child/>`; // 繼承 xmlns="urn:a"
 3. **導覽 XML 文件介面與 `<?xml-stylesheet?>`（選 3A）**：所有 XML MIME（`text/xml`、`application/xml`、`*+xml`）導覽建立 `is_html_document == false` 且介面為 `Document`（`!(doc instanceof XMLDocument)`，與 HTML §7.5.2 一致；`DOMImplementation.createDocument()` 與 `XHR.responseXML` 維持 `XMLDocument`）；同時支援頂層 `<?xml-stylesheet type="text/css" href="..."?>` 透過既有 stylesheet 管線載入與阻塞。不選延後 `<?xml-stylesheet?>`（3B）。
 4. **`XMLSerializer` 與 XML Fragment 操作（選 4A）**：實作完整 W3C DOM Parsing §3.1 XML 序列化演算法（含命名空間前綴修補、`ns1`/`ns2` 生成與 `require_well_formed`），一次打通 `XMLSerializer.serializeToString()`、`XHR.send(xmlDoc)`、XML `innerHTML`/`outerHTML`（getter 嚴格模式丟 `InvalidStateError`、setter 繼承命名空間且格式錯誤丟 `SyntaxError`）、`insertAdjacentHTML` 與 `Range.createContextualFragment`。不選延後 XML Fragment 操作（4B）。
 5. **`SVGScriptElement`、HTML 外來 `<script>` 暫停與根 `<svg>` 視口（選 5A）**：完整實作 `SVGScriptElement`（`type`、`crossOrigin`、`href` `SVGAnimatedString` 含 `xlink:href` 回退；classic + module；忽略 `language`；CSP／SRI／`currentScript`／clone／動態與 Shadow DOM）；以零 fork `SvgScriptIntercept` `TokenSink` 包裝層修補 `html5ever` `#118` 使 HTML 文件內 `<svg><script>` 與 `<svg><script/>` 同步暫停 parser；於 `html.css` 補上 `svg|svg:root { width: 100%; height: 100%; }` 讓獨立 `.svg` 文件全視口渲染。不選僅支援 XML classic SVG `<script>` 或額外 fork `html5ever`（5B）。
-6. **引擎與行程邊界（選 6A）**：新增 WebIDL（`XMLSerializer`、`SVGScriptElement` 成員與 `DOMParser` XML 路徑）僅對 JS 暴露、零擴充 `dom_wasm` WIT；全程純 safe Rust、零新外部 crate、零 `unsafe`、零 `GcObject`、零跨行程 IPC 變更，與進行中的 RFC 0250 100% 零衝突。不選同步擴充 `dom_wasm` WIT（6B）。
+6. **引擎與行程邊界（選 6A）**：新增 WebIDL（`XMLSerializer`、`SVGScriptElement` 成員與 `DOMParser` XML 路徑）僅對 JS 暴露、零擴充 `dom_wasm` WIT；全程純 safe Rust、零新外部 crate、零 `unsafe`、零跨行程 IPC 變更，與進行中的 RFC 0250 100% 零衝突。不選同步擴充 `dom_wasm` WIT（6B）。
+7. **`ProcessingInstruction` 的 `LinkStyle` 與 `StyleSheet.ownerNode` 型別（選 A1）**：將 `StyleSheet.ownerNode` 放寬為 `Option<Node>`（與 Blink `StyleSheet::ownerNode()` 一致），並為 `ProcessingInstruction` 加上 CSSOM `LinkStyle` 的 `readonly attribute sheet: Option<CSSStyleSheet>`，直接複用既有 `css_style_sheet::sheet` 與 `DocumentData::pi_sheets`。不選略過 `ProcessingInstruction.sheet`（A2）。
+8. **HTML 內嵌 `<svg><script>` 修復 `html5ever #118`（選 B1）**：於 `crates/html/src/parser.rs` 以零 fork 的 `SvgScriptIntercept<H>` 包住 `TreeBuilder` 實作 `TokenSink`（非 `script` token 僅一次 atom 比對；自閉 `<svg><script/>` 透過 `Sink::create_element` 捕獲；`</script>` 透過 `TreeBuilder::trace_handles` 前後差值精準判斷是否為頂層單一 SVG `<script>` 彈出，正確排除錯誤嵌套）。不選將 `html5ever` 加入 `third_party.toml` fork（B2）。
+9. **`SVGScriptElement.href` 的 `[SameObject]` 存放與套用範圍（選 C1）**：在 `ElementData` 新增 `svg_href: Member<SvgAnimatedString>`（同既有 `svg_class_name` 模式，`Node` 維持 56 B，滿足 `[SameObject]` 並可供未來 `SVGURIReference` 元素複用），本次僅在 `SVGScriptElement` 掛載 `type`、`crossOrigin`、`href`（讀優先無命名空間 `href`、fallback `xlink:href`，寫 `baseVal` 設無命名空間 `href`）。不選在本次 RFC 順手擴充其他 SVG 元素的 `SVGURIReference`（C2）。
+10. **`about:demo` 展示與 WPT `include.txt` 擴大範圍（選 D1）**：於 `resources/demo.html` 增補 XML／`DOMParser`／`XMLSerializer`／SVG `<script>` 互動區塊並新增對應 `tests/scenarios/` 情境測試；WPT 清除 `domparsing/` 與 `svg-script` 過期 `.ini`，並將本次新轉綠的核心獨立 XML／SVG 測試加入 `tests/wpt/include.txt`，不於本次批次納入無關的大量 `svg/` 既有缺口目錄（D2）。
 
 ## 待決定
 
-無（核心設計 1A–6A 已全部確認；各階段實作中若出現未預期的細部取捨再補列確認）。
+無（核心設計 1A–6A 與第 2／3 階段細部決定 A1／B1／C1／D1 已全數確認並落地完成；另依實測補齊 JS-only `Document.rootElement`［WPT `DOMParser`/`XHR` scripting-disabled 與 `svg/idlharness` 所需］及 `layout::replaced_taffy_style` 對 `BoxRole::RootElement` 保留 `height: 100%` 讓獨立 `<svg>` 正確撐滿視口高度）。
 
 ## 之後的可能
 

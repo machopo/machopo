@@ -715,10 +715,11 @@ pub fn add_to_linker<T: 'static>(
         (Location, hash, $kind:ident, $path:ty, $class:ident) => {
             listed!(Location, hash, $kind, $path);
         };
-        // Pointer capture stays JS-only (not exposed in the frozen/added WIT).
+        // Pointer capture and SVG 2 `Document.rootElement` stay JS-only (not exposed in the WIT).
         (Element, setPointerCapture, $kind:ident, $path:ty, $class:ident) => {};
         (Element, releasePointerCapture, $kind:ident, $path:ty, $class:ident) => {};
         (Element, hasPointerCapture, $kind:ident, $path:ty, $class:ident) => {};
+        (Document, rootElement, $kind:ident, $path:ty, $class:ident) => {};
         ($interface:ident, $member:ident, $kind:ident, $path:ty, object) => {};
         ($interface:ident, $member:ident, $kind:ident, $path:ty, plain) => {
             listed!($interface, $member, $kind, $path);

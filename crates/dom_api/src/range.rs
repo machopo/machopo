@@ -947,39 +947,48 @@ pub(crate) fn surround_contents<'gc>(
 /// `createContextualFragment(string)` (HTML's): `string` parsed with the
 /// start's element as the context (a text's or a comment's parent element;
 /// a new `<body>` for none, or an HTML document's `<html>`), in a fragment
-/// of the start's document. Its scripts aren't already started nor the
-/// parser's, so they run once inserted (unlike `innerHTML`'s); its
-/// custom elements are upgraded in this call's `[CEReactions]`. An XML
-/// document's markup is a `NotSupportedError`.
+/// of the start's document. In XML documents, parses with the strict XML
+/// fragment parser inheriting the context's namespaces and strips top-level
+/// HTML `<html>`/`<head>`/`<body>` wrappers (matching Blink / Gecko). Its
+/// scripts (HTML and SVG) aren't already started nor the parser's, so they run
+/// once inserted (unlike `innerHTML`'s); its custom elements are upgraded in
+/// this call's `[CEReactions]`.
 pub(crate) fn create_contextual_fragment<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, Range>,
     string: &str,
 ) -> Result<NodeRef<'gc>, ApiError> {
     let (start, _) = cx.range_start(this);
-    crate::markup::html_only(cx, start, "createContextualFragment")?;
+    let doc = cx.document_of(start);
     let element = match cx.kind(start) {
         NodeKind::Element => Some(start),
-        NodeKind::Text | NodeKind::Comment => cx
+        NodeKind::Text | NodeKind::Comment | NodeKind::ProcessingInstruction => cx
             .parent(start)
             .filter(|parent| cx.kind(*parent) == NodeKind::Element),
         _ => None,
     };
-    let is_html_root = |element: NodeRef<'gc>| {
-        cx.is_html_document(cx.document_of(element))
-            && cx.element_name(element).is_some_and(|name| {
+    let fragment = if cx.is_html_document(doc) {
+        let is_html_root = |el: NodeRef<'gc>| {
+            cx.element_name(el).is_some_and(|name| {
                 name.namespace == dom::names::HTML_NAMESPACE
                     && name.local == dom::names::local::HTML
             })
+        };
+        let context = match element {
+            Some(el) if !is_html_root(el) => el,
+            _ => crate::markup::body_of(cx, start),
+        };
+        crate::markup::parse_fragment(cx, context, string)
+    } else {
+        let frag = crate::markup::parse_xml_fragment(cx, doc, element, string)?;
+        unwrap_html_document_wrappers(cx, frag);
+        frag
     };
-    let context = match element {
-        Some(element) if !is_html_root(element) => element,
-        _ => crate::markup::body_of(cx, start),
-    };
-    let fragment = crate::markup::parse_fragment(cx, context, string);
     for_each_descendant(cx, fragment, |node| {
         let is_script = cx.element_name(node).is_some_and(|name| {
-            name.namespace == dom::names::HTML_NAMESPACE && name.local == dom::names::local::SCRIPT
+            (name.namespace == dom::names::HTML_NAMESPACE
+                || name.namespace == dom::names::SVG_NAMESPACE)
+                && name.local == dom::names::local::SCRIPT
         });
         if is_script {
             cx.set_script_flags(node, dom::ScriptFlags::default());
@@ -987,6 +996,36 @@ pub(crate) fn create_contextual_fragment<'gc>(
     });
     cx.upgrade_defined_in(fragment);
     Ok(fragment)
+}
+
+/// Strips top-level HTML-namespace `<html>`, `<head>`, and `<body>` elements
+/// produced by the XML fragment parser for `Range.createContextualFragment`,
+/// promoting their children in place (recursively through nested `<html>`).
+fn unwrap_html_document_wrappers<'gc>(cx: &ApiCx<'_, 'gc>, container: NodeRef<'gc>) {
+    let mut cur = cx.first_child(container);
+    while let Some(node) = cur {
+        let next = cx.next_sibling(node);
+        let is_wrapper = cx.element_name(node).is_some_and(|name| {
+            name.namespace == dom::names::HTML_NAMESPACE
+                && matches!(
+                    name.local,
+                    dom::names::local::HTML | dom::names::local::HEAD | dom::names::local::BODY
+                )
+        });
+        if is_wrapper {
+            let is_html = cx
+                .element_name(node)
+                .is_some_and(|name| name.local == dom::names::local::HTML);
+            if is_html {
+                unwrap_html_document_wrappers(cx, node);
+            }
+            while let Some(child) = cx.first_child(node) {
+                cx.insert(container, child, Some(node));
+            }
+            cx.remove(node);
+        }
+        cur = next;
+    }
 }
 
 // --- CSSOM View (https://drafts.csswg.org/cssom-view/#extensions-to-the-range-interface)

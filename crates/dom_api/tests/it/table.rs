@@ -313,6 +313,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "Attr",
             "NamedNodeMap",
             "DOMParser",
+            "XMLSerializer",
             "CDATASection",
             "AbstractRange",
             "StaticRange",
@@ -525,6 +526,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "CSSPropertyRule"
                 | "NamedNodeMap"
                 | "DOMParser"
+                | "XMLSerializer"
                 | "TextDecoder"
                 | "TextEncoder"
                 | "FormDataEvent"

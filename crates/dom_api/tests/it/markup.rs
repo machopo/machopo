@@ -109,21 +109,73 @@ fn a_templates_inner_html_is_its_contents() {
 }
 
 #[test]
-fn markup_in_an_xml_document_is_not_supported() {
+fn markup_in_an_xml_document_parses_and_serializes_strictly() {
     let mut dom = TestDom::new();
-    let [_, _, div] = tree(&mut dom, false);
-    let error = call(
+    let [doc, body, div] = tree(&mut dom, false);
+    set(
         &mut dom,
         &div,
+        "Element",
+        "innerHTML",
+        Arg::Str("<p class=\"a\">x &amp; <b>y</b></p><br/>"),
+    )
+    .unwrap();
+    assert_eq!(
+        inner(&mut dom, &div),
+        "<p xmlns=\"http://www.w3.org/1999/xhtml\" class=\"a\">x &amp; <b>y</b></p><br xmlns=\"http://www.w3.org/1999/xhtml\" />"
+    );
+    // Malformed XML throws SyntaxError without mutating the element.
+    let error = set(
+        &mut dom,
+        &div,
+        "Element",
+        "innerHTML",
+        Arg::Str("<b>unclosed"),
+    )
+    .unwrap_err();
+    assert_eq!(exception(error), "SyntaxError");
+    assert_eq!(
+        inner(&mut dom, &div),
+        "<p xmlns=\"http://www.w3.org/1999/xhtml\" class=\"a\">x &amp; <b>y</b></p><br xmlns=\"http://www.w3.org/1999/xhtml\" />"
+    );
+    // outerHTML replaces in XML documents using the parent's namespaces.
+    set(
+        &mut dom,
+        &div,
+        "Element",
+        "outerHTML",
+        Arg::Str("<section/>"),
+    )
+    .unwrap();
+    assert_eq!(
+        inner(&mut dom, &body),
+        "<section xmlns=\"http://www.w3.org/1999/xhtml\"></section>"
+    );
+    // Invalid XML 1.0 characters cause innerHTML/outerHTML getter to throw InvalidStateError.
+    dom.mutate(|cx| {
+        let bad = cx.create_text(doc.get(cx.gc), "\x0C");
+        cx.append_child(body.get(cx.gc), bad).unwrap();
+    });
+    let error = call(
+        &mut dom,
+        &body,
         "Element",
         "innerHTML",
         MemberKind::Getter,
         &[],
     )
     .unwrap_err();
-    assert_eq!(exception(error), "NotSupportedError");
-    let error = set(&mut dom, &div, "Element", "outerHTML", Arg::Str("x")).unwrap_err();
-    assert_eq!(exception(error), "NotSupportedError");
+    assert_eq!(exception(error), "InvalidStateError");
+    let error = call(
+        &mut dom,
+        &body,
+        "Element",
+        "outerHTML",
+        MemberKind::Getter,
+        &[],
+    )
+    .unwrap_err();
+    assert_eq!(exception(error), "InvalidStateError");
 }
 
 #[test]

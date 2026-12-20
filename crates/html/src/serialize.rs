@@ -4,6 +4,7 @@
 //! Blink's counterpart is `MarkupAccumulator` with an HTML
 //! `MarkupFormatter`.
 
+use std::collections::HashMap;
 use std::io;
 
 use dom::{Cx, NameIds, NodeKind, NodeRef, names};
@@ -11,6 +12,12 @@ use html5ever::serialize::{
     AttrRef, Serialize, SerializeOpts, Serializer, TraversalScope, serialize,
 };
 use html5ever::{LocalName, Namespace, QualName as ParserQualName, ns};
+
+use crate::xml::char_class::{is_pubid_char, is_xml_char, is_xml_name};
+
+const HTML: &str = "http://www.w3.org/1999/xhtml";
+const XML: &str = "http://www.w3.org/XML/1998/namespace";
+const XMLNS: &str = "http://www.w3.org/2000/xmlns/";
 
 /// The elements HTML serializes as void: no end tag and no contents.
 const VOID: &[&str] = &[
@@ -283,157 +290,296 @@ fn write_node<'gc, S: Serializer>(
     }
 }
 
-/// Compact XML serializer for `XMLHttpRequest.send(xmlDoc)`: writes doctypes,
-/// elements (self-closing when empty), escaped attributes and text, comments,
-/// processing instructions, and basic `xmlns` / `xmlns:prefix` declarations
-/// without exposing a full `XMLSerializer` interface or prefix fixup.
-pub fn serialize_xml_document<'gc>(cx: &Cx<'_, 'gc>, document: NodeRef<'gc>) -> String {
-    let mut out = String::new();
-    let mut prefixes = Vec::new();
-    let mut child = cx.first_child(document);
-    while let Some(at) = child {
-        write_xml_node(cx, at, "", &mut prefixes, &mut out);
-        child = cx.next_sibling(at);
+/// Error returned by XML serialization when `require_well_formed` is `true`
+/// (XML `innerHTML` / `outerHTML` getters → `InvalidStateError`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XmlSerializeError(pub &'static str);
+
+impl std::fmt::Display for XmlSerializeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
     }
-    out
 }
 
-fn write_xml_node<'gc>(
+/// W3C DOM Parsing §3.1 XML serialization of `node` (`XMLSerializer.serializeToString`
+/// with `require_well_formed = false`, XML `outerHTML` getter with
+/// `require_well_formed = true`).
+pub fn serialize_xml_node<'gc>(
     cx: &Cx<'_, 'gc>,
     node: NodeRef<'gc>,
-    default_ns: &str,
-    prefixes: &mut Vec<(String, String)>,
+    require_well_formed: bool,
+) -> Result<String, XmlSerializeError> {
+    let mut map = NamespacePrefixMap::new();
+    let mut prefix_index: u32 = 1;
+    let mut out = String::new();
+    xml_serialize_node(
+        cx,
+        node,
+        None,
+        &mut map,
+        &mut prefix_index,
+        require_well_formed,
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+/// W3C DOM Parsing §3.1 XML fragment serialization of `node`'s children (for
+/// XML `Element.innerHTML` and `ShadowRoot.innerHTML`, with
+/// `require_well_formed = true`).
+///
+/// Per the spec's XML fragment serialization algorithm, each top-level child
+/// starts with a fresh namespace prefix map and `inherited_ns = None` so
+/// serialized children carry their own namespace declarations.
+pub fn serialize_xml_children<'gc>(
+    cx: &Cx<'_, 'gc>,
+    node: NodeRef<'gc>,
+    require_well_formed: bool,
+) -> Result<String, XmlSerializeError> {
+    let mut map = NamespacePrefixMap::new();
+    let mut prefix_index: u32 = 1;
+    let mut out = String::new();
+    let container = cx.template_content(node).unwrap_or(node);
+    let mut child = cx.first_child(container);
+    while let Some(at) = child {
+        xml_serialize_node(
+            cx,
+            at,
+            None,
+            &mut map,
+            &mut prefix_index,
+            require_well_formed,
+            &mut out,
+        )?;
+        child = cx.next_sibling(at);
+    }
+    Ok(out)
+}
+
+/// Convenience XML serialization of a whole `Document` with
+/// `require_well_formed = false` (used by `XMLHttpRequest.send(xmlDoc)`).
+pub fn serialize_xml_document<'gc>(cx: &Cx<'_, 'gc>, document: NodeRef<'gc>) -> String {
+    serialize_xml_node(cx, document, false).unwrap_or_default()
+}
+
+/// W3C DOM Parsing §3.1 "namespace prefix map": maps each namespace URI to an
+/// ordered list of prefixes (`XML_NAMESPACE` pre-populated with `"xml"`).
+///
+/// Per W3C DOM Parsing §3.1 (`DOM-Parsing#45`), adding a prefix for a new
+/// namespace does not remove it from previously mapped namespaces.
+#[derive(Clone)]
+struct NamespacePrefixMap {
+    by_uri: HashMap<String, Vec<String>>,
+}
+
+impl NamespacePrefixMap {
+    fn new() -> Self {
+        let mut by_uri = HashMap::new();
+        by_uri.insert(XML.to_owned(), vec!["xml".to_owned()]);
+        Self { by_uri }
+    }
+
+    fn add(&mut self, uri: String, prefix: String) {
+        let list = self.by_uri.entry(uri).or_default();
+        if !list.iter().any(|p| p == &prefix) {
+            list.push(prefix);
+        }
+    }
+
+    /// W3C DOM Parsing §3.1 "retrieve a preferred prefix string": returns
+    /// `hint` if listed for `uri`, otherwise the most recently added prefix
+    /// mapped to `uri`, if any.
+    fn preferred_prefix(&self, uri: &str, hint: Option<&str>) -> Option<&str> {
+        let list = self.by_uri.get(uri)?;
+        if let Some(h) = hint
+            && let Some(found) = list.iter().find(|p| p.as_str() == h)
+        {
+            return Some(found.as_str());
+        }
+        list.last().map(String::as_str)
+    }
+}
+
+fn generate_prefix(map: &mut NamespacePrefixMap, uri: &str, prefix_index: &mut u32) -> String {
+    let generated = format!("ns{}", *prefix_index);
+    *prefix_index = prefix_index.saturating_add(1);
+    map.add(uri.to_owned(), generated.clone());
+    generated
+}
+
+fn xml_serialize_node<'gc>(
+    cx: &Cx<'_, 'gc>,
+    node: NodeRef<'gc>,
+    inherited_ns: Option<&str>,
+    parent_map: &mut NamespacePrefixMap,
+    prefix_index: &mut u32,
+    require_well_formed: bool,
     out: &mut String,
-) {
+) -> Result<(), XmlSerializeError> {
     match cx.kind(node) {
-        NodeKind::Element => {
-            let name = cx.element_name(node).expect("an element");
-            let qname = qualified(&name);
-            let elem_ns = if name.namespace == names::NONE {
-                String::new()
-            } else {
-                names::get(name.namespace).to_string()
-            };
-            let elem_prefix = if name.prefix == names::NONE {
-                None
-            } else {
-                Some(names::get(name.prefix).to_string())
-            };
-            let saved_prefixes = prefixes.len();
-            let mut explicit_default_ns: Option<String> = None;
-            let mut has_prefix_decl = false;
-            let mut attrs = Vec::with_capacity(cx.attribute_count(node));
-            for index in 0..cx.attribute_count(node) {
-                let Some(attr) = cx.attribute_at(node, index) else {
-                    continue;
-                };
-                let attr_local = names::get(attr.name.local).to_string();
-                let attr_prefix = (attr.name.prefix != names::NONE)
-                    .then(|| names::get(attr.name.prefix).to_string());
-                let attr_value = attr.value.to_str().into_owned();
-                if attr_prefix.is_none() && attr_local == "xmlns" {
-                    explicit_default_ns = Some(attr_value.clone());
-                } else if attr_prefix.as_deref() == Some("xmlns") {
-                    if elem_prefix.as_deref() == Some(attr_local.as_str()) {
-                        has_prefix_decl = true;
+        NodeKind::Document => {
+            if require_well_formed {
+                let mut has_root = false;
+                let mut c = cx.first_child(node);
+                while let Some(at) = c {
+                    if cx.kind(at) == NodeKind::Element {
+                        has_root = true;
+                        break;
                     }
-                    prefixes.push((attr_local.clone(), attr_value.clone()));
+                    c = cx.next_sibling(at);
                 }
-                let attr_qname = match attr_prefix {
-                    Some(prefix) => format!("{prefix}:{attr_local}"),
-                    None => attr_local,
-                };
-                attrs.push((attr_qname, attr_value));
-            }
-            out.push('<');
-            out.push_str(&qname);
-            let next_default_ns = if let Some(ns) = explicit_default_ns {
-                ns
-            } else if elem_prefix.is_none() && elem_ns != default_ns {
-                out.push_str(" xmlns=\"");
-                push_xml_attr_escaped(&elem_ns, out);
-                out.push('"');
-                elem_ns.clone()
-            } else {
-                default_ns.to_owned()
-            };
-            if let Some(prefix) = &elem_prefix
-                && !elem_ns.is_empty()
-                && prefix != "xml"
-                && !has_prefix_decl
-                && !prefixes
-                    .iter()
-                    .rev()
-                    .find(|(p, _)| p == prefix)
-                    .is_some_and(|(_, uri)| uri == &elem_ns)
-            {
-                out.push_str(" xmlns:");
-                out.push_str(prefix);
-                out.push_str("=\"");
-                push_xml_attr_escaped(&elem_ns, out);
-                out.push('"');
-                prefixes.push((prefix.clone(), elem_ns));
-            }
-            for (attr_qname, attr_value) in attrs {
-                out.push(' ');
-                out.push_str(&attr_qname);
-                out.push_str("=\"");
-                push_xml_attr_escaped(&attr_value, out);
-                out.push('"');
+                if !has_root {
+                    return Err(XmlSerializeError("Document has no root element"));
+                }
             }
             let mut child = cx.first_child(node);
-            if child.is_none() {
-                out.push_str("/>");
-            } else {
-                out.push('>');
-                while let Some(at) = child {
-                    write_xml_node(cx, at, &next_default_ns, prefixes, out);
-                    child = cx.next_sibling(at);
-                }
-                out.push_str("</");
-                out.push_str(&qname);
-                out.push('>');
+            while let Some(at) = child {
+                xml_serialize_node(
+                    cx,
+                    at,
+                    inherited_ns,
+                    parent_map,
+                    prefix_index,
+                    require_well_formed,
+                    out,
+                )?;
+                child = cx.next_sibling(at);
             }
-            prefixes.truncate(saved_prefixes);
+            Ok(())
         }
-        NodeKind::Text => {
-            if let Some(data) = cx.data(node) {
-                push_xml_text_escaped(&data.to_str(), out);
+        NodeKind::DocumentFragment => {
+            let mut child = cx.first_child(node);
+            while let Some(at) = child {
+                xml_serialize_node(
+                    cx,
+                    at,
+                    inherited_ns,
+                    parent_map,
+                    prefix_index,
+                    require_well_formed,
+                    out,
+                )?;
+                child = cx.next_sibling(at);
             }
+            Ok(())
+        }
+        NodeKind::Element => xml_serialize_element(
+            cx,
+            node,
+            inherited_ns,
+            parent_map,
+            prefix_index,
+            require_well_formed,
+            out,
+        ),
+        NodeKind::Text => {
+            let text = cx
+                .data(node)
+                .map(|d| d.to_str().into_owned())
+                .unwrap_or_default();
+            if require_well_formed && text.chars().any(|c| !is_xml_char(c)) {
+                return Err(XmlSerializeError(
+                    "Text node contains characters not allowed in XML 1.0",
+                ));
+            }
+            if cx.is_cdata_section(node) {
+                if require_well_formed && text.contains("]]>") {
+                    return Err(XmlSerializeError("CDATASection contains ']]>'"));
+                }
+                out.push_str("<![CDATA[");
+                out.push_str(&text);
+                out.push_str("]]>");
+            } else {
+                push_xml_text_escaped(&text, out);
+            }
+            Ok(())
         }
         NodeKind::Comment => {
-            out.push_str("<!--");
-            if let Some(data) = cx.data(node) {
-                out.push_str(&data.to_str());
-            }
-            out.push_str("-->");
-        }
-        NodeKind::ProcessingInstruction => {
-            out.push_str("<?");
-            if let Some(target) = cx.target(node) {
-                out.push_str(&target.to_str());
-            }
-            if let Some(data) = cx.data(node) {
-                let text = data.to_str();
-                if !text.is_empty() {
-                    out.push(' ');
-                    out.push_str(&text);
+            let data = cx
+                .data(node)
+                .map(|d| d.to_str().into_owned())
+                .unwrap_or_default();
+            if require_well_formed {
+                if data.chars().any(|c| !is_xml_char(c)) {
+                    return Err(XmlSerializeError(
+                        "Comment contains characters not allowed in XML 1.0",
+                    ));
+                }
+                if data.contains("--") || data.ends_with('-') {
+                    return Err(XmlSerializeError("Comment contains '--' or ends with '-'"));
                 }
             }
+            out.push_str("<!--");
+            out.push_str(&data);
+            out.push_str("-->");
+            Ok(())
+        }
+        NodeKind::ProcessingInstruction => {
+            let target = cx
+                .target(node)
+                .map(|t| t.to_str().into_owned())
+                .unwrap_or_default();
+            let data = cx
+                .data(node)
+                .map(|d| d.to_str().into_owned())
+                .unwrap_or_default();
+            if require_well_formed {
+                if target.contains(':')
+                    || !is_xml_name(&target)
+                    || target.eq_ignore_ascii_case("xml")
+                {
+                    return Err(XmlSerializeError(
+                        "ProcessingInstruction target is not a valid XML NCName",
+                    ));
+                }
+                if data.chars().any(|c| !is_xml_char(c)) || data.contains("?>") {
+                    return Err(XmlSerializeError(
+                        "ProcessingInstruction data is not valid XML 1.0",
+                    ));
+                }
+            }
+            out.push_str("<?");
+            out.push_str(&target);
+            out.push(' ');
+            out.push_str(&data);
             out.push_str("?>");
+            Ok(())
         }
         NodeKind::DocumentType => {
             if let Some(doctype) = cx.doctype(node) {
-                out.push_str("<!DOCTYPE ");
-                out.push_str(&doctype.name.to_str());
+                let name = doctype.name.to_str();
                 let public_id = doctype.public_id.to_str();
                 let system_id = doctype.system_id.to_str();
+                if require_well_formed {
+                    if !is_xml_name(&name) {
+                        return Err(XmlSerializeError(
+                            "DocumentType name is not a valid XML Name",
+                        ));
+                    }
+                    if public_id.chars().any(|c| !is_pubid_char(c)) {
+                        return Err(XmlSerializeError(
+                            "DocumentType publicId contains invalid PubidChar",
+                        ));
+                    }
+                    if system_id.chars().any(|c| !is_xml_char(c))
+                        || (system_id.contains('"') && system_id.contains('\''))
+                    {
+                        return Err(XmlSerializeError(
+                            "DocumentType systemId is not serializable in XML 1.0",
+                        ));
+                    }
+                }
+                out.push_str("<!DOCTYPE ");
+                out.push_str(&name);
                 if !public_id.is_empty() {
                     out.push_str(" PUBLIC \"");
                     out.push_str(&public_id);
-                    out.push_str("\" \"");
-                    out.push_str(&system_id);
                     out.push('"');
+                    if !system_id.is_empty() {
+                        out.push_str(" \"");
+                        out.push_str(&system_id);
+                        out.push('"');
+                    }
                 } else if !system_id.is_empty() {
                     out.push_str(" SYSTEM \"");
                     out.push_str(&system_id);
@@ -441,9 +587,306 @@ fn write_xml_node<'gc>(
                 }
                 out.push('>');
             }
+            Ok(())
         }
-        NodeKind::Document | NodeKind::DocumentFragment | NodeKind::Attr => {}
+        // Per W3C DOM Parsing §3.1 and WPT `XMLSerializer-serializeToString.html`,
+        // serializing an `Attr` node produces the empty string.
+        NodeKind::Attr => Ok(()),
     }
+}
+
+struct StoredAttr {
+    namespace: Option<String>,
+    prefix: Option<String>,
+    local: String,
+    value: String,
+}
+
+fn xml_serialize_element<'gc>(
+    cx: &Cx<'_, 'gc>,
+    node: NodeRef<'gc>,
+    parent_inherited_ns: Option<&str>,
+    parent_map: &NamespacePrefixMap,
+    prefix_index: &mut u32,
+    require_well_formed: bool,
+    out: &mut String,
+) -> Result<(), XmlSerializeError> {
+    let name = cx.element_name(node).expect("an element");
+    let local = names::get(name.local).to_string();
+    let elem_ns: Option<String> =
+        (name.namespace != names::NONE).then(|| names::get(name.namespace).to_string());
+    let elem_prefix: Option<String> =
+        (name.prefix != names::NONE).then(|| names::get(name.prefix).to_string());
+
+    if require_well_formed {
+        if local.contains(':') || !is_xml_name(&local) {
+            return Err(XmlSerializeError(
+                "Element localName is not a valid XML NCName",
+            ));
+        }
+        if elem_prefix.as_deref() == Some("xmlns") || (elem_prefix.is_none() && local == "xmlns") {
+            return Err(XmlSerializeError(
+                "Element uses reserved 'xmlns' name/prefix",
+            ));
+        }
+    }
+
+    // Collect element attributes and record local namespace declarations
+    // (W3C DOM Parsing §3.1 "record the namespace information").
+    let mut map = parent_map.clone();
+    let mut local_prefixes_map: HashMap<String, String> = HashMap::new();
+    let mut local_default_namespace: Option<String> = None;
+    let attr_count = cx.attribute_count(node);
+    let mut attrs = Vec::with_capacity(attr_count);
+
+    for idx in 0..attr_count {
+        let Some(attr) = cx.attribute_at(node, idx) else {
+            continue;
+        };
+        let a_ns = (attr.name.namespace != names::NONE)
+            .then(|| names::get(attr.name.namespace).to_string());
+        let a_prefix =
+            (attr.name.prefix != names::NONE).then(|| names::get(attr.name.prefix).to_string());
+        let a_local = names::get(attr.name.local).to_string();
+        let a_value = attr.value.to_str().into_owned();
+
+        if a_ns.as_deref() == Some(XMLNS) {
+            if a_prefix.is_none() && a_local == "xmlns" {
+                local_default_namespace = Some(a_value.clone());
+            } else if a_prefix.as_deref() == Some("xmlns") && a_value != XML {
+                local_prefixes_map.insert(a_local.clone(), a_value.clone());
+                if !a_value.is_empty() {
+                    map.add(a_value.clone(), a_local.clone());
+                }
+            }
+        }
+        attrs.push(StoredAttr {
+            namespace: a_ns,
+            prefix: a_prefix,
+            local: a_local,
+            value: a_value,
+        });
+    }
+
+    let mut ignore_ns_def_attr = false;
+    let mut inherited_ns: Option<String> = parent_inherited_ns.map(str::to_owned);
+    let mut extra_ns_decl: Option<(Option<String>, String)> = None;
+
+    let qualified_name = if inherited_ns.as_deref() == elem_ns.as_deref() {
+        // W3C DOM Parsing §3.1 step 10: element namespace matches inherited default.
+        if local_default_namespace.is_some() {
+            ignore_ns_def_attr = true;
+        }
+        if elem_ns.as_deref() == Some(XML) {
+            format!("xml:{local}")
+        } else {
+            local.clone()
+        }
+    } else {
+        // Element namespace differs from inherited default namespace.
+        let ns_str = elem_ns.as_deref();
+        let candidate_prefix = ns_str
+            .and_then(|uri| {
+                let cp = map.preferred_prefix(uri, elem_prefix.as_deref())?;
+                // If this element itself rebinds `cp` to a different namespace,
+                // using `cp` on the start tag would place the element in the
+                // wrong namespace.
+                if local_prefixes_map.get(cp).is_some_and(|bound| bound != uri) {
+                    return None;
+                }
+                Some(cp)
+            })
+            .map(str::to_owned);
+
+        if let Some(cp) = candidate_prefix {
+            // An in-scope prefix is already bound to `elem_ns` (including `xml`).
+            if let Some(ldn) = &local_default_namespace {
+                inherited_ns = (!ldn.is_empty()).then(|| ldn.clone());
+            }
+            format!("{cp}:{local}")
+        } else if let Some(prefix) = &elem_prefix {
+            // Element has a prefix, and `elem_ns` is not yet in `map`.
+            let uri = elem_ns.clone().unwrap_or_default();
+            let chosen = if local_prefixes_map.contains_key(prefix) {
+                generate_prefix(&mut map, &uri, prefix_index)
+            } else {
+                map.add(uri.clone(), prefix.clone());
+                prefix.clone()
+            };
+            extra_ns_decl = Some((Some(chosen.clone()), uri));
+            if let Some(ldn) = &local_default_namespace {
+                inherited_ns = (!ldn.is_empty()).then(|| ldn.clone());
+            }
+            format!("{chosen}:{local}")
+        } else if let Some(uri) = &elem_ns {
+            // Unprefixed element in a non-null namespace.
+            inherited_ns = Some(uri.clone());
+            if local_default_namespace.as_deref() != Some(uri.as_str()) {
+                ignore_ns_def_attr = true;
+                extra_ns_decl = Some((None, uri.clone()));
+            }
+            local.clone()
+        } else {
+            // Unprefixed element in no namespace while `inherited_ns` is non-null.
+            inherited_ns = None;
+            if local_default_namespace.as_deref() != Some("") {
+                ignore_ns_def_attr = true;
+                extra_ns_decl = Some((None, String::new()));
+            }
+            local.clone()
+        }
+    };
+
+    out.push('<');
+    out.push_str(&qualified_name);
+
+    if let Some((decl_prefix, decl_uri)) = extra_ns_decl {
+        match decl_prefix {
+            Some(p) => {
+                out.push_str(" xmlns:");
+                out.push_str(&p);
+                out.push_str("=\"");
+                push_xml_attr_escaped(&decl_uri, out);
+                out.push('"');
+            }
+            None => {
+                out.push_str(" xmlns=\"");
+                push_xml_attr_escaped(&decl_uri, out);
+                out.push('"');
+            }
+        }
+    }
+
+    // Serialize attributes (W3C DOM Parsing §3.1 "XML serialization of the attributes").
+    let mut emitted_names: Vec<(Option<String>, String)> = Vec::with_capacity(attrs.len());
+    for attr in &attrs {
+        if require_well_formed {
+            if attr.local.contains(':') || !is_xml_name(&attr.local) {
+                return Err(XmlSerializeError(
+                    "Attribute localName is not a valid XML NCName",
+                ));
+            }
+            if attr.value.chars().any(|c| !is_xml_char(c)) {
+                return Err(XmlSerializeError(
+                    "Attribute value contains characters not allowed in XML 1.0",
+                ));
+            }
+            if attr.namespace.is_none() && attr.local == "xmlns" {
+                return Err(XmlSerializeError(
+                    "Attribute named 'xmlns' in no namespace is not well-formed XML",
+                ));
+            }
+        }
+
+        // Drop redundant or inconsistent `xmlns="..."` (both in XMLNS_NS and
+        // unnamespaced `setAttribute("xmlns", ...)` per DOM-Parsing#47 & WPT).
+        if attr.prefix.is_none() && attr.local == "xmlns" {
+            if ignore_ns_def_attr {
+                continue;
+            }
+            if attr.namespace.is_none()
+                && (attr.value != elem_ns.as_deref().unwrap_or("")
+                    || parent_inherited_ns == elem_ns.as_deref())
+            {
+                continue;
+            }
+        }
+
+        if require_well_formed
+            && emitted_names
+                .iter()
+                .any(|(ns, l)| ns == &attr.namespace && l == &attr.local)
+        {
+            return Err(XmlSerializeError("Duplicate serialized attribute name"));
+        }
+        emitted_names.push((attr.namespace.clone(), attr.local.clone()));
+
+        match attr.namespace.as_deref() {
+            Some(XMLNS) => {
+                out.push(' ');
+                if let Some(p) = &attr.prefix {
+                    out.push_str(p);
+                    out.push(':');
+                }
+                out.push_str(&attr.local);
+                out.push_str("=\"");
+                push_xml_attr_escaped(&attr.value, out);
+                out.push('"');
+            }
+            None => {
+                out.push(' ');
+                out.push_str(&attr.local);
+                out.push_str("=\"");
+                push_xml_attr_escaped(&attr.value, out);
+                out.push('"');
+            }
+            Some(XML) => {
+                out.push_str(" xml:");
+                out.push_str(&attr.local);
+                out.push_str("=\"");
+                push_xml_attr_escaped(&attr.value, out);
+                out.push('"');
+            }
+            Some(attr_ns) => {
+                let candidate = map
+                    .preferred_prefix(attr_ns, attr.prefix.as_deref())
+                    .map(str::to_owned);
+                let attr_prefix = if let Some(cp) = candidate {
+                    cp
+                } else {
+                    let gp = generate_prefix(&mut map, attr_ns, prefix_index);
+                    out.push_str(" xmlns:");
+                    out.push_str(&gp);
+                    out.push_str("=\"");
+                    push_xml_attr_escaped(attr_ns, out);
+                    out.push('"');
+                    gp
+                };
+                out.push(' ');
+                out.push_str(&attr_prefix);
+                out.push(':');
+                out.push_str(&attr.local);
+                out.push_str("=\"");
+                push_xml_attr_escaped(&attr.value, out);
+                out.push('"');
+            }
+        }
+    }
+
+    let container = cx.template_content(node).unwrap_or(node);
+    let first_child = cx.first_child(container);
+    if first_child.is_none() {
+        if elem_ns.as_deref() == Some(HTML) {
+            if VOID.contains(&local.as_str()) {
+                out.push_str(" />");
+            } else {
+                out.push_str("></");
+                out.push_str(&qualified_name);
+                out.push('>');
+            }
+        } else {
+            out.push_str("/>");
+        }
+    } else {
+        out.push('>');
+        let mut child = first_child;
+        while let Some(at) = child {
+            xml_serialize_node(
+                cx,
+                at,
+                inherited_ns.as_deref(),
+                &mut map,
+                prefix_index,
+                require_well_formed,
+                out,
+            )?;
+            child = cx.next_sibling(at);
+        }
+        out.push_str("</");
+        out.push_str(&qualified_name);
+        out.push('>');
+    }
+    Ok(())
 }
 
 fn push_xml_text_escaped(text: &str, out: &mut String) {

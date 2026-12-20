@@ -206,6 +206,19 @@ pub(crate) fn document_element<'gc>(
     crate::parent_node::first_element_child(cx, this)
 }
 
+/// SVG 2 `Document.rootElement`: the `documentElement` if it is an SVG
+/// `<svg>` element, otherwise `null` (Blink's `Document::rootElement`).
+pub(crate) fn root_element<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: NodeRef<'gc>,
+) -> Result<Option<NodeRef<'gc>>, ApiError> {
+    let root = crate::parent_node::first_element_child(cx, this)?;
+    Ok(root.filter(|el| {
+        cx.qualified_name(*el)
+            .is_some_and(|name| name.is(names::SVG_NAMESPACE, local::SVG))
+    }))
+}
+
 /// `createElement`: the name checked, lowercased in an HTML document; an
 /// HTML element there, one in no namespace in an XML document. `id` the
 /// name's number if the front end found it as it is (lowercase): in an

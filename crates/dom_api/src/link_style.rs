@@ -84,9 +84,7 @@ pub fn send_sheet_fetches(
                             .unwrap_or_default(),
                         blocks_nothing: in_shadow || cx.is_alternate_stylesheet(at),
                         parser_inserted: cx.script_flags(at).parser_inserted,
-                        media: cx
-                            .get_attribute(at, "media")
-                            .map(|media| media.to_str().into_owned()),
+                        media: cx.stylesheet_media(at),
                         referrer_policy: crate::image::element_referrer_policy(cx, at)
                             .or_fallback(cx.document_referrer_policy(document))
                             .effective(),

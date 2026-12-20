@@ -278,8 +278,12 @@ fn site_routes(dir: &std::path::Path) -> Result<HashMap<String, net::test_server
 fn mime_type(path: &std::path::Path) -> &'static str {
     match path.extension().and_then(|e| e.to_str()) {
         Some("html" | "htm") => "text/html",
+        Some("xhtml" | "xht") => "application/xhtml+xml",
+        Some("svg") => "image/svg+xml",
+        Some("xml") => "application/xml",
         Some("css") => "text/css",
         Some("js") => "text/javascript",
+        Some("json") => "application/json",
         _ => "text/plain",
     }
 }

@@ -271,10 +271,11 @@ fn the_document_parser_pauses_at_each_script() {
 }
 
 /// The document's parser notes the line each element that loads
-/// something starts on (`<link>`, `<img>`, `<script>`, `<iframe>`; not
-/// another element, nor one in another namespace), in the DOM as it makes
-/// it, its load's to take once; what it connects, it asked for, not script
-/// (the line is set as it inserts).
+/// something starts on (`<link>`, `<img>`, `<script>`, `<iframe>`, and
+/// SVG `<script>`; not another element, nor a non-loading element in
+/// another namespace), in the DOM as it makes it, its load's to take
+/// once; what it connects, it asked for, not script (the line is set as
+/// it inserts).
 #[test]
 fn the_document_parser_knows_where_its_loads_start() {
     use html::parser::{Parser, ParserState};
@@ -288,11 +289,16 @@ fn the_document_parser_knows_where_its_loads_start() {
     let mut parser = Parser::<TestHost>::new(&host.dom, &document);
     parser.push(
         "<!DOCTYPE html>\n<link rel=stylesheet href=s.css>\n<p>\n<img src=a.png>\
-         <svg><script></script></svg>\n<script>0</script>\n<iframe></iframe>",
+         <svg><script></script></svg><math><script></script></math>\n<script>0</script>\n<iframe></iframe>",
     );
+    // First pause: SVG `<script>`.
     let (state, back) = parser.resume(host);
     assert!(matches!(state, ParserState::Script { .. }));
     // Its script element's root, before the DOM.
+    drop(state);
+    // Second pause: HTML `<script>` (MathML `<script>` does not pause).
+    let (state, back) = parser.resume(back);
+    assert!(matches!(state, ParserState::Script { .. }));
     drop(state);
     let (state, back) = parser.resume(back);
     assert!(matches!(state, ParserState::NeedsInput));
@@ -323,6 +329,7 @@ fn the_document_parser_knows_where_its_loads_start() {
         [
             ("LINK".to_owned(), 2),
             ("IMG".to_owned(), 4),
+            ("script".to_owned(), 4),
             ("SCRIPT".to_owned(), 5),
             ("IFRAME".to_owned(), 6)
         ]

@@ -247,6 +247,17 @@ impl<'gc> Cx<'_, 'gc> {
         self.qualified_name(node) == Some(QualifiedName::html(names::local::SCRIPT))
     }
 
+    /// Whether `node` is an SVG `<script>`.
+    pub fn is_svg_script(&self, node: NodeRef<'gc>) -> bool {
+        self.qualified_name(node)
+            .is_some_and(|name| name.is(names::SVG_NAMESPACE, names::local::SCRIPT))
+    }
+
+    /// Whether `node` is an HTML or SVG `<script>` element.
+    pub fn is_script_element(&self, node: NodeRef<'gc>) -> bool {
+        self.is_html_script(node) || self.is_svg_script(node)
+    }
+
     /// A script element made that the parser didn't make: non-blocking,
     /// and it may run as it is inserted.
     #[cold]
@@ -257,9 +268,9 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// HTML's cloning steps of a script element: the copy is already
-    /// started if `original` is.
+    /// started if `original` is (applies to both HTML and SVG `<script>`).
     pub(crate) fn script_cloned(&self, original: NodeRef<'gc>, copy: NodeRef<'gc>) {
-        if self.flag(original, ALREADY_STARTED) && self.is_html_script(original) {
+        if self.flag(original, ALREADY_STARTED) && self.is_script_element(original) {
             copy.flags.set(copy.flags.get() | ALREADY_STARTED);
         }
     }
@@ -267,12 +278,12 @@ impl<'gc> Cx<'_, 'gc> {
     /// Whether `node` is a script element that is to be prepared as script
     /// changes it: neither parser-inserted nor already started.
     fn may_prepare(&self, node: NodeRef<'gc>) -> bool {
-        node.flags.get() & (PARSER_INSERTED | ALREADY_STARTED) == 0 && self.is_html_script(node)
+        node.flags.get() & (PARSER_INSERTED | ALREADY_STARTED) == 0 && self.is_script_element(node)
     }
 
     /// `node` recorded if it is a script element that may run (script
     /// asked for its load).
-    fn record_script(&self, node: NodeRef<'gc>) {
+    pub(crate) fn record_script(&self, node: NodeRef<'gc>) {
         if self.may_prepare(node) {
             self.record_element_change(ElementChange::Script(self.node_id(node)));
             self.element_asked_for_load(node, false);

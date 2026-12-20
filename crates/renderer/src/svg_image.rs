@@ -107,7 +107,9 @@ impl SvgImage {
         body: &[u8],
     ) -> Option<Self> {
         let text = dom_api::encoding::decode_xml(charset, body);
-        let document = html::parser::parse_xml_document(dom, &text).root().clone();
+        let document = html::parser::parse_xml_image_document(dom, &text)?
+            .root()
+            .clone();
         let natural = dom.mutate(|cx| {
             let root = svg_root(cx, &document)?;
             // Its `<use>`s' copies, which a frame makes before each style

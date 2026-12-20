@@ -390,3 +390,23 @@ impl<'gc> Cx<'_, 'gc> {
         &parser.into_ref().wrapper
     }
 }
+
+/// W3C DOM Parsing's `XMLSerializer` (stateless; Blink's `XMLSerializer`).
+#[derive(GcObject)]
+pub struct XmlSerializer {
+    wrapper: elise::JsEdge,
+}
+
+impl<'gc> Cx<'_, 'gc> {
+    pub fn create_xml_serializer(&self) -> Gc<'gc, XmlSerializer> {
+        self.gc
+            .alloc_in(&sites::OTHER, XmlSerializerInit { wrapper: () })
+    }
+
+    pub(crate) fn xml_serializer_wrapper_edge(
+        &self,
+        serializer: Gc<'gc, XmlSerializer>,
+    ) -> &'gc elise::JsEdge {
+        &serializer.into_ref().wrapper
+    }
+}

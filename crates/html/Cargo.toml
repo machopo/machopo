@@ -1,6 +1,6 @@
 [package]
 name = "html"
-description = "html5ever and xml5ever -> DOM tree builder (blink/renderer/core/html/parser, core/xml/parser)."
+description = "html5ever and strict XML 1.0 -> DOM tree builder (blink/renderer/core/html/parser, core/xml/parser)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -20,7 +20,6 @@ dom.workspace = true
 elise.workspace = true
 html5ever.workspace = true
 scoped-tls.workspace = true
-xml5ever.workspace = true
 tracing.workspace = true
 trace_event.workspace = true
 

@@ -198,3 +198,81 @@ fn streaming_parser_preserves_leading_bom() {
     parser.finish();
     assert!(parser.dump().contains("\"\u{FEFF}\""), "{}", parser.dump());
 }
+
+/// HTML foreign-content `<svg><script>` pauses the streaming parser on both
+/// `</script>` (only when the SVG `<script>` is the current node, per HTML
+/// §13.2.6.5) and self-closing `<script .../>`, while preserving foreign CDATA
+/// tokenization and marking fragment-parsed SVG `<script>` as already started.
+#[test]
+fn svg_script_intercept_pauses_on_svg_scripts_and_ignores_mismatched_nesting() {
+    let mut parser = DocumentParser::new();
+    parser.push(
+        "<!DOCTYPE html><body>\
+         <script id=\"h1\">1</script>\
+         <svg>\
+           <script id=\"s1\">2</script>\
+           <script id=\"s2\" href=\"ext.js\"/>\
+           <script id=\"bad\"><g></script>\
+           <script id=\"outer\"><script id=\"inner\">3</script></script>\
+           <text><![CDATA[raw&<ok>]]></text>\
+         </svg>\
+         <template><svg><script id=\"tpl\">4</script></svg></template>\
+         <script id=\"h2\">5</script>\
+         </body>",
+    );
+
+    let mut paused = Vec::new();
+    loop {
+        match parser.resume() {
+            ParserState::NeedsInput => break,
+            ParserState::Script { element, .. } => {
+                let id = parser.dom().read(|cx| {
+                    let node = element.root().get(cx.gc);
+                    let id = cx
+                        .get_attribute(node, "id")
+                        .map(|v| v.to_string())
+                        .unwrap_or_default();
+                    let is_svg = cx.is_svg_script(node);
+                    let flags = cx.script_flags(node);
+                    assert!(flags.parser_inserted);
+                    assert!(!flags.already_started);
+                    format!("{}:{id}", if is_svg { "svg" } else { "html" })
+                });
+                paused.push(id);
+            }
+        }
+    }
+    parser.finish();
+    assert_eq!(
+        paused,
+        vec![
+            "html:h1",
+            "svg:s1",
+            "svg:s2",
+            "svg:inner",
+            "svg:outer",
+            "svg:tpl",
+            "html:h2",
+        ]
+    );
+    // Foreign CDATA inside `<svg>` in HTML must still tokenize as text (not a
+    // bogus comment), proving `adjusted_current_node_present_but_not_in_html_namespace`
+    // is forwarded by `SvgScriptIntercept`.
+    assert!(
+        parser.dump().contains("\"raw&<ok>\""),
+        "expected foreign CDATA text in dump:\n{}",
+        parser.dump()
+    );
+
+    // Fragment-parsed SVG `<script>` must have `already_started = true`.
+    let mut dom = dom::Dom::new();
+    dom.mutate(|cx| {
+        let doc = cx.create_document(true);
+        let div = cx.create_element(doc, dom::QualName::html("div"));
+        let frag = html::parser::parse_fragment_in(cx, div, "<svg><script>x</script></svg>", true);
+        let svg = cx.first_child(frag).unwrap();
+        let script = cx.first_child(svg).unwrap();
+        assert!(cx.is_svg_script(script));
+        assert!(cx.script_flags(script).already_started);
+    });
+}

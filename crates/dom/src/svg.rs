@@ -44,6 +44,25 @@ impl<'gc> Cx<'_, 'gc> {
         animated
     }
 
+    /// `element`'s `href` (`SVGURIReference`): the same `SVGAnimatedString`
+    /// each time (`[SameObject]`).
+    pub fn svg_href(&self, element: NodeRef<'gc>) -> Gc<'gc, SvgAnimatedString> {
+        let data = self.element_data(element);
+        if let Some(animated) = data.svg_href.get(self.gc) {
+            return animated;
+        }
+        let animated = self.gc.alloc_in(
+            &sites::OTHER,
+            SvgAnimatedStringInit {
+                element: Some(element),
+                attribute: QualifiedName::plain(crate::names::local::HREF).raw(),
+                wrapper: (),
+            },
+        );
+        data.svg_href.set(self.gc, Some(animated));
+        animated
+    }
+
     /// The element and the attribute `animated` is of.
     pub fn svg_animated_string_attribute(
         &self,

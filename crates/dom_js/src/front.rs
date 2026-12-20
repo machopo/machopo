@@ -4100,6 +4100,7 @@ pub(crate) fn wrap_new_object<'gc, 's, N: WrapsNew<'s>>(
         ObjectRef::PermissionsPolicy(policy) => no_gc.wrap(cx.gc, wrapper, policy),
         ObjectRef::NamedNodeMap(map) => no_gc.wrap(cx.gc, wrapper, map),
         ObjectRef::DomParser(parser) => no_gc.wrap(cx.gc, wrapper, parser),
+        ObjectRef::XmlSerializer(serializer) => no_gc.wrap(cx.gc, wrapper, serializer),
         ObjectRef::TextDecoder(decoder) => no_gc.wrap(cx.gc, wrapper, decoder),
         ObjectRef::TextEncoder(encoder) => no_gc.wrap(cx.gc, wrapper, encoder),
         ObjectRef::Range(range) => no_gc.wrap(cx.gc, wrapper, range),

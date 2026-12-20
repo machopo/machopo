@@ -1540,6 +1540,63 @@
         });
       })();
     </script>
+    <div class="script" id="xml-svg-script-demo">
+      <p>XML Document Pipeline &amp; SVG <code>&lt;script&gt;</code> (<code>DOMParser</code>,
+         <code>XMLSerializer</code>, XML <code>innerHTML</code>, and inline/dynamic
+         <code>SVGScriptElement</code>): click to parse XML with CDATA, verify
+         <code>&lt;parsererror&gt;</code> on malformed XML, roundtrip via
+         <code>XMLSerializer</code>, exercise XML fragment namespace inheritance, and run a
+         dynamic SVG <code>&lt;script&gt;</code> alongside an embedded parser-inserted one.</p>
+      <svg id="xml-demo-svg" width="120" height="24" style="vertical-align: middle;">
+        <rect width="120" height="24" rx="4" fill="#e2e8f0" />
+        <text id="xml-demo-svg-label" x="8" y="16" font-size="12" fill="#0f172a">SVG pending</text>
+        <script>
+          window.__xmlDemoSvgLog = ["parser"];
+          const label = document.getElementById("xml-demo-svg-label");
+          if (label) label.textContent = "SVG scripted";
+        </script>
+      </svg>
+      <p>
+        <button id="xml-svg-btn" type="button">Run XML &amp; SVG Script Demo</button>
+      </p>
+      <p id="xml-svg-note">XML &amp; SVG script demo not run yet.</p>
+    </div>
+    <script>
+      (() => {
+        const note = document.getElementById("xml-svg-note");
+        const svg = document.getElementById("xml-demo-svg");
+        document.getElementById("xml-svg-btn").addEventListener("click", () => {
+          const parser = new DOMParser();
+          const serializer = new XMLSerializer();
+          const doc = parser.parseFromString(
+            '<doc xmlns:svg="http://www.w3.org/2000/svg"><item><![CDATA[<ok>]]></item></doc>',
+            "application/xml",
+          );
+          const text = doc.documentElement.firstChild.textContent;
+          const serialized = serializer.serializeToString(doc);
+          const bad = parser.parseFromString("<doc><broken></doc>", "application/xml");
+          const hasError = bad.getElementsByTagNameNS(
+            "http://www.mozilla.org/newlayout/xml/parsererror.xml",
+            "parsererror",
+          ).length > 0;
+          doc.documentElement.innerHTML = '<svg:circle r="4"/>';
+          const fragNs = doc.documentElement.firstChild.namespaceURI;
+          let fragErr = "none";
+          try {
+            doc.documentElement.innerHTML = "<unclosed>";
+          } catch (e) {
+            fragErr = e.name;
+          }
+          if (!window.__xmlDemoSvgLog.includes("dynamic")) {
+            const dyn = document.createElementNS("http://www.w3.org/2000/svg", "script");
+            dyn.textContent = 'window.__xmlDemoSvgLog.push("dynamic");';
+            svg.appendChild(dyn);
+          }
+          note.textContent =
+            `xml=${text} parsererror=${hasError} serialized=${serialized.includes("<![CDATA[<ok>]]>")} fragNs=${fragNs} fragErr=${fragErr} svgScript=${window.__xmlDemoSvgLog.join("+")}`;
+        });
+      })();
+    </script>
     <div class="script" id="websocket-demo">
       <p>WebSocket API (<code>WebSocket</code> and <code>CloseEvent</code>): click to verify the
          constructors, readyState constants, synchronous URL fragment and duplicate subprotocol

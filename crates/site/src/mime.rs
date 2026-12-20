@@ -418,6 +418,23 @@ pub fn is_json_mime_type(essence: &str) -> bool {
             .is_some_and(|tail| tail.eq_ignore_ascii_case(b"+json"))
 }
 
+/// MIME Sniffing §4.3 XML MIME type essences, ASCII case-insensitively:
+/// `text/xml`, `application/xml`, or any valid HTTP-token `*/*+xml`.
+pub fn is_xml_mime_type(essence: &str) -> bool {
+    let Some((ty, sub)) = essence.split_once('/') else {
+        return false;
+    };
+    if !is_http_token(ty) || !is_http_token(sub) {
+        return false;
+    }
+    ((ty.eq_ignore_ascii_case("application") || ty.eq_ignore_ascii_case("text"))
+        && sub.eq_ignore_ascii_case("xml"))
+        || sub
+            .as_bytes()
+            .last_chunk::<4>()
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(b"+xml"))
+}
+
 fn extract_mime_type_from_split(items: &[String]) -> Option<ParsedMimeType> {
     let mut mime_type: Option<ParsedMimeType> = None;
     let mut charset: Option<String> = None;
@@ -646,6 +663,43 @@ mod tests {
             "application/\x00vnd+json",
         ] {
             assert!(!is_json_mime_type(invalid), "expected invalid: {invalid}");
+        }
+    }
+
+    #[test]
+    fn xml_mime_type_matches_mime_sniffing_spec() {
+        for valid in [
+            "text/xml",
+            "TEXT/XML",
+            "application/xml",
+            "Application/Xml",
+            "application/xhtml+xml",
+            "image/svg+xml",
+            "application/rss+xml",
+            "application/atom+xml",
+            "text/html+json+xml",
+            "application/+XML",
+        ] {
+            assert!(is_xml_mime_type(valid), "expected valid: {valid}");
+        }
+        for invalid in [
+            "",
+            "text/html",
+            "application/xml+json",
+            "text/x-xml",
+            "application/blahxml",
+            "image/xml",
+            "text+xml",
+            "xml+xml",
+            "text/xml/xml+xml",
+            "text/html;+xml",
+            "text/xml; charset=utf-8",
+            "/svg+xml",
+            "image/svg +xml",
+            "image/svg\"xml\"+xml",
+            "image/\x00svg+xml",
+        ] {
+            assert!(!is_xml_mime_type(invalid), "expected invalid: {invalid}");
         }
     }
 }

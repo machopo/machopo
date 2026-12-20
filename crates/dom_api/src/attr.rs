@@ -245,37 +245,126 @@ pub(crate) fn construct_dom_parser<'gc>(
     Ok(cx.create_dom_parser(window))
 }
 
+/// Builds a `<parsererror xmlns="http://www.mozilla.org/newlayout/xml/parsererror.xml">`
+/// element matching Blink's `XMLDocumentParser::CreateErrorMessageBlock`, used
+/// by both `DOMParser.parseFromString` and XML document navigation on fatal
+/// well-formedness errors.
+pub(crate) fn create_parsererror_element<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    document: NodeRef<'gc>,
+    error: &html::parser::XmlParseError,
+) -> NodeRef<'gc> {
+    const PARSERERROR_NS: &str = "http://www.mozilla.org/newlayout/xml/parsererror.xml";
+    const XMLNS_NS: &str = "http://www.w3.org/2000/xmlns/";
+    const HTML_NS: &str = "http://www.w3.org/1999/xhtml";
+
+    let root = cx.create_element(
+        document,
+        QualName {
+            namespace: Some(PARSERERROR_NS),
+            prefix: None,
+            local: "parsererror",
+        },
+    );
+    cx.set_attribute_ns(
+        root,
+        QualName {
+            namespace: Some(XMLNS_NS),
+            prefix: None,
+            local: "xmlns",
+        },
+        PARSERERROR_NS,
+    );
+    cx.set_attribute(
+        root,
+        "style",
+        "display: block; white-space: pre; border: 2px solid #c77; padding: 0 1em 0 1em; margin: 1em; background-color: #fdd; color: black",
+    );
+
+    let heading = cx.create_element(
+        document,
+        QualName {
+            namespace: Some(HTML_NS),
+            prefix: None,
+            local: "h3",
+        },
+    );
+    let heading_text = cx.create_text(document, "This page contains the following errors:");
+    cx.insert(heading, heading_text, None);
+    cx.insert(root, heading, None);
+
+    let details = cx.create_element(
+        document,
+        QualName {
+            namespace: Some(HTML_NS),
+            prefix: None,
+            local: "div",
+        },
+    );
+    cx.set_attribute(details, "style", "font-family:monospace;font-size:12px");
+    let details_text = cx.create_text(document, &error.to_string());
+    cx.insert(details, details_text, None);
+    cx.insert(root, details, None);
+
+    let footer = cx.create_element(
+        document,
+        QualName {
+            namespace: Some(HTML_NS),
+            prefix: None,
+            local: "h3",
+        },
+    );
+    let footer_text = cx.create_text(
+        document,
+        "Below is a rendering of the page up to the first error.",
+    );
+    cx.insert(footer, footer_text, None);
+    cx.insert(root, footer, None);
+
+    root
+}
+
 /// `parseFromString(string, type)` (HTML's): `text/html` parsed into a new
 /// HTML document, scripting disabled and declarative shadow roots left
-/// templates, at the URL of its window's document. XML's
-/// types (`text/xml`, `application/xml`, `application/xhtml+xml`,
-/// `image/svg+xml`) are a `NotSupportedError` (no XML parser for it yet);
-/// any other a `TypeError` (WebIDL's enum).
+/// templates; XML types (`text/xml`, `application/xml`,
+/// `application/xhtml+xml`, `image/svg+xml`) parsed with the strict XML 1.0 +
+/// Namespaces 1.0 parser into a non-HTML `Document` (or a `<parsererror>`
+/// document on any fatal error), at the URL of its window's document with
+/// `characterSet == "UTF-8"` and `location == null`. Any other `type` throws a
+/// `TypeError` (WebIDL's `DOMParserSupportedType` enum).
 pub(crate) fn parse_from_string<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, dom::DomParser>,
     string: &str,
     mime_type: &str,
 ) -> Result<NodeRef<'gc>, ApiError> {
-    match mime_type {
-        "text/html" => {}
-        "text/xml" | "application/xml" | "application/xhtml+xml" | "image/svg+xml" => {
-            return Err(ApiError::Dom(crate::DomException {
-                name: ExceptionName::NotSupported,
-                message: format!(
-                    "parseFromString: {mime_type} needs an XML parser, which there isn't"
-                ),
-            }));
-        }
+    let is_html = match mime_type {
+        "text/html" => true,
+        "text/xml" | "application/xml" | "application/xhtml+xml" | "image/svg+xml" => false,
         _ => {
             return Err(ApiError::type_error(format!(
                 "The provided value '{mime_type}' is not a valid enum value of type DOMParserSupportedType."
             )));
         }
-    }
+    };
     let window = cx.dom_parser_window(this);
     let url = window.and_then(|window| cx.document_url(cx.window_document(window)));
-    let document = html::parser::parse_document_safe_in(cx, string);
+    let document = if is_html {
+        html::parser::parse_document_safe_in(cx, string)
+    } else {
+        let doc = match html::parser::parse_xml_document_in(cx, string) {
+            Ok(doc) => doc,
+            Err(error) => {
+                let err_doc = cx.create_document(false);
+                let parsererror = create_parsererror_element(cx, err_doc, &error);
+                cx.insert(err_doc, parsererror, None);
+                err_doc
+            }
+        };
+        cx.set_document_content_type(doc, mime_type);
+        cx.set_document_encoding(doc, encoding_rs::UTF_8);
+        doc
+    };
     cx.set_document_relevant_window(document, window);
     // Its window's document's URL and origin.
     crate::frame::commit_document(
@@ -286,4 +375,24 @@ pub(crate) fn parse_from_string<'gc>(
         window.map(|window| cx.window_document(window)),
     );
     Ok(document)
+}
+
+// --- XMLSerializer -----------------------------------------------------------
+
+/// `new XMLSerializer()`.
+pub(crate) fn construct_xml_serializer<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+) -> Result<Gc<'gc, dom::XmlSerializer>, ApiError> {
+    Ok(cx.create_xml_serializer())
+}
+
+/// `XMLSerializer.prototype.serializeToString(root)`: W3C DOM Parsing §3.1
+/// XML serialization with `require_well_formed = false`.
+pub(crate) fn serialize_to_string<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    _this: Gc<'gc, dom::XmlSerializer>,
+    root: NodeRef<'gc>,
+) -> Result<DomStr<'gc>, ApiError> {
+    let serialized = html::parser::serialize_xml_node(cx, root, false).unwrap_or_default();
+    Ok(DomStr::fresh(serialized))
 }

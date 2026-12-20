@@ -88,15 +88,21 @@ impl Dom {
 impl<'gc> Cx<'_, 'gc> {
     /// Whether `link`'s sheet was asked for in its document.
     pub fn sheet_requested(&self, link: NodeRef<'gc>) -> bool {
-        self.is_link_element(link) && self.flag(link, SHEET_REQUESTED)
+        self.is_external_stylesheet_owner(link) && self.flag(link, SHEET_REQUESTED)
     }
 
     /// `link`'s sheet asked for in its document: asked for once, whether or
     /// not a request went (an `href` that doesn't parse sends none).
     pub fn set_sheet_requested(&self, link: NodeRef<'gc>) {
-        if self.is_link_element(link) {
+        if self.is_external_stylesheet_owner(link) {
             self.set_flag(link, SHEET_REQUESTED, true);
         }
+    }
+
+    /// Resets the sheet-requested flag (e.g. when a `<?xml-stylesheet?>` PI's
+    /// data is mutated by script).
+    pub(crate) fn clear_sheet_requested(&self, node: NodeRef<'gc>) {
+        self.set_flag(node, SHEET_REQUESTED, false);
     }
 
     /// Whether `link` was explicitly enabled via `link.disabled = false`
@@ -118,10 +124,10 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
-    /// `node`, adopted into another document: a `<link>`'s sheet is asked
-    /// for there anew.
+    /// `node`, adopted into another document: a `<link>`'s or
+    /// `<?xml-stylesheet?>`'s sheet is asked for there anew.
     pub(crate) fn link_adopted(&self, node: NodeRef<'gc>) {
-        if self.flag(node, SHEET_REQUESTED) && self.is_link_element(node) {
+        if self.flag(node, SHEET_REQUESTED) && self.is_external_stylesheet_owner(node) {
             self.set_flag(node, SHEET_REQUESTED, false);
         }
     }

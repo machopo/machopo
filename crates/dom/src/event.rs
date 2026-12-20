@@ -380,6 +380,7 @@ pub enum ObjectRef<'gc> {
     PermissionsPolicy(Gc<'gc, crate::PermissionsPolicy>),
     NamedNodeMap(Gc<'gc, crate::NamedNodeMap>),
     DomParser(Gc<'gc, crate::DomParser>),
+    XmlSerializer(Gc<'gc, crate::XmlSerializer>),
     TextDecoder(Gc<'gc, crate::TextDecoder>),
     TextEncoder(Gc<'gc, crate::TextEncoder>),
     FormData(Gc<'gc, crate::FormData>),
@@ -482,6 +483,7 @@ impl<'gc> ObjectRef<'gc> {
             Self::PermissionsPolicy(object) => object.erase(),
             Self::NamedNodeMap(object) => object.erase(),
             Self::DomParser(object) => object.erase(),
+            Self::XmlSerializer(object) => object.erase(),
             Self::TextDecoder(object) => object.erase(),
             Self::TextEncoder(object) => object.erase(),
             Self::FormData(object) => object.erase(),
@@ -1047,6 +1049,12 @@ impl<'gc> From<Gc<'gc, crate::DomParser>> for ObjectRef<'gc> {
     }
 }
 
+impl<'gc> From<Gc<'gc, crate::XmlSerializer>> for ObjectRef<'gc> {
+    fn from(serializer: Gc<'gc, crate::XmlSerializer>) -> Self {
+        Self::XmlSerializer(serializer)
+    }
+}
+
 impl<'gc> From<Gc<'gc, crate::TextDecoder>> for ObjectRef<'gc> {
     fn from(decoder: Gc<'gc, crate::TextDecoder>) -> Self {
         Self::TextDecoder(decoder)
@@ -1163,6 +1171,7 @@ pub enum ObjectRoot {
     PermissionsPolicy(Persistent<crate::PermissionsPolicy>),
     NamedNodeMap(Persistent<crate::NamedNodeMap>),
     DomParser(Persistent<crate::DomParser>),
+    XmlSerializer(Persistent<crate::XmlSerializer>),
     TextDecoder(Persistent<crate::TextDecoder>),
     TextEncoder(Persistent<crate::TextEncoder>),
     FormData(Persistent<crate::FormData>),
@@ -1268,6 +1277,7 @@ impl ObjectRoot {
             Self::PermissionsPolicy(root) => ObjectRef::PermissionsPolicy(root.get(cx)),
             Self::NamedNodeMap(root) => ObjectRef::NamedNodeMap(root.get(cx)),
             Self::DomParser(root) => ObjectRef::DomParser(root.get(cx)),
+            Self::XmlSerializer(root) => ObjectRef::XmlSerializer(root.get(cx)),
             Self::TextDecoder(root) => ObjectRef::TextDecoder(root.get(cx)),
             Self::TextEncoder(root) => ObjectRef::TextEncoder(root.get(cx)),
             Self::FormData(root) => ObjectRef::FormData(root.get(cx)),
@@ -2619,6 +2629,7 @@ impl<'gc> Cx<'_, 'gc> {
             ObjectRef::PermissionsPolicy(policy) => self.permissions_policy_wrapper_edge(policy),
             ObjectRef::NamedNodeMap(map) => self.attribute_map_wrapper_edge(map),
             ObjectRef::DomParser(parser) => self.dom_parser_wrapper_edge(parser),
+            ObjectRef::XmlSerializer(serializer) => self.xml_serializer_wrapper_edge(serializer),
             ObjectRef::TextDecoder(decoder) => self.text_decoder_wrapper_edge(decoder),
             ObjectRef::TextEncoder(encoder) => self.text_encoder_wrapper_edge(encoder),
             ObjectRef::FormData(form_data) => self.form_data_wrapper_edge(form_data),
@@ -2797,6 +2808,9 @@ impl<'gc> Cx<'_, 'gc> {
             }
             ObjectRef::NamedNodeMap(map) => ObjectRoot::NamedNodeMap(Persistent::new(self.gc, map)),
             ObjectRef::DomParser(parser) => ObjectRoot::DomParser(Persistent::new(self.gc, parser)),
+            ObjectRef::XmlSerializer(serializer) => {
+                ObjectRoot::XmlSerializer(Persistent::new(self.gc, serializer))
+            }
             ObjectRef::TextDecoder(decoder) => {
                 ObjectRoot::TextDecoder(Persistent::new(self.gc, decoder))
             }

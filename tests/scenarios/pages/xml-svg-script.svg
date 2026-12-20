@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+  <rect width="100%" height="100%" fill="#f8fafc" />
+  <text id="result" x="16" y="32" font-size="16" fill="#0f172a">pending</text>
+  <script><![CDATA[
+    window.__scenarioSvgLog = [];
+    if (document.currentScript instanceof SVGScriptElement) {
+      window.__scenarioSvgLog.push("inline");
+    }
+  ]]></script>
+  <script href="xml-svg-script.js" />
+  <script><![CDATA[
+    const rect = document.documentElement.getBoundingClientRect();
+    const isRoot = document.rootElement === document.documentElement;
+    const fills =
+      Math.round(rect.width) === window.innerWidth &&
+      Math.round(rect.height) === window.innerHeight &&
+      rect.height > 200;
+    document.getElementById("result").textContent =
+      `ct=${document.contentType} root=${isRoot} log=${window.__scenarioSvgLog.join("+")} fills=${fills}`;
+  ]]></script>
+</svg>

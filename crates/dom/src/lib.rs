@@ -45,7 +45,7 @@ mod animation_objects;
 mod animations;
 mod attr;
 mod base;
-pub use attr::{DomParser, NamedNodeMap};
+pub use attr::{DomParser, NamedNodeMap, XmlSerializer};
 mod blob;
 mod bloom;
 mod broadcast_channel;
@@ -883,6 +883,9 @@ pub struct DocumentData {
     /// Its `<link>`s whose sheets load, kept till their responses come
     /// (`link_sheet`), once it has had one.
     pub(crate) pending_sheet_links: Member<HeapVector<Node>>,
+    /// Sheets owned by top-level `<?xml-stylesheet?>` processing instructions
+    /// (`cssom`), lazily allocated only when an XML document loads one.
+    pub(crate) pi_sheets: Member<HeapVector<CssStyleSheet>>,
     /// The URLs of its subresources that failed to load or were of no use,
     /// till its host takes them (`window`'s `note_load_failed`).
     pub(crate) failed_loads: External<Cell<Vec<String>>>,
@@ -2082,12 +2085,14 @@ impl<'gc> Cx<'_, 'gc> {
         element
     }
 
-    /// `create_element` of a name of this DOM's. A script element is
-    /// non-blocking, and may run as it is inserted.
+    /// `create_element` of a name of this DOM's. A script element (HTML or
+    /// SVG) is non-blocking, and may run as it is inserted.
     #[inline]
     pub fn create_element_named(&self, document: NodeRef<'gc>, name: NameIds) -> NodeRef<'gc> {
         let element = self.make_element(document, name);
-        if name.namespace == names::HTML_NAMESPACE && name.local == names::local::SCRIPT {
+        if (name.namespace == names::HTML_NAMESPACE || name.namespace == names::SVG_NAMESPACE)
+            && name.local == names::local::SCRIPT
+        {
             self.script_made(element);
         }
         element
@@ -2324,9 +2329,9 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// A script element's flags (none set for another element; a
-    /// `<link>`'s `parser_inserted`).
+    /// `<link>`'s or prolog `<?xml-stylesheet?>`'s `parser_inserted`).
     pub fn script_flags(&self, element: NodeRef<'gc>) -> ScriptFlags {
-        let script = self.is_html_script(element);
+        let script = self.is_script_element(element);
         ScriptFlags {
             parser_inserted: self.flag(element, PARSER_INSERTED),
             already_started: script && self.flag(element, ALREADY_STARTED),
@@ -2339,7 +2344,7 @@ impl<'gc> Cx<'_, 'gc> {
     /// (`script`).
     pub fn set_script_flags(&self, element: NodeRef<'gc>, flags: ScriptFlags) {
         self.set_flag(element, PARSER_INSERTED, flags.parser_inserted);
-        if !self.is_html_script(element) {
+        if !self.is_script_element(element) {
             return;
         }
         self.set_flag(element, ALREADY_STARTED, flags.already_started);
@@ -2414,6 +2419,14 @@ impl<'gc> Cx<'_, 'gc> {
     /// Whether `document` is an HTML document (`create_document`).
     pub fn is_html_document(&self, document: NodeRef<'gc>) -> bool {
         self.flag(document, HTML_DOCUMENT)
+    }
+
+    /// Sets whether `document` is an HTML document (used before parsing a
+    /// committed XML navigation response into a freshly created document).
+    pub fn set_html_document(&self, document: NodeRef<'gc>, html: bool) {
+        if self.kind(document) == NodeKind::Document {
+            self.set_flag(document, HTML_DOCUMENT, html);
+        }
     }
 
     /// An element's name; none for other kinds.
