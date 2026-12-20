@@ -94,12 +94,8 @@ fn build_connect_command<'gc>(
     let mut url = url;
     let mut upgrade_if_insecure = false;
     if let Some(at) = cx.csp_context(context) {
-        let prepared = cx.prepare_request_url(
-            at,
-            site::mixed_content::ResourceKind::EventSource,
-            false,
-            &url,
-        );
+        let prepared =
+            cx.prepare_request_url(at, site::mixed_content::ResourceKind::EventSource, &url);
         url = prepared.url;
         upgrade_if_insecure = prepared.upgrade_if_insecure;
         if !cx.csp_allows_request_with_pre_upgrade(

@@ -144,12 +144,8 @@ pub fn send_sheet_fetches(
         };
         let (effective_url, refusal) = dom.read(|cx| {
             let at = dom::CspContext::document(document.get(cx.gc));
-            let prepared = cx.prepare_request_url(
-                at,
-                site::mixed_content::ResourceKind::Style,
-                false,
-                url.as_str(),
-            );
+            let prepared =
+                cx.prepare_request_url(at, site::mixed_content::ResourceKind::Style, url.as_str());
             origin.upgrade_if_insecure = prepared.upgrade_if_insecure;
             let refusal = if !cx.csp_allows_request_with_pre_upgrade(
                 at,

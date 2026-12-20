@@ -735,7 +735,6 @@ pub fn send_script_fetches_for(
             let prepared = cx.prepare_request_url(
                 at,
                 site::mixed_content::ResourceKind::Script,
-                false,
                 &fetch_request.url,
             );
             fetch_request.url = prepared.url;

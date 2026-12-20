@@ -991,7 +991,6 @@ impl<'gc> Cx<'_, 'gc> {
                     .mixed_content_would_autoupgrade(
                         document,
                         site::mixed_content::ResourceKind::Image,
-                        key.cors.is_none(),
                         &key.url,
                     )
                     .is_none()
@@ -1565,12 +1564,12 @@ impl<'gc> Cx<'_, 'gc> {
         // effective URL), (3) Mixed Content block. A refused request is a
         // broken image, as one whose load failed.
         let at = crate::CspContext::document(self.document_of(element));
-        let prepared = self.prepare_request_url(
-            at,
-            site::mixed_content::ResourceKind::Image,
-            key.cors.is_none(),
-            &key.url,
-        );
+        let kind = if self.image_uses_srcset_or_picture(element) {
+            site::mixed_content::ResourceKind::ImageSet
+        } else {
+            site::mixed_content::ResourceKind::Image
+        };
+        let prepared = self.prepare_request_url(at, kind, &key.url);
         let fetch_key =
             if prepared.url != key.url {
                 self.with_requests(loader, |requests| {
@@ -1598,11 +1597,8 @@ impl<'gc> Cx<'_, 'gc> {
             &site::csp::FetchMetadata::default(),
             &fetch_key.url,
             prepared.pre_upgrade_url.as_deref(),
-        ) || !self.mixed_content_allows_request(
-            at,
-            site::mixed_content::ResourceKind::Image,
-            &fetch_key.url,
-        ) {
+        ) || !self.mixed_content_allows_request(at, kind, &fetch_key.url)
+        {
             self.image_request_done(element, loader, &fetch_key, None, true);
             return;
         }
@@ -1686,7 +1682,7 @@ impl<'gc> Cx<'_, 'gc> {
         let (effective_url, upgrade_if_insecure) = if let Some(doc) = doc {
             let at = crate::CspContext::document(doc);
             let prepared =
-                self.prepare_request_url(at, site::mixed_content::ResourceKind::Image, true, url);
+                self.prepare_request_url(at, site::mixed_content::ResourceKind::Image, url);
             if !self.csp_allows_request_with_pre_upgrade(
                 at,
                 site::csp::RequestDestination::Image,
@@ -1748,24 +1744,36 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// The image at `(url, cors)` for `document`, if the list of available
-    /// images has it loaded (used by responsive `srcset` selection and
-    /// background painting).
+    /// images has it loaded (used by background painting and callers checking
+    /// plain `<img>` cache state).
     pub fn cached_image_for(
         &self,
         document: NodeRef<'gc>,
         url: &str,
         cors: Option<ScriptCors>,
     ) -> Option<Image> {
+        self.cached_image_for_kind(
+            document,
+            url,
+            cors,
+            site::mixed_content::ResourceKind::Image,
+        )
+    }
+
+    /// Like [`Self::cached_image_for`], allowing callers (such as responsive
+    /// `<picture>` / `srcset` selection) to specify [`ResourceKind::ImageSet`]
+    /// so Mixed Content Level 2 autoupgrade does not alias blockable `imageset`
+    /// candidates to HTTPS cache entries.
+    pub fn cached_image_for_kind(
+        &self,
+        document: NodeRef<'gc>,
+        url: &str,
+        cors: Option<ScriptCors>,
+        kind: site::mixed_content::ResourceKind,
+    ) -> Option<Image> {
         let effective_url = self
             .would_upgrade_insecure_request(document, url)
-            .or_else(|| {
-                self.mixed_content_would_autoupgrade(
-                    document,
-                    site::mixed_content::ResourceKind::Image,
-                    cors.is_none(),
-                    url,
-                )
-            })
+            .or_else(|| self.mixed_content_would_autoupgrade(document, kind, url))
             .unwrap_or_else(|| url.to_owned());
         let key = self.image_cache_key(document, effective_url, cors);
         self.available_image(&key).map(|(image, _)| image)
@@ -1781,12 +1789,14 @@ impl<'gc> Cx<'_, 'gc> {
         cors: Option<ScriptCors>,
     ) -> bool {
         let effective_url = self
-            .mixed_content_would_autoupgrade(
-                document,
-                site::mixed_content::ResourceKind::Image,
-                cors.is_none(),
-                url,
-            )
+            .would_upgrade_insecure_request(document, url)
+            .or_else(|| {
+                self.mixed_content_would_autoupgrade(
+                    document,
+                    site::mixed_content::ResourceKind::Image,
+                    url,
+                )
+            })
             .unwrap_or_else(|| url.to_owned());
         let key = self.image_cache_key(document, effective_url, cors);
         matches!(

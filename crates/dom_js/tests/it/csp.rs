@@ -1910,7 +1910,7 @@ fn an_about_blank_iframes_base_is_asked_of_its_parents_policies() {
 }
 
 #[test]
-fn mixed_content_blocks_active_subresources_and_autoupgrades_nocors_images() {
+fn mixed_content_blocks_blockable_subresources_and_autoupgrades_images() {
     #[derive(Default)]
     struct CountingWorkerHost {
         started: RefCell<usize>,
@@ -1985,6 +1985,7 @@ fn mixed_content_blocks_active_subresources_and_autoupgrades_nocors_images() {
          var sc = document.createElement('script'); sc.src = 'http://insecure.test/s.js'; document.head.appendChild(sc); \
          img('http://insecure.test/auto.png'); \
          var ci = new Image(); ci.crossOrigin = 'anonymous'; ci.onerror = () => log.push('cors-err'); ci.src = 'http://insecure.test/cors.png'; \
+         var si = document.createElement('img'); si.srcset = 'http://insecure.test/srcset.png 1x'; si.onerror = () => log.push('srcset-err'); document.body.appendChild(si); \
          img('http://192.0.2.1/ip.png'); \
          0",
     );
@@ -2011,6 +2012,7 @@ fn mixed_content_blocks_active_subresources_and_autoupgrades_nocors_images() {
             "refused-fetch http://insecure.test/b",
             "refused-sub http://insecure.test/s.js",
             "img https://insecure.test/auto.png",
+            "img https://insecure.test/cors.png",
         ]
     );
     let es_cmds: Vec<_> = sources
@@ -2044,7 +2046,8 @@ fn mixed_content_blocks_active_subresources_and_autoupgrades_nocors_images() {
         "unexpected CSP event: {events}"
     );
     assert!(events.contains("sync:NetworkError"), "{events}");
-    assert!(events.contains("cors-err"), "{events}");
+    assert!(!events.contains("cors-err"), "{events}");
+    assert!(events.contains("srcset-err"), "{events}");
     assert!(events.contains("error http://192.0.2.1/ip.png"), "{events}");
 
     let notes = console(&mut page);
@@ -2059,25 +2062,64 @@ fn mixed_content_blocks_active_subresources_and_autoupgrades_nocors_images() {
     assert!(
         notes
             .iter()
+            .any(|(level, text)| *level == dom::ConsoleLevel::Warning
+                && text.contains("http://insecure.test/cors.png")
+                && text.contains("automatically upgraded")),
+        "missing CORS image autoupgrade warning: {notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
             .filter(|(level, _)| *level == dom::ConsoleLevel::Error)
             .count()
             >= 10,
         "expected security errors for every blocked resource: {notes:?}"
     );
 
-    // Dynamic `<meta http-equiv="Content-Security-Policy" content="block-all-mixed-content">`
-    // immediately disables autoupgrading for subsequent `no-cors` images.
-    page.eval("meta('block-all-mixed-content'); img('http://insecure.test/after-meta.png'); 0");
+    // Dynamic `<meta http-equiv="Content-Security-Policy" content="block-all-mixed-content">`:
+    // per Mixed Content Level 2 §4.1/§5 plain `<img>` still autoupgrades, while blocked
+    // mixed content fires a `securitypolicyviolation` for `block-all-mixed-content`.
+    page.eval(
+        "meta('block-all-mixed-content'); \
+         img('http://insecure.test/after-meta.png'); \
+         fetch('http://insecure.test/after-meta-fetch').catch(() => {}); 0",
+    );
     let _ = turn(&mut page);
-    assert!(sink.take().is_empty());
-    assert_eq!(log(&mut page), "error http://insecure.test/after-meta.png");
-    let after_notes = console(&mut page);
-    assert_eq!(after_notes.len(), 1);
-    assert_eq!(after_notes[0].0, dom::ConsoleLevel::Error);
+    let after_sent: Vec<String> = sink
+        .take()
+        .into_iter()
+        .map(|sent| match sent {
+            crate::fetch::Sent::RefusedFetch(request) => format!("refused-fetch {}", request.url),
+            crate::fetch::Sent::Image(url, _, _) => format!("img {url}"),
+            other => format!("other {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        after_sent,
+        [
+            "refused-fetch http://insecure.test/after-meta-fetch",
+            "img https://insecure.test/after-meta.png",
+        ]
+    );
+    let after_events = log(&mut page);
     assert!(
-        after_notes[0]
-            .1
-            .contains("http://insecure.test/after-meta.png")
+        after_events.contains("block-all-mixed-content")
+            && after_events.contains("http://insecure.test/after-meta-fetch"),
+        "expected block-all-mixed-content violation event: {after_events}"
+    );
+    let after_notes = console(&mut page);
+    assert_eq!(after_notes.len(), 2);
+    assert!(
+        after_notes
+            .iter()
+            .any(|(level, text)| *level == dom::ConsoleLevel::Warning
+                && text.contains("http://insecure.test/after-meta.png"))
+    );
+    assert!(
+        after_notes
+            .iter()
+            .any(|(level, text)| *level == dom::ConsoleLevel::Error
+                && text.contains("http://insecure.test/after-meta-fetch"))
     );
 }
 

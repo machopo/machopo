@@ -39,8 +39,9 @@ pub struct PolicyContainer {
     /// A dedicated worker's is its owner's.
     pub is_web_secure_context: bool,
     /// Whether this context prohibits mixed security contexts (W3C Mixed
-    /// Content Level 2 §4.2): true when the document/worker itself or any
-    /// ancestor frame is potentially trustworthy (ancestor chain OR, unlike
+    /// Content Level 2 §3.1; Chromium's `DoesOriginSchemeRestrictMixedContent`):
+    /// true when the document/worker itself or any ancestor frame uses a
+    /// cryptographic scheme (`https:` / `wss:`; ancestor chain OR, unlike
     /// [`Self::is_web_secure_context`] which is an ancestor AND).
     pub prohibits_mixed_security_contexts: bool,
     /// Active enforced insecure-request policy (`block-all-mixed-content` /

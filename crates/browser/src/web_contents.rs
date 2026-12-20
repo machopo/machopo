@@ -4822,7 +4822,8 @@ impl WebContents {
                     request.url
                 ),
             ))
-        } else if self.check_subframe_mixed_content(hosts, frame, &request.url) {
+        } else if self.check_subframe_mixed_content(hosts, frame, &request.url, &request.url, false)
+        {
             Some(NetError::new(
                 NetErrorCode::BlockedByMixedContent,
                 format!("{}: mixed content", request.url),
@@ -6709,9 +6710,11 @@ impl WebContents {
             .is_none_or(|parent| parent.is_web_secure_context);
         document.policy_container.is_web_secure_context =
             !document.error_page && own_or_inherited && parent_secure;
-        // Mixed Content Level 2 §3.1: `prohibits_mixed_security_contexts` is
-        // OR'd across ancestors (unlike `is_web_secure_context`, which is AND),
-        // and excludes top-level `file:` documents.
+        // Mixed Content Level 2 §3.1 (Chromium's `DoesOriginSchemeRestrictMixedContent`):
+        // `prohibits_mixed_security_contexts` is OR'd across ancestors (unlike
+        // `is_web_secure_context`, which is AND), and only cryptographic schemes
+        // (`https:` / `wss:`) initiate it (excluding `http://localhost`, loopback,
+        // and top-level `file:` documents).
         let parent_prohibits_mixed = parent_pc
             .as_ref()
             .is_some_and(|parent| parent.prohibits_mixed_security_contexts);
@@ -7441,7 +7444,13 @@ impl WebContents {
                 match outcome {
                     NavigationCspOutcome::Allowed => {
                         let mixed_form = navigation.mixed_form.clone();
-                        if self.check_subframe_mixed_content(hosts, frame, &redirect.new_url) {
+                        if self.check_subframe_mixed_content(
+                            hosts,
+                            frame,
+                            &redirect.new_url,
+                            &asked,
+                            true,
+                        ) {
                             let error = NetError::new(
                                 NetErrorCode::BlockedByMixedContent,
                                 format!("{}: mixed content", redirect.new_url),
@@ -8155,21 +8164,22 @@ impl WebContents {
 
     /// Mixed Content Level 2 §4.3 for subframe navigations: blocks insecure
     /// child-frame navigations when the parent prohibits mixed security
-    /// contexts and logs a security console error on the parent frame.
+    /// contexts, logs a security console error on the parent frame, and
+    /// dispatches `block-all-mixed-content` CSP violation reports (using
+    /// `asked_url` when `redirected` per CSP3 §4.1.2).
     fn check_subframe_mixed_content(
         &self,
         hosts: &RenderProcessHosts,
         frame: FrameTreeNodeId,
         target_url: &str,
+        asked_url: &str,
+        redirected: bool,
     ) -> bool {
         let Some(parent) = self.frame_tree.parent(frame) else {
             return false;
         };
-        if !self
-            .frame_tree
-            .policy_container(parent)
-            .prohibits_mixed_security_contexts
-        {
+        let parent_policy = self.frame_tree.policy_container(parent);
+        if !parent_policy.prohibits_mixed_security_contexts {
             return false;
         }
         let Ok(parsed_target) = url::Url::parse(target_url) else {
@@ -8192,6 +8202,27 @@ impl WebContents {
                 protocol::renderer::ConsoleMessageLevel::Error,
                 text,
             );
+            if !parent_policy.content_security_policies.is_empty() {
+                let before_redirects =
+                    url::Url::parse(asked_url).unwrap_or_else(|_| parsed_target.clone());
+                let receiver = self.frame_tree.origin(parent);
+                let violations = site::csp::violations_of_block_all_mixed_content(
+                    &parent_policy.content_security_policies,
+                    &parsed_target,
+                    &before_redirects,
+                    redirected,
+                    true,
+                    receiver,
+                );
+                let wire: Vec<WireCspViolation> = violations
+                    .iter()
+                    .take(site::csp::MAX_POLICIES)
+                    .filter_map(WireCspViolation::from_site)
+                    .collect();
+                if !wire.is_empty() {
+                    self.tell_csp_violations(hosts, reporter, wire);
+                }
+            }
         }
         true
     }

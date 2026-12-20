@@ -8647,6 +8647,7 @@ mod tests {
             is_xhr: false,
             is_beacon: false,
             integrity: String::new(),
+            upgrade_if_insecure: false,
         };
         let plain_id = sink.start_fetch(FrameId(0), &req, &origin).expect("plain");
         req.id = 2;

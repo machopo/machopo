@@ -396,12 +396,8 @@ pub(crate) fn construct<'gc, O: OpFront>(
     })?;
     let (url, pre_upgrade_url) = match cx.csp_context(context) {
         Some(at) => {
-            let prepared = cx.prepare_request_url(
-                at,
-                site::mixed_content::ResourceKind::Worker,
-                false,
-                url.as_str(),
-            );
+            let prepared =
+                cx.prepare_request_url(at, site::mixed_content::ResourceKind::Worker, url.as_str());
             (
                 Url::parse(&prepared.url).unwrap_or(url),
                 prepared.pre_upgrade_url,
@@ -548,7 +544,6 @@ pub(crate) fn construct_shared<'gc, O: OpFront>(
             let prepared = cx.prepare_request_url(
                 at,
                 site::mixed_content::ResourceKind::SharedWorker,
-                false,
                 url.as_str(),
             );
             (
@@ -742,12 +737,8 @@ pub(crate) fn import_scripts<H: ScriptHost>(
         // `WorkerClassicScriptLoader`).
         let (effective_url, allowed) = host.mutate(|cx| {
             let at = dom::CspContext::worker(this.get(cx.gc));
-            let prepared = cx.prepare_request_url(
-                at,
-                site::mixed_content::ResourceKind::Script,
-                false,
-                url.as_str(),
-            );
+            let prepared =
+                cx.prepare_request_url(at, site::mixed_content::ResourceKind::Script, url.as_str());
             let ok = cx.csp_allows_request_with_pre_upgrade(
                 at,
                 site::csp::RequestDestination::Script,

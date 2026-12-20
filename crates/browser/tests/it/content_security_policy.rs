@@ -2204,8 +2204,9 @@ fn mixed_content_enforces_subframes_ancestors_oopif_autoupgrade_forms_and_file()
         [
             ("/pic.png".to_owned(), ServerRoute::ok("image/png", PNG_1X1)),
             (
-                "/pic-blocked.png".to_owned(),
-                ServerRoute::ok("image/png", PNG_1X1),
+                "/pic-cors.png".to_owned(),
+                ServerRoute::ok("image/png", PNG_1X1)
+                    .with_header("Access-Control-Allow-Origin", "*"),
             ),
             (
                 "/redir-insecure".to_owned(),
@@ -2237,8 +2238,17 @@ fn mixed_content_enforces_subframes_ancestors_oopif_autoupgrade_forms_and_file()
     );
     let block_all_html = format!(
         "<!DOCTYPE html>\
+         <script>\
+           let imgOk = false, spvOk = false;\
+           function check() {{ if (imgOk && spvOk) document.title = 'BAMC_DONE'; }}\
+           document.addEventListener('securitypolicyviolation', e => {{\
+             if (e.effectiveDirective === 'block-all-mixed-content') {{ spvOk = true; check(); }}\
+           }});\
+         </script>\
          <iframe src='{localhost_oopif}'></iframe>\
-         <img src='http://web-platform.test:{https_port}/pic-blocked.png'>"
+         <iframe src='/redir-insecure'></iframe>\
+         <img crossorigin='anonymous' src='http://web-platform.test:{https_port}/pic-cors.png' \
+              onload='imgOk = true; check();' onerror=\"document.title='CORS_IMG_ERR'\">"
     );
     let form_html = format!(
         "<!DOCTYPE html>\
@@ -2254,7 +2264,11 @@ fn mixed_content_enforces_subframes_ancestors_oopif_autoupgrade_forms_and_file()
             (
                 "/block-all".to_owned(),
                 ServerRoute::ok("text/html", block_all_html)
-                    .with_header(CSP, "block-all-mixed-content"),
+                    .with_header(CSP, "block-all-mixed-content; report-uri /bamc-report"),
+            ),
+            (
+                "/bamc-report".to_owned(),
+                ServerRoute::ok("text/plain", "ok"),
             ),
             ("/form".to_owned(), ServerRoute::ok("text/html", form_html)),
             (
@@ -2319,17 +2333,40 @@ fn mixed_content_enforces_subframes_ancestors_oopif_autoupgrade_forms_and_file()
             .prohibits_mixed_security_contexts
     );
 
-    // 2. Cross-origin OOPIF inherits `block-all-mixed-content` from parent,
-    // and `block-all-mixed-content` disables `<img>` autoupgrading.
+    // 2. Cross-origin OOPIF inherits `block-all-mixed-content` from parent;
+    // per Mixed Content Level 2 §4.1/§5 `<img crossorigin="anonymous">` still
+    // autoupgrades, and a blocked mixed-content iframe redirect sends a
+    // `block-all-mixed-content` CSP report naming the pre-redirect original URL.
     tabs.load(
         0,
         &mut [&mut tab],
         &https.url_for_host("web-platform.test", "/block-all"),
     );
     pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
-        child(tabs[0], 0).and_then(|f| tabs[0].frame_tree().url(f))
-            == Some(localhost_oopif.as_str())
+        let t = &*tabs[0];
+        let oopif_ok =
+            child(t, 0).and_then(|f| t.frame_tree().url(f)) == Some(localhost_oopif.as_str());
+        oopif_ok && t.title() == "BAMC_DONE"
     });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let report_req = loop {
+        if let Some(req) = https
+            .requests()
+            .into_iter()
+            .find(|r| r.target == "/bamc-report")
+        {
+            break req;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for /bamc-report CSP report: {:?}",
+            https.requests()
+        );
+        while let Ok((id, event)) = tabs.events.try_recv() {
+            crate::cross_origin_opener_policy::hand_on(&mut [&mut tab], &mut tabs.hosts, id, event);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
     let oopif = child(&tab, 0).expect("oopif child");
     assert!(
         tab.frame_tree()
@@ -2342,8 +2379,17 @@ fn mixed_content_enforces_subframes_ancestors_oopif_autoupgrade_forms_and_file()
         https_placeholder
             .requests()
             .iter()
-            .all(|r| r.target != "/pic-blocked.png"),
-        "block-all-mixed-content must prevent image autoupgrade"
+            .any(|r| r.target == "/pic-cors.png"),
+        "CORS image must autoupgrade under Mixed Content Level 2 §4.1/§5"
+    );
+    let report_body = String::from_utf8_lossy(&report_req.body);
+    assert!(
+        report_body.contains(r#""effective-directive":"block-all-mixed-content""#),
+        "expected block-all-mixed-content directive in report: {report_body}"
+    );
+    assert!(
+        report_body.contains("/redir-insecure") && !report_body.contains("insecure.test"),
+        "report blocked-uri must contain pre-redirect original URL, not redirect target: {report_body}"
     );
 
     // 3. 3-level ancestor OR vs secure-context AND:

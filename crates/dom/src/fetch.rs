@@ -875,7 +875,7 @@ impl<'gc> Cx<'_, 'gc> {
         };
         let mut pre_upgrade_url: Option<String> = None;
         if let Some(at) = self.csp_context(context) {
-            let prepared = self.prepare_request_url(at, kind, false, &request.url);
+            let prepared = self.prepare_request_url(at, kind, &request.url);
             request.url = prepared.url;
             request.upgrade_if_insecure = prepared.upgrade_if_insecure;
             pre_upgrade_url = prepared.pre_upgrade_url;

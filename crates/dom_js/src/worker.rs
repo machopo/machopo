@@ -968,13 +968,19 @@ impl WorkerEngine for V8WorkerEngine {
     fn mixed_content_allows_redirect(
         &mut self,
         kind: site::mixed_content::ResourceKind,
+        asked: &str,
         url: &str,
     ) -> bool {
         let Some(global) = self.global.clone() else {
             return true;
         };
         self.state().dom.mutate(|cx| {
-            cx.mixed_content_allows_redirect(dom::CspContext::worker(global.get(cx.gc)), kind, url)
+            cx.mixed_content_allows_redirect(
+                dom::CspContext::worker(global.get(cx.gc)),
+                kind,
+                asked,
+                url,
+            )
         })
     }
 

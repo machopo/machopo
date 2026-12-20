@@ -68,7 +68,7 @@
 | 里程碑 | 做完之後 | 要的 RFC | 達成 |
 | --- | --- | --- | --- |
 | M1 | 一般網站的 CSP 有作用：header 和 `<meta>` 的 policy 擋下不准的 script、style、圖片、連線、frame，nonce、hash、`'strict-dynamic'`、`eval` 都算，違規有 console 訊息和事件 | P1、P2、P3 | 2026-12-19（RFC 0238、0239、0243） |
-| M2 | 三家共同的 directive 裡 machopo 做得到的都做了：`sandbox`、`report-uri`、`report-to`、`upgrade-insecure-requests`；Mixed Content 蓋到所有的請求；COOP、COEP 有回報 | P4、R、X | |
+| M2 | 三家共同的 directive 裡 machopo 做得到的都做了：`sandbox`、`report-uri`、`report-to`、`upgrade-insecure-requests`；Mixed Content 蓋到所有的請求；COOP、COEP 有回報 | P4、R、X | 2026-12-20（RFC 0244、0242、0249） |
 | M3 | 相關的檢查補齊：SRI、`nosniff`、bad port、ORB 的缺口 | I、F | 2026-12-19（RFC 0240、0248） |
 
 ## 相依和可以同時做的

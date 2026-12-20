@@ -2434,6 +2434,82 @@ fn insecure_requests_policy_of_unions_enforced_directives_and_ignores_report_onl
 }
 
 #[test]
+fn violations_of_block_all_mixed_content_reports_original_url_and_strips_cross_origin_frames() {
+    let own = SelfSource::new("https", "a.example", Some(8443));
+    let receiver = url("https://a.example:8443/page").origin();
+    let enforce = Policy::parse(
+        "block-all-mixed-content; report-uri /report",
+        Disposition::Enforce,
+        Delivery::Header,
+        &own,
+    );
+    let report_only = Policy::parse(
+        "block-all-mixed-content; report-to csp-ep",
+        Disposition::Report,
+        Delivery::Header,
+        &own,
+    );
+    let unrelated = Policy::parse(
+        "img-src https:",
+        Disposition::Enforce,
+        Delivery::Header,
+        &own,
+    );
+    let policies = [unrelated, enforce, report_only];
+
+    // Same-origin frame redirect: reports the full pre-redirect URL (never the redirect target).
+    let before = url(
+        "https://a.example:8443/common/redirect.py?location=http%3A%2F%2Fa.example%3A8000%2Ffail.html",
+    );
+    let target = url("http://a.example:8000/fail.html");
+    let violations = violations_of_block_all_mixed_content(
+        &policies,
+        &target,
+        &before,
+        true,
+        true,
+        Some(&receiver),
+    );
+    assert_eq!(violations.len(), 2);
+    assert_eq!(
+        violations[0].effective_directive,
+        Directive::BlockAllMixedContent
+    );
+    assert_eq!(violations[0].disposition, Disposition::Enforce);
+    assert_eq!(violations[0].blocked, Blocked::Url(before.clone()));
+    assert!(violations[0].message.is_empty());
+    assert_eq!(violations[0].report_uris, ["/report"]);
+    assert_eq!(violations[1].disposition, Disposition::Report);
+    assert_eq!(violations[1].report_to.as_deref(), Some("csp-ep"));
+
+    // Cross-origin frame redirect: strips pre-redirect URL to its origin.
+    let cross_before = url("https://b.example:8443/secret?token=1");
+    let cross_violations = violations_of_block_all_mixed_content(
+        &policies,
+        &target,
+        &cross_before,
+        true,
+        true,
+        Some(&receiver),
+    );
+    assert_eq!(
+        cross_violations[0].blocked,
+        Blocked::Url(url("https://b.example:8443/"))
+    );
+
+    // Non-redirected subresource block: reports the target URL directly.
+    let sub_violations = violations_of_block_all_mixed_content(
+        &policies,
+        &target,
+        &target,
+        false,
+        false,
+        Some(&receiver),
+    );
+    assert_eq!(sub_violations[0].blocked, Blocked::Url(target));
+}
+
+#[test]
 fn report_only_policies_evaluate_pre_upgrade_url_while_enforce_evaluates_upgraded() {
     let own = SelfSource::new("https", "a.example", Some(443));
     let enforce = Policy::parse(

@@ -146,7 +146,7 @@ Fetch §4.1（main fetch，每次初始請求與每次 HTTP-redirect fetch 皆�
   - `upgrade-insecure-requests/`（253 檔）：覆蓋 HTTP header／`<meta>`、子資源、WebSocket、iframe、跨源 iframe 繼承、worker、redirect、`Upgrade-Insecure-Requests: 1` 標頭與導覽集合。
 - **既已納管且受本 RFC 直接改善的 3 份測試**：
   - `content-security-policy/securitypolicyviolation/upgrade-insecure-requests-reporting.https.html`：原整檔 `TIMEOUT`／`FAIL`（3 個子測試驗證升級後圖片與 iframe 的 CSP 違規回報），第 2 階段已完成轉綠並移除其 `.ini`。
-  - `tests/wpt/metadata/content-security-policy/reporting/report-original-url-on-mixed-content-frame.https.sub.html.ini`：目前標註 mixed-content iframe 尚未接線，第 1 階段後複驗。
+  - `content-security-policy/reporting/report-original-url-on-mixed-content-frame.https.sub.html`：原標註 mixed-content iframe 尚未接線，第 3 階段補齊 `block-all-mixed-content` 違規回報後轉綠並移除其 `.ini`。
   - `tests/wpt/metadata/websockets/mixed-content.https.any.js.ini`：既有僅停用 serviceworker 變體，維持全綠回歸檢查。
 
 ## 參考資料

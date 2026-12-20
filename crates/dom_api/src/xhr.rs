@@ -159,7 +159,6 @@ impl ThenScript for SendScriptRoot {
                         let prepared = cx.prepare_request_url(
                             at,
                             site::mixed_content::ResourceKind::Xhr,
-                            false,
                             &request.url,
                         );
                         request.url = prepared.url;

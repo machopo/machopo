@@ -133,9 +133,12 @@ fn url_loader_blocks_mixed_content_when_context_prohibits_it() {
 }
 
 #[test]
-fn url_loader_autoupgrades_nocors_image_redirects_and_respects_exclusions() {
+fn url_loader_autoupgrades_image_redirects_and_respects_exclusions() {
     let https = https_server(&[
-        ("/pic.png", Route::ok("image/png", "PNGDATA")),
+        (
+            "/pic.png",
+            Route::ok("image/png", "PNGDATA").with_header("Access-Control-Allow-Origin", "*"),
+        ),
         ("/script.js", Route::ok("text/javascript", "ok()")),
     ]);
     let https_port = Url::parse(&https.url("/")).unwrap().port().unwrap();
@@ -179,7 +182,7 @@ fn url_loader_autoupgrades_nocors_image_redirects_and_respects_exclusions() {
     assert_eq!(res.body.as_bytes().as_ref(), b"PNGDATA");
     assert!(res.head.url.starts_with("https://web-platform.test:"));
 
-    // 2. `cors` image redirecting to HTTP is NOT autoupgraded and is blocked.
+    // 2. `cors` image redirecting to HTTP ALSO autoupgrades per Mixed Content Level 2 §4.1.
     let mut img_cors = ResourceRequest::try_new(
         redirector.url_for_host("web-platform.test", "/img-redir"),
         RequestDestination::Image,
@@ -188,7 +191,7 @@ fn url_loader_autoupgrades_nocors_image_redirects_and_respects_exclusions() {
     img_cors.mode = RequestMode::Cors;
     img_cors.credentials = protocol::network::CredentialsMode::SameOrigin;
     img_cors.initiator = Some("https://web-platform.test".to_owned());
-    let err = fetch_sync(
+    let res = fetch_sync(
         &network,
         img_cors,
         LoadOptions {
@@ -196,27 +199,30 @@ fn url_loader_autoupgrades_nocors_image_redirects_and_respects_exclusions() {
             ..LoadOptions::default()
         },
     )
-    .unwrap_err();
-    assert_eq!(err.code, NetErrorCode::BlockedByMixedContent);
+    .unwrap();
+    assert_eq!(res.body.as_bytes().as_ref(), b"PNGDATA");
+    assert!(res.head.url.starts_with("https://web-platform.test:"));
 
-    // 3. `block-all-mixed-content` disables `no-cors` image redirect autoupgrade.
-    let mut img_blocked = ResourceRequest::try_new(
+    // 3. `block-all-mixed-content` does not disable Mixed Content Level 2 §4.1
+    // image redirect autoupgrade (Level 2 §5).
+    let mut img_bamc = ResourceRequest::try_new(
         redirector.url_for_host("web-platform.test", "/img-redir"),
         RequestDestination::Image,
     )
     .unwrap();
-    img_blocked.mode = RequestMode::NoCors;
-    let err = fetch_sync(
+    img_bamc.mode = RequestMode::NoCors;
+    let res = fetch_sync(
         &network,
-        img_blocked,
+        img_bamc,
         LoadOptions {
             prohibits_mixed_security_contexts: true,
             insecure_requests_policy: InsecureRequestPolicy::BLOCK_ALL_MIXED_CONTENT,
             ..LoadOptions::default()
         },
     )
-    .unwrap_err();
-    assert_eq!(err.code, NetErrorCode::BlockedByMixedContent);
+    .unwrap();
+    assert_eq!(res.body.as_bytes().as_ref(), b"PNGDATA");
+    assert!(res.head.url.starts_with("https://web-platform.test:"));
 
     // 4. Raw non-loopback IP redirect for `no-cors` image is NOT autoupgraded and is blocked.
     let mut img_ip = ResourceRequest::try_new(

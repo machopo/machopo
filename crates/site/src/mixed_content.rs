@@ -156,9 +156,10 @@ impl InsecureRequestPolicy {
     /// Default policy: neither `block-all-mixed-content` nor
     /// `upgrade-insecure-requests` is enforced.
     pub const LEAVE_INSECURE_REQUESTS_ALONE: Self = Self(0);
-    /// Enforced `Content-Security-Policy: block-all-mixed-content`: disables
-    /// Mixed Content Level 2 autoupgrading so even `no-cors` images are
-    /// blocked outright.
+    /// Enforced `Content-Security-Policy: block-all-mixed-content`: propagated
+    /// across frames and workers alongside `upgrade-insecure-requests`
+    /// (Mixed Content Level 2 §5 obsoletes disabling autoupgrade; the directive
+    /// remains parsed and reported on mixed-content blocks).
     pub const BLOCK_ALL_MIXED_CONTENT: Self = Self(1 << 0);
     /// Enforced `Content-Security-Policy: upgrade-insecure-requests`: rewrites
     /// insecure `http:` / `ws:` requests to `https:` / `wss:` before CSP and
@@ -229,6 +230,9 @@ impl BitOrAssign for InsecureRequestPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ResourceKind {
     Image,
+    /// `<picture>` or `<img srcset>` (`RequestContextType::IMAGE_SET`):
+    /// blockable rather than upgradeable under Mixed Content Level 2 §4.1.
+    ImageSet,
     Style,
     Script,
     Font,
@@ -245,8 +249,8 @@ pub enum ResourceKind {
 
 impl ResourceKind {
     /// Whether Mixed Content Level 2 classifies this destination as
-    /// upgradeable (`image`, `audio`, `video`; machopo currently implements
-    /// `image`).
+    /// upgradeable (`image` excluding `imageset`, `audio`, `video`; machopo
+    /// currently implements `image`).
     #[must_use]
     pub const fn is_upgradeable(self) -> bool {
         matches!(self, Self::Image)
@@ -257,7 +261,7 @@ impl ResourceKind {
     #[must_use]
     pub const fn console_label(self) -> &'static str {
         match self {
-            Self::Image => "image",
+            Self::Image | Self::ImageSet => "image",
             Self::Style => "stylesheet",
             Self::Script => "script",
             Self::Font => "font",
@@ -373,29 +377,28 @@ pub fn downgrade_https_url_to_http(url: &Url) -> Option<Url> {
 }
 
 /// Whether a request should be automatically upgraded from `http:` to `https:`
-/// under W3C Mixed Content Level 2 §4.2 (`MixedContentChecker::ShouldAutoupgrade`):
+/// under W3C Mixed Content Level 2 §4.1 (`MixedContentChecker::ShouldAutoupgrade`):
 ///
 /// - caller context prohibits mixed security contexts,
-/// - destination is upgradeable (`Image`) and fetch mode is `no-cors`,
+/// - destination is upgradeable (`Image`, not `ImageSet` / `<picture>` / `srcset`),
+///   regardless of fetch mode (`no-cors` and `cors` both upgrade per Level 2 §4.1),
 /// - target URL uses `http:` and is not already potentially trustworthy
 ///   (loopback / `localhost` stay untouched),
-/// - target host is not a raw IP address,
-/// - `block-all-mixed-content` is not enforced.
+/// - target host is not a raw IP address.
+///
+/// Under Mixed Content Level 2 §4.1 and §5, autoupgrading runs ahead of
+/// blocking and is not disabled by `block-all-mixed-content`.
 #[must_use]
 pub fn should_autoupgrade_mixed_content(
     prohibits_mixed: bool,
     kind: ResourceKind,
-    is_no_cors: bool,
     url: &Url,
-    policy: InsecureRequestPolicy,
 ) -> bool {
     prohibits_mixed
         && kind.is_upgradeable()
-        && is_no_cors
         && url.scheme() == "http"
         && !crate::is_potentially_trustworthy_url(url)
         && !is_ip_address_host(url)
-        && !policy.blocks_all_mixed_content()
 }
 
 /// Whether a request to `url` (evaluated after any `upgrade-insecure-requests`
@@ -582,36 +585,23 @@ mod tests {
     }
 
     #[test]
-    fn autoupgrade_requires_prohibits_image_nocors_non_ip_and_no_block_all() {
-        let none = InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE;
-        let block_all = InsecureRequestPolicy::BLOCK_ALL_MIXED_CONTENT;
+    fn autoupgrade_requires_prohibits_upgradeable_image_and_non_ip_http() {
         let http_img = url("http://example.test/pic.png");
 
         assert!(should_autoupgrade_mixed_content(
             true,
             ResourceKind::Image,
-            true,
             &http_img,
-            none
         ));
         // Non-mixed context: never autoupgrade.
         assert!(!should_autoupgrade_mixed_content(
             false,
             ResourceKind::Image,
-            true,
             &http_img,
-            none
         ));
-        // CORS mode (`<img crossorigin>`): blockable, not autoupgradeable.
-        assert!(!should_autoupgrade_mixed_content(
-            true,
-            ResourceKind::Image,
-            false,
-            &http_img,
-            none
-        ));
-        // Non-image destinations: blockable.
+        // `imageset` (`<picture>` / `<img srcset>`) and non-image destinations: blockable.
         for kind in [
+            ResourceKind::ImageSet,
             ResourceKind::Script,
             ResourceKind::Style,
             ResourceKind::Font,
@@ -626,7 +616,7 @@ mod tests {
             ResourceKind::Report,
         ] {
             assert!(
-                !should_autoupgrade_mixed_content(true, kind, true, &http_img, none),
+                !should_autoupgrade_mixed_content(true, kind, &http_img),
                 "{kind:?} must not autoupgrade"
             );
         }
@@ -634,39 +624,23 @@ mod tests {
         assert!(!should_autoupgrade_mixed_content(
             true,
             ResourceKind::Image,
-            true,
             &url("http://192.168.1.10/pic.png"),
-            none
         ));
         assert!(!should_autoupgrade_mixed_content(
             true,
             ResourceKind::Image,
-            true,
             &url("http://[2001:db8::1]/pic.png"),
-            none
         ));
         // Loopback / localhost / https are already potentially trustworthy.
         assert!(!should_autoupgrade_mixed_content(
             true,
             ResourceKind::Image,
-            true,
             &url("http://localhost:8000/pic.png"),
-            none
         ));
         assert!(!should_autoupgrade_mixed_content(
             true,
             ResourceKind::Image,
-            true,
             &url("https://example.test/pic.png"),
-            none
-        ));
-        // `block-all-mixed-content` disables autoupgrading.
-        assert!(!should_autoupgrade_mixed_content(
-            true,
-            ResourceKind::Image,
-            true,
-            &http_img,
-            block_all
         ));
     }
 

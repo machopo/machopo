@@ -1485,6 +1485,50 @@ pub fn violations_of_navigation_with_pre_upgrade(
         .collect()
 }
 
+/// CSP violations for policies containing `block-all-mixed-content` when a
+/// request or subframe navigation is blocked as mixed content (Chromium's
+/// `ContentSecurityPolicy::ReportMixedContent` / CSP3 §4.1.2).
+///
+/// When `redirected` is true, `before_redirects` is reported so redirect
+/// targets are never leaked; for frame navigations (`is_frame`), cross-origin
+/// URLs relative to `receiver` are stripped to their origin. `message` is left
+/// empty because Mixed Content already emits its dedicated security console
+/// error.
+#[must_use]
+pub fn violations_of_block_all_mixed_content(
+    policies: &[Policy],
+    blocked_url: &Url,
+    before_redirects: &Url,
+    redirected: bool,
+    is_frame: bool,
+    receiver: Option<&url::Origin>,
+) -> Vec<Violation> {
+    let reported = if redirected {
+        before_redirects
+    } else {
+        blocked_url
+    };
+    let reported_url = if is_frame && receiver.is_none_or(|origin| reported.origin() != *origin) {
+        origin_as_url(reported)
+    } else {
+        reported.clone()
+    };
+    policies
+        .iter()
+        .filter(|policy| policy.value(Directive::BlockAllMixedContent).is_some())
+        .map(|policy| Violation {
+            effective_directive: Directive::BlockAllMixedContent,
+            original_policy: policy.text.clone(),
+            disposition: policy.disposition,
+            blocked: Blocked::Url(reported_url.clone()),
+            sample: String::new(),
+            message: String::new(),
+            report_to: policy.report_to().map(str::to_owned),
+            report_uris: policy.effective_report_uris().to_vec(),
+        })
+        .collect()
+}
+
 /// `url` cut to its origin (Chromium's `GURL::DeprecatedGetOriginAsURL`):
 /// its scheme, host and port, and `/`. One of an opaque origin (`data:`,
 /// `blob:` of one) keeps its scheme alone, all a report tells of it

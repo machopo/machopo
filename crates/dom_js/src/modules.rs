@@ -117,7 +117,6 @@ impl ModuleHost for Host<'_, '_, '_, '_> {
                             let prepared = cx.prepare_request_url(
                                 at,
                                 site::mixed_content::ResourceKind::Script,
-                                false,
                                 url.as_str(),
                             );
                             if let Ok(parsed) = Url::parse(&prepared.url) {

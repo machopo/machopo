@@ -4762,7 +4762,12 @@ impl ActiveRoot<'_> {
                 pre_upgrade_url.as_deref(),
             ) {
                 Some(protocol::network::NetErrorCode::BlockedByCsp)
-            } else if !cx.mixed_content_allows_redirect(at, sent.resource_kind, &redirect.new_url) {
+            } else if !cx.mixed_content_allows_redirect(
+                at,
+                sent.resource_kind,
+                &sent.url,
+                &redirect.new_url,
+            ) {
                 Some(protocol::network::NetErrorCode::BlockedByMixedContent)
             } else {
                 None

@@ -3030,14 +3030,16 @@ pub trait WorkerEngine {
         self.csp_allows_redirect(destination, asked, url)
     }
 
-    /// Whether Mixed Content Level 2 lets the worker follow a redirect to
-    /// `url`, logging a security console error when blocked.
+    /// Whether Mixed Content Level 2 lets the worker follow a redirect from
+    /// `asked` to `url`, logging a security console error (and reporting
+    /// `block-all-mixed-content` CSP violations with `asked`) when blocked.
     fn mixed_content_allows_redirect(
         &mut self,
         kind: site::mixed_content::ResourceKind,
+        asked: &str,
         url: &str,
     ) -> bool {
-        let _ = (kind, url);
+        let _ = (kind, asked, url);
         true
     }
 

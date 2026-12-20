@@ -1235,6 +1235,15 @@ content-security-policy/sandbox/
 # `Unencoded-Digest` (`unencoded-digest/`) are omitted.
 subresource-integrity/subresource-integrity.html
 
+# Mixed Content Level 2 (`block-all-mixed-content`, image autoupgrading,
+# ancestor-chain OR blocking across frames and workers) and Upgrade Insecure
+# Requests (`upgrade-insecure-requests`, `UpgradeInsecureNavigationsSet`,
+# `Upgrade-Insecure-Requests: 1`). Tests exercising unimplemented elements or
+# APIs (`<audio>`, `<video>`, `<object>`, `<link rel="prefetch">`, Worklets)
+# carry minimal expectations or are disabled where they hang.
+mixed-content/
+upgrade-insecure-requests/
+
 # W3C Reporting API v1 (`Reporting-Endpoints`, `ReportingObserver`, and
 # WebDriver `generate_test_report`) with CSP violation reporting (`report-to`
 # and `CSPViolationReportBody`). Tests waiting on deprecation reports or

@@ -221,8 +221,15 @@ fn select_among<'gc>(
     let document = cx.document_of(element);
     let cors = cx.image_cors(element);
     let cached = |url: &str| {
-        cx.resolve_image_url(element, url)
-            .is_ok_and(|url| cx.cached_image_for(document, &url, cors).is_some())
+        cx.resolve_image_url(element, url).is_ok_and(|url| {
+            cx.cached_image_for_kind(
+                document,
+                &url,
+                cors,
+                site::mixed_content::ResourceKind::ImageSet,
+            )
+            .is_some()
+        })
     };
     let attribute = |node: NodeRef<'gc>, local| {
         cx.attribute_value_by_id(node, local)

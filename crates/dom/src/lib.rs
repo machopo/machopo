@@ -725,7 +725,9 @@ pub struct DocumentData {
     /// on their own threads, share it, and may outlive this one.
     content_security_policies: LocalExternal<RefCell<Arc<[site::csp::Policy]>>>,
     /// Whether this document prohibits mixed security contexts (Mixed Content
-    /// Level 2 §3.1, OR'd across ancestors; excludes top-level `file:`).
+    /// Level 2 §3.1, OR'd across ancestors; initiated only by cryptographic
+    /// schemes `https:` / `wss:`, excluding `http://localhost`, loopback, and
+    /// top-level `file:`).
     prohibits_mixed_security_contexts: Cell<bool>,
     /// Effective `block-all-mixed-content` / `upgrade-insecure-requests` policy
     /// (inherited across child frames including cross-origin OOPIFs and updated

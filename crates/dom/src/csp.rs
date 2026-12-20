@@ -356,13 +356,14 @@ impl<'gc> Cx<'_, 'gc> {
     ///   already `https:`), insecure non-trustworthy `http:`/`ws:` URLs are
     ///   rewritten to `https:`/`wss:` with `pre_upgrade_url` preserved for
     ///   `Report-Only` CSP (§3.4), and no Mixed Content warning is logged.
-    /// - Otherwise, eligible `no-cors` images in a mixed-content-prohibiting
-    ///   context are autoupgraded with a Security Warning console note.
+    /// - Otherwise, eligible images (`ResourceKind::Image`, excluding
+    ///   `ImageSet` for `<picture>` / `srcset`) in a mixed-content-prohibiting
+    ///   context are autoupgraded with a Security Warning console note
+    ///   (W3C Mixed Content Level 2 §4.1).
     pub fn prepare_request_url(
         &self,
         at: CspContext<'gc>,
         kind: site::mixed_content::ResourceKind,
-        is_no_cors: bool,
         url: &str,
     ) -> PreparedRequestUrl {
         let policy = self.mixed_content_policy(at);
@@ -397,9 +398,8 @@ impl<'gc> Cx<'_, 'gc> {
                 upgrade_if_insecure: true,
             };
         }
-        if site::mixed_content::should_autoupgrade_mixed_content(
-            prohibits, kind, is_no_cors, &parsed, policy,
-        ) && let Some(upgraded) = site::mixed_content::upgrade_insecure_url(&parsed)
+        if site::mixed_content::should_autoupgrade_mixed_content(prohibits, kind, &parsed)
+            && let Some(upgraded) = site::mixed_content::upgrade_insecure_url(&parsed)
         {
             let (document, page_url) = self.mixed_content_context_url(at);
             let text = site::mixed_content::autoupgraded_message(&page_url, kind, &parsed);
@@ -449,7 +449,6 @@ impl<'gc> Cx<'_, 'gc> {
         &self,
         document: NodeRef<'gc>,
         kind: site::mixed_content::ResourceKind,
-        is_no_cors: bool,
         url: &str,
     ) -> Option<String> {
         let prohibits = self.document_prohibits_mixed_security_contexts(document);
@@ -457,20 +456,15 @@ impl<'gc> Cx<'_, 'gc> {
             return None;
         }
         let parsed = Url::parse(url).ok()?;
-        if !site::mixed_content::should_autoupgrade_mixed_content(
-            prohibits,
-            kind,
-            is_no_cors,
-            &parsed,
-            self.document_insecure_requests_policy(document),
-        ) {
+        if !site::mixed_content::should_autoupgrade_mixed_content(prohibits, kind, &parsed) {
             return None;
         }
         site::mixed_content::upgrade_insecure_url(&parsed).map(String::from)
     }
 
-    /// Mixed Content Level 2 §4.3: returns `false` and logs a security console
-    /// error when `at` prohibits mixed security contexts and `url` is a
+    /// Mixed Content Level 2 §4.3: returns `false`, logs a security console
+    /// error, and dispatches `block-all-mixed-content` CSP violation reports
+    /// (if present) when `at` prohibits mixed security contexts and `url` is a
     /// blockable mixed content URL. Runs after CSP per Fetch §4.1.
     pub fn mixed_content_allows_request(
         &self,
@@ -478,26 +472,7 @@ impl<'gc> Cx<'_, 'gc> {
         kind: site::mixed_content::ResourceKind,
         url: &str,
     ) -> bool {
-        if !self.mixed_content_prohibits(at) {
-            return true;
-        }
-        let Ok(parsed) = Url::parse(url) else {
-            return true;
-        };
-        if !site::mixed_content::is_blocked_mixed_content(true, &parsed) {
-            return true;
-        }
-        let (document, page_url) = self.mixed_content_context_url(at);
-        let text = site::mixed_content::blocked_message(&page_url, kind, &parsed);
-        self.add_console_note(ConsoleNote {
-            document,
-            source: ConsoleSource::Security,
-            level: ConsoleLevel::Error,
-            text,
-            url: page_url,
-            line: None,
-        });
-        false
+        self.mixed_content_check(at, kind, url, url, false)
     }
 
     /// Silent check whether [`Self::mixed_content_allows_request`] would allow
@@ -513,14 +488,63 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// Mixed Content Level 2 §4.3 redirect check: runs after
-    /// [`Self::csp_allows_redirect`] on a post-upgrade redirect target URL.
+    /// [`Self::csp_allows_redirect`] on a post-upgrade redirect target URL,
+    /// reporting `asked` (the pre-redirect URL) for `block-all-mixed-content`.
     pub fn mixed_content_allows_redirect(
         &self,
         at: CspContext<'gc>,
         kind: site::mixed_content::ResourceKind,
+        asked: &str,
         new_url: &str,
     ) -> bool {
-        self.mixed_content_allows_request(at, kind, new_url)
+        self.mixed_content_check(at, kind, new_url, asked, true)
+    }
+
+    fn mixed_content_check(
+        &self,
+        at: CspContext<'gc>,
+        kind: site::mixed_content::ResourceKind,
+        target_url: &str,
+        asked_url: &str,
+        redirected: bool,
+    ) -> bool {
+        if !self.mixed_content_prohibits(at) {
+            return true;
+        }
+        let Ok(parsed) = Url::parse(target_url) else {
+            return true;
+        };
+        if !site::mixed_content::is_blocked_mixed_content(true, &parsed) {
+            return true;
+        }
+        let (document, page_url) = self.mixed_content_context_url(at);
+        let text = site::mixed_content::blocked_message(&page_url, kind, &parsed);
+        self.add_console_note(ConsoleNote {
+            document,
+            source: ConsoleSource::Security,
+            level: ConsoleLevel::Error,
+            text,
+            url: page_url,
+            line: None,
+        });
+        let policies = self.csp_policies(at);
+        if !policies.is_empty() {
+            let before_redirects = Url::parse(asked_url).unwrap_or_else(|_| parsed.clone());
+            let origin = match at.0 {
+                CspHolder::Document(document) => self.document_origin(document),
+                CspHolder::Worker(global) => Some(self.worker_global_origin(global).clone()),
+            };
+            let violations = site::csp::violations_of_block_all_mixed_content(
+                &policies,
+                &parsed,
+                &before_redirects,
+                redirected,
+                false,
+                origin.as_ref(),
+            );
+            self.report_csp_violations(at, violations);
+        }
+        false
     }
 
     /// Whether `at`'s policies let it ask for `url`, a `destination`'s
@@ -1086,23 +1110,25 @@ impl<'gc> Cx<'_, 'gc> {
             ),
             CspHolder::Worker(global) => (None, self.worker_global_url(global).to_string()),
         };
-        let note = ConsoleNote {
-            document,
-            source: ConsoleSource::Security,
-            level,
-            text: violation.message.clone(),
-            url,
-            line: None,
-        };
-        match &place {
-            // DevTools' lines are 0-based.
-            SitePlace::At(place) => self.add_console_note(ConsoleNote {
-                url: place.url.clone(),
-                line: Some(place.line.saturating_sub(1)),
-                ..note
-            }),
-            SitePlace::Script => self.add_console_note_at_script(note),
-            SitePlace::Nowhere => self.add_console_note(note),
+        if !violation.message.is_empty() {
+            let note = ConsoleNote {
+                document,
+                source: ConsoleSource::Security,
+                level,
+                text: violation.message.clone(),
+                url,
+                line: None,
+            };
+            match &place {
+                // DevTools' lines are 0-based.
+                SitePlace::At(place) => self.add_console_note(ConsoleNote {
+                    url: place.url.clone(),
+                    line: Some(place.line.saturating_sub(1)),
+                    ..note
+                }),
+                SitePlace::Script => self.add_console_note_at_script(note),
+                SitePlace::Nowhere => self.add_console_note(note),
+            }
         }
         let context = match at.0 {
             CspHolder::Document(document) => {

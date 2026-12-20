@@ -107,7 +107,13 @@ impl LoadSink for SriSink {
         Some(id)
     }
 
-    fn refuse_subresource(&mut self, _: FrameId, _: dom::NodeId, url: &str) -> Option<u64> {
+    fn refuse_subresource(
+        &mut self,
+        _: FrameId,
+        _: dom::NodeId,
+        url: &str,
+        _: dom::RefusalReason,
+    ) -> Option<u64> {
         let id = self.alloc();
         self.loads
             .borrow_mut()
@@ -1067,8 +1073,8 @@ fn fetch_sri_in_dedicated_and_shared_worker() {
         fn start_fetch(&self, request: &dom::FetchRequest) {
             self.0.borrow_mut().fetches.push(request.clone());
         }
-        fn refuse_fetch(&self, _: &dom::FetchRequest) {}
-        fn refuse_module_fetch(&self, _: &url::Url) -> u64 {
+        fn refuse_fetch(&self, _: &dom::FetchRequest, _: dom::RefusalReason) {}
+        fn refuse_module_fetch(&self, _: &url::Url, _: dom::RefusalReason) -> u64 {
             1
         }
         fn cancel_fetch(&self, _: u64) {}
@@ -1107,6 +1113,9 @@ fn fetch_sri_in_dedicated_and_shared_worker() {
                 module: false,
                 cross_origin_isolated: false,
                 is_secure_context: true,
+                prohibits_mixed_security_contexts: true,
+                insecure_requests_policy:
+                    site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
                 agent_cluster: dom::AgentCluster::origin_keyed(0, url.origin()),
                 referrer_policy: dom::ReferrerPolicy::Default,
                 content_security_policies: Arc::from([]),

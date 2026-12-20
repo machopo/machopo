@@ -1263,15 +1263,33 @@ impl OutsideCsp {
     }
 
     /// Whether its creator's Mixed Content context allows a static module
-    /// import to `url`.
-    fn allows_mixed_content(&self, url: &str) -> bool {
+    /// import to `url`, reporting `block-all-mixed-content` CSP violations
+    /// (with pre-redirect `asked` when `redirected`) if blocked.
+    fn allows_mixed_content(&self, asked: &str, url: &str, redirected: bool) -> bool {
         if !self.prohibits_mixed_security_contexts {
             return true;
         }
         let Ok(parsed) = url::Url::parse(url) else {
             return true;
         };
-        !site::mixed_content::is_blocked_mixed_content(true, &parsed)
+        if !site::mixed_content::is_blocked_mixed_content(true, &parsed) {
+            return true;
+        }
+        if !self.policies.is_empty() {
+            let before_redirects = url::Url::parse(asked).unwrap_or_else(|_| parsed.clone());
+            let violations = site::csp::violations_of_block_all_mixed_content(
+                &self.policies,
+                &parsed,
+                &before_redirects,
+                redirected,
+                false,
+                None,
+            );
+            if !violations.is_empty() {
+                self.tell(violations);
+            }
+        }
+        false
     }
 
     fn tell(&self, violations: Vec<site::csp::Violation>) {
@@ -1725,10 +1743,11 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
                 );
                 return request_id;
             }
-            if !self
-                .outside_csp
-                .allows_mixed_content(effective_url.as_str())
-            {
+            if !self.outside_csp.allows_mixed_content(
+                effective_url.as_str(),
+                effective_url.as_str(),
+                false,
+            ) {
                 self.refuse_module(
                     request_id,
                     &effective_url,
@@ -2437,8 +2456,8 @@ fn run_shared(thread: SharedWorkerThread) {
             .is_ok_and(|u| site::mixed_content::prohibits_mixed_security_contexts_for_url(&u));
     let owner_content_security_policies: Arc<[site::csp::Policy]> =
         init.owner_content_security_policies.to_site().into();
-    let outside_insecure_policy =
-        site::csp::insecure_requests_policy_of(&owner_content_security_policies);
+    let outside_insecure_policy = init.owner_insecure_requests_policy
+        | site::csp::insecure_requests_policy_of(&owner_content_security_policies);
     let outside_csp = Rc::new(OutsideCsp {
         policies: owner_content_security_policies,
         prohibits_mixed_security_contexts: outside_prohibits_mixed,
@@ -3486,7 +3505,7 @@ fn worker_redirect_received(
     let refused_code = if outside {
         if !outside_csp.allows_with_pre_upgrade(&asked, url, true, pre_upgrade.as_deref()) {
             Some(NetErrorCode::BlockedByCsp)
-        } else if !outside_csp.allows_mixed_content(url) {
+        } else if !outside_csp.allows_mixed_content(&asked, url, true) {
             Some(NetErrorCode::BlockedByMixedContent)
         } else {
             None
@@ -3504,7 +3523,7 @@ fn worker_redirect_received(
             pre_upgrade.as_deref(),
         ) {
             Some(NetErrorCode::BlockedByCsp)
-        } else if !engine.mixed_content_allows_redirect(kind, url) {
+        } else if !engine.mixed_content_allows_redirect(kind, &asked, url) {
             Some(NetErrorCode::BlockedByMixedContent)
         } else {
             None
@@ -3996,6 +4015,8 @@ mod tests {
             is_secure_context: true,
             prohibits_mixed_security_contexts: true,
             insecure_requests_policy:
+                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
+            owner_insecure_requests_policy:
                 site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
             referrer_policy: protocol::network::ReferrerPolicy::Default,
             owner_referrer_policy: protocol::network::ReferrerPolicy::Default,
@@ -5087,6 +5108,7 @@ mod tests {
             fn mixed_content_allows_redirect(
                 &mut self,
                 _: site::mixed_content::ResourceKind,
+                _: &str,
                 url: &str,
             ) -> bool {
                 !url.starts_with("http://insecure.example/")
@@ -5114,6 +5136,7 @@ mod tests {
                 id: 1,
                 keepalive: false,
                 is_xhr: false,
+                streaming: true,
                 url: "https://a.example/f".to_owned(),
             },
         )]));
@@ -5289,6 +5312,7 @@ mod tests {
                 id: 50,
                 keepalive: false,
                 is_xhr: false,
+                streaming: true,
                 url: "https://a.example/start".to_owned(),
             },
         )]));
@@ -5384,5 +5408,47 @@ mod tests {
         ));
         assert_eq!(answer.csp_violations.len(), 1);
         assert_eq!(answer.csp_violations[0].disposition, Disposition::Report);
+
+        // 4. `OutsideCsp::allows_mixed_content` reports `block-all-mixed-content`
+        // with the pre-redirect URL when a static module import redirects to HTTP.
+        let bamc_outside = OutsideCsp {
+            policies: vec![site::csp::Policy::parse(
+                "block-all-mixed-content; report-uri /r",
+                Disposition::Enforce,
+                site::csp::Delivery::Header,
+                &own,
+            )]
+            .into(),
+            prohibits_mixed_security_contexts: true,
+            insecure_requests_policy: InsecureRequestPolicy::BLOCK_ALL_MIXED_CONTENT,
+            tell: OutsideCspTell::Owner {
+                owner: Owner::Main,
+                scheduler: renderer.scheduler.clone(),
+                id: 12,
+            },
+        };
+        assert!(!bamc_outside.allows_mixed_content(
+            "https://a.example/root.js?q=1",
+            "http://insecure.example/hop.js",
+            true,
+        ));
+        let Some(crate::task_queue::MainThreadTask::Worker {
+            id: 12,
+            event: WorkerEvent::CspViolations(bamc_vs),
+        }) = renderer
+            .scheduler
+            .try_next(crate::task_queue::TaskQueues::ALL)
+        else {
+            panic!("expected outside block-all-mixed-content violation");
+        };
+        assert_eq!(bamc_vs.len(), 1);
+        assert_eq!(
+            bamc_vs[0].effective_directive,
+            site::csp::Directive::BlockAllMixedContent
+        );
+        assert_eq!(
+            bamc_vs[0].blocked,
+            site::csp::Blocked::Url(url::Url::parse("https://a.example/root.js?q=1").unwrap())
+        );
     }
 }

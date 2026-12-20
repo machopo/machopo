@@ -916,7 +916,8 @@ fn mixed_content_images_autoupgrade_before_csp_and_respect_block_all_and_cors() 
         ));
     });
 
-    // 2. `<img crossorigin="anonymous">` and raw IP are NOT autoupgraded and are blocked.
+    // 2. `<img crossorigin="anonymous">` autoupgrades per Mixed Content Level 2 §4.1,
+    // while raw IP and `<picture>` (`imageset`) are NOT autoupgraded and are blocked.
     dom.mutate(|cx| {
         let document = doc.get(cx.gc);
         let cors_img = cx.create_element(document, QualName::html("img"));
@@ -925,12 +926,21 @@ fn mixed_content_images_autoupgrade_before_csp_and_respect_block_all_and_cors() 
 
         let ip_img = img(cx, document, "http://192.0.2.1/ip.png");
         let _ = ip_img;
+
+        let picture = cx.create_element(document, QualName::html("picture"));
+        let pic_img = cx.create_element(document, QualName::html("img"));
+        cx.set_attribute(pic_img, "src", "http://cdn.test/pic.png");
+        let _ = cx.append_child(picture, pic_img);
         run_updates(cx);
     });
-    assert!(fetched_urls(&dom).is_empty());
+    assert_eq!(fetched_urls(&dom), ["https://cdn.test/cors.png"]);
     let notes = dom.take_console_notes();
-    assert!(notes.iter().all(|n| n.source == ConsoleSource::Security));
-    assert!(notes.iter().all(|n| n.level == ConsoleLevel::Error));
+    assert!(notes.iter().any(|n| n.source == ConsoleSource::Security
+        && n.level == ConsoleLevel::Warning
+        && n.text.contains("http://cdn.test/cors.png")));
+    assert!(notes.iter().any(|n| n.source == ConsoleSource::Security
+        && n.level == ConsoleLevel::Error
+        && n.text.contains("http://192.0.2.1/ip.png")));
 
     // 3. CSS background-image autoupgrades to https:// and `cached_image_for` finds it under http://.
     let doc_id = dom.read(|cx| cx.node_id(doc.get(cx.gc)));
@@ -951,10 +961,22 @@ fn mixed_content_images_autoupgrade_before_csp_and_respect_block_all_and_cors() 
         cx.cached_image_for(doc.get(cx.gc), "http://cdn.test/bg.png", None)
             .is_some()
     }));
+    // `imageset` lookup does not alias to the autoupgraded HTTPS entry.
+    assert!(dom.read(|cx| {
+        cx.cached_image_for_kind(
+            doc.get(cx.gc),
+            "http://cdn.test/bg.png",
+            None,
+            site::mixed_content::ResourceKind::ImageSet,
+        )
+        .is_none()
+    }));
     let _ = dom.take_console_notes();
 
     // 4. `<meta http-equiv="Content-Security-Policy" content="block-all-mixed-content">`
-    // updates `insecure_requests_policy` and blocks subsequent `no-cors` images & backgrounds.
+    // updates `insecure_requests_policy`; per Mixed Content Level 2 §4.1/§5 plain `<img>`
+    // and CSS background images still autoupgrade, while blocked mixed content triggers
+    // `block-all-mixed-content` CSP violation reporting (with pre-redirect URL on redirects).
     dom.mutate(|cx| {
         let document = doc.get(cx.gc);
         let meta = cx.create_element(document, QualName::html("meta"));
@@ -966,33 +988,45 @@ fn mixed_content_images_autoupgrade_before_csp_and_respect_block_all_and_cors() 
                 .blocks_all_mixed_content()
         );
 
-        // Clear img-src so only Mixed Content blocks it.
-        cx.set_document_content_security_policies(document, Arc::default());
-        cx.set_document_insecure_requests_policy(
-            document,
-            InsecureRequestPolicy::BLOCK_ALL_MIXED_CONTENT,
-        );
-
-        let _blocked = img(cx, document, "http://cdn.test/blocked.png");
+        let _upgraded = img(cx, document, "http://cdn.test/after-bamc.png");
         run_updates(cx);
     });
-    assert!(fetched_urls(&dom).is_empty());
-    let bg_blocked = dom.mutate(|cx| {
+    assert_eq!(fetched_urls(&dom), ["https://cdn.test/after-bamc.png"]);
+    let bg_upgraded = dom.mutate(|cx| {
         cx.background_image_with_policy(
-            "http://cdn.test/bg-blocked.png",
+            "http://cdn.test/bg-after-bamc.png",
             doc_id,
             None,
             dom::ReferrerPolicy::Default,
         )
     });
-    assert!(bg_blocked.is_err());
+    assert!(matches!(bg_upgraded, Ok(None)));
+    assert_eq!(fetched_urls(&dom), ["https://cdn.test/bg-after-bamc.png"]);
+    let _ = dom.take_console_notes();
+
+    // Blocked mixed content redirect reports `block-all-mixed-content` with pre-redirect URL
+    // and emits only a single security console error (no empty duplicate CSP note).
+    dom.mutate(|cx| {
+        let document = doc.get(cx.gc);
+        let allowed = cx.mixed_content_allows_redirect(
+            dom::CspContext::document(document),
+            site::mixed_content::ResourceKind::Fetch,
+            "https://a.test/start?x=1",
+            "http://insecure.test/target",
+        );
+        assert!(!allowed);
+        // Clear policies for step 5 below.
+        cx.set_document_content_security_policies(document, Arc::default());
+        cx.set_document_insecure_requests_policy(
+            document,
+            InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
+        );
+    });
     let notes = dom.take_console_notes();
-    assert_eq!(notes.len(), 2);
-    assert!(
-        notes
-            .iter()
-            .all(|n| n.source == ConsoleSource::Security && n.level == ConsoleLevel::Error)
-    );
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].source, ConsoleSource::Security);
+    assert_eq!(notes[0].level, ConsoleLevel::Error);
+    assert!(notes[0].text.contains("http://insecure.test/target"));
 
     // 5. Fetch refusal distinguishes CSP vs MixedContent reasons (Fetch §4.1: CSP first).
     let (csp_reason, mixed_reason) = dom.mutate(|cx| {
@@ -1209,4 +1243,50 @@ fn upgrade_insecure_requests_upgrades_subresources_reports_pre_upgrade_and_suppo
     assert_eq!(meta_fetches.len(), 1);
     assert_eq!(meta_fetches[0].key.url, "https://meta.test/a.png");
     assert!(meta_fetches[0].upgrade_if_insecure);
+}
+
+#[test]
+fn image_loading_for_resolves_upgraded_background_url() {
+    let mut dom = crate::run::dom();
+    dom.mutate(|cx| {
+        let doc = document(cx, &[]);
+        cx.set_document_url(doc, "https://app.test/");
+        cx.set_document_prohibits_mixed_security_contexts(doc, true);
+        let doc_id = cx.node_id(doc);
+
+        assert!(
+            cx.background_image("http://cdn.test/bg.png", doc_id, None)
+                .is_none()
+        );
+        assert!(
+            cx.image_loading_for(doc, "http://cdn.test/bg.png", None),
+            "autoupgraded background image must stay recognized as loading by its authored HTTP URL"
+        );
+    });
+    let fetches = dom.take_image_fetches();
+    assert_eq!(fetches.len(), 1);
+    assert_eq!(fetches[0].key.url, "https://cdn.test/bg.png");
+
+    let mut dom_uir = crate::run::dom();
+    dom_uir.mutate(|cx| {
+        let doc = document(cx, &[("upgrade-insecure-requests", Disposition::Enforce)]);
+        cx.set_document_url(doc, "http://app.test/");
+        cx.set_document_insecure_requests_policy(
+            doc,
+            site::mixed_content::InsecureRequestPolicy::UPGRADE_INSECURE_REQUESTS,
+        );
+        let doc_id = cx.node_id(doc);
+
+        assert!(
+            cx.background_image("http://cdn.test/uir.png", doc_id, None)
+                .is_none()
+        );
+        assert!(
+            cx.image_loading_for(doc, "http://cdn.test/uir.png", None),
+            "upgrade-insecure-requests background image must stay recognized as loading by its authored HTTP URL"
+        );
+    });
+    let uir_fetches = dom_uir.take_image_fetches();
+    assert_eq!(uir_fetches.len(), 1);
+    assert_eq!(uir_fetches[0].key.url, "https://cdn.test/uir.png");
 }

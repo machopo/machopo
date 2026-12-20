@@ -1141,6 +1141,11 @@ pub struct SharedWorkerInit {
     /// `upgrade-insecure-requests`; Chromium's
     /// `blink::mojom::InsecureRequestPolicy`).
     pub insecure_requests_policy: site::mixed_content::InsecureRequestPolicy,
+    /// Creator ("outside settings object") enforced insecure-request policy,
+    /// used for static module-graph fetches (`worker-src` outside settings)
+    /// when a cross-origin creator inherited `upgrade-insecure-requests`
+    /// without inheriting its parent's CSP list.
+    pub owner_insecure_requests_policy: site::mixed_content::InsecureRequestPolicy,
     /// Effective referrer policy of the worker's policy container (HTML's
     /// "create a policy container from a fetch response" / "run a worker").
     pub referrer_policy: crate::network::ReferrerPolicy,
@@ -1560,8 +1565,9 @@ pub enum RendererMsg {
         /// schemes) and every ancestor frame in the tree.
         is_secure_context: bool,
         /// Whether the document prohibits mixed security contexts (W3C Mixed
-        /// Content Level 2 §4.2: the document itself or any ancestor frame is
-        /// potentially trustworthy, computed browser-side as an ancestor OR).
+        /// Content Level 2 §3.1; Chromium's `DoesOriginSchemeRestrictMixedContent`:
+        /// the document itself or any ancestor frame uses a cryptographic scheme
+        /// `https:` / `wss:`, computed browser-side as an ancestor OR).
         prohibits_mixed_security_contexts: bool,
         /// Active enforced insecure-request policy (`block-all-mixed-content` /
         /// `upgrade-insecure-requests`), inherited across frames including

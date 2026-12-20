@@ -107,12 +107,8 @@ pub(crate) fn construct<'gc, O: OpFront>(
     // `connect-src` CSP (`Report-Only` on pre-upgrade URL), then Mixed Content
     // before the handshake (Blink's `DOMWebSocket::Connect`).
     let refused = cx.csp_context(context).is_some_and(|at| {
-        let prepared = cx.prepare_request_url(
-            at,
-            site::mixed_content::ResourceKind::WebSocket,
-            false,
-            &url,
-        );
+        let prepared =
+            cx.prepare_request_url(at, site::mixed_content::ResourceKind::WebSocket, &url);
         if prepared.url != url {
             if let Ok(parsed) = url::Url::parse(&prepared.url) {
                 origin = parsed.origin().ascii_serialization();

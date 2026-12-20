@@ -1349,9 +1349,7 @@ fn maybe_upgrade_redirect_url(
         && site::mixed_content::should_autoupgrade_mixed_content(
             prohibits_mixed_security_contexts,
             site::mixed_content::ResourceKind::Image,
-            request.mode == protocol::network::RequestMode::NoCors,
             next,
-            insecure_requests_policy,
         );
     let should_upgrade = request.upgrade_if_insecure || by_uir_nav || by_mc2_image;
     if !should_upgrade {

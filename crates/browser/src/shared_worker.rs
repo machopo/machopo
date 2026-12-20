@@ -732,6 +732,9 @@ impl SharedWorkerService {
                 is_secure_context: worker_is_secure_context,
                 prohibits_mixed_security_contexts: worker_prohibits_mixed,
                 insecure_requests_policy: worker_insecure_requests_policy,
+                owner_insecure_requests_policy: owner_params
+                    .policy_container
+                    .insecure_requests_policy,
                 referrer_policy,
                 owner_referrer_policy: owner_params.policy_container.referrer_policy,
                 response_referrer_policy,
@@ -1457,6 +1460,31 @@ mod tests {
             isolation: Option<&str>,
             is_web_secure_context: bool,
         ) -> (RendererId, LocalFrameToken, u64) {
+            self.add_client_with_insecure_policy(
+                partition,
+                origin,
+                top_origin,
+                coep,
+                isolation,
+                is_web_secure_context,
+                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
+            )
+        }
+
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "test fixture helper configuring full client policy container"
+        )]
+        fn add_client_with_insecure_policy(
+            &mut self,
+            partition: &StoragePartition,
+            origin: &str,
+            top_origin: &str,
+            coep: Coep,
+            isolation: Option<&str>,
+            is_web_secure_context: bool,
+            insecure_requests_policy: site::mixed_content::InsecureRequestPolicy,
+        ) -> (RendererId, LocalFrameToken, u64) {
             let on_event = self.on_event.clone();
             let mut rph = RenderProcessHost::launch(
                 test_flags(),
@@ -1512,6 +1540,7 @@ mod tests {
                         embedder_policy: coep,
                         referrer_policy: protocol::network::ReferrerPolicy::Default,
                         is_web_secure_context,
+                        insecure_requests_policy,
                         content_security_policies: Arc::default(),
                         ..Default::default()
                     },
@@ -3893,6 +3922,62 @@ mod tests {
         assert!(
             !init_tuple.opaque,
             "SharedWorker response with CSP sandbox stays non-opaque per WPT shared-worker-sandbox"
+        );
+
+        // 4. A creator that inherited `upgrade-insecure-requests` without
+        //    carrying it in its CSP list (cross-origin OOPIF) propagates it via
+        //    `SharedWorkerInit::owner_insecure_requests_policy`.
+        let (r_oopif, root_oopif, l_oopif) = f.add_client_with_insecure_policy(
+            &p,
+            "https://b.test/",
+            "https://a.test/",
+            Coep::UnsafeNone,
+            None,
+            true,
+            site::mixed_content::InsecureRequestPolicy::UPGRADE_INSECURE_REQUESTS,
+        );
+        let (p4, _) = f.export_port(&p, r_oopif, 4);
+        f.connect(
+            &p,
+            r_oopif,
+            root_oopif,
+            l_oopif,
+            4,
+            "https://b.test/mod-worker.js",
+            "oopif-uir",
+            true,
+            CredentialsMode::SameOrigin,
+            p4,
+        )
+        .unwrap();
+        let t_oopif = f
+            .worker_tokens()
+            .into_iter()
+            .find(|t| *t != t_data && *t != t_opaque && *t != t_tuple)
+            .unwrap();
+        let oopif_resp = js_response("https://b.test/mod-worker.js", "", None);
+        f.hosts
+            .on_shared_worker_script_fetched(t_oopif, oopif_resp, None);
+        let w_oopif = f.hosts.shared_worker_renderer_for_testing(t_oopif).unwrap();
+        let init_oopif = f
+            .drain_messages(w_oopif)
+            .into_iter()
+            .find_map(|m| match m {
+                RendererMsg::CreateSharedWorker(init) => Some(*init),
+                _ => None,
+            })
+            .expect("CreateSharedWorker for OOPIF-inherited UIR worker");
+        assert!(
+            init_oopif
+                .owner_insecure_requests_policy
+                .upgrades_insecure_requests(),
+            "SharedWorkerInit must preserve creator's inherited UPGRADE_INSECURE_REQUESTS for static module imports"
+        );
+        assert!(
+            !init_oopif
+                .insecure_requests_policy
+                .upgrades_insecure_requests(),
+            "HTTP(S) SharedWorker's own policy does not inherit creator's UIR"
         );
 
         p.close();
