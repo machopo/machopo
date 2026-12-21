@@ -20,7 +20,12 @@
 | 5b 卡住：watchdog | ✅ | 2026-12-21 |
 | 5c 退回 thread 模式 | ✅ | 2026-12-21 |
 | 5d macOS 的預設換過來 | ✅ | 2026-12-21 |
-| 6 Linux | | |
+| 6a 不分平台的部分在 Linux 上跑過 | ✅ | 2026-12-21 |
+| 6b Wayland 交畫面的原型 | | |
+| 6c `ipc` 的 child 往 host 交 handle（Linux） | | |
+| 6d Wayland 的視窗：交畫面和 VSync | | |
+| 6e Linux 的 GPU process 的 sandbox | | |
+| 6f Linux 的預設換過來 | | |
 | 7 Windows | | |
 
 ## 驗收
@@ -773,3 +778,44 @@ WPT（`python3 scripts/test.py wpt uievents html/semantics/embedded-content/the-
 - `shell` 的整合測試大多改用 GPU process 之後的時間（`cargo test -q -p shell --test it`，連跑三次，沒有別的東西在編，libtest 的 `finished in`）：29.07、29.09、29.17 秒；5c 的 commit 在另一個 worktree（自己的 `target/`）上 29.11、28.88、28.85 秒。中位數多 0.2 秒（0.7%），差不多一樣：測試的時間多半在等頁面，GPU process 啟動只多 1 ms 左右（下一條）。第三次有一個失敗，是已知的 `blob_registry::indexed_db_blobs_persist_across_reopen_self_copy_delete_and_keypaths`（`open profile 2: InUse`）；5c 的 commit 那邊第一次也有一個失敗，`web_animations::a_replaced_animation_is_removed`，單獨跑過，這段沒有查。
 - 啟動到 Viz 畫出第一個 frame（`perf` profile、headless，從啟動到 `Machopo.captureWindow` 回答，兩種輪流各 10 次）：GPU process 的中位數 96 ms（96 到 98，第一次之外），thread 的 95 ms（95 到 99）；結束（`Browser.close` 到 process 結束）都是 11 ms。GPU process 的第一次是 2,567 ms：剛編好的執行檔第一次執行。把執行檔複製到新的地方、先用 thread 跑，第一次一樣是 2,458 ms，之後的 GPU process 97 ms，所以是 macOS 第一次執行一個新的執行檔，和 GPU process 無關。
 - 第 57 條的兩個 benchmark 記在 Speedometer 量測工具那份 RFC 的 `progress.md`（`rfcs/0012-speedometer/progress.md` 的「量測的紀錄」，2026-12-21 的那一筆）。兩種一樣的：`ipc` 的兩個 canvas 的 case 每個畫面的時間（25.2、16.7 ms，這台讀不到 CPU 時間），`raster` 的 renderer 的 raster、tile 送到 GPU 和 frame 到 Viz 的時間。不一樣的：frame 的訊息從 Browser 的 IO thread 搬到 GPU process 的 IO thread；Viz 畫一個 frame 每次多 0.1 到 1.5 ms，是 GPU process 的 presenter 每個 frame 的 `CATransaction::flush()`（兩邊的 presenter 只差這件事）。量的時候查到 `raster` 的報告最後一欄「To the screen」只量到 Viz 把 frame 交給 `CrGpuMain`，`docs/benchmarks.md` 照實改了說明，工具沒改。
+
+### 第 6a 段（2026-12-21，Fedora 45、kernel 7.3.9、AMD Radeon 890M（RADV，Mesa 26.3.2）、GNOME 的 Wayland（mutter 51.2）、24 個 CPU）
+
+第 6 階段開始時定的：分成六段（`README.md` 的「分階段」）；X11 不做（已決定的事項第 58 條）。這一段沒有要定的設計。
+
+**做的時候定的細節**：
+
+- watchdog 看機器睡過沒有（第 52 條留下的）：`gpu_watchdog.rs` 的 `CountsSleep` 是一個算睡眠的時鐘的讀數，macOS 上照舊是 `ipc::TimeTicks`，Linux 上是 `CLOCK_BOOTTIME`（`rustix` 的 `clock_gettime`），和 `Instant` 比。這台開機之後睡過：`CLOCK_BOOTTIME` 比 `CLOCK_MONOTONIC` 多 5,000 秒，所以兩個時鐘在這裡真的差在睡眠。Windows 照舊（兩個都算，睡過是晚到的一次）。
+- 只在 Linux 上有的兩個編譯警告（5d 在 macOS 上做的，Linux 上的 clippy 會因為 `-D warnings` 失敗）：`shell` 的 `window.rs` 的 `GpuOutput` 只有 macOS 用到（import 加 `cfg`），`App::gpu_process` 在 macOS 之外沒有人讀（帶理由的 `expect(dead_code)`，Linux 的視窗用 GPU process 時拿掉）。
+- `crates/browser/fuzz/Cargo.lock` 落後 workspace（別的機器的改動加了 `serde`、拿掉 `xml5ever`），跑 fuzzer 時 cargo 自己更新了。
+
+**新的測試**：`viz` 的 `gpu_watchdog::the_clock_that_counts_sleep_keeps_instants_time_while_the_machine_is_awake`（機器醒著時算睡眠的時鐘和 `Instant` 走得一樣，往回量是 0）。
+
+**Mutation test**（`mutants-stage6a.toml`，`test.py mutate --keep-going`）：3 個抓到 2 個。
+
+| 弄壞的地方 | 抓到的測試 |
+| --- | --- |
+| 兩個讀數相減的方向反過來 | `viz` 的 `gpu_watchdog::the_clock_that_counts_sleep…` |
+| 讀數只留整秒 | 同上 |
+| Linux 上讀的是 `CLOCK_MONOTONIC`（機器睡著時不走） | 沒抓到：機器醒著時兩個時鐘走得一樣，測試不能讓機器睡。記在 `docs/test-gaps.md`（手動確認） |
+
+**第 1、2、5 階段的測試在 Linux 上**（都是這台的 RADV，除非另外寫）：
+
+- `cargo test -p ipc -p protocol -p viz -p viz_platform -p compositor -p renderer -p browser -p shell`：都通過（`browser` 364 + 475 個、`compositor` 245 個、`ipc` 114 + 183 個、`protocol` 124 + 25 + 8 個（doctest）、`renderer` 369 個、`shell` 136 + 18 + 1,145 個、`viz` 213 個（加了新的那個之後 214 個）、`viz_platform` 42 個）。`browser` 的 `gpu_process::` 8 個用真的 GPU process。
+- 情境（`python3 scripts/test.py scenarios`，沒有平台視窗）：GPU process 和 `--in-process-gpu` 各 162 次，都過。
+- reftest（`python3 scripts/test.py reftest`）：168 個，兩種模式都沒有不照預期的。
+- WPT（`python3 scripts/test.py wpt css/css-transforms uievents pointerevents html/semantics/embedded-content/the-iframe-element`）：7,389 個檢查，兩種模式各 17 個不照預期，逐條一樣，都在 `the-iframe-element`（popup 逃出 sandbox、sandbox 裡的下載的非預期通過，和 `iframe_sandbox_navigation_download_allow_downloads.sub.tentative` 的 `<object>` 逾時），是 5d 在 macOS 上記的那一批，和 Viz 在哪裡無關。兩種模式都是 1 分 6 秒。
+- process 邊界的壓力測試（`python3 scripts/test.py boundary`，`ci` profile，GPU process）：84 個都照預期，13 分 21 秒（含第一次編 `ci`）；`--explore 20`：20 個 seed 都過。
+- fuzzer（`python3 scripts/test.py browser fuzz --side-by-side`，四個各 5 分鐘）：沒有失敗（`renderer_message` 137,954 次、`compromised_renderer` 48,798 次、`gpu_message` 238,295 次、`renderer_to_gpu` 199,354 次）。
+- `scripts/viz_mode_test.py` 4 個、`wpt_expectations_test.py` 10 個、bench 的 `ipc_test.py` 27 個、`census_test.py` 5 個，都過。
+
+**檢查**（改完之後）：`cargo test -p viz -p shell`（`viz` 214 個、`shell` 136 + 18 + 1,145 個，都通過）；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 的 deps、spans、boundary、tla、unsafe、tests、numerics、docs。`cargo test --workspace` 留到整個第 6 階段做完。
+
+**量測**：
+
+- 啟動到 Viz 畫出第一個 frame（debug 的執行檔、headless，從啟動到 `Machopo.captureWindow` 回答，兩種輪流各 10 次的中位數）：RADV 上 GPU process 66 ms、thread 62 ms，結束都是 16 ms；llvmpipe、4 個 CPU 上 84 和 78 ms，結束 33 和 17 ms。GPU process 自己到第一個 frame 用的 CPU：RADV 上 user 45 ms、sys 30 ms，14 條 thread，RSS 116 MiB；llvmpipe 上 65 和 30 ms，19 條 thread，139 MiB。
+- **CI 的條件**（第 21 條留下的；`MACHOPO_GPU_ADAPTER=cpu` 是 llvmpipe，`taskset -c 0-3` 給 4 個 CPU，兩種輪流各三次）：情境 thread 42.7、40.5、40.1 秒，GPU process 48.2、48.6、48.3 秒（多 19%）；reftest thread 13.5、13.5、13.5 秒，GPU process 14.0、14.0、14.0 秒（多 3%）。都沒有失敗。第 21 條不變，不加上限。
+- **情境在 process 模式比較慢的原因**（`perf record` 照 thread 和 dso 分，和暫時加的計時：每個 frame 的時間、每個情境的啟動、步驟、結束，量完拿掉了）：
+  1. 每個情境起一個、收一個 GPU process，thread 模式下 162 個情境的 Viz 都在同一個測試 process 裡，驅動只載入一次。RADV、不限 CPU 時每個情境的中位數：啟動（`windowless::start` 回來）從 2 ms 變 38 ms，步驟從 541 到 553 ms 變 591 到 596 ms，結束從 14 到 15 ms 變 23 ms；162 個加起來多約 20 秒，四個同時跑，所以整輪多約 5 秒（28.9 對 34.2 秒）。Viz 從第一個 frame 到最後一個的時間兩種一樣（中位數 0.48 到 0.52 秒對 0.48 到 0.49 秒），多的都在第一個 frame 之前和結束時。系統時間從 5 秒變 22 秒。
+  2. 只在 llvmpipe 上：thread 模式下整個測試 process 只有 4 條 llvmpipe 的 rasterizer thread（它的 thread 池是一個 process 一份，同時跑的四個情境共用），process 模式每個 GPU process 各有 4 條（163 個 process、641 條）。4 個 CPU 時 process 模式在一樣長的時間裡畫了 5,511 個 frame（每秒 27.0 個），thread 模式 4,558 個（每秒 23.7 個）：多 21%，和多出來的 CPU 週期（`perf` 的 439 對 530，多 21%，其中 llvmpipe 的 thread 占多出來的八成）一樣多。thread 模式不是比較快，是共用的 thread 池畫不完、掉的 frame 比較多。
+  - 兩件都是測試的跑法造成的（一個情境一個瀏覽器、軟體的 rasterizer），和 Linux 的視窗還沒接上無關，接上之後也不會變。一個 machopo 只起一次 GPU process，多的是上一條的 4 到 6 ms。reftest 和 WPT 的 wptrunner 重用瀏覽器，所以幾乎沒差。

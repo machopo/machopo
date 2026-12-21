@@ -22,6 +22,7 @@ use crossbeam_channel::unbounded;
 use gfx::{PointF, RectF, Size};
 use protocol::TabId;
 use protocol::automation::{Message, WindowState};
+#[cfg(target_os = "macos")]
 use protocol::gpu_channel::GpuOutput;
 use protocol::input::{MouseButton, ScrollDelta, WheelPhase};
 use protocol::renderer::CursorType;
@@ -330,6 +331,14 @@ struct App {
     asked_size: Option<(PhysicalSize<u32>, std::time::Instant)>,
     /// `--gpu-process`, or the platform's default: what Viz's process is
     /// started from, and whether it falls back.
+    #[cfg_attr(
+        not(target_os = "macos"),
+        expect(
+            dead_code,
+            reason = "only macOS's window shows what a GPU process draws: elsewhere `main` starts \
+                      none for a window, and this is always `None`"
+        )
+    )]
     gpu_process: Option<shell::GpuProcess>,
 }
 

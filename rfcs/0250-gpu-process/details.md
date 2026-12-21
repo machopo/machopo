@@ -168,7 +168,7 @@ renderer 的 frame 少經過 Browser 的 IO thread 一次；Browser 自己的 UI
 
 - **Windows 的子視窗**：GPU process 建一個視窗、Browser `SetParent`。GPU process 的 sandbox 要能建視窗；輸入要全部落在 Browser 的視窗上。RFC 0246 第 4 條讓 GPU process 在 Windows 上拿到每個 renderer 的 process handle（`PROCESS_DUP_HANDLE`），那個階段要重看這件事。
 - **Wayland 的 dmabuf**：wgpu 的公開 API 做不出 dmabuf，要 wgpu-hal 自己建 Vulkan 的 device 才加得了 extension（RFC 0245 的「machopo 自己會碰到的」第 1 條），而且沒有先例可以照抄（第 5 條）。這是三個平台裡工作最多的。
-- **X11**：GPU process 自己連 X server，sandbox 要放行那條連線。
+- **X11**：GPU process 自己連 X server，sandbox 要放行那條連線。2026-12-21 定了不做（`README.md` 的已決定的事項第 58 條）。
 
 ## VSync
 

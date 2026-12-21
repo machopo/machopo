@@ -112,7 +112,7 @@ Browser ──（特權的通道，Browser 是 host）──► GPU process
 | macOS | (A) GPU process 自己建 `CAMetalLayer`，放進遠端的 `CAContext`，把號碼交給 Browser，Browser 用 `CALayerHost` 掛上（私有 API；第 3 階段的原型做過，已決定的事項第 25 條）。沒有選的 (B)：GPU process 畫進 IOSurface，交給 Browser，Browser 設成 layer 的內容（公開的 API，要 wgpu-hal，IOSurface 要過 process） | A：Chromium、WebKit；B：Firefox |
 | Windows | GPU process 擁有一個子視窗和 DirectComposition 的樹，Browser 把子視窗改掛到自己的視窗下 | Chromium、Firefox |
 | Wayland | 只有 Browser 連 compositor；GPU process 畫進 dmabuf，交給 Browser，Browser 掛到 subsurface | Chromium、Firefox |
-| X11 | GPU process 自己連 X server，拿 Browser 給的視窗編號建 surface | Chromium、Firefox |
+| X11 | 不做：machopo 不打算支援 X11，X11 的視窗（含 XWayland）沒有 GPU process 的路（已決定的事項第 58 條）。寫這份時打算的是 GPU process 自己連 X server，拿 Browser 給的視窗編號建 surface | 打算的那條：Chromium、Firefox |
 
 - macOS 的 B 和 Wayland 都要「GPU process 往 Browser 交 OS 的 handle」，這是 RFC 0246 沒做的方向（它的已決定的事項第 2 條）：`ipc` 要再改一次，動到 I4。macOS 選 A 的話這件事留到 Linux 的階段。
 - macOS 的兩條路的比較和原型要回答的問題在 `details.md` 的「macOS 的交畫面」。
@@ -178,7 +178,13 @@ macOS 上依序做（已決定的事項第 1 條）；每個階段開始前只�
 
 之後各自的機器上做，開始時再排細的：
 
-6. **Linux**：第 1、2、5 階段的程式在 Linux 上跑過；Wayland 和 X11 的交畫面（Wayland 要 `ipc` 的 child 往 host 交 handle，如果 macOS 沒有先做）、VSync、sandbox；預設換過來。
+6. **Linux**：第 1、2、5 階段的程式在 Linux 上跑過；Wayland 的交畫面（要 `ipc` 的 child 往 host 交 handle：macOS 選了 A，沒有先做）、VSync、sandbox；預設換過來；X11 不做（已決定的事項第 58 條）。分六段，每段開始前只定那一段的事，順序可以在 6b 做完時重排：
+   - **6a 不分平台的部分在 Linux 上跑過**：第 1、2、5 階段的測試（`cargo test`、情境、reftest、相關的 WPT、process 邊界的壓力測試）兩種模式都跑，只在 Linux 上壞的修掉；watchdog 在 Linux 上看機器睡過沒有（第 52 條留下的 `CLOCK_BOOTTIME`）；CI 的條件（4 個 CPU、只有 CPU 的 adapter）量一次（第 21 條留下的）。
+   - **6b Wayland 交畫面的原型**：GPU process 畫進 dmabuf、Browser 掛到 subsurface 的整條路先在 `prototype/` 做一次，回答 wgpu 拿不拿得到 dmabuf、格式和 modifier 怎麼定、畫完和 compositor 讀之間怎麼等、改大小、buffer 幾個和怎麼還；做完定 6c、6d 的做法。
+   - **6c `ipc` 的 child 往 host 交 handle**（Linux 的 fd；6b 定下來的路要它才做）。
+   - **6d Wayland 的視窗**：交畫面和 VSync。
+   - **6e Linux 的 GPU process 的 sandbox**。
+   - **6f Linux 的預設換過來**：`test.py scenarios --window` 用 process 模式、重跑和量測、整個第 6 階段的檢查。
 7. **Windows**：同上，交畫面是子視窗。
 
 第 3 到 5 階段的順序可以在第 2 階段做完時重排（例如重開先於 sandbox）。
@@ -188,7 +194,7 @@ macOS 上依序做（已決定的事項第 1 條）；每個階段開始前只�
 - **多一個 process、每個 frame 多一次序列化**：thread 模式下訊息是搬的。
 - **兩條路一直維護**（RFC 0245 第 4 條已經接受）：thread 模式不序列化，「過得了 process」的錯只在 process 模式看得到；測試要兩種都跑才守得住。
 - **一個 renderer 有兩條通道，之間沒有先後**：sink 的登記和 frame、分頁的大小和 frame 這些原本靠同一條通道的順序的，要逐一看。
-- **macOS 先做，介面只對著一個平台驗證**：Windows 的子視窗、Wayland 的 dmabuf、X11 的直連和 macOS 都不同，交畫面的介面到了那個平台可能要回頭改。用「先在紙上定每個平台的做法」降低，不能消除。
+- **macOS 先做，介面只對著一個平台驗證**：Windows 的子視窗、Wayland 的 dmabuf 和 macOS 都不同，交畫面的介面到了那個平台可能要回頭改。用「先在紙上定每個平台的做法」降低，不能消除。
 - **平台各自預設不同的一段時間**：macOS 是 GPU process、另外兩個平台是 thread 模式，行為（當掉時怎麼樣）不一樣，`docs/limitations.md` 要照平台寫。
 - **macOS 的交畫面兩條路各有代價**：私有 API，或 wgpu-hal 的 `unsafe` 加上 `ipc` 再改一次。
 - **比一則訊息大的畫面截不了圖**（約 3,350 萬像素以上，比 8K 的螢幕大），thread 模式也跟著有這個上限（已決定的事項第 4 條）。
@@ -296,6 +302,7 @@ RFC 0245 的 `../0245-gpu-process-roadmap/details.md` 讀了三家的原始碼�
 55. **退路在 5c 用函式庫這一層測，macOS 的視窗換回 Browser 自己畫的那段到 5d 換了預設之後用真視窗的情境測**（2026-12-21，5c）：退路只在 process 模式是預設時作用（第 41 條），5d 之前預設是 thread 模式，machopo 執行檔走不到；5d 之後 `test.py` 又明確設 process 模式（第 49 條）。所以 5c 由自己建 GPU process 的 launcher 的測試給一個可以退的：`browser` 的 `GpuHost` 配真的 GPU process（超過次數、一啟動就失敗）、renderer 換路，沒有平台視窗的 harness。5d 加一個真視窗的 `gpu-fallback` 情境（GPU process 當掉 3 次，視窗還在畫），harness 加「這個情境用平台的預設、不明確設模式」的寫法。不選 5c 和 5d 對調：要改第 50 條的順序，換預設之後的全面重跑在退路做好之前，退路做完還要再跑和它有關的。不選加一個讓 machopo 把 process 模式當預設的測試用開關（例如 `MACHOPO_GPU_PROCESS_BY_DEFAULT`）：5c 就能在真視窗測、之後也能在 Linux 和 Windows 沒有視窗的跑法上測退路，但多一個 Chromium 沒有、只為測試存在的開關要一直維護。代價：5c 寫的視窗那段在 5c 審核時只有審查，到 5d 才跑到。
 56. **最後每個平台的預設都是 GPU process：machopo 的預設照平台的階段換，執行 machopo 執行檔的測試和量測現在就明確用 process 模式**（2026-12-21，5d；改了第 7 條）：(1) machopo 的預設照第 48 條，macOS 在 5d 換，Linux 和 Windows 在各自的階段做完時換（視窗放得下 GPU process 畫的、GPU process 有 sandbox 之後）；換了之後 thread 模式只剩 `--in-process-gpu`、`--single-process` 和退路（第 41 條）。(2) 執行 machopo 執行檔的：`test.py` 的情境、WPT、reftest、wdspec（第 49 條）、`cargo test` 裡直接執行它的測試（`shell` 的 `automation_pipe`、`webdriver` 這些，開 browser 的一百多個）和 `bench.py`，每個平台都明確用 process 模式（`--gpu-process` 或 `MACHOPO_GPU_PROCESS=1`），不靠預設：沒有平台視窗時 GPU process 在每個平台都跑得起來，明確設了退路也不會蓋掉 GPU process 壞掉。測 thread 模式的明確給 `--in-process-gpu`，自己給了模式的照舊；真視窗的在 Linux 和 Windows 等它們的階段。(3) 在測試的 process 內開 browser 的：`shell` 的 windowless `BrowserWindow` 測試接真的 Viz，預設改用 machopo 執行檔當 GPU process（5c 的退路測試的做法；在 `deps` 裡的測試 binary 第一次找 GPU 慢，machopo 執行檔不在那裡），測 thread 模式的明確選；`browser` 的測試用假的 Viz，沒有 Viz 在哪裡的問題；`shell::headless` 在測試的 process 裡同步驅動 `Display`、用虛擬的 `BeginFrame`，維持在 process 內：換成 GPU process 要讓虛擬的 `BeginFrame` 和讀回都跨 process，同樣的畫面已經由 `test.py` 的 reftest 和 WPT 用 process 模式守。thread 模式由維持在 process 內的測試、`gpu_host` 的退路測試和 `test.py --in-process-gpu`（nightly 的選項，第 49 條）守。Chromium 的單元測試在同一個 process 裡配假的；browser test 和 web test（content_shell）用完整的多 process 結構，GPU process 用軟體的 GL（這次沒有讀原始碼查證）；`--in-process-gpu` 一直是支援的設定。不選照平台的預設：同一個測試在不同平台跑不同模式，macOS 上退路會蓋掉 GPU process 壞掉。不選明確用 thread（原本第 7 條的樣子）：使用者用的模式只有 `test.py` 守，每次 push 的 CI 都沒有。不選 `shell::headless` 也換：工作大，換到的 `test.py` 已經守了。代價：每次 push 的 CI（Linux，lavapipe、沒有 sandbox）多開一百多個 GPU process，多慢做完時量；windowless 的測試每個多一個 process；透過 machopo 執行檔的 thread 模式只剩明確給 `--in-process-gpu` 的守。
 57. **5d 只量和 GPU 在哪裡直接有關的兩個 benchmark，thread 和 process 模式各一輪**（2026-12-21，5d；第 48 條說要重量的）：`bench.py ipc` 的兩個 canvas 的 case（`canvases-shown-small`、`canvas-one-to-one`：每個畫面幾 ms 和整個瀏覽器所有 process 的 CPU 時間，tile 送去 GPU process 的那條路）和 `bench.py raster --window`（捲動、改視窗大小時的 frame），數字照 `docs/benchmarks.md` 的規則記在 Speedometer 量測工具那份 RFC 的 `progress.md`。Speedometer 和 Blink 的 perf tests 不量：量的是 renderer 裡的 JS 和 DOM，GPU 在哪裡影響很小，照規則要求時才跑。和 Chrome 比時 machopo 用 process 模式比較公平（Chrome 一直用 GPU process）。不選都不量：預設換了之後沒有新的基準可以對照，2c 和 3b 只量了情境、reftest、WPT 的時間和改大小時的 CPU 與 GPU 用量。不選連 Speedometer 和 Blink 的 perf tests 都量：好幾個小時，多量到的和這份 RFC 關係小。代價：約半個小時，`raster --window` 在螢幕上開視窗；`docs/benchmarks.md` 說平常不量、RFC 的測試計畫不排量測，這次例外，是使用者決定的。
+58. **X11 不做**（2026-12-21，第 6 階段開始時）：machopo 不打算支援 X11，Linux 的階段只做 Wayland 的視窗；X11 的視窗（含 XWayland）沒有 GPU process 的交畫面、VSync，sandbox 也不為 X server 的連線放行。不選照原本打算的做（GPU process 自己連 X server、拿 Browser 給的視窗編號建 surface，Chromium 和 Firefox 的做法）：多一條交畫面的路、sandbox 多一條要放行的連線、多一種要測的視窗，給一個不打算支援的平台。代價：Linux 的預設換成 GPU process 之後，X11 的視窗怎麼辦要在換預設的那一段定（「待決定」）。
 
 繼承 RFC 0245 的：切法照 Chromium（第 1 條）、renderer 直連而 GPU process 是能附 handle 的一端（第 3 條）、三種執行的組合（第 4 條）、Browser 不信任 GPU process 的位元組（第 5 條）。
 
@@ -313,7 +320,7 @@ RFC 0245 的 `../0245-gpu-process-roadmap/details.md` 讀了三家的原始碼�
 
 **第 5 階段**：都定了（已決定的事項第 40 到 57 條）。
 
-**Linux 和 Windows 的階段**：各自的交畫面、VSync、sandbox（RFC 0245 的 `../0245-gpu-process-roadmap/roadmap.md` 的 G2 那幾條）。
+**Linux 和 Windows 的階段**：各自的交畫面、VSync、sandbox（RFC 0245 的 `../0245-gpu-process-roadmap/roadmap.md` 的 G2 那幾條）。Linux 的每一段開始時定那一段的；先記下來的：X11 不做（第 58 條）之後，預設換過來時 X11 的視窗和缺協定的 Wayland compositor（現在用視窗自己的 surface 的那兩種）是照 macOS 找不到私有 API 的做法退回 thread 模式（第 48 條），還是不開視窗。
 
 ## 之後的可能
 

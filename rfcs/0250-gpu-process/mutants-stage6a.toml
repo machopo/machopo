@@ -1,0 +1,36 @@
+# Mutation test for stage 6a (what isn't a platform's, run on Linux): python3 scripts/test.py mutate rfcs/0250-gpu-process/mutants-stage6a.toml
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "gpu_watchdog::"]
+timeout = 900
+
+# The watchdog's clock that counts the machine's sleep.
+
+[[mutant]]
+name = "the time since an earlier reading is taken backwards"
+file = "crates/viz/src/gpu_watchdog.rs"
+from = '''        return self.0.saturating_sub(earlier.0);'''
+to = '''        return earlier.0.saturating_sub(self.0);'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "gpu_watchdog::"]
+
+[[mutant]]
+name = "a reading keeps only its whole seconds"
+file = "crates/viz/src/gpu_watchdog.rs"
+from = '''            u32::try_from(now.tv_nsec).unwrap_or(0),
+        ))
+    }
+
+    #[cfg(not(target_os = "linux"))]'''
+to = '''            0,
+        ))
+    }
+
+    #[cfg(not(target_os = "linux"))]'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "gpu_watchdog::"]
+
+# Not caught, and can't be without the machine sleeping under the test: see
+# progress.md and docs/test-gaps.md.
+[[mutant]]
+name = "on Linux the reading is of the clock that stops with the machine"
+file = "crates/viz/src/gpu_watchdog.rs"
+from = '''rustix::time::clock_gettime(rustix::time::ClockId::Boottime);'''
+to = '''rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "gpu_watchdog::"]

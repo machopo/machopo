@@ -148,6 +148,46 @@ enum Checked {
     Hung(usize),
 }
 
+/// A reading of a clock that counts the time the machine sleeps, to tell
+/// against an `Instant`, which doesn't, that it slept. On macOS `Instant`
+/// is `CLOCK_UPTIME_RAW` and `ipc::TimeTicks` (`CLOCK_MONOTONIC` there)
+/// counts the sleep. On Linux both are `CLOCK_MONOTONIC`, which stops
+/// with the machine, so the reading is `CLOCK_BOOTTIME`'s. On Windows
+/// `Instant` counts the sleep as well: nothing tells it there, and a sleep
+/// is a late check.
+#[derive(Debug, Clone, Copy)]
+struct CountsSleep(
+    #[cfg(target_os = "linux")] Duration,
+    #[cfg(not(target_os = "linux"))] ipc::TimeTicks,
+);
+
+impl CountsSleep {
+    #[cfg(target_os = "linux")]
+    fn now() -> Self {
+        let now = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+        // The clock's seconds aren't negative, nor its nanoseconds a
+        // second or more.
+        Self(Duration::new(
+            u64::try_from(now.tv_sec).unwrap_or(0),
+            u32::try_from(now.tv_nsec).unwrap_or(0),
+        ))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn now() -> Self {
+        Self(ipc::TimeTicks::now())
+    }
+
+    /// How long after `earlier` this reading is; zero if it isn't after
+    /// it.
+    fn since(self, earlier: CountsSleep) -> Duration {
+        #[cfg(target_os = "linux")]
+        return self.0.saturating_sub(earlier.0);
+        #[cfg(not(target_os = "linux"))]
+        return self.0.saturating_since(earlier.0);
+    }
+}
+
 /// The checks the watchdog makes (Chromium's `OnWatchdogTimeout`), one
 /// each time it wakes: the counts the threads had the check before, and
 /// how long a task may take.
@@ -219,20 +259,15 @@ impl GpuWatchdog {
             .name("GpuWatchdog".into())
             .spawn(move || {
                 let mut wait = timeout;
-                let mut then = (Instant::now(), ipc::TimeTicks::now());
+                let mut then = (Instant::now(), CountsSleep::now());
                 loop {
                     match stopped.recv_timeout(wait) {
                         Err(RecvTimeoutError::Timeout) => {}
                         Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
                     }
-                    // `Instant` doesn't count the machine's sleep on macOS
-                    // (`CLOCK_UPTIME_RAW`) and `TimeTicks` does
-                    // (`CLOCK_MONOTONIC`). Elsewhere they count alike for
-                    // now: on Linux neither counts it, and on Windows both
-                    // do, a sleep there a late check.
-                    let now = (Instant::now(), ipc::TimeTicks::now());
+                    let now = (Instant::now(), CountsSleep::now());
                     let ran = now.0.saturating_duration_since(then.0);
-                    let passed = now.1.saturating_since(then.1);
+                    let passed = now.1.since(then.1);
                     then = now;
                     match checks.check(counts(&threads), wait, ran, passed) {
                         Checked::Wait(next) => wait = next,
@@ -363,6 +398,29 @@ mod tests {
         // Less than that apart is the clocks, not a sleep.
         let mut checks = checking(vec![1]);
         assert_eq!(checks.check(vec![1], T, T, T + SLEPT), Checked::Hung(0));
+    }
+
+    #[test]
+    fn the_clock_that_counts_sleep_keeps_instants_time_while_the_machine_is_awake() {
+        // Each reading between two `Instant`s, so however long this thread
+        // is kept waiting anywhere, the time between the two readings is
+        // no shorter than from after the first to before the second, and
+        // no longer than from before the first to after the second.
+        let before = Instant::now();
+        let then = CountsSleep::now();
+        let after = Instant::now();
+        std::thread::sleep(Duration::from_millis(50));
+        let before_again = Instant::now();
+        let now = CountsSleep::now();
+        let after_again = Instant::now();
+
+        let passed = now.since(then);
+        // The two clocks' readings aren't of the same moment to the tick.
+        let tick = Duration::from_millis(1);
+        assert!(passed + tick >= before_again.duration_since(after));
+        assert!(passed <= after_again.duration_since(before) + tick);
+        // Nothing before an earlier reading.
+        assert_eq!(then.since(now), Duration::ZERO);
     }
 
     #[test]
