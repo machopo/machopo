@@ -160,9 +160,11 @@ impl GrantedEmbeds {
 /// own, so the changes are numbered and the renderer is told how many
 /// there are before what they allow, and waits for the GPU process to have
 /// as many (`protocol::frame_sink_channel`). Kept here, on the UI thread,
-/// are only what the changes are made from: the sink each local root draws
+/// are what the changes are made from: the sink each local root draws
 /// into, to retire it with the local root, and what each sink may embed,
-/// to number the revocations.
+/// to number the revocations; and what a GPU process started in place of
+/// one gone is told again: the sinks retired that the process hasn't said
+/// it heard of.
 struct GrantedSinks {
     viz: VizSender,
     process: ChildProcessId,
@@ -175,6 +177,11 @@ struct GrantedSinks {
     told: u64,
     local_root_sinks: HashMap<LocalFrameToken, FrameSinkId>,
     embeds: HashMap<FrameSinkId, GrantedEmbeds>,
+    /// The sinks retired, in order, with the epoch the process is to
+    /// acknowledge (`AckFrameLifecycleEpoch`): what it sent them before it
+    /// heard may still be on its way to a GPU process started again. None,
+    /// as long as the process lives.
+    retiring: Vec<(FrameSinkId, Option<u64>)>,
 }
 
 impl GrantedSinks {
@@ -186,19 +193,15 @@ impl GrantedSinks {
             told: 0,
             local_root_sinks: HashMap::new(),
             embeds: HashMap::new(),
+            retiring: Vec::new(),
         }
     }
 
     fn tell(&mut self, grant: SinkGrant) {
-        // Viz gone: the browser is ending, and hears it from Viz's host.
-        if let Err(error) = self.viz.send(VizMsg::Grant(self.process, grant)) {
-            tracing::debug!(?error, ?grant, "a grant for Viz after it went");
-        }
+        self.tell_viz(grant);
         if !grant.is_numbered() {
             return;
         }
-        // One a grant: never near the end of a `u64`.
-        self.told = self.told.saturating_add(1);
         // Gone: the renderer is ending, and the browser hears it by its
         // channel.
         if let Some(renderer) = &self.numbered_for
@@ -209,6 +212,94 @@ impl GrantedSinks {
             )
         {
             tracing::debug!(?error, "the grants' number after the renderer's channel");
+        }
+    }
+
+    /// Tells Viz `grant`, counted if it is numbered. Not sent, Viz has
+    /// gone: the browser is ending, and hears it from Viz's host; or its
+    /// GPU process has, and the one started in its place is told again.
+    fn tell_viz(&mut self, grant: SinkGrant) {
+        if let Err(error) = self.viz.send(VizMsg::Grant(self.process, grant)) {
+            tracing::debug!(?error, ?grant, "a grant for Viz after it went");
+        }
+        if grant.is_numbered() {
+            // One a grant: never near the end of a `u64`.
+            self.told = self.told.saturating_add(1);
+        }
+    }
+
+    /// The process heard of the sinks retired as of `epoch`: what it sent
+    /// them before has gone to Viz.
+    fn ack_retired(&mut self, epoch: u64) {
+        self.retiring
+            .retain(|&(_, retired)| retired.is_none_or(|retired| retired > epoch));
+    }
+
+    /// A GPU process is started in place of one gone: it is told what the
+    /// process may do as it is now, counted from 0, and the renderer, if
+    /// its messages go by a channel of their own, gets another, with how
+    /// many there are (`FromBrowser::Channel`). First the GPU process
+    /// hears of the renderer's channel, which it counts the grants of;
+    /// then the grants, the sinks before what they may embed: each sink it
+    /// has, each it retired that the process hasn't acknowledged (it is
+    /// let have it, then retired, as what it sent before may still come),
+    /// each revocation's epoch, and what each may embed as of it. The
+    /// renderer, which may still say what was revoked before, isn't
+    /// refused it (`SinkGrant::Restored`).
+    fn tell_again(&mut self) {
+        let channel = self.numbered_for.as_ref().map(|renderer| {
+            (
+                renderer.clone(),
+                self.viz.connect_renderer(self.process, renderer),
+            )
+        });
+        self.told = 0;
+        let sinks: Vec<FrameSinkId> = self.local_root_sinks.values().copied().collect();
+        for sink in sinks {
+            self.tell_viz(SinkGrant::Own(sink));
+        }
+        for (sink, epoch) in self.retiring.clone() {
+            self.tell_viz(SinkGrant::Own(sink));
+            self.tell_viz(SinkGrant::Retire { sink, epoch });
+        }
+        let mut embeds = Vec::new();
+        for (&parent, entry) in &self.embeds {
+            let epoch = entry.epoch;
+            if epoch > 0 {
+                embeds.push(SinkGrant::Restored { parent, epoch });
+            }
+            embeds.extend(
+                entry
+                    .active
+                    .iter()
+                    .map(|(&child, &token)| SinkGrant::Embed {
+                        parent,
+                        child,
+                        token,
+                        epoch,
+                    }),
+            );
+        }
+        for grant in embeds {
+            self.tell_viz(grant);
+        }
+        match channel {
+            Some((renderer, Some(end))) => {
+                let grants = self.told;
+                if let Err(error) = send_over(
+                    &renderer,
+                    to_renderer::VIZ,
+                    &FromBrowser::Channel { end, grants },
+                ) {
+                    tracing::debug!(?error, "a channel to the GPU process after the renderer's");
+                }
+            }
+            // The GPU process has gone again, and the one started in its
+            // place gives the renderer one; or none is, and machopo ends.
+            Some((_, None)) => {
+                tracing::debug!(process = ?self.process, "no channel to the GPU process started again");
+            }
+            None => {}
         }
     }
 
@@ -224,6 +315,7 @@ impl GrantedSinks {
     fn retire_local_root_sink(&mut self, local_root: LocalFrameToken, epoch: Option<u64>) {
         if let Some(sink) = self.local_root_sinks.remove(&local_root) {
             self.embeds.remove(&sink);
+            self.retiring.push((sink, epoch));
             self.tell(SinkGrant::Retire { sink, epoch });
         }
     }
@@ -2404,9 +2496,11 @@ impl RenderProcessHost {
                     // it hasn't started.
                     let to_viz_direct = match to_viz {
                         Some(end) => {
-                            if let Err(error) =
-                                send_over(&link, to_renderer::VIZ, &FromBrowser::Channel(end))
-                            {
+                            if let Err(error) = send_over(
+                                &link,
+                                to_renderer::VIZ,
+                                &FromBrowser::Channel { end, grants: 0 },
+                            ) {
                                 end_child(child, &link, None);
                                 return Err(std::io::Error::other(format!(
                                     "the renderer's channel to the GPU process not sent: {error:?}"
@@ -2564,6 +2658,33 @@ impl RenderProcessHost {
     ) {
         if let Some(granted) = &mut self.granted_sinks {
             granted.retire_local_root_sink(local_root, epoch);
+        }
+    }
+
+    /// The renderer acknowledged `epoch` (`AckFrameLifecycleEpoch`): the
+    /// sinks retired as of it are no more to be told a GPU process started
+    /// again.
+    pub(crate) fn ack_retired_sinks(&mut self, epoch: u64) {
+        if let Some(granted) = &mut self.granted_sinks {
+            granted.ack_retired(epoch);
+        }
+    }
+
+    /// A GPU process is started in place of one gone, after the tabs told
+    /// it their sinks again: it is told what the renderer's sinks may do
+    /// again, and a renderer whose messages go to it by a channel of their
+    /// own gets another, and draws all again as it comes. One whose
+    /// messages go by the browser's way is the new one's already: its
+    /// sinks' context is lost, and it draws all again now.
+    pub(crate) fn gpu_process_started_again(&mut self) {
+        if let Some(granted) = &mut self.granted_sinks {
+            granted.tell_again();
+            if granted.numbered_for.is_some() {
+                return;
+            }
+        }
+        if let Err(error) = self.to_compositor.deliver(None, CompositorMsg::ContextLost) {
+            tracing::debug!(?error, "a context lost after the renderer's compositor");
         }
     }
 
@@ -11632,6 +11753,90 @@ pub(crate) mod tests {
         assert!(granted.embeds.is_empty());
         drop(granted);
         assert_eq!(told(), [SinkGrant::HostGone]);
+    }
+
+    /// A GPU process started in place of one gone is told what the
+    /// process may do as it is now, counted from 0: the sinks it has; the
+    /// sinks retired that it hasn't acknowledged (let have, then retired,
+    /// as what it sent them may still come); each parent's revocations'
+    /// epoch, when there were any, before what it may embed as of it.
+    #[test]
+    fn a_gpu_process_started_again_is_told_what_a_process_may_do_now() {
+        let process = ChildProcessId(4);
+        let (viz, told) = crossbeam_channel::unbounded();
+        let mut granted = GrantedSinks::new(VizSender::from(viz), process, None);
+        let sink = |client_id| FrameSinkId {
+            client_id,
+            sink_id: 1,
+        };
+        let root = |n| LocalFrameToken([n; 16]);
+        let (a, b) = (EmbedToken([0xAA; 16]), EmbedToken([0xBB; 16]));
+        let (parent, other_parent, child, other_child) = (sink(1), sink(2), sink(3), sink(4));
+        granted.add_local_root_sink(root(1), parent);
+        granted.add_local_root_sink(root(2), other_parent);
+        assert_eq!(granted.grant_embed(parent, child, a), Ok(0));
+        assert_eq!(granted.grant_embed(parent, child, b), Ok(1));
+        assert_eq!(granted.grant_embed(parent, other_child, a), Ok(1));
+        assert_eq!(granted.revoke_embed(parent, other_child), Ok(Some(2)));
+        assert_eq!(granted.grant_embed(other_parent, child, a), Ok(0));
+        // Retired: acknowledged, not yet, and as long as the process lives.
+        for (n, epoch) in [(5, Some(5)), (6, Some(7)), (7, None), (8, Some(9))] {
+            granted.add_local_root_sink(root(n), sink(n.into()));
+            granted.retire_local_root_sink(root(n), epoch);
+        }
+        granted.ack_retired(4);
+        assert_eq!(granted.retiring.len(), 4, "none acknowledged");
+        granted.ack_retired(7);
+        told.try_iter().for_each(drop);
+
+        granted.tell_again();
+        let again: Vec<SinkGrant> = told
+            .try_iter()
+            .map(|msg| match msg {
+                VizMsg::Grant(p, grant) if p == process => grant,
+                msg => panic!("not a grant of the process's: {msg:?}"),
+            })
+            .collect();
+        let (owned, rest) = again.split_at(2);
+        assert!(owned.contains(&SinkGrant::Own(parent)));
+        assert!(owned.contains(&SinkGrant::Own(other_parent)));
+        let (retired, embeds) = rest.split_at(4);
+        assert_eq!(
+            retired,
+            [
+                SinkGrant::Own(sink(7)),
+                SinkGrant::Retire {
+                    sink: sink(7),
+                    epoch: None
+                },
+                SinkGrant::Own(sink(8)),
+                SinkGrant::Retire {
+                    sink: sink(8),
+                    epoch: Some(9)
+                },
+            ]
+        );
+        let restored = [
+            SinkGrant::Restored { parent, epoch: 2 },
+            SinkGrant::Embed {
+                parent,
+                child,
+                token: b,
+                epoch: 2,
+            },
+        ];
+        let not_revoked = [SinkGrant::Embed {
+            parent: other_parent,
+            child,
+            token: a,
+            epoch: 0,
+        }];
+        assert!(
+            embeds == [restored.as_slice(), &not_revoked].concat()
+                || embeds == [not_revoked.as_slice(), &restored].concat(),
+            "{embeds:?}"
+        );
+        assert_eq!(granted.told, 9, "counted from 0, as the new one counts");
     }
 
     #[test]

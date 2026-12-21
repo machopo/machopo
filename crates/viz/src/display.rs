@@ -110,7 +110,7 @@ pub trait DirectRenderer {
     /// Sends the GPU what the shared images made since the last call were
     /// made from: after a batch of them, not each.
     fn flush_shared_images(&mut self) {}
-    /// Loses the GPU device as a driver reset would (`about:gpucrash`);
+    /// Loses the GPU device as a driver reset would (`about:gpulost`);
     /// the next draw makes a new one.
     fn lose_context(&mut self) {}
     /// Whether it moved to a new GPU device since it was last asked: every
@@ -1265,7 +1265,7 @@ mod tests {
         assert!(display.core.surfaces.latest(tab).is_none(), "removed");
     }
 
-    /// `about:gpucrash` reaches the renderer, and a draw follows at once,
+    /// `about:gpulost` reaches the renderer, and a draw follows at once,
     /// which makes the new device.
     #[test]
     fn losing_the_context_loses_the_renderers_and_draws() {

@@ -116,6 +116,7 @@ fn child() {
                 );
             })
         }
+        Some("told its grants again") => ends_with_its_grants_again(),
         Some("an unknown frame sink") => {
             let msg = frame_sink_msg("a frame that can be right");
             rogue(|link| {
@@ -183,6 +184,37 @@ fn rogue(send: impl FnOnce(&ChannelLink)) -> ! {
     io_handle.serve(endpoint, Deaf);
     std::thread::spawn(move || io.run());
     send(&link);
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+
+/// A process that takes a renderer's end of the channel and ends with 10
+/// and how many grants the browser told the GPU process for it as the
+/// second channel there was given ([`protocol::frame_sink_channel::FromBrowser::Channel`]):
+/// the first is the one it starts with, the second the one to a GPU process
+/// started again.
+fn ends_with_its_grants_again() -> ! {
+    use protocol::frame_sink_channel::FromBrowser;
+    struct Channels(u32);
+    impl Handler<Channel> for Channels {
+        fn message(&mut self, mut received: Received<'_, Channel>) -> Result<(), BadMessage> {
+            if received.destination() == to_renderer::VIZ
+                && let Ok(FromBrowser::Channel { grants, .. }) = received.decode::<FromBrowser>()
+            {
+                self.0 = self.0.saturating_add(1);
+                if self.0 == 2 {
+                    std::process::exit(i32::try_from(grants).map_or(9, |grants| grants + 10));
+                }
+            }
+            Ok(())
+        }
+    }
+    let channel = ipc::platform::inherited().expect("its end of the channel");
+    let (_link, endpoint) = endpoint::endpoint(channel, config(false));
+    let (io, io_handle) = IoLoop::new().expect("a way to wait");
+    io_handle.serve(endpoint, Channels(0));
+    std::thread::spawn(move || io.run());
     loop {
         std::thread::sleep(std::time::Duration::from_secs(60));
     }
@@ -1130,6 +1162,66 @@ fn with_a_gpu_process_a_renderers_frames_to_the_browser_are_bad_messages() {
         );
         drop(hosts);
     }
+}
+
+/// A GPU process started in place of one gone gives each renderer process
+/// a channel there with how many grants the browser told it for the
+/// process: the renderer sends what it draws once the GPU process has had
+/// them, not before. Here the tab's renderer has its main frame's sink,
+/// told the new GPU process again: one.
+#[cfg(unix)]
+#[test]
+fn a_renderer_is_given_a_channel_to_a_gpu_process_started_again_with_its_grants() {
+    let (mut gpu, from_viz) = crate::gpu_process::launched("viz", gfx::Size::new(1, 1));
+    let info = crate::gpu_process::next(&from_viz, |msg| match msg {
+        protocol::viz::VizHostMsg::GpuInfo(info) => Some(info),
+        _ => None,
+    });
+    drop(gpu.on_event(browser::GpuHostEvent::GpuInfo(info)));
+    let (host_tx, host_rx) = crossbeam_channel::unbounded();
+    let host_tx = Arc::new(host_tx);
+    let viz_host = Arc::downgrade(&host_tx);
+    let mut hosts = browser::RenderProcessHosts::new();
+    let contents = browser::WebContents::new(
+        crate::navigation::next_tab_id(),
+        &mut hosts,
+        flags(),
+        launching("told its grants again"),
+        gpu.viz().clone(),
+        in_memory(),
+        Box::new(move |_tab, msg| {
+            let _ = host_tx.send(msg);
+        }),
+    )
+    .expect("the renderer starts");
+    let mut web_contents = TestTab {
+        contents,
+        hosts,
+        viz_host,
+    };
+
+    gpu.viz()
+        .debug_gpu_process(protocol::gpu_channel::GpuDebug::Crash)
+        .unwrap();
+    let failed = crate::gpu_process::next(&from_viz, |msg| match msg {
+        protocol::viz::VizHostMsg::GpuFailed(error) => Some(error.into_inner()),
+        _ => None,
+    });
+    assert_eq!(
+        gpu.on_event(browser::GpuHostEvent::GpuFailed(failed)),
+        browser::GpuHostOutcome::StartedAgain
+    );
+    web_contents.contents.gpu_process_started_again();
+    web_contents.hosts.gpu_process_started_again();
+    loop {
+        let msg = next_message(&mut web_contents, &host_rx, TIMEOUT).expect("the renderer goes");
+        web_contents.on_renderer_message(&msg);
+        if matches!(msg, RendererHostMsg::RendererGone) {
+            break;
+        }
+    }
+    let exit = web_contents.renderer_exit().expect("ended");
+    assert_eq!(exit.status.and_then(|status| status.code()), Some(11));
 }
 
 /// With Viz in a GPU process, a renderer the browser can make no channel

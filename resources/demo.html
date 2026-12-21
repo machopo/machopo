@@ -332,10 +332,12 @@
       <p><span id="worker" class="button" onclick="busyWorker()">A worker busy for 3 seconds</span>
          <span id="worker-note">A dedicated worker keeps its own thread busy: the page
          doesn't wait for it (click "Click me" meanwhile, the clock keeps going).</span></p>
-      <p>Type <code>about:gpucrash</code> in the address field to lose the GPU device, as a
-         driver reset would: the page and the toolbar are drawn again on a new one. Only
-         what you type does that: <a href="about:gpucrash">a link to it</a> is just a
-         navigation, to an error page.</p>
+      <p>Type <code>about:gpulost</code> in the address field to lose the GPU device, as a
+         driver reset would: the page and the toolbar are drawn again on a new one. With
+         <code>--gpu-process</code>, <code>about:gpucrash</code> crashes the GPU process,
+         and another is started in its place: everything is drawn again there, the page
+         as it was. Only what you type does that: <a href="about:gpulost">a link to it</a>
+         is just a navigation, to an error page.</p>
     </div>
     <div class="script" id="input-demo">
       <p>Keys, the focus and the wheel. Tab and Shift+Tab move the focus through

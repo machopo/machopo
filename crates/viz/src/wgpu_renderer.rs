@@ -9,7 +9,7 @@
 //! drawn as it is. Resources a frame no longer references are let go; a
 //! shared image lives on while its client holds it.
 //!
-//! When the device is lost (a driver reset, or `about:gpucrash`) the
+//! When the device is lost (a driver reset, or `about:gpulost`) the
 //! renderer moves to the next one, as Chromium restarts its GPU process,
 //! and tells the clients, which make their shared images again; until they
 //! do, what was on the old device isn't drawn.

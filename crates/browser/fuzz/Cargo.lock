@@ -4744,6 +4744,7 @@ dependencies = [
  "ipc",
  "pollster",
  "protocol",
+ "rustix",
  "serde",
  "trace_event",
  "tracing",

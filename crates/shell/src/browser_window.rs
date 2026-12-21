@@ -8,15 +8,13 @@
 use std::sync::{Arc, Mutex};
 
 use browser::{
-    ContentsEvent, ContentsEventCallback, GpuHost, GpuLauncher, NetworkContextParams,
-    RenderProcessHosts, RendererFlags, StoragePartition, WebContents,
+    ContentsEvent, ContentsEventCallback, GpuHost, GpuHostOutcome, GpuLauncher,
+    NetworkContextParams, RenderProcessHosts, RendererFlags, StoragePartition, WebContents,
 };
 use gfx::{Color, Size};
 use protocol::TabId;
 use protocol::renderer::RendererHostMsg;
-use protocol::viz::{
-    CaContextId, CopyOutputResult, DisplayMsg, GpuInfo, VizInit, VizMsg, VizSender,
-};
+use protocol::viz::{CaContextId, CopyOutputResult, GpuInfo, VizInit, VizMsg, VizSender};
 
 use crate::browser_view::{BROWSER_FRAME_SINK, BrowserView, TabFactory, UiFrameSinkEvent};
 use crate::omnibox::Clipboard;
@@ -191,15 +189,25 @@ impl BrowserWindow {
     /// What a tab's renderer, its navigation or Viz told the browser,
     /// posted to the UI thread: what Viz told of no tab goes to the
     /// window's [`GpuHost`], the rest to the view, whose messages for the
-    /// renderers are returned. That Viz can't draw is returned as `Err`,
-    /// for the embedder to end machopo as closing the window does.
+    /// renderers are returned. A GPU process started in place of one gone
+    /// is told again what the window and its tabs told the one gone
+    /// ([`BrowserView::gpu_process_started_again`]). That Viz can't draw is
+    /// returned as `Err`, for the embedder to end machopo as closing the
+    /// window does.
     pub fn on_contents_event(
         &mut self,
         tab: Option<TabId>,
         event: ContentsEvent,
     ) -> Result<Vec<(TabId, RendererHostMsg)>, String> {
         match event {
-            ContentsEvent::Gpu(event) => self.gpu_host.on_event(event).map_or(Ok(Vec::new()), Err),
+            ContentsEvent::Gpu(event) => match self.gpu_host.on_event(event) {
+                GpuHostOutcome::Nothing => Ok(Vec::new()),
+                GpuHostOutcome::StartedAgain => {
+                    self.view.gpu_process_started_again();
+                    Ok(Vec::new())
+                }
+                GpuHostOutcome::Failed(error) => Err(error),
+            },
             event => Ok(self.view.on_contents_event(tab, event)),
         }
     }
@@ -221,9 +229,9 @@ impl BrowserWindow {
 
     fn resize_output(&mut self, size: Size) {
         self.output_scale_sent = self.output_scale;
-        let _ = self
-            .viz()
-            .send(VizMsg::Display(DisplayMsg::Resize(size, self.output_scale)));
+        if let Err(error) = self.gpu_host.resize_output(size, self.output_scale) {
+            tracing::debug!(?error, "the output's size for Viz gone");
+        }
     }
 
     /// Asks Viz for a copy of the next frame it draws, physical px, which
@@ -283,10 +291,10 @@ impl BrowserWindow {
 
     /// Updates the theme-matched OS window backdrop color behind the primary
     /// swapchain (used by native OS compositor presenters during resize).
-    pub fn set_background_color(&self, color: Color) {
-        let _ = self
-            .viz()
-            .send(VizMsg::Display(DisplayMsg::SetBackgroundColor(color)));
+    pub fn set_background_color(&mut self, color: Color) {
+        if let Err(error) = self.gpu_host.set_background_color(color) {
+            tracing::debug!(?error, "the background for Viz gone");
+        }
     }
 
     /// Blocks web-originated HTTP(S) and WebSocket requests targeting `port`
@@ -488,11 +496,7 @@ impl TabFactory for WindowTabs {
             contents.enable_interactive_ask_timeout();
             contents.set_storage_access_prompt_enabled(true);
         }
-        let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
-            contents.frame_sink_id(),
-            contents.frame_sink_process(),
-            contents.frame_sink_client(),
-        ));
+        contents.register_frame_sink();
         Ok(contents)
     }
 
@@ -522,11 +526,7 @@ impl TabFactory for WindowTabs {
             contents.enable_interactive_ask_timeout();
             contents.set_storage_access_prompt_enabled(true);
         }
-        let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
-            contents.frame_sink_id(),
-            contents.frame_sink_process(),
-            contents.frame_sink_client(),
-        ));
+        contents.register_frame_sink();
         Ok((contents, initial_loader))
     }
 

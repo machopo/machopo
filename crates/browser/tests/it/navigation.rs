@@ -188,6 +188,11 @@ impl TestTab {
 /// `sessionStorage` is its own).
 static TAB_IDS: AtomicSequenceNumber<u32> = AtomicSequenceNumber::<u32>::starting_at(0);
 
+/// A tab's id no other tab of the test run has.
+pub(crate) fn next_tab_id() -> TabId {
+    TabId(TAB_IDS.get_next())
+}
+
 /// A fresh tab, the channel its renderer's messages arrive on, Viz's end
 /// of its frame sink, and the `BeginFrameSource` that paces it: for tests
 /// that play Viz themselves ([`DrivenViz`]).
@@ -1624,12 +1629,12 @@ onload = () => {
     web_contents.shutdown();
 }
 
-/// `about:gpucrash` has Viz lose the GPU device, and navigates nowhere
+/// `about:gpulost` has Viz lose the GPU device, and navigates nowhere
 /// (Chromium's debug URLs).
 #[test]
-fn the_gpu_crash_url_loses_the_gpu_and_navigates_nowhere() {
+fn the_gpu_lost_url_loses_the_gpu_and_navigates_nowhere() {
     let (mut web_contents, _host_rx, viz_rx, _begin_frames) = tab_with_viz();
-    web_contents.navigate("about:gpucrash");
+    web_contents.navigate("about:gpulost");
     assert_eq!(web_contents.latest_navigation_id(), 0);
     assert_eq!(web_contents.visible_url(), None);
     let sent: Vec<VizMsg> = viz_rx.try_iter().collect();
@@ -1638,6 +1643,21 @@ fn the_gpu_crash_url_loses_the_gpu_and_navigates_nowhere() {
         .filter(|msg| matches!(msg, VizMsg::Display(DisplayMsg::LoseContext)))
         .count();
     assert_eq!(lost, 1, "{sent:?}");
+    web_contents.shutdown();
+}
+
+/// `about:gpucrash` crashes the GPU process, and navigates nowhere; with
+/// Viz in the browser's threads there is none to crash, and Viz is told
+/// nothing (the browser's own threads are not to be ended).
+#[test]
+fn the_gpu_crash_url_crashes_only_a_gpu_process_and_navigates_nowhere() {
+    let (mut web_contents, _host_rx, viz_rx, _begin_frames) = tab_with_viz();
+    viz_rx.try_iter().for_each(drop);
+    web_contents.navigate("about:gpucrash");
+    assert_eq!(web_contents.latest_navigation_id(), 0);
+    assert_eq!(web_contents.visible_url(), None);
+    let sent: Vec<VizMsg> = viz_rx.try_iter().collect();
+    assert!(sent.is_empty(), "{sent:?}");
     web_contents.shutdown();
 }
 
@@ -1873,6 +1893,7 @@ fn a_page_may_navigate_to_about_blank_alone() {
     let (mut web_contents, _host_rx, viz_rx, _begin_frames) = tab_with_viz();
     for url in [
         "about:gpucrash",
+        "about:gpulost",
         "about:crash",
         "about:demo",
         "about:srcdoc",

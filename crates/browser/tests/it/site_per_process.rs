@@ -20,8 +20,8 @@ use protocol::renderer::{
 use protocol::sandbox::SandboxFlags;
 use protocol::viz::{
     ChildProcessId, CompositorFrame, CompositorFrameSinkClientMsg, CompositorFrameSinkMsg,
-    EmbedToken, FrameSinkClient, FrameSinkId, LocalSurfaceId, Material, SurfaceId, VizHostMsg,
-    VizMsg,
+    EmbedToken, FrameSinkClient, FrameSinkId, LocalSurfaceId, Material, SinkGrant, SurfaceId,
+    VizHostMsg, VizMsg,
 };
 use protocol::webdriver::{ErrorKind, Locator, WebDriverCommand, WebDriverError, WebDriverValue};
 use protocol::{FrameToken, LocalFrameToken, TabId};
@@ -76,6 +76,20 @@ struct VizLog {
     /// The last epoch each process told Viz it acknowledged, which lets
     /// Viz forget the sinks retired up to it.
     retired_acks: HashMap<ChildProcessId, u64>,
+    /// Each sink registered and each embedding registered, in the order
+    /// Viz was told them.
+    registrations: Vec<Registration>,
+    /// What each process's sinks were let do, in the order Viz was told.
+    grants: Vec<(ChildProcessId, SinkGrant)>,
+}
+
+/// A registration Viz was told of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Registration {
+    /// A sink, as one of a process's.
+    Sink(FrameSinkId, ChildProcessId),
+    /// A sink's frames embed another's.
+    Hierarchy(FrameSinkId, FrameSinkId),
 }
 
 /// Multi-sink Viz pump + single-tab harness for frames in renderers of their own,
@@ -120,6 +134,9 @@ impl OopifTab {
                         let mut log = ack_log.lock().unwrap();
                         let acked = log.retired_acks.entry(process).or_default();
                         *acked = (*acked).max(epoch);
+                    }
+                    if let VizMsg::Grant(process, grant) = msg {
+                        ack_log.lock().unwrap().grants.push((process, grant));
                     }
                     if to_check.send(msg).is_err() {
                         break;
@@ -178,7 +195,9 @@ impl OopifTab {
                         }
                     }
                     Ok(VizMsg::RegisterFrameSinkId(sink, process, client)) => {
-                        pump_log.lock().unwrap().processes.insert(sink, process);
+                        let mut log = pump_log.lock().unwrap();
+                        log.processes.insert(sink, process);
+                        log.registrations.push(Registration::Sink(sink, process));
                         begin_frames.add_client(sink, begin_frames_to(client));
                         clients.insert(sink);
                     }
@@ -191,7 +210,10 @@ impl OopifTab {
                             .retain(|&(parent, child)| parent != sink && child != sink);
                     }
                     Ok(VizMsg::RegisterFrameSinkHierarchy { parent, child }) => {
-                        pump_log.lock().unwrap().hierarchy.insert((parent, child));
+                        let mut log = pump_log.lock().unwrap();
+                        log.hierarchy.insert((parent, child));
+                        log.registrations
+                            .push(Registration::Hierarchy(parent, child));
                     }
                     Ok(VizMsg::UnregisterFrameSinkHierarchy { parent, child }) => {
                         let mut log = pump_log.lock().unwrap();
@@ -231,11 +253,8 @@ impl OopifTab {
             }),
         )
         .expect("tab starts");
-        let _ = viz_tx.send(VizMsg::RegisterFrameSinkId(
-            contents.frame_sink_id(),
-            contents.frame_sink_process(),
-            contents.frame_sink_client(),
-        ));
+        // What the embedder does with a tab it shows.
+        contents.register_frame_sink();
         contents.resize(Size::new(640, 480), 1.0);
         contents.devtools_attach("s1");
         Self {
@@ -718,6 +737,143 @@ fn a_to_b_isolation_multi_process() {
     run_a_to_b_isolation(as_a_process(), true);
 }
 
+/// A GPU process started in place of one gone is told what the one gone
+/// was: the tab's sinks, each as its process's, before which embeds which
+/// (Chromium's `HostFrameSinkManager::RegisterAfterConnectionLoss`); then
+/// each renderer process's grants, its sinks before what they embed. Each
+/// renderer's context is lost, and it draws all again. (Viz here is the
+/// same, told it all again.)
+fn run_a_gpu_process_started_again_is_told_the_tab_again(
+    launcher: RendererLauncher,
+    multi_process: bool,
+) {
+    let srv = server(&[("/b", Route::ok("text/html", "<p>child-b</p>"))]);
+    let b_url = srv.url_for_host("b.test", "/b");
+    let top_srv = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!("<p>top-a</p><iframe id=\"f\" src=\"{b_url}\"></iframe>"),
+        ),
+    )]);
+    let mut tab = OopifTab::start(launcher);
+    tab.navigate(top_srv.url_for_host("a.test", "/"));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        let Some(&child) = tree.children(tree.root()).first() else {
+            return false;
+        };
+        let (Some(sink_a), Some(sink_b)) =
+            (tree.frame_sink_id(tree.root()), tree.frame_sink_id(child))
+        else {
+            return false;
+        };
+        tree.url(child) == Some(b_url.as_str())
+            && !tree.has_speculative(child)
+            && tab.viz(|log| {
+                log.hierarchy.contains(&(sink_a, sink_b))
+                    && log.frame_counts.contains_key(&sink_a)
+                    && log.frame_counts.contains_key(&sink_b)
+            })
+    });
+    let tree = tab.contents.frame_tree();
+    let child = tree.children(tree.root())[0];
+    let sink_a = tree.frame_sink_id(tree.root()).unwrap();
+    let sink_b = tree.frame_sink_id(child).unwrap();
+    let main_sink = tab.contents.frame_sink_id();
+    // What Viz was told of as it is now.
+    let (sinks, hierarchy) = tab.viz(|log| {
+        let sinks: HashSet<Registration> = log
+            .processes
+            .iter()
+            .filter(|(sink, _)| !log.invalidated_sinks.contains(sink))
+            .map(|(&sink, &process)| Registration::Sink(sink, process))
+            .collect();
+        let hierarchy: HashSet<Registration> = log
+            .hierarchy
+            .iter()
+            .map(|&(parent, child)| Registration::Hierarchy(parent, child))
+            .collect();
+        (sinks, hierarchy)
+    });
+    assert!(
+        sinks
+            .iter()
+            .any(|r| matches!(r, Registration::Sink(s, _) if *s == main_sink))
+    );
+    let process_of = |sink| {
+        tab.viz(|log| log.processes.get(&sink).copied())
+            .expect("a sink of a process's")
+    };
+    let (process_a, process_b) = (process_of(sink_a), process_of(sink_b));
+    {
+        let mut log = tab.viz_log.lock().unwrap();
+        log.registrations.clear();
+        log.grants.clear();
+        log.frame_counts.clear();
+    }
+
+    tab.contents.gpu_process_started_again();
+    tab.hosts.gpu_process_started_again();
+    tab.wait_for(|tab| {
+        tab.viz(|log| {
+            log.frame_counts.contains_key(&sink_a) && log.frame_counts.contains_key(&sink_b)
+        })
+    });
+    let (registrations, grants) = tab.viz(|log| (log.registrations.clone(), log.grants.clone()));
+    let told_sinks = registrations
+        .iter()
+        .take_while(|r| matches!(r, Registration::Sink(..)))
+        .count();
+    let (told_sinks, told_hierarchy) = registrations.split_at(told_sinks);
+    assert_eq!(told_sinks.len(), sinks.len(), "{registrations:?}");
+    assert_eq!(told_sinks.iter().copied().collect::<HashSet<_>>(), sinks);
+    assert_eq!(told_hierarchy.len(), hierarchy.len(), "{registrations:?}");
+    assert_eq!(
+        told_hierarchy.iter().copied().collect::<HashSet<_>>(),
+        hierarchy
+    );
+    if multi_process {
+        // Each process's sinks, then what they may embed.
+        let of = |process| -> Vec<SinkGrant> {
+            grants
+                .iter()
+                .filter(|(p, _)| *p == process)
+                .map(|(_, grant)| *grant)
+                .collect()
+        };
+        let grants_a = of(process_a);
+        assert_eq!(
+            grants_a.first(),
+            Some(&SinkGrant::Own(sink_a)),
+            "{grants_a:?}"
+        );
+        assert!(
+            grants_a.iter().any(
+                |grant| matches!(grant, SinkGrant::Embed { parent, child, .. }
+                    if *parent == sink_a && *child == sink_b)
+            ),
+            "{grants_a:?}"
+        );
+        assert_eq!(of(process_b), [SinkGrant::Own(sink_b)]);
+    } else {
+        // A renderer in the browser's process has nothing Viz checks.
+        assert_eq!(grants, []);
+    }
+    assert!(!tab.contents.is_crashed());
+    tab.shutdown();
+}
+
+#[test]
+fn a_gpu_process_started_again_is_told_the_tab_again_in_process() {
+    run_a_gpu_process_started_again_is_told_the_tab_again(in_process_launcher(), false);
+}
+
+#[test]
+fn a_gpu_process_started_again_is_told_the_tab_again_multi_process() {
+    run_a_gpu_process_started_again_is_told_the_tab_again(as_a_process(), true);
+}
+
 /// `A -> B1` + `A -> B2`: two cross-site iframes of the same site share ONE
 /// process (same `RendererId` and same OS PID), with zero extra processes.
 fn run_two_same_site_iframes_share_process(launcher: RendererLauncher, multi_process: bool) {
@@ -902,6 +1058,30 @@ fn a_renderer_process_tells_viz_the_epoch_it_acknowledged() {
         told_browser > acked && told_viz(tab) == told_browser
     });
     assert_eq!(tab.hosts.len(), 1);
+
+    // Acknowledged, the inner frame's sink is no more to be told a GPU
+    // process started again: the main frame's is. (Told before the
+    // renderer, whose context is lost, draws again.)
+    let main_sink = tab
+        .contents
+        .frame_tree()
+        .frame_sink_id(tab.contents.frame_tree().root())
+        .unwrap();
+    {
+        let mut log = tab.viz_log.lock().unwrap();
+        log.grants.clear();
+        log.frame_counts.clear();
+    }
+    tab.contents.gpu_process_started_again();
+    tab.hosts.gpu_process_started_again();
+    tab.wait_for(|tab| tab.viz(|log| log.frame_counts.contains_key(&main_sink)));
+    let told = tab.viz(|log| log.grants.clone());
+    assert_eq!(told.first(), Some(&(process, SinkGrant::Own(main_sink))));
+    assert!(
+        told.iter()
+            .all(|(p, grant)| *p == process && !matches!(grant, SinkGrant::Retire { .. })),
+        "{told:?}"
+    );
     tab.shutdown();
 }
 

@@ -448,8 +448,21 @@ impl CompositorRunner {
                 }
                 CompositorTask::Barrier(on_done) => on_done(),
                 CompositorTask::Exit => break,
-                // Each is a local root's: a context lost too comes to each
-                // by its own frame sink.
+                // The process's own: a GPU process was started in place of
+                // one gone, and every local root's frame sink was lost with
+                // it (as each of Chromium's sees its own connection to the
+                // GPU process close). One not initialized yet makes its
+                // frame sink on the new one.
+                CompositorTask::External(Routed {
+                    local_root: None,
+                    msg: CompositorMsg::ContextLost,
+                }) => {
+                    for proxy in proxies.values_mut() {
+                        proxy.did_lose_layer_tree_frame_sink();
+                    }
+                }
+                // Each other is a local root's: a context lost that is one
+                // GPU device's comes to each by its own frame sink.
                 CompositorTask::External(Routed {
                     local_root: None,
                     msg,
@@ -1186,9 +1199,7 @@ mod tests {
             Ok(ToViz::NeedsBeginFrame(false))
         );
 
-        // A context lost goes to its local root alone; one for no local
-        // root is dropped.
-        viz_sender.send(None, CompositorMsg::ContextLost).unwrap();
+        // A context lost goes to its local root alone.
         viz_sender
             .send(Some(root_b), CompositorMsg::ContextLost)
             .unwrap();
@@ -1197,13 +1208,28 @@ mod tests {
             Ok(ToViz::NeedsBeginFrame(true))
         );
         assert!(viz_a.try_recv().is_err(), "root A's context isn't lost");
-        viz_sender
-            .send(Some(root_a), CompositorMsg::ContextLost)
-            .unwrap();
+        // One for no local root is every local root's: a GPU process was
+        // started in place of one gone.
+        viz_sender.send(None, CompositorMsg::ContextLost).unwrap();
         assert_eq!(
             viz_a.recv_timeout(TIMEOUT),
             Ok(ToViz::NeedsBeginFrame(true))
         );
+        assert_eq!(
+            viz_b.recv_timeout(TIMEOUT),
+            Ok(ToViz::NeedsBeginFrame(true))
+        );
+        // Anything else for no local root is no one's.
+        viz_sender
+            .send(
+                None,
+                CompositorMsg::BeginFrame(BeginFrameArgs {
+                    sequence: 3,
+                    frame_time: 40.0,
+                    interval_ms: DEFAULT_BEGIN_FRAME_INTERVAL_MS,
+                }),
+            )
+            .unwrap();
 
         // Shutting down root A removes only root A; late messages for root A
         // are silently ignored while root B keeps running normally.

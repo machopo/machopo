@@ -173,7 +173,7 @@ pub(crate) enum GpuError {
     /// next may fit.
     OutOfMemory,
     /// wgpu's or the driver's own: the device is taken as lost, and the
-    /// next draw makes another, as `about:gpucrash` does.
+    /// next draw makes another, as `about:gpulost` does.
     Internal,
 }
 
@@ -576,7 +576,7 @@ impl GpuContext {
         self.lost.load(Ordering::Acquire)
     }
 
-    /// Loses the device as a driver reset would (`about:gpucrash`): every
+    /// Loses the device as a driver reset would (`about:gpulost`): every
     /// renderer on it makes a new one at its next draw.
     pub(crate) fn lose(&self) {
         self.device.destroy();

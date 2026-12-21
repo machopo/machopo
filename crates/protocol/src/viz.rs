@@ -1126,8 +1126,9 @@ pub enum DisplayMsg {
     SetBackgroundColor(Color),
     /// Draw again even without new frames (e.g. the window was exposed).
     ForceRedraw,
-    /// Loses the GPU device, as a driver reset would: `about:gpucrash`
-    /// (Chromium's `chrome://gpucrash`, which crashes the GPU process).
+    /// Loses the GPU device, as a driver reset would: `about:gpulost`
+    /// (Chromium has no such URL; its `chrome://gpucrash` crashes the GPU
+    /// process, as `about:gpucrash` does).
     LoseContext,
     /// A copy of the next frame drawn, even if nothing changed
     /// (`viz::Surface::RequestCopyOfOutput`, which DevTools' screenshots
@@ -1449,6 +1450,13 @@ pub enum SinkGrant {
     },
     /// `parent`'s frames may embed none of what they could, as of `epoch`.
     RevokeAllEmbeds { parent: FrameSinkId, epoch: u64 },
+    /// Viz is in a GPU process started again: `parent`'s revocations are
+    /// as of `epoch`, and what they were is unknown here (the browser told
+    /// the process gone). A frame of `parent`'s that says it was drawn
+    /// before (it may have been on its way as one was) and embeds what
+    /// Viz wasn't let it is dropped, not the process's bad message; one
+    /// drawn as of `epoch` or after is checked as any is.
+    Restored { parent: FrameSinkId, epoch: u64 },
     /// The browser let go of the process: it grants nothing more.
     HostGone,
     /// The channel the process's messages to Viz came by is over (its
@@ -1520,15 +1528,31 @@ pub enum VizMsg {
 /// that comes with a sink (`VizMsg::RegisterFrameSinkId`) doesn't cross: it
 /// stays in the browser, in the table the GPU process's messages for the
 /// sink's client are taken to by ([`FrameSinkClients`]).
+///
+/// Every copy sends by one way, which they share: a GPU process gone and
+/// another started in its place, the way is changed once
+/// ([`Self::bind_over`]; Chromium's `HostFrameSinkManager` binds its one
+/// remote to the new process), and whoever holds a copy sends there from
+/// then on without being told.
+// The copies are held on the browser's UI thread, its IO thread and the
+// thread its display ticks on, and the way is changed only as a GPU
+// process is started again, on the UI thread: a read lock a message, which
+// nothing but that change ever waits for. A send doesn't wait while it
+// holds it (a channel queues what it can't write), so neither does the
+// change for long.
 #[derive(Clone)]
-pub struct VizSender(VizWay);
+pub struct VizSender(Arc<std::sync::RwLock<VizWay>>);
 
-#[derive(Clone)]
 enum VizWay {
     Queue(crossbeam_channel::Sender<VizMsg>),
     Channel {
         link: ChannelLink,
         clients: FrameSinkClients,
+    },
+    /// Viz has gone for good: a GPU process (`process`), or threads of
+    /// the browser's.
+    Gone {
+        process: bool,
     },
 }
 
@@ -1536,12 +1560,61 @@ impl VizSender {
     /// Over the channel to a GPU process whose end `link` is; the clients'
     /// ends it is sent go to `clients`.
     pub fn over(link: ChannelLink, clients: FrameSinkClients) -> Self {
-        Self(VizWay::Channel { link, clients })
+        Self::by(VizWay::Channel { link, clients })
     }
 
-    /// Whether Viz is a GPU process of its own.
+    fn by(way: VizWay) -> Self {
+        Self(Arc::new(std::sync::RwLock::new(way)))
+    }
+
+    fn way(&self) -> std::sync::RwLockReadGuard<'_, VizWay> {
+        // A thread that panicked holding it left a whole way: it is
+        // changed by one assignment.
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Viz is in another GPU process from now on, whose channel's end
+    /// `link` is, the clients' ends it is sent going to `clients`: every
+    /// copy sends there. What was sent the one before that hadn't got
+    /// there is lost with it.
+    pub fn bind_over(&self, link: ChannelLink, clients: FrameSinkClients) {
+        let mut way = self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *way = VizWay::Channel { link, clients };
+    }
+
+    /// Viz has gone for good (the browser shut it down, or no GPU process
+    /// is started in place of one gone): every copy's send fails from now
+    /// on, and nothing it sends waits anywhere.
+    pub fn unbind(&self) {
+        let mut way = self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let process = matches!(
+            *way,
+            VizWay::Channel { .. } | VizWay::Gone { process: true }
+        );
+        *way = VizWay::Gone { process };
+    }
+
+    /// Whether Viz is a GPU process of its own, or was, gone for good.
     pub fn is_process(&self) -> bool {
-        matches!(self.0, VizWay::Channel { .. })
+        matches!(
+            *self.way(),
+            VizWay::Channel { .. } | VizWay::Gone { process: true }
+        )
+    }
+
+    /// Whether Viz takes a display's ticks the browser forwards it
+    /// ([`Self::send_vsync`]): it is in a GPU process, which may have gone
+    /// with another started in its place, but not for good.
+    pub fn takes_vsync(&self) -> bool {
+        matches!(*self.way(), VizWay::Channel { .. })
     }
 
     /// With Viz in a GPU process: a renderer process's channel to it
@@ -1556,7 +1629,8 @@ impl VizSender {
         process: ChildProcessId,
         renderer: &ChannelLink,
     ) -> Option<ipc::channel_end::ChannelEnd<ipc::platform::Channel>> {
-        let VizWay::Channel { link, .. } = &self.0 else {
+        let way = self.way();
+        let VizWay::Channel { link, .. } = &*way else {
             return None;
         };
         let (gpu_end, renderer_end) = link.channel_ends(renderer)?;
@@ -1577,11 +1651,26 @@ impl VizSender {
     /// themselves, and there is no such message: it is refused. Fails as
     /// [`Self::send`] does once Viz has gone.
     pub fn send_vsync(&self, tick: crate::gpu_channel::VSyncTick) -> Result<(), SendError> {
-        match &self.0 {
+        match &*self.way() {
             VizWay::Queue(_) => Err(SendError::Refused),
             VizWay::Channel { link, .. } => {
                 send_over(link, crate::gpu_channel::to_gpu::VSYNC, &tick)
             }
+            VizWay::Gone { .. } => Err(SendError::Gone),
+        }
+    }
+
+    /// Asks the GPU process to do what a debug URL says
+    /// (`crate::gpu_channel::to_gpu::DEBUG`; Chromium's `GpuService`'s
+    /// `Crash` and `Hang`). Viz threads of the browser's are the browser's
+    /// own: it is refused.
+    pub fn debug_gpu_process(&self, debug: crate::gpu_channel::GpuDebug) -> Result<(), SendError> {
+        match &*self.way() {
+            VizWay::Queue(_) => Err(SendError::Refused),
+            VizWay::Channel { link, .. } => {
+                send_over(link, crate::gpu_channel::to_gpu::DEBUG, &debug)
+            }
+            VizWay::Gone { .. } => Err(SendError::Gone),
         }
     }
 
@@ -1594,7 +1683,8 @@ impl VizSender {
     /// message Viz tells the client finds it, and let go when the sink is
     /// invalidated.
     pub fn send(&self, msg: VizMsg) -> Result<(), SendError> {
-        match &self.0 {
+        match &*self.way() {
+            VizWay::Gone { .. } => Err(SendError::Gone),
             VizWay::Queue(viz) => viz.send(msg).map_err(|_| SendError::Gone),
             VizWay::Channel { link, clients } => {
                 let invalidated = match &msg {
@@ -1631,15 +1721,16 @@ impl VizSender {
 /// Viz as threads of the browser's process, whose queue `viz` is.
 impl From<crossbeam_channel::Sender<VizMsg>> for VizSender {
     fn from(viz: crossbeam_channel::Sender<VizMsg>) -> Self {
-        Self(VizWay::Queue(viz))
+        Self::by(VizWay::Queue(viz))
     }
 }
 
 impl std::fmt::Debug for VizSender {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self.0 {
+        f.write_str(match *self.way() {
             VizWay::Queue(_) => "VizSender(queue)",
             VizWay::Channel { .. } => "VizSender(channel)",
+            VizWay::Gone { .. } => "VizSender(gone)",
         })
     }
 }
@@ -1668,7 +1759,9 @@ impl FrameSinkClients {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn insert(&self, sink: FrameSinkId, client: FrameSinkClient) {
+    /// Keeps `client` for `sink`: as a sink is registered by a way to a GPU
+    /// process ([`VizSender::send`]), or by what stands in for one.
+    pub fn insert(&self, sink: FrameSinkId, client: FrameSinkClient) {
         self.clients().insert(sink, client);
     }
 
@@ -2904,5 +2997,38 @@ mod tests {
         let mut huge_deadline = page();
         huge_deadline.metadata.deadline_in_frames = MAX_ACTIVATION_DEADLINE_IN_FRAMES + 1;
         refused(&huge_deadline, InvalidFrameSinkMsg::InvalidActivationSync);
+    }
+
+    /// Every copy of the way to Viz goes as one: gone for good, each
+    /// copy's send fails at once, and nothing it sends waits anywhere.
+    /// Viz in the browser's threads stays no GPU process, and takes no
+    /// ticks or debug requests the browser would forward a GPU process.
+    #[test]
+    fn a_way_to_viz_gone_for_good_is_gone_for_every_copy() {
+        let (to_viz, viz) = crossbeam_channel::unbounded();
+        let way = VizSender::from(to_viz);
+        let copy = way.clone();
+        let sink = FrameSinkId {
+            client_id: 1,
+            sink_id: 1,
+        };
+        assert_eq!(copy.send(VizMsg::InvalidateFrameSinkId(sink)), Ok(()));
+        assert!(viz.try_recv().is_ok());
+        assert_eq!(
+            copy.debug_gpu_process(crate::gpu_channel::GpuDebug::Crash),
+            Err(SendError::Refused)
+        );
+        way.unbind();
+        assert_eq!(
+            copy.send(VizMsg::InvalidateFrameSinkId(sink)),
+            Err(SendError::Gone)
+        );
+        assert!(viz.try_recv().is_err());
+        assert!(!copy.is_process());
+        assert!(!copy.takes_vsync());
+        assert_eq!(
+            copy.debug_gpu_process(crate::gpu_channel::GpuDebug::Crash),
+            Err(SendError::Gone)
+        );
     }
 }

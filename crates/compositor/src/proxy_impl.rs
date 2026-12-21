@@ -378,7 +378,12 @@ impl ProxyImpl {
         if self.commit_deadline.is_some() {
             self.commit_deadline = Some(Instant::now());
         }
-        self.update_needs_begin_frame();
+        // Its sink may be another's, in a GPU process started again, which
+        // was never asked for `BeginFrame`s: it is told again either way
+        // (Chromium's new `LayerTreeFrameSink` is asked afresh).
+        let needs = self.wants_begin_frame();
+        self.needs_begin_frame = needs;
+        self.host_impl.frame_sink().set_needs_begin_frame(needs);
     }
 
     /// The sink in Viz its frames go to, if Viz's messages for it come
@@ -1099,7 +1104,16 @@ impl ProxyImpl {
     /// main frames, the main thread has scrolling to get or confirm, or
     /// something waits to be drawn. Sent only when it changes.
     fn update_needs_begin_frame(&mut self) {
-        let needs = self.visible
+        let needs = self.wants_begin_frame();
+        if needs != self.needs_begin_frame {
+            self.needs_begin_frame = needs;
+            self.host_impl.frame_sink().set_needs_begin_frame(needs);
+        }
+    }
+
+    /// Whether it wants `BeginFrame`s now ([`Self::update_needs_begin_frame`]).
+    fn wants_begin_frame(&self) -> bool {
+        self.visible
             && (self.needs_begin_main_frame
                 || self.host_impl.scroll_needs_main_frame()
                 || self.host_impl.has_active_scroll_animations()
@@ -1107,11 +1121,7 @@ impl ProxyImpl {
                 || self.needs_redraw
                 || self
                     .begin_frame_observers
-                    .wants_begin_frame(self.wait_for_all_pipeline_stages_before_draw));
-        if needs != self.needs_begin_frame {
-            self.needs_begin_frame = needs;
-            self.host_impl.frame_sink().set_needs_begin_frame(needs);
-        }
+                    .wants_begin_frame(self.wait_for_all_pipeline_stages_before_draw))
     }
 }
 

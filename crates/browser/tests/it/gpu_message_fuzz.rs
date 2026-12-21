@@ -24,8 +24,8 @@
 use std::sync::{Arc, OnceLock};
 
 use browser::{
-    BadMessageReason, ContentsEvent, GpuHost, GpuLauncher, NetworkContextParams, Profile,
-    StoragePartition,
+    BadMessageReason, ContentsEvent, GpuHost, GpuHostOutcome, GpuLauncher, NetworkContextParams,
+    Profile, StoragePartition,
 };
 use crossbeam_channel::{Receiver, unbounded};
 use ipc::codec::{self, NoRegions};
@@ -48,6 +48,9 @@ pub struct Outcome {
     pub refused: Option<BadMessage>,
     /// How many of the copies the browser asked for came with pixels.
     pub copies: usize,
+    /// How many times a GPU process that ran and went was started again,
+    /// and told again what the browser told the one gone.
+    pub started_again: usize,
     /// Whether Viz failed (it said so, or its process went or was
     /// refused): machopo ends.
     pub failed: bool,
@@ -113,13 +116,7 @@ impl Browser {
         // What the embedder does with a tab it shows: registers its first
         // sink with Viz, and sizes it.
         let contents = &mut tab.web_contents;
-        gpu.viz()
-            .send(VizMsg::RegisterFrameSinkId(
-                contents.frame_sink_id(),
-                contents.frame_sink_process(),
-                contents.frame_sink_client(),
-            ))
-            .expect("Viz's queue is read");
+        contents.register_frame_sink();
         contents.resize(gfx::Size::new(1000, 1000), 1.0);
         tab.settle();
         let mut browser = Self {
@@ -169,11 +166,17 @@ impl Browser {
                 (None, ContentsEvent::HitTestRegions(regions)) => {
                     self.tab.web_contents.set_hit_test_regions(regions);
                 }
-                (None, ContentsEvent::Gpu(event)) => {
-                    if self.gpu.on_event(event).is_some() {
-                        self.outcome.failed = true;
+                (None, ContentsEvent::Gpu(event)) => match self.gpu.on_event(event) {
+                    GpuHostOutcome::Nothing => {}
+                    // What the embedder does: tells the new one again what
+                    // the tab and its renderers told the one gone.
+                    GpuHostOutcome::StartedAgain => {
+                        self.outcome.started_again += 1;
+                        self.tab.web_contents.gpu_process_started_again();
+                        self.tab.hosts.gpu_process_started_again();
                     }
-                }
+                    GpuHostOutcome::Failed(_) => self.outcome.failed = true,
+                },
                 // A renderer's bad message: the tab's, if it is the
                 // tab's renderer (the embedder asks each tab it is in).
                 (None, event @ ContentsEvent::BadMessage { .. }) => self.tab.take(event),

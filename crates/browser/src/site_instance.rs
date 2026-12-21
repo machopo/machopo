@@ -1253,6 +1253,17 @@ impl RenderProcessHosts {
             && epoch <= hosted.frame_lifecycle_epoch
         {
             let _ = hosted.retired_roots.ack_up_to(epoch);
+            hosted.host.ack_retired_sinks(epoch);
+        }
+    }
+
+    /// A GPU process is started in place of one gone, after the tabs told
+    /// it their sinks again: each renderer process's grants are told it
+    /// again, and each renderer draws all again
+    /// ([`RenderProcessHost::gpu_process_started_again`]).
+    pub fn gpu_process_started_again(&mut self) {
+        for hosted in self.hosts.values_mut() {
+            hosted.host.gpu_process_started_again();
         }
     }
 

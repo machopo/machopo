@@ -8,6 +8,7 @@ use gfx::{PointF, RectF, Size, SizeF};
 use ipc::TimeTicks;
 use protocol::content_security_policy::WireCspViolation;
 use protocol::control_channel::SendError;
+use protocol::gpu_channel::GpuDebug;
 use protocol::input::{ClipboardToken, InputEvent};
 use protocol::network::{
     BlockedByResponseReason, CompletionStatus, LoadFlags, LoadResult, NetError, NetErrorCode,
@@ -47,6 +48,7 @@ use crate::frame_tree::{
 use crate::fullscreen::{FullscreenAction, FullscreenCoordinator, FullscreenTransition};
 use crate::gpu_host::GpuHostEvent;
 use crate::hang_monitor::Overdue;
+use crate::host_frame_sinks::HostFrameSinks;
 use crate::input_router::{INTERACTIVE_ASK_TIMEOUT, InputHost, InputRouter};
 use crate::navigation_controller::{
     HistoryLoad, NavigationController, NavigationType, SavedHistoryState,
@@ -459,8 +461,11 @@ pub struct WebContents {
     sink_ids: SequenceNumber<u32>,
     /// The profile's storage: its network context and its `localStorage`.
     partition: StoragePartition,
-    /// For the debug URLs that act on Viz.
+    /// For the debug URLs that act on Viz, and the tab's sinks.
     viz: VizSender,
+    /// What the tab told Viz of its sinks, to tell a GPU process started
+    /// again.
+    frame_sinks: HostFrameSinks,
     local_surface_id_allocator: ParentLocalSurfaceIdAllocator,
     visual_properties: VisualProperties,
     /// Latest interactive `(viewport_size, device_scale_factor)` deferred while
@@ -1709,6 +1714,7 @@ impl WebContents {
             sink_ids,
             partition,
             viz,
+            frame_sinks: HostFrameSinks::default(),
             navigation_ids: SequenceNumber::starting_at(1),
             document_navigation_id: 0,
             controller: NavigationController::default(),
@@ -1927,6 +1933,7 @@ impl WebContents {
             sink_ids,
             partition,
             viz,
+            frame_sinks: HostFrameSinks::default(),
             navigation_ids: SequenceNumber::starting_at(1),
             document_navigation_id: 0,
             controller: NavigationController::default(),
@@ -2099,6 +2106,27 @@ impl WebContents {
         self.main_handle().frame_sink_client()
     }
 
+    /// Registers the main frame's sink with Viz ([`Self::frame_sink_id`],
+    /// [`Self::frame_sink_process`], [`Self::frame_sink_client`]), as the
+    /// embedder does once it has made the tab (Chromium's
+    /// `RenderWidgetHostViewBase` registers its `FrameSinkId` as it is
+    /// made). The tab registers the sinks of renderers launched after
+    /// itself.
+    pub fn register_frame_sink(&mut self) {
+        let sink = self.frame_sink_id();
+        let process = self.frame_sink_process();
+        let client = self.frame_sink_client();
+        self.frame_sinks.register(&self.viz, sink, process, client);
+    }
+
+    /// A GPU process is started in place of one gone: it is told the
+    /// tab's sinks again, and which embeds which, as the one gone was told
+    /// (Chromium's `HostFrameSinkManager::RegisterAfterConnectionLoss`).
+    /// Before the renderers' grants are told it again.
+    pub fn gpu_process_started_again(&self) {
+        self.frame_sinks.tell_again(&self.viz);
+    }
+
     /// The surface the tab's frames go to, for the embedder to show
     /// (`RenderWidgetHostViewAura`'s `SurfaceId`, embedded by the browser's
     /// compositor with a `SurfaceLayer`).
@@ -2236,19 +2264,26 @@ impl WebContents {
     /// new history entry. Returns at once; the response is committed in
     /// the renderer when it arrives, from the network thread. A failed
     /// load commits an error page (see [`loader`](crate::loader)).
-    /// A debug URL (`about:gpucrash`) is handled instead, and nothing is
-    /// navigated.
+    /// A debug URL (`about:gpucrash`, `about:gpulost`, `about:crash`) is
+    /// handled instead, and nothing is navigated.
     pub fn navigate(&mut self, hosts: &mut RenderProcessHosts, url: impl Into<String>) {
         let peers = &mut Peers::none();
         let url = url.into();
         match debug_url(&url) {
-            Some(DebugUrl::GpuCrash) => {
+            Some(DebugUrl::GpuCrash) => match self.viz.debug_gpu_process(GpuDebug::Crash) {
+                Ok(()) => tracing::warn!(url, "crashing the GPU process"),
+                // Viz is the browser's threads: the browser crashing would
+                // be worse than nothing.
+                Err(SendError::Refused) => {
+                    tracing::warn!(url, "no GPU process to crash: Viz is the browser's threads");
+                }
+                Err(SendError::Gone) => tracing::warn!(url, "no GPU process to crash: it has gone"),
+            },
+            Some(DebugUrl::GpuLost) => {
                 tracing::warn!(url, "losing the GPU device");
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "legacy unhandled send result"
-                )]
-                let _ = self.viz.send(VizMsg::Display(DisplayMsg::LoseContext));
+                if let Err(error) = self.viz.send(VizMsg::Display(DisplayMsg::LoseContext)) {
+                    tracing::warn!(url, ?error, "no GPU device to lose: Viz has gone");
+                }
             }
             Some(DebugUrl::Crash) => {
                 tracing::warn!(url, "ending the renderer");
@@ -4092,11 +4127,7 @@ impl WebContents {
             }
             if let Some(sink) = child_root.frame_sink_id {
                 hosts.revoke_all_embeds(child_root.renderer_id(), sink);
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "legacy unhandled send result"
-                )]
-                let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(sink));
+                self.frame_sinks.invalidate(&self.viz, sink);
             }
             if let Some(released) =
                 hosts.release_local_root(&child_root.site_instance, child_root.local_root)
@@ -4206,26 +4237,17 @@ impl WebContents {
             let deadline = now.checked_add(Self::FALLBACK_SINK_TIMEOUT).unwrap_or(now);
             self.fallback_sink = Some((old_surface, deadline));
         } else {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "legacy unhandled send result"
-            )]
-            let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(old_sink));
+            self.frame_sinks.invalidate(&self.viz, old_sink);
         }
         self.sink_drawn = false;
         // Register the new sink with Viz strictly after invalidating the old
         // sink and strictly before `CreateLocalRoot` so the renderer's first
         // `SetNeedsBeginFrame` or `SubmitCompositorFrame` can never beat
         // `RegisterFrameSinkId` and be dropped by Viz.
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "legacy unhandled send result"
-        )]
-        let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
-            frame_sink_id,
-            self.frame_sink_process(),
-            self.frame_sink_client(),
-        ));
+        let process = self.frame_sink_process();
+        let client = self.frame_sink_client();
+        self.frame_sinks
+            .register(&self.viz, frame_sink_id, process, client);
         if let Some(host) = hosts.host_mut(&new_instance) {
             let _ = host.create_local_root(init);
         }
@@ -5963,20 +5985,10 @@ impl WebContents {
                         );
                     }
                 }
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "legacy unhandled send result"
-                )]
-                let _ = self.viz.send(VizMsg::UnregisterFrameSinkHierarchy {
-                    parent: parent_sink,
-                    child: sink,
-                });
+                self.frame_sinks
+                    .unregister_hierarchy(&self.viz, parent_sink, sink);
             }
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "legacy unhandled send result"
-            )]
-            let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(sink));
+            self.frame_sinks.invalidate(&self.viz, sink);
             self.viz_frame_tokens.remove(&sink);
         }
         self.drop_visual_state_waits_for_local_root(host.local_root);
@@ -6392,15 +6404,12 @@ impl WebContents {
         // Register the subframe sink with Viz strictly before `CreateLocalRoot`
         // so the renderer's first `SetNeedsBeginFrame` or `SubmitCompositorFrame`
         // can never beat `RegisterFrameSinkId` and be dropped by Viz.
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "legacy unhandled send result"
-        )]
-        let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
+        self.frame_sinks.register(
+            &self.viz,
             frame_sink_id,
             handle.id().child_process_id(),
             handle.frame_sink_client(),
-        ));
+        );
         let handle = hosts
             .host_mut(&target_instance)?
             .create_local_root(LocalRootInit {
@@ -6589,14 +6598,11 @@ impl WebContents {
                         return;
                     }
                 };
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "legacy unhandled send result"
-                )]
-                let _ = self.viz.send(VizMsg::RegisterFrameSinkHierarchy {
-                    parent: embedder_sink,
-                    child: surface_id.frame_sink_id,
-                });
+                self.frame_sinks.register_hierarchy(
+                    &self.viz,
+                    embedder_sink,
+                    surface_id.frame_sink_id,
+                );
                 parent_host.handle.send(RendererMsg::SetRemoteFrameSurface {
                     remote: proxy.token,
                     surface_id: Some(surface_id),
@@ -7314,13 +7320,8 @@ impl WebContents {
     /// Viz forgets the sink shown in the tab's renderer's place, if one is.
     fn forget_fallback(&mut self) {
         if let Some((fallback, _)) = self.fallback_sink.take() {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "legacy unhandled send result"
-            )]
-            let _ = self
-                .viz
-                .send(VizMsg::InvalidateFrameSinkId(fallback.frame_sink_id));
+            self.frame_sinks
+                .invalidate(&self.viz, fallback.frame_sink_id);
         }
     }
 
@@ -13658,20 +13659,10 @@ impl WebContents {
                                 );
                             }
                         }
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "legacy unhandled send result"
-                        )]
-                        let _ = self.viz.send(VizMsg::UnregisterFrameSinkHierarchy {
-                            parent: parent_sink,
-                            child: sink,
-                        });
+                        self.frame_sinks
+                            .unregister_hierarchy(&self.viz, parent_sink, sink);
                     }
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "legacy unhandled send result"
-                    )]
-                    let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(sink));
+                    self.frame_sinks.invalidate(&self.viz, sink);
                     self.viz_frame_tokens.remove(&sink);
                 }
                 self.drop_visual_state_waits_for_local_root(local_root);
@@ -13743,11 +13734,7 @@ impl WebContents {
                 continue;
             }
             if let Some(sink) = child_root.frame_sink_id {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "legacy unhandled send result"
-                )]
-                let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(sink));
+                self.frame_sinks.invalidate(&self.viz, sink);
             }
             if let Some(released) =
                 hosts.release_local_root(&child_root.site_instance, child_root.local_root)
@@ -13775,14 +13762,7 @@ impl WebContents {
         // browser's own, and the next renderer draws on a sink of its own.
         // Nor does what it drew stand for the page as that one starts.
         let crashed_sink = self.main_frame_sink_id();
-        if self
-            .viz
-            .send(VizMsg::InvalidateFrameSinkId(crashed_sink))
-            .is_err()
-        {
-            // Viz's channel ends only as the browser does.
-            tracing::debug!(?crashed_sink, "Viz gone before the sink it drew");
-        }
+        self.frame_sinks.invalidate(&self.viz, crashed_sink);
         self.sink_drawn = false;
         let root_host = self.frame_tree.root_host_mut();
         root_host.crashed = true;
@@ -13833,11 +13813,7 @@ impl WebContents {
         let mut ending = RenderersEnding(Vec::new());
         for host_ref in local_roots {
             if let Some(sink) = host_ref.frame_sink_id {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "legacy unhandled send result"
-                )]
-                let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(sink));
+                self.frame_sinks.invalidate(&self.viz, sink);
             }
             if let Some(mut host) =
                 hosts.release_local_root(&host_ref.site_instance, host_ref.local_root)
@@ -13908,11 +13884,7 @@ impl WebContents {
         let proxies = self.frame_tree.all_proxies();
         for host_ref in local_roots {
             if let Some(sink) = host_ref.frame_sink_id {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "legacy unhandled send result"
-                )]
-                let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(sink));
+                self.frame_sinks.invalidate(&self.viz, sink);
             }
             let gave_up = hosts
                 .release_local_root(&host_ref.site_instance, host_ref.local_root)

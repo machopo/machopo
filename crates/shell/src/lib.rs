@@ -121,7 +121,8 @@ pub fn gpu_main(_: GpuStart) -> u8 {
 }
 
 /// Viz as a GPU process of its own, `executable` started again as one
-/// ([`GPU_PROCESS_SWITCH`]), drawing into `output`, ticked by `vsync`'s
+/// ([`GPU_PROCESS_SWITCH`]), as often as one is in place of one gone,
+/// drawing into `output`, ticked by `vsync`'s
 /// display if there is one (it stays here and forwards its ticks). It
 /// enters its sandbox (unless the browser was told `--no-sandbox`), and
 /// has only the listed part of the browser's environment.
@@ -132,7 +133,7 @@ pub fn gpu_process_launcher(
 ) -> browser::GpuLauncher {
     browser::GpuLauncher::Process {
         start: Box::new(move || {
-            let mut command = std::process::Command::new(executable);
+            let mut command = std::process::Command::new(&executable);
             command.arg(GPU_PROCESS_SWITCH);
             gpu_sandbox::append_switches(&mut command);
             gpu_sandbox::limit_environment(&mut command);

@@ -23,7 +23,7 @@ use ipc::endpoint::{self, Endpoint, Handler, IoLoop, Link, LoopHandle, Platform,
 use ipc::platform::Channel;
 use protocol::frame_sink_channel::{self, TILE_REGION_LEN, TILE_REGIONS};
 use protocol::gpu_channel::{
-    self, GpuInit, GpuOutput, RendererChannel, ToClient, ToGpu, to_browser, to_gpu,
+    self, GpuDebug, GpuInit, GpuOutput, RendererChannel, ToClient, ToGpu, to_browser, to_gpu,
 };
 use protocol::message_name::Named;
 #[cfg(target_os = "macos")]
@@ -69,6 +69,23 @@ struct GpuChannel<P: Platform> {
     /// takes a display link's: not by its queue, but by a source of its
     /// VSync's own.
     vsync: Option<Sender<VSyncTick>>,
+}
+
+/// Ends this process abnormally, as a crash does (`chrome://gpucrash`'s
+/// `GpuServiceImpl::Crash`): nothing is unwound or flushed.
+fn crash() -> ! {
+    // Linux hands a process that aborts to whatever takes its core dumps
+    // first, and the process isn't over (its channel isn't closed) until
+    // that is done with its memory: half a minute and more on a machine
+    // that pipes them to a collector. A crash asked for has nothing in it
+    // to look at. If it can't be, the process still ends, only later.
+    #[cfg(target_os = "linux")]
+    if let Err(error) =
+        rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+    {
+        tracing::warn!(%error, "the crash can't skip the core dump");
+    }
+    std::process::abort()
 }
 
 /// A renderer process's channel, as the IO thread keeps it.
@@ -128,6 +145,12 @@ impl<P: Platform> Handler<P> for GpuChannel<P> {
                     tracing::trace!("a tick of the browser's display Viz doesn't take");
                 }
             }
+            to_gpu::DEBUG => match message.decode::<GpuDebug>()? {
+                GpuDebug::Crash => {
+                    tracing::warn!("the GPU process crashes, as the browser asked");
+                    crash();
+                }
+            },
             _ => return Err(BadMessage::Rejected),
         }
         Ok(())

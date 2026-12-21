@@ -965,6 +965,61 @@ fn the_toolbar_is_drawn_again_when_the_gpu_is_lost() {
     window.close();
 }
 
+/// A GPU process started in place of one gone is told the window's own
+/// sink again first, with the toolbar's client (what Viz tells it reaches
+/// the window's embedder), then what the window embeds; and the toolbar's
+/// tiles are rastered again for it and drawn as before.
+#[test]
+fn a_gpu_process_started_again_is_told_the_windows_sink_again() {
+    let server = server(&[("/", GREEN_PAGE)]);
+    let mut window = Window::open(Size::new(400, 300), 1.0);
+    window.load(&server.url("/"));
+    window.draw();
+    let rastered = window.toolbar_images;
+
+    window.view.gpu_process_started_again();
+    let told: Vec<VizMsg> = window.viz.try_iter().collect();
+    // In the order the browser said them; the renderer's thread sends
+    // its frames meanwhile.
+    let registered: Vec<&VizMsg> = told
+        .iter()
+        .filter(|msg| {
+            matches!(
+                msg,
+                VizMsg::RegisterFrameSinkId(..) | VizMsg::RegisterFrameSinkHierarchy { .. }
+            )
+        })
+        .collect();
+    match registered.first() {
+        Some(VizMsg::RegisterFrameSinkId(sink, process, client)) => {
+            assert_eq!(*sink, BROWSER_FRAME_SINK);
+            assert_eq!(*process, protocol::viz::ChildProcessId::BROWSER);
+            assert!(window.ui_context_lost.try_recv().is_err());
+            client.send(CompositorFrameSinkClientMsg::ContextLost);
+            window
+                .ui_context_lost
+                .try_recv()
+                .expect("the toolbar's client");
+        }
+        msg => panic!("not the window's sink first: {msg:?}"),
+    }
+    assert!(
+        matches!(
+            registered.get(1),
+            Some(VizMsg::RegisterFrameSinkHierarchy { parent, .. }) if *parent == BROWSER_FRAME_SINK
+        ),
+        "{registered:?}"
+    );
+    for msg in told {
+        window.viz_message(msg);
+    }
+    window.draw();
+    assert!(window.toolbar_images > rastered, "rastered again");
+    assert_eq!(window.pixel(1, TOOLBAR_Y as u32 + 1), TOOLBAR);
+    assert_eq!(window.pixel(1, 299), GREEN);
+    window.close();
+}
+
 #[test]
 fn clicks_in_the_page_are_below_the_toolbar() {
     let server = server(&[

@@ -32,6 +32,10 @@ trace_event.workspace = true
 crossbeam-channel.workspace = true
 vello_common.workspace = true
 
+# A GPU process told to crash leaves no core dump (`viz_main`).
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["process"] }
+
 [dev-dependencies]
 # What raster draws a filter as, for the filters drawn here to be held to.
 compositor_paint.workspace = true

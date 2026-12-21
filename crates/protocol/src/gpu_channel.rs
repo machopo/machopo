@@ -38,8 +38,10 @@ pub mod to_gpu {
     /// `BeginFrame`s, while Viz wants its ticks
     /// (`crate::viz::VizHostMsg::NeedsVSync`).
     pub const VSYNC: u32 = 3;
+    /// [`super::GpuDebug`]: what a debug URL asks of the GPU process.
+    pub const DEBUG: u32 = 4;
     /// How many there are.
-    pub const COUNT: u32 = 4;
+    pub const COUNT: u32 = 5;
 }
 
 /// The destinations at the browser's end: what the GPU process's messages
@@ -265,6 +267,15 @@ impl ToGpu {
 pub struct RendererChannel<P: Platform = Channel> {
     pub process: ChildProcessId,
     pub end: ChannelEnd<P>,
+}
+
+/// Browser -> GPU process (`to_gpu::DEBUG`): what a debug URL typed in the
+/// browser asks of the GPU process (Chromium's `GpuService`'s `Crash`, for
+/// `chrome://gpucrash`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub enum GpuDebug {
+    /// It crashes: it ends abnormally, there and then.
+    Crash,
 }
 
 /// GPU process -> browser: what Viz tells a sink's client

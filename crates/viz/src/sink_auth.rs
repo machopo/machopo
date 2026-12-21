@@ -29,6 +29,11 @@ struct ParentEmbedAuth {
     /// The latest revocation's number, as the browser gave it: a frame
     /// that says it was drawn after a later one can't be right.
     epoch: u64,
+    /// Viz is in a GPU process started again, told the revocations were
+    /// as of this ([`SinkGrant::Restored`]): what they were isn't known
+    /// here, so a frame drawn before it that embeds what Viz wasn't let it
+    /// may have been on its way as one was, and is dropped. 0 otherwise.
+    restored: u64,
     overflowed: bool,
 }
 
@@ -57,6 +62,10 @@ enum SinkDecision {
     /// It was on its way for a sink whose local root was going: dropped,
     /// not the renderer's bad message.
     DropRetired,
+    /// A frame drawn before a GPU process started again was told the
+    /// sink's revocations, which embeds what may have been revoked by one
+    /// of them: dropped, not the renderer's bad message, and not drawn.
+    DropBeforeRestored,
 }
 
 /// What the browser let one renderer process's sinks do.
@@ -109,6 +118,7 @@ impl SinkAuth {
                 .revoke_embed(parent, child, epoch)
                 .map_err(|()| past_limit)?,
             SinkGrant::RevokeAllEmbeds { parent, epoch } => self.revoke_all_embeds(parent, epoch),
+            SinkGrant::Restored { parent, epoch } => self.restore_embeds(parent, epoch),
             SinkGrant::HostGone => self.host_gone = true,
             SinkGrant::ChannelGone => self.channel_gone = true,
         }
@@ -206,6 +216,18 @@ impl SinkAuth {
         }
     }
 
+    /// `parent`'s revocations are as of `epoch`, told a GPU process
+    /// started again, which doesn't know what they were.
+    fn restore_embeds(&mut self, parent: FrameSinkId, epoch: u64) {
+        // As for an embed: only a sink the process has.
+        if !self.owned.contains(&parent) {
+            return;
+        }
+        let entry = self.embeds.entry(parent).or_default();
+        entry.epoch = entry.epoch.max(epoch);
+        entry.restored = entry.restored.max(epoch);
+    }
+
     fn validate_message(
         &mut self,
         frame_sink_id: FrameSinkId,
@@ -244,6 +266,12 @@ impl SinkAuth {
                 let active_ok = entry.is_some_and(|e| e.active.get(&child) == Some(&token));
                 let revoked_ok = entry.is_some_and(|e| e.revoked.contains(&(child, token)));
                 if !active_ok && !revoked_ok {
+                    // Drawn before the revocations a GPU process started
+                    // again was told of: what it embeds may be what one of
+                    // them revoked, which only the process gone knew.
+                    if entry.is_some_and(|e| embed_epoch < e.restored) {
+                        return Ok(SinkDecision::DropBeforeRestored);
+                    }
                     return Err(embeds_surface);
                 }
             }
@@ -312,7 +340,9 @@ impl SinkGrants {
                 }
                 match auth.validate_message(sink, &msg) {
                     Ok(SinkDecision::Forward) => Checked::Take(VizMsg::FrameSink(sink, msg)),
-                    Ok(SinkDecision::DropRetired) => Checked::Drop,
+                    Ok(SinkDecision::DropRetired | SinkDecision::DropBeforeRestored) => {
+                        Checked::Drop
+                    }
                     Err(bad) => refuse(auth, process, bad),
                 }
             }
@@ -537,6 +567,127 @@ mod tests {
             send(&mut grants, process, CHILD, begin_frame()),
             Done::Dropped
         );
+    }
+
+    /// In a GPU process started again, a sink's revocations are as of the
+    /// epoch the browser restores, and what they were isn't known: a frame
+    /// drawn before it that embeds what Viz wasn't let it (what one of
+    /// them may have revoked while the frame was on its way) is dropped,
+    /// not refused; one drawn as of it or after is checked as any is, and
+    /// may say it was drawn as late as it. A sink the process doesn't have
+    /// is restored nothing.
+    #[test]
+    fn a_frame_drawn_before_restored_revocations_is_dropped() {
+        for names in [Names::Quad, Names::HitTest, Names::Dependency] {
+            let mut grants = SinkGrants::default();
+            let restored = SinkGrant::Restored {
+                parent: PARENT,
+                epoch: 3,
+            };
+            assert_eq!(grant(&mut grants, PROCESS, restored), Done::Dropped);
+            assert_eq!(
+                send(&mut grants, PROCESS, PARENT, frame(None, names, 0)),
+                Done::Refused(PROCESS, FrameSinkBadMessage::UnknownFrameSink),
+                "restored before it was the process's: nothing"
+            );
+            // Had after: still restored nothing.
+            let late = ChildProcessId(7);
+            for given in [restored, SinkGrant::Own(PARENT)] {
+                assert_eq!(grant(&mut grants, late, given), Done::Dropped);
+            }
+            assert_eq!(
+                send(&mut grants, late, PARENT, frame(Some((CHILD, B)), names, 1)),
+                Done::Refused(late, EMBEDS_SURFACE),
+                "restored before it was the process's, had after: nothing"
+            );
+
+            let process = ChildProcessId(5);
+            for given in [
+                SinkGrant::Own(PARENT),
+                SinkGrant::Restored {
+                    parent: PARENT,
+                    epoch: 3,
+                },
+                SinkGrant::Embed {
+                    parent: PARENT,
+                    child: CHILD,
+                    token: A,
+                    epoch: 3,
+                },
+            ] {
+                assert_eq!(grant(&mut grants, process, given), Done::Dropped);
+            }
+            assert_eq!(
+                send(
+                    &mut grants,
+                    process,
+                    PARENT,
+                    frame(Some((CHILD, A)), names, 3)
+                ),
+                Done::Taken,
+                "drawn as late as the restored epoch"
+            );
+            assert_eq!(
+                send(
+                    &mut grants,
+                    process,
+                    PARENT,
+                    frame(Some((CHILD, A)), names, 1)
+                ),
+                Done::Taken,
+                "drawn before, embedding what it may"
+            );
+            assert_eq!(
+                send(
+                    &mut grants,
+                    process,
+                    PARENT,
+                    frame(Some((CHILD, B)), names, 2)
+                ),
+                Done::Dropped,
+                "drawn before, maybe embedding what was revoked"
+            );
+            assert_eq!(
+                send(
+                    &mut grants,
+                    process,
+                    PARENT,
+                    frame(Some((OTHER_CHILD, A)), names, 0)
+                ),
+                Done::Dropped
+            );
+            assert_eq!(
+                send(
+                    &mut grants,
+                    process,
+                    PARENT,
+                    frame(Some((CHILD, A)), names, 4)
+                ),
+                Done::Refused(process, EMBEDS_SURFACE),
+                "drawn after a revocation never made"
+            );
+
+            let process = ChildProcessId(6);
+            for given in [
+                SinkGrant::Own(PARENT),
+                SinkGrant::Restored {
+                    parent: PARENT,
+                    epoch: 3,
+                },
+            ] {
+                assert_eq!(grant(&mut grants, process, given), Done::Dropped);
+            }
+            assert_eq!(
+                send(
+                    &mut grants,
+                    process,
+                    PARENT,
+                    frame(Some((CHILD, FORGED)), names, 3)
+                ),
+                Done::Refused(process, EMBEDS_SURFACE),
+                "drawn as of the restored epoch, embedding what it wasn't let"
+            );
+        }
     }
 
     /// A sink's frame may embed, hit-test or wait for only a child's

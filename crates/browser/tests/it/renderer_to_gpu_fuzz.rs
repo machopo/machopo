@@ -389,7 +389,8 @@ pub fn run(data: &[u8]) -> Outcome {
                     }
                     SinkGrant::Embed { parent, .. }
                     | SinkGrant::RevokeEmbed { parent, .. }
-                    | SinkGrant::RevokeAllEmbeds { parent, .. } => parent.client_id != other,
+                    | SinkGrant::RevokeAllEmbeds { parent, .. }
+                    | SinkGrant::Restored { parent, .. } => parent.client_id != other,
                     SinkGrant::HostGone | SinkGrant::ChannelGone => false,
                 });
                 if let Some(grant) = made

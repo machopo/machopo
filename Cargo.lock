@@ -6390,6 +6390,7 @@ dependencies = [
  "pollster",
  "protocol",
  "raster",
+ "rustix 1.1.5",
  "serde",
  "trace_event",
  "tracing",

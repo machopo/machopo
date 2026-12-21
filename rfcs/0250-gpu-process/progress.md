@@ -16,7 +16,7 @@
 | 3b macOS 的視窗：VSync 轉送和收尾 | ✅ | 2026-12-20 |
 | 4a `sunaba` 的 IOKit probe | ✅ | 2026-12-20 |
 | 4b macOS 的 GPU process 的 sandbox | ✅ | 2026-12-21 |
-| 5a 重開 | | |
+| 5a 重開 | ✅ | 2026-12-21 |
 | 5b 卡住：watchdog | | |
 | 5c 退回 thread 模式 | | |
 | 5d macOS 的預設換過來 | | |
@@ -44,6 +44,11 @@
 | GPU 是 process 時 renderer process 和它之間有自己的通道（Browser 啟動 renderer 時建、兩端分別交出去）：frame、tile 的像素（region 由 GPU process 給）和收回退休 sink 的 ack 直接到 GPU process，Viz 對它的 sink 說的從同一條通道回到 compositor thread、交給畫進那個 sink 的 local root；renderer 等 GPU process 有了它知道的授權才送，通道來之前、號碼對不上時留在自己這邊；通道上的壞訊息、不讀的 renderer 由 GPU process 告訴 Browser，Browser 結束它 | `cargo test -p protocol --lib frame_sink_channel::`、`cargo test -p viz --lib viz_main::`、`cargo test -p compositor --lib proxy_main::`、`cargo test -p browser --lib render_process_host::`、`cargo test -p browser --test it renderer_process::`、`cargo test -p browser --test it site_per_process::a_renderer_process_tells_viz_the_epoch_it_acknowledged`、`cargo test -p shell --test it automation_pipe::renderers_draw_by_their_own_channels_to_a_gpu_process` |
 | GPU 是 process 時 renderer 的 frame 不經過 Browser 的 IO thread：第 1 階段的複製拿掉了，renderer 從控制通道送 frame 或 ack 給 Browser 是壞訊息（`Channel`）；`ToGpu` 沒有 renderer 的訊息，`VizSender` 拒絕；建不出或交不出直連通道的 renderer 不啟動、已經起來的 process 被結束（已決定的事項第 8、18 到 20 條） | `cargo test -p browser --test it renderer_process::`、`cargo test -p protocol --test it boundary::what_the_browser_tells_a_gpu_process_is_its_message` |
 | renderer 從直連通道送的任何訊息（照型別產生、sink 大多是給過的，或原樣的位元組），和 Browser 的授權交錯，都不讓 GPU process 的 IO thread panic；Viz 收下的只有給過它的 sink 的，回報的只有送的那個 process，Viz 還沒拿到授權就送來的被回報，renderer 聽到的授權號碼照順序 | `cargo test -p browser --test it renderer_to_gpu_fuzz::`；`python3 scripts/test.py browser fuzz` |
+| 跑起來之後才不在的 GPU process（當掉、被 kill、送了壞訊息、不讀通道、說 Viz 畫不了）由一個新的取代（已決定的事項第 40、41 條）：說過用什麼 GPU 畫才算跑起來，之前就不在的不重開；最近的第 3 次不重開，每 5 分鐘原諒一次；「Viz 畫不了」一條通道只說一次、是最後一則；新的畫進原本的輸出（大小、scale、底色）；等著的截圖拿到 `None`，舊的說的（`GpuInfo`）不算了；display 的拍子停到新的要 | `cargo test -p browser --lib gpu_host::`、`cargo test -p browser --test it gpu_process::a_gpu_process_that_crashed_is_started_again_and_draws` |
+| 每一份 `VizSender` 共用往 Viz 的路，重開時換到新的；machopo 結束和最後一次失敗時換成不在了：之後每一份送的都立刻失敗、VSync 不轉送，仍記得它是 process，之後才啟動的 renderer 沒有直連的通道就不啟動（已決定的事項第 43 條） | `cargo test -p protocol --lib viz::tests::a_way_to_viz_gone_for_good_is_gone_for_every_copy`、`cargo test -p browser --lib gpu_host::`、`cargo test -p browser --test it renderer_process::a_renderer_with_no_channel_to_the_gpu_process_doesnt_start` |
+| 新的 GPU process 照順序被告知 Viz 該記得的（已決定的事項第 44 到 46、51 條）：`GpuInit`；視窗的 UI 的 sink 和它嵌的；每個分頁的 sink（和重開前登記著的一樣）在 hierarchy 之前；每個 renderer process 的授權從 0 數，sink 在嵌入之前，還沒 ack 的退休先給再退休，撤銷過的 parent 先說撤銷到第幾號；之後 renderer 拿到新的通道，帶著授權的數目。新的 Viz 收到撤銷之前畫的、嵌了它不認得的 surface 的 frame 時丟掉，不當壞訊息 | `cargo test -p browser --lib -- host_frame_sinks:: render_process_host::`、`cargo test -p browser --test it -- site_per_process::a_gpu_process_started_again site_per_process::a_renderer_process_tells_viz_the_epoch_it_acknowledged renderer_process::a_renderer_is_given_a_channel_to_a_gpu_process_started_again_with_its_grants`、`cargo test -p shell --test it browser_view::a_gpu_process_started_again_is_told_the_windows_sink_again`、`cargo test -p viz --lib sink_auth::` |
+| renderer 在新的通道上重畫全部，Browser 的 UI 也是：舊通道的晚到的不算、等著它的丟掉、最後的 ack 重送；不指定 local root 的 `ContextLost` 交給每個 local root；compositor 重新要 `BeginFrame`；renderer 還是原來的 process | `cargo test -p protocol --lib frame_sink_channel::`、`cargo test -p compositor --lib -- proxy_main:: single_thread_proxy::`、`cargo test -p shell --test it automation_pipe::renderers_draw_again_by_new_channels_to_a_gpu_process_started_again`、`python3 scripts/test.py scenarios --gpu-process gpu-crash` |
+| `about:gpucrash` 讓 GPU process 當掉（Viz 是 thread 時不做），`about:gpulost` 讓 Viz 的 GPU device 遺失；只在使用者自己導覽時，不導覽（已決定的事項第 47 條） | `cargo test -p browser --test it navigation::the_gpu_`、`python3 scripts/test.py scenarios gpu-crash gpu-lost`（三種跑法：預設、`--gpu-process`、`--window --gpu-process`） |
 
 ## 做過的檢查
 
@@ -454,3 +459,106 @@ Chromium 放行、這台用不到所以沒放的：`cvmsServ`、`gpumemd`、`Sec
 `test.py scenarios --gpu-process`：153 個都過。`test.py scenarios --window --gpu-process`（螢幕鎖著）：116 個，要焦點的 13 個照常失敗，其餘都過。Browser 收 renderer 訊息的程式沒動，`test.py browser fuzz` 沒跑。
 
 **視窗裡的手動確認**（2026-12-21，使用者）：`cargo run -- --gpu-process` 的視窗，畫面、改大小、動畫和 GPU process 沒有 sandbox 時一樣；log 沒有 sandbox 的錯誤，GPU process 在 sandbox 裡找到 adapter、建了 `CAContext`、收到轉送的 VSync，關掉時它和 renderer 都以 0 結束。
+
+### 第 5a 段（2026-12-21，macOS 26、Apple M4）
+
+**做的時候定的細節**：
+
+- 計數照 Chromium 的 `GpuProcessHost`：記最近當掉的次數和最後一次的時間，每次當掉先照經過的時間原諒（每滿 5 分鐘一次），再加這一次，到 3 次不開（`RecentCrashes`）。時間是 monotonic clock 的，機器睡著時不走，和 Chromium 在 macOS 上的 `TimeTicks` 一樣。
+- 「Viz 畫不了」（`GpuFailed`）一條通道只說一次、是最後一則：Browser 的 IO thread 說了之後放掉那條通道上之後來的。UI thread 收到它時，舊的 GPU process 說的都處理完了，新的才啟動，晚到的訊息不用分是哪一個的（已決定的事項第 51 條的 (1)）。
+- `VizSender` 的路有三種：Viz 的佇列、通道、不在了（`VizWay::Gone`）。machopo 結束時和最後一次失敗時 `GpuHost` 換成不在了（`VizSender::unbind`），之後每一份送的都回 `SendError::Gone`、VSync 的轉送停下（`takes_vsync`）。不在了的記得原本是不是 process（`is_process`）：machopo 正在結束時才啟動的 renderer 照樣要直連的通道、建不出時不啟動，不會改成從控制通道送 frame（GPU 是 process 時那是壞訊息）。
+- 分頁的 sink 和 hierarchy 記在 `browser::HostFrameSinks`（每個 `WebContents` 一份，登記和 invalidate 都經過它；Chromium 的 `HostFrameSinkManager` 的 `frame_sink_data_map_`），重開時先 sink 再 hierarchy。Browser 的 UI 的那幾個由 `BrowserView` 自己重送。
+- renderer process 的授權：還沒 ack 的退休由 `GrantedSinks` 記著（收到 `AckFrameLifecycleEpoch` 時拿掉到那個 epoch 的，`None` 的 epoch 是沒有 ack 的退休、一直留著到 process 結束）。重開時先 `connect_renderer`，再重送（號碼從 0 數），最後 `FromBrowser::Channel` 帶著數目（第 51 條的 (2)）。renderer 在 compositor thread 上收到第二條以後的通道時，給自己一則不指定 local root 的 `ContextLost`。
+- `about:gpucrash` 在 GPU process 的 IO thread 上 `abort`（不經過 Viz 的 thread，Viz 卡住時也當得掉）；Linux 上先設成不 dump core：有 core 的收集器時，process 要等它讀完記憶體才結束（半分鐘以上），通道那時才關。thread 模式時 Browser 印一行、不做事。
+- 讀鎖的代價（第 43 條說實作時量）：每送一則多一次 `RwLock` 的讀鎖（拿和放）。在這台 Mac 上用 `std::sync::RwLock` 量 5,000 萬次（release、三輪）：沒有人搶時一次約 4.3 ns；另一條 thread 同時不停地拿同一個讀鎖時約 40 ns（讀者不互等，但共用鎖的那個 word，cache line 在兩個核心之間搬）。送的人是 UI thread、IO thread 和 VSync 的 thread，後兩者每秒最多幾百則，實際上幾乎不搶。
+
+**新的測試**：
+
+- `browser` 的 `gpu_host::tests`：`the_third_crash_of_late_is_one_too_many`（最近的第 3 次不開；每 5 分鐘原諒一次）、`a_gpu_process_that_ran_and_went_is_started_again`（截圖拿到 `None`、`GpuInfo` 不算了、新的通道照樣讀）、`a_gpu_process_that_never_ran_is_not_started_again`（之後往 Viz 送的立刻失敗、不收 VSync）、`viz_failing_is_the_last_a_gpu_process_says`、`a_gpu_process_started_again_draws_into_the_output_as_it_is`（大小、scale、底色）。
+- `browser` 的 `host_frame_sinks::tests`（新的檔案）：`a_gpu_process_told_again_keeps_what_the_one_gone_kept`（invalidate 的 sink 帶走它的 hierarchy；沒有人讀的期間送的也記著）、`sinks_are_told_again_before_the_hierarchy`。
+- `browser` 的 `render_process_host::tests::a_gpu_process_started_again_is_told_what_a_process_may_do_now`：先給 sink，退休的 4 個裡 ack 過的不送、沒 ack 的先給再退休、沒有 ack 的（`None`）一直留著；撤銷過的 parent 先 `Restored` 再嵌入，沒撤銷過的只有嵌入；號碼從 0 數。
+- `browser` 的整合測試：`gpu_process::a_gpu_process_that_crashed_is_started_again_and_draws`（真的 GPU process：當掉、重開、pid 換了、display 留著、停到新的要拍子，從舊的 `CompositorFrameSinkSender` 畫的到新的，結束之後送的是 `Gone`）；`site_per_process::a_gpu_process_started_again_is_told_the_tab_again_in_process` 和 `_multi_process`（Viz 的登記和重開前的一樣、sink 在 hierarchy 之前，授權 sink 在嵌入之前，兩個 sink 都重畫）；`renderer_process::a_renderer_is_given_a_channel_to_a_gpu_process_started_again_with_its_grants`（真的 GPU process 和假的 renderer process，新的通道帶的授權是 1 個）；`navigation::the_gpu_crash_url_crashes_only_a_gpu_process_and_navigates_nowhere`。改的：`site_per_process::a_renderer_process_tells_viz_the_epoch_it_acknowledged` 加上 ack 之後重開，只重送 sink、不重送退休；`navigation::the_gpu_crash_url_loses_the_gpu_and_navigates_nowhere` 改名 `the_gpu_lost_url_…`；`gpu_message_fuzz` 照 `GpuHostOutcome` 重開時讓分頁和 renderer 重送。
+- `protocol`：`viz::tests::a_way_to_viz_gone_for_good_is_gone_for_every_copy`；`frame_sink_channel::tests::a_channel_in_place_of_another_counts_its_grants_again`（舊通道晚到的不算、不結束新的；等著的丟掉；最後的 ack 先重送；授權照新通道的數目等）、`once_the_channel_is_over_nothing_waits_till_another_comes`（原本的 `once_the_channel_is_over_nothing_waits` 加上之後又來一條）。
+- `viz` 的 `sink_auth::tests::a_frame_drawn_before_restored_revocations_is_dropped`：撤銷到第幾號之前畫的、嵌了不認得的丟掉，之後畫的照樣嚴格；不是那個 process 的 sink 的 `Restored` 沒有作用。
+- `compositor`：`proxy_main::` 的 `two_local_roots_interleave_broadcast_context_lost_and_retire_independently` 改成不指定 local root 的 `ContextLost` 到兩個 local root、`BeginFrame` 照舊沒有人收；`single_thread_proxy::tests::a_host_that_wanted_begin_frames_as_its_sink_was_lost_says_so_again`。
+- `shell`：`automation_pipe::renderers_draw_again_by_new_channels_to_a_gpu_process_started_again`（`about:gpucrash` 之後兩個 renderer process 在新的 GPU process 上重畫，檢查的像素在有兩種顏色的 tile 裡，不是單色的 quad）、`browser_view::a_gpu_process_started_again_is_told_the_windows_sink_again`。
+- 情境：原本的 `gpu-crash`（device 遺失）改名 `gpu-lost`、輸入 `about:gpulost`；新的 `gpu-crash`：先畫過一次（還沒跑起來就當掉的不重開），輸入 `about:gpucrash`，藍色方塊還在動、按鈕點得到（Viz 是 thread 時 `about:gpucrash` 不做事，一樣過）。
+
+**Mutation test**（`mutants-stage5a.toml`，57 個，`test.py mutate --keep-going`）：第一輪抓到 51 個，沒抓到的 6 個補了測試（下面標「補」的），只拿那 6 個重跑，都抓到了。
+
+| 弄壞的地方 | 抓到的測試 |
+| --- | --- |
+| 很久以前的當掉永遠不原諒 | `gpu_host::tests::the_third_crash_of_late_is_one_too_many` |
+| 最近的第 3 次也重開 | 同上 |
+| 說過用什麼 GPU 畫的不算跑過 | `gpu_host::tests::a_gpu_process_that_ran_and_went_is_started_again` |
+| 沒跑過的也重開 | `gpu_host::tests::a_gpu_process_that_never_ran_is_not_started_again` |
+| 舊的 GPU process 要的截圖一直等 | `gpu_host::tests::a_gpu_process_that_ran_and_went_is_started_again` |
+| 舊的說的（`GpuInfo`）留著 | 同上 |
+| 輸出現在的大小、scale 沒留給新的 | `gpu_host::tests::a_gpu_process_started_again_draws_into_the_output_as_it_is` |
+| 底色沒留給新的 | 同上 |
+| 說了 Viz 畫不了之後又說 | `gpu_host::tests::viz_failing_is_the_last_a_gpu_process_says` |
+| GPU process 不在時 display 照樣送拍子 | `gpu_process::a_gpu_process_that_crashed_is_started_again_and_draws` |
+| 往 Viz 的路沒換到新的 | 同上 |
+| Viz 不在了之後還收拍子 | 同上 |
+| machopo 結束時往 Viz 的路沒換成不在了 | 同上 |
+| 最後一次失敗時往 Viz 的路沒換成不在了（補） | `gpu_host::tests::a_gpu_process_that_never_ran_is_not_started_again` |
+| 不在了的路忘了它原本是 process | `renderer_process::a_renderer_with_no_channel_to_the_gpu_process_doesnt_start` |
+| 不在了的路還收訊息 | `protocol` 的 `viz::tests::a_way_to_viz_gone_for_good_is_gone_for_every_copy` |
+| GPU process 被要求當掉時不當 | `gpu_process::a_gpu_process_that_crashed_is_started_again_and_draws` |
+| 登記的 sink 沒記著 | `host_frame_sinks::tests::a_gpu_process_told_again_keeps_what_the_one_gone_kept` |
+| invalidate 的 sink 的 hierarchy 留著 | 同上 |
+| 拿掉的嵌入留著 | 同上 |
+| 先重送 hierarchy、再重送 sink | `host_frame_sinks::tests::sinks_are_told_again_before_the_hierarchy` |
+| 分頁什麼都不重送 | `site_per_process::a_gpu_process_started_again_is_told_the_tab_again_*` |
+| 子 frame 的 sink 沒記著 | 同上 |
+| `about:gpulost` 什麼都不做 | `navigation::the_gpu_lost_url_loses_the_gpu_and_navigates_nowhere` |
+| thread 模式下 `about:gpucrash` 讓 device 遺失 | `navigation::the_gpu_crash_url_crashes_only_a_gpu_process_and_navigates_nowhere` |
+| `about:gpulost` 當成讓 GPU process 當掉 | `navigation::the_gpu_` 的兩個 |
+| 重送的授權接著原本的號碼數 | `render_process_host::tests::a_gpu_process_started_again_is_told_what_a_process_may_do_now` |
+| ack 過的退休也留著 | 同上 |
+| 沒有 ack 的退休收到任何 ack 就拿掉 | 同上 |
+| 退休中的不記 | 同上 |
+| 退休中的只重送退休、沒先給 | 同上 |
+| 撤銷不重送 | 同上 |
+| 沒撤銷過的 parent 也送 `Restored` | 同上 |
+| Browser 的 process 裡的 renderer 不 context lost | `site_per_process::a_gpu_process_started_again_is_told_the_tab_again_in_process` |
+| renderer 的 ack 沒交給它的授權 | `site_per_process::a_renderer_process_tells_viz_the_epoch_it_acknowledged` |
+| 新的通道說授權是 0 個（補） | `renderer_process::a_renderer_is_given_a_channel_to_a_gpu_process_started_again_with_its_grants` |
+| 等著舊通道的留給新的 | `protocol` 的 `frame_sink_channel::tests::a_channel_in_place_of_another_counts_its_grants_again` |
+| 舊通道說的授權算到新的 | 同上 |
+| 之前知道的授權算到新的 | 同上 |
+| 最後的 ack 沒告訴新的 | 同上 |
+| 最後的 ack 沒記著 | 同上 |
+| 結束了的通道上說的授權也算 | 同上 |
+| 舊通道結束時新的也結束 | 同上 |
+| renderer process 在新的通道上不 context lost（補） | `automation_pipe::renderers_draw_again_by_new_channels_to_a_gpu_process_started_again` |
+| renderer process 照沒有通道時那樣聽授權 | `automation_pipe::renderers_draw_by_their_own_channels_to_a_gpu_process` |
+| 不指定 local root 的 context lost 沒有人收 | `compositor` 的 `proxy_main::` 的 `two_local_roots_interleave_broadcast_context_lost_and_retire_independently` |
+| renderer 的 compositor context lost 之後只在改變時說要 `BeginFrame` | `test.py scenarios --gpu-process gpu-crash` |
+| UI 的 compositor context lost 之後只在改變時說要 `BeginFrame`（補） | `compositor` 的 `single_thread_proxy::tests::a_host_that_wanted_begin_frames_as_its_sink_was_lost_says_so_again` |
+| 視窗的 sink 沒重新登記（補） | `browser_view::a_gpu_process_started_again_is_told_the_windows_sink_again` |
+| 視窗的 hierarchy 沒重新登記 | `test.py scenarios --gpu-process gpu-crash` |
+| 分頁沒被告知重開 | 同上 |
+| renderer 沒被告知重開 | 同上 |
+| 視窗的 UI 沒 context lost | 同上 |
+| 視窗不理 GPU process 重開 | 同上 |
+| Viz 不知道之前撤銷過 | `viz` 的 `sink_auth::tests::a_frame_drawn_before_restored_revocations_is_dropped` |
+| 不是那個 process 的 sink 的 `Restored` 也算（補） | 同上 |
+| 嵌了不認得的 surface 的 frame 不管什麼時候畫的都丟掉 | 同上 |
+
+沒抓到的那 6 個是怎麼漏的：測試頁只有純色的背景，compositor 把整塊同色的 tile 畫成單色的 quad、不用 shared image，renderer 沒有 context lost 也畫得出來；新通道的授權數目只在 GPU process 先收到 renderer 的 frame 時看得出來（競爭）；最後一次失敗之後 machopo 本來就要結束；UI 只在用手拖拉改大小時要 `BeginFrame`，情境的 `resize` 在真視窗裡也是立刻套用；情境看不到工具列；`sink_auth` 的那個測試在 process 被拒之後才試，被拒的 process 之後送的都丟掉。
+
+**找到的 bug**：
+
+- renderer 在新的 GPU process 上不重畫：renderer 的 IO thread 送的不指定 local root 的 `ContextLost`，compositor thread 當成沒有去處的訊息丟掉（「unrouted compositor message dropped」）。`test.py scenarios --gpu-process gpu-crash` 在 `capture after` 拿不到 frame 時發現：只有 Browser 的 UI 重畫了。改成交給每一個 local root（`proxy_main.rs`），其他不指定 local root 的照舊丟掉。
+- compositor 在新的 Viz 上不要 `BeginFrame`：context lost 之後 compositor 想要的和之前一樣，「只在改變時說」就不說，新的 Viz 沒被要過。改成 context lost 時一定說一次（`proxy_impl.rs`、`single_thread_proxy.rs`；Chromium 的新 `LayerTreeFrameSink` 也重新要）。
+- 換成不在了之後 `is_process` 變成 false，`renderer_process::a_renderer_with_no_channel_to_the_gpu_process_doesnt_start` 失敗：GPU process 已經結束時才啟動的 renderer 被當成 thread 模式的、沒有通道照樣啟動。改成 `Gone { process }`（上面）。
+- 新的 `gpu-crash` 情境一開始就輸入 `about:gpucrash`，GPU process 還沒說它用什麼 GPU 就當掉，照第 40 條不重開，machopo 結束。情境先 `capture` 一次，等它畫過。這是第 40 條要的行為，不是 bug；記在情境的註解。
+
+**檢查**：改到的 crate 的測試都過：`protocol` 121 + 25 + 8 個（doctest）、`viz` 201 個、`compositor` 245 個、`renderer` 357 個、`browser` 359 + 469 個、`shell` 130 + 17 + 1,139 個。這六個 crate 的 `cargo clippy --all-targets -- -D warnings`：抓到 `tell_again` 的型別太複雜，改成先把嵌入的授權排成一列再送，那兩個 mutation（撤銷不重送、沒撤銷過的也送 `Restored`）重跑都抓到。`cargo fmt --check`；`sanity.py` 的 deps、spans、boundary、unsafe、tests、numerics、docs；`protocol_overview.py --check`。整個 workspace 的測試和 clippy 照規則在第 5 階段做完時跑。
+
+**情境**：`python3 scripts/test.py scenarios`（thread 模式）155 次、`--gpu-process` 155 次，都過；`--window --gpu-process gpu-crash gpu-lost` 2 次都過。看過 `gpu-crash` 恢復之後的截圖：工具列和頁面都畫了，點擊的計數是 1。那一次的 log 裡，從 GPU process 當掉（IO thread 上 `abort`）到 Browser 開的新的拿到通道約 13 ms，再 22 ms 找到 adapter。
+
+**fuzzer**：`python3 scripts/test.py browser fuzz --side-by-side --minutes 3`（四個同時、各 3 分鐘；`gpu_message` 照 `GpuHostOutcome` 重開）：`renderer_message` 103,294 次、`compromised_renderer` 32,153 次、`gpu_message` 247,392 次、`renderer_to_gpu` 231,612 次，沒有找到東西。
+
+**速度**：用到真的 GPU process 的整合測試每個要幾秒（GPU process 是整個測試執行檔再跑一次）；新的 `renderer_process::a_renderer_is_given_a_channel_to_a_gpu_process_started_again_with_its_grants` 約 10 到 14 秒，最後 2 秒是測試結束時新的 GPU process 還在啟動，Browser 等滿 `browser::shutdown::LIMIT` 才 kill（「shutdown gave up on the GPU process」）。

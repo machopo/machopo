@@ -2098,6 +2098,95 @@ fn renderers_draw_by_their_own_channels_to_a_gpu_process() {
     assert!(browser.end().success());
 }
 
+/// `about:gpucrash` typed in the address bar crashes the GPU process, and
+/// another is started in its place: each renderer process, the page's and
+/// its frame of another site's, gets a channel to the new one and draws
+/// all again there, its tiles too (each page has another color in the
+/// tile looked at, which isn't drawn as one color then), the page
+/// embedding the frame as the browser lets it again. The renderers are
+/// the same processes.
+#[test]
+fn renderers_draw_again_by_new_channels_to_a_gpu_process_started_again() {
+    let server = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                "<!DOCTYPE html><style>html, body { margin: 0; background: blue } \
+                 iframe { display: block; border: 0; width: 100px; height: 40px }</style>\
+                 <iframe id=f></iframe>\
+                 <div style='width: 10px; height: 10px; background: yellow'></div>\
+                 <script>f.src = 'http://localhost:' + location.port + '/child'</script>",
+            ),
+        ),
+        (
+            "/child",
+            Route::ok(
+                "text/html",
+                "<!DOCTYPE html><style>html { background: lime } body { margin: 0 }</style>\
+                 <div style='width: 4px; height: 4px; background: red'></div>",
+            ),
+        ),
+    ]);
+    let mut browser = Browser::start_with(&["--gpu-process"]);
+    let drawn = |browser: &mut Browser, (x, y): (f64, f64), color: [u8; 3]| {
+        let start = Instant::now();
+        let (x, y) = (x as usize, y as usize);
+        loop {
+            let ((width, _), pixels) = browser.capture();
+            let i = (y * width as usize + x) * 4;
+            if pixels[i..i + 3] == color {
+                return;
+            }
+            assert!(
+                start.elapsed() < TIMEOUT,
+                "{:?} at {x}, {y}, not {color:?}",
+                &pixels[i..i + 3]
+            );
+        }
+    };
+    browser
+        .call(
+            None,
+            "Machopo.navigateFromAddressBar",
+            json!({ "url": server.url("/") }),
+        )
+        .unwrap();
+    browser
+        .call(None, "Machopo.waitForLoad", json!({}))
+        .unwrap();
+    let (x, y) = browser.center("#f");
+    drawn(&mut browser, (x + 100.0, y), [0, 0, 255]);
+    drawn(&mut browser, (x, y), [0, 255, 0]);
+    let renderers = renderer_pids(&mut browser);
+    assert_eq!(
+        renderers.len(),
+        2,
+        "the page's and its frame's: {renderers:?}"
+    );
+    let gpu = gpu_pid(&mut browser);
+
+    browser
+        .call(
+            None,
+            "Machopo.navigateFromAddressBar",
+            json!({ "url": "about:gpucrash" }),
+        )
+        .unwrap();
+    let start = Instant::now();
+    while gpu_pid(&mut browser) == gpu {
+        assert!(
+            start.elapsed() < TIMEOUT,
+            "no GPU process in place of {gpu}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drawn(&mut browser, (x + 100.0, y), [0, 0, 255]);
+    drawn(&mut browser, (x, y), [0, 255, 0]);
+    assert_eq!(renderer_pids(&mut browser), renderers);
+    assert!(browser.end().success());
+}
+
 /// Without `--headless`: the same, in the real window. It needs a display
 /// (and a GPU), so it runs only with `MACHOPO_WINDOW_TESTS` (`test.py
 /// scenarios --window`).

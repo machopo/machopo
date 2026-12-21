@@ -42,8 +42,9 @@ pub struct ChildInit {
     /// browser supplied no `FontDataService` names (`fonts: None`).
     pub worker_only: bool,
     /// Viz is in a GPU process, and the renderer's channel there comes
-    /// next ([`FromBrowser::Channel`]): what its compositors send their
-    /// sinks goes by it, and by nothing else. False with Viz threads of the
+    /// next ([`FromBrowser::Channel`]), and another each time a GPU
+    /// process is started in place of one gone: what its compositors send
+    /// their sinks goes by it, and by nothing else. False with Viz threads of the
     /// browser's (it goes by the channel to the browser then), and for a
     /// worker-only renderer, which draws nothing.
     pub gpu_process: bool,
@@ -119,18 +120,30 @@ impl Handler<Channel> for ChildHandler {
                 let _ = self.to_compositor.deliver(routed.local_root, routed.msg);
             }
             to_renderer::VIZ => match message.decode::<FromBrowser>()? {
-                FromBrowser::Channel(end) => {
+                FromBrowser::Channel { end, grants } => {
                     let channel = end.into_channel().ok_or(BadMessage::Rejected)?;
                     let (link, endpoint) =
                         endpoint::endpoint(channel, frame_sink_channel::config(false));
+                    let number = self.viz.connect(link, grants);
                     self.io.serve(
                         endpoint,
                         FromGpu {
                             viz: self.viz.clone(),
+                            channel: number,
                             to_compositor: self.to_compositor.clone(),
                         },
                     );
-                    self.viz.connect(link);
+                    // In place of one whose GPU process has gone: what the
+                    // compositors' sinks had there went with it, as their
+                    // context does when Viz loses its device, and they
+                    // make it all again (Chromium's renderer has its
+                    // `LayerTreeFrameSink` lost, and makes another).
+                    if number > 1
+                        && let Err(error) =
+                            self.to_compositor.deliver(None, CompositorMsg::ContextLost)
+                    {
+                        tracing::debug!(?error, "a new channel to Viz after the compositor thread");
+                    }
                 }
                 FromBrowser::GrantsUpTo(n) => self.viz.grants_up_to(n),
             },
@@ -168,6 +181,8 @@ impl Handler<Channel> for ChildHandler {
 /// browser's grants Viz has lets what waits for them go.
 struct FromGpu<P: Platform> {
     viz: VizChannel<P>,
+    /// Which of the process's channels to Viz it is.
+    channel: u64,
     to_compositor: CompositorSender,
 }
 
@@ -182,7 +197,7 @@ impl<P: Platform> Handler<P> for FromGpu<P> {
                 }
             }
             frame_sink_channel::to_renderer::GRANTED => {
-                self.viz.granted(message.decode::<u64>()?);
+                self.viz.granted(self.channel, message.decode::<u64>()?);
             }
             _ => return Err(BadMessage::Rejected),
         }
@@ -191,9 +206,13 @@ impl<P: Platform> Handler<P> for FromGpu<P> {
 
     fn gone(&mut self, gone: Gone) {
         // The GPU process went, or this one is ending: nothing sent Viz
-        // gets there from now on, and nothing waits to be.
-        tracing::debug!(?gone, "the channel to the GPU process is over");
-        self.viz.gone();
+        // gets there till another comes, and nothing waits to be.
+        tracing::debug!(
+            ?gone,
+            channel = self.channel,
+            "the channel to the GPU process is over"
+        );
+        self.viz.gone(self.channel);
     }
 }
 

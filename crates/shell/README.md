@@ -34,7 +34,7 @@
 
 網頁上的連點：在系統的連按間隔之內（macOS 照「輔助使用」裡的設定，Windows、Linux 是 500 ms）、在同一處（各方向 2 px 之內）再按同一個鍵，算下一下，第二下有 `dblclick`。
 
-renderer 當掉的分頁顯示 sad tab：按它的「Reload」按鈕、重新整理的快捷鍵或工具列的重新整理，就開新的 renderer 重新載入。在網址列輸入 `about:crash` 可以讓目前的分頁的 renderer 結束（`about:gpucrash` 讓 GPU 遺失），網頁裡的連結觸發不了它們。
+renderer 當掉的分頁顯示 sad tab：按它的「Reload」按鈕、重新整理的快捷鍵或工具列的重新整理，就開新的 renderer 重新載入。在網址列輸入 `about:crash` 可以讓目前的分頁的 renderer 結束（`about:gpucrash` 讓 `--gpu-process` 的 GPU process 當掉、換一個新的，`about:gpulost` 讓 GPU 遺失），網頁裡的連結觸發不了它們。
 
 UI 的深淺色跟著系統，系統切換時跟著換；`--ui-theme=light` 或 `dark` 固定其中一種（標題列也是）。網頁照舊是淺色的。
 

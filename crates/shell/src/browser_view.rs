@@ -338,6 +338,9 @@ pub struct BrowserView {
     scale_drawn: f32,
     /// Viz channel for `BROWSER_FRAME_SINK`'s `FrameSinkHierarchy` updates.
     viz: VizSender,
+    /// The end Viz tells `BROWSER_FRAME_SINK`'s client by, which it was
+    /// registered with: a GPU process started again is told it again.
+    ui_frame_sink_client: FrameSinkClient,
     /// Child sinks currently registered under `BROWSER_FRAME_SINK` in Viz.
     registered_hierarchy: HashSet<FrameSinkId>,
     /// Physical px.
@@ -478,7 +481,7 @@ impl BrowserView {
         let _ = viz.send(VizMsg::RegisterFrameSinkId(
             BROWSER_FRAME_SINK,
             ChildProcessId::BROWSER,
-            client,
+            client.clone(),
         ));
         let frame_sink = ChannelLayerTreeFrameSink::new(CompositorFrameSinkSender::new(
             BROWSER_FRAME_SINK,
@@ -520,6 +523,7 @@ impl BrowserView {
             surfaces_drawn: Vec::new(),
             scale_drawn: 1.0,
             viz,
+            ui_frame_sink_client: client,
             registered_hierarchy: HashSet::new(),
             size: Size::new(0, 0),
             scale: 1.0,
@@ -3820,11 +3824,47 @@ impl BrowserView {
         self.registered_hierarchy = want;
     }
 
+    /// A GPU process is started in place of one gone (Chromium's
+    /// `HostFrameSinkManager::OnConnectionLost`): it is told again, on the
+    /// UI thread before anything else, what the one gone was told and
+    /// kept, in order. The window's own sink and what it embeds; each
+    /// web view's sinks and what they embed; each renderer process's
+    /// grants, and the renderers' channels to it, as they come, or what
+    /// they draw all again. Then the window draws all again, as its context
+    /// is lost: the new one has none of its shared images.
+    pub fn gpu_process_started_again(&mut self) {
+        if let Err(error) = self.viz.send(VizMsg::RegisterFrameSinkId(
+            BROWSER_FRAME_SINK,
+            ChildProcessId::BROWSER,
+            self.ui_frame_sink_client.clone(),
+        )) {
+            tracing::debug!(?error, "the window's sink for a GPU process gone again");
+        }
+        for &child in &self.registered_hierarchy {
+            if let Err(error) = self.viz.send(VizMsg::RegisterFrameSinkHierarchy {
+                parent: BROWSER_FRAME_SINK,
+                child,
+            }) {
+                tracing::debug!(
+                    ?error,
+                    "the window's hierarchy for a GPU process gone again"
+                );
+            }
+        }
+        for contents in self.tabs.iter().chain(&self.others) {
+            contents.gpu_process_started_again();
+        }
+        self.hosts.gpu_process_started_again();
+        self.did_lose_context();
+    }
+
     /// The toolbar's shared images are gone (Viz took a new GPU device, or
-    /// had no memory for one of them): its tiles go on again. (The
-    /// renderers hear of it by their own sinks' ends.)
+    /// had no memory for one of them, or is in a GPU process started
+    /// again): its tiles go on again, and it says again whether it wants
+    /// `BeginFrame`s. (The renderers hear of it by their own sinks' ends.)
     pub fn did_lose_context(&mut self) {
         self.compositor.did_lose_layer_tree_frame_sink();
+        self.update_ui_needs_begin_frame();
         if !self.size.is_empty() {
             self.compositor.composite();
         }

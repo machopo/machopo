@@ -38,12 +38,16 @@ impl LayerTreeHost<SingleThreadProxy> {
         }
     }
 
-    /// `DidLoseLayerTreeFrameSink`: the GPU was lost and Viz has a new one.
-    /// The next `composite` rasters again the tiles that were on the old
-    /// one. Its user hears of the loss itself, on its own thread, and
-    /// composites (Chromium's `SingleThreadProxy` schedules it).
+    /// `DidLoseLayerTreeFrameSink`: the GPU was lost and Viz has a new one,
+    /// or Viz is in a GPU process started again. The next `composite`
+    /// rasters again the tiles that were on the old one. Its user hears of
+    /// the loss itself, on its own thread, and composites (Chromium's
+    /// `SingleThreadProxy` schedules it), and says again whether it wants
+    /// `BeginFrame`s: a sink in a GPU process started again was never
+    /// asked for them.
     pub fn did_lose_layer_tree_frame_sink(&mut self) {
         self.proxy.host_impl.did_lose_layer_tree_frame_sink();
+        self.proxy.needs_begin_frame = false;
     }
 
     /// Answers a `BeginFrame` that drew nothing (`DidNotProduceFrame`).
@@ -80,5 +84,52 @@ impl LayerTreeHost<SingleThreadProxy> {
         host_impl.prepare_tiles();
         host_impl.activate();
         host_impl.draw_and_submit()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::{Sender, channel};
+
+    use protocol::viz::{CompositorFrame, LocalSurfaceId};
+
+    use crate::{LayerTreeFrameSink, LayerTreeHost, LayerTreeSettings};
+
+    /// Says what the host asks Viz for.
+    struct NeedsSink(Sender<bool>);
+
+    impl LayerTreeFrameSink for NeedsSink {
+        fn submit_compositor_frame(&mut self, _: LocalSurfaceId, _: CompositorFrame) -> bool {
+            true
+        }
+
+        fn set_needs_begin_frame(&mut self, needs: bool) {
+            let _ = self.0.send(needs);
+        }
+    }
+
+    /// Whether it wants `BeginFrame`s is said only when it changes; but a
+    /// host that wanted them when its sink was lost says so again (the new
+    /// Viz, a GPU process started again, was never asked), and one that
+    /// didn't says nothing (Viz starts by asking none).
+    #[test]
+    fn a_host_that_wanted_begin_frames_as_its_sink_was_lost_says_so_again() {
+        let (told, needs) = channel();
+        let mut host = LayerTreeHost::new_single_threaded(
+            LayerTreeSettings::default(),
+            Box::new(NeedsSink(told)),
+        );
+        host.set_needs_begin_frame(true);
+        host.set_needs_begin_frame(true);
+        assert_eq!(needs.try_iter().collect::<Vec<_>>(), [true]);
+
+        host.did_lose_layer_tree_frame_sink();
+        host.set_needs_begin_frame(true);
+        assert_eq!(needs.try_iter().collect::<Vec<_>>(), [true]);
+
+        host.set_needs_begin_frame(false);
+        host.did_lose_layer_tree_frame_sink();
+        host.set_needs_begin_frame(false);
+        assert_eq!(needs.try_iter().collect::<Vec<_>>(), [false]);
     }
 }

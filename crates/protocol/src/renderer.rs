@@ -2461,6 +2461,8 @@ pub enum CompositorMsg {
     /// gone, and the compositor makes new ones (cc's
     /// `DidLoseLayerTreeFrameSink`, as the GPU channel reports it to the
     /// renderer). Viz tells it as it tells the sink's client anything.
+    /// Routed to no local root, it is every local root's: a GPU process was
+    /// started in place of one gone, and every frame sink went with it.
     ContextLost,
 }
 

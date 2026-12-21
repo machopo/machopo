@@ -857,7 +857,7 @@ LET_UNDERSCORE_EXPECT_ALLOWED = {
     "crates/browser/src/font_data_service.rs": 1,
     "crates/browser/src/port_router.rs": 1,
     "crates/browser/src/render_process_host.rs": 6,
-    "crates/browser/src/web_contents.rs": 15,
+    "crates/browser/src/web_contents.rs": 1,
     "crates/compositor/src/begin_frame_observers.rs": 4,
     "crates/compositor/src/mojo_embedder.rs": 2,
     "crates/compositor/src/proxy_impl.rs": 2,

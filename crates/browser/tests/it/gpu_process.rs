@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use browser::{GpuHost, GpuHostEvent, GpuLauncher};
+use browser::{GpuHost, GpuHostEvent, GpuHostOutcome, GpuLauncher};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use gfx::{Color, RectF, Size};
 use ipc::endpoint::{self, Handler, IoLoop, Received};
@@ -147,7 +147,7 @@ fn launching_ticked(
                     "--test-threads=1",
                 ])
                 .env(GPU, role);
-            if let Some(ended) = ended {
+            if let Some(ended) = &ended {
                 command.env(ENDED, ended);
             }
             browser::ChildProcess::new(command)
@@ -219,7 +219,7 @@ fn copy(host: &mut GpuHost, from_viz: &Receiver<VizHostMsg>) -> Option<CopyOutpu
         }
         _ => None,
     });
-    assert_eq!(host.on_event(event), None);
+    assert_eq!(host.on_event(event), GpuHostOutcome::Nothing);
     answered.try_recv().expect("the copy is answered")
 }
 
@@ -358,6 +358,102 @@ fn viz_in_a_gpu_process_draws_a_clients_frames() {
     );
 }
 
+/// A GPU process that ran and has crashed (as `about:gpucrash` asks) is
+/// started again in its place, another process, which the browser's
+/// sink is told again, and draws. Who held the way to Viz before sends to
+/// the new one; the copy the one gone was asked for gets none; the display
+/// stays, paused till the new one asks for its ticks, and its ticks go
+/// there. Shut down, the way to Viz is gone for good.
+#[test]
+fn a_gpu_process_that_crashed_is_started_again_and_draws() {
+    let size = Size::new(4, 2);
+    let (display, seen) = Display::watched(true);
+    let (mut host, from_viz) = launched_by(launching_ticked("viz", size, None, Some(display)));
+    let forward = seen
+        .forwarding
+        .try_recv()
+        .expect("the display's ticks go to the GPU process");
+    let ran = |host: &mut GpuHost, from_viz: &Receiver<VizHostMsg>| {
+        let info = next(from_viz, |msg| match msg {
+            VizHostMsg::GpuInfo(info) => Some(info),
+            _ => None,
+        });
+        assert_eq!(
+            host.on_event(GpuHostEvent::GpuInfo(info)),
+            GpuHostOutcome::Nothing
+        );
+    };
+    ran(&mut host, &from_viz);
+    let first = host.gpu_process_id().expect("a GPU process");
+    let client = FrameSinkClient::new(|_| {});
+    let register = |host: &GpuHost| {
+        host.viz()
+            .send(VizMsg::RegisterFrameSinkId(
+                ROOT,
+                ChildProcessId::BROWSER,
+                client.clone(),
+            ))
+            .unwrap();
+    };
+    register(&host);
+    let sink = CompositorFrameSinkSender::new(ROOT, host.viz().clone());
+    let draw = |color, frame_token| {
+        sink.send(CompositorFrameSinkMsg::SubmitCompositorFrame {
+            local_surface_id: LocalSurfaceId::default(),
+            frame: frame(
+                frame_token,
+                size,
+                Material::SolidColor { color },
+                Vec::new(),
+            ),
+        })
+    };
+    let red = Color::rgba(255, 0, 0, 255);
+    draw(red, 1).unwrap();
+    let drawn = copy(&mut host, &from_viz).expect("a copy");
+    assert_eq!(drawn.pixels[..], [255, 0, 0, 255].repeat(8)[..]);
+
+    let (answer, answered) = unbounded();
+    host.request_copy_of_output(move |copy| drop(answer.send(copy)));
+    host.viz()
+        .debug_gpu_process(gpu_channel::GpuDebug::Crash)
+        .unwrap();
+    let failed = next(&from_viz, |msg| match msg {
+        VizHostMsg::GpuFailed(error) => Some(error.into_inner()),
+        _ => None,
+    });
+    assert_eq!(failed, "the GPU process has gone");
+    assert_eq!(
+        host.on_event(GpuHostEvent::GpuFailed(failed)),
+        GpuHostOutcome::StartedAgain
+    );
+    assert!(answered.try_recv().is_ok_and(|copy| copy.is_none()));
+    let again = host.gpu_process_id().expect("another GPU process");
+    assert_ne!(again, first);
+    assert_eq!(host.gpu_info(), None, "what the one gone said is no more");
+    assert!(!seen.gone.load(Ordering::SeqCst), "the display stays");
+    assert_eq!(seen.starts.try_iter().last(), Some(false));
+
+    ran(&mut host, &from_viz);
+    register(&host);
+    let blue = Color::rgba(0, 0, 255, 255);
+    draw(blue, 2).unwrap();
+    let drawn = copy(&mut host, &from_viz).expect("a copy from the new one");
+    assert_eq!(drawn.pixels[..], [0, 0, 255, 255].repeat(8)[..]);
+    let tick = viz::VSyncTick {
+        timestamp: Instant::now(),
+        interval: Duration::from_micros(8_333),
+    };
+    assert!(forward(tick), "ticks go to the new one");
+
+    host.shutdown();
+    assert!(!forward(tick), "Viz has gone for good");
+    assert_eq!(
+        draw(blue, 3),
+        Err(protocol::control_channel::SendError::Gone)
+    );
+}
+
 /// A display of the test's: it hands the test where the host forwards its
 /// ticks, if it can forward them (`forwards`), and tells it as it is
 /// started and stopped, and gone.
@@ -457,7 +553,10 @@ fn a_gpu_process_is_ticked_by_the_browsers_display() {
     sink.send(CompositorFrameSinkMsg::SetNeedsBeginFrame(true))
         .unwrap();
     assert!(needs_vsync(&from_viz));
-    assert_eq!(host.on_event(GpuHostEvent::NeedsVSync(true)), None);
+    assert_eq!(
+        host.on_event(GpuHostEvent::NeedsVSync(true)),
+        GpuHostOutcome::Nothing
+    );
     assert_eq!(seen.starts.try_recv(), Ok(true));
 
     let tick = viz::VSyncTick {
@@ -477,7 +576,10 @@ fn a_gpu_process_is_ticked_by_the_browsers_display() {
     sink.send(CompositorFrameSinkMsg::SetNeedsBeginFrame(false))
         .unwrap();
     assert!(!needs_vsync(&from_viz));
-    assert_eq!(host.on_event(GpuHostEvent::NeedsVSync(false)), None);
+    assert_eq!(
+        host.on_event(GpuHostEvent::NeedsVSync(false)),
+        GpuHostOutcome::Nothing
+    );
     assert_eq!(seen.starts.try_recv(), Ok(false));
 
     host.shutdown();
@@ -584,8 +686,9 @@ fn a_gpu_process_gone_or_bad_is_viz_failing() {
         assert_eq!(failed, why, "{role}");
         let started = Instant::now();
         assert_eq!(
-            host.on_event(GpuHostEvent::GpuFailed(failed)).as_deref(),
-            Some(why)
+            host.on_event(GpuHostEvent::GpuFailed(failed)),
+            GpuHostOutcome::Failed(why.into()),
+            "{role}: it never ran, and isn't started again"
         );
         // Ended there and then, not waited for.
         assert!(!host.runs_viz(), "{role}");
