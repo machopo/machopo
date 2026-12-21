@@ -254,7 +254,6 @@ impl OopifTab {
         )
         .expect("tab starts");
         // What the embedder does with a tab it shows.
-        contents.register_frame_sink();
         contents.resize(Size::new(640, 480), 1.0);
         contents.devtools_attach("s1");
         Self {
@@ -2416,11 +2415,6 @@ fn visual_state_waits_for_viz_frame_token_and_converges_nested_oopifs() {
         }),
     )
     .expect("tab starts");
-    let _ = viz_tx.send(VizMsg::RegisterFrameSinkId(
-        contents.frame_sink_id(),
-        contents.frame_sink_process(),
-        contents.frame_sink_client(),
-    ));
     contents.resize(Size::new(400, 300), 1.0);
     contents.navigate(&mut hosts, a_url);
 
@@ -3051,11 +3045,6 @@ fn register_frame_sink_id_precedes_renderer_frames_on_swap_and_subframe() {
         }),
     )
     .expect("tab starts");
-    let _ = viz_tx.send(VizMsg::RegisterFrameSinkId(
-        contents.frame_sink_id(),
-        contents.frame_sink_process(),
-        contents.frame_sink_client(),
-    ));
     contents.resize(Size::new(640, 480), 1.0);
     contents.set_focus(true);
     contents.navigate(&mut hosts, top_srv.url_for_host("a.test", "/"));

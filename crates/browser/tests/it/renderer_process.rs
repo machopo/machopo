@@ -15,7 +15,7 @@ use net::test_server::Route;
 use protocol::LocalFrameToken;
 use protocol::control_channel::{ChannelLink, config, to_browser, to_renderer};
 use protocol::renderer::{RendererHostMsg, RendererMsg, Routed};
-use protocol::viz::{CompositorFrameSinkMsg, FrameSinkId, ToSink, VizMsg};
+use protocol::viz::{CompositorFrameSinkMsg, FrameSinkId, SinkGrant, ToSink, VizMsg};
 
 use crate::navigation::{
     DrivenViz, SCRIPT_ENGINES, TIMEOUT, TestTab, in_memory, next_commit, next_message,
@@ -1107,6 +1107,82 @@ fn what_viz_is_sent_that_cant_be_right_ends_its_renderer() {
     web_contents.shutdown();
 }
 
+/// A new tab's main frame's sink, and a new window's, is registered with
+/// Viz before its renderer process is granted it, by the same way: what the
+/// process sends the sink once it is granted (straight to a GPU process,
+/// as soon as the grant is there) never comes before Viz knows the sink,
+/// which would drop it.
+#[test]
+fn a_new_tabs_sink_is_registered_before_its_process_is_granted_it() {
+    let (viz_tx, viz_rx) = crossbeam_channel::unbounded();
+    let registered_first = |sink: FrameSinkId| {
+        let mut registered = false;
+        for msg in viz_rx.try_iter() {
+            match msg {
+                VizMsg::RegisterFrameSinkId(s, ..) if s == sink => registered = true,
+                VizMsg::Grant(_, SinkGrant::Own(s)) if s == sink => return registered,
+                _ => {}
+            }
+        }
+        panic!("{sink:?} wasn't granted");
+    };
+    let mut hosts = browser::RenderProcessHosts::new();
+    let (host_tx, host_rx) = crossbeam_channel::unbounded();
+    let host_tx = Arc::new(host_tx);
+    let viz_host = Arc::downgrade(&host_tx);
+    let contents = browser::WebContents::new(
+        crate::navigation::next_tab_id(),
+        &mut hosts,
+        flags(),
+        as_a_process(),
+        viz_tx.clone(),
+        in_memory(),
+        Box::new(move |_tab, msg| {
+            let _ = host_tx.send(msg);
+        }),
+    )
+    .expect("the renderer starts");
+    assert!(registered_first(contents.frame_sink_id()), "the tab's");
+
+    // A window opened by the tab's document, in the tab's process.
+    let mut opener = TestTab {
+        contents,
+        hosts,
+        viz_host,
+    };
+    opener.set_opens_windows(true);
+    opener.navigate("about:blank");
+    next_commit(&mut opener, &host_rx);
+    let opener_token = opener.frame_tree().root_local_token();
+    opener.on_renderer_message(&RendererHostMsg::CreateNewWindow {
+        request_id: 1,
+        opener: opener_token,
+        url: protocol::BoundedUrl::new(),
+        name: protocol::bounded_frame_name(""),
+        user_gesture: true,
+        noopener: false,
+        noreferrer: false,
+        referrer_policy: Default::default(),
+        post_data: None,
+        form_submission: false,
+    });
+    let [params] = <[_; 1]>::try_from(opener.take_new_windows()).expect("one new window");
+    let (mut opened, _) = browser::WebContents::new_window_in(
+        &mut opener.hosts,
+        crate::navigation::next_tab_id(),
+        &opener.contents,
+        &params,
+        flags(),
+        as_a_process(),
+        viz_tx,
+        Box::new(|_, _| {}),
+    )
+    .expect("the new window");
+    assert!(registered_first(opened.frame_sink_id()), "the new window's");
+    drop(opened.shutdown(&mut opener.hosts));
+    opener.shutdown();
+}
+
 /// With Viz threads of the browser's, what a renderer process acknowledges
 /// for Viz of the sinks it shut down comes by its channel to the browser,
 /// and the browser's IO thread passes it on as the process's, by the way
@@ -1169,7 +1245,6 @@ fn with_a_gpu_process_a_renderers_frames_to_the_browser_are_bad_messages() {
 /// process: the renderer sends what it draws once the GPU process has had
 /// them, not before. Here the tab's renderer has its main frame's sink,
 /// told the new GPU process again: one.
-#[cfg(unix)]
 #[test]
 fn a_renderer_is_given_a_channel_to_a_gpu_process_started_again_with_its_grants() {
     let (mut gpu, from_viz) = crate::gpu_process::launched("viz", gfx::Size::new(1, 1));
@@ -1234,7 +1309,6 @@ fn a_renderer_is_given_a_channel_to_a_gpu_process_started_again_with_its_grants(
 /// gives it. A renderer launched after sends by the browser from the
 /// start. What Viz refuses would end the renderer. One that ends, Viz
 /// hears its channel is over (that to the browser, what it sent by).
-#[cfg(unix)]
 #[test]
 fn once_no_gpu_process_runs_renderers_send_by_the_browser() {
     let (fallen_back_to, sent) = crossbeam_channel::unbounded();
@@ -1281,7 +1355,6 @@ fn once_no_gpu_process_runs_renderers_send_by_the_browser() {
             }),
         )
         .expect("the renderer starts");
-        contents.register_frame_sink();
         contents.resize(gfx::Size::new(600, 600), 1.0);
         (contents, host_rx, viz_host)
     };
@@ -1390,7 +1463,6 @@ fn once_no_gpu_process_runs_renderers_send_by_the_browser() {
 /// With Viz in a GPU process, a renderer the browser can make no channel
 /// there for (here the GPU process has gone, as when machopo ends) doesn't
 /// start, and the process started for it is ended: it could draw nothing.
-#[cfg(unix)]
 #[test]
 fn a_renderer_with_no_channel_to_the_gpu_process_doesnt_start() {
     let (mut gpu, from_viz) = crate::gpu_process::launched("gone", gfx::Size::new(1, 1));
@@ -1422,8 +1494,9 @@ fn a_renderer_with_no_channel_to_the_gpu_process_doesnt_start() {
         launched.is_err(),
         "a renderer with no channel to Viz started"
     );
-    let pid = pid.try_recv().expect("its process was started");
-    assert_eq!(state_of(pid), None, "its process is there still");
+    let _pid = pid.try_recv().expect("its process was started");
+    #[cfg(unix)]
+    assert_eq!(state_of(_pid), None, "its process is there still");
 }
 
 /// A renderer process sending a Viz frame on a `FrameSinkId` that was not

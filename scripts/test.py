@@ -854,10 +854,10 @@ def cmd_scenarios(args: argparse.Namespace) -> int:
 
     Viz is a GPU process of its own (machopo's, started again), with
     `--in-process-gpu` threads of the browser's: of the test's own process
-    without `--window`. A real window has a GPU process unless said only on
-    macOS: elsewhere a real window's Viz is threads of machopo's by default
-    (machopo's own), Linux's Wayland window has one with `--gpu-process`,
-    and machopo refuses that on Windows."""
+    without `--window`. A real window has a GPU process unless said on macOS
+    and Linux, machopo's own default there; Windows' window can't show one's
+    drawing yet, so its Viz is threads of machopo's, and machopo refuses
+    `--gpu-process` with it."""
     if gpu_process_with_single_process(args):
         return 2
     env = gpu_process_env(
@@ -2204,8 +2204,8 @@ def main() -> int:
             action="store_const",
             const=True,
             help="run machopo with --gpu-process: Viz a process of its own (sets MACHOPO_GPU_PROCESS=1); the "
-            "default where the run can have one (not --single-process; with --window, macOS only: Linux's "
-            "Wayland window has one only when asked, Windows' none)",
+            "default where the run can have one (not --single-process; with --window, macOS and Linux only: "
+            "Windows' window has none)",
         )
         where.add_argument(
             "--in-process-gpu",

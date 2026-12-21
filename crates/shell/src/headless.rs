@@ -541,27 +541,18 @@ fn drive_with_partition(
     web_contents.set_focus(true);
     web_contents.navigate(&mut hosts, url);
 
+    // The tab's sink is registered as the tab is made, before its renderer
+    // may send it anything, and comes with what Viz is sent
+    // (`RegisterFrameSinkId`), as every sink after it does.
     let mut display = Display::new(renderer, web_contents.frame_sink_id());
-    // Its shared images are counted with its process's other sinks'.
-    display.add_frame_sink(
-        web_contents.frame_sink_id(),
-        web_contents.frame_sink_process(),
-    );
     // `BeginFrame`s go out back to back: the next as soon as the renderer
     // has answered the last. Their times are virtual, 60 frames a second,
     // so animations come out the same on every run.
     let mut begin_frames = BeginFrameSource::new();
-    begin_frames.add_client(
-        web_contents.frame_sink_id(),
-        begin_frames_to(web_contents.frame_sink_client()),
-    );
     // Each renderer's sink's client's end, for the pixels of its shared
-    // images: the tab has the one it was made with, and another for each
-    // renderer that takes the tab's place (a navigation to another site).
-    let mut clients = HashMap::from([(
-        web_contents.frame_sink_id(),
-        web_contents.frame_sink_client(),
-    )]);
+    // images: the tab's, and another for each renderer that takes the
+    // tab's place (a navigation to another site).
+    let mut clients = HashMap::new();
     let mut frame_time = 0.0;
     let mut title = None;
     // The navigation `DidFinishLoad` was for and the token of the frame

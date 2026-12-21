@@ -1172,11 +1172,6 @@ fn run_shared_worker_multi_tab_scenario(launcher: browser::RendererLauncher) {
                 }),
             )
             .map_err(|e| format!("failed to start renderer: {e}"))?;
-            let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
-                contents.frame_sink_id(),
-                contents.frame_sink_process(),
-                contents.frame_sink_client(),
-            ));
             Ok(contents)
         }
 
@@ -1201,11 +1196,6 @@ fn run_shared_worker_multi_tab_scenario(launcher: browser::RendererLauncher) {
                 }),
             )
             .ok_or_else(|| "opener gone".to_owned())?;
-            let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
-                contents.frame_sink_id(),
-                contents.frame_sink_process(),
-                contents.frame_sink_client(),
-            ));
             Ok((contents, initial_loader))
         }
 
@@ -1993,11 +1983,6 @@ fn dedicated_worker_raf_pauses_when_hidden_and_stops_on_terminate() {
                 }),
             )
             .map_err(|e| format!("failed to start renderer: {e}"))?;
-            let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
-                contents.frame_sink_id(),
-                contents.frame_sink_process(),
-                contents.frame_sink_client(),
-            ));
             Ok(contents)
         }
 

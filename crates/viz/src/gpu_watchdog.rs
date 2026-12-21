@@ -13,7 +13,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crossbeam_channel::{RecvTimeoutError, Sender, bounded};
 
@@ -149,12 +149,11 @@ enum Checked {
 }
 
 /// A reading of a clock that counts the time the machine sleeps, to tell
-/// against an `Instant`, which doesn't, that it slept. On macOS `Instant`
-/// is `CLOCK_UPTIME_RAW` and `ipc::TimeTicks` (`CLOCK_MONOTONIC` there)
-/// counts the sleep. On Linux both are `CLOCK_MONOTONIC`, which stops
-/// with the machine, so the reading is `CLOCK_BOOTTIME`'s. On Windows
-/// `Instant` counts the sleep as well: nothing tells it there, and a sleep
-/// is a late check.
+/// against an `ipc::LiveTicks`, which doesn't, that it slept. On macOS
+/// `ipc::TimeTicks` is `CLOCK_MONOTONIC`, which counts the sleep, and on
+/// Windows `QueryPerformanceCounter`, which does too. On Linux it is
+/// `CLOCK_MONOTONIC` as well, which there stops with the machine, so the
+/// reading is `CLOCK_BOOTTIME`'s.
 #[derive(Debug, Clone, Copy)]
 struct CountsSleep(
     #[cfg(target_os = "linux")] Duration,
@@ -259,14 +258,14 @@ impl GpuWatchdog {
             .name("GpuWatchdog".into())
             .spawn(move || {
                 let mut wait = timeout;
-                let mut then = (Instant::now(), CountsSleep::now());
+                let mut then = (ipc::LiveTicks::now(), CountsSleep::now());
                 loop {
                     match stopped.recv_timeout(wait) {
                         Err(RecvTimeoutError::Timeout) => {}
                         Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
                     }
-                    let now = (Instant::now(), CountsSleep::now());
-                    let ran = now.0.saturating_duration_since(then.0);
+                    let now = (ipc::LiveTicks::now(), CountsSleep::now());
+                    let ran = now.0.saturating_since(then.0);
                     let passed = now.1.since(then.1);
                     then = now;
                     match checks.check(counts(&threads), wait, ran, passed) {
@@ -313,6 +312,7 @@ pub(crate) fn hung(thread: &'static str, timeout: Duration) -> ! {
 #[cfg(test)]
 mod tests {
     use std::process::Command;
+    use std::time::Instant;
 
     use crossbeam_channel::unbounded;
 
@@ -400,27 +400,38 @@ mod tests {
         assert_eq!(checks.check(vec![1], T, T, T + SLEPT), Checked::Hung(0));
     }
 
+    /// The machine awake, the clock that stands still while it sleeps and
+    /// the one that counts the sleep both keep `Instant`'s time: told
+    /// apart, they say it didn't sleep.
     #[test]
-    fn the_clock_that_counts_sleep_keeps_instants_time_while_the_machine_is_awake() {
+    fn the_two_clocks_keep_instants_time_while_the_machine_is_awake() {
         // Each reading between two `Instant`s, so however long this thread
         // is kept waiting anywhere, the time between the two readings is
         // no shorter than from after the first to before the second, and
         // no longer than from before the first to after the second.
         let before = Instant::now();
-        let then = CountsSleep::now();
+        let then = (ipc::LiveTicks::now(), CountsSleep::now());
         let after = Instant::now();
         std::thread::sleep(Duration::from_millis(50));
         let before_again = Instant::now();
-        let now = CountsSleep::now();
+        let now = (ipc::LiveTicks::now(), CountsSleep::now());
         let after_again = Instant::now();
 
-        let passed = now.since(then);
-        // The two clocks' readings aren't of the same moment to the tick.
+        // The clocks' readings aren't of the same moment to the tick.
         let tick = Duration::from_millis(1);
-        assert!(passed + tick >= before_again.duration_since(after));
-        assert!(passed <= after_again.duration_since(before) + tick);
+        for passed in [now.0.saturating_since(then.0), now.1.since(then.1)] {
+            assert!(
+                passed + tick >= before_again.duration_since(after),
+                "{passed:?}"
+            );
+            assert!(
+                passed <= after_again.duration_since(before) + tick,
+                "{passed:?}"
+            );
+        }
         // Nothing before an earlier reading.
-        assert_eq!(then.since(now), Duration::ZERO);
+        assert_eq!(then.0.saturating_since(now.0), Duration::ZERO);
+        assert_eq!(then.1.since(now.1), Duration::ZERO);
     }
 
     #[test]

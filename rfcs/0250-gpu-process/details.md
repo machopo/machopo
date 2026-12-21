@@ -308,6 +308,27 @@ A 之下 dmabuf 從哪裡來：
 
 所以三家都讓任何 child 交任何 fd，型別由用它的程式管。`pidfd_getfd`（6b 的原型用的）的限制讀的是 man page：要通過 `PTRACE_MODE_ATTACH_REALCREDS` 的檢查，對方不是 dumpable（`PR_SET_DUMPABLE` 是 0）時要 `CAP_SYS_PTRACE`，Yama 和其他 LSM 也可以擋。
 
+### Windows 的交畫面
+
+第 7 階段開始時（2026-12-22）讀 GitHub 上 Chromium 和 Firefox 的 main、Microsoft Learn 的文件、wgpu 30.0.1 的原始碼。7b 的原型做完時在這一節後面補答案。
+
+**DirectComposition 的 target 只能建在自己 process 的視窗上**：`IDCompositionDevice::CreateTargetForHwnd` 和 `IDCompositionDesktopDevice::CreateTargetForHwnd` 的 Remarks 都寫視窗要屬於呼叫的 process，別的 process 的回 `DCOMPOSITION_ERROR_ACCESS_DENIED`（Chromium 的 `ui/gl/dc_layer_tree.cc` 的註解也這樣寫）。所以 GPU process 不能在 Browser 的視窗上建現在 thread 模式用的那棵樹（`viz_platform` 的 `WindowsDCompPresenter`）。
+
+| | A：GPU process 的子視窗 | B：composition surface 的 handle |
+| --- | --- | --- |
+| 做法 | GPU process 在自己的一條 thread 上建子視窗、在它上面建 target 和樹；Browser 驗過視窗是那個 GPU process 的之後 `SetParent` 到自己的視窗下 | Browser 留著自己視窗上的 target 和樹；`DCompositionCreateSurfaceHandle` 建一個 handle、複製進 GPU process，自己用 `IDCompositionDevice::CreateSurfaceFromHandle` 設成 visual 的內容；GPU process 用 `IDXGIFactoryMedia::CreateSwapChainForCompositionSurfaceHandle` 在 handle 上建 swap chain |
+| Chromium | 主畫面走這條。`ui/gl/child_window_win.cc`：GPU process 的 `ChildWindowThread`（「Window owner thread」，有 UI 的 message pump）建一個隱藏、disabled 的 popup 當一開始的 parent，再建子視窗（`WS_CHILDWINDOW \| WS_DISABLED \| WS_VISIBLE`，`WS_EX_NOPARENTNOTIFY \| WS_EX_LAYERED \| WS_EX_TRANSPARENT \| WS_EX_NOREDIRECTIONBITMAP`，視窗程序是 `DefWindowProc`）；`.h` 的註解說畫的視窗要屬於正在畫的 process。`components/viz/host/gpu_host_impl.cc` 的 `AddChildWindow` 交給 `ui/gfx/win/rendering_window_manager.cc` 的 `RegisterChild`：在 Browser 的 UI thread 上，parent 要登記過，`GetWindowThreadProcessId` 要等於 GPU process 的 pid（不是就不掛），再 `SetParent`、`SetWindowPos(HWND_BOTTOM)`。改大小是 GPU process 自己 `SetWindowPos` 子視窗（`DCompPresenter::Resize`） | 只用在 video：`ui/gl/swap_chain_presenter.cc` 建 handle、swap chain 和 visual 都在 GPU process 裡，沒看到 handle 過 process |
+| Firefox | 也是子視窗、disabled、同樣的 extended style（`widget/windows/WinCompositorWindowThread.cpp`，有自己的 thread）；`SetParent` 由 UI process 做（`CompositorWidgetChild::RecvUpdateCompositorWnd`）；target 建在這個視窗上（`gfx/webrender_bindings/DCLayerTree.cpp`）。子視窗在哪個 process 建沒有直接讀到【推論：GPU process，否則 target 建不起來】 | 沒看到 |
+| wgpu 30.0.1 | `SurfaceTargetUnsafe::CompositionVisual`（現在 thread 模式用的） | `SurfaceTargetUnsafe::SurfaceHandle`，wgpu-hal 的 DX12 照它呼叫 `CreateSwapChainForCompositionSurfaceHandle`：不用碰 wgpu-hal |
+| GPU process 要什麼 | 視窗和 message pump（user32、win32k），job 不能擋別的 process 的視窗 handle | 一個 Browser 交過來的 handle（`ipc` 現有的 host 往 child） |
+| 輸入 | 子視窗 disabled 加 `WS_EX_LAYERED \| WS_EX_TRANSPARENT`，輸入落到 parent（Chromium 的註解）；跨 process 的 `SetParent` 之後兩邊的視窗互相送訊息 | Browser 的視窗照舊，沒有別人的視窗 |
+| 退回 thread 模式 | 拆掉子視窗，在 Browser 的視窗上重建 target 和樹 | 樹一直在 Browser，visual 的內容換成 Browser 自己的 swap chain |
+| 不知道的 | 改大小時邊緣露出什麼（parent 沒有 redirection bitmap）；兩個 process 的 DPI awareness 要一樣（`SetParent` 的文件） | 文件沒有明說另一個 process 的樹顯示得出這個 swap chain；改大小、延遲；只有 CPU 的 adapter（WARP）行不行（文件說不支援 `D3D_DRIVER_TYPE_REFERENCE` 這類軟體的驅動） |
+
+### Windows 的 GPU process 的 sandbox（7d 開始前先記下的）
+
+2026-12-22 讀的，7d 開始時再逐條定。Chromium（`content/browser/gpu/gpu_process_host.cc` 的 `GpuSandboxedProcessLauncherDelegate`、`sandbox/policy/win/sandbox_win.cc`）：token 是 `USER_RESTRICTED_SAME_ACCESS` 到 `USER_LIMITED`（註解說更緊的 `USER_RESTRICTED` 會讓 DirectX 和 OpenGL 都壞掉）；job 是 `kLimitedUser`，UI 的限制只有 `SYSTEMPARAMETERS`、`DESKTOP`、`EXITWINDOWS`、`DISPLAYSETTINGS` 四種（不擋別的 process 的視窗 handle）；integrity 是 Low；不用預設的 policy（`DisableDefaultPolicy` 回 true），留在互動的 desktop；win32k 不擋（只有 renderer 擋）；沒有 AppContainer（`IsAppContainerEnabledForSandbox` 對 GPU 回 false）；只載入 Microsoft 簽的 DLL 是啟動之後才加的，`--allow-third-party-modules` 時不加。Firefox 的 `security.sandbox.gpu.level` 在 Windows 上預設是 2（`modules/libpref/init/StaticPrefList.yaml`，讀的）；每一級的 token 和 job（`security/sandbox/win/src/sandboxbroker/sandboxBroker.cpp` 的 `SetSecurityLevelForGPUProcess`）沒有逐字讀到。`sunaba` 現在的 Windows policy 只有 renderer 那一種（AppContainer、lockdown 的 token、擋 win32k、每一種 UI 的限制、另一個 desktop、降到 Untrusted），GPU process 要比它鬆的一種。
+
 ## VSync
 
 | | 留在 Browser | GPU process 自己建 |

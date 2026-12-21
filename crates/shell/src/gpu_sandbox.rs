@@ -654,6 +654,7 @@ pub mod macos {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     use std::ffi::OsStr;
 
     use super::*;

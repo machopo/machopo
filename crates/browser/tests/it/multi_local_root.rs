@@ -272,11 +272,6 @@ impl SharedBrowser {
             }),
         )
         .expect("tab starts");
-        let _ = self.viz.tx.send(VizMsg::RegisterFrameSinkId(
-            contents.frame_sink_id(),
-            contents.frame_sink_process(),
-            contents.frame_sink_client(),
-        ));
         contents.resize(size, 1.0);
         self.tabs.insert(tab, contents);
         tab

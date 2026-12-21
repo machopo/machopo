@@ -1,6 +1,7 @@
 //! The process boundary (Chromium's `ipc/` and `mojo/`): what machopo's
 //! processes share, and what goes between them. The clock every process
-//! reads, [`TimeTicks`]; data pipes ([`data_pipe`]: a response's body from
+//! reads, [`TimeTicks`], and one that stands still while the machine
+//! sleeps, [`LiveTicks`]; data pipes ([`data_pipe`]: a response's body from
 //! the network service to where it is used, across a channel too); the
 //! channels' core ([`core`]: what a channel does with the bytes and
 //! handles a platform reads and writes, and with the memory two processes
@@ -58,4 +59,4 @@ pub mod shared_buffer;
 mod time_ticks;
 mod trace;
 
-pub use time_ticks::TimeTicks;
+pub use time_ticks::{LiveTicks, TimeTicks};

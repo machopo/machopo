@@ -1,10 +1,11 @@
 //! `TimeTicks`: the clock goes forward with `Instant`, and another process
-//! reads the same clock.
+//! reads the same clock. `LiveTicks`: so does the clock that stands still
+//! while the machine sleeps, while it is awake.
 
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use ipc::TimeTicks;
+use ipc::{LiveTicks, TimeTicks};
 
 /// Set for the child process `another_process_reads_the_same_clock`
 /// starts: it prints its reading instead of testing.
@@ -27,6 +28,31 @@ fn the_clock_goes_forward_as_time_does() {
         (later.as_secs_f64() - ticks.as_secs_f64() - measured.as_secs_f64()).abs() < 1e-6,
         "seconds"
     );
+}
+
+/// The machine awake, the clock that stands still while it sleeps goes
+/// forward as `Instant` does, and `TimeTicks`. Whether it does stand still
+/// a test can't tell: it would have to put the machine to sleep.
+#[test]
+fn the_live_clock_goes_forward_as_time_does_while_the_machine_is_awake() {
+    let (live, ticks, instant) = (LiveTicks::now(), TimeTicks::now(), Instant::now());
+    std::thread::sleep(Duration::from_millis(50));
+    let (later, later_ticks, elapsed) = (LiveTicks::now(), TimeTicks::now(), instant.elapsed());
+    let measured = later.saturating_since(live);
+    assert!(measured >= Duration::from_millis(50), "{measured:?}");
+    // Read around the `Instant`s and the other clock's readings: within a
+    // few milliseconds of them.
+    assert!(
+        measured.abs_diff(elapsed) < Duration::from_millis(5),
+        "{measured:?} vs {elapsed:?}"
+    );
+    let ticked = later_ticks.saturating_since(ticks);
+    assert!(
+        measured.abs_diff(ticked) < Duration::from_millis(5),
+        "{measured:?} vs {ticked:?}"
+    );
+    assert_eq!(live.saturating_since(later), Duration::ZERO);
+    assert!(live < later);
 }
 
 #[test]

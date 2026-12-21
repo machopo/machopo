@@ -27,7 +27,11 @@
 | 6e1 `sunaba` 的「有多條 thread 時進」 | ✅（`sunaba` 0.1.3） | 2026-12-21 |
 | 6e2 Linux 的 GPU process 的 sandbox | ✅ | 2026-12-21 |
 | 6f Linux 的預設換過來 | ✅ | 2026-12-22 |
-| 7 Windows | | |
+| 7a 不分平台的部分在 Windows 上跑過 | ✅ | 2026-12-22 |
+| 7b Windows 交畫面的原型 | | |
+| 7c Windows 的視窗：交畫面和 VSync | | |
+| 7d Windows 的 GPU process 的 sandbox | | |
+| 7e Windows 的預設換過來 | | |
 
 ## 驗收
 
@@ -1116,3 +1120,60 @@ thread 模式每秒少一半以上的 frame 是現在 Linux 的 thread 模式本
 - 真視窗的情境：`python3 scripts/test.py scenarios --window`（現在沒給選項就是 GPU process）和 `--in-process-gpu`，第 82 條之前、之後各跑一次，每次 123 個都過，`pipe --window`（`the_real_window_is_driven_the_same`，GPU process 時看 Browser 沒有驅動）、`platform --window`（`MACHOPO_WINDOW_TESTS=1` 的 `viz_platform` 的 `linux::`）也過。真視窗的 `gpu-fallback` 的 log：當掉三次之後「Viz runs in the browser's process」，退回之後的截圖對，改大小之後照新的大小排版。
 - 沒有平台視窗的情境（`python3 scripts/test.py scenarios gpu-fallback`）也過；沒改到 Browser 收訊息的程式，沒跑 `browser fuzz`。
 - 手動（2026-12-22）：`machopo`（預設的 GPU process，`perf`）開一頁左上藍、右下綠、中間紅色方塊在動的頁面，用 automation pipe 從網址列打三次 `about:gpucrash`，之前、之後、改成 700×500 和 1200×900 之後各用 screenshot portal 截兩張整個螢幕，只找那三個顏色的位置和看視窗那一塊（沒有放進 repo，用完就刪）：退回之後工具列和頁面都在、紅色方塊在動；綠色方塊在新的右下角，藍到綠的寬是 933 和 1,600 px（700 和 1,200 乘 1.33），高照視窗減掉工具列，沒有被裁在原本的大小。log：三次都換了新的 GPU process（第三次之後「Viz runs in the browser's process」），退回之後 `configured Wayland subsurface presenter`。人開視窗確認（2026-12-22，使用者）：同樣用 automation pipe 打三次 `about:gpucrash` 退回之後的 `about:demo`，拖拉視窗邊緣改大小沒有問題。
+
+### 第 7a 段（2026-12-22，Windows 11 Home build 26300、AMD Radeon RX 7900 XTX（driver 32.0.32031.5009）、i9-13900K、32 個邏輯 CPU、3840×2160 144 Hz）
+
+開始時定的：已決定的事項第 83 到 85 條；做的時候看到、定的：第 86、87 條。
+
+**只在 Windows 上壞的**：
+
+- `browser` 的整合測試的執行檔也是一些測試起的 renderer process 和 GPU process，連進了 wgpu（`user32`、`gdi32`、`opengl32`），作業系統在 process 啟動時就載入它們；在 renderer 的 sandbox（關掉 win32k 的呼叫）裡起不來，以 `0xC0000142`（DLL 初始化失敗）結束：`renderer_process::a_renderer_process_that_ran_out_of_its_memory_is_told_apart` 每次失敗。`crates/browser/build.rs` 讓整合測試照 `machopo` 執行檔的清單 `/DELAYLOAD` 這些 DLL（第一次呼叫時才載入）。
+- `renderer_process` 的三個測試原本只在 Unix 上跑（`a_renderer_is_given_a_channel_to_a_gpu_process_started_again_with_its_grants`、`once_no_gpu_process_runs_renderers_send_by_the_browser`、`a_renderer_with_no_channel_to_the_gpu_process_doesnt_start`），在 Windows 上也過，拿掉 `#[cfg(unix)]`；最後一個的「process 不在了」（`state_of` 用 `ps`）照舊只在 Unix 上看。
+- clippy 的 `-D warnings` 在 Windows 上擋下兩個：`shell` 的 `WindowLacks::Everything` 沒人建（Windows 的視窗什麼都顯示得了，`cfg_attr(windows, expect(dead_code))`）；`gpu_sandbox.rs` 的測試的 `OsStr` 只有 macOS 和 Linux 用。
+- `test.py` 的說明、`docs/testing.md` 和 `docs/limitations.md` 還寫著 Linux 的視窗預設是 thread（6f 之後不是），改掉。
+
+**watchdog 的不算睡眠的時鐘**（第 84 條）：`ipc::LiveTicks`，Windows 上讀 `QueryUnbiasedInterruptTimePrecise`（100 ns 一個單位），macOS 和 Linux 上是 `Instant`；`gpu_watchdog` 比它和算睡眠的時鐘走了多久。新的測試：`ipc` 的 `time_ticks::the_live_clock_goes_forward_as_time_does_while_the_machine_is_awake`；`gpu_watchdog` 的 `the_two_clocks_keep_instants_time_while_the_machine_is_awake`（原本的 `the_clock_that_counts_sleep_keeps_instants_time_while_the_machine_is_awake`，改用 `LiveTicks`）。做的期間這台沒睡過，真的睡過之後等兩倍沒有確認（測試不能讓機器睡，`docs/test-gaps.md` 的 watchdog 那一列）。
+
+**GPU process 結束時不等 Viz**（第 86 條，量到的和做法在那一條）：新的測試 `viz` 的 `viz_main::tests::the_first_message_comes_once_and_then_the_browsers_going`、`the_gpu_process_waits_for_viz_till_its_browser_goes`；`shell` 的 `automation_pipe::a_gpu_process_ends_as_machopo_does_whatever_viz_is_doing`（`about:gpuhang` 讓 Viz 卡住、watchdog 的期限 300 秒，machopo 照樣結束：沒有放棄等的那一行，GPU process 自己以 0 結束）。改了之後整套 `shell` 的整合測試跑三次，「gave up on the GPU process」從每次 5、6 行變成沒有。
+
+**新分頁的 sink 先登記**（第 87 條，重現和原因在那一條）：拿掉 `WebContents::register_frame_sink`，`shell` 的視窗、headless 的迴圈和 21 個測試不再自己登記。新的測試 `browser` 的 `renderer_process::a_new_tabs_sink_is_registered_before_its_process_is_granted_it`（真的 renderer process，新分頁和它開的視窗：同一個佇列裡登記在 `SinkGrant::Own` 之前）；`web_contents` 的 `register_frame_sink_id_enqueued_before_create_local_root` 多看新分頁的；`navigation::a_renderer_launched_again_has_a_frame_sink_of_its_own` 跳過分頁建立時的那一次登記。
+
+**Mutation test**（`mutants-stage7a.toml`，`test.py mutate --keep-going`）：14 個，11 個抓到。
+
+| 弄壞的地方 | 抓到的測試 |
+| --- | --- |
+| `LiveTicks` 的讀數只留整秒；一個單位當成 1 µs；兩次讀數相減反過來 | `ipc` 的 `time_ticks::` |
+| 整合測試的執行檔啟動時就載入全部 DLL | `renderer_process::a_renderer_process_that_ran_out_of_its_memory_is_told_apart` |
+| GPU process 等 Viz 等多久都等；第一則訊息的那一端收到時就放掉；第二則 `INIT` 照收 | `viz_main::tests::` |
+| 新分頁的、新視窗的 sink 在給 renderer 之後才登記 | `renderer_process::a_new_tabs_sink_is_registered_before_its_process_is_granted_it` |
+
+沒抓到的 3 個：
+
+| 弄壞的地方 | 為什麼沒抓到 |
+| --- | --- |
+| Windows 上 `LiveTicks` 讀算睡眠的 `QueryInterruptTimePrecise`；watchdog 不算睡眠的那一邊讀成算睡眠的時鐘 | 醒著時兩個時鐘走得一樣，測試不能讓機器睡（`docs/test-gaps.md`） |
+| 通道結束時不放掉第一則訊息的那一端 | 等價：IO 的迴圈告訴 handler 通道結束之後就放掉 handler，那一端跟著放掉 |
+
+**看到、和這一段無關的**：
+
+- `shell` 的 `automation_pipe::discovery_tells_of_the_tabs`、`the_machopo_domain_uses_the_window` 在整套 `shell` 的整合測試裡幾乎每次失敗，單獨跑都過，thread 模式（`--in-process-gpu`）和改這一段之前一樣；RFC 0212、0213 的 `progress.md` 也記過前者在整套同時跑時失敗。前者：`about:crash` 的 renderer 的 `targetCrashed` 說 `killed`、不是 `crashed`，結束碼是 1（`TerminateProcess` 的）。Browser 看到 renderer 的通道結束之後等 200 ms（`render_process_host` 的 `GONE_EXIT_WAIT`），還沒結束就 kill【推論：Windows 上當掉的 process 通道先斷，WER 和拆位址空間做完才算結束，機器忙時超過 200 ms；沒有量那一段多久】。後者：Ctrl+Home（捷徑，到不了頁面）前後的兩張截圖不一樣，原因沒有找到。都沒有改，之後再查。
+- process 邊界的壓力測試自己的測試（`scripts/boundary/boundary_test.py`，40 個）在 Windows 上 `Processes.test_memory_now_is_not_the_peak` 每次失敗：Windows 上量的是 `PagefileUsage`（private 的 commit），Python 的匿名 `mmap` 是 pagefile 撐的 section，不算在裡面，寫滿 64 MiB 也沒長。2026-12-14 為了 macOS 改成 `mmap` 時開始的，和這一段無關，沒有改。
+- 整套 `shell` 的整合測試每次有 2 行 renderer 的「shutdown gave up」（machopo 結束時 renderer 2 秒內沒結束、被 kill），thread 模式和改之前也有，沒有查是哪兩個測試。
+
+**檢查**：
+
+- `cargo test -p browser -p shell` 跑三次：`browser` 366 + 471 個、`shell` 135 + 19 + 1,128 個，除了上面兩個都過；`hot_paths::ten_frames` 單獨連跑 12 次都過（第 87 條之前 6 次壞 2 次）。`cargo test -p viz`（222 個）和 `-p ipc` 在改 GPU process 的結束時跑過。
+- `cargo clippy --workspace --all-targets -- -D warnings`（第 87 條之前；之後 `-p browser -p shell`）、`cargo fmt --check`。
+- `sanity.py` 的 deps、spans、boundary、tla、unsafe、tests、numerics、docs。
+- 兩種模式（`--gpu-process`、`--in-process-gpu`）各跑一次，第 87 條改完之後：
+  - 情境（`test.py scenarios`）：162 個都過。
+  - reftest（`test.py reftest`）：168 個都照預期。
+  - WPT 的 `css/css-transforms`、`uievents`、`pointerevents`、`html/semantics/embedded-content/the-iframe-element`：1,047 個測試、7,389 項。`css/css-transforms` 一次給整個目錄就 `WinError 206`（清單裡有 493 個路徑），分三批給（`docs/limitations.md` 的「平台和建置」補上）。`the-iframe-element` 兩種模式都是 17 項非預期，逐條一樣，是第 2b 段起記的那一批（sandbox 的彈出視窗和下載的非預期通過、`iframe_sandbox_navigation_download_allow_downloads.sub.tentative` 的 `<object>` 逾時）。GPU process 那一輪另有 1 個：reftest `css/css-transforms/3dtransform-and-position-sticky-002.html` 差 128 個 pixel、每個 channel 最多差 1；單獨跑兩種模式各 4 次都過。原因是下一條的 WARP：那一批裡有 44 個 machopo 在 WARP 上畫【推論：參考圖和測試是不同 adapter 的 machopo 畫的；wptrunner 的 executor 留著參考圖的截圖，瀏覽器重開之後可能換了 adapter】。
+- Windows 上同時開著的 machopo 超過 10 個，之後開的在 WARP 上畫。WPT、reftest 和 `shell` 的整合測試每次都有約 20 個「viz: no GPU」，兩種模式都有，和這一段無關。原因查到了：這張 AMD 的 D3D12 驅動讓同一個執行檔名稱的 process 最多 10 個有 device。量的：
+  - machopo（`scripts/bench/common.py`，問它用哪個 adapter）：一個接一個開、都開著，兩種模式都是前 10 個 GPU、之後 WARP；同時開 1、4、8、12、16、24、32 個時，WARP 的是 0、0、0、2、4、11、17 個。
+  - 只呼叫 `D3D12CreateDevice` 的 process（Python 的 ctypes，不經過 wgpu）：前 10 個成功，第 11 個起 `0x887A0005`（`DXGI_ERROR_DEVICE_REMOVED`）。驅動在每個成功的 process 建的 event（`AMDSetHookE_<pid>`），失敗的沒有。
+  - 誰和誰算在一起：python 開滿 10 個時 `pythonw` 和 machopo 都還拿得到；machopo 開滿 10 個時，別的資料夾的 `machopo.exe` 拿不到，改了檔名的複本和硬連結拿得到。
+  - 沒有上限的：同一張 GPU 的 D3D11（14 個）、Vulkan（20 個），WARP 的 D3D12（14 個）。
+  - 對這份 RFC：一個 machopo 不管 Viz 在哪裡都只有一個 process 有 device，7b 要比的兩條路也是，所以不改設計；第 7e 段量測時同時只開一個。`docs/limitations.md` 的「Viz、GPU 和記憶體」原本把它記成機器忙的時候列舉不到，改成這個原因。
+- process 邊界的壓力測試（`test.py boundary`，`ci`，GPU process）：84 個，1 個非預期：`render-passes` 非預期的通過。它的 Windows 的預期（Browser 的記憶體超過）是 Viz 在 Browser 的 thread 時記的，第 2c 段在 macOS 上就看過 GPU process 時通過；拿掉 Windows 的預期、改註解，單獨再跑一次照預期。`--explore 20`：20 個 seed 都過。
+- `test.py browser fuzz --side-by-side --jobs 2 --minutes 10`（cargo-fuzz 0.13.2，ASan）：四個都沒有 crash、逾時或記憶體超過；`renderer_message` 37 萬次、`compromised_renderer` 9 萬次、`gpu_message` 72 萬次、`renderer_to_gpu` 25 萬次。第一次在 Windows 上跑：直接跑會連結失敗，用環境變數換成 MSVC 的 `link.exe`（`docs/limitations.md` 的「平台和建置」）。

@@ -123,11 +123,6 @@ impl ClipboardHarness {
             }),
         )
         .expect("renderer starts");
-        let _ = viz_tx.send(VizMsg::RegisterFrameSinkId(
-            contents.frame_sink_id(),
-            contents.frame_sink_process(),
-            contents.frame_sink_client(),
-        ));
         let clipboard = TrackedClipboard::default();
         let mut view = BrowserView::new(contents, hosts, viz_tx, true, Box::new(clipboard.clone()));
         view.set_mac(mac);

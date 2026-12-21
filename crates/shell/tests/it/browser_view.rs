@@ -603,11 +603,6 @@ impl TabFactory for TestTabs {
             }),
         )
         .ok_or_else(|| "opener renderer is gone".to_owned())?;
-        let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
-            contents.frame_sink_id(),
-            contents.frame_sink_process(),
-            contents.frame_sink_client(),
-        ));
         Ok((contents, initial_loader))
     }
 
@@ -648,7 +643,7 @@ fn start_contents(
     host: &Sender<(Option<TabId>, ContentsEvent)>,
 ) -> WebContents {
     let host = host.clone();
-    let contents = WebContents::new(
+    WebContents::new(
         tab,
         hosts,
         test_flags(),
@@ -666,13 +661,7 @@ fn start_contents(
             let _ = host.send((tab, msg));
         }),
     )
-    .expect("renderer starts");
-    let _ = viz.send(VizMsg::RegisterFrameSinkId(
-        contents.frame_sink_id(),
-        contents.frame_sink_process(),
-        contents.frame_sink_client(),
-    ));
-    contents
+    .expect("renderer starts")
 }
 
 /// 400 x 300 CSS px at `scale`, physical px.

@@ -6,10 +6,7 @@
 page = "render-passes.html"
 
 # On Windows DX12 (both discrete GPU and WARP), the 1,100 CreateSharedImage
-# allocations commit ~1.1 GiB of browser private bytes and remain unreleased
-# while the renderer stays up. Seen with Viz threads of the browser's, as
-# the suite ran then; with Viz in a GPU process, as it runs now, they would
-# be the GPU process's, but it hasn't run so on Windows yet.
-[expected.win]
-result = ["browser-memory"]
-limitation = "隔離"
+# allocations commit ~1.1 GiB of private bytes, unreleased while the
+# renderer stays up, where Viz runs: with threads of the browser's
+# (`--in-process-gpu`) it ends with `browser-memory`; in a GPU process, as
+# the suite runs, they aren't the browser's.

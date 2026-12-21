@@ -1132,11 +1132,6 @@ fn dedicated_worker_placeholder_flush_is_vsync_gated_coalesced_and_flushed_on_cl
                 }),
             )
             .map_err(|e| format!("failed to start renderer: {e}"))?;
-            let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
-                contents.frame_sink_id(),
-                contents.frame_sink_process(),
-                contents.frame_sink_client(),
-            ));
             Ok(contents)
         }
 

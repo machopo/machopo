@@ -92,11 +92,6 @@ impl ImeHarness {
             }),
         )
         .expect("renderer starts");
-        let _ = viz_tx.send(VizMsg::RegisterFrameSinkId(
-            contents.frame_sink_id(),
-            contents.frame_sink_process(),
-            contents.frame_sink_client(),
-        ));
         let mut view = BrowserView::new(
             contents,
             hosts,

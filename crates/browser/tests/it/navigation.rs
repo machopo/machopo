@@ -1064,6 +1064,8 @@ fn a_renderer_launched_again_has_a_frame_sink_of_its_own() {
                 assert!(!registered, "the old sink goes first");
                 invalidated = true;
             }
+            // The old one, registered as the tab was made.
+            VizMsg::RegisterFrameSinkId(sink, ..) if sink == old && !invalidated => {}
             VizMsg::RegisterFrameSinkId(sink, process, _) => {
                 assert_eq!(sink, new);
                 // Its images are counted as the new renderer's.

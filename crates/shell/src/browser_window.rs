@@ -499,7 +499,6 @@ impl TabFactory for WindowTabs {
             contents.enable_interactive_ask_timeout();
             contents.set_storage_access_prompt_enabled(true);
         }
-        contents.register_frame_sink();
         Ok(contents)
     }
 
@@ -529,7 +528,6 @@ impl TabFactory for WindowTabs {
             contents.enable_interactive_ask_timeout();
             contents.set_storage_access_prompt_enabled(true);
         }
-        contents.register_frame_sink();
         Ok((contents, initial_loader))
     }
 

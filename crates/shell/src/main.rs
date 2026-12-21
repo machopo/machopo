@@ -1178,6 +1178,10 @@ enum VizRuns {
 #[derive(Debug, Clone, PartialEq)]
 enum WindowLacks {
     /// Anything Viz draws, wherever it runs: machopo opens no window.
+    #[cfg_attr(
+        all(not(target_os = "linux"), not(test)),
+        expect(dead_code, reason = "only a Linux session can lack all a window needs")
+    )]
     Everything(String),
     /// What a GPU process draws; what Viz draws in this process it can.
     GpuProcess(String),

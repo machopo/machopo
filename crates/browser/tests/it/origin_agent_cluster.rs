@@ -149,11 +149,6 @@ impl OacTab {
             }),
         )
         .expect("tab starts");
-        let _ = viz_tx.send(VizMsg::RegisterFrameSinkId(
-            contents.frame_sink_id(),
-            contents.frame_sink_process(),
-            contents.frame_sink_client(),
-        ));
         contents.resize(Size::new(640, 480), 1.0);
         contents.set_opens_windows(true);
         contents.devtools_attach("s1");

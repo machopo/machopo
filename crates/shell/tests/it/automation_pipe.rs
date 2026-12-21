@@ -2220,6 +2220,59 @@ fn renderers_draw_again_by_new_channels_to_a_gpu_process_started_again() {
     assert!(browser.end().success());
 }
 
+/// As machopo ends, its GPU process ends at once, whatever Viz is doing:
+/// here `CrGpuMain` hangs (`about:gpuhang`, its watchdog far too slow to
+/// end it first), and machopo neither waits it out nor kills it. Viz,
+/// let wind down, could take as long as the GPU, shared with whatever else
+/// draws, takes to do what it was given.
+#[test]
+fn a_gpu_process_ends_as_machopo_does_whatever_viz_is_doing() {
+    let mut browser = Browser::start_in(
+        &["--gpu-process", "--gpu-watchdog-timeout-seconds=300"],
+        &[("NO_COLOR", std::ffi::OsStr::new("1"))],
+        Stdio::piped(),
+    );
+    let stderr = browser.child.stderr.take().expect("piped");
+    let (lines_tx, lines) = std::sync::mpsc::channel();
+    let log = std::thread::spawn(move || {
+        let mut text = String::new();
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            text.push_str(&line);
+            text.push('\n');
+            drop(lines_tx.send(line));
+        }
+        text
+    });
+    browser
+        .call(
+            None,
+            "Machopo.navigateFromAddressBar",
+            json!({ "url": "about:gpuhang" }),
+        )
+        .unwrap();
+    // `CrGpuMain` says so as it hangs.
+    let start = Instant::now();
+    loop {
+        let line = lines
+            .recv_timeout(TIMEOUT.saturating_sub(start.elapsed()))
+            .expect("CrGpuMain hangs");
+        if line.contains("CrGpuMain hangs") {
+            break;
+        }
+    }
+    assert!(browser.end().success());
+    let log = log.join().unwrap();
+    assert!(!log.contains(browser::shutdown::GAVE_UP), "{log}");
+    let ended: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("the GPU process ended"))
+        .collect();
+    assert!(
+        ended.len() == 1 && ended[0].contains("killed=false"),
+        "{ended:#?}"
+    );
+}
+
 /// `about:gpuhang` typed in the address bar hangs the GPU process's
 /// `CrGpuMain`, and its watchdog (past two seconds here, as the browser's
 /// switch tells the GPU process) ends it: another is started in its place,

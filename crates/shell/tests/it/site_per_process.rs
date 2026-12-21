@@ -144,11 +144,6 @@ impl TabFactory for OopifTabs {
             }),
         )
         .map_err(|e| format!("failed to start renderer: {e}"))?;
-        let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
-            contents.frame_sink_id(),
-            contents.frame_sink_process(),
-            contents.frame_sink_client(),
-        ));
         Ok(contents)
     }
 
@@ -173,11 +168,6 @@ impl TabFactory for OopifTabs {
             }),
         )
         .ok_or_else(|| "opener renderer is gone".to_owned())?;
-        let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
-            contents.frame_sink_id(),
-            contents.frame_sink_process(),
-            contents.frame_sink_client(),
-        ));
         Ok((contents, initial_loader))
     }
 

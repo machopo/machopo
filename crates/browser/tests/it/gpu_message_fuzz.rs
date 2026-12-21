@@ -134,10 +134,9 @@ impl Browser {
         )
         .expect("a GPU process with nothing at its end starts");
         let mut tab = FakeRenderer::with_viz(partition(), viz);
-        // What the embedder does with a tab it shows: registers its first
-        // sink with Viz, and sizes it.
+        // What the embedder does with a tab it shows: sizes it (its first
+        // sink is registered with Viz as it is made).
         let contents = &mut tab.web_contents;
-        contents.register_frame_sink();
         contents.resize(gfx::Size::new(1000, 1000), 1.0);
         tab.settle();
         let mut browser = Self {

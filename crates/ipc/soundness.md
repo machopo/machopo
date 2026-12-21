@@ -87,7 +87,7 @@ macOS 那一層的測試在 `src/platform/macos/` 各檔的單元測試和 `crat
 
 每一處在程式裡都有 `// SAFETY:`；這裡是同樣的論證，集中在一處方便審查。新增或改動一處時兩邊一起改。
 
-### 核心和 `TimeTicks`
+### 核心和時鐘（`TimeTicks`、`LiveTicks`）
 
 | 地方 | 為什麼安全 |
 | --- | --- |
@@ -102,6 +102,7 @@ macOS 那一層的測試在 `src/platform/macos/` 各檔的單元測試和 `crat
 | `core/region.rs` 的 `Table::read`（從 region 複製出來、`set_len`） | 長度先和 region 的長度比過（`Table::named`，超過的是 `OutsideRegion`）；目的地是剛 `reserve` 過的多餘容量，`set_len` 只涵蓋剛寫的那幾個位元組。對方可能同時在寫那一塊：讀到的是位元組，不當成有不變量的型別，複製出來之後才交給上層 |
 | `core/region.rs` 的 `HeapMemory`（`Box::into_raw`、`from_raw`、`Send`、`Sync`） | 指標來自 `new` 裡的 `Box::into_raw`，只在 `drop` 還回去一次；配置是這個值自己的，經過 `Memory` 的讀寫都是整段位元組的複製，兩端同時複製和跨 process 的 mapping 是同一種情況 |
 | `time_ticks.rs` 的 `QueryPerformanceFrequency`、`QueryPerformanceCounter`（只在 Windows） | 傳進去的指標指向一個活著的 `i64`，呼叫只寫它、不留著它；Windows XP 以後這兩個呼叫不會失敗。頻率讀成 0 時當成 1，不會除以 0 |
+| `time_ticks.rs` 的 `QueryUnbiasedInterruptTimePrecise`（只在 Windows，`LiveTicks`） | 傳進去的指標指向一個活著的 `u64`，呼叫只寫它、不留著它；它沒有失敗的回傳（Windows 10 以後都有，Rust 的標準函式庫也要 Windows 10）。讀數換成 `Duration` 時，秒是除法、奈秒是不到一秒的餘數乘 100，不會溢位 |
 
 ### 跟著訊息的檔案（`file.rs`）
 

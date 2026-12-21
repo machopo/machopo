@@ -116,6 +116,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Pipes",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
 ] }
 # DirectComposition COM interfaces, DWM timing, and DXGI VBlank fallback in
 # `viz_platform` (in the tree already, through `wgpu-hal`'s DX12 backend).

@@ -4,7 +4,7 @@
 
 `unsafe` 只放在這裡和 `bindings`（`python3 scripts/sanity.py unsafe` 檢查）：這裡的是作業系統的 API，和對共用記憶體的複製。
 
-## `TimeTicks`
+## `TimeTicks`、`LiveTicks`
 
 作業系統的單調時鐘的讀數（Chromium 的 `base::TimeTicks`）。Rust 的 `Instant` 讀不出原始值，不能跨 process；`TimeTicks` 可以序列化，不同 process 讀到的時間可以互相比較。它不從特定的時刻算起（多半是開機），只有兩個讀數的差有意義；DevTools 的 `MonotonicTime` 是它換成秒（`as_secs_f64`）。
 
@@ -15,8 +15,13 @@ let took = ipc::TimeTicks::now().saturating_since(start);
 ```
 
 - Linux、macOS：`rustix` 的 `clock_gettime(CLOCK_MONOTONIC)`，安全的 API。macOS 上它算進睡眠的時間（Rust 的 `Instant` 用的 `CLOCK_UPTIME_RAW` 不算），兩者不要混著減。
-- Windows：`QueryPerformanceCounter`，頻率開機時就固定，第一次讀時記下來。
+- Windows：`QueryPerformanceCounter`，頻率開機時就固定，第一次讀時記下來。它也算進睡眠的時間（Rust 的 `Instant` 用的就是它）。
 - `performance.now()` 等網頁看得到的時鐘照舊用 `Instant`（renderer 的 `Clock`）；`TimeTicks` 給要跨 process 對齊的時間：載入的時間（`protocol::network::LoadTiming`）和 DevTools 的事件。
+
+`LiveTicks` 是機器睡著時不走的時鐘（Chromium 的 `base::LiveTicks`），和算睡眠的那一個比，就知道兩個讀數之間機器睡了多久（GPU process 的 watchdog 這樣用）。只在一個 process 裡用，不序列化。
+
+- Linux、macOS：包著 `Instant`（`CLOCK_MONOTONIC` 和 `CLOCK_UPTIME_RAW`，都不算睡眠）。
+- Windows：`QueryUnbiasedInterruptTimePrecise`，100 ns 一個單位。不用 `QueryUnbiasedInterruptTime`：它只在系統計時器的 tick（預設 15.6 ms）才前進。
 
 ## `data_pipe`
 

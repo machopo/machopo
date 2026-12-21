@@ -300,6 +300,29 @@ fn frame_sink_client_id(tab: TabId) -> u32 {
     client_id
 }
 
+/// Registers a new tab's main frame's sink with Viz, its client `main`'s,
+/// before the renderer may send it anything: before the process is granted
+/// the sink and told of the local root, as every other local root's sink
+/// is (Chromium's `RenderWidgetHostView` registers its `FrameSinkId` as it
+/// is made, Aura's by its `DelegatedFrameHost`, before the renderer can
+/// make its sink). What the renderer sends Viz comes by a way of its own
+/// (straight to a GPU process), and Viz drops what a sink it doesn't know
+/// sends, its first `SetNeedsBeginFrame` with it: the page would never be
+/// drawn.
+fn register_main_frame_sink(
+    frame_sinks: &mut HostFrameSinks,
+    viz: &VizSender,
+    sink: FrameSinkId,
+    main: &RendererHandle,
+) {
+    frame_sinks.register(
+        viz,
+        sink,
+        main.id().child_process_id(),
+        main.frame_sink_client(),
+    );
+}
+
 /// The tab whose renderer's frame sink `sink` is, if any.
 fn tab_of_frame_sink(sink: FrameSinkId) -> Option<TabId> {
     sink.client_id.checked_sub(1).map(TabId)
@@ -1683,6 +1706,13 @@ impl WebContents {
         let devtools_frame_token = devtools_frame_token();
         let local_root = local_frame_token();
         let root = FrameTreeNodeId::new();
+        let mut frame_sinks = HostFrameSinks::default();
+        register_main_frame_sink(
+            &mut frame_sinks,
+            &viz,
+            frame_sink_id,
+            &process.handle_for(local_root),
+        );
         let handle = process.create_local_root(LocalRootInit {
             local_root,
             devtools_frame_token,
@@ -1714,7 +1744,7 @@ impl WebContents {
             sink_ids,
             partition,
             viz,
-            frame_sinks: HostFrameSinks::default(),
+            frame_sinks,
             navigation_ids: SequenceNumber::starting_at(1),
             document_navigation_id: 0,
             controller: NavigationController::default(),
@@ -1903,9 +1933,15 @@ impl WebContents {
             .register_loader(loader_params)
             .ok()?;
         let site_instance = hosts.share(opener_site, local_root, tab, root)?;
-        let handle = hosts
-            .host_mut(&site_instance)?
-            .add_local_root_sink(local_root, frame_sink_id);
+        let host = hosts.host_mut(&site_instance)?;
+        let mut frame_sinks = HostFrameSinks::default();
+        register_main_frame_sink(
+            &mut frame_sinks,
+            &viz,
+            frame_sink_id,
+            &host.handle_for(local_root),
+        );
+        let handle = host.add_local_root_sink(local_root, frame_sink_id);
         let mut frame_tree = FrameTree::new_with_host(
             root,
             devtools_frame_token,
@@ -1933,7 +1969,7 @@ impl WebContents {
             sink_ids,
             partition,
             viz,
-            frame_sinks: HostFrameSinks::default(),
+            frame_sinks,
             navigation_ids: SequenceNumber::starting_at(1),
             document_navigation_id: 0,
             controller: NavigationController::default(),
@@ -2104,19 +2140,6 @@ impl WebContents {
     /// sink comes by Viz's own way ([`viz_host_event`]).
     pub fn frame_sink_client(&self) -> FrameSinkClient {
         self.main_handle().frame_sink_client()
-    }
-
-    /// Registers the main frame's sink with Viz ([`Self::frame_sink_id`],
-    /// [`Self::frame_sink_process`], [`Self::frame_sink_client`]), as the
-    /// embedder does once it has made the tab (Chromium's
-    /// `RenderWidgetHostViewBase` registers its `FrameSinkId` as it is
-    /// made). The tab registers the sinks of renderers launched after
-    /// itself.
-    pub fn register_frame_sink(&mut self) {
-        let sink = self.frame_sink_id();
-        let process = self.frame_sink_process();
-        let client = self.frame_sink_client();
-        self.frame_sinks.register(&self.viz, sink, process, client);
     }
 
     /// A GPU process is started in place of one gone: it is told the
@@ -14516,33 +14539,14 @@ mod tests {
         )
     }
 
-    /// Deterministically verifies that both `replace_renderer` (fresh and
-    /// warm-reused) and `prepare_subframe_commit` (fresh and warm-reused)
-    /// enqueue `VizMsg::RegisterFrameSinkId` strictly before calling
-    /// `create_local_root`, and that `replace_renderer` invalidates the old
-    /// sink before registering the new one.
+    /// Deterministically verifies that a new tab, `replace_renderer` (fresh
+    /// and warm-reused) and `prepare_subframe_commit` (fresh and
+    /// warm-reused) enqueue `VizMsg::RegisterFrameSinkId` strictly before
+    /// calling `create_local_root`, and that `replace_renderer` invalidates
+    /// the old sink before registering the new one.
     #[test]
     fn register_frame_sink_id_enqueued_before_create_local_root() {
         let (viz_tx, viz_rx) = crossbeam_channel::unbounded();
-        let mut hosts = RenderProcessHosts::new();
-        let mut contents = WebContents::new(
-            TabId(0),
-            &mut hosts,
-            test_flags(),
-            RendererLauncher::Detached,
-            viz_tx.clone(),
-            test_partition(),
-            Box::new(|_, _| {}),
-        )
-        .unwrap();
-        let initial_sink = contents.frame_sink_id();
-        let _ = viz_tx.send(VizMsg::RegisterFrameSinkId(
-            initial_sink,
-            contents.frame_sink_process(),
-            contents.frame_sink_client(),
-        ));
-        contents.resize(Size::new(640, 480), 1.0);
-
         let registered = Arc::new(Mutex::new(HashSet::<FrameSinkId>::new()));
         let viz_events = Arc::new(Mutex::new(Vec::<(bool, FrameSinkId)>::new()));
         let observed = Arc::new(Mutex::new(Vec::<(FrameSinkId, bool)>::new()));
@@ -14570,6 +14574,21 @@ mod tests {
                 .unwrap()
                 .push((sink, reg.contains(&sink)));
         });
+
+        // 0. A new tab: its main frame's.
+        let mut hosts = RenderProcessHosts::new();
+        let mut contents = WebContents::new(
+            TabId(0),
+            &mut hosts,
+            test_flags(),
+            RendererLauncher::Detached,
+            viz_tx,
+            test_partition(),
+            Box::new(|_, _| {}),
+        )
+        .unwrap();
+        let initial_sink = contents.frame_sink_id();
+        contents.resize(Size::new(640, 480), 1.0);
 
         // 1. `replace_renderer` with a fresh process.
         let bi = contents.browsing_instance();
@@ -14661,7 +14680,8 @@ mod tests {
         assert_ne!(sink_after_warm_replace, sink_after_fresh_replace);
 
         let seen = observed.lock().unwrap().clone();
-        assert_eq!(seen.len(), 4, "expected 4 create_local_root calls");
+        assert_eq!(seen.len(), 5, "expected 5 create_local_root calls");
+        assert_eq!(seen[0].0, initial_sink);
         for (sink, registered_before) in &seen {
             assert!(
                 *registered_before,

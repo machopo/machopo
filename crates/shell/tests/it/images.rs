@@ -947,11 +947,6 @@ fn windowed_async_image_decoding_scrolls_and_animates_without_stalling() {
                 }),
             )
             .map_err(|e| format!("failed to start renderer: {e}"))?;
-            let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
-                contents.frame_sink_id(),
-                contents.frame_sink_process(),
-                contents.frame_sink_client(),
-            ));
             Ok(contents)
         }
 

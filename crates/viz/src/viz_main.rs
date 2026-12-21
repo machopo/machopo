@@ -14,10 +14,12 @@
 //! late reads no renderer's channel before it has entered it.
 
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
 use std::time::Instant;
 
-use crossbeam_channel::Sender;
+use crossbeam_channel::{Receiver, SendError, Sender};
 use ipc::core::channel::Gone;
 use ipc::core::frame::BadMessage;
 use ipc::endpoint::{self, Endpoint, Handler, IoLoop, Link, LoopHandle, Platform, Received};
@@ -80,8 +82,12 @@ pub enum GpuExit {
 /// says Viz starts with, then each message to Viz, and the renderers'
 /// channels.
 struct GpuChannel<P: Platform> {
-    /// Where the first message goes; none once it came.
+    /// Where the first message goes, kept after it came: let go of as the
+    /// channel is over, it tells whoever waits there that the browser has
+    /// gone.
     init: Option<Sender<GpuInit>>,
+    /// The first message came: another is a bad one.
+    initialized: bool,
     /// Viz's queue; none once the channel is over.
     viz: Option<Sender<VizMsg>>,
     link: Link<P>,
@@ -130,7 +136,10 @@ impl<P: Platform> Handler<P> for GpuChannel<P> {
         match message.destination() {
             to_gpu::INIT => {
                 // Once: Viz starts with what it was told first.
-                let init = self.init.take().ok_or(BadMessage::Rejected)?;
+                if std::mem::replace(&mut self.initialized, true) {
+                    return Err(BadMessage::Rejected);
+                }
+                let init = self.init.as_ref().ok_or(BadMessage::Rejected)?;
                 let first = message.decode::<GpuInit>()?;
                 if init.send(first).is_err() {
                     tracing::debug!("the GPU process ended before Viz started");
@@ -197,9 +206,9 @@ impl<P: Platform> Handler<P> for GpuChannel<P> {
 
     fn gone(&mut self, gone: Gone) {
         // No browser: nothing to draw for. Whoever waits for the first
-        // message hears there is none; Viz, if it runs, finishes what it
-        // drew, lets go of its device and ends; the IO thread is stopped
-        // once it has.
+        // message, or for the browser to go, hears it has; Viz, if it runs,
+        // is told to end (which the process doesn't wait for,
+        // `run_gpu_process`).
         tracing::debug!(?gone, "the channel to the browser is over");
         self.init = None;
         if let Some(viz) = self.viz.take()
@@ -398,7 +407,8 @@ impl<P: Platform> Handler<P> for FromRenderer<P> {
 /// Serves the GPU process's end of its channel to the browser (`link`'s,
 /// read by `endpoint`) on `io`, the process's IO thread, as
 /// [`run_gpu_process`] does: the first message goes to `init`, if it is
-/// given, and what is for Viz to `viz`, Viz's queue, a renderer process's
+/// given (which is let go of as the channel is over), and what is for Viz
+/// to `viz`, Viz's queue, a renderer process's
 /// checked can be right as it is read; the window's buffers the browser
 /// gives back to `released`. The renderers' channels the browser gives it
 /// are held unread until what this returns is opened. On a platform of
@@ -421,6 +431,7 @@ pub fn serve_gpu_channel<P: Platform>(
         endpoint,
         GpuChannel {
             init,
+            initialized: false,
             viz: Some(viz),
             link,
             renderer_channels: Arc::clone(&held),
@@ -638,11 +649,57 @@ fn window_renderer(_: WindowOutput) -> Result<WgpuRenderer, String> {
     Err("a GPU process draws a browser's window only on macOS and Linux".to_owned())
 }
 
+/// What [`run_gpu_process`] stops waiting at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Over {
+    /// Viz's threads are over: by themselves (Viz couldn't draw, or
+    /// panicked), or as told once the browser had gone.
+    Viz,
+    /// The browser has gone, Viz left as it is.
+    BrowserGone,
+}
+
+/// Waits for Viz's threads (`viz`) to be over or the browser to go
+/// (`browser`, where its first message came, let go of), whichever is
+/// first. A thread of its own joins Viz's, as a join can't be waited on
+/// with a channel; if none can start, Viz alone is waited for.
+fn viz_over_or_browser_gone<T>(viz: JoinHandle<()>, browser: &Receiver<T>) -> Over {
+    let (to_joiner, joined) = crossbeam_channel::bounded::<JoinHandle<()>>(1);
+    let (over, viz_over) = crossbeam_channel::bounded::<Infallible>(0);
+    let joiner = std::thread::Builder::new()
+        .name("VizJoiner".into())
+        .spawn(move || {
+            // Viz that panicked is over all the same.
+            if let Ok(viz) = joined.recv() {
+                drop(viz.join());
+            }
+            drop(over);
+        });
+    if joiner.is_err() {
+        drop(viz.join());
+        return Over::Viz;
+    }
+    if let Err(SendError(viz)) = to_joiner.send(viz) {
+        drop(viz.join());
+        return Over::Viz;
+    }
+    crossbeam_channel::select! {
+        recv(viz_over) -> _ => Over::Viz,
+        recv(browser) -> _ => Over::BrowserGone,
+    }
+}
+
 /// Runs Viz in this process until its channel is over: `channel` is the
 /// process's end of the channel to its browser
 /// (`ipc::platform::inherited`), Viz's threads watched as `watchdog`
 /// says, the sandbox entered as `sandbox` says. Returns on the thread it
-/// was called on, once Viz's threads and the IO thread are over.
+/// was called on, once Viz's threads are over, or its browser has gone,
+/// whichever is first, and the IO thread is over. Viz isn't waited for
+/// once the browser has gone: nothing it draws is seen, and it may be
+/// waiting for the GPU, which, shared with whatever else draws, may take
+/// longer than the browser waits for the process to end (Chromium's GPU
+/// process ends at once as its channel to the browser errs,
+/// `VizMainImpl::ExitProcess`). The process, ending, takes it with it.
 pub fn run_gpu_process(channel: Channel, watchdog: Watchdog, sandbox: GpuSandbox) -> GpuExit {
     let (link, endpoint) = endpoint::endpoint(channel, gpu_channel::config(false));
     let Some((io, io_handle)) = IoLoop::new() else {
@@ -807,8 +864,9 @@ pub fn run_gpu_process(channel: Channel, watchdog: Watchdog, sandbox: GpuSandbox
             match started {
                 Ok(viz_thread) => {
                     tracing::info!("Viz has started in the GPU process");
-                    // Viz that panicked has ended all the same.
-                    drop(viz_thread.join());
+                    if viz_over_or_browser_gone(viz_thread, &first) == Over::BrowserGone {
+                        tracing::debug!("the browser has gone: the GPU process ends");
+                    }
                     GpuExit::Ended
                 }
                 Err(_) => GpuExit::NotStarted,
@@ -923,6 +981,15 @@ mod tests {
             vsync: Option<Sender<VSyncTick>>,
             released: Option<OnBufferReleased>,
         ) -> (Self, RendererChannels<Local>) {
+            Self::starting(None, vsync, released)
+        }
+
+        /// [`Gpu::holding`], the browser's first message going to `init`.
+        fn starting(
+            init: Option<Sender<GpuInit>>,
+            vsync: Option<Sender<VSyncTick>>,
+            released: Option<OnBufferReleased>,
+        ) -> (Self, RendererChannels<Local>) {
             let (io, handle) = IoLoop::<Local>::new().unwrap();
             std::thread::spawn(move || io.run());
             let (browser_end, gpu_end) = local::pair(None);
@@ -932,7 +999,7 @@ mod tests {
             let (to_viz, viz) = unbounded();
             let (told, heard) = unbounded();
             let renderer_channels =
-                serve_gpu_channel(&handle, gpu_endpoint, link, None, to_viz, vsync, released);
+                serve_gpu_channel(&handle, gpu_endpoint, link, init, to_viz, vsync, released);
             handle.serve(
                 browser_endpoint,
                 Hears {
@@ -1020,6 +1087,63 @@ mod tests {
             frame_time: 0.0,
             interval_ms: 16.0,
         })
+    }
+
+    /// The browser's first message, which says how Viz starts, goes once to
+    /// whoever waits for it, which is then left waiting while the browser
+    /// is there: another first message is a bad one, the channel is over,
+    /// and the wait with it.
+    #[test]
+    fn the_first_message_comes_once_and_then_the_browsers_going() {
+        let (init, first) = unbounded();
+        let (gpu, renderer_channels) = Gpu::starting(Some(init), None, None);
+        renderer_channels.open();
+        let gpu_init = GpuInit {
+            viz: protocol::viz::VizInit {
+                root_frame_sink: SINK,
+                shared_image_limits: protocol::viz::SharedImageLimits::default(),
+            },
+            output: GpuOutput::Offscreen(gfx::Size::new(8, 8)),
+            forwarded_vsync: false,
+        };
+        gpu.browser.send(to_gpu::INIT, &gpu_init).unwrap();
+        assert_eq!(first.recv_timeout(TIMEOUT), Ok(gpu_init.clone()));
+        assert_eq!(
+            first.recv_timeout(Duration::from_millis(50)),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout)
+        );
+        gpu.browser.send(to_gpu::INIT, &gpu_init).unwrap();
+        assert_eq!(
+            first.recv_timeout(TIMEOUT),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    /// The GPU process waits for Viz till its browser goes, and no longer:
+    /// Viz that doesn't end (here, it waits for what never comes; in the
+    /// process, for the GPU) isn't waited for then. Viz over first is.
+    #[test]
+    fn the_gpu_process_waits_for_viz_till_its_browser_goes() {
+        let (unstick, stuck) = crossbeam_channel::bounded::<()>(0);
+        // Nothing is sent: the end goes.
+        let viz = std::thread::spawn(move || assert!(stuck.recv().is_err()));
+        let (browser, first) = crossbeam_channel::bounded::<()>(1);
+        let (waited_tx, waited) = crossbeam_channel::bounded(1);
+        let waiting = std::thread::spawn(move || {
+            waited_tx
+                .send(viz_over_or_browser_gone(viz, &first))
+                .unwrap();
+        });
+        // Not before the browser goes: Viz runs still.
+        assert!(waited.recv_timeout(Duration::from_millis(100)).is_err());
+        drop(browser);
+        assert_eq!(waited.recv_timeout(TIMEOUT), Ok(Over::BrowserGone));
+        waiting.join().unwrap();
+        drop(unstick);
+
+        let (_browser, first) = crossbeam_channel::bounded::<()>(1);
+        let viz = std::thread::spawn(|| {});
+        assert_eq!(viz_over_or_browser_gone(viz, &first), Over::Viz);
     }
 
     /// What a renderer sends its sinks goes to Viz as its process's, its
