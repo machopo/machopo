@@ -9,6 +9,11 @@ pub(crate) enum DebugUrl {
     /// another is started in its place. With Viz as the browser's threads
     /// there is none, and nothing is done.
     GpuCrash,
+    /// `about:gpuhang`: the GPU process's `CrGpuMain` hangs
+    /// (`chrome://gpuhang`), its watchdog ends it, and another is started
+    /// in its place. With Viz as the browser's threads nothing would end
+    /// it, and nothing is done.
+    GpuHang,
     /// `about:gpulost`: Viz loses its GPU device, as a driver reset would,
     /// and takes another (Chromium has no such URL).
     GpuLost,
@@ -23,6 +28,7 @@ pub(crate) enum DebugUrl {
 pub(crate) fn debug_url(url: &str) -> Option<DebugUrl> {
     match url {
         "about:gpucrash" => Some(DebugUrl::GpuCrash),
+        "about:gpuhang" => Some(DebugUrl::GpuHang),
         "about:gpulost" => Some(DebugUrl::GpuLost),
         "about:crash" => Some(DebugUrl::Crash),
         _ => None,

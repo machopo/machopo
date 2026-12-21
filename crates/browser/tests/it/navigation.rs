@@ -1661,6 +1661,21 @@ fn the_gpu_crash_url_crashes_only_a_gpu_process_and_navigates_nowhere() {
     web_contents.shutdown();
 }
 
+/// `about:gpuhang` hangs the GPU process, for its watchdog to end it, and
+/// navigates nowhere; with Viz in the browser's threads nothing would end
+/// it, and Viz is told nothing.
+#[test]
+fn the_gpu_hang_url_hangs_only_a_gpu_process_and_navigates_nowhere() {
+    let (mut web_contents, _host_rx, viz_rx, _begin_frames) = tab_with_viz();
+    viz_rx.try_iter().for_each(drop);
+    web_contents.navigate("about:gpuhang");
+    assert_eq!(web_contents.latest_navigation_id(), 0);
+    assert_eq!(web_contents.visible_url(), None);
+    let sent: Vec<VizMsg> = viz_rx.try_iter().collect();
+    assert!(sent.is_empty(), "{sent:?}");
+    web_contents.shutdown();
+}
+
 /// When Viz takes a new GPU device, it tells each client by the end it
 /// was registered with: the tab's end tells its local root's compositor,
 /// which lets go of every shared image it made.
@@ -1893,6 +1908,7 @@ fn a_page_may_navigate_to_about_blank_alone() {
     let (mut web_contents, _host_rx, viz_rx, _begin_frames) = tab_with_viz();
     for url in [
         "about:gpucrash",
+        "about:gpuhang",
         "about:gpulost",
         "about:crash",
         "about:demo",

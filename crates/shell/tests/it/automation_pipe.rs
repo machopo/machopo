@@ -2048,25 +2048,6 @@ fn renderers_draw_by_their_own_channels_to_a_gpu_process() {
         ),
     ]);
     let mut browser = Browser::start_with(&["--gpu-process"]);
-    // What is drawn at `(x, y)` in the window, once it is `color`: the
-    // frame of another site's shows when its renderer has drawn it, which
-    // no load waits for.
-    let drawn = |browser: &mut Browser, (x, y): (f64, f64), color: [u8; 3]| {
-        let start = Instant::now();
-        let (x, y) = (x as usize, y as usize);
-        loop {
-            let ((width, _), pixels) = browser.capture();
-            let i = (y * width as usize + x) * 4;
-            if pixels[i..i + 3] == color {
-                return;
-            }
-            assert!(
-                start.elapsed() < TIMEOUT,
-                "{:?} at {x}, {y}, not {color:?}",
-                &pixels[i..i + 3]
-            );
-        }
-    };
     browser
         .call(
             None,
@@ -2129,22 +2110,6 @@ fn renderers_draw_again_by_new_channels_to_a_gpu_process_started_again() {
         ),
     ]);
     let mut browser = Browser::start_with(&["--gpu-process"]);
-    let drawn = |browser: &mut Browser, (x, y): (f64, f64), color: [u8; 3]| {
-        let start = Instant::now();
-        let (x, y) = (x as usize, y as usize);
-        loop {
-            let ((width, _), pixels) = browser.capture();
-            let i = (y * width as usize + x) * 4;
-            if pixels[i..i + 3] == color {
-                return;
-            }
-            assert!(
-                start.elapsed() < TIMEOUT,
-                "{:?} at {x}, {y}, not {color:?}",
-                &pixels[i..i + 3]
-            );
-        }
-    };
     browser
         .call(
             None,
@@ -2185,6 +2150,84 @@ fn renderers_draw_again_by_new_channels_to_a_gpu_process_started_again() {
     drawn(&mut browser, (x, y), [0, 255, 0]);
     assert_eq!(renderer_pids(&mut browser), renderers);
     assert!(browser.end().success());
+}
+
+/// `about:gpuhang` typed in the address bar hangs the GPU process's
+/// `CrGpuMain`, and its watchdog (past two seconds here, as the browser's
+/// switch tells the GPU process) ends it: another is started in its place,
+/// and the page is drawn there again, its tile of two colors too. The
+/// browser's log says the one gone hung, not crashed.
+#[test]
+fn a_gpu_process_that_hung_is_ended_by_its_watchdog_and_another_draws() {
+    let server = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            "<!DOCTYPE html><style>html, body { margin: 0; background: blue }</style>\
+             <div id=d style='width: 10px; height: 10px; background: yellow'></div>",
+        ),
+    )]);
+    // The browser's log without colors, its fields as they are read.
+    let mut browser = Browser::start_in(
+        &["--gpu-process", "--gpu-watchdog-timeout-seconds=2"],
+        &[("NO_COLOR", std::ffi::OsStr::new("1"))],
+        Stdio::piped(),
+    );
+    let mut stderr = browser.child.stderr.take().expect("piped");
+    let log = std::thread::spawn(move || {
+        let mut text = String::new();
+        drop(stderr.read_to_string(&mut text));
+        text
+    });
+    browser
+        .call(
+            None,
+            "Machopo.navigateFromAddressBar",
+            json!({ "url": server.url("/") }),
+        )
+        .unwrap();
+    browser
+        .call(None, "Machopo.waitForLoad", json!({}))
+        .unwrap();
+    let (x, y) = browser.center("#d");
+    drawn(&mut browser, (x, y), [255, 255, 0]);
+    drawn(&mut browser, (x + 20.0, y), [0, 0, 255]);
+    let gpu = gpu_pid(&mut browser);
+
+    browser
+        .call(
+            None,
+            "Machopo.navigateFromAddressBar",
+            json!({ "url": "about:gpuhang" }),
+        )
+        .unwrap();
+    // Sooner than the default's watchdog would end it (25 seconds at the
+    // least): it is the switch's that did.
+    let start = Instant::now();
+    while gpu_pid(&mut browser) == gpu {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "no GPU process in place of {gpu}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drawn(&mut browser, (x, y), [255, 255, 0]);
+    drawn(&mut browser, (x + 20.0, y), [0, 0, 255]);
+    assert!(browser.end().success());
+    let log = log.join().unwrap();
+    assert!(
+        log.contains("the GPU process hung") && log.contains("CrGpuMain"),
+        "{log}"
+    );
+    // The browser tells the one that hung from the one ended with it.
+    let ended: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("the GPU process ended"))
+        .collect();
+    assert!(
+        ended.len() == 2 && ended[0].contains("hung=true") && ended[1].contains("hung=false"),
+        "{ended:#?}"
+    );
 }
 
 /// Without `--headless`: the same, in the real window. It needs a display
@@ -4525,6 +4568,26 @@ pub(crate) fn renderer_pids(browser: &mut Browser) -> Vec<u64> {
         .filter(|process| process["type"] == "renderer")
         .map(|process| process["id"].as_u64().unwrap())
         .collect()
+}
+
+/// Waits till what is drawn at `(x, y)` in the window is `color`: a frame
+/// of another site's shows when its renderer has drawn it, which no load
+/// waits for, and a GPU process started again draws once it has started.
+fn drawn(browser: &mut Browser, (x, y): (f64, f64), color: [u8; 3]) {
+    let start = Instant::now();
+    let (x, y) = (x as usize, y as usize);
+    loop {
+        let ((width, _), pixels) = browser.capture();
+        let i = (y * width as usize + x) * 4;
+        if pixels[i..i + 3] == color {
+            return;
+        }
+        assert!(
+            start.elapsed() < TIMEOUT,
+            "{:?} at {x}, {y}, not {color:?}",
+            &pixels[i..i + 3]
+        );
+    }
 }
 
 /// The GPU process's id, once Viz has started in it.

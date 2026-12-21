@@ -336,7 +336,10 @@
          driver reset would: the page and the toolbar are drawn again on a new one. With
          <code>--gpu-process</code>, <code>about:gpucrash</code> crashes the GPU process,
          and another is started in its place: everything is drawn again there, the page
-         as it was. Only what you type does that: <a href="about:gpulost">a link to it</a>
+         as it was. <code>about:gpuhang</code> hangs it instead: the picture stops till
+         its watchdog ends it (in 25 to 50 seconds on macOS, sooner with
+         <code>--gpu-watchdog-timeout-seconds=2</code>), and then the same. Only what you
+         type does that: <a href="about:gpulost">a link to it</a>
          is just a navigation, to an error page.</p>
     </div>
     <div class="script" id="input-demo">

@@ -58,6 +58,7 @@ usage: machopo [--ui-layout LAYOUT] [--ui-theme THEME] [--scale F] [--test-fonts
            [--num-image-decode-threads N] [--user-data-dir DIR]
            [--use-mock-keychain] [--single-process | --process-per-tab] [--no-sandbox]
            [--in-process-gpu]
+           [--gpu-watchdog-timeout-seconds N | --disable-gpu-watchdog]
            [--remote-debugging-port PORT [--remote-allow-origins ORIGINS]]
            [URL|PATH]
        machopo --remote-debugging-pipe [--headless [--hang-timeout MS]
@@ -68,6 +69,7 @@ usage: machopo [--ui-layout LAYOUT] [--ui-theme THEME] [--scale F] [--test-fonts
            [--num-image-decode-threads N] [--user-data-dir DIR]
            [--use-mock-keychain] [--single-process | --process-per-tab] [--no-sandbox]
            [--gpu-process | --in-process-gpu]
+           [--gpu-watchdog-timeout-seconds N | --disable-gpu-watchdog]
            [--remote-debugging-port PORT [--remote-allow-origins ORIGINS]]
 
 Options that take a value take it as --name VALUE or --name=VALUE.";
@@ -119,6 +121,17 @@ Options:
                       window's can't show what it draws yet.
   --in-process-gpu    Viz is threads of machopo's own process, as
                       Chromium's switch. The default.
+  --gpu-watchdog-timeout-seconds N
+                      How long a task of Viz's in the GPU process may run,
+                      as Chromium's switch: one stuck, its driver or Viz
+                      itself, is found between N and 2N seconds after it
+                      began, and the GPU process ends and another is
+                      started in its place. By default 25 on macOS, 30 on
+                      Windows and 15 elsewhere.
+  --disable-gpu-watchdog
+                      Nothing ends a GPU process that is stuck, as
+                      Chromium's switch: for stepping through one in a
+                      debugger.
   --no-sandbox        A renderer process isn't put in the operating
                       system's sandbox, nor on macOS the GPU process, as
                       Chromium's switch: a page that takes over its
@@ -316,6 +329,8 @@ struct Args {
     /// `--no-sandbox`: the renderer processes aren't put in a sandbox,
     /// nor the GPU process.
     no_sandbox: bool,
+    /// `--gpu-watchdog-timeout-seconds` or `--disable-gpu-watchdog`.
+    gpu_watchdog: viz::Watchdog,
     /// `--allow-third-party-modules`: a renderer process may load DLLs
     /// that Microsoft didn't sign.
     allow_third_party_modules: bool,
@@ -393,6 +408,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
     let mut no_sandbox = false;
     let mut gpu_process_switch = false;
     let mut in_process_gpu = false;
+    let mut gpu_watchdog_timeout = None;
+    let mut disable_gpu_watchdog = false;
     let mut allow_third_party_modules = false;
     let mut remote_debugging_port = None;
     let mut remote_allow_origins = None;
@@ -469,6 +486,11 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
             "--process-per-tab" => process_per_tab = true,
             "--gpu-process" => gpu_process_switch = true,
             "--in-process-gpu" => in_process_gpu = true,
+            shell::gpu_watchdog::TIMEOUT_SWITCH => {
+                let v = value(shell::gpu_watchdog::TIMEOUT_SWITCH)?;
+                gpu_watchdog_timeout = Some(shell::gpu_watchdog::parse_timeout(&v)?);
+            }
+            shell::gpu_watchdog::DISABLE_SWITCH => disable_gpu_watchdog = true,
             "--no-sandbox" => no_sandbox = true,
             "--allow-third-party-modules" => allow_third_party_modules = true,
             "--remote-debugging-pipe" => pipe = true,
@@ -567,6 +589,18 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
     } else {
         (in_process_gpu || single_process).then_some(false)
     };
+    let gpu_watchdog = match (gpu_watchdog_timeout, disable_gpu_watchdog) {
+        (Some(_), true) => {
+            return Err(format!(
+                "{} and {} say opposite things: give one of them",
+                shell::gpu_watchdog::TIMEOUT_SWITCH,
+                shell::gpu_watchdog::DISABLE_SWITCH
+            ));
+        }
+        (Some(timeout), false) => viz::Watchdog::On { timeout },
+        (None, true) => viz::Watchdog::Off,
+        (None, false) => viz::Watchdog::default(),
+    };
     if pipe && ui_layout.is_some() {
         return Err(
             "--ui-layout only applies to a window: what drives the pipe starts horizontal, so \
@@ -640,6 +674,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
         process_per_tab,
         gpu_process,
         no_sandbox,
+        gpu_watchdog,
         allow_third_party_modules,
         remote_debugging,
         blocked_loopback_ports,
@@ -995,6 +1030,7 @@ fn main() -> ExitCode {
     if args.no_sandbox {
         shell::renderer_sandbox::disable();
     }
+    shell::gpu_watchdog::set(args.gpu_watchdog);
     if args.allow_third_party_modules {
         shell::renderer_sandbox::allow_third_party_modules();
     }
@@ -1193,6 +1229,41 @@ mod tests {
     /// Rust's allocations in machopo are mimalloc's (`GLOBAL`): a big one
     /// shows in mimalloc's own statistics, which the platform's
     /// allocator's wouldn't move.
+    #[test]
+    fn the_gpu_processs_watchdog_is_as_its_switches_say() {
+        let seconds = |n| viz::Watchdog::On {
+            timeout: std::time::Duration::from_secs(n),
+        };
+        assert_eq!(run(&["about:blank"]).gpu_watchdog, viz::Watchdog::default());
+        assert_eq!(
+            run(&["--gpu-watchdog-timeout-seconds", "3"]).gpu_watchdog,
+            seconds(3)
+        );
+        assert_eq!(
+            run(&[
+                "--remote-debugging-pipe",
+                "--headless",
+                "--gpu-process",
+                "--gpu-watchdog-timeout-seconds=1"
+            ])
+            .gpu_watchdog,
+            seconds(1)
+        );
+        assert_eq!(
+            run(&["--disable-gpu-watchdog"]).gpu_watchdog,
+            viz::Watchdog::Off
+        );
+        assert!(parse(&["--gpu-watchdog-timeout-seconds=0"]).is_err());
+        assert!(parse(&["--gpu-watchdog-timeout-seconds"]).is_err());
+        assert!(parse(&["--disable-gpu-watchdog=1"]).is_err());
+        assert!(
+            parse(&["--gpu-watchdog-timeout-seconds=2", "--disable-gpu-watchdog"]).is_err(),
+            "opposite things"
+        );
+        assert!(help().contains("--gpu-watchdog-timeout-seconds"));
+        assert!(help().contains("--disable-gpu-watchdog"));
+    }
+
     #[test]
     fn no_sandbox_is_a_switch_and_renderers_outside_one_are_warned_of() {
         assert!(!run(&["about:blank"]).no_sandbox);

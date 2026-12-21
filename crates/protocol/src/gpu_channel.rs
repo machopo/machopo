@@ -270,12 +270,15 @@ pub struct RendererChannel<P: Platform = Channel> {
 }
 
 /// Browser -> GPU process (`to_gpu::DEBUG`): what a debug URL typed in the
-/// browser asks of the GPU process (Chromium's `GpuService`'s `Crash`, for
-/// `chrome://gpucrash`).
+/// browser asks of the GPU process (Chromium's `GpuService`'s `Crash` and
+/// `Hang`, for `chrome://gpucrash` and `chrome://gpuhang`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum GpuDebug {
     /// It crashes: it ends abnormally, there and then.
     Crash,
+    /// Its `CrGpuMain` hangs, never to take another command, and its
+    /// watchdog ends it.
+    Hang,
 }
 
 /// GPU process -> browser: what Viz tells a sink's client

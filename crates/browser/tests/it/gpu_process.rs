@@ -54,8 +54,12 @@ fn child() {
         std::process::exit(2);
     };
     match role.to_str() {
+        // No watchdog: this test binary is in cargo's `deps`, among
+        // thousands of files, where finding the GPUs the first time takes
+        // seconds on macOS, more as the folder grows, past any timeout in
+        // the end. The watchdog is tried in machopo's own GPU process.
         Some("viz") => {
-            let exit = viz::run_gpu_process(channel);
+            let exit = viz::run_gpu_process(channel, viz::Watchdog::Off);
             if let Some(ended) = std::env::var_os(ENDED) {
                 std::fs::write(ended, format!("{exit:?}")).expect("how it ended, written");
             }

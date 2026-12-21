@@ -35,6 +35,7 @@ use protocol::viz::{
 use viz_platform::{DEFAULT_VSYNC_INTERVAL, SoftwareVSyncSource, VSyncSource, VSyncTick};
 
 use crate::display::{DisplayCore, SharedImageFailure, SharedImageHandle};
+use crate::gpu_watchdog::WatchedThread;
 use crate::sink_auth::{Checked, SinkGrants};
 use crate::{
     AggregatedFrame, BeginFrameSource, CopyFailure, DirectRenderer, DisplayScheduler,
@@ -97,7 +98,18 @@ enum VizToGpu {
         frame: OwnedAggregatedFrame,
         copy_requests: Vec<CopyOutputRequestId>,
     },
+    /// `CrGpuMain` hangs, never to take another command, for the
+    /// watchdog to end the GPU process (`about:gpuhang`).
+    Hang,
     Shutdown,
+}
+
+/// Viz's threads as a watchdog watches them ([`WatchedThread`]): none
+/// watched (the default) but in a GPU process.
+#[derive(Clone, Default)]
+pub struct VizThreadsWatched {
+    pub viz: WatchedThread,
+    pub gpu_main: WatchedThread,
 }
 
 /// Asynchronous completions sent from `CrGpuMain` back to `VizCompositorThread`.
@@ -234,6 +246,7 @@ fn run_gpu_main<R: DirectRenderer>(
     rx: Receiver<VizToGpu>,
     tx: Sender<GpuToViz>,
     host: &FrameSinkManagerClient,
+    task: &crate::gpu_watchdog::Task<'_>,
 ) {
     let mut gpu_images: HashMap<SharedImageId, SharedImageHandle> = HashMap::new();
     let mut images_created_since_flush = false;
@@ -241,7 +254,8 @@ fn run_gpu_main<R: DirectRenderer>(
         host(VizHostMsg::GpuInfo(info));
     }
 
-    while let Ok(cmd) = rx.recv() {
+    // Each command is a task; waiting for the next isn't.
+    while let Ok(cmd) = task.idle(|| rx.recv()) {
         match cmd {
             VizToGpu::CreateSharedImage {
                 sink,
@@ -382,6 +396,15 @@ fn run_gpu_main<R: DirectRenderer>(
                     break;
                 }
             }
+            VizToGpu::Hang => {
+                // Chromium's `gl::Hang`, which `chrome://gpuhang` asks for.
+                // Not spinning: the watchdog counts time, not what the
+                // thread does with it.
+                tracing::warn!("CrGpuMain hangs, as the browser asked");
+                loop {
+                    std::thread::park();
+                }
+            }
             VizToGpu::Shutdown => break,
         }
     }
@@ -423,7 +446,35 @@ pub fn spawn_viz_compositor_thread_with_vsync<R, F>(
     rx: Receiver<VizMsg>,
     init: VizInit,
     host: FrameSinkManagerClient,
+    vsync: Box<dyn VSyncSource>,
+    make_renderer: F,
+) -> std::io::Result<JoinHandle<()>>
+where
+    R: DirectRenderer + 'static,
+    F: FnOnce() -> Result<R, String> + Send + 'static,
+{
+    spawn_viz_compositor_thread_watched(
+        rx,
+        init,
+        host,
+        vsync,
+        VizThreadsWatched::default(),
+        make_renderer,
+    )
+}
+
+/// Like [`spawn_viz_compositor_thread_with_vsync`], each of Viz's threads
+/// in and out of its tasks as `watched` says (the GPU process's, which its
+/// watchdog watches). `CrGpuMain` is in one from its start (making its
+/// device) to its end but while it waits for a command, as Chromium's GPU
+/// main thread is from the watchdog's start to `OnInitComplete`, and
+/// `VizCompositorThread` but while it waits for what to do next.
+pub fn spawn_viz_compositor_thread_watched<R, F>(
+    rx: Receiver<VizMsg>,
+    init: VizInit,
+    host: FrameSinkManagerClient,
     mut vsync: Box<dyn VSyncSource>,
+    watched: VizThreadsWatched,
     make_renderer: F,
 ) -> std::io::Result<JoinHandle<()>>
 where
@@ -433,6 +484,13 @@ where
     std::thread::Builder::new()
         .name("VizCompositorThread".into())
         .spawn(move || {
+            let VizThreadsWatched {
+                viz: viz_watched,
+                gpu_main,
+            } = watched;
+            let task = viz_watched.task();
+            // Hanging it only where a watchdog ends what hangs.
+            let gpu_main_hangs = gpu_main.is_watched();
             let (to_gpu, gpu_rx) = unbounded::<VizToGpu>();
             let (gpu_tx, from_gpu) = unbounded::<GpuToViz>();
             let gpu_host = Arc::clone(&host);
@@ -440,6 +498,7 @@ where
             let gpu_thread = match std::thread::Builder::new()
                 .name("CrGpuMain".into())
                 .spawn(move || {
+                    let task = gpu_main.task();
                     let renderer = match make_renderer() {
                         Ok(r) => r,
                         Err(e) => {
@@ -451,7 +510,7 @@ where
                     if gpu_tx.send(GpuToViz::Ready).is_err() {
                         return;
                     }
-                    run_gpu_main(renderer, gpu_rx, gpu_tx, &gpu_host);
+                    run_gpu_main(renderer, gpu_rx, gpu_tx, &gpu_host, &task);
                 }) {
                 Ok(handle) => handle,
                 Err(e) => {
@@ -460,8 +519,9 @@ where
                 }
             };
 
-            if !matches!(from_gpu.recv(), Ok(GpuToViz::Ready)) {
-                drop(gpu_thread.join());
+            // `CrGpuMain` makes its device meanwhile, in a task of its own.
+            if !matches!(task.idle(|| from_gpu.recv()), Ok(GpuToViz::Ready)) {
+                drop(task.idle(|| gpu_thread.join()));
                 return;
             }
 
@@ -578,7 +638,9 @@ where
                 let mut external_tick: Option<VSyncTick> = None;
                 let mut first_viz: Option<VizMsg> = None;
 
-                match wait_for_event(&rx, &from_gpu, vsync.external_receiver(), wait) {
+                let event =
+                    task.idle(|| wait_for_event(&rx, &from_gpu, vsync.external_receiver(), wait));
+                match event {
                     WakeEvent::Viz(msg) => first_viz = take(&mut grants, msg, &host),
                     WakeEvent::Gpu(msg) => handle_gpu_msg(msg, &mut scheduler, &mut core, &clients),
                     WakeEvent::VSync(tick) => external_tick = Some(tick),
@@ -715,6 +777,14 @@ where
                         }
                         VizMsg::Display(DisplayMsg::RequestCopyOfOutput(request)) => {
                             core.request_copy_of_output(request);
+                        }
+                        VizMsg::Display(DisplayMsg::Hang) if gpu_main_hangs => {
+                            if to_gpu.send(VizToGpu::Hang).is_err() {
+                                break 'run;
+                            }
+                        }
+                        VizMsg::Display(DisplayMsg::Hang) => {
+                            tracing::warn!("viz: no watchdog to end CrGpuMain hung: it doesn't hang");
                         }
                         VizMsg::Display(DisplayMsg::Shutdown) => break 'run,
                         // Checked as they were taken: a renderer process's
@@ -871,7 +941,7 @@ where
             )]
             let _ = to_gpu.send(VizToGpu::Shutdown);
             drop(to_gpu);
-            drop(gpu_thread.join());
+            drop(task.idle(|| gpu_thread.join()));
             drop(core);
             tracing::debug!("viz: thread exiting");
         })
@@ -882,7 +952,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use crossbeam_channel::unbounded;
+    use crossbeam_channel::{bounded, unbounded};
     use gfx::{Color, RectF, Size};
     use protocol::viz::{
         BeginFrameArgs, ChildProcessId, CompositorFrame, CompositorFrameMetadata,
@@ -893,6 +963,10 @@ mod tests {
 
     use super::*;
     use crate::AggregatedFrame;
+    use crate::gpu_watchdog::GpuWatchdog;
+
+    /// Longer than anything here takes on a machine as busy as it gets.
+    const BUSY: Duration = Duration::from_secs(30);
 
     /// A client's end that hears nothing.
     fn deaf() -> FrameSinkClient {
@@ -1070,6 +1144,18 @@ mod tests {
                 reason = "a test's count: far from wrapping"
             )]
             self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Stuck as it shuts down, till the other end of its channel goes.
+    struct StuckShuttingDown(Receiver<()>);
+
+    impl DirectRenderer for StuckShuttingDown {
+        fn resize(&mut self, _: Size, _: f32) {}
+        fn draw_frame(&mut self, _: &AggregatedFrame<'_>) {}
+        fn shutdown(&mut self) {
+            // Nothing is sent: the end goes.
+            self.0.recv().unwrap_err();
         }
     }
 
@@ -1735,6 +1821,149 @@ mod tests {
         tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
         thread.join().unwrap();
         assert_eq!(lost.load(Ordering::Relaxed), 1);
+    }
+
+    /// Viz's threads, both watched (a GPU process's).
+    fn watched() -> VizThreadsWatched {
+        VizThreadsWatched {
+            viz: WatchedThread::watched(),
+            gpu_main: WatchedThread::watched(),
+        }
+    }
+
+    /// A watchdog of `threads`, checking every half a second (far longer
+    /// than a task here takes), that tells what it found hung.
+    fn watching(
+        threads: Vec<(&'static str, WatchedThread)>,
+    ) -> (GpuWatchdog, crossbeam_channel::Receiver<&'static str>) {
+        let (heard, hung) = unbounded();
+        let watchdog = GpuWatchdog::start(Duration::from_millis(500), threads, move |thread| {
+            heard.send(thread).unwrap()
+        })
+        .unwrap();
+        (watchdog, hung)
+    }
+
+    /// Viz's threads, watched, are out of their tasks while they wait for
+    /// what to do next, however long; asked to, `CrGpuMain` hangs, and its
+    /// watchdog finds it.
+    #[test]
+    fn watched_threads_wait_out_of_their_tasks_and_crgpumain_hangs_as_asked() {
+        let watched = watched();
+        let (resized_tx, resized) = unbounded();
+        let (tx, rx) = unbounded();
+        let _thread = spawn_viz_compositor_thread_watched(
+            rx,
+            VizInit {
+                root_frame_sink: FrameSinkId {
+                    client_id: 0,
+                    sink_id: 1,
+                },
+                shared_image_limits: Default::default(),
+            },
+            no_host(),
+            Box::new(SoftwareVSyncSource::default_60hz()),
+            watched.clone(),
+            move || Ok(Resized(resized_tx)),
+        )
+        .unwrap();
+        tx.send(VizMsg::Display(DisplayMsg::Resize(Size::new(8, 8), 1.0)))
+            .unwrap();
+        resized.recv_timeout(BUSY).unwrap();
+        // Both have run a task by now; neither is in one for long.
+        let start = Instant::now();
+        while watched.viz.count() % 2 == 1 || watched.gpu_main.count() % 2 == 1 {
+            assert!(start.elapsed() < BUSY, "a thread waits in a task");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let (_watchdog, hung) = watching(vec![
+            ("CrGpuMain", watched.gpu_main.clone()),
+            ("VizCompositorThread", watched.viz.clone()),
+        ]);
+        tx.send(VizMsg::Display(DisplayMsg::Hang)).unwrap();
+        assert_eq!(hung.recv_timeout(BUSY), Ok("CrGpuMain"));
+        // `CrGpuMain` never ends, nor Viz, which would wait for it: they
+        // are left as they are.
+    }
+
+    /// `CrGpuMain` is in a task as it makes its device and as it shuts its
+    /// renderer down, and `VizCompositorThread` waits for it out of one:
+    /// stuck there, `CrGpuMain` is what is hung (the watchdog names the
+    /// first it finds).
+    #[test]
+    fn crgpumain_stuck_starting_or_ending_is_hung_and_viz_waiting_for_it_isnt() {
+        let watched = watched();
+        let threads = || {
+            vec![
+                ("VizCompositorThread", watched.viz.clone()),
+                ("CrGpuMain", watched.gpu_main.clone()),
+            ]
+        };
+        let (make, made) = bounded::<()>(0);
+        let (end, ended) = bounded::<()>(0);
+        let (tx, rx) = unbounded();
+        let thread = spawn_viz_compositor_thread_watched(
+            rx,
+            VizInit {
+                root_frame_sink: FrameSinkId {
+                    client_id: 0,
+                    sink_id: 1,
+                },
+                shared_image_limits: Default::default(),
+            },
+            no_host(),
+            Box::new(SoftwareVSyncSource::default_60hz()),
+            watched.clone(),
+            move || {
+                made.recv().unwrap();
+                Ok(StuckShuttingDown(ended))
+            },
+        )
+        .unwrap();
+
+        let (watchdog, hung) = watching(threads());
+        assert_eq!(
+            hung.recv_timeout(BUSY),
+            Ok("CrGpuMain"),
+            "making its device"
+        );
+        drop(watchdog);
+        make.send(()).unwrap();
+
+        let (_watchdog, hung) = watching(threads());
+        tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
+        assert_eq!(hung.recv_timeout(BUSY), Ok("CrGpuMain"), "shutting down");
+        drop(end);
+        thread.join().unwrap();
+    }
+
+    /// With no watchdog to end it, `CrGpuMain` doesn't hang when asked to:
+    /// it shuts its renderer down after, as Viz ends.
+    #[test]
+    fn crgpumain_unwatched_doesnt_hang() {
+        let shut_down = Arc::new(AtomicU32::new(0));
+        let renderer = ShutDown(shut_down.clone());
+        let (tx, rx) = unbounded();
+        let thread = spawn_viz_compositor_thread(
+            rx,
+            VizInit {
+                root_frame_sink: FrameSinkId {
+                    client_id: 0,
+                    sink_id: 1,
+                },
+                shared_image_limits: Default::default(),
+            },
+            no_host(),
+            move || Ok(renderer),
+        )
+        .unwrap();
+        tx.send(VizMsg::Display(DisplayMsg::Hang)).unwrap();
+        tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
+        let (ended_tx, ended) = bounded(1);
+        std::thread::spawn(move || ended_tx.send(thread.join().is_ok()).unwrap());
+        assert_eq!(ended.recv_timeout(BUSY), Ok(true), "Viz ended");
+        assert_eq!(shut_down.load(Ordering::Relaxed), 1);
     }
 
     /// A tab registered while Viz runs gets `BeginFrame`s once it asks for

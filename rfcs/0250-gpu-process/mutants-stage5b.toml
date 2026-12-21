@@ -1,0 +1,273 @@
+# Mutation test for stage 5b (the GPU process's watchdog): python3 scripts/test.py mutate rfcs/0250-gpu-process/mutants-stage5b.toml
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "gpu_watchdog::"]
+timeout = 900
+
+# The checks.
+
+[[mutant]]
+name = "a thread idle the whole wait is hung"
+file = "crates/viz/src/gpu_watchdog.rs"
+from = '''            .position(|(&now, &then)| now % 2 == 1 && now == then);'''
+to = '''            .position(|(&now, &then)| now == then);'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "gpu_watchdog::"]
+
+[[mutant]]
+name = "a thread in another task than the check before's is hung"
+file = "crates/viz/src/gpu_watchdog.rs"
+from = '''            .position(|(&now, &then)| now % 2 == 1 && now == then);'''
+to = '''            .position(|(&now, &_then)| now % 2 == 1);'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "gpu_watchdog::"]
+
+[[mutant]]
+name = "the counts of the check before aren't kept"
+file = "crates/viz/src/gpu_watchdog.rs"
+from = '''        let before = std::mem::replace(&mut self.counts, counts);'''
+to = '''        let before = counts.clone();
+        self.counts = counts;'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "gpu_watchdog::"]
+
+[[mutant]]
+name = "a late check counts"
+file = "crates/viz/src/gpu_watchdog.rs"
+from = '''        if ran.saturating_sub(due) > LATE {'''
+to = '''        if ran.saturating_sub(due) > LATE && false {'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "gpu_watchdog::"]
+
+[[mutant]]
+name = "a check a little late isn't counted either"
+file = "crates/viz/src/gpu_watchdog.rs"
+from = '''        if ran.saturating_sub(due) > LATE {'''
+to = '''        if ran.saturating_sub(due) >= LATE {'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "gpu_watchdog::"]
+
+[[mutant]]
+name = "the machine's sleep isn't seen"
+file = "crates/viz/src/gpu_watchdog.rs"
+from = '''        if passed.saturating_sub(ran) > SLEPT {'''
+to = '''        if passed.saturating_sub(ran) > SLEPT && false {'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "gpu_watchdog::"]
+
+[[mutant]]
+name = "the clocks drifting a little is a sleep"
+file = "crates/viz/src/gpu_watchdog.rs"
+from = '''        if passed.saturating_sub(ran) > SLEPT {'''
+to = '''        if passed.saturating_sub(ran) >= SLEPT {'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "gpu_watchdog::"]
+
+[[mutant]]
+name = "after a sleep the wait is as long as ever"
+file = "crates/viz/src/gpu_watchdog.rs"
+from = '''            return Checked::Wait(self.timeout.saturating_mul(AFTER_SLEEP));'''
+to = '''            return Checked::Wait(self.timeout);'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "gpu_watchdog::"]
+
+# Into and out of tasks.
+
+[[mutant]]
+name = "a thread waiting stays in its task"
+file = "crates/viz/src/gpu_watchdog.rs"
+from = '''        self.step();
+        let waited = wait();'''
+to = '''        let waited = wait();'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "gpu_watchdog::"]
+
+[[mutant]]
+name = "a task dropped isn't left"
+file = "crates/viz/src/gpu_watchdog.rs"
+from = '''    fn drop(&mut self) {
+        self.step();'''
+to = '''    fn drop(&mut self) {'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "gpu_watchdog::"]
+
+# The watchdog's thread.
+
+[[mutant]]
+name = "the watchdog names the first thread, not the stuck one"
+file = "crates/viz/src/gpu_watchdog.rs"
+from = '''                            hung(names.get(thread).copied().unwrap_or("a thread"));'''
+to = '''                            hung(names.first().copied().unwrap_or("a thread"));'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "gpu_watchdog::"]
+
+[[mutant]]
+name = "a process hung exits as one that ended well"
+file = "crates/viz/src/gpu_watchdog.rs"
+from = '''    ipc::platform::terminate_current_process_immediately(HUNG_EXIT)'''
+to = '''    ipc::platform::terminate_current_process_immediately(0)'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "gpu_watchdog::"]
+
+# Viz's threads, watched.
+
+[[mutant]]
+name = "CrGpuMain waits for a command in its task"
+file = "crates/viz/src/thread.rs"
+from = '''    while let Ok(cmd) = task.idle(|| rx.recv()) {'''
+to = '''    while let Ok(cmd) = rx.recv() {'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "thread::"]
+
+[[mutant]]
+name = "VizCompositorThread waits for what to do next in its task"
+file = "crates/viz/src/thread.rs"
+from = '''                    task.idle(|| wait_for_event(&rx, &from_gpu, vsync.external_receiver(), wait));'''
+to = '''                    wait_for_event(&rx, &from_gpu, vsync.external_receiver(), wait);'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "thread::"]
+
+[[mutant]]
+name = "VizCompositorThread waits for CrGpuMain's device in its task"
+file = "crates/viz/src/thread.rs"
+from = '''            if !matches!(task.idle(|| from_gpu.recv()), Ok(GpuToViz::Ready)) {'''
+to = '''            if !matches!(from_gpu.recv(), Ok(GpuToViz::Ready)) {'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "thread::"]
+
+[[mutant]]
+name = "VizCompositorThread waits for CrGpuMain's end in its task"
+file = "crates/viz/src/thread.rs"
+from = '''            drop(to_gpu);
+            drop(task.idle(|| gpu_thread.join()));'''
+to = '''            drop(to_gpu);
+            drop(gpu_thread.join());'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "thread::"]
+
+[[mutant]]
+name = "CrGpuMain makes its device out of a task"
+file = "crates/viz/src/thread.rs"
+from = '''                    let renderer = match make_renderer() {'''
+to = '''                    let renderer = match task.idle(make_renderer) {'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "thread::"]
+
+[[mutant]]
+name = "CrGpuMain hangs with no watchdog to end it"
+file = "crates/viz/src/thread.rs"
+from = '''            let gpu_main_hangs = gpu_main.is_watched();'''
+to = '''            let gpu_main_hangs = true;'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "thread::"]
+
+[[mutant]]
+name = "CrGpuMain watched doesn't hang when asked"
+file = "crates/viz/src/thread.rs"
+from = '''            let gpu_main_hangs = gpu_main.is_watched();'''
+to = '''            let gpu_main_hangs = false;'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "thread::"]
+
+[[mutant]]
+name = "CrGpuMain asked to hang goes on"
+file = "crates/viz/src/thread.rs"
+from = '''                loop {
+                    std::thread::park();
+                }'''
+to = '''                std::thread::yield_now();'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "thread::"]
+
+# The GPU process, end to end: machopo's own, in the pipe's test.
+
+[[mutant]]
+name = "a GPU process's threads aren't watched"
+file = "crates/viz/src/viz_main.rs"
+from = '''            viz: WatchedThread::watched(),
+            gpu_main: WatchedThread::watched(),'''
+to = '''            viz: WatchedThread::default(),
+            gpu_main: WatchedThread::default(),'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "automation_pipe::a_gpu_process_that_hung"]
+
+[[mutant]]
+name = "the GPU process isn't told to hang"
+file = "crates/viz/src/viz_main.rs"
+from = '''                GpuDebug::Hang => self.to_viz(VizMsg::Display(DisplayMsg::Hang)),'''
+to = '''                GpuDebug::Hang => {}'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "automation_pipe::a_gpu_process_that_hung"]
+
+[[mutant]]
+name = "the GPU process's watchdog stops as it starts"
+file = "crates/viz/src/viz_main.rs"
+from = '''                Ok(watching) => Some(watching),'''
+to = '''                Ok(watching) => {
+                    drop(watching);
+                    None::<GpuWatchdog>
+                }'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "automation_pipe::a_gpu_process_that_hung"]
+
+[[mutant]]
+name = "about:gpuhang crashes the GPU process"
+file = "crates/browser/src/web_contents.rs"
+from = '''            Some(DebugUrl::GpuHang) => match self.viz.debug_gpu_process(GpuDebug::Hang) {'''
+to = '''            Some(DebugUrl::GpuHang) => match self.viz.debug_gpu_process(GpuDebug::Crash) {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "automation_pipe::a_gpu_process_that_hung"]
+
+[[mutant]]
+name = "the browser doesn't see that the GPU process hung"
+file = "crates/browser/src/gpu_host.rs"
+from = '''    let hung = status.and_then(|status| status.code()) == Some(viz::GPU_HUNG_EXIT);'''
+to = '''    let hung = status.and_then(|status| status.code()) != Some(viz::GPU_HUNG_EXIT);'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "automation_pipe::a_gpu_process_that_hung"]
+
+[[mutant]]
+name = "the GPU process isn't told the browser's watchdog switch"
+file = "crates/shell/src/lib.rs"
+from = '''            gpu_watchdog::append_switches(&mut command);'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "automation_pipe::a_gpu_process_that_hung"]
+
+[[mutant]]
+name = "the GPU process doesn't read its watchdog switch"
+file = "crates/shell/src/lib.rs"
+from = '''            watchdog: gpu_watchdog::from_arguments(std::env::args_os().skip(2)),'''
+to = '''            watchdog: viz::Watchdog::default(),'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "automation_pipe::a_gpu_process_that_hung"]
+
+[[mutant]]
+name = "the browser's switch isn't kept for its GPU processes"
+file = "crates/shell/src/main.rs"
+from = '''    shell::gpu_watchdog::set(args.gpu_watchdog);'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "automation_pipe::a_gpu_process_that_hung"]
+
+[[mutant]]
+name = "about:gpuhang isn't a debug URL"
+file = "crates/browser/src/debug_urls.rs"
+from = '''        "about:gpuhang" => Some(DebugUrl::GpuHang),'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "--", "navigation::the_gpu_hang_url"]
+
+# The switches.
+
+[[mutant]]
+name = "the disabling switch is the default"
+file = "crates/shell/src/gpu_watchdog.rs"
+from = '''        if argument == DISABLE_SWITCH {
+            return Watchdog::Off;
+        }'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "gpu_watchdog::"]
+
+[[mutant]]
+name = "the GPU process reads past a double dash"
+file = "crates/shell/src/gpu_watchdog.rs"
+from = '''        .take_while(|argument| argument != "--")'''
+to = '''        .take_while(|_| true)'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "gpu_watchdog::"]
+
+[[mutant]]
+name = "a timeout of nothing is one"
+file = "crates/shell/src/gpu_watchdog.rs"
+from = '''        .filter(|seconds| *seconds > 0)'''
+to = '''        .filter(|seconds| *seconds >= 0)'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "gpu_watchdog::"]
+
+[[mutant]]
+name = "the default is told too"
+file = "crates/shell/src/gpu_watchdog.rs"
+from = '''        default if default == Watchdog::default() => None,'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "gpu_watchdog::"]
+
+[[mutant]]
+name = "both switches together are taken"
+file = "crates/shell/src/main.rs"
+from = '''        (Some(_), true) => {
+            return Err(format!(
+                "{} and {} say opposite things: give one of them",
+                shell::gpu_watchdog::TIMEOUT_SWITCH,
+                shell::gpu_watchdog::DISABLE_SWITCH
+            ));
+        }'''
+to = '''        (Some(_), true) => viz::Watchdog::Off,'''
+test = ["cargo", "test", "-q", "-p", "shell", "--bin", "machopo", "watchdog"]

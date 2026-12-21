@@ -50,6 +50,7 @@ mod display_scheduler;
 mod draw_polygon;
 mod filters;
 pub mod gpu_context;
+mod gpu_watchdog;
 pub mod hit_test;
 mod rounded_corner;
 mod sink_auth;
@@ -63,13 +64,18 @@ pub use display::{
     CopyFailure, DirectRenderer, Display, HitTestObserver, Pixels, SharedImageFailure, TellClient,
 };
 pub use display_scheduler::{DEFAULT_MAX_PENDING_SWAPS, DisplayScheduler};
+pub use gpu_watchdog::{
+    DEFAULT_TIMEOUT as DEFAULT_GPU_WATCHDOG_TIMEOUT, GpuWatchdog, HUNG_EXIT as GPU_HUNG_EXIT, Task,
+    Watchdog, WatchedThread,
+};
 pub use hit_test::{HitTestAggregator, HitTestQuery, HitTestTarget};
 pub use sink_auth::{Checked, SinkGrants};
 pub use surface_aggregator::{
     ActivatedSurface, AggregatedFrame, MAX_ACTIVE_SURFACES_PER_SINK, OwnedAggregatedFrame, Surface,
 };
 pub use thread::{
-    FrameSinkManagerClient, spawn_viz_compositor_thread, spawn_viz_compositor_thread_with_vsync,
+    FrameSinkManagerClient, VizThreadsWatched, spawn_viz_compositor_thread,
+    spawn_viz_compositor_thread_watched, spawn_viz_compositor_thread_with_vsync,
 };
 pub use viz_main::{GpuExit, run_gpu_process, serve_gpu_channel};
 pub use wgpu_renderer::{GpuSharedImages, MakeSurface, WgpuRenderer};

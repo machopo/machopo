@@ -354,6 +354,7 @@ fn blocked_popup_sanitizes_disallowed_urls_and_ignores_non_window_embedders() {
         "",
         "about:crash",
         "about:gpucrash",
+        "about:gpuhang",
         "about:gpulost",
         "data:text/html,<script>alert(1)</script>",
         "file:///etc/passwd",

@@ -2264,8 +2264,8 @@ impl WebContents {
     /// new history entry. Returns at once; the response is committed in
     /// the renderer when it arrives, from the network thread. A failed
     /// load commits an error page (see [`loader`](crate::loader)).
-    /// A debug URL (`about:gpucrash`, `about:gpulost`, `about:crash`) is
-    /// handled instead, and nothing is navigated.
+    /// A debug URL (`about:gpucrash`, `about:gpuhang`, `about:gpulost`,
+    /// `about:crash`) is handled instead, and nothing is navigated.
     pub fn navigate(&mut self, hosts: &mut RenderProcessHosts, url: impl Into<String>) {
         let peers = &mut Peers::none();
         let url = url.into();
@@ -2278,6 +2278,14 @@ impl WebContents {
                     tracing::warn!(url, "no GPU process to crash: Viz is the browser's threads");
                 }
                 Err(SendError::Gone) => tracing::warn!(url, "no GPU process to crash: it has gone"),
+            },
+            Some(DebugUrl::GpuHang) => match self.viz.debug_gpu_process(GpuDebug::Hang) {
+                Ok(()) => tracing::warn!(url, "hanging the GPU process"),
+                // Nothing would end Viz hung in the browser's threads.
+                Err(SendError::Refused) => {
+                    tracing::warn!(url, "no GPU process to hang: Viz is the browser's threads");
+                }
+                Err(SendError::Gone) => tracing::warn!(url, "no GPU process to hang: it has gone"),
             },
             Some(DebugUrl::GpuLost) => {
                 tracing::warn!(url, "losing the GPU device");

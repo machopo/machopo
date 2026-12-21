@@ -906,7 +906,7 @@ fn run_two_same_site_iframes_share_process(launcher: RendererLauncher, multi_pro
             && !tab.contents.frame_tree().has_speculative(children[1])
     });
     let root = tab.contents.frame_tree().root();
-    let children = tab.contents.frame_tree().children(root);
+    let children = tab.contents.frame_tree().children(root).to_vec();
     let r_a = tab.contents.frame_tree().renderer_id(root).unwrap();
     let r_b1 = tab.contents.frame_tree().renderer_id(children[0]).unwrap();
     let r_b2 = tab.contents.frame_tree().renderer_id(children[1]).unwrap();
@@ -918,14 +918,20 @@ fn run_two_same_site_iframes_share_process(launcher: RendererLauncher, multi_pro
     assert_eq!(tab.hosts.len(), 2);
     assert_eq!(tab.contents.all_frame_sink_ids().len(), 3);
     // Viz counts each sink's shared images as its renderer's: the two
-    // iframes' together.
-    let told = |frame| {
+    // iframes' together. Viz hears of a sink on its own thread, after the
+    // frame is in the tree.
+    let told = |tab: &OopifTab, frame| {
         let sink = tab.contents.frame_tree().frame_sink_id(frame).unwrap();
         tab.viz_log.lock().unwrap().processes.get(&sink).copied()
     };
-    assert_eq!(told(root), Some(r_a.child_process_id()));
-    assert_eq!(told(children[0]), Some(r_b1.child_process_id()));
-    assert_eq!(told(children[1]), Some(r_b1.child_process_id()));
+    tab.wait_for(|tab| {
+        [root, children[0], children[1]]
+            .into_iter()
+            .all(|frame| told(tab, frame).is_some())
+    });
+    assert_eq!(told(&tab, root), Some(r_a.child_process_id()));
+    assert_eq!(told(&tab, children[0]), Some(r_b1.child_process_id()));
+    assert_eq!(told(&tab, children[1]), Some(r_b1.child_process_id()));
     if multi_process {
         let pid_a = tab.contents.frame_pid(&tab.hosts, root).unwrap();
         let pid_b1 = tab.contents.frame_pid(&tab.hosts, children[0]).unwrap();
@@ -1047,15 +1053,38 @@ fn a_renderer_process_tells_viz_the_epoch_it_acknowledged() {
         .renderer_id(tab.contents.frame_tree().root())
         .unwrap();
     let process = r_a.child_process_id();
+    let (mid_process, inner_sink) = {
+        let tree = tab.contents.frame_tree();
+        let mid = tree.children(tree.root())[0];
+        let inner = tree.children(mid)[0];
+        (
+            tree.renderer_id(mid).unwrap().child_process_id(),
+            tree.frame_sink_id(inner).unwrap(),
+        )
+    };
     let told_viz =
         |tab: &OopifTab| tab.viz(|log| log.retired_acks.get(&process).copied().unwrap_or(0));
-    let acked = tab.acked_lifecycle_epoch(r_a);
 
     tab.eval_main("document.getElementById('f').remove(); 0");
     tab.wait_for(|tab| tab.contents.frame_tree().len() == 1);
+    // Removing the frames retires more than one thing, each at an epoch of
+    // its own: the inner frame's sink is acknowledged once the epoch it
+    // was retired at is, and Viz told so. The middle frame's process has
+    // gone too, and its channel's end reaches Viz from the IO thread once
+    // the process has ended: told before the log is cleared.
     tab.wait_for(|tab| {
+        let retired = tab.viz(|log| {
+            log.grants.iter().find_map(|(p, grant)| match grant {
+                SinkGrant::Retire {
+                    sink,
+                    epoch: Some(epoch),
+                } if *p == process && *sink == inner_sink => Some(*epoch),
+                _ => None,
+            })
+        });
         let told_browser = tab.acked_lifecycle_epoch(r_a);
-        told_browser > acked && told_viz(tab) == told_browser
+        let gone = tab.viz(|log| log.grants.contains(&(mid_process, SinkGrant::ChannelGone)));
+        retired.is_some_and(|epoch| told_browser >= epoch) && told_viz(tab) == told_browser && gone
     });
     assert_eq!(tab.hosts.len(), 1);
 

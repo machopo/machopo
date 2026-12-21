@@ -699,10 +699,13 @@ fn end_gpu_process(mut child: ipc::platform::Child, wait: Option<Duration>) {
         drop(child.kill());
         child.wait().ok()
     };
+    // Its watchdog ended it: one of Viz's tasks ran past its time.
+    let hung = status.and_then(|status| status.code()) == Some(viz::GPU_HUNG_EXIT);
     tracing::info!(
         pid = child.id(),
         ?status,
         killed = !exited,
+        hung,
         "the GPU process ended"
     );
 }

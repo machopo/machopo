@@ -34,7 +34,8 @@ use protocol::viz::{
 };
 use serde::Serialize;
 
-use crate::thread::FrameSinkManagerClient;
+use crate::gpu_watchdog::{GpuWatchdog, Watchdog, WatchedThread};
+use crate::thread::{FrameSinkManagerClient, VizThreadsWatched};
 use crate::{GpuSharedImages, SoftwareVSyncSource, VSyncSource, VSyncTick, WgpuRenderer};
 
 /// How many of the browser's display's ticks wait for Viz: as many as the
@@ -150,6 +151,9 @@ impl<P: Platform> Handler<P> for GpuChannel<P> {
                     tracing::warn!("the GPU process crashes, as the browser asked");
                     crash();
                 }
+                // As Chromium's `GpuServiceImpl::Hang`, which posts it to
+                // the GPU main thread from here.
+                GpuDebug::Hang => self.to_viz(VizMsg::Display(DisplayMsg::Hang)),
             },
             _ => return Err(BadMessage::Rejected),
         }
@@ -427,9 +431,10 @@ fn window_renderer(
 
 /// Runs Viz in this process until its channel is over: `channel` is the
 /// process's end of the channel to its browser
-/// (`ipc::platform::inherited`). Returns on the thread it was called on,
-/// once Viz's threads and the IO thread are over.
-pub fn run_gpu_process(channel: Channel) -> GpuExit {
+/// (`ipc::platform::inherited`), Viz's threads watched as `watchdog`
+/// says. Returns on the thread it was called on, once Viz's threads and
+/// the IO thread are over.
+pub fn run_gpu_process(channel: Channel, watchdog: Watchdog) -> GpuExit {
     let (link, endpoint) = endpoint::endpoint(channel, gpu_channel::config(false));
     let Some((io, io_handle)) = IoLoop::new() else {
         return GpuExit::NotStarted;
@@ -457,6 +462,36 @@ pub fn run_gpu_process(channel: Channel) -> GpuExit {
         return GpuExit::NotStarted;
     };
     tracing::info!("the GPU process has its channel");
+    // From now, as Chromium's from `GpuInit::InitializeAndStartSandbox`
+    // on: Viz's threads are watched from their start.
+    let watched = match watchdog {
+        Watchdog::On { .. } => VizThreadsWatched {
+            viz: WatchedThread::watched(),
+            gpu_main: WatchedThread::watched(),
+        },
+        Watchdog::Off => VizThreadsWatched::default(),
+    };
+    let watching = match watchdog {
+        Watchdog::On { timeout } => {
+            let threads = vec![
+                ("VizCompositorThread", watched.viz.clone()),
+                ("CrGpuMain", watched.gpu_main.clone()),
+            ];
+            match GpuWatchdog::start(timeout, threads, move |thread| {
+                crate::gpu_watchdog::hung(thread, timeout)
+            }) {
+                Ok(watching) => Some(watching),
+                Err(error) => {
+                    tracing::warn!(%error, "the GPU process has no watchdog: its thread didn't start");
+                    None
+                }
+            }
+        }
+        Watchdog::Off => {
+            tracing::info!("the GPU process has no watchdog, as its switch says");
+            None
+        }
+    };
     let exit = match first.recv() {
         Ok(GpuInit {
             viz,
@@ -487,11 +522,12 @@ pub fn run_gpu_process(channel: Channel) -> GpuExit {
             };
             tracing::info!(forwarded_vsync, "Viz's VSync");
             let started = match output {
-                GpuOutput::Offscreen(size) => crate::spawn_viz_compositor_thread_with_vsync(
+                GpuOutput::Offscreen(size) => crate::spawn_viz_compositor_thread_watched(
                     from_browser,
                     viz,
                     host,
                     vsync,
+                    watched,
                     move || WgpuRenderer::offscreen(size, GpuSharedImages::new()),
                 ),
                 GpuOutput::Window {
@@ -501,11 +537,12 @@ pub fn run_gpu_process(channel: Channel) -> GpuExit {
                     readback,
                 } => {
                     let told = Arc::clone(&host);
-                    crate::spawn_viz_compositor_thread_with_vsync(
+                    crate::spawn_viz_compositor_thread_watched(
                         from_browser,
                         viz,
                         host,
                         vsync,
+                        watched,
                         move || window_renderer(size, scale, background, readback, &told),
                     )
                 }
@@ -523,6 +560,8 @@ pub fn run_gpu_process(channel: Channel) -> GpuExit {
         // The browser went before it said how to start.
         Err(crossbeam_channel::RecvError) => GpuExit::Ended,
     };
+    // Nothing left to watch.
+    drop(watching);
     // Viz is over: the browser hears it by the channel.
     link.close();
     io_handle.stop();

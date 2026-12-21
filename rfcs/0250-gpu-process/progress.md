@@ -17,7 +17,7 @@
 | 4a `sunaba` 的 IOKit probe | ✅ | 2026-12-20 |
 | 4b macOS 的 GPU process 的 sandbox | ✅ | 2026-12-21 |
 | 5a 重開 | ✅ | 2026-12-21 |
-| 5b 卡住：watchdog | | |
+| 5b 卡住：watchdog | ✅ | 2026-12-21 |
 | 5c 退回 thread 模式 | | |
 | 5d macOS 的預設換過來 | | |
 | 6 Linux | | |
@@ -49,6 +49,9 @@
 | 新的 GPU process 照順序被告知 Viz 該記得的（已決定的事項第 44 到 46、51 條）：`GpuInit`；視窗的 UI 的 sink 和它嵌的；每個分頁的 sink（和重開前登記著的一樣）在 hierarchy 之前；每個 renderer process 的授權從 0 數，sink 在嵌入之前，還沒 ack 的退休先給再退休，撤銷過的 parent 先說撤銷到第幾號；之後 renderer 拿到新的通道，帶著授權的數目。新的 Viz 收到撤銷之前畫的、嵌了它不認得的 surface 的 frame 時丟掉，不當壞訊息 | `cargo test -p browser --lib -- host_frame_sinks:: render_process_host::`、`cargo test -p browser --test it -- site_per_process::a_gpu_process_started_again site_per_process::a_renderer_process_tells_viz_the_epoch_it_acknowledged renderer_process::a_renderer_is_given_a_channel_to_a_gpu_process_started_again_with_its_grants`、`cargo test -p shell --test it browser_view::a_gpu_process_started_again_is_told_the_windows_sink_again`、`cargo test -p viz --lib sink_auth::` |
 | renderer 在新的通道上重畫全部，Browser 的 UI 也是：舊通道的晚到的不算、等著它的丟掉、最後的 ack 重送；不指定 local root 的 `ContextLost` 交給每個 local root；compositor 重新要 `BeginFrame`；renderer 還是原來的 process | `cargo test -p protocol --lib frame_sink_channel::`、`cargo test -p compositor --lib -- proxy_main:: single_thread_proxy::`、`cargo test -p shell --test it automation_pipe::renderers_draw_again_by_new_channels_to_a_gpu_process_started_again`、`python3 scripts/test.py scenarios --gpu-process gpu-crash` |
 | `about:gpucrash` 讓 GPU process 當掉（Viz 是 thread 時不做），`about:gpulost` 讓 Viz 的 GPU device 遺失；只在使用者自己導覽時，不導覽（已決定的事項第 47 條） | `cargo test -p browser --test it navigation::the_gpu_`、`python3 scripts/test.py scenarios gpu-crash gpu-lost`（三種跑法：預設、`--gpu-process`、`--window --gpu-process`） |
+| GPU process 的 watchdog 看 Viz 的兩條 thread（已決定的事項第 42、52 條）：一條 thread 在一個工作裡、到下一次檢查還在同一個的就是卡住，以 6 結束 process；等下一件事時不在工作裡，`CrGpuMain` 建 device 和關掉 renderer 時在；晚了 5 秒以上的檢查不算，睡過之後的下一次等兩倍；丟掉 watchdog 時它當場停 | `cargo test -p viz --lib gpu_watchdog:: thread::` |
+| `about:gpuhang` 讓 GPU process 的 `CrGpuMain` 卡住，watchdog 結束它，Browser 換一個新的、頁面重畫，log 說是卡住（`hung=true`）；Viz 是 thread 時不做；只在使用者自己導覽時（已決定的事項第 47 條） | `cargo test -p shell --test it automation_pipe::a_gpu_process_that_hung_is_ended_by_its_watchdog_and_another_draws`、`cargo test -p browser --test it navigation::the_gpu_` |
+| 開關（已決定的事項第 53 條）：`--gpu-watchdog-timeout-seconds=N`（從 1 開始的整數秒）、`--disable-gpu-watchdog`，一起給是錯誤；Browser 寫在 GPU process 的命令列上（預設的不寫），GPU process 讀回來；每種 build 都開 | `cargo test -p shell --bin machopo watchdog`、`cargo test -p shell --lib gpu_watchdog::`；端到端的同上一列（2 秒的期限在預設的 25 秒之前結束它） |
 
 ## 做過的檢查
 
@@ -562,3 +565,77 @@ Chromium 放行、這台用不到所以沒放的：`cvmsServ`、`gpumemd`、`Sec
 **fuzzer**：`python3 scripts/test.py browser fuzz --side-by-side --minutes 3`（四個同時、各 3 分鐘；`gpu_message` 照 `GpuHostOutcome` 重開）：`renderer_message` 103,294 次、`compromised_renderer` 32,153 次、`gpu_message` 247,392 次、`renderer_to_gpu` 231,612 次，沒有找到東西。
 
 **速度**：用到真的 GPU process 的整合測試每個要幾秒（GPU process 是整個測試執行檔再跑一次）；新的 `renderer_process::a_renderer_is_given_a_channel_to_a_gpu_process_started_again_with_its_grants` 約 10 到 14 秒，最後 2 秒是測試結束時新的 GPU process 還在啟動，Browser 等滿 `browser::shutdown::LIMIT` 才 kill（「shutdown gave up on the GPU process」）。
+
+### 第 5b 段（2026-12-21，macOS 26、Apple M4）
+
+**做的時候定的細節**：
+
+- 結束碼是 6（`viz::GPU_HUNG_EXIT`），不照 Chromium 的 `RESULT_CODE_HUNG`（2）：machopo 的 2 已經是 child process 沒有通道，3 是 Viz 啟動不了，4 是 renderer 當掉，5 是進不了 sandbox。Browser 照結束碼在「the GPU process ended」那一行記 `hung=true`。結束用 `ipc::platform::terminate_current_process_immediately`（`_exit`；Windows 是 `TerminateProcess`）：卡住的 thread 可能拿著一般的結束要等的東西。
+- 進出工作的計數（`viz::WatchedThread`，Chromium 的 `arm_disarm_counter_`）是一個 `Arc<AtomicU64>`：看著的 thread 寫、watchdog 讀，兩邊都活得比啟動它們的久，開始時各拿一份。`Relaxed`：只看奇偶和有沒有變，不靠它看別的記憶體。每個工作寫兩次，每次檢查讀一次；過了 `u64::MAX` 會繞回 0，但 2^64 是偶數，奇偶不變。
+- 工作的界線：thread 一開始就在工作裡，只有等下一件事時出來（`Task::idle`）：`CrGpuMain` 等 `VizCompositorThread` 的命令，`VizCompositorThread` 等 `wait_for_event`、等 `CrGpuMain` 建好 device、等它結束。所以 `CrGpuMain` 建 device 和關掉 renderer 都算在工作裡（Chromium 從建 watchdog 時就看，到 `OnInitComplete` 才解除），`VizCompositorThread` 等它時不算：卡在那裡時 watchdog 說的是 `CrGpuMain`。
+- watchdog 在 GPU process 拿到通道之後、Viz 的 thread 起來之前開始（Chromium 在 `GpuInit::InitializeAndStartSandbox` 裡），Viz 結束時停：丟掉 `GpuWatchdog` 時它的等待當場結束，不等到下一次檢查。啟動不了 watchdog 的 thread 時記一行 warn，照樣跑。
+- `about:gpuhang`：Browser 送 `GpuDebug::Hang` 給 GPU process 的 IO thread，它交給 Viz（`DisplayMsg::Hang`），Viz 交給 `CrGpuMain`（`VizToGpu::Hang`），`CrGpuMain` 一直 `park`，不空轉：watchdog 看的是時間，不是 thread 做什麼。Chromium 的 `GpuServiceImpl::Hang` 也是從 IO thread 丟給 GPU main thread（`gl::Hang`）。沒有 watchdog 的 Viz（thread 模式、`--disable-gpu-watchdog`）收到時記一行、不卡：沒有東西會結束它。
+- 開關照第 53 條：Browser 的 `main` 讀，記在 `shell::gpu_watchdog`（一個 `OnceLock`），`gpu_process_launcher` 加到命令列（預設的什麼都不加），GPU process 在 `start_gpu` 讀回來（`--` 後面的不看，那是 sandbox 的 probe 的）。兩個一起給 Browser 是錯誤，期限要是從 1 開始的整數秒。
+- 測試 binary 自己起的 GPU process 不開 watchdog，端到端的卡住在 `shell` 測（第 53 條的最後，使用者確認）。查的過程：原本 `browser` 的 `gpu_process::` 有一個 2 秒期限的卡住測試，單獨跑過、和其他 GPU process 的測試一起跑時失敗：GPU process 在建 device 時就被 watchdog 結束了（log：「the GPU process hung … thread="CrGpuMain" timeout=2s」）。量 `GpuContext::new`：時間都在 wgpu 的 `enumerate_adapters`，同時 5 個 GPU process 時 12.8 秒，單獨 3.5 秒；`viz` 的測試 binary 裡也一樣，第一次 3.2 秒（最慢量到 27 秒）、之後 67 µs；machopo 執行檔的 GPU process 是 9 到 17 ms，有沒有 sandbox 都一樣，清空環境變數也一樣慢。`sample` 在啟動 1 秒後還停在 `_dyld_start`。同一個 `viz` 的測試 binary 複製到空的目錄跑，整個測試 0.94 秒、第二次 0.03 秒：慢的是 `target/debug/deps`（約 60 萬個檔案、78 GB，這份 RFC 開始以來沒有 `cargo clean`），和 `docs/testing.md` 記的 CoreText 讀執行檔的目錄是同一類（那裡補了這次的數字）。哪個系統元件讀它沒有查。
+
+**新的測試**：
+
+- `viz` 的 `gpu_watchdog::tests`（新的檔案）：`a_thread_is_odd_in_a_task_and_even_when_idle_in_it_or_out_of_it`、`a_thread_in_the_same_task_as_the_check_before_is_hung`、`a_thread_idle_or_through_tasks_is_not_hung`、`a_check_late_doesnt_count_what_the_threads_did`、`after_the_machine_slept_a_check_waits_twice_as_long`（檢查的判斷，給定的時間）；`the_watchdog_names_a_thread_stuck_in_a_task_and_stops`、`a_watchdog_dropped_stops_at_once`（真的 thread）；`a_process_stuck_in_a_task_ends_as_hung`（把自己的測試 binary 再跑成 `hanging`，一條 thread 卡在工作裡，結束碼是 6）。
+- `viz` 的 `thread::tests`：`watched_threads_wait_out_of_their_tasks_and_crgpumain_hangs_as_asked`（兩條 thread 都跑過工作之後，等著時計數是偶數；`DisplayMsg::Hang` 之後 watchdog 說 `CrGpuMain`）、`crgpumain_stuck_starting_or_ending_is_hung_and_viz_waiting_for_it_isnt`（`CrGpuMain` 卡在建 device、卡在關掉 renderer，兩次 watchdog 都說 `CrGpuMain`，不是排在前面的 `VizCompositorThread`）、`crgpumain_unwatched_doesnt_hang`（沒有 watchdog 時 `Hang` 之後照樣關掉 renderer、Viz 結束）。
+- `shell`：`gpu_watchdog::tests` 的三個（期限的寫法；Browser 寫的 GPU process 讀得回來、預設的不寫；只讀 `--` 之前的）；`machopo` 的 `the_gpu_processs_watchdog_is_as_its_switches_say`（開關、一起給是錯誤、`--help`）；`automation_pipe::a_gpu_process_that_hung_is_ended_by_its_watchdog_and_another_draws`（machopo 執行檔、`--gpu-watchdog-timeout-seconds=2`：輸入 `about:gpuhang`，20 秒內換了 GPU process（比預設的 25 秒短，所以是開關的期限結束它的），頁面和兩種顏色的 tile 都重畫，log 有「the GPU process hung」、`CrGpuMain` 和 `hung=true`）。同一個檔案裡等某一點畫成某個顏色的兩份 closure 合成 `drawn`。
+- `browser`：`navigation::the_gpu_hang_url_hangs_only_a_gpu_process_and_navigates_nowhere`（Viz 是 thread 時什麼都不送、不導覽）；`a_page_may_navigate_to_about_blank_alone` 和 `popup_blocker` 的網址加了 `about:gpuhang`。`gpu_process` 的測試 GPU process 改成不開 watchdog。
+
+沒有加情境：`gpu-crash` 情境已經走了重開之後視窗換到新的 GPU process 的那條路，卡住只差結束的原因；情境也沒有給一個情境帶開關的寫法。
+
+**Mutation test**（`mutants-stage5b.toml`，34 個，`test.py mutate --keep-going`）：第一輪抓到 32 個。沒抓到的一個是 Browser 把卡住的結束碼看反了：測試只看 log 裡有沒有 `hung=true`，最後正常結束的 GPU process 在看反時也印 `hung=true`；改成照順序看兩行「the GPU process ended」（先卡住的、後正常結束的）。另一個是 mutation 本身編不過（`None` 要寫型別），改了。只拿這兩個重跑，都抓到了。
+
+| 弄壞的地方 | 抓到的測試 |
+| --- | --- |
+| 整段時間都在等的 thread 也算卡住 | `gpu_watchdog::tests::a_thread_idle_or_through_tasks_is_not_hung` |
+| 在和上次不同的工作裡也算卡住 | 同上 |
+| 不記上一次的計數 | `gpu_watchdog::tests::a_thread_in_the_same_task_as_the_check_before_is_hung` |
+| 晚到的檢查也算 | `gpu_watchdog::tests::a_check_late_doesnt_count_what_the_threads_did` |
+| 晚了剛好 5 秒的也不算 | 同上 |
+| 看不出機器睡過 | `gpu_watchdog::tests::after_the_machine_slept_a_check_waits_twice_as_long` |
+| 兩個時鐘差剛好 1 秒就算睡過 | 同上 |
+| 睡過之後的下一次不等兩倍 | 同上 |
+| 等的時候還在工作裡 | `gpu_watchdog::tests::a_thread_is_odd_in_a_task_and_even_when_idle_in_it_or_out_of_it` |
+| 工作結束時不出來 | 同上 |
+| watchdog 說排在第一個的 thread，不是卡住的那個 | `gpu_watchdog::tests::the_watchdog_names_a_thread_stuck_in_a_task_and_stops` |
+| 卡住的 process 以 0 結束 | `gpu_watchdog::tests::a_process_stuck_in_a_task_ends_as_hung` |
+| `CrGpuMain` 等命令時在工作裡 | `thread::tests::watched_threads_wait_out_of_their_tasks_and_crgpumain_hangs_as_asked` |
+| `VizCompositorThread` 等下一件事時在工作裡 | 同上 |
+| `VizCompositorThread` 等 `CrGpuMain` 建 device 時在工作裡 | `thread::tests::crgpumain_stuck_starting_or_ending_is_hung_and_viz_waiting_for_it_isnt` |
+| `VizCompositorThread` 等 `CrGpuMain` 結束時在工作裡 | 同上 |
+| `CrGpuMain` 建 device 不算在工作裡 | 同上 |
+| 沒有 watchdog 時 `CrGpuMain` 也卡 | `thread::tests::crgpumain_unwatched_doesnt_hang` |
+| 有 watchdog 時 `CrGpuMain` 不卡 | `thread::tests::watched_threads_wait_out_of_their_tasks_and_crgpumain_hangs_as_asked` |
+| `CrGpuMain` 被要求卡住時照樣往下 | 同上 |
+| GPU process 的 thread 都不看 | `automation_pipe::a_gpu_process_that_hung_is_ended_by_its_watchdog_and_another_draws` |
+| GPU process 的 IO thread 不把卡住交給 Viz | 同上 |
+| watchdog 一開始就停 | 同上 |
+| `about:gpuhang` 讓 GPU process 當掉 | 同上 |
+| Browser 把卡住的結束碼看反（補） | 同上 |
+| Browser 不把開關寫給 GPU process | 同上 |
+| GPU process 不讀它的開關 | 同上 |
+| Browser 不記開關 | 同上 |
+| `about:gpuhang` 不是 debug URL | `navigation::the_gpu_hang_url_hangs_only_a_gpu_process_and_navigates_nowhere` |
+| `--disable-gpu-watchdog` 讀成預設 | `shell` 的 `gpu_watchdog::tests::the_gpu_process_reads_only_its_own_switches_before_a_double_dash` |
+| GPU process 連 `--` 後面的也讀 | 同上 |
+| 期限 0 秒也行 | `shell` 的 `gpu_watchdog::tests::a_timeout_is_whole_seconds_from_one` |
+| 預設的也寫在命令列上 | `shell` 的 `gpu_watchdog::tests::the_gpu_process_reads_back_what_the_browser_tells_it` |
+| 兩個開關一起給也收 | `machopo` 的 `the_gpu_processs_watchdog_is_as_its_switches_say` |
+
+沒做 mutation 的：丟掉 `GpuWatchdog` 時叫醒它的等待（`Drop` 丟掉 `stop`）：弄壞時 watchdog 的 thread 永遠不結束，`a_watchdog_dropped_stops_at_once` 卡在等它，只能等 mutation test 的逾時；啟動不了 watchdog 的 thread 時的那一行 warn。
+
+**不穩定的測試**（做 5b 的檢查時跑出來，原因不是 5b 的改動，在這一段修）：
+
+- `browser` 的 `site_per_process::a_renderer_process_tells_viz_the_epoch_it_acknowledged`（5a 加的）：整個 `browser` 的整合測試一起跑時失敗一次；只跑 `site_per_process::`、32 條 thread 時 6 輪失敗 3 次，單獨跑都過。訊息顯示重開之後 Viz 又被告知內層 frame 的 sink（`Own` 再 `Retire`），還多了另一個 process 的 `ChannelGone`。兩個原因：拿掉 frame 時退休的不只一樣、各有自己的 epoch，測試只等「renderer 的 ack 比之前大、Viz 也知道了」，機器忙時先等到較早的那個 epoch 就往下走，內層的 sink 還沒 ack，重開時照規則重送；中間那個 frame 的 process 結束之後，它的通道結束才由 IO thread 送 `ChannelGone`，比 `hosts.len() == 1` 晚，可能在測試清掉紀錄之後才到。改成等內層的 sink 退休的那個 epoch 被 ack、Viz 也知道了，並且等中間的 process 的 `ChannelGone` 記下來，再清紀錄、重開。
+- `browser` 的 `site_per_process::two_same_site_iframes_share_process_in_process`（比這份 RFC 早）：同樣的跑法失敗過一次，第二個 iframe 的 sink 在測試的 Viz 的紀錄裡還沒有。Viz 在自己的 thread 上收到登記（2a 之後中間還多一條檢查的 thread），比 frame 進到 frame tree 晚；測試沒有等就讀。改成先等三個 sink 都記下來再比對。
+- 修了之後同樣的跑法 10 輪，52 個都過；5a 靠第一個測試抓的 mutant（renderer 的 ack 沒交給它的授權）重跑，照樣抓到。
+
+**查到的事**：開始 5b 時重讀 Chromium 的 `gpu_watchdog_thread.cc`，發現第 42 條寫錯了：Chromium 的 watchdog 只看 GPU main thread，Viz 的 compositor thread 由只記錄、不結束 process 的 `base::HangWatcher` 看。照「做到一半、有設計改變時」改了第 42 條原本的那一段，使用者確認兩條都看（理由寫在那一條）。
+
+**檢查**：改到的 crate 的測試都過：`protocol` 121 + 25 + 8 個（doctest）、`viz` 213 個、`browser` 359 + 470 個、`shell` 133 + 18 + 1,140 個。這四個 crate 的 `cargo clippy --all-targets -- -D warnings`（第一次抓到計數的 `fetch_add` 沒寫 wrap 的理由，補了 `#[expect]`）、`cargo fmt --check`、`sanity.py` 的 deps、spans、boundary、unsafe、tests、numerics、docs，`protocol_overview.py --check`（新的兩個 variant 照 `Crash` 不帶 `@boundary`，`MESSAGES.md` 不用改）都過。
+
+**情境**：`python3 scripts/test.py scenarios`（thread 模式）155 次、`--gpu-process` 155 次，都過；`--window --gpu-process gpu-crash gpu-lost` 2 次都過，log 裡沒有 watchdog 結束 GPU process（當掉的那個是 SIGABRT，記成 `hung=false`），`gpu-crash` 恢復之後的截圖照舊。

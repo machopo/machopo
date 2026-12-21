@@ -1136,6 +1136,11 @@ pub enum DisplayMsg {
     /// Viz answers it with `VizHostMsg::CopyOutputResult`, under the
     /// number the browser gave it.
     RequestCopyOfOutput(CopyOutputRequestId),
+    /// `CrGpuMain` hangs, for the GPU process's watchdog to end the
+    /// process: `about:gpuhang`, which the GPU process's IO thread is told
+    /// (`gpu_channel::GpuDebug::Hang`). Viz with no watchdog (the
+    /// browser's threads) doesn't hang.
+    Hang,
     Shutdown,
 }
 
