@@ -154,7 +154,7 @@ fn resolve_backpressure(scope: &mut v8::PinScope<'_, '_>, state: v8::Local<'_, v
 
 fn allocate_callback_id(scope: &mut v8::PinScope<'_, '_>) -> Option<u64> {
     let st = bindings::isolate_state_mut::<crate::state::State>(scope)?;
-    st.caches.streams.stream_ports.allocate_id()
+    st.caches.hosts.streams.stream_ports.allocate_id()
 }
 
 fn register_entry(
@@ -168,7 +168,7 @@ fn register_entry(
     let Some(st) = bindings::isolate_state_mut::<crate::state::State>(scope) else {
         return false;
     };
-    st.caches.streams.stream_ports.insert(
+    st.caches.hosts.streams.stream_ports.insert(
         callback_id,
         StreamPortEntry {
             context,
@@ -189,7 +189,7 @@ fn close_port(scope: &mut v8::PinScope<'_, '_>, port: &Persistent<EventTargetImp
 /// from `StreamsCache::stream_ports`. Safe to call more than once.
 pub(crate) fn teardown_stream_port(scope: &mut v8::PinScope<'_, '_>, callback_id: u64) {
     let removed = bindings::isolate_state_mut::<crate::state::State>(scope)
-        .and_then(|st| st.caches.streams.stream_ports.remove(callback_id));
+        .and_then(|st| st.caches.hosts.streams.stream_ports.remove(callback_id));
     let Some(entry) = removed else {
         return;
     };
@@ -206,7 +206,7 @@ fn post_to_entry_port(
     let Some(st) = bindings::isolate_state_mut::<crate::state::State>(scope) else {
         return;
     };
-    let Some(port) = st.caches.streams.stream_ports.port(callback_id) else {
+    let Some(port) = st.caches.hosts.streams.stream_ports.port(callback_id) else {
         return;
     };
     st.dom
@@ -491,7 +491,7 @@ pub(crate) fn deliver_stream_port_message(
     payload: Option<dom::SerializedMessage>,
 ) {
     let target = bindings::isolate_state_mut::<crate::state::State>(scope)
-        .and_then(|st| st.caches.streams.stream_ports.target(callback_id));
+        .and_then(|st| st.caches.hosts.streams.stream_ports.target(callback_id));
     let Some((context, state)) = target else {
         return;
     };

@@ -665,6 +665,7 @@ mod tests {
     #[test]
     fn run_task_always_emits_message_delivered_including_zero_byte_messages() {
         let mut host = TestHost { dom: Dom::new() };
+        let sink = host.dom.install_recording_sink();
         let (target, socket_id) = host.dom.mutate(|cx| {
             let doc = cx.create_document(true);
             let window = cx.create_window(doc);
@@ -710,7 +711,7 @@ mod tests {
         }
 
         assert_eq!(
-            host.dom.take_websocket_commands(),
+            sink.take_websocket_commands(),
             vec![
                 WebSocketCommand::MessageDelivered {
                     socket_id,

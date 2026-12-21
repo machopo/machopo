@@ -56,19 +56,27 @@ fn read_log(engine: &mut crate::TestEngine) -> String {
 
 type RecordedCommands = Rc<RefCell<Vec<BroadcastChannelCommand>>>;
 
+struct BroadcastRecorder(RecordedCommands);
+
+impl dom::DomSink for BroadcastRecorder {
+    fn submit_broadcast_channel(&self, command: BroadcastChannelCommand) {
+        self.0.borrow_mut().push(command);
+    }
+}
+
 fn attach_recorder(engine: &mut crate::TestEngine) -> (RecordedCommands, Arc<Mutex<Vec<u64>>>) {
     let commands = Rc::new(RefCell::new(Vec::new()));
-    let sink = Rc::clone(&commands);
     engine
         .dom_mut()
-        .set_broadcast_channel_submitter(Box::new(move |cmd| sink.borrow_mut().push(cmd)));
+        .set_sink(Box::new(BroadcastRecorder(Rc::clone(&commands))));
     let closed_ids = Arc::new(Mutex::new(Vec::new()));
     let hook_ids = Arc::clone(&closed_ids);
-    engine
-        .dom_mut()
-        .set_broadcast_channel_close_hook(Arc::new(move |id| {
+    engine.dom_mut().configure_runtime(dom::DomRuntimeConfig {
+        broadcast_channel_close_hook: Some(Arc::new(move |id| {
             hook_ids.lock().expect("hook").push(id);
-        }));
+        })),
+        ..Default::default()
+    });
     (commands, closed_ids)
 }
 
@@ -482,10 +490,15 @@ fn structured_clone_blobs_sab_wasm_and_cross_agent_cluster_messageerror() {
     let mut worker =
         V8WorkerEngine::new(EngineSettings { web_tests: true }, dom::WorkerKind::Shared);
     let tokens = dom::TaskTokens::default();
-    worker.set_task_waker(tokens.waker());
     let w_cmds = Rc::new(RefCell::new(Vec::<BroadcastChannelCommand>::new()));
-    let w_sink = Rc::clone(&w_cmds);
-    worker.set_broadcast_channel_submitter(Box::new(move |cmd| w_sink.borrow_mut().push(cmd)));
+    worker.bind_hosts(dom_api::WorkerHostBundle {
+        common: dom_api::CommonThreadHosts {
+            task_waker: Some(tokens.waker()),
+            dom_sink: Some(Box::new(BroadcastRecorder(Rc::clone(&w_cmds)))),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
     let url = url::Url::parse("https://example.test/sw.js").unwrap();
     worker.create_global(
         dom_api::WorkerGlobalParams {
@@ -611,10 +624,15 @@ fn detached_iframe_and_closing_worker_eligibility() {
     for kind in [dom::WorkerKind::Dedicated, dom::WorkerKind::Shared] {
         let mut worker = V8WorkerEngine::new(EngineSettings { web_tests: true }, kind);
         let tokens = dom::TaskTokens::default();
-        worker.set_task_waker(tokens.waker());
         let w_cmds = Rc::new(RefCell::new(Vec::<BroadcastChannelCommand>::new()));
-        let w_sink = Rc::clone(&w_cmds);
-        worker.set_broadcast_channel_submitter(Box::new(move |cmd| w_sink.borrow_mut().push(cmd)));
+        worker.bind_hosts(dom_api::WorkerHostBundle {
+            common: dom_api::CommonThreadHosts {
+                task_waker: Some(tokens.waker()),
+                dom_sink: Some(Box::new(BroadcastRecorder(Rc::clone(&w_cmds)))),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
         let url = url::Url::parse("http://worker.test/w.js").unwrap();
         worker.create_global(
             dom_api::WorkerGlobalParams {

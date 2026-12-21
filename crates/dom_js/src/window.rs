@@ -425,7 +425,7 @@ pub fn fetch_response(
         return;
     };
     let Some(window) = window_of(&mut scope, context) else {
-        let sink = scope.state().0.caches.fetch_streams.clone();
+        let sink = scope.state().0.caches.hosts.stream_sink.clone();
         crate::streams::cancel_unbound_fetch_response(sink, &response);
         return;
     };

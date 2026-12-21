@@ -18,10 +18,11 @@
 //! `DOMUint8ClampedArray`); a gradient's geometry and stops, and a
 //! pattern's image and tiling, are plain data, taken out and put back.
 //!
-//! A `toBlob` call waits for its file (`request_canvas_blob`): the host
-//! takes what to encode (`Dom::take_canvas_encodes`), encodes it off the
-//! main thread, and hands the file back (`canvas_encoded`), which queues
-//! the element task that calls the callback with a `Blob` of it.
+//! A `toBlob` call waits for its file (`request_canvas_blob`): the DOM submits
+//! what to encode immediately through [`crate::DomSink::submit_canvas_encode`],
+//! the host encodes it off the main thread, and hands the file back
+//! (`canvas_encoded`), which queues the element task that calls the callback
+//! with a `Blob` of it.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,7 +38,7 @@ use canvas::{
 use elise::{External, Gc, GcObject, HeapVector, JsEdge, Member, Persistent};
 
 use crate::{
-    Blob, BlobData, Cx, Dom, EventTargetImpl, ExecutionContext, Node, NodeId, NodeRef, names, sites,
+    Blob, BlobData, Cx, EventTargetImpl, ExecutionContext, Node, NodeId, NodeRef, names, sites,
 };
 
 /// An `OffscreenCanvas`'s context mode (HTML's "offscreen context mode").
@@ -250,8 +251,8 @@ pub(crate) struct ImageBitmapPending {
     bitmap: External<Cell<Option<Box<ImageBitmapData>>>>,
 }
 
-/// Off-thread `createImageBitmap()` work item drained by the renderer host
-/// (`Dom::take_image_bitmap_jobs`).
+/// Off-thread `createImageBitmap()` work item submitted to the host
+/// ([`crate::DomSink::submit_image_bitmap_job`]).
 #[derive(Debug)]
 pub struct ImageBitmapJob {
     pub id: u64,
@@ -415,8 +416,8 @@ fn encoding_mime(kind: u8) -> &'static str {
     }
 }
 
-/// What a `toBlob` call is to encode (`Dom::take_canvas_encodes`): the
-/// call's number, the bitmap (none for one with no pixels: no file), and
+/// What a `toBlob` call is to encode ([`crate::DomSink::submit_canvas_encode`]):
+/// the call's number, the bitmap (none for one with no pixels: no file), and
 /// the encoding.
 #[derive(Debug, Clone)]
 pub struct CanvasEncode {
@@ -1505,19 +1506,10 @@ impl<'gc> Cx<'_, 'gc> {
     }
 }
 
-impl Dom {
-    /// What the `toBlob` calls since the last ask are to encode, in order:
-    /// the host encodes each (off the main thread, in order) and hands the
-    /// file back (`Cx::canvas_encoded`).
-    pub fn take_canvas_encodes(&self) -> Vec<CanvasEncode> {
-        self.changes.canvas_encodes.take()
-    }
-}
-
 impl<'gc> Cx<'_, 'gc> {
     /// A `toBlob` call of `canvas` (whose document has a window), to encode
-    /// `bitmap` as `encoding` (`Dom::take_canvas_encodes`): the edge its
-    /// callback goes in, which the front end sets.
+    /// `bitmap` as `encoding` ([`crate::DomSink::submit_canvas_encode`]): the
+    /// edge its callback goes in, which the front end sets.
     pub fn request_canvas_blob(
         &self,
         canvas: NodeRef<'gc>,
@@ -1588,13 +1580,13 @@ impl<'gc> Cx<'_, 'gc> {
         };
         list.get(self.gc).push(self.gc, entry);
         waiting.set(Some(list));
-        let mut encodes = self.changes.canvas_encodes.take();
-        encodes.push(CanvasEncode {
-            id,
-            bitmap,
-            encoding,
-        });
-        self.changes.canvas_encodes.set(encodes);
+        if let Some(sink) = &self.changes.sink {
+            sink.submit_canvas_encode(CanvasEncode {
+                id,
+                bitmap,
+                encoding,
+            });
+        }
     }
 
     /// The waiting `toBlob` call `id` names (taken out if `take`).
@@ -1614,10 +1606,10 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// The host encoded the bitmap of the `toBlob` call `id` names
-    /// (`Dom::take_canvas_encodes`): `file`, or none if it couldn't. A
-    /// `Blob` of it made, of its type, and the element task that calls the
-    /// callback with it queued; the call dropped if its canvas's document
-    /// has no window now.
+    /// ([`crate::DomSink::submit_canvas_encode`]): `file`, or none if it
+    /// couldn't. A `Blob` of it made, of its type, and the element task that
+    /// calls the callback with it queued; the call dropped if its canvas's
+    /// document has no window now.
     pub fn canvas_encoded(&self, id: u64, file: Option<Vec<u8>>) {
         let Some(callback) = self.find_canvas_blob(id, false) else {
             return;
@@ -1894,12 +1886,12 @@ impl<'gc> Cx<'_, 'gc> {
         (id, promise)
     }
 
-    /// Enqueues a prepared off-thread decode job for an id returned by
-    /// [`Self::reserve_image_bitmap`].
+    /// Submits a prepared off-thread decode job for an id returned by
+    /// [`Self::reserve_image_bitmap`] to the installed [`crate::DomSink`].
     pub fn enqueue_image_bitmap_job(&self, job: ImageBitmapJob) {
-        let mut jobs = self.changes.image_bitmap_jobs.take();
-        jobs.push(job);
-        self.changes.image_bitmap_jobs.set(jobs);
+        if let Some(sink) = &self.changes.sink {
+            sink.submit_image_bitmap_job(job);
+        }
     }
 
     /// its promise id.
@@ -1962,12 +1954,5 @@ impl<'gc> Cx<'_, 'gc> {
             .take()
             .map(|data| self.create_image_bitmap_object(*data));
         Some((promise, bitmap))
-    }
-}
-
-impl Dom {
-    /// Drains queued off-thread `createImageBitmap()` jobs in order.
-    pub fn take_image_bitmap_jobs(&self) -> Vec<ImageBitmapJob> {
-        self.changes.image_bitmap_jobs.take()
     }
 }

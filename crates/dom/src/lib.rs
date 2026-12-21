@@ -114,6 +114,7 @@ mod script;
 mod select;
 mod selection;
 mod shadow;
+mod sink;
 mod slot;
 mod step_range;
 mod storage;
@@ -163,8 +164,7 @@ pub use blob::{
 pub use bloom::{attribute_bloom, class_bloom};
 pub use broadcast_channel::{
     BroadcastChannelCloseHook, BroadcastChannelCommand, BroadcastChannelData,
-    BroadcastChannelDelivery, BroadcastChannelRef, BroadcastChannelState,
-    BroadcastChannelSubmitter, BroadcastMessageData,
+    BroadcastChannelDelivery, BroadcastChannelRef, BroadcastChannelState, BroadcastMessageData,
 };
 pub use canvas::{
     BitmapRendererCanvas, CanvasBlobCallback, CanvasContext2dRef, CanvasEncode, CanvasGradient,
@@ -177,7 +177,7 @@ pub use clipboard::{ClipboardEventData, DataTransfer, DataTransferMode};
 pub use collection::HtmlCollection;
 pub use collection::KeptCollection;
 pub use collection::collection_steps_for_testing;
-pub use crypto::{Crypto, CryptoKey, CryptoOutcome, CryptoSubmitter, SubtleCrypto};
+pub use crypto::{Crypto, CryptoKey, CryptoOutcome, SubtleCrypto};
 pub use cssom::{
     CssRule, CssRuleList, MediaList, MediaOwner, RuleKind, RuleParent, Rules, StyleSheetList,
 };
@@ -204,7 +204,7 @@ pub use event::{
 pub use eventsource::{
     DEFAULT_EVENT_SOURCE_RECONNECTION_TIME_MS, EventSourceCommand, EventSourceData,
     EventSourceParseError, EventSourceParsed, EventSourceParser, EventSourceReadyState,
-    EventSourceState, EventSourceSubmitter, EventSourceTaskEvent, MAX_EVENT_SOURCE_BUFFER_BYTES,
+    EventSourceState, EventSourceTaskEvent, MAX_EVENT_SOURCE_BUFFER_BYTES,
     MAX_EVENT_SOURCE_LAST_EVENT_ID_BYTES,
 };
 pub use execution_context::ExecutionContext;
@@ -308,11 +308,12 @@ pub use shadow::{
     ShadowHostError, ShadowRootData, ShadowRootInit, ShadowRootMode, SlotAssignmentMode,
     retargets_for_testing,
 };
+pub use sink::{ContextTeardown, DomRuntimeConfig, DomSink, RecordingDomSink};
 pub use slot::SlotData;
 pub use step_range::{RangeKey, StepError};
 pub use storage::{
-    CookieWrite, Storage, StorageChange, StorageEventData, StorageEventInfo, StorageEventValues,
-    StorageKind, StorageMutation,
+    Storage, StorageChange, StorageEventData, StorageEventInfo, StorageEventValues, StorageKind,
+    StorageMutation, StorageSetResult,
 };
 pub use style_sheet::{CssStyleSheet, SheetContents, SheetMedia};
 pub use svg::{SvgAnimatedString, SvgMatrix, SvgPoint, SvgRect};
@@ -338,7 +339,6 @@ pub use wake_lock::{WakeLock, WakeLockSentinelData};
 pub use websocket::{
     CloseEventData, CloseEventFields, WebSocketBinaryType, WebSocketCommand, WebSocketData,
     WebSocketEvent, WebSocketIds, WebSocketReadyState, WebSocketSendPayload, WebSocketState,
-    WebSocketSubmitter,
 };
 pub use window::{
     AnimationFrame, DueNativeTimer, ElementTask, ElementTaskKind, Location, MAX_WRITE_DEPTH,
@@ -1392,21 +1392,16 @@ struct Changes {
     /// many times any did (`canvas`).
     canvas_draws: std::cell::RefCell<Vec<NodeId>>,
     canvas_draws_version: Cell<u64>,
-    /// The `toBlob` calls made so far (their numbers), those waiting for
-    /// their files, and what they are to encode, which the host takes
-    /// (`canvas`).
+    /// The `toBlob` calls made so far (their numbers) and those waiting for
+    /// their files (`canvas`).
     canvas_blobs_made: Cell<u64>,
     canvas_blobs: Cell<Option<Persistent<HeapVector<canvas::CanvasBlobCallback>>>>,
-    canvas_encodes: Cell<Vec<canvas::CanvasEncode>>,
     /// Pending `createImageBitmap()` calls awaiting background decode/resize.
     image_bitmaps_made: Cell<u64>,
     image_bitmaps: Cell<Option<Persistent<HeapVector<canvas::ImageBitmapPending>>>>,
-    image_bitmap_jobs: Cell<Vec<canvas::ImageBitmapJob>>,
     /// Pending `SubtleCrypto` jobs awaiting off-thread execution (`crypto`).
     crypto_jobs_made: Cell<u64>,
     crypto_pending: std::cell::RefCell<rustc_hash::FxHashMap<u64, crypto::PendingCrypto>>,
-    crypto_jobs: Cell<Vec<webcrypto::CryptoJob>>,
-    crypto_submitter: Option<crypto::CryptoSubmitter>,
     /// Active `WebSocket` targets keyed by per-renderer `socket_id`, mirroring
     /// each `ExecutionContext::websockets` strong list for O(1) event queueing.
     websocket_ids: websocket::WebSocketIdSource,
@@ -1416,24 +1411,18 @@ struct Changes {
     /// listeners on unfocused text controls.
     script_text_selection: Cell<(u64, Option<NodeId>)>,
     websockets_active: std::cell::RefCell<rustc_hash::FxHashMap<u64, Persistent<EventTargetImpl>>>,
-    websocket_commands: Cell<Vec<websocket::WebSocketCommand>>,
-    websocket_submitter: Option<websocket::WebSocketSubmitter>,
     /// Active `EventSource` targets keyed by per-`Dom` `connection_id`,
     /// mirroring each `ExecutionContext::event_sources` strong list for O(1)
     /// inbound response/chunk delivery.
     event_source_ids: eventsource::EventSourceIdSource,
     event_sources_by_connection:
         std::cell::RefCell<rustc_hash::FxHashMap<u64, Persistent<EventTargetImpl>>>,
-    event_source_commands: Cell<Vec<eventsource::EventSourceCommand>>,
-    event_source_submitter: Option<eventsource::EventSourceSubmitter>,
     /// Live `BroadcastChannel` targets keyed weakly (`WeakMember`) so
     /// listener-less instances remain GC-collectible per HTML §9.5 while still
     /// reachable by per-renderer `channel_id`.
     broadcast_channel_ids: broadcast_channel::BroadcastChannelIdSource,
     broadcast_channels_live:
         std::cell::RefCell<Option<Persistent<HeapVector<broadcast_channel::BroadcastChannelRef>>>>,
-    broadcast_channel_commands: Cell<Vec<broadcast_channel::BroadcastChannelCommand>>,
-    broadcast_channel_submitter: Option<broadcast_channel::BroadcastChannelSubmitter>,
     broadcast_channel_close_hook: Option<broadcast_channel::BroadcastChannelCloseHook>,
     /// Placeholder-linked `OffscreenCanvas` objects modified during the current
     /// task that need to commit their latest frame to their `<canvas>`.
@@ -1496,6 +1485,10 @@ struct Changes {
     /// The `localStorage` areas' items and their changes for the host
     /// (`storage`).
     storage: storage::StorageAreas,
+    /// Host sink for immediate off-thread jobs and transport commands (`sink`).
+    /// Placed at the tail of `Changes` to keep cold host wiring away from hot
+    /// mutation counters (`version`, `collections`, `microtasks`).
+    sink: Option<Box<dyn sink::DomSink>>,
 }
 
 /// The microtasks an operation asked the engine to queue
@@ -1526,12 +1519,11 @@ impl Microtasks {
     /// `FetchManager` starts its loader in the call;
     /// `Cx::take_fetch_requests`).
     pub(crate) const FETCHES: u16 = 1 << 6;
-    /// Not a microtask either: `localStorage` changed, or script set a
-    /// cookie, which the engine hands its host before the call returns
-    /// (Blink's `CachedStorageArea` tells the browser as it changes, its
-    /// `CookieJar` as it sets one; `Cx::take_storage_changes`,
-    /// `Cx::take_cookie_writes`).
-    pub(crate) const STORAGE: u16 = 1 << 7;
+    /// Not a microtask either: a window gained a `storage` listener and needs
+    /// its storage areas opened before the call returns (Blink's
+    /// `DOMWindowStorageController::DidAddEventListener`;
+    /// `Cx::take_storage_listened`).
+    pub(crate) const STORAGE_LISTENERS: u16 = 1 << 7;
     /// Not a microtask either: `document.domain` was mutated, so the engine
     /// updates affected realms' V8 security tokens before the call returns
     /// (`Dom::take_domain_changes`).
@@ -1540,6 +1532,11 @@ impl Microtasks {
     /// controls (or their document's stylesheets) changed and need pattern
     /// evaluation before returning to script (`Cx::take_pending_pattern_controls`).
     pub(crate) const PATTERNS: u16 = 1 << 9;
+    /// Not a microtask either: a script or module fetch was queued and needs
+    /// to be dispatched through each local root's `LoadSink` before returning
+    /// to script (`Cx::queue_script`, `Cx::queue_parser_script`,
+    /// `Cx::queue_module_fetch`).
+    pub(crate) const SCRIPTS: u16 = 1 << 10;
 
     #[inline]
     pub fn is_empty(self) -> bool {
@@ -1574,8 +1571,8 @@ impl Microtasks {
         self.0 & Self::FETCHES != 0
     }
 
-    pub fn storage(self) -> bool {
-        self.0 & Self::STORAGE != 0
+    pub fn storage_listeners(self) -> bool {
+        self.0 & Self::STORAGE_LISTENERS != 0
     }
 
     pub fn domains(self) -> bool {
@@ -1584,6 +1581,10 @@ impl Microtasks {
 
     pub fn patterns(self) -> bool {
         self.0 & Self::PATTERNS != 0
+    }
+
+    pub fn scripts(self) -> bool {
+        self.0 & Self::SCRIPTS != 0
     }
 
     /// Combines two `Microtasks` bitsets.

@@ -5,8 +5,7 @@
 //! [`BroadcastChannelData`] payload whose plain state lives in a boxed
 //! [`BroadcastChannelState`]. Outbound commands (`Register`, `PostMessage`,
 //! `Unregister`) are pushed immediately via
-//! [`Dom::set_broadcast_channel_submitter`] (falling back to an in-DOM queue
-//! drained by [`Dom::take_broadcast_channel_commands`] in tests).
+//! [`crate::DomSink::submit_broadcast_channel`].
 //!
 //! Per HTML §9.5 and Blink's `BroadcastChannel::HasPendingActivity()`, an open
 //! `BroadcastChannel` is strongly rooted on its [`ExecutionContext`] only while
@@ -26,8 +25,8 @@ use base::AtomicSequenceNumber;
 use elise::{Gc, GcObject, HeapVector, LocalExternal, Member, Persistent, WeakMember};
 
 use crate::{
-    AgentCluster, BlobData, Cx, Dom, EventTargetImpl, ExecutionContext, ImageBitmapData, NodeRef,
-    TargetRef, names, sites,
+    AgentCluster, BlobData, Cx, EventTargetImpl, ExecutionContext, ImageBitmapData, TargetRef,
+    names, sites,
 };
 
 /// Per-renderer channel identifier counter (defaults to a `Dom`-local sequence
@@ -46,10 +45,6 @@ impl Default for BroadcastChannelIdSource {
 /// [`BroadcastChannelState::drop`] when a listener-less `BroadcastChannel` is
 /// collected by GC before `close()` or context teardown.
 pub type BroadcastChannelCloseHook = Arc<dyn Fn(u64) + Send + Sync>;
-
-/// Host callback receiving validated `BroadcastChannel` commands synchronously
-/// from DOM operations.
-pub type BroadcastChannelSubmitter = Box<dyn Fn(BroadcastChannelCommand)>;
 
 /// Engine-agnostic, cheaply cloneable structured-clone payload for
 /// `BroadcastChannel` (`StructuredSerialize` with no transfer list).
@@ -332,15 +327,10 @@ impl<'gc> Cx<'_, 'gc> {
         out
     }
 
-    /// Hands `command` directly to the installed submitter, or appends it to
-    /// the local fallback queue when running without a host submitter.
+    /// Hands `command` directly to the installed [`crate::DomSink`].
     pub fn submit_broadcast_channel_command(&self, command: BroadcastChannelCommand) {
-        if let Some(submitter) = &self.changes.broadcast_channel_submitter {
-            submitter(command);
-        } else {
-            let mut queued = self.changes.broadcast_channel_commands.take();
-            queued.push(command);
-            self.changes.broadcast_channel_commands.set(queued);
+        if let Some(sink) = &self.changes.sink {
+            sink.submit_broadcast_channel(command);
         }
     }
 
@@ -597,19 +587,6 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
-    /// Unregisters and unroots every `BroadcastChannel` owned by `document`
-    /// (called on document discard and top-level navigation). Intentionally
-    /// leaves HTML's `closed` flag untouched so `postMessage()` on a detached
-    /// iframe's channel is silently ignored rather than throwing
-    /// `InvalidStateError`.
-    pub(crate) fn abort_document_broadcast_channels(&self, document: NodeRef<'gc>) {
-        let Some(window) = self.window_of(document) else {
-            return;
-        };
-        let context = self.window_context(window);
-        self.abort_context_broadcast_channels(context);
-    }
-
     /// Unregisters and unroots every `BroadcastChannel` owned by `context`
     /// (called on document discard, top-level navigation, `WorkerGlobalScope.close()`,
     /// and worker termination). Leaves the `closed` flag untouched.
@@ -664,45 +641,25 @@ impl<'gc> Cx<'_, 'gc> {
     }
 }
 
-impl Dom {
-    /// Shares a per-renderer channel identifier counter across the main thread
-    /// and every worker thread sharing one browser control channel.
-    pub fn set_broadcast_channel_id_counter(&mut self, ids: Arc<AtomicSequenceNumber<u64>>) {
-        self.changes.broadcast_channel_ids = BroadcastChannelIdSource(ids);
-    }
-
-    /// Installs the host callback used by [`Cx::submit_broadcast_channel_command`].
-    pub fn set_broadcast_channel_submitter(&mut self, submitter: BroadcastChannelSubmitter) {
-        self.changes.broadcast_channel_submitter = Some(submitter);
-    }
-
-    /// Installs the GC-free thread-safe unregister hook invoked if a
-    /// listener-less `BroadcastChannel` is collected by GC before `close()`.
-    pub fn set_broadcast_channel_close_hook(&mut self, hook: BroadcastChannelCloseHook) {
-        self.changes.broadcast_channel_close_hook = Some(hook);
-    }
-
-    /// Drains queued `BroadcastChannel` commands accumulated when no submitter
-    /// is installed (tests).
-    pub fn take_broadcast_channel_commands(&self) -> Vec<BroadcastChannelCommand> {
-        self.changes.broadcast_channel_commands.take()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
 
     use super::*;
+    use crate::{Dom, DomRuntimeConfig};
 
     #[test]
     fn conditional_strong_rooting_follows_message_listeners_and_gc_drop_unregisters() {
         let mut dom = Dom::new();
+        let sink = dom.install_recording_sink();
         let dropped: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
         let dropped_hook = dropped.clone();
-        dom.set_broadcast_channel_close_hook(Arc::new(move |id| {
-            dropped_hook.lock().unwrap().push(id);
-        }));
+        dom.configure_runtime(DomRuntimeConfig {
+            broadcast_channel_close_hook: Some(Arc::new(move |id| {
+                dropped_hook.lock().unwrap().push(id);
+            })),
+            ..Default::default()
+        });
 
         let (_win_root, kept_id, unkept_id, removed_id) = dom.mutate(|cx| {
             let doc = cx.create_document(true);
@@ -790,7 +747,7 @@ mod tests {
             assert!(!cx.broadcast_channel_must_be_kept(bc_kept));
         });
 
-        let cmds = dom.take_broadcast_channel_commands();
+        let cmds = sink.take_broadcast_channel_commands();
         assert!(matches!(
             cmds.as_slice(),
             [BroadcastChannelCommand::Unregister { channel_id }] if *channel_id == kept_id

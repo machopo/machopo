@@ -83,16 +83,23 @@ impl IdbState {
 /// Deactivates any newly created IndexedDB transactions on every execution
 /// context registered in `state` after a microtask checkpoint finishes.
 pub(crate) fn deactivate_all(state: &mut State) {
-    if state.caches.indexed_db.scopes.is_empty() {
+    if state.caches.hosts.indexed_db.scopes.is_empty() {
         return;
     }
     let worker_token = state
         .caches
+        .hosts
         .worker_global_host
         .as_deref()
         .and_then(dom_api::WorkerGlobalHost::worker_token);
-    let contexts: Vec<Persistent<ExecutionContext>> =
-        state.caches.indexed_db.scopes.values().cloned().collect();
+    let contexts: Vec<Persistent<ExecutionContext>> = state
+        .caches
+        .hosts
+        .indexed_db
+        .scopes
+        .values()
+        .cloned()
+        .collect();
     let mut outbound = Vec::new();
     state.dom.mutate(|cx| {
         for context in &contexts {
@@ -105,12 +112,11 @@ pub(crate) fn deactivate_all(state: &mut State) {
         }
     });
     for request in outbound {
-        let outbound = OutboundIdbRequest::Ready(request);
-        if let Some(worker_host) = state.caches.worker_global_host.as_deref() {
-            worker_host.send_indexed_db(outbound);
-        } else {
-            state.caches.indexed_db.send(outbound);
-        }
+        state
+            .caches
+            .hosts
+            .indexed_db
+            .send(OutboundIdbRequest::Ready(request));
     }
 }
 

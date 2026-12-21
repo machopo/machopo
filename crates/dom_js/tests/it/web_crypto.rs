@@ -14,8 +14,12 @@ use webcrypto::{
     CryptoError, CryptoErrorKind, CryptoJob, CryptoResult, KeyAlgorithm, KeyData, KeyUsages,
 };
 
-fn new_window(secure: bool, cross_origin_isolated: bool) -> crate::TestEngine {
+fn new_window(
+    secure: bool,
+    cross_origin_isolated: bool,
+) -> (crate::TestEngine, Rc<dom::RecordingDomSink>) {
     let mut engine = crate::TestEngine::new(EngineSettings { web_tests: true });
+    let sink = engine.dom_mut().install_recording_sink();
     let top = engine.top_frame();
     engine
         .create_sandboxed_window(
@@ -34,7 +38,7 @@ fn new_window(secure: bool, cross_origin_isolated: bool) -> crate::TestEngine {
         )
         .expect("window");
     eval_script(&mut engine, "var log = [];");
-    engine
+    (engine, sink)
 }
 
 fn eval_script(engine: &mut crate::TestEngine, source: &str) {
@@ -54,10 +58,10 @@ fn eval_script(engine: &mut crate::TestEngine, source: &str) {
     );
 }
 
-fn drain_crypto_and_tasks(engine: &mut crate::TestEngine) {
+fn drain_crypto_and_tasks(engine: &mut crate::TestEngine, sink: &dom::RecordingDomSink) {
     loop {
         engine.perform_microtask_checkpoint();
-        let jobs = engine.dom_mut().take_crypto_jobs();
+        let jobs = sink.take_crypto_jobs();
         if !jobs.is_empty() {
             for job in jobs {
                 let outcome = webcrypto::execute(job.op);
@@ -81,7 +85,7 @@ fn read_log(engine: &mut crate::TestEngine) -> String {
 
 #[test]
 fn secure_context_gates_subtle_interfaces_on_window() {
-    let mut secure = new_window(true, false);
+    let (mut secure, _) = new_window(true, false);
     eval_script(
         &mut secure,
         "log.push('subtle' in crypto);
@@ -98,7 +102,7 @@ fn secure_context_gates_subtle_interfaces_on_window() {
         "true / true / true / function / function / [object SubtleCrypto] / TypeError / TypeError"
     );
 
-    let mut insecure = new_window(false, false);
+    let (mut insecure, _) = new_window(false, false);
     eval_script(
         &mut insecure,
         "log.push('subtle' in crypto);
@@ -139,10 +143,15 @@ fn secure_context_gates_subtle_interfaces_and_digest_in_workers() {
         for secure in [true, false] {
             let mut engine = V8WorkerEngine::new(EngineSettings { web_tests: true }, kind);
             let tokens = dom::TaskTokens::default();
-            engine.set_task_waker(tokens.waker());
-            let submitted = Rc::new(RefCell::new(Vec::<CryptoJob>::new()));
-            let submitted_sink = Rc::clone(&submitted);
-            engine.set_crypto_submitter(Box::new(move |job| submitted_sink.borrow_mut().push(job)));
+            let submitted = dom::RecordingDomSink::new();
+            engine.bind_hosts(dom_api::WorkerHostBundle {
+                common: dom_api::CommonThreadHosts {
+                    task_waker: Some(tokens.waker()),
+                    dom_sink: Some(Box::new(Rc::clone(&submitted))),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
 
             let url = url::Url::parse(if secure {
                 "https://example.test/w.js"
@@ -191,7 +200,7 @@ fn secure_context_gates_subtle_interfaces_and_digest_in_workers() {
                 parser_inserted: false,
             });
             if secure {
-                let jobs: Vec<_> = submitted.borrow_mut().drain(..).collect();
+                let jobs = submitted.take_crypto_jobs();
                 assert_eq!(jobs.len(), 1, "kind={kind:?} submits immediately");
                 for job in jobs {
                     let outcome = webcrypto::execute(job.op);
@@ -206,7 +215,7 @@ fn secure_context_gates_subtle_interfaces_and_digest_in_workers() {
                     "kind={kind:?}"
                 );
             } else {
-                assert!(submitted.borrow().is_empty());
+                assert!(submitted.take_crypto_jobs().is_empty());
                 assert_eq!(
                     engine.take_harness_results().as_deref(),
                     Some("false,false,false"),
@@ -219,7 +228,7 @@ fn secure_context_gates_subtle_interfaces_and_digest_in_workers() {
 
 #[test]
 fn digest_computes_hashes_and_handles_buffer_views_and_case() {
-    let mut engine = new_window(true, false);
+    let (mut engine, sink) = new_window(true, false);
     eval_script(
         &mut engine,
         "function toHex(buf) {
@@ -238,7 +247,7 @@ fn digest_computes_hashes_and_handles_buffer_views_and_case() {
            crypto.subtle.digest('SHA-256', slice).then((b) => b instanceof ArrayBuffer),
          ]).then((vals) => { log.push(...vals); });",
     );
-    drain_crypto_and_tasks(&mut engine);
+    drain_crypto_and_tasks(&mut engine, &sink);
     assert_eq!(
         read_log(&mut engine),
         concat!(
@@ -254,7 +263,7 @@ fn digest_computes_hashes_and_handles_buffer_views_and_case() {
 
 #[test]
 fn digest_snapshots_after_algorithm_getter_and_before_return() {
-    let mut engine = new_window(true, false);
+    let (mut engine, sink) = new_window(true, false);
     eval_script(
         &mut engine,
         "function toHex(buf) {
@@ -276,7 +285,7 @@ fn digest_snapshots_after_algorithm_getter_and_before_return() {
 
          Promise.all([p1, p2, p3, p4]).then((vals) => { log.push(...vals); });",
     );
-    drain_crypto_and_tasks(&mut engine);
+    drain_crypto_and_tasks(&mut engine, &sink);
     let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     assert_eq!(
@@ -287,7 +296,7 @@ fn digest_snapshots_after_algorithm_getter_and_before_return() {
 
 #[test]
 fn digest_rejects_invalid_algorithms_args_and_disallowed_buffers_as_promises() {
-    let mut engine = new_window(true, true);
+    let (mut engine, sink) = new_window(true, true);
     eval_script(
         &mut engine,
         "function errName(fn) {
@@ -319,8 +328,8 @@ fn digest_rejects_invalid_algorithms_args_and_disallowed_buffers_as_promises() {
            errName(() => crypto.subtle.digest('SHA-256', new Uint8Array(rab))),
          ]).then((vals) => { log.push(...vals); });",
     );
-    drain_crypto_and_tasks(&mut engine);
-    assert!(engine.dom_mut().take_crypto_jobs().is_empty());
+    drain_crypto_and_tasks(&mut engine, &sink);
+    assert!(sink.take_crypto_jobs().is_empty());
     assert_eq!(
         read_log(&mut engine),
         "TypeError / TypeError / NotSupportedError / NotSupportedError / NotSupportedError / NotSupportedError / TypeError / RangeError:boom / TypeError / TypeError / TypeError / TypeError / TypeError / TypeError"
@@ -329,12 +338,18 @@ fn digest_rejects_invalid_algorithms_args_and_disallowed_buffers_as_promises() {
 
 #[test]
 fn submitter_fires_synchronously_during_call_and_supports_out_of_order_settlement() {
-    let mut engine = new_window(true, false);
+    struct CryptoRecorder(Rc<RefCell<Vec<CryptoJob>>>);
+    impl dom::DomSink for CryptoRecorder {
+        fn submit_crypto(&self, job: CryptoJob) {
+            self.0.borrow_mut().push(job);
+        }
+    }
+
+    let (mut engine, previous_sink) = new_window(true, false);
     let jobs = Rc::new(RefCell::new(Vec::<CryptoJob>::new()));
-    let sink = Rc::clone(&jobs);
     engine
         .dom_mut()
-        .set_crypto_submitter(Box::new(move |job| sink.borrow_mut().push(job)));
+        .set_sink(Box::new(CryptoRecorder(Rc::clone(&jobs))));
 
     eval_script(
         &mut engine,
@@ -343,7 +358,7 @@ fn submitter_fires_synchronously_during_call_and_supports_out_of_order_settlemen
     );
     let captured: Vec<_> = jobs.borrow_mut().drain(..).collect();
     assert_eq!(captured.len(), 2);
-    assert!(engine.dom_mut().take_crypto_jobs().is_empty());
+    assert!(previous_sink.take_crypto_jobs().is_empty());
 
     // Deliver the second job first and verify each promise maps to its own id.
     for job in captured.into_iter().rev() {
@@ -352,13 +367,13 @@ fn submitter_fires_synchronously_during_call_and_supports_out_of_order_settlemen
             .dom_mut()
             .mutate(|cx| cx.crypto_ready(job.id, outcome));
     }
-    drain_crypto_and_tasks(&mut engine);
+    drain_crypto_and_tasks(&mut engine, &previous_sink);
     assert_eq!(read_log(&mut engine), "second:20 / first:32");
 }
 
 #[test]
 fn placeholder_methods_match_webidl_lengths_and_validate_format_and_usages() {
-    let mut engine = new_window(true, false);
+    let (mut engine, sink) = new_window(true, false);
     eval_script(
         &mut engine,
         "const lengths = [
@@ -387,7 +402,7 @@ fn placeholder_methods_match_webidl_lengths_and_validate_format_and_usages() {
            crypto.subtle.importKey('bogus', new Uint8Array(16), 'AES-GCM', false, ['decrypt']).then(() => 'ok', (e) => e.name),
          ]).then((vals) => { log.push(...vals, 'closed:' + closed); });",
     );
-    drain_crypto_and_tasks(&mut engine);
+    drain_crypto_and_tasks(&mut engine, &sink);
     assert_eq!(
         read_log(&mut engine),
         "encrypt:3,decrypt:3,sign:3,verify:4,digest:2,generateKey:3,deriveKey:5,deriveBits:2,importKey:5,exportKey:2,wrapKey:4,unwrapKey:7 / ok / NotSupportedError / TypeError / TypeError / TypeError / ok / TypeError / closed:true"
@@ -396,7 +411,7 @@ fn placeholder_methods_match_webidl_lengths_and_validate_format_and_usages() {
 
 #[test]
 fn crypto_key_caches_plain_algorithm_and_frozen_canonical_usages_and_settles_errors() {
-    let mut engine = new_window(true, false);
+    let (mut engine, sink) = new_window(true, false);
     eval_script(
         &mut engine,
         "crypto.subtle.digest('SHA-256', new Uint8Array(0)).then((key) => {
@@ -427,7 +442,7 @@ fn crypto_key_caches_plain_algorithm_and_frozen_canonical_usages_and_settles_err
          crypto.subtle.digest('SHA-256', new Uint8Array(0)).then(() => {}, (e) => log.push('dom:' + e.name));
          crypto.subtle.digest('SHA-256', new Uint8Array(0)).then(() => {}, (e) => log.push('type:' + e.name));",
     );
-    let jobs = engine.dom_mut().take_crypto_jobs();
+    let jobs = sink.take_crypto_jobs();
     assert_eq!(jobs.len(), 5);
     let key_data = Arc::new(KeyData::new_secret(
         false,
@@ -455,7 +470,7 @@ fn crypto_key_caches_plain_algorithm_and_frozen_canonical_usages_and_settles_err
             .dom_mut()
             .mutate(|cx| cx.crypto_ready(job.id, outcome));
     }
-    drain_crypto_and_tasks(&mut engine);
+    drain_crypto_and_tasks(&mut engine, &sink);
     assert_eq!(
         read_log(&mut engine),
         "true / secret / false / true / true / MUTATED:256 / true / true / encrypt,sign,unwrapKey / bool:true / pair:true:true / dom:OperationError / type:TypeError / NotSupportedError / TypeError / InvalidAccessError / InvalidAccessError / TypeError"
@@ -464,7 +479,7 @@ fn crypto_key_caches_plain_algorithm_and_frozen_canonical_usages_and_settles_err
 
 #[test]
 fn symmetric_round_trips_wrap_unwrap_and_kdfs_work_end_to_end() {
-    let mut engine = new_window(true, true);
+    let (mut engine, sink) = new_window(true, true);
     eval_script(
         &mut engine,
         "(async () => {
@@ -520,7 +535,7 @@ fn symmetric_round_trips_wrap_unwrap_and_kdfs_work_end_to_end() {
            log.push('hkdf:' + expErr + ':' + zeroBits.byteLength + ':' + negErr + ':' + negZeroBits.byteLength + ':' + nanErr);
          })().catch((e) => log.push('ERR:' + e.name + ':' + e.message));",
     );
-    drain_crypto_and_tasks(&mut engine);
+    drain_crypto_and_tasks(&mut engine, &sink);
     assert_eq!(
         read_log(&mut engine),
         "gcm:hello webcrypto:encrypt,decrypt / jwk:oct:A256GCM:true:true / unwrap:hello webcrypto:false / hmac:512:1024:true:false / pbkdf2:hello webcrypto / hkdf:NotSupportedError:0:TypeError:0:TypeError"
@@ -529,7 +544,7 @@ fn symmetric_round_trips_wrap_unwrap_and_kdfs_work_end_to_end() {
 
 #[test]
 fn import_key_defers_buffer_copy_and_reads_jwk_and_gcm_members_in_webidl_order() {
-    let mut engine = new_window(true, true);
+    let (mut engine, sink) = new_window(true, true);
     eval_script(
         &mut engine,
         "(async () => {
@@ -584,7 +599,7 @@ fn import_key_defers_buffer_copy_and_reads_jwk_and_gcm_members_in_webidl_order()
            log.push(mismatch1, mismatch2, sabIv, deferredHashErr);
          })().catch((e) => log.push('ERR:' + e.name + ':' + e.message));",
     );
-    drain_crypto_and_tasks(&mut engine);
+    drain_crypto_and_tasks(&mut engine, &sink);
     assert_eq!(
         read_log(&mut engine),
         "deferred:66 / jwkOrder:alg,ext,k,key_ops,kty,use / gcmOrder:name,additionalData,iv,tagLength:1 / infoRead / TypeError / TypeError / TypeError / TypeError"
@@ -593,7 +608,7 @@ fn import_key_defers_buffer_copy_and_reads_jwk_and_gcm_members_in_webidl_order()
 
 #[test]
 fn asymmetric_rsa_ec_okp_and_webidl_dictionary_order() {
-    let mut engine = new_window(true, false);
+    let (mut engine, sink) = new_window(true, false);
     eval_script(
         &mut engine,
         "(async () => {
@@ -633,7 +648,7 @@ fn asymmetric_rsa_ec_okp_and_webidl_dictionary_order() {
            log.push('allJwk:' + allOrder.join(','));
          })().catch((e) => log.push('ERR:' + e.name + ':' + e.message));",
     );
-    drain_crypto_and_tasks(&mut engine);
+    drain_crypto_and_tasks(&mut engine, &sink);
     assert_eq!(
         read_log(&mut engine),
         "rsaOrder:name,modulusLength,publicExponent,hash / rsa:true:false:true:ok / checks:TypeError:NotSupportedError:TypeError:true:Ed25519:6 / allJwk:alg,crv,d,dp,dq,e,ext,k,key_ops,kty,n,oth,p,q,qi,use,x,y"
@@ -642,7 +657,7 @@ fn asymmetric_rsa_ec_okp_and_webidl_dictionary_order() {
 
 #[test]
 fn crypto_key_structured_clone_and_message_channel_preserve_metadata_and_reject_transfer() {
-    let mut engine = new_window(true, true);
+    let (mut engine, sink) = new_window(true, true);
     eval_script(
         &mut engine,
         "(async () => {
@@ -685,7 +700,7 @@ fn crypto_key_structured_clone_and_message_channel_preserve_metadata_and_reject_
            log.push('transfer:' + transferErr);
          })().catch((e) => log.push('ERR:' + e.name + ':' + e.message));",
     );
-    drain_crypto_and_tasks(&mut engine);
+    drain_crypto_and_tasks(&mut engine, &sink);
     assert_eq!(
         read_log(&mut engine),
         "aes:true:true:secret:false:true:AES-GCM:256:true:encrypt,decrypt:true:clone secret / hmac:true:12:true / ed:true / port:true:false:clone secret / transfer:DataCloneError"

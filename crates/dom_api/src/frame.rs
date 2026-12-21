@@ -195,28 +195,6 @@ pub(crate) fn owner_load_due<H: ScriptHost>(host: &mut H, owner: &NodeRoot, numb
     }
 }
 
-/// What the engine asks of its host for its frames, after the call that
-/// made it so (`ScriptEngine::take_frame_requests`), in order. Frames made
-/// and gone are told as they come and go (`FrameClient`, `FrameLayout`),
-/// and are the engine's to ask of (`ScriptEngine::child_frames`,
-/// `take_frames_changed`).
-#[derive(Debug, Clone)]
-pub enum FrameRequest {
-    /// Script in `frame`'s realm made `url` a blob URL for `data`
-    /// (`URL.createObjectURL`): the host keeps it, until it is revoked or
-    /// the realm goes (the frame's next document, or the frame). The
-    /// browser takes it through `loader`, the realm's document's.
-    RegisterBlobUrl {
-        frame: FrameId,
-        loader: u64,
-        url: String,
-        data: dom::BlobData,
-    },
-    /// `url` stands for nothing now (`URL.revokeObjectURL`), requested through
-    /// the calling document's `loader`.
-    RevokeBlobUrl { loader: u64, url: String },
-}
-
 /// The steps for what happened to the iframes, and the script elements
 /// to prepare, since the last time (`Cx::take_element_changes`), in order:
 /// a script runs after the iframes before it in tree order got their

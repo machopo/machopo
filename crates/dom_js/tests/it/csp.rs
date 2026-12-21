@@ -463,22 +463,7 @@ fn the_events_constructor() {
 fn connect_src_refuses_fetches_and_connections_before_they_leave() {
     let (mut page, _) = page("https://example.test/page");
     let sink = crate::fetch::Sink::on(&mut page);
-    let sources = Rc::new(RefCell::new(Vec::new()));
-    let sockets = Rc::new(RefCell::new(Vec::new()));
-    {
-        let sources = sources.clone();
-        page.engine
-            .dom_mut()
-            .set_event_source_submitter(Box::new(move |command| {
-                sources.borrow_mut().push(command);
-            }));
-        let sockets = sockets.clone();
-        page.engine
-            .dom_mut()
-            .set_websocket_submitter(Box::new(move |command| {
-                sockets.borrow_mut().push(command);
-            }));
-    }
+    let dom_sink = page.engine.dom_mut().install_recording_sink();
     page.eval("meta(\"connect-src 'self'\"); 0");
     assert_eq!(
         page.eval(
@@ -515,8 +500,8 @@ fn connect_src_refuses_fetches_and_connections_before_they_leave() {
             "sync https://example.test/sync",
         ]
     );
-    let sources: Vec<String> = sources
-        .take()
+    let sources: Vec<String> = dom_sink
+        .take_event_source_commands()
         .into_iter()
         .map(|command| match command {
             dom::EventSourceCommand::Connect { url, .. } => format!("connect {url}"),
@@ -525,8 +510,8 @@ fn connect_src_refuses_fetches_and_connections_before_they_leave() {
         })
         .collect();
     assert_eq!(sources, ["refused", "connect https://example.test/es"]);
-    let sockets: Vec<String> = sockets
-        .take()
+    let sockets: Vec<String> = dom_sink
+        .take_websocket_commands()
         .into_iter()
         .map(|command| match command {
             dom::WebSocketCommand::Open { url, .. } => format!("open {url}"),
@@ -686,20 +671,12 @@ fn what_the_browser_found_at_a_sync_xhrs_redirects_is_told_of_its_document() {
 #[test]
 fn what_the_browser_found_at_an_event_sources_redirect_is_told_of_its_document() {
     let (mut page, _) = page("https://example.test/page");
-    let sources = Rc::new(RefCell::new(Vec::new()));
-    {
-        let sources = sources.clone();
-        page.engine
-            .dom_mut()
-            .set_event_source_submitter(Box::new(move |command| {
-                sources.borrow_mut().push(command);
-            }));
-    }
+    let dom_sink = page.engine.dom_mut().install_recording_sink();
     page.eval(
         "meta(\"connect-src 'self'\"); var a = new EventSource('/a'); new EventSource('/b'); 0",
     );
-    let connections: Vec<u64> = sources
-        .take()
+    let connections: Vec<u64> = dom_sink
+        .take_event_source_commands()
         .into_iter()
         .filter_map(|command| match command {
             dom::EventSourceCommand::Connect { connection_id, .. } => Some(connection_id),
@@ -1950,25 +1927,10 @@ fn mixed_content_blocks_blockable_subresources_and_autoupgrades_images() {
         .dom_mut()
         .mutate(|cx| cx.set_document_prohibits_mixed_security_contexts(doc.get(cx.gc), true));
     let sink = crate::fetch::Sink::on(&mut page);
-    let sources = Rc::new(RefCell::new(Vec::new()));
-    let sockets = Rc::new(RefCell::new(Vec::new()));
+    let dom_sink = page.engine.dom_mut().install_recording_sink();
     let workers = Rc::new(CountingWorkerHost::default());
     page.engine
         .set_worker_host(Box::new(CountingOwner(workers.clone())));
-    {
-        let sources = sources.clone();
-        page.engine
-            .dom_mut()
-            .set_event_source_submitter(Box::new(move |command| {
-                sources.borrow_mut().push(command);
-            }));
-        let sockets = sockets.clone();
-        page.engine
-            .dom_mut()
-            .set_websocket_submitter(Box::new(move |command| {
-                sockets.borrow_mut().push(command);
-            }));
-    }
 
     page.eval(
         "fetch('http://insecure.test/f').catch(() => {}); \
@@ -2015,8 +1977,8 @@ fn mixed_content_blocks_blockable_subresources_and_autoupgrades_images() {
             "img https://insecure.test/cors.png",
         ]
     );
-    let es_cmds: Vec<_> = sources
-        .take()
+    let es_cmds: Vec<_> = dom_sink
+        .take_event_source_commands()
         .into_iter()
         .map(|cmd| match cmd {
             dom::EventSourceCommand::Refused { reason, .. } => reason,
@@ -2024,8 +1986,8 @@ fn mixed_content_blocks_blockable_subresources_and_autoupgrades_images() {
         })
         .collect();
     assert_eq!(es_cmds, [dom::RefusalReason::MixedContent]);
-    let ws_cmds: Vec<_> = sockets
-        .take()
+    let ws_cmds: Vec<_> = dom_sink
+        .take_websocket_commands()
         .into_iter()
         .map(|cmd| match cmd {
             dom::WebSocketCommand::Refused { .. } => "refused".to_owned(),
@@ -2302,25 +2264,10 @@ fn upgrade_insecure_requests_upgrades_window_and_worker_apis_and_reports_pre_upg
         );
     });
     let sink = crate::fetch::Sink::on(&mut page);
-    let sources = Rc::new(RefCell::new(Vec::new()));
-    let sockets = Rc::new(RefCell::new(Vec::new()));
+    let dom_sink = page.engine.dom_mut().install_recording_sink();
     let workers = Rc::new(RecordingWorkerHost::default());
     page.engine
         .set_worker_host(Box::new(RecordingOwner(workers.clone())));
-    {
-        let sources = sources.clone();
-        page.engine
-            .dom_mut()
-            .set_event_source_submitter(Box::new(move |command| {
-                sources.borrow_mut().push(command);
-            }));
-        let sockets = sockets.clone();
-        page.engine
-            .dom_mut()
-            .set_websocket_submitter(Box::new(move |command| {
-                sockets.borrow_mut().push(command);
-            }));
-    }
 
     page.exec(
         "fetch('http://remote.test/f').catch(() => {}); \
@@ -2361,8 +2308,8 @@ fn upgrade_insecure_requests_upgrades_window_and_worker_apis_and_reports_pre_upg
             "script https://remote.test/s.js uir=true",
         ]
     );
-    let es_cmds: Vec<_> = sources
-        .take()
+    let es_cmds: Vec<_> = dom_sink
+        .take_event_source_commands()
         .into_iter()
         .map(|cmd| match cmd {
             dom::EventSourceCommand::Connect {
@@ -2374,8 +2321,8 @@ fn upgrade_insecure_requests_upgrades_window_and_worker_apis_and_reports_pre_upg
         })
         .collect();
     assert_eq!(es_cmds, [("https://remote.test/es".to_owned(), true)]);
-    let ws_cmds: Vec<_> = sockets
-        .take()
+    let ws_cmds: Vec<_> = dom_sink
+        .take_websocket_commands()
         .into_iter()
         .map(|cmd| match cmd {
             dom::WebSocketCommand::Open { url, .. } => url,

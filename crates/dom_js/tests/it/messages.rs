@@ -159,8 +159,6 @@ fn a_message_to_a_child_frame() {
                                                     Object.getPrototypeOf(e.data) === w.Array.prototype));
          w.postMessage([1], '*');",
     );
-    let requests = engine.take_frame_requests();
-    assert!(requests.is_empty(), "{requests:?}");
     engine.run_due_tasks();
     assert_eq!(log(&mut engine), "1 / true / true");
 }

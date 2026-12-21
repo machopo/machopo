@@ -14,7 +14,7 @@ use crate::typed::{BlobPart, OpFront, PromiseOf, ScriptHost};
 use crate::{ApiCx, ApiError, DomStr};
 
 /// Synchronous result of polling the next slice of a pull-driven remote
-/// [`dom::Blob`] stream via [`BlobReadSink::pull_read`].
+/// [`dom::Blob`] or `fetch()` response stream via [`StreamSink`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum BlobPullResult {
     /// Non-empty slice immediately drained from the pipe (`1..=max_bytes`).
@@ -39,34 +39,46 @@ pub enum BlobReadEvent {
     Error,
 }
 
-/// Per-thread outbound handle provided by the renderer to stream slices of a
-/// browser-managed [`dom::RemoteBlob`] asynchronously without coupling
-/// `dom_api` or `dom_js` to `ipc` or `protocol`.
-pub trait BlobReadSink {
+/// Per-thread outbound handle provided by the renderer to stream slices of
+/// browser-managed [`dom::RemoteBlob`] handles and pull-driven `fetch()`
+/// response `ipc::data_pipe` bodies without coupling `dom_api` or script
+/// engines to `ipc` or `protocol` transport types.
+pub trait StreamSink {
     /// Begins reading `offset..offset + len` of `handle`, reporting
     /// progress/completion via `blob_read_event(read_id, ..)`.
-    fn start_read(
+    fn start_blob_read(
         &self,
         read_id: u64,
         handle: dom::RemoteBlob,
         offset: u64,
         len: u64,
         report_progress: bool,
-    );
+    ) {
+        let _ = (read_id, handle, offset, len, report_progress);
+    }
 
     /// Opens a pull-driven read of `offset..offset + len` of `handle` without
     /// buffering the full payload; bytes are consumed solely in response to
-    /// [`Self::pull_read`].
-    fn start_stream_read(&self, read_id: u64, handle: dom::RemoteBlob, offset: u64, len: u64);
+    /// [`Self::pull_blob_read`].
+    fn start_blob_stream_read(&self, read_id: u64, handle: dom::RemoteBlob, offset: u64, len: u64) {
+        let _ = (read_id, handle, offset, len);
+    }
 
-    /// Pulls up to `max_bytes` from an active pull-driven stream opened with
-    /// [`Self::start_stream_read`]. Returns immediately when buffered data or a
-    /// terminal state is already available, or [`BlobPullResult::Pending`] once
-    /// armed to deliver the outcome asynchronously via `blob_read_event`.
-    fn pull_read(&self, read_id: u64, max_bytes: usize) -> BlobPullResult;
+    /// Pulls up to `max_bytes` from an active pull-driven remote blob stream
+    /// opened with [`Self::start_blob_stream_read`]. Returns immediately when
+    /// buffered data or a terminal state is already available, or
+    /// [`BlobPullResult::Pending`] once armed for an asynchronous
+    /// `blob_read_event`.
+    fn pull_blob_read(&self, read_id: u64, max_bytes: usize) -> BlobPullResult {
+        let _ = (read_id, max_bytes);
+        BlobPullResult::Error
+    }
 
-    /// Cancels an active read immediately, closing its `ipc::data_pipe` consumer.
-    fn cancel_read(&self, read_id: u64);
+    /// Cancels an active remote blob read immediately, closing its
+    /// `ipc::data_pipe` consumer.
+    fn cancel_blob_read(&self, read_id: u64) {
+        let _ = read_id;
+    }
 
     /// Test-only hook (honored solely when `web_tests` is enabled) requesting a
     /// browser-owned named fixture blob grant asynchronously: the request's
@@ -74,6 +86,21 @@ pub trait BlobReadSink {
     fn acquire_test_blob(&self, name: &str) -> Option<u64> {
         let _ = name;
         None
+    }
+
+    /// Pulls up to `max_bytes` from streaming `fetch()` response `stream_id`.
+    /// Returns immediately when buffered data or a terminal state is already
+    /// available, or [`crate::StreamPullResult::Pending`] once armed for an
+    /// asynchronous `fetch_stream_event`.
+    fn pull_fetch_stream(&self, stream_id: u64, max_bytes: usize) -> crate::StreamPullResult {
+        let _ = (stream_id, max_bytes);
+        BlobPullResult::Error
+    }
+
+    /// Cancels `stream_id` immediately, dropping its `ipc::data_pipe` consumer
+    /// and sending `CancelResource` when the load has not yet completed.
+    fn cancel_fetch_stream(&self, stream_id: u64) {
+        let _ = stream_id;
     }
 }
 

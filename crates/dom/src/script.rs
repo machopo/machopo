@@ -348,6 +348,9 @@ impl<'gc> Cx<'_, 'gc> {
             initiator: crate::LoadInitiator::Element(id),
             importer: None,
         });
+        self.changes
+            .microtasks
+            .set(self.changes.microtasks.get() | crate::Microtasks::SCRIPTS);
     }
 
     /// The parser's external script `element` queued (`request`), a wasm
@@ -375,6 +378,9 @@ impl<'gc> Cx<'_, 'gc> {
             initiator: crate::LoadInitiator::Element(id),
             importer: None,
         });
+        self.changes
+            .microtasks
+            .set(self.changes.microtasks.get() | crate::Microtasks::SCRIPTS);
         key
     }
 
@@ -423,6 +429,9 @@ impl<'gc> Cx<'_, 'gc> {
             initiator,
             importer,
         });
+        self.changes
+            .microtasks
+            .set(self.changes.microtasks.get() | crate::Microtasks::SCRIPTS);
         key
     }
 

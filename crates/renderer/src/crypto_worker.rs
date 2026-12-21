@@ -14,7 +14,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
 
-use dom::{CryptoOutcome, CryptoSubmitter};
+use dom::CryptoOutcome;
 use webcrypto::CryptoJob;
 
 use crate::task_queue::MainThreadScheduler;
@@ -68,26 +68,16 @@ impl CryptoWorker {
         }
     }
 
-    /// Returns a [`CryptoSubmitter`] callback forwarding jobs from the renderer
-    /// main thread straight onto the lazy background thread.
-    pub(crate) fn main_submitter(self: &Arc<Self>) -> CryptoSubmitter {
-        let worker = Arc::clone(self);
-        Box::new(move |job| {
-            let target = CryptoTarget::Main(Arc::clone(&worker.to_main));
-            worker.enqueue(job, target);
-        })
+    /// Submits a normalized Web Crypto job from the renderer main thread
+    /// straight onto the lazy background thread.
+    pub(crate) fn submit_main(&self, job: CryptoJob) {
+        self.enqueue(job, CryptoTarget::Main(Arc::clone(&self.to_main)));
     }
 
-    /// Returns a [`CryptoSubmitter`] callback forwarding jobs from a dedicated
-    /// or shared worker thread onto the lazy background thread.
-    pub(crate) fn worker_submitter(
-        self: &Arc<Self>,
-        to_worker: Weak<WorkerScheduler>,
-    ) -> CryptoSubmitter {
-        let worker = Arc::clone(self);
-        Box::new(move |job| {
-            worker.enqueue(job, CryptoTarget::Worker(Weak::clone(&to_worker)));
-        })
+    /// Submits a normalized Web Crypto job from a dedicated or shared worker
+    /// thread straight onto the lazy background thread.
+    pub(crate) fn submit_worker(&self, job: CryptoJob, to_worker: Weak<WorkerScheduler>) {
+        self.enqueue(job, CryptoTarget::Worker(to_worker));
     }
 
     #[cfg(test)]
@@ -173,8 +163,7 @@ mod tests {
         let worker = Arc::new(CryptoWorker::new(Arc::clone(&scheduler)));
         assert!(!worker.is_spawned());
 
-        let submit = worker.main_submitter();
-        submit(CryptoJob {
+        worker.submit_main(CryptoJob {
             id: 7,
             op: webcrypto::CryptoOp::Digest {
                 algorithm: webcrypto::HashAlgorithm::Sha256,
@@ -204,14 +193,16 @@ mod tests {
         let worker = Arc::new(CryptoWorker::new(main));
 
         let live = Arc::new(WorkerScheduler::default());
-        let submit_live = worker.worker_submitter(Arc::downgrade(&live));
-        submit_live(CryptoJob {
-            id: 11,
-            op: webcrypto::CryptoOp::Digest {
-                algorithm: webcrypto::HashAlgorithm::Sha1,
-                data: b"abc".to_vec(),
+        worker.submit_worker(
+            CryptoJob {
+                id: 11,
+                op: webcrypto::CryptoOp::Digest {
+                    algorithm: webcrypto::HashAlgorithm::Sha1,
+                    data: b"abc".to_vec(),
+                },
             },
-        });
+            Arc::downgrade(&live),
+        );
         let got = live
             .next(|_| true, Some(Duration::from_secs(5)))
             .expect("crypto result arrives on worker scheduler");
@@ -226,17 +217,18 @@ mod tests {
 
         // Dropping the target scheduler before submission/delivery must not panic.
         let dead = Arc::new(WorkerScheduler::default());
-        let submit_dead = worker.worker_submitter(Arc::downgrade(&dead));
+        let dead_weak = Arc::downgrade(&dead);
         drop(dead);
-        submit_dead(CryptoJob {
-            id: 12,
-            op: webcrypto::CryptoOp::Digest {
-                algorithm: webcrypto::HashAlgorithm::Sha256,
-                data: Vec::new(),
+        worker.submit_worker(
+            CryptoJob {
+                id: 12,
+                op: webcrypto::CryptoOp::Digest {
+                    algorithm: webcrypto::HashAlgorithm::Sha256,
+                    data: Vec::new(),
+                },
             },
-        });
-        drop(submit_dead);
-        drop(submit_live);
+            dead_weak,
+        );
         drop(worker);
     }
 }

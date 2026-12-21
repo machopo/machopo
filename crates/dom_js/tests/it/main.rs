@@ -354,34 +354,139 @@ impl TestEngine {
             .take_frames_changed()
     }
 
-    pub(crate) fn take_frame_requests(&mut self) -> Vec<dom_api::FrameRequest> {
-        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
-            .expect("local root")
-            .take_frame_requests()
-    }
-
     pub(crate) fn set_input_monitor(&mut self, monitor: Box<dyn dom_api::InputMonitor>) {
         dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
             .expect("local root")
-            .set_input_monitor(monitor);
+            .bind_hosts(dom_api::LocalRootHostBundle {
+                input_monitor: Some(monitor),
+                ..Default::default()
+            });
     }
 
     pub(crate) fn set_storage_host(&mut self, host: Box<dyn dom_api::StorageHost>) {
-        dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
-            .expect("local root")
-            .set_storage_host(host);
+        dom_api::ScriptEngine::bind_thread_hosts(
+            &mut self.engine,
+            dom_api::MainThreadHostBundle {
+                storage_host: Some(host),
+                ..Default::default()
+            },
+        );
+    }
+
+    pub(crate) fn set_cookie_host(&mut self, host: Box<dyn dom_api::CookieHost>) {
+        dom_api::ScriptEngine::bind_thread_hosts(
+            &mut self.engine,
+            dom_api::MainThreadHostBundle {
+                cookie_host: Some(host),
+                ..Default::default()
+            },
+        );
+    }
+
+    pub(crate) fn set_worker_host(&mut self, host: Box<dyn dom_api::WorkerHost>) {
+        dom_api::ScriptEngine::bind_thread_hosts(
+            &mut self.engine,
+            dom_api::MainThreadHostBundle {
+                common: dom_api::CommonThreadHosts {
+                    worker_host: Some(host),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+    }
+
+    pub(crate) fn set_console_sink(&mut self, sink: dom_api::ConsoleSink) {
+        dom_api::ScriptEngine::bind_thread_hosts(
+            &mut self.engine,
+            dom_api::MainThreadHostBundle {
+                common: dom_api::CommonThreadHosts {
+                    console_sink: Some(sink),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+    }
+
+    pub(crate) fn set_platform_task_waker(&mut self, waker: dom_api::PlatformTaskWaker) {
+        dom_api::ScriptEngine::bind_thread_hosts(
+            &mut self.engine,
+            dom_api::MainThreadHostBundle {
+                common: dom_api::CommonThreadHosts {
+                    platform_task_waker: Some(waker),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+    }
+
+    pub(crate) fn set_port_bridge(&mut self, bridge: std::sync::Arc<dyn dom_api::PortBridge>) {
+        dom_api::ScriptEngine::bind_thread_hosts(
+            &mut self.engine,
+            dom_api::MainThreadHostBundle {
+                port_bridge: Some(bridge),
+                ..Default::default()
+            },
+        );
+    }
+
+    pub(crate) fn set_stream_sink(&mut self, sink: Box<dyn dom_api::StreamSink>) {
+        dom_api::ScriptEngine::bind_thread_hosts(
+            &mut self.engine,
+            dom_api::MainThreadHostBundle {
+                common: dom_api::CommonThreadHosts {
+                    stream_sink: Some(sink),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+    }
+
+    pub(crate) fn set_indexed_db_sink(&mut self, sink: Box<dyn dom_api::IndexedDbSink>) {
+        dom_api::ScriptEngine::bind_thread_hosts(
+            &mut self.engine,
+            dom_api::MainThreadHostBundle {
+                common: dom_api::CommonThreadHosts {
+                    indexed_db_sink: Some(sink),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+    }
+
+    pub(crate) fn set_indexed_db_ids(&mut self, ids: dom_api::IndexedDbIds) {
+        dom_api::ScriptEngine::bind_thread_hosts(
+            &mut self.engine,
+            dom_api::MainThreadHostBundle {
+                common: dom_api::CommonThreadHosts {
+                    indexed_db_ids: Some(ids),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
     }
 
     pub(crate) fn set_load_sink(&mut self, sink: Box<dyn dom_api::LoadSink>) {
         dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
             .expect("local root")
-            .set_load_sink(sink);
+            .bind_hosts(dom_api::LocalRootHostBundle {
+                load_sink: Some(sink),
+                ..Default::default()
+            });
     }
 
     pub(crate) fn set_frame_client(&mut self, client: Box<dyn dom_api::FrameClient>) {
         dom_api::ScriptEngine::local_root(&mut self.engine, self.root)
             .expect("local root")
-            .set_frame_client(client);
+            .bind_hosts(dom_api::LocalRootHostBundle {
+                frame_client: Some(client),
+                ..Default::default()
+            });
     }
 
     pub(crate) fn send_image_fetches(&mut self) {

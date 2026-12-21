@@ -3,6 +3,7 @@
 //! ops recorded, the path), and the canvases that drew. The renderer
 //! draws the ops (`shell`'s tests check the pixels).
 
+use std::rc::Rc;
 use std::time::Instant;
 
 use canvas::CanvasData;
@@ -13,15 +14,21 @@ use dom_api::{ClassicScript, EngineSettings, ScriptEngine};
 struct Page {
     document: dom::NodeRoot,
     engine: crate::TestEngine,
+    sink: Rc<dom::RecordingDomSink>,
 }
 
 impl Page {
     fn new() -> Self {
         let mut engine = crate::TestEngine::new(EngineSettings { web_tests: true });
+        let sink = engine.dom_mut().install_recording_sink();
         let document = engine
             .create_window(engine.top_frame(), "https://example.test/", Instant::now())
             .expect("a window");
-        let mut page = Self { document, engine };
+        let mut page = Self {
+            document,
+            engine,
+            sink,
+        };
         page.run(
             "var log = [];
              document.appendChild(document.createElement('html')).appendChild(document.createElement('body'));
@@ -1175,8 +1182,7 @@ type Bitmap = ((u32, u32), bool);
 /// bitmap's size and whether it is opaque (none: no pixels), and the
 /// encoding.
 fn canvas_encodes(page: &mut Page) -> Vec<(u64, Option<Bitmap>, canvas::export::ImageEncoding)> {
-    page.engine
-        .dom_mut()
+    page.sink
         .take_canvas_encodes()
         .into_iter()
         .map(|encode| {
@@ -1690,7 +1696,7 @@ fn offscreen_canvas_convert_to_blob_and_detached_errors() {
          new OffscreenCanvas(2147483647, 2147483647).convertToBlob().then(() => {}, e => results.push('big:' + e.name));
          new OffscreenCanvas(2, 2).convertToBlob(123).then(() => {}, e => results.push('badopt:' + e.name));",
     );
-    let encodes = page.engine.dom_mut().take_canvas_encodes();
+    let encodes = page.sink.take_canvas_encodes();
     assert_eq!(encodes.len(), 3);
     assert_eq!(encodes[0].encoding, canvas::export::ImageEncoding::Png);
     assert_eq!(
@@ -1715,7 +1721,7 @@ fn offscreen_canvas_convert_to_blob_and_detached_errors() {
         "results = [];
          new OffscreenCanvas(2, 2).convertToBlob().then(b => results.push('noctx:' + b.type + ':' + b.size));",
     );
-    let no_ctx = page.engine.dom_mut().take_canvas_encodes();
+    let no_ctx = page.sink.take_canvas_encodes();
     assert_eq!(no_ctx.len(), 1);
     assert_eq!(no_ctx[0].bitmap.as_ref().map(|b| b.size), Some((2, 2)));
     page.engine
@@ -1929,7 +1935,7 @@ fn create_image_bitmap_validation_and_queue() {
          record('fail2', createImageBitmap(new ImageData(2, 2)));
          record('ok3', createImageBitmap(good, 1, 1, 2, 2, { resizeWidth: 8, resizeQuality: 'high', premultiplyAlpha: 'none', imageOrientation: 'flipY' }));",
     );
-    let jobs = page.engine.dom_mut().take_image_bitmap_jobs();
+    let jobs = page.sink.take_image_bitmap_jobs();
     assert_eq!(jobs.len(), 3);
     assert_eq!(jobs[2].options.crop, Some([1, 1, 2, 2]));
     assert_eq!(jobs[2].options.resize_width, Some(8));

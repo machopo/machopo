@@ -177,8 +177,8 @@ pub use animation::{notice_steps, settle_animation_notices, settle_started_anima
 pub use animation_frame::run_animation_frame_callbacks;
 pub use animations::{AnimationsUpdate, update_animations};
 pub use blob::{
-    BlobPullResult, BlobReadEvent, BlobReadKind, BlobReadSink, PendingRemoteBlobRead,
-    RemoteBlobConsumer, handle_blob_read_finish, handle_blob_read_progress, settle_body_read_bytes,
+    BlobPullResult, BlobReadEvent, BlobReadKind, PendingRemoteBlobRead, RemoteBlobConsumer,
+    StreamSink, handle_blob_read_finish, handle_blob_read_progress, settle_body_read_bytes,
 };
 pub use canvas::flush_dirty_placeholders;
 pub use computed_style::{computed_style_for_devtools, computed_values_for_devtools};
@@ -192,17 +192,18 @@ pub use document::{document_title, page_visibility_changed};
 pub use document_loader::DocumentLoader;
 pub use dom_api_macros::declare;
 pub use engine::{
-    AdvanceFocusResult, ChildFrameMade, ChildNavigationAsked, ClassicScript, ConsoleMessage,
-    ConsoleSink, DevToolsInterrupter, DevToolsObjects, DevToolsPage, DevToolsQueue, DevToolsQueued,
-    DevToolsSend, DocumentLifecycle, EngineKeyResult, EngineLocalRoot, EngineSettings, FetchOrigin,
-    FrameClient, LoadFrame, LoadSink, MAX_OFFSCREEN_CANVAS_DIMENSION,
-    MAX_RESIZABLE_ARRAY_BUFFER_BYTES, MAX_TRANSFERRED_IMAGE_BITMAP_BYTES,
-    MAX_TRANSFERRED_IMAGE_BITMAP_SIDE, MessageCodec, NavigationAsked, NewWindow, NewWindowAsked,
-    NoPortBridge, OpenedPage, PageId, PlatformTaskPriority, PlatformTaskWaker, PortBridge,
-    RemoteFrameAttachment, RemoteFrameInfo, RemoteFrameInit, RoutedMessage, ScriptEngine,
-    ScriptRunOutcome, TransferableMessage, TransferredArrayBuffer, TransferredImageBitmap,
-    TransferredOffscreenCanvas, WasmScript, WorkerEngine, WorkerGlobalParams,
-    image_bitmaps_within_limit, offscreen_canvases_within_limit, resizable_buffers_within_limit,
+    AdvanceFocusResult, ChildFrameMade, ChildNavigationAsked, ClassicScript, CommonThreadHosts,
+    ConsoleMessage, ConsoleSink, DevToolsInterrupter, DevToolsObjects, DevToolsPage, DevToolsQueue,
+    DevToolsQueued, DevToolsSend, DocumentLifecycle, EngineKeyResult, EngineLocalRoot,
+    EngineSettings, FetchOrigin, FrameClient, LoadFrame, LoadSink, LocalRootHostBundle,
+    MAX_OFFSCREEN_CANVAS_DIMENSION, MAX_RESIZABLE_ARRAY_BUFFER_BYTES,
+    MAX_TRANSFERRED_IMAGE_BITMAP_BYTES, MAX_TRANSFERRED_IMAGE_BITMAP_SIDE, MainThreadHostBundle,
+    MessageCodec, NavigationAsked, NewWindow, NewWindowAsked, NoPortBridge, OpenedPage, PageId,
+    PlatformTaskPriority, PlatformTaskWaker, PortBridge, RemoteFrameAttachment, RemoteFrameInfo,
+    RemoteFrameInit, RoutedMessage, ScriptEngine, ScriptRunOutcome, TransferableMessage,
+    TransferredArrayBuffer, TransferredImageBitmap, TransferredOffscreenCanvas, WasmScript,
+    WorkerEngine, WorkerGlobalParams, WorkerHostBundle, image_bitmaps_within_limit,
+    offscreen_canvases_within_limit, resizable_buffers_within_limit,
 };
 pub use event::cancel as cancel_event;
 pub use event_target::{dispatch, fire_event};
@@ -212,8 +213,7 @@ pub use eventsource::{
 };
 pub use exception::{ApiError, DomException, ExceptionName, LEGACY_CODES, legacy_code};
 pub use fetch::{
-    FetchStreamSink, FetchedResponse, FetchedResponseBody, StreamPullResult, StreamReadEvent,
-    did_receive_response,
+    FetchedResponse, FetchedResponseBody, StreamPullResult, StreamReadEvent, did_receive_response,
 };
 pub use focus::{
     AdvanceOutcome, advance_focus_from_child, advance_focus_from_parent,
@@ -224,7 +224,7 @@ pub use focus::{
 };
 pub use font_loading::apply_font_loading_updates;
 pub use frame::{
-    ChildNavigation, DevToolsFrameToken, FrameId, FrameReplicationState, FrameRequest, FrameToken,
+    ChildNavigation, DevToolsFrameToken, FrameId, FrameReplicationState, FrameToken,
     LocalFrameToken, NavigationHere, NavigationRequest, OpenedWindow, PortId, RemoteFrameToken,
     SurfaceId, WindowOpen, child_navigation_here, child_windows, commit_document,
     document_cross_origin_isolated, document_is_secure_context, document_sandbox,

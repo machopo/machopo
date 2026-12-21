@@ -488,11 +488,12 @@ pub(crate) fn start_body_stream_read(
     let alloc = state::scope(scope).and_then(|mut dom_scope| {
         let (st, _) = dom_scope.state_mut();
         st.caches
+            .hosts
             .streams
             .body_collectors
             .prune(&mut st.when_defined);
-        let id = st.caches.streams.body_collectors.alloc_id()?;
-        let dead = Rc::downgrade(&st.caches.streams.body_collectors.dead);
+        let id = st.caches.hosts.streams.body_collectors.alloc_id()?;
+        let dead = Rc::downgrade(&st.caches.hosts.streams.body_collectors.dead);
         Some((id, dead))
     });
     let Some((collect_id, dead_weak)) = alloc else {
@@ -524,6 +525,7 @@ pub(crate) fn start_body_stream_read(
             .state_mut()
             .0
             .caches
+            .hosts
             .streams
             .body_collectors
             .entries
@@ -569,6 +571,7 @@ fn take_collector_entry(
         .state_mut()
         .0
         .caches
+        .hosts
         .streams
         .body_collectors
         .entries
@@ -652,6 +655,7 @@ pub(super) fn collect_on_chunk(
             .state_mut()
             .0
             .caches
+            .hosts
             .streams
             .body_collectors
             .entries

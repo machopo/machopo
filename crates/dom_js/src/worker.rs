@@ -8,9 +8,7 @@
 //! what runs its tasks are the worker's.
 
 use bindings::V8PerIsolateData;
-use dom_api::{
-    ClassicScript, ConsoleMessage, ConsoleSink, EngineSettings, ScriptRunOutcome, WorkerEngine,
-};
+use dom_api::{ClassicScript, ConsoleMessage, EngineSettings, ScriptRunOutcome, WorkerEngine};
 use elise::Persistent;
 
 use crate::front::wrap_new_object;
@@ -284,6 +282,7 @@ pub(crate) fn import_script(
         let (state, _) = scope.state();
         state
             .caches
+            .hosts
             .worker_global_host
             .as_deref()
             .map(|host| host.fetch_script(url))
@@ -357,15 +356,98 @@ pub(crate) fn import_script(
 }
 
 impl WorkerEngine for V8WorkerEngine {
+    fn bind_hosts(&mut self, hosts: dom_api::WorkerHostBundle) {
+        let dom_api::WorkerHostBundle {
+            common,
+            canvas_layout,
+        } = hosts;
+        if let Some(waker) = common.platform_task_waker {
+            self.data
+                .set_platform_task_waker(crate::platform_tasks::waker(waker));
+        }
+        if let Some(sink) = common.console_sink {
+            self.data.set_console_sink(Box::new(move |message| {
+                sink(ConsoleMessage {
+                    text: message.text,
+                    url: message.url,
+                    line: message.line,
+                    uncaught: message.uncaught,
+                });
+            }));
+        }
+        let state = self.state();
+        if let Some(waker) = common.task_waker {
+            state.dom.set_task_waker(waker);
+        }
+        if let Some(waker) = common.port_waker {
+            state.dom.set_port_waker(waker);
+        }
+        if let Some(sink) = common.dom_sink {
+            state.dom.set_sink(sink);
+        }
+        if let Some(config) = common.dom_runtime {
+            state.dom.configure_runtime(config);
+        }
+        if let Some(host) = common.worker_host {
+            state.caches.hosts.worker_host = Some(host);
+        }
+        if let Some(sink) = common.indexed_db_sink {
+            state.caches.hosts.indexed_db.sink = Some(sink);
+        }
+        if let Some(ids) = common.indexed_db_ids {
+            state.caches.hosts.indexed_db.ids = Some(ids);
+        }
+        if let Some(sink) = common.stream_sink {
+            state.caches.hosts.stream_sink = Some(std::rc::Rc::from(sink));
+        }
+        if let Some(layout) = canvas_layout {
+            // Workers have no local root frames; slot 0 serves `lend_frame_layout(None, ...)`.
+            state.layouts.set(dom_api::FrameId(0), layout);
+        }
+    }
+
+    fn teardown(&mut self) {
+        let global = self.global.clone();
+        let state = self.state();
+        let mut dropped_stream_ports = Vec::new();
+        if let Some(global) = global {
+            state.dom.mutate(|cx| {
+                let context = cx.worker_global_context(global.get(cx.gc));
+                let teardown = cx.teardown_execution_context(context);
+                dropped_stream_ports = teardown.stream_port_callbacks;
+            });
+        }
+        let pending_reads: Vec<u64> = state
+            .caches
+            .hosts
+            .blob_reads
+            .pending
+            .keys()
+            .copied()
+            .collect();
+        for read_id in pending_reads {
+            if let Some(entry) = state.caches.hosts.cancel_blob_read(read_id)
+                && let dom_api::RemoteBlobConsumer::Promise { promise, .. } = entry.consumer
+            {
+                state.when_defined.remove(&promise);
+            }
+        }
+        let hosts = &mut *state.caches.hosts;
+        for callback_id in dropped_stream_ports {
+            hosts.streams.drop_stream_port(callback_id);
+        }
+        hosts.indexed_db.scopes.clear();
+        hosts
+            .streams
+            .cancel_all_remote(hosts.stream_sink.as_deref());
+    }
+
     fn create_global(
         &mut self,
         params: dom_api::WorkerGlobalParams,
         host: Box<dyn dom_api::WorkerGlobalHost>,
     ) {
-        if let Some(waker) = host.port_waker() {
-            self.state().dom.set_port_waker(waker);
-        }
-        self.state().caches.worker_global_host = Some(host);
+        self.state().caches.hosts.worker_global_host = Some(host);
         self.state()
             .dom
             .set_agent(&params.user_agent, params.webdriver);
@@ -461,7 +543,7 @@ impl WorkerEngine for V8WorkerEngine {
 
     fn fetch_response(&mut self, id: u64, response: Result<dom_api::FetchedResponse, ()>) {
         let Some(global) = self.global.clone() else {
-            let sink = self.state().caches.fetch_streams.clone();
+            let sink = self.state().caches.hosts.stream_sink.clone();
             crate::streams::cancel_unbound_fetch_response(sink, &response);
             return;
         };
@@ -479,7 +561,7 @@ impl WorkerEngine for V8WorkerEngine {
             state::report(&mut scope);
         });
         if let Some(response) = response {
-            let sink = self.state().caches.fetch_streams.clone();
+            let sink = self.state().caches.hosts.stream_sink.clone();
             crate::streams::cancel_unbound_fetch_response(sink, &response);
         }
         self.perform_microtask_checkpoint();
@@ -547,16 +629,14 @@ impl WorkerEngine for V8WorkerEngine {
         self.perform_microtask_checkpoint();
     }
 
-    fn set_blob_read_sink(&mut self, sink: Box<dyn dom_api::BlobReadSink>) {
-        self.state().caches.blob_reads.sink = Some(sink);
-    }
-
-    fn set_fetch_stream_sink(&mut self, sink: Box<dyn dom_api::FetchStreamSink>) {
-        self.state().caches.fetch_streams = Some(std::rc::Rc::from(sink));
-    }
-
     fn fetch_stream_event(&mut self, stream_id: u64, event: dom_api::StreamReadEvent) {
-        let Some(pending) = self.state().caches.streams.take_in_flight_fetch(stream_id) else {
+        let Some(pending) = self
+            .state()
+            .caches
+            .hosts
+            .streams
+            .take_in_flight_fetch(stream_id)
+        else {
             return;
         };
         let context = pending.context().clone();
@@ -576,7 +656,12 @@ impl WorkerEngine for V8WorkerEngine {
             dom_api::BlobReadEvent::Chunk(_)
                 | dom_api::BlobReadEvent::Eof
                 | dom_api::BlobReadEvent::Error
-        ) && let Some(pending) = self.state().caches.streams.take_in_flight_remote(read_id)
+        ) && let Some(pending) = self
+            .state()
+            .caches
+            .hosts
+            .streams
+            .take_in_flight_remote(read_id)
         {
             let context = pending.context().clone();
             let isolate = self.data.isolate();
@@ -593,7 +678,7 @@ impl WorkerEngine for V8WorkerEngine {
             dom_api::BlobReadEvent::Progress { loaded, total } => {
                 let reader_info = {
                     let state = self.state();
-                    match state.caches.blob_reads.pending.get(&read_id) {
+                    match state.caches.hosts.blob_reads.pending.get(&read_id) {
                         Some(entry) => match &entry.consumer {
                             dom_api::RemoteBlobConsumer::FileReader { reader, read, .. } => {
                                 (reader.clone(), *read)
@@ -618,7 +703,14 @@ impl WorkerEngine for V8WorkerEngine {
                 self.perform_microtask_checkpoint();
             }
             dom_api::BlobReadEvent::Complete(bytes) => {
-                let Some(entry) = self.state().caches.blob_reads.pending.remove(&read_id) else {
+                let Some(entry) = self
+                    .state()
+                    .caches
+                    .hosts
+                    .blob_reads
+                    .pending
+                    .remove(&read_id)
+                else {
                     return;
                 };
                 self.in_realm(|scope| {
@@ -634,7 +726,14 @@ impl WorkerEngine for V8WorkerEngine {
                 // Late or already-cancelled streaming events are ignored.
             }
             dom_api::BlobReadEvent::Error => {
-                let Some(entry) = self.state().caches.blob_reads.pending.remove(&read_id) else {
+                let Some(entry) = self
+                    .state()
+                    .caches
+                    .hosts
+                    .blob_reads
+                    .pending
+                    .remove(&read_id)
+                else {
                     return;
                 };
                 self.in_realm(|scope| {
@@ -653,6 +752,7 @@ impl WorkerEngine for V8WorkerEngine {
         let Some((_, resolver)) = self
             .state()
             .caches
+            .hosts
             .blob_reads
             .pending_test_blobs
             .remove(&request_id)
@@ -663,10 +763,6 @@ impl WorkerEngine for V8WorkerEngine {
             crate::engine::settle_test_blob_promise(scope, resolver, blob);
         });
         self.perform_microtask_checkpoint();
-    }
-
-    fn set_indexed_db_ids(&mut self, ids: dom_api::IndexedDbIds) {
-        self.state().caches.indexed_db.ids = Some(ids);
     }
 
     fn indexed_db_request_failure(
@@ -711,49 +807,14 @@ impl WorkerEngine for V8WorkerEngine {
         ran
     }
 
-    fn set_platform_task_waker(&mut self, waker: dom_api::PlatformTaskWaker) {
-        self.data
-            .set_platform_task_waker(crate::platform_tasks::waker(waker));
-    }
-
-    fn set_task_waker(&mut self, waker: dom::TaskWaker) {
-        self.state().dom.set_task_waker(waker);
-    }
-
-    fn set_crypto_submitter(&mut self, submitter: dom::CryptoSubmitter) {
-        self.state().dom.set_crypto_submitter(submitter);
-    }
-
     fn crypto_ready(&mut self, id: u64, outcome: dom::CryptoOutcome) {
         self.state().dom.mutate(|cx| cx.crypto_ready(id, outcome));
-    }
-
-    fn set_websocket_ids(&mut self, ids: dom::WebSocketIds) {
-        self.state().dom.set_websocket_ids(ids);
-    }
-
-    fn set_websocket_submitter(&mut self, submitter: dom::WebSocketSubmitter) {
-        self.state().dom.set_websocket_submitter(submitter);
     }
 
     fn queue_websocket_event(&mut self, socket_id: u64, event: dom::WebSocketEvent) -> bool {
         self.state()
             .dom
             .mutate(|cx| cx.queue_websocket_event(socket_id, event))
-    }
-
-    fn abort_all_websockets(&mut self) {
-        let Some(global) = self.global.clone() else {
-            return;
-        };
-        self.state().dom.mutate(|cx| {
-            let context = cx.worker_global_context(global.get(cx.gc));
-            cx.abort_context_websockets(context);
-        });
-    }
-
-    fn set_event_source_submitter(&mut self, submitter: dom::EventSourceSubmitter) {
-        self.state().dom.set_event_source_submitter(submitter);
     }
 
     fn event_source_response_head(
@@ -782,31 +843,6 @@ impl WorkerEngine for V8WorkerEngine {
             .mutate(|cx| dom_api::event_source_complete(cx, connection_id, error));
     }
 
-    fn abort_all_event_sources(&mut self) {
-        let Some(global) = self.global.clone() else {
-            return;
-        };
-        self.state().dom.mutate(|cx| {
-            let context = cx.worker_global_context(global.get(cx.gc));
-            cx.abort_context_event_sources(context);
-        });
-    }
-
-    fn set_broadcast_channel_id_counter(
-        &mut self,
-        ids: std::sync::Arc<base::AtomicSequenceNumber<u64>>,
-    ) {
-        self.state().dom.set_broadcast_channel_id_counter(ids);
-    }
-
-    fn set_broadcast_channel_submitter(&mut self, submitter: dom::BroadcastChannelSubmitter) {
-        self.state().dom.set_broadcast_channel_submitter(submitter);
-    }
-
-    fn set_broadcast_channel_close_hook(&mut self, hook: dom::BroadcastChannelCloseHook) {
-        self.state().dom.set_broadcast_channel_close_hook(hook);
-    }
-
     fn queue_broadcast_channel_delivery(
         &mut self,
         channel_id: u64,
@@ -816,16 +852,6 @@ impl WorkerEngine for V8WorkerEngine {
         self.state()
             .dom
             .mutate(|cx| cx.queue_broadcast_channel_delivery(channel_id, origin, payload))
-    }
-
-    fn abort_all_broadcast_channels(&mut self) {
-        let Some(global) = self.global.clone() else {
-            return;
-        };
-        self.state().dom.mutate(|cx| {
-            let context = cx.worker_global_context(global.get(cx.gc));
-            cx.abort_context_broadcast_channels(context);
-        });
     }
 
     fn run_dom_task(&mut self, number: u64) -> bool {
@@ -868,7 +894,11 @@ impl WorkerEngine for V8WorkerEngine {
             .dom
             .read(|cx| cx.port_messages_arrived(cx.worker_global_context(global.get(cx.gc))));
         for callback_id in dropped {
-            self.state().caches.streams.drop_stream_port(callback_id);
+            self.state()
+                .caches
+                .hosts
+                .streams
+                .drop_stream_port(callback_id);
         }
     }
 
@@ -879,27 +909,9 @@ impl WorkerEngine for V8WorkerEngine {
         })
     }
 
-    fn set_console_sink(&mut self, sink: ConsoleSink) {
-        self.data.set_console_sink(Box::new(move |message| {
-            sink(ConsoleMessage {
-                text: message.text,
-                url: message.url,
-                line: message.line,
-                uncaught: message.uncaught,
-            });
-        }));
-    }
-
     fn take_harness_results(&mut self) -> Option<String> {
         let results = &mut self.state().harness_results;
         (!results.is_empty()).then(|| results.remove(0).1)
-    }
-
-    fn set_worker_host(&mut self, host: Box<dyn dom_api::WorkerHost>) {
-        if let Some(waker) = host.port_waker() {
-            self.state().dom.set_port_waker(waker);
-        }
-        self.state().caches.worker_host = Some(host);
     }
 
     fn worker_message(&mut self, id: u64, message: dom::SerializedMessage) {
@@ -998,6 +1010,10 @@ impl WorkerEngine for V8WorkerEngine {
         self.state().dom.take_console_notes()
     }
 
+    fn drain_pending_csp_reports(&mut self) {
+        let _ = self.state().dom.take_pending_csp_reports();
+    }
+
     fn worker_closed(&mut self, id: u64) {
         if let Some(worker) = self.worker_object(id) {
             self.state()
@@ -1049,21 +1065,8 @@ impl WorkerEngine for V8WorkerEngine {
         self.module_graph_done()
     }
 
-    fn set_canvas_layout(&mut self, layout: Box<dyn dom_api::FrameLayout>) {
-        // Workers have no local root frames; slot 0 serves `lend_frame_layout(None, ...)`.
-        self.state().layouts.set(dom_api::FrameId(0), layout);
-    }
-
-    fn take_canvas_encodes(&mut self) -> Vec<dom::CanvasEncode> {
-        self.state().dom.take_canvas_encodes()
-    }
-
     fn canvas_encoded(&mut self, id: u64, file: Option<Vec<u8>>) {
         self.state().dom.mutate(|cx| cx.canvas_encoded(id, file));
-    }
-
-    fn take_image_bitmap_jobs(&mut self) -> Vec<dom::ImageBitmapJob> {
-        self.state().dom.take_image_bitmap_jobs()
     }
 
     fn image_bitmap_ready(&mut self, id: u64, bitmap: Option<dom::ImageBitmapData>) {
@@ -1127,5 +1130,106 @@ impl WorkerEngine for V8WorkerEngine {
             let context = cx.worker_global_context(global.get(cx.gc));
             dom_api::reporting::deliver_report_to_context(cx, context, report);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NullGlobalHost;
+    impl dom_api::WorkerGlobalHost for NullGlobalHost {
+        fn post_to_owner(&self, _: dom::SerializedMessage) {}
+        fn close(&self) {}
+        fn report_error(&self, _: dom_api::WorkerError) {}
+        fn fetch_script(&self, _: &url::Url) -> dom_api::FetchedScript {
+            dom_api::FetchedScript {
+                script: None,
+                csp_violations: Vec::new(),
+            }
+        }
+        fn start_fetch(&self, _: &dom::FetchRequest) {}
+        fn cancel_fetch(&self, _: u64) {}
+        fn register_blob_url(&self, _: &str, _: &dom::BlobData) {}
+        fn revoke_blob_url(&self, _: &str) {}
+        fn start_module_fetch(
+            &self,
+            _: &url::Url,
+            _: dom::ModuleType,
+            _: dom::ScriptCors,
+            _: bool,
+            _: Option<&url::Url>,
+            _: dom::ReferrerPolicy,
+        ) -> u64 {
+            0
+        }
+    }
+
+    #[test]
+    fn drain_pending_csp_reports_empties_worker_report_queue() {
+        use site::csp::{Delivery, Disposition, Policy, SelfSource};
+
+        let url = url::Url::parse("https://example.test/w.js").unwrap();
+        let own = SelfSource::new("https", "example.test", Some(443));
+        let policies: std::sync::Arc<[Policy]> = [Policy::parse(
+            "script-src 'self'; report-uri https://example.test/csp-report",
+            Disposition::Enforce,
+            Delivery::Header,
+            &own,
+        )]
+        .into();
+        let make_engine = || {
+            let mut engine = V8WorkerEngine::new(
+                EngineSettings { web_tests: false },
+                dom::WorkerKind::Dedicated,
+            );
+            engine.create_global(
+                dom_api::WorkerGlobalParams {
+                    url: url.clone(),
+                    origin: url.origin(),
+                    name: String::new(),
+                    time_origin: std::time::Instant::now(),
+                    user_agent: "Machopo/1".to_owned(),
+                    webdriver: false,
+                    module: false,
+                    cross_origin_isolated: false,
+                    is_secure_context: true,
+                    prohibits_mixed_security_contexts: true,
+                    insecure_requests_policy:
+                        site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
+                    agent_cluster: dom::AgentCluster::origin_keyed(0, url.origin()),
+                    referrer_policy: dom::ReferrerPolicy::Default,
+                    content_security_policies: std::sync::Arc::clone(&policies),
+                },
+                Box::new(NullGlobalHost),
+            );
+            engine
+        };
+        let script = ClassicScript {
+            source: "try { eval('1'); } catch (_) {}",
+            url: url.as_str(),
+            base_url: None,
+            line: 1,
+            muted: false,
+            use_credentials: false,
+            referrer_policy: dom::ReferrerPolicy::Default,
+            nonce: "",
+            parser_inserted: false,
+        };
+
+        // First engine proves the violation genuinely queues a pending CSP report
+        // (distinct engines avoid per-ExecutionContext network report deduplication).
+        let mut baseline = make_engine();
+        assert_eq!(baseline.run_classic_script(&script), ScriptRunOutcome::Ran);
+        assert_eq!(baseline.state().dom.take_pending_csp_reports().len(), 1);
+
+        // Second engine runs the same violation, drains via WorkerEngine, and must be empty.
+        let mut drained = make_engine();
+        assert_eq!(drained.run_classic_script(&script), ScriptRunOutcome::Ran);
+        drained.drain_pending_csp_reports();
+        assert!(
+            drained.state().dom.take_pending_csp_reports().is_empty(),
+            "drain_pending_csp_reports must empty the pending CSP report queue"
+        );
     }
 }

@@ -221,7 +221,13 @@ fn reporting_observer_works_in_dedicated_worker() {
         dom::WorkerKind::Dedicated,
     );
     let tokens = dom::TaskTokens::new();
-    worker.set_task_waker(tokens.waker());
+    worker.bind_hosts(dom_api::WorkerHostBundle {
+        common: dom_api::CommonThreadHosts {
+            task_waker: Some(tokens.waker()),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
     let url = url::Url::parse("https://example.test/worker.js").expect("url");
     let origin = url.origin();
     let params = WorkerGlobalParams {

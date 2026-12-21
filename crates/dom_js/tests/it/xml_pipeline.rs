@@ -127,7 +127,10 @@ impl XmlPage {
         engine
             .local_root(frame)
             .expect("local root")
-            .set_load_sink(Box::new(sink.clone()));
+            .bind_hosts(dom_api::LocalRootHostBundle {
+                load_sink: Some(Box::new(sink.clone())),
+                ..Default::default()
+            });
         engine
             .dom_mut()
             .mutate(|cx| cx.set_document_content_type(document.get(cx.gc), mime_type));

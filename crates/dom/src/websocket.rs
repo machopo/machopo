@@ -5,11 +5,9 @@
 //! [`WebSocketData`] payload whose plain state lives in a boxed
 //! [`WebSocketState`] moved out during updates (`with_websocket_state`).
 //! Outbound host commands are delivered immediately via
-//! [`Dom::set_websocket_submitter`] (falling back to an in-DOM queue drained
-//! by [`Dom::take_websocket_commands`] when no submitter is attached in
-//! tests). Active connections remain strongly rooted on
-//! [`ExecutionContext::websockets`] until their `close` event finishes
-//! dispatching or their owning document/worker is discarded.
+//! [`crate::DomSink::submit_websocket`]. Active connections remain strongly
+//! rooted on [`ExecutionContext::websockets`] until their `close` event
+//! finishes dispatching or their owning document/worker is discarded.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -17,7 +15,7 @@ use std::collections::VecDeque;
 use base::AtomicSequenceNumber;
 use elise::{Gc, GcObject, HeapVector, LocalExternal, Member, Persistent};
 
-use crate::{BlobData, Cx, Dom, Event, EventTargetImpl, ExecutionContext, NodeRef, sites};
+use crate::{BlobData, Cx, Event, EventTargetImpl, ExecutionContext, sites};
 
 /// Where a new socket's id comes from: the renderer's count of the requests
 /// it waits on the browser for, which its main thread and worker threads
@@ -35,11 +33,6 @@ impl Default for WebSocketIdSource {
         Self(Box::new(move || ids.get_next()))
     }
 }
-
-/// Host callback receiving validated WebSocket commands synchronously when
-/// script calls `new WebSocket()`, `send()`, `close()`, when an inbound
-/// `message` task releases receive quota, or when a document is discarded.
-pub type WebSocketSubmitter = Box<dyn Fn(WebSocketCommand)>;
 
 /// `WebSocket.readyState` constants (WHATWG WebSockets §9.1).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -288,15 +281,10 @@ impl<'gc> Cx<'_, 'gc> {
         out
     }
 
-    /// Hands `command` directly to the installed submitter, or appends it to
-    /// the local fallback queue when running without a host submitter.
+    /// Hands `command` directly to the installed [`crate::DomSink`].
     pub fn submit_websocket_command(&self, command: WebSocketCommand) {
-        if let Some(submitter) = &self.changes.websocket_submitter {
-            submitter(command);
-        } else {
-            let mut queued = self.changes.websocket_commands.take();
-            queued.push(command);
-            self.changes.websocket_commands.set(queued);
+        if let Some(sink) = &self.changes.sink {
+            sink.submit_websocket(command);
         }
     }
 
@@ -380,16 +368,6 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
-    /// Marks every active `WebSocket` owned by `document` as closed, unroots
-    /// them, and submits [`WebSocketCommand::Abort`] for each one.
-    pub(crate) fn abort_document_websockets(&self, document: NodeRef<'gc>) {
-        let Some(window) = self.window_of(document) else {
-            return;
-        };
-        let context = self.window_context(window);
-        self.abort_context_websockets(context);
-    }
-
     /// Marks every active `WebSocket` owned by `context` as closed, unroots
     /// them, and submits [`WebSocketCommand::Abort`] for each one.
     pub fn abort_context_websockets(&self, context: Gc<'gc, ExecutionContext>) {
@@ -453,27 +431,5 @@ impl<'gc> Cx<'_, 'gc> {
             code: data_ref.code.get(),
             reason: data_ref.reason.clone(),
         })
-    }
-}
-
-impl Dom {
-    /// Numbers its sockets from `ids`, the renderer's count of requests,
-    /// shared with the main thread and every worker thread on one browser
-    /// control channel.
-    pub fn set_websocket_ids(&mut self, ids: WebSocketIds) {
-        self.changes.websocket_ids = WebSocketIdSource(ids);
-    }
-
-    /// Installs the host callback used by [`Cx::submit_websocket_command`] to
-    /// hand validated WebSocket operations straight to the renderer's
-    /// `WebSocketManager`. Without one, commands accumulate for
-    /// [`Self::take_websocket_commands`] (tests).
-    pub fn set_websocket_submitter(&mut self, submitter: WebSocketSubmitter) {
-        self.changes.websocket_submitter = Some(submitter);
-    }
-
-    /// Drains queued WebSocket commands accumulated when no submitter is set.
-    pub fn take_websocket_commands(&self) -> Vec<WebSocketCommand> {
-        self.changes.websocket_commands.take()
     }
 }

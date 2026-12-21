@@ -3008,8 +3008,8 @@ impl<'s, K: InfoKind<'s>> dom_api::typed::ScriptFront for InfoFront<'s, K> {
             .state_mut()
             .0
             .caches
-            .blob_reads
-            .start_read(handle, offset, len, pending)
+            .hosts
+            .start_blob_read(handle, offset, len, pending)
     }
 
     fn body_stream_state(&mut self, target: &dom::ObjectRoot) -> dom_api::typed::BodyStreamState {
@@ -3135,11 +3135,11 @@ impl<'s, K: InfoKind<'s>> OpFront for InfoOp<'_, 's, K> {
     }
 
     fn worker_host(&mut self) -> Option<&dyn dom_api::WorkerHost> {
-        self.caches.worker_host.as_deref()
+        self.caches.hosts.worker_host.as_deref()
     }
 
     fn worker_global_host(&mut self) -> Option<&dyn dom_api::WorkerGlobalHost> {
-        self.caches.worker_global_host.as_deref()
+        self.caches.hosts.worker_global_host.as_deref()
     }
 
     fn register_idb_scope<'gc>(
@@ -3147,15 +3147,15 @@ impl<'s, K: InfoKind<'s>> OpFront for InfoOp<'_, 's, K> {
         cx: &ApiCx<'_, 'gc>,
         context: elise::Gc<'gc, dom::ExecutionContext>,
     ) -> u64 {
-        self.caches.indexed_db.register_scope(cx, context)
+        self.caches.hosts.indexed_db.register_scope(cx, context)
     }
 
     fn next_idb_id(&mut self) -> u64 {
-        self.caches.indexed_db.next_id()
+        self.caches.hosts.indexed_db.next_id()
     }
 
     fn send_indexed_db(&mut self, request: dom_api::OutboundIdbRequest) {
-        self.caches.indexed_db.send(request);
+        self.caches.hosts.indexed_db.send(request);
     }
 
     fn start_remote_blob_read(
@@ -3166,8 +3166,20 @@ impl<'s, K: InfoKind<'s>> OpFront for InfoOp<'_, 's, K> {
         pending: dom_api::PendingRemoteBlobRead,
     ) -> Option<u64> {
         self.caches
-            .blob_reads
-            .start_read(handle, offset, len, pending)
+            .hosts
+            .start_blob_read(handle, offset, len, pending)
+    }
+
+    fn storage_changed(&mut self, change: dom::StorageChange) {
+        if let Some(host) = self.caches.hosts.storage_host.as_deref() {
+            host.storage_changed(change);
+        }
+    }
+
+    fn set_cookie(&mut self, loader: u64, url: &str, line: &str) {
+        if let Some(host) = self.caches.hosts.cookie_host.as_deref() {
+            host.set_cookie(loader, url, line);
+        }
     }
 
     fn set_body_stream(&mut self, edge: &JsEdge, stream: &v8::Local<'s, v8::Object>) {

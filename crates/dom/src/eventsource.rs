@@ -5,11 +5,9 @@
 //! [`EventSourceData`] payload whose plain state lives in a boxed
 //! [`EventSourceState`] moved out during updates (`with_event_source_state`).
 //! Outbound host commands are delivered immediately via
-//! [`Dom::set_event_source_submitter`] (falling back to an in-DOM queue
-//! drained by [`Dom::take_event_source_commands`] when no submitter is
-//! attached in tests). Active connections remain strongly rooted on
-//! [`ExecutionContext::event_sources`] until they reach `CLOSED` or their
-//! owning document/worker is discarded.
+//! [`crate::DomSink::submit_event_source`]. Active connections remain strongly
+//! rooted on [`ExecutionContext::event_sources`] until they reach `CLOSED` or
+//! their owning document/worker is discarded.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -19,9 +17,7 @@ use elise::{Gc, GcObject, HeapVector, LocalExternal, Member, Persistent};
 use encoding_rs::{CoderResult, Decoder, UTF_8};
 use gfx::NodeId;
 
-use crate::{
-    Cx, Dom, EventTargetImpl, ExecutionContext, NativeAction, NodeRef, ReferrerPolicy, sites,
-};
+use crate::{Cx, EventTargetImpl, ExecutionContext, NativeAction, NodeRef, ReferrerPolicy, sites};
 
 /// Default reconnection time in milliseconds (WHATWG HTML §9.2.2).
 pub const DEFAULT_EVENT_SOURCE_RECONNECTION_TIME_MS: u64 = 3_000;
@@ -50,11 +46,6 @@ impl Default for EventSourceIdSource {
         Self(RefCell::new(SequenceNumber::starting_at(1)))
     }
 }
-
-/// Host callback receiving validated `EventSource` commands synchronously when
-/// script constructs an `EventSource`, calls `close()`, reconnects, calls
-/// `window.stop()`, or discards a document/worker.
-pub type EventSourceSubmitter = Box<dyn Fn(EventSourceCommand)>;
 
 /// `EventSource.readyState` constants (WHATWG HTML §9.2.2).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -514,15 +505,10 @@ impl<'gc> Cx<'_, 'gc> {
         out
     }
 
-    /// Hands `command` directly to the installed submitter, or appends it to
-    /// the local fallback queue when running without a host submitter.
+    /// Hands `command` directly to the installed [`crate::DomSink`].
     pub fn submit_event_source_command(&self, command: EventSourceCommand) {
-        if let Some(submitter) = &self.changes.event_source_submitter {
-            submitter(command);
-        } else {
-            let mut queued = self.changes.event_source_commands.take();
-            queued.push(command);
-            self.changes.event_source_commands.set(queued);
+        if let Some(sink) = &self.changes.sink {
+            sink.submit_event_source(command);
         }
     }
 
@@ -648,16 +634,6 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
-    /// Silently aborts every active `EventSource` owned by `document` (used on
-    /// navigation, discard, and frame teardown; fires no events).
-    pub(crate) fn abort_document_event_sources(&self, document: NodeRef<'gc>) {
-        let Some(window) = self.window_of(document) else {
-            return;
-        };
-        let context = self.window_context(window);
-        self.abort_context_event_sources(context);
-    }
-
     /// Silently aborts every active `EventSource` owned by `context` (cancels
     /// transport connections and reconnect timers, sets `CLOSED`, unroots).
     pub fn abort_context_event_sources(&self, context: Gc<'gc, ExecutionContext>) {
@@ -743,20 +719,5 @@ impl<'gc> Cx<'_, 'gc> {
             .event_sources
             .get(self.gc)
             .map_or(0, |list| list.len())
-    }
-}
-
-impl Dom {
-    /// Installs the host callback used by [`Cx::submit_event_source_command`]
-    /// to hand validated `EventSource` operations straight to the renderer's
-    /// `EventSourceManager`. Without one, commands accumulate for
-    /// [`Self::take_event_source_commands`] (tests).
-    pub fn set_event_source_submitter(&mut self, submitter: EventSourceSubmitter) {
-        self.changes.event_source_submitter = Some(submitter);
-    }
-
-    /// Drains queued `EventSource` commands accumulated when no submitter is set.
-    pub fn take_event_source_commands(&self) -> Vec<EventSourceCommand> {
-        self.changes.event_source_commands.take()
     }
 }

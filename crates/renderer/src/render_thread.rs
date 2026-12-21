@@ -477,6 +477,8 @@ pub(super) struct PendingOpenedRoot {
     css_agent: Rc<css_agent::CssAgent>,
     overlay_agent: Rc<overlay_agent::OverlayAgent>,
     devtools_states: Rc<devtools::SessionStates>,
+    pending_input: PendingUserInput,
+    pending_input_drawn: crate::pending_user_input::DrawnDocumentSlot,
 }
 
 /// Main-thread factory shared (`Rc`) between [`ThreadState`] and every
@@ -534,34 +536,25 @@ impl OpenedRootFactory {
         ));
         let devtools_states = Rc::new(devtools::SessionStates::new(bound.clone()));
         let own_history_entries = OwnHistoryEntries::default();
+        let pending_input = PendingUserInput::default();
+        let pending_input_drawn = Rc::new(std::cell::Cell::new(None));
 
-        let load_sink = Box::new(documents::RendererLoadSink {
+        let hosts = devtools::make_local_root_hosts(
             local_root,
-            to_browser: bound.clone(),
-            scheduler: self.scheduler.clone(),
-            request_urls: self.request_urls.clone(),
-            blob_urls: self.blob_urls.clone(),
-            network_agent: network_agent.clone(),
-            xhr_streams: self.xhr_streams.clone(),
-        });
-        let frame_client = Box::new(documents::RendererFrameClient {
-            local_root,
-            is_main_frame: true,
-            to_browser: bound.clone(),
-            page_agent: page_agent.clone(),
-            dom_agent: dom_agent.clone(),
-            network_agent: network_agent.clone(),
-            scheduler: self.scheduler.clone(),
-            own_history_entries: own_history_entries.clone(),
-            opened_roots: Rc::clone(self),
-            last_sent_name: Default::default(),
-            non_empty_srcdocs: Default::default(),
-        });
-        let storage_host = Box::new(documents::RendererStorageHost {
-            local_root,
-            to_browser: bound.clone(),
-            scheduler: self.scheduler.clone(),
-        });
+            true,
+            bound.clone(),
+            self.scheduler.clone(),
+            self.request_urls.clone(),
+            self.blob_urls.clone(),
+            self.xhr_streams.clone(),
+            page_agent.clone(),
+            dom_agent.clone(),
+            network_agent.clone(),
+            own_history_entries.clone(),
+            Rc::clone(self),
+            pending_input.clone(),
+            Rc::clone(&pending_input_drawn),
+        );
 
         self.pending.borrow_mut().push(PendingOpenedRoot {
             page,
@@ -580,14 +573,14 @@ impl OpenedRootFactory {
             css_agent,
             overlay_agent,
             devtools_states,
+            pending_input,
+            pending_input_drawn,
         });
 
         dom_api::OpenedPage {
             local_token: local_root,
             devtools_token: devtools_frame_token,
-            frame_client,
-            load_sink,
-            storage_host,
+            hosts,
             initial_loader: Some(initial_loader),
             focused,
             hidden,
@@ -949,6 +942,7 @@ struct LocalRootWidget {
     idle_frames_wanted: Vec<Responder<BrowserSender>>,
     retried_blocked_scripts: bool,
     pending_input: PendingUserInput,
+    pending_input_drawn: crate::pending_user_input::DrawnDocumentSlot,
     webdriver_state: webdriver::WebDriverState,
     devtools_sessions: Vec<String>,
     devtools_states: Rc<devtools::SessionStates>,
@@ -1551,14 +1545,13 @@ impl RenderThread {
         self.send_harness_results();
         self.handle_all_popup_requests();
         self.for_each_root(|active| {
-            active.handle_frame_requests();
+            active.forget_gone_frames();
             // Before those queued are sent: one no longer wanted isn't.
             active.cancel_unwanted_loads();
             active.start_image_fetches();
             active.start_font_fetches();
             active.start_script_fetches();
         });
-        self.start_canvas_encodes();
         // Commit dirty main-thread placeholder `OffscreenCanvas` objects and
         // apply any frames pushed from dedicated workers before
         // `request_next_frame_if_dom_changed()` runs (Blink's
@@ -1823,7 +1816,6 @@ impl RenderThread {
                         }
                     } else if let Some(engine) = self.engine.as_mut() {
                         engine.blob_read_event(read_id, event);
-                        self.start_canvas_encodes();
                         self.send_harness_results();
                     }
                 }
@@ -1912,7 +1904,6 @@ impl RenderThread {
                 ) && let Some(engine) = self.engine.as_mut()
                 {
                     engine.fetch_stream_event(stream_id, event);
-                    self.start_canvas_encodes();
                     self.send_harness_results();
                 }
                 true
@@ -2173,6 +2164,7 @@ impl RenderThread {
             idle_frames_wanted: Vec::new(),
             retried_blocked_scripts: false,
             pending_input,
+            pending_input_drawn: Rc::new(std::cell::Cell::new(None)),
             webdriver_state: webdriver::WebDriverState::new(self.thread.id_prefix),
             devtools_sessions: Vec::new(),
             devtools_states,
@@ -2367,7 +2359,8 @@ impl RenderThread {
                     own_history_entries: opened.own_history_entries,
                 });
             }
-            let pending_input = PendingUserInput::default();
+            let pending_input = opened.pending_input;
+            let pending_input_drawn = opened.pending_input_drawn;
             let widget = self.make_frame_widget(
                 opened.local_root,
                 opened.frame_sink_id,
@@ -2435,6 +2428,7 @@ impl RenderThread {
                 idle_frames_wanted: Vec::new(),
                 retried_blocked_scripts: false,
                 pending_input,
+                pending_input_drawn,
                 webdriver_state: webdriver::WebDriverState::new(self.thread.id_prefix),
                 devtools_sessions: Vec::new(),
                 devtools_states: opened.devtools_states,
@@ -3545,7 +3539,6 @@ impl RenderThread {
                                 }
                             } else {
                                 engine.blob_read_event(read_id, event);
-                                self.start_canvas_encodes();
                                 self.send_harness_results();
                             }
                         }
@@ -5404,13 +5397,6 @@ mod tests {
             self.record(format!("set_frame_name:{}:{name}", frame.0));
         }
 
-        fn local_root_take_frame_requests(
-            &mut self,
-            _: dom_api::FrameId,
-        ) -> Vec<dom_api::FrameRequest> {
-            Vec::new()
-        }
-
         fn document_loader(
             &mut self,
             frame: dom_api::FrameId,
@@ -5643,11 +5629,30 @@ mod tests {
         fn run_idle_callback(&mut self, _: Instant) -> bool {
             false
         }
-        fn local_root_set_input_monitor(
+        fn bind_thread_hosts(&mut self, hosts: dom_api::MainThreadHostBundle) {
+            if let Some(waker) = hosts.common.task_waker {
+                self.dom.set_task_waker(waker);
+            }
+            if let Some(sink) = hosts.common.dom_sink {
+                self.dom.set_sink(sink);
+            }
+            if let Some(config) = hosts.common.dom_runtime {
+                self.dom.configure_runtime(config);
+            }
+            if let Some(ids) = hosts.common.indexed_db_ids {
+                self.record(format!("indexed_db id {}", ids()));
+            }
+        }
+        fn local_root_bind_hosts(
             &mut self,
-            _: dom_api::FrameId,
-            _: Box<dyn dom_api::InputMonitor>,
+            root: dom_api::FrameId,
+            hosts: dom_api::LocalRootHostBundle,
         ) {
+            if let Some(client) = hosts.frame_client
+                && let Some(entry) = self.roots.get_mut(&root)
+            {
+                entry.client = Some(client);
+            }
         }
         fn has_resize_observations(&mut self, _: dom_api::FrameId) -> bool {
             false
@@ -5665,18 +5670,6 @@ mod tests {
         }
         fn terminator(&mut self) -> Box<dyn Fn() + Send> {
             Box::new(|| {})
-        }
-        fn set_console_sink(&mut self, _: dom_api::ConsoleSink) {}
-        fn local_root_set_load_sink(&mut self, _: dom_api::FrameId, _: Box<dyn dom_api::LoadSink>) {
-        }
-        fn local_root_set_frame_client(
-            &mut self,
-            root: dom_api::FrameId,
-            client: Box<dyn dom_api::FrameClient>,
-        ) {
-            if let Some(entry) = self.roots.get_mut(&root) {
-                entry.client = Some(client);
-            }
         }
         fn local_root_tell_title(&mut self, root: dom_api::FrameId) {
             if let Some(client) = self
@@ -5713,9 +5706,6 @@ mod tests {
                     violation.blocked.url().map_or("inline", Url::as_str)
                 ));
             }
-        }
-        fn set_indexed_db_ids(&mut self, ids: dom_api::IndexedDbIds) {
-            self.record(format!("indexed_db id {}", ids()));
         }
         fn indexed_db_request_failure(
             &mut self,
@@ -6073,8 +6063,11 @@ mod tests {
         let dom::BlobBacking::Remote { handle, .. } = blob.backing() else {
             panic!("{blob:?}");
         };
-        let sink = crate::blob::BlobReaderManager::sink(&thread.thread.blob_readers);
-        sink.start_read(1, handle.clone(), 0, 5, true);
+        let sink = crate::blob::RendererStreamSink::boxed(
+            &thread.thread.blob_readers,
+            &thread.thread.fetch_streams,
+        );
+        sink.start_blob_read(1, handle.clone(), 0, 5, true);
         let read = from_renderer
             .try_iter()
             .find_map(|routed| match routed.msg {
@@ -6114,7 +6107,7 @@ mod tests {
         assert!(!thread.thread.websockets.borrow_mut().request_failed(socket));
 
         drop(from_renderer);
-        sink.start_read(2, handle.clone(), 0, 5, true);
+        sink.start_blob_read(2, handle.clone(), 0, 5, true);
         let posted = std::iter::from_fn(|| thread.thread.scheduler.try_next(TaskQueues::ALL))
             .find_map(|task| match task {
                 MainThreadTask::Browser { local_root, msg } => Some((local_root, *msg)),
@@ -6200,19 +6193,18 @@ mod tests {
     /// message nothing waits on, nothing.
     #[test]
     fn an_indexed_db_request_not_sent_fails_after_what_is_queued() {
-        use dom_api::{IndexedDbSink, OutboundIdbRequest};
+        use dom_api::OutboundIdbRequest;
         use protocol::indexed_db::{IdbHostRequest, IdbSource, IdbWireOp};
 
         let (thread, _from_renderer, _viz_rx) = make_test_thread();
         let (to_browser, from_renderer) = crossbeam_channel::unbounded();
         drop(from_renderer);
         let sched = thread.thread.scheduler.clone();
-        let sink = documents::RendererIndexedDbSink {
-            throttle: Rc::new(RefCell::new(crate::blob::IdbSubmitThrottle::new(
-                BrowserSender::from(to_browser),
-                Box::new(move |id, error| sched.post_not_sent(None, id, error)),
-            ))),
-        };
+        let throttle = Rc::new(RefCell::new(crate::blob::IdbSubmitThrottle::new(
+            BrowserSender::from(to_browser),
+            Box::new(move |id, error| sched.post_not_sent(None, id, error)),
+        )));
+        let sink = crate::blob::RendererIndexedDbSink::boxed(&throttle);
         let source = IdbSource::Document {
             loader: 7,
             scope_id: 1,
@@ -7120,7 +7112,6 @@ mod tests {
 
         // StorageHost drops oversized Remove keys (> 10 MiB + 100 KiB UTF-16 quota).
         let storage_host = documents::RendererStorageHost {
-            local_root,
             to_browser: bound.clone(),
             scheduler: receiver.scheduler.clone(),
         };

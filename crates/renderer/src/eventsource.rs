@@ -50,9 +50,8 @@ struct ActiveEventSource {
 
 /// Manages active `EventSource` streams for a single renderer thread (either
 /// the main thread or one worker thread). Wrapped in `Rc<RefCell<Self>>` so
-/// the synchronous [`dom::EventSourceSubmitter`] installed on the same thread
-/// can start and cancel fetches immediately without touching `Dom`
-/// re-entrantly.
+/// the synchronous [`dom::DomSink`] installed on the same thread can start and
+/// cancel fetches immediately without touching `Dom` re-entrantly.
 pub(crate) struct EventSourceManager {
     to_browser: BrowserSender,
     /// `None` on the main thread; `Some((token, creator_loader))` inside workers.
@@ -85,14 +84,6 @@ impl EventSourceManager {
             local_completions: Vec::new(),
             local_wake_pending: false,
         }))
-    }
-
-    /// Builds the thread-local [`dom::EventSourceSubmitter`] wired into `Dom`.
-    pub(crate) fn submitter(this: &Rc<RefCell<Self>>) -> dom::EventSourceSubmitter {
-        let manager = Rc::clone(this);
-        Box::new(move |command| {
-            manager.borrow_mut().handle_command(command);
-        })
     }
 
     /// Handles an immediate command emitted by the DOM layer. Never re-enters

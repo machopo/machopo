@@ -581,14 +581,58 @@ pub enum NewWindow {
     Opened(Box<OpenedPage>),
 }
 
+/// Thread-level host services shared by both the renderer main thread and
+/// worker threads ([`MainThreadHostBundle`] and [`WorkerHostBundle`]).
+#[derive(Default)]
+pub struct CommonThreadHosts {
+    pub task_waker: Option<dom::TaskWaker>,
+    pub port_waker: Option<dom::PortWaker>,
+    pub platform_task_waker: Option<PlatformTaskWaker>,
+    pub console_sink: Option<ConsoleSink>,
+    pub dom_sink: Option<Box<dyn dom::DomSink>>,
+    pub dom_runtime: Option<dom::DomRuntimeConfig>,
+    pub worker_host: Option<Box<dyn crate::WorkerHost>>,
+    pub indexed_db_sink: Option<Box<dyn crate::IndexedDbSink>>,
+    pub indexed_db_ids: Option<crate::IndexedDbIds>,
+    pub stream_sink: Option<Box<dyn crate::StreamSink>>,
+}
+
+/// Process / main-thread host services bound on a [`ScriptEngine`] via
+/// [`ScriptEngine::bind_thread_hosts`].
+#[derive(Default)]
+pub struct MainThreadHostBundle {
+    pub common: CommonThreadHosts,
+    pub storage_host: Option<Box<dyn crate::StorageHost>>,
+    pub cookie_host: Option<Box<dyn crate::CookieHost>>,
+    pub port_bridge: Option<std::sync::Arc<dyn PortBridge>>,
+    pub placeholder_waker: Option<dom::PortWaker>,
+    pub user_agent: Option<String>,
+    pub webdriver: Option<bool>,
+}
+
+/// Per-local-root host services bound on an [`EngineLocalRoot`] via
+/// [`EngineLocalRoot::bind_hosts`] and [`OpenedPage::hosts`].
+#[derive(Default)]
+pub struct LocalRootHostBundle {
+    pub frame_client: Option<Box<dyn FrameClient>>,
+    pub load_sink: Option<Box<dyn LoadSink>>,
+    pub input_monitor: Option<Box<dyn crate::InputMonitor>>,
+}
+
+/// Worker-thread host services bound on a [`WorkerEngine`] via
+/// [`WorkerEngine::bind_hosts`].
+#[derive(Default)]
+pub struct WorkerHostBundle {
+    pub common: CommonThreadHosts,
+    pub canvas_layout: Option<Box<dyn FrameLayout>>,
+}
+
 /// The page and local root a new window opened in this renderer is
 /// (`NewWindow::Opened`).
 pub struct OpenedPage {
     pub local_token: crate::LocalFrameToken,
     pub devtools_token: crate::DevToolsFrameToken,
-    pub frame_client: Box<dyn FrameClient>,
-    pub load_sink: Box<dyn LoadSink>,
-    pub storage_host: Box<dyn crate::StorageHost>,
+    pub hosts: LocalRootHostBundle,
     /// Dedicated Browser loader registered for the initial `about:blank`
     /// document (for `fetch()`, `document.cookie`, and `blob:` URLs before
     /// the first `CommitNavigation`).
@@ -1159,24 +1203,10 @@ impl<'a> EngineLocalRoot<'a> {
         self.engine.local_root_take_layout(self.root)
     }
 
-    /// Sets this local root's frame client.
-    pub fn set_frame_client(&mut self, client: Box<dyn FrameClient>) {
-        self.engine.local_root_set_frame_client(self.root, client);
-    }
-
-    /// Sets this local root's load sink.
-    pub fn set_load_sink(&mut self, sink: Box<dyn LoadSink>) {
-        self.engine.local_root_set_load_sink(self.root, sink);
-    }
-
-    /// Sets this local root's storage host.
-    pub fn set_storage_host(&mut self, host: Box<dyn crate::StorageHost>) {
-        self.engine.local_root_set_storage_host(self.root, host);
-    }
-
-    /// Sets this local root's input monitor (`isInputPending()`).
-    pub fn set_input_monitor(&mut self, monitor: Box<dyn crate::InputMonitor>) {
-        self.engine.local_root_set_input_monitor(self.root, monitor);
+    /// Binds per-local-root host services (`FrameClient`, `LoadSink`,
+    /// `InputMonitor`). Only `Some` fields replace existing bindings.
+    pub fn bind_hosts(&mut self, hosts: LocalRootHostBundle) {
+        self.engine.local_root_bind_hosts(self.root, hosts);
     }
 
     /// Mouse input on this local root's subtree.
@@ -1348,11 +1378,6 @@ impl<'a> EngineLocalRoot<'a> {
     /// Whether child frames in this local root changed since last asked.
     pub fn take_frames_changed(&mut self) -> bool {
         self.engine.local_root_take_frames_changed(self.root)
-    }
-
-    /// Takes frame requests queued for this local root's subtree.
-    pub fn take_frame_requests(&mut self) -> Vec<crate::FrameRequest> {
-        self.engine.local_root_take_frame_requests(self.root)
     }
 
     /// Sends queued image fetches for this local root's subtree.
@@ -1561,9 +1586,16 @@ pub trait ScriptEngine: ParserHost {
         init: RemoteFrameInit,
     ) -> Option<Box<dyn FrameLayout>>;
 
-    /// The engine's ports leave and enter the process through `bridge`
-    /// from now on (by default they don't: `NoPortBridge`).
-    fn set_port_bridge(&mut self, _bridge: std::sync::Arc<dyn PortBridge>) {}
+    /// Binds process- and main-thread-level host services (`CommonThreadHosts`,
+    /// `StorageHost`, `CookieHost`, `PortBridge`, user agent). Only `Some`
+    /// fields replace existing bindings; engines that do not support a service
+    /// drop it.
+    fn bind_thread_hosts(&mut self, hosts: MainThreadHostBundle);
+
+    /// Binds per-local-root host services (`FrameClient`, `LoadSink`,
+    /// `InputMonitor`) onto local root `root`. Only `Some` fields replace
+    /// existing bindings.
+    fn local_root_bind_hosts(&mut self, root: crate::FrameId, hosts: LocalRootHostBundle);
 
     /// What converts the engine's messages for the bridge: none for an
     /// engine whose ports don't leave the process.
@@ -1737,10 +1769,6 @@ pub trait ScriptEngine: ParserHost {
         origin_agent_cluster: bool,
         origin_source: Option<&NodeRoot>,
     ) -> Option<NodeRoot>;
-
-    /// What the engine asks the host to do for local root `root`'s frames
-    /// since the last time, in order, taken.
-    fn local_root_take_frame_requests(&mut self, root: crate::FrameId) -> Vec<crate::FrameRequest>;
 
     /// `frame`'s navigation to another document on its way, booked as the
     /// frame client sent it (`NavigationRequest`); none by default (an
@@ -2336,47 +2364,10 @@ pub trait ScriptEngine: ParserHost {
     /// checkpoint after it. Whether one ran.
     fn run_idle_callback(&mut self, deadline: std::time::Instant) -> bool;
 
-    /// What tells `isInputPending()` of the input waiting for local root
-    /// `root` (`InputMonitor`), the host's: replaces the one before.
-    fn local_root_set_input_monitor(
-        &mut self,
-        root: crate::FrameId,
-        monitor: Box<dyn crate::InputMonitor>,
-    );
-
-    /// What opens local root `root`'s frames' `localStorage` and hears what
-    /// script changes in it (`StorageHost`), the host's. An engine without
-    /// `localStorage` drops it.
-    fn local_root_set_storage_host(
-        &mut self,
-        root: crate::FrameId,
-        host: Box<dyn crate::StorageHost>,
-    ) {
-        let _ = (root, host);
-    }
-
-    /// What reads and writes the frames' cookies (`CookieHost`), the
-    /// host's. An engine without `document.cookie` drops it.
-    fn set_cookie_host(&mut self, host: Box<dyn crate::CookieHost>) {
-        let _ = host;
-    }
-
-    /// Registers the process-level IndexedDB request sink (an engine without
-    /// IndexedDB drops it).
-    fn set_indexed_db_sink(&mut self, sink: Box<dyn crate::IndexedDbSink>) {
-        let _ = sink;
-    }
-
     /// Delivers an asynchronous IndexedDB reply or notification addressed to
     /// the document scope identified by `scope_id`.
     fn indexed_db_event(&mut self, scope_id: u64, event: crate::AdoptedIdbEvent) {
         let _ = (scope_id, event);
-    }
-
-    /// Installs where the main thread's IndexedDB requests take their
-    /// numbers (an engine without IndexedDB drops it).
-    fn set_indexed_db_ids(&mut self, ids: crate::IndexedDbIds) {
-        let _ = ids;
     }
 
     /// The document scope whose IndexedDB request `id` it is, and what
@@ -2390,20 +2381,10 @@ pub trait ScriptEngine: ParserHost {
         None
     }
 
-    /// Registers the per-thread remote blob streaming sink.
-    fn set_blob_read_sink(&mut self, sink: Box<dyn crate::BlobReadSink>) {
-        let _ = sink;
-    }
-
     /// Delivers a progress or terminal streaming event for remote blob read
     /// `read_id`.
     fn blob_read_event(&mut self, read_id: u64, event: crate::BlobReadEvent) {
         let _ = (read_id, event);
-    }
-
-    /// Registers the per-thread pull-driven `fetch()` response streaming sink.
-    fn set_fetch_stream_sink(&mut self, sink: Box<dyn crate::FetchStreamSink>) {
-        let _ = sink;
     }
 
     /// Delivers a chunk or terminal event for pull-driven `fetch()` stream
@@ -2488,27 +2469,10 @@ pub trait ScriptEngine: ParserHost {
     /// loop: whether any ran (the host performs a checkpoint after them).
     fn run_platform_tasks(&mut self, priority: PlatformTaskPriority) -> bool;
 
-    /// What wakes the host's thread for the engine's platform tasks of a
-    /// priority (none is due: now; else the instant the next is), as they
-    /// are posted from any thread: the host runs them in a task of its own
-    /// (`run_platform_tasks`), which its scheduler orders by that priority.
-    /// Nothing by default: an engine whose platform's tasks the host's loop
-    /// looks for itself.
-    fn set_platform_task_waker(&mut self, waker: PlatformTaskWaker) {
-        let _ = waker;
-    }
-
     /// What stops the script the engine runs, from any thread, until its
     /// stack has unwound (V8's `TerminateExecution`): a renderer's owner's
     /// in its own process, as machopo ends while a page's script runs on.
     fn terminator(&mut self) -> Box<dyn Fn() + Send>;
-
-    /// Where `console` messages go.
-    fn set_console_sink(&mut self, sink: ConsoleSink);
-
-    /// What sends the loads script asks for in local root `root`'s subtree
-    /// as it asks (`LoadSink`).
-    fn local_root_set_load_sink(&mut self, root: crate::FrameId, sink: Box<dyn LoadSink>);
 
     /// The images the DOM queued to fetch in local root `root`'s subtree,
     /// sent now through its load sink (`send_image_fetches`). Nothing by
@@ -2550,11 +2514,6 @@ pub trait ScriptEngine: ParserHost {
     /// since the last ask.
     fn local_root_take_frames_changed(&mut self, root: crate::FrameId) -> bool;
 
-    /// What the engine tells of local root `root`'s child frames as they are
-    /// made and go, and of script's navigations as they are asked
-    /// (`FrameClient`).
-    fn local_root_set_frame_client(&mut self, root: crate::FrameId, client: Box<dyn FrameClient>);
-
     /// What `testRunner.reportHarnessResults` was given since the last
     /// ask, if anything (web tests only).
     fn take_harness_results(&mut self) -> Option<String>;
@@ -2573,13 +2532,6 @@ pub trait ScriptEngine: ParserHost {
     /// from the browser's `CommitNavigation.frame_name` (when committing the
     /// first document in a new renderer after a process swap).
     fn set_frame_name(&mut self, frame: crate::FrameId, name: &str);
-
-    /// What starts the dedicated workers its realms make and carries what
-    /// goes to them (`new Worker()` throws `NotSupportedError` without
-    /// one).
-    fn set_worker_host(&mut self, host: Box<dyn crate::WorkerHost>) {
-        let _ = host;
-    }
 
     /// `message` from the worker numbered `id`: a task of its `Worker`'s
     /// realm, a `message` event at the `Worker` as it runs. Nothing if the
@@ -2750,6 +2702,16 @@ pub enum ScriptRunOutcome {
 /// script and its tasks. The worker's thread's loop drives it, as a frame's
 /// drives a `ScriptEngine`, one task at a time.
 pub trait WorkerEngine {
+    /// Binds worker-thread host services (`CommonThreadHosts` and optional
+    /// canvas helper layout). Only `Some` fields replace existing bindings.
+    fn bind_hosts(&mut self, hosts: WorkerHostBundle);
+
+    /// Tears down the worker's execution context atomically: aborts active
+    /// `WebSocket`, `EventSource`, and `BroadcastChannel` transports, clears
+    /// IndexedDB scope roots, drops transferred stream ports, and cancels
+    /// pending remote blob and streaming fetch reads. Idempotent.
+    fn teardown(&mut self);
+
     /// Its realm, made: its global a worker's global of `params`,
     /// what it sends to its host going to `host`.
     fn create_global(&mut self, params: WorkerGlobalParams, host: Box<dyn crate::WorkerGlobalHost>);
@@ -2807,13 +2769,6 @@ pub trait WorkerEngine {
         let _ = event;
     }
 
-    /// Installs where the worker's IndexedDB requests take their numbers:
-    /// the renderer's count of requests, shared with the main thread and
-    /// sibling worker threads (an engine without IndexedDB drops it).
-    fn set_indexed_db_ids(&mut self, ids: crate::IndexedDbIds) {
-        let _ = ids;
-    }
-
     /// What tells the worker its IndexedDB request `id` failed
     /// ([`crate::indexed_db_request_failure`]); none if it doesn't wait on
     /// `id`.
@@ -2825,20 +2780,10 @@ pub trait WorkerEngine {
         None
     }
 
-    /// Registers the worker thread's remote blob streaming sink.
-    fn set_blob_read_sink(&mut self, sink: Box<dyn crate::BlobReadSink>) {
-        let _ = sink;
-    }
-
     /// Delivers a progress or terminal streaming event for remote blob read
     /// `read_id` on this worker thread.
     fn blob_read_event(&mut self, read_id: u64, event: crate::BlobReadEvent) {
         let _ = (read_id, event);
-    }
-
-    /// Registers the worker thread's pull-driven `fetch()` response streaming sink.
-    fn set_fetch_stream_sink(&mut self, sink: Box<dyn crate::FetchStreamSink>) {
-        let _ = sink;
     }
 
     /// Delivers a chunk or terminal event for pull-driven `fetch()` stream
@@ -2861,22 +2806,6 @@ pub trait WorkerEngine {
         false
     }
 
-    /// What wakes its thread for its engine's platform tasks of a priority,
-    /// as they are posted from any thread
-    /// (`ScriptEngine::set_platform_task_waker`).
-    fn set_platform_task_waker(&mut self, waker: PlatformTaskWaker) {
-        let _ = waker;
-    }
-
-    /// What tells its thread's scheduler of each DOM task as its DOM
-    /// numbers it (`dom::Dom::set_task_waker`): the thread runs each in its
-    /// turn (`run_dom_task`), as the main thread runs a window's.
-    fn set_task_waker(&mut self, waker: dom::TaskWaker);
-
-    /// Installs the callback forwarding normalized `SubtleCrypto` jobs
-    /// directly to the renderer's lazy `CryptoWorker` thread.
-    fn set_crypto_submitter(&mut self, submitter: dom::CryptoSubmitter);
-
     /// Delivers the off-thread result of the worker's `SubtleCrypto` job `id`.
     fn crypto_ready(&mut self, id: u64, outcome: dom::CryptoOutcome);
 
@@ -2886,24 +2815,8 @@ pub trait WorkerEngine {
         let _ = report;
     }
 
-    /// Installs where the worker's `WebSocket` ids come from: the renderer's
-    /// count of requests, shared with the main thread and sibling worker
-    /// threads on the same control channel.
-    fn set_websocket_ids(&mut self, ids: dom::WebSocketIds);
-
-    /// Installs the callback forwarding validated `WebSocket` commands
-    /// immediately to the worker thread's `WebSocketManager`.
-    fn set_websocket_submitter(&mut self, submitter: dom::WebSocketSubmitter);
-
     /// Enqueues an inbound `WebSocket` event onto the worker's execution context.
     fn queue_websocket_event(&mut self, socket_id: u64, event: dom::WebSocketEvent) -> bool;
-
-    /// Marks every active `WebSocket` in the worker closed and emits `Abort`.
-    fn abort_all_websockets(&mut self);
-
-    /// Installs the callback forwarding validated `EventSource` commands
-    /// immediately to the worker thread's `EventSourceManager`.
-    fn set_event_source_submitter(&mut self, submitter: dom::EventSourceSubmitter);
 
     /// Delivers `EventSource` response headers onto the worker's DOM.
     fn event_source_response_head(
@@ -2922,24 +2835,6 @@ pub trait WorkerEngine {
         error: Option<protocol::network::NetError>,
     );
 
-    /// Marks every active `EventSource` in the worker closed and emits `Cancel`.
-    fn abort_all_event_sources(&mut self);
-
-    /// Installs the per-renderer `BroadcastChannel` id allocator shared with
-    /// the main thread and sibling worker threads on the same control channel.
-    fn set_broadcast_channel_id_counter(
-        &mut self,
-        ids: std::sync::Arc<base::AtomicSequenceNumber<u64>>,
-    );
-
-    /// Installs the callback forwarding validated `BroadcastChannel` commands
-    /// immediately to the worker thread's `BroadcastChannelManager`.
-    fn set_broadcast_channel_submitter(&mut self, submitter: dom::BroadcastChannelSubmitter);
-
-    /// Installs the GC-free unregister hook for listener-less `BroadcastChannel`
-    /// instances collected in this worker.
-    fn set_broadcast_channel_close_hook(&mut self, hook: dom::BroadcastChannelCloseHook);
-
     /// Enqueues an inbound `BroadcastChannel` delivery onto the worker's
     /// execution context.
     fn queue_broadcast_channel_delivery(
@@ -2948,9 +2843,6 @@ pub trait WorkerEngine {
         origin: String,
         payload: std::sync::Arc<dom::BroadcastMessageData>,
     ) -> bool;
-
-    /// Unregisters and unroots every `BroadcastChannel` in the worker.
-    fn abort_all_broadcast_channels(&mut self);
 
     /// Runs the DOM task numbered `number` alone, wherever it is in its
     /// queue (a token of its thread's scheduler's), with its microtask
@@ -2972,20 +2864,9 @@ pub trait WorkerEngine {
     /// `TerminateExecution`): `Worker.terminate()`'s.
     fn terminator(&mut self) -> Box<dyn Fn() + Send>;
 
-    /// Where `console` messages go.
-    fn set_console_sink(&mut self, sink: ConsoleSink);
-
     /// What `testRunner.reportHarnessResults` was given since the last
     /// ask, if anything (web tests only).
     fn take_harness_results(&mut self) -> Option<String>;
-
-    /// What starts the dedicated workers its realm makes (a worker made in
-    /// a worker: HTML's nested worker) and carries what goes to them, as a
-    /// page's engine's (`ScriptEngine::set_worker_host`): `new Worker()`
-    /// throws `NotSupportedError` without one.
-    fn set_worker_host(&mut self, host: Box<dyn crate::WorkerHost>) {
-        let _ = host;
-    }
 
     /// `message` from the worker it made numbered `id`
     /// (`ScriptEngine::worker_message`'s).
@@ -3075,6 +2956,11 @@ pub trait WorkerEngine {
         Vec::new()
     }
 
+    /// Drains any pending CSP violation reports queued by the worker's DOM
+    /// without sending network traffic, preventing unbounded accumulation on
+    /// long-lived workers until worker CSP reporting delivery is implemented.
+    fn drain_pending_csp_reports(&mut self) {}
+
     /// A module worker's script graph (HTML's "fetch a module worker
     /// script graph"): its root its main script, fetched (by the browser)
     /// as `url`, its descendants through its host
@@ -3106,28 +2992,10 @@ pub trait WorkerEngine {
         None
     }
 
-    /// Installs the worker thread's canvas helper layout (providing
-    /// `flush_canvas_data` and `shape_canvas_text` for `OffscreenCanvas` 2D).
-    fn set_canvas_layout(&mut self, layout: Box<dyn crate::FrameLayout>) {
-        let _ = layout;
-    }
-
-    /// Pending `OffscreenCanvas.convertToBlob()` encodes queued by script
-    /// since the last call, in order.
-    fn take_canvas_encodes(&mut self) -> Vec<dom::CanvasEncode> {
-        Vec::new()
-    }
-
     /// Delivers the encoded bytes (`None` on failure) for the worker's
     /// `convertToBlob()` call numbered `id`.
     fn canvas_encoded(&mut self, id: u64, file: Option<Vec<u8>>) {
         let _ = (id, file);
-    }
-
-    /// Pending `createImageBitmap()` jobs queued by the worker since the last
-    /// call, in order.
-    fn take_image_bitmap_jobs(&mut self) -> Vec<dom::ImageBitmapJob> {
-        Vec::new()
     }
 
     /// Delivers the decoded/resized `ImageBitmapData` (`None` on failure) for

@@ -81,7 +81,6 @@ fn each_kind_of_document_has_its_origin_and_those_of_the_same() {
          var f = [];
          for (var i = 0; i < 7; i++) f.push(document.body.appendChild(document.createElement('iframe')));",
     );
-    engine.take_frame_requests();
     let frames = crate::child_frames(&mut engine);
     assert_eq!(frames.len(), 7);
     let at = |engine: &mut crate::TestEngine, frame: usize, url: &str| {
@@ -119,7 +118,6 @@ fn each_kind_of_document_has_its_origin_and_those_of_the_same() {
         "document.appendChild(document.createElement('html')).appendChild(document.createElement('body'))
              .appendChild(document.createElement('iframe'));",
     );
-    engine.take_frame_requests();
     let nested_frame = *engine
         .child_frames(frames[1])
         .first()
@@ -224,7 +222,6 @@ fn an_initial_window_stays_by_its_new_documents_origin() {
          for (var i = 0; i < 8; i++)
              document.body.appendChild(document.createElement('iframe')).contentWindow.mark = 'kept';",
     );
-    engine.take_frame_requests();
     let frames = crate::child_frames(&mut engine);
     assert_eq!(frames.len(), 8);
     let other = engine

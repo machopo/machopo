@@ -49,7 +49,10 @@ impl Navigations {
         engine
             .local_root(root)
             .expect("local root")
-            .set_frame_client(Box::new(navigations.clone()));
+            .bind_hosts(dom_api::LocalRootHostBundle {
+                frame_client: Some(Box::new(navigations.clone())),
+                ..Default::default()
+            });
         navigations
     }
 
@@ -72,7 +75,10 @@ impl Navigations {
         engine
             .local_root(root)
             .expect("local root")
-            .set_frame_client(Box::new(navigations.clone()));
+            .bind_hosts(dom_api::LocalRootHostBundle {
+                frame_client: Some(Box::new(navigations.clone())),
+                ..Default::default()
+            });
         navigations
     }
 

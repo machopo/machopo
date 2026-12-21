@@ -1836,13 +1836,18 @@ crate::declare! {
         attribute length: u32, get = storage::length;
         method key(index: u32) -> Option<DomString> = storage::key;
         method getItem(key: DomString) -> Option<DomString> = storage::get_item;
+        #[front]
         method setItem(key: DomString, value: DomString) = storage::set_item;
+        #[front]
         method removeItem(key: DomString) = storage::remove_item;
+        #[front]
         method clear() = storage::clear;
         #[named(getter)]
         method getter(key: DomString) -> Option<DomString> = storage::get_item;
+        #[front]
         #[named(setter)]
         method setter(key: DomString, value: DomString) = storage::set_item;
+        #[front]
         #[named(deleter)]
         method deleter(key: DomString) = storage::remove_item;
         #[named(names)]
@@ -2401,6 +2406,7 @@ crate::declare! {
         attribute characterSet: DomString, get = document::character_set;
         // HTML's: the browser's, through the host, which waits for a read.
         #[calls_script]
+        #[front]
         attribute cookie: DomString, get = cookie::document_cookie, set = cookie::set_document_cookie;
         // HTML's dynamic markup insertion: `open()` empties the document
         // and gives it a parser that reads what script writes, till

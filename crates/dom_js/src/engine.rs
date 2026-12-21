@@ -10,7 +10,7 @@ use std::time::Instant;
 use bindings::V8PerIsolateData;
 use dom::{Dom, NodeId, NodeRoot, Window};
 use dom_api::{
-    ClassicScript, ConsoleMessage, ConsoleSink, DevToolsInterrupter, DevToolsQueue, DevToolsSend,
+    ClassicScript, ConsoleMessage, DevToolsInterrupter, DevToolsQueue, DevToolsSend,
     DocumentReadiness, EngineSettings, FrameId, PageId, ScriptEngine,
 };
 use elise::Persistent;
@@ -74,12 +74,12 @@ impl V8Engine {
 
     #[doc(hidden)]
     pub fn active_transform_codecs(&mut self) -> usize {
-        self.state().caches.streams.active_transform_codecs()
+        self.state().caches.hosts.streams.active_transform_codecs()
     }
 
     #[doc(hidden)]
     pub fn active_stream_ports(&mut self) -> usize {
-        self.state().caches.streams.active_stream_ports()
+        self.state().caches.hosts.streams.active_stream_ports()
     }
 
     #[doc(hidden)]
@@ -801,8 +801,86 @@ impl ScriptEngine for V8Engine {
             .set_frame_permitted_sandboxed_navigator(&mut state.dom, frame, navigator);
     }
 
-    fn set_port_bridge(&mut self, bridge: std::sync::Arc<dyn dom_api::PortBridge>) {
-        self.state().port_bridge = bridge;
+    fn bind_thread_hosts(&mut self, hosts: dom_api::MainThreadHostBundle) {
+        let dom_api::MainThreadHostBundle {
+            common,
+            storage_host,
+            cookie_host,
+            port_bridge,
+            placeholder_waker,
+            user_agent,
+            webdriver,
+        } = hosts;
+        if let Some(waker) = common.platform_task_waker {
+            self.data
+                .set_platform_task_waker(crate::platform_tasks::waker(waker));
+        }
+        if let Some(sink) = common.console_sink {
+            self.data.set_console_sink(Box::new(move |message| {
+                sink(ConsoleMessage {
+                    text: message.text,
+                    url: message.url,
+                    line: message.line,
+                    uncaught: message.uncaught,
+                });
+            }));
+        }
+        let state = self.state();
+        if let Some(waker) = common.task_waker {
+            state.dom.set_task_waker(waker);
+        }
+        if let Some(waker) = common.port_waker {
+            state.dom.set_port_waker(waker);
+        }
+        if let Some(sink) = common.dom_sink {
+            state.dom.set_sink(sink);
+        }
+        if let Some(config) = common.dom_runtime {
+            state.dom.configure_runtime(config);
+        }
+        if let Some(host) = common.worker_host {
+            state.caches.hosts.worker_host = Some(host);
+        }
+        if let Some(sink) = common.indexed_db_sink {
+            state.caches.hosts.indexed_db.sink = Some(sink);
+        }
+        if let Some(ids) = common.indexed_db_ids {
+            state.caches.hosts.indexed_db.ids = Some(ids);
+        }
+        if let Some(sink) = common.stream_sink {
+            state.caches.hosts.stream_sink = Some(std::rc::Rc::from(sink));
+        }
+        if let Some(host) = storage_host {
+            state.caches.hosts.storage_host = Some(host);
+        }
+        if let Some(host) = cookie_host {
+            state.caches.hosts.cookie_host = Some(host);
+        }
+        if let Some(bridge) = port_bridge {
+            state.port_bridge = bridge;
+        }
+        if let Some(waker) = placeholder_waker {
+            state.dom.set_placeholder_waker(waker);
+        }
+        if user_agent.is_some() || webdriver.is_some() {
+            let ua = user_agent.unwrap_or_default();
+            let wd = webdriver.unwrap_or(false);
+            state.dom.set_agent(&ua, wd);
+        }
+    }
+
+    fn local_root_bind_hosts(&mut self, root: FrameId, hosts: dom_api::LocalRootHostBundle) {
+        if let Some(data) = self.state().frames.local_root_data_mut(root) {
+            if let Some(client) = hosts.frame_client {
+                data.client = Some(client);
+            }
+            if let Some(sink) = hosts.load_sink {
+                data.load_sink = Some(sink);
+            }
+            if let Some(monitor) = hosts.input_monitor {
+                data.input_monitor = Some(monitor);
+            }
+        }
     }
 
     fn message_codec(&self) -> Option<std::sync::Arc<dyn dom_api::MessageCodec>> {
@@ -1010,14 +1088,6 @@ impl ScriptEngine for V8Engine {
         Some(document)
     }
 
-    fn local_root_take_frame_requests(&mut self, root: FrameId) -> Vec<dom_api::FrameRequest> {
-        self.state()
-            .frames
-            .local_root_data_mut(root)
-            .map(|data| std::mem::take(&mut data.requests))
-            .unwrap_or_default()
-    }
-
     fn navigation(&mut self, frame: FrameId) -> Option<dom_api::NavigationRequest> {
         match self.state().frames.get(frame)?.navigation.as_ref()? {
             crate::frames::Pending::Sent(request) => Some(request.clone()),
@@ -1073,7 +1143,7 @@ impl ScriptEngine for V8Engine {
             })
         };
         let Some(context) = found else {
-            let sink = self.state().caches.fetch_streams.clone();
+            let sink = self.state().caches.hosts.stream_sink.clone();
             crate::streams::cancel_unbound_fetch_response(sink, &response);
             return false;
         };
@@ -1085,7 +1155,7 @@ impl ScriptEngine for V8Engine {
             }
         });
         if let Some(response) = response {
-            let sink = self.state().caches.fetch_streams.clone();
+            let sink = self.state().caches.hosts.stream_sink.clone();
             crate::streams::cancel_unbound_fetch_response(sink, &response);
         }
         self.perform_microtask_checkpoint();
@@ -2355,7 +2425,11 @@ impl ScriptEngine for V8Engine {
             }
         });
         for callback_id in dropped {
-            self.state().caches.streams.drop_stream_port(callback_id);
+            self.state()
+                .caches
+                .hosts
+                .streams
+                .drop_stream_port(callback_id);
         }
     }
 
@@ -2418,13 +2492,6 @@ impl ScriptEngine for V8Engine {
             let context = scope.get_current_context();
             crate::window::report_resize_loop_error(scope, context);
         });
-    }
-
-    fn set_worker_host(&mut self, host: Box<dyn dom_api::WorkerHost>) {
-        if let Some(waker) = host.port_waker() {
-            self.state().dom.set_port_waker(waker);
-        }
-        self.state().caches.worker_host = Some(host);
     }
 
     fn worker_message(&mut self, id: u64, message: dom::SerializedMessage) {
@@ -2525,36 +2592,14 @@ impl ScriptEngine for V8Engine {
         false
     }
 
-    fn local_root_set_input_monitor(
-        &mut self,
-        root: FrameId,
-        monitor: Box<dyn dom_api::InputMonitor>,
-    ) {
-        if let Some(data) = self.state().frames.local_root_data_mut(root) {
-            data.input_monitor = Some(monitor);
-        }
-    }
-
-    fn local_root_set_storage_host(&mut self, root: FrameId, host: Box<dyn dom_api::StorageHost>) {
-        if let Some(data) = self.state().frames.local_root_data_mut(root) {
-            data.storage_host = Some(host);
-        }
-    }
-
-    fn set_cookie_host(&mut self, host: Box<dyn dom_api::CookieHost>) {
-        self.state().cookie_host = Some(host);
-    }
-
-    fn set_blob_read_sink(&mut self, sink: Box<dyn dom_api::BlobReadSink>) {
-        self.state().caches.blob_reads.sink = Some(sink);
-    }
-
-    fn set_fetch_stream_sink(&mut self, sink: Box<dyn dom_api::FetchStreamSink>) {
-        self.state().caches.fetch_streams = Some(std::rc::Rc::from(sink));
-    }
-
     fn fetch_stream_event(&mut self, stream_id: u64, event: dom_api::StreamReadEvent) {
-        let Some(pending) = self.state().caches.streams.take_in_flight_fetch(stream_id) else {
+        let Some(pending) = self
+            .state()
+            .caches
+            .hosts
+            .streams
+            .take_in_flight_fetch(stream_id)
+        else {
             return;
         };
         let context = pending.context().clone();
@@ -2570,7 +2615,12 @@ impl ScriptEngine for V8Engine {
             dom_api::BlobReadEvent::Chunk(_)
                 | dom_api::BlobReadEvent::Eof
                 | dom_api::BlobReadEvent::Error
-        ) && let Some(pending) = self.state().caches.streams.take_in_flight_remote(read_id)
+        ) && let Some(pending) = self
+            .state()
+            .caches
+            .hosts
+            .streams
+            .take_in_flight_remote(read_id)
         {
             let context = pending.context().clone();
             self.in_context(&context, |scope| {
@@ -2584,7 +2634,7 @@ impl ScriptEngine for V8Engine {
             dom_api::BlobReadEvent::Progress { loaded, total } => {
                 let target = {
                     let state = self.state();
-                    let Some(entry) = state.caches.blob_reads.pending.get(&read_id) else {
+                    let Some(entry) = state.caches.hosts.blob_reads.pending.get(&read_id) else {
                         return;
                     };
                     let want = &entry.context;
@@ -2643,6 +2693,7 @@ impl ScriptEngine for V8Engine {
         let Some((v8_context, resolver)) = self
             .state()
             .caches
+            .hosts
             .blob_reads
             .pending_test_blobs
             .remove(&request_id)
@@ -2655,20 +2706,12 @@ impl ScriptEngine for V8Engine {
         self.perform_microtask_checkpoint();
     }
 
-    fn set_indexed_db_sink(&mut self, sink: Box<dyn dom_api::IndexedDbSink>) {
-        self.state().caches.indexed_db.sink = Some(sink);
-    }
-
-    fn set_indexed_db_ids(&mut self, ids: dom_api::IndexedDbIds) {
-        self.state().caches.indexed_db.ids = Some(ids);
-    }
-
     fn indexed_db_request_failure(
         &mut self,
         id: u64,
     ) -> Option<(u64, protocol::indexed_db::IdbClientEvent)> {
         let state = self.state();
-        let scopes = &state.caches.indexed_db.scopes;
+        let scopes = &state.caches.hosts.indexed_db.scopes;
         state.dom.read(|cx| {
             scopes.iter().find_map(|(&scope_id, context)| {
                 dom_api::indexed_db_request_failure(cx, context.get(cx.gc), id)
@@ -2750,11 +2793,6 @@ impl ScriptEngine for V8Engine {
             .pump_platform_tasks(crate::platform_tasks::to_v8(priority))
     }
 
-    fn set_platform_task_waker(&mut self, waker: dom_api::PlatformTaskWaker) {
-        self.data
-            .set_platform_task_waker(crate::platform_tasks::waker(waker));
-    }
-
     fn terminator(&mut self) -> Box<dyn Fn() + Send> {
         let terminator = V8Engine::terminator(self);
         Box::new(move || terminator.terminate())
@@ -2762,14 +2800,6 @@ impl ScriptEngine for V8Engine {
 
     fn local_root_take_frames_changed(&mut self, root: FrameId) -> bool {
         self.state().frames.take_changed(root)
-    }
-
-    fn local_root_set_frame_client(
-        &mut self,
-        root: FrameId,
-        client: Box<dyn dom_api::FrameClient>,
-    ) {
-        self.state().frames.set_client(root, client);
     }
 
     fn local_root_send_image_fetches(&mut self, root: FrameId) {
@@ -2799,23 +2829,6 @@ impl ScriptEngine for V8Engine {
     fn tell_lifecycle(&mut self, frame: FrameId, event: dom_api::DocumentLifecycle) {
         let state = self.state();
         state.frames.tell_lifecycle(&state.dom, frame, event);
-    }
-
-    fn local_root_set_load_sink(&mut self, root: FrameId, sink: Box<dyn dom_api::LoadSink>) {
-        if let Some(data) = self.state().frames.local_root_data_mut(root) {
-            data.load_sink = Some(sink);
-        }
-    }
-
-    fn set_console_sink(&mut self, sink: ConsoleSink) {
-        self.data.set_console_sink(Box::new(move |message| {
-            sink(ConsoleMessage {
-                text: message.text,
-                url: message.url,
-                line: message.line,
-                uncaught: message.uncaught,
-            });
-        }));
     }
 
     fn take_harness_results(&mut self) -> Option<String> {
@@ -3212,7 +3225,13 @@ impl V8Engine {
         result: Option<Vec<u8>>,
         frames: &[(FrameId, v8::Global<v8::Context>, NodeRoot)],
     ) {
-        let entry = self.state().caches.blob_reads.pending.remove(&read_id);
+        let entry = self
+            .state()
+            .caches
+            .hosts
+            .blob_reads
+            .pending
+            .remove(&read_id);
         let Some(entry) = entry else {
             return;
         };
@@ -3256,15 +3275,16 @@ fn create_test_remote_blob(
     let context = v8::Global::new(scope, scope.get_current_context());
     let global_resolver = v8::Global::new(scope, resolver);
     let started = if let Some(state) = bindings::isolate_state_mut::<State>(scope) {
-        let blobs = &mut state.caches.blob_reads;
+        let hosts = &mut *state.caches.hosts;
         // Numbered by what asks (the renderer's count of requests): the
         // answer, or that the request failed, comes with it.
-        if let Some(id) = blobs
-            .sink
+        if let Some(id) = hosts
+            .stream_sink
             .as_deref()
             .and_then(|sink| sink.acquire_test_blob(&name))
         {
-            blobs
+            hosts
+                .blob_reads
                 .pending_test_blobs
                 .insert(id, (context, global_resolver));
             Ok(())

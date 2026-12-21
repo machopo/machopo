@@ -150,9 +150,12 @@ impl ModuleHost for Host<'_, '_, '_, '_> {
                         })
                     })
                 };
-                return state.caches.worker_global_host.as_deref().map_or(
-                    0,
-                    |host| match refusal {
+                return state
+                    .caches
+                    .hosts
+                    .worker_global_host
+                    .as_deref()
+                    .map_or(0, |host| match refusal {
                         None => host.start_module_fetch(
                             &effective_url,
                             module_type,
@@ -162,8 +165,7 @@ impl ModuleHost for Host<'_, '_, '_, '_> {
                             referrer_policy,
                         ),
                         Some(reason) => host.refuse_module_fetch(&effective_url, reason),
-                    },
-                );
+                    });
             }
         };
         let (state, _) = self.scope.state_mut();

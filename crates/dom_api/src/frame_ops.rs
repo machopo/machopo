@@ -302,6 +302,36 @@ fn forget_promises_of_windows<H: FrameHost>(host: &mut H, documents: &[NodeRoot]
     }
 }
 
+fn settle_gone_promises<H: FrameHost>(
+    host: &mut H,
+    reject_fs: &[u64],
+    resolve_fs: &[u64],
+    sa_has: &[u64],
+    sa_req: &[u64],
+) {
+    if !reject_fs.is_empty() {
+        host.settle_promises(
+            reject_fs,
+            Some(crate::ApiError::type_error("Fullscreen request failed")),
+        );
+    }
+    if !resolve_fs.is_empty() {
+        host.settle_promises(resolve_fs, None);
+    }
+    if !sa_has.is_empty() {
+        host.settle_promises(
+            sa_has,
+            Some(crate::ApiError::dom(crate::ExceptionName::InvalidState)),
+        );
+    }
+    if !sa_req.is_empty() {
+        host.settle_promises(
+            sa_req,
+            Some(crate::ApiError::dom(crate::ExceptionName::NotAllowed)),
+        );
+    }
+}
+
 /// The frames of `gone` (what the DOM took out of its tree, `detach_frame`'s
 /// list) below local root `local_root`, out of the engine's records too:
 /// their workers terminated, their windows' pending promises forgotten,
@@ -331,27 +361,7 @@ pub fn frames_gone<H: FrameHost>(
         }
     });
     forget_promises_of_windows(host, &documents);
-    if !reject_fs.is_empty() {
-        host.settle_promises(
-            &reject_fs,
-            Some(crate::ApiError::type_error("Fullscreen request failed")),
-        );
-    }
-    if !resolve_fs.is_empty() {
-        host.settle_promises(&resolve_fs, None);
-    }
-    if !sa_has.is_empty() {
-        host.settle_promises(
-            &sa_has,
-            Some(crate::ApiError::dom(crate::ExceptionName::InvalidState)),
-        );
-    }
-    if !sa_req.is_empty() {
-        host.settle_promises(
-            &sa_req,
-            Some(crate::ApiError::dom(crate::ExceptionName::NotAllowed)),
-        );
-    }
+    settle_gone_promises(host, &reject_fs, &resolve_fs, &sa_has, &sa_req);
     host.terminate_workers(&documents);
     host.with_frames(|frames, _| {
         if let Some(sink) = frames
@@ -370,20 +380,38 @@ pub fn frames_gone<H: FrameHost>(
 /// Local root `root` goes, with every frame below it (Blink's
 /// `LocalFrame::Detach` of a local root as its `WebFrameWidget` closes):
 /// their records out, their workers terminated, their windows' pending
-/// promises forgotten, their documents discarded and the root's frame
-/// out of the DOM's tree, the openers that were
-/// their windows cleared, their loads' host told, and what the engine
-/// kept for the root gone. No `unload` fires: the browser asked for that
-/// before, if it was to. The frames' records, for what the caller hands
-/// on of them; none if `root` is no local root.
+/// promises forgotten and fullscreen / storage-access promises settled,
+/// their documents discarded and the root's frame out of the DOM's tree,
+/// the openers that were their windows cleared, their loads' host told,
+/// their realms torn down (IndexedDB scopes forgotten, stream ports and
+/// pending remote blob reads cancelled), and what the engine kept for the
+/// root gone. No `unload` fires: the browser asked for that before, if it
+/// was to. The frames' records, for what the caller hands on of them
+/// (preserving the old global proxy for `swap_local_root_to_remote` until
+/// dropped); none if `root` is no local root.
 pub fn destroy_local_root<H: FrameHost>(
     host: &mut H,
     root: FrameId,
 ) -> Option<Vec<LocalFrame<H::Engine>>> {
+    let gone = host.with_frames(|frames, dom| {
+        frames
+            .has_local_root(root)
+            .then(|| dom.read(|cx| frame_tree::with_below(cx, root)))
+    })?;
+    let (reject_fs, mut resolve_fs) =
+        host.with_frames(|frames, _| frames.take_pending_fullscreen_promises_for_frames(&gone));
+    let (sa_has, sa_req) =
+        host.with_frames(|frames, _| frames.take_pending_storage_access_promises_for_frames(&gone));
     let (data, removed) = host.with_frames(|frames, dom| frames.remove_local_root(dom, root))?;
     let documents: Vec<NodeRoot> = removed.iter().map(|frame| frame.document.clone()).collect();
+    host.mutate(|cx| {
+        for document in &documents {
+            resolve_fs.extend(cx.take_pending_fullscreen_promises(document.get(cx.gc)));
+        }
+    });
     host.terminate_workers(&documents);
     forget_promises_of_windows(host, &documents);
+    settle_gone_promises(host, &reject_fs, &resolve_fs, &sa_has, &sa_req);
     host.with_frames(|frames, dom| {
         dom.mutate(|cx| {
             // Every frame below goes with it, its document discarded;
@@ -398,6 +426,9 @@ pub fn destroy_local_root<H: FrameHost>(
         for frame in &removed {
             sink.frame_gone(frame.id);
         }
+    }
+    if !removed.is_empty() {
+        host.realms_gone(&removed);
     }
     host.local_root_gone(root, &data);
     Some(removed)
@@ -1037,9 +1068,7 @@ pub fn open_window<H: ScriptHost>(
     let crate::OpenedPage {
         local_token,
         devtools_token,
-        frame_client,
-        load_sink,
-        storage_host,
+        hosts,
         initial_loader,
         focused,
         hidden,
@@ -1062,9 +1091,9 @@ pub fn open_window<H: ScriptHost>(
     host.with_frames(|frames, _| {
         frames.create_local_root(root, root_realms);
         if let Some(data) = frames.local_root_data_mut(root) {
-            data.client = Some(frame_client);
-            data.load_sink = Some(load_sink);
-            data.storage_host = Some(storage_host);
+            data.client = hosts.frame_client;
+            data.load_sink = hosts.load_sink;
+            data.input_monitor = hosts.input_monitor;
         }
     });
     // Its initial `about:blank`'s realm inherits its opener's capabilities.

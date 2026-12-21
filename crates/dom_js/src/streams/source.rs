@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use dom_api::{BlobPullResult, BlobReadEvent, BlobReadSink, FetchStreamSink, StreamReadEvent};
+use dom_api::{BlobPullResult, BlobReadEvent, StreamReadEvent, StreamSink};
 use elise::Persistent;
 use rustc_hash::FxHashMap;
 
@@ -247,25 +247,21 @@ impl HostByteSources {
         })
     }
 
-    pub(super) fn cancel_all(
-        &mut self,
-        blob_sink: Option<&dyn BlobReadSink>,
-        fetch_sink: Option<&dyn FetchStreamSink>,
-    ) {
+    pub(super) fn cancel_all(&mut self, stream_sink: Option<&dyn StreamSink>) {
         self.dead.borrow_mut().clear();
         self.remote_to_source.clear();
         self.fetch_to_source.clear();
         let entries = std::mem::take(&mut self.entries);
         for entry in entries.into_values() {
             if let Some(read_id) = entry.source.remote_read_id()
-                && let Some(sink) = blob_sink
+                && let Some(sink) = stream_sink
             {
-                sink.cancel_read(read_id);
+                sink.cancel_blob_read(read_id);
             }
             if let Some(stream_id) = entry.source.fetch_stream_id()
-                && let Some(sink) = fetch_sink
+                && let Some(sink) = stream_sink
             {
-                sink.cancel_stream(stream_id);
+                sink.cancel_fetch_stream(stream_id);
             }
         }
     }
@@ -281,9 +277,9 @@ fn finalize_removed_entries(
         return;
     }
     let mut fetch_cancels = Vec::new();
-    let fetch_sink = state::scope(scope).and_then(|mut dom_scope| {
+    let stream_sink = state::scope(scope).and_then(|mut dom_scope| {
         let (st, _) = dom_scope.state_mut();
-        let blob_sink = st.caches.blob_reads.sink.as_deref();
+        let stream_sink = st.caches.hosts.stream_sink.clone();
         for entry in &entries {
             if detach_abort
                 && let Some(signal) = entry.abort_signal.as_ref()
@@ -293,20 +289,20 @@ fn finalize_removed_entries(
             }
             if cancel_streams {
                 if let Some(read_id) = entry.source.remote_read_id()
-                    && let Some(sink) = blob_sink
+                    && let Some(sink) = stream_sink.as_deref()
                 {
-                    sink.cancel_read(read_id);
+                    sink.cancel_blob_read(read_id);
                 }
                 if let Some(stream_id) = entry.source.fetch_stream_id() {
                     fetch_cancels.push(stream_id);
                 }
             }
         }
-        st.caches.fetch_streams.clone()
+        stream_sink
     });
-    if let Some(sink) = fetch_sink {
+    if let Some(sink) = stream_sink {
         for stream_id in fetch_cancels {
-            sink.cancel_stream(stream_id);
+            sink.cancel_fetch_stream(stream_id);
         }
     }
 }
@@ -318,6 +314,7 @@ fn prune_host_sources(scope: &mut v8::PinScope<'_, '_>) {
                 .state_mut()
                 .0
                 .caches
+                .hosts
                 .streams
                 .host_sources
                 .drain_dead()
@@ -460,16 +457,16 @@ fn blob_open_stream(
 pub(crate) fn cancel_fetch_stream(scope: &mut v8::PinScope<'_, '_>, stream_id: u64) {
     prune_host_sources(scope);
     let sink = state::scope(scope)
-        .and_then(|mut dom_scope| dom_scope.state().0.caches.fetch_streams.clone());
+        .and_then(|mut dom_scope| dom_scope.state().0.caches.hosts.stream_sink.clone());
     if let Some(sink) = sink {
-        sink.cancel_stream(stream_id);
+        sink.cancel_fetch_stream(stream_id);
     }
 }
 
 /// Cancels the pull-driven `fetch()` stream carried by `response` when delivery
 /// exits before reaching `dom_api::did_receive_response`.
 pub(crate) fn cancel_unbound_fetch_response(
-    sink: Option<Rc<dyn dom_api::FetchStreamSink>>,
+    sink: Option<Rc<dyn dom_api::StreamSink>>,
     response: &Result<dom_api::FetchedResponse, ()>,
 ) {
     if let (
@@ -480,7 +477,7 @@ pub(crate) fn cancel_unbound_fetch_response(
         }),
     ) = (sink, response)
     {
-        sink.cancel_stream(*stream_id);
+        sink.cancel_fetch_stream(*stream_id);
     }
 }
 
@@ -556,6 +553,7 @@ pub(crate) fn bind_fetch_response_stream(
                 .state_mut()
                 .0
                 .caches
+                .hosts
                 .streams
                 .host_sources
                 .remove_entry(source_id)
@@ -575,7 +573,7 @@ pub(crate) fn bind_fetch_response_stream(
     };
     if let Some(mut dom_scope) = state::scope(scope) {
         let (st, mut no_gc) = dom_scope.state_mut();
-        let sources = &mut st.caches.streams.host_sources;
+        let sources = &mut st.caches.hosts.streams.host_sources;
         if let Some(entry) = sources.entries.get_mut(&source_id) {
             entry.controller_weak = controller_weak;
             entry.abort_signal = Some(signal.clone());
@@ -605,17 +603,22 @@ fn fetch_stream_abort_cb(
     let source_id = decode_source_id(scope, token_rec);
     let removed = state::scope(scope).and_then(|mut dom_scope| {
         let (st, _) = dom_scope.state_mut();
-        let entry = st.caches.streams.host_sources.remove_entry(source_id)?;
-        let sink = st.caches.fetch_streams.clone();
+        let entry = st
+            .caches
+            .hosts
+            .streams
+            .host_sources
+            .remove_entry(source_id)?;
+        let sink = st.caches.hosts.stream_sink.clone();
         Some((entry, sink))
     });
-    let Some((entry, fetch_sink)) = removed else {
+    let Some((entry, stream_sink)) = removed else {
         return;
     };
     if let Some(stream_id) = entry.source.fetch_stream_id()
-        && let Some(sink) = fetch_sink
+        && let Some(sink) = stream_sink
     {
-        sink.cancel_stream(stream_id);
+        sink.cancel_fetch_stream(stream_id);
     }
     let controller = entry
         .in_flight
@@ -661,8 +664,8 @@ fn create_host_stream_with_id<'s>(
     let (source_id, dead_weak) = {
         let mut dom_scope = state::scope(scope)?;
         let (st, _) = dom_scope.state_mut();
-        let id = st.caches.streams.host_sources.alloc_id()?;
-        let dead = Rc::downgrade(&st.caches.streams.host_sources.dead);
+        let id = st.caches.hosts.streams.host_sources.alloc_id()?;
+        let dead = Rc::downgrade(&st.caches.hosts.streams.host_sources.dead);
         (id, dead)
     };
     let (lo, hi) = encode_source_id(source_id);
@@ -686,7 +689,7 @@ fn create_host_stream_with_id<'s>(
     {
         let mut dom_scope = state::scope(scope)?;
         let (st, _) = dom_scope.state_mut();
-        st.caches.streams.host_sources.entries.insert(
+        st.caches.hosts.streams.host_sources.entries.insert(
             source_id,
             HostSourceEntry {
                 source,
@@ -722,7 +725,7 @@ fn create_host_stream_with_id<'s>(
         && let Some(mut dom_scope) = state::scope(scope)
     {
         let (st, _) = dom_scope.state_mut();
-        st.caches.streams.host_sources.remove_entry(source_id);
+        st.caches.hosts.streams.host_sources.remove_entry(source_id);
     }
     stream.map(|s| (s, source_id))
 }
@@ -745,7 +748,14 @@ pub(super) fn host_stream_pull<'s>(
         let resolver_global = v8::Global::new(cs, resolver);
         let stored = state::scope(cs).is_some_and(|mut dom_scope| {
             let (st, _) = dom_scope.state_mut();
-            let Some(entry) = st.caches.streams.host_sources.entries.get_mut(&source_id) else {
+            let Some(entry) = st
+                .caches
+                .hosts
+                .streams
+                .host_sources
+                .entries
+                .get_mut(&source_id)
+            else {
                 return false;
             };
             entry.in_flight = Some(InFlightPull {
@@ -775,6 +785,7 @@ pub(super) fn host_stream_cancel<'s>(
             .state_mut()
             .0
             .caches
+            .hosts
             .streams
             .host_sources
             .remove_entry(source_id)
@@ -834,6 +845,7 @@ fn finish_host_pull(
             let (st, _) = dom_scope.state_mut();
             if let Some(entry) = st
                 .caches
+                .hosts
                 .streams
                 .host_sources
                 .entries
@@ -885,6 +897,7 @@ fn decode_utf8_chunk(
 fn poll_entry_source(
     entry: &mut HostSourceEntry,
     blob_reads: &mut state::RemoteBlobState,
+    stream_sink: Option<&dyn StreamSink>,
     remote_to_source: &mut FxHashMap<u64, u64>,
     source_id: u64,
     max_bytes: usize,
@@ -919,19 +932,19 @@ fn poll_entry_source(
                         return RawPoll::Error;
                     };
                     let id = blob_reads.next_id();
-                    let Some(sink) = blob_reads.sink.as_deref() else {
+                    let Some(sink) = stream_sink else {
                         return RawPoll::Error;
                     };
-                    sink.start_stream_read(id, handle, *offset, *len);
+                    sink.start_blob_stream_read(id, handle, *offset, *len);
                     *read_id = Some(id);
                     remote_to_source.insert(id, source_id);
                     id
                 }
             };
-            let Some(sink) = blob_reads.sink.as_deref() else {
+            let Some(sink) = stream_sink else {
                 return RawPoll::Error;
             };
-            match sink.pull_read(id, max_bytes) {
+            match sink.pull_blob_read(id, max_bytes) {
                 BlobPullResult::Chunk(bytes) => RawPoll::Chunk(ChunkBytes::Owned(bytes)),
                 BlobPullResult::Eof => RawPoll::Eof,
                 BlobPullResult::Error => RawPoll::Error,
@@ -946,7 +959,8 @@ fn poll_entry_source(
 }
 
 /// Runs the shared synchronous/asynchronous poll transition without invoking V8
-/// script, controller callbacks, or `FetchStreamSink` while `state` is borrowed.
+/// script, controller callbacks, or `StreamSink` fetch pulls while `state` is
+/// borrowed.
 fn advance_source(
     scope: &mut v8::PinScope<'_, '_>,
     source_id: u64,
@@ -962,16 +976,17 @@ fn advance_source(
                     let st = dom_scope.state().0;
                     let stream_id = st
                         .caches
+                        .hosts
                         .streams
                         .host_sources
                         .entries
                         .get(&source_id)?
                         .source
                         .fetch_stream_id()?;
-                    Some((stream_id, st.caches.fetch_streams.clone()))
+                    Some((stream_id, st.caches.hosts.stream_sink.clone()))
                 });
-                if let Some((stream_id, fetch_sink)) = fetch_target {
-                    match fetch_sink.map(|sink| sink.pull_stream(stream_id, max_bytes)) {
+                if let Some((stream_id, stream_sink)) = fetch_target {
+                    match stream_sink.map(|sink| sink.pull_fetch_stream(stream_id, max_bytes)) {
                         Some(BlobPullResult::Chunk(bytes)) => {
                             RawPoll::Chunk(ChunkBytes::Owned(bytes))
                         }
@@ -984,14 +999,17 @@ fn advance_source(
                         return PullAction::Noop;
                     };
                     let (st, _) = dom_scope.state_mut();
-                    let blob_reads = &mut *st.caches.blob_reads;
-                    let sources = &mut st.caches.streams.host_sources;
+                    let hosts = &mut *st.caches.hosts;
+                    let blob_reads = &mut hosts.blob_reads;
+                    let stream_sink = hosts.stream_sink.as_deref();
+                    let sources = &mut hosts.streams.host_sources;
                     let Some(entry) = sources.entries.get_mut(&source_id) else {
                         return PullAction::Noop;
                     };
                     poll_entry_source(
                         entry,
                         blob_reads,
+                        stream_sink,
                         &mut sources.remote_to_source,
                         source_id,
                         max_bytes,
@@ -1003,7 +1021,7 @@ fn advance_source(
             let Some(mut dom_scope) = state::scope(scope) else {
                 return PullAction::Noop;
             };
-            let sources = &mut dom_scope.state_mut().0.caches.streams.host_sources;
+            let sources = &mut dom_scope.state_mut().0.caches.hosts.streams.host_sources;
             let Some(entry) = sources.entries.get_mut(&source_id) else {
                 return PullAction::Noop;
             };

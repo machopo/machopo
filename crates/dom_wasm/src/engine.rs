@@ -1135,12 +1135,6 @@ impl ScriptEngine for WasmEngine {
         document
     }
 
-    fn local_root_take_frame_requests(&mut self, _root: FrameId) -> Vec<dom_api::FrameRequest> {
-        // The blob URLs script made: a guest makes none. (An iframe's
-        // navigation is told to the frame client as it is asked.)
-        Vec::new()
-    }
-
     fn navigation(&mut self, frame: dom_api::FrameId) -> Option<dom_api::NavigationRequest> {
         match &self.frames.get(frame)?.navigation {
             Some(dom_api::Pending::Sent(request)) => Some(request.clone()),
@@ -1962,8 +1956,38 @@ impl ScriptEngine for WasmEngine {
         false
     }
 
-    // What `isInputPending` asks: script's.
-    fn local_root_set_input_monitor(&mut self, _: FrameId, _: Box<dyn dom_api::InputMonitor>) {}
+    fn bind_thread_hosts(&mut self, hosts: dom_api::MainThreadHostBundle) {
+        let dom_api::MainThreadHostBundle {
+            common,
+            user_agent,
+            webdriver,
+            ..
+        } = hosts;
+        if let Some(sink) = common.console_sink {
+            self.console = Some(sink);
+        }
+        if let Some(dom) = self.dom.as_mut() {
+            if let Some(waker) = common.task_waker {
+                dom.set_task_waker(waker);
+            }
+            if user_agent.is_some() || webdriver.is_some() {
+                let ua = user_agent.unwrap_or_default();
+                let wd = webdriver.unwrap_or(false);
+                dom.set_agent(&ua, wd);
+            }
+        }
+    }
+
+    fn local_root_bind_hosts(&mut self, root: FrameId, hosts: dom_api::LocalRootHostBundle) {
+        if let Some(client) = hosts.frame_client {
+            self.frames.set_client(root, client);
+        }
+        if let Some(sink) = hosts.load_sink
+            && let Some(r) = self.root_mut(root)
+        {
+            r.load_sink = Some(sink);
+        }
+    }
 
     fn has_resize_observations(&mut self, _: FrameId) -> bool {
         false
@@ -1988,17 +2012,6 @@ impl ScriptEngine for WasmEngine {
     /// interruption. One that never returns is left as machopo ends.
     fn terminator(&mut self) -> Box<dyn Fn() + Send> {
         Box::new(|| {})
-    }
-
-    fn set_console_sink(&mut self, sink: ConsoleSink) {
-        self.console = Some(sink);
-    }
-
-    // A guest starts no load of its own; its document's images load.
-    fn local_root_set_load_sink(&mut self, root: FrameId, sink: Box<dyn dom_api::LoadSink>) {
-        if let Some(r) = self.root_mut(root) {
-            r.load_sink = Some(sink);
-        }
     }
 
     fn local_root_send_image_fetches(&mut self, root: FrameId) {
@@ -2037,14 +2050,6 @@ impl ScriptEngine for WasmEngine {
     }
 
     fn set_idle(&mut self, _: bool) {}
-
-    fn local_root_set_frame_client(
-        &mut self,
-        root: FrameId,
-        client: Box<dyn dom_api::FrameClient>,
-    ) {
-        self.frames.set_client(root, client);
-    }
 
     // No inspector: DevTools' sessions hear nothing of script here.
     fn local_root_devtools_attach(

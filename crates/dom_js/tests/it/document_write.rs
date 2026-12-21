@@ -1109,7 +1109,10 @@ fn a_written_external_script_is_asked_for_at_once() {
     page.engine()
         .local_root(frame)
         .expect("its local root")
-        .set_load_sink(Box::new(sink.clone()));
+        .bind_hosts(dom_api::LocalRootHostBundle {
+            load_sink: Some(Box::new(sink.clone())),
+            ..Default::default()
+        });
     page.body(
         "<body><script>document.write('<script src=\"x.js\"><\\/script>');</script>",
         true,
@@ -1491,7 +1494,10 @@ fn a_sheet_written_blocks_the_script_written_with_it() {
     page.engine()
         .local_root(frame)
         .expect("its local root")
-        .set_load_sink(Box::new(sink.clone()));
+        .bind_hosts(dom_api::LocalRootHostBundle {
+            load_sink: Some(Box::new(sink.clone())),
+            ..Default::default()
+        });
     page.run(
         "document.open(); var log = []; \
          document.write('<link rel=stylesheet href=a.css><body>\
@@ -1521,7 +1527,10 @@ fn a_sheet_written_by_a_parsers_script_blocks_no_script_written_with_it() {
     page.engine()
         .local_root(frame)
         .expect("its local root")
-        .set_load_sink(Box::new(sink.clone()));
+        .bind_hosts(dom_api::LocalRootHostBundle {
+            load_sink: Some(Box::new(sink.clone())),
+            ..Default::default()
+        });
     page.body(
         "<body><script>var log = []; \
          document.write('<link rel=stylesheet href=a.css>\

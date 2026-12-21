@@ -175,12 +175,8 @@ impl StreamsCache {
         self.stream_ports.len()
     }
 
-    pub(crate) fn cancel_all_remote(
-        &mut self,
-        blob_sink: Option<&dyn dom_api::BlobReadSink>,
-        fetch_sink: Option<&dyn dom_api::FetchStreamSink>,
-    ) {
-        self.host_sources.cancel_all(blob_sink, fetch_sink);
+    pub(crate) fn cancel_all_remote(&mut self, stream_sink: Option<&dyn dom_api::StreamSink>) {
+        self.host_sources.cancel_all(stream_sink);
         self.body_collectors.clear();
         self.transform_codecs.clear();
         self.stream_ports.clear();
@@ -269,6 +265,7 @@ fn record_template<'s>(
         let (st, mut no_gc) = s.state();
         if let Some(cached) = st
             .caches
+            .hosts
             .streams
             .record_templates
             .get(fields)
@@ -281,7 +278,7 @@ fn record_template<'s>(
     tmpl.set_internal_field_count(fields);
     let global = v8::Global::new(scope, tmpl);
     if let Some(st) = bindings::isolate_state_mut::<crate::state::State>(scope)
-        && let Some(slot) = st.caches.streams.record_templates.get_mut(fields)
+        && let Some(slot) = st.caches.hosts.streams.record_templates.get_mut(fields)
     {
         *slot = Some(global);
     }
@@ -424,6 +421,7 @@ fn ctor_template<'s>(
         let (st, mut no_gc) = s.state();
         if let Some(cached) = st
             .caches
+            .hosts
             .streams
             .ctor_templates
             .get(idx)
@@ -473,7 +471,7 @@ fn ctor_template<'s>(
     };
     let global = v8::Global::new(scope, tmpl);
     if let Some(st) = bindings::isolate_state_mut::<crate::state::State>(scope)
-        && let Some(slot) = st.caches.streams.ctor_templates.get_mut(idx)
+        && let Some(slot) = st.caches.hosts.streams.ctor_templates.get_mut(idx)
     {
         *slot = Some(global);
     }
@@ -1472,8 +1470,8 @@ pub(crate) fn add_abort_callback(
     let mut s = crate::state::scope(scope)?;
     let id = {
         let (state, mut no_gc) = s.state_mut();
-        let id = state.caches.streams.next_abort_callback_id;
-        state.caches.streams.next_abort_callback_id = id.checked_add(1)?;
+        let id = state.caches.hosts.streams.next_abort_callback_id;
+        state.caches.hosts.streams.next_abort_callback_id = id.checked_add(1)?;
         let registered = state.dom.mutate(|cx| {
             let Some(target) = no_gc.unwrap::<dom::EventTargetImpl>(cx.gc, signal_obj) else {
                 return false;
@@ -1522,8 +1520,8 @@ pub(super) fn add_abort_callback_target(
     let mut s = crate::state::scope(scope)?;
     let id = {
         let (state, mut no_gc) = s.state_mut();
-        let id = state.caches.streams.next_abort_callback_id;
-        state.caches.streams.next_abort_callback_id = id.checked_add(1)?;
+        let id = state.caches.hosts.streams.next_abort_callback_id;
+        state.caches.hosts.streams.next_abort_callback_id = id.checked_add(1)?;
         let registered = state.dom.mutate(|cx| {
             let target = signal.get(cx.gc);
             if !cx.is_abort_signal(target) || cx.abort_signal_aborted(target) {

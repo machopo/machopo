@@ -8,7 +8,9 @@
 //! dispatched (or replaced by a newer one: machopo keeps only the last for the
 //! next frame).
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use compositor::{DocumentId, ElementId, InputAttribution};
@@ -112,26 +114,27 @@ impl PendingUserInput {
 }
 
 /// What the DOM's `isInputPending()` reads (`dom_api::InputMonitor`):
-/// the counts, and the document the compositor draws (its id and node),
-/// whose events aimed at no child frame are for it; a child frame's
-/// document's node is its element id.
+/// the counts, and the document currently drawn by the compositor (its id
+/// and node, updated in place via [`DrawnDocumentSlot`] on navigation commit
+/// without re-binding the monitor on the engine), whose events aimed at no
+/// child frame are for it; a child frame's document's node is its element id.
+pub(crate) type DrawnDocumentSlot = Rc<Cell<Option<(DocumentId, dom::NodeId)>>>;
+
 pub(crate) struct PendingUserInputMonitor {
     counts: PendingUserInput,
-    drawn: (DocumentId, dom::NodeId),
+    drawn: DrawnDocumentSlot,
 }
 
 impl PendingUserInputMonitor {
-    pub(crate) fn new(counts: PendingUserInput, drawn: DocumentId, document: dom::NodeId) -> Self {
-        Self {
-            counts,
-            drawn: (drawn, document),
-        }
+    pub(crate) fn new(counts: PendingUserInput, drawn: DrawnDocumentSlot) -> Self {
+        Self { counts, drawn }
     }
 }
 
 impl dom_api::InputMonitor for PendingUserInputMonitor {
     fn pending_input(&self, include_continuous: bool) -> Vec<dom_api::PendingInput> {
         use dom_api::PendingInput;
+        let drawn = self.drawn.get();
         self.counts
             .targets(include_continuous)
             .into_iter()
@@ -139,9 +142,9 @@ impl dom_api::InputMonitor for PendingUserInputMonitor {
                 PendingTarget::FocusedFrame => Some(PendingInput::FocusedFrame),
                 // One aimed at the document drawn before this one counts
                 // for no one.
-                PendingTarget::DrawnDocument(id) => {
-                    (id == self.drawn.0).then_some(PendingInput::Document(self.drawn.1))
-                }
+                PendingTarget::DrawnDocument(id) => drawn
+                    .filter(|&(drawn_id, _)| id == drawn_id)
+                    .map(|(_, node)| PendingInput::Document(node)),
                 PendingTarget::Document(element) => u32::try_from(element.0)
                     .ok()
                     .map(|raw| PendingInput::Document(dom::NodeId::from_raw(raw))),
@@ -210,5 +213,51 @@ mod tests {
             Some(DocumentId(1)),
         );
         assert_eq!(child, Some(PendingTarget::Document(ElementId(9))));
+    }
+
+    /// Updating the shared `DrawnDocumentSlot` in place on navigation commit
+    /// switches the monitor's matched document without re-binding on the engine.
+    #[test]
+    fn monitor_reflects_drawn_document_updates_in_place() {
+        use dom_api::{InputMonitor, PendingInput};
+
+        let counts = PendingUserInput::default();
+        let drawn: DrawnDocumentSlot = Rc::new(Cell::new(None));
+        let monitor = PendingUserInputMonitor::new(counts.clone(), Rc::clone(&drawn));
+
+        let doc1 = DocumentId(10);
+        let doc2 = DocumentId(20);
+        let node1 = dom::NodeId::from_raw(101);
+        let node2 = dom::NodeId::from_raw(202);
+        let press1 = Pending::of(
+            &pressed(),
+            InputAttribution::TargetedFrame(None),
+            Some(doc1),
+        );
+        let press2 = Pending::of(
+            &pressed(),
+            InputAttribution::TargetedFrame(None),
+            Some(doc2),
+        );
+        counts.enqueue(press1);
+        counts.enqueue(press2);
+
+        // Before any document is drawn, neither DrawnDocument target matches.
+        assert!(monitor.pending_input(false).is_empty());
+
+        // First commit updates the slot to doc1.
+        drawn.set(Some((doc1, node1)));
+        assert_eq!(
+            monitor.pending_input(false),
+            [PendingInput::Document(node1)]
+        );
+
+        // Navigation commit updates the slot in place to doc2; doc1's queued event
+        // is ignored and doc2's becomes visible.
+        drawn.set(Some((doc2, node2)));
+        assert_eq!(
+            monitor.pending_input(false),
+            [PendingInput::Document(node2)]
+        );
     }
 }

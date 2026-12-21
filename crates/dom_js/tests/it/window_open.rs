@@ -11,8 +11,8 @@ use std::time::Instant;
 use dom::{FrameNavigation, NodeId};
 use dom_api::{
     ClassicScript, DevToolsFrameToken, EngineSettings, FetchOrigin, FrameClient, FrameId,
-    FrameLayout, LoadSink, LocalFrameToken, NewWindow, NewWindowAsked, OpenedPage, ScriptEngine,
-    StorageHost,
+    FrameLayout, LoadSink, LocalFrameToken, LocalRootHostBundle, NewWindow, NewWindowAsked,
+    OpenedPage, ScriptEngine,
 };
 use dom_js::V8Engine;
 use gfx::{ElementBox, PointF, RectF, SizeF, Viewport};
@@ -84,19 +84,6 @@ impl LoadSink for NullLoadSink {
     fn register_blob_url(&self, _: FrameId, _: u64, _: &str, _: &dom::BlobData) {}
     fn revoke_blob_url(&self, _: u64, _: &str) {}
     fn frame_gone(&self, _: FrameId) {}
-}
-
-struct NullStorageHost;
-
-impl StorageHost for NullStorageHost {
-    fn open_storage_area(
-        &self,
-        _: LocalFrameToken,
-        _: dom::StorageKind,
-    ) -> Option<dom_api::OpenedStorageArea> {
-        None
-    }
-    fn storage_changed(&self, _: dom::StorageChange) {}
 }
 
 #[derive(Clone)]
@@ -193,9 +180,11 @@ impl FrameClient for WindowOpener {
                 NewWindow::Opened(Box::new(OpenedPage {
                     local_token,
                     devtools_token,
-                    frame_client: Box::new(self.clone()),
-                    load_sink: Box::new(NullLoadSink),
-                    storage_host: Box::new(NullStorageHost),
+                    hosts: LocalRootHostBundle {
+                        frame_client: Some(Box::new(self.clone())),
+                        load_sink: Some(Box::new(NullLoadSink)),
+                        input_monitor: None,
+                    },
                     initial_loader: Some(99),
                     focused: true,
                     hidden: false,
@@ -244,7 +233,10 @@ fn setup(url: &str, mode: OpenMode) -> (V8Engine, FrameId, LocalFrameToken, Wind
     engine
         .local_root(root)
         .unwrap()
-        .set_frame_client(Box::new(client.clone()));
+        .bind_hosts(dom_api::LocalRootHostBundle {
+            frame_client: Some(Box::new(client.clone())),
+            ..Default::default()
+        });
     engine
         .create_window(root, url, Instant::now())
         .expect("window created");
@@ -833,7 +825,13 @@ fn a_popups_first_document_of_its_openers_origin_keeps_its_window() {
     let (mut engine, opener_root, _, client) =
         setup("https://example.test/opener", OpenMode::Allow);
     let workers = EndedWorkers::default();
-    engine.set_worker_host(Box::new(workers.clone()));
+    engine.bind_thread_hosts(dom_api::MainThreadHostBundle {
+        common: dom_api::CommonThreadHosts {
+            worker_host: Some(Box::new(workers.clone())),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
     run(
         &mut engine,
         opener_root,
@@ -1066,7 +1064,10 @@ fn sandbox_without_allow_popups_blocks_window_open_without_calling_host() {
     engine
         .local_root(root)
         .unwrap()
-        .set_frame_client(Box::new(client.clone()));
+        .bind_hosts(dom_api::LocalRootHostBundle {
+            frame_client: Some(Box::new(client.clone())),
+            ..Default::default()
+        });
     engine
         .create_sandboxed_window(
             root,
@@ -1795,7 +1796,10 @@ fn a_local_roots_new_document_takes_the_frames_before_out_as_a_removal_does() {
     engine
         .local_root(popup)
         .unwrap()
-        .set_load_sink(Box::new(GoneSink(gone.clone())));
+        .bind_hosts(dom_api::LocalRootHostBundle {
+            load_sink: Some(Box::new(GoneSink(gone.clone()))),
+            ..Default::default()
+        });
     let messages: Rc<RefCell<Vec<serde_json::Value>>> = Rc::default();
     let sink = messages.clone();
     engine.local_root(popup).unwrap().devtools_attach(
@@ -1888,7 +1892,10 @@ fn a_child_frames_image_is_asked_for_as_its_frames() {
     engine
         .local_root(root)
         .unwrap()
-        .set_load_sink(Box::new(ImageSink(asked.clone())));
+        .bind_hosts(dom_api::LocalRootHostBundle {
+            load_sink: Some(Box::new(ImageSink(asked.clone()))),
+            ..Default::default()
+        });
     run(
         &mut engine,
         root,

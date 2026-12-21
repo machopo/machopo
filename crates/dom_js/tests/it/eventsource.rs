@@ -53,12 +53,19 @@ fn read_log(engine: &mut crate::TestEngine) -> String {
         .unwrap_or_else(|| "<no harness result>".to_owned())
 }
 
+struct EventSourceRecorder(Rc<RefCell<Vec<EventSourceCommand>>>);
+
+impl dom::DomSink for EventSourceRecorder {
+    fn submit_event_source(&self, command: EventSourceCommand) {
+        self.0.borrow_mut().push(command);
+    }
+}
+
 fn attach_recorder(engine: &mut crate::TestEngine) -> Rc<RefCell<Vec<EventSourceCommand>>> {
     let commands = Rc::new(RefCell::new(Vec::new()));
-    let sink = Rc::clone(&commands);
     engine
         .dom_mut()
-        .set_event_source_submitter(Box::new(move |cmd| sink.borrow_mut().push(cmd)));
+        .set_sink(Box::new(EventSourceRecorder(Rc::clone(&commands))));
     commands
 }
 
@@ -489,10 +496,15 @@ fn exposed_and_functional_in_dedicated_and_shared_workers_even_when_insecure() {
     for kind in [dom::WorkerKind::Dedicated, dom::WorkerKind::Shared] {
         let mut engine = V8WorkerEngine::new(EngineSettings { web_tests: true }, kind);
         let tokens = dom::TaskTokens::default();
-        engine.set_task_waker(tokens.waker());
         let commands = Rc::new(RefCell::new(Vec::<EventSourceCommand>::new()));
-        let sink = Rc::clone(&commands);
-        engine.set_event_source_submitter(Box::new(move |cmd| sink.borrow_mut().push(cmd)));
+        engine.bind_hosts(dom_api::WorkerHostBundle {
+            common: dom_api::CommonThreadHosts {
+                task_waker: Some(tokens.waker()),
+                dom_sink: Some(Box::new(EventSourceRecorder(Rc::clone(&commands)))),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
         let url = url::Url::parse("http://worker.test/w.js").unwrap();
         engine.create_global(
             dom_api::WorkerGlobalParams {
@@ -563,7 +575,7 @@ fn exposed_and_functional_in_dedicated_and_shared_workers_even_when_insecure() {
             "kind={kind:?}"
         );
         commands.borrow_mut().clear();
-        engine.abort_all_event_sources();
+        engine.teardown();
         assert_eq!(
             *commands.borrow(),
             vec![EventSourceCommand::Cancel {

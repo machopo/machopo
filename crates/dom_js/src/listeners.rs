@@ -481,7 +481,7 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
 
     fn drop_stream_port(&mut self, callback_id: u64) {
         let (state, _) = self.scope.state_mut();
-        state.caches.streams.drop_stream_port(callback_id);
+        state.caches.hosts.streams.drop_stream_port(callback_id);
     }
 
     fn websocket_message_value(
@@ -640,7 +640,15 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
     }
 
     fn report_to_worker_owner(&mut self, info: &dom::ErrorInfo) {
-        if let Some(host) = self.scope.state().0.caches.worker_global_host.as_deref() {
+        if let Some(host) = self
+            .scope
+            .state()
+            .0
+            .caches
+            .hosts
+            .worker_global_host
+            .as_deref()
+        {
             host.report_error(dom_api::WorkerError {
                 message: info.message.to_string(),
                 filename: info.filename.to_string(),
@@ -790,8 +798,8 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
             .state_mut()
             .0
             .caches
-            .blob_reads
-            .start_read(handle, offset, len, pending)
+            .hosts
+            .start_blob_read(handle, offset, len, pending)
     }
 
     fn body_stream_state(&mut self, target: &dom::ObjectRoot) -> dom_api::typed::BodyStreamState {
@@ -824,8 +832,8 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
             .state_mut()
             .0
             .caches
-            .blob_reads
-            .cancel_read(read_id);
+            .hosts
+            .cancel_blob_read(read_id);
     }
 
     fn idb_worker_token(&mut self) -> Option<protocol::WorkerToken> {
@@ -833,18 +841,14 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
             .state()
             .0
             .caches
+            .hosts
             .worker_global_host
             .as_deref()
             .and_then(dom_api::WorkerGlobalHost::worker_token)
     }
 
     fn send_indexed_db(&mut self, request: dom_api::OutboundIdbRequest) {
-        let state = self.scope.state().0;
-        if let Some(worker_host) = state.caches.worker_global_host.as_deref() {
-            worker_host.send_indexed_db(request);
-        } else {
-            state.caches.indexed_db.send(request);
-        }
+        self.scope.state().0.caches.hosts.indexed_db.send(request);
     }
 
     fn forget_idb_scope(&mut self, scope_id: u64) {
@@ -852,6 +856,7 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
             .state_mut()
             .0
             .caches
+            .hosts
             .indexed_db
             .scopes
             .remove(&scope_id);
@@ -2531,7 +2536,7 @@ fn report(
     };
     if reported != Reported::Canceled
         && is_dedicated_worker
-        && let Some(host) = scope.state().0.caches.worker_global_host.as_deref()
+        && let Some(host) = scope.state().0.caches.hosts.worker_global_host.as_deref()
     {
         host.report_error(dom_api::WorkerError {
             message: thrown.info.message.to_string(),

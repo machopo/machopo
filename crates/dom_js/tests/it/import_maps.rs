@@ -140,7 +140,10 @@ impl ParsedPage {
         engine
             .local_root(frame)
             .expect("local root")
-            .set_load_sink(Box::new(sink.clone()));
+            .bind_hosts(dom_api::LocalRootHostBundle {
+                load_sink: Some(Box::new(sink.clone())),
+                ..Default::default()
+            });
         let document = engine
             .create_window(frame, url, Instant::now())
             .expect("window");
@@ -1107,7 +1110,13 @@ fn worker_import_meta_resolve_keeps_url_like_and_spec_properties() {
     for kind in [dom::WorkerKind::Dedicated, dom::WorkerKind::Shared] {
         let mut engine = dom_js::V8WorkerEngine::new(EngineSettings { web_tests: true }, kind);
         let tokens = dom::TaskTokens::new();
-        engine.set_task_waker(tokens.waker());
+        engine.bind_hosts(dom_api::WorkerHostBundle {
+            common: dom_api::CommonThreadHosts {
+                task_waker: Some(tokens.waker()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
         let url = url::Url::parse("https://example.test/workers/w.mjs").expect("url");
         engine.create_global(
             dom_api::WorkerGlobalParams {

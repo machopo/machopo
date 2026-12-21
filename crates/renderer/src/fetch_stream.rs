@@ -4,10 +4,10 @@
 //!
 //! Shared between `CrRendererMain` and dedicated/shared worker threads. Bytes
 //! remain buffered inside each `ipc::data_pipe::Consumer` until script pulls
-//! through [`FetchStreamSink::pull_stream`], exerting end-to-end backpressure
-//! without risking unbounded heap growth. `Read::Done` waits to rendezvous with
-//! `RendererMsg::ResourceComplete` so transport or decoding failures are never
-//! reported as a clean EOF.
+//! through [`dom_api::StreamSink::pull_fetch_stream`], exerting end-to-end
+//! backpressure without risking unbounded heap growth. `Read::Done` waits to
+//! rendezvous with `RendererMsg::ResourceComplete` so transport or decoding
+//! failures are never reported as a clean EOF.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -15,7 +15,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use dom_api::{FetchStreamSink, StreamPullResult, StreamReadEvent};
+use dom_api::{StreamPullResult, StreamReadEvent};
 use ipc::data_pipe::{Consumer, Read};
 use protocol::network::{CompletionStatus, ResponseHead};
 
@@ -156,7 +156,7 @@ impl TerminalCallbacks {
 }
 
 /// Single-threaded owner of open pull-driven `fetch()` response body pipes.
-/// Wrapped in `Rc<RefCell<_>>` solely so the thread-local [`FetchStreamSink`]
+/// Wrapped in `Rc<RefCell<_>>` solely so the thread-local [`dom_api::StreamSink`]
 /// bridge can synchronously poll and cancel entries; borrows are always dropped
 /// before firing cancellation or completion callbacks.
 pub(crate) struct FetchStreamManager {
@@ -178,11 +178,6 @@ impl FetchStreamManager {
             on_finish: Rc::new(on_finish),
             active: HashMap::new(),
         }))
-    }
-
-    /// Creates the [`FetchStreamSink`] handle handed to the thread's script engine.
-    pub(crate) fn sink(this: &Rc<RefCell<Self>>) -> Box<dyn FetchStreamSink> {
-        Box::new(RendererFetchStreamSink(Rc::clone(this)))
     }
 
     /// Registers an open `body_pipe` under `stream_id` without consuming any
@@ -445,18 +440,6 @@ impl FetchStreamManager {
     }
 }
 
-struct RendererFetchStreamSink(Rc<RefCell<FetchStreamManager>>);
-
-impl FetchStreamSink for RendererFetchStreamSink {
-    fn pull_stream(&self, stream_id: u64, max_bytes: usize) -> StreamPullResult {
-        FetchStreamManager::pull_stream(&self.0, stream_id, max_bytes)
-    }
-
-    fn cancel_stream(&self, stream_id: u64) {
-        FetchStreamManager::cancel_stream(&self.0, stream_id);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
@@ -505,7 +488,7 @@ mod tests {
 
     struct Harness {
         mgr: Rc<RefCell<FetchStreamManager>>,
-        sink: Box<dyn FetchStreamSink>,
+        sink: Box<dyn dom_api::StreamSink>,
         woken: Arc<Mutex<Vec<u64>>>,
         cancelled: Rc<RefCell<Vec<u64>>>,
         finished: Rc<RefCell<Vec<FetchStreamFinished>>>,
@@ -524,7 +507,18 @@ mod tests {
                 move |id| cancelled_cb.borrow_mut().push(id),
                 move |rec| finished_cb.borrow_mut().push(rec),
             );
-            let sink = FetchStreamManager::sink(&mgr);
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            let transport = Arc::new(crate::blob::RendererBlobTransport::new(
+                tx.into(),
+                Arc::default(),
+            ));
+            let blob_readers = crate::blob::BlobReaderManager::new(
+                transport,
+                None,
+                Arc::new(|_| {}),
+                Box::new(|_, _| {}),
+            );
+            let sink = crate::blob::RendererStreamSink::boxed(&blob_readers, &mgr);
             Self {
                 mgr,
                 sink,
@@ -550,19 +544,19 @@ mod tests {
         );
 
         assert_eq!(
-            h.sink.pull_stream(1, 2),
+            h.sink.pull_fetch_stream(1, 2),
             StreamPullResult::Chunk(b"he".to_vec())
         );
         assert_eq!(FetchStreamManager::drain(&h.mgr, 1), None);
         assert_eq!(
-            h.sink.pull_stream(1, 3),
+            h.sink.pull_fetch_stream(1, 3),
             StreamPullResult::Chunk(b"llo".to_vec())
         );
 
         // Pipe empty re-arms `Consumer::watch`; after async `drain` fulfills one
         // pull, excess buffered bytes remain unconsumed until the next pull.
         h.woken.lock().unwrap().clear();
-        assert_eq!(h.sink.pull_stream(1, 1), StreamPullResult::Pending);
+        assert_eq!(h.sink.pull_fetch_stream(1, 1), StreamPullResult::Pending);
         producer.try_write(Bytes::from_static(b"!?")).unwrap();
         assert_eq!(h.woken.lock().unwrap().as_slice(), &[1]);
         assert_eq!(
@@ -571,13 +565,13 @@ mod tests {
         );
         assert_eq!(FetchStreamManager::drain(&h.mgr, 1), None);
         assert_eq!(
-            h.sink.pull_stream(1, 4),
+            h.sink.pull_fetch_stream(1, 4),
             StreamPullResult::Chunk(b"?".to_vec())
         );
 
         // `Read::Done` before `ResourceComplete` parks until completion arrives.
         drop(producer);
-        assert_eq!(h.sink.pull_stream(1, 4), StreamPullResult::Pending);
+        assert_eq!(h.sink.pull_fetch_stream(1, 4), StreamPullResult::Pending);
         assert!(h.finished.borrow().is_empty());
         assert_eq!(
             FetchStreamManager::on_complete(&h.mgr, 1, ok_status()),
@@ -600,7 +594,7 @@ mod tests {
             .collect();
         assert_eq!(captured, b"hello!?");
         // Removed cleanly after EOF.
-        assert_eq!(h.sink.pull_stream(1, 4), StreamPullResult::Error);
+        assert_eq!(h.sink.pull_fetch_stream(1, 4), StreamPullResult::Error);
     }
 
     #[test]
@@ -616,10 +610,10 @@ mod tests {
             FetchCompleteOutcome::Deferred
         );
         assert_eq!(
-            h.sink.pull_stream(2, 8),
+            h.sink.pull_fetch_stream(2, 8),
             StreamPullResult::Chunk(b"abc".to_vec())
         );
-        assert_eq!(h.sink.pull_stream(2, 8), StreamPullResult::Eof);
+        assert_eq!(h.sink.pull_fetch_stream(2, 8), StreamPullResult::Eof);
         let finished = h.finished.borrow();
         assert_eq!(finished.len(), 1);
         assert!(finished[0].devtools_bytes.is_empty());
@@ -629,7 +623,7 @@ mod tests {
         let (producer2, consumer2) = ipc::data_pipe::create(8);
         FetchStreamManager::register(&h.mgr, 3, test_head(), consumer2, false);
         drop(producer2);
-        assert_eq!(h.sink.pull_stream(3, 4), StreamPullResult::Pending);
+        assert_eq!(h.sink.pull_fetch_stream(3, 4), StreamPullResult::Pending);
         assert_eq!(
             FetchStreamManager::on_complete(&h.mgr, 3, err_status()),
             FetchCompleteOutcome::Ready(StreamReadEvent::Error)
@@ -652,14 +646,14 @@ mod tests {
             p1.try_write(Bytes::from_static(b"x")),
             Err(ipc::data_pipe::TryWriteError::Closed)
         );
-        assert_eq!(h.sink.pull_stream(4, 4), StreamPullResult::Error);
+        assert_eq!(h.sink.pull_fetch_stream(4, 4), StreamPullResult::Error);
         assert!(h.cancelled.borrow().is_empty());
         assert_eq!(h.finished.borrow().len(), 1);
 
         // Parked pull on an open pipe resolves immediately with `Error`.
         let (mut p2, c2) = ipc::data_pipe::create(8);
         FetchStreamManager::register(&h.mgr, 5, test_head(), c2, false);
-        assert_eq!(h.sink.pull_stream(5, 4), StreamPullResult::Pending);
+        assert_eq!(h.sink.pull_fetch_stream(5, 4), StreamPullResult::Pending);
         assert_eq!(
             FetchStreamManager::on_complete(&h.mgr, 5, err_status()),
             FetchCompleteOutcome::Ready(StreamReadEvent::Error)
@@ -680,7 +674,7 @@ mod tests {
         // Cancel before `ResourceComplete` sends IPC cancel and records `status: None`.
         let (mut p1, c1) = ipc::data_pipe::create(8);
         FetchStreamManager::register(&h.mgr, 6, test_head(), c1, false);
-        h.sink.cancel_stream(6);
+        h.sink.cancel_fetch_stream(6);
         assert_eq!(h.cancelled.borrow().as_slice(), &[6]);
         assert_eq!(
             p1.try_write(Bytes::from_static(b"x")),
@@ -689,7 +683,7 @@ mod tests {
         assert_eq!(h.finished.borrow().len(), 1);
         assert!(h.finished.borrow()[0].status.is_none());
         // Duplicate cancel is a no-op.
-        h.sink.cancel_stream(6);
+        h.sink.cancel_fetch_stream(6);
         assert_eq!(h.finished.borrow().len(), 1);
 
         // Cancel after clean `ResourceComplete` (unread bytes left) omits redundant IPC cancel.
@@ -700,7 +694,7 @@ mod tests {
             FetchStreamManager::on_complete(&h.mgr, 7, ok_status()),
             FetchCompleteOutcome::Deferred
         );
-        h.sink.cancel_stream(7);
+        h.sink.cancel_fetch_stream(7);
         assert_eq!(h.cancelled.borrow().as_slice(), &[6]);
         assert_eq!(h.finished.borrow().len(), 2);
         assert!(h.finished.borrow()[1].status.is_some());
@@ -708,7 +702,7 @@ mod tests {
         // `max_bytes == 0` cancels an active stream and returns `Error`.
         let (mut p3, c3) = ipc::data_pipe::create(8);
         FetchStreamManager::register(&h.mgr, 8, test_head(), c3, false);
-        assert_eq!(h.sink.pull_stream(8, 0), StreamPullResult::Error);
+        assert_eq!(h.sink.pull_fetch_stream(8, 0), StreamPullResult::Error);
         assert_eq!(h.cancelled.borrow().as_slice(), &[6, 8]);
         assert_eq!(
             p3.try_write(Bytes::from_static(b"x")),
@@ -777,14 +771,14 @@ mod tests {
             vec![Bytes::from_static(b"hello")]
         );
         assert_eq!(
-            h.sink.pull_stream(11, 2),
+            h.sink.pull_fetch_stream(11, 2),
             StreamPullResult::Chunk(b"he".to_vec())
         );
         assert_eq!(
-            h.sink.pull_stream(11, 8),
+            h.sink.pull_fetch_stream(11, 8),
             StreamPullResult::Chunk(b"llo".to_vec())
         );
-        assert_eq!(h.sink.pull_stream(11, 8), StreamPullResult::Eof);
+        assert_eq!(h.sink.pull_fetch_stream(11, 8), StreamPullResult::Eof);
         assert_eq!(h.finished.borrow().len(), 1);
 
         // Writer closes after `on_complete`: `drain()` finishes DevTools once.
@@ -807,7 +801,7 @@ mod tests {
             .collect();
         assert_eq!(combined, b"abcd");
         // Cancelling after DevTools completion does not emit cancel IPC or duplicate finish.
-        h.sink.cancel_stream(12);
+        h.sink.cancel_fetch_stream(12);
         assert!(h.cancelled.borrow().is_empty());
         assert_eq!(h.finished.borrow().len(), 2);
     }

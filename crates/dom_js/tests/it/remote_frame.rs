@@ -167,9 +167,11 @@ impl FrameClient for RecordingClient {
         NewWindow::Opened(Box::new(OpenedPage {
             local_token,
             devtools_token,
-            frame_client: Box::new(Self::default()),
-            load_sink: Box::new(NullLoadSink),
-            storage_host: Box::new(NullStorageHost),
+            hosts: dom_api::LocalRootHostBundle {
+                frame_client: Some(Box::new(Self::default())),
+                load_sink: Some(Box::new(NullLoadSink)),
+                input_monitor: None,
+            },
             initial_loader: Some(1),
             focused: true,
             hidden: false,
@@ -223,18 +225,6 @@ impl dom_api::LoadSink for NullLoadSink {
     fn register_blob_url(&self, _: FrameId, _: u64, _: &str, _: &dom::BlobData) {}
     fn revoke_blob_url(&self, _: u64, _: &str) {}
     fn frame_gone(&self, _: FrameId) {}
-}
-
-struct NullStorageHost;
-impl dom_api::StorageHost for NullStorageHost {
-    fn open_storage_area(
-        &self,
-        _: LocalFrameToken,
-        _: dom::StorageKind,
-    ) -> Option<dom_api::OpenedStorageArea> {
-        None
-    }
-    fn storage_changed(&self, _: dom::StorageChange) {}
 }
 
 #[derive(Clone, Default)]
@@ -389,7 +379,10 @@ fn swap_local_to_remote_preserves_iframe_and_routes_owner_changes_with_remote_to
     let layout_log = LayoutLog::default();
     {
         let mut lr = engine.local_root(root).unwrap();
-        lr.set_frame_client(Box::new(client.clone()));
+        lr.bind_hosts(dom_api::LocalRootHostBundle {
+            frame_client: Some(Box::new(client.clone())),
+            ..Default::default()
+        });
         lr.set_layout(Box::new(RecordingLayout {
             log: layout_log.clone(),
         }));
@@ -549,7 +542,10 @@ fn swap_remote_to_local_restores_local_child_in_place_without_create_notificatio
     let layout_log = LayoutLog::default();
     {
         let mut lr = engine.local_root(root).unwrap();
-        lr.set_frame_client(Box::new(client.clone()));
+        lr.bind_hosts(dom_api::LocalRootHostBundle {
+            frame_client: Some(Box::new(client.clone())),
+            ..Default::default()
+        });
         lr.set_layout(Box::new(RecordingLayout {
             log: layout_log.clone(),
         }));
@@ -654,7 +650,10 @@ fn a_child_made_local_again_has_its_parents_capability() {
         engine
             .local_root(root)
             .unwrap()
-            .set_frame_client(Box::new(RecordingClient::default()));
+            .bind_hosts(dom_api::LocalRootHostBundle {
+                frame_client: Some(Box::new(RecordingClient::default())),
+                ..Default::default()
+            });
         let url = "https://a.test/";
         engine
             .create_sandboxed_window(
@@ -721,7 +720,10 @@ fn parent_navigation_detaches_remote_children_and_delete_remote_frame_stays_quie
     engine
         .local_root(root)
         .unwrap()
-        .set_frame_client(Box::new(client.clone()));
+        .bind_hosts(dom_api::LocalRootHostBundle {
+            frame_client: Some(Box::new(client.clone())),
+            ..Default::default()
+        });
 
     let url = "https://a.test/";
     let _ = commit_html(&mut engine, root, url);
@@ -809,11 +811,17 @@ fn subframe_local_root_is_distinct_from_main_frame() {
     engine
         .local_root(main_root)
         .unwrap()
-        .set_frame_client(Box::new(main_client.clone()));
+        .bind_hosts(dom_api::LocalRootHostBundle {
+            frame_client: Some(Box::new(main_client.clone())),
+            ..Default::default()
+        });
     engine
         .local_root(sub_root)
         .unwrap()
-        .set_frame_client(Box::new(sub_client.clone()));
+        .bind_hosts(dom_api::LocalRootHostBundle {
+            frame_client: Some(Box::new(sub_client.clone())),
+            ..Default::default()
+        });
 
     let main_url = "https://a.test/";
     let sub_url = "https://b.test/frame";
@@ -961,7 +969,10 @@ fn remote_frame_surface_id_updates_and_clears_on_crash() {
     engine
         .local_root(root)
         .unwrap()
-        .set_frame_client(Box::new(client.clone()));
+        .bind_hosts(dom_api::LocalRootHostBundle {
+            frame_client: Some(Box::new(client.clone())),
+            ..Default::default()
+        });
     let url = "https://a.test/";
     let _doc = commit_html(&mut engine, root, url);
     run_in(
@@ -1234,7 +1245,10 @@ fn a_local_roots_frames_and_proxies_go_with_it() {
     engine
         .local_root(root)
         .unwrap()
-        .set_frame_client(Box::new(client.clone()));
+        .bind_hosts(dom_api::LocalRootHostBundle {
+            frame_client: Some(Box::new(client.clone())),
+            ..Default::default()
+        });
     let url = "https://a.test/";
     let [direct, nested] = [0x61, 0x62].map(|byte| RemoteFrameToken([byte; 16]));
     // A child frame with a proxy in its document, and a proxy of its own.

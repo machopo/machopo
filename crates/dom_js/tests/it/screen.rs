@@ -600,10 +600,13 @@ fn window_stop_scopes_to_local_subtree_and_cancels_planned_form_navigation() {
     page.engine
         .local_root(top)
         .expect("local root")
-        .set_frame_client(Box::new(StopRecorder {
-            stopped: Rc::clone(&stopped),
-            next_begin: Cell::new(0),
-        }));
+        .bind_hosts(dom_api::LocalRootHostBundle {
+            frame_client: Some(Box::new(StopRecorder {
+                stopped: Rc::clone(&stopped),
+                next_begin: Cell::new(0),
+            })),
+            ..Default::default()
+        });
 
     page.eval(
         "const a = document.createElement('iframe'); \

@@ -7,8 +7,8 @@ use std::time::Instant;
 use dom::NodeId;
 use dom_api::{
     ClassicScript, DevToolsFrameToken, EngineSettings, FetchOrigin, FrameClient, FrameId, LoadSink,
-    LocalFrameToken, NewWindow, NewWindowAsked, OpenedPage, SandboxFlags, ScriptEngine,
-    StorageHost, WorkerEngine, WorkerGlobalHost, WorkerGlobalParams,
+    NewWindow, NewWindowAsked, OpenedPage, SandboxFlags, ScriptEngine, WorkerEngine,
+    WorkerGlobalHost, WorkerGlobalParams,
 };
 use dom_js::{V8Engine, V8WorkerEngine};
 use protocol::RemoteFrameToken;
@@ -58,18 +58,6 @@ impl LoadSink for NullLoadSink {
     fn frame_gone(&self, _: FrameId) {}
 }
 
-struct NullStorageHost;
-impl StorageHost for NullStorageHost {
-    fn open_storage_area(
-        &self,
-        _: LocalFrameToken,
-        _: dom::StorageKind,
-    ) -> Option<dom_api::OpenedStorageArea> {
-        None
-    }
-    fn storage_changed(&self, _: dom::StorageChange) {}
-}
-
 #[derive(Clone, Default)]
 struct OpenClient;
 impl FrameClient for OpenClient {
@@ -93,9 +81,11 @@ impl FrameClient for OpenClient {
         NewWindow::Opened(Box::new(OpenedPage {
             local_token,
             devtools_token,
-            frame_client: Box::new(Self),
-            load_sink: Box::new(NullLoadSink),
-            storage_host: Box::new(NullStorageHost),
+            hosts: dom_api::LocalRootHostBundle {
+                frame_client: Some(Box::new(Self)),
+                load_sink: Some(Box::new(NullLoadSink)),
+                input_monitor: None,
+            },
             initial_loader: Some(99),
             focused: true,
             hidden: false,
@@ -333,7 +323,10 @@ fn origin_agent_cluster_survives_iframe_removal_and_inherits_across_blank_popup_
         popup_engine
             .local_root(root)
             .unwrap()
-            .set_frame_client(Box::new(OpenClient));
+            .bind_hosts(dom_api::LocalRootHostBundle {
+                frame_client: Some(Box::new(OpenClient)),
+                ..Default::default()
+            });
         let url = "https://a.example.test/opener";
         popup_engine
             .create_sandboxed_window(
@@ -372,7 +365,10 @@ fn origin_agent_cluster_survives_iframe_removal_and_inherits_across_blank_popup_
         popup_engine
             .local_root(root)
             .unwrap()
-            .set_frame_client(Box::new(OpenClient));
+            .bind_hosts(dom_api::LocalRootHostBundle {
+                frame_client: Some(Box::new(OpenClient)),
+                ..Default::default()
+            });
         let url = "https://a.example.test/opener";
         let opener = popup_engine
             .create_sandboxed_window(
@@ -423,7 +419,10 @@ fn origin_agent_cluster_survives_iframe_removal_and_inherits_across_blank_popup_
         swap_engine
             .local_root(root)
             .unwrap()
-            .set_frame_client(Box::new(OpenClient));
+            .bind_hosts(dom_api::LocalRootHostBundle {
+                frame_client: Some(Box::new(OpenClient)),
+                ..Default::default()
+            });
         let url = "https://a.example.test/";
         swap_engine
             .create_sandboxed_window(

@@ -321,8 +321,21 @@ pub fn unload_document<H: ScriptHost>(
     host.mutate(|cx| cx.change_unload_counter(document.get(cx.gc), false));
     // It shuts down: the images it used go, but those others use.
     host.mutate(|cx| cx.release_document_images(document.get(cx.gc)));
-    crate::indexed_db::unload_document(host, document);
-    crate::message::unload_document_stream_ports(host, document);
+    let teardown = host.mutate(|cx| {
+        cx.window_of(document.get(cx.gc))
+            .map(|window| cx.teardown_execution_context(cx.window_context(window)))
+    });
+    if let Some(teardown) = teardown {
+        if let Some(scope_id) = teardown.idb_scope_id {
+            host.forget_idb_scope(scope_id);
+            host.send_indexed_db(crate::OutboundIdbRequest::Ready(
+                protocol::indexed_db::IdbHostRequest::ForgetScope { scope_id },
+            ));
+        }
+        for callback_id in teardown.stream_port_callbacks {
+            host.drop_stream_port(callback_id);
+        }
+    }
     Some((start, end))
 }
 
@@ -372,4 +385,166 @@ pub fn report_unhandled_rejection<H: ScriptHost>(
     });
     let target = host.read(|cx| cx.root_target(TargetRef::Window(window.get(cx.gc))));
     dispatch(host, &target, &event)
+}
+
+#[cfg(test)]
+mod tests {
+    use dom::{BroadcastChannelCommand, Dom, EventSourceCommand, WebSocketCommand};
+    use elise::Persistent;
+    use protocol::indexed_db::IdbHostRequest;
+
+    use super::unload_document;
+    use crate::typed::ScriptHost;
+    use crate::{ApiCx, FrameEngine, FrameId, Frames, OutboundIdbRequest, RealmOrigin, WindowRoot};
+
+    struct NoFrames;
+
+    impl FrameEngine for NoFrames {
+        type Frame = ();
+        type Root = ();
+        const OPENS_WINDOWS: bool = false;
+    }
+
+    struct TestHost {
+        dom: Dom,
+        forgotten_scopes: Vec<u64>,
+        sent_idb: Vec<IdbHostRequest>,
+        dropped_stream_ports: Vec<u64>,
+    }
+
+    impl ScriptHost for TestHost {
+        type Engine = NoFrames;
+        type Value = ();
+        type Callback = ();
+        type Lifecycle = ();
+
+        fn with_frames<R>(&mut self, _: impl FnOnce(&mut Frames<NoFrames>, &mut Dom) -> R) -> R {
+            unreachable!()
+        }
+
+        fn script_stack(&mut self) -> Option<std::rc::Rc<str>> {
+            None
+        }
+
+        fn new_root_realms(&mut self) -> Option<()> {
+            None
+        }
+
+        fn create_window_realm(
+            &mut self,
+            _: bool,
+            _: bool,
+            _: Option<&WindowRoot>,
+            _: RealmOrigin,
+        ) -> ((), dom::NodeRoot) {
+            unreachable!()
+        }
+
+        fn realm_made(
+            &mut self,
+            _: &(),
+            _: FrameId,
+            _: bool,
+            _: crate::DevToolsFrameToken,
+            _: &dom::NodeRoot,
+        ) {
+        }
+
+        fn read<R>(&mut self, f: impl for<'gc> FnOnce(&ApiCx<'_, 'gc>) -> R) -> R {
+            self.dom.read(|cx| f(&ApiCx::new(cx)))
+        }
+
+        fn mutate<R>(&mut self, f: impl for<'gc> FnOnce(&ApiCx<'_, 'gc>) -> R) -> R {
+            self.dom.mutate(|cx| f(&ApiCx::new(cx)))
+        }
+
+        fn mutate_storing<R>(
+            &mut self,
+            f: impl for<'gc> FnOnce(&ApiCx<'_, 'gc>, &mut dyn FnMut(&elise::JsEdge, ())) -> R,
+        ) -> R {
+            self.dom.mutate(|cx| f(&ApiCx::new(cx), &mut |_, ()| {}))
+        }
+
+        fn call_listener(&mut self, _: &Persistent<dom::Event>, _: usize) {}
+
+        fn call_timer(&mut self, _: &dom::GlobalRoot, _: &Persistent<dom::Timer>) {}
+
+        fn call_mutation_callback(
+            &mut self,
+            _: &Persistent<dom::MutationObserver>,
+            _: &[Persistent<dom::MutationRecord>],
+        ) {
+        }
+
+        fn match_validity_pattern(
+            &mut self,
+            _: &dom::NodeRoot,
+            _: &dom::PendingPattern,
+        ) -> dom::PatternOutcome {
+            unreachable!()
+        }
+
+        fn forget_idb_scope(&mut self, scope_id: u64) {
+            self.forgotten_scopes.push(scope_id);
+        }
+
+        fn send_indexed_db(&mut self, request: OutboundIdbRequest) {
+            if let OutboundIdbRequest::Ready(req) = request {
+                self.sent_idb.push(req);
+            }
+        }
+
+        fn drop_stream_port(&mut self, callback_id: u64) {
+            self.dropped_stream_ports.push(callback_id);
+        }
+    }
+
+    #[test]
+    fn unload_document_tears_down_transports_idb_and_stream_ports() {
+        let mut host = TestHost {
+            dom: Dom::new(),
+            forgotten_scopes: Vec::new(),
+            sent_idb: Vec::new(),
+            dropped_stream_ports: Vec::new(),
+        };
+        let sink = host.dom.install_recording_sink();
+        let (doc_root, ws_id, es_id, bc_id) = host.dom.mutate(|cx| {
+            let doc = cx.create_document(true);
+            let win = cx.create_window(doc);
+            let ctx = cx.window_context(win);
+            let (_, ws_id) = cx.create_websocket(
+                ctx,
+                "wss://example.test/ws".to_owned(),
+                "https://example.test".to_owned(),
+            );
+            let (_, es_id) =
+                cx.create_event_source(ctx, "https://example.test/sse".to_owned(), false);
+            let (_, bc_id) = cx.create_broadcast_channel(ctx, "room".to_owned(), true);
+            cx.set_idb_scope_id(ctx, 99);
+            let _ = cx.create_stream_port_pair(Some(ctx), 55);
+            (Persistent::new(cx.gc, doc), ws_id, es_id, bc_id.unwrap())
+        });
+
+        assert!(unload_document(&mut host, &doc_root).is_some());
+        assert_eq!(host.forgotten_scopes, vec![99]);
+        assert!(matches!(
+            host.sent_idb.as_slice(),
+            [IdbHostRequest::ForgetScope { scope_id: 99 }]
+        ));
+        assert_eq!(host.dropped_stream_ports, vec![55]);
+        assert_eq!(
+            sink.take_websocket_commands(),
+            vec![WebSocketCommand::Abort { socket_id: ws_id }]
+        );
+        assert_eq!(
+            sink.take_event_source_commands(),
+            vec![EventSourceCommand::Cancel {
+                connection_id: es_id,
+            }]
+        );
+        assert!(matches!(
+            sink.take_broadcast_channel_commands().as_slice(),
+            [BroadcastChannelCommand::Unregister { channel_id }] if *channel_id == bc_id
+        ));
+    }
 }

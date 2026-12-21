@@ -1147,9 +1147,7 @@ impl<'gc> Cx<'_, 'gc> {
         self.changes.discarded_documents.set(true);
         self.ensure_document_data(document).discarded.set(true);
         self.release_document_images(document);
-        self.abort_document_websockets(document);
-        self.abort_document_event_sources(document);
-        self.abort_document_broadcast_channels(document);
+        self.abort_document_transports(document);
     }
 
     /// Whether a document was ever discarded (`is_discarded`).

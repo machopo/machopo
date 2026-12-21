@@ -1,7 +1,7 @@
 # RFC 0257：統一 `dom`／`dom_api` 與 `renderer` 的宿主交握介面（即時推入與批次拉取的分界與整併）
 
 - 開始日期：2026-12-21
-- 狀態：🚧 已排程：2026-12-21（確認決定 `1A`–`5A`，見「已決定的事項」；進度見 `progress.md`）
+- 狀態：✅ 已完成：2026-12-21（進度與驗收見 `progress.md`）
 - 進度和驗收：`progress.md`
 - 細節：無（現況盤點、比較選項、結構版面守衛與 Chromium 對照均收錄於本檔）
 
@@ -49,7 +49,7 @@ RFC 0110 將渲染管線與框架狀態收斂為單一擁有者後，後續各 W
 ### 明確不在範圍內
 
 - **跨行程 IPC 協定與其他 process**：不動 `protocol`、`ipc`、`browser`、`viz`、`compositor`、`net`、`shell`（與 RFC 0250 GPU process 零衝突）。
-- **獨立單一職責的宿主介面**：維持 `FrameLayout`（含經其提供的 `FontLoadingHost`）、`PortBridge`／`MessageCodec`（`Send + Sync` 跨行程 port 橋接）與 `DevToolsQueue`／`DevToolsPage`／`DevToolsObjects` 各自獨立，不強行併入宿主 Bundle。
+- **獨立單一職責的宿主介面**：維持 `FrameLayout`（含經其提供的 `FontLoadingHost`）、`PortBridge`／`MessageCodec`（`Send + Sync` 跨行程 port 橋接 trait 本身維持獨立，其中 `port_bridge` 經 `MainThreadHostBundle::port_bridge` 統一注入）與 `DevToolsQueue`／`DevToolsPage`／`DevToolsObjects` 各自獨立，不強行合併介面。
 - **Worker CSP 網路回報行為變更**：本 RFC 僅於 Worker 端安全 drain `PendingCspReport` 防止記憶體累積，不更動既有網路請求或瀏覽器端 `QueueReport` 授權行為。
 - **`dom_wasm` WIT 擴張與新 Web 平台功能**：`machopo-dom.wit` 維持不變；不變更任何網頁可觀察規範行為（除了修復既有清理漏清）。
 
@@ -82,7 +82,7 @@ Thread 級（Main / DedicatedWorker / SharedWorker 共用）
 │   ├─ task_waker / port_waker / platform_task_waker / console_sink
 │   └─ dom_api 共用窄 trait：IndexedDbSink、StreamSink（BlobRead + FetchStream）、WorkerHost
 ├─ MainThreadHostBundle（ScriptEngine::bind_thread_hosts）
-│   └─ CommonThreadHosts + StorageHost（升格）+ CookieHost + placeholder_waker + agent
+│   └─ CommonThreadHosts + StorageHost（升格）+ CookieHost + port_bridge + placeholder_waker + agent
 └─ WorkerHostBundle（WorkerEngine::bind_hosts）
     └─ CommonThreadHosts + canvas_layout（WorkerGlobalHost 隨 create_global 傳入）
 
@@ -116,7 +116,7 @@ LocalRoot 級（僅主執行緒，bind_local_root_on 與 OpenedRootFactory 共�
 - **`dom::DomRuntimeConfig`**：
   - 收斂跨執行緒／GC finalizer 設定：`websocket_ids: Option<WebSocketIds>`、`broadcast_channel_ids: Option<Arc<AtomicSequenceNumber<u64>>>`、`broadcast_channel_close_hook: Option<BroadcastChannelCloseHook>`，由 `Dom::configure_runtime(&mut self, config: DomRuntimeConfig)` 一次安裝（仍可各欄位按需為 `None`）。
 - **`Storage` 與 `Cookie` 佇列移除**：
-  - `Cx::storage_set` 回傳 `Result<Option<StorageChange>, ()>`（或明確 enum 區分 quota exceeded 與 no-op），`Cx::storage_remove`／`Cx::storage_clear` 回傳 `Option<StorageChange>`，移除 `dom::Changes` 內 `storage` 模組的 `changes` 暫存佇列與 `take_storage_changes`。
+  - `Cx::storage_set` 回傳 `StorageSetResult`（`Changed(StorageChange)`、`Unchanged`、`QuotaExceeded`），`Cx::storage_remove`／`Cx::storage_clear` 回傳 `Option<StorageChange>`，移除 `dom::Changes` 內 `storage` 模組的 `changes` 暫存佇列與 `take_storage_changes`。
   - 移除 `CookieWrite`、`Cx::queue_cookie_write` 與 `Cx::take_cookie_writes`。
   - `dom::Microtasks::STORAGE` 更名為 `Microtasks::STORAGE_LISTENERS`（僅於 `window` 登記 `storage` listener 時置位）；新增 `Microtasks::SCRIPTS`（於 `Cx::queue_script`／`queue_module_script` 時置位）。
 - **單點清理 `Cx::teardown_execution_context(&self, context: Gc<'gc, ExecutionContext>) -> ContextTeardown`**：
@@ -143,11 +143,11 @@ LocalRoot 級（僅主執行緒，bind_local_root_on 與 OpenedRootFactory 共�
   - 維持 per-LocalRoot（帶 `FrameId`、`FetchOrigin`、回傳 `Option<u64>` 與圖片／script／sheet／`frame_gone`）。
   - 移除 `LocalRootData::requests: Vec<FrameRequest>` 與 `ScriptEngine::local_root_take_frame_requests`（無 `LoadSink` 的退路佇列；相關測試改裝輕量 mock `LoadSink`）。
 - **`InputMonitor` 就地更新**：
-  - `PendingUserInputMonitor` 內部改持 `Cell<(DocumentId, NodeId)>`（或透過 `LocalRootWidget` 共用參照），於 LocalRoot 建立時放入 `LocalRootHostBundle` 一次綁定，每次 `commit_navigation`／`show_initial_document` 只更新目前文件 ID，不再呼叫 `set_input_monitor` 或重配 `Box`。
+  - `PendingUserInputMonitor` 內部改持 `DrawnDocumentSlot`（`Rc<Cell<Option<(DocumentId, dom::NodeId)>>>`），於 LocalRoot 建立時放入 `LocalRootHostBundle` 一次綁定，每次 `commit_navigation`／`show_initial_document` 只就地更新 `pending_input_drawn`，不再呼叫 `set_input_monitor` 或重配 `Box`。
 - **3 組 Bundle 與 `WorkerEngine::teardown`**：
   - 定義 `CommonThreadHosts`、`MainThreadHostBundle`、`LocalRootHostBundle`（`OpenedPage` 直接攜帶）、`WorkerHostBundle`（皆實作 `Default` 方便單測以 `..Default::default()` 局部注入）。
-  - `ScriptEngine` 收斂零散 setter 為 `bind_thread_hosts(&mut self, hosts: MainThreadHostBundle)` 與 `local_root_bind_hosts(&mut self, root: FrameId, hosts: LocalRootHostBundle)`（透過 `EngineLocalRoot::bind_hosts` 暴露）；保留具雙向回傳或階段依賴的 `set_port_bridge`、`set_devtools_queue`、`set_layout`、`set_stacks_wanted`。
-  - `WorkerEngine` 收斂 15+ 個零散 `set_*`／`abort_all_*`／`take_canvas_*`／`take_image_bitmap_*` 為 `bind_hosts(&mut self, hosts: WorkerHostBundle)` 與 `teardown(&mut self)`（加上 `take_pending_csp_reports(&mut self) -> Vec<dom::PendingCspReport>` 或 `drain_pending_csp_reports(&mut self)`）。
+  - `ScriptEngine` 收斂零散 setter 為 `bind_thread_hosts(&mut self, hosts: MainThreadHostBundle)` 與 `local_root_bind_hosts(&mut self, root: FrameId, hosts: LocalRootHostBundle)`（透過 `EngineLocalRoot::bind_hosts` 暴露）；保留具雙向回傳或階段依賴的 `set_devtools_queue`、`set_layout`、`set_stacks_wanted`。
+  - `WorkerEngine` 收斂 15+ 個零散 `set_*`／`abort_all_*`／`take_canvas_*`／`take_image_bitmap_*` 為 `bind_hosts(&mut self, hosts: WorkerHostBundle)`、`drain_pending_csp_reports(&mut self)` 與 `teardown(&mut self)`。
 
 ### 3. `dom_js` 與 `dom_wasm` 引擎適配與快取版面守衛（`crates/dom_js`、`crates/dom_wasm`）
 
@@ -158,21 +158,21 @@ LocalRoot 級（僅主執行緒，bind_local_root_on 與 OpenedRootFactory 共�
 - **`dom_wasm` 簡化**（[dom_wasm/src/engine.rs](../../crates/dom_wasm/src/engine.rs)）：
   - `WasmEngine::bind_thread_hosts` 僅取用 `task_waker`、`console_sink`、`user_agent`、`webdriver`（其餘 JS-only 欄位自然 drop）；`local_root_bind_hosts` 僅取用 `frame_client` 與 `load_sink`，移除 10+ 個空方法與無用的 `Dom` Submitter 安裝。
 - **`destroy_local_root` 與 `frames_gone` 清理對齊**（[dom_api/src/frame_ops.rs](../../crates/dom_api/src/frame_ops.rs)、[dom_js/src/frames.rs](../../crates/dom_js/src/frames.rs)）：
-  - `destroy_local_root` 改與 `frames_gone` 共用 frame teardown：先清理 `Frames` 上屬於 `removed` 的 `pending_fullscreen_requests`／`pending_fullscreen_exits`／`pending_storage_access_requests`、透過 `Cx::teardown_execution_context` 取得各 frame 的 `ContextTeardown`，送出 `ForgetScope`、清 `stream_ports`、取消 `blob_reads.pending` 中屬於被銷毀 `ExecutionContext` 的讀取並呼叫 `StreamSink::cancel_blob_read`。
-  - **`swap_local_root_to_remote` 順序不變式**：`swap_local_root_to_remote` 須在 `detach_global`／釋放 `Realm` 前取得舊 root 的 global proxy 交給 `make_remote_window_proxy`；因此 `destroy_local_root` 先做非破壞性資源清理（IDB `ForgetScope`、stream ports、blob reads、pending promises、workers、DOM detach），再由呼叫端選擇直接 `local_root_gone` 或先交接 global proxy 後結束。
-  - `Caches::drop` 同步補齊取消所有剩餘 `blob_reads.pending`。
+  - `destroy_local_root` 與 `frames_gone` 共用 `settle_gone_promises` 清理屬於 `removed` 的待決 fullscreen／storage access promise，並呼叫 `host.realms_gone(&removed)` 透過 `Cx::teardown_execution_context` 取得各 frame 的 `ContextTeardown`，送出 `ForgetScope`、清 `stream_ports`、取消 `blob_reads.pending` 中屬於被銷毀 `ExecutionContext` 的讀取並呼叫 `StreamSink::cancel_blob_read`（同時移除對應 `when_defined` promise resolver）。
+  - **`swap_local_root_to_remote` 順序不變式**：`realms_gone` 不呼叫 `detach_global`，而 `destroy_local_root` 在呼叫 `realms_gone(&removed)` 與 `local_root_gone(root, &data)` 後回傳 `Some(removed)`，讓 `swap_local_root_to_remote` 在丟棄 `removed` 前仍可安全取得舊 root 的 global proxy 交給 `make_remote_window_proxy`。
+  - `HostServices::drop` 同步補齊取消所有剩餘 `blob_reads.pending`。
 
 ### 4. `renderer` 接線統一與 `WorkerRuntime` RAII Guard（`crates/renderer`）
 
-- **主執行緒**（[devtools.rs](../../crates/renderer/src/render_thread/devtools.rs)、[render_thread.rs](../../crates/renderer/src/render_thread.rs)、[documents.rs](../../crates/renderer/src/render_thread/documents.rs)）：
-  - `RendererDomSink` 實作 `dom::DomSink`，直接持有 `crypto_worker`、`canvas_encoder`、`websockets`、`event_sources`、`broadcast_channel` 傳送端（單層 vtable）。
+- **主執行緒**（[devtools.rs](../../crates/renderer/src/render_thread/devtools.rs)、[render_thread.rs](../../crates/renderer/src/render_thread.rs)、[documents.rs](../../crates/renderer/src/render_thread/documents.rs)、[blob.rs](../../crates/renderer/src/blob.rs)）：
+  - `RendererDomSink` 實作 `dom::DomSink`，直接持有 `crypto_worker`、`canvas_encoder`、`websockets`、`event_sources`、`broadcast_channel` 傳送端（單層 vtable）；`RendererIndexedDbSink::boxed` 與 `RendererStreamSink::boxed` 供主執行緒與 Worker 共用。
   - `make_engine` 建構單一 `MainThreadHostBundle`（`wasm == true` 時僅填入 wasm 所需欄位，不浪費配置 JS-only host）呼叫一次 `engine.bind_thread_hosts(...)`。
-  - 抽出單一 `make_local_root_hosts(...) -> LocalRootHostBundle`，供 `bind_local_root_on` 與 `OpenedRootFactory::create_opened_page` 共用；`PendingUserInputMonitor` 支援原地 `set_active_document(document_id, node)`。
+  - 抽出單一 `make_local_root_hosts(...) -> LocalRootHostBundle`，供 `bind_local_root_on` 與 `OpenedRootFactory::create_opened_page` 共用；`PendingUserInputMonitor` 透過 `DrawnDocumentSlot` 就地更新目前繪製文件。
   - 移除 `start_canvas_encodes()`（主執行緒 3 處）與 `handle_frame_requests()` 迴圈（`after_task` 直接呼叫 `active.forget_gone_frames()`）。
 - **Worker 執行緒**（[worker_thread.rs](../../crates/renderer/src/worker_thread.rs)）：
   - 抽出 `WorkerRuntime` 結構體與 `WorkerRuntime::new(...)`：統一建立 `blob_readers`、`websockets`、`event_sources`、`fetch_streams`、`workers`、`WorkerDomSink`（實作 `dom::DomSink`）與 `WorkerHostBundle` 並一次呼叫 `engine.bind_hosts(...)`，徹底消除 `run_dedicated` 與 `run_shared` 約 100 行重複接線。
-  - 以 RAII guard（或 `WorkerRuntime::teardown(&mut self, engine: &mut dyn WorkerEngine)` 搭配 `scope_guard` 模式）包住 `run_dedicated` 與 `run_shared` 的腳本執行與 `run_worker_loop`：任何正常結束、頂層 `self.close()`、語法／模組解析失敗、`shared.stopping()` 早退路徑一律先 `engine.teardown()`、再 `websockets.abort_all()`＋`finish_worker()`、`event_sources.abort_all()`、`drop(begin_frame_sub)`、`workers.terminate_all()`。
-  - `run_worker_loop` 每拍開頭安全 drain `PendingCspReport`（防記憶體累積），並移除原本的 `take_canvas_encodes`／`take_image_bitmap_jobs` 拉取迴圈。
+  - 由 `WorkerRuntime` 持有 `engine`、`begin_frame_sub` 與全部傳輸管理器並實作 `impl Drop for WorkerRuntime` 作為 RAII teardown guard：任何正常結束、頂層 `self.close()`、語法／模組解析失敗或 `shared.stopping()` 早退路徑一律依序執行 `engine.teardown()`、`engine.drain_pending_csp_reports()`、`websockets.abort_all()`＋`websockets.finish_worker()`、`event_sources.abort_all()`、`drop(begin_frame_sub)`、`workers.terminate_all()`。
+  - `run_worker_loop` 每拍呼叫 `engine.drain_pending_csp_reports()` 安全清空 `PendingCspReport`（防記憶體累積），並移除原本的 `take_canvas_encodes`／`take_image_bitmap_jobs` 拉取迴圈。
 
 ### 測試
 
@@ -251,7 +251,7 @@ LocalRoot 級（僅主執行緒，bind_local_root_on 與 OpenedRootFactory 共�
 
 ## 待決定
 
-無（核心設計 5 項均已確認；進入各階段實作前，若有僅限該階段的局部細部命名或測試遷移細節，於該階段開始前單獨確認並補記於「已決定的事項」）。
+無（全案三階段實作與驗收均已完成，見 `progress.md`）。
 
 ## 之後的可能
 

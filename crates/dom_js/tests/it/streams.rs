@@ -1461,7 +1461,7 @@ fn blob_stream_remote_lazy_async_sync_byob_cancel_error_and_gc() {
     use std::sync::Arc;
 
     use dom::{BlobData, RemoteBlob, RemoteBlobId, RemoteBlobPart, RemoteBlobTransport};
-    use dom_api::{BlobPullResult, BlobReadEvent, BlobReadSink};
+    use dom_api::{BlobPullResult, BlobReadEvent, StreamSink};
 
     struct DummyTransport;
     impl RemoteBlobTransport for DummyTransport {
@@ -1482,17 +1482,17 @@ fn blob_stream_remote_lazy_async_sync_byob_cancel_error_and_gc() {
     }
 
     struct MockSink(Rc<RefCell<MockSinkState>>);
-    impl BlobReadSink for MockSink {
-        fn start_read(&self, _: u64, _: RemoteBlob, _: u64, _: u64, _: bool) {}
-        fn start_stream_read(&self, read_id: u64, _: RemoteBlob, offset: u64, len: u64) {
+    impl StreamSink for MockSink {
+        fn start_blob_read(&self, _: u64, _: RemoteBlob, _: u64, _: u64, _: bool) {}
+        fn start_blob_stream_read(&self, read_id: u64, _: RemoteBlob, offset: u64, len: u64) {
             self.0.borrow_mut().starts.push((read_id, offset, len));
         }
-        fn pull_read(&self, read_id: u64, max_bytes: usize) -> BlobPullResult {
+        fn pull_blob_read(&self, read_id: u64, max_bytes: usize) -> BlobPullResult {
             let mut st = self.0.borrow_mut();
             st.pulls.push((read_id, max_bytes));
             st.replies.pop_front().unwrap_or(BlobPullResult::Pending)
         }
-        fn cancel_read(&self, read_id: u64) {
+        fn cancel_blob_read(&self, read_id: u64) {
             self.0.borrow_mut().cancels.push(read_id);
         }
         fn acquire_test_blob(&self, name: &str) -> Option<u64> {
@@ -1507,7 +1507,7 @@ fn blob_stream_remote_lazy_async_sync_byob_cancel_error_and_gc() {
     let state = Rc::new(RefCell::new(MockSinkState::default()));
     let transport: Arc<dyn RemoteBlobTransport> = Arc::new(DummyTransport);
     let mut engine = crate::TestEngine::new(EngineSettings { web_tests: true });
-    engine.set_blob_read_sink(Box::new(MockSink(Rc::clone(&state))));
+    engine.set_stream_sink(Box::new(MockSink(Rc::clone(&state))));
     engine
         .create_window(engine.top_frame(), "https://example.test/", Instant::now())
         .expect("a window");
@@ -2124,7 +2124,7 @@ fn fetch_stream_source_sync_async_byob_abort_gc_and_drop() {
     use std::rc::Rc;
 
     use dom_api::{
-        FetchStreamSink, FetchedResponse, FetchedResponseBody, StreamPullResult, StreamReadEvent,
+        FetchedResponse, FetchedResponseBody, StreamPullResult, StreamReadEvent, StreamSink,
     };
     use protocol::network::ResponseTainting;
 
@@ -2136,8 +2136,8 @@ fn fetch_stream_source_sync_async_byob_abort_gc_and_drop() {
     }
 
     struct MockFetchSink(Rc<RefCell<MockFetchState>>);
-    impl FetchStreamSink for MockFetchSink {
-        fn pull_stream(&self, stream_id: u64, max_bytes: usize) -> StreamPullResult {
+    impl StreamSink for MockFetchSink {
+        fn pull_fetch_stream(&self, stream_id: u64, max_bytes: usize) -> StreamPullResult {
             let mut st = self.0.borrow_mut();
             st.pulls.push((stream_id, max_bytes));
             st.replies
@@ -2146,7 +2146,7 @@ fn fetch_stream_source_sync_async_byob_abort_gc_and_drop() {
                 .unwrap_or(StreamPullResult::Pending)
         }
 
-        fn cancel_stream(&self, stream_id: u64) {
+        fn cancel_fetch_stream(&self, stream_id: u64) {
             self.0.borrow_mut().cancels.push(stream_id);
         }
     }
@@ -2155,7 +2155,7 @@ fn fetch_stream_source_sync_async_byob_abort_gc_and_drop() {
     let load_sink = crate::fetch::Sink::default();
     let stream_state = Rc::new(RefCell::new(MockFetchState::default()));
     engine.set_load_sink(Box::new(load_sink.clone()));
-    engine.set_fetch_stream_sink(Box::new(MockFetchSink(Rc::clone(&stream_state))));
+    engine.set_stream_sink(Box::new(MockFetchSink(Rc::clone(&stream_state))));
     engine
         .create_window(engine.top_frame(), "https://example.test/", Instant::now())
         .expect("a window");
@@ -2320,24 +2320,24 @@ fn fetch_stream_source_sync_async_byob_abort_gc_and_drop() {
 #[test]
 fn a_fetch_body_that_comes_after_read_settles_its_promise_in_script() {
     use dom_api::{
-        FetchStreamSink, FetchedResponse, FetchedResponseBody, StreamPullResult, StreamReadEvent,
+        FetchedResponse, FetchedResponseBody, StreamPullResult, StreamReadEvent, StreamSink,
     };
     use protocol::network::ResponseTainting;
 
     /// A body that has nothing yet whenever it is pulled.
     struct Late;
-    impl FetchStreamSink for Late {
-        fn pull_stream(&self, _: u64, _: usize) -> StreamPullResult {
+    impl StreamSink for Late {
+        fn pull_fetch_stream(&self, _: u64, _: usize) -> StreamPullResult {
             StreamPullResult::Pending
         }
 
-        fn cancel_stream(&self, _: u64) {}
+        fn cancel_fetch_stream(&self, _: u64) {}
     }
 
     let mut engine = crate::TestEngine::new(EngineSettings { web_tests: true });
     let load_sink = crate::fetch::Sink::default();
     engine.set_load_sink(Box::new(load_sink.clone()));
-    engine.set_fetch_stream_sink(Box::new(Late));
+    engine.set_stream_sink(Box::new(Late));
     engine
         .create_window(engine.top_frame(), "https://example.test/", Instant::now())
         .expect("a window");

@@ -52,12 +52,19 @@ fn read_log(engine: &mut crate::TestEngine) -> String {
         .unwrap_or_else(|| "<no harness result>".to_owned())
 }
 
+struct WebSocketRecorder(Rc<RefCell<Vec<WebSocketCommand>>>);
+
+impl dom::DomSink for WebSocketRecorder {
+    fn submit_websocket(&self, command: WebSocketCommand) {
+        self.0.borrow_mut().push(command);
+    }
+}
+
 fn attach_recorder(engine: &mut crate::TestEngine) -> Rc<RefCell<Vec<WebSocketCommand>>> {
     let commands = Rc::new(RefCell::new(Vec::new()));
-    let sink = Rc::clone(&commands);
     engine
         .dom_mut()
-        .set_websocket_submitter(Box::new(move |cmd| sink.borrow_mut().push(cmd)));
+        .set_sink(Box::new(WebSocketRecorder(Rc::clone(&commands))));
     commands
 }
 
@@ -68,6 +75,7 @@ fn surface_exposure_close_event_and_non_serializable() {
         ("https://example.test/index.html", true),
     ] {
         let mut engine = new_window(url, secure, false);
+        let dom_sink = engine.dom_mut().install_recording_sink();
         eval(
             &mut engine,
             r#"
@@ -126,8 +134,7 @@ fn surface_exposure_close_event_and_non_serializable() {
             read_log(&mut engine),
             "function,function,0,1,2,3,0,1,2,3 | true,true,close,false,false,false,false,0, | true,true,true,true,4001,true | DataCloneError | DataCloneError"
         );
-        // Without an installed submitter, commands accumulate in the fallback DOM queue.
-        let queued = engine.dom_mut().take_websocket_commands();
+        let queued = dom_sink.take_websocket_commands();
         assert!(matches!(
             queued.as_slice(),
             [WebSocketCommand::Open { url, protocols, .. }]
@@ -652,12 +659,20 @@ fn exposed_and_functional_in_dedicated_and_shared_workers_even_when_insecure() {
     for kind in [dom::WorkerKind::Dedicated, dom::WorkerKind::Shared] {
         let mut engine = V8WorkerEngine::new(EngineSettings { web_tests: true }, kind);
         let ids = std::sync::Arc::clone(&shared_ids);
-        engine.set_websocket_ids(Box::new(move || ids.get_next()));
         let tokens = dom::TaskTokens::default();
-        engine.set_task_waker(tokens.waker());
         let commands = Rc::new(RefCell::new(Vec::<WebSocketCommand>::new()));
-        let sink = Rc::clone(&commands);
-        engine.set_websocket_submitter(Box::new(move |cmd| sink.borrow_mut().push(cmd)));
+        engine.bind_hosts(dom_api::WorkerHostBundle {
+            common: dom_api::CommonThreadHosts {
+                task_waker: Some(tokens.waker()),
+                dom_sink: Some(Box::new(WebSocketRecorder(Rc::clone(&commands)))),
+                dom_runtime: Some(dom::DomRuntimeConfig {
+                    websocket_ids: Some(Box::new(move || ids.get_next())),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
         let url = url::Url::parse("http://worker.test/w.js").unwrap();
         engine.create_global(
             dom_api::WorkerGlobalParams {
@@ -735,7 +750,7 @@ fn exposed_and_functional_in_dedicated_and_shared_workers_even_when_insecure() {
             "kind={kind:?}"
         );
         commands.borrow_mut().clear();
-        engine.abort_all_websockets();
+        engine.teardown();
         assert_eq!(
             *commands.borrow(),
             vec![WebSocketCommand::Abort { socket_id }]

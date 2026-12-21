@@ -192,14 +192,6 @@ impl RenderThread {
         }
         self.thread.engine_is_wasm = wasm;
         let mut engine = make_engine(&self.thread);
-        // The engine's ports leave and enter the process through the
-        // renderer's bridge, which passes their messages on with its codec.
-        if let (Some(bridge), Some(codec)) =
-            (self.thread.scheduler.port_bridge(), engine.message_codec())
-        {
-            bridge.set_codec(codec);
-            engine.set_port_bridge(bridge.clone());
-        }
         for page in &mut self.pages {
             let id = engine.create_page();
             page.page_id = Some(id);
@@ -654,9 +646,52 @@ impl ActiveRoot<'_> {
     }
 }
 
+/// Single-layer [`dom::DomSink`] for the renderer main thread, forwarding
+/// off-thread jobs and transport commands directly to the main thread's
+/// managers and process-wide worker pools.
+struct RendererDomSink {
+    crypto_worker: Arc<crate::crypto_worker::CryptoWorker>,
+    canvas_encoder: Arc<crate::canvas_encoder::CanvasEncoder>,
+    websockets: Rc<RefCell<crate::websocket::WebSocketManager>>,
+    event_sources: Rc<RefCell<crate::eventsource::EventSourceManager>>,
+    to_browser: BrowserSender,
+    blob_transport: Arc<crate::blob::RendererBlobTransport>,
+}
+
+impl dom::DomSink for RendererDomSink {
+    fn submit_crypto(&self, job: webcrypto::CryptoJob) {
+        self.crypto_worker.submit_main(job);
+    }
+
+    fn submit_websocket(&self, command: dom::WebSocketCommand) {
+        self.websockets.borrow_mut().handle_command(command);
+    }
+
+    fn submit_event_source(&self, command: dom::EventSourceCommand) {
+        self.event_sources.borrow_mut().handle_command(command);
+    }
+
+    fn submit_broadcast_channel(&self, command: dom::BroadcastChannelCommand) {
+        crate::broadcast_channel::handle_command(
+            &self.to_browser,
+            &self.blob_transport,
+            None,
+            command,
+        );
+    }
+
+    fn submit_canvas_encode(&self, encode: dom::CanvasEncode) {
+        self.canvas_encoder.send(encode);
+    }
+
+    fn submit_image_bitmap_job(&self, job: dom::ImageBitmapJob) {
+        self.canvas_encoder.send_bitmap(job);
+    }
+}
+
 /// Creates the renderer's script engine (`make_engine`) wired to process-level
-/// services (`MainThreadScheduler`, `RendererCookieHost`, `Workers`,
-/// `DevToolsQueueHandle`).
+/// services via a single [`dom_api::MainThreadHostBundle`] (skipping JS-only
+/// hosts when the engine is wasm).
 fn make_engine(thread: &ThreadState) -> Box<dyn ScriptEngine> {
     let make = thread
         .script_engine
@@ -669,68 +704,71 @@ fn make_engine(thread: &ThreadState) -> Box<dyn ScriptEngine> {
     if let Some(terminator) = &thread.terminator {
         terminator.set(engine.terminator());
     }
-    engine.set_platform_task_waker(thread.scheduler.platform_task_waker());
-    engine
-        .dom_mut()
-        .set_task_waker(thread.scheduler.dom_task_waker());
-    engine
-        .dom_mut()
-        .set_crypto_submitter(thread.crypto_worker.main_submitter());
-    engine
-        .dom_mut()
-        .set_websocket_ids(thread.blob_transport.websocket_ids());
-    engine
-        .dom_mut()
-        .set_websocket_submitter(crate::websocket::WebSocketManager::submitter(
-            &thread.websockets,
+    let port_bridge = if !thread.engine_is_wasm {
+        thread.scheduler.port_bridge().and_then(|bridge| {
+            let codec = engine.message_codec()?;
+            bridge.set_codec(codec);
+            Some(Arc::clone(bridge) as Arc<dyn dom_api::PortBridge>)
+        })
+    } else {
+        None
+    };
+    let mut bundle = dom_api::MainThreadHostBundle {
+        common: dom_api::CommonThreadHosts {
+            task_waker: Some(thread.scheduler.dom_task_waker()),
+            console_sink: Some(Box::new(|message| {
+                let kind = if message.uncaught {
+                    "uncaught"
+                } else {
+                    "console"
+                };
+                super::print_console(kind, &message.text, &message.url, message.line)
+            })),
+            ..Default::default()
+        },
+        user_agent: Some(thread.user_agent.to_string()),
+        webdriver: Some(thread.automation),
+        ..Default::default()
+    };
+    if !thread.engine_is_wasm {
+        bundle.common.port_waker = Some(thread.scheduler.port_waker());
+        bundle.common.platform_task_waker = Some(thread.scheduler.platform_task_waker());
+        bundle.common.dom_sink = Some(Box::new(RendererDomSink {
+            crypto_worker: Arc::clone(&thread.crypto_worker),
+            canvas_encoder: Arc::clone(&thread.canvas_encoder),
+            websockets: Rc::clone(&thread.websockets),
+            event_sources: Rc::clone(&thread.event_sources),
+            to_browser: thread.process_to_browser.clone(),
+            blob_transport: Arc::clone(&thread.blob_transport),
+        }));
+        bundle.common.dom_runtime = Some(dom::DomRuntimeConfig {
+            websocket_ids: Some(thread.blob_transport.websocket_ids()),
+            broadcast_channel_ids: Some(thread.blob_transport.broadcast_channel_ids()),
+            broadcast_channel_close_hook: Some(crate::broadcast_channel::close_hook(
+                thread.process_to_browser.clone(),
+            )),
+        });
+        bundle.common.worker_host = Some(thread.workers.host());
+        bundle.common.indexed_db_sink = Some(crate::blob::RendererIndexedDbSink::boxed(
+            &thread.idb_throttle,
         ));
-    engine
-        .dom_mut()
-        .set_event_source_submitter(crate::eventsource::EventSourceManager::submitter(
-            &thread.event_sources,
+        bundle.common.indexed_db_ids = Some(thread.blob_transport.indexed_db_ids());
+        bundle.common.stream_sink = Some(crate::blob::RendererStreamSink::boxed(
+            &thread.blob_readers,
+            &thread.fetch_streams,
         ));
-    engine
-        .dom_mut()
-        .set_broadcast_channel_id_counter(thread.blob_transport.broadcast_channel_ids());
-    engine
-        .dom_mut()
-        .set_broadcast_channel_submitter(crate::broadcast_channel::submitter(
-            thread.process_to_browser.clone(),
-            Arc::clone(&thread.blob_transport),
-            None,
-        ));
-    engine
-        .dom_mut()
-        .set_broadcast_channel_close_hook(crate::broadcast_channel::close_hook(
-            thread.process_to_browser.clone(),
-        ));
-    engine.set_cookie_host(Box::new(super::documents::RendererCookieHost {
-        to_browser: thread.process_to_browser.clone(),
-        scheduler: thread.scheduler.clone(),
-    }));
-    engine.set_indexed_db_sink(Box::new(super::documents::RendererIndexedDbSink {
-        throttle: Rc::clone(&thread.idb_throttle),
-    }));
-    engine.set_indexed_db_ids(thread.blob_transport.indexed_db_ids());
-    engine.set_blob_read_sink(crate::blob::BlobReaderManager::sink(&thread.blob_readers));
-    engine.set_fetch_stream_sink(crate::fetch_stream::FetchStreamManager::sink(
-        &thread.fetch_streams,
-    ));
-    engine
-        .dom_mut()
-        .set_agent(&thread.user_agent, thread.automation);
-    engine.set_worker_host(thread.workers.host());
-    engine
-        .dom_mut()
-        .set_placeholder_waker(thread.scheduler.placeholder_waker());
-    engine.set_console_sink(Box::new(|message| {
-        let kind = if message.uncaught {
-            "uncaught"
-        } else {
-            "console"
-        };
-        super::print_console(kind, &message.text, &message.url, message.line)
-    }));
+        bundle.storage_host = Some(Box::new(super::documents::RendererStorageHost {
+            to_browser: thread.process_to_browser.clone(),
+            scheduler: thread.scheduler.clone(),
+        }));
+        bundle.cookie_host = Some(Box::new(super::documents::RendererCookieHost {
+            to_browser: thread.process_to_browser.clone(),
+            scheduler: thread.scheduler.clone(),
+        }));
+        bundle.port_bridge = port_bridge;
+        bundle.placeholder_waker = Some(thread.scheduler.placeholder_waker());
+    }
+    engine.bind_thread_hosts(bundle);
     let interrupter = engine.set_devtools_queue(Box::new(DevToolsQueueHandle {
         scheduler: thread.scheduler.clone(),
         views: thread.devtools_views.clone(),
@@ -741,9 +779,63 @@ fn make_engine(thread: &ThreadState) -> Box<dyn ScriptEngine> {
     engine
 }
 
-/// Attaches a local root's per-root sinks (`LoadSink`, `FrameClient`,
-/// `StorageHost`) and any already-attached DevTools sessions onto its engine
-/// local root.
+/// Builds the per-local-root host bundle (`LoadSink`, `FrameClient`,
+/// `InputMonitor`), shared by [`bind_local_root_on`] and
+/// [`super::OpenedRootFactory::create_opened_page`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "assembles the three per-local-root host adapters from shared renderer handles"
+)]
+pub(super) fn make_local_root_hosts(
+    local_root: LocalFrameToken,
+    is_main_frame: bool,
+    to_browser: BrowserSender,
+    scheduler: Arc<MainThreadScheduler>,
+    request_urls: crate::loader::RequestUrls,
+    blob_urls: crate::loader::BlobUrls,
+    xhr_streams: super::documents::XhrStreams,
+    page_agent: Rc<super::page_agent::PageAgent>,
+    dom_agent: Rc<super::dom_agent::DomAgent>,
+    network_agent: Rc<super::network_agent::NetworkAgent>,
+    own_history_entries: super::OwnHistoryEntries,
+    opened_roots: Rc<super::OpenedRootFactory>,
+    pending_input: crate::pending_user_input::PendingUserInput,
+    pending_input_drawn: crate::pending_user_input::DrawnDocumentSlot,
+) -> dom_api::LocalRootHostBundle {
+    dom_api::LocalRootHostBundle {
+        load_sink: Some(Box::new(super::documents::RendererLoadSink {
+            local_root,
+            to_browser: to_browser.clone(),
+            scheduler: scheduler.clone(),
+            request_urls,
+            blob_urls,
+            network_agent: network_agent.clone(),
+            xhr_streams,
+        })),
+        frame_client: Some(Box::new(super::documents::RendererFrameClient {
+            local_root,
+            is_main_frame,
+            to_browser,
+            page_agent,
+            dom_agent,
+            network_agent,
+            scheduler,
+            own_history_entries,
+            opened_roots,
+            last_sent_name: Default::default(),
+            non_empty_srcdocs: Default::default(),
+        })),
+        input_monitor: Some(Box::new(
+            crate::pending_user_input::PendingUserInputMonitor::new(
+                pending_input,
+                pending_input_drawn,
+            ),
+        )),
+    }
+}
+
+/// Attaches a local root's per-root hosts (`LocalRootHostBundle`) and any
+/// already-attached DevTools sessions onto its engine local root.
 fn bind_local_root_on(
     engine: &mut dyn ScriptEngine,
     root: &LocalRootWidget,
@@ -754,33 +846,22 @@ fn bind_local_root_on(
     let Some(mut lr) = engine.local_root(root_frame) else {
         return;
     };
-    lr.set_load_sink(Box::new(super::documents::RendererLoadSink {
-        local_root: root.token,
-        to_browser: root.to_browser.clone(),
-        scheduler: thread.scheduler.clone(),
-        request_urls: thread.request_urls.clone(),
-        blob_urls: thread.blob_urls.clone(),
-        network_agent: root.network_agent.clone(),
-        xhr_streams: thread.xhr_streams.clone(),
-    }));
-    lr.set_frame_client(Box::new(super::documents::RendererFrameClient {
-        local_root: root.token,
-        is_main_frame: root.is_main_frame,
-        to_browser: root.to_browser.clone(),
-        page_agent: root.page_agent.clone(),
-        dom_agent: root.dom_agent.clone(),
-        network_agent: root.network_agent.clone(),
-        scheduler: thread.scheduler.clone(),
-        own_history_entries: page.own_history_entries.clone(),
-        opened_roots: Rc::clone(&thread.opened_roots),
-        last_sent_name: Default::default(),
-        non_empty_srcdocs: Default::default(),
-    }));
-    lr.set_storage_host(Box::new(super::documents::RendererStorageHost {
-        local_root: root.token,
-        to_browser: root.to_browser.clone(),
-        scheduler: thread.scheduler.clone(),
-    }));
+    lr.bind_hosts(make_local_root_hosts(
+        root.token,
+        root.is_main_frame,
+        root.to_browser.clone(),
+        thread.scheduler.clone(),
+        thread.request_urls.clone(),
+        thread.blob_urls.clone(),
+        thread.xhr_streams.clone(),
+        root.page_agent.clone(),
+        root.dom_agent.clone(),
+        root.network_agent.clone(),
+        page.own_history_entries.clone(),
+        Rc::clone(&thread.opened_roots),
+        root.pending_input.clone(),
+        Rc::clone(&root.pending_input_drawn),
+    ));
     for session in &root.devtools_sessions {
         let state = root.devtools_states.engine(session);
         lr.devtools_attach(
@@ -1395,5 +1476,100 @@ mod tests {
                         .decode()
                         .is_ok_and(|p| p.engine.as_deref() == Some(&[1, 2, 3][..]))
         ));
+    }
+
+    #[test]
+    fn renderer_dom_sink_dispatches_canvas_encode_and_image_bitmap_immediately() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use canvas::bitmap::{ImageBitmapOptions, ImageBitmapSourceData};
+        use canvas::export::{ExportBitmap, ImageEncoding};
+
+        use super::{BrowserSender, MainThreadScheduler, MainThreadTask, TaskQueues};
+
+        let scheduler = Arc::new(MainThreadScheduler::default());
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let to_browser = BrowserSender::from(tx);
+        let blob_transport = Arc::new(crate::blob::RendererBlobTransport::new(
+            to_browser.clone(),
+            Arc::new(protocol::request::RequestIds::default()),
+        ));
+        let blob_readers = crate::blob::BlobReaderManager::new(
+            Arc::clone(&blob_transport),
+            None,
+            Arc::new(|_| {}),
+            Box::new(|_, _| {}),
+        );
+        let websockets = crate::websocket::WebSocketManager::new(
+            to_browser.clone(),
+            blob_readers,
+            None,
+            Arc::new(|| {}),
+        );
+        let event_sources = crate::eventsource::EventSourceManager::new(
+            to_browser.clone(),
+            None,
+            Box::new(|| 1),
+            Arc::new(|_| {}),
+            Box::new(|| {}),
+        );
+        let sink = super::RendererDomSink {
+            crypto_worker: Arc::new(crate::crypto_worker::CryptoWorker::new(Arc::clone(
+                &scheduler,
+            ))),
+            canvas_encoder: Arc::new(crate::canvas_encoder::CanvasEncoder::new(Arc::clone(
+                &scheduler,
+            ))),
+            websockets,
+            event_sources,
+            to_browser,
+            blob_transport,
+        };
+
+        let mut dom = dom::Dom::new();
+        dom.set_sink(Box::new(sink));
+        dom.mutate(|cx| {
+            let doc = cx.create_document(true);
+            let win = cx.create_window(doc);
+            let ctx = cx.window_context(win);
+            let bitmap = ExportBitmap {
+                size: (1, 1),
+                pixels: gfx::ImageData::decoded(gfx::Size::new(1, 1), vec![255, 0, 0, 255]),
+                opaque: true,
+            };
+            let _ = cx.request_offscreen_canvas_blob(ctx, Some(bitmap), ImageEncoding::Png);
+            let _ = cx.request_image_bitmap(
+                ctx,
+                ImageBitmapSourceData::Blank {
+                    size: (2, 2),
+                    background: [0, 0, 0, 255],
+                    origin_clean: true,
+                },
+                ImageBitmapOptions::default(),
+            );
+        });
+
+        let mut got_encoded = false;
+        let mut got_bitmap = false;
+        for _ in 0..2 {
+            let task = scheduler
+                .next(TaskQueues::ALL, Some(Duration::from_secs(5)))
+                .expect("canvas job completes immediately without after_task drain");
+            match task {
+                MainThreadTask::CanvasEncoded { id, file } => {
+                    assert_eq!(id, 1);
+                    assert!(file.is_some_and(|bytes| !bytes.is_empty()));
+                    got_encoded = true;
+                }
+                MainThreadTask::ImageBitmapReady { id, bitmap } => {
+                    assert_eq!(id, 1);
+                    assert_eq!(bitmap.map(|b| b.size), Some((2, 2)));
+                    got_bitmap = true;
+                }
+                _ => panic!("unexpected main thread task"),
+            }
+        }
+        assert!(got_encoded && got_bitmap);
     }
 }

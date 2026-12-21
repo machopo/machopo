@@ -34,7 +34,6 @@ fn engine(urls: &[&str]) -> (crate::TestEngine, Vec<FrameId>) {
             &format!("var f{index} = document.body.appendChild(document.createElement('iframe'));"),
         );
     }
-    engine.take_frame_requests();
     let frames = crate::child_frames(&mut engine);
     for (&frame, url) in frames.iter().zip(urls) {
         engine
@@ -368,7 +367,6 @@ fn a_childs_location_navigates_it() {
         "f0.contentWindow.history.pushState(null, ''); log.push(history.length);",
     );
     assert_eq!(log(&mut engine), "2");
-    engine.take_frame_requests();
     run(&mut engine, "location.href = 'l.html';");
     let top = engine.top_frame();
     assert_eq!(

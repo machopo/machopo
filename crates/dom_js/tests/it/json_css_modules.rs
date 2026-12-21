@@ -131,7 +131,10 @@ impl ParsedPage {
         engine
             .local_root(frame)
             .expect("local root")
-            .set_load_sink(Box::new(sink.clone()));
+            .bind_hosts(dom_api::LocalRootHostBundle {
+                load_sink: Some(Box::new(sink.clone())),
+                ..Default::default()
+            });
         let document = engine
             .create_window(frame, url, Instant::now())
             .expect("window");
@@ -683,7 +686,13 @@ fn worker_supports_json_modules_and_enforces_connect_src_csp() {
         dom::WorkerKind::Dedicated,
     );
     let tokens = dom::TaskTokens::new();
-    engine.set_task_waker(tokens.waker());
+    engine.bind_hosts(dom_api::WorkerHostBundle {
+        common: dom_api::CommonThreadHosts {
+            task_waker: Some(tokens.waker()),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
     engine.create_global(
         dom_api::WorkerGlobalParams {
             url: worker_url.clone(),
@@ -1148,7 +1157,13 @@ fn worker_forbids_static_css_module_without_fetching() {
         dom::WorkerKind::Dedicated,
     );
     let tokens = dom::TaskTokens::new();
-    engine.set_task_waker(tokens.waker());
+    engine.bind_hosts(dom_api::WorkerHostBundle {
+        common: dom_api::CommonThreadHosts {
+            task_waker: Some(tokens.waker()),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
     engine.create_global(
         dom_api::WorkerGlobalParams {
             url: worker_url.clone(),

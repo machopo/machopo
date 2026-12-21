@@ -10,8 +10,8 @@ use dom::{Dom, NodeId, NodeRoot};
 use elise::Persistent;
 
 use crate::{
-    DevToolsFrameToken, FrameId, FrameReplicationState, FrameRequest, FrameToken, LocalFrameToken,
-    PageId, RemoteFrameInfo, RemoteFrameInit, RemoteFrameToken,
+    DevToolsFrameToken, FrameId, FrameReplicationState, FrameToken, LocalFrameToken, PageId,
+    RemoteFrameInfo, RemoteFrameInit, RemoteFrameToken,
 };
 
 /// What an engine keeps of its own with each record (Blink's
@@ -55,14 +55,10 @@ pub struct LocalRootData<E: FrameEngine> {
     pub event_handler: crate::EventHandler,
     /// Snapshot of this local root's documents during a rendering update.
     pub rendering_documents: Option<Vec<NodeId>>,
-    /// Queued host requests when no `LoadSink` is installed.
-    pub requests: Vec<FrameRequest>,
     /// What sends the loads script asks for in this local root's subtree.
     pub load_sink: Option<Box<dyn crate::LoadSink>>,
     /// What is told of this local root's child frames and navigations.
     pub client: Option<Box<dyn crate::FrameClient>>,
-    /// What opens `localStorage` / `sessionStorage` for this local root.
-    pub storage_host: Option<Box<dyn crate::StorageHost>>,
     /// What answers `isInputPending()` for this local root.
     pub input_monitor: Option<Box<dyn crate::InputMonitor>>,
     /// Whether a child frame in this local root was created or detached since
@@ -349,10 +345,8 @@ impl<E: FrameEngine> Frames<E> {
                 engine,
                 event_handler: crate::EventHandler::default(),
                 rendering_documents: None,
-                requests: Vec::new(),
                 load_sink: None,
                 client: None,
-                storage_host: None,
                 input_monitor: None,
                 changed: false,
             },

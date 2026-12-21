@@ -192,7 +192,15 @@ fn worker_with(
     content_security_policies: std::sync::Arc<[site::csp::Policy]>,
 ) -> (V8WorkerEngine, Rc<RefCell<Sent>>) {
     let mut engine = V8WorkerEngine::new(EngineSettings { web_tests: true }, kind);
-    TOKENS.with(|tokens| engine.set_task_waker(tokens.waker()));
+    TOKENS.with(|tokens| {
+        engine.bind_hosts(dom_api::WorkerHostBundle {
+            common: dom_api::CommonThreadHosts {
+                task_waker: Some(tokens.waker()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    });
     let sent = Rc::new(RefCell::new(Sent::default()));
     let url = url::Url::parse(url).unwrap();
     engine.create_global(
@@ -610,7 +618,15 @@ fn a_workers_global_has_its_policies_and_hands_them_to_the_workers_it_starts() {
         EngineSettings { web_tests: true },
         dom::WorkerKind::Dedicated,
     );
-    TOKENS.with(|tokens| engine.set_task_waker(tokens.waker()));
+    TOKENS.with(|tokens| {
+        engine.bind_hosts(dom_api::WorkerHostBundle {
+            common: dom_api::CommonThreadHosts {
+                task_waker: Some(tokens.waker()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    });
     let url = url::Url::parse("https://example.test/w.js").unwrap();
     engine.create_global(
         dom_api::WorkerGlobalParams {
@@ -633,7 +649,13 @@ fn a_workers_global_has_its_policies_and_hands_them_to_the_workers_it_starts() {
         Box::new(Host(Rc::default())),
     );
     let nested = Rc::new(Workers::default());
-    engine.set_worker_host(Box::new(OwnerHost(nested.clone())));
+    engine.bind_hosts(dom_api::WorkerHostBundle {
+        common: dom_api::CommonThreadHosts {
+            worker_host: Some(Box::new(OwnerHost(nested.clone()))),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
     run(&mut engine, "globalThis.child = new Worker('child.js');");
     let asked = nested.asked.borrow();
     let [Asked::Start(start)] = asked.as_slice() else {
@@ -1434,7 +1456,13 @@ fn shared_worker_global_scope_and_connect_event() {
     // Uncaught errors from a nested dedicated Worker report on the
     // SharedWorkerGlobalScope without propagating out to `host.report_error`.
     let nested = Rc::new(Workers::default());
-    engine.set_worker_host(Box::new(OwnerHost(nested)));
+    engine.bind_hosts(dom_api::WorkerHostBundle {
+        common: dom_api::CommonThreadHosts {
+            worker_host: Some(Box::new(OwnerHost(nested))),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
     run(&mut engine, "globalThis.child = new Worker('child.js');");
     engine.worker_error(
         1,
@@ -1589,7 +1617,15 @@ fn workers_expose_is_secure_context_and_random_uuid_by_flag() {
     for kind in [dom::WorkerKind::Dedicated, dom::WorkerKind::Shared] {
         for (secure, expected) in [(true, "true,true,36,false"), (false, "false,false,0,false")] {
             let mut engine = V8WorkerEngine::new(EngineSettings { web_tests: true }, kind);
-            TOKENS.with(|tokens| engine.set_task_waker(tokens.waker()));
+            TOKENS.with(|tokens| {
+                engine.bind_hosts(dom_api::WorkerHostBundle {
+                    common: dom_api::CommonThreadHosts {
+                        task_waker: Some(tokens.waker()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            });
             let sent = Rc::new(RefCell::new(Sent::default()));
             let url = url::Url::parse("https://example.test/w.js").unwrap();
             engine.create_global(
@@ -1631,7 +1667,15 @@ fn dedicated_worker_animation_frames_semantics_and_shared_worker_omission() {
     // `SharedWorkerGlobalScope` must NOT expose `AnimationFrameProvider`.
     let mut shared =
         V8WorkerEngine::new(EngineSettings { web_tests: true }, dom::WorkerKind::Shared);
-    TOKENS.with(|tokens| shared.set_task_waker(tokens.waker()));
+    TOKENS.with(|tokens| {
+        shared.bind_hosts(dom_api::WorkerHostBundle {
+            common: dom_api::CommonThreadHosts {
+                task_waker: Some(tokens.waker()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    });
     let shared_sent = Rc::new(RefCell::new(Sent::default()));
     let url = url::Url::parse("https://example.test/sw.js").unwrap();
     shared.create_global(
@@ -2026,11 +2070,16 @@ fn a_workers_browser_found_violations_are_told_at_its_global() {
     use site::csp::{FetchMetadata, RequestDestination};
 
     let (mut engine, _) = worker_with_policy("connect-src 'self'; worker-src 'self'");
-    let commands = Rc::new(RefCell::new(Vec::new()));
-    let sink = Rc::clone(&commands);
-    engine.set_event_source_submitter(Box::new(move |command| sink.borrow_mut().push(command)));
+    let dom_sink = dom::RecordingDomSink::new();
     let nested = Rc::new(Workers::default());
-    engine.set_worker_host(Box::new(OwnerHost(nested.clone())));
+    engine.bind_hosts(dom_api::WorkerHostBundle {
+        common: dom_api::CommonThreadHosts {
+            dom_sink: Some(Box::new(Rc::clone(&dom_sink))),
+            worker_host: Some(Box::new(OwnerHost(nested.clone()))),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
     assert_eq!(
         result(
             &mut engine,
@@ -2042,11 +2091,11 @@ fn a_workers_browser_found_violations_are_told_at_its_global() {
         ),
         "made"
     );
-    let connection = commands
-        .borrow()
-        .iter()
+    let connection = dom_sink
+        .take_event_source_commands()
+        .into_iter()
         .find_map(|command| match command {
-            dom::EventSourceCommand::Connect { connection_id, .. } => Some(*connection_id),
+            dom::EventSourceCommand::Connect { connection_id, .. } => Some(connection_id),
             _ => None,
         })
         .expect("its connection");
@@ -2155,4 +2204,195 @@ fn a_workers_strings_are_asked_of_its_own_policies() {
 
     let (mut engine, _) = worker_with_policy("img-src 'none'");
     assert_eq!(result(&mut engine, "eval('3')"), "3");
+}
+
+/// Workers share `IndexedDbSink` and `StreamSink` directly via `WorkerHostBundle`
+/// (without routing through `WorkerGlobalHost`), and `WorkerEngine::teardown`
+/// aborts active `DomSink` resources and clears local IndexedDB scopes without
+/// sending a `ForgetScope` (whose worker-local scope id would collide with main-thread
+/// document scopes).
+#[test]
+fn worker_uses_shared_indexed_db_sink_and_teardown_cleans_local_state() {
+    use std::cell::Cell;
+
+    use dom_api::{IndexedDbSink, OutboundIdbRequest, StreamSink};
+    use protocol::indexed_db::{IdbHostRequest, IdbSource};
+
+    struct RecordingIdbSink(Rc<RefCell<Vec<IdbHostRequest>>>);
+    impl IndexedDbSink for RecordingIdbSink {
+        fn send(&self, request: OutboundIdbRequest) {
+            if let OutboundIdbRequest::Ready(req) = request {
+                self.0.borrow_mut().push(req);
+            }
+        }
+    }
+
+    struct RecordingStreamSink(Rc<RefCell<Vec<u64>>>);
+    impl StreamSink for RecordingStreamSink {
+        fn cancel_fetch_stream(&self, stream_id: u64) {
+            self.0.borrow_mut().push(stream_id);
+        }
+    }
+
+    struct TokenHost(protocol::WorkerToken);
+    impl dom_api::WorkerGlobalHost for TokenHost {
+        fn post_to_owner(&self, _: dom::SerializedMessage) {}
+        fn report_error(&self, _: dom_api::WorkerError) {}
+        fn close(&self) {}
+        fn fetch_script(&self, _: &url::Url) -> dom_api::FetchedScript {
+            dom_api::FetchedScript {
+                script: None,
+                csp_violations: Vec::new(),
+            }
+        }
+        fn start_fetch(&self, _: &dom::FetchRequest) {}
+        fn cancel_fetch(&self, _: u64) {}
+        fn register_blob_url(&self, _: &str, _: &dom::BlobData) {}
+        fn revoke_blob_url(&self, _: &str) {}
+        fn start_module_fetch(
+            &self,
+            _: &url::Url,
+            _: dom::ModuleType,
+            _: dom::ScriptCors,
+            _: bool,
+            _: Option<&url::Url>,
+            _: dom::ReferrerPolicy,
+        ) -> u64 {
+            0
+        }
+        fn worker_token(&self) -> Option<protocol::WorkerToken> {
+            Some(self.0)
+        }
+    }
+
+    let worker_token = protocol::WorkerToken::Dedicated(protocol::DedicatedWorkerToken([7; 16]));
+    let mut engine = V8WorkerEngine::new(
+        EngineSettings { web_tests: true },
+        dom::WorkerKind::Dedicated,
+    );
+    let url = url::Url::parse("https://example.test/idb-worker.js").unwrap();
+    let dom_sink = dom::RecordingDomSink::new();
+    let idb_sent = Rc::new(RefCell::new(Vec::new()));
+    let stream_starts = Rc::new(RefCell::new(Vec::new()));
+    let next_idb = Rc::new(Cell::new(100u64));
+    let next_idb_ref = Rc::clone(&next_idb);
+    TOKENS.with(|tokens| {
+        engine.bind_hosts(dom_api::WorkerHostBundle {
+            common: dom_api::CommonThreadHosts {
+                task_waker: Some(tokens.waker()),
+                dom_sink: Some(Box::new(Rc::clone(&dom_sink))),
+                indexed_db_sink: Some(Box::new(RecordingIdbSink(Rc::clone(&idb_sent)))),
+                indexed_db_ids: Some(Box::new(move || {
+                    let id = next_idb_ref.get();
+                    next_idb_ref.set(id + 1);
+                    id
+                })),
+                stream_sink: Some(Box::new(RecordingStreamSink(Rc::clone(&stream_starts)))),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    });
+    engine.create_global(
+        dom_api::WorkerGlobalParams {
+            url: url.clone(),
+            origin: url.origin(),
+            name: String::new(),
+            time_origin: Instant::now(),
+            user_agent: "Machopo/1".to_owned(),
+            webdriver: false,
+            module: false,
+            cross_origin_isolated: false,
+            is_secure_context: true,
+            prohibits_mixed_security_contexts: true,
+            insecure_requests_policy:
+                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
+            agent_cluster: dom::AgentCluster::origin_keyed(0, url.origin()),
+            referrer_policy: dom::ReferrerPolicy::Default,
+            content_security_policies: std::sync::Arc::default(),
+        },
+        Box::new(TokenHost(worker_token)),
+    );
+
+    run(
+        &mut engine,
+        "globalThis.req = indexedDB.open('wdb', 1); \
+         globalThis.ws = new WebSocket('wss://example.test/sock'); \
+         globalThis.bc = new BroadcastChannel('chan');",
+    );
+
+    // IndexedDB open was dispatched directly through the shared `IndexedDbSink`.
+    assert!(
+        matches!(
+            idb_sent.borrow().as_slice(),
+            [IdbHostRequest::Open {
+                source,
+                request_id: 100,
+                ..
+            }] if *source == IdbSource::Worker(worker_token)
+        ),
+        "expected Worker Open on IndexedDbSink, got {:?}",
+        idb_sent.borrow()
+    );
+    idb_sent.borrow_mut().clear();
+
+    // Delivering `UpgradeNeeded` commits the versionchange transaction via
+    // `ScriptHost::send_indexed_db` through the same shared `IndexedDbSink`.
+    engine.indexed_db_event(dom_api::AdoptedIdbEvent::plain(
+        protocol::indexed_db::IdbClientEvent::UpgradeNeeded {
+            request_id: 100,
+            connection_id: 1,
+            transaction_id: 200,
+            old_version: 0,
+            new_version: 1,
+            metadata: protocol::indexed_db::BoundedIdbMetadata::try_encode(
+                &protocol::indexed_db::IdbDatabaseMetadata {
+                    name: protocol::indexed_db::IdbString::from_utf8("wdb"),
+                    version: 1,
+                    next_store_id: 1,
+                    next_index_id: 1,
+                    object_stores: Vec::new(),
+                },
+            )
+            .unwrap(),
+        },
+    ));
+    assert!(
+        matches!(
+            idb_sent.borrow().as_slice(),
+            [IdbHostRequest::CommitTransaction {
+                source,
+                transaction_id: 200,
+            }] if *source == IdbSource::Worker(worker_token)
+        ),
+        "expected Worker CommitTransaction via ScriptHost::send_indexed_db, got {:?}",
+        idb_sent.borrow()
+    );
+    idb_sent.borrow_mut().clear();
+    let _ = dom_sink.take_websocket_commands();
+    let _ = dom_sink.take_broadcast_channel_commands();
+
+    // `teardown()` aborts DomSink resources and clears local IDB scopes without
+    // emitting `ForgetScope`.
+    engine.teardown();
+
+    let ws_cmds = dom_sink.take_websocket_commands();
+    assert!(
+        ws_cmds
+            .iter()
+            .any(|cmd| matches!(cmd, dom::WebSocketCommand::Abort { .. })),
+        "expected WebSocket Abort on teardown, got {ws_cmds:?}"
+    );
+    let bc_cmds = dom_sink.take_broadcast_channel_commands();
+    assert!(
+        bc_cmds
+            .iter()
+            .any(|cmd| matches!(cmd, dom::BroadcastChannelCommand::Unregister { .. })),
+        "expected BroadcastChannel Unregister on teardown, got {bc_cmds:?}"
+    );
+    assert!(
+        idb_sent.borrow().is_empty(),
+        "worker teardown must not send ForgetScope, got {:?}",
+        idb_sent.borrow()
+    );
 }

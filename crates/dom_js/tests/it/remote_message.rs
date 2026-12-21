@@ -116,7 +116,10 @@ pub(crate) fn subframe() -> (crate::TestEngine, FrameId, LocalFrameToken, Router
     engine
         .local_root(root)
         .expect("the local root")
-        .set_frame_client(Box::new(router.clone()));
+        .bind_hosts(dom_api::LocalRootHostBundle {
+            frame_client: Some(Box::new(router.clone())),
+            ..Default::default()
+        });
     engine
         .create_window(root, "https://b.test/frame", Instant::now())
         .expect("a window");
@@ -779,7 +782,10 @@ fn window_close_flushes_queued_remote_post_message_before_request_close() {
     engine
         .local_root(popup_root)
         .expect("popup local root")
-        .set_frame_client(Box::new(client.clone()));
+        .bind_hosts(dom_api::LocalRootHostBundle {
+            frame_client: Some(Box::new(client.clone())),
+            ..Default::default()
+        });
     engine
         .create_window(popup_root, "https://b.test/popup", Instant::now())
         .expect("popup window");
@@ -830,7 +836,10 @@ fn opaque_origin_remote_post_message_never_matches_slash_or_null() {
     engine
         .local_root(root)
         .expect("the local root")
-        .set_frame_client(Box::new(router.clone()));
+        .bind_hosts(dom_api::LocalRootHostBundle {
+            frame_client: Some(Box::new(router.clone())),
+            ..Default::default()
+        });
     engine
         .create_sandboxed_window(
             root,

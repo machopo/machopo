@@ -189,7 +189,7 @@ impl SocketEntry {
 
 /// Manages active WebSocket streams for a single renderer thread (either the
 /// main thread or one worker thread). Wrapped in `Rc<RefCell<Self>>` so the
-/// synchronous `dom::WebSocketSubmitter` installed on the same thread can feed
+/// synchronous [`dom::DomSink`] installed on the same thread can feed
 /// outbound commands immediately without touching `Dom` re-entrantly.
 pub(crate) struct WebSocketManager {
     to_browser: BrowserSender,
@@ -239,14 +239,6 @@ impl WebSocketManager {
     #[cfg(test)]
     fn set_max_inbound_message_bytes_for_testing(&mut self, max_bytes: usize) {
         self.max_inbound_message_bytes = max_bytes;
-    }
-
-    /// Builds the thread-local [`dom::WebSocketSubmitter`] callback wired into `Dom`.
-    pub(crate) fn submitter(this: &Rc<RefCell<Self>>) -> dom::WebSocketSubmitter {
-        let manager = Rc::clone(this);
-        Box::new(move |command| {
-            manager.borrow_mut().handle_command(command);
-        })
     }
 
     /// Handles an immediate command emitted by the DOM layer. Never re-enters `Dom`;

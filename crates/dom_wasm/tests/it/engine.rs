@@ -46,7 +46,13 @@ impl Page {
         );
         let console = Rc::new(RefCell::new(Vec::new()));
         let sink = console.clone();
-        engine.set_console_sink(Box::new(move |message| sink.borrow_mut().push(message)));
+        engine.bind_thread_hosts(dom_api::MainThreadHostBundle {
+            common: dom_api::CommonThreadHosts {
+                console_sink: Some(Box::new(move |message| sink.borrow_mut().push(message))),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
         let page_id = engine.create_page();
         let token = dom_api::new_frame_token();
         let top = engine.create_local_root(page_id, token, dom_api::DevToolsFrameToken(token.0));
@@ -551,7 +557,10 @@ fn a_navigation_is_told_to_the_frame_client_as_it_is_asked() {
     page.engine
         .local_root(page.root)
         .expect("local root")
-        .set_frame_client(Box::new(told.clone()));
+        .bind_hosts(dom_api::LocalRootHostBundle {
+            frame_client: Some(Box::new(told.clone())),
+            ..Default::default()
+        });
     let document = page.document.clone();
     page.engine.dom_mut().mutate(|cx| {
         cx.request_navigation(
@@ -830,7 +839,10 @@ fn a_local_root_is_the_main_frame_only_as_the_browser_says() {
     engine
         .local_root(root)
         .unwrap()
-        .set_frame_client(Box::new(titles.clone()));
+        .bind_hosts(dom_api::LocalRootHostBundle {
+            frame_client: Some(Box::new(titles.clone())),
+            ..Default::default()
+        });
     let document = engine
         .create_window(root, "https://a.test/", Instant::now())
         .unwrap();
@@ -1114,7 +1126,10 @@ fn a_local_root_destroyed_is_told_to_its_loads_host() {
     engine
         .local_root(root)
         .unwrap()
-        .set_load_sink(Box::new(Gone(gone.clone())));
+        .bind_hosts(dom_api::LocalRootHostBundle {
+            load_sink: Some(Box::new(Gone(gone.clone()))),
+            ..Default::default()
+        });
     let here = engine.frame_token(root).unwrap();
     engine.set_frame_opener(
         dom_api::FrameToken::Local(here),
@@ -1278,7 +1293,10 @@ fn a_link_to_a_new_window_opens_none() {
     let asked = Rc::new(RefCell::new(0));
     {
         let mut local_root = engine.local_root(root).unwrap();
-        local_root.set_frame_client(Box::new(Asked(asked.clone())));
+        local_root.bind_hosts(dom_api::LocalRootHostBundle {
+            frame_client: Some(Box::new(Asked(asked.clone()))),
+            ..Default::default()
+        });
         local_root.set_layout(Box::new(NoLayout(Some(link))));
         let button = dom_api::MouseButton::Primary;
         for action in [
@@ -1449,7 +1467,10 @@ fn a_local_roots_document_loads_through_its_own_host() {
         // None without a host: they wait.
         local_root.send_sheet_fetches();
         local_root.send_image_fetches();
-        local_root.set_load_sink(Box::new(AskedSink(asks.clone())));
+        local_root.bind_hosts(dom_api::LocalRootHostBundle {
+            load_sink: Some(Box::new(AskedSink(asks.clone()))),
+            ..Default::default()
+        });
         local_root.send_sheet_fetches();
         local_root.send_image_fetches();
         let mut asks = asks.borrow_mut();
@@ -1462,4 +1483,100 @@ fn a_local_roots_document_loads_through_its_own_host() {
             [(root, format!("https://a.test/{expected}.png"))]
         );
     }
+}
+
+/// `WasmEngine::bind_thread_hosts` and `local_root_bind_hosts` consume only the
+/// wasm-supported fields and drop JS-only hosts immediately.
+#[test]
+fn bind_hosts_drops_js_only_hosts_and_keeps_wasm_hosts() {
+    use std::cell::Cell;
+
+    struct DropCounter(Rc<Cell<u32>>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    struct JsOnlyStorage {
+        _drop: DropCounter,
+    }
+    impl dom_api::StorageHost for JsOnlyStorage {
+        fn open_storage_area(
+            &self,
+            _: dom_api::LocalFrameToken,
+            _: dom_api::LocalFrameToken,
+            _: dom::StorageKind,
+        ) -> Option<dom_api::OpenedStorageArea> {
+            None
+        }
+        fn storage_changed(&self, _: dom::StorageChange) {}
+    }
+
+    struct JsOnlyInputMonitor {
+        _drop: DropCounter,
+    }
+    impl dom_api::InputMonitor for JsOnlyInputMonitor {
+        fn pending_input(&self, _: bool) -> Vec<dom_api::PendingInput> {
+            Vec::new()
+        }
+    }
+
+    let dropped = Rc::new(Cell::new(0));
+    let mut engine = WasmEngine::new(EngineSettings { web_tests: false });
+    let console = Rc::new(RefCell::new(Vec::new()));
+    let console_sink = Rc::clone(&console);
+    engine.bind_thread_hosts(dom_api::MainThreadHostBundle {
+        common: dom_api::CommonThreadHosts {
+            console_sink: Some(Box::new(move |msg| console_sink.borrow_mut().push(msg))),
+            ..Default::default()
+        },
+        storage_host: Some(Box::new(JsOnlyStorage {
+            _drop: DropCounter(Rc::clone(&dropped)),
+        })),
+        user_agent: Some("WasmTest/1".to_owned()),
+        webdriver: Some(true),
+        ..Default::default()
+    });
+    assert_eq!(
+        dropped.get(),
+        1,
+        "JS-only StorageHost dropped immediately on bind_thread_hosts"
+    );
+
+    let page = engine.create_page();
+    let token = dom_api::new_frame_token();
+    let root = engine.create_local_root(page, token, dom_api::DevToolsFrameToken(token.0));
+    let asks: Rc<RefCell<Asks>> = Rc::default();
+    engine
+        .local_root(root)
+        .unwrap()
+        .bind_hosts(dom_api::LocalRootHostBundle {
+            load_sink: Some(Box::new(AskedSink(Rc::clone(&asks)))),
+            input_monitor: Some(Box::new(JsOnlyInputMonitor {
+                _drop: DropCounter(Rc::clone(&dropped)),
+            })),
+            ..Default::default()
+        });
+    assert_eq!(
+        dropped.get(),
+        2,
+        "JS-only InputMonitor dropped immediately on local_root_bind_hosts"
+    );
+    // Wasm-used fields (`load_sink`, `user_agent`, `webdriver`) remain active.
+    let doc = engine
+        .create_window(root, "https://a.test/", Instant::now())
+        .unwrap();
+    engine.dom_mut().mutate(|cx| {
+        let doc = doc.get(cx.gc);
+        let html = cx.create_element(doc, dom::QualName::html("html"));
+        cx.append_child(doc, html).unwrap();
+        sheet_and_image(cx, html, "kept");
+    });
+    engine.perform_microtask_checkpoint();
+    engine.local_root(root).unwrap().send_sheet_fetches();
+    assert_eq!(
+        asks.borrow().sheets,
+        [(root, "https://a.test/kept.css".to_owned())]
+    );
 }

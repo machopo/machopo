@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use dom_api::{FrameId, FrameRequest, LoadSink, ScriptEngine};
+use dom_api::{FrameId, LoadSink, ScriptEngine};
 
 use crate::history::Page;
 
@@ -116,16 +116,6 @@ fn a_fetch_goes_to_the_load_sink_as_it_is_called() {
             "revoke",
             "fetch https://example.test/nowhere from https://example.test/"
         ]
-    );
-    assert!(
-        page.engine
-            .take_frame_requests()
-            .iter()
-            .all(|request| !matches!(
-                request,
-                FrameRequest::RegisterBlobUrl { .. } | FrameRequest::RevokeBlobUrl { .. }
-            )),
-        "the sink's"
     );
     let sent: Vec<(u64, String)> = page
         .engine

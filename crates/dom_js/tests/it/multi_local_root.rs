@@ -234,15 +234,19 @@ fn two_pages_and_two_local_roots_isolate_state_layouts_subtrees_and_fetches() {
 
     {
         let mut lr = engine.local_root(root_a).expect("root A");
-        lr.set_load_sink(Box::new(sink_a.clone()));
-        lr.set_frame_client(Box::new(client_a.clone()));
-        lr.set_input_monitor(Box::new(FixedInputMonitor(true)));
+        lr.bind_hosts(dom_api::LocalRootHostBundle {
+            load_sink: Some(Box::new(sink_a.clone())),
+            frame_client: Some(Box::new(client_a.clone())),
+            input_monitor: Some(Box::new(FixedInputMonitor(true))),
+        });
     }
     {
         let mut lr = engine.local_root(root_b).expect("root B");
-        lr.set_load_sink(Box::new(sink_b.clone()));
-        lr.set_frame_client(Box::new(client_b.clone()));
-        lr.set_input_monitor(Box::new(FixedInputMonitor(false)));
+        lr.bind_hosts(dom_api::LocalRootHostBundle {
+            load_sink: Some(Box::new(sink_b.clone())),
+            frame_client: Some(Box::new(client_b.clone())),
+            input_monitor: Some(Box::new(FixedInputMonitor(false))),
+        });
     }
 
     let doc_a = engine
@@ -847,4 +851,672 @@ fn a_local_roots_frame_is_the_doms_until_it_is_destroyed() {
     drop(_document);
     drop(engine.destroy_local_root(roots[0]));
     assert_eq!(attached(&mut engine), [None, None]);
+}
+
+/// Engine-level `StorageHost` and `CookieHost` bound via `MainThreadHostBundle`:
+/// - `StorageHost::open_storage_area` receives distinct `(local_root, frame, kind)`
+///   across multiple local roots and child frames.
+/// - `Storage` mutations and `document.cookie = ...` push immediately inside the
+///   DOM operation (before the script statement finishes).
+/// - `addEventListener('storage', ...)` opens the `localStorage` area via
+///   `Microtasks::STORAGE_LISTENERS` without touching `window.localStorage`.
+#[test]
+fn storage_and_cookies_push_immediately_and_share_engine_storage_host() {
+    use std::cell::Cell;
+
+    #[derive(Clone, Default)]
+    struct RecordingStorageHost {
+        opened: Rc<RefCell<Vec<(LocalFrameToken, LocalFrameToken, dom::StorageKind)>>>,
+        changes: Rc<RefCell<Vec<dom::StorageChange>>>,
+        next_area: Rc<Cell<u64>>,
+    }
+
+    impl dom_api::StorageHost for RecordingStorageHost {
+        fn open_storage_area(
+            &self,
+            local_root: LocalFrameToken,
+            frame: LocalFrameToken,
+            kind: dom::StorageKind,
+        ) -> Option<dom_api::OpenedStorageArea> {
+            self.opened.borrow_mut().push((local_root, frame, kind));
+            let area = self.next_area.get() + 1;
+            self.next_area.set(area);
+            Some(dom_api::OpenedStorageArea {
+                area,
+                items: Some(protocol::BoundedWire::try_encode(&Vec::new()).unwrap()),
+            })
+        }
+
+        fn storage_changed(&self, change: dom::StorageChange) {
+            self.changes.borrow_mut().push(change);
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct LiveCookieHost {
+        jar: Rc<RefCell<Vec<(u64, String, String)>>>,
+    }
+
+    impl dom_api::CookieHost for LiveCookieHost {
+        fn cookies(&self, loader: u64, url: &str) -> String {
+            self.jar
+                .borrow()
+                .iter()
+                .filter(|(l, u, _)| *l == loader && u == url)
+                .map(|(_, _, line)| line.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")
+        }
+
+        fn set_cookie(&self, loader: u64, url: &str, line: &str) {
+            self.jar
+                .borrow_mut()
+                .push((loader, url.to_owned(), line.to_owned()));
+        }
+
+        fn cookies_enabled(&self, _loader: u64, _url: &str) -> bool {
+            true
+        }
+    }
+
+    let mut engine = V8Engine::new(EngineSettings { web_tests: true });
+    let storage = RecordingStorageHost::default();
+    let cookies = LiveCookieHost::default();
+    engine.bind_thread_hosts(dom_api::MainThreadHostBundle {
+        storage_host: Some(Box::new(storage.clone())),
+        cookie_host: Some(Box::new(cookies.clone())),
+        ..Default::default()
+    });
+
+    let page_a = engine.create_page();
+    let page_b = engine.create_page();
+    let tok_a = dom_api::new_frame_token();
+    let tok_b = dom_api::new_frame_token();
+    let root_a = engine.create_local_root(page_a, tok_a, DevToolsFrameToken(tok_a.0));
+    let root_b = engine.create_local_root(page_b, tok_b, DevToolsFrameToken(tok_b.0));
+    let sink_a = RecordingLoadSink::default();
+    engine
+        .local_root(root_a)
+        .unwrap()
+        .bind_hosts(dom_api::LocalRootHostBundle {
+            load_sink: Some(Box::new(sink_a.clone())),
+            ..Default::default()
+        });
+
+    let doc_a = engine
+        .create_window(root_a, "https://a.test/", Instant::now())
+        .expect("doc A");
+    let doc_b = engine
+        .create_window(root_b, "https://b.test/", Instant::now())
+        .expect("doc B");
+    engine.dom_mut().mutate(|cx| {
+        cx.set_document_loader(
+            doc_a.get(cx.gc),
+            dom::DocumentLoader {
+                loader: 11,
+                navigation: None,
+            },
+        );
+    });
+
+    // Immediate cookie push: write then read in the SAME script turn observes
+    // the cookie stored by `CookieHost::set_cookie`.
+    let cookie_roundtrip = eval_str(
+        &mut engine,
+        root_a,
+        "https://a.test/",
+        "(() => { document.cookie = 'k=1'; document.cookie = 'm=2'; return document.cookie; })()",
+    );
+    assert_eq!(cookie_roundtrip, "k=1; m=2");
+    assert_eq!(
+        *cookies.jar.borrow(),
+        vec![
+            (11, "https://a.test/".to_owned(), "k=1".to_owned()),
+            (11, "https://a.test/".to_owned(), "m=2".to_owned()),
+        ]
+    );
+
+    // Storage writes on root A (setItem, named setter, removeItem, named delete, clear)
+    // all push immediately to the engine-level StorageHost.
+    run_in(
+        &mut engine,
+        root_a,
+        "https://a.test/",
+        "localStorage.setItem('x', '1'); \
+         localStorage.y = '2'; \
+         localStorage.removeItem('x'); \
+         delete localStorage.y; \
+         localStorage.setItem('z', '3'); \
+         localStorage.clear();",
+    );
+    assert_eq!(
+        *storage.opened.borrow(),
+        vec![(tok_a, tok_a, dom::StorageKind::Local)]
+    );
+    let changes = storage.changes.borrow().clone();
+    assert_eq!(changes.len(), 6, "all 6 storage writes pushed immediately");
+    assert!(matches!(
+        &changes[0].mutation,
+        dom::StorageMutation::Set { key, value } if key == "x" && value == "1"
+    ));
+    assert!(matches!(
+        &changes[1].mutation,
+        dom::StorageMutation::Set { key, value } if key == "y" && value == "2"
+    ));
+    assert!(matches!(
+        &changes[2].mutation,
+        dom::StorageMutation::Remove { key } if key == "x"
+    ));
+    assert!(matches!(
+        &changes[3].mutation,
+        dom::StorageMutation::Remove { key } if key == "y"
+    ));
+    assert!(matches!(
+        &changes[4].mutation,
+        dom::StorageMutation::Set { key, value } if key == "z" && value == "3"
+    ));
+    assert!(matches!(changes[5].mutation, dom::StorageMutation::Clear));
+
+    // A child iframe under root A passes `(tok_a, child_tok, Local)`.
+    run_in(
+        &mut engine,
+        root_a,
+        "https://a.test/",
+        "document.appendChild(document.createElement('html')) \
+             .appendChild(document.createElement('body')) \
+             .appendChild(document.createElement('iframe'));",
+    );
+    let child = engine.child_frames(root_a)[0];
+    let child_tok = engine.frame_token(child).expect("child token");
+    let _child_doc = engine
+        .create_window(child, "https://a.test/child", Instant::now())
+        .expect("child doc");
+    run_in(
+        &mut engine,
+        child,
+        "https://a.test/child",
+        "sessionStorage.setItem('c', '1');",
+    );
+    assert_eq!(
+        storage.opened.borrow().last().copied(),
+        Some((tok_a, child_tok, dom::StorageKind::Session))
+    );
+
+    // Dynamic `<script src=...>` triggers `Microtasks::SCRIPTS` during
+    // `update_elements` and dispatches to `LoadSink::start_script_fetch` before
+    // returning to script, without needing an explicit `send_script_fetches()`.
+    run_in(
+        &mut engine,
+        root_a,
+        "https://a.test/",
+        "var s = document.createElement('script'); s.src = 'dyn.js'; document.body.appendChild(s);",
+    );
+    assert_eq!(
+        *sink_a.scripts.borrow(),
+        vec![(root_a, "https://a.test/dyn.js".to_owned())]
+    );
+
+    // Root B only registers a `storage` listener (never accesses `localStorage`),
+    // yet `Microtasks::STORAGE_LISTENERS` opens root B's Local area with `(tok_b, tok_b)`.
+    storage.opened.borrow_mut().clear();
+    run_in(
+        &mut engine,
+        root_b,
+        "https://b.test/",
+        "window.addEventListener('storage', () => {});",
+    );
+    assert_eq!(
+        *storage.opened.borrow(),
+        vec![
+            (tok_b, tok_b, dom::StorageKind::Local),
+            (tok_b, tok_b, dom::StorageKind::Session),
+        ]
+    );
+
+    drop((doc_a, doc_b));
+    let _ = engine.destroy_local_root(root_a);
+    let _ = engine.destroy_local_root(root_b);
+    engine.close_page(page_a);
+    engine.close_page(page_b);
+}
+
+/// Destroying one local root (`destroy_local_root`) tears down ONLY that root's
+/// IndexedDB scopes (`ForgetScope`), in-flight remote blob reads (`cancel_blob_read`
+/// and `when_defined` removal), and pending storage-access promises without affecting
+/// a co-process surviving local root. Dropping the engine cancels any remaining
+/// pending remote blob reads via `HostServices::drop`.
+#[test]
+fn destroy_local_root_tears_down_idb_blob_reads_and_promises_without_affecting_sibling_root() {
+    use std::cell::Cell;
+
+    use dom::{BlobData, RemoteBlob, RemoteBlobId, RemoteBlobPart, RemoteBlobTransport};
+    use dom_api::{BlobReadEvent, IndexedDbSink, OutboundIdbRequest, StreamSink};
+    use protocol::indexed_db::IdbHostRequest;
+
+    struct DummyTransport;
+    impl RemoteBlobTransport for DummyTransport {
+        fn register_composite(&self, _parts: Vec<RemoteBlobPart>) -> Option<RemoteBlobId> {
+            Some(RemoteBlobId::Client(1))
+        }
+        fn drop_blob(&self, _id: RemoteBlobId) {}
+    }
+
+    #[derive(Default)]
+    struct BlobSinkState {
+        starts: Vec<u64>,
+        cancels: Vec<u64>,
+        acquired: Vec<(u64, String)>,
+        next_acquire: u64,
+    }
+
+    struct RecordingStreamSink(Rc<RefCell<BlobSinkState>>);
+    impl StreamSink for RecordingStreamSink {
+        fn start_blob_read(&self, read_id: u64, _: RemoteBlob, _: u64, _: u64, _: bool) {
+            self.0.borrow_mut().starts.push(read_id);
+        }
+        fn cancel_blob_read(&self, read_id: u64) {
+            self.0.borrow_mut().cancels.push(read_id);
+        }
+        fn acquire_test_blob(&self, name: &str) -> Option<u64> {
+            let mut st = self.0.borrow_mut();
+            st.next_acquire += 1;
+            let id = st.next_acquire;
+            st.acquired.push((id, name.to_owned()));
+            Some(id)
+        }
+    }
+
+    struct RecordingIdbSink(Rc<RefCell<Vec<IdbHostRequest>>>);
+    impl IndexedDbSink for RecordingIdbSink {
+        fn send(&self, request: OutboundIdbRequest) {
+            if let OutboundIdbRequest::Ready(req) = request {
+                self.0.borrow_mut().push(req);
+            }
+        }
+    }
+
+    struct PendingStorageAccessClient;
+    impl FrameClient for PendingStorageAccessClient {
+        fn child_frame_created(&mut self, _: &dom_api::ChildFrameMade<'_>, _: &dom::Dom) {}
+        fn child_document_created(&mut self, _: DevToolsFrameToken, _: NodeId) {}
+        fn frame_detached(&mut self, _: dom_api::FrameToken) {}
+        fn navigate(&mut self, _: &dom_api::NavigationAsked<'_>, _: &dom::Dom) -> Option<u64> {
+            None
+        }
+        fn navigate_child(
+            &mut self,
+            _: &dom_api::ChildNavigationAsked<'_>,
+            _: &dom::Dom,
+        ) -> Option<u64> {
+            None
+        }
+        fn has_storage_access(&mut self, _: u64, _: LocalFrameToken) -> bool {
+            true
+        }
+    }
+
+    let blob_state = Rc::new(RefCell::new(BlobSinkState::default()));
+    let idb_sent = Rc::new(RefCell::new(Vec::new()));
+    let next_idb = Rc::new(Cell::new(1u64));
+    let next_idb_ref = Rc::clone(&next_idb);
+    let transport: Arc<dyn RemoteBlobTransport> = Arc::new(DummyTransport);
+
+    let mut engine = V8Engine::new(EngineSettings { web_tests: true });
+    engine.bind_thread_hosts(dom_api::MainThreadHostBundle {
+        common: dom_api::CommonThreadHosts {
+            indexed_db_sink: Some(Box::new(RecordingIdbSink(Rc::clone(&idb_sent)))),
+            indexed_db_ids: Some(Box::new(move || {
+                let id = next_idb_ref.get();
+                next_idb_ref.set(id + 1);
+                id
+            })),
+            stream_sink: Some(Box::new(RecordingStreamSink(Rc::clone(&blob_state)))),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let page_a = engine.create_page();
+    let page_b = engine.create_page();
+    let tok_a = dom_api::new_frame_token();
+    let tok_b = dom_api::new_frame_token();
+    let root_a = engine.create_local_root(page_a, tok_a, DevToolsFrameToken(tok_a.0));
+    let root_b = engine.create_local_root(page_b, tok_b, DevToolsFrameToken(tok_b.0));
+    engine
+        .local_root(root_a)
+        .unwrap()
+        .bind_hosts(dom_api::LocalRootHostBundle {
+            frame_client: Some(Box::new(PendingStorageAccessClient)),
+            ..Default::default()
+        });
+
+    let doc_a = engine
+        .create_window(root_a, "https://a.test/", Instant::now())
+        .expect("doc A");
+    let doc_b = engine
+        .create_window(root_b, "https://b.test/", Instant::now())
+        .expect("doc B");
+    engine.dom_mut().mutate(|cx| {
+        cx.set_document_loader(
+            doc_a.get(cx.gc),
+            dom::DocumentLoader {
+                loader: 10,
+                navigation: None,
+            },
+        );
+        cx.set_document_loader(
+            doc_b.get(cx.gc),
+            dom::DocumentLoader {
+                loader: 20,
+                navigation: None,
+            },
+        );
+    });
+
+    // Both local roots open IndexedDB (allocating distinct scopes) and acquire a remote blob.
+    run_in(
+        &mut engine,
+        root_a,
+        "https://a.test/",
+        "globalThis.idbA = indexedDB.open('dbA', 1); \
+         globalThis.saA = document.hasStorageAccess(); \
+         testRunner.createTestRemoteBlob('a').then(b => { globalThis.blobA = b; globalThis.pA = b.text(); });",
+    );
+    run_in(
+        &mut engine,
+        root_b,
+        "https://b.test/",
+        "globalThis.idbB = indexedDB.open('dbB', 1); \
+         globalThis.bDone = ''; \
+         testRunner.createTestRemoteBlob('b').then(b => { globalThis.blobB = b; b.text().then(t => { globalThis.bDone = t; }); });",
+    );
+    let acquired = std::mem::take(&mut blob_state.borrow_mut().acquired);
+    assert_eq!(acquired.len(), 2);
+    for (req_id, name) in acquired {
+        let host_id = if name == "a" { 1 } else { 2 };
+        engine.test_blob_acquired(
+            req_id,
+            Some(BlobData::from_remote(
+                RemoteBlob::new(RemoteBlobId::Host(host_id), Arc::clone(&transport)),
+                4,
+                "text/plain".to_owned(),
+            )),
+        );
+    }
+    engine.perform_microtask_checkpoint();
+
+    let starts = blob_state.borrow().starts.clone();
+    assert_eq!(starts.len(), 2, "both roots started remote blob reads");
+    let (read_a, read_b) = (starts[0], starts[1]);
+    let scope_a = idb_sent
+        .borrow()
+        .iter()
+        .find_map(|req| match req {
+            IdbHostRequest::Open {
+                source:
+                    protocol::indexed_db::IdbSource::Document {
+                        loader: 10,
+                        scope_id,
+                    },
+                ..
+            } => Some(*scope_id),
+            _ => None,
+        })
+        .expect("root A opened IDB scope");
+    let scope_b = idb_sent
+        .borrow()
+        .iter()
+        .find_map(|req| match req {
+            IdbHostRequest::Open {
+                source:
+                    protocol::indexed_db::IdbSource::Document {
+                        loader: 20,
+                        scope_id,
+                    },
+                ..
+            } => Some(*scope_id),
+            _ => None,
+        })
+        .expect("root B opened IDB scope");
+    assert_ne!(scope_a, scope_b);
+    idb_sent.borrow_mut().clear();
+
+    let promises_before = engine.pending_promises();
+    assert!(
+        promises_before >= 3,
+        "expected at least saA + pA + pB pending"
+    );
+
+    // Destroy root A: its IDB scope is forgotten, its remote blob read is cancelled,
+    // and its storage-access & blob promises leave `when_defined`; root B is untouched.
+    drop(doc_a);
+    let _ = engine.destroy_local_root(root_a);
+    assert_eq!(
+        *idb_sent.borrow(),
+        vec![IdbHostRequest::ForgetScope { scope_id: scope_a }]
+    );
+    assert_eq!(*blob_state.borrow().cancels, vec![read_a]);
+    assert_eq!(
+        engine.pending_promises(),
+        promises_before - 2,
+        "root A's storage-access and remote blob promises removed"
+    );
+
+    // Root B's pending remote blob read still completes cleanly.
+    engine.blob_read_event(read_b, BlobReadEvent::Complete(b"good".to_vec()));
+    engine.perform_microtask_checkpoint();
+    assert_eq!(
+        eval_str(&mut engine, root_b, "https://b.test/", "bDone"),
+        "good"
+    );
+
+    // Start a second pending remote blob read on root B and drop the engine without
+    // destroying root B: `HostServices::drop` must still cancel it on `StreamSink`.
+    blob_state.borrow_mut().cancels.clear();
+    run_in(
+        &mut engine,
+        root_b,
+        "https://b.test/",
+        "globalThis.pB2 = blobB.text();",
+    );
+    let read_b2 = *blob_state
+        .borrow()
+        .starts
+        .last()
+        .expect("second read started");
+    assert_ne!(read_b2, read_b);
+    drop(doc_b);
+    drop(engine);
+    assert_eq!(
+        *blob_state.borrow().cancels,
+        vec![read_b2],
+        "HostServices::drop must cancel remaining pending remote blob reads"
+    );
+}
+
+/// `swap_local_root_to_remote` preserves the exact `WindowProxy` identity held by
+/// surviving frames while running full `realms_gone` teardown (IDB `ForgetScope`
+/// and remote blob read cancellation) on the swapped-out local root.
+#[test]
+fn swap_local_root_to_remote_preserves_window_proxy_while_cleaning_idb_and_blob_reads() {
+    use std::cell::Cell;
+
+    use dom::{BlobData, RemoteBlob, RemoteBlobId, RemoteBlobPart, RemoteBlobTransport};
+    use dom_api::{
+        FrameReplicationState, FrameToken, IndexedDbSink, OutboundIdbRequest, RemoteFrameInit,
+        StreamSink,
+    };
+    use protocol::RemoteFrameToken;
+    use protocol::indexed_db::IdbHostRequest;
+
+    struct DummyTransport;
+    impl RemoteBlobTransport for DummyTransport {
+        fn register_composite(&self, _parts: Vec<RemoteBlobPart>) -> Option<RemoteBlobId> {
+            Some(RemoteBlobId::Client(1))
+        }
+        fn drop_blob(&self, _id: RemoteBlobId) {}
+    }
+
+    #[derive(Default)]
+    struct BlobSinkState {
+        starts: Vec<u64>,
+        cancels: Vec<u64>,
+        acquired: Vec<(u64, String)>,
+        next_acquire: u64,
+    }
+
+    struct RecordingStreamSink(Rc<RefCell<BlobSinkState>>);
+    impl StreamSink for RecordingStreamSink {
+        fn start_blob_read(&self, read_id: u64, _: RemoteBlob, _: u64, _: u64, _: bool) {
+            self.0.borrow_mut().starts.push(read_id);
+        }
+        fn cancel_blob_read(&self, read_id: u64) {
+            self.0.borrow_mut().cancels.push(read_id);
+        }
+        fn acquire_test_blob(&self, name: &str) -> Option<u64> {
+            let mut st = self.0.borrow_mut();
+            st.next_acquire += 1;
+            let id = st.next_acquire;
+            st.acquired.push((id, name.to_owned()));
+            Some(id)
+        }
+    }
+
+    struct RecordingIdbSink(Rc<RefCell<Vec<IdbHostRequest>>>);
+    impl IndexedDbSink for RecordingIdbSink {
+        fn send(&self, request: OutboundIdbRequest) {
+            if let OutboundIdbRequest::Ready(req) = request {
+                self.0.borrow_mut().push(req);
+            }
+        }
+    }
+
+    let blob_state = Rc::new(RefCell::new(BlobSinkState::default()));
+    let idb_sent = Rc::new(RefCell::new(Vec::new()));
+    let next_idb = Rc::new(Cell::new(1u64));
+    let next_idb_ref = Rc::clone(&next_idb);
+    let transport: Arc<dyn RemoteBlobTransport> = Arc::new(DummyTransport);
+
+    let mut engine = V8Engine::new(EngineSettings { web_tests: true });
+    engine.bind_thread_hosts(dom_api::MainThreadHostBundle {
+        common: dom_api::CommonThreadHosts {
+            indexed_db_sink: Some(Box::new(RecordingIdbSink(Rc::clone(&idb_sent)))),
+            indexed_db_ids: Some(Box::new(move || {
+                let id = next_idb_ref.get();
+                next_idb_ref.set(id + 1);
+                id
+            })),
+            stream_sink: Some(Box::new(RecordingStreamSink(Rc::clone(&blob_state)))),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let opener_page = engine.create_page();
+    let popup_page = engine.create_page();
+    let opener_tok = dom_api::new_frame_token();
+    let popup_tok = dom_api::new_frame_token();
+    let opener =
+        engine.create_local_root(opener_page, opener_tok, DevToolsFrameToken(opener_tok.0));
+    let popup = engine.create_local_root(popup_page, popup_tok, DevToolsFrameToken(popup_tok.0));
+    engine.set_frame_opener(
+        FrameToken::Local(popup_tok),
+        Some(FrameToken::Local(opener_tok)),
+    );
+
+    let opener_doc = engine
+        .create_window(opener, "https://a.test/opener", Instant::now())
+        .expect("opener doc");
+    let _popup_doc = engine
+        .create_window(popup, "https://a.test/popup", Instant::now())
+        .expect("popup doc");
+    engine.dom_mut().mutate(|cx| {
+        cx.set_document_loader(
+            opener_doc.get(cx.gc),
+            dom::DocumentLoader {
+                loader: 33,
+                navigation: None,
+            },
+        );
+    });
+
+    run_in(
+        &mut engine,
+        popup,
+        "https://a.test/popup",
+        "globalThis.held = opener;",
+    );
+    run_in(
+        &mut engine,
+        opener,
+        "https://a.test/opener",
+        "globalThis.req = indexedDB.open('swapdb', 1); \
+         testRunner.createTestRemoteBlob('swap').then(b => { globalThis.p = b.text(); });",
+    );
+    let acquired = std::mem::take(&mut blob_state.borrow_mut().acquired);
+    for (req_id, _) in acquired {
+        engine.test_blob_acquired(
+            req_id,
+            Some(BlobData::from_remote(
+                RemoteBlob::new(RemoteBlobId::Host(9), Arc::clone(&transport)),
+                4,
+                "text/plain".to_owned(),
+            )),
+        );
+    }
+    engine.perform_microtask_checkpoint();
+
+    let scope_id = idb_sent
+        .borrow()
+        .iter()
+        .find_map(|req| match req {
+            IdbHostRequest::Open {
+                source:
+                    protocol::indexed_db::IdbSource::Document {
+                        loader: 33,
+                        scope_id,
+                    },
+                ..
+            } => Some(*scope_id),
+            _ => None,
+        })
+        .expect("opener IDB scope");
+    let read_id = blob_state.borrow().starts[0];
+    idb_sent.borrow_mut().clear();
+
+    let remote_tok = RemoteFrameToken([0xAB; 16]);
+    drop(opener_doc);
+    drop(engine.swap_local_root_to_remote(
+        opener,
+        RemoteFrameInit {
+            token: remote_tok,
+            devtools_token: DevToolsFrameToken(remote_tok.0),
+            page: opener_page,
+            parent: None,
+            previous_sibling: None,
+            is_main_frame: true,
+            replication: FrameReplicationState::default(),
+        },
+    ));
+
+    // Exact same WindowProxy object was handed off to the new RemoteWindow.
+    assert_eq!(
+        eval_str(
+            &mut engine,
+            popup,
+            "https://a.test/popup",
+            "opener === held"
+        ),
+        "true"
+    );
+    assert_eq!(
+        eval_str(&mut engine, popup, "https://a.test/popup", "held.closed"),
+        "false"
+    );
+    // And the swapped-out local root's IDB scope and pending remote blob read were cleaned up.
+    assert_eq!(
+        *idb_sent.borrow(),
+        vec![IdbHostRequest::ForgetScope { scope_id }]
+    );
+    assert_eq!(*blob_state.borrow().cancels, vec![read_id]);
 }

@@ -1,19 +1,14 @@
 //! A realm's `crypto`, `crypto.subtle`, and `CryptoKey` (W3C Web Cryptography
 //! API; Blink's `modules/crypto`): `Crypto` and `SubtleCrypto` are lazily
 //! allocated singletons owned by their `ExecutionContext`. Normalized crypto
-//! jobs are handed off immediately through `Dom::set_crypto_submitter` (falling
-//! back to an in-DOM queue when no submitter is attached in unit tests), and
-//! completed outcomes are queued back as `ElementTaskKind::Crypto`.
+//! jobs are handed off immediately through [`crate::DomSink::submit_crypto`],
+//! and completed outcomes are queued back as `ElementTaskKind::Crypto`.
 
 use std::sync::Arc;
 
 use elise::{External, Gc, GcObject, JsEdge, Member, Persistent};
 
-use crate::{Cx, Dom, ExecutionContext, sites};
-
-/// Host callback receiving normalized off-thread Web Crypto jobs immediately
-/// after synchronous validation and `BufferSource` snapshotting.
-pub type CryptoSubmitter = Box<dyn Fn(webcrypto::CryptoJob)>;
+use crate::{Cx, ExecutionContext, sites};
 
 /// Completed result (or Web Crypto error) of a background `webcrypto::CryptoJob`.
 pub type CryptoOutcome = Result<webcrypto::CryptoResult, webcrypto::CryptoError>;
@@ -124,8 +119,8 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// Records a pending Web Crypto operation for `context`, immediately hands
-    /// it to the installed submitter (or queues it locally when none is set),
-    /// and returns the promise identifier allocated for its settlement.
+    /// it to the installed [`crate::DomSink`], and returns the promise
+    /// identifier allocated for its settlement.
     pub fn request_crypto(
         &self,
         context: Gc<'gc, ExecutionContext>,
@@ -142,13 +137,8 @@ impl<'gc> Cx<'_, 'gc> {
                 outcome: None,
             },
         );
-        let job = webcrypto::CryptoJob { id, op };
-        if let Some(submitter) = &self.changes.crypto_submitter {
-            submitter(job);
-        } else {
-            let mut jobs = self.changes.crypto_jobs.take();
-            jobs.push(job);
-            self.changes.crypto_jobs.set(jobs);
+        if let Some(sink) = &self.changes.sink {
+            sink.submit_crypto(webcrypto::CryptoJob { id, op });
         }
         promise
     }
@@ -184,19 +174,5 @@ impl<'gc> Cx<'_, 'gc> {
 
     pub(crate) fn crypto_key_wrapper_edge(&self, key: Gc<'gc, CryptoKey>) -> &'gc JsEdge {
         &key.into_ref().wrapper
-    }
-}
-
-impl Dom {
-    /// Installs the host callback used by [`Cx::request_crypto`] to submit
-    /// normalized Web Crypto jobs directly to the renderer's `CryptoWorker`.
-    /// Without one, jobs stay queued for [`Self::take_crypto_jobs`] (tests).
-    pub fn set_crypto_submitter(&mut self, submitter: CryptoSubmitter) {
-        self.changes.crypto_submitter = Some(submitter);
-    }
-
-    /// Drains queued Web Crypto jobs accumulated when no submitter is installed.
-    pub fn take_crypto_jobs(&self) -> Vec<webcrypto::CryptoJob> {
-        self.changes.crypto_jobs.take()
     }
 }

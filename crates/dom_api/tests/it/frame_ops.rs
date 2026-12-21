@@ -978,20 +978,6 @@ fn an_iframe_put_in_a_shown_document_gets_its_frame() {
     drop(tree);
 }
 
-/// The loads' and storage's hosts of a window opened: nothing.
-struct NoStorage;
-
-impl dom_api::StorageHost for NoStorage {
-    fn open_storage_area(
-        &self,
-        _: LocalFrameToken,
-        _: dom::StorageKind,
-    ) -> Option<dom_api::OpenedStorageArea> {
-        None
-    }
-    fn storage_changed(&self, _: dom::StorageChange) {}
-}
-
 const OPENED: [u8; 16] = [5; 16];
 
 /// What the browser gives of a window it opened in this renderer.
@@ -999,9 +985,11 @@ fn opened_page(told: &Rc<RefCell<Told>>) -> dom_api::NewWindow {
     dom_api::NewWindow::Opened(Box::new(dom_api::OpenedPage {
         local_token: LocalFrameToken(OPENED),
         devtools_token: dom_api::DevToolsFrameToken(OPENED),
-        frame_client: Box::new(Client(told.clone(), false)),
-        load_sink: Box::new(Sink(Rc::default())),
-        storage_host: Box::new(NoStorage),
+        hosts: dom_api::LocalRootHostBundle {
+            frame_client: Some(Box::new(Client(told.clone(), false))),
+            load_sink: Some(Box::new(Sink(Rc::default()))),
+            input_monitor: None,
+        },
         initial_loader: Some(7),
         focused: false,
         hidden: true,
@@ -1098,7 +1086,7 @@ fn a_window_opened_here_is_a_page_and_a_local_root() {
     let frames = dom.1.frames.borrow();
     assert!(frames.get(root).unwrap().initial);
     let data = frames.local_root_data(root).unwrap();
-    assert!(data.client.is_some() && data.load_sink.is_some() && data.storage_host.is_some());
+    assert!(data.client.is_some() && data.load_sink.is_some());
     drop(frames);
     drop(tree);
 }
@@ -1521,6 +1509,7 @@ fn a_local_root_comes_with_its_frame_and_goes_with_all_below_it() {
             "workers 2".to_owned(),
             format!("sink {}", tree.root.0),
             format!("sink {}", tree.child.0),
+            format!("realms {},{}", tree.root.0, tree.child.0),
             format!("gone {0} {0} true", tree.root.0),
         ]
     );
@@ -1626,6 +1615,7 @@ fn a_main_frame_gone_to_another_process_leaves_a_proxy() {
         [
             format!("leaving {}", tree.root.0),
             "workers 2".to_owned(),
+            format!("realms {},{}", tree.root.0, tree.child.0),
             format!("gone {0} {0} true", tree.root.0),
             "proxy true".to_owned(),
         ]

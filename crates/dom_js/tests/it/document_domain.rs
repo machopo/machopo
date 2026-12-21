@@ -80,7 +80,6 @@ fn add_child(
         parent_url,
         &format!("var {var_name} = document.body.appendChild(document.createElement('iframe'));"),
     );
-    engine.take_frame_requests();
     let after = crate::child_frames(engine);
     let frame = after
         .into_iter()
@@ -630,12 +629,13 @@ fn every_callback_is_called_in_its_own_realm() {
     engine.run_all_due_tasks();
     seen.push(log(&mut engine));
 
+    let dom_sink = engine.dom_mut().install_recording_sink();
     run_top(
         &mut engine,
         top,
         "d.body.appendChild(d.createElement('canvas')).toBlob(probe('blob'));",
     );
-    let encodes = engine.dom_mut().take_canvas_encodes();
+    let encodes = dom_sink.take_canvas_encodes();
     assert_eq!(encodes.len(), 1);
     engine
         .dom_mut()
@@ -865,7 +865,6 @@ fn document_domain_shared_origin_document_detached_and_window_reuse() {
                 "document.domain = 'a.example.com';",
             );
         }
-        e.take_frame_requests();
         let child = crate::child_frames(&mut e)[0];
         e.create_sandboxed_window(
             child,

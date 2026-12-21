@@ -10,7 +10,7 @@ use dom::{
     IdbCursorState, IdbFactory, IdbIndex, IdbIndexMeta, IdbIndexState, IdbKeyRange,
     IdbKeyRangeData, IdbObjectStore, IdbObjectStoreState, IdbPendingBackfill, IdbReadyState,
     IdbRequestResultKind, IdbStoreMeta, IdbTargetKind, IdbTargetState, IdbTxDurability,
-    IdbTxLifecycle, IdbTxMode, IdbUpgradeSnapshot, NodeRoot, TargetRoot, Window, WorkerGlobalScope,
+    IdbTxLifecycle, IdbTxMode, IdbUpgradeSnapshot, TargetRoot, Window, WorkerGlobalScope,
 };
 use elise::{Gc, Persistent};
 use protocol::BigBuffer;
@@ -403,11 +403,7 @@ fn send_submit_op_from_op<O: OpFront>(
 }
 
 fn send_outbound_from_op<O: OpFront>(op: &mut O, request: OutboundIdbRequest) {
-    if let Some(worker_host) = op.worker_global_host() {
-        worker_host.send_indexed_db(request);
-    } else {
-        op.send_indexed_db(request);
-    }
+    op.send_indexed_db(request);
 }
 
 fn mirror_store_meta(store: IdbObjectStoreMetadata) -> IdbStoreMeta {
@@ -4193,22 +4189,6 @@ pub fn deactivate_pending_transactions<H: ScriptHost>(
                 },
             ));
         }
-    }
-}
-
-/// Drops an execution context's rooted IndexedDB objects on unload and notifies
-/// the browser to release its locks and pending requests.
-pub(crate) fn unload_document<H: ScriptHost>(host: &mut H, document: &NodeRoot) {
-    let scope_id = host.mutate(|cx| {
-        let window = cx.window_of(document.get(cx.gc))?;
-        let context = cx.window_context(window);
-        cx.clear_execution_context_indexed_db(context)
-    });
-    if let Some(scope_id) = scope_id {
-        host.forget_idb_scope(scope_id);
-        host.send_indexed_db(OutboundIdbRequest::Ready(IdbHostRequest::ForgetScope {
-            scope_id,
-        }));
     }
 }
 

@@ -468,21 +468,6 @@ pub(crate) fn init_message_event<'gc, O: OpFront>(
     Ok(())
 }
 
-/// Closes an unloading document's active hidden stream transfer ports and
-/// notifies the script host to release their endpoint state.
-pub(crate) fn unload_document_stream_ports<H: ScriptHost>(host: &mut H, document: &dom::NodeRoot) {
-    let dropped = host.mutate(|cx| {
-        let Some(window) = cx.window_of(document.get(cx.gc)) else {
-            return Vec::new();
-        };
-        let context = cx.window_context(window);
-        cx.drain_stream_ports(context)
-    });
-    for callback_id in dropped {
-        host.drop_stream_port(callback_id);
-    }
-}
-
 /// Delivers `global`'s message numbered `number` (a task of the posted
 /// message task source): deserialized in its realm (`ScriptHost::
 /// deserialize_message`) as a trusted `message` event's `data` (a

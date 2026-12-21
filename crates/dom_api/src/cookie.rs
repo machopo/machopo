@@ -2,15 +2,14 @@
 //! and `navigator.cookieEnabled`: the browser keeps the cookies, and the
 //! host asks it (Blink's `CookieJar` through the frame's
 //! `RestrictedCookieManager`), each read waiting for the answer. A write
-//! is queued in the DOM in its operation and handed the host before the
-//! call returns, with `localStorage`'s changes (`Cx::take_cookie_writes`):
-//! a read after it, out of an operation, comes after it.
+//! is pushed directly to the host through [`OpFront::set_cookie`] inside the
+//! setter operation: a later read, out of an operation, comes after it.
 
 use dom::{Navigator, NodeRef, NodeRoot};
 use elise::Persistent;
 
 use crate::exception::{DomException, ExceptionName};
-use crate::typed::{DomStr, ScriptHost};
+use crate::typed::{DomStr, OpFront, ScriptHost};
 use crate::{ApiCx, ApiError};
 
 /// The host's side of cookies (Blink's `CookieJar` and its
@@ -23,8 +22,8 @@ pub trait CookieHost {
     fn cookies(&self, loader: u64, url: &str) -> String;
 
     /// Sets `line` as script sets it at `url` (`SetCookieFromString`),
-    /// without waiting: a later `cookies` sees it. Given the DOM's queued
-    /// writes (`Cx::take_cookie_writes`) by the engine.
+    /// without waiting: a later `cookies` sees it. Pushed immediately from
+    /// `document.cookie`'s setter via [`OpFront::set_cookie`].
     fn set_cookie(&self, loader: u64, url: &str, line: &str);
 
     /// Whether the cookie policy lets the document have every cookie
@@ -75,7 +74,14 @@ enum Access {
     At { url: String, through: NodeRoot },
 }
 
-fn access<'gc>(cx: &ApiCx<'_, 'gc>, document: NodeRef<'gc>) -> Access {
+/// Unrooted variant of [`Access`] used inside `set_document_cookie`.
+enum AccessRef<'gc> {
+    Averse,
+    Opaque,
+    At { url: String, through: NodeRef<'gc> },
+}
+
+fn access_ref<'gc>(cx: &ApiCx<'_, 'gc>, document: NodeRef<'gc>) -> AccessRef<'gc> {
     // In a browsing context: a window's, not discarded.
     let in_context = crate::history::is_fully_active(cx, document);
     let through = cx.origin_document(document);
@@ -83,22 +89,33 @@ fn access<'gc>(cx: &ApiCx<'_, 'gc>, document: NodeRef<'gc>) -> Access {
         .parsed_document_url(through)
         .filter(|url| matches!(url.scheme(), "http" | "https"));
     let (true, Some(url)) = (in_context, url) else {
-        return Access::Averse;
+        return AccessRef::Averse;
     };
     if !cx
         .document_origin(document)
         .is_some_and(|origin| origin.is_tuple())
     {
-        return Access::Opaque;
+        return AccessRef::Opaque;
     }
     let loader_doc = if cx.document_loader(document).is_some() {
         document
     } else {
         through
     };
-    Access::At {
+    AccessRef::At {
         url: url.into(),
-        through: cx.root(loader_doc),
+        through: loader_doc,
+    }
+}
+
+fn access<'gc>(cx: &ApiCx<'_, 'gc>, document: NodeRef<'gc>) -> Access {
+    match access_ref(cx, document) {
+        AccessRef::Averse => Access::Averse,
+        AccessRef::Opaque => Access::Opaque,
+        AccessRef::At { url, through } => Access::At {
+            url,
+            through: cx.root(through),
+        },
     }
 }
 
@@ -130,17 +147,20 @@ pub(crate) fn document_cookie<H: ScriptHost>(
 
 /// `document.cookie`'s setter: `value` received as a cookie of its cookie
 /// URL, as script sets one (RFC 6265bis's "receive a cookie", non-HTTP),
-/// queued for the host; nothing for a cookie-averse document.
-pub(crate) fn set_document_cookie<'gc>(
+/// pushed immediately to the host; nothing for a cookie-averse document.
+pub(crate) fn set_document_cookie<'gc, O: OpFront>(
+    op: &mut O,
     cx: &ApiCx<'_, 'gc>,
     this: NodeRef<'gc>,
     value: &str,
 ) -> Result<(), ApiError> {
-    match access(cx, this) {
-        Access::Averse => Ok(()),
-        Access::Opaque => Err(opaque()),
-        Access::At { url, through } => {
-            cx.queue_cookie_write(through.get(cx.gc), url, value.to_owned());
+    match access_ref(cx, this) {
+        AccessRef::Averse => Ok(()),
+        AccessRef::Opaque => Err(opaque()),
+        AccessRef::At { url, through } => {
+            if let Some(loader) = cx.document_loader(through) {
+                op.set_cookie(loader.loader, &url, value);
+            }
             Ok(())
         }
     }

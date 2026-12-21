@@ -229,7 +229,6 @@ fn src_and_srcdoc_navigate_the_child() {
     });
     // A frame that went makes no window.
     run(&mut engine, "f.remove();");
-    engine.take_frame_requests();
     assert!(
         engine
             .create_window(frame, "https://example.test/a/d.html", Instant::now())
@@ -249,7 +248,6 @@ fn a_realm_its_frame_left_runs_no_microtasks() {
         &mut engine,
         "var f = document.body.appendChild(document.createElement('iframe'));",
     );
-    engine.take_frame_requests();
     let [frame] = crate::child_frames(&mut engine)[..] else {
         panic!("one frame made");
     };
@@ -340,7 +338,6 @@ fn a_document_navigated_from_is_no_longer_fully_active() {
          f.src = 'https://other.test/';",
     );
     assert_eq!(log(&mut engine), "true");
-    engine.take_frame_requests();
     let frame = crate::child_frames(&mut engine)[0];
     drop(
         engine
@@ -374,7 +371,6 @@ fn an_iframes_policy_sent_goes_with_its_frame() {
          f.src = 'https://other.test/';",
     );
     assert_eq!(engine.sent_frame_policies(), 5);
-    engine.take_frame_requests();
     let frame = crate::child_frames(&mut engine)[0];
     drop(
         engine
@@ -407,7 +403,6 @@ fn a_window_gone_leaves_no_pending_promise() {
          f.src = 'https://other.test/';",
     );
     assert_eq!(engine.pending_promises(), before + 2);
-    engine.take_frame_requests();
     let frame = crate::child_frames(&mut engine)[0];
     drop(
         engine
@@ -454,7 +449,6 @@ fn a_document_has_its_origin_from_the_one_it_inherits() {
          var again = document.body.appendChild(document.createElement('iframe'));
          0",
     );
-    engine.take_frame_requests();
     let frames = crate::child_frames(&mut engine);
     let [other, srcdoc, blank, again] = frames[..] else {
         panic!("{frames:?}");
@@ -508,7 +502,6 @@ fn realms_reach_each_other_by_origin() {
          log.push(same.contentWindow.document === same.contentDocument);",
     );
     assert_eq!(log(&mut engine), "true");
-    engine.take_frame_requests();
     let frames = crate::child_frames(&mut engine);
     let [same, other, srcdoc] = frames[..] else {
         panic!("{frames:?}");
@@ -832,7 +825,6 @@ fn a_childs_intersection_observers_are_called_back() {
          new f.contentWindow.IntersectionObserver(entries => log.push('child ' + entries.length))
              .observe(d.body);",
     );
-    engine.take_frame_requests();
     let child = crate::child_frames(&mut engine)[0];
     let (_, owner) = engine.frame_parent(child).expect("the frame made");
     let queue = engine.dom_mut().mutate(|cx| {
@@ -912,7 +904,6 @@ fn an_opened_initial_about_blank_does_not_keep_its_window() {
          f.contentDocument.write('<p>written</p>');
          f.contentDocument.close();",
     );
-    engine.take_frame_requests();
     let frames = crate::child_frames(&mut engine);
     let [f] = frames[..] else {
         panic!("{frames:?}");
@@ -950,7 +941,6 @@ fn a_frames_window_proxy_stays() {
          w.addEventListener('load', () => log.push('load on the window kept'));
          wg.marker = 'kept';",
     );
-    engine.take_frame_requests();
     let frames = crate::child_frames(&mut engine);
     let [f, g, h] = frames[..] else {
         panic!("{frames:?}");
@@ -1032,7 +1022,6 @@ fn a_childs_initial_window_has_the_page_focus() {
          w.addEventListener('focus', () => log.push('focus'));
          w.addEventListener('blur', () => log.push('blur'));",
     );
-    engine.take_frame_requests();
     let frame = *crate::child_frames(&mut engine).first().expect("made");
     engine
         .create_window(frame, "https://example.test/a/b.html", Instant::now())
@@ -1085,7 +1074,6 @@ fn the_pages_visibility_reaches_every_frame() {
          document.addEventListener('visibilitychange', e => log.push('top ' + document.visibilityState + ' ' + e.bubbles));
          w.document.addEventListener('visibilitychange', () => log.push('child ' + w.document.hidden));",
     );
-    engine.take_frame_requests();
     engine.set_page_visible(false);
     assert_eq!(log(&mut engine), "top hidden true / child true");
     engine.set_page_visible(false);
@@ -1199,7 +1187,6 @@ fn a_frame_removed_as_its_document_unloads_is_unloaded_once() {
         &mut engine,
         "var f = document.body.appendChild(document.createElement('iframe'));",
     );
-    engine.take_frame_requests();
     let frame = *crate::child_frames(&mut engine).first().expect("made");
     engine
         .create_window(frame, "https://example.test/a/b.html", Instant::now())
@@ -1225,7 +1212,6 @@ fn a_navigated_frames_realm_and_unload() {
         &mut engine,
         "var f = document.body.appendChild(document.createElement('iframe'));",
     );
-    engine.take_frame_requests();
     let frame = *crate::child_frames(&mut engine).first().expect("made");
     assert!(
         engine.unload_document(frame).is_none(),
@@ -1246,7 +1232,6 @@ fn a_navigated_frames_realm_and_unload() {
          g.contentWindow.addEventListener('unload', () => log.push('inner unload'));
          body.appendChild(d.createElement('img')).src = 'x.png';",
     );
-    engine.take_frame_requests();
     // Its image is let go with it.
     let url = "https://example.test/a/x.png";
     engine.perform_microtask_checkpoint();
@@ -1294,7 +1279,6 @@ fn a_removed_frames_images_go() {
         &mut engine,
         "var f = document.body.appendChild(document.createElement('iframe'));",
     );
-    engine.take_frame_requests();
     let frame = *crate::child_frames(&mut engine).first().expect("made");
     engine
         .create_window(frame, "https://example.test/a/b.html", Instant::now())
@@ -1406,7 +1390,6 @@ fn the_globals_document_is_cached_and_follows_the_window() {
          for (let i = 0; i < 5; i++) read();
          log.push(read() === before, mine() === w);",
     );
-    engine.take_frame_requests();
     let frame = *crate::child_frames(&mut engine).first().expect("made");
     engine
         .create_window(frame, "https://example.test/a/next.html", Instant::now())

@@ -364,7 +364,6 @@ fn a_child_frames_script_runs_in_its_realm() {
         "window.f = document.documentElement.appendChild(document.createElement('iframe'));
          window.g = document.documentElement.appendChild(document.createElement('iframe'));",
     );
-    engine.take_frame_requests();
     let frames = crate::child_frames(&mut engine);
     let [child, other] = frames[..] else {
         panic!("{frames:?}");

@@ -22,8 +22,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use base::AtomicSequenceNumber;
 use dom::{
-    BroadcastChannelCloseHook, BroadcastChannelCommand, BroadcastChannelSubmitter,
-    BroadcastMessageData, ImageBitmapData, RemoteBlob,
+    BroadcastChannelCloseHook, BroadcastChannelCommand, BroadcastMessageData, ImageBitmapData,
+    RemoteBlob,
 };
 use protocol::broadcast_channel::{BroadcastChannelHostRequest, ChannelName};
 use protocol::control_channel::{BrowserSender, SendError};
@@ -245,15 +245,16 @@ pub(crate) fn from_wire_message(
     }
 }
 
-/// Builds the immediate DOM command submitter for a renderer main thread
-/// (`worker_binding: None`) or a dedicated/shared worker thread
+/// Handles an immediate DOM `BroadcastChannel` command for a renderer main
+/// thread (`worker_binding: None`) or a dedicated/shared worker thread
 /// (`worker_binding: Some((token, creator_loader))`).
-pub(crate) fn submitter(
-    to_browser: BrowserSender,
-    transport: Arc<RendererBlobTransport>,
+pub(crate) fn handle_command(
+    to_browser: &BrowserSender,
+    transport: &RendererBlobTransport,
     worker_binding: Option<(WorkerToken, u64)>,
-) -> BroadcastChannelSubmitter {
-    Box::new(move |command| match command {
+    command: BroadcastChannelCommand,
+) {
+    match command {
         BroadcastChannelCommand::Register {
             channel_id,
             loader,
@@ -319,7 +320,7 @@ pub(crate) fn submitter(
                 BroadcastChannelHostRequest::Unregister { channel_id },
             ));
         }
-    })
+    }
 }
 
 /// Builds the GC-free thread-safe unregister hook invoked from

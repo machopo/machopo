@@ -152,7 +152,10 @@ impl SriHarness {
         engine
             .local_root(frame)
             .expect("local root")
-            .set_load_sink(Box::new(sink.clone()));
+            .bind_hosts(dom_api::LocalRootHostBundle {
+                load_sink: Some(Box::new(sink.clone())),
+                ..Default::default()
+            });
         let mut harness = Self {
             engine: Some(Box::new(engine)),
             frame,
@@ -831,16 +834,16 @@ fn csp_external_script_sri_hash_allowlisting_and_stylesheet_exclusion() {
 fn fetch_sri_in_window_verifies_body_and_handles_edge_cases() {
     use std::sync::Arc;
 
-    use dom_api::{FetchStreamSink, FetchedResponse, FetchedResponseBody, StreamPullResult};
+    use dom_api::{FetchedResponse, FetchedResponseBody, StreamPullResult, StreamSink};
     use protocol::network::ResponseTainting;
 
     #[derive(Default)]
     struct CancelTracker(Rc<RefCell<Vec<u64>>>);
-    impl FetchStreamSink for CancelTracker {
-        fn pull_stream(&self, _: u64, _: usize) -> StreamPullResult {
+    impl StreamSink for CancelTracker {
+        fn pull_fetch_stream(&self, _: u64, _: usize) -> StreamPullResult {
             StreamPullResult::Pending
         }
-        fn cancel_stream(&self, stream_id: u64) {
+        fn cancel_fetch_stream(&self, stream_id: u64) {
             self.0.borrow_mut().push(stream_id);
         }
     }
@@ -849,7 +852,7 @@ fn fetch_sri_in_window_verifies_body_and_handles_edge_cases() {
     let sink = crate::fetch::Sink::on(&mut page);
     let cancelled = Rc::new(RefCell::new(Vec::new()));
     page.engine
-        .set_fetch_stream_sink(Box::new(CancelTracker(Rc::clone(&cancelled))));
+        .set_stream_sink(Box::new(CancelTracker(Rc::clone(&cancelled))));
 
     let payload = b"hello fetch sri";
     let ok256 = sha256(payload);
@@ -1101,7 +1104,13 @@ fn fetch_sri_in_dedicated_and_shared_worker() {
     for kind in [dom::WorkerKind::Dedicated, dom::WorkerKind::Shared] {
         let mut engine = dom_js::V8WorkerEngine::new(EngineSettings { web_tests: true }, kind);
         let tokens = dom::TaskTokens::new();
-        engine.set_task_waker(tokens.waker());
+        engine.bind_hosts(dom_api::WorkerHostBundle {
+            common: dom_api::CommonThreadHosts {
+                task_waker: Some(tokens.waker()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
         let sent = Rc::new(RefCell::new(WorkerSent::default()));
         let url = url::Url::parse("https://example.test/worker.js").unwrap();
         engine.create_global(

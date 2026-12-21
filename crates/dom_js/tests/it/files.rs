@@ -3,7 +3,10 @@
 //! `load`, `loadend`; what it makes of the bytes; `abort()`; a read while
 //! one goes on), and the blob URLs `URL.createObjectURL` gives the host.
 
-use dom_api::{FrameRequest, ScriptEngine};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use dom_api::{FetchOrigin, FrameId, LoadSink, ScriptEngine};
 
 use crate::history::Page;
 
@@ -77,18 +80,51 @@ fn a_readers_events_are_tasks() {
 /// one of a document with none goes nowhere.
 #[test]
 fn blob_urls_go_to_the_host() {
+    struct BlobUrlSink {
+        expected_frame: FrameId,
+        events: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl LoadSink for BlobUrlSink {
+        fn start_fetch(
+            &mut self,
+            _: FrameId,
+            _: &dom::FetchRequest,
+            _: &FetchOrigin,
+        ) -> Option<u64> {
+            None
+        }
+        fn cancel_fetch(&mut self, _: u64) {}
+        fn register_blob_url(&self, frame: FrameId, loader: u64, url: &str, data: &dom::BlobData) {
+            assert_eq!(frame, self.expected_frame);
+            assert_eq!(loader, 7, "its document's");
+            self.events.borrow_mut().push(format!(
+                "register {url} {} {:?}",
+                data.type_(),
+                data.bytes()
+            ));
+        }
+        fn revoke_blob_url(&self, loader: u64, url: &str) {
+            assert_eq!(loader, 7, "its document's");
+            self.events.borrow_mut().push(format!("revoke {url}"));
+        }
+        fn frame_gone(&self, _: FrameId) {}
+    }
+
     let mut engine = crate::TestEngine::new(dom_api::EngineSettings { web_tests: true });
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let top = engine.top_frame();
+    engine.set_load_sink(Box::new(BlobUrlSink {
+        expected_frame: top,
+        events: Rc::clone(&events),
+    }));
     let document = engine
-        .create_window(
-            engine.top_frame(),
-            "https://example.test/",
-            std::time::Instant::now(),
-        )
+        .create_window(top, "https://example.test/", std::time::Instant::now())
         .expect("a window");
     let mut page = Page::of(engine);
     page.eval("URL.createObjectURL(new Blob(['no loader'])); 0");
     assert!(
-        page.engine.take_frame_requests().is_empty(),
+        events.borrow().is_empty(),
         "a document the browser gave no loader"
     );
     page.engine.dom_mut().mutate(|cx| {
@@ -114,29 +150,8 @@ fn blob_urls_go_to_the_host() {
         "URL.revokeObjectURL('blob:https://other.test/x'); URL.revokeObjectURL('nope'); URL.revokeObjectURL('{url}#f'); \
          URL.revokeObjectURL('{url}'); 0"
     ));
-    let requests: Vec<String> = page
-        .engine
-        .take_frame_requests()
-        .into_iter()
-        .map(|request| match request {
-            FrameRequest::RegisterBlobUrl {
-                frame,
-                loader,
-                url,
-                data,
-            } => {
-                assert_eq!(frame, page.engine.top_frame());
-                assert_eq!(loader, 7, "its document's");
-                format!("register {url} {} {:?}", data.type_(), data.bytes())
-            }
-            FrameRequest::RevokeBlobUrl { loader, url } => {
-                assert_eq!(loader, 7, "its document's");
-                format!("revoke {url}")
-            }
-        })
-        .collect();
     assert_eq!(
-        requests,
+        *events.borrow(),
         [
             format!("register {url} text/x [104, 105]"),
             format!("revoke {url}#f"),

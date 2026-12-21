@@ -128,9 +128,6 @@ pub(crate) struct State {
     /// cannot be downcast back from a `v8::Value`.
     pub(crate) font_load_promises: rustc_hash::FxHashMap<u64, v8::Global<v8::PromiseResolver>>,
     pub(crate) next_font_load_promise: base::SequenceNumber<u64>,
-    /// What reads and writes the frames' cookies, the host's
-    /// (`ScriptEngine::set_cookie_host`); none without one: no cookies.
-    pub(crate) cookie_host: Option<Box<dyn dom_api::CookieHost>>,
     /// Every local root's layout, the host's (`EngineLocalRoot::set_layout`):
     /// lent on demand by target document (`dom_api::ApiCx::with_layouts`).
     /// In a box of its own: in the state, beside the fields each call
@@ -191,50 +188,29 @@ pub(crate) struct Caches {
     /// (`OpFront::ret_fresh_string`: no string of the DOM's made of it),
     /// for the tests.
     pub(crate) fresh_strings: Cell<u64>,
-    /// The host of the dedicated workers the engine's realms make, and in
-    /// a worker's engine the worker's own host (`dom_api::WorkerHost`,
-    /// `dom_api::WorkerGlobalHost`): a member's operation calls them at
-    /// once (`new Worker()`, `postMessage()`), so they are here, what an
-    /// operation reads. None till the host gives one.
+    /// Cold host services packed behind a single heap indirection at the tail
+    /// of `Caches` so hot binding tables (`strings`, `names`, `name_slots`,
+    /// `attribute_slots`) stay compact and cache-line stable.
+    pub(crate) hosts: Box<HostServices>,
+}
+
+/// Cold host services owned by the isolate, accessed on host boundary calls
+/// (Web Workers, Web Storage, Cookies, IndexedDB, remote blobs, and Web
+/// Streams) rather than hot DOM attribute/node lookups.
+#[derive(Default)]
+pub(crate) struct HostServices {
     pub(crate) worker_host: Option<Box<dyn dom_api::WorkerHost>>,
     pub(crate) worker_global_host: Option<Box<dyn dom_api::WorkerGlobalHost>>,
-    /// Boxed IndexedDB outbound sink, monotonic ids, and active scope roots.
-    pub(crate) indexed_db: Box<crate::indexed_db::IdbState>,
-    /// Boxed remote blob streaming sink and active consumer roots.
-    pub(crate) blob_reads: Box<RemoteBlobState>,
-    /// Per-thread pull-driven streaming `fetch()` response body sink.
-    pub(crate) fetch_streams: Option<std::rc::Rc<dyn dom_api::FetchStreamSink>>,
-    /// Isolate-scoped V8 templates and active host-backed stream sources.
-    pub(crate) streams: Box<crate::streams::StreamsCache>,
+    pub(crate) storage_host: Option<Box<dyn dom_api::StorageHost>>,
+    pub(crate) cookie_host: Option<Box<dyn dom_api::CookieHost>>,
+    pub(crate) indexed_db: crate::indexed_db::IdbState,
+    pub(crate) blob_reads: RemoteBlobState,
+    pub(crate) stream_sink: Option<std::rc::Rc<dyn dom_api::StreamSink>>,
+    pub(crate) streams: crate::streams::StreamsCache,
 }
 
-impl Drop for Caches {
-    fn drop(&mut self) {
-        self.streams.cancel_all_remote(
-            self.blob_reads.sink.as_deref(),
-            self.fetch_streams.as_deref(),
-        );
-    }
-}
-
-/// Per-thread outbound remote blob stream sink, in-flight consumer roots, and
-/// `web_tests`-only pending `testRunner.createTestRemoteBlob` promises.
-#[derive(Default)]
-pub(crate) struct RemoteBlobState {
-    pub(crate) sink: Option<Box<dyn dom_api::BlobReadSink>>,
-    next_id: u64,
-    pub(crate) pending: rustc_hash::FxHashMap<u64, dom_api::PendingRemoteBlobRead>,
-    pub(crate) pending_test_blobs:
-        rustc_hash::FxHashMap<u64, (v8::Global<v8::Context>, v8::Global<v8::PromiseResolver>)>,
-}
-
-impl RemoteBlobState {
-    pub(crate) fn next_id(&mut self) -> u64 {
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-        self.next_id
-    }
-
-    pub(crate) fn start_read(
+impl HostServices {
+    pub(crate) fn start_blob_read(
         &mut self,
         handle: dom::RemoteBlob,
         offset: u64,
@@ -245,18 +221,51 @@ impl RemoteBlobState {
             pending.consumer,
             dom_api::RemoteBlobConsumer::FileReader { .. }
         );
-        let id = self.next_id();
-        let sink = self.sink.as_deref()?;
-        self.pending.insert(id, pending);
-        sink.start_read(id, handle, offset, len, report_progress);
+        let id = self.blob_reads.next_id();
+        let sink = self.stream_sink.as_deref()?;
+        self.blob_reads.pending.insert(id, pending);
+        sink.start_blob_read(id, handle, offset, len, report_progress);
         Some(id)
     }
 
-    pub(crate) fn cancel_read(&mut self, read_id: u64) {
-        self.pending.remove(&read_id);
-        if let Some(sink) = self.sink.as_deref() {
-            sink.cancel_read(read_id);
+    pub(crate) fn cancel_blob_read(
+        &mut self,
+        read_id: u64,
+    ) -> Option<dom_api::PendingRemoteBlobRead> {
+        let removed = self.blob_reads.pending.remove(&read_id);
+        if let Some(sink) = self.stream_sink.as_deref() {
+            sink.cancel_blob_read(read_id);
         }
+        removed
+    }
+}
+
+impl Drop for HostServices {
+    fn drop(&mut self) {
+        if let Some(sink) = self.stream_sink.as_deref() {
+            for read_id in self.blob_reads.pending.keys().copied() {
+                sink.cancel_blob_read(read_id);
+            }
+        }
+        self.blob_reads.pending.clear();
+        self.streams.cancel_all_remote(self.stream_sink.as_deref());
+    }
+}
+
+/// Per-thread in-flight remote blob consumer roots and `web_tests`-only pending
+/// `testRunner.createTestRemoteBlob` promises.
+#[derive(Default)]
+pub(crate) struct RemoteBlobState {
+    next_id: u64,
+    pub(crate) pending: rustc_hash::FxHashMap<u64, dom_api::PendingRemoteBlobRead>,
+    pub(crate) pending_test_blobs:
+        rustc_hash::FxHashMap<u64, (v8::Global<v8::Context>, v8::Global<v8::PromiseResolver>)>,
+}
+
+impl RemoteBlobState {
+    pub(crate) fn next_id(&mut self) -> u64 {
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.next_id
     }
 }
 
@@ -355,12 +364,7 @@ pub(crate) fn install(isolate: &mut v8::Isolate, kind: GlobalKind) {
                 wrappers_wasted: Cell::new(0),
                 wrappers_ahead: Cell::new(0),
                 fresh_strings: Cell::new(0),
-                worker_host: None,
-                worker_global_host: None,
-                indexed_db: Box::new(crate::indexed_db::IdbState::default()),
-                blob_reads: Box::new(RemoteBlobState::default()),
-                fetch_streams: None,
-                streams: Box::new(crate::streams::StreamsCache::default()),
+                hosts: Box::new(HostServices::default()),
             },
             templates: (0..slots).map(|_| None).collect(),
             secure_members: (0..slots).map(|_| None).collect(),
@@ -386,7 +390,6 @@ pub(crate) fn install(isolate: &mut v8::Isolate, kind: GlobalKind) {
             when_defined: rustc_hash::FxHashMap::default(),
             font_load_promises: rustc_hash::FxHashMap::default(),
             next_font_load_promise: base::SequenceNumber::starting_at(1),
-            cookie_host: None,
             layouts: Box::new(dom_api::Layouts::new()),
             frames: crate::frames::Frames::new(),
             context_groups: base::SequenceNumber::starting_at(1),
@@ -518,7 +521,7 @@ pub(crate) fn update_elements(scope: &mut Scope<'_, '_, '_>) {
 /// scripts' steps they left run: out of line, most calls queue none.
 #[cold]
 #[inline(never)]
-fn queue_microtasks(scope: &mut Scope<'_, '_, '_>, microtasks: dom::Microtasks) {
+fn queue_microtasks(scope: &mut Scope<'_, '_, '_>, mut microtasks: dom::Microtasks) {
     if microtasks.mutations() {
         queue_mutation_delivery(scope);
     }
@@ -529,26 +532,36 @@ fn queue_microtasks(scope: &mut Scope<'_, '_, '_>, microtasks: dom::Microtasks) 
         queue_image_updates(scope);
     }
     // Not a microtask: the iframes' and scripts' steps, before the call
-    // returns.
+    // returns. Preparing a `<script>` here queues its fetch (`SCRIPTS`) and
+    // may record stack/CSP/microtask bits; fold them in before dispatch below.
     if microtasks.elements() {
         update_elements(scope);
+        let extra = scope.state_mut().0.dom.take_microtasks();
+        if extra.mutations() {
+            queue_mutation_delivery(scope);
+        }
+        if extra.reactions() {
+            queue_backup_element_queue(scope);
+        }
+        if extra.images() {
+            queue_image_updates(scope);
+        }
+        microtasks = microtasks.union(extra);
     }
     // Neither: the promises the operation's animations settled, before the
     // call returns.
     if microtasks.animations() {
         dom_api::settle_animation_notices(&mut crate::listeners::Host { scope });
     }
-    // Nor the stack of the script that asked for loads in the operation,
     // Evaluate connected `<input pattern>` elements whose stylesheets may read
     // `:valid` / `:invalid` before returning to script, folding in any `STACKS`
     // bit raised by invalid-pattern console errors right below.
-    let microtasks = if microtasks.patterns() {
+    if microtasks.patterns() {
         crate::listeners::flush_pending_validity_patterns(scope, true);
         let extra = scope.state_mut().0.dom.take_microtasks();
-        microtasks.union(extra)
-    } else {
-        microtasks
-    };
+        microtasks = microtasks.union(extra);
+    }
+    // Nor the stack of the script that asked for loads in the operation,
     // for DevTools, and where the script is for the console's messages and
     // the violations it left (V8 allocates: not in one). One by an element
     // the scripts' steps above prepared comes after the operation's bits
@@ -568,11 +581,13 @@ fn queue_microtasks(scope: &mut Scope<'_, '_, '_>, microtasks: dom::Microtasks) 
     }
     // Nor the scripts it prepared: requested as they were (Blink's
     // `ScriptLoader::PrepareScript`), their stacks noted above.
-    crate::frames::send_all_script_fetches(scope.state_mut().0);
-    // Nor what changed in `localStorage`: the host told before the call
-    // returns, in order.
-    if microtasks.storage() {
-        crate::frames::send_storage_changes(scope);
+    if microtasks.scripts() {
+        crate::frames::send_all_script_fetches(scope.state_mut().0);
+    }
+    // Nor windows that just gained a `storage` listener: open their storage
+    // areas before the call returns so they observe subsequent changes.
+    if microtasks.storage_listeners() {
+        dom_api::open_for_listeners(&mut crate::listeners::Host { scope });
     }
     // Nor `document.domain` changes: realms sharing the origin document lose
     // their shared V8 security token before the setter returns so the next

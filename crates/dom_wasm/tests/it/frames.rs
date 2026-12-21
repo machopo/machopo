@@ -198,7 +198,10 @@ impl Framed {
         engine.configure_local_root(root, true, None, told("top"), None);
         let log = Log::default();
         let mut local_root = engine.local_root(root).unwrap();
-        local_root.set_frame_client(Box::new(Client(log.clone())));
+        local_root.bind_hosts(dom_api::LocalRootHostBundle {
+            frame_client: Some(Box::new(Client(log.clone()))),
+            ..Default::default()
+        });
         local_root.set_layout(Box::new(Views(log.clone())));
         let document = engine
             .create_window(root, "https://a.test/", Instant::now())

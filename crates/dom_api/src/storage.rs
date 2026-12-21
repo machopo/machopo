@@ -21,19 +21,20 @@ use crate::typed::{OpFront, ScriptHost, StorageAreaObject};
 use crate::{ApiCx, ApiError, dispatch};
 
 /// The host's side of Web Storage (Blink's `StorageController` and the
-/// areas' `mojom::StorageArea`s), the engine's to call.
+/// areas' `mojom::StorageArea`s), bound once on the main-thread engine.
 pub trait StorageHost {
-    /// Frame `frame`'s document opens its `localStorage` or
-    /// `sessionStorage` (`kind`), waiting for the answer: its area, with
-    /// its items unless the DOM has the area already; none if its document
-    /// may have no storage.
+    /// Frame `frame`'s document (inside local root `local_root`) opens its
+    /// `localStorage` or `sessionStorage` (`kind`), waiting for the answer:
+    /// its area, with its items unless the DOM has the area already; none if
+    /// its document may have no storage.
     fn open_storage_area(
         &self,
+        local_root: LocalFrameToken,
         frame: LocalFrameToken,
         kind: StorageKind,
     ) -> Option<OpenedStorageArea>;
 
-    /// Script changed an area, which the DOM has already.
+    /// Script changed an area, which the DOM has already updated.
     fn storage_changed(&self, change: dom::StorageChange);
 }
 
@@ -298,37 +299,53 @@ pub(crate) fn get_item<'gc>(
 }
 
 /// `setItem(key, value)`, and the named setter.
-pub(crate) fn set_item<'gc>(
+pub(crate) fn set_item<'gc, O: OpFront>(
+    op: &mut O,
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, Storage>,
     key: &str,
     value: &str,
 ) -> Result<(), ApiError> {
-    if !cx.storage_set(this, key, value) {
-        // Chrome's message.
-        return Err(ApiError::Dom(DomException {
-            name: ExceptionName::QuotaExceeded,
-            message: format!(
-                "Failed to execute 'setItem' on 'Storage': Setting the value of '{key}' exceeded the quota."
-            ),
-        }));
+    match cx.storage_set(this, key, value) {
+        dom::StorageSetResult::Changed(change) => {
+            op.storage_changed(change);
+            Ok(())
+        }
+        dom::StorageSetResult::Unchanged => Ok(()),
+        dom::StorageSetResult::QuotaExceeded => {
+            // Chrome's message.
+            Err(ApiError::Dom(DomException {
+                name: ExceptionName::QuotaExceeded,
+                message: format!(
+                    "Failed to execute 'setItem' on 'Storage': Setting the value of '{key}' exceeded the quota."
+                ),
+            }))
+        }
     }
-    Ok(())
 }
 
 /// `removeItem(key)`, and the named deleter.
-pub(crate) fn remove_item<'gc>(
+pub(crate) fn remove_item<'gc, O: OpFront>(
+    op: &mut O,
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, Storage>,
     key: &str,
 ) -> Result<(), ApiError> {
-    cx.storage_remove(this, key);
+    if let Some(change) = cx.storage_remove(this, key) {
+        op.storage_changed(change);
+    }
     Ok(())
 }
 
 /// `clear()`.
-pub(crate) fn clear<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Storage>) -> Result<(), ApiError> {
-    cx.storage_clear(this);
+pub(crate) fn clear<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Storage>,
+) -> Result<(), ApiError> {
+    if let Some(change) = cx.storage_clear(this) {
+        op.storage_changed(change);
+    }
     Ok(())
 }
 

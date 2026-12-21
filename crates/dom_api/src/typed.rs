@@ -2426,7 +2426,7 @@ pub trait OpFront: FrontTypes {
     }
 
     /// Starts an asynchronous remote blob stream read registered against the
-    /// thread's [`crate::BlobReadSink`], returning its read ID if a sink is attached.
+    /// thread's [`crate::StreamSink`], returning its read ID if a sink is attached.
     fn start_remote_blob_read(
         &mut self,
         handle: dom::RemoteBlob,
@@ -2436,6 +2436,16 @@ pub trait OpFront: FrontTypes {
     ) -> Option<u64> {
         let _ = (handle, offset, len, pending);
         None
+    }
+
+    /// Forwards an immediate Web Storage mutation to the host [`crate::StorageHost`].
+    fn storage_changed(&mut self, change: dom::StorageChange) {
+        let _ = change;
+    }
+
+    /// Forwards an immediate `document.cookie` write to the host [`crate::CookieHost`].
+    fn set_cookie(&mut self, loader: u64, url: &str, line: &str) {
+        let _ = (loader, url, line);
     }
 
     /// Stores a caller-supplied JS `ReadableStream` object in `edge`.

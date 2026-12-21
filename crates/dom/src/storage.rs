@@ -3,20 +3,19 @@
 //! the window keeps each `Storage`, which is of an area by the host's
 //! number; the DOM keeps each area's items once, for every document of its
 //! key (the host's copy of the browser's area), so what one document
-//! changes another of the key reads at once. What changes is queued for
-//! the host, which the engine hands it before the call returns
-//! (`Cx::take_storage_changes`). A `localStorage` area's changes come back
-//! from the browser, this DOM's and other renderers', and fire `storage`
-//! at the windows of the area but the one that made it
-//! (`Cx::storage_area_changed`); a `sessionStorage` area's fire at once,
-//! the tab's documents all being here.
+//! changes another of the key reads at once. Mutations return their
+//! [`StorageChange`] directly so the API front end pushes it to the host
+//! immediately. A `localStorage` area's changes come back from the browser,
+//! this DOM's and other renderers', and fire `storage` at the windows of
+//! the area but the one that made it (`Cx::storage_area_changed`); a
+//! `sessionStorage` area's fire at once, the tab's documents all being here.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 
 use elise::{Gc, GcObject, HeapVector, JsEdge, LocalExternal, Member, Persistent, WeakMember};
 
-use crate::{Cx, NodeRef, Window, sites};
+use crate::{Cx, Window, sites};
 
 #[derive(GcObject)]
 pub struct Storage {
@@ -224,27 +223,22 @@ impl Items {
     }
 }
 
-/// A cookie script set (`document.cookie`'s setter): the host sends it to
-/// the browser as it does `localStorage`'s changes, before the call
-/// returns, in order.
+/// Outcome of [`Cx::storage_set`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CookieWrite {
-    /// The document's number.
-    pub document: crate::NodeId,
-    /// Its cookie URL.
-    pub url: String,
-    pub line: String,
+pub enum StorageSetResult {
+    /// The item was inserted or changed; callers forward the change to the host.
+    Changed(StorageChange),
+    /// The key already held the same value; nothing changed.
+    Unchanged,
+    /// The item would exceed the area's quota (`QuotaExceededError`).
+    QuotaExceeded,
 }
 
-/// The areas by number, the changes the host has yet to take (and the
-/// cookies script set), the windows whose `storage` listeners want their
-/// areas opened, the last `Storage`'s number, and every `Storage`,
-/// weakly.
+/// The areas by number, the windows whose `storage` listeners want their
+/// areas opened, the last `Storage`'s number, and every `Storage`, weakly.
 #[derive(Default)]
 pub(crate) struct StorageAreas {
     areas: RefCell<HashMap<u64, Area>>,
-    changes: Cell<Vec<StorageChange>>,
-    cookies: Cell<Vec<CookieWrite>>,
     listened: Cell<Vec<Persistent<Window>>>,
     sources: Cell<u64>,
     storages: Cell<Option<Persistent<HeapVector<StorageRef>>>>,
@@ -361,11 +355,18 @@ impl<'gc> Cx<'_, 'gc> {
         self.with_area(storage.area.get(), |area| area.items.map.get(key).cloned())
     }
 
-    /// `key`'s value set to `value`: nothing changes if it was that.
-    /// False, and nothing changes, if the item would grow past the area's
-    /// quota (HTML's `QuotaExceededError`).
+    /// `key`'s value set to `value`: returns [`StorageSetResult::Unchanged`]
+    /// if it already held that value, [`StorageSetResult::QuotaExceeded`] if
+    /// the item would grow past the area's quota (HTML's `QuotaExceededError`),
+    /// or [`StorageSetResult::Changed`] with the [`StorageChange`] to forward
+    /// immediately to the host.
     #[must_use]
-    pub fn storage_set(&self, storage: Gc<'gc, Storage>, key: &str, value: &str) -> bool {
+    pub fn storage_set(
+        &self,
+        storage: Gc<'gc, Storage>,
+        key: &str,
+        value: &str,
+    ) -> StorageSetResult {
         let old = self.with_area(storage.area.get(), |area| {
             if area.items.map.get(key).is_some_and(|old| old == value) {
                 return Ok(None);
@@ -376,56 +377,58 @@ impl<'gc> Cx<'_, 'gc> {
             Ok(Some(area.items.insert(key.to_owned(), value.to_owned())))
         });
         let Ok(old) = old else {
-            return false;
+            return StorageSetResult::QuotaExceeded;
         };
-        if let Some(old) = old {
-            self.storage_changed_here(
+        match old {
+            Some(old) => StorageSetResult::Changed(self.storage_changed_here(
                 storage,
                 StorageMutation::Set {
                     key: key.to_owned(),
                     value: value.to_owned(),
                 },
                 old,
-            );
+            )),
+            None => StorageSetResult::Unchanged,
         }
-        true
     }
 
-    /// `key`'s item removed: nothing changes if there was none.
-    pub fn storage_remove(&self, storage: Gc<'gc, Storage>, key: &str) {
+    /// `key`'s item removed: returns `None` if there was none, or the
+    /// [`StorageChange`] to forward immediately to the host.
+    #[must_use]
+    pub fn storage_remove(&self, storage: Gc<'gc, Storage>, key: &str) -> Option<StorageChange> {
         let old = self.with_area(storage.area.get(), |area| area.items.remove(key));
-        if old.is_some() {
+        old.is_some().then(|| {
             self.storage_changed_here(
                 storage,
                 StorageMutation::Remove {
                     key: key.to_owned(),
                 },
                 old,
-            );
-        }
+            )
+        })
     }
 
-    /// Every item removed: nothing changes if there was none.
-    pub fn storage_clear(&self, storage: Gc<'gc, Storage>) {
+    /// Every item removed: returns `None` if there was none, or the
+    /// [`StorageChange`] to forward immediately to the host.
+    #[must_use]
+    pub fn storage_clear(&self, storage: Gc<'gc, Storage>) -> Option<StorageChange> {
         let had = self.with_area(storage.area.get(), |area| {
             let had = !area.items.map.is_empty();
             area.items.clear();
             had
         });
-        if had {
-            self.storage_changed_here(storage, StorageMutation::Clear, None);
-        }
+        had.then(|| self.storage_changed_here(storage, StorageMutation::Clear, None))
     }
 
-    /// Script changed `storage`'s area (`old` the value before): the host
-    /// told; a `localStorage` area's change waits to be told back, a
-    /// `sessionStorage` one's fires at once.
+    /// Script changed `storage`'s area (`old` the value before): records
+    /// pending ack state for `localStorage`, fires `storage` events immediately
+    /// for `sessionStorage`, and returns the [`StorageChange`] for the host.
     fn storage_changed_here(
         &self,
         storage: Gc<'gc, Storage>,
         mutation: StorageMutation,
         old: Option<String>,
-    ) {
+    ) -> StorageChange {
         let area = storage.area.get();
         let source = storage.source.get();
         let url = self
@@ -451,18 +454,12 @@ impl<'gc> Cx<'_, 'gc> {
             };
             self.queue_storage_events(area, Some(source), &event);
         }
-        let state = &self.changes.storage.changes;
-        let mut changes = state.take();
-        changes.push(StorageChange {
+        StorageChange {
             area,
             mutation,
             source,
             url,
-        });
-        state.set(changes);
-        self.changes
-            .microtasks
-            .set(self.changes.microtasks.get() | crate::Microtasks::STORAGE);
+        }
     }
 
     /// The browser's news of a change to the `localStorage` area `area`
@@ -656,39 +653,12 @@ impl<'gc> Cx<'_, 'gc> {
         state.set(listened);
         self.changes
             .microtasks
-            .set(self.changes.microtasks.get() | crate::Microtasks::STORAGE);
+            .set(self.changes.microtasks.get() | crate::Microtasks::STORAGE_LISTENERS);
     }
 
     /// The windows given `storage` listeners since the last time, taken.
     pub fn take_storage_listened(&self) -> Vec<Persistent<Window>> {
         self.changes.storage.listened.take()
-    }
-
-    /// The changes made since the last time, in order, taken.
-    pub fn take_storage_changes(&self) -> Vec<StorageChange> {
-        self.changes.storage.changes.take()
-    }
-
-    /// Script set `line` as a cookie of `document`'s, at its cookie URL
-    /// `url`: queued for the host, which the engine hands it with the
-    /// storage changes (`take_cookie_writes`).
-    pub fn queue_cookie_write(&self, document: NodeRef<'gc>, url: String, line: String) {
-        let state = &self.changes.storage.cookies;
-        let mut writes = state.take();
-        writes.push(CookieWrite {
-            document: self.node_id(document),
-            url,
-            line,
-        });
-        state.set(writes);
-        self.changes
-            .microtasks
-            .set(self.changes.microtasks.get() | crate::Microtasks::STORAGE);
-    }
-
-    /// The cookies script set since the last time, in order, taken.
-    pub fn take_cookie_writes(&self) -> Vec<CookieWrite> {
-        self.changes.storage.cookies.take()
     }
 
     pub(crate) fn storage_wrapper_edge(&self, storage: Gc<'gc, Storage>) -> &'gc JsEdge {

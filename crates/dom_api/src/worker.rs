@@ -129,13 +129,6 @@ pub trait WorkerHost {
     /// The worker `id` terminated (`Worker.terminate()`): its script
     /// stopped at once, nothing more of it delivered.
     fn terminate_worker(&self, id: u64);
-
-    /// What wakes the realm's thread for its message ports' messages from
-    /// workers' threads (`dom::Dom::set_port_waker`); none if no port of
-    /// its goes to another thread.
-    fn port_waker(&self) -> Option<dom::PortWaker> {
-        None
-    }
 }
 
 /// What carries what a dedicated worker's global sends to the realm that
@@ -223,22 +216,9 @@ pub trait WorkerGlobalHost {
     /// registered it: no load after it gets it.
     fn revoke_blob_url(&self, url: &str);
 
-    /// What wakes the worker's thread for its message ports' messages from
-    /// other threads (`dom::Dom::set_port_waker`); none if no port of its
-    /// goes to another thread.
-    fn port_waker(&self) -> Option<dom::PortWaker> {
-        None
-    }
-
     /// Returns this worker's browser-tracked token for IndexedDB routing.
     fn worker_token(&self) -> Option<protocol::WorkerToken> {
         None
-    }
-
-    /// Forwards an IndexedDB request directly from the worker thread to the
-    /// browser IO thread.
-    fn send_indexed_db(&self, request: crate::OutboundIdbRequest) {
-        let _ = request;
     }
 }
 

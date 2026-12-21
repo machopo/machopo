@@ -268,7 +268,10 @@ fn between_two_windows() -> (V8Engine, FrameId, LocalFrameToken, Asks) {
     engine
         .local_root(root)
         .expect("the local root")
-        .set_frame_client(Box::new(asks.clone()));
+        .bind_hosts(dom_api::LocalRootHostBundle {
+            frame_client: Some(Box::new(asks.clone())),
+            ..Default::default()
+        });
     engine
         .create_window(root, "https://b.test/popup", Instant::now())
         .expect("a window");
@@ -324,7 +327,10 @@ fn script_closes_a_remote_window_script_opened_whatever_its_history() {
     engine
         .local_root(root)
         .expect("the local root")
-        .set_frame_client(Box::new(asks.clone()));
+        .bind_hosts(dom_api::LocalRootHostBundle {
+            frame_client: Some(Box::new(asks.clone())),
+            ..Default::default()
+        });
     engine
         .create_window(root, "https://b.test/popup", Instant::now())
         .expect("a window");
@@ -420,7 +426,10 @@ fn asking_main_frame(
     engine
         .local_root(root)
         .expect("the local root")
-        .set_frame_client(Box::new(asks.clone()));
+        .bind_hosts(dom_api::LocalRootHostBundle {
+            frame_client: Some(Box::new(asks.clone())),
+            ..Default::default()
+        });
     engine
         .create_window(root, url, Instant::now())
         .expect("a window");

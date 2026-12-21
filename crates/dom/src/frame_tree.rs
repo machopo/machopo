@@ -628,9 +628,7 @@ impl<'gc> Cx<'_, 'gc> {
             if owner.is_some() {
                 self.discard_one_document(old);
             } else {
-                self.abort_document_websockets(old);
-                self.abort_document_event_sources(old);
-                self.abort_document_broadcast_channels(old);
+                self.abort_document_transports(old);
             }
             if let Some(data) = self.document_data(old) {
                 data.into_ref().frame.set(self.gc, None);

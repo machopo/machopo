@@ -1123,13 +1123,6 @@ impl dom_api::WorkerHost for WorkersHost {
     fn terminate_worker(&self, id: u64) {
         self.0.terminate(id);
     }
-
-    fn port_waker(&self) -> Option<dom::PortWaker> {
-        Some(match self.0.home {
-            Owner::Main | Owner::Shared => self.0.scheduler.port_waker(),
-            Owner::Worker(id) => self.0.scheduler.worker_port_waker(id),
-        })
-    }
 }
 
 /// A worker's global's host, on its thread: what it sends goes to the
@@ -1181,8 +1174,6 @@ struct GlobalHost {
     outside_csp: Rc<OutsideCsp>,
     /// The blob URLs it registered and hasn't revoked.
     blob_urls: RefCell<HashSet<String>>,
-    /// Per-worker outbound IndexedDB `SubmitOp` throttle.
-    idb_throttle: Rc<RefCell<crate::blob::IdbSubmitThrottle>>,
     /// Set by `close()`: its loop ends after the task that closed it.
     closing: Rc<Cell<bool>>,
     shared: Arc<Shared>,
@@ -1926,18 +1917,8 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         });
     }
 
-    fn port_waker(&self) -> Option<dom::PortWaker> {
-        Some(self.scheduler.worker_port_waker(self.token))
-    }
-
     fn worker_token(&self) -> Option<protocol::WorkerToken> {
         Some(self.token)
-    }
-
-    /// A request that isn't sent fails as on the main thread
-    /// (`RendererIndexedDbSink`).
-    fn send_indexed_db(&self, request: dom_api::OutboundIdbRequest) {
-        self.idb_throttle.borrow_mut().send(request);
     }
 }
 
@@ -2031,7 +2012,7 @@ fn run(thread: WorkerThread) {
         begin_frame,
     } = thread;
     let worker_token = WorkerToken::Dedicated(token);
-    let (mut engine, platform_posted) = setup_worker_engine(
+    let (engine, platform_posted) = setup_worker_engine(
         make,
         settings,
         dom::WorkerKind::Dedicated,
@@ -2040,7 +2021,6 @@ fn run(thread: WorkerThread) {
         fonts.clone(),
         to_browser.clone(),
         scheduler.clone(),
-        &crypto_worker,
     );
     // Terminated before its engine was there to stop.
     if shared.stopping() {
@@ -2110,10 +2090,6 @@ fn run(thread: WorkerThread) {
     } else {
         start.owner_origin.clone().unwrap_or_else(|| url.origin())
     };
-    let closing = Rc::new(Cell::new(false));
-    let fetches = Rc::new(RefCell::new(HashMap::new()));
-    let module_fetches = Rc::new(RefCell::new(HashMap::new()));
-    let xhr_streams = Rc::new(RefCell::new(HashMap::new()));
     let script_url = (origin.is_tuple() && matches!(url.scheme(), "http" | "https"))
         .then(|| url.as_str().to_owned());
     let worker_referrer_policy = if matches!(url.scheme(), "http" | "https") {
@@ -2150,10 +2126,25 @@ fn run(thread: WorkerThread) {
             id,
         },
     });
-    let idb_throttle = Rc::new(RefCell::new(crate::blob::IdbSubmitThrottle::new(
-        to_browser.clone(),
-        not_sent_in(&tasks, worker_token),
-    )));
+    let mut runtime = WorkerRuntime::new(
+        engine,
+        platform_posted,
+        WorkerRuntimeInit {
+            make,
+            settings,
+            agent: agent.clone(),
+            fonts,
+            canvas_encoder,
+            crypto_worker,
+            blob_transport,
+            tasks: Arc::clone(&tasks),
+            to_browser: to_browser.clone(),
+            scheduler: Arc::clone(&scheduler),
+            worker_token,
+            loader,
+            begin_frame,
+        },
+    );
     let host = GlobalHost {
         id,
         token: worker_token,
@@ -2169,84 +2160,18 @@ fn run(thread: WorkerThread) {
             .map_or_else(|| "null".to_owned(), url::Origin::ascii_serialization),
         script_url,
         owner_referrer_policy: start.owner_referrer_policy,
-        fetches: fetches.clone(),
-        xhr_streams: xhr_streams.clone(),
-        module_fetches: module_fetches.clone(),
+        fetches: Rc::clone(&runtime.fetches),
+        xhr_streams: Rc::clone(&runtime.xhr_streams),
+        module_fetches: Rc::clone(&runtime.module_fetches),
         content_security_policies,
         prohibits_mixed_security_contexts: worker_prohibits_mixed,
         insecure_requests_policy: worker_insecure_requests_policy,
         outside_csp: Rc::clone(&outside_csp),
         blob_urls: RefCell::new(HashSet::new()),
-        idb_throttle: Rc::clone(&idb_throttle),
-        closing: closing.clone(),
+        closing: Rc::clone(&runtime.closing),
         shared: shared.clone(),
     };
-    let blob_wake_tasks = Arc::downgrade(&tasks);
-    let blob_readers = crate::blob::BlobReaderManager::new(
-        Arc::clone(&blob_transport),
-        Some(WorkerToken::Dedicated(token)),
-        Arc::new(move |read_id| {
-            if let Some(tasks) = blob_wake_tasks.upgrade() {
-                post_task(&tasks, WorkerTask::BlobPipeReadable { read_id });
-            }
-        }),
-        not_sent_in(&tasks, WorkerToken::Dedicated(token)),
-    );
-    engine.set_blob_read_sink(crate::blob::BlobReaderManager::sink(&blob_readers));
-    let ws_wake_tasks = Arc::downgrade(&tasks);
-    let websockets = crate::websocket::WebSocketManager::new(
-        to_browser.clone(),
-        Rc::clone(&blob_readers),
-        Some((WorkerToken::Dedicated(token), loader)),
-        Arc::new(move || {
-            if let Some(tasks) = ws_wake_tasks.upgrade() {
-                post_task(&tasks, WorkerTask::WebSocketLocalEvents);
-            }
-        }),
-    );
-    engine.set_websocket_ids(blob_transport.websocket_ids());
-    engine.set_indexed_db_ids(blob_transport.indexed_db_ids());
-    engine.set_websocket_submitter(crate::websocket::WebSocketManager::submitter(&websockets));
-    let es_readable_tasks = Arc::downgrade(&tasks);
-    let es_local_tasks = Arc::downgrade(&tasks);
-    let es_request_ids = Arc::clone(&scheduler);
-    let event_sources = crate::eventsource::EventSourceManager::new(
-        to_browser.clone(),
-        Some((WorkerToken::Dedicated(token), loader)),
-        Box::new(move || es_request_ids.next_request_id()),
-        Arc::new(move |connection_id| {
-            if let Some(tasks) = es_readable_tasks.upgrade() {
-                post_task(&tasks, WorkerTask::EventSourceReadable { connection_id });
-            }
-        }),
-        Box::new(move || {
-            if let Some(tasks) = es_local_tasks.upgrade() {
-                post_task(&tasks, WorkerTask::EventSourceLocalEvents);
-            }
-        }),
-    );
-    engine.set_event_source_submitter(crate::eventsource::EventSourceManager::submitter(
-        &event_sources,
-    ));
-    engine.set_broadcast_channel_id_counter(blob_transport.broadcast_channel_ids());
-    engine.set_broadcast_channel_submitter(crate::broadcast_channel::submitter(
-        to_browser.clone(),
-        Arc::clone(&blob_transport),
-        Some((WorkerToken::Dedicated(token), loader)),
-    ));
-    engine
-        .set_broadcast_channel_close_hook(crate::broadcast_channel::close_hook(to_browser.clone()));
-    let keepalive_fetches: Rc<RefCell<HashMap<u64, u64>>> = Rc::new(RefCell::new(HashMap::new()));
-    let fetch_streams = new_worker_fetch_streams(
-        &tasks,
-        to_browser.clone(),
-        WorkerToken::Dedicated(token),
-        Rc::clone(&keepalive_fetches),
-    );
-    engine.set_fetch_stream_sink(crate::fetch_stream::FetchStreamManager::sink(
-        &fetch_streams,
-    ));
-    engine.create_global(
+    runtime.engine.create_global(
         dom_api::WorkerGlobalParams {
             url: url.clone(),
             origin,
@@ -2270,39 +2195,12 @@ fn run(thread: WorkerThread) {
         },
         Box::new(host),
     );
-    // The workers it makes, its thread hearing from them.
-    let workers = Rc::new(Workers::new(
-        Some(make),
-        settings,
-        agent,
-        fonts,
-        canvas_encoder.clone(),
-        crypto_worker.clone(),
-        blob_transport,
-        scheduler.clone(),
-        to_browser.clone(),
-        Owner::Worker(worker_token),
-        WorkerLoaders::Worker(loader),
-    ));
-    let mut begin_frame_sub = begin_frame.map(|(local_root, registrar)| {
-        workers.set_inherited_begin_frame(local_root, registrar.clone());
-        let weak_tasks = Arc::downgrade(&tasks);
-        registrar.subscribe(
-            local_root,
-            Box::new(move |_args, frame_time| {
-                if let Some(tasks) = weak_tasks.upgrade() {
-                    post_task(&tasks, WorkerTask::BeginFrame { frame_time });
-                }
-            }),
-        )
-    });
-    engine.set_worker_host(workers.host());
     // Run (`Some(true)`), not runnable (`Some(false)`: HTML's "run a worker"
     // fires a plain `error` at its `Worker`, and it runs no more), or a
     // module graph whose modules are yet to come (none).
     let ran = match main {
         MainScript::Classic(script) => Some(
-            engine.run_classic_script(&ClassicScript {
+            runtime.engine.run_classic_script(&ClassicScript {
                 source: &script.source,
                 url: script.url.as_str(),
                 base_url: None,
@@ -2315,57 +2213,31 @@ fn run(thread: WorkerThread) {
             }) == ScriptRunOutcome::Ran,
         ),
         MainScript::Module(root, credentials) => {
-            engine.run_module_graph(&start.url, root, credentials)
+            runtime
+                .engine
+                .run_module_graph(&start.url, root, credentials)
         }
     };
     if ran == Some(false) {
+        drop(runtime);
         owner.post(&scheduler, id, WorkerEvent::ScriptFailed);
         return;
     }
     // What its `Worker` posts waits in its queue till its script has run:
     // a module worker's graph may be yet to come.
-    let failed = run_worker_loop(
-        &mut *engine,
+    let failed = runtime.run_loop(
         &tasks,
         &shared,
-        &closing,
-        &platform_posted,
-        &workers,
-        &canvas_encoder,
-        &blob_readers,
-        &idb_throttle,
-        &websockets,
-        &event_sources,
-        &fetch_streams,
-        &keepalive_fetches,
-        &fetches,
-        &xhr_streams,
-        &module_fetches,
         &outside_csp,
         &to_browser,
-        worker_token,
         ran == Some(true),
         &mut StartAnswer(None),
-        &mut begin_frame_sub,
     );
-    engine.abort_all_websockets();
-    {
-        let mut ws = websockets.borrow_mut();
-        ws.abort_all();
-        ws.finish_worker();
-    }
-    engine.abort_all_event_sources();
-    event_sources.borrow_mut().abort_all();
-    engine.abort_all_broadcast_channels();
-    // Drop the `BeginFrame` subscription immediately so the compositor stops
-    // asking Viz for frames without waiting for child worker joins.
-    drop(begin_frame_sub);
-    // The workers it made end with it (HTML: no owner left; Blink's
-    // `DedicatedWorker::Dispose` terminates each), before its engine goes.
-    workers.terminate_all();
+    let closed = runtime.closing.get();
+    drop(runtime);
     if failed {
         owner.post(&scheduler, id, WorkerEvent::ScriptFailed);
-    } else if closing.get() && !shared.stopping() {
+    } else if closed && !shared.stopping() {
         owner.post(&scheduler, id, WorkerEvent::Closed);
     }
 }
@@ -2448,7 +2320,7 @@ fn run_shared(thread: SharedWorkerThread) {
         );
         return;
     };
-    let (mut engine, platform_posted) = setup_worker_engine(
+    let (engine, platform_posted) = setup_worker_engine(
         make,
         settings,
         dom::WorkerKind::Shared,
@@ -2457,7 +2329,6 @@ fn run_shared(thread: SharedWorkerThread) {
         fonts.clone(),
         to_browser.clone(),
         scheduler.clone(),
-        &crypto_worker,
     );
     if shared.stopping() {
         return;
@@ -2474,10 +2345,6 @@ fn run_shared(thread: SharedWorkerThread) {
     } else {
         origin.ascii_serialization()
     };
-    let closing = Rc::new(Cell::new(false));
-    let fetches = Rc::new(RefCell::new(HashMap::new()));
-    let xhr_streams = Rc::new(RefCell::new(HashMap::new()));
-    let module_fetches = Rc::new(RefCell::new(HashMap::new()));
     let script_url =
         (!init.opaque && matches!(url.scheme(), "http" | "https")).then(|| url.as_str().to_owned());
     // Parsed again here, by the parser the browser read them with.
@@ -2500,10 +2367,25 @@ fn run_shared(thread: SharedWorkerThread) {
             worker: token,
         },
     });
-    let idb_throttle = Rc::new(RefCell::new(crate::blob::IdbSubmitThrottle::new(
-        to_browser.clone(),
-        not_sent_in(&tasks, worker_token),
-    )));
+    let mut runtime = WorkerRuntime::new(
+        engine,
+        platform_posted,
+        WorkerRuntimeInit {
+            make,
+            settings,
+            agent: agent.clone(),
+            fonts,
+            canvas_encoder,
+            crypto_worker,
+            blob_transport,
+            tasks: Arc::clone(&tasks),
+            to_browser: to_browser.clone(),
+            scheduler: Arc::clone(&scheduler),
+            worker_token,
+            loader: 0,
+            begin_frame: None,
+        },
+    );
     let host = GlobalHost {
         id: 0,
         token: worker_token,
@@ -2516,84 +2398,18 @@ fn run_shared(thread: SharedWorkerThread) {
         owner_origin: init.owner_origin,
         script_url,
         owner_referrer_policy: init.owner_referrer_policy,
-        fetches: fetches.clone(),
-        xhr_streams: xhr_streams.clone(),
-        module_fetches: module_fetches.clone(),
+        fetches: Rc::clone(&runtime.fetches),
+        xhr_streams: Rc::clone(&runtime.xhr_streams),
+        module_fetches: Rc::clone(&runtime.module_fetches),
         content_security_policies,
         prohibits_mixed_security_contexts: init.prohibits_mixed_security_contexts,
         insecure_requests_policy: init.insecure_requests_policy,
         outside_csp: Rc::clone(&outside_csp),
         blob_urls: RefCell::new(HashSet::new()),
-        idb_throttle: Rc::clone(&idb_throttle),
-        closing: closing.clone(),
+        closing: Rc::clone(&runtime.closing),
         shared: shared.clone(),
     };
-    let blob_wake_tasks = Arc::downgrade(&tasks);
-    let blob_readers = crate::blob::BlobReaderManager::new(
-        Arc::clone(&blob_transport),
-        Some(WorkerToken::Shared(token)),
-        Arc::new(move |read_id| {
-            if let Some(tasks) = blob_wake_tasks.upgrade() {
-                post_task(&tasks, WorkerTask::BlobPipeReadable { read_id });
-            }
-        }),
-        not_sent_in(&tasks, WorkerToken::Shared(token)),
-    );
-    engine.set_blob_read_sink(crate::blob::BlobReaderManager::sink(&blob_readers));
-    let ws_wake_tasks = Arc::downgrade(&tasks);
-    let websockets = crate::websocket::WebSocketManager::new(
-        to_browser.clone(),
-        Rc::clone(&blob_readers),
-        Some((WorkerToken::Shared(token), 0)),
-        Arc::new(move || {
-            if let Some(tasks) = ws_wake_tasks.upgrade() {
-                post_task(&tasks, WorkerTask::WebSocketLocalEvents);
-            }
-        }),
-    );
-    engine.set_websocket_ids(blob_transport.websocket_ids());
-    engine.set_indexed_db_ids(blob_transport.indexed_db_ids());
-    engine.set_websocket_submitter(crate::websocket::WebSocketManager::submitter(&websockets));
-    let es_readable_tasks = Arc::downgrade(&tasks);
-    let es_local_tasks = Arc::downgrade(&tasks);
-    let es_request_ids = Arc::clone(&scheduler);
-    let event_sources = crate::eventsource::EventSourceManager::new(
-        to_browser.clone(),
-        Some((WorkerToken::Shared(token), 0)),
-        Box::new(move || es_request_ids.next_request_id()),
-        Arc::new(move |connection_id| {
-            if let Some(tasks) = es_readable_tasks.upgrade() {
-                post_task(&tasks, WorkerTask::EventSourceReadable { connection_id });
-            }
-        }),
-        Box::new(move || {
-            if let Some(tasks) = es_local_tasks.upgrade() {
-                post_task(&tasks, WorkerTask::EventSourceLocalEvents);
-            }
-        }),
-    );
-    engine.set_event_source_submitter(crate::eventsource::EventSourceManager::submitter(
-        &event_sources,
-    ));
-    engine.set_broadcast_channel_id_counter(blob_transport.broadcast_channel_ids());
-    engine.set_broadcast_channel_submitter(crate::broadcast_channel::submitter(
-        to_browser.clone(),
-        Arc::clone(&blob_transport),
-        Some((WorkerToken::Shared(token), 0)),
-    ));
-    engine
-        .set_broadcast_channel_close_hook(crate::broadcast_channel::close_hook(to_browser.clone()));
-    let keepalive_fetches: Rc<RefCell<HashMap<u64, u64>>> = Rc::new(RefCell::new(HashMap::new()));
-    let fetch_streams = new_worker_fetch_streams(
-        &tasks,
-        to_browser.clone(),
-        WorkerToken::Shared(token),
-        Rc::clone(&keepalive_fetches),
-    );
-    engine.set_fetch_stream_sink(crate::fetch_stream::FetchStreamManager::sink(
-        &fetch_streams,
-    ));
-    engine.create_global(
+    runtime.engine.create_global(
         dom_api::WorkerGlobalParams {
             url: url.clone(),
             origin,
@@ -2614,20 +2430,6 @@ fn run_shared(thread: SharedWorkerThread) {
         },
         Box::new(host),
     );
-    let workers = Rc::new(Workers::new(
-        Some(make),
-        settings,
-        agent,
-        fonts,
-        canvas_encoder.clone(),
-        crypto_worker.clone(),
-        blob_transport,
-        scheduler.clone(),
-        to_browser.clone(),
-        Owner::Worker(worker_token),
-        WorkerLoaders::Worker(0),
-    ));
-    engine.set_worker_host(workers.host());
     let ran = if init.module {
         let request_url = url::Url::parse(&init.request_url).unwrap_or_else(|_| url.clone());
         let root = dom_api::module::FetchedModule {
@@ -2635,14 +2437,14 @@ fn run_shared(thread: SharedWorkerThread) {
             source,
             referrer_policy: init.response_referrer_policy,
         };
-        engine.run_module_graph(
+        runtime.engine.run_module_graph(
             &request_url,
             root,
             crate::loader::script_cors(init.credentials),
         )
     } else {
         Some(
-            engine.run_classic_script(&ClassicScript {
+            runtime.engine.run_classic_script(&ClassicScript {
                 source: &source,
                 url: url.as_str(),
                 base_url: None,
@@ -2656,11 +2458,11 @@ fn run_shared(thread: SharedWorkerThread) {
         )
     };
     if shared.stopping() {
-        workers.terminate_all();
+        drop(runtime);
         return;
     }
     if ran == Some(false) {
-        workers.terminate_all();
+        drop(runtime);
         scheduler.remove_worker_route(worker_token);
         start.tell(
             &to_browser,
@@ -2669,15 +2471,9 @@ fn run_shared(thread: SharedWorkerThread) {
         return;
     }
     if ran == Some(true) {
-        if closing.get() {
+        if runtime.closing.get() {
             tasks.close();
-            engine.abort_all_websockets();
-            {
-                let mut ws = websockets.borrow_mut();
-                ws.abort_all();
-                ws.finish_worker();
-            }
-            workers.terminate_all();
+            drop(runtime);
             scheduler.remove_worker_route(worker_token);
             start.tell(
                 &to_browser,
@@ -2690,53 +2486,290 @@ fn run_shared(thread: SharedWorkerThread) {
             RendererHostMsg::SharedWorkerStarted { worker: token },
         );
     }
-    let mut no_begin_frame = None;
-    let failed = run_worker_loop(
-        &mut *engine,
+    let failed = runtime.run_loop(
         &tasks,
         &shared,
-        &closing,
-        &platform_posted,
-        &workers,
-        &canvas_encoder,
-        &blob_readers,
-        &idb_throttle,
-        &websockets,
-        &event_sources,
-        &fetch_streams,
-        &keepalive_fetches,
-        &fetches,
-        &xhr_streams,
-        &module_fetches,
         &outside_csp,
         &to_browser,
-        worker_token,
         ran == Some(true),
         &mut start,
-        &mut no_begin_frame,
     );
-    engine.abort_all_websockets();
-    {
-        let mut ws = websockets.borrow_mut();
-        ws.abort_all();
-        ws.finish_worker();
-    }
-    engine.abort_all_event_sources();
-    event_sources.borrow_mut().abort_all();
-    engine.abort_all_broadcast_channels();
-    workers.terminate_all();
+    let closed = runtime.closing.get();
+    drop(runtime);
     if failed && !shared.stopping() {
         scheduler.remove_worker_route(worker_token);
         start.tell(
             &to_browser,
             RendererHostMsg::SharedWorkerScriptFailed { worker: token },
         );
-    } else if closing.get() && !shared.stopping() {
+    } else if closed && !shared.stopping() {
         scheduler.remove_worker_route(worker_token);
         start.tell(
             &to_browser,
             RendererHostMsg::SharedWorkerGone { worker: token },
         );
+    }
+}
+
+/// Shared per-worker runtime owning the script engine, transport/fetch/stream
+/// managers, child worker registry, and optional `BeginFrame` subscription.
+///
+/// Serves as an RAII teardown guard: every exit path (normal loop exit,
+/// top-level `self.close()`, parse/module failure, or external stop) executes
+/// the exact same teardown sequence on drop (`drain_pending_csp_reports`,
+/// `engine.teardown()`, WebSocket abort + `finish_worker`, EventSource abort,
+/// `BeginFrame` unsubscribe, and child worker termination).
+struct WorkerRuntime {
+    engine: Box<dyn WorkerEngine>,
+    platform_posted: Arc<crate::task_queue::PlatformTasksPosted>,
+    worker_token: WorkerToken,
+    closing: Rc<Cell<bool>>,
+    fetches: Rc<RefCell<HashMap<u64, WorkerFetch>>>,
+    xhr_streams: Rc<RefCell<HashMap<u64, WorkerXhrStream>>>,
+    module_fetches: Rc<RefCell<HashMap<u64, ModuleFetch>>>,
+    keepalive_fetches: Rc<RefCell<HashMap<u64, u64>>>,
+    idb_throttle: Rc<RefCell<crate::blob::IdbSubmitThrottle>>,
+    blob_readers: Rc<RefCell<crate::blob::BlobReaderManager>>,
+    websockets: Rc<RefCell<crate::websocket::WebSocketManager>>,
+    event_sources: Rc<RefCell<crate::eventsource::EventSourceManager>>,
+    fetch_streams: Rc<RefCell<crate::fetch_stream::FetchStreamManager>>,
+    workers: Rc<Workers>,
+    begin_frame_sub: Option<compositor::BeginFrameSubscription>,
+}
+
+struct WorkerRuntimeInit {
+    make: WorkerEngineMake,
+    settings: EngineSettings,
+    agent: Agent,
+    fonts: WorkerFonts,
+    canvas_encoder: Arc<CanvasEncoder>,
+    crypto_worker: Arc<CryptoWorker>,
+    blob_transport: Arc<crate::blob::RendererBlobTransport>,
+    tasks: Arc<WorkerScheduler>,
+    to_browser: BrowserSender,
+    scheduler: Arc<MainThreadScheduler>,
+    worker_token: WorkerToken,
+    loader: u64,
+    begin_frame: Option<(LocalFrameToken, compositor::BeginFrameRegistrar)>,
+}
+
+impl WorkerRuntime {
+    fn new(
+        mut engine: Box<dyn WorkerEngine>,
+        platform_posted: Arc<crate::task_queue::PlatformTasksPosted>,
+        init: WorkerRuntimeInit,
+    ) -> Self {
+        let WorkerRuntimeInit {
+            make,
+            settings,
+            agent,
+            fonts,
+            canvas_encoder,
+            crypto_worker,
+            blob_transport,
+            tasks,
+            to_browser,
+            scheduler,
+            worker_token,
+            loader,
+            begin_frame,
+        } = init;
+        let closing = Rc::new(Cell::new(false));
+        let fetches = Rc::new(RefCell::new(HashMap::new()));
+        let xhr_streams = Rc::new(RefCell::new(HashMap::new()));
+        let module_fetches = Rc::new(RefCell::new(HashMap::new()));
+        let keepalive_fetches: Rc<RefCell<HashMap<u64, u64>>> =
+            Rc::new(RefCell::new(HashMap::new()));
+        let idb_throttle = Rc::new(RefCell::new(crate::blob::IdbSubmitThrottle::new(
+            to_browser.clone(),
+            not_sent_in(&tasks, worker_token),
+        )));
+        let blob_wake_tasks = Arc::downgrade(&tasks);
+        let blob_readers = crate::blob::BlobReaderManager::new(
+            Arc::clone(&blob_transport),
+            Some(worker_token),
+            Arc::new(move |read_id| {
+                if let Some(tasks) = blob_wake_tasks.upgrade() {
+                    post_task(&tasks, WorkerTask::BlobPipeReadable { read_id });
+                }
+            }),
+            not_sent_in(&tasks, worker_token),
+        );
+        let ws_wake_tasks = Arc::downgrade(&tasks);
+        let websockets = crate::websocket::WebSocketManager::new(
+            to_browser.clone(),
+            Rc::clone(&blob_readers),
+            Some((worker_token, loader)),
+            Arc::new(move || {
+                if let Some(tasks) = ws_wake_tasks.upgrade() {
+                    post_task(&tasks, WorkerTask::WebSocketLocalEvents);
+                }
+            }),
+        );
+        let es_readable_tasks = Arc::downgrade(&tasks);
+        let es_local_tasks = Arc::downgrade(&tasks);
+        let es_request_ids = Arc::clone(&scheduler);
+        let event_sources = crate::eventsource::EventSourceManager::new(
+            to_browser.clone(),
+            Some((worker_token, loader)),
+            Box::new(move || es_request_ids.next_request_id()),
+            Arc::new(move |connection_id| {
+                if let Some(tasks) = es_readable_tasks.upgrade() {
+                    post_task(&tasks, WorkerTask::EventSourceReadable { connection_id });
+                }
+            }),
+            Box::new(move || {
+                if let Some(tasks) = es_local_tasks.upgrade() {
+                    post_task(&tasks, WorkerTask::EventSourceLocalEvents);
+                }
+            }),
+        );
+        let fetch_streams = new_worker_fetch_streams(
+            &tasks,
+            to_browser.clone(),
+            worker_token,
+            Rc::clone(&keepalive_fetches),
+        );
+        let workers = Rc::new(Workers::new(
+            Some(make),
+            settings,
+            agent,
+            fonts,
+            canvas_encoder.clone(),
+            crypto_worker.clone(),
+            Arc::clone(&blob_transport),
+            scheduler.clone(),
+            to_browser.clone(),
+            Owner::Worker(worker_token),
+            WorkerLoaders::Worker(loader),
+        ));
+        let begin_frame_sub = begin_frame.map(|(local_root, registrar)| {
+            workers.set_inherited_begin_frame(local_root, registrar.clone());
+            let weak_tasks = Arc::downgrade(&tasks);
+            registrar.subscribe(
+                local_root,
+                Box::new(move |_args, frame_time| {
+                    if let Some(tasks) = weak_tasks.upgrade() {
+                        post_task(&tasks, WorkerTask::BeginFrame { frame_time });
+                    }
+                }),
+            )
+        });
+        engine.bind_hosts(dom_api::WorkerHostBundle {
+            common: dom_api::CommonThreadHosts {
+                port_waker: Some(scheduler.worker_port_waker(worker_token)),
+                dom_sink: Some(Box::new(WorkerDomSink {
+                    crypto_worker: Arc::clone(&crypto_worker),
+                    canvas_encoder: Arc::clone(&canvas_encoder),
+                    tasks: Arc::downgrade(&tasks),
+                    websockets: Rc::clone(&websockets),
+                    event_sources: Rc::clone(&event_sources),
+                    to_browser: to_browser.clone(),
+                    blob_transport: Arc::clone(&blob_transport),
+                    worker_binding: (worker_token, loader),
+                })),
+                dom_runtime: Some(dom::DomRuntimeConfig {
+                    websocket_ids: Some(blob_transport.websocket_ids()),
+                    broadcast_channel_ids: Some(blob_transport.broadcast_channel_ids()),
+                    broadcast_channel_close_hook: Some(crate::broadcast_channel::close_hook(
+                        to_browser,
+                    )),
+                }),
+                worker_host: Some(workers.host()),
+                indexed_db_sink: Some(crate::blob::RendererIndexedDbSink::boxed(&idb_throttle)),
+                indexed_db_ids: Some(blob_transport.indexed_db_ids()),
+                stream_sink: Some(crate::blob::RendererStreamSink::boxed(
+                    &blob_readers,
+                    &fetch_streams,
+                )),
+                ..Default::default()
+            },
+            canvas_layout: None,
+        });
+        Self {
+            engine,
+            platform_posted,
+            worker_token,
+            closing,
+            fetches,
+            xhr_streams,
+            module_fetches,
+            keepalive_fetches,
+            idb_throttle,
+            blob_readers,
+            websockets,
+            event_sources,
+            fetch_streams,
+            workers,
+            begin_frame_sub,
+        }
+    }
+}
+
+impl Drop for WorkerRuntime {
+    fn drop(&mut self) {
+        self.engine.drain_pending_csp_reports();
+        self.engine.teardown();
+        {
+            let mut ws = self.websockets.borrow_mut();
+            ws.abort_all();
+            ws.finish_worker();
+        }
+        self.event_sources.borrow_mut().abort_all();
+        // Drop the `BeginFrame` subscription immediately so the compositor stops
+        // asking Viz for frames without waiting for child worker joins.
+        drop(self.begin_frame_sub.take());
+        // The workers it made end with it (HTML: no owner left; Blink's
+        // `DedicatedWorker::Dispose` terminates each), before its engine goes.
+        self.workers.terminate_all();
+    }
+}
+
+/// Single-layer [`dom::DomSink`] for a dedicated or shared worker thread,
+/// forwarding off-thread jobs and transport commands directly to the worker's
+/// managers and process-wide worker pools.
+struct WorkerDomSink {
+    crypto_worker: Arc<CryptoWorker>,
+    canvas_encoder: Arc<CanvasEncoder>,
+    tasks: std::sync::Weak<WorkerScheduler>,
+    websockets: Rc<RefCell<crate::websocket::WebSocketManager>>,
+    event_sources: Rc<RefCell<crate::eventsource::EventSourceManager>>,
+    to_browser: BrowserSender,
+    blob_transport: Arc<crate::blob::RendererBlobTransport>,
+    worker_binding: (WorkerToken, u64),
+}
+
+impl dom::DomSink for WorkerDomSink {
+    fn submit_crypto(&self, job: webcrypto::CryptoJob) {
+        self.crypto_worker
+            .submit_worker(job, std::sync::Weak::clone(&self.tasks));
+    }
+
+    fn submit_websocket(&self, command: dom::WebSocketCommand) {
+        self.websockets.borrow_mut().handle_command(command);
+    }
+
+    fn submit_event_source(&self, command: dom::EventSourceCommand) {
+        self.event_sources.borrow_mut().handle_command(command);
+    }
+
+    fn submit_broadcast_channel(&self, command: dom::BroadcastChannelCommand) {
+        crate::broadcast_channel::handle_command(
+            &self.to_browser,
+            &self.blob_transport,
+            Some(self.worker_binding),
+            command,
+        );
+    }
+
+    fn submit_canvas_encode(&self, encode: dom::CanvasEncode) {
+        self.canvas_encoder
+            .send_to_worker(encode, std::sync::Weak::clone(&self.tasks));
+    }
+
+    fn submit_image_bitmap_job(&self, job: dom::ImageBitmapJob) {
+        self.canvas_encoder
+            .send_bitmap_to_worker(job, std::sync::Weak::clone(&self.tasks));
     }
 }
 
@@ -2753,47 +2786,53 @@ fn setup_worker_engine(
     fonts: WorkerFonts,
     to_browser: BrowserSender,
     scheduler: Arc<MainThreadScheduler>,
-    crypto_worker: &Arc<CryptoWorker>,
 ) -> (
     Box<dyn WorkerEngine>,
     Arc<crate::task_queue::PlatformTasksPosted>,
 ) {
     let mut engine = make(settings, kind);
-    engine.set_canvas_layout(Box::new(WorkerCanvasLayout::new(
-        fonts, to_browser, scheduler,
-    )));
     let platform_posted = Arc::new(crate::task_queue::PlatformTasksPosted::default());
-    engine.set_platform_task_waker(platform_task_waker(tasks, &platform_posted));
-    {
-        let tasks = Arc::downgrade(tasks);
-        engine.set_task_waker(Box::new(move |number, at| {
-            let Some(tasks) = tasks.upgrade() else {
-                return;
-            };
-            let task = WorkerTask::DomTask { number };
-            match at {
-                Some(at) => {
-                    if tasks.post_at(WorkerQueue::Dom, task, at).is_err() {
-                        // Worker thread already exited; delayed task is dropped.
+    let weak_tasks = Arc::downgrade(tasks);
+    engine.bind_hosts(dom_api::WorkerHostBundle {
+        common: dom_api::CommonThreadHosts {
+            task_waker: Some(Box::new(move |number, at| {
+                let Some(tasks) = weak_tasks.upgrade() else {
+                    return;
+                };
+                let task = WorkerTask::DomTask { number };
+                match at {
+                    Some(at) => {
+                        if tasks.post_at(WorkerQueue::Dom, task, at).is_err() {
+                            // Worker thread already exited; delayed task is dropped.
+                        }
                     }
+                    None => post_task(&tasks, task),
                 }
-                None => post_task(&tasks, task),
-            }
-        }));
-    }
-    engine.set_crypto_submitter(crypto_worker.worker_submitter(Arc::downgrade(tasks)));
+            })),
+            platform_task_waker: Some(platform_task_waker(tasks, &platform_posted)),
+            console_sink: Some(Box::new(|message| {
+                let kind = if message.uncaught {
+                    "uncaught"
+                } else {
+                    "console"
+                };
+                crate::render_thread::print_console(
+                    kind,
+                    &message.text,
+                    &message.url,
+                    message.line,
+                );
+            })),
+            ..Default::default()
+        },
+        canvas_layout: Some(Box::new(WorkerCanvasLayout::new(
+            fonts, to_browser, scheduler,
+        ))),
+    });
     *shared
         .terminator
         .lock()
         .unwrap_or_else(PoisonError::into_inner) = Some(engine.terminator());
-    engine.set_console_sink(Box::new(|message| {
-        let kind = if message.uncaught {
-            "uncaught"
-        } else {
-            "console"
-        };
-        crate::render_thread::print_console(kind, &message.text, &message.url, message.line);
-    }));
     (engine, platform_posted)
 }
 
@@ -3020,472 +3059,479 @@ fn worker_load_failure(
     crate::loader::load_failure(id, Some(worker), streaming, error)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared worker event loop takes the thread-owned engine, queues, fetch tables, and child worker registry"
-)]
-fn run_worker_loop(
-    engine: &mut dyn WorkerEngine,
-    tasks: &Arc<WorkerScheduler>,
-    shared: &Shared,
-    closing: &Cell<bool>,
-    platform_posted: &crate::task_queue::PlatformTasksPosted,
-    workers: &Workers,
-    canvas_encoder: &CanvasEncoder,
-    blob_readers: &Rc<RefCell<crate::blob::BlobReaderManager>>,
-    idb_throttle: &Rc<RefCell<crate::blob::IdbSubmitThrottle>>,
-    websockets: &Rc<RefCell<crate::websocket::WebSocketManager>>,
-    event_sources: &Rc<RefCell<crate::eventsource::EventSourceManager>>,
-    fetch_streams: &Rc<RefCell<crate::fetch_stream::FetchStreamManager>>,
-    keepalive_fetches: &Rc<RefCell<HashMap<u64, u64>>>,
-    fetches: &RefCell<HashMap<u64, WorkerFetch>>,
-    xhr_streams: &RefCell<HashMap<u64, WorkerXhrStream>>,
-    module_fetches: &RefCell<HashMap<u64, ModuleFetch>>,
-    outside_csp: &OutsideCsp,
-    to_browser: &BrowserSender,
-    worker_token: WorkerToken,
-    mut ran: bool,
-    start: &mut StartAnswer,
-    begin_frame: &mut Option<compositor::BeginFrameSubscription>,
-) -> bool {
-    let mut failed = false;
-    loop {
-        // What its DOM has for its console (a Content Security Policy's
-        // violations), since the task before: printed, as its script's
-        // console is (it has no log of its own).
-        for note in engine.take_console_notes() {
-            let text = note.text.trim_end_matches('\n');
-            crate::render_thread::print_console("console", text, &note.url, 0);
-        }
-        if shared.stopping() {
-            break;
-        }
-        // Closed by its script or the task before (Blink's `WorkerThread::
-        // DidProcessTask`): flush pending placeholder-linked `OffscreenCanvas`
-        // objects first so a final draw followed immediately by `self.close()`
-        // is not lost, then discard queued tasks and exit (HTML's "close a
-        // worker").
-        if closing.get() {
-            engine.flush_dirty_placeholders();
-            tasks.close();
-            break;
-        }
-        if let Some(sub) = begin_frame.as_mut() {
-            sub.set_needs(engine.has_animation_frames() || engine.has_dirty_placeholders());
-        } else {
-            // Workers without a compositor `BeginFrame` subscription (for
-            // instance unit tests with no local root) still flush per task so
-            // updates cannot be stranded.
-            engine.flush_dirty_placeholders();
-        }
-        // Drain any `OffscreenCanvas.convertToBlob()` snapshots queued by the
-        // initial script or the preceding task onto the shared encoder thread.
-        for encode in engine.take_canvas_encodes() {
-            canvas_encoder.send_to_worker(encode, Arc::downgrade(tasks));
-        }
-        for job in engine.take_image_bitmap_jobs() {
-            canvas_encoder.send_bitmap_to_worker(job, Arc::downgrade(tasks));
-        }
-        let wanted = |queue| ran || queue != WorkerQueue::Owner;
-        // A task of the DOM's due a while ago with nothing in the scheduler
-        // for it never runs (its token was lost), and nothing else says
-        // so: debug builds stop there, as the main thread does. Due 5 ms
-        // ago, past the clocks' rounding.
-        #[cfg(debug_assertions)]
-        assert!(
-            tasks.has_task(|_| true) || !engine.has_dom_task_due_for(5.0),
-            "a task of the worker's DOM is due with nothing in its scheduler to run it"
-        );
-        if !tasks.has_task(wanted) {
-            websockets.borrow_mut().flush_retire_epoch();
-        }
-        let Some(task) = tasks.next(wanted, None) else {
-            continue;
-        };
-        // A message from the browser, as the worker's thread takes it.
-        let _span = match &task {
-            WorkerTask::Browser(msg) => {
-                trace_event::trace_event!("Receive", message = %Named(&**msg))
+impl WorkerRuntime {
+    fn run_loop(
+        &mut self,
+        tasks: &Arc<WorkerScheduler>,
+        shared: &Shared,
+        outside_csp: &OutsideCsp,
+        to_browser: &BrowserSender,
+        mut ran: bool,
+        start: &mut StartAnswer,
+    ) -> bool {
+        let WorkerRuntime {
+            engine,
+            platform_posted,
+            worker_token,
+            closing,
+            fetches,
+            xhr_streams,
+            module_fetches,
+            keepalive_fetches,
+            idb_throttle,
+            blob_readers,
+            websockets,
+            event_sources,
+            fetch_streams,
+            workers,
+            begin_frame_sub: begin_frame,
+        } = self;
+        let engine: &mut dyn WorkerEngine = &mut **engine;
+        let worker_token = *worker_token;
+        let mut failed = false;
+        loop {
+            // What its DOM has for its console (a Content Security Policy's
+            // violations), since the task before: printed, as its script's
+            // console is (it has no log of its own).
+            for note in engine.take_console_notes() {
+                let text = note.text.trim_end_matches('\n');
+                crate::render_thread::print_console("console", text, &note.url, 0);
             }
-            _ => None,
-        };
-        match task {
-            WorkerTask::Message(message) => engine.post_message(message),
-            WorkerTask::Connect(port) => engine.dispatch_connect(port),
-            WorkerTask::Stop => break,
-            WorkerTask::DomTask { number } => {
-                engine.run_dom_task(number);
+            engine.drain_pending_csp_reports();
+            if shared.stopping() {
+                break;
             }
-            // Each a task of the DOM's, numbered now (a token each).
-            WorkerTask::PortMessages => engine.port_messages_arrived(),
-            WorkerTask::PortEpochBarrier(barrier) => drop(barrier),
-            WorkerTask::CanvasEncoded { id, file } => engine.canvas_encoded(id, file),
-            WorkerTask::ImageBitmapReady { id, bitmap } => {
-                engine.image_bitmap_ready(id, bitmap.map(|b| *b));
+            // Closed by its script or the task before (Blink's `WorkerThread::
+            // DidProcessTask`): flush pending placeholder-linked `OffscreenCanvas`
+            // objects first so a final draw followed immediately by `self.close()`
+            // is not lost, then discard queued tasks and exit (HTML's "close a
+            // worker").
+            if closing.get() {
+                engine.flush_dirty_placeholders();
+                tasks.close();
+                break;
             }
-            WorkerTask::CryptoReady { id, outcome } => {
-                engine.crypto_ready(id, *outcome);
+            if let Some(sub) = begin_frame.as_mut() {
+                sub.set_needs(engine.has_animation_frames() || engine.has_dirty_placeholders());
+            } else {
+                // Workers without a compositor `BeginFrame` subscription (for
+                // instance unit tests with no local root) still flush per task so
+                // updates cannot be stranded.
+                engine.flush_dirty_placeholders();
             }
-            WorkerTask::BeginFrame { frame_time } => {
-                engine.run_animation_frames(frame_time);
-                if !shared.stopping() {
-                    // HTML dedicated-worker "update the rendering": raster and
-                    // commit dirty placeholder `OffscreenCanvas` frames once
-                    // per `BeginFrame`, right after animation frame callbacks.
-                    engine.flush_dirty_placeholders();
+            let wanted = |queue| ran || queue != WorkerQueue::Owner;
+            // A task of the DOM's due a while ago with nothing in the scheduler
+            // for it never runs (its token was lost), and nothing else says
+            // so: debug builds stop there, as the main thread does. Due 5 ms
+            // ago, past the clocks' rounding.
+            #[cfg(debug_assertions)]
+            assert!(
+                tasks.has_task(|_| true) || !engine.has_dom_task_due_for(5.0),
+                "a task of the worker's DOM is due with nothing in its scheduler to run it"
+            );
+            if !tasks.has_task(wanted) {
+                websockets.borrow_mut().flush_retire_epoch();
+            }
+            let Some(task) = tasks.next(wanted, None) else {
+                continue;
+            };
+            // A message from the browser, as the worker's thread takes it.
+            let _span = match &task {
+                WorkerTask::Browser(msg) => {
+                    trace_event::trace_event!("Receive", message = %Named(&**msg))
                 }
-                if !closing.get()
-                    && !shared.stopping()
-                    && let Some(sub) = begin_frame.as_mut()
-                {
-                    sub.finish_frame(engine.has_animation_frames());
+                _ => None,
+            };
+            match task {
+                WorkerTask::Message(message) => engine.post_message(message),
+                WorkerTask::Connect(port) => engine.dispatch_connect(port),
+                WorkerTask::Stop => break,
+                WorkerTask::DomTask { number } => {
+                    engine.run_dom_task(number);
                 }
-            }
-            WorkerTask::PlatformTasks(priority) => {
-                platform_posted.of(priority).store(false, Ordering::Release);
-                engine.run_platform_tasks(priority);
-            }
-            // What a worker it made sends its `Worker`, as the main thread
-            // takes it (`RenderThread::worker_event`).
-            WorkerTask::Child { id: child, event } => match *event {
-                WorkerEvent::Message(message) => engine.worker_message(child, message),
-                WorkerEvent::Error(error) => engine.worker_error(child, &error),
-                WorkerEvent::CspViolations(violations) => {
-                    engine.worker_csp_violations(child, violations);
+                // Each a task of the DOM's, numbered now (a token each).
+                WorkerTask::PortMessages => engine.port_messages_arrived(),
+                WorkerTask::PortEpochBarrier(barrier) => drop(barrier),
+                WorkerTask::CanvasEncoded { id, file } => engine.canvas_encoded(id, file),
+                WorkerTask::ImageBitmapReady { id, bitmap } => {
+                    engine.image_bitmap_ready(id, bitmap.map(|b| *b));
                 }
-                WorkerEvent::Closed => {
-                    engine.worker_closed(child);
-                    workers.forget(child);
+                WorkerTask::CryptoReady { id, outcome } => {
+                    engine.crypto_ready(id, *outcome);
                 }
-                WorkerEvent::ScriptFailed => {
-                    engine.worker_script_failed(child);
-                    workers.forget(child);
-                }
-            },
-            WorkerTask::XhrBody { request_id } => {
-                read_worker_xhr_stream(engine, tasks, fetches, xhr_streams, request_id);
-            }
-            WorkerTask::BlobPipeReadable { read_id } => {
-                if let Some(event) = crate::blob::BlobReaderManager::drain(blob_readers, read_id) {
-                    if crate::websocket::WebSocketManager::owns_blob_read(read_id) {
-                        for (socket_id, ev) in
-                            websockets.borrow_mut().on_blob_read_event(read_id, event)
-                        {
-                            engine.queue_websocket_event(socket_id, ev);
-                        }
-                    } else {
-                        engine.blob_read_event(read_id, event);
+                WorkerTask::BeginFrame { frame_time } => {
+                    engine.run_animation_frames(frame_time);
+                    if !shared.stopping() {
+                        // HTML dedicated-worker "update the rendering": raster and
+                        // commit dirty placeholder `OffscreenCanvas` frames once
+                        // per `BeginFrame`, right after animation frame callbacks.
+                        engine.flush_dirty_placeholders();
+                    }
+                    if !closing.get()
+                        && !shared.stopping()
+                        && let Some(sub) = begin_frame.as_mut()
+                    {
+                        sub.finish_frame(engine.has_animation_frames());
                     }
                 }
-            }
-            WorkerTask::WebSocketLocalEvents => {
-                for (socket_id, ev) in websockets.borrow_mut().drain_pending_events() {
-                    engine.queue_websocket_event(socket_id, ev);
+                WorkerTask::PlatformTasks(priority) => {
+                    platform_posted.of(priority).store(false, Ordering::Release);
+                    engine.run_platform_tasks(priority);
                 }
-            }
-            WorkerTask::EventSourceReadable { connection_id } => {
-                let drained = event_sources.borrow_mut().drain_step(connection_id);
-                match drained {
-                    crate::eventsource::EventSourceDrainEvent::Chunk {
-                        connection_id,
-                        bytes,
-                    } => {
-                        let _ = engine.event_source_chunk(connection_id, &bytes);
+                // What a worker it made sends its `Worker`, as the main thread
+                // takes it (`RenderThread::worker_event`).
+                WorkerTask::Child { id: child, event } => match *event {
+                    WorkerEvent::Message(message) => engine.worker_message(child, message),
+                    WorkerEvent::Error(error) => engine.worker_error(child, &error),
+                    WorkerEvent::CspViolations(violations) => {
+                        engine.worker_csp_violations(child, violations);
                     }
-                    crate::eventsource::EventSourceDrainEvent::Complete {
-                        connection_id,
-                        status,
-                    } => {
-                        engine.event_source_complete(connection_id, status.error);
+                    WorkerEvent::Closed => {
+                        engine.worker_closed(child);
+                        workers.forget(child);
                     }
-                    crate::eventsource::EventSourceDrainEvent::Pending => {}
-                }
-            }
-            WorkerTask::EventSourceLocalEvents => {
-                let completions = event_sources.borrow_mut().take_local_completions();
-                for (connection_id, status) in completions {
-                    engine.event_source_complete(connection_id, status.error);
-                }
-            }
-            WorkerTask::BroadcastChannel(delivered) => {
-                let _ = engine.queue_broadcast_channel_delivery(
-                    delivered.target_channel_id,
-                    delivered.origin,
-                    delivered.payload,
-                );
-            }
-            WorkerTask::FetchStreamReadable { stream_id } => {
-                if let Some(event) =
-                    crate::fetch_stream::FetchStreamManager::drain(fetch_streams, stream_id)
-                {
-                    engine.fetch_stream_event(stream_id, event);
-                }
-            }
-            WorkerTask::KeepaliveFinished { fetch_id } => {
-                engine.fetch_keepalive_finished(fetch_id);
-            }
-            WorkerTask::Browser(msg) => match *msg {
-                RendererMsg::ResourceResponseHead {
-                    request_id,
-                    head,
-                    body_pipe,
-                    ..
-                } => {
-                    let es_conn = event_sources.borrow().connection_for_request(request_id);
-                    if let Some(connection_id) = es_conn {
-                        if engine.event_source_response_head(connection_id, *head) {
-                            event_sources
-                                .borrow_mut()
-                                .attach_pipe(connection_id, body_pipe);
-                        }
-                        continue;
+                    WorkerEvent::ScriptFailed => {
+                        engine.worker_script_failed(child);
+                        workers.forget(child);
                     }
-                    let entry = fetches.borrow().get(&request_id).map(WorkerFetch::kind);
-                    let Some(entry) = entry else {
-                        continue;
-                    };
-                    if !entry.is_xhr {
-                        fetches.borrow_mut().remove(&request_id);
-                        let is_null_body = matches!(head.status, 101 | 103 | 204 | 205 | 304);
-                        let fetched = if is_null_body {
-                            crate::loader::fetched_response_from_head(
-                                &head,
-                                dom_api::FetchedResponseBody::Inline(std::sync::Arc::from(&[][..])),
-                            )
-                        } else {
-                            if entry.keepalive {
-                                keepalive_fetches.borrow_mut().insert(request_id, entry.id);
-                            }
-                            let fetched = crate::loader::fetched_response_from_head(
-                                &head,
-                                dom_api::FetchedResponseBody::Stream(request_id),
-                            );
-                            crate::fetch_stream::FetchStreamManager::register(
-                                fetch_streams,
-                                request_id,
-                                head,
-                                body_pipe,
-                                false,
-                            );
-                            fetched
-                        };
-                        engine.fetch_response(entry.id, Ok(fetched));
-                        continue;
-                    }
-                    let fetch_id = entry.id;
-                    let xhr_head = crate::loader::xhr_response_head(&head);
-                    xhr_streams.borrow_mut().insert(
-                        request_id,
-                        WorkerXhrStream {
-                            fetch_id,
-                            body_pipe: Some(body_pipe),
-                            completion: None,
-                        },
-                    );
-                    engine.xhr_response_head(fetch_id, xhr_head);
+                },
+                WorkerTask::XhrBody { request_id } => {
                     read_worker_xhr_stream(engine, tasks, fetches, xhr_streams, request_id);
                 }
-                RendererMsg::ResourceComplete {
-                    request_id, status, ..
-                } => {
-                    if event_sources.borrow().owns_request(request_id) {
-                        let completed = event_sources.borrow_mut().on_complete(request_id, status);
-                        if let Some((connection_id, status)) = completed {
-                            engine.event_source_complete(connection_id, status.error);
-                        }
-                        continue;
-                    }
-                    let unmatched = {
-                        let mut streams = xhr_streams.borrow_mut();
-                        if let Some(stream) = streams.get_mut(&request_id) {
-                            if status.error.is_some() {
-                                stream.body_pipe = None;
+                WorkerTask::BlobPipeReadable { read_id } => {
+                    if let Some(event) =
+                        crate::blob::BlobReaderManager::drain(blob_readers, read_id)
+                    {
+                        if crate::websocket::WebSocketManager::owns_blob_read(read_id) {
+                            for (socket_id, ev) in
+                                websockets.borrow_mut().on_blob_read_event(read_id, event)
+                            {
+                                engine.queue_websocket_event(socket_id, ev);
                             }
-                            stream.completion = Some(status);
-                            None
                         } else {
-                            Some(status)
-                        }
-                    };
-                    let Some(status) = unmatched else {
-                        maybe_finish_worker_xhr_stream(engine, fetches, xhr_streams, request_id);
-                        continue;
-                    };
-                    if let Some(fetch_id) = keepalive_fetches.borrow_mut().remove(&request_id) {
-                        engine.fetch_keepalive_finished(fetch_id);
-                    }
-                    match crate::fetch_stream::FetchStreamManager::on_complete(
-                        fetch_streams,
-                        request_id,
-                        status,
-                    ) {
-                        crate::fetch_stream::FetchCompleteOutcome::Ready(event) => {
-                            engine.fetch_stream_event(request_id, event);
-                        }
-                        crate::fetch_stream::FetchCompleteOutcome::Deferred => {}
-                        crate::fetch_stream::FetchCompleteOutcome::Unknown => {
-                            // Drop `fetches` borrow before running script (`onerror`
-                            // may synchronously call `xhr.send()`).
-                            let entry = fetches.borrow_mut().remove(&request_id);
-                            if let Some(entry) = entry {
-                                if entry.is_xhr {
-                                    engine.xhr_response_complete(entry.id, false);
-                                } else {
-                                    engine.fetch_response(entry.id, Err(()));
-                                }
-                            }
+                            engine.blob_read_event(read_id, event);
                         }
                     }
                 }
-                // A `fetch()`'s: its promise settled.
-                RendererMsg::ResourceResponse {
-                    request_id, result, ..
-                } => {
-                    let fetch = fetches.borrow_mut().remove(&request_id);
-                    if let Some(fetch) = fetch {
-                        engine.fetch_response(fetch.id, crate::loader::fetched_response(&result));
-                    } else {
-                        // Drop the `RefMut` guard before calling `engine.module_fetched`
-                        // because settling a dynamic `import()` runs microtasks that may
-                        // synchronously start another module fetch and borrow `module_fetches`.
-                        let module_fetch = module_fetches.borrow_mut().remove(&request_id);
-                        if let Some(fetch) = module_fetch {
-                            let module = crate::loader::module_loaded(&result, fetch.module_type);
-                            // Its graph, if it was the last of it: its
-                            // `Worker`'s messages may come now.
-                            match engine.module_fetched(request_id, module) {
-                                Some(true) => {
-                                    if !ran {
-                                        ran = true;
-                                        if !closing.get()
-                                            && let WorkerToken::Shared(token) = worker_token
-                                        {
-                                            start.tell(
-                                                to_browser,
-                                                RendererHostMsg::SharedWorkerStarted {
-                                                    worker: token,
-                                                },
-                                            );
-                                        }
-                                    }
-                                }
-                                Some(false) => {
-                                    failed = true;
-                                    break;
-                                }
-                                None => {}
-                            }
-                        }
-                    }
-                }
-                RendererMsg::ReceivedRedirect {
-                    request_id,
-                    redirect,
-                    ..
-                } => worker_redirect_received(
-                    engine,
-                    tasks,
-                    fetches,
-                    module_fetches,
-                    outside_csp,
-                    to_browser,
-                    worker_token,
-                    request_id,
-                    &redirect.new_url,
-                    redirect.insecure_scheme_was_upgraded,
-                ),
-                // What its policies found at a redirect the browser followed
-                // of an `EventSource`'s connection.
-                RendererMsg::ContentSecurityPolicyViolations {
-                    request_id,
-                    violations,
-                    ..
-                } => {
-                    let connection = event_sources.borrow().connection_for_request(request_id);
-                    if let Some(connection_id) = connection {
-                        let violations = violations
-                            .iter()
-                            .filter_map(
-                                protocol::content_security_policy::WireCspViolation::to_site,
-                            )
-                            .collect();
-                        engine.event_source_csp_violations(connection_id, violations);
-                    }
-                }
-                RendererMsg::IndexedDb { event, .. } => {
-                    idb_throttle.borrow_mut().on_client_event(0, &event);
-                    let transport = blob_readers.borrow().transport();
-                    let adopted = crate::blob::adopt_idb_client_event(Some(&transport), event);
-                    engine.indexed_db_event(adopted);
-                }
-                RendererMsg::WebSocket { event, .. } => {
-                    for (socket_id, ev) in websockets.borrow_mut().on_client_event(event) {
+                WorkerTask::WebSocketLocalEvents => {
+                    for (socket_id, ev) in websockets.borrow_mut().drain_pending_events() {
                         engine.queue_websocket_event(socket_id, ev);
                     }
                 }
-                RendererMsg::DeliverReport {
-                    request_id, report, ..
-                } => {
-                    engine.deliver_report(&report);
-                    if let Some(request_id) = request_id
-                        && to_browser
-                            .send(RendererHostMsg::ReportDelivered { request_id })
-                            .is_err()
-                    {
-                        // Browser channel closed during worker teardown.
+                WorkerTask::EventSourceReadable { connection_id } => {
+                    let drained = event_sources.borrow_mut().drain_step(connection_id);
+                    match drained {
+                        crate::eventsource::EventSourceDrainEvent::Chunk {
+                            connection_id,
+                            bytes,
+                        } => {
+                            let _ = engine.event_source_chunk(connection_id, &bytes);
+                        }
+                        crate::eventsource::EventSourceDrainEvent::Complete {
+                            connection_id,
+                            status,
+                        } => {
+                            engine.event_source_complete(connection_id, status.error);
+                        }
+                        crate::eventsource::EventSourceDrainEvent::Pending => {}
                     }
                 }
-                RendererMsg::Blob { event, .. } => {
-                    match crate::blob::BlobReaderManager::on_client_event(blob_readers, event) {
-                        crate::blob::BlobDispatch::None => {}
-                        crate::blob::BlobDispatch::Read(read_id, event) => {
-                            if crate::websocket::WebSocketManager::owns_blob_read(read_id) {
-                                for (socket_id, ev) in
-                                    websockets.borrow_mut().on_blob_read_event(read_id, event)
-                                {
-                                    engine.queue_websocket_event(socket_id, ev);
-                                }
+                WorkerTask::EventSourceLocalEvents => {
+                    let completions = event_sources.borrow_mut().take_local_completions();
+                    for (connection_id, status) in completions {
+                        engine.event_source_complete(connection_id, status.error);
+                    }
+                }
+                WorkerTask::BroadcastChannel(delivered) => {
+                    let _ = engine.queue_broadcast_channel_delivery(
+                        delivered.target_channel_id,
+                        delivered.origin,
+                        delivered.payload,
+                    );
+                }
+                WorkerTask::FetchStreamReadable { stream_id } => {
+                    if let Some(event) =
+                        crate::fetch_stream::FetchStreamManager::drain(fetch_streams, stream_id)
+                    {
+                        engine.fetch_stream_event(stream_id, event);
+                    }
+                }
+                WorkerTask::KeepaliveFinished { fetch_id } => {
+                    engine.fetch_keepalive_finished(fetch_id);
+                }
+                WorkerTask::Browser(msg) => match *msg {
+                    RendererMsg::ResourceResponseHead {
+                        request_id,
+                        head,
+                        body_pipe,
+                        ..
+                    } => {
+                        let es_conn = event_sources.borrow().connection_for_request(request_id);
+                        if let Some(connection_id) = es_conn {
+                            if engine.event_source_response_head(connection_id, *head) {
+                                event_sources
+                                    .borrow_mut()
+                                    .attach_pipe(connection_id, body_pipe);
+                            }
+                            continue;
+                        }
+                        let entry = fetches.borrow().get(&request_id).map(WorkerFetch::kind);
+                        let Some(entry) = entry else {
+                            continue;
+                        };
+                        if !entry.is_xhr {
+                            fetches.borrow_mut().remove(&request_id);
+                            let is_null_body = matches!(head.status, 101 | 103 | 204 | 205 | 304);
+                            let fetched = if is_null_body {
+                                crate::loader::fetched_response_from_head(
+                                    &head,
+                                    dom_api::FetchedResponseBody::Inline(std::sync::Arc::from(
+                                        &[][..],
+                                    )),
+                                )
                             } else {
-                                engine.blob_read_event(read_id, event);
+                                if entry.keepalive {
+                                    keepalive_fetches.borrow_mut().insert(request_id, entry.id);
+                                }
+                                let fetched = crate::loader::fetched_response_from_head(
+                                    &head,
+                                    dom_api::FetchedResponseBody::Stream(request_id),
+                                );
+                                crate::fetch_stream::FetchStreamManager::register(
+                                    fetch_streams,
+                                    request_id,
+                                    head,
+                                    body_pipe,
+                                    false,
+                                );
+                                fetched
+                            };
+                            engine.fetch_response(entry.id, Ok(fetched));
+                            continue;
+                        }
+                        let fetch_id = entry.id;
+                        let xhr_head = crate::loader::xhr_response_head(&head);
+                        xhr_streams.borrow_mut().insert(
+                            request_id,
+                            WorkerXhrStream {
+                                fetch_id,
+                                body_pipe: Some(body_pipe),
+                                completion: None,
+                            },
+                        );
+                        engine.xhr_response_head(fetch_id, xhr_head);
+                        read_worker_xhr_stream(engine, tasks, fetches, xhr_streams, request_id);
+                    }
+                    RendererMsg::ResourceComplete {
+                        request_id, status, ..
+                    } => {
+                        if event_sources.borrow().owns_request(request_id) {
+                            let completed =
+                                event_sources.borrow_mut().on_complete(request_id, status);
+                            if let Some((connection_id, status)) = completed {
+                                engine.event_source_complete(connection_id, status.error);
+                            }
+                            continue;
+                        }
+                        let unmatched = {
+                            let mut streams = xhr_streams.borrow_mut();
+                            if let Some(stream) = streams.get_mut(&request_id) {
+                                if status.error.is_some() {
+                                    stream.body_pipe = None;
+                                }
+                                stream.completion = Some(status);
+                                None
+                            } else {
+                                Some(status)
+                            }
+                        };
+                        let Some(status) = unmatched else {
+                            maybe_finish_worker_xhr_stream(
+                                engine,
+                                fetches,
+                                xhr_streams,
+                                request_id,
+                            );
+                            continue;
+                        };
+                        if let Some(fetch_id) = keepalive_fetches.borrow_mut().remove(&request_id) {
+                            engine.fetch_keepalive_finished(fetch_id);
+                        }
+                        match crate::fetch_stream::FetchStreamManager::on_complete(
+                            fetch_streams,
+                            request_id,
+                            status,
+                        ) {
+                            crate::fetch_stream::FetchCompleteOutcome::Ready(event) => {
+                                engine.fetch_stream_event(request_id, event);
+                            }
+                            crate::fetch_stream::FetchCompleteOutcome::Deferred => {}
+                            crate::fetch_stream::FetchCompleteOutcome::Unknown => {
+                                // Drop `fetches` borrow before running script (`onerror`
+                                // may synchronously call `xhr.send()`).
+                                let entry = fetches.borrow_mut().remove(&request_id);
+                                if let Some(entry) = entry {
+                                    if entry.is_xhr {
+                                        engine.xhr_response_complete(entry.id, false);
+                                    } else {
+                                        engine.fetch_response(entry.id, Err(()));
+                                    }
+                                }
                             }
                         }
-                        crate::blob::BlobDispatch::TestBlob { request_id, blob } => {
-                            engine.test_blob_acquired(request_id, blob);
+                    }
+                    // A `fetch()`'s: its promise settled.
+                    RendererMsg::ResourceResponse {
+                        request_id, result, ..
+                    } => {
+                        let fetch = fetches.borrow_mut().remove(&request_id);
+                        if let Some(fetch) = fetch {
+                            engine
+                                .fetch_response(fetch.id, crate::loader::fetched_response(&result));
+                        } else {
+                            // Drop the `RefMut` guard before calling `engine.module_fetched`
+                            // because settling a dynamic `import()` runs microtasks that may
+                            // synchronously start another module fetch and borrow `module_fetches`.
+                            let module_fetch = module_fetches.borrow_mut().remove(&request_id);
+                            if let Some(fetch) = module_fetch {
+                                let module =
+                                    crate::loader::module_loaded(&result, fetch.module_type);
+                                // Its graph, if it was the last of it: its
+                                // `Worker`'s messages may come now.
+                                match engine.module_fetched(request_id, module) {
+                                    Some(true) => {
+                                        if !ran {
+                                            ran = true;
+                                            if !closing.get()
+                                                && let WorkerToken::Shared(token) = worker_token
+                                            {
+                                                start.tell(
+                                                    to_browser,
+                                                    RendererHostMsg::SharedWorkerStarted {
+                                                        worker: token,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Some(false) => {
+                                        failed = true;
+                                        break;
+                                    }
+                                    None => {}
+                                }
+                            }
                         }
                     }
-                }
-                // A request of its failed: as the browser's answer would
-                // have come, after what is queued.
-                RendererMsg::RequestFailed { id, .. } => {
-                    idb_throttle.borrow_mut().on_request_failed(id);
-                    // An IndexedDB request's is in the engine's table.
-                    let failure = engine
-                        .indexed_db_request_failure(id)
-                        .map(|event| RendererMsg::IndexedDb {
-                            worker: Some(worker_token),
-                            scope_id: 0,
-                            event,
-                        })
-                        .or_else(|| {
-                            worker_request_failure(
-                                id,
-                                worker_token,
-                                websockets,
-                                blob_readers,
-                                &fetches.borrow(),
-                                &module_fetches.borrow(),
-                            )
-                        });
-                    if let Some(failure) = failure {
-                        post_task(tasks, WorkerTask::Browser(Box::new(failure)));
+                    RendererMsg::ReceivedRedirect {
+                        request_id,
+                        redirect,
+                        ..
+                    } => worker_redirect_received(
+                        engine,
+                        tasks,
+                        fetches,
+                        module_fetches,
+                        outside_csp,
+                        to_browser,
+                        worker_token,
+                        request_id,
+                        &redirect.new_url,
+                        redirect.insecure_scheme_was_upgraded,
+                    ),
+                    // What its policies found at a redirect the browser followed
+                    // of an `EventSource`'s connection.
+                    RendererMsg::ContentSecurityPolicyViolations {
+                        request_id,
+                        violations,
+                        ..
+                    } => {
+                        let connection = event_sources.borrow().connection_for_request(request_id);
+                        if let Some(connection_id) = connection {
+                            let violations = violations
+                                .iter()
+                                .filter_map(
+                                    protocol::content_security_policy::WireCspViolation::to_site,
+                                )
+                                .collect();
+                            engine.event_source_csp_violations(connection_id, violations);
+                        }
                     }
-                }
-                // An answer to a load it no longer waits for.
-                _ => {}
-            },
+                    RendererMsg::IndexedDb { event, .. } => {
+                        idb_throttle.borrow_mut().on_client_event(0, &event);
+                        let transport = blob_readers.borrow().transport();
+                        let adopted = crate::blob::adopt_idb_client_event(Some(&transport), event);
+                        engine.indexed_db_event(adopted);
+                    }
+                    RendererMsg::WebSocket { event, .. } => {
+                        for (socket_id, ev) in websockets.borrow_mut().on_client_event(event) {
+                            engine.queue_websocket_event(socket_id, ev);
+                        }
+                    }
+                    RendererMsg::DeliverReport {
+                        request_id, report, ..
+                    } => {
+                        engine.deliver_report(&report);
+                        if let Some(request_id) = request_id
+                            && to_browser
+                                .send(RendererHostMsg::ReportDelivered { request_id })
+                                .is_err()
+                        {
+                            // Browser channel closed during worker teardown.
+                        }
+                    }
+                    RendererMsg::Blob { event, .. } => {
+                        match crate::blob::BlobReaderManager::on_client_event(blob_readers, event) {
+                            crate::blob::BlobDispatch::None => {}
+                            crate::blob::BlobDispatch::Read(read_id, event) => {
+                                if crate::websocket::WebSocketManager::owns_blob_read(read_id) {
+                                    for (socket_id, ev) in
+                                        websockets.borrow_mut().on_blob_read_event(read_id, event)
+                                    {
+                                        engine.queue_websocket_event(socket_id, ev);
+                                    }
+                                } else {
+                                    engine.blob_read_event(read_id, event);
+                                }
+                            }
+                            crate::blob::BlobDispatch::TestBlob { request_id, blob } => {
+                                engine.test_blob_acquired(request_id, blob);
+                            }
+                        }
+                    }
+                    // A request of its failed: as the browser's answer would
+                    // have come, after what is queued.
+                    RendererMsg::RequestFailed { id, .. } => {
+                        idb_throttle.borrow_mut().on_request_failed(id);
+                        // An IndexedDB request's is in the engine's table.
+                        let failure = engine
+                            .indexed_db_request_failure(id)
+                            .map(|event| RendererMsg::IndexedDb {
+                                worker: Some(worker_token),
+                                scope_id: 0,
+                                event,
+                            })
+                            .or_else(|| {
+                                worker_request_failure(
+                                    id,
+                                    worker_token,
+                                    websockets,
+                                    blob_readers,
+                                    &fetches.borrow(),
+                                    &module_fetches.borrow(),
+                                )
+                            });
+                        if let Some(failure) = failure {
+                            post_task(tasks, WorkerTask::Browser(Box::new(failure)));
+                        }
+                    }
+                    // An answer to a load it no longer waits for.
+                    _ => {}
+                },
+            }
         }
+        failed
     }
-    failed
 }
 
 /// A redirect of a worker's load `request_id` to `url`, which its thread
@@ -3831,6 +3877,10 @@ mod tests {
     /// beside what it does.
     macro_rules! idle_engine {
         () => {
+            fn bind_hosts(&mut self, _: dom_api::WorkerHostBundle) {}
+
+            fn teardown(&mut self) {}
+
             fn create_global(
                 &mut self,
                 _: dom_api::WorkerGlobalParams,
@@ -3846,23 +3896,11 @@ mod tests {
 
             fn fetch_response(&mut self, _: u64, _: Result<dom_api::FetchedResponse, ()>) {}
 
-            fn set_task_waker(&mut self, _: dom::TaskWaker) {}
-
-            fn set_crypto_submitter(&mut self, _: dom::CryptoSubmitter) {}
-
             fn crypto_ready(&mut self, _: u64, _: dom::CryptoOutcome) {}
-
-            fn set_websocket_ids(&mut self, _: dom::WebSocketIds) {}
-
-            fn set_websocket_submitter(&mut self, _: dom::WebSocketSubmitter) {}
 
             fn queue_websocket_event(&mut self, _: u64, _: dom::WebSocketEvent) -> bool {
                 false
             }
-
-            fn abort_all_websockets(&mut self) {}
-
-            fn set_event_source_submitter(&mut self, _: dom::EventSourceSubmitter) {}
 
             fn event_source_response_head(
                 &mut self,
@@ -3878,18 +3916,6 @@ mod tests {
 
             fn event_source_complete(&mut self, _: u64, _: Option<protocol::network::NetError>) {}
 
-            fn abort_all_event_sources(&mut self) {}
-
-            fn set_broadcast_channel_id_counter(
-                &mut self,
-                _: std::sync::Arc<base::AtomicSequenceNumber<u64>>,
-            ) {
-            }
-
-            fn set_broadcast_channel_submitter(&mut self, _: dom::BroadcastChannelSubmitter) {}
-
-            fn set_broadcast_channel_close_hook(&mut self, _: dom::BroadcastChannelCloseHook) {}
-
             fn queue_broadcast_channel_delivery(
                 &mut self,
                 _: u64,
@@ -3898,8 +3924,6 @@ mod tests {
             ) -> bool {
                 false
             }
-
-            fn abort_all_broadcast_channels(&mut self) {}
 
             fn run_dom_task(&mut self, _: u64) -> bool {
                 false
@@ -3914,8 +3938,6 @@ mod tests {
             fn terminator(&mut self) -> Box<dyn Fn() + Send> {
                 Box::new(|| {})
             }
-
-            fn set_console_sink(&mut self, _: dom_api::ConsoleSink) {}
 
             fn take_harness_results(&mut self) -> Option<String> {
                 None
@@ -4232,10 +4254,6 @@ mod tests {
         let tasks = Arc::new(WorkerScheduler::default());
         let token = WorkerToken::Dedicated(DedicatedWorkerToken([1; 16]));
         let browser = BrowserSender::from(to_browser);
-        let idb_throttle = Rc::new(RefCell::new(crate::blob::IdbSubmitThrottle::new(
-            browser.clone(),
-            not_sent_in(&tasks, token),
-        )));
         GlobalHost {
             id: 1,
             token,
@@ -4267,7 +4285,6 @@ mod tests {
                 },
             }),
             blob_urls: RefCell::default(),
-            idb_throttle,
             closing: Rc::default(),
             shared: Arc::default(),
         }
@@ -4821,18 +4838,14 @@ mod tests {
                 }
             }
 
+            fn bind_hosts(&mut self, _: dom_api::WorkerHostBundle) {}
+            fn teardown(&mut self) {}
             fn post_message(&mut self, _: dom::SerializedMessage) {}
             fn fetch_response(&mut self, _: u64, _: Result<dom_api::FetchedResponse, ()>) {}
-            fn set_task_waker(&mut self, _: dom::TaskWaker) {}
-            fn set_crypto_submitter(&mut self, _: dom::CryptoSubmitter) {}
             fn crypto_ready(&mut self, _: u64, _: dom::CryptoOutcome) {}
-            fn set_websocket_ids(&mut self, _: dom::WebSocketIds) {}
-            fn set_websocket_submitter(&mut self, _: dom::WebSocketSubmitter) {}
             fn queue_websocket_event(&mut self, _: u64, _: dom::WebSocketEvent) -> bool {
                 false
             }
-            fn abort_all_websockets(&mut self) {}
-            fn set_event_source_submitter(&mut self, _: dom::EventSourceSubmitter) {}
             fn event_source_response_head(
                 &mut self,
                 _: u64,
@@ -4844,14 +4857,6 @@ mod tests {
                 false
             }
             fn event_source_complete(&mut self, _: u64, _: Option<protocol::network::NetError>) {}
-            fn abort_all_event_sources(&mut self) {}
-            fn set_broadcast_channel_id_counter(
-                &mut self,
-                _: std::sync::Arc<base::AtomicSequenceNumber<u64>>,
-            ) {
-            }
-            fn set_broadcast_channel_submitter(&mut self, _: dom::BroadcastChannelSubmitter) {}
-            fn set_broadcast_channel_close_hook(&mut self, _: dom::BroadcastChannelCloseHook) {}
             fn queue_broadcast_channel_delivery(
                 &mut self,
                 _: u64,
@@ -4860,7 +4865,6 @@ mod tests {
             ) -> bool {
                 false
             }
-            fn abort_all_broadcast_channels(&mut self) {}
             fn run_dom_task(&mut self, _: u64) -> bool {
                 false
             }
@@ -4871,7 +4875,6 @@ mod tests {
             fn terminator(&mut self) -> Box<dyn Fn() + Send> {
                 Box::new(|| {})
             }
-            fn set_console_sink(&mut self, _: dom_api::ConsoleSink) {}
             fn take_harness_results(&mut self) -> Option<String> {
                 None
             }
@@ -5410,13 +5413,9 @@ mod tests {
         let dom::BlobBacking::Remote { handle, .. } = blob.backing() else {
             panic!("{blob:?}");
         };
-        crate::blob::BlobReaderManager::sink(&blob_readers).start_read(
-            1,
-            handle.clone(),
-            0,
-            5,
-            true,
-        );
+        blob_readers
+            .borrow_mut()
+            .start_read(1, handle.clone(), 0, 5, true);
         let read = browser
             .try_iter()
             .find_map(|routed| match routed.msg {
@@ -5856,5 +5855,544 @@ mod tests {
             bamc_vs[0].blocked,
             site::csp::Blocked::Url(url::Url::parse("https://a.example/root.js?q=1").unwrap())
         );
+    }
+
+    /// `WorkerRuntime` RAII teardown runs `drain_pending_csp_reports`, `engine.teardown()`,
+    /// WebSocket abort + `WebSocketWorkerDone`, EventSource cancel, and child worker
+    /// termination on EVERY exit path (Dedicated parse error, Shared parse error, Shared
+    /// top-level `self.close()`, and Shared `shared.stopping()`), and `run_loop` drains
+    /// pending CSP reports on every turn.
+    #[test]
+    fn worker_runtime_raii_tears_down_on_all_early_exits_and_drains_csp_reports() {
+        const TEARDOWN_CHANNEL_ID: u64 = 88;
+        const CSP_DRAIN_CHANNEL_ID: u64 = 999;
+
+        struct SpyEngine {
+            sink: Option<Box<dyn dom::DomSink>>,
+            global_host: Option<Box<dyn dom_api::WorkerGlobalHost>>,
+            stop_released: Arc<AtomicBool>,
+        }
+
+        impl WorkerEngine for SpyEngine {
+            fn bind_hosts(&mut self, hosts: dom_api::WorkerHostBundle) {
+                if let Some(sink) = hosts.common.dom_sink {
+                    self.sink = Some(sink);
+                }
+            }
+
+            fn teardown(&mut self) {
+                if let Some(sink) = self.sink.as_deref() {
+                    sink.submit_broadcast_channel(dom::BroadcastChannelCommand::Unregister {
+                        channel_id: TEARDOWN_CHANNEL_ID,
+                    });
+                }
+            }
+
+            fn create_global(
+                &mut self,
+                _: dom_api::WorkerGlobalParams,
+                host: Box<dyn dom_api::WorkerGlobalHost>,
+            ) {
+                self.global_host = Some(host);
+            }
+
+            fn run_classic_script(&mut self, script: &ClassicScript<'_>) -> ScriptRunOutcome {
+                if let Some(sink) = self.sink.as_deref() {
+                    sink.submit_websocket(dom::WebSocketCommand::Open {
+                        socket_id: 66,
+                        loader: None,
+                        url: "wss://example.test/ws".to_owned(),
+                        protocols: Vec::new(),
+                    });
+                    sink.submit_event_source(dom::EventSourceCommand::Connect {
+                        connection_id: 77,
+                        document: None,
+                        loader: None,
+                        url: "https://example.test/events".to_owned(),
+                        with_credentials: false,
+                        last_event_id: String::new(),
+                        initiator: "https://example.test".to_owned(),
+                        referrer: None,
+                        referrer_policy: dom::ReferrerPolicy::Default,
+                        upgrade_if_insecure: false,
+                    });
+                    sink.submit_broadcast_channel(dom::BroadcastChannelCommand::Register {
+                        channel_id: TEARDOWN_CHANNEL_ID,
+                        loader: None,
+                        opaque_scope: None,
+                        name: "ch".to_owned(),
+                    });
+                }
+                match script.source {
+                    "parse_error" => ScriptRunOutcome::ParseError,
+                    "close_now" => {
+                        if let Some(host) = self.global_host.as_deref() {
+                            host.close();
+                        }
+                        ScriptRunOutcome::Ran
+                    }
+                    "wait_stop" => {
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(5);
+                        while !self.stop_released.load(Ordering::Acquire)
+                            && std::time::Instant::now() < deadline
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                        ScriptRunOutcome::Ran
+                    }
+                    _ => ScriptRunOutcome::Ran,
+                }
+            }
+
+            fn post_message(&mut self, _: dom::SerializedMessage) {
+                if let Some(host) = self.global_host.as_deref() {
+                    host.close();
+                }
+            }
+
+            fn fetch_response(&mut self, _: u64, _: Result<dom_api::FetchedResponse, ()>) {}
+            fn crypto_ready(&mut self, _: u64, _: dom::CryptoOutcome) {}
+            fn queue_websocket_event(&mut self, _: u64, _: dom::WebSocketEvent) -> bool {
+                false
+            }
+            fn event_source_response_head(
+                &mut self,
+                _: u64,
+                _: protocol::network::ResponseHead,
+            ) -> bool {
+                false
+            }
+            fn event_source_chunk(&mut self, _: u64, _: &[u8]) -> bool {
+                false
+            }
+            fn event_source_complete(&mut self, _: u64, _: Option<protocol::network::NetError>) {}
+            fn queue_broadcast_channel_delivery(
+                &mut self,
+                _: u64,
+                _: String,
+                _: std::sync::Arc<dom::BroadcastMessageData>,
+            ) -> bool {
+                false
+            }
+            fn run_dom_task(&mut self, _: u64) -> bool {
+                false
+            }
+            fn port_messages_arrived(&mut self) {}
+            fn has_dom_task_due_for(&mut self, _: f64) -> bool {
+                false
+            }
+            fn terminator(&mut self) -> Box<dyn Fn() + Send> {
+                let stop_released = Arc::clone(&self.stop_released);
+                Box::new(move || {
+                    stop_released.store(true, Ordering::Release);
+                })
+            }
+            fn take_harness_results(&mut self) -> Option<String> {
+                None
+            }
+            fn drain_pending_csp_reports(&mut self) {
+                if let Some(sink) = self.sink.as_deref() {
+                    sink.submit_broadcast_channel(dom::BroadcastChannelCommand::Unregister {
+                        channel_id: CSP_DRAIN_CHANNEL_ID,
+                    });
+                }
+            }
+        }
+
+        fn make_spy(_: EngineSettings, _: dom::WorkerKind) -> Box<dyn WorkerEngine> {
+            Box::new(SpyEngine {
+                sink: None,
+                global_host: None,
+                stop_released: Arc::new(AtomicBool::new(false)),
+            })
+        }
+
+        let count_channel_unregisters = |msgs: &[RendererHostMsg], id: u64| -> usize {
+            msgs.iter()
+                .filter(|m| {
+                    matches!(
+                        m,
+                        RendererHostMsg::BroadcastChannel(
+                            protocol::broadcast_channel::BroadcastChannelHostRequest::Unregister {
+                                channel_id,
+                            }
+                        ) if *channel_id == id
+                    )
+                })
+                .count()
+        };
+
+        let make_shared_init = |token, req_id, body: &'static [u8]| SharedWorkerInit {
+            worker: token,
+            browser_request_id: req_id,
+            request_url: "data:text/javascript,1".to_owned(),
+            name: String::new(),
+            origin: "https://example.test".to_owned(),
+            owner_origin: "https://example.test".to_owned(),
+            opaque: false,
+            module: false,
+            credentials: protocol::network::CredentialsMode::SameOrigin,
+            result: Ok(protocol::network::ResourceResponse {
+                head: protocol::network::ResponseHead {
+                    url: "data:text/javascript,1".to_owned(),
+                    ..*crate::body_collector::tests::head(&[])
+                },
+                encoded_body_length: u64::try_from(body.len()).unwrap(),
+                body: protocol::BigBuffer::from(body),
+            }),
+            body_pipe: None,
+            cross_origin_isolated: false,
+            is_secure_context: true,
+            prohibits_mixed_security_contexts: true,
+            insecure_requests_policy:
+                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
+            owner_insecure_requests_policy:
+                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
+            referrer_policy: protocol::network::ReferrerPolicy::Default,
+            owner_referrer_policy: protocol::network::ReferrerPolicy::Default,
+            response_referrer_policy: None,
+            content_security_policies: Default::default(),
+            owner_content_security_policies: Default::default(),
+        };
+
+        let make_shared_workers = || {
+            let scheduler = Arc::new(MainThreadScheduler::default());
+            let (to_browser, from_renderer) = crossbeam_channel::unbounded();
+            let to_browser: protocol::control_channel::BrowserSender = to_browser.into();
+            let workers = SharedWorkers::new(
+                Some(make_spy),
+                EngineSettings { web_tests: false },
+                Agent::default(),
+                WorkerFonts::new(true, Arc::new(SystemFontSource::None)),
+                Arc::new(CanvasEncoder::new(scheduler.clone())),
+                Arc::new(CryptoWorker::new(scheduler.clone())),
+                Arc::new(crate::blob::RendererBlobTransport::new(
+                    to_browser.clone(),
+                    scheduler.request_ids(),
+                )),
+                scheduler,
+                to_browser,
+            );
+            (workers, from_renderer)
+        };
+
+        let collect_until =
+            |rx: &crossbeam_channel::Receiver<protocol::renderer::Routed<RendererHostMsg>>,
+             done: fn(&RendererHostMsg) -> bool|
+             -> Vec<RendererHostMsg> {
+                let mut msgs = Vec::new();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !msgs.iter().any(done) {
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    assert!(
+                        !left.is_zero(),
+                        "timed out waiting for worker msg: {msgs:?}"
+                    );
+                    msgs.push(rx.recv_timeout(left).unwrap().msg);
+                }
+                msgs
+            };
+
+        // Case 1: SharedWorker parse error (`ran == Some(false)`) must still run RAII teardown.
+        {
+            let (mut sw, rx) = make_shared_workers();
+            let tok = SharedWorkerToken([11; 16]);
+            sw.create(make_shared_init(tok, 1, b"parse_error"));
+            let msgs = collect_until(&rx, |m| {
+                matches!(m, RendererHostMsg::SharedWorkerScriptFailed { .. })
+            });
+            sw.terminate_all();
+            assert_eq!(count_channel_unregisters(&msgs, TEARDOWN_CHANNEL_ID), 1);
+            assert!(count_channel_unregisters(&msgs, CSP_DRAIN_CHANNEL_ID) >= 1);
+            assert!(
+                msgs.iter().any(|m| matches!(
+                    m,
+                    RendererHostMsg::WebSocket(
+                        protocol::websocket::WebSocketHostRequest::WorkerDone { .. }
+                    )
+                )),
+                "expected WebSocket WorkerDone before SharedWorkerScriptFailed: {msgs:?}"
+            );
+            assert!(
+                msgs.iter()
+                    .any(|m| matches!(m, RendererHostMsg::CancelResource { .. })),
+                "expected EventSource CancelResource from abort_all: {msgs:?}"
+            );
+        }
+
+        // Case 2: SharedWorker top-level `self.close()` runs RAII teardown cleanly.
+        {
+            let (mut sw, rx) = make_shared_workers();
+            let tok = SharedWorkerToken([12; 16]);
+            sw.create(make_shared_init(tok, 2, b"close_now"));
+            let msgs = collect_until(&rx, |m| {
+                matches!(m, RendererHostMsg::SharedWorkerGone { .. })
+            });
+            sw.terminate_all();
+            assert_eq!(count_channel_unregisters(&msgs, TEARDOWN_CHANNEL_ID), 1);
+            assert!(count_channel_unregisters(&msgs, CSP_DRAIN_CHANNEL_ID) >= 1);
+            assert!(
+                msgs.iter().any(|m| matches!(
+                    m,
+                    RendererHostMsg::WebSocket(
+                        protocol::websocket::WebSocketHostRequest::WorkerDone { .. }
+                    )
+                )),
+                "expected WebSocket WorkerDone before SharedWorkerGone: {msgs:?}"
+            );
+            assert!(
+                msgs.iter()
+                    .any(|m| matches!(m, RendererHostMsg::CancelResource { .. })),
+                "expected EventSource CancelResource from abort_all: {msgs:?}"
+            );
+        }
+
+        // Case 3: SharedWorker stopped mid-script (`shared.stopping()`) still runs RAII teardown.
+        {
+            let (mut sw, rx) = make_shared_workers();
+            let tok = SharedWorkerToken([13; 16]);
+            sw.create(make_shared_init(tok, 3, b"wait_stop"));
+            // Wait for script to register its BroadcastChannel before stopping externally.
+            let mut msgs = collect_until(&rx, |m| {
+                matches!(
+                    m,
+                    RendererHostMsg::BroadcastChannel(
+                        protocol::broadcast_channel::BroadcastChannelHostRequest::Register {
+                            channel_id: TEARDOWN_CHANNEL_ID,
+                            ..
+                        }
+                    )
+                )
+            });
+            // Terminate sets `shared.stopping()` and invokes terminator() releasing script.
+            sw.terminate_all();
+            msgs.extend(rx.try_iter().map(|r| r.msg));
+            assert_eq!(count_channel_unregisters(&msgs, TEARDOWN_CHANNEL_ID), 1);
+            assert!(count_channel_unregisters(&msgs, CSP_DRAIN_CHANNEL_ID) >= 1);
+            assert!(
+                msgs.iter().any(|m| matches!(
+                    m,
+                    RendererHostMsg::WebSocket(
+                        protocol::websocket::WebSocketHostRequest::WorkerDone { .. }
+                    )
+                )),
+                "expected WebSocket WorkerDone on shared.stopping() early exit: {msgs:?}"
+            );
+            assert!(
+                msgs.iter()
+                    .any(|m| matches!(m, RendererHostMsg::CancelResource { .. })),
+                "expected EventSource CancelResource on shared.stopping() early exit: {msgs:?}"
+            );
+        }
+
+        let start_dedicated = |url_str: &str| {
+            let url = url::Url::parse(url_str).unwrap();
+            dom_api::WorkerStart {
+                url: url.clone(),
+                name: String::new(),
+                module: None,
+                owner_origin: Some(url.origin()),
+                owner_document: None,
+                owner_loader: Some(7),
+                owner_referrer: None,
+                owner_cross_origin_isolated: false,
+                owner_is_secure_context: true,
+                owner_prohibits_mixed_security_contexts: true,
+                owner_insecure_requests_policy:
+                    site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
+                owner_agent_cluster: Box::new(dom::AgentCluster::origin_keyed(0, url.origin())),
+                owner_referrer_policy: dom::ReferrerPolicy::Default,
+                owner_content_security_policies: Arc::default(),
+            }
+        };
+
+        // Case 4: Dedicated worker parse error (`ran == Some(false)`) runs RAII teardown.
+        {
+            let (to_renderer, _compositor, renderer) = crate::task_queue::channel();
+            let (to_browser, rx) = crossbeam_channel::unbounded();
+            let to_browser: protocol::control_channel::BrowserSender = to_browser.into();
+            let workers = Rc::new(Workers::new(
+                Some(make_spy),
+                EngineSettings { web_tests: false },
+                Agent::default(),
+                WorkerFonts::new(true, Arc::new(SystemFontSource::None)),
+                Arc::new(CanvasEncoder::new(renderer.scheduler.clone())),
+                Arc::new(CryptoWorker::new(renderer.scheduler.clone())),
+                Arc::new(crate::blob::RendererBlobTransport::new(
+                    to_browser.clone(),
+                    renderer.scheduler.request_ids(),
+                )),
+                renderer.scheduler.clone(),
+                to_browser,
+                Owner::Main,
+                WorkerLoaders::Worker(7),
+            ));
+            let id = workers.start(start_dedicated("https://example.test/w.js"));
+            let load_msg = rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("dedicated worker script request");
+            let (req_id, worker_tok) = match load_msg.msg {
+                RendererHostMsg::DedicatedWorkerCreated {
+                    request_id, worker, ..
+                } => (request_id, worker),
+                other => panic!("unexpected msg: {other:?}"),
+            };
+            to_renderer
+                .send(
+                    None,
+                    RendererMsg::DedicatedWorkerScript {
+                        worker: worker_tok,
+                        request_id: req_id,
+                        result: Ok(protocol::network::ResourceResponse {
+                            head: protocol::network::ResponseHead {
+                                url: "https://example.test/w.js".to_owned(),
+                                mime_type: "text/javascript".to_owned(),
+                                ..*crate::body_collector::tests::head(&[])
+                            },
+                            encoded_body_length: 11,
+                            body: protocol::BigBuffer::from(b"parse_error".as_slice()),
+                        }),
+                        body_pipe: None,
+                    },
+                )
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                if let Some(crate::task_queue::MainThreadTask::Worker {
+                    id: got_id,
+                    event: WorkerEvent::ScriptFailed,
+                }) = renderer
+                    .scheduler
+                    .try_next(crate::task_queue::TaskQueues::ALL)
+                {
+                    assert_eq!(got_id, id);
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for ScriptFailed"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            workers.terminate_all();
+            let msgs: Vec<RendererHostMsg> = rx.try_iter().map(|r| r.msg).collect();
+            assert_eq!(count_channel_unregisters(&msgs, TEARDOWN_CHANNEL_ID), 1);
+            assert!(count_channel_unregisters(&msgs, CSP_DRAIN_CHANNEL_ID) >= 1);
+            let ws_done_pos = msgs
+                .iter()
+                .position(|m| {
+                    matches!(
+                        m,
+                        RendererHostMsg::WebSocket(
+                            protocol::websocket::WebSocketHostRequest::WorkerDone { .. }
+                        )
+                    )
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "dedicated worker parse error must run WebSocket finish_worker: {msgs:?}"
+                    )
+                });
+            let es_cancel_pos = msgs
+                .iter()
+                .position(|m| matches!(m, RendererHostMsg::CancelResource { .. }))
+                .unwrap_or_else(|| {
+                    panic!("dedicated worker parse error must cancel EventSource: {msgs:?}")
+                });
+            assert!(
+                ws_done_pos < es_cancel_pos,
+                "WorkerRuntime::drop must send WebSocket WorkerDone before EventSource CancelResource: {msgs:?}"
+            );
+        }
+
+        // Case 5: Running a worker loop turn invokes `drain_pending_csp_reports` per turn.
+        {
+            let (to_renderer, _compositor, renderer) = crate::task_queue::channel();
+            let (to_browser, rx) = crossbeam_channel::unbounded();
+            let to_browser: protocol::control_channel::BrowserSender = to_browser.into();
+            let workers = Rc::new(Workers::new(
+                Some(make_spy),
+                EngineSettings { web_tests: false },
+                Agent::default(),
+                WorkerFonts::new(true, Arc::new(SystemFontSource::None)),
+                Arc::new(CanvasEncoder::new(renderer.scheduler.clone())),
+                Arc::new(CryptoWorker::new(renderer.scheduler.clone())),
+                Arc::new(crate::blob::RendererBlobTransport::new(
+                    to_browser.clone(),
+                    renderer.scheduler.request_ids(),
+                )),
+                renderer.scheduler.clone(),
+                to_browser,
+                Owner::Main,
+                WorkerLoaders::Worker(7),
+            ));
+            let id = workers.start(start_dedicated("https://example.test/loop.js"));
+            let load_msg = rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("dedicated worker script request");
+            let (req_id, worker_tok) = match load_msg.msg {
+                RendererHostMsg::DedicatedWorkerCreated {
+                    request_id, worker, ..
+                } => (request_id, worker),
+                other => panic!("unexpected msg: {other:?}"),
+            };
+            to_renderer
+                .send(
+                    None,
+                    RendererMsg::DedicatedWorkerScript {
+                        worker: worker_tok,
+                        request_id: req_id,
+                        result: Ok(protocol::network::ResourceResponse {
+                            head: protocol::network::ResponseHead {
+                                url: "https://example.test/loop.js".to_owned(),
+                                mime_type: "text/javascript".to_owned(),
+                                ..*crate::body_collector::tests::head(&[])
+                            },
+                            encoded_body_length: 15,
+                            body: protocol::BigBuffer::from(b"loop_then_close".as_slice()),
+                        }),
+                        body_pipe: None,
+                    },
+                )
+                .unwrap();
+            workers.post(
+                id,
+                dom::SerializedMessage {
+                    bytes: Vec::new(),
+                    transferred: None,
+                    ports: Vec::new(),
+                    internal_port_count: 0,
+                    agent_cluster: None,
+                },
+            );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                if let Some(crate::task_queue::MainThreadTask::Worker {
+                    id: got_id,
+                    event: WorkerEvent::Closed,
+                }) = renderer
+                    .scheduler
+                    .try_next(crate::task_queue::TaskQueues::ALL)
+                {
+                    assert_eq!(got_id, id);
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for Closed"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            workers.terminate_all();
+            let msgs: Vec<RendererHostMsg> = rx.try_iter().map(|r| r.msg).collect();
+            assert_eq!(count_channel_unregisters(&msgs, TEARDOWN_CHANNEL_ID), 1);
+            // At least 3 drains: initial loop iteration, post-message iteration, and RAII drop.
+            let csp_drains = count_channel_unregisters(&msgs, CSP_DRAIN_CHANNEL_ID);
+            assert!(
+                csp_drains >= 3,
+                "expected per-turn + drop CSP drains, got {csp_drains}"
+            );
+        }
     }
 }

@@ -5,7 +5,7 @@
 //! made, leaves its window or goes.
 
 use dom::{Dom, NodeId, NodeRoot, Window};
-use dom_api::{DevToolsFrameToken, FrameId, FrameRequest, PageId};
+use dom_api::{DevToolsFrameToken, FrameId, PageId};
 use elise::Persistent;
 
 use crate::state::Scope;
@@ -121,24 +121,6 @@ pub(crate) fn window_document(
         let document = cx.window_document(window);
         (cx.root(document), cx.node_id(document))
     })
-}
-
-/// The local root owning the currently entered V8 context, if any.
-fn current_local_root(scope: &mut Scope<'_, '_, '_>) -> Option<FrameId> {
-    let global = {
-        let s = scope.scope();
-        s.get_current_context().global(s)
-    };
-    let (state, mut no_gc) = scope.state();
-    let doc = state.dom.read(|cx| {
-        no_gc
-            .unwrap::<Window>(cx.gc, global)
-            .map(|window| cx.node_id(cx.window_document(window)))
-    })?;
-    state
-        .frames
-        .of_document(&state.dom, doc)
-        .and_then(|frame| state.frames.local_root_of(&state.dom, frame.id))
 }
 
 /// Whether script is running now (`ScriptHost::script_on_stack`): a frame
@@ -334,7 +316,7 @@ pub(crate) fn register_blob_url(
     let (state, _) = scope.state_mut();
     // A worker's global's: its host's.
     let Some(document) = document else {
-        if let Some(host) = state.caches.worker_global_host.as_deref() {
+        if let Some(host) = state.caches.hosts.worker_global_host.as_deref() {
             host.register_blob_url(url, data);
         }
         return;
@@ -358,19 +340,13 @@ pub(crate) fn register_blob_url(
     let Some(root_data) = state.frames.local_root_data_mut(local_root) else {
         return;
     };
-    match &root_data.load_sink {
-        Some(sink) => sink.register_blob_url(frame, loader, url, data),
-        None => root_data.requests.push(FrameRequest::RegisterBlobUrl {
-            frame,
-            loader,
-            url: url.to_owned(),
-            data: data.clone(),
-        }),
+    if let Some(sink) = &root_data.load_sink {
+        sink.register_blob_url(frame, loader, url, data);
     }
 }
 
 /// The `localStorage` or `sessionStorage` (`kind`) of the frame showing
-/// `document`, which its local root's storage host opens, waiting for the
+/// `document`, which the engine's storage host opens, waiting for the
 /// browser; none without one, or for a document no frame shows.
 pub(crate) fn open_storage_area(
     scope: &mut Scope<'_, '_, '_>,
@@ -380,13 +356,11 @@ pub(crate) fn open_storage_area(
     let (state, _) = scope.state();
     let id = state.dom.read(|cx| cx.node_id(document.get(cx.gc)));
     let frame = state.frames.of_document(&state.dom, id)?;
+    let local_root = state.frames.local_root_of(&state.dom, frame.id)?;
+    let local_root_token = state.frames.token(&state.dom, local_root)?;
     let token = state.frames.token(&state.dom, frame.id)?;
-    let host = state
-        .frames
-        .local_root_data(state.frames.local_root_of(&state.dom, frame.id)?)?
-        .storage_host
-        .as_ref()?;
-    host.open_storage_area(token, kind)
+    let host = state.caches.hosts.storage_host.as_deref()?;
+    host.open_storage_area(local_root_token, token, kind)
 }
 
 /// `call` on the cookies of `document` at its cookie URL `url`, by the
@@ -399,50 +373,10 @@ pub(crate) fn cookie_call(
 ) -> dom_api::CookieReply {
     let (state, _) = scope.state();
     let loader = state.dom.read(|cx| cx.document_loader(document.get(cx.gc)));
-    match (&state.cookie_host, loader) {
-        (Some(host), Some(loader)) => call.on(host.as_ref(), loader.loader, url),
+    match (state.caches.hosts.cookie_host.as_deref(), loader) {
+        (Some(host), Some(loader)) => call.on(host, loader.loader, url),
         _ => dom_api::CookieReply::None,
     }
-}
-
-/// What the operation changed in Web Storage, and the cookies script set:
-/// the hosts told, in order; then the windows given `storage` listeners
-/// get their areas.
-pub(crate) fn send_storage_changes(scope: &mut Scope<'_, '_, '_>) {
-    let calling_root = current_local_root(scope);
-    let (state, _) = scope.state_mut();
-    let (changes, cookies) = state
-        .dom
-        .mutate(|cx| (cx.take_storage_changes(), cx.take_cookie_writes()));
-    if !changes.is_empty() {
-        let host = calling_root
-            .and_then(|root| state.frames.local_root_data(root))
-            .and_then(|data| data.storage_host.as_deref())
-            .or_else(|| {
-                state
-                    .frames
-                    .local_root_datas()
-                    .find_map(|data| data.storage_host.as_deref())
-            });
-        if let Some(host) = host {
-            for change in changes {
-                host.storage_changed(change);
-            }
-        }
-    }
-    if let Some(host) = &state.cookie_host {
-        for write in cookies {
-            // Through its document's loader: none, no cookies.
-            let loader = state.dom.read(|cx| {
-                cx.node_by_id(write.document)
-                    .and_then(|document| cx.document_loader(document))
-            });
-            if let Some(loader) = loader {
-                host.set_cookie(loader.loader, &write.url, &write.line);
-            }
-        }
-    }
-    dom_api::open_for_listeners(&mut crate::listeners::Host { scope });
 }
 
 /// A blob URL revoked from `document`'s realm (or a worker's global when
@@ -455,7 +389,7 @@ pub(crate) fn revoke_blob_url(
     let (state, _) = scope.state_mut();
     // A worker's: its host's.
     let Some(document) = document else {
-        if let Some(host) = state.caches.worker_global_host.as_deref() {
+        if let Some(host) = state.caches.hosts.worker_global_host.as_deref() {
             host.revoke_blob_url(url);
         }
         return;
@@ -477,12 +411,8 @@ pub(crate) fn revoke_blob_url(
     let Some(root_data) = state.frames.local_root_data_mut(local_root) else {
         return;
     };
-    match &root_data.load_sink {
-        Some(sink) => sink.revoke_blob_url(loader, url),
-        None => root_data.requests.push(FrameRequest::RevokeBlobUrl {
-            loader,
-            url: url.to_owned(),
-        }),
+    if let Some(sink) = &root_data.load_sink {
+        sink.revoke_blob_url(loader, url);
     }
 }
 
@@ -542,7 +472,7 @@ pub(crate) fn fetch_xhr_sync(
 ) -> dom_api::SyncXhrAnswer {
     send_fetches(scope);
     let (state, _) = scope.state_mut();
-    if let Some(host) = state.caches.worker_global_host.as_deref() {
+    if let Some(host) = state.caches.hosts.worker_global_host.as_deref() {
         return host.fetch_xhr_sync(request, timeout);
     }
     let Some((frame, local_root, origin)) = resolve_fetch_target(state, request) else {
@@ -562,7 +492,7 @@ pub(crate) fn fetch_xhr_sync(
 pub(crate) fn send_fetches(scope: &mut Scope<'_, '_, '_>) {
     let (state, _) = scope.state_mut();
     // A worker's: sent by its host now.
-    if let Some(host) = state.caches.worker_global_host.as_deref() {
+    if let Some(host) = state.caches.hosts.worker_global_host.as_deref() {
         for fetch in state.dom.mutate(|cx| cx.take_fetch_requests()) {
             match fetch {
                 dom::FetchHostRequest::Start(request) => host.start_fetch(&request),
@@ -662,7 +592,7 @@ pub(crate) fn terminate_workers<'a>(
     documents: impl IntoIterator<Item = &'a NodeRoot>,
 ) {
     let crate::state::State { caches, dom, .. } = state;
-    let host = caches.worker_host.as_deref();
+    let host = caches.hosts.worker_host.as_deref();
     dom.mutate(|cx| {
         for document in documents {
             let Some(window) = cx.window_of(document.get(cx.gc)) else {
@@ -868,26 +798,50 @@ pub(crate) fn unload_frame_document(
 pub(crate) fn realms_gone(scope: &mut Scope<'_, '_, '_>, removed: &[Frame]) {
     let mut forgotten = Vec::new();
     let mut dropped_stream_ports = Vec::new();
+    let mut cancelled_blob_reads = Vec::new();
     {
         let (state, _) = scope.state_mut();
+        let pending_reads = &state.caches.hosts.blob_reads.pending;
         state.dom.mutate(|cx| {
+            let mut destroyed_contexts = Vec::new();
             for frame in removed {
                 if let Some(window) = cx.window_of(frame.document.get(cx.gc)) {
                     let context = cx.window_context(window);
-                    if let Some(scope_id) = cx.clear_execution_context_indexed_db(context) {
+                    destroyed_contexts.push(context);
+                    let teardown = cx.teardown_execution_context(context);
+                    if let Some(scope_id) = teardown.idb_scope_id {
                         forgotten.push(scope_id);
                     }
-                    dropped_stream_ports.extend(cx.drain_stream_ports(context));
+                    dropped_stream_ports.extend(teardown.stream_port_callbacks);
+                }
+            }
+            if !destroyed_contexts.is_empty() && !pending_reads.is_empty() {
+                for (&read_id, pending) in pending_reads {
+                    let pending_ctx = pending.context.get(cx.gc);
+                    if destroyed_contexts
+                        .iter()
+                        .any(|&ctx| elise::Gc::ptr_eq(ctx, pending_ctx))
+                    {
+                        cancelled_blob_reads.push(read_id);
+                    }
                 }
             }
         });
         for callback_id in dropped_stream_ports {
-            state.caches.streams.drop_stream_port(callback_id);
+            state.caches.hosts.streams.drop_stream_port(callback_id);
+        }
+        for read_id in cancelled_blob_reads {
+            if let Some(entry) = state.caches.hosts.cancel_blob_read(read_id)
+                && let dom_api::RemoteBlobConsumer::Promise { promise, .. } = entry.consumer
+            {
+                state.when_defined.remove(&promise);
+            }
         }
         for scope_id in forgotten {
-            state.caches.indexed_db.scopes.remove(&scope_id);
+            state.caches.hosts.indexed_db.scopes.remove(&scope_id);
             state
                 .caches
+                .hosts
                 .indexed_db
                 .send(dom_api::OutboundIdbRequest::Ready(
                     protocol::indexed_db::IdbHostRequest::ForgetScope { scope_id },

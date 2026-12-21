@@ -902,7 +902,10 @@ fn remote_form_submission_respects_noreferrer() {
     engine
         .local_root(root)
         .expect("subframe local root")
-        .set_frame_client(Box::new(client.clone()));
+        .bind_hosts(dom_api::LocalRootHostBundle {
+            frame_client: Some(Box::new(client.clone())),
+            ..Default::default()
+        });
     engine.document_ready(root, DocumentReadiness::Loaded);
     crate::remote_message::eval(
         &mut engine,

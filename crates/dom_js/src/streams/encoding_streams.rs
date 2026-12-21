@@ -117,7 +117,13 @@ pub(super) fn register_codec<'s>(
     let token = new_record(scope, CODEC_TOKEN_FIELDS)?;
     let (codec_id, dead_weak) = {
         let mut dom_scope = state::scope(scope)?;
-        let table = &mut dom_scope.state_mut().0.caches.streams.transform_codecs;
+        let table = &mut dom_scope
+            .state_mut()
+            .0
+            .caches
+            .hosts
+            .streams
+            .transform_codecs;
         table.drain_dead();
         let id = table.alloc_id()?;
         (id, Rc::downgrade(&table.dead))
@@ -139,6 +145,7 @@ pub(super) fn register_codec<'s>(
         .state_mut()
         .0
         .caches
+        .hosts
         .streams
         .transform_codecs
         .entries
@@ -150,7 +157,13 @@ pub(super) fn register_codec<'s>(
 /// GC tombstones first.
 pub(super) fn remove_codec(scope: &mut v8::PinScope<'_, '_>, codec_id: u64) -> Option<NativeCodec> {
     let mut dom_scope = state::scope(scope)?;
-    let table = &mut dom_scope.state_mut().0.caches.streams.transform_codecs;
+    let table = &mut dom_scope
+        .state_mut()
+        .0
+        .caches
+        .hosts
+        .streams
+        .transform_codecs;
     table.drain_dead();
     table.entries.remove(&codec_id).map(|entry| entry.codec)
 }
@@ -167,6 +180,7 @@ pub(super) fn with_codec_mut<R>(
         .state_mut()
         .0
         .caches
+        .hosts
         .streams
         .transform_codecs
         .entries

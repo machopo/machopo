@@ -18,8 +18,8 @@ use dom::{Dom, NodeRoot};
 use dom_api::FrameLayout as _;
 use dom_api::document_loader::ParseOutcome;
 use dom_api::{
-    AdvanceFocusResult, ChildNavigation, EngineKeyResult, FrameId, FrameRequest, KeyInput,
-    MouseAction, MouseInput, ScriptEngine, WheelInput,
+    AdvanceFocusResult, ChildNavigation, EngineKeyResult, FrameId, KeyInput, MouseAction,
+    MouseInput, ScriptEngine, WheelInput,
 };
 use gfx::PointF;
 use protocol::content_security_policy::WireCspViolation;
@@ -43,7 +43,6 @@ use super::{ActiveRoot, RenderThread, ShownPopup, SwapPromise};
 use crate::document;
 use crate::frame_view::{Frame, FrameView};
 use crate::initiator::Initiator;
-use crate::pending_user_input::PendingUserInputMonitor;
 use crate::svg_image::SvgImage;
 use crate::task_queue::{InternalTask, TaskQueues};
 
@@ -720,13 +719,9 @@ impl ActiveRoot<'_> {
                 lr.set_layout(Box::new(frame));
             }
         }
-        // What `isInputPending()` reads: the counts, and the document drawn
-        // now, which input aimed at no child frame is for.
-        lr.set_input_monitor(Box::new(PendingUserInputMonitor::new(
-            self.root.pending_input.clone(),
-            document_id,
-            node,
-        )));
+        // What `isInputPending()` reads: update the drawn document in place on
+        // the monitor bound when this local root was created.
+        self.root.pending_input_drawn.set(Some((document_id, node)));
         self.set_viewport();
         // Shown till a frame of this one is drawn, the compositor's layers
         // are the document's before: told at once, so input it would handle
@@ -808,11 +803,7 @@ impl ActiveRoot<'_> {
                 lr.set_layout(Box::new(frame));
             }
         }
-        lr.set_input_monitor(Box::new(PendingUserInputMonitor::new(
-            self.root.pending_input.clone(),
-            document_id,
-            node,
-        )));
+        self.root.pending_input_drawn.set(Some((document_id, node)));
         self.root.dom_agent.document_committed(node);
         self.set_viewport();
         self.root.frames_changed = true;
@@ -1498,42 +1489,6 @@ impl ActiveRoot<'_> {
             cx.content_document(owner.get(cx.gc))
                 .map(|document| cx.root(document))
         })
-    }
-
-    /// After a task: what the renderer had of the frames the engine let go
-    /// let go of (`forget_gone_frames`), then the blob URLs the engine
-    /// asked for (`ScriptEngine::take_frame_requests`: an engine with no
-    /// load sink's; the renderer's sink does them as they come).
-    /// Navigations are booked on the engine's frames as they are sent.
-    pub(super) fn handle_frame_requests(&mut self) {
-        loop {
-            self.forget_gone_frames();
-            let (Some(engine), Some(root)) = (self.engine.as_mut(), self.root.root_frame) else {
-                return;
-            };
-            let Some(mut lr) = engine.local_root(root) else {
-                return;
-            };
-            let requests = lr.take_frame_requests();
-            if requests.is_empty() {
-                return;
-            }
-            for request in requests {
-                match request {
-                    FrameRequest::RegisterBlobUrl {
-                        frame,
-                        loader,
-                        url,
-                        data,
-                    } => {
-                        self.thread.blob_urls.register(&url, frame, loader, &data);
-                    }
-                    FrameRequest::RevokeBlobUrl { loader, url } => {
-                        self.thread.blob_urls.revoke(loader, &url);
-                    }
-                }
-            }
-        }
     }
 
     /// The token the browser knows `frame` by: the main frame's, the
@@ -5983,18 +5938,6 @@ impl RenderThread {
         }
     }
 
-    pub(super) fn start_canvas_encodes(&mut self) {
-        let Some(engine) = &mut self.engine else {
-            return;
-        };
-        for encode in engine.dom_mut().take_canvas_encodes() {
-            self.thread.canvas_encoder.send(encode);
-        }
-        for job in engine.dom_mut().take_image_bitmap_jobs() {
-            self.thread.canvas_encoder.send_bitmap(job);
-        }
-    }
-
     pub(super) fn canvas_encoded(&mut self, id: u64, file: Option<Vec<u8>>) {
         let Some(engine) = &mut self.engine else {
             return;
@@ -7932,11 +7875,11 @@ fn cancel_request(
 
 /// What opens the frames' `localStorage` and tells the browser what script
 /// changes in it (Blink's `StorageController` and its areas' pipes to the
-/// browser's `StorageArea`s): an area opened is the answer the main thread
-/// waits for, every task left queued (`[Sync] GetAll`); a change is sent
-/// as it is made (`Put`, `Delete`, `DeleteAll`).
+/// browser's `StorageArea`s): bound once at the main-thread engine level; an
+/// area opened is routed through the requesting `local_root` (`[Sync] GetAll`)
+/// while changes go straight to the browser IO thread (`Put`, `Delete`,
+/// `DeleteAll`).
 pub(super) struct RendererStorageHost {
-    pub(super) local_root: LocalFrameToken,
     pub(super) to_browser: BrowserSender,
     pub(super) scheduler: std::sync::Arc<crate::task_queue::MainThreadScheduler>,
 }
@@ -7944,6 +7887,7 @@ pub(super) struct RendererStorageHost {
 impl dom_api::StorageHost for RendererStorageHost {
     fn open_storage_area(
         &self,
+        local_root: LocalFrameToken,
         frame: LocalFrameToken,
         kind: dom::StorageKind,
     ) -> Option<dom_api::OpenedStorageArea> {
@@ -7953,12 +7897,14 @@ impl dom_api::StorageHost for RendererStorageHost {
         };
         let reply = self
             .scheduler
-            .sync_call_of(Some(self.local_root), |request_id| {
-                self.to_browser.send(RendererHostMsg::OpenStorageArea {
-                    frame,
-                    kind,
-                    request_id,
-                })
+            .sync_call_of(Some(local_root), |request_id| {
+                self.to_browser
+                    .bound(local_root)
+                    .send(RendererHostMsg::OpenStorageArea {
+                        frame,
+                        kind,
+                        request_id,
+                    })
             })
             // Failed: none, HTML's `SecurityError`; asked again next time.
             .ok()?;
@@ -8023,20 +7969,6 @@ impl dom_api::StorageHost for RendererStorageHost {
 /// read is the answer the main thread waits for, every task left queued
 /// (`[Sync] GetCookiesString`); a write is sent as the engine hands it
 /// (`SetCookieFromString`). The engine gives the document's loader.
-/// Process-level outbound IndexedDB request sink installed once per engine.
-pub(super) struct RendererIndexedDbSink {
-    pub(super) throttle: Rc<std::cell::RefCell<crate::blob::IdbSubmitThrottle>>,
-}
-
-impl dom_api::IndexedDbSink for RendererIndexedDbSink {
-    /// Sends `request` through the renderer's in-flight `SubmitOp` throttle.
-    /// Any request that fails to encode or send fails asynchronously in a task
-    /// of its own (and aborts the transaction for request-less steps).
-    fn send(&self, request: dom_api::OutboundIdbRequest) {
-        self.throttle.borrow_mut().send(request);
-    }
-}
-
 pub(super) struct RendererCookieHost {
     pub(super) to_browser: BrowserSender,
     pub(super) scheduler: std::sync::Arc<crate::task_queue::MainThreadScheduler>,
@@ -8504,12 +8436,11 @@ mod tests {
         let (to_browser, scheduler) =
             browser_answering(|msg| failed(msg, RequestFailure::ReplyRefused));
         let host = RendererStorageHost {
-            local_root: root,
             to_browser,
             scheduler,
         };
         assert!(
-            host.open_storage_area(root, dom::StorageKind::Local)
+            host.open_storage_area(root, root, dom::StorageKind::Local)
                 .is_none()
         );
         let (to_browser, scheduler) = browser_answering(|msg| match msg {
@@ -8523,12 +8454,11 @@ mod tests {
             other => panic!("{other:?}"),
         });
         let host = RendererStorageHost {
-            local_root: root,
             to_browser,
             scheduler,
         };
         assert_eq!(
-            host.open_storage_area(root, dom::StorageKind::Session)
+            host.open_storage_area(root, root, dom::StorageKind::Session)
                 .map(|opened| opened.area),
             Some(3)
         );
