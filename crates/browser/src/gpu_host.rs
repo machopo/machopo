@@ -1,6 +1,7 @@
 //! The browser's side of Viz on the UI thread, for what isn't a tab's:
 //! starting and ending Viz, starting a GPU process again in place of one
-//! gone, the copies it asks Viz for, and the GPU Viz draws with.
+//! gone, or Viz threads of the browser's in place of one that can't run,
+//! the copies it asks Viz for, and the GPU Viz draws with.
 
 use std::collections::HashMap;
 use std::thread::JoinHandle;
@@ -44,22 +45,42 @@ pub enum GpuLauncher {
     /// display's, which stays here with the window: its ticks go to the
     /// GPU process from the thread they tick on, as Viz there starts and
     /// stops them ([`GpuHostEvent::NeedsVSync`]). A source that can't
-    /// forward them (a timer), or none, and Viz ticks itself.
+    /// forward them (a timer), or none, and Viz ticks itself. With
+    /// `fall_back`, GPU processes that can't run (one has gone too often
+    /// lately, or none starts) are followed by Viz as it makes, for good;
+    /// without, by Viz failing.
     Process {
         start: Box<dyn Fn() -> ChildProcess + Send>,
         output: GpuOutput,
         vsync: Option<Box<dyn viz::VSyncSource>>,
+        fall_back: Option<GpuFallBack>,
     },
     /// A GPU process with nothing at the other end, for tests and fuzzing:
     /// what the browser sends Viz goes to `sent`, for the caller to read
     /// (or nobody), and the GPU process's messages are whatever the caller
     /// hands in ([`GpuHost::deliver_from_gpu_process`]), each taken before
     /// the call returns by the same object that reads a GPU process's
-    /// channel on the browser's IO thread.
+    /// channel on the browser's IO thread. `fall_back` as a process's.
+    /// As what a GPU process falls back to, a queue the caller reads
+    /// stands in for Viz's threads.
     Detached {
         sent: crossbeam_channel::Sender<VizMsg>,
+        fall_back: Option<GpuFallBack>,
     },
 }
+
+/// What Viz is in place of GPU processes that can't run any more (one has
+/// gone too often lately, or none starts), for good: threads of this
+/// process ([`GpuLauncher::InProcess`]; a [`GpuLauncher::Detached`]'s
+/// queue in a test), made on the UI thread for the output as it is then
+/// (its size and scale, and the background). The way to Viz goes there,
+/// and every renderer's messages by the browser
+/// ([`GpuHostOutcome::FellBack`]). Chromium falls back to other modes of
+/// the GPU process's (software GL, then compositing only), and ends the
+/// browser past the last; machopo has no such mode, and its threads are
+/// the GPU process's code run in the browser's process, without the
+/// sandbox.
+pub type GpuFallBack = Box<dyn FnOnce(&GpuOutput) -> Result<GpuLauncher, String> + Send>;
 
 /// What gets a copy Viz was asked for, on the UI thread: the copy, or
 /// `None` if there is none (the output can't be read back, the answer
@@ -102,6 +123,11 @@ pub enum GpuHostOutcome {
     /// `HostFrameSinkManager::OnConnectionLost`, and the lost context of
     /// every `LayerTreeFrameSink`).
     StartedAgain,
+    /// No GPU process runs from now on, as none can (the reason is
+    /// logged, once): Viz threads of this process are started in its place
+    /// ([`GpuFallBack`]), which are told again as for [`Self::StartedAgain`],
+    /// and the embedder shows what they draw itself.
+    FellBack,
     /// Viz has failed, and nothing is started in its place: machopo is to
     /// end, as closing it does.
     Failed(String),
@@ -157,6 +183,8 @@ struct StartAgain {
     /// Where what Viz tells the browser goes.
     client: viz::FrameSinkManagerClient,
     crashes: RecentCrashes,
+    /// What Viz is once no GPU process can run.
+    fall_back: Option<GpuFallBack>,
 }
 
 /// The Viz a host started.
@@ -227,61 +255,55 @@ impl GpuHost {
         client: viz::FrameSinkManagerClient,
     ) -> std::io::Result<Self> {
         let (viz, running, vsync, again) = match launcher {
-            GpuLauncher::InProcess {
-                make_renderer,
-                vsync,
-            } => {
-                // Viz's queue, as Chromium's mojo pipes to it are: what
-                // the browser sends it has no limit but the browser's own.
-                let (viz, from_browser) = crossbeam_channel::unbounded();
-                let thread = viz::spawn_viz_compositor_thread_with_vsync(
-                    from_browser,
-                    init,
-                    client,
-                    vsync,
-                    make_renderer,
-                )?;
-                (VizSender::from(viz), Running::Thread(thread), None, None)
+            launcher @ GpuLauncher::InProcess { .. } => {
+                let (viz, running) = in_this_process(launcher, init, client)?;
+                (VizSender::from(viz), running, None, None)
             }
             GpuLauncher::Process {
                 start,
                 output,
                 vsync,
-            } => {
-                let io = io_thread()?;
-                let started = StartedGpuProcess::start(start())?;
-                let clients = FrameSinkClients::default();
-                let viz = VizSender::over(started.link.clone(), clients.clone());
-                // Paused till Viz asks for its ticks, which it can't
-                // before it has heard they come.
-                let vsync = vsync.and_then(|mut vsync| {
-                    vsync
-                        .forward_ticks(forward_to(viz.clone()))
-                        .then_some(vsync)
-                });
-                let gpu_init = GpuInit {
-                    viz: init,
-                    output,
-                    forwarded_vsync: vsync.is_some(),
-                };
-                let (child, link) =
-                    started.init(&gpu_init, io, GpuChannelHost::new(client.clone(), clients))?;
-                let again = StartAgain {
-                    start: Some(start),
-                    init,
-                    output,
-                    client,
-                    crashes: RecentCrashes::default(),
-                };
-                (viz, Running::Process { child, link }, vsync, Some(again))
-            }
-            GpuLauncher::Detached { sent } => {
+                fall_back,
+            } => match start_gpu_process(&*start, init, output, client.clone(), vsync) {
+                Ok(GpuProcessStarted {
+                    viz,
+                    running,
+                    vsync,
+                }) => {
+                    let again = StartAgain {
+                        start: Some(start),
+                        init,
+                        output,
+                        client,
+                        crashes: RecentCrashes::default(),
+                        fall_back,
+                    };
+                    (viz, running, vsync, Some(again))
+                }
+                // None starts, and none would again: Viz falls back, if
+                // it may, before anything is sent it.
+                Err(error) => {
+                    let Some(fall_back) = fall_back else {
+                        return Err(error);
+                    };
+                    let (viz, running) = fall_back_to_this_process(
+                        &format!("no GPU process starts: {error}"),
+                        fall_back,
+                        &output,
+                        init,
+                        client,
+                    )?;
+                    (VizSender::from(viz), running, None, None)
+                }
+            },
+            GpuLauncher::Detached { sent, fall_back } => {
                 let again = StartAgain {
                     start: None,
                     init,
                     output: GpuOutput::Offscreen(Size::default()),
                     client: client.clone(),
                     crashes: RecentCrashes::default(),
+                    fall_back,
                 };
                 (
                     VizSender::from(sent),
@@ -475,23 +497,60 @@ impl GpuHost {
             Some(again) if ran => again.crashes.crashed(Instant::now()),
             Some(_) | None => false,
         };
-        if again {
+        let none_again = if again {
             match self.start_again() {
                 Ok(()) => {
                     tracing::warn!(%error, "a GPU process is started in place of the one gone");
                     return GpuHostOutcome::StartedAgain;
                 }
-                Err(start) => tracing::error!(%start, "no GPU process starts again"),
+                Err(start) => format!("no GPU process starts again: {start}"),
             }
         } else if ran {
-            tracing::error!(
-                %error,
-                "the GPU process has gone {CRASH_LIMIT} times lately: none is started again"
-            );
+            format!(
+                "the GPU process has gone {CRASH_LIMIT} times lately (the last: {error}): none is \
+                 started again"
+            )
+        } else {
+            // What failed as it started would fail again.
+            format!("the GPU process failed as it started: {error}")
+        };
+        if self.fall_back(&none_again) {
+            return GpuHostOutcome::FellBack;
+        }
+        // One that failed as it started is the embedder's to say, as Viz
+        // failing.
+        if ran {
+            tracing::error!("{none_again}");
         }
         self.viz.unbind();
         self.viz_gone();
         GpuHostOutcome::Failed(error)
+    }
+
+    /// No GPU process can run any more, for `why`: Viz is threads of this
+    /// process in its place from now on, if it may fall back, and the way
+    /// to it goes there. The display that ticked the GPU process stops:
+    /// Viz's threads have one of their own. Whether it fell back.
+    fn fall_back(&mut self, why: &str) -> bool {
+        let Some(StartAgain {
+            init,
+            output,
+            client,
+            fall_back: Some(fall_back),
+            ..
+        }) = self.again.take_if(|again| again.fall_back.is_some())
+        else {
+            return false;
+        };
+        self.vsync = None;
+        match fall_back_to_this_process(why, fall_back, &output, init, client) {
+            Ok((queue, running)) => {
+                self.viz.bind_queue(queue);
+                self.running = Some(running);
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     /// Starts a GPU process in place of one gone, as the first was, drawing
@@ -598,6 +657,108 @@ impl Drop for GpuHost {
 fn io_thread() -> std::io::Result<&'static ipc::endpoint::LoopHandle<Channel>> {
     crate::render_process_host::io_thread()
         .ok_or_else(|| std::io::Error::other("the browser has no IO thread"))
+}
+
+/// Viz as threads of this process, started with `init` as `launcher`
+/// says, what it tells the browser going to `client`: its queue, and its
+/// thread. A [`GpuLauncher::Detached`]'s queue stands in for them, with
+/// nothing running; a GPU process isn't started here.
+fn in_this_process(
+    launcher: GpuLauncher,
+    init: VizInit,
+    client: viz::FrameSinkManagerClient,
+) -> std::io::Result<(crossbeam_channel::Sender<VizMsg>, Running)> {
+    match launcher {
+        GpuLauncher::InProcess {
+            make_renderer,
+            vsync,
+        } => {
+            // Viz's queue, as Chromium's mojo pipes to it are: what the
+            // browser sends it has no limit but the browser's own.
+            let (viz, from_browser) = crossbeam_channel::unbounded();
+            let thread = viz::spawn_viz_compositor_thread_with_vsync(
+                from_browser,
+                init,
+                client,
+                vsync,
+                make_renderer,
+            )?;
+            Ok((viz, Running::Thread(thread)))
+        }
+        GpuLauncher::Detached { sent, .. } => Ok((sent, Running::Detached(None))),
+        GpuLauncher::Process { .. } => Err(std::io::Error::other(
+            "Viz in this process isn't a GPU process",
+        )),
+    }
+}
+
+/// A GPU process [`start_gpu_process`] started.
+struct GpuProcessStarted {
+    /// The way to its Viz.
+    viz: VizSender,
+    /// The process.
+    running: Running,
+    /// The display whose ticks go there, if they do.
+    vsync: Option<Box<dyn viz::VSyncSource>>,
+}
+
+/// Starts a GPU process as `start` says, told `init` and to draw into
+/// `output`, what its Viz tells the browser going to `client`, its ticks
+/// `vsync`'s if they can go there.
+fn start_gpu_process(
+    start: &dyn Fn() -> ChildProcess,
+    init: VizInit,
+    output: GpuOutput,
+    client: viz::FrameSinkManagerClient,
+    vsync: Option<Box<dyn viz::VSyncSource>>,
+) -> std::io::Result<GpuProcessStarted> {
+    let io = io_thread()?;
+    let started = StartedGpuProcess::start(start())?;
+    let clients = FrameSinkClients::default();
+    let viz = VizSender::over(started.link.clone(), clients.clone());
+    // Paused till Viz asks for its ticks, which it can't before it has
+    // heard they come.
+    let vsync = vsync.and_then(|mut vsync| {
+        vsync
+            .forward_ticks(forward_to(viz.clone()))
+            .then_some(vsync)
+    });
+    let gpu_init = GpuInit {
+        viz: init,
+        output,
+        forwarded_vsync: vsync.is_some(),
+    };
+    let (child, link) = started.init(&gpu_init, io, GpuChannelHost::new(client, clients))?;
+    Ok(GpuProcessStarted {
+        viz,
+        running: Running::Process { child, link },
+        vsync,
+    })
+}
+
+/// No GPU process can run, for `why`: Viz is what `fall_back` makes for
+/// `output` as it is, started with `init`, what it tells the browser
+/// going to `client`; its queue and what runs. Said once, with why, as
+/// Viz runs without the GPU process's sandbox from now on; and if it
+/// can't, why not.
+fn fall_back_to_this_process(
+    why: &str,
+    fall_back: GpuFallBack,
+    output: &GpuOutput,
+    init: VizInit,
+    client: viz::FrameSinkManagerClient,
+) -> std::io::Result<(crossbeam_channel::Sender<VizMsg>, Running)> {
+    let started = fall_back(output)
+        .map_err(std::io::Error::other)
+        .and_then(|launcher| in_this_process(launcher, init, client));
+    match &started {
+        Ok(_) => tracing::error!(
+            "{why}; Viz runs in the browser's process from now on, without the GPU process's \
+             sandbox"
+        ),
+        Err(error) => tracing::error!(%error, "{why}, and Viz can't run in the browser's process"),
+    }
+    started
 }
 
 /// A GPU process started (Chromium's `GpuProcessHost::LaunchGpuProcess`),
@@ -1092,21 +1253,176 @@ mod tests {
         crossbeam_channel::Receiver<VizHostMsg>,
         crossbeam_channel::Receiver<VizMsg>,
     ) {
+        launched_detached_falling_back(None)
+    }
+
+    /// [`launched_detached`], falling back to what `fall_back` makes once
+    /// none can run.
+    fn launched_detached_falling_back(
+        fall_back: Option<GpuFallBack>,
+    ) -> (
+        GpuHost,
+        crossbeam_channel::Receiver<VizHostMsg>,
+        crossbeam_channel::Receiver<VizMsg>,
+    ) {
         let (to_test, told) = crossbeam_channel::unbounded();
         let (sent, viz) = crossbeam_channel::unbounded();
         let host = GpuHost::launch(
-            GpuLauncher::Detached { sent },
-            VizInit {
-                root_frame_sink: FrameSinkId {
-                    client_id: 0,
-                    sink_id: 1,
-                },
-                shared_image_limits: Default::default(),
-            },
+            GpuLauncher::Detached { sent, fall_back },
+            init(),
             std::sync::Arc::new(move |msg| drop(to_test.send(msg))),
         )
         .unwrap();
         (host, told, viz)
+    }
+
+    fn init() -> VizInit {
+        VizInit {
+            root_frame_sink: FrameSinkId {
+                client_id: 0,
+                sink_id: 1,
+            },
+            shared_image_limits: Default::default(),
+        }
+    }
+
+    /// Falls back to a queue that stands in for Viz's threads, whose other
+    /// end is returned, with what it is made for each time.
+    fn falling_back() -> (
+        GpuFallBack,
+        crossbeam_channel::Receiver<VizMsg>,
+        crossbeam_channel::Receiver<GpuOutput>,
+    ) {
+        let (sent, viz) = crossbeam_channel::unbounded();
+        let (made_for, outputs) = crossbeam_channel::unbounded();
+        let fall_back: GpuFallBack = Box::new(move |output| {
+            made_for.send(*output).unwrap();
+            Ok(GpuLauncher::Detached {
+                sent,
+                fall_back: None,
+            })
+        });
+        (fall_back, viz, outputs)
+    }
+
+    /// Every copy of the way to Viz sends what is sent to `viz`, and Viz is
+    /// no process.
+    fn sends_to(way: &VizSender, viz: &crossbeam_channel::Receiver<VizMsg>) {
+        way.send(VizMsg::Display(DisplayMsg::ForceRedraw)).unwrap();
+        assert!(matches!(
+            viz.try_recv(),
+            Ok(VizMsg::Display(DisplayMsg::ForceRedraw))
+        ));
+        assert!(!way.is_process());
+    }
+
+    /// A GPU process past its crashes of late falls back, made for the
+    /// output as it is then, once and for good: every copy of the way to
+    /// Viz sends there, and a failure after is Viz failing, with nothing
+    /// started again or falling back again.
+    #[test]
+    fn a_gpu_process_past_its_crashes_falls_back_for_good() {
+        let (fall_back, after, outputs) = falling_back();
+        let (mut host, told, _viz) = launched_detached_falling_back(Some(fall_back));
+        let way = host.viz().clone();
+        if let Some(again) = &mut host.again {
+            again.output = GpuOutput::Window {
+                size: Size::new(1, 1),
+                scale: 1.0,
+                background: Color::rgba(0, 0, 0, 255),
+                readback: true,
+            };
+        }
+        host.resize_output(Size::new(30, 20), 2.0).unwrap();
+        let answers = Answers::default();
+        for crash in 1..=3 {
+            let _ = host.on_event(GpuHostEvent::GpuInfo(GpuInfo::default()));
+            host.request_copy_of_output(answer_to(&answers, "waiting"));
+            let outcome = gone(&mut host, &told);
+            assert_eq!(answers.borrow_mut().pop(), Some(("waiting", None)));
+            if crash < 3 {
+                assert_eq!(outcome, GpuHostOutcome::StartedAgain, "crash {crash}");
+                assert!(outputs.try_recv().is_err(), "crash {crash}");
+            } else {
+                assert_eq!(outcome, GpuHostOutcome::FellBack);
+            }
+        }
+        assert_eq!(
+            outputs.try_iter().collect::<Vec<_>>(),
+            [GpuOutput::Window {
+                size: Size::new(30, 20),
+                scale: 2.0,
+                background: Color::rgba(0, 0, 0, 255),
+                readback: true,
+            }]
+        );
+        sends_to(&way, &after);
+        assert!(host.runs_viz());
+        assert_eq!(host.gpu_process_id(), None);
+        let _ = host.on_event(GpuHostEvent::GpuInfo(GpuInfo::default()));
+        assert_eq!(
+            host.on_event(GpuHostEvent::GpuFailed("lost".into())),
+            GpuHostOutcome::Failed("lost".into())
+        );
+        assert!(outputs.try_recv().is_err());
+        assert!(way.send(VizMsg::Display(DisplayMsg::ForceRedraw)).is_err());
+    }
+
+    /// One that fails as it starts falls back at once.
+    #[test]
+    fn a_gpu_process_that_fails_as_it_starts_falls_back_at_once() {
+        let (fall_back, after, outputs) = falling_back();
+        let (mut host, told, _viz) = launched_detached_falling_back(Some(fall_back));
+        assert_eq!(gone(&mut host, &told), GpuHostOutcome::FellBack);
+        assert_eq!(
+            outputs.try_recv(),
+            Ok(GpuOutput::Offscreen(Size::default()))
+        );
+        sends_to(host.viz(), &after);
+    }
+
+    /// Viz that can't run in this process either is Viz failing: its way
+    /// is gone for good.
+    #[test]
+    fn viz_that_cant_fall_back_is_viz_failing() {
+        let (mut host, told, _viz) =
+            launched_detached_falling_back(Some(Box::new(|_| Err("no window".into()))));
+        assert_eq!(
+            gone(&mut host, &told),
+            GpuHostOutcome::Failed("the GPU process has gone".into())
+        );
+        assert!(!host.runs_viz());
+        assert!(matches!(
+            host.viz().send(VizMsg::Display(DisplayMsg::ForceRedraw)),
+            Err(SendError::Gone)
+        ));
+    }
+
+    /// No GPU process starts at all: Viz falls back as the host is
+    /// launched, if it may, and the launch fails otherwise.
+    #[test]
+    fn a_gpu_process_that_doesnt_start_falls_back_as_it_is_launched() {
+        let launching = |fall_back| GpuLauncher::Process {
+            start: Box::new(|| {
+                ChildProcess::new(std::process::Command::new(
+                    "/a path no executable of machopo's is at",
+                ))
+            }),
+            output: GpuOutput::Offscreen(Size::new(3, 2)),
+            vsync: None,
+            fall_back,
+        };
+        let client = || -> viz::FrameSinkManagerClient { std::sync::Arc::new(drop) };
+        assert!(GpuHost::launch(launching(None), init(), client()).is_err());
+        let (fall_back, after, outputs) = falling_back();
+        let host = GpuHost::launch(launching(Some(fall_back)), init(), client()).unwrap();
+        assert_eq!(
+            outputs.try_recv(),
+            Ok(GpuOutput::Offscreen(Size::new(3, 2)))
+        );
+        sends_to(host.viz(), &after);
+        assert!(host.runs_viz());
+        assert_eq!(host.gpu_process_id(), None);
     }
 
     /// `msg` from the GPU process with nothing at the other end.

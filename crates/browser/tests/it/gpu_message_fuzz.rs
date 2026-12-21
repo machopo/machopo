@@ -100,7 +100,10 @@ impl Browser {
         let (viz, told_viz) = unbounded();
         let (posted, from_viz) = unbounded();
         let gpu = GpuHost::launch(
-            GpuLauncher::Detached { sent: viz.clone() },
+            GpuLauncher::Detached {
+                sent: viz.clone(),
+                fall_back: None,
+            },
             VizInit {
                 root_frame_sink: ROOT,
                 shared_image_limits: Default::default(),
@@ -175,7 +178,11 @@ impl Browser {
                         self.tab.web_contents.gpu_process_started_again();
                         self.tab.hosts.gpu_process_started_again();
                     }
-                    GpuHostOutcome::Failed(_) => self.outcome.failed = true,
+                    // None falls back here: what does is a GPU process's
+                    // failing all the same.
+                    GpuHostOutcome::FellBack | GpuHostOutcome::Failed(_) => {
+                        self.outcome.failed = true;
+                    }
                 },
                 // A renderer's bad message: the tab's, if it is the
                 // tab's renderer (the embedder asks each tab it is in).

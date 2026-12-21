@@ -156,6 +156,24 @@ struct Running {
 }
 
 impl Running {
+    /// Shows what Viz draws in the window, as Viz last said: where a GPU
+    /// process draws it (Chromium's
+    /// `AcceleratedWidgetMac::UpdateCALayerTree`); or, once Viz is threads
+    /// of this process in place of one that can't run, nothing of the GPU
+    /// process's, as they draw into the window themselves.
+    #[cfg(target_os = "macos")]
+    fn show_viz(&mut self) {
+        if !self.browser.viz().is_process() {
+            self.remote_layer = None;
+            return;
+        }
+        if let (Some(remote_layer), Some(context)) =
+            (&mut self.remote_layer, self.browser.ca_layer_params())
+        {
+            remote_layer.show(context.0);
+        }
+    }
+
     /// The device scale factor: `--scale`'s, or the screen's.
     fn scale(&self) -> f64 {
         self.forced_scale
@@ -310,8 +328,9 @@ struct App {
     /// The size what drives the window last asked for, and when: kept
     /// against a compositor's overriding it (`ASKED_SIZE_KEPT`).
     asked_size: Option<(PhysicalSize<u32>, std::time::Instant)>,
-    /// `--gpu-process`: the executable Viz's process is started from.
-    gpu_process: Option<std::path::PathBuf>,
+    /// `--gpu-process`, or the platform's default: what Viz's process is
+    /// started from, and whether it falls back.
+    gpu_process: Option<shell::GpuProcess>,
 }
 
 /// How long after what drives the window asks for a size another size
@@ -507,28 +526,7 @@ impl App {
                                        instance: &wgpu::Instance,
                                        proxy: EventLoopProxy<ShellEvent>|
          -> Result<Box<dyn PlatformPresenter>, String> {
-            let surface = instance
-                .create_surface(window.clone())
-                .map_err(|e| format!("create_surface: {e}"))?;
-            // Another, for Viz on its own thread, made here: a lost device's
-            // next one may need one (Chromium's GPU process gets its surfaces
-            // from the browser, which owns the window).
-            let make_surface = move || {
-                let gone = || "the window has gone".to_owned();
-                let (reply, made) = crossbeam_channel::bounded(1);
-                proxy
-                    .send_event(ShellEvent::MakeSurface(reply))
-                    .map_err(|_| gone())?;
-                made.recv().map_err(|_| gone())?
-            };
-            Ok(Box::new(SurfacePresenter::unconfigured(
-                surface,
-                Some(Box::new(make_surface)),
-                size,
-                scale,
-                automation,
-                false,
-            )))
+            surface_presenter(window, instance, proxy, size, scale, automation)
         };
 
         #[cfg(windows)]
@@ -565,7 +563,10 @@ impl App {
         // the GPU process ticks itself.
         #[cfg(target_os = "macos")]
         let (gpu, remote_layer) = match self.gpu_process.clone() {
-            Some(executable) => {
+            Some(shell::GpuProcess {
+                executable,
+                falls_back,
+            }) => {
                 let remote_layer = viz_platform::NativeWindowHandles::from_host(window.as_ref())
                     .map_err(|e| format!("NativeWindowHandles: {e}"))
                     .and_then(|handles| {
@@ -578,8 +579,10 @@ impl App {
                     background: initial_backdrop,
                     readback: automation,
                 };
+                let fall_back =
+                    falls_back.then(|| window_fall_back(window.clone(), self.proxy.clone()));
                 (
-                    shell::gpu_process_launcher(executable, output, Some(vsync)),
+                    shell::gpu_process_launcher(executable, output, Some(vsync), fall_back),
                     Some(remote_layer),
                 )
             }
@@ -693,6 +696,10 @@ impl App {
             #[cfg(target_os = "macos")]
             remote_layer,
         };
+        // No GPU process started, and Viz fell back: it draws into the
+        // window itself.
+        #[cfg(target_os = "macos")]
+        running.show_viz();
         running.sync_screen_info();
         running.apply();
         Ok(running)
@@ -1204,10 +1211,7 @@ impl ApplicationHandler<ShellEvent> for App {
             ShellEvent::FromContents(tab, event) => {
                 let event = *event;
                 #[cfg(target_os = "macos")]
-                let shows_elsewhere = matches!(
-                    event,
-                    ContentsEvent::Gpu(browser::GpuHostEvent::CaLayerParams(_))
-                );
+                let from_viz = matches!(event, ContentsEvent::Gpu(_));
                 // A navigation's, to DevTools before the tab goes on with it.
                 if let Some(tab) = tab
                     && !matches!(event, ContentsEvent::Renderer { .. })
@@ -1222,14 +1226,9 @@ impl ApplicationHandler<ShellEvent> for App {
                         return self.exit(event_loop);
                     }
                 };
-                // The GPU process draws somewhere new: the window shows it
-                // (Chromium's `AcceleratedWidgetMac::UpdateCALayerTree`).
                 #[cfg(target_os = "macos")]
-                if shows_elsewhere
-                    && let (Some(remote_layer), Some(context)) =
-                        (&mut running.remote_layer, running.browser.ca_layer_params())
-                {
-                    remote_layer.show(context.0);
+                if from_viz {
+                    running.show_viz();
                 }
                 messages
             }
@@ -1366,10 +1365,96 @@ pub struct Options {
     /// the windowless ones: on a screen scaled by a fraction, their points
     /// and sizes would be rounded to physical px and come back off.
     pub scale: Option<f32>,
-    /// `--gpu-process`: the executable Viz's process is started from.
-    /// Only macOS's window shows what a GPU process draws: elsewhere
-    /// `main` refuses it.
-    pub gpu_process: Option<std::path::PathBuf>,
+    /// `--gpu-process`, or the platform's default: what Viz's process is
+    /// started from, and whether it falls back. Only macOS's window shows
+    /// what a GPU process draws: elsewhere `main` refuses it.
+    pub gpu_process: Option<shell::GpuProcess>,
+}
+
+/// What draws into `window`'s own surface, `size` physical px at `scale`
+/// of them a CSS px: where the platform's own way to show what Viz draws
+/// isn't there.
+fn surface_presenter(
+    window: &Arc<Window>,
+    instance: &wgpu::Instance,
+    proxy: EventLoopProxy<ShellEvent>,
+    size: Size,
+    scale: f32,
+    automation: bool,
+) -> Result<Box<dyn PlatformPresenter>, String> {
+    let surface = instance
+        .create_surface(window.clone())
+        .map_err(|e| format!("create_surface: {e}"))?;
+    // Another, for Viz on its own thread, made here: a lost device's next
+    // one may need one (Chromium's GPU process gets its surfaces from the
+    // browser, which owns the window).
+    let make_surface = move || {
+        let gone = || "the window has gone".to_owned();
+        let (reply, made) = crossbeam_channel::bounded(1);
+        proxy
+            .send_event(ShellEvent::MakeSurface(reply))
+            .map_err(|_| gone())?;
+        made.recv().map_err(|_| gone())?
+    };
+    Ok(Box::new(SurfacePresenter::unconfigured(
+        surface,
+        Some(Box::new(make_surface)),
+        size,
+        scale,
+        automation,
+        false,
+    )))
+}
+
+/// Viz as threads of this process in place of a GPU process that can't
+/// run any more: it draws into the window itself again, as it does
+/// without one, made on the UI thread for the output as it is then, and
+/// is ticked by a display link of its own (the one that ticked the GPU
+/// process has stopped). The layer the GPU process drew into goes as the
+/// way to Viz is no process's any more ([`Running::show_viz`]).
+#[cfg(target_os = "macos")]
+fn window_fall_back(
+    window: Arc<Window>,
+    proxy: EventLoopProxy<ShellEvent>,
+) -> browser::GpuFallBack {
+    Box::new(move |output| {
+        let GpuOutput::Window {
+            size,
+            scale,
+            background,
+            readback,
+        } = *output
+        else {
+            return Err("the GPU process drew no window".to_owned());
+        };
+        let handles = || {
+            viz_platform::NativeWindowHandles::from_host(window.as_ref())
+                .map_err(|e| format!("NativeWindowHandles: {e}"))
+        };
+        let (vsync, is_hardware_vsync) = viz_platform::macos::create_macos_vsync_source(handles()?);
+        let instance = viz::gpu_context::instance();
+        let presenter: Box<dyn PlatformPresenter> = match handles().and_then(|handles| {
+            viz_platform::macos::create_ca_presenter(
+                handles,
+                &instance,
+                size,
+                scale,
+                background,
+                readback,
+                is_hardware_vsync,
+            )
+        }) {
+            Ok(ca) => Box::new(ca),
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    "Core Animation presenter unavailable; falling back to default wgpu surface"
+                );
+                surface_presenter(&window, &instance, proxy, size, scale, readback)?
+            }
+        };
+        Ok(in_process_gpu(presenter, vsync))
+    })
 }
 
 /// Viz on threads of this process, drawing with `presenter` at each of

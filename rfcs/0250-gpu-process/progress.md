@@ -18,7 +18,7 @@
 | 4b macOS 的 GPU process 的 sandbox | ✅ | 2026-12-21 |
 | 5a 重開 | ✅ | 2026-12-21 |
 | 5b 卡住：watchdog | ✅ | 2026-12-21 |
-| 5c 退回 thread 模式 | | |
+| 5c 退回 thread 模式 | ✅ | 2026-12-21 |
 | 5d macOS 的預設換過來 | | |
 | 6 Linux | | |
 | 7 Windows | | |
@@ -52,6 +52,8 @@
 | GPU process 的 watchdog 看 Viz 的兩條 thread（已決定的事項第 42、52 條）：一條 thread 在一個工作裡、到下一次檢查還在同一個的就是卡住，以 6 結束 process；等下一件事時不在工作裡，`CrGpuMain` 建 device 和關掉 renderer 時在；晚了 5 秒以上的檢查不算，睡過之後的下一次等兩倍；丟掉 watchdog 時它當場停 | `cargo test -p viz --lib gpu_watchdog:: thread::` |
 | `about:gpuhang` 讓 GPU process 的 `CrGpuMain` 卡住，watchdog 結束它，Browser 換一個新的、頁面重畫，log 說是卡住（`hung=true`）；Viz 是 thread 時不做；只在使用者自己導覽時（已決定的事項第 47 條） | `cargo test -p shell --test it automation_pipe::a_gpu_process_that_hung_is_ended_by_its_watchdog_and_another_draws`、`cargo test -p browser --test it navigation::the_gpu_` |
 | 開關（已決定的事項第 53 條）：`--gpu-watchdog-timeout-seconds=N`（從 1 開始的整數秒）、`--disable-gpu-watchdog`，一起給是錯誤；Browser 寫在 GPU process 的命令列上（預設的不寫），GPU process 讀回來；每種 build 都開 | `cargo test -p shell --bin machopo watchdog`、`cargo test -p shell --lib gpu_watchdog::`；端到端的同上一列（2 秒的期限在預設的 25 秒之前結束它） |
+| 預設的 GPU process 退回 thread 模式（已決定的事項第 40、41 條）：最近第 3 次當掉、還沒說 `GpuInfo` 就失敗、重開時或啟動時開不起來，Viz 回到 Browser 的 process 裡（照那時的輸出、大小、scale 和底色，嵌入端做），這次執行不再開 GPU process，log 說一次原因；原本的 display 放掉、VSync 不再轉送；往 Viz 的每一份送端換成佇列；之後再失敗、或 Browser 裡的 Viz 做不出時 machopo 結束；`--gpu-process` 要的不退 | `cargo test -p browser --lib gpu_host::`、`cargo test -p browser --test it gpu_process::a_gpu_process_none_starts_again_in_place_of_falls_back_without_its_display`、`cargo test -p shell --bin machopo where_viz_runs`、`cargo test -p shell --test it windowless::a_gpu_process_by_default_that_cant_run_falls_back_to_viz_in_the_browser` |
+| 退了之後已經在跑的 renderer process 改經過 Browser 送（已決定的事項第 54 條）：授權不編號地重送、Browser 給 tile 的 region，renderer 關掉舊的通道、丟掉等著的、先送最後的 ack，之後來的通道不接；context lost 之後同一個 renderer 把頁面全部重畫；之後才啟動的 renderer 從一開始就經過 Browser；renderer 結束時 Viz 知道它的通道結束 | `cargo test -p protocol --lib frame_sink_channel:: viz::tests::a_way_to_viz_bound_to_a_queue_sends_there_from_every_copy`、`cargo test -p browser --test it renderer_process::once_no_gpu_process_runs_renderers_send_by_the_browser` |
 
 ## 做過的檢查
 
@@ -639,3 +641,72 @@ Chromium 放行、這台用不到所以沒放的：`cvmsServ`、`gpumemd`、`Sec
 **檢查**：改到的 crate 的測試都過：`protocol` 121 + 25 + 8 個（doctest）、`viz` 213 個、`browser` 359 + 470 個、`shell` 133 + 18 + 1,140 個。這四個 crate 的 `cargo clippy --all-targets -- -D warnings`（第一次抓到計數的 `fetch_add` 沒寫 wrap 的理由，補了 `#[expect]`）、`cargo fmt --check`、`sanity.py` 的 deps、spans、boundary、unsafe、tests、numerics、docs，`protocol_overview.py --check`（新的兩個 variant 照 `Crash` 不帶 `@boundary`，`MESSAGES.md` 不用改）都過。
 
 **情境**：`python3 scripts/test.py scenarios`（thread 模式）155 次、`--gpu-process` 155 次，都過；`--window --gpu-process gpu-crash gpu-lost` 2 次都過，log 裡沒有 watchdog 結束 GPU process（當掉的那個是 SIGABRT，記成 `hung=false`），`gpu-crash` 恢復之後的截圖照舊。
+
+### 第 5c 段（2026-12-21，macOS 26、Apple M4）
+
+**做的時候定的細節**：
+
+- 退到哪裡由嵌入端做（`browser::GpuFallBack`：給它那時的輸出，大小、scale 和底色，它回一個 `GpuLauncher::InProcess`）：Viz 畫進哪裡要從平台的視窗建，`browser` 不知道視窗。macOS 的視窗做自己的 `CAMetalLayer` 的 presenter（建不出時用 surface 的，和啟動時一樣）和新的 display link；沒有平台視窗的是 offscreen 的 texture、60 Hz 的計時器。只有 `GpuLauncher::Process` 帶它（`fall_back`），`--gpu-process` 要的不帶（`shell::GpuProcess` 的 `falls_back`：`main` 照沒給 `--gpu-process` 也沒給 `--in-process-gpu` 時才設；情境照 `MACHOPO_GPU_PROCESS` 沒設時才設）。現在沒有平台預設開 GPU process，所以 machopo 執行檔還走不到；5d 換預設之後才走得到。
+- 什麼時候退：第 41 條的兩種，跑過的最近第 3 次當掉，和還沒說 `GpuInfo` 就失敗的；再加開不起來的（重開時 `start_again` 失敗，和 machopo 啟動時第一個就開不起來：啟動時退的不告訴嵌入端，它從頭就是 thread）。退的時候記一行 error，說為什麼、之後沒有 GPU process 的 sandbox。退了之後 `again` 拿掉，之後 Viz 再失敗照 thread 模式，machopo 結束；退不了（嵌入端做不出、thread 起不來）也是。
+- `GpuHost` 告訴嵌入端 `GpuHostOutcome::FellBack`，嵌入端照重開那樣重送（`BrowserWindow` 兩個走同一段：UI 的 sink 和嵌入、每個分頁的 sink、每個 renderer process 的授權，最後 context lost）。thread 的 Viz 是新的，沒有舊的 GPU process 記的東西，和重開一樣。
+- 送端的第三種換法 `VizSender::bind_queue`：換成 Viz 的佇列之後 `is_process()` 是 false，所以 Browser 看它的地方都跟著換：控制通道上的 frame 和 ack 不再是壞訊息、renderer 結束時 Browser 告訴 Viz 它的通道結束（`ChannelGone`）、之後啟動的 renderer 一開始就是 thread 的走法。VSync 的轉送也停：轉送的 closure 照 `takes_vsync()` 回答。
+- renderer 換路（第 54 條）：`GrantedSinks::tell_again` 在 Viz 不是 process 時拿掉 renderer 的編號（`numbered_for`），授權不編號地重送，再在控制通道給 16 塊 tile 的 region、送 `FromBrowser::ViaBrowser`。renderer 的 IO thread 收到時把 `VizChannel` 換成 `Browser`：關掉舊的通道、丟掉等著的、先重送最後一個 ack、叫醒等 region 的；之後的 GPU process 的通道來了也關掉、編號不變，舊通道的結束和「到第 N 號了」不算。然後交給 compositor thread 一則不指定 local root 的 `ContextLost`。
+- 舊的 display link：`GpuHost` 退的時候丟掉（`forward_ticks` 設了之後收不回，macOS 的 `DisplayLinkMac` 轉送的那一份留著會一直轉）；視窗收到任何 Viz 的事件時看 Viz 是不是 process，不是就丟掉 `CALayerHost`（`Running::show_viz`）。
+- 查到 `docs/limitations.md` 的「renderer 還能讓 Browser 結束的地方」還寫著 GPU process 結束時不重開（5a 之前的），一起改了。
+
+**新的測試**：
+
+- `protocol` 的 `frame_sink_channel::tests`：`once_no_gpu_process_runs_what_is_sent_goes_by_the_browser_at_once`（等著的丟掉、最後一個 ack 先送、舊通道關掉，之後的不等授權，舊通道說的不算）、`once_no_gpu_process_runs_the_regions_are_the_browsers_and_no_channel_comes`（等 region 的拿到控制通道的、之後來的通道關掉）；`viz::tests::a_way_to_viz_bound_to_a_queue_sends_there_from_every_copy`。
+- `browser` 的 `gpu_host::tests`：`a_gpu_process_past_its_crashes_falls_back_for_good`（第 3 次退、照那時的輸出做、之後失敗就是失敗）、`a_gpu_process_that_fails_as_it_starts_falls_back_at_once`、`viz_that_cant_fall_back_is_viz_failing`、`a_gpu_process_that_doesnt_start_falls_back_as_it_is_launched`（啟動時開不起來：能退的退、不能的啟動失敗）。
+- `browser` 的整合測試：`gpu_process::a_gpu_process_none_starts_again_in_place_of_falls_back_without_its_display`（真的 GPU process 當掉、重開時開不起來：display 放掉、轉送停、送到佇列）；`renderer_process::once_no_gpu_process_runs_renderers_send_by_the_browser`（真的 GPU process 和真的 renderer：頁面先在 GPU process 裡畫好、renderer 閒下來，退之後 renderer 經過 Browser 把它全部重畫、Viz 照 `SinkGrants` 檢查都收、tile 在 Browser 給的 shared memory 裡；之後的分頁的 renderer 一開始就經過 Browser；第一個 renderer 結束時 Viz 聽到 `ChannelGone`）。
+- `shell`：`windowless::a_gpu_process_by_default_that_cant_run_falls_back_to_viz_in_the_browser`（machopo 執行檔的 GPU process，當掉三次，第三次之後沒有 GPU process，同一個 renderer process 把 `#b` 畫回來；開不起來的一開始就是 thread）；`machopo` 的 `where_viz_runs` 加上要的不退、預設的退。
+
+沒有加情境：第 55 條，視窗那段到 5d 和換預設一起測。
+
+**Mutation test**（`mutants-stage5c.toml`，24 個，`test.py mutate --keep-going`）：第一輪抓到 22 個。沒抓到的兩個：
+
+- renderer 沒把 context lost 交給 compositor：那時拿 `shell` 的測試抓，它當掉三次，每次 GPU process 一說 `GpuInfo` 就當掉，第三次時 renderer 還在畫，不用 context lost 也會送 frame；改成每次當掉前先等頁面畫好，照樣沒抓到（shell 那邊有別的讓 renderer 重畫的東西，沒有查是哪一個），所以 shell 的測試改回原樣。改由 `browser` 的 `renderer_process::once_no_gpu_process_runs_renderers_send_by_the_browser` 抓：先在 GPU process 裡把頁面畫好（等 Viz 確認那個 frame，renderer 沒有東西要畫了），再讓它當掉、退。重跑抓到了（renderer 不再畫，測試等不到重畫的 frame）；這個測試之後連跑 30 次、整個 `browser` 的整合測試 3 次都過。
+- 退的時候 Browser 不在 renderer 的控制通道上先給 tile 的 region：等價。renderer 沒有空的 region 時 `ipc` 自己向給的那一端要（`Control::Wanted`），Browser 的 IO thread 在同一輪給，只差第一批 tile 多等一趟來回。記在 `docs/test-gaps.md` 的「等價、不用處理的 mutation」。啟動時的同一段先給也是一樣的。
+
+| 弄壞的地方 | 抓到的測試 |
+| --- | --- |
+| 換成經過 Browser 時，等 GPU process 的照樣等 | `protocol` 的 `frame_sink_channel::tests` 的兩個新測試 |
+| 經過 Browser 時最後一個 ack 不先送 | 同上 |
+| 換成經過 Browser 時舊的通道不關 | 同上 |
+| 換成經過 Browser 時不叫醒等 region 的 | 同上 |
+| 之後來的 GPU process 的通道照樣接 | 同上 |
+| 舊通道的結束讓經過 Browser 的路也結束 | 同上 |
+| 經過 Browser 時等 region 的拿不到 | 同上 |
+| 經過 Browser 送的送到別處 | 同上 |
+| 給 sink 的訊息當成 ack 送給 Browser | 同上 |
+| 換成佇列之後還往原本的地方送 | `protocol` 的 `viz::tests::a_way_to_viz_bound_to_a_queue_sends_there_from_every_copy` |
+| renderer 收到時不換路 | `browser` 的 `renderer_process::once_no_gpu_process_runs_renderers_send_by_the_browser` |
+| renderer 沒把 context lost 交給 compositor（補） | 同上 |
+| Browser 不告訴 renderer Viz 在 Browser 裡 | 同上 |
+| 退了之後控制通道上的 frame 照樣是壞訊息 | 同上 |
+| 退了之後 renderer 結束時不告訴 Viz 它的通道結束 | 同上 |
+| 開不了的 GPU process 不退 | `browser` 的 `gpu_host::tests` |
+| 退的時候往 Viz 的路不換 | 同上 |
+| 嵌入端做不出 Viz 時照樣算退了 | 同上 |
+| 一開始就開不起來的不退 | 同上 |
+| 退的時候留著原本的 display | `browser` 的 `gpu_process::a_gpu_process_none_starts_again_in_place_of_falls_back_without_its_display` |
+| `--gpu-process` 要的也退 | `machopo` 的 `where_viz_runs` |
+| 沒有平台視窗的 GPU process 不退 | `shell` 的 `windowless::a_gpu_process_by_default_that_cant_run_falls_back_to_viz_in_the_browser` |
+| 退的時候不告訴視窗重送 | 同上 |
+| Browser 在 renderer 的控制通道上不先給 region | 沒抓到，等價（見上） |
+
+沒做 mutation 的：macOS 的視窗退的那段（`window_fall_back`、`Running::show_viz` 拿掉 `CALayerHost`），第 55 條，5d 用真視窗的 `gpu-fallback` 情境測，記在 `docs/test-gaps.md`；退的時候記的那一行 error。
+
+**不穩定的測試**（做 5c 的檢查時跑出來，原因不是 5c 的改動）：
+
+- `shell` 的 `webdriver::frames_of_another_site_are_worked_in`（比這份 RFC 早）：整個 `shell` 的整合測試一起跑 6 次失敗 1 次；只跑 `webdriver::` 時 12 輪失敗 5 次，在 5b 的 commit 上 12 輪失敗 11 次，單獨跑都過。失敗在點跨網站 iframe 裡的按鈕：「element not interactable」。在 `dom_api` 加暫時的輸出，看到那時子 frame 的 viewport 是 0×0：它的大小要等父 frame 拿到子 frame 的 surface 之後再跑一次 lifecycle、送出 `SynchronizeChildVisualProperties`，經過 Browser 才到；測試在子 frame 載入之後馬上點，沒有東西等這件事。改成先等子 frame 的 `innerWidth`、`innerHeight` 是 iframe 的大小再點（只改測試），同樣的跑法 12 輪都過。
+- `shell` 的 `blob_registry::indexed_db_blobs_persist_across_reopen_self_copy_delete_and_keypaths`（`open profile 2: InUse`）：整個 `shell` 的整合測試一起跑 6 次失敗 2 次，單獨跑過。已經記在 `docs/test-gaps.md`（加了這次的日期），原因還沒查，這段沒有處理。
+
+**查到的事**：
+
+- 寫 `shell` 的測試時，單獨跑新測試和原本的 `windowless::screenshots_are_saved_at_the_windows_size` 都失敗（後者是 thread 模式、和這段無關：「no frame showing the page was drawn」）。量到 Browser 的 process 裡第一次建 Viz 要將近 50 秒；同一個測試 binary 複製到空的目錄跑，兩個 3.4 秒都過。和 5b 查到的是同一件事，`target/debug/deps` 長到 62.5 萬個檔案。使用者同意之後 `cargo clean`（刪了 920,887 個檔案、294.8 GiB），重編之後的數字在下面。
+- 拿 5b 的 commit 比對 webdriver 的測試時，在暫存的 worktree 用同一個 `target/` 編。回到這裡編時，cargo 把 worktree 編出來的 workspace crate 當成這裡的（相對的路徑一樣、時間比較新），renderer 對著 5b 的 `protocol` 編不過；把這裡改過的檔案 `touch` 之後重編。之後比對舊的 commit 用另一個 `target/`。
+
+**檢查**：改到的 crate 的測試都過：`protocol` 124 + 25 + 8 個（doctest）、`renderer` 357 個、`browser` 363 + 472 個、`shell` 133 + 18 + 1,141 個。這四個 crate 的 `cargo clippy --all-targets -- -D warnings`（第一次抓到兩個太複雜的型別：`start_gpu_process` 的回傳值改成有名字的 `GpuProcessStarted`，`shell` 的測試的 pump 加了型別的別名）、`cargo fmt --check`、`sanity.py` 的 deps、spans、boundary、unsafe、tests、numerics、docs，`protocol_overview.py --check`（多了 `FromBrowser::ViaBrowser`，`MESSAGES.md` 重新產生了）都過。
+
+**情境**：這段改到視窗那一層（`window.rs`、`browser_window.rs`、`windowless.rs`）和情境的 harness，所以照 5b 跑：`python3 scripts/test.py scenarios`（thread 模式）155 次、`--gpu-process` 155 次，都過；`--window --gpu-process gpu-crash gpu-lost` 2 次都過，log 裡沒有退回 thread（`gpu-crash` 當掉一次，換了新的 GPU process）。退的那段在真視窗的情境到 5d。

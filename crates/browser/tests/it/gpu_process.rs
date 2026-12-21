@@ -158,6 +158,7 @@ fn launching_ticked(
         }),
         output: GpuOutput::Offscreen(size),
         vsync,
+        fall_back: None,
     }
 }
 
@@ -180,6 +181,36 @@ fn launched_noting_its_end(
     ended: Option<PathBuf>,
 ) -> (GpuHost, Receiver<VizHostMsg>) {
     launched_by(launching(role, size, ended))
+}
+
+/// A `GpuHost` with Viz in a process as [`launched`]'s, ticked by `vsync`
+/// if it is given, in place of which none starts again: the host falls
+/// back to `sent`, which stands in for Viz threads of the browser's.
+pub(crate) fn launched_falling_back_to(
+    sent: Sender<VizMsg>,
+    vsync: Option<Box<dyn viz::VSyncSource>>,
+) -> (GpuHost, Receiver<VizHostMsg>) {
+    let GpuLauncher::Process { start, output, .. } = launching("viz", Size::new(1, 1), None) else {
+        unreachable!("a process's launcher");
+    };
+    let started = AtomicBool::new(false);
+    launched_by(GpuLauncher::Process {
+        start: Box::new(move || {
+            if started.swap(true, Ordering::SeqCst) {
+                browser::ChildProcess::new(Command::new("/a path no GPU process is at"))
+            } else {
+                start()
+            }
+        }),
+        output,
+        vsync,
+        fall_back: Some(Box::new(move |_| {
+            Ok(GpuLauncher::Detached {
+                sent,
+                fall_back: None,
+            })
+        })),
+    })
 }
 
 /// The GPU process `launcher` starts, and what its Viz tells the browser.
@@ -456,6 +487,55 @@ fn a_gpu_process_that_crashed_is_started_again_and_draws() {
         draw(blue, 3),
         Err(protocol::control_channel::SendError::Gone)
     );
+}
+
+/// A GPU process none starts again in place of falls back to Viz threads
+/// of the browser's, which tick themselves: the display the GPU process
+/// was ticked by is let go, what it forwarded to takes no more ticks, and
+/// what is sent Viz goes to those threads.
+#[test]
+fn a_gpu_process_none_starts_again_in_place_of_falls_back_without_its_display() {
+    let (display, seen) = Display::watched(true);
+    let (fallen_back_to, sent) = unbounded();
+    let (mut host, from_viz) = launched_falling_back_to(fallen_back_to, Some(display));
+    let forward = seen
+        .forwarding
+        .try_recv()
+        .expect("the display's ticks go to the GPU process");
+    let info = next(&from_viz, |msg| match msg {
+        VizHostMsg::GpuInfo(info) => Some(info),
+        _ => None,
+    });
+    assert_eq!(
+        host.on_event(GpuHostEvent::GpuInfo(info)),
+        GpuHostOutcome::Nothing
+    );
+    host.viz()
+        .debug_gpu_process(gpu_channel::GpuDebug::Crash)
+        .unwrap();
+    let failed = next(&from_viz, |msg| match msg {
+        VizHostMsg::GpuFailed(error) => Some(error.into_inner()),
+        _ => None,
+    });
+    assert_eq!(
+        host.on_event(GpuHostEvent::GpuFailed(failed)),
+        GpuHostOutcome::FellBack
+    );
+    assert_eq!(host.gpu_process_id(), None);
+    assert!(seen.gone.load(Ordering::SeqCst), "the display is let go");
+    let tick = viz::VSyncTick {
+        timestamp: Instant::now(),
+        interval: Duration::from_micros(8_333),
+    };
+    assert!(!forward(tick), "a tick forwarded");
+    host.viz()
+        .send(VizMsg::Display(protocol::viz::DisplayMsg::ForceRedraw))
+        .unwrap();
+    assert!(matches!(
+        sent.try_recv(),
+        Ok(VizMsg::Display(protocol::viz::DisplayMsg::ForceRedraw))
+    ));
+    host.shutdown();
 }
 
 /// A display of the test's: it hands the test where the host forwards its

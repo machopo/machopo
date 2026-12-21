@@ -897,6 +897,17 @@ fn frames_of_another_site_are_worked_in() {
         )),
         true
     );
+    // The frame is as big as its iframe once its parent has laid the
+    // iframe out and the browser has passed that on, which nothing above
+    // waits for: before, it is shown nowhere and nothing in it is in view.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while ok(session.execute("return [innerWidth, innerHeight]")) != json!([300, 200]) {
+        assert!(
+            Instant::now() < deadline,
+            "the frame is as big as its iframe"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     // The button is 50px down the page, in a frame the tab shows there.
     let button = element(&ok(session.find("#b")));
     ok(session.call("POST", &format!("/element/{button}/click"), None));

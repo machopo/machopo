@@ -189,8 +189,9 @@ impl BrowserWindow {
     /// What a tab's renderer, its navigation or Viz told the browser,
     /// posted to the UI thread: what Viz told of no tab goes to the
     /// window's [`GpuHost`], the rest to the view, whose messages for the
-    /// renderers are returned. A GPU process started in place of one gone
-    /// is told again what the window and its tabs told the one gone
+    /// renderers are returned. A GPU process started in place of one gone,
+    /// or Viz threads of this process in place of one that can't run, is
+    /// told again what the window and its tabs told the one gone
     /// ([`BrowserView::gpu_process_started_again`]). That Viz can't draw is
     /// returned as `Err`, for the embedder to end machopo as closing the
     /// window does.
@@ -202,7 +203,9 @@ impl BrowserWindow {
         match event {
             ContentsEvent::Gpu(event) => match self.gpu_host.on_event(event) {
                 GpuHostOutcome::Nothing => Ok(Vec::new()),
-                GpuHostOutcome::StartedAgain => {
+                // Viz threads of this process in place of a GPU process
+                // that can't run are told again as another GPU process is.
+                GpuHostOutcome::StartedAgain | GpuHostOutcome::FellBack => {
                     self.view.gpu_process_started_again();
                     Ok(Vec::new())
                 }

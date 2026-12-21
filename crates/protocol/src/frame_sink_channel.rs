@@ -29,7 +29,13 @@
 //!
 //! With Viz threads of the browser's process there is no such channel: a
 //! renderer process's messages to its sinks go by its channel to the
-//! browser, and the grants to Viz's queue before them.
+//! browser, and the grants to Viz's queue before them. A renderer whose
+//! GPU process can't run any more (it has gone too often lately), with
+//! Viz threads of the browser's in its place, is told so
+//! ([`FromBrowser::ViaBrowser`]) after the grants are told those threads
+//! again: what it sends its sinks goes by its channel to the browser from
+//! then on, as it does when it starts with them, and its sinks' clients
+//! hear their context is lost.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -42,7 +48,7 @@ use ipc::platform::Channel;
 use serde::{Deserialize, Serialize};
 
 use crate::MaxWireLen;
-use crate::control_channel::{SendError, told};
+use crate::control_channel::{SendError, to_browser, told};
 use crate::gpu_channel::ToClient;
 use crate::viz::{MAX_SHARED_IMAGE_BYTES, ToSink};
 
@@ -154,6 +160,13 @@ pub enum FromBrowser {
     /// (the numbered `SinkGrant`s): what it tells the renderer next may
     /// rely on them all.
     GrantsUpTo(u64),
+    /// No GPU process runs from now on: Viz is threads of the browser's,
+    /// which the browser has told the process's grants again. What the
+    /// renderer sends its sinks goes by its channel to the browser from
+    /// now on, without waiting for grants, and the browser gives it
+    /// regions there for its tiles; no channel to a GPU process comes
+    /// again.
+    ViaBrowser,
 }
 
 /// A renderer process's way to Viz in the GPU process, which its threads
@@ -165,7 +178,9 @@ pub enum FromBrowser {
 /// browser told Viz ([`grants_up_to`](Self::grants_up_to)) and how many
 /// the GPU process gave it ([`granted`](Self::granted)). Each channel has
 /// a number, as the IO thread hears of each by a handler of its own: what
-/// one says once another has come is of a GPU process gone.
+/// one says once another has come is of a GPU process gone. Once no GPU
+/// process runs, what is sent goes by the renderer's channel to the
+/// browser, at once ([`via_browser`](Self::via_browser)).
 // Shared by the threads that send (the compositor thread its sinks'
 // messages, the main thread its acks, the raster threads for regions) and
 // the IO thread that lets what waits go. In a lock, taken once a message,
@@ -213,6 +228,9 @@ enum Way<P: Platform> {
     Open(Link<P>),
     /// It is over, or never comes.
     Gone,
+    /// No GPU process runs: by the renderer's channel to the browser,
+    /// whose end this is, for good.
+    Browser(Link<P>),
 }
 
 /// What waits to be sent, as it will be.
@@ -259,9 +277,9 @@ impl<P: Platform> VizChannel<P> {
     }
 
     /// Sends `AckFrameLifecycleEpoch` again, for Viz, after what was sent
-    /// before it. The latest is told a GPU process started again too,
-    /// which the browser told of the sinks retired as of it (it may not
-    /// have heard it yet), first.
+    /// before it. The latest is told a GPU process started again too, or
+    /// Viz threads of the browser's in place of one, which the browser told
+    /// of the sinks retired as of it (it may not have heard it yet), first.
     pub fn ack_retired(&self, epoch: u64) -> Result<(), SendError> {
         let mut state = self.state();
         state.acked = state.acked.max(epoch);
@@ -274,14 +292,15 @@ impl<P: Platform> VizChannel<P> {
 
     /// A region of the channel's to draw `len` bytes of pixels in, for a
     /// shared image's message: [`Link::wait_region`], once the channel has
-    /// come. `None` once it is over. Not on the IO thread, which brings the
+    /// come, or of the channel to the browser once what is sent goes by
+    /// it. `None` once it is over. Not on the IO thread, which brings the
     /// channel and frees the regions.
     pub fn wait_region(&self, len: usize) -> Option<ipc::shared_buffer::Writer> {
         let link = {
             let mut state = self.state();
             loop {
                 match &state.way {
-                    Way::Open(link) => break link.clone(),
+                    Way::Open(link) | Way::Browser(link) => break link.clone(),
                     Way::Gone => return None,
                     Way::Coming => {
                         #[cfg(test)]
@@ -307,9 +326,15 @@ impl<P: Platform> VizChannel<P> {
     /// is of a GPU process started again: what waited for the one before
     /// is dropped (it named what that one had), the grants are counted
     /// again from what the browser says, and the one before is closed, as
-    /// its process has gone.
+    /// its process has gone. Once what is sent goes by the browser, no
+    /// GPU process is started again, and the browser gives none: one that
+    /// comes anyway is closed, and changes nothing.
     pub fn connect(&self, link: Link<P>, grants: u64) -> u64 {
         let mut state = self.state();
+        if matches!(state.way, Way::Browser(_)) {
+            link.close();
+            return state.channel;
+        }
         // One a GPU process started: never near the end of a `u64`.
         state.channel = state.channel.saturating_add(1);
         if let Way::Open(before) = std::mem::replace(&mut state.way, Way::Open(link)) {
@@ -351,13 +376,38 @@ impl<P: Platform> VizChannel<P> {
         state.let_go();
     }
 
+    /// No GPU process runs from now on (on the IO thread, as the browser
+    /// says so): what is sent goes by the renderer's channel to the
+    /// browser, whose end `link` is, at once, as Viz is threads of the
+    /// browser's, which the browser told the grants before it said so.
+    /// The channel to the GPU process, if one is open, is closed; what
+    /// waited for it is dropped (it named what that one had), and the
+    /// latest `AckFrameLifecycleEpoch` goes first, for what the browser
+    /// told Viz of the sinks retired as of it.
+    pub fn via_browser(&self, link: Link<P>) {
+        let mut state = self.state();
+        let acked = state.acked;
+        if acked > 0
+            && let Err(error) = Waiting::AckRetired(acked).send_to_browser(&link)
+        {
+            tracing::debug!(?error, "an ack for Viz after the channel to the browser");
+        }
+        if let Way::Open(before) = std::mem::replace(&mut state.way, Way::Browser(link)) {
+            before.close();
+        }
+        state.waiting.clear();
+        self.0.connected.notify_all();
+    }
+
     /// Channel `channel` is over, or none comes (0): what waits is
     /// dropped, and whoever waits for a region is told there is none. What
     /// is sent from now on is dropped, till another comes. One that came
-    /// in place of `channel` goes on.
+    /// in place of `channel` goes on, and so does the way by the browser
+    /// (which is over with the renderer's channel to the browser: the
+    /// renderer ends).
     pub fn gone(&self, channel: u64) {
         let mut state = self.state();
-        if state.channel != channel {
+        if state.channel != channel || matches!(state.way, Way::Browser(_)) {
             return;
         }
         state.way = Way::Gone;
@@ -375,6 +425,9 @@ impl<P: Platform> State<P> {
     fn send(&mut self, msg: Waiting) -> Result<(), SendError> {
         match &self.way {
             Way::Gone => Err(SendError::Gone),
+            // Viz is the browser's, which had the grants before it said
+            // so: nothing waits for them.
+            Way::Browser(link) => msg.send_to_browser(link),
             // Nothing waits while it may go: what waited went as soon as
             // it could.
             Way::Open(link) if self.granted >= self.known => {
@@ -421,6 +474,20 @@ impl Waiting {
             Self::AckRetired(epoch) => {
                 told::<u64>(link.send(to_gpu::ACK_RETIRED, epoch), to_gpu::ACK_RETIRED)
             }
+        }
+    }
+
+    /// As [`Self::send_on`], by the renderer's channel to the browser.
+    fn send_to_browser<P: Platform>(&self, link: &Link<P>) -> Result<(), SendError> {
+        match self {
+            Self::Sink(to_sink) => told::<ToSink>(
+                link.send(to_browser::FRAME_SINK, to_sink),
+                to_browser::FRAME_SINK,
+            ),
+            Self::AckRetired(epoch) => told::<u64>(
+                link.send(to_browser::ACK_RETIRED, epoch),
+                to_browser::ACK_RETIRED,
+            ),
         }
     }
 }
@@ -597,6 +664,130 @@ mod tests {
         assert_eq!(next(&read), Read::AckRetired(1));
         assert_eq!(next(&read), Read::Sink(false));
         assert_eq!(next(&read), Read::AckRetired(2));
+    }
+
+    /// What stands in for the browser's end of the renderer's channel to
+    /// it: what the renderer sends Viz there comes to `.0`, as it is read.
+    struct BrowserEnd(mpsc::Sender<Read>);
+
+    impl Handler<Local> for BrowserEnd {
+        fn message(&mut self, mut message: Received<'_, Local>) -> Result<(), BadMessage> {
+            let read = match message.destination() {
+                to_browser::FRAME_SINK => match message.decode::<ToSink>()?.msg {
+                    CompositorFrameSinkMsg::SetNeedsBeginFrame(needs) => Read::Sink(needs),
+                    _ => return Err(BadMessage::Rejected),
+                },
+                to_browser::ACK_RETIRED => Read::AckRetired(message.decode()?),
+                _ => return Err(BadMessage::Rejected),
+            };
+            drop(self.0.send(read));
+            Ok(())
+        }
+
+        fn gone(&mut self, _: Gone) {}
+    }
+
+    /// The renderer's end of its channel to what stands in for the
+    /// browser, which reads what the renderer sends Viz to `read`, and
+    /// that end's link.
+    fn browser_ends() -> (Link<Local>, mpsc::Receiver<Read>, Link<Local>) {
+        let (io, handle) = IoLoop::<Local>::new().unwrap();
+        std::thread::spawn(move || io.run());
+        let (browser, renderer) = local::pair(None);
+        let (browser_link, browser_endpoint) =
+            endpoint::endpoint(browser, crate::control_channel::config(true));
+        let (renderer_link, renderer_endpoint) =
+            endpoint::endpoint(renderer, crate::control_channel::config(false));
+        let (told, read) = mpsc::channel();
+        handle.serve(browser_endpoint, BrowserEnd(told));
+        handle.serve(renderer_endpoint, RendererEnd);
+        (renderer_link, read, browser_link)
+    }
+
+    /// What stands in for a GPU process's end that only notes its
+    /// channel is over (`.0`).
+    struct NotesItsEnd(mpsc::Sender<()>);
+
+    impl Handler<Local> for NotesItsEnd {
+        fn message(&mut self, _: Received<'_, Local>) -> Result<(), BadMessage> {
+            Ok(())
+        }
+
+        fn gone(&mut self, _: Gone) {
+            // The test gone, nobody hears.
+            self.0.send(()).unwrap_or_default();
+        }
+    }
+
+    /// The renderer's end of a channel to a GPU process's that tells
+    /// `ended` once the channel is over.
+    fn ends_noting_their_end() -> (Link<Local>, mpsc::Receiver<()>) {
+        let (io, handle) = IoLoop::<Local>::new().unwrap();
+        std::thread::spawn(move || io.run());
+        let (gpu, renderer) = local::pair(None);
+        let (_, gpu_endpoint) = endpoint::endpoint(gpu, config(true));
+        let (renderer_link, renderer_endpoint) = endpoint::endpoint(renderer, config(false));
+        let (told, ended) = mpsc::channel();
+        handle.serve(gpu_endpoint, NotesItsEnd(told));
+        handle.serve(renderer_endpoint, RendererEnd);
+        (renderer_link, ended)
+    }
+
+    /// Once no GPU process runs, what is sent goes by the channel to the
+    /// browser at once: the latest ack first, as the browser told Viz of
+    /// the sinks retired as of it; what waited for the GPU process is
+    /// dropped, and nothing waits for grants, which Viz had before the
+    /// renderer heard. The GPU process's channel is closed, and what it
+    /// says after ends nothing.
+    #[test]
+    fn once_no_gpu_process_runs_what_is_sent_goes_by_the_browser_at_once() {
+        let viz = VizChannel::<Local>::new();
+        let (link, closed) = ends_noting_their_end();
+        let channel = viz.connect(link, 0);
+        viz.grants_up_to(1);
+        viz.send_sink(sink(true)).unwrap();
+        viz.ack_retired(2).unwrap();
+        viz.ack_retired(1).unwrap();
+        assert_eq!(viz.waiting(), 3);
+        let (to_browser, read, _browser) = browser_ends();
+        viz.via_browser(to_browser);
+        assert_eq!(viz.waiting(), 0, "what waited for the GPU process");
+        closed
+            .recv_timeout(TIMEOUT)
+            .expect("the GPU process's channel is closed");
+        viz.send_sink(sink(false)).unwrap();
+        viz.ack_retired(3).unwrap();
+        assert_eq!(viz.waiting(), 0);
+        viz.granted(channel, 1);
+        viz.gone(channel);
+        viz.send_sink(sink(true)).unwrap();
+        assert_eq!(next(&read), Read::AckRetired(2));
+        assert_eq!(next(&read), Read::Sink(false));
+        assert_eq!(next(&read), Read::AckRetired(3));
+        assert_eq!(next(&read), Read::Sink(true));
+    }
+
+    /// Before any channel to a GPU process has come, the browser saying
+    /// none runs is all the same: whoever waits for a region waits for
+    /// one of the channel to the browser, which the browser gives. A
+    /// channel to a GPU process that comes after is closed, and what is
+    /// sent goes by the browser still.
+    #[test]
+    fn once_no_gpu_process_runs_the_regions_are_the_browsers_and_no_channel_comes() {
+        let viz = VizChannel::<Local>::new();
+        let answered = asked_for_a_region(&viz);
+        let (to_browser, read, browser) = browser_ends();
+        viz.via_browser(to_browser);
+        browser.grant_to_peer(TILE_REGION_LEN);
+        assert!(answer(&answered), "a region of the channel to the browser");
+        let (link, closed) = ends_noting_their_end();
+        assert_eq!(viz.connect(link, 0), 0);
+        closed
+            .recv_timeout(TIMEOUT)
+            .expect("the channel that came is closed");
+        viz.gone(0);
+        viz.send_sink(sink(true)).unwrap();
+        assert_eq!(next(&read), Read::Sink(true));
     }
 
     #[test]

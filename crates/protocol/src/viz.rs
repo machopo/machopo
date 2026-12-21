@@ -1535,13 +1535,15 @@ pub enum VizMsg {
 /// sink's client are taken to by ([`FrameSinkClients`]).
 ///
 /// Every copy sends by one way, which they share: a GPU process gone and
-/// another started in its place, the way is changed once
-/// ([`Self::bind_over`]; Chromium's `HostFrameSinkManager` binds its one
-/// remote to the new process), and whoever holds a copy sends there from
-/// then on without being told.
+/// another started in its place, or Viz threads of the browser's in place
+/// of one that can't run any more, the way is changed once
+/// ([`Self::bind_over`], [`Self::bind_queue`]; Chromium's
+/// `HostFrameSinkManager` binds its one remote to the new process), and
+/// whoever holds a copy sends there from then on without being told.
 // The copies are held on the browser's UI thread, its IO thread and the
 // thread its display ticks on, and the way is changed only as a GPU
-// process is started again, on the UI thread: a read lock a message, which
+// process is started again, or Viz in its place, on the UI thread: a read
+// lock a message, which
 // nothing but that change ever waits for. A send doesn't wait while it
 // holds it (a channel queues what it can't write), so neither does the
 // change for long.
@@ -1592,9 +1594,21 @@ impl VizSender {
         *way = VizWay::Channel { link, clients };
     }
 
-    /// Viz has gone for good (the browser shut it down, or no GPU process
-    /// is started in place of one gone): every copy's send fails from now
-    /// on, and nothing it sends waits anywhere.
+    /// Viz is threads of the browser's from now on, whose queue `queue`
+    /// is, in place of a GPU process that can't run any more: every copy
+    /// sends there, and Viz is no process ([`Self::is_process`]). What was
+    /// sent the GPU process that hadn't got there is lost with it.
+    pub fn bind_queue(&self, queue: crossbeam_channel::Sender<VizMsg>) {
+        let mut way = self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *way = VizWay::Queue(queue);
+    }
+
+    /// Viz has gone for good (the browser shut it down, or nothing is
+    /// started in place of a GPU process gone): every copy's send fails
+    /// from now on, and nothing it sends waits anywhere.
     pub fn unbind(&self) {
         let mut way = self
             .0
@@ -3002,6 +3016,26 @@ mod tests {
         let mut huge_deadline = page();
         huge_deadline.metadata.deadline_in_frames = MAX_ACTIVATION_DEADLINE_IN_FRAMES + 1;
         refused(&huge_deadline, InvalidFrameSinkMsg::InvalidActivationSync);
+    }
+
+    /// A way to Viz bound to another queue (Viz threads of the browser's
+    /// in place of a GPU process) sends there, every copy of it.
+    #[test]
+    fn a_way_to_viz_bound_to_a_queue_sends_there_from_every_copy() {
+        let (to_first, first) = crossbeam_channel::unbounded();
+        let way = VizSender::from(to_first);
+        let copy = way.clone();
+        let (to_viz, viz) = crossbeam_channel::unbounded();
+        way.bind_queue(to_viz);
+        let sink = FrameSinkId {
+            client_id: 1,
+            sink_id: 1,
+        };
+        assert_eq!(copy.send(VizMsg::InvalidateFrameSinkId(sink)), Ok(()));
+        assert!(viz.try_recv().is_ok());
+        assert!(first.try_recv().is_err());
+        assert!(!copy.is_process());
+        assert!(!copy.takes_vsync());
     }
 
     /// Every copy of the way to Viz goes as one: gone for good, each

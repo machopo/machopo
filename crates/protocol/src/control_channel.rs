@@ -41,11 +41,12 @@ pub mod to_browser {
     /// [`crate::renderer::RendererHostMsg`], in its envelope ([`Routed`]).
     pub const HOST: u32 = 0;
     /// [`crate::viz::ToSink`], for Viz, while it is threads of the
-    /// browser's process: names the frame sink of the local root it is
-    /// from, which the browser's IO thread checks can be right and Viz that
-    /// the browser gave the process. With Viz in a GPU process a renderer
-    /// sends it by its channel there (`crate::frame_sink_channel`), and
-    /// one sent here is a bad message.
+    /// browser's process (from the start, or in place of a GPU process
+    /// that can't run any more): names the frame sink of the local root it
+    /// is from, which the browser's IO thread checks can be right and Viz
+    /// that the browser gave the process. With Viz in a GPU process a
+    /// renderer sends it by its channel there (`crate::frame_sink_channel`),
+    /// and one sent here is a bad message.
     pub const FRAME_SINK: u32 = 1;
     /// `u64`: `AckFrameLifecycleEpoch` again, for Viz, after what the
     /// renderer sent its sinks, while Viz is threads of the browser's. With

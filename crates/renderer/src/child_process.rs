@@ -1,8 +1,9 @@
 //! A renderer in a process of its own (Chromium's `RendererMain` and the
 //! `ChildProcess` it makes): the process's one IO thread reads the
 //! channel to the browser, and with Viz in a GPU process the channel
-//! there, and posts what comes to the renderer's threads, which send by
-//! the channels themselves.
+//! there (till none runs any more, and Viz is the browser's), and posts
+//! what comes to the renderer's threads, which send by the channels
+//! themselves.
 //!
 //! The renderer's threads are the same as in the browser's process: they
 //! know nothing of which they are in.
@@ -44,9 +45,10 @@ pub struct ChildInit {
     /// Viz is in a GPU process, and the renderer's channel there comes
     /// next ([`FromBrowser::Channel`]), and another each time a GPU
     /// process is started in place of one gone: what its compositors send
-    /// their sinks goes by it, and by nothing else. False with Viz threads of the
-    /// browser's (it goes by the channel to the browser then), and for a
-    /// worker-only renderer, which draws nothing.
+    /// their sinks goes by it, and by nothing else, till no GPU process
+    /// runs any more ([`FromBrowser::ViaBrowser`]). False with Viz threads
+    /// of the browser's (it goes by the channel to the browser then), and
+    /// for a worker-only renderer, which draws nothing.
     pub gpu_process: bool,
 }
 
@@ -81,6 +83,9 @@ struct ChildHandler {
     /// The way to Viz in a GPU process, for its channel when it comes and
     /// what the browser says it lets the renderer do.
     viz: VizChannel<Channel>,
+    /// The channel to the browser, which the way to Viz takes once no GPU
+    /// process runs.
+    link: control_channel::ChannelLink,
 }
 
 impl Handler<Channel> for ChildHandler {
@@ -146,6 +151,16 @@ impl Handler<Channel> for ChildHandler {
                     }
                 }
                 FromBrowser::GrantsUpTo(n) => self.viz.grants_up_to(n),
+                // Viz threads of the browser's in place of a GPU process:
+                // the sinks' context is lost there too, and they make it
+                // all again, by the browser.
+                FromBrowser::ViaBrowser => {
+                    self.viz.via_browser(self.link.clone());
+                    if let Err(error) = self.to_compositor.deliver(None, CompositorMsg::ContextLost)
+                    {
+                        tracing::debug!(?error, "Viz by the browser after the compositor thread");
+                    }
+                }
             },
             _ => return Err(BadMessage::Rejected),
         }
@@ -290,6 +305,7 @@ pub fn run_child_process(channel: Channel, script_engine: ScriptEngineFactory) -
             to_compositor,
             io: io_handle.clone(),
             viz: viz.clone(),
+            link: link.clone(),
         },
     );
     // Chromium's `Chrome_ChildIOThread`.

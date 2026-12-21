@@ -85,9 +85,10 @@ pub struct Options {
     pub profile: browser::Profile,
     /// `--hang-timeout`'s: a test's in place of the defaults.
     pub hang_timeouts: Option<browser::HangTimeouts>,
-    /// `--gpu-process`: Viz is a GPU process of its own, this executable
-    /// started as one; `None`: threads of this process.
-    pub gpu_process: Option<std::path::PathBuf>,
+    /// `--gpu-process`, or the platform's default: Viz is a GPU process of
+    /// its own, this executable started as one (falling back, if it may);
+    /// `None`: threads of this process.
+    pub gpu_process: Option<crate::GpuProcess>,
 }
 
 impl Default for Options {

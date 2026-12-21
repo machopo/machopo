@@ -102,7 +102,11 @@ fn main() -> ExitCode {
     }
     let results = workspace().join("target/scenario-results");
     let options = Options {
-        gpu_process: gpu_process().then(|| PathBuf::from(env!("CARGO_BIN_EXE_machopo"))),
+        gpu_process: gpu_process().then(|| shell::GpuProcess {
+            executable: PathBuf::from(env!("CARGO_BIN_EXE_machopo")),
+            // Only the platform's default falls back: the run didn't say.
+            falls_back: std::env::var_os("MACHOPO_GPU_PROCESS").is_none(),
+        }),
         ..Options::default()
     };
     let mut runs = Vec::new();

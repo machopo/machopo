@@ -1000,8 +1000,9 @@ fn main() -> ExitCode {
     // Viz as a GPU process of its own: this executable again. Where a
     // window can't show what it draws, that is said rather than drawn
     // another way.
-    let gpu_process = match gpu_executable(
-        args.gpu_process.unwrap_or(shell::GPU_PROCESS_BY_DEFAULT),
+    let gpu_process = match gpu_process_to_start(
+        args.gpu_process,
+        shell::GPU_PROCESS_BY_DEFAULT,
         args.pipe.as_ref().is_some_and(|pipe| pipe.headless),
         window_shows_gpu_process,
     ) {
@@ -1140,16 +1141,19 @@ fn main() -> ExitCode {
     end(code, trace_end)
 }
 
-/// The executable a GPU process is started from, when Viz is one
-/// (`gpu_process`): this one, as it was started. A window without the
-/// platform's (`headless`) always has one; the platform's, where it can
-/// show what another process draws (`window_shows`, the reason it can't).
-fn gpu_executable(
-    gpu_process: bool,
+/// The GPU process started when Viz is one, as `asked` (`--gpu-process`
+/// or `--in-process-gpu`) or else `by_default` says: this executable, as
+/// it was started, which falls back only when it wasn't asked for. A
+/// window without the platform's (`headless`) always has one; the
+/// platform's, where it can show what another process draws
+/// (`window_shows`, the reason it can't).
+fn gpu_process_to_start(
+    asked: Option<bool>,
+    by_default: bool,
     headless: bool,
     window_shows: impl FnOnce() -> Result<(), String>,
-) -> Result<Option<PathBuf>, String> {
-    if !gpu_process {
+) -> Result<Option<shell::GpuProcess>, String> {
+    if !asked.unwrap_or(by_default) {
         return Ok(None);
     }
     if !headless {
@@ -1160,9 +1164,12 @@ fn gpu_executable(
             )
         })?;
     }
-    std::env::current_exe()
-        .map(Some)
-        .map_err(|e| format!("--gpu-process: this executable's path: {e}"))
+    let executable = std::env::current_exe()
+        .map_err(|e| format!("--gpu-process: this executable's path: {e}"))?;
+    Ok(Some(shell::GpuProcess {
+        executable,
+        falls_back: asked.is_none(),
+    }))
 }
 
 /// Whether the platform's window can show what a GPU process draws, and
@@ -1407,16 +1414,38 @@ mod tests {
 
         let shows = || Ok(());
         let cant = || Err("no CALayerHost".to_owned());
-        let exe = Ok(Some(std::env::current_exe().unwrap()));
-        assert_eq!(gpu_executable(false, false, shows), Ok(None));
-        assert_eq!(gpu_executable(false, false, cant), Ok(None));
-        assert_eq!(gpu_executable(false, true, shows), Ok(None));
-        assert_eq!(gpu_executable(true, false, shows), exe);
-        let refused = gpu_executable(true, false, cant).unwrap_err();
-        assert!(refused.contains("no CALayerHost"), "{refused}");
-        assert!(refused.contains("--in-process-gpu"), "{refused}");
-        // Without the platform's window nothing has to show it.
-        assert_eq!(gpu_executable(true, true, cant), exe);
+        let exe = |falls_back| {
+            Ok(Some(shell::GpuProcess {
+                executable: std::env::current_exe().unwrap(),
+                falls_back,
+            }))
+        };
+        for by_default in [false, true] {
+            let asked = |asked| gpu_process_to_start(asked, by_default, false, shows);
+            assert_eq!(asked(Some(false)), Ok(None));
+            assert_eq!(
+                gpu_process_to_start(Some(false), by_default, false, cant),
+                Ok(None)
+            );
+            assert_eq!(
+                gpu_process_to_start(Some(false), by_default, true, shows),
+                Ok(None)
+            );
+            // Asked for, it never falls back.
+            assert_eq!(asked(Some(true)), exe(false));
+            let refused = gpu_process_to_start(Some(true), by_default, false, cant).unwrap_err();
+            assert!(refused.contains("no CALayerHost"), "{refused}");
+            assert!(refused.contains("--in-process-gpu"), "{refused}");
+            // Without the platform's window nothing has to show it.
+            assert_eq!(
+                gpu_process_to_start(Some(true), by_default, true, cant),
+                exe(false)
+            );
+        }
+        // By default, it falls back.
+        assert_eq!(gpu_process_to_start(None, false, false, shows), Ok(None));
+        assert_eq!(gpu_process_to_start(None, true, false, shows), exe(true));
+        assert_eq!(gpu_process_to_start(None, true, true, shows), exe(true));
         // macOS's shows it, through its private API: this one has it.
         assert_eq!(
             window_shows_gpu_process().is_ok(),

@@ -8,7 +8,7 @@
 //! drawing without waiting for the main thread. So time is real, and checks
 //! wait for what they expect.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use base::numerics::clamp_round;
 use browser::{ContentsEvent, ContentsEventCallback};
@@ -16,6 +16,7 @@ use crossbeam_channel::{Receiver, select, unbounded};
 use gfx::Size;
 use protocol::TabId;
 use protocol::automation::{Message, WindowState};
+use protocol::gpu_channel::GpuOutput;
 use protocol::input::MouseButton;
 use winit::keyboard::ModifiersState;
 
@@ -35,9 +36,10 @@ pub struct Options {
     pub width: f32,
     pub height: f32,
     pub scale: f32,
-    /// Viz is a GPU process of its own, this executable (machopo's)
-    /// started as one; `None`: threads of this process.
-    pub gpu_process: Option<PathBuf>,
+    /// Viz is a GPU process of its own, machopo started as one (falling
+    /// back to threads of this process, if it may, once none can run);
+    /// `None`: threads of this process.
+    pub gpu_process: Option<crate::GpuProcess>,
 }
 
 impl Default for Options {
@@ -89,23 +91,22 @@ pub fn start(
     options: browser_window::Options,
     size: Size,
     scale: f32,
-    gpu_process: Option<PathBuf>,
+    gpu_process: Option<crate::GpuProcess>,
     clipboard: Box<dyn Clipboard>,
     on_message: ContentsEventCallback,
 ) -> Result<(BrowserWindow, Receiver<UiFrameSinkEvent>), String> {
     let (ui_tx, ui_rx) = unbounded();
     let gpu = match gpu_process {
-        Some(executable) => crate::gpu_process_launcher(
+        Some(crate::GpuProcess {
             executable,
-            protocol::gpu_channel::GpuOutput::Offscreen(size),
+            falls_back,
+        }) => crate::gpu_process_launcher(
+            executable,
+            GpuOutput::Offscreen(size),
             None,
+            falls_back.then(fall_back),
         ),
-        None => browser::GpuLauncher::InProcess {
-            make_renderer: Box::new(move || {
-                viz::WgpuRenderer::offscreen(size, viz::GpuSharedImages::new())
-            }),
-            vsync: Box::new(viz::SoftwareVSyncSource::default_60hz()),
-        },
+        None => in_this_process(size),
     };
     let browser = BrowserWindow::start(
         options,
@@ -119,6 +120,26 @@ pub fn start(
         }),
     )?;
     Ok((browser, ui_rx))
+}
+
+/// Viz as threads of this process, drawing into a texture of its own of
+/// `size` physical px, at its own 60 Hz.
+fn in_this_process(size: Size) -> browser::GpuLauncher {
+    browser::GpuLauncher::InProcess {
+        make_renderer: Box::new(move || {
+            viz::WgpuRenderer::offscreen(size, viz::GpuSharedImages::new())
+        }),
+        vsync: Box::new(viz::SoftwareVSyncSource::default_60hz()),
+    }
+}
+
+/// Viz as threads of this process in place of a GPU process that can't
+/// run any more: drawing into a texture as large as the output is then.
+fn fall_back() -> browser::GpuFallBack {
+    Box::new(|output| {
+        let (GpuOutput::Offscreen(size) | GpuOutput::Window { size, .. }) = *output;
+        Ok(in_this_process(size))
+    })
 }
 
 /// The browser window a scenario's `window` settings ask for: the test

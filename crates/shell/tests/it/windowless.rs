@@ -237,7 +237,7 @@ fn viz_in_a_gpu_process_draws_the_window() {
     let temp = pages("gpu-process", &[("one.html", BUTTON)]);
     let dir = temp.path();
     let options = Options {
-        gpu_process: Some(PathBuf::from(env!("CARGO_BIN_EXE_machopo"))),
+        gpu_process: Some(machopo(false)),
         ..Options::default()
     };
     run_with_options(
@@ -259,20 +259,160 @@ fn viz_in_a_gpu_process_draws_the_window() {
 
     // The run starts the one it is told: there is none at this path.
     let missing = Options {
-        gpu_process: Some(dir.join("no machopo")),
+        gpu_process: Some(shell::GpuProcess {
+            executable: dir.join("no machopo"),
+            falls_back: false,
+        }),
         ..Options::default()
     };
     assert!(run_with_options(dir, "navigate one.html", false, &missing).is_err());
 
     // The window has one, as it was told; and none unless it is told.
-    let machopo = PathBuf::from(env!("CARGO_BIN_EXE_machopo"));
-    let (mut window, _, _) = browser_with(1.0, Some(machopo));
+    let (mut window, _, _) = browser_with(1.0, Some(machopo(false)));
     let gpu_process = window.gpu_process_id();
     assert!(gpu_process.is_some_and(|pid| pid != std::process::id()));
     window.shutdown();
     let (mut window, _, _) = browser();
     assert_eq!(window.gpu_process_id(), None);
     window.shutdown();
+}
+
+/// A GPU process by default that has gone too often lately falls back to
+/// Viz threads of the browser's: the window has no GPU process from then
+/// on, and its page is drawn as before, by the same renderer process,
+/// which sends what it draws by the browser now. One that doesn't start at
+/// all falls back as the window starts.
+#[test]
+fn a_gpu_process_by_default_that_cant_run_falls_back_to_viz_in_the_browser() {
+    let temp = pages("gpu-fallback", &[("one.html", BUTTON)]);
+    let dir = temp.path();
+    let (mut window, host_rx, ui_frame_sink) = browser_with(1.0, Some(machopo(true)));
+    let (outbox, messages) = unbounded();
+    let mut session = AutomationSession::new(&window, outbox);
+    let url = shell::to_url(&dir.join("one.html").to_string_lossy());
+    let navigate = Method::MachopoNavigateFromAddressBar(Navigate { url });
+    session.command(command(1, navigate), &mut window);
+    session.command(command(2, Method::MachopoWaitForLoad), &mut window);
+    let mut pump =
+        |window: &mut BrowserWindow, what: &str, done: &dyn Fn(&BrowserWindow) -> bool| {
+            pumped_until(window, &mut session, &host_rx, &ui_frame_sink, what, done);
+        };
+    pump(&mut window, "the load", &|_| answered(&messages, 2));
+    let renderers = renderer_pids(&window);
+    for crash in 1..=3 {
+        pump(&mut window, "the GPU process to run", &|window| {
+            window.gpu_info().is_some()
+        });
+        let gone = window.gpu_process_id().expect("a GPU process");
+        window
+            .viz()
+            .debug_gpu_process(protocol::gpu_channel::GpuDebug::Crash)
+            .unwrap();
+        pump(&mut window, "the GPU process gone", &|window| {
+            window.gpu_process_id() != Some(gone)
+        });
+        assert_eq!(
+            window.gpu_process_id().is_some(),
+            crash < 3,
+            "crash {crash}"
+        );
+    }
+    assert!(!window.viz().is_process());
+    // #b, 100 by 40 CSS px at 1x, once the page is drawn again.
+    drawn_blue(&mut window, &mut pump, 100 * 40);
+    assert_eq!(
+        renderer_pids(&window),
+        renderers,
+        "the same renderer processes"
+    );
+    window.shutdown();
+
+    let (mut window, host_rx, ui_frame_sink) = browser_with(
+        1.0,
+        Some(shell::GpuProcess {
+            executable: dir.join("no machopo"),
+            falls_back: true,
+        }),
+    );
+    assert_eq!(window.gpu_process_id(), None);
+    assert!(!window.viz().is_process());
+    window.shutdown();
+    drop((host_rx, ui_frame_sink));
+}
+
+/// Runs the window's loop until what it is given says, naming what it
+/// waits for.
+type Pump<'a> = dyn FnMut(&mut BrowserWindow, &str, &dyn Fn(&BrowserWindow) -> bool) + 'a;
+
+/// Waits for Viz to draw `blue` pixels of `#b`'s blue in the window's
+/// output, as copies of what it draws show; panics past 30 seconds.
+fn drawn_blue(window: &mut BrowserWindow, pump: &mut Pump<'_>, blue: usize) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut seen = 0;
+    while seen != blue {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{seen} pixels of blue drawn"
+        );
+        let copy = Rc::new(Cell::new(None));
+        let answer = Rc::clone(&copy);
+        window.request_copy_of_output(move |result| answer.set(Some(result)));
+        let answered = Rc::clone(&copy);
+        pump(window, "a copy of the output", &|_| {
+            let taken = answered.take();
+            let came = taken.is_some();
+            answered.set(taken);
+            came
+        });
+        seen = copy.take().flatten().map_or(0, |copy| {
+            copy.pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|pixel| **pixel == [0, 0, 255, 255])
+                .count()
+        });
+    }
+}
+
+/// The window's renderer processes, by their ids.
+fn renderer_pids(window: &BrowserWindow) -> Vec<u32> {
+    let mut pids: Vec<u32> = window
+        .view()
+        .tabs()
+        .filter_map(|tab| tab.renderer_pid(window.view().hosts()))
+        .collect();
+    pids.sort_unstable();
+    pids
+}
+
+/// Takes what the window's tabs and Viz tell it, as the platform's loop
+/// does, and the renderers' messages to `session`, until `done`; panics
+/// past 30 seconds, naming `what`.
+fn pumped_until(
+    window: &mut BrowserWindow,
+    session: &mut AutomationSession,
+    host_rx: &Receiver<(Option<TabId>, browser::ContentsEvent)>,
+    ui_frame_sink: &Receiver<UiFrameSinkEvent>,
+    what: &str,
+    done: &dyn Fn(&BrowserWindow) -> bool,
+) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !done(window) {
+        crossbeam_channel::select! {
+            recv(host_rx) -> event => {
+                let (tab, event) = event.expect("the tabs are there");
+                for (tab, msg) in window.on_contents_event(tab, event).unwrap() {
+                    session.on_renderer_message(tab, &msg, window);
+                }
+            }
+            recv(ui_frame_sink) -> event => match event.expect("the UI's sink is there") {
+                UiFrameSinkEvent::BeginFrame => window.on_ui_begin_frame(),
+                UiFrameSinkEvent::ContextLost => window.view_mut().did_lose_context(),
+            },
+            recv(crossbeam_channel::at(deadline)) -> _ => panic!("timed out waiting for {what}"),
+        }
+    }
 }
 
 /// Viz is told the platform window's own scale with the output's size,
@@ -290,7 +430,10 @@ fn viz_is_told_the_windows_own_scale_with_the_outputs_size() {
         },
         Size::new(400, 300),
         1.0,
-        browser::GpuLauncher::Detached { sent },
+        browser::GpuLauncher::Detached {
+            sent,
+            fall_back: None,
+        },
         Box::new(NoClipboard),
         Box::new(|_, _| {}),
         Box::new(|_| {}),
@@ -335,6 +478,7 @@ fn a_gpu_process_says_where_it_draws_the_window() {
             background: gfx::Color::WHITE,
             readback: true,
         },
+        None,
         None,
     );
     let mut window = BrowserWindow::start(
@@ -620,9 +764,17 @@ fn browser_at(scale: f32) -> Browser {
     browser_with(scale, None)
 }
 
-/// [`browser_at`], Viz a GPU process of its own started from
-/// `gpu_process` if it is given.
-fn browser_with(scale: f32, gpu_process: Option<PathBuf>) -> Browser {
+/// machopo, which is started as the GPU process, falling back or not.
+fn machopo(falls_back: bool) -> shell::GpuProcess {
+    shell::GpuProcess {
+        executable: PathBuf::from(env!("CARGO_BIN_EXE_machopo")),
+        falls_back,
+    }
+}
+
+/// [`browser_at`], Viz a GPU process of its own as `gpu_process` says if
+/// it is given.
+fn browser_with(scale: f32, gpu_process: Option<shell::GpuProcess>) -> Browser {
     let size = Size::new(400, 300);
     let (host_tx, host_rx) = unbounded();
     let (browser, ui_frame_sink) = windowless::start(

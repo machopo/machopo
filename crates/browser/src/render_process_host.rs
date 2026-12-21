@@ -246,7 +246,23 @@ impl GrantedSinks {
     /// each revocation's epoch, and what each may embed as of it. The
     /// renderer, which may still say what was revoked before, isn't
     /// refused it (`SinkGrant::Restored`).
-    fn tell_again(&mut self) {
+    ///
+    /// Viz threads of the browser's in place of a GPU process that can't
+    /// run any more are told the grants the same way, unnumbered, and
+    /// such a renderer is told its messages go by its channel to the
+    /// browser from now on (`FromBrowser::ViaBrowser`), with the regions
+    /// for its tiles there that one starting so gets: what it sends after
+    /// comes to Viz after the grants, by the same queue.
+    ///
+    /// Whether the renderer hears of it by a message of its own, and loses
+    /// its sinks' context itself.
+    fn tell_again(&mut self) -> bool {
+        // A GPU process that can't run any more: none runs from now on.
+        let via_browser = if self.viz.is_process() {
+            None
+        } else {
+            self.numbered_for.take()
+        };
         let channel = self.numbered_for.as_ref().map(|renderer| {
             (
                 renderer.clone(),
@@ -283,6 +299,7 @@ impl GrantedSinks {
         for grant in embeds {
             self.tell_viz(grant);
         }
+        let told_by_channel = channel.is_some();
         match channel {
             Some((renderer, Some(end))) => {
                 let grants = self.told;
@@ -301,6 +318,18 @@ impl GrantedSinks {
             }
             None => {}
         }
+        let Some(renderer) = via_browser else {
+            return told_by_channel;
+        };
+        for _ in 0..TILE_REGIONS {
+            renderer.grant_to_peer(TILE_REGION_LEN);
+        }
+        // Gone: the renderer is ending, and the browser hears it by its
+        // channel.
+        if let Err(error) = send_over(&renderer, to_renderer::VIZ, &FromBrowser::ViaBrowser) {
+            tracing::debug!(?error, "Viz by the browser after the renderer's channel");
+        }
+        true
     }
 
     fn add_local_root_sink(&mut self, local_root: LocalFrameToken, sink: FrameSinkId) {
@@ -415,14 +444,16 @@ pub(crate) fn io_thread() -> Option<&'static LoopHandle<Channel>> {
 /// the browser goes to the object that checks it, and what it sends Viz
 /// (with Viz threads of the browser's process) is checked can be right and
 /// goes on to Viz as the process's. With Viz in a GPU process, it sends
-/// Viz nothing here.
+/// Viz nothing here (till none runs any more, and Viz is threads of the
+/// browser's in its place).
 struct ChannelHost {
     /// None once the channel is over.
     host: Option<IoThreadHost>,
     process: ChildProcessId,
     viz: VizSender,
-    /// Its messages to Viz go by a channel of their own (with Viz in a GPU
-    /// process), whose end tells Viz it is over: this one carries none.
+    /// Its messages to Viz went by a channel of their own as it started
+    /// (with Viz in a GPU process), whose end tells Viz it is over: this
+    /// one carries none, while a GPU process runs.
     to_viz_direct: bool,
 }
 
@@ -478,8 +509,9 @@ impl Handler<Channel> for ChannelHost {
     fn gone(&mut self, gone: Gone) {
         tracing::debug!(?gone, "a renderer's channel is over");
         if let Some(host) = self.host.take() {
-            // After the last of its messages for Viz, on the same way.
-            if !self.to_viz_direct
+            // After the last of its messages for Viz, on the same way: this
+            // one, unless they go to a GPU process.
+            if (!self.to_viz_direct || !self.viz.is_process())
                 && let Err(error) = self
                     .viz
                     .send(VizMsg::Grant(self.process, SinkGrant::ChannelGone))
@@ -2677,11 +2709,10 @@ impl RenderProcessHost {
     /// messages go by the browser's way is the new one's already: its
     /// sinks' context is lost, and it draws all again now.
     pub(crate) fn gpu_process_started_again(&mut self) {
-        if let Some(granted) = &mut self.granted_sinks {
-            granted.tell_again();
-            if granted.numbered_for.is_some() {
-                return;
-            }
+        if let Some(granted) = &mut self.granted_sinks
+            && granted.tell_again()
+        {
+            return;
         }
         if let Err(error) = self.to_compositor.deliver(None, CompositorMsg::ContextLost) {
             tracing::debug!(?error, "a context lost after the renderer's compositor");

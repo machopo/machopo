@@ -14,7 +14,7 @@
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 0 |
 | `VizHostMsg` | Viz -> Browser | 9 | 4 | 0 |
 | `ToGpu` | Browser -> GPU process | 8 | 2 | 0 |
-| `FromBrowser` | Browser -> Renderer (Viz's way) | 2 | 1 | 0 |
+| `FromBrowser` | Browser -> Renderer (Viz's way) | 3 | 1 | 0 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 11 | 8 | 0 |
 | `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 11 | 0 |
 | `BlobHostRequest` | Renderer -> Browser (Blob) | 4 | 3 | 2 |
@@ -287,6 +287,7 @@
 | --- | --- | --- | --- | --- |
 | `Channel` | `fixed` | — | — | browser->renderer |
 | `GrantsUpTo` | `fixed` | — | — | — |
+| `ViaBrowser` | `fixed` | — | — | — |
 
 ## `IdbHostRequest`（Renderer -> Browser (IndexedDB)）
 

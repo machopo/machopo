@@ -1224,6 +1224,169 @@ fn a_renderer_is_given_a_channel_to_a_gpu_process_started_again_with_its_grants(
     assert_eq!(exit.status.and_then(|status| status.code()), Some(11));
 }
 
+/// A GPU process none can start again in place of falls back to Viz
+/// threads of the browser's, and a renderer process with a channel to it
+/// sends what it draws by its channel to the browser from then on: Viz
+/// was told its grants again first, so it takes what the renderer sends.
+/// The page the renderer drew in the GPU process is drawn all again (it
+/// has nothing more to draw there, and its tiles went with the GPU
+/// process: its context is lost), its tiles in shared memory the browser
+/// gives it. A renderer launched after sends by the browser from the
+/// start. What Viz refuses would end the renderer. One that ends, Viz
+/// hears its channel is over (that to the browser, what it sent by).
+#[cfg(unix)]
+#[test]
+fn once_no_gpu_process_runs_renderers_send_by_the_browser() {
+    let (fallen_back_to, sent) = crossbeam_channel::unbounded();
+    let (mut gpu, from_viz) = crate::gpu_process::launched_falling_back_to(fallen_back_to, None);
+    // Viz's queue, noting each process whose channel it hears is over.
+    let (sent, channels_gone) = {
+        let (to_check, checked) = crossbeam_channel::unbounded();
+        let (gone, channels_gone) = crossbeam_channel::unbounded();
+        std::thread::spawn(move || {
+            for msg in sent {
+                if let VizMsg::Grant(process, protocol::viz::SinkGrant::ChannelGone) = &msg {
+                    let _ = gone.send(*process);
+                }
+                if to_check.send(msg).is_err() {
+                    break;
+                }
+            }
+        });
+        (checked, channels_gone)
+    };
+    let info = crate::gpu_process::next(&from_viz, |msg| match msg {
+        protocol::viz::VizHostMsg::GpuInfo(info) => Some(info),
+        _ => None,
+    });
+    drop(gpu.on_event(browser::GpuHostEvent::GpuInfo(info)));
+    let mut hosts = browser::RenderProcessHosts::new();
+    let to_viz = gpu.viz().clone();
+    let tab = |hosts: &mut browser::RenderProcessHosts| {
+        let (host_tx, host_rx) = crossbeam_channel::unbounded();
+        let host_tx = Arc::new(host_tx);
+        let viz_host = Arc::downgrade(&host_tx);
+        let mut contents = browser::WebContents::new(
+            crate::navigation::next_tab_id(),
+            hosts,
+            browser::RendererFlags {
+                wait_for_all_pipeline_stages_before_draw: true,
+                ..flags()
+            },
+            as_a_process(),
+            to_viz.clone(),
+            in_memory(),
+            Box::new(move |_tab, msg| {
+                let _ = host_tx.send(msg);
+            }),
+        )
+        .expect("the renderer starts");
+        contents.register_frame_sink();
+        contents.resize(gfx::Size::new(600, 600), 1.0);
+        (contents, host_rx, viz_host)
+    };
+    let (contents, host_rx, viz_host) = tab(&mut hosts);
+    let process = contents.frame_sink_process();
+    let sink = contents.frame_sink_id();
+    let mut web_contents = TestTab {
+        contents,
+        hosts,
+        viz_host,
+    };
+    // Drawn in the GPU process: the renderer has nothing more to draw. The
+    // frame is shown as Viz there says it has it.
+    web_contents.navigate(TILES);
+    let latest = web_contents.latest_navigation_id();
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    let mut drawn = false;
+    while !drawn {
+        crossbeam_channel::select! {
+            recv(host_rx) -> event => {
+                let event = event.expect("the tab's events");
+                match crate::navigation::renderer_message(&mut web_contents, event) {
+                    Some(RendererHostMsg::VisualStateReady { request_id: 1, frame_token }) => {
+                        assert!(frame_token.is_some(), "a frame drawn");
+                        drawn = true;
+                    }
+                    Some(msg) => {
+                        web_contents.on_renderer_message(&msg);
+                        if let RendererHostMsg::DidFinishLoad { navigation_id, .. } = msg
+                            && navigation_id == latest
+                        {
+                            web_contents.request_visual_state(1);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            recv(from_viz) -> msg => {
+                if let Ok(protocol::viz::VizHostMsg::FrameTokenChanged(of, token, id)) = msg
+                    && of == sink
+                {
+                    web_contents.on_navigation_event(browser::ContentsEvent::FrameTokenChanged(
+                        of, token, id,
+                    ));
+                }
+            }
+            default(deadline.saturating_duration_since(std::time::Instant::now())) => {
+                panic!("the page drawn in the GPU process");
+            }
+        }
+    }
+
+    gpu.viz()
+        .debug_gpu_process(protocol::gpu_channel::GpuDebug::Crash)
+        .unwrap();
+    let failed = crate::gpu_process::next(&from_viz, |msg| match msg {
+        protocol::viz::VizHostMsg::GpuFailed(error) => Some(error.into_inner()),
+        _ => None,
+    });
+    assert_eq!(
+        gpu.on_event(browser::GpuHostEvent::GpuFailed(failed)),
+        browser::GpuHostOutcome::FellBack
+    );
+    assert!(!gpu.viz().is_process());
+    web_contents.contents.gpu_process_started_again();
+    web_contents.hosts.gpu_process_started_again();
+    let (refused, refusals) = crossbeam_channel::unbounded();
+    let mut viz = crate::navigation::DrivenViz::new(
+        crate::navigation::checked_by_viz(sent, move |msg| {
+            let _ = refused.send(msg);
+        }),
+        viz::BeginFrameSource::new(),
+    );
+    viz.run_until(
+        &mut web_contents,
+        &host_rx,
+        "the page drawn again",
+        |viz, _| viz.pixels_shared >= 1 && !viz.frames.is_empty(),
+    );
+    assert_eq!(viz.pixels_own, 0, "a tile's pixels copied into its message");
+    assert!(!web_contents.is_crashed());
+
+    let TestTab {
+        contents: mut first,
+        mut hosts,
+        viz_host: _,
+    } = web_contents;
+    let (later, later_rx, later_host) = tab(&mut hosts);
+    assert_ne!(later.frame_sink_process(), process);
+    let mut later = TestTab {
+        contents: later,
+        hosts,
+        viz_host: later_host,
+    };
+    let frames = viz.frames.len();
+    later.navigate(TILES);
+    viz.until_loaded(&mut later, &later_rx);
+    assert!(viz.frames.len() > frames, "the later renderer's frames");
+    assert!(!later.is_crashed());
+    assert!(refusals.try_recv().is_err(), "refused: {refusals:?}");
+    first.shutdown(&mut later.hosts).join();
+    assert_eq!(channels_gone.recv_timeout(TIMEOUT), Ok(process));
+    later.shutdown();
+}
+
 /// With Viz in a GPU process, a renderer the browser can make no channel
 /// there for (here the GPU process has gone, as when machopo ends) doesn't
 /// start, and the process started for it is ended: it could draw nothing.

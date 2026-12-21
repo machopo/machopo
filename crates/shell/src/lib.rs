@@ -82,6 +82,18 @@ pub const NO_CHANNEL_EXIT: u8 = 2;
 /// frames don't follow the display yet.
 pub const GPU_PROCESS_BY_DEFAULT: bool = false;
 
+/// Viz as a GPU process of its own: `executable` (machopo's) started again
+/// as one, and whether, once none can run (one has gone too often lately,
+/// or none starts), Viz is threads of the browser's in its place for the
+/// rest of the run. Only a GPU process by default falls back: one asked
+/// for (`--gpu-process`) ends machopo, so that a run that asked for it
+/// never goes on as another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuProcess {
+    pub executable: std::path::PathBuf,
+    pub falls_back: bool,
+}
+
 /// The GPU process as it has started, before it is anything else: in its
 /// sandbox, with the watchdog its arguments say.
 pub struct GpuStart {
@@ -131,11 +143,13 @@ pub fn gpu_main(start: GpuStart) -> u8 {
 /// display if there is one (it stays here and forwards its ticks). It
 /// enters its sandbox (unless the browser was told `--no-sandbox`), has
 /// the watchdog the browser's switches say, and only the listed part of
-/// the browser's environment.
+/// the browser's environment. Once none can run, Viz is what `fall_back`
+/// makes, if there is one.
 pub fn gpu_process_launcher(
     executable: std::path::PathBuf,
     output: protocol::gpu_channel::GpuOutput,
     vsync: Option<Box<dyn viz::VSyncSource>>,
+    fall_back: Option<browser::GpuFallBack>,
 ) -> browser::GpuLauncher {
     browser::GpuLauncher::Process {
         start: Box::new(move || {
@@ -151,6 +165,7 @@ pub fn gpu_process_launcher(
         }),
         output,
         vsync,
+        fall_back,
     }
 }
 
