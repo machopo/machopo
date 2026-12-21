@@ -1,4 +1,8 @@
-# RFC 0250 第 3 階段的原型 A（不合併）
+# RFC 0250 的原型（不合併）
+
+兩個原型：第 3 階段的 macOS（下面的第一節）和第 6 階段的 Linux 的 Wayland（第二節）。這份 RFC 做完、結論都在文件裡之後整個資料夾可以刪掉。
+
+## 第 3 階段的原型 A：macOS
 
 回答 `../details.md` 的「macOS 的交畫面」裡 A 的問題（`../README.md` 的已決定的事項第 22、23 條）：GPU process 把 wgpu 的 `CAMetalLayer` 放進私有的 `CAContext`，Browser 用 `CALayerHost` 掛上；VSync 留在 Browser，每個 tick 送給 GPU process（第 24 條）。結論在 `../details.md` 的「macOS 的交畫面」，量到的數字在 `../progress.md` 的做過的檢查裡第 3 階段的原型那一段。
 
@@ -15,4 +19,23 @@
 - `anim_cpu.py`：開視窗跑 `anim.html`，量每個 process 用的 CPU 和 present 的間隔。
   `python3 rfcs/0250-gpu-process/prototype/anim_cpu.py target/ci/machopo --gpu-process file://$PWD/rfcs/0250-gpu-process/prototype/anim.html <log> 20`
 
-兩個腳本開的視窗會出現在螢幕上，profile 放在 `<log>` 旁邊。這份 RFC 做完、結論都在文件裡之後可以刪掉。
+兩個腳本開的視窗會出現在螢幕上，profile 放在 `<log>` 旁邊。
+
+## 第 6b 段的原型：Linux 的 Wayland
+
+回答 `../details.md` 的「Wayland 的交畫面」列的七題（`../README.md` 的已決定的事項第 59 到 62 條）：GPU process 在 wgpu 的 Vulkan device 上配置 dmabuf、匯出 fd、畫進去，Browser 用 `pidfd_getfd` 拿到 fd、用 `zwp_linux_dmabuf_v1` 做成 `wl_buffer`，attach 到 thread 模式放內容的同一個 subsurface；VSync 留在 Browser，每個 tick 送給 GPU process。答案在 `../details.md` 的「Wayland 的交畫面」最後的「原型的答案」，量到的數字在 `../progress.md` 的做過的檢查裡第 6b 段那一節。
+
+- `wayland.patch`：對 `0250` 的 `3cd310b8`（2026-12-21）的 patch，套法和上面的一樣。套上之後 Wayland 的 session 裡 `machopo --gpu-process` 開得了視窗（只有 Vulkan 的 adapter）。
+  - `protocol`：`GpuOutput::Window` 多了 compositor 收的 XRGB8888 的 modifier（`DrmModifiers`，最多 16 個）；GPU process 往 Browser 的 `to_browser::PRESENTATION`（`PresentationMsg`：`Created`（號碼、GPU process 裡的 fd 的號碼、大小、modifier、每個 plane 的 offset 和 stride）、`Present`（號碼）、`Destroyed`（號碼）），Browser 往 GPU process 的 `to_gpu::PRESENTATION`（`PresentationAck::Released`（號碼））。
+  - `viz_platform::linux::dmabuf`：GPU process 的 presenter（`DmabufPresenter`）。用 ash 在 wgpu 的 device 上建 `B8G8R8A8_UNORM`、帶 modifier 清單（compositor 收的、驅動能畫也能匯出的、這個大小放得下的）的 image，配置能匯出的記憶體、`vkGetMemoryFdKHR`，`texture_from_raw` 包成 wgpu 的 texture。最多 3 個 buffer。present 時在 wgpu 自己的 command encoder 裡（`as_hal_mut`）記一個把 image 交給 `VK_QUEUE_FAMILY_FOREIGN_EXT` 的 barrier；下次畫進同一個 buffer 之前先記一個拿回來的 barrier，並且等 dmabuf 上的 fence（`DMA_BUF_IOCTL_EXPORT_SYNC_FILE`，compositor 還在讀的話）。`request_device_with_sync_file` 用 wgpu-hal 的 `open_with_callback` 開多了 `VK_KHR_external_semaphore_fd` 的 device。
+  - `viz_platform::linux::wayland`：Browser 那一半（`DmabufHost`、`create_wayland_dmabuf_window`）。和 thread 模式共用建 subsurface、viewport、backdrop 的程式；綁 `zwp_linux_dmabuf_v1` 的第 3 版、roundtrip 一次讀 XRGB8888 的 modifier；`Created` 時 `pidfd_open` 加 `pidfd_getfd`、`create_immed`；`Present` 時設 viewport、attach、commit，再 commit 視窗的 surface；`wl_buffer.release` 由 VSync 的 thread 讀到、送回 GPU process。換了 GPU process 時舊的 buffer 換掉了再銷毀。
+  - `viz_platform::linux::vsync`：`WaylandVSyncSource::forward_ticks`（frame callback 的 tick 直接送給 GPU process，和 macOS 的一樣）。
+  - `viz::viz_main`：Linux 的 `window_renderer` 用 `DmabufPresenter`；GPU process 的 channel 收 `Released`。`viz::gpu_context`：`MACHOPO_PROTO_SYNC_FILE` 時用上面那個開 device。
+  - `browser::gpu_host`：`GpuPresentation`（Browser 的 IO thread 收到 `PresentationMsg` 就交給它，帶著 GPU process 的 pid；它往 GPU process 送 `Released`）。
+  - `shell`：Linux 上 `--gpu-process` 有視窗時建 `DmabufHost`、不建 presenter；`main` 在有 `WAYLAND_DISPLAY` 時讓視窗用 GPU process。
+  - 切換的環境變數：`MACHOPO_PROTO_SYNC_FILE`（sync_file 掛到 dmabuf 上，不等 GPU；沒有時等那次 submit 做完）、`MACHOPO_PROTO_SYNC_NONE`（都不做，對照用）、`MACHOPO_PROTO_GPU_TIMER`（GPU process 自己用 60 Hz 的計時器，不轉送 VSync）、`MACHOPO_PROTO_ALIGN_LINEAR`（只有 LINEAR 時用 explicit 的 modifier，一行對齊 256 bytes）。
+  - 量測用的 log：`PROTOTYPE dmabuf presents`（每 5 秒：present 等了多久、等 buffer 回來幾次、等 compositor 讀完多久、送出時 dmabuf 上還有沒有沒好的 fence、buffer 從 present 到放回來多久、幾個 buffer）、`PROTO_RESIZE`（和上面的一樣，`asked` 多記了 Wayland 上 `setWindowBounds` 立刻生效的那條路）、`PROTO_FRAME`（`drawn`：presenter 拿到畫好的 frame；`committed`：視窗的 surface commit 了它）。
+- 不照規則寫的（重寫時要做的）：沒有測試和 mutation test；`unsafe` 沒有寫進 soundness 的文件；Browser 不驗 GPU process 送來的數字（號碼、大小、plane、modifier 是不是 compositor 說過的）；`create_immed` 被 compositor 拒絕時整條 Wayland 的連線會斷（見 `../details.md`）；fd 用 `pidfd_getfd` 拿，沒有經過 `ipc`；GPU process 沒有 sandbox；device lost 時舊的 buffer 只銷毀、沒有測過；沒有 fall back 到 thread 模式；換深淺色時 backdrop 不換（Browser 的 `set_background_color` 沒有接到）。
+- `anim_cpu_linux.py`：`anim_cpu.py` 在 Linux 上的版本：CPU 從 `/proc` 讀（`ps` 只到秒），另外從 `PROTO_FRAME` 算 frame 從 Viz 到視窗 commit 多久。
+  `python3 rfcs/0250-gpu-process/prototype/anim_cpu_linux.py target/debug/machopo --gpu-process file://$PWD/rfcs/0250-gpu-process/prototype/anim.html <log> 20`
+- `drive_resize.py` 照用。

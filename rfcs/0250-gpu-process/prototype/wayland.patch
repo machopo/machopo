@@ -1,0 +1,2640 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 222b171e..4db87dfb 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -6403,6 +6403,7 @@ dependencies = [
+ name = "viz_platform"
+ version = "0.0.1"
+ dependencies = [
++ "ash",
+  "base",
+  "crossbeam-channel",
+  "gfx",
+diff --git a/crates/browser/src/gpu_host.rs b/crates/browser/src/gpu_host.rs
+index fd25566f..3b72171e 100644
+--- a/crates/browser/src/gpu_host.rs
++++ b/crates/browser/src/gpu_host.rs
+@@ -54,6 +54,8 @@ pub enum GpuLauncher {
+         output: GpuOutput,
+         vsync: Option<Box<dyn viz::VSyncSource>>,
+         fall_back: Option<GpuFallBack>,
++        /// PROTOTYPE: what shows the buffers it draws the window into.
++        presentation: Option<std::sync::Arc<dyn GpuPresentation>>,
+     },
+     /// A GPU process with nothing at the other end, for tests and fuzzing:
+     /// what the browser sends Viz goes to `sent`, for the caller to read
+@@ -69,6 +71,17 @@ pub enum GpuLauncher {
+     },
+ }
+ 
++/// PROTOTYPE: what shows in the window the buffers a GPU process draws it
++/// into (Linux's dmabufs; Chromium's `WaylandBufferManagerHost`): their
++/// messages are taken on the browser's IO thread, as they come, with the
++/// id of the process that sent them.
++pub trait GpuPresentation: Send + Sync {
++    fn take(&self, process: u32, msg: gpu_channel::PresentationMsg);
++    /// Where what it tells the GPU process goes, from any thread: to the
++    /// one that runs then.
++    fn connect(&self, to_gpu: Box<dyn Fn(gpu_channel::PresentationAck) + Send + Sync>);
++}
++
+ /// What Viz is in place of GPU processes that can't run any more (one has
+ /// gone too often lately, or none starts), for good: threads of this
+ /// process ([`GpuLauncher::InProcess`]; a [`GpuLauncher::Detached`]'s
+@@ -185,6 +198,8 @@ struct StartAgain {
+     crashes: RecentCrashes,
+     /// What Viz is once no GPU process can run.
+     fall_back: Option<GpuFallBack>,
++    /// PROTOTYPE: what shows the window's buffers.
++    presentation: Option<std::sync::Arc<dyn GpuPresentation>>,
+ }
+ 
+ /// The Viz a host started.
+@@ -264,7 +279,15 @@ impl GpuHost {
+                 output,
+                 vsync,
+                 fall_back,
+-            } => match start_gpu_process(&*start, init, output, client.clone(), vsync) {
++                presentation,
++            } => match start_gpu_process(
++                &*start,
++                init,
++                output,
++                client.clone(),
++                vsync,
++                presentation.clone(),
++            ) {
+                 Ok(GpuProcessStarted {
+                     viz,
+                     running,
+@@ -277,6 +300,7 @@ impl GpuHost {
+                         client,
+                         crashes: RecentCrashes::default(),
+                         fall_back,
++                        presentation,
+                     };
+                     (viz, running, vsync, Some(again))
+                 }
+@@ -304,6 +328,7 @@ impl GpuHost {
+                     client: client.clone(),
+                     crashes: RecentCrashes::default(),
+                     fall_back,
++                    presentation: None,
+                 };
+                 (
+                     VizSender::from(sent),
+@@ -576,10 +601,12 @@ impl GpuHost {
+             output: again.output,
+             forwarded_vsync: self.vsync.is_some(),
+         };
++        let process = started.child.id();
+         let (child, link) = started.init(
+             &gpu_init,
+             io,
+-            GpuChannelHost::new(again.client.clone(), clients.clone()),
++            GpuChannelHost::new(again.client.clone(), clients.clone())
++                .presenting(again.presentation.clone(), process),
+         )?;
+         self.viz.bind_over(link.clone(), clients);
+         self.running = Some(Running::Process { child, link });
+@@ -711,11 +738,21 @@ fn start_gpu_process(
+     output: GpuOutput,
+     client: viz::FrameSinkManagerClient,
+     vsync: Option<Box<dyn viz::VSyncSource>>,
++    presentation: Option<std::sync::Arc<dyn GpuPresentation>>,
+ ) -> std::io::Result<GpuProcessStarted> {
+     let io = io_thread()?;
+     let started = StartedGpuProcess::start(start())?;
+     let clients = FrameSinkClients::default();
+     let viz = VizSender::over(started.link.clone(), clients.clone());
++    if let Some(presentation) = &presentation {
++        let to_gpu = viz.clone();
++        presentation.connect(Box::new(move |ack| {
++            if to_gpu.send_presentation(ack).is_err() {
++                tracing::trace!("a buffer given back as the GPU process has gone");
++            }
++        }));
++    }
++    let process = started.child.id();
+     // Paused till Viz asks for its ticks, which it can't before it has
+     // heard they come.
+     let vsync = vsync.and_then(|mut vsync| {
+@@ -728,7 +765,11 @@ fn start_gpu_process(
+         output,
+         forwarded_vsync: vsync.is_some(),
+     };
+-    let (child, link) = started.init(&gpu_init, io, GpuChannelHost::new(client, clients))?;
++    let (child, link) = started.init(
++        &gpu_init,
++        io,
++        GpuChannelHost::new(client, clients).presenting(presentation, process),
++    )?;
+     Ok(GpuProcessStarted {
+         viz,
+         running: Running::Process { child, link },
+@@ -886,6 +927,9 @@ struct GpuChannelHost {
+     /// None once Viz has failed.
+     host: Option<viz::FrameSinkManagerClient>,
+     clients: FrameSinkClients,
++    /// PROTOTYPE: what shows the window's buffers, and the GPU process's
++    /// id.
++    presentation: Option<(std::sync::Arc<dyn GpuPresentation>, u32)>,
+ }
+ 
+ impl GpuChannelHost {
+@@ -893,9 +937,19 @@ impl GpuChannelHost {
+         Self {
+             host: Some(host),
+             clients,
++            presentation: None,
+         }
+     }
+ 
++    fn presenting(
++        mut self,
++        presentation: Option<std::sync::Arc<dyn GpuPresentation>>,
++        process: u32,
++    ) -> Self {
++        self.presentation = presentation.map(|presentation| (presentation, process));
++        self
++    }
++
+     /// What the GPU process sent to `destination`, read from `payload` as
+     /// the type the destination takes. An error is a bad message.
+     fn take(&mut self, destination: u32, payload: &mut impl Payload) -> Result<(), BadMessage> {
+@@ -912,6 +966,12 @@ impl GpuChannelHost {
+                     host(msg);
+                 }
+             }
++            to_browser::PRESENTATION => {
++                let msg = payload.decode::<gpu_channel::PresentationMsg>()?;
++                if let Some((presentation, process)) = &self.presentation {
++                    presentation.take(*process, msg);
++                }
++            }
+             to_browser::CLIENT => {
+                 let ToClient { frame_sink_id, msg } = payload.decode::<ToClient>()?;
+                 if self.host.is_none() {
+@@ -1331,6 +1391,7 @@ mod tests {
+                 scale: 1.0,
+                 background: Color::rgba(0, 0, 0, 255),
+                 readback: true,
++                modifiers: gpu_channel::DrmModifiers::NONE,
+             };
+         }
+         host.resize_output(Size::new(30, 20), 2.0).unwrap();
+@@ -1354,6 +1415,7 @@ mod tests {
+                 scale: 2.0,
+                 background: Color::rgba(0, 0, 0, 255),
+                 readback: true,
++                modifiers: gpu_channel::DrmModifiers::NONE,
+             }]
+         );
+         sends_to(&way, &after);
+@@ -1411,6 +1473,7 @@ mod tests {
+             output: GpuOutput::Offscreen(Size::new(3, 2)),
+             vsync: None,
+             fall_back,
++            presentation: None,
+         };
+         let client = || -> viz::FrameSinkManagerClient { std::sync::Arc::new(drop) };
+         assert!(GpuHost::launch(launching(None), init(), client()).is_err());
+@@ -1580,6 +1643,7 @@ mod tests {
+                 scale: 1.0,
+                 background: Color::rgba(0, 0, 0, 255),
+                 readback: true,
++                modifiers: gpu_channel::DrmModifiers::NONE,
+             };
+         }
+         host.resize_output(Size::new(30, 20), 2.0).unwrap();
+@@ -1598,6 +1662,7 @@ mod tests {
+                 scale: 2.0,
+                 background,
+                 readback: true,
++                modifiers: gpu_channel::DrmModifiers::NONE,
+             })
+         );
+     }
+diff --git a/crates/browser/src/lib.rs b/crates/browser/src/lib.rs
+index af49bc79..d30fe247 100644
+--- a/crates/browser/src/lib.rs
++++ b/crates/browser/src/lib.rs
+@@ -86,6 +86,7 @@ pub use dom_storage::{CommitOptions, DomStorageContext, DomStorageLimits, OpenAn
+ pub use frame_tree::{FrameTree, FrameTreeNodeId, MAX_TAB_SRCDOC_BYTES};
+ pub use gpu_host::{
+     CopyOutputCallback, GpuFallBack, GpuHost, GpuHostEvent, GpuHostOutcome, GpuLauncher,
++    GpuPresentation,
+ };
+ pub use gpu_memory::{shared_image_limits, tile_memory_limit};
+ pub use hang_monitor::{HangTimeouts, Overdue};
+diff --git a/crates/browser/tests/it/gpu_process.rs b/crates/browser/tests/it/gpu_process.rs
+index bd33b2cf..f295357d 100644
+--- a/crates/browser/tests/it/gpu_process.rs
++++ b/crates/browser/tests/it/gpu_process.rs
+@@ -159,6 +159,7 @@ fn launching_ticked(
+         output: GpuOutput::Offscreen(size),
+         vsync,
+         fall_back: None,
++        presentation: None,
+     }
+ }
+ 
+@@ -204,6 +205,7 @@ pub(crate) fn launched_falling_back_to(
+         }),
+         output,
+         vsync,
++        presentation: None,
+         fall_back: Some(Box::new(move |_| {
+             Ok(GpuLauncher::Detached {
+                 sent,
+diff --git a/crates/browser/tests/it/renderer_to_gpu_fuzz.rs b/crates/browser/tests/it/renderer_to_gpu_fuzz.rs
+index 3827a2d8..7e037c96 100644
+--- a/crates/browser/tests/it/renderer_to_gpu_fuzz.rs
++++ b/crates/browser/tests/it/renderer_to_gpu_fuzz.rs
+@@ -178,7 +178,7 @@ impl Gpu {
+             endpoint::endpoint(browser_end, gpu_channel::config(true));
+         let (gpu, gpu_endpoint) = endpoint::endpoint(gpu_end, gpu_channel::config(false));
+         let (to_viz, viz) = unbounded();
+-        viz::serve_gpu_channel(&handle, gpu_endpoint, gpu, None, to_viz, None);
++        viz::serve_gpu_channel(&handle, gpu_endpoint, gpu, None, to_viz, None, None);
+         let (told, told_browser) = unbounded();
+         handle.serve(browser_endpoint, Browser(told));
+         let connect = |process| {
+diff --git a/crates/protocol/src/gpu_channel.rs b/crates/protocol/src/gpu_channel.rs
+index 19da912f..9837d18c 100644
+--- a/crates/protocol/src/gpu_channel.rs
++++ b/crates/protocol/src/gpu_channel.rs
+@@ -40,8 +40,11 @@ pub mod to_gpu {
+     pub const VSYNC: u32 = 3;
+     /// [`super::GpuDebug`]: what a debug URL asks of the GPU process.
+     pub const DEBUG: u32 = 4;
++    /// [`super::PresentationAck`]: what the browser did with a buffer the
++    /// GPU process shares.
++    pub const PRESENTATION: u32 = 5;
+     /// How many there are.
+-    pub const COUNT: u32 = 5;
++    pub const COUNT: u32 = 6;
+ }
+ 
+ /// The destinations at the browser's end: what the GPU process's messages
+@@ -52,8 +55,11 @@ pub mod to_browser {
+     /// [`super::ToClient`], for the client of a sink the browser
+     /// registered.
+     pub const CLIENT: u32 = 1;
++    /// [`super::PresentationMsg`]: buffers the GPU process draws the
++    /// window into, for the browser to show.
++    pub const PRESENTATION: u32 = 2;
+     /// How many there are.
+-    pub const COUNT: u32 = 2;
++    pub const COUNT: u32 = 3;
+ }
+ 
+ /// The most bytes of shared memory the browser writes into for the GPU
+@@ -138,9 +144,82 @@ pub enum GpuOutput {
+         scale: f32,
+         background: gfx::Color,
+         readback: bool,
++        /// PROTOTYPE: the layouts (DRM format modifiers) of XRGB8888
++        /// buffers the window's compositor takes; none on macOS.
++        modifiers: DrmModifiers,
+     },
+ }
+ 
++/// PROTOTYPE: the DRM format modifiers a Wayland compositor takes for a
++/// format, the first `len` of `list`.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, MaxWireLen)]
++pub struct DrmModifiers {
++    pub list: [u64; 16],
++    pub len: u8,
++}
++
++impl DrmModifiers {
++    pub const NONE: Self = Self {
++        list: [0; 16],
++        len: 0,
++    };
++
++    pub fn from_slice(modifiers: &[u64]) -> Self {
++        let mut out = Self::NONE;
++        for (slot, modifier) in out.list.iter_mut().zip(modifiers) {
++            *slot = *modifier;
++            out.len = out.len.saturating_add(1);
++        }
++        out
++    }
++
++    pub fn as_slice(&self) -> &[u64] {
++        self.list.get(..usize::from(self.len)).unwrap_or(&self.list)
++    }
++}
++
++/// PROTOTYPE: one plane of a shared buffer, where it is in the buffer's
++/// memory and how far apart its rows are.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, MaxWireLen)]
++pub struct BufferPlane {
++    pub offset: u32,
++    pub stride: u32,
++}
++
++/// PROTOTYPE: a buffer the GPU process made to draw the window into: a
++/// dmabuf, `fd` in the GPU process's descriptor table (the browser takes
++/// its own copy with `pidfd_getfd`), XRGB8888 with `modifier`'s layout.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
++pub struct SharedBuffer {
++    pub id: u32,
++    pub fd: i32,
++    pub size: gfx::Size,
++    pub modifier: u64,
++    pub planes: [BufferPlane; 4],
++    pub plane_count: u8,
++}
++
++/// PROTOTYPE: GPU process -> browser ([`to_browser::PRESENTATION`]).
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
++pub enum PresentationMsg {
++    /// A new buffer, not shown yet.
++    Created(SharedBuffer),
++    /// Show this buffer, which holds a frame finished drawing: the GPU
++    /// process doesn't draw into it again until the browser says
++    /// [`PresentationAck::Released`].
++    Present(u32),
++    /// The buffer is gone: the browser lets go of it once it shows another.
++    Destroyed(u32),
++}
++
++/// PROTOTYPE: browser -> GPU process ([`to_gpu::PRESENTATION`]).
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
++pub enum PresentationAck {
++    /// The compositor no longer reads the buffer: the GPU process may draw
++    /// into it again.
++    Released(u32),
++}
++
+ /// Browser -> GPU process: a [`VizMsg`] as it crosses. A client's end
+ /// stays in the browser, so a sink is registered with its number and its
+ /// process alone; a shared image's pixels are a buffer of the browser's
+diff --git a/crates/protocol/src/viz.rs b/crates/protocol/src/viz.rs
+index 769d3e3b..d4e84921 100644
+--- a/crates/protocol/src/viz.rs
++++ b/crates/protocol/src/viz.rs
+@@ -1679,6 +1679,22 @@ impl VizSender {
+         }
+     }
+ 
++    /// PROTOTYPE: tells the GPU process what the browser did with a buffer
++    /// it shares (`crate::gpu_channel::to_gpu::PRESENTATION`), from any
++    /// thread.
++    pub fn send_presentation(
++        &self,
++        ack: crate::gpu_channel::PresentationAck,
++    ) -> Result<(), SendError> {
++        match &*self.way() {
++            VizWay::Queue(_) => Err(SendError::Refused),
++            VizWay::Channel { link, .. } => {
++                send_over(link, crate::gpu_channel::to_gpu::PRESENTATION, &ack)
++            }
++            VizWay::Gone { .. } => Err(SendError::Gone),
++        }
++    }
++
+     /// Asks the GPU process to do what a debug URL says
+     /// (`crate::gpu_channel::to_gpu::DEBUG`; Chromium's `GpuService`'s
+     /// `Crash` and `Hang`). Viz threads of the browser's are the browser's
+diff --git a/crates/shell/src/lib.rs b/crates/shell/src/lib.rs
+index 7dce010b..1d0bb327 100644
+--- a/crates/shell/src/lib.rs
++++ b/crates/shell/src/lib.rs
+@@ -150,6 +150,7 @@ pub fn gpu_process_launcher(
+     output: protocol::gpu_channel::GpuOutput,
+     vsync: Option<Box<dyn viz::VSyncSource>>,
+     fall_back: Option<browser::GpuFallBack>,
++    presentation: Option<std::sync::Arc<dyn browser::GpuPresentation>>,
+ ) -> browser::GpuLauncher {
+     browser::GpuLauncher::Process {
+         start: Box::new(move || {
+@@ -166,6 +167,7 @@ pub fn gpu_process_launcher(
+         output,
+         vsync,
+         fall_back,
++        presentation,
+     }
+ }
+ 
+diff --git a/crates/shell/src/main.rs b/crates/shell/src/main.rs
+index bdf0fb89..fa1ca039 100644
+--- a/crates/shell/src/main.rs
++++ b/crates/shell/src/main.rs
+@@ -1210,7 +1210,14 @@ fn gpu_process_to_start(
+ fn window_shows_gpu_process() -> Result<(), String> {
+     #[cfg(target_os = "macos")]
+     return viz_platform::macos::remote_layer_api_supported();
+-    #[cfg(not(target_os = "macos"))]
++    // PROTOTYPE: a Wayland window, whose compositor takes dmabufs.
++    #[cfg(target_os = "linux")]
++    return if std::env::var_os("WAYLAND_DISPLAY").is_some() {
++        Ok(())
++    } else {
++        Err("only a Wayland window can show another process's drawing".to_owned())
++    };
++    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+     Err("this platform's window can't show another process's drawing yet".to_owned())
+ }
+ 
+diff --git a/crates/shell/src/window.rs b/crates/shell/src/window.rs
+index daad255f..d8e701dd 100644
+--- a/crates/shell/src/window.rs
++++ b/crates/shell/src/window.rs
+@@ -22,7 +22,7 @@ use crossbeam_channel::unbounded;
+ use gfx::{PointF, RectF, Size};
+ use protocol::TabId;
+ use protocol::automation::{Message, WindowState};
+-#[cfg(target_os = "macos")]
++#[cfg(any(target_os = "macos", target_os = "linux"))]
+ use protocol::gpu_channel::GpuOutput;
+ use protocol::input::{MouseButton, ScrollDelta, WheelPhase};
+ use protocol::renderer::CursorType;
+@@ -332,7 +332,7 @@ struct App {
+     /// `--gpu-process`, or the platform's default: what Viz's process is
+     /// started from, and whether it falls back.
+     #[cfg_attr(
+-        not(target_os = "macos"),
++        not(any(target_os = "macos", target_os = "linux")),
+         expect(
+             dead_code,
+             reason = "only macOS's window shows what a GPU process draws: elsewhere `main` starts \
+@@ -483,12 +483,31 @@ impl App {
+                 )
+             }
+         };
++        // PROTOTYPE: drawn in a GPU process, the window shows its dmabufs on
++        // a subsurface of its own.
++        #[cfg(target_os = "linux")]
++        let dmabuf_window = match &self.gpu_process {
++            Some(_) => Some(
++                viz_platform::NativeWindowHandles::from_host(window.as_ref())
++                    .map_err(|e| format!("NativeWindowHandles: {e}"))
++                    .and_then(|handles| {
++                        viz_platform::linux::create_wayland_dmabuf_window(
++                            handles,
++                            size,
++                            window.scale_factor(),
++                            initial_backdrop,
++                        )
++                    })
++                    .map_err(|e| format!("show the GPU process's drawing in the window: {e}"))?,
++            ),
++            None => None,
++        };
+         // On Wayland the content goes on a subsurface of the window's with
+         // the compositor's frame callbacks for VSync, both or neither: an
+         // X11 window, or a compositor without what that needs, presents on
+         // the window's own surface, ticked by a software timer.
+         #[cfg(target_os = "linux")]
+-        let wayland = viz_platform::NativeWindowHandles::from_host(window.as_ref())
++        let wayland = dmabuf_window.is_none().then(|| viz_platform::NativeWindowHandles::from_host(window.as_ref())
+             .map_err(|e| format!("NativeWindowHandles: {e}"))
+             .and_then(|handles| {
+                 viz_platform::linux::create_wayland_window(
+@@ -507,22 +526,31 @@ impl App {
+                     "no Wayland subsurface presenter; using the window's own surface and a 60 Hz software timer"
+                 );
+             })
+-            .ok();
++            .ok()).flatten();
+         #[cfg(target_os = "linux")]
+-        let (vsync, wayland_presenter, window_extent): (
++        let (vsync, wayland_presenter, window_extent, dmabuf_host): (
+             Box<dyn viz_platform::VSyncSource>,
+             Option<Box<dyn PlatformPresenter>>,
+             _,
+-        ) = match wayland {
+-            Some(wayland) => (
++            _,
++        ) = match (dmabuf_window, wayland) {
++            (Some(dmabuf), _) => (
++                Box::new(dmabuf.vsync),
++                None,
++                Some(dmabuf.extent),
++                Some((dmabuf.host, dmabuf.modifiers)),
++            ),
++            (None, Some(wayland)) => (
+                 Box::new(wayland.vsync),
+                 Some(Box::new(wayland.presenter)),
+                 Some(wayland.extent),
++                None,
+             ),
+-            None => (
++            (None, None) => (
+                 Box::new(viz_platform::SoftwareVSyncSource::default_60hz()),
+                 None,
+                 None,
++                None,
+             ),
+         };
+         #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+@@ -587,11 +615,12 @@ impl App {
+                     scale: f32_from_f64(window.scale_factor()),
+                     background: initial_backdrop,
+                     readback: automation,
++                    modifiers: protocol::gpu_channel::DrmModifiers::NONE,
+                 };
+                 let fall_back =
+                     falls_back.then(|| window_fall_back(window.clone(), self.proxy.clone()));
+                 (
+-                    shell::gpu_process_launcher(executable, output, Some(vsync), fall_back),
++                    shell::gpu_process_launcher(executable, output, Some(vsync), fall_back, None),
+                     Some(remote_layer),
+                 )
+             }
+@@ -623,16 +652,44 @@ impl App {
+             }
+         };
+         #[cfg(target_os = "linux")]
+-        let presenter: Box<dyn PlatformPresenter> = match wayland_presenter {
+-            Some(presenter) => presenter,
+-            None => make_fallback_presenter(&window, &instance, self.proxy.clone())?,
++        let gpu = match (dmabuf_host, self.gpu_process.clone()) {
++            (Some((host, modifiers)), Some(shell::GpuProcess { executable, .. })) => {
++                let output = GpuOutput::Window {
++                    size,
++                    scale: f32_from_f64(window.scale_factor()),
++                    background: initial_backdrop,
++                    readback: automation,
++                    modifiers: protocol::gpu_channel::DrmModifiers::from_slice(&modifiers),
++                };
++                // PROTOTYPE: with MACHOPO_PROTO_GPU_TIMER the GPU process
++                // ticks itself at 60 Hz; the window's VSync worker still
++                // reads the compositor's releases.
++                let own_timer = std::env::var_os("MACHOPO_PROTO_GPU_TIMER").is_some();
++                let (forwarded, kept) = if own_timer {
++                    (None, Some(vsync))
++                } else {
++                    (Some(vsync), None)
++                };
++                let presentation = Arc::new(DmabufPresentation {
++                    host,
++                    _vsync: std::sync::Mutex::new(kept),
++                });
++                shell::gpu_process_launcher(executable, output, forwarded, None, Some(presentation))
++            }
++            _ => {
++                let presenter: Box<dyn PlatformPresenter> = match wayland_presenter {
++                    Some(presenter) => presenter,
++                    None => make_fallback_presenter(&window, &instance, self.proxy.clone())?,
++                };
++                in_process_gpu(presenter, vsync)
++            }
+         };
+         #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+         let presenter: Box<dyn PlatformPresenter> = {
+             let _ = (initial_backdrop, is_hardware_vsync);
+             make_fallback_presenter(&window, &instance, self.proxy.clone())?
+         };
+-        #[cfg(not(target_os = "macos"))]
++        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+         let gpu = in_process_gpu(presenter, vsync);
+ 
+         let proxy = self.proxy.clone();
+@@ -953,6 +1010,11 @@ impl App {
+                     // Windows and X11 send the request to the system and
+                     // answer `None`, and their `Resized` does this.
+                     running.window_is_now(applied);
++                    viz_platform::proto_resize(
++                        "asked",
++                        size_of(applied).width,
++                        size_of(applied).height,
++                    );
+                     running
+                         .browser
+                         .resize(size_of(applied), f32_from_f64(scale));
+@@ -1045,6 +1107,7 @@ impl ApplicationHandler<ShellEvent> for App {
+             }
+             running.window_is_now(new_size);
+             let resized_to = size_of(new_size);
++            viz_platform::proto_resize("asked", resized_to.width, resized_to.height);
+             running.redraw_gate.on_resized(!resized_to.is_empty());
+             if let Some(done) = self.resized.take() {
+                 running.browser.resize(resized_to, f32_from_f64(scale));
+@@ -1421,6 +1484,54 @@ fn surface_presenter(
+ /// is ticked by a display link of its own (the one that ticked the GPU
+ /// process has stopped). The layer the GPU process drew into goes as the
+ /// way to Viz is no process's any more ([`Running::show_viz`]).
++/// PROTOTYPE: a GPU process's dmabufs shown in a Wayland window.
++#[cfg(target_os = "linux")]
++struct DmabufPresentation {
++    host: viz_platform::linux::DmabufHost,
++    /// The window's VSync, when the GPU process ticks itself: kept for its
++    /// worker, which reads the compositor's releases.
++    _vsync: std::sync::Mutex<Option<Box<dyn viz_platform::VSyncSource>>>,
++}
++
++#[cfg(target_os = "linux")]
++impl browser::GpuPresentation for DmabufPresentation {
++    fn take(&self, process: u32, msg: protocol::gpu_channel::PresentationMsg) {
++        use protocol::gpu_channel::PresentationMsg;
++        match msg {
++            PresentationMsg::Created(buffer) => {
++                let planes: Vec<(u32, u32)> = buffer
++                    .planes
++                    .iter()
++                    .take(usize::from(buffer.plane_count))
++                    .map(|plane| (plane.offset, plane.stride))
++                    .collect();
++                if let Err(error) = self.host.created(
++                    process,
++                    buffer.id,
++                    buffer.fd,
++                    buffer.size,
++                    buffer.modifier,
++                    &planes,
++                ) {
++                    tracing::error!(%error, "a GPU process's buffer can't be shown");
++                }
++            }
++            PresentationMsg::Present(id) => self.host.present(process, id),
++            PresentationMsg::Destroyed(id) => self.host.destroyed(process, id),
++        }
++    }
++
++    fn connect(&self, to_gpu: Box<dyn Fn(protocol::gpu_channel::PresentationAck) + Send + Sync>) {
++        let host = self.host.clone();
++        self.host.connect_release(Box::new(move |process, id| {
++            // One of a GPU process gone goes nowhere.
++            if host.process() == Some(process) {
++                to_gpu(protocol::gpu_channel::PresentationAck::Released(id));
++            }
++        }));
++    }
++}
++
+ #[cfg(target_os = "macos")]
+ fn window_fall_back(
+     window: Arc<Window>,
+@@ -1432,6 +1543,7 @@ fn window_fall_back(
+             scale,
+             background,
+             readback,
++            ..
+         } = *output
+         else {
+             return Err("the GPU process drew no window".to_owned());
+diff --git a/crates/shell/src/windowless.rs b/crates/shell/src/windowless.rs
+index 927cac12..dcc6e625 100644
+--- a/crates/shell/src/windowless.rs
++++ b/crates/shell/src/windowless.rs
+@@ -105,6 +105,7 @@ pub fn start(
+             GpuOutput::Offscreen(size),
+             None,
+             falls_back.then(fall_back),
++            None,
+         ),
+         None => in_this_process(size),
+     };
+diff --git a/crates/shell/tests/it/windowless.rs b/crates/shell/tests/it/windowless.rs
+index f971c0ad..4be819ce 100644
+--- a/crates/shell/tests/it/windowless.rs
++++ b/crates/shell/tests/it/windowless.rs
+@@ -485,9 +485,11 @@ fn a_gpu_process_says_where_it_draws_the_window() {
+             scale: 2.0,
+             background: gfx::Color::WHITE,
+             readback: true,
++            modifiers: protocol::gpu_channel::DrmModifiers::NONE,
+         },
+         None,
+         None,
++        None,
+     );
+     let mut window = BrowserWindow::start(
+         browser_window::Options {
+diff --git a/crates/viz/src/gpu_context.rs b/crates/viz/src/gpu_context.rs
+index c3512110..94b8a108 100644
+--- a/crates/viz/src/gpu_context.rs
++++ b/crates/viz/src/gpu_context.rs
+@@ -419,12 +419,23 @@ impl GpuContext {
+             );
+         }
+ 
+-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
++        let desc = wgpu::DeviceDescriptor {
+             label: Some("viz"),
+             required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+             ..Default::default()
+-        }))
+-        .map_err(|e| format!("request_device failed: {e}"))?;
++        };
++        // PROTOTYPE: a device that exports sync_files, for a GPU process's
++        // dmabufs.
++        #[cfg(target_os = "linux")]
++        let with_sync_file = std::env::var_os("MACHOPO_PROTO_SYNC_FILE")
++            .and_then(|_| viz_platform::linux::request_device_with_sync_file(&adapter, &desc));
++        #[cfg(not(target_os = "linux"))]
++        let with_sync_file: Option<Result<(wgpu::Device, wgpu::Queue), String>> = None;
++        let (device, queue) = match with_sync_file {
++            Some(opened) => opened?,
++            None => pollster::block_on(adapter.request_device(&desc))
++                .map_err(|e| format!("request_device failed: {e}"))?,
++        };
+ 
+         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+             label: Some("viz quad shader"),
+diff --git a/crates/viz/src/viz_main.rs b/crates/viz/src/viz_main.rs
+index a5bfc264..7b5e6c8d 100644
+--- a/crates/viz/src/viz_main.rs
++++ b/crates/viz/src/viz_main.rs
+@@ -70,6 +70,9 @@ struct GpuChannel<P: Platform> {
+     /// takes a display link's: not by its queue, but by a source of its
+     /// VSync's own.
+     vsync: Option<Sender<VSyncTick>>,
++    /// PROTOTYPE: where the buffers the browser gives back go
++    /// (`to_gpu::PRESENTATION`): to the presenter, on `CrGpuMain`.
++    presentation: Option<Sender<u32>>,
+ }
+ 
+ /// Ends this process abnormally, as a crash does (`chrome://gpucrash`'s
+@@ -146,6 +149,15 @@ impl<P: Platform> Handler<P> for GpuChannel<P> {
+                     tracing::trace!("a tick of the browser's display Viz doesn't take");
+                 }
+             }
++            to_gpu::PRESENTATION => {
++                let gpu_channel::PresentationAck::Released(id) =
++                    message.decode::<gpu_channel::PresentationAck>()?;
++                if let Some(presentation) = &self.presentation
++                    && presentation.send(id).is_err()
++                {
++                    tracing::trace!("a buffer given back after the window's renderer went");
++                }
++            }
+             to_gpu::DEBUG => match message.decode::<GpuDebug>()? {
+                 GpuDebug::Crash => {
+                     tracing::warn!("the GPU process crashes, as the browser asked");
+@@ -371,6 +383,7 @@ pub fn serve_gpu_channel<P: Platform>(
+     init: Option<Sender<GpuInit>>,
+     viz: Sender<VizMsg>,
+     vsync: Option<Sender<VSyncTick>>,
++    presentation: Option<Sender<u32>>,
+ ) {
+     io.serve(
+         endpoint,
+@@ -381,6 +394,7 @@ pub fn serve_gpu_channel<P: Platform>(
+             io: io.clone(),
+             renderers: HashMap::new(),
+             vsync,
++            presentation,
+         },
+     );
+ }
+@@ -396,6 +410,15 @@ fn tick_here(tick: gpu_channel::VSyncTick, now: Instant, now_ticks: ipc::TimeTic
+     }
+ }
+ 
++/// What a window's renderer in the GPU process has to tell the browser
++/// besides Viz's messages, and hear from it.
++struct WindowPresentation {
++    #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "PROTOTYPE"))]
++    link: Link<Channel>,
++    #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "PROTOTYPE"))]
++    released: crossbeam_channel::Receiver<u32>,
++}
++
+ /// What Viz draws a browser's window with in the GPU process
+ /// (`GpuOutput::Window`; Chromium's `ImageTransportSurfaceOverlayMac`): on
+ /// `CrGpuMain`, a layer in a context of this process's, whose number the
+@@ -406,7 +429,9 @@ fn window_renderer(
+     scale: f32,
+     background: gfx::Color,
+     readback: bool,
++    _: &[u64],
+     host: &FrameSinkManagerClient,
++    _: WindowPresentation,
+ ) -> Result<WgpuRenderer, String> {
+     let presenter = viz_platform::macos::RemoteLayerPresenter::new(
+         &crate::gpu_context::instance(),
+@@ -421,15 +446,85 @@ fn window_renderer(
+     WgpuRenderer::with_presenter(Box::new(presenter), GpuSharedImages::new())
+ }
+ 
++/// PROTOTYPE: on Linux, dmabufs the browser shows on the window's Wayland
++/// subsurface (Chromium's `GbmSurfacelessWayland`).
++#[cfg(target_os = "linux")]
++fn window_renderer(
++    size: gfx::Size,
++    scale: f32,
++    _: gfx::Color,
++    readback: bool,
++    modifiers: &[u64],
++    _: &FrameSinkManagerClient,
++    presentation: WindowPresentation,
++) -> Result<WgpuRenderer, String> {
++    use viz_platform::linux::{DmabufPresenter, FrameSync, PresenterEvent};
++    let WindowPresentation { link, released } = presentation;
++    let send = Box::new(move |event: PresenterEvent| {
++        let msg = match event {
++            PresenterEvent::Created {
++                id,
++                fd,
++                size,
++                modifier,
++                planes,
++            } => {
++                let mut out = [gpu_channel::BufferPlane::default(); 4];
++                for (slot, plane) in out.iter_mut().zip(&planes) {
++                    *slot = gpu_channel::BufferPlane {
++                        offset: plane.offset,
++                        stride: plane.stride,
++                    };
++                }
++                gpu_channel::PresentationMsg::Created(gpu_channel::SharedBuffer {
++                    id,
++                    fd,
++                    size,
++                    modifier,
++                    planes: out,
++                    plane_count: u8::try_from(planes.len()).unwrap_or(4).min(4),
++                })
++            }
++            PresenterEvent::Present(id) => gpu_channel::PresentationMsg::Present(id),
++            PresenterEvent::Destroyed(id) => gpu_channel::PresentationMsg::Destroyed(id),
++        };
++        send_on(
++            &link,
++            to_browser::PRESENTATION,
++            &msg,
++            "a buffer's message to the browser after the channel",
++        );
++    });
++    let sync = if std::env::var_os("MACHOPO_PROTO_SYNC_FILE").is_some() {
++        FrameSync::SyncFile
++    } else if std::env::var_os("MACHOPO_PROTO_SYNC_NONE").is_some() {
++        FrameSync::None
++    } else {
++        FrameSync::Wait
++    };
++    let presenter = DmabufPresenter::new(
++        size,
++        scale,
++        readback,
++        modifiers.to_vec(),
++        sync,
++        send,
++        released,
++    );
++    WgpuRenderer::with_presenter(Box::new(presenter), GpuSharedImages::new())
++}
++
+ /// Elsewhere a window's output stays in the browser's process: a browser
+ /// that asks for it here is told Viz can't draw.
+-#[cfg(not(target_os = "macos"))]
++#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+ fn window_renderer(
+     _: gfx::Size,
+     _: f32,
+     _: gfx::Color,
+     _: bool,
++    _: &[u64],
+     _: &FrameSinkManagerClient,
++    _: WindowPresentation,
+ ) -> Result<WgpuRenderer, String> {
+     Err("a GPU process draws a browser's window only on macOS".to_owned())
+ }
+@@ -451,6 +546,7 @@ pub fn run_gpu_process(channel: Channel, watchdog: Watchdog) -> GpuExit {
+     // The one first message.
+     let (init, first) = crossbeam_channel::bounded(1);
+     let (ticks, forwarded) = crossbeam_channel::bounded(FORWARDED_TICKS);
++    let (released, released_here) = crossbeam_channel::unbounded();
+     serve_gpu_channel(
+         &io_handle,
+         endpoint,
+@@ -458,6 +554,7 @@ pub fn run_gpu_process(channel: Channel, watchdog: Watchdog) -> GpuExit {
+         Some(init),
+         to_viz,
+         Some(ticks),
++        Some(released),
+     );
+     // Chromium's `Chrome_ChildIOThread`.
+     let Ok(io_thread) = std::thread::Builder::new()
+@@ -540,15 +637,30 @@ pub fn run_gpu_process(channel: Channel, watchdog: Watchdog) -> GpuExit {
+                     scale,
+                     background,
+                     readback,
++                    modifiers,
+                 } => {
+                     let told = Arc::clone(&host);
++                    let presentation = WindowPresentation {
++                        link: link.clone(),
++                        released: released_here,
++                    };
+                     crate::spawn_viz_compositor_thread_watched(
+                         from_browser,
+                         viz,
+                         host,
+                         vsync,
+                         watched,
+-                        move || window_renderer(size, scale, background, readback, &told),
++                        move || {
++                            window_renderer(
++                                size,
++                                scale,
++                                background,
++                                readback,
++                                modifiers.as_slice(),
++                                &told,
++                                presentation,
++                            )
++                        },
+                     )
+                 }
+             };
+@@ -658,7 +770,7 @@ mod tests {
+             let (link, gpu_endpoint) = endpoint::endpoint(gpu_end, gpu_channel::config(false));
+             let (to_viz, viz) = unbounded();
+             let (told, heard) = unbounded();
+-            serve_gpu_channel(&handle, gpu_endpoint, link, None, to_viz, vsync);
++            serve_gpu_channel(&handle, gpu_endpoint, link, None, to_viz, vsync, None);
+             handle.serve(
+                 browser_endpoint,
+                 Hears {
+diff --git a/crates/viz_platform/Cargo.toml b/crates/viz_platform/Cargo.toml
+index a721e38b..c7332859 100644
+--- a/crates/viz_platform/Cargo.toml
++++ b/crates/viz_platform/Cargo.toml
+@@ -26,7 +26,10 @@ wgpu.workspace = true
+ windows.workspace = true
+ 
+ [target.'cfg(target_os = "linux")'.dependencies]
+-rustix.workspace = true
++# PROTOTYPE: dmabufs on wgpu's Vulkan device.
++ash = "0.38"
++libc.workspace = true
++rustix = { workspace = true, features = ["process"] }
+ wayland-backend.workspace = true
+ wayland-client.workspace = true
+ wayland-protocols.workspace = true
+diff --git a/crates/viz_platform/src/lib.rs b/crates/viz_platform/src/lib.rs
+index 2e77586d..e45c9ba6 100644
+--- a/crates/viz_platform/src/lib.rs
++++ b/crates/viz_platform/src/lib.rs
+@@ -59,3 +59,23 @@ pub use vsync::{
+     refresh_interval_from_dwm_timing, refresh_interval_from_hz,
+     refresh_interval_from_presentation_feedback, smooth_measured_interval,
+ };
++
++/// PROTOTYPE: now, in ns since the Unix epoch: the same clock in every
++/// process, for timing a resize across them.
++pub fn proto_now_ns() -> u64 {
++    std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
++}
++
++/// PROTOTYPE: logs a step of a resize, for `drive_resize.py`.
++pub fn proto_resize(step: &str, width: u32, height: u32) {
++    tracing::info!("PROTO_RESIZE {step} {width} {height} {}", proto_now_ns());
++}
++
++/// PROTOTYPE: logs a frame's step (`drawn`: Viz has submitted it and the
++/// presenter has it; `committed`: the window's surface is committed with
++/// it), for `anim_cpu_linux.py`.
++pub fn proto_frame(step: &str) {
++    tracing::info!("PROTO_FRAME {step} {}", proto_now_ns());
++}
+diff --git a/crates/viz_platform/src/linux/dmabuf.rs b/crates/viz_platform/src/linux/dmabuf.rs
+new file mode 100644
+index 00000000..f9374040
+--- /dev/null
++++ b/crates/viz_platform/src/linux/dmabuf.rs
+@@ -0,0 +1,1068 @@
++//! PROTOTYPE: Viz in a GPU process draws a Wayland window's frames into
++//! dmabufs it allocates with Vulkan on wgpu's device and shares with the
++//! browser, which shows them on the window's content subsurface (Chromium's
++//! `GbmSurfacelessWayland` and `WaylandBufferManagerGpu`; the browser's side
++//! is `WaylandBufferManagerHost`).
++//!
++//! Each buffer goes to the compositor (Vulkan's foreign queue family) when it
++//! is presented and comes back when the browser says the compositor let go of
++//! it (`wl_buffer.release`). Three at most, as Chromium's.
++
++use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
++use std::sync::Mutex;
++use std::time::{Duration, Instant};
++
++use ash::vk;
++use crossbeam_channel::{Receiver, RecvTimeoutError};
++use gfx::{Color, Size};
++
++use crate::presenter::{FrameTarget, PlatformPresenter, PresentError, sanitize_scale};
++
++/// One plane of an exported buffer.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct ExportedPlane {
++    pub offset: u32,
++    pub stride: u32,
++}
++
++/// What the presenter tells the browser.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum PresenterEvent {
++    /// A new buffer: `fd` is the dmabuf in this process's table, open until
++    /// the buffer is destroyed.
++    Created {
++        id: u32,
++        fd: RawFd,
++        size: Size,
++        modifier: u64,
++        planes: Vec<ExportedPlane>,
++    },
++    Present(u32),
++    Destroyed(u32),
++}
++
++/// How the compositor learns a frame is finished.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum FrameSync {
++    /// This process waits for the GPU before it says the frame is there.
++    Wait,
++    /// A sync_file of the frame's last submission goes into the dmabuf
++    /// (`DMA_BUF_IOCTL_IMPORT_SYNC_FILE`): the compositor's reads wait for
++    /// it, and this process doesn't.
++    SyncFile,
++    /// Neither: a control, to see what a frame the compositor reads
++    /// before it is finished looks like.
++    None,
++}
++
++const MAX_BUFFERS: usize = 3;
++/// How long a frame waits for a buffer to come back before it is skipped.
++const WAIT_FOR_RELEASE: Duration = Duration::from_millis(100);
++
++const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
++
++const DMA_BUF_SYNC_WRITE: u32 = 2;
++/// `_IOWR('b', 2, struct dma_buf_export_sync_file)`.
++const DMA_BUF_IOCTL_EXPORT_SYNC_FILE: libc::c_ulong = 0xC008_6202;
++/// `_IOW('b', 3, struct dma_buf_import_sync_file)`.
++const DMA_BUF_IOCTL_IMPORT_SYNC_FILE: libc::c_ulong = 0x4008_6203;
++
++#[repr(C)]
++struct DmaBufSyncFile {
++    flags: u32,
++    fd: i32,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum BufferState {
++    /// Ours: free to draw into.
++    Free,
++    /// The frame being drawn now.
++    Drawing,
++    /// With the browser and the compositor, until released.
++    Shown,
++}
++
++struct DmabufBuffer {
++    id: u32,
++    texture: wgpu::Texture,
++    image: vk::Image,
++    fd: OwnedFd,
++    size: Size,
++    state: BufferState,
++    /// Handed to the foreign queue before: drawing into it again starts
++    /// by taking it back.
++    foreign: bool,
++    /// When the browser was told to show it, last.
++    presented_at: Option<Instant>,
++}
++
++/// What of wgpu's Vulkan device the barriers and exports need.
++struct VulkanDevice {
++    device: wgpu::Device,
++    raw: ash::Device,
++    instance: ash::Instance,
++    physical: vk::PhysicalDevice,
++    queue_family: u32,
++    semaphore_fd: Option<ash::khr::external_semaphore_fd::Device>,
++}
++
++#[derive(Debug, Default)]
++struct Stats {
++    presents: u64,
++    waited: Duration,
++    max_waited: Duration,
++    release_waits: u64,
++    release_waited: Duration,
++    read_fence_waited: Duration,
++    skipped: u64,
++    /// Presents whose dmabuf had a write fence not signalled yet as the
++    /// browser was told.
++    pending_at_present: u64,
++    releases: u64,
++    shown_for: Duration,
++    max_shown_for: Duration,
++}
++
++/// [`PlatformPresenter`] for a Wayland window drawn in a GPU process.
++pub struct DmabufPresenter {
++    vulkan: Option<VulkanDevice>,
++    buffers: Vec<DmabufBuffer>,
++    next_id: u32,
++    requested_size: Size,
++    scale: f32,
++    readback: bool,
++    /// The compositor's modifiers for XRGB8888; empty means it said none
++    /// (implicit layouts only).
++    modifiers: Vec<u64>,
++    sync: FrameSync,
++    send: Box<dyn Fn(PresenterEvent) + Send>,
++    released: Receiver<u32>,
++    stats: Stats,
++    stats_since: Instant,
++}
++
++impl DmabufPresenter {
++    pub fn new(
++        size: Size,
++        scale: f32,
++        readback: bool,
++        modifiers: Vec<u64>,
++        sync: FrameSync,
++        send: Box<dyn Fn(PresenterEvent) + Send>,
++        released: Receiver<u32>,
++    ) -> Self {
++        Self {
++            vulkan: None,
++            buffers: Vec::new(),
++            next_id: 1,
++            requested_size: Size::new(size.width.max(1), size.height.max(1)),
++            scale: sanitize_scale(scale),
++            readback,
++            modifiers,
++            sync,
++            send,
++            released,
++            stats: Stats::default(),
++            stats_since: Instant::now(),
++        }
++    }
++
++    fn take_released(&mut self, id: u32) {
++        if let Some(buffer) = self.buffers.iter_mut().find(|b| b.id == id)
++            && buffer.state == BufferState::Shown
++        {
++            buffer.state = BufferState::Free;
++            if let Some(at) = buffer.presented_at.take() {
++                let shown_for = at.elapsed();
++                self.stats.releases = self.stats.releases.saturating_add(1);
++                self.stats.shown_for += shown_for;
++                self.stats.max_shown_for = self.stats.max_shown_for.max(shown_for);
++            }
++        }
++        // One of an old size goes as soon as it is back.
++        let size = self.requested_size;
++        let send = &self.send;
++        self.buffers.retain(|b| {
++            let keep = b.size == size || b.state != BufferState::Free;
++            if !keep {
++                send(PresenterEvent::Destroyed(b.id));
++            }
++            keep
++        });
++    }
++
++    fn drain_released(&mut self) {
++        while let Ok(id) = self.released.try_recv() {
++            self.take_released(id);
++        }
++    }
++
++    /// A free buffer of the size asked for: one there is, a new one, or
++    /// one that comes back in time.
++    fn free_buffer(&mut self) -> Result<usize, PresentError> {
++        let deadline = Instant::now() + WAIT_FOR_RELEASE;
++        loop {
++            self.drain_released();
++            if let Some(index) = self
++                .buffers
++                .iter()
++                .position(|b| b.state == BufferState::Free && b.size == self.requested_size)
++            {
++                return Ok(index);
++            }
++            if self.buffers.len() < MAX_BUFFERS {
++                return self.create_buffer();
++            }
++            let asked = Instant::now();
++            match self
++                .released
++                .recv_timeout(deadline.saturating_duration_since(asked))
++            {
++                Ok(id) => {
++                    self.stats.release_waits = self.stats.release_waits.saturating_add(1);
++                    self.stats.release_waited += asked.elapsed();
++                    self.take_released(id);
++                }
++                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
++                    self.stats.skipped = self.stats.skipped.saturating_add(1);
++                    return Err(PresentError::SkipFrame);
++                }
++            }
++        }
++    }
++
++    fn create_buffer(&mut self) -> Result<usize, PresentError> {
++        let vulkan = self.vulkan.as_ref().ok_or(PresentError::SkipFrame)?;
++        let size = self.requested_size;
++        // SAFETY: the handles are wgpu's device's, which `vulkan.device`
++        // keeps alive; the image is handed to wgpu, which destroys it and
++        // frees its memory with the texture.
++        let exported =
++            unsafe { export(vulkan, size, &self.modifiers, self.readback) }.map_err(|err| {
++                tracing::error!(%err, ?size, "viz_platform: can't make a dmabuf to draw into");
++                PresentError::SkipFrame
++            })?;
++        let id = self.next_id;
++        self.next_id = self.next_id.wrapping_add(1).max(1);
++        tracing::info!(
++            id,
++            ?size,
++            modifier = format_args!("{:#x}", exported.modifier),
++            planes = ?exported.planes,
++            "viz_platform: made a dmabuf to draw into"
++        );
++        (self.send)(PresenterEvent::Created {
++            id,
++            fd: exported.fd.as_raw_fd(),
++            size,
++            modifier: exported.modifier,
++            planes: exported.planes,
++        });
++        self.buffers.push(DmabufBuffer {
++            id,
++            texture: exported.texture,
++            image: exported.image,
++            fd: exported.fd,
++            size,
++            state: BufferState::Free,
++            foreign: false,
++            presented_at: None,
++        });
++        Ok(self.buffers.len().saturating_sub(1))
++    }
++
++    fn log_stats(&mut self) {
++        if self.stats_since.elapsed() < Duration::from_secs(5) {
++            return;
++        }
++        let s = &self.stats;
++        let presents = s.presents.max(1);
++        tracing::info!(
++            presents = s.presents,
++            sync = ?self.sync,
++            mean_wait_us = s.waited.as_micros() / u128::from(presents),
++            max_wait_us = s.max_waited.as_micros(),
++            release_waits = s.release_waits,
++            release_waited_ms = s.release_waited.as_millis(),
++            read_fence_waited_us = s.read_fence_waited.as_micros(),
++            skipped = s.skipped,
++            pending_at_present = s.pending_at_present,
++            mean_shown_us = s.shown_for.as_micros() / u128::from(s.releases.max(1)),
++            max_shown_us = s.max_shown_for.as_micros(),
++            buffers = self.buffers.len(),
++            "viz_platform: PROTOTYPE dmabuf presents"
++        );
++        self.stats = Stats::default();
++        self.stats_since = Instant::now();
++    }
++}
++
++impl PlatformPresenter for DmabufPresenter {
++    fn compatible_surface(&self) -> Option<&wgpu::Surface<'static>> {
++        None
++    }
++
++    fn configure_for_device(
++        &mut self,
++        _adapter: &wgpu::Adapter,
++        device: &wgpu::Device,
++        _queue: &wgpu::Queue,
++        _submit_lock: &Mutex<()>,
++    ) -> Result<(), String> {
++        // A new device: the old one's buffers are gone with it.
++        for buffer in self.buffers.drain(..) {
++            (self.send)(PresenterEvent::Destroyed(buffer.id));
++        }
++        // SAFETY: only the handles are read; `device` keeps them alive and
++        // is kept with them.
++        let vulkan = unsafe {
++            let hal = device
++                .as_hal::<wgpu::hal::api::Vulkan>()
++                .ok_or("a GPU process draws a Wayland window only with Vulkan")?;
++            let raw = hal.raw_device().clone();
++            let instance = hal.shared_instance().raw_instance().clone();
++            let semaphore_fd = hal
++                .enabled_device_extensions()
++                .contains(&ash::khr::external_semaphore_fd::NAME)
++                .then(|| ash::khr::external_semaphore_fd::Device::new(&instance, &raw));
++            VulkanDevice {
++                device: device.clone(),
++                physical: hal.raw_physical_device(),
++                queue_family: hal.queue_family_index(),
++                raw,
++                instance,
++                semaphore_fd,
++            }
++        };
++        if self.sync == FrameSync::SyncFile && vulkan.semaphore_fd.is_none() {
++            tracing::warn!(
++                "viz_platform: the device has no VK_KHR_external_semaphore_fd: waiting for frames instead"
++            );
++            self.sync = FrameSync::Wait;
++        }
++        tracing::info!(sync = ?self.sync, modifiers = self.modifiers.len(), "viz_platform: PROTOTYPE dmabuf presenter");
++        self.vulkan = Some(vulkan);
++        Ok(())
++    }
++
++    fn resize(&mut self, size: Size, scale: f32) {
++        if scale.is_finite() && scale > 0.0 {
++            self.scale = scale;
++        }
++        if size.is_empty() {
++            return;
++        }
++        crate::proto_resize("resized", size.width, size.height);
++        self.requested_size = size;
++        // Free ones of the old size go now, the others as they come back.
++        let send = &self.send;
++        self.buffers.retain(|b| {
++            let keep = b.size == size || b.state != BufferState::Free;
++            if !keep {
++                send(PresenterEvent::Destroyed(b.id));
++            }
++            keep
++        });
++    }
++
++    fn set_background_color(&mut self, _color: Color) {
++        // The backdrop is the browser's, on the window's own surface.
++    }
++
++    fn size(&self) -> Size {
++        self.requested_size
++    }
++
++    fn scale(&self) -> f32 {
++        self.scale
++    }
++
++    fn format(&self) -> wgpu::TextureFormat {
++        wgpu::TextureFormat::Bgra8Unorm
++    }
++
++    fn supports_readback(&self) -> bool {
++        self.readback
++    }
++
++    fn acquire_target(
++        &mut self,
++        device: &wgpu::Device,
++        queue: &wgpu::Queue,
++        submit_lock: &Mutex<()>,
++    ) -> Result<FrameTarget, PresentError> {
++        let index = self.free_buffer()?;
++        let Some(buffer) = self.buffers.get_mut(index) else {
++            return Err(PresentError::SkipFrame);
++        };
++        if buffer.foreign {
++            // The compositor's reads of it may still be running: the GPU
++            // waits for them before it writes (what implicit sync would
++            // have done).
++            let asked = Instant::now();
++            wait_for_readers(&buffer.fd);
++            self.stats.read_fence_waited += asked.elapsed();
++            let Some(vulkan) = &self.vulkan else {
++                return Err(PresentError::SkipFrame);
++            };
++            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
++                label: Some("dmabuf acquire"),
++            });
++            // SAFETY: the barrier is recorded into the command buffer wgpu
++            // opened for this encoder; the image is the buffer's, alive.
++            unsafe { record_barrier(&mut encoder, vulkan, buffer.image, Transfer::Acquire) };
++            let _submitting = submit_lock.lock().unwrap_or_else(|e| e.into_inner());
++            queue.submit([encoder.finish()]);
++            buffer.foreign = false;
++        }
++        buffer.state = BufferState::Drawing;
++        Ok(FrameTarget::Texture(buffer.texture.clone()))
++    }
++
++    fn present(&mut self, queue: &wgpu::Queue, target: FrameTarget) {
++        let FrameTarget::Texture(_) = target else {
++            return;
++        };
++        crate::proto_frame("drawn");
++        let Some(buffer) = self
++            .buffers
++            .iter_mut()
++            .find(|b| b.state == BufferState::Drawing)
++        else {
++            return;
++        };
++        let Some(vulkan) = &self.vulkan else {
++            return;
++        };
++        let device = &vulkan.device;
++        // wgpu's last use of it may have been a copy: back to a colour
++        // attachment first, so the release barrier's layout is the one it
++        // has.
++        let mut transition = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
++            label: Some("dmabuf to colour target"),
++        });
++        transition.transition_resources(
++            std::iter::empty(),
++            [wgpu::TextureTransition {
++                texture: &buffer.texture,
++                selector: None,
++                state: wgpu::TextureUses::COLOR_TARGET,
++            }]
++            .into_iter(),
++        );
++        let mut release = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
++            label: Some("dmabuf release"),
++        });
++        // SAFETY: as in `acquire_target`.
++        unsafe { record_barrier(&mut release, vulkan, buffer.image, Transfer::Release) };
++        let semaphore = match self.sync {
++            FrameSync::SyncFile => {
++                // SAFETY: the semaphore is made on wgpu's device and
++                // signalled by the next submission of wgpu's queue.
++                match unsafe { signal_exportable_semaphore(vulkan, queue) } {
++                    Ok(semaphore) => Some(semaphore),
++                    Err(err) => {
++                        tracing::warn!(%err, "viz_platform: no exportable semaphore");
++                        None
++                    }
++                }
++            }
++            FrameSync::Wait | FrameSync::None => None,
++        };
++        let index = queue.submit([transition.finish(), release.finish()]);
++        let asked = Instant::now();
++        let synced = semaphore.and_then(|semaphore| {
++            // SAFETY: the semaphore was signalled by the submission just
++            // made; exporting a SYNC_FD has the fd take its payload.
++            let fd = unsafe { export_sync_file(vulkan, semaphore) };
++            match fd {
++                Ok(fd) => import_into_dmabuf(&buffer.fd, &fd)
++                    .map_err(|err| tracing::warn!(%err, "viz_platform: IMPORT_SYNC_FILE"))
++                    .ok(),
++                Err(err) => {
++                    tracing::warn!(%err, "viz_platform: vkGetSemaphoreFdKHR");
++                    None
++                }
++            }
++        });
++        if synced.is_none() && self.sync != FrameSync::None {
++            if let Err(err) = device.poll(wgpu::PollType::Wait {
++                submission_index: Some(index),
++                timeout: Some(Duration::from_secs(1)),
++            }) {
++                tracing::warn!(%err, "viz_platform: waiting for a frame to finish");
++            }
++        }
++        let waited = asked.elapsed();
++        self.stats.presents = self.stats.presents.saturating_add(1);
++        self.stats.waited += waited;
++        self.stats.max_waited = self.stats.max_waited.max(waited);
++        if writer_pending(&buffer.fd) {
++            self.stats.pending_at_present = self.stats.pending_at_present.saturating_add(1);
++        }
++        buffer.state = BufferState::Shown;
++        buffer.foreign = true;
++        buffer.presented_at = Some(Instant::now());
++        let id = buffer.id;
++        (self.send)(PresenterEvent::Present(id));
++        self.log_stats();
++    }
++}
++
++impl Drop for DmabufPresenter {
++    fn drop(&mut self) {
++        for buffer in &self.buffers {
++            (self.send)(PresenterEvent::Destroyed(buffer.id));
++        }
++    }
++}
++
++struct Exported {
++    texture: wgpu::Texture,
++    image: vk::Image,
++    fd: OwnedFd,
++    modifier: u64,
++    planes: Vec<ExportedPlane>,
++}
++
++/// The modifiers of B8G8R8A8_UNORM a colour attachment of `size` can have
++/// here, with their planes, that the compositor takes too.
++unsafe fn usable_modifiers(
++    vulkan: &VulkanDevice,
++    size: Size,
++    usage: vk::ImageUsageFlags,
++    compositor: &[u64],
++) -> Vec<(u64, u32)> {
++    let instance = &vulkan.instance;
++    let mut list = vk::DrmFormatModifierPropertiesListEXT::default();
++    let mut properties = vk::FormatProperties2::default().push_next(&mut list);
++    // SAFETY: the caller's.
++    unsafe {
++        instance.get_physical_device_format_properties2(
++            vulkan.physical,
++            vk::Format::B8G8R8A8_UNORM,
++            &mut properties,
++        );
++    }
++    let count = usize::try_from(list.drm_format_modifier_count).unwrap_or(0);
++    let mut modifiers = vec![vk::DrmFormatModifierPropertiesEXT::default(); count];
++    let mut list = vk::DrmFormatModifierPropertiesListEXT::default()
++        .drm_format_modifier_properties(&mut modifiers);
++    let mut properties = vk::FormatProperties2::default().push_next(&mut list);
++    // SAFETY: the caller's.
++    unsafe {
++        instance.get_physical_device_format_properties2(
++            vulkan.physical,
++            vk::Format::B8G8R8A8_UNORM,
++            &mut properties,
++        );
++    }
++    modifiers
++        .iter()
++        .filter(|m| {
++            m.drm_format_modifier_tiling_features
++                .contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT)
++        })
++        .filter(|m| compositor.is_empty() || compositor.contains(&m.drm_format_modifier))
++        .filter(|m| {
++            // Not every layout takes every size (RADV's compressed ones
++            // stop at 2560 px here): ask for this one.
++            let mut modifier_info = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
++                .drm_format_modifier(m.drm_format_modifier)
++                .sharing_mode(vk::SharingMode::EXCLUSIVE);
++            let mut external = vk::PhysicalDeviceExternalImageFormatInfo::default()
++                .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
++            let info = vk::PhysicalDeviceImageFormatInfo2::default()
++                .format(vk::Format::B8G8R8A8_UNORM)
++                .ty(vk::ImageType::TYPE_2D)
++                .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
++                .usage(usage)
++                .push_next(&mut modifier_info)
++                .push_next(&mut external);
++            let mut external_properties = vk::ExternalImageFormatProperties::default();
++            let mut out = vk::ImageFormatProperties2::default().push_next(&mut external_properties);
++            // SAFETY: the caller's.
++            let supported = unsafe {
++                instance.get_physical_device_image_format_properties2(
++                    vulkan.physical,
++                    &info,
++                    &mut out,
++                )
++            };
++            let max = out.image_format_properties.max_extent;
++            supported.is_ok()
++                && max.width >= size.width
++                && max.height >= size.height
++                && external_properties
++                    .external_memory_properties
++                    .external_memory_features
++                    .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
++        })
++        .map(|m| (m.drm_format_modifier, m.drm_format_modifier_plane_count))
++        .collect()
++}
++
++/// A B8G8R8A8_UNORM image of `size` with a layout the compositor takes, in
++/// memory of its own exported as a dmabuf, and wgpu's texture of it.
++unsafe fn export(
++    vulkan: &VulkanDevice,
++    size: Size,
++    compositor: &[u64],
++    readback: bool,
++) -> Result<Exported, String> {
++    let raw = &vulkan.raw;
++    let instance = &vulkan.instance;
++    let mut usage = vk::ImageUsageFlags::COLOR_ATTACHMENT;
++    let mut wgpu_usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
++    let mut hal_usage = wgpu::TextureUses::COLOR_TARGET;
++    if readback {
++        usage |= vk::ImageUsageFlags::TRANSFER_SRC;
++        wgpu_usage |= wgpu::TextureUsages::COPY_SRC;
++        hal_usage |= wgpu::TextureUses::COPY_SRC;
++    }
++    // SAFETY: the caller's.
++    let candidates = unsafe { usable_modifiers(vulkan, size, usage, compositor) };
++    let modifiers: Vec<u64> = candidates
++        .iter()
++        .map(|m| m.0)
++        .filter(|m| *m != DRM_FORMAT_MOD_INVALID)
++        .collect();
++    if modifiers.is_empty() {
++        return Err(format!(
++            "no layout of B8G8R8A8 this device draws into and the compositor takes, at {size:?}"
++        ));
++    }
++    let mut list =
++        vk::ImageDrmFormatModifierListCreateInfoEXT::default().drm_format_modifiers(&modifiers);
++    // PROTOTYPE: with LINEAR alone (llvmpipe), rows 256 bytes apart, as
++    // amdgpu takes them (MACHOPO_PROTO_ALIGN_LINEAR).
++    let aligned_pitch = u64::from(size.width)
++        .saturating_mul(4)
++        .next_multiple_of(256);
++    let explicit_layout = [vk::SubresourceLayout {
++        offset: 0,
++        size: aligned_pitch.saturating_mul(u64::from(size.height)),
++        row_pitch: aligned_pitch,
++        array_pitch: 0,
++        depth_pitch: 0,
++    }];
++    let mut explicit = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
++        .drm_format_modifier(0)
++        .plane_layouts(&explicit_layout);
++    let explicit_linear =
++        modifiers == [0] && std::env::var_os("MACHOPO_PROTO_ALIGN_LINEAR").is_some();
++    let mut external = vk::ExternalMemoryImageCreateInfo::default()
++        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
++    let info = vk::ImageCreateInfo::default()
++        .image_type(vk::ImageType::TYPE_2D)
++        .format(vk::Format::B8G8R8A8_UNORM)
++        .extent(vk::Extent3D {
++            width: size.width,
++            height: size.height,
++            depth: 1,
++        })
++        .mip_levels(1)
++        .array_layers(1)
++        .samples(vk::SampleCountFlags::TYPE_1)
++        .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
++        .usage(usage)
++        .sharing_mode(vk::SharingMode::EXCLUSIVE)
++        .initial_layout(vk::ImageLayout::UNDEFINED)
++        .push_next(&mut external);
++    let info = if explicit_linear {
++        info.push_next(&mut explicit)
++    } else {
++        info.push_next(&mut list)
++    };
++    // SAFETY: the caller's; every handle made here is destroyed on the way
++    // out of a failure, or handed to wgpu.
++    unsafe {
++        let image = raw
++            .create_image(&info, None)
++            .map_err(|e| format!("vkCreateImage: {e}"))?;
++        let requirements = raw.get_image_memory_requirements(image);
++        let memory_types = instance.get_physical_device_memory_properties(vulkan.physical);
++        let types = memory_types
++            .memory_types
++            .get(..usize::try_from(memory_types.memory_type_count).unwrap_or(0))
++            .unwrap_or(&[]);
++        let allowed = |i: usize| requirements.memory_type_bits & (1u32 << i) != 0;
++        let Some(type_index) = types
++            .iter()
++            .enumerate()
++            .position(|(i, t)| {
++                allowed(i)
++                    && t.property_flags
++                        .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
++            })
++            .or_else(|| (0..types.len()).find(|&i| allowed(i)))
++        else {
++            raw.destroy_image(image, None);
++            return Err("no memory type for the image".to_owned());
++        };
++        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
++        let mut export = vk::ExportMemoryAllocateInfo::default()
++            .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
++        let alloc = vk::MemoryAllocateInfo::default()
++            .allocation_size(requirements.size)
++            .memory_type_index(u32::try_from(type_index).unwrap_or(0))
++            .push_next(&mut dedicated)
++            .push_next(&mut export);
++        let memory = match raw.allocate_memory(&alloc, None) {
++            Ok(memory) => memory,
++            Err(e) => {
++                raw.destroy_image(image, None);
++                return Err(format!("vkAllocateMemory: {e}"));
++            }
++        };
++        let fail = |what: String| {
++            raw.destroy_image(image, None);
++            raw.free_memory(memory, None);
++            what
++        };
++        raw.bind_image_memory(image, memory, 0)
++            .map_err(|e| fail(format!("vkBindImageMemory: {e}")))?;
++        let modifier_fn = ash::ext::image_drm_format_modifier::Device::new(instance, raw);
++        let mut properties = vk::ImageDrmFormatModifierPropertiesEXT::default();
++        modifier_fn
++            .get_image_drm_format_modifier_properties(image, &mut properties)
++            .map_err(|e| fail(format!("vkGetImageDrmFormatModifierPropertiesEXT: {e}")))?;
++        let modifier = properties.drm_format_modifier;
++        let plane_count = candidates
++            .iter()
++            .find(|m| m.0 == modifier)
++            .map_or(1, |m| m.1);
++        let aspects = [
++            vk::ImageAspectFlags::MEMORY_PLANE_0_EXT,
++            vk::ImageAspectFlags::MEMORY_PLANE_1_EXT,
++            vk::ImageAspectFlags::MEMORY_PLANE_2_EXT,
++            vk::ImageAspectFlags::MEMORY_PLANE_3_EXT,
++        ];
++        let planes = aspects
++            .iter()
++            .take(usize::try_from(plane_count).unwrap_or(1))
++            .map(|aspect| {
++                let layout = raw.get_image_subresource_layout(
++                    image,
++                    vk::ImageSubresource {
++                        aspect_mask: *aspect,
++                        mip_level: 0,
++                        array_layer: 0,
++                    },
++                );
++                ExportedPlane {
++                    offset: u32::try_from(layout.offset).unwrap_or(u32::MAX),
++                    stride: u32::try_from(layout.row_pitch).unwrap_or(u32::MAX),
++                }
++            })
++            .collect();
++        let fd_fn = ash::khr::external_memory_fd::Device::new(instance, raw);
++        let fd = fd_fn
++            .get_memory_fd(
++                &vk::MemoryGetFdInfoKHR::default()
++                    .memory(memory)
++                    .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT),
++            )
++            .map_err(|e| fail(format!("vkGetMemoryFdKHR: {e}")))?;
++        let fd = OwnedFd::from_raw_fd(fd);
++        let extent = wgpu::Extent3d {
++            width: size.width,
++            height: size.height,
++            depth_or_array_layers: 1,
++        };
++        let hal = vulkan
++            .device
++            .as_hal::<wgpu::hal::api::Vulkan>()
++            .ok_or_else(|| fail("not a Vulkan device".to_owned()))?;
++        let hal_texture = hal.texture_from_raw(
++            image,
++            &wgpu::hal::TextureDescriptor {
++                label: Some("viz dmabuf"),
++                size: extent,
++                mip_level_count: 1,
++                sample_count: 1,
++                dimension: wgpu::TextureDimension::D2,
++                format: wgpu::TextureFormat::Bgra8Unorm,
++                usage: hal_usage,
++                memory_flags: wgpu::hal::MemoryFlags::empty(),
++                view_formats: vec![],
++            },
++            None,
++            wgpu::hal::vulkan::TextureMemory::Dedicated(memory),
++        );
++        drop(hal);
++        let texture = vulkan
++            .device
++            .create_texture_from_hal::<wgpu::hal::api::Vulkan>(
++                hal_texture,
++                &wgpu::TextureDescriptor {
++                    label: Some("viz dmabuf"),
++                    size: extent,
++                    mip_level_count: 1,
++                    sample_count: 1,
++                    dimension: wgpu::TextureDimension::D2,
++                    format: wgpu::TextureFormat::Bgra8Unorm,
++                    usage: wgpu_usage,
++                    view_formats: &[],
++                },
++                wgpu::TextureUses::UNINITIALIZED,
++            );
++        Ok(Exported {
++            texture,
++            image,
++            fd,
++            modifier,
++            planes,
++        })
++    }
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum Transfer {
++    /// To the compositor, after the frame.
++    Release,
++    /// Back from it, before the next.
++    Acquire,
++}
++
++/// Records the queue family ownership transfer of `image` into `encoder`'s
++/// own command buffer.
++unsafe fn record_barrier(
++    encoder: &mut wgpu::CommandEncoder,
++    vulkan: &VulkanDevice,
++    image: vk::Image,
++    transfer: Transfer,
++) {
++    let range = vk::ImageSubresourceRange {
++        aspect_mask: vk::ImageAspectFlags::COLOR,
++        base_mip_level: 0,
++        level_count: 1,
++        base_array_layer: 0,
++        layer_count: 1,
++    };
++    let (barrier, src_stage, dst_stage) = match transfer {
++        Transfer::Release => (
++            vk::ImageMemoryBarrier::default()
++                .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
++                .dst_access_mask(vk::AccessFlags::empty())
++                .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
++                .new_layout(vk::ImageLayout::GENERAL)
++                .src_queue_family_index(vulkan.queue_family)
++                .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT),
++            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
++            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
++        ),
++        Transfer::Acquire => (
++            vk::ImageMemoryBarrier::default()
++                .src_access_mask(vk::AccessFlags::empty())
++                .dst_access_mask(
++                    vk::AccessFlags::COLOR_ATTACHMENT_READ
++                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
++                )
++                .old_layout(vk::ImageLayout::GENERAL)
++                .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
++                .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
++                .dst_queue_family_index(vulkan.queue_family),
++            vk::PipelineStageFlags::TOP_OF_PIPE,
++            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
++        ),
++    };
++    let barrier = barrier.image(image).subresource_range(range);
++    let raw = &vulkan.raw;
++    // SAFETY: the caller's.
++    unsafe {
++        encoder.as_hal_mut::<wgpu::hal::api::Vulkan, _, _>(|hal| {
++            if let Some(hal) = hal {
++                raw.cmd_pipeline_barrier(
++                    hal.raw_handle(),
++                    src_stage,
++                    dst_stage,
++                    vk::DependencyFlags::empty(),
++                    &[],
++                    &[],
++                    &[barrier],
++                );
++            }
++        });
++    }
++}
++
++/// A binary semaphore whose payload can be exported as a sync_file, which
++/// wgpu's next submission signals.
++unsafe fn signal_exportable_semaphore(
++    vulkan: &VulkanDevice,
++    queue: &wgpu::Queue,
++) -> Result<vk::Semaphore, String> {
++    let mut export = vk::ExportSemaphoreCreateInfo::default()
++        .handle_types(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
++    // SAFETY: the caller's.
++    unsafe {
++        let semaphore = vulkan
++            .raw
++            .create_semaphore(
++                &vk::SemaphoreCreateInfo::default().push_next(&mut export),
++                None,
++            )
++            .map_err(|e| format!("vkCreateSemaphore: {e}"))?;
++        let hal = queue
++            .as_hal::<wgpu::hal::api::Vulkan>()
++            .ok_or("not a Vulkan queue")?;
++        hal.add_signal_semaphore(semaphore, None);
++        Ok(semaphore)
++    }
++}
++
++/// The sync_file of `semaphore`'s pending signal. The semaphore goes: a
++/// SYNC_FD export unsignals it, and nothing waits on it.
++unsafe fn export_sync_file(
++    vulkan: &VulkanDevice,
++    semaphore: vk::Semaphore,
++) -> Result<OwnedFd, String> {
++    let Some(semaphore_fd) = &vulkan.semaphore_fd else {
++        return Err("no VK_KHR_external_semaphore_fd".to_owned());
++    };
++    // SAFETY: the caller's.
++    unsafe {
++        let fd = semaphore_fd
++            .get_semaphore_fd(
++                &vk::SemaphoreGetFdInfoKHR::default()
++                    .semaphore(semaphore)
++                    .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD),
++            )
++            .map_err(|e| format!("vkGetSemaphoreFdKHR: {e}"));
++        vulkan.raw.destroy_semaphore(semaphore, None);
++        // -1 is a payload already signalled.
++        let fd = fd?;
++        if fd < 0 {
++            return Err("already signalled".to_owned());
++        }
++        Ok(OwnedFd::from_raw_fd(fd))
++    }
++}
++
++/// Has the dmabuf's next readers wait for `sync_file` (as a write).
++fn import_into_dmabuf(dmabuf: &OwnedFd, sync_file: &OwnedFd) -> Result<(), std::io::Error> {
++    let arg = DmaBufSyncFile {
++        flags: DMA_BUF_SYNC_WRITE,
++        fd: sync_file.as_raw_fd(),
++    };
++    // SAFETY: the ioctl reads `arg`, which outlives the call.
++    let result = unsafe {
++        libc::ioctl(
++            dmabuf.as_fd().as_raw_fd(),
++            DMA_BUF_IOCTL_IMPORT_SYNC_FILE,
++            &arg,
++        )
++    };
++    if result == 0 {
++        Ok(())
++    } else {
++        Err(std::io::Error::last_os_error())
++    }
++}
++
++/// Whether the dmabuf has a write fence that isn't signalled: what a reader
++/// (the compositor) would wait for.
++fn writer_pending(dmabuf: &OwnedFd) -> bool {
++    let mut arg = DmaBufSyncFile { flags: 1, fd: -1 };
++    // SAFETY: the ioctl writes `arg`, which outlives the call.
++    let result = unsafe {
++        libc::ioctl(
++            dmabuf.as_fd().as_raw_fd(),
++            DMA_BUF_IOCTL_EXPORT_SYNC_FILE,
++            &mut arg,
++        )
++    };
++    if result != 0 || arg.fd < 0 {
++        return false;
++    }
++    // SAFETY: the ioctl made the descriptor, ours to close.
++    let fence = unsafe { OwnedFd::from_raw_fd(arg.fd) };
++    let mut fds = [rustix::event::PollFd::new(
++        &fence,
++        rustix::event::PollFlags::IN,
++    )];
++    let zero = rustix::time::Timespec {
++        tv_sec: 0,
++        tv_nsec: 0,
++    };
++    matches!(rustix::event::poll(&mut fds, Some(&zero)), Ok(0))
++}
++
++/// Waits (a second at most) until whatever reads or writes the dmabuf now
++/// (the compositor's GPU) is done.
++fn wait_for_readers(dmabuf: &OwnedFd) {
++    let mut arg = DmaBufSyncFile {
++        flags: DMA_BUF_SYNC_WRITE,
++        fd: -1,
++    };
++    // SAFETY: the ioctl writes `arg`, which outlives the call.
++    let result = unsafe {
++        libc::ioctl(
++            dmabuf.as_fd().as_raw_fd(),
++            DMA_BUF_IOCTL_EXPORT_SYNC_FILE,
++            &mut arg,
++        )
++    };
++    if result != 0 || arg.fd < 0 {
++        return;
++    }
++    // SAFETY: the ioctl made the descriptor, ours to close.
++    let fence = unsafe { OwnedFd::from_raw_fd(arg.fd) };
++    let mut fds = [rustix::event::PollFd::new(
++        &fence,
++        rustix::event::PollFlags::IN,
++    )];
++    let timeout = rustix::time::Timespec {
++        tv_sec: 1,
++        tv_nsec: 0,
++    };
++    let _ = rustix::event::poll(&mut fds, Some(&timeout));
++}
++
++/// PROTOTYPE: wgpu's device on a Vulkan `adapter` with
++/// `VK_KHR_external_semaphore_fd` too, which wgpu-hal doesn't turn on, for
++/// [`FrameSync::SyncFile`]. `None` for an adapter that isn't Vulkan or
++/// lacks it.
++pub fn request_device_with_sync_file(
++    adapter: &wgpu::Adapter,
++    desc: &wgpu::DeviceDescriptor<'_>,
++) -> Option<Result<(wgpu::Device, wgpu::Queue), String>> {
++    // SAFETY: the device is opened on the adapter's own physical device,
++    // with what wgpu-hal would turn on and one extension more, which the
++    // check below has the device offer; wgpu takes it whole.
++    unsafe {
++        let hal = adapter.as_hal::<wgpu::hal::api::Vulkan>()?;
++        let raw = hal.shared_instance().raw_instance();
++        let offered = raw
++            .enumerate_device_extension_properties(hal.raw_physical_device())
++            .ok()?;
++        let name = ash::khr::external_semaphore_fd::NAME;
++        if !offered
++            .iter()
++            .any(|e| e.extension_name_as_c_str() == Ok(name))
++        {
++            return None;
++        }
++        let open = hal.open_with_callback(
++            desc.required_features,
++            &desc.required_limits,
++            &desc.memory_hints,
++            Some(Box::new(
++                move |args: wgpu::hal::vulkan::CreateDeviceCallbackArgs| {
++                    args.extensions.push(name);
++                },
++            )),
++        );
++        drop(hal);
++        Some(
++            open.map_err(|e| format!("opening the Vulkan device: {e}"))
++                .and_then(|open| {
++                    adapter
++                        .create_device_from_hal(open, desc)
++                        .map_err(|e| format!("create_device_from_hal: {e}"))
++                }),
++        )
++    }
++}
+diff --git a/crates/viz_platform/src/linux/mod.rs b/crates/viz_platform/src/linux/mod.rs
+index 0b295b24..b4e00f16 100644
+--- a/crates/viz_platform/src/linux/mod.rs
++++ b/crates/viz_platform/src/linux/mod.rs
+@@ -6,12 +6,18 @@
+ //! An X11 window, or a compositor without what this needs, gets neither: its
+ //! host presents on the window's own surface, ticked by a software timer.
+ 
++mod dmabuf;
+ mod vsync;
+ mod wayland;
+ 
++pub use dmabuf::{
++    DmabufPresenter, ExportedPlane, FrameSync, PresenterEvent, request_device_with_sync_file,
++};
++
+ pub use vsync::WaylandVSyncSource;
+ pub use wayland::{
+-    WaylandSubsurfacePresenter, WaylandWindow, WaylandWindowExtent, create_wayland_window,
++    DmabufHost, WaylandDmabufWindow, WaylandSubsurfacePresenter, WaylandWindow,
++    WaylandWindowExtent, create_wayland_dmabuf_window, create_wayland_window,
+ };
+ 
+ #[cfg(test)]
+diff --git a/crates/viz_platform/src/linux/vsync.rs b/crates/viz_platform/src/linux/vsync.rs
+index e72c0f5a..d418d084 100644
+--- a/crates/viz_platform/src/linux/vsync.rs
++++ b/crates/viz_platform/src/linux/vsync.rs
+@@ -10,8 +10,8 @@
+ //! the last known refresh interval, until callbacks come again.
+ 
+ use std::os::fd::OwnedFd;
+-use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::{Arc, OnceLock};
+ use std::thread::JoinHandle;
+ use std::time::{Duration, Instant};
+ 
+@@ -24,8 +24,8 @@ use wayland_client::backend::{ReadEventsGuard, WaylandError};
+ 
+ use super::wayland::{Events, WaylandShared};
+ use crate::vsync::{
+-    DEFAULT_VSYNC_INTERVAL, VSyncSource, VSyncTick, advance_interval, after, clamp_vsync_interval,
+-    refresh_interval_from_presentation_feedback, smooth_measured_interval,
++    DEFAULT_VSYNC_INTERVAL, ForwardTicks, VSyncSource, VSyncTick, advance_interval, after,
++    clamp_vsync_interval, refresh_interval_from_presentation_feedback, smooth_measured_interval,
+ };
+ 
+ /// How long a requested frame callback may stay unanswered before a timer
+@@ -199,6 +199,9 @@ struct Control {
+     frame_callbacks: AtomicBool,
+     /// Wakes the worker out of its wait on the Wayland socket.
+     wake: OwnedFd,
++    /// PROTOTYPE: where ticks go instead of `tick_tx`, once set: Viz in a
++    /// GPU process.
++    forward: OnceLock<ForwardTicks>,
+ }
+ 
+ impl Control {
+@@ -244,6 +247,7 @@ impl WaylandVSyncSource {
+             interval_ns: AtomicU64::new(0),
+             frame_callbacks: AtomicBool::new(false),
+             wake,
++            forward: OnceLock::new(),
+         });
+         control.store_interval(DEFAULT_VSYNC_INTERVAL);
+         let (tick_tx, tick_rx) = bounded::<VSyncTick>(TICK_CHANNEL_CAPACITY);
+@@ -289,6 +293,10 @@ impl VSyncSource for WaylandVSyncSource {
+     fn external_receiver(&self) -> Option<&Receiver<VSyncTick>> {
+         Some(&self.tick_rx)
+     }
++
++    fn forward_ticks(&mut self, to: ForwardTicks) -> bool {
++        self.control.forward.set(to).is_ok()
++    }
+ }
+ 
+ impl Drop for WaylandVSyncSource {
+@@ -376,7 +384,11 @@ fn run_vsync_worker(
+             control
+                 .frame_callbacks
+                 .store(!pacer.is_software(), Ordering::SeqCst);
+-            if let Err(TrySendError::Disconnected(_)) = tick_tx.try_send(tick) {
++            if let Some(forward) = control.forward.get() {
++                // The worker keeps reading the queue for the buffers'
++                // releases, whether the GPU process takes ticks or not.
++                forward(tick);
++            } else if let Err(TrySendError::Disconnected(_)) = tick_tx.try_send(tick) {
+                 break;
+             }
+         }
+@@ -648,6 +660,7 @@ mod tests {
+             interval_ns: AtomicU64::new(0),
+             frame_callbacks: AtomicBool::new(false),
+             wake: eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).unwrap(),
++            forward: OnceLock::new(),
+         };
+         assert_eq!(control.load_interval(), crate::MIN_VSYNC_INTERVAL);
+         control.store_interval(Duration::from_nanos(8_333_333));
+diff --git a/crates/viz_platform/src/linux/wayland.rs b/crates/viz_platform/src/linux/wayland.rs
+index a9a354c7..f9ac9be4 100644
+--- a/crates/viz_platform/src/linux/wayland.rs
++++ b/crates/viz_platform/src/linux/wayland.rs
+@@ -10,6 +10,8 @@
+ //! carries one pixel of the theme's backdrop, which its viewport stretches
+ //! over what the content doesn't cover yet.
+ 
++use std::collections::HashMap;
++use std::os::fd::{AsFd, OwnedFd};
+ use std::sync::{Arc, Mutex};
+ use std::time::{Duration, Instant};
+ 
+@@ -19,7 +21,7 @@ use raw_window_handle::{
+     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
+ };
+ use wayland_client::backend::{Backend, ObjectId};
+-use wayland_client::globals::{GlobalListContents, registry_queue_init};
++use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
+ use wayland_client::protocol::wl_buffer::WlBuffer;
+ use wayland_client::protocol::wl_callback::{self, WlCallback};
+ use wayland_client::protocol::wl_compositor::WlCompositor;
+@@ -28,7 +30,13 @@ use wayland_client::protocol::wl_registry::WlRegistry;
+ use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
+ use wayland_client::protocol::wl_subsurface::WlSubsurface;
+ use wayland_client::protocol::wl_surface::WlSurface;
+-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
++use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
++use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_buffer_params_v1::{
++    self, ZwpLinuxBufferParamsV1,
++};
++use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::{
++    self, ZwpLinuxDmabufV1,
++};
+ use wayland_protocols::wp::presentation_time::client::wp_presentation::WpPresentation;
+ use wayland_protocols::wp::presentation_time::client::wp_presentation_feedback::{
+     self, WpPresentationFeedback,
+@@ -50,6 +58,65 @@ pub(crate) struct Events {
+     pub frame_done: bool,
+     /// The refresh interval a presentation feedback reported, in nanoseconds.
+     pub refresh_ns: Option<u32>,
++    /// PROTOTYPE: the modifiers the compositor said it takes for XRGB8888
++    /// (`zwp_linux_dmabuf_v1` version 3's `modifier` events).
++    pub xrgb_modifiers: Vec<u64>,
++}
++
++/// PROTOTYPE: DRM's XRGB8888 ('XR24'), which B8G8R8A8 is.
++const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
++
++/// PROTOTYPE: who hears that the compositor let go of a GPU process's
++/// buffer: (the process, the buffer's number).
++type ReleaseHook = Mutex<Option<Box<dyn Fn(u32, u32) + Send + Sync>>>;
++
++/// PROTOTYPE: a `wl_buffer` of a GPU process's dmabuf: whose it is.
++pub(crate) struct SharedBufferData {
++    process: u32,
++    id: u32,
++    released: Arc<ReleaseHook>,
++}
++
++delegate_noop!(Events: ignore ZwpLinuxBufferParamsV1);
++
++impl Dispatch<ZwpLinuxDmabufV1, ()> for Events {
++    fn event(
++        state: &mut Self,
++        _: &ZwpLinuxDmabufV1,
++        event: zwp_linux_dmabuf_v1::Event,
++        (): &(),
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++        if let zwp_linux_dmabuf_v1::Event::Modifier {
++            format,
++            modifier_hi,
++            modifier_lo,
++        } = event
++            && format == DRM_FORMAT_XRGB8888
++        {
++            state
++                .xrgb_modifiers
++                .push((u64::from(modifier_hi) << 32) | u64::from(modifier_lo));
++        }
++    }
++}
++
++impl Dispatch<WlBuffer, SharedBufferData> for Events {
++    fn event(
++        _: &mut Self,
++        _: &WlBuffer,
++        event: wayland_client::protocol::wl_buffer::Event,
++        data: &SharedBufferData,
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++        if let wayland_client::protocol::wl_buffer::Event::Release = event
++            && let Some(released) = &*data.released.lock().unwrap_or_else(|e| e.into_inner())
++        {
++            released(data.process, data.id);
++        }
++    }
+ }
+ 
+ delegate_noop!(Events: ignore WlCompositor);
+@@ -436,6 +503,7 @@ impl PlatformPresenter for WaylandSubsurfacePresenter {
+         if size.is_empty() {
+             return;
+         }
++        crate::proto_resize("resized", size.width, size.height);
+         self.requested_size = size;
+         if let Some(config) = &mut self.config {
+             apply_surface_resize(config, &mut self.needs_reconfigure, size);
+@@ -541,6 +609,7 @@ impl PlatformPresenter for WaylandSubsurfacePresenter {
+         let FrameTarget::Surface(texture) = target else {
+             return;
+         };
++        crate::proto_frame("drawn");
+         let buffer = Size::new(texture.texture.width(), texture.texture.height());
+         let extent = self.viewport_for(buffer);
+         {
+@@ -558,6 +627,8 @@ impl PlatformPresenter for WaylandSubsurfacePresenter {
+             // before a frame that is clipped to it.
+             self.commit_parent();
+         }
++        crate::proto_resize("presented", buffer.width, buffer.height);
++        crate::proto_frame("committed");
+         self.presented = true;
+         self.tree.shared.flush();
+     }
+@@ -592,6 +663,43 @@ pub fn create_wayland_window(
+     background_color: Color,
+     readback: bool,
+ ) -> Result<WaylandWindow, String> {
++    let (tree, queue, _) = make_subsurface_tree(handles)?;
++    let shared = Arc::clone(&tree.shared);
++    let extent = WaylandWindowExtent::new(size, window_scale);
++    let surface = create_surface_for_content(instance, &shared)?;
++    let vsync = WaylandVSyncSource::start(queue, Arc::clone(&shared))?;
++    shared.flush();
++
++    Ok(WaylandWindow {
++        presenter: WaylandSubsurfacePresenter {
++            surface: Some(surface),
++            tree,
++            extent: extent.clone(),
++            config: None,
++            requested_size: Size::new(size.width.max(1), size.height.max(1)),
++            scale: sanitize_scale(content_scale),
++            background_color,
++            bg_dirty: true,
++            presented: false,
++            presents_until_feedback: 0,
++            requested_readback: readback,
++            effective_readback: false,
++            // Ticks come from the compositor's frame callbacks: a present
++            // that waited for one too would wait twice.
++            prefer_mailbox: true,
++            needs_reconfigure: false,
++            skipped: 0,
++        },
++        vsync,
++        extent,
++    })
++}
++
++/// The content subsurface under the Wayland window of `handles`, on a
++/// queue of its own, and the compositor's globals.
++fn make_subsurface_tree(
++    handles: NativeWindowHandles,
++) -> Result<(SubsurfaceTree, EventQueue<Events>, GlobalList), String> {
+     let (RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(window)) =
+         (handles.display, handles.window)
+     else {
+@@ -655,42 +763,271 @@ pub fn create_wayland_window(
+         presentation,
+         commit: Mutex::new(()),
+     });
+-    let extent = WaylandWindowExtent::new(size, window_scale);
+     // From here the tree's `Drop` undoes it all, should anything fail.
+     let tree = SubsurfaceTree {
+-        shared: Arc::clone(&shared),
++        shared,
+         parent,
+         subsurface,
+         viewport,
+         pixels,
+         backdrop: None,
+     };
+-    let surface = create_surface_for_content(instance, &shared)?;
++    Ok((tree, queue, globals))
++}
++
++/// PROTOTYPE: a Wayland window whose content a GPU process draws: what
++/// shows its buffers, the window's VSync, where its host reports its size,
++/// and the modifiers the compositor takes for XRGB8888 (for the GPU
++/// process).
++pub struct WaylandDmabufWindow {
++    pub host: DmabufHost,
++    pub vsync: WaylandVSyncSource,
++    pub extent: WaylandWindowExtent,
++    pub modifiers: Vec<u64>,
++}
++
++/// PROTOTYPE: the browser's side of a GPU process's dmabufs (Chromium's
++/// `WaylandBufferManagerHost`): imports each as a `wl_buffer`, shows the
++/// one presented on the content subsurface, and says when the compositor
++/// lets go of one. Its calls come on the browser's IO thread; the window
++/// host's, on the UI thread.
++#[derive(Clone)]
++pub struct DmabufHost(Arc<Mutex<HostState>>, Arc<ReleaseHook>);
++
++struct HostBuffer {
++    buffer: WlBuffer,
++    size: Size,
++    /// The GPU process destroyed it while it was shown: it goes once
++    /// another is.
++    doomed: bool,
++    _fd: OwnedFd,
++}
++
++struct HostState {
++    tree: SubsurfaceTree,
++    dmabuf: ZwpLinuxDmabufV1,
++    extent: WaylandWindowExtent,
++    buffers: HashMap<(u32, u32), HostBuffer>,
++    attached: Option<(u32, u32)>,
++    /// The GPU process the buffers come from, and its pidfd.
++    process: Option<(u32, OwnedFd)>,
++    background_color: Color,
++    bg_dirty: bool,
++    presents_until_feedback: u32,
++}
++
++impl HostState {
++    fn commit_parent(&mut self) {
++        let replaced = if self.bg_dirty {
++            self.bg_dirty = false;
++            self.tree.attach_backdrop(self.background_color)
++        } else {
++            None
++        };
++        self.tree.parent.commit();
++        if let Some(replaced) = replaced {
++            replaced.destroy();
++        }
++    }
++
++    /// Destroys the doomed buffers that aren't shown.
++    fn destroy_doomed(&mut self) {
++        let attached = self.attached;
++        self.buffers.retain(|key, buffer| {
++            let keep = !buffer.doomed || Some(*key) == attached;
++            if !keep {
++                buffer.buffer.destroy();
++            }
++            keep
++        });
++    }
++}
++
++impl DmabufHost {
++    /// Who hears that the compositor let go of a buffer: from the thread
++    /// that reads the window's Wayland queue.
++    pub fn connect_release(&self, released: Box<dyn Fn(u32, u32) + Send + Sync>) {
++        *self.1.lock().unwrap_or_else(|e| e.into_inner()) = Some(released);
++    }
++
++    /// The GPU process whose buffers it shows.
++    pub fn process(&self) -> Option<u32> {
++        self.state().process.as_ref().map(|(pid, _)| *pid)
++    }
++
++    fn state(&self) -> std::sync::MutexGuard<'_, HostState> {
++        self.0.lock().unwrap_or_else(|e| e.into_inner())
++    }
++
++    /// GPU process `process` made a buffer: its dmabuf is `fd` in that
++    /// process's table.
++    pub fn created(
++        &self,
++        process: u32,
++        id: u32,
++        fd: i32,
++        size: Size,
++        modifier: u64,
++        planes: &[(u32, u32)],
++    ) -> Result<(), String> {
++        let mut state = self.state();
++        if state
++            .process
++            .as_ref()
++            .is_none_or(|(pid, _)| *pid != process)
++        {
++            // A new GPU process: the buffers of the one gone go too.
++            let pid = rustix::process::Pid::from_raw(i32::try_from(process).unwrap_or(-1))
++                .ok_or("no such process")?;
++            let pidfd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())
++                .map_err(|e| format!("pidfd_open: {e}"))?;
++            state.process = Some((process, pidfd));
++            for buffer in state.buffers.values_mut() {
++                buffer.doomed = true;
++            }
++            state.destroy_doomed();
++        }
++        let Some((_, pidfd)) = &state.process else {
++            return Err("no GPU process".to_owned());
++        };
++        let fd = rustix::process::pidfd_getfd(pidfd, fd, rustix::process::PidfdGetfdFlags::empty())
++            .map_err(|e| format!("pidfd_getfd: {e}"))?;
++        let qh = &state.tree.shared.qh;
++        let params = state.dmabuf.create_params(qh, ());
++        let hi = u32::try_from(modifier >> 32).unwrap_or(0);
++        let lo = u32::try_from(modifier & 0xffff_ffff).unwrap_or(0);
++        for (plane, (offset, stride)) in (0u32..).zip(planes) {
++            params.add(fd.as_fd(), plane, *offset, *stride, hi, lo);
++        }
++        let buffer = params.create_immed(
++            i32::try_from(size.width).unwrap_or(i32::MAX),
++            i32::try_from(size.height).unwrap_or(i32::MAX),
++            DRM_FORMAT_XRGB8888,
++            zwp_linux_buffer_params_v1::Flags::empty(),
++            qh,
++            SharedBufferData {
++                process,
++                id,
++                released: Arc::clone(&self.1),
++            },
++        );
++        params.destroy();
++        state.buffers.insert(
++            (process, id),
++            HostBuffer {
++                buffer,
++                size,
++                doomed: false,
++                _fd: fd,
++            },
++        );
++        Ok(())
++    }
++
++    /// Shows GPU process `process`'s buffer `id`. One it doesn't know is
++    /// given back at once.
++    pub fn present(&self, process: u32, id: u32) {
++        let mut state = self.state();
++        let Some(buffer) = state.buffers.get(&(process, id)) else {
++            drop(state);
++            if let Some(released) = &*self.1.lock().unwrap_or_else(|e| e.into_inner()) {
++                released(process, id);
++            }
++            return;
++        };
++        let size = buffer.size;
++        let wl_buffer = buffer.buffer.clone();
++        let extent = viewport_extent(size, state.extent.get());
++        let shared = Arc::clone(&state.tree.shared);
++        {
++            let _commits = shared.commit.lock().unwrap_or_else(|e| e.into_inner());
++            state.tree.set_viewport(extent);
++            let (ask, left) = feedback_due(state.presents_until_feedback);
++            state.presents_until_feedback = left;
++            if ask {
++                shared.request_feedback();
++            }
++            shared.content.attach(Some(&wl_buffer), 0, 0);
++            shared.content.damage_buffer(
++                0,
++                0,
++                i32::try_from(size.width).unwrap_or(i32::MAX),
++                i32::try_from(size.height).unwrap_or(i32::MAX),
++            );
++            shared.content.commit();
++            // After the content, so the window's new size never shows
++            // before a frame that is clipped to it.
++            state.commit_parent();
++        }
++        state.attached = Some((process, id));
++        state.destroy_doomed();
++        shared.flush();
++        crate::proto_resize("presented", size.width, size.height);
++        crate::proto_frame("committed");
++    }
++
++    /// GPU process `process` destroyed its buffer `id`.
++    pub fn destroyed(&self, process: u32, id: u32) {
++        let mut state = self.state();
++        if let Some(buffer) = state.buffers.get_mut(&(process, id)) {
++            buffer.doomed = true;
++        }
++        state.destroy_doomed();
++        state.tree.shared.flush();
++    }
++
++    /// The backdrop where the content doesn't reach is `color` now.
++    pub fn set_background_color(&self, color: Color) {
++        let mut state = self.state();
++        if color != state.background_color {
++            state.background_color = color;
++            state.bg_dirty = true;
++        }
++    }
++}
++
++/// PROTOTYPE: puts a content subsurface under the Wayland window of
++/// `handles` for a GPU process's buffers, starts its VSync worker, and
++/// reads the compositor's modifiers for XRGB8888.
++pub fn create_wayland_dmabuf_window(
++    handles: NativeWindowHandles,
++    size: Size,
++    window_scale: f64,
++    background_color: Color,
++) -> Result<WaylandDmabufWindow, String> {
++    let (tree, mut queue, globals) = make_subsurface_tree(handles)?;
++    let qh = queue.handle();
++    let dmabuf = globals
++        .bind::<ZwpLinuxDmabufV1, _, _>(&qh, 3..=3, ())
++        .map_err(|err| format!("no zwp_linux_dmabuf_v1: {err}"))?;
++    let mut events = Events::default();
++    queue
++        .roundtrip(&mut events)
++        .map_err(|err| format!("reading the compositor's dmabuf formats: {err}"))?;
++    let modifiers = std::mem::take(&mut events.xrgb_modifiers);
++    if modifiers.is_empty() {
++        return Err("the compositor takes no XRGB8888 dmabuf".to_owned());
++    }
++    let shared = Arc::clone(&tree.shared);
++    let extent = WaylandWindowExtent::new(size, window_scale);
+     let vsync = WaylandVSyncSource::start(queue, Arc::clone(&shared))?;
+     shared.flush();
+-
+-    Ok(WaylandWindow {
+-        presenter: WaylandSubsurfacePresenter {
+-            surface: Some(surface),
+-            tree,
+-            extent: extent.clone(),
+-            config: None,
+-            requested_size: Size::new(size.width.max(1), size.height.max(1)),
+-            scale: sanitize_scale(content_scale),
+-            background_color,
+-            bg_dirty: true,
+-            presented: false,
+-            presents_until_feedback: 0,
+-            requested_readback: readback,
+-            effective_readback: false,
+-            // Ticks come from the compositor's frame callbacks: a present
+-            // that waited for one too would wait twice.
+-            prefer_mailbox: true,
+-            needs_reconfigure: false,
+-            skipped: 0,
+-        },
++    let state = HostState {
++        tree,
++        dmabuf,
++        extent: extent.clone(),
++        buffers: HashMap::new(),
++        attached: None,
++        process: None,
++        background_color,
++        bg_dirty: true,
++        presents_until_feedback: 0,
++    };
++    Ok(WaylandDmabufWindow {
++        host: DmabufHost(Arc::new(Mutex::new(state)), Arc::new(Mutex::new(None))),
+         vsync,
+         extent,
++        modifiers,
+     })
+ }
+ 

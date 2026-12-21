@@ -21,7 +21,7 @@
 | 5c 退回 thread 模式 | ✅ | 2026-12-21 |
 | 5d macOS 的預設換過來 | ✅ | 2026-12-21 |
 | 6a 不分平台的部分在 Linux 上跑過 | ✅ | 2026-12-21 |
-| 6b Wayland 交畫面的原型 | | |
+| 6b Wayland 交畫面的原型 | ✅ | 2026-12-21 |
 | 6c `ipc` 的 child 往 host 交 handle（Linux） | | |
 | 6d Wayland 的視窗：交畫面和 VSync | | |
 | 6e Linux 的 GPU process 的 sandbox | | |
@@ -819,3 +819,57 @@ WPT（`python3 scripts/test.py wpt uievents html/semantics/embedded-content/the-
   1. 每個情境起一個、收一個 GPU process，thread 模式下 162 個情境的 Viz 都在同一個測試 process 裡，驅動只載入一次。RADV、不限 CPU 時每個情境的中位數：啟動（`windowless::start` 回來）從 2 ms 變 38 ms，步驟從 541 到 553 ms 變 591 到 596 ms，結束從 14 到 15 ms 變 23 ms；162 個加起來多約 20 秒，四個同時跑，所以整輪多約 5 秒（28.9 對 34.2 秒）。Viz 從第一個 frame 到最後一個的時間兩種一樣（中位數 0.48 到 0.52 秒對 0.48 到 0.49 秒），多的都在第一個 frame 之前和結束時。系統時間從 5 秒變 22 秒。
   2. 只在 llvmpipe 上：thread 模式下整個測試 process 只有 4 條 llvmpipe 的 rasterizer thread（它的 thread 池是一個 process 一份，同時跑的四個情境共用），process 模式每個 GPU process 各有 4 條（163 個 process、641 條）。4 個 CPU 時 process 模式在一樣長的時間裡畫了 5,511 個 frame（每秒 27.0 個），thread 模式 4,558 個（每秒 23.7 個）：多 21%，和多出來的 CPU 週期（`perf` 的 439 對 530，多 21%，其中 llvmpipe 的 thread 占多出來的八成）一樣多。thread 模式不是比較快，是共用的 thread 池畫不完、掉的 frame 比較多。
   - 兩件都是測試的跑法造成的（一個情境一個瀏覽器、軟體的 rasterizer），和 Linux 的視窗還沒接上無關，接上之後也不會變。一個 machopo 只起一次 GPU process，多的是上一條的 4 到 6 ms。reftest 和 WPT 的 wptrunner 重用瀏覽器，所以幾乎沒差。
+
+### 第 6b 段的原型（2026-12-21，同一台：Fedora 45、kernel 7.3.9、AMD Radeon 890M（RADV，Mesa 26.3.2）、GNOME 的 Wayland（mutter 51.2）、2256×1504 的螢幕、scale 約 1.33、60 Hz）
+
+原型的程式和怎麼重跑在 `prototype/README.md` 的第二節，七題的答案在 `details.md` 的「Wayland 的交畫面」最後的「原型的答案」。都是 `dev` 的 build（`target/debug`，開了最佳化）；thread 模式是 `--in-process-gpu`，process 模式是 `--gpu-process`；沒說的是 RADV、同步方式 (a)（等那次 submit 做完）、VSync 由 Browser 轉送。原型的 branch（`0250-prototype-wayland`）存成 `prototype/wayland.patch` 之後刪掉了（第 61 條）。
+
+**畫面**（screenshot portal 截整個螢幕、只留下視窗那一塊在本機看，沒有放進 repo）：RADV 帶 DCC 的（`0x2000000104abb04`，2 個 plane）、sync_file、llvmpipe 的 LINEAR（一行對齊 256 bytes 之後）、GPU process 當掉又重開之後，`anim.html` 都對：藍色在左上、綠色在視窗右下、紅色方塊在動。log 裡沒有協定的錯誤，llvmpipe 沒有對齊的那次除外（`details.md` 的第 5 題）。
+
+**thread 模式交給 compositor 的是什麼**（2026-12-21 加量：`0250` 的 build，`WAYLAND_DEBUG=1` 跑 `--in-process-gpu` 的 `anim.html` 6 秒）：wgpu 的 swapchain 由 Mesa 的 Vulkan WSI 做，它也是用 Vulkan 配置 dmabuf、`create_immed` 成 `wl_buffer`：4 個，XRGB8888，modifier 也是 `0x2000000104abb04`，兩個 plane 的 stride 5632、1536 和第二個 plane 的 offset 5767168 都和原型的一樣。不一樣的是它向 compositor 要了這個 surface 的 feedback（`get_surface_feedback`；這次的 tranche 都沒有 scanout 的旗標），同步用 compositor 的 explicit sync（`wp_linux_drm_syncobj_v1`，每個 frame 一個 acquire point 和一個 release point）。
+
+**交一個 frame 要多久**（`prototype/anim_cpu_linux.py`：`anim.html` 跑 20 秒；`PROTO_FRAME` 的 `drawn`（presenter 拿到 Viz 畫好的 frame）到 `committed`（視窗的 surface commit 了它），ms；每種 3 次）：
+
+| | thread 模式 | process 模式 (a) 等 | process 模式 (b) sync_file |
+| --- | --- | --- | --- |
+| p50 | 0.116、0.119、0.117 | 1.091、1.129、1.067 | 0.104、0.106、0.149 |
+| p99 | 0.347、0.363、0.355 | 2.215、2.321、2.097 | 0.271、0.273、0.389 |
+| 最大 | 0.461、0.588、0.564 | 3.331、3.381、2.951 | 0.437、0.342、0.523 |
+| `CrGpuMain` 每個 frame 等的（平均，µs） | — | 978、1,052、980 | 8、8、11 |
+
+(a) 的時間幾乎都是等 GPU 畫完那個 frame；(b) 每個 frame 多的是建一個 semaphore、匯出 sync_file、一次 ioctl。
+
+**CPU**（同一組，一個 core 的 %，每秒都是 59.9 或 60.0 個 frame）：
+
+| | Browser | GPU process | renderer | 共 |
+| --- | --- | --- | --- | --- |
+| thread 模式 | 8.9、9.0、9.0 | — | 7.7、7.7、7.9 | 16.6、16.7、16.9 |
+| process 模式 (a) | 1.8、1.7、1.7 | 6.5、6.4、6.4 | 7.3、7.2、7.1 | 15.7、15.3、15.3 |
+| process 模式 (b) | 1.6、1.6、1.8 | 6.4、6.5、7.4 | 7.0、7.1、7.5 | 15.0、15.2、16.7 |
+| (b)、VSync 由 Browser 轉送（和下一列輪流） | 1.9、1.8 | 7.5、7.6 | 7.6、7.7 | 17.0、17.2 |
+| (b)、GPU process 自己用 60 Hz 的計時器 | 0.9、1.5、1.3 | 5.5、7.9、6.8 | 5.4、8.0、6.8 | 11.9、17.4、14.9 |
+
+同一種跑法前後差到 3 個百分點，轉送和計時器的差在這之內；Browser 那一欄計時器一直比較少。
+
+**buffer**（同一組，process 模式的 11 次）：從 `Present` 到 `Released` 回到 GPU process 平均 31.7 到 32.9 ms、最多 52 ms；建了第 3 個 buffer 的只有 1 次，等 buffer 回來的 0 次，跳過的 frame 0 個。下次畫進同一個 buffer 之前在 `CrGpuMain` 上等 compositor 讀完（`DMA_BUF_IOCTL_EXPORT_SYNC_FILE` 加 `poll`）：每 5 秒共 3 到 158 ms，也就是每個 frame 平均 10 到 530 µs，同一種跑法也差很多。
+
+**同步看不看得出錯**：送出 `Present` 時 dmabuf 上有沒有還沒好的 write fence（`EXPORT_SYNC_FILE` 讀的，再 `poll` 0 秒）：(b) 每次都有（是自己掛的），不同步的對照組（`MACHOPO_PROTO_SYNC_NONE`）也每次都有，llvmpipe 的 (a) 0 次（它的 submit 回來時已經畫完）。每個 frame 換一種底色（紅、綠、藍輪流）的頁面截 12 張，看內容的那一塊是不是只有一種顏色：不同步的對照組也都只有一種。想讓 GPU 慢一點再試：疊 12 層 `filter: blur()` 的頁面每秒只畫 1.4 個 frame，慢的是 renderer；疊 300 層半透明合成層的每秒 8 個，GPU 每個 frame 還是只要 1.1 到 1.5 ms。所以這台看不出不同步會怎樣。
+
+**改大小**（`prototype/drive_resize.py`，和第 3b 段一樣：800×600 分 40 步拉到 1400×1000 再縮回來，每步隔 16 ms，3 輪；兩種模式輪流各 3 次。原型在 Wayland 上 `setWindowBounds` 立刻生效、沒有 `Resized` 的那條路也記 `asked`；腳本原本的算法在某個大小這一輪沒畫出來時會配到下一輪同樣大小的 frame，這裡改算 100 ms 內畫出那個大小的 frame 才算）：
+
+| | thread 模式 | process 模式 |
+| --- | --- | --- |
+| 100 ms 內畫出那個大小的 | 70/243、69/243、72/242 | 240/242、239/242、240/242 |
+| 從視窗的新大小到那個大小的 frame commit，p50（ms，畫出來的那些） | 15.8、14.3、15.6 | 11.1、11.6、11.8 |
+| 同上，p90 | 20.9、21.9、22.2 | 18.1、17.8、17.9 |
+| 同上，最大 | 54.6、44.4、85.1 | 23.3、22.7、21.4 |
+| 改大小時每秒畫幾個 frame（每輪） | 31、33、24；30、36、29；27、30、28 | 61、63、63；62、62、60；63、62、60 |
+| 到 presenter 收到新的大小，p50（ms） | 1.9（第 1 次） | 2.0（第 1 次） |
+
+thread 模式每秒少一半以上的 frame 是現在 Linux 的 thread 模式本來就有的（原型只加了 log），原因沒有量，推論是每換一個大小 wgpu 重設 surface、Mesa 的 WSI 重建 swapchain。process 模式換大小時多配一個新大小的 buffer（配置、匯出、Browser 匯入），量不出代價。
+
+**GPU process 當掉**（`about:gpucrash`，從 automation pipe 開）：當掉前最後一個 frame 的 commit 在 48.407 秒，`about:gpucrash` 在 48.413 秒，Browser 在那之後 5 ms 知道 GPU process 沒了、9 ms 開了新的，新的第一個 frame 的 commit 在 48.483 秒：畫面停在舊的 frame 76 ms。之後每 5 秒 299 個 frame，截圖對。
+
+**llvmpipe**：沒有對齊的那次，Browser 一 `create_immed` 就收到協定錯誤 7、整條 Wayland 的連線斷了，視窗沒了、machopo 以 1 結束（`event loop: Exit Failure: 1`）。對齊之後每 5 秒 297 到 301 個 frame，(a) 每個 frame 等 17 到 18 µs（llvmpipe 的 submit 回來時已經畫完），buffer 從 `Present` 到放回來平均 28 ms。
+
+**沒量的**：用手拖視窗改大小（compositor 送 configure 的那條路）；120 Hz 的螢幕；換 scale 不同的螢幕；換深淺色（原型的 backdrop 不跟著換）；NVIDIA、Intel 的驅動；有沒有 tearing 要錄螢幕才看得到；GPU process 的 sandbox 裡要放行什麼（6e）；device lost。

@@ -309,7 +309,7 @@ RFC 0245 的 `../0245-gpu-process-roadmap/details.md` 讀了三家的原始碼�
 
 61. **6b 的原型照第 23 條做，fd 先用 `pidfd_getfd` 拿**（2026-12-21，6b）：在從 `0250` 開的本地 branch（`0250-prototype-wayland`）上改 GPU process 的 presenter 和 Browser 的視窗；答完之後 diff 存成 `prototype/wayland.patch`，結果寫進 `prototype/README.md` 的新一節和 `details.md`，branch 刪掉；程式不照規則，正式做時重寫。理由和第 23 條一樣：改大小可以拿同一頁和 thread 模式比（thread 模式在 Wayland 上用的就是同一個 subsurface），`prototype/` 裡量改大小和 CPU 的兩個腳本照用。原型裡 GPU process 在訊息裡寫 fd 的號碼，Browser 用 `pidfd_getfd` 從 child 拿過來（Browser 是 parent，這台的 `ptrace_scope` 是 0）；`ipc` 的 child 往 host 交 fd 是 6c 的事，原型不先做。不選在 RFC 的資料夾另寫一個小程式：wgpu、Wayland 的視窗和兩個 process 都要另寫，也只能和它自己比。
 
-62. **原型回答 `details.md` 的「Wayland 的交畫面」列的七題，畫完到 compositor 讀之間先讓 GPU process 等畫完、再試 sync_file**（2026-12-21，6b）：先做的那種，送 frame 之前 `CrGpuMain` 等 wgpu 的那次 submit 做完（Firefox 沒有 fence 的 extension 時、Chromium 在 Browser 不支援 fence 時這樣做）：簡單、不管 compositor 都對，其他幾題先在它上面答。接著試 sync_file：wgpu submit 之後在同一個 queue 上多送一個空的 submit、signal 一個能匯出的 semaphore，匯出的 sync_file 跟著 frame 送，Browser 用 `DMA_BUF_IOCTL_IMPORT_SYNC_FILE` 掛到 dmabuf 上（Chromium 的預設）；量兩種差多少再定正式做哪一種。不選不等：Vulkan 不保證匯出的記憶體有隱含的同步（Chromium 的註解：「Vulkan does not support implicit sync」）。不先試 `wp_linux_drm_syncobj`：Browser 要另外打開 DRM 的 device 做 syncobj 的 ioctl，`IMPORT_SYNC_FILE` 不用。原型裡的其他做法照 Chromium 和 WebKit：3 個 buffer，fd 每個 buffer 交一次、之後 frame 只說號碼，Browser 收到 `wl_buffer.release` 再告訴 GPU process；Browser 把 compositor 給的格式和 modifier 的表送給 GPU process；VSync 照第 24 條由 Browser 每個 tick 轉送。
+62. **原型回答 `details.md` 的「Wayland 的交畫面」列的七題，畫完到 compositor 讀之間先讓 GPU process 等畫完、再試 sync_file**（2026-12-21，6b）：先做的那種，送 frame 之前 `CrGpuMain` 等 wgpu 的那次 submit 做完（Firefox 沒有 fence 的 extension 時、Chromium 在 Browser 不支援 fence 時這樣做）：簡單、不管 compositor 都對，其他幾題先在它上面答。接著試 sync_file：讓 wgpu 畫 frame 的那次 submit 也 signal 一個能匯出的 semaphore，匯出 sync_file，用 `DMA_BUF_IOCTL_IMPORT_SYNC_FILE` 掛到 dmabuf 上（Chromium 的預設）；量兩種差多少再定正式做哪一種。原本打算在同一個 queue 上多送一個空的 submit 來 signal、sync_file 跟著 frame 送給 Browser 做 ioctl；做原型時改了兩處：wgpu-hal 的 `Queue::add_signal_semaphore` 讓 wgpu 自己的 submit 也 signal 我們的 semaphore，不用多一個 submit；fence 掛在 dmabuf 這個物件上、哪個 process 的 fd 都一樣，GPU process 對自己的 fd 做 ioctl，frame 的訊息就不用帶 fd（正式做時誰做在 6d 定）。不選不等：Vulkan 不保證匯出的記憶體有隱含的同步（Chromium 的註解：「Vulkan does not support implicit sync」）。不先試 `wp_linux_drm_syncobj`：Browser 要另外打開 DRM 的 device 做 syncobj 的 ioctl，`IMPORT_SYNC_FILE` 不用。原型裡的其他做法照 Chromium 和 WebKit：3 個 buffer，fd 每個 buffer 交一次、之後 frame 只說號碼，Browser 收到 `wl_buffer.release` 再告訴 GPU process；Browser 把 compositor 給的格式和 modifier 的表送給 GPU process；VSync 照第 24 條由 Browser 每個 tick 轉送。
 
 
 繼承 RFC 0245 的：切法照 Chromium（第 1 條）、renderer 直連而 GPU process 是能附 handle 的一端（第 3 條）、三種執行的組合（第 4 條）、Browser 不信任 GPU process 的位元組（第 5 條）。
@@ -328,7 +328,7 @@ RFC 0245 的 `../0245-gpu-process-roadmap/details.md` 讀了三家的原始碼�
 
 **第 5 階段**：都定了（已決定的事項第 40 到 57 條）。
 
-**第 6b 段（Wayland 交畫面的原型）**：(1) dmabuf 從哪裡來：定了（第 60 條）；(2) 原型的做法：定了（第 61 條）；(3) 原型要回答的題目和等法先試哪一種：定了（第 62 條）。
+**第 6b 段（Wayland 交畫面的原型）**：都定了（已決定的事項第 59 到 62 條；原型的答案在 `details.md` 的「Wayland 的交畫面」最後）。
 
 **Linux 和 Windows 的階段**：各自的交畫面、VSync、sandbox（RFC 0245 的 `../0245-gpu-process-roadmap/roadmap.md` 的 G2 那幾條）。Linux 的每一段開始時定那一段的；先記下來的：X11 不做（第 58 條）之後，預設換過來時 X11 的視窗和缺協定的 Wayland compositor（現在用視窗自己的 surface 的那兩種）是照 macOS 找不到私有 API 的做法退回 thread 模式（第 48 條），還是不開視窗。
 
