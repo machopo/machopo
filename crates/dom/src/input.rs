@@ -314,6 +314,14 @@ impl<'gc> Cx<'_, 'gc> {
         self.input_kind(element) == Some(InputKind::Radio)
     }
 
+    /// Whether `element` (already known to be an HTML `<input>`) is a radio
+    /// button, and if so its current checkedness.
+    #[inline]
+    pub(crate) fn radio_input_state(&self, element: NodeRef<'gc>) -> Option<bool> {
+        let input = self.existing_element_data(element)?.input.get(self.gc)?;
+        (InputKind::from_raw(input.kind.get()) == InputKind::Radio).then(|| input.checked.get())
+    }
+
     /// An input's attribute whose name is a `CONTROL_ATTRIBUTE` changed
     /// (`control_attribute_changed`): HTML's attribute change steps.
     pub(crate) fn input_attribute_changed(

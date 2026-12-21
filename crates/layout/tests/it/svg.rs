@@ -1363,3 +1363,59 @@ fn standalone_root_svg_fills_viewport_height() {
         gfx::SizeF::new(200.0, 120.0)
     );
 }
+
+#[test]
+fn svg_basic_shapes_clip_path_and_untransformed_bounds_match_geometry() {
+    let laid = lay_out(&format!(
+        "{RESET}<svg id='s' width='200' height='200'>\
+         <g id='plain'>\
+           <rect id='rr' x='10' y='20' width='40' height='30' rx='8' ry='6' />\
+           <circle id='c' cx='100' cy='80' r='25' />\
+           <ellipse id='e' cx='50' cy='140' rx='30' ry='15' />\
+           <line id='l' x1='160' y1='50' x2='120' y2='10' />\
+         </g>\
+         <g id='clipped' style='clip-path: inset(5px) fill-box; transform: translate(10px, 20px); transform-box: fill-box'>\
+           <rect id='cr' x='10' y='10' width='40' height='20' />\
+         </g>\
+         <g id='stroke_clipped' style='clip-path: stroke-box'>\
+           <rect id='sr' x='20' y='20' width='30' height='10' style='stroke: black; stroke-width: 10' />\
+         </g>\
+         </svg>"
+    ));
+
+    let shape_bbox = |id: &str| match laid.svg_node("s", id).kind {
+        SvgNodeKind::Shape(shape) => shape.bbox,
+        _ => panic!("#{id} should be a shape"),
+    };
+    assert_eq!(shape_bbox("rr"), Some(r(10.0, 20.0, 40.0, 30.0)));
+    assert_eq!(shape_bbox("c"), Some(r(75.0, 55.0, 50.0, 50.0)));
+    assert_eq!(shape_bbox("e"), Some(r(20.0, 125.0, 60.0, 30.0)));
+    assert_eq!(shape_bbox("l"), Some(r(120.0, 10.0, 40.0, 40.0)));
+
+    let plain = laid.svg_node("s", "plain");
+    assert_eq!(plain.transform, Affine::IDENTITY);
+    assert!(plain.clip_path.is_none());
+
+    let clipped = laid.svg_node("s", "clipped");
+    assert_eq!(clipped.transform, Affine::translate(10.0, 20.0));
+    let clip_bounds = clipped
+        .clip_path
+        .as_ref()
+        .expect("fill-box inset clip-path")
+        .iter()
+        .next()
+        .unwrap()[0]
+        .bounds();
+    assert_eq!(clip_bounds, Some(r(15.0, 15.0, 30.0, 10.0)));
+
+    let stroke_clipped = laid.svg_node("s", "stroke_clipped");
+    let stroke_clip_bounds = stroke_clipped
+        .clip_path
+        .as_ref()
+        .expect("stroke-box clip-path")
+        .iter()
+        .next()
+        .unwrap()[0]
+        .bounds();
+    assert_eq!(stroke_clip_bounds, Some(r(15.0, 15.0, 40.0, 20.0)));
+}

@@ -728,9 +728,9 @@ impl<'gc> Cx<'_, 'gc> {
                 self.new_security_origin(document, origin, sandboxed)
             }
         };
-        self.ensure_document_data(document)
-            .origin
-            .set(self.gc, Some(origin));
+        let data = self.ensure_document_data(document);
+        data.origin.set(self.gc, Some(origin));
+        self.bump_web_font_context_version(data);
     }
 
     /// The document `document`'s origin was decided for: itself, or the

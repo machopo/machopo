@@ -736,6 +736,10 @@ pub struct DocumentData {
     /// (inherited across child frames including cross-origin OOPIFs and updated
     /// monotonically by `<meta>` CSP pragmas).
     insecure_requests_policy: LocalExternal<Cell<site::mixed_content::InsecureRequestPolicy>>,
+    /// Monotonic counter bumped whenever this document's URL, origin, CSP,
+    /// mixed-content flag, or insecure-requests policy changes, so the
+    /// renderer's web-font store refreshes its copy only on actual changes.
+    web_font_context_version: Cell<u64>,
     /// Its `[SameObject]` `document.permissionsPolicy` JS reflector, lazily
     /// allocated on first access.
     pub(crate) permissions_policy_object: Member<crate::PermissionsPolicy>,

@@ -135,6 +135,9 @@ pub(crate) const NONCES_SEEN: u32 = 1 << 21;
 /// cloned, and parsed for its declarations, is looked at for the refusal
 /// (`csp`).
 pub(crate) const STYLE_ATTRIBUTES_BLOCKED_SEEN: u32 = 1 << 22;
+/// A listed element was given a `form` attribute: until then
+/// `inserted_connected` skips `form` attribute bloom checks.
+pub(crate) const FORM_ATTR_SEEN: u32 = 1 << 23;
 
 /// Bits in `FormState::seen` that require walking inserted/removed subtrees
 /// for form ownership, fieldset disabled state, datalist ancestry, radio
@@ -320,11 +323,14 @@ pub(crate) struct FormState {
     /// from then on, subtrees inserted and removed are looked at for it.
     /// Never unset.
     pub(crate) seen: Cell<u32>,
-    /// The listed elements with a `form` attribute (by id, weak): reset
+    /// Connected listed elements with a `form` attribute (by id, weak): reset
     /// when an id may name another form, as a connected subtree comes or
     /// goes or an id changes (Blink's `IdTargetObserver` finds those an id
     /// names; few pages have any, and these are few).
     attributed: Cell<Vec<NodeId>>,
+    /// Fast mirror of `!attributed.is_empty()` for O(1) checks on connected
+    /// tree mutations without moving the vector out of its `Cell`.
+    pub(crate) has_connected_attributed: Cell<bool>,
     /// The controls connected since the last style update whose UA shadow
     /// tree is to be built then (`ua_shadow`, by id, weak): a set, as
     /// Blink's, so that scheduling one is a step, not a look at each
@@ -348,6 +354,247 @@ pub(crate) struct FormState {
     /// Fast mirror of `!pending_patterns.is_empty()` for O(1) checks on
     /// selector API fast paths without moving the hash set out of its `Cell`.
     pub(crate) has_pending_patterns: Cell<bool>,
+}
+
+/// Inline form-insertion state folded into `inserted_connected`'s single
+/// subtree walk whenever no connected element currently holds a `form`
+/// attribute (`!has_connected_attributed`). Handles all [`FORM_SUBTREE_SEEN`]
+/// features without a second tree walk.
+pub(crate) struct InlineFormInsert<'gc> {
+    forms: bool,
+    fieldsets: bool,
+    radios: bool,
+    selects: bool,
+    datalists: bool,
+    patterns: bool,
+    form_attr_bloom: u32,
+    above: Option<Option<NodeRef<'gc>>>,
+    form_inside: bool,
+    has_listed: bool,
+    radio: bool,
+    option: bool,
+    checked_radios: Vec<NodeRef<'gc>>,
+}
+
+impl<'gc> InlineFormInsert<'gc> {
+    #[inline]
+    pub(crate) fn visit(&mut self, cx: &Cx<'_, 'gc>, parent: NodeRef<'gc>, at: NodeRef<'gc>) {
+        let kind = cx.form_kind(at);
+        if kind & (LISTED | FORM) == 0 {
+            if self.selects && cx.is_option(at) {
+                self.option = true;
+            }
+            return;
+        }
+        if kind & LISTED == 0 {
+            self.form_inside = true;
+            return;
+        }
+        self.has_listed = true;
+        let association = cx.association(at);
+        if let Some(association) = association {
+            if self.fieldsets {
+                association.ancestor_disabled.set(UNKNOWN);
+            }
+            if self.fieldsets || self.datalists {
+                let flags = association.validity_flags.get();
+                if flags & crate::validity::VALIDITY_DIRTY == 0 {
+                    association
+                        .validity_flags
+                        .set(flags | crate::validity::VALIDITY_DIRTY);
+                }
+            }
+        }
+        if self.patterns && kind & INPUT != 0 {
+            cx.note_pending_pattern_slow(at);
+        }
+        let has_form_attr = self.form_attr_bloom != 0
+            && at.bloom.get() & self.form_attr_bloom == self.form_attr_bloom
+            && cx.attribute_value_by_id(at, names::local::FORM).is_some();
+        if has_form_attr {
+            // Defer owner resolution to `reset_attributed()` in `finish()`,
+            // once all `id_added` updates for this subtree have completed.
+            cx.note_connected_attributed(at);
+        } else if self.forms {
+            if !cx.flag(at, PARSER_INSERTED) {
+                let owner = if self.form_inside {
+                    cx.ancestor_form(at)
+                } else {
+                    *self.above.get_or_insert_with(|| {
+                        if cx.is_form(parent) {
+                            Some(parent)
+                        } else {
+                            cx.ancestor_form(parent)
+                        }
+                    })
+                };
+                if owner.is_some() || association.is_some_and(|a| a.owner.get(cx.gc).is_some()) {
+                    cx.set_form_owner(at, owner);
+                }
+            } else if let Some(form) = association.and_then(|a| a.owner.get(cx.gc)) {
+                cx.form_elements_changed(form);
+                cx.notify_validity_target(form);
+                if cx.is_submit_button(at) {
+                    cx.default_button_changed(form);
+                }
+            }
+        }
+        if self.radios
+            && kind & INPUT != 0
+            && let Some(checked) = cx.radio_input_state(at)
+        {
+            self.radio = true;
+            if checked {
+                self.checked_radios.push(at);
+            }
+        }
+    }
+
+    pub(crate) fn finish(
+        self,
+        cx: &Cx<'_, 'gc>,
+        parent: NodeRef<'gc>,
+        node: NodeRef<'gc>,
+        next: Option<NodeRef<'gc>>,
+    ) {
+        if cx.has_seen(PICTURES_SEEN) {
+            cx.picture_children_changed(parent, node, next);
+        }
+        if self.fieldsets {
+            cx.fieldset_children_changed(parent, node);
+            if self.has_listed {
+                cx.notify_ancestor_fieldsets_validity(parent);
+            }
+        }
+        if self.option {
+            cx.options_inserted(parent, node);
+        }
+        if self.selects
+            && let Some(ancestor_option) = cx.nearest_option_ancestor(parent)
+            && cx.has_text(node)
+        {
+            cx.option_shown_changed(ancestor_option);
+        }
+        // If a newly connected node carried a `form` attribute (in the root
+        // tree or a nested shadow tree), resolve its owner now that all IDs in
+        // `node` are registered.
+        if self.forms && cx.has_connected_attributed() {
+            cx.reset_attributed();
+        }
+        for radio in self.checked_radios {
+            cx.uncheck_radio_group(radio);
+        }
+        if self.radio {
+            cx.radio_groups_changed(node);
+            cx.mark_all_radios_validity_dirty(node);
+        }
+    }
+}
+
+/// Inline form-removal state folded into `removed_connected`'s single subtree
+/// walk under the same conditions as [`InlineFormInsert`].
+pub(crate) struct InlineFormRemove<'gc> {
+    forms: bool,
+    fieldsets: bool,
+    radios: bool,
+    selects: bool,
+    datalists: bool,
+    has_listed: bool,
+    radio: bool,
+    option: bool,
+    outside_forms: Vec<NodeRef<'gc>>,
+}
+
+impl<'gc> InlineFormRemove<'gc> {
+    #[inline]
+    pub(crate) fn visit(&mut self, cx: &Cx<'_, 'gc>, node: NodeRef<'gc>, at: NodeRef<'gc>) {
+        let kind = cx.form_kind(at);
+        if kind & (LISTED | FORM) == 0 {
+            if self.selects && cx.is_option(at) {
+                self.option = true;
+            }
+            return;
+        }
+        if kind & LISTED != 0 {
+            self.has_listed = true;
+            if self.radios && kind & INPUT != 0 && cx.radio_input_state(at).is_some() {
+                self.radio = true;
+            }
+            if let Some(association) = cx.association(at) {
+                if self.fieldsets {
+                    association.ancestor_disabled.set(UNKNOWN);
+                }
+                if self.fieldsets || self.datalists {
+                    let flags = association.validity_flags.get();
+                    if flags & crate::validity::VALIDITY_DIRTY == 0 {
+                        association
+                            .validity_flags
+                            .set(flags | crate::validity::VALIDITY_DIRTY);
+                    }
+                }
+                if self.forms
+                    && association
+                        .owner
+                        .get(cx.gc)
+                        .is_some_and(|owner| !cx.is_within(owner, node))
+                {
+                    cx.reset_form_owner(at);
+                }
+            }
+        } else if self.forms
+            && cx
+                .association(at)
+                .is_some_and(|association| association.outside.get())
+        {
+            self.outside_forms.push(at);
+        }
+    }
+
+    pub(crate) fn finish(
+        self,
+        cx: &Cx<'_, 'gc>,
+        parent: NodeRef<'gc>,
+        node: NodeRef<'gc>,
+        next: Option<NodeRef<'gc>>,
+    ) {
+        if cx.has_seen(PICTURES_SEEN) {
+            cx.picture_children_changed(parent, node, next);
+        }
+        if self.fieldsets && self.has_listed {
+            cx.notify_ancestor_fieldsets_validity(parent);
+        }
+        if self.option {
+            cx.options_removed(parent, node);
+        }
+        if self.selects
+            && let Some(ancestor_option) = cx.nearest_option_ancestor(parent)
+            && cx.has_text(node)
+        {
+            cx.option_shown_changed(ancestor_option);
+        }
+        if self.radio {
+            cx.radio_groups_changed(parent);
+            cx.mark_all_radios_validity_dirty(parent);
+            cx.mark_all_radios_validity_dirty(node);
+        }
+        if !self.outside_forms.is_empty() {
+            let mut left = Vec::new();
+            cx.for_each_inclusive_descendant(cx.root_node(parent, false), |at| {
+                if cx.is_listed(at)
+                    && let Some(owner) = cx.form_owner(at)
+                    && self
+                        .outside_forms
+                        .iter()
+                        .any(|form| Gc::ptr_eq(*form, owner))
+                {
+                    left.push(at);
+                }
+            });
+            for element in left {
+                cx.reset_form_owner(element);
+            }
+        }
+    }
 }
 
 impl<'gc> Cx<'_, 'gc> {
@@ -577,7 +824,7 @@ impl<'gc> Cx<'_, 'gc> {
     /// one, and is connected): the first element in its tree with the id,
     /// if a form (`Some(None)` if not).
     fn form_attribute_target(&self, element: NodeRef<'gc>) -> Option<Option<NodeRef<'gc>>> {
-        if !self.is_connected(element) {
+        if !self.changes.forms.has_connected_attributed.get() || !self.is_connected(element) {
             return None;
         }
         let id = self
@@ -632,6 +879,69 @@ impl<'gc> Cx<'_, 'gc> {
         self.set_flag(element, PARSER_INSERTED, true);
     }
 
+    /// Begins inline form-insertion tracking for `inserted_connected` whenever
+    /// no connected element currently has a `form` attribute. Returns `Some`
+    /// when the caller handles form insertion inline (and skips
+    /// `form_inserted`).
+    #[inline]
+    pub(crate) fn begin_inline_form_insert(&self) -> Option<InlineFormInsert<'gc>> {
+        let seen = self.changes.forms.seen.get();
+        let form_flags = seen & FORM_SUBTREE_SEEN;
+        if form_flags == 0 || self.changes.forms.has_connected_attributed.get() {
+            return None;
+        }
+        let form_attr_bloom = if seen & FORM_ATTR_SEEN != 0 {
+            crate::bloom::attribute_bloom(names::local::FORM)
+        } else {
+            0
+        };
+        Some(InlineFormInsert {
+            forms: form_flags & FORMS_SEEN != 0,
+            fieldsets: form_flags & FIELDSETS_SEEN != 0,
+            radios: form_flags & RADIOS_SEEN != 0,
+            selects: form_flags & SELECTS_SEEN != 0,
+            datalists: form_flags & DATALISTS_SEEN != 0,
+            patterns: form_flags & PATTERNS_SEEN != 0,
+            form_attr_bloom,
+            above: None,
+            form_inside: false,
+            has_listed: false,
+            radio: false,
+            option: false,
+            checked_radios: Vec::new(),
+        })
+    }
+
+    /// Begins inline form-removal tracking for `removed_connected` under the
+    /// same conditions as [`Self::begin_inline_form_insert`].
+    #[inline]
+    pub(crate) fn begin_inline_form_remove(
+        &self,
+        parent: NodeRef<'gc>,
+        node: NodeRef<'gc>,
+    ) -> Option<InlineFormRemove<'gc>> {
+        let seen = self.changes.forms.seen.get();
+        let form_flags = seen & FORM_SUBTREE_SEEN;
+        if form_flags == 0 || self.changes.forms.has_connected_attributed.get() {
+            return None;
+        }
+        let fieldsets = form_flags & FIELDSETS_SEEN != 0;
+        if fieldsets {
+            self.fieldset_children_changed(parent, node);
+        }
+        Some(InlineFormRemove {
+            forms: form_flags & FORMS_SEEN != 0,
+            fieldsets,
+            radios: form_flags & RADIOS_SEEN != 0,
+            selects: form_flags & SELECTS_SEEN != 0,
+            datalists: form_flags & DATALISTS_SEEN != 0,
+            has_listed: false,
+            radio: false,
+            option: false,
+            outside_forms: Vec::new(),
+        })
+    }
+
     /// `node` was inserted into `parent` (`link`): HTML's insertion steps
     /// of the listed elements among its inclusive descendants (Blink's
     /// `ListedElement::InsertedInto`). Nothing until a form, a fieldset or
@@ -674,7 +984,7 @@ impl<'gc> Cx<'_, 'gc> {
         let connected = self.is_connected(node);
         // The one walk of the subtree finds what the steps after it would
         // each walk it for.
-        let (mut radio, mut option) = (false, false);
+        let (mut radio, mut option, mut has_listed) = (false, false, false);
         // The nearest form at or above `parent`, found once: the nearest
         // ancestor form of each of the subtree's elements, until the walk
         // has passed a form in the subtree (in tree order, an element's
@@ -688,12 +998,9 @@ impl<'gc> Cx<'_, 'gc> {
                 option |= selects && self.is_option(at);
                 return;
             }
-            radio |= radios && self.input_kind(at) == Some(InputKind::Radio);
-            if fieldsets {
-                self.ancestor_disabled_changed(at);
-            }
-            if datalists {
-                self.mark_validity_dirty(at);
+            has_listed = true;
+            if fieldsets || datalists {
+                self.invalidate_subtree_form_cache(at, fieldsets);
             }
             if patterns && connected && kind & INPUT != 0 {
                 self.note_pending_pattern_slow(at);
@@ -725,20 +1032,30 @@ impl<'gc> Cx<'_, 'gc> {
             }
             // HTML's: a checked radio button that becomes connected
             // unchecks its group.
-            if radios && connected {
-                self.uncheck_radio_group(at);
+            if radios
+                && kind & INPUT != 0
+                && let Some(checked) = self.radio_input_state(at)
+            {
+                radio = true;
+                if connected && checked {
+                    self.uncheck_radio_group(at);
+                }
             }
         });
         if fieldsets {
             self.fieldset_children_changed(parent, node);
-            // Connected ancestor `<fieldset>` validity was already notified by
-            // `ancestor_disabled_changed(at)` above while walking listed nodes.
+            if connected && has_listed {
+                self.notify_ancestor_fieldsets_validity(parent);
+            }
         }
         if option {
             self.options_inserted(parent, node);
         }
-        if selects && self.has_text(node) {
-            self.option_text_changed(parent);
+        if selects
+            && let Some(ancestor_option) = self.nearest_option_ancestor(parent)
+            && self.has_text(node)
+        {
+            self.option_shown_changed(ancestor_option);
         }
         // Radio buttons came into the tree's groups.
         if radio {
@@ -804,12 +1121,9 @@ impl<'gc> Cx<'_, 'gc> {
             let kind = self.form_kind(at);
             if kind & LISTED != 0 {
                 has_listed = true;
-                radio |= radios_seen && self.input_kind(at) == Some(InputKind::Radio);
-                if fieldsets {
-                    self.ancestor_disabled_changed(at);
-                }
-                if datalists {
-                    self.mark_validity_dirty(at);
+                radio |= radios_seen && kind & INPUT != 0 && self.radio_input_state(at).is_some();
+                if fieldsets || datalists {
+                    self.invalidate_subtree_form_cache(at, fieldsets);
                 }
                 // Its owner left behind. (One whose `form` attribute no
                 // longer counts, out of the document, is reset with the
@@ -839,8 +1153,11 @@ impl<'gc> Cx<'_, 'gc> {
         if option {
             self.options_removed(parent, node);
         }
-        if selects && self.has_text(node) {
-            self.option_text_changed(parent);
+        if selects
+            && let Some(ancestor_option) = self.nearest_option_ancestor(parent)
+            && self.has_text(node)
+        {
+            self.option_shown_changed(ancestor_option);
         }
         // Radio buttons left the tree's groups (`:indeterminate` only tracks
         // connected documents, while constraint validity also applies to
@@ -959,6 +1276,39 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
+    /// Whether at least one connected listed element currently has a `form`
+    /// attribute tracked in `FormState::attributed`.
+    #[inline]
+    pub(crate) fn has_connected_attributed(&self) -> bool {
+        self.changes.forms.has_connected_attributed.get()
+    }
+
+    /// Registers a connected listed `element` that carries a `form` attribute
+    /// so subsequent ID or tree changes reset its owner.
+    pub(crate) fn note_connected_attributed(&self, element: NodeRef<'gc>) {
+        let state = &self.changes.forms;
+        let id = self.node_id(element);
+        let mut attributed = state.attributed.take();
+        if !attributed.contains(&id) {
+            attributed.push(id);
+        }
+        state.has_connected_attributed.set(true);
+        state.attributed.set(attributed);
+    }
+
+    fn forget_connected_attributed(&self, element: NodeRef<'gc>) {
+        let raw = element.id.get();
+        if raw == 0 {
+            return;
+        }
+        let id = NodeId::from_raw(raw);
+        let state = &self.changes.forms;
+        let mut attributed = state.attributed.take();
+        attributed.retain(|entry| *entry != id);
+        state.has_connected_attributed.set(!attributed.is_empty());
+        state.attributed.set(attributed);
+    }
+
     /// `element`'s `form` attribute was set or removed (`present`): a
     /// listed element's owner is reset (Blink's
     /// `ListedElement::FormAttributeChanged`).
@@ -966,16 +1316,14 @@ impl<'gc> Cx<'_, 'gc> {
         if !self.is_listed(element) {
             return;
         }
-        let state = &self.changes.forms;
         self.see(FORMS_SEEN);
-        // (One that lost it is forgotten at the next reset of them.)
         if present {
-            let id = self.node_id(element);
-            let mut attributed = state.attributed.take();
-            if !attributed.contains(&id) {
-                attributed.push(id);
+            self.see(FORM_ATTR_SEEN);
+            if self.is_connected(element) {
+                self.note_connected_attributed(element);
             }
-            state.attributed.set(attributed);
+        } else if self.changes.forms.has_connected_attributed.get() {
+            self.forget_connected_attributed(element);
         }
         self.reset_form_owner(element);
     }
@@ -984,14 +1332,18 @@ impl<'gc> Cx<'_, 'gc> {
     /// attributes name may be another form.
     #[inline]
     pub(crate) fn form_id_changed(&self) {
-        if self.has_seen(FORMS_SEEN) {
+        if self.changes.forms.has_connected_attributed.get() {
             self.reset_attributed();
         }
     }
 
-    /// The owner of each listed element with a `form` attribute reset;
-    /// those collected or with none since forgotten.
+    /// The owner of each connected listed element with a `form` attribute
+    /// reset; those collected, disconnected, or with no `form` attribute
+    /// since are forgotten.
     fn reset_attributed(&self) {
+        if !self.changes.forms.has_connected_attributed.get() {
+            return;
+        }
         let state = &self.changes.forms;
         let mut attributed = state.attributed.take();
         attributed.retain(|id| match self.node_by_id(*id) {
@@ -1001,11 +1353,12 @@ impl<'gc> Cx<'_, 'gc> {
                     .is_some() =>
             {
                 self.reset_form_owner(element);
-                true
+                self.is_connected(element)
             }
             _ => false,
         });
         // A reset changes no `form` attribute: none were added meanwhile.
+        state.has_connected_attributed.set(!attributed.is_empty());
         state.attributed.set(attributed);
     }
 
@@ -1529,6 +1882,26 @@ impl<'gc> Cx<'_, 'gc> {
             at = self.next_sibling(child);
         }
         None
+    }
+
+    /// Invalidates cached `ancestor_disabled` and aggregate validity on
+    /// `element` without firing per-element style notifications (used during
+    /// subtree insertion — whose root gets `NEEDS_STYLE_RECALC` and whose
+    /// ancestor `<fieldset>`s are notified once — and subtree removal, where
+    /// `element` is already disconnected).
+    #[inline]
+    fn invalidate_subtree_form_cache(&self, element: NodeRef<'gc>, clear_ancestor_disabled: bool) {
+        if let Some(association) = self.association(element) {
+            if clear_ancestor_disabled {
+                association.ancestor_disabled.set(UNKNOWN);
+            }
+            let flags = association.validity_flags.get();
+            if flags & crate::validity::VALIDITY_DIRTY == 0 {
+                association
+                    .validity_flags
+                    .set(flags | crate::validity::VALIDITY_DIRTY);
+            }
+        }
     }
 
     /// What `element`'s ancestors say of its being disabled is found again

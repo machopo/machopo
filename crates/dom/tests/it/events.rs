@@ -711,3 +711,120 @@ fn a_documents_listeners_and_handlers_are_erased() {
         );
     });
 }
+
+#[test]
+fn snapshot_listeners_for_pass_filters_phase_and_legacy_fallback() {
+    use dom::{ListenerFlags, QualName, TargetRef};
+
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let doc = cx.create_document(true);
+        let empty = TargetRef::Node(cx.create_element(doc, QualName::html("div")));
+        let target = TargetRef::Node(cx.create_element(doc, QualName::html("div")));
+        let legacy_only = TargetRef::Node(cx.create_element(doc, QualName::html("div")));
+        let event = cx.create_event(
+            dom::names::event::ANIMATIONEND,
+            EventFlags {
+                bubbles: true,
+                trusted: true,
+                ..EventFlags::default()
+            },
+            None,
+        );
+        let legacy = Some(dom::names::event::WEBKIT_ANIMATION_END);
+
+        // Listener-less target returns 0 without touching the snapshot.
+        assert_eq!(
+            cx.snapshot_listeners_for_pass(event, empty, true, legacy),
+            (0, false)
+        );
+        assert!(cx.snapshot_at(event, 0).is_none());
+
+        // A bubble listener of the event's own type suppresses legacy
+        // capture listeners on the same target (DOM inner invoke).
+        let bubble_own = cx.add_listener(
+            target,
+            dom::names::event::ANIMATIONEND,
+            ListenerFlags::default(),
+        );
+        let _capture_legacy = cx.add_listener(
+            target,
+            dom::names::event::WEBKIT_ANIMATION_END,
+            ListenerFlags {
+                capture: true,
+                ..ListenerFlags::default()
+            },
+        );
+        assert_eq!(
+            cx.snapshot_listeners_for_pass(event, target, true, legacy),
+            (0, false),
+            "own-type bubble listener blocks legacy capture fallback"
+        );
+        assert_eq!(
+            cx.snapshot_listeners_for_pass(event, target, false, legacy),
+            (1, false)
+        );
+        assert!(elise::Gc::ptr_eq(
+            cx.snapshot_at(event, 0).unwrap(),
+            bubble_own
+        ));
+
+        // Without any own-type listener, legacy fallback runs only in its
+        // matching phase.
+        let legacy_cap = cx.add_listener(
+            legacy_only,
+            dom::names::event::WEBKIT_ANIMATION_END,
+            ListenerFlags {
+                capture: true,
+                ..ListenerFlags::default()
+            },
+        );
+        assert_eq!(
+            cx.snapshot_listeners_for_pass(event, legacy_only, false, legacy),
+            (0, false)
+        );
+        assert_eq!(
+            cx.snapshot_listeners_for_pass(event, legacy_only, true, legacy),
+            (1, true)
+        );
+        assert!(elise::Gc::ptr_eq(
+            cx.snapshot_at(event, 0).unwrap(),
+            legacy_cap
+        ));
+
+        // `has_listeners` tracks listener presence accurately across add,
+        // last-listener removal, and re-add on both nodes and EventTargets.
+        assert!(cx.has_listeners(legacy_only));
+        cx.remove_listener(legacy_only, legacy_cap);
+        assert!(!cx.has_listeners(legacy_only));
+        assert_eq!(
+            cx.snapshot_listeners_for_pass(event, legacy_only, true, legacy),
+            (0, false)
+        );
+        let readded = cx.add_listener(
+            legacy_only,
+            dom::names::event::ANIMATIONEND,
+            ListenerFlags::default(),
+        );
+        assert!(cx.has_listeners(legacy_only));
+        assert_eq!(
+            cx.snapshot_listeners_for_pass(event, legacy_only, false, legacy),
+            (1, false)
+        );
+        assert!(elise::Gc::ptr_eq(
+            cx.snapshot_at(event, 0).unwrap(),
+            readded
+        ));
+
+        let plain = TargetRef::EventTarget(cx.create_event_target());
+        assert!(!cx.has_listeners(plain));
+        let plain_l = cx.add_listener(
+            plain,
+            dom::names::event::ANIMATIONEND,
+            ListenerFlags::default(),
+        );
+        assert!(cx.has_listeners(plain));
+        cx.remove_listener(plain, plain_l);
+        assert!(!cx.has_listeners(plain));
+    });
+}

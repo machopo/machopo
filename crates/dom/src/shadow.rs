@@ -614,6 +614,24 @@ impl<'gc> Cx<'_, 'gc> {
         });
     }
 
+    /// As [`Self::for_each_shadow_including_inclusive_descendant`], also
+    /// telling whether `at` is in `root`'s own tree scope (`in_root_tree`,
+    /// `false` inside any nested shadow tree beneath a host in `root`).
+    #[inline]
+    pub(crate) fn for_each_shadow_including_inclusive_descendant_with_tree(
+        &self,
+        root: NodeRef<'gc>,
+        mut f: impl FnMut(NodeRef<'gc>, bool, bool),
+    ) {
+        let in_shadow = self.shadow_scope(root).is_some();
+        self.for_each_inclusive_descendant(root, |at| {
+            f(at, in_shadow, true);
+            if at.scope.get() & SHADOW_HOST != 0 {
+                self.for_each_in_shadow_trees(at, &mut |node, _| f(node, true, false));
+            }
+        });
+    }
+
     /// `f` of the nodes of `host`'s shadow tree and of those in it.
     #[cold]
     #[inline(never)]

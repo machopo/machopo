@@ -782,11 +782,7 @@ impl SourceNode {
             }
             SourceKind::Text(text) => SvgNodeKind::Text(text.lay_out(viewport, glyph_ink)),
             kind => {
-                let path = shape_path(kind, style, &units);
-                let bbox = match &path {
-                    Some(path) => path.tight_bounds(),
-                    None => empty_shape_bbox(kind, style, &units),
-                };
+                let (path, bbox) = shape_path_and_bbox(kind, style, &units);
                 // A gradient in its object bounding box's units, which
                 // one that renders nothing has none of.
                 let server = |server: &Option<SourceServer>| {
@@ -824,19 +820,28 @@ impl SourceNode {
             kind,
         };
         let is_use = matches!(self.kind, SourceKind::Use(..));
-        node.transform = style
-            .transform_about_origin_affine(reference_box(&node, viewport, is_use))
-            .unwrap_or(Affine::IDENTITY);
-        let fill_box = || crate::svg_geometry::own_bbox(&node, is_use).unwrap_or_default();
+        // Skip computing the reference bounding box when the node has no
+        // transform: on container `<g>` / `<svg>` elements `reference_box`
+        // walks the subtree.
+        node.transform = if style.has_transform() {
+            style
+                .transform_about_origin_affine(reference_box(&node, viewport, is_use))
+                .unwrap_or(Affine::IDENTITY)
+        } else {
+            Affine::IDENTITY
+        };
         node.clip_path = match &style.rare.clip_path {
-            ClipPath::Url(_) => self
-                .clip
-                .as_ref()
-                .map(|clip| clip.lay_out(viewport, fill_box())),
+            ClipPath::None => None,
+            ClipPath::Url(_) => self.clip.as_ref().map(|clip| {
+                clip.lay_out(
+                    viewport,
+                    crate::svg_geometry::own_bbox(&node, is_use).unwrap_or_default(),
+                )
+            }),
             clip_path => crate::clip_path::svg_shape_clip_paths(
                 clip_path,
-                fill_box(),
-                crate::svg_geometry::painted_stroke_bbox(&node, is_use).unwrap_or_default(),
+                || crate::svg_geometry::own_bbox(&node, is_use).unwrap_or_default(),
+                || crate::svg_geometry::painted_stroke_bbox(&node, is_use).unwrap_or_default(),
                 viewport,
             ),
         };
@@ -1070,12 +1075,7 @@ pub(crate) fn unrendered_shape_path(
     let units = Units {
         viewport: SizeF::default(),
     };
-    let path = shape_path(&kind, style, &units);
-    let bbox = match &path {
-        Some(path) => path.tight_bounds(),
-        None => empty_shape_bbox(&kind, style, &units),
-    };
-    (path, bbox)
+    shape_path_and_bbox(&kind, style, &units)
 }
 
 /// Where a rect, circle or ellipse with no area is: its `x` and `y` and
@@ -1117,11 +1117,18 @@ fn empty_shape_bbox(kind: &SourceKind, style: &ComputedStyle, units: &Units) -> 
     Some(RectF::new(cx - rx, cy - ry, 2.0 * rx, 2.0 * ry))
 }
 
-/// A shape's path in its user space; `None` where it renders nothing.
-fn shape_path(kind: &SourceKind, style: &ComputedStyle, units: &Units) -> Option<Path> {
+/// A shape's path in its user space (`None` where it renders nothing) and its
+/// tight object bounding box. Basic shapes (`rect`, `circle`, `ellipse`,
+/// `line`) compute exact closed-form bounds directly without converting their
+/// conic arcs through `kurbo`.
+fn shape_path_and_bbox(
+    kind: &SourceKind,
+    style: &ComputedStyle,
+    units: &Units,
+) -> (Option<Path>, Option<RectF>) {
     let svg = &style.svg_non_inherited;
     let mut path = Path::new();
-    match kind {
+    let known_bbox = match kind {
         SourceKind::Rect => {
             let length = |size: &Size, base: f32| match size.to_length_percentage() {
                 Some(lp) => units.resolve(&lp, base),
@@ -1131,7 +1138,7 @@ fn shape_path(kind: &SourceKind, style: &ComputedStyle, units: &Units) -> Option
             let w = length(&style.box_data.width, units.viewport.width);
             let h = length(&style.box_data.height, units.viewport.height);
             if w <= 0.0 || h <= 0.0 {
-                return None;
+                return (None, empty_shape_bbox(kind, style, units));
             }
             // An `auto` radius is the other's; both are at most half the
             // side (SVG 2, "the rect element").
@@ -1144,26 +1151,25 @@ fn shape_path(kind: &SourceKind, style: &ComputedStyle, units: &Units) -> Option
                 (Some(rx), Some(ry)) => (rx, ry),
             };
             let (rx, ry) = (rx.clamp(0.0, w / 2.0), ry.clamp(0.0, h / 2.0));
+            let rect = RectF::new(x, y, w, h);
             // As Blink's `Path::AddRoundedRect` and `AddRect` add them:
             // `addRRect` from just after the top left corner, `addRect`
             // from it, clockwise.
             if rx > 0.0 && ry > 0.0 {
-                path.add_round_rect(RectF::new(x, y, w, h), [SizeF::new(rx, ry); 4], true);
+                path.add_round_rect(rect, [SizeF::new(rx, ry); 4], true);
             } else {
                 path.add_rect(PointF::new(x, y), PointF::new(x + w, y + h));
             }
+            Some(rect)
         }
         SourceKind::Circle => {
             let r = units.diagonal(&svg.r);
             if r <= 0.0 {
-                return None;
+                return (None, empty_shape_bbox(kind, style, units));
             }
-            oval(
-                &mut path,
-                PointF::new(units.x(&svg.cx), units.y(&svg.cy)),
-                r,
-                r,
-            );
+            let center = PointF::new(units.x(&svg.cx), units.y(&svg.cy));
+            oval(&mut path, center, r, r);
+            Some(RectF::new(center.x - r, center.y - r, 2.0 * r, 2.0 * r))
         }
         SourceKind::Ellipse => {
             let rx = auto_or(&svg.rx, |v| units.x(v));
@@ -1172,24 +1178,33 @@ fn shape_path(kind: &SourceKind, style: &ComputedStyle, units: &Units) -> Option
             let (rx, ry) = match (rx, ry) {
                 (Some(rx), Some(ry)) => (rx, ry),
                 (Some(r), None) | (None, Some(r)) => (r, r),
-                (None, None) => return None,
+                (None, None) => return (None, empty_shape_bbox(kind, style, units)),
             };
             if rx <= 0.0 || ry <= 0.0 {
-                return None;
+                return (None, empty_shape_bbox(kind, style, units));
             }
-            oval(
-                &mut path,
-                PointF::new(units.x(&svg.cx), units.y(&svg.cy)),
-                rx,
-                ry,
-            );
+            let center = PointF::new(units.x(&svg.cx), units.y(&svg.cy));
+            oval(&mut path, center, rx, ry);
+            Some(RectF::new(center.x - rx, center.y - ry, 2.0 * rx, 2.0 * ry))
         }
         SourceKind::Line([x1, y1, x2, y2]) => {
-            path.move_to(PointF::new(units.x(x1), units.y(y1)));
-            path.line_to(PointF::new(units.x(x2), units.y(y2)));
+            let p1 = PointF::new(units.x(x1), units.y(y1));
+            let p2 = PointF::new(units.x(x2), units.y(y2));
+            path.move_to(p1);
+            path.line_to(p2);
+            let min_x = p1.x.min(p2.x);
+            let min_y = p1.y.min(p2.y);
+            Some(RectF::new(
+                min_x,
+                min_y,
+                p1.x.max(p2.x) - min_x,
+                p1.y.max(p2.y) - min_y,
+            ))
         }
         SourceKind::Poly { points, closed } => {
-            let (first, rest) = points.split_first()?;
+            let Some((first, rest)) = points.split_first() else {
+                return (None, None);
+            };
             path.move_to(*first);
             for &point in rest {
                 path.line_to(point);
@@ -1197,18 +1212,27 @@ fn shape_path(kind: &SourceKind, style: &ComputedStyle, units: &Units) -> Option
             if *closed {
                 path.close();
             }
+            None
         }
-        SourceKind::Path => computed_style::append_path_data(&mut path, svg.d.as_deref()?),
+        SourceKind::Path => {
+            let Some(d) = svg.d.as_deref() else {
+                return (None, None);
+            };
+            computed_style::append_path_data(&mut path, d);
+            None
+        }
         SourceKind::Group
         | SourceKind::Svg(_)
         | SourceKind::Use(..)
         | SourceKind::Symbol(_)
         | SourceKind::Hidden
         | SourceKind::Text(_) => {
-            return None;
+            return (None, None);
         }
-    }
-    Some(path.with_fill_rule(style.svg.fill_rule))
+    };
+    let path = path.with_fill_rule(style.svg.fill_rule);
+    let bbox = known_bbox.or_else(|| path.tight_bounds());
+    (Some(path), bbox)
 }
 
 fn auto_or(

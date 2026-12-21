@@ -1619,6 +1619,7 @@ impl<'gc> Cx<'_, 'gc> {
         set_bits(&event.flags, TRUSTED, trusted);
     }
 
+    #[inline]
     pub fn event_state(&self, event: Gc<'gc, Event>) -> EventState {
         let bits = event.flags.get();
         EventState {
@@ -1794,6 +1795,7 @@ impl<'gc> Cx<'_, 'gc> {
         event.path.get(self.gc).map_or(0, |path| path.len())
     }
 
+    #[inline]
     pub fn event_path_at(&self, event: Gc<'gc, Event>, index: usize) -> Option<TargetRef<'gc>> {
         event
             .path
@@ -1812,24 +1814,18 @@ impl<'gc> Cx<'_, 'gc> {
     /// `event`'s snapshot made `target`'s listeners of its type, in their
     /// order (DOM's "clone listeners"): how many.
     pub fn snapshot_listeners(&self, event: Gc<'gc, Event>, target: TargetRef<'gc>) -> usize {
-        let snapshot = match event.snapshot.get(self.gc) {
-            Some(snapshot) => {
+        let Some(listeners) = self.listeners(target) else {
+            if let Some(snapshot) = event.snapshot.get(self.gc) {
                 snapshot.clear(self.gc);
-                snapshot
             }
-            None => {
-                let snapshot = HeapVector::new(self.gc, 1);
-                event.snapshot.set(self.gc, Some(snapshot));
-                snapshot
-            }
+            return 0;
         };
-        if let Some(listeners) = self.listeners(target) {
-            let event_type = event.event_type.get();
-            for index in 0..listeners.len() {
-                let listener = listeners.get(self.gc, index).expect("below the length");
-                if listener.type_and_flags.get() & LISTENER_TYPE == event_type {
-                    snapshot.push(self.gc, listener);
-                }
+        let snapshot = self.fresh_event_snapshot(event);
+        let event_type = event.event_type.get();
+        for index in 0..listeners.len() {
+            let listener = listeners.get(self.gc, index).expect("below the length");
+            if listener.type_and_flags.get() & LISTENER_TYPE == event_type {
+                snapshot.push(self.gc, listener);
             }
         }
         snapshot.len()
@@ -1845,8 +1841,7 @@ impl<'gc> Cx<'_, 'gc> {
         target: TargetRef<'gc>,
         legacy_type: NameId,
     ) -> usize {
-        let snapshot = event.snapshot.get(self.gc).expect("snapshot taken first");
-        snapshot.clear(self.gc);
+        let snapshot = self.fresh_event_snapshot(event);
         if let Some(listeners) = self.listeners(target) {
             for index in 0..listeners.len() {
                 let listener = listeners.get(self.gc, index).expect("below the length");
@@ -1856,6 +1851,78 @@ impl<'gc> Cx<'_, 'gc> {
             }
         }
         snapshot.len()
+    }
+
+    /// Snapshots `target`'s listeners matching `event`'s type and `capture`
+    /// phase (falling back to `legacy_type` only when `target` has no
+    /// listeners of `event`'s own type in either phase, per DOM's legacy
+    /// event type dispatch). Returns `(count, used_legacy)`; allocates or
+    /// clears `event.snapshot` only when at least one listener matches.
+    pub fn snapshot_listeners_for_pass(
+        &self,
+        event: Gc<'gc, Event>,
+        target: TargetRef<'gc>,
+        capture: bool,
+        legacy_type: Option<NameId>,
+    ) -> (usize, bool) {
+        let Some(listeners) = self.listeners(target) else {
+            return (0, false);
+        };
+        let len = listeners.len();
+        if len == 0 {
+            return (0, false);
+        }
+        let event_type = event.event_type.get();
+        let want_capture = if capture { CAPTURE } else { 0 };
+        let mask = LISTENER_TYPE | CAPTURE;
+        let want = event_type | want_capture;
+        let mut snapshot: Option<Gc<'gc, HeapVector<Listener>>> = None;
+        let mut found_own_type = false;
+        for index in 0..len {
+            let listener = listeners.get(self.gc, index).expect("below the length");
+            let bits = listener.type_and_flags.get();
+            if bits & mask == want {
+                let list = *snapshot.get_or_insert_with(|| self.fresh_event_snapshot(event));
+                list.push(self.gc, listener);
+                found_own_type = true;
+            } else if legacy_type.is_some() && bits & LISTENER_TYPE == event_type {
+                found_own_type = true;
+            }
+        }
+        if let Some(list) = snapshot {
+            return (list.len(), false);
+        }
+        if let Some(legacy_type) = legacy_type
+            && !found_own_type
+        {
+            let want_legacy = legacy_type | want_capture;
+            for index in 0..len {
+                let listener = listeners.get(self.gc, index).expect("below the length");
+                if listener.type_and_flags.get() & mask == want_legacy {
+                    let list = *snapshot.get_or_insert_with(|| self.fresh_event_snapshot(event));
+                    list.push(self.gc, listener);
+                }
+            }
+            if let Some(list) = snapshot {
+                return (list.len(), true);
+            }
+        }
+        (0, false)
+    }
+
+    #[inline]
+    fn fresh_event_snapshot(&self, event: Gc<'gc, Event>) -> Gc<'gc, HeapVector<Listener>> {
+        match event.snapshot.get(self.gc) {
+            Some(snapshot) => {
+                snapshot.clear(self.gc);
+                snapshot
+            }
+            None => {
+                let snapshot = HeapVector::new(self.gc, 1);
+                event.snapshot.set(self.gc, Some(snapshot));
+                snapshot
+            }
+        }
     }
 
     /// The listener at `index` of `event`'s snapshot.
@@ -1917,6 +1984,28 @@ impl<'gc> Cx<'_, 'gc> {
             .listeners
             .get(self.gc)
             .is_some_and(|list| !list.is_empty())
+    }
+
+    /// Whether `target` currently has at least one registered event listener.
+    /// Inlined across crate boundaries so event dispatch skips listener-less
+    /// ancestors in the path without an out-of-line call.
+    #[inline]
+    pub fn has_listeners(&self, target: TargetRef<'gc>) -> bool {
+        match target {
+            TargetRef::Node(node) => node.flags.get() & HAS_LISTENERS != 0,
+            TargetRef::Window(window) => window
+                .listeners
+                .get(self.gc)
+                .is_some_and(|list| !list.is_empty()),
+            TargetRef::EventTarget(target) => target
+                .listeners
+                .get(self.gc)
+                .is_some_and(|list| !list.is_empty()),
+            TargetRef::WorkerGlobal(global) => global
+                .listeners
+                .get(self.gc)
+                .is_some_and(|list| !list.is_empty()),
+        }
     }
 
     /// `target`'s listeners, in the order they were added; none if it never
@@ -2328,6 +2417,11 @@ impl<'gc> Cx<'_, 'gc> {
         });
         if let Some(index) = found {
             listeners.remove(self.gc, index);
+            if listeners.is_empty()
+                && let TargetRef::Node(node) = target
+            {
+                self.set_flag(node, HAS_LISTENERS, false);
+            }
             let bits = listener.type_and_flags.get();
             listener.type_and_flags.set(bits | REMOVED);
             if is_wheel_type(bits & LISTENER_TYPE) {

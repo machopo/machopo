@@ -208,6 +208,12 @@ pub(crate) struct FrameView {
     /// Cached origin partition key for this view's document, refreshed during
     /// style update so layout and canvas shaping do not need `&Cx`.
     origin_key: crate::web_fonts::FontOriginKey,
+    /// Last `Cx::document_web_font_context_version` synchronized into
+    /// `web_fonts` and `origin_key` (`None` before the first style update).
+    web_font_context_version: Option<u64>,
+    /// Whether `web_fonts` currently holds any `@font-face` rules for this
+    /// document, so empty-to-empty style updates skip borrowing `web_fonts`.
+    has_document_font_rules: bool,
     /// Per-local-root animated raster image playback state
     /// (`cc::ImageAnimationController`).
     animated_images: crate::animated_images::AnimatedImageController,
@@ -610,6 +616,8 @@ impl FrameView {
             output: None,
             web_fonts: crate::web_fonts::WebFonts::default(),
             origin_key: crate::web_fonts::FontOriginKey::Opaque(document_node),
+            web_font_context_version: None,
+            has_document_font_rules: false,
             animated_images: crate::animated_images::AnimatedImageController::default(),
             smooth_scroll_gestures: false,
             held_scroll_key: None,
@@ -636,6 +644,8 @@ impl FrameView {
             child.set_web_fonts(web_fonts.clone());
         }
         self.web_fonts = web_fonts;
+        self.web_font_context_version = None;
+        self.has_document_font_rules = false;
     }
 
     pub(crate) fn web_fonts(&self) -> &crate::web_fonts::WebFonts {
@@ -2474,26 +2484,33 @@ impl FrameView {
             });
         });
         let doc_ref = document.get(cx.gc);
-        let origin_key = crate::web_fonts::origin_key_for(cx, doc_ref);
-        // What its faces' sources are asked of as they are tried, in
-        // layout and canvas text too, where no `Cx` is.
-        let mut web_fonts = self.web_fonts.borrow_mut();
-        web_fonts.set_content_security_policies(
-            self.document_node,
-            cx.document_content_security_policies(doc_ref),
-        );
-        web_fonts.set_mixed_content_context(
-            self.document_node,
-            cx.document_prohibits_mixed_security_contexts(doc_ref),
-            cx.document_url(doc_ref)
-                .map(|url| url.to_string())
-                .unwrap_or_default(),
-        );
-        web_fonts.set_insecure_requests_policy(
-            self.document_node,
-            cx.document_insecure_requests_policy(doc_ref),
-        );
-        drop(web_fonts);
+        let context_version = cx.document_web_font_context_version(doc_ref);
+        if self.web_font_context_version != Some(context_version) {
+            let origin_key = crate::web_fonts::origin_key_for(cx, doc_ref);
+            // What its faces' sources are asked of as they are tried, in
+            // layout and canvas text too, where no `Cx` is.
+            let mut web_fonts = self.web_fonts.borrow_mut();
+            web_fonts.set_content_security_policies(
+                self.document_node,
+                cx.document_content_security_policies(doc_ref),
+            );
+            let prohibits_mixed = cx.document_prohibits_mixed_security_contexts(doc_ref);
+            let mixed_url = if prohibits_mixed {
+                cx.document_url(doc_ref)
+                    .map(|url| url.to_string())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            web_fonts.set_mixed_content_context(self.document_node, prohibits_mixed, mixed_url);
+            web_fonts.set_insecure_requests_policy(
+                self.document_node,
+                cx.document_insecure_requests_policy(doc_ref),
+            );
+            drop(web_fonts);
+            self.origin_key = origin_key;
+            self.web_font_context_version = Some(context_version);
+        }
         let font_rules = style.document_font_faces();
         // The images the backgrounds styled since show: those the list of
         // available images has drawn, the others fetched (Blink's style
@@ -2527,10 +2544,12 @@ impl FrameView {
                 self.paint_dirty = true;
             }
         }
-        if self
-            .web_fonts
-            .borrow_mut()
-            .sync_rules(self.document_node, font_rules)
+        let has_font_rules = !font_rules.is_empty();
+        if (has_font_rules || self.has_document_font_rules)
+            && self
+                .web_fonts
+                .borrow_mut()
+                .sync_rules(self.document_node, font_rules)
         {
             let restyle_fonts = self.style.invalidate_font_metrics();
             if self.box_tree.is_some() {
@@ -2544,7 +2563,7 @@ impl FrameView {
                 });
             }
         }
-        self.origin_key = origin_key;
+        self.has_document_font_rules = has_font_rules;
         // Activate any `@font-face` loads triggered by font-relative CSS units
         // (`ch`/`ex`/`cap`/`ic`/`lh`) during style recalculation so empty
         // elements and `getComputedStyle()` settle `local()`/cached faces
@@ -5049,13 +5068,15 @@ impl dom_api::FontLoadingHost for Frame {
                     document,
                     cx.document_content_security_policies(doc),
                 );
-                web_fonts.set_mixed_content_context(
-                    document,
-                    cx.document_prohibits_mixed_security_contexts(doc),
+                let prohibits_mixed = cx.document_prohibits_mixed_security_contexts(doc);
+                let mixed_url = if prohibits_mixed {
                     cx.document_url(doc)
                         .map(|url| url.to_string())
-                        .unwrap_or_default(),
-                );
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                web_fonts.set_mixed_content_context(document, prohibits_mixed, mixed_url);
                 web_fonts.set_insecure_requests_policy(
                     document,
                     cx.document_insecure_requests_policy(doc),
@@ -11952,5 +11973,69 @@ mod tests {
         let mut ends = Vec::new();
         page.view.take_scrollend_events(&mut ends);
         assert_eq!(ends, vec![box_id]);
+    }
+
+    #[test]
+    fn web_font_context_version_refreshes_origin_and_policies_on_change() {
+        use site::csp::{Delivery, Disposition, Policy, SelfSource};
+        use site::mixed_content::InsecureRequestPolicy;
+
+        let mut page = Page::new("<style>p { color: black }</style><p id=t>hi</p>");
+        let doc = page.view.document.clone();
+        page.update(SIZE, 1.0);
+        let initial_version = page.view.web_font_context_version;
+        assert!(initial_version.is_some());
+
+        // Unchanged style updates keep the cached version without bumping.
+        page.dom.mutate(|cx| {
+            let p = cx.element_by_id(doc.get(cx.gc), "t").unwrap();
+            cx.set_attribute(p, "class", "a");
+        });
+        page.update(SIZE, 1.0);
+        assert_eq!(page.view.web_font_context_version, initial_version);
+
+        // Committing origin without changing URL (inherited `source` origin,
+        // e.g. `about:blank` iframe) must still bump the version and refresh
+        // `origin_key`.
+        page.dom.mutate(|cx| {
+            let d = doc.get(cx.gc);
+            let creator = cx.create_document(true);
+            cx.commit_document_origin(creator, Some("https://example.test/creator"), false, None);
+            cx.commit_document_origin(d, None, false, Some(creator));
+        });
+        page.update(SIZE, 1.0);
+        assert_eq!(
+            page.view.origin_key,
+            crate::web_fonts::FontOriginKey::Tuple("https://example.test".to_owned())
+        );
+        let after_origin = page.view.web_font_context_version;
+        assert_ne!(after_origin, initial_version);
+
+        page.dom.mutate(|cx| {
+            let d = doc.get(cx.gc);
+            let policies: Arc<[Policy]> = [Policy::parse(
+                "font-src 'none'",
+                Disposition::Enforce,
+                Delivery::Header,
+                &SelfSource::new("https", "example.test", Some(443)),
+            )]
+            .into();
+            cx.set_document_content_security_policies(d, policies);
+            cx.set_document_prohibits_mixed_security_contexts(d, true);
+            cx.set_document_insecure_requests_policy(
+                d,
+                InsecureRequestPolicy::UPGRADE_INSECURE_REQUESTS,
+            );
+        });
+        page.update(SIZE, 1.0);
+        assert_ne!(page.view.web_font_context_version, after_origin);
+
+        // Swapping the shared `WebFonts` store invalidates the cached version
+        // so the new store is populated on the next style update.
+        page.view
+            .set_web_fonts(crate::web_fonts::WebFonts::default());
+        assert_eq!(page.view.web_font_context_version, None);
+        page.update(SIZE, 1.0);
+        assert!(page.view.web_font_context_version.is_some());
     }
 }

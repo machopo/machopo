@@ -1155,6 +1155,65 @@ impl Path {
     /// Skia keeps it (a path of a move alone is at its point), unless
     /// another move right after it replaces it. `None` without points.
     pub fn tight_bounds(&self) -> Option<RectF> {
+        // Fast path for curve-free paths (rects, lines, polylines, linear
+        // SVG paths): matches `to_kurbo()` without allocating a `BezPath`.
+        let mut corners: Option<(PointF, PointF)> = None;
+        let mut include = |p: PointF| {
+            corners = Some(match corners {
+                None => (p, p),
+                Some((min, max)) => (
+                    PointF::new(min.x.min(p.x), min.y.min(p.y)),
+                    PointF::new(max.x.max(p.x), max.y.max(p.y)),
+                ),
+            });
+        };
+        let mut current = PointF::default();
+        let mut start = PointF::default();
+        let mut needs_move = true;
+        for (i, element) in self.elements.iter().enumerate() {
+            match *element {
+                PathElement::MoveTo(p) => {
+                    current = p;
+                    start = p;
+                    needs_move = false;
+                    // A move immediately replaced by another move does not count.
+                    if !matches!(
+                        self.elements.get(i.saturating_add(1)),
+                        Some(PathElement::MoveTo(_))
+                    ) {
+                        include(p);
+                    }
+                }
+                PathElement::LineTo(p) => {
+                    if needs_move {
+                        include(current);
+                        start = current;
+                        needs_move = false;
+                    }
+                    current = p;
+                    include(p);
+                }
+                PathElement::Close => {
+                    current = start;
+                    needs_move = true;
+                }
+                PathElement::QuadTo(..) | PathElement::ConicTo(..) | PathElement::CubicTo(..) => {
+                    return self.kurbo_tight_bounds();
+                }
+            }
+        }
+        corners.map(|(min, max)| {
+            RectF::new(
+                min.x,
+                min.y,
+                f32_from_f64(f64::from(max.x) - f64::from(min.x)),
+                f32_from_f64(f64::from(max.y) - f64::from(min.y)),
+            )
+        })
+    }
+
+    #[cold]
+    fn kurbo_tight_bounds(&self) -> Option<RectF> {
         use kurbo::{PathEl, Shape};
         let path = self.to_kurbo();
         let elements = path.elements();
@@ -2066,6 +2125,77 @@ mod tests {
             kurbo::PathEl::MoveTo(kurbo::Point::new(5.0, 5.0)),
             "the move Skia injects after a close"
         );
+    }
+
+    #[test]
+    fn linear_tight_bounds_matches_kurbo_across_edge_cases() {
+        let p = PointF::new;
+        let check = |path: &Path| {
+            assert_eq!(
+                path.tight_bounds(),
+                path.kurbo_tight_bounds(),
+                "elements={:?}",
+                path.elements()
+            );
+        };
+
+        // Empty and close-only paths.
+        check(&Path::new());
+        let mut close_only = Path::new();
+        close_only.close();
+        check(&close_only);
+        assert_eq!(close_only.tight_bounds(), None);
+
+        // Close before an initial segment still injects (0, 0).
+        let mut close_then_line = Path::new();
+        close_then_line.close();
+        close_then_line.line_to(p(12.0, -4.0));
+        check(&close_then_line);
+        assert_eq!(
+            close_then_line.tight_bounds(),
+            Some(RectF::new(0.0, -4.0, 12.0, 4.0))
+        );
+
+        // Consecutive moves replace the earlier move, while a move before
+        // Close counts even if followed by another move.
+        let mut replaced_move = Path::new();
+        replaced_move.move_to(p(500.0, 500.0));
+        replaced_move.move_to(p(10.0, 20.0));
+        replaced_move.line_to(p(30.0, 25.0));
+        check(&replaced_move);
+        assert_eq!(
+            replaced_move.tight_bounds(),
+            Some(RectF::new(10.0, 20.0, 20.0, 5.0))
+        );
+
+        let mut move_close_move = Path::new();
+        move_close_move.move_to(p(-5.0, 10.0));
+        move_close_move.close();
+        move_close_move.move_to(p(15.0, -2.0));
+        check(&move_close_move);
+        assert_eq!(
+            move_close_move.tight_bounds(),
+            Some(RectF::new(-5.0, -2.0, 20.0, 12.0))
+        );
+
+        // Post-close line restarts from subpath start.
+        let mut after_close = Path::new();
+        after_close.move_to(p(4.0, 6.0));
+        after_close.line_to(p(8.0, 6.0));
+        after_close.close();
+        after_close.line_to(p(2.0, 12.0));
+        check(&after_close);
+        assert_eq!(
+            after_close.tight_bounds(),
+            Some(RectF::new(2.0, 6.0, 6.0, 6.0))
+        );
+
+        // Curve fallback matches kurbo directly.
+        let mut curved = Path::new();
+        curved.move_to(p(0.0, 0.0));
+        curved.line_to(p(10.0, 0.0));
+        curved.cubic_to(p(10.0, 20.0), p(20.0, 20.0), p(20.0, 0.0));
+        check(&curved);
     }
 
     #[test]

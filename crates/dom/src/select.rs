@@ -859,6 +859,22 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
+    /// Nearest `<option>` ancestor of `parent` (including `parent` itself),
+    /// stopping at a `<select>` boundary.
+    pub(crate) fn nearest_option_ancestor(&self, parent: NodeRef<'gc>) -> Option<NodeRef<'gc>> {
+        let mut at = Some(parent);
+        while let Some(node) = at {
+            if self.is_option(node) {
+                return Some(node);
+            }
+            if self.is_select(node) {
+                return None;
+            }
+            at = self.parent(node);
+        }
+        None
+    }
+
     /// Text in `parent`'s subtree changed (a text's data, or children that
     /// have text came or went): the nearest option ancestor's, if any,
     /// shown again. Nothing until a select is made.
@@ -866,16 +882,8 @@ impl<'gc> Cx<'_, 'gc> {
         if !self.has_seen(SELECTS_SEEN) {
             return;
         }
-        let mut at = Some(parent);
-        while let Some(node) = at {
-            if self.is_option(node) {
-                self.option_shown_changed(node);
-                return;
-            }
-            if self.is_select(node) {
-                return;
-            }
-            at = self.parent(node);
+        if let Some(option) = self.nearest_option_ancestor(parent) {
+            self.option_shown_changed(option);
         }
     }
 

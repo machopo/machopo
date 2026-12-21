@@ -614,10 +614,10 @@ fn invoke_pass<H: ScriptHost, const SHADOW: bool>(
     while at < count {
         let listeners = host.mutate(|cx| {
             let event = event.get(cx.gc);
+            if cx.event_state(event).stop_propagation {
+                return None;
+            }
             while at < count {
-                if cx.event_state(event).stop_propagation {
-                    return None;
-                }
                 #[expect(
                     clippy::arithmetic_side_effects,
                     reason = "`at < count`, the loop's condition: `count - 1 - at` is at least 0, `at + 1` at most `count`"
@@ -633,7 +633,10 @@ fn invoke_pass<H: ScriptHost, const SHADOW: bool>(
                 let target = cx
                     .event_path_at(event, index)
                     .expect("an index of the path");
-                let at_target = if SHADOW {
+                if !cx.has_listeners(target) {
+                    continue;
+                }
+                let shown_and_at_target = if SHADOW {
                     let shown = cx
                         .event_shadow_entry(event, index)
                         .expect("an entry of the path")
@@ -642,11 +645,25 @@ fn invoke_pass<H: ScriptHost, const SHADOW: bool>(
                     if !at_target && !others {
                         continue;
                     }
-                    cx.set_event_target(event, Some(shown));
-                    cx.set_event_shadow_current(event, index);
-                    at_target
+                    Some((shown, at_target))
                 } else {
-                    index == 0
+                    None
+                };
+                // Check listeners and phase before mutating event fields or
+                // allocating `event.snapshot`, so empty ancestors and
+                // wrong-phase targets stay inside this single `host.mutate`.
+                let (listeners, used_legacy) =
+                    cx.snapshot_listeners_for_pass(event, target, pass == Pass::Capture, legacy);
+                if listeners == 0 {
+                    continue;
+                }
+                let at_target = match shown_and_at_target {
+                    Some((shown, at_target)) => {
+                        cx.set_event_target(event, Some(shown));
+                        cx.set_event_shadow_current(event, index);
+                        at_target
+                    }
+                    None => index == 0,
                 };
                 let phase = match (at_target, pass) {
                     (true, _) => AT_TARGET,
@@ -655,22 +672,12 @@ fn invoke_pass<H: ScriptHost, const SHADOW: bool>(
                 };
                 cx.set_event_phase(event, phase);
                 cx.set_event_current_target(event, Some(target));
-                // Allocates the snapshot's list the first time.
-                let listeners = cx.snapshot_listeners(event, target);
-                if listeners > 0 {
-                    return Some((listeners, None));
+                if used_legacy {
+                    let original = cx.event_type(event);
+                    cx.set_event_type(event, legacy.expect("legacy type used when present"));
+                    return Some((listeners, Some(original)));
                 }
-                // DOM's legacy event types: a trusted event's listeners of
-                // its legacy type (`legacy`, found once for the dispatch)
-                // where there are none of its own, called with that type.
-                if let Some(legacy_type) = legacy {
-                    let listeners = cx.snapshot_legacy_listeners(event, target, legacy_type);
-                    if listeners > 0 {
-                        let original = cx.event_type(event);
-                        cx.set_event_type(event, legacy_type);
-                        return Some((listeners, Some(original)));
-                    }
-                }
+                return Some((listeners, None));
             }
             None
         });

@@ -49,13 +49,13 @@ pub(crate) fn box_clip_paths(
 /// (css-masking 1).
 pub(crate) fn svg_shape_clip_paths(
     clip_path: &ClipPath,
-    fill_box: RectF,
-    stroke_box: RectF,
+    fill_box: impl FnOnce() -> RectF,
+    stroke_box: impl FnOnce() -> RectF,
     viewport: SizeF,
 ) -> Option<ClipPaths> {
     let reference = |which| match which {
-        GeometryBox::FillBox | GeometryBox::ContentBox | GeometryBox::PaddingBox => fill_box,
-        GeometryBox::StrokeBox | GeometryBox::BorderBox | GeometryBox::MarginBox => stroke_box,
+        GeometryBox::FillBox | GeometryBox::ContentBox | GeometryBox::PaddingBox => fill_box(),
+        GeometryBox::StrokeBox | GeometryBox::BorderBox | GeometryBox::MarginBox => stroke_box(),
         GeometryBox::ViewBox => RectF::new(0.0, 0.0, viewport.width, viewport.height),
     };
     let path = match clip_path {

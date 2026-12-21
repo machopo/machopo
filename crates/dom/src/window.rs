@@ -1624,6 +1624,7 @@ impl<'gc> Cx<'_, 'gc> {
             text: DomString::new(url),
             parsed,
         };
+        self.bump_web_font_context_version(data);
         self.base_url_stale(document);
     }
 
@@ -1784,6 +1785,7 @@ impl<'gc> Cx<'_, 'gc> {
         if changed {
             self.code_generation_changed(document);
         }
+        self.bump_web_font_context_version(data);
     }
 
     /// Whether `document` prohibits mixed security contexts (Mixed Content
@@ -1799,9 +1801,11 @@ impl<'gc> Cx<'_, 'gc> {
         document: NodeRef<'gc>,
         prohibits: bool,
     ) {
-        self.ensure_document_data(document)
-            .prohibits_mixed_security_contexts
-            .set(prohibits);
+        let data = self.ensure_document_data(document);
+        if data.prohibits_mixed_security_contexts.get() != prohibits {
+            data.prohibits_mixed_security_contexts.set(prohibits);
+            self.bump_web_font_context_version(data);
+        }
     }
 
     /// `document`'s effective `InsecureRequestPolicy` (`block-all-mixed-content`
@@ -1822,11 +1826,26 @@ impl<'gc> Cx<'_, 'gc> {
         document: NodeRef<'gc>,
         policy: site::mixed_content::InsecureRequestPolicy,
     ) {
-        self.ensure_document_data(document)
-            .into_ref()
-            .insecure_requests_policy
-            .get()
-            .set(policy);
+        let data = self.ensure_document_data(document);
+        let cell = data.into_ref().insecure_requests_policy.get();
+        if cell.get() != policy {
+            cell.set(policy);
+            self.bump_web_font_context_version(data);
+        }
+    }
+
+    /// Version counter that changes whenever `document`'s URL, origin, CSP,
+    /// mixed-content flag, or insecure-requests policy changes.
+    #[inline]
+    pub fn document_web_font_context_version(&self, document: NodeRef<'gc>) -> u64 {
+        self.document_data(document)
+            .map_or(0, |data| data.web_font_context_version.get())
+    }
+
+    #[inline]
+    pub(crate) fn bump_web_font_context_version(&self, data: Gc<'gc, crate::DocumentData>) {
+        data.web_font_context_version
+            .set(data.web_font_context_version.get().wrapping_add(1));
     }
 
     /// Whether `feature` is enabled in `document`'s Permissions Policy without
@@ -2332,6 +2351,7 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
         insecure_requests_policy: LocalExternal::new(Cell::new(
             site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
         )),
+        web_font_context_version: Cell::new(1),
         permissions_policy_object: None,
         current_script: None,
         ready_state: Cell::new(ready_state_bits(DocumentReadyState::Complete)),

@@ -1606,10 +1606,15 @@ impl<'gc> Cx<'_, 'gc> {
         if self.dom_changes_wanted() {
             self.note_inserted(parent, node, previous);
         }
-        if self.is_connected(parent) {
-            self.inserted_connected(parent, node, previous, next);
+        let connected = self.is_connected(parent);
+        let form_handled = if connected {
+            self.inserted_connected(parent, node, previous, next)
+        } else {
+            false
+        };
+        if !form_handled {
+            self.form_inserted(parent, node, next);
         }
-        self.form_inserted(parent, node, next);
         self.directionality_inserted(parent, node);
     }
 
@@ -1619,7 +1624,7 @@ impl<'gc> Cx<'_, 'gc> {
         node: NodeRef<'gc>,
         previous: Option<NodeRef<'gc>>,
         next: Option<NodeRef<'gc>>,
-    ) {
+    ) -> bool {
         let mut sheets = self.owns_style_sheets(parent);
         if sheets {
             self.style_children_changed(parent);
@@ -1640,6 +1645,10 @@ impl<'gc> Cx<'_, 'gc> {
         let autofocus = self.autofocus_bloom();
         let names = self.has_seen(crate::form::NAMES_SEEN);
         let top_layer = self.has_seen_top_layer();
+        let mut inline_form = self.begin_inline_form_insert();
+        let form_attr_bloom = self
+            .has_seen(crate::form::FORM_ATTR_SEEN)
+            .then(|| crate::bloom::attribute_bloom(names::local::FORM));
         // From the first `nonce` attribute on, in a document with a policy
         // from its response: the elements with one, their attributes
         // emptied after the walk (setting one runs its own steps).
@@ -1650,50 +1659,62 @@ impl<'gc> Cx<'_, 'gc> {
         // Through its hosts' shadow trees too (DOM's "shadow-including"):
         // they are connected; their ids and sheets are their shadow
         // roots', not the document's.
-        self.for_each_shadow_including_inclusive_descendant(node, |at, in_shadow| {
-            self.set_flags(at, CONNECTED);
-            if top_layer
-                && self.kind(at) == NodeKind::Element
-                && self.qualified_name(at) == Some(HTML_DIALOG)
-                && self.attribute_value_by_id(at, names::local::OPEN).is_some()
-            {
-                self.ensure_dialog_close_watcher(at);
-            }
-            if controls {
-                self.schedule_control_tree(at);
-            }
-            if uses {
-                self.svg_use_node_moved(at, true);
-            }
-            if steps && self.has_connection_steps(at, autofocus) {
-                self.connection_steps(at);
-            }
-            if let Some(bits) = nonces
-                && at.bloom.get() & bits == bits
-                && self.kind(at) == NodeKind::Element
-            {
-                hide.push(at);
-            }
-            self.sheet_owner_moved(at, &mut sheets, false);
-            // A shadow root connected again: its sheets may have changed
-            // while it wasn't (a `<style>` taken out then marked nothing),
-            // collected again (Blink's `ShadowRootInsertedToDocument`).
-            if at.scope.get() & crate::shadow::SHADOW_ROOT != 0 {
-                self.shadow_sheets_changed(at);
-            }
-            if self.may_have_reactions(at) {
-                self.custom_element_connected(at);
-            }
-            if in_shadow {
-                return;
-            }
-            if at.flags.get() & HAS_ID != 0 {
-                self.id_added(self.document_of(parent), at);
-            }
-            if names {
-                self.name_added(self.document_of(parent), at);
-            }
-        });
+        self.for_each_shadow_including_inclusive_descendant_with_tree(
+            node,
+            |at, in_shadow, in_root_tree| {
+                self.set_flags(at, CONNECTED);
+                if top_layer
+                    && self.kind(at) == NodeKind::Element
+                    && self.qualified_name(at) == Some(HTML_DIALOG)
+                    && self.attribute_value_by_id(at, names::local::OPEN).is_some()
+                {
+                    self.ensure_dialog_close_watcher(at);
+                }
+                if controls {
+                    self.schedule_control_tree(at);
+                }
+                if uses {
+                    self.svg_use_node_moved(at, true);
+                }
+                if steps && self.has_connection_steps(at, autofocus) {
+                    self.connection_steps(at);
+                }
+                if let Some(bits) = nonces
+                    && at.bloom.get() & bits == bits
+                    && self.kind(at) == NodeKind::Element
+                {
+                    hide.push(at);
+                }
+                self.sheet_owner_moved(at, &mut sheets, false);
+                // A shadow root connected again: its sheets may have changed
+                // while it wasn't (a `<style>` taken out then marked nothing),
+                // collected again (Blink's `ShadowRootInsertedToDocument`).
+                if at.scope.get() & crate::shadow::SHADOW_ROOT != 0 {
+                    self.shadow_sheets_changed(at);
+                }
+                if self.may_have_reactions(at) {
+                    self.custom_element_connected(at);
+                }
+                if in_root_tree && let Some(form) = &mut inline_form {
+                    form.visit(self, parent, at);
+                } else if let Some(bits) = form_attr_bloom
+                    && at.bloom.get() & bits == bits
+                    && self.is_listed(at)
+                    && self.attribute_value_by_id(at, names::local::FORM).is_some()
+                {
+                    self.note_connected_attributed(at);
+                }
+                if in_shadow {
+                    return;
+                }
+                if at.flags.get() & HAS_ID != 0 {
+                    self.id_added(self.document_of(parent), at);
+                }
+                if names {
+                    self.name_added(self.document_of(parent), at);
+                }
+            },
+        );
         self.set_flags(
             node,
             (StyleFlags::NEEDS_STYLE_RECALC.0 << STYLE_SHIFT)
@@ -1724,6 +1745,12 @@ impl<'gc> Cx<'_, 'gc> {
         for element in hide {
             self.hide_nonce(element);
         }
+        if let Some(form) = inline_form {
+            form.finish(self, parent, node, next);
+            true
+        } else {
+            false
+        }
     }
 
     /// `node` was taken out of `parent`'s children (`remove`), from
@@ -1745,10 +1772,14 @@ impl<'gc> Cx<'_, 'gc> {
         }
         self.animations_removed(node);
         let connected = self.is_connected(node);
-        if connected {
-            self.removed_connected(parent, node, previous, next, user_action_parent);
+        let form_handled = if connected {
+            self.removed_connected(parent, node, previous, next, user_action_parent)
+        } else {
+            false
+        };
+        if !form_handled {
+            self.form_removed(parent, node, next, connected);
         }
-        self.form_removed(parent, node, next, connected);
         self.directionality_removed(parent, node);
     }
 
@@ -1759,7 +1790,7 @@ impl<'gc> Cx<'_, 'gc> {
         previous: Option<NodeRef<'gc>>,
         next: Option<NodeRef<'gc>>,
         user_action_parent: Option<NodeRef<'gc>>,
-    ) {
+    ) -> bool {
         let mut sheets = self.owns_style_sheets(parent);
         if sheets {
             self.style_children_changed(parent);
@@ -1777,38 +1808,45 @@ impl<'gc> Cx<'_, 'gc> {
         let top_layer = self.has_seen_top_layer();
         let forced = self.has_forced_pseudo_classes();
         let mut forced_focus = false;
-        self.for_each_shadow_including_inclusive_descendant(node, |at, in_shadow| {
-            if top_layer {
-                self.top_layer_node_removed(self.document_of(parent), at);
-            }
-            if forced {
-                forced_focus |= self.forced_pseudo_classes_removed(at);
-            }
-            if uses {
-                self.svg_use_node_moved(at, false);
-            }
-            if iframes {
-                self.frame_owner_removed(at);
-            }
-            at.flags
-                .set(at.flags.get() & !(CONNECTED | HOVERED | ACTIVE | FOCUS_BITS));
-            if self.may_have_reactions(at) {
-                self.custom_element_disconnected(at);
-            }
-            // Before its tree scope is moved: its shadow root's still.
-            self.sheet_owner_moved(at, &mut sheets, true);
-            if in_shadow {
-                return;
-            }
-            if at.flags.get() & HAS_ID != 0
-                && let Some(key) = self.id_key_of(at)
-            {
-                self.id_removed(self.document_of(parent), at, key);
-            }
-            if names {
-                self.name_removed(self.document_of(parent), at);
-            }
-        });
+        let mut inline_form = self.begin_inline_form_remove(parent, node);
+        self.for_each_shadow_including_inclusive_descendant_with_tree(
+            node,
+            |at, in_shadow, in_root_tree| {
+                if top_layer {
+                    self.top_layer_node_removed(self.document_of(parent), at);
+                }
+                if forced {
+                    forced_focus |= self.forced_pseudo_classes_removed(at);
+                }
+                if uses {
+                    self.svg_use_node_moved(at, false);
+                }
+                if iframes {
+                    self.frame_owner_removed(at);
+                }
+                at.flags
+                    .set(at.flags.get() & !(CONNECTED | HOVERED | ACTIVE | FOCUS_BITS));
+                if self.may_have_reactions(at) {
+                    self.custom_element_disconnected(at);
+                }
+                // Before its tree scope is moved: its shadow root's still.
+                self.sheet_owner_moved(at, &mut sheets, true);
+                if in_root_tree && let Some(form) = &mut inline_form {
+                    form.visit(self, node, at);
+                }
+                if in_shadow {
+                    return;
+                }
+                if at.flags.get() & HAS_ID != 0
+                    && let Some(key) = self.id_key_of(at)
+                {
+                    self.id_removed(self.document_of(parent), at, key);
+                }
+                if names {
+                    self.name_removed(self.document_of(parent), at);
+                }
+            },
+        );
         self.pointer_capture_subtree_removed(parent);
         if maybe_recalc_root {
             let document = self.document_of(parent);
@@ -1849,6 +1887,12 @@ impl<'gc> Cx<'_, 'gc> {
         self.clear_disconnected_focus_starting_point(self.document_of(parent));
         if uses {
             self.svg_use_subtree_changed(parent);
+        }
+        if let Some(form) = inline_form {
+            form.finish(self, parent, node, next);
+            true
+        } else {
+            false
         }
     }
 
