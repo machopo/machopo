@@ -167,8 +167,96 @@ renderer 的 frame 少經過 Browser 的 IO thread 一次；Browser 自己的 UI
 ### 另外三種現在就看得到的問題
 
 - **Windows 的子視窗**：GPU process 建一個視窗、Browser `SetParent`。GPU process 的 sandbox 要能建視窗；輸入要全部落在 Browser 的視窗上。RFC 0246 第 4 條讓 GPU process 在 Windows 上拿到每個 renderer 的 process handle（`PROCESS_DUP_HANDLE`），那個階段要重看這件事。
-- **Wayland 的 dmabuf**：wgpu 的公開 API 做不出 dmabuf，要 wgpu-hal 自己建 Vulkan 的 device 才加得了 extension（RFC 0245 的「machopo 自己會碰到的」第 1 條），而且沒有先例可以照抄（第 5 條）。這是三個平台裡工作最多的。
+- **Wayland 的 dmabuf**：wgpu 的公開 API 做不出 dmabuf，要 wgpu-hal 自己建 Vulkan 的 device 才加得了 extension（RFC 0245 的「machopo 自己會碰到的」第 1 條），而且沒有先例可以照抄（第 5 條）。這是三個平台裡工作最多的。2026-12-21 讀 wgpu-hal 30.0.1 之後這句有一半不對了，見下面的「Wayland 的交畫面」。
 - **X11**：GPU process 自己連 X server，sandbox 要放行那條連線。2026-12-21 定了不做（`README.md` 的已決定的事項第 58 條）。
+
+### Wayland 的交畫面
+
+第 6 階段開始時（2026-12-21）讀的。Chromium 是 main 的 `7e5a36e3`（`ui/ozone/platform/wayland/`、`components/viz/service/display_embedder/`、`content/browser/gpu/`），Firefox 是 `9916acd6c273`（`gfx/layers/`、`widget/gtk/`、`gfx/ipc/`），WebKit 是 `47ee477c059d`（`Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/`、`Source/WebKit/UIProcess/`、`Source/WebKit/WPEPlatform/`）。沒標的是讀到的，【推論】是從讀到的程式推出來的，【沒讀】是沒打開能確定它的那段程式。
+
+**三家都是同一條路**：畫的那個 process 不連 Wayland 的 compositor，畫進 dmabuf，把 fd 交給有視窗的 process，那個 process 用 `zwp_linux_dmabuf_v1` 做成 `wl_buffer`、attach 到自己的 surface。差別在細節：
+
+| | Chromium（GPU process） | Firefox（GPU process，Linux 上預設關） | WebKit（WPE 的 Wayland；合成在 web process） |
+| --- | --- | --- | --- |
+| 畫的 process 連不連 compositor | 不連（`OzonePlatformWayland::InitializeGPU` 不建 `WaylandConnection`；README：「The browser process is the sole Wayland client」） | 不連（`GPUParent.cpp`：「On Wayland we don't connect to the display」） | 不連【推論】（EGL 的 display 是 GBM 的或 surfaceless 的） |
+| dmabuf 誰配置、怎麼配置 | GPU process，GBM（`GbmPixmapWayland::InitializeBuffer`） | GPU process，GBM（`gbm_bo_create_with_modifiers2`）或把 GL 的 texture 匯出（`EGL_MESA_image_dma_buf_export`） | web process，GBM，或 EGL 匯出，或退到 SHM |
+| 用哪個 DRM device | Browser 從 compositor 的 dmabuf feedback 的 `main_device` 找到 render node 的路徑，放在命令列（`--render-node-override`）給 GPU process；沒有時 GPU process 自己找 | parent 經過 `gfxVars::DrmRenderDevice` 給 | UI process 選（`drmMainDevice()`），放在啟動的參數裡 |
+| 哪些格式和 modifier | Browser 把 compositor 給的那張表送給 GPU process（`WaylandBufferManagerGpu.Initialize`） | parent 經過 gfxVars 給 | UI process 給一份偏好的清單，web process 和自己的 EGL 支援的取交集 |
+| 過 process 的訊息 | 每個 buffer 一次 `CreateDmabufBasedBuffer(fd、大小、stride、offset、modifier、fourcc、號碼)`；每個 frame `CommitOverlays(視窗、frame 的號碼、每一層的 buffer 號碼和位置、fence)`；`DestroyBuffer(號碼)` | 每個 frame 一批 layer 的指令，換了內容的那一層帶整份 `SurfaceDescriptorDMABuf`（fd 也在裡面）【推論：每個 frame 都重送 fd】 | 每個 buffer 一次 `DidCreateDMABufBuffer(號碼、fd 等)`；每個 frame `Frame(號碼、damage、fence)`；`DidDestroyBuffer(號碼)` |
+| 幾個 buffer | 3 個（`SkiaOutputDeviceBufferQueue`），最多 2 個 frame 在路上 | 一個池，上限 25 | 2 到 4 個 |
+| buffer 怎麼還 | Browser 等 compositor 放掉上一個 frame 的 buffer（`wl_buffer.release` 或 syncobj 的 release point）才回上一個 frame 的 `OnSubmission`，GPU process 收到才重用 | 不是訊息：兩邊共用一個 eventfd 當計數，compositor 放掉之後 parent 讀掉 | UI process 回 `ReleaseBuffer(號碼、fence)`，另外每個 frame 回 `FrameDone()`，web process 收到才畫下一個 |
+| 畫完和 compositor 讀之間 | 明確的 fence 跟著 frame 過去：compositor 有 `wp_linux_drm_syncobj_manager_v1`（kernel 6.11 以上）就交給它，沒有就用 `DMA_BUF_IOCTL_IMPORT_SYNC_FILE` 掛到 dmabuf 上（kernel 6.0 以上），都沒有時 GPU process 自己等 fence 好了才送 | fence 跟著過去，parent 在 CPU 上 `poll` 它（最多 100 ms）才 attach；沒有 fence 的 extension 時 GPU process `glFinish` | fence 跟著過去；compositor 有 `zwp_linux_explicit_synchronization_v1` 就交給它，沒有就 UI process 等它好了才畫；沒有 fence 的 extension 時 web process 自己等 |
+| 改大小 | 丟掉全部的 buffer、配置新的；frame 帶著一個序號，Browser 等到那個 configure 之後的第一個 frame 才 `ack_configure`、設視窗的大小，然後 commit | 沒有看到兩邊對 configure 的序號；`wp_viewport` 把大小不對的 buffer 拉成視窗的大小 | 丟掉全部的 buffer；沒有序號【推論】 |
+| 有視窗的 process 驗什麼 | 號碼不重複、大小不是空的、fd 有效、plane 的數目和三個陣列一樣長、stride 不是 0、fourcc 認得；不對就結束 GPU process。不驗：格式是不是 compositor 說過的、offset 和大小放不放得進那個 dmabuf。compositor 拒絕時當掉的是 Browser（非同步建立的那條 `CHECK`）【立即建立的那條是推論】 | plane 的數目和陣列的長度 | 大小、fourcc、plane 的數目、陣列一樣長 |
+| VSync | 不是每個 tick 一則訊息：GPU process 自己的計時器，照 Browser 轉回來的 `wp_presentation` 的時間校正；frame callback 只在 Browser 這邊擋著不要送太快 | parent 的 `wl_surface.frame` callback，每個 tick 一則訊息給 GPU process（`PVsyncBridge::NotifyVsync`） | UI process 量（DRM 的 vblank 或計時器），每個 tick 一則 |
+| 沒有 dmabuf 時 | SHM 的 buffer（軟體合成），或 `glReadPixels` 進 SHM | SHM【沒讀細節】 | SHM，每個 frame 讀回來 |
+
+另外讀到的：
+
+- **Chromium 在 Wayland 上不用 Vulkan 合成**（`supports_vulkan_compositing = false`，`VulkanImplementationWayland::CreateViewSurface` 是 `NOTIMPLEMENTED`）：三家畫的都是 GL，dmabuf 是 GBM 或 EGL 做的。machopo 的 Viz 用 wgpu 的 Vulkan，「Vulkan 畫進 dmabuf、交給另一個 process」這一段沒有哪一家可以照抄。
+- **WebKit 以前讓 UI process 當一個巢狀的 Wayland compositor**（web process 當它的 client），2019 年換掉、2023 年改成現在這樣經過自己的 IPC 交 dmabuf，理由是「rendering is independent from the platform」。
+- **Firefox 在 Linux 上預設不開 GPU process**（`layers.gpu-process.enabled` 在 `MOZ_X11` 之下是 false）：上表是它開了之後的路。
+
+**wgpu 這一側**（讀 wgpu-hal 30.0.1 的 `src/vulkan/`）：
+
+- device 支援時，wgpu-hal 自己打開 `VK_KHR_external_memory_fd`、`VK_EXT_external_memory_dma_buf`、`VK_EXT_image_drm_format_modifier`（`adapter.rs` 的 `required_device_extensions`），feature 是 `VULKAN_EXTERNAL_MEMORY_DMA_BUF`。寫 RFC 0245 時以為要自己建 Vulkan 的 device 才加得了 extension，現在不用。
+- **匯入有現成的**：`Device::texture_from_dmabuf_fd(fd, desc, modifier, stride, offset)` 把一個單 plane 的 dmabuf 做成 texture（`unsafe`）。
+- **匯出沒有**：沒有 `vkGetMemoryFdKHR` 的包裝。要自己用 ash 在 wgpu 的 device 上建 image、配置記憶體、匯出 fd，再用 `texture_from_raw` 包成 wgpu 的 texture（`raw_device()`、`raw_physical_device()` 都拿得到）。
+- **fence 沒有**：找不到 `VK_KHR_external_semaphore_fd`、`VK_KHR_external_fence_fd` 的任何用法；wgpu 的 submit 也沒有地方放自己的 semaphore。要 fence 的話得繞過 wgpu 的 queue，或畫完之後自己等。
+- `unsafe` 放在 `viz_platform`（它已經是允許 `unsafe` 的 crate）。
+
+**這台機器**（mutter 51.2、kernel 7.3.9、RADV 和 llvmpipe 是 Mesa 26.3.2；2026-12-21 用 scratchpad 裡的小程式問的：Vulkan 那一側用 ash 問驅動，compositor 那一側用 Python 直接講 Wayland 的協定）：
+
+- compositor 有 `zwp_linux_dmabuf_v1` v5、`wp_linux_drm_syncobj_manager_v1`、`wp_viewporter`、`wp_presentation` v2、`wp_fifo_manager_v1`、`wp_commit_timing_manager_v1`、`wp_single_pixel_buffer_manager_v1`、`wl_subcompositor`。
+- compositor 的 dmabuf feedback：main device 是 `226:128`（`/dev/dri/renderD128`，和 RADV 的 render node 是同一個），一個 tranche、沒有 scanout 的旗標；ARGB8888、XRGB8888、ABGR8888、XBGR8888 都收 8 個 modifier（LINEAR、AMD 的 6 種 tiling，其中 3 種帶 DCC 的壓縮、是 2 或 3 個 plane）和 `DRM_FORMAT_MOD_INVALID`（隱含的）。
+- RADV：`VK_KHR_external_memory_fd`、`VK_EXT_external_memory_dma_buf`、`VK_EXT_image_drm_format_modifier`、`VK_KHR_external_semaphore_fd`、`VK_KHR_external_fence_fd`、`VK_EXT_queue_family_foreign` 都有；`B8G8R8A8_UNORM` 和 `R8G8B8A8_UNORM` 的 8 個 modifier 和 compositor 收的一模一樣，每個都能當 render target、都能匯出也能匯入成 dmabuf（帶 DCC 的三個裡兩個最大 2560×2560）；semaphore 和 fence 都能匯出成 sync_file。
+- llvmpipe：同樣的 extension 都有，只有 LINEAR 一個 modifier，能匯出也能匯入；它沒有 DRM 的 device（`has_render` 是 0）。它匯出的 dmabuf compositor 收不收得下沒有試。
+
+
+**machopo 可以走的路**：
+
+| | A：dmabuf 交給 Browser | B：GPU process 自己連 compositor | C：Browser 當巢狀的 compositor | D：讀回 SHM |
+| --- | --- | --- | --- | --- |
+| 做法 | GPU process 畫進 dmabuf，fd 交給 Browser；Browser 做成 `wl_buffer`，attach 到現在放內容的那個 subsurface | GPU process 自己開一條 Wayland 的連線，把畫面放進 Browser 的視窗 | Browser 開一個 Wayland 的 socket 給 GPU process，GPU process 照現在的寫法用 wgpu 的 surface；Browser 把收到的 buffer 轉給真的 compositor | GPU process 畫完讀回 CPU，放進共享記憶體，Browser 做成 `wl_shm` 的 buffer |
+| 誰這樣做 | Chromium、Firefox、WebKit | 沒有 | WebKit 以前，換掉了 | 三家沒有 dmabuf 時的退路 |
+| 做不做得到 | 要原型：Vulkan 畫進 dmabuf 沒有先例 | 做不到：subsurface 只能建在同一條連線的 surface 上，別的 client 的 surface 放不進來【從協定知道的，沒有試】 | 做得到，但 Browser 要實作 Wayland 的 server 那一側（`wl_compositor`、`zwp_linux_dmabuf_v1`、wgpu 的 WSI 會用到的其他協定） | 做得到 |
+| wgpu | wgpu-hal 的 `unsafe`（匯出或匯入 dmabuf）；buffer 幾個、輪到哪一個自己管 | — | 照現在，不用 wgpu-hal | 照沒有平台視窗時的路（畫進自己的 texture） |
+| `ipc` | child 往 host 交 fd（RFC 0246 沒做的方向） | — | 一開始 host 往 child 交一個 socket（現在就有的方向）；之後不經過 `ipc` | 共享記憶體照現有的 |
+| Browser 收的不可信輸入 | 幾個數字和 fd，驗完交給 compositor | — | 整個 Wayland 的協定，由 GPU process 送來 | 像素 |
+| 每個 frame 的成本 | 不複製 | — | 不複製 | 讀回和上傳各一次，視窗多大就多少像素 |
+| 之後的 L（video 等多層） | 每一層一個 dmabuf、一個 subsurface，是同一條路的延伸 | — | 巢狀的 compositor 要再多認 subsurface | 不適合 |
+
+A 之下 dmabuf 從哪裡來：
+
+| | A1：Vulkan 配置、匯出 | A2：GBM 配置、Vulkan 匯入 |
+| --- | --- | --- |
+| 做法 | 用 ash 在 wgpu 的 device 上建一張帶 modifier 清單的 image、配置記憶體、`vkGetMemoryFdKHR` 匯出，`texture_from_raw` 包成 wgpu 的 texture | GPU process 打開 render node、`gbm_bo_create_with_modifiers2` 配置，fd 一份給 Browser、一份用 `texture_from_dmabuf_fd` 匯入 wgpu |
+| 誰這樣做 | 沒有（三家畫的是 GL） | 配置的那一半是 Chromium、WebKit、Firefox；Vulkan 匯入的那一半 Chromium 有（`VulkanImplementationWayland` 只做匯入） |
+| 新的依賴 | `ash`（wgpu-hal 已經用的同一版） | libgbm（系統的 C 函式庫，要 FFI 或 `gbm` crate）；它的 backend 會再載入 Mesa 的 GL 那一側的驅動（這台的 `/usr/lib64/gbm/dri_gbm.so` 連著 `libgallium` 和 `libLLVM`，`ldd` 看的） |
+| device | 只有 Vulkan 已經開的那一個 | 兩個：GBM 開的和 Vulkan 開的，要是同一張卡 |
+| wgpu-hal 裡要自己寫的 | 建 image、配置、匯出（多） | 匯入是現成的（少） |
+| sandbox（6e） | 驅動要的只有 Vulkan 的 | 多了 libgbm、`libgallium` 和它們要的檔案 |
+| 只能用一個 plane 的 modifier | 不用：自己寫的匯出可以給 Browser 每個 plane 的 fd、offset、stride | 要：wgpu-hal 的 `texture_from_dmabuf_fd` 只收一個 plane，這台的 8 個裡帶 DCC 的 3 個不能用 |
+| llvmpipe（沒有 DRM 的 device） | 照樣匯得出（上面問的），compositor 收不收得下要試 | GBM 要一個 DRM 的 device：只能用別的卡配置、再匯入 llvmpipe |
+| 最大的未知 | RADV 和 llvmpipe 之外的驅動（NVIDIA 的、Intel 的）；這台的兩個上面問過了都能匯出 | GBM 配置的 buffer 匯入 Vulkan 之後能不能當 render target（用途旗標對不對得上） |
+
+
+6b 的原型（`README.md` 的已決定的事項第 60 到 62 條：A，Vulkan 配置後匯出；改 machopo、留成 patch）要回答的：
+
+1. wgpu 畫得進匯出的 image 嗎？Browser 用 `zwp_linux_dmabuf_v1` 做成 `wl_buffer`、掛到現在放內容的 subsurface 之後，顏色、方向、scale 對嗎？帶 DCC 的 modifier（多個 plane）也行嗎？
+2. 畫完到 compositor 讀之間：GPU process 等畫完才送，和 sync_file 跟著送（`DMA_BUF_IOCTL_IMPORT_SYNC_FILE`），各花多少、有沒有看得到的錯（撕裂、畫到一半的 frame）。
+3. buffer 的輪替：3 個夠不夠，`wl_buffer.release` 回到 GPU process 要多久，有沒有等不到 buffer 的時候。
+4. 改大小：拖視窗時和 thread 模式比跟不跟得上；要不要像 Chromium 那樣等新大小的 frame 到了才 `ack_configure`。
+5. llvmpipe 匯出的 LINEAR dmabuf compositor 收不收。
+6. GPU process 當掉時畫面上留下什麼（Browser 和 compositor 還拿著 buffer）。
+7. 量：每個 process 的 CPU、frame 從 Viz 畫完到 Browser commit 多久，和 thread 模式比。
+
+**改 machopo 之前的小實驗**（2026-12-21，這台；一個 process 裡做完整條路的小程式，在 scratchpad，沒有留在 repo）：wgpu 開 device，用 ash 在它上面建 `B8G8R8A8_UNORM`、帶 modifier 清單的 image，配置能匯出的記憶體、匯出 fd，包成 wgpu 的 texture、畫一個漸層；最後一個 pass 之後在 wgpu 的 queue 上自己送一個 barrier，把 image 交給 `VK_QUEUE_FAMILY_FOREIGN_EXT`（layout 換成 `GENERAL`）；再用 `zwp_linux_dmabuf_v1` 的 `create_immed` 做成 `wl_buffer`，掛到一個 `xdg_toplevel` 上。
+
+- RADV：driver 從 8 個 modifier 裡挑了帶 DCC、2 個 plane 的那個（`0x2000000104abb04`）；只給 LINEAR 時是 LINEAR。兩種 compositor 都收了（沒有協定的錯誤，frame callback 照常來），讀回來的像素對。等 GPU 做完（fence）是 0.14 到 0.34 ms。
+- llvmpipe：LINEAR，compositor 也收了；等 GPU 做完是 27 ms（它的「GPU」是 CPU）。
+- sync_file：wgpu-hal 不會打開 `VK_KHR_external_semaphore_fd`，用它的 device 匯出 semaphore 會失敗（ash 找不到 `vkGetSemaphoreFdKHR`）。改用 wgpu-hal 的 `Adapter::open_with_callback` 開 device、在 callback 裡加上這個 extension，再用 `create_device_from_hal` 包成 wgpu 的 device，RADV 和 llvmpipe 都匯得出 sync_file，`DMA_BUF_IOCTL_IMPORT_SYNC_FILE` 也成功。所以第 62 條的 (b) 要換掉 machopo 開 device 的方法（只在要它的時候）。
+- 畫面上的樣子：RADV 帶 DCC 的、llvmpipe 的 LINEAR、RADV 加 sync_file 的三種，截圖看都對（左上的白色方塊、往右變紅、往下變綠、右下黃色）。截圖用 GNOME 的 screenshot portal（`org.freedesktop.portal.Screenshot`，`interactive` 給 false）：不在 sandbox 裡的程式要截圖不會跳出詢問的對話框，所以不用人在電腦前；它把檔案存成 `~/Pictures/Screenshot.png`，截完馬上搬走。
 
 ## VSync
 
