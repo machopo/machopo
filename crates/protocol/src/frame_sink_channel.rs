@@ -126,6 +126,7 @@ pub const fn config(gpu: bool) -> Config {
         },
         may_attach: gpu,
         peer_may_attach: !gpu,
+        child_attaches_platform_handles: false,
         peer_may_open_pipes: false,
         region_limit: if gpu { 0 } else { REGION_LIMIT },
         ring_limit: 0,

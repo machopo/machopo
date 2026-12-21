@@ -13,6 +13,8 @@
 //! which reads back as the consumer of the pipe the other end made.
 //! And an open file ([`crate::file::ReadOnlyFile`]) in a value goes with
 //! it: its handle is one of the message's, and the payload holds which.
+//! So does a handle to hand on ([`crate::platform_handle::PlatformHandle`]),
+//! the same way.
 //! So does a channel's end ([`crate::channel_end::ChannelEnd`]): its
 //! handles are a run of the message's, and the payload holds the first
 //! and how many.
@@ -47,6 +49,7 @@ use crate::core::region::{MIN_REGION_LEN, Memory, Pool, Table};
 use crate::data_pipe::{self, CONSUMER_NAME, Consumer};
 use crate::file::{self as open_file, FILE_NAME};
 use crate::getter::{self, GETTER_NAME, Getter};
+use crate::platform_handle::{self, PLATFORM_HANDLE_NAME};
 use crate::relay_bytes::{self, PEND_NAME, PULL_NAME, Pended, RELAY_NAME};
 use crate::shared_buffer::{self, BUFFER_NAME, HELD_NAME, LENT_NAME, Relayed};
 
@@ -116,6 +119,16 @@ pub trait Place {
     /// fails after: the handles go with the message that isn't sent.
     fn file(&mut self, file: File) -> Option<u32> {
         drop(file);
+        None
+    }
+
+    /// Attaches a [`PlatformHandle`](crate::platform_handle::PlatformHandle)'s
+    /// handle to the message: which of its handles it is. `None` when
+    /// this end attaches none (the value doesn't serialize, and the
+    /// handle goes). Nothing is taken back if the value fails after: the
+    /// handles go with the message that isn't sent.
+    fn platform_handle(&mut self, handle: File) -> Option<u32> {
+        drop(handle);
         None
     }
 
@@ -195,6 +208,12 @@ pub trait Resolve {
     /// The file that is the message's handle `index`, which no part of
     /// the value has taken yet.
     fn file(&mut self, index: u32) -> Result<File, BadMessage> {
+        Err(BadMessage::UnknownHandle { index })
+    }
+
+    /// The handle to hand on that is the message's handle `index`, which
+    /// no part of the value has taken yet.
+    fn platform_handle(&mut self, index: u32) -> Result<File, BadMessage> {
         Err(BadMessage::UnknownHandle { index })
     }
 
@@ -671,6 +690,19 @@ impl<'a, 'r, S: Serializer> Serializer for Ser<'a, 'r, S> {
                 .ok_or_else(|| ser::Error::custom("this end attaches no files"))?;
             return self.inner.serialize_newtype_struct(name, &index);
         }
+        // A handle to hand on, which left another handle to the same
+        // thing beside the value: as a file.
+        if name == PLATFORM_HANDLE_NAME {
+            let handle = platform_handle::take_crossing()
+                .ok_or_else(|| ser::Error::custom("no platform handle to send"))?;
+            let index = self
+                .placing
+                .borrow_mut()
+                .regions
+                .platform_handle(handle)
+                .ok_or_else(|| ser::Error::custom("this end attaches no platform handles"))?;
+            return self.inner.serialize_newtype_struct(name, &index);
+        }
         // A channel's end, which left itself beside the value: its
         // handles go with the message, and which of them they are is what
         // is written.
@@ -1084,6 +1116,23 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for De<'_, '_, D> {
             let value = visitor.visit_u32(index);
             // A visitor that isn't a file's took none: it goes.
             drop(open_file::take_crossing());
+            return value;
+        }
+        // A handle to hand on: as a file, by its own name and its own way
+        // beside the index, so that neither is read as the other.
+        if name == PLATFORM_HANDLE_NAME {
+            let index = <u32 as de::Deserialize>::deserialize(self.inner)?;
+            let handle = match self.resolving.regions.platform_handle(index) {
+                Ok(handle) => handle,
+                Err(bad) => {
+                    self.resolving.bad.get_or_insert(bad);
+                    return Err(de::Error::custom("no such handle"));
+                }
+            };
+            platform_handle::set_crossing(handle);
+            let value = visitor.visit_u32(index);
+            // A visitor that isn't a platform handle's took none: it goes.
+            drop(platform_handle::take_crossing());
             return value;
         }
         // A channel's end: the first index the peer wrote and how many

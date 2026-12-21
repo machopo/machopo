@@ -89,6 +89,15 @@ pub trait Platform: Transport<Handle: Send> + Send + Sync + Sized + 'static {
     /// to be one ([`ChannelEnd`]).
     type End: Send + 'static;
 
+    /// Whether a child's end attaches
+    /// [`PlatformHandle`](crate::platform_handle::PlatformHandle)s for its
+    /// host on this platform, where the channel says it may
+    /// ([`Config::child_attaches_platform_handles`]). Where it is `false`
+    /// the setting is nothing: the child's end attaches none and the
+    /// host's takes none, as on a channel without it. Only where the
+    /// kernel moves the handles: a value the child wrote is never one.
+    const CHILD_ATTACHES_PLATFORM_HANDLES: bool;
+
     /// Maps `len` bytes of the region a handle from the peer is, to write
     /// when `writable`. `None` when the handle isn't such a region.
     fn map(&self, handle: Self::Handle, len: usize, writable: bool) -> Option<Self::Memory>;
@@ -194,6 +203,12 @@ pub struct Config {
     pub may_attach: bool,
     /// The peer's end may.
     pub peer_may_attach: bool,
+    /// The end that attaches no handles (a child's) may still attach one
+    /// kind: [`PlatformHandle`](crate::platform_handle::PlatformHandle)s,
+    /// which the other end hands on and never reads, so it needn't trust
+    /// them. The same at both ends. Only where the platform lets a child
+    /// ([`Platform::CHILD_ATTACHES_PLATFORM_HANDLES`]).
+    pub child_attaches_platform_handles: bool,
     /// The peer may open pipes to this end. Each is memory this end keeps
     /// for it, so a peer that isn't trusted may open none.
     pub peer_may_open_pipes: bool,
@@ -222,6 +237,15 @@ pub struct Config {
     /// The most bytes that wait to be written
     /// ([`channel::MAX_QUEUED_BYTES`]).
     pub queue_limit: usize,
+}
+
+impl Config {
+    /// The end that attaches no handles attaches platform handles, and
+    /// its peer takes them: a child's, on a channel that lets it, where
+    /// the platform does.
+    const fn child_attaches_platform_handles<P: Platform>(&self) -> bool {
+        self.child_attaches_platform_handles && P::CHILD_ATTACHES_PLATFORM_HANDLES
+    }
 }
 
 /// Why something wasn't sent.
@@ -823,6 +847,17 @@ impl<P: Platform> Place for Placing<'_, P> {
         Some(index)
     }
 
+    fn platform_handle(&mut self, handle: File) -> Option<u32> {
+        let config = &self.inner.config;
+        if !config.may_attach && !config.child_attaches_platform_handles::<P>() {
+            return None;
+        }
+        // Past the most a message has, the core refuses the message.
+        let index = u32::try_from(self.handles.len()).ok()?;
+        self.handles.push(self.inner.platform().send_file(handle)?);
+        Some(index)
+    }
+
     fn end(&mut self, end: channel_end::Crossing) -> Option<(u32, u32)> {
         if !self.inner.config.may_attach {
             return None;
@@ -1419,6 +1454,16 @@ struct Arriving<'a, P: Platform> {
 }
 
 impl<P: Platform> Arriving<'_, P> {
+    /// The message's handle `index`, which no part of the value has taken
+    /// yet: each is a value's once.
+    fn take_handle(&mut self, index: u32) -> Result<P::Handle, BadMessage> {
+        usize::try_from(index)
+            .ok()
+            .and_then(|i| self.handles.get_mut(i))
+            .and_then(Option::take)
+            .ok_or(BadMessage::UnknownHandle { index })
+    }
+
     /// The getter `number` the peer sent (`relayed`: of bytes it hands on
     /// to another peer).
     fn peer_getter(&mut self, number: u32, len: u64, relayed: bool) -> Result<Getter, BadMessage> {
@@ -1462,11 +1507,27 @@ impl<P: Platform> Resolve for Arriving<'_, P> {
     }
 
     fn file(&mut self, index: u32) -> Result<File, BadMessage> {
-        let handle = usize::try_from(index)
-            .ok()
-            .and_then(|i| self.handles.get_mut(i))
-            .and_then(Option::take)
-            .ok_or(BadMessage::UnknownHandle { index })?;
+        // A file is mapped and read on its sender's word that nobody
+        // writes it: only one from the end trusted to attach handles is.
+        // A child that may attach platform handles has its handles here
+        // too, but none of them is a file to read.
+        if !self.inner.config.peer_may_attach {
+            return Err(BadMessage::Rejected);
+        }
+        let handle = self.take_handle(index)?;
+        self.inner
+            .platform()
+            .file(handle)
+            .ok_or(BadMessage::Rejected)
+    }
+
+    fn platform_handle(&mut self, index: u32) -> Result<File, BadMessage> {
+        let config = &self.inner.config;
+        if !config.peer_may_attach && !config.child_attaches_platform_handles::<P>() {
+            return Err(BadMessage::Rejected);
+        }
+        let handle = self.take_handle(index)?;
+        // Whatever the handle is: it is only handed on.
         self.inner
             .platform()
             .file(handle)
@@ -1474,6 +1535,12 @@ impl<P: Platform> Resolve for Arriving<'_, P> {
     }
 
     fn end(&mut self, first: u32, count: u32) -> Result<channel_end::Crossing, BadMessage> {
+        // An end is a channel to a peer, which only the end trusted to
+        // attach handles gives: not a child that attaches platform
+        // handles alone.
+        if !self.inner.config.peer_may_attach {
+            return Err(BadMessage::Rejected);
+        }
         let unknown = BadMessage::UnknownHandle { index: first };
         let run = usize::try_from(first)
             .ok()
@@ -1686,8 +1753,11 @@ pub fn endpoint<P: Platform>(platform: P, config: Config) -> (Link<P>, Endpoint<
         platform,
         channel::Config {
             destinations: config.destinations,
-            may_attach: config.may_attach,
-            peer_may_attach: config.peer_may_attach,
+            // The core lets handles by: which kind each is, this end
+            // tells (`Arriving`).
+            may_attach: config.may_attach || config.child_attaches_platform_handles::<P>(),
+            peer_may_attach: config.peer_may_attach
+                || config.child_attaches_platform_handles::<P>(),
             queue_limit: config.queue_limit,
         },
     );
@@ -2299,6 +2369,12 @@ fn control<P: Platform>(
 ) -> Result<(), BadMessage> {
     let control = Control::decode(message.payload)?;
     if message.handles.len() != control.handles() {
+        return Err(BadMessage::Rejected);
+    }
+    // A region is given only by the end trusted to attach handles: a
+    // child that attaches platform handles has its handles here too, but
+    // none of them is a region of this end's to write or read.
+    if control.handles() != 0 && !inner.config.peer_may_attach {
         return Err(BadMessage::Rejected);
     }
     match control {

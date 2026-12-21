@@ -4,7 +4,9 @@
 //! message's value as a [`ReadOnlyFile`]; the codec moves its handle into
 //! the message's (the payload holds which of them it is), and the value
 //! read back has the handle the receiving end was given. Only the end
-//! that may attach handles sends one.
+//! that may attach handles sends one, and only one from that end is
+//! taken: a child that attaches platform handles
+//! ([`crate::platform_handle`]) has its handles taken as those alone.
 //!
 //! What is read is a mapping of the file ([`MappedFile`]), never its path:
 //! the receiving end may have no way to open it by name.
@@ -52,10 +54,11 @@ impl ReadOnlyFile {
         // bytes under it change is the file being written or cut
         // short while it is mapped: on Windows nobody may open it to
         // write while it is open (a value is made by `open`, here or
-        // at the peer that sent it, which is trusted: only the end
-        // that may attach handles sends any) and a mapped file can't
-        // be cut short; elsewhere the files sent are ones nobody
-        // writes (the system's fonts), an assumption.
+        // at the peer that sent it, which is trusted: a file is taken
+        // only from the end that may attach handles, never from a
+        // child, whatever it attaches) and a mapped file can't be cut
+        // short; elsewhere the files sent are ones nobody writes (the
+        // system's fonts), an assumption.
         let map = unsafe { memmap2::Mmap::map(&self.0) }.ok()?;
         Some(MappedFile { map, _file: self.0 })
     }

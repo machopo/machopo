@@ -263,6 +263,11 @@ impl Platform for Channel {
     type Lane = SendRight;
     type End = PendingEnd;
 
+    // Rights cross in the message's descriptors, which the kernel moves,
+    // but nothing on macOS gives its host one to hand on: until something
+    // does, a child attaches none.
+    const CHILD_ATTACHES_PLATFORM_HANDLES: bool = false;
+
     // A region is a memory entry: a port is none.
     fn map(&self, handle: Right, len: usize, writable: bool) -> Option<Mapping> {
         let Right::Send(handle) = handle else {

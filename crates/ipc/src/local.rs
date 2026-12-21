@@ -206,6 +206,9 @@ impl Platform for Local {
     type Lane = Region;
     type End = Local;
 
+    // What crosses is the value itself, moved.
+    const CHILD_ATTACHES_PLATFORM_HANDLES: bool = true;
+
     fn map(&self, handle: Handle, len: usize, _writable: bool) -> Option<Region> {
         match handle {
             Handle::Region(region) => (region.len() == len).then_some(region),

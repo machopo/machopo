@@ -43,6 +43,7 @@ fn config(attaches: bool) -> Config {
         destinations: 1,
         may_attach: attaches,
         peer_may_attach: !attaches,
+        child_attaches_platform_handles: false,
         peer_may_open_pipes: false,
         region_limit: 64 << 20,
         ring_limit: 8 << 20,

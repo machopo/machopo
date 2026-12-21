@@ -8,7 +8,8 @@
 //! a channel whole, and a process's IO thread ([`endpoint`]); bytes that
 //! cross in shared memory uncopied ([`shared_buffer`]); a channel's end
 //! that crosses in a message, for two peers of a host to talk without it
-//! ([`channel_end`]); and each operating system's part ([`platform`]),
+//! ([`channel_end`]); a handle a child gives its host to hand on
+//! ([`platform_handle`]); and each operating system's part ([`platform`]),
 //! with one for two ends within a process ([`local`]).
 //!
 //! `unsafe` is allowed here (and in `dom` and `bindings`): the Windows API
@@ -51,6 +52,7 @@ pub mod file;
 pub mod getter;
 pub mod local;
 pub mod platform;
+pub mod platform_handle;
 pub mod relay_bytes;
 pub mod shared_buffer;
 mod time_ticks;

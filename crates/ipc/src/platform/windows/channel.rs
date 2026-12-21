@@ -634,6 +634,10 @@ impl Platform for Channel {
     // beside it.
     type End = PendingEnd;
 
+    // A handle crosses as a value the host duplicates into its child: a
+    // child's bytes carry none, and its host makes no handle of one.
+    const CHILD_ATTACHES_PLATFORM_HANDLES: bool = false;
+
     fn map(&self, handle: OwnedHandle, len: usize, writable: bool) -> Option<Mapping> {
         memory::map(&handle, len, writable)
     }

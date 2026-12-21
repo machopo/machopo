@@ -1,0 +1,131 @@
+# Mutation test for stage 6c (a child gives its host handles to hand on): python3 scripts/test.py mutate rfcs/0250-gpu-process/mutants-stage6c.toml
+test = ["cargo", "test", "-q", "-p", "ipc", "--test", "it", "--", "platform_handle_in_message::", "endpoint_fuzz::"]
+timeout = 900
+
+# What the host's end takes from a child that attaches platform handles.
+
+[[mutant]]
+name = "a file is taken from a child"
+file = "crates/ipc/src/endpoint.rs"
+from = '''        // too, but none of them is a file to read.
+        if !self.inner.config.peer_may_attach {'''
+to = '''        // too, but none of them is a file to read.
+        if false {'''
+
+[[mutant]]
+name = "a channel's end is taken from a child"
+file = "crates/ipc/src/endpoint.rs"
+from = '''        // handles alone.
+        if !self.inner.config.peer_may_attach {'''
+to = '''        // handles alone.
+        if false {'''
+
+[[mutant]]
+name = "a region is taken from a child"
+file = "crates/ipc/src/endpoint.rs"
+from = '''    if control.handles() != 0 && !inner.config.peer_may_attach {'''
+to = '''    if false {'''
+
+[[mutant]]
+name = "a platform handle is read from any peer"
+file = "crates/ipc/src/endpoint.rs"
+from = '''        if !config.peer_may_attach && !config.child_attaches_platform_handles::<P>() {'''
+to = '''        if false {'''
+
+[[mutant]]
+name = "a platform handle is read only from the end that attaches all"
+file = "crates/ipc/src/endpoint.rs"
+from = '''        if !config.peer_may_attach && !config.child_attaches_platform_handles::<P>() {'''
+to = '''        if !config.peer_may_attach {'''
+
+# What a child's end attaches.
+
+[[mutant]]
+name = "a platform handle is attached only by the end that attaches all"
+file = "crates/ipc/src/endpoint.rs"
+from = '''        if !config.may_attach && !config.child_attaches_platform_handles::<P>() {'''
+to = '''        if !config.may_attach {'''
+
+[[mutant]]
+name = "the core doesn't let a child attach"
+file = "crates/ipc/src/endpoint.rs"
+from = '''            may_attach: config.may_attach || config.child_attaches_platform_handles::<P>(),'''
+to = '''            may_attach: config.may_attach,'''
+
+[[mutant]]
+name = "the core doesn't let the host take a child's"
+file = "crates/ipc/src/endpoint.rs"
+from = '''            peer_may_attach: config.peer_may_attach
+                || config.child_attaches_platform_handles::<P>(),'''
+to = '''            peer_may_attach: config.peer_may_attach,'''
+
+[[mutant]]
+name = "the setting is the platform's alone"
+file = "crates/ipc/src/endpoint.rs"
+from = '''        self.child_attaches_platform_handles && P::CHILD_ATTACHES_PLATFORM_HANDLES'''
+to = '''        P::CHILD_ATTACHES_PLATFORM_HANDLES'''
+
+[[mutant]]
+name = "the local platform doesn't let a child attach"
+file = "crates/ipc/src/local.rs"
+from = '''    const CHILD_ATTACHES_PLATFORM_HANDLES: bool = true;'''
+to = '''    const CHILD_ATTACHES_PLATFORM_HANDLES: bool = false;'''
+
+[[mutant]]
+name = "Linux doesn't let a child attach"
+file = "crates/ipc/src/platform/linux/channel.rs"
+from = '''    const CHILD_ATTACHES_PLATFORM_HANDLES: bool = true;'''
+to = '''    const CHILD_ATTACHES_PLATFORM_HANDLES: bool = false;'''
+
+# The codec: a platform handle goes and comes as one, never as a file.
+
+[[mutant]]
+name = "a platform handle is attached as a file"
+file = "crates/ipc/src/codec.rs"
+from = '''                .regions
+                .platform_handle(handle)'''
+to = '''                .regions
+                .file(handle)'''
+
+[[mutant]]
+name = "a platform handle is taken as a file"
+file = "crates/ipc/src/codec.rs"
+from = '''            let handle = match self.resolving.regions.platform_handle(index) {'''
+to = '''            let handle = match self.resolving.regions.file(index) {'''
+
+[[mutant]]
+name = "a platform handle crosses to the value as a file does"
+file = "crates/ipc/src/codec.rs"
+from = '''            platform_handle::set_crossing(handle);
+            let value = visitor.visit_u32(index);'''
+to = '''            open_file::set_crossing(handle);
+            let value = visitor.visit_u32(index);'''
+
+[[mutant]]
+name = "a platform handle names itself a file"
+file = "crates/ipc/src/platform_handle.rs"
+from = '''        let written = serializer.serialize_newtype_struct(PLATFORM_HANDLE_NAME, &OnlyInAMessage);'''
+to = '''        let written = serializer.serialize_newtype_struct(crate::file::FILE_NAME, &OnlyInAMessage);'''
+
+[[mutant]]
+name = "a platform handle asks for a file"
+file = "crates/ipc/src/platform_handle.rs"
+from = '''        deserializer.deserialize_newtype_struct(PLATFORM_HANDLE_NAME, Arrived)'''
+to = '''        deserializer.deserialize_newtype_struct(crate::file::FILE_NAME, Arrived)'''
+
+[[mutant]]
+name = "the handle another serializer refused stays for the next value"
+file = "crates/ipc/src/platform_handle.rs"
+from = '''        // Not taken: the serializer wasn't the codec.
+        drop(take_crossing());'''
+to = '''        // Not taken: the serializer wasn't the codec.
+        '''
+
+# Not caught, as it can't be: the core refuses what this would let by
+# (see progress.md and docs/test-gaps.md).
+
+[[mutant]]
+name = "a child attaches a platform handle on any channel"
+file = "crates/ipc/src/endpoint.rs"
+from = '''        if !config.may_attach && !config.child_attaches_platform_handles::<P>() {'''
+to = '''        if false {'''

@@ -284,6 +284,10 @@ impl Platform for Channel {
     // A Unix stream socket, as an inherited end is.
     type End = OwnedFd;
 
+    // A descriptor crosses only by `SCM_RIGHTS`, which the kernel moves:
+    // the host's end takes no number the child wrote.
+    const CHILD_ATTACHES_PLATFORM_HANDLES: bool = true;
+
     fn map(&self, handle: OwnedFd, len: usize, writable: bool) -> Option<Mapping> {
         // The mapping keeps the memory; the descriptor is closed here.
         memory::map(handle.as_fd(), len, writable)

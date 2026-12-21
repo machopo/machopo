@@ -10,11 +10,16 @@
 //! shared memory on to another child, one of ours, to which the child
 //! has a lane, and what it sends as bytes for another child (pended to
 //! the other child when they are the child's to pull, then pulled).
+//! Each input runs twice: on a channel that lets the child attach
+//! platform handles, and on one where it may attach nothing.
 //! Whatever comes, the host doesn't panic or read outside a
 //! region (the fuzzer runs with ASan), once it says the channel is over
-//! it hands nothing more up and sends nothing, and the channel to the
-//! other child goes on: what it reads is what the host handed on. The tests here replay `fuzz/regressions/endpoint/`.
+//! it hands nothing more up and sends nothing, the channel to the
+//! other child goes on: what it reads is what the host handed on, and of
+//! what the child attaches the host takes platform handles alone, where
+//! the channel lets it. The tests here replay `fuzz/regressions/endpoint/`.
 
+use std::fs::File;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -26,8 +31,10 @@ use ipc::core::frame::BadMessage;
 use ipc::core::region::{HeapMemory, MIN_REGION_LEN, class_len};
 use ipc::data_pipe::{self, Consumer};
 use ipc::endpoint::{self, Config, Endpoint, Event, Handler, Link, Received, SendError};
+use ipc::file::ReadOnlyFile;
 use ipc::getter::{Getter, ReadError};
 use ipc::local::{self, Local};
+use ipc::platform_handle::PlatformHandle;
 use ipc::relay_bytes::{Pended, Pender, RelayBytes};
 use ipc::shared_buffer::SharedBuffer;
 use serde::{Deserialize, Serialize};
@@ -54,6 +61,12 @@ enum Msg {
     /// A channel's end: what a child writes for one names handles it may
     /// not attach.
     Connect(ChannelEnd<Local>),
+    /// A handle to hand on: a child attaches one where the channel lets
+    /// it.
+    Handed(PlatformHandle),
+    /// A file to read: what a child writes for one names a handle the
+    /// host doesn't take from it.
+    Opened(ReadOnlyFile),
 }
 
 /// What the host keeps of what it hands on to the other child with no
@@ -88,6 +101,8 @@ struct Counter {
     /// The way to the other child, and how many bytes it was sent.
     forward: Option<Link<Local>>,
     forwarded: Vec<usize>,
+    /// The child may attach platform handles.
+    takes_platform_handles: bool,
 }
 
 /// The other child: what it was handed, read as far as it says it goes.
@@ -137,6 +152,7 @@ impl<H: Handler<Local>> Ours<H> {
                 destinations: 3,
                 may_attach: host,
                 peer_may_attach: !host,
+                child_attaches_platform_handles: false,
                 peer_may_open_pipes: false,
                 region_limit: 4 * MIN_REGION_LEN,
                 ring_limit: 4 * MIN_REGION_LEN,
@@ -182,6 +198,15 @@ impl Handler<Local> for Counter {
     fn message(&mut self, mut message: Received<'_, Local>) -> Result<(), BadMessage> {
         assert!(message.destination() < 3);
         let msg = message.decode::<Msg>()?;
+        match &msg {
+            Msg::Handed(_) => assert!(
+                self.takes_platform_handles,
+                "a platform handle from a child that may attach none"
+            ),
+            Msg::Opened(_) => panic!("a file to read from a child"),
+            Msg::Connect(_) => panic!("a channel's end from a child"),
+            _ => {}
+        }
         if let Msg::Stream { pipe } = msg {
             message.take_pipe(pipe).ok_or(BadMessage::Rejected)?;
         }
@@ -243,12 +268,20 @@ struct Pulling {
 /// bytes.
 pub fn run(data: &[u8]) {
     run_counting(data);
+    run_with(data, true);
 }
 
 /// `run`: how many things the host handed on to the other child, how
 /// many of them by the shared memory they came in, and how many bytes the
 /// host pulled.
 fn run_counting(data: &[u8]) -> (usize, u64, u64) {
+    run_with(data, false)
+}
+
+/// `run_counting`, on a channel that lets the child attach platform
+/// handles when `takes_platform_handles` says so: what it attaches is a
+/// region, a file and a channel's end by turns.
+fn run_with(data: &[u8], takes_platform_handles: bool) -> (usize, u64, u64) {
     let (host_end, child_end) = local::pair(None);
     let (host, mut endpoint) = endpoint::endpoint(
         host_end,
@@ -256,6 +289,7 @@ fn run_counting(data: &[u8]) -> (usize, u64, u64) {
             destinations: 3,
             may_attach: true,
             peer_may_attach: false,
+            child_attaches_platform_handles: takes_platform_handles,
             peer_may_open_pipes: false,
             region_limit: 4 * MIN_REGION_LEN,
             // Few enough for pipes to find none, and a free one let go
@@ -294,8 +328,11 @@ fn run_counting(data: &[u8]) -> (usize, u64, u64) {
     host.open_lane(0, &to_reader.link);
     let mut counter = Counter {
         forward: Some(to_reader.link.clone()),
+        takes_platform_handles,
         ..Counter::default()
     };
+    // What the child attaches as files: any file will do.
+    let file = File::open(std::env::current_exe().unwrap()).unwrap();
     let mut gone: Option<Gone> = None;
     let mut handed_up_when_gone = 0;
     let mut sources = Vec::new();
@@ -313,10 +350,13 @@ fn run_counting(data: &[u8]) -> (usize, u64, u64) {
                     4 => CONTROL_DESTINATION,
                     n => u32::from(n),
                 };
-                // Regions and channels' ends, by turns.
+                // Regions and channels' ends, by turns; and files, where
+                // the child may attach platform handles.
+                let kinds = if takes_platform_handles { 3 } else { 2 };
                 let handles = (0..arg >> 6)
-                    .map(|i| match i % 2 {
-                        0 => Arc::new(HeapMemory::new(MIN_REGION_LEN)).into(),
+                    .map(|i| match (i % kinds, kinds) {
+                        (0, _) => Arc::new(HeapMemory::new(MIN_REGION_LEN)).into(),
+                        (1, 3) => local::Handle::File(file.try_clone().unwrap()),
                         _ => local::Handle::End(local::pair(None).0),
                     })
                     .collect();
@@ -542,12 +582,35 @@ fn seeds_run() {
         step.extend_from_slice(bytes);
         step
     };
+    // A child that attaches what it may not, or may: a region and a file
+    // (`arg` 130: two handles, to destination 0), the file named as a
+    // platform handle (`Msg::Handed`, 9), then as a file to read
+    // (`Msg::Opened`, 10); a region, a file and an end (195), the end
+    // named (`Msg::Connect`, 8); a region given to the host (69: one
+    // handle, to the core), further down.
+    for attached in [
+        step(0, 130, &[9, 1]),
+        step(0, 130, &[10, 1]),
+        step(0, 195, &[8, 2, 1]),
+        step(0, 130, &[9, 0]),
+    ] {
+        run(&attached);
+    }
     let message = |msg: &Msg| postcard::to_allocvec(msg).unwrap();
     let control = |control: Control| {
         let mut payload = Vec::new();
         control.encode(&mut payload);
         payload
     };
+    run(&step(
+        0,
+        69,
+        &control(Control::Granted {
+            number: 0,
+            len: 1 << 16,
+            writable: true,
+        }),
+    ));
     // What a child of ours sends, with the host busy; then each kind of
     // the core's messages, right and wrong; then each of those with every
     // byte changed.

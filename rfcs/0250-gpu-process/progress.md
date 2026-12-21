@@ -22,7 +22,7 @@
 | 5d macOS 的預設換過來 | ✅ | 2026-12-21 |
 | 6a 不分平台的部分在 Linux 上跑過 | ✅ | 2026-12-21 |
 | 6b Wayland 交畫面的原型 | ✅ | 2026-12-21 |
-| 6c `ipc` 的 child 往 host 交 handle（Linux） | | |
+| 6c `ipc` 的 child 往 host 交 handle（Linux） | ✅ | 2026-12-21 |
 | 6d Wayland 的視窗：交畫面和 VSync | | |
 | 6e Linux 的 GPU process 的 sandbox | | |
 | 6f Linux 的預設換過來 | | |
@@ -873,3 +873,51 @@ thread 模式每秒少一半以上的 frame 是現在 Linux 的 thread 模式本
 **llvmpipe**：沒有對齊的那次，Browser 一 `create_immed` 就收到協定錯誤 7、整條 Wayland 的連線斷了，視窗沒了、machopo 以 1 結束（`event loop: Exit Failure: 1`）。對齊之後每 5 秒 297 到 301 個 frame，(a) 每個 frame 等 17 到 18 µs（llvmpipe 的 submit 回來時已經畫完），buffer 從 `Present` 到放回來平均 28 ms。
 
 **沒量的**：用手拖視窗改大小（compositor 送 configure 的那條路）；120 Hz 的螢幕；換 scale 不同的螢幕；換深淺色（原型的 backdrop 不跟著換）；NVIDIA、Intel 的驅動；有沒有 tearing 要錄螢幕才看得到；GPU process 的 sandbox 裡要放行什麼（6e）；device lost。
+
+### 第 6c 段（2026-12-21，同一台：Fedora 45、kernel 7.3.9、24 個 CPU）
+
+開始時定的：已決定的事項第 63、64、65 條。
+
+**做的時候定的細節**：
+
+- child 交的是新的值型別 `ipc::platform_handle::PlatformHandle`，不是 `ReadOnlyFile`（第 63 條改了，理由寫在那裡）。和 `ReadOnlyFile` 一樣經過 codec 的 newtype 名字和 thread-local 交接，但名字和 thread-local 都是自己的；沒有 map 或讀它的方法，只有 `AsFd` 和轉成 `OwnedFd`（macOS 和 Linux）。
+- 權限是 `Config::child_attaches_platform_handles`（兩端設一樣的值），平台再用常數 `Platform::CHILD_ATTACHES_PLATFORM_HANDLES` 說它讓不讓（Linux 和 `local` 是 `true`，macOS 和 Windows 是 `false`）。兩個都是 `true` 時，端點把 child 當成能附 handle 的一端交給 core（core 的 `Decoder` 沒改），收到的是哪一種由端點分。
+- 收的一端加了三道檢查，原本靠「child 附不了 handle」擋的：值說是 `ReadOnlyFile`（`Arriving::file`）、通道的一端（`Arriving::end`）的，和帶 handle 的核心訊息（`Granted`、`RingGranted`、`LaneGranted`，`control` 的開頭），都只收能附 handle 的一端的，否則是 `Rejected`。
+- `frame` fuzzer 沒改（第 65 條改了）：core 把這種 child 當成能附的一端，它本來就跑能附的對端。
+- 每個端點的 `Config` 多一個欄位：`ipc` 的測試、`protocol` 的三條通道（都是 `false`，GPU 的在 6d 打開），和已經做完的 RFC 0246 的 `latency` 量測程式（只補欄位，讓它編得過）。
+
+**新的測試**：`crates/ipc/tests/it/platform_handle_in_message.rs` 10 個（codec 3 個、接在 `local` 上手動推的端點 5 個、跨 process 的 1 個和它的 child）；`endpoint_fuzz` 每個輸入多跑一次讓 child 附 `PlatformHandle` 的通道（child 附的 handle 多了檔案；host 交上去的值裡不能有 child 給的檔案或通道的一端），`seeds_run` 多五個 seed。
+
+**Mutation test**（`mutants-stage6c.toml`，`test.py mutate --keep-going`，在 16 GiB 的 cgroup 裡）：18 個抓到 17 個。
+
+| 弄壞的地方 | 抓到的測試 |
+| --- | --- |
+| 收 child 給的 `ReadOnlyFile` | `what_a_child_attaches_is_a_platform_handle_or_its_channel_is_over`、`endpoint_fuzz::seeds_run` |
+| 收 child 給的通道的一端 | 同上兩個 |
+| 收 child 的帶 region 的核心訊息 | `what_a_child_attaches_…` |
+| 從任何對端收 `PlatformHandle` | `a_host_that_doesnt_take_them_closes_its_channel` |
+| 只從能附 handle 的一端收 `PlatformHandle` | `a_child_that_may_gives_its_host_…`、`what_a_child_attaches_…`、跨 process 的 `a_child_gives_its_host_a_platform_handle_…` |
+| 只有能附 handle 的一端附得上 `PlatformHandle` | `a_child_that_may_gives_its_host_…`、`a_host_that_doesnt_take_them_…`、跨 process 的 |
+| core 不讓 child 附 | 同上 |
+| core 不讓 host 收 child 的 | `a_child_that_may_gives_its_host_…`、`what_a_child_attaches_…`、跨 process 的 |
+| 只看平台的常數、不看設定 | `a_child_that_may_not_attaches_none`、`a_host_that_doesnt_take_them_…` |
+| `local` 不讓 child 附 | `a_child_that_may_gives_its_host_…`、`a_host_that_doesnt_take_them_…`、`what_a_child_attaches_…` |
+| Linux 不讓 child 附 | 跨 process 的 `a_child_gives_its_host_a_platform_handle_…` |
+| codec 把它當成檔案附上 | `a_platform_handle_goes_as_which_handle_it_is_…` 等 4 個 |
+| codec 把它當成檔案拿 | `a_file_isnt_read_as_a_platform_handle_nor_one_as_a_file` 等 5 個 |
+| codec 經過檔案的 thread-local 交給值 | `a_platform_handle_goes_as_which_handle_it_is_…` 等 5 個 |
+| 序列化時說自己是檔案 | `a_file_isnt_read_as_a_platform_handle_…` 等 6 個 |
+| 解碼時要的是檔案 | `a_platform_handle_goes_as_which_handle_it_is_…` 等 5 個 |
+| 別的序列化器拒絕之後 thread-local 不清 | `only_the_codec_sends_a_platform_handle_and_only_from_an_end_that_attaches` |
+| 沒讓它附的通道上 child 也附得上 | 沒抓到：等價，core 照樣拒絕（`HandlesNotAllowed`，送的一方是 `Refused`）。和 `Placing::end` 的那一條一起記在 `docs/test-gaps.md` 的「等價、不用處理的 mutation」 |
+
+沒做 mutation 的一行：codec 解碼之後清掉 thread-local（交給值之後再清一次）。只有用這個 crate 的私有名字、又不是 `PlatformHandle` 的值走得到，和檔案的同一行一樣。
+
+**檢查**：
+
+- `cargo test -p ipc -p protocol`：都通過（`ipc` 114 + 193 個、`protocol` 124 + 25 + 8 個）。
+- `cargo clippy -p ipc -p protocol --all-targets -- -D warnings`、`cargo fmt --check`；`ipc` 和它的測試用 macOS（`aarch64-apple-darwin`）和 Windows（`x86_64-pc-windows-msvc`）的 target 跑 `cargo clippy --tests -- -D warnings`，編得過、沒有警告（沒有在那兩個平台上跑：交不過去由跨 process 的測試在那裡確認，等下次在那裡跑 `cargo test -p ipc`）。
+- `sanity.py` 的 deps、spans、boundary、tla、unsafe、tests、numerics、docs。
+- `python3 scripts/test.py ipc fuzz`（四個各 5 分鐘）：都沒有失敗（`endpoint` 1,774,665 次、`frame` 17,493,528 次、`pipe` 578,711 次、`region` 812,427 次）。
+- Miri：這一段沒有 `unsafe` 的改動、沒有改到 `core`，新的測試要開檔案、不在 Miri 底下（和 `file_in_message` 一樣），所以 `test.py ipc miri` 只確認舊的路沒變：核心和 `data_pipe` 的 77 個通過（1 個照設計跳過）；端點的 77 個跑了 55 個、都通過，跑了 48 分鐘後停掉（照過去的紀錄整組要 1 到 2 小時，驗不到這一段改的東西）。
+- `models`、`verus`、`tla` 沒跑：沒改到通道的佇列和鎖、region 的 pool 和 pipe 的 credit，和 TLA+ 模型描述的程式（`sanity.py tla` 過）。

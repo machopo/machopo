@@ -268,6 +268,19 @@ A 之下 dmabuf 從哪裡來：
 6. **當掉時停在最後一個 frame，76 ms 後接上**。`about:gpucrash` 之後，畫面停在當掉前的最後一個 frame（Browser 還 attach 著它、compositor 還拿著那塊記憶體）；Browser 照現在的做法再開一個 GPU process，它建自己的 buffer、畫出第一個 frame，舊的 buffer 換掉之後才銷毀。從最後一個 frame 到新的第一個 frame 76 ms，之後照常每秒 60 個，截圖對；沒有黑一下或花掉。
 7. **CPU 總量一樣**（`anim.html` 20 秒，RADV，兩種模式輪流各 3 次，一個 core 的百分比）：thread 模式 16.6 到 16.9%；process 模式 (a) 15.3 到 15.7%、(b) 15.0 到 16.7%。Browser 從 8.9 到 9.0% 降到 1.6 到 1.8%，GPU process 6.4 到 7.4%。frame 從 Viz 到 commit 多久見第 2 題。VSync 由 Browser 每個 tick 轉送和 GPU process 自己用 60 Hz 的計時器（`MACHOPO_PROTO_GPU_TIMER`）各跑 3 次：總量的差在雜訊之內（計時器 11.9 到 17.4%、轉送 15.0 到 17.2%），Browser 一直少約 0.4 個百分點。
 
+### child 往 host 交 fd
+
+6c 開始時（2026-12-21）讀 GitHub 上三家的 main。現在的 `ipc` 只有一種權限：能附 handle 的一端（host）也是建 region 的一端，child 什麼 handle 都交不過來（`crates/ipc/soundness.md` 的 G3、I4）。
+
+| | Chromium（mojo） | Firefox | WebKit |
+| --- | --- | --- | --- |
+| Linux 上 child 能不能交 fd 給 parent | 能【`channel_posix.cc` 收和送是同一個 class，沒看到分方向的檢查；Linux 實際用的 `channel_linux.cc` 和收 fd 的 `socket_utils_posix.cc` 沒讀】 | 能（`ipc_channel_posix.cc`，兩個方向同一套程式） | 能（`Platform/IPC/unix/ConnectionUnix.cpp`，同一個 `Connection`） |
+| 收的一端檢查什麼 | 一則訊息的上限沒讀到（`kMaxSendmsgHandles` 的定義不在讀的檔案裡）；fd 還沒到齊時等（`kMissingHandles`） | 一則訊息最多 `MAX_DESCRIPTORS_PER_MESSAGE` 個，超過、fd 不夠、`MSG_CTRUNC` 都關掉通道；`MSG_CMSG_CLOEXEC`；fd 表滿了當成「rogue renderer」關掉通道。不看 fd 是什麼 | 一則訊息最多 254 個；`MSG_CTRUNC` 當成讀失敗；收到後設 close-on-exec。不看 fd 是什麼 |
+| 每條通道有沒有自己的權限 | 沒看到 | 沒有 | 沒有 |
+| Windows | 沒讀懂（`channel_win.cc` 說 ipcz 把 handle 寫成訊息的資料） | parent 用 `PROCESS_DUP_HANDLE` 開 child，把 handle 從 child 複製出來（`DUPLICATE_CLOSE_SOURCE`），再照白名單過濾種類（file、section、event……），pseudo handle 不收 | 沒讀 |
+
+所以三家都讓任何 child 交任何 fd，型別由用它的程式管。`pidfd_getfd`（6b 的原型用的）的限制讀的是 man page：要通過 `PTRACE_MODE_ATTACH_REALCREDS` 的檢查，對方不是 dumpable（`PR_SET_DUMPABLE` 是 0）時要 `CAP_SYS_PTRACE`，Yama 和其他 LSM 也可以擋。
+
 ## VSync
 
 | | 留在 Browser | GPU process 自己建 |

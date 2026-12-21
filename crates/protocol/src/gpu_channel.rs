@@ -79,6 +79,7 @@ pub const fn config(browser: bool) -> Config {
         },
         may_attach: browser,
         peer_may_attach: !browser,
+        child_attaches_platform_handles: false,
         peer_may_open_pipes: false,
         region_limit: if browser {
             REGION_LIMIT

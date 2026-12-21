@@ -90,6 +90,7 @@ fn config(host: bool, region_limit: usize) -> Config {
         destinations: 2,
         may_attach: host,
         peer_may_attach: !host,
+        child_attaches_platform_handles: false,
         peer_may_open_pipes: !host,
         region_limit,
         ring_limit: 4 << 20,

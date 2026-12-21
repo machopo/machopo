@@ -311,6 +311,12 @@ RFC 0245 的 `../0245-gpu-process-roadmap/details.md` 讀了三家的原始碼�
 
 62. **原型回答 `details.md` 的「Wayland 的交畫面」列的七題，畫完到 compositor 讀之間先讓 GPU process 等畫完、再試 sync_file**（2026-12-21，6b）：先做的那種，送 frame 之前 `CrGpuMain` 等 wgpu 的那次 submit 做完（Firefox 沒有 fence 的 extension 時、Chromium 在 Browser 不支援 fence 時這樣做）：簡單、不管 compositor 都對，其他幾題先在它上面答。接著試 sync_file：讓 wgpu 畫 frame 的那次 submit 也 signal 一個能匯出的 semaphore，匯出 sync_file，用 `DMA_BUF_IOCTL_IMPORT_SYNC_FILE` 掛到 dmabuf 上（Chromium 的預設）；量兩種差多少再定正式做哪一種。原本打算在同一個 queue 上多送一個空的 submit 來 signal、sync_file 跟著 frame 送給 Browser 做 ioctl；做原型時改了兩處：wgpu-hal 的 `Queue::add_signal_semaphore` 讓 wgpu 自己的 submit 也 signal 我們的 semaphore，不用多一個 submit；fence 掛在 dmabuf 這個物件上、哪個 process 的 fd 都一樣，GPU process 對自己的 fd 做 ioctl，frame 的訊息就不用帶 fd（正式做時誰做在 6d 定）。不選不等：Vulkan 不保證匯出的記憶體有隱含的同步（Chromium 的註解：「Vulkan does not support implicit sync」）。不先試 `wp_linux_drm_syncobj`：Browser 要另外打開 DRM 的 device 做 syncobj 的 ioctl，`IMPORT_SYNC_FILE` 不用。原型裡的其他做法照 Chromium 和 WebKit：3 個 buffer，fd 每個 buffer 交一次、之後 frame 只說號碼，Browser 收到 `wl_buffer.release` 再告訴 GPU process；Browser 把 compositor 給的格式和 modifier 的表送給 GPU process；VSync 照第 24 條由 Browser 每個 tick 轉送。
 
+63. **GPU process 經過 `ipc` 交 fd 給 Browser：`Config` 多一種「child 可以附 `PlatformHandle`」的權限，和「能附 handle、建 region」分開**（2026-12-21，6c；`details.md` 的「child 往 host 交 fd」）：child 那一端有它時只能附一種 handle：值型別 `ipc::platform_handle::PlatformHandle`（Chromium 的 `mojo::PlatformHandle`），只能轉交、沒有讀它的方法（不建 region，不交 `ReadOnlyFile` 和通道的一端，照樣送 getter）；host 那一端要明確說對方可以，沒說的照現在當成壞訊息，說了的收到值說是 `ReadOnlyFile`、通道的一端或帶 region 的核心訊息（`Granted`、`RingGranted`、`LaneGranted`）也是壞訊息。做的時候改的（2026-12-21）：原本寫「只能附檔案」，但 `ReadOnlyFile` 收到就能 map，它安全是因為送的一方是可信的、不寫也不截短那個檔案（`crates/ipc/soundness.md` 的 K11），child 給的可以在 Browser 讀的時候被截短（SIGBUS）；核心訊息帶的 region 原本也是靠「child 附不了 handle」擋的。收到的照樣是 kernel 搬進來的（`SCM_RIGHTS`），`ipc` 不看是哪種檔案，由用它的那一層驗（6d 驗是不是 dmabuf）。這是 RFC 0246 第 2 條留下的「`Config` 把能附 handle 和建 region 分開」。Chromium、Firefox、WebKit 在 Linux 上都讓 child 經過 IPC 的 socket 交 fd（`SCM_RIGHTS`），但沒有每條通道各自的權限：這裡比它們嚴，預設照舊什麼都不能交。不選照原型用 `pidfd_getfd`：要通過 ptrace 的權限檢查（Yama 是 2、3，GPU process 不是 dumpable，或 LSM 擋下時拿不到），號碼可能在 Browser 拿之前被 GPU process 關掉、換成別的檔案，只有 Linux 有。不選另開一條只交 fd 的 socket：訊息和 fd 的先後要自己對，`SCM_RIGHTS` 的程式和 `soundness.md` 的論證要多一份。代價：`ipc` 的 core 多一種權限，`soundness.md` 的 G3、I4 和「信任誰」要改，Browser 第一次從 child 收到 handle。
+
+64. **child 交檔案給 host 只開 Linux**（2026-12-21，6c）：macOS 和 Windows 上同樣的 `Config` 交不過去（child 那一端附不上，host 那一端照現在當成壞訊息），`ipc` 的 README 寫明；這兩個平台的測試確認交不過去。理由：只有 Linux 的交畫面（6d）要它，也只有 Linux 能在做的機器上驗。不選連 macOS 一起開：macOS 的平台層大概不用改（檔案是 fileport，right 由 kernel 搬，K3），但現在沒人用（第 22 條的 `CAContext` 只交號碼），只有 CI 驗得到；之後多層 OS layer 要交的 IOSurface 是 Mach port、不是檔案，本來就要另外加一種，先開檔案省不了那時的工。不選三個平台都開：Windows 上 child 寫的位元組沒有附 handle 的表頭，要照 Firefox 由 host 從 child 複製出來（`DUPLICATE_CLOSE_SOURCE`）、I4 在 Windows 上重新論證，第 7 階段的交畫面是子視窗、要不要交 handle 還不知道，照 RFC 0246 第 2 條和實際要交的東西一起設計。代價：同一個 `Config` 在平台之間不一樣。
+
+65. **6c 只改 `ipc`，GPU 的通道在 6d 打開**（2026-12-21，6c）：6c 做權限、core 和 Linux 的平台層、測試（單元、跨 process 的真 child 交檔案給 host、`frame` 和 `endpoint` 兩個 fuzzer 加上可以附檔案的對端、另外兩個平台交不過去；做的時候：`frame` 的不用改，core 把這種 child 當成能附的一端，它本來就跑能附的對端）、mutation test、`soundness.md` 和 `ipc` 的 README；`protocol::gpu_channel::config` 在 6d 有訊息要帶 dmabuf 時打開，和 Browser 驗收到的檔案的程式同一個 commit。理由：6c 是單獨照 soundness 的流程審的 `ipc` 改動；Browser 開始收 GPU process 的檔案時，驗它的程式同時在。整條路 6b 的原型走過了。不選 6c 也在 GPU 的通道上打開：到 6d 之前沒有訊息帶檔案，打開的是沒人用、也沒人驗的權限，要不然就要先替 6d 定訊息的樣子。代價：6c 做完時只有 `ipc` 自己的測試在用它。
+
 
 繼承 RFC 0245 的：切法照 Chromium（第 1 條）、renderer 直連而 GPU process 是能附 handle 的一端（第 3 條）、三種執行的組合（第 4 條）、Browser 不信任 GPU process 的位元組（第 5 條）。
 
@@ -329,6 +335,8 @@ RFC 0245 的 `../0245-gpu-process-roadmap/details.md` 讀了三家的原始碼�
 **第 5 階段**：都定了（已決定的事項第 40 到 57 條）。
 
 **第 6b 段（Wayland 交畫面的原型）**：都定了（已決定的事項第 59 到 62 條；原型的答案在 `details.md` 的「Wayland 的交畫面」最後）。
+
+**第 6c 段（`ipc` 的 child 往 host 交 handle）**：都定了（已決定的事項第 63 到 65 條）。
 
 **Linux 和 Windows 的階段**：各自的交畫面、VSync、sandbox（RFC 0245 的 `../0245-gpu-process-roadmap/roadmap.md` 的 G2 那幾條）。Linux 的每一段開始時定那一段的；先記下來的：X11 不做（第 58 條）之後，預設換過來時 X11 的視窗和缺協定的 Wayland compositor（現在用視窗自己的 surface 的那兩種）是照 macOS 找不到私有 API 的做法退回 thread 模式（第 48 條），還是不開視窗。
 

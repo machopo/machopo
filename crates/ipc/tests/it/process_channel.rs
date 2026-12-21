@@ -52,6 +52,7 @@ pub(crate) fn config(host: bool) -> Config {
         destinations: 3,
         may_attach: host,
         peer_may_attach: !host,
+        child_attaches_platform_handles: false,
         peer_may_open_pipes: !host,
         region_limit: 8 << 20,
         ring_limit: 8 << 20,
