@@ -116,18 +116,20 @@ Options:
                       another's memory. Viz is threads of it too.
   --gpu-process       Viz, which draws what the tabs and the UI show, is a
                       process of its own (machopo started again with
-                      --type=gpu). The default on macOS, where it is in a
-                      sandbox. Given, it never becomes threads of
-                      machopo's own process, which by default it does
-                      when the window can't show what it draws, or once
-                      GPU processes keep ending. On Linux a Wayland
-                      window's shows what it draws, with Linux 6.0 or
-                      later and a compositor that takes dmabufs; X11's
-                      can't. On Windows only with --remote-debugging-pipe
-                      --headless for now: a window's can't show what it
-                      draws yet.
+                      --type=gpu). The default on macOS and Linux, where
+                      it is in a sandbox. Given, it never becomes threads
+                      of machopo's own process, which by default it does
+                      once GPU processes keep ending, and on macOS when
+                      the window can't show what it draws. On Linux a
+                      window is a Wayland compositor's (X11's doesn't
+                      open), and shows what a GPU process draws with
+                      Linux 6.0 or later and a compositor that takes
+                      dmabufs: without them it opens only with
+                      --in-process-gpu. On Windows only with
+                      --remote-debugging-pipe --headless for now: a
+                      window's can't show what it draws yet.
   --in-process-gpu    Viz is threads of machopo's own process, as
-                      Chromium's switch. The default but on macOS.
+                      Chromium's switch. The default on Windows.
   --gpu-watchdog-timeout-seconds N
                       How long a task of Viz's in the GPU process may run,
                       as Chromium's switch: one stuck, its driver or Viz
@@ -1004,14 +1006,16 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    // Viz as a GPU process of its own: this executable again. Where a
+    // Viz as a GPU process of its own: this executable again. Where the
     // window can't show what it draws, that is said rather than drawn
-    // another way, if it was asked for.
+    // another way, if it was asked for (or, on Linux, by default); where
+    // it can show nothing, no window opens.
     let viz = match gpu_process_to_start(
         args.gpu_process,
         shell::GPU_PROCESS_BY_DEFAULT,
+        FALLS_BACK_WHERE_WINDOW_LACKS,
         args.pipe.as_ref().is_some_and(|pipe| pipe.headless),
-        window_shows_gpu_process,
+        window_lacks,
     ) {
         Ok(viz) => viz,
         Err(e) => {
@@ -1170,33 +1174,62 @@ enum VizRuns {
     FellBack(String),
 }
 
+/// What the platform's window can't show, and why.
+#[derive(Debug, Clone, PartialEq)]
+enum WindowLacks {
+    /// Anything Viz draws, wherever it runs: machopo opens no window.
+    Everything(String),
+    /// What a GPU process draws; what Viz draws in this process it can.
+    GpuProcess(String),
+}
+
+/// Whether Viz is by default threads of this process where the window
+/// can't show what a GPU process draws, rather than no window opening: on
+/// macOS, where what shows it is an API of the system's own, which
+/// machopo chose and the system may not have (Chromium's falls back the
+/// same), so machopo's to do without; not on Linux, where it is what
+/// Wayland's compositors and Linux have as their standard, and a session
+/// without it is one machopo's window isn't for.
+const FALLS_BACK_WHERE_WINDOW_LACKS: bool = cfg!(target_os = "macos");
+
 /// Where Viz runs, as `asked` (`--gpu-process` or `--in-process-gpu`) or
 /// else `by_default` says: a GPU process is this executable, as it was
 /// started, which falls back only when it wasn't asked for. A window
 /// without the platform's (`headless`) always can have one; the
-/// platform's, where it can show what another process draws
-/// (`window_shows`, the reason it can't): when it can't, one asked for is
-/// refused, and one by default is threads of this process from the start,
-/// as Chromium's is when macOS lacks the API.
+/// platform's, as far as `window_lacks` says it can show what Viz draws:
+/// where it can show nothing, no window opens; where only what another
+/// process draws, one asked for is refused, and one by default is too, or
+/// threads of this process from the start where `falls_back_where_lacks`
+/// (as Chromium's is when macOS lacks the API).
 fn gpu_process_to_start(
     asked: Option<bool>,
     by_default: bool,
+    falls_back_where_lacks: bool,
     headless: bool,
-    window_shows: impl FnOnce() -> Result<(), String>,
+    window_lacks: impl FnOnce() -> Result<(), WindowLacks>,
 ) -> Result<VizRuns, String> {
+    let lacks = if headless { None } else { window_lacks().err() };
+    if let Some(WindowLacks::Everything(e)) = lacks {
+        return Err(format!("{e}, so machopo opens no window here"));
+    }
     if !asked.unwrap_or(by_default) {
         return Ok(VizRuns::InThisProcess);
     }
-    if !headless && let Err(e) = window_shows() {
+    if let Some(WindowLacks::GpuProcess(e)) = lacks {
         return match asked {
             Some(_) => Err(format!(
                 "--gpu-process: {e}, so the window can't show what a GPU process draws; \
                  --in-process-gpu draws it in machopo's own process"
             )),
-            None => Ok(VizRuns::FellBack(format!(
+            None if falls_back_where_lacks => Ok(VizRuns::FellBack(format!(
                 "{e}, so the window can't show what a GPU process draws; Viz runs in the \
                  browser's process, without the GPU process's sandbox"
             ))),
+            None => Err(format!(
+                "{e}, so the window can't show what machopo's GPU process draws; \
+                 --in-process-gpu draws it in machopo's own process, without the GPU \
+                 process's sandbox"
+            )),
         };
     }
     let executable = std::env::current_exe()
@@ -1207,18 +1240,32 @@ fn gpu_process_to_start(
     }))
 }
 
-/// Whether the platform's window can show what a GPU process draws, and
-/// if not, why: macOS's, by an API of its own it may not have (Chromium's
-/// `ui::RemoteLayerAPISupported`); Linux's on Wayland, by the kernel and
-/// what the compositor has (Chromium's `WaylandBufferManagerHost` asks it
-/// as the GPU process starts).
-fn window_shows_gpu_process() -> Result<(), String> {
+/// What the platform's window can't show, if anything: on macOS, what a
+/// GPU process draws, by an API of the system's own it may not have
+/// (Chromium's `ui::RemoteLayerAPISupported`); on Linux, anything without
+/// a Wayland compositor that has what a window's content subsurface
+/// needs, and what a GPU process draws without Linux 6.0 and the
+/// compositor's dmabufs (Chromium's `WaylandBufferManagerHost` asks the
+/// latter as the GPU process starts).
+fn window_lacks() -> Result<(), WindowLacks> {
     #[cfg(target_os = "macos")]
-    return viz_platform::macos::remote_layer_api_supported();
+    return viz_platform::macos::remote_layer_api_supported().map_err(WindowLacks::GpuProcess);
     #[cfg(target_os = "linux")]
-    return viz_platform::linux::dmabuf_presentation_supported();
+    return viz_platform::linux::wayland_window_supported().map_err(wayland_lacks);
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    Err("this platform's window can't show another process's drawing yet".to_owned())
+    Err(WindowLacks::GpuProcess(
+        "this platform's window can't show another process's drawing yet".to_owned(),
+    ))
+}
+
+/// What a Wayland window can't show, lacking `lack`: nothing, without its
+/// content subsurface, which whatever draws it needs.
+#[cfg(target_os = "linux")]
+fn wayland_lacks(lack: viz_platform::linux::WaylandLack) -> WindowLacks {
+    match lack {
+        viz_platform::linux::WaylandLack::Subsurface(e) => WindowLacks::Everything(e),
+        viz_platform::linux::WaylandLack::Dmabuf(e) => WindowLacks::GpuProcess(e),
+    }
 }
 
 /// The pipe this process was started with, for `--remote-debugging-pipe`
@@ -1452,7 +1499,8 @@ mod tests {
         assert!(help().contains("--in-process-gpu"));
 
         let shows = || Ok(());
-        let cant = || Err("no CALayerHost".to_owned());
+        let cant = || Err(WindowLacks::GpuProcess("no CALayerHost".to_owned()));
+        let nothing = || Err(WindowLacks::Everything("no Wayland compositor".to_owned()));
         let exe = |falls_back| {
             Ok(VizRuns::InGpuProcess(shell::GpuProcess {
                 executable: std::env::current_exe().unwrap(),
@@ -1460,54 +1508,81 @@ mod tests {
             }))
         };
         let threads = Ok(VizRuns::InThisProcess);
-        for by_default in [false, true] {
-            let asked = |asked| gpu_process_to_start(asked, by_default, false, shows);
-            assert_eq!(asked(Some(false)), threads);
-            assert_eq!(
-                gpu_process_to_start(Some(false), by_default, false, cant),
-                threads
-            );
-            assert_eq!(
-                gpu_process_to_start(Some(false), by_default, true, shows),
-                threads
-            );
+        for (by_default, falls_back) in [(false, false), (true, false), (true, true)] {
+            let to_start = |asked, headless, lacks: fn() -> Result<(), WindowLacks>| {
+                gpu_process_to_start(asked, by_default, falls_back, headless, lacks)
+            };
+            assert_eq!(to_start(Some(false), false, shows), threads);
+            assert_eq!(to_start(Some(false), false, cant), threads);
+            assert_eq!(to_start(Some(false), true, shows), threads);
             // Asked for, it never falls back.
-            assert_eq!(asked(Some(true)), exe(false));
-            let refused = gpu_process_to_start(Some(true), by_default, false, cant).unwrap_err();
+            assert_eq!(to_start(Some(true), false, shows), exe(false));
+            let refused = to_start(Some(true), false, cant).unwrap_err();
             assert!(refused.contains("no CALayerHost"), "{refused}");
             assert!(refused.contains("--in-process-gpu"), "{refused}");
             // Without the platform's window nothing has to show it.
-            assert_eq!(
-                gpu_process_to_start(Some(true), by_default, true, cant),
-                exe(false)
-            );
+            assert_eq!(to_start(Some(true), true, cant), exe(false));
+            // A window that can show nothing doesn't open, wherever Viz
+            // would run.
+            for asked in [Some(false), Some(true), None] {
+                let refused = to_start(asked, false, nothing).unwrap_err();
+                assert!(refused.contains("no Wayland compositor"), "{refused}");
+                assert!(refused.contains("no window"), "{refused}");
+                assert!(!refused.contains("--in-process-gpu"), "{refused}");
+                assert!(to_start(asked, true, nothing).is_ok());
+            }
+            // By default, it falls back.
+            if by_default {
+                assert_eq!(to_start(None, false, shows), exe(true));
+                assert_eq!(to_start(None, true, shows), exe(true));
+                assert_eq!(to_start(None, true, cant), exe(true));
+            } else {
+                assert_eq!(to_start(None, false, shows), threads);
+                assert_eq!(to_start(None, false, cant), threads);
+            }
         }
-        // By default, it falls back.
-        assert_eq!(gpu_process_to_start(None, false, false, shows), threads);
-        assert_eq!(gpu_process_to_start(None, false, false, cant), threads);
-        assert_eq!(gpu_process_to_start(None, true, false, shows), exe(true));
-        assert_eq!(gpu_process_to_start(None, true, true, shows), exe(true));
-        assert_eq!(gpu_process_to_start(None, true, true, cant), exe(true));
-        // A window that can't show it has threads from the start, saying
-        // why.
-        let Ok(VizRuns::FellBack(why)) = gpu_process_to_start(None, true, false, cant) else {
+        // By default, a window that can't show it has threads from the
+        // start, saying why, where the platform falls back for it...
+        let Ok(VizRuns::FellBack(why)) = gpu_process_to_start(None, true, true, false, cant) else {
             panic!("falls back");
         };
         assert!(why.contains("no CALayerHost"), "{why}");
         assert!(why.contains("the browser's process"), "{why}");
-        // The default where machopo's window shows it: macOS's only, for
-        // now.
-        assert_eq!(shell::GPU_PROCESS_BY_DEFAULT, cfg!(target_os = "macos"));
-        let shows = window_shows_gpu_process();
+        // ... and opens no window where it doesn't, saying what does.
+        let refused = gpu_process_to_start(None, true, false, false, cant).unwrap_err();
+        assert!(refused.contains("no CALayerHost"), "{refused}");
+        assert!(refused.contains("--in-process-gpu"), "{refused}");
+        // The default where machopo's window shows it: macOS's, falling back
+        // where its API isn't; and Linux's, on Wayland, opening no window
+        // where it lacks what that takes.
+        assert_eq!(
+            shell::GPU_PROCESS_BY_DEFAULT,
+            cfg!(any(target_os = "macos", target_os = "linux"))
+        );
+        assert_eq!(FALLS_BACK_WHERE_WINDOW_LACKS, cfg!(target_os = "macos"));
+        let lacks = window_lacks();
         // macOS's shows it, through its private API: this one has it.
         #[cfg(target_os = "macos")]
-        assert_eq!(shows, Ok(()));
-        // Linux's, on Wayland, when the kernel and the compositor have what
-        // it takes, though it isn't the default there yet.
+        assert_eq!(lacks, Ok(()));
         #[cfg(target_os = "linux")]
-        assert_eq!(shows, viz_platform::linux::dmabuf_presentation_supported());
+        {
+            use viz_platform::linux::WaylandLack;
+            assert_eq!(
+                lacks,
+                viz_platform::linux::wayland_window_supported().map_err(wayland_lacks)
+            );
+            let why = || "it".to_owned();
+            assert_eq!(
+                wayland_lacks(WaylandLack::Subsurface(why())),
+                WindowLacks::Everything(why())
+            );
+            assert_eq!(
+                wayland_lacks(WaylandLack::Dmabuf(why())),
+                WindowLacks::GpuProcess(why())
+            );
+        }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        assert!(shows.is_err());
+        assert!(matches!(lacks, Err(WindowLacks::GpuProcess(_))));
     }
 
     #[test]

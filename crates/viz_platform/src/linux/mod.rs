@@ -3,8 +3,9 @@
 //! surface) and display VSync (the compositor's `wl_surface.frame` callbacks,
 //! read on a dedicated `VizVSyncWayland` thread).
 //!
-//! An X11 window, or a compositor without what this needs, gets neither: its
-//! host presents on the window's own surface, ticked by a software timer.
+//! An X11 window, or a compositor without what this needs, gets neither,
+//! and machopo opens no window there ([`wayland_window_supported`] says
+//! what is missing before it does).
 //!
 //! With Viz in a GPU process the content subsurface and the VSync stay in
 //! the browser: the GPU process draws into dmabufs it shares
@@ -21,7 +22,8 @@ pub use dmabuf::{
     MAX_BUFFERS, buffer_releases, request_device_exporting_sync_files,
 };
 pub use dmabuf_host::{
-    DmabufHost, WaylandDmabufWindow, create_wayland_dmabuf_window, dmabuf_presentation_supported,
+    DmabufHost, WaylandDmabufWindow, WaylandLack, create_wayland_dmabuf_window,
+    wayland_window_supported,
 };
 pub use vsync::WaylandVSyncSource;
 pub use wayland::{

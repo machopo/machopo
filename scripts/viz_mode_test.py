@@ -35,8 +35,8 @@ class WhereVizRuns(unittest.TestCase):
         self.assertEqual(env(None, can_be_process=False), {})
         self.assertEqual(env(False, can_be_process=False), {"MACHOPO_GPU_PROCESS": "0"})
 
-    def test_a_real_windows_is_macoss_only(self):
-        for platform, has in [("darwin", True), ("linux", False), ("win32", False)]:
+    def test_a_real_windows_is_macoss_and_linuxs(self):
+        for platform, has in [("darwin", True), ("linux", True), ("win32", False)]:
             with unittest.mock.patch.object(test_py.sys, "platform", platform):
                 self.assertEqual(test_py.real_window_has_gpu_process(), has, platform)
 

@@ -151,16 +151,20 @@ impl Host {
         assert!(self.conn.protocol_error().is_none());
     }
 
-    fn window(&self) -> Option<WaylandWindow> {
+    /// A window's presenter and VSync, and where the window's size goes.
+    fn window(&self) -> Option<(WaylandWindow, WaylandWindowExtent)> {
+        let size = Size::new(800, 600);
+        let extent = WaylandWindowExtent::new(size, 1.0);
         create_wayland_window(
             self.handles(),
             &self.instance,
-            Size::new(800, 600),
-            1.0,
+            size,
+            extent.clone(),
             1.0,
             Color::rgb(53, 54, 58),
             false,
         )
+        .map(|window| (window, extent))
         .map_err(|err| eprintln!("skipped: {err}"))
         .ok()
     }
@@ -173,11 +177,13 @@ fn a_surface_that_is_not_shown_is_ticked_by_the_timer_once_the_watchdog_expires(
         return;
     };
     // The host's surface has no role: nothing of it is ever shown.
-    let Some(WaylandWindow {
-        presenter,
-        mut vsync,
-        ..
-    }) = host.window()
+    let Some((
+        WaylandWindow {
+            presenter,
+            mut vsync,
+        },
+        _,
+    )) = host.window()
     else {
         return;
     };
@@ -236,20 +242,13 @@ fn a_window_made_and_dropped_leaves_the_hosts_connection_as_it_was() {
         };
         host.assert_healthy();
         // In the order a window's threads end in, and the other.
-        let WaylandWindow {
-            presenter,
-            vsync,
-            extent,
-        } = window;
+        let (WaylandWindow { presenter, vsync }, extent) = window;
         extent.set(Size::new(640, 480), 2.0);
         drop(presenter);
         drop(vsync);
         host.assert_healthy();
     }
-    let Some(WaylandWindow {
-        presenter, vsync, ..
-    }) = host.window()
-    else {
+    let Some((WaylandWindow { presenter, vsync }, _)) = host.window() else {
         return;
     };
     drop(vsync);
@@ -367,11 +366,13 @@ fn a_window_is_shown_ticked_by_the_compositor_and_resized_without_error() {
         eprintln!("skipped: the compositor has no xdg_wm_base or wp_viewporter");
         return;
     }
-    let Some(WaylandWindow {
-        mut presenter,
-        mut vsync,
+    let Some((
+        WaylandWindow {
+            mut presenter,
+            mut vsync,
+        },
         extent,
-    }) = host.window()
+    )) = host.window()
     else {
         return;
     };

@@ -39,7 +39,9 @@ use shell::keyboard::KeyInput;
 use shell::mouse::{ClickCounter, double_click_interval};
 use shell::omnibox::Clipboard;
 use shell::theme::{BrowserTheme, ColorMode};
-use viz_platform::{PlatformPresenter, SurfacePresenter};
+use viz_platform::PlatformPresenter;
+#[cfg(not(target_os = "linux"))]
+use viz_platform::SurfacePresenter;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{
@@ -63,7 +65,9 @@ enum ShellEvent {
     /// had no memory for one of them): its tiles go on again.
     ContextLost,
     /// Viz asks for a new surface for the window (only the thread that
-    /// made the window can make one).
+    /// made the window can make one). Not on Linux, whose window Viz draws
+    /// on a subsurface of the window's.
+    #[cfg(not(target_os = "linux"))]
     MakeSurface(crossbeam_channel::Sender<Result<wgpu::Surface<'static>, String>>),
     /// From the pipe's reader.
     Automation(Read),
@@ -147,9 +151,9 @@ struct Running {
     /// dragging within a single monitor avoids re-enumerating video modes.
     last_monitor: Option<(winit::monitor::MonitorHandle, u64)>,
     /// Where a Wayland window's presenter hears how big the window is now
-    /// (`None` on X11, or where the content is on the window's own surface).
+    /// (Viz's in this process, or a GPU process's buffers' host).
     #[cfg(target_os = "linux")]
-    window_extent: Option<viz_platform::linux::WaylandWindowExtent>,
+    window_extent: viz_platform::linux::WaylandWindowExtent,
     /// What shows the buffers a GPU process draws the Wayland window
     /// into, when Viz is one: its backdrop is the window's.
     #[cfg(target_os = "linux")]
@@ -191,9 +195,8 @@ impl Running {
     /// one the compositor shows the window at, whatever `--scale` says.
     fn window_is_now(&self, size: PhysicalSize<u32>) {
         #[cfg(target_os = "linux")]
-        if let Some(extent) = &self.window_extent {
-            extent.set(size_of(size), self.window.scale_factor());
-        }
+        self.window_extent
+            .set(size_of(size), self.window.scale_factor());
         #[cfg(not(target_os = "linux"))]
         let _ = size;
     }
@@ -464,9 +467,8 @@ impl App {
         // borrow the window handle) and then moved to `CrGpuMain`, which
         // creates the device and does all drawing.
         let display = event_loop.owned_display_handle();
-        let instance = viz::gpu_context::instance_with(move || {
-            wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display))
-        });
+        #[cfg(not(target_os = "linux"))]
+        let instance = window_instance(display);
 
         #[cfg(windows)]
         let (vsync, is_hardware_vsync) = viz_platform::windows::create_windows_vsync_source();
@@ -487,65 +489,48 @@ impl App {
                 )
             }
         };
-        // Drawn in a GPU process, a Wayland window shows the buffers it
-        // draws into on a subsurface of the window's, and the compositor's
-        // frame callbacks stay here: their ticks go to the GPU process.
+        // A Wayland window shows what Viz draws on a subsurface of the
+        // window's, ticked by the compositor's frame callbacks (machopo
+        // opens no window where the session lacks what that needs): what
+        // Viz draws in this process, or the buffers a GPU process draws
+        // into, the ticks going to it from here.
         #[cfg(target_os = "linux")]
-        let drawn_elsewhere = match self.gpu_process.clone() {
-            // Asked for (`--gpu-process`), it doesn't fall back.
-            Some(shell::GpuProcess { executable, .. }) => Some(gpu_process_window(
-                &window,
+        let (gpu, window_extent, dmabuf_host) = match self.gpu_process.clone() {
+            Some(shell::GpuProcess {
                 executable,
-                size,
-                initial_backdrop,
-                automation,
-            )?),
-            None => None,
-        };
-        // On Wayland the content goes on a subsurface of the window's with
-        // the compositor's frame callbacks for VSync, both or neither: an
-        // X11 window, or a compositor without what that needs, presents on
-        // the window's own surface, ticked by a software timer.
-        #[cfg(target_os = "linux")]
-        let wayland = match drawn_elsewhere {
-            Some(_) => None,
-            None => viz_platform::NativeWindowHandles::from_host(window.as_ref())
-                .map_err(|e| format!("NativeWindowHandles: {e}"))
-                .and_then(|handles| {
-                    viz_platform::linux::create_wayland_window(
-                        handles,
-                        &instance,
-                        size,
-                        window.scale_factor(),
-                        scale,
-                        initial_backdrop,
-                        automation,
-                    )
-                })
-                .map_err(|err| {
-                    tracing::info!(
-                        %err,
-                        "no Wayland subsurface presenter; using the window's own surface and a 60 Hz software timer"
-                    );
-                })
-                .ok(),
-        };
-        #[cfg(target_os = "linux")]
-        let (vsync, wayland_presenter, window_extent): (
-            Box<dyn viz_platform::VSyncSource>,
-            Option<Box<dyn PlatformPresenter>>,
-            _,
-        ) = match wayland {
-            Some(wayland) => (
-                Box::new(wayland.vsync),
-                Some(Box::new(wayland.presenter)),
-                Some(wayland.extent),
-            ),
-            None => (
-                Box::new(viz_platform::SoftwareVSyncSource::default_60hz()),
-                None,
-                None,
-            ),
+                falls_back,
+            }) => {
+                let shown = gpu_process_window(
+                    &window,
+                    display,
+                    executable,
+                    falls_back,
+                    size,
+                    initial_backdrop,
+                    automation,
+                )?;
+                (shown.launcher, shown.extent, Some(shown.host))
+            }
+            None => {
+                let extent =
+                    viz_platform::linux::WaylandWindowExtent::new(size, window.scale_factor());
+                let wayland = viz_platform::NativeWindowHandles::from_host(window.as_ref())
+                    .map_err(|e| format!("NativeWindowHandles: {e}"))
+                    .and_then(|handles| {
+                        viz_platform::linux::create_wayland_window(
+                            handles,
+                            &window_instance(display),
+                            size,
+                            extent.clone(),
+                            scale,
+                            initial_backdrop,
+                            automation,
+                        )
+                    })
+                    .map_err(|e| format!("the window's content subsurface: {e}"))?;
+                let gpu = in_process_gpu(Box::new(wayland.presenter), Box::new(wayland.vsync));
+                (gpu, extent, None)
+            }
         };
         #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         let (vsync, is_hardware_vsync): (Box<dyn viz_platform::VSyncSource>, bool) = (
@@ -553,6 +538,7 @@ impl App {
             false,
         );
 
+        #[cfg(not(target_os = "linux"))]
         let make_fallback_presenter = |window: &Arc<Window>,
                                        instance: &wgpu::Instance,
                                        proxy: EventLoopProxy<ShellEvent>|
@@ -643,17 +629,6 @@ impl App {
                         }
                     };
                 (in_process_gpu(presenter, vsync), None)
-            }
-        };
-        #[cfg(target_os = "linux")]
-        let (gpu, window_extent, dmabuf_host) = match drawn_elsewhere {
-            Some(window) => (window.launcher, Some(window.extent), Some(window.host)),
-            None => {
-                let presenter: Box<dyn PlatformPresenter> = match wayland_presenter {
-                    Some(presenter) => presenter,
-                    None => make_fallback_presenter(&window, &instance, self.proxy.clone())?,
-                };
-                (in_process_gpu(presenter, vsync), window_extent, None)
             }
         };
         #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
@@ -1285,6 +1260,7 @@ impl ApplicationHandler<ShellEvent> for App {
                 running.browser.view_mut().did_lose_context();
                 return;
             }
+            #[cfg(not(target_os = "linux"))]
             ShellEvent::MakeSurface(reply) => {
                 let surface = viz::gpu_context::instance()
                     .create_surface(running.window.clone())
@@ -1418,7 +1394,8 @@ pub struct Options {
 
 /// What draws into `window`'s own surface, `size` physical px at `scale`
 /// of them a CSS px: where the platform's own way to show what Viz draws
-/// isn't there.
+/// isn't there (Linux's always is, or machopo opens no window).
+#[cfg(not(target_os = "linux"))]
 fn surface_presenter(
     window: &Arc<Window>,
     instance: &wgpu::Instance,
@@ -1503,6 +1480,51 @@ fn window_fall_back(
     })
 }
 
+/// Viz as threads of this process in place of a GPU process that can't
+/// run any more: it draws into a content subsurface of the window's of its
+/// own, as it does without one, made on the UI thread for the output as it
+/// is then, and is ticked by that subsurface's frame callbacks. The GPU
+/// process's subsurface, and the VSync that ticked it, went as the browser
+/// closed what showed its buffers; the window's size goes on to `extent`,
+/// as it went for them.
+#[cfg(target_os = "linux")]
+fn window_fall_back(
+    window: Arc<Window>,
+    display: winit::event_loop::OwnedDisplayHandle,
+    extent: viz_platform::linux::WaylandWindowExtent,
+) -> browser::GpuFallBack {
+    Box::new(move |output| {
+        let GpuOutput::Window {
+            size,
+            scale,
+            background,
+            readback,
+            ..
+        } = output.clone()
+        else {
+            return Err("the GPU process drew no window".to_owned());
+        };
+        let wayland = viz_platform::NativeWindowHandles::from_host(window.as_ref())
+            .map_err(|e| format!("NativeWindowHandles: {e}"))
+            .and_then(|handles| {
+                viz_platform::linux::create_wayland_window(
+                    handles,
+                    &window_instance(display),
+                    size,
+                    extent.clone(),
+                    scale,
+                    background,
+                    readback,
+                )
+            })
+            .map_err(|e| format!("the window's content subsurface: {e}"))?;
+        Ok(in_process_gpu(
+            Box::new(wayland.presenter),
+            Box::new(wayland.vsync),
+        ))
+    })
+}
+
 /// A Wayland window a GPU process draws: how Viz is started, where the
 /// window's size goes, and what shows the buffers it draws into.
 #[cfg(target_os = "linux")]
@@ -1512,15 +1534,29 @@ struct GpuProcessWindow {
     host: viz_platform::linux::DmabufHost,
 }
 
+/// The process's wgpu instance, made for `display`'s windows if this is
+/// the first. On Linux only when Viz draws in this process: one a GPU
+/// process draws leaves the GPU's drivers (Vulkan's and EGL's, which the
+/// instance loads, tens of ms and their memory) to the GPU process, as
+/// Chromium's browser process does, unless Viz falls back to threads here.
+fn window_instance(display: winit::event_loop::OwnedDisplayHandle) -> wgpu::Instance {
+    viz::gpu_context::instance_with(move || {
+        wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display))
+    })
+}
+
 /// Viz in a GPU process started from `executable`, drawing `window`
 /// (`size` physical px, `background` where nothing is drawn yet) into
 /// buffers it shares, which the window shows on a subsurface of its own
 /// (Chromium's Ozone/Wayland with its GPU process); the compositor's frame
-/// callbacks tick it from here. An error if the window can't show them.
+/// callbacks tick it from here. Once none can run, Viz is threads of this
+/// process, if it `falls_back`. An error if the window can't show them.
 #[cfg(target_os = "linux")]
 fn gpu_process_window(
     window: &Arc<Window>,
+    display: winit::event_loop::OwnedDisplayHandle,
     executable: std::path::PathBuf,
+    falls_back: bool,
     size: Size,
     background: gfx::Color,
     readback: bool,
@@ -1557,12 +1593,14 @@ fn gpu_process_window(
     };
     let presentation: Arc<dyn browser::GpuPresentation> =
         Arc::new(DmabufPresentation(shown.host.clone()));
+    let fall_back =
+        falls_back.then(|| window_fall_back(window.clone(), display, shown.extent.clone()));
     Ok(GpuProcessWindow {
         launcher: shell::gpu_process_launcher(
             executable,
             output,
             Some(Box::new(shown.vsync)),
-            None,
+            fall_back,
             Some(presentation),
         ),
         extent: shown.extent,

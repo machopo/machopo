@@ -284,7 +284,7 @@ impl VSyncSource for ForwardedVSyncSource {
 }
 
 /// Drift-free fixed-interval software VSync source used for headless runs,
-/// tests, X11, and fallback when hardware VSync cannot start.
+/// tests, and fallback when hardware VSync cannot start.
 pub struct SoftwareVSyncSource {
     interval: Duration,
     active: bool,

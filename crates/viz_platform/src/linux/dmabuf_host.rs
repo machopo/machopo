@@ -738,51 +738,76 @@ fn device_name(dev: u64) -> Option<String> {
     target.file_name()?.to_str().map(str::to_owned)
 }
 
-/// Whether the session's Wayland compositor and the kernel can show what
-/// a GPU process draws, and if not, why: Linux 6.0 on (a sync_file in and
-/// out of a dmabuf), and a compositor with `zwp_linux_dmabuf_v1` version 4
-/// and what a window's content subsurface needs. Opens a connection of
-/// its own for the while.
-pub fn dmabuf_presentation_supported() -> Result<(), String> {
-    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
-        .map_err(|err| format!("the kernel's version: {err}"))?;
-    if !kernel_has_sync_files(release.trim()) {
-        return Err(format!(
-            "Linux {} has no sync_files in and out of dmabufs (6.0 on)",
-            release.trim()
-        ));
-    }
-    let conn = Connection::connect_to_env()
-        .map_err(|err| format!("no Wayland compositor (an X11 window can't): {err}"))?;
+/// What a session lacks for a window of machopo's, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WaylandLack {
+    /// The window's content subsurface, whatever draws it: there is no
+    /// Wayland compositor (an X11 window), or it lacks `wl_subcompositor`,
+    /// `wp_viewporter` or `wp_single_pixel_buffer_manager_v1`.
+    Subsurface(String),
+    /// What shows a GPU process's buffers: Linux before 6.0 (no sync_file
+    /// in and out of a dmabuf), or a compositor without
+    /// `zwp_linux_dmabuf_v1` version 4.
+    Dmabuf(String),
+}
+
+/// What the session's Wayland compositor and the kernel lack for a window
+/// of machopo's, if anything ([`WaylandLack`]). Opens a connection of its
+/// own for the while.
+pub fn wayland_window_supported() -> Result<(), WaylandLack> {
+    let conn = Connection::connect_to_env().map_err(|err| {
+        WaylandLack::Subsurface(format!(
+            "no Wayland compositor (an X11 window can't): {err}"
+        ))
+    })?;
     let (globals, _queue) = wayland_client::globals::registry_queue_init::<Events>(&conn)
-        .map_err(|err| format!("reading the Wayland registry: {err}"))?;
-    let version = |interface: &str| {
-        globals.contents().with_list(|list| {
-            list.iter()
-                .filter(|global| global.interface == interface)
-                .map(|global| global.version)
-                .max()
-        })
+        .map_err(|err| WaylandLack::Subsurface(format!("reading the Wayland registry: {err}")))?;
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map_err(|err| WaylandLack::Dmabuf(format!("the kernel's version: {err}")))?;
+    globals.contents().with_list(|list| {
+        window_lack(
+            |interface| {
+                list.iter()
+                    .filter(|global| global.interface == interface)
+                    .map(|global| global.version)
+                    .max()
+            },
+            release.trim(),
+        )
+    })
+}
+
+/// What a compositor whose globals are at `version` (`None` for one it
+/// hasn't), on a kernel of `release`, lacks for a window of machopo's: the
+/// subsurface's first, which whatever draws the window needs.
+fn window_lack(version: impl Fn(&str) -> Option<u32>, release: &str) -> Result<(), WaylandLack> {
+    let lacks = |interface: &str, at_least: u32| match version(interface) {
+        Some(version) if version >= at_least => None,
+        Some(version) => Some(format!(
+            "the Wayland compositor has {interface} version {version}, not {at_least}"
+        )),
+        None => Some(format!("the Wayland compositor has no {interface}")),
     };
-    let needs = [
-        ("wl_subcompositor", 1),
-        ("wp_viewporter", 1),
-        ("wp_single_pixel_buffer_manager_v1", 1),
-        ("zwp_linux_dmabuf_v1", 4),
+    let subsurface = [
+        "wl_subcompositor",
+        "wp_viewporter",
+        "wp_single_pixel_buffer_manager_v1",
     ];
-    for (interface, at_least) in needs {
-        match version(interface) {
-            Some(version) if version >= at_least => {}
-            Some(version) => {
-                return Err(format!(
-                    "the Wayland compositor has {interface} version {version}, not \
-                     {at_least}"
-                ));
-            }
-            None => return Err(format!("the Wayland compositor has no {interface}")),
-        }
+    if let Some(lack) = subsurface
+        .into_iter()
+        .find_map(|interface| lacks(interface, 1))
+    {
+        return Err(WaylandLack::Subsurface(lack));
     }
-    Ok(())
+    if !kernel_has_sync_files(release) {
+        return Err(WaylandLack::Dmabuf(format!(
+            "Linux {release} has no sync_files in and out of dmabufs (6.0 on)"
+        )));
+    }
+    match lacks("zwp_linux_dmabuf_v1", 4) {
+        Some(lack) => Err(WaylandLack::Dmabuf(lack)),
+        None => Ok(()),
+    }
 }
 
 /// Whether a kernel of `release` (`uname -r`) has
@@ -978,6 +1003,57 @@ mod tests {
         assert!(!kernel_has_sync_files("5.19.17-generic"));
         assert!(!kernel_has_sync_files(""));
         assert!(!kernel_has_sync_files("x6.1"));
+    }
+
+    #[test]
+    fn a_window_needs_the_subsurfaces_globals_and_a_gpu_process_dmabufs_too() {
+        const ALL: [(&str, u32); 4] = [
+            ("wl_subcompositor", 1),
+            ("wp_viewporter", 1),
+            ("wp_single_pixel_buffer_manager_v1", 1),
+            ("zwp_linux_dmabuf_v1", 5),
+        ];
+        let without = |missing: &str, release: &str| {
+            window_lack(
+                |interface| {
+                    ALL.iter()
+                        .find(|(name, _)| *name == interface && *name != missing)
+                        .map(|(_, version)| *version)
+                },
+                release,
+            )
+        };
+        assert_eq!(without("", "6.0.0"), Ok(()));
+        for missing in &ALL[..3] {
+            let Err(WaylandLack::Subsurface(why)) = without(missing.0, "6.0.0") else {
+                panic!("without {}, no window", missing.0);
+            };
+            assert!(why.contains(missing.0), "{why}");
+            // Whatever else is missing, that one comes first.
+            assert!(matches!(
+                without(missing.0, "5.19"),
+                Err(WaylandLack::Subsurface(_))
+            ));
+        }
+        let Err(WaylandLack::Dmabuf(why)) = without("zwp_linux_dmabuf_v1", "6.0.0") else {
+            panic!("without dmabufs, no GPU process's window");
+        };
+        assert!(why.contains("zwp_linux_dmabuf_v1"), "{why}");
+        let Err(WaylandLack::Dmabuf(why)) = without("", "5.19.17-generic") else {
+            panic!("before Linux 6.0, no GPU process's window");
+        };
+        assert!(why.contains("5.19.17-generic"), "{why}");
+        let older = window_lack(
+            |interface| match interface {
+                "zwp_linux_dmabuf_v1" => Some(3),
+                _ => Some(1),
+            },
+            "6.0.0",
+        );
+        let Err(WaylandLack::Dmabuf(why)) = older else {
+            panic!("dmabuf version 3 has no feedback");
+        };
+        assert!(why.contains("version 3, not 4"), "{why}");
     }
 
     #[test]

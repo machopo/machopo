@@ -42,12 +42,13 @@ const GPU_SWITCHES: [&str; 3] = [GPU_PROCESS, "--in-process-gpu", "--single-proc
 
 /// [`GPU_PROCESS`], for a machopo started with `args`, unless they say
 /// where Viz runs already. A real window (not `headless`) has a GPU
-/// process by default only on macOS for now: elsewhere it has threads of
-/// machopo's, machopo's own default (Linux's Wayland window shows a GPU
-/// process's only when asked, Windows' none).
+/// process by default on macOS and Linux: on Windows it has threads of
+/// machopo's, machopo's own default (its window can't show a GPU
+/// process's drawing yet).
 pub(crate) fn gpu_process_unless_said(headless: bool, args: &[&str]) -> Option<&'static str> {
     let said = args.iter().any(|arg| GPU_SWITCHES.contains(arg));
-    (!said && (headless || cfg!(target_os = "macos"))).then_some(GPU_PROCESS)
+    let window_has_one = cfg!(any(target_os = "macos", target_os = "linux"));
+    (!said && (headless || window_has_one)).then_some(GPU_PROCESS)
 }
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -1673,9 +1674,9 @@ fn the_process_info_of_a_single_process() {
 }
 
 /// Told nothing of where Viz runs, machopo has it where its platform does
-/// by default: a GPU process on macOS, whose window shows what one draws;
-/// elsewhere threads of its own process, for now. Asked once Viz has drawn
-/// the window, when a GPU process would long have been told.
+/// by default: a GPU process on macOS and Linux, whose windows show what
+/// one draws; on Windows threads of its own process, for now. Asked once
+/// Viz has drawn the window, when a GPU process would long have been told.
 #[test]
 fn told_nothing_viz_runs_where_the_platform_has_it() {
     let mut command = Process::new(env!("CARGO_BIN_EXE_machopo"));
@@ -1695,7 +1696,7 @@ fn told_nothing_viz_runs_where_the_platform_has_it() {
         .filter_map(|process| process["type"].as_str())
         .filter(|kind| *kind != "renderer")
         .collect();
-    let by_default: &[&str] = if cfg!(target_os = "macos") {
+    let by_default: &[&str] = if cfg!(any(target_os = "macos", target_os = "linux")) {
         &["browser", "GPU"]
     } else {
         &["browser"]
@@ -2327,6 +2328,22 @@ fn the_real_window_is_driven_the_same() {
     let (_, before) = browser.capture();
     browser.input(json!({ "type": "key", "key": "End" }));
     assert_ne!(browser.capture().1, before);
+    // A window a GPU process draws leaves the GPU's drivers to it: on
+    // Linux this process loads none (wgpu's instance would load Vulkan's,
+    // every one installed, and EGL's), unless Viz falls back to it.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("MACHOPO_GPU_PROCESS").is_none_or(|said| said != "0") {
+        let maps = std::fs::read_to_string(format!("/proc/{}/maps", browser.child.id())).unwrap();
+        let drivers: Vec<&str> = maps
+            .lines()
+            .filter(|line| {
+                ["libvulkan", "libEGL", "libgallium"]
+                    .iter()
+                    .any(|d| line.contains(d))
+            })
+            .collect();
+        assert!(drivers.is_empty(), "{drivers:#?}");
+    }
     browser
         .call(
             None,

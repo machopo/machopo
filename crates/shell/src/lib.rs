@@ -77,10 +77,11 @@ pub const NO_CHANNEL_EXIT: u8 = 2;
 
 /// Whether Viz is a GPU process of its own when neither `--gpu-process`
 /// nor `--in-process-gpu` says (Chromium's is everywhere but Android
-/// WebView): on macOS, whose window shows what a GPU process draws and
-/// puts it in a sandbox; elsewhere threads of the browser's process for
-/// now, as the window can't show it yet and it would have no sandbox.
-pub const GPU_PROCESS_BY_DEFAULT: bool = cfg!(target_os = "macos");
+/// WebView): on macOS and Linux, whose windows show what a GPU process
+/// draws and which put it in a sandbox; on Windows threads of the
+/// browser's process for now, as the window can't show it yet and it
+/// would have no sandbox.
+pub const GPU_PROCESS_BY_DEFAULT: bool = cfg!(any(target_os = "macos", target_os = "linux"));
 
 /// Viz as a GPU process of its own: `executable` (machopo's) started again
 /// as one, and whether, once none can run (one has gone too often lately,

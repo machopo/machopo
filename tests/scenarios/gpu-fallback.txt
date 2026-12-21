@@ -3,10 +3,12 @@
 # started, and Viz falls back to threads of the browser's for the rest of
 # the run, which the browser and the page's renderer tell again what they
 # told the GPU process. The page and the toolbar are still drawn (in a
-# real window on macOS, the window shows what the browser draws again in
-# place of the GPU process's layer), input still works, and frames can
-# still be read back. Where the platform's default is threads of the
-# browser's, there is no process to crash, and nothing happens.
+# real window, the window shows what the browser draws again: on macOS in
+# place of the GPU process's layer, on Linux on a subsurface of its own in
+# place of the GPU process's), input still works, the window's size still
+# reaches what draws it, and frames can still be read back. Where the
+# platform's default is threads of the browser's, there is no process to
+# crash, and nothing happens.
 window gpu=default
 navigate about:demo
 wait-loaded
@@ -32,3 +34,8 @@ expect-differs fell-back #mover
 click #clicker
 wait-text #count "Clicked 1 time (onclick)."
 screenshot recovered
+# Resized, the page is laid out again at the new size, drawn in the
+# browser's process at it.
+capture narrow-before
+resize 600 600
+expect-differs narrow-before .hero

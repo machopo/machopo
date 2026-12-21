@@ -454,6 +454,14 @@ def write_report(results: dict[str, dict], env: dict, window: bool, scale: float
     return report
 
 
+def viz_in_gpu_process(window: bool, in_process_gpu: bool, platform: str = sys.platform) -> bool:
+    """Whether machopo is run with Viz in a GPU process: unless asked for
+    threads (`in_process_gpu`), or a real window on Windows, whose window
+    can't show what a GPU process draws yet (machopo refuses
+    `--gpu-process` with one)."""
+    return not in_process_gpu and (not window or platform != "win32")
+
+
 def cmd_raster(args) -> int:
     names = args.pages.split(",") if args.pages else list(PAGES)
     for name in names:
@@ -466,9 +474,7 @@ def cmd_raster(args) -> int:
     folder = RESULTS / args.name if args.name else RESULTS
     folder.mkdir(parents=True, exist_ok=True)
     binary = Path(args.binary) if args.binary else speedometer.machopo_binary(speedometer.MACHOPO_PROFILE)
-    # A real window's Viz is a GPU process on macOS only, for now: elsewhere
-    # machopo refuses `--gpu-process` with one.
-    gpu_process = not getattr(args, "in_process_gpu", False) and (not args.window or sys.platform == "darwin")
+    gpu_process = viz_in_gpu_process(args.window, getattr(args, "in_process_gpu", False))
     server = speedometer.Server()
     results = {}
     try:

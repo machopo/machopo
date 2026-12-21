@@ -185,6 +185,48 @@
 
 新的在前。2026-10-13 的盤點時，Complex-DOM 和 NewsSite 在 kun 上還少算了用 `var()` 的 style 和 `::before`、`::after` 的 box，那時以前的比較表裡它們的比值偏低；「2d-2 之後的 trace」的 `ParseHTML` 被高估，以最後一次為準。
 
+### GPU process 是 Linux 的預設之後：canvas 和 raster（2026-12-22，Fedora 45、AMD Ryzen AI 9 HX 370 w/ Radeon 890M（RADV，Mesa 26.3.2）、GNOME 的 Wayland，接電源）
+
+RFC 0250 的第 6f 段讓 Linux 上 Viz 預設在自己的 GPU process 裡，照它的已決定的事項第 81 條（第 57 條的兩個，加上啟動），GPU process 和 thread（`--in-process-gpu`）各一輪。machopo 是 `4d897f6`（RFC 0250 的 6e）加上 6f 的工作目錄，`perf` profile；Chrome for Testing 152.0.7977.82。
+
+`bench.py ipc --cases canvases-shown-small,canvas-one-to-one`（3 次輪流，每次 10 個計時的畫面，中位數和 95% 區間；CPU 時間是 machopo 所有 process 的合計，GPU process 的也算）：兩種一樣。
+
+| Case | GPU process | thread | Chrome（兩輪） |
+| --- | --- | --- | --- |
+| `canvases-shown-small`（ms／畫面） | 38.3（38.1–38.6） | 38.2（38.1–38.3） | 28.0、27.8 |
+| `canvases-shown-small`（CPU ms／畫面） | 47.9 | 48.0 | 29.1、28.9 |
+| `canvas-one-to-one`（ms／畫面） | 16.7（16.7–16.7） | 16.7（16.7–16.7） | 16.7、16.7 |
+| `canvas-one-to-one`（CPU ms／畫面） | 7.87 | 7.83 | 4.00、4.03 |
+
+`bench.py raster --window`（`--name process`、`--name threads`，各一次；ms，數字是 GPU process ／ thread；最後一欄是工具的「To the screen」，見下面 macOS 那一次的說明）：
+
+| 頁面 | 階段 | 更新幾次 | `PrepareTiles` 的合計 | Viz 畫（次數，合計） | Browser 的 IO thread 的訊息 | GPU process 的 IO thread 的訊息 | tile 送到 GPU 的合計（幾個） | 送出到 Viz 交去畫的中位數 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| gutenberg | 捲動 | 240 ／ 240 | 25.0 ／ 33.0 | 191，119.3 ／ 177，97.9 | 127 ／ 1,285 | 1,201 ／ 0 | 40.2（335）／ 38.0（335） | 0.19 ／ 0.16 |
+| gutenberg | 改大小 | 71 ／ 58 | 236.3 ／ 202.9 | 44，20.1 ／ 32，42.6 | 3 ／ 2,536 | 2,935 ／ 0 | 135.8（1,863）／ 92.7（1,614） | 15.13 ／ 16.60 |
+| sqlite | 捲動 | 4 ／ 4 | 0.2 ／ 0.1 | 18，9.1 ／ 17，14.2 | 121 ／ 151 | 31 ／ 0 | 0 ／ 0 | 0.15 ／ 0.31 |
+| sqlite | 改大小 | 69 ／ 67 | 471.9 ／ 460.9 | 53，21.9 ／ 63，87.7 | 0 ／ 3,377 | 3,511 ／ 0 | 179.0（2,103）／ 154.1（2,039） | 0.12 ／ 0.10 |
+| newssite-next | 捲動 | 79 ／ 78 | 6.4 ／ 6.5 | 92，70.2 ／ 91，82.9 | 121 ／ 942 | 824 ／ 0 | 28.6（281）／ 26.3（281） | 0.25 ／ 0.29 |
+| newssite-next | 改大小 | 67 ／ 57 | 362.2 ／ 294.1 | 35，19.7 ／ 40，43.6 | 0 ／ 4,493 | 5,364 ／ 0 | 180.9（3,111）／ 128.8（2,644） | 16.75 ／ 16.47 |
+
+- 捲動時兩種差不多：renderer 的 raster、tile 送到 GPU、送出到 Viz 交去畫都在雜訊裡。Viz 畫一個 frame 捲動時 GPU process 每次 0.62 對 0.55 ms（gutenberg），沒有 macOS 那樣每個 frame 多 1 ms 以上（macOS 多的是 `CATransaction::flush()`，Linux 的 GPU process 沒有對應的一步）。
+- 改大小時 GPU process 在同樣的時間裡更新的次數多（gutenberg 71 對 58、newssite-next 67 對 57），所以 `PrepareTiles` 和 tile 送到 GPU 的合計大；每個 tile 送到 GPU 的時間 GPU process 多約 15%（gutenberg 0.073 對 0.057 ms，newssite-next 0.058 對 0.049），GPU process 的 tile 幾乎都從共用記憶體搬（1,863 個裡 1,843 個），thread 的七到八成。Viz 畫一個 frame 改大小時 GPU process 反而快（gutenberg 0.46 對 1.33 ms，sqlite 0.41 對 1.39）；兩種在新的大小做的不一樣（thread 的重新設定 wgpu 的 surface，GPU process 的照大小配新的 dmabuf），這次沒有再拆開量。
+- frame 的訊息從 Browser 的 IO thread 搬到 GPU process 的 IO thread，和 macOS 一樣。
+- 第一次量 `--name process` 時工具在 Linux 的真視窗上沒給 `--gpu-process`（報告寫著 Viz 在 Browser 的 process），修了之後重量，上面的是重量的。
+
+啟動到 Viz 畫出第一個 frame（從啟動到 `Machopo.captureWindow` 回答；結束是 `Browser.close` 到 process 結束；四種輪流各 10 次，先各跑一次不算；中位數，括號裡是最小到最大）。量到 GPU process 的視窗慢 29 ms 之後找到原因：Browser 開視窗時一律建 wgpu 的 instance，載入 Vulkan 的每一個 ICD 和 EGL，用不到，GPU process 又自己載一次。改成 GPU process 畫的視窗 Browser 不建（RFC 0250 的第 82 條）之後再量一次：
+
+| | 改之前 | 改之後 | 結束（改之前、之後） |
+| --- | --- | --- | --- |
+| headless，GPU process | 69 ms（64–86） | 66 ms（63–69） | 15、15 ms |
+| headless，thread | 60 ms（57–61） | 57 ms（55–62） | 15、15 ms |
+| Wayland 的視窗，GPU process | 160 ms（144–164） | 121 ms（118–151） | 32、32 ms |
+| Wayland 的視窗，thread | 131 ms（122–133） | 131 ms（120–133） | 23、31 ms |
+
+- headless 的 GPU process 多 9 ms：多起一個 process、建通道，驅動在兩種裡都只載一次。
+- 改之後 GPU process 的視窗比 thread 的快 10 ms：Browser 不等驅動載入就啟動 GPU process 和 renderer，應該是 GPU process 載驅動、建 device 時 Browser 和 renderer 同時在做自己的（沒有再拆開量）。
+- Browser 的 RSS（第一個 frame 之後 1 秒，兩次）：GPU process 的視窗改之前約 201 MB、之後約 131 MB；thread 的約 181 MB（載入 RADV 和 lavapipe 兩個 ICD 和 EGL）。改之前 GPU process 的 Browser 反而比 thread 的大：只建 instance 時裝著的 13 個 ICD 都留在 Browser 裡，thread 模式列過 adapter 之後只剩有裝置的兩個（RADV、lavapipe）。
+
 ### GPU process 是 macOS 的預設之後：canvas 和 raster（2026-12-21，macOS 26.7.3、Apple M4，接電源）
 
 RFC 0250 的第 5d 段讓 macOS 上 Viz 預設在自己的 GPU process 裡，它的已決定的事項第 57 條定了只量和 GPU 在哪裡直接有關的這兩個，GPU process（工具預設給 `--gpu-process`）和 thread（`--in-process-gpu`）各一輪。machopo 是 `950ccda`（RFC 0250 的 5c）加上 5d 的工作目錄，`perf` profile；Chrome for Testing 152.0.7977.82。

@@ -379,7 +379,7 @@ pub fn apply_surface_resize(
 }
 
 /// Safe `wgpu::Surface`-backed [`PlatformPresenter`] used as the cross-platform
-/// baseline (X11 / generic window surfaces / Windows HWND override).
+/// baseline (generic window surfaces / Windows HWND override).
 pub struct SurfacePresenter {
     surface: Option<wgpu::Surface<'static>>,
     make_surface: Option<MakeSurface>,

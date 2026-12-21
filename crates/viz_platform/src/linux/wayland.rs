@@ -170,7 +170,8 @@ pub(crate) struct WindowExtent {
 pub struct WaylandWindowExtent(Arc<Mutex<WindowExtent>>);
 
 impl WaylandWindowExtent {
-    pub(super) fn new(physical: Size, scale: f64) -> Self {
+    /// A window `physical` pixels big, its surface shown at `scale`.
+    pub fn new(physical: Size, scale: f64) -> Self {
         Self(Arc::new(Mutex::new(WindowExtent { physical, scale })))
     }
 
@@ -565,23 +566,24 @@ impl PlatformPresenter for WaylandSubsurfacePresenter {
     }
 }
 
-/// A Wayland window's presenter, its VSync source, and where its host
-/// reports its size.
+/// A Wayland window's presenter and its VSync source.
 pub struct WaylandWindow {
     pub presenter: WaylandSubsurfacePresenter,
     pub vsync: WaylandVSyncSource,
-    pub extent: WaylandWindowExtent,
 }
 
 /// Puts a content subsurface under the Wayland window of `handles` and
-/// starts its VSync worker. `size` is the window's in physical pixels and
-/// `window_scale` the scale the compositor shows it at; `content_scale` is
-/// what the content is laid out at (the same, unless forced).
+/// starts its VSync worker. `size` is the window's in physical pixels, and
+/// `extent` where its host says how big the window is and the scale the
+/// compositor shows it at (one made for it, or the one that a GPU
+/// process's buffers were shown by); `content_scale` is what the content
+/// is laid out at (the window's, unless forced).
 ///
 /// `Err` if the window isn't a Wayland one, or the compositor lacks
-/// `wl_subcompositor`, `wp_viewporter` or `wp_single_pixel_buffer_manager_v1`:
-/// the caller then presents on the window's own surface. Nothing is left on
-/// the window's surface in that case.
+/// `wl_subcompositor`, `wp_viewporter` or `wp_single_pixel_buffer_manager_v1`
+/// ([`wayland_window_supported`](super::wayland_window_supported) says so
+/// before the window opens). Nothing is left on the window's surface in
+/// that case.
 ///
 /// Must be called on the UI thread while the window is alive; the window
 /// must outlive both the presenter and the VSync source.
@@ -589,14 +591,13 @@ pub fn create_wayland_window(
     handles: NativeWindowHandles,
     instance: &wgpu::Instance,
     size: Size,
-    window_scale: f64,
+    extent: WaylandWindowExtent,
     content_scale: f32,
     background_color: Color,
     readback: bool,
 ) -> Result<WaylandWindow, String> {
     let (tree, queue, _) = make_subsurface_tree(handles)?;
     let shared = Arc::clone(&tree.shared);
-    let extent = WaylandWindowExtent::new(size, window_scale);
     let surface = create_surface_for_content(instance, &shared)?;
     let vsync = WaylandVSyncSource::start(queue, Arc::clone(&shared))?;
     shared.flush();
@@ -605,7 +606,7 @@ pub fn create_wayland_window(
         presenter: WaylandSubsurfacePresenter {
             surface: Some(surface),
             tree,
-            extent: extent.clone(),
+            extent,
             config: None,
             requested_size: Size::new(size.width.max(1), size.height.max(1)),
             scale: sanitize_scale(content_scale),
@@ -622,7 +623,6 @@ pub fn create_wayland_window(
             skipped: 0,
         },
         vsync,
-        extent,
     })
 }
 
@@ -856,7 +856,7 @@ mod tests {
             handles,
             &instance,
             Size::new(800, 600),
-            1.0,
+            WaylandWindowExtent::new(Size::new(800, 600), 1.0),
             1.0,
             Color::WHITE,
             false,

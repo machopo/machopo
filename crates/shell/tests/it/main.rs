@@ -87,6 +87,8 @@ mod webdriver;
 mod websocket;
 mod wheel;
 mod window_apis;
+#[cfg(target_os = "linux")]
+mod window_linux;
 mod window_open;
 mod windowless;
 mod workers;

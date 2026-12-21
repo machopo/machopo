@@ -1227,10 +1227,10 @@ def gpu_process_env(gpu_process: bool | None, can_be_process: bool = True) -> di
 
 
 def real_window_has_gpu_process() -> bool:
-    """Whether a real window has a GPU process unless said: macOS's only,
-    machopo's own default, for now (Linux's Wayland window shows one with
-    `--gpu-process`, not by default)."""
-    return sys.platform == "darwin"
+    """Whether a real window has a GPU process unless said: macOS's and
+    Linux's, machopo's own default (Windows' window can't show one's
+    drawing yet)."""
+    return sys.platform in ("darwin", "linux")
 
 
 # What a run that asks for both `--gpu-process` and `--single-process` is
