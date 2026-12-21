@@ -36,6 +36,8 @@ mod focus;
 mod forms;
 mod fullscreen;
 mod geometry;
+#[cfg(target_os = "linux")]
+mod gpu_sandbox_linux;
 #[cfg(target_os = "macos")]
 mod gpu_sandbox_macos;
 mod history;

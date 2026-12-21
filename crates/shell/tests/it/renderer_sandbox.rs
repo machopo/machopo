@@ -12,7 +12,7 @@ use crate::automation_pipe::{Browser, renderer_pids, script, server};
 use crate::renderer_process::{MACHOPO, RunningRenderer};
 
 /// `name`'s number in every thread's `/proc/<pid>/task/<tid>/status`.
-fn of_every_thread(pid: u32, name: &str) -> Vec<u32> {
+pub(crate) fn of_every_thread(pid: u32, name: &str) -> Vec<u32> {
     let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).expect("the process's threads");
     tasks
         .map(|task| {
@@ -33,7 +33,7 @@ fn of_every_thread(pid: u32, name: &str) -> Vec<u32> {
 
 /// Every thread's name (`/proc/<pid>/task/<tid>/comm`: its first 15
 /// bytes).
-fn names_of_every_thread(pid: u32) -> Vec<String> {
+pub(crate) fn names_of_every_thread(pid: u32) -> Vec<String> {
     let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).expect("the process's threads");
     tasks
         .map(|task| {
@@ -505,7 +505,7 @@ fn a_page_generates_a_key_in_the_sandbox() {
 }
 
 /// A process's environment as it was started (`/proc/<pid>/environ`).
-fn environment_of(pid: u64) -> Vec<(String, String)> {
+pub(crate) fn environment_of(pid: u64) -> Vec<(String, String)> {
     let environ = std::fs::read(format!("/proc/{pid}/environ")).expect("its environment");
     environ
         .split(|&byte| byte == 0)

@@ -98,16 +98,20 @@ pub struct GpuProcess {
 /// sandbox, with the watchdog its arguments say.
 pub struct GpuStart {
     watchdog: viz::Watchdog,
+    /// Where it enters its sandbox later (Linux: once its device is made).
+    sandbox: viz::GpuSandbox,
 }
 
 /// The first thing the GPU process does, before it has a second thread
 /// (a log, a trace) or a device: it enters its sandbox, as its arguments
-/// after [`GPU_PROCESS_SWITCH`] say. An error is what the process exits
-/// with, the reason said on standard error.
+/// after [`GPU_PROCESS_SWITCH`] say (on Linux, it is told how to once its
+/// device is made). An error is what the process exits with, the reason
+/// said on standard error.
 pub fn start_gpu() -> Result<GpuStart, u8> {
     match gpu_sandbox::enter(std::env::args_os().skip(2)) {
-        Ok(()) => Ok(GpuStart {
+        Ok(sandbox) => Ok(GpuStart {
             watchdog: gpu_watchdog::from_arguments(std::env::args_os().skip(2)),
+            sandbox,
         }),
         Err(error) => {
             eprintln!(
@@ -131,7 +135,7 @@ pub fn gpu_main(start: GpuStart) -> u8 {
         );
         return NO_CHANNEL_EXIT;
     };
-    match viz::run_gpu_process(channel, start.watchdog) {
+    match viz::run_gpu_process(channel, start.watchdog, start.sandbox) {
         viz::GpuExit::Ended => 0,
         viz::GpuExit::NotStarted => 3,
     }

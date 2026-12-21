@@ -77,7 +77,7 @@ pub use thread::{
     FrameSinkManagerClient, VizThreadsWatched, spawn_viz_compositor_thread,
     spawn_viz_compositor_thread_watched, spawn_viz_compositor_thread_with_vsync,
 };
-pub use viz_main::{GpuExit, run_gpu_process, serve_gpu_channel};
+pub use viz_main::{GpuExit, GpuSandbox, RendererChannels, run_gpu_process, serve_gpu_channel};
 pub use wgpu_renderer::{GpuSharedImages, MakeSurface, WgpuRenderer};
 // What drives `VizCompositorThread`'s `BeginFrame`s, for whoever starts it.
 pub use viz_platform::{ForwardTicks, SoftwareVSyncSource, VSyncSource, VSyncTick};

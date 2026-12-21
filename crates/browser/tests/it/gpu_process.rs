@@ -59,7 +59,8 @@ fn child() {
         // seconds on macOS, more as the folder grows, past any timeout in
         // the end. The watchdog is tried in machopo's own GPU process.
         Some("viz") => {
-            let exit = viz::run_gpu_process(channel, viz::Watchdog::Off);
+            let exit =
+                viz::run_gpu_process(channel, viz::Watchdog::Off, viz::GpuSandbox::BeforeViz);
             if let Some(ended) = std::env::var_os(ENDED) {
                 std::fs::write(ended, format!("{exit:?}")).expect("how it ended, written");
             }

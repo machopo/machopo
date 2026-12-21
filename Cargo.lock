@@ -5585,9 +5585,9 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "sunaba"
-version = "0.1.2"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f3ed21517c3d615b38efe1fd7d15032c2620a9b711e399e63dabdc1557d9171"
+checksum = "e03402ff0ec8ab7eee74ecbbcd62fdd0081de7a4c1bf2f3e5e6a3ef80d386f52"
 dependencies = [
  "landlock",
  "libc",

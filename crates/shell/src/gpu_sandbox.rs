@@ -1,13 +1,17 @@
 //! The GPU process's sandbox (Chromium's `sandbox/policy`, the GPU
-//! process's: `gpu.sb` on macOS): what Viz still needs of the operating
-//! system once it draws what renderers send it. The mechanism is
-//! `sunaba`'s; this is machopo's list.
+//! process's: `gpu.sb` on macOS, `GpuProcessPolicy` on Linux): what Viz
+//! still needs of the operating system once it draws what renderers send
+//! it. The mechanism is `sunaba`'s; this is machopo's list.
 //!
-//! The GPU process enters first thing, before it takes its channel or
-//! makes its device: everything the device needs, from loading the
-//! driver on, is then allowed by the list (Chromium's macOS GPU process
-//! enters before `GpuMain` too). Only macOS has one; elsewhere [`enter`]
-//! does nothing.
+//! On macOS the GPU process enters first thing, before it takes its
+//! channel or makes its device: everything the device needs, from
+//! loading the driver on, is then allowed by the list (Chromium's macOS
+//! GPU process enters before `GpuMain` too). On Linux it enters once its
+//! device and its window's presenter are made, every thread at once, as
+//! Chromium's desktop Linux GPU process does: a driver is one of many
+//! (Mesa's for each GPU, NVIDIA's), each with its own files, devices and
+//! threads to start with, and none of it is needed once drawing. It reads
+//! no renderer's channel before. Elsewhere [`enter`] does nothing.
 
 use std::ffi::OsString;
 use std::process::Command;
@@ -21,13 +25,13 @@ use crate::renderer_sandbox;
 pub const PROBE_SWITCH: &str = "--type=gpu-sandbox-probe";
 
 /// Whether this build puts the GPU process in a sandbox at all.
-pub const SUPPORTED: bool = cfg!(target_os = "macos");
+pub const SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "linux"));
 
 /// Whether the GPU process is started with only the variables of the
 /// browser's environment that [`passes_to_gpu`] lets through. Where it
 /// isn't (a platform whose list hasn't been measured on it), it inherits
 /// the browser's whole environment.
-pub const LIMITS_ENVIRONMENT: bool = cfg!(target_os = "macos");
+pub const LIMITS_ENVIRONMENT: bool = cfg!(any(target_os = "macos", target_os = "linux"));
 
 /// The variables the GPU process is given by what their names start with,
 /// on top of a renderer's: the switches of the graphics stack it runs,
@@ -35,16 +39,56 @@ pub const LIMITS_ENVIRONMENT: bool = cfg!(target_os = "macos");
 /// Metal's (its validation, its HUD, its shader cache), the Apple GPU
 /// driver's and its shader compiler's, and Core Animation's (the layer it
 /// draws a window into is one).
+#[cfg(target_os = "macos")]
 const GPU_PREFIXES: &[&str] = &["MTL_", "METAL_", "AGX_", "AGC_", "CA_"];
+
+/// The same on Linux: Mesa's (its drivers' each: AMD's, Intel's,
+/// NVIDIA's, Qualcomm's, Arm's, Broadcom's, Imagination's, a virtual
+/// machine's, the CPU's; its loader's and its configuration's), the
+/// Vulkan loader's, EGL's and GL's, NVIDIA's own driver's and wgpu's. A
+/// driver's setting by its configuration's name in lower case
+/// (`radv_zero_vram`) is read from the environment too, and isn't given:
+/// `~/.drirc` sets it.
+#[cfg(target_os = "linux")]
+const GPU_PREFIXES: &[&str] = &[
+    "MESA_", "VK_", "RADV_", "ACO_", "AMD_", "AMDGPU_", "RADEON_", "R600_", "SI_", "INTEL_",
+    "ANV_", "NVK_", "TU_", "FD_", "PAN_", "PANVK_", "V3D_", "V3DV_", "PVR_", "VN_", "GALLIUM_",
+    "LP_", "DRAW_", "LIBGL_", "DRI_", "DRIRC_", "EGL_", "__EGL_", "__GL_", "__GLVND_", "WGPU_",
+];
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+const GPU_PREFIXES: &[&str] = &[];
+
+/// The variables the GPU process is given by name, on top of a
+/// renderer's: on Linux, where its driver finds its files and keeps its
+/// shader cache (the user's home and data, configuration and cache
+/// directories), and the switch that keeps Mesa's Vulkan layer from
+/// choosing a GPU. Not the display's (`WAYLAND_DISPLAY`, `DISPLAY`,
+/// `XDG_RUNTIME_DIR`): it connects to no compositor, and the layer that
+/// would to choose a GPU doesn't without them.
+#[cfg(target_os = "linux")]
+const GPU_VARIABLES: &[&str] = &[
+    "HOME",
+    "XDG_DATA_DIRS",
+    "XDG_DATA_HOME",
+    "XDG_CONFIG_DIRS",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "NODEVICE_SELECT",
+];
+
+#[cfg(not(target_os = "linux"))]
+const GPU_VARIABLES: &[&str] = &[];
 
 /// Whether the variable `name` of the browser's environment is given to
 /// the GPU process: what a renderer is given (none of it is a secret),
-/// and the graphics stack's switches.
+/// and the graphics stack's switches and directories.
 pub fn passes_to_gpu(name: &std::ffi::OsStr) -> bool {
     renderer_sandbox::passes_to_renderer(name)
-        || name
-            .to_str()
-            .is_some_and(|name| GPU_PREFIXES.iter().any(|prefix| name.starts_with(prefix)))
+        || name.to_str().is_some_and(|name| {
+            GPU_VARIABLES.contains(&name)
+                || GPU_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+        })
 }
 
 /// Starts `command` (the GPU process's) with only what of this process's
@@ -84,20 +128,26 @@ fn no_sandbox(arguments: impl IntoIterator<Item = OsString>) -> bool {
 }
 
 /// The GPU process enters its sandbox, unless its arguments after
-/// `--type=gpu` say not to. Called first thing, before the process has a
-/// second thread, as a renderer's is.
+/// `--type=gpu` say not to: on macOS now, called first thing, before the
+/// process has a second thread, as a renderer's is; on Linux what is
+/// returned enters once Viz's device is made.
 ///
 /// An error is why the process isn't in a sandbox, and it is not to go on.
-pub fn enter(arguments: impl IntoIterator<Item = OsString>) -> Result<(), String> {
+pub fn enter(arguments: impl IntoIterator<Item = OsString>) -> Result<viz::GpuSandbox, String> {
     if no_sandbox(arguments) || !SUPPORTED {
-        return Ok(());
+        return Ok(viz::GpuSandbox::BeforeViz);
     }
     #[cfg(target_os = "macos")]
     {
         let browser = std::os::unix::process::parent_id();
         sunaba::macos::enter(&macos::profile(browser)).map_err(|error| error.to_string())?;
     }
-    Ok(())
+    #[cfg(target_os = "linux")]
+    return Ok(viz::GpuSandbox::OnceDeviceMade(Box::new(
+        linux::enter_or_end,
+    )));
+    #[cfg(not(target_os = "linux"))]
+    Ok(viz::GpuSandbox::BeforeViz)
 }
 
 /// The executable as [`PROBE_SWITCH`] has it: `arguments` are the GPU
@@ -120,12 +170,316 @@ pub fn probe(arguments: impl IntoIterator<Item = OsString>) -> ! {
         ),
         Err(error) => eprintln!("machopo: the sandbox wasn't entered: {error}"),
     }
-    #[cfg(not(target_os = "macos"))]
+    // As the GPU process enters, with threads running (its IO thread,
+    // Viz's, the driver's): one is, and `earlier` tries on it.
+    #[cfg(target_os = "linux")]
+    if no_sandbox {
+        eprintln!(
+            "machopo: {}: there is no sandbox to probe",
+            renderer_sandbox::NO_SANDBOX_SWITCH
+        );
+    } else {
+        sunaba::linux::probe::no_core_dumps();
+        match sunaba::linux::probe::start_earlier_thread() {
+            Ok(()) => match sunaba::linux::enter(&linux::policy()) {
+                Ok(_) => sunaba::linux::probe::attempt_and_exit(attempt),
+                Err(error) => eprintln!("machopo: the sandbox wasn't entered: {error}"),
+            },
+            Err(error) => eprintln!("machopo: the probe's thread didn't start: {error}"),
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (no_sandbox, attempt);
         eprintln!("machopo: this build has no GPU process sandbox to probe");
     }
     std::process::exit(2);
+}
+
+#[cfg(target_os = "linux")]
+pub mod linux {
+    use sunaba::linux::{Arg, Policy, Test};
+
+    use crate::renderer_sandbox;
+
+    fn int(value: libc::c_int) -> u64 {
+        u64::from(value.unsigned_abs())
+    }
+
+    /// Enters the GPU process's sandbox, every thread of the process, or
+    /// ends the process (on the thread that made Viz's device, with
+    /// others running): a process left outside isn't to read what
+    /// renderers send.
+    pub fn enter_or_end() {
+        match sunaba::linux::enter(&policy()) {
+            Ok(_) => tracing::info!("the GPU process is in its sandbox"),
+            Err(error) => {
+                eprintln!(
+                    "machopo: the GPU process ends: it couldn't enter its sandbox once its \
+                     device was made: {error}. ({} runs it without one.)",
+                    renderer_sandbox::NO_SANDBOX_SWITCH
+                );
+                // Its other threads are wherever they are, and the filters
+                // may be on some of them: nothing an ordinary exit runs.
+                ipc::platform::terminate_current_process_immediately(i32::from(
+                    renderer_sandbox::NO_SANDBOX_EXIT,
+                ));
+            }
+        }
+    }
+
+    /// The kinds of `ioctl` the GPU process makes on a GPU's files (a
+    /// request's bits 8 to 15, its type): DRM's (`'d'`: every driver's
+    /// commands, buffers, sync objects and PRIME), dma-buf's (`'b'`: a
+    /// buffer's fence as a sync file, out and in), udmabuf's (`'u'`: the
+    /// CPU's Vulkan driver makes its buffers dmabufs so), and NVIDIA's own
+    /// driver's (`'F'`, as Firefox allows it; not tried here). No
+    /// socket's, file system's or terminal's: the process has its
+    /// channels' sockets, shared memory, its trace's file and standard
+    /// error open, which the policy doesn't otherwise let it ask about.
+    const IOCTL_TYPES: [u8; 4] = *b"dbuF";
+
+    /// The GPU process's policy, entered once Viz's device and its
+    /// window's presenter are made, with the process's threads running
+    /// (`multi_threaded`: its seccomp filters alone, on every thread).
+    /// Nothing is opened from then on, nor any path looked at: the
+    /// driver's files were read and its devices opened as the device was
+    /// made, and Mesa's shader cache goes without what it would read or
+    /// write later (a shader first used after is made again on each run).
+    /// The system calls Viz, wgpu, the driver, the channel, the
+    /// allocators and the standard library make while drawing; the rest
+    /// ends the process.
+    pub fn policy() -> Policy {
+        let mut policy = Policy::new();
+        policy.multi_threaded();
+
+        policy.allow(&[
+            // Memory: its own, and the GPU's buffers mapped.
+            libc::SYS_mmap,
+            libc::SYS_munmap,
+            libc::SYS_mprotect,
+            libc::SYS_mremap,
+            libc::SYS_brk,
+            // The channel's shared memory: anonymous, its own.
+            libc::SYS_memfd_create,
+            libc::SYS_ftruncate,
+            // Threads and their ends.
+            libc::SYS_futex,
+            libc::SYS_set_robust_list,
+            libc::SYS_rseq,
+            libc::SYS_set_tid_address,
+            libc::SYS_sched_yield,
+            libc::SYS_sched_getaffinity,
+            libc::SYS_sched_getparam,
+            libc::SYS_sched_getscheduler,
+            libc::SYS_gettid,
+            libc::SYS_getpid,
+            libc::SYS_exit,
+            libc::SYS_exit_group,
+            // Signals within the process.
+            libc::SYS_rt_sigaction,
+            libc::SYS_rt_sigprocmask,
+            libc::SYS_rt_sigreturn,
+            libc::SYS_sigaltstack,
+            // A wait a stop interrupted goes on as the process is
+            // continued (as a renderer's).
+            libc::SYS_restart_syscall,
+            // Clocks.
+            libc::SYS_clock_gettime,
+            libc::SYS_clock_getres,
+            libc::SYS_clock_nanosleep,
+            libc::SYS_nanosleep,
+            libc::SYS_gettimeofday,
+            libc::SYS_getrandom,
+            // What is already open (the channels, the GPU's files, sync
+            // files), and the channels.
+            libc::SYS_read,
+            libc::SYS_write,
+            libc::SYS_readv,
+            libc::SYS_writev,
+            libc::SYS_pread64,
+            libc::SYS_pwrite64,
+            libc::SYS_close,
+            libc::SYS_dup,
+            libc::SYS_fcntl,
+            libc::SYS_lseek,
+            libc::SYS_fstat,
+            libc::SYS_fstatfs,
+            libc::SYS_sendmsg,
+            libc::SYS_recvmsg,
+            libc::SYS_shutdown,
+            libc::SYS_getsockopt,
+            libc::SYS_epoll_create1,
+            libc::SYS_epoll_ctl,
+            libc::SYS_epoll_pwait,
+            libc::SYS_eventfd2,
+            libc::SYS_ppoll,
+            // About the machine and the process.
+            libc::SYS_uname,
+            libc::SYS_sysinfo,
+            libc::SYS_getuid,
+            libc::SYS_geteuid,
+            libc::SYS_getgid,
+            libc::SYS_getegid,
+        ]);
+        #[cfg(target_arch = "x86_64")]
+        policy.allow(&[libc::SYS_poll, libc::SYS_epoll_wait]);
+
+        policy.allow_threads();
+
+        // A signal only to itself (`abort`).
+        let this = u64::from(std::process::id());
+        policy
+            .allow_when(libc::SYS_tgkill, &[Arg::int(0, Test::Equals(this))])
+            .allow_when(libc::SYS_kill, &[Arg::int(0, Test::Equals(this))]);
+
+        // A thread's name, a mapping's name, the auxiliary vector, and no
+        // core dump of a crash that was asked for.
+        for option in [
+            libc::PR_SET_NAME,
+            libc::PR_GET_NAME,
+            libc::PR_SET_VMA,
+            PR_GET_AUXV,
+        ] {
+            policy.allow_when(libc::SYS_prctl, &[Arg::int(0, Test::Equals(int(option)))]);
+        }
+        policy.allow_when(
+            libc::SYS_prctl,
+            &[
+                Arg::int(0, Test::Equals(int(libc::PR_SET_DUMPABLE))),
+                Arg::long(1, Test::Equals(0)),
+            ],
+        );
+
+        // The GPU's, by kind, and whether a descriptor is a terminal.
+        for kind in IOCTL_TYPES {
+            let of_kind = Test::MaskedEquals {
+                mask: 0xff00,
+                value: u64::from(kind) << 8,
+            };
+            policy.allow_when(libc::SYS_ioctl, &[Arg::int(1, of_kind)]);
+        }
+        for request in [libc::TCGETS, libc::TCGETS2] {
+            policy.allow_when(libc::SYS_ioctl, &[Arg::int(1, Test::Equals(request))]);
+        }
+
+        // Advice the allocators, the driver and glibc's thread stacks give
+        // of their own memory.
+        for advice in [
+            libc::MADV_NORMAL,
+            libc::MADV_RANDOM,
+            libc::MADV_SEQUENTIAL,
+            libc::MADV_WILLNEED,
+            libc::MADV_DONTNEED,
+            libc::MADV_FREE,
+            libc::MADV_HUGEPAGE,
+            libc::MADV_NOHUGEPAGE,
+            libc::MADV_DONTFORK,
+            libc::MADV_DOFORK,
+            libc::MADV_DONTDUMP,
+            libc::MADV_DODUMP,
+            MADV_GUARD_INSTALL,
+            MADV_GUARD_REMOVE,
+        ] {
+            policy.allow_when(libc::SYS_madvise, &[Arg::int(2, Test::Equals(int(advice)))]);
+        }
+
+        // Its own limits, read.
+        policy.allow_when(
+            libc::SYS_prlimit64,
+            &[Arg::int(0, Test::Equals(0)), Arg::long(2, Test::Equals(0))],
+        );
+
+        // The CPU's Vulkan driver gives back the pages of the memory it
+        // frees in its own anonymous file, by punching a hole in it. Only
+        // that: no file grows, and what is open is no more written than
+        // `write` could.
+        let punch_hole = libc::FALLOC_FL_KEEP_SIZE | libc::FALLOC_FL_PUNCH_HOLE;
+        policy.allow_when(
+            libc::SYS_fallocate,
+            &[Arg::int(1, Test::Equals(int(punch_hole)))],
+        );
+
+        // A worker thread Mesa starts has its priority lowered
+        // (`SCHED_BATCH`, and the lowest `nice`) and sets itself to run on
+        // any CPU; where it can't, it goes on at the usual priority, on
+        // the CPUs it was started with. Refused, not fatal: each call
+        // takes any thread's id, the user's other processes' too
+        // (Chromium allows the first for a priority that isn't real-time,
+        // the last for the process itself).
+        for call in [
+            libc::SYS_sched_setscheduler,
+            libc::SYS_setpriority,
+            libc::SYS_sched_setaffinity,
+        ] {
+            policy.fail(call, libc::EPERM);
+        }
+
+        // Every call that names a path fails, not fatal: the driver goes
+        // without what it would read (its shader cache, a GPU found again
+        // after a device is lost) or write (its shader cache), as Chromium's
+        // broker refuses a path it doesn't list. Their file descriptor's
+        // forms are allowed above (`fstat`); `statx` and `newfstatat` of
+        // one take a path too (an empty one), and fail with the rest: the
+        // standard library then asks `fstat`.
+        for call in [
+            libc::SYS_openat,
+            libc::SYS_openat2,
+            libc::SYS_newfstatat,
+            libc::SYS_statx,
+            libc::SYS_faccessat,
+            libc::SYS_faccessat2,
+            libc::SYS_readlinkat,
+            libc::SYS_statfs,
+            libc::SYS_unlinkat,
+            libc::SYS_renameat,
+            libc::SYS_renameat2,
+            libc::SYS_mkdirat,
+            libc::SYS_mknodat,
+            libc::SYS_symlinkat,
+            libc::SYS_linkat,
+            libc::SYS_fchmodat,
+            libc::SYS_fchownat,
+            libc::SYS_utimensat,
+            libc::SYS_truncate,
+            // A file's own mode and owner, of what is open.
+            libc::SYS_fchmod,
+            libc::SYS_fchown,
+        ] {
+            policy.fail(call, libc::EACCES);
+        }
+        #[cfg(target_arch = "x86_64")]
+        for call in [
+            libc::SYS_open,
+            libc::SYS_creat,
+            libc::SYS_stat,
+            libc::SYS_lstat,
+            libc::SYS_access,
+            libc::SYS_readlink,
+            libc::SYS_unlink,
+            libc::SYS_rename,
+            libc::SYS_mkdir,
+            libc::SYS_rmdir,
+            libc::SYS_mknod,
+            libc::SYS_symlink,
+            libc::SYS_link,
+            libc::SYS_chmod,
+            libc::SYS_chown,
+            libc::SYS_lchown,
+        ] {
+            policy.fail(call, libc::EACCES);
+        }
+        policy
+    }
+
+    /// glibc reads the auxiliary vector with it (Linux 6.4): newer than
+    /// `libc`'s constants.
+    const PR_GET_AUXV: libc::c_int = 0x4155_5856;
+
+    /// `madvise`'s guard pages (Linux 6.13; glibc's thread stacks): newer
+    /// than `libc`'s constants.
+    const MADV_GUARD_INSTALL: libc::c_int = 102;
+    const MADV_GUARD_REMOVE: libc::c_int = 103;
 }
 
 #[cfg(target_os = "macos")]
@@ -304,6 +658,7 @@ mod tests {
 
     use super::*;
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_gpu_process_is_given_a_renderers_variables_and_the_graphics_stacks() {
         for name in [
@@ -328,6 +683,60 @@ mod tests {
             "XMTL_HUD",
             "CAT",
             "FRAMEPACING_PER_DRAWABLE_SIGNPOSTS",
+        ] {
+            assert!(!passes_to_gpu(OsStr::new(name)), "{name}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_gpu_process_is_given_a_renderers_variables_and_the_graphics_stacks() {
+        for name in [
+            "MESA_SHADER_CACHE_DISABLE",
+            "MESA_VK_DEVICE_SELECT",
+            "VK_ICD_FILENAMES",
+            "RADV_DEBUG",
+            "ACO_DEBUG",
+            "AMD_DEBUG",
+            "AMDGPU_ASIC_ID_TABLE_PATHS",
+            "INTEL_DEBUG",
+            "ANV_DEBUG",
+            "NVK_DEBUG",
+            "TU_DEBUG",
+            "GALLIUM_DRIVER",
+            "LP_NUM_THREADS",
+            "LIBGL_ALWAYS_SOFTWARE",
+            "__GL_SYNC_TO_VBLANK",
+            "__EGL_VENDOR_LIBRARY_DIRS",
+            "EGL_LOG_LEVEL",
+            "DRIRC_CONFIGDIR",
+            "WGPU_BACKEND",
+            "NODEVICE_SELECT",
+            "HOME",
+            "XDG_DATA_DIRS",
+            "XDG_CACHE_HOME",
+            "XDG_CONFIG_HOME",
+            "RUST_LOG",
+            "MACHOPO_TRACE",
+            "LANG",
+        ] {
+            assert!(passes_to_gpu(OsStr::new(name)), "{name}");
+        }
+        for name in [
+            "WAYLAND_DISPLAY",
+            "WAYLAND_SOCKET",
+            "XDG_RUNTIME_DIR",
+            "DISPLAY",
+            "XAUTHORITY",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "PATH",
+            "SSH_AUTH_SOCK",
+            "SOME_API_TOKEN",
+            "MESA",
+            "XMESA_DEBUG",
+            "radv_zero_vram",
+            "NODEVICE_SELECTED",
+            "HOMEDIR",
         ] {
             assert!(!passes_to_gpu(OsStr::new(name)), "{name}");
         }

@@ -24,7 +24,8 @@
 | 6b Wayland 交畫面的原型 | ✅ | 2026-12-21 |
 | 6c `ipc` 的 child 往 host 交 handle（Linux） | ✅ | 2026-12-21 |
 | 6d Wayland 的視窗：交畫面和 VSync | ✅ | 2026-12-21 |
-| 6e Linux 的 GPU process 的 sandbox | | |
+| 6e1 `sunaba` 的「有多條 thread 時進」 | ✅（`sunaba` 0.1.3） | 2026-12-21 |
+| 6e2 Linux 的 GPU process 的 sandbox | ✅ | 2026-12-21 |
 | 6f Linux 的預設換過來 | | |
 | 7 Windows | | |
 
@@ -66,6 +67,11 @@
 | GPU process 選 compositor 合成用的那張 GPU（不選 CPU 的），device 共用給需要一樣的或什麼都不需要的視窗；Browser 說放掉的 buffer 交給 presenter，跳過 frame 之後回來的要 Viz 重畫 | `cargo test -p viz --lib -- gpu_context:: viz_main::` |
 | Browser 把 GPU process 說的 buffer 交給視窗那一半，帶著是第幾個 GPU process；視窗那一半不收的是壞訊息，沒有視窗那一半的也是；Viz 失敗之後說的不算；結束、退回、一開始就起不來時關掉 | `cargo test -p browser --lib gpu_host::` |
 | Linux 的 Wayland 視窗用 GPU process 跑整套情境，和 thread 模式一樣過；GPU process 不知道 buffer 回來時畫不出新的 frame（情境會失敗）；畫面真的上了螢幕、位置和 scale 對，靠截圖在本機看；拖拉改大小靠人看 | `python3 scripts/test.py scenarios --window --gpu-process`；開 `machopo --gpu-process` 的視窗看（`docs/test-gaps.md` 的那幾列寫了看什麼） |
+| Linux 的 GPU process 在 sandbox 裡（已決定的事項第 73 到 77 條）：建好 device 之後才進，每一條 thread（驅動先建的也是）都是 `Seccomp: 2`、`NoNewPrivs: 1`，`--no-sandbox` 時都不是；畫出來的和不在 sandbox 裡的一樣 | `cargo test -p shell --test it gpu_sandbox_linux::every_thread_of_a_gpu_process_that_draws_is_in_the_sandbox` |
+| 進去之前不讀 renderer 的通道：之前給的拿著，進了才讀；進去之前就在 sandbox 的（macOS）和 `--no-sandbox` 的馬上讀 | `cargo test -p viz --lib viz_main::`（`a_renderers_channel_is_read_only_once_the_channels_are_opened`、`a_renderers_channel_is_read_once_the_gpu_process_is_in_its_sandbox`） |
+| policy（在呼叫的 thread、進去之前起的 thread、之後起的 thread 上試）：不開檔案、不看路徑（每個帶路徑的 system call 都回 `EACCES`，不結束）；連到 process 外面的、建 process 的、送 signal 給別人的以 `SIGSYS` 結束、stderr 說是哪一個；ioctl 只放行 DRM、dma-buf、udmabuf、NVIDIA 的類別和 `TCGETS`、`TCGETS2`，其他的（終端機的、socket 的、`FIOCLEX`）結束；Mesa 的 worker 改排程的三個回 `EPERM`；`fallocate` 只放行挖洞 | `cargo test -p shell --test it gpu_sandbox_linux::` |
+| 進了 sandbox 的 GPU process 的 device 遺失時不在原地重建：Viz 說畫不了，Browser 換一個新的（log 說是被 kill，不是自己當掉），頁面重畫；`--no-sandbox` 的在原地重建、同一個 process | `cargo test -p viz --lib wgpu_renderer::drawing_tests::a_lost_device`、`cargo test -p shell --test it gpu_sandbox_linux::a_gpu_process_that_loses_its_device_in_the_sandbox_is_started_again` |
+| Linux 的 GPU process 只拿到環境裡清單上的：renderer 的那份、圖形的開關的開頭、`HOME` 和 `XDG_` 的目錄；沒有秘密，沒有 `WAYLAND_DISPLAY`、`XDG_RUNTIME_DIR`（`--no-sandbox` 的也是） | `cargo test -p shell --test it gpu_sandbox_linux::a_gpu_process_has_only_the_listed_part_of_its_browsers_environment`、`cargo test -p shell --lib gpu_sandbox::` |
 
 ## 做過的檢查
 
@@ -976,6 +982,79 @@ thread 模式每秒少一半以上的 frame 是現在 Linux 的 thread 模式本
 - 真視窗的情境：`python3 scripts/test.py scenarios --window --gpu-process` 123 次都過，`pipe --window`、`platform --window` 也過，122 份的 log 有 `drawing a Wayland window into dmabufs`（`gpu-fallback` 是 Viz 為 thread 時什麼都不做的那份）；`python3 scripts/test.py scenarios --window`（thread 模式，視窗那一層改了）123 次都過。
 - `python3 scripts/test.py browser fuzz --side-by-side`（四個各 5 分鐘）：沒有失敗（`renderer_message` 165,279 次、`compromised_renderer` 50,356 次、`gpu_message` 254,754 次、`renderer_to_gpu` 226,669 次）。`crates/browser/fuzz/Cargo.lock` 跟著多了 `ash`。
 - 手動：`machopo --gpu-process` 開 `prototype/anim.html`，用 screenshot portal 截整個螢幕、只留下視窗那一塊在本機看（沒有放進 repo，整張截完就刪）：工具列和頁面都在，藍色方塊在頁面左上、寬 53 px（40 CSS px 乘 1.33），綠色在視窗右下，紅色方塊在動。log：RADV、`on_compositors=true`、8 個 modifier，buffer 是 `0x2000000104abb04`、2 個 plane，frame callback 帶 VSync，沒有錯誤。`MACHOPO_GPU_ADAPTER=cpu`（lavapipe）：`on_compositors=false`、只有 LINEAR，一行 5,632 bytes（1,365 × 4 對齊到 256），compositor 收下、沒有協定錯誤，sync_file 也放得上。
-- 沒做：拖拉視窗邊緣改大小的手動確認（要人操作，`docs/test-gaps.md` 的「只做過手動確認」裡「順不順」的那一列）；`cargo test --workspace` 留到整個第 6 階段做完。
+- 人開視窗確認（2026-12-21，使用者）：`machopo --gpu-process` 拖拉視窗邊緣改大小沒有問題，和 `--in-process-gpu` 看起來一樣（`docs/test-gaps.md` 的「只做過手動確認」裡「順不順」的那一列）。
+- 沒做：`cargo test --workspace` 留到整個第 6 階段做完。
 
 **留給之後的**：Linux 的視窗退回 thread 模式在 6f（上面）；GPU 不是 compositor 那張時的真實機器（兩張 GPU）沒有試過；Vulkan 的 validation layer 這台沒裝，`linux::tests` 沒在它底下跑過（記在 `docs/test-gaps.md`）。
+
+### 第 6e1 段（2026-12-21，同一台：Fedora 45、kernel 7.3.9（Landlock ABI 11）、24 個 CPU）
+
+開始時定的：已決定的事項第 78 條。
+
+**`sunaba`**（`main` 的 `935fd57`，0.1.3：只加 API）：`Policy::multi_threaded()`，有別的 thread 在跑時也進得了。`enter` 對這種 policy 只裝 `SIGSYS` 的 handler 和 seccomp 的 filter，每個 filter 都用 `seccompiler::apply_filter_all_threads`（`SECCOMP_FILTER_FLAG_TSYNC`）裝到每一條 thread；讀路徑或 chroot 的拒絕（`Error::Policy`）。probe 加 `earlier ATTEMPT...`：在 `probe::start_earlier_thread()` 進 sandbox 之前起的 thread（名字 `sunaba-earlier`）上試；`sunaba_probe` 的 `--thread-first` 改成起這條 thread，加 `--multi-threaded`。README、`docs/soundness.md`（承諾、「沒有承諾的」的 Other threads 和這種 policy 的檔案與 capability、順序、測試檢查什麼、審查清單）、`docs/testing.md`（kernel 不肯同步 thread 時的錯誤只靠審查）跟著改。
+
+**做的時候定的細節**：
+
+- 進的時候不做的事和理由寫在 `enter_multi_threaded` 和 soundness.md：不先讀時區（glibc 第一次被問時讀，`tzset` 不是給多條 thread 的）、不 chroot、不丟 capability（每條 thread 自己的；沒有 capability 起的 process 每條都沒有）、不用 Landlock（Linux 7.0 之前不能套到每條 thread）。kernel 在 TSYNC 時把呼叫的 thread 的 `no_new_privs` 一起給別的 thread（測試在先起的 thread 上看到 `NoNewPrivs: 1`）。
+- 檔案只靠 system call 擋：policy 讓 `openat` 失敗就什麼都開不了；允許 `openat` 時任何檔案都讀得到，這個界線寫成測試（`a_multi_threaded_policy_closes_files_by_its_system_calls_alone`）。
+- `start_earlier_thread` 等那條 thread 跑起來（有名字）才回來，測試在它上面讀 `/proc/thread-self/comm` 確認 `earlier` 真的在那條 thread 上試。
+
+**新的測試**（`sunaba` 的 `tests/it/linux.rs`）：`a_multi_threaded_policy_holds_a_thread_that_was_already_running`（在呼叫的 thread、先起的 thread、之後起的 thread 上：`openat` 失敗的 policy 讀不到檔案，沒列的 `socket` 讓 process 因 `SIGSYS` 結束、stderr 說是 `socket`；`Seccomp: 2`、`Seccomp_filters: 2`、`NoNewPrivs: 1`；`earlier` 的 `comm` 是 `sunaba-earlier`）、`a_multi_threaded_policy_closes_files_by_its_system_calls_alone`、`a_multi_threaded_policy_reads_no_path_and_doesnt_chroot`。
+
+**Mutation test**（`mutants-stage6e1.toml`，`test.py mutate`，在 16 GiB 的 cgroup 裡）：9 個都抓到（一個 mutant 第一次自己寫錯編不過，改好之後單獨跑三次都抓到）。
+
+| 弄壞的地方 | 抓到的測試 |
+| --- | --- |
+| `multi_threaded` 的 policy 照一條 thread 的進（`Error::Threads`） | `a_multi_threaded_policy_holds_a_thread_that_was_already_running` |
+| filter 只裝在呼叫的 thread（拿掉 TSYNC） | 同上（先起的 thread 讀得到檔案、開得了 socket） |
+| 只裝最後一個 filter（讓 call 失敗的那些沒裝） | 同上 |
+| 讀路徑的照樣進、chroot 的照樣進 | `a_multi_threaded_policy_reads_no_path_and_doesnt_chroot` |
+| 沒裝 `SIGSYS` 的 handler | `a_multi_threaded_policy_holds_a_thread_that_was_already_running`（stderr 沒有那一行） |
+| probe 的 `earlier` 在呼叫的 thread 上試 | 同上（`comm` 不對） |
+| `--thread-first` 沒起 thread | 同上 |
+| 不等先起的 thread 有名字就進 | 同上 |
+
+**檢查**：`sunaba` 在 Linux 上：`cargo test`、`cargo test --no-default-features`、clippy（帶和不帶預設的 feature，`-D warnings`）、`cargo fmt --check`、`sanity.py` 的 unsafe、tests、numerics。commit 之後 `cargo publish --dry-run` 過了；push 之後 CI 在 Linux、macOS、Windows 和 lint 都過（macOS 的 job 第一次在裝 toolchain 時被 GitHub 取消、沒有 log，重跑就過了），2026-12-21 發 0.1.3 到 crates.io（使用者要求的），打 `v0.1.3` 的 tag 並 push。
+
+### 第 6e2 段（2026-12-21，同一台：Fedora 45、kernel 7.3.9、AMD Radeon 890M（RADV，Mesa 26.3.2）、GNOME 的 Wayland（mutter 51.2）、24 個 CPU）
+
+開始時定的：已決定的事項第 73 到 77 條（第 78 條分的段）。用 6e1 的 `sunaba`：做的時候上一層的 `.cargo/config.toml` 的 `[patch.crates-io]` 指到旁邊的 checkout，發版之後拿掉，換成 crates.io 的 0.1.3。`cargo update -p sunaba` 會連帶把幾個用版本範圍依賴 `windows-sys` 的 crate（`errno`、`rustix`、`socket2`、`tempfile` 這些）換到舊的 `windows-sys`，所以 `Cargo.lock` 只改 `sunaba` 的版本和 checksum，用 `cargo metadata --locked`、`cargo fetch --locked`（checksum 和下載的 crate 一樣）確認，`gpu_sandbox_linux::`、`renderer_sandbox::` 用它重跑都過。
+
+**`viz`**：`run_gpu_process` 多一個參數 `GpuSandbox`：`BeforeViz`（macOS 一開始就進的，和 `--no-sandbox`）或 `OnceDeviceMade(enter)`（Linux）。`serve_gpu_channel` 回 `RendererChannels`：IO thread 收到的 renderer 的通道先放著（`HeldChannels`，一把鎖，每收到一條和打開時各拿一次），`open` 之後才服務，之後來的直接服務。`once_device_made` 是 `CrGpuMain` 建好 renderer（offscreen 的或視窗的，同一個 closure）之後、Viz 畫之前做的：先進 sandbox、再打開通道，回「device 遺失時能不能在這裡再建」；不能時 `WgpuRenderer::make_no_device_again`，之後 device 遺失時 `recreate_context` 直接失敗、Viz 說畫不了。
+
+**`shell`**：`gpu_sandbox::enter` 在 Linux 上回 `OnceDeviceMade(linux::enter_or_end)`（進不了時在 stderr 說明、當場以 5 結束）；`gpu_sandbox::linux::policy`（`Policy::multi_threaded`）；環境的清單在 Linux 上打開（`LIMITS_ENVIRONMENT`；開頭的 `GPU_PREFIXES`、名字的 `GPU_VARIABLES`）；probe 在 Linux 上先起 `sunaba-earlier` 的 thread 再進。
+
+**做的時候定的細節**：
+
+- 帶路徑的 system call 全部回 `EACCES`、不結束 process，x86-64 舊的那些（`open`、`stat`、`mkdir`……）和 `fchmod`、`fchown` 也是；`newfstatat`、`statx` 問一個 fd（空的路徑）時也回 `EACCES`，標準函式庫再用 `fstat`（放行）。
+- Mesa 的 worker thread（`util_queue`）開始時改自己的排程：`sched_setscheduler`（`SCHED_BATCH`）、`setpriority`（19）、`sched_setaffinity`（全部的 CPU）。一開始沒列，GPU process 進去之後就被 `SIGSYS` 結束，一個一個補上才看到下一個。三個都回 `EPERM`：它們都能指定任何 thread 的 id（別的 process 的也是），Mesa 失敗了照常跑（一般的優先順序、開始時的 CPU）；Chromium 照參數放行（`bpf_gpu_policy_linux.cc`，2026-12-21 讀的：`sched_setaffinity` 只給自己的 process，自己的 thread 的 id 由 SIGSYS 的 handler 改寫成 0；`sched_setscheduler` 給任何 thread、不是即時的優先順序，註解說 Mesa 的 `util_queue` 要）。看 thread 的 id 是不是自己的 process 的 seccomp 做不到，要 handler 改寫，Mesa 又不管成不成功，不值得。
+- `fallocate` 只放行 `FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE`：lavapipe 放掉記憶體時在它自己的 memfd 上挖洞（用 lavapipe 跑情境時 GPU process 因 `SIGSYS` 結束，量到的）。
+- 進了 sandbox 的 device 遺失時不在原地重建，見已決定的事項第 73 條改寫的那段：RADV 在 sandbox 裡建 device 失敗的路上自己當掉。
+- `ioctl` 照種類放行用 `MaskedEquals`（第 8 到 15 位）；Rust 沒有用到 `FIOCLEX`、`FIONBIO`（第 75 條），不放行。
+
+**量到的**（數字也寫在已決定的事項第 73、74、75、77 條改寫的那幾段）：進的時候 GPU process 有 Viz 的 thread、Mesa 的 9 條，和 wgpu 的 GL 後端列 adapter 時 EGL 起的 `cs0`、`gdrv0`、`gl0`；進了約 1 ms 之後 Mesa 起 `disk$` thread（在 sandbox 裡）。之後被拒的只有 Mesa 的快取（建目錄約 100 次、開檔十來次，都在第一秒）和那三個改排程的；沒有 `socket`、`connect`。啟動到第一張截圖（debug build，`--gpu-process --headless`，各 10 次的中位數）：RADV 上 sandbox 裡 97 ms、外面 96 ms、外面關掉 Mesa 的快取 97 ms；lavapipe 上 126、109、142 ms。
+
+**新的測試**：`viz` 的 `viz_main::a_renderers_channel_is_read_only_once_the_channels_are_opened`、`viz_main::a_renderers_channel_is_read_once_the_gpu_process_is_in_its_sandbox`、`wgpu_renderer::drawing_tests::a_lost_device_isnt_made_again_where_none_is_to_be`；`shell` 的 `gpu_sandbox::tests::the_gpu_process_is_given_a_renderers_variables_and_the_graphics_stacks`（Linux 的那一份）；`shell` 的 `tests/it/gpu_sandbox_linux.rs` 的 9 個：`every_thread_of_a_gpu_process_that_draws_is_in_the_sandbox`、`a_gpu_process_that_loses_its_device_in_the_sandbox_is_started_again`、`a_gpu_process_has_only_the_listed_part_of_its_browsers_environment`、`the_probe_enters_with_a_thread_running`、`a_gpu_process_opens_no_file_and_looks_at_no_path`、`a_gpu_process_that_reaches_outside_its_process_is_ended`、`a_gpu_processs_ioctls_are_the_gpus_kinds`、`a_gpu_process_changes_no_threads_scheduling`、`a_gpu_processs_calls_are_allowed_for_the_arguments_it_uses`（probe 的在呼叫的 thread、進之前起的 thread、之後起的 thread 上各試一次）。`renderer_sandbox` 的三個輔助函式改成 `pub(crate)` 給它用。
+
+**Mutation test**（`mutants-stage6e2.toml`，`test.py mutate --keep-going`，在 16 GiB 的 cgroup 裡）：27 個都抓到。第一次跑時一個 mutant 的 `from` 因為 `cargo fmt` 換了行對不上、一個的測試指令的模組名寫錯（篩不到測試，第一次報沒抓到），改好之後整份重跑。
+
+| 弄壞的地方 | 抓到的測試 |
+| --- | --- |
+| 先打開 renderer 的通道再進 sandbox；拿到就打開；不進 sandbox | `viz_main::a_renderers_channel_is_read_once_the_gpu_process_is_in_its_sandbox` |
+| 進了 sandbox 的照樣原地重建 device（`once_device_made` 回 true） | 同上 |
+| 不告訴 renderer 不要再建 device | `gpu_sandbox_linux::a_gpu_process_that_loses_its_device_in_the_sandbox_is_started_again`（log 沒有「none is made again」、舊的 GPU process 是自己當掉的） |
+| `make_no_device_again` 之後照樣重建 | `wgpu_renderer::drawing_tests::a_lost_device_isnt_made_again_where_none_is_to_be` |
+| Linux 上不進 sandbox；policy 只套在呼叫的 thread（拿掉 `multi_threaded`）；probe 不先起 thread | `gpu_sandbox_linux::`（`Seccomp` 是 0、先起的 thread 開得了檔案、`earlier` 試不了） |
+| 環境：Linux 上給整份、給 compositor 在哪裡（`WAYLAND_`、`XDG_RUNTIME`）、不給 `MESA_`、不給 `HOME` | `gpu_sandbox_linux::a_gpu_process_has_only_the_listed_part_of_its_browsers_environment` |
+| 帶路徑的 system call 放行、結束 process；x86-64 舊的結束 process | `gpu_sandbox_linux::a_gpu_process_opens_no_file_and_looks_at_no_path` |
+| 改排程的三個放行、結束 process | `gpu_sandbox_linux::a_gpu_process_changes_no_threads_scheduling` |
+| `ioctl` 不看種類、種類讀錯一個 byte、不放行 `'F'`、不放行 `TCGETS2` | `gpu_sandbox_linux::a_gpu_processs_ioctls_are_the_gpus_kinds` |
+| `fallocate` 任何 mode 都放行、不放行；`kill` 給任何 process；`PR_SET_DUMPABLE` 1；`prlimit64` 設上限 | `gpu_sandbox_linux::a_gpu_processs_calls_are_allowed_for_the_arguments_it_uses`、`a_gpu_process_that_reaches_outside_its_process_is_ended` |
+
+沒有測試、只靠審查的（寫進 `docs/test-gaps.md`）：進不了 sandbox 時以 5 結束；`run_gpu_process` 在 Viz 畫之前呼叫 `once_device_made` 的那一步；別家驅動（Intel、NVIDIA、Arm）要的。
+
+**檢查**：`python3 scripts/test.py scenarios --window --gpu-process`（真的視窗，GPU process 在 sandbox 裡）123 個都過，log 裡沒有 `sunaba:` 那一行，GPU process 的結束都是 0，除了 `gpu-crash`（abort）和 `gpu-lost`（Browser kill 的那一個）。`python3 scripts/test.py scenarios --gpu-process` 在 RADV 和 lavapipe（`MACHOPO_GPU_ADAPTER=cpu`）上各 162 個都過。`cargo test -p shell --test it gpu_sandbox_linux::` 在 RADV 和 lavapipe 上都過。
+
+- `cargo test -p viz -p shell -p browser` 都過；`sanity.py` 的 deps、spans、boundary、tla、unsafe、tests、numerics、docs 都過；`cargo clippy -p viz -p shell -p browser --all-targets -- -D warnings`、`cargo fmt --check`；`viz` 用 macOS（`aarch64-apple-darwin`）和 Windows（`x86_64-pc-windows-msvc`）的 target 跑 `cargo clippy --all-targets -- -D warnings`。`shell` 在這台編不了那兩個 target（`net` 用的 `aws-lc-sys` 要那個平台的 C 編譯器），它在 macOS 上的那一段（`gpu_sandbox::enter` 和 macOS 的測試）沒在 macOS 上編過。
+- clippy 要 `IOCTL_TYPES` 寫成 `*b"dbuF"`，改了之後那個 mutant（不放行 `'F'`）的 `from` 跟著改，單獨再跑一次也抓到。
+- `python3 scripts/test.py browser fuzz --side-by-side`（GPU process 的 IO thread 收 renderer 的通道改了）：四個各 5 分鐘都沒有失敗（`renderer_to_gpu` 約 21 萬次、`gpu_message` 約 26 萬次、`renderer_message` 約 17 萬次、`compromised_renderer` 約 5 萬次）。

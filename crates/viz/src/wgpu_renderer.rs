@@ -1723,6 +1723,9 @@ pub struct WgpuRenderer {
     /// ([`DirectRenderer::took_new_device`]): the clients' shared images
     /// were on the old one.
     new_device: bool,
+    /// A lost device is made again here: not in a process that can no
+    /// longer read the driver's files ([`Self::make_no_device_again`]).
+    makes_devices_again: bool,
 }
 
 impl WgpuRenderer {
@@ -1794,9 +1797,19 @@ impl WgpuRenderer {
             failure: None,
             failed: false,
             new_device: false,
+            makes_devices_again: true,
         };
         renderer.share_device();
         renderer
+    }
+
+    /// From now on a lost device is the end of drawing here, not made
+    /// again (Chromium's `exit_on_context_lost`): for a GPU process in its
+    /// sandbox, where the driver can't read what it makes a device with
+    /// (on Linux the GPU's files in `/sys` and `/dev`). Viz tells the
+    /// browser it can't draw, and the browser starts another process.
+    pub fn make_no_device_again(&mut self) {
+        self.makes_devices_again = false;
     }
 
     #[expect(
@@ -1841,6 +1854,9 @@ impl WgpuRenderer {
     /// clients, whose shared images were on the old one. An error if it
     /// can't: there is nothing to draw with.
     fn recreate_context(&mut self) -> Result<(), String> {
+        if !self.makes_devices_again {
+            return Err("the GPU device was lost, and none is made again in this process".into());
+        }
         self.shared_images.set_gpu(None);
         self.resources.clear();
         self.render_passes.clear();
@@ -4569,6 +4585,38 @@ mod drawing_tests {
                 .is_ok()
         );
     }
+    /// A renderer told to make no device again fails once its device is
+    /// lost, and stays on the lost one.
+    #[test]
+    fn a_lost_device_isnt_made_again_where_none_is_to_be() {
+        let _gpu = gpu();
+        let size = Size::new(2, 2);
+        let mut renderer = WgpuRenderer::offscreen(size, GpuSharedImages::new()).unwrap();
+        renderer.make_no_device_again();
+        let mut display = Display::new(renderer, SINK);
+        display.add_frame_sink(SINK, protocol::viz::ChildProcessId::BROWSER);
+        let before = display.renderer().context.generation;
+        display.lose_context();
+        display.submit_compositor_frame(
+            SINK,
+            LocalSurfaceId::default(),
+            frame(
+                size,
+                SharedQuadState::default(),
+                vec![solid(Color::rgb(0, 0, 255), RectF::new(0.0, 0.0, 2.0, 2.0))],
+            ),
+        );
+        display.request_copy_of_output(CopyOutputRequestId(1));
+        display.draw_and_swap();
+        let failure = display.take_failure().expect("it can't draw");
+        assert!(failure.contains("none is made again"), "{failure}");
+        assert_eq!(display.renderer().context.generation, before);
+        assert!(display.renderer().context.is_lost());
+        assert!(!display.took_new_device());
+        // The next renderer here makes a device of its own.
+        GpuContext::release_shared(&display.renderer().context);
+    }
+
     /// What draws a texture bilinearly is made the first time it is drawn
     /// so, and kept: a tile, never drawn so, has none.
     #[test]

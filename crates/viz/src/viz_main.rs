@@ -10,10 +10,11 @@
 //! the IO thread checks it can be right as it reads it, as the browser's
 //! does with Viz threads of its own, and Viz checks the rest by what the
 //! browser let the process do (`SinkGrants`). What a renderer got wrong
-//! is told the browser, which ends it.
+//! is told the browser, which ends it. A process that enters its sandbox
+//! late reads no renderer's channel before it has entered it.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use crossbeam_channel::Sender;
@@ -49,6 +50,23 @@ const FORWARDED_TICKS: usize = 4;
 /// a buffer since.
 pub type OnBufferReleased = Box<dyn Fn(u32) -> bool + Send>;
 
+/// When the GPU process enters its sandbox, as the program that runs Viz
+/// in it says (Chromium's `GpuSandboxHelper`, which `GpuInit` has start
+/// the sandbox).
+pub enum GpuSandbox {
+    /// Before Viz runs (first thing in the process), or not at all: the
+    /// renderers' channels are read as they come.
+    BeforeViz,
+    /// On `CrGpuMain`, once it has made Viz's device and its window's
+    /// presenter, before Viz draws: what loading the driver does that the
+    /// sandbox wouldn't let it (open its files and devices, start its
+    /// threads) is done by then. The function enters the sandbox, every
+    /// thread of the process, or ends the process. The renderers'
+    /// channels are held unread until it has entered, so every byte a
+    /// renderer sends is read in the sandbox.
+    OnceDeviceMade(Box<dyn FnOnce() + Send>),
+}
+
 /// How a GPU process ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuExit {
@@ -67,8 +85,8 @@ struct GpuChannel<P: Platform> {
     /// Viz's queue; none once the channel is over.
     viz: Option<Sender<VizMsg>>,
     link: Link<P>,
-    /// What serves the renderers' channels as they come.
-    io: LoopHandle<P>,
+    /// What serves the renderers' channels, once they are to be read.
+    renderer_channels: Arc<HeldChannels<P>>,
     /// Each renderer process's channel, till the browser lets go of the
     /// process.
     renderers: HashMap<ChildProcessId, Renderer<P>>,
@@ -215,7 +233,9 @@ impl<P: Platform> GpuChannel<P> {
         for _ in 0..TILE_REGIONS {
             link.grant_to_peer(TILE_REGION_LEN);
         }
-        self.io.serve(
+        // Viz can tell it what it tells its sinks from now on; what it
+        // sends is read once the process may read it.
+        self.renderer_channels.serve(
             endpoint,
             FromRenderer {
                 process,
@@ -380,8 +400,10 @@ impl<P: Platform> Handler<P> for FromRenderer<P> {
 /// [`run_gpu_process`] does: the first message goes to `init`, if it is
 /// given, and what is for Viz to `viz`, Viz's queue, a renderer process's
 /// checked can be right as it is read; the window's buffers the browser
-/// gives back to `released`. On a platform of their own, a test or a
-/// fuzzer is the browser, the renderers and Viz around it.
+/// gives back to `released`. The renderers' channels the browser gives it
+/// are held unread until what this returns is opened. On a platform of
+/// their own, a test or a fuzzer is the browser, the renderers and Viz
+/// around it.
 pub fn serve_gpu_channel<P: Platform>(
     io: &LoopHandle<P>,
     endpoint: Endpoint<P>,
@@ -390,19 +412,107 @@ pub fn serve_gpu_channel<P: Platform>(
     viz: Sender<VizMsg>,
     vsync: Option<Sender<VSyncTick>>,
     released: Option<OnBufferReleased>,
-) {
+) -> RendererChannels<P> {
+    let held = Arc::new(HeldChannels {
+        io: io.clone(),
+        channels: Mutex::new(Some(Vec::new())),
+    });
     io.serve(
         endpoint,
         GpuChannel {
             init,
             viz: Some(viz),
             link,
-            io: io.clone(),
+            renderer_channels: Arc::clone(&held),
             renderers: HashMap::new(),
             vsync,
             released,
         },
     );
+    RendererChannels(held)
+}
+
+/// The renderers' channels the GPU process's IO thread is given, held
+/// unread until [`open`](Self::open)ed, then each read as it comes: what a
+/// renderer sends is read only once the process is as it will be while
+/// it reads it, in its sandbox, where it enters one late
+/// ([`GpuSandbox::OnceDeviceMade`]).
+pub struct RendererChannels<P: Platform>(Arc<HeldChannels<P>>);
+
+impl<P: Platform> RendererChannels<P> {
+    /// Has the channels held read, and every one given from now on as it
+    /// comes.
+    pub fn open(&self) {
+        let held = self
+            .0
+            .channels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        for (endpoint, handler) in held.into_iter().flatten() {
+            self.0.io.serve(endpoint, handler);
+        }
+    }
+
+    /// How many channels are held unread.
+    pub fn held(&self) -> usize {
+        self.0
+            .channels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, Vec::len)
+    }
+}
+
+/// What `CrGpuMain` does once it has made Viz's device and the window's
+/// presenter, before Viz draws, as `sandbox` says: enters the sandbox, if
+/// it is to now, and only then has the renderers' channels read (at once,
+/// if it isn't). Whether a lost device may be made again in this process:
+/// not in a sandbox entered so late, where the driver can no longer read
+/// what it makes one with.
+fn once_device_made<P: Platform>(
+    sandbox: GpuSandbox,
+    renderer_channels: RendererChannels<P>,
+) -> Box<dyn FnOnce() -> bool + Send> {
+    match sandbox {
+        GpuSandbox::BeforeViz => {
+            renderer_channels.open();
+            Box::new(|| true)
+        }
+        GpuSandbox::OnceDeviceMade(enter) => Box::new(move || {
+            enter();
+            renderer_channels.open();
+            false
+        }),
+    }
+}
+
+/// What [`RendererChannels`] shares with the IO thread: given a channel
+/// there, opened on another thread (`CrGpuMain`, once in the sandbox).
+/// The lock is taken once a renderer process and once to open, never on
+/// a frame's way; the IO thread can't be asked to open it itself, being
+/// in its loop.
+struct HeldChannels<P: Platform> {
+    io: LoopHandle<P>,
+    /// The channels not read yet; none once they are read as they come.
+    channels: Mutex<Option<Vec<HeldChannel<P>>>>,
+}
+
+/// A renderer's channel not read yet, and what is to read it.
+type HeldChannel<P> = (Endpoint<P>, FromRenderer<P>);
+
+impl<P: Platform> HeldChannels<P> {
+    fn serve(&self, endpoint: Endpoint<P>, handler: FromRenderer<P>) {
+        let mut channels = self.channels.lock().unwrap_or_else(PoisonError::into_inner);
+        match &mut *channels {
+            Some(held) => held.push((endpoint, handler)),
+            None => {
+                drop(channels);
+                self.io.serve(endpoint, handler);
+            }
+        }
+    }
 }
 
 /// A tick of the browser's display, on this process's clock: as long ago
@@ -531,9 +641,9 @@ fn window_renderer(_: WindowOutput) -> Result<WgpuRenderer, String> {
 /// Runs Viz in this process until its channel is over: `channel` is the
 /// process's end of the channel to its browser
 /// (`ipc::platform::inherited`), Viz's threads watched as `watchdog`
-/// says. Returns on the thread it was called on, once Viz's threads and
-/// the IO thread are over.
-pub fn run_gpu_process(channel: Channel, watchdog: Watchdog) -> GpuExit {
+/// says, the sandbox entered as `sandbox` says. Returns on the thread it
+/// was called on, once Viz's threads and the IO thread are over.
+pub fn run_gpu_process(channel: Channel, watchdog: Watchdog, sandbox: GpuSandbox) -> GpuExit {
     let (link, endpoint) = endpoint::endpoint(channel, gpu_channel::config(false));
     let Some((io, io_handle)) = IoLoop::new() else {
         return GpuExit::NotStarted;
@@ -553,7 +663,7 @@ pub fn run_gpu_process(channel: Channel, watchdog: Watchdog) -> GpuExit {
     let released: Option<OnBufferReleased> = Some(Box::new(move |id| releaser.released(id)));
     #[cfg(not(target_os = "linux"))]
     let released = None;
-    serve_gpu_channel(
+    let renderer_channels = serve_gpu_channel(
         &io_handle,
         endpoint,
         link.clone(),
@@ -562,6 +672,13 @@ pub fn run_gpu_process(channel: Channel, watchdog: Watchdog) -> GpuExit {
         Some(ticks),
         released,
     );
+    let once_made = once_device_made(sandbox, renderer_channels);
+    let ready = move |mut renderer: WgpuRenderer| {
+        if !once_made() {
+            renderer.make_no_device_again();
+        }
+        renderer
+    };
     // Chromium's `Chrome_ChildIOThread`.
     let Ok(io_thread) = std::thread::Builder::new()
         .name("Chrome_ChildIOThread".into())
@@ -636,7 +753,12 @@ pub fn run_gpu_process(channel: Channel, watchdog: Watchdog) -> GpuExit {
                     host,
                     vsync,
                     watched,
-                    move || WgpuRenderer::offscreen(size, GpuSharedImages::new()),
+                    move || {
+                        Ok(ready(WgpuRenderer::offscreen(
+                            size,
+                            GpuSharedImages::new(),
+                        )?))
+                    },
                 ),
                 GpuOutput::Window {
                     size,
@@ -678,7 +800,7 @@ pub fn run_gpu_process(channel: Channel, watchdog: Watchdog) -> GpuExit {
                         host,
                         vsync,
                         watched,
-                        move || window_renderer(window),
+                        move || Ok(ready(window_renderer(window)?)),
                     )
                 }
             };
@@ -790,6 +912,17 @@ mod tests {
         }
 
         fn serving(vsync: Option<Sender<VSyncTick>>, released: Option<OnBufferReleased>) -> Self {
+            let (gpu, renderer_channels) = Self::holding(vsync, released);
+            renderer_channels.open();
+            gpu
+        }
+
+        /// One whose renderers' channels are held unread until what comes
+        /// with it is opened.
+        fn holding(
+            vsync: Option<Sender<VSyncTick>>,
+            released: Option<OnBufferReleased>,
+        ) -> (Self, RendererChannels<Local>) {
             let (io, handle) = IoLoop::<Local>::new().unwrap();
             std::thread::spawn(move || io.run());
             let (browser_end, gpu_end) = local::pair(None);
@@ -798,7 +931,8 @@ mod tests {
             let (link, gpu_endpoint) = endpoint::endpoint(gpu_end, gpu_channel::config(false));
             let (to_viz, viz) = unbounded();
             let (told, heard) = unbounded();
-            serve_gpu_channel(&handle, gpu_endpoint, link, None, to_viz, vsync, released);
+            let renderer_channels =
+                serve_gpu_channel(&handle, gpu_endpoint, link, None, to_viz, vsync, released);
             handle.serve(
                 browser_endpoint,
                 Hears {
@@ -806,12 +940,13 @@ mod tests {
                     told,
                 },
             );
-            Self {
+            let gpu = Self {
                 browser,
                 heard,
                 viz,
                 io: handle,
-            }
+            };
+            (gpu, renderer_channels)
         }
 
         /// A channel between `process` and the GPU process, its end given
@@ -932,6 +1067,105 @@ mod tests {
                 msg: begin_frame(1),
             })
         );
+    }
+
+    /// A renderer's channel given before the GPU process may read it (it
+    /// isn't in its sandbox yet) is held unread: Viz can tell its sinks'
+    /// clients by it, but what the renderer sends reaches Viz only once
+    /// the channels are opened. One given after is read as it comes.
+    #[test]
+    fn a_renderers_channel_is_read_only_once_the_channels_are_opened() {
+        let (gpu, renderer_channels) = Gpu::holding(None, None);
+        let (renderer, heard) = gpu.renderer(PROCESS, true, None);
+        let to_sink = ToSink {
+            frame_sink_id: SINK,
+            msg: CompositorFrameSinkMsg::SetNeedsBeginFrame(true),
+        };
+        renderer
+            .send(frame_sink_channel::to_gpu::FRAME_SINK, &to_sink)
+            .unwrap();
+        // Given after the channel on the same way: the channel was given.
+        gpu.registered(SINK, PROCESS).send(begin_frame(1));
+        assert_eq!(
+            next(&heard),
+            Heard::Client(ToClient {
+                frame_sink_id: SINK,
+                msg: begin_frame(1),
+            })
+        );
+        assert_eq!(renderer_channels.held(), 1);
+        assert!(gpu.viz.try_recv().is_err(), "read before it was opened");
+        renderer_channels.open();
+        assert_eq!(renderer_channels.held(), 0);
+        assert!(matches!(
+            gpu.next_for_viz(),
+            VizMsg::FrameSinkFrom(
+                PROCESS,
+                SINK,
+                CompositorFrameSinkMsg::SetNeedsBeginFrame(true)
+            )
+        ));
+        let other = ChildProcessId(8);
+        let (renderer, _heard) = gpu.renderer(other, true, None);
+        renderer
+            .send(frame_sink_channel::to_gpu::ACK_RETIRED, &3_u64)
+            .unwrap();
+        assert!(matches!(
+            gpu.next_for_viz(),
+            VizMsg::RetiredAckFrom(process, 3) if process == other
+        ));
+        assert_eq!(renderer_channels.held(), 0);
+    }
+
+    /// A GPU process that enters its sandbox once its device is made reads
+    /// no renderer's channel till it has entered, and makes no lost device
+    /// again; one in its sandbox before Viz runs (or in none) reads them at
+    /// once, and makes its device again.
+    #[test]
+    fn a_renderers_channel_is_read_once_the_gpu_process_is_in_its_sandbox() {
+        let to_sink = ToSink {
+            frame_sink_id: SINK,
+            msg: CompositorFrameSinkMsg::SetNeedsBeginFrame(true),
+        };
+        // A renderer's channel, given and held, what it sent unread.
+        let held = |gpu: &Gpu, renderer_channels: &RendererChannels<Local>| {
+            let (renderer, heard) = gpu.renderer(PROCESS, true, None);
+            renderer
+                .send(frame_sink_channel::to_gpu::FRAME_SINK, &to_sink)
+                .unwrap();
+            gpu.registered(SINK, PROCESS).send(begin_frame(1));
+            next(&heard);
+            assert_eq!(renderer_channels.held(), 1);
+            renderer
+        };
+        let read = |gpu: &Gpu| {
+            assert!(matches!(
+                gpu.next_for_viz(),
+                VizMsg::FrameSinkFrom(
+                    PROCESS,
+                    SINK,
+                    CompositorFrameSinkMsg::SetNeedsBeginFrame(true)
+                )
+            ));
+        };
+
+        let (gpu, renderer_channels) = Gpu::holding(None, None);
+        let _renderer = held(&gpu, &renderer_channels);
+        let ready = once_device_made(GpuSandbox::BeforeViz, renderer_channels);
+        read(&gpu);
+        assert!(ready());
+
+        let (gpu, renderer_channels) = Gpu::holding(None, None);
+        let _renderer = held(&gpu, &renderer_channels);
+        let seen = RendererChannels(Arc::clone(&renderer_channels.0));
+        let (entered, held_then) = unbounded();
+        let enter = Box::new(move || entered.send(seen.held()).unwrap());
+        let ready = once_device_made(GpuSandbox::OnceDeviceMade(enter), renderer_channels);
+        assert!(held_then.try_recv().is_err(), "entered before the device");
+        assert!(gpu.viz.try_recv().is_err(), "read before it entered");
+        assert!(!ready());
+        assert_eq!(held_then.try_recv(), Ok(1), "read before it entered");
+        read(&gpu);
     }
 
     /// Each grant that allows a renderer something is counted to it once
