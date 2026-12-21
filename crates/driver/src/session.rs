@@ -1321,39 +1321,90 @@ impl Session {
     }
 
     /// Waits for `loader`'s document as far as the page load strategy
-    /// says: `DOMContentLoaded` (`eager`), or `load` (`normal`).
+    /// says: `DOMContentLoaded` (`eager`), or `load` (`normal`), following any
+    /// newer main-frame navigation that supersedes it while loading.
     fn wait_for_load(&mut self, loader: &str, deadline: Option<Instant>) -> Result<()> {
-        let wanted = match self.page_load_strategy {
-            PageLoadStrategy::None => return Ok(()),
-            PageLoadStrategy::Eager => ["DOMContentLoaded", "load"].as_slice(),
-            PageLoadStrategy::Normal => ["load"].as_slice(),
+        let Some(mut waiter) =
+            LoadWaiter::new(self.window.clone(), loader, self.page_load_strategy)
+        else {
+            return Ok(());
         };
-        let window = self.window.clone();
         let reached = self
             .machopo
-            .wait_for(deadline, |event| match &event.event {
-                // Loader ids are each tab's own.
-                EventKind::LifecycleEvent {
-                    frame_id,
-                    loader_id,
-                    name,
-                    ..
-                } if *frame_id == window
-                    && loader_id == loader
-                    && wanted.contains(&name.as_str()) =>
-                {
-                    Some(Ok(()))
-                }
-                EventKind::TargetCrashed { target_id, .. } if *target_id == window => {
-                    Some(Err(Failure::tab_crashed()))
-                }
-                _ => None,
-            })?;
+            .wait_for(deadline, |event| waiter.observe(&event.event))?;
         match reached {
             None => Err(self.timed_out()),
             Some(Err(failure)) => Err(failure),
             Some(Ok(())) => Ok(()),
         }
+    }
+}
+
+/// Tracks the main frame's active loader while waiting for a document to
+/// reach its page load strategy's lifecycle event (chromedriver's
+/// `NavigationTracker`): a client-side redirect during load aborts the
+/// initial document without firing `load`, so a newer
+/// `Page.frameStartedNavigating` for the same frame supersedes `current`.
+struct LoadWaiter {
+    window: String,
+    current: String,
+    wanted: &'static [&'static str],
+}
+
+impl LoadWaiter {
+    fn new(window: String, loader: &str, strategy: PageLoadStrategy) -> Option<Self> {
+        let wanted = match strategy {
+            PageLoadStrategy::None => return None,
+            PageLoadStrategy::Eager => ["DOMContentLoaded", "load"].as_slice(),
+            PageLoadStrategy::Normal => ["load"].as_slice(),
+        };
+        Some(Self {
+            window,
+            current: loader.to_owned(),
+            wanted,
+        })
+    }
+
+    fn observe(&mut self, event: &EventKind) -> Option<Result<()>> {
+        match event {
+            // Loader ids are each tab's own and increase monotonically with
+            // each navigation; ignore older or duplicate start events (such as
+            // the buffered start for `current` itself).
+            EventKind::FrameStartedNavigating {
+                frame_id,
+                loader_id,
+                ..
+            } if *frame_id == self.window && is_newer_loader(loader_id, &self.current) => {
+                self.current.clear();
+                self.current.push_str(loader_id);
+                None
+            }
+            EventKind::LifecycleEvent {
+                frame_id,
+                loader_id,
+                name,
+                ..
+            } if *frame_id == self.window
+                && loader_id == &self.current
+                && self.wanted.contains(&name.as_str()) =>
+            {
+                Some(Ok(()))
+            }
+            EventKind::TargetCrashed { target_id, .. } if *target_id == self.window => {
+                Some(Err(Failure::tab_crashed()))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn is_newer_loader(candidate: &str, current: &str) -> bool {
+    if candidate.is_empty() {
+        return false;
+    }
+    match (candidate.parse::<u64>(), current.parse::<u64>()) {
+        (Ok(next), Ok(cur)) => next > cur,
+        _ => candidate != current,
     }
 }
 
@@ -1578,5 +1629,110 @@ mod tests {
         };
         let err = storage_access_permission_state(&unsupported).unwrap_err();
         assert_eq!(err.error.as_ref(), "invalid argument");
+    }
+
+    fn started(frame: &str, loader: &str) -> EventKind {
+        EventKind::FrameStartedNavigating {
+            frame_id: frame.into(),
+            url: "https://example.test/".into(),
+            loader_id: loader.into(),
+            navigation_type: "differentDocument".into(),
+        }
+    }
+
+    fn lifecycle(frame: &str, loader: &str, name: &str) -> EventKind {
+        EventKind::LifecycleEvent {
+            frame_id: frame.into(),
+            loader_id: loader.into(),
+            name: name.into(),
+            timestamp: 0.0,
+        }
+    }
+
+    #[test]
+    fn load_waiter_follows_client_side_redirect_chain() {
+        let mut waiter = LoadWaiter::new("tab-1".into(), "2", PageLoadStrategy::Normal).unwrap();
+        // Buffered start for the initial loader itself does not disturb state.
+        assert!(waiter.observe(&started("tab-1", "2")).is_none());
+        // Subframe or other-tab navigations and lifecycle events are ignored.
+        assert!(waiter.observe(&started("frame-child", "3")).is_none());
+        assert!(
+            waiter
+                .observe(&lifecycle("frame-child", "3", "load"))
+                .is_none()
+        );
+        assert!(waiter.observe(&started("tab-2", "9")).is_none());
+        // Client-side redirects on the main frame advance the active loader.
+        assert!(waiter.observe(&started("tab-1", "3")).is_none());
+        assert!(waiter.observe(&lifecycle("tab-1", "2", "load")).is_none());
+        // Stale older start events never regress the active loader.
+        assert!(waiter.observe(&started("tab-1", "1")).is_none());
+        assert!(waiter.observe(&started("tab-1", "4")).is_none());
+        assert!(
+            waiter
+                .observe(&lifecycle("tab-1", "4", "DOMContentLoaded"))
+                .is_none()
+        );
+        assert!(waiter.observe(&lifecycle("tab-1", "3", "load")).is_none());
+        assert!(
+            waiter
+                .observe(&lifecycle("tab-1", "4", "load"))
+                .unwrap()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn load_waiter_eager_accepts_dom_content_loaded_after_redirect_and_reports_crash() {
+        assert!(LoadWaiter::new("tab-1".into(), "2", PageLoadStrategy::None).is_none());
+        let mut eager = LoadWaiter::new("tab-1".into(), "2", PageLoadStrategy::Eager).unwrap();
+        assert!(eager.observe(&started("tab-1", "3")).is_none());
+        assert!(
+            eager
+                .observe(&lifecycle("tab-1", "2", "DOMContentLoaded"))
+                .is_none()
+        );
+        assert!(
+            eager
+                .observe(&lifecycle("tab-1", "3", "DOMContentLoaded"))
+                .unwrap()
+                .is_ok()
+        );
+
+        let mut crashing = LoadWaiter::new("tab-1".into(), "2", PageLoadStrategy::Normal).unwrap();
+        assert!(
+            crashing
+                .observe(&EventKind::TargetCrashed {
+                    target_id: "tab-2".into(),
+                    status: "crashed".into(),
+                    error_code: 1,
+                    bad_message: None,
+                    queue_full: false,
+                })
+                .is_none()
+        );
+        let err = crashing
+            .observe(&EventKind::TargetCrashed {
+                target_id: "tab-1".into(),
+                status: "crashed".into(),
+                error_code: 1,
+                bad_message: None,
+                queue_full: false,
+            })
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.error.as_ref(), "tab crashed");
+    }
+
+    #[test]
+    fn is_newer_loader_handles_numeric_and_non_numeric_ids() {
+        assert!(!is_newer_loader("", "2"));
+        assert!(!is_newer_loader("", ""));
+        assert!(is_newer_loader("3", ""));
+        assert!(!is_newer_loader("2", "2"));
+        assert!(!is_newer_loader("1", "2"));
+        assert!(is_newer_loader("10", "2"));
+        assert!(is_newer_loader("next-id", "prev-id"));
+        assert!(!is_newer_loader("same-id", "same-id"));
     }
 }

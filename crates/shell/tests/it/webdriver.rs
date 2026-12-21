@@ -348,6 +348,59 @@ fn a_navigation_ends_with_load_not_with_a_frame() {
     session.delete();
 }
 
+/// Client-side redirects during load abort the initial document without firing
+/// `load`: Navigate To follows newer main-frame `Page.frameStartedNavigating`
+/// loaders until the final document reaches the page load strategy's event.
+#[test]
+fn navigate_to_follows_client_side_redirects_during_load() {
+    let server = server(&[
+        (
+            "/start",
+            Route::ok(
+                "text/html",
+                "<!DOCTYPE html><script>window.location = '/mid';</script><img src='/slow.png'>",
+            ),
+        ),
+        (
+            "/mid",
+            Route::ok(
+                "text/html",
+                "<!DOCTYPE html><script>window.location = '/final';</script>",
+            ),
+        ),
+        (
+            "/final",
+            Route::ok("text/html", "<!DOCTYPE html><title>Final</title>done"),
+        ),
+        (
+            "/slow.png",
+            Route::ok("image/png", Vec::new()).with_delay(Duration::from_secs(10)),
+        ),
+    ]);
+    let addr = driver();
+    let start_url = server.url("/start");
+    let final_url = server.url("/final");
+
+    for strategy in ["normal", "eager"] {
+        let (session, _) = Session::new(
+            addr,
+            json!({
+                "pageLoadStrategy": strategy,
+                "timeouts": { "pageLoad": 10000 }
+            }),
+        );
+        let started = Instant::now();
+        ok(session.navigate(&start_url));
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "strategy {strategy} should finish without waiting for aborted document"
+        );
+        assert_eq!(session.get("/url"), final_url.as_str());
+        assert_eq!(session.get("/title"), "Final");
+        session.delete();
+    }
+}
+
 /// Timeouts: what was set comes back; each may be null (none), and a
 /// whole number of ms may be written as a float.
 #[test]
