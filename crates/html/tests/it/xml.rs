@@ -134,6 +134,88 @@ fn billion_laughs_and_circular_entities_fail_fast() {
 }
 
 #[test]
+fn many_entity_and_char_refs_coalesce_in_linear_time() {
+    // Coalescing buffered text in `XmlCore` keeps 20,000 consecutive entity
+    // and character references O(N) instead of O(N^2) on `DomString`.
+    const REPS: usize = 20_000;
+    let body = "&amp;&#x61;".repeat(REPS);
+    let xml = format!("<root>{body}<child/>tail</root>");
+    let start = Instant::now();
+    let mut dom = Dom::new();
+    let (first_len, tail) = dom.mutate(|cx| {
+        let doc = html::parser::parse_xml_document_in(cx, &xml).expect("valid xml");
+        let root = cx.first_child(doc).expect("root");
+        let first = cx.first_child(root).expect("coalesced text");
+        let child = cx.next_sibling(first).expect("child");
+        let after = cx.next_sibling(child).expect("tail text");
+        (
+            cx.text_data(first).expect("text data").borrow().len(),
+            cx.text_data(after).expect("tail data").borrow().to_string(),
+        )
+    });
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "elapsed: {:?}",
+        start.elapsed()
+    );
+    assert_eq!(first_len, REPS * 2);
+    assert_eq!(tail, "tail");
+}
+
+#[test]
+fn xml_pending_text_flushes_at_fragment_eof_and_streaming_boundaries() {
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let doc = cx.create_document(false);
+        let in_scope = InScopeNamespaces {
+            default_namespace: None,
+            prefixes: Vec::new(),
+        };
+        let frag =
+            html::parser::parse_xml_fragment_in(cx, doc, &in_scope, "hello &amp; &#x77;orld")
+                .expect("valid text-only XML fragment");
+        let text = cx
+            .first_child(frag)
+            .expect("trailing fragment text flushed");
+        assert_eq!(cx.data(text).unwrap().to_str(), "hello & world");
+        assert!(cx.next_sibling(text).is_none());
+    });
+
+    // Streaming chunks must flush buffered text before returning `NeedsInput`,
+    // so incremental DOM readers see text before the closing tag arrives.
+    let mut dom = Dom::new();
+    let doc_root = dom.mutate(|cx| cx.root(cx.create_document(false)));
+    let mut parser = XmlParser::<TestHost>::new(&dom, &doc_root);
+    let mut host = Box::new(TestHost { dom });
+    parser.push("<root>hello &amp; world");
+    let (state, back) = parser.resume(host);
+    host = back;
+    assert!(matches!(state, XmlParserState::NeedsInput));
+    host.dom.read(|cx| {
+        let doc = doc_root.get(cx.gc);
+        let root = cx.first_child(doc).expect("root");
+        let text = cx.first_child(root).expect("flushed streaming text");
+        // Trailing 2 bytes (`ld`) are retained until more input rules out `]]>`.
+        assert_eq!(cx.data(text).unwrap().to_str(), "hello & wor");
+    });
+
+    parser.push("</root>");
+    let (state, back) = parser.finish(host);
+    host = back;
+    assert!(matches!(state, XmlParserState::Finished));
+    host.dom.read(|cx| {
+        let doc = doc_root.get(cx.gc);
+        let root = cx.first_child(doc).expect("root");
+        let text = cx.first_child(root).expect("complete text");
+        assert_eq!(cx.data(text).unwrap().to_str(), "hello & world");
+        assert!(cx.next_sibling(text).is_none());
+    });
+    drop(parser);
+    drop(doc_root);
+    drop(host);
+}
+
+#[test]
 fn malformed_svg_image_returns_none() {
     let mut dom = Dom::new();
     assert!(

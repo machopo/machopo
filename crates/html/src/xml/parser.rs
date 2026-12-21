@@ -137,6 +137,11 @@ struct XmlCore<Handle> {
     namespaces: NamespaceStack,
     entity_stack: Vec<EntityFrame>,
     open_elements: Vec<OpenElement<Handle>>,
+    /// Coalesced text accumulated across consecutive text slices, character
+    /// references, and entity expansions under the current parent, flushed
+    /// before any markup node or parser pause/completion to keep DOM text
+    /// insertion O(N) instead of O(N^2) on `DomString` (`Rc<str>`).
+    pending_text: String,
     active_cdata: Option<Handle>,
     fatal_error: Option<XmlParseError>,
 }
@@ -161,6 +166,7 @@ impl<Handle: Clone> XmlCore<Handle> {
             namespaces: NamespaceStack::new(),
             entity_stack: Vec::new(),
             open_elements: Vec::new(),
+            pending_text: String::new(),
             active_cdata: None,
             fatal_error: None,
         }
@@ -185,6 +191,7 @@ impl<Handle: Clone> XmlCore<Handle> {
             namespaces: NamespaceStack::from_in_scope(in_scope),
             entity_stack: Vec::new(),
             open_elements: Vec::new(),
+            pending_text: String::new(),
             active_cdata: None,
             fatal_error: None,
         }
@@ -280,6 +287,14 @@ impl<Handle: Clone> XmlCore<Handle> {
             .map_or_else(|| builder.root_parent(), |open| open.handle.clone())
     }
 
+    fn flush_pending_text<B: XmlTreeBuilder<Handle = Handle>>(&mut self, builder: &mut B) {
+        if !self.pending_text.is_empty() {
+            let parent = self.current_parent(builder);
+            builder.append_text(&parent, &self.pending_text);
+            self.pending_text.clear();
+        }
+    }
+
     fn run<B: XmlTreeBuilder<Handle = Handle>>(
         &mut self,
         builder: &mut B,
@@ -290,7 +305,10 @@ impl<Handle: Clone> XmlCore<Handle> {
         loop {
             match self.step_once(builder)? {
                 Step::Continue => {}
-                other => return Ok(other),
+                other => {
+                    self.flush_pending_text(builder);
+                    return Ok(other);
+                }
             }
         }
     }
@@ -376,7 +394,7 @@ impl<Handle: Clone> XmlCore<Handle> {
         if rem.starts_with('<') {
             self.step_markup(builder, false)
         } else {
-            self.step_text(builder, false)
+            self.step_text(false)
         }
     }
 
@@ -416,7 +434,7 @@ impl<Handle: Clone> XmlCore<Handle> {
         if is_markup {
             self.step_markup(builder, true)
         } else {
-            self.step_text(builder, true)
+            self.step_text(true)
         }
     }
 
@@ -475,11 +493,7 @@ impl<Handle: Clone> XmlCore<Handle> {
         Ok(Step::NeedMoreInput)
     }
 
-    fn step_text<B: XmlTreeBuilder<Handle = Handle>>(
-        &mut self,
-        builder: &mut B,
-        from_entity: bool,
-    ) -> Result<Step<Handle>, XmlParseError> {
+    fn step_text(&mut self, from_entity: bool) -> Result<Step<Handle>, XmlParseError> {
         let is_eof = from_entity || self.eof;
         let rem = self.active_slice(from_entity);
         let in_element = !self.open_elements.is_empty();
@@ -511,7 +525,7 @@ impl<Handle: Clone> XmlCore<Handle> {
         // Inside an element (or top-level fragment).
         if let Some(0) = next_special {
             // Starts with `&`: parse character or entity reference.
-            return self.step_reference(builder, from_entity);
+            return self.step_reference(from_entity);
         }
 
         let end = match next_special {
@@ -528,10 +542,19 @@ impl<Handle: Clone> XmlCore<Handle> {
             }
         };
 
-        let slice = rem.get(..end).unwrap_or("").to_owned();
+        let rem = if from_entity {
+            self.entity_stack
+                .last()
+                .and_then(|f| f.text.get(f.pos..))
+                .unwrap_or("")
+        } else {
+            self.buf.get(self.pos..).unwrap_or("")
+        };
+        let slice = rem.get(..end).unwrap_or("");
         if let Some(bad_idx) = slice.find("]]>") {
-            if !from_entity && let Some(prefix) = slice.get(..bad_idx) {
-                self.advance_location(prefix);
+            if !from_entity {
+                let prefix = slice.get(..bad_idx).unwrap_or("").to_owned();
+                self.advance_location(&prefix);
             }
             return Err(self.err("Sequence ']]>' not allowed in content"));
         }
@@ -539,18 +562,13 @@ impl<Handle: Clone> XmlCore<Handle> {
             return Err(self.err("Invalid XML character in text content"));
         }
         if !slice.is_empty() {
-            let parent = self.current_parent(builder);
-            builder.append_text(&parent, &slice);
+            self.pending_text.push_str(slice);
             self.consume_active(from_entity, end);
         }
         Ok(Step::Continue)
     }
 
-    fn step_reference<B: XmlTreeBuilder<Handle = Handle>>(
-        &mut self,
-        builder: &mut B,
-        from_entity: bool,
-    ) -> Result<Step<Handle>, XmlParseError> {
+    fn step_reference(&mut self, from_entity: bool) -> Result<Step<Handle>, XmlParseError> {
         let is_eof = from_entity || self.eof;
         let rem = self.active_slice(from_entity);
         debug_assert!(rem.starts_with('&'));
@@ -570,10 +588,7 @@ impl<Handle: Clone> XmlCore<Handle> {
         if body.starts_with('#') {
             let ch =
                 decode_char_ref(&body).ok_or_else(|| self.err("Invalid character reference"))?;
-            let mut tmp = [0u8; 4];
-            let s = ch.encode_utf8(&mut tmp);
-            let parent = self.current_parent(builder);
-            builder.append_text(&parent, s);
+            self.pending_text.push(ch);
             self.consume_active(from_entity, consumed);
             return Ok(Step::Continue);
         }
@@ -585,8 +600,7 @@ impl<Handle: Clone> XmlCore<Handle> {
         if let Some(resolved) = self.entities.lookup(&body) {
             match resolved {
                 ResolvedEntity::Literal(lit) => {
-                    let parent = self.current_parent(builder);
-                    builder.append_text(&parent, lit);
+                    self.pending_text.push_str(lit);
                     self.consume_active(from_entity, consumed);
                     return Ok(Step::Continue);
                 }
@@ -628,6 +642,7 @@ impl<Handle: Clone> XmlCore<Handle> {
         builder: &mut B,
         from_entity: bool,
     ) -> Result<Step<Handle>, XmlParseError> {
+        self.flush_pending_text(builder);
         let is_eof = from_entity || self.eof;
         let rem = self.active_slice(from_entity);
         debug_assert!(rem.starts_with('<'));
