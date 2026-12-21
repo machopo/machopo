@@ -57,39 +57,44 @@ fn snapshot_step(page: &mut Page) -> StepSnapshot {
 fn collect_snapshots<'gc>(
     cx: &Cx<'_, 'gc>,
     token: &dom::LocalToken,
-    node: NodeRef<'gc>,
+    root: NodeRef<'gc>,
     out: &mut Vec<ElementSnapshot>,
 ) {
-    if cx.kind(node) == NodeKind::Element {
-        let tag = cx
-            .qualified_name(node)
-            .map(|q| names::get(q.local()).to_string())
-            .unwrap_or_default();
-        let id = cx
-            .attribute_value_by_id(node, names::ID)
-            .map(|v| v.borrow().to_string());
-        let style = cx.computed_style(node, token).cloned();
-        let pseudo = cx.element_style(node, token).and_then(|s| s.pseudo.clone());
-        out.push(ElementSnapshot {
-            tag,
-            id,
-            style,
-            pseudo,
-            selector_flags: cx.selector_flags(node),
-            state_dependencies: cx.state_dependencies(node),
-        });
-    }
-    for child in cx.flat_tree_children(node) {
-        collect_snapshots(cx, token, child, out);
-    }
-    if cx.is_shadow_host(node) {
-        let mut child = cx.first_child(node);
-        while let Some(at) = child {
-            child = cx.next_sibling(at);
-            if cx.assigned_slot(at).is_none() {
-                collect_snapshots(cx, token, at, out);
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if cx.kind(node) == NodeKind::Element {
+            let tag = cx
+                .qualified_name(node)
+                .map(|q| names::get(q.local()).to_string())
+                .unwrap_or_default();
+            let id = cx
+                .attribute_value_by_id(node, names::ID)
+                .map(|v| v.borrow().to_string());
+            let style = cx.computed_style(node, token).cloned();
+            let pseudo = cx.element_style(node, token).and_then(|s| s.pseudo.clone());
+            out.push(ElementSnapshot {
+                tag,
+                id,
+                style,
+                pseudo,
+                selector_flags: cx.selector_flags(node),
+                state_dependencies: cx.state_dependencies(node),
+            });
+        }
+        let base = stack.len();
+        for child in cx.flat_tree_children(node) {
+            stack.push(child);
+        }
+        if cx.is_shadow_host(node) {
+            let mut child = cx.first_child(node);
+            while let Some(at) = child {
+                child = cx.next_sibling(at);
+                if cx.assigned_slot(at).is_none() {
+                    stack.push(at);
+                }
             }
         }
+        stack[base..].reverse();
     }
 }
 
@@ -802,5 +807,77 @@ fn fullscreen_pseudo_and_modal_match_identically_in_parallel_walk() {
             ("fullscreen step 2 active", s2),
             ("fullscreen step 3 exited", s3),
         ]
+    });
+}
+
+#[test]
+fn deep_tree_10000_chain_and_comb_restyle_in_parallel_without_stack_overflow() {
+    const CHAIN_DEPTH: usize = 10_000;
+    const COMB_DEPTH: usize = 200;
+
+    // 1. 10,000-deep single-child `<span>` chain (`display: none`, matching
+    //    Blink's `deep-tree-clonenode`) exercises iterative `flatten_children`,
+    //    iterative single-large spine descent, and sequential tail walk.
+    let html = "<!doctype html><style>\
+        .hot span { color: rgb(20, 40, 60); }\
+        #deep-leaf { font-size: 22px; }\
+        </style><div id='root' style='display:none'></div>";
+    compare_single_vs_parallel(html, 64, |page, is_parallel| {
+        page.with("root", |cx, root| {
+            let doc = cx.document_of(root);
+            let mut parent = root;
+            for level in 0..CHAIN_DEPTH {
+                let span = cx.create_element(doc, QualName::html("span"));
+                if level + 1 == CHAIN_DEPTH {
+                    cx.set_attribute(span, "id", "deep-leaf");
+                }
+                cx.append_child(parent, span).unwrap();
+                parent = span;
+            }
+        });
+        page.recalc();
+        if is_parallel {
+            assert!(page.engine.parallel_walks_for_testing() >= 1);
+        }
+        assert_eq!(page.style("deep-leaf").font.size, 22.0);
+        let s1 = snapshot_step(page);
+
+        page.with("root", |cx, root| {
+            cx.set_attribute(root, "class", "hot");
+        });
+        page.recalc();
+        assert_eq!(page.style("deep-leaf").color, Color::rgb(20, 40, 60));
+        let s2 = snapshot_step(page);
+        vec![("deep chain initial", s1), ("deep chain hot", s2)]
+    });
+
+    // 2. Deep comb tree (each level has a leaf sibling plus a large subtree,
+    //    exceeding `MAX_PARALLEL_FANOUT_DEPTH`) verifies bit-for-bit parity
+    //    between single-threaded and parallel paths across multi-chunk fan-out
+    //    and sequential fallback.
+    let comb_html = "<!doctype html><style>\
+        .comb p { color: rgb(5, 15, 25); }\
+        .comb .b { letter-spacing: 2px; }\
+        </style><div id='comb' class='comb'></div>";
+    compare_single_vs_parallel(comb_html, 16, |page, is_parallel| {
+        page.with("comb", |cx, comb| {
+            let doc = cx.document_of(comb);
+            let mut parent = comb;
+            for level in 0..COMB_DEPTH {
+                let leaf = cx.create_element(doc, QualName::html("p"));
+                cx.set_attribute(leaf, "id", &format!("p{level}"));
+                cx.append_child(parent, leaf).unwrap();
+                let next = cx.create_element(doc, QualName::html("div"));
+                cx.set_attribute(next, "class", "b");
+                cx.set_attribute(next, "id", &format!("d{level}"));
+                cx.append_child(parent, next).unwrap();
+                parent = next;
+            }
+        });
+        page.recalc();
+        if is_parallel {
+            assert!(page.engine.parallel_walks_for_testing() >= 1);
+        }
+        vec![("comb initial", snapshot_step(page))]
     });
 }

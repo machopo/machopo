@@ -1958,11 +1958,7 @@ impl StyleEngine {
                 changed: changed_flag,
             };
             walk.bloom.push(cx, element);
-            if !cx.is_shadow_host(element) && !cx.is_slot(element) {
-                walk.restyle_children_direct(element, child_parents, below_mode, false, token);
-            } else {
-                walk.restyle_children_flat(element, child_parents, below_mode, token);
-            }
+            walk.restyle_children(element, child_parents, below_mode, false, token);
             walk.bloom.pop();
         }
 
@@ -3882,7 +3878,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     look: false,
                     chosen: None,
                 },
-                siblings_below.as_ref(),
+                siblings_below,
             );
             walk.record_visited_siblings(visited, siblings);
             let node_flags = cx.style_flags(node);
@@ -3929,54 +3925,63 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
 
     /// Pass 1 (invalidation) over `parent`'s children.
     fn invalidate_children(&mut self, parent: NodeRef<'gc>, down: Down<'_>) {
-        if !self.cx.is_shadow_host(parent) && !self.cx.is_slot(parent) {
-            self.invalidate_children_direct(parent, down);
-        } else {
-            self.invalidate_children_flat(parent, down);
-        }
+        let frame = self.build_invalidate_frame(
+            parent,
+            down.mode,
+            match down.below {
+                Some(below) => InvalidateBelow::Borrowed(below),
+                None => InvalidateBelow::None,
+            },
+            down.verify,
+            down.look,
+            down.chosen.cloned(),
+        );
+        self.drain_invalidate_stack(frame);
     }
 
-    fn invalidate_children_direct(&mut self, parent: NodeRef<'gc>, down: Down<'_>) {
+    fn build_invalidate_frame<'b>(
+        &mut self,
+        parent: NodeRef<'gc>,
+        mode: Mode,
+        below: InvalidateBelow<'b>,
+        verify: bool,
+        look: bool,
+        chosen: Option<NodeIdHashSet>,
+    ) -> InvalidateFrame<'s, 'b, 'gc> {
         let cx = self.cx;
-        let chosen_mode = if down.chosen.is_some() {
-            self.sibling_mode()
-        } else {
-            Mode::Element
-        };
-        let mut siblings = Siblings::default();
-        let mut next = cx.first_child(parent);
-        while let Some(node) = next {
-            next = cx.next_sibling(node);
-            if cx.kind(node) != NodeKind::Element {
-                cx.clear_style_flags(node);
-                continue;
-            }
-            let mode = if down
-                .chosen
-                .is_some_and(|chosen| chosen.contains(&cx.node_id(node)))
-            {
-                down.mode.max(chosen_mode)
+        if !cx.is_shadow_host(parent) && !cx.is_slot(parent) {
+            let chosen_mode = if chosen.is_some() {
+                self.sibling_mode()
             } else {
-                down.mode
+                Mode::Element
             };
-            let (mode, siblings_below) = siblings.next(cx, node, mode);
-            let visited = self.invalidate_element(
-                node,
-                Down {
-                    mode,
-                    below: down.below,
-                    verify: down.verify || siblings.verify_later,
-                    look: down.look,
-                    chosen: None,
+            InvalidateFrame {
+                mode,
+                below,
+                verify,
+                look,
+                chosen,
+                chosen_mode,
+                siblings: Siblings::default(),
+                children: InvalidateChildren::Direct {
+                    next: cx.first_child(parent),
                 },
-                siblings_below.as_ref(),
-            );
-            self.record_visited_siblings(visited, &mut siblings);
+            }
+        } else {
+            self.build_invalidate_frame_flat(parent, mode, below, verify, look, chosen)
         }
     }
 
     #[cold]
-    fn invalidate_children_flat(&mut self, parent: NodeRef<'gc>, down: Down<'_>) {
+    fn build_invalidate_frame_flat<'b>(
+        &mut self,
+        parent: NodeRef<'gc>,
+        mode: Mode,
+        below: InvalidateBelow<'b>,
+        verify: bool,
+        look: bool,
+        chosen: Option<NodeIdHashSet>,
+    ) -> InvalidateFrame<'s, 'b, 'gc> {
         let cx = self.cx;
         let is_host = cx.is_shadow_host(parent);
         let unassigned = is_host
@@ -3994,78 +3999,208 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 cx.clear_style_flags(root);
                 chosen
             });
-        let chosen_mode = if down.chosen.is_some() || root_chosen.is_some() {
+        let chosen_mode = if chosen.is_some() || root_chosen.is_some() {
             self.sibling_mode()
         } else {
             Mode::Element
         };
-        let mut siblings = Siblings::default();
-        let mut in_flat_tree = true;
-        for (node, assigned_to_none) in cx
+        let children: Vec<(NodeRef<'gc>, bool)> = cx
             .flat_tree_children(parent)
             .map(|node| (node, false))
             .chain(unassigned)
-        {
-            if assigned_to_none && in_flat_tree {
-                in_flat_tree = false;
-                siblings = Siblings::default();
-            }
-            if cx.kind(node) != NodeKind::Element {
-                cx.clear_style_flags(node);
-                continue;
-            }
-            let chosen = down
-                .chosen
-                .is_some_and(|chosen| chosen.contains(&cx.node_id(node)));
-            let by_root = !assigned_to_none
-                && root_chosen.as_ref().is_some_and(|chosen| {
-                    chosen
-                        .as_ref()
-                        .is_none_or(|chosen| chosen.contains(&cx.node_id(node)))
-                });
-            let mode = if chosen || by_root {
-                down.mode.max(chosen_mode)
-            } else {
-                down.mode
-            };
-            let (mode, siblings_below) = siblings.next(cx, node, mode);
-            let visited = self.invalidate_element(
-                node,
-                Down {
-                    mode,
-                    below: down.below,
-                    verify: down.verify || siblings.verify_later,
-                    look: down.look,
-                    chosen: None,
-                },
-                siblings_below.as_ref(),
-            );
-            self.record_visited_siblings(visited, &mut siblings);
+            .collect();
+        InvalidateFrame {
+            mode,
+            below,
+            verify,
+            look,
+            chosen,
+            chosen_mode,
+            siblings: Siblings::default(),
+            children: InvalidateChildren::Flat {
+                children,
+                pos: 0,
+                in_flat_tree: true,
+                root_chosen,
+            },
         }
     }
 
-    /// Pass 1 (invalidation) visit of `element`: expands attribute/child/rule
-    /// changes into `LOCAL_STYLE_RECALC` or `NEEDS_STYLE_RECALC` marks on the
-    /// DOM, clears invalidation-input flags, and descends only where
-    /// invalidation sets, structural marks, rules, or dirty paths require it.
+    /// Pass 1 (invalidation) visit of `element` and its subtree: expands
+    /// attribute/child/rule changes into `LOCAL_STYLE_RECALC` or
+    /// `NEEDS_STYLE_RECALC` marks on the DOM, clears invalidation-input flags,
+    /// and descends iteratively so deep trees cannot overflow the call stack.
     fn invalidate_element(
         &mut self,
         element: NodeRef<'gc>,
         down: Down<'_>,
-        siblings_below: Option<&InvalidationFeatures>,
+        siblings_below: Option<InvalidationFeatures>,
     ) -> Visited<'s> {
+        let down_below_ref = match down.below {
+            Some(below) => InvalidateBelow::Borrowed(below),
+            None => InvalidateBelow::None,
+        };
+        let (visited, child_frame) = self.invalidate_single_element(
+            element,
+            down.mode,
+            down.below,
+            down_below_ref,
+            down.verify,
+            down.look,
+            siblings_below,
+        );
+        if let Some(frame) = child_frame {
+            self.drain_invalidate_stack(frame);
+        }
+        visited
+    }
+
+    fn drain_invalidate_stack<'b>(&mut self, first: InvalidateFrame<'s, 'b, 'gc>) {
+        let mut stack: smallvec::SmallVec<[InvalidateFrame<'s, 'b, 'gc>; 32]> =
+            smallvec::smallvec![first];
+        while let Some(parent_idx) = stack.len().checked_sub(1) {
+            let next_item = {
+                let cx = self.cx;
+                let frame = &mut stack[parent_idx];
+                match &mut frame.children {
+                    InvalidateChildren::Direct { next } => {
+                        let mut found = None;
+                        while let Some(cand) = *next {
+                            *next = cx.next_sibling(cand);
+                            if cx.kind(cand) != NodeKind::Element {
+                                cx.clear_style_flags(cand);
+                                continue;
+                            }
+                            found = Some(cand);
+                            break;
+                        }
+                        found.map(|node| {
+                            let mode = if frame
+                                .chosen
+                                .as_ref()
+                                .is_some_and(|chosen| chosen.contains(&cx.node_id(node)))
+                            {
+                                frame.mode.max(frame.chosen_mode)
+                            } else {
+                                frame.mode
+                            };
+                            let (mode, siblings_below) = frame.siblings.next(cx, node, mode);
+                            let verify = frame.verify || frame.siblings.verify_later;
+                            (node, mode, verify, frame.look, siblings_below)
+                        })
+                    }
+                    InvalidateChildren::Flat {
+                        children,
+                        pos,
+                        in_flat_tree,
+                        root_chosen,
+                    } => {
+                        let mut found = None;
+                        while *pos < children.len() {
+                            let (cand, assigned_to_none) = children[*pos];
+                            *pos = pos.saturating_add(1);
+                            if assigned_to_none && *in_flat_tree {
+                                *in_flat_tree = false;
+                                frame.siblings = Siblings::default();
+                            }
+                            if cx.kind(cand) != NodeKind::Element {
+                                cx.clear_style_flags(cand);
+                                continue;
+                            }
+                            found = Some((cand, assigned_to_none));
+                            break;
+                        }
+                        found.map(|(node, assigned_to_none)| {
+                            let chosen = frame
+                                .chosen
+                                .as_ref()
+                                .is_some_and(|chosen| chosen.contains(&cx.node_id(node)));
+                            let by_root = !assigned_to_none
+                                && root_chosen.as_ref().is_some_and(|chosen| {
+                                    chosen
+                                        .as_ref()
+                                        .is_none_or(|chosen| chosen.contains(&cx.node_id(node)))
+                                });
+                            let mode = if chosen || by_root {
+                                frame.mode.max(frame.chosen_mode)
+                            } else {
+                                frame.mode
+                            };
+                            let (mode, siblings_below) = frame.siblings.next(cx, node, mode);
+                            let verify = frame.verify || frame.siblings.verify_later;
+                            (node, mode, verify, frame.look, siblings_below)
+                        })
+                    }
+                }
+            };
+            let Some((node, mode, verify, look, siblings_below)) = next_item else {
+                stack.pop();
+                continue;
+            };
+            let down_below_ref = match &stack[parent_idx].below {
+                InvalidateBelow::None => InvalidateBelow::None,
+                InvalidateBelow::Borrowed(r) => InvalidateBelow::Borrowed(r),
+                InvalidateBelow::Inherited(owner) => InvalidateBelow::Inherited(*owner),
+                InvalidateBelow::Owned(_) => InvalidateBelow::Inherited(parent_idx),
+            };
+            let down_below: Option<&InvalidationFeatures> = match &stack[parent_idx].below {
+                InvalidateBelow::None => None,
+                InvalidateBelow::Borrowed(r) => Some(*r),
+                InvalidateBelow::Inherited(owner) => match &stack[*owner].below {
+                    InvalidateBelow::Owned(f) => Some(f),
+                    _ => unreachable!("Inherited always points to an Owned frame"),
+                },
+                InvalidateBelow::Owned(f) => Some(f),
+            };
+            let (visited, child_frame) = self.invalidate_single_element(
+                node,
+                mode,
+                down_below,
+                down_below_ref,
+                verify,
+                look,
+                siblings_below,
+            );
+            self.record_visited_siblings(visited, &mut stack[parent_idx].siblings);
+            if let Some(frame) = child_frame {
+                stack.push(frame);
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "single-element Pass 1 step receives resolved down/sibling invalidation inputs"
+    )]
+    fn invalidate_single_element<'b>(
+        &mut self,
+        element: NodeRef<'gc>,
+        down_mode: Mode,
+        down_below: Option<&InvalidationFeatures>,
+        down_below_ref: InvalidateBelow<'b>,
+        down_verify: bool,
+        down_look: bool,
+        siblings_below: Option<InvalidationFeatures>,
+    ) -> (Visited<'s>, Option<InvalidateFrame<'s, 'b, 'gc>>) {
         let flags = self.cx.style_flags(element);
         if flags.is_clean()
-            && down.mode == Mode::Clean
-            && down.below.is_none()
+            && down_mode == Mode::Clean
+            && down_below.is_none()
             && siblings_below.is_none()
-            && !down.verify
-            && !down.look
+            && !down_verify
+            && !down_look
             && self.rules.is_none()
             && self.shadow_changes.is_empty()
         {
-            return Visited::default();
+            return (Visited::default(), None);
         }
+        let down = Down {
+            mode: down_mode,
+            below: down_below,
+            verify: down_verify,
+            look: down_look,
+            chosen: None,
+        };
         let invalidation = self.invalidate(element, flags, down);
         let own = invalidation.own;
         let subtree = invalidation.subtree;
@@ -4080,7 +4215,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             self.cx.mark_style_recalc_local(element);
         }
         #[cfg(debug_assertions)]
-        if down.verify && !own {
+        if down_verify && !own {
             self.record_debug_verify(element);
         }
         // Compute `children_to_restyle` while children still hold their
@@ -4125,24 +4260,10 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         } else {
             Mode::Clean
         };
-        let own_below = (!invalidation.below.is_empty()).then_some(&invalidation.below);
-        let merged;
-        let children_below = match [down.below, siblings_below, own_below] {
-            [None, None, None] => None,
-            [Some(one), None, None] | [None, Some(one), None] | [None, None, Some(one)] => {
-                Some(one)
-            }
-            sets => {
-                let mut all = InvalidationFeatures::default();
-                for set in sets.into_iter().flatten() {
-                    all.add(set);
-                }
-                merged = all;
-                Some(&merged)
-            }
-        };
-        let verify_children = down.verify || invalidation.verify_below;
-        let look = down.look || invalidation.hosts_change;
+        let has_own_below = !invalidation.below.is_empty();
+        let has_children_below = down_below.is_some() || siblings_below.is_some() || has_own_below;
+        let verify_children = down_verify || invalidation.verify_below;
+        let look = down_look || invalidation.hosts_change;
         let descend = if subtree {
             // Every descendant will already be restyled in Pass 2 (`Mode::Subtree`),
             // so Pass 1 only descends when a descendant carries its own dirty
@@ -4159,53 +4280,61 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             below_mode != Mode::Clean
                 || chosen.as_ref().is_some_and(|c| !c.is_empty())
                 || flags.contains(StyleFlags::CHILD_NEEDS_STYLE_RECALC)
-                || children_below.is_some()
+                || has_children_below
                 || verify_children
                 || self.rules.is_some()
                 || look
         };
-        if descend {
-            if !self.cx.is_shadow_host(element) && !self.cx.is_slot(element) {
-                match self.cx.first_child(element) {
-                    None => {}
-                    Some(first)
-                        if self.cx.kind(first) != NodeKind::Element
-                            && self.cx.next_sibling(first).is_none() =>
-                    {
-                        self.cx.clear_style_flags(first);
-                    }
-                    Some(_) => {
-                        self.invalidate_children_direct(
-                            element,
-                            Down {
-                                mode: below_mode,
-                                below: children_below,
-                                verify: verify_children,
-                                look,
-                                chosen: chosen.as_ref(),
-                            },
-                        );
-                    }
-                }
-            } else {
-                self.invalidate_children_flat(
-                    element,
-                    Down {
-                        mode: below_mode,
-                        below: children_below,
-                        verify: verify_children,
-                        look,
-                        chosen: chosen.as_ref(),
-                    },
-                );
-            }
-        }
-        Visited {
+        let visited = Visited {
             positional: own && invalidation.moved,
             siblings: invalidation.siblings,
             later: invalidation.later,
             verify_later: invalidation.verify_later,
+        };
+        if !descend {
+            return (visited, None);
         }
+        if !self.cx.is_shadow_host(element) && !self.cx.is_slot(element) {
+            match self.cx.first_child(element) {
+                None => return (visited, None),
+                Some(first)
+                    if self.cx.kind(first) != NodeKind::Element
+                        && self.cx.next_sibling(first).is_none() =>
+                {
+                    self.cx.clear_style_flags(first);
+                    return (visited, None);
+                }
+                Some(_) => {}
+            }
+        }
+        let own_below = has_own_below.then_some(invalidation.below);
+        let children_below = match (down_below, siblings_below, own_below) {
+            (None, None, None) => InvalidateBelow::None,
+            (Some(_), None, None) => down_below_ref,
+            (None, Some(one), None) | (None, None, Some(one)) => InvalidateBelow::Owned(one),
+            (d, s, o) => {
+                let mut all = InvalidationFeatures::default();
+                if let Some(d) = d {
+                    all.add(d);
+                }
+                if let Some(s) = &s {
+                    all.add(s);
+                }
+                if let Some(o) = &o {
+                    all.add(o);
+                }
+                InvalidateBelow::Owned(all)
+            }
+        };
+        let frame = self.build_invalidate_frame(
+            element,
+            below_mode,
+            children_below,
+            verify_children,
+            look,
+            chosen,
+        );
+        (visited, Some(frame))
     }
 
     #[cfg(debug_assertions)]
@@ -4385,10 +4514,24 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         may_parallelize: bool,
         token: &mut LocalToken,
     ) {
-        if !self.cx.is_shadow_host(parent) && !self.cx.is_slot(parent) {
-            self.restyle_children_direct(parent, parents, mode, may_parallelize, token);
-        } else {
-            self.restyle_children_flat(parent, parents, mode, token);
+        let owned = RestyleOwnedParents {
+            element_id: parents.element,
+            style: parents.style.clone(),
+            layout: parents.layout.clone(),
+            rendered: parents.rendered,
+            moved: parents.moved,
+            changed: parents.changed,
+        };
+        if let Some(frame) = self.prepare_restyle_children_frame(
+            parent,
+            owned,
+            mode,
+            may_parallelize,
+            false,
+            false,
+            token,
+        ) {
+            self.drain_restyle_stack(frame, token);
         }
     }
 
@@ -4410,47 +4553,195 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             && self.cx.outermost_use(parent).is_none()
     }
 
-    /// Pass 2 fast child loop for ordinary parents (not a shadow host or
-    /// `<slot>`), dispatching large light-DOM subtrees to `StylePool` via
-    /// on-demand `FlatTree` when enabled and above threshold.
-    fn restyle_children_direct(
+    /// Prepares a Pass 2 child-iteration frame for `parent`, dispatching large
+    /// light-DOM subtrees to `StylePool` via on-demand `FlatTree` when enabled
+    /// and above threshold. Pops `bloom` / `active_containers` if the parallel
+    /// path completes the subtree without needing a sequential frame.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "prepares an iterative restyle stack frame and tracks bloom/container cleanup flags"
+    )]
+    fn prepare_restyle_children_frame(
         &mut self,
         parent: NodeRef<'gc>,
-        parents: Parents<'_>,
+        parents: RestyleOwnedParents,
         mode: Mode,
         may_parallelize: bool,
+        pushed_bloom: bool,
+        pushed_container: bool,
         token: &mut LocalToken,
-    ) {
-        let mut child_may_parallelize = may_parallelize;
-        if may_parallelize && self.can_parallelize_under(parent, parents.moved) {
-            let probe = parallel::reaches_parallel_threshold(
-                self.cx,
-                parent,
-                mode,
-                self.parallel_threshold,
-            );
-            if probe.reached {
-                if self.restyle_children_parallel(parent, parents, mode, token) {
-                    return;
+    ) -> Option<RestyleFrame<'gc>> {
+        if !self.cx.is_shadow_host(parent) && !self.cx.is_slot(parent) {
+            let mut child_may_parallelize = may_parallelize;
+            if may_parallelize && self.can_parallelize_under(parent, parents.moved) {
+                let probe = parallel::reaches_parallel_threshold(
+                    self.cx,
+                    parent,
+                    mode,
+                    self.parallel_threshold,
+                );
+                if probe.reached {
+                    let borrowed = Parents {
+                        element: parents.element_id,
+                        style: &parents.style,
+                        layout: &parents.layout,
+                        rendered: parents.rendered,
+                        moved: parents.moved,
+                        changed: parents.changed,
+                    };
+                    if self.restyle_children_parallel(parent, borrowed, mode, token) {
+                        if pushed_bloom {
+                            self.bloom.pop();
+                        }
+                        if pushed_container {
+                            self.active_containers.pop();
+                        }
+                        return None;
+                    }
+                    child_may_parallelize = false;
+                } else {
+                    // Ordinary subtrees below threshold cannot reach it deeper down;
+                    // if an animated/removed light-DOM wrapper with children was
+                    // skipped, keep probing along the dirty path so its
+                    // non-animated subtree can still parallelize.
+                    child_may_parallelize = probe.skipped_light_delegate;
                 }
-                child_may_parallelize = false;
-            } else {
-                // Ordinary subtrees below threshold cannot reach it deeper down;
-                // if an animated/removed light-DOM wrapper with children was
-                // skipped, keep probing along the dirty path so its
-                // non-animated subtree can still parallelize.
-                child_may_parallelize = probe.skipped_light_delegate;
             }
+            Some(RestyleFrame {
+                element_id: parents.element_id,
+                style: parents.style,
+                layout: parents.layout,
+                rendered: parents.rendered,
+                moved: parents.moved,
+                changed: parents.changed,
+                mode,
+                children: RestyleChildren::Direct {
+                    next: self.cx.first_child(parent),
+                    may_parallelize: child_may_parallelize,
+                },
+                pushed_bloom,
+                pushed_container,
+            })
+        } else {
+            Some(self.prepare_restyle_children_frame_flat(
+                parent,
+                parents,
+                mode,
+                pushed_bloom,
+                pushed_container,
+            ))
         }
+    }
+
+    #[cold]
+    fn prepare_restyle_children_frame_flat(
+        &self,
+        parent: NodeRef<'gc>,
+        parents: RestyleOwnedParents,
+        mode: Mode,
+        pushed_bloom: bool,
+        pushed_container: bool,
+    ) -> RestyleFrame<'gc> {
         let cx = self.cx;
-        let mut next = cx.first_child(parent);
-        while let Some(node) = next {
-            next = cx.next_sibling(node);
-            if cx.kind(node) != NodeKind::Element {
-                cx.clear_style_flags(node);
+        let is_host = cx.is_shadow_host(parent);
+        if is_host && let Some(root) = cx.shadow_root(parent) {
+            // Also clears `CHILDREN_CHANGED` when Pass 1 was skipped (`force`
+            // or newly inserted subtree).
+            cx.clear_style_flags(root);
+        }
+        let unassigned = is_host
+            .then(|| std::iter::successors(cx.first_child(parent), |&node| cx.next_sibling(node)))
+            .into_iter()
+            .flatten()
+            .filter(|&node| cx.assigned_slot(node).is_none())
+            .map(|node| (node, true));
+        let children: Vec<(NodeRef<'gc>, bool)> = cx
+            .flat_tree_children(parent)
+            .map(|node| (node, false))
+            .chain(unassigned)
+            .collect();
+        RestyleFrame {
+            element_id: parents.element_id,
+            style: parents.style,
+            layout: parents.layout,
+            rendered: parents.rendered,
+            moved: parents.moved,
+            changed: parents.changed,
+            mode,
+            children: RestyleChildren::Flat { children, pos: 0 },
+            pushed_bloom,
+            pushed_container,
+        }
+    }
+
+    fn drain_restyle_stack(&mut self, first: RestyleFrame<'gc>, token: &mut LocalToken) {
+        let mut stack: smallvec::SmallVec<[RestyleFrame<'gc>; 32]> = smallvec::smallvec![first];
+        while let Some(parent_idx) = stack.len().checked_sub(1) {
+            let next_item = {
+                let cx = self.cx;
+                let frame = &mut stack[parent_idx];
+                match &mut frame.children {
+                    RestyleChildren::Direct {
+                        next,
+                        may_parallelize,
+                    } => {
+                        let mut found = None;
+                        while let Some(cand) = *next {
+                            *next = cx.next_sibling(cand);
+                            if cx.kind(cand) != NodeKind::Element {
+                                cx.clear_style_flags(cand);
+                                continue;
+                            }
+                            found = Some((cand, false, *may_parallelize));
+                            break;
+                        }
+                        found
+                    }
+                    RestyleChildren::Flat { children, pos } => {
+                        let mut found = None;
+                        while *pos < children.len() {
+                            let (cand, assigned_to_none) = children[*pos];
+                            *pos = pos.saturating_add(1);
+                            if cx.kind(cand) != NodeKind::Element {
+                                cx.clear_style_flags(cand);
+                                continue;
+                            }
+                            found = Some((cand, assigned_to_none, false));
+                            break;
+                        }
+                        found
+                    }
+                }
+            };
+            let Some((node, assigned_to_none, may_parallelize)) = next_item else {
+                let finished = stack.pop().expect("non-empty restyle stack");
+                if finished.pushed_bloom {
+                    self.bloom.pop();
+                }
+                if finished.pushed_container {
+                    self.active_containers.pop();
+                }
                 continue;
+            };
+            let next_frame = {
+                let frame = &stack[parent_idx];
+                let parents = Parents {
+                    element: if assigned_to_none {
+                        None
+                    } else {
+                        frame.element_id
+                    },
+                    style: &frame.style,
+                    layout: &frame.layout,
+                    rendered: frame.rendered && !assigned_to_none,
+                    moved: frame.moved,
+                    changed: frame.changed,
+                };
+                self.restyle_single_element(node, parents, frame.mode, may_parallelize, token)
+            };
+            if let Some(child_frame) = next_frame {
+                stack.push(child_frame);
             }
-            self.restyle_element(node, parents, mode, child_may_parallelize, token);
         }
     }
 
@@ -5018,51 +5309,6 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         );
     }
 
-    /// Pass 2 flat-tree child loop for shadow hosts (shadow tree children plus
-    /// unassigned light-DOM children) and `<slot>` elements.
-    #[cold]
-    fn restyle_children_flat(
-        &mut self,
-        parent: NodeRef<'gc>,
-        parents: Parents<'_>,
-        mode: Mode,
-        token: &mut LocalToken,
-    ) {
-        let cx = self.cx;
-        let is_host = cx.is_shadow_host(parent);
-        if is_host && let Some(root) = cx.shadow_root(parent) {
-            // Also clears `CHILDREN_CHANGED` when Pass 1 was skipped (`force`
-            // or newly inserted subtree).
-            cx.clear_style_flags(root);
-        }
-        let unassigned = is_host
-            .then(|| std::iter::successors(cx.first_child(parent), |&node| cx.next_sibling(node)))
-            .into_iter()
-            .flatten()
-            .filter(|&node| cx.assigned_slot(node).is_none())
-            .map(|node| (node, true));
-        for (node, assigned_to_none) in cx
-            .flat_tree_children(parent)
-            .map(|node| (node, false))
-            .chain(unassigned)
-        {
-            let parents = Parents {
-                element: if assigned_to_none {
-                    None
-                } else {
-                    parents.element
-                },
-                rendered: parents.rendered && !assigned_to_none,
-                ..parents
-            };
-            if cx.kind(node) != NodeKind::Element {
-                cx.clear_style_flags(node);
-                continue;
-            }
-            self.restyle_element(node, parents, mode, false, token);
-        }
-    }
-
     /// Whether a child of `element` in the flat tree (or one assigned to
     /// no slot) took a value that doesn't inherit with `inherit`, as last
     /// styled. Guarded by the per-parent `CHILD_HAS_EXPLICIT_INHERITANCE` bit
@@ -5159,10 +5405,11 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         .flatten()
     }
 
-    /// Pass 2 (pure restyle) visit of `element`: consumes `LOCAL_STYLE_RECALC`
-    /// and `NEEDS_STYLE_RECALC` marks left by Pass 1 (or `Mode::Subtree` on
-    /// `force`), restyles or samples animations, propagates inherited/layout
-    /// style changes to children, and clears `element`'s style flags.
+    /// Pass 2 (pure restyle) visit of `element` and its subtree: consumes
+    /// `LOCAL_STYLE_RECALC` and `NEEDS_STYLE_RECALC` marks left by Pass 1 (or
+    /// `Mode::Subtree` on `force`), restyles or samples animations, propagates
+    /// inherited/layout style changes to children iteratively, and clears
+    /// `element`'s style flags.
     fn restyle_element(
         &mut self,
         element: NodeRef<'gc>,
@@ -5171,6 +5418,21 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         may_parallelize: bool,
         token: &mut LocalToken,
     ) {
+        if let Some(frame) =
+            self.restyle_single_element(element, parents, mode, may_parallelize, token)
+        {
+            self.drain_restyle_stack(frame, token);
+        }
+    }
+
+    fn restyle_single_element(
+        &mut self,
+        element: NodeRef<'gc>,
+        parents: Parents<'_>,
+        mode: Mode,
+        may_parallelize: bool,
+        token: &mut LocalToken,
+    ) -> Option<RestyleFrame<'gc>> {
         let flags = self.cx.style_flags(element);
         // O(1) clean-sibling fast path: skip untouched siblings without
         // cloning `Arc<ComputedStyle>` or touching `clear_style_flags`.
@@ -5209,7 +5471,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 self.cx.take_attribute_changes(element).is_none(),
                 "clean element must not have pending attribute changes"
             );
-            return;
+            return None;
         }
         let existing = self.cx.computed_style(element, token).cloned();
         // Its animations: moved on since (a frame's time), which their
@@ -5487,7 +5749,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                         None => next,
                     });
                     self.newly_pending_containers.push(id);
-                    return;
+                    return None;
                 }
                 if !subtree && (style_changed || inherit_parent_changed) {
                     let eval_changed = self.containers.get(&id).is_some_and(|prev| {
@@ -5544,31 +5806,28 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     }
                 }
                 if has_subtree_work || subtree {
-                    let layout_parent = style.clone();
+                    let rendered = parents.rendered && style.display != Display::None;
+                    let layout = style.clone();
                     self.bloom.push(self.cx, element);
-                    let child_parents = Parents {
-                        element: Some(id),
-                        style: &style,
-                        layout: &layout_parent,
-                        rendered: parents.rendered && style.display != Display::None,
-                        moved,
-                        changed,
-                    };
-                    if !self.cx.is_shadow_host(element) && !self.cx.is_slot(element) {
-                        self.restyle_children_direct(
-                            element,
-                            child_parents,
-                            below_mode,
-                            false,
-                            token,
-                        );
-                    } else {
-                        self.restyle_children_flat(element, child_parents, below_mode, token);
-                    }
-                    self.bloom.pop();
+                    return self.prepare_restyle_children_frame(
+                        element,
+                        RestyleOwnedParents {
+                            element_id: Some(id),
+                            style,
+                            layout,
+                            rendered,
+                            moved,
+                            changed,
+                        },
+                        below_mode,
+                        false,
+                        true,
+                        true,
+                        token,
+                    );
                 }
                 self.active_containers.pop();
-                return;
+                return None;
             }
             // Ineligible size container (`display: none`/`contents`/`inline`/table-part/inner-SVG)
             // or name-only container (`container-type: normal` + `container-name`):
@@ -5639,29 +5898,32 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 }
             }
             if has_subtree_work || subtree {
-                let layout_parent = if style.display == Display::Contents {
+                let rendered = parents.rendered && style.display != Display::None;
+                let layout = if style.display == Display::Contents {
                     parents.layout.clone()
                 } else {
                     style.clone()
                 };
                 self.bloom.push(self.cx, element);
-                let child_parents = Parents {
-                    element: Some(id),
-                    style: &style,
-                    layout: &layout_parent,
-                    rendered: parents.rendered && style.display != Display::None,
-                    moved,
-                    changed,
-                };
-                if !self.cx.is_shadow_host(element) && !self.cx.is_slot(element) {
-                    self.restyle_children_direct(element, child_parents, below_mode, false, token);
-                } else {
-                    self.restyle_children_flat(element, child_parents, below_mode, token);
-                }
-                self.bloom.pop();
+                return self.prepare_restyle_children_frame(
+                    element,
+                    RestyleOwnedParents {
+                        element_id: Some(id),
+                        style,
+                        layout,
+                        rendered,
+                        moved,
+                        changed,
+                    },
+                    below_mode,
+                    false,
+                    true,
+                    true,
+                    token,
+                );
             }
             self.active_containers.pop();
-            return;
+            return None;
         }
         if has_subtree_work {
             if !self.cx.is_shadow_host(element) && !self.cx.is_slot(element) {
@@ -5679,52 +5941,58 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                         self.cx.clear_style_flags(first);
                     }
                     Some(_) => {
-                        let layout_parent = if style.display == Display::Contents {
+                        let rendered = parents.rendered && style.display != Display::None;
+                        let layout = if style.display == Display::Contents {
                             parents.layout.clone()
                         } else {
                             style.clone()
                         };
                         self.bloom.push(self.cx, element);
-                        self.restyle_children_direct(
+                        return self.prepare_restyle_children_frame(
                             element,
-                            Parents {
-                                element: Some(id),
-                                style: &style,
-                                layout: &layout_parent,
-                                rendered: parents.rendered && style.display != Display::None,
+                            RestyleOwnedParents {
+                                element_id: Some(id),
+                                style,
+                                layout,
+                                rendered,
                                 moved,
                                 changed,
                             },
                             below_mode,
                             may_parallelize,
+                            true,
+                            false,
                             token,
                         );
-                        self.bloom.pop();
                     }
                 }
             } else {
-                let layout_parent = if style.display == Display::Contents {
+                let rendered = parents.rendered && style.display != Display::None;
+                let layout = if style.display == Display::Contents {
                     parents.layout.clone()
                 } else {
                     style.clone()
                 };
                 self.bloom.push(self.cx, element);
-                self.restyle_children_flat(
+                return self.prepare_restyle_children_frame(
                     element,
-                    Parents {
-                        element: Some(id),
-                        style: &style,
-                        layout: &layout_parent,
-                        rendered: parents.rendered && style.display != Display::None,
+                    RestyleOwnedParents {
+                        element_id: Some(id),
+                        style,
+                        layout,
+                        rendered,
                         moved,
                         changed,
                     },
                     below_mode,
+                    false,
+                    true,
+                    false,
                     token,
                 );
-                self.bloom.pop();
             }
         }
+        None
     }
 
     /// The invalidation half of `element`'s visit, before its cascade:
@@ -8622,6 +8890,71 @@ fn find_keyframes<'gc>(
     find_keyframes_in_scope(author, name)
 }
 
+/// Owned `InvalidationFeatures` reference for an iterative Pass 1 frame,
+/// avoiding cloning features passed unchanged down deep chains.
+enum InvalidateBelow<'a> {
+    None,
+    Borrowed(&'a InvalidationFeatures),
+    Inherited(usize),
+    Owned(InvalidationFeatures),
+}
+
+enum InvalidateChildren<'gc> {
+    Direct {
+        next: Option<NodeRef<'gc>>,
+    },
+    Flat {
+        children: Vec<(NodeRef<'gc>, bool)>,
+        pos: usize,
+        in_flat_tree: bool,
+        root_chosen: Option<Option<NodeIdHashSet>>,
+    },
+}
+
+struct InvalidateFrame<'s, 'a, 'gc> {
+    mode: Mode,
+    below: InvalidateBelow<'a>,
+    verify: bool,
+    look: bool,
+    chosen: Option<NodeIdHashSet>,
+    chosen_mode: Mode,
+    siblings: Siblings<'s>,
+    children: InvalidateChildren<'gc>,
+}
+
+struct RestyleOwnedParents {
+    element_id: Option<NodeId>,
+    style: Arc<ComputedStyle>,
+    layout: Arc<ComputedStyle>,
+    rendered: bool,
+    moved: bool,
+    changed: bool,
+}
+
+enum RestyleChildren<'gc> {
+    Direct {
+        next: Option<NodeRef<'gc>>,
+        may_parallelize: bool,
+    },
+    Flat {
+        children: Vec<(NodeRef<'gc>, bool)>,
+        pos: usize,
+    },
+}
+
+struct RestyleFrame<'gc> {
+    element_id: Option<NodeId>,
+    style: Arc<ComputedStyle>,
+    layout: Arc<ComputedStyle>,
+    rendered: bool,
+    moved: bool,
+    changed: bool,
+    mode: Mode,
+    children: RestyleChildren<'gc>,
+    pushed_bloom: bool,
+    pushed_container: bool,
+}
+
 /// Whether `element` is its document's root element.
 /// Debug-build invariant check after a `StyleRecalcRoot`-rooted recalc:
 /// verifies that no reachable node in `document` (flat tree plus unassigned
@@ -8630,48 +8963,53 @@ fn find_keyframes<'gc>(
 #[cfg(debug_assertions)]
 fn assert_tree_style_clean<'gc>(
     cx: &Cx<'_, 'gc>,
-    node: NodeRef<'gc>,
+    root: NodeRef<'gc>,
     containers: &rustc_hash::FxHashMap<NodeId, container::ContainerState>,
 ) {
-    assert_eq!(
-        cx.style_flags(node),
-        StyleFlags::CLEAN,
-        "node #{} still has dirty style flags after style_recalc_root recalc",
-        cx.node_id(node).get()
-    );
-    if cx.kind(node) == NodeKind::Element {
-        assert!(
-            !cx.animations_moved_on(node),
-            "element #{} still has animations_moved_on after style_recalc_root recalc",
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        assert_eq!(
+            cx.style_flags(node),
+            StyleFlags::CLEAN,
+            "node #{} still has dirty style flags after style_recalc_root recalc",
             cx.node_id(node).get()
         );
-        // Deferred size containers intentionally leave their descendants dirty
-        // until interleaved layout (or post-layout drain) resolves their size.
-        if containers
-            .get(&cx.node_id(node))
-            .is_some_and(container::ContainerState::is_pending)
-        {
-            return;
-        }
-        if let Some(sr) = cx.shadow_root(node) {
+        if cx.kind(node) == NodeKind::Element {
             assert!(
-                !cx.style_flags(sr).contains(StyleFlags::CHILDREN_CHANGED),
-                "shadow root #{} still has CHILDREN_CHANGED after style_recalc_root recalc",
-                cx.node_id(sr).get()
+                !cx.animations_moved_on(node),
+                "element #{} still has animations_moved_on after style_recalc_root recalc",
+                cx.node_id(node).get()
             );
-        }
-    }
-    for child in cx.flat_tree_children(node) {
-        assert_tree_style_clean(cx, child, containers);
-    }
-    if cx.is_shadow_host(node) {
-        let mut child = cx.first_child(node);
-        while let Some(at) = child {
-            child = cx.next_sibling(at);
-            if cx.assigned_slot(at).is_none() {
-                assert_tree_style_clean(cx, at, containers);
+            // Deferred size containers intentionally leave their descendants dirty
+            // until interleaved layout (or post-layout drain) resolves their size.
+            if containers
+                .get(&cx.node_id(node))
+                .is_some_and(container::ContainerState::is_pending)
+            {
+                continue;
+            }
+            if let Some(sr) = cx.shadow_root(node) {
+                assert!(
+                    !cx.style_flags(sr).contains(StyleFlags::CHILDREN_CHANGED),
+                    "shadow root #{} still has CHILDREN_CHANGED after style_recalc_root recalc",
+                    cx.node_id(sr).get()
+                );
             }
         }
+        let base = stack.len();
+        for child in cx.flat_tree_children(node) {
+            stack.push(child);
+        }
+        if cx.is_shadow_host(node) {
+            let mut child = cx.first_child(node);
+            while let Some(at) = child {
+                child = cx.next_sibling(at);
+                if cx.assigned_slot(at).is_none() {
+                    stack.push(at);
+                }
+            }
+        }
+        stack[base..].reverse();
     }
 }
 

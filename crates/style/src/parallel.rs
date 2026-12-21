@@ -1286,20 +1286,10 @@ fn push_context_node<'gc>(
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "recursive DFS preorder flattener threads arena, DOM context, and mode"
-)]
-fn flatten_children<'gc>(
+fn collect_direct_element_children<'gc>(
     cx: &Cx<'_, 'gc>,
-    token: &LocalToken,
-    tree: &mut FlatTree,
-    nodes: &mut Vec<NodeRef<'gc>>,
     parent: NodeRef<'gc>,
-    parent_idx: u32,
-    mode: Mode,
-    info: &FlattenInfo<'_, 'gc>,
-) {
+) -> SmallVec<[NodeRef<'gc>; 16]> {
     // Collect direct element children first while clearing non-element style
     // flags (`Text`, `Comment`, etc.) so `assert_tree_style_clean` holds.
     let mut direct: SmallVec<[NodeRef<'gc>; 16]> = SmallVec::new();
@@ -1312,46 +1302,111 @@ fn flatten_children<'gc>(
         }
         direct.push(node);
     }
-    if direct.is_empty() {
+    direct
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "iterative DFS preorder flattener threads arena, DOM context, and mode"
+)]
+fn flatten_children<'gc>(
+    cx: &Cx<'_, 'gc>,
+    token: &LocalToken,
+    tree: &mut FlatTree,
+    nodes: &mut Vec<NodeRef<'gc>>,
+    parent: NodeRef<'gc>,
+    parent_idx: u32,
+    mode: Mode,
+    info: &FlattenInfo<'_, 'gc>,
+) {
+    struct FlattenFrame<'gc> {
+        parent_idx: u32,
+        mode: Mode,
+        children: SmallVec<[NodeRef<'gc>; 16]>,
+        pos: usize,
+        first_child_idx: u32,
+        prev_child_idx: u32,
+        write_subtree_size: bool,
+    }
+
+    let root_children = collect_direct_element_children(cx, parent);
+    if root_children.is_empty() {
         return;
     }
-    let total = i32::try_from(direct.len()).unwrap_or(i32::MAX);
-    let mut first_child_idx = NONE_IDX;
-    let mut prev_child_idx = NONE_IDX;
+    let mut stack: SmallVec<[FlattenFrame<'gc>; 32]> = smallvec::smallvec![FlattenFrame {
+        parent_idx,
+        mode,
+        children: root_children,
+        pos: 0,
+        first_child_idx: NONE_IDX,
+        prev_child_idx: NONE_IDX,
+        write_subtree_size: false,
+    }];
 
-    for (pos, &el) in direct.iter().enumerate() {
+    while let Some(frame) = stack.last_mut() {
+        if frame.pos == frame.children.len() {
+            let finished = stack.pop().expect("non-empty flatten stack");
+            tree.first_child[finished.parent_idx as usize] = finished.first_child_idx;
+            if finished.write_subtree_size {
+                let end = u32::try_from(tree.len()).expect("FlatTree under 2^32 nodes");
+                tree.subtree_size[finished.parent_idx as usize] =
+                    end.saturating_sub(finished.parent_idx);
+            }
+            continue;
+        }
+        let pos = frame.pos;
+        let total = i32::try_from(frame.children.len()).unwrap_or(i32::MAX);
+        let el = frame.children[pos];
+        let frame_parent_idx = frame.parent_idx;
+        let frame_mode = frame.mode;
+        frame.pos = pos.saturating_add(1);
+
         let from_start = i32::try_from(pos.saturating_add(1)).unwrap_or(i32::MAX);
         let from_end = total
             .saturating_sub(i32::try_from(pos).unwrap_or(i32::MAX))
             .max(1);
-        let idx = flatten_element(
+        let (idx, descend_mode) = flatten_element_record(
             cx,
             token,
             tree,
             nodes,
             el,
-            parent_idx,
+            frame_parent_idx,
             (from_start, from_end),
-            mode,
+            frame_mode,
             info,
         );
-        if first_child_idx == NONE_IDX {
-            first_child_idx = idx;
+        if frame.first_child_idx == NONE_IDX {
+            frame.first_child_idx = idx;
         }
-        if prev_child_idx != NONE_IDX {
-            tree.prev_sibling[idx as usize] = prev_child_idx;
-            tree.next_sibling[prev_child_idx as usize] = idx;
+        if frame.prev_child_idx != NONE_IDX {
+            tree.prev_sibling[idx as usize] = frame.prev_child_idx;
+            tree.next_sibling[frame.prev_child_idx as usize] = idx;
         }
-        prev_child_idx = idx;
+        frame.prev_child_idx = idx;
+
+        if let Some(child_mode) = descend_mode {
+            let direct = collect_direct_element_children(cx, el);
+            if !direct.is_empty() {
+                stack.push(FlattenFrame {
+                    parent_idx: idx,
+                    mode: child_mode,
+                    children: direct,
+                    pos: 0,
+                    first_child_idx: NONE_IDX,
+                    prev_child_idx: NONE_IDX,
+                    write_subtree_size: true,
+                });
+            }
+        }
     }
-    tree.first_child[parent_idx as usize] = first_child_idx;
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "recursive DFS preorder flattener threads arena, DOM context, and mode"
+    reason = "single-element FlatTree record builder threads arena, DOM context, and mode"
 )]
-fn flatten_element<'gc>(
+fn flatten_element_record<'gc>(
     cx: &Cx<'_, 'gc>,
     token: &LocalToken,
     tree: &mut FlatTree,
@@ -1361,7 +1416,7 @@ fn flatten_element<'gc>(
     sib_index: (i32, i32),
     mode: Mode,
     info: &FlattenInfo<'_, 'gc>,
-) -> u32 {
+) -> (u32, Option<Mode>) {
     let flags = cx.style_flags(element);
     let existing_style = cx.computed_style(element, token);
     let has_existing_style = existing_style.is_some();
@@ -1384,7 +1439,7 @@ fn flatten_element<'gc>(
 
     if must_delegate {
         let is_empty = node_is_empty(cx, element);
-        return push_node_record(
+        let idx = push_node_record(
             cx,
             None,
             tree,
@@ -1397,12 +1452,13 @@ fn flatten_element<'gc>(
             false,
             info,
         );
+        return (idx, None);
     }
 
     // O(1) clean sibling check (mirrors `Walk::restyle_element`).
     if flags.is_clean() && mode == Mode::Clean && has_existing_style {
         let is_empty = node_is_empty(cx, element);
-        return push_node_record(
+        let idx = push_node_record(
             cx,
             None,
             tree,
@@ -1415,6 +1471,7 @@ fn flatten_element<'gc>(
             false,
             info,
         );
+        return (idx, None);
     }
 
     let subtree = mode == Mode::Subtree || flags.contains(StyleFlags::NEEDS_STYLE_RECALC);
@@ -1489,12 +1546,7 @@ fn flatten_element<'gc>(
         info,
     );
 
-    if descend {
-        flatten_children(cx, token, tree, nodes, element, idx, child_mode, info);
-        let end = u32::try_from(tree.len()).expect("FlatTree under 2^32 nodes");
-        tree.subtree_size[idx as usize] = end.saturating_sub(idx);
-    }
-    idx
+    (idx, descend.then_some(child_mode))
 }
 
 #[expect(
@@ -1988,12 +2040,18 @@ pub(crate) fn run_parallel_style(
         shared,
         scratches,
         tree.scope_parent_idx,
-        &parents,
+        parents,
         mode,
         tree.work_start,
         outputs,
+        0,
     );
 }
+
+/// Cap on nested multi-chunk rayon fan-out levels so pathological deep comb
+/// trees (`chunks.len() > 1` at every depth) fall back to the iterative
+/// sequential walker before threatening worker stack limits.
+const MAX_PARALLEL_FANOUT_DEPTH: u32 = 32;
 
 /// Represents one contiguous slice of `outputs` covering either a batch of
 /// consecutive small sibling subtrees or one large child subtree.
@@ -2065,9 +2123,9 @@ fn partition_sibling_chunks<'o>(
 }
 
 /// Main-thread entry and spine descent: handles small slices and single large
-/// child spines inline without waking workers, and fans out multi-chunk levels
-/// via `pool.in_place_scope` + shared work-stealing queue so `CrRendererMain`
-/// and `StyleWorker1..N-1` dynamically share all chunks.
+/// child spines iteratively inline without waking workers, and fans out
+/// multi-chunk levels via `pool.in_place_scope` + shared work-stealing queue
+/// so `CrRendererMain` and `StyleWorker1..N-1` dynamically share all chunks.
 #[expect(
     clippy::too_many_arguments,
     reason = "main-thread parallel dispatcher threads pool, tree, shared state, and output slice"
@@ -2078,95 +2136,114 @@ fn parallel_restyle_children_on_main(
     tree: &FlatTree,
     shared: &ParallelShared<'_>,
     scratches: &[Mutex<WorkerScratch>],
-    parent_idx: u32,
-    parents: &ParallelParents,
-    mode: Mode,
-    slice_start_node: u32,
-    outputs: &mut [StyleOutput],
+    mut parent_idx: u32,
+    mut parents: ParallelParents,
+    mut mode: Mode,
+    mut slice_start_node: u32,
+    mut outputs: &mut [StyleOutput],
+    depth: u32,
 ) {
-    let first_child = tree.first_child[parent_idx as usize];
-    if first_child == NONE_IDX || outputs.is_empty() {
-        return;
-    }
+    let mut matched_rules = [
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    ];
+    loop {
+        let first_child = tree.first_child[parent_idx as usize];
+        if first_child == NONE_IDX || outputs.is_empty() {
+            return;
+        }
 
-    if outputs.len() < PARALLEL_SPLIT_MIN {
-        let mut guard = acquire_scratch(scratches);
-        guard.touched = true;
-        guard.sync_bloom_to(tree, parent_idx);
-        let mut matched_rules = [
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        ];
-        restyle_siblings_sequential(
-            tree,
-            shared,
-            &mut guard,
-            &mut matched_rules,
-            first_child,
-            usize::MAX,
-            parents,
-            mode,
-            slice_start_node,
-            outputs,
-        );
-        return;
-    }
+        if outputs.len() < PARALLEL_SPLIT_MIN || depth >= MAX_PARALLEL_FANOUT_DEPTH {
+            let mut guard = acquire_scratch(scratches);
+            guard.touched = true;
+            guard.sync_bloom_to(tree, parent_idx);
+            restyle_siblings_sequential(
+                tree,
+                shared,
+                &mut guard,
+                &mut matched_rules,
+                first_child,
+                usize::MAX,
+                &parents,
+                mode,
+                slice_start_node,
+                outputs,
+            );
+            return;
+        }
 
-    let mut chunks = partition_sibling_chunks(tree, first_child, slice_start_node, outputs);
+        let mut chunks = partition_sibling_chunks(tree, first_child, slice_start_node, outputs);
 
-    // Single large child spine (e.g. `<body>` -> `<div id="app">` -> `<ul>`):
-    // descend inline on `CrRendererMain` without waking background workers.
-    if chunks.len() == 1 {
-        let chunk = &mut chunks[0];
-        if chunk.count == 1 && chunk.total_nodes >= PARALLEL_SPLIT_MIN {
-            parallel_restyle_single_large_on_main(
+        // Single large child spine (e.g. `<body>` -> `<div id="app">` -> `<ul>`,
+        // or a 10,000-deep chain): descend iteratively on `CrRendererMain`
+        // without waking background workers or growing the call stack.
+        if chunks.len() == 1 && chunks[0].count == 1 && chunks[0].total_nodes >= PARALLEL_SPLIT_MIN
+        {
+            let chunk = chunks.pop().expect("chunks has length 1");
+            let idx = chunk.first_child;
+            debug_assert_eq!(idx, chunk.slice_start_node);
+            let (head, child_outputs) = chunk.outputs.split_at_mut(1);
+            let descend = {
+                let mut guard = acquire_scratch(scratches);
+                guard.touched = true;
+                guard.sync_bloom_to(tree, parent_idx);
+                style_single_node(
+                    tree,
+                    shared,
+                    &mut guard,
+                    &mut matched_rules,
+                    idx,
+                    &parents,
+                    mode,
+                    &mut head[0],
+                )
+            };
+            if let Some((child_parents, below_mode)) = descend {
+                parent_idx = idx;
+                parents = child_parents;
+                mode = below_mode;
+                slice_start_node = idx.saturating_add(1);
+                outputs = child_outputs;
+                continue;
+            }
+            return;
+        }
+
+        let next_depth = depth.saturating_add(1);
+        let spawn_count = num_threads
+            .saturating_sub(1)
+            .min(chunks.len().saturating_sub(1));
+        // Reverse so `Vec::pop()` serves chunks in DFS left-to-right order.
+        chunks.reverse();
+        let queue = Mutex::new(chunks);
+
+        pool.in_place_scope(|scope| {
+            for _ in 0..spawn_count {
+                scope.spawn(|_| {
+                    drain_chunk_queue_worker(
+                        &queue, tree, shared, scratches, parent_idx, &parents, mode, next_depth,
+                    );
+                });
+            }
+            drain_chunk_queue_main(
                 pool,
                 num_threads,
+                &queue,
                 tree,
                 shared,
                 scratches,
                 parent_idx,
-                chunk.first_child,
-                parents,
+                &parents,
                 mode,
-                chunk.slice_start_node,
-                chunk.outputs,
+                next_depth,
             );
-            return;
-        }
+        });
+        return;
     }
-
-    let spawn_count = num_threads
-        .saturating_sub(1)
-        .min(chunks.len().saturating_sub(1));
-    // Reverse so `Vec::pop()` serves chunks in DFS left-to-right order.
-    chunks.reverse();
-    let queue = Mutex::new(chunks);
-
-    pool.in_place_scope(|scope| {
-        for _ in 0..spawn_count {
-            scope.spawn(|_| {
-                drain_chunk_queue_worker(
-                    &queue, tree, shared, scratches, parent_idx, parents, mode,
-                );
-            });
-        }
-        drain_chunk_queue_main(
-            pool,
-            num_threads,
-            &queue,
-            tree,
-            shared,
-            scratches,
-            parent_idx,
-            parents,
-            mode,
-        );
-    });
 }
 
 #[expect(
@@ -2185,6 +2262,7 @@ fn parallel_restyle_single_large_on_main(
     mode: Mode,
     slice_start_node: u32,
     outputs: &mut [StyleOutput],
+    depth: u32,
 ) {
     debug_assert_eq!(idx, slice_start_node);
     let (head, child_outputs) = outputs.split_at_mut(1);
@@ -2219,10 +2297,11 @@ fn parallel_restyle_single_large_on_main(
             shared,
             scratches,
             idx,
-            &child_parents,
+            child_parents,
             below_mode,
             idx.saturating_add(1),
             child_outputs,
+            depth,
         );
     }
 }
@@ -2241,6 +2320,7 @@ fn drain_chunk_queue_main<'o>(
     parent_idx: u32,
     parents: &ParallelParents,
     mode: Mode,
+    depth: u32,
 ) {
     let mut matched_rules = [
         Vec::new(),
@@ -2267,6 +2347,7 @@ fn drain_chunk_queue_main<'o>(
                 mode,
                 chunk.slice_start_node,
                 chunk.outputs,
+                depth,
             );
         } else {
             let mut guard = acquire_scratch(scratches);
@@ -2288,6 +2369,10 @@ fn drain_chunk_queue_main<'o>(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "worker work-stealing drain loop reuses matched_rules buffers across chunks"
+)]
 fn drain_chunk_queue_worker<'o>(
     queue: &Mutex<Vec<SiblingChunk<'o>>>,
     tree: &FlatTree,
@@ -2296,6 +2381,7 @@ fn drain_chunk_queue_worker<'o>(
     parent_idx: u32,
     parents: &ParallelParents,
     mode: Mode,
+    depth: u32,
 ) {
     let mut matched_rules = [
         Vec::new(),
@@ -2320,6 +2406,7 @@ fn drain_chunk_queue_worker<'o>(
                 mode,
                 chunk.slice_start_node,
                 chunk.outputs,
+                depth,
             );
         } else {
             let mut guard = acquire_scratch(scratches);
@@ -2343,113 +2430,133 @@ fn drain_chunk_queue_worker<'o>(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "recursive worker parallel dispatcher passes immutable tree/shared state and disjoint output slice"
+    reason = "worker parallel dispatcher passes immutable tree/shared state and disjoint output slice"
 )]
 fn parallel_restyle_children(
     tree: &FlatTree,
     shared: &ParallelShared<'_>,
     scratches: &[Mutex<WorkerScratch>],
-    parent_idx: u32,
-    parents: &ParallelParents,
-    mode: Mode,
-    slice_start_node: u32,
-    outputs: &mut [StyleOutput],
+    mut parent_idx: u32,
+    mut parents: ParallelParents,
+    mut mode: Mode,
+    mut slice_start_node: u32,
+    mut outputs: &mut [StyleOutput],
+    depth: u32,
 ) {
-    let first_child = tree.first_child[parent_idx as usize];
-    if first_child == NONE_IDX || outputs.is_empty() {
-        return;
-    }
-
-    if outputs.len() < PARALLEL_SPLIT_MIN {
-        let mut guard = acquire_scratch(scratches);
-        guard.touched = true;
-        guard.sync_bloom_to(tree, parent_idx);
-        let mut matched_rules = [
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        ];
-        restyle_siblings_sequential(
-            tree,
-            shared,
-            &mut guard,
-            &mut matched_rules,
-            first_child,
-            usize::MAX,
-            parents,
-            mode,
-            slice_start_node,
-            outputs,
-        );
-        return;
-    }
-
-    let mut chunks = partition_sibling_chunks(tree, first_child, slice_start_node, outputs);
-
-    if chunks.len() == 1 {
-        let chunk = &mut chunks[0];
-        if chunk.count == 1 && chunk.total_nodes >= PARALLEL_SPLIT_MIN {
-            parallel_restyle_single_large(
-                tree,
-                shared,
-                scratches,
-                parent_idx,
-                chunk.first_child,
-                parents,
-                mode,
-                chunk.slice_start_node,
-                chunk.outputs,
-            );
+    let mut matched_rules = [
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    ];
+    loop {
+        let first_child = tree.first_child[parent_idx as usize];
+        if first_child == NONE_IDX || outputs.is_empty() {
             return;
         }
-    }
 
-    chunks.par_iter_mut().for_each(|chunk| {
-        if chunk.count == 1 && chunk.total_nodes >= PARALLEL_SPLIT_MIN {
-            parallel_restyle_single_large(
-                tree,
-                shared,
-                scratches,
-                parent_idx,
-                chunk.first_child,
-                parents,
-                mode,
-                chunk.slice_start_node,
-                chunk.outputs,
-            );
-        } else {
+        if outputs.len() < PARALLEL_SPLIT_MIN || depth >= MAX_PARALLEL_FANOUT_DEPTH {
             let mut guard = acquire_scratch(scratches);
             guard.touched = true;
             guard.sync_bloom_to(tree, parent_idx);
-            let mut matched_rules = [
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-            ];
             restyle_siblings_sequential(
                 tree,
                 shared,
                 &mut guard,
                 &mut matched_rules,
-                chunk.first_child,
-                chunk.count,
-                parents,
+                first_child,
+                usize::MAX,
+                &parents,
                 mode,
-                chunk.slice_start_node,
-                chunk.outputs,
+                slice_start_node,
+                outputs,
             );
+            return;
         }
-    });
+
+        let mut chunks = partition_sibling_chunks(tree, first_child, slice_start_node, outputs);
+
+        if chunks.len() == 1 && chunks[0].count == 1 && chunks[0].total_nodes >= PARALLEL_SPLIT_MIN
+        {
+            let chunk = chunks.pop().expect("chunks has length 1");
+            let idx = chunk.first_child;
+            debug_assert_eq!(idx, chunk.slice_start_node);
+            let (head, child_outputs) = chunk.outputs.split_at_mut(1);
+            let descend = {
+                let mut guard = acquire_scratch(scratches);
+                guard.touched = true;
+                guard.sync_bloom_to(tree, parent_idx);
+                style_single_node(
+                    tree,
+                    shared,
+                    &mut guard,
+                    &mut matched_rules,
+                    idx,
+                    &parents,
+                    mode,
+                    &mut head[0],
+                )
+            };
+            if let Some((child_parents, below_mode)) = descend {
+                parent_idx = idx;
+                parents = child_parents;
+                mode = below_mode;
+                slice_start_node = idx.saturating_add(1);
+                outputs = child_outputs;
+                continue;
+            }
+            return;
+        }
+
+        let next_depth = depth.saturating_add(1);
+        chunks.par_iter_mut().for_each(|chunk| {
+            if chunk.count == 1 && chunk.total_nodes >= PARALLEL_SPLIT_MIN {
+                parallel_restyle_single_large(
+                    tree,
+                    shared,
+                    scratches,
+                    parent_idx,
+                    chunk.first_child,
+                    &parents,
+                    mode,
+                    chunk.slice_start_node,
+                    chunk.outputs,
+                    next_depth,
+                );
+            } else {
+                let mut guard = acquire_scratch(scratches);
+                guard.touched = true;
+                guard.sync_bloom_to(tree, parent_idx);
+                let mut matched_rules = [
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                ];
+                restyle_siblings_sequential(
+                    tree,
+                    shared,
+                    &mut guard,
+                    &mut matched_rules,
+                    chunk.first_child,
+                    chunk.count,
+                    &parents,
+                    mode,
+                    chunk.slice_start_node,
+                    chunk.outputs,
+                );
+            }
+        });
+        return;
+    }
 }
 
 /// Styles one large node `idx` under a short scratch lock (dropped BEFORE
-/// recursing), then dispatches `idx`'s children in parallel if it descended.
+/// descending), then dispatches `idx`'s children in parallel if it descended.
 #[expect(
     clippy::too_many_arguments,
     reason = "single-node spine step hands off child slice to parallel dispatcher"
@@ -2464,6 +2571,7 @@ fn parallel_restyle_single_large(
     mode: Mode,
     slice_start_node: u32,
     outputs: &mut [StyleOutput],
+    depth: u32,
 ) {
     debug_assert_eq!(idx, slice_start_node);
     let (head, child_outputs) = outputs.split_at_mut(1);
@@ -2496,10 +2604,11 @@ fn parallel_restyle_single_large(
             shared,
             scratches,
             idx,
-            &child_parents,
+            child_parents,
             below_mode,
             idx.saturating_add(1),
             child_outputs,
+            depth,
         );
     }
 }
@@ -2525,7 +2634,7 @@ fn acquire_scratch(scratches: &[Mutex<WorkerScratch>]) -> std::sync::MutexGuard<
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "sequential leaf work-unit walk reuses worker scratch and matched_rules buffers"
+    reason = "iterative sequential DFS preorder walk reuses worker scratch, bloom stack, and matched_rules buffers"
 )]
 fn restyle_siblings_sequential<'s>(
     tree: &FlatTree,
@@ -2539,73 +2648,68 @@ fn restyle_siblings_sequential<'s>(
     slice_start_node: u32,
     outputs: &mut [StyleOutput],
 ) {
-    let mut child = first_child;
-    let mut seen = 0usize;
-    while child != NONE_IDX && seen < max_siblings {
-        let offset = child.saturating_sub(slice_start_node) as usize;
-        let size = tree.subtree_size[child as usize] as usize;
-        let sub_slice = &mut outputs[offset..offset.saturating_add(size)];
-        restyle_subtree_sequential(
+    struct SeqFrame {
+        next_child: u32,
+        remaining: usize,
+        parents: ParallelParents,
+        mode: Mode,
+        pushed_bloom: bool,
+    }
+
+    if first_child == NONE_IDX || max_siblings == 0 || outputs.is_empty() {
+        return;
+    }
+    #[cfg(debug_assertions)]
+    let initial_bloom_depth = scratch.bloom_path.len();
+    let mut stack: SmallVec<[SeqFrame; 32]> = smallvec::smallvec![SeqFrame {
+        next_child: first_child,
+        remaining: max_siblings,
+        parents: parents.clone(),
+        mode,
+        pushed_bloom: false,
+    }];
+
+    while let Some(frame) = stack.last_mut() {
+        if frame.next_child == NONE_IDX || frame.remaining == 0 {
+            let finished = stack.pop().expect("non-empty sequential restyle stack");
+            if finished.pushed_bloom {
+                scratch.bloom.pop();
+                scratch.bloom_path.pop();
+            }
+            continue;
+        }
+        let idx = frame.next_child;
+        frame.next_child = tree.next_sibling[idx as usize];
+        frame.remaining = frame.remaining.saturating_sub(1);
+
+        let out_idx = idx.saturating_sub(slice_start_node) as usize;
+        let descend = style_single_node(
             tree,
             shared,
             scratch,
             matched_rules,
-            child,
-            parents,
-            mode,
-            sub_slice,
+            idx,
+            &frame.parents,
+            frame.mode,
+            &mut outputs[out_idx],
         );
-        child = tree.next_sibling[child as usize];
-        seen = seen.saturating_add(1);
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "sequential DFS preorder walk reuses worker scratch and bloom stack"
-)]
-fn restyle_subtree_sequential<'s>(
-    tree: &FlatTree,
-    shared: &ParallelShared<'s>,
-    scratch: &mut WorkerScratch,
-    matched_rules: &mut [Vec<Block<'s>>; 6],
-    idx: u32,
-    parents: &ParallelParents,
-    mode: Mode,
-    outputs: &mut [StyleOutput],
-) {
-    let (head, child_outputs) = outputs.split_at_mut(1);
-    let descend = style_single_node(
-        tree,
-        shared,
-        scratch,
-        matched_rules,
-        idx,
-        parents,
-        mode,
-        &mut head[0],
-    );
-    if let Some((child_parents, below_mode)) = descend {
-        let first_child = tree.first_child[idx as usize];
-        if first_child != NONE_IDX && !child_outputs.is_empty() {
-            push_flat_bloom(&mut scratch.bloom, tree, idx);
-            scratch.bloom_path.push(idx);
-            restyle_siblings_sequential(
-                tree,
-                shared,
-                scratch,
-                matched_rules,
-                first_child,
-                usize::MAX,
-                &child_parents,
-                below_mode,
-                idx.saturating_add(1),
-                child_outputs,
-            );
-            scratch.bloom.pop();
-            scratch.bloom_path.pop();
+        if let Some((child_parents, below_mode)) = descend {
+            let child_first = tree.first_child[idx as usize];
+            if child_first != NONE_IDX && tree.subtree_size[idx as usize] > 1 {
+                push_flat_bloom(&mut scratch.bloom, tree, idx);
+                scratch.bloom_path.push(idx);
+                stack.push(SeqFrame {
+                    next_child: child_first,
+                    remaining: usize::MAX,
+                    parents: child_parents,
+                    mode: below_mode,
+                    pushed_bloom: true,
+                });
+            }
         }
     }
+    debug_assert_eq!(scratch.bloom_path.len(), initial_bloom_depth);
+    debug_assert_eq!(scratch.bloom.depth(), initial_bloom_depth);
 }
 
 /// Evaluates one `FlatTree` node into `out_slot`, returning `Some((child_parents,

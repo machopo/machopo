@@ -992,3 +992,25 @@ fn style_query_parallel_pool_falls_back_cleanly_while_non_style_stays_parallel()
         "pages without @container style() must keep parallel StylePool path"
     );
 }
+
+#[test]
+fn active_container_is_popped_before_following_sibling() {
+    let mut page = Page::new(
+        "<style>\
+           #box { container-name: card; --flag: on; }\
+           #inside, #sibling { color: rgb(1, 0, 0); }\
+           @container card style(--flag: on) {\
+             #inside { color: rgb(0, 128, 0); }\
+             #sibling { color: rgb(255, 0, 0); }\
+           }\
+         </style>\
+         <div id=box><div id=inside></div></div>\
+         <div id=sibling></div>",
+    );
+    assert_eq!(color_rgb(&page.style("inside")), (0, 128, 0));
+    assert_eq!(
+        color_rgb(&page.style("sibling")),
+        (1, 0, 0),
+        "container state must be popped when leaving #box before styling #sibling"
+    );
+}

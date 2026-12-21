@@ -77,3 +77,33 @@ fn lengths_past_any_float() {
     );
     assert_eq!(rgb(&pixels, width, 25, 25), [0, 128, 0]);
 }
+
+/// A 10,000-deep `display: none` DOM chain (Blink's `dom/deep-tree-clonenode`)
+/// cloned, compared, appended, and styled in a real renderer without
+/// overflowing the call stack.
+#[test]
+fn deep_hidden_tree_clone_and_append() {
+    let (pixels, width) = render(
+        "deep-tree-clonenode",
+        "<!DOCTYPE html>\
+         <style>html,body{margin:0}#badge{width:50px;height:50px;background:rgb(255,0,0)}</style>\
+         <div id='badge'></div>\
+         <div id='source' style='display:none'><div></div></div>\
+         <div id='destination' style='display:none'></div>\
+         <script>\
+         const sourceEl = document.getElementById('source').firstElementChild;\
+         const destinationEl = document.getElementById('destination');\
+         let p = sourceEl;\
+         for (let i = 0; i < 10000; i++) p = p.appendChild(document.createElement('span'));\
+         const cloned = sourceEl.cloneNode(true);\
+         const equal = sourceEl.isEqualNode(cloned);\
+         destinationEl.appendChild(cloned);\
+         if (sourceEl.querySelectorAll('span').length === 10000\
+             && destinationEl.querySelectorAll('span').length === 10000\
+             && equal) {\
+           document.getElementById('badge').style.background = 'rgb(0,128,0)';\
+         }\
+         </script>",
+    );
+    assert_eq!(rgb(&pixels, width, 25, 25), [0, 128, 0]);
+}

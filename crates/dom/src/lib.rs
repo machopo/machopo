@@ -3090,24 +3090,22 @@ impl<'gc> Cx<'_, 'gc> {
                 // On through the host only at a fragment: out of the way
                 // of the walk (a read of its kind at the root).
                 None if self.kind(at) == NodeKind::DocumentFragment => {
-                    return self.is_host_including_ancestor_of_host(ancestor, at);
+                    match self.fragment_host(at) {
+                        Some(host) => at = host,
+                        None => return false,
+                    }
                 }
                 None => return false,
             }
         }
     }
 
-    /// `is_host_including_inclusive_ancestor` on from `root`'s host.
+    /// `root`'s shadow or template host, if it is a fragment with one.
     #[cold]
     #[inline(never)]
-    fn is_host_including_ancestor_of_host(
-        &self,
-        ancestor: NodeRef<'gc>,
-        root: NodeRef<'gc>,
-    ) -> bool {
+    fn fragment_host(&self, root: NodeRef<'gc>) -> Option<NodeRef<'gc>> {
         self.shadow_host(root)
             .or_else(|| self.template_content_host(root))
-            .is_some_and(|host| self.is_host_including_inclusive_ancestor(ancestor, host))
     }
 
     /// `adoptNode`'s: `node` taken out of its parent, and DOM's "adopt"
@@ -3135,29 +3133,143 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
-    /// `adopt`'s walk of `root`'s tree: the shadow trees of its hosts too,
-    /// whose nodes keep their shadow root as their owner (their document
-    /// is the shadow root's); each custom element's `adoptedCallback`.
+    /// `adopt`'s walk of `root`'s tree: the shadow trees of its hosts and
+    /// template contents too, iteratively so deeply nested trees cannot
+    /// overflow the call stack. Shadow-tree nodes keep their shadow root as
+    /// their owner (their document is the shadow root's); each custom element
+    /// gets its `adoptedCallback`.
     fn adopt_tree(&self, root: NodeRef<'gc>, old: NodeRef<'gc>, document: NodeRef<'gc>) {
-        self.for_each_inclusive_descendant(root, |at| {
-            if at.scope.get() & shadow::IN_SHADOW_TREE == 0 {
-                at.owner.set(self.gc, Some(document));
+        enum Finish<'gc> {
+            Root,
+            Template {
+                old: NodeRef<'gc>,
+                document: NodeRef<'gc>,
+            },
+            Shadow {
+                shadow: NodeRef<'gc>,
+                old: NodeRef<'gc>,
+                document: NodeRef<'gc>,
+            },
+        }
+        struct Frame<'gc> {
+            root: NodeRef<'gc>,
+            at: NodeRef<'gc>,
+            old: NodeRef<'gc>,
+            document: NodeRef<'gc>,
+            after_template: bool,
+            after_shadow: bool,
+            finish: Finish<'gc>,
+        }
+
+        let mut frame = Frame {
+            root,
+            at: root,
+            old,
+            document,
+            after_template: false,
+            after_shadow: false,
+            finish: Finish::Root,
+        };
+        let mut stack: Vec<Frame<'gc>> = Vec::new();
+        loop {
+            if !frame.after_template && !frame.after_shadow {
+                let at = frame.at;
+                if at.scope.get() & shadow::IN_SHADOW_TREE == 0 {
+                    at.owner.set(self.gc, Some(frame.document));
+                }
+                if self.is_custom_element(at) {
+                    self.enqueue_callback_reaction(
+                        at,
+                        CallbackArgs::Adopted(frame.old, frame.document),
+                    );
+                }
+                self.adopt_attr_nodes(at, frame.document);
+                self.image_adopted(at);
+                self.link_adopted(at);
+                if let Some(content) = self.template_content(at) {
+                    let tpl_old = self.document_of(content);
+                    let tpl_doc = self.template_document(frame.document);
+                    if !Gc::ptr_eq(tpl_old, tpl_doc) {
+                        frame.after_template = true;
+                        stack.push(frame);
+                        frame = Frame {
+                            root: content,
+                            at: content,
+                            old: tpl_old,
+                            document: tpl_doc,
+                            after_template: false,
+                            after_shadow: false,
+                            finish: Finish::Template {
+                                old: tpl_old,
+                                document: tpl_doc,
+                            },
+                        };
+                        continue;
+                    }
+                }
             }
-            if self.is_custom_element(at) {
-                self.enqueue_callback_reaction(at, CallbackArgs::Adopted(old, document));
+            if !frame.after_shadow
+                && let Some(shadow) = self.shadow_root(frame.at)
+            {
+                let (old, document) = (frame.old, frame.document);
+                frame.after_shadow = true;
+                stack.push(frame);
+                frame = Frame {
+                    root: shadow,
+                    at: shadow,
+                    old,
+                    document,
+                    after_template: false,
+                    after_shadow: false,
+                    finish: Finish::Shadow {
+                        shadow,
+                        old,
+                        document,
+                    },
+                };
+                continue;
             }
-            self.adopt_attr_nodes(at, document);
-            self.image_adopted(at);
-            self.link_adopted(at);
-            if let Some(content) = self.template_content(at) {
-                self.adopt(content, self.template_document(document));
+            if let Some(next) = self.next_in_subtree(frame.at, frame.root) {
+                frame.at = next;
+                frame.after_template = false;
+                frame.after_shadow = false;
+                continue;
             }
-            if let Some(shadow) = self.shadow_root(at) {
-                self.adopt_tree(shadow, old, document);
-                // In its new document by now.
-                self.shadow_root_adopted(shadow, old, document);
+            match frame.finish {
+                Finish::Root => return,
+                Finish::Template { old, document } => {
+                    self.collections_children_changed();
+                    if self.has_seen_live() {
+                        self.live_adopted(old, document);
+                    }
+                }
+                Finish::Shadow {
+                    shadow,
+                    old,
+                    document,
+                } => {
+                    // In its new document by now.
+                    self.shadow_root_adopted(shadow, old, document);
+                }
             }
-        });
+            frame = stack.pop().expect("sub-frame has parent frame");
+        }
+    }
+
+    /// The node after `current` in tree order within `root`'s inclusive subtree.
+    #[inline]
+    fn next_in_subtree(&self, current: NodeRef<'gc>, root: NodeRef<'gc>) -> Option<NodeRef<'gc>> {
+        // Down, else across, else up and across, never past `root`.
+        self.first_child(current).or_else(|| {
+            let mut up = Some(current);
+            while let Some(from) = up.filter(|from| !Gc::ptr_eq(*from, root)) {
+                if let Some(next) = self.next_sibling(from) {
+                    return Some(next);
+                }
+                up = self.parent(from);
+            }
+            None
+        })
     }
 
     /// `f` of `root` and its descendants, in tree order.
@@ -3165,17 +3277,7 @@ impl<'gc> Cx<'_, 'gc> {
         let mut at = Some(root);
         while let Some(current) = at {
             f(current);
-            // Down, else across, else up and across, never past `root`.
-            at = self.first_child(current).or_else(|| {
-                let mut up = Some(current);
-                while let Some(from) = up.filter(|from| !Gc::ptr_eq(*from, root)) {
-                    if let Some(next) = self.next_sibling(from) {
-                        return Some(next);
-                    }
-                    up = self.parent(from);
-                }
-                None
-            });
+            at = self.next_in_subtree(current, root);
         }
     }
 
@@ -3917,17 +4019,10 @@ impl<'gc> Cx<'_, 'gc> {
         Persistent::new(self.gc, node)
     }
 
-    /// DOM's "clone a node": a copy of `node` in `document` (its node
-    /// document if none), with its attributes or data; its descendants too
-    /// if `deep`, and a template's contents (HTML's cloning steps).
-    pub fn clone_node(
-        &self,
-        node: NodeRef<'gc>,
-        document: Option<NodeRef<'gc>>,
-        deep: bool,
-    ) -> NodeRef<'gc> {
-        let document = document.unwrap_or_else(|| self.document_of(node));
-        let copy = match self.kind(node) {
+    /// Shallow clone of a single node into `document`, without children,
+    /// template contents, or clonable shadow roots.
+    fn clone_shallow(&self, node: NodeRef<'gc>, document: NodeRef<'gc>) -> NodeRef<'gc> {
+        match self.kind(node) {
             NodeKind::Document => {
                 let copy = self.create_document(self.is_html_document(node));
                 self.set_document_relevant_window(copy, self.document_relevant_window(node));
@@ -3990,17 +4085,6 @@ impl<'gc> Cx<'_, 'gc> {
                 self.script_cloned(node, copy);
                 self.csp_cloned(node, copy);
                 self.option_cloned(node, copy);
-                if deep
-                    && let (Some(from), Some(to)) =
-                        (self.template_content(node), self.template_content(copy))
-                {
-                    let mut child = self.first_child(from);
-                    while let Some(at) = child {
-                        let cloned = self.clone_node(at, Some(self.document_of(to)), true);
-                        self.link(to, cloned, None);
-                        child = self.next_sibling(at);
-                    }
-                }
                 copy
             }
             NodeKind::Text => {
@@ -4018,28 +4102,174 @@ impl<'gc> Cx<'_, 'gc> {
                 &self.target(node).expect("a target").to_str(),
                 &self.data(node).expect("data").to_str(),
             ),
+        }
+    }
+
+    /// DOM's "clone a node": a copy of `node` in `document` (its node
+    /// document if none), with its attributes or data; its descendants too
+    /// if `deep`, and a template's contents (HTML's cloning steps).
+    ///
+    /// Walks iteratively by pointer-chasing `(orig, copy)` so deep trees
+    /// (10,000+ levels) use O(1) call stack and allocate a heap stack only
+    /// across `<template>` contents or clonable shadow roots.
+    pub fn clone_node(
+        &self,
+        node: NodeRef<'gc>,
+        document: Option<NodeRef<'gc>>,
+        deep: bool,
+    ) -> NodeRef<'gc> {
+        #[derive(Clone, Copy)]
+        enum Phase {
+            Enter,
+            AfterTemplate,
+            AfterChildren,
+            AfterShadow,
+        }
+        enum Finish<'gc> {
+            Done,
+            TemplateSibling { to: NodeRef<'gc> },
+            ShadowSibling { shadow_copy: NodeRef<'gc> },
+        }
+        struct Task<'gc> {
+            root_orig: NodeRef<'gc>,
+            cur_orig: NodeRef<'gc>,
+            cur_copy: NodeRef<'gc>,
+            doc: NodeRef<'gc>,
+            deep: bool,
+            phase: Phase,
+            finish: Finish<'gc>,
+        }
+
+        let document = document.unwrap_or_else(|| self.document_of(node));
+        let root_copy = self.clone_shallow(node, document);
+        if !deep && self.shadow_root(node).is_none() {
+            return root_copy;
+        }
+        let mut task = Task {
+            root_orig: node,
+            cur_orig: node,
+            cur_copy: root_copy,
+            doc: self.document_of(root_copy),
+            deep,
+            phase: Phase::Enter,
+            finish: Finish::Done,
         };
-        if deep {
-            let copy_document = self.document_of(copy);
-            let mut child = self.first_child(node);
-            while let Some(at) = child {
-                let cloned = self.clone_node(at, Some(copy_document), true);
-                self.link(copy, cloned, None);
-                child = self.next_sibling(at);
+        let mut stack: Vec<Task<'gc>> = Vec::new();
+        loop {
+            match task.phase {
+                Phase::Enter => {
+                    if task.deep
+                        && self.kind(task.cur_orig) == NodeKind::Element
+                        && let (Some(from), Some(to)) = (
+                            self.template_content(task.cur_orig),
+                            self.template_content(task.cur_copy),
+                        )
+                        && let Some(first) = self.first_child(from)
+                    {
+                        let to_doc = self.document_of(to);
+                        let first_copy = self.clone_shallow(first, to_doc);
+                        self.link(to, first_copy, None);
+                        task.phase = Phase::AfterTemplate;
+                        stack.push(task);
+                        task = Task {
+                            root_orig: first,
+                            cur_orig: first,
+                            cur_copy: first_copy,
+                            doc: to_doc,
+                            deep: true,
+                            phase: Phase::Enter,
+                            finish: Finish::TemplateSibling { to },
+                        };
+                        continue;
+                    }
+                    task.phase = Phase::AfterTemplate;
+                }
+                Phase::AfterTemplate => {
+                    if task.deep
+                        && let Some(first) = self.first_child(task.cur_orig)
+                    {
+                        let first_copy = self.clone_shallow(first, task.doc);
+                        self.link(task.cur_copy, first_copy, None);
+                        task.cur_orig = first;
+                        task.cur_copy = first_copy;
+                        task.phase = Phase::Enter;
+                        continue;
+                    }
+                    task.phase = Phase::AfterChildren;
+                }
+                Phase::AfterChildren => {
+                    // DOM's: a clonable shadow root comes with its host, deep or not.
+                    if let Some(shadow) = self.shadow_root(task.cur_orig)
+                        && let Some(init) =
+                            self.shadow_root_init(shadow).filter(|init| init.clonable)
+                    {
+                        let shadow_copy = self.attach_shadow(task.cur_copy, init);
+                        if let Some(first) = self.first_child(shadow) {
+                            let shadow_doc = self.document_of(shadow_copy);
+                            let first_copy = self.clone_shallow(first, shadow_doc);
+                            task.phase = Phase::AfterShadow;
+                            stack.push(task);
+                            task = Task {
+                                root_orig: first,
+                                cur_orig: first,
+                                cur_copy: first_copy,
+                                doc: shadow_doc,
+                                deep: true,
+                                phase: Phase::Enter,
+                                finish: Finish::ShadowSibling { shadow_copy },
+                            };
+                            continue;
+                        }
+                    }
+                    task.phase = Phase::AfterShadow;
+                }
+                Phase::AfterShadow => {
+                    if Gc::ptr_eq(task.cur_orig, task.root_orig) {
+                        match task.finish {
+                            Finish::Done => return root_copy,
+                            Finish::TemplateSibling { to } => {
+                                if let Some(next) = self.next_sibling(task.cur_orig) {
+                                    let next_copy = self.clone_shallow(next, task.doc);
+                                    self.link(to, next_copy, None);
+                                    task.root_orig = next;
+                                    task.cur_orig = next;
+                                    task.cur_copy = next_copy;
+                                    task.phase = Phase::Enter;
+                                    continue;
+                                }
+                            }
+                            Finish::ShadowSibling { shadow_copy } => {
+                                // Insert only after the child's own descendants are
+                                // linked so shadow scope propagation sees the whole subtree.
+                                self.insert(shadow_copy, task.cur_copy, None);
+                                if let Some(next) = self.next_sibling(task.cur_orig) {
+                                    let next_copy = self.clone_shallow(next, task.doc);
+                                    task.root_orig = next;
+                                    task.cur_orig = next;
+                                    task.cur_copy = next_copy;
+                                    task.phase = Phase::Enter;
+                                    continue;
+                                }
+                            }
+                        }
+                        task = stack.pop().expect("sub-task has parent task");
+                    } else if let Some(next) = self.next_sibling(task.cur_orig) {
+                        let parent_copy =
+                            self.parent(task.cur_copy).expect("cloned child has parent");
+                        let next_copy = self.clone_shallow(next, task.doc);
+                        self.link(parent_copy, next_copy, None);
+                        task.cur_orig = next;
+                        task.cur_copy = next_copy;
+                        task.phase = Phase::Enter;
+                    } else {
+                        task.cur_orig = self.parent(task.cur_orig).expect("descendant has parent");
+                        task.cur_copy = self
+                            .parent(task.cur_copy)
+                            .expect("cloned descendant has parent");
+                        task.phase = Phase::AfterChildren;
+                    }
+                }
             }
         }
-        // DOM's: a clonable shadow root comes with its host, deep or not.
-        if let Some(shadow) = self.shadow_root(node)
-            && let Some(init) = self.shadow_root_init(shadow).filter(|init| init.clonable)
-        {
-            let root = self.attach_shadow(copy, init);
-            let mut child = self.first_child(shadow);
-            while let Some(at) = child {
-                let cloned = self.clone_node(at, Some(self.document_of(root)), true);
-                self.insert(root, cloned, None);
-                child = self.next_sibling(at);
-            }
-        }
-        copy
     }
 }

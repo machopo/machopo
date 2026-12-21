@@ -658,3 +658,53 @@ fn pass1_pass2_decoupling_handles_subtree_earlier_slotted_and_block_slot_in_one_
         computed_style::StyleColor::Rgba(Color::rgb(7, 8, 9))
     );
 }
+
+/// Blink's `dom/deep-tree-clonenode` workload: 10,000 nested `<span>`s under
+/// `display: none` cloned and appended, plus descendant invalidation across
+/// all 10,000 levels on single-threaded `Walk` (Pass 1, Pass 2, and debug
+/// `assert_tree_style_clean`) without stack overflow.
+#[test]
+fn deep_tree_10000_restyles_and_invalidates_without_stack_overflow() {
+    const DEPTH: usize = 10_000;
+    let mut page = Page::new(
+        "<!doctype html><style>\
+         .accent span { color: rgb(1, 2, 3); }\
+         #leaf { font-size: 24px; }\
+         </style>\
+         <div id='source' style='display:none'><div id='inner'></div></div>\
+         <div id='destination' style='display:none'></div>",
+    );
+
+    page.with("inner", |cx, inner| {
+        let doc = cx.document_of(inner);
+        let mut parent = inner;
+        for level in 0..DEPTH {
+            let span = cx.create_element(doc, dom::QualName::html("span"));
+            if level + 1 == DEPTH {
+                cx.set_attribute(span, "id", "leaf");
+            }
+            cx.append_child(parent, span).unwrap();
+            parent = span;
+        }
+    });
+    page.recalc();
+    assert_eq!(page.style("leaf").font.size, 24.0);
+
+    // Clone the 10,000-deep tree and append into `#destination`, then recalc.
+    page.with("destination", |cx, dest| {
+        let doc = cx.document_of(dest);
+        let inner = cx.element_by_id(doc, "inner").expect("inner");
+        let cloned = cx.clone_node(inner, None, true);
+        cx.remove_attribute(cloned, "id");
+        cx.append_child(dest, cloned).unwrap();
+    });
+    page.recalc();
+
+    // Propagate an invalidation feature set down all 10,000 levels in Pass 1
+    // and restyle all 10,000 levels in Pass 2.
+    page.with("source", |cx, source| {
+        cx.set_attribute(source, "class", "accent");
+    });
+    page.recalc();
+    assert_eq!(page.style("leaf").color, Color::rgb(1, 2, 3));
+}

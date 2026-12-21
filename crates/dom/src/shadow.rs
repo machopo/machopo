@@ -636,14 +636,30 @@ impl<'gc> Cx<'_, 'gc> {
     #[cold]
     #[inline(never)]
     fn for_each_in_shadow_trees(&self, host: NodeRef<'gc>, f: &mut dyn FnMut(NodeRef<'gc>, bool)) {
-        let Some(root) = self.shadow_root(host) else {
+        let Some(mut root) = self.shadow_root(host) else {
             return;
         };
-        self.for_each_inclusive_descendant(root, |at| {
-            f(at, true);
-            if at.scope.get() & SHADOW_HOST != 0 {
-                self.for_each_in_shadow_trees(at, f);
+        let mut current = root;
+        let mut stack: Vec<(NodeRef<'gc>, NodeRef<'gc>)> = Vec::new();
+        loop {
+            f(current, true);
+            if current.scope.get() & SHADOW_HOST != 0
+                && let Some(nested) = self.shadow_root(current)
+            {
+                stack.push((root, current));
+                root = nested;
+                current = nested;
+                continue;
             }
-        });
+            let mut next = self.next_in_subtree(current, root);
+            while next.is_none() {
+                let Some((parent_root, resumed)) = stack.pop() else {
+                    return;
+                };
+                root = parent_root;
+                next = self.next_in_subtree(resumed, root);
+            }
+            current = next.expect("loop exits on None");
+        }
     }
 }

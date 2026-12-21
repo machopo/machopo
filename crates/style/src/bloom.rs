@@ -42,6 +42,11 @@ impl StyleBloom {
         }
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn depth(&self) -> usize {
+        self.pushed.len()
+    }
+
     #[inline(always)]
     fn slots(hash: u32) -> (usize, usize) {
         (

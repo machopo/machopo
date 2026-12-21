@@ -62,15 +62,11 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
-    /// DOM's "equals" (`isEqualNode`): the same kind and what it has of
-    /// its own (an element's name and its attributes, any order, by
-    /// namespace, local name and value; a doctype's ids; character data's
-    /// data), and equal children in order.
-    pub fn is_equal_node(&self, a: NodeRef<'gc>, b: NodeRef<'gc>) -> bool {
+    fn is_equal_node_shallow(&self, a: NodeRef<'gc>, b: NodeRef<'gc>) -> bool {
         if self.kind(a) != self.kind(b) {
             return false;
         }
-        let same = match self.kind(a) {
+        match self.kind(a) {
             NodeKind::DocumentType => self.doctype(a) == self.doctype(b),
             NodeKind::Element => {
                 let count = self.attribute_count(a);
@@ -102,19 +98,48 @@ impl<'gc> Cx<'_, 'gc> {
                     && self.attr_value_string(a) == self.attr_value_string(b)
             }
             NodeKind::Document | NodeKind::DocumentFragment => true,
-        };
-        if !same {
-            return false;
         }
-        let (mut x, mut y) = (self.first_child(a), self.first_child(b));
+    }
+
+    /// DOM's "equals" (`isEqualNode`): the same kind and what it has of
+    /// its own (an element's name and its attributes, any order, by
+    /// namespace, local name and value; a doctype's ids; character data's
+    /// data), and equal children in order.
+    pub fn is_equal_node(&self, a: NodeRef<'gc>, b: NodeRef<'gc>) -> bool {
+        if Gc::ptr_eq(a, b) {
+            return true;
+        }
+        let (mut cur_a, mut cur_b) = (a, b);
         loop {
-            match (x, y) {
-                (None, None) => return true,
-                (Some(p), Some(q)) if self.is_equal_node(p, q) => {
-                    x = self.next_sibling(p);
-                    y = self.next_sibling(q);
+            if !self.is_equal_node_shallow(cur_a, cur_b) {
+                return false;
+            }
+            match (self.first_child(cur_a), self.first_child(cur_b)) {
+                (Some(ca), Some(cb)) => {
+                    cur_a = ca;
+                    cur_b = cb;
+                    continue;
                 }
+                (None, None) => {}
                 _ => return false,
+            }
+            loop {
+                if Gc::ptr_eq(cur_a, a) {
+                    debug_assert!(Gc::ptr_eq(cur_b, b));
+                    return true;
+                }
+                match (self.next_sibling(cur_a), self.next_sibling(cur_b)) {
+                    (Some(na), Some(nb)) => {
+                        cur_a = na;
+                        cur_b = nb;
+                        break;
+                    }
+                    (None, None) => {
+                        cur_a = self.parent(cur_a).expect("descendant of a has parent");
+                        cur_b = self.parent(cur_b).expect("descendant of b has parent");
+                    }
+                    _ => return false,
+                }
             }
         }
     }

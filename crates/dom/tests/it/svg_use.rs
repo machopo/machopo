@@ -391,3 +391,30 @@ fn a_cycle_is_looked_for_up_to_the_first_element_outside_svg() {
         assert_eq!(shape(cx, user), "use->rect#d");
     });
 }
+
+#[test]
+fn deep_svg_use_subtree_copies_without_stack_overflow() {
+    const DEPTH: usize = 5_000;
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let svg = page(cx);
+        let root_g = add(cx, svg, "g", &[("id", "deep-g")]);
+        let mut parent = root_g;
+        for _ in 0..DEPTH {
+            parent = add(cx, parent, "g", &[]);
+        }
+        add(cx, parent, "rect", &[("id", "end-rect")]);
+        let user = add(cx, svg, "use", &[("href", "#deep-g")]);
+        cx.update_use_trees();
+
+        let sr = cx.user_agent_shadow_root(user).expect("use shadow root");
+        let mut at = cx.first_child(sr).expect("copied root g");
+        let mut levels = 0usize;
+        while let Some(child) = cx.first_child(at) {
+            at = child;
+            levels += 1;
+        }
+        assert_eq!(levels, DEPTH + 1);
+        assert_eq!(cx.node_name(at), "rect");
+    });
+}

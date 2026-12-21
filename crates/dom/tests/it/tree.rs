@@ -667,3 +667,167 @@ fn children_link_both_ways_after_every_removal() {
         }
     });
 }
+
+/// Deep trees (10,000 nested elements, matching Blink's `deep-tree-clonenode`)
+/// and deeply nested `<template>` / clonable shadow trees clone, compare with
+/// `isEqualNode`, adopt across documents, and survive GC without overflowing
+/// the call stack.
+#[test]
+fn deep_tree_clone_equal_adopt_and_gc_do_not_overflow_stack() {
+    const DEPTH: usize = 10_000;
+    const NESTED_BOUNDARIES: usize = 500;
+
+    let mut dom = Dom::new();
+    let (doc_root, other_doc_root, chain_root) = dom.mutate(|cx| {
+        let doc = cx.create_document(true);
+        let other_doc = cx.create_document(true);
+        let root = cx.create_element(doc, QualName::html("div"));
+        cx.append_child(doc, root).unwrap();
+
+        let mut parent = root;
+        for level in 0..DEPTH {
+            let span = cx.create_element(doc, QualName::html("span"));
+            if level == DEPTH / 2 {
+                let sib = cx.create_element(doc, QualName::html("em"));
+                cx.append_child(parent, sib).unwrap();
+            }
+            if level + 1 == DEPTH {
+                cx.set_attribute(span, "data-leaf", "yes");
+            }
+            cx.append_child(parent, span).unwrap();
+            parent = span;
+        }
+        (cx.root(doc), cx.root(other_doc), cx.root(root))
+    });
+
+    // Ensure GC marks a 10,000-deep tree without stack overflow.
+    dom.collect();
+
+    dom.mutate(|cx| {
+        let doc = doc_root.get(cx.gc);
+        let other_doc = other_doc_root.get(cx.gc);
+        let root = chain_root.get(cx.gc);
+
+        let copy = cx.clone_node(root, None, true);
+        assert!(cx.is_equal_node(root, copy));
+        assert!(cx.is_equal_node(root, root));
+
+        // Walk the cloned chain to verify exact depth, sibling order, and leaf attr.
+        let mut at = copy;
+        let mut levels = 0usize;
+        let mut saw_em = false;
+        while let Some(first) = cx.first_child(at) {
+            if cx.node_name(first) == "EM" {
+                saw_em = true;
+                at = cx.next_sibling(first).expect("span sibling after em");
+            } else {
+                at = first;
+            }
+            levels += 1;
+        }
+        assert_eq!(levels, DEPTH);
+        assert!(saw_em);
+        assert_eq!(cx.get_attribute(at, "data-leaf").unwrap(), "yes");
+
+        // Mutating the 10,000th leaf makes `is_equal_node` return false.
+        cx.set_attribute(at, "data-leaf", "changed");
+        assert!(!cx.is_equal_node(root, copy));
+        cx.set_attribute(at, "data-leaf", "yes");
+        assert!(cx.is_equal_node(root, copy));
+
+        // Adopting the 10,000-deep copy moves every descendant to `other_doc`.
+        cx.adopt_node(copy, other_doc);
+        assert!(Gc::ptr_eq(cx.document_of(copy), other_doc));
+        assert!(Gc::ptr_eq(cx.document_of(at), other_doc));
+
+        // Deeply nested `<template>` contents clone and adopt iteratively.
+        let tpl_outer = cx.create_element(doc, QualName::html("template"));
+        let mut cur_tpl = tpl_outer;
+        for i in 0..NESTED_BOUNDARIES {
+            let content = cx.template_content(cur_tpl).expect("template content");
+            let inner = cx.create_element(cx.document_of(content), QualName::html("template"));
+            if i + 1 == NESTED_BOUNDARIES {
+                cx.set_attribute(inner, "data-end", "tpl");
+            }
+            cx.append_child(content, inner).unwrap();
+            cur_tpl = inner;
+        }
+        let tpl_copy = cx.clone_node(tpl_outer, None, true);
+        let mut cursor = tpl_copy;
+        for _ in 0..NESTED_BOUNDARIES {
+            let content = cx
+                .template_content(cursor)
+                .expect("cloned template content");
+            cursor = cx.first_child(content).expect("nested cloned template");
+        }
+        assert_eq!(cx.get_attribute(cursor, "data-end").unwrap(), "tpl");
+        cx.adopt_node(tpl_copy, other_doc);
+        assert!(Gc::ptr_eq(
+            cx.document_of(cursor),
+            cx.template_document(other_doc)
+        ));
+
+        // Deeply nested clonable shadow roots clone (deep and shallow on root)
+        // while keeping `IN_SHADOW_TREE` scope and skipping non-clonable roots.
+        let clonable = dom::ShadowRootInit {
+            mode: dom::ShadowRootMode::Open,
+            delegates_focus: false,
+            slot_assignment: dom::SlotAssignmentMode::Named,
+            clonable: true,
+            serializable: false,
+        };
+        let non_clonable = dom::ShadowRootInit {
+            clonable: false,
+            ..clonable
+        };
+        let sh_outer = cx.create_element(doc, QualName::html("div"));
+        let light_child = cx.create_element(doc, QualName::html("p"));
+        cx.append_child(sh_outer, light_child).unwrap();
+        let mut cur_host = sh_outer;
+        for i in 0..NESTED_BOUNDARIES {
+            let sr = cx.attach_shadow(cur_host, clonable);
+            let inner = cx.create_element(doc, QualName::html("div"));
+            let sibling = cx.create_element(doc, QualName::html("b"));
+            if i + 1 == NESTED_BOUNDARIES {
+                let no_clone_sr = cx.attach_shadow(inner, non_clonable);
+                let hidden = cx.create_element(doc, QualName::html("i"));
+                cx.append_child(no_clone_sr, hidden).unwrap();
+                cx.set_attribute(inner, "data-end", "shadow");
+            }
+            cx.append_child(sr, inner).unwrap();
+            cx.append_child(sr, sibling).unwrap();
+            cur_host = inner;
+        }
+
+        // Shallow clone of outer host: skips light child `<p>`, still clones
+        // the entire clonable shadow chain.
+        let shallow_copy = cx.clone_node(sh_outer, None, false);
+        assert!(cx.first_child(shallow_copy).is_none());
+        let mut host_cursor = shallow_copy;
+        for _ in 0..NESTED_BOUNDARIES {
+            let sr = cx
+                .shadow_root(host_cursor)
+                .expect("clonable shadow root cloned");
+            let inner = cx.first_child(sr).expect("first shadow child");
+            let sib = cx.next_sibling(inner).expect("second shadow child");
+            assert_eq!(cx.node_name(sib), "B");
+            assert!(
+                cx.containing_shadow_root(inner)
+                    .is_some_and(|r| Gc::ptr_eq(r, sr))
+            );
+            assert!(
+                cx.containing_shadow_root(sib)
+                    .is_some_and(|r| Gc::ptr_eq(r, sr))
+            );
+            host_cursor = inner;
+        }
+        assert_eq!(cx.get_attribute(host_cursor, "data-end").unwrap(), "shadow");
+        assert!(cx.shadow_root(host_cursor).is_none());
+
+        // Connecting the deeply nested shadow chain exercises `for_each_in_shadow_trees`.
+        cx.append_child(root, shallow_copy).unwrap();
+        assert!(cx.is_connected(host_cursor));
+        cx.adopt_node(shallow_copy, other_doc);
+        assert!(Gc::ptr_eq(cx.document_of(host_cursor), other_doc));
+    });
+}

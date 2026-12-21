@@ -382,21 +382,40 @@ impl<'gc> Cx<'_, 'gc> {
                 return None;
             }
         }
-        let copy = self.clone_node(node, Some(document), false);
-        let mut child = self.first_child(node);
-        while let Some(at) = child {
+        let root_copy = self.clone_node(node, Some(document), false);
+        let mut stack: Vec<(NodeRef<'gc>, Option<NodeRef<'gc>>)> =
+            vec![(root_copy, self.first_child(node))];
+        while let Some((copy_parent, next_child)) = stack.last_mut() {
+            let Some(at) = *next_child else {
+                let (finished_copy, _) = stack.pop().expect("non-empty stack");
+                if let Some((grandparent_copy, _)) = stack.last() {
+                    self.insert(*grandparent_copy, finished_copy, None);
+                }
+                continue;
+            };
+            *next_child = self.next_sibling(at);
             let kept = match self.kind(at) {
                 NodeKind::Element => self.is_copied(at),
                 NodeKind::Text => true,
                 _ => false,
             };
-            if kept {
-                let child_copy = self.copy_subtree(at, document, copies)?;
-                self.insert(copy, child_copy, None);
+            if !kept {
+                continue;
             }
-            child = self.next_sibling(at);
+            if self.kind(at) == NodeKind::Element {
+                *copies = copies.saturating_add(1);
+                if *copies > MAX_COPIES {
+                    return None;
+                }
+            }
+            let child_copy = self.clone_node(at, Some(document), false);
+            if let Some(first_grandchild) = self.first_child(at) {
+                stack.push((child_copy, Some(first_grandchild)));
+            } else {
+                self.insert(*copy_parent, child_copy, None);
+            }
         }
-        Some(copy)
+        Some(root_copy)
     }
 
     /// The id `user` (a `<use>`) references: its `href`, or SVG 1.1's
