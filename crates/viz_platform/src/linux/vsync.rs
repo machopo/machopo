@@ -10,8 +10,8 @@
 //! the last known refresh interval, until callbacks come again.
 
 use std::os::fd::OwnedFd;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -22,10 +22,11 @@ use rustix::time::Timespec;
 use wayland_client::EventQueue;
 use wayland_client::backend::{ReadEventsGuard, WaylandError};
 
+use super::dmabuf_host::log_protocol_error;
 use super::wayland::{Events, WaylandShared};
 use crate::vsync::{
-    DEFAULT_VSYNC_INTERVAL, VSyncSource, VSyncTick, advance_interval, after, clamp_vsync_interval,
-    refresh_interval_from_presentation_feedback, smooth_measured_interval,
+    DEFAULT_VSYNC_INTERVAL, ForwardTicks, VSyncSource, VSyncTick, advance_interval, after,
+    clamp_vsync_interval, refresh_interval_from_presentation_feedback, smooth_measured_interval,
 };
 
 /// How long a requested frame callback may stay unanswered before a timer
@@ -199,6 +200,9 @@ struct Control {
     frame_callbacks: AtomicBool,
     /// Wakes the worker out of its wait on the Wayland socket.
     wake: OwnedFd,
+    /// Where the ticks go instead of the source's receiver, once set: Viz
+    /// in a GPU process.
+    forward: OnceLock<ForwardTicks>,
 }
 
 impl Control {
@@ -244,6 +248,7 @@ impl WaylandVSyncSource {
             interval_ns: AtomicU64::new(0),
             frame_callbacks: AtomicBool::new(false),
             wake,
+            forward: OnceLock::new(),
         });
         control.store_interval(DEFAULT_VSYNC_INTERVAL);
         let (tick_tx, tick_rx) = bounded::<VSyncTick>(TICK_CHANNEL_CAPACITY);
@@ -288,6 +293,10 @@ impl VSyncSource for WaylandVSyncSource {
 
     fn external_receiver(&self) -> Option<&Receiver<VSyncTick>> {
         Some(&self.tick_rx)
+    }
+
+    fn forward_ticks(&mut self, to: ForwardTicks) -> bool {
+        self.control.forward.set(to).is_ok()
     }
 }
 
@@ -340,7 +349,9 @@ fn run_vsync_worker(
     let mut hardware_logged = false;
     loop {
         if let Err(err) = queue.dispatch_pending(&mut events) {
-            tracing::warn!(%err, "viz_platform: Wayland VSync queue failed; stopping");
+            if !log_protocol_error(shared) {
+                tracing::warn!(%err, "viz_platform: Wayland VSync queue failed; stopping");
+            }
             break;
         }
         if control.shutdown.load(Ordering::SeqCst) {
@@ -376,7 +387,12 @@ fn run_vsync_worker(
             control
                 .frame_callbacks
                 .store(!pacer.is_software(), Ordering::SeqCst);
-            if let Err(TrySendError::Disconnected(_)) = tick_tx.try_send(tick) {
+            if let Some(forward) = control.forward.get() {
+                // Whether the GPU process takes them or not, the worker
+                // goes on: it hears the compositor's releases of the GPU
+                // process's buffers too.
+                forward(tick);
+            } else if let Err(TrySendError::Disconnected(_)) = tick_tx.try_send(tick) {
                 break;
             }
         }
@@ -397,7 +413,12 @@ fn run_vsync_worker(
                 // Another thread of the process read them first.
                 Err(WaylandError::Io(err)) if err.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(err) => {
-                    tracing::warn!(%err, "viz_platform: Wayland connection failed; stopping VSync");
+                    if !log_protocol_error(shared) {
+                        tracing::warn!(
+                            %err,
+                            "viz_platform: Wayland connection failed; stopping VSync"
+                        );
+                    }
                     break;
                 }
             },
@@ -648,6 +669,7 @@ mod tests {
             interval_ns: AtomicU64::new(0),
             frame_callbacks: AtomicBool::new(false),
             wake: eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).unwrap(),
+            forward: OnceLock::new(),
         };
         assert_eq!(control.load_interval(), crate::MIN_VSYNC_INTERVAL);
         control.store_interval(Duration::from_nanos(8_333_333));

@@ -47,7 +47,7 @@ mod vsync;
 pub mod windows;
 
 pub use presenter::{
-    FrameTarget, MakeSurface, NativeWindowHandles, PlatformPresenter, PresentError,
+    DeviceNeeds, FrameTarget, MakeSurface, NativeWindowHandles, PlatformPresenter, PresentError,
     SurfaceAcquireOutcome, SurfacePresenter, acquire_surface_with_retry, apply_surface_resize,
     build_surface_config, clear_color_for_format, select_present_mode, surface_acquire_status,
     swap_chain_alpha_mode, swap_chain_format,

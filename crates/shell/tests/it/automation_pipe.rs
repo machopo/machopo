@@ -41,9 +41,10 @@ pub(crate) const GPU_PROCESS: &str = "--gpu-process";
 const GPU_SWITCHES: [&str; 3] = [GPU_PROCESS, "--in-process-gpu", "--single-process"];
 
 /// [`GPU_PROCESS`], for a machopo started with `args`, unless they say
-/// where Viz runs already. A real window (not `headless`) shows what a GPU
-/// process draws only on macOS for now: elsewhere it has threads of
-/// machopo's, its only way.
+/// where Viz runs already. A real window (not `headless`) has a GPU
+/// process by default only on macOS for now: elsewhere it has threads of
+/// machopo's, machopo's own default (Linux's Wayland window shows a GPU
+/// process's only when asked, Windows' none).
 pub(crate) fn gpu_process_unless_said(headless: bool, args: &[&str]) -> Option<&'static str> {
     let said = args.iter().any(|arg| GPU_SWITCHES.contains(arg));
     (!said && (headless || cfg!(target_os = "macos"))).then_some(GPU_PROCESS)

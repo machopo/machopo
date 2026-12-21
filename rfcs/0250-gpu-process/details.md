@@ -289,6 +289,12 @@ A 之下 dmabuf 從哪裡來：
 - **mutter 和 wlroots 匯入失敗時**（`meta-wayland-dma-buf.c` 的 `buffer_params_create_common`、wlroots 的 `types/wlr_linux_dmabuf_v1.c` 的 `params_create_common`，後者讀的是 GitHub 的鏡像）：`create` 是 `failed` 事件，`create_immed` 是致命的 `INVALID_WL_BUFFER`（wlroots 的註解說是故意的）。
 - **兩種請求都致命的**：mutter：plane 的號碼超過 4、同一個 plane 設兩次、plane 之間的 modifier 不同、沒有 plane、plane 有缺、不認得的 flags；沒有驗寬高、offset、stride。wlroots 多驗：寬或高小於 1、offset + stride 溢位、`lseek` 問得到大小時 offset 超過大小、offset + stride 超過大小或 stride 是 0、第一個 plane 的 offset + stride × 高超過大小（後面的 plane 可能是 subsampled 的，不驗）；`lseek` 失敗就跳過。兩個都不看 fd 是不是 dmabuf。協定另外寫 v4 起 modifier 沒列過是 `invalid_format`。
 
+**6d 開始實作時讀的：Browser 由哪條 thread 對 compositor 發 frame 的請求**（2026-12-21，GitHub 上的 main）：
+
+- **Chromium**：`ui/ozone/platform/wayland/host/wayland_buffer_manager_host.cc` 的 `CommitOverlays`、`CreateDmabufBasedBuffer`、`DestroyBuffer`、`OnSubmission`、`OnPresentation` 都 `CHECK(base::CurrentUIThread::IsSet(), base::NotFatalUntil::M163)`，沒有 PostTask；receiver 在 `WaylandBufferManagerConnector::OnGpuServiceLaunched`（`DCHECK_CALLED_ON_VALID_THREAD(ui_thread_checker_)`）裡綁。`wayland_frame_manager.cc`：`RecordFrame` 只排隊；`PlayBackFrame` 裡 `AttachBuffer`、subsurface `Commit(false)`、根 surface `Commit(true)`；它自己沒有 thread 的檢查（在 UI thread 是從呼叫它的那一層推的）。commit 之前不在 CPU 上等 GPU 的 fence（acquire 的 fence 交給 surface，release 的合併後在 `OnSubmission` 回給 GPU process）；上一個 frame 的 frame callback 還沒回來時不 commit 下一個（`WaitForFrameCallback`，`kFrameCallbackTimeoutMs = 50`）。讀到的部分沒有說為什麼在 UI thread。`wayland_event_watcher` 的檔案這次拿不到（404），事件在哪條 thread 讀沒查到。
+- **WebKit**：`Source/WebKit/UIProcess/gtk/AcceleratedBackingStore.cpp` 的 `frame` 收到 buffer 之後等 rendering 的 fence（`m_fenceMonitor`），好了 `gtk_widget_queue_draw`，GTK 畫的時候 `snapshot` 裡 `gtk_snapshot_append_texture`、之後 `frameDone`。訊息在哪條 thread 分派、GTK 在哪條 thread 畫，這個檔案沒寫。
+- **Firefox**：`modules/libpref/init/StaticPrefList.yaml` 的 `layers.gpu-process.enabled` 在 Windows、Android、macOS 是 `true`，其他（含 Linux）是 `false`；`gfxPlatformGtk.cpp` 寫 Wayland 上 GPU process 要 WebRender 的 native compositor 才開。`widget/gtk/NativeLayerWayland.cpp` 這次拿不到。
+
 ### child 往 host 交 fd
 
 6c 開始時（2026-12-21）讀 GitHub 上三家的 main。現在的 `ipc` 只有一種權限：能附 handle 的一端（host）也是建 region 的一端，child 什麼 handle 都交不過來（`crates/ipc/soundness.md` 的 G3、I4）。

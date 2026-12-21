@@ -86,6 +86,7 @@ pub use dom_storage::{CommitOptions, DomStorageContext, DomStorageLimits, OpenAn
 pub use frame_tree::{FrameTree, FrameTreeNodeId, MAX_TAB_SRCDOC_BYTES};
 pub use gpu_host::{
     CopyOutputCallback, GpuFallBack, GpuHost, GpuHostEvent, GpuHostOutcome, GpuLauncher,
+    GpuPresentation,
 };
 pub use gpu_memory::{shared_image_limits, tile_memory_limit};
 pub use hang_monitor::{HangTimeouts, Overdue};

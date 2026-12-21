@@ -184,7 +184,7 @@ macOS 上依序做（已決定的事項第 1 條）；每個階段開始前只�
    - **6c `ipc` 的 child 往 host 交 handle**（Linux 的 fd；6b 定下來的路要它才做）。
    - **6d Wayland 的視窗**：交畫面和 VSync。
    - **6e Linux 的 GPU process 的 sandbox**。
-   - **6f Linux 的預設換過來**：`test.py scenarios --window` 用 process 模式、重跑和量測、整個第 6 階段的檢查。
+   - **6f Linux 的預設換過來**：`test.py scenarios --window` 用 process 模式、重跑和量測、整個第 6 階段的檢查；Linux 的視窗的退回 thread 模式（GPU process 一直失敗、或一開始就起不來時，Browser 在 UI thread 上改用自己的子 surface 和 Viz 的 thread：5c 在 macOS 上做的那一套）也在這一段做。2026-12-21 做 6d 時移到這裡：6d 只有 `--gpu-process`，照第 41 條它本來就不退，退回只有 GPU process 是預設時才走得到。
 7. **Windows**：同上，交畫面是子視窗。
 
 第 3 到 5 階段的順序可以在第 2 階段做完時重排（例如重開先於 sandbox）。
@@ -229,7 +229,7 @@ RFC 0245 的 `../0245-gpu-process-roadmap/details.md` 讀了三家的原始碼�
 
 4. **GPU process 給 Browser 的訊息都有編譯時的長度上限；截圖的像素是有上限的 `BigBuffer`，放不下一則訊息的回「沒有結果」**。`VizHostMsg` 和 `VizInit`、`VizMsg` 都 derive `MaxWireLen`：hit test 的清單用 Viz 現有的上限（4,096 項）當型別的上限，`GpuFailed` 和 `GpuInfo` 的字串改成有上限的字串、GPU process 送之前截短，Browser 收到超過的是壞訊息。截圖的上限是一則訊息放得下的（約 128 MiB，3,350 萬像素；8K 的螢幕 7680×4320 放得下，畫面最大的 8192×8192 放不下）；Browser 給 GPU process 寫的 region 額度設 128 MiB，所以平常寫在 region 裡，沒有空的才放在訊息裡。超過的在 Viz 做截圖的地方就回「沒有結果」，thread 模式也是：兩種模式行為一樣。不選只走 region（`RegionBuffer`，不複製、可以到 256 MiB）：沒有空的 region 時要等或失敗，Browser 要在要求截圖時先備好一塊，多一段流程；量測看得到截圖的複製時再考慮（「之後的可能」）。不選 Browser 用 getter 拉：結果變成一條要收集的管道，`GpuHost` 多一個等的狀態。代價：比 8K 大的視窗截不了圖，thread 模式也是，記進 `docs/limitations.md`。
 
-5. **Browser 這一側：進來的在 IO thread 解碼、檢查長度，再丟到 UI thread；出去的包成一個型別，送的 thread 直接寫進通道**。進來的呼叫 thread 模式下 Viz 用的同一條路（丟到 UI thread、`browser::viz_host_event` 分給分頁或 `GpuHost`），表照舊只在 UI thread 上用、不加鎖；要查表的檢查留在 UI thread，不認得的 sink 或號碼丟掉、不算壞訊息（sink 可能剛被收掉）。出去的：`Sender<VizMsg>` 換成 `protocol` 裡的一個型別（佇列或通道），和 `CompositorFrameSinkSender` 同一種寫法，`browser` 和 `shell` 用到的地方（寫這份時 45 處）換型別。不選「佇列不動、Browser 多一條從佇列讀、寫進通道的 thread」：每則訊息多一次 thread 的切換（Browser 自己的 UI 的每個 frame 都是）；中間多一個沒有上限的佇列，一個不讀訊息的 GPU process 被它藏住（通道自己的佇列有上限，滿了就算對方不讀）。代價：GPU process 重開之後拿著舊的送端的人要換新的，怎麼換是第 5 階段要定的。
+5. **Browser 這一側：進來的在 IO thread 解碼、檢查長度，再丟到 UI thread；出去的包成一個型別，送的 thread 直接寫進通道**。進來的呼叫 thread 模式下 Viz 用的同一條路（丟到 UI thread、`browser::viz_host_event` 分給分頁或 `GpuHost`），表照舊只在 UI thread 上用、不加鎖；要查表的檢查留在 UI thread，不認得的 sink 或號碼丟掉、不算壞訊息（sink 可能剛被收掉）。出去的：`Sender<VizMsg>` 換成 `protocol` 裡的一個型別（佇列或通道），和 `CompositorFrameSinkSender` 同一種寫法，`browser` 和 `shell` 用到的地方（寫這份時 45 處）換型別。不選「佇列不動、Browser 多一條從佇列讀、寫進通道的 thread」：每則訊息多一次 thread 的切換（Browser 自己的 UI 的每個 frame 都是）；中間多一個沒有上限的佇列，一個不讀訊息的 GPU process 被它藏住（通道自己的佇列有上限，滿了就算對方不讀）。代價：GPU process 重開之後拿著舊的送端的人要換新的，怎麼換是第 5 階段要定的。例外：Wayland 的視窗每個 frame 的那幾則（建 buffer、顯示、銷毀）在 IO thread 上當場處理，不丟到 UI thread（第 72 條，2026-12-21 補）。
 
 6. **thread 模式不加測試用的序列化開關**（RFC 0247 已決定的事項第 5 條不變）：要驗證序列化就用 `--gpu-process` 跑，那一輪每則訊息都真的過 process。不選加開關：它是重複的一條只有測試走的路，多抓到的只有「還沒做完的平台上真視窗的情境」，而那些情境在做完的平台上會用 process 模式跑到；它也抓不到真的拆開才有的錯（兩條通道之間沒有先後）。不選 thread 模式一律序列化：thread 模式在還沒做完的平台上是每個 frame 都走的路；三個平台的預設都是 GPU process 之後再看（「之後的可能」）。代價：第 1 階段做完時 renderer 的 frame 還沒有一條會序列化的路（等第 2 階段的直連），這段用 `browser` 的整合測試補（測試的 client 送真的 frame 給真的 GPU process、截圖看像素）。
 
@@ -329,6 +329,8 @@ RFC 0245 的 `../0245-gpu-process-roadmap/details.md` 讀了三家的原始碼�
 
 71. **改大小時 `ack_configure` 照現在馬上回，不等新大小的 frame**（2026-12-21，6d）：視窗由 winit 管，它底下的 smithay-client-toolkit（0.19.2 的 `shell/xdg/window/inner.rs`）一收到 `configure` 就回，machopo 看到事件時已經回完了；內容在不同步的 subsurface 上，新的 frame 到之前舊的 frame 照原本的大小顯示（不拉伸，超出的裁掉，空出來的是底色），和 thread 模式一樣。6b 量過：用程式改大小時，視窗變成新的大小到新的 frame 上螢幕 p50 11 到 12 ms、最大 23 ms；用手拖沒有試過。Firefox 是這一種（沒有對序號，大小不對的 buffer 用 viewport 拉成視窗的大小），WebKit【推論】也是；Chromium 的 frame 帶 `configure` 的序號，Browser 等到那之後的第一個 frame 才回、一起 commit。不選等新大小的 frame：要改 winit 或它底下的 toolkit 把回的時機交出來（多 fork 一個第三方），內容的 subsurface 改成同步的，frame 的訊息帶序號，GPU process 慢或卡住時視窗的大小跟著卡住；換來的是拖動時邊緣不露底色，還沒看過有多明顯。6d 做完時請人用手拖一次看邊緣（自動測試做不到）。
 
+72. **Wayland 的視窗：GPU process 的 buffer 由 Browser 的 IO thread 收到就當場對 compositor attach、commit**（2026-12-21，6d；第 5 條的例外）：GPU process 經過 `ipc` 送的「建 buffer」「顯示」「銷毀」到了 Browser 的 IO thread（收的一律在那裡），IO thread 驗過（第 68 條）之後直接發 Wayland 的請求，不轉手；`wl_buffer.release` 照樣由讀視窗的 Wayland 事件的 `VizVSyncWayland` 直接寫回 GPU process。三種訊息要照順序處理（顯示用到建好的 buffer），所以都在同一條 thread 上。IO thread、`VizVSyncWayland`（frame callback 的 commit）和 UI thread（換底色、視窗的大小）對內容 surface 的 commit 用現有的那把鎖排開（`viz_platform` 的 soundness 的 I3、I7 要擴充）。理由：每個 frame 都走的路不等 UI thread，和 thread 模式（`CrGpuMain` 自己 commit）一樣；Browser 收 renderer 的訊息也是每個 frame 或每個請求都走的留在 IO thread（frame 搬進 Viz 的佇列、子資源的請求、`MessagePort`、字型）；6b 量過這樣從 presenter 拿到 frame 到 commit 的 p50 是 0.10 到 0.15 ms。Chromium 在 UI thread 上（`WaylandBufferManagerHost::CommitOverlays` 每個入口都 `CHECK(base::CurrentUIThread::IsSet())`，`WaylandFrameManager::PlayBackFrame` attach、commit；為什麼沒有寫），它的 thread 模式也在 UI thread 上；WebKit 等 fence 之後 `gtk_widget_queue_draw`、由 GTK 畫的時候貼上（GTK 在主執行緒【推論】）；Firefox 在 Linux 上預設不開 GPU process（`layers.gpu-process.enabled`）。macOS 沒有這個問題：每個 frame GPU process 自己 commit 自己的 `CAContext`，Browser 只在開始時收一次號碼（第 22、23 條）。不選 UI thread（Chromium、第 5 條照寫）：只有一條 thread 碰 Wayland 的物件、比較單純，但 UI thread（視窗、工具列、導航、輸入）忙時畫面跟著卡，比 thread 模式差。不選交給 `VizVSyncWayland`：IO thread 不碰視窗，但每個 frame 多叫醒一次 thread，沒量過。代價：IO thread 多做驗證（幾個 syscall）和 Wayland 的請求；`flush` 不會卡住（socket 滿了留到下一次）。
+
 
 繼承 RFC 0245 的：切法照 Chromium（第 1 條）、renderer 直連而 GPU process 是能附 handle 的一端（第 3 條）、三種執行的組合（第 4 條）、Browser 不信任 GPU process 的位元組（第 5 條）。
 
@@ -350,7 +352,7 @@ RFC 0245 的 `../0245-gpu-process-roadmap/details.md` 讀了三家的原始碼�
 
 **第 6c 段（`ipc` 的 child 往 host 交 handle）**：都定了（已決定的事項第 63 到 65 條）。
 
-**第 6d 段（Wayland 的視窗：交畫面和 VSync）**：都定了（第 66 到 71 條）。
+**第 6d 段（Wayland 的視窗：交畫面和 VSync）**：都定了（第 66 到 72 條；第 72 條是開始實作時補的）。
 
 **Linux 和 Windows 的階段**：各自的交畫面、VSync、sandbox（RFC 0245 的 `../0245-gpu-process-roadmap/roadmap.md` 的 G2 那幾條）。Linux 的每一段開始時定那一段的；先記下來的：X11 不做（第 58 條）之後，預設換過來時 X11 的視窗和缺協定的 Wayland compositor（現在用視窗自己的 surface 的那兩種）是照 macOS 找不到私有 API 的做法退回 thread 模式（第 48 條），還是不開視窗。
 

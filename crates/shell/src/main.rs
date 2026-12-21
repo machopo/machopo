@@ -120,9 +120,12 @@ Options:
                       sandbox. Given, it never becomes threads of
                       machopo's own process, which by default it does
                       when the window can't show what it draws, or once
-                      GPU processes keep ending. Elsewhere only with
-                      --remote-debugging-pipe --headless for now: a
-                      window's can't show what it draws yet.
+                      GPU processes keep ending. On Linux a Wayland
+                      window's shows what it draws, with Linux 6.0 or
+                      later and a compositor that takes dmabufs; X11's
+                      can't. On Windows only with --remote-debugging-pipe
+                      --headless for now: a window's can't show what it
+                      draws yet.
   --in-process-gpu    Viz is threads of machopo's own process, as
                       Chromium's switch. The default but on macOS.
   --gpu-watchdog-timeout-seconds N
@@ -1206,11 +1209,15 @@ fn gpu_process_to_start(
 
 /// Whether the platform's window can show what a GPU process draws, and
 /// if not, why: macOS's, by an API of its own it may not have (Chromium's
-/// `ui::RemoteLayerAPISupported`).
+/// `ui::RemoteLayerAPISupported`); Linux's on Wayland, by the kernel and
+/// what the compositor has (Chromium's `WaylandBufferManagerHost` asks it
+/// as the GPU process starts).
 fn window_shows_gpu_process() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     return viz_platform::macos::remote_layer_api_supported();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    return viz_platform::linux::dmabuf_presentation_supported();
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     Err("this platform's window can't show another process's drawing yet".to_owned())
 }
 
@@ -1488,13 +1495,19 @@ mod tests {
         };
         assert!(why.contains("no CALayerHost"), "{why}");
         assert!(why.contains("the browser's process"), "{why}");
-        // Where machopo's window shows it, it is the default.
+        // The default where machopo's window shows it: macOS's only, for
+        // now.
         assert_eq!(shell::GPU_PROCESS_BY_DEFAULT, cfg!(target_os = "macos"));
+        let shows = window_shows_gpu_process();
         // macOS's shows it, through its private API: this one has it.
-        assert_eq!(
-            window_shows_gpu_process().is_ok(),
-            cfg!(target_os = "macos")
-        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(shows, Ok(()));
+        // Linux's, on Wayland, when the kernel and the compositor have what
+        // it takes, though it isn't the default there yet.
+        #[cfg(target_os = "linux")]
+        assert_eq!(shows, viz_platform::linux::dmabuf_presentation_supported());
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        assert!(shows.is_err());
     }
 
     #[test]

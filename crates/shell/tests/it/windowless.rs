@@ -441,6 +441,7 @@ fn viz_is_told_the_windows_own_scale_with_the_outputs_size() {
         browser::GpuLauncher::Detached {
             sent,
             fall_back: None,
+            presentation: None,
         },
         Box::new(NoClipboard),
         Box::new(|_, _| {}),
@@ -485,7 +486,9 @@ fn a_gpu_process_says_where_it_draws_the_window() {
             scale: 2.0,
             background: gfx::Color::WHITE,
             readback: true,
+            dmabuf: None,
         },
+        None,
         None,
         None,
     );

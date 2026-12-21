@@ -22,7 +22,7 @@ use crossbeam_channel::unbounded;
 use gfx::{PointF, RectF, Size};
 use protocol::TabId;
 use protocol::automation::{Message, WindowState};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use protocol::gpu_channel::GpuOutput;
 use protocol::input::{MouseButton, ScrollDelta, WheelPhase};
 use protocol::renderer::CursorType;
@@ -150,6 +150,10 @@ struct Running {
     /// (`None` on X11, or where the content is on the window's own surface).
     #[cfg(target_os = "linux")]
     window_extent: Option<viz_platform::linux::WaylandWindowExtent>,
+    /// What shows the buffers a GPU process draws the Wayland window
+    /// into, when Viz is one: its backdrop is the window's.
+    #[cfg(target_os = "linux")]
+    dmabuf_host: Option<viz_platform::linux::DmabufHost>,
     /// Where the window shows the layer a GPU process draws into, when
     /// Viz is one.
     #[cfg(target_os = "macos")]
@@ -332,11 +336,11 @@ struct App {
     /// `--gpu-process`, or the platform's default: what Viz's process is
     /// started from, and whether it falls back.
     #[cfg_attr(
-        not(target_os = "macos"),
+        not(any(target_os = "macos", target_os = "linux")),
         expect(
             dead_code,
-            reason = "only macOS's window shows what a GPU process draws: elsewhere `main` starts \
-                      none for a window, and this is always `None`"
+            reason = "only macOS's and Linux's windows show what a GPU process draws: elsewhere \
+                      `main` starts none for a window, and this is always `None`"
         )
     )]
     gpu_process: Option<shell::GpuProcess>,
@@ -483,31 +487,49 @@ impl App {
                 )
             }
         };
+        // Drawn in a GPU process, a Wayland window shows the buffers it
+        // draws into on a subsurface of the window's, and the compositor's
+        // frame callbacks stay here: their ticks go to the GPU process.
+        #[cfg(target_os = "linux")]
+        let drawn_elsewhere = match self.gpu_process.clone() {
+            // Asked for (`--gpu-process`), it doesn't fall back.
+            Some(shell::GpuProcess { executable, .. }) => Some(gpu_process_window(
+                &window,
+                executable,
+                size,
+                initial_backdrop,
+                automation,
+            )?),
+            None => None,
+        };
         // On Wayland the content goes on a subsurface of the window's with
         // the compositor's frame callbacks for VSync, both or neither: an
         // X11 window, or a compositor without what that needs, presents on
         // the window's own surface, ticked by a software timer.
         #[cfg(target_os = "linux")]
-        let wayland = viz_platform::NativeWindowHandles::from_host(window.as_ref())
-            .map_err(|e| format!("NativeWindowHandles: {e}"))
-            .and_then(|handles| {
-                viz_platform::linux::create_wayland_window(
-                    handles,
-                    &instance,
-                    size,
-                    window.scale_factor(),
-                    scale,
-                    initial_backdrop,
-                    automation,
-                )
-            })
-            .map_err(|err| {
-                tracing::info!(
-                    %err,
-                    "no Wayland subsurface presenter; using the window's own surface and a 60 Hz software timer"
-                );
-            })
-            .ok();
+        let wayland = match drawn_elsewhere {
+            Some(_) => None,
+            None => viz_platform::NativeWindowHandles::from_host(window.as_ref())
+                .map_err(|e| format!("NativeWindowHandles: {e}"))
+                .and_then(|handles| {
+                    viz_platform::linux::create_wayland_window(
+                        handles,
+                        &instance,
+                        size,
+                        window.scale_factor(),
+                        scale,
+                        initial_backdrop,
+                        automation,
+                    )
+                })
+                .map_err(|err| {
+                    tracing::info!(
+                        %err,
+                        "no Wayland subsurface presenter; using the window's own surface and a 60 Hz software timer"
+                    );
+                })
+                .ok(),
+        };
         #[cfg(target_os = "linux")]
         let (vsync, wayland_presenter, window_extent): (
             Box<dyn viz_platform::VSyncSource>,
@@ -587,11 +609,12 @@ impl App {
                     scale: f32_from_f64(window.scale_factor()),
                     background: initial_backdrop,
                     readback: automation,
+                    dmabuf: None,
                 };
                 let fall_back =
                     falls_back.then(|| window_fall_back(window.clone(), self.proxy.clone()));
                 (
-                    shell::gpu_process_launcher(executable, output, Some(vsync), fall_back),
+                    shell::gpu_process_launcher(executable, output, Some(vsync), fall_back, None),
                     Some(remote_layer),
                 )
             }
@@ -623,16 +646,22 @@ impl App {
             }
         };
         #[cfg(target_os = "linux")]
-        let presenter: Box<dyn PlatformPresenter> = match wayland_presenter {
-            Some(presenter) => presenter,
-            None => make_fallback_presenter(&window, &instance, self.proxy.clone())?,
+        let (gpu, window_extent, dmabuf_host) = match drawn_elsewhere {
+            Some(window) => (window.launcher, Some(window.extent), Some(window.host)),
+            None => {
+                let presenter: Box<dyn PlatformPresenter> = match wayland_presenter {
+                    Some(presenter) => presenter,
+                    None => make_fallback_presenter(&window, &instance, self.proxy.clone())?,
+                };
+                (in_process_gpu(presenter, vsync), window_extent, None)
+            }
         };
         #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         let presenter: Box<dyn PlatformPresenter> = {
             let _ = (initial_backdrop, is_hardware_vsync);
             make_fallback_presenter(&window, &instance, self.proxy.clone())?
         };
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let gpu = in_process_gpu(presenter, vsync);
 
         let proxy = self.proxy.clone();
@@ -702,6 +731,8 @@ impl App {
             last_monitor: None,
             #[cfg(target_os = "linux")]
             window_extent,
+            #[cfg(target_os = "linux")]
+            dmabuf_host,
             #[cfg(target_os = "macos")]
             remote_layer,
         };
@@ -1194,6 +1225,10 @@ impl ApplicationHandler<ShellEvent> for App {
             if let Some(remote_layer) = &running.remote_layer {
                 remote_layer.set_background_color(color);
             }
+            #[cfg(target_os = "linux")]
+            if let Some(host) = &running.dmabuf_host {
+                host.set_background_color(color);
+            }
             running.browser.set_background_color(color);
         }
         running.apply();
@@ -1375,8 +1410,9 @@ pub struct Options {
     /// and sizes would be rounded to physical px and come back off.
     pub scale: Option<f32>,
     /// `--gpu-process`, or the platform's default: what Viz's process is
-    /// started from, and whether it falls back. Only macOS's window shows
-    /// what a GPU process draws: elsewhere `main` refuses it.
+    /// started from, and whether it falls back. Only macOS's window and
+    /// Linux's on Wayland show what a GPU process draws: elsewhere `main`
+    /// refuses it.
     pub gpu_process: Option<shell::GpuProcess>,
 }
 
@@ -1432,7 +1468,8 @@ fn window_fall_back(
             scale,
             background,
             readback,
-        } = *output
+            ..
+        } = output.clone()
         else {
             return Err("the GPU process drew no window".to_owned());
         };
@@ -1464,6 +1501,121 @@ fn window_fall_back(
         };
         Ok(in_process_gpu(presenter, vsync))
     })
+}
+
+/// A Wayland window a GPU process draws: how Viz is started, where the
+/// window's size goes, and what shows the buffers it draws into.
+#[cfg(target_os = "linux")]
+struct GpuProcessWindow {
+    launcher: browser::GpuLauncher,
+    extent: viz_platform::linux::WaylandWindowExtent,
+    host: viz_platform::linux::DmabufHost,
+}
+
+/// Viz in a GPU process started from `executable`, drawing `window`
+/// (`size` physical px, `background` where nothing is drawn yet) into
+/// buffers it shares, which the window shows on a subsurface of its own
+/// (Chromium's Ozone/Wayland with its GPU process); the compositor's frame
+/// callbacks tick it from here. An error if the window can't show them.
+#[cfg(target_os = "linux")]
+fn gpu_process_window(
+    window: &Arc<Window>,
+    executable: std::path::PathBuf,
+    size: Size,
+    background: gfx::Color,
+    readback: bool,
+) -> Result<GpuProcessWindow, String> {
+    use protocol::gpu_channel::{DmabufTarget, DrmModifiers, PciAddress};
+    let shown = viz_platform::NativeWindowHandles::from_host(window.as_ref())
+        .map_err(|e| format!("NativeWindowHandles: {e}"))
+        .and_then(|handles| {
+            viz_platform::linux::create_wayland_dmabuf_window(
+                handles,
+                size,
+                window.scale_factor(),
+                background,
+                protocol::viz::MAX_TEXTURE_SIZE,
+            )
+        })
+        .map_err(|e| format!("show the GPU process's drawing in the window: {e}"))?;
+    let target = DmabufTarget {
+        device: shown
+            .formats
+            .pci_bus_id
+            .as_deref()
+            .and_then(PciAddress::parse),
+        modifiers: DrmModifiers::new(shown.formats.modifiers.iter().copied()),
+    };
+    // Those that fit in the message: what the GPU process may use.
+    shown.host.accept_modifiers(target.modifiers.as_slice());
+    let output = GpuOutput::Window {
+        size,
+        scale: f32_from_f64(window.scale_factor()),
+        background,
+        readback,
+        dmabuf: Some(Box::new(target)),
+    };
+    let presentation: Arc<dyn browser::GpuPresentation> =
+        Arc::new(DmabufPresentation(shown.host.clone()));
+    Ok(GpuProcessWindow {
+        launcher: shell::gpu_process_launcher(
+            executable,
+            output,
+            Some(Box::new(shown.vsync)),
+            None,
+            Some(presentation),
+        ),
+        extent: shown.extent,
+        host: shown.host,
+    })
+}
+
+/// What shows the buffers a GPU process draws a Wayland window into, as
+/// the browser hears of them (Chromium's `WaylandBufferManagerHost`).
+#[cfg(target_os = "linux")]
+struct DmabufPresentation(viz_platform::linux::DmabufHost);
+
+#[cfg(target_os = "linux")]
+impl browser::GpuPresentation for DmabufPresentation {
+    fn connect(&self, released: Box<dyn Fn(protocol::gpu_channel::BufferId) + Send + Sync>) -> u64 {
+        self.0.connect(Box::new(move |id| {
+            released(protocol::gpu_channel::BufferId(id));
+        }))
+    }
+
+    fn take(
+        &self,
+        generation: u64,
+        msg: protocol::gpu_channel::PresentationMsg,
+    ) -> Result<(), String> {
+        use protocol::gpu_channel::PresentationMsg;
+        match msg {
+            PresentationMsg::CreateBuffer(buffer) => {
+                let planes: Vec<_> = buffer
+                    .planes
+                    .iter()
+                    .map(|plane| viz_platform::linux::DmabufPlane {
+                        offset: plane.offset,
+                        stride: plane.stride,
+                    })
+                    .collect();
+                self.0.create_buffer(
+                    generation,
+                    buffer.id.0,
+                    buffer.dmabuf.into(),
+                    buffer.size,
+                    buffer.modifier,
+                    &planes,
+                )
+            }
+            PresentationMsg::Present(id) => self.0.present(generation, id.0),
+            PresentationMsg::DestroyBuffer(id) => self.0.destroy_buffer(generation, id.0),
+        }
+    }
+
+    fn close(&self) {
+        self.0.close();
+    }
 }
 
 /// Viz on threads of this process, drawing with `presenter` at each of

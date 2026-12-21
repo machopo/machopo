@@ -105,6 +105,7 @@ pub fn start(
             GpuOutput::Offscreen(size),
             None,
             falls_back.then(fall_back),
+            None,
         ),
         None => in_this_process(size),
     };
@@ -137,7 +138,8 @@ fn in_this_process(size: Size) -> browser::GpuLauncher {
 /// run any more: drawing into a texture as large as the output is then.
 fn fall_back() -> browser::GpuFallBack {
     Box::new(|output| {
-        let (GpuOutput::Offscreen(size) | GpuOutput::Window { size, .. }) = *output;
+        let (GpuOutput::Offscreen(size) | GpuOutput::Window { size, .. }) = output;
+        let size = *size;
         Ok(in_this_process(size))
     })
 }

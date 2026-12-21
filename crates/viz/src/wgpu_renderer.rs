@@ -28,7 +28,7 @@ use protocol::viz::{
 pub use viz_platform::MakeSurface;
 #[cfg(test)]
 use viz_platform::swap_chain_format;
-use viz_platform::{FrameTarget, PlatformPresenter, SurfacePresenter};
+use viz_platform::{DeviceNeeds, FrameTarget, PlatformPresenter, SurfacePresenter};
 
 use crate::bsp_tree::BspTree;
 use crate::display::{CopyFailure, DirectRenderer, Pixels, SharedImageFailure, SharedImageHandle};
@@ -1734,7 +1734,8 @@ impl WgpuRenderer {
         mut presenter: Box<dyn PlatformPresenter>,
         shared_images: Arc<GpuSharedImages>,
     ) -> Result<Self, String> {
-        let context = GpuContext::shared(presenter.compatible_surface())?;
+        let context =
+            GpuContext::shared(presenter.compatible_surface(), &presenter.device_needs())?;
         presenter.configure_for_device(
             &context.adapter,
             &context.device,
@@ -1771,7 +1772,7 @@ impl WgpuRenderer {
     /// Draws into a texture of its own, `size` physical pixels, which every
     /// copy request reads back from. As [`Self::new`] otherwise.
     pub fn offscreen(size: Size, shared_images: Arc<GpuSharedImages>) -> Result<Self, String> {
-        let context = GpuContext::shared(None)?;
+        let context = GpuContext::shared(None, &DeviceNeeds::default())?;
         let output = Output::offscreen(&context, size);
         Ok(Self::with_output(output, context, shared_images))
     }
@@ -1859,11 +1860,13 @@ impl WgpuRenderer {
         }
         for (attempt, wait) in RECREATE_WAITS.into_iter().enumerate() {
             std::thread::sleep(wait);
-            let surface = match self.output() {
-                Output::Surface { presenter } => presenter.compatible_surface(),
-                Output::Offscreen { .. } => None,
+            let (surface, needs) = match self.output() {
+                Output::Surface { presenter } => {
+                    (presenter.compatible_surface(), presenter.device_needs())
+                }
+                Output::Offscreen { .. } => (None, DeviceNeeds::default()),
             };
-            let context = match GpuContext::replace_lost(&self.context, surface) {
+            let context = match GpuContext::replace_lost(&self.context, surface, &needs) {
                 Ok(context) => context,
                 Err(err) => {
                     tracing::warn!(attempt, %err, "viz: no new GPU device");
@@ -2120,7 +2123,7 @@ impl WgpuRenderer {
             return Ok(None);
         }
         if let Some(Output::Surface { presenter }) = &mut self.output {
-            presenter.present(&self.context.queue, target);
+            presenter.present(&self.context.queue, target, &self.context.submit_lock);
         }
         Ok(readback.and_then(|readback| readback.read(&self.context.device)))
     }
@@ -3705,7 +3708,7 @@ mod drawing_tests {
             ) -> Result<FrameTarget, viz_platform::PresentError> {
                 Err(viz_platform::PresentError::SkipFrame)
             }
-            fn present(&mut self, _: &wgpu::Queue, _: FrameTarget) {}
+            fn present(&mut self, _: &wgpu::Queue, _: FrameTarget, _: &Mutex<()>) {}
         }
         let _gpu = gpu();
         let told = Arc::new(Mutex::new(Vec::new()));
@@ -4953,7 +4956,7 @@ mod drawing_tests {
     fn wgpus_errors_are_handled_by_their_kind() {
         use crate::gpu_context::{GpuError, report};
         let _gpu = gpu();
-        let context = GpuContext::shared(None).expect("a device");
+        let context = GpuContext::shared(None, &DeviceNeeds::default()).expect("a device");
         let source = || -> wgpu::ErrorSource { Box::new(std::io::Error::other("a test's")) };
         let pool = Arc::new(crate::gpu_context::TexturePool::default());
         pool.put(context.upload(Size::new(2, 2), &[0; 16]));
@@ -5016,7 +5019,7 @@ mod drawing_tests {
     #[should_panic(expected = "a check missing before it")]
     fn a_validation_error_panics_in_a_debug_build() {
         let _gpu = gpu();
-        let context = GpuContext::shared(None).expect("a device");
+        let context = GpuContext::shared(None, &DeviceNeeds::default()).expect("a device");
         let too_large = context.device.limits().max_buffer_size + 4;
         let _ = context.scoped("a test", || {
             context.device.create_buffer(&wgpu::BufferDescriptor {
@@ -5033,7 +5036,7 @@ mod drawing_tests {
     #[test]
     fn an_error_scope_catches_what_it_is_around() {
         let _gpu = gpu();
-        let context = GpuContext::shared(None).expect("a device");
+        let context = GpuContext::shared(None, &DeviceNeeds::default()).expect("a device");
         let _tolerating = Tolerating::new();
         let too_large = context.device.limits().max_buffer_size + 4;
         let ((), error) = context.scoped("a test", || {
@@ -5062,7 +5065,7 @@ mod drawing_tests {
     #[test]
     fn an_error_no_scope_is_around_is_handled() {
         let _gpu = gpu();
-        let context = GpuContext::shared(None).expect("a device");
+        let context = GpuContext::shared(None, &DeviceNeeds::default()).expect("a device");
         let _tolerating = Tolerating::new();
         let too_large = context.device.limits().max_buffer_size + 4;
         let _ = context.device.create_buffer(&wgpu::BufferDescriptor {

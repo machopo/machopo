@@ -159,6 +159,7 @@ fn launching_ticked(
         output: GpuOutput::Offscreen(size),
         vsync,
         fall_back: None,
+        presentation: None,
     }
 }
 
@@ -208,8 +209,10 @@ pub(crate) fn launched_falling_back_to(
             Ok(GpuLauncher::Detached {
                 sent,
                 fall_back: None,
+                presentation: None,
             })
         })),
+        presentation: None,
     })
 }
 

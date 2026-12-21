@@ -5,10 +5,24 @@
 //!
 //! An X11 window, or a compositor without what this needs, gets neither: its
 //! host presents on the window's own surface, ticked by a software timer.
+//!
+//! With Viz in a GPU process the content subsurface and the VSync stay in
+//! the browser: the GPU process draws into dmabufs it shares
+//! ([`DmabufPresenter`]), which the browser shows ([`DmabufHost`]), and the
+//! ticks are forwarded to it from `VizVSyncWayland`.
 
+mod dmabuf;
+mod dmabuf_host;
 mod vsync;
 mod wayland;
 
+pub use dmabuf::{
+    BufferEvent, BufferReleaser, BufferReleases, CompositorFormats, DmabufPlane, DmabufPresenter,
+    MAX_BUFFERS, buffer_releases, request_device_exporting_sync_files,
+};
+pub use dmabuf_host::{
+    DmabufHost, WaylandDmabufWindow, create_wayland_dmabuf_window, dmabuf_presentation_supported,
+};
 pub use vsync::WaylandVSyncSource;
 pub use wayland::{
     WaylandSubsurfacePresenter, WaylandWindow, WaylandWindowExtent, create_wayland_window,

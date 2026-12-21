@@ -443,7 +443,7 @@ impl PlatformPresenter for RemoteLayerPresenter {
         )
     }
 
-    fn present(&mut self, queue: &wgpu::Queue, target: FrameTarget) {
+    fn present(&mut self, queue: &wgpu::Queue, target: FrameTarget, _submit_lock: &Mutex<()>) {
         if let FrameTarget::Surface(surface_texture) = target {
             queue.present(surface_texture);
         }
@@ -712,7 +712,7 @@ mod tests {
                 ..Default::default()
             });
             self.queue.submit([encoder.finish()]);
-            presenter.present(&self.queue, target);
+            presenter.present(&self.queue, target, &self.submit_lock);
             size
         }
     }

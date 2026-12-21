@@ -4,6 +4,7 @@
 //! the copies it asks Viz for, and the GPU Viz draws with.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,10 @@ use ipc::core::frame::BadMessage;
 use ipc::endpoint::{self, Handler, Received};
 use ipc::platform::Channel;
 use protocol::control_channel::{ChannelLink, SendError, send_over};
-use protocol::gpu_channel::{self, GpuInit, GpuOutput, ToClient, to_browser, to_gpu};
+use protocol::gpu_channel::{
+    self, BufferId, BufferReleased, GpuInit, GpuOutput, PresentationMsg, ToClient, to_browser,
+    to_gpu,
+};
 use protocol::viz::{
     CaContextId, CopyOutputRequestId, CopyOutputResult, DisplayMsg, FrameSinkClients, GpuInfo,
     VizHostMsg, VizInit, VizMsg, VizSender, gpu_text,
@@ -48,25 +52,54 @@ pub enum GpuLauncher {
     /// forward them (a timer), or none, and Viz ticks itself. With
     /// `fall_back`, GPU processes that can't run (one has gone too often
     /// lately, or none starts) are followed by Viz as it makes, for good;
-    /// without, by Viz failing.
+    /// without, by Viz failing. `presentation` shows the buffers the GPU
+    /// process draws the window into, where the window's compositor is
+    /// told of them by the browser (Wayland's).
     Process {
         start: Box<dyn Fn() -> ChildProcess + Send>,
         output: GpuOutput,
         vsync: Option<Box<dyn viz::VSyncSource>>,
         fall_back: Option<GpuFallBack>,
+        presentation: Option<Arc<dyn GpuPresentation>>,
     },
     /// A GPU process with nothing at the other end, for tests and fuzzing:
     /// what the browser sends Viz goes to `sent`, for the caller to read
     /// (or nobody), and the GPU process's messages are whatever the caller
     /// hands in ([`GpuHost::deliver_from_gpu_process`]), each taken before
     /// the call returns by the same object that reads a GPU process's
-    /// channel on the browser's IO thread. `fall_back` as a process's.
-    /// As what a GPU process falls back to, a queue the caller reads
-    /// stands in for Viz's threads.
+    /// channel on the browser's IO thread. `fall_back` and `presentation`
+    /// as a process's (what the compositor gives back goes nowhere). As
+    /// what a GPU process falls back to, a queue the caller reads stands in
+    /// for Viz's threads.
     Detached {
         sent: crossbeam_channel::Sender<VizMsg>,
         fall_back: Option<GpuFallBack>,
+        presentation: Option<Arc<dyn GpuPresentation>>,
     },
+}
+
+/// What shows the buffers a GPU process draws the window into, where the
+/// browser tells the window's compositor of them (Chromium's
+/// `WaylandBufferManagerHost`): the embedder's, which has the window.
+/// Shared (`Arc`, and `Sync`): the UI thread connects each GPU process as
+/// it starts and closes it as Viz ends, and the browser's IO thread hands
+/// it what each says as it comes.
+pub trait GpuPresentation: Send + Sync {
+    /// A GPU process starts: what the window's compositor gives back of
+    /// its buffers from now on goes to `released`, on whichever thread
+    /// hears it. Its number, which what it says comes with: what the one
+    /// before said is nothing from now on.
+    fn connect(&self, released: Box<dyn Fn(BufferId) + Send + Sync>) -> u64;
+
+    /// What GPU process `generation` said of the window's buffers. An
+    /// error, why it can't be (a buffer the compositor wouldn't take, one
+    /// it never made): its bad message. Nothing from a GPU process gone,
+    /// or after [`Self::close`].
+    fn take(&self, generation: u64, msg: PresentationMsg) -> Result<(), String>;
+
+    /// No GPU process draws the window any more: nothing of it is shown
+    /// from now on. On the UI thread, before the window goes.
+    fn close(&self);
 }
 
 /// What Viz is in place of GPU processes that can't run any more (one has
@@ -185,6 +218,8 @@ struct StartAgain {
     crashes: RecentCrashes,
     /// What Viz is once no GPU process can run.
     fall_back: Option<GpuFallBack>,
+    /// What shows the window's buffers.
+    presentation: Option<Arc<dyn GpuPresentation>>,
 }
 
 /// The Viz a host started.
@@ -226,6 +261,9 @@ pub struct GpuHost {
     /// The display whose ticks go to the GPU process, till Viz is shut
     /// down.
     vsync: Option<Box<dyn viz::VSyncSource>>,
+    /// What shows the buffers GPU processes draw the window into, till no
+    /// GPU process draws it any more.
+    presentation: Option<Arc<dyn GpuPresentation>>,
 }
 
 impl GpuHost {
@@ -241,6 +279,7 @@ impl GpuHost {
             gpu_info: None,
             ca_layer_params: None,
             vsync: None,
+            presentation: None,
         }
     }
 
@@ -264,7 +303,15 @@ impl GpuHost {
                 output,
                 vsync,
                 fall_back,
-            } => match start_gpu_process(&*start, init, output, client.clone(), vsync) {
+                presentation,
+            } => match start_gpu_process(
+                &*start,
+                init,
+                output.clone(),
+                client.clone(),
+                vsync,
+                presentation.as_ref(),
+            ) {
                 Ok(GpuProcessStarted {
                     viz,
                     running,
@@ -277,12 +324,16 @@ impl GpuHost {
                         client,
                         crashes: RecentCrashes::default(),
                         fall_back,
+                        presentation,
                     };
                     (viz, running, vsync, Some(again))
                 }
                 // None starts, and none would again: Viz falls back, if
                 // it may, before anything is sent it.
                 Err(error) => {
+                    if let Some(presentation) = &presentation {
+                        presentation.close();
+                    }
                     let Some(fall_back) = fall_back else {
                         return Err(error);
                     };
@@ -296,27 +347,35 @@ impl GpuHost {
                     (VizSender::from(viz), running, None, None)
                 }
             },
-            GpuLauncher::Detached { sent, fall_back } => {
+            GpuLauncher::Detached {
+                sent,
+                fall_back,
+                presentation,
+            } => {
+                let channel = GpuChannelHost::new(
+                    client.clone(),
+                    FrameSinkClients::default(),
+                    detached_presentation(presentation.as_ref()),
+                );
                 let again = StartAgain {
                     start: None,
                     init,
                     output: GpuOutput::Offscreen(Size::default()),
-                    client: client.clone(),
+                    client,
                     crashes: RecentCrashes::default(),
                     fall_back,
+                    presentation,
                 };
                 (
                     VizSender::from(sent),
-                    Running::Detached(Some(GpuChannelHost::new(
-                        client,
-                        FrameSinkClients::default(),
-                    ))),
+                    Running::Detached(Some(channel)),
                     None,
                     Some(again),
                 )
             }
         };
         let mut host = Self::new(viz);
+        host.presentation = again.as_ref().and_then(|again| again.presentation.clone());
         host.running = Some(running);
         host.vsync = vsync;
         host.again = again;
@@ -413,6 +472,15 @@ impl GpuHost {
         // on fails at once.
         self.viz.unbind();
         self.viz_gone();
+        self.close_presentation();
+    }
+
+    /// No GPU process draws the window any more: what showed its buffers
+    /// lets go of them, here on the UI thread, while the window is alive.
+    fn close_presentation(&mut self) {
+        if let Some(presentation) = self.presentation.take() {
+            presentation.close();
+        }
     }
 
     /// Asks Viz for a copy of the next frame it draws, which goes to
@@ -543,6 +611,8 @@ impl GpuHost {
             return false;
         };
         self.vsync = None;
+        // Viz in this process shows what it draws itself.
+        self.close_presentation();
         match fall_back_to_this_process(why, fall_back, &output, init, client) {
             Ok((queue, running)) => {
                 self.viz.bind_queue(queue);
@@ -565,6 +635,7 @@ impl GpuHost {
             self.running = Some(Running::Detached(Some(GpuChannelHost::new(
                 again.client.clone(),
                 FrameSinkClients::default(),
+                detached_presentation(again.presentation.as_ref()),
             ))));
             return Ok(());
         };
@@ -573,13 +644,14 @@ impl GpuHost {
         let clients = FrameSinkClients::default();
         let gpu_init = GpuInit {
             viz: again.init,
-            output: again.output,
+            output: again.output.clone(),
             forwarded_vsync: self.vsync.is_some(),
         };
+        let presentation = connect(again.presentation.as_ref(), &started.link);
         let (child, link) = started.init(
             &gpu_init,
             io,
-            GpuChannelHost::new(again.client.clone(), clients.clone()),
+            GpuChannelHost::new(again.client.clone(), clients.clone(), presentation),
         )?;
         self.viz.bind_over(link.clone(), clients);
         self.running = Some(Running::Process { child, link });
@@ -711,6 +783,7 @@ fn start_gpu_process(
     output: GpuOutput,
     client: viz::FrameSinkManagerClient,
     vsync: Option<Box<dyn viz::VSyncSource>>,
+    presentation: Option<&Arc<dyn GpuPresentation>>,
 ) -> std::io::Result<GpuProcessStarted> {
     let io = io_thread()?;
     let started = StartedGpuProcess::start(start())?;
@@ -728,12 +801,44 @@ fn start_gpu_process(
         output,
         forwarded_vsync: vsync.is_some(),
     };
-    let (child, link) = started.init(&gpu_init, io, GpuChannelHost::new(client, clients))?;
+    let presentation = connect(presentation, &started.link);
+    let (child, link) = started.init(
+        &gpu_init,
+        io,
+        GpuChannelHost::new(client, clients, presentation),
+    )?;
     Ok(GpuProcessStarted {
         viz,
         running: Running::Process { child, link },
         vsync,
     })
+}
+
+/// Connects the GPU process whose channel is `link` to `presentation`,
+/// before it can say anything: what the compositor gives back goes to it
+/// alone. What shows its buffers, and its number there.
+fn connect(
+    presentation: Option<&Arc<dyn GpuPresentation>>,
+    link: &ChannelLink,
+) -> Option<(Arc<dyn GpuPresentation>, u64)> {
+    let presentation = presentation?;
+    let link = link.clone();
+    let generation = presentation.connect(Box::new(move |id| {
+        if send_over(&link, to_gpu::PRESENTATION, &BufferReleased(id)).is_err() {
+            tracing::trace!("a buffer given back as the GPU process has gone");
+        }
+    }));
+    Some((Arc::clone(presentation), generation))
+}
+
+/// [`connect`] for a GPU process with nothing at the other end: what the
+/// compositor gives back goes nowhere.
+fn detached_presentation(
+    presentation: Option<&Arc<dyn GpuPresentation>>,
+) -> Option<(Arc<dyn GpuPresentation>, u64)> {
+    let presentation = presentation?;
+    let generation = presentation.connect(Box::new(|_| {}));
+    Some((Arc::clone(presentation), generation))
 }
 
 /// No GPU process can run, for `why`: Viz is what `fall_back` makes for
@@ -886,13 +991,21 @@ struct GpuChannelHost {
     /// None once Viz has failed.
     host: Option<viz::FrameSinkManagerClient>,
     clients: FrameSinkClients,
+    /// What shows the buffers it draws the window into, and its number
+    /// there; none where it has none.
+    presentation: Option<(Arc<dyn GpuPresentation>, u64)>,
 }
 
 impl GpuChannelHost {
-    fn new(host: viz::FrameSinkManagerClient, clients: FrameSinkClients) -> Self {
+    fn new(
+        host: viz::FrameSinkManagerClient,
+        clients: FrameSinkClients,
+        presentation: Option<(Arc<dyn GpuPresentation>, u64)>,
+    ) -> Self {
         Self {
             host: Some(host),
             clients,
+            presentation,
         }
     }
 
@@ -921,6 +1034,19 @@ impl GpuChannelHost {
                 // has gone with it.
                 if !self.clients.send(frame_sink_id, msg) {
                     tracing::debug!(?frame_sink_id, "Viz told a sink with no client");
+                }
+            }
+            to_browser::PRESENTATION => {
+                let msg = payload.decode::<PresentationMsg>()?;
+                // A buffer with it is let go of.
+                if self.host.is_none() {
+                    return Ok(());
+                }
+                let (presentation, generation) =
+                    self.presentation.as_ref().ok_or(BadMessage::Rejected)?;
+                if let Err(why) = presentation.take(*generation, msg) {
+                    tracing::warn!(why, "the GPU process's buffer can't be shown");
+                    return Err(BadMessage::Rejected);
                 }
             }
             _ => return Err(BadMessage::Rejected),
@@ -1265,10 +1391,25 @@ mod tests {
         crossbeam_channel::Receiver<VizHostMsg>,
         crossbeam_channel::Receiver<VizMsg>,
     ) {
+        launched_detached_with(fall_back, None)
+    }
+
+    fn launched_detached_with(
+        fall_back: Option<GpuFallBack>,
+        presentation: Option<Arc<dyn GpuPresentation>>,
+    ) -> (
+        GpuHost,
+        crossbeam_channel::Receiver<VizHostMsg>,
+        crossbeam_channel::Receiver<VizMsg>,
+    ) {
         let (to_test, told) = crossbeam_channel::unbounded();
         let (sent, viz) = crossbeam_channel::unbounded();
         let host = GpuHost::launch(
-            GpuLauncher::Detached { sent, fall_back },
+            GpuLauncher::Detached {
+                sent,
+                fall_back,
+                presentation,
+            },
             init(),
             std::sync::Arc::new(move |msg| drop(to_test.send(msg))),
         )
@@ -1296,10 +1437,11 @@ mod tests {
         let (sent, viz) = crossbeam_channel::unbounded();
         let (made_for, outputs) = crossbeam_channel::unbounded();
         let fall_back: GpuFallBack = Box::new(move |output| {
-            made_for.send(*output).unwrap();
+            made_for.send(output.clone()).unwrap();
             Ok(GpuLauncher::Detached {
                 sent,
                 fall_back: None,
+                presentation: None,
             })
         });
         (fall_back, viz, outputs)
@@ -1331,6 +1473,7 @@ mod tests {
                 scale: 1.0,
                 background: Color::rgba(0, 0, 0, 255),
                 readback: true,
+                dmabuf: None,
             };
         }
         host.resize_output(Size::new(30, 20), 2.0).unwrap();
@@ -1354,6 +1497,7 @@ mod tests {
                 scale: 2.0,
                 background: Color::rgba(0, 0, 0, 255),
                 readback: true,
+                dmabuf: None,
             }]
         );
         sends_to(&way, &after);
@@ -1399,23 +1543,45 @@ mod tests {
     }
 
     /// No GPU process starts at all: Viz falls back as the host is
-    /// launched, if it may, and the launch fails otherwise.
+    /// launched, if it may, and the launch fails otherwise. Either way,
+    /// what would have shown its buffers is closed.
     #[test]
     fn a_gpu_process_that_doesnt_start_falls_back_as_it_is_launched() {
-        let launching = |fall_back| GpuLauncher::Process {
-            start: Box::new(|| {
-                ChildProcess::new(std::process::Command::new(
-                    "/a path no executable of machopo's is at",
-                ))
-            }),
-            output: GpuOutput::Offscreen(Size::new(3, 2)),
-            vsync: None,
-            fall_back,
-        };
+        let launching =
+            |fall_back, presentation: Option<Arc<dyn GpuPresentation>>| GpuLauncher::Process {
+                start: Box::new(|| {
+                    ChildProcess::new(std::process::Command::new(
+                        "/a path no executable of machopo's is at",
+                    ))
+                }),
+                output: GpuOutput::Offscreen(Size::new(3, 2)),
+                vsync: None,
+                fall_back,
+                presentation,
+            };
         let client = || -> viz::FrameSinkManagerClient { std::sync::Arc::new(drop) };
-        assert!(GpuHost::launch(launching(None), init(), client()).is_err());
+        let shown = Arc::new(Shown::default());
+        assert!(
+            GpuHost::launch(
+                launching(None, Some(Arc::clone(&shown) as Arc<dyn GpuPresentation>)),
+                init(),
+                client()
+            )
+            .is_err()
+        );
+        assert!(shown.closed());
+        let shown = Arc::new(Shown::default());
         let (fall_back, after, outputs) = falling_back();
-        let host = GpuHost::launch(launching(Some(fall_back)), init(), client()).unwrap();
+        let host = GpuHost::launch(
+            launching(
+                Some(fall_back),
+                Some(Arc::clone(&shown) as Arc<dyn GpuPresentation>),
+            ),
+            init(),
+            client(),
+        )
+        .unwrap();
+        assert!(shown.closed());
         assert_eq!(
             outputs.try_recv(),
             Ok(GpuOutput::Offscreen(Size::new(3, 2)))
@@ -1568,6 +1734,142 @@ mod tests {
         assert_eq!(client_told.try_iter().count(), 0);
     }
 
+    /// What stands in for the window's: what it was told, by which GPU
+    /// process.
+    #[derive(Default)]
+    struct Shown {
+        connected: base::AtomicSequenceNumber<u64>,
+        said: std::sync::Mutex<Vec<(u64, String)>>,
+        refuses: std::sync::atomic::AtomicBool,
+        closed: std::sync::atomic::AtomicBool,
+    }
+
+    impl GpuPresentation for Shown {
+        fn connect(&self, _: Box<dyn Fn(BufferId) + Send + Sync>) -> u64 {
+            self.connected.get_next() + 1
+        }
+
+        fn take(&self, generation: u64, msg: PresentationMsg) -> Result<(), String> {
+            if self.refuses.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("refused".to_owned());
+            }
+            self.said
+                .lock()
+                .unwrap()
+                .push((generation, format!("{msg:?}")));
+            Ok(())
+        }
+
+        fn close(&self) {
+            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl Shown {
+        fn said(&self) -> Vec<(u64, String)> {
+            std::mem::take(&mut *self.said.lock().unwrap())
+        }
+
+        fn closed(&self) -> bool {
+            self.closed.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// What a GPU process says of the window's buffers goes to what shows
+    /// them, with its number: each started again is another. One it can't
+    /// show is the GPU process's bad message, and one after Viz failed is
+    /// nothing. Shut down, what shows them is closed.
+    #[test]
+    fn a_gpu_processs_buffers_are_shown_as_its_own() {
+        let shown = Arc::new(Shown::default());
+        let (mut host, told, _viz) =
+            launched_detached_with(None, Some(Arc::clone(&shown) as Arc<dyn GpuPresentation>));
+        from_gpu(
+            &mut host,
+            to_browser::PRESENTATION,
+            &PresentationMsg::Present(BufferId(1)),
+        );
+        from_gpu(
+            &mut host,
+            to_browser::PRESENTATION,
+            &PresentationMsg::DestroyBuffer(BufferId(1)),
+        );
+        assert_eq!(
+            shown.said(),
+            [
+                (1, "Present(BufferId(1))".to_owned()),
+                (1, "DestroyBuffer(BufferId(1))".to_owned())
+            ]
+        );
+        // Started again: the next.
+        let _ = host.on_event(GpuHostEvent::GpuInfo(GpuInfo::default()));
+        assert_eq!(gone(&mut host, &told), GpuHostOutcome::StartedAgain);
+        from_gpu(
+            &mut host,
+            to_browser::PRESENTATION,
+            &PresentationMsg::Present(BufferId(2)),
+        );
+        assert_eq!(shown.said(), [(2, "Present(BufferId(2))".to_owned())]);
+        // One it can't show ends it.
+        shown
+            .refuses
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut payload = Vec::new();
+        codec::encode(
+            &PresentationMsg::Present(BufferId(3)),
+            &mut NoRegions,
+            &mut payload,
+        )
+        .unwrap();
+        assert_eq!(
+            host.deliver_from_gpu_process(to_browser::PRESENTATION, &payload),
+            Some(Err(BadMessage::Rejected))
+        );
+        assert!(matches!(told.try_recv(), Ok(VizHostMsg::GpuFailed(_))));
+        assert!(!shown.closed());
+        host.shutdown();
+        assert!(shown.closed());
+
+        // After Viz failed, nothing is shown.
+        let shown = Arc::new(Shown::default());
+        let (mut host, _told, _viz) =
+            launched_detached_with(None, Some(Arc::clone(&shown) as Arc<dyn GpuPresentation>));
+        from_gpu(
+            &mut host,
+            to_browser::HOST,
+            &VizHostMsg::GpuFailed(gpu_text("no device")),
+        );
+        from_gpu(
+            &mut host,
+            to_browser::PRESENTATION,
+            &PresentationMsg::Present(BufferId(1)),
+        );
+        assert!(shown.said().is_empty());
+        drop(host);
+        assert!(shown.closed());
+
+        // Where nothing shows them, a GPU process has none to say of.
+        let (mut host, _told, _viz) = launched_detached();
+        assert_eq!(
+            host.deliver_from_gpu_process(to_browser::PRESENTATION, &payload),
+            Some(Err(BadMessage::Rejected))
+        );
+    }
+
+    /// Falling back, Viz in this process shows what it draws itself: what
+    /// showed the GPU process's buffers is closed.
+    #[test]
+    fn falling_back_closes_what_showed_the_gpu_processs_buffers() {
+        let shown = Arc::new(Shown::default());
+        let (fall_back, _after, _outputs) = falling_back();
+        let (mut host, told, _viz) = launched_detached_with(
+            Some(fall_back),
+            Some(Arc::clone(&shown) as Arc<dyn GpuPresentation>),
+        );
+        assert_eq!(gone(&mut host, &told), GpuHostOutcome::FellBack);
+        assert!(shown.closed());
+    }
+
     /// The output Viz is told of is what a GPU process started again
     /// draws into: its size and scale, and the background.
     #[test]
@@ -1580,6 +1882,7 @@ mod tests {
                 scale: 1.0,
                 background: Color::rgba(0, 0, 0, 255),
                 readback: true,
+                dmabuf: None,
             };
         }
         host.resize_output(Size::new(30, 20), 2.0).unwrap();
@@ -1592,12 +1895,13 @@ mod tests {
             ]
         ));
         assert_eq!(
-            host.again.as_ref().map(|again| again.output),
+            host.again.as_ref().map(|again| again.output.clone()),
             Some(GpuOutput::Window {
                 size: Size::new(30, 20),
                 scale: 2.0,
                 background,
                 readback: true,
+                dmabuf: None,
             })
         );
     }

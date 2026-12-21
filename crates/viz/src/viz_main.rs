@@ -23,7 +23,8 @@ use ipc::endpoint::{self, Endpoint, Handler, IoLoop, Link, LoopHandle, Platform,
 use ipc::platform::Channel;
 use protocol::frame_sink_channel::{self, TILE_REGION_LEN, TILE_REGIONS};
 use protocol::gpu_channel::{
-    self, GpuDebug, GpuInit, GpuOutput, RendererChannel, ToClient, ToGpu, to_browser, to_gpu,
+    self, BufferId, BufferReleased, GpuDebug, GpuInit, GpuOutput, RendererChannel, ToClient, ToGpu,
+    to_browser, to_gpu,
 };
 use protocol::message_name::Named;
 #[cfg(target_os = "macos")]
@@ -42,6 +43,11 @@ use crate::{GpuSharedImages, SoftwareVSyncSource, VSyncSource, VSyncTick, WgpuRe
 /// display link keeps for Viz in the browser's process. Viz takes only
 /// the latest; one that comes when they are full is dropped.
 const FORWARDED_TICKS: usize = 4;
+
+/// What hears that the browser's compositor let go of buffer `id` of the
+/// window's: whether Viz is to draw again, a frame not drawn for want of
+/// a buffer since.
+pub type OnBufferReleased = Box<dyn Fn(u32) -> bool + Send>;
 
 /// How a GPU process ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +76,10 @@ struct GpuChannel<P: Platform> {
     /// takes a display link's: not by its queue, but by a source of its
     /// VSync's own.
     vsync: Option<Sender<VSyncTick>>,
+    /// Where the window's buffers the browser gives back go
+    /// (`to_gpu::PRESENTATION`): only a window drawn into buffers the
+    /// browser shows has them.
+    released: Option<OnBufferReleased>,
 }
 
 /// Ends this process abnormally, as a crash does (`chrome://gpucrash`'s
@@ -144,6 +154,13 @@ impl<P: Platform> Handler<P> for GpuChannel<P> {
                     && vsync.try_send(tick).is_err()
                 {
                     tracing::trace!("a tick of the browser's display Viz doesn't take");
+                }
+            }
+            to_gpu::PRESENTATION => {
+                let BufferReleased(BufferId(id)) = message.decode()?;
+                let released = self.released.as_ref().ok_or(BadMessage::Rejected)?;
+                if released(id) {
+                    self.to_viz(VizMsg::Display(DisplayMsg::ForceRedraw));
                 }
             }
             to_gpu::DEBUG => match message.decode::<GpuDebug>()? {
@@ -362,8 +379,9 @@ impl<P: Platform> Handler<P> for FromRenderer<P> {
 /// read by `endpoint`) on `io`, the process's IO thread, as
 /// [`run_gpu_process`] does: the first message goes to `init`, if it is
 /// given, and what is for Viz to `viz`, Viz's queue, a renderer process's
-/// checked can be right as it is read. On a platform of their own, a test
-/// or a fuzzer is the browser, the renderers and Viz around it.
+/// checked can be right as it is read; the window's buffers the browser
+/// gives back to `released`. On a platform of their own, a test or a
+/// fuzzer is the browser, the renderers and Viz around it.
 pub fn serve_gpu_channel<P: Platform>(
     io: &LoopHandle<P>,
     endpoint: Endpoint<P>,
@@ -371,6 +389,7 @@ pub fn serve_gpu_channel<P: Platform>(
     init: Option<Sender<GpuInit>>,
     viz: Sender<VizMsg>,
     vsync: Option<Sender<VSyncTick>>,
+    released: Option<OnBufferReleased>,
 ) {
     io.serve(
         endpoint,
@@ -381,6 +400,7 @@ pub fn serve_gpu_channel<P: Platform>(
             io: io.clone(),
             renderers: HashMap::new(),
             vsync,
+            released,
         },
     );
 }
@@ -396,42 +416,116 @@ fn tick_here(tick: gpu_channel::VSyncTick, now: Instant, now_ticks: ipc::TimeTic
     }
 }
 
+/// A browser's window, as the GPU process draws it (`GpuOutput::Window`).
+#[cfg_attr(
+    not(target_os = "macos"),
+    expect(dead_code, reason = "what the platform's windows don't need")
+)]
+struct WindowOutput {
+    size: gfx::Size,
+    scale: f32,
+    background: gfx::Color,
+    readback: bool,
+    /// What the window's compositor takes buffers as, on Linux.
+    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "Linux's"))]
+    dmabuf: Option<Box<gpu_channel::DmabufTarget>>,
+    /// What Viz tells the browser.
+    host: FrameSinkManagerClient,
+    /// The window's buffers, on Linux: what the browser is told of them,
+    /// and what it gives back.
+    #[cfg(target_os = "linux")]
+    buffers: (
+        Box<dyn Fn(viz_platform::linux::BufferEvent) + Send>,
+        viz_platform::linux::BufferReleases,
+    ),
+}
+
 /// What Viz draws a browser's window with in the GPU process
 /// (`GpuOutput::Window`; Chromium's `ImageTransportSurfaceOverlayMac`): on
 /// `CrGpuMain`, a layer in a context of this process's, whose number the
 /// browser hears (`VizHostMsg::CaLayerParams`) to show it in the window.
 #[cfg(target_os = "macos")]
-fn window_renderer(
-    size: gfx::Size,
-    scale: f32,
-    background: gfx::Color,
-    readback: bool,
-    host: &FrameSinkManagerClient,
-) -> Result<WgpuRenderer, String> {
+fn window_renderer(window: WindowOutput) -> Result<WgpuRenderer, String> {
     let presenter = viz_platform::macos::RemoteLayerPresenter::new(
         &crate::gpu_context::instance(),
-        size,
-        scale,
-        background,
-        readback,
+        window.size,
+        window.scale,
+        window.background,
+        window.readback,
     )?;
-    host(VizHostMsg::CaLayerParams(CaContextId(
+    (window.host)(VizHostMsg::CaLayerParams(CaContextId(
         presenter.context_id(),
     )));
     WgpuRenderer::with_presenter(Box::new(presenter), GpuSharedImages::new())
 }
 
+/// What Viz draws a browser's Wayland window with in the GPU process
+/// (`GpuOutput::Window`; Chromium's `GbmSurfacelessWayland`): on
+/// `CrGpuMain`, buffers shared with the browser, which shows them as it
+/// is told (`to_browser::PRESENTATION`). The window's backdrop is the
+/// browser's.
+#[cfg(target_os = "linux")]
+fn window_renderer(window: WindowOutput) -> Result<WgpuRenderer, String> {
+    let target = window
+        .dmabuf
+        .ok_or("the browser said nothing of the window's buffers")?;
+    let compositor = viz_platform::linux::CompositorFormats {
+        pci_bus_id: target.device.map(|device| device.to_string()),
+        modifiers: target.modifiers.as_slice().to_vec(),
+    };
+    let (send, releases) = window.buffers;
+    let presenter = viz_platform::linux::DmabufPresenter::new(
+        window.size,
+        window.scale,
+        window.readback,
+        compositor,
+        send,
+        releases,
+    );
+    WgpuRenderer::with_presenter(Box::new(presenter), GpuSharedImages::new())
+}
+
+/// The message that tells the browser of a buffer of the window's.
+#[cfg(target_os = "linux")]
+fn presentation_msg(
+    event: viz_platform::linux::BufferEvent,
+) -> Option<gpu_channel::PresentationMsg> {
+    use gpu_channel::{BufferPlane, DmabufBuffer, PresentationMsg};
+    use viz_platform::linux::BufferEvent;
+    Some(match event {
+        BufferEvent::Created {
+            id,
+            dmabuf,
+            size,
+            modifier,
+            planes,
+        } => {
+            let planes = planes
+                .into_iter()
+                .map(|plane| BufferPlane {
+                    offset: plane.offset,
+                    stride: plane.stride,
+                })
+                .collect();
+            PresentationMsg::CreateBuffer(DmabufBuffer {
+                id: BufferId(id),
+                dmabuf: dmabuf.into(),
+                size,
+                modifier,
+                // No more than Vulkan's memory planes, 4.
+                planes: protocol::BoundedVec::try_new(planes).ok()?,
+            })
+        }
+        BufferEvent::Present(id) => PresentationMsg::Present(BufferId(id)),
+        BufferEvent::Destroyed(id) => PresentationMsg::DestroyBuffer(BufferId(id)),
+    })
+}
+
 /// Elsewhere a window's output stays in the browser's process: a browser
 /// that asks for it here is told Viz can't draw.
-#[cfg(not(target_os = "macos"))]
-fn window_renderer(
-    _: gfx::Size,
-    _: f32,
-    _: gfx::Color,
-    _: bool,
-    _: &FrameSinkManagerClient,
-) -> Result<WgpuRenderer, String> {
-    Err("a GPU process draws a browser's window only on macOS".to_owned())
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn window_renderer(_: WindowOutput) -> Result<WgpuRenderer, String> {
+    Err("a GPU process draws a browser's window only on macOS and Linux".to_owned())
 }
 
 /// Runs Viz in this process until its channel is over: `channel` is the
@@ -451,6 +545,14 @@ pub fn run_gpu_process(channel: Channel, watchdog: Watchdog) -> GpuExit {
     // The one first message.
     let (init, first) = crossbeam_channel::bounded(1);
     let (ticks, forwarded) = crossbeam_channel::bounded(FORWARDED_TICKS);
+    // What the browser gives back of the window's buffers goes from the IO
+    // thread to the presenter on `CrGpuMain`.
+    #[cfg(target_os = "linux")]
+    let (releaser, releases) = viz_platform::linux::buffer_releases();
+    #[cfg(target_os = "linux")]
+    let released: Option<OnBufferReleased> = Some(Box::new(move |id| releaser.released(id)));
+    #[cfg(not(target_os = "linux"))]
+    let released = None;
     serve_gpu_channel(
         &io_handle,
         endpoint,
@@ -458,6 +560,7 @@ pub fn run_gpu_process(channel: Channel, watchdog: Watchdog) -> GpuExit {
         Some(init),
         to_viz,
         Some(ticks),
+        released,
     );
     // Chromium's `Chrome_ChildIOThread`.
     let Ok(io_thread) = std::thread::Builder::new()
@@ -540,15 +643,42 @@ pub fn run_gpu_process(channel: Channel, watchdog: Watchdog) -> GpuExit {
                     scale,
                     background,
                     readback,
+                    dmabuf,
                 } => {
-                    let told = Arc::clone(&host);
+                    #[cfg(target_os = "linux")]
+                    let buffers = {
+                        let to_browser = link.clone();
+                        let send = move |event| {
+                            if let Some(msg) = presentation_msg(event) {
+                                send_on(
+                                    &to_browser,
+                                    to_browser::PRESENTATION,
+                                    &msg,
+                                    "a buffer of the window's after the channel",
+                                );
+                            }
+                        };
+                        let send: Box<dyn Fn(viz_platform::linux::BufferEvent) + Send> =
+                            Box::new(send);
+                        (send, releases)
+                    };
+                    let window = WindowOutput {
+                        size,
+                        scale,
+                        background,
+                        readback,
+                        dmabuf,
+                        host: Arc::clone(&host),
+                        #[cfg(target_os = "linux")]
+                        buffers,
+                    };
                     crate::spawn_viz_compositor_thread_watched(
                         from_browser,
                         viz,
                         host,
                         vsync,
                         watched,
-                        move || window_renderer(size, scale, background, readback, &told),
+                        move || window_renderer(window),
                     )
                 }
             };
@@ -650,6 +780,16 @@ mod tests {
 
         /// One that the browser's display's ticks go to `vsync` from.
         fn ticked(vsync: Option<Sender<VSyncTick>>) -> Self {
+            Self::serving(vsync, None)
+        }
+
+        /// One whose window's buffers the browser gives back go to
+        /// `released`.
+        fn releasing(released: OnBufferReleased) -> Self {
+            Self::serving(None, Some(released))
+        }
+
+        fn serving(vsync: Option<Sender<VSyncTick>>, released: Option<OnBufferReleased>) -> Self {
             let (io, handle) = IoLoop::<Local>::new().unwrap();
             std::thread::spawn(move || io.run());
             let (browser_end, gpu_end) = local::pair(None);
@@ -658,7 +798,7 @@ mod tests {
             let (link, gpu_endpoint) = endpoint::endpoint(gpu_end, gpu_channel::config(false));
             let (to_viz, viz) = unbounded();
             let (told, heard) = unbounded();
-            serve_gpu_channel(&handle, gpu_endpoint, link, None, to_viz, vsync);
+            serve_gpu_channel(&handle, gpu_endpoint, link, None, to_viz, vsync, released);
             handle.serve(
                 browser_endpoint,
                 Hears {
@@ -982,6 +1122,42 @@ mod tests {
         let gpu = Gpu::new();
         gpu.browser.send(to_gpu::VSYNC, &tick(8_333)).unwrap();
         let _client = gpu.registered(SINK, PROCESS);
+    }
+
+    /// The window's buffers the browser gives back go by the IO thread to
+    /// the presenter; one given back as a frame wasn't drawn for want of
+    /// it has Viz draw again. A process whose window has no such buffers
+    /// takes none: the browser has its channel wrong.
+    #[test]
+    fn a_buffer_given_back_goes_to_the_presenter_and_may_redraw() {
+        let (heard, released) = unbounded();
+        let gpu = Gpu::releasing(Box::new(move |id| {
+            heard.send(id).unwrap();
+            id == 2
+        }));
+        gpu.browser
+            .send(to_gpu::PRESENTATION, &BufferReleased(BufferId(1)))
+            .unwrap();
+        assert_eq!(released.recv_timeout(TIMEOUT), Ok(1));
+        gpu.browser
+            .send(to_gpu::PRESENTATION, &BufferReleased(BufferId(2)))
+            .unwrap();
+        assert_eq!(released.recv_timeout(TIMEOUT), Ok(2));
+        // Only the second redraws.
+        assert!(matches!(
+            gpu.next_for_viz(),
+            VizMsg::Display(DisplayMsg::ForceRedraw)
+        ));
+        let _client = gpu.registered(SINK, PROCESS);
+
+        let gpu = Gpu::new();
+        gpu.browser
+            .send(to_gpu::PRESENTATION, &BufferReleased(BufferId(1)))
+            .unwrap();
+        assert!(matches!(
+            gpu.next_for_viz(),
+            VizMsg::Display(DisplayMsg::Shutdown)
+        ));
     }
 
     /// A renderer that doesn't read what Viz tells it has its channel

@@ -854,9 +854,10 @@ def cmd_scenarios(args: argparse.Namespace) -> int:
 
     Viz is a GPU process of its own (machopo's, started again), with
     `--in-process-gpu` threads of the browser's: of the test's own process
-    without `--window`. A real window's GPU process is macOS's only:
-    elsewhere a real window's Viz is threads of machopo's by default, and
-    machopo refuses `--gpu-process`."""
+    without `--window`. A real window has a GPU process unless said only on
+    macOS: elsewhere a real window's Viz is threads of machopo's by default
+    (machopo's own), Linux's Wayland window has one with `--gpu-process`,
+    and machopo refuses that on Windows."""
     if gpu_process_with_single_process(args):
         return 2
     env = gpu_process_env(
@@ -1226,8 +1227,9 @@ def gpu_process_env(gpu_process: bool | None, can_be_process: bool = True) -> di
 
 
 def real_window_has_gpu_process() -> bool:
-    """Whether a real window shows what a GPU process draws: macOS's only,
-    for now."""
+    """Whether a real window has a GPU process unless said: macOS's only,
+    machopo's own default, for now (Linux's Wayland window shows one with
+    `--gpu-process`, not by default)."""
     return sys.platform == "darwin"
 
 
@@ -2202,7 +2204,8 @@ def main() -> int:
             action="store_const",
             const=True,
             help="run machopo with --gpu-process: Viz a process of its own (sets MACHOPO_GPU_PROCESS=1); the "
-            "default where the run can have one (not --single-process; with --window, macOS only)",
+            "default where the run can have one (not --single-process; with --window, macOS only: Linux's "
+            "Wayland window has one only when asked, Windows' none)",
         )
         where.add_argument(
             "--in-process-gpu",

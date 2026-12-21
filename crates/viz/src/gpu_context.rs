@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use gfx::Size;
 use protocol::SharedBuffer;
 use protocol::viz::{BlendMode, MAX_TEXTURE_SIZE};
+use viz_platform::DeviceNeeds;
 
 use crate::display::Pixels;
 use crate::wgpu_renderer::{SHADER, UploadedResource, Vertex};
@@ -55,6 +56,28 @@ impl AdapterPreference {
             }
         }
     }
+}
+
+/// Of adapters of `types` with PCI addresses `pci_bus_ids` (in the order
+/// they were found), the one to take for `preference`: a GPU at `on`, the
+/// address of the GPU that shows what is drawn, if there is one (as
+/// Chromium's Ozone/Wayland takes the compositor's render node); else as
+/// [`pick_adapter`] picks.
+pub(crate) fn pick_adapter_on(
+    types: &[wgpu::DeviceType],
+    pci_bus_ids: &[&str],
+    preference: AdapterPreference,
+    on: Option<&str>,
+) -> Option<usize> {
+    let at = |(t, id): (&wgpu::DeviceType, &&str)| {
+        *t != wgpu::DeviceType::Cpu && on.is_some_and(|on| on == *id)
+    };
+    if preference == AdapterPreference::Gpu
+        && let Some(i) = types.iter().zip(pci_bus_ids).position(at)
+    {
+        return Some(i);
+    }
+    pick_adapter(types, preference)
 }
 
 /// Of adapters of `types` (in the order they were found), the one to take
@@ -125,6 +148,8 @@ pub(crate) struct GpuContext {
     /// Which device this is, counting from 0: what was put on another
     /// isn't drawn.
     pub(crate) generation: u64,
+    /// What the window it was made for needs of it.
+    needs: DeviceNeeds,
     /// Set when the device is lost, by wgpu's callback (on whichever thread
     /// polls it) or by `lose`.
     pub(crate) lost: Arc<AtomicBool>,
@@ -304,6 +329,19 @@ fn texture_bytes(size: Size) -> usize {
     size.checked_byte_size().unwrap_or(usize::MAX)
 }
 
+#[cfg(target_os = "linux")]
+use viz_platform::linux::request_device_exporting_sync_files;
+
+/// Only a Wayland window drawn in a GPU process needs a sync_file of a
+/// submission's end, and only Linux has one.
+#[cfg(not(target_os = "linux"))]
+fn request_device_exporting_sync_files(
+    _: &wgpu::Adapter,
+    _: &wgpu::DeviceDescriptor<'_>,
+) -> Result<(wgpu::Device, wgpu::Queue), String> {
+    Err("a sync_file of a GPU's work is Linux's".to_owned())
+}
+
 /// The process's device. A static is never dropped, so the Viz thread lets
 /// it go as it ends (`release_shared`), having waited for the GPU: a device
 /// still working as the process exits runs under the C++ destructors
@@ -311,39 +349,55 @@ fn texture_bytes(size: Size) -> usize {
 /// threads as it draws, and LLVM's globals torn down under them crashed it.
 static SHARED: Mutex<Option<Arc<GpuContext>>> = Mutex::new(None);
 
+/// Whether a device made for what `made_for` says serves a window that
+/// `needs` this: one that needs nothing, or the same.
+fn serves(made_for: &DeviceNeeds, needs: &DeviceNeeds) -> bool {
+    *needs == DeviceNeeds::default() || needs == made_for
+}
+
 impl GpuContext {
     /// The process's device, made now if there is none yet. `surface`, a
-    /// window's, must be one its adapter can draw to: the first context is
-    /// made for it; if a later one can't be (a process has one window, or
-    /// none, so this shouldn't happen), it gets a device of its own.
-    pub(crate) fn shared(surface: Option<&wgpu::Surface<'_>>) -> Result<Arc<Self>, String> {
+    /// window's, must be one its adapter can draw to, and the device have
+    /// what the window `needs`: the first context is made for it; if a
+    /// later one can't be (a process has one window, or none, so this
+    /// shouldn't happen), it gets a device of its own.
+    pub(crate) fn shared(
+        surface: Option<&wgpu::Surface<'_>>,
+        needs: &DeviceNeeds,
+    ) -> Result<Arc<Self>, String> {
         let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(context) = shared.as_ref() {
-            match surface {
-                Some(surface) if !context.adapter.is_surface_supported(surface) => {
-                    tracing::error!(
-                        "viz: the process's GPU adapter can't draw to this window; \
-                         it gets a device of its own"
-                    );
-                    return Self::new(Some(surface), 0).map(Arc::new);
-                }
-                _ => return Ok(context.clone()),
+            let drawable = surface.is_none_or(|s| context.adapter.is_surface_supported(s));
+            if drawable && context.serves(needs) {
+                return Ok(context.clone());
             }
+            tracing::error!(
+                "viz: the process's GPU device can't draw this window; it gets a device of \
+                 its own"
+            );
+            return Self::new(surface, needs, 0).map(Arc::new);
         }
-        let context = Arc::new(Self::new(surface, 0)?);
+        let context = Arc::new(Self::new(surface, needs, 0)?);
         *shared = Some(context.clone());
         Ok(context)
     }
 
+    /// Whether a window that `needs` this can draw with it.
+    fn serves(&self, needs: &DeviceNeeds) -> bool {
+        serves(&self.needs, needs)
+    }
+
     /// The device that comes after `lost`'s (lost): made now, unless
-    /// another renderer has made it already.
+    /// another renderer has made it already (and it has what `needs` says).
     pub(crate) fn replace_lost(
         lost: &GpuContext,
         surface: Option<&wgpu::Surface<'_>>,
+        needs: &DeviceNeeds,
     ) -> Result<Arc<Self>, String> {
         let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(context) = shared.as_ref()
             && context.generation > lost.generation
+            && context.serves(needs)
         {
             return Ok(context.clone());
         }
@@ -352,7 +406,7 @@ impl GpuContext {
             reason = "one generation a lost device: a u64 never runs out"
         )]
         let generation = lost.generation + 1;
-        let context = Arc::new(Self::new(surface, generation)?);
+        let context = Arc::new(Self::new(surface, needs, generation)?);
         *shared = Some(context.clone());
         Ok(context)
     }
@@ -379,27 +433,46 @@ impl GpuContext {
     }
 
     /// A new device, on the adapter [`AdapterPreference::from_env`] picks
-    /// (one that can draw to `surface`, if any). Blocks while it is made.
-    fn new(surface: Option<&wgpu::Surface<'_>>, generation: u64) -> Result<Self, String> {
+    /// (one that can draw to `surface`, if any, and has what `needs` says).
+    /// Blocks while it is made.
+    fn new(
+        surface: Option<&wgpu::Surface<'_>>,
+        needs: &DeviceNeeds,
+        generation: u64,
+    ) -> Result<Self, String> {
         let instance = instance();
         let preference = AdapterPreference::from_env();
         let adapters: Vec<wgpu::Adapter> =
             pollster::block_on(instance.enumerate_adapters(BACKENDS))
                 .into_iter()
                 .filter(|adapter| surface.is_none_or(|s| adapter.is_surface_supported(s)))
+                // A sync_file comes only out of Vulkan's semaphores.
+                .filter(|adapter| {
+                    !needs.exports_sync_files || adapter.get_info().backend == wgpu::Backend::Vulkan
+                })
                 .collect();
-        let types: Vec<_> = adapters.iter().map(|a| a.get_info().device_type).collect();
-        let adapter = pick_adapter(&types, preference)
-            .and_then(|i| adapters.get(i).cloned())
-            .ok_or_else(|| match preference {
-                AdapterPreference::Gpu => "no GPU adapter, and no CPU one either \
+        let infos: Vec<_> = adapters.iter().map(wgpu::Adapter::get_info).collect();
+        let types: Vec<_> = infos.iter().map(|info| info.device_type).collect();
+        let pci_bus_ids: Vec<_> = infos
+            .iter()
+            .map(|info| info.device_pci_bus_id.as_str())
+            .collect();
+        let adapter = pick_adapter_on(
+            &types,
+            &pci_bus_ids,
+            preference,
+            needs.pci_bus_id.as_deref(),
+        )
+        .and_then(|i| adapters.get(i).cloned())
+        .ok_or_else(|| match preference {
+            AdapterPreference::Gpu => "no GPU adapter, and no CPU one either \
                     (WARP on Windows; on Linux, Mesa's lavapipe or llvmpipe)"
-                    .to_owned(),
-                AdapterPreference::Cpu => format!(
-                    "{ADAPTER_ENV}=cpu, but there is no CPU adapter \
+                .to_owned(),
+            AdapterPreference::Cpu => format!(
+                "{ADAPTER_ENV}=cpu, but there is no CPU adapter \
                      (WARP on Windows; on Linux, Mesa's lavapipe or llvmpipe)"
-                ),
-            })?;
+            ),
+        })?;
         let info = adapter.get_info();
         tracing::info!(adapter = ?info, generation, "viz: using adapter");
         // Render passes, windows and out-of-process frames are made up to
@@ -419,12 +492,17 @@ impl GpuContext {
             );
         }
 
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        let descriptor = wgpu::DeviceDescriptor {
             label: Some("viz"),
             required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
             ..Default::default()
-        }))
-        .map_err(|e| format!("request_device failed: {e}"))?;
+        };
+        let (device, queue) = if needs.exports_sync_files {
+            request_device_exporting_sync_files(&adapter, &descriptor)?
+        } else {
+            pollster::block_on(adapter.request_device(&descriptor))
+                .map_err(|e| format!("request_device failed: {e}"))?
+        };
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("viz quad shader"),
@@ -521,6 +599,7 @@ impl GpuContext {
 
         Ok(Self {
             generation,
+            needs: needs.clone(),
             lost,
             adapter,
             device,
@@ -1030,6 +1109,57 @@ mod tests {
         // No GPU: the CPU adapter.
         assert_eq!(pick_adapter(&[Cpu, Cpu], gpu), Some(0));
         assert_eq!(pick_adapter(&[], gpu), None);
+    }
+
+    #[test]
+    fn the_gpu_that_shows_the_window_is_taken_first() {
+        let gpu = AdapterPreference::Gpu;
+        let ids = ["0000:01:00.0", "0000:c1:00.0", ""];
+        let types = [DiscreteGpu, IntegratedGpu, Cpu];
+        // The compositor's, though the other is discrete.
+        assert_eq!(
+            pick_adapter_on(&types, &ids, gpu, Some("0000:c1:00.0")),
+            Some(1)
+        );
+        // None at that address, or no address: as ever.
+        assert_eq!(
+            pick_adapter_on(&types, &ids, gpu, Some("0000:02:00.0")),
+            Some(0)
+        );
+        assert_eq!(pick_adapter_on(&types, &ids, gpu, None), Some(0));
+        // Never the CPU adapter for an address, even an empty one.
+        assert_eq!(pick_adapter_on(&types, &ids, gpu, Some("")), Some(0));
+        // With the CPU adapter asked for, it.
+        assert_eq!(
+            pick_adapter_on(&types, &ids, AdapterPreference::Cpu, Some("0000:c1:00.0")),
+            Some(2)
+        );
+    }
+
+    /// A device made for a window that needs some of it serves only that
+    /// window, and those that need nothing; one made for nothing serves
+    /// none that needs something.
+    #[test]
+    fn a_device_serves_a_window_that_needs_nothing_or_what_it_was_made_for() {
+        let nothing = DeviceNeeds::default();
+        let window = DeviceNeeds {
+            pci_bus_id: Some("0000:c1:00.0".to_owned()),
+            exports_sync_files: true,
+        };
+        assert!(serves(&nothing, &nothing));
+        assert!(serves(&window, &nothing));
+        assert!(serves(&window, &window));
+        assert!(!serves(&nothing, &window));
+        let elsewhere = DeviceNeeds {
+            pci_bus_id: Some("0000:01:00.0".to_owned()),
+            ..window.clone()
+        };
+        assert!(!serves(&window, &elsewhere));
+        let unsynced = DeviceNeeds {
+            exports_sync_files: false,
+            ..window.clone()
+        };
+        assert!(!serves(&window, &unsynced));
     }
 
     #[test]

@@ -178,7 +178,7 @@ impl Gpu {
             endpoint::endpoint(browser_end, gpu_channel::config(true));
         let (gpu, gpu_endpoint) = endpoint::endpoint(gpu_end, gpu_channel::config(false));
         let (to_viz, viz) = unbounded();
-        viz::serve_gpu_channel(&handle, gpu_endpoint, gpu, None, to_viz, None);
+        viz::serve_gpu_channel(&handle, gpu_endpoint, gpu, None, to_viz, None, None);
         let (told, told_browser) = unbounded();
         handle.serve(browser_endpoint, Browser(told));
         let connect = |process| {

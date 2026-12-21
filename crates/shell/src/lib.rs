@@ -140,16 +140,18 @@ pub fn gpu_main(start: GpuStart) -> u8 {
 /// Viz as a GPU process of its own, `executable` started again as one
 /// ([`GPU_PROCESS_SWITCH`]), as often as one is in place of one gone,
 /// drawing into `output`, ticked by `vsync`'s
-/// display if there is one (it stays here and forwards its ticks). It
-/// enters its sandbox (unless the browser was told `--no-sandbox`), has
-/// the watchdog the browser's switches say, and only the listed part of
-/// the browser's environment. Once none can run, Viz is what `fall_back`
-/// makes, if there is one.
+/// display if there is one (it stays here and forwards its ticks), the
+/// buffers it draws the window into shown by `presentation` where the
+/// browser shows them. It enters its sandbox (unless the browser was told
+/// `--no-sandbox`), has the watchdog the browser's switches say, and only
+/// the listed part of the browser's environment. Once none can run, Viz
+/// is what `fall_back` makes, if there is one.
 pub fn gpu_process_launcher(
     executable: std::path::PathBuf,
     output: protocol::gpu_channel::GpuOutput,
     vsync: Option<Box<dyn viz::VSyncSource>>,
     fall_back: Option<browser::GpuFallBack>,
+    presentation: Option<std::sync::Arc<dyn browser::GpuPresentation>>,
 ) -> browser::GpuLauncher {
     browser::GpuLauncher::Process {
         start: Box::new(move || {
@@ -166,6 +168,7 @@ pub fn gpu_process_launcher(
         output,
         vsync,
         fall_back,
+        presentation,
     }
 }
 

@@ -263,6 +263,21 @@ pub fn acquire_surface_with_retry<T>(
     Err("outdated")
 }
 
+/// What the device a presenter draws with must be, beyond what Viz needs
+/// of any ([`PlatformPresenter::device_needs`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeviceNeeds {
+    /// The adapter on this PCI bus (`domain:bus:device.function`, as
+    /// `wgpu::AdapterInfo::device_pci_bus_id` has it), if there is one:
+    /// the GPU the window's compositor composites on. Another draws for it
+    /// too, at a cost the presenter knows.
+    pub pci_bus_id: Option<String>,
+    /// A Vulkan device that exports a submission's end as a Linux
+    /// sync_file (`VK_KHR_external_semaphore_fd`), which wgpu doesn't open
+    /// by itself: the presenter can't do without one.
+    pub exports_sync_files: bool,
+}
+
 /// Per-window presentation backend owned by `CrGpuMain` (Chromium's
 /// `SkiaOutputDevice` + platform layer tree root).
 ///
@@ -275,6 +290,12 @@ pub trait PlatformPresenter: Send {
     /// can select an adapter able to present to it, or `None` for surface-less
     /// backends.
     fn compatible_surface(&self) -> Option<&wgpu::Surface<'static>>;
+
+    /// What the device it draws with must be, beyond what Viz needs of any:
+    /// nothing, but where the window is shown by another process.
+    fn device_needs(&self) -> DeviceNeeds {
+        DeviceNeeds::default()
+    }
 
     /// Configures this presenter's swapchain(s) and native backing surfaces for
     /// `adapter` / `device` / `queue` (called once at startup and again after a
@@ -336,8 +357,9 @@ pub trait PlatformPresenter: Send {
         submit_lock: &Mutex<()>,
     ) -> Result<FrameTarget, PresentError>;
 
-    /// Presents `target` to the OS compositor.
-    fn present(&mut self, queue: &wgpu::Queue, target: FrameTarget);
+    /// Presents `target` to the OS compositor. What it submits it submits
+    /// holding `submit_lock`, as every submission to `queue` is.
+    fn present(&mut self, queue: &wgpu::Queue, target: FrameTarget, submit_lock: &Mutex<()>);
 }
 
 /// Records a new physical surface size and marks the swap chain for deferred
@@ -581,7 +603,7 @@ impl PlatformPresenter for SurfacePresenter {
         }
     }
 
-    fn present(&mut self, queue: &wgpu::Queue, target: FrameTarget) {
+    fn present(&mut self, queue: &wgpu::Queue, target: FrameTarget, _submit_lock: &Mutex<()>) {
         if let FrameTarget::Surface(surface_texture) = target {
             queue.present(surface_texture);
         }

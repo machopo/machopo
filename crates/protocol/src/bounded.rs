@@ -247,6 +247,8 @@ impl_fixed_wire_len! {
     ipc::TimeTicks => 15,
     ipc::data_pipe::Consumer => 5,
     ipc::file::ReadOnlyFile => 5,
+    // Which of the message's handles it is: a `u32`, a varint.
+    ipc::platform_handle::PlatformHandle => 5,
     // Its number (a `u32`) and its length (a `u64`), varints.
     ipc::getter::Getter => 5 + 10,
     // In a region, always: which of the two ways a buffer goes (one

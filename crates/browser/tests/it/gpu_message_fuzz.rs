@@ -15,7 +15,9 @@
 //! most of the time, so they reach the tab's own; or are bytes as they
 //! come, to whichever destination. The tab's sinks go to Viz's queue, not
 //! to the GPU process, so what it tells a sink's client finds none: what a
-//! client is told is the client's to take.
+//! client is told is the client's to take. What it says of the window's
+//! buffers goes to what shows them, which here takes it all: the window's
+//! checks are the platform's, with no window here.
 //!
 //! What it looks for is a panic: a GPU process that can end the browser
 //! ends every tab with it. Viz's failure, or a message the channel
@@ -24,14 +26,14 @@
 use std::sync::{Arc, OnceLock};
 
 use browser::{
-    BadMessageReason, ContentsEvent, GpuHost, GpuHostOutcome, GpuLauncher, NetworkContextParams,
-    Profile, StoragePartition,
+    BadMessageReason, ContentsEvent, GpuHost, GpuHostOutcome, GpuLauncher, GpuPresentation,
+    NetworkContextParams, Profile, StoragePartition,
 };
 use crossbeam_channel::{Receiver, unbounded};
 use ipc::codec::{self, NoRegions};
 use ipc::core::frame::BadMessage;
 use protocol::TabId;
-use protocol::gpu_channel::{ToClient, to_browser};
+use protocol::gpu_channel::{BufferId, PresentationMsg, ToClient, to_browser};
 use protocol::input::{InputEvent, Modifiers, MouseButton};
 use protocol::viz::{FrameSinkId, VizHostMsg, VizInit, VizMsg};
 use serde::Serialize;
@@ -74,6 +76,21 @@ fn partition() -> StoragePartition {
         .clone()
 }
 
+/// What stands in for the window's buffers: takes all it is told.
+struct Shows;
+
+impl GpuPresentation for Shows {
+    fn connect(&self, _: Box<dyn Fn(BufferId) + Send + Sync>) -> u64 {
+        1
+    }
+
+    fn take(&self, _: u64, _: PresentationMsg) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn close(&self) {}
+}
+
 /// The browser's own frame, which Viz draws.
 const ROOT: FrameSinkId = FrameSinkId {
     client_id: 0,
@@ -103,6 +120,7 @@ impl Browser {
             GpuLauncher::Detached {
                 sent: viz.clone(),
                 fall_back: None,
+                presentation: Some(Arc::new(Shows)),
             },
             VizInit {
                 root_frame_sink: ROOT,

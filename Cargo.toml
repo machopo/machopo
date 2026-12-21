@@ -135,6 +135,10 @@ windows = { version = "0.62", features = [
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+# Vulkan as wgpu-hal has it (the same version, in the tree already through
+# it): the buffers a GPU process draws a Wayland window into, which it
+# allocates and shares as dmabufs, on wgpu's device (`viz_platform`).
+ash = "0.38"
 # Core Animation presentation and CADisplayLink VSync in `viz_platform` on
 # macOS (all in the tree already, through `wgpu-hal`'s Metal backend and
 # `raw-window-metal`).

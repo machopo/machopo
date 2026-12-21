@@ -283,17 +283,43 @@ impl Gpu {
         })
     }
 
-    fn configure(&self, presenter: &mut WaylandSubsurfacePresenter) {
+    /// One whose submissions' ends come out as sync_files, as a GPU
+    /// process's that draws a Wayland window.
+    fn exporting_sync_files(host: &Host) -> Option<Self> {
+        let adapter = pollster::block_on(
+            host.instance
+                .request_adapter(&wgpu::RequestAdapterOptions::default()),
+        )
+        .ok()?;
+        let (device, queue) =
+            request_device_exporting_sync_files(&adapter, &wgpu::DeviceDescriptor::default())
+                .map_err(|err| eprintln!("skipped: {err}"))
+                .ok()?;
+        Some(Self {
+            adapter,
+            device,
+            queue,
+            submit_lock: Mutex::new(()),
+        })
+    }
+
+    fn configure(&self, presenter: &mut dyn PlatformPresenter) {
         presenter
             .configure_for_device(&self.adapter, &self.device, &self.queue, &self.submit_lock)
             .expect("the content surface is configured");
     }
 
     /// Draws and presents one frame; the size it was drawn at.
-    fn frame(&self, presenter: &mut WaylandSubsurfacePresenter) -> Size {
+    fn frame(&self, presenter: &mut dyn PlatformPresenter) -> Size {
+        self.try_frame(presenter).expect("a texture to draw into")
+    }
+
+    /// Draws and presents one frame, if there is a texture to draw into;
+    /// the size it was drawn at.
+    fn try_frame(&self, presenter: &mut dyn PlatformPresenter) -> Option<Size> {
         let target = presenter
             .acquire_target(&self.device, &self.queue, &self.submit_lock)
-            .expect("a texture to draw into");
+            .ok()?;
         let size = Size::new(target.texture().width(), target.texture().height());
         let view = target.texture().create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -316,8 +342,8 @@ impl Gpu {
             });
         }
         self.queue.submit([encoder.finish()]);
-        presenter.present(&self.queue, target);
-        size
+        presenter.present(&self.queue, target, &self.submit_lock);
+        Some(size)
     }
 }
 
@@ -435,5 +461,283 @@ fn a_window_is_shown_ticked_by_the_compositor_and_resized_without_error() {
 
     drop(presenter);
     drop(vsync);
+    host.assert_healthy();
+}
+
+/// A GPU process's window as the browser has it, and the presenter that
+/// draws into it, as the GPU process has it: what the one says goes to the
+/// other by hand.
+struct DmabufWindow {
+    window: WaylandDmabufWindow,
+    generation: u64,
+    presenter: DmabufPresenter,
+    events: crossbeam_channel::Receiver<BufferEvent>,
+    releaser: BufferReleaser,
+    gpu: Gpu,
+}
+
+impl DmabufWindow {
+    /// `None` (the test is skipped) where the compositor or the GPU can't.
+    fn new(host: &Host, released: Box<dyn Fn(u32) + Send + Sync>) -> Option<Self> {
+        let window = create_wayland_dmabuf_window(
+            host.handles(),
+            Size::new(640, 480),
+            1.0,
+            Color::rgb(53, 54, 58),
+            8192,
+        )
+        .map_err(|err| eprintln!("skipped: {err}"))
+        .ok()?;
+        let gpu = Gpu::exporting_sync_files(host)?;
+        // A frame says at most that a buffer was made and that it is shown,
+        // a resize that some are dropped: each taken before the next.
+        let (send, events) = crossbeam_channel::bounded(16);
+        let (releaser, releases) = buffer_releases();
+        let mut presenter = DmabufPresenter::new(
+            Size::new(640, 480),
+            1.0,
+            false,
+            window.formats.clone(),
+            Box::new(move |event| send.try_send(event).unwrap()),
+            releases,
+        );
+        gpu.configure(&mut presenter);
+        let generation = window.host.connect(released);
+        Some(Self {
+            window,
+            generation,
+            presenter,
+            events,
+            releaser,
+            gpu,
+        })
+    }
+
+    /// Draws a frame, if a buffer is free, and has the browser take what
+    /// the presenter said: the buffers made, and the one shown.
+    fn frame(&mut self) -> (Vec<u32>, Option<u32>) {
+        let drawn = self.gpu.try_frame(&mut self.presenter).is_some();
+        let (made, shown) = self.take();
+        assert_eq!(shown.is_some(), drawn);
+        (made, shown)
+    }
+
+    /// Has the browser take what the presenter said since: the buffers
+    /// made, and the last shown.
+    fn take(&mut self) -> (Vec<u32>, Option<u32>) {
+        let mut made = Vec::new();
+        let mut shown = None;
+        for event in self.events.try_iter() {
+            match event {
+                BufferEvent::Created {
+                    id,
+                    dmabuf,
+                    size,
+                    modifier,
+                    planes,
+                } => {
+                    self.window
+                        .host
+                        .create_buffer(self.generation, id, dmabuf, size, modifier, &planes)
+                        .expect("a buffer the compositor takes");
+                    made.push(id);
+                }
+                BufferEvent::Present(id) => {
+                    self.window.host.present(self.generation, id).unwrap();
+                    shown = Some(id);
+                }
+                BufferEvent::Destroyed(id) => {
+                    self.window
+                        .host
+                        .destroy_buffer(self.generation, id)
+                        .unwrap();
+                }
+            }
+        }
+        (made, shown)
+    }
+}
+
+/// The buffers a GPU process draws into are ones the compositor takes
+/// (it ends the connection for one it doesn't), at most three of them,
+/// each drawn into again once it comes back; one that comes back after a
+/// frame went undrawn for want of one has Viz draw again. What the browser
+/// can't take of them, it refuses, before the compositor sees it.
+#[test]
+fn a_gpu_processs_buffers_are_taken_by_the_compositor() {
+    let Some(mut host) = Host::connect() else {
+        eprintln!("skipped: no Wayland compositor");
+        return;
+    };
+    let Some(mut window) = DmabufWindow::new(&host, Box::new(|_| {})) else {
+        return;
+    };
+    assert!(!window.window.formats.modifiers.is_empty());
+    // Three, made as they are needed, and then none free.
+    for id in 1..=3 {
+        assert_eq!(window.frame(), (vec![id], Some(id)));
+        host.assert_healthy();
+    }
+    assert_eq!(window.frame(), (vec![], None));
+    // The second back: drawn into again, and Viz is to draw, a frame
+    // having gone undrawn.
+    assert!(window.releaser.released(2));
+    assert_eq!(window.frame(), (vec![], Some(2)));
+    assert!(!window.releaser.released(1));
+    assert_eq!(window.frame(), (vec![], Some(1)));
+    host.assert_healthy();
+
+    // What it can't take: one made twice, one that isn't a dmabuf, too
+    // many, and one shown or destroyed that isn't there.
+    let host_side = window.window.host.clone();
+    let generation = window.generation;
+    let memfd = rustix::fs::memfd_create("not a dmabuf", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+    rustix::fs::ftruncate(&memfd, 4 << 20).unwrap();
+    let plane = [DmabufPlane {
+        offset: 0,
+        stride: 2560,
+    }];
+    let refused = |id: u32, fd: std::os::fd::OwnedFd| {
+        host_side
+            .create_buffer(generation, id, fd, Size::new(640, 480), 0, &plane)
+            .unwrap_err()
+    };
+    assert_eq!(
+        refused(1, memfd.try_clone().unwrap()),
+        "buffer 1 made twice"
+    );
+    assert_eq!(
+        refused(4, memfd.try_clone().unwrap()),
+        "more than 3 buffers"
+    );
+    assert!(host_side.present(generation, 4).is_err());
+    assert!(host_side.destroy_buffer(generation, 4).is_err());
+    host.assert_healthy();
+
+    // A new size: the free ones of the old go now, the others as they come
+    // back, and the new are made. Nothing of it is an error.
+    window.presenter.resize(Size::new(320, 240), 1.0);
+    window.releaser.released(3);
+    let (made, shown) = window.frame();
+    assert_eq!((made.len(), shown), (1, made.first().copied()));
+    host.assert_healthy();
+    // One destroyed is let go of, the one shown when it is replaced.
+    for id in [1, 2] {
+        window.releaser.released(id);
+    }
+    let (made, shown) = window.frame();
+    assert_eq!(made.len(), 1);
+    window.take();
+    host.assert_healthy();
+    assert!(refused(9, memfd.try_clone().unwrap()).starts_with("a buffer that isn't a dmabuf"));
+    let (Some(&last), Some(shown)) = (made.first(), shown) else {
+        panic!("one made and shown");
+    };
+    let before = window.window.host.buffers();
+    assert_eq!(before.len(), 2, "{before:?}");
+    let (_, other) = before
+        .iter()
+        .copied()
+        .find(|&(_, id)| id != shown)
+        .expect("another");
+    assert_eq!(window.window.host.destroy_buffer(generation, shown), Ok(()));
+    assert_eq!(window.window.host.buffers(), before);
+    assert!(window.window.host.present(generation, shown).is_err());
+    assert!(
+        window
+            .window
+            .host
+            .destroy_buffer(generation, shown)
+            .is_err()
+    );
+    assert_eq!(window.window.host.present(generation, other), Ok(()));
+    assert_eq!(window.window.host.buffers(), [(generation, other)]);
+    assert_eq!(last, shown);
+    // One more, shown: the other is still there.
+    let (made, now) = window.frame();
+    let (Some(&newest), Some(now)) = (made.first(), now) else {
+        panic!("one more made and shown");
+    };
+    assert_eq!(newest, now);
+    assert_eq!(
+        window.window.host.buffers(),
+        [(generation, other), (generation, newest)]
+    );
+    host.assert_healthy();
+
+    // Another GPU process: what the one gone says is nothing; its buffers
+    // go as soon as they aren't shown.
+    let old = window.generation;
+    window.generation = window.window.host.connect(Box::new(|_| {}));
+    assert!(window.generation > old);
+    assert_eq!(window.window.host.buffers(), [(old, newest)]);
+    assert_eq!(window.window.host.present(old, 1), Ok(()));
+    assert_eq!(window.window.host.destroy_buffer(old, 77), Ok(()));
+    host.assert_healthy();
+
+    // Closed, nothing is shown, and nothing is an error.
+    window.window.host.close();
+    assert_eq!(window.window.host.present(window.generation, 1), Ok(()));
+    window.window.host.set_background_color(Color::WHITE);
+    let DmabufWindow {
+        presenter,
+        window: WaylandDmabufWindow { vsync, .. },
+        ..
+    } = window;
+    drop(presenter);
+    drop(vsync);
+    host.assert_healthy();
+}
+
+/// The whole of it, on the screen (with `MACHOPO_WINDOW_TESTS`): a GPU
+/// process's frames are shown, ticked by the compositor's frame callbacks,
+/// which the browser forwards, and its buffers come back as the
+/// compositor is done with them, three of them drawn into again and again.
+#[test]
+fn a_gpu_processs_window_is_shown_and_its_buffers_come_back() {
+    if std::env::var_os("MACHOPO_WINDOW_TESTS").is_none() {
+        eprintln!("skipped without MACHOPO_WINDOW_TESTS");
+        return;
+    }
+    let Some(mut host) = Host::connect() else {
+        eprintln!("skipped: no Wayland compositor");
+        return;
+    };
+    if host.become_a_window(640, 480).is_none() {
+        eprintln!("skipped: the compositor has no xdg_wm_base or wp_viewporter");
+        return;
+    }
+    // The compositor has at most three to give back before the test takes
+    // them.
+    let (back, came_back) = crossbeam_channel::bounded(16);
+    let Some(mut window) = DmabufWindow::new(&host, Box::new(move |id| back.try_send(id).unwrap()))
+    else {
+        return;
+    };
+    let (ticked, ticks) = crossbeam_channel::bounded(4);
+    assert!(window.window.vsync.forward_ticks(Box::new(move |tick| {
+        // Full, the frame waits for the next.
+        let _ = ticked.try_send(tick);
+        true
+    })));
+    window.window.vsync.set_active(true);
+    let mut made = Vec::new();
+    let mut shown = 0;
+    while shown < 60 {
+        ticks
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a tick, the compositor's or the timer's");
+        for id in came_back.try_iter() {
+            window.releaser.released(id);
+        }
+        let (new, frame) = window.frame();
+        made.extend(new);
+        shown += usize::from(frame.is_some());
+    }
+    assert!(made.len() <= 3, "{made:?}");
+    assert!(window.window.vsync.ticked_by_frame_callbacks());
+    host.assert_healthy();
+    window.window.host.close();
+    drop(window);
     host.assert_healthy();
 }

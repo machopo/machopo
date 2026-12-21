@@ -22,7 +22,7 @@ use crate::viz::{
     ChildProcessId, CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, DisplayMsg,
     FrameSinkClient, FrameSinkId, MAX_SHARED_IMAGE_BYTES, Mailbox, SinkGrant, VizInit, VizMsg,
 };
-use crate::{BoundedSharedBuffer, MaxWireLen};
+use crate::{BoundedSharedBuffer, BoundedVec, MaxWireLen};
 
 /// The destinations at the GPU process's end: what the browser's messages
 /// are for.
@@ -40,8 +40,11 @@ pub mod to_gpu {
     pub const VSYNC: u32 = 3;
     /// [`super::GpuDebug`]: what a debug URL asks of the GPU process.
     pub const DEBUG: u32 = 4;
+    /// [`super::BufferReleased`]: the window's compositor is done with a
+    /// buffer the GPU process draws the window into.
+    pub const PRESENTATION: u32 = 5;
     /// How many there are.
-    pub const COUNT: u32 = 5;
+    pub const COUNT: u32 = 6;
 }
 
 /// The destinations at the browser's end: what the GPU process's messages
@@ -52,8 +55,11 @@ pub mod to_browser {
     /// [`super::ToClient`], for the client of a sink the browser
     /// registered.
     pub const CLIENT: u32 = 1;
+    /// [`super::PresentationMsg`]: the buffers the GPU process draws the
+    /// window into, for the browser to show.
+    pub const PRESENTATION: u32 = 2;
     /// How many there are.
-    pub const COUNT: u32 = 2;
+    pub const COUNT: u32 = 3;
 }
 
 /// The most bytes of shared memory the browser writes into for the GPU
@@ -68,8 +74,12 @@ const REGION_LIMIT: usize = 64 << 20;
 const COPY_REGION_LIMIT: usize = 128 << 20;
 
 /// How the browser's end of a GPU process's channel is made (`browser`),
-/// and the GPU process's. Only the browser attaches handles, so it makes
-/// the shared memory both ways; neither opens pipes to the other.
+/// and the GPU process's. The browser attaches handles, so it makes the
+/// shared memory both ways; neither opens pipes to the other. The GPU
+/// process attaches one kind, where the platform lets it: the buffer it
+/// drew the window into ([`DmabufBuffer`]), for the browser to hand the
+/// window's compositor, which the browser checks is fit for that before
+/// it does.
 pub const fn config(browser: bool) -> Config {
     Config {
         destinations: if browser {
@@ -79,7 +89,7 @@ pub const fn config(browser: bool) -> Config {
         },
         may_attach: browser,
         peer_may_attach: !browser,
-        child_attaches_platform_handles: false,
+        child_attaches_platform_handles: true,
         peer_may_open_pipes: false,
         region_limit: if browser {
             REGION_LIMIT
@@ -98,7 +108,7 @@ pub const fn config(browser: bool) -> Config {
 /// What the GPU process starts with (Chromium's `VizMain`'s
 /// `CreateGpuService` and `CreateFrameSinkManager` parameters): Viz's own,
 /// and what it draws into.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, MaxWireLen)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, MaxWireLen)]
 pub struct GpuInit {
     pub viz: VizInit,
     pub output: GpuOutput,
@@ -121,7 +131,7 @@ pub struct VSyncTick {
 }
 
 /// What a GPU process draws into.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, MaxWireLen)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, MaxWireLen)]
 pub enum GpuOutput {
     /// A texture of its own, this many physical pixels, which copies of
     /// the output are read back from: there is no platform window.
@@ -129,18 +139,191 @@ pub enum GpuOutput {
     /// The browser's window, which stays in the browser's process: `size`
     /// physical pixels, `scale` of them a point of the platform's window
     /// (whatever `--scale` says), `background` where nothing is drawn yet.
-    /// The GPU process draws into a layer of its own and tells the browser
-    /// how to show it in the window
-    /// ([`crate::viz::VizHostMsg::CaLayerParams`]); only macOS's can.
-    /// `readback` is whether copies of the output are wanted (they cost
-    /// the driver's framebuffer-only path).
+    /// On macOS the GPU process draws into a layer of its own and tells
+    /// the browser how to show it in the window
+    /// ([`crate::viz::VizHostMsg::CaLayerParams`]); on Linux into buffers
+    /// it shares with the browser, which shows them
+    /// ([`to_browser::PRESENTATION`]), made as `dmabuf` says. `readback`
+    /// is whether copies of the output are wanted (they cost the driver's
+    /// framebuffer-only path).
     Window {
         size: gfx::Size,
         scale: f32,
         background: gfx::Color,
         readback: bool,
+        dmabuf: Option<Box<DmabufTarget>>,
     },
 }
+
+/// What the window's compositor takes a GPU process's buffers as (a
+/// Wayland compositor's default `zwp_linux_dmabuf_feedback_v1`, as the
+/// browser read it as it opened the window; Chromium's
+/// `WaylandBufferManagerGpu::Initialize`): the GPU it composites on, and
+/// the layouts of XRGB8888 it takes from that GPU. A buffer drawn on
+/// another GPU is taken only in a linear layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct DmabufTarget {
+    /// `None` where the compositor's GPU isn't one on PCI.
+    pub device: Option<PciAddress>,
+    pub modifiers: DrmModifiers,
+}
+
+/// Where a GPU is on the PCI bus: as Linux names it in sysfs
+/// (`0000:c1:00.0`), and wgpu its adapter (`AdapterInfo::device_pci_bus_id`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
+pub struct PciAddress {
+    pub domain: u32,
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+}
+
+impl PciAddress {
+    /// `domain:bus:device.function`, in hexadecimal (the function a
+    /// digit): `None` for anything else.
+    pub fn parse(text: &str) -> Option<Self> {
+        let (domain, rest) = text.split_once(':')?;
+        let (bus, rest) = rest.split_once(':')?;
+        let (device, function) = rest.split_once('.')?;
+        // Digits alone: `from_str_radix` would take a sign too.
+        let hex = |digits: &str, max_len: usize| -> Option<u32> {
+            if digits.is_empty()
+                || digits.len() > max_len
+                || !digits.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return None;
+            }
+            u32::from_str_radix(digits, 16).ok()
+        };
+        Some(Self {
+            domain: hex(domain, 8)?,
+            bus: u8::try_from(hex(bus, 2)?).ok()?,
+            // Five bits, and three: what the bus has room for.
+            device: u8::try_from(hex(device, 2)?).ok().filter(|d| *d < 32)?,
+            function: u8::try_from(hex(function, 1)?).ok().filter(|f| *f < 8)?,
+        })
+    }
+}
+
+impl std::fmt::Display for PciAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{:04x}:{:02x}:{:02x}.{:x}",
+            self.domain, self.bus, self.device, self.function
+        )
+    }
+}
+
+/// The most layouts a [`DrmModifiers`] holds: as many as a fixed array
+/// serializes as, more than a GPU has for one format (8 on an AMD one,
+/// LINEAR among them).
+pub const MAX_DRM_MODIFIERS: usize = 32;
+
+/// `DRM_FORMAT_MOD_LINEAR`: rows one after another, which every GPU reads.
+pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+
+/// `DRM_FORMAT_MOD_INVALID`: no layout said, the driver's own.
+pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+
+/// Layouts of a buffer's memory (Linux's DRM format modifiers), each once,
+/// [`MAX_DRM_MODIFIERS`] at most; never [`DRM_FORMAT_MOD_INVALID`], which
+/// a buffer one process makes for another can't have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct DrmModifiers {
+    list: [u64; MAX_DRM_MODIFIERS],
+    len: u8,
+}
+
+impl DrmModifiers {
+    /// The layouts of `modifiers` but [`DRM_FORMAT_MOD_INVALID`], each
+    /// once, as many as fit: [`DRM_FORMAT_MOD_LINEAR`] first if it is
+    /// among them, so it is never what is left out.
+    pub fn new(modifiers: impl IntoIterator<Item = u64>) -> Self {
+        let mut all: Vec<u64> = modifiers
+            .into_iter()
+            .filter(|modifier| *modifier != DRM_FORMAT_MOD_INVALID)
+            .collect();
+        all.sort_unstable_by_key(|modifier| (*modifier != DRM_FORMAT_MOD_LINEAR, *modifier));
+        all.dedup();
+        let mut out = Self {
+            list: [0; MAX_DRM_MODIFIERS],
+            len: 0,
+        };
+        for (slot, modifier) in out.list.iter_mut().zip(all) {
+            *slot = modifier;
+            out.len = out.len.saturating_add(1);
+        }
+        out
+    }
+
+    /// Only the linear layout.
+    pub fn linear() -> Self {
+        Self::new([DRM_FORMAT_MOD_LINEAR])
+    }
+
+    pub fn as_slice(&self) -> &[u64] {
+        // A count past the array (read off the wire) is the whole array.
+        self.list.get(..usize::from(self.len)).unwrap_or(&self.list)
+    }
+
+    pub fn contains(&self, modifier: u64) -> bool {
+        self.as_slice().contains(&modifier)
+    }
+}
+
+/// A buffer the GPU process draws the window into, by its number: unique
+/// among the buffers one GPU process has made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
+pub struct BufferId(pub u32);
+
+/// The most planes a buffer has (a format with a modifier's compression
+/// data has 2 or 3; `zwp_linux_buffer_params_v1` takes 4).
+pub const MAX_BUFFER_PLANES: usize = 4;
+
+/// One plane of a buffer: where it is in the buffer's memory, and how
+/// many bytes apart its rows are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct BufferPlane {
+    pub offset: u32,
+    pub stride: u32,
+}
+
+/// A buffer the GPU process made to draw the window into (Chromium's
+/// `WaylandBufferManagerHost::CreateDmabufBasedBuffer`): its memory, a
+/// dmabuf, which crosses with the message; `size` pixels of XRGB8888,
+/// laid out as `modifier` says, in `planes`. What the GPU process says of
+/// it isn't trusted: the browser checks it before the compositor gets it.
+#[derive(Debug, Serialize, Deserialize, MaxWireLen)]
+pub struct DmabufBuffer {
+    pub id: BufferId,
+    pub dmabuf: ipc::platform_handle::PlatformHandle,
+    pub size: gfx::Size,
+    pub modifier: u64,
+    pub planes: BoundedVec<BufferPlane, MAX_BUFFER_PLANES>,
+}
+
+/// GPU process -> browser ([`to_browser::PRESENTATION`]): the buffers it
+/// draws the window into (Chromium's `ozone.mojom.WaylandBufferManagerHost`),
+/// taken on the browser's IO thread as they come.
+#[derive(Debug, Serialize, Deserialize, MaxWireLen)]
+pub enum PresentationMsg {
+    /// A new buffer, not shown yet.
+    CreateBuffer(DmabufBuffer),
+    /// Show this buffer, the frame in it drawn (or being drawn, the
+    /// compositor waiting for it): the GPU process draws into it again
+    /// only once the browser says the compositor is done with it
+    /// ([`BufferReleased`]).
+    Present(BufferId),
+    /// The buffer is gone: the GPU process never draws into it again.
+    DestroyBuffer(BufferId),
+}
+
+/// Browser -> GPU process ([`to_gpu::PRESENTATION`]): the window's
+/// compositor is done with this buffer (`wl_buffer.release`): the GPU
+/// process may draw into it again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct BufferReleased(pub BufferId);
 
 /// Browser -> GPU process: a [`VizMsg`] as it crosses. A client's end
 /// stays in the browser, so a sink is registered with its number and its
@@ -290,4 +473,57 @@ pub enum GpuDebug {
 pub struct ToClient {
     pub frame_sink_id: FrameSinkId,
     pub msg: CompositorFrameSinkClientMsg,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A PCI address reads as sysfs and wgpu write one, and writes back the
+    /// same; anything else, or past what the bus has room for, is none.
+    #[test]
+    fn a_pci_address_is_read_as_written() {
+        let address = PciAddress::parse("0000:c1:00.0").unwrap();
+        assert_eq!(address.to_string(), "0000:c1:00.0");
+        assert_eq!(
+            PciAddress::parse("10000:0a:1f.7").map(|a| a.to_string()),
+            Some("10000:0a:1f.7".to_owned())
+        );
+        for bad in [
+            "",
+            "0000:c1:00",
+            "0000:c1.00.0",
+            "0000:c1:00.8",
+            "0000:c1:20.0",
+            "0000:100:00.0",
+            "0000:c1:00.00",
+            "000000000:c1:00.0",
+            "0000:+1:00.0",
+            "0000:c1:00.0.0",
+            "0000:g1:00.0",
+        ] {
+            assert_eq!(PciAddress::parse(bad), None, "{bad}");
+        }
+    }
+
+    /// The layouts a GPU process is told of: each once, without the
+    /// invalid one, linear first so it is never what is left out of a
+    /// list too long.
+    #[test]
+    fn layouts_are_told_once_linear_first_as_many_as_fit() {
+        let told = DrmModifiers::new([7, DRM_FORMAT_MOD_INVALID, 3, 7, DRM_FORMAT_MOD_LINEAR]);
+        assert_eq!(told.as_slice(), [DRM_FORMAT_MOD_LINEAR, 3, 7]);
+        assert!(told.contains(3));
+        assert!(!told.contains(DRM_FORMAT_MOD_INVALID));
+        let many = DrmModifiers::new((1..=40).chain([DRM_FORMAT_MOD_LINEAR]));
+        assert_eq!(many.as_slice().len(), MAX_DRM_MODIFIERS);
+        assert_eq!(many.as_slice().first(), Some(&DRM_FORMAT_MOD_LINEAR));
+        assert_eq!(DrmModifiers::linear().as_slice(), [DRM_FORMAT_MOD_LINEAR]);
+        // A count past the array, as a message may say: the array.
+        let past = DrmModifiers {
+            list: [5; MAX_DRM_MODIFIERS],
+            len: u8::MAX,
+        };
+        assert_eq!(past.as_slice().len(), MAX_DRM_MODIFIERS);
+    }
 }

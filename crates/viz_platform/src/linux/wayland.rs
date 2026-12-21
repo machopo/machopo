@@ -19,7 +19,7 @@ use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
 };
 use wayland_client::backend::{Backend, ObjectId};
-use wayland_client::globals::{GlobalListContents, registry_queue_init};
+use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::wl_compositor::WlCompositor;
@@ -28,7 +28,7 @@ use wayland_client::protocol::wl_registry::WlRegistry;
 use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
 use wayland_client::protocol::wl_subsurface::WlSubsurface;
 use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
 use wayland_protocols::wp::presentation_time::client::wp_presentation::WpPresentation;
 use wayland_protocols::wp::presentation_time::client::wp_presentation_feedback::{
     self, WpPresentationFeedback,
@@ -50,6 +50,8 @@ pub(crate) struct Events {
     pub frame_done: bool,
     /// The refresh interval a presentation feedback reported, in nanoseconds.
     pub refresh_ns: Option<u32>,
+    /// The compositor's dmabuf feedback, read as a GPU process's window opens.
+    pub feedback: super::dmabuf_host::FeedbackReader,
 }
 
 delegate_noop!(Events: ignore WlCompositor);
@@ -108,17 +110,17 @@ impl Dispatch<WpPresentationFeedback, ()> for Events {
 /// What the presenter (on `CrGpuMain`) and the VSync worker both use of the
 /// content surface.
 pub(crate) struct WaylandShared {
-    conn: Connection,
-    qh: QueueHandle<Events>,
+    pub(super) conn: Connection,
+    pub(super) qh: QueueHandle<Events>,
     /// The surface the content is presented on: ours, not the window host's.
-    content: WlSurface,
+    pub(super) content: WlSurface,
     presentation: Option<WpPresentation>,
     /// Held across every group of requests that ends with a commit of
     /// `content`. Its viewport's source is set for the buffer the next
     /// present attaches: the worker's commit between the two would apply it
     /// to the buffer before, and a source outside its buffer is a protocol
     /// error, which ends the whole connection, the window host's too.
-    commit: Mutex<()>,
+    pub(super) commit: Mutex<()>,
 }
 
 impl WaylandShared {
@@ -135,7 +137,7 @@ impl WaylandShared {
 
     /// Asks for presentation feedback (the output's refresh interval) of
     /// the content's next commit. The caller holds `commit`.
-    fn request_feedback(&self) {
+    pub(super) fn request_feedback(&self) {
         if let Some(presentation) = &self.presentation {
             presentation.feedback(&self.content, &self.qh, ());
         }
@@ -168,7 +170,7 @@ pub(crate) struct WindowExtent {
 pub struct WaylandWindowExtent(Arc<Mutex<WindowExtent>>);
 
 impl WaylandWindowExtent {
-    fn new(physical: Size, scale: f64) -> Self {
+    pub(super) fn new(physical: Size, scale: f64) -> Self {
         Self(Arc::new(Mutex::new(WindowExtent { physical, scale })))
     }
 
@@ -178,7 +180,7 @@ impl WaylandWindowExtent {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = WindowExtent { physical, scale };
     }
 
-    fn get(&self) -> WindowExtent {
+    pub(super) fn get(&self) -> WindowExtent {
         *self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -229,11 +231,11 @@ pub(crate) fn single_pixel_channel(channel: u8) -> u32 {
 
 /// The Wayland objects of a window's content: our subsurface under the
 /// host's surface, its viewport, and the backdrop.
-struct SubsurfaceTree {
-    shared: Arc<WaylandShared>,
+pub(super) struct SubsurfaceTree {
+    pub(super) shared: Arc<WaylandShared>,
     /// The window host's surface: not ours, and alive only as long as the
     /// window.
-    parent: WlSurface,
+    pub(super) parent: WlSurface,
     subsurface: WlSubsurface,
     viewport: WpViewport,
     pixels: WpSinglePixelBufferManagerV1,
@@ -242,7 +244,7 @@ struct SubsurfaceTree {
 }
 
 impl SubsurfaceTree {
-    fn set_viewport(&self, extent: ViewportExtent) {
+    pub(super) fn set_viewport(&self, extent: ViewportExtent) {
         self.viewport.set_source(
             0.0,
             0.0,
@@ -255,7 +257,7 @@ impl SubsurfaceTree {
 
     /// Attaches a pixel of `color` to the host's surface, for its next
     /// commit. The buffer it replaces, to destroy after that commit.
-    fn attach_backdrop(&mut self, color: Color) -> Option<WlBuffer> {
+    pub(super) fn attach_backdrop(&mut self, color: Color) -> Option<WlBuffer> {
         let buffer = self.pixels.create_u32_rgba_buffer(
             single_pixel_channel(color.r),
             single_pixel_channel(color.g),
@@ -537,7 +539,7 @@ impl PlatformPresenter for WaylandSubsurfacePresenter {
         }
     }
 
-    fn present(&mut self, queue: &wgpu::Queue, target: FrameTarget) {
+    fn present(&mut self, queue: &wgpu::Queue, target: FrameTarget, _submit_lock: &Mutex<()>) {
         let FrameTarget::Surface(texture) = target else {
             return;
         };
@@ -592,6 +594,45 @@ pub fn create_wayland_window(
     background_color: Color,
     readback: bool,
 ) -> Result<WaylandWindow, String> {
+    let (tree, queue, _) = make_subsurface_tree(handles)?;
+    let shared = Arc::clone(&tree.shared);
+    let extent = WaylandWindowExtent::new(size, window_scale);
+    let surface = create_surface_for_content(instance, &shared)?;
+    let vsync = WaylandVSyncSource::start(queue, Arc::clone(&shared))?;
+    shared.flush();
+
+    Ok(WaylandWindow {
+        presenter: WaylandSubsurfacePresenter {
+            surface: Some(surface),
+            tree,
+            extent: extent.clone(),
+            config: None,
+            requested_size: Size::new(size.width.max(1), size.height.max(1)),
+            scale: sanitize_scale(content_scale),
+            background_color,
+            bg_dirty: true,
+            presented: false,
+            presents_until_feedback: 0,
+            requested_readback: readback,
+            effective_readback: false,
+            // Ticks come from the compositor's frame callbacks: a present
+            // that waited for one too would wait twice.
+            prefer_mailbox: true,
+            needs_reconfigure: false,
+            skipped: 0,
+        },
+        vsync,
+        extent,
+    })
+}
+
+/// The content subsurface under the Wayland window of `handles`, on an
+/// event queue of its own, and the compositor's globals, for what else is
+/// bound on that queue. Must be called on the UI thread while the window
+/// is alive; the window must outlive the tree.
+pub(super) fn make_subsurface_tree(
+    handles: NativeWindowHandles,
+) -> Result<(SubsurfaceTree, EventQueue<Events>, GlobalList), String> {
     let (RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(window)) =
         (handles.display, handles.window)
     else {
@@ -655,43 +696,16 @@ pub fn create_wayland_window(
         presentation,
         commit: Mutex::new(()),
     });
-    let extent = WaylandWindowExtent::new(size, window_scale);
     // From here the tree's `Drop` undoes it all, should anything fail.
     let tree = SubsurfaceTree {
-        shared: Arc::clone(&shared),
+        shared,
         parent,
         subsurface,
         viewport,
         pixels,
         backdrop: None,
     };
-    let surface = create_surface_for_content(instance, &shared)?;
-    let vsync = WaylandVSyncSource::start(queue, Arc::clone(&shared))?;
-    shared.flush();
-
-    Ok(WaylandWindow {
-        presenter: WaylandSubsurfacePresenter {
-            surface: Some(surface),
-            tree,
-            extent: extent.clone(),
-            config: None,
-            requested_size: Size::new(size.width.max(1), size.height.max(1)),
-            scale: sanitize_scale(content_scale),
-            background_color,
-            bg_dirty: true,
-            presented: false,
-            presents_until_feedback: 0,
-            requested_readback: readback,
-            effective_readback: false,
-            // Ticks come from the compositor's frame callbacks: a present
-            // that waited for one too would wait twice.
-            prefer_mailbox: true,
-            needs_reconfigure: false,
-            skipped: 0,
-        },
-        vsync,
-        extent,
-    })
+    Ok((tree, queue, globals))
 }
 
 #[cfg(test)]

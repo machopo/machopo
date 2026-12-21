@@ -23,7 +23,7 @@
 | 6a 不分平台的部分在 Linux 上跑過 | ✅ | 2026-12-21 |
 | 6b Wayland 交畫面的原型 | ✅ | 2026-12-21 |
 | 6c `ipc` 的 child 往 host 交 handle（Linux） | ✅ | 2026-12-21 |
-| 6d Wayland 的視窗：交畫面和 VSync | | |
+| 6d Wayland 的視窗：交畫面和 VSync | ✅ | 2026-12-21 |
 | 6e Linux 的 GPU process 的 sandbox | | |
 | 6f Linux 的預設換過來 | | |
 | 7 Windows | | |
@@ -35,7 +35,7 @@
 | Browser 啟動真的 GPU process（測試把自己的執行檔再跑一次）：登記 sink、送 frame 和 shared image（像素放進通道的 region）、讀回截圖看像素；client 收到 Viz 對它說的（`BeginFrame`、像素還回來）；sink 的 client 的一端註冊時留著、invalidate 和沒送出去時放掉；machopo 結束時 GPU process 自己結束、不算失敗 | `cargo test -p browser --test it gpu_process::` |
 | GPU process 不在了、送了不是 Viz 的訊息、hit test 超過上限時是 Viz 畫不了（`GpuFailed` 一次），GPU process 當場 kill、不等 | 同上的 `a_gpu_process_gone_or_bad_is_viz_failing` |
 | 沒有平台視窗的瀏覽器用 GPU process（`machopo --type=gpu`）畫：點得到網頁的元素（hit test 從 GPU process 來）、截圖是畫出來的；給錯執行檔時啟動失敗；不給時沒有 GPU process | `cargo test -p shell --test it windowless::viz_in_a_gpu_process_draws_the_window` |
-| 開關：`--gpu-process`、`--in-process-gpu`、`--single-process` 的組合，互相衝突的是錯誤；有平台視窗時 `--gpu-process` 只在視窗顯示得出另一個 process 畫的時候行（macOS 查私有的 API），不行時以 2 結束、說少了什麼和 `--in-process-gpu` | `cargo test -p shell --bin machopo where_viz_runs` |
+| 開關：`--gpu-process`、`--in-process-gpu`、`--single-process` 的組合，互相衝突的是錯誤；有平台視窗時 `--gpu-process` 只在視窗顯示得出另一個 process 畫的時候行（macOS 查私有的 API，Linux 查 kernel 和 Wayland 的 compositor），不行時以 2 結束、說少了什麼和 `--in-process-gpu` | `cargo test -p shell --bin machopo where_viz_runs` |
 | 什麼都不給時照平台的預設（已決定的事項第 48 條）：macOS 上開視窗和沒有平台視窗的都是 GPU process，Linux 和 Windows 上是 thread；macOS 上視窗顯示不出另一個 process 畫的（少了私有的 API）時預設的一開始就是 thread、記一行 warning 說為什麼 | `cargo test -p shell --test it automation_pipe::told_nothing_viz_runs_where_the_platform_has_it`、`cargo test -p shell --bin machopo where_viz_runs` |
 | macOS 的視窗由 GPU process 畫（已決定的事項第 25 到 30 條）：沒有 `NSApplication` 的 thread 建得出 `CAContext`，layer 的大小（點）、`contentsScale`、gravity、底色對；新的大小和 scale 跟著那個大小的 frame 送出，每一種 layer 的改動都 flush；Browser 那一半換 `CALayerHost`、只認翻轉的 layer；GPU process 告訴 Browser context 的號碼，Browser 記著最後一個；`Resize` 帶視窗自己的 scale（不是 `--scale`），只有 scale 變了也送 | `cargo test -p viz_platform --lib macos::remote_layer::`、`cargo test -p viz --lib -- a_resize_reaches_the_renderer_with_the_windows_scale a_presenter_is_told_the_windows_scale_with_its_size`、`cargo test -p browser --lib -- gpu_host:: web_contents::`、`cargo test -p shell --test it -- windowless::viz_is_told_the_windows_own_scale_with_the_outputs_size windowless::a_gpu_process_says_where_it_draws_the_window` |
 | macOS 的視窗的 VSync 留在 Browser、每一拍送給 GPU process（已決定的事項第 24、30 條）：Viz 開始和不再需要 `BeginFrame` 時告訴 Browser、Browser 照著開關 display link（只在改變時）；display link 的一拍設了轉送就只送到那裡；拍子在共用時鐘上的時間換成 GPU process 的、間隔夾到螢幕有的範圍；不能轉送的來源 Browser 不留、GPU process 自己用 60 Hz；Viz 不在了 Browser 放掉 display link | `cargo test -p viz_platform --lib vsync`、`cargo test -p viz --lib viz_main::`、`cargo test -p browser --lib -- gpu_host:: web_contents::`、`cargo test -p browser --test it gpu_process::`、`cargo test -p ipc --test it time_ticks` |
@@ -61,6 +61,11 @@
 | 開關（已決定的事項第 53 條）：`--gpu-watchdog-timeout-seconds=N`（從 1 開始的整數秒）、`--disable-gpu-watchdog`，一起給是錯誤；Browser 寫在 GPU process 的命令列上（預設的不寫），GPU process 讀回來；每種 build 都開 | `cargo test -p shell --bin machopo watchdog`、`cargo test -p shell --lib gpu_watchdog::`；端到端的同上一列（2 秒的期限在預設的 25 秒之前結束它） |
 | 預設的 GPU process 退回 thread 模式（已決定的事項第 40、41 條）：最近第 3 次當掉、還沒說 `GpuInfo` 就失敗、重開時或啟動時開不起來，Viz 回到 Browser 的 process 裡（照那時的輸出、大小、scale 和底色，嵌入端做），這次執行不再開 GPU process，log 說一次原因；原本的 display 放掉、VSync 不再轉送；往 Viz 的每一份送端換成佇列；之後再失敗、或 Browser 裡的 Viz 做不出時 machopo 結束；`--gpu-process` 要的不退 | `cargo test -p browser --lib gpu_host::`、`cargo test -p browser --test it gpu_process::a_gpu_process_none_starts_again_in_place_of_falls_back_without_its_display`、`cargo test -p shell --bin machopo where_viz_runs`、`cargo test -p shell --test it windowless::a_gpu_process_by_default_that_cant_run_falls_back_to_viz_in_the_browser`、`python3 scripts/test.py scenarios gpu-fallback`、`python3 scripts/test.py scenarios --window gpu-fallback`（macOS 的視窗換回自己畫：當掉三次之後畫面照常、點得到） |
 | 退了之後已經在跑的 renderer process 改經過 Browser 送（已決定的事項第 54 條）：授權不編號地重送、Browser 給 tile 的 region，renderer 關掉舊的通道、丟掉等著的、先送最後的 ack，之後來的通道不接；context lost 之後同一個 renderer 把頁面全部重畫；之後才啟動的 renderer 從一開始就經過 Browser；renderer 結束時 Viz 知道它的通道結束 | `cargo test -p protocol --lib frame_sink_channel:: viz::tests::a_way_to_viz_bound_to_a_queue_sends_there_from_every_copy`、`cargo test -p browser --test it renderer_process::once_no_gpu_process_runs_renderers_send_by_the_browser` |
+| Linux 的 Wayland 視窗由 GPU process 畫（已決定的事項第 66 到 72 條）：GPU process 用 Vulkan 畫進自己配的 dmabuf（最多 3 個、要用時才配），交給 compositor 時 buffer 都收得下、沒有協定錯誤；Browser 交出去之前查 compositor 會查的（大小、plane、modifier、是不是 dmabuf、號碼不重複、最多 3 個），destroy 過的和沒有的不能顯示；compositor 放掉的回到做它的 GPU process，三個都沒回來時跳過 frame、回來時要 Viz 重畫；換了 GPU process 時舊的 buffer 在被換下來之後才銷毀、它說的不算；compositor 的 feedback 只讀合成用的那張 GPU 上 XRGB8888 的；視窗的 VSync 留在 Browser、每拍轉送 | `MACHOPO_WINDOW_TESTS=1 cargo test -p viz_platform --lib linux:: -- --test-threads=1`（開視窗的那個要這個環境變數，其他的沒有 compositor 時跳過） |
+| Browser 告訴 GPU process 的：compositor 的 GPU 的 PCI 位址照 sysfs 和 wgpu 的寫法讀寫，modifier 不重複、沒有 INVALID、太多時 LINEAR 留著 | `cargo test -p protocol --lib gpu_channel::` |
+| GPU process 選 compositor 合成用的那張 GPU（不選 CPU 的），device 共用給需要一樣的或什麼都不需要的視窗；Browser 說放掉的 buffer 交給 presenter，跳過 frame 之後回來的要 Viz 重畫 | `cargo test -p viz --lib -- gpu_context:: viz_main::` |
+| Browser 把 GPU process 說的 buffer 交給視窗那一半，帶著是第幾個 GPU process；視窗那一半不收的是壞訊息，沒有視窗那一半的也是；Viz 失敗之後說的不算；結束、退回、一開始就起不來時關掉 | `cargo test -p browser --lib gpu_host::` |
+| Linux 的 Wayland 視窗用 GPU process 跑整套情境，和 thread 模式一樣過；GPU process 不知道 buffer 回來時畫不出新的 frame（情境會失敗）；畫面真的上了螢幕、位置和 scale 對，靠截圖在本機看；拖拉改大小靠人看 | `python3 scripts/test.py scenarios --window --gpu-process`；開 `machopo --gpu-process` 的視窗看（`docs/test-gaps.md` 的那幾列寫了看什麼） |
 
 ## 做過的檢查
 
@@ -921,3 +926,56 @@ thread 模式每秒少一半以上的 frame 是現在 Linux 的 thread 模式本
 - `python3 scripts/test.py ipc fuzz`（四個各 5 分鐘）：都沒有失敗（`endpoint` 1,774,665 次、`frame` 17,493,528 次、`pipe` 578,711 次、`region` 812,427 次）。
 - Miri：這一段沒有 `unsafe` 的改動、沒有改到 `core`，新的測試要開檔案、不在 Miri 底下（和 `file_in_message` 一樣），所以 `test.py ipc miri` 只確認舊的路沒變：核心和 `data_pipe` 的 77 個通過（1 個照設計跳過）；端點的 77 個跑了 55 個、都通過，跑了 48 分鐘後停掉（照過去的紀錄整組要 1 到 2 小時，驗不到這一段改的東西）。
 - `models`、`verus`、`tla` 沒跑：沒改到通道的佇列和鎖、region 的 pool 和 pipe 的 credit，和 TLA+ 模型描述的程式（`sanity.py tla` 過）。
+
+### 第 6d 段（2026-12-21，同一台：Fedora 45、kernel 7.3.9、AMD Radeon 890M（RADV，Mesa 26.3.2）、GNOME 的 Wayland（mutter 51.2）、2256×1504、scale 約 1.33、60 Hz）
+
+開始時定的：已決定的事項第 66 到 72 條（第 72 條是開始寫程式時補的）。
+
+**做的時候定的細節**：
+
+- 訊息：GPU 的通道打開 `child_attaches_platform_handles`（6c 留下的）。GPU process 對 Browser 多一種 `to_browser::PRESENTATION`（`PresentationMsg`：`CreateBuffer` 帶 dmabuf 的 `PlatformHandle`、大小、modifier、1 到 4 個 plane 的 offset 和 stride；`Present`；`DestroyBuffer`），Browser 對 GPU process 多一種 `to_gpu::PRESENTATION`（`BufferReleased`）。Browser 告訴 GPU process 的放在 `GpuOutput::Window` 的 `dmabuf`（compositor 的 GPU 的 PCI 位址、最多 32 個 modifier）；它讓 `GpuOutput` 大到 clippy 的 `large_enum_variant`，所以裝在 `Box` 裡，`GpuOutput` 和 `GpuInit` 不再是 `Copy`。
+- 哪個 GPU process 說的：`browser::GpuPresentation::connect` 在每個 GPU process 啟動時（重開的也是）給一個號碼，它說的帶著號碼交給視窗那一半，舊號碼的不算；compositor 放掉的 buffer 只交給還是那個號碼的 GPU process（新的可能有同一個號碼的 buffer，compositor 還拿著）。`close()` 在 UI thread 上：結束、退回、一開始就起不來時。
+- device：presenter 說它要的 device（`viz_platform::DeviceNeeds`：PCI 位址、能匯出 sync_file），`GpuContext` 照它選 adapter、開 device，共用的 device 只給要一樣的或什麼都不要的。wgpu-hal 不開 `VK_KHR_external_semaphore_fd`，用 `open_with_callback` 多開。原型用了 `QUEUE_FAMILY_FOREIGN_EXT` 但沒開 `VK_EXT_queue_family_foreign`：正式的程式一跑就在檢查 extension 時發現，也一起開。
+- 同步（第 66、69 條）：每個 buffer 留兩個 semaphore（signal 和 wait）和它最後所在的 submission，重用和銷毀之前等那個 submission 做完（`device.poll` 帶 submission，上限 1 秒）。semaphore 在 `submit_lock` 裡交給 wgpu 的下一個 submit、submit 之後拿回來看有沒有被用掉；沒用掉或 ioctl 失敗時記一次 error，從此每個 frame 在 CPU 上等畫完（第 66 條的退路）。交給 compositor 時先在另一個 encoder 用 `transition_resources` 轉回 COLOR_TARGET，再把 COLOR_ATTACHMENT_OPTIMAL 轉 GENERAL、交給 `QUEUE_FAMILY_FOREIGN_EXT`；拿回時反過來，stage 是 ALL_COMMANDS。
+- buffer：只有 LINEAR 時（GPU 不是 compositor 的那張）明定一行對齊 256 bytes，driver 不收時用清單的那種讓它自己選。三個都沒回來時跳過 frame，`BufferReleaser::released` 說要不要重畫（中間跳過了），GPU process 的 IO thread 照它送 `DisplayMsg::ForceRedraw`。
+- 協定錯誤（compositor 不收 buffer）由 VSync 的 thread 記：它是讀 Wayland 事件、先看到連線斷掉的那一個（`log_protocol_error`）。
+- 6d 的 Linux 只有 `--gpu-process`：照第 41 條不退，`gpu_process_window` 不給退回的路；退回移到 6f（`README.md` 的 6f 改了，理由寫在那裡）。
+- 跑起來時找到的 bug：`DMA_BUF_MAGIC` 抄錯成 `0x444d4241`，正確的是 `0x444d4142`（`/usr/include/linux/magic.h`），Browser 把每個 buffer 都當成不是 dmabuf。錯誤的說明現在帶著 `f_type`。
+
+**新的測試**：`viz_platform` 的 `linux::tests::a_gpu_processs_buffers_are_taken_by_the_compositor`（GPU process 那一半和 Browser 那一半在同一個 process 裡接上 compositor）、`a_gpu_processs_window_is_shown_and_its_buffers_come_back`（`MACHOPO_WINDOW_TESTS`，60 個 frame）、`dmabuf_host::tests` 的 7 個（`check_buffer` 收和拒、feedback 的解讀兩個、kernel 的版本、不是 dmabuf 的檔案、放掉的 buffer 只交給做它的 GPU process）、`dmabuf::tests` 的 2 個（LINEAR 的對齊、跳過 frame 之後回來的要重畫）；`protocol` 的 `gpu_channel::tests` 2 個（PCI 位址、modifier 的清單）；`viz` 的 `gpu_context::` 2 個（選 compositor 的 GPU、共用的 device 給誰）和 `viz_main::a_buffer_given_back_goes_to_the_presenter_and_may_redraw`；`browser` 的 `gpu_host::a_gpu_processs_buffers_are_shown_as_its_own`、`falling_back_closes_what_showed_the_gpu_processs_buffers`，`a_gpu_process_that_doesnt_start_falls_back_as_it_is_launched` 加上關掉的檢查。`gpu_message_fuzz` 的 GPU process 有一個什麼都收的視窗那一半（`Shows`）。
+
+**Mutation test**（`mutants-stage6d.toml`，`test.py mutate --keep-going`，在 16 GiB 的 cgroup 裡）：42 個，第一輪抓到 37 個；沒抓到的 5 個，補了 4 個的測試之後抓到，1 個等價。
+
+| 弄壞的地方 | 抓到的測試 |
+| --- | --- |
+| PCI 位址的 device 超過 31、function 超過 7、帶正負號的照樣讀；INVALID 和重複的 modifier 照樣告訴 GPU process | `protocol` 的 `gpu_channel::tests` 的兩個 |
+| Browser 收大小是 0 或超過上限的、不在清單上的 modifier、超過 4 個 plane、stride 是 0、plane 超出 dmabuf、第一個 plane 的列超出 dmabuf、不是 dmabuf 的檔案 | `check_buffer` 的單元測試；不是 dmabuf 的那個另外是 `a_file_that_isnt_a_dmabuf_is_refused` 和 `a_gpu_processs_buffers_are_taken_by_the_compositor` |
+| 號碼重複、第 4 個、destroy 過的可以顯示、舊號碼的 GPU process 說的照樣顯示 | `a_gpu_processs_buffers_are_taken_by_the_compositor` |
+| 換了 GPU process 時舊的 buffer 留著 | 第一輪沒抓到：測試換的時候舊的只剩顯示中的那一個。補了：換之前多畫一個，確認只留顯示中的 |
+| 顯示中的 buffer 一 destroy 就銷毀 | `a_gpu_processs_buffers_are_taken_by_the_compositor` |
+| compositor 放掉的 buffer 交給下一個 GPU process | `a_buffer_given_back_goes_to_its_gpu_process_alone`（把交給誰抽成 `ReleaseTo::release` 才測得到） |
+| feedback 讀別的 GPU 的 tranche、INVALID | `the_feedback_gives_xrgb8888s_layouts_on_the_main_device` |
+| feedback 讀別的格式的 | 第一輪沒抓到：測試裡的 ARGB8888 和 XRGB8888 是同一個 modifier。補了：換成 XRGB8888 沒有的 |
+| GPU process 配第 4 個、跳過 frame 之後不要重畫、LINEAR 不對齊 | `a_gpu_processs_buffers_are_taken_by_the_compositor`、`dmabuf::tests` 的兩個 |
+| Wayland 的 VSync 不能轉送、轉送了還留在 Browser | `a_gpu_processs_window_is_shown_and_its_buffers_come_back` |
+| PCI 位址對上 CPU 的 adapter、不先選 compositor 的 GPU；共用的 device 給什麼都要、只給什麼都不要的 | `gpu_context::the_gpu_that_shows_the_window_is_taken_first`、`a_device_serves_a_window_that_needs_nothing_or_what_it_was_made_for`（`serves` 抽成函式才測得到） |
+| GPU process 跳過 frame 之後回來的不要 Viz 重畫 | `viz_main::a_buffer_given_back_goes_to_the_presenter_and_may_redraw` |
+| Browser 收視窗那一半不收的、Viz 失敗之後的、不帶號碼；結束和退回時不關 | `gpu_host::a_gpu_processs_buffers_are_shown_as_its_own`、`falling_back_closes_what_showed_the_gpu_processs_buffers` |
+| 一開始就起不來時不關 | 第一輪沒抓到：補在 `a_gpu_process_that_doesnt_start_falls_back_as_it_is_launched` |
+| Browser 不把放掉的 buffer 告訴 GPU process | 第一輪沒抓到：用的情境 `wheel` 不看畫面。換成 `canvas-animation`（`test.py scenarios --window --gpu-process`），它等新的 frame：「no frame showing the page was drawn」 |
+| Linux 的視窗一律說顯示不了 | `shell` 的 `where_viz_runs`（Linux 上改成和 `dmabuf_presentation_supported` 一樣；在沒有 Wayland 的機器上兩邊都是錯，抓不到） |
+| 沒有 plane 的 buffer 照樣收 | 等價：下一個檢查（第一個 plane 的結尾）照樣拒絕。記在 `docs/test-gaps.md` 的「等價、不用處理的 mutation」 |
+
+沒做 mutation 的：sync_file 和 semaphore 的每一步、queue family 的交出和拿回（畫面多半照樣對，記在 `docs/test-gaps.md`，只靠審查）；GPU 不是 compositor 那張時只用 LINEAR（這台只有一張 GPU，用 lavapipe 手動看過，下面）；`close()` 清掉往 GPU process 的路（之後送的本來就沒人收）。
+
+**檢查**：
+
+- `cargo test -p viz_platform -p protocol -p viz -p browser -p shell`：都通過（`viz_platform` 53 個，加 `MACHOPO_WINDOW_TESTS=1` 時 `linux::` 33 個都過；`protocol` 126 + 25 + 8 個；`viz` 217 個；`browser` 366 + 475 個；`shell` 136 + 18 + 1,145 個）。
+- `cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`；`viz_platform`、`viz`、`protocol` 用 macOS（`aarch64-apple-darwin`）和 Windows（`x86_64-pc-windows-msvc`）的 target 跑 `cargo clippy --all-targets -- -D warnings`（找到 macOS 的 `remote_layer` 測試漏改的 `present` 參數，修了）。`browser` 和 `shell` 在 Linux 上編不出那兩個 target（sqlite 和 aws-lc 的 C），`shell` 的 `window.rs` 的 `cfg` 用讀的。
+- `sanity.py` 的 deps、spans、boundary、tla、unsafe、tests、numerics、docs（boundary 抓到 Linux 測試裡兩個沒有上限的 channel，改成有上限的）；`scripts/viz_mode_test.py`。
+- 真視窗的情境：`python3 scripts/test.py scenarios --window --gpu-process` 123 次都過，`pipe --window`、`platform --window` 也過，122 份的 log 有 `drawing a Wayland window into dmabufs`（`gpu-fallback` 是 Viz 為 thread 時什麼都不做的那份）；`python3 scripts/test.py scenarios --window`（thread 模式，視窗那一層改了）123 次都過。
+- `python3 scripts/test.py browser fuzz --side-by-side`（四個各 5 分鐘）：沒有失敗（`renderer_message` 165,279 次、`compromised_renderer` 50,356 次、`gpu_message` 254,754 次、`renderer_to_gpu` 226,669 次）。`crates/browser/fuzz/Cargo.lock` 跟著多了 `ash`。
+- 手動：`machopo --gpu-process` 開 `prototype/anim.html`，用 screenshot portal 截整個螢幕、只留下視窗那一塊在本機看（沒有放進 repo，整張截完就刪）：工具列和頁面都在，藍色方塊在頁面左上、寬 53 px（40 CSS px 乘 1.33），綠色在視窗右下，紅色方塊在動。log：RADV、`on_compositors=true`、8 個 modifier，buffer 是 `0x2000000104abb04`、2 個 plane，frame callback 帶 VSync，沒有錯誤。`MACHOPO_GPU_ADAPTER=cpu`（lavapipe）：`on_compositors=false`、只有 LINEAR，一行 5,632 bytes（1,365 × 4 對齊到 256），compositor 收下、沒有協定錯誤，sync_file 也放得上。
+- 沒做：拖拉視窗邊緣改大小的手動確認（要人操作，`docs/test-gaps.md` 的「只做過手動確認」裡「順不順」的那一列）；`cargo test --workspace` 留到整個第 6 階段做完。
+
+**留給之後的**：Linux 的視窗退回 thread 模式在 6f（上面）；GPU 不是 compositor 那張時的真實機器（兩張 GPU）沒有試過；Vulkan 的 validation layer 這台沒裝，`linux::tests` 沒在它底下跑過（記在 `docs/test-gaps.md`）。
