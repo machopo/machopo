@@ -28,7 +28,7 @@
 | 6e2 Linux 的 GPU process 的 sandbox | ✅ | 2026-12-21 |
 | 6f Linux 的預設換過來 | ✅ | 2026-12-22 |
 | 7a 不分平台的部分在 Windows 上跑過 | ✅ | 2026-12-22 |
-| 7b Windows 交畫面的原型 | | |
+| 7b Windows 交畫面的原型 | ✅ | 2026-12-22 |
 | 7c Windows 的視窗：交畫面和 VSync | | |
 | 7d Windows 的 GPU process 的 sandbox | | |
 | 7e Windows 的預設換過來 | | |
@@ -1177,3 +1177,67 @@ thread 模式每秒少一半以上的 frame 是現在 Linux 的 thread 模式本
   - 對這份 RFC：一個 machopo 不管 Viz 在哪裡都只有一個 process 有 device，7b 要比的兩條路也是，所以不改設計；第 7e 段量測時同時只開一個。`docs/limitations.md` 的「Viz、GPU 和記憶體」原本把它記成機器忙的時候列舉不到，改成這個原因。
 - process 邊界的壓力測試（`test.py boundary`，`ci`，GPU process）：84 個，1 個非預期：`render-passes` 非預期的通過。它的 Windows 的預期（Browser 的記憶體超過）是 Viz 在 Browser 的 thread 時記的，第 2c 段在 macOS 上就看過 GPU process 時通過；拿掉 Windows 的預期、改註解，單獨再跑一次照預期。`--explore 20`：20 個 seed 都過。
 - `test.py browser fuzz --side-by-side --jobs 2 --minutes 10`（cargo-fuzz 0.13.2，ASan）：四個都沒有 crash、逾時或記憶體超過；`renderer_message` 37 萬次、`compromised_renderer` 9 萬次、`gpu_message` 72 萬次、`renderer_to_gpu` 25 萬次。第一次在 Windows 上跑：直接跑會連結失敗，用環境變數換成 MSVC 的 `link.exe`（`docs/limitations.md` 的「平台和建置」）。
+
+### 第 7b 段（2026-12-22，Windows 11 Home build 26300、AMD Radeon RX 7900 XTX（driver 32.0.32031.5009）、i9-13900K、3840×2160 144 Hz、scale 1.5）
+
+開始時定的：已決定的事項第 88 條；兩個原型做完之後定的：第 89 條（走 B）。原型在 `prototype/windows.patch`，沒有合併，`crates/` 和 7a 之後一樣。`target/debug`（`dev` profile）、`anim.html`，幾種模式輪流開。
+
+#### 先做的 B
+
+thread（`--in-process-gpu`）、GPU process 用 Browser 轉送的 VSync、GPU process 自己建 VSync。
+
+**跑動畫時的 CPU 和延遲**（視窗 1600×1000，各 3 次、每次 12 秒；換顏色各 180 次）：
+
+| | thread | GPU process，轉送 | GPU process，自己建 |
+| --- | --- | --- | --- |
+| CPU（一個核心的 %）：Browser、GPU process、renderer | 35.1、沒有、12.3（共 47.5） | 2.7、34.9、13.3（共 50.9） | 2.0、35.8、14.3（共 52.2） |
+| present 的間隔 p50（每 240 個） | 6.93 到 6.98 ms | 6.95 到 7.00 ms | 6.95 到 7.02 ms |
+| present 到 DWM 顯示它，p50 | 12.3 到 12.5 ms | 12.2 到 12.7 ms | 12.2 到 12.4 ms |
+| 叫網頁換顏色到螢幕上變色，動畫在跑：p50、p90 | 26.8、31.7 ms | 25.3、28.3 ms | 25.2、28.5 ms |
+| 同上，網頁靜止：p50、p90 | 21.0、27.6 ms | 22.6、30.3 ms | 21.1、28.3 ms |
+| VSync 的 tick 到 Viz，p50 | 22 到 29 µs | 29 到 58 µs | 23 到 31 µs |
+
+CPU 的總和 GPU process 多 3 到 5 個百分點，和每次之間的差（Browser 或 GPU process 一項就差 2 到 8 個百分點）差不多大。
+
+**改大小**（800×600 到 1400×1000 來回，每次 243 個大小、間隔 16 ms，各 3 次）：
+
+| | thread | GPU process，轉送 | GPU process，自己建 |
+| --- | --- | --- | --- |
+| 100 ms 內沒有畫出那個大小的 | 6、3、4 | 4、4、6 | 5、5、7 |
+| 視窗變成那個大小到 present 它：p50、p90、p99 | 14.2、23.0、34.5 ms | 15.2、23.5、35.1 ms | 14.8、23.8、36.2 ms |
+| 螢幕上內容的右緣落後視窗：p50、p90、最大（另外各 3 次） | 0、22、68 px | 0、22、68 px | 0、22、68 px |
+
+**GPU process 結束、device 遺失**（結束 GPU process 用 `TerminateProcess`，各兩次）：
+
+| | 螢幕上 |
+| --- | --- |
+| 重開，沿用原本的 handle | 新的 GPU process 建 swap chain 失敗（`0x887A0036`），machopo 結束 |
+| 重開，新的 handle，畫好第一個 frame 才換 | 舊畫面留 547 到 576 ms，接著動；4 次有 2 次看到網頁白約 10 ms |
+| 重開，新的 handle，立刻換 | 黑 409、422 ms |
+| 同上「畫好才換」，WARP | 舊畫面留約 470 ms，之後約 0.5 秒網頁沒有內容 |
+| `about:gpulost`，GPU process | 舊畫面留約 150 ms，接著動（WARP 約 0.8 秒） |
+| `about:gpulost`，thread | 黑約 91 到 105 ms，約 150 到 190 ms 後接著動 |
+
+**WARP**（`MACHOPO_GPU_ADAPTER=cpu`，同樣的視窗，各 2 次）：三種模式都用掉約 10 到 12 個核心；叫網頁換顏色到螢幕上變色，靜止時 p50 是 276、275、227 ms，動畫在跑時每種都有超過 1 秒的（量到 1 秒為止）。
+
+#### A 和 B
+
+同一個執行檔（加了 manifest），VSync 都由 Browser 轉送，和 thread 模式一起重量一次。
+
+| | thread | B | A |
+| --- | --- | --- | --- |
+| CPU（一個核心的 %）：Browser、GPU process、renderer | 38.5、沒有、13.2（共 51.7） | 3.9、33.8、11.8（共 49.6） | 2.9、33.3、12.0（共 48.2） |
+| present 到 DWM 顯示它，p50 | 12.2 到 12.4 ms | 12.2 到 12.4 ms | 12.3 到 12.5 ms |
+| 叫網頁換顏色到螢幕上變色，動畫在跑：p50、p90 | 26.9、32.3 ms | 23.3、28.9 ms | 25.3、28.6 ms |
+| 同上，網頁靜止：p50、p90 | 21.8、29.1 ms | 22.4、30.6 ms | 20.6、28.2 ms |
+| 改大小：100 ms 內沒有畫出那個大小的（每次 243 個） | 3、6、6 | 6、5、3 | 4、4、6 |
+| 改大小：視窗變成那個大小到 present 它，p50、p90 | 13.9、22.3 ms | 14.6、22.2 ms | 14.9、23.5 ms |
+| 放大時右緣是頁面、底色、什麼都沒有（黑） | 62.7%、37.0%、0.3% | 66.0%、33.8%、0.3% | 66.9%、33.0%、0.1% |
+| 結束 GPU process（各 2 次） | — | 舊畫面留 549、562 ms | 黑 576、559 ms |
+| `about:gpulost`（各 2 次） | 黑約 93 ms | 舊畫面留約 143 到 178 ms | 黑約 91、113 ms |
+| GPU process 暫停時，Browser 的視窗改大小 p50、最大 | — | 0.49、3.4 ms（平常 0.44、1.8） | 0.46、4.0 ms（平常 0.44、0.8） |
+| GPU process 暫停時關 machopo | — | 2.12 秒 | 2.13 秒 |
+| 第二層和標記差幾個 frame，機器閒著（各 3 次、每次 10 秒） | 1：99.9% | 1：99.9% | 1：99.9% |
+| 同上，另有 40 個 process 佔滿 CPU | 1：66%、0：34% | 1：42%、0：57% | 1：41%、0：59% |
+
+A 的子視窗一直比螢幕大時（不跟著改大小）數字一樣。WARP（各 1 次）：靜止時換顏色 p50 是 253、217、243 ms；結束 GPU process 時 A 黑約 0.47 秒，B 留著舊畫面，之後兩種都有約 0.5 秒網頁沒有內容。

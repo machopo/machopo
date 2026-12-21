@@ -1,6 +1,6 @@
 # RFC 0250 的原型（不合併）
 
-兩個原型：第 3 階段的 macOS（下面的第一節）和第 6 階段的 Linux 的 Wayland（第二節）。這份 RFC 做完、結論都在文件裡之後整個資料夾可以刪掉。
+三個原型：第 3 階段的 macOS（下面的第一節）、第 6 階段的 Linux 的 Wayland（第二節）和第 7 階段的 Windows（第三節）。這份 RFC 做完、結論都在文件裡之後整個資料夾可以刪掉。
 
 ## 第 3 階段的原型 A：macOS
 
@@ -39,3 +39,20 @@
 - `anim_cpu_linux.py`：`anim_cpu.py` 在 Linux 上的版本：CPU 從 `/proc` 讀（`ps` 只到秒），另外從 `PROTO_FRAME` 算 frame 從 Viz 到視窗 commit 多久。
   `python3 rfcs/0250-gpu-process/prototype/anim_cpu_linux.py target/debug/machopo --gpu-process file://$PWD/rfcs/0250-gpu-process/prototype/anim.html <log> 20`
 - `drive_resize.py` 照用。
+
+## 第 7b 段的原型：Windows
+
+回答 `../details.md` 的「Windows 的交畫面」的 A 和 B（`../README.md` 的已決定的事項第 83、88、89 條）。B：Browser 留著 DirectComposition 的樹，GPU process 在 Browser 建的 composition surface 的 handle 上建 swap chain。A：GPU process 自己的子視窗，Browser `SetParent`。答案在那一節的「B 的原型的答案」和「A 的原型的答案」，量到的數字在 `../progress.md` 的第 7b 段。
+
+- `windows.patch`：對 `0250` 的 `af6e4d27`（2026-12-22）的 patch，套法和上面的一樣。套上之後 Windows 上 `machopo --gpu-process` 開得了視窗。
+  - `protocol`：`GpuOutput::Window` 多了 `surfaces`（Browser 的 pid 和兩個 handle 在那裡的號碼）。
+  - `viz_platform::windows::dcomp`：`SurfaceHost`（Browser 那一半：樹、每個 GPU process 一對 handle、`renew` 和 `drawn`）；`WindowsDCompPresenter::on_surfaces`（GPU process 那一半，和 thread 模式同一個 presenter，只有 surface 從哪裡來不一樣）；`take_from_browser`。
+  - `viz_platform::windows::child`：A 的子視窗（自己的 thread 和 message pump）、`adopt`（Browser 的 UI thread 上 `SetParent`）。presenter 是同一個，樹建在子視窗上。
+  - 第二層：樹多一個 visual 和它的 swap chain，每個 frame 和畫進內容的標記移到同一個位置；B 的位置經過 `VizHostMsg::CaLayerParams` 送到 Browser 的 IO thread 改。
+  - `viz::viz_main`：Windows 的 `window_renderer`；第一個 frame present 之後借 `VizHostMsg::CaLayerParams` 告訴 Browser。沒有轉送的 VSync 時 GPU process 自己建。
+  - `browser::gpu_host`：重開 GPU process 時給一對新的 handle；收到「畫好了」時換上。
+  - `viz_platform::windows::vsync`：`forward_ticks`，和 macOS 的一樣。
+  - 切換的環境變數：`MACHOPO_PROTO_GPU_VSYNC`（GPU process 自己建 VSync）、`MACHOPO_PROTO_SWITCH_NOW`（重開時立刻換 handle，對照用）、`MACHOPO_PROTO_CHILD`（A；沒有時是 B）、`MACHOPO_PROTO_CHILD_BIG`（A 的子視窗一直比螢幕大）、`MACHOPO_PROTO_LAYER`（第二層）。
+  - 量測用的 log（`viz_platform::windows::proto`，兩種模式都有）：`PROTO_PRESENTS`（每 240 個 present：間隔；從 present 到 DWM 顯示它的 vblank 多久，讀 swap chain 的 `GetFrameStatistics`）、`PROTO_TICK`（tick 到 Viz 多久）、`PROTO_RESIZE`（`asked`、`resized`、`presented`）。
+- 不照規則寫的（重寫時要做的）：沒有測試和 mutation test；`unsafe` 沒有寫進 soundness 的文件；handle 沒有經過 `ipc`；`SurfaceHost` 是一個 static；Browser 照樣為視窗建 wgpu 的 instance 和一個沒用到的 surface；沒有退回 thread 模式；GPU process 沒有 sandbox。
+- `windows.py`：開視窗量，螢幕上實際顯示的用 GDI 抓。環境變數 `MODES` 選模式（預設 `thread,B,A`）。A 要先 `manifest`（每次編完把 manifest 放進 `target/debug/machopo.exe`）。`layer`（第二層）、`edges`（放大時露出來的邊）、`stuck`（暫停 GPU process）、`show`（每種模式截一張）、`measure`（CPU、`PROTO_PRESENTS`、叫網頁換顏色到螢幕上變色多久）、`resize`、`restart`（結束 GPU process 兩次）、`lost`（`about:gpulost` 兩次）。`python3 rfcs/0250-gpu-process/prototype/windows.py measure 3 12 60`；後面加 `MACHOPO_GPU_ADAPTER=cpu` 就是 WARP。

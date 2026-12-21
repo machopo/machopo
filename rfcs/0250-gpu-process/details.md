@@ -317,13 +317,38 @@ A 之下 dmabuf 從哪裡來：
 | | A：GPU process 的子視窗 | B：composition surface 的 handle |
 | --- | --- | --- |
 | 做法 | GPU process 在自己的一條 thread 上建子視窗、在它上面建 target 和樹；Browser 驗過視窗是那個 GPU process 的之後 `SetParent` 到自己的視窗下 | Browser 留著自己視窗上的 target 和樹；`DCompositionCreateSurfaceHandle` 建一個 handle、複製進 GPU process，自己用 `IDCompositionDevice::CreateSurfaceFromHandle` 設成 visual 的內容；GPU process 用 `IDXGIFactoryMedia::CreateSwapChainForCompositionSurfaceHandle` 在 handle 上建 swap chain |
-| Chromium | 主畫面走這條。`ui/gl/child_window_win.cc`：GPU process 的 `ChildWindowThread`（「Window owner thread」，有 UI 的 message pump）建一個隱藏、disabled 的 popup 當一開始的 parent，再建子視窗（`WS_CHILDWINDOW \| WS_DISABLED \| WS_VISIBLE`，`WS_EX_NOPARENTNOTIFY \| WS_EX_LAYERED \| WS_EX_TRANSPARENT \| WS_EX_NOREDIRECTIONBITMAP`，視窗程序是 `DefWindowProc`）；`.h` 的註解說畫的視窗要屬於正在畫的 process。`components/viz/host/gpu_host_impl.cc` 的 `AddChildWindow` 交給 `ui/gfx/win/rendering_window_manager.cc` 的 `RegisterChild`：在 Browser 的 UI thread 上，parent 要登記過，`GetWindowThreadProcessId` 要等於 GPU process 的 pid（不是就不掛），再 `SetParent`、`SetWindowPos(HWND_BOTTOM)`。改大小是 GPU process 自己 `SetWindowPos` 子視窗（`DCompPresenter::Resize`） | 只用在 video：`ui/gl/swap_chain_presenter.cc` 建 handle、swap chain 和 visual 都在 GPU process 裡，沒看到 handle 過 process |
+| Chromium | 主畫面走這條。`ui/gl/child_window_win.cc`：GPU process 的 `ChildWindowThread`（「Window owner thread」，有 UI 的 message pump）建一個隱藏、disabled 的 popup 當一開始的 parent，再建子視窗（`WS_CHILDWINDOW \| WS_DISABLED \| WS_VISIBLE`，`WS_EX_NOPARENTNOTIFY \| WS_EX_LAYERED \| WS_EX_TRANSPARENT \| WS_EX_NOREDIRECTIONBITMAP`，視窗程序是 `DefWindowProc`）；`.h` 的註解說畫的視窗要屬於正在畫的 process。`components/viz/host/gpu_host_impl.cc` 的 `AddChildWindow` 交給 `ui/gfx/win/rendering_window_manager.cc` 的 `RegisterChild`：在 Browser 的 UI thread 上，parent 要登記過，`GetWindowThreadProcessId` 要等於 GPU process 的 pid（不是就不掛），再 `SetParent`、`SetWindowPos(HWND_BOTTOM)`。改大小是 GPU process 自己 `SetWindowPos` 子視窗（`DCompPresenter::Resize`） | 主畫面不走這條，video 用。一般的 video：`ui/gl/swap_chain_presenter.cc` 建 handle、swap chain 和 visual 都在 GPU process 裡。受保護的 video 的 handle 會過 process：`MediaFoundationService`（utility process，關在 LPAC 裡；`media/mojo/mojom/renderer_extensions.mojom`）的 `MediaFoundationRenderer` 從 `IMFMediaEngineEx::GetVideoSwapchainHandle` 拿到 handle，縮成 `GENERIC_READ \| GENERIC_EXECUTE` 再交出去，GPU process 用 `CreateSurfaceFromHandle` 掛進自己的樹（`gl::DCOMPSurfaceRegistry`、`gpu/ipc/service/dcomp_texture_win.cc`、`SwapChainPresenter`） |
 | Firefox | 也是子視窗、disabled、同樣的 extended style（`widget/windows/WinCompositorWindowThread.cpp`，有自己的 thread）；`SetParent` 由 UI process 做（`CompositorWidgetChild::RecvUpdateCompositorWnd`）；target 建在這個視窗上（`gfx/webrender_bindings/DCLayerTree.cpp`）。子視窗在哪個 process 建沒有直接讀到【推論：GPU process，否則 target 建不起來】 | 沒看到 |
 | wgpu 30.0.1 | `SurfaceTargetUnsafe::CompositionVisual`（現在 thread 模式用的） | `SurfaceTargetUnsafe::SurfaceHandle`，wgpu-hal 的 DX12 照它呼叫 `CreateSwapChainForCompositionSurfaceHandle`：不用碰 wgpu-hal |
 | GPU process 要什麼 | 視窗和 message pump（user32、win32k），job 不能擋別的 process 的視窗 handle | 一個 Browser 交過來的 handle（`ipc` 現有的 host 往 child） |
 | 輸入 | 子視窗 disabled 加 `WS_EX_LAYERED \| WS_EX_TRANSPARENT`，輸入落到 parent（Chromium 的註解）；跨 process 的 `SetParent` 之後兩邊的視窗互相送訊息 | Browser 的視窗照舊，沒有別人的視窗 |
 | 退回 thread 模式 | 拆掉子視窗，在 Browser 的視窗上重建 target 和樹 | 樹一直在 Browser，visual 的內容換成 Browser 自己的 swap chain |
-| 不知道的 | 改大小時邊緣露出什麼（parent 沒有 redirection bitmap）；兩個 process 的 DPI awareness 要一樣（`SetParent` 的文件） | 文件沒有明說另一個 process 的樹顯示得出這個 swap chain；改大小、延遲；只有 CPU 的 adapter（WARP）行不行（文件說不支援 `D3D_DRIVER_TYPE_REFERENCE` 這類軟體的驅動） |
+| 之後的 L（多層的 OS layer） | GPU process 自己改樹；texture 可以直接當 layer（`IDCompositionTexture`，Chromium 有這條路） | 每一層一個 surface 的 handle，和內容那一層同一條路；位置、裁切、順序要送給 Browser 改（Wayland 的 subsurface 也要）；texture 直接當 layer 要呼叫的 process 有那個 texture 的 D3D device（`CreateCompositionTexture` 收的就是 D3D 的 texture），所以要 Browser 也載入 GPU 的驅動 |
+| 開始時不知道的（答案在下面） | 改大小時邊緣露出什麼（parent 沒有 redirection bitmap）；兩個 process 的 DPI awareness 要一樣（`SetParent` 的文件） | 主畫面這樣畫時的改大小、延遲；GPU process 重開後同一個 handle 能不能再建 swap chain；只有 CPU 的 adapter（WARP）行不行（文件說不支援 `D3D_DRIVER_TYPE_REFERENCE` 這類軟體的驅動） |
+
+**B 的 swap chain 過 process 是文件寫明的用法**（2026-12-22，7b 開始前讀的）：`DCompositionCreateSurfaceHandle` 的 `desiredAccess` 寫著「except when duplicating a surface in another process」；`ISwapChainPanelNative2::SetSwapChainHandle` 的說明就是一個 process 建 swap chain、另一個 process 的 XAML 顯示它（VoIP 的 app 的兩個 process），範例用的正是 `DCompositionCreateSurfaceHandle` 加 `CreateSwapChainForCompositionSurfaceHandle`。加上上表 Chromium 的 `MediaFoundationService`，畫的那個 process 可以關在 LPAC 裡。沒有先例的只剩「整個視窗的畫面這樣畫」。
+
+**B 的原型的答案（2026-12-22，7b）**：Windows 11 Home build 26300、Radeon RX 7900 XTX、144 Hz、scale 1.5。`prototype/windows.patch` 和 `windows.py`，數字在 `progress.md` 的第 7b 段。
+
+1. **顯示得出來，和 thread 模式一樣**。Browser 建兩個 surface 的 handle（內容、1×1 的底色），掛在和 thread 模式同一棵樹的兩個 visual 上；GPU process 在上面用 `SurfaceTargetUnsafe::SurfaceHandle` 建 swap chain，之後 present 直接到 DWM，Browser 不用 commit。只有 Browser 有視窗：GPU process 一個都沒有，視窗也沒有子視窗，所以輸入照舊。
+2. **延遲、CPU、改大小和 thread 模式分不出來**。CPU 只是從 Browser 搬到 GPU process。
+3. **一個 handle 上同時只能有一個 swap chain，GPU process 死了也不會放掉**：新的 GPU process 在同一個 handle 上建會是 `DXGI_ERROR_ALREADY_EXISTS`（`0x887A0036`）。所以每個 GPU process 要有自己的一對 handle。沒有試先把舊的從樹上拿下來能不能再用【推論：handle 還被樹拿著，舊的 swap chain 就還綁在上面】，新建一對很便宜，不需要。
+4. **換上新的那一對要等它畫好第一個 frame**。GPU process 死了之後螢幕留著它最後畫的 frame；一重開就換，視窗會黑約 0.4 秒；等新的那個說「畫好了」再換，舊畫面留到約 0.57 秒，換上後的第一個 frame 裡網頁還是白的約 10 ms（WARP 上約 0.5 秒），再來就是完整的。那是重開的 Viz 還沒拿到網頁的 frame 時先畫了 UI，和怎麼交畫面無關。
+5. **在同一個 process 裡重建 device，同一個 handle 可以再用**：`WindowsDCompPresenter::prepare_for_device_lost` 先放掉舊的 swap chain 就行。中間螢幕留著舊畫面；thread 模式這時會拿下 visual 的內容，黑約 0.1 秒。
+6. **WARP 可以**：畫得出來，重開、重建 device 也都行，速度和 thread 模式的 WARP 一樣慢。
+7. **VSync 兩種來源都行，量不出差別**：GPU process 自己建（`DCompositionWaitForCompositorClock` 不用視窗）和 Browser 轉送，tick 到 Viz 的時間 p50 差約 10 到 30 µs，畫面的間隔、延遲和 CPU 一樣。選哪一種在 7c 定。
+
+**A 的原型的答案（2026-12-22，7b）**：照 Chromium 的 `child_window_win.cc`，和 B 同一個 patch、同一個執行檔，用環境變數切換。
+
+1. **顯示得出來，延遲、CPU、改大小和 B、thread 模式分不出來**，WARP 也一樣。放大視窗時新露出來的邊也一樣是底色，子視窗跟著改大小或一直比螢幕大都行。
+2. **執行檔要有宣告支援 Windows 8 以後的 manifest**：子視窗要 `WS_EX_LAYERED` 才行，沒有宣告時 `CreateWindowExW` 回 NULL、不設錯誤碼。`machopo.exe` 現在沒有 manifest。
+3. **輸入落在 Browser 的視窗**：`WindowFromPoint` 回的是 Browser 的。
+4. **GPU process 整個停住時，Browser 的視窗照樣動得了**：把 GPU process 暫停，Browser 的視窗回訊息、移動、改大小都和平常一樣快，B 也是；關 machopo 都是等 2 秒後結束 GPU process。
+5. **GPU process 死了，子視窗跟著沒有了**：視窗的內容立刻變黑，到新的 GPU process 畫好第一個 frame（約 0.56 秒）為止。這是量得到的差別裡最大的一個，B 這時留著舊畫面。在 Browser 的視窗上另外放一層底色可以把黑的換成底色【沒試】，留不住舊畫面。
+
+**會動的第二層和網頁對不對得齊**（L 要的；三種做法都量）：網頁的 frame 裡畫一個標記，第二層的 swap chain 每個 frame 移到同一個位置，從螢幕上量差多少。機器閒著時三種都固定差一個 frame（99.9% 的時候，第二層先到）；機器很忙時三種都在差 0 和差 1 個 frame 之間跳，比例差不多。所以對不齊是因為 swap chain 的 present 和樹的 commit 是兩件事，和樹在哪個 process 無關：thread 模式和 A 也一樣，B 沒有比較差。要對得齊，內容和位置要在同一個 commit 裡送出，在 Windows 上就是 texture 直接當 layer 那條路【推論，沒試】。
+
+沒有試的：用滑鼠真的拖視窗的邊（量的是 `Browser.setWindowBounds` 一步一步改）；多螢幕、不同的更新率；退回 thread 模式（樹已經在 Browser，一個視窗的同一層只能有一個 target，所以 presenter 要接手現有的樹，不能再建一棵）；GPU process 在 sandbox 裡（7d）。原型裡 handle 是 GPU process 用 `OpenProcess` 加 `DuplicateHandle` 從 Browser 拿的，正式做時由 Browser 經過 `ipc` 交。
 
 ### Windows 的 GPU process 的 sandbox（7d 開始前先記下的）
 
