@@ -14901,6 +14901,54 @@ pub(crate) fn take_node<I: Interface, F: Front>(front: &mut F, index: usize) -> 
     }
 }
 
+/// Interface/typed-array tags used to distinguish same-arity WebIDL overloads
+/// at a distinguishing argument position. Resolved at compile time by
+/// `declare!` so adding an overload with a new distinguishing interface fails
+/// compilation until engines handle it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverloadInterface {
+    Uint8ClampedArray,
+    Path2d,
+    Blob,
+}
+
+/// Engine-provided hooks for compile-time static WebIDL overload dispatch
+/// ([`TypedOverload::dispatch`]). Consuming `self` in [`Self::call`] and
+/// [`Self::throw_arity`] proves statically that every dispatch path resolves
+/// to exactly one outcome without an `Option` wrapper around callback info.
+pub trait OverloadHost: Sized {
+    /// Whether argument `index` implements `interface`.
+    fn is_interface(&mut self, index: usize, interface: OverloadInterface) -> bool;
+    /// Invokes the resolved overload form `M`.
+    fn call<M: TypedMember>(self);
+    /// Throws the WebIDL arity `TypeError` for `name` when `given` arguments
+    /// match no form (`valid_arities` is preformatted like `"[0, 1, 2]"`).
+    fn throw_arity(self, name: &'static str, valid_arities: &'static str, given: usize);
+}
+
+/// One WebIDL overload set (multiple methods of the same name and staticness,
+/// or multiple constructors of an interface), generated at compile time by
+/// `declare!`.
+pub trait TypedOverload: 'static {
+    /// Its interface's index in `INTERFACES`, and its first form's index in
+    /// `INTERFACES[INTERFACE].members`.
+    const INTERFACE: usize;
+    const FIRST_MEMBER: usize;
+    const NAME: &'static str;
+    const KIND: MemberKind;
+    const IS_STATIC: bool;
+    /// WebIDL `length`: fewest required parameters across all forms.
+    const LENGTH: usize;
+    /// Maximum parameter count across all forms.
+    const MAX_ARITY: usize;
+    /// Preformatted valid arities list (e.g. `"[0, 1, 2]"`).
+    const VALID_ARITIES: &'static str;
+
+    /// Statically dispatches a call with `given` arguments to the matching
+    /// form's [`TypedMember`] (or calls [`OverloadHost::throw_arity`]).
+    fn dispatch<H: OverloadHost>(host: H, given: usize);
+}
+
 /// A member's typed path, as a type of its own: `declare!` makes one for
 /// each member.
 pub trait TypedMember: 'static {
@@ -14994,11 +15042,22 @@ pub trait TypedVisitor {
     fn observable<M: TypedMember>(&mut self) {
         self.any::<M>();
     }
+    /// A WebIDL overload set (multiple methods of one name and staticness, or
+    /// multiple constructors of one interface), visited once per overload set
+    /// at its first form's position.
+    fn overload<O: TypedOverload>(&mut self) {}
 }
 
 /// Every interface's typed paths, in `INTERFACES` order.
 pub fn visit_typed<V: TypedVisitor>(visitor: &mut V) {
     crate::interfaces::visit_typed(visitor);
+}
+
+/// One interface's typed paths (`INTERFACES[interface]`), in declaration
+/// order, jumping directly to that interface without scanning the rest of the
+/// table.
+pub fn visit_interface<V: TypedVisitor>(interface: usize, visitor: &mut V) {
+    crate::interfaces::visit_interface(interface, visitor);
 }
 
 /// Whether a node of `kind` is one of `INTERFACES[interface]`'s: its own

@@ -40,16 +40,16 @@ use crate::state::{self, Scope, State};
 use crate::templates::{self, string};
 
 /// A function other origins are given: a member's, by its interface's
-/// name, its name and its kind.
+/// index, its name and its kind.
 struct Function {
-    interface: &'static str,
+    interface: usize,
     member: &'static str,
     kind: MemberKind,
 }
 
 const fn function(interface: &'static str, member: &'static str, kind: MemberKind) -> Function {
     Function {
-        interface,
+        interface: dom_api::declare::interface_index(interface),
         member,
         kind,
     }
@@ -237,7 +237,7 @@ fn template<'s>(
         function,
         made: None,
     };
-    dom_api::visit_typed(&mut make);
+    dom_api::visit_interface(FUNCTIONS[function].interface, &mut make);
     let template = make
         .made
         .expect("a cross-origin function's member is the table's");
@@ -268,7 +268,7 @@ impl TypedVisitor for Make<'_, '_, '_> {
         if self.made.is_some()
             || M::KIND != function.kind
             || M::NAME != function.member
-            || INTERFACES[M::INTERFACE].name != function.interface
+            || M::INTERFACE != function.interface
         {
             return;
         }

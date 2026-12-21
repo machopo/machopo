@@ -1426,3 +1426,213 @@ fn trusted_ui_event_uses_view_document_as_realm() {
         assert!(dom_api::realm_document(cx, untrusted).is_none());
     });
 }
+
+/// `visit_interface(i, ...)` visits the exact same typed paths (in order) as
+/// filtering `visit_typed` for interface `i`, and every compile-time
+/// `InterfaceDesc` metadata field (`parent_index`, `has_constructor`,
+/// `has_unforgeable`, `has_indexed_getter`, `indexed_ancestor`) matches the
+/// table.
+#[test]
+fn visit_interface_and_compile_time_metadata_match_full_table() {
+    let mut all_paths = Paths(Vec::new());
+    dom_api::visit_typed(&mut all_paths);
+    for (index, desc) in INTERFACES.iter().enumerate() {
+        let mut single = Paths(Vec::new());
+        dom_api::visit_interface(index, &mut single);
+        let expected: Vec<_> = all_paths
+            .0
+            .iter()
+            .copied()
+            .filter(|&(iface, ..)| iface == index)
+            .collect();
+        assert_eq!(single.0, expected, "visit_interface({})", desc.name);
+
+        let expected_parent = desc
+            .parent
+            .map(|parent| INTERFACES.iter().position(|d| d.name == parent).unwrap());
+        assert_eq!(desc.parent_index, expected_parent, "{}", desc.name);
+        assert_eq!(
+            desc.has_constructor,
+            desc.members
+                .iter()
+                .any(|m| m.kind == MemberKind::Constructor),
+            "{}",
+            desc.name
+        );
+        assert_eq!(
+            desc.has_unforgeable,
+            desc.members.iter().any(|m| m.unforgeable),
+            "{}",
+            desc.name
+        );
+        let has_indexed = desc.members.iter().any(|m| m.indexed);
+        assert_eq!(desc.has_indexed_getter, has_indexed, "{}", desc.name);
+        let mut expected_indexed_ancestor = None;
+        if !has_indexed {
+            let mut at = expected_parent;
+            while let Some(ancestor) = at {
+                if INTERFACES[ancestor].members.iter().any(|m| m.indexed) {
+                    expected_indexed_ancestor = Some(ancestor);
+                    break;
+                }
+                at = INTERFACES[ancestor].parent_index;
+            }
+        }
+        assert_eq!(
+            desc.indexed_ancestor, expected_indexed_ancestor,
+            "{}",
+            desc.name
+        );
+    }
+    // Out-of-bounds interface index is a safe no-op.
+    let mut empty = Paths(Vec::new());
+    dom_api::visit_interface(INTERFACES.len(), &mut empty);
+    assert!(empty.0.is_empty());
+}
+
+/// Every compile-time `TypedOverload` matches `dom_api::resolve_overload`
+/// across all arities (`0..=MAX_ARITY + 2`) and all distinguishing interface
+/// combinations, and the set of visited `TypedOverload`s matches every
+/// `declare::is_overload` group in `INTERFACES`.
+#[test]
+fn compile_time_typed_overloads_match_resolve_overload() {
+    use dom_api::{OverloadHost, OverloadInterface, TypedOverload};
+
+    enum Outcome {
+        Member(usize),
+        Error(String),
+    }
+
+    struct ProbeHost {
+        matched: Option<OverloadInterface>,
+        outcome: Option<Outcome>,
+    }
+
+    impl OverloadHost for &mut ProbeHost {
+        fn is_interface(&mut self, _index: usize, interface: OverloadInterface) -> bool {
+            self.matched == Some(interface)
+        }
+        fn call<M: TypedMember>(self) {
+            assert!(self.outcome.is_none());
+            self.outcome = Some(Outcome::Member(M::MEMBER));
+        }
+        fn throw_arity(self, name: &'static str, valid_arities: &'static str, given: usize) {
+            assert!(self.outcome.is_none());
+            self.outcome = Some(Outcome::Error(format!(
+                "Failed to execute '{name}': Valid arities are: {valid_arities}, \
+                 but {given} arguments provided."
+            )));
+        }
+    }
+
+    struct CheckOverloads {
+        seen: Vec<(usize, usize, &'static str, MemberKind, bool)>,
+    }
+
+    impl TypedVisitor for CheckOverloads {
+        fn overload<O: TypedOverload>(&mut self) {
+            self.seen.push((
+                O::INTERFACE,
+                O::FIRST_MEMBER,
+                O::NAME,
+                O::KIND,
+                O::IS_STATIC,
+            ));
+            let desc = INTERFACES[O::INTERFACE];
+            let form_indices: Vec<usize> = desc
+                .members
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| {
+                    m.kind == O::KIND && m.is_static == O::IS_STATIC && m.name == O::NAME
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+            assert!(
+                form_indices.len() >= 2,
+                "{}.{} must have at least 2 forms",
+                desc.name,
+                O::NAME
+            );
+            assert_eq!(form_indices[0], O::FIRST_MEMBER);
+            let forms: Vec<&dom_api::Member> =
+                form_indices.iter().map(|&idx| &desc.members[idx]).collect();
+            let expected_len = forms.iter().map(|m| m.required()).min().unwrap();
+            let expected_max = forms.iter().map(|m| m.params.len()).max().unwrap();
+            assert_eq!(O::LENGTH, expected_len, "{}.{}", desc.name, O::NAME);
+            assert_eq!(O::MAX_ARITY, expected_max, "{}.{}", desc.name, O::NAME);
+
+            let candidates = [
+                None,
+                Some((OverloadInterface::Uint8ClampedArray, "Uint8ClampedArray")),
+                Some((OverloadInterface::Path2d, "Path2D")),
+                Some((OverloadInterface::Blob, "Blob")),
+            ];
+            for given in 0..=O::MAX_ARITY + 2 {
+                for probe in candidates {
+                    let expected = dom_api::resolve_overload(&forms, given, |_idx, name| {
+                        probe.is_some_and(|(_, pname)| pname == name)
+                    });
+                    let mut host = ProbeHost {
+                        matched: probe.map(|(tag, _)| tag),
+                        outcome: None,
+                    };
+                    O::dispatch(&mut host, given);
+                    match (expected, host.outcome.expect("dispatch must resolve")) {
+                        (Ok(form_pos), Outcome::Member(member)) => {
+                            assert_eq!(
+                                member,
+                                form_indices[form_pos],
+                                "{}.{} given={given} probe={probe:?}",
+                                desc.name,
+                                O::NAME
+                            );
+                        }
+                        (Err(msg), Outcome::Error(actual)) => {
+                            assert_eq!(
+                                actual,
+                                format!("Failed to execute '{}': {msg}", O::NAME),
+                                "{}.{} given={given} probe={probe:?}",
+                                desc.name,
+                                O::NAME
+                            );
+                        }
+                        (Ok(_), Outcome::Error(e)) => {
+                            panic!(
+                                "{}.{} given={given} unexpected error: {e}",
+                                desc.name,
+                                O::NAME
+                            )
+                        }
+                        (Err(e), Outcome::Member(m)) => {
+                            panic!(
+                                "{}.{} given={given} expected error {e}, got member {m}",
+                                desc.name,
+                                O::NAME
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut check = CheckOverloads { seen: Vec::new() };
+    dom_api::visit_typed(&mut check);
+    assert!(check.seen.len() >= 30, "expected all overload sets visited");
+
+    // Verify every `is_overload` group in `INTERFACES` was visited once.
+    let mut expected_groups = Vec::new();
+    for (iface, desc) in INTERFACES.iter().enumerate() {
+        for (member, m) in desc.members.iter().enumerate() {
+            if dom_api::declare::is_overload(iface, member)
+                && !expected_groups.iter().any(|&(i, _, n, k, s)| {
+                    i == iface && n == m.name && k == m.kind && s == m.is_static
+                })
+            {
+                expected_groups.push((iface, member, m.name, m.kind, m.is_static));
+            }
+        }
+    }
+    assert_eq!(check.seen, expected_groups);
+}

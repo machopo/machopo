@@ -1111,12 +1111,18 @@ struct Entry<'a> {
     name: Ident,
     desc: Tokens,
     path: Option<(Kind, &'static str, Tokens)>,
+    /// Parameters of a method or constructor (empty for constants/attributes).
+    args: &'a [Arg],
     /// The types its typed path takes and gives, to tell whether they are
     /// all plain (`plain`).
     types: Vec<&'a Type>,
     /// A static operation: no `this`, so not plain (a guest's member takes
     /// a handle).
     is_static: bool,
+    /// WebIDL `[LegacyUnforgeable]`.
+    unforgeable: bool,
+    /// WebIDL indexed getter (`#[indexed]`).
+    indexed: bool,
     /// An anonymous special operation's (`#[indexed(getter)]`): its name
     /// is empty.
     anonymous: bool,
@@ -1159,6 +1165,13 @@ fn expand(table: &Table) -> syn::Result<Tokens> {
     let mut modules = Tokens::new();
     let visitor = local("visitor");
     let not_plain = not_plain(table);
+    let interface_names: Vec<String> = table
+        .interfaces
+        .iter()
+        .map(|interface| interface.name.to_string())
+        .collect();
+    let mut has_indexed_by_iface: Vec<bool> = Vec::with_capacity(table.interfaces.len());
+    let mut parent_index_by_iface: Vec<Option<usize>> = Vec::with_capacity(table.interfaces.len());
     for (index, interface) in table.interfaces.iter().enumerate() {
         let entries = entries(interface);
         let InterfaceDef {
@@ -1176,6 +1189,12 @@ fn expand(table: &Table) -> syn::Result<Tokens> {
             ..
         } = interface;
         let name_str = LitStr::new(&name.to_string(), name.span());
+        let parent_index = parent.as_ref().map(|parent| {
+            table.interfaces[..index]
+                .iter()
+                .position(|other| other.name == *parent)
+                .expect("checked parent exists before child")
+        });
         let parent = match parent {
             Some(parent) => {
                 let parent = LitStr::new(&parent.to_string(), parent.span());
@@ -1183,6 +1202,35 @@ fn expand(table: &Table) -> syn::Result<Tokens> {
             }
             None => quote!(::std::option::Option::None),
         };
+        let parent_index_tokens = match parent_index {
+            Some(idx) => quote!(::std::option::Option::Some(#idx)),
+            None => quote!(::std::option::Option::None),
+        };
+        let has_constructor = entries
+            .iter()
+            .any(|entry| matches!(entry.path, Some((Kind::Constructor, ..))));
+        let has_unforgeable = entries.iter().any(|entry| entry.unforgeable);
+        let has_indexed_getter = entries.iter().any(|entry| entry.indexed);
+        let indexed_ancestor = if has_indexed_getter {
+            None
+        } else {
+            let mut at = parent_index;
+            let mut found = None;
+            while let Some(ancestor) = at {
+                if has_indexed_by_iface[ancestor] {
+                    found = Some(ancestor);
+                    break;
+                }
+                at = parent_index_by_iface[ancestor];
+            }
+            found
+        };
+        let indexed_ancestor_tokens = match indexed_ancestor {
+            Some(idx) => quote!(::std::option::Option::Some(#idx)),
+            None => quote!(::std::option::Option::None),
+        };
+        has_indexed_by_iface.push(has_indexed_getter);
+        parent_index_by_iface.push(parent_index);
         let (node, kinds, object) = match objects {
             Objects::Nodes(kinds) => (true, kinds.as_slice(), quote!(#api::typed::NodeObject)),
             Objects::Element(..) => (true, &[][..], quote!(#api::typed::NodeObject)),
@@ -1210,6 +1258,11 @@ fn expand(table: &Table) -> syn::Result<Tokens> {
                 const DESC: &'static #api::declare::InterfaceDesc = &#api::declare::InterfaceDesc {
                     name: #name_str,
                     parent: #parent,
+                    parent_index: #parent_index_tokens,
+                    has_constructor: #has_constructor,
+                    has_unforgeable: #has_unforgeable,
+                    has_indexed_getter: #has_indexed_getter,
+                    indexed_ancestor: #indexed_ancestor_tokens,
                     node: #node,
                     kinds: &[#(::dom::NodeKind::#kinds),*],
                     element: #element,
@@ -1233,6 +1286,9 @@ fn expand(table: &Table) -> syn::Result<Tokens> {
         } else {
             items.extend(object_types(name));
         }
+
+        let (overload_impls, overload_first_members) =
+            overload_items(index, &entries, &interface_names)?;
 
         let mut impls = Tokens::new();
         let mut visits = Tokens::new();
@@ -1275,6 +1331,13 @@ fn expand(table: &Table) -> syn::Result<Tokens> {
                 }
             });
             visits.extend(quote!(#visitor.#visit::<M<#member>>();));
+            if let Some(&overload_idx) = overload_first_members
+                .iter()
+                .find(|&&(first, _)| first == member)
+                .map(|(_, idx)| idx)
+            {
+                visits.extend(quote!(#visitor.overload::<O<#overload_idx>>();));
+            }
             let member_name = &entry.name;
             // An element interface's: a guest's `this` is checked by its
             // kind alone.
@@ -1289,6 +1352,14 @@ fn expand(table: &Table) -> syn::Result<Tokens> {
                 $cb!(#name, #member_name, #kind_ident, #api::interfaces::typed_paths::#name::M<#member>, #class);
             });
         }
+        let overload_type = (!overload_first_members.is_empty()).then(|| {
+            quote! {
+                /// A compile-time static overload dispatcher of this interface.
+                pub struct O<const K: usize>;
+
+                #overload_impls
+            }
+        });
         modules.extend(quote! {
             #[allow(non_snake_case)]
             pub mod #name {
@@ -1299,6 +1370,7 @@ fn expand(table: &Table) -> syn::Result<Tokens> {
                 pub struct M<const J: usize>;
 
                 #impls
+                #overload_type
 
                 /// This interface's typed paths, in its members' order.
                 #[allow(unused_variables)]
@@ -1316,6 +1388,10 @@ fn expand(table: &Table) -> syn::Result<Tokens> {
     }
     let names = table.interfaces.iter().map(|interface| &interface.name);
     let visit_names = names.clone();
+    let visit_interface_arms = table.interfaces.iter().enumerate().map(|(idx, interface)| {
+        let iface = &interface.name;
+        quote!(#idx => typed_paths::#iface::visit(#visitor),)
+    });
     let callback_objects = table
         .callbacks
         .iter()
@@ -1349,6 +1425,18 @@ fn expand(table: &Table) -> syn::Result<Tokens> {
         /// Every interface's typed paths, in declaration order.
         pub(crate) fn visit_typed<V: #api::typed::TypedVisitor>(#visitor: &mut V) {
             #(typed_paths::#visit_names::visit(#visitor);)*
+        }
+
+        /// One interface's typed paths (`INTERFACES[interface]`), in
+        /// declaration order.
+        pub(crate) fn visit_interface<V: #api::typed::TypedVisitor>(
+            interface: usize,
+            #visitor: &mut V,
+        ) {
+            match interface {
+                #(#visit_interface_arms)*
+                _ => {}
+            }
         }
 
         /// Calls `$cb!(Interface, member, Kind, path, class)` for each
@@ -1525,6 +1613,7 @@ fn check(table: &Table) -> syn::Result<()> {
             globals: Option<Vec<String>>,
             returns_promise: bool,
             secure_context: bool,
+            unforgeable: bool,
         }
         let mut methods: Vec<OverloadFirst> = Vec::new();
         for (member, exposed) in interface.members.iter().zip(&interface.member_exposed) {
@@ -1551,6 +1640,7 @@ fn check(table: &Table) -> syn::Result<()> {
                 is_static,
                 ret,
                 secure_context,
+                unforgeable,
                 ..
             } = member
             {
@@ -1582,6 +1672,12 @@ fn check(table: &Table) -> syn::Result<()> {
                                 "an overload's forms must either all be `#[secure_context]` or none",
                             ));
                         }
+                        if first.unforgeable != *unforgeable {
+                            fail(syn::Error::new(
+                                name.span(),
+                                "an overload's forms must either all be `#[unforgeable]` or none",
+                            ));
+                        }
                     }
                     None => methods.push(OverloadFirst {
                         name: method_name,
@@ -1589,6 +1685,7 @@ fn check(table: &Table) -> syn::Result<()> {
                         globals,
                         returns_promise,
                         secure_context: *secure_context,
+                        unforgeable: *unforgeable,
                     }),
                 }
             }
@@ -1746,8 +1843,11 @@ fn entries(interface: &InterfaceDef) -> Vec<Entry<'_>> {
                         }
                     },
                     path: None,
+                    args: &[],
                     types: Vec::new(),
                     is_static: false,
+                    unforgeable: false,
+                    indexed: false,
                     anonymous: false,
                 });
             }
@@ -1821,8 +1921,11 @@ fn entries(interface: &InterfaceDef) -> Vec<Entry<'_>> {
                             getter(iface, ty, get)
                         },
                     )),
+                    args: &[],
                     types: vec![ty],
                     is_static: *is_static,
+                    unforgeable: *unforgeable,
+                    indexed: false,
                     anonymous: false,
                 });
                 if let Some(set) = set {
@@ -1866,8 +1969,11 @@ fn entries(interface: &InterfaceDef) -> Vec<Entry<'_>> {
                         )),
                         // The attribute's type too: a guest has an
                         // attribute whole or not at all.
+                        args: &[],
                         types: vec![ty, attribute_ty],
                         is_static: false,
+                        unforgeable: *unforgeable,
+                        indexed: false,
                         anonymous: false,
                     });
                 }
@@ -2022,8 +2128,11 @@ fn entries(interface: &InterfaceDef) -> Vec<Entry<'_>> {
                             )
                         },
                     )),
+                    args: args.as_slice(),
                     types,
                     is_static: *is_static,
+                    unforgeable: *unforgeable,
+                    indexed: *indexed,
                     anonymous: *anonymous,
                 });
             }
@@ -2064,14 +2173,237 @@ fn entries(interface: &InterfaceDef) -> Vec<Entry<'_>> {
                         }
                     },
                     path: Some((Kind::Constructor, "constructor", tokens)),
+                    args: args.as_slice(),
                     types: args.iter().map(|arg| &arg.ty).collect(),
                     is_static: false,
+                    unforgeable: false,
+                    indexed: false,
                     anonymous: false,
                 });
             }
         }
     }
     entries
+}
+
+/// Whether `ty` is an interface or `Uint8ClampedArray` that WebIDL overload
+/// resolution distinguishes from non-interface types (`TypeDesc::Node`,
+/// `TypeDesc::NullableNode`, `TypeDesc::Uint8ClampedArray`).
+fn overload_interface_name(ty: &Type, interface_names: &[String]) -> Option<String> {
+    let Type::Path(path) = ty else {
+        return None;
+    };
+    let last = path.path.segments.last()?;
+    let ident = last.ident.to_string();
+    if ident == "Uint8ClampedArray" || interface_names.iter().any(|name| name == &ident) {
+        return Some(ident);
+    }
+    if ident == "Option"
+        && let syn::PathArguments::AngleBracketed(args) = &last.arguments
+        && let Some(syn::GenericArgument::Type(inner)) = args.args.first()
+    {
+        return overload_interface_name(inner, interface_names);
+    }
+    None
+}
+
+/// Maps a distinguishing overload interface name to its `OverloadInterface`
+/// enum variant, failing compilation if an interface is added to an overload
+/// without engine support.
+fn overload_interface_variant(name: &str, span: Span) -> syn::Result<Ident> {
+    let variant = match name {
+        "Uint8ClampedArray" => "Uint8ClampedArray",
+        "Path2D" => "Path2d",
+        "Blob" => "Blob",
+        _ => {
+            return Err(syn::Error::new(
+                span,
+                format!(
+                    "overload distinguishing interface `{name}` is not in \
+                     `dom_api::OverloadInterface`; add a variant and handle it in engines"
+                ),
+            ));
+        }
+    };
+    Ok(Ident::new(variant, Span::call_site()))
+}
+
+struct OverloadForm<'a> {
+    member: usize,
+    args: &'a [Arg],
+    required: usize,
+    span: Span,
+}
+
+/// Generates compile-time `TypedOverload` impls (`O<0>`, `O<1>`, ...) for every
+/// overload set on `INTERFACES[interface_index]`, returning the impl tokens and
+/// `(first_member_index, overload_const_k)` pairs so `visit()` calls
+/// `visitor.overload::<O<k>>()` right at each set's first form.
+fn overload_items(
+    interface_index: usize,
+    entries: &[Entry<'_>],
+    interface_names: &[String],
+) -> syn::Result<(Tokens, Vec<(usize, usize)>)> {
+    let api = api();
+    let host = local("host");
+    let given = local("given");
+    type GroupKey = (bool, bool, String); // (is_constructor, is_static, name)
+    let mut groups: Vec<(GroupKey, Vec<OverloadForm<'_>>)> = Vec::new();
+    for (member, entry) in entries.iter().enumerate() {
+        let Some((kind, _, _)) = entry.path else {
+            continue;
+        };
+        if !matches!(kind, Kind::Method | Kind::Constructor) || entry.anonymous {
+            continue;
+        }
+        let is_ctor = kind == Kind::Constructor;
+        let key: GroupKey = (
+            is_ctor,
+            entry.is_static,
+            if is_ctor {
+                "constructor".to_owned()
+            } else {
+                entry.name.unraw().to_string()
+            },
+        );
+        let required = entry
+            .args
+            .iter()
+            .position(|arg| arg.optional)
+            .unwrap_or(entry.args.len());
+        let form = OverloadForm {
+            member,
+            args: entry.args,
+            required,
+            span: entry.name.span(),
+        };
+        if let Some((_, forms)) = groups.iter_mut().find(|(k, _)| *k == key) {
+            forms.push(form);
+        } else {
+            groups.push((key, vec![form]));
+        }
+    }
+
+    let mut impls = Tokens::new();
+    let mut first_members = Vec::new();
+    let mut overload_k = 0usize;
+    for ((is_ctor, is_static, name), forms) in groups {
+        if forms.len() < 2 {
+            continue;
+        }
+        let first_member = forms[0].member;
+        let name_lit = LitStr::new(&name, forms[0].span);
+        let kind_ident = if is_ctor {
+            Kind::Constructor.ident()
+        } else {
+            Kind::Method.ident()
+        };
+        let length = forms.iter().map(|form| form.required).min().unwrap_or(0);
+        let max_arity = forms.iter().map(|form| form.args.len()).max().unwrap_or(0);
+        let mut arities: Vec<usize> = forms
+            .iter()
+            .flat_map(|form| form.required..=form.args.len())
+            .collect();
+        arities.sort_unstable();
+        arities.dedup();
+        let valid_arities_str = format!(
+            "[{}]",
+            arities
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let valid_arities_lit = LitStr::new(&valid_arities_str, forms[0].span);
+        let all_valid = arities.len() == max_arity.saturating_add(1);
+
+        let mut arms = Tokens::new();
+        for count in 0..=max_arity {
+            let candidates: Vec<&OverloadForm<'_>> = forms
+                .iter()
+                .filter(|form| form.required <= count && count <= form.args.len())
+                .collect();
+            if candidates.is_empty() {
+                continue;
+            }
+            let body = match candidates.as_slice() {
+                [only] => {
+                    let member_idx = only.member;
+                    quote!(#host.call::<M<#member_idx>>())
+                }
+                several => {
+                    let iface_of = |form: &OverloadForm<'_>, pos: usize| {
+                        overload_interface_name(&form.args[pos].ty, interface_names)
+                    };
+                    let dist = (0..count)
+                        .find(|&pos| {
+                            let first = iface_of(several[0], pos).is_some();
+                            several
+                                .iter()
+                                .any(|form| iface_of(form, pos).is_some() != first)
+                        })
+                        .unwrap_or(0);
+                    let mut checks: Vec<(Ident, usize)> = Vec::new();
+                    for form in several {
+                        if let Some(iface_name) = iface_of(form, dist) {
+                            let variant = overload_interface_variant(&iface_name, form.span)?;
+                            checks.push((variant, form.member));
+                        }
+                    }
+                    let fallback = several
+                        .iter()
+                        .find(|form| iface_of(form, dist).is_none())
+                        .copied()
+                        .unwrap_or(several[0])
+                        .member;
+                    let mut chain = quote!(#host.call::<M<#fallback>>());
+                    for (variant, member_idx) in checks.into_iter().rev() {
+                        chain = quote! {
+                            if #host.is_interface(#dist, #api::typed::OverloadInterface::#variant) {
+                                #host.call::<M<#member_idx>>()
+                            } else {
+                                #chain
+                            }
+                        };
+                    }
+                    chain
+                }
+            };
+            if all_valid && count == max_arity {
+                arms.extend(quote!(_ => { #body }));
+            } else {
+                arms.extend(quote!(#count => { #body }));
+            }
+        }
+        if !all_valid {
+            arms.extend(quote! {
+                _ => #host.throw_arity(Self::NAME, Self::VALID_ARITIES, #given),
+            });
+        }
+        impls.extend(quote! {
+            impl #api::typed::TypedOverload for O<#overload_k> {
+                const INTERFACE: usize = #interface_index;
+                const FIRST_MEMBER: usize = #first_member;
+                const NAME: &'static str = #name_lit;
+                const KIND: #api::declare::MemberKind = #api::declare::MemberKind::#kind_ident;
+                const IS_STATIC: bool = #is_static;
+                const LENGTH: usize = #length;
+                const MAX_ARITY: usize = #max_arity;
+                const VALID_ARITIES: &'static str = #valid_arities_lit;
+
+                #[inline(always)]
+                #[allow(unused_mut)]
+                fn dispatch<H: #api::typed::OverloadHost>(mut #host: H, #given: usize) {
+                    match #given.min(#max_arity) {
+                        #arms
+                    }
+                }
+            }
+        });
+        first_members.push((first_member, overload_k));
+        overload_k = overload_k.saturating_add(1);
+    }
+    Ok((impls, first_members))
 }
 
 /// `this`, in an operation: the interface's object type's.
@@ -3647,13 +3979,14 @@ mod tests {
         let tokens = expand(&syn::parse_str::<Table>(table).unwrap())
             .unwrap()
             .to_string();
+        assert!(tokens.contains("has_unforgeable : true"), "{tokens}");
         assert_eq!(
-            tokens.matches("unforgeable : true").count(),
+            tokens.matches(", unforgeable : true").count(),
             3,
             "a's getter and setter, m"
         );
         assert_eq!(
-            tokens.matches("unforgeable : false").count(),
+            tokens.matches(", unforgeable : false").count(),
             2,
             "the constructor, b"
         );
@@ -4142,6 +4475,30 @@ mod tests {
                 "interface E [type = E] { #[static_method] #[secure_context] method m() = f; #[static_method] method m(x: u32) = g; }"
             ),
             "an overload's forms must either all be `#[secure_context]` or none"
+        );
+    }
+
+    #[test]
+    fn overload_unforgeable_and_distinguishing_interface_checks() {
+        assert_eq!(
+            error(
+                "interface E [type = E] { #[unforgeable] method m() = f; method m(x: u32) = g; }"
+            ),
+            "an overload's forms must either all be `#[unforgeable]` or none"
+        );
+        let unknown: Table = syn::parse_str(
+            "interface Foo [type = Foo] {}
+             interface E [type = E] {
+                 method m(a: Foo) = f;
+                 method m(a: &str) = g;
+             }",
+        )
+        .unwrap();
+        check(&unknown).unwrap();
+        let err = expand(&unknown).unwrap_err().to_string();
+        assert!(
+            err.contains("overload distinguishing interface `Foo` is not in"),
+            "{err}"
         );
     }
 }

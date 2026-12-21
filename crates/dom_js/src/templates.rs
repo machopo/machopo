@@ -9,13 +9,15 @@
 //! table gives it one (`new Event(type)`; else `new Node()` throws), and is
 //! a global's lazy property (`install`). A method declared more than once
 //! (and the constructors, when there are several: WebIDL's overloads) is
-//! one function that picks the form (`Overloaded`).
+//! one function that picks the form (`InfoOverload`).
 
 use std::marker::PhantomData;
-use std::sync::OnceLock;
 
 use dom_api::declare::{Observable, TypeDesc};
-use dom_api::{CALLBACK_INTERFACES, INTERFACES, MemberKind, TypedMember, TypedVisitor};
+use dom_api::{
+    CALLBACK_INTERFACES, INTERFACES, MemberKind, OverloadHost, OverloadInterface, TypedMember,
+    TypedOverload, TypedVisitor,
+};
 
 use crate::cross_origin::{self, CrossOriginMember};
 use crate::exception;
@@ -85,13 +87,9 @@ pub(crate) fn template<'s>(
         exception::make_quota_template(scope)
     } else {
         let (template, named, secure) = make_template(scope, interface);
-        let parent_has_secure = INTERFACES[interface].parent.is_some_and(|parent| {
-            let parent_idx = INTERFACES
-                .iter()
-                .position(|desc| desc.name == parent)
-                .expect("a parent of the table");
-            scope.state().0.has_secure_in_chain[parent_idx]
-        });
+        let parent_has_secure = INTERFACES[interface]
+            .parent_index
+            .is_some_and(|parent_idx| scope.state().0.has_secure_in_chain[parent_idx]);
         let has_own_secure = secure.is_some();
         let state = scope.state_mut().0;
         state.named[interface] = named;
@@ -116,23 +114,27 @@ fn make_template<'s>(
     Option<SecureMembers>,
 ) {
     let desc = INTERFACES[interface];
-    let mut constructor = Constructor {
-        scope: scope.scope(),
-        interface,
-        template: None,
-    };
-    dom_api::visit_typed(&mut constructor);
-    let template = constructor.template.unwrap_or_else(|| {
+    let template = if desc.has_constructor {
+        let mut constructor = Constructor {
+            scope: scope.scope(),
+            interface,
+            template: None,
+        };
+        dom_api::visit_interface(interface, &mut constructor);
+        constructor
+            .template
+            .expect("an interface with `has_constructor` has a constructor typed path")
+    } else {
         v8::FunctionTemplate::builder(illegal_constructor)
             .length(0)
             .build(scope.scope())
-    });
+    };
     template.set_class_name(string(scope.scope(), desc.name));
     // WebIDL's interface object's `prototype`: not writable (Blink's
     // `InstallInterfaceTemplate`).
     template.read_only_prototype();
-    if let Some(parent) = desc.parent {
-        let parent = template_of(scope, parent);
+    if let Some(parent_idx) = desc.parent_index {
+        let parent = self::template(scope, parent_idx);
         template.inherit(parent);
     }
     // The ancestors with unforgeable members, their templates: V8 doesn't
@@ -142,20 +144,12 @@ fn make_template<'s>(
     // inherits (a `[Global]` interface's ancestors' too: WebIDL puts only
     // its own on the global).
     let mut own_ancestors = Vec::new();
-    let mut ancestor = desc.parent;
-    while let Some(name) = ancestor {
-        let index = INTERFACES
-            .iter()
-            .position(|desc| desc.name == name)
-            .expect("a parent of the table");
-        if INTERFACES[index]
-            .members
-            .iter()
-            .any(|member| member.unforgeable)
-        {
+    let mut ancestor = desc.parent_index;
+    while let Some(index) = ancestor {
+        if INTERFACES[index].has_unforgeable {
             own_ancestors.push((index, self::template(scope, index)));
         }
-        ancestor = INTERFACES[index].parent;
+        ancestor = INTERFACES[index].parent_index;
     }
     let kind = scope.state().0.kind;
     let scope = scope.scope();
@@ -193,7 +187,7 @@ fn make_template<'s>(
         only_unforgeable: false,
         kind,
     };
-    dom_api::visit_typed(&mut members);
+    dom_api::visit_interface(interface, &mut members);
     members.install_ordered();
     let Members {
         scope,
@@ -222,19 +216,22 @@ fn make_template<'s>(
             only_unforgeable: true,
             kind,
         };
-        dom_api::visit_typed(&mut members);
+        dom_api::visit_interface(ancestor, &mut members);
         members.install_ordered();
     }
     // An instance template doesn't inherit its parent's interceptors: an
     // ancestor's indexed getter is installed again (Blink's generated
     // bindings install each interface's, its own or inherited).
-    if let Some(ancestor) = indexed_ancestor(interface) {
-        dom_api::visit_typed(&mut InheritedIndexed {
-            scope,
-            interface,
+    if let Some(ancestor) = desc.indexed_ancestor {
+        dom_api::visit_interface(
             ancestor,
-            instance,
-        });
+            &mut InheritedIndexed {
+                scope,
+                interface,
+                ancestor,
+                instance,
+            },
+        );
     }
     // HTML's [[IsHTMLDDA]] (`document.all`): V8's undetectable objects, as
     // Blink makes `HTMLAllCollection`'s; they must be callable, its `item`
@@ -281,7 +278,10 @@ fn make_template<'s>(
                 | v8::PropertyAttribute::DONT_DELETE,
         );
     }
-    if let Some(options) = named.options(desc.override_builtins, has_indexed(interface)) {
+    if let Some(options) = named.options(
+        desc.override_builtins,
+        desc.has_indexed_getter || desc.indexed_ancestor.is_some(),
+    ) {
         let data =
             v8::Integer::new_from_unsigned(scope, u32::try_from(interface).expect("a small table"));
         bindings::set_state_named_properties::<State, NamedProperties>(
@@ -333,18 +333,6 @@ fn name_accessor(
     function.set_class_name(name);
 }
 
-/// The template of the interface named `name`.
-fn template_of<'s>(
-    scope: &mut Scope<'_, 's, '_>,
-    name: &str,
-) -> v8::Local<'s, v8::FunctionTemplate> {
-    let index = INTERFACES
-        .iter()
-        .position(|interface| interface.name == name)
-        .expect("an interface of the table");
-    template(scope, index)
-}
-
 /// An interface's template, its constructor's callback if it has one
 /// (WebIDL's constructor; else `new` throws), from its typed path.
 struct Constructor<'a, 's, 'i> {
@@ -355,15 +343,10 @@ struct Constructor<'a, 's, 'i> {
 
 impl<'s> TypedVisitor for Constructor<'_, 's, '_> {
     fn constructor<M: TypedMember>(&mut self) {
-        if M::INTERFACE != self.interface {
+        if const { dom_api::declare::is_overload(M::INTERFACE, M::MEMBER) } {
             return;
         }
-        // Several: the one function that picks among them.
-        if let Some(set) = overload_set(M::INTERFACE, M::MEMBER) {
-            if self.template.is_none() {
-                let (template, _) = overloaded_template(self.scope, set, Overload::Constructors);
-                self.template = Some(template);
-            }
+        if M::INTERFACE != self.interface {
             return;
         }
         let length = INTERFACES[M::INTERFACE].members[M::MEMBER].required();
@@ -375,6 +358,19 @@ impl<'s> TypedVisitor for Constructor<'_, 's, '_> {
         self.template = Some(bindings::state_info_function_template::<
             State,
             InfoConstructor<M>,
+        >(self.scope, configure));
+    }
+
+    fn overload<O: TypedOverload>(&mut self) {
+        if O::KIND != MemberKind::Constructor || O::INTERFACE != self.interface {
+            return;
+        }
+        let configure = |builder: v8::FunctionBuilder<'s, v8::FunctionTemplate>| {
+            builder.length(i32::try_from(O::LENGTH).expect("a few parameters"))
+        };
+        self.template = Some(bindings::state_info_function_template::<
+            State,
+            InfoConstructorOverload<O>,
         >(self.scope, configure));
     }
 }
@@ -708,6 +704,48 @@ impl TypedVisitor for Members<'_, '_, '_> {
             self.named.add::<M>(named);
         }
     }
+
+    fn overload<O: TypedOverload>(&mut self) {
+        if O::KIND != MemberKind::Method {
+            return;
+        }
+        let desc = &INTERFACES[O::INTERFACE].members[O::FIRST_MEMBER];
+        if O::INTERFACE != self.interface
+            || (self.only_unforgeable && !(desc.unforgeable && !desc.secure_context))
+            || !self.kind.has(desc.exposed)
+        {
+            return;
+        }
+        let function = if O::IS_STATIC {
+            bindings::state_info_function_template::<State, InfoStaticOverload<O>>(
+                self.scope,
+                |builder| member_builder(builder, None, O::LENGTH),
+            )
+        } else {
+            let template = bindings::state_info_method_template::<State, InfoOverload<O>>(
+                self.scope,
+                self.signature,
+                |builder| member_builder(builder, None, O::LENGTH),
+            );
+            checks_receiver(template);
+            template
+        };
+        let function = maybe_rejecting(self.scope, function, desc.returns, O::LENGTH);
+        if O::IS_STATIC {
+            if desc.secure_context {
+                let global = v8::Global::new(self.scope, function);
+                self.secure
+                    .static_members
+                    .push(SecureStatic::Method(O::NAME, global));
+            } else {
+                let name = string(self.scope, O::NAME);
+                self.template.set(name.into(), function.into());
+            }
+        } else {
+            self.methods
+                .push((O::FIRST_MEMBER, O::NAME, function, desc.unforgeable));
+        }
+    }
 }
 
 impl Members<'_, '_, '_> {
@@ -728,43 +766,14 @@ impl Members<'_, '_, '_> {
     /// its receiver checked (as the typed path takes it to be) if
     /// `checked` and it has one.
     fn function<M: TypedMember, C: bindings::StateInfoMethod<State>>(&mut self, checked: bool) {
+        // Overloaded forms are installed as one static dispatcher by `overload`.
+        if const { dom_api::declare::is_overload(M::INTERFACE, M::MEMBER) } {
+            return;
+        }
         if !self.takes::<M>() {
             return;
         }
         let desc = &INTERFACES[M::INTERFACE].members[M::MEMBER];
-        // An overload's forms: one function for them all, as its first is
-        // reached.
-        if M::KIND == MemberKind::Method
-            && let Some(set) = overload_set(M::INTERFACE, M::MEMBER)
-        {
-            if OVERLOADS.get().expect("made by `overload_set`")[set].members[0] == M::MEMBER {
-                let name = string(self.scope, M::NAME);
-                // A static operation's (or a namespace's): on the interface
-                // object, its `this` anything. Static and instance overloads
-                // share promise-rejection wrapping and min-arity `length`.
-                let kind = if desc.is_static {
-                    Overload::Static
-                } else {
-                    Overload::Method(self.signature)
-                };
-                let (function, length) = overloaded_template(self.scope, set, kind);
-                let function = maybe_rejecting(self.scope, function, desc.returns, length);
-                if desc.is_static {
-                    if desc.secure_context {
-                        let global = v8::Global::new(self.scope, function);
-                        self.secure
-                            .static_members
-                            .push(SecureStatic::Method(M::NAME, global));
-                    } else {
-                        self.template.set(name.into(), function.into());
-                    }
-                } else {
-                    self.methods
-                        .push((M::MEMBER, M::NAME, function, desc.unforgeable));
-                }
-            }
-            return;
-        }
         let length = match M::KIND {
             MemberKind::Setter => 1,
             MemberKind::Method => desc.required(),
@@ -1149,177 +1158,6 @@ impl<M: TypedMember> bindings::StateInfoFunction<State> for InfoConstructor<M> {
     }
 }
 
-/// A form's call given V8's callback info alone (a method's, with its
-/// receiver checked, and a static operation's or a constructor's): its
-/// own function's callback.
-type InfoCall = for<'s> fn(bindings::StateInfo<'s, State>);
-type InfoStaticCall = for<'s> fn(bindings::StateInfo<'s, State, bindings::Unsigned>);
-
-/// `M`'s call from a method's info.
-fn info_call<M: TypedMember>(info: bindings::StateInfo<'_, State>) {
-    <InfoMember<M> as bindings::StateInfoMethod<State>>::call(info);
-}
-
-/// As `info_call`, a static operation's or a constructor's.
-fn info_static_call<M: TypedMember>(info: bindings::StateInfo<'_, State, bindings::Unsigned>) {
-    if M::KIND == MemberKind::Constructor {
-        <InfoConstructor<M> as bindings::StateInfoFunction<State>>::call(info);
-    } else {
-        <InfoStatic<M> as bindings::StateInfoFunction<State>>::call(info);
-    }
-}
-
-/// What an overload set's function is.
-#[derive(Clone, Copy)]
-enum Overload<'s> {
-    /// A method's: its receiver checked against the signature.
-    Method(v8::Local<'s, v8::Signature>),
-    /// A static operation's.
-    Static,
-    /// An interface's constructors'.
-    Constructors,
-}
-
-/// An overloaded method's forms, or an interface's constructors when it has
-/// several: their members (indexes in the interface's, the table's order)
-/// and calls.
-struct OverloadSet {
-    interface: usize,
-    members: Vec<usize>,
-    info_calls: Vec<(InfoCall, InfoStaticCall)>,
-}
-
-impl OverloadSet {
-    /// Its forms' descriptions, in `members`' order.
-    fn forms(&self) -> impl Iterator<Item = &'static dom_api::Member> + '_ {
-        let members = INTERFACES[self.interface].members;
-        self.members.iter().map(move |&member| &members[member])
-    }
-}
-
-/// Every overload set of the table, found at the first ask: derived from
-/// the static table alone (each form's call is a function of the
-/// process), so the same in every isolate and renderer, as Blink's
-/// generated bindings' overload dispatch is code.
-static OVERLOADS: OnceLock<Vec<OverloadSet>> = OnceLock::new();
-
-/// Collects the overload sets: a method whose name another of its
-/// interface's methods has, constructors when there are several.
-#[derive(Default)]
-struct CollectOverloads(Vec<OverloadSet>);
-
-impl TypedVisitor for CollectOverloads {
-    fn any<M: TypedMember>(&mut self) {
-        // Known at compile time: only an overload's forms have their
-        // calls' addresses taken (a function whose address is taken isn't
-        // inlined as readily where V8's trampoline calls it: every
-        // member's call would pay).
-        if !const { dom_api::declare::is_overload(M::INTERFACE, M::MEMBER) } {
-            return;
-        }
-        let members = INTERFACES[M::INTERFACE].members;
-        let this = &members[M::MEMBER];
-        let same = |member: &dom_api::Member| {
-            member.kind == M::KIND && member.name == M::NAME && member.is_static == this.is_static
-        };
-        let info_call: (InfoCall, InfoStaticCall) = (info_call::<M>, info_static_call::<M>);
-        let first = members.iter().position(same).expect("this member is one");
-        match self
-            .0
-            .iter_mut()
-            .find(|set| set.interface == M::INTERFACE && set.members.first() == Some(&first))
-        {
-            Some(set) => {
-                set.members.push(M::MEMBER);
-                set.info_calls.push(info_call);
-            }
-            None => self.0.push(OverloadSet {
-                interface: M::INTERFACE,
-                members: vec![M::MEMBER],
-                info_calls: vec![info_call],
-            }),
-        }
-    }
-}
-
-/// The overload set `INTERFACES[interface].members[member]` is a form of,
-/// if any (by its index in `OVERLOADS`).
-fn overload_set(interface: usize, member: usize) -> Option<usize> {
-    OVERLOADS
-        .get_or_init(|| {
-            let mut collect = CollectOverloads::default();
-            dom_api::visit_typed(&mut collect);
-            // In the table's order, whatever order the visit took.
-            for set in &mut collect.0 {
-                let mut forms: Vec<_> = set
-                    .members
-                    .iter()
-                    .copied()
-                    .zip(set.info_calls.iter().copied())
-                    .collect();
-                forms.sort_by_key(|(member, _)| *member);
-                (set.members, set.info_calls) = forms.into_iter().unzip();
-            }
-            collect.0
-        })
-        .iter()
-        .position(|set| set.interface == interface && set.members.contains(&member))
-}
-
-/// The WebIDL `length` of an overload set: the fewest required arguments among
-/// its forms.
-fn overload_length(members: &[dom_api::Member], indices: &[usize]) -> usize {
-    indices
-        .iter()
-        .map(|&member| members[member].required())
-        .min()
-        .unwrap_or(0)
-}
-
-/// The function of the overload set `set` and its WebIDL `length` (the fewest
-/// arguments a form needs), its receiver checked by `signature` (a method's;
-/// none for constructors and static operations).
-fn overloaded_template<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    set: usize,
-    kind: Overload<'s>,
-) -> (v8::Local<'s, v8::FunctionTemplate>, usize) {
-    let overloads = OVERLOADS.get().expect("made by `overload_set`");
-    let members = INTERFACES[overloads[set].interface].members;
-    let length = overload_length(members, &overloads[set].members);
-    debug_assert!(
-        overloads[set].members.windows(2).all(|pair| {
-            matches!(members[pair[0]].returns, TypeDesc::Promise(_))
-                == matches!(members[pair[1]].returns, TypeDesc::Promise(_))
-        }),
-        "overload forms must not mix promise and non-promise return types"
-    );
-    let data = v8::Integer::new_from_unsigned(scope, u32::try_from(set).expect("a few overloads"));
-    let configure = |builder: v8::FunctionBuilder<'s, v8::FunctionTemplate>| {
-        builder
-            .data(data.into())
-            .length(i32::try_from(length).expect("a few parameters"))
-    };
-    // Given V8's callback info alone, as a member's own function (the
-    // form then called is too); with a signature, the form's info has the
-    // receiver V8 checked against it.
-    let template = match kind {
-        Overload::Method(signature) => {
-            let template = bindings::state_info_method_template::<State, Overloaded>(
-                scope,
-                signature,
-                |builder| configure(builder).constructor_behavior(v8::ConstructorBehavior::Throw),
-            );
-            checks_receiver(template);
-            template
-        }
-        Overload::Static | Overload::Constructors => {
-            bindings::state_info_function_template::<State, Overloaded>(scope, configure)
-        }
-    };
-    (template, length)
-}
-
 /// `template`, a member's function, made to have V8 check that its `this`
 /// may be accessed: an object of an origin the calling realm's may not
 /// reach (another security token) is refused before the call, as reading
@@ -1331,131 +1169,125 @@ pub(crate) fn checks_receiver(template: v8::Local<'_, v8::FunctionTemplate>) {
     template.set_accept_any_receiver(false);
 }
 
-/// An overload set's function: the form for the arguments
-/// (`resolve_overload`, an argument's interface told by its template),
-/// called as its own function is; a `TypeError` for a number of them no
-/// form takes.
-struct Overloaded;
+/// Compile-time static overload dispatcher for an overloaded instance method
+/// (`O`, Blink's generated per-overload operation callback): branches directly
+/// on argument count and distinguishing interface tags, invoking the resolved
+/// `InfoMember<M>` without table lookup or indirect calls.
+struct InfoOverload<O>(PhantomData<O>);
 
-/// An overloaded method's (one with a signature): its form given the
-/// info, whose receiver V8 checked.
-impl bindings::StateInfoMethod<State> for Overloaded {
-    fn call(mut info: bindings::StateInfo<'_, State>) {
-        if let Some((set, form)) = Overloaded::info_form(&mut info) {
-            (set.info_calls[form].0)(info);
-        }
+impl<O: TypedOverload> bindings::StateInfoMethod<State> for InfoOverload<O> {
+    fn call(info: bindings::StateInfo<'_, State>) {
+        let given = usize::try_from(info.args().length()).unwrap_or(0);
+        O::dispatch(MethodOverloadHost(info), given);
     }
 }
 
-/// An overloaded static operation's.
-impl bindings::StateInfoFunction<State> for Overloaded {
-    fn call(mut info: bindings::StateInfo<'_, State, bindings::Unsigned>) {
-        if let Some((set, form)) = Overloaded::info_form(&mut info) {
-            (set.info_calls[form].1)(info);
-        }
+/// As [`InfoOverload`], for an overloaded static operation.
+struct InfoStaticOverload<O>(PhantomData<O>);
+
+impl<O: TypedOverload> bindings::StateInfoFunction<State> for InfoStaticOverload<O> {
+    fn call(info: bindings::StateInfo<'_, State, bindings::Unsigned>) {
+        let given = usize::try_from(info.args().length()).unwrap_or(0);
+        O::dispatch(StaticOverloadHost(info), given);
     }
 }
 
-impl Overloaded {
-    /// As `form`, of a call given its info alone: the set's number read
-    /// from the function's data (a small integer, in place), the
-    /// arguments told apart with the isolate; a scope only to throw.
-    fn info_form<K>(
-        info: &mut bindings::StateInfo<'_, State, K>,
-    ) -> Option<(&'static OverloadSet, usize)> {
-        let args = info.args();
-        let set = v8::machopo::as_smi(args.data()).and_then(|set| usize::try_from(set).ok())?;
-        let set = &OVERLOADS.get().expect("made with its template")[set];
-        let mut forms = [&INTERFACES[set.interface].members[set.members[0]]; MOST_FORMS];
-        let mut count = 0usize;
-        for form in set.forms().take(MOST_FORMS) {
-            forms[count] = form;
-            count = count.saturating_add(1);
-        }
-        let forms = &forms[..count];
-        let given = usize::try_from(args.length()).unwrap_or(0);
-        let form = dom_api::resolve_overload(forms, given, |index, name| {
-            let value = args.get(i32::try_from(index).unwrap_or(i32::MAX));
-            implements(info.isolate(), value, name)
-                .expect("an overload's interface `implements` knows")
-        });
-        match form {
-            Ok(form) => Some((set, form)),
-            Err(message) => {
-                info.with_scope(|mut scope, _| {
-                    crate::throw_type_error(
-                        scope.scope(),
-                        &format!("Failed to execute '{}': {message}", forms[0].name),
-                    );
-                });
-                None
-            }
-        }
+/// As [`InfoOverload`], for an interface's overloaded constructors.
+struct InfoConstructorOverload<O>(PhantomData<O>);
+
+impl<O: TypedOverload> bindings::StateInfoFunction<State> for InfoConstructorOverload<O> {
+    fn call(info: bindings::StateInfo<'_, State, bindings::Unsigned>) {
+        let given = usize::try_from(info.args().length()).unwrap_or(0);
+        O::dispatch(ConstructorOverloadHost(info), given);
     }
 }
 
-/// The most forms an overload set has (`dom_api::resolve_overload` keeps
-/// as many).
-const MOST_FORMS: usize = 8;
+struct MethodOverloadHost<'s>(bindings::StateInfo<'s, State>);
 
-/// The interfaces `implements` tells an object of.
-const TOLD_APART: [&str; 3] = ["Uint8ClampedArray", "Path2D", "Blob"];
+impl OverloadHost for MethodOverloadHost<'_> {
+    #[inline]
+    fn is_interface(&mut self, index: usize, interface: OverloadInterface) -> bool {
+        arg_implements(&mut self.0, index, interface)
+    }
 
-/// Whether `value` is an object of the interface named `name`, for the
-/// interfaces an overload's forms are told apart by (`resolve_overload`,
-/// `TOLD_APART`); `None` for another.
-fn implements(
-    scope: &mut v8::Isolate,
-    value: v8::Local<'_, v8::Value>,
-    name: &str,
-) -> Option<bool> {
-    Some(match name {
-        "Uint8ClampedArray" => value.is_uint8_clamped_array(),
-        "Path2D" => bindings::is_wrapper::<dom::Path2d>(scope, value),
-        "Blob" => bindings::is_wrapper::<dom::Blob>(scope, value),
-        _ => return None,
-    })
+    #[inline]
+    fn call<M: TypedMember>(self) {
+        <InfoMember<M> as bindings::StateInfoMethod<State>>::call(self.0);
+    }
+
+    fn throw_arity(self, name: &'static str, valid_arities: &'static str, given: usize) {
+        throw_overload_arity(self.0, name, valid_arities, given);
+    }
 }
 
-/// The interfaces the table's overloads are told apart by that
-/// `implements` doesn't tell (one would fail its resolution): none, the
-/// tests check.
-#[doc(hidden)]
-pub fn overload_interfaces_untold() -> Vec<&'static str> {
-    let _ = overload_set(0, 0);
-    let mut names = Vec::new();
-    for set in OVERLOADS.get().expect("just made") {
-        let members = INTERFACES[set.interface].members;
-        let forms: Vec<&dom_api::Member> =
-            set.members.iter().map(|&member| &members[member]).collect();
-        names.extend(
-            dom_api::overload_interfaces(&forms)
-                .into_iter()
-                .filter(|name| !TOLD_APART.contains(name)),
+struct StaticOverloadHost<'s>(bindings::StateInfo<'s, State, bindings::Unsigned>);
+
+impl OverloadHost for StaticOverloadHost<'_> {
+    #[inline]
+    fn is_interface(&mut self, index: usize, interface: OverloadInterface) -> bool {
+        arg_implements(&mut self.0, index, interface)
+    }
+
+    #[inline]
+    fn call<M: TypedMember>(self) {
+        <InfoStatic<M> as bindings::StateInfoFunction<State>>::call(self.0);
+    }
+
+    fn throw_arity(self, name: &'static str, valid_arities: &'static str, given: usize) {
+        throw_overload_arity(self.0, name, valid_arities, given);
+    }
+}
+
+struct ConstructorOverloadHost<'s>(bindings::StateInfo<'s, State, bindings::Unsigned>);
+
+impl OverloadHost for ConstructorOverloadHost<'_> {
+    #[inline]
+    fn is_interface(&mut self, index: usize, interface: OverloadInterface) -> bool {
+        arg_implements(&mut self.0, index, interface)
+    }
+
+    #[inline]
+    fn call<M: TypedMember>(self) {
+        <InfoConstructor<M> as bindings::StateInfoFunction<State>>::call(self.0);
+    }
+
+    fn throw_arity(self, name: &'static str, valid_arities: &'static str, given: usize) {
+        throw_overload_arity(self.0, name, valid_arities, given);
+    }
+}
+
+#[inline]
+fn arg_implements<K>(
+    info: &mut bindings::StateInfo<'_, State, K>,
+    index: usize,
+    interface: OverloadInterface,
+) -> bool {
+    let value = info.args().get(i32::try_from(index).unwrap_or(i32::MAX));
+    let isolate = info.isolate();
+    match interface {
+        OverloadInterface::Uint8ClampedArray => value.is_uint8_clamped_array(),
+        OverloadInterface::Path2d => bindings::is_wrapper::<dom::Path2d>(isolate, value),
+        OverloadInterface::Blob => bindings::is_wrapper::<dom::Blob>(isolate, value),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn throw_overload_arity<K>(
+    mut info: bindings::StateInfo<'_, State, K>,
+    name: &'static str,
+    valid_arities: &'static str,
+    given: usize,
+) {
+    info.with_scope(|mut scope, _| {
+        crate::throw_type_error(
+            scope.scope(),
+            &format!(
+                "Failed to execute '{name}': Valid arities are: {valid_arities}, \
+                 but {given} arguments provided."
+            ),
         );
-    }
-    names
-}
-
-/// The nearest of `INTERFACES[interface]`'s ancestors with an indexed
-/// getter, if it has none of its own.
-fn indexed_ancestor(interface: usize) -> Option<usize> {
-    let has = |desc: &dom_api::InterfaceDesc| desc.members.iter().any(|member| member.indexed);
-    let mut at = INTERFACES[interface];
-    if has(at) {
-        return None;
-    }
-    while let Some(parent) = at.parent {
-        let index = INTERFACES
-            .iter()
-            .position(|desc| desc.name == parent)
-            .expect("a parent of the table");
-        at = INTERFACES[index];
-        if has(at) {
-            return Some(index);
-        }
-    }
-    None
+    });
 }
 
 /// The indexed getter of `ancestor` on another interface's instances
@@ -1497,20 +1329,6 @@ fn set_indexed<'s, M: TypedMember>(
         data.into(),
         setter,
     );
-}
-
-/// Whether `INTERFACES[interface]` (or an ancestor) has an indexed getter.
-fn has_indexed(interface: usize) -> bool {
-    let mut at = Some(INTERFACES[interface]);
-    while let Some(desc) = at {
-        if desc.members.iter().any(|member| member.indexed) {
-            return true;
-        }
-        at = desc
-            .parent
-            .and_then(|parent| INTERFACES.iter().find(|desc| desc.name == parent).copied());
-    }
-    false
 }
 
 /// An interface's indexed getter (`#[indexed]`, its typed path `M`):
@@ -2261,7 +2079,7 @@ fn legacy_factory_object<'s>(
         member,
         template: None,
     };
-    dom_api::visit_typed(&mut factory);
+    dom_api::visit_interface(interface, &mut factory);
     let template = factory.template.expect("a legacy factory's typed path");
     let Some(function) = template.get_function(scope.scope()) else {
         return;
@@ -2523,56 +2341,34 @@ pub(crate) fn string<'s>(
 mod tests {
     use std::collections::HashMap;
 
-    use dom_api::declare::{Exposed, Param};
-    use dom_api::{INTERFACES, Member, MemberKind, TypeDesc};
+    use dom_api::{INTERFACES, MemberKind, TypeDesc, TypedOverload, TypedVisitor};
 
-    use super::{GlobalKind, maybe_rejecting, overload_length, rejecting, state, string};
-
-    const REQUIRED: Param = Param {
-        name: "x",
-        ty: TypeDesc::Undefined,
-        optional: false,
-    };
-    const OPTIONAL: Param = Param {
-        name: "y",
-        ty: TypeDesc::Undefined,
-        optional: true,
-    };
-
-    fn method_with(params: &'static [Param]) -> Member {
-        Member {
-            name: "m",
-            kind: MemberKind::Method,
-            params,
-            returns: TypeDesc::Promise("undefined"),
-            unforgeable: false,
-            replaceable: false,
-            lenient_setter: false,
-            unscopable: false,
-            indexed: false,
-            named: None,
-            observable: None,
-            is_static: false,
-            pairs: false,
-            setlike: false,
-            secure_context: false,
-            exposed: Exposed {
-                window: true,
-                worker: false,
-                dedicated_worker: false,
-                shared_worker: false,
-            },
-        }
-    }
+    use super::{GlobalKind, maybe_rejecting, rejecting, state, string};
 
     #[test]
-    fn overload_length_picks_minimum_across_forms() {
-        static THREE: [Param; 3] = [REQUIRED, REQUIRED, REQUIRED];
-        static ONE: [Param; 2] = [REQUIRED, OPTIONAL];
-        static TWO: [Param; 2] = [REQUIRED, REQUIRED];
-        let members = [method_with(&THREE), method_with(&ONE), method_with(&TWO)];
-        assert_eq!(overload_length(&members, &[0, 1, 2]), 1);
-        assert_eq!(overload_length(&members, &[0, 2]), 2);
+    fn typed_overload_length_picks_minimum_across_forms() {
+        struct CheckLength;
+        impl TypedVisitor for CheckLength {
+            fn overload<O: TypedOverload>(&mut self) {
+                let members = INTERFACES[O::INTERFACE].members;
+                let expected = members
+                    .iter()
+                    .filter(|m| {
+                        m.kind == O::KIND && m.is_static == O::IS_STATIC && m.name == O::NAME
+                    })
+                    .map(dom_api::Member::required)
+                    .min()
+                    .expect("an overload has forms");
+                assert_eq!(
+                    O::LENGTH,
+                    expected,
+                    "{}.{}",
+                    INTERFACES[O::INTERFACE].name,
+                    O::NAME
+                );
+            }
+        }
+        dom_api::visit_typed(&mut CheckLength);
     }
 
     #[test]

@@ -74,5 +74,5 @@ pub use machopo_dom::{
     string_conversions, uncaught_exceptions, wrappers_ahead, wrappers_made, wrappers_wasted,
 };
 pub use strings::{ArgString, StringCache, arg_string, new_string, string_arg, throw_type_error};
-pub use templates::{GlobalKind, install, overload_interfaces_untold};
+pub use templates::{GlobalKind, install};
 pub use window::{create_window_realm, instant_in, next_timer, run_dom_task};

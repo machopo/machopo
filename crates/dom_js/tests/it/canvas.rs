@@ -723,11 +723,60 @@ fn shadows_matrices_and_attributes() {
     );
 }
 
-/// Every interface the overloads' forms take is one their function tells
-/// an object of.
+/// Compile-time static overload dispatch covers instance methods (`fill`,
+/// `stroke`, `drawImage`), static/namespace methods (`CSS.supports`),
+/// `FormData.append` (`Blob` vs string), constructors (`new ImageData`), and
+/// WebIDL arity `TypeError` formatting.
 #[test]
-fn every_overload_is_told_apart() {
-    assert_eq!(dom_js::overload_interfaces_untold(), Vec::<&str>::new());
+fn static_overload_dispatch_handles_methods_static_ctors_and_errors() {
+    let mut page = Page::new();
+    page.run(
+        "(() => {
+            const p = new Path2D();
+            p.rect(0, 0, 5, 5);
+            ctx.fill();
+            ctx.fill('evenodd');
+            ctx.fill(p);
+            ctx.fill(p, 'evenodd');
+            ctx.stroke();
+            ctx.stroke(p);
+            const okStatic = CSS.supports('display', 'block') && CSS.supports('(display: block)');
+            const fd = new FormData();
+            fd.append('s', 'hello');
+            fd.append('b', new Blob(['x']), 'f.txt');
+            fd.append('b2', new Blob(['y']));
+            fd.append('f2', new File(['z'], 'z.txt'));
+            const okFd = fd.get('s') === 'hello'
+                && fd.get('b') instanceof File && fd.get('b').name === 'f.txt'
+                && fd.get('b2') instanceof File && fd.get('b2').name === 'blob'
+                && fd.get('f2') instanceof File && fd.get('f2').name === 'z.txt';
+            const id1 = new ImageData(2, 3);
+            const id2 = new ImageData(new Uint8ClampedArray(16), 2);
+            const okCtor = id1.width === 2 && id1.height === 3 && id2.width === 2 && id2.height === 2;
+            let err1 = '';
+            try { ctx.putImageData(id1, 0, 0, 1); } catch (e) { err1 = e.message; }
+            let err2 = '';
+            try { new ImageData(2); } catch (e) { err2 = e.message; }
+            let err3 = '';
+            try { CSS.supports(); } catch (e) { err3 = e.message; }
+            log.push(JSON.stringify({
+                okStatic,
+                okFd,
+                okCtor,
+                err1,
+                err2,
+                err3,
+                fillLen: ctx.fill.length,
+                strokeLen: ctx.stroke.length,
+                supportsLen: CSS.supports.length,
+                imageDataLen: ImageData.length,
+            }));
+        })()",
+    );
+    assert_eq!(
+        page.log(),
+        r#"{"okStatic":true,"okFd":true,"okCtor":true,"err1":"Failed to execute 'putImageData': Valid arities are: [3, 7], but 4 arguments provided.","err2":"Failed to execute 'constructor': Valid arities are: [2, 3, 4], but 1 arguments provided.","err3":"Failed to execute 'supports': Valid arities are: [1, 2], but 0 arguments provided.","fillLen":0,"strokeLen":0,"supportsLen":1,"imageDataLen":2}"#
+    );
 }
 
 /// The `DrawImage` ops `#c`'s context recorded: their source and

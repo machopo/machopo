@@ -442,7 +442,6 @@ STATICS_ALLOWED = {
         "a raster thread's Vello context, kept from tile to tile for its allocations (thread-local)",
     ("crates/raster/src/vello_backend.rs", "SKIPPED"):
         "how many times a raster thread left something out, for its log (thread-local)",
-    ("crates/dom_js/src/templates.rs", "OVERLOADS"): "derived from the static declaration table",
     ("crates/dom_wasm/src/lib.rs", "STATE"):
         "thread-local: the DOM of each renderer's main thread's wasm engine, which installs it (a store's data must be `Send`)",
     ("crates/bindings/src/gc_platform.rs", "DEFERRED"):

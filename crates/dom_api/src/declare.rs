@@ -67,6 +67,17 @@ pub trait Interface {
 pub struct InterfaceDesc {
     pub name: &'static str,
     pub parent: Option<&'static str>,
+    /// Index of `parent` in `INTERFACES`, resolved at compile time.
+    pub parent_index: Option<usize>,
+    /// Whether `members` contains at least one `MemberKind::Constructor`.
+    pub has_constructor: bool,
+    /// Whether `members` contains at least one `[LegacyUnforgeable]` member.
+    pub has_unforgeable: bool,
+    /// Whether `members` contains an indexed getter (`#[indexed]`).
+    pub has_indexed_getter: bool,
+    /// Nearest ancestor in `INTERFACES` with an indexed getter when this
+    /// interface has none of its own, resolved at compile time.
+    pub indexed_ancestor: Option<usize>,
     /// Whether its objects are nodes (`[NodeKind, ...]` in the table);
     /// else they are of the GC type the table names (`[type = Type]`).
     pub node: bool,
