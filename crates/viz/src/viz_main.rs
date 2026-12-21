@@ -272,6 +272,11 @@ fn client_over<P: Platform>(link: Link<P>, frame_sink_id: FrameSinkId) -> FrameS
 /// number.
 fn client_of_renderer<P: Platform>(link: Link<P>, frame_sink_id: FrameSinkId) -> FrameSinkClient {
     FrameSinkClient::new(move |msg| {
+        // A renderer's frame has its sends in the trace once, as when Viz
+        // is the browser's threads (the browser's `CompositorSender`). Not
+        // in `client_over`: what goes by the browser is counted as the
+        // browser passes it on.
+        let _span = trace_event::trace_event!("Send", message = %Named(&msg));
         send_on(
             &link,
             frame_sink_channel::to_renderer::CLIENT,

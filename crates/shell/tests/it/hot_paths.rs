@@ -20,7 +20,7 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::automation_pipe::{Browser, script, server};
-use crate::trace::{BEGIN, INSTANT, Trace, renderer_files, trace_file};
+use crate::trace::{BEGIN, INSTANT, Trace, canonical_thread, child_files, trace_file};
 
 /// What one run counted between two marks: each slice of the counted
 /// kinds (`Send`, `Receive`, `SyncCall`, `ipc::Copy…`, and the rings a
@@ -58,6 +58,7 @@ impl Counted {
         let mut copied = BTreeMap::<String, u64>::new();
         for ((name, thread), &count) in &self.slices {
             let frame = name.contains("CompositorFrameSinkMsg::")
+                || name.contains("CompositorFrameSinkClientMsg::")
                 || name.contains("CompositorMsg::BeginFrame")
                 || name.contains("CompositorMsg::SharedImagePixelsReturned");
             if frame && !frames {
@@ -113,23 +114,9 @@ enum Edge<'a> {
     Snapped { mark: &'a str, snap: &'a str },
 }
 
-/// Normalizes platform-dependent OS thread names reported by Perfetto:
-/// Linux truncates thread names to 15 bytes (`TASK_COMM_LEN - 1`) and names
-/// the unnamed browser main thread after the executable (`machopo`), whereas
-/// Windows and macOS keep full names (and report `main` or an empty name for
-/// the browser's main thread).
-fn canonical_thread(name: &str) -> &str {
-    match name {
-        "Chrome_ChildIOT" => "Chrome_ChildIOThread",
-        "DedicatedWorker" => "DedicatedWorker thread",
-        "VizCompositorTh" => "VizCompositorThread",
-        "" | "machopo" => "main",
-        other => other,
-    }
-}
-
 /// What the traces machopo wrote beside `file` (the browser's, and each
-/// renderer process's) have between `from` and `to`: each counted slice
+/// child process's: the renderers', the GPU process's) have between `from`
+/// and `to`: each counted slice
 /// that begins there. The automation's own messages (`WebDriver…`,
 /// `DevTools…`), which drive the test, are no path's and aren't counted.
 fn between(file: &Path, from: Edge<'_>, to: Edge<'_>) -> Counted {
@@ -138,7 +125,7 @@ fn between(file: &Path, from: Edge<'_>, to: Edge<'_>) -> Counted {
 
 /// [`between`], optionally extending the end edge to `gpu_drained` for the
 /// asynchronous `CrGpuMain` pixel upload (`ipc::CopyFromSharedBuffer`) and
-/// return (`CompositorMsg::SharedImagePixelsReturned`) of frames committed
+/// return (`SharedImagePixelsReturned`) of frames committed
 /// inside `[from, to)`. Asserts that no new `CreateSharedImage` occurs in
 /// `[to, gpu_drained)` so the extended window captures only the in-flight tail
 /// of the measured frames.
@@ -151,8 +138,8 @@ fn between_with_gpu_drain(
     let mut traces = vec![Trace::read(
         &std::fs::read(file).expect("the browser's trace"),
     )];
-    for renderer in renderer_files(file) {
-        traces.push(Trace::read(&std::fs::read(renderer).unwrap()));
+    for child in child_files(file) {
+        traces.push(Trace::read(&std::fs::read(child).unwrap()));
     }
     let time = |edge: Edge<'_>| {
         let name = match edge {
@@ -307,9 +294,12 @@ fn count(
 }
 
 /// The renderer as a process of its own (`machopo`'s default), and as
-/// threads of the browser's.
+/// threads of the browser's (Viz too, then). With the renderer a process,
+/// Viz is a GPU process of its own, as in every test that starts machopo,
+/// or with [`VIZ_THREADS`] threads of the browser's.
 const PROCESS: &[&str] = &["--process-per-tab"];
 const THREADS: &[&str] = &["--single-process"];
+const VIZ_THREADS: &[&str] = &["--process-per-tab", "--in-process-gpu"];
 
 /// A page's part (`body`, which may `await`) between the marks `before`
 /// and `after`, with a few quiet milliseconds between each mark and it.
@@ -1313,13 +1303,38 @@ fn count_frames(
     )
 }
 
+/// Ten frames' messages and copies, with the renderer a process of its
+/// own and Viz a GPU process of its own: they go between the two by the
+/// channel between them, each through the IO thread of the one it comes
+/// to, and past the browser.
+const TEN_FRAMES_IN_A_GPU_PROCESS: [&str; 16] = [
+    "10 Receive CompositorFrameSinkClientMsg::OnBeginFrame [Chrome_ChildIOThread]",
+    "10 Receive CompositorFrameSinkClientMsg::OnBeginFrame [Compositor]",
+    "10 Receive CompositorFrameSinkClientMsg::SharedImagePixelsReturned [Chrome_ChildIOThread]",
+    "10 Receive CompositorFrameSinkClientMsg::SharedImagePixelsReturned [Compositor]",
+    "10 Receive CompositorFrameSinkMsg::CreateSharedImage [Chrome_ChildIOThread]",
+    "10 Receive CompositorFrameSinkMsg::CreateSharedImage [VizCompositorThread]",
+    "10 Receive CompositorFrameSinkMsg::DestroySharedImage [Chrome_ChildIOThread]",
+    "10 Receive CompositorFrameSinkMsg::DestroySharedImage [VizCompositorThread]",
+    "10 Receive CompositorFrameSinkMsg::SubmitCompositorFrame [Chrome_ChildIOThread]",
+    "10 Receive CompositorFrameSinkMsg::SubmitCompositorFrame [VizCompositorThread]",
+    "10 Send CompositorFrameSinkClientMsg::OnBeginFrame [VizCompositorThread]",
+    "10 Send CompositorFrameSinkClientMsg::SharedImagePixelsReturned [CrGpuMain]",
+    "10 Send CompositorFrameSinkMsg::CreateSharedImage [Compositor]",
+    "10 Send CompositorFrameSinkMsg::DestroySharedImage [Compositor]",
+    "10 Send CompositorFrameSinkMsg::SubmitCompositorFrame [Compositor]",
+    "10 tiles ipc::CopyFromSharedBuffer [CrGpuMain]",
+];
+
 /// Ten frames of an animation the page drives by `requestAnimationFrame`
 /// (a box moved each frame, so one tile drawn again): from the main frame
 /// of one to that of the tenth after. Each frame is five messages: Viz's
 /// `BeginFrame`; the compositor's new tile, the old one let go, and the
 /// frame; and Viz handing the tile's memory back. The tile's pixels are
 /// copied once, out of the memory the compositor drew them in, onto the
-/// GPU.
+/// GPU. With Viz threads of the browser's, the messages go through the
+/// browser's IO thread; with the renderer threads of it too, through no IO
+/// thread, and the copy isn't one between processes.
 #[test]
 fn ten_frames() {
     let page = "<!DOCTYPE html><div id=box \
@@ -1328,6 +1343,8 @@ fn ten_frames() {
     let setup = "const box = document.getElementById('box');";
     let step = "box.style.marginLeft = n + 'px';";
     let counted = count_frames("ten-frames", PROCESS, &routes, setup, step, 10);
+    assert_eq!(counted.lines(true, TILES), TEN_FRAMES_IN_A_GPU_PROCESS);
+    let counted = count_frames("ten-frames", VIZ_THREADS, &routes, setup, step, 10);
     assert_eq!(
         counted.lines(true, TILES),
         [
@@ -1410,27 +1427,7 @@ fn a_canvas_drawn_ten_frames() {
                 ctx.fillStyle = 'blue';
                 ctx.fillRect(0, 50, 100, 50);";
     let counted = count_frames("canvas-frames", PROCESS, &routes, setup, step, 10);
-    assert_eq!(
-        counted.lines(true, TILES),
-        [
-            "10 Receive CompositorFrameSinkMsg::CreateSharedImage [Chrome_IOThread]",
-            "10 Receive CompositorFrameSinkMsg::CreateSharedImage [VizCompositorThread]",
-            "10 Receive CompositorFrameSinkMsg::DestroySharedImage [Chrome_IOThread]",
-            "10 Receive CompositorFrameSinkMsg::DestroySharedImage [VizCompositorThread]",
-            "10 Receive CompositorFrameSinkMsg::SubmitCompositorFrame [Chrome_IOThread]",
-            "10 Receive CompositorFrameSinkMsg::SubmitCompositorFrame [VizCompositorThread]",
-            "10 Receive CompositorMsg::BeginFrame [Chrome_ChildIOThread]",
-            "10 Receive CompositorMsg::BeginFrame [Compositor]",
-            "10 Receive CompositorMsg::SharedImagePixelsReturned [Chrome_ChildIOThread]",
-            "10 Receive CompositorMsg::SharedImagePixelsReturned [Compositor]",
-            "10 Send CompositorFrameSinkMsg::CreateSharedImage [Compositor]",
-            "10 Send CompositorFrameSinkMsg::DestroySharedImage [Compositor]",
-            "10 Send CompositorFrameSinkMsg::SubmitCompositorFrame [Compositor]",
-            "10 Send CompositorMsg::BeginFrame [VizCompositorThread]",
-            "10 Send CompositorMsg::SharedImagePixelsReturned [CrGpuMain]",
-            "10 tiles ipc::CopyFromSharedBuffer [CrGpuMain]",
-        ]
-    );
+    assert_eq!(counted.lines(true, TILES), TEN_FRAMES_IN_A_GPU_PROCESS);
 }
 
 /// A mouse press the browser's UI thread sends the page, which listens

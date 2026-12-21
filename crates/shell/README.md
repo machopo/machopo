@@ -34,7 +34,7 @@
 
 網頁上的連點：在系統的連按間隔之內（macOS 照「輔助使用」裡的設定，Windows、Linux 是 500 ms）、在同一處（各方向 2 px 之內）再按同一個鍵，算下一下，第二下有 `dblclick`。
 
-renderer 當掉的分頁顯示 sad tab：按它的「Reload」按鈕、重新整理的快捷鍵或工具列的重新整理，就開新的 renderer 重新載入。在網址列輸入 `about:crash` 可以讓目前的分頁的 renderer 結束（`about:gpucrash` 讓 `--gpu-process` 的 GPU process 當掉、換一個新的，`about:gpuhang` 讓它卡住、等它的 watchdog 結束它再換一個，`about:gpulost` 讓 GPU 遺失），網頁裡的連結觸發不了它們。
+renderer 當掉的分頁顯示 sad tab：按它的「Reload」按鈕、重新整理的快捷鍵或工具列的重新整理，就開新的 renderer 重新載入。在網址列輸入 `about:crash` 可以讓目前的分頁的 renderer 結束（`about:gpucrash` 讓 GPU process（macOS 的預設、`--gpu-process`）當掉、換一個新的，最近的第 3 次時預設的退回 Browser 的 process 裡的 thread，`about:gpuhang` 讓它卡住、等它的 watchdog 結束它再換一個，`about:gpulost` 讓 GPU 遺失），網頁裡的連結觸發不了它們。
 
 UI 的深淺色跟著系統，系統切換時跟著換；`--ui-theme=light` 或 `dark` 固定其中一種（標題列也是）。網頁照舊是淺色的。
 
@@ -102,7 +102,7 @@ UI 的深淺色跟著系統，系統切換時跟著換；`--ui-theme=light` 或 
 
 `machopo --type=gpu` 是 Browser 啟動自己的 GPU process 用的（Chromium 的 `--type=gpu-process`），和 `--type=renderer` 一樣只在它是第一個參數時才算、不是給人下的：`shell::gpu_main` 用 `ipc::platform::inherited` 拿到 Browser 留給它的那一端，交給 `viz::run_gpu_process`，Viz 從通道的第一則訊息知道它的 root 的 sink、shared image 的上限和輸出的大小，之後和在 Browser 的 process 裡一樣跑。
 
-- Browser 什麼時候啟動它：`--gpu-process`（`shell::gpu_process_launcher`，用的是正在跑的這個執行檔）。macOS 的視窗可以（GPU process 畫進自己的 `CAContext`，Browser 的視窗顯示它；用到的私有 API 少了時 machopo 在 stderr 說明、以 2 結束），視窗的 display link 留在 Browser，每一拍送給 GPU process（`gpu_process_launcher` 的 `vsync`）；其他平台只有 `--remote-debugging-pipe --headless`，有平台視窗時加它，machopo 在 stderr 說明、以 2 結束。沒有平台視窗時 GPU process 自己用 60 Hz 的計時器。`--in-process-gpu` 是 Browser 的 process 裡的 thread，什麼都不給時照平台的預設（現在都是 thread；`--help` 標著哪個是預設）。預設的 GPU process 起不來或最近當掉太多次時退回 thread，之後不再開（`shell::GpuProcess` 的 `falls_back`，`gpu_process_launcher` 的 `fall_back`：視窗的照輸出那時的大小和 scale 做自己的 presenter 和 VSync，沒有平台視窗的是 offscreen 的 texture）；`--gpu-process` 要的不退，machopo 結束。`--single-process` 也是 thread，和 `--gpu-process` 一起給是錯誤，`--gpu-process` 和 `--in-process-gpu` 一起給也是。
+- Browser 什麼時候啟動它：macOS 上預設，和 `--gpu-process`（`shell::gpu_process_launcher`，用的是正在跑的這個執行檔）。macOS 的視窗可以（GPU process 畫進自己的 `CAContext`，Browser 的視窗顯示它；用到的私有 API 少了時預設的 Viz 是 thread、記一行 warning 說少了什麼，`--gpu-process` 時 machopo 在 stderr 說明、以 2 結束），視窗的 display link 留在 Browser，每一拍送給 GPU process（`gpu_process_launcher` 的 `vsync`）；其他平台只有 `--remote-debugging-pipe --headless`，有平台視窗時加它，machopo 在 stderr 說明、以 2 結束。沒有平台視窗時 GPU process 自己用 60 Hz 的計時器。`--in-process-gpu` 是 Browser 的 process 裡的 thread，什麼都不給時照平台的預設（macOS 是 GPU process，Linux 和 Windows 是 thread；`--help` 標著哪個是預設）。預設的 GPU process 起不來或最近當掉太多次時退回 thread，之後不再開（`shell::GpuProcess` 的 `falls_back`，`gpu_process_launcher` 的 `fall_back`：視窗的照輸出那時的大小和 scale 做自己的 presenter 和 VSync，沒有平台視窗的是 offscreen 的 texture）；`--gpu-process` 要的不退，machopo 結束。`--single-process` 也是 thread，和 `--gpu-process` 一起給是錯誤，`--gpu-process` 和 `--in-process-gpu` 一起給也是。
 - 手動執行（沒有 Browser 留給它的一端）：在 stderr 說明、以 2 結束。
 - stdin 是 `/dev/null`，stdout、stderr 繼承 Browser 的。通道結束（Browser 關掉或不在了）時 Viz 畫完、放掉 device，process 以 0 結束；Viz 啟動不了是 3，進不了 sandbox 是 5，watchdog 結束它（Viz 的一個 task 跑太久）是 6。
 - sandbox：macOS 上 `main` 開了 trace 的檔案之後第一件事就進（`gpu_sandbox::enter`，Seatbelt 的 profile 是 `gpu_sandbox::macos::SOURCE`），在拿通道、建 device 之前；Browser 有 `--no-sandbox` 時傳給它，它就不進。Linux 和 Windows 上沒有。`--type=gpu-sandbox-probe` 是測試用的：照 GPU process 的樣子進 sandbox，試 `--` 後面的一件事（`sunaba::macos::probe`），以結果結束（`tests/it/gpu_sandbox_macos.rs`）。

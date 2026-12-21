@@ -103,7 +103,7 @@ fn main() -> ExitCode {
     let results = workspace().join("target/scenario-results");
     let options = Options {
         gpu_process: gpu_process().then(|| shell::GpuProcess {
-            executable: PathBuf::from(env!("CARGO_BIN_EXE_machopo")),
+            executable: machopo(),
             // Only the platform's default falls back: the run didn't say.
             falls_back: std::env::var_os("MACHOPO_GPU_PROCESS").is_none(),
         }),
@@ -142,6 +142,7 @@ fn main() -> ExitCode {
                     };
                     let (name, path, platform, mac) = &runs[index];
                     let out = results.join(name).join(platform);
+                    let options = options_for(path, &options);
                     let outcome = windowless::run_file(path, Some(&out), *mac, &options);
                     outcomes.lock().unwrap().push((index, outcome));
                 }
@@ -173,6 +174,33 @@ fn gpu_process() -> bool {
         Ok("1") => true,
         Ok("0") => false,
         _ => shell::GPU_PROCESS_BY_DEFAULT,
+    }
+}
+
+/// machopo's executable, which a GPU process is started as.
+fn machopo() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_machopo"))
+}
+
+/// The windowless runner's options for the scenario at `path`: `options`,
+/// but for one that asks for Viz where machopo has it by default (`window
+/// gpu=default`), whatever the run says: a GPU process that falls back to
+/// threads of this process once none can run, where the platform has one
+/// by default, or else those threads.
+fn options_for(path: &Path, options: &Options) -> Options {
+    let by_default = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| scenario::parse(&text).ok())
+        .is_some_and(|scenario| scenario.window.gpu_by_default);
+    if !by_default {
+        return options.clone();
+    }
+    Options {
+        gpu_process: shell::GPU_PROCESS_BY_DEFAULT.then(|| shell::GpuProcess {
+            executable: machopo(),
+            falls_back: true,
+        }),
+        ..options.clone()
     }
 }
 
@@ -296,8 +324,11 @@ fn run_in_window(scenario: &scenario::Scenario, path: &Path, out: &Path) -> Resu
         // is a process of its own.
         .args(std::env::var_os("MACHOPO_SINGLE_PROCESS").map(|_| "--single-process"))
         // Viz where the run says (`test.py scenarios --gpu-process`), which
-        // a real window has no GPU process for yet: machopo says so.
+        // a real window has no GPU process for yet but on macOS: machopo
+        // says so. Where machopo has it by default, for a scenario that
+        // asks for that (`window gpu=default`).
         .args(match std::env::var("MACHOPO_GPU_PROCESS").as_deref() {
+            _ if scenario.window.gpu_by_default => None,
             Ok("1") => Some("--gpu-process"),
             Ok("0") => Some("--in-process-gpu"),
             _ => None,

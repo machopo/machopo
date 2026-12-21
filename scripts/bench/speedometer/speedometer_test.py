@@ -646,14 +646,15 @@ class MachopoTests(BrowserTests, unittest.TestCase):
             self.assertEqual(cpu["type"], "Cpu")
 
     def test_machopos_peak_memory_with_its_run(self):
-        # Each process's: the browser's and its renderer process's (machopo's
-        # default), and their sum.
+        # Each process's: the browser's, its renderer process's (machopo's
+        # default) and its GPU process's (the tools'), and their sum.
         result = self.load(speedometer.suite_url(self.server, "list", 1))
         self.assertEqual(speedometer.parse_run(result)["status"], "done")
         memory = result["memory_by_process"]
         self.assertGreater(memory["browser"], 20 << 20)
         self.assertGreater(memory["renderer"], 20 << 20)
-        self.assertEqual(memory["total"], memory["browser"] + memory["renderer"])
+        self.assertGreater(memory["gpu"], 10 << 20)
+        self.assertEqual(memory["total"], memory["browser"] + memory["renderer"] + memory["gpu"])
         self.assertEqual(result["memory"], memory["total"])
 
     def test_with_single_process_the_renderer_is_the_browsers(self):
@@ -664,11 +665,12 @@ class MachopoTests(BrowserTests, unittest.TestCase):
                 self.server, self.binary, speedometer.suite_url(self.server, "list", 1), TIMEOUT, self.log, trace)
             self.assertEqual(speedometer.parse_run(result)["status"], "done")
             self.assertEqual([process["type"] for process in result["processes"]], ["browser"])
-            self.assertEqual(speedometer.renderer_traces(trace), [])
+            self.assertEqual(speedometer.child_traces(trace), [])
             self.assertEqual(speedometer.renderer_trace(trace, result["processes"]), (trace, False))
             self.assertIn("CrRendererMain", speedometer.perfetto_marks(trace))
         memory = result["memory_by_process"]
         self.assertIsNone(memory["renderer"])
+        self.assertIsNone(memory["gpu"])
         self.assertEqual(memory["total"], memory["browser"])
 
     def test_the_windows_are_the_runners_times(self):
@@ -683,10 +685,10 @@ class MachopoTests(BrowserTests, unittest.TestCase):
                 self.server, self.binary, speedometer.suite_url(self.server, "list", 2), TIMEOUT, self.log, trace)
             got = speedometer.parse_run(result)
             processes = result["processes"]
-            self.assertEqual([process["type"] for process in processes], ["browser", "renderer"])
+            self.assertEqual([process["type"] for process in processes], ["browser", "GPU", "renderer"])
             renderer, own_process = speedometer.renderer_trace(trace, processes)
             self.assertTrue(own_process)
-            self.assertEqual(renderer.name, f"list-machopo.pftrace.{processes[1]['id']}")
+            self.assertEqual(renderer.name, f"list-machopo.pftrace.{processes[2]['id']}")
             self.assertNotIn("CrRendererMain", speedometer.perfetto_marks(trace))
             windows, found_by = speedometer.timed_windows(
                 speedometer.perfetto_slices(renderer)["CrRendererMain"],
@@ -856,8 +858,10 @@ class MeasureTests(unittest.TestCase):
         self.assertGreater(written["frames"]["machopo"]["script"], 0)
         self.assertGreater(written["frames"]["Chrome"]["script"], 0)
         # machopo's: Perfetto's protobuf, its spans and V8's events; the
-        # renderer's main thread in its renderer process's trace.
-        [trace] = speedometer.renderer_traces(self.results / "trace" / "frames-machopo.pftrace")
+        # renderer's main thread in its renderer process's trace (its GPU
+        # process's is beside it).
+        [trace] = [trace for trace in speedometer.child_traces(self.results / "trace" / "frames-machopo.pftrace")
+                   if "CrRendererMain" in perfetto_threads(trace)]
         threads = perfetto_threads(trace)
         self.assertIn("CrRendererMain", threads)
         main = threads["CrRendererMain"]
@@ -2127,7 +2131,7 @@ class PipeTests(unittest.TestCase):
                 new_command[2],
                 r'^exec \d+<&\d+ \d+>&\d+ \d+<&- \d+>&-; exec 3<&\d+ 4>&\d+ \d+<&- \d+>&-; exec "\$0" "\$@"$',
             )
-            self.assertEqual(new_command[3:], ["machopo", "--remote-debugging-pipe", "--headless"])
+            self.assertEqual(new_command[3:], ["machopo", "--remote-debugging-pipe", "--headless", "--gpu-process"])
             self.assertEqual(len(new_options["pass_fds"]), 2)
         self.assertEqual(new_options["stdin"], subprocess.DEVNULL)
         self.assertEqual(old_command, [str(old), "--automation-pipe"])
@@ -2186,14 +2190,21 @@ class SingleProcessTests(unittest.TestCase):
     its own process, the builds that take the switch."""
 
     def setUp(self):
-        patch = mock.patch.object(common, "WITHOUT_SINGLE_PROCESS", set())
-        patch.start()
-        self.addCleanup(patch.stop)
+        for name in ("WITHOUT_SINGLE_PROCESS", "WITHOUT_GPU_PROCESS"):
+            patch = mock.patch.object(common, name, set())
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def test_the_switch_for_the_builds_that_take_it(self):
         old = Path("target/against/perf/machopo")
         with mock.patch.object(common, "SINGLE_PROCESS", False):
-            self.assertEqual(common.machopo_switches(Path("machopo")), [])
+            # Where Viz runs, said: a GPU process, unless asked otherwise.
+            self.assertEqual(common.machopo_switches(Path("machopo")), ["--gpu-process"])
+            with mock.patch.object(common, "GPU_PROCESS", False):
+                self.assertEqual(common.machopo_switches(Path("machopo")), ["--in-process-gpu"])
+            # A version from before either switch runs as it does.
+            common.WITHOUT_GPU_PROCESS.add(old)
+            self.assertEqual(common.machopo_switches(old), [])
         with mock.patch.object(common, "SINGLE_PROCESS", True):
             self.assertEqual(common.machopo_switches(Path("machopo")), ["--single-process"])
             common.WITHOUT_SINGLE_PROCESS.add(old)
@@ -2203,14 +2214,36 @@ class SingleProcessTests(unittest.TestCase):
         built = {"against": Path("against"), "current": Path("current")}
         for single, takes, without in ((True, False, {Path("against")}), (True, True, set()), (False, False, set())):
             common.WITHOUT_SINGLE_PROCESS.clear()
+            common.WITHOUT_GPU_PROCESS.clear()
             with mock.patch.object(common, "SINGLE_PROCESS", single), \
                     mock.patch.object(common, "takes_single_process", return_value=takes), \
+                    mock.patch.object(common, "takes_gpu_process", return_value=takes), \
                     mock.patch.object(common, "against_tree", return_value=Path("tree")), \
                     mock.patch.object(common, "has_stdio_pipe", return_value=False), \
                     mock.patch.object(common, "machopo_binary",
                                       side_effect=lambda profile, *where: built["against" if where else "current"]):
                 self.assertEqual(common.against_binaries("REV"), built)
             self.assertEqual(common.WITHOUT_SINGLE_PROCESS, without, (single, takes))
+            # Asked of the binary whether or not with --single-process.
+            self.assertEqual(common.WITHOUT_GPU_PROCESS, set() if takes else {Path("against")}, (single, takes))
+
+    def test_whether_a_build_takes_where_viz_runs(self):
+        # Asked of its `--help`; one that doesn't run takes nothing.
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertTrue(common.takes_gpu_process(speedometer.machopo_binary()))
+            self.assertFalse(common.takes_gpu_process(Path(folder) / "none"))
+
+    def test_where_each_versions_viz_ran(self):
+        with mock.patch.object(common, "SINGLE_PROCESS", False):
+            self.assertEqual(common.viz_text(), "a GPU process of its own (--gpu-process)")
+            self.assertEqual(common.viz_text(against=True), "a GPU process of its own (--gpu-process)")
+            with mock.patch.object(common, "GPU_PROCESS", False):
+                self.assertEqual(common.viz_text(), "threads of the browser's process (--in-process-gpu)")
+            common.WITHOUT_GPU_PROCESS.add(Path("against"))
+            self.assertEqual(common.viz_text(against=True), "threads of the browser's process")
+            self.assertEqual(common.viz_text(), "a GPU process of its own (--gpu-process)")
+        with mock.patch.object(common, "SINGLE_PROCESS", True):
+            self.assertEqual(common.viz_text(), "threads of the browser's process (--single-process)")
 
     def test_where_each_versions_renderers_ran(self):
         threads_by_default = f"{common.RENDERER_PROCESSES_SINCE}~1"
@@ -2225,7 +2258,8 @@ class SingleProcessTests(unittest.TestCase):
             self.assertEqual(common.renderers_text(f"{common.SINGLE_PROCESS_SINCE}~1"),
                              "threads of the browser's process")
         self.assertIn("machopo's renderers: against's threads of the browser's process, current's processes of "
-                      "their own", common.versions_text(threads_by_default))
+                      "their own; its Viz: against's a GPU process of its own (--gpu-process), current's a GPU "
+                      "process of its own (--gpu-process)", common.versions_text(threads_by_default))
 
 
 class CompareTests(unittest.TestCase):
@@ -2353,17 +2387,17 @@ class CompareTests(unittest.TestCase):
                     "iterations": [{"A": {"total": t}, "B": {"total": t}, "C": {"total": t}} for t in totals]}
         mib = 1 << 20
 
-        def memory(total, browser=None, renderer=None):
-            return {"browser": browser or total, "renderer": renderer, "total": total}
+        def memory(total, browser=None, renderer=None, gpu=None):
+            return {"browser": browser or total, "renderer": renderer, "gpu": gpu, "total": total}
 
         by_suite = {
             # Every iteration of every run: the median of all of them, not
-            # of the first run's (11). The against's renderer the browser's
-            # threads; the current's a process of its own.
+            # of the first run's (11). The against's renderer and Viz the
+            # browser's threads; the current's processes of their own.
             "A": {"against": [(run([10, 11, 12]), memory(100 * mib)), (run([13, 14, 15]), memory(100 * mib)),
                               (run([13, 14, 15]), memory(100 * mib))],
-                  "current": [(run([9, 10, 11]), memory(110 * mib, 30 * mib, 80 * mib)),
-                              (run([9, 10, 11]), memory(108 * mib, 30 * mib, 78 * mib)),
+                  "current": [(run([9, 10, 11]), memory(110 * mib, 30 * mib, 60 * mib, 20 * mib)),
+                              (run([9, 10, 11]), memory(108 * mib, 30 * mib, 58 * mib, 20 * mib)),
                               (run([9, 10, 11]), None)]},
             "B": {"against": [(run([5]), memory(mib))], "current": [(run([5], "stalled"), memory(mib))]},
             "C": {"against": [(run([10]), memory(mib))], "current": [(run([20]), memory(None, mib))]},
@@ -2382,9 +2416,11 @@ class CompareTests(unittest.TestCase):
         # A version without the total has no change.
         self.assertIn("| C | 10.0 | 20.0 | +100.0% | 1 MB | – | – |", text)
         self.assertIn("Peak memory: +9.0% to +9.0% by suite.", text)
-        self.assertIn("each process's, the browser's and its renderer processes' summed", text)
+        self.assertIn("each process's, the browser's, its renderer processes' and its GPU process's summed", text)
         # By process: the medians of the runs that read each.
-        self.assertIn("| A | 100 MB | – | 30 MB | 79 MB |", text)
+        self.assertIn("| A | 100 MB | – | – | 30 MB | 59 MB | 20 MB |", text)
+        # Without a GPU process, none of it.
+        self.assertIn("| C | 1 MB | – | – | 1 MB | – | – |", text)
         self.assertIn("| A | 11.0, 14.0, 14.0 | 10.0, 10.0, 10.0 |", text)
 
 
@@ -2418,23 +2454,34 @@ class MemoryTests(unittest.TestCase):
     def test_no_process_no_memory(self):
         self.assertIsNone(speedometer.peak_memory(2**22 + 12345))
 
-    def test_the_browsers_and_its_renderer_processes_summed(self):
-        peaks = {1: 30, 42: 70, 43: 50}
+    def test_the_browsers_and_its_renderer_and_gpu_processes_summed(self):
+        peaks = {1: 30, 42: 70, 43: 50, 7: 20}
         browser = {"type": "browser", "id": 1}
+        gpu = {"type": "GPU", "id": 7}
         with mock.patch.object(common, "peak_memory", side_effect=peaks.get):
             self.assertEqual(common.memory_by_process(1, [browser, {"type": "renderer", "id": 42}]),
-                             {"browser": 30, "renderer": 70, "total": 100})
+                             {"browser": 30, "renderer": 70, "gpu": None, "total": 100})
             self.assertEqual(common.memory_by_process(
                 1, [browser, {"type": "renderer", "id": 42}, {"type": "renderer", "id": 43}]),
-                {"browser": 30, "renderer": 120, "total": 150})
-            # Its renderer the browser's threads: the browser's is all.
-            self.assertEqual(common.memory_by_process(1, [browser]), {"browser": 30, "renderer": None, "total": 30})
-            # A renderer process's unread: no total, not the browser's
-            # alone.
+                {"browser": 30, "renderer": 120, "gpu": None, "total": 150})
+            self.assertEqual(common.memory_by_process(1, [browser, gpu, {"type": "renderer", "id": 42}]),
+                             {"browser": 30, "renderer": 70, "gpu": 20, "total": 120})
+            # Its renderer the browser's threads: the browser's is all, but
+            # the GPU process's.
+            self.assertEqual(common.memory_by_process(1, [browser]),
+                             {"browser": 30, "renderer": None, "gpu": None, "total": 30})
+            self.assertEqual(common.memory_by_process(1, [browser, gpu]),
+                             {"browser": 30, "renderer": None, "gpu": 20, "total": 50})
+            # A renderer process's or the GPU process's unread: no total,
+            # not the others' alone.
             self.assertEqual(common.memory_by_process(1, [browser, {"type": "renderer", "id": 9}]),
-                             {"browser": 30, "renderer": None, "total": None})
+                             {"browser": 30, "renderer": None, "gpu": None, "total": None})
+            self.assertEqual(common.memory_by_process(1, [browser, {"type": "GPU", "id": 9},
+                                                          {"type": "renderer", "id": 42}]),
+                             {"browser": 30, "renderer": 70, "gpu": None, "total": None})
             # A version that can't tell its processes.
-            self.assertEqual(common.memory_by_process(1, None), {"browser": 30, "renderer": None, "total": None})
+            self.assertEqual(common.memory_by_process(1, None),
+                             {"browser": 30, "renderer": None, "gpu": None, "total": None})
         self.assertEqual(common.with_renderers_in_browser({"browser": 30, "renderer": None, "total": None}),
                          {"browser": 30, "renderer": None, "total": 30})
         self.assertEqual(common.with_renderers_in_browser({"browser": 30, "renderer": 70, "total": 100}),
@@ -2511,11 +2558,12 @@ class SampleTests(unittest.TestCase):
         # V8's names for the JS are gone with the run, and it left no log.
         self.assertEqual(set(Path("/tmp").glob("perf-*.map")) - maps, set())
         self.assertEqual(set(speedometer.ROOT.glob("isolate-*.log")) - logs, set())
-        # The renderer process's trace too, its pid after the browser's name.
+        # The renderer process's trace too, and the GPU process's, each its
+        # pid after the browser's name.
         written = sorted(path.name for path in (self.results / "sample").iterdir())
-        renderers = [name for name in written if re.fullmatch(r"frames-machopo\.pftrace\.\d+", name)]
-        self.assertEqual(len(renderers), 1, written)
-        self.assertEqual([name for name in written if name not in renderers], files)
+        children = [name for name in written if re.fullmatch(r"frames-machopo\.pftrace\.\d+", name)]
+        self.assertEqual(len(children), 2, written)
+        self.assertEqual([name for name in written if name not in children], files)
 
 
 class CategoryTests(unittest.TestCase):

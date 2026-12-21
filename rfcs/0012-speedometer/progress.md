@@ -185,6 +185,34 @@
 
 新的在前。2026-10-13 的盤點時，Complex-DOM 和 NewsSite 在 kun 上還少算了用 `var()` 的 style 和 `::before`、`::after` 的 box，那時以前的比較表裡它們的比值偏低；「2d-2 之後的 trace」的 `ParseHTML` 被高估，以最後一次為準。
 
+### GPU process 是 macOS 的預設之後：canvas 和 raster（2026-12-21，macOS 26.7.3、Apple M4，接電源）
+
+RFC 0250 的第 5d 段讓 macOS 上 Viz 預設在自己的 GPU process 裡，它的已決定的事項第 57 條定了只量和 GPU 在哪裡直接有關的這兩個，GPU process（工具預設給 `--gpu-process`）和 thread（`--in-process-gpu`）各一輪。machopo 是 `950ccda`（RFC 0250 的 5c）加上 5d 的工作目錄，`perf` profile；Chrome for Testing 152.0.7977.82。
+
+`bench.py ipc --cases canvases-shown-small,canvas-one-to-one`（3 次輪流，每次 10 個計時的畫面，中位數和 95% 區間）：兩種一樣。
+
+| Case | GPU process | thread | Chrome |
+| --- | --- | --- | --- |
+| `canvases-shown-small`（ms／畫面） | 25.2（25.1–25.2） | 25.2（25.1–25.2） | 16.7 |
+| `canvas-one-to-one`（ms／畫面） | 16.7（16.6–16.7） | 16.7（16.6–16.7） | 16.7 |
+
+每個畫面的 CPU 時間只在 Linux 上讀（`/proc`），這台沒有；要比兩種的 CPU 時間得在 Linux 上用 `--gpu-process`（沒有平台視窗的跑法，Linux 也有）量。
+
+`bench.py raster --window`（`--name process`、`--name threads`，各一次；ms，數字是 GPU process ／ thread）：
+
+| 頁面 | 階段 | `PrepareTiles` 的合計 | Viz 畫（次數，合計） | Browser 的 IO thread 的訊息 | GPU process 的 IO thread 的訊息 | tile 送到 GPU 的合計 | 送出到 Viz 交去畫的中位數 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| gutenberg | 捲動 | 332.1 ／ 338.8 | 121，129.6 ／ 121，4.2 | 145 ／ 1,728 | 1,583 ／ 0 | 139.1 ／ 127.9 | 0.30 ／ 0.29 |
+| gutenberg | 改大小 | 37.9 ／ 56.6 | 11，18.1 ／ 11，4.9 | 4 ／ 1,097 | 1,107 ／ 0 | 123.6 ／ 125.3 | 156.0 ／ 102.2 |
+| sqlite | 捲動 | 0.2 ／ 0.2 | 6，9.5 ／ 6，0.3 | 121 ／ 138 | 19 ／ 0 | 0 ／ 0 | 0.41 ／ 0.34 |
+| sqlite | 改大小 | 148.0 ／ 201.6 | 11，12.2 ／ 11，6.1 | 0 ／ 2,704 | 2,596 ／ 0 | 235.3 ／ 263.5 | 0.25 ／ 0.17 |
+| newssite-next | 捲動 | 11.3 ／ 13.1 | 67，108.1 ／ 68，83.7 | 121 ／ 1,412 | 1,294 ／ 0 | 68.7 ／ 87.7 | 0.49 ／ 0.46 |
+| newssite-next | 改大小 | 113.9 ／ 115.2 | 12，24.6 ／ 12，23.4 | 0 ／ 3,327 | 3,327 ／ 0 | 176.1 ／ 158.1 | 102.3 ／ 102.2 |
+
+- renderer 的 raster、tile 送到 GPU、frame 從 compositor 送出到 Viz 交去畫的時間兩種差不多（改大小的那一段在固定的時間裡更新幾次就幾次，只有一次，`PrepareTiles` 的差別分不出是不是雜訊；改大小時那個時間是等視窗換成新的大小，100 到 400 ms，一次的中位數也分不出）。工具的報告把最後一欄叫「To the screen」，量到的是 log 的 `viz: frame drawn`：Viz 的 compositor thread 把合成好的 frame 交給 `CrGpuMain` 的時候，GPU 還沒畫，不含下一條的時間。
+- frame 的訊息從 Browser 的 IO thread 搬到 GPU process 的 IO thread：GPU process 時 Browser 的 IO thread 只剩 renderer 自己的訊息。
+- Viz 畫一個 frame（`CrGpuMain::DrawFrame`）GPU process 時每次多 0.1 到 1.5 ms（gutenberg 捲動 1.07 對 0.035 ms，sqlite 捲動 1.58 對 0.05 ms）。兩種的 presenter 在這個 span 裡只差一件事：GPU process 的（`viz_platform` 的 `remote_layer.rs`）每個 frame 之後 `CATransaction::flush()`，把 layer 的改動交給 window server，thread 的視窗的 `CAMetalLayer` 不用。它在 `queue.present` 之後，那個 frame 已經交出去了，但 `CrGpuMain` 要等它做完才畫下一個；每個 frame 多 1.5 ms 在 60 Hz 下還夠。上面的工具量不到 frame 真的上螢幕的時間，這次沒有再拆開量。
+
 ### 高峰以來的退步：原因和兩處修正（2026-12-19，Fedora 45，接電源）
 
 使用者要求找出 machopo.org 上 12/12（`72b384af`，26.87）之後分數掉下來的原因（12/18 的 25.05；那次還在 `c2839932` 之前）。本機 Ryzen AI 9 HX 370，瀏覽器在 CPU 0-3、12-15，接電源。高峰的 `third_party.toml` 和現在的只差註解，所以用不掛在 branch 上的 commit `00f90ceb`（高峰的樹加上現在的 `third_party.toml`）當 `--against`。

@@ -564,10 +564,56 @@ SINGLE_PROCESS_SINCE = "96a940c"
 WITHOUT_SINGLE_PROCESS: set[Path] = set()
 
 
+# Where the tools run machopo's Viz but with `--single-process` (threads
+# of the browser's, as the renderers): a GPU process of its own
+# (`--gpu-process`), said rather than left to machopo's default, which
+# differs between platforms and falls back to threads once GPU processes
+# keep failing; or, asked (`--in-process-gpu`), threads of the browser's.
+# A build too old to know where (an `--against` version without the
+# switches) runs as it does: Viz threads of the browser's.
+GPU_PROCESS = True
+WITHOUT_GPU_PROCESS: set[Path] = set()
+
+
 def machopo_switches(binary: Path) -> list[str]:
     """What `binary` is run with past its pipe's switches: `--single-process`
-    when the tools are asked for it and it takes the switch."""
-    return ["--single-process"] if SINGLE_PROCESS and binary not in WITHOUT_SINGLE_PROCESS else []
+    when the tools are asked for it and it takes the switch; else where Viz
+    runs (`viz_switches`)."""
+    if SINGLE_PROCESS:
+        return ["--single-process"] if binary not in WITHOUT_SINGLE_PROCESS else []
+    return viz_switches(binary)
+
+
+def viz_switches(binary: Path) -> list[str]:
+    """Where `binary` is told its Viz runs (`GPU_PROCESS`), if it takes the
+    switches."""
+    # One driven through its standard input and output is older than them
+    # too.
+    if binary in WITHOUT_GPU_PROCESS or binary in WITH_STDIO_PIPE:
+        return []
+    return ["--gpu-process" if GPU_PROCESS else "--in-process-gpu"]
+
+
+def takes_gpu_process(binary: Path) -> bool:
+    """Whether `binary` knows `--in-process-gpu` (its `--help` says), and
+    `--gpu-process` with it. Asked of the binary, as `has_stdio_pipe`."""
+    try:
+        shown = subprocess.run([str(binary), "--help"], capture_output=True, text=True, errors="replace")
+    except OSError:
+        return False
+    return "--in-process-gpu" in shown.stdout
+
+
+def viz_text(against: bool = False) -> str:
+    """Where machopo's Viz ran, for a report: the working tree's, or the
+    `--against` version's, which runs as it does if it takes no switch
+    (the only build `WITHOUT_GPU_PROCESS` can have)."""
+    if SINGLE_PROCESS:
+        return "threads of the browser's process (--single-process)"
+    if against and WITHOUT_GPU_PROCESS:
+        return "threads of the browser's process"
+    return "a GPU process of its own (--gpu-process)" if GPU_PROCESS else \
+        "threads of the browser's process (--in-process-gpu)"
 
 
 def takes_single_process(rev: str) -> bool:
@@ -798,7 +844,8 @@ def versions_text(rev: str) -> str:
                            text=True).stdout.strip()
     return (f"`against` is {rev} ({resolved.stdout.strip()}), `current` the working tree "
             f"({git_head()}{', with changes' if dirty else ''}); machopo's renderers: against's "
-            f"{renderers_text(rev)}, current's {renderers_text()}")
+            f"{renderers_text(rev)}, current's {renderers_text()}; its Viz: against's {viz_text(against=True)}, "
+            f"current's {viz_text()}")
 
 
 def interval_text(values: list[float]) -> str:
@@ -820,6 +867,8 @@ def against_binaries(rev: str) -> dict[str, Path]:
         WITH_STDIO_PIPE.add(binaries["against"])
     if not takes_no_sandbox(binaries["against"]):
         WITHOUT_NO_SANDBOX.add(binaries["against"])
+    if not takes_gpu_process(binaries["against"]):
+        WITHOUT_GPU_PROCESS.add(binaries["against"])
     return binaries
 
 
@@ -1137,10 +1186,11 @@ class RendererTraceError(RuntimeError):
     renderer of a process of its own writes."""
 
 
-def renderer_traces(trace: Path) -> list[Path]:
-    """The traces renderer processes wrote beside the browser's `trace`:
-    its name with each one's process id after it (`MACHOPO_TRACE`: one
-    trace a process, on one clock)."""
+def child_traces(trace: Path) -> list[Path]:
+    """The traces machopo's child processes (its renderer processes and its
+    GPU process) wrote beside the browser's `trace`: its name with each
+    one's process id after it (`MACHOPO_TRACE`: one trace a process, on one
+    clock)."""
     return sorted(path for path in trace.parent.glob(f"{trace.name}.*") if path.suffix[1:].isdigit())
 
 
@@ -1174,7 +1224,8 @@ def renderer_trace(trace: Path, processes: list[dict] | None) -> tuple[Path, boo
     measured something."""
     pids = renderer_pids(processes)
     if pids is None:
-        found = renderer_traces(trace)
+        # A version that can't tell its processes has no GPU process.
+        found = child_traces(trace)
     else:
         found = [trace.with_name(f"{trace.name}.{pid}") for pid in pids]
         missing = [path.name for path in found if not path.exists()]
@@ -1189,26 +1240,29 @@ def renderer_trace(trace: Path, processes: list[dict] | None) -> tuple[Path, boo
 
 def memory_by_process(browser: int, processes: list[dict] | None) -> dict:
     """machopo's peak memory (`peak_memory`), its browser process's (pid
-    `browser`) and its renderer processes' (`processes`, summed), read
-    while they run: `{browser, renderer, total}`. The total is the sum of
-    each process's peak, as Telemetry's `all_processes` sums each
-    process's peak resident size: the most the whole could have held, two
-    processes' peaks needn't come at once. With no renderer process (its
-    renderer the browser's threads) the browser's is the total. `None`
-    where it can't be read: a renderer process's, or from a version that
-    can't tell its processes (`processes` `None`), the renderer's and the
-    total (`with_renderers_in_browser` makes the total of a version whose
-    renderers are the browser's threads)."""
+    `browser`), its renderer processes' (`processes`, summed) and its GPU
+    process's, read while they run: `{browser, renderer, gpu, total}`. The
+    total is the sum of each process's peak, as Telemetry's
+    `all_processes` sums each process's peak resident size: the most the
+    whole could have held, two processes' peaks needn't come at once. With
+    no renderer process (its renderer the browser's threads) or no GPU
+    process (Viz the browser's threads), what they hold is the browser's.
+    `None` where it can't be read: a child process's, or from a version
+    that can't tell its processes (`processes` `None`), the renderer's and
+    the total (`with_renderers_in_browser` makes the total of a version
+    whose renderers are the browser's threads)."""
     browser_peak = peak_memory(browser)
     pids = renderer_pids(processes)
     if pids is None:
-        return {"browser": browser_peak, "renderer": None, "total": None}
-    if not pids:
-        return {"browser": browser_peak, "renderer": None, "total": browser_peak}
-    peaks = [peak_memory(pid) for pid in pids]
-    renderer = None if None in peaks else sum(peaks)
-    total = None if browser_peak is None or renderer is None else browser_peak + renderer
-    return {"browser": browser_peak, "renderer": renderer, "total": total}
+        return {"browser": browser_peak, "renderer": None, "gpu": None, "total": None}
+    gpu_pids = [p["id"] for p in processes or [] if p.get("type") == "GPU"]
+    renderer_peaks = [peak_memory(pid) for pid in pids]
+    gpu_peaks = [peak_memory(pid) for pid in gpu_pids]
+    renderer = None if not pids or None in renderer_peaks else sum(renderer_peaks)
+    gpu = None if not gpu_pids or None in gpu_peaks else sum(gpu_peaks)
+    unread = browser_peak is None or (pids and renderer is None) or (gpu_pids and gpu is None)
+    total = None if unread else browser_peak + (renderer or 0) + (gpu or 0)
+    return {"browser": browser_peak, "renderer": renderer, "gpu": gpu, "total": total}
 
 
 def with_renderers_in_browser(memory: dict | None) -> dict | None:
@@ -1254,7 +1308,7 @@ def run_in_machopo(server: Server, binary: Path, url: str, timeout: float, log, 
     server.forget()
     if trace:
         # A renderer's trace of an earlier run would be taken for this one's.
-        for old in renderer_traces(trace):
+        for old in child_traces(trace):
             old.unlink(missing_ok=True)
     env = {**(env or {}), **({"MACHOPO_TRACE": str(trace)} if trace else {})}
     wrapper = None
@@ -1632,6 +1686,7 @@ def environment(profile: str) -> dict:
         "power": power,
         "gpu": "unknown",
         "renderers": renderers_text(),
+        "viz": viz_text(),
     }
 
 

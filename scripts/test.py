@@ -852,11 +852,15 @@ def cmd_scenarios(args: argparse.Namespace) -> int:
     its own, machopo's default; with `--single-process` too, threads of
     machopo's (as for the wptrunner commands).
 
-    With `--gpu-process`, Viz is a process of its own (machopo's, started
-    again), with `--in-process-gpu` threads of the browser's; by default the
-    platform's. A real window's GPU process is macOS's only: elsewhere
-    machopo refuses it."""
-    env = gpu_process_env(args.gpu_process)
+    Viz is a GPU process of its own (machopo's, started again), with
+    `--in-process-gpu` threads of the browser's: of the test's own process
+    without `--window`. A real window's GPU process is macOS's only:
+    elsewhere a real window's Viz is threads of machopo's by default, and
+    machopo refuses `--gpu-process`."""
+    if gpu_process_with_single_process(args):
+        return 2
+    env = gpu_process_env(
+        args.gpu_process, not args.single_process and (not args.window or real_window_has_gpu_process()))
     if not args.window:
         if args.single_process:
             print("--single-process is for --window: without it the scenarios run in the test's own process")
@@ -1202,17 +1206,44 @@ SINGLE_PROCESS_ENV = "MACHOPO_SINGLE_PROCESS"
 
 # Set for a run with Viz as a GPU process of its own (`1`, machopo's
 # `--gpu-process`) or threads of the browser's (`0`, `--in-process-gpu`);
-# unset, the platform's default. The wptrunner product and shell's
-# scenarios add the switch, or start the GPU process, when they see it.
+# unset, the platform's default. The wptrunner product, the boundary suite
+# and shell's scenarios add the switch, or start the GPU process, when they
+# see it.
 GPU_PROCESS_ENV = "MACHOPO_GPU_PROCESS"
 
 
-def gpu_process_env(gpu_process: bool | None) -> dict[str, str]:
-    """The environment that says where Viz runs: `gpu_process`, or the
-    platform's default when it is `None`."""
+def gpu_process_env(gpu_process: bool | None, can_be_process: bool = True) -> dict[str, str]:
+    """The environment that says where Viz runs: `gpu_process`, or when it
+    is `None` a GPU process wherever the run `can_be_process`, said rather
+    than left to machopo's default (which differs between platforms, and
+    falls back to threads once GPU processes keep failing: the run fails
+    then instead); else the platform's default, the only way there."""
+    if gpu_process is None and can_be_process:
+        gpu_process = True
     if gpu_process is None:
         return {}
     return {GPU_PROCESS_ENV: "1" if gpu_process else "0"}
+
+
+def real_window_has_gpu_process() -> bool:
+    """Whether a real window shows what a GPU process draws: macOS's only,
+    for now."""
+    return sys.platform == "darwin"
+
+
+# What a run that asks for both `--gpu-process` and `--single-process` is
+# told: machopo refuses them together.
+GPU_PROCESS_AND_SINGLE_PROCESS = ("--gpu-process and --single-process say opposite things: with --single-process "
+                                  "Viz is threads of machopo's own process")
+
+
+def gpu_process_with_single_process(args: argparse.Namespace) -> bool:
+    """Whether `args` ask for a GPU process and `--single-process` both,
+    which machopo refuses: said, if so."""
+    if args.gpu_process and getattr(args, "single_process", False):
+        print(GPU_PROCESS_AND_SINGLE_PROCESS)
+        return True
+    return False
 
 
 @dataclass
@@ -1227,7 +1258,7 @@ class Build:
     # Each tab's renderer in machopo's own process, not one of its own.
     single_process: bool = False
     # Viz a process of its own (`True`), threads of machopo's (`False`), or
-    # the platform's default.
+    # `None`: a process of its own but with `single_process`.
     gpu_process: bool | None = None
 
     def binaries(self) -> Path:
@@ -1264,6 +1295,9 @@ def run_wptrunner(
     lists known intermittent statuses without a comment; and after a run
     of the include list, if a line brought no test or an expectation's test
     didn't run. Names the tests that took a known intermittent status."""
+    if build.single_process and build.gpu_process:
+        print(GPU_PROCESS_AND_SINGLE_PROCESS)
+        return 2
     if stale := stale_wpt_entries(include or [], root):
         print(f"these no longer fit {root.tests} (see tests/wpt/README.md, Updating):")
         for entry in stale:
@@ -1328,7 +1362,7 @@ def run_wptrunner(
     env.setdefault("RUST_LOG", "warn")
     if build.single_process:
         env[SINGLE_PROCESS_ENV] = "1"
-    env.update(gpu_process_env(build.gpu_process))
+    env.update(gpu_process_env(build.gpu_process, not build.single_process))
     status = subprocess.run(cmd, cwd=WPTRUNNER, env=env).returncode
     if not checkout_untouched():
         return 1
@@ -2167,7 +2201,8 @@ def main() -> int:
             dest="gpu_process",
             action="store_const",
             const=True,
-            help="run machopo with --gpu-process: Viz a process of its own (sets MACHOPO_GPU_PROCESS=1)",
+            help="run machopo with --gpu-process: Viz a process of its own (sets MACHOPO_GPU_PROCESS=1); the "
+            "default where the run can have one (not --single-process; with --window, macOS only)",
         )
         where.add_argument(
             "--in-process-gpu",
@@ -2175,7 +2210,7 @@ def main() -> int:
             action="store_const",
             const=False,
             help="run machopo with --in-process-gpu: Viz threads of machopo's own process (sets "
-            "MACHOPO_GPU_PROCESS=0); without either, the platform's default",
+            "MACHOPO_GPU_PROCESS=0)",
         )
 
     command("matrix", cmd_matrix, "GC tests under each pool size, then under fixed stress flags")

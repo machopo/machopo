@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, unbounded};
 use protocol::automation::Message;
 
-use crate::automation_pipe::start_machopo;
+use crate::automation_pipe::{GPU_PROCESS, gpu_process_unless_said, start_machopo};
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::client::Response;
@@ -53,6 +53,7 @@ impl Machopo {
                 "--test-fonts",
                 "--remote-debugging-port=0",
             ])
+            .args(gpu_process_unless_said(true, args))
             .args(args)
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -817,20 +818,26 @@ fn any_client_closes_the_browser() {
 }
 
 /// A port taken already: machopo says so and ends with an error, every
-/// time, having stopped what it had started (Viz, still making its GPU
-/// device, once crashed it as it ended: about one time in two on the CPU's
-/// adapter, which takes longest to make one, as CI's machines have).
+/// time, having stopped what it had started, Viz in a GPU process or in
+/// its own (whose threads, still making its GPU device, once crashed it as
+/// it ended: about one time in two on the CPU's adapter, which takes
+/// longest to make one, as CI's machines have).
 #[test]
 fn a_port_taken_ends_it_with_an_error() {
     let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
     let port = taken.local_addr().expect("its address").port();
-    for _ in 0..30 {
+    for viz in [GPU_PROCESS, "--in-process-gpu"]
+        .into_iter()
+        .cycle()
+        .take(30)
+    {
         let mut command = Process::new(env!("CARGO_BIN_EXE_machopo"));
         command
             .args([
                 "--remote-debugging-pipe",
                 "--headless",
                 "--test-fonts",
+                viz,
                 &format!("--remote-debugging-port={port}"),
             ])
             .env("MACHOPO_GPU_ADAPTER", "cpu")

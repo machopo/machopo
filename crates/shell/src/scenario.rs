@@ -41,6 +41,11 @@ pub struct WindowSettings {
     /// (`storage-access-prompts=on|off`); `None` keeps automation's fail-closed
     /// default.
     pub storage_access_prompts: Option<bool>,
+    /// Viz where machopo has it by default (`gpu=default`), not where the
+    /// run says: a GPU process where the platform has one by default,
+    /// falling back to threads of the browser's once none can run, as it
+    /// does for a person; for the scenarios about that.
+    pub gpu_by_default: bool,
 }
 
 impl Scenario {
@@ -207,7 +212,7 @@ pub fn parse(text: &str) -> Result<Scenario, ParseError> {
 }
 
 /// `window` settings: `scale=<n>`, `size=<w>x<h>`, `caret-blink=<ms>`,
-/// `block-popups=on|off`.
+/// `block-popups=on|off`, `storage-access-prompts=on|off`, `gpu=default`.
 fn window(rest: &str, settings: &mut WindowSettings) -> Result<(), String> {
     if rest.is_empty() {
         return Err("`window` needs settings, like `scale=2`".into());
@@ -250,9 +255,18 @@ fn window(rest: &str, settings: &mut WindowSettings) -> Result<(), String> {
                     ));
                 }
             },
+            "gpu" => match value {
+                "default" => settings.gpu_by_default = true,
+                _ => {
+                    return Err(format!(
+                        "`gpu` is `default` (where machopo has Viz by default), not {value:?}"
+                    ));
+                }
+            },
             _ => {
                 return Err(format!(
-                    "unknown setting `{name}`: scale, size, caret-blink, block-popups or storage-access-prompts"
+                    "unknown setting `{name}`: scale, size, caret-blink, block-popups, \
+                     storage-access-prompts or gpu"
                 ));
             }
         }
@@ -1071,7 +1085,8 @@ mod tests {
     #[test]
     fn window_settings() {
         let scenario = parse(
-            "# first\nwindow scale=2\nwindow size=640x480.5 caret-blink=250 block-popups=on\nwait-loaded",
+            "# first\nwindow scale=2\nwindow size=640x480.5 caret-blink=250 block-popups=on\n\
+             window gpu=default\nwait-loaded",
         )
         .unwrap();
         assert_eq!(
@@ -1082,6 +1097,7 @@ mod tests {
                 caret_blink: Some(std::time::Duration::from_millis(250)),
                 block_popups: Some(true),
                 storage_access_prompts: None,
+                gpu_by_default: true,
             }
         );
         assert_eq!(
@@ -1109,6 +1125,8 @@ mod tests {
             "window site-per-process=on",
             "window block-popups",
             "window block-popups=yes",
+            "window gpu",
+            "window gpu=process",
             "window colour=red",
         ] {
             assert!(parse(bad).is_err(), "{bad}");

@@ -109,17 +109,24 @@ FRAME = re.compile(r"^(?P<time>\d{4}-\d\d-\d\dT[\d:.]+Z)\s+\w+\s+(?P<thread>\S+)
                    r"frame (?P<what>submitted|arrived|drawn)(?P<fields>.*)$")
 # The browser's own frame sink's client: its UI's frames, not a tab's.
 BROWSER_CLIENT = 0
-# The browser's threads, as the trace has them on Linux and macOS (names
-# cut to 15 bytes; `thread_slices` cuts Windows's whole names to them).
-VIZ_THREAD = "VizCompositorTh"
+# The browser's threads and the GPU process's, as the trace has them on
+# Linux and macOS (names cut to 15 bytes; `thread_slices` cuts Windows's
+# whole names to them). Viz's GPU thread, which puts the tiles on the GPU
+# and draws, is the browser's or the GPU process's; the GPU process's IO
+# thread is named as a renderer's, whose threads have none of its spans.
+GPU_MAIN_THREAD = "CrGpuMain"
 IO_THREAD = "Chrome_IOThread"
-# What the browser's side does for a renderer's frames, each a span.
+GPU_IO_THREAD = "Chrome_ChildIOT"
+# What the browser's side, or the GPU process's, does for a renderer's
+# frames, each a span: with Viz in a GPU process, the renderer's frames
+# reach it on the GPU process's IO thread, not the browser's.
 BROWSER_PARTS = {
     IO_THREAD: ("ChannelHost::OnMessage",),
-    VIZ_THREAD: ("SharedImage::Write", "SharedImage::WriteTexture", "SharedImage::StageTexture",
-                 "SharedImage::StageBuffer", "SharedImage::StageCopy", "SharedImage::StageUnmap",
-                 "SharedImage::StageEncode", "SharedImage::CreateTexture", "SharedImage::BindGroups",
-                 "SharedImage::Submit", "Display::DrawAndSwap"),
+    GPU_IO_THREAD: ("FrameSinkChannel::OnMessage",),
+    GPU_MAIN_THREAD: ("SharedImage::Write", "SharedImage::WriteTexture", "SharedImage::StageTexture",
+                      "SharedImage::StageBuffer", "SharedImage::StageCopy", "SharedImage::StageUnmap",
+                      "SharedImage::StageEncode", "SharedImage::CreateTexture", "SharedImage::BindGroups",
+                      "SharedImage::Submit", "CrGpuMain::DrawFrame"),
 }
 
 
@@ -127,25 +134,28 @@ def page_url(kind: str, where: str, server: speedometer.Server) -> str:
     return (speedometer.ROOT / where).as_uri() if kind == "file" else server.url(where)
 
 
-# The traces renderer processes wrote beside the browser's, as every tool
+# The traces child processes wrote beside the browser's, as every tool
 # reads them.
-renderer_traces = speedometer.renderer_traces
+child_traces = speedometer.child_traces
 
 
 def run_page(binary: Path, url: str, folder: Path, name: str, window: bool, scale: float,
-             raster_threads: int | None = None, single_process: bool = False) -> dict:
+             raster_threads: int | None = None, single_process: bool = False, gpu_process: bool = True) -> dict:
     """`url` in machopo (with `--num-raster-threads raster_threads`, if given;
-    the renderer threads of the browser's process if `single_process`),
-    scrolled then resized: each phase's span, on the trace's clock and the
-    wall clock (the log's), and where its trace and log are."""
+    the renderer threads of the browser's process if `single_process`, as
+    Viz then; else Viz a GPU process of its own if `gpu_process`, threads
+    of the browser's if not), scrolled then resized: each phase's span, on
+    the trace's clock and the wall clock (the log's), and where its trace
+    and log are."""
     trace = folder / f"{name}.pftrace"
     log_path = folder / f"{name}.log"
-    for old in [trace, *renderer_traces(trace)]:
+    for old in [trace, *child_traces(trace)]:
         old.unlink(missing_ok=True)
     env = {**os.environ, "MACHOPO_TRACE": str(trace), "RUST_LOG": "info,compositor=debug,viz=debug"}
     arguments = [str(binary), "--remote-debugging-pipe", *([] if window else ["--headless", "--scale", str(scale)]),
                  *(["--num-raster-threads", str(raster_threads)] if raster_threads else []),
-                 *(["--single-process"] if single_process else [])]
+                 *(["--single-process"] if single_process else
+                   ["--gpu-process" if gpu_process else "--in-process-gpu"])]
     phases = {}
     with open(log_path, "w", encoding="utf-8") as log:
         process, to_browser, from_browser = speedometer.start_with_pipe(
@@ -323,7 +333,7 @@ def analyze(run: dict) -> dict:
     many threads made them, the renderer's main frames, the tiles the
     log counts, what the browser's side spent, and how long the frames
     took to the screen."""
-    traces = [run["trace"], *renderer_traces(run["trace"])]
+    traces = [run["trace"], *child_traces(run["trace"])]
     slices = thread_slices(traces)
     compositor = spans(slices.get("Compositor", []), {"TileManager::PrepareTiles", "raster::playback"})
     rasters = {(trace, track): found for trace in traces for track, found in raster_spans(trace).items()}
@@ -351,7 +361,7 @@ def analyze(run: dict) -> dict:
 
 def write_report(results: dict[str, dict], env: dict, window: bool, scale: float,
                  raster_threads: int | None = None, single_process: bool = False, folder: Path | None = None,
-                 binary: Path | None = None) -> Path:
+                 binary: Path | None = None, gpu_process: bool = True) -> Path:
     """`raster.md`: for each page and phase, the content updates
     (`PrepareTiles`), the raster's total and each update's mean and
     longest, the main frames', the tiles rastered and how many were one
@@ -359,12 +369,13 @@ def write_report(results: dict[str, dict], env: dict, window: bool, scale: float
     # Not in the f-string: before Python 3.12 its expressions can't hold a
     # backslash.
     renderer = "the renderer in the browser's process" if single_process else "a renderer process for the tab"
+    viz = "Viz in a GPU process" if gpu_process and not single_process else "Viz in the browser's process"
     lines = [
         "# machopo's tile raster while scrolling and resizing",
         "",
         f"{date.today().isoformat()}, "
         f"{f'machopo at `{binary}`' if binary else f'machopo {speedometer.git_head()} (the `perf` profile)'}, "
-        f"{renderer}, "
+        f"{renderer}, {viz}, "
         f"{'a real window' if window else f'headless, device scale factor {scale:g}'}, "
         f"{f'{raster_threads} raster threads' if raster_threads else 'the default raster threads'}; "
         f"{env['os']}, {env['cpu']}, power: {env['power']}. "
@@ -413,12 +424,12 @@ def write_report(results: dict[str, dict], env: dict, window: bool, scale: float
                          f"{share('blurs')} | {share('patterns')} | {share('bitmap_glyphs')} |")
     lines += [
         "",
-        "The browser's side (ms: count, total, longest), and each frame's time from the compositor's submit to "
-        "Viz having it and to Viz having drawn it (ms: median, 95th percentile, longest):",
+        "The browser's side and the GPU process's (ms: count, total, longest), and each frame's time from the "
+        "compositor's submit to Viz having it and to Viz having drawn it (ms: median, 95th percentile, longest):",
         "",
-        "| Page | Phase | IO thread, a message | Viz: tiles to the GPU | of it staged from shared memory "
-        "| Viz: draws | Frames | To Viz | To the screen |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| Page | Phase | Browser's IO thread, a message | GPU process's IO thread, a message | Viz: tiles to the GPU "
+        "| of it staged from shared memory | Viz: draws | Frames | To Viz | To the screen |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for page, phases in results.items():
         for phase, r in phases.items():
@@ -432,8 +443,9 @@ def write_report(results: dict[str, dict], env: dict, window: bool, scale: float
                 found = frames.get(name, {})
                 return f"{found.get('median_ms', 0)}, {found.get('p95_ms', 0)}, {found.get('max_ms', 0)}"
 
-            lines.append(f"| {page} | {phase} | {spent('ChannelHost::OnMessage')} | {spent('SharedImage::Write')} | "
-                         f"{spent('SharedImage::StageTexture')} | {spent('Display::DrawAndSwap')} | "
+            lines.append(f"| {page} | {phase} | {spent('ChannelHost::OnMessage')} | "
+                         f"{spent('FrameSinkChannel::OnMessage')} | {spent('SharedImage::Write')} | "
+                         f"{spent('SharedImage::StageTexture')} | {spent('CrGpuMain::DrawFrame')} | "
                          f"{frames.get('to_screen', {}).get('count', 0)} | {took('to_viz')} | {took('to_screen')} |")
     folder = folder or RESULTS
     report = folder / "raster.md"
@@ -454,6 +466,9 @@ def cmd_raster(args) -> int:
     folder = RESULTS / args.name if args.name else RESULTS
     folder.mkdir(parents=True, exist_ok=True)
     binary = Path(args.binary) if args.binary else speedometer.machopo_binary(speedometer.MACHOPO_PROFILE)
+    # A real window's Viz is a GPU process on macOS only, for now: elsewhere
+    # machopo refuses `--gpu-process` with one.
+    gpu_process = not getattr(args, "in_process_gpu", False) and (not args.window or sys.platform == "darwin")
     server = speedometer.Server()
     results = {}
     try:
@@ -461,10 +476,10 @@ def cmd_raster(args) -> int:
             kind, where = PAGES[name]
             print(f"  {name}")
             results[name] = analyze(run_page(binary, page_url(kind, where, server), folder, name, args.window,
-                                             args.scale, args.raster_threads, args.single_process))
+                                             args.scale, args.raster_threads, args.single_process, gpu_process))
     finally:
         server.close()
     report = write_report(results, env, args.window, args.scale, args.raster_threads, args.single_process, folder,
-                          Path(args.binary) if args.binary else None)
+                          Path(args.binary) if args.binary else None, gpu_process)
     print(report.read_text(encoding="utf-8"))
     return 0

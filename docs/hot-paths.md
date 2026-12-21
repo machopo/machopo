@@ -4,7 +4,7 @@ renderer 和 Browser、Viz、network service 之間常走的路：一個子資�
 
 吞吐量和延遲（一個大的 body 多快到頁面、一則小訊息來回多久）不在這裡，用 `bench.py ipc` 量（`docs/benchmarks.md`）。
 
-數字是 renderer 在自己的 process 時（`machopo` 的預設）的；renderer 是 Browser 的 thread 時（`--single-process`）沒有兩邊的 IO thread 那一站，訊息裡的位元組大多不複製，不一樣的地方寫在那一列。Viz 是 Browser 的 thread 時（預設）的；`--gpu-process` 時 Viz 和 Browser 之間的每一則多經過一次通道（GPU process 的 IO thread，回來的經過 Browser 的 IO thread）；renderer 和 Viz 之間的走 renderer 到 GPU process 的通道，不經過 Browser：GPU process 的 IO thread 代替 Browser 的那一站，新的 tile 的像素一樣在通道的 region 裡、不複製。Chromium 那一欄是讀它的 main 的原始碼（2026-12-13）得來的，沒有量。
+數字是 renderer 在自己的 process 時（`machopo` 的預設）的；renderer 是 Browser 的 thread 時（`--single-process`）沒有兩邊的 IO thread 那一站，訊息裡的位元組大多不複製，不一樣的地方寫在那一列。Viz 是自己的 GPU process 時（macOS 的預設，測試也是）的：renderer 和 Viz 之間的走 renderer 到 GPU process 的通道，不經過 Browser（GPU process 的 IO thread 那一站），Viz 和 Browser 之間的每一則經過通道（GPU process 的 IO thread，回來的經過 Browser 的 IO thread）；Viz 是 Browser 的 thread 時（Linux 和 Windows 的預設、`--in-process-gpu`）renderer 送給 Viz 的經過 Browser 的 IO thread，Viz 和 Browser 之間的不經過通道，新的 tile 的像素一樣在通道的 region 裡、不複製。Chromium 那一欄是讀它的 main 的原始碼（2026-12-13）得來的，沒有量。
 
 ## 怎麼數
 
@@ -12,8 +12,8 @@ renderer 和 Browser、Viz、network service 之間常走的路：一個子資�
 
 | slice | 在哪裡 | 數的是 |
 | --- | --- | --- |
-| `Send <訊息>` | 送訊息的地方：renderer 給 Browser 的（`protocol` 的 `BrowserSender`）、給 Viz 的（`protocol` 的 `CompositorFrameSinkSender`），Browser 給 renderer 的 main thread 的（`renderer` 的 `RendererSender`）、給 compositor 的（`compositor` 的 `CompositorSender`） | 一則訊息，在送的 thread 上 |
-| `Receive <訊息>` | 每一條拿訊息來做事的 thread：Browser 的 IO thread（`IoThreadHost`，和 process 的通道的 `ChannelHost`）、UI thread（`BrowserView`）、Viz 的 thread；renderer 的 IO thread（`ChildHandler`）、main thread、compositor thread、worker 的 thread | 訊息經過的每一站：一則訊息有幾個 `Receive`，就交給了幾條 thread |
+| `Send <訊息>` | 送訊息的地方：renderer 給 Browser 的（`protocol` 的 `BrowserSender`）、給 Viz 的（`protocol` 的 `CompositorFrameSinkSender`），Browser 給 renderer 的 main thread 的（`renderer` 的 `RendererSender`）、給 compositor 的（`compositor` 的 `CompositorSender`），GPU process 給 renderer 的 compositor 的（`viz` 的 `viz_main`） | 一則訊息，在送的 thread 上 |
+| `Receive <訊息>` | 每一條拿訊息來做事的 thread：Browser 的 IO thread（`IoThreadHost`，和 process 的通道的 `ChannelHost`）、UI thread（`BrowserView`）、Viz 的 thread；GPU process 的 IO thread（renderer 的通道的 `FromRenderer`）；renderer 的 IO thread（`ChildHandler`，GPU process 的通道的 `FromGpu`）、main thread、compositor thread、worker 的 thread | 訊息經過的每一站：一則訊息有幾個 `Receive`，就交給了幾條 thread |
 | `SyncCall` | renderer 的 main thread（`MainThreadScheduler::sync_call_of`）和 worker 的 thread（`load_with_timeout`）停下來等 Browser 的回答 | 一次同步等 |
 | `ipc::Copy…` | `ipc` 複製訊息的位元組的每一處（`crates/ipc/README.md` 的「複製在 trace 裡」） | 一次複製和它的位元組數 |
 | `ipc::NewRing`、`ipc::DropRing` | Browser 為一個 renderer 的 data pipe 建一塊共用記憶體的 ring、放掉一塊空著的（同一節） | 建了或放掉幾塊、各多長 |
@@ -45,7 +45,7 @@ renderer 和 Browser、Viz、network service 之間常走的路：一個子資�
 
 | 路 | machopo | Chromium | 測試 |
 | --- | --- | --- | --- |
-| 一個畫面，重畫一塊 tile（`requestAnimationFrame` 每次移動一個元素） | 5 則：`BeginFrame`（Viz 的 thread → renderer 的 IO thread → compositor），`CreateSharedImage`（新的 tile）、`DestroySharedImage`（放掉舊的）、`SubmitCompositorFrame`（compositor → Browser 的 IO thread → Viz），`SharedImagePixelsReturned`（GPU 的 thread → renderer 的 IO thread → compositor）。tile 的像素畫在通道的共用記憶體裡，GPU 的 thread 複製 1 次到 GPU 的 staging buffer（256 KiB）。thread 模式：一樣的 5 則，不經過 IO thread；像素那一次複製一樣有，但不是 `ipc` 的，不在數裡 | 3 則：`OnBeginFrame`、`SubmitCompositorFrame`、`DidReceiveCompositorFrameAck`（用完的 resource 跟著 ack 回來；沒有 frame 在等時才另外送 `ReclaimResources`）。Viz 的 thread 直接送到 compositor thread（`DirectReceiver`），不經過 IO thread。tile 從 `ResourcePool` 重複用，只重畫變了的範圍（`TryAcquireResourceForPartialRaster`），不每個畫面建新的、放掉舊的。raster 在 GPU process：命令寫在共用記憶體的 command buffer，一次 flush 一則 `FlushDeferredRequests`，沒有像素的複製 | `ten_frames`（十個畫面，每種乘 10） |
+| 一個畫面，重畫一塊 tile（`requestAnimationFrame` 每次移動一個元素） | 5 則：`BeginFrame`（Viz 的 thread → renderer 的 IO thread → compositor），`CreateSharedImage`（新的 tile）、`DestroySharedImage`（放掉舊的）、`SubmitCompositorFrame`（compositor → GPU process 的 IO thread → Viz；Viz 是 Browser 的 thread 時經過 Browser 的 IO thread），`SharedImagePixelsReturned`（GPU 的 thread → renderer 的 IO thread → compositor）。tile 的像素畫在通道的共用記憶體裡，GPU 的 thread 複製 1 次到 GPU 的 staging buffer（256 KiB）。thread 模式：一樣的 5 則，不經過 IO thread；像素那一次複製一樣有，但不是 `ipc` 的，不在數裡 | 3 則：`OnBeginFrame`、`SubmitCompositorFrame`、`DidReceiveCompositorFrameAck`（用完的 resource 跟著 ack 回來；沒有 frame 在等時才另外送 `ReclaimResources`）。Viz 的 thread 直接送到 compositor thread（`DirectReceiver`），不經過 IO thread。tile 從 `ResourcePool` 重複用，只重畫變了的範圍（`TryAcquireResourceForPartialRaster`），不每個畫面建新的、放掉舊的。raster 在 GPU process：命令寫在共用記憶體的 command buffer，一次 flush 一則 `FlushDeferredRequests`，沒有像素的複製 | `ten_frames`（十個畫面，每種乘 10） |
 | 一個畫面，重畫一個 canvas（`requestAnimationFrame` 每次在 100×100 的 canvas 上畫） | 和重畫一塊 tile 一樣的 5 則、像素複製 1 次：canvas 畫進它所在的 layer，它蓋到的 tile 重新 raster，送給 Viz 的只有 tile，canvas 的 bitmap 不經過 Viz。canvas 在 renderer 的 canvas raster thread 上畫，不是訊息 | 用 CPU 畫的 canvas（Linux、Windows 上 Viz 用 GPU 合成時）同上一列：它是 picture layer 裡的一張圖。用 GPU 畫的（Chrome 的預設）是自己的 `TextureLayer`：2D 的命令寫進 command buffer、在 GPU process 畫，frame 帶它的 shared image，沒有像素的複製 | `a_canvas_drawn_ten_frames`（十個畫面，每種乘 10） |
 
 ## 輸入

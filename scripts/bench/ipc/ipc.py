@@ -861,7 +861,7 @@ def write_report(by_case: dict[str, dict], env: dict, runs: int) -> Path:
         "",
         f"{env['date']}: machopo {env['machopo']} ({env['profile']}), Chrome for Testing {env['chrome']}; "
         f"{env['os']}, {env['cpu']} (the browsers on CPUs: {env.get('cpus', 'all')}), power: {env['power']}; "
-        f"machopo's renderers: {env['renderers']}. {runs} runs each, taking turns, each case in a new browser: "
+        f"machopo's renderers: {env['renderers']}; its Viz: {env['viz']}. {runs} runs each, taking turns, each case in a new browser: "
         f"{WARMUP} iterations untimed, then {ITERATIONS} timed. Each case's values in all of a browser's runs: "
         "their median (95% interval). Compare only with a run on the same machine.",
         "",
@@ -899,6 +899,7 @@ def write_compare_report(rev: str, by_case: dict[str, dict], env: dict, runs: in
 
 def cmd_ipc(args) -> int:
     common.SINGLE_PROCESS = getattr(args, "single_process", False)
+    common.GPU_PROCESS = not getattr(args, "in_process_gpu", False)
     cases = [c for c in (args.cases or "").split(",") if c] or list(CASES)
     unknown = [c for c in cases if c not in CASES]
     if unknown:

@@ -503,7 +503,8 @@ def write_measure_report(rows: list[dict], env: dict, iterations: int) -> Path:
         "",
         f"machopo `{env['machopo']}` (the `{env['profile']}` profile: ThinLTO, no PGO), {chrome_name} {env['chrome']} "
         f"({pgo_note}); {env['os']}, {env['cpu']} (the browsers on CPUs: {env.get('cpus', 'all')}), {env['cores']} cores, power: {env['power']}, "
-        f"machopo's GPU: {env.get('gpu', 'unknown')}, machopo's renderers: {env.get('renderers', 'unknown')}. "
+        f"machopo's GPU: {env.get('gpu', 'unknown')}, machopo's renderers: {env.get('renderers', 'unknown')}, "
+        f"its Viz: {env.get('viz', 'unknown')}. "
         f"Each suite in a new browser, {iterations} iterations, the browsers one after the other. "
         "Median ms of the suite's total in each iteration (95% interval); the first iteration's alone.",
         "",
@@ -1210,8 +1211,8 @@ MEMORY_WORDS = {"darwin": "the most phys footprint", "linux": "the peak resident
                 "win32": "the peak private bytes"}
 
 # What a report's peak memory is, after `MEMORY_WORDS`.
-MEMORY_SUM = ("each process's, the browser's and its renderer processes' summed: the most all of it could "
-              "have held, as two processes' peaks needn't come at once")
+MEMORY_SUM = ("each process's, the browser's, its renderer processes' and its GPU process's summed: the most all "
+              "of it could have held, as two processes' peaks needn't come at once")
 
 
 def time_problem(sides: dict[str, list[tuple[dict, dict | None]]]) -> str | None:
@@ -1264,8 +1265,8 @@ def write_time_report(rev: str, runs: int, iterations: int,
         memory = {side: [peak["total"] for _, peak in timed if peak and peak["total"]]
                   for side, timed in sides.items()}
         by_process.append(f"| {name} | " + " | ".join(
-            process_memory_text([peak[process] for _, peak in sides[side] if peak and peak[process]])
-            for side in ("against", "current") for process in ("browser", "renderer")) + " |")
+            process_memory_text([peak[process] for _, peak in sides[side] if peak and peak.get(process)])
+            for side in ("against", "current") for process in ("browser", "renderer", "gpu")) + " |")
         cells = [f"{median(memory[side]) / 2**20:.0f} MB" if memory[side] else "–" for side in ("against", "current")]
         moved = "–"
         if memory["against"] and memory["current"]:
@@ -1284,11 +1285,12 @@ def write_time_report(rev: str, runs: int, iterations: int,
         lines.append(f"Peak memory: {100 * (min(memory_changes) - 1):+.1f}% to {100 * (max(memory_changes) - 1):+.1f}% "
                      "by suite.")
     lines += ["", "## Peak memory by process", "",
-              "The browser's process and its renderer processes', the median of each version's runs "
-              "(none for a renderer that is threads of the browser's process, or a version that can't tell "
-              "its processes).", "",
-              "| Suite | against: browser | against: renderer | current: browser | current: renderer |",
-              "| --- | --- | --- | --- | --- |", *by_process]
+              "The browser's process, its renderer processes' and its GPU process's, the median of each "
+              "version's runs (none for a renderer or a Viz that is threads of the browser's process, or a version "
+              "that can't tell its processes).", "",
+              "| Suite | against: browser | against: renderer | against: GPU | current: browser | current: renderer "
+              "| current: GPU |",
+              "| --- | --- | --- | --- | --- | --- | --- |", *by_process]
     lines += ["", "## Each run", "", "Each run's median, in the order they ran.", "",
               "| Suite | against | current |", "| --- | --- | --- |", *each_run]
     report = RESULTS / "compare.md"
@@ -1859,6 +1861,7 @@ def sample_elevated(jobs: list[SampleJob]) -> list[tuple[list[tuple[str, Folded,
         "env": dict(os.environ), "cwd": os.getcwd(), "log": str(log), "results": str(results),
         "globals": {name: str(globals()[name]) for name in ELEVATED_GLOBALS},
         "single_process": common.SINGLE_PROCESS,
+        "gpu_process": common.GPU_PROCESS,
     }), encoding="utf-8", newline="\n")
     print("sampling as Administrator (ETW needs it): UAC asks once")
     status = run_elevated([str(Path(__file__).resolve()), "--elevated", str(state)], log)
@@ -1881,6 +1884,7 @@ def elevated_main(state: Path) -> int:
     for name, value in given["globals"].items():
         globals()[name] = Path(value)
     common.SINGLE_PROCESS = given.get("single_process", False)
+    common.GPU_PROCESS = given.get("gpu_process", True)
     with open(given["log"], "a", encoding="utf-8", buffering=1) as log:
         sys.stdout = sys.stderr = log
         try:
@@ -1975,6 +1979,7 @@ def cmd_compare(args, names: list[str]) -> int:
 
 def cmd_speedometer(args) -> int:
     common.SINGLE_PROCESS = getattr(args, "single_process", False)
+    common.GPU_PROCESS = not getattr(args, "in_process_gpu", False)
     if not (SPEEDOMETER / "index.html").exists():
         print(f"no Speedometer at {SPEEDOMETER}: `python3 scripts/ci.py third-party`")
         return 1

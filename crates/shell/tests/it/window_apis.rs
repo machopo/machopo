@@ -12,7 +12,7 @@ use browser::{ChildProcess, HostMappingRules, NetworkContextParams, RendererLaun
 use net::test_server::{Route, TestServer};
 use shell::automation::Context;
 use shell::headless;
-use shell::windowless::{self, Options};
+use shell::windowless;
 
 fn start_server(routes: &[(&str, Route)]) -> TestServer {
     let map: HashMap<String, Route> = routes
@@ -157,7 +157,7 @@ onload = () => {
         block_popups: None,
         storage_access_prompts: None,
     };
-    windowless::run(&scenario, &context, &Options::default())
+    windowless::run(&scenario, &context, &crate::windowless::options())
         .expect("top-level resize fires window before visualViewport");
 }
 

@@ -12,9 +12,12 @@
 # once. Any of them can also be started by hand (Actions → this workflow →
 # Run workflow), as `gc` after a change to the GC; started so, reftest and
 # wdspec can be run with each tab's renderer in machopo's own process
-# (machopo --single-process); the daily run has each in a process of its
-# own, machopo's default. The scenarios here run in the test's own process
-# either way.
+# (machopo --single-process), and those and the scenarios with Viz threads
+# of machopo's own process (--in-process-gpu: Linux's and Windows's window
+# and the fallback have it); the daily run has each renderer in a process
+# of its own, machopo's default, and Viz in a GPU process of its own, as
+# test.py says by default. The scenarios' browsers here are in the test's
+# own process either way.
 #
 # The runners as ci.yml's: 4 CPUs, no GPU (wgpu draws with lavapipe), the
 # same Ubuntu release. The scenarios are a `cargo test` of the debug build,
@@ -38,11 +41,16 @@ on:
         description: Each tab's renderer in machopo's own process (reftest, wdspec)
         type: boolean
         default: false
+      in_process_gpu:
+        description: Viz threads of machopo's own process, not a GPU process (scenarios, reftest, wdspec)
+        type: boolean
+        default: false
 
 env:
   CARGO_TERM_COLOR: always
-  # A scheduled run has no inputs: then it is empty.
+  # A scheduled run has no inputs: then they are empty.
   SINGLE_PROCESS: ${{ inputs.single_process && '--single-process' || '' }}
+  IN_PROCESS_GPU: ${{ inputs.in_process_gpu && '--in-process-gpu' || '' }}
   # As ci.yml's, so these builds match the cache its `test` job saves.
   CARGO_PROFILE_DEV_DEBUG: "0"
 
@@ -81,7 +89,7 @@ jobs:
         with:
           cache: linux-debug
           gpu: "true"
-      - run: python3 scripts/test.py scenarios
+      - run: python3 scripts/test.py scenarios $IN_PROCESS_GPU
       - if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -107,7 +115,7 @@ jobs:
           name: machopo-ci
           path: target/ci
       - run: chmod +x target/ci/machopo target/ci/machopodriver
-      - run: python3 scripts/test.py reftest --profile ci --no-build $SINGLE_PROCESS
+      - run: python3 scripts/test.py reftest --profile ci --no-build $SINGLE_PROCESS $IN_PROCESS_GPU
       - if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -134,7 +142,7 @@ jobs:
           name: machopo-ci
           path: target/ci
       - run: chmod +x target/ci/machopo target/ci/machopodriver
-      - run: python3 scripts/test.py wdspec --profile ci --no-build $SINGLE_PROCESS
+      - run: python3 scripts/test.py wdspec --profile ci --no-build $SINGLE_PROCESS $IN_PROCESS_GPU
       - if: always()
         uses: actions/upload-artifact@v4
         with:

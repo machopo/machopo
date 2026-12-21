@@ -57,7 +57,7 @@ usage: machopo [--ui-layout LAYOUT] [--ui-theme THEME] [--scale F] [--test-fonts
            [--num-raster-threads N] [--num-style-threads N]
            [--num-image-decode-threads N] [--user-data-dir DIR]
            [--use-mock-keychain] [--single-process | --process-per-tab] [--no-sandbox]
-           [--in-process-gpu]
+           [--gpu-process | --in-process-gpu]
            [--gpu-watchdog-timeout-seconds N | --disable-gpu-watchdog]
            [--remote-debugging-port PORT [--remote-allow-origins ORIGINS]]
            [URL|PATH]
@@ -116,11 +116,15 @@ Options:
                       another's memory. Viz is threads of it too.
   --gpu-process       Viz, which draws what the tabs and the UI show, is a
                       process of its own (machopo started again with
-                      --type=gpu). On macOS; elsewhere only with
+                      --type=gpu). The default on macOS, where it is in a
+                      sandbox. Given, it never becomes threads of
+                      machopo's own process, which by default it does
+                      when the window can't show what it draws, or once
+                      GPU processes keep ending. Elsewhere only with
                       --remote-debugging-pipe --headless for now: a
                       window's can't show what it draws yet.
   --in-process-gpu    Viz is threads of machopo's own process, as
-                      Chromium's switch. The default.
+                      Chromium's switch. The default but on macOS.
   --gpu-watchdog-timeout-seconds N
                       How long a task of Viz's in the GPU process may run,
                       as Chromium's switch: one stuck, its driver or Viz
@@ -267,8 +271,8 @@ environment):
                            DOM's heap), and the page's
                            performance.mark() and measure(), as Chrome's
                            blink.user_timing. A renderer in a process of
-                           its own writes its own, the file's name with
-                           its process id after it.
+                           its own, and the GPU process, write their own,
+                           the file's name with its process id after it.
   MACHOPO_GPU_ADAPTER          cpu draws with the CPU adapter (WARP on Windows,
                            Mesa's lavapipe or llvmpipe on Linux) even with a
                            GPU; by default a GPU, the CPU adapter only if
@@ -874,13 +878,9 @@ fn sandbox_warning(no_sandbox: bool, process_per_tab: bool) -> Option<&'static s
     }
 }
 
-/// Is a renderer process until it ends. Its trace is a file of its own,
-/// the browser's with this process's id after it: a trace is one
-/// process's, and two writing one file would spoil it. The two are on one
-/// clock, the machine's.
 /// The GPU process: its log and its trace (a file of its own, as a
-/// renderer process's is), then Viz until its browser goes. It has no
-/// sandbox yet.
+/// renderer process's is), on macOS in its sandbox, then Viz until its
+/// browser goes.
 fn gpu_process() -> ExitCode {
     let file = std::env::var_os("MACHOPO_TRACE").map(|file| {
         let mut file = file;
@@ -910,6 +910,10 @@ fn gpu_process() -> ExitCode {
     end(shell::gpu_main(start), trace_end);
 }
 
+/// Is a renderer process until it ends. Its trace is a file of its own,
+/// the browser's with this process's id after it: a trace is one
+/// process's, and two writing one file would spoil it. The two are on one
+/// clock, the machine's.
 fn renderer_process() -> ExitCode {
     // What it writes is opened first, while it has the file system:
     // its census's file, a file of its own as its trace is, and its
@@ -999,14 +1003,14 @@ fn main() -> ExitCode {
     };
     // Viz as a GPU process of its own: this executable again. Where a
     // window can't show what it draws, that is said rather than drawn
-    // another way.
-    let gpu_process = match gpu_process_to_start(
+    // another way, if it was asked for.
+    let viz = match gpu_process_to_start(
         args.gpu_process,
         shell::GPU_PROCESS_BY_DEFAULT,
         args.pipe.as_ref().is_some_and(|pipe| pipe.headless),
         window_shows_gpu_process,
     ) {
-        Ok(gpu_process) => gpu_process,
+        Ok(viz) => viz,
         Err(e) => {
             eprintln!("machopo: {e}");
             return ExitCode::from(2);
@@ -1055,6 +1059,15 @@ fn main() -> ExitCode {
     // every level (but no events): each record would be made, html5ever's
     // for every token it parses, only to be dropped.
     tracing_log::log::set_max_level(log_records);
+    let gpu_process = match viz {
+        VizRuns::InThisProcess => None,
+        VizRuns::InGpuProcess(gpu_process) => Some(gpu_process),
+        // Said once, as when GPU processes stop running later on.
+        VizRuns::FellBack(why) => {
+            tracing::warn!("{why}");
+            None
+        }
+    };
     let profile = match profile(&args) {
         Ok(profile) => profile,
         Err(e) => {
@@ -1141,32 +1154,51 @@ fn main() -> ExitCode {
     end(code, trace_end)
 }
 
-/// The GPU process started when Viz is one, as `asked` (`--gpu-process`
-/// or `--in-process-gpu`) or else `by_default` says: this executable, as
-/// it was started, which falls back only when it wasn't asked for. A
-/// window without the platform's (`headless`) always has one; the
+/// Where Viz runs, as [`gpu_process_to_start`] has it.
+#[derive(Debug, PartialEq)]
+enum VizRuns {
+    /// Threads of this process, as asked or by default.
+    InThisProcess,
+    /// A GPU process of its own.
+    InGpuProcess(shell::GpuProcess),
+    /// Threads of this process in place of the GPU process it has by
+    /// default, which the window can't show, for the reason given (to be
+    /// said once the log is up).
+    FellBack(String),
+}
+
+/// Where Viz runs, as `asked` (`--gpu-process` or `--in-process-gpu`) or
+/// else `by_default` says: a GPU process is this executable, as it was
+/// started, which falls back only when it wasn't asked for. A window
+/// without the platform's (`headless`) always can have one; the
 /// platform's, where it can show what another process draws
-/// (`window_shows`, the reason it can't).
+/// (`window_shows`, the reason it can't): when it can't, one asked for is
+/// refused, and one by default is threads of this process from the start,
+/// as Chromium's is when macOS lacks the API.
 fn gpu_process_to_start(
     asked: Option<bool>,
     by_default: bool,
     headless: bool,
     window_shows: impl FnOnce() -> Result<(), String>,
-) -> Result<Option<shell::GpuProcess>, String> {
+) -> Result<VizRuns, String> {
     if !asked.unwrap_or(by_default) {
-        return Ok(None);
+        return Ok(VizRuns::InThisProcess);
     }
-    if !headless {
-        window_shows().map_err(|e| {
-            format!(
+    if !headless && let Err(e) = window_shows() {
+        return match asked {
+            Some(_) => Err(format!(
                 "--gpu-process: {e}, so the window can't show what a GPU process draws; \
                  --in-process-gpu draws it in machopo's own process"
-            )
-        })?;
+            )),
+            None => Ok(VizRuns::FellBack(format!(
+                "{e}, so the window can't show what a GPU process draws; Viz runs in the \
+                 browser's process, without the GPU process's sandbox"
+            ))),
+        };
     }
     let executable = std::env::current_exe()
         .map_err(|e| format!("--gpu-process: this executable's path: {e}"))?;
-    Ok(Some(shell::GpuProcess {
+    Ok(VizRuns::InGpuProcess(shell::GpuProcess {
         executable,
         falls_back: asked.is_none(),
     }))
@@ -1415,21 +1447,22 @@ mod tests {
         let shows = || Ok(());
         let cant = || Err("no CALayerHost".to_owned());
         let exe = |falls_back| {
-            Ok(Some(shell::GpuProcess {
+            Ok(VizRuns::InGpuProcess(shell::GpuProcess {
                 executable: std::env::current_exe().unwrap(),
                 falls_back,
             }))
         };
+        let threads = Ok(VizRuns::InThisProcess);
         for by_default in [false, true] {
             let asked = |asked| gpu_process_to_start(asked, by_default, false, shows);
-            assert_eq!(asked(Some(false)), Ok(None));
+            assert_eq!(asked(Some(false)), threads);
             assert_eq!(
                 gpu_process_to_start(Some(false), by_default, false, cant),
-                Ok(None)
+                threads
             );
             assert_eq!(
                 gpu_process_to_start(Some(false), by_default, true, shows),
-                Ok(None)
+                threads
             );
             // Asked for, it never falls back.
             assert_eq!(asked(Some(true)), exe(false));
@@ -1443,9 +1476,20 @@ mod tests {
             );
         }
         // By default, it falls back.
-        assert_eq!(gpu_process_to_start(None, false, false, shows), Ok(None));
+        assert_eq!(gpu_process_to_start(None, false, false, shows), threads);
+        assert_eq!(gpu_process_to_start(None, false, false, cant), threads);
         assert_eq!(gpu_process_to_start(None, true, false, shows), exe(true));
         assert_eq!(gpu_process_to_start(None, true, true, shows), exe(true));
+        assert_eq!(gpu_process_to_start(None, true, true, cant), exe(true));
+        // A window that can't show it has threads from the start, saying
+        // why.
+        let Ok(VizRuns::FellBack(why)) = gpu_process_to_start(None, true, false, cant) else {
+            panic!("falls back");
+        };
+        assert!(why.contains("no CALayerHost"), "{why}");
+        assert!(why.contains("the browser's process"), "{why}");
+        // Where machopo's window shows it, it is the default.
+        assert_eq!(shell::GPU_PROCESS_BY_DEFAULT, cfg!(target_os = "macos"));
         // macOS's shows it, through its private API: this one has it.
         assert_eq!(
             window_shows_gpu_process().is_ok(),

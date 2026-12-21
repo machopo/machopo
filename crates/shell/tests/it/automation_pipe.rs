@@ -29,6 +29,26 @@ const SINGLE_PROCESS: &str = "MACHOPO_SINGLE_PROCESS";
 /// The switches that say where a tab's renderer runs.
 const PROCESS_SWITCHES: [&str; 2] = ["--process-per-tab", "--single-process"];
 
+/// What these tests start machopo with to say where Viz runs: a GPU
+/// process of its own, as machopo has by default where the window can
+/// show what it draws, said rather than left to the default, which differs
+/// between platforms and once GPU processes keep ending falls back to
+/// threads of machopo's own, hiding that they do.
+pub(crate) const GPU_PROCESS: &str = "--gpu-process";
+
+/// The switches that say where Viz runs: `--single-process` puts it in
+/// machopo's own process, with the renderers.
+const GPU_SWITCHES: [&str; 3] = [GPU_PROCESS, "--in-process-gpu", "--single-process"];
+
+/// [`GPU_PROCESS`], for a machopo started with `args`, unless they say
+/// where Viz runs already. A real window (not `headless`) shows what a GPU
+/// process draws only on macOS for now: elsewhere it has threads of
+/// machopo's, its only way.
+pub(crate) fn gpu_process_unless_said(headless: bool, args: &[&str]) -> Option<&'static str> {
+    let said = args.iter().any(|arg| GPU_SWITCHES.contains(arg));
+    (!said && (headless || cfg!(target_os = "macos"))).then_some(GPU_PROCESS)
+}
+
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A `machopo --remote-debugging-pipe --headless`, and what it has sent that wasn't asked for
@@ -84,9 +104,13 @@ impl Browser {
         Self::start_headless_or_not(true, true, &[], args, env, stderr)
     }
 
-    /// In the platform's window (no `--headless`).
+    /// In the platform's window (no `--headless`), Viz threads of
+    /// machopo's own process when the run asks (`test.py scenarios
+    /// --window --in-process-gpu`, which sets `MACHOPO_GPU_PROCESS=0`).
     fn start_in_the_real_window() -> Self {
-        Self::start_headless_or_not(false, true, &[], &[], &[], Stdio::null())
+        let threads = std::env::var_os("MACHOPO_GPU_PROCESS").is_some_and(|said| said == "0");
+        let args: &[&str] = if threads { &["--in-process-gpu"] } else { &[] };
+        Self::start_headless_or_not(false, true, &[], args, &[], Stdio::null())
     }
 
     /// [`Browser::start_logging`], machopo started by the program and
@@ -116,23 +140,32 @@ impl Browser {
                 command
             }
         };
+        // The same tests with each tab's renderer in machopo's own
+        // process, when the run asks for it (but for a test that says
+        // which itself).
+        let single_process = std::env::var_os(SINGLE_PROCESS)
+            .filter(|_| !args.iter().any(|arg| PROCESS_SWITCHES.contains(arg)))
+            .map(|_| "--single-process");
         command
             .arg("--remote-debugging-pipe")
             .args(test_fonts.then_some("--test-fonts"))
             .args(headless.then_some("--headless"))
-            // The same tests with each tab's renderer in machopo's own
-            // process, when the run asks for it (but for a test that says
-            // which itself).
-            .args(
-                std::env::var_os(SINGLE_PROCESS)
-                    .filter(|_| !args.iter().any(|arg| PROCESS_SWITCHES.contains(arg)))
-                    .map(|_| "--single-process"),
-            )
+            .args(single_process)
+            .args(gpu_process_unless_said(
+                headless,
+                &[args, single_process.as_slice()].concat(),
+            ))
             .args(args)
             .envs(env.iter().copied())
             .stdout(Stdio::null())
             .stderr(stderr);
-        let (child, input, output) = start_machopo(&mut command);
+        Self::started(&mut command)
+    }
+
+    /// `command`, a machopo with `--remote-debugging-pipe`, started and
+    /// driven through its pipe.
+    fn started(command: &mut Process) -> Self {
+        let (child, input, output) = start_machopo(command);
         let input = Some(input);
         let (tx, messages) = unbounded();
         std::thread::spawn(move || {
@@ -1554,7 +1587,8 @@ fn the_system_info_tells_the_gpu_adapter() {
 }
 
 /// `SystemInfo.getProcessInfo` tells the processes, as Chrome's
-/// `{processInfo: [{type, id}]}`: the browser's first, then each tab's
+/// `{processInfo: [{type, id}]}`: the browser's first, then the GPU
+/// process ([`the_process_info_tells_the_gpu_process`]), then each tab's
 /// renderer process, each tab its own.
 #[test]
 fn the_process_info_tells_the_browser_and_each_renderer() {
@@ -1568,7 +1602,7 @@ fn the_process_info_tells_the_browser_and_each_renderer() {
             .call(None, "SystemInfo.getProcessInfo", json!({}))
             .unwrap();
         let infos = info["processInfo"].as_array().unwrap().clone();
-        if infos.len() == 3 {
+        if infos.len() == 4 {
             break infos;
         }
         assert!(start.elapsed() < Duration::from_secs(10), "{info}");
@@ -1576,7 +1610,8 @@ fn the_process_info_tells_the_browser_and_each_renderer() {
     };
     assert_eq!(infos[0]["type"], "browser");
     assert_eq!(infos[0]["id"], browser.child.id());
-    let renderers: Vec<u64> = infos[1..]
+    assert_eq!(infos[1]["type"], "GPU", "{infos:?}");
+    let renderers: Vec<u64> = infos[2..]
         .iter()
         .map(|info| {
             assert_eq!(info["type"], "renderer", "{info}");
@@ -1611,10 +1646,9 @@ fn a_renderer_process_counts_into_a_census_of_its_own() {
     let session = browser.attach();
     let loader = browser.start_navigation(&session, &server.url("/"));
     browser.load(&loader);
-    let info = browser
-        .call(None, "SystemInfo.getProcessInfo", json!({}))
-        .unwrap();
-    let renderer = info["processInfo"][1]["id"].as_u64().unwrap();
+    let [renderer] = renderer_pids(&mut browser)[..] else {
+        panic!("one renderer process");
+    };
     assert!(browser.end().success());
     let own = folder.join(format!("c.tsv.{renderer}"));
     let written =
@@ -1634,6 +1668,38 @@ fn the_process_info_of_a_single_process() {
         info["processInfo"],
         json!([{ "type": "browser", "id": browser.child.id() }])
     );
+    assert!(browser.end().success());
+}
+
+/// Told nothing of where Viz runs, machopo has it where its platform does
+/// by default: a GPU process on macOS, whose window shows what one draws;
+/// elsewhere threads of its own process, for now. Asked once Viz has drawn
+/// the window, when a GPU process would long have been told.
+#[test]
+fn told_nothing_viz_runs_where_the_platform_has_it() {
+    let mut command = Process::new(env!("CARGO_BIN_EXE_machopo"));
+    command
+        .args(["--remote-debugging-pipe", "--headless"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut browser = Browser::started(&mut command);
+    browser.capture();
+    let info = browser
+        .call(None, "SystemInfo.getProcessInfo", json!({}))
+        .unwrap();
+    let types: Vec<&str> = info["processInfo"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|process| process["type"].as_str())
+        .filter(|kind| *kind != "renderer")
+        .collect();
+    let by_default: &[&str] = if cfg!(target_os = "macos") {
+        &["browser", "GPU"]
+    } else {
+        &["browser"]
+    };
+    assert_eq!(types, by_default, "{info}");
     assert!(browser.end().success());
 }
 
@@ -4389,6 +4455,7 @@ fn a_signal_started_ignored_stays_so() {
             env!("CARGO_BIN_EXE_machopo"),
             "--remote-debugging-pipe",
             "--headless",
+            GPU_PROCESS,
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -4420,7 +4487,7 @@ fn a_signal_started_ignored_stays_so() {
 fn the_commands_before_the_inputs_end_are_answered() {
     let mut command = Process::new(env!("CARGO_BIN_EXE_machopo"));
     command
-        .args(["--remote-debugging-pipe", "--headless"])
+        .args(["--remote-debugging-pipe", "--headless", GPU_PROCESS])
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let (mut child, mut input, mut output) = start_machopo(&mut command);
@@ -4450,7 +4517,7 @@ fn a_client_not_reading_doesnt_hold_machopo_up() {
     let log = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("shell-not-read.log");
     let mut command = Process::new(env!("CARGO_BIN_EXE_machopo"));
     command
-        .args(["--remote-debugging-pipe", "--headless"])
+        .args(["--remote-debugging-pipe", "--headless", GPU_PROCESS])
         .stdout(Stdio::null())
         .stderr(Stdio::from(std::fs::File::create(&log).unwrap()));
     // Its output is kept and never read.
@@ -4861,7 +4928,7 @@ fn without_its_pipe_machopo_says_so() {
 fn standard_input_left_open_is_no_part_of_the_pipe() {
     let mut command = Process::new(env!("CARGO_BIN_EXE_machopo"));
     command
-        .args(["--remote-debugging-pipe", "--headless"])
+        .args(["--remote-debugging-pipe", "--headless", GPU_PROCESS])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

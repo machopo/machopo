@@ -8,7 +8,7 @@
 //! Chrome's trace) are there under `cppgc`, a JS document's and a wasm
 //! document's heap alike. A trace is once a process, so machopo runs as one of
 //! its own; and a renderer in a process of its own writes a trace of its
-//! own, beside the browser's.
+//! own, beside the browser's, as the GPU process does.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -199,9 +199,10 @@ pub(crate) fn trace_file(name: &str) -> PathBuf {
     dir.join("trace.pftrace")
 }
 
-/// The traces renderer processes wrote beside the browser's `file`: its
-/// name with each one's process id after it.
-pub(crate) fn renderer_files(file: &std::path::Path) -> Vec<PathBuf> {
+/// The traces the browser's child processes (its renderers, the GPU
+/// process) wrote beside its `file`: its name with each one's process id
+/// after it.
+pub(crate) fn child_files(file: &std::path::Path) -> Vec<PathBuf> {
     let name = file.file_name().unwrap().to_str().unwrap();
     let mut files: Vec<PathBuf> = std::fs::read_dir(file.parent().unwrap())
         .unwrap()
@@ -220,20 +221,50 @@ pub(crate) fn renderer_files(file: &std::path::Path) -> Vec<PathBuf> {
 
 /// The trace the renderer's threads are in: the browser's, or the
 /// renderer's own when it is a process of its own (the tests run both
-/// ways).
+/// ways), which of the child processes' has its main thread.
 fn renderers_trace(file: &std::path::Path) -> Trace {
     let browsers = std::fs::read(file).expect("machopo wrote the trace");
-    match &renderer_files(file)[..] {
-        [] => Trace::read(&browsers),
-        [renderers] => Trace::read(&std::fs::read(renderers).unwrap()),
-        several => panic!("one tab, and {} renderers' traces", several.len()),
+    let mut renderers: Vec<Trace> = child_files(file)
+        .iter()
+        .map(|child| Trace::read(&std::fs::read(child).unwrap()))
+        .filter(|trace| has_thread(trace, "CrRendererMain"))
+        .collect();
+    match renderers.len() {
+        0 => Trace::read(&browsers),
+        1 => renderers.remove(0),
+        several => panic!("one tab, and {several} renderers' traces"),
     }
 }
 
+/// Normalizes platform-dependent OS thread names reported by Perfetto:
+/// Linux truncates thread names to 15 bytes (`TASK_COMM_LEN - 1`) and names
+/// the unnamed browser main thread after the executable (`machopo`), whereas
+/// Windows and macOS keep full names (and report `main` or an empty name for
+/// the browser's main thread), but for the GPU process's on macOS, which
+/// its trace has truncated as Linux's.
+pub(crate) fn canonical_thread(name: &str) -> &str {
+    match name {
+        "Chrome_ChildIOT" => "Chrome_ChildIOThread",
+        "DedicatedWorker" => "DedicatedWorker thread",
+        "VizCompositorTh" => "VizCompositorThread",
+        "" | "machopo" => "main",
+        other => other,
+    }
+}
+
+/// Whether `trace` has the thread called `name` ([`canonical_thread`]).
+fn has_thread(trace: &Trace, name: &str) -> bool {
+    trace
+        .tracks
+        .values()
+        .any(|track| track.thread.as_deref().map(canonical_thread) == Some(name))
+}
+
 /// Each process's threads are in its own trace: the browser's has its
-/// own and none of a renderer's, the renderer's the other way, and what
-/// the page did is in the renderer's alone. With renderers in the
-/// browser's process there is one trace, of them all.
+/// own and none of a renderer's or Viz's, the renderer's and the GPU
+/// process's their own, and what the page did is in the renderer's alone.
+/// With renderers and Viz in the browser's process there is one trace, of
+/// them all.
 #[test]
 fn a_renderer_process_writes_a_trace_of_its_own() {
     let page = "<!DOCTYPE html><script>performance.mark('here');</script>";
@@ -249,25 +280,29 @@ fn a_renderer_process_writes_a_trace_of_its_own() {
         assert!(browser.end().success());
         file
     };
-    let has_thread = |trace: &Trace, name: &str| {
-        trace
-            .tracks
-            .values()
-            .any(|t| t.thread.as_deref() == Some(name))
-    };
     let marked = |trace: &Trace| trace.events.iter().any(|event| event.name == "here");
 
     let file = run("process-per-tab", "--process-per-tab");
     let browsers = Trace::read(&std::fs::read(&file).unwrap());
-    let [renderers] = &renderer_files(&file)[..] else {
-        panic!("{:?}", renderer_files(&file));
+    let [first, second] = &child_files(&file)[..] else {
+        panic!("{:?}", child_files(&file));
     };
-    let renderers = Trace::read(&std::fs::read(renderers).unwrap());
-    assert!(has_thread(&renderers, "CrRendererMain"));
-    assert!(has_thread(&renderers, "Compositor"));
-    assert!(marked(&renderers));
+    let (renderers, gpu): (Vec<Trace>, Vec<Trace>) = [first, second]
+        .map(|child| Trace::read(&std::fs::read(child).unwrap()))
+        .into_iter()
+        .partition(|trace| has_thread(trace, "CrRendererMain"));
+    let ([renderers], [gpu]) = (&renderers[..], &gpu[..]) else {
+        panic!("a renderer's trace and the GPU process's");
+    };
+    assert!(has_thread(renderers, "Compositor"));
+    assert!(marked(renderers));
+    assert!(!has_thread(renderers, "VizCompositorThread"));
+    assert!(has_thread(gpu, "VizCompositorThread"));
+    assert!(!has_thread(gpu, "Compositor"));
+    assert!(!marked(gpu));
     assert!(!has_thread(&browsers, "CrRendererMain"));
     assert!(!has_thread(&browsers, "Compositor"));
+    assert!(!has_thread(&browsers, "VizCompositorThread"));
     assert!(!marked(&browsers));
     assert!(!browsers.events.is_empty(), "the browser's own spans");
     // One clock: the page's mark is within the browser's trace's times.
@@ -280,9 +315,10 @@ fn a_renderer_process_writes_a_trace_of_its_own() {
     assert!(began <= here.time && here.time <= ended);
 
     let file = run("single-process", "--single-process");
-    assert!(renderer_files(&file).is_empty());
+    assert!(child_files(&file).is_empty());
     let all = Trace::read(&std::fs::read(&file).unwrap());
     assert!(has_thread(&all, "CrRendererMain") && marked(&all));
+    assert!(has_thread(&all, "VizCompositorThread"));
 }
 
 /// The names of the `cppgc` slices begun on the renderer's main thread,

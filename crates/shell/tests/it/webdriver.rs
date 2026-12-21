@@ -15,10 +15,13 @@ fn driver() -> SocketAddr {
     driver_with(&[])
 }
 
-/// A driver whose machopos take `args` too.
+/// A driver whose machopos take `args` too, and a GPU process unless they
+/// say where Viz runs.
 fn driver_with(args: &[&str]) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut binary_args = vec!["--test-fonts".to_owned()];
+    binary_args
+        .extend(crate::automation_pipe::gpu_process_unless_said(true, args).map(str::to_owned));
     binary_args.extend(args.iter().map(|arg| (*arg).to_owned()));
     let options = driver::Options {
         binary: env!("CARGO_BIN_EXE_machopo").into(),

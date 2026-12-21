@@ -65,7 +65,8 @@ GIVEN_BACK_SECONDS = 5.0
 HOST_RESOLVER_RULES = "MAP *.test 127.0.0.1"
 
 # Where machopo's Viz runs, as `test.py` says (`MACHOPO_GPU_PROCESS`): a
-# process of its own, threads of the browser's, or, unset, the default.
+# process of its own (`test.py`'s default), threads of the browser's, or,
+# unset, machopo's default.
 GPU_PROCESS_SWITCHES = {"1": ["--gpu-process"], "0": ["--in-process-gpu"]}
 
 

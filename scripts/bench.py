@@ -93,6 +93,9 @@ def main() -> int:
     speedometer.add_argument("--single-process", action="store_true",
                         help="each tab's renderer threads of machopo's own process (machopo's --single-process), not "
                         "the process of its own it is by default; with --against, for a version that takes it")
+    speedometer.add_argument("--in-process-gpu", action="store_true",
+                        help="Viz threads of machopo's own process (machopo's --in-process-gpu), not the GPU process "
+                        "of its own the tools run it with (--gpu-process)")
     speedometer.set_defaults(func=cmd_speedometer)
 
     raster = sub.add_parser(
@@ -109,6 +112,9 @@ def main() -> int:
     raster.add_argument("--single-process", action="store_true",
                         help="the tab's renderer in machopo's own process (machopo's --single-process), not the "
                         "process of its own it is by default")
+    raster.add_argument("--in-process-gpu", action="store_true",
+                        help="Viz threads of machopo's own process (machopo's --in-process-gpu), not the GPU process "
+                        "of its own the tools run it with (--gpu-process)")
     raster.add_argument("--binary", help="measure this machopo (another commit's build), not this tree's")
     raster.add_argument("--name", help="keep the results in target/bench/raster/NAME/, to compare runs")
     raster.set_defaults(func=cmd_raster)
@@ -148,6 +154,9 @@ def main() -> int:
     blink_perf.add_argument("--single-process", action="store_true",
                         help="each tab's renderer threads of machopo's own process (machopo's --single-process), not "
                         "the process of its own it is by default; with --against, for a version that takes it")
+    blink_perf.add_argument("--in-process-gpu", action="store_true",
+                        help="Viz threads of machopo's own process (machopo's --in-process-gpu), not the GPU process "
+                        "of its own the tools run it with (--gpu-process)")
     blink_perf.set_defaults(func=cmd_blink_perf)
 
     calls = sub.add_parser(
@@ -222,6 +231,9 @@ def main() -> int:
     ipc.add_argument("--single-process", action="store_true",
                      help="each tab's renderer threads of machopo's own process (machopo's --single-process), not "
                      "the process of its own it is by default; with --against, for a version that takes it")
+    ipc.add_argument("--in-process-gpu", action="store_true",
+                        help="Viz threads of machopo's own process (machopo's --in-process-gpu), not the GPU process "
+                        "of its own the tools run it with (--gpu-process)")
     ipc.set_defaults(func=cmd_ipc)
 
     args = parser.parse_args()

@@ -114,7 +114,7 @@ class ReadingTests(unittest.TestCase):
             for name in ("page.pftrace", "page.pftrace.412", "page.pftrace.97", "page.pftrace.old", "page.log",
                          "other.pftrace.5"):
                 (Path(folder) / name).write_bytes(b"")
-            self.assertEqual([path.name for path in raster.renderer_traces(trace)],
+            self.assertEqual([path.name for path in raster.child_traces(trace)],
                              ["page.pftrace.412", "page.pftrace.97"])
 
     def test_a_threads_name_is_cut_as_linux_and_macos_cut_it(self):
@@ -125,7 +125,7 @@ class ReadingTests(unittest.TestCase):
                   Path("macos"): {"VizCompositorTh": [(3, "Display::DrawAndSwap"), (4, None)]}}
         with mock.patch.object(speedometer, "perfetto_slices", side_effect=traces.get):
             slices = raster.thread_slices(list(traces))
-        self.assertEqual(slices, {raster.VIZ_THREAD: [(1, "Display::DrawAndSwap"), (2, None),
+        self.assertEqual(slices, {"VizCompositorTh": [(1, "Display::DrawAndSwap"), (2, None),
                                                       (3, "Display::DrawAndSwap"), (4, None)],
                                   raster.IO_THREAD: [(1, "ChannelHost::OnMessage"), (2, None)]})
         # A character that doesn't fit whole is left out, as Linux's
@@ -158,9 +158,10 @@ class ReadingTests(unittest.TestCase):
                                  "SharedImage::Write": {"count": 2, "total_ms": 0.6, "max_ms": 0.4},
                                  "SharedImage::Submit": {"count": 2, "total_ms": 0.3, "max_ms": 0.2}},
                        "browser": {"ChannelHost::OnMessage": {"count": 30, "total_ms": 1.5, "max_ms": 0.2},
+                                   "FrameSinkChannel::OnMessage": {"count": 9, "total_ms": 0.9, "max_ms": 0.3},
                                    "SharedImage::Write": {"count": 2, "total_ms": 0.6, "max_ms": 0.4},
                                    "SharedImage::StageTexture": {"count": 1, "total_ms": 0.1, "max_ms": 0.1},
-                                   "Display::DrawAndSwap": {"count": 4, "total_ms": 3.0, "max_ms": 1.0}},
+                                   "CrGpuMain::DrawFrame": {"count": 4, "total_ms": 3.0, "max_ms": 1.0}},
                        "frames": {"to_viz": {"count": 4, "median_ms": 0.05, "p95_ms": 0.2, "max_ms": 0.2},
                                   "to_screen": {"count": 4, "median_ms": 1.2, "p95_ms": 2.5, "max_ms": 2.5}},
                        "tiles": {"rastered": 8, "solid": 6, "skipped": 12, "gpu": 4, "gpu_but_images": 2, "masks": 1,
@@ -183,15 +184,20 @@ class ReadingTests(unittest.TestCase):
             other = raster.write_report(results, env, False, 2.0, None, False, named, old)
             self.assertEqual(other, named / "raster.md")
             other = other.read_text(encoding="utf-8")
-        self.assertIn("a renderer process for the tab, headless", text)
+            threads = raster.write_report(results, env, False, 2.0, None, False, named, None, False)
+            threads = threads.read_text(encoding="utf-8")
+        self.assertIn("a renderer process for the tab, Viz in a GPU process, headless", text)
+        self.assertIn("a renderer process for the tab, Viz in the browser's process, headless", threads)
         # The path as this platform writes it (`\old\machopo` on Windows).
-        self.assertIn(f"machopo at `{old}`, the renderer in the browser's process, headless", single)
-        self.assertIn(f"machopo at `{old}`, a renderer process for the tab, headless", other)
-        # The browser's side, and the frames' way to the screen; none of
-        # either in a run from before they were told.
-        self.assertIn("| page | scroll | 30, 1.5, 0.2 | 2, 0.6, 0.4 | 1, 0.1, 0.1 | 4, 3.0, 1.0 | 4 | 0.05, 0.2, 0.2 "
-                      "| 1.2, 2.5, 2.5 |", text)
-        self.assertIn("| page | resize | 0, 0, 0 | 0, 0, 0 | 0, 0, 0 | 0, 0, 0 | 0 | 0, 0, 0 | 0, 0, 0 |", text)
+        self.assertIn(f"machopo at `{old}`, the renderer in the browser's process, Viz in the browser's process, "
+                      "headless", single)
+        self.assertIn(f"machopo at `{old}`, a renderer process for the tab, Viz in a GPU process, headless", other)
+        # The browser's side and the GPU process's, and the frames' way to
+        # the screen; none of either in a run from before they were told.
+        self.assertIn("| page | scroll | 30, 1.5, 0.2 | 9, 0.9, 0.3 | 2, 0.6, 0.4 | 1, 0.1, 0.1 | 4, 3.0, 1.0 | 4 "
+                      "| 0.05, 0.2, 0.2 | 1.2, 2.5, 2.5 |", text)
+        self.assertIn("| page | resize | 0, 0, 0 | 0, 0, 0 | 0, 0, 0 | 0, 0, 0 | 0, 0, 0 | 0 | 0, 0, 0 | 0, 0, 0 |",
+                      text)
         self.assertIn("headless, device scale factor 2, the default raster threads;", text)
         self.assertIn("headless, device scale factor 2, 3 raster threads;", threaded)
         self.assertIn("| page | scroll | 4 | 10.0 | 2.5, 5.0 | 2.0 | 8 | 6 (75%) | 12 |", text)
@@ -226,7 +232,7 @@ class RunTests(unittest.TestCase):
             # Two raster threads: they raster the tiles, from machopo's flag.
             # The renderer in the browser's process, from the other.
             run = raster.run_page(self.binary, path.as_uri(), Path(folder), "tall", False, 2.0, 2, True)
-            self.assertEqual(raster.renderer_traces(run["trace"]), [])
+            self.assertEqual(raster.child_traces(run["trace"]), [])
             self.assertTrue(run["trace"].exists())
             results = raster.analyze(run)
         self.assertEqual(set(results), {"scroll", "resize"})
@@ -236,7 +242,9 @@ class RunTests(unittest.TestCase):
             r = results[phase]
             self.assertGreater(r["prepare_tiles"]["count"], 0, phase)
             self.assertGreater(r["raster"]["count"], 0, phase)
-            self.assertEqual(r["raster_threads"], 2, phase)
+            # The two raster threads, and the compositor thread too if an
+            # update had one tile only, which it rasters itself.
+            self.assertIn(r["raster_threads"], (2, 3), phase)
             self.assertGreater(r["tiles"]["rastered"], 0, phase)
             self.assertLessEqual(r["tiles"]["solid"], r["tiles"]["rastered"], phase)
             # Right of the paragraphs, nothing draws: those tiles aren't
@@ -248,8 +256,9 @@ class RunTests(unittest.TestCase):
             self.assertGreater(r["frames"]["to_screen"]["count"], 0, phase)
             self.assertGreater(r["frames"]["to_screen"]["median_ms"], 0, phase)
             self.assertGreaterEqual(r["frames"]["to_screen"]["median_ms"], r["frames"]["to_viz"]["median_ms"], phase)
-            self.assertGreater(r["browser"]["Display::DrawAndSwap"]["count"], 0, phase)
+            self.assertGreater(r["browser"]["CrGpuMain::DrawFrame"]["count"], 0, phase)
             self.assertEqual(r["browser"]["ChannelHost::OnMessage"]["count"], 0, phase)
+            self.assertEqual(r["browser"]["FrameSinkChannel::OnMessage"]["count"], 0, phase)
         # Resizing lays the page out again on the main thread.
         self.assertGreater(results["resize"]["main_frames"]["count"], 0)
 
@@ -261,8 +270,9 @@ class RunTests(unittest.TestCase):
             path = Path(folder) / "tall.html"
             path.write_text(page, encoding="utf-8")
             run = raster.run_page(self.binary, path.as_uri(), Path(folder), "tall", False, 2.0)
-            # Its threads are in a trace of its own, read with the browser's.
-            self.assertEqual(len(raster.renderer_traces(run["trace"])), 1)
+            # Its threads are in a trace of its own, as the GPU process's,
+            # read with the browser's.
+            self.assertEqual(len(raster.child_traces(run["trace"])), 2)
             results = raster.analyze(run)
         for phase in ("scroll", "resize"):
             r = results[phase]
@@ -270,22 +280,34 @@ class RunTests(unittest.TestCase):
             self.assertGreater(r["raster"]["count"], 0, phase)
             self.assertEqual(r["raster_threads"], 1, phase)
             self.assertGreater(r["frames"]["to_screen"]["count"], 0, phase)
-            # Each of its messages is handled on the browser's IO thread,
-            # and its tiles' pixels come in shared memory.
-            self.assertGreater(r["browser"]["ChannelHost::OnMessage"]["count"], 0, phase)
+            # Its frames' messages are handled on the GPU process's IO
+            # thread, its tiles' pixels come in shared memory, and Viz
+            # draws there.
+            self.assertGreater(r["browser"]["FrameSinkChannel::OnMessage"]["count"], 0, phase)
             self.assertGreater(r["browser"]["SharedImage::StageTexture"]["count"], 0, phase)
+            self.assertGreater(r["browser"]["CrGpuMain::DrawFrame"]["count"], 0, phase)
 
     def test_tiles_are_rastered_on_the_compositor_thread_unless_asked(self):
+        # With Viz threads of the browser's, as the renderer is a process of
+        # its own.
         page = "<!DOCTYPE html><body style='margin:0'>" + "".join(
             f"<p style='height:300px;background:#{i % 9}{i % 7}{i % 5}'>line {i}</p>" for i in range(20))
         with tempfile.TemporaryDirectory() as folder, \
                 mock.patch.object(raster, "SCROLL_STEPS", 4), mock.patch.object(raster, "RESIZE_STEPS", 2):
             path = Path(folder) / "tall.html"
             path.write_text(page, encoding="utf-8")
-            results = raster.analyze(raster.run_page(self.binary, path.as_uri(), Path(folder), "tall", False, 2.0))
+            run = raster.run_page(self.binary, path.as_uri(), Path(folder), "tall", False, 2.0, gpu_process=False)
+            self.assertEqual(len(raster.child_traces(run["trace"])), 1)
+            results = raster.analyze(run)
         for phase in ("scroll", "resize"):
-            self.assertGreater(results[phase]["raster"]["count"], 0, phase)
-            self.assertEqual(results[phase]["raster_threads"], 1, phase)
+            r = results[phase]
+            self.assertGreater(r["raster"]["count"], 0, phase)
+            self.assertEqual(r["raster_threads"], 1, phase)
+            # The renderer's messages, its frames' too, are handled on the
+            # browser's IO thread, and Viz draws in the browser's process.
+            self.assertGreater(r["browser"]["ChannelHost::OnMessage"]["count"], 0, phase)
+            self.assertEqual(r["browser"]["FrameSinkChannel::OnMessage"]["count"], 0, phase)
+            self.assertGreater(r["browser"]["SharedImage::StageTexture"]["count"], 0, phase)
 
 
 if __name__ == "__main__":

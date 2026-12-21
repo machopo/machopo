@@ -26,8 +26,10 @@ the pipe has no way to make the window's caret blink. It needs a display
 and a GPU.
 
 - **The window**: a browser window without the platform's window
-  (`shell::windowless`): the toolbar and the tab, Viz on its own thread
-  sending `BeginFrame`s every 16.7 ms, the compositor drawing without waiting
+  (`shell::windowless`): the toolbar and the tab, Viz in a GPU process of
+  its own (`machopo` started as one; with `test.py`'s `--in-process-gpu`,
+  threads of the test's process) sending `BeginFrame`s every 16.7 ms, the
+  compositor drawing without waiting
   for the main thread, as in `machopo`'s window; drawn on the GPU (the CPU adapter
   without one, or with `MACHOPO_GPU_ADAPTER=cpu`) into a texture read back from,
   800×600 CSS px at 1x, test fonts only. Time is real: checks wait for what they expect,
@@ -40,8 +42,8 @@ and a GPU.
 - **Screenshots** go to `target/scenario-results/<scenario>/other/<name>.png`
   (and `…/mac/…` for those that run twice). A screenshot is for people to
   look at; only the checks decide pass or fail.
-- **Four at a time**, each in a new window with its own renderer and Viz
-  thread; the results print in the scenarios' order. Time is real, so a
+- **Four at a time**, each in a new window with its own renderer and Viz;
+  the results print in the scenarios' order. Time is real, so a
   check's timeout must leave room for the others running beside it (a
   `timeout 1` that tests what the compositor does while the main thread is
   busy for 3 seconds still does).
@@ -72,7 +74,7 @@ and `capture … now` don't wait.
 
 | Command | What it does |
 | --- | --- |
-| `window <setting>…` | The window the scenario wants, before any other command: `scale=<n>` (device pixels per CSS px), `size=<width>x<height>`, `caret-blink=<ms>` (the caret shows and hides for that long each; without it, it doesn't blink, so every frame shows it), `block-popups=on|off` (overrides automation's default of allowing unprompted popups via `Machopo.setBlockPopups`), `storage-access-prompts=on|off` (overrides automation's fail-closed default for interactive Storage Access prompts via `Machopo.setStorageAccessPrompts`). A real window is no taller than the screen (macOS keeps it on the screen): write scenarios for a window that fits one, 800x600 by default, and scroll to what is below it. |
+| `window <setting>…` | The window the scenario wants, before any other command: `scale=<n>` (device pixels per CSS px), `size=<width>x<height>`, `caret-blink=<ms>` (the caret shows and hides for that long each; without it, it doesn't blink, so every frame shows it), `block-popups=on|off` (overrides automation's default of allowing unprompted popups via `Machopo.setBlockPopups`), `storage-access-prompts=on|off` (overrides automation's fail-closed default for interactive Storage Access prompts via `Machopo.setStorageAccessPrompts`), `gpu=default` (Viz where machopo has it by default, whatever the run says: a GPU process that falls back to threads of the browser's once none can run where the platform has one by default, else those threads; for the scenarios about the fallback). A real window is no taller than the screen (macOS keeps it on the screen): write scenarios for a window that fits one, 800x600 by default, and scroll to what is below it. |
 | `navigate <url>` | As if typed in the address field. A path is relative to the scenario's file. |
 | `navigate-paused <path> <bytes> <ms>` | `navigate` to the file at the path (relative to the scenario's), served over HTTP by a server of the scenario's own (`net`'s test server, at `127.0.0.1`) that stops for `<ms>` once it has sent `<bytes>` of it: a page whose body comes in two parts. Its other files aren't served: keep it whole. The browser commits once it has the first 1024 bytes (or all of a shorter body), so a pause sooner holds back the page's first frame too. |
 | `navigate-site <host> <path>` | `navigate` to the file at the path (relative to the scenario's), served over HTTP at `http://<host>:<port>/<file name>` by a server of the scenario's own, which serves every file of that directory. The host is a name under `.test` (`a.test`, `www.b.test`) or `.localhost` (`a.localhost`, `b.localhost`, which is potentially trustworthy for secure-context APIs such as Storage Access): every such name resolves to this machine (`--host-resolver-rules` with `--window`), so `a.test` and `b.test` (or `a.localhost` and `b.localhost`) are two sites at the same server, and a page links to the other one by its name and its own `location.port`. A scenario has one such server, for one directory. |

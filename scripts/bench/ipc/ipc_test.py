@@ -241,7 +241,8 @@ class ReportTests(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
         self.env = {"date": "2026-12-13", "machopo": "abc", "profile": "perf", "chrome": "152", "os": "Linux",
-                    "cpu": "a CPU", "power": "AC", "renderers": "processes of their own"}
+                    "cpu": "a CPU", "power": "AC", "renderers": "processes of their own",
+                    "viz": "a GPU process of its own (--gpu-process)"}
 
     def test_machopo_against_chrome(self):
         by_case = {
@@ -260,6 +261,8 @@ class ReportTests(unittest.TestCase):
         self.assertIn("## Not compared\n\n- `post-message`: Chrome: no report in 120 s\n- `script`: machopo: not run",
                       text)
         self.assertIn("2 runs each", text)
+        self.assertIn("machopo's renderers: processes of their own; its Viz: a GPU process of its own (--gpu-process).",
+                      text)
 
     def test_the_cpu_time_a_frame_a_row_of_its_own(self):
         by_case = {
@@ -296,7 +299,8 @@ class CommandTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         env = {"date": "2026-12-13", "machopo": "abc", "profile": "perf", "chrome": "152", "os": "Linux",
-               "cpu": "a CPU", "power": "AC", "renderers": "processes of their own"}
+               "cpu": "a CPU", "power": "AC", "renderers": "processes of their own",
+               "viz": "a GPU process of its own (--gpu-process)"}
         args = argparse.Namespace(cases="script", runs=1, timeout=1, against=None, single_process=False)
         for got, status in (({"values": [1.0]}, 0), ({"error": "no report in 1 s"}, 1)):
             by_case = {"script": {"machopo": [{"values": [1.0]}], "Chrome": [got]}}

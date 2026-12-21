@@ -45,6 +45,7 @@ fn the_browser_raises_its_limit_on_open_files_to_the_hard_one() {
             "--remote-debugging-pipe",
             "--headless",
             "--test-fonts",
+            crate::automation_pipe::GPU_PROCESS,
             "--remote-debugging-port=0",
         ])
         .stdout(Stdio::null())

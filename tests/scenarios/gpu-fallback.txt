@@ -1,0 +1,34 @@
+# The GPU process machopo has by default crashes three times (about:gpucrash
+# typed in the address field), each after it has drawn: no other is
+# started, and Viz falls back to threads of the browser's for the rest of
+# the run, which the browser and the page's renderer tell again what they
+# told the GPU process. The page and the toolbar are still drawn (in a
+# real window on macOS, the window shows what the browser draws again in
+# place of the GPU process's layer), input still works, and frames can
+# still be read back. Where the platform's default is threads of the
+# browser's, there is no process to crash, and nothing happens.
+window gpu=default
+navigate about:demo
+wait-loaded
+capture first
+key F6
+type "about:gpucrash"
+key Enter
+# Each started in place of the one gone draws before it crashes in turn:
+# one that crashes before it has run would fall back at once.
+capture second
+expect-differs second #mover
+key F6
+type "about:gpucrash"
+key Enter
+capture third
+expect-differs third #mover
+key F6
+type "about:gpucrash"
+key Enter
+# The blue square keeps moving, drawn in the browser's process.
+capture fell-back
+expect-differs fell-back #mover
+click #clicker
+wait-text #count "Clicked 1 time (onclick)."
+screenshot recovered

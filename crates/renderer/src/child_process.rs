@@ -206,6 +206,7 @@ impl<P: Platform> Handler<P> for FromGpu<P> {
         match message.destination() {
             frame_sink_channel::to_renderer::CLIENT => {
                 let ToClient { frame_sink_id, msg } = message.decode::<ToClient>()?;
+                let _span = trace_event::trace_event!("Receive", message = %Named(&msg));
                 // The compositor thread gone: the renderer is ending.
                 if let Err(error) = self.to_compositor.deliver_to_sink(frame_sink_id, msg) {
                     tracing::debug!(?error, "Viz's message after the compositor thread");

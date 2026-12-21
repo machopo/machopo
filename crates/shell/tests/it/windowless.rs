@@ -39,7 +39,19 @@ fn run_in(dir: &Path, scenario: &str) -> Result<(), Failure> {
 
 /// [`run_in`], with macOS's keyboard shortcuts if `mac`.
 fn run_with(dir: &Path, scenario: &str, mac: bool) -> Result<(), Failure> {
-    run_with_options(dir, scenario, mac, &Options::default())
+    run_with_options(dir, scenario, mac, &options())
+}
+
+/// The runner's options in these tests: Viz in a GPU process of its own,
+/// machopo started as one, as machopo has by default where it can and the
+/// runs of the scenarios have. Said rather than left to the default, which
+/// differs between platforms; and not this test's executable, which finds
+/// its GPU slowly among the many in its folder.
+pub(crate) fn options() -> Options {
+    Options {
+        gpu_process: Some(machopo(false)),
+        ..Options::default()
+    }
 }
 
 fn run_with_options(
@@ -236,15 +248,11 @@ fn screenshots_are_saved_at_the_windows_size() {
 fn viz_in_a_gpu_process_draws_the_window() {
     let temp = pages("gpu-process", &[("one.html", BUTTON)]);
     let dir = temp.path();
-    let options = Options {
-        gpu_process: Some(machopo(false)),
-        ..Options::default()
-    };
     run_with_options(
         dir,
         "navigate one.html\nwait-loaded\nclick #b\nwait-text #out \"clicked 1\"\nscreenshot drawn",
         false,
-        &options,
+        &options(),
     )
     .unwrap();
     let (pixels, _) = screenshot(dir, "drawn");
@@ -268,11 +276,11 @@ fn viz_in_a_gpu_process_draws_the_window() {
     assert!(run_with_options(dir, "navigate one.html", false, &missing).is_err());
 
     // The window has one, as it was told; and none unless it is told.
-    let (mut window, _, _) = browser_with(1.0, Some(machopo(false)));
+    let (mut window, _, _) = browser();
     let gpu_process = window.gpu_process_id();
     assert!(gpu_process.is_some_and(|pid| pid != std::process::id()));
     window.shutdown();
-    let (mut window, _, _) = browser();
+    let (mut window, _, _) = browser_with(1.0, None);
     assert_eq!(window.gpu_process_id(), None);
     window.shutdown();
 }
@@ -683,9 +691,8 @@ fn scenario_files() {
         ],
     );
     let dir = temp.path();
-    windowless::run_file(&dir.join("good.txt"), None, false, &Options::default()).unwrap();
-    let failure =
-        windowless::run_file(&dir.join("bad.txt"), None, false, &Options::default()).unwrap_err();
+    windowless::run_file(&dir.join("good.txt"), None, false, &options()).unwrap();
+    let failure = windowless::run_file(&dir.join("bad.txt"), None, false, &options()).unwrap_err();
     assert_eq!(failure.to_string(), "line 2: unknown command `fly`");
 }
 
@@ -759,9 +766,10 @@ fn browser() -> Browser {
     browser_at(1.0)
 }
 
-/// [`browser`], 400×300 physical px at `scale`.
+/// [`browser`], 400×300 physical px at `scale`, Viz in a GPU process of
+/// its own as in [`options`].
 fn browser_at(scale: f32) -> Browser {
-    browser_with(scale, None)
+    browser_with(scale, Some(machopo(false)))
 }
 
 /// machopo, which is started as the GPU process, falling back or not.
@@ -773,7 +781,7 @@ fn machopo(falls_back: bool) -> shell::GpuProcess {
 }
 
 /// [`browser_at`], Viz a GPU process of its own as `gpu_process` says if
-/// it is given.
+/// it is given, else threads of this process.
 fn browser_with(scale: f32, gpu_process: Option<shell::GpuProcess>) -> Browser {
     let size = Size::new(400, 300);
     let (host_tx, host_rx) = unbounded();

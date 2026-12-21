@@ -760,7 +760,7 @@ class CommandTests(unittest.TestCase):
             path.write_text(list_text, encoding="utf-8")
         ran, reported = [], []
         args = mock.Mock(dirs=dirs, pages=pages, timeout=5, areas=list(areas), against=None, gc=False,
-                         single_process=False)
+                         single_process=False, in_process_gpu=False)
         with mock.patch.object(blink_perf, "BLINK_PERF", FAKE), mock.patch.object(blink_perf, "PAGES", path), \
                 mock.patch.object(blink_perf, "RESULTS", Path(folder.name)), \
                 mock.patch.object(blink_perf, "run_pages", lambda names, *rest: ran.extend(names) or {}), \
@@ -796,7 +796,7 @@ class CommandTests(unittest.TestCase):
         path = Path(folder.name) / "pages.txt"
         path.write_text("dom/time.html\nother/catches.html\n", encoding="utf-8")
         args = mock.Mock(dirs=None, pages=None, timeout=5, areas=["dom/"], against="HEAD~1", runs=2, gc=False,
-                         single_process=False)
+                         single_process=False, in_process_gpu=False)
         with mock.patch.object(blink_perf, "BLINK_PERF", FAKE), mock.patch.object(blink_perf, "PAGES", path), \
                 mock.patch.object(blink_perf, "cmd_against", lambda a, names, root: compared.append(names) or 0), \
                 contextlib.redirect_stdout(io.StringIO()):
@@ -812,7 +812,7 @@ class CommandTests(unittest.TestCase):
         for against, code, pages_traced in ((None, 0, [["dom/time.html"]]), ("HEAD~1", 1, [])):
             traced.clear()
             args = mock.Mock(dirs=None, pages=None, timeout=5, areas=["dom/"], against=against, runs=2, gc=True,
-                             single_process=False)
+                             single_process=False, in_process_gpu=False)
             with mock.patch.object(blink_perf, "BLINK_PERF", FAKE), mock.patch.object(blink_perf, "PAGES", path), \
                     mock.patch.object(blink_perf, "cmd_gc", lambda a, names, root: traced.append(names) or 0), \
                     mock.patch.object(blink_perf, "cmd_against", lambda a, names, root: traced.append(names) or 0), \
@@ -1025,8 +1025,9 @@ class GcRunTests(unittest.TestCase):
             self.assertTrue(trace.is_file(), browser)
             if browser == "machopo":
                 # The page's GC is its renderer process's, in that one's
-                # trace (machopo's default).
-                [trace] = common.renderer_traces(trace)
+                # trace (machopo's default), not its GPU process's.
+                [trace] = [child for child in common.child_traces(trace)
+                           if "CrRendererMain" in common.perfetto_slices(child)]
             # V8's schedule: the scavenges counted; both traces have
             # `v8.memory`'s counters.
             self.assertGreater(gc["schedule"]["young_gcs"], 0, (browser, gc["schedule"]))
