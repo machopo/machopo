@@ -194,6 +194,28 @@ impl Channel {
         })
     }
 
+    /// The two ends of a new channel, whoever they are for: two ports, each
+    /// with the one send right made to it, crossed: a port and the right to
+    /// the other's is an end. All four rights leave with the two ends, none
+    /// kept here; nothing of the two peers' goes in them (each takes whoever
+    /// sends first for its peer).
+    pub(crate) fn new_ends() -> Option<(PendingEnd, PendingEnd)> {
+        let attaching = ReceiveRight::new()?;
+        let plain = ReceiveRight::new()?;
+        let to_attaching = attaching.make_send()?;
+        let to_plain = plain.make_send()?;
+        Some((
+            PendingEnd {
+                ours: attaching,
+                theirs: to_plain,
+            },
+            PendingEnd {
+                ours: plain,
+                theirs: to_attaching,
+            },
+        ))
+    }
+
     /// The end an end that crossed in a message is: whoever sends first
     /// is its peer. One the kernel can't be asked about (its peer's port
     /// is dead already) is an end whose peer is gone, which its waiter
@@ -305,25 +327,8 @@ impl Platform for Channel {
         fileport::make_file(&handle)
     }
 
-    // Two ports, each with the one send right made to it, crossed: a
-    // port and the right to the other's is an end. All four rights leave
-    // with the two ends, none kept here; nothing of the two peers' goes
-    // in them (each takes whoever sends first for its peer).
     fn ends(&self, _other: &Self) -> Option<(PendingEnd, PendingEnd)> {
-        let attaching = ReceiveRight::new()?;
-        let plain = ReceiveRight::new()?;
-        let to_attaching = attaching.make_send()?;
-        let to_plain = plain.make_send()?;
-        Some((
-            PendingEnd {
-                ours: attaching,
-                theirs: to_plain,
-            },
-            PendingEnd {
-                ours: plain,
-                theirs: to_attaching,
-            },
-        ))
+        Self::new_ends()
     }
 
     // The port moves, and the right to the peer's goes as a copy, let go

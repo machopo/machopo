@@ -170,6 +170,8 @@
 | main frame 的導覽被 Browser 丟掉時 renderer 拿掉它（`navigation_dropped` 對 main frame 也做） | 頁面看不到：main frame 等著的導覽只決定它 commit 時拿不拿得到 `origin_source`，拿掉的只是那一筆（和它抓著的 GC 物件）；拿掉時沒有測試失敗。子 frame 的有整合測試（parent 的 `load` 不再等它） | 審查 | renderer 這一側讀得到等著的導覽時（DevTools 的 frame 的 `navigating` 現在只讀子 frame 的）補 |
 | Browser 把從 renderer 拉失敗的 `blob:` 網址登記成壞掉的（`render_process_host.rs` 的 `register_pulled_blob_url` 裡 `fill_from` 回錯時的 `map_or`） | `browser` 的測試的 renderer 通道在同一個 process 裡，訊息不序列化，把手是 Browser 自己的，拉不會失敗（拉到一半 renderer 結束、寫得比長度少要真的跨 process 的通道）；拿掉這一支（拉失敗時登記成空的）時沒有測試失敗 | 審查；拉失敗之後網址怎麼樣（在等的和之後的載入都是網路錯誤）有 `net` 的 `a_blob_whose_pull_failed_is_broken`，少了、多了、放手時 `fill_from` 回錯有 `blob_storage` 的測試，拉的一端在通道結束時讀到短的結尾有 `ipc` 的 `a_pull_the_channel_ends_under_reads_short` | `browser` 的測試能接上跨 process 的通道（假的 renderer 送真的把手）時補 |
 | `audio` 的 `ring.rs` 裡，callback 說「讀掉了」的順序（`read` 的 `Release`，混音那一頭的 `Acquire`）：少了它，混音的可能蓋掉還沒讀出來的 frame | 要處理器把讀排到後面的寫之後才會發生，x86 不會，Miri 也模擬不出來（反方向的 `written` 它抓得到） | 審查；每個 sample 都是 atomic，錯了只會有雜音，沒有未定義行為 | 有能窮舉記憶體順序的工具（loom）時再看 |
+| 三條聲音的 thread（`AudioOutputDevice`、`AudioIOThread`、`AudioDeviceThread`）一開始提高優先權（`ipc::platform::raise_thread_for_audio`） | 不提高時聲音照樣對，只在電腦很忙時斷；Linux 上本來就不做；拿掉呼叫時沒有測試失敗 | 審查；函式本身在 macOS 和 Windows 上有 `ipc` 的 `a_thread_is_raised_for_audio`（還沒在上面跑過），sandbox 裡的 renderer 做不做得到還不知道 | 在 macOS 和 Windows 上用真的 machopo 量一次忙的時候答得及不及 |
+| 聲音的通道上被攻破的 renderer 送的東西沒有 fuzz（`browser` 的 fuzz 只走控制通道，會要到那條通道，但不在上面送） | 每一種壞的請求有 `audio` 的測試，解不開的訊息有 `browser` 的 `audio_service` 的；沒有試的是任意的先後 | 審查；`audio` 不能 panic（clippy 的 `unwrap_used` 那幾條） | 加進 `compromised_renderer_fuzz.rs`，拿著那一端送做出來的 `AudioHostRequest` |
 
 ## 只做過手動確認
 
@@ -430,6 +432,10 @@
 ## 等價、不用處理的 mutation
 
 弄壞之後行為完全一樣，記在這裡免得重複追查。
+
+**聲音的通道的 renderer 那一端說 Browser 可以附 handle（`protocol` 的 `audio.rs` 的 `config` 的 `peer_may_attach`）**
+
+- 說不可以時也看不出：這條通道上 Browser 不建 region、不開管道，也不送有 handle 的訊息（`region_limit`、`ring_limit` 是 0）。照實寫它是哪一端，免得之後加了會附 handle 的訊息時收不下。
 
 **停下的導覽告訴發出它的 renderer（`browser` 的 `web_contents.rs` 的 `abort_navigation` 裡的 `begin.dropped()`）**
 

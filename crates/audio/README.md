@@ -1,6 +1,6 @@
 # `audio`
 
-Browser 側的聲音輸出（對應 Chromium 的 `media/audio/` 和 `services/audio/`）：每個 renderer 的每條 stream，各有自己的取樣率和聲道數，混成輸出裝置播的那一份。訊息在 `protocol::audio`。還沒有接到 `browser`。
+Browser 側的聲音輸出（對應 Chromium 的 `media/audio/` 和 `services/audio/`）：每個 renderer 的每條 stream，各有自己的取樣率和聲道數，混成輸出裝置播的那一份。訊息在 `protocol::audio`，和 renderer 接起來的是 `browser` 的 `AudioService`。
 
 ## 用法
 
@@ -9,11 +9,13 @@ let manager = Box::<CpalAudioManager>::default();
 let output = AudioOutputDevice::new(manager, move |client, event| {
     // 告訴那個 renderer（`AudioClientEvent`）。在混音的 thread 上，不能等。
 })?;
-output.request(client, request)?;   // 收到 `AudioHostRequest` 時；Err 是壞訊息
-output.forget_client(client);       // renderer 不在了
+let client = output.add_client(id, playing);   // 一個 renderer；`playing` 是它的 `Budget`
+client.request(request)?;                      // 收到 `AudioHostRequest` 時；Err 是壞訊息
+drop(client);                                  // renderer 不在了，它的聲音淡出
 ```
 
-- `AudioOutputDevice`：建一條 thread（`AudioOutputDevice`），沒有 stream 要播時睡著；丟掉它，thread 自己結束，不等它（它可能正在等當住的聲音系統）。`request` 可以在任何 thread 呼叫。
+- `AudioOutputDevice`：建一條 thread（`AudioOutputDevice`），沒有 stream 要播時睡著；丟掉它，thread 自己結束，不等它（它可能正在等當住的聲音系統）。在 macOS 和 Windows 上它一開始就提高自己的優先權（`ipc::platform::raise_thread_for_audio`）。
+- `AudioClient`：一個 renderer。可以在任何 thread 用；`AudioOutputDevice` 先丟掉的話，它的請求照收，沒有人聽得到。
 - `AudioManager`：開出 `AudioDevice`，也就是聲音從哪裡出去。`CpalAudioManager` 開系統的預設裝置；`FakeAudioManager` 開沒有人聽得到的，照時間消耗、把收到的交給一個函式，不要出聲時和測試用。
 
 ## 怎麼運作
@@ -26,7 +28,7 @@ output.forget_client(client);       // renderer 不在了
 - **暫停、拖曳、音量馬上算數**：只有已經交給裝置的那約 40 ms 改不了。
 - **來不及時**：剩 5 ms 還沒有下一段就開始淡出，這時來了就再轉大聲；沒來就停下、說 `Starved`，等有滿滿一段才再出聲。位置不前進，晚到的照用。
 - **時間**：`Playing` 說哪一個 frame 什麼時候出喇叭，renderer 照取樣率推算其他的；差超過 5 ms 才再說一次（裝置斷過、兩個時鐘走得不一樣快）。
-- **名額**：同時在播的每個 renderer 最多 64 條、全部 256 條，因為共用一條混音的 thread。沒有名額的說 `NoRoom`，一條都不要；有人暫停、播完或關掉時給等最久的（`Room`）。暫停的不佔名額，開著的最多 128 條（每一條留著兩段）。
+- **名額**：同時在播的每個 renderer 最多 64 條（呼叫的人給的 `Budget` 的上限，一條一個 `Charge`，所以誰用了多少讀得到）、全部 256 條，因為共用一條混音的 thread。沒有名額的說 `NoRoom`，一條都不要；有人暫停、播完或關掉時給等最久的（`Room`）。暫停的不佔名額，開著的最多 128 條（每一條留著兩段）。
 - 有東西要播才開裝置，沒有東西播了 5 秒之後才關掉。
 
 ## 裝置

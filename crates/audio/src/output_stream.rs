@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use base::budget::{Budget, Charge};
 use ipc::TimeTicks;
 use protocol::audio::{AudioClientEvent, AudioFormat, AudioStreamId, StopReason};
 
@@ -69,7 +70,7 @@ impl Ramp {
 }
 
 /// Whether a stream is among those that play.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum Place {
     /// It has nothing to play: it is paused, or over.
     None,
@@ -79,7 +80,14 @@ pub(crate) enum Place {
         /// The renderer knows.
         told: bool,
     },
-    Taken,
+    /// Of all there are, and of its renderer's: free again with this.
+    Taken { _charges: [Charge; 2] },
+}
+
+impl Place {
+    pub(crate) fn is_taken(&self) -> bool {
+        matches!(self, Self::Taken { .. })
+    }
 }
 
 #[derive(Debug)]
@@ -99,6 +107,8 @@ pub(crate) struct OutputStream {
     /// The renderer has it play.
     playing: bool,
     pub(crate) place: Place,
+    /// How many of its renderer's streams play.
+    playing_of_client: Arc<Budget>,
     /// All of it was played, and the renderer knows.
     over: bool,
     /// The volume the renderer set, and the way there.
@@ -122,6 +132,7 @@ impl OutputStream {
         format: AudioFormat,
         output_rate: u32,
         kernel: Option<Arc<Kernel>>,
+        playing_of_client: Arc<Budget>,
     ) -> Self {
         Self {
             id,
@@ -135,6 +146,7 @@ impl OutputStream {
             flushes: 0,
             playing: false,
             place: Place::None,
+            playing_of_client,
             over: false,
             level: 1.0,
             volume: Ramp::new(output_rate),
@@ -178,9 +190,23 @@ impl OutputStream {
     }
 
     fn want_place(&mut self, turn: u64) {
-        if self.playing && !self.over && self.place == Place::None {
+        if self.playing && !self.over && matches!(self.place, Place::None) {
             self.place = Place::Waiting { turn, told: false };
         }
+    }
+
+    /// Takes one of the places there are for `playing` streams, if there is
+    /// one, and one for its renderer's.
+    pub(crate) fn take_place(&mut self, playing: &Arc<Budget>) -> bool {
+        let of_all = playing.try_charge(1);
+        let Some(charges) = of_all
+            .and_then(|of_all| Ok([of_all, self.playing_of_client.try_charge(1)?]))
+            .ok()
+        else {
+            return false;
+        };
+        self.place = Place::Taken { _charges: charges };
+        true
     }
 
     /// What of its sound goes on, fading, is added to `tail`.
@@ -246,7 +272,7 @@ impl OutputStream {
 
     /// Asks for what it is about to need.
     pub(crate) fn ask(&mut self, tell: &mut impl FnMut(AudioClientEvent)) {
-        if self.place != Place::Taken || self.last {
+        if !self.place.is_taken() || self.last {
             return;
         }
         let frames = self.format.piece_frames();
@@ -277,7 +303,7 @@ impl OutputStream {
         if let Some((frame, frames)) = self.stops.take() {
             self.tell_stopped(frame, at, frames, StopReason::Paused, tell);
         }
-        if self.place != Place::Taken {
+        if !self.place.is_taken() {
             return;
         }
         if self.told.is_none() {

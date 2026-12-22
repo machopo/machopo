@@ -296,6 +296,7 @@ pub fn run_child_process(channel: Channel, script_engine: ScriptEngineFactory) -
         BrowserSender::over(link.clone()),
         script_engine,
     );
+    crate::render_thread::install_audio_output(&scheduler, BrowserSender::over(link.clone()));
     let (init, first) = mpsc::channel();
     let viz = VizChannel::new();
     io_handle.serve(
@@ -314,9 +315,7 @@ pub fn run_child_process(channel: Channel, script_engine: ScriptEngineFactory) -
         .name("Chrome_ChildIOThread".into())
         .spawn(move || io.run())
     else {
-        if let Some(bridge) = scheduler.port_bridge() {
-            bridge.close();
-        }
+        scheduler.close_ways_to_browser();
         return ChildExit::NotStarted;
     };
     // Said once the process reads its channel: whoever watches a renderer
@@ -371,11 +370,8 @@ pub fn run_child_process(channel: Channel, script_engine: ScriptEngineFactory) -
             tracing::warn!(left, "the renderer ends with what it posted not all pulled");
         }
     }
-    // Ensure the bridge drops its `BrowserSender` even if `ChildInit` never
-    // arrived or the main thread failed to spawn.
-    if let Some(bridge) = scheduler.port_bridge() {
-        bridge.close();
-    }
+    // Even if `ChildInit` never arrived or the main thread failed to spawn.
+    scheduler.close_ways_to_browser();
     // The renderer is over: the browser hears it by the channel.
     link.close();
     io_handle.stop();

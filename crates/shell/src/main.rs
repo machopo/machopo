@@ -58,7 +58,7 @@ usage: machopo [--ui-layout LAYOUT] [--ui-theme THEME] [--scale F] [--test-fonts
            [--num-raster-threads N] [--num-style-threads N]
            [--num-image-decode-threads N] [--user-data-dir DIR]
            [--use-mock-keychain] [--single-process | --process-per-tab] [--no-sandbox]
-           [--gpu-process | --in-process-gpu]
+           [--disable-audio-output] [--gpu-process | --in-process-gpu]
            [--gpu-watchdog-timeout-seconds N | --disable-gpu-watchdog]
            [--remote-debugging-port PORT [--remote-allow-origins ORIGINS]]
            [URL|PATH]
@@ -69,7 +69,7 @@ usage: machopo [--ui-layout LAYOUT] [--ui-theme THEME] [--scale F] [--test-fonts
            [--num-raster-threads N] [--num-style-threads N]
            [--num-image-decode-threads N] [--user-data-dir DIR]
            [--use-mock-keychain] [--single-process | --process-per-tab] [--no-sandbox]
-           [--gpu-process | --in-process-gpu]
+           [--disable-audio-output] [--gpu-process | --in-process-gpu]
            [--gpu-watchdog-timeout-seconds N | --disable-gpu-watchdog]
            [--remote-debugging-port PORT [--remote-allow-origins ORIGINS]]
 
@@ -233,6 +233,10 @@ Options:
                       instead of the operating system's credential store, as
                       Chromium's switch. For automated tests and environments
                       without a keyring service; do not use for real profiles.
+  --disable-audio-output
+                      Pages play as always, but nothing is heard, as
+                      Chromium's switch: the system's sound output isn't
+                      opened. With --headless it never is.
   --remote-debugging-port PORT
                       In a window or with --remote-debugging-pipe: serve the
                       DevTools protocol on 127.0.0.1:PORT (0: a free port),
@@ -358,6 +362,8 @@ struct Args {
     /// `--use-mock-keychain`: use a fixed in-memory key instead of the OS
     /// credential store for on-disk cookies.
     use_mock_keychain: bool,
+    /// `--disable-audio-output`: nothing is heard.
+    disable_audio_output: bool,
 }
 
 /// `--remote-debugging-pipe`, and the settings that go with it.
@@ -431,6 +437,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
     let mut blocked_loopback_ports = Vec::new();
     let mut user_data_dir = None;
     let mut use_mock_keychain = false;
+    let mut disable_audio_output = false;
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         // `--name=value`, as Chrome's switches are written (and the tools
@@ -507,6 +514,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
             }
             shell::gpu_watchdog::DISABLE_SWITCH => disable_gpu_watchdog = true,
             "--no-sandbox" => no_sandbox = true,
+            "--disable-audio-output" => disable_audio_output = true,
             "--allow-third-party-modules" => allow_third_party_modules = true,
             "--remote-debugging-pipe" => pipe = true,
             "--headless" => headless = true,
@@ -695,6 +703,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
         blocked_loopback_ports,
         user_data_dir,
         use_mock_keychain,
+        disable_audio_output,
         pipe: pipe.then_some(PipeArgs {
             headless,
             scale,
@@ -724,6 +733,16 @@ fn cookie_crypto_for(
         Some(browser::mock_cookie_crypto())
     } else {
         Some(browser::system_cookie_crypto())
+    }
+}
+
+/// What a window's pages are heard through: the system's sound output, unless
+/// `--disable-audio-output`.
+fn audio_service(disabled: bool) -> browser::AudioService {
+    if disabled {
+        browser::AudioService::silent()
+    } else {
+        browser::AudioService::new(Box::new(audio::CpalAudioManager::default()))
     }
 }
 
@@ -1125,6 +1144,7 @@ fn main() -> ExitCode {
             pipe: Some(pipe),
             remote_debugging: args.remote_debugging,
             profile,
+            audio: audio_service(args.disable_audio_output),
             scale: args.window_scale,
             gpu_process,
         }),
@@ -1164,6 +1184,7 @@ fn main() -> ExitCode {
             pipe: None,
             remote_debugging: args.remote_debugging,
             profile,
+            audio: audio_service(args.disable_audio_output),
             scale: args.window_scale,
             gpu_process,
         }),
@@ -1508,6 +1529,14 @@ mod tests {
             Some(std::env::current_dir().unwrap().join("profile"))
         );
         assert_eq!(profile_dir(&piped), Some(absolute));
+    }
+
+    #[test]
+    fn sound_comes_out_unless_told_otherwise() {
+        assert!(!run(&[]).disable_audio_output);
+        assert!(run(&["--disable-audio-output"]).disable_audio_output);
+        assert!(run(&["--remote-debugging-pipe", "--disable-audio-output"]).disable_audio_output);
+        assert!(help().contains("--disable-audio-output"));
     }
 
     /// Viz is a GPU process of its own or threads of machopo's as the

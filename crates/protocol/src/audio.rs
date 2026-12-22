@@ -1,6 +1,9 @@
 //! Sound a renderer has the browser play (Chromium's
 //! `media/mojo/mojom/audio_output_stream.mojom`, with the shared memory and
-//! the sync socket its samples go by), over a channel of its own.
+//! the sync socket its samples go by), over a channel of its own, which it
+//! asks for as it first plays any
+//! ([`RequestAudioChannel`](crate::renderer::RendererHostMsg::RequestAudioChannel)):
+//! on the one everything else goes by, it would wait behind that.
 //!
 //! The browser asks for sound as it is about to need it, a piece at a time
 //! ([`AudioClientEvent::Ask`]), so what hasn't been played stays in the
@@ -13,9 +16,18 @@
 use std::time::Duration;
 
 use ipc::TimeTicks;
+use ipc::core::channel::MAX_QUEUED_BYTES;
+use ipc::core::frame::HEADER_LEN;
+use ipc::endpoint::Config;
 use serde::{Deserialize, Serialize};
 
 use crate::{BoundedBigBuffer, MaxWireLen};
+
+/// The one destination at the browser's end: [`AudioHostRequest`].
+pub const TO_BROWSER: u32 = 0;
+
+/// The one destination at the renderer's end: [`AudioClientEvent`].
+pub const TO_RENDERER: u32 = 0;
 
 /// How much sound the browser asks for at once.
 pub const PIECE: Duration = Duration::from_millis(40);
@@ -33,6 +45,40 @@ pub const MAX_CHANNELS: u8 = 8;
 /// it paused first, and opens it again, from where it was, if it is to go
 /// on.
 pub const MAX_OPEN_STREAMS: usize = 128;
+
+/// The most of the browser's events that wait for a renderer to read them:
+/// past it, the renderer isn't reading, and is ended. The browser asks for no
+/// more than two pieces of a stream that aren't answered, and tells of it only
+/// what comes of an answer or a request; so a renderer that is stopped for a
+/// while has a few for each stream waiting, far from this many.
+const MAX_WAITING_FOR_RENDERER: usize = 128 * MAX_OPEN_STREAMS;
+
+/// How the browser's end of the channel is made (`browser`), and the
+/// renderer's. Samples go in the message: a piece is shorter than the smallest
+/// region there is, but for a few formats, whose pieces come seldom enough to
+/// be copied. So neither makes any; the browser, which is the end that may, is
+/// asked for one with each of those longer pieces, and gives none.
+pub const fn config(browser: bool) -> Config {
+    Config {
+        destinations: 1,
+        may_attach: browser,
+        peer_may_attach: !browser,
+        child_attaches_platform_handles: false,
+        peer_may_open_pipes: false,
+        region_limit: 0,
+        ring_limit: 0,
+        ring_spare: 0,
+        pulled_ring_limit: 0,
+        pulled_ring_spare: 0,
+        peer_region_limit: 0,
+        large_regions: None,
+        queue_limit: if browser {
+            MAX_WAITING_FOR_RENDERER * (HEADER_LEN + AudioClientEvent::MAX_WIRE_LEN)
+        } else {
+            MAX_QUEUED_BYTES
+        },
+    }
+}
 
 /// How long a sample is in a message: an `f32`, little-endian.
 pub const SAMPLE_BYTES: usize = size_of::<f32>();

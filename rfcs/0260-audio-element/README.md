@@ -82,9 +82,9 @@ machopo 的使用者看到的：分頁切到背景照樣播；換預設的喇叭
 | Thread | 在哪裡 | 做什麼 |
 | --- | --- | --- |
 | `Media` | renderer，一個在載入或播放的元素一條 | 讀資料（可以停下來等網路）、拆檔案、解碼，解好的先放著 |
-| 聲音的 thread | renderer，整個一條，有人要播時才建 | 讀聲音的通道，Browser 要時當場從解好的 PCM 拿一段給它。不碰 main thread，JS 卡住時照樣答 |
+| `AudioDeviceThread` | renderer，整個一條，有人要播時才建 | 讀聲音的通道，Browser 要時當場從解好的 PCM 拿一段給它。不碰 main thread，JS 卡住時照樣答 |
 | `AudioOutputDevice` | Browser，整個一條，有人要播時才建 | 時間到了就向每條 stream 要 PCM、轉取樣率、混音，寫進給系統的 ring |
-| 讀聲音的通道的 thread | Browser，整個一條，同時建 | 檢查 renderer 答的，放到那條 stream |
+| `AudioIOThread` | Browser，整個一條，同時建 | 檢查 renderer 答的，放到那條 stream |
 | 系統的 callback | Browser，`cpal` 或系統建的 | 只從 ring 複製出去，不拿鎖、不配置記憶體 |
 
 Windows 和 macOS 上，`Media` 以外的這幾條都提高優先權，拿不到就記一筆、照一般的播（已決定的事項第 6 條）。所以它們只做很短的事：解碼留在 `Media`，讀聲音的通道不能用讀別的訊息的那條 IO thread（`Chrome_IOThread`、`Chrome_ChildIOThread`）。
@@ -272,7 +272,7 @@ F（[RFC 0259](../0259-ffmpeg-decoders/README.md)）的 crate 只做「一包壓
    - 為什麼 40 ms：Linux 上最忙的時候最慢 17 ms，還有一倍的餘裕，不用高優先權。Chromium 放音樂時是 20 ms 左右，它有高優先權的 thread。
    - 為什麼 Windows 和 macOS 要提高優先權：原本三個平台都要等 Web Audio，那時只在 Linux 上量過。Windows 上忙的 thread 是核心的三倍時，5 次裡有 4 次來不及（26% 到 50% 的段）；macOS 上忙的 thread 剛好和核心一樣多時都來得及，但是最慢的到 39.8 ms，編譯程式時就是這樣。原型還沒有 sandbox 和真的解碼，接上之後只會更慢。提高之後最慢 3.4 ms（Windows）和 0.11 ms（macOS），兩個都不用權限。Chromium 和 Firefox 一般的播放也提高，兩邊的 thread 都是（`details.md` 的「三家怎麼把聲音交過去」）。
    - 提高哪些：Browser 混音的和讀聲音的通道的、renderer 的聲音的 thread（原型裡讀和答是兩條，做的時候合成一條）。只提高要和答的不夠，Linux 上量過。Windows 上再打開 `cpal` 的 `realtime`，它的 callback 預設是一般的優先權。
-   - 用什麼提高，做的時候定。先看 Firefox 的 `audio_thread_priority`：兩個平台同一個呼叫，我們不用寫 `unsafe`，`cpal` 的 `realtime` 用的也是它。它在 Windows 上是向系統登記成「Audio」，原型量的是直接設優先權，要再量一次。
+   - 用什麼提高（2026-12-23，1h 定的）：我們自己寫，放在 `ipc::platform`（`raise_thread_for_audio`），照原型量過的設：macOS 是 `THREAD_TIME_CONSTRAINT_POLICY`（每 10 ms 用 1 ms、3 ms 內做完），Windows 是 `SetThreadPriority` 的 `TIME_CRITICAL`，Chromium 在 Windows 上也是這個。兩個平台合起來三處 `unsafe`。原本想用 Firefox 的 `audio_thread_priority`，看過它的程式之後不用：在 macOS 上它把期限設成一整段、要一半的 CPU，不是量過的那一種；在 Windows 上它要載入 `avrt.dll`、向系統登記成「Audio」，sandbox 裡的 renderer 不一定做得到。`cpal` 的 `realtime` 在 Windows 上還是帶著它，只給 `cpal` 的 callback 用。
    - Linux 為什麼等 Web Audio：40 ms 一段不需要，10 ms 的才需要。sandbox 裡的 renderer 不能自己提高，要由 Browser 請 `rtkit`；`rtkit` 對每個使用者有名額，會拒絕（原型碰到過），所以做了也不能靠它。那時先試 nice -11（10 ms 一段最忙時最慢 8.5 ms）：即時的要先替整個 process 設 CPU 時間的上限，超過時系統會結束那個 process。
    - 1h 接起來之後，在 Windows 和 macOS 上再量一次：有 sandbox、真的解碼，忙的 thread 是核心的一倍和三倍。sandbox 裡的 renderer 能不能提高自己的優先權也在那時確認。
    - 不選 Chromium 的 `SyncSocket`（兩邊的 thread 直接叫醒對方）：快不到 1 ms，要另外寫三個平台的原語和 `unsafe`。

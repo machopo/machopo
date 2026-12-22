@@ -169,6 +169,14 @@ pub enum BadMessageReason {
     /// process keeps for it: the GPU process, which ends the channel,
     /// tells.
     NotReadingViz,
+    /// The channel for its sound asked for twice.
+    SecondAudioChannel,
+    /// What it asked of its sound makes no sense, or it sent sound that it
+    /// wasn't asked for.
+    AudioRequest(audio::BadAudioRequest),
+    /// It didn't read what the browser told it of its sound, past what the
+    /// channel for that keeps for it.
+    NotReadingAudio,
     /// A message from a renderer bound to a local root not hosted by that
     /// renderer (or unbound for a local-root-level message).
     UnknownLocalRoot,
@@ -443,6 +451,18 @@ impl BadMessageReason {
                 check: "the renderer's IO thread reads its channel to the GPU process as it does its channel to the browser, whatever its other threads do, and posts each message on; TO_RENDERER_QUEUE_LIMIT holds 65536 BeginFrames, eighteen minutes of one sink's at 60 Hz, and ten seconds of the longest that name its videos",
                 test: "crates/viz/src/viz_main.rs; crates/protocol/src/frame_sink_channel.rs",
             },
+            Self::SecondAudioChannel => BadMessageGuard::SenderChecked {
+                check: "renderer::audio_output::AudioOutput has the way to ask by only until it asked",
+                test: "crates/renderer/src/audio_output.rs; crates/browser/tests/it/audio_output.rs",
+            },
+            Self::AudioRequest(_) => BadMessageGuard::SenderChecked {
+                check: "renderer::audio_output::AudioStream opens each stream once under a number of its own, no more than MAX_OPEN_STREAMS, of a format AudioFormat::check takes, clamps the volume, and answers each Ask once, in order, with as many frames as it says",
+                test: "crates/renderer/src/audio_output.rs; crates/browser/tests/it/audio_output.rs; crates/audio/src/output_device/tests.rs",
+            },
+            Self::NotReadingAudio => BadMessageGuard::SenderChecked {
+                check: "the renderer reads the channel on a thread that does nothing else but answer; the browser has no more than two pieces of a stream unanswered, and protocol::audio's config keeps 16384 events for it, 128 for each stream it may have open",
+                test: "crates/browser/tests/it/audio_output.rs; crates/audio/src/output_device/tests.rs",
+            },
             Self::UnknownFrameSink => BadMessageGuard::SenderChecked {
                 check: "the browser tells Viz SinkGrant::Own of each FrameSinkId before CreateLocalRoot/NewWindowCreated, on the way the renderer's messages to Viz take after it, and SinkGrant::Retire on local-root release (Viz silently drops in-flight messages for it) until AckFrameLifecycleEpoch after CompositorTask::Shutdown reclaims it",
                 test: "crates/renderer/src/render_thread.rs; crates/compositor/src/proxy_main.rs; crates/viz/src/sink_auth.rs; crates/browser/tests/it/renderer_process.rs",
@@ -551,6 +571,9 @@ impl BadMessageReason {
             Self::SharedImagesPastLimit => "SharedImagesPastLimit",
             Self::FrameSinkChannel => "FrameSinkChannel",
             Self::NotReadingViz => "NotReadingViz",
+            Self::SecondAudioChannel => "SecondAudioChannel",
+            Self::AudioRequest(_) => "AudioRequest",
+            Self::NotReadingAudio => "NotReadingAudio",
             Self::UnknownLocalRoot => "UnknownLocalRoot",
             Self::ProcessLockMismatch => "ProcessLockMismatch",
             Self::PostMessageInvalidSourceOrigin => "PostMessageInvalidSourceOrigin",
@@ -622,6 +645,9 @@ mod tests {
         BadMessageReason::SharedImagesPastLimit,
         BadMessageReason::FrameSinkChannel,
         BadMessageReason::NotReadingViz,
+        BadMessageReason::SecondAudioChannel,
+        BadMessageReason::AudioRequest(audio::BadAudioRequest::NoStream),
+        BadMessageReason::NotReadingAudio,
         BadMessageReason::UnknownLocalRoot,
         BadMessageReason::ProcessLockMismatch,
         BadMessageReason::PostMessageInvalidSourceOrigin,

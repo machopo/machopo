@@ -19,7 +19,9 @@ use base::AtomicSequenceNumber;
 use base::sequence_manager::{QueuePriority, SequenceManager, Spec};
 use compositor::{CompositorReceiver, CompositorSender, ToMainThread};
 use dom_api::{DevToolsInterrupter, DevToolsQueued, PlatformTaskPriority};
+use ipc::channel_end::ChannelEnd;
 use ipc::data_pipe::Consumer;
+use ipc::platform::Channel;
 use protocol::control_channel::{ChannelLink, SendError, send_over, to_renderer};
 use protocol::message_name::Named;
 use protocol::network::ResponseHead;
@@ -380,6 +382,9 @@ pub struct MainThreadScheduler {
     /// the renderer starts. The router's messages go to it as they arrive,
     /// on whichever thread that is, not through the main thread.
     ports: OnceLock<Arc<crate::port_bridge::PortBridge>>,
+    /// What the renderer has played: set once, as it starts. The channel for
+    /// it goes to it as it arrives, as the ports' messages do to theirs.
+    audio: OnceLock<crate::AudioOutput>,
     /// The workers' threads, by token, while they run: what the browser
     /// answers one (its script, its loads) goes there, not through the main
     /// thread (Chromium gives each worker its own pipes to the browser, bound
@@ -1186,6 +1191,28 @@ impl MainThreadScheduler {
         self.ports.get()
     }
 
+    pub(crate) fn set_audio_output(&self, audio: crate::AudioOutput) {
+        if self.audio.set(audio).is_err() {
+            tracing::warn!("the scheduler has an audio output already");
+        }
+    }
+
+    pub(crate) fn audio_output(&self) -> Option<&crate::AudioOutput> {
+        self.audio.get()
+    }
+
+    /// The renderer ends: nothing that is the scheduler's keeps the way to
+    /// the browser, which waits for the last of them to go. (Those who send
+    /// the renderer messages keep the scheduler.)
+    pub(crate) fn close_ways_to_browser(&self) {
+        if let Some(bridge) = self.port_bridge() {
+            bridge.close();
+        }
+        if let Some(audio) = self.audio_output() {
+            audio.close();
+        }
+    }
+
     pub(crate) fn set_interrupter(&self, interrupter: DevToolsInterrupter) {
         if self.interrupter.set(interrupter).is_err() {
             tracing::warn!("the scheduler has an interrupter already");
@@ -1303,6 +1330,19 @@ impl RendererSender {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// Another channel between the browser and this renderer, for what
+    /// isn't to wait behind what the first carries: the browser's end, and
+    /// the renderer's, to be sent to it. A renderer in the browser's process
+    /// has one too, and does with it what one in its own does. `None` when
+    /// the system gives none.
+    pub fn second_channel(&self) -> Option<(Channel, ChannelEnd<Channel>)> {
+        match &self.0 {
+            Way::Local(_) => ipc::platform::channel_to_self(),
+            Way::Channel(link) => link.channel_to_peer(),
+            Way::Refusing => None,
         }
     }
 
@@ -1431,6 +1471,12 @@ impl RendererSender {
                 scheduler.bodies.close();
                 scheduler.relays.close();
                 RendererMsg::Shutdown
+            }
+            RendererMsg::AudioChannel { end } => {
+                if let Some(audio) = scheduler.audio_output() {
+                    audio.connected(end);
+                }
+                return Ok(());
             }
             RendererMsg::RelayContent { id, pipe } => {
                 let released = match pipe {
@@ -1829,6 +1875,12 @@ impl RendererReceiver {
         self.scheduler.close();
     }
 
+    /// What the browser says of the renderer's sound goes to `audio`, for
+    /// tests that stand in for a renderer.
+    pub fn set_audio_output_for_testing(&self, audio: crate::AudioOutput) {
+        self.scheduler.set_audio_output(audio);
+    }
+
     /// The call numbered `request_id` waits for its answer, as the main
     /// thread's do from before they are sent, for tests that stand in for a
     /// renderer: an answer to a call no thread waits for is dropped.
@@ -1918,6 +1970,66 @@ mod tests {
     /// A message whose contents come after it is held where it arrives,
     /// with what comes after it for the same window, and handed on whole
     /// as the last of its pipe is written.
+    /// It takes the channel where the browser sends it from, whatever the main
+    /// thread does.
+    #[test]
+    fn the_channel_for_sound_goes_to_the_audio_output_not_the_main_thread() {
+        struct Silence(std::sync::mpsc::Sender<crate::AudioEvent>);
+        impl crate::AudioSource for Silence {
+            fn render(&self, _: u32, _: &mut Vec<f32>) -> crate::Rendered {
+                crate::Rendered::NotYet
+            }
+            fn event(&self, event: crate::AudioEvent) {
+                self.0.send(event).unwrap();
+            }
+        }
+        let (sender, _compositor, receiver) = channel();
+        // With no output to take it, it is let go of.
+        let channel = |end| RendererMsg::AudioChannel { end };
+        sender.send(None, channel(None)).unwrap();
+
+        let (to_browser, from_renderer) = crossbeam_channel::unbounded();
+        crate::render_thread::install_audio_output(&receiver.scheduler, to_browser.into());
+        let output = receiver.scheduler.audio_output().unwrap();
+        let (hears, heard) = std::sync::mpsc::channel();
+        let format = protocol::audio::AudioFormat {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let stream = output.open(format, Arc::new(Silence(hears))).unwrap();
+        assert!(stream.play());
+        assert!(from_renderer.try_recv().is_ok());
+        sender.send(None, channel(None)).unwrap();
+        assert_eq!(heard.try_recv(), Ok(crate::AudioEvent::NoRoom));
+        assert!(!receiver.scheduler.has_task(TaskQueues::ALL));
+    }
+
+    /// Those who send the renderer messages keep its scheduler, so what is the
+    /// scheduler's keeps no way to the browser once the renderer has ended.
+    #[test]
+    fn a_renderer_that_ends_keeps_no_way_to_the_browser() {
+        let (_sender, _compositor, receiver) = channel();
+        let (to_browser, from_renderer) = crossbeam_channel::unbounded();
+        let scheduler = &receiver.scheduler;
+        let engine = crate::ScriptEngineFactory {
+            engine: |_| unreachable!("no document"),
+            wasm_engine: None,
+            worker_engine: None,
+            message_codec: None,
+        };
+        crate::render_thread::install_port_bridge(scheduler, to_browser.clone().into(), engine);
+        crate::render_thread::install_audio_output(scheduler, to_browser.into());
+        assert_eq!(
+            from_renderer.try_recv().unwrap_err(),
+            crossbeam_channel::TryRecvError::Empty
+        );
+        scheduler.close_ways_to_browser();
+        assert_eq!(
+            from_renderer.try_recv().unwrap_err(),
+            crossbeam_channel::TryRecvError::Disconnected
+        );
+    }
+
     #[test]
     fn a_message_whose_contents_come_after_it_is_handed_on_whole_with_what_followed() {
         let (to_main, _to_compositor, receiver) = crate::channel();

@@ -264,7 +264,9 @@ pub fn run(pipe: Pipe, options: Options) -> Result<(), String> {
             caret_blink_interval: None,
             hide_scrollbars: options.hide_scrollbars,
             profile: options.profile,
-            // Headless: the output is the screen.
+            // Headless: nobody listens, as nobody looks.
+            audio: browser::AudioService::silent(),
+            // The output is the screen.
             screen: None,
         },
         size,

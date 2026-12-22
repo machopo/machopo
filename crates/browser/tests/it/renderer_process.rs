@@ -148,6 +148,9 @@ fn child() {
         }
         Some("told its grants again") => ends_with_its_grants_again(),
         Some("told what its videos show") => ends_with_what_its_video_shows(),
+        Some("a renderer that plays") => crate::audio_output::plays(),
+        Some("sound nobody asked for") => crate::audio_output::sends_what_nobody_asked_for(),
+        Some("a second channel for its sound") => crate::audio_output::asks_twice(),
         Some("an unknown frame sink") => {
             let msg = frame_sink_msg("a frame that can be right");
             rogue(|link| {
@@ -404,7 +407,7 @@ pub(crate) fn as_a_process() -> RendererLauncher {
 }
 
 /// Starts this test binary again as what `role` says ([`child`]).
-fn launching(role: &'static str) -> RendererLauncher {
+pub(crate) fn launching(role: &'static str) -> RendererLauncher {
     launching_in(role, None)
 }
 
@@ -1011,7 +1014,7 @@ fn a_renderer_process_that_hangs_crashes_when_told_to() {
 
 /// What the tab is told was wrong with what its renderer sent: the tab
 /// ends the renderer for it, as an embedder has it do.
-fn bad_message_of(
+pub(crate) fn bad_message_of(
     web_contents: &mut TestTab,
     host_rx: &crossbeam_channel::Receiver<browser::ContentsEvent>,
 ) -> browser::BadMessageReason {

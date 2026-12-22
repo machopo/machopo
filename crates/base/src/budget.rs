@@ -1,13 +1,13 @@
-//! A budget of bytes, shared by the threads that charge it: what is charged
-//! is a [`Charge`], which gives its bytes back as it is dropped, so nothing
-//! charged is given back twice or forgotten while the charge lives. The
-//! budget remembers the most it had in use at once, for a reader to compare
-//! with its limit.
+//! A budget of bytes, or of anything else that is counted, shared by the
+//! threads that charge it: what is charged is a [`Charge`], which gives it
+//! back as it is dropped, so nothing charged is given back twice or forgotten
+//! while the charge lives. The budget remembers the most it had in use at
+//! once, for a reader to compare with its limit.
 //!
-//! The browser keeps one for each thing it holds for a renderer (what it
-//! has of a body and not yet sent it, the blobs it keeps): Chromium has no
-//! such budget for a renderer (its loads stream, and its blobs have one
-//! limit for the browser, `storage::BlobMemoryController`).
+//! The browser keeps one for each thing it holds for a renderer (the blobs
+//! it keeps, the sounds it plays): Chromium has no such budget for a renderer
+//! (its loads stream, and its blobs have one limit for the browser,
+//! `storage::BlobMemoryController`).
 
 use std::fmt;
 use std::sync::Arc;
@@ -112,7 +112,7 @@ impl fmt::Debug for Budget {
 }
 
 /// What is charged to a [`Budget`], until it is dropped.
-#[must_use = "a charge dropped gives its bytes back at once"]
+#[must_use = "a charge dropped gives back what it charged at once"]
 pub struct Charge {
     budget: Arc<Budget>,
     amount: u64,

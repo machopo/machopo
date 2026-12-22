@@ -8,3 +8,4 @@ pub mod memory;
 pub mod message;
 pub mod port;
 pub mod rendezvous;
+pub(crate) mod thread;

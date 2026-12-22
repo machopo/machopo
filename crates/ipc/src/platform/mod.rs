@@ -23,11 +23,15 @@
 //! starts it hands them over with [`spawn_with_pipe`], or as Chrome's
 //! clients do, and it takes them with [`inherited_pipe`].
 //!
-//! Beside the channel, two things of the system's that the rest asks
+//! Beside the channel, three things of the system's that the rest asks
 //! for: how much a disk has free ([`available_disk_space`], for the HTTP
-//! cache's size) and how much memory the machine has
-//! ([`amount_of_physical_memory`], for the GPU's budgets), system calls
-//! like the others, in the one place that makes them.
+//! cache's size), how much memory the machine has
+//! ([`amount_of_physical_memory`], for the GPU's budgets), and that a
+//! thread be run in time for sound ([`raise_thread_for_audio`]), system
+//! calls like the others, in the one place that makes them.
+
+use crate::channel_end::ChannelEnd;
+use crate::endpoint::Platform;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -57,6 +61,53 @@ pub use windows::channel::{
     Channel, child_gone, inherited, inherited_file, spawn, spawn_handing, spawn_in,
     spawn_reading_errors,
 };
+
+/// A new channel, both ends of which are in this process: this end, the one
+/// that attaches handles, and the other, as it is on its way to a peer. For
+/// a peer that is threads of this process where another is a process of its
+/// own, and has a channel made to it by
+/// [`Link::channel_to_peer`](crate::endpoint::Link::channel_to_peer): the two
+/// are then the same from there on. `None` when the system gives none.
+pub fn channel_to_self() -> Option<(Channel, ChannelEnd<Channel>)> {
+    let (ours, theirs) = Channel::new_ends()?;
+    Some((Channel::channel(ours), ChannelEnd::new(theirs)))
+}
+
+/// Has the calling thread, from now on, run as soon as it is woken, whatever
+/// else the machine does (Chromium's `ThreadType::kRealtimeAudio`): one that
+/// sound waits for. It is to do little each time, as others wait for it then.
+///
+/// Where the system doesn't let it, which is said, the thread goes on as it
+/// was: sound breaks when the machine is very busy. On Linux nothing is done:
+/// its threads are in time as they are for what the browser asks for at once,
+/// and raising one of a renderer's, from its sandbox, takes another process
+/// (`rtkit`), which may refuse.
+pub fn raise_thread_for_audio() {
+    #[cfg(target_os = "macos")]
+    let raised = macos::thread::raise_for_audio();
+    #[cfg(windows)]
+    let raised = windows::thread::raise_for_audio();
+    #[cfg(any(target_os = "macos", windows))]
+    if !raised {
+        tracing::warn!(
+            thread = std::thread::current().name(),
+            "a thread for sound has no more than the usual priority"
+        );
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", windows)))]
+mod tests {
+    /// Any thread may: it takes no rights.
+    #[test]
+    fn a_thread_is_raised_for_audio() {
+        #[cfg(target_os = "macos")]
+        use super::macos::thread::raise_for_audio;
+        #[cfg(windows)]
+        use super::windows::thread::raise_for_audio;
+        assert!(std::thread::spawn(raise_for_audio).join().unwrap());
+    }
+}
 
 /// A child [`spawn`] started: the standard library's, but on Windows,
 /// where a child is started here with what the standard library can't

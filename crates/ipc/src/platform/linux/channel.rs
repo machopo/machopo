@@ -231,6 +231,14 @@ impl Channel {
         let (one, other) = UnixStream::pair()?;
         Ok((Self::new(one.into()), Self::new(other.into())))
     }
+
+    /// The two ends of a new channel, whoever they are for: a socket has no
+    /// name, and nothing of its two peers goes in it. Both close-on-exec,
+    /// as `pair` makes them.
+    pub(crate) fn new_ends() -> Option<(OwnedFd, OwnedFd)> {
+        let (attaching, plain) = UnixStream::pair().ok()?;
+        Some((attaching.into(), plain.into()))
+    }
 }
 
 impl Transport for Channel {
@@ -317,11 +325,8 @@ impl Platform for Channel {
         Some(handle.into())
     }
 
-    // A socket has no name: nothing of the two peers' goes in it. Both
-    // close-on-exec, as `pair` makes them.
     fn ends(&self, _other: &Self) -> Option<(OwnedFd, OwnedFd)> {
-        let (attaching, plain) = UnixStream::pair().ok()?;
-        Some((attaching.into(), plain.into()))
+        Self::new_ends()
     }
 
     // The descriptor crosses as it is, and is closed here once written.

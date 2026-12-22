@@ -1008,10 +1008,15 @@ UNBOUNDED_CHANNEL_CALL = re.compile(
 # Known cross-process channel / endpoint creation sites outside `crates/ipc/`.
 # New cross-process channels must go through review and be registered here.
 CROSS_PROCESS_CHANNELS_ALLOWED = {
+    # A renderer's sound has a channel of its own, so that it waits for nothing
+    # else that is on its way: the browser's end, and the thread that reads them.
+    "crates/browser/src/audio_service.rs": 2,
     "crates/browser/src/child_process_launcher.rs": 2,
     # The GPU process's channel, served by the browser's IO thread.
     "crates/browser/src/gpu_host.rs": 1,
     "crates/browser/src/render_process_host.rs": 2,
+    # The renderer's end of its sound's channel, and the thread that answers it.
+    "crates/renderer/src/audio_output.rs": 2,
     # The channel to the browser and its IO thread, and with Viz in a GPU
     # process the channel there, which the browser makes and hands it.
     "crates/renderer/src/child_process.rs": 3,

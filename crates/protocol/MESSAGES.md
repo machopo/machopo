@@ -8,9 +8,9 @@
 
 | 頂層 Enum | 方向 | 變體數 | 非預設標註數 | 含舊無界欄位 |
 | --- | --- | ---: | ---: | ---: |
-| `RendererMsg` | Browser -> Renderer | 85 | 53 | 20 |
+| `RendererMsg` | Browser -> Renderer | 86 | 54 | 20 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 5 | 2 | 1 |
-| `RendererHostMsg` | Renderer -> Browser | 101 | 65 | 18 |
+| `RendererHostMsg` | Renderer -> Browser | 102 | 66 | 18 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 7 | 3 | 0 |
 | `VizHostMsg` | Viz -> Browser | 9 | 4 | 0 |
 | `ToGpu` | Browser -> GPU process | 8 | 2 | 0 |
@@ -41,6 +41,7 @@
 | `PortMessage` | `bounded(66MiB)` | — | — | browser->renderer |
 | `PortClosed` | `fixed` | — | — | — |
 | `RelayContent` | `pipe` | — | — | browser->renderer |
+| `AudioChannel` | `fixed` | for RendererHostMsg::RequestAudioChannel | — | browser->renderer |
 | `PortReleased` | `fixed` | — | — | — |
 | `PortLane` | `fixed` | — | — | — |
 | `UpdateOpener` | `fixed` | — | — | — |
@@ -236,6 +237,7 @@
 | `SynchronizeChildVisualProperties` | `fixed` | — | — | — |
 | `ReportDelivered` | `fixed` | for RendererMsg::DeliverReport | — | renderer-scope |
 | `QueueReport` | `bounded(24KiB)` | — | — | loader-origin |
+| `RequestAudioChannel` | `fixed` | RendererMsg::AudioChannel | audio-client | renderer-scope |
 | `RendererGone` | `fixed` | — | — | — |
 | `RequestFailed` | `fixed` | for any RendererMsg request, in its answer's place | — | renderer-scope |
 

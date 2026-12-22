@@ -2363,6 +2363,7 @@ impl RenderProcessHost {
         let broadcast_channels = partition.broadcast_channels().clone();
         let host_broadcast_channels = broadcast_channels.clone();
         let relays = partition.relays().clone();
+        let audio = partition.audio().clone();
         let file_access = Arc::new(AtomicBool::new(false));
         let devtools_commanded = Arc::new(AtomicBool::new(false));
         let devtools_sessions = Arc::new(DevToolsSessionCounter::default());
@@ -2425,7 +2426,9 @@ impl RenderProcessHost {
                 budget: budget.clone(),
                 loaders: loaders.clone(),
                 names: names.clone(),
-                forward: Box::new(move |msg| {
+                audio,
+                audio_asked: false,
+                forward: Arc::new(move |msg| {
                     // What passes is read under the lock `let_go` takes, so
                     // nothing passed comes after the going it posts.
                     let cb = forward_cb.lock().unwrap_or_else(PoisonError::into_inner);
@@ -4632,8 +4635,13 @@ struct IoThreadHost {
     /// The partition's `BroadcastChannel` broker, handled directly on the IO
     /// thread without hopping through the UI thread.
     broadcast_channels: crate::broadcast_channel::BroadcastChannelService,
-    /// To the UI thread: a message, or why one was bad.
-    forward: Box<dyn Fn(Result<Routed<RendererHostMsg>, BadMessageReason>) + Send>,
+    /// What the renderer's sound goes to.
+    audio: crate::AudioService,
+    /// It asked for the channel for that, which it does once.
+    audio_asked: bool,
+    /// To the UI thread: a message, or why one was bad. Shared with the
+    /// thread that reads the renderer's sound, which may find one bad too.
+    forward: Arc<dyn Fn(Result<Routed<RendererHostMsg>, BadMessageReason>) + Send + Sync>,
     /// The renderer's loads still loading.
     loads: Loads,
     /// Per-renderer WebSocket host (`services/network/websocket.cc`).
@@ -4653,6 +4661,45 @@ impl Drop for IoThreadHost {
 impl IoThreadHost {
     fn forward_on(&self, routed: Routed<RendererHostMsg>) {
         (self.forward)(Ok(routed));
+    }
+
+    /// Gives the renderer the channel its sound goes by, or says there is
+    /// none to be had.
+    fn open_audio_channel(&mut self) {
+        if std::mem::replace(&mut self.audio_asked, true) {
+            return (self.forward)(Err(BadMessageReason::SecondAudioChannel));
+        }
+        let answer = |end| {
+            self.to_renderer
+                .send(None, RendererMsg::AudioChannel { end })
+        };
+        let channel = self
+            .audio
+            .start()
+            .then(|| self.to_renderer.second_channel());
+        // The browser's end is served once the other is on its way: one that
+        // couldn't be sent leaves nothing behind.
+        if let Some((ours, theirs)) = channel.flatten() {
+            match answer(Some(theirs)) {
+                Ok(()) => {
+                    let forward = Arc::clone(&self.forward);
+                    return self.audio.connect(
+                        RendererId(self.renderer_id),
+                        ours,
+                        Arc::clone(&self.budget.playing_sounds),
+                        move |reason| forward(Err(reason)),
+                    );
+                }
+                Err(SendError::Refused) => {}
+                Err(SendError::Gone) => return,
+            }
+        }
+        tracing::warn!(renderer = self.renderer_id, "no channel for its sound");
+        match answer(None) {
+            // It has gone, or the message is refused, which it is too short
+            // to be.
+            Ok(()) | Err(SendError::Gone | SendError::Refused) => {}
+        }
     }
 
     /// The question `request_id` of the system's fonts, to the font
@@ -4822,6 +4869,7 @@ impl IoThreadHost {
             RendererHostMsg::PortReleaseDone { port } => {
                 return self.route_port(|router| router.given_back(renderer, port));
             }
+            RendererHostMsg::RequestAudioChannel => return self.open_audio_channel(),
             // Of whatever port: the request's number says what it answers.
             RendererHostMsg::PortLaneLeft {
                 browser_request_id, ..
@@ -8629,7 +8677,9 @@ pub(crate) mod tests {
             budget: RendererBudget::new(),
             loaders: Arc::new(Mutex::new(loaders())),
             names: crate::name_changes::NameChanges::default(),
-            forward: Box::new(move |msg| {
+            audio: crate::AudioService::silent(),
+            audio_asked: false,
+            forward: Arc::new(move |msg| {
                 let _ = forward.send(msg);
             }),
             loads: Loads::default(),
@@ -8637,6 +8687,118 @@ pub(crate) mod tests {
             workers: HashMap::new(),
         };
         (host, forwarded, from_browser)
+    }
+
+    /// Sound that never ends, and what becomes of it.
+    struct Steady(std::sync::mpsc::Sender<renderer::AudioEvent>);
+
+    impl renderer::AudioSource for Steady {
+        fn render(&self, frames: u32, samples: &mut Vec<f32>) -> renderer::Rendered {
+            samples.resize(frames as usize, 0.5);
+            renderer::Rendered::All
+        }
+
+        fn event(&self, event: renderer::AudioEvent) {
+            let _ = self.0.send(event);
+        }
+    }
+
+    /// A renderer in the browser's process has the channel one in its own has.
+    #[test]
+    fn a_renderer_in_this_process_plays_over_a_channel_it_asks_for_once() {
+        let (mut host, forwarded, from_browser) = io_thread_host();
+        let (heard_sender, heard) = std::sync::mpsc::sync_channel(1);
+        let listener = move |frames: &[audio::StereoFrame]| {
+            if frames.contains(&[0.5; 2]) {
+                let _ = heard_sender.try_send(());
+            }
+        };
+        host.audio =
+            crate::AudioService::new(Box::new(audio::FakeAudioManager::new(48_000, listener)));
+
+        let (to_browser, from_renderer) = crossbeam_channel::unbounded();
+        let output = renderer::AudioOutput::new(to_browser.into());
+        from_browser.set_audio_output_for_testing(output.clone());
+        let (events, becomes) = std::sync::mpsc::channel();
+        let format = protocol::audio::AudioFormat {
+            sample_rate: 48_000,
+            channels: 1,
+        };
+        let stream = output.open(format, Arc::new(Steady(events))).unwrap();
+        assert!(stream.play());
+        host.on_message(from_renderer.try_recv().unwrap());
+        heard.recv().unwrap();
+        assert!(matches!(
+            becomes.recv(),
+            Ok(renderer::AudioEvent::Playing { frame: 0, .. })
+        ));
+        assert_eq!(host.budget.playing_sounds.used(), 1);
+        // It isn't the main thread's, nor the UI thread's.
+        assert!(from_browser.drain_browser_messages_for_testing().is_empty());
+        assert!(forwarded.try_recv().is_err());
+
+        host.on_message(routed(RendererHostMsg::RequestAudioChannel));
+        assert_eq!(
+            forwarded.try_recv().unwrap().unwrap_err(),
+            BadMessageReason::SecondAudioChannel
+        );
+    }
+
+    #[test]
+    fn a_renderer_there_is_no_channel_for_is_told() {
+        let (mut host, forwarded, from_browser) = io_thread_host();
+        host.audio = crate::AudioService::failed();
+        let (to_browser, from_renderer) = crossbeam_channel::unbounded();
+        let output = renderer::AudioOutput::new(to_browser.into());
+        from_browser.set_audio_output_for_testing(output.clone());
+        let (events, becomes) = std::sync::mpsc::channel();
+        let format = protocol::audio::AudioFormat {
+            sample_rate: 48_000,
+            channels: 1,
+        };
+        let stream = output.open(format, Arc::new(Steady(events))).unwrap();
+        assert!(stream.play());
+        host.on_message(from_renderer.try_recv().unwrap());
+        assert_eq!(becomes.try_recv(), Ok(renderer::AudioEvent::NoRoom));
+        assert!(forwarded.try_recv().is_err());
+    }
+
+    /// What is wrong with its sound is told as what is wrong with any message,
+    /// from the thread that reads that.
+    #[test]
+    fn a_renderers_sound_that_is_wrong_is_a_bad_message() {
+        let (mut host, forwarded, from_browser) = io_thread_host();
+        let (to_browser, _from_renderer) = crossbeam_channel::unbounded();
+        from_browser.set_audio_output_for_testing(renderer::AudioOutput::new(to_browser.into()));
+        host.on_message(routed(RendererHostMsg::RequestAudioChannel));
+        assert!(forwarded.try_recv().is_err());
+        // The output hadn't asked, so it let go of its end, which is no
+        // renderer's fault.
+        host.on_message(routed(RendererHostMsg::RequestAudioChannel));
+        assert_eq!(
+            forwarded.try_recv().unwrap().unwrap_err(),
+            BadMessageReason::SecondAudioChannel
+        );
+
+        let (host, forwarded, _from_browser) = io_thread_host();
+        assert!(host.audio.start());
+        let (ours, theirs) = ipc::platform::channel_to_self().unwrap();
+        let forward = Arc::clone(&host.forward);
+        let playing = Arc::clone(&host.budget.playing_sounds);
+        host.audio
+            .connect(RendererId(7), ours, playing, move |reason| {
+                forward(Err(reason))
+            });
+        let end = theirs.into_channel().unwrap();
+        let (link, _endpoint) = ipc::endpoint::endpoint(end, protocol::audio::config(false));
+        let play = protocol::audio::AudioHostRequest::Play {
+            stream: protocol::audio::AudioStreamId(1),
+        };
+        link.send(protocol::audio::TO_BROWSER, &play).unwrap();
+        assert_eq!(
+            forwarded.recv().unwrap().unwrap_err(),
+            BadMessageReason::AudioRequest(audio::BadAudioRequest::NoStream)
+        );
     }
 
     fn blob_loads(host: &IoThreadHost, url: &str) -> bool {

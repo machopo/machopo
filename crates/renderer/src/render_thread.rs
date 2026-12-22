@@ -274,6 +274,13 @@ pub(crate) fn install_port_bridge(
     scheduler.set_port_bridge(bridge);
 }
 
+/// Gives `scheduler` the renderer's sound, if it has none yet.
+pub(crate) fn install_audio_output(scheduler: &MainThreadScheduler, to_browser: BrowserSender) {
+    if scheduler.audio_output().is_none() {
+        scheduler.set_audio_output(crate::AudioOutput::new(to_browser));
+    }
+}
+
 /// What stops the script a renderer's main thread runs, from another
 /// thread: for a renderer whose main thread is a thread of the browser's
 /// process (`--single-process`, headless), which can't be killed as
@@ -331,6 +338,7 @@ pub fn spawn_renderer_main_thread(
         compositor,
     } = from_browser;
     install_port_bridge(&scheduler, to_browser.clone(), script_engine);
+    install_audio_output(&scheduler, to_browser.clone());
     std::thread::Builder::new()
         .name("CrRendererMain".into())
         // As a renderer's main thread has on Linux (8 MiB, Chrome's): style,
@@ -339,20 +347,16 @@ pub fn spawn_renderer_main_thread(
         // default of 2 MiB overflows there.
         .stack_size(8 << 20)
         .spawn(move || {
-            // The port bridge's sender to the browser goes as this thread
-            // ends, however it ends (a panic too: the browser waits for
-            // the channel to close): the bridge is the scheduler's, which
-            // those who send this renderer messages keep. Declared first,
-            // so dropped after the thread's state.
-            struct CloseBridge(Arc<MainThreadScheduler>);
-            impl Drop for CloseBridge {
+            // The scheduler's senders to the browser go as this thread ends,
+            // however it ends (a panic too: the browser waits for the channel
+            // to close). Declared first, so dropped after the thread's state.
+            struct CloseWays(Arc<MainThreadScheduler>);
+            impl Drop for CloseWays {
                 fn drop(&mut self) {
-                    if let Some(bridge) = self.0.port_bridge() {
-                        bridge.close();
-                    }
+                    self.0.close_ways_to_browser();
                 }
             }
-            let _close_bridge = CloseBridge(scheduler.clone());
+            let _close_ways = CloseWays(scheduler.clone());
             let mut thread = RenderThread::new(
                 to_browser,
                 viz,
@@ -2976,6 +2980,9 @@ impl RenderThread {
             // The IO thread's, which fills the message it was for with it:
             // none reaches the main thread.
             RendererMsg::RelayContent { .. } => {}
+            // The audio output's, taken as it arrives: none reaches the main
+            // thread.
+            RendererMsg::AudioChannel { .. } => {}
             RendererMsg::UpdateOpener { frame, opener } => {
                 if let Some(engine) = &mut self.engine {
                     engine.set_frame_opener(frame, opener);

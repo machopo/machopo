@@ -2,8 +2,8 @@
 //! `services/audio/`): every renderer's streams, each at its own rate and
 //! with its own channels, mixed into what the output device plays.
 //!
-//! - [`AudioOutputDevice`]: what the browser has: the thread that mixes, and
-//!   the renderers' requests to it.
+//! - [`AudioOutputDevice`]: what the browser has: the thread that mixes. An
+//!   [`AudioClient`] is a renderer to it, whose requests it takes.
 //! - [`AudioManager`]: opens the [`AudioDevice`] the mixed sound comes out
 //!   of. [`CpalAudioManager`] opens the system's, [`FakeAudioManager`] ones
 //!   that nobody hears.
@@ -42,8 +42,8 @@ mod ring;
 
 pub use cpal_device::CpalAudioManager;
 pub use device::{AudioDevice, AudioManager, FakeAudioManager};
-pub use mixer::BadAudioRequest;
-pub use output_device::AudioOutputDevice;
+pub use mixer::{BadAudioRequest, MAX_PLAYING_OF_CLIENT};
+pub use output_device::{AudioClient, AudioOutputDevice};
 
 /// The samples of a moment: left, right. What a stream has more or fewer
 /// channels than is mixed to these as it comes in, so the rest is done for

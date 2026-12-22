@@ -11,9 +11,9 @@
 | 1c `cpal` 的原型：Windows | 完成：能用，換裝置時一定要重開（喇叭的誤差 `<video>` 之前再量，要有線的喇叭或耳機） | 2026-12-22 |
 | 1d 「要了才給」的原型 | 完成，40 ms 一段：Linux 來得及；macOS 來得及，核心剛好佔滿時餘裕很少；Windows 最忙時來不及，提高優先權就來得及。已決定的事項第 6 條因此改成 Windows 和 macOS 在第 1 段就提高 | 2026-12-23 |
 | 1e `ipc`：Browser 和它自己的 child 之間再開一條通道（三個平台） | Linux 完成（`Link::channel_to_peer`）；macOS、Windows 編得過，測試還沒在上面跑 | |
-| 1f `protocol` 的訊息；`audio` crate：混音、聲道、取樣率、假的裝置、時鐘 | 完成，還沒有接到 `browser` | 2026-12-23 |
+| 1f `protocol` 的訊息；`audio` crate：混音、聲道、取樣率、假的裝置、時鐘 | 完成 | 2026-12-23 |
 | 1g `audio` 的 `cpal` 裝置：重開、換裝置、睡眠 | Linux 完成，拔耳機和睡眠還要手動試；macOS、Windows 編得過，還沒在上面跑 | |
-| 1h 接起來：renderer 的聲音的 thread、`browser`、上限、`--disable-audio-output`、提高優先權（Windows、macOS） | | |
+| 1h 接起來：renderer 的聲音的 thread、`browser`、上限、`--disable-audio-output`、提高優先權（Windows、macOS） | Linux 完成；macOS、Windows 還沒在上面跑，提高優先權之後也還要再量 | |
 | 2 播得出來（MP3、WAV） | | |
 | 3 拖曳和更多格式 | | |
 | 4 控制列和速度 | | |
@@ -23,6 +23,9 @@
 
 | 項目 | 怎麼驗證 |
 | --- | --- |
+| renderer 的聲音：要通道、答 Browser 要的、拖曳、音量、沒有人聽得到時 | `cargo test -p renderer --lib -- audio_output sound` |
+| Browser：接上 renderer、它結束、壞的請求、名額、要第二次 | `cargo test -p browser --lib -- audio_service sound a_renderer_in_this_process_plays a_renderer_there_is budgets` |
+| 真的 renderer process 播的聲音從 Browser 的裝置出來 | `cargo test -p browser --test it audio_output` |
 | 原型的四個條件 | `prototype/README.md` 的指令，三個平台 |
 | 混音、每一種聲道數、轉取樣率、暫停、拖曳、音量、答得太晚、名額、壞的請求 | `cargo test -p audio`；`cargo test -p protocol --lib audio` |
 | 真的裝置：開、時間、換裝置、沒有裝置、伺服器斷線、睡眠 | `cargo run -p audio --example play -- 60 0.02`，三個平台；邊放邊換預設的裝置、拔耳機、睡眠（`crates/audio/README.md` 的「測試」） |
@@ -270,3 +273,14 @@ own process  critical  40 ms    0.516   1.124   3.362      0 of   500      3.201
   - 伺服器斷線時 `cpal` 退到 ALSA，伺服器回來了也不接回去。改成有過伺服器就只等它。
   - 換裝置時，正在淡出的聲音在新的裝置上冒出來；開超過 5 秒的裝置一開好就當成壞了；播久了之後，只要一次 callback 說「馬上出聲」就信。這三條是重讀程式時看到的。
 - mutation：54 條都抓到，其中 2 條是記憶體順序的，用 Miri 跑（還沒寫好就先讀到，在 x86 上看不出來）。第一次跑漏掉 10 條：9 條補了測試（多半是換到別的取樣率之後），1 條是多餘的判斷，刪掉了（取樣率一樣時不重新接）。補不了的記在 `docs/test-gaps.md`：callback 說「讀掉了」的順序，還有真的裝置。
+
+### 1h 接起來
+
+2026-12-23，Linux。
+
+- renderer 第一次有東西要播時要一條通道，之後的聲音都走那一條。真的 renderer process 播 96 kHz、八聲道的（一段比一塊共用記憶體大），從 Browser 的假裝置聽到最後一段；`--single-process` 的走同一段程式。
+- 測試：`renderer` 13 個、`browser` 10 個，`ipc`、`audio`、`shell` 各補了幾個。這些測試重複跑（`browser` 和 `renderer` 各 500 次、兩個 process 的 60 次），沒有失敗。clippy 在 Linux 上整個 workspace 過；`ipc`、`audio`、`protocol` 在 Windows 和 macOS 的 target 也過，`browser` 和 `renderer` 在這台編不了那兩個 target（C 的依賴），沒有檢查。
+- mutation：75 條，74 條抓到（有些是測試卡住），1 條等價，記在 `docs/test-gaps.md`。第一次跑漏掉 5 條，等價的那條以外都補了測試：同一條 stream 同時要來源給兩次、最後一段給太長、沒有新的聲音卻一直問、壞的請求之後還繼續讀。
+- 第 1 段做完的整套：`cargo test --workspace` 9,063 個都過；`test.py boundary` 84 個情境和 `--explore 20` 都照預期，`test.py browser fuzz` 四個各 5 分鐘沒有找到問題。網頁還播不了聲音，所以邊界的情境裡聲音的帳都是 0。
+- `sanity.py boundary` 的清單多登記兩個建立通道的地方（`audio_service.rs`、`audio_output.rs`），就是聲音的那一條。
+- **還沒做**：macOS 和 Windows 上跑測試、聽聲音，還有提高優先權之後再量一次答得及不及。拿掉提高優先權的呼叫，沒有測試會失敗。

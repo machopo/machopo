@@ -5,10 +5,12 @@
 //! `cargo run -p audio --example play -- [seconds] [volume]`
 
 use std::f64::consts::TAU;
+use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use audio::{AudioOutputDevice, ClientId, CpalAudioManager};
+use base::budget::Budget;
 use ipc::TimeTicks;
 use protocol::BoundedBigBuffer;
 use protocol::audio::{AudioClientEvent, AudioFormat, AudioHostRequest, AudioStreamId};
@@ -18,7 +20,6 @@ const FORMAT: AudioFormat = AudioFormat {
     sample_rate: 44_100,
     channels: 2,
 };
-const CLIENT: ClientId = ClientId(1);
 const STREAM: AudioStreamId = AudioStreamId(1);
 
 /// How far `at` is after `other`, or before it, in milliseconds.
@@ -42,7 +43,9 @@ fn main() {
         let _ = tell.send(event);
     })
     .expect("a thread");
-    let request = |request| output.request(CLIENT, request).expect("a good request");
+    let playing = Arc::new(Budget::new(audio::MAX_PLAYING_OF_CLIENT));
+    let client = output.add_client(ClientId(1), playing);
+    let request = |request| client.request(request).expect("a good request");
     request(AudioHostRequest::Open {
         stream: STREAM,
         format: FORMAT,

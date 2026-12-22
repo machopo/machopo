@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+use base::budget::Budget;
 use ipc::TimeTicks;
 use protocol::audio::{
     AudioClientEvent, AudioFormat, AudioHostRequest, AudioStreamId, MAX_OPEN_STREAMS,
@@ -18,10 +19,20 @@ use crate::output_stream::{OutputStream, Place, Tail};
 use crate::resampler::Kernel;
 use crate::{ClientId, StereoFrame};
 
-/// How many streams play at once, of one renderer and of all: each takes
-/// the mixing thread some time, which they share.
-const MAX_PLAYING_OF_CLIENT: usize = 64;
-const MAX_PLAYING: usize = 256;
+/// How many streams of one renderer play at once: each takes the mixing thread
+/// some time, which they share.
+pub const MAX_PLAYING_OF_CLIENT: u64 = 64;
+
+/// And of all.
+const MAX_PLAYING: u64 = 256;
+
+/// A renderer, as its requests come with it.
+#[derive(Debug, Clone)]
+pub(crate) struct Client {
+    pub(crate) id: ClientId,
+    /// How many of its streams play; its limit is how many may.
+    pub(crate) playing: Arc<Budget>,
+}
 
 /// Why a renderer's request is one no renderer makes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +76,8 @@ pub(crate) struct AudioMixer {
     /// what there is. The others share theirs with each other.
     kernel_up: Arc<Kernel>,
     streams: BTreeMap<(ClientId, AudioStreamId), OutputStream>,
+    /// How many of them play.
+    playing: Arc<Budget>,
     /// Of the streams that broke off since the last mix.
     tail: Tail,
     /// The next stream's to wait for a place.
@@ -77,6 +90,7 @@ impl AudioMixer {
             output_rate,
             kernel_up: Arc::new(Kernel::new(output_rate, output_rate)),
             streams: BTreeMap::new(),
+            playing: Arc::new(Budget::new(MAX_PLAYING)),
             tail: Tail::default(),
             turn: 0,
         }
@@ -84,24 +98,22 @@ impl AudioMixer {
 
     /// Whether there is a stream that plays, or is to once more of it comes.
     pub(crate) fn is_playing(&self) -> bool {
-        self.streams
-            .values()
-            .any(|stream| stream.place == Place::Taken)
+        self.streams.values().any(|stream| stream.place.is_taken())
     }
 
     /// What a renderer asks for. What comes of it is told by the next mix.
     pub(crate) fn request(
         &mut self,
-        client: ClientId,
+        client: &Client,
         request: AudioHostRequest,
     ) -> Result<(), BadAudioRequest> {
         if !request.check() {
             return Err(BadAudioRequest::OutOfRange);
         }
-        let key = (client, request.stream());
-        if let AudioHostRequest::Open { format, .. } = request {
-            return self.open(key, format);
+        if let AudioHostRequest::Open { stream, format } = request {
+            return self.open(client, stream, format);
         }
+        let key = (client.id, request.stream());
         let stream = self
             .streams
             .get_mut(&key)
@@ -130,18 +142,20 @@ impl AudioMixer {
 
     fn open(
         &mut self,
-        (client, id): (ClientId, AudioStreamId),
+        client: &Client,
+        id: AudioStreamId,
         format: AudioFormat,
     ) -> Result<(), BadAudioRequest> {
-        if self.streams.contains_key(&(client, id)) {
+        if self.streams.contains_key(&(client.id, id)) {
             return Err(BadAudioRequest::StreamOpen);
         }
-        if self.of_client(client).count() >= MAX_OPEN_STREAMS {
+        if self.of_client(client.id).count() >= MAX_OPEN_STREAMS {
             return Err(BadAudioRequest::TooManyStreams);
         }
         let kernel = self.kernel(format.sample_rate);
-        let stream = OutputStream::new(id, format, self.output_rate, kernel);
-        self.streams.insert((client, id), stream);
+        let playing = Arc::clone(&client.playing);
+        let stream = OutputStream::new(id, format, self.output_rate, kernel, playing);
+        self.streams.insert((client.id, id), stream);
         Ok(())
     }
 
@@ -210,37 +224,27 @@ impl AudioMixer {
     }
 
     fn give_places(&mut self, events: &mut Events) {
-        let mut waiting = Vec::new();
-        let mut playing = 0usize;
-        let mut playing_of = BTreeMap::<ClientId, usize>::new();
-        for (&key, stream) in &self.streams {
-            match stream.place {
-                Place::None => {}
-                Place::Waiting { turn, told } => waiting.push((turn, key, told)),
-                Place::Taken => {
-                    playing = playing.saturating_add(1);
-                    let of_client = playing_of.entry(key.0).or_default();
-                    *of_client = of_client.saturating_add(1);
-                }
-            }
-        }
+        let mut waiting: Vec<_> = self
+            .streams
+            .iter()
+            .filter_map(|(&key, stream)| match stream.place {
+                Place::Waiting { turn, told } => Some((turn, key, told)),
+                Place::None | Place::Taken { .. } => None,
+            })
+            .collect();
         waiting.sort_unstable();
         for (turn, key, told) in waiting {
             let Some(stream) = self.streams.get_mut(&key) else {
                 continue;
             };
-            let (client, id) = key;
-            let of_client = playing_of.entry(client).or_default();
-            if playing < MAX_PLAYING && *of_client < MAX_PLAYING_OF_CLIENT {
-                playing = playing.saturating_add(1);
-                *of_client = of_client.saturating_add(1);
-                stream.place = Place::Taken;
+            let (client, stream_id) = key;
+            if stream.take_place(&self.playing) {
                 if told {
-                    events.push((client, AudioClientEvent::Room { stream: id }));
+                    events.push((client, AudioClientEvent::Room { stream: stream_id }));
                 }
             } else if !told {
                 stream.place = Place::Waiting { turn, told: true };
-                events.push((client, AudioClientEvent::NoRoom { stream: id }));
+                events.push((client, AudioClientEvent::NoRoom { stream: stream_id }));
             }
         }
     }

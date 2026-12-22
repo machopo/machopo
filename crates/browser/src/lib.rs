@@ -34,6 +34,7 @@
     )
 )]
 
+mod audio_service;
 mod bad_message;
 mod broadcast_channel;
 mod child_process_launcher;
@@ -74,6 +75,7 @@ mod web_contents;
 mod webdriver_router;
 mod websocket;
 
+pub use audio_service::AudioService;
 pub use bad_message::{BadMessageGuard, BadMessageReason};
 pub use child_process_launcher::ChildProcess;
 pub use content_settings::{

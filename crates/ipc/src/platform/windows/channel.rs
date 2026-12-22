@@ -386,6 +386,12 @@ impl Drop for Channel {
     }
 }
 
+fn this_process() -> BorrowedHandle<'static> {
+    // SAFETY: the pseudo-handle for this process, a constant that is never
+    // closed: good for as long as the process is.
+    unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess()) }
+}
+
 /// Another handle to the process `process` is, with the right to
 /// duplicate handles into it and no other.
 fn to_duplicate_into(process: BorrowedHandle<'_>) -> Option<OwnedHandle> {
@@ -465,6 +471,28 @@ impl Channel {
     /// A child's end: `pipe` is the client's end of [`pipe`].
     pub fn child(pipe: OwnedHandle) -> Self {
         Self::new(pipe, None)
+    }
+
+    /// The two ends of a new channel, the second for `plain`, the process
+    /// the first has handles put in.
+    fn ends_to(plain: BorrowedHandle<'_>) -> Option<(PendingEnd, PendingEnd)> {
+        let peer = to_duplicate_into(plain)?;
+        let (server, client) = pipe()?;
+        Some((
+            PendingEnd {
+                pipe: server,
+                peer: Some(peer),
+            },
+            PendingEnd {
+                pipe: client,
+                peer: None,
+            },
+        ))
+    }
+
+    /// The two ends of a new channel, both for this process.
+    pub(crate) fn new_ends() -> Option<(PendingEnd, PendingEnd)> {
+        Self::ends_to(this_process())
     }
 
     fn new(pipe: OwnedHandle, peer: Option<OwnedHandle>) -> Self {
@@ -674,18 +702,7 @@ impl Platform for Channel {
         if lock(&self.0.peer).is_none() {
             return None;
         }
-        let peer = to_duplicate_into(lock(&other.0.peer).as_ref()?.as_handle())?;
-        let (server, client) = pipe()?;
-        Some((
-            PendingEnd {
-                pipe: server,
-                peer: Some(peer),
-            },
-            PendingEnd {
-                pipe: client,
-                peer: None,
-            },
-        ))
+        Self::ends_to(lock(&other.0.peer).as_ref()?.as_handle())
     }
 
     // The pipe's end, and the process with it: `write` puts both in the
@@ -1391,12 +1408,6 @@ mod tests {
             }
             got
         }
-    }
-
-    fn this_process() -> BorrowedHandle<'static> {
-        // SAFETY: the pseudo-handle for this process, good for as long
-        // as the process is.
-        unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess()) }
     }
 
     /// Both ends in this process, not yet served: the host's child is

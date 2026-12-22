@@ -7,13 +7,25 @@ use protocol::audio::{AudioFormat, AudioStreamId, MAX_OPEN_STREAMS, StopReason};
 use super::*;
 use crate::device::AHEAD;
 use crate::output_stream::after;
-use crate::{BadAudioRequest, FakeAudioManager};
+use crate::{BadAudioRequest, FakeAudioManager, MAX_PLAYING_OF_CLIENT};
 
 const RATE: u32 = 48_000;
 /// Of output, and of a stream at the same rate.
 const PIECE: u64 = 1_920;
 const FADE: usize = 240;
 const CLIENT: ClientId = ClientId(1);
+
+/// The most a renderer plays, as the browser has it.
+fn budget() -> Arc<Budget> {
+    Arc::new(Budget::new(MAX_PLAYING_OF_CLIENT))
+}
+
+fn client(id: u64) -> Client {
+    Client {
+        id: ClientId(id),
+        playing: budget(),
+    }
+}
 
 /// A stream as its renderer has it.
 struct Source {
@@ -117,6 +129,7 @@ impl Drop for TestDevice {
 /// A device nobody hears, played by a clock that goes when it is told to,
 /// and renderers that answer at once.
 struct World {
+    client: Client,
     shared: Shared,
     output: Output,
     system: TestSystem,
@@ -162,6 +175,7 @@ impl World {
         // Not now: what is told by this clock can't be told by another.
         let start = after(TimeTicks::now(), Duration::from_secs(1_000));
         Self {
+            client: client(CLIENT.0),
             shared: Shared::new(),
             output: Output::new(Box::new(system.clone()), start),
             system,
@@ -175,7 +189,7 @@ impl World {
     }
 
     fn try_request(&self, request: AudioHostRequest) -> Result<(), BadAudioRequest> {
-        self.shared.lock().mixer.request(CLIENT, request)
+        self.shared.lock().mixer.request(&self.client, request)
     }
 
     fn is_playing(&self) -> bool {
@@ -236,8 +250,10 @@ impl World {
     }
 
     fn answer_of(&mut self, key: (ClientId, AudioStreamId)) {
-        let source = self.sources.get_mut(&key).unwrap();
-        while !source.asks.is_empty() && source.next < source.frames {
+        while let Some(source) = self.sources.get_mut(&key)
+            && !source.asks.is_empty()
+            && source.next < source.frames
+        {
             let (piece, frames) = source.asks.remove(0);
             let end = (source.next + u64::from(frames)).min(source.frames);
             let mut samples = Vec::new();
@@ -254,7 +270,7 @@ impl World {
                 samples: BoundedBigBuffer::try_new(samples).unwrap(),
                 last: end == source.frames,
             };
-            self.shared.lock().mixer.request(key.0, data).unwrap();
+            self.try_request(data).unwrap();
         }
     }
 
@@ -770,10 +786,10 @@ fn a_renderer_cant_take_the_room_of_all() {
         sample_rate: RATE,
         channels: 2,
     };
-    for client in 1..=5 {
+    let clients: Vec<_> = (1..=5).map(client).collect();
+    for client in &clients {
         for stream in 0..64 {
             let stream = id(stream);
-            let client = ClientId(client);
             mixer
                 .request(client, AudioHostRequest::Open { stream, format })
                 .unwrap();
@@ -784,6 +800,8 @@ fn a_renderer_cant_take_the_room_of_all() {
     }
     let mut events = Vec::new();
     mixer.ask(&mut events);
+    let playing = || clients.iter().map(|it| it.playing.used());
+    assert!(playing().eq([64, 64, 64, 64, 0]));
     let no_room: Vec<_> = events
         .iter()
         .filter(|(_, event)| matches!(event, AudioClientEvent::NoRoom { .. }))
@@ -798,6 +816,7 @@ fn a_renderer_cant_take_the_room_of_all() {
         matches!(event, (ClientId(5), AudioClientEvent::Room { .. }))
     };
     assert_eq!(events.iter().filter(room).count(), 64);
+    assert!(playing().eq([64, 0, 64, 64, 64]));
 }
 
 #[test]
@@ -1086,7 +1105,7 @@ fn a_request_no_renderer_makes_is_refused() {
     // The stream is another renderer's.
     let play = AudioHostRequest::Play { stream: id(1) };
     let mut state = world.shared.lock();
-    assert_eq!(state.mixer.request(ClientId(2), play), Err(NoStream));
+    assert_eq!(state.mixer.request(&client(2), play), Err(NoStream));
     drop(state);
 
     assert_eq!(ask(&world, data(0, PIECE, false)), Err(DataNotAskedFor));
@@ -1141,18 +1160,19 @@ fn a_renderer_has_so_many_streams_open() {
             channels: 2,
         },
     };
+    let one = client(1);
     for stream in 0..MAX_OPEN_STREAMS as u32 {
-        mixer.request(CLIENT, open(stream)).unwrap();
+        mixer.request(&one, open(stream)).unwrap();
     }
     let one_more = open(MAX_OPEN_STREAMS as u32);
     assert_eq!(
-        mixer.request(CLIENT, one_more.clone()),
+        mixer.request(&one, one_more.clone()),
         Err(BadAudioRequest::TooManyStreams)
     );
-    assert_eq!(mixer.request(ClientId(2), one_more.clone()), Ok(()));
+    assert_eq!(mixer.request(&client(2), one_more.clone()), Ok(()));
     let close = AudioHostRequest::Close { stream: id(7) };
-    mixer.request(CLIENT, close).unwrap();
-    assert_eq!(mixer.request(CLIENT, one_more), Ok(()));
+    mixer.request(&one, close).unwrap();
+    assert_eq!(mixer.request(&one, one_more), Ok(()));
     // All at one rate, by one kernel.
     assert_eq!(mixer.kernels(), 1);
 }
@@ -1202,7 +1222,9 @@ fn the_thread_plays_what_a_renderer_has_it_play() {
     .unwrap();
     wait_until_it_looked(&output);
 
-    let request = |request| output.request(CLIENT, request).unwrap();
+    let playing = budget();
+    let client = output.add_client(CLIENT, playing.clone());
+    let request = |request| client.request(request).unwrap();
     request(AudioHostRequest::Open {
         stream: id(1),
         format: AudioFormat {
@@ -1228,13 +1250,14 @@ fn the_thread_plays_what_a_renderer_has_it_play() {
     }
     heard.recv().unwrap();
     let no_stream = AudioHostRequest::Play { stream: id(2) };
+    assert_eq!(client.request(no_stream), Err(BadAudioRequest::NoStream));
+    assert_eq!(playing.used(), 1);
+    // The renderer is gone, and what it had with it.
+    drop(client);
+    assert_eq!(playing.used(), 0);
+    let client = output.add_client(CLIENT, playing);
     assert_eq!(
-        output.request(CLIENT, no_stream),
-        Err(BadAudioRequest::NoStream)
-    );
-    output.forget_client(CLIENT);
-    assert_eq!(
-        output.request(CLIENT, AudioHostRequest::Play { stream: id(1) }),
+        client.request(AudioHostRequest::Play { stream: id(1) }),
         Err(BadAudioRequest::NoStream)
     );
     drop(output);

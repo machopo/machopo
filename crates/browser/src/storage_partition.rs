@@ -681,6 +681,9 @@ pub struct StoragePartition {
     /// messages.
     relays: crate::relay_contents::RelayContents,
     content_settings: ContentSettings,
+    /// What its renderers' sound comes out of: not the profile's, but the
+    /// browser's, which each of its profiles has a handle to.
+    audio: crate::AudioService,
     /// Kept alive with the partition; `NetworkContext` holds only a weak view
     /// so the detached `NetworkService` thread never keeps `DomStorageContext`
     /// (and its `Profile` lock) or `IndexedDbHost` alive past partition drop.
@@ -735,8 +738,16 @@ impl StoragePartition {
             broadcast_channels,
             relays,
             content_settings,
+            audio: crate::AudioService::silent(),
             _clear_site_data: clear_site_data,
         })
+    }
+
+    /// With its renderers' sound coming out of `audio`: nobody hears it
+    /// otherwise.
+    #[must_use]
+    pub fn with_audio(self, audio: crate::AudioService) -> Self {
+        Self { audio, ..self }
     }
 
     pub(crate) fn id(&self) -> StoragePartitionId {
@@ -847,6 +858,10 @@ impl StoragePartition {
 
     pub(crate) fn broadcast_channels(&self) -> &crate::broadcast_channel::BroadcastChannelService {
         &self.broadcast_channels
+    }
+
+    pub(crate) fn audio(&self) -> &crate::AudioService {
+        &self.audio
     }
 
     pub(crate) fn relays(&self) -> &crate::relay_contents::RelayContents {

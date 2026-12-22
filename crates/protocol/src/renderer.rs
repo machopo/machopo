@@ -1338,6 +1338,14 @@ pub enum RendererMsg {
         id: u64,
         pipe: Option<ipc::data_pipe::Consumer>,
     },
+    /// The answer to `RendererHostMsg::RequestAudioChannel`: the renderer's
+    /// end of the channel its sound goes by ([`crate::audio`]); none if there
+    /// is none to be had. Never posted to the main thread: sound doesn't
+    /// wait for its script. Process-level (`local_root: None`).
+    /// @boundary size=fixed; reply=for RendererHostMsg::RequestAudioChannel; auth=browser->renderer
+    AudioChannel {
+        end: Option<ipc::channel_end::ChannelEnd<ipc::platform::Channel>>,
+    },
     /// The router sends this renderer no more of `port`'s messages
     /// (`ReleasePort`): those that came before this did, which it gives
     /// back (`PortReleaseMessage`, then `PortReleaseDone`). Process-level
@@ -3481,6 +3489,11 @@ pub enum RendererHostMsg {
         loader: u64,
         report: crate::Unverified<crate::reporting::WireQueuedReport>,
     },
+    /// The renderer is to play its first sound: it asks for the channel
+    /// that goes by ([`crate::audio`]), once.
+    /// Handled on the IO thread; it never reaches the UI thread.
+    /// @boundary size=fixed; reply=RendererMsg::AudioChannel; retain=audio-client; auth=renderer-scope
+    RequestAudioChannel,
     /// The renderer has gone, exited or crashed. The renderer never sends
     /// it: the browser's IO thread reports it once the renderer's channel
     /// has closed (`RenderProcessHostImpl::OnChannelError`), or the browser

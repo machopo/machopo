@@ -243,14 +243,23 @@ def budgets_held(reading: dict, renderers: set[int]) -> tuple[set[str], bool]:
     return held, all_ended
 
 
+# The budgets that aren't of bytes.
+COUNTED = {"playingSounds"}
+
+
+def budget_note(budget: dict) -> str:
+    peak, limit = budget.get("peak", 0), budget.get("limit", 0)
+    if budget["name"] in COUNTED:
+        return f"{budget['name']} {peak} of {limit}"
+    return f"{budget['name']} {peak / (1 << 20):.1f} of {limit / (1 << 20):.0f} MiB"
+
+
 def budget_notes(reading: dict) -> list[str]:
     """A line for each renderer: what the browser kept for it at its most,
     of each budget, to be recorded."""
     lines = []
     for renderer in reading.get("renderers", []):
-        budgets = ", ".join(
-            f"{budget['name']} {budget.get('peak', 0) / (1 << 20):.1f} of {budget.get('limit', 0) / (1 << 20):.0f} MiB"
-            for budget in renderer.get("budgets", []))
+        budgets = ", ".join(budget_note(budget) for budget in renderer.get("budgets", []))
         pid = f" (pid {renderer['pid']})" if "pid" in renderer else ""
         lines.append(f"renderer {renderer.get('rendererId')}{pid} kept at most: {budgets}")
     return lines

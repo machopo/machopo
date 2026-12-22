@@ -326,6 +326,8 @@ struct App {
     process_per_tab: bool,
     /// The window's profile (`--user-data-dir`, or the user's own).
     profile: browser::Profile,
+    /// What the window's sound comes out of.
+    audio: browser::AudioService,
     /// Network service settings (cookie encryption, blocked loopback ports,
     /// and `--remote-debugging-pipe`'s host rules and trust anchors when present).
     network: NetworkContextParams,
@@ -741,6 +743,7 @@ impl App {
                 caret_blink_interval,
                 hide_scrollbars: false,
                 profile: self.profile.clone(),
+                audio: self.audio.clone(),
                 // Where it opens (Chromium's `initial_screen_size`): moved
                 // to another, its renderers keep what they were given.
                 screen: window
@@ -1465,6 +1468,8 @@ pub struct Options {
     pub pipe: Option<Pipe>,
     pub remote_debugging: Option<devtools_http_handler::Options>,
     pub profile: browser::Profile,
+    /// The system's sound output, or with `--disable-audio-output` none.
+    pub audio: browser::AudioService,
     /// `--scale`: the device scale factor in place of the screen's (as
     /// Chromium's `--force-device-scale-factor`), the window that many
     /// physical px a CSS px. The real window's scenarios run with 1, as
@@ -1887,6 +1892,7 @@ pub fn run(options: Options) -> Result<(), String> {
         pipe,
         remote_debugging,
         profile,
+        audio,
         scale,
         gpu_process,
     } = options;
@@ -1907,6 +1913,7 @@ pub fn run(options: Options) -> Result<(), String> {
         num_image_decode_threads,
         process_per_tab,
         profile,
+        audio,
         network,
         proxy: event_loop.create_proxy(),
         running: None,

@@ -217,12 +217,14 @@ class Results(unittest.TestCase):
         # Ended and given back: not in the answer.
         self.assertEqual(suite.budgets_held({"renderers": []}, {1, 2}), (set(), True))
         self.assertTrue(suite.TAG.fullmatch("budget:blobs:held"))
+        self.assertTrue(suite.TAG.fullmatch("budget:playingSounds:held"))
 
     def test_each_renderers_budgets_are_noted(self):
         reading = {"renderers": [{"rendererId": 4, "pid": 77, "ended": False, "budgets": [
-            {"name": "blobs", "used": 0, "peak": 3 << 20, "limit": 256 << 20}]}]}
+            {"name": "blobs", "used": 0, "peak": 3 << 20, "limit": 256 << 20},
+            {"name": "playingSounds", "used": 0, "peak": 2, "limit": 64}]}]}
         self.assertEqual(suite.budget_notes(reading),
-                         ["renderer 4 (pid 77) kept at most: blobs 3.0 of 256 MiB"])
+                         ["renderer 4 (pid 77) kept at most: blobs 3.0 of 256 MiB, playingSounds 2 of 64"])
 
     def test_growth_is_from_the_start_to_the_peak_in_the_scenario(self):
         # The process's peak before the scenario is no part of it.

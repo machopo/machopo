@@ -29,6 +29,8 @@ workspace = true
 census = ["dom_js/census"]
 
 [dependencies]
+# The system's sound output, for a window's pages (`main`).
+audio.workspace = true
 base.workspace = true
 gfx.workspace = true
 # The `machopo` executable's `#[global_allocator]`.

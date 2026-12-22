@@ -12951,7 +12951,7 @@ impl WebContents {
                     });
                 }
             }
-            RendererHostMsg::QueueReport { .. } => {}
+            RendererHostMsg::QueueReport { .. } | RendererHostMsg::RequestAudioChannel => {}
             // What was in flight will never be acknowledged; the next
             // renderer starts with nothing in flight. Every tab hears it,
             // whether that renderer hosts its frames or not, and the

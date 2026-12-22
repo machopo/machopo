@@ -5,11 +5,12 @@ use std::io;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use base::budget::Budget;
 use ipc::TimeTicks;
 use protocol::audio::{AudioClientEvent, AudioHostRequest};
 
 use crate::device::{AudioDevice, AudioManager, FakeAudioDevice};
-use crate::mixer::{AudioMixer, BadAudioRequest, Events};
+use crate::mixer::{AudioMixer, BadAudioRequest, Client, Events};
 use crate::output_stream::{after, duration_of, frames_in};
 use crate::{ClientId, StereoFrame};
 
@@ -241,6 +242,7 @@ impl AudioOutputDevice {
             .spawn({
                 let shared = Arc::clone(&shared);
                 move || {
+                    ipc::platform::raise_thread_for_audio();
                     let mut output = Output::new(manager, TimeTicks::now());
                     while !shared.lock().closing {
                         let wait = output.step(&shared, TimeTicks::now, &mut send);
@@ -251,30 +253,14 @@ impl AudioOutputDevice {
         Ok(Self { shared })
     }
 
-    /// What a renderer asks for. An error is a renderer that isn't one of
-    /// ours any more.
-    pub fn request(
-        &self,
-        client: ClientId,
-        request: AudioHostRequest,
-    ) -> Result<(), BadAudioRequest> {
-        // These have it ask for sound, which need not wait for the device;
-        // to the others the next block is soon enough.
-        let wakes = matches!(
-            request,
-            AudioHostRequest::Play { .. } | AudioHostRequest::Flush { .. }
-        );
-        let mut state = self.shared.lock();
-        state.mixer.request(client, request)?;
-        if wakes {
-            self.shared.wake(state);
+    /// Renderer `id`, which has no streams yet. As many of them play at once
+    /// as `playing` has room for, each a charge of 1
+    /// ([`MAX_PLAYING_OF_CLIENT`](crate::MAX_PLAYING_OF_CLIENT)).
+    pub fn add_client(&self, id: ClientId, playing: Arc<Budget>) -> AudioClient {
+        AudioClient {
+            shared: Arc::clone(&self.shared),
+            client: Client { id, playing },
         }
-        Ok(())
-    }
-
-    /// The renderer is gone, and its streams with it.
-    pub fn forget_client(&self, client: ClientId) {
-        self.shared.lock().mixer.forget_client(client);
     }
 }
 
@@ -285,6 +271,40 @@ impl Drop for AudioOutputDevice {
     fn drop(&mut self) {
         self.shared.lock().closing = true;
         self.shared.wake.notify_one();
+    }
+}
+
+/// A renderer, to the device its sound is on. Dropping it is the renderer
+/// gone, and its streams with it.
+pub struct AudioClient {
+    // The device's own: a renderer goes on having streams, silent, if the
+    // device is dropped before it.
+    shared: Arc<Shared>,
+    client: Client,
+}
+
+impl AudioClient {
+    /// What the renderer asks for. An error is a renderer that isn't one of
+    /// ours any more.
+    pub fn request(&self, request: AudioHostRequest) -> Result<(), BadAudioRequest> {
+        // These have it ask for sound, which need not wait for the device;
+        // to the others the next block is soon enough.
+        let wakes = matches!(
+            request,
+            AudioHostRequest::Play { .. } | AudioHostRequest::Flush { .. }
+        );
+        let mut state = self.shared.lock();
+        state.mixer.request(&self.client, request)?;
+        if wakes {
+            self.shared.wake(state);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AudioClient {
+    fn drop(&mut self) {
+        self.shared.lock().mixer.forget_client(self.client.id);
     }
 }
 

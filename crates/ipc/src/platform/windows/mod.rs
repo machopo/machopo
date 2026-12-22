@@ -7,6 +7,7 @@ pub mod disk;
 mod job;
 pub mod memory;
 mod process;
+pub(crate) mod thread;
 
 pub use process::{on_shutdown_signals, terminate_current_process_immediately};
 

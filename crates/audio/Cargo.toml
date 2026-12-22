@@ -15,6 +15,7 @@ doctest = false
 workspace = true
 
 [dependencies]
+base.workspace = true
 cpal.workspace = true
 ipc.workspace = true
 protocol.workspace = true
@@ -24,6 +25,10 @@ tracing.workspace = true
 # alone.
 [target.'cfg(target_os = "linux")'.dependencies]
 cpal = { workspace = true, features = ["pulseaudio"] }
+
+# Its callback has the usual priority there otherwise.
+[target.'cfg(windows)'.dependencies]
+cpal = { workspace = true, features = ["realtime"] }
 
 [dev-dependencies]
 # What `examples/play.rs` prints of the device.

@@ -47,6 +47,8 @@ pub struct Options {
     pub network: NetworkContextParams,
     /// Where what the window's tabs keep is; by default in memory.
     pub profile: browser::Profile,
+    /// What their sound comes out of; by default nobody hears it.
+    pub audio: browser::AudioService,
     /// The screen the window is on, physical px: the tiles' memory grows
     /// with it (`browser::tile_memory_limit`); `None`, as a window as big
     /// as the output (headless).
@@ -92,7 +94,8 @@ impl BrowserWindow {
             ..options.network
         };
         let partition = StoragePartition::new(&options.profile, network)
-            .map_err(|e| format!("start the storage and the network service: {e}"))?;
+            .map_err(|e| format!("start the storage and the network service: {e}"))?
+            .with_audio(options.audio);
         // The GPU's memory, the browser's to give (Blink's
         // `GetGpuMemoryPolicy`, worked out here: a renderer in its sandbox
         // knows neither the screen nor the machine): each renderer's

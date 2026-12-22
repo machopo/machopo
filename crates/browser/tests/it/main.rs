@@ -9,6 +9,7 @@
     reason = "tests"
 )]
 
+mod audio_output;
 mod authorization;
 mod bad_messages;
 mod compromised_renderer_fuzz;

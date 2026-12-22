@@ -33,6 +33,7 @@
 )]
 
 mod animated_images;
+mod audio_output;
 mod blob;
 mod body_collector;
 mod broadcast_channel;
@@ -69,6 +70,7 @@ mod web_fonts;
 mod websocket;
 mod worker_thread;
 
+pub use audio_output::{AudioEvent, AudioOutput, AudioSource, AudioStream, Rendered};
 pub use child_process::{ChildExit, ChildInit, QUEUE_FULL_EXIT, run_child_process};
 pub use compositor::CompositorSender;
 pub use dom_api::DevToolsQueued;

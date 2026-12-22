@@ -15,6 +15,8 @@ doctest = false
 workspace = true
 
 [dependencies]
+# What the renderers' sound comes out of (`AudioService`).
+audio.workspace = true
 base.workspace = true
 bytes.workspace = true
 ipc.workspace = true

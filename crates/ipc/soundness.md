@@ -129,6 +129,7 @@ macOS 那一層的測試在 `src/platform/macos/` 各檔的單元測試和 `crat
 | `platform/macos/port.rs` 的 `request`、`PortSet`、`raise_queue_limit`、`dead_name_told` | 都是對這個 task 自己拿著的名字做的呼叫，讀寫的是活到呼叫結束的區域變數。`mach_port_insert_member`、`mach_port_set_attributes` 是自己宣告的（mach2 沒有），照 `<mach/mach_port.h>` 的原型。`dead_name_told` 放掉的是通知多給的那一個計數，值自己的那一個留著 |
 | `platform/macos/fileport.rs` 的 `fileport_makeport`、`fileport_makefd`、`File::from_raw_fd` | 兩個都是 kernel 的私有 API（`<sys/fileport.h>` 不在 SDK 裡，mach2 沒有），照 XNU 的原型自己宣告；Chromium 的 Mojo 和 XPC 也用它們交 descriptor。`fileport_makeport` 讀的是呼叫期間開著的 descriptor，port 的名字寫進活到呼叫結束的區域變數；回 0、名字不是 null 才包成 right（新的 send right，只有這裡拿著）。port 自己拿著那個開著的檔案，descriptor 關掉也不影響。`fileport_makefd` 對這個 task 拿著的 right 做，成功時給一個新的 descriptor（kernel 設好 close-on-exec，測試 `a_files_port_makes_a_file_open_as_it_was_and_closed_on_exec`），只有這次呼叫拿到，才包成 `File`；不是 fileport 的 right 回 -1 |
 | `platform/macos/rendezvous.rs` 的 `bootstrap_check_in`、`bootstrap_look_up` | 傳進去的是活到呼叫結束的 C 字串和一個放名字的區域變數。成功才把名字包成 right：check-in 給的是 service 的 receive right，look-up 給的是 send right |
+| `platform/macos/thread.rs` 的 `raise_for_audio`（`mach_timebase_info`、`libc::pthread_mach_thread_np`、`thread_policy_set`） | 第一個呼叫只寫活到它回來的區域變數。port 是呼叫的 thread 自己的，thread 還在跑它就在；`pthread_mach_thread_np` 不多給一個 right，所以不用放掉。`thread_policy_set` 讀活到它回來的區域變數，長度是那一種 policy 的（`THREAD_TIME_CONSTRAINT_POLICY` 和它的 `_COUNT`） |
 
 ### Linux（`platform/linux/`）
 
@@ -172,12 +173,14 @@ macOS 那一層的測試在 `src/platform/macos/` 各檔的單元測試和 `crat
 | `platform/windows/channel.rs` 的 `wait` 借出去的位元組（`slice::from_raw_parts`） | 通道的讀的緩衝區裡的一段，`wait` 自己拿著通道的 `Arc`。這時沒有讀在進行，而下一筆讀只有這條 thread 會發、在借出去的這次呼叫回來之後：借出去的期間沒有人寫它 |
 | `platform/windows/channel.rs` 的 `End::next` 把數值包成 handle（`OwnedHandle::from_raw_handle`） | 只有不能附的那一端做，數值是能附的那一端寫的（host，或 host 給了能附的一端的 child），它是可信的：它為這則訊息把 handle 放進這個 process、只說一次。它寫錯（同一個數值兩次）時這一端會把同一個 handle 關兩次。能附的那一端沒有這段程式 |
 | `platform/windows/channel.rs` 的 `DuplicateHandle`（`to_duplicate_into`、`give`、`take_back`） | handle 都是借來的、呼叫期間開著的，結果寫進活到呼叫結束的區域變數。`take_back` 關的是 `give` 剛放進對方的那幾個，對方還沒被告知有它們；沒有目標的 `DUPLICATE_CLOSE_SOURCE` 只在來源的 process 裡關掉。`ends` 用 `to_duplicate_into` 複製的是 host 對另一個 child 留的 process handle，權限一樣只有 `PROCESS_DUP_HANDLE` |
+| `platform/windows/channel.rs` 的 `this_process`（`GetCurrentProcess`、`BorrowedHandle::borrow_raw`） | 回來的是代表這個 process 的 pseudo-handle，沒有人開它、也沒有人關它，一直有效，所以借用是 `'static` |
 | `platform/windows/channel.rs` 的 `end`（`GetFileType`） | 只查那個 handle，它在呼叫期間開著（值裡的 `OwnedHandle`） |
 | `platform/windows/channel.rs` 的 `inherited`、`end_named`（`std::env::remove_var`、`GetFileType`、`OwnedHandle::from_raw_handle`、`SetHandleInformation`） | `remove_var`：標準庫寫明它在 Windows 上單一和多條 thread 的程式裡都安全（改環境是系統的一個呼叫，別的 thread 可以同時讀）；這個模組只在 Windows 上編。`GetFileType` 只查那個數值，不是 handle 時它自己會說。包成 `OwnedHandle` 的數值是 host（可信）為這件事放進這個 process 的、剛確認過是 pipe，而且 `inherited` 的旗標讓它只被包一次。變數被別人設成這個 process 自己的另一個 pipe 的數值時，那個 pipe 會被當成通道、之後被關掉：能設 child 的環境的人本來就是啟動它的人 |
 | `platform/windows/channel.rs` 的 `named_pipe`、`IocpWaiter` 的 port（`CreateNamedPipeW`、`CreateFileW`、`ConnectNamedPipe`、`CreateIoCompletionPort`、`PostQueuedCompletionStatus`、`GetQueuedCompletionStatus`、`CancelIoEx`） | 名字是以 0 結尾、活到呼叫結束的陣列。回來的 handle 檢查過才包成 `OwnedHandle`（新的，只有這裡拿著）。其餘的呼叫都是對自己拿著、呼叫期間開著的 handle 做的，寫的是活到呼叫結束的區域變數 |
 | `platform/windows/process.rs` 的 `terminate_current_process_immediately`（`GetCurrentProcess`、`TerminateProcess`） | `GetCurrentProcess` 回來的是不用關、一直開著的 pseudo-handle。`TerminateProcess` 對它不讀也不寫這個 process 的記憶體：kernel 停掉每一條 thread、關掉 process 開著的東西，之後這個 process 沒有程式再跑，所以沒有東西會看到沒被 drop 的值。萬一失敗回來了，`abort` 照樣結束。不跑 DLL 的 detach 和 destructor 正是用它的理由，和 Unix 的 `_exit` 一樣 |
 | `platform/windows/disk.rs` 的 `amount_of_physical_memory`（`GlobalMemoryStatusEx`） | 結構是活到呼叫結束的區域變數，每個欄位都先給了值，`dwLength` 是它的大小（呼叫要求的）；呼叫只寫它。不拿、不留任何 handle |
 | `platform/windows/disk.rs` 的 `available_disk_space`（`GetDiskFreeSpaceExW`） | 名字是以 0 結尾、活到呼叫結束的陣列，裡面沒有別的 0（有的話不呼叫，是 `InvalidInput`：會變成另一個比較短的路徑）；結果寫進活到呼叫結束的區域變數，另外兩個輸出是 null（文件寫明可以不要）。不拿、不留任何 handle |
+| `platform/windows/thread.rs` 的 `raise_for_audio`（`GetCurrentThread`、`SetThreadPriority`） | `GetCurrentThread` 回來的是代表呼叫的 thread 的 pseudo-handle，不用關；`SetThreadPriority` 接受任何數值，不讀也不寫這個 process 的記憶體 |
 | `platform/windows/job.rs`（`CreateJobObjectW`、`OwnedHandle::from_raw_handle`、`SetInformationJobObject`、`AssignProcessToJobObject`、`WaitForSingleObject`） | 建 job 時兩個指標都是 null（沒有名字、不被繼承），回來的不是 null 才包成 `OwnedHandle`（新的，只有這裡拿著）。limits 是活到呼叫結束的區域變數，型別和長度照那個 class 要的。放進 job 和等待用的是借來的、呼叫期間開著的 handle；kernel 自己檢查是不是 process、權限夠不夠 |
 
 ## 怎麼驗證的

@@ -366,11 +366,25 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 name = "audio"
 version = "0.0.1"
 dependencies = [
+ "base",
  "cpal",
  "ipc",
  "protocol",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "audio_thread_priority"
+version = "0.35.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b1b4a0adbf971420cca66a75361a1190f34a6762d66361e5cde03dda35d1ed3"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "log",
+ "mach2 0.4.3",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -586,6 +600,7 @@ dependencies = [
 name = "browser"
 version = "0.0.1"
 dependencies = [
+ "audio",
  "base",
  "blob_storage",
  "bytes",
@@ -1015,6 +1030,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6f02e8d0327b42d3e2e4ab2119af397344eb9fc54a34bf0ddeaa1277af8681f1"
 dependencies = [
  "alsa",
+ "alsa-sys",
+ "audio_thread_priority",
  "block2 0.6.2",
  "coreaudio-rs",
  "dasp_sample",
@@ -1022,7 +1039,7 @@ dependencies = [
  "jni",
  "js-sys",
  "libc",
- "mach2",
+ "mach2 0.6.0",
  "ndk",
  "ndk-context",
  "num-derive",
@@ -1193,7 +1210,7 @@ source = "git+https://github.com/wusyong/wasmtime?rev=ab0188674c8c1cbae9e7c9c6af
 dependencies = [
  "cranelift-codegen",
  "libc",
- "mach2",
+ "mach2 0.6.0",
  "target-lexicon",
 ]
 
@@ -2867,7 +2884,7 @@ dependencies = [
  "bytes",
  "libc",
  "loom",
- "mach2",
+ "mach2 0.6.0",
  "memmap2",
  "postcard",
  "rustix 1.1.5",
@@ -3247,6 +3264,15 @@ name = "lru-slab"
 version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
+
+[[package]]
+name = "mach2"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d640282b302c0bb0a2a8e0233ead9035e3bed871f0b7e81fe4a1ec829765db44"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "mach2"
@@ -5420,6 +5446,7 @@ name = "shell"
 version = "0.0.1"
 dependencies = [
  "arboard",
+ "audio",
  "base",
  "base64 0.22.1",
  "browser",
@@ -6828,7 +6855,7 @@ dependencies = [
  "ittapi",
  "libc",
  "log",
- "mach2",
+ "mach2 0.6.0",
  "memfd",
  "object",
  "once_cell",

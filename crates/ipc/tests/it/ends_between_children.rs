@@ -5,7 +5,7 @@
 //! other doesn't. The test is the host, and starts itself again as the
 //! children (this file's `child`, told what to be by an environment
 //! variable). And a host talking to one child over a second channel, an
-//! end of which it keeps.
+//! end of which it keeps, or to itself over one with both ends here.
 //!
 //! Wherever a platform makes channels' ends; nothing here names one.
 
@@ -346,12 +346,17 @@ struct Second {
 impl Second {
     fn to(host: &Host) -> Self {
         let (ours, theirs) = host.link.channel_to_peer().unwrap();
-        let (link, endpoint) = endpoint::endpoint(ours, config(true));
+        let second = Self::over(ours, true);
+        host.link.send(0, &ToChild::Connect(theirs)).unwrap();
+        second
+    }
+
+    fn over(end: Channel, attaching: bool) -> Self {
+        let (link, endpoint) = endpoint::endpoint(end, config(attaching));
         let (hears, heard) = mpsc::channel();
         let (io, handle) = IoLoop::new().unwrap();
         handle.serve(endpoint, Hears(hears));
         thread::spawn(move || io.run());
-        host.link.send(0, &ToChild::Connect(theirs)).unwrap();
         Self {
             link,
             heard,
@@ -514,6 +519,27 @@ fn a_host_talks_to_its_child_over_a_second_channel_beside_the_first() {
     assert_eq!(host.next(), (0, text("echo two")));
     host.link.close();
     assert_eq!(exit_code(host), 0);
+}
+
+#[test]
+fn a_channel_within_this_process_is_as_one_to_a_child() {
+    let (ours, theirs) = platform::channel_to_self().unwrap();
+    let ours = Second::over(ours, true);
+    // Before the other end is one.
+    ours.link.send(0, &text("early")).unwrap();
+    let theirs = Second::over(theirs.into_channel().unwrap(), false);
+    assert_eq!(theirs.next(), Heard::Said(text("early")));
+    // Large bytes, by regions this end makes: what opens them is put in the
+    // same process.
+    for (from, to) in [(&ours, &theirs), (&theirs, &ours), (&theirs, &ours)] {
+        let body = pattern(BODY_LEN, 1);
+        from.link.send(0, &Msg::Body(body.clone())).unwrap();
+        assert_eq!(to.next(), Heard::Said(Msg::Body(body)));
+    }
+    assert!(ours.link.regions().0 > 0 && theirs.link.regions().0 > 0);
+    theirs.link.close();
+    assert_eq!(theirs.next(), Heard::Over(Gone::Closed));
+    assert_eq!(ours.next(), Heard::Over(Gone::PeerClosed));
 }
 
 #[test]
