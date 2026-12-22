@@ -9,7 +9,7 @@
   - Fedora 45、kernel 7.3.9、AMD Radeon 890M（RADV，Mesa 26.3.2）、GNOME 的 Wayland（mutter 51.2）、24 個 CPU、2256×1504、scale 約 1.33、60 Hz（第 6 階段）
   - Windows 11 Home build 26300、i9-13900K（32 個邏輯 CPU）、AMD Radeon RX 7900 XTX（driver 32.0.32031.5009）、3840×2160 144 Hz、scale 1.5（第 7 階段）
 - 沒有驗證的：
-  - **macOS 從 5d 之後沒有編過、沒有跑過**。第 6、7 階段改到了共用的和 macOS 的程式（`GpuSandbox` 的形狀、`GpuPresentation` 的 `connect` 和 `hand_over`、`GpuInit` 的欄位、sandbox 的 probe）。第 6 階段在 Linux 上用 macOS 的 target 對 `ipc`、`protocol`、`viz_platform`、`viz` 跑過 clippy，`browser` 和 `shell` 編不了；第 7 階段連這個也沒有。
+  - macOS 在第 6、7 階段改過共用的和 macOS 的程式之後，編過、跑過測試、reftest 和兩種情境（下面「跑過的」的「merge 之後」）；`boundary`、WPT、fuzz 和 `--in-process-gpu` 的情境從 5d 之後沒有再跑。
   - CI 只有 Linux。第 7 階段改到的 Linux 的程式只有 CI 跑過，沒有在有視窗的 Linux 上再跑。
   - NVIDIA 和 Intel 的 GPU 在 Windows 和 Linux 上都沒有試。有兩張 GPU、合成用的不是畫圖那張的機器也沒有（只用 lavapipe 看過那條路）。
 
@@ -284,6 +284,7 @@
 - **`site_per_process::two_same_site_iframes_share_process_in_process`**（5b，這份 RFC 之前就有）：Viz 在自己的 thread 上收到登記，比 frame 進到 frame tree 晚。改成先等三個 sink 都記下來。
 - `raster_test.py` 的 `test_a_page_scrolled_and_resized` 偶爾是 3 條 thread 不是 2 條（5d）：一次只有一個 tile 的更新由 compositor thread 自己 raster。預期改成 2 或 3。
 - `html` 的 `xml::billion_laughs_and_circular_entities_fail_fast`（6f、7e、CI）：要 2 秒內做完，debug build 在 Linux 上單獨跑 1.7 秒，在 Windows 上 5 到 7 秒。`main` 的 `a124dcfd` 改掉了它慢的原因。
+- **`content_security_policy::upgrade_insecure_requests_end_to_end_headers_reporting_navigations_set_oopif_sandbox_and_meta`**（merge 之後，macOS，整套跑時失敗一次；和 GPU process 無關）：圖片的違規在它的請求送出之前就回報，測試等到三則回報和兩個 iframe 就去查伺服器，那時圖片的請求可能還沒到。讓那個請求晚 500 ms 送出，三次都重現；改成頁面連圖片的 `load` 一起等，同樣的延遲下通過，讓每個請求都帶 `Upgrade-Insecure-Requests` 時照樣失敗。
 
 沒有修的：
 
@@ -520,4 +521,10 @@ GPU process 和 thread 模式（7c2，`target/debug`，還沒有 sandbox，同�
 
 - `cargo test --workspace --no-fail-fast`：71 組、8,961 個通過、3 個 ignored，沒有失敗。`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sanity.py` 八項、`protocol_overview.py --check`、`scripts/viz_mode_test.py` 都過。
 - 真視窗的情境（GPU process）：123 個都過，加上 pipe 的和 `pixels` 四種。
-- macOS 和 Linux 沒有再跑；macOS 的程式在第 6、7 階段改過之後還沒編過。
+- macOS 和 Linux 沒有再跑。
+
+**merge 之後**（macOS，2026-12-22，`main` 的 `7e170a9b`，第 6、7 階段的改動第一次在 macOS 上編和跑）：
+
+- `cargo test --workspace --no-fail-fast`：71 組、8,978 個通過、2 個 ignored，一個失敗（上面「不穩定的測試」的 `content_security_policy` 那個，改了之後 `browser` 的 478 個連跑四輪都過）。`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sanity.py` 八項、`protocol_overview.py --check` 都過。
+- 沒有平台視窗的情境 162 次、`reftest` 168 個都過。
+- 真視窗的情境（GPU process）：123 個裡 121 個過，包括 `gpu-fallback`。`caret-editing-host` 和 `caret-inactive` 連著失敗，都要視窗有焦點，單獨各重跑三次都過；像是那時視窗沒有焦點，但 log 沒有記，沒有證實。

@@ -2566,16 +2566,22 @@ fn upgrade_insecure_requests_end_to_end_headers_reporting_navigations_set_oopif_
     .expect("oopif https server starts");
     let oopif_nav_base = oopif_server.url_for_host("www1.web-platform.test", "/nav-top");
 
-    // Primary HTTPS server hosting `web-platform.test:<main_port>`.
+    // Primary HTTPS server hosting `web-platform.test:<main_port>`. The page
+    // is done once the image has loaded too: its violation is reported before
+    // its request is sent, so the three reports don't say the server has it.
     let uir_page_html = format!(
         "<!DOCTYPE html><script>\
          var seen = [];\
+         function saw(what) {{\
+           seen.push(what);\
+           if (seen.length >= 4) document.title = 'RPTS=' + seen.sort().join('|');\
+         }}\
          document.addEventListener('securitypolicyviolation', function(e) {{\
-           seen.push(e.disposition + ':' + e.effectiveDirective + ':' + e.blockedURI);\
-           if (seen.length >= 3) document.title = 'RPTS=' + seen.sort().join('|');\
+           saw(e.disposition + ':' + e.effectiveDirective + ':' + e.blockedURI);\
          }});\
          </script>\
-         <img src='http://web-platform.test:{target_port}/pic.png'>\
+         <img src='http://web-platform.test:{target_port}/pic.png' \
+              onload=\"saw('img:load')\" onerror=\"saw('img:error')\">\
          <iframe src='http://web-platform.test:{target_port}/subframe'></iframe>\
          <iframe src='{local_http}'></iframe>"
     );
@@ -2695,6 +2701,10 @@ fn upgrade_insecure_requests_end_to_end_headers_reporting_navigations_set_oopif_
             "report:frame-src:http://web-platform.test:{target_port}"
         )),
         "missing Report-Only frame violation with pre-upgrade URL: {title}"
+    );
+    assert!(
+        title.contains("img:load"),
+        "the upgraded image must load: {title}"
     );
     assert!(
         main_https
