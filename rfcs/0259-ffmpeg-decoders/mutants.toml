@@ -652,3 +652,200 @@ to = '''
         print("failed: an input above")
         return 1
     return 0'''
+
+[[mutant]]
+name = "newer: a point release passes"
+file = "scripts/ci.py"
+test = ["python3", "scripts/ci_ffmpeg_test.py"]
+from = '''
+        return 0
+    print(
+        f"FFmpeg {', '.join(fixes)} is out'''
+to = '''
+        return 0
+    return 0
+    print(
+        f"FFmpeg {', '.join(fixes)} is out'''
+
+[[mutant]]
+name = "newer: the linked one is newer than itself"
+file = "scripts/ci.py"
+test = ["python3", "scripts/ci_ffmpeg_test.py"]
+from = '''
+if version > linked)'''
+to = '''
+if version >= linked)'''
+
+[[mutant]]
+name = "newer: a later series fails"
+file = "scripts/ci.py"
+test = ["python3", "scripts/ci_ffmpeg_test.py"]
+from = '''
+if version[:2] == linked[:2]]'''
+to = '''
+if True]'''
+
+[[mutant]]
+name = "newer: a later series isn't told of"
+file = "scripts/ci.py"
+test = ["python3", "scripts/ci_ffmpeg_test.py"]
+from = '''
+    if later:
+        print('''
+to = '''
+    if False:
+        print('''
+
+[[mutant]]
+name = "newer: only the major version is the series"
+file = "scripts/ci.py"
+test = ["python3", "scripts/ci_ffmpeg_test.py"]
+from = '''
+if version[:2] == linked[:2]]'''
+to = '''
+if version[:1] == linked[:1]]'''
+
+[[mutant]]
+name = "newer: work begun is a release"
+file = "scripts/ci.py"
+test = ["python3", "scripts/ci_ffmpeg_test.py"]
+from = '''
+match = re.fullmatch(r"n(\d+)\.(\d+)(?:\.(\d+))?", tag)'''
+to = '''
+match = re.match(r"n(\d+)\.(\d+)(?:\.(\d+))?", tag)'''
+
+[[mutant]]
+name = "newer: any list is believed"
+file = "scripts/ci.py"
+test = ["python3", "scripts/ci_ffmpeg_test.py"]
+from = '''
+    if linked not in releases:'''
+to = '''
+    if False:'''
+
+[[mutant]]
+name = "newer: versions as text"
+file = "scripts/ci.py"
+test = ["python3", "scripts/ci_ffmpeg_test.py"]
+from = '''
+return (int(match[1]), int(match[2]), int(match[3] or 0)) if match else None'''
+to = '''
+return (int(match[1]), int(match[2]), match[3] or "") if match else None'''
+
+[[mutant]]
+name = "newer: git's failure is an empty list"
+file = "scripts/ci.py"
+test = ["python3", "scripts/ci_ffmpeg_test.py"]
+from = '''
+            raise OSError(out.stderr.strip())'''
+to = '''
+            pass'''
+
+[[mutant]]
+name = "tried: once"
+file = "scripts/ci.py"
+test = ["python3", "scripts/ci_ffmpeg_test.py"]
+from = '''
+for attempt in range(1, ARCHIVE_ATTEMPTS + 1):
+        try:
+            return get()'''
+to = '''
+for attempt in range(ARCHIVE_ATTEMPTS, ARCHIVE_ATTEMPTS + 1):
+        try:
+            return get()'''
+
+[[mutant]]
+name = "tried: what isn't there is asked for again"
+file = "scripts/ci.py"
+test = ["python3", "scripts/ci_ffmpeg_test.py"]
+from = '''
+            if error.code < 500 and error.code != 429:
+                raise SystemExit(f"{what}: {error}") from error'''
+to = '''
+            if False:
+                raise SystemExit(f"{what}: {error}") from error'''
+
+[[mutant]]
+name = "tried: a busy server is given up"
+file = "scripts/ci.py"
+test = ["python3", "scripts/ci_ffmpeg_test.py"]
+from = '''
+            if error.code < 500 and error.code != 429:
+                raise SystemExit(f"{what}: {error}") from error'''
+to = '''
+            if True:
+                raise SystemExit(f"{what}: {error}") from error'''
+
+[[mutant]]
+name = "link: the list's hash isn't checked"
+file = "scripts/ci.py"
+test = ["python3", "scripts/ci_ffmpeg_test.py"]
+from = '''
+        if digest != listed[name]:'''
+to = '''
+        if False:'''
+
+[[mutant]]
+name = "link: a platform may be lost"
+file = "scripts/ci.py"
+test = ["python3", "scripts/ci_ffmpeg_test.py"]
+from = '''
+    if missing := [name for name in before if name not in found]:'''
+to = '''
+    if missing := []:'''
+
+[[mutant]]
+name = "link: a new platform is left out"
+file = "scripts/ci.py"
+test = ["python3", "scripts/ci_ffmpeg_test.py"]
+from = '''
+    names = before + [name for name in found if name not in before]'''
+to = '''
+    names = before'''
+
+[[mutant]]
+name = "link: in the release's order"
+file = "scripts/ci.py"
+test = ["python3", "scripts/ci_ffmpeg_test.py"]
+from = '''
+    names = before + [name for name in found if name not in before]'''
+to = '''
+    names = list(found)'''
+
+[[mutant]]
+name = "link: the comments are lost"
+file = "scripts/ci.py"
+test = ["python3", "scripts/ci_ffmpeg_test.py"]
+from = '''
+*comments, f"tag {args.tag}"'''
+to = '''
+f"tag {args.tag}"'''
+
+[[mutant]]
+name = "link: the tag stays"
+file = "scripts/ci.py"
+test = ["python3", "scripts/ci_ffmpeg_test.py"]
+from = '''
+*comments, f"tag {args.tag}"'''
+to = '''
+*comments, f"tag {old}"'''
+
+[[mutant]]
+name = "link: any tag"
+file = "scripts/ci.py"
+test = ["python3", "scripts/ci_ffmpeg_test.py"]
+from = '''
+    grempreg_version(args.tag)
+'''
+to = '''
+
+'''
+
+[[mutant]]
+name = "link: any name of a file"
+file = "scripts/ci.py"
+test = ["python3", "scripts/ci_ffmpeg_test.py"]
+from = '''
+(grempreg-[\w.-]+\.tar\.gz)", line)'''
+to = '''
+(.+)", line)'''

@@ -38,7 +38,7 @@ decoder.finish(); // 之後 receive 到 None：解碼器還留著的
 
 fuzzer（`--cfg fuzzing`）在 Linux 上連結同一個 release 的另一份（`-fuzz`）：帶 AddressSanitizer 和「走到哪裡」的標記，沒有組合語言。其他平台沒有這一份，fuzzer 連結平常的，建置時有警告。
 
-換一個 release：改 `grempreg.txt` 的 tag 和雜湊，跑測試，照 `soundness.md` 的「升級時」重看一次假設。
+換一個 release：`python3 scripts/ci.py ffmpeg <tag>` 下載它、算雜湊、改寫 `grempreg.txt`；整個步驟見 `docs/README.md` 的「升級 FFmpeg」。FFmpeg 出了新的修正版時，每天的 CI 會失敗（`ci.py ffmpeg --check`）。
 
 ## 測試
 

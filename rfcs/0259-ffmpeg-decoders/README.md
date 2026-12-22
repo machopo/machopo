@@ -53,7 +53,7 @@ decoder.flush(); // 拖曳之後
 升級 FFmpeg 的人：
 
 1. 在 `grempreg` 把 `machopo` 分支移到新的修正版，推 `machopo-v9.1.1-1` 這樣的 tag，等 CI（每個平台幾分鐘）。
-2. 在 machopo 跑一個指令，它下載新的 release、算好雜湊、改好設定。
+2. 在 machopo 跑 `python3 scripts/ci.py ffmpeg machopo-v9.1.1-1`，它下載新的 release、算好雜湊、改好設定。
 3. 跑這個 crate 的測試，照它的 `soundness.md` 重看一次假設，兩邊一起 commit。
 
 ## 詳細設計
@@ -173,11 +173,11 @@ decoder.flush(); // 拖曳之後
 13. **第 2 步在 macOS 上做；HE-AAC 兩版都在那裡用系統附的 `afconvert` 做出測試檔，試過的才寫「支援」**。macOS 是主要的驗收平台，在那裡編也不用等 GitHub 的機器。第 1 版在 Windows 上已經用系統的編碼器做出檔案、解對了（`details.md` 的「HE-AAC」）；第 2 版（連立體聲也省掉）Windows 做不出來。
 14. **H.264 交出去的畫面又被寫：當成已知的問題，不修，等 FFmpeg 更新**（2026-12-22，`details.md` 的「交出去的畫面又被寫」）。後果只是畫面的一半變了，不會越界，一般的影片碰不到；fork 繼續不改 FFmpeg 的原始碼。代價是 `media_ffmpeg` 的「safe 的程式不會有 undefined behavior」少了這一種，寫在它的 `soundness.md`。有一個測試確認 bug 還在，升級到修好的版本時會失敗。不選在 fork 修（每次升級要重看一個自己的修正），不選複製一份（每張多花時間，多條執行緒時還擋不完全）。
 
+15. **每天的 CI 比對 FFmpeg 的 tag，同一系列有新的修正版就失敗**（2026-12-22）：`nightly.yml` 的 `ffmpeg-release` 跑 `ci.py ffmpeg --check`，幾秒；升級之前每天都是紅的。9.2 這種新的系列只印出來：它帶來的是新功能，舊的系列還會繼續出修正版。看的是 FFmpeg 在 GitHub 的鏡像，和 fork 的上游同一個。不選只寫進文件：這份函式庫解析網頁的資料，9.0 出來後不到四個月有三個修正版、第一個只隔 9 天，靠人記容易漏。Chromium 沒有對應的做法，它跟著 `master` 定期合併。
+
 ## 待決定
 
-都不影響上面的決定，在那一步開始時定：
-
-- **怎麼知道出了新的修正版**（第 3 步）：每天的 CI 比對 FFmpeg 的 tag，或只寫進文件靠人看。
+沒有。
 
 ## 之後的可能
 

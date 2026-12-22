@@ -80,6 +80,7 @@ python3 scripts/ci.py fork vello         # check a fork out in ../third_party an
 python3 scripts/ci.py fork --off vello   # back to the pinned commit (don't commit Cargo.lock in between)
 python3 scripts/ci.py v8                 # after `fork rusty_v8`: build V8 from the checkout, then link
                                          # it with RUSTY_V8_ARCHIVE=$PWD/../third_party/rusty_v8_artifacts
+python3 scripts/ci.py ffmpeg TAG         # link another release of our FFmpeg
 ```
 
 ## License

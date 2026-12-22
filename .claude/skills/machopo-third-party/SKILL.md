@@ -1,7 +1,7 @@
 ---
 name: machopo-third-party
 description: >-
-  修改或升級 `../third_party/` 的 fork（`rusty_v8`、`taffy`、`vello`、`wasmtime`）、
+  修改或升級 `../third_party/` 的 fork（`rusty_v8`、`taffy`、`vello`、`wasmtime`）、FFmpeg（`grempreg`）、
   WPT、獨立專案 `elise` / `sunaba`，或調整 `third_party.toml` 與 Rust toolchain 版本時使用。
 ---
 
@@ -32,6 +32,11 @@ description: >-
 - 改了 `rusty_v8` 的 C++（如 `src/binding.cc`）或 V8 設定，要重編 V8（`python3 scripts/ci.py v8`：第一次約 40 分鐘，之後增量），並通知其他人共用 artifact（`../third_party/rusty_v8_artifacts`）會跟著換。只改 Rust 部分不用重編，也不用發 release：在 fork 的 Actions 手動跑 `machopo-crate.yml` 做精簡 commit。
 - `bindings` 開始讀 V8 的新檔案時，先加進 fork 的 `machopo/crate-v8-files.txt`（精簡 commit 只帶這些）。
 - 升級與發 release 的步驟見 `docs/README.md` 的「其他會牽動文件的變更」。
+
+## `grempreg`（FFmpeg）
+
+- 不是 Cargo 的依賴：`media_ffmpeg` 的 `build.rs` 下載它的 release，tag 和雜湊在 `crates/media_ffmpeg/grempreg.txt`，只用 `python3 scripts/ci.py ffmpeg <tag>` 改。`ci.py fork` 不管它，要改時自己 clone，編好的用 `GREMPREG_DIR` 指過去。
+- 每天的 CI 的 `ffmpeg-release` 失敗就是 FFmpeg 出了新的修正版：照 `docs/README.md` 的「升級 FFmpeg」做。
 
 ## `elise` 與 `sunaba`（machopo 獨立專案）
 

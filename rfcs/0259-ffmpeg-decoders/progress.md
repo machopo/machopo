@@ -11,8 +11,8 @@
 | 1a fork 的內容在本機寫好，Windows 上跑過 | ✅ | 2026-12-22 |
 | 1b 推到 `machopo/grempreg`，CI 編四份，第一個 release | ✅（`machopo-v9.1-1`） | 2026-12-22 |
 | 2 crate | macOS 和 Linux（CI）上過了；Windows 還沒跑（下面的「接著做」） | |
-| 3a fuzz | 寫好了，macOS 上跑過；CI 上還沒跑（下面的「接著做」） | |
-| 3b 升級 | 還沒開始，先決定怎麼知道出了新的修正版（`README.md` 的「待決定」） | |
+| 3a fuzz | ✅ | 2026-12-22 |
+| 3b 升級 | 寫好了；`ffmpeg-release` 還沒在 CI 上跑過 | |
 
 ## 接著做
 
@@ -21,7 +21,6 @@
    - `bindings.h` 加 `AV_CODEC_FLAG_UNALIGNED`（它是帶轉型的巨集，`bindgen` 不產生）；之後拿掉 `src/ffi.rs` 自己寫的。
    - 看新版有沒有 `a08f7b803e`（H.264 多條執行緒會卡死的修正，9.1 沒有；我們碰不碰得到還沒試），和 `ffmpeg_still_draws_into_a_field_given_out_alone` 有沒有開始失敗（第 14 條的 bug 修好了）。
 2. Windows 上跑：`cargo test -p media_ffmpeg` 和 `cargo test -p shell --test it renderer_sandbox`。要看的是 `a_video_is_decoded_in_the_sandbox`：`machopo` 現在靜態地匯入 `bcrypt.dll`，renderer 的 sandbox 載入得了嗎。
-3. push 之後手動開始 `nightly.yml`，選 `media-fuzz`：第一次在 Linux 上連結帶檢查的那一份。要看的是 runner 的 clang 編的 C 和 Rust 的 nightly 的 AddressSanitizer 接不接得起來。
 
 做 `<audio>` 的人要知道的：聲音包含開頭多出來的 sample，要自己丟（第 11 條）；`canPlayType` 只能對試過的格式說「可以」；MP4 的 Opus 的 `dOps` 要先轉成 `OpusHead`。
 
@@ -40,7 +39,8 @@
 | 改壞的封包 | `cargo test -p media_ffmpeg --test it bad_data::` |
 | 怪的 `AVFrame`、授權是 LGPL 2.1、版本號和綁定一致 | `cargo test -p media_ffmpeg --lib` |
 | 在 renderer 的 sandbox 裡真的解一段 | `cargo test -p shell --test it renderer_sandbox` 的 `a_video_is_decoded_in_the_sandbox`（macOS、Linux 上過了） |
-| 四個 fuzzer 跑得起來、抓得到放進去的 bug；每天的 CI 跑 | `python3 scripts/test.py media_ffmpeg fuzz`；`nightly.yml` 的 `media-fuzz`（還沒跑過） |
+| 四個 fuzzer 跑得起來、抓得到放進去的 bug；每天的 CI 跑 | `python3 scripts/test.py media_ffmpeg fuzz`；`nightly.yml` 的 `media-fuzz` |
+| 更新雜湊只要一個指令；FFmpeg 出了新的修正版時會知道 | `python3 scripts/ci_ffmpeg_test.py`；`python3 scripts/ci.py ffmpeg --check`（`nightly.yml` 的 `ffmpeg-release`） |
 
 ## 做過的檢查
 
@@ -102,3 +102,12 @@
   - 所以加了樣本 `h264_interlaced`（交錯、兩個 slice、CAVLC），走到的地方也從 6,804 變成 7,836。
 - **跑了 8 分鐘，沒有找到問題**：H.264 196,800 次、VP9 123,511 次、AAC 505,902 次、Opus 324,987 次。留下的 7,338 個輸入用平常連結的那一份（有組合語言）全部跑過，也沒有。
 - mutation test（`mutants.toml` 裡 `fuzz` 開頭的，和 `Release::build` 的三條）：16 條全部抓到。
+- CI（Linux x86-64，release 的帶檢查的那一份；https://github.com/machopo/machopo/actions/runs/51070725660 ，`0fad6b15`）：連結得起來，clang 15 編的 C 和 Rust 的 nightly 的 AddressSanitizer 接得上。跑了 30 分鐘，沒有找到問題：H.264 206,232 次、VP9 308,011 次、AAC 452,700 次、Opus 580,941 次；留下的 6,897 個輸入在平常連結的那一份上也過。整個 job 33 分半，編譯只要 23 秒。
+- 每天的從 30 分鐘改成 20 分鐘（使用者要求）：語料每天接著用。
+
+### 3b（2026-12-22，macOS arm64）
+
+- `ci.py ffmpeg --check` 對真的 FFmpeg 的 tag：9.1 是這個系列最新的，半秒。
+- `ci.py ffmpeg machopo-v9.1-1`（現在釘住的那一個）：重新下載四份、算雜湊，寫出來的 `grempreg.txt` 和原本逐位元組相同，18 秒。真的換到另一個 release 還沒有做過，要等 fork 有下一個。
+- mutation test（`mutants.toml` 裡 `newer`、`tried`、`link` 開頭的）：20 條全部抓到。
+- 整個第 3 步做完之後：`cargo test --workspace` 9037 個全部通過，`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check` 和 `sanity.py` 八項都過。

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""The tools around the build: V8, the projects in ../third_party, and the
-wasm guests.
+"""The tools around the build: V8, the projects in ../third_party, FFmpeg,
+and the wasm guests.
 
     python scripts/ci.py v8        # build V8 (debug and release) from our rusty_v8 fork, to work on the fork
     python scripts/ci.py third-party  # sync ../third_party (WPT, Speedometer) to the commits machopo pins
@@ -10,6 +10,9 @@ wasm guests.
     python scripts/ci.py patches NAME # export a fork's commits since its upstream to patches/NAME
     python scripts/ci.py patches --check [NAME]
                                       # check that patches/<name>/ on upstream_rev gives the commit Cargo.toml pins
+    python scripts/ci.py ffmpeg TAG   # link that release of our FFmpeg (grempreg): download it, and write its hashes down
+    python scripts/ci.py ffmpeg --check
+                                      # fail if FFmpeg has a point release newer than the one machopo links
     python scripts/ci.py guests    # rebuild the wasm guests (C) with wasi-sdk and wit-bindgen
 
 Everything runs against the V8 that `.cargo/config.toml` names: the prebuilt
@@ -27,6 +30,8 @@ Standard library only. Every command exits non-zero on failure.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import http.client
 import os
 import random
 import re
@@ -36,9 +41,13 @@ import sys
 import tarfile
 import tempfile
 import time
+import urllib.error
 import urllib.request
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TypeVar
 
 ROOT = Path(__file__).resolve().parent.parent
 # Vendored and forked upstream code lives next to the repo, in
@@ -270,9 +279,7 @@ def sync_archive(name: str, path: Path, pin: Pin) -> list[str]:
     short is tried again (`ARCHIVE_ATTEMPTS`). A folder without
     `ARCHIVE_REV` isn't one this made, so it is left as it is, with why.
     Why it couldn't, if it couldn't."""
-    import http.client
     import io
-    import urllib.error
     import zlib
 
     marker = path / ARCHIVE_REV
@@ -866,6 +873,157 @@ def cmd_fork(args: argparse.Namespace) -> int:
     return 0
 
 
+# --- ffmpeg -----------------------------------------------------------------
+
+# The release of our FFmpeg that `media_ffmpeg` links, and the SHA-256 of
+# each of its files: its build script reads it.
+GREMPREG = ROOT / "crates" / "media_ffmpeg" / "grempreg.txt"
+GREMPREG_RELEASES = "https://github.com/machopo/grempreg/releases/download"
+# FFmpeg's mirror of its own, the upstream the fork is rebased on.
+FFMPEG = "https://github.com/FFmpeg/FFmpeg.git"
+
+T = TypeVar("T")
+
+
+def tried(what: str, get: Callable[[], T]) -> T:
+    """What `get` gives, asked again (as `sync_archive` does) when it fails
+    in a way that may pass."""
+    for attempt in range(1, ARCHIVE_ATTEMPTS + 1):
+        try:
+            return get()
+        except urllib.error.HTTPError as error:
+            if error.code < 500 and error.code != 429:
+                raise SystemExit(f"{what}: {error}") from error
+            failure: Exception = error
+        except (OSError, http.client.HTTPException, subprocess.TimeoutExpired) as error:
+            failure = error
+        if attempt < ARCHIVE_ATTEMPTS:
+            delay = archive_retry_delay(attempt)
+            print(f"{what}: try {attempt} of {ARCHIVE_ATTEMPTS} failed ({failure}); again in {delay:.1f}s", flush=True)
+            time.sleep(delay)
+    raise SystemExit(f"{what}: failed {ARCHIVE_ATTEMPTS} times: {failure}")
+
+
+def downloaded(url: str) -> bytes:
+    def get() -> bytes:
+        with urllib.request.urlopen(url, timeout=300) as response:
+            return response.read()
+
+    return tried(url, get)
+
+
+Version = tuple[int, int, int]
+
+
+def ffmpeg_version(tag: str) -> Version | None:
+    """The version FFmpeg's `tag` is the release of (`n9.1`, `n9.1.1`);
+    none of another (`n9.2-dev`, where the work on 9.2 began)."""
+    match = re.fullmatch(r"n(\d+)\.(\d+)(?:\.(\d+))?", tag)
+    return (int(match[1]), int(match[2]), int(match[3] or 0)) if match else None
+
+
+def ffmpeg_name(version: Version) -> str:
+    """As FFmpeg writes it: 9.1, 9.1.1."""
+    return ".".join(map(str, version if version[2] else version[:2]))
+
+
+def grempreg_version(tag: str) -> Version:
+    """The version of FFmpeg in our release `tag` (`machopo-v9.1.1-2`)."""
+    match = re.fullmatch(r"machopo-v([\d.]+)-\d+", tag)
+    version = ffmpeg_version(f"n{match[1]}") if match else None
+    if version is None:
+        raise SystemExit(f"{tag} isn't a release of grempreg: they are machopo-v<FFmpeg's version>-<n>")
+    return version
+
+
+def linked_grempreg() -> str:
+    match = re.search(r"^tag (\S+)$", GREMPREG.read_text(encoding="utf-8"), re.MULTILINE)
+    if match is None:
+        raise SystemExit(f"{GREMPREG} names no tag")
+    return match[1]
+
+
+def ffmpeg_releases() -> set[Version]:
+    def get() -> str:
+        out = subprocess.run(
+            ["git", "ls-remote", "--refs", FFMPEG, "refs/tags/n*"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            # A repository that isn't there is asked a user's name for.
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
+        if out.returncode != 0:
+            raise OSError(out.stderr.strip())
+        return out.stdout
+
+    tags = [line.rpartition("refs/tags/")[2] for line in tried(FFMPEG, get).splitlines()]
+    return {version for version in map(ffmpeg_version, tags) if version is not None}
+
+
+def check_ffmpeg() -> int:
+    """Whether FFmpeg fixed something since the release machopo links: a
+    point release of the same series fails. A later series is only told of:
+    it brings features, and the older one still gets the fixes."""
+    linked = grempreg_version(linked_grempreg())
+    releases = ffmpeg_releases()
+    # Else a list that came back short would pass for nothing new.
+    if linked not in releases:
+        raise SystemExit(f"{FFMPEG} has no n{ffmpeg_name(linked)}, which machopo links: is that all of its tags?")
+    newer = sorted(version for version in releases if version > linked)
+    later = [ffmpeg_name(version) for version in newer if version[:2] != linked[:2]]
+    if later:
+        print(f"of later series: FFmpeg {', '.join(later)}")
+    fixes = [ffmpeg_name(version) for version in newer if version[:2] == linked[:2]]
+    if not fixes:
+        print(f"FFmpeg {ffmpeg_name(linked)}, which machopo links, is the newest of its series")
+        return 0
+    print(
+        f"FFmpeg {', '.join(fixes)} is out, and machopo links {ffmpeg_name(linked)}.\n"
+        f"What changed: https://github.com/FFmpeg/FFmpeg/compare/n{ffmpeg_name(linked)}...n{fixes[-1]}\n"
+        f'To move: "Updating FFmpeg" in grempreg\'s README.machopo.md, then `ci.py ffmpeg` with its new release.'
+    )
+    return 1
+
+
+def grempreg_files(tag: str) -> dict[str, str]:
+    """The files of our release `tag`, each with its SHA-256: of what was
+    downloaded, which must be what the release's own list says."""
+    listed: dict[str, str] = {}
+    for line in downloaded(f"{GREMPREG_RELEASES}/{tag}/SHA256SUMS").decode().splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64}) [ *](grempreg-[\w.-]+\.tar\.gz)", line)
+        if match is None:
+            raise SystemExit(f"{tag}'s SHA256SUMS: what is `{line}`?")
+        listed[match[2]] = match[1]
+    with ThreadPoolExecutor() as pool:
+        files = pool.map(lambda name: downloaded(f"{GREMPREG_RELEASES}/{tag}/{name}"), listed)
+        found = {name: hashlib.sha256(data).hexdigest() for name, data in zip(listed, files, strict=True)}
+    for name, digest in found.items():
+        if digest != listed[name]:
+            raise SystemExit(f"{tag}'s {name} isn't what its SHA256SUMS says: {digest}, not {listed[name]}")
+    return found
+
+
+def cmd_ffmpeg(args: argparse.Namespace) -> int:
+    if args.check:
+        return check_ffmpeg()
+    old = linked_grempreg()
+    grempreg_version(args.tag)
+    found = grempreg_files(args.tag)
+    lines = GREMPREG.read_text(encoding="utf-8").splitlines()
+    comments = [line for line in lines if line.startswith("#")]
+    before = [line.split()[1] for line in lines if line and not line.startswith(("#", "tag "))]
+    # A platform would stop building, which only its own build would tell.
+    if missing := [name for name in before if name not in found]:
+        raise SystemExit(f"{args.tag} lacks {', '.join(missing)}, which {old} has")
+    # In the order they were, so that the diff is the hashes.
+    names = before + [name for name in found if name not in before]
+    text = "\n".join([*comments, f"tag {args.tag}", *(f"{found[name]}  {name}" for name in names)]) + "\n"
+    GREMPREG.write_text(text, encoding="utf-8", newline="\n")
+    print(f"media_ffmpeg links {args.tag} now, and {old} before")
+    return 0
+
+
 # --- guests -------------------------------------------------------------------
 
 # The DOM's C guests (`dom_wasm`'s tests): each `<name>.c` there is
@@ -1019,6 +1177,18 @@ def main() -> int:
         help="check that patches/<name>/ on upstream_rev gives the commit Cargo.toml pins",
     )
     patches.set_defaults(func=cmd_patches)
+    ffmpeg = sub.add_parser(
+        "ffmpeg",
+        help="link another release of our FFmpeg, or --check that FFmpeg has no newer point release",
+    )
+    which = ffmpeg.add_mutually_exclusive_group(required=True)
+    which.add_argument("tag", nargs="?", help="the release of github.com/machopo/grempreg, as machopo-v9.1-1")
+    which.add_argument(
+        "--check",
+        action="store_true",
+        help="fail if FFmpeg has a point release newer than the one machopo links (asks GitHub)",
+    )
+    ffmpeg.set_defaults(func=cmd_ffmpeg)
     guests = sub.add_parser("guests", help="rebuild dom_wasm's test guests (C) with wasi-sdk and wit-bindgen")
     guests.set_defaults(func=cmd_guests)
 

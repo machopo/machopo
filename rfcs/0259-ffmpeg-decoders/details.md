@@ -141,9 +141,9 @@ Chromium 也是直接用 FFmpeg 畫的畫面，不複製（沒有查它知不知
 
 ## 找錯用的那一份要注意的
 
-在 CI 上編得過，也解得出一樣的結果（`progress.md` 的 1b）。在 macOS 上自己編的一份拿來 fuzz 過（`progress.md` 的 3），CI 的那一份還沒有（關掉組合語言：`README.md` 的第 7 條）：
+在 CI 上編得過，也解得出一樣的結果（`progress.md` 的 1b）。拿來 fuzz 過，CI 的和 macOS 上自己編的都是（`progress.md` 的 3a；關掉組合語言：`README.md` 的第 7 條）：
 
-- 那次連結的是 clang 自己的 AddressSanitizer 的 runtime。fuzz 時由 Rust 的 nightly 提供，C 的部分是 runner 上的 clang 編的，兩邊的 LLVM 版本不同。它們的介面很少變，但是要試了才知道。macOS 上是 Homebrew 的 clang 23 編的，接得起來；蘋果自己的 clang 沒有試（它的 AddressSanitizer 用自己的版本號，接不上 Rust 的【推論】）。
+- 那次連結的是 clang 自己的 AddressSanitizer 的 runtime。fuzz 時由 Rust 的 nightly 提供，C 的部分是 runner 上的 clang 編的，兩邊的 LLVM 版本不同。它們的介面很少變，CI 上 clang 15 編的接得起來。macOS 上是 Homebrew 的 clang 23 編的，接得起來；蘋果自己的 clang 沒有試（它的 AddressSanitizer 用自己的版本號，接不上 Rust 的【推論】）。
 - 手寫的組合語言沒有標記：裡面的越界看不到，走到哪裡也不會回報。關掉組合語言（`--disable-asm`）時走 C 的版本，檢查得到，但是慢很多。
 - 只找得到我們的四個解碼器裡的錯；上游自己的 fuzz（OSS-Fuzz）本來就在找同樣的東西，我們的主要在找「我們用它的方式」的錯，和確認裁剪過的設定沒有特別的問題。
 
