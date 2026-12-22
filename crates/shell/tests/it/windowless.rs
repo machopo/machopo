@@ -549,6 +549,8 @@ impl browser::GpuPresentation for Surfaces {
         self.0.send((generation, msg)).map_err(|e| e.to_string())
     }
 
+    fn hand_over(&self) {}
+
     fn close(&self) {}
 }
 

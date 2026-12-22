@@ -190,7 +190,7 @@ macOS 上依序做（已決定的事項第 1 條）；每個階段開始前只�
    - **7b Windows 交畫面的原型**：兩條路（`details.md` 的「Windows 的交畫面」）：(A) GPU process 自己的子視窗、Browser `SetParent`；(B) Browser 留著 DirectComposition 的樹、把 composition surface 的 handle 交給 GPU process 建 swap chain。先做 B，之後也做了 A 來比（第 88、89 條），選 B。回答跨 process 顯示不顯示得出來、改大小、延遲和 CPU、輸入落在哪裡、只有 CPU 的 adapter（WARP）行不行、sandbox 要放行什麼；做完定 7c 的做法。
    - **7c Windows 的視窗**：先把 thread 模式改成畫在 composition surface 的 handle 上（現在的預設，量過不比較差才往下），再接 `--gpu-process` 的交畫面和 VSync（第 90 到 92 條）。
    - **7d Windows 的 GPU process 的 sandbox**：和 renderer 一樣緊、只多放行 win32k，建好 device 才降（第 94 到 97 條）。分兩段（第 98 條）：7d1 `sunaba` 讓別的 thread 在降之前也有第一條 thread 的 token；7d2 machopo 的 policy、環境的清單、測試。
-   - **7e Windows 的預設換過來**：視窗的退回 thread 模式、`test.py scenarios --window` 用 process 模式、重跑和量測、整個第 7 階段的檢查。
+   - **7e Windows 的預設換過來**：視窗的退回 thread 模式、`test.py scenarios --window` 用 process 模式、重跑和量測、整個第 7 階段的檢查。用不了 GPU 或 DirectComposition 時的退路是第 99、101 條，NVIDIA 和 Intel 之後再測（第 100 條）。
 
 第 3 到 5 階段的順序可以在第 2 階段做完時重排（例如重開先於 sandbox）。
 
@@ -388,6 +388,12 @@ RFC 0245 的 `../0245-gpu-process-roadmap/details.md` 讀了三家的原始碼�
 
 98. **第 7d 段分兩段，其他照前面定過的**（2026-12-22）：**7d1 `sunaba`**：同一個 process 的別的 thread 在降之前也拿得到第一條 thread 的 token（host 把它的 handle 和其他要繼承的一起給 child；試過 child 自己從 thread 上開不出來）。同一時間只有一條 thread 有它：從第一條 thread 拿走、交給另一條，由拿到的那條降（`sunaba::windows::InitialToken`）；它的測試和三個平台的 CI；push 和發版前先問使用者，發版由人做。**7d2 machopo**：`gpu_sandbox` 的 Windows 的 policy、`CrGpuMain` 拿 token、建好 device 才降（`GpuSandbox::OnceDeviceMade`）、環境的清單、probe 的測試、文件和整段的檢查。照前面定過的：環境變數只給清單上的（第 36、77 條，加哪些實作時量）；進了之後不開檔案，D3D 和驅動的 shader 快取也是（第 74 條；少了多少實作時量）；trace 的檔案由 Browser 開好交過去（和 Windows 的 renderer 一樣）；進不了時以 5 結束，沒有只關 GPU 的 sandbox 的開關（第 37 條）；不限制記憶體（Chromium 給 1 TB，等於沒有）。
 
+99. **機器有 GPU、在 Windows 的 sandbox 裡卻建不出 device 時，預設的退回 thread 模式，記一行警告**（2026-12-22，7e）：驅動有 DLL 沒有微軟的簽章（第 95 條）、或要 sandbox 擋掉的東西時，wgpu 跳過那張 GPU，改在 WARP 上畫，不算失敗，所以不會走到第 41 條的退路。現在 GPU process 找不到 GPU 時問 DXGI 有沒有列出硬體的，有的話照「啟動就失敗」處理（第 40 條），Browser 退回 thread，在沒有 sandbox 的 Browser 裡用那張 GPU。真的沒有 GPU 的機器（虛擬機）退回去也是 WARP，所以留在 sandbox 裡。明確給了 `--gpu-process` 的不退（第 41 條），用 WARP 畫、記警告。理由：只試過 AMD，換預設不該讓任何人比現在慢（WARP 上網頁換顏色到螢幕上約 220 到 250 ms，用 GPU 約 15 ms，7b 量的）。Chromium 不放鬆 sandbox、也不退回 Browser，往下換軟體的 GL、再換只跑合成（`content/browser/gpu/gpu_data_manager_impl_private.cc` 的 `InitializeGpuModes`、`FallBackToNextGpuMode`，2026-12-22 讀的）；它的 sandbox 比較鬆、各家的驅動都有人跑過，比較不會碰到。不選留在 WARP：sandbox 一直在，但很慢，使用者多半不知道為什麼。不選換一個比較鬆的 sandbox 再試：`sunaba` 要多寫一種 token，而且沒有會失敗的機器可以驗證。代價：那些機器沒有 GPU process 的 sandbox，每次啟動多一次失敗的嘗試；驅動本來就不支援 D3D12 的舊 GPU 也會退，白少了 sandbox。NVIDIA 和 Intel 都試過之後再看要不要改。
+
+100. **NVIDIA 和 Intel 在換預設之後再測**（2026-12-22，7e；改第 94 條的「換預設之前找一台」）：在那之前靠第 99 條，寫進 `docs/limitations.md`。它只管啟動時建不出 device 的；降權之後才出的問題（這時才要載入的 DLL）是當掉 3 次才退（第 41 條），畫錯的沒有東西會發現。不選先在這台測 Intel（i9-13900K 有 UHD 770，被 BIOS 關著）或兩家都測過才換：要改 BIOS、借到或租到 NVIDIA 的機器，7e 會等在那裡。要測時跑 `gpu_sandbox_windows::`、`test.py scenarios --window` 和 `prototype/windows-gpu-sandbox/`。
+
+101. **Windows 的視窗不能用 DirectComposition 時，預設的退回 thread 模式，記一行警告**（2026-12-22，7e；第 48 條在 macOS 上的那樣，不照 Linux 的第 79 條）：設了 `WGPU_DX12_PRESENTATION_SYSTEM=hwnd`（RenderDoc 這類擷取工具用的）、`dcomp.dll` 沒有要的函式（Windows 8 起就有）、或視窗的樹建不起來。明確給了 `--gpu-process` 的照舊印出原因、以 2 結束。理由：使用者自己要直接畫在視窗上，thread 模式做得到；Linux 不開視窗是因為少了公開標準的環境本來就不支援，不是這種。Chromium 這時的 GPU process 畫在它自己的子視窗上（`gpu/ipc/service/image_transport_surface_win.cc` 的 `CreateNativeGLSurface`，2026-12-22 讀的），那個子視窗它本來就有。不選不開視窗：設了那個變數的人要多給一個開關。不選照 Chromium：要多寫、多測一條路，幾乎沒有人用得到。
+
 繼承 RFC 0245 的：切法照 Chromium（第 1 條）、renderer 直連而 GPU process 是能附 handle 的一端（第 3 條）、三種執行的組合（第 4 條）、Browser 不信任 GPU process 的位元組（第 5 條）。
 
 ## 待決定
@@ -422,7 +428,7 @@ RFC 0245 的 `../0245-gpu-process-roadmap/details.md` 讀了三家的原始碼�
 
 **第 7d 段（Windows 的 GPU process 的 sandbox）**：都定了（已決定的事項第 94 到 98 條）。
 
-**第 7e 段（Windows 的預設換過來）**：視窗的退路和量測，在有 NVIDIA 或 Intel 的 GPU 的機器上試 sandbox（第 94 條），開始時定（RFC 0245 的 `../0245-gpu-process-roadmap/roadmap.md` 的 G2 那幾條）。
+**第 7e 段（Windows 的預設換過來）**：都定了（已決定的事項第 99 到 101 條；退回時的畫面照第 92 條，量的照第 81 條）。
 
 **Linux 的階段**：都定了。先記下來的 X11 的視窗和缺協定的 Wayland compositor 在預設換過來時怎麼辦，6f 定了：不開視窗（第 79 條）。
 

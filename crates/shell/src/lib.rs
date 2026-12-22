@@ -77,11 +77,10 @@ pub const NO_CHANNEL_EXIT: u8 = 2;
 
 /// Whether Viz is a GPU process of its own when neither `--gpu-process`
 /// nor `--in-process-gpu` says (Chromium's is everywhere but Android
-/// WebView): on macOS and Linux, whose windows show what a GPU process
-/// draws and which put it in a sandbox; on Windows threads of the
-/// browser's process for now, as the window can't show it yet and it
-/// would have no sandbox.
-pub const GPU_PROCESS_BY_DEFAULT: bool = cfg!(any(target_os = "macos", target_os = "linux"));
+/// WebView): where the window shows what a GPU process draws and it is in
+/// a sandbox.
+pub const GPU_PROCESS_BY_DEFAULT: bool =
+    cfg!(any(target_os = "macos", target_os = "linux", windows));
 
 /// Viz as a GPU process of its own: `executable` (machopo's) started again
 /// as one, and whether, once none can run (one has gone too often lately,
@@ -159,11 +158,12 @@ pub fn gpu_process_launcher(
     fall_back: Option<browser::GpuFallBack>,
     presentation: Option<std::sync::Arc<dyn browser::GpuPresentation>>,
 ) -> browser::GpuLauncher {
+    let falls_back = fall_back.is_some();
     browser::GpuLauncher::Process {
         start: Box::new(move || {
             let mut command = std::process::Command::new(&executable);
             command.arg(GPU_PROCESS_SWITCH);
-            gpu_sandbox::append_switches(&mut command);
+            gpu_sandbox::append_switches(&mut command, falls_back);
             gpu_watchdog::append_switches(&mut command);
             gpu_sandbox::limit_environment(&mut command);
             // Its input is nothing, its output and errors the browser's,

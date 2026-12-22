@@ -2,7 +2,7 @@
 scenario's screenshot is the frame Viz drew, read back from the GPU, which
 is right even where the window shows nothing of it (its DirectComposition
 tree without the surface Viz draws into, say). `test.py scenarios --window`
-runs it, once for each place Viz runs.
+runs it, once for each way Viz runs (`RUNS`).
 
 `PrintWindow` with `PW_RENDERFULLCONTENT` reads what DWM has of a window,
 DirectComposition's content with it, behind other windows too, and needs no
@@ -39,6 +39,16 @@ GROUND = (255, 255, 0)
 COLORS = (((255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 0, 255)),
           ((0, 255, 255), (128, 0, 0), (0, 128, 0), (0, 0, 128)))
 BLACK = (0, 0, 0)
+# The ways Viz runs on Windows, each machopo's switches and environment:
+# threads of the browser's; a GPU process; machopo's default, a GPU process
+# that threads take the place of once it can't run; and that default with
+# the window drawn on itself, which only threads do.
+RUNS = {
+    "threads": (["--in-process-gpu"], {}),
+    "gpu-process": (["--gpu-process"], {}),
+    "default": ([], {}),
+    "default-hwnd": ([], {"WGPU_DX12_PRESENTATION_SYSTEM": "hwnd"}),
+}
 # The window's where nothing is drawn yet, light (`BrowserTheme`'s
 # `window_backdrop_color`): driven through the pipe, it always is.
 BACKDROP = (241, 243, 244)
@@ -230,13 +240,13 @@ class GpuProcess:
 class Window:
     """machopo with its window, driven through the pipe."""
 
-    def __init__(self, binary: Path, switches: list[str], log) -> None:
+    def __init__(self, binary: Path, switches: list[str], env: dict[str, str], log) -> None:
         import common
 
         process, to_browser, from_browser = common.start_with_pipe(
             [str(binary), "--remote-debugging-pipe", *switches],
             stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-            env={**os.environ, "RUST_LOG": "info", "NO_COLOR": "1"})
+            env={**os.environ, "RUST_LOG": "info", "NO_COLOR": "1", **env})
         self.pipe = common.CdpPipe(process, to_browser, from_browser)
         self.pipe.name = "machopo"
 
@@ -332,15 +342,43 @@ def check_backdrop(window: Window, corners: tuple) -> None:
             gpu.resume()
 
 
-def check(binary: Path, switches: list[str], log) -> list[str]:
+def check_drivers(window: Window) -> bool:
+    """Whether Viz is in a GPU process: machopo's own process then hasn't
+    loaded the GPU's drivers, and has where Viz is its threads."""
+    in_gpu_process = window.gpu_process() is not None
+    if loads_the_gpus_drivers(window.pipe.process.pid) == in_gpu_process:
+        raise RuntimeError("machopo's own process " + (
+            "loads the GPU's drivers, which its GPU process draws with" if in_gpu_process
+            else "draws without the GPU's drivers"))
+    return in_gpu_process
+
+
+def end_gpu_process(window: Window, to: int, top: int) -> int:
+    """The GPU process ended, the last frame stays till the first of what
+    draws in its place, which has `COLORS[to]`: how many times the window
+    was read till then."""
+    with GpuProcess(window.gpu_process()) as gpu:
+        gpu.kill()
+    window.change(to)
+    return window.never_blank_till(COLORS[to], "the GPU process ended", top)
+
+
+def check(binary: Path, switches: list[str], env: dict[str, str], log) -> list[str]:
     """What the window shows, step by step, with machopo run with
-    `switches`; `RuntimeError` at the first that is wrong."""
+    `switches` and `env`; `RuntimeError` at the first that is wrong."""
     said = []
-    window = Window(binary, switches, log)
+    window = Window(binary, switches, env, log)
     try:
         window.open()
         window.resize(500, 400)
         top = window.shows(COLORS[0], "the page opened").ui()
+        if env:
+            # Drawn on the window itself, by threads whatever the default.
+            window.resize(900, 700)
+            window.shows(COLORS[0], "the window resized", top)
+            if check_drivers(window):
+                raise RuntimeError("a GPU process draws a window drawn on itself")
+            return ["drawn by threads"]
         reads = 0
         for size in ((900, 700), (400, 350), (1000, 600), (450, 700), (800, 800), (500, 400)):
             window.resize(*size)
@@ -352,42 +390,42 @@ def check(binary: Path, switches: list[str], log) -> list[str]:
         window.change(1)
         reads = window.never_blank_till(COLORS[1], "the GPU device lost", top)
         said.append(f"{reads} over a lost device")
-        in_gpu_process = window.gpu_process() is not None
-        if loads_the_gpus_drivers(window.pipe.process.pid) == in_gpu_process:
-            raise RuntimeError("machopo's own process " + (
-                "loads the GPU's drivers, which its GPU process draws with" if in_gpu_process
-                else "draws without the GPU's drivers"))
-        if in_gpu_process:
+        if check_drivers(window):
             check_backdrop(window, COLORS[1])
             window.shows(COLORS[1], "the GPU process let go on", top)
-            # Ended: the last frame stays till the next one's first. Once
-            # only: in its sandbox a GPU process that loses its device is
-            # ended too, and the third gone isn't started again.
-            with GpuProcess(window.gpu_process()) as gpu:
-                gpu.kill()
-            window.change(0)
-            reads = window.never_blank_till(COLORS[0], "the GPU process ended", top)
-            said.append(f"{reads} over a GPU process ended")
+            said.append(f"{end_gpu_process(window, 0, top)} over a GPU process ended")
+            # The third gone (the one that lost its device in its sandbox
+            # was ended too) isn't started again: by default Viz is threads
+            # of machopo's from then on, which draw into the same tree.
+            if not switches:
+                said.append(f"{end_gpu_process(window, 1, top)} over the last, threads in its place")
+                if check_drivers(window):
+                    raise RuntimeError("a GPU process is started again a third time")
+                window.resize(800, 600)
+                window.never_blank_till(COLORS[1], "the window resized, threads drawing it", top)
     finally:
         window.pipe.close()
     return said
 
 
-def run(binary: Path, switches: list[str]) -> bool:
-    """Checks what the window of `binary`, run with `switches`, shows; says
-    how it went. Whether it went well."""
+def run(binary: Path, switches: list[str], env: dict[str, str] | None = None) -> bool:
+    """Checks what the window of `binary`, run with `switches` and `env`,
+    shows; says how it went. Whether it went well."""
     sys.path.insert(0, str(ROOT / "scripts" / "bench"))
-    name = " ".join(["pixels --window", *switches])
+    env = env or {}
+    name = " ".join(["pixels --window", *(f"{name}={value}" for name, value in env.items()), *switches])
     RESULTS.mkdir(parents=True, exist_ok=True)
-    log_file = RESULTS / f"{'-'.join(switch.strip('-') for switch in switches) or 'default'}.log"
+    parts = [*(switch.strip("-") for switch in switches), *env.values()]
+    log_file = RESULTS / f"{'-'.join(parts) or 'default'}.log"
     start = time.monotonic()
     try:
         with open(log_file, "w", encoding="utf-8") as log:
-            said = check(binary, switches, log)
+            said = check(binary, switches, env, log)
         # Else each GPU process has a timer of its own, which draws all the
         # same, at 60 Hz whatever the display's.
         ticked = re.findall(r"Viz's VSync forwarded_vsync=(\w+)", log_file.read_text(encoding="utf-8", errors="replace"))
-        if set(ticked) - {"true"} or ("--gpu-process" in switches) != bool(ticked):
+        gpu_process = not env and not {"--in-process-gpu", "--single-process"}.intersection(switches)
+        if set(ticked) - {"true"} or gpu_process != bool(ticked):
             raise RuntimeError(f"the display's ticks forwarded to the GPU processes: {ticked}")
     except (RuntimeError, OSError) as error:
         print(f"FAIL {name} ({time.monotonic() - start:.0f}s)\n{error}\n{log_file}:")

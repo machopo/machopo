@@ -303,7 +303,8 @@ impl Running {
     fn shutdown(&mut self) {
         self.browser.shutdown();
         // Nothing draws into the window any more: its tree goes while the
-        // window is alive (a GPU process's has already, as Viz ended).
+        // window is alive (it has already where a GPU process drew it, as
+        // Viz ended).
         #[cfg(windows)]
         if let Some(host) = self.surface_host.take() {
             host.close();
@@ -572,11 +573,32 @@ impl App {
         // display's ticks go to it from here. Drawn in a GPU process, this
         // process makes no wgpu instance, which would load the GPU's drivers.
         #[cfg(windows)]
-        let (gpu, surface_host) = match self.gpu_process.clone() {
-            // Asked for: it never falls back.
-            Some(shell::GpuProcess { executable, .. }) => {
-                let host = window_surface_host(&window)
-                    .map_err(|e| format!("show the GPU process's drawing in the window: {e}"))?;
+        let shown_by_a_gpu_process = match self.gpu_process.clone() {
+            Some(gpu_process) => match window_surface_host(&window) {
+                Ok(host) => Some((gpu_process, host)),
+                // Threads can draw on the window itself.
+                Err(e) if gpu_process.falls_back => {
+                    tracing::warn!(
+                        "the window can't show what a GPU process draws ({e}); Viz runs in the \
+                         browser's process, without the GPU process's sandbox"
+                    );
+                    None
+                }
+                Err(e) => {
+                    return Err(format!("show the GPU process's drawing in the window: {e}"));
+                }
+            },
+            None => None,
+        };
+        #[cfg(windows)]
+        let (gpu, surface_host) = match shown_by_a_gpu_process {
+            Some((
+                shell::GpuProcess {
+                    executable,
+                    falls_back,
+                },
+                host,
+            )) => {
                 let output = GpuOutput::Window {
                     size,
                     scale: f32_from_f64(window.scale_factor()),
@@ -586,11 +608,12 @@ impl App {
                 };
                 let presentation: Arc<dyn browser::GpuPresentation> =
                     Arc::new(SurfacePresentation(host.clone()));
+                let fall_back = falls_back.then(|| window_fall_back(host.clone(), display));
                 let gpu = shell::gpu_process_launcher(
                     executable,
                     output,
                     Some(vsync),
-                    None,
+                    fall_back,
                     Some(presentation),
                 );
                 (gpu, Some(host))
@@ -1588,6 +1611,49 @@ fn window_fall_back(
     })
 }
 
+/// Viz as threads of this process in place of a GPU process that can't
+/// run any more: it draws into surfaces of its own that the window's tree,
+/// `host`, shows as it did the GPU process's, whose last frame stays till
+/// there is one in these; ticked by a VSync of its own (the one that ticked
+/// the GPU process has stopped). Made on the UI thread for the output as it
+/// is then, with this process's first wgpu instance.
+#[cfg(windows)]
+fn window_fall_back(
+    host: viz_platform::windows::SurfaceHost,
+    display: winit::event_loop::OwnedDisplayHandle,
+) -> browser::GpuFallBack {
+    Box::new(move |output| {
+        let GpuOutput::Window {
+            size,
+            scale,
+            background,
+            readback,
+            ..
+        } = output.clone()
+        else {
+            return Err("the GPU process drew no window".to_owned());
+        };
+        let (vsync, is_hardware_vsync) = viz_platform::windows::create_windows_vsync_source();
+        let (generation, surfaces) = host.connect()?;
+        let first_frame = Box::new(move || {
+            if let Err(err) = host.first_frame(generation) {
+                tracing::error!(%err, "the window doesn't show what Viz draws");
+            }
+        });
+        let presenter = viz_platform::windows::WindowsDCompPresenter::new(
+            surfaces,
+            &window_instance(display),
+            size,
+            scale,
+            background,
+            readback,
+            is_hardware_vsync,
+            Some(first_frame),
+        )?;
+        Ok(in_process_gpu(Box::new(presenter), vsync))
+    })
+}
+
 /// A Wayland window a GPU process draws: how Viz is started, where the
 /// window's size goes, and what shows the buffers it draws into.
 #[cfg(target_os = "linux")]
@@ -1724,6 +1790,11 @@ impl browser::GpuPresentation for DmabufPresentation {
         }
     }
 
+    /// Viz in this process draws into a subsurface of its own.
+    fn hand_over(&self) {
+        self.0.close();
+    }
+
     fn close(&self) {
         self.0.close();
     }
@@ -1773,6 +1844,10 @@ impl browser::GpuPresentation for SurfacePresentation {
             }
         }
     }
+
+    /// The tree stays, for the surfaces Viz in this process draws into
+    /// ([`window_fall_back`]).
+    fn hand_over(&self) {}
 
     fn close(&self) {
         self.0.close();

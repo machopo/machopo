@@ -30,15 +30,25 @@ class WhereVizRuns(unittest.TestCase):
         self.assertEqual(env(None), {"MACHOPO_GPU_PROCESS": "1"})
         self.assertEqual(env(True), {"MACHOPO_GPU_PROCESS": "1"})
         self.assertEqual(env(False), {"MACHOPO_GPU_PROCESS": "0"})
-        # A run that can't have one has the platform's default, its only
-        # way, but for what it is told.
+        # A run that can't have one has machopo's default, its only way,
+        # but for what it is told.
         self.assertEqual(env(None, can_be_process=False), {})
         self.assertEqual(env(False, can_be_process=False), {"MACHOPO_GPU_PROCESS": "0"})
 
-    def test_a_real_windows_is_macoss_and_linuxs(self):
-        for platform, has in [("darwin", True), ("linux", True), ("win32", False)]:
-            with unittest.mock.patch.object(test_py.sys, "platform", platform):
-                self.assertEqual(test_py.real_window_has_gpu_process(), has, platform)
+    def test_a_real_window_has_one_too(self):
+        """`scenarios`, with the platform's window or without, is told a GPU
+        process, but for what the run says."""
+        def told(**said) -> str | None:
+            args = argparse.Namespace(**{"filter": ["none"], "gpu_process": None, "single_process": False,
+                                         "window": True, **said})
+            with unittest.mock.patch.object(test_py, "run_slow_test", return_value=True) as ran, \
+                    unittest.mock.patch.object(test_py.subprocess, "Popen"):
+                self.assertEqual(test_py.cmd_scenarios(args), 1)
+            return ran.call_args.args[2].get("MACHOPO_GPU_PROCESS")
+
+        self.assertEqual(told(), "1")
+        self.assertEqual(told(gpu_process=False), "0")
+        self.assertIsNone(told(single_process=True))
 
     def test_not_with_single_process(self):
         def refused(**args) -> bool:

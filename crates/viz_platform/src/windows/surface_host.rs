@@ -81,9 +81,10 @@ pub fn composition_surfaces_supported() -> Result<(), String> {
 /// window now, Viz in this process or a GPU process, which come in pairs as
 /// one is started after another ([`Self::connect`]). Shared (`Arc` and a
 /// lock): the UI thread makes it before Viz starts, connects each GPU
-/// process, and closes it once Viz has ended, while the window is alive;
-/// the browser's IO thread shows a GPU process's surfaces as it hears there
-/// is a frame in them, not waiting for the UI thread.
+/// process (or Viz in this process, in place of the last), and closes it
+/// once Viz has ended, while the window is alive; whoever hears there is a
+/// frame in the next's surfaces shows them, not waiting for the UI thread:
+/// the browser's IO thread from a GPU process, `CrGpuMain` in this process.
 #[derive(Clone)]
 pub struct SurfaceHost(Arc<Mutex<Option<HostState>>>);
 

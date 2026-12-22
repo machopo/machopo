@@ -66,6 +66,15 @@ fn child() {
             }
             std::process::exit(if exit == viz::GpuExit::Ended { 0 } else { 3 });
         }
+        // Viz, which its sandbox says isn't to draw with the device made.
+        Some("viz that isn't to draw") => {
+            let before = Box::new(|| -> viz::EnterSandbox {
+                Box::new(|_| Err("not with this device".to_owned()))
+            });
+            let sandbox = viz::GpuSandbox::OnceDeviceMade(before);
+            let exit = viz::run_gpu_process(channel, viz::Watchdog::Off, sandbox);
+            std::process::exit(if exit == viz::GpuExit::Ended { 0 } else { 3 });
+        }
         // Not Viz: what no Viz sends, and then it stays.
         Some("garbage") => rogue(channel, |link| {
             let _ = link.send(to_browser::HOST, "no message of Viz's");
@@ -542,6 +551,39 @@ fn a_gpu_process_none_starts_again_in_place_of_falls_back_without_its_display() 
     host.shutdown();
 }
 
+/// A GPU process that made its device and isn't to draw with it (its
+/// sandbox keeps it from the machine's GPU) fails as it starts, not having
+/// said what it draws with: Viz falls back, where it may, at once.
+#[test]
+fn a_gpu_process_that_isnt_to_draw_with_its_device_fails_as_it_starts() {
+    let (sent, falls_back_to) = unbounded();
+    let mut launcher = launching("viz that isn't to draw", Size::new(1, 1), None);
+    if let GpuLauncher::Process { fall_back, .. } = &mut launcher {
+        *fall_back = Some(Box::new(move |_| {
+            Ok(GpuLauncher::Detached {
+                sent,
+                fall_back: None,
+                presentation: None,
+            })
+        }));
+    }
+    let (mut host, from_viz) = launched_by(launcher);
+    let failed = match from_viz.recv_timeout(TIMEOUT).unwrap() {
+        VizHostMsg::GpuFailed(error) => error.into_inner(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(failed, "not with this device");
+    assert_eq!(
+        host.on_event(GpuHostEvent::GpuFailed(failed)),
+        GpuHostOutcome::FellBack
+    );
+    host.viz()
+        .send(VizMsg::Display(protocol::viz::DisplayMsg::ForceRedraw))
+        .unwrap();
+    assert!(falls_back_to.recv_timeout(TIMEOUT).is_ok());
+    host.shutdown();
+}
+
 /// What shows a GPU process's drawing, which has something for the first
 /// `given` to draw into and nothing for the rest; how often it was asked,
 /// and whether it was closed.
@@ -570,6 +612,8 @@ impl browser::GpuPresentation for GivesSome {
     fn take(&self, _: u64, _: gpu_channel::PresentationMsg) -> Result<(), String> {
         Ok(())
     }
+
+    fn hand_over(&self) {}
 
     fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);

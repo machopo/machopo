@@ -1676,9 +1676,9 @@ fn the_process_info_of_a_single_process() {
 }
 
 /// Told nothing of where Viz runs, machopo has it where its platform does
-/// by default: a GPU process on macOS and Linux, whose windows show what
-/// one draws; on Windows threads of its own process, for now. Asked once
-/// Viz has drawn the window, when a GPU process would long have been told.
+/// by default: a GPU process where the window shows what one draws. Asked
+/// once Viz has drawn the window, when a GPU process would long have been
+/// told.
 #[test]
 fn told_nothing_viz_runs_where_the_platform_has_it() {
     let mut command = Process::new(env!("CARGO_BIN_EXE_machopo"));
@@ -1698,7 +1698,7 @@ fn told_nothing_viz_runs_where_the_platform_has_it() {
         .filter_map(|process| process["type"].as_str())
         .filter(|kind| *kind != "renderer")
         .collect();
-    let by_default: &[&str] = if cfg!(any(target_os = "macos", target_os = "linux")) {
+    let by_default: &[&str] = if cfg!(any(target_os = "macos", target_os = "linux", windows)) {
         &["browser", "GPU"]
     } else {
         &["browser"]

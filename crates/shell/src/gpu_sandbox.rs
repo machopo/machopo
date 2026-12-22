@@ -137,23 +137,37 @@ pub fn limit_environment(command: &mut Command) {
     );
 }
 
+/// What tells the GPU process that Viz is threads of its browser's if it
+/// fails as it starts: one that can't use the machine's GPU in its sandbox
+/// then does, and the threads use it. One whose browser would end instead
+/// (`--gpu-process`) draws as it can. The browser's own, not for a person.
+pub const FALLS_BACK_SWITCH: &str = "--falls-back";
+
 /// What the GPU process is told on its command line, after `--type=gpu`:
-/// only what it has to know before it enters its sandbox, the browser's
-/// `--no-sandbox`.
-pub fn append_switches(command: &mut Command) {
+/// only what it has to know to enter its sandbox: the browser's
+/// `--no-sandbox`, and whether it `falls_back`.
+pub fn append_switches(command: &mut Command, falls_back: bool) {
     if renderer_sandbox::disabled() {
         command.arg(renderer_sandbox::NO_SANDBOX_SWITCH);
+    }
+    if falls_back {
+        command.arg(FALLS_BACK_SWITCH);
     }
 }
 
 /// Whether the GPU process's arguments after `--type=gpu` (up to a `--`)
-/// say it isn't to enter a sandbox. What it doesn't know it leaves: the
-/// browser is this same executable.
-fn no_sandbox(arguments: impl IntoIterator<Item = OsString>) -> bool {
+/// have `switch`. What it doesn't know it leaves: the browser is this same
+/// executable.
+fn has(arguments: impl IntoIterator<Item = OsString>, switch: &str) -> bool {
     arguments
         .into_iter()
         .take_while(|argument| argument != "--")
-        .any(|argument| argument == renderer_sandbox::NO_SANDBOX_SWITCH)
+        .any(|argument| argument == switch)
+}
+
+/// Whether they say it isn't to enter a sandbox.
+fn no_sandbox(arguments: impl IntoIterator<Item = OsString>) -> bool {
+    has(arguments, renderer_sandbox::NO_SANDBOX_SWITCH)
 }
 
 /// The GPU process enters its sandbox, unless its arguments after
@@ -165,7 +179,8 @@ fn no_sandbox(arguments: impl IntoIterator<Item = OsString>) -> bool {
 ///
 /// An error is why the process isn't in a sandbox, and it is not to go on.
 pub fn enter(arguments: impl IntoIterator<Item = OsString>) -> Result<viz::GpuSandbox, String> {
-    if no_sandbox(arguments) || !SUPPORTED {
+    let arguments: Vec<OsString> = arguments.into_iter().collect();
+    if no_sandbox(arguments.iter().cloned()) || !SUPPORTED {
         return Ok(viz::GpuSandbox::BeforeViz);
     }
     #[cfg(target_os = "macos")]
@@ -175,10 +190,14 @@ pub fn enter(arguments: impl IntoIterator<Item = OsString>) -> Result<viz::GpuSa
     }
     #[cfg(target_os = "linux")]
     return Ok(viz::GpuSandbox::OnceDeviceMade(Box::new(|| {
-        Box::new(|_| linux::enter_or_end())
+        Box::new(|_| {
+            linux::enter_or_end();
+            Ok(())
+        })
     })));
     #[cfg(windows)]
-    return windows::before_device().map(viz::GpuSandbox::OnceDeviceMade);
+    return windows::before_device(has(arguments, FALLS_BACK_SWITCH))
+        .map(viz::GpuSandbox::OnceDeviceMade);
     #[cfg(not(any(target_os = "linux", windows)))]
     Ok(viz::GpuSandbox::BeforeViz)
 }
@@ -250,7 +269,13 @@ pub fn probe(arguments: impl IntoIterator<Item = OsString>) -> ! {
             .is_some_and(|word| word == renderer_sandbox::windows::INSIDE)
         {
             attempt.remove(0);
-            let error = windows::probe_inside(attempt);
+            let error = match enter(arguments.iter().cloned()) {
+                Ok(viz::GpuSandbox::OnceDeviceMade(before)) => {
+                    windows::probe_inside(before, attempt)
+                }
+                Ok(viz::GpuSandbox::BeforeViz) => "it is told not to".to_owned(),
+                Err(error) => error,
+            };
             eprintln!("machopo: the sandbox wasn't entered: {error}");
         } else if no_sandbox {
             eprintln!(
@@ -258,9 +283,15 @@ pub fn probe(arguments: impl IntoIterator<Item = OsString>) -> ! {
                 renderer_sandbox::NO_SANDBOX_SWITCH
             );
         } else {
+            let falls_back = has(arguments.iter().cloned(), FALLS_BACK_SWITCH);
+            let switches: &[&str] = if falls_back {
+                &[FALLS_BACK_SWITCH]
+            } else {
+                &[]
+            };
             let error = renderer_sandbox::windows::start_probe(
                 PROBE_SWITCH,
-                &[],
+                switches,
                 attempt,
                 sandbox().as_ref(),
             );
@@ -312,9 +343,10 @@ pub mod windows {
     /// the way once its device is made: what `CrGpuMain` does before it
     /// makes the device (it takes the first thread's token, which lets it
     /// load the driver) and after (it lowers the process, which no thread
-    /// has more than the lockdown token of from then on). Called on the
-    /// process's first thread, first thing.
-    pub fn before_device() -> Result<viz::BeforeDevice, String> {
+    /// has more than the lockdown token of from then on). One that can't
+    /// use the machine's GPU isn't to draw, where its browser then
+    /// `falls_back`. Called on the process's first thread, first thing.
+    pub fn before_device(falls_back: bool) -> Result<viz::BeforeDevice, String> {
         let token = take_initial_token()?;
         Ok(Box::new(move || {
             let here = match token.give_to_this_thread() {
@@ -322,40 +354,47 @@ pub mod windows {
                 Err(error) => super::end(&error),
             };
             Box::new(move |made| {
-                if let Some(why) = no_gpu(*made) {
+                let gpu_listed = viz_platform::windows::gpu_listed;
+                if let Some(why) = gpu_unused(*made, falls_back, gpu_listed)? {
                     tracing::warn!("{why}");
                 }
                 lower_or_end(here);
+                Ok(())
             })
         }))
     }
 
-    /// In the process the probe started: the first thread and another do
-    /// what the GPU process's and `CrGpuMain` do, and the attempt is made
-    /// on that other, or, its first word `first`, on the first. Returns
-    /// only why the sandbox wasn't entered.
-    pub fn probe_inside(mut attempt: Vec<String>) -> String {
+    /// In the process the probe started, whose first thread has entered as
+    /// the GPU process's does: another does what `CrGpuMain` does
+    /// (`before_device`, as it says), and the attempt is made on that
+    /// other, or, its first word `first`, on the first. Its first word
+    /// `no-gpu`, it is as with a device made on the CPU for want of a GPU.
+    /// Returns only why the sandbox wasn't entered.
+    pub fn probe_inside(before_device: viz::BeforeDevice, mut attempt: Vec<String>) -> String {
         use sunaba::windows::probe::attempt_and_exit;
 
-        let before_device = match before_device() {
-            Ok(before_device) => before_device,
-            Err(error) => return error,
+        let mut begins_with = |word: &str| {
+            let does = attempt.first().is_some_and(|first| first == word);
+            if does {
+                attempt.remove(0);
+            }
+            does
         };
-        let on_first = attempt.first().is_some_and(|word| word == "first");
-        let there = if on_first {
-            attempt.remove(0);
-            None
-        } else {
-            Some(attempt.clone())
+        let made = viz::MadeDevice {
+            no_gpu: begins_with("no-gpu"),
         };
+        let on_first = begins_with("first");
+        let there = (!on_first).then(|| attempt.clone());
         let gpu_main = std::thread::spawn(move || {
-            before_device()(&viz::MadeDevice { no_gpu: false });
+            before_device()(&made)?;
             if let Some(attempt) = there {
                 attempt_and_exit(attempt);
             }
+            Ok(())
         });
         match gpu_main.join() {
-            Ok(()) => attempt_and_exit(attempt),
+            Ok(Ok(())) => attempt_and_exit(attempt),
+            Ok(Err(error)) => error,
             Err(_) => "the thread that enters it panicked".to_owned(),
         }
     }
@@ -367,18 +406,31 @@ pub mod windows {
         }
     }
 
-    /// What to say of a GPU process that found no GPU in its sandbox: its
-    /// driver may have been kept out, without a word of its own.
-    pub(super) fn no_gpu(made: viz::MadeDevice) -> Option<String> {
-        made.no_gpu.then(|| {
-            format!(
-                "the GPU process found no GPU in its sandbox: where the machine has one, its \
-                 driver may have a DLL Microsoft didn't sign ({} lets it load) or need what the \
-                 sandbox refuses ({} runs without it)",
-                renderer_sandbox::ALLOW_THIRD_PARTY_MODULES_SWITCH,
-                renderer_sandbox::NO_SANDBOX_SWITCH
-            )
-        })
+    /// What comes of a GPU process that found no GPU in its sandbox where
+    /// the machine has one (`listed` is its name): its driver was kept out,
+    /// without a word of its own. An error, why it isn't to draw, where its
+    /// browser `falls_back` to threads, which can use it; else what to say
+    /// of it. `None` where there is nothing to say: it uses a GPU, was told
+    /// to draw on the CPU, or the machine has none.
+    pub(super) fn gpu_unused(
+        made: viz::MadeDevice,
+        falls_back: bool,
+        listed: impl FnOnce() -> Option<String>,
+    ) -> Result<Option<String>, String> {
+        if !made.no_gpu {
+            return Ok(None);
+        }
+        let Some(gpu) = listed() else {
+            return Ok(None);
+        };
+        let why = format!(
+            "the GPU process can't use the machine's GPU ({gpu}) in its sandbox: its driver may \
+             have a DLL Microsoft didn't sign ({} lets it load) or need what the sandbox refuses \
+             ({} runs without it)",
+            renderer_sandbox::ALLOW_THIRD_PARTY_MODULES_SWITCH,
+            renderer_sandbox::NO_SANDBOX_SWITCH
+        );
+        if falls_back { Err(why) } else { Ok(Some(why)) }
     }
 }
 
@@ -878,16 +930,53 @@ mod tests {
         assert_ne!(sandbox().unwrap(), sandbox().unwrap());
     }
 
-    /// A GPU process that draws on the CPU for want of a GPU says what of
-    /// its sandbox may be why; one that has a GPU, or was told to draw on
-    /// the CPU, says nothing.
+    /// A GPU process that draws on the CPU where the machine has a GPU
+    /// isn't to, where its browser falls back to threads, which can use it;
+    /// else it says what of its sandbox may be why. One that has a GPU, or
+    /// was told to draw on the CPU, and one on a machine with none, draw
+    /// and say nothing.
     #[cfg(windows)]
     #[test]
-    fn a_gpu_not_found_in_the_sandbox_is_said_with_the_switches_that_tell_why() {
-        let said = windows::no_gpu(viz::MadeDevice { no_gpu: true }).unwrap();
-        assert!(said.contains("--allow-third-party-modules"), "{said}");
-        assert!(said.contains("--no-sandbox"), "{said}");
-        assert_eq!(windows::no_gpu(viz::MadeDevice { no_gpu: false }), None);
+    fn a_gpu_unused_in_the_sandbox_is_threads_to_use_or_said() {
+        let unused = |no_gpu: bool, falls_back: bool, listed: Option<&str>| {
+            let made = viz::MadeDevice { no_gpu };
+            windows::gpu_unused(made, falls_back, || listed.map(str::to_owned))
+        };
+        for said in [
+            unused(true, false, Some("A GPU")).unwrap().unwrap(),
+            unused(true, true, Some("A GPU")).unwrap_err(),
+        ] {
+            assert!(said.contains("(A GPU)"), "{said}");
+            assert!(said.contains("--allow-third-party-modules"), "{said}");
+            assert!(said.contains("--no-sandbox"), "{said}");
+        }
+        for falls_back in [false, true] {
+            assert_eq!(unused(true, falls_back, None), Ok(None));
+            assert_eq!(unused(false, falls_back, Some("A GPU")), Ok(None));
+        }
+    }
+
+    /// A GPU process whose browser falls back once none can run is told so;
+    /// one whose browser doesn't (`--gpu-process`) isn't.
+    #[test]
+    fn a_gpu_process_is_told_whether_its_browser_falls_back() {
+        for falls_back in [false, true] {
+            let fall_back: browser::GpuFallBack = Box::new(|_| Err("not started".to_owned()));
+            let launcher = crate::gpu_process_launcher(
+                "machopo".into(),
+                protocol::gpu_channel::GpuOutput::Offscreen(gfx::Size::new(1, 1)),
+                None,
+                falls_back.then_some(fall_back),
+                None,
+            );
+            let browser::GpuLauncher::Process { start, .. } = launcher else {
+                panic!("a GPU process's");
+            };
+            let told: Vec<OsString> = start().command.get_args().map(OsStr::to_owned).collect();
+            assert_eq!(has(told, FALLS_BACK_SWITCH), falls_back);
+        }
+        let after = ["--", FALLS_BACK_SWITCH].map(OsString::from);
+        assert!(!has(after, FALLS_BACK_SWITCH));
     }
 
     #[cfg(target_os = "macos")]

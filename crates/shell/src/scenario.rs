@@ -42,9 +42,9 @@ pub struct WindowSettings {
     /// default.
     pub storage_access_prompts: Option<bool>,
     /// Viz where machopo has it by default (`gpu=default`), not where the
-    /// run says: a GPU process where the platform has one by default,
-    /// falling back to threads of the browser's once none can run, as it
-    /// does for a person; for the scenarios about that.
+    /// run says: a GPU process, falling back to threads of the browser's
+    /// once none can run, as it does for a person; for the scenarios about
+    /// that.
     pub gpu_by_default: bool,
 }
 

@@ -116,20 +116,22 @@ Options:
                       another's memory. Viz is threads of it too.
   --gpu-process       Viz, which draws what the tabs and the UI show, is a
                       process of its own (machopo started again with
-                      --type=gpu). The default on macOS and Linux, where
-                      it is in a sandbox. Given, it never becomes threads
-                      of machopo's own process, which by default it does
-                      once GPU processes keep ending, and on macOS when
-                      the window can't show what it draws. On Linux a
+                      --type=gpu), in a sandbox. The default. Given, it
+                      never becomes threads of machopo's own process,
+                      which by default it does once GPU processes keep
+                      ending, on macOS and Windows when the window can't
+                      show what it draws (Windows' can't with
+                      WGPU_DX12_PRESENTATION_SYSTEM=hwnd set), and on
+                      Windows when it can't use the machine's GPU in its
+                      sandbox. On Linux a
                       window is a Wayland compositor's (X11's doesn't
                       open), and shows what a GPU process draws with
                       Linux 6.0 or later and a compositor that takes
                       dmabufs: without them it opens only with
-                      --in-process-gpu. On Windows it is in no sandbox
-                      yet, and a window shows what it draws unless
-                      WGPU_DX12_PRESENTATION_SYSTEM=hwnd is set.
+                      --in-process-gpu.
   --in-process-gpu    Viz is threads of machopo's own process, as
-                      Chromium's switch. The default on Windows.
+                      Chromium's switch, outside the GPU process's
+                      sandbox.
   --gpu-watchdog-timeout-seconds N
                       How long a task of Viz's in the GPU process may run,
                       as Chromium's switch: one stuck, its driver or Viz
@@ -156,8 +158,9 @@ Options:
                       Chromium's switch: for a machine where other
                       software puts its own DLL into every process and
                       one doesn't start without, or whose GPU's driver
-                      isn't signed (the page is then drawn on the CPU,
-                      which the log says). The rest of the sandbox stays.
+                      isn't signed (Viz is then threads of machopo's own
+                      process, and with --gpu-process draws on the CPU;
+                      the log says so). The rest of the sandbox stays.
   --num-raster-threads N
                       Threads each page's tiles are rastered on at once, as
                       Chromium's switch (default 1: on the compositor's
@@ -1204,10 +1207,12 @@ enum WindowLacks {
 /// can't show what a GPU process draws, rather than no window opening: on
 /// macOS, where what shows it is an API of the system's own, which
 /// machopo chose and the system may not have (Chromium's falls back the
-/// same), so machopo's to do without; not on Linux, where it is what
+/// same), so machopo's to do without; on Windows, where it is a person
+/// who has Viz draw on the window itself, which only threads do (for a
+/// tool that captures its frames); not on Linux, where it is what
 /// Wayland's compositors and Linux have as their standard, and a session
 /// without it is one machopo's window isn't for.
-const FALLS_BACK_WHERE_WINDOW_LACKS: bool = cfg!(target_os = "macos");
+const FALLS_BACK_WHERE_WINDOW_LACKS: bool = cfg!(any(target_os = "macos", windows));
 
 /// Where Viz runs, as `asked` (`--gpu-process` or `--in-process-gpu`) or
 /// else `by_default` says: a GPU process is this executable, as it was
@@ -1574,13 +1579,17 @@ mod tests {
         assert!(refused.contains("no CALayerHost"), "{refused}");
         assert!(refused.contains("--in-process-gpu"), "{refused}");
         // The default where machopo's window shows it: macOS's, falling back
-        // where its API isn't; and Linux's, on Wayland, opening no window
-        // where it lacks what that takes.
+        // where its API isn't; Linux's, on Wayland, opening no window where
+        // it lacks what that takes; and Windows', falling back where Viz is
+        // to draw on the window itself.
         assert_eq!(
             shell::GPU_PROCESS_BY_DEFAULT,
-            cfg!(any(target_os = "macos", target_os = "linux"))
+            cfg!(any(target_os = "macos", target_os = "linux", windows))
         );
-        assert_eq!(FALLS_BACK_WHERE_WINDOW_LACKS, cfg!(target_os = "macos"));
+        assert_eq!(
+            FALLS_BACK_WHERE_WINDOW_LACKS,
+            cfg!(any(target_os = "macos", windows))
+        );
         let lacks = window_lacks();
         // macOS's shows it, through its private API: this one has it.
         #[cfg(target_os = "macos")]

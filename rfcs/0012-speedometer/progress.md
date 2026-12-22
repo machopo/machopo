@@ -185,6 +185,42 @@
 
 新的在前。2026-10-13 的盤點時，Complex-DOM 和 NewsSite 在 kun 上還少算了用 `var()` 的 style 和 `::before`、`::after` 的 box，那時以前的比較表裡它們的比值偏低；「2d-2 之後的 trace」的 `ParseHTML` 被高估，以最後一次為準。
 
+### GPU process 是 Windows 的預設之後：canvas 和 raster（2026-12-22，Windows 11 build 26300、i9-13900K、AMD Radeon RX 7900 XTX（driver 32.0.32031.5009）、3840×2160 144 Hz）
+
+RFC 0250 的第 7e 段讓 Windows 上 Viz 也預設在自己的 GPU process 裡，照它的已決定的事項第 81 條量，GPU process 和 thread（`--in-process-gpu`）各一輪。machopo 是 `4bbffdd`（RFC 0250 的 7d2）加上 7e 的工作目錄，`perf` profile。這台沒有 Chrome for Testing，沒有和 Chrome 比。
+
+`bench.py ipc` 的兩個 canvas 的 case（用它的 `run_case`，兩種輪流各 3 次，每次 10 個計時的畫面，中位數和最小到最大；工具在 Windows 上不量 CPU 時間）：兩種一樣。
+
+| Case | GPU process | thread |
+| --- | --- | --- |
+| `canvases-shown-small`（ms／畫面） | 39.6（39.1–40.9） | 39.5（39.1–41.0） |
+| `canvas-one-to-one`（ms／畫面） | 16.6（16.2–17.1） | 16.6（16.3–17.1） |
+
+`bench.py raster --window`（各一次；ms，數字是 GPU process ／ thread）：
+
+| 頁面 | 階段 | 更新幾次 | `PrepareTiles` 的合計 | Viz 畫（次數，合計） | Browser 的 IO thread 的訊息 | GPU process 的 IO thread 的訊息 | tile 送到 GPU 的合計（幾個） | 送出到 Viz 畫好的中位數 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| gutenberg | 捲動 | 240 ／ 240 | 13.9 ／ 14.5 | 240，137.8 ／ 240，119.7 | 125 ／ 1,620 | 1,495 ／ 0 | 63.2（417）／ 54.2（417） | 0.21 ／ 0.17 |
+| gutenberg | 改大小 | 80 ／ 80 | 316.0 ／ 322.7 | 78，674.8 ／ 76，669.6 | 3 ／ 4,182 | 4,185 ／ 0 | 250.1（2,442）／ 229.2（2,442） | 0.10 ／ 0.09 |
+| sqlite | 捲動 | 6 ／ 6 | 0.2 ／ 0.1 | 35，22.2 ／ 36，19.2 | 121 ／ 174 | 52 ／ 0 | 0 ／ 0 | 0.20 ／ 0.15 |
+| sqlite | 改大小 | 80 ／ 80 | 430.7 ／ 441.0 | 78，697.1 ／ 78，769.2 | 0 ／ 4,428 | 4,428 ／ 0 | 287.8（2,599）／ 252.2（2,599） | 0.09 ／ 0.09 |
+| newssite-next | 捲動 | 79 ／ 79 | 6.8 ／ 7.3 | 108，70.4 ／ 107，59.5 | 121 ／ 1,059 | 939 ／ 0 | 45.8（334）／ 41.8（334） | 0.22 ／ 0.19 |
+| newssite-next | 改大小 | 80 ／ 80 | 467.1 ／ 463.5 | 67，567.4 ／ 71，534.2 | 0 ／ 7,664 | 7,651 ／ 0 | 323.1（4,237）／ 277.8（4,237） | 0.14 ／ 0.15 |
+
+- renderer 的 raster 一樣，更新的次數也一樣。Viz 畫一個 frame，捲動時 GPU process 多約 15%（gutenberg 0.57 對 0.50 ms），改大小時分不出來；每個 tile 送到 GPU 多約 10 到 17%（和 Linux 一樣）。都遠小於 144 Hz 的一個 frame（6.9 ms）。
+- frame 的訊息從 Browser 的 IO thread 搬到 GPU process 的，和另外兩個平台一樣。
+
+啟動到 Viz 畫出第一個 frame（從啟動到 `Machopo.captureWindow` 回答；結束是 `Browser.close` 到 process 結束；四種輪流各 10 次，先各跑一次不算；中位數，括號裡是最小到最大）：
+
+| | 第一個 frame | 結束 |
+| --- | --- | --- |
+| 視窗，GPU process | 505 ms（475–542） | 48 ms |
+| 視窗，thread | 731 ms（706–777） | 123 ms |
+| headless，GPU process | 245 ms（230–271） | 39 ms |
+| headless，thread | 526 ms（500–548） | 105 ms |
+
+- GPU process 的快 230 到 280 ms：在 sandbox 裡建 device 快約 300 ms（RFC 0250 的 7d2 量的，驅動在外面多做了什麼沒有查），比多起一個 process 省得多。
+
 ### GPU process 是 Linux 的預設之後：canvas 和 raster（2026-12-22，Fedora 45、AMD Ryzen AI 9 HX 370 w/ Radeon 890M（RADV，Mesa 26.3.2）、GNOME 的 Wayland，接電源）
 
 RFC 0250 的第 6f 段讓 Linux 上 Viz 預設在自己的 GPU process 裡，照它的已決定的事項第 81 條（第 57 條的兩個，加上啟動），GPU process 和 thread（`--in-process-gpu`）各一輪。machopo 是 `4d897f6`（RFC 0250 的 6e）加上 6f 的工作目錄，`perf` profile；Chrome for Testing 152.0.7977.82。

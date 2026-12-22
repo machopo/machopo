@@ -5,10 +5,9 @@
 # told the GPU process. The page and the toolbar are still drawn (in a
 # real window, the window shows what the browser draws again: on macOS in
 # place of the GPU process's layer, on Linux on a subsurface of its own in
-# place of the GPU process's), input still works, the window's size still
-# reaches what draws it, and frames can still be read back. Where the
-# platform's default is threads of the browser's, there is no process to
-# crash, and nothing happens.
+# place of the GPU process's, on Windows in the same tree), input still
+# works, the window's size still reaches what draws it, and frames can
+# still be read back.
 window gpu=default
 navigate about:demo
 wait-loaded

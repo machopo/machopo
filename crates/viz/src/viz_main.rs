@@ -75,9 +75,11 @@ pub enum GpuSandbox {
 pub type BeforeDevice = Box<dyn FnOnce() -> EnterSandbox + Send>;
 
 /// Enters the sandbox, every thread of the process, or ends the process.
-/// Dropped without being called (no device could be made), the thread
-/// gives back what [`BeforeDevice`] gave it.
-pub type EnterSandbox = Box<dyn FnOnce(&MadeDevice)>;
+/// An error is why Viz isn't to draw with the device made: it fails as it
+/// starts, in no sandbox and with no renderer's channel read. Dropped
+/// without being called (no device could be made), the thread gives back
+/// what [`BeforeDevice`] gave it.
+pub type EnterSandbox = Box<dyn FnOnce(&MadeDevice) -> Result<(), String>>;
 
 /// The device `CrGpuMain` made before the sandbox was entered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -515,21 +517,21 @@ fn around_device<P: Platform>(
     match sandbox {
         GpuSandbox::BeforeViz => {
             renderer_channels.open();
-            Box::new(|| Box::new(|_| true))
+            Box::new(|| Box::new(|_| Ok(true)))
         }
         GpuSandbox::OnceDeviceMade(before) => Box::new(move || {
             let enter = before();
             Box::new(move |made| {
-                enter(made);
+                enter(made)?;
                 renderer_channels.open();
-                false
+                Ok(false)
             })
         }),
     }
 }
 
 /// What [`around_device`] has `CrGpuMain` do once the device is made.
-type OnceDeviceMade = Box<dyn FnOnce(&MadeDevice) -> bool>;
+type OnceDeviceMade = Box<dyn FnOnce(&MadeDevice) -> Result<bool, String>>;
 
 /// What [`RendererChannels`] shares with the IO thread: given a channel
 /// there, opened on another thread (`CrGpuMain`, once in the sandbox).
@@ -797,7 +799,7 @@ pub fn run_gpu_process(channel: Channel, watchdog: Watchdog, sandbox: GpuSandbox
         let made = MadeDevice {
             no_gpu: renderer.found_no_gpu(),
         };
-        if !once_made(&made) {
+        if !once_made(&made)? {
             renderer.make_no_device_again();
         }
         Ok(renderer)
@@ -1365,7 +1367,7 @@ mod tests {
         let _renderer = held(&gpu, &renderer_channels);
         let before_device = around_device(GpuSandbox::BeforeViz, renderer_channels);
         read(&gpu);
-        assert!(before_device()(&MADE));
+        assert_eq!(before_device()(&MADE), Ok(true));
 
         let (gpu, renderer_channels) = Gpu::holding(None, None);
         let _renderer = held(&gpu, &renderer_channels);
@@ -1375,6 +1377,7 @@ mod tests {
             did.send(("before the device", seen.held(), None)).unwrap();
             let enter: EnterSandbox = Box::new(move |made| {
                 did.send(("entered", seen.held(), Some(*made))).unwrap();
+                Ok(())
             });
             enter
         });
@@ -1384,9 +1387,19 @@ mod tests {
         assert_eq!(done.try_recv(), Ok(("before the device", 1, None)));
         assert!(done.try_recv().is_err(), "entered before the device");
         assert!(gpu.viz.try_recv().is_err(), "read before it entered");
-        assert!(!once_made(&MADE));
+        assert_eq!(once_made(&MADE), Ok(false));
         assert_eq!(done.try_recv(), Ok(("entered", 1, Some(MADE))));
         read(&gpu);
+
+        // One that isn't to draw with the device made reads none.
+        let (gpu, renderer_channels) = Gpu::holding(None, None);
+        let _renderer = held(&gpu, &renderer_channels);
+        let seen = RendererChannels(Arc::clone(&renderer_channels.0));
+        let before = Box::new(|| -> EnterSandbox { Box::new(|_| Err("not this one".into())) });
+        let before_device = around_device(GpuSandbox::OnceDeviceMade(before), renderer_channels);
+        assert_eq!(before_device()(&MADE), Err("not this one".into()));
+        assert_eq!(seen.held(), 1);
+        assert!(gpu.viz.try_recv().is_err(), "read in no sandbox");
     }
 
     /// Each grant that allows a renderer something is counted to it once

@@ -100,8 +100,14 @@ pub trait GpuPresentation: Send + Sync {
     /// GPU process gone, or after [`Self::close`].
     fn take(&self, generation: u64, msg: PresentationMsg) -> Result<(), String>;
 
-    /// No GPU process draws the window any more: nothing of it is shown
-    /// from now on. On the UI thread, before the window goes.
+    /// No GPU process draws the window any more, and Viz in this process
+    /// is about to in its place ([`GpuFallBack`]): what the last one drew
+    /// goes, now or, where what Viz here draws is shown the same way, once
+    /// it has drawn a frame. On the UI thread.
+    fn hand_over(&self);
+
+    /// Viz has ended: nothing of the window is shown from now on. On the
+    /// UI thread, before the window goes.
     fn close(&self);
 }
 
@@ -275,8 +281,9 @@ pub struct GpuHost {
     /// The display whose ticks go to the GPU process, till Viz is shut
     /// down.
     vsync: Option<Box<dyn viz::VSyncSource>>,
-    /// What shows the buffers GPU processes draw the window into, till no
-    /// GPU process draws it any more.
+    /// What shows what GPU processes draw the window into, till Viz is
+    /// shut down (once none does, what Viz in this process draws may be
+    /// shown by it).
     presentation: Option<Arc<dyn GpuPresentation>>,
 }
 
@@ -307,6 +314,7 @@ impl GpuHost {
         init: VizInit,
         client: viz::FrameSinkManagerClient,
     ) -> std::io::Result<Self> {
+        let mut fell_back = None;
         let (viz, running, vsync, again) = match launcher {
             launcher @ GpuLauncher::InProcess { .. } => {
                 let (viz, running) = in_this_process(launcher, init, client)?;
@@ -345,19 +353,24 @@ impl GpuHost {
                 // None starts, and none would again: Viz falls back, if
                 // it may, before anything is sent it.
                 Err(error) => {
-                    if let Some(presentation) = &presentation {
+                    let started = match fall_back {
+                        Some(fall_back) => fall_back_to_this_process(
+                            &format!("no GPU process starts: {error}"),
+                            fall_back,
+                            presentation.as_ref(),
+                            &output,
+                            init,
+                            client,
+                        ),
+                        None => Err(error),
+                    };
+                    if started.is_err()
+                        && let Some(presentation) = &presentation
+                    {
                         presentation.close();
                     }
-                    let Some(fall_back) = fall_back else {
-                        return Err(error);
-                    };
-                    let (viz, running) = fall_back_to_this_process(
-                        &format!("no GPU process starts: {error}"),
-                        fall_back,
-                        &output,
-                        init,
-                        client,
-                    )?;
+                    let (viz, running) = started?;
+                    fell_back = presentation;
                     (VizSender::from(viz), running, None, None)
                 }
             },
@@ -389,7 +402,10 @@ impl GpuHost {
             }
         };
         let mut host = Self::new(viz);
-        host.presentation = again.as_ref().and_then(|again| again.presentation.clone());
+        host.presentation = match &again {
+            Some(again) => again.presentation.clone(),
+            None => fell_back,
+        };
         host.running = Some(running);
         host.vsync = vsync;
         host.again = again;
@@ -492,8 +508,8 @@ impl GpuHost {
         self.close_presentation();
     }
 
-    /// No GPU process draws the window any more: what showed its buffers
-    /// lets go of them, here on the UI thread, while the window is alive.
+    /// Nothing draws the window any more: what showed it lets go of what it
+    /// has, here on the UI thread, while the window is alive.
     fn close_presentation(&mut self) {
         if let Some(presentation) = self.presentation.take() {
             presentation.close();
@@ -628,9 +644,8 @@ impl GpuHost {
             return false;
         };
         self.vsync = None;
-        // Viz in this process shows what it draws itself.
-        self.close_presentation();
-        match fall_back_to_this_process(why, fall_back, &output, init, client) {
+        let presentation = self.presentation.as_ref();
+        match fall_back_to_this_process(why, fall_back, presentation, &output, init, client) {
             Ok((queue, running)) => {
                 self.viz.bind_queue(queue);
                 self.running = Some(running);
@@ -847,16 +862,21 @@ fn detached_presentation(presentation: Option<&Arc<dyn GpuPresentation>>) -> Opt
 
 /// No GPU process can run, for `why`: Viz is what `fall_back` makes for
 /// `output` as it is, started with `init`, what it tells the browser
-/// going to `client`; its queue and what runs. Said once, with why, as
-/// Viz runs without the GPU process's sandbox from now on; and if it
+/// going to `client`; its queue and what runs. `presentation`, which
+/// showed what GPU processes drew, hears of it first. Said once, with why,
+/// as Viz runs without the GPU process's sandbox from now on; and if it
 /// can't, why not.
 fn fall_back_to_this_process(
     why: &str,
     fall_back: GpuFallBack,
+    presentation: Option<&Arc<dyn GpuPresentation>>,
     output: &GpuOutput,
     init: VizInit,
     client: viz::FrameSinkManagerClient,
 ) -> std::io::Result<(crossbeam_channel::Sender<VizMsg>, Running)> {
+    if let Some(presentation) = presentation {
+        presentation.hand_over();
+    }
     let started = fall_back(output)
         .map_err(std::io::Error::other)
         .and_then(|launcher| in_this_process(launcher, init, client));
@@ -1578,8 +1598,9 @@ mod tests {
     }
 
     /// No GPU process starts at all: Viz falls back as the host is
-    /// launched, if it may, and the launch fails otherwise. Either way,
-    /// what would have shown its buffers is closed.
+    /// launched, if it may, what would have shown the GPU process's drawing
+    /// told so and closed as Viz ends; the launch fails otherwise, and it
+    /// is closed at once.
     #[test]
     fn a_gpu_process_that_doesnt_start_falls_back_as_it_is_launched() {
         let launching =
@@ -1605,9 +1626,24 @@ mod tests {
             .is_err()
         );
         assert!(shown.closed());
+        assert!(!shown.handed_over());
+        // As it is when Viz can't run in this process either.
+        let shown = Arc::new(Shown::default());
+        assert!(
+            GpuHost::launch(
+                launching(
+                    Some(Box::new(|_| Err("no window".into()))),
+                    Some(Arc::clone(&shown) as Arc<dyn GpuPresentation>)
+                ),
+                init(),
+                client()
+            )
+            .is_err()
+        );
+        assert!(shown.closed());
         let shown = Arc::new(Shown::default());
         let (fall_back, after, outputs) = falling_back();
-        let host = GpuHost::launch(
+        let mut host = GpuHost::launch(
             launching(
                 Some(fall_back),
                 Some(Arc::clone(&shown) as Arc<dyn GpuPresentation>),
@@ -1616,7 +1652,8 @@ mod tests {
             client(),
         )
         .unwrap();
-        assert!(shown.closed());
+        assert!(shown.handed_over());
+        assert!(!shown.closed());
         assert_eq!(
             outputs.try_recv(),
             Ok(GpuOutput::Offscreen(Size::new(3, 2)))
@@ -1624,6 +1661,8 @@ mod tests {
         sends_to(host.viz(), &after);
         assert!(host.runs_viz());
         assert_eq!(host.gpu_process_id(), None);
+        host.shutdown();
+        assert!(shown.closed());
     }
 
     /// `msg` from the GPU process with nothing at the other end.
@@ -1776,6 +1815,7 @@ mod tests {
         connected: base::AtomicSequenceNumber<u64>,
         said: std::sync::Mutex<Vec<(u64, String)>>,
         refuses: std::sync::atomic::AtomicBool,
+        handed_over: std::sync::atomic::AtomicBool,
         closed: std::sync::atomic::AtomicBool,
     }
 
@@ -1798,6 +1838,12 @@ mod tests {
             Ok(())
         }
 
+        fn hand_over(&self) {
+            assert!(!self.closed(), "closed before it was handed over");
+            self.handed_over
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
         fn close(&self) {
             self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
         }
@@ -1806,6 +1852,10 @@ mod tests {
     impl Shown {
         fn said(&self) -> Vec<(u64, String)> {
             std::mem::take(&mut *self.said.lock().unwrap())
+        }
+
+        fn handed_over(&self) -> bool {
+            self.handed_over.load(std::sync::atomic::Ordering::SeqCst)
         }
 
         fn closed(&self) -> bool {
@@ -1894,17 +1944,26 @@ mod tests {
         );
     }
 
-    /// Falling back, Viz in this process shows what it draws itself: what
-    /// showed the GPU process's buffers is closed.
+    /// Falling back, what showed the GPU process's drawing is told before
+    /// Viz in this process is made, which may draw into what it shows, and
+    /// closed only as Viz ends.
     #[test]
-    fn falling_back_closes_what_showed_the_gpu_processs_buffers() {
+    fn falling_back_hands_over_what_showed_the_gpu_processs_drawing() {
         let shown = Arc::new(Shown::default());
         let (fall_back, _after, _outputs) = falling_back();
+        let seen = Arc::clone(&shown);
+        let fall_back: GpuFallBack = Box::new(move |output| {
+            assert!(seen.handed_over(), "Viz is made before");
+            fall_back(output)
+        });
         let (mut host, told, _viz) = launched_detached_with(
             Some(fall_back),
             Some(Arc::clone(&shown) as Arc<dyn GpuPresentation>),
         );
+        assert!(!shown.handed_over());
         assert_eq!(gone(&mut host, &told), GpuHostOutcome::FellBack);
+        assert!(!shown.closed());
+        host.shutdown();
         assert!(shown.closed());
     }
 

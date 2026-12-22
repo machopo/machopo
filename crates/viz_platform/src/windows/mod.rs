@@ -6,6 +6,7 @@
 //! the `machopo` binary never acquires a static import on `dcomp.dll` (which
 //! would break Windows renderer AppContainer startup before sandbox lowering).
 
+pub mod adapters;
 pub mod dcomp;
 pub mod surface_host;
 pub mod vsync;
@@ -24,6 +25,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{GUID, HRESULT, Interface as _, PCWSTR, s, w};
 
+pub use adapters::gpu_listed;
 pub use dcomp::WindowsDCompPresenter;
 pub use surface_host::{SurfaceHost, WindowSurfaces, composition_surfaces_supported};
 pub use vsync::{WindowsVSyncBackend, WindowsVSyncSource, create_windows_vsync_source};

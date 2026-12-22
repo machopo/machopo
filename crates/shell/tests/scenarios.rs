@@ -104,7 +104,7 @@ fn main() -> ExitCode {
     let options = Options {
         gpu_process: gpu_process().then(|| shell::GpuProcess {
             executable: machopo(),
-            // Only the platform's default falls back: the run didn't say.
+            // Only machopo's default falls back: the run didn't say.
             falls_back: std::env::var_os("MACHOPO_GPU_PROCESS").is_none(),
         }),
         ..Options::default()

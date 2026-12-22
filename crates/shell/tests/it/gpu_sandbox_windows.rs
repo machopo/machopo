@@ -4,7 +4,8 @@
 //! (`--type=gpu-sandbox-probe`: it starts itself as its browser starts a
 //! GPU process, and that process lowers itself on another thread than its
 //! first, as the GPU process does, then tries one thing on that thread,
-//! on its first (`first`) or on a new one (`thread`)).
+//! on its first (`first`) or on a new one (`thread`); with `no-gpu` before
+//! it, as one that found no GPU).
 
 use std::os::windows::io::AsHandle as _;
 use std::path::PathBuf;
@@ -269,4 +270,35 @@ fn a_gpu_process_reaches_no_network_starts_no_program_and_opens_no_process() {
         Outcome::Exit(0xC06D_007E_u32.cast_signed()),
         "{stderr}"
     );
+}
+
+/// A GPU process that draws on the CPU where the machine has a GPU, which
+/// DXGI lists in the sandbox too, isn't to, told that its browser falls
+/// back to threads; told no such thing it enters the sandbox and draws so.
+/// One that draws on a GPU enters, whatever it was told.
+#[test]
+fn a_gpu_process_that_cant_use_the_gpu_leaves_it_to_its_browsers_threads() {
+    let probed = |switches: &[&str], attempt: &[&str]| {
+        probed_by(shell::gpu_sandbox::PROBE_SWITCH, switches, attempt)
+    };
+    let falls_back = &[shell::gpu_sandbox::FALLS_BACK_SWITCH][..];
+    let (outcome, said) = probed(falls_back, &["no-gpu", "nothing"]);
+    match viz_platform::windows::gpu_listed() {
+        Some(gpu) => {
+            assert_eq!(outcome, Outcome::Exit(2), "{said}");
+            assert!(
+                said.contains(&format!("can't use the machine's GPU ({gpu})")),
+                "{said}"
+            );
+        }
+        // With none to use, there is none to leave to the threads.
+        None => assert_eq!(outcome, Outcome::Ok(0), "{said}"),
+    }
+    for (switches, attempt) in [
+        (falls_back, &["nothing"][..]),
+        (&[], &["no-gpu", "nothing"]),
+        (&[], &["no-gpu", "first", "nothing"]),
+    ] {
+        assert_eq!(probed(switches, attempt).0, Outcome::Ok(0), "{attempt:?}");
+    }
 }

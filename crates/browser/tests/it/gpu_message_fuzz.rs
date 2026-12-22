@@ -91,6 +91,8 @@ impl GpuPresentation for Shows {
         Ok(())
     }
 
+    fn hand_over(&self) {}
+
     fn close(&self) {}
 }
 

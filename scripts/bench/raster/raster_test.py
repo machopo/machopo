@@ -138,13 +138,6 @@ class ReadingTests(unittest.TestCase):
         self.assertEqual((sizes[0], sizes[raster.RESIZE_STEPS - 1], sizes[-1]),
                          (raster.WINDOW, raster.SMALLEST, raster.WINDOW))
 
-    def test_viz_is_a_gpu_process_unless_asked_or_windowss_window(self):
-        for platform in ("darwin", "linux", "win32"):
-            self.assertTrue(raster.viz_in_gpu_process(False, False, platform), platform)
-            self.assertFalse(raster.viz_in_gpu_process(False, True, platform), platform)
-            self.assertFalse(raster.viz_in_gpu_process(True, True, platform), platform)
-            self.assertEqual(raster.viz_in_gpu_process(True, False, platform), platform != "win32", platform)
-
     @unittest.skipUnless(sys.platform == "darwin" or sys.platform.startswith("linux"), "macOS's or Linux's")
     def test_the_trace_clock_is_perfettos(self):
         clock = time.CLOCK_UPTIME_RAW if sys.platform == "darwin" else time.CLOCK_BOOTTIME

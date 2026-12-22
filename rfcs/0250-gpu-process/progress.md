@@ -31,9 +31,9 @@
 | 7b Windows 交畫面的原型 | ✅ | 2026-12-22 |
 | 7c1 Windows 的視窗：thread 模式畫在 composition surface 的 handle 上 | ✅ | 2026-12-22 |
 | 7c2 Windows 的視窗：GPU process 的交畫面和 VSync | ✅ | 2026-12-22 |
-| 7d1 `sunaba` 把第一條 thread 的 token 交給別的 thread | 做完，發版了（`sunaba` 0.1.4） | |
-| 7d2 Windows 的 GPU process 的 sandbox | 做完，等審核 | |
-| 7e Windows 的預設換過來 | | |
+| 7d1 `sunaba` 把第一條 thread 的 token 交給別的 thread | ✅（`sunaba` 0.1.4） | 2026-12-22 |
+| 7d2 Windows 的 GPU process 的 sandbox | ✅ | 2026-12-22 |
+| 7e Windows 的預設換過來 | 做完，等審核 | |
 
 ## 驗收
 
@@ -43,7 +43,7 @@
 | GPU process 不在了、送了不是 Viz 的訊息、hit test 超過上限時是 Viz 畫不了（`GpuFailed` 一次），GPU process 當場 kill、不等 | 同上的 `a_gpu_process_gone_or_bad_is_viz_failing` |
 | 沒有平台視窗的瀏覽器用 GPU process（`machopo --type=gpu`）畫：點得到網頁的元素（hit test 從 GPU process 來）、截圖是畫出來的；給錯執行檔時啟動失敗；不給時沒有 GPU process | `cargo test -p shell --test it windowless::viz_in_a_gpu_process_draws_the_window` |
 | 開關：`--gpu-process`、`--in-process-gpu`、`--single-process` 的組合，互相衝突的是錯誤；有平台視窗時 `--gpu-process` 只在視窗顯示得出另一個 process 畫的時候行（macOS 查私有的 API，Linux 查 kernel 和 Wayland 的 compositor），不行時以 2 結束、說少了什麼和 `--in-process-gpu` | `cargo test -p shell --bin machopo where_viz_runs` |
-| 什麼都不給時照平台的預設（已決定的事項第 48、56 條）：macOS 和 Linux 上開視窗和沒有平台視窗的都是 GPU process，Windows 上是 thread；macOS 上視窗顯示不出另一個 process 畫的（少了私有的 API）時預設的一開始就是 thread、記一行 warning 說為什麼，Linux 上不開視窗（第 79 條，下面） | `cargo test -p shell --test it automation_pipe::told_nothing_viz_runs_where_the_platform_has_it`、`cargo test -p shell --bin machopo where_viz_runs` |
+| 什麼都不給時照平台的預設（已決定的事項第 48、56 條）：三個平台上開視窗和沒有平台視窗的都是 GPU process；macOS 上視窗顯示不出另一個 process 畫的（少了私有的 API）時預設的一開始就是 thread、記一行 warning 說為什麼，Linux 上不開視窗（第 79 條，下面），Windows 上設了 `WGPU_DX12_PRESENTATION_SYSTEM=hwnd` 時也是 thread（第 101 條） | `cargo test -p shell --test it automation_pipe::told_nothing_viz_runs_where_the_platform_has_it`、`cargo test -p shell --bin machopo where_viz_runs` |
 | macOS 的視窗由 GPU process 畫（已決定的事項第 25 到 30 條）：沒有 `NSApplication` 的 thread 建得出 `CAContext`，layer 的大小（點）、`contentsScale`、gravity、底色對；新的大小和 scale 跟著那個大小的 frame 送出，每一種 layer 的改動都 flush；Browser 那一半換 `CALayerHost`、只認翻轉的 layer；GPU process 告訴 Browser context 的號碼，Browser 記著最後一個；`Resize` 帶視窗自己的 scale（不是 `--scale`），只有 scale 變了也送 | `cargo test -p viz_platform --lib macos::remote_layer::`、`cargo test -p viz --lib -- a_resize_reaches_the_renderer_with_the_windows_scale a_presenter_is_told_the_windows_scale_with_its_size`、`cargo test -p browser --lib -- gpu_host:: web_contents::`、`cargo test -p shell --test it -- windowless::viz_is_told_the_windows_own_scale_with_the_outputs_size windowless::a_gpu_process_says_where_it_draws_the_window` |
 | macOS 的視窗的 VSync 留在 Browser、每一拍送給 GPU process（已決定的事項第 24、30 條）：Viz 開始和不再需要 `BeginFrame` 時告訴 Browser、Browser 照著開關 display link（只在改變時）；display link 的一拍設了轉送就只送到那裡；拍子在共用時鐘上的時間換成 GPU process 的、間隔夾到螢幕有的範圍；不能轉送的來源 Browser 不留、GPU process 自己用 60 Hz；Viz 不在了 Browser 放掉 display link | `cargo test -p viz_platform --lib vsync`、`cargo test -p viz --lib viz_main::`、`cargo test -p browser --lib -- gpu_host:: web_contents::`、`cargo test -p browser --test it gpu_process::`、`cargo test -p ipc --test it time_ticks` |
 | macOS 的真視窗用 GPU process 跑整套情境；內容真的上了螢幕靠人看（已決定的事項第 31 條） | `python3 scripts/test.py scenarios --window`（macOS 上沒給選項就是 GPU process）；開 `machopo --gpu-process` 的視窗看（`docs/test-gaps.md` 的那一列寫了看什麼） |
@@ -53,7 +53,7 @@
 | Viz 告訴 Browser 的（hit test 4,096 個 region、字串 1 KiB、截圖 `MAX_COPY_OUTPUT_BYTES`）和 Browser 告訴 GPU process 的（shared image 一塊 tile）有上限，超過的建不出來也讀不出來；每個 variant 過得去 | `cargo test -p protocol --test it boundary::`、`cargo test -p protocol --lib bounded::` |
 | GPU process 送給 Browser 的任何訊息（照型別產生、名字大多是 Browser 告訴 Viz 的，或原樣的位元組）都不讓 Browser panic；Viz 失敗、壞訊息結束 GPU process，之後它送的沒有人收 | `cargo test -p browser --test it gpu_message_fuzz::`；`python3 scripts/test.py browser fuzz` |
 | 情境、reftest、WPT 用 GPU process 跑，結果和 thread 一樣 | `python3 scripts/test.py scenarios`、`python3 scripts/test.py reftest`、`python3 scripts/test.py wpt <目錄>`（沒給選項就是 GPU process），和同樣加上 `--in-process-gpu` 的 |
-| 每個跑 machopo 執行檔的地方明確設 Viz 在哪裡（已決定的事項第 49、56 條）：`test.py` 沒給選項時那種跑法有 GPU process 就設 `MACHOPO_GPU_PROCESS=1`（`--single-process` 和 Windows 的 `--window` 沒有，照預設），`--gpu-process` 和 `--single-process` 一起給時擋下；啟動 machopo 的 cargo test 沒給的加 `--gpu-process`（有平台視窗的只有 macOS 和 Linux）；`windowless` 的測試用 machopo 執行檔當 GPU process；`bench.py` 的工具給 `--gpu-process`（`--in-process-gpu` 時 thread），不認得的舊版本不給，記憶體的合計算進 GPU process 的，報告寫明 Viz 在哪裡；`nightly.yml` 手動開始時可以選 thread | `python3 scripts/viz_mode_test.py`、`python3 scripts/bench/speedometer/speedometer_test.py`、`python3 scripts/bench/raster/raster_test.py`、`python3 scripts/bench/ipc/ipc_test.py`、`cargo test -p shell --test it`（`automation_pipe::the_process_info_tells_the_browser_and_each_renderer`、`trace::`、`hot_paths::` 看得到 GPU process） |
+| 每個跑 machopo 執行檔的地方明確設 Viz 在哪裡（已決定的事項第 49、56 條）：`test.py` 沒給選項時那種跑法有 GPU process 就設 `MACHOPO_GPU_PROCESS=1`（`--single-process` 沒有，照預設），`--gpu-process` 和 `--single-process` 一起給時擋下；啟動 machopo 的 cargo test 沒給的加 `--gpu-process`；`windowless` 的測試用 machopo 執行檔當 GPU process；`bench.py` 的工具給 `--gpu-process`（`--in-process-gpu` 時 thread），不認得的舊版本不給，記憶體的合計算進 GPU process 的，報告寫明 Viz 在哪裡；`nightly.yml` 手動開始時可以選 thread | `python3 scripts/viz_mode_test.py`、`python3 scripts/bench/speedometer/speedometer_test.py`、`python3 scripts/bench/raster/raster_test.py`、`python3 scripts/bench/ipc/ipc_test.py`、`cargo test -p shell --test it`（`automation_pipe::the_process_info_tells_the_browser_and_each_renderer`、`trace::`、`hot_paths::` 看得到 GPU process） |
 | renderer process 送給 Viz 的照 Browser 告訴 Viz 的授權查（兩種模式都是）：sink 是那個 process 的才收；嵌的 surface（quad、hit test、等著的）要是給過的 token，撤銷之後還在路上的照收、frame 說聽到了才放掉；退休的 sink 的訊息丟掉，process 回 ack 之後再送的是壞訊息；Viz 查到的告訴 Browser、Browser 結束那個 renderer、Viz 之後丟掉它送的；process 的兩端都結束了 Viz 才忘掉它的授權 | `cargo test -p viz --lib -- sink_auth:: thread::`、`cargo test -p browser --test it renderer_process::`、`cargo test -p browser --lib -- render_process_host:: web_contents::` |
 | GPU 是 process 時 renderer process 和它之間有自己的通道（Browser 啟動 renderer 時建、兩端分別交出去）：frame、tile 的像素（region 由 GPU process 給）和收回退休 sink 的 ack 直接到 GPU process，Viz 對它的 sink 說的從同一條通道回到 compositor thread、交給畫進那個 sink 的 local root；renderer 等 GPU process 有了它知道的授權才送，通道來之前、號碼對不上時留在自己這邊；通道上的壞訊息、不讀的 renderer 由 GPU process 告訴 Browser，Browser 結束它 | `cargo test -p protocol --lib frame_sink_channel::`、`cargo test -p viz --lib viz_main::`、`cargo test -p compositor --lib proxy_main::`、`cargo test -p browser --lib render_process_host::`、`cargo test -p browser --test it renderer_process::`、`cargo test -p browser --test it site_per_process::a_renderer_process_tells_viz_the_epoch_it_acknowledged`、`cargo test -p shell --test it automation_pipe::renderers_draw_by_their_own_channels_to_a_gpu_process` |
 | GPU 是 process 時 renderer 的 frame 不經過 Browser 的 IO thread：第 1 階段的複製拿掉了，renderer 從控制通道送 frame 或 ack 給 Browser 是壞訊息（`Channel`）；`ToGpu` 沒有 renderer 的訊息，`VizSender` 拒絕；建不出或交不出直連通道的 renderer 不啟動、已經起來的 process 被結束（已決定的事項第 8、18 到 20 條） | `cargo test -p browser --test it renderer_process::`、`cargo test -p protocol --test it boundary::what_the_browser_tells_a_gpu_process_is_its_message` |
@@ -1383,3 +1383,26 @@ Browser 每啟動一個 GPU process 就從 `SurfaceHost` 拿新的一對 surface
 - 失敗的那個和這一段無關：它的 Viz 是測試的 process 裡的 thread，沒有 GPU process。測試在畫面畫好、瀏覽器已經收掉之後，才等透明的 iframe 的 click 送出的 `fetch('/hit-op0')`，那個請求還沒送出去時瀏覽器就收掉的話，等多久都不會來（讀程式看出來的，沒有重現）。沒有改。
 - `cargo fmt --check`；`cargo clippy` 對 `shell`、`viz`、`browser`；`sanity.py` 八項；`protocol_overview.py --check`。
 - Linux 和 macOS 的程式有改到（`GpuSandbox::OnceDeviceMade` 的形狀、`gpu_sandbox` 的 `end`、搬走的測試、macOS 的 probe），在這台機器上編不了，沒有編過。NVIDIA 和 Intel 的 GPU 沒有試。
+
+### 第 7e 段（2026-12-22，同第 7b 段的機器）
+
+開始時定的：已決定的事項第 99 到 101 條。
+
+- **預設**：`GPU_PROCESS_BY_DEFAULT` 三個平台都是；`FALLS_BACK_WHERE_WINDOW_LACKS` 加上 Windows（`WGPU_DX12_PRESENTATION_SYSTEM=hwnd` 時一開始就是 thread、記一行 warning）。視窗的樹建不起來時，預設的也用 thread。
+- **退回時的畫面**（第 92 條）：`GpuPresentation` 多一個 `hand_over`（沒有 GPU process 了、這個 process 的 Viz 要接手），`close` 改成 Viz 結束時才叫。Linux 的 `hand_over` 和之前一樣關掉 GPU process 的子 surface；Windows 的什麼都不做，樹留著，thread 的 Viz 照樣 `connect` 拿新的一對 surface，畫好第一個 frame 才換（`window_fall_back`）。
+- **有 GPU 卻用不了**（第 99 條）：Browser 會退時給 GPU process `--falls-back`；它找不到 GPU 時問 `viz_platform::windows::gpu_listed`（DXGI 列的、不是 WARP 的），有的話不降權、不畫，回報失敗（`EnterSandbox` 改成回 `Result`），Browser 照「啟動就失敗」退回。
+  - 確認過 DXGI 在驅動載入不了時照樣列得出那張 GPU：試驗的小程式先載入 DXGI 和 D3D12 自己的 DLL、降權（之後什麼 DLL 都載入不了）再列，列出 RX 7900 XTX，wgpu 一個 adapter 都沒有。
+  - 整條手動確認過：暫時改程式讓 GPU process 看不到 GPU。預設的記一行 error 說是哪張 GPU 和兩個開關、退回 thread、用 RX 7900 XTX 畫；`--gpu-process` 的記 warning、用 WARP 畫；`--gpu-process --no-sandbox` 的不說 sandbox。
+- **工具**：`test.py scenarios --window` 在 Windows 上也預設設 `MACHOPO_GPU_PROCESS=1`；`bench.py raster --window` 也是。`window_pixels.py` 多兩種跑法：什麼都不給的預設（遺失 device 一次、結束 GPU process 兩次，第三次退回 thread，換過去之前不變黑，之後改大小也對、Browser 才載入 `d3d12.dll`），和預設加 `hwnd`。
+
+**mutation test**：21 條，都抓到（spec 在 `mutants-stage7e.toml`）。第一次跑漏了一條（GPU process 不讀 `--falls-back`），補了 `gpu_sandbox_windows::a_gpu_process_that_cant_use_the_gpu_leaves_it_to_its_browsers_threads`（probe 當成找不到 GPU）和一條 mutation，再跑都抓到。
+
+**量的**：照第 81 條，表記在 `rfcs/0012-speedometer/progress.md` 的「量測的紀錄」。canvas 的兩個 case 和 renderer 的 raster 一樣；Viz 畫一個 frame 捲動時多約 15%（0.57 對 0.50 ms）；啟動到第一個 frame 的視窗 505 對 731 ms，headless 245 對 526 ms。CPU、延遲和記憶體是第 7d2 段量的。
+
+**整個第 7 階段的檢查**：
+
+- `cargo test --workspace --no-fail-fast`：只有 `html` 的 `xml::billion_laughs_and_circular_entities_fail_fast` 失敗（要 2 秒內做完，這台單獨跑也要 5 到 7 秒）；`main` 的 `a124dcfd` 改掉了它慢的原因，`main` 的 CI 從那之後過，這個 branch 還沒有它。
+- `test.py scenarios --window`：123 個都過，加上 pipe 的和 `pixels` 四種；`--in-process-gpu` 也是。`gpu-fallback` 在 Windows 的真視窗上第一次走到退回。
+- `cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 八項；`protocol_overview.py --check`；`scripts/viz_mode_test.py`；量測工具的測試五個（`speedometer`、`blink_perf`、`raster`、`census`、`ipc`）。
+- 預設的模式（GPU process，在 sandbox 裡）：`test.py reftest` 168 個都照預期，全部用 RX 7900 XTX 畫（第 7a 段約 20 個退到 WARP）；`test.py wpt` 的 `uievents`、`pointerevents`、`the-iframe-element` 和那個曾經差 128 個 pixel 的 `3dtransform-and-position-sticky-002.html`：19 項非預期，都是 `the-iframe-element` 從第 1 階段起記的那一批；`test.py boundary`（`ci`）84 個都照預期，`--explore 20` 都過。沒改到 Browser 收訊息的程式，沒跑 `browser fuzz`（第 7c2 段跑過）。
+- Linux 和 macOS 的程式有改到（`GpuPresentation::hand_over`、`EnterSandbox` 回 `Result`），在這台機器上編不了，沒有編過。NVIDIA 和 Intel 沒有試（第 100 條）。
