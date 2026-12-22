@@ -2708,8 +2708,11 @@ fn restyle_siblings_sequential<'s>(
             }
         }
     }
-    debug_assert_eq!(scratch.bloom_path.len(), initial_bloom_depth);
-    debug_assert_eq!(scratch.bloom.depth(), initial_bloom_depth);
+    #[cfg(debug_assertions)]
+    {
+        debug_assert_eq!(scratch.bloom_path.len(), initial_bloom_depth);
+        debug_assert_eq!(scratch.bloom.depth(), initial_bloom_depth);
+    }
 }
 
 /// Evaluates one `FlatTree` node into `out_slot`, returning `Some((child_parents,
