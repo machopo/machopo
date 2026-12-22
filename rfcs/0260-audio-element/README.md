@@ -194,7 +194,7 @@ F（[RFC 0259](../0259-ffmpeg-decoders/README.md)）的 crate 只做「一包壓
    3. 換預設的裝置、拔掉耳機、睡眠再醒來之後能繼續播，或能重新開。
    4. Linux 桌面上和其他程式同時出聲不衝突；PulseAudio 的 feature 要不要另外裝套件。
 
-   「要了才給」另外有一個原型（`pull-prototype/`）：電腦忙的時候，renderer 40 ms 之內答不答得出來。Linux 過了；寫 macOS 和 Windows 的那部分之前，先在那兩台上跑，過不了就回來重看第 6 條。
+   「要了才給」另外有一個原型（`pull-prototype/`）：電腦忙的時候，renderer 40 ms 之內答不答得出來。Linux 和 macOS 過了；寫 Windows 的那部分之前，先在那台上跑，過不了就回來重看第 6 條。
 2. **播得出來**：`media` crate，MP3 和 WAV；元素的狀態、事件、`play()`、`pause()`、音量；抓資料連同全部的安全檢查；autoplay 的規則。這一段 `seekable` 是空的，設 `currentTime` 沒有作用（規範對不能拖的資源就是這樣）。
 3. **拖曳和更多格式**：`Range`、快取、停下來和接下去、ORB、`seekable`、`loop`；FLAC、Ogg Vorbis。
 4. **控制列和速度**：`controls`、`playbackRate`、`preservesPitch`。
@@ -257,11 +257,11 @@ F（[RFC 0259](../0259-ffmpeg-decoders/README.md)）的 crate 只做「一包壓
    - 原本打算由 renderer 先送約 0.5 秒過去，走現有的通道和共用記憶體。它播得對，也最不怕電腦忙；改掉是因為要一次做乾淨：還沒播的聲音會分在兩邊，拖曳要清空、分辨新舊，改速度要重做，Web Audio 還要另外一套。
    - 為什麼來要：喇叭才知道什麼時候需要聲音。還沒播的都在 renderer，`<audio>`、`<video>`、Web Audio 用同一套，只差一段多長。Chromium、Firefox 的兩種聲音和 WebKit 的 Web Audio 都是由播放的那一邊來要。
    - 為什麼第二條通道：現在只有一條，聲音的通知會排在大的下載後面。原型裡電腦非常忙時，共用的那一條連 40 ms 一段都有來不及的，第二條沒有。Chromium 和 Firefox 的聲音也有自己的連線。
-   - 為什麼 40 ms：最忙的時候最慢 17 ms，還有一倍的餘裕，不用高優先權。Chromium 放音樂時是 20 ms 左右，它有高優先權的 thread。
-   - 高優先權之後再做：三個平台各有各的做法，Linux 上要請 `rtkit`，它會拒絕（原型碰到過）。10 ms 一段時才需要；原型量過，有它時最忙也不到 1 ms。
+   - 為什麼 40 ms：Linux 上最忙的時候最慢 17 ms，還有一倍的餘裕，不用高優先權。macOS 是之後量的：平常不到 10 ms，忙的 thread 剛好和核心一樣多時，4,000 段都來得及，但是最慢的到 39.8 ms。Chromium 放音樂時是 20 ms 左右，它有高優先權的 thread。
+   - 高優先權之後再做：三個平台各有各的做法，Linux 上要請 `rtkit`，它會拒絕（原型碰到過）。10 ms 一段時才需要；原型量過，有它時最忙也不到 1 ms（Linux、macOS）。macOS 上不用權限。1h 接起來之後在 macOS 上再量一次（有 sandbox、真的解碼、忙的 thread 和核心一樣多），不夠就先把 macOS 的做進去。
    - 不選 Chromium 的 `SyncSocket`（兩邊的 thread 直接叫醒對方）：快不到 1 ms，要另外寫三個平台的原語和 `unsafe`。
    - 不選 WebKit 的 `<audio>` 的做法（下載、解碼、播放整個在 GPU process，只送播放和暫停過去）：machopo 沒有放得了解碼器的 process，不可信的檔案不能在 Browser 裡解。
-   - 代價：第 1 段的工作變多；電腦非常忙時比先送 0.5 秒的容易斷音。原型只在 Linux 上跑過，沒有 sandbox，也沒有真的解碼。
+   - 代價：第 1 段的工作變多；電腦非常忙時比先送 0.5 秒的容易斷音。原型還沒有在 Windows 上跑過，沒有 sandbox，也沒有真的解碼。
 7. **同時在播的最多每個 renderer 64 條、整個瀏覽器 256 條，超過的靜音但時間照走，有空位時再出聲**（2026-12-23）。沒在播的元素不算。
    - 為什麼：擋住同時播幾千個的網頁，又不讓一般的網頁壞掉。一般的只有幾個，遊戲的音效可能十幾個。超過時和 Chromium 的輸出、Firefox 開不了輸出時一樣。
    - 為什麼還要合計的：只限每個 renderer 的話，塞很多不同網站的 iframe 就繞過了。
