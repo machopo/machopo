@@ -21,13 +21,12 @@ struct Second {
 }
 
 fn open(
+    host: &cpal::Host,
     volume: f32,
     stats: &Arc<Mutex<Second>>,
     errors: &mpsc::Sender<Error>,
 ) -> Result<Stream, String> {
-    let device = cpal::default_host()
-        .default_output_device()
-        .ok_or("no output device")?;
+    let device = host.default_output_device().ok_or("no output device")?;
     let config = device
         .default_output_config()
         .map_err(|error| error.to_string())?;
@@ -69,7 +68,10 @@ fn open(
 pub fn run(seconds: f64, volume: f32) {
     let stats = Arc::new(Mutex::new(Second::default()));
     let (errors, error) = mpsc::channel();
-    let mut stream = open(volume, &stats, &errors)
+    // One for the whole run: on PulseAudio each is a connection that stays
+    // open after it is dropped, and the server takes 64 from all programs.
+    let mut host = cpal::default_host();
+    let mut stream = open(&host, volume, &stats, &errors)
         .map_err(|error| println!("can't open: {error}"))
         .ok();
     while secs(Instant::now()) < seconds {
@@ -89,19 +91,20 @@ pub fn run(seconds: f64, volume: f32) {
             }
         }
         if stream.is_none() {
-            stream = open(volume, &stats, &errors)
+            // PulseAudio's connection can be what was lost.
+            host = cpal::default_host();
+            stream = open(&host, volume, &stats, &errors)
                 .map_err(|error| println!("{at:7.1} can't open: {error}"))
                 .ok();
         }
-        let default =
-            cpal::default_host()
-                .default_output_device()
-                .map_or("none".to_owned(), |device| {
-                    let rate = device
-                        .default_output_config()
-                        .map_or(0, |config| config.sample_rate());
-                    format!("{} {rate} Hz", name(&device))
-                });
+        let default = host
+            .default_output_device()
+            .map_or("none".to_owned(), |device| {
+                let rate = device
+                    .default_output_config()
+                    .map_or(0, |config| config.sample_rate());
+                format!("{} {rate} Hz", name(&device))
+            });
         // Not held while asking Core Audio anything: it waits for the callback,
         // which waits for this lock.
         let stats = {

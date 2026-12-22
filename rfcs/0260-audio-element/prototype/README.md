@@ -4,7 +4,9 @@ RFC 0260 第 1 段開始前要回答的四件事，看 `cpal` 0.18.2 能不能�
 
 **要先準備的**：
 
-- Linux：ALSA 的開發套件（Debian、Ubuntu 是 `libasound2-dev`）和 `pkg-config`。先不要裝 `libpulse-dev`：沒有它也編得過，就表示 PulseAudio 的後端不需要它；已經裝了的話記下來。
+- Linux：ALSA 的開發套件（Debian、Ubuntu 是 `libasound2-dev`，Fedora 是 `alsa-lib-devel`）和 `pkg-config`。不用 `libpulse-dev`。
+- Linux 上每個指令都加 `--buffer 512`：不指定時 PulseAudio 的延遲是 2 秒。macOS 上不要加，它改的是整個裝置的設定。
+- 麥克風有實體開關的（Framework 在螢幕上緣）要打開。關著時 `latency` 說「it is muted, or switched off」。
 - Windows：「設定 → 隱私權與安全性 → 麥克風」要允許傳統型應用程式使用麥克風。
 - 要有喇叭和麥克風，音量開到聽得到。沒有麥克風的只能跑 `devices` 和 `play`。
 
@@ -23,6 +25,8 @@ RFC 0260 第 1 段開始前要回答的四件事，看 `cpal` 0.18.2 能不能�
 | 2 不漂 | `cargo run --release -- latency --seconds 1800 --every 10` | 「drift」：前 5 分鐘推算的和整段的 |
 | 3 換裝置 | `cargo run --release -- play --seconds 180`，播的時候換預設的裝置、插拔耳機、睡眠再醒來 | 聲音有沒有繼續；`SILENT`、`DeviceChanged`、`opening` 出現在哪 |
 | 4 和別的程式同時出聲（Linux） | 先用別的程式放音樂，再跑 `play` | 兩邊都聽得到 |
+
+`latency --input 名稱`、`--output 名稱` 用名稱裡有那幾個字的裝置錄音、放音，不用改系統的預設。Linux 上先用 `--input "Monitor of"`（送去喇叭的數位訊號）跑一次，連同 `--late-ms 30` 的對照，確認量法本身是對的。
 
 `latency` 每秒放一個很短的「嗒」，用同一台機器的麥克風錄回來，比 `cpal` 說的時間和錄到的時間。量到的是喇叭和麥克風兩邊的誤差加起來，再加上聲音走過去的時間（1 公尺約 3 ms）。
 

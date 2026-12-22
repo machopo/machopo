@@ -6,12 +6,13 @@ mod latency;
 mod play;
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
-    Device, Error, FromSample, I24, OutputCallbackInfo, SampleFormat, SizedSample, Stream,
-    SupportedStreamConfig,
+    BufferSize, Device, Error, FromSample, I24, OutputCallbackInfo, SampleFormat, SizedSample,
+    Stream, StreamConfig, SupportedStreamConfig,
 };
 
 /// Seconds since the program started, on the clock machopo's `TimeTicks`
@@ -23,6 +24,20 @@ pub fn secs(at: Instant) -> f64 {
 pub fn epoch() -> Instant {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     *EPOCH.get_or_init(Instant::now)
+}
+
+/// `--buffer`'s frames a callback, 0 for what the system has.
+static BUFFER: AtomicU32 = AtomicU32::new(0);
+
+/// `config` with `--buffer`. PulseAudio's own default is 2 seconds; on macOS
+/// this would change the device's, for every program.
+pub fn stream_config(config: &SupportedStreamConfig) -> StreamConfig {
+    let mut config = config.config();
+    match BUFFER.load(Ordering::Relaxed) {
+        0 => {}
+        frames => config.buffer_size = BufferSize::Fixed(frames),
+    }
+    config
 }
 
 /// What a stream's own clock reads at the program's start, so its timestamps
@@ -58,7 +73,7 @@ pub fn open_output(
     ) -> Result<Stream, Error> {
         let mut scratch = Vec::new();
         device.build_output_stream::<T, _, _>(
-            config.config(),
+            stream_config(config),
             move |data, info| {
                 scratch.clear();
                 scratch.resize(data.len(), 0.0);
@@ -115,9 +130,16 @@ fn option(args: &[String], name: &str, default: f64) -> f64 {
         .map_or(default, |value| value.parse().expect("a number"))
 }
 
+/// `--name value` as it is written.
+fn text<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    let at = args.iter().position(|arg| arg == name)?;
+    args.get(at + 1).map(String::as_str)
+}
+
 fn main() {
     epoch();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    BUFFER.store(option(&args, "--buffer", 0.0) as u32, Ordering::Relaxed);
     match args.first().map(String::as_str) {
         Some("devices") => devices(),
         Some("latency") => latency::run(
@@ -126,6 +148,8 @@ fn main() {
             option(&args, "--volume", 0.5) as f32,
             option(&args, "--late-ms", 0.0) / 1e3,
             args.iter().any(|arg| arg == "--say"),
+            text(&args, "--input"),
+            text(&args, "--output"),
         ),
         Some("keys") => keys::run(),
         Some("play") => play::run(
@@ -136,8 +160,9 @@ fn main() {
             eprintln!(
                 "usage: cpal-prototype devices\n       \
                  cpal-prototype keys\n       \
-                 cpal-prototype latency [--seconds 60] [--every 1] [--volume 0.5] [--late-ms 0]\n       \
-                 cpal-prototype play [--seconds 60] [--volume 0.05]"
+                 cpal-prototype latency [--seconds 60] [--every 1] [--volume 0.5] [--late-ms 0] [--input NAME] [--output NAME]\n       \
+                 cpal-prototype play [--seconds 60] [--volume 0.05]\n\
+                 all: [--buffer FRAMES], else as the system has it (on Linux 2 seconds)"
             );
             std::process::exit(2);
         }

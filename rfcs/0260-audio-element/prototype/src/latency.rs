@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, I24, InputCallbackInfo, SampleFormat, SizedSample, Stream};
 
-use crate::{name, open_output, secs, stream_clock_offset};
+use crate::{name, open_output, secs, stream_clock_offset, stream_config};
 
 const CLICK_SECONDS: f64 = 0.005;
 
@@ -20,10 +20,19 @@ const CLICK_SECONDS: f64 = 0.005;
 const BEFORE: f64 = 0.1;
 const AFTER: f64 = 0.4;
 
-/// When the latest click is said to be heard (an `f64`'s bits). What the
-/// microphone hears away from it isn't kept: a long run would be a recording
-/// of the room.
+/// How long after a click is heard the microphone's callbacks still bring
+/// what was heard around it.
+const SETTLED: f64 = 0.65;
+
+/// When the latest click is said to be heard (an `f64`'s bits).
 static LATEST_CLICK: AtomicU64 = AtomicU64::new(f64::NEG_INFINITY.to_bits());
+
+/// When the click to keep the recording around is said to be heard: the next,
+/// known well before it is (a recording kept only from the callback that
+/// plays it starts in the middle, and the start was taken for the click).
+/// What the microphone hears away from it isn't kept: a long run would be a
+/// recording of the room.
+static KEPT_CLICK: AtomicU64 = AtomicU64::new(f64::NEG_INFINITY.to_bits());
 
 /// A 2 to 8 kHz chirp, and the same a quarter turn on, so that how well a
 /// recording matches doesn't depend on the phase it arrives with.
@@ -76,13 +85,13 @@ pub fn open_input(
         let channels = usize::from(config.channels());
         let mut frame = 0;
         device.build_input_stream::<T, _, _>(
-            config.config(),
+            stream_config(config),
             move |data: &[T], info: &InputCallbackInfo| {
                 let ran = secs(Instant::now());
                 let stamp = info.timestamp();
                 let delay = stamp.callback.duration_since(stamp.capture).as_secs_f64();
                 let at = ran - delay;
-                let click = f64::from_bits(LATEST_CLICK.load(Ordering::Relaxed));
+                let click = f64::from_bits(KEPT_CLICK.load(Ordering::Relaxed));
                 let kept = everything || at > click - BEFORE - 0.05 && at < click + AFTER + 0.05;
                 let samples: Vec<f32> = data
                     .chunks(channels)
@@ -129,6 +138,21 @@ fn line(points: impl Iterator<Item = (f64, f64)> + Clone) -> (f64, f64) {
     (y - slope * x, slope)
 }
 
+/// The slope of a line that a few points far off don't move: the median of
+/// the slopes between every two (Theil and Sen).
+fn slope_without_outliers(points: &[(f64, f64)]) -> f64 {
+    let slopes = sorted(points.iter().enumerate().flat_map(|(index, a)| {
+        points[index + 1..]
+            .iter()
+            .map(|b| (b.1 - a.1) / (b.0 - a.0))
+    }));
+    if slopes.is_empty() {
+        0.0
+    } else {
+        at(&slopes, 0.5)
+    }
+}
+
 pub fn sorted(values: impl Iterator<Item = f64>) -> Vec<f64> {
     let mut values: Vec<f64> = values.collect();
     values.sort_by(f64::total_cmp);
@@ -172,11 +196,14 @@ fn steadiness(what: &str, reports: &[Report]) -> (f64, f64) {
 
 /// Where in `samples` the click starts and how much it stands out.
 fn find(samples: &[f32], click: &[(f32, f32)]) -> Option<(usize, f32)> {
+    // Without the microphone's own offset from zero.
+    let offset = samples.iter().sum::<f32>() / samples.len() as f32;
     let matches: Vec<f32> = samples
         .windows(click.len())
         .map(|window| {
             let (sin, cos) = window
                 .iter()
+                .map(|sample| sample - offset)
                 .zip(click)
                 .fold((0.0f32, 0.0f32), |(sin, cos), (sample, click)| {
                     (sin + sample * click.0, cos + sample * click.1)
@@ -198,11 +225,34 @@ fn find(samples: &[f32], click: &[(f32, f32)]) -> Option<(usize, f32)> {
 }
 
 /// `late` plays each click that many seconds after when it is said to be: the
-/// measurement has to show it.
-pub fn run(seconds: f64, every: f64, volume: f32, late: f64, say: bool) {
+/// measurement has to show it. `input` and `output` are parts of the names of
+/// what records and what plays, the defaults without them.
+pub fn run(
+    seconds: f64,
+    every: f64,
+    volume: f32,
+    late: f64,
+    say: bool,
+    input: Option<&str>,
+    output: Option<&str>,
+) {
     let host = cpal::default_host();
-    let speaker = host.default_output_device().expect("an output device");
-    let microphone = host.default_input_device().expect("a microphone");
+    let speaker = match output {
+        Some(part) => host
+            .output_devices()
+            .expect("the outputs")
+            .find(|device| name(device).contains(part))
+            .expect("an output of that name"),
+        None => host.default_output_device().expect("an output device"),
+    };
+    let microphone = match input {
+        Some(part) => host
+            .input_devices()
+            .expect("the inputs")
+            .find(|device| name(device).contains(part))
+            .expect("an input of that name"),
+        None => host.default_input_device().expect("a microphone"),
+    };
     let out_config = speaker.default_output_config().expect("a config");
     let in_config = microphone.default_input_config().expect("a config");
     println!("host {:?}", host.id());
@@ -241,6 +291,12 @@ pub fn run(seconds: f64, every: f64, volume: f32, late: f64, say: bool) {
                 let at = ran + delay + (next - frame) as f64 / out_rate;
                 LATEST_CLICK.store(at.to_bits(), Ordering::Relaxed);
             }
+            // The first click not yet settled, by the frame heard now.
+            let heard_now = frame as f64 - delay * out_rate;
+            let settled = (heard_now - SETTLED * out_rate).max(1.0) as u64;
+            let kept = settled.next_multiple_of(period) as f64;
+            let at = ran + (kept - heard_now) / out_rate;
+            KEPT_CLICK.store(at.to_bits(), Ordering::Relaxed);
             for out in data.chunks_mut(channels) {
                 // The first click is one period in, when both have settled.
                 let sample = (frame >= period)
@@ -317,7 +373,7 @@ pub fn run(seconds: f64, every: f64, volume: f32, late: f64, say: bool) {
     let sound = click(in_rate);
     let end = played.last().map_or(0, |report| report.frame);
     let mut rows = Vec::new();
-    let mut missed = 0;
+    let (mut missed, mut standing_out) = (0, Vec::new());
     for frame in (period..end).step_by(period as usize) {
         let frame = frame as f64;
         let said = out_zero + out_slope * frame;
@@ -326,7 +382,9 @@ pub fn run(seconds: f64, every: f64, volume: f32, late: f64, say: bool) {
         if to <= from + sound.len() {
             continue;
         }
-        match find(&heard[from..to], &sound) {
+        let found = find(&heard[from..to], &sound);
+        standing_out.extend(found.map(|(_, stands_out)| f64::from(stands_out)));
+        match found {
             Some((start, stands_out)) if stands_out > 10.0 => {
                 let heard_frame = (from + start) as f64;
                 let line_error = in_zero + in_slope * heard_frame - said;
@@ -342,6 +400,17 @@ pub fn run(seconds: f64, every: f64, volume: f32, late: f64, say: bool) {
         }
     }
     println!("{} clicks heard, {missed} missed", rows.len());
+    if !standing_out.is_empty() {
+        let standing_out = sorted(standing_out.into_iter());
+        println!(
+            "a click stands out of the noise {:.0} times (median), {:.0} to {:.0}; heard over 10",
+            at(&standing_out, 0.5),
+            standing_out[0],
+            at(&standing_out, 1.0),
+        );
+    } else if missed > 0 {
+        println!("the microphone gave one value all along: it is muted, or switched off");
+    }
     if rows.is_empty() {
         return;
     }
@@ -360,12 +429,39 @@ pub fn run(seconds: f64, every: f64, volume: f32, late: f64, say: bool) {
         ),
     ] {
         println!(
-            "heard later than said, {what}: {:7.2} ms (median), {:.2} to {:.2}",
+            "heard later than said, {what}: {:7.2} ms (median), middle 90% {:.2} to {:.2}, \
+             all {:.2} to {:.2}",
             at(&errors, 0.5) * 1e3,
+            at(&errors, 0.05) * 1e3,
+            at(&errors, 0.95) * 1e3,
             errors[0] * 1e3,
             at(&errors, 1.0) * 1e3,
         );
     }
+    // Something else in the room is taken for a click now and then. A jump
+    // would be here too, but not alone.
+    let middle = at(&sorted(rows.iter().map(|row| row.2)), 0.5);
+    let off: Vec<String> = rows
+        .iter()
+        .filter(|row| (row.2 - middle).abs() > 0.01)
+        .map(|row| {
+            let (when, error) = (row.0 - rows[0].0, row.2 * 1e3);
+            format!("{error:.1} ms at {when:.0} s")
+        })
+        .collect();
+    println!("{} clicks over 10 ms off the median: {off:?}", off.len());
+    let mut minutes: Vec<Vec<f64>> = Vec::new();
+    for row in &rows {
+        let minute = ((row.0 - rows[0].0) / 60.0) as usize;
+        minutes.resize(minutes.len().max(minute + 1), Vec::new());
+        minutes[minute].push(row.2);
+    }
+    let minutes: Vec<String> = minutes
+        .into_iter()
+        .filter(|minute| !minute.is_empty())
+        .map(|minute| format!("{:.2}", at(&sorted(minute.into_iter()), 0.5) * 1e3))
+        .collect();
+    println!("the median of each minute, ms: {}", minutes.join(" "));
     // By the first five minutes and by it all: whether the short run would
     // have said the same.
     let whole = rows.last().unwrap().0 - rows[0].0;
@@ -373,11 +469,12 @@ pub fn run(seconds: f64, every: f64, volume: f32, late: f64, say: bool) {
         if seconds < f64::INFINITY && whole < seconds {
             continue;
         }
-        let part = rows
+        let part: Vec<(f64, f64)> = rows
             .iter()
             .filter(|row| row.0 - rows[0].0 <= seconds)
-            .map(|row| (row.0, row.2));
-        let (_, drift) = line(part);
+            .map(|row| (row.0, row.2))
+            .collect();
+        let drift = slope_without_outliers(&part);
         println!(
             "drift over {:.0} s: {:.2} ms; at that pace, {:.2} ms in 30 minutes",
             whole.min(seconds),
