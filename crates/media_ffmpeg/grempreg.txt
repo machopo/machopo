@@ -1,0 +1,8 @@
+# The release of github.com/machopo/grempreg (our FFmpeg) that `build.rs`
+# downloads, and the SHA-256 of each file, as its SHA256SUMS has them. A
+# release's files never change: another build is another tag.
+tag machopo-v9.1-1
+b6fb9d51cb6d29cbb3fd898ca323f976f4aa954985a89d26aa44e222935dba39  grempreg-x86_64-pc-windows-msvc.tar.gz
+0b716692f1b1b351329cce4ee0d27638fef19d0340bdc382f287bb923ef05e1c  grempreg-aarch64-apple-darwin.tar.gz
+ff2ab2637c7abc676eab574aeb84f6213488cdd4b8f92f2e772537d42281281f  grempreg-x86_64-unknown-linux-gnu.tar.gz
+49893288efef4fa25fa871788a6727819fe04d36b0ace60b6f2b80645fb6bc6f  grempreg-x86_64-unknown-linux-gnu-fuzz.tar.gz

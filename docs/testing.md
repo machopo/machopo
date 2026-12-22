@@ -178,5 +178,6 @@ paint 的快取另外由測試的 harness 守著（`paint` 的 `paint_controller
 | `MACHOPO_PRINT_FAILURES` | `html` 的 `tree_construction` | 設了就以 `<id> [ Failure ]` 印出每個失敗，可以直接貼進 `tests/wpt/tree-construction-expectations.txt`；沒設時只印前 10 個非預期的失敗。 |
 | `V8_FORCE_DEBUG` | `v8` 的 build script | 設成 `1` 時連結 debug 的 V8（有 DCHECK）。依賴 `v8` 的 crate 都會重編，所以另外指定 `CARGO_TARGET_DIR`（絕對路徑：trybuild 從各 crate 的目錄解析相對路徑）；`test.py matrix`、`fuzz` 用 `target/v8-debug`。 |
 | `RUSTY_V8_ARCHIVE` | `v8` 的 build script | 連結這個目錄裡本機編的 V8（`ci.py v8` 的結果），取代 prebuilt；只在改 rusty_v8 的 fork 時用。 |
+| `GREMPREG_DIR` | `media_ffmpeg` 的 build script | 連結這個目錄裡的 FFmpeg（它的 fork 的 `machopo/build.py` 留下的），取代下載的 prebuilt，不驗證；改那個 fork 時，或在沒有 prebuilt 的平台上用。 |
 | `MACHOPO_V8_CRATE_DIR` | `bindings` 的 build script | `v8` crate 原始碼的目錄（編 C++ 的 glue、檢查 `v8` 內部的實作）；預設在 cargo 的 registry 裡找，找不到時才要設。 |
 | `CARGO_PROFILE_DEV_DEBUG=full` | cargo | 完整的 debuginfo，debugger 看得到變數；平常的 debug build 只留行號表。它改掉輸出的檔名，第一次整個重編，之後和平常的並存；用完跑 `cargo clean` 清掉。 |

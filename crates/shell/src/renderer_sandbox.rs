@@ -305,18 +305,22 @@ pub fn probe(arguments: impl IntoIterator<Item = OsString>) -> ! {
     {
         sunaba::linux::probe::no_core_dumps();
         match enter(&switches) {
-            Ok(_) if !switches.no_sandbox => sunaba::linux::probe::attempt_and_exit(
-                arguments.map(|argument| argument.to_string_lossy().into_owned()),
-            ),
+            Ok(_) if !switches.no_sandbox => {
+                let attempt = words(arguments);
+                decode_and_exit(&attempt);
+                sunaba::linux::probe::attempt_and_exit(attempt)
+            }
             Ok(_) => eprintln!("machopo: {NO_SANDBOX_SWITCH}: there is no sandbox to probe"),
             Err(error) => eprintln!("machopo: the sandbox wasn't entered: {error}"),
         }
     }
     #[cfg(target_os = "macos")]
     match enter(&switches) {
-        Ok(_) if !switches.no_sandbox => sunaba::macos::probe::attempt_and_exit(
-            arguments.map(|argument| argument.to_string_lossy().into_owned()),
-        ),
+        Ok(_) if !switches.no_sandbox => {
+            let attempt = words(arguments);
+            decode_and_exit(&attempt);
+            sunaba::macos::probe::attempt_and_exit(attempt)
+        }
         Ok(_) => eprintln!("machopo: {NO_SANDBOX_SWITCH}: there is no sandbox to probe"),
         Err(error) => eprintln!("machopo: the sandbox wasn't entered: {error}"),
     }
@@ -328,12 +332,11 @@ pub fn probe(arguments: impl IntoIterator<Item = OsString>) -> ! {
         let attempt: Vec<OsString> = arguments.collect();
         if attempt.first().is_some_and(|word| word == windows::INSIDE) {
             match enter(&switches) {
-                Ok(_) => sunaba::windows::probe::attempt_and_exit(
-                    attempt
-                        .iter()
-                        .skip(1)
-                        .map(|argument| argument.to_string_lossy().into_owned()),
-                ),
+                Ok(_) => {
+                    let attempt = words(attempt.into_iter().skip(1));
+                    decode_and_exit(&attempt);
+                    sunaba::windows::probe::attempt_and_exit(attempt)
+                }
                 Err(error) => eprintln!("machopo: the sandbox wasn't entered: {error}"),
             }
         } else if switches.no_sandbox {
@@ -354,6 +357,63 @@ pub fn probe(arguments: impl IntoIterator<Item = OsString>) -> ! {
         eprintln!("machopo: this build has no renderer sandbox to probe");
     }
     std::process::exit(2);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn words(arguments: impl Iterator<Item = OsString>) -> Vec<String> {
+    arguments
+        .map(|argument| argument.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// The one attempt `sunaba`'s probe doesn't know, made and told as it does
+/// its own: `decode EXTRADATA PACKET...`, H.264 in base64, on two threads.
+/// The number is how many pictures came of it. Returns when `attempt` is
+/// another one.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn decode_and_exit(attempt: &[String]) {
+    let Some((extradata, packets)) = attempt
+        .split_first()
+        .filter(|(word, _)| *word == "decode")
+        .and_then(|(_, clip)| clip.split_first())
+    else {
+        return;
+    };
+    match decode(extradata, packets) {
+        Ok(pictures) => println!("ok {pictures}"),
+        Err(error) => {
+            eprintln!("machopo: it didn't decode: {error}");
+            std::process::exit(2);
+        }
+    }
+    std::process::exit(0);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn decode(extradata: &str, packets: &[String]) -> Result<usize, Box<dyn std::error::Error>> {
+    use base64::prelude::{BASE64_STANDARD, Engine as _};
+    use media_ffmpeg::{VideoCodec, VideoDecoder, VideoLimits};
+
+    let limits = VideoLimits {
+        max_side: 1024,
+        max_pixels: 1024 * 1024,
+    };
+    let extradata = BASE64_STANDARD.decode(extradata)?;
+    let mut decoder = VideoDecoder::new(VideoCodec::H264, &extradata, limits, 2)?;
+    let mut pictures: usize = 0;
+    let mut take = |decoder: &mut VideoDecoder| {
+        while decoder.receive()?.is_some() {
+            pictures = pictures.saturating_add(1);
+        }
+        Ok::<_, media_ffmpeg::Error>(())
+    };
+    for packet in packets {
+        decoder.send(&BASE64_STANDARD.decode(packet)?, 0)?;
+        take(&mut decoder)?;
+    }
+    decoder.finish();
+    take(&mut decoder)?;
+    Ok(pictures)
 }
 
 #[cfg(windows)]

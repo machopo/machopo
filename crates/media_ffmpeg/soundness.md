@@ -1,0 +1,75 @@
+# `media_ffmpeg` 的 soundness
+
+這份文件說明 `media_ffmpeg` 為什麼是 safe 的：要保證什麼、相信 FFmpeg 什麼、每一處 `unsafe` 靠什麼成立，以及升級 FFmpeg 時要重看什麼。API 見 `README.md`。
+
+## 要保證的
+
+**用這個 crate 的 safe 程式，不管怎麼用、不管封包裡是什麼，都不會造成 undefined behavior，只要 FFmpeg 守住下面「相信 FFmpeg 的」那幾條。** 已知有一條它沒有完全守住：A3 的 H.264，見「已知的例外」。
+
+FFmpeg 自己的記憶體錯誤（解析壞資料時越界）不在這個保證裡，也沒有辦法在這一層擋：解碼在 renderer 裡做，靠 renderer 的 sandbox 關住。
+
+封包、extradata 和 FFmpeg 從它們讀出來的每一個數字（大小、行寬、sample 數）都當成不可信的。
+
+## 相信 FFmpeg 的
+
+對的是 `grempreg.txt` 釘住的那一版（FFmpeg 9.1）；讀過的地方寫在後面。
+
+| | 假設 | 看過的地方 |
+| --- | --- | --- |
+| A1 | `avcodec_receive_frame` 成功時，`AVFrame` 的 `buf[]` 每個不是 null 的都是這個 frame 拿著的參考，指到 `size` 個位元組；放掉參考之前記憶體都在，解碼器關掉也一樣 | `libavutil/buffer.c`、`frame.c` |
+| A2 | 參考計數是 atomic 的，可以在任何 thread 放掉 | `libavutil/buffer.c` |
+| A3 | 交出去的畫面和聲音，FFmpeg 之後只讀不寫 | `libavcodec/h264_slice.c`、`vp9.c`、`aac/aacdec.c`、`opus/dec.c`。**H.264 有一個例外**，見「已知的例外」 |
+| A4 | 交出去的每個位元組都寫過（沒有未初始化的）：pool 的記憶體配置時就清成零 | `libavcodec/get_buffer.c` |
+| A5 | 讀壓縮資料時，最多讀到結尾之後 `AV_INPUT_BUFFER_PADDING_SIZE`（64）個位元組 | `libavcodec/packet.h`、`defs.h` 的說明 |
+| A6 | 一個 `AVCodecContext` 可以在不同的 thread 之間換手，只要不同時用；它自己開的 thread 由它自己同步，不在呼叫之外寫使用者的那個 `AVCodecContext` | `libavcodec/pthread_frame.c` |
+| A7 | `av_log_set_level` 是 atomic 的寫入 | `libavutil/log.c` |
+
+## 我們守的
+
+| | 不變式 | 怎麼守 |
+| --- | --- | --- |
+| I1 | 函式庫和綁定是同一次編的 | 在同一個壓縮檔裡，SHA-256 相符才解開；測試比對 `avcodec_version()` 和綁定的版本號。`AV_CODEC_FLAG_UNALIGNED` 是自己寫的（綁定沒有它），值是 FFmpeg 公開的 ABI |
+| I2 | 給 FFmpeg 的壓縮資料後面有 64 個零 | 封包用 `av_new_packet`、extradata 用 `av_mallocz` 配置，複製進去；不把呼叫者的 slice 交給 FFmpeg |
+| I3 | 交出去的每一列、每一段都完全在這個 frame 拿著的同一個 buffer 裡 | `RawFrame::rows` 是產生 `Rows` 的唯一地方，用 checked 的運算檢查（`within`）；行寬是負的、比一列短、溢位都拒絕。聲音另外檢查 `f32` 的對齊 |
+| I4 | 看大小、格式、聲道數用的是這一張自己的 | `VideoFrame::new`、`AudioFrame::new` 每次從 `AVFrame` 讀，不看解碼器的、不看上一張的；讀完之後 `AVFrame` 不再變（沒有給出 `&mut`） |
+| I5 | 指標不會活得比記憶體久 | `VideoFrame`、`AudioFrame` 把 `RawFrame` 和指標放在一起；給出去的 slice 借用它們的生命週期 |
+| I6 | 同一個解碼器不會同時用 | `Context` 是 `Send`、不是 `Sync`，每個呼叫 FFmpeg 的方法都要 `&mut self` |
+| I7 | 沒有開成功的 `AVCodecContext` 不會拿去解碼，也不會漏放 | `Context::new` 配置完就包成 `Context`，失敗時由 `Drop` 放掉 |
+
+## 每一處 `unsafe`
+
+| 檔案 | 在哪裡 | 為什麼成立 |
+| --- | --- | --- |
+| `context.rs` | `unsafe impl Send for Context` | A6、I6 |
+| `context.rs` | `Context::new`、`set_extradata`、`drop` | 配置之後檢查 null；開之前沒有別人拿著它，可以改欄位（A7 是關掉 log）；extradata 照 I2，由 context 放掉；`drop` 之後不再用（I7） |
+| `context.rs` | `send`、`finish`、`receive`、`flush` | 開好的解碼器（I7），`&mut self`（I6）；封包照 I2；`receive` 給的是自己剛配置、空的 `AVFrame` |
+| `context.rs` | `picture_size` | 只在兩次呼叫之間讀自己的 struct（A6） |
+| `context.rs` | `Packet` 的 `of`、`drop` | 自己的 `AVPacket`，每一包一個；只複製 `av_new_packet` 配置的長度 |
+| `frame.rs` | `RawFrame` 的 `new`、`fields`、`drop` | 自己的 `AVFrame`；只有 `receive` 經過 `as_ptr` 寫它，在交出去之前 |
+| `frame.rs` | `RawFrame` 的 `Send`、`Sync` | A2、A3；`&RawFrame` 只讀 |
+| `frame.rs` | `RawFrame::rows` | 讀 `buf[]` 指到的 `AVBufferRef`（A1） |
+| `frame.rs` | `Rows` 的 `Send`、`Sync`、`get` | I3；`get` 是 `unsafe fn`：呼叫的人保證 frame 還在（I5）；A3、A4 |
+| `video.rs` | `VideoPlane::row` | 借用 `VideoFrame`（I5） |
+| `audio.rs` | `AudioFrame` 的 `Send`、`Sync`、`samples` | I3、I5、A2 到 A4；任何 bit 都是合法的 `f32` |
+
+## 已知的例外
+
+A3 有一種情況不成立：H.264 的畫面交出去之後又被寫。這是 FFmpeg 的 bug，2026-12-22 決定不修、等上游：FFmpeg 9.0.2、9.1 和當天的 `master` 都有。
+
+**什麼時候發生**：H.264 可以把一張畫面拆成兩半（field：單數行一半、雙數行一半）分開送。連續少了兩個以上的一半之後，FFmpeg 會把單獨的一半先交出去，而另一半如果隨後來了，就畫進**已經交出去的那一張**：`h264_field_start` 用 `DELAYED_PIC_REF` 判斷「已經交出去、不能再畫」，但是這樣交出去的畫面沒有那個記號。一般的影片碰不到（MP4 把兩半放在同一包），惡意的網頁做得出來。
+
+**後果**：那一張的單數行或雙數行換成新的內容。寫的地方還在同一塊記憶體裡，不會越界，也不會寫到放掉的記憶體（FFmpeg 自己拿著參考）；大小、行寬不變（I4）。但是照 Rust 的規則，拿著 `row` 給的 slice 時內容變了，或另一個 thread 同時在讀，是 undefined behavior，所以上面的保證少了這一種。
+
+**用的人要守的**：畫面的內容只當成顏色，複製或上傳，不拿來算位置或長度，也不假設讀兩次會一樣。
+
+`tests/it/h264_fields.rs` 的 `ffmpeg_still_draws_into_a_field_given_out_alone` 確認它還在：升級之後失敗了，就是 FFmpeg 修好了，照那個測試的註解把例外拿掉。`a_picture_given_out_stays_as_it_was` 的六百組隨機的串流確認沒有更糟的（最多變一半）。
+
+## 升級時
+
+換 `grempreg.txt` 之前：
+
+1. 對著新版重看「相信 FFmpeg 的」每一條，特別是 A3：`libavcodec/h264_slice.c` 的 `h264_field_start`、`h264_select_output_frame`，和 VP9 有沒有多出重用 frame 的地方。
+2. `AVFrame`、`AVPacket`、`AVCodecContext` 我們用到的欄位的說明有沒有改。
+3. 新的 `unsafe` 或改了論證：更新這份的表。
+
+測試守不住、要人看的：A2、A3 和 A6 的同步（工具看不到 C 那一側的 data race）。

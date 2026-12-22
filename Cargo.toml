@@ -23,6 +23,7 @@ raster = { path = "crates/raster" }
 compositor = { path = "crates/compositor" }
 viz = { path = "crates/viz" }
 viz_platform = { path = "crates/viz_platform" }
+media_ffmpeg = { path = "crates/media_ffmpeg" }
 bindings = { path = "crates/bindings" }
 ipc = { path = "crates/ipc" }
 site = { path = "crates/site" }
@@ -344,6 +345,10 @@ percent-encoding = "2"
 # The HTTP cache's `Vary` on disk (`net`), as Chromium keeps it: a SHA-256
 # of the values. In the tree already, through cranelift and wasmtime.
 sha2 = "0.10"
+# `media_ffmpeg`'s build script unpacks the FFmpeg it downloads (with `flate2`
+# and `sha2`): not the system's `tar`, which on Windows may be Git's, to which
+# `C:\` is another machine.
+tar = { version = "0.4", default-features = false }
 # `Machopo.captureWindow`'s pixels, as CDP's binary data, a canvas's
 # `toDataURL` and DevTools' bodies that aren't text: base64.
 base64 = "0.22"
@@ -379,9 +384,10 @@ ctor = { version = "1", default-features = false, features = ["std"] }
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ipc_loom)", "cfg(ipc_shuttle)", "cfg(verus_only)"] }
 unsafe_op_in_unsafe_fn = "deny"
 # `unsafe` is confined to `bindings` (V8 FFI), `ipc` (the channels' shared
-# memory), and `viz_platform` (OS window presentation and display VSync FFI),
-# which opt back in at their crate roots. Everything else builds on their safe
-# APIs, and on elise's (the GC's) and sunaba's (the sandbox's).
+# memory), `viz_platform` (OS window presentation and display VSync FFI) and
+# `media_ffmpeg` (FFmpeg's decoders), which opt back in at their crate roots.
+# Everything else builds on their safe APIs, and on elise's (the GC's) and
+# sunaba's (the sandbox's).
 unsafe_code = "deny"
 
 [workspace.lints.clippy]

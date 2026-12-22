@@ -47,6 +47,8 @@ dom_js.workspace = true
 dom_wasm.workspace = true
 # V8's trace events, beside the spans (`trace`).
 html.workspace = true
+# What `renderer_sandbox`'s probe decodes with, as a renderer is to.
+media_ffmpeg.workspace = true
 viz.workspace = true
 viz_platform.workspace = true
 winit.workspace = true

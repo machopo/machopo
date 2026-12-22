@@ -38,7 +38,7 @@ python3 scripts/sanity.py deps              # V8 只在 bindings、dom_js
 python3 scripts/sanity.py spans             # span 用 trace_event 的 macro（沒開 trace 時不建）
 python3 scripts/sanity.py boundary          # renderer 守住 process 的邊界
 python3 scripts/sanity.py tla               # TLA+ 模型描述的程式改了，模型也看過（--update）
-python3 scripts/sanity.py unsafe            # unsafe 只在 bindings 和 ipc
+python3 scripts/sanity.py unsafe            # unsafe 只在 bindings、ipc、viz_platform、media_ffmpeg
 python3 scripts/sanity.py tests             # 每個 crate 的整合測試是一個 binary（tests/it/）
 python3 scripts/sanity.py numerics          # 整數運算寫明溢位時怎麼辦（crates/base/README.md）
 python3 scripts/sanity.py docs              # 改了文件時

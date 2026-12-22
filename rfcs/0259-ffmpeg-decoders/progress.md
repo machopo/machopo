@@ -10,28 +10,19 @@
 | --- | --- | --- |
 | 1a fork 的內容在本機寫好，Windows 上跑過 | ✅ | 2026-12-22 |
 | 1b 推到 `machopo/grempreg`，CI 編四份，第一個 release | ✅（`machopo-v9.1-1`） | 2026-12-22 |
-| 2 crate | 還沒開始，在 macOS 上做（下面的「接著做」） | |
+| 2 crate | macOS 上寫好了；Windows、Linux 還沒跑（下面的「接著做」） | |
 | 3 fuzz 和升級 | 還沒開始 | |
 
-## 接著做：第 2 步，在 macOS 上
+## 接著做
 
-2026-12-22 在 Windows 上寫的。`build.py` 在 CI 的 macOS 上跑過；下面其他的 macOS 指令都還沒有試過。
+1. 下一個 `grempreg` 的 release（升級 FFmpeg 時）一起改的：
+   - `link.txt` 不列 Linux 用不到的 `atomic`（下面 1b 的最後）；之後 `build/prebuilt.rs` 可以拿掉略過它的那一段。
+   - `bindings.h` 加 `AV_CODEC_FLAG_UNALIGNED`（它是帶轉型的巨集，`bindgen` 不產生）；之後拿掉 `src/ffi.rs` 自己寫的。
+   - 看新版有沒有 `a08f7b803e`（H.264 多條執行緒會卡死的修正，9.1 沒有；我們碰不碰得到還沒試），和 `ffmpeg_still_draws_into_a_field_given_out_alone` 有沒有開始失敗（第 14 條的 bug 修好了）。
+2. Windows 上跑：`cargo test -p media_ffmpeg` 和 `cargo test -p shell --test it renderer_sandbox`。要看的是 `a_video_is_decoded_in_the_sandbox`：`machopo` 現在靜態地匯入 `bcrypt.dll`，renderer 的 sandbox 載入得了嗎。
+3. Linux 由 CI 跑同樣的測試。
 
-**準備**：machopo 換到 `0259` branch。FFmpeg 用 release `machopo-v9.1-1` 的，不用自己編。
-
-要改綁定的函式或編譯的設定時才需要 fork：`git clone -b machopo git@github.com:machopo/grempreg.git ../third_party/grempreg`（約 455 MB；只要編的話加 `--depth 1`）、Xcode 的 command line tools、Python 3.10 以上、`cargo install bindgen-cli --version 0.73.2 --locked`，再跑 `python3 machopo/build.py`。用環境變數指到 `machopo/out/grempreg-aarch64-apple-darwin/` 試，確定了再推新的 tag（`machopo-v9.1-2`）。
-
-**寫 `crates/media_ffmpeg`**：`README.md` 的「machopo 的 crate」、「測試」和第 8 到 13 條。雜湊用下面 1b 的表。
-
-- 怎麼呼叫 FFmpeg，看 `grempreg` 的 `machopo/smoke.rs`（建立、送封包、收畫面、釋放）；綁定的 `GREMPREG_` 開頭的常數是錯誤碼和版本號。
-- 整張的 pixel 上限交給 FFmpeg 的 `max_pixels`，它在配置之前檢查；每一邊的上限它不管，要自己看。
-- 聲音的 sample rate、聲道數、一段有幾個 sample，每一段都重新讀（HE-AAC 是一般 AAC 的兩倍）。
-- HE-AAC 的測試檔：`afconvert -f mp4f -d aach`（第 1 版）和 `-d aacp`（第 2 版）。拆成一包一包的做法看 `grempreg` 的 `machopo/make_samples.py`。
-
-**之後**
-
-- 回 Windows：在 renderer 的 sandbox 裡真的解一張（`bcrypt.dll` 載入得了嗎），跑 crate 的測試。Linux 由 CI 跑。
-- 做 `<audio>` 的人要知道的：聲音包含開頭多出來的 sample，要自己丟（第 11 條）；`canPlayType` 只能對試過的格式說「可以」。
+做 `<audio>` 的人要知道的：聲音包含開頭多出來的 sample，要自己丟（第 11 條）；`canPlayType` 只能對試過的格式說「可以」；MP4 的 Opus 的 `dOps` 要先轉成 `OpusHead`。
 
 ## 驗收
 
@@ -40,6 +31,14 @@
 | 從原始碼到一個平台的壓縮檔，一個指令 | 在 `grempreg` 跑 `python machopo/build.py`（Windows 上約 1 分半） |
 | 編出來的只有四個解碼器，LGPL 2.1，有組合語言 | `build.py` 的 `check_configuration`，不符就停下來 |
 | 壓縮檔裡的函式庫和綁定連得進 Rust，四種格式和 `ffmpeg` 9.0.1 的輸出相同（影像逐位元組，1 條和 4 條執行緒；聲音差不到 16 bit 的一階） | `build.py` 最後跑的 `smoke.rs` |
+
+| `cargo build` 自己下載、驗證、連結 FFmpeg；雜湊不符、沒有這個平台時停下來 | `cargo test -p media_ffmpeg --test it release::` |
+| 四種格式和 HE-AAC 兩版的輸出和 `ffmpeg` 相同（影像逐位元組，1 條和 4 條執行緒；聲音差在 16 bit 的 2 階以內） | `cargo test -p media_ffmpeg --test it decode::` |
+| 上限、不支援的格式、`flush`、關掉解碼器之後的畫面 | `cargo test -p media_ffmpeg --test it use_of_it::` |
+| 交出去的畫面不會再變，除了已知的那一種（第 14 條） | `cargo test -p media_ffmpeg --test it h264_fields::` |
+| 改壞的封包 | `cargo test -p media_ffmpeg --test it bad_data::` |
+| 怪的 `AVFrame`、授權是 LGPL 2.1、版本號和綁定一致 | `cargo test -p media_ffmpeg --lib` |
+| 在 renderer 的 sandbox 裡真的解一段 | `cargo test -p shell --test it renderer_sandbox` 的 `a_video_is_decoded_in_the_sandbox`（只在 macOS 上跑過） |
 
 ## 做過的檢查
 
@@ -80,3 +79,14 @@
   | `grempreg-x86_64-unknown-linux-gnu-fuzz.tar.gz` | `49893288efef4fa25fa871788a6727819fe04d36b0ace60b6f2b80645fb6bc6f` |
 
 - 找到、還沒改的：Linux 的兩份在 `link.txt` 列了 `atomic`，但是沒有東西用到它（函式庫裡沒有 `__atomic_` 的符號，`configure` 找得到就列）。沒有裝 `libatomic` 的 Linux 會連結失敗。下一個 release 在 `build.py` 裡和沒用到的 framework 一樣略過；在那之前 `build.rs` 不要連結它。
+
+### 2（2026-12-22，macOS arm64、Apple clang 編的 release `machopo-v9.1-1`）
+
+- 測試：`cargo test --workspace` 9026 個通過，失敗的 2 個是下一條的 bug；照第 14 條改了那兩個測試之後，`media_ffmpeg` 自己 48 個全部通過（只改了測試，沒有再跑整個 workspace）。`cargo fmt --check`、clippy 和 `sanity.py` 的八項都過。
+- **找到 FFmpeg 的一個 bug**，當成已知的問題（第 14 條，`details.md` 的「交出去的畫面又被寫」）：H.264 的 field 分開送時，交出去的畫面又被寫。`ffmpeg_still_draws_into_a_field_given_out_alone` 確認它還在；`a_picture_given_out_stays_as_it_was` 只放過這一種（單數行或雙數行其中一種變了），臨時改成三萬組、換一個 seed 跑過一次，也沒有別種。
+- 找到、改掉的：
+  - 畫面超過 `max_pixels` 時，VP9 說「不支援」，H.264 只說「資料壞了」（`h264_decode_frame` 把裡面的錯誤都換成同一個）。`VideoDecoder` 自己比對串流說的大小，第 10 條要的「不支援」才成立。
+  - 綁定沒有 `AV_CODEC_FLAG_UNALIGNED`；沒有設它時，從左邊裁掉的寬度會被取整，畫面偏掉。
+- 裁切的樣本另外驗證：同一段不裁切、解出來之後用手裁，雜湊相同。
+- HE-AAC 的兩版用 `afconvert` 做得出來，`ffmpeg` 和 `media_ffmpeg` 都當成 48 kHz、兩聲道。
+- mutation test（`mutants.toml`，用 release 的 FFmpeg）：60 條，59 條抓到、1 條卡住（開不成的解碼器照樣當成解碼器：等不到「沒有了」，60 秒後結束，算抓到）。第一輪 61 條有 9 條沒抓到：5 條補了測試（執行緒數的上下限、封包送完才發現超過上限、剛好在上限的壞封包、壞掉的 frame、FFmpeg 不能印東西）；3 條把程式改簡單就沒有了（多看一次 full range 的格式、每一包之後要記得放掉封包、只關一次 log）；1 條是等價的（`finish` 送空的封包和送 null 對 FFmpeg 一樣），改成「`finish` 什麼都不做」，抓到。

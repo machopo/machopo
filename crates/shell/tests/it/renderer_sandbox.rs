@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use crate::automation_pipe::{Browser, renderer_pids, script, server};
-use crate::renderer_process::{MACHOPO, RunningRenderer};
+use crate::renderer_process::{MACHOPO, RunningRenderer, decode_four_pictures};
 
 /// `name`'s number in every thread's `/proc/<pid>/task/<tid>/status`.
 pub(crate) fn of_every_thread(pid: u32, name: &str) -> Vec<u32> {
@@ -894,4 +894,13 @@ fn a_renderer_process_is_told_the_zone_a_copied_localtime_is() {
     );
     let root = std::fs::read_link(format!("/proc/{pid}/root")).unwrap();
     assert!(root.ends_with("fdinfo"), "{root:?}");
+}
+
+/// A renderer decodes the page's video itself: FFmpeg starts its threads and
+/// asks what the processor can do, inside.
+#[test]
+fn a_video_is_decoded_in_the_sandbox() {
+    let attempt = decode_four_pictures();
+    let attempt: Vec<&str> = attempt.iter().map(String::as_str).collect();
+    assert_eq!(probe(&attempt), Outcome::Ok(4));
 }

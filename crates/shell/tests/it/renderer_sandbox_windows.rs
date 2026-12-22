@@ -16,7 +16,7 @@ use sunaba::windows::{
 };
 
 use crate::automation_pipe::{Browser, renderer_pids, script};
-use crate::renderer_process::{MACHOPO, RunningRenderer};
+use crate::renderer_process::{MACHOPO, RunningRenderer, decode_four_pictures};
 
 /// The flags of mitigation `which` of the process `id`.
 pub(crate) fn flags(id: u32, which: Mitigation) -> u32 {
@@ -522,4 +522,14 @@ fn a_renderer_ends_on_a_dll_it_cant_load_and_says_which() {
             && stderr.contains("once a process in a sandbox has lowered itself"),
         "{stderr}"
     );
+}
+
+/// A renderer decodes the page's video itself: FFmpeg starts its threads and
+/// asks what the processor can do, inside. It has the executable import a DLL
+/// of the system's, `bcrypt.dll`, which has to load there too.
+#[test]
+fn a_video_is_decoded_in_the_sandbox() {
+    let attempt = decode_four_pictures();
+    let attempt: Vec<&str> = attempt.iter().map(String::as_str).collect();
+    assert_eq!(probe(&attempt), Outcome::Ok(4));
 }

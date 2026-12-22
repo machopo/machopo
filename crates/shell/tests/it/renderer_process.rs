@@ -362,3 +362,22 @@ fn a_renderers_standard_output_is_the_browsers() {
     drop(input);
     assert_eq!(exit_of(&mut browser), Some(0));
 }
+
+/// The attempt of the sandbox's probe that decodes a video of four pictures.
+pub(crate) fn decode_four_pictures() -> Vec<String> {
+    use base64::prelude::{BASE64_STANDARD, Engine as _};
+
+    // Its extradata and packets are in the format `media_ffmpeg`'s tests
+    // have: five numbers, the last two how long the one is and how many the
+    // others are, then the bytes, each packet's after their length.
+    let mut clip = &include_bytes!("../../../media_ffmpeg/tests/samples/h264_cropped.packets")[..];
+    let mut take = |len: usize| clip.split_off(..len).expect("a whole clip");
+    let mut number = || u32::from_le_bytes(take(4).try_into().unwrap()) as usize;
+    let [_codec, _rate, _channels, extradata, packets] = std::array::from_fn(|_| number());
+    let mut attempt = vec!["decode".to_owned(), BASE64_STANDARD.encode(take(extradata))];
+    for _ in 0..packets {
+        let len = u32::from_le_bytes(take(4).try_into().unwrap()) as usize;
+        attempt.push(BASE64_STANDARD.encode(take(len)));
+    }
+    attempt
+}

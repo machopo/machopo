@@ -1,0 +1,73 @@
+diff --git a/libavcodec/h264_picture.c b/libavcodec/h264_picture.c
+index 3eeca52..afe5795 100644
+--- a/libavcodec/h264_picture.c
++++ b/libavcodec/h264_picture.c
+@@ -100,6 +100,7 @@ static void h264_copy_picture_params(H264Picture *dst, const H264Picture *src)
+     dst->mb_height     = src->mb_height;
+     dst->mb_stride     = src->mb_stride;
+     dst->needs_fg      = src->needs_fg;
++    dst->given_out     = src->given_out;
+ }
+ 
+ int ff_h264_ref_picture(H264Picture *dst, const H264Picture *src)
+diff --git a/libavcodec/h264_slice.c b/libavcodec/h264_slice.c
+index 8534881..c7d6dc1 100644
+--- a/libavcodec/h264_slice.c
++++ b/libavcodec/h264_slice.c
+@@ -516,6 +516,7 @@ static int h264_frame_start(H264Context *h)
+     pic->mmco_reset  = 0;
+     pic->recovered   = 0;
+     pic->invalid_gap = 0;
++    pic->given_out   = 0;
+     pic->sei_recovery_frame_cnt = h->sei.recovery_point.recovery_frame_cnt;
+ 
+     pic->f->pict_type = h->slice_ctx[0].slice_type;
+@@ -1411,6 +1412,8 @@ static int h264_select_output_frame(H264Context *h)
+                 out->f->flags |= AV_FRAME_FLAG_CORRUPT;
+             }
+         }
++        if (h->next_output_pic)
++            out->given_out = 1;
+     } else {
+         av_log(h->avctx, AV_LOG_DEBUG, "no picture %s\n", out_of_order ? "ooo" : "");
+     }
+@@ -1625,7 +1628,9 @@ static int h264_field_start(H264Context *h, const H264SliceContext *sl,
+             h->first_field = FIELD_PICTURE(h);
+         } else {
+             h->missing_fields = 0;
+-            if (h->cur_pic_ptr->frame_num != h->poc.frame_num) {
++            // machopo: a field after missing ones is given out alone, which
++            // the check for DELAYED_PIC_REF below doesn't see.
++            if (h->cur_pic_ptr->frame_num != h->poc.frame_num || h->cur_pic_ptr->given_out == 2) {
+                 ff_thread_report_progress(&h->cur_pic_ptr->tf, INT_MAX,
+                                           h->picture_structure==PICT_BOTTOM_FIELD);
+                 /* This and the previous field had different frame_nums.
+diff --git a/libavcodec/h264dec.c b/libavcodec/h264dec.c
+index 9e4b122..97167ea 100644
+--- a/libavcodec/h264dec.c
++++ b/libavcodec/h264dec.c
+@@ -648,6 +648,9 @@ static int decode_nal_units(H264Context *h, AVBufferRef *buf_ref,
+     h->has_slice = 0;
+     h->nal_unit_type= 0;
+ 
++    if (h->cur_pic_ptr && h->cur_pic_ptr->given_out)
++        h->cur_pic_ptr->given_out = 2;
++
+     if (!(avctx->flags2 & AV_CODEC_FLAG2_CHUNKS)) {
+         h->current_slice = 0;
+         if (!h->first_field) {
+diff --git a/libavcodec/h264dec.h b/libavcodec/h264dec.h
+index 276ea1c..8922701 100644
+--- a/libavcodec/h264dec.h
++++ b/libavcodec/h264dec.h
+@@ -162,6 +162,10 @@ typedef struct H264Picture {
+     atomic_int *decode_error_flags;
+ 
+     int gray;
++
++    /// machopo: 1 when the packet being decoded gives it to the caller, 2 when an
++    /// earlier one did, whose caller may be reading it: nothing is drawn into it anymore.
++    int given_out;
+ } H264Picture;
+ 
+ typedef struct H264Ref {

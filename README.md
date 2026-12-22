@@ -62,7 +62,9 @@ x86-64; elsewhere, build it with `ci.py v8`, below),
 [vello](https://github.com/wusyong/vello) and
 [wasmtime](https://github.com/wusyong/wasmtime), as git dependencies at
 the commits `Cargo.toml` pins (rusty_v8's is one its CI makes without
-V8's sources). The tests and benchmarks also read WPT, Speedometer and
+V8's sources). FFmpeg's decoders come prebuilt too, for the same three
+platforms, from [our fork's](https://github.com/machopo/grempreg) releases,
+through the system's `curl` (`crates/media_ffmpeg/README.md`). The tests and benchmarks also read WPT, Speedometer and
 Blink's perf tests, which `ci.py third-party` checks out in
 `../third_party/` at the commits `third_party.toml` pins (`test.py` runs
 it first). To change a fork, `ci.py fork` checks it out there and builds
@@ -84,7 +86,8 @@ python3 scripts/ci.py v8                 # after `fork rusty_v8`: build V8 from 
 
 machopo is licensed under either of MIT or Apache 2.0, at your option
 (`LICENSE-MIT`, `LICENSE-APACHE`), as is the DOM's interface for wasm
-scripts (`crates/dom_wasm/wit/machopo-dom.wit`). Files copied from other
+scripts (`crates/dom_wasm/wit/machopo-dom.wit`). The FFmpeg it links is
+under the LGPL 2.1 or later. Files copied from other
 projects keep their licenses: `crates/dom/fixed_names.txt` is from
 web_atoms (`MIT OR Apache-2.0`); the fonts and pages used in tests are
 listed in `resources/test_fonts/README.md` and `tests/sites/README.md`.

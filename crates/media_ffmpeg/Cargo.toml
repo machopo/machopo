@@ -1,0 +1,32 @@
+[package]
+name = "media_ffmpeg"
+description = "FFmpeg's H.264, VP9, AAC and Opus decoders behind a safe API (//media/ffmpeg)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+# The libraries `build.rs` downloads, linked statically.
+links = "grempreg"
+
+# No doc examples: skip rustdoc's pass in `cargo test`.
+[lib]
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+base.workspace = true
+
+[build-dependencies]
+flate2.workspace = true
+sha2.workspace = true
+tar.workspace = true
+
+# What `build.rs` does is tested too (`build/prebuilt.rs`).
+[dev-dependencies]
+base.workspace = true
+flate2.workspace = true
+sha2.workspace = true
+tar.workspace = true

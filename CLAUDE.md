@@ -17,7 +17,7 @@
 任務專屬 Skills（遇到對應任務時務必先載入對應的 `SKILL.md`）：
 - **寫／跑測試、WPT、情境、mutation test** → `.claude/skills/machopo-testing/SKILL.md`
 - **改 RFC、分階段實作、收尾、更新 `docs/`** → `.claude/skills/machopo-rfc-workflow/SKILL.md`
-- **動到 `bindings`/`ipc` 的 `unsafe`、GC、sandbox（`elise`/`sunaba`）** → `.claude/skills/machopo-soundness/SKILL.md`
+- **動到 `bindings`/`ipc`/`viz_platform`/`media_ffmpeg` 的 `unsafe`、GC、sandbox（`elise`/`sunaba`）** → `.claude/skills/machopo-soundness/SKILL.md`
 - **改 `../third_party/` fork、`third_party.toml`、`elise`/`sunaba`、toolchain** → `.claude/skills/machopo-third-party/SKILL.md`
 - **新增 DOM API、CSS、繪圖功能、快取／增量、event loop、process 邊界** → `.claude/skills/machopo-web-platform/SKILL.md`
 - **效能基準測試，或改動 renderer 啟動、`MACHOPO_TRACE`、`base::census`、CDP** → `.claude/skills/machopo-benchmarks/SKILL.md`
@@ -51,7 +51,7 @@
 - **擁有權和借用先設計好，不預設用 `Rc`、`RefCell`、`Arc`**：先想清楚誰擁有、借用能否靜態保證；執行時的計數和借用檢查只在說得出理由時用，寫明註解且不放在熱路徑上。
 - **整數運算和轉型寫明溢位時怎麼辦**：照 `crates/base/README.md` 的規則（checked / 飽和 / clamp / `SequenceNumber` / `base::numerics`），證明不會溢位的寫帶理由的 `#[expect]`，不用 `#[allow]`（clippy 和 `sanity.py numerics` 檢查）。
 - **Browser 收到不可信輸入的地方寫明為什麼不 panic**：`browser`、`viz`、`viz_platform`、`net`、`blob_storage`、`indexed_db`、`protocol`、`ipc` 與 `shell` 的四個輸入解析檔案（`automation_session.rs`、`devtools_pipe_handler.rs`、`automation_cookies.rs`、`devtools_http_handler.rs`）打開 clippy 的 `unwrap_used`、`expect_used`、`indexing_slicing`、`panic`、`unreachable`，能不 panic 就改寫，改不了的寫帶理由的 `#[expect]`。renderer 這一側不打開。
-- **`unsafe` 只在 `bindings` 和 `ipc`**，每處必有 `// SAFETY:` 並同步更新對應的 `soundness.md`（見 `.claude/skills/machopo-soundness/SKILL.md`）。
+- **`unsafe` 只在 `bindings`、`ipc`、`viz_platform` 和 `media_ffmpeg`**，每處必有 `// SAFETY:` 並同步更新對應的 `soundness.md`（見 `.claude/skills/machopo-soundness/SKILL.md`）。
 - **renderer 照 process 的邊界寫**：動到跨邊界項目先看 `docs/architecture.md` 的「Process 的邊界」。
 - **V8 專屬的程式只在 `bindings` 和 `dom_js`**（量測用的 `gc_bench` 例外）；`dom_api` 和 renderer 與 engine 無關（`docs/architecture.md` 的「V8 和 `unsafe` 的位置」）。
 

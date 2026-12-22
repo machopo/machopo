@@ -35,16 +35,18 @@ machopo 要解 H.264、VP9、AAC、Opus。這份做三樣東西：(1) FFmpeg 的
 
 ## 設計概要
 
-用這個 crate 的程式（A、V）看到的大概是這樣，名稱在第 2 步定：
+用這個 crate 的程式（A、V）看到的是這樣：
 
 ```rust
-let mut decoder = Decoder::new(Codec::H264, &extradata, limits)?;
+let mut decoder = VideoDecoder::new(VideoCodec::H264, &extradata, limits, threads)?;
 decoder.send(&packet, timestamp)?;
 while let Some(frame) = decoder.receive()? {
-    // frame.plane(0)：每一列的位元組；frame.width()、frame.timestamp()……
+    // frame.y()、u()、v()：每一列的位元組；frame.width()、frame.timestamp()……
 }
 decoder.flush(); // 拖曳之後
 ```
+
+聲音是另一個型別 `AudioDecoder`，方法一樣，拿到每個聲道的 `f32`。原本打算只有一個 `Decoder`：它給的東西會是「畫面或聲音」，每個用的人都要處理不會發生的那一種；長寬的上限和執行緒數也只有影像有。
 
 開發 machopo 的人：和現在一樣 `cargo build`。第一次會多下載約 3 MB，之後不用網路。
 
@@ -169,6 +171,7 @@ decoder.flush(); // 拖曳之後
 11. **聲音開頭多出來的 sample 由播放流程丟，FFmpeg 都不丟**（`AV_CODEC_FLAG2_SKIP_MANUAL`）：`media_ffmpeg` 給的聲音包含它們。Opus 的寫在自己的檔頭，AAC 的寫在容器裡，由同一個地方看才有同一套規則；拖曳時本來就要能丟掉前面幾個 sample。不選照 FFmpeg 的預設（它丟 Opus 的，不知道 AAC 的）：MP4 裡的 Opus，容器也會寫要丟多少，容易丟兩次。Chromium 用的是預設，只有 MSE 的 MP4 裡的 AAC 不讓它丟；但它的 `<video src>` 連拆容器也用 FFmpeg，容器裡寫的 FFmpeg 都知道，我們不是。
 12. **`build.rs` 呼叫系統的 `curl` 下載，在 Rust 裡用 `sha2`、`flate2`、`tar` 驗證和解開**（`tar` 是新的，只在編譯時用）。Windows 11 和 macOS 內建 `curl`，Linux 上安裝 Rust 的官方指令就是用它。和 rusty_v8 同一種做法，但不像它依序試 `deno`、`python`、`curl`：每台電腦走同一條路，出錯時好查。不選在 `build.rs` 裡用 `reqwest`：每個人都要先多編一套網路和 TLS。不選系統的 `tar`：Windows 上可能是 Git 附的那個，它把 `C:\` 當成遠端主機。
 13. **第 2 步在 macOS 上做；HE-AAC 兩版都在那裡用系統附的 `afconvert` 做出測試檔，試過的才寫「支援」**。macOS 是主要的驗收平台，在那裡編也不用等 GitHub 的機器。第 1 版在 Windows 上已經用系統的編碼器做出檔案、解對了（`details.md` 的「HE-AAC」）；第 2 版（連立體聲也省掉）Windows 做不出來。
+14. **H.264 交出去的畫面又被寫：當成已知的問題，不修，等 FFmpeg 更新**（2026-12-22，`details.md` 的「交出去的畫面又被寫」）。後果只是畫面的一半變了，不會越界，一般的影片碰不到；fork 繼續不改 FFmpeg 的原始碼。代價是 `media_ffmpeg` 的「safe 的程式不會有 undefined behavior」少了這一種，寫在它的 `soundness.md`。有一個測試確認 bug 還在，升級到修好的版本時會失敗。不選在 fork 修（每次升級要重看一個自己的修正），不選複製一份（每張多花時間，多條執行緒時還擋不完全）。
 
 ## 待決定
 

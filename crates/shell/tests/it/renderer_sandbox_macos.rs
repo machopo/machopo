@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use crate::automation_pipe::{Browser, renderer_pids, script};
-use crate::renderer_process::{MACHOPO, RunningRenderer};
+use crate::renderer_process::{MACHOPO, RunningRenderer, decode_four_pictures};
 
 #[test]
 fn a_renderer_process_is_in_the_sandbox() {
@@ -425,4 +425,13 @@ fn a_renderer_process_has_only_the_listed_part_of_its_browsers_environment() {
         assert_eq!(value("TZ"), Some(tz), "{args:?}");
         assert_eq!(value("__CF_USER_TEXT_ENCODING"), Some(encoding), "{args:?}");
     }
+}
+
+/// A renderer decodes the page's video itself: FFmpeg starts its threads and
+/// asks what the processor can do, inside.
+#[test]
+fn a_video_is_decoded_in_the_sandbox() {
+    let attempt = decode_four_pictures();
+    let attempt: Vec<&str> = attempt.iter().map(String::as_str).collect();
+    assert_eq!(probe(&attempt), Outcome::Ok(4));
 }

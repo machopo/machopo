@@ -1,6 +1,6 @@
 # `viz_platform` 的 soundness
 
-這份文件說明 `viz_platform` 的安全邊界、平台 handle 生命週期與執行緒歸屬規則，以及每一處 `unsafe` 的安全論證。`viz_platform` 是 workspace 裡除了 `bindings` 與 `ipc` 以外唯一允許撰寫 `unsafe` 的 crate（由 `scripts/sanity.py unsafe` 守門），專門隔離作業系統視窗合成器與顯示器 VSync 的 FFI 呼叫。
+這份文件說明 `viz_platform` 的安全邊界、平台 handle 生命週期與執行緒歸屬規則，以及每一處 `unsafe` 的安全論證。`viz_platform` 是 workspace 裡少數允許撰寫 `unsafe` 的 crate 之一（由 `scripts/sanity.py unsafe` 守門），專門隔離作業系統視窗合成器與顯示器 VSync 的 FFI 呼叫。
 
 ## 結論
 

@@ -1,0 +1,514 @@
+# `python3 scripts/test.py mutate rfcs/0259-ffmpeg-decoders/mutants.toml`
+
+test = ["cargo", "test", "-q", "-p", "media_ffmpeg"]
+timeout = 60
+
+[[mutant]]
+name = "h264 and vp9 swapped"
+file = "crates/media_ffmpeg/src/video.rs"
+from = '''
+VideoCodec::Vp9 => ffi::AVCodecID::AV_CODEC_ID_VP9'''
+to = '''
+VideoCodec::Vp9 => ffi::AVCodecID::AV_CODEC_ID_H264'''
+
+[[mutant]]
+name = "any number of threads"
+file = "crates/media_ffmpeg/src/video.rs"
+from = '''
+threads.clamp(1, MAX_THREADS).cast_signed()'''
+to = '''
+threads.cast_signed()'''
+
+[[mutant]]
+name = "no limit of the whole"
+file = "crates/media_ffmpeg/src/video.rs"
+from = '''
+            context.max_pixels = limits.max_pixels.into();
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "over the limits while sending is broken data"
+file = "crates/media_ffmpeg/src/video.rs"
+from = '''
+            .send(packet, timestamp)
+            .map_err(|error| self.refused(error))'''
+to = '''
+            .send(packet, timestamp)'''
+
+[[mutant]]
+name = "over the limits while receiving is broken data"
+file = "crates/media_ffmpeg/src/video.rs"
+from = '''
+            .receive()
+            .map_err(|error| self.refused(error))?;'''
+to = '''
+            .receive()?;'''
+
+[[mutant]]
+name = "any error is unsupported when large"
+file = "crates/media_ffmpeg/src/video.rs"
+from = '''
+if error == Error::InvalidData && large {'''
+to = '''
+if large {'''
+
+[[mutant]]
+name = "any broken data is unsupported"
+file = "crates/media_ffmpeg/src/video.rs"
+from = '''
+if error == Error::InvalidData && large {'''
+to = '''
+if error == Error::InvalidData {'''
+
+[[mutant]]
+name = "the width isn't rounded up"
+file = "crates/media_ffmpeg/src/video.rs"
+from = '''
+width.next_multiple_of(64)'''
+to = '''
+width'''
+
+[[mutant]]
+name = "at the limit is over it"
+file = "crates/media_ffmpeg/src/video.rs"
+from = '''
+|| pixels > u64::from'''
+to = '''
+|| pixels >= u64::from'''
+
+[[mutant]]
+name = "a size of zero"
+file = "crates/media_ffmpeg/src/video.rs"
+from = '''
+u32::try_from(side).ok().filter(|side| *side > 0)'''
+to = '''
+u32::try_from(side).ok()'''
+
+[[mutant]]
+name = "no limit of the width"
+file = "crates/media_ffmpeg/src/video.rs"
+from = '''
+if width > max_side || height > max_side {'''
+to = '''
+if height > max_side {'''
+
+[[mutant]]
+name = "no limit of the height"
+file = "crates/media_ffmpeg/src/video.rs"
+from = '''
+if width > max_side || height > max_side {'''
+to = '''
+if width > max_side {'''
+
+[[mutant]]
+name = "a side at the limit is over it"
+file = "crates/media_ffmpeg/src/video.rs"
+from = '''
+if width > max_side ||'''
+to = '''
+if width >= max_side ||'''
+
+[[mutant]]
+name = "full range h264 isn't shown"
+file = "crates/media_ffmpeg/src/video.rs"
+from = '''
+ffi::AVPixelFormat::AV_PIX_FMT_YUV420P | ffi::AVPixelFormat::AV_PIX_FMT_YUVJ420P
+        ) {'''
+to = '''
+ffi::AVPixelFormat::AV_PIX_FMT_YUV420P
+        ) {'''
+
+[[mutant]]
+name = "any format"
+file = "crates/media_ffmpeg/src/video.rs"
+from = '''
+        if !matches!(
+            fields.format,'''
+to = '''
+        if false && !matches!(
+            fields.format,'''
+
+[[mutant]]
+name = "color sides rounded down"
+file = "crates/media_ffmpeg/src/video.rs"
+from = '''
+side.div_ceil(2)'''
+to = '''
+(side / 2)'''
+
+[[mutant]]
+name = "u and v swapped"
+file = "crates/media_ffmpeg/src/video.rs"
+from = '''
+rows: [y, u, v],'''
+to = '''
+rows: [y, v, u],'''
+
+[[mutant]]
+name = "primaries and transfer swapped"
+file = "crates/media_ffmpeg/src/video.rs"
+from = '''
+primaries: saturated_cast(fields.color_primaries),
+            transfer: saturated_cast(fields.color_trc)'''
+to = '''
+primaries: saturated_cast(fields.color_trc),
+            transfer: saturated_cast(fields.color_primaries)'''
+
+[[mutant]]
+name = "the rows are one short"
+file = "crates/media_ffmpeg/src/video.rs"
+from = '''
+(0..self.height()).filter_map'''
+to = '''
+(1..self.height()).filter_map'''
+
+[[mutant]]
+name = "opus is aac"
+file = "crates/media_ffmpeg/src/audio.rs"
+from = '''
+AudioCodec::Opus => ffi::AVCodecID::AV_CODEC_ID_OPUS'''
+to = '''
+AudioCodec::Opus => ffi::AVCodecID::AV_CODEC_ID_AAC'''
+
+[[mutant]]
+name = "sound of nothing"
+file = "crates/media_ffmpeg/src/audio.rs"
+from = '''
+u32::try_from(value).ok().filter(|value| *value > 0)'''
+to = '''
+u32::try_from(value).ok()'''
+
+[[mutant]]
+name = "seven channels at most"
+file = "crates/media_ffmpeg/src/audio.rs"
+from = '''
+if count > MAX_CHANNELS ||'''
+to = '''
+if count >= MAX_CHANNELS ||'''
+
+[[mutant]]
+name = "more channels than pointers"
+file = "crates/media_ffmpeg/src/audio.rs"
+from = '''
+if count > MAX_CHANNELS || '''
+to = '''
+if '''
+
+[[mutant]]
+name = "any sample format"
+file = "crates/media_ffmpeg/src/audio.rs"
+from = '''
+if count > MAX_CHANNELS || fields.format != ffi::AVSampleFormat::AV_SAMPLE_FMT_FLTP {'''
+to = '''
+if count > MAX_CHANNELS {'''
+
+[[mutant]]
+name = "a sample is a byte"
+file = "crates/media_ffmpeg/src/audio.rs"
+from = '''
+.checked_mul(size_of::<f32>())'''
+to = '''
+.checked_mul(1)'''
+
+[[mutant]]
+name = "samples outside the memory"
+file = "crates/media_ffmpeg/src/audio.rs"
+from = '''
+            frame.rows(data, 0, bytes, 1).ok_or(Error::InvalidData)?;
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "samples aren't aligned"
+file = "crates/media_ffmpeg/src/audio.rs"
+from = '''
+                .filter(|data| data.is_aligned())
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "a channel past the last"
+file = "crates/media_ffmpeg/src/audio.rs"
+from = '''
+self.channels[..self.count].get(at)'''
+to = '''
+self.channels.get(at)'''
+
+[[mutant]]
+name = "a negative stride"
+file = "crates/media_ffmpeg/src/frame.rs"
+from = '''
+usize::try_from(stride).ok()?'''
+to = '''
+stride.unsigned_abs() as usize'''
+
+[[mutant]]
+name = "only the first buffer"
+file = "crates/media_ffmpeg/src/frame.rs"
+from = '''
+self.fields().buf.iter().any('''
+to = '''
+self.fields().buf.iter().take(1).any('''
+
+[[mutant]]
+name = "any memory"
+file = "crates/media_ffmpeg/src/frame.rs"
+from = '''
+held.then_some(Rows {'''
+to = '''
+Some(Rows {'''
+
+[[mutant]]
+name = "rows overlap"
+file = "crates/media_ffmpeg/src/frame.rs"
+from = '''
+(stride >= row || rows == 1) && data'''
+to = '''
+data'''
+
+[[mutant]]
+name = "one row needs a stride"
+file = "crates/media_ffmpeg/src/frame.rs"
+from = '''
+(stride >= row || rows == 1)'''
+to = '''
+(stride >= row)'''
+
+[[mutant]]
+name = "before the buffer"
+file = "crates/media_ffmpeg/src/frame.rs"
+from = '''
+data >= buffer.start && '''
+to = '''
+'''
+
+[[mutant]]
+name = "a byte past the buffer"
+file = "crates/media_ffmpeg/src/frame.rs"
+from = '''
+end <= buffer.end)'''
+to = '''
+end <= buffer.end + 1)'''
+
+[[mutant]]
+name = "the last row isn't checked"
+file = "crates/media_ffmpeg/src/frame.rs"
+from = '''
+        .checked_sub(1)
+'''
+to = '''
+        .checked_sub(2)
+'''
+
+[[mutant]]
+name = "the frame's end isn't checked for the row"
+file = "crates/media_ffmpeg/src/frame.rs"
+from = '''
+data.checked_add(last)?.checked_add(row)'''
+to = '''
+data.checked_add(last)'''
+
+[[mutant]]
+name = "a row past the last"
+file = "crates/media_ffmpeg/src/frame.rs"
+from = '''
+if at >= self.rows {'''
+to = '''
+if at > self.rows {'''
+
+[[mutant]]
+name = "samples left out at the start"
+file = "crates/media_ffmpeg/src/context.rs"
+from = '''
+        fields.flags2 |= ffi::AV_CODEC_FLAG2_SKIP_MANUAL.cast_signed();
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "cropped at an aligned place"
+file = "crates/media_ffmpeg/src/context.rs"
+from = '''
+        fields.flags |= ffi::AV_CODEC_FLAG_UNALIGNED;
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "not opened is a decoder"
+file = "crates/media_ffmpeg/src/context.rs"
+from = '''
+        if opened < 0 {'''
+to = '''
+        if false && opened < 0 {'''
+
+[[mutant]]
+name = "an empty packet is the end"
+file = "crates/media_ffmpeg/src/context.rs"
+from = '''
+        if data.is_empty() {'''
+to = '''
+        if false && data.is_empty() {'''
+
+[[mutant]]
+name = "the timestamp is lost"
+file = "crates/media_ffmpeg/src/context.rs"
+from = '''
+            packet.pts = timestamp;
+'''
+to = '''
+            let _ = (timestamp, packet);
+'''
+
+[[mutant]]
+name = "the range isn't read"
+file = "crates/media_ffmpeg/src/video.rs"
+from = '''
+fields.color_range == ffi::AVColorRange::AVCOL_RANGE_JPEG,'''
+to = '''
+false,'''
+
+[[mutant]]
+name = "no side of the limits when refusing"
+file = "crates/media_ffmpeg/src/video.rs"
+from = '''
+width.max(height) > self.limits.max_side || pixels'''
+to = '''
+width.max(height) >= self.limits.max_side || pixels'''
+
+[[mutant]]
+name = "no more packets isn't said"
+file = "crates/media_ffmpeg/src/context.rs"
+from = '''
+        unsafe { ffi::avcodec_send_packet(self.0.as_ptr(), ptr::null()) };
+'''
+to = '''
+        let _ = self.0;
+'''
+
+[[mutant]]
+name = "a flush forgets nothing"
+file = "crates/media_ffmpeg/src/context.rs"
+from = '''
+        unsafe { ffi::avcodec_flush_buffers(self.0.as_ptr()) };
+'''
+to = '''
+        let _ = self.0;
+'''
+
+[[mutant]]
+name = "no extradata"
+file = "crates/media_ffmpeg/src/context.rs"
+from = '''
+        this.set_extradata(extradata)?;
+'''
+to = '''
+        let _ = extradata;
+'''
+
+[[mutant]]
+name = "ffmpeg prints"
+file = "crates/media_ffmpeg/src/context.rs"
+from = '''
+        unsafe { ffi::av_log_set_level(ffi::AV_LOG_QUIET) };
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "a packet not taken is said to be"
+file = "crates/media_ffmpeg/src/context.rs"
+from = '''
+if sent < 0 {'''
+to = '''
+if false && sent < 0 {'''
+
+[[mutant]]
+name = "a frame that failed is one"
+file = "crates/media_ffmpeg/src/context.rs"
+from = '''
+failed if failed < 0 => Err(Error::of(failed)),'''
+to = '''
+'''
+
+[[mutant]]
+name = "a full decoder is broken data"
+file = "crates/media_ffmpeg/src/error.rs"
+from = '''
+            ffi::GREMPREG_ERROR_AGAIN => Self::FramesWaiting,
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "not implemented is broken data"
+file = "crates/media_ffmpeg/src/error.rs"
+from = '''
+ffi::GREMPREG_ERROR_INVALID | ffi::GREMPREG_ERROR_NOT_IMPLEMENTED =>'''
+to = '''
+ffi::GREMPREG_ERROR_INVALID =>'''
+
+[[mutant]]
+name = "a hash that differs is taken"
+file = "crates/media_ffmpeg/build/prebuilt.rs"
+from = '''
+    if found != hash {'''
+to = '''
+    if false && found != hash {'''
+
+[[mutant]]
+name = "what is kept isn't checked"
+file = "crates/media_ffmpeg/build/prebuilt.rs"
+from = '''
+            && sha256(&archive) == *hash
+'''
+to = '''
+            && !hash.is_empty()
+'''
+
+[[mutant]]
+name = "nothing is kept"
+file = "crates/media_ffmpeg/build/prebuilt.rs"
+from = '''
+            let _ = std::fs::rename(&partial, &kept);
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "what was downloaded is left"
+file = "crates/media_ffmpeg/build/prebuilt.rs"
+from = '''
+        let _ = std::fs::remove_file(&partial);
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "a line it doesn't know is fine"
+file = "crates/media_ffmpeg/build/prebuilt.rs"
+from = '''
+_ => return Err(format!("grempreg.txt: what is `{line}`?")),'''
+to = '''
+_ => {}'''
+
+[[mutant]]
+name = "what was there stays"
+file = "crates/media_ffmpeg/build/prebuilt.rs"
+from = '''
+    if folder.exists() {'''
+to = '''
+    if false && folder.exists() {'''
+
+[[mutant]]
+name = "atomic is linked"
+file = "crates/media_ffmpeg/build/prebuilt.rs"
+from = '''
+        .filter(|library| *library != "atomic")
+'''
+to = '''
+'''

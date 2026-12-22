@@ -35,14 +35,15 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # Where `#![allow(unsafe_code)]` may appear. The workspace denies
 # `unsafe_code`; only `bindings` (V8 FFI), `ipc` (shared memory mapped
-# into two processes, and the Windows FFI), and `viz_platform` (platform
-# window compositing and display VSync FFI) opt back in, at their crate
-# roots, plus their integration tests. The DOM's GC heap is elise's and the
+# into two processes, and the Windows FFI), `viz_platform` (platform
+# window compositing and display VSync FFI) and `media_ffmpeg` (FFmpeg)
+# opt back in, at their crate roots, plus their integration tests. The DOM's GC heap is elise's and the
 # process's sandbox sunaba's (crates.io releases), under their own rules.
 UNSAFE_ALLOWED = [
     "crates/bindings/src/lib.rs",
     "crates/ipc/src/lib.rs",
     "crates/viz_platform/src/lib.rs",
+    "crates/media_ffmpeg/src/lib.rs",
     "crates/bindings/tests/",
     "crates/ipc/tests/",
     "crates/viz_platform/tests/",
@@ -52,7 +53,7 @@ ALLOW_UNSAFE = re.compile(r"#!?\[\s*(?:allow|expect)\s*\([^\]]*\bunsafe_code\b",
 
 
 def cmd_unsafe(args: argparse.Namespace) -> int:
-    """`unsafe` stays in `bindings`, `ipc` and `viz_platform`: the workspace denies it, every
+    """`unsafe` stays in `bindings`, `ipc`, `viz_platform` and `media_ffmpeg`: the workspace denies it, every
     crate inherits the workspace lints, and only the allowed files opt out.
     The files that may allow `unsafe_code` are `UNSAFE_ALLOWED` in this
     script: those crates' roots and their integration tests."""
@@ -77,13 +78,13 @@ def cmd_unsafe(args: argparse.Namespace) -> int:
         for match in ALLOW_UNSAFE.finditer(text):
             if not any(rel == a or (a.endswith("/") and rel.startswith(a)) for a in UNSAFE_ALLOWED):
                 line = text.count("\n", 0, match.start()) + 1
-                problems.append(f"{rel}:{line}: allows unsafe_code outside bindings / ipc / viz_platform")
+                problems.append(f"{rel}:{line}: allows unsafe_code outside bindings / ipc / viz_platform / media_ffmpeg")
 
     for problem in problems:
         print(problem)
     if problems:
         return 1
-    print("unsafe is confined to bindings, ipc and viz_platform")
+    print("unsafe is confined to bindings, ipc, viz_platform and media_ffmpeg")
     return 0
 
 
@@ -110,6 +111,9 @@ WASMTIME_DEPENDENCIES = {"wasmtime", "wasmtime-wasi"}
 # can be used on its own: its [dependencies] are only these. Another one is
 # a decision of its own, with why, where the crate's design is recorded.
 UI_DEPENDENCIES = {"base", "gfx", "compositor_paint", "text", "taffy"}
+# `media_ffmpeg` only decodes: it knows no container, page or screen, and its
+# `unsafe` is read without the rest of machopo.
+MEDIA_FFMPEG_DEPENDENCIES = {"base"}
 # `viz_platform` isolates OS presentation and display VSync FFI behind
 # `raw-window-handle` so `viz`/`shell`/`browser` stay safe and `viz_platform`
 # never couples to `winit` or higher browser/renderer layers.
@@ -165,15 +169,15 @@ def cmd_deps(args: argparse.Namespace) -> int:
     `dom_js` has one front end (`front_problems`).
     The crates that pick an engine may depend on `dom_js`
     (`ENGINE_PICKERS` in this script). `ui` depends only on
-    `UI_DEPENDENCIES`. `ipc`'s core names nothing that makes a system
+    `UI_DEPENDENCIES`, `media_ffmpeg` on `MEDIA_FFMPEG_DEPENDENCIES`. `ipc`'s core names nothing that makes a system
     call or tells platforms apart (`IPC_CORE_FORBIDDEN`)."""
     problems = []
     for manifest in sorted((ROOT / "crates").glob("*/Cargo.toml")):
         crate = manifest.parent.name
-        if crate == "ui":
+        if only := {"ui": UI_DEPENDENCIES, "media_ffmpeg": MEDIA_FFMPEG_DEPENDENCIES}.get(crate):
             for name, section in sorted(set(dependencies(manifest))):
-                if section == "dependencies" and name not in UI_DEPENDENCIES:
-                    problems.append(f"crates/ui/Cargo.toml: `{name}` in [{section}], but ui depends only on {', '.join(sorted(UI_DEPENDENCIES))}")
+                if section == "dependencies" and name not in only:
+                    problems.append(f"crates/{crate}/Cargo.toml: `{name}` in [{section}], but {crate} depends only on {', '.join(sorted(only))}")
         if crate == "viz_platform":
             for name, section in sorted(set(dependencies(manifest))):
                 if name in VIZ_PLATFORM_FORBIDDEN:
@@ -194,7 +198,7 @@ def cmd_deps(args: argparse.Namespace) -> int:
         print(problem)
     if problems:
         return 1
-    print("V8 is confined to bindings, dom_js and gc_bench; dom_js has one front end; ui depends on no browser crate; ipc's core makes no system call")
+    print("V8 is confined to bindings, dom_js and gc_bench; dom_js has one front end; ui and media_ffmpeg depend on no browser crate; ipc's core makes no system call")
     return 0
 
 
@@ -273,7 +277,7 @@ def cmd_spans(args: argparse.Namespace) -> int:
 RENDERER_SIDE = {
     "gfx", "text", "renderer", "compositor", "compositor_paint", "raster", "paint", "layout", "style_resolver", "style", "css",
     "html", "computed_style", "bindings",
-    "dom", "dom_api", "dom_api_macros", "dom_js", "webcrypto",
+    "dom", "dom_api", "dom_api_macros", "dom_js", "media_ffmpeg", "webcrypto",
     "dom_wasm",
 }
 # What they must not depend on: the browser's side.

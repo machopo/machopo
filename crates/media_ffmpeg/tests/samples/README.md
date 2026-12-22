@@ -1,0 +1,33 @@
+# The clips `media_ffmpeg`'s tests decode
+
+Short clips, taken out of their container (the crate reads none), and what an
+`ffmpeg` of another build decodes each to.
+
+- `<name>.packets`: little-endian `u32`s for the codec (0 H.264, 1 VP9, 2 AAC,
+  3 Opus), the sample rate, the channels, the length of the extradata and the
+  count of the packets; the extradata; then each packet, its length (`u32`)
+  before its bytes.
+- `<name>.s16`: a sound's samples, 16 bits, the channels' in turn, with those
+  the container says to leave out at the start.
+- `expected.txt`: a line for each clip. A video's pictures and the FNV-1a 64 of
+  their planes, row by row; a sound's samples per channel.
+
+| Clip | What it is |
+| --- | --- |
+| `h264`, `vp9`, `aac`, `opus` | One of each format: 24 pictures or 0.4 seconds. `h264` has B-frames and a height that is cropped; `vp9` has odd sides |
+| `he_aac`, `he_aac_v2` | AAC with the high half of its frequencies described (SBR), and with one channel described by the other as well (PS) |
+| `h264_cropped` | 96 by 64, of which 92 by 58 are shown, two pixels in from the left |
+| `h264_colors` | The full range, and primaries, transfer and matrix that differ from each other |
+| `h264_10bit`, `vp9_444` | What the crate says it doesn't support |
+
+The first four, all made by us from generated pictures and tones, are the
+FFmpeg fork's (`machopo/make_samples.py` in github.com/machopo/grempreg, whose
+CI decodes them with each build). `make.py` made the others the same way:
+
+```sh
+python3 crates/media_ffmpeg/tests/samples/make.py
+```
+
+It needs macOS (for HE-AAC's encoder, `afconvert`) and an `ffmpeg` with
+libx264 and libvpx-vp9. Encoders of another version write other bytes, so run
+it to add a clip, not to check these.
