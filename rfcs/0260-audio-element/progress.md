@@ -9,11 +9,11 @@
 | 1a `cpal` 的原型：macOS | 完成：能用；內建喇叭晚約 12 ms，是 `cpal` 少算的 `stream latency`，`<video>` 之前再處理 | 2026-12-22 |
 | 1b `cpal` 的原型：Linux | 完成：能用，要指定 buffer，睡眠之後要重開；內建喇叭晚約 2 到 3 ms | 2026-12-22 |
 | 1c `cpal` 的原型：Windows | 完成：能用，換裝置時一定要重開（喇叭的誤差 `<video>` 之前再量，要有線的喇叭或耳機） | 2026-12-22 |
-| 1d 「要了才給」的原型 | Linux、macOS 完成：40 ms 一段來得及，macOS 上核心剛好佔滿時餘裕很少。Windows 還沒跑 | |
+| 1d 「要了才給」的原型 | 完成，40 ms 一段：Linux 來得及；macOS 來得及，核心剛好佔滿時餘裕很少；Windows 最忙時來不及，提高優先權就來得及。已決定的事項第 6 條因此改成 Windows 和 macOS 在第 1 段就提高 | 2026-12-23 |
 | 1e `ipc`：Browser 和它自己的 child 之間再開一條通道（三個平台） | | |
 | 1f `protocol` 的訊息；`audio` crate：混音、聲道、取樣率、假的裝置、時鐘 | | |
 | 1g `audio` 的 `cpal` 裝置：重開、換裝置、睡眠 | | |
-| 1h 接起來：renderer 的聲音的 thread、`browser`、上限、`--disable-audio-output` | | |
+| 1h 接起來：renderer 的聲音的 thread、`browser`、上限、`--disable-audio-output`、提高優先權（Windows、macOS） | | |
 | 2 播得出來（MP3、WAV） | | |
 | 3 拖曳和更多格式 | | |
 | 4 控制列和速度 | | |
@@ -24,7 +24,7 @@
 | 項目 | 怎麼驗證 |
 | --- | --- |
 | 原型的四個條件 | `prototype/README.md` 的指令，三個平台 |
-| Browser 要了，renderer 40 ms 之內答得出來 | `pull-prototype/README.md` 的指令，三個平台 |
+| Browser 要了，renderer 40 ms 之內答得出來 | `pull-prototype/README.md` 的指令，三個平台；1h 之後在 Windows 和 macOS 上用 machopo 自己再量（有 sandbox、真的解碼、優先權提高） |
 
 ## 做過的檢查
 
@@ -160,3 +160,60 @@
 
   即時的不用權限，也不會像 `rtkit` 那樣拒絕。sandbox 裡的 process 能不能設沒有試。原型是從命令列跑的，不是前景的 app，QoS 在真的 machopo 裡可能不一樣【推論】。
 - 閒著時中位數 2 到 5 ms，比 Linux 慢：`sleep` 醒得晚，系統會把時間相近的合在一起叫醒【推論】。
+
+#### Windows
+
+2026-12-23，Windows 11 Home 10.0.26300，桌機（NUC13RNGi9，i9-13900K，32 條邏輯核心），電源配置「平衡」，開始前 CPU 用了 3%。`pull-prototype --seconds 20`，`--busy` 0、32、96 各跑一、二、五次。Windows 開不了第二條通道，看 `own process`。
+
+40 ms 一段（每次 500 段），來不及的次數和最慢的：
+
+| 優先權 | 閒著 | 32 條，兩次 | 96 條，五次 |
+| --- | --- | --- | --- |
+| **一般** | 0，1.1 ms | 0，19.3 ms；0，14.4 ms | **130，91.8 ms；0，39.4 ms；243，67.6 ms；251，82.4 ms；249，162.4 ms** |
+| `HIGHEST` | 0，0.9 ms | 0，1.2 ms；0，4.3 ms | 都是 0，最慢 3.0 ms |
+| `TIME_CRITICAL` | 0，3.2 ms | 0，1.2 ms；0，1.1 ms | 都是 0，最慢 3.4 ms |
+
+- **一般優先權過不了**：96 條時五次裡有四次來不及，26% 到 50%；沒有來不及的那一次，最慢的離 40 ms 只差 0.6 ms。Linux 同樣是核心的三倍時最慢 15.4 ms。
+- **不是被別的程式干擾**：後三次同時記了別的程式用的 CPU，22 秒裡共 15.5 到 30.3 秒，是 32 條核心的 2% 到 4%。前兩次沒有記，那時電腦有人在用。
+- **晚的是 Browser 要的那條 thread，不是 renderer 答得慢**：`own process` 一般優先權的 `host late` 和 `worst` 幾乎一樣（第一次是 91.67 和 91.83 ms；五次裡只有最後一次差很多，97.9 和 162.4 ms）。所以一般優先權時，混音的 thread 自己就會晚這麼多，callback 前面那條 40 ms 的 ring 也擋不住。
+- **提高優先權之後 10 ms 一段也來得及**：兩種都是 0 次，最慢 5.5 ms（前兩次的）。提高的是兩個 process 各兩條（要或答的、讀通道的），用 `SetThreadPriority`，不用權限。只提高其中一邊夠不夠沒有量。
+- `cpal` 的 callback 在 Windows 上預設是一般優先權，打開它的 `realtime` feature 才會提高（`host/wasapi/stream.rs`）。Chromium 的聲音 thread 是 `TIME_CRITICAL`（`platform_thread_win.cc`）。
+- **原型修了一個錯**：晚了的時候它呼叫 `thread::sleep(0)`，Linux 上等於沒做事，Windows 上是 `Sleep(0)`，把執行權讓給別人，晚了一次就越來越晚。修之前 96 條的每一段都來不及，最慢 10.7 秒（40 ms）和 18.2 秒（10 ms）；閒著和 32 條的 40 ms 都是 0 次，和修之後一樣。Linux 和 macOS 的數字不受影響（那裡睡 0 秒等於沒做事）。
+- 沒有量的：和 Linux 的一樣，另外還有程式在前景時（Windows 會給前景的程式多一點時間）、只提高一邊。
+
+第一次的三種，印出來的整段：
+
+```text
+20 s, 0 busy threads; ms from the tick a piece is asked for at
+way          priority  piece   median     99%   worst     not in time  host late
+shared       normal    10 ms    0.383   2.203   3.818      0 of  2000      3.706
+shared       normal    40 ms    0.404   2.107   2.495      0 of   500      1.573
+own process  normal    10 ms    0.287   0.752   4.846      0 of  2000      4.774
+own process  normal    40 ms    0.307   0.806   1.110      0 of   500      0.968
+own process  highest   10 ms    0.287   0.750   4.449      0 of  2000      4.353
+own process  highest   40 ms    0.314   0.586   0.935      0 of   500      0.886
+own process  critical  10 ms    0.299   0.594   4.451      0 of  2000      4.389
+own process  critical  40 ms    0.284   0.731   3.244      0 of   500      3.135
+
+20 s, 32 busy threads; ms from the tick a piece is asked for at
+way          priority  piece   median     99%   worst     not in time  host late
+shared       normal    10 ms    0.979  12.327  22.685     60 of  2000     22.367
+shared       normal    40 ms    5.418  20.207  22.127      0 of   500     20.913
+own process  normal    10 ms    3.311  15.605  23.329    173 of  2000     23.216
+own process  normal    40 ms    3.857  15.998  19.338      0 of   500     19.068
+own process  highest   10 ms    0.487   0.945   1.291      0 of  2000      0.825
+own process  highest   40 ms    0.556   0.916   1.229      0 of   500      0.650
+own process  critical  10 ms    0.485   0.922   5.544      0 of  2000      0.639
+own process  critical  40 ms    0.555   1.078   1.221      0 of   500      0.662
+
+20 s, 96 busy threads; ms from the tick a piece is asked for at
+way          priority  piece   median     99%   worst     not in time  host late
+shared       normal    10 ms    2.580  74.187 129.654    570 of  2000     87.109
+shared       normal    40 ms   37.432 123.306 160.791    234 of   500    118.316
+own process  normal    10 ms   25.310  81.510 105.033   1602 of  2000    104.815
+own process  normal    40 ms   35.239  86.123  91.830    130 of   500     91.674
+own process  highest   10 ms    0.514   0.968   2.620      0 of  2000      0.736
+own process  highest   40 ms    0.540   0.975   1.508      0 of   500      0.718
+own process  critical  10 ms    0.522   0.992   3.996      0 of  2000      3.865
+own process  critical  40 ms    0.516   1.124   3.362      0 of   500      3.201
+```

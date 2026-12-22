@@ -96,6 +96,19 @@ Chromium 自己寫的量：macOS `audio_auhal.cc` 675 行（加上 `audio_manage
 | `<audio>` 和 Web Audio | 同一套，一段的長度不同 | 同一套（`AudioStream.cpp`、`GraphDriver.cpp` 都用 `cubeb`），要的延遲不同：一般的播放預設 100 ms | 兩套 |
 | 來不及時 | 等到期限，放靜音，記一次 glitch | callback 在等回答 | 從最後一個 sample 淡出到靜音，免得有「啪」的一聲 |
 
+**聲音的 thread 的優先權**（2026-12-23 讀的）：
+
+| | Chromium | Firefox | WebKit |
+| --- | --- | --- | --- |
+| 網頁那一側 | `AudioOutputDevice` 的 thread 是 `kRealtimeAudio` | 讀聲音的連線的 thread（`audioipc2-client` 的 `promote_thread`） | Web Audio 的 thread 是即時的，一個 process 最多 3 條（`RealtimeAudioThread.cpp`）；`<audio>` 用系統的播放器 |
+| 播放那一側 | WASAPI 的 thread 是 `kRealtimeAudio`，再登記成「Pro Audio」 | 讀聲音的連線的 thread，和 `cubeb` 的 WASAPI thread | 沒有查 |
+| Windows | `THREAD_PRIORITY_TIME_CRITICAL` | 登記成「Audio」（MMCSS） | 沒有查 |
+| macOS | `THREAD_TIME_CONSTRAINT_POLICY` | 同左 | 即時，加上時間的限制 |
+| Linux | `SCHED_RR`，不行就 nice -10；網頁那一側請主 process 代為設（`ThreadTypeSwitcher`）。讀到的檔案裡沒有用 `rtkit` | 主 process 請 `rtkit`（`PromoteThreadToRealTime`，會檢查 process 的編號） | 讀到的檔案裡只有 Apple 的平台是即時的 |
+| 拿不到時 | 照原本的優先權 | 記一筆，照原本的優先權 | 照原本的優先權 |
+
+`rtkit` 的預設（`rtkit-daemon.c`）：一個使用者最多 15 個 process、25 條 thread，20 秒內最多 25 次；即時的要先設 `RLIMIT_RTTIME`，不超過 200 ms，nice 的不用，最多到 -15。
+
 **最多幾個**：
 
 | | Chromium | Firefox | WebKit |

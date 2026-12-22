@@ -16,6 +16,8 @@
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(windows)]
+mod windows;
 
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -81,9 +83,11 @@ enum Way {
 #[derive(Clone, Copy, PartialEq)]
 enum Priority {
     Normal,
-    #[cfg(target_os = "linux")]
+    /// Linux's nice of -11, Windows's highest.
+    #[cfg(any(target_os = "linux", windows))]
     Nice,
-    #[cfg(target_os = "linux")]
+    /// Linux's real time, Windows's time critical.
+    #[cfg(any(target_os = "linux", windows))]
     RealTime,
 }
 
@@ -168,6 +172,17 @@ fn host(seconds: u64, busy: u64) {
         ],
     ]
     .concat();
+    #[cfg(windows)]
+    let ways = [
+        ways,
+        vec![
+            (Way::OwnProcess, Priority::Nice, 10),
+            (Way::OwnProcess, Priority::Nice, 40),
+            (Way::OwnProcess, Priority::RealTime, 10),
+            (Way::OwnProcess, Priority::RealTime, 40),
+        ],
+    ]
+    .concat();
     let exe = std::env::current_exe().unwrap();
     let mut load = Command::new(&exe)
         .env(ROLE, "load")
@@ -210,6 +225,10 @@ fn host(seconds: u64, busy: u64) {
             Priority::Nice => "nice -11",
             #[cfg(target_os = "linux")]
             Priority::RealTime => "real time",
+            #[cfg(windows)]
+            Priority::Nice => "highest",
+            #[cfg(windows)]
+            Priority::RealTime => "critical",
         };
         println!(
             "{way:12} {priority:9} {ms:2} ms  {:7.3} {:7.3} {:7.3}  {:5} of {:5}  {:9.3}",
@@ -243,7 +262,13 @@ fn ask_at_ticks(piece: Duration, count: u32, mut ask: impl FnMut(u32)) -> (Vec<I
     let mut late = Duration::ZERO;
     for i in 0..count {
         let tick = start + piece * i;
-        thread::sleep(tick.saturating_duration_since(Instant::now()));
+        // None once it is late: on Windows a sleep of no time gives the CPU
+        // to whoever waits for it, so a thread that was late once would be
+        // later at every tick.
+        let early = tick.saturating_duration_since(Instant::now());
+        if !early.is_zero() {
+            thread::sleep(early);
+        }
         late = late.max(tick.elapsed());
         ticks.push(tick);
         ask(i);
@@ -437,10 +462,13 @@ fn sound(len: u32) -> Vec<u8> {
 #[cfg(target_os = "linux")]
 use linux::{raise, this_thread};
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+use windows::{raise, this_thread};
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn this_thread() -> i32 {
     0
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 fn raise(_: Priority, _: u32, _: &[i32]) {}
