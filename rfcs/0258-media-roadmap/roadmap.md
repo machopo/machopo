@@ -10,7 +10,7 @@
 
 | 代號 | RFC | 範圍 | 規模 | 依賴 | 主要動到 | 里程碑 |
 | --- | --- | --- | --- | --- | --- | --- |
-| A | `<audio>` 和播放流程 | `HTMLMediaElement`、`HTMLAudioElement` 的狀態、方法、屬性、事件；抓資料（`Range`、`blob:`、`data:`、快取多少）；拆聲音檔；Symphonia 的格式；聲音輸出（Browser 的 thread、共用記憶體、`cpal`、假的裝置）；時鐘；拖曳、音量、速度；`controls` 的控制列；autoplay 的規則；CSP 的 `media-src`、Mixed Content、ORB 對媒體的請求。先 MP3、WAV，最後一段接上 F 的 AAC、Opus | L | —；最後一段要 F | `dom`、`dom_api`、`dom_js`、`renderer`、`protocol`、`browser`、`net`、新的媒體的 crate | M1 |
+| A：[RFC 0260](../0260-audio-element/README.md) | `<audio>` 和播放流程 | `HTMLMediaElement`、`HTMLAudioElement` 的狀態、方法、屬性、事件；抓資料（`Range`、`blob:`、`data:`、快取多少）；拆聲音檔；Symphonia 的格式；聲音輸出（Browser 的 thread、共用記憶體、`cpal`、假的裝置）；時鐘；拖曳、音量、速度；`controls` 的控制列；autoplay 的規則；CSP 的 `media-src`、Mixed Content、ORB 對媒體的請求。先 MP3、WAV，最後一段接上 F 的 AAC、Opus | L | —；最後一段要 F | `dom`、`dom_api`、`dom_js`、`renderer`、`protocol`、`browser`、`net`、新的媒體的 crate | M1 |
 | F：[RFC 0259](../0259-ffmpeg-decoders/README.md) | FFmpeg 的 fork 和它的 crate | fork、裁剪的設定、三個平台的 CI 和 release、安全更新怎麼跟；包 FFI 的 crate（`unsafe`、`soundness.md`、`sanity.py` 的清單）；H.264、VP9、AAC、Opus；和 `ffmpeg` 的輸出逐位元組比；壞資料的 fuzz；授權的檔案 | M | — | 新的 crate、`third_party.toml`、`scripts/`、CI | M1 |
 | L1 | 影片的畫面進得了 Viz | shared image 收 YUV（4:2:0，8 bit）和一張影片大小的資料，上限和額度跟 tile 分開；YUV 的 quad、色彩（BT.601、BT.709、full 和 limited range）；compositor 的影片 layer，新的畫面不經過 main thread；截圖和 `CopyOutput` 照樣對 | S | — | `protocol`、`viz`、`compositor` | M2 |
 | V | `<video>` | `HTMLVideoElement`（`videoWidth`、`poster`、`object-fit`、`requestVideoFrameCallback`）；拆 MP4 再拆 WebM；解碼器的介面和軟體的實作；影音對時、丟畫面；全螢幕的控制列；`drawImage(video)`、`createImageBitmap(video)` | M | A、F、L1 | `dom`、`dom_api`、`dom_js`、`renderer`、`compositor`、`canvas`、媒體的 crate | M2 |

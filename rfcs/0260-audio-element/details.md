@@ -1,0 +1,191 @@
+# RFC 0260 的細節：`<audio>` 和播放流程
+
+這份是 `README.md` 的補充，放支撐它的細節。`README.md` 裡的結論和決定以那邊為準，這裡不重複。
+
+**這些事實怎麼來的**（2026-12-22）：
+
+- machopo 的現況是讀程式和 grep 出來的。
+- Chromium 的是當天的 `main`，從原始碼讀的；`cpal` 是 v0.18.2 的原始碼；`cubeb` 是 0.39.0 的 `Cargo.toml`、build script 和 API。
+- 沒有編譯、沒有實際放過聲音。延遲、準不準、換裝置時的行為都要等原型。標【推論】的是從讀到的東西推出來的，標【照記憶】的沒有查。
+
+## machopo 的現況
+
+已經有、用得上的：
+
+| 什麼 | 在哪裡 | 怎麼用 |
+| --- | --- | --- |
+| 串流的 body、有背壓的 data pipe | `renderer` 的 `fetch_stream.rs`，`ipc::data_pipe::Consumer` | 不讀就自然停下來；`Consumer` 交給 `Media` thread |
+| `Range` 請求和 `206` | `net` 的 `http.rs`（送 `Accept-Encoding: identity`）、`blob.rs` | 拖曳、停下來之後接下去 |
+| renderer 送共用記憶體給 Browser | `ipc::shared_buffer`（`Writer`、`SharedBuffer`、`RegionBuffer`），最小 64 KiB | 一段 PCM |
+| 共用的時鐘 | `ipc::TimeTicks`（Linux、macOS 是 `CLOCK_MONOTONIC`，Windows 是 QPC） | 「第幾個 frame 在什麼時間出喇叭」 |
+| DOM 往宿主的命令 | `dom` 的 `DomSink` | 元素給 player 的命令 |
+| 進行中的工作讓物件不被回收 | `ExecutionContext` 的 `xhrs`、`websockets` | 播放中的元素 |
+| user activation | `dom` 的 `window.rs`（`has_sticky_activation`、`has_transient_activation`） | autoplay |
+| user agent 的 shadow tree | `dom` 的 `ua_shadow.rs`（range 的 slider） | 控制列 |
+| 惰性的背景 thread | `renderer` 的 `canvas_encoder.rs`、`font_decoder.rs`，結果用 `MainThreadTask` 排回 | `Media` thread |
+| 每個 renderer 的額度 | `browser` 的 `renderer_budget.rs` | stream 的數量和 PCM 的量 |
+
+缺的、要改的：
+
+- `audio`、`video` 只是認得的標籤名（`dom_api` 的 `html.rs`、`declare.rs`），interface 是 `HTMLElement`。
+- `protocol` 的 `RequestDestination` 沒有 `audio`、`video`。CSP 的 `media-src` 已經解析，沒有請求對應到它；`mixed_content.rs` 的可升級的一類只有圖片。
+- `net` 的 `orb.rs` 的 `range_from_the_middle` 擋掉每一個從中間開始的 `206`，註解寫的理由就是還沒有媒體元素。
+- 帶 `Range` 的請求完全不進 HTTP cache（`http_cache/request_headers.rs`）。
+- `PermissionsPolicyFeature` 沒有 `autoplay`；`site::sandbox` 已經有自動的功能的旗標。
+- `ipc` 的 data pipe 只能由 Browser 開給 renderer；renderer 往 Browser 沒有一般的 pipe。
+- CI 的系統套件只有 `libfontconfig1-dev`（`.github/actions/setup/action.yml`）。
+
+## `cpal` 的原始碼
+
+### 三個平台用什麼
+
+| 平台 | `cpal` 0.18.2 | Chromium |
+| --- | --- | --- |
+| macOS | CoreAudio 的 Audio Unit | 同（`audio_auhal.cc`） |
+| Windows | WASAPI shared mode，`AUTOCONVERTPCM`；預設裝置換了自己改接 | WASAPI shared mode（`audio_low_latency_output_win.cc`） |
+| Linux | 預設只有 ALSA；PipeWire、PulseAudio 是 feature（0.18.0，2026-06），打開後依序試 PipeWire、PulseAudio、ALSA | 先 PulseAudio，連不上時 ALSA |
+
+授權是 Apache-2.0。2026-12-22 看的時候 4,067 個 star、127 個開著的 issue，最後一次 push 是 2026-12-19。
+
+### 要避開的
+
+- **macOS 上開輸出會改硬體**：`build_output_stream_raw` 先呼叫 `set_physical_format`，失敗時退到 `set_sample_rate`，兩個設的都是裝置，不是這條 stream。所以一律用 `default_output_config` 回的（裝置現在的）開，取樣率自己轉。`BufferSize::Fixed` 改的也是整個裝置的屬性，用 `Default`。Chromium 的 AUHAL 照 `HardwareSampleRate` 開，也不改裝置。
+- **三個平台的時刻不能互相比**：macOS 是 host time，Windows 是 QPC，PulseAudio 的是從 stream 建起來那一刻算的 `Instant`。所以只用 `playback - callback` 這個差，加上進 callback 時自己取的 `TimeTicks`。
+- **macOS 上 `cpal` 的 `playback` 可能多算一個 buffer**【推論】：它把 callback 的 `mHostTime` 當成「現在」，再加裝置的 buffer、safety offset 和延遲。Chromium 把同一個值當成「這些 frame 要出去的時間」，只加硬體的延遲（`AUHALStream::GetPlayoutTime`）。照上一條的做法（自己取的現在加上差）會剛好避開，原型量的時候確認。
+- **PulseAudio 的延遲是另一條 thread 輪詢來的**，兩次之間用推算的：準不準要在原型量。
+- **WASAPI 的程式有幾個 `.expect`**（例如 `QueryPerformanceCounter`）：失敗時 panic 在 `cpal` 的 thread 上。這個函式在 Windows XP 之後不會失敗【照記憶】；其他幾個原型時看過。
+- **ALSA 是必要的依賴**：只用 PulseAudio 也要編 `alsa-sys`，所以一定要 `libasound2-dev`。PulseAudio 的後端用 `pulseaudio` 0.3.2（MIT，用 Rust 寫的協定），依賴裡沒有 `libpulse`；它的 README 寫要 `libpulse-dev`，從依賴看不需要【推論】，原型時確認。
+
+### 和 `cubeb`、自己寫的比較
+
+| | `cpal` | `cubeb` 0.39.0 | 自己寫 |
+| --- | --- | --- | --- |
+| 誰在用 | 沒有找到瀏覽器 | Firefox | Chromium |
+| 語言 | Rust | C 的 API；WASAPI 是 C++，macOS 和 PulseAudio 是 Rust | Rust 加系統的 API |
+| 建置 | Linux 要 `libasound2-dev` | CMake；Rust 的後端由 build script 另外跑一次 Cargo 編，不在 crates.io 上 | 看怎麼綁 |
+| 播到哪裡 | 每次 callback 給時刻 | `position`、`latency` 隨時可以問 | 自己算 |
+| 裝置換掉 | Windows 自動；macOS 和 Linux 在原型確認 | 有 callback 通知 | 自己做 |
+| 授權 | Apache-2.0 | ISC | — |
+| machopo 要多的 `unsafe` | 無 | 包好的 crate 裡，machopo 無 | 新的 crate，三個後端 |
+
+Chromium 自己寫的量：macOS `audio_auhal.cc` 675 行（加上 `audio_manager_mac.cc` 1,497 行）；Windows `audio_low_latency_output_win.cc` 1,593 行、`core_audio_util_win.cc` 1,591 行；PulseAudio `pulse_output.cc` 376 行、`pulse_util.cc` 775 行。錄音和裝置清單也在裡面，所以是上限。
+
+## Chromium 怎麼做
+
+### 聲音輸出
+
+- 桌面版的 audio service 是自己的 utility process。renderer 的 `AudioOutputDevice` 和它共用一塊記憶體，用 `SyncSocket` 叫醒對方；service 等 renderer 寫好，最多等 buffer 時間的 95%（macOS 50%），來不及算一次 glitch（`services/audio/sync_reader.cc`）。
+- 這樣一次只有幾十毫秒在路上，Web Audio 和一般的播放走同一條。machopo 這份只有一般的播放，路上放 0.5 秒就不用等。
+- renderer 裡設定相同的 stream 先混在一起（`AudioRendererMixerManager`）。取樣率在 renderer 或 service 轉（`AudioOutputResampler`）。
+- `--disable-audio-output` 時用 `FakeAudioManager`。
+
+### 播放時間要多準
+
+- Chromium 選影片的畫面時，容許的誤差是半個畫面的時間，最少 16.7 ms、最多 125 ms；還不知道畫面多長時先用 15 ms，註解寫的根據是 ATSC IS/191（`video_renderer_algorithm.cc`）。24 fps 的半個畫面是 20.8 ms。
+- 聲音的時鐘的誤差會加在這上面，所以它自己要在這個量級以內。
+- **怎麼量**：原型每秒放一個短的「嗒」，同一台機器用麥克風錄回來，比「回報的出喇叭時間」和「錄到的時間」。量到的是輸出加輸入兩邊的誤差；兩邊少報延遲時會往同一個方向加，所以總和過了，輸出這一邊就過了。總和沒過時才要另外分開量。沒有麥克風的機器用線把輸出接回輸入。
+- **藍牙不算在條件裡**：它的延遲看耳機自己報多少，只記下來。
+
+### 一段 PCM 要多少
+
+48 kHz、雙聲道、f32 是每秒 384,000 byte。100 ms 是 38,400 byte，佔一塊最小的 region（64 KiB）的 59%；0.5 秒是 5 塊，320 KiB。`control_channel.rs` 給每個 renderer 的 region 上限是 64 MiB，和其他用途共用，所以 stream 的額度要另外定，不能只靠它。
+
+### 抓資料
+
+- `resource_multi_buffer_data_provider.cc`：送 `Range: bytes=N-`（右邊不設限），核對 `Content-Range`，第一個請求也接受 `200`，處理 `416`，失敗時從 250 ms 起重試。
+- `multi_buffer_data_source.cc`：照 bitrate 預載，最少 2 MB、最多 50 MB；播放位置後面留的量同樣的範圍；小於 25 MB 的檔案整個留著；`preload="metadata"` 時預載的量除以 64。`cancel_on_defer_` 時停下來就把請求取消。
+- `url_index.cc`：下載過的區塊同一個網址的元素共用，區塊 32 KB，網址的對應留 300 秒。machopo 的不共用：第一個請求進 HTTP cache，第二個元素從那裡拿。
+- `blocking_url_protocol.cc`：FFmpeg 在自己的 task runner 上讀，資料沒到就等 `read_complete_` 或 `aborted_` 其中一個。
+
+### 請求的第一個要不要帶 `Range`
+
+| | 不帶（看法） | 帶 `bytes=0-`（Chromium） |
+| --- | --- | --- |
+| 進 machopo 的 HTTP cache | 會 | 不會，每次重新下載 |
+| 知道 server 支不支援 `Range` | 看 `Accept-Ranges`，沒寫時拖曳的那一次才知道 | 第一個回應就知道 |
+| 和 Chrome 送的一樣 | 不一樣 | 一樣 |
+
+HTML 的規範兩種都寫了：`byteRange` 可以是「entire resource」。只有 HTTP cache 存得了部分的內容之後，帶 `Range` 才沒有這個代價。
+
+server 沒寫 `Accept-Ranges` 時 `seekable` 給什麼：先當成可以，拖曳那次收到 `200` 就從頭讀到那個位置。第 3 段確認。
+
+### 元素
+
+- `timeupdate` 最多 250 ms 一次，`progress` 350 ms 一次。
+- `playbackRate` 是 0 或 0.0625 到 16，其他的丟 `NotSupportedError`。
+- `HasPendingActivity`：有等著的 `play()`、延遲 load 事件、正在載入、資料夠就會播、正在拖曳、有排著的事件，任何一個成立就不回收。
+- `audio:not([controls])` 是 `display: none !important`；`audio` 是 300 × 54。
+
+### 改速度
+
+`audio_renderer_algorithm.cc`：`preservesPitch` 時用 WSOLA（一段 20 ms，在 30 ms 的範圍裡找最像的地方接），否則直接重新取樣；緩衝從 200 ms 起，最多 3 秒。
+
+### autoplay
+
+`autoplay_policy.cc`：
+
+- 文件可以播：這個 frame 有過使用者操作（或導覽前的同網站的頁面有過）；或者 Permissions Policy 的 `autoplay` 允許時，祖先有過。最上層的 frame 另外看 Media Engagement。
+- `play()`：有 transient activation 時放行並記住這個元素；文件不可以播時以 `NotAllowedError` 拒絕。
+- `autoplay` 屬性：不可以播時不播，也不報錯。
+- 靜音就能自動播放只給 `<video>`；`<audio>` 沒有。
+
+### ORB
+
+`services/network/public/cpp/orb/`：每個 `URLLoaderFactory` 一個 `PerFactoryState`，是一組網址。回應的開頭看出是聲音或影像時把網址加進去；從中間開始的 `206`，網址在裡面才放行。這一組沒有上限；machopo 的放在 Browser，要有。
+
+## 請求和邊界
+
+`Range` 只准媒體的 destination 帶：
+
+- Fetch 的規範把 `Range` 放在「privileged no-CORS request-header」：網頁的 `fetch(url, { mode: "no-cors", headers: { Range } })` 會在 renderer 被拿掉。所以 Browser 收到 `no-cors`、有 `Range`、destination 不是媒體的，只可能是壞掉的 renderer。
+- `cors` 和 `same-origin` 的請求照舊可以自己帶。
+- 有了 Service Worker 之後要重看：把媒體的請求原樣再 `fetch()` 一次的，destination 會是空的。machopo 現在沒有 Service Worker。
+
+接下去的請求和第一個不同 origin 時當成錯誤：不然一個網站可以讓前半段是自己的、後半段轉到別的網站，從長度或能不能解出來推出那邊的內容。
+
+被攻破的 renderer 能做的：
+
+| 它做什麼 | Browser 怎麼辦 |
+| --- | --- |
+| 開很多條 stream | 超過額度的那一條開不了 |
+| 送 PCM 比播的快很多 | 還沒播的量有上限，超過的是壞訊息（正常的 renderer 照回報的位置送，不會超過） |
+| 寫 NaN、無限大、很大的值 | 當 0；混音之後夾在 -1 到 1 |
+| 送完之後改那塊記憶體 | 只讀一次、讀出來就轉換，值不影響長度和位置 |
+| 用別的文件的 stream 編號 | 編號照 renderer 分開；沒開過的是壞訊息，剛關掉的丟掉 |
+| 沒有使用者操作就出聲 | 攔不住：autoplay 是 renderer 判斷的，Chromium 也是 |
+
+## WPT
+
+`html/semantics/embedded-content/media-elements` 裡不是 manual、不在 `resources/` 的 HTML，2026-12-22 用 grep 粗分（看檔案裡有沒有出現 audio 或 video 的寫法，沒有跑過）：
+
+| 用到 | 檔案數 |
+| --- | --- |
+| 只有 audio | 12 |
+| audio 和 video | 45 |
+| 只有 video | 172 |
+| 都沒有 | 99 |
+
+- 45 個的 video 那一半這份做完時還是失敗。
+- `track/` 有 153 個檔案，不在範圍內。
+- `tests/wpt/include.txt` 現在沒有列這個目錄，第 2 段加。
+- 測試用的檔案有哪些格式，和這份每一段支援的對不對得上，第 2 段開始時先看。
+
+## 沒確認的
+
+- `cpal` 在 macOS 和 Linux 上，預設裝置換掉、裝置不見、睡眠再醒來時各是什麼行為：原型。
+- `cpal` 三個平台回報的播放時間差多少：原型。
+- Symphonia 對截斷的、沒有長度的 MP3 怎麼算 `duration`：第 2、3 段。
+- `media` 拆出來的時間戳夠不夠 V 和 S 用：和 V 一起看。
+- Firefox 和 WebKit 的播放流程沒有讀。
+
+## 參考資料
+
+- HTML 的「Media elements」：<https://html.spec.whatwg.org/multipage/media.html>
+- Chromium（main，2026-12-22）：
+  - 輸出：`media/audio/apple/audio_auhal.cc`、`media/audio/mac/audio_manager_mac.cc`、`media/audio/win/audio_low_latency_output_win.cc`、`media/audio/pulse/pulse_output.cc`、`services/audio/sync_reader.cc`、`third_party/blink/renderer/modules/media/audio/audio_renderer_mixer_manager.h`
+  - 播放：`third_party/blink/renderer/core/html/media/` 的 `html_media_element.cc`、`autoplay_policy.cc`，`third_party/blink/renderer/platform/media/` 的 `multi_buffer_data_source.cc`、`resource_multi_buffer_data_provider.cc`、`url_index.cc`，`media/filters/` 的 `blocking_url_protocol.cc`、`ffmpeg_demuxer.cc`、`audio_renderer_algorithm.cc`、`video_renderer_algorithm.cc`
+  - ORB：`services/network/public/cpp/orb/` 的 `orb_api.h`、`orb_impl.cc`
+- `cpal` v0.18.2：<https://github.com/RustAudio/cpal>（`src/host/` 的 `coreaudio/macos/device.rs`、`wasapi/`、`pulseaudio/`）
+- `cubeb`：<https://github.com/mozilla/cubeb>、<https://github.com/mozilla/cubeb-rs>
+- Symphonia v0.6.1：<https://github.com/pdeljanov/Symphonia>（`symphonia-core/src/io/mod.rs`、README 的格式表）
+- [RFC 0258 的細節](../0258-media-roadmap/details.md)：格式、解碼器、位置的比較
