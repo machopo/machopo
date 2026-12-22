@@ -428,6 +428,13 @@ io.serve(endpoint, handler);
 ```
 
 - **只有 host 建得出一對**：`Link::channel_ends` 只在兩條通道在這一端都能附 handle（`Config::may_attach`）時回兩端，另外的回 `None`；拿到不能附的一端的對端交不出去（`SendError::Refused`，那一端跟著丟掉）。
+- **host 也可以自己留一端**：`Link::channel_to_peer` 在一條通道旁邊再開一條到同一個對端的，回這一端的通道（能附 handle 的那一端）和要交給對端的一端。給不能排在別的訊息後面、要由另一條 thread 讀的東西用。兩條各走各的：一條結束了另一條照常。一樣只有能附 handle 的一端開得了。
+
+  ```rust
+  let (channel, theirs) = to_renderer.channel_to_peer().unwrap();
+  to_renderer.send(0, &ToRenderer::Connect(theirs))?;
+  let (link, endpoint) = ipc::endpoint::endpoint(channel, config);   // 交給另一條 thread 的 IoLoop
+  ```
 - **新的通道和別的通道一樣**：一端能附 handle、建 region、開管道，另一端不能；第一個是能附的那一端，拿它的那一個用 `may_attach` 的 `Config` 建端點，另一個不用。訊息、region、管道兩個方向都走；handle 只從能附的一端過去。哪一個拿能附的一端是 host 的決定：拿另一端的那一個信任它，和 child 信任 host 一樣（`crates/ipc/soundness.md` 的「信任誰」）。
 - **一端只過去一次**：值裡的那一端交給訊息之後就不在值裡了，別的序列化器（JSON、純 postcard）拿不到它，值留著那一端。收的一端的值裡是它自己的一端，`into_channel` 一次變成那個平台的通道。
 - **在路上沒了也聽得到**：一端在 host 的佇列裡、在 kernel 裡、在收的一端的值裡（沒變成通道就丟掉），那一端沒了的時候，另一端都收到「對方不在了」一次；host 不留一份，所以它活著不會讓那條通道看起來還在。macOS 上 child 還沒向 rendezvous 拿它自己那一端就結束時，送給它的一端在 host 替它留著的 port 的佇列裡，host 說 child 不在了（`child_gone`）時才跟著放掉。
@@ -796,9 +803,9 @@ python3 scripts/test.py ipc tla      # crates/ipc/tla/ 的五個 TLA+ 模型（T
 
 `tests/it/platform_handle_in_message.rs`（值裡給對方轉交的 handle，用記下附了哪些 handle、各是什麼的假的一端，和接在 `local` 上手動推的端點）：`PlatformHandle` 在 struct、`Option`、`Vec` 裡都照值的順序當成它附上（不當成檔案），訊息裡只有編號，值留著自己的、解出來的是同一個檔案的另一個 handle；值說是它的 handle 不會被當成檔案讀，值說是檔案的也不會被當成它讀；JSON 序列化不了、讀不出，不附 handle 的一端送不出去。child 在讓它附的通道上交得出、host 拿到的是同一個檔案，child 留著自己的；host 在任何通道上都交得出；不讓它附的通道上 child 送不出去（`Refused`），讓它附的通道上 child 照樣送不出檔案；child 那一端說可以、host 那一端說不行時，host 的通道以 `HandlesNotAllowed` 結束。不是我們的 child 在讓它附的通道上：說是 `PlatformHandle` 的檔案收下；說是 `PlatformHandle` 的 region、說是檔案的檔案、說是通道的一端的一端、帶 region 的 `Granted`（可寫和唯讀）和 `RingGranted`，host 的通道都以 `Rejected` 結束，region 和拉取用的 ring 一塊都沒留。真的 child（三個平台）交一個它自己建的檔案的 handle 給 host：Linux 上 host 讀到 child 寫的內容；macOS 和 Windows 上 child 送不出去（`Refused`）、通道照常。
 
-`tests/it/end_in_message.rs`（值裡的通道的一端，用記下附了哪些一端的假的一端，和接在 `local` 上手動推的端點）：一端在 struct、`Option`、`Vec`、enum 裡都照值的順序附上、訊息裡只有兩個數，值裡不再有，解出來的是同一條通道的那一端；JSON 序列化不了、讀不出，值留著那一端；同一個值送第二次、不附 handle 的一端都送不出去（後者那一端跟著丟掉、另一端聽到）；提兩次、沒有 handle 的是 `UnknownHandle`。host 建一對交給兩個 child，兩個方向都送文字和走 region 的大位元組，region 只有拿能附的一端的那一個建；host 什麼都沒收到、它的通道照常；一邊走了另一邊聽到 `PeerClosed`，只在那條通道上。child 建不出一對，被給的一端送不出去，另一端聽到對方不在了；說是一端的 handle 是 region、或是兩個時是 `Rejected`；一端還在 host 的佇列裡時那個 child 走了，另一端也聽到。
+`tests/it/end_in_message.rs`（值裡的通道的一端，用記下附了哪些一端的假的一端，和接在 `local` 上手動推的端點）：一端在 struct、`Option`、`Vec`、enum 裡都照值的順序附上、訊息裡只有兩個數，值裡不再有，解出來的是同一條通道的那一端；JSON 序列化不了、讀不出，值留著那一端；同一個值送第二次、不附 handle 的一端都送不出去（後者那一端跟著丟掉、另一端聽到）；提兩次、沒有 handle 的是 `UnknownHandle`。host 建一對交給兩個 child，兩個方向都送文字和走 region 的大位元組，region 只有拿能附的一端的那一個建；host 什麼都沒收到、它的通道照常；一邊走了另一邊聽到 `PeerClosed`，只在那條通道上。child 建不出一對，被給的一端送不出去，另一端聽到對方不在了；說是一端的 handle 是 region、或是兩個時是 `Rejected`；一端還在 host 的佇列裡時那個 child 走了，另一端也聽到。host 對自己的 child 開第二條（`channel_to_peer`）：child 還沒拿到它那一端之前送的，拿到之後收得到；大位元組兩個方向都走 host 建的 region；第一條什麼都沒收到，兩條各自結束、另一條照常；child 開不了。
 
-`tests/it/ends_between_children.rs`（三個平台；測試把自己再執行兩次當成兩個 child）：host 把一條新通道的兩端交給兩個真的 child，能附的那一個送文字、大位元組和一條管道，另一個照原樣回（大位元組寫在能附的那一個建給它的 region 裡），都對；host 對兩個 child 的通道照常；一個關掉那條通道時另一個聽到 `PeerClosed`、自己是 `Closed`。一個被 kill 時另一個聽到，它和 host 的通道照常；一端送給一個從不讀的 child、那個 child 被 kill（host 看到它結束、說了 `child_gone`），另一端聽到；host 沒送出去就丟掉的一端，另一端也聽到，沒收到一端的 child 和 host 的通道照常。拿不能附的一端的 child 不是我們的時：它附 handle，能附的那一個收到 `HandlesNotAllowed`、只關那一條，兩個和 host 的通道照常；能附的那一個給它的 region 它 map 不成可寫。
+`tests/it/ends_between_children.rs`（三個平台；測試把自己再執行兩次當成兩個 child）：host 把一條新通道的兩端交給兩個真的 child，能附的那一個送文字、大位元組和一條管道，另一個照原樣回（大位元組寫在能附的那一個建給它的 region 裡），都對；host 對兩個 child 的通道照常；一個關掉那條通道時另一個聽到 `PeerClosed`、自己是 `Closed`。一個被 kill 時另一個聽到，它和 host 的通道照常；一端送給一個從不讀的 child、那個 child 被 kill（host 看到它結束、說了 `child_gone`），另一端聽到；host 沒送出去就丟掉的一端，另一端也聽到，沒收到一端的 child 和 host 的通道照常。拿不能附的一端的 child 不是我們的時：它附 handle，能附的那一個收到 `HandlesNotAllowed`、只關那一條，兩個和 host 的通道照常；能附的那一個給它的 region 它 map 不成可寫。host 對自己的 child 開的第二條：文字、大位元組和管道都對，由 host 的另一條 thread 讀；host 關掉它，child 聽到、第一條照常；child 被 kill 時兩條都聽到，child 從不讀、還沒拿到那一端就被 kill 也是；child 在第二條上附 handle，只關第二條。
 
 `tests/it/mach_channel.rs`（只有 macOS 的通道有的）：child 假冒四種 kernel 的通知和一種別的 id（都帶著像樣的內容），沒有任何效果；child 送超過 128 MiB 的 out-of-line，通道關掉；host 以為對方是另一個 process 時，child 送的全部被忽略、通道也不關。交給兩個對端的一端是一個 port 再一個通往另一端的 right，不是這個形狀的（沒有、只有一個、順序反了、兩個同一種、多一個）都不是一端，是的那兩個一端寫的另一端收到、一個 drop 另一個聽到；從訊息來的一端以第一個送的 process 為對方：這個 process 先送、之後拿到同一個 right 的 child 送的下一則像樣的訊息沒有任何效果，通道也不關。這兩組加 rendezvous 的重複跑 30 次都過。
 

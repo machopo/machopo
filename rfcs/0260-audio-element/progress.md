@@ -10,7 +10,7 @@
 | 1b `cpal` 的原型：Linux | 完成：能用，要指定 buffer，睡眠之後要重開；內建喇叭晚約 2 到 3 ms | 2026-12-22 |
 | 1c `cpal` 的原型：Windows | 完成：能用，換裝置時一定要重開（喇叭的誤差 `<video>` 之前再量，要有線的喇叭或耳機） | 2026-12-22 |
 | 1d 「要了才給」的原型 | 完成，40 ms 一段：Linux 來得及；macOS 來得及，核心剛好佔滿時餘裕很少；Windows 最忙時來不及，提高優先權就來得及。已決定的事項第 6 條因此改成 Windows 和 macOS 在第 1 段就提高 | 2026-12-23 |
-| 1e `ipc`：Browser 和它自己的 child 之間再開一條通道（三個平台） | | |
+| 1e `ipc`：Browser 和它自己的 child 之間再開一條通道（三個平台） | Linux 完成（`Link::channel_to_peer`）；macOS、Windows 編得過，測試還沒在上面跑 | |
 | 1f `protocol` 的訊息；`audio` crate：混音、聲道、取樣率、假的裝置、時鐘 | | |
 | 1g `audio` 的 `cpal` 裝置：重開、換裝置、睡眠 | | |
 | 1h 接起來：renderer 的聲音的 thread、`browser`、上限、`--disable-audio-output`、提高優先權（Windows、macOS） | | |
@@ -217,3 +217,13 @@ own process  highest   40 ms    0.540   0.975   1.508      0 of   500      0.718
 own process  critical  10 ms    0.522   0.992   3.996      0 of  2000      3.865
 own process  critical  40 ms    0.516   1.124   3.362      0 of   500      3.201
 ```
+
+### 1e `ipc` 的第二條通道
+
+2026-12-23，Linux。
+
+- 三個平台建一對通道的函式本來就收得下「兩邊是同一個 child」，所以平台層沒有改，也沒有新的 `unsafe`。`Link::channel_to_peer` 只是把能附 handle 的那一端留給自己。
+- 測試：`end_in_message.rs` 一個（同一個 process 裡），`ends_between_children.rs` 三個（真的 child）。`cargo test -p ipc` 過，clippy 三個平台的 target 都過。**macOS 和 Windows 上要各跑一次 `cargo test -p ipc`**。
+- Miri 只跑了 `end_in_message` 那一組（11 個，都過）：整套在 10 分鐘的上限內沒跑完，到那裡為止都過。fuzz 沒有跑：收訊息的檢查沒有改。
+- mutation：child 也開得了、給對方的是另一條通道的一端，都抓到。兩端對調在 Linux 上抓不到，是等價的（兩端都是一樣的 socket）；Windows 上能附的那一端多帶一個 process handle，才分得出來。
+- **修了一個早就不穩定的測試**：Linux 的 `a_child_has_its_end_and_nothing_else_of_its_hosts`。同一個檔案的另一個測試暫時讓 fd 可以被繼承，剛好那時啟動的 child 會多拿到一個。只挑名字有 `end` 的測試重複跑，改之前 1,500 次有 28 次失敗（還沒有這一步的程式），改之後 3,000 次都過，整套另外跑 300 次也都過。`ipc` 本身沒有問題：它是 fork 之後在 child 裡才讓 fd 可以繼承。

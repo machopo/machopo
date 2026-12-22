@@ -9,12 +9,16 @@
 //! value read back has the end the receiving process was given. Only the
 //! end that may attach handles sends one.
 //!
+//! A host that is to talk to one peer over two channels keeps an end
+//! itself ([`Link::channel_to_peer`]).
+//!
 //! The new channel is as any other: one of its two ends attaches handles
 //! and makes the regions, by its [`Config`](crate::endpoint::Config),
 //! and the other doesn't. Which is which is the two receivers' to be
 //! told, by whoever sends them their ends.
 //!
 //! [`Link::channel_ends`]: crate::endpoint::Link::channel_ends
+//! [`Link::channel_to_peer`]: crate::endpoint::Link::channel_to_peer
 
 use std::any::Any;
 use std::cell::RefCell;

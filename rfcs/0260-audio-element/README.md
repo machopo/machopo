@@ -82,11 +82,14 @@ machopo 的使用者看到的：分頁切到背景照樣播；換預設的喇叭
 | Thread | 在哪裡 | 做什麼 |
 | --- | --- | --- |
 | `Media` | renderer，一個在載入或播放的元素一條 | 讀資料（可以停下來等網路）、拆檔案、解碼，解好的先放著 |
-| 聲音的 thread | renderer，整個一條，有人要播時才建；讀聲音的通道的另外一條（能不能合成一條，做的時候看） | Browser 要時從解好的 PCM 拿一段給它。不碰 main thread，JS 卡住時照樣答 |
-| `AudioOutputDevice` | Browser，整個一條，有人要播時才建；讀聲音的通道的另外一條（同上） | 向每條 stream 要 PCM、轉取樣率、混音，寫進給系統的 ring |
+| 聲音的 thread | renderer，整個一條，有人要播時才建 | 讀聲音的通道，Browser 要時當場從解好的 PCM 拿一段給它。不碰 main thread，JS 卡住時照樣答 |
+| `AudioOutputDevice` | Browser，整個一條，有人要播時才建 | 時間到了就向每條 stream 要 PCM、轉取樣率、混音，寫進給系統的 ring |
+| 讀聲音的通道的 thread | Browser，整個一條，同時建 | 檢查 renderer 答的，放到那條 stream |
 | 系統的 callback | Browser，`cpal` 或系統建的 | 只從 ring 複製出去，不拿鎖、不配置記憶體 |
 
-Windows 和 macOS 上，`Media` 以外的這幾條都提高優先權，拿不到就記一筆、照一般的播（已決定的事項第 6 條）。所以它們只做很短的事：解碼留在 `Media`，讀聲音的通道不能用讀別的訊息的那條 thread。
+Windows 和 macOS 上，`Media` 以外的這幾條都提高優先權，拿不到就記一筆、照一般的播（已決定的事項第 6 條）。所以它們只做很短的事：解碼留在 `Media`，讀聲音的通道不能用讀別的訊息的那條 IO thread（`Chrome_IOThread`、`Chrome_ChildIOThread`）。
+
+renderer 的聲音的 thread 只等 Browser 來要，所以讀通道和答是同一條。Browser 的分成兩條：混音的要準時醒來，而 `ipc` 的迴圈只能等訊息，不能等到某個時間。合成一條要改三個平台的 `ipc`，只省下整個 Browser 的一條 thread。
 
 ### 一個檔案從頭到尾
 
@@ -211,8 +214,7 @@ F（[RFC 0259](../0259-ffmpeg-decoders/README.md)）的 crate 只做「一包壓
 - **Linux 多一個建置的依賴**：ALSA 的開發套件（`libasound2-dev`），CI 和每台 Linux 開發機都要裝。
 - **多兩個 crate，每個在播的元素多一條 thread**。
 - **renderer 要準時答**：晚了 40 ms 就斷音。先送 0.5 秒過去的話，電腦再忙也不會。
-- **有聲音的 renderer 多一條通道、最多兩條 thread**，每秒被叫醒 25 次。
-- **`ipc` 要加東西**：現在只能替兩個 child 之間開新的通道，Browser 和它自己的 child 之間再開一條沒有。
+- **有聲音的 renderer 多一條通道、一條 thread**，每秒被叫醒 25 次；Browser 多兩條 thread，有聲音時才有。
 - **第一個請求不帶 `Range`**，和 Chrome 送的不一樣；有的 server 可能對兩者的回應不同。
 
 ## 理由和其他做法
@@ -261,7 +263,7 @@ F（[RFC 0259](../0259-ffmpeg-decoders/README.md)）的 crate 只做「一包壓
    - 為什麼第二條通道：現在只有一條，聲音的通知會排在大的下載後面。原型裡電腦非常忙時，共用的那一條連 40 ms 一段都有來不及的，第二條沒有。Chromium 和 Firefox 的聲音也有自己的連線。
    - 為什麼 40 ms：Linux 上最忙的時候最慢 17 ms，還有一倍的餘裕，不用高優先權。Chromium 放音樂時是 20 ms 左右，它有高優先權的 thread。
    - 為什麼 Windows 和 macOS 要提高優先權：原本三個平台都要等 Web Audio，那時只在 Linux 上量過。Windows 上忙的 thread 是核心的三倍時，5 次裡有 4 次來不及（26% 到 50% 的段）；macOS 上忙的 thread 剛好和核心一樣多時都來得及，但是最慢的到 39.8 ms，編譯程式時就是這樣。原型還沒有 sandbox 和真的解碼，接上之後只會更慢。提高之後最慢 3.4 ms（Windows）和 0.11 ms（macOS），兩個都不用權限。Chromium 和 Firefox 一般的播放也提高，兩邊的 thread 都是（`details.md` 的「三家怎麼把聲音交過去」）。
-   - 提高哪些：Browser 混音的、renderer 答的、兩邊讀聲音的通道的。只提高要和答的不夠，Linux 上量過。Windows 上再打開 `cpal` 的 `realtime`，它的 callback 預設是一般的優先權。
+   - 提高哪些：Browser 混音的和讀聲音的通道的、renderer 的聲音的 thread（原型裡讀和答是兩條，做的時候合成一條）。只提高要和答的不夠，Linux 上量過。Windows 上再打開 `cpal` 的 `realtime`，它的 callback 預設是一般的優先權。
    - 用什麼提高，做的時候定。先看 Firefox 的 `audio_thread_priority`：兩個平台同一個呼叫，我們不用寫 `unsafe`，`cpal` 的 `realtime` 用的也是它。它在 Windows 上是向系統登記成「Audio」，原型量的是直接設優先權，要再量一次。
    - Linux 為什麼等 Web Audio：40 ms 一段不需要，10 ms 的才需要。sandbox 裡的 renderer 不能自己提高，要由 Browser 請 `rtkit`；`rtkit` 對每個使用者有名額，會拒絕（原型碰到過），所以做了也不能靠它。那時先試 nice -11（10 ms 一段最忙時最慢 8.5 ms）：即時的要先替整個 process 設 CPU 時間的上限，超過時系統會結束那個 process。
    - 1h 接起來之後，在 Windows 和 macOS 上再量一次：有 sandbox、真的解碼，忙的 thread 是核心的一倍和三倍。sandbox 裡的 renderer 能不能提高自己的優先權也在那時確認。

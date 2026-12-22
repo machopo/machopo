@@ -7,6 +7,7 @@ use std::net::{TcpListener, UdpSocket};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::process::Stdio;
+use std::sync::{Mutex, PoisonError};
 
 use ipc::core::channel::Gone;
 use ipc::platform::linux::channel::Channel;
@@ -21,6 +22,11 @@ const INHERITED_FD: &str = "MACHOPO_IPC_FD";
 
 const HAS_NONE: i32 = 9;
 const HAS_ONE: i32 = 10;
+
+/// Held by a test that has this process leave a descriptor open in
+/// whatever it starts, and by the one that looks at all its child has:
+/// a child started meanwhile by another thread has it too.
+static LEFT_OPEN: Mutex<()> = Mutex::new(());
 
 /// What this process has open, but for the three it starts with: each
 /// descriptor's number and what `/proc` says it is.
@@ -97,6 +103,7 @@ fn child() {
 
 #[test]
 fn a_child_has_its_end_and_nothing_else_of_its_hosts() {
+    let _none_left_open = LEFT_OPEN.lock().unwrap_or_else(PoisonError::into_inner);
     // What a host has open when it starts a child: other children's
     // ends, regions.
     let _other = Channel::pair().unwrap();
@@ -119,12 +126,13 @@ fn a_host_hears_its_child_go_while_what_started_it_is_kept() {
 /// What a child started with `fd` named as its end exits with; `fd` is
 /// left open in it.
 fn child_told_of(fd: Option<&OwnedFd>, named: Option<&str>) -> Option<i32> {
+    let _left_open = LEFT_OPEN.lock().unwrap_or_else(PoisonError::into_inner);
     let mut command = command("linux_channel::child", "any");
     command.stdin(Stdio::null());
     match (fd, named) {
         (Some(fd), _) => {
-            // For this child (and, harmlessly, any another test starts
-            // meanwhile).
+            // For this child, and any another test starts meanwhile: to
+            // those it is nothing, but for the one `LEFT_OPEN` keeps out.
             fcntl_setfd(fd.as_fd(), FdFlags::empty()).unwrap();
             command.env(INHERITED_FD, fd.as_raw_fd().to_string());
         }

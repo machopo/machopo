@@ -16,7 +16,7 @@
 | --- | --- | --- |
 | 串流的 body、有背壓的 data pipe | `renderer` 的 `fetch_stream.rs`，`ipc::data_pipe::Consumer` | 不讀就自然停下來；`Consumer` 交給 `Media` thread |
 | `Range` 請求和 `206` | `net` 的 `http.rs`（送 `Accept-Encoding: identity`）、`blob.rs` | 拖曳、停下來之後接下去 |
-| 兩個 child 之間的新通道 | `ipc` 的 `Link::channel_ends`（網頁到 GPU process 的那一條就是） | 聲音的通道：要加上 Browser 和它自己的 child 之間的 |
+| 再開一條通道 | `ipc` 的 `Link::channel_ends`（兩個 child 之間：網頁到 GPU process 的那一條）、`Link::channel_to_peer`（Browser 和它自己的 child 之間，1e 加的） | 聲音的通道 |
 | 共用的時鐘 | `ipc::TimeTicks`（Linux、macOS 是 `CLOCK_MONOTONIC`，Windows 是 QPC） | 「第幾個 frame 在什麼時間出喇叭」 |
 | DOM 往宿主的命令 | `dom` 的 `DomSink` | 元素給 player 的命令 |
 | 進行中的工作讓物件不被回收 | `ExecutionContext` 的 `xhrs`、`websockets` | 播放中的元素 |

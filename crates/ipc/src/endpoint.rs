@@ -1131,6 +1131,21 @@ impl<P: Platform> Link<P> {
         Some((ChannelEnd::new(attaching), ChannelEnd::new(plain)))
     }
 
+    /// Another channel between this end and its own peer, for what isn't
+    /// to wait behind what this one carries (nor be read by the thread
+    /// that reads it): this process's end, and the peer's, to be sent to
+    /// it in a message. This process's is the one that attaches handles
+    /// there, as on this channel. The two are apart from now on: either
+    /// may be over with the other going on. Only for the end that makes
+    /// regions; `None` when this platform makes none.
+    pub fn channel_to_peer(&self) -> Option<(P, ChannelEnd<P>)> {
+        // The end that attaches is made for whoever puts handles in the
+        // process of `other`'s peer: with this channel as both, that is
+        // this process.
+        let (ours, theirs) = self.channel_ends(self)?;
+        Some((ours.into_channel()?, theirs))
+    }
+
     /// Opens `lane`: the peer may ask for regions it writes and
     /// `reader`'s peer reads, for what it sends in the lane
     /// ([`send_in_lane`](Self::send_in_lane)). Only for the end that

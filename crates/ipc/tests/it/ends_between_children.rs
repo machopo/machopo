@@ -4,10 +4,12 @@
 //! regions both write their large bytes in, and opens pipes), and the
 //! other doesn't. The test is the host, and starts itself again as the
 //! children (this file's `child`, told what to be by an environment
-//! variable).
+//! variable). And a host talking to one child over a second channel, an
+//! end of which it keeps.
 //!
 //! Wherever a platform makes channels' ends; nothing here names one.
 
+use std::sync::mpsc;
 use std::thread;
 
 use bytes::Bytes;
@@ -313,6 +315,61 @@ fn connect(attaching: &Host, plain: &Host) {
     plain.link.send(0, &ToChild::Connect(to_plain)).unwrap();
 }
 
+/// What a host's end of a second channel to its child hears.
+#[derive(Debug, PartialEq)]
+enum Heard {
+    Said(Msg),
+    Over(Gone),
+}
+
+struct Hears(mpsc::Sender<Heard>);
+
+impl Handler<Channel> for Hears {
+    fn message(&mut self, mut message: Received<'_, Channel>) -> Result<(), BadMessage> {
+        let _ = self.0.send(Heard::Said(message.decode()?));
+        Ok(())
+    }
+
+    fn gone(&mut self, gone: Gone) {
+        let _ = self.0.send(Heard::Over(gone));
+    }
+}
+
+/// A second channel to a host's child, the child sent its end of it and
+/// this one read by a thread of its own.
+struct Second {
+    link: Link<Channel>,
+    heard: mpsc::Receiver<Heard>,
+    io: LoopHandle<Channel>,
+}
+
+impl Second {
+    fn to(host: &Host) -> Self {
+        let (ours, theirs) = host.link.channel_to_peer().unwrap();
+        let (link, endpoint) = endpoint::endpoint(ours, config(true));
+        let (hears, heard) = mpsc::channel();
+        let (io, handle) = IoLoop::new().unwrap();
+        handle.serve(endpoint, Hears(hears));
+        thread::spawn(move || io.run());
+        host.link.send(0, &ToChild::Connect(theirs)).unwrap();
+        Self {
+            link,
+            heard,
+            io: handle,
+        }
+    }
+
+    fn next(&self) -> Heard {
+        self.heard.recv_timeout(SOON).expect("the second channel's")
+    }
+}
+
+impl Drop for Second {
+    fn drop(&mut self) {
+        self.io.stop();
+    }
+}
+
 /// Waits for the host's channel to be over and its child to exit: what
 /// the child exited with.
 fn exit_code(host: Host) -> i32 {
@@ -427,4 +484,70 @@ fn a_child_cant_map_to_write_what_the_other_sends_it() {
     b.link.close();
     let _ = exit_code(a);
     assert_eq!(exit_code(b), 0);
+}
+
+#[test]
+fn a_host_talks_to_its_child_over_a_second_channel_beside_the_first() {
+    let host = start("plain");
+    let second = Second::to(&host);
+    second.link.send(0, &text("hello")).unwrap();
+    assert_eq!(second.next(), Heard::Said(text("echo hello")));
+    // Large bytes, there and back by regions the host makes, and a pipe:
+    // on Windows the host puts their handles in the child's process.
+    let body = Msg::Body(pattern(BODY_LEN, 1));
+    second.link.send(0, &body).unwrap();
+    assert_eq!(second.next(), Heard::Said(body));
+    let (mut source, consumer) = data_pipe::create(128 * KIB);
+    let pipe = second.link.open_pipe(consumer).unwrap();
+    second.link.send(0, &Msg::Stream { pipe }).unwrap();
+    source.try_write(pattern(10 * KIB, 2)).unwrap();
+    drop(source);
+    let piped = format!("pipe {} {}", 10 * KIB, sum(&pattern(10 * KIB, 2)));
+    assert_eq!(second.next(), Heard::Said(text(&piped)));
+    // The first goes on beside it, and once it is over.
+    host.link.send(0, &ToChild::Text("one".into())).unwrap();
+    assert_eq!(host.next(), (0, text("echo one")));
+    second.link.close();
+    assert_eq!(second.next(), Heard::Over(Gone::Closed));
+    assert_eq!(host.next(), (0, text("peer PeerClosed")));
+    host.link.send(0, &ToChild::Text("two".into())).unwrap();
+    assert_eq!(host.next(), (0, text("echo two")));
+    host.link.close();
+    assert_eq!(exit_code(host), 0);
+}
+
+#[test]
+fn a_child_gone_is_heard_on_the_second_channel_too() {
+    let mut host = start("plain");
+    let second = Second::to(&host);
+    second.link.send(0, &text("hello")).unwrap();
+    assert_eq!(second.next(), Heard::Said(text("echo hello")));
+    host.child.kill().unwrap();
+    assert_eq!(second.next(), Heard::Over(Gone::PeerClosed));
+    let (gone, _) = host.end();
+    assert_eq!(gone, Gone::PeerClosed);
+
+    // One that never read its end of it, wherever that was.
+    let mut deaf = start("deaf");
+    let second = Second::to(&deaf);
+    deaf.child.kill().unwrap();
+    deaf.child.wait().unwrap();
+    platform::child_gone(deaf.child.id());
+    assert_eq!(second.next(), Heard::Over(Gone::PeerClosed));
+    let _ = deaf.end();
+}
+
+#[test]
+fn a_handle_from_a_child_on_the_second_channel_closes_that_one_alone() {
+    let host = start("plain-handle");
+    let second = Second::to(&host);
+    assert_eq!(
+        second.next(),
+        Heard::Over(Gone::BadMessage(BadMessage::HandlesNotAllowed))
+    );
+    assert_eq!(host.next(), (0, text("rogue 21")));
+    host.link.send(0, &ToChild::Text("still".into())).unwrap();
+    assert_eq!(host.next(), (0, text("echo still")));
+    host.link.close();
+    assert_eq!(exit_code(host), 0);
 }

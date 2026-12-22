@@ -366,6 +366,55 @@ fn only_a_host_makes_ends_and_a_child_sends_none() {
 }
 
 #[test]
+fn a_host_has_another_channel_to_its_own_child_apart_from_the_first() {
+    let (to_a, a) = local::pair(None);
+    let (mut to_a, mut a) = (End::new(to_a, config(true)), End::new(a, config(false)));
+    let (ours, theirs) = to_a.link.channel_to_peer().unwrap();
+    to_a.link.send(0, &Msg::Connect(theirs)).unwrap();
+    let mut ours = End::new(ours, config(true));
+    // Said before the child has its end: there once it does.
+    ours.link.send(0, &Msg::Text("early".into())).unwrap();
+    settle_all(&mut [&mut to_a, &mut a]);
+    let mut theirs = a.connected(false);
+
+    // Both ways, by regions the host makes, as on the first.
+    ours.link.send(0, &Msg::Body(pattern(LARGE, 1))).unwrap();
+    settle_all(&mut [&mut ours, &mut theirs]);
+    theirs.link.send(0, &Msg::Body(pattern(LARGE, 2))).unwrap();
+    settle_all(&mut [&mut ours, &mut theirs]);
+    assert_eq!(theirs.kept.texts, ["early"]);
+    assert_eq!(theirs.kept.bodies, [pattern(LARGE, 1)]);
+    assert_eq!(ours.kept.bodies, [pattern(LARGE, 2)]);
+    assert!(ours.link.platform().created() > 0);
+    assert_eq!(theirs.link.platform().created(), 0);
+    // Nothing of it came over the first, which goes on without it.
+    drop(ours);
+    theirs.settle();
+    assert_eq!(theirs.gone, Some(Gone::PeerClosed));
+    to_a.link.send(0, &Msg::Text("still".into())).unwrap();
+    settle_all(&mut [&mut to_a, &mut a]);
+    assert_eq!(a.kept.texts, ["still"]);
+    assert!(a.kept.bodies.is_empty() && to_a.kept.bodies.is_empty());
+    assert_eq!((to_a.gone, a.gone), (None, None));
+
+    // And the other way round: the first over, the other goes on.
+    let (ours, theirs) = to_a.link.channel_to_peer().unwrap();
+    let mut ours = End::new(ours, config(true));
+    to_a.link.send(0, &Msg::Connect(theirs)).unwrap();
+    settle_all(&mut [&mut to_a, &mut a]);
+    let mut theirs = a.connected(false);
+    drop(to_a);
+    a.settle();
+    assert_eq!(a.gone, Some(Gone::PeerClosed));
+    theirs.link.send(0, &Msg::Text("on".into())).unwrap();
+    settle_all(&mut [&mut ours, &mut theirs]);
+    assert_eq!(ours.kept.texts, ["on"]);
+
+    // A child makes none.
+    assert!(theirs.link.channel_to_peer().is_none());
+}
+
+#[test]
 fn handles_that_arent_an_end_where_an_end_is_are_a_bad_message() {
     // A host that isn't ours: the message says its end is its handle,
     // which is a region; or is two handles.
