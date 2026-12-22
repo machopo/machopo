@@ -9,7 +9,7 @@ RFC 0260 第 1 段開始前要回答的四件事，看 `cpal` 0.18.2 能不能�
 - 麥克風有實體開關的（Framework 在螢幕上緣）要打開。關著時 `latency` 說「it is muted, or switched off」。
 - Windows：「設定 → 隱私權與安全性 → 麥克風」要允許傳統型應用程式使用麥克風。
 - 要有喇叭和麥克風，音量開到聽得到。沒有麥克風的只能跑 `devices` 和 `play`。
-- 量喇叭實際晚多少時，喇叭和麥克風都要是有線的或內建的：無線的傳輸時間會蓋掉要量的。同一支 USB 麥克風可以輪流插在三台上，比較好比。沒有內建喇叭的用有線耳機貼著麥克風，插在電腦的耳機孔；不要插在麥克風的耳機孔，它會直接播出麥克風收到的聲音。
+- 量喇叭實際晚多少時，喇叭要是有線的或內建的，麥克風要是有線的：無線的傳輸時間會蓋掉要量的，MacBook Air 的內建麥克風自己也晚了 30 ms。同一支 USB 麥克風可以輪流插在三台上，比較好比。沒有內建喇叭的用有線耳機貼著麥克風，插在電腦的耳機孔；不要插在麥克風的耳機孔，它會直接播出麥克風收到的聲音。
 
 **在 Linux 和 Windows 上照這個順序跑**（macOS 另外有條件 1）：`devices`、`latency` 的三個、`play`；Linux 再加條件 4。把每個指令印出來的整段貼進 `../progress.md` 的 1b（Linux）或 1c（Windows），連同日期、機器、系統版本、Linux 的音效服務（`pactl info` 的 Server Name），還有耳朵聽到的：有沒有斷、有沒有雜音。這兩台只動 `progress.md` 自己的那一節。
 
@@ -37,7 +37,7 @@ Windows 上換預設裝置時 `cpal` 回報 `StreamInvalidated`，`play` 照著�
 - **now + delay, one callback**：同上，只看那一次 callback。
 - **cpal's timestamps**：直接用 `cpal` 給的時刻。
 
-`latency` 分不開喇叭和麥克風各差多少。macOS 上用按鍵聲單獨量麥克風：
+`latency` 分不開喇叭和麥克風各差多少，所以用有線的 USB 麥克風（`--input` 給它的名稱）。macOS 上只有內建麥克風時，用按鍵聲單獨量它：
 
 ```
 swiftc -O macos_keys.swift -o /tmp/macos_keys
