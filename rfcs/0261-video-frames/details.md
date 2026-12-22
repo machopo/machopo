@@ -109,6 +109,28 @@ F 的 `VideoFrame` 給的：Y、U、V 各有寬、高和一行一行的 slice，
 
 Safari 的影片是系統的 layer，這三件事都在系統裡，原始碼看不到。讀的檔案除了上面的：Firefox 的 `RenderBufferTextureHost.cpp`、`TextureClientRecycleAllocator.{h,cpp}`、`FFmpegVideoDecoder.cpp`、`yuv.glsl`；Chromium 的 `raster_implementation.cc`、`mapped_memory.{h,cc}`、`shared_memory_limits.h`；WebKit 的 `CoordinatedPlatformLayerBufferVideo.cpp`；Servo 的 `render.rs`。
 
+### 照什麼時間挑哪一張
+
+2026-12-23 各自的 `main`：
+
+- **Chromium**：`VideoFrameSubmitter::OnBeginFrame` 把 `frame_time` 加一個到兩個間隔當成這個 frame 顯示的時段，`VideoRendererAlgorithm::Render` 挑。先算每一張該顯示幾次（cadence），偏太多時改挑蓋住這個時段最多的，再不行挑最近的。時間都是 `base::TimeTicks`。
+- **Firefox**：`WebRenderBridgeParent` 開始合成時讀 `TimeStamp::Now()`，`ImageComposite::ChooseImageIndex` 挑時間不晚於它的最後一張。選到的或下一張離合成的時間不到 1.5 ms 時，下一次把影片的時間往前或往後偏 1 ms（`UpdateBias`），註解的理由是抖動會讓很多張重複或跳過。每一張的時間是 `VideoSink` 用聲音的時鐘現在的位置和讀它的時刻換算的。
+
+一次交幾張、怎麼回報：
+
+- **Chromium** 排隊的都在 renderer（最多 24 張，`kAbsoluteMaxFrames`），一次只交一張；每部影片的 frame sink 各自收到每個 frame 顯示了沒有。
+- **Firefox** 桌面版把排隊的全部送去（`media.video-queue.send-to-compositor-size`；軟體解碼排隊的目標是 10 張，`media.video-queue.default-size`）。每張第一次合成時回報一次，同一次合成的照 process 併成一則（`ImageBridgeParent::NotifyImageComposites`），帶著那一張的號碼、它的時間和第一次合成的時刻。
+
+暫停時：
+
+- **Chromium** 停掉顯示的一方（`VideoRendererImpl::StopSink`），時間停了之後 `VideoRendererAlgorithm::Render` 一直回目前這一張。拖曳時清掉排隊的（`Flush`）。
+- **Firefox** 重送一份只有一張的清單（`VideoSink::SetPlaying`）：先跳過時鐘已經走過的，註解的理由是暫停時不要回到比正在顯示的早的一張。
+
+影片元素搬到別的文件時：
+
+- **Chromium** 丟掉播放器、從頭載入（`HTMLMediaElement::DidMoveToNewDocument`）。只有搬進、搬出自己開的 Document Picture-in-Picture 視窗時留著播放器（`ShouldReusePlayer`），把影片的 frame sink 改接到新的視窗。
+- **Firefox** 的畫面走 `ImageBridge`，一個 process 一條，不綁在頁面上。元素會不會接著播沒有查。
+
 ## 沒選的做法
 
 四項都定了，是 `README.md` 的第 2 到 5 條。
@@ -129,7 +151,7 @@ Safari 的影片是系統的 layer，這三件事都在系統裡，原始碼看�
 - Chrome、Firefox 和 Safari 換畫面都不經過頁面的 compositor；WebKit 的 GTK、WPE 版像 A。Chrome 從 A 換成 B，寫下的理由是 Picture-in-Picture 和省電，不是卡頓；它的 raster 不在 compositor thread 上，machopo 的在，A 的弱點對 machopo 更大。
 - C 有 B 的好處，沒有 B 最大的一塊：影片的編號只在自己的 frame sink 裡有意義，和 shared image 的號碼一樣檢查，不用 Browser 授權。
 - Viz 每次都整個重畫（沒有用 `damage_rect`），影片換了只要設 `needs_draw`，不用另外算哪裡髒了。
-- 還沒有把握的，第 2 段開始時定：Viz 照什麼時鐘挑（`ipc::TimeTicks` 可以跨 process 比，headless 的 `frame_time` 是假的）；一次送幾張；拖曳、暫停時怎麼取消已經送的；影片在畫面外時怎麼讓播放流程停下來。
+- 那時還沒有把握的，第 2 段開始時定了（第 10 到 13 條）：Viz 照什麼時鐘挑、一次送幾張、怎麼取消已經送的、換了 frame sink 怎麼辦。
 - 播放流程看到的介面和 A 不同（把接下來的幾張交出去，不是等人來問），所以 A 之後換成 C 時 V 要跟著改；A 換成 B 不用。
 
 ### 2. 什麼時候換成 RGB

@@ -9,7 +9,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1 Viz 畫得出 YUV | 🚧 Windows 上做完，macOS、Linux 還沒跑 | |
-| 2 照時間換畫面 | 還沒開始（先決定 `README.md` 的「待決定」） | |
+| 2 照時間換畫面 | 還沒開始（要決定的都定了：`README.md` 的第 10 到 13 條） | |
 
 ## 驗收
 
@@ -38,7 +38,7 @@
 
 **第 2 步要再看的**
 
-- `MAX_VIDEO_STREAMS`（1,024）是先給的數字。
+- `MAX_VIDEO_STREAMS`（1,024）是第 1 步先給的數字；第 2 步照用（`README.md` 的第 11 條）。
 - 影片的 texture 池和 tile 的分開，放完之後最多還留 32 MB，沒有閒置逾時。
 - 還沒有人在 renderer 裡叫 `create_video`：`media_ffmpeg` 的畫面在 V 才接上。
 
