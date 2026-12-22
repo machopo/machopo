@@ -189,7 +189,7 @@ macOS 上依序做（已決定的事項第 1 條）；每個階段開始前只�
    - **7a 不分平台的部分在 Windows 上跑過**：第 1、2、5 階段的測試（`cargo test`、情境、reftest、相關的 WPT、process 邊界的壓力測試）兩種模式都跑，只在 Windows 上壞的修掉；watchdog 在 Windows 上看機器睡過沒有（第 84 條）。
    - **7b Windows 交畫面的原型**：兩條路（`details.md` 的「Windows 的交畫面」）：(A) GPU process 自己的子視窗、Browser `SetParent`；(B) Browser 留著 DirectComposition 的樹、把 composition surface 的 handle 交給 GPU process 建 swap chain。先做 B，之後也做了 A 來比（第 88、89 條），選 B。回答跨 process 顯示不顯示得出來、改大小、延遲和 CPU、輸入落在哪裡、只有 CPU 的 adapter（WARP）行不行、sandbox 要放行什麼；做完定 7c 的做法。
    - **7c Windows 的視窗**：先把 thread 模式改成畫在 composition surface 的 handle 上（現在的預設，量過不比較差才往下），再接 `--gpu-process` 的交畫面和 VSync（第 90 到 92 條）。
-   - **7d Windows 的 GPU process 的 sandbox**：`sunaba` 要一種比 renderer 鬆的 policy（GPU 的驅動要 win32k 和不是 Microsoft 簽的 DLL），和 machopo 的清單、環境變數分兩段，開始時再排；GPU process 手上每個 renderer 的 process handle（第 3 條的代價）在這一段重看。
+   - **7d Windows 的 GPU process 的 sandbox**：和 renderer 一樣緊、只多放行 win32k，建好 device 才降（第 94 到 97 條）。分兩段（第 98 條）：7d1 `sunaba` 讓別的 thread 在降之前也有第一條 thread 的 token；7d2 machopo 的 policy、環境的清單、測試。
    - **7e Windows 的預設換過來**：視窗的退回 thread 模式、`test.py scenarios --window` 用 process 模式、重跑和量測、整個第 7 階段的檢查。
 
 第 3 到 5 階段的順序可以在第 2 階段做完時重排（例如重開先於 sandbox）。
@@ -378,6 +378,16 @@ RFC 0245 的 `../0245-gpu-process-roadmap/details.md` 讀了三家的原始碼�
 
 93. **Windows 的視窗的內容有沒有真的上螢幕自動測，在 `test.py scenarios --window` 裡讀視窗的內容比對**（2026-12-22，7c；第 31 條在 Windows 上不照 macOS）：情境的截圖是 GPU 畫完讀回來的，樹沒掛好、新的 surface 沒換上時照樣對。Windows 上 `PrintWindow`（`PW_CLIENTONLY | PW_RENDERFULLCONTENT`）不用權限就讀得到視窗裡 DirectComposition 顯示的內容，視窗被遮住一部分也行；Chromium 的測試也這樣讀（`ui/gl/test/gl_test_helper.cc` 的 `GLTestHelper::ReadBackWindow`，2026-12-22 讀的），第 31 條的困難（錄製螢幕的權限）在 Windows 上沒有。查：開起來和改大小之後內容的位置和大小對；GPU process 結束後舊畫面留著、不變黑，再換成新的；device 遺失之後接著畫；兩種模式都跑。用滑鼠拖視窗邊順不順、有沒有閃照舊請人看一次。開始前試過：thread 模式、1050×750，讀一次約 7 ms，和螢幕上只差 62 個像素（圓角）。不選照 macOS 每次改到時靠人看：重開時換畫面只有約半秒，看不準，漏看了沒有東西會發現。代價：`PW_RENDERFULLCONTENT` 不在微軟的文件裡（只有測試用）；要螢幕和 GPU，只在開發機上跑（CI 沒有 Windows）。
 
+94. **Windows 的 GPU process 關得和 renderer 一樣緊，只多放行 win32k**（2026-12-22，7d；`details.md` 的「Windows 的 GPU process 的 sandbox」）：啟動時就在自己的 AppContainer（沒有任何 capability）、lockdown 的 token、一個只有它的 job（每一種 UI 的限制），建好 device 和視窗的 presenter 之後降到 Untrusted、放掉一開始的 token；之後不能開檔案、不能連網路、開不了別的 process。和 renderer 的 policy 只差 win32k（驅動要；放行它時 `sunaba` 把 process 留在使用者的 desktop）。先建 device 再降的理由和 Linux 的第 73 條一樣，Chromium 也是（`LowerToken` 在 GL 的初始化之後）：先降的話找不到 GPU；renderer 的通道降了才讀。開始前寫了一個小程式試（`prototype/windows-gpu-sandbox/`，RX 7900 XTX 和 WARP）：降了之後編 pipeline、畫、在 handle 上建 swap chain、改大小都行，連在同一個 process 裡重建 device 也行。理由：比 Chromium 和 Firefox 都緊，`sunaba` 要加的只有一樣（讓建 device 的 `CrGpuMain` 也拿得到一開始的 token，它現在只在第一條 thread 上）。不選照 Chromium（token 是 `USER_LIMITED`、integrity 是 Low、沒有 AppContainer，Firefox 也是）：給所有使用者讀的檔案照樣讀得到，`sunaba` 要多寫一整種 token；好處是各家的驅動都有人跑過。Chromium 的註解說比 `USER_LIMITED` 再緊一級 DirectX 就壞掉，它說的是從頭到尾都那麼緊【推論】，這裡先用鬆的建好 device。代價：NVIDIA 和 Intel 的驅動沒有試過，沒有看到別的瀏覽器這樣關 GPU process；起不來時再補 Chromium 的那一級（「之後的可能」），7e 換預設之前找一台有它們的機器跑那個小程式。
+
+95. **Windows 的 GPU process 從啟動就只載入微軟簽的 DLL**（2026-12-22，7d）：和 renderer 同一個 mitigation，`--allow-third-party-modules` 一起放行兩種 process。別的軟體塞進每個 process 的 DLL 從頭到尾都進不來。AMD 的驅動過得了：檔案裡的簽章是 AMD 自己的，但整包驅動的 catalog 是微軟的 WHQL 簽的，Windows 認它；NVIDIA 和 Intel 正式發行的驅動也有這種 catalog【推論】。驅動被擋的話找不到 GPU、改用 WARP 畫，很慢而只有一行 info：在 sandbox 裡找不到 GPU 時多記一行 warning，說可能的原因和那個開關。不選建好 device 才擋（Chromium 的 `SetDelayedProcessMitigations`）：降了之後本來就載入不了任何新的 DLL，所以差別只在那之前，那時進來的別人的 DLL 會一直留著。不選不擋（Firefox）。代價：沒有微軟簽章的驅動要使用者自己加開關。
+
+96. **Windows 的 GPU process 照舊拿著每個 renderer 的 process handle，在做 WebGL 或 WebGPU 之前一定要收回**（2026-12-22，7d；第 13 條的代價）：它用那個 handle 把 region 放進 renderer，只有 `PROCESS_DUP_HANDLE` 的 handle 也換得到對方的全部權限（RFC 0246 第 4 條），在第 94 條的 sandbox 裡試過也一樣。所以 Windows 上被攻破的 GPU process 能完全控制每個 renderer，讀到所有開著的網站的資料；macOS 和 Linux 沒有這一條。先留著的理由：比 Viz 在 Browser 裡（被攻破就是全部）已經好很多；現在 GPU process 從 renderer 收的只有 frame 和 tile，有了 WebGL 或 WebGPU 之後網頁能直接給它繪圖指令，所以期限訂在那之前。寫進 `docs/limitations.md`。收回的做法是由 Browser 代為複製（Chromium 的 broker）：要改 `ipc` 的核心、它的 soundness 和 fuzzer，自己一段。不選這一段就收：上面的大小，會和 sandbox 混在一起審。不選連線時由 Browser 一次給固定的幾塊、之後不加：不夠時像素走訊息複製，沒有量過會慢多少。
+
+97. **Windows 上 GPU process 進了 sandbox 之後 device 遺失，換一個新的 GPU process，不在原地重建**（2026-12-22，7d；和 Linux 一樣，`WgpuRenderer::make_no_device_again`）：降了之後載入不了新的 DLL，驅動能不能重建看哪一家；新的 process 從頭載入，一定載得到。Chromium 在 Windows 上也是：`gpu/config/gpu_driver_bug_list.json` 的第 17 條（`os` 是 win，沒有別的條件）開 `exit_on_context_lost`，說明是有些驅動在 GPU process 的 sandbox 裡重設不了 D3D 的 device（2026-12-22 讀的）。不選先在原地重建、不行才換：這台上可以，也比較快，但別家的驅動不一定，還可能找不到 GPU 而退到 WARP、之後一直很慢。代價：視窗停在舊畫面約 0.67 秒，不是約 0.15 秒（7c 量的，沒有 sandbox）；算一次當掉，5 分鐘內第 3 次不再開（第 41 條）。`--no-sandbox` 時照舊在原地重建。
+
+98. **第 7d 段分兩段，其他照前面定過的**（2026-12-22）：**7d1 `sunaba`**：同一個 process 的別的 thread 在降之前也拿得到第一條 thread 的 token（host 把它的 handle 和其他要繼承的一起給 child；試過 child 自己從 thread 上開不出來）。同一時間只有一條 thread 有它：從第一條 thread 拿走、交給另一條，由拿到的那條降（`sunaba::windows::InitialToken`）；它的測試和三個平台的 CI；push 和發版前先問使用者，發版由人做。**7d2 machopo**：`gpu_sandbox` 的 Windows 的 policy、`CrGpuMain` 拿 token、建好 device 才降（`GpuSandbox::OnceDeviceMade`）、環境的清單、probe 的測試、文件和整段的檢查。照前面定過的：環境變數只給清單上的（第 36、77 條，加哪些實作時量）；進了之後不開檔案，D3D 和驅動的 shader 快取也是（第 74 條；少了多少實作時量）；trace 的檔案由 Browser 開好交過去（和 Windows 的 renderer 一樣）；進不了時以 5 結束，沒有只關 GPU 的 sandbox 的開關（第 37 條）；不限制記憶體（Chromium 給 1 TB，等於沒有）。
+
 繼承 RFC 0245 的：切法照 Chromium（第 1 條）、renderer 直連而 GPU process 是能附 handle 的一端（第 3 條）、三種執行的組合（第 4 條）、Browser 不信任 GPU process 的位元組（第 5 條）。
 
 ## 待決定
@@ -410,7 +420,9 @@ RFC 0245 的 `../0245-gpu-process-roadmap/details.md` 讀了三家的原始碼�
 
 **第 7c 段（Windows 的視窗）**：都定了（已決定的事項第 90 到 93 條）。
 
-**第 7d、7e 段（Windows）**：sandbox 的 token、job、integrity 和 `sunaba` 的新 policy、環境變數的清單、renderer 的 process handle（7d）、視窗的退路和量測（7e），每一段開始時定那一段的（RFC 0245 的 `../0245-gpu-process-roadmap/roadmap.md` 的 G2 那幾條）。
+**第 7d 段（Windows 的 GPU process 的 sandbox）**：都定了（已決定的事項第 94 到 98 條）。
+
+**第 7e 段（Windows 的預設換過來）**：視窗的退路和量測，在有 NVIDIA 或 Intel 的 GPU 的機器上試 sandbox（第 94 條），開始時定（RFC 0245 的 `../0245-gpu-process-roadmap/roadmap.md` 的 G2 那幾條）。
 
 **Linux 的階段**：都定了。先記下來的 X11 的視窗和缺協定的 Wayland compositor 在預設換過來時怎麼辦，6f 定了：不開視窗（第 79 條）。
 
@@ -426,6 +438,7 @@ RFC 0245 的 `../0245-gpu-process-roadmap/details.md` 讀了三家的原始碼�
 - Wayland 上改大小時等新大小的 frame 到了才回 `ack_configure`（Chromium 的做法；已決定的事項第 71 條不做）：用手拖視窗時看得出邊緣露出底色時。
 - Wayland 上 GPU process 在 CPU 上等畫完才送（已決定的事項第 66 條不做）：kernel 6.0 以下、或驅動匯不出 sync_file，又要用 process 模式的視窗時。6b 量到每個 frame 多約 1 ms。
 - winit 不編 X11 的部分（只開它的 Wayland 的 feature）：已決定的事項第 79 條之後 Linux 的視窗只開在 Wayland 上，X11 的那些 crate 用不到；改依賴，影響的範圍比較大，6f 不做。
+- Windows 的 GPU process 的 sandbox 多一種照 Chromium 的（`USER_LIMITED`、Low、沒有 AppContainer；已決定的事項第 94 條沒選的）：有驅動在現在這種裡起不來時。
 - Windows 的 watchdog 在被看著的 thread 沒拿到 CPU 時間時多等（Chromium 的 `WatchedThreadNeedsMoreThreadTime`；已決定的事項第 85 條不做）：在很忙的 Windows 機器上看到 GPU process 被誤殺時。
 - GPU raster、WebGPU、WebGL、video：在 GPU process 裡執行 renderer 送來的指令（RFC 0245 的 `../0245-gpu-process-roadmap/details.md` 的「路線圖之後的功能」）。
 - thread 模式也每次序列化（照 Chromium 和 Firefox）：三個平台的預設都是 GPU process 之後，thread 模式不再是每個 frame 都走的路（已決定的事項第 6 條）。

@@ -56,3 +56,10 @@
   - 量測用的 log（`viz_platform::windows::proto`，兩種模式都有）：`PROTO_PRESENTS`（每 240 個 present：間隔；從 present 到 DWM 顯示它的 vblank 多久，讀 swap chain 的 `GetFrameStatistics`）、`PROTO_TICK`（tick 到 Viz 多久）、`PROTO_RESIZE`（`asked`、`resized`、`presented`）。
 - 不照規則寫的（重寫時要做的）：沒有測試和 mutation test；`unsafe` 沒有寫進 soundness 的文件；handle 沒有經過 `ipc`；`SurfaceHost` 是一個 static；Browser 照樣為視窗建 wgpu 的 instance 和一個沒用到的 surface；沒有退回 thread 模式；GPU process 沒有 sandbox。
 - `windows.py`：開視窗量，螢幕上實際顯示的用 GDI 抓。環境變數 `MODES` 選模式（預設 `thread,B,A`）。A 要先 `manifest`（每次編完把 manifest 放進 `target/debug/machopo.exe`）。`layer`（第二層）、`edges`（放大時露出來的邊）、`stuck`（暫停 GPU process）、`show`（每種模式截一張）、`measure`（CPU、`PROTO_PRESENTS`、叫網頁換顏色到螢幕上變色多久）、`resize`、`restart`（結束 GPU process 兩次）、`lost`（`about:gpulost` 兩次）。`python3 rfcs/0250-gpu-process/prototype/windows.py measure 3 12 60`；後面加 `MACHOPO_GPU_ADAPTER=cpu` 就是 WARP。
+
+## 第 7d 段的試驗：Windows 的 sandbox
+
+`windows-gpu-sandbox/`：一個小程式，照 `sunaba` 的 policy 啟動自己，試 GPU process 要做的事行不行（2026-12-22；結果在 `details.md` 的「Windows 的 GPU process 的 sandbox」）。不是 machopo，不用先編它，拿到別台機器（NVIDIA、Intel）上也能跑。
+
+- 用 `sunaba` 0.1.4（把第一條 thread 的 token 交給別的 thread：`InitialToken`）；它發版之前用 `[patch.crates-io]` 指到它的 checkout。開始前試的那一次 `sunaba` 還沒有這個，是在它裡面多複製一個 handle 試的，結果一樣。
+- `cargo run --release -- ac-signed thread-token gpu` 是 7d 要做的樣子：每一步印 `ok` 或 `FAIL`，最後三行要是 `can't`。`ac-signed late warp` 是 WARP，`none late gpu` 是沒有 sandbox 的對照；其他的在 `main.rs` 最上面。

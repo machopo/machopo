@@ -31,7 +31,8 @@
 | 7b Windows 交畫面的原型 | ✅ | 2026-12-22 |
 | 7c1 Windows 的視窗：thread 模式畫在 composition surface 的 handle 上 | ✅ | 2026-12-22 |
 | 7c2 Windows 的視窗：GPU process 的交畫面和 VSync | ✅ | 2026-12-22 |
-| 7d Windows 的 GPU process 的 sandbox | | |
+| 7d1 `sunaba` 把第一條 thread 的 token 交給別的 thread | push 了，CI 過了，還沒發版（`sunaba` 0.1.4） | |
+| 7d2 Windows 的 GPU process 的 sandbox | | |
 | 7e Windows 的預設換過來 | | |
 
 ## 驗收
@@ -1321,3 +1322,17 @@ Browser 每啟動一個 GPU process 就從 `SurfaceHost` 拿新的一對 surface
 - Linux 和 macOS 的程式有改到（`GpuPresentation::connect` 的回傳、`GpuInit` 的欄位、`viz_main` 的 `WindowOutput`），在這台機器上編不了，沒有編過。
 
 **人看的**（2026-12-22）：`machopo --gpu-process` 開著 `about:demo`，用滑鼠拖視窗的角放大縮小：順，沒有問題。那次的 log：VSync 是轉送的、用的是 RX 7900 XTX、沒有警告，GPU process 自己以 0 結束。
+
+### 第 7d 段（2026-12-22，同第 7b 段的機器）
+
+開始時定的：已決定的事項第 94 到 98 條；開始前的試驗在 `details.md` 的「Windows 的 GPU process 的 sandbox」。
+
+#### 7d1 `sunaba`
+
+`Policy::hand_over_initial_token()`：host 多給 child 一個第一條 thread 的 token 的 handle（可繼承的複本，只在啟動那一次），值放在環境變數 `SUNABA_INITIAL_TOKEN`。child 的第一條 thread `InitialToken::take()`（自己當場放掉），交給另一條 thread，那條 `give_to_this_thread()`（handle 當場關掉）、做完要做的、`lower()`。拿著它的型別不是 `Send`，丟掉時那條 thread 也放掉；別的 thread 呼叫 `lower()`、不是第一條的 thread 呼叫 `take()` 都是錯誤；沒拿的由 `lower()` 關掉。沒有開這個選項的 policy 和之前一樣，machopo 的 renderer 不開。
+
+- 新的測試 3 個（`tests/it/windows.rs` 的 `initial_token`）：只有拿到的那條 thread 讀得到系統的檔案，降了或放掉之後都讀不到；上面的錯誤；降了之後沒有 token 的 handle（從外面數，沒降的有 1 個）。
+- **mutation test**：13 條，都抓到（spec 在 `mutants-stage7d1.toml`）。測不到的寫在它的 `docs/testing.md`：放不掉 token 時結束 process，和複製不了 handle 時不啟動。
+- `sunaba` 的檢查在 Windows 上都過（`cargo test` 和 clippy 帶與不帶預設 feature、`cargo fmt --check`、`sanity.py` 三項、`cargo doc`）；push 之後（`a730730`）它的 CI 三個平台都過（Windows 是 `windows-latest`）。
+- `prototype/windows-gpu-sandbox/` 改成用這個，`ac-signed thread-token gpu` 每一步都行。
+- machopo 換成它（暫時的 `[patch]`，`Cargo.lock` 已還原）：`cargo test -p ipc` 332 個、`shell` 的整合測試 1,129 個都過。第一次跑時 `Cargo.lock` 還釘著 0.1.3、`[patch]` 沒有生效，看到 cargo 的警告後重跑的。發版之後更新 `Cargo.lock` 要注意：`cargo update -p sunaba` 會順便把別的 crate 依賴的 `windows-sys` 從 0.61.2 改成舊版，只留 `sunaba` 那幾行。

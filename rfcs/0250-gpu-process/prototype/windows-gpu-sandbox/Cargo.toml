@@ -1,0 +1,24 @@
+# PROTOTYPE (not merged): see main.rs.
+[workspace]
+
+[package]
+name = "windows-gpu-sandbox"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "windows-gpu-sandbox"
+path = "main.rs"
+
+[dependencies]
+pollster = "1"
+sunaba = "0.1.4"
+wgpu = "=30.0.1"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
+    "Win32_Networking_WinSock",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }

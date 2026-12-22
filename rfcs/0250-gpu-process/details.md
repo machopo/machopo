@@ -350,9 +350,34 @@ A 之下 dmabuf 從哪裡來：
 
 沒有試的：用滑鼠真的拖視窗的邊（量的是 `Browser.setWindowBounds` 一步一步改）；多螢幕、不同的更新率；退回 thread 模式（樹已經在 Browser，一個視窗的同一層只能有一個 target，所以 presenter 要接手現有的樹，不能再建一棵）；GPU process 在 sandbox 裡（7d）。原型裡 handle 是 GPU process 用 `OpenProcess` 加 `DuplicateHandle` 從 Browser 拿的，正式做時由 Browser 經過 `ipc` 交。
 
-### Windows 的 GPU process 的 sandbox（7d 開始前先記下的）
+### Windows 的 GPU process 的 sandbox
 
-2026-12-22 讀的，7d 開始時再逐條定。Chromium（`content/browser/gpu/gpu_process_host.cc` 的 `GpuSandboxedProcessLauncherDelegate`、`sandbox/policy/win/sandbox_win.cc`）：token 是 `USER_RESTRICTED_SAME_ACCESS` 到 `USER_LIMITED`（註解說更緊的 `USER_RESTRICTED` 會讓 DirectX 和 OpenGL 都壞掉）；job 是 `kLimitedUser`，UI 的限制只有 `SYSTEMPARAMETERS`、`DESKTOP`、`EXITWINDOWS`、`DISPLAYSETTINGS` 四種（不擋別的 process 的視窗 handle）；integrity 是 Low；不用預設的 policy（`DisableDefaultPolicy` 回 true），留在互動的 desktop；win32k 不擋（只有 renderer 擋）；沒有 AppContainer（`IsAppContainerEnabledForSandbox` 對 GPU 回 false）；只載入 Microsoft 簽的 DLL 是啟動之後才加的，`--allow-third-party-modules` 時不加。Firefox 的 `security.sandbox.gpu.level` 在 Windows 上預設是 2（`modules/libpref/init/StaticPrefList.yaml`，讀的）；每一級的 token 和 job（`security/sandbox/win/src/sandboxbroker/sandboxBroker.cpp` 的 `SetSecurityLevelForGPUProcess`）沒有逐字讀到。`sunaba` 現在的 Windows policy 只有 renderer 那一種（AppContainer、lockdown 的 token、擋 win32k、每一種 UI 的限制、另一個 desktop、降到 Untrusted），GPU process 要比它鬆的一種。
+2026-12-22 讀 GitHub 上 Chromium 和 Firefox 的 main。
+
+| | Chromium | Firefox（`security.sandbox.gpu.level` 是 2，Windows 的預設） | machopo（已決定的事項第 94 到 97 條） |
+| --- | --- | --- | --- |
+| 在哪裡 | `gpu_process_host.cc` 的 `GpuSandboxedProcessLauncherDelegate`、`sandbox/policy/win/sandbox_win.cc` | `sandboxBroker.cpp` 的 `SetSecurityLevelForGPUProcess` | `shell` 的 `gpu_sandbox`、`sunaba` |
+| token | `USER_RESTRICTED_SAME_ACCESS` 到 `USER_LIMITED`（只剩給 Users、Everyone、Restricted、這次登入的） | 一樣 | 一樣開始，到 lockdown（只剩給 null SID 的，也就是沒有） |
+| AppContainer | 沒有（舊版有過實驗的開關 `kGpuAppContainer`，預設關著，只從搜尋結果看到，為什麼拿掉沒有查到） | 沒有 | 有，沒有 capability |
+| integrity | Low（桌面不給 Low 時啟動後才降） | Low | Low，建好 device 之後 Untrusted |
+| job 的 UI 限制 | 放行 `SYSTEMPARAMETERS`、`DESKTOP`、`EXITWINDOWS`、`DISPLAYSETTINGS`；記憶體上限 1 TB | 再放行 `HANDLES`、`GLOBALATOMS` | 全部限制，沒有記憶體上限 |
+| win32k、desktop | 放行；使用者的 desktop | 一樣 | 一樣 |
+| 只載入微軟簽的 DLL | 降的時候才開（`SetDelayedProcessMitigations` 的 `FORCE_MS_SIGNED_BINS`；`--allow-third-party-modules` 時不開） | 不開 | 從啟動就開 |
+| 什麼時候降 | GL 的 display 和 offscreen surface 建好之後（`gpu_init.cc` 的 `InitializeAndStartSandbox`、`gpu_main.cc` 的 `StartSandboxWindows`），DirectComposition 的 device 在那之後 | 沒有讀 | device 和視窗的 presenter 建好之後 |
+| shader 快取 | 由 Browser 給的檔案【推論：`PersistentCacheSandboxedFileFactory` 的名字】 | 放行 profile 的 `shader-cache` 和 Intel 的快取目錄 | 進了之後不開 |
+
+Chromium 的註解：到 `USER_LIMITED` 為止，再緊一級（`USER_RESTRICTED`）DirectX 和 OpenGL 都會壞。
+
+**開始前的試驗**（`prototype/windows-gpu-sandbox/`，Windows 11 Home build 26300、RX 7900 XTX、driver 32.0.32031.5009）：一個小程式照 `sunaba` 的 policy 啟動自己，用 wgpu 的 DX12 做 GPU process 會做的事。不是 machopo，沒有它的 thread、通道和 watchdog。
+
+1. renderer 的 policy 加 win32k，建好 device、畫了幾個 frame 之後降：之後編新的 pipeline、畫、讀回來、swap chain 改大小、在另一個 handle 上建 swap chain 都行，AMD 和 WARP 都是。同一個 process 裡再建一個 device 也行（驅動的 DLL 已經載入了）。
+2. 降了之後讀不到 `C:\Windows\win.ini` 和自己旁邊的檔案，寫不進暫存目錄，socket 用不了（Winsock 載入不了）。
+3. 先降再建 device：找不到 GPU，連 WARP 都沒有。不放行 win32k：process 起不來（`0xC0000142`）。
+4. 只載入微軟簽的 DLL 時一樣，載入的 DLL 和不擋時逐個相同（這台沒有別的軟體塞 DLL）。`amdxc64.dll` 檔案裡的簽章是 AMD 的，catalog 的是 Microsoft Windows Hardware Compatibility Publisher。
+5. 在別的 thread 上建 device：找不到 GPU，因為一開始的 token 只在第一條 thread 上。那條 thread 自己 `OpenThreadToken` 被拒；啟動它的 process 把 token 的 handle 複製過去、別的 thread `SetThreadToken` 之後就行。
+6. 建 device 的時間：在 sandbox 裡 162 到 178 ms，沒有 policy 時約 590 到 640 ms，為什麼沒有查。
+7. 降了之後拿著別的 process 的 `PROCESS_DUP_HANDLE` 照樣放得進 section，也照樣換得到它的全部權限（第 96 條）。
+8. 降了之後才第一次用 `DCompositionWaitForCompositorClock`：`dcomp.dll` 載入不了。VSync 在 Browser（第 90 條），所以沒有影響。
 
 ## VSync
 
