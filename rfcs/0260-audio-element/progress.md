@@ -11,7 +11,7 @@
 | 1c `cpal` 的原型：Windows | 完成：能用，換裝置時一定要重開（喇叭的誤差 `<video>` 之前再量，要有線的喇叭或耳機） | 2026-12-22 |
 | 1d 「要了才給」的原型 | 完成，40 ms 一段：Linux 來得及；macOS 來得及，核心剛好佔滿時餘裕很少；Windows 最忙時來不及，提高優先權就來得及。已決定的事項第 6 條因此改成 Windows 和 macOS 在第 1 段就提高 | 2026-12-23 |
 | 1e `ipc`：Browser 和它自己的 child 之間再開一條通道（三個平台） | Linux 完成（`Link::channel_to_peer`）；macOS、Windows 編得過，測試還沒在上面跑 | |
-| 1f `protocol` 的訊息；`audio` crate：混音、聲道、取樣率、假的裝置、時鐘 | | |
+| 1f `protocol` 的訊息；`audio` crate：混音、聲道、取樣率、假的裝置、時鐘 | 完成，還沒有接到 `browser` | 2026-12-23 |
 | 1g `audio` 的 `cpal` 裝置：重開、換裝置、睡眠 | | |
 | 1h 接起來：renderer 的聲音的 thread、`browser`、上限、`--disable-audio-output`、提高優先權（Windows、macOS） | | |
 | 2 播得出來（MP3、WAV） | | |
@@ -24,6 +24,7 @@
 | 項目 | 怎麼驗證 |
 | --- | --- |
 | 原型的四個條件 | `prototype/README.md` 的指令，三個平台 |
+| 混音、每一種聲道數、轉取樣率、暫停、拖曳、音量、答得太晚、名額、壞的請求 | `cargo test -p audio`；`cargo test -p protocol --lib audio` |
 | Browser 要了，renderer 40 ms 之內答得出來 | `pull-prototype/README.md` 的指令，三個平台；1h 之後在 Windows 和 macOS 上用 machopo 自己再量（有 sandbox、真的解碼、優先權提高） |
 
 ## 做過的檢查
@@ -227,3 +228,22 @@ own process  critical  40 ms    0.516   1.124   3.362      0 of   500      3.201
 - Miri 只跑了 `end_in_message` 那一組（11 個，都過）：整套在 10 分鐘的上限內沒跑完，到那裡為止都過。fuzz 沒有跑：收訊息的檢查沒有改。
 - mutation：child 也開得了、給對方的是另一條通道的一端，都抓到。兩端對調在 Linux 上抓不到，是等價的（兩端都是一樣的 socket）；Windows 上能附的那一端多帶一個 process handle，才分得出來。
 - **修了一個早就不穩定的測試**：Linux 的 `a_child_has_its_end_and_nothing_else_of_its_hosts`。同一個檔案的另一個測試暫時讓 fd 可以被繼承，剛好那時啟動的 child 會多拿到一個。只挑名字有 `end` 的測試重複跑，改之前 1,500 次有 28 次失敗（還沒有這一步的程式），改之後 3,000 次都過，整套另外跑 300 次也都過。`ipc` 本身沒有問題：它是 fork 之後在 child 裡才讓 fd 可以繼承。
+
+### 1f 訊息和 `audio` crate
+
+2026-12-23，Linux。
+
+- `cargo test -p audio` 33 個、`cargo test -p protocol` 都過；整套 `audio` 的測試 40 份同時跑、共 1,000 次，沒有失敗。clippy 在三個平台的 target 都過，macOS 和 Windows 上還沒有跑測試（程式裡沒有平台專屬的部分，1g 時一起跑）。
+- **轉取樣率的品質**：純音，8 到 192 kHz 的八種來源轉成 48、44.1、16 kHz，強度差不到 0.05 dB，多出來的都低於 −95 dB；輸出放不下的頻率低於 −80 dB。
+- **成本**（真的混音 thread、假的裝置，輸出 48 kHz，Linux 的筆電，每種量 6 秒，都沒有斷音）：
+
+  | 同時播的 | 混音的 thread 用掉一個核心的 |
+  | --- | --- |
+  | 1 條，44.1 kHz | 1.2% |
+  | 256 條，48 kHz（不用轉） | 12% |
+  | 256 條，44.1 kHz | 52% |
+  | 256 條，44.1 kHz，5.1 | 53% |
+  | 256 條，192 kHz | 80% |
+
+- mutation：74 條，抓到 73 條（其中兩條是測試卡住）。沒抓到的一條是等價的：等名額的 stream 也算「有東西在播」；有 stream 在等時，一定有別的在播。第一次跑漏掉 7 條：5 條補了測試（關掉時淡出、混完馬上要、`Play` 叫醒 thread、裝置停了再開、轉取樣率的緩衝不會一直長），2 條是多餘的程式，刪掉了（權重每一列再正規化、停裝置之前看淡出的尾巴）。
+- 寫測試時找到的：斷音之後只多要了一段而不是兩段，因為轉取樣率留著等後面的那 32 個 frame 被當成還有一段。改成只算不用等也放得出來的。

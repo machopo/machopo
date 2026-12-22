@@ -283,7 +283,7 @@ RENDERER_SIDE = {
 # What they must not depend on: the browser's side.
 # `ui` too: the renderer draws its own way (Blink), not with the browser's UI
 # framework.
-BROWSER_SIDE = {"blob_storage", "browser", "indexed_db", "net", "os_crypt", "viz", "viz_platform", "shell", "ui"}
+BROWSER_SIDE = {"audio", "blob_storage", "browser", "indexed_db", "net", "os_crypt", "viz", "viz_platform", "shell", "ui"}
 # What their code must not name: Viz's whole queue (the renderer gets a
 # `CompositorFrameSinkSender`, bound to its sink).
 RENDERER_SIDE_FORBIDDEN = re.compile(r"\bVizMsg\b")
@@ -520,6 +520,7 @@ PROTOCOL_BOUNDED_WIRE_INNER_TYPES = {
 # so every non-legacy variant is statically asserted to fit inside
 # `ipc::core::frame::MAX_PAYLOAD_LEN` (minus the `Routed` / `ToSink` envelope).
 PROTOCOL_ROOT_MESSAGE_LIMIT = {
+    "crates/protocol/src/audio.rs": ("AudioHostRequest", "AudioClientEvent"),
     "crates/protocol/src/blob.rs": ("BlobHostRequest", "BlobClientEvent"),
     "crates/protocol/src/broadcast_channel.rs": ("BroadcastChannelHostRequest", "BroadcastChannelEvent"),
     "crates/protocol/src/indexed_db.rs": ("IdbHostRequest", "IdbClientEvent"),
@@ -1150,6 +1151,8 @@ PROTOCOL_ROOT_MESSAGE_ENUMS = (
     ("crates/protocol/src/frame_sink_channel.rs", "FromBrowser", "Browser -> Renderer (Viz's way)"),
     ("crates/protocol/src/indexed_db.rs", "IdbHostRequest", "Renderer -> Browser (IndexedDB)"),
     ("crates/protocol/src/indexed_db.rs", "IdbClientEvent", "Browser -> Renderer (IndexedDB)"),
+    ("crates/protocol/src/audio.rs", "AudioHostRequest", "Renderer -> Browser (audio)"),
+    ("crates/protocol/src/audio.rs", "AudioClientEvent", "Browser -> Renderer (audio)"),
     ("crates/protocol/src/blob.rs", "BlobHostRequest", "Renderer -> Browser (Blob)"),
     ("crates/protocol/src/blob.rs", "BlobClientEvent", "Browser -> Renderer (Blob)"),
     ("crates/protocol/src/websocket.rs", "WebSocketHostRequest", "Renderer -> Browser (WebSocket)"),

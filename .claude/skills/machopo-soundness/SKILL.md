@@ -21,7 +21,7 @@ description: >-
 
 1. **`unsafe` 只在 `bindings`、`ipc`、`viz_platform` 和 `media_ffmpeg`**（workspace 預設 `unsafe_code = "deny"`）。
 2. 每一處 `unsafe` 都必須有 `// SAFETY:` 說明；若改動了安全論證或假設，同步更新對應 crate 的 `soundness.md`（`crates/bindings/soundness.md`、`crates/ipc/soundness.md`、`crates/viz_platform/soundness.md` 或 `crates/media_ffmpeg/soundness.md`）。
-3. 處理不可信輸入的 crate 與模組（`browser`、`viz`、`viz_platform`、`net`、`blob_storage`、`indexed_db`、`protocol`、`ipc` 與 `shell` 的四個輸入解析檔案：`automation_session.rs`、`devtools_pipe_handler.rs`、`automation_cookies.rs`、`devtools_http_handler.rs`）不可隨意 panic；能改寫成不 panic 就改寫，改不了的寫帶理由的 `#[expect]`（理由寫不變式為何成立、輸入為何破不了），照 `crates/base/README.md` 的規則。
+3. 處理不可信輸入的 crate 與模組（`browser`、`viz`、`viz_platform`、`net`、`audio`、`blob_storage`、`indexed_db`、`protocol`、`ipc` 與 `shell` 的四個輸入解析檔案：`automation_session.rs`、`devtools_pipe_handler.rs`、`automation_cookies.rs`、`devtools_http_handler.rs`）不可隨意 panic；能改寫成不 panic 就改寫，改不了的寫帶理由的 `#[expect]`（理由寫不變式為何成立、輸入為何破不了），照 `crates/base/README.md` 的規則。
 4. 測試守不住、只能靠審查的項目，誠實補進 `docs/test-gaps.md` 的「只靠審查」。
 
 ## 驗證清單

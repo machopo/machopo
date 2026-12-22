@@ -17,6 +17,8 @@
 | `FromBrowser` | Browser -> Renderer (Viz's way) | 3 | 1 | 0 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 11 | 8 | 0 |
 | `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 11 | 0 |
+| `AudioHostRequest` | Renderer -> Browser (audio) | 7 | 3 | 0 |
+| `AudioClientEvent` | Browser -> Renderer (audio) | 5 | 3 | 0 |
 | `BlobHostRequest` | Renderer -> Browser (Blob) | 4 | 3 | 2 |
 | `BlobClientEvent` | Browser -> Renderer (Blob) | 2 | 2 | 1 |
 | `WebSocketHostRequest` | Renderer -> Browser (WebSocket) | 6 | 3 | 0 |
@@ -328,6 +330,32 @@
 | `TransactionComplete` | `fixed` | for IdbHostRequest::BeginTransaction | — | browser->renderer |
 | `TransactionAbort` | `bounded(512B)` | for IdbHostRequest::BeginTransaction | — | browser->renderer |
 | `ConnectionClosed` | `fixed` | — | — | — |
+
+## `AudioHostRequest`（Renderer -> Browser (audio)）
+
+定義於 `crates/protocol/src/audio.rs`。
+
+| 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
+| --- | --- | --- | --- | --- |
+| `Open` | `fixed` | none | audio-stream | none |
+| `Play` | `fixed` | — | — | — |
+| `Pause` | `fixed` | — | — | — |
+| `Flush` | `fixed` | — | — | — |
+| `SetVolume` | `fixed` | none | none | none |
+| `Data` | `bounded(240KiB)` | none | audio-stream | asked |
+| `Close` | `fixed` | — | — | — |
+
+## `AudioClientEvent`（Browser -> Renderer (audio)）
+
+定義於 `crates/protocol/src/audio.rs`。
+
+| 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
+| --- | --- | --- | --- | --- |
+| `Ask` | `fixed` | AudioHostRequest::Data | none | browser->renderer |
+| `Playing` | `fixed` | none | none | browser->renderer |
+| `Stopped` | `fixed` | none | none | browser->renderer |
+| `NoRoom` | `fixed` | — | — | — |
+| `Room` | `fixed` | — | — | — |
 
 ## `BlobHostRequest`（Renderer -> Browser (Blob)）
 

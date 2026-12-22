@@ -9,6 +9,7 @@
 //! | Module | Chromium counterpart |
 //! | --- | --- |
 //! | [`control_channel`] | the pipe a `mojo::core::Channel` is, and its `mojo::Remote`s |
+//! | [`audio`] | `media/mojo/mojom/audio_output_stream.mojom` |
 //! | [`automation`] | the DevTools protocol (`browser_protocol.pdl`), between the browser and what drives it |
 //! | [`blob`] | `third_party/blink/public/mojom/blob/` shared blob handle IDs, part descriptors, and errors |
 //! | [`broadcast_channel`] | `third_party/blink/public/mojom/broadcastchannel/` same-storage-key channel registration and message delivery |
@@ -52,6 +53,7 @@
 
 extern crate self as protocol;
 
+pub mod audio;
 pub mod automation;
 mod big_buffer;
 pub mod blob;

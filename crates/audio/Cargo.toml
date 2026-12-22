@@ -1,0 +1,19 @@
+[package]
+name = "audio"
+description = "Browser-side sound output: every renderer's streams mixed into the output device's (Chromium's media/audio and services/audio)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license = "MIT OR Apache-2.0"
+
+# No doc examples: skip rustdoc's pass in `cargo test`.
+[lib]
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+ipc.workspace = true
+protocol.workspace = true

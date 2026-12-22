@@ -762,3 +762,4 @@
 - `browser` 的 `port_router.rs` 裡 router 自己送給 renderer 的路（`send`）把不在 `renderers` 裡的 renderer 當成送出了：不在表裡的只有 `renderer_gone` 過的（renderer 啟動時同步登記，在任何 port 能交給它之前），而 `renderer_gone` 之後 router 不留記在它名下的端（`Routing::act` 的 debug 斷言、`Ports.tla` 的 `PipesWholeOrClosed`），不會再有給它的訊息。留著 `Gone` 是對的結果，不靠這個推論。
 - `site` 的 `csp.rs` 的 `self_allows` 在 `'self'` 沒有 scheme 時一律不合的提早回傳：拿掉時看不出。沒有 scheme 的 `'self'`（opaque origin 的、超過上限的）也沒有 host 和 port，後面要 URL 的 host 是空的（`file:` 和不是 special 的 scheme），又要 URL 是 `https`、`wss`（一定有 host）或 `'self'` 是 `http`，都不成立。留著是把「沒有 `'self'` 什麼都不合」寫明，不靠後面的條件剛好不成立；`SelfSource` 的「沒有」改成留著 host 時不再等價。
 - `viz_platform` 的 `dmabuf_host.rs` 的 `check_buffer` 拒絕沒有 plane 的 buffer（`planes.is_empty()`）：拿掉時看不出。沒有 plane 時第一個 plane 的結尾算不出來（`planes.first()` 是 `None`），下一個檢查照樣拒絕，只是錯誤的說明不同。留著是讓 log 說得出是哪裡不對。
+- `audio` 的 `mixer.rs` 的 `is_playing` 把在等名額的 stream 也算進去：看不出。名額滿了才會等，那時一定有別的 stream 在播；一有空位，同一步裡 `ask` 就先給它。
