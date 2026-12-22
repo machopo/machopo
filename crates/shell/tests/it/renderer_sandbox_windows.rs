@@ -19,14 +19,14 @@ use crate::automation_pipe::{Browser, renderer_pids, script};
 use crate::renderer_process::{MACHOPO, RunningRenderer};
 
 /// The flags of mitigation `which` of the process `id`.
-fn flags(id: u32, which: Mitigation) -> u32 {
+pub(crate) fn flags(id: u32, which: Mitigation) -> u32 {
     mitigation(open(id).unwrap().as_handle(), which).unwrap()
 }
 
 /// Whether the token of `process` is a lockdown app container's: every
 /// group only denies, only what the null SID is granted is granted, and
 /// what it makes is the user's and its own app container's alone.
-fn is_lockdown(process: &std::os::windows::io::OwnedHandle) -> bool {
+pub(crate) fn is_lockdown(process: &std::os::windows::io::OwnedHandle) -> bool {
     let token = AccessToken::of(process.as_handle()).unwrap();
     let Some(container) = &token.app_container else {
         return false;
@@ -104,33 +104,18 @@ fn a_renderer_process_told_no_sandbox_is_in_none() {
 
 /// Whether the process `id` is on a window station and desktop a browser
 /// made for its renderers.
-fn is_on_a_browsers_desktop(id: u32) -> bool {
+pub(crate) fn is_on_a_browsers_desktop(id: u32) -> bool {
     let desktop = desktop(id).unwrap();
     desktop.to_str().unwrap().contains("\\sunaba-")
 }
 
-/// The processes whose parent is `parent`, as the system lists them.
-fn children_of(parent: u32) -> Vec<u32> {
-    let listed = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command"])
-        .arg(format!(
-            "(Get-CimInstance Win32_Process -Filter 'ParentProcessId={parent}').ProcessId"
-        ))
-        .stdin(Stdio::null())
-        .output()
-        .expect("powershell runs");
-    String::from_utf8_lossy(&listed.stdout)
-        .lines()
-        .filter_map(|line| line.trim().parse().ok())
-        .collect()
-}
-
 /// The renderer process of a browser that has one tab, once it has
 /// lowered itself or `expected` says it won't.
-fn renderer_of(browser: &Browser, lowered: bool) -> u32 {
+fn renderer_of(browser: &mut Browser, lowered: bool) -> u32 {
     let started = Instant::now();
     loop {
-        for id in children_of(browser.child.id()) {
+        for id in renderer_pids(browser) {
+            let id = u32::try_from(id).unwrap();
             let Ok(process) = open(id) else { continue };
             let level = integrity(process.as_handle()).unwrap_or(u32::MAX);
             if !lowered || level == UNTRUSTED {
@@ -151,7 +136,7 @@ fn renderer_of(browser: &Browser, lowered: bool) -> u32 {
 fn a_browsers_renderer_is_in_the_sandbox_unless_the_browser_is_told_otherwise() {
     let mut browser = Browser::start_with_args_and_env(&["--process-per-tab"], &[]);
     let _session = browser.attach();
-    let id = renderer_of(&browser, true);
+    let id = renderer_of(&mut browser, true);
     assert!(in_app_container(open(id).unwrap().as_handle()).unwrap());
     assert!(is_lockdown(&open(id).unwrap()));
     // On the logon session's window station with no name, and a desktop
@@ -169,7 +154,7 @@ fn a_browsers_renderer_is_in_the_sandbox_unless_the_browser_is_told_otherwise() 
         &[],
     );
     let _session = browser.attach();
-    let id = renderer_of(&browser, true);
+    let id = renderer_of(&mut browser, true);
     assert!(in_app_container(open(id).unwrap().as_handle()).unwrap());
     assert_eq!(flags(id, Mitigation::Signature) & 1, 0);
     // The rest stays.
@@ -178,7 +163,7 @@ fn a_browsers_renderer_is_in_the_sandbox_unless_the_browser_is_told_otherwise() 
 
     let mut browser = Browser::start_with_args_and_env(&["--process-per-tab", "--no-sandbox"], &[]);
     let _session = browser.attach();
-    let id = renderer_of(&browser, false);
+    let id = renderer_of(&mut browser, false);
     assert!(!in_app_container(open(id).unwrap().as_handle()).unwrap());
     assert!(!is_on_a_browsers_desktop(id));
 }
@@ -369,7 +354,7 @@ fn a_renderer_process_has_the_systems_fonts_from_its_browser() {
                 .all(|width| width.as_f64().unwrap() > 50.0),
             "{widths}"
         );
-        let modules = modules_of(renderer_of(&browser, lowered));
+        let modules = modules_of(renderer_of(&mut browser, lowered));
         assert!(
             modules.iter().any(|name| name == "ntdll.dll"),
             "{modules:?}"
@@ -384,23 +369,28 @@ fn a_renderer_process_has_the_systems_fonts_from_its_browser() {
 /// What the probe did: its line (`ok N`, `error CODE`), or what the
 /// process exited with when it printed none.
 #[derive(Debug, PartialEq, Eq)]
-enum Outcome {
+pub(crate) enum Outcome {
     Ok(u64),
     Error(i32),
     Exit(i32),
 }
 
 /// `ERROR_ACCESS_DENIED`.
-const DENIED: Outcome = Outcome::Error(5);
+pub(crate) const DENIED: Outcome = Outcome::Error(5);
 
 fn probe_with(switches: &[&str], attempt: &[&str]) -> Outcome {
     probed(switches, attempt).0
 }
 
-/// The probe's outcome, and what it wrote to its errors.
 fn probed(switches: &[&str], attempt: &[&str]) -> (Outcome, String) {
+    probed_by(shell::renderer_sandbox::PROBE_SWITCH, switches, attempt)
+}
+
+/// The outcome of the probe `probe` (its first argument), and what it
+/// wrote to its errors.
+pub(crate) fn probed_by(probe: &str, switches: &[&str], attempt: &[&str]) -> (Outcome, String) {
     let output = Command::new(MACHOPO)
-        .arg(shell::renderer_sandbox::PROBE_SWITCH)
+        .arg(probe)
         .args(switches)
         .arg("--")
         .args(attempt)
@@ -427,9 +417,9 @@ fn probe(attempt: &[&str]) -> Outcome {
 }
 
 /// A file of this test's under the user's own directories.
-fn document(name: &str) -> (String, String) {
+pub(crate) fn document(name: &str) -> (String, String) {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join("renderer-sandbox")
+        .join("sandbox")
         .join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -441,7 +431,7 @@ fn document(name: &str) -> (String, String) {
     )
 }
 
-fn system_root() -> String {
+pub(crate) fn system_root() -> String {
     std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())
 }
 

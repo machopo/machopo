@@ -364,7 +364,7 @@ A 之下 dmabuf 從哪裡來：
 | win32k、desktop | 放行；使用者的 desktop | 一樣 | 一樣 |
 | 只載入微軟簽的 DLL | 降的時候才開（`SetDelayedProcessMitigations` 的 `FORCE_MS_SIGNED_BINS`；`--allow-third-party-modules` 時不開） | 不開 | 從啟動就開 |
 | 什麼時候降 | GL 的 display 和 offscreen surface 建好之後（`gpu_init.cc` 的 `InitializeAndStartSandbox`、`gpu_main.cc` 的 `StartSandboxWindows`），DirectComposition 的 device 在那之後 | 沒有讀 | device 和視窗的 presenter 建好之後 |
-| shader 快取 | 由 Browser 給的檔案【推論：`PersistentCacheSandboxedFileFactory` 的名字】 | 放行 profile 的 `shader-cache` 和 Intel 的快取目錄 | 進了之後不開 |
+| shader 快取 | 由 Browser 給的檔案【推論：`PersistentCacheSandboxedFileFactory` 的名字】 | 放行 profile 的 `shader-cache` 和 Intel 的快取目錄 | 從頭到尾都不開（AppContainer 開不了使用者的檔案） |
 
 Chromium 的註解：到 `USER_LIMITED` 為止，再緊一級（`USER_RESTRICTED`）DirectX 和 OpenGL 都會壞。
 

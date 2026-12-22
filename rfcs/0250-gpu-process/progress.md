@@ -31,8 +31,8 @@
 | 7b Windows 交畫面的原型 | ✅ | 2026-12-22 |
 | 7c1 Windows 的視窗：thread 模式畫在 composition surface 的 handle 上 | ✅ | 2026-12-22 |
 | 7c2 Windows 的視窗：GPU process 的交畫面和 VSync | ✅ | 2026-12-22 |
-| 7d1 `sunaba` 把第一條 thread 的 token 交給別的 thread | push 了，CI 過了，還沒發版（`sunaba` 0.1.4） | |
-| 7d2 Windows 的 GPU process 的 sandbox | | |
+| 7d1 `sunaba` 把第一條 thread 的 token 交給別的 thread | 做完，發版了（`sunaba` 0.1.4） | |
+| 7d2 Windows 的 GPU process 的 sandbox | 做完，等審核 | |
 | 7e Windows 的預設換過來 | | |
 
 ## 驗收
@@ -1336,3 +1336,50 @@ Browser 每啟動一個 GPU process 就從 `SurfaceHost` 拿新的一對 surface
 - `sunaba` 的檢查在 Windows 上都過（`cargo test` 和 clippy 帶與不帶預設 feature、`cargo fmt --check`、`sanity.py` 三項、`cargo doc`）；push 之後（`a730730`）它的 CI 三個平台都過（Windows 是 `windows-latest`）。
 - `prototype/windows-gpu-sandbox/` 改成用這個，`ac-signed thread-token gpu` 每一步都行。
 - machopo 換成它（暫時的 `[patch]`，`Cargo.lock` 已還原）：`cargo test -p ipc` 332 個、`shell` 的整合測試 1,129 個都過。第一次跑時 `Cargo.lock` 還釘著 0.1.3、`[patch]` 沒有生效，看到 cargo 的警告後重跑的。發版之後更新 `Cargo.lock` 要注意：`cargo update -p sunaba` 會順便把別的 crate 依賴的 `windows-sys` 從 0.61.2 改成舊版，只留 `sunaba` 那幾行。
+
+#### 7d2 machopo
+
+照第 94 到 98 條。`Cargo.lock` 換成 `sunaba` 0.1.4（只有它那兩行；`cargo update` 順便改的 `windows-sys` 沒有留）。
+
+- **啟動**：`gpu_sandbox::sandbox()` 每次啟動給一份（`gpu_sandbox::windows::policy`：renderer 的那份，多 `allow_win32k()` 和 `hand_over_initial_token()`，不限制記憶體），`--allow-third-party-modules` 一起放行。
+- **降權**：`GpuSandbox::OnceDeviceMade` 改成兩步：`BeforeDevice`（`CrGpuMain` 建 device 之前呼叫，Windows 在這裡拿到第一條 thread 的 token）回一個 `EnterSandbox`（建好之後呼叫，降權，之後才讀 renderer 的通道）；Linux 的第一步什麼都不做。device 建不起來時 `EnterSandbox` 直接丟掉，那條 thread 放掉 token。不是在 sandbox 裡啟動的、又沒有 `--no-sandbox` 的 GPU process 以 5 結束。
+- **環境**：清單是 renderer 的那份加上 `WGPU_` 開頭的。用一個小的 debugger（斷點設在 `RtlQueryEnvironmentVariable`、`RtlExpandEnvironmentStrings`、`GetEnvironmentStringsW`）看 GPU process 的每個 DLL 問了哪些：wgpu 只有 `WGPU_DX12_PRESENTATION_SYSTEM`；AMD 的驅動只有 `SteamAppId`、`upc_product_id`（認遊戲用的）和它內建的 mimalloc 的選項；D3D 的都是測試用的名字；快取的目錄是從使用者的 profile 拿的，不是環境變數。C runtime 一次複製整份環境的（驅動和 DXGI 都有）看不出之後讀哪一個。只給清單之後，和給全部時一樣用得了 GPU。
+- **trace 的檔案**由 Browser 開好交過去，和 renderer 用同一套（`renderer_sandbox::windows::hand_trace`）。
+- **找不到 GPU** 而用 CPU 的 adapter 時多一行 warning，說兩個開關。
+
+**做的時候才知道的**：
+
+- debug build 的 shader 原本帶除錯資訊，系統的 shader 編譯器（FXC）要用系統的加密元件替它編號，在 AppContainer 裡用不了，建 device 就失敗（試驗用的小程式是 release，沒碰到）。Windows 上兩種模式都拿掉 wgpu 的 `InstanceFlags::DEBUG`，沒有人讀那些資訊；release 本來就沒有。
+- 建 device 時 wgpu 自己編幾個 compute shader，所以驅動的 shader 編譯器和 `dxilconv.dll` 在降權之前就載入了。sandbox 裡多載入 `dxilconv.dll`，因為讀不到 D3D 的 shader 快取。
+- **AMD 的「同名的執行檔最多 10 個有 device」在 sandbox 裡沒有了**（第 7a 段記的，退到 WARP 的原因）：同時開 14 個 machopo，sandbox 裡 14 個都用 GPU，`--no-sandbox` 時第 11 個起是 WARP。每個 AppContainer 看到的具名物件是自己的一份【推論】。
+- macOS 上的 probe（`gpu_sandbox::probe`）從 `enter` 改回 `viz::GpuSandbox` 起就編不過（還在比對 `Ok(())`），順手改了；CI 沒有 macOS，沒有編過。
+- `renderer_sandbox_windows` 找 renderer 的方法原本是「Browser 的 child 裡降到 Untrusted 的」，GPU process 也降了之後會找錯，改成問 Browser 哪些是 renderer。device 遺失的測試 Linux 和 Windows 共用，搬到 `gpu_sandbox.rs`。
+
+**量的**（release，RX 7900 XTX，144 Hz；三種輪流跑）：
+
+| | sandbox | `--no-sandbox` | thread |
+| --- | --- | --- | --- |
+| 啟動到第一個空白頁畫好（各 12 次，p50） | 265 ms | 543 ms | 528 ms |
+| 其中：找到 adapter（從 Browser 開始算） | 86 ms | 380 ms | 386 ms |
+| 第一次畫 15 種混合和濾鏡，`CrGpuMain` 超過 5 ms 的 frame 合計（各 6 次，p50） | 67 ms | 34 ms | 32 ms |
+| CPU，動畫、1600×1000（各 4 次，一顆核心的 %，全部的 process） | 43.0 | 44.0 | 41.9 |
+| 網頁換顏色到螢幕上變，有動畫（各 240 次，p50／p99） | 31.7／35.4 ms | 32.0／35.8 ms | 30.7／35.7 ms |
+| 同上，靜止 | 15.3／24.0 ms | 14.9／24.5 ms | 14.6／24.3 ms |
+| 畫圖的那個 process 的 private 記憶體 | 320 MB | 1,027 MB | 1,051 MB |
+| 結束 GPU process，舊畫面停多久（各 13 次） | 約 200 ms（191 到 246） | 約 530 ms（517 到 552） | — |
+| `about:gpulost`，舊畫面停多久（各 13 次） | 約 200 ms（換 process） | 約 60 ms（原地重建） | — |
+
+- sandbox 裡少的約 300 ms 和約 700 MB 都在建 device 那一段，是驅動在外面多做了什麼，沒有查；CPU 和延遲分不出差別，少做的那些看不出影響。
+- 沒有 shader 快取的代價是第一次用到每個 shader 時多花的那 33 ms，每個 GPU process 一次。
+- 換 process 時網頁白約 10 ms 還在（第 7c 段記的；sandbox 裡外都有）。
+
+**mutation test**：22 條，都抓到（spec 在 `mutants-stage7d2.toml`）。
+
+**檢查**：
+
+- `test.py scenarios --window --gpu-process`：123 個都過，`pixels` 也過（兩種模式，`--no-sandbox` 的也跑了）。`window_pixels.py` 原本遺失一次 device 之後再結束 GPU process 兩次；現在遺失 device 也換 process，第三次照設計就不再開，改成只結束一次。
+- 結束 GPU process 另外連跑 20 次，都接著畫。前面 13 次裡有一次在新的 process 畫了之後約 0.6 秒，螢幕上視窗的位置變成別的顏色（`#ebebeb`，machopo 沒有用這個顏色）到量完為止：多半是別的視窗蓋住了【推論，沒有截圖】。
+- `cargo test -p viz -p viz_platform -p browser -p ipc -p protocol` 和 `shell` 的單元測試都過。`shell` 的整合測試（1,137 個）同時 8 個跑三次，兩次全過，一次 `site_per_process::oopif_input_fast_path_click_border_padding_transform_opacity_zero_and_pointer_events_none_multi_process` 失敗；**照預設同時跑 32 個，三次全過，每次約 23 秒**（第 7c 段時約 50 秒、每次有幾個失敗），沒有一個在 WARP 上畫。所以第 7c 段那些失敗不只是同時跑太多：AMD 的上限讓超過 10 個的都用 CPU 畫，把 CPU 佔滿；sandbox 裡沒有這個上限。`docs/testing.md` 要人用 8 條 thread 的那一條拿掉了。
+- 失敗的那個和這一段無關：它的 Viz 是測試的 process 裡的 thread，沒有 GPU process。測試在畫面畫好、瀏覽器已經收掉之後，才等透明的 iframe 的 click 送出的 `fetch('/hit-op0')`，那個請求還沒送出去時瀏覽器就收掉的話，等多久都不會來（讀程式看出來的，沒有重現）。沒有改。
+- `cargo fmt --check`；`cargo clippy` 對 `shell`、`viz`、`browser`；`sanity.py` 八項；`protocol_overview.py --check`。
+- Linux 和 macOS 的程式有改到（`GpuSandbox::OnceDeviceMade` 的形狀、`gpu_sandbox` 的 `end`、搬走的測試、macOS 的 probe），在這台機器上編不了，沒有編過。NVIDIA 和 Intel 的 GPU 沒有試。

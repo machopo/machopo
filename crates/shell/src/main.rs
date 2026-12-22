@@ -142,7 +142,7 @@ Options:
                       Chromium's switch: for stepping through one in a
                       debugger.
   --no-sandbox        A renderer process isn't put in the operating
-                      system's sandbox, nor on macOS the GPU process, as
+                      system's sandbox, nor the GPU process, as
                       Chromium's switch: a page that takes over its
                       renderer then has what machopo has. For finding out
                       whether the sandbox is what breaks something. (The
@@ -151,11 +151,13 @@ Options:
                       container, a job and the process's mitigations; a
                       process doesn't start without it.)
   --allow-third-party-modules
-                      On Windows, a renderer process may load DLLs that
-                      Microsoft didn't sign, as Chromium's switch: for a
-                      machine where other software puts its own DLL into
-                      every process and a renderer doesn't start without.
-                      The rest of the sandbox stays.
+                      On Windows, a renderer process and the GPU process
+                      may load DLLs that Microsoft didn't sign, as
+                      Chromium's switch: for a machine where other
+                      software puts its own DLL into every process and
+                      one doesn't start without, or whose GPU's driver
+                      isn't signed (the page is then drawn on the CPU,
+                      which the log says). The rest of the sandbox stays.
   --num-raster-threads N
                       Threads each page's tiles are rastered on at once, as
                       Chromium's switch (default 1: on the compositor's
@@ -340,8 +342,8 @@ struct Args {
     no_sandbox: bool,
     /// `--gpu-watchdog-timeout-seconds` or `--disable-gpu-watchdog`.
     gpu_watchdog: viz::Watchdog,
-    /// `--allow-third-party-modules`: a renderer process may load DLLs
-    /// that Microsoft didn't sign.
+    /// `--allow-third-party-modules`: a renderer process and the GPU
+    /// process may load DLLs that Microsoft didn't sign.
     allow_third_party_modules: bool,
     /// `--remote-debugging-port` and `--remote-allow-origins`.
     remote_debugging: Option<devtools_http_handler::Options>,
@@ -875,8 +877,8 @@ fn sandbox_warning(no_sandbox: bool, process_per_tab: bool) -> Option<&'static s
         )
     } else if no_sandbox {
         Some(
-            "--no-sandbox: the renderer processes (and on macOS the GPU process) run \
-             outside the operating system's sandbox. Only for pages you trust.",
+            "--no-sandbox: the renderer processes and the GPU process run outside the \
+             operating system's sandbox. Only for pages you trust.",
         )
     } else {
         None
@@ -884,17 +886,28 @@ fn sandbox_warning(no_sandbox: bool, process_per_tab: bool) -> Option<&'static s
 }
 
 /// The GPU process: its log and its trace (a file of its own, as a
-/// renderer process's is), on macOS in its sandbox, then Viz until its
-/// browser goes.
+/// renderer process's is), in its sandbox where there is one, then Viz
+/// until its browser goes.
 fn gpu_process() -> ExitCode {
     let file = std::env::var_os("MACHOPO_TRACE").map(|file| {
         let mut file = file;
         file.push(format!(".{}", std::process::id()));
         std::path::PathBuf::from(file)
     });
-    // Its trace's file is opened first, while it has the file system; then
-    // into its sandbox, before the log and the trace, as a renderer.
-    let opened = file.as_deref().and_then(open_trace);
+    // Its trace's file is opened first, while it has the file system (on
+    // Windows it is in its sandbox already, and takes the one its browser
+    // opened for it, as a renderer); then into its sandbox, before the log
+    // and the trace, as a renderer.
+    #[cfg(windows)]
+    let trace = shell::renderer_sandbox::windows::HandedFiles::parse(std::env::args_os().skip(2))
+        .trace
+        .and_then(ipc::platform::inherited_file);
+    #[cfg(not(windows))]
+    let trace: Option<std::fs::File> = None;
+    let opened = match (trace, file.as_deref()) {
+        (Some(trace), Some(file)) => Some((trace, file)),
+        (_, file) => file.and_then(open_trace),
+    };
     let start = match shell::start_gpu() {
         Ok(start) => start,
         Err(code) => return ExitCode::from(code),

@@ -130,6 +130,14 @@ pub fn instance_with(descriptor: impl FnOnce() -> wgpu::InstanceDescriptor) -> w
         .get_or_init(|| {
             let mut descriptor = descriptor();
             descriptor.backends = BACKENDS;
+            // A debug build's shaders with debug information, which nobody
+            // reads: the system's compiler can't make it in the GPU
+            // process's sandbox (it has the system's cryptography name it),
+            // and every shader it failed to make would be one not drawn
+            // with. Out of the sandbox too, so that the shaders are the same.
+            if cfg!(windows) {
+                descriptor.flags.remove(wgpu::InstanceFlags::DEBUG);
+            }
             if let Some(kind) = wgpu::Dx12SwapchainKind::from_env() {
                 descriptor.backend_options.dx12.presentation_system = kind;
             }
@@ -150,6 +158,8 @@ pub(crate) struct GpuContext {
     pub(crate) generation: u64,
     /// What the window it was made for needs of it.
     needs: DeviceNeeds,
+    /// Its adapter is the CPU's, as there was no GPU's to pick.
+    pub(crate) found_no_gpu: bool,
     /// Set when the device is lost, by wgpu's callback (on whichever thread
     /// polls it) or by `lose`.
     pub(crate) lost: Arc<AtomicBool>,
@@ -485,7 +495,9 @@ impl GpuContext {
                 info.name
             ));
         }
-        if info.device_type == wgpu::DeviceType::Cpu && preference == AdapterPreference::Gpu {
+        let found_no_gpu =
+            info.device_type == wgpu::DeviceType::Cpu && preference == AdapterPreference::Gpu;
+        if found_no_gpu {
             tracing::warn!(
                 name = info.name,
                 "viz: no GPU; drawing on the CPU adapter, much slower"
@@ -600,6 +612,7 @@ impl GpuContext {
         Ok(Self {
             generation,
             needs: needs.clone(),
+            found_no_gpu,
             lost,
             adapter,
             device,

@@ -99,15 +99,16 @@ pub struct GpuProcess {
 /// sandbox, with the watchdog its arguments say.
 pub struct GpuStart {
     watchdog: viz::Watchdog,
-    /// Where it enters its sandbox later (Linux: once its device is made).
+    /// Where it enters its sandbox later (Linux and Windows: once its
+    /// device is made).
     sandbox: viz::GpuSandbox,
 }
 
 /// The first thing the GPU process does, before it has a second thread
 /// (a log, a trace) or a device: it enters its sandbox, as its arguments
-/// after [`GPU_PROCESS_SWITCH`] say (on Linux, it is told how to once its
-/// device is made). An error is what the process exits with, the reason
-/// said on standard error.
+/// after [`GPU_PROCESS_SWITCH`] say (on Linux and Windows, it is told how
+/// to once its device is made). An error is what the process exits with,
+/// the reason said on standard error.
 pub fn start_gpu() -> Result<GpuStart, u8> {
     match gpu_sandbox::enter(std::env::args_os().skip(2)) {
         Ok(sandbox) => Ok(GpuStart {
@@ -147,10 +148,10 @@ pub fn gpu_main(start: GpuStart) -> u8 {
 /// drawing into `output`, ticked by `vsync`'s
 /// display if there is one (it stays here and forwards its ticks), the
 /// buffers it draws the window into shown by `presentation` where the
-/// browser shows them. It enters its sandbox (unless the browser was told
-/// `--no-sandbox`), has the watchdog the browser's switches say, and only
-/// the listed part of the browser's environment. Once none can run, Viz
-/// is what `fall_back` makes, if there is one.
+/// browser shows them. It is started in its sandbox, or enters it (unless
+/// the browser was told `--no-sandbox`), has the watchdog the browser's
+/// switches say, and only the listed part of the browser's environment.
+/// Once none can run, Viz is what `fall_back` makes, if there is one.
 pub fn gpu_process_launcher(
     executable: std::path::PathBuf,
     output: protocol::gpu_channel::GpuOutput,
@@ -168,7 +169,21 @@ pub fn gpu_process_launcher(
             // Its input is nothing, its output and errors the browser's,
             // as a renderer process's.
             command.stdin(std::process::Stdio::null());
-            browser::ChildProcess::new(command)
+            let mut process = browser::ChildProcess::new(command);
+            // What `limit_environment` cleared, where the process isn't the
+            // standard library's to start.
+            #[cfg(windows)]
+            {
+                process.clear_environment = gpu_sandbox::LIMITS_ENVIRONMENT;
+            }
+            process.sandbox = gpu_sandbox::sandbox();
+            // Started inside its sandbox, it can open nothing: what it writes
+            // is opened for it here.
+            #[cfg(windows)]
+            if process.sandbox.is_some() {
+                renderer_sandbox::windows::hand_trace(&mut process);
+            }
+            process
         }),
         output,
         vsync,

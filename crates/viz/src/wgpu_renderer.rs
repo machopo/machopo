@@ -1806,10 +1806,17 @@ impl WgpuRenderer {
     /// From now on a lost device is the end of drawing here, not made
     /// again (Chromium's `exit_on_context_lost`): for a GPU process in its
     /// sandbox, where the driver can't read what it makes a device with
-    /// (on Linux the GPU's files in `/sys` and `/dev`). Viz tells the
-    /// browser it can't draw, and the browser starts another process.
+    /// (on Linux the GPU's files in `/sys` and `/dev`; on Windows a DLL it
+    /// hasn't loaded yet). Viz tells the browser it can't draw, and the
+    /// browser starts another process.
     pub fn make_no_device_again(&mut self) {
         self.makes_devices_again = false;
+    }
+
+    /// Whether it draws on the CPU because no GPU was found, not because
+    /// it was told to (`MACHOPO_GPU_ADAPTER`).
+    pub(crate) fn found_no_gpu(&self) -> bool {
+        self.context.found_no_gpu
     }
 
     #[expect(
@@ -4498,7 +4505,10 @@ mod drawing_tests {
         );
         let used = info.device_type;
         match AdapterPreference::from_env() {
-            AdapterPreference::Cpu => assert_eq!(used, wgpu::DeviceType::Cpu),
+            AdapterPreference::Cpu => {
+                assert_eq!(used, wgpu::DeviceType::Cpu);
+                assert!(!renderer.found_no_gpu(), "it was told to");
+            }
             AdapterPreference::Gpu => {
                 let instance = crate::gpu_context::instance_with(
                     wgpu::InstanceDescriptor::new_without_display_handle,
@@ -4508,6 +4518,7 @@ mod drawing_tests {
                         .iter()
                         .any(|a| a.get_info().device_type != wgpu::DeviceType::Cpu);
                 assert_eq!(used != wgpu::DeviceType::Cpu, has_gpu, "{used:?}");
+                assert_eq!(renderer.found_no_gpu(), !has_gpu, "{used:?}");
             }
         }
     }

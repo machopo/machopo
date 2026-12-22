@@ -253,7 +253,7 @@ pub(crate) fn canonical_thread(name: &str) -> &str {
 }
 
 /// Whether `trace` has the thread called `name` ([`canonical_thread`]).
-fn has_thread(trace: &Trace, name: &str) -> bool {
+pub(crate) fn has_thread(trace: &Trace, name: &str) -> bool {
     trace
         .tracks
         .values()

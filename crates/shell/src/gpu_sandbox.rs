@@ -11,7 +11,11 @@
 //! Chromium's desktop Linux GPU process does: a driver is one of many
 //! (Mesa's for each GPU, NVIDIA's), each with its own files, devices and
 //! threads to start with, and none of it is needed once drawing. It reads
-//! no renderer's channel before. Elsewhere [`enter`] does nothing.
+//! no renderer's channel before. On Windows its browser starts it in the
+//! sandbox ([`sandbox`]), as a renderer, and it lowers itself the rest of
+//! the way once its device and presenter are made, for the same reason:
+//! until then the thread that makes them may read what every application
+//! may. Elsewhere [`enter`] does nothing.
 
 use std::ffi::OsString;
 use std::process::Command;
@@ -25,13 +29,13 @@ use crate::renderer_sandbox;
 pub const PROBE_SWITCH: &str = "--type=gpu-sandbox-probe";
 
 /// Whether this build puts the GPU process in a sandbox at all.
-pub const SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "linux"));
+pub const SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "linux", windows));
 
 /// Whether the GPU process is started with only the variables of the
 /// browser's environment that [`passes_to_gpu`] lets through. Where it
 /// isn't (a platform whose list hasn't been measured on it), it inherits
 /// the browser's whole environment.
-pub const LIMITS_ENVIRONMENT: bool = cfg!(any(target_os = "macos", target_os = "linux"));
+pub const LIMITS_ENVIRONMENT: bool = cfg!(any(target_os = "macos", target_os = "linux", windows));
 
 /// The variables the GPU process is given by what their names start with,
 /// on top of a renderer's: the switches of the graphics stack it runs,
@@ -56,7 +60,14 @@ const GPU_PREFIXES: &[&str] = &[
     "LP_", "DRAW_", "LIBGL_", "DRI_", "DRIRC_", "EGL_", "__EGL_", "__GL_", "__GLVND_", "WGPU_",
 ];
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// The same on Windows: wgpu's. Direct3D and AMD's driver, as this was
+/// measured, ask for no other that is set (the driver for a game's id);
+/// where a driver keeps its shader cache it has from the user's profile,
+/// not the environment, and in the sandbox it opens none.
+#[cfg(windows)]
+const GPU_PREFIXES: &[&str] = &["WGPU_"];
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 const GPU_PREFIXES: &[&str] = &[];
 
 /// The variables the GPU process is given by name, on top of a
@@ -85,10 +96,28 @@ const GPU_VARIABLES: &[&str] = &[];
 /// and the graphics stack's switches and directories.
 pub fn passes_to_gpu(name: &std::ffi::OsStr) -> bool {
     renderer_sandbox::passes_to_renderer(name)
-        || name.to_str().is_some_and(|name| {
-            GPU_VARIABLES.contains(&name)
-                || GPU_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
-        })
+        || renderer_sandbox::is_listed(name, GPU_VARIABLES, GPU_PREFIXES)
+}
+
+/// What the GPU process is started in, where some of its sandbox is its
+/// starter's to give: on Windows an app container of its own, by a name
+/// no other process of this browser's is given. `None` elsewhere, or
+/// where the browser was told `--no-sandbox`.
+pub fn sandbox() -> Option<ipc::platform::Sandbox> {
+    if renderer_sandbox::disabled() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        static NEXT: base::AtomicSequenceNumber<u64> = base::AtomicSequenceNumber::<u64>::new();
+        Some(windows::policy(
+            std::process::id(),
+            NEXT.get_next(),
+            renderer_sandbox::third_party_modules_allowed(),
+        ))
+    }
+    #[cfg(not(windows))]
+    None
 }
 
 /// Starts `command` (the GPU process's) with only what of this process's
@@ -129,8 +158,10 @@ fn no_sandbox(arguments: impl IntoIterator<Item = OsString>) -> bool {
 
 /// The GPU process enters its sandbox, unless its arguments after
 /// `--type=gpu` say not to: on macOS now, called first thing, before the
-/// process has a second thread, as a renderer's is; on Linux what is
-/// returned enters once Viz's device is made.
+/// process has a second thread, as a renderer's is; on Linux and Windows
+/// what is returned enters once Viz's device is made (called first thing
+/// all the same: on Windows this thread gives up here what it started
+/// with, for the one that makes the device).
 ///
 /// An error is why the process isn't in a sandbox, and it is not to go on.
 pub fn enter(arguments: impl IntoIterator<Item = OsString>) -> Result<viz::GpuSandbox, String> {
@@ -143,11 +174,30 @@ pub fn enter(arguments: impl IntoIterator<Item = OsString>) -> Result<viz::GpuSa
         sunaba::macos::enter(&macos::profile(browser)).map_err(|error| error.to_string())?;
     }
     #[cfg(target_os = "linux")]
-    return Ok(viz::GpuSandbox::OnceDeviceMade(Box::new(
-        linux::enter_or_end,
-    )));
-    #[cfg(not(target_os = "linux"))]
+    return Ok(viz::GpuSandbox::OnceDeviceMade(Box::new(|| {
+        Box::new(|_| linux::enter_or_end())
+    })));
+    #[cfg(windows)]
+    return windows::before_device().map(viz::GpuSandbox::OnceDeviceMade);
+    #[cfg(not(any(target_os = "linux", windows)))]
     Ok(viz::GpuSandbox::BeforeViz)
+}
+
+/// Ends the GPU process, which couldn't enter its sandbox once its device
+/// was made, on the thread that made it, with others running: a process
+/// left outside isn't to read what renderers send.
+#[cfg(any(target_os = "linux", windows))]
+fn end(error: &dyn std::fmt::Display) -> ! {
+    eprintln!(
+        "machopo: the GPU process ends: it couldn't enter its sandbox once its device was made: \
+         {error}. ({} runs it without one.)",
+        renderer_sandbox::NO_SANDBOX_SWITCH
+    );
+    // Its other threads are wherever they are, and may be in the sandbox
+    // already: nothing an ordinary exit runs.
+    ipc::platform::terminate_current_process_immediately(i32::from(
+        renderer_sandbox::NO_SANDBOX_EXIT,
+    ));
 }
 
 /// The executable as [`PROBE_SWITCH`] has it: `arguments` are the GPU
@@ -163,8 +213,8 @@ pub fn probe(arguments: impl IntoIterator<Item = OsString>) -> ! {
         .map(|argument| argument.to_string_lossy().into_owned());
     #[cfg(target_os = "macos")]
     match enter(arguments.iter().cloned()) {
-        Ok(()) if !no_sandbox => sunaba::macos::probe::attempt_and_exit(attempt),
-        Ok(()) => eprintln!(
+        Ok(_) if !no_sandbox => sunaba::macos::probe::attempt_and_exit(attempt),
+        Ok(_) => eprintln!(
             "machopo: {}: there is no sandbox to probe",
             renderer_sandbox::NO_SANDBOX_SWITCH
         ),
@@ -188,7 +238,36 @@ pub fn probe(arguments: impl IntoIterator<Item = OsString>) -> ! {
             Err(error) => eprintln!("machopo: the probe's thread didn't start: {error}"),
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    // As a renderer's probe: the executable starts itself as its browser
+    // starts a GPU process, and that process lowers itself on another
+    // thread than its first, as the GPU process does, and makes the
+    // attempt there (or, `first`, on its first thread).
+    #[cfg(windows)]
+    {
+        let mut attempt: Vec<String> = attempt.collect();
+        if attempt
+            .first()
+            .is_some_and(|word| word == renderer_sandbox::windows::INSIDE)
+        {
+            attempt.remove(0);
+            let error = windows::probe_inside(attempt);
+            eprintln!("machopo: the sandbox wasn't entered: {error}");
+        } else if no_sandbox {
+            eprintln!(
+                "machopo: {}: there is no sandbox to probe",
+                renderer_sandbox::NO_SANDBOX_SWITCH
+            );
+        } else {
+            let error = renderer_sandbox::windows::start_probe(
+                PROBE_SWITCH,
+                &[],
+                attempt,
+                sandbox().as_ref(),
+            );
+            eprintln!("machopo: the probe wasn't started: {error}");
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = (no_sandbox, attempt);
         eprintln!("machopo: this build has no GPU process sandbox to probe");
@@ -196,35 +275,127 @@ pub fn probe(arguments: impl IntoIterator<Item = OsString>) -> ! {
     std::process::exit(2);
 }
 
+#[cfg(windows)]
+pub mod windows {
+    use sunaba::windows::{InitialToken, InitialTokenHere, Policy};
+
+    use crate::renderer_sandbox;
+
+    /// The GPU process's policy, for the process `number` of the browser
+    /// `browser`: a renderer's (an app container of its own with no
+    /// capability, a lockdown token, a job of one process, Microsoft's
+    /// DLLs alone unless told otherwise), but for win32k, which the GPU's
+    /// driver calls into. What its memory comes to isn't limited: a page's
+    /// textures are in it, every tab's, and Chromium's limit is what no
+    /// machine has.
+    ///
+    /// The thread that makes Viz's device isn't the process's first, and
+    /// is given the token that one started with ([`before_device`]).
+    pub fn policy(browser: u32, number: u64, third_party_modules: bool) -> Policy {
+        let mut policy = Policy::new(format!("machopo.gpu.{browser}.{number}"));
+        policy.allow_win32k().hand_over_initial_token();
+        if third_party_modules {
+            policy.allow_third_party_modules();
+        }
+        policy
+    }
+
+    /// The token the process's first thread started with, taken from it,
+    /// first thing: from here on it opens no file and loads no DLL.
+    fn take_initial_token() -> Result<InitialToken, String> {
+        InitialToken::take()
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "it wasn't started in one".to_owned())
+    }
+
+    /// The GPU process, started in its sandbox, lowers itself the rest of
+    /// the way once its device is made: what `CrGpuMain` does before it
+    /// makes the device (it takes the first thread's token, which lets it
+    /// load the driver) and after (it lowers the process, which no thread
+    /// has more than the lockdown token of from then on). Called on the
+    /// process's first thread, first thing.
+    pub fn before_device() -> Result<viz::BeforeDevice, String> {
+        let token = take_initial_token()?;
+        Ok(Box::new(move || {
+            let here = match token.give_to_this_thread() {
+                Ok(here) => here,
+                Err(error) => super::end(&error),
+            };
+            Box::new(move |made| {
+                if let Some(why) = no_gpu(*made) {
+                    tracing::warn!("{why}");
+                }
+                lower_or_end(here);
+            })
+        }))
+    }
+
+    /// In the process the probe started: the first thread and another do
+    /// what the GPU process's and `CrGpuMain` do, and the attempt is made
+    /// on that other, or, its first word `first`, on the first. Returns
+    /// only why the sandbox wasn't entered.
+    pub fn probe_inside(mut attempt: Vec<String>) -> String {
+        use sunaba::windows::probe::attempt_and_exit;
+
+        let before_device = match before_device() {
+            Ok(before_device) => before_device,
+            Err(error) => return error,
+        };
+        let on_first = attempt.first().is_some_and(|word| word == "first");
+        let there = if on_first {
+            attempt.remove(0);
+            None
+        } else {
+            Some(attempt.clone())
+        };
+        let gpu_main = std::thread::spawn(move || {
+            before_device()(&viz::MadeDevice { no_gpu: false });
+            if let Some(attempt) = there {
+                attempt_and_exit(attempt);
+            }
+        });
+        match gpu_main.join() {
+            Ok(()) => attempt_and_exit(attempt),
+            Err(_) => "the thread that enters it panicked".to_owned(),
+        }
+    }
+
+    fn lower_or_end(here: InitialTokenHere) {
+        match here.lower() {
+            Ok(()) => tracing::info!("the GPU process is in its sandbox"),
+            Err(error) => super::end(&error),
+        }
+    }
+
+    /// What to say of a GPU process that found no GPU in its sandbox: its
+    /// driver may have been kept out, without a word of its own.
+    pub(super) fn no_gpu(made: viz::MadeDevice) -> Option<String> {
+        made.no_gpu.then(|| {
+            format!(
+                "the GPU process found no GPU in its sandbox: where the machine has one, its \
+                 driver may have a DLL Microsoft didn't sign ({} lets it load) or need what the \
+                 sandbox refuses ({} runs without it)",
+                renderer_sandbox::ALLOW_THIRD_PARTY_MODULES_SWITCH,
+                renderer_sandbox::NO_SANDBOX_SWITCH
+            )
+        })
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub mod linux {
     use sunaba::linux::{Arg, Policy, Test};
-
-    use crate::renderer_sandbox;
 
     fn int(value: libc::c_int) -> u64 {
         u64::from(value.unsigned_abs())
     }
 
     /// Enters the GPU process's sandbox, every thread of the process, or
-    /// ends the process (on the thread that made Viz's device, with
-    /// others running): a process left outside isn't to read what
-    /// renderers send.
+    /// ends the process.
     pub fn enter_or_end() {
         match sunaba::linux::enter(&policy()) {
             Ok(_) => tracing::info!("the GPU process is in its sandbox"),
-            Err(error) => {
-                eprintln!(
-                    "machopo: the GPU process ends: it couldn't enter its sandbox once its \
-                     device was made: {error}. ({} runs it without one.)",
-                    renderer_sandbox::NO_SANDBOX_SWITCH
-                );
-                // Its other threads are wherever they are, and the filters
-                // may be on some of them: nothing an ordinary exit runs.
-                ipc::platform::terminate_current_process_immediately(i32::from(
-                    renderer_sandbox::NO_SANDBOX_EXIT,
-                ));
-            }
+            Err(error) => super::end(&error),
         }
     }
 
@@ -654,10 +825,70 @@ pub mod macos {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     use std::ffi::OsStr;
 
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn the_gpu_process_is_given_a_renderers_variables_and_wgpus() {
+        for name in [
+            "WGPU_DX12_PRESENTATION_SYSTEM",
+            "Wgpu_Backend",
+            "RUST_LOG",
+            "MACHOPO_TRACE",
+            "SystemRoot",
+            "SYSTEMROOT",
+        ] {
+            assert!(passes_to_gpu(OsStr::new(name)), "{name}");
+        }
+        for name in [
+            "PATH",
+            "USERPROFILE",
+            "LOCALAPPDATA",
+            "SOME_API_TOKEN",
+            "WGPU",
+            "XWGPU_BACKEND",
+        ] {
+            assert!(!passes_to_gpu(OsStr::new(name)), "{name}");
+        }
+    }
+
+    /// Its policy is a renderer's but for win32k, the token handed to
+    /// `CrGpuMain`, and no limit on its memory; each process has an app
+    /// container of its own, no renderer's.
+    #[cfg(windows)]
+    #[test]
+    fn a_gpu_processs_policy_is_its_own() {
+        use sunaba::windows::Policy;
+
+        let mut expected = Policy::new("machopo.gpu.7.3");
+        expected.allow_win32k().hand_over_initial_token();
+        assert_eq!(windows::policy(7, 3, false), expected);
+        assert_eq!(expected.memory_limit(), None);
+        assert_ne!(windows::policy(7, 4, false), expected);
+        assert_ne!(windows::policy(8, 3, false), expected);
+        expected.allow_third_party_modules();
+        assert_eq!(windows::policy(7, 3, true), expected);
+        assert_ne!(
+            Policy::new(renderer_sandbox::windows::app_container(7, 3)),
+            Policy::new("machopo.gpu.7.3")
+        );
+        // Another each time one is started.
+        assert_ne!(sandbox().unwrap(), sandbox().unwrap());
+    }
+
+    /// A GPU process that draws on the CPU for want of a GPU says what of
+    /// its sandbox may be why; one that has a GPU, or was told to draw on
+    /// the CPU, says nothing.
+    #[cfg(windows)]
+    #[test]
+    fn a_gpu_not_found_in_the_sandbox_is_said_with_the_switches_that_tell_why() {
+        let said = windows::no_gpu(viz::MadeDevice { no_gpu: true }).unwrap();
+        assert!(said.contains("--allow-third-party-modules"), "{said}");
+        assert!(said.contains("--no-sandbox"), "{said}");
+        assert_eq!(windows::no_gpu(viz::MadeDevice { no_gpu: false }), None);
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

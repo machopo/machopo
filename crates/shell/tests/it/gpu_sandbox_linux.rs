@@ -7,16 +7,12 @@
 //! the thread that entered, on the one running before (`earlier`) or on
 //! a new one (`thread`)).
 
-use std::io::Read;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use std::time::{Duration, Instant};
-
-use serde_json::json;
-
 use crate::automation_pipe::{Browser, gpu_pid};
+use crate::gpu_sandbox::PAGE;
 use crate::renderer_process::MACHOPO;
 use crate::renderer_sandbox::{environment_of, names_of_every_thread, of_every_thread};
 
@@ -92,12 +88,6 @@ fn directory(name: &str) -> (PathBuf, String) {
     (dir, file.to_str().unwrap().to_owned())
 }
 
-/// A page with shapes, a gradient, text and a filter: each a shader of
-/// Viz's.
-const PAGE: &str = "data:text/html,<body style='margin: 0; background: linear-gradient(red, \
-    blue)'><div style='width: 120px; height: 60px; border-radius: 12px; background: lime; \
-    filter: blur(3px)'></div><p style='font: 30px serif; opacity: 0.5'>Sandbox</p>";
-
 /// Once the browser's GPU process has drawn a page, every thread of it is
 /// in the sandbox, those its driver started before it entered too; told
 /// `--no-sandbox`, none is. It draws the page as one in none does.
@@ -143,87 +133,6 @@ fn every_thread_of_a_gpu_process_that_draws_is_in_the_sandbox() {
     let inside = drawn(&["--gpu-process"], true);
     let outside = drawn(&["--gpu-process", "--no-sandbox"], false);
     assert!(inside == outside, "drawn otherwise in the sandbox");
-}
-
-/// A GPU process in its sandbox that loses its device (`about:gpulost`,
-/// as a driver's reset would) makes no other there, where the driver
-/// can't read what it makes one with: Viz tells the browser it can't draw,
-/// the browser starts another GPU process, and the page is drawn again
-/// there (the one gone didn't crash trying). Out of the sandbox the same
-/// process makes a new device, and draws the page again on it.
-#[test]
-fn a_gpu_process_that_loses_its_device_in_the_sandbox_is_started_again() {
-    for (args, again) in [
-        (&["--gpu-process"][..], true),
-        (&["--gpu-process", "--no-sandbox"], false),
-    ] {
-        // The browser's log without colors.
-        let mut browser = Browser::start_in(
-            args,
-            &[("NO_COLOR", std::ffi::OsStr::new("1"))],
-            Stdio::piped(),
-        );
-        let mut stderr = browser.child.stderr.take().expect("piped");
-        let log = std::thread::spawn(move || {
-            let mut text = String::new();
-            drop(stderr.read_to_string(&mut text));
-            text
-        });
-        let session = browser.attach();
-        browser.navigate(&session, PAGE);
-        browser.drawn(&session);
-        let before = browser.capture();
-        let gpu = gpu_pid(&mut browser);
-        browser
-            .call(
-                None,
-                "Machopo.navigateFromAddressBar",
-                json!({ "url": "about:gpulost" }),
-            )
-            .unwrap();
-        if again {
-            let start = Instant::now();
-            while gpu_pid(&mut browser) == gpu {
-                assert!(
-                    start.elapsed() < Duration::from_secs(30),
-                    "no GPU process in place of {gpu}"
-                );
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
-        // The renderer is told its tiles were lost with the device, and
-        // draws them again.
-        let start = Instant::now();
-        while browser.capture() != before {
-            assert!(
-                start.elapsed() < Duration::from_secs(30),
-                "{args:?}: the page isn't drawn again"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert_eq!(gpu_pid(&mut browser) == gpu, !again, "{args:?}");
-        assert!(browser.end().success(), "{args:?}");
-        let log = log.join().unwrap();
-        let ended: Vec<&str> = log
-            .lines()
-            .filter(|line| line.contains("the GPU process ended"))
-            .collect();
-        if again {
-            assert!(
-                log.contains("a GPU process is started in place of the one gone")
-                    && log.contains("none is made again in this process"),
-                "{log}"
-            );
-            // Ended by the browser, not by a signal of its own.
-            assert!(
-                ended.len() == 2 && ended[0].contains("killed=true"),
-                "{ended:#?}"
-            );
-        } else {
-            assert!(log.contains("moved to a new GPU device"), "{log}");
-            assert_eq!(ended.len(), 1, "{ended:#?}");
-        }
-    }
 }
 
 /// A GPU process, in its sandbox or out of it, is given only the listed

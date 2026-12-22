@@ -360,14 +360,14 @@ def check(binary: Path, switches: list[str], log) -> list[str]:
         if in_gpu_process:
             check_backdrop(window, COLORS[1])
             window.shows(COLORS[1], "the GPU process let go on", top)
-            # Ended, twice (the third isn't started again): the last frame
-            # stays till the next one's first.
-            for to in (0, 1):
-                with GpuProcess(window.gpu_process()) as gpu:
-                    gpu.kill()
-                window.change(to)
-                reads = window.never_blank_till(COLORS[to], "the GPU process ended", top)
-                said.append(f"{reads} over a GPU process ended")
+            # Ended: the last frame stays till the next one's first. Once
+            # only: in its sandbox a GPU process that loses its device is
+            # ended too, and the third gone isn't started again.
+            with GpuProcess(window.gpu_process()) as gpu:
+                gpu.kill()
+            window.change(0)
+            reads = window.never_blank_till(COLORS[0], "the GPU process ended", top)
+            said.append(f"{reads} over a GPU process ended")
     finally:
         window.pipe.close()
     return said

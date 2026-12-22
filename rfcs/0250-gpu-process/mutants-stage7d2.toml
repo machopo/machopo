@@ -1,0 +1,168 @@
+# Mutation test for stage 7d's second step (Windows' GPU process in its sandbox): python3 scripts/test.py mutate rfcs/0250-gpu-process/mutants-stage7d2.toml
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "gpu_sandbox_windows"]
+timeout = 900
+
+# What it is started in.
+
+[[mutant]]
+name = "the GPU process isn't started in a sandbox"
+file = "crates/shell/src/lib.rs"
+from = '''            process.sandbox = gpu_sandbox::sandbox();'''
+to = '''            process.sandbox = None;'''
+
+[[mutant]]
+name = "--no-sandbox doesn't reach its sandbox"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''    if renderer_sandbox::disabled() {
+        return None;
+    }'''
+to = ''''''
+
+[[mutant]]
+name = "win32k is refused, as a renderer's"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''        policy.allow_win32k().hand_over_initial_token();'''
+to = '''        policy.hand_over_initial_token();'''
+
+[[mutant]]
+name = "its first thread's token isn't handed over"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''        policy.allow_win32k().hand_over_initial_token();'''
+to = '''        policy.allow_win32k();'''
+
+[[mutant]]
+name = "--allow-third-party-modules doesn't reach it"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''            renderer_sandbox::third_party_modules_allowed(),'''
+to = '''            false,'''
+
+[[mutant]]
+name = "it loads anyone's DLLs"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''            renderer_sandbox::third_party_modules_allowed(),'''
+to = '''            true,'''
+
+[[mutant]]
+name = "every GPU process has one app container"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''Policy::new(format!("machopo.gpu.{browser}.{number}"));'''
+to = '''Policy::new(format!("machopo.gpu.{browser}.{}", number.min(0)));'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "gpu_sandbox"]
+
+# When it lowers itself.
+
+[[mutant]]
+name = "it is never lowered"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''        match here.lower() {
+            Ok(()) => tracing::info!'''
+to = '''        drop(here);
+        match Ok::<(), String>(()) {
+            Ok(()) => tracing::info!'''
+
+[[mutant]]
+name = "it lowers itself before it makes its device"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''            Box::new(move |made| {
+                if let Some(why)'''
+to = '''            lower_or_end(here);
+            let here = ();
+            Box::new(move |made| {
+                fn lower_or_end((): ()) {}
+                if let Some(why)'''
+
+[[mutant]]
+name = "one that wasn't started in a sandbox goes on"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''        let token = take_initial_token()?;'''
+to = '''        let Ok(token) = take_initial_token() else {
+            return Ok(Box::new(|| Box::new(|_| {})));
+        };'''
+
+[[mutant]]
+name = "CrGpuMain gets the token once the device is made"
+file = "crates/viz/src/viz_main.rs"
+from = '''            let enter = before();
+            Box::new(move |made| {'''
+to = '''            Box::new(move |made| {
+                let enter = before();'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "a_renderers_channel_is_read_once"]
+
+[[mutant]]
+name = "the renderers' channels are read before it is in its sandbox"
+file = "crates/viz/src/viz_main.rs"
+from = '''                enter(made);
+                renderer_channels.open();'''
+to = '''                renderer_channels.open();
+                enter(made);'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "a_renderers_channel_is_read_once"]
+
+[[mutant]]
+name = "a lost device is made again in the sandbox"
+file = "crates/viz/src/viz_main.rs"
+from = '''            renderer.make_no_device_again();'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "gpu_sandbox::"]
+
+# What it is given.
+
+[[mutant]]
+name = "it has the browser's whole environment"
+file = "crates/shell/src/lib.rs"
+from = '''                process.clear_environment = gpu_sandbox::LIMITS_ENVIRONMENT;'''
+to = '''                process.clear_environment = false;'''
+
+[[mutant]]
+name = "its environment isn't limited on Windows"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''pub const LIMITS_ENVIRONMENT: bool = cfg!(any(target_os = "macos", target_os = "linux", windows));'''
+to = '''pub const LIMITS_ENVIRONMENT: bool = cfg!(any(target_os = "macos", target_os = "linux"));'''
+
+[[mutant]]
+name = "wgpu's variables aren't given"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''const GPU_PREFIXES: &[&str] = &["WGPU_"];'''
+to = '''const GPU_PREFIXES: &[&str] = &[];'''
+
+[[mutant]]
+name = "its trace's file isn't handed over"
+file = "crates/shell/src/lib.rs"
+from = '''                renderer_sandbox::windows::hand_trace(&mut process);'''
+to = ''''''
+
+[[mutant]]
+name = "it doesn't take its trace's file"
+file = "crates/shell/src/main.rs"
+from = '''    let trace = shell::renderer_sandbox::windows::HandedFiles::parse(std::env::args_os().skip(2))
+        .trace
+        .and_then(ipc::platform::inherited_file);'''
+to = '''    let trace: Option<std::fs::File> = None;'''
+
+# What it draws with, and says.
+
+[[mutant]]
+name = "a debug build's shaders have debug information"
+file = "crates/viz/src/gpu_context.rs"
+from = '''                descriptor.flags.remove(wgpu::InstanceFlags::DEBUG);'''
+to = ''''''
+
+[[mutant]]
+name = "a GPU not found isn't said"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''        made.no_gpu.then(|| {'''
+to = '''        false.then(|| {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "gpu_sandbox"]
+
+[[mutant]]
+name = "a CPU adapter asked for is a GPU not found"
+file = "crates/viz/src/gpu_context.rs"
+from = '''            info.device_type == wgpu::DeviceType::Cpu && preference == AdapterPreference::Gpu;'''
+to = '''            info.device_type == wgpu::DeviceType::Cpu;'''
+test = ["python", "-c", "import os, subprocess, sys; os.environ['MACHOPO_GPU_ADAPTER'] = 'cpu'; sys.exit(subprocess.call('cargo test -q -p viz --lib the_adapter_is_the_one_asked_for'.split()))"]
+
+[[mutant]]
+name = "every adapter is a GPU not found"
+file = "crates/viz/src/gpu_context.rs"
+from = '''            info.device_type == wgpu::DeviceType::Cpu && preference == AdapterPreference::Gpu;'''
+to = '''            preference == AdapterPreference::Gpu;'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "the_adapter_is_the_one_asked_for"]

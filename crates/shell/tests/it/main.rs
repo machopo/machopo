@@ -36,10 +36,14 @@ mod focus;
 mod forms;
 mod fullscreen;
 mod geometry;
+#[cfg(any(target_os = "linux", windows))]
+mod gpu_sandbox;
 #[cfg(target_os = "linux")]
 mod gpu_sandbox_linux;
 #[cfg(target_os = "macos")]
 mod gpu_sandbox_macos;
+#[cfg(windows)]
+mod gpu_sandbox_windows;
 mod history;
 mod hot_paths;
 mod images;

@@ -62,11 +62,29 @@ pub enum GpuSandbox {
     /// On `CrGpuMain`, once it has made Viz's device and its window's
     /// presenter, before Viz draws: what loading the driver does that the
     /// sandbox wouldn't let it (open its files and devices, start its
-    /// threads) is done by then. The function enters the sandbox, every
-    /// thread of the process, or ends the process. The renderers'
-    /// channels are held unread until it has entered, so every byte a
-    /// renderer sends is read in the sandbox.
-    OnceDeviceMade(Box<dyn FnOnce() + Send>),
+    /// threads) is done by then. The renderers' channels are held unread
+    /// until it has entered, so every byte a renderer sends is read in the
+    /// sandbox.
+    OnceDeviceMade(BeforeDevice),
+}
+
+/// What `CrGpuMain` calls before it makes Viz's device: what the thread
+/// has to have to load the driver (on Windows, the token the process's
+/// first thread started with). What it returns is called there too, once
+/// the device is made.
+pub type BeforeDevice = Box<dyn FnOnce() -> EnterSandbox + Send>;
+
+/// Enters the sandbox, every thread of the process, or ends the process.
+/// Dropped without being called (no device could be made), the thread
+/// gives back what [`BeforeDevice`] gave it.
+pub type EnterSandbox = Box<dyn FnOnce(&MadeDevice)>;
+
+/// The device `CrGpuMain` made before the sandbox was entered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MadeDevice {
+    /// Viz draws on the CPU, as no GPU was found: in a sandbox its driver
+    /// may be there and not have been let load.
+    pub no_gpu: bool,
 }
 
 /// How a GPU process ended.
@@ -483,28 +501,35 @@ impl<P: Platform> RendererChannels<P> {
     }
 }
 
-/// What `CrGpuMain` does once it has made Viz's device and the window's
-/// presenter, before Viz draws, as `sandbox` says: enters the sandbox, if
-/// it is to now, and only then has the renderers' channels read (at once,
-/// if it isn't). Whether a lost device may be made again in this process:
-/// not in a sandbox entered so late, where the driver can no longer read
-/// what it makes one with.
-fn once_device_made<P: Platform>(
+/// What `CrGpuMain` does before it makes Viz's device and the window's
+/// presenter, and what that returns, called there once they are made and
+/// before Viz draws, as `sandbox` says: enters the sandbox, if it is to
+/// then, and only then has the renderers' channels read (at once, if it
+/// isn't). Whether a lost device may be made again in this process: not in
+/// a sandbox entered so late, where the driver can no longer read what it
+/// makes one with.
+fn around_device<P: Platform>(
     sandbox: GpuSandbox,
     renderer_channels: RendererChannels<P>,
-) -> Box<dyn FnOnce() -> bool + Send> {
+) -> Box<dyn FnOnce() -> OnceDeviceMade + Send> {
     match sandbox {
         GpuSandbox::BeforeViz => {
             renderer_channels.open();
-            Box::new(|| true)
+            Box::new(|| Box::new(|_| true))
         }
-        GpuSandbox::OnceDeviceMade(enter) => Box::new(move || {
-            enter();
-            renderer_channels.open();
-            false
+        GpuSandbox::OnceDeviceMade(before) => Box::new(move || {
+            let enter = before();
+            Box::new(move |made| {
+                enter(made);
+                renderer_channels.open();
+                false
+            })
         }),
     }
 }
+
+/// What [`around_device`] has `CrGpuMain` do once the device is made.
+type OnceDeviceMade = Box<dyn FnOnce(&MadeDevice) -> bool>;
 
 /// What [`RendererChannels`] shares with the IO thread: given a channel
 /// there, opened on another thread (`CrGpuMain`, once in the sandbox).
@@ -765,12 +790,17 @@ pub fn run_gpu_process(channel: Channel, watchdog: Watchdog, sandbox: GpuSandbox
         Some(ticks),
         released,
     );
-    let once_made = once_device_made(sandbox, renderer_channels);
-    let ready = move |mut renderer: WgpuRenderer| {
-        if !once_made() {
+    let before_device = around_device(sandbox, renderer_channels);
+    let make_renderer = move |make: Box<dyn FnOnce() -> Result<WgpuRenderer, String> + Send>| {
+        let once_made = before_device();
+        let mut renderer = make()?;
+        let made = MadeDevice {
+            no_gpu: renderer.found_no_gpu(),
+        };
+        if !once_made(&made) {
             renderer.make_no_device_again();
         }
-        renderer
+        Ok(renderer)
     };
     // Chromium's `Chrome_ChildIOThread`.
     let Ok(io_thread) = std::thread::Builder::new()
@@ -848,10 +878,9 @@ pub fn run_gpu_process(channel: Channel, watchdog: Watchdog, sandbox: GpuSandbox
                     vsync,
                     watched,
                     move || {
-                        Ok(ready(WgpuRenderer::offscreen(
-                            size,
-                            GpuSharedImages::new(),
-                        )?))
+                        make_renderer(Box::new(move || {
+                            WgpuRenderer::offscreen(size, GpuSharedImages::new())
+                        }))
                     },
                 ),
                 GpuOutput::Window {
@@ -910,7 +939,7 @@ pub fn run_gpu_process(channel: Channel, watchdog: Watchdog, sandbox: GpuSandbox
                         host,
                         vsync,
                         watched,
-                        move || Ok(ready(window_renderer(window)?)),
+                        move || make_renderer(Box::new(move || window_renderer(window))),
                     )
                 }
             };
@@ -1330,23 +1359,33 @@ mod tests {
                 )
             ));
         };
+        const MADE: MadeDevice = MadeDevice { no_gpu: true };
 
         let (gpu, renderer_channels) = Gpu::holding(None, None);
         let _renderer = held(&gpu, &renderer_channels);
-        let ready = once_device_made(GpuSandbox::BeforeViz, renderer_channels);
+        let before_device = around_device(GpuSandbox::BeforeViz, renderer_channels);
         read(&gpu);
-        assert!(ready());
+        assert!(before_device()(&MADE));
 
         let (gpu, renderer_channels) = Gpu::holding(None, None);
         let _renderer = held(&gpu, &renderer_channels);
         let seen = RendererChannels(Arc::clone(&renderer_channels.0));
-        let (entered, held_then) = unbounded();
-        let enter = Box::new(move || entered.send(seen.held()).unwrap());
-        let ready = once_device_made(GpuSandbox::OnceDeviceMade(enter), renderer_channels);
-        assert!(held_then.try_recv().is_err(), "entered before the device");
+        let (did, done) = unbounded();
+        let before = Box::new(move || {
+            did.send(("before the device", seen.held(), None)).unwrap();
+            let enter: EnterSandbox = Box::new(move |made| {
+                did.send(("entered", seen.held(), Some(*made))).unwrap();
+            });
+            enter
+        });
+        let before_device = around_device(GpuSandbox::OnceDeviceMade(before), renderer_channels);
+        assert!(done.try_recv().is_err(), "called before `CrGpuMain` did");
+        let once_made = before_device();
+        assert_eq!(done.try_recv(), Ok(("before the device", 1, None)));
+        assert!(done.try_recv().is_err(), "entered before the device");
         assert!(gpu.viz.try_recv().is_err(), "read before it entered");
-        assert!(!ready());
-        assert_eq!(held_then.try_recv(), Ok(1), "read before it entered");
+        assert!(!once_made(&MADE));
+        assert_eq!(done.try_recv(), Ok(("entered", 1, Some(MADE))));
         read(&gpu);
     }
 

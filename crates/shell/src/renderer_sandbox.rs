@@ -48,10 +48,11 @@ pub fn disabled() -> bool {
     DISABLED.load(Ordering::Relaxed)
 }
 
-/// DLLs Microsoft didn't sign may be loaded into a renderer process: the
-/// browser's switch (Chromium's `--allow-third-party-modules`), for a
-/// machine where other software puts its own into every process and a
-/// renderer doesn't start without. Only Windows has the restriction.
+/// DLLs Microsoft didn't sign may be loaded into a renderer process and
+/// the GPU process: the browser's switch (Chromium's
+/// `--allow-third-party-modules`), for a machine where other software
+/// puts its own into every process and one doesn't start without, or
+/// whose GPU's driver isn't signed. Only Windows has the restriction.
 pub const ALLOW_THIRD_PARTY_MODULES_SWITCH: &str = "--allow-third-party-modules";
 
 static THIRD_PARTY_MODULES: AtomicBool = AtomicBool::new(false);
@@ -59,6 +60,12 @@ static THIRD_PARTY_MODULES: AtomicBool = AtomicBool::new(false);
 /// The browser was started with `--allow-third-party-modules`.
 pub fn allow_third_party_modules() {
     THIRD_PARTY_MODULES.store(true, Ordering::Relaxed);
+}
+
+/// Whether it was, for each process it starts in a sandbox.
+#[cfg(windows)]
+pub(crate) fn third_party_modules_allowed() -> bool {
+    THIRD_PARTY_MODULES.load(Ordering::Relaxed)
 }
 
 /// What a renderer process is started in, where some of its sandbox is
@@ -82,7 +89,7 @@ pub fn sandbox() -> Option<ipc::platform::Sandbox> {
         let number = NEXT.get_next();
         let mut policy =
             sunaba::windows::Policy::new(windows::app_container(std::process::id(), number));
-        if THIRD_PARTY_MODULES.load(Ordering::Relaxed) {
+        if third_party_modules_allowed() {
             policy.allow_third_party_modules();
         }
         policy.limit_memory(windows::renderer_memory_limit(
@@ -165,29 +172,33 @@ const RENDERER_VARIABLES: &[&str] = &[
 const RENDERER_PREFIXES: &[&str] = &["MACHOPO_", "MIMALLOC_", "LC_"];
 
 /// Whether the variable `name` of the browser's environment is given to
-/// a renderer process. A name that isn't Unicode isn't any of them.
+/// a renderer process.
+pub fn passes_to_renderer(name: &std::ffi::OsStr) -> bool {
+    is_listed(name, RENDERER_VARIABLES, RENDERER_PREFIXES)
+}
+
+/// Whether the environment's variable `name` is one of `variables`, or
+/// starts with one of `prefixes`. A name that isn't Unicode isn't any of
+/// them.
 ///
 /// On Windows a name is the same whatever its case (`Path` is `PATH`,
 /// and mimalloc asks for its options in lower case), so it is compared
 /// so. Only ASCII's case is: a name the system would take for a listed
-/// one by another letter's isn't given, which a renderer can do without.
-pub fn passes_to_renderer(name: &std::ffi::OsStr) -> bool {
+/// one by another letter's isn't given, which a child can do without.
+pub(crate) fn is_listed(name: &std::ffi::OsStr, variables: &[&str], prefixes: &[&str]) -> bool {
     let Some(name) = name.to_str() else {
         return false;
     };
     if cfg!(windows) {
-        RENDERER_VARIABLES
+        variables
             .iter()
             .any(|listed| listed.eq_ignore_ascii_case(name))
-            || RENDERER_PREFIXES.iter().any(|prefix| {
+            || prefixes.iter().any(|prefix| {
                 name.get(..prefix.len())
                     .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
             })
     } else {
-        RENDERER_VARIABLES.contains(&name)
-            || RENDERER_PREFIXES
-                .iter()
-                .any(|prefix| name.starts_with(prefix))
+        variables.contains(&name) || prefixes.iter().any(|prefix| name.starts_with(prefix))
     }
 }
 
@@ -328,23 +339,13 @@ pub fn probe(arguments: impl IntoIterator<Item = OsString>) -> ! {
         } else if switches.no_sandbox {
             eprintln!("machopo: {NO_SANDBOX_SWITCH}: there is no sandbox to probe");
         } else {
-            let mut command =
-                sunaba::windows::Command::new(std::env::current_exe().unwrap_or_default());
-            command.arg(PROBE_SWITCH);
-            if switches.test_fonts {
-                command.arg(TEST_FONTS_SWITCH);
-            }
-            command.arg("--").arg(windows::INSIDE);
-            for word in attempt {
-                command.arg(word);
-            }
-            match command.spawn(sandbox().as_ref()) {
-                Ok(mut child) => {
-                    let code = child.wait().ok().and_then(|status| status.code());
-                    std::process::exit(code.unwrap_or(2));
-                }
-                Err(error) => eprintln!("machopo: the probe wasn't started: {error}"),
-            }
+            let test_fonts: &[&str] = if switches.test_fonts {
+                &[TEST_FONTS_SWITCH]
+            } else {
+                &[]
+            };
+            let error = windows::start_probe(PROBE_SWITCH, test_fonts, attempt, sandbox().as_ref());
+            eprintln!("machopo: the probe wasn't started: {error}");
         }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -363,15 +364,15 @@ pub mod windows {
     use std::os::windows::io::AsRawHandle as _;
     use std::path::PathBuf;
 
-    /// The file a renderer process's trace goes to, open, by its handle's
-    /// value in the next argument: a renderer started in its sandbox can't
-    /// open it, so its browser does and hands it over.
+    /// The file a child process's trace goes to, open, by its handle's
+    /// value in the next argument: a renderer or a GPU process started in
+    /// its sandbox can't open it, so its browser does and hands it over.
     pub const TRACE_FILE_SWITCH: &str = "--trace-file";
-    /// Likewise the file its census goes to.
+    /// Likewise the file a renderer's census goes to.
     pub const CENSUS_FILE_SWITCH: &str = "--census-file";
 
     /// The values after [`TRACE_FILE_SWITCH`] and [`CENSUS_FILE_SWITCH`]
-    /// among a renderer process's arguments.
+    /// among a child process's arguments.
     #[derive(Debug, Default, PartialEq, Eq)]
     pub struct HandedFiles {
         pub trace: Option<usize>,
@@ -398,8 +399,8 @@ pub mod windows {
         }
     }
 
-    /// A file a renderer process is to write, opened for it before it is
-    /// started: `<path>.<the renderer's id>` is what it is to be called,
+    /// A file a child process is to write, opened for it before it is
+    /// started: `<path>.<the process's id>` is what it is to be called,
     /// and the id isn't known until the process is, so it is made under
     /// another name and given its own ([`Self::name_for`]) once it is.
     pub struct Handed {
@@ -419,7 +420,7 @@ pub mod windows {
             made_as.push(format!(".starting.{}.{number}", std::process::id()));
             let made_as = PathBuf::from(made_as);
             // `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`: the
-            // last is what lets it be renamed with the renderer writing it.
+            // last is what lets it be renamed with the child writing it.
             let file = File::options()
                 .write(true)
                 .create(true)
@@ -433,18 +434,18 @@ pub mod windows {
             })
         }
 
-        /// The handle's value, as the renderer is told it: the same in the
-        /// renderer, which inherits the handle.
+        /// The handle's value, as the child is told it: the same in the
+        /// child, which inherits the handle.
         pub fn value(&self) -> usize {
             self.file.as_raw_handle().expose_provenance()
         }
 
-        /// What gives the file its name once the renderer has an id.
+        /// What gives the file its name once the child has an id.
         pub fn name_for(&self) -> impl FnOnce(u32) + Send + 'static {
             let (made_as, path) = (self.made_as.clone(), self.path.clone());
-            move |renderer| {
+            move |child| {
                 let mut named = path;
-                named.push(format!(".{renderer}"));
+                named.push(format!(".{child}"));
                 if let Err(error) = std::fs::rename(&made_as, &named) {
                     eprintln!(
                         "machopo: {} couldn't be named {}: {error}",
@@ -460,12 +461,28 @@ pub mod windows {
     /// its trace's when `MACHOPO_TRACE` names one, and its census's when
     /// `MACHOPO_CENSUS` does and this build keeps one.
     pub fn hand_files(process: &mut browser::ChildProcess) {
-        let mut named: Vec<Box<dyn FnOnce(u32) + Send>> = Vec::new();
         let census = cfg!(feature = "census").then_some(("MACHOPO_CENSUS", CENSUS_FILE_SWITCH));
-        for (variable, switch) in [Some(("MACHOPO_TRACE", TRACE_FILE_SWITCH)), census]
-            .into_iter()
-            .flatten()
-        {
+        hand(process, [Some(TRACE), census].into_iter().flatten());
+    }
+
+    /// A GPU process started in its sandbox is handed the one file it
+    /// writes, its trace's, when `MACHOPO_TRACE` names one.
+    pub fn hand_trace(process: &mut browser::ChildProcess) {
+        hand(process, [TRACE]);
+    }
+
+    /// The variable that names a trace's file, and the switch it is
+    /// handed by.
+    const TRACE: (&str, &str) = ("MACHOPO_TRACE", TRACE_FILE_SWITCH);
+
+    /// `process` is handed a file for each of `files` whose variable names
+    /// one, told by its switch.
+    fn hand(
+        process: &mut browser::ChildProcess,
+        files: impl IntoIterator<Item = (&'static str, &'static str)>,
+    ) {
+        let mut named: Vec<Box<dyn FnOnce(u32) + Send>> = Vec::new();
+        for (variable, switch) in files {
             let Some(path) = std::env::var_os(variable) else {
                 continue;
             };
@@ -476,22 +493,52 @@ pub mod windows {
                     process.files.push(handed.file);
                 }
                 Err(error) => eprintln!(
-                    "machopo: {variable}: no file for a renderer beside {}: {error}",
+                    "machopo: {variable}: no file for a child process beside {}: {error}",
                     PathBuf::from(path).display()
                 ),
             }
         }
         if !named.is_empty() {
-            process.started = Some(Box::new(move |renderer| {
+            process.started = Some(Box::new(move |child| {
                 for name in named {
-                    name(renderer);
+                    name(child);
                 }
             }));
         }
     }
+
     /// The first word of a probe's attempt in the process the probe
     /// started: it is inside, and is to make the attempt itself.
     pub const INSIDE: &str = "inside";
+
+    /// Starts the executable again as the probe `probe` (its first
+    /// argument) with `switches`, in `sandbox`, to make `attempt` inside,
+    /// and ends with what that one ended with. Returns only why it wasn't
+    /// started.
+    pub fn start_probe<S: Into<OsString>>(
+        probe: &str,
+        switches: &[&str],
+        attempt: impl IntoIterator<Item = S>,
+        sandbox: Option<&sunaba::windows::Policy>,
+    ) -> sunaba::windows::Error {
+        let mut command =
+            sunaba::windows::Command::new(std::env::current_exe().unwrap_or_default());
+        command.arg(probe);
+        for switch in switches {
+            command.arg(*switch);
+        }
+        command.arg("--").arg(INSIDE);
+        for word in attempt {
+            command.arg(word);
+        }
+        match command.spawn(sandbox) {
+            Ok(mut child) => {
+                let code = child.wait().ok().and_then(|status| status.code());
+                std::process::exit(code.unwrap_or(2));
+            }
+            Err(error) => error,
+        }
+    }
 
     /// The least a renderer process may commit, whatever the machine.
     pub const LEAST_MEMORY_LIMIT: u64 = 4 << 30;
