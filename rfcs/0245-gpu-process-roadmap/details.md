@@ -120,7 +120,7 @@ machopo 的 lane（一個 child 寫、另一個 child 讀的共用記憶體，Br
 | 哪一份 | `compositor` 改什麼 |
 | --- | --- |
 | G1、G2 | frame sink 接到哪裡；GPU process 不見時走現有的 context lost，加上重新連上。layer tree、tile、排程不動 |
-| L | 多幾種 quad；要不要升成 OS layer 由 Viz 決定 |
+| L（搬到 RFC 0258） | 多幾種 quad；要不要升成 OS layer 由 Viz 決定 |
 | 之後：paint op 能過 process | raster 的入口收序列化過的 display list |
 | 之後：非同步的 tile raster | 改動最大：pending 和 active tree 同時活著、tile 的優先順序、checkerboard、記憶體兩棵樹一起分 |
 | 之後：GPU raster | tile 的 raster 多一條「交給 GPU process」的路 |
@@ -140,7 +140,7 @@ compositor thread 上的捲動、輸入、動畫都不受影響。
 
 ### video 和 OS 的 layer
 
-- 三家的 video 像素都不經過 renderer：Chromium 的 frame 是 `SharedImage`；Firefox 的 content 只拿到一個 handle，compositor 用它向解碼的那一端找回 texture；WebKit 的 web process 只傳遠端 context 的編號。
+- 硬體解碼時，三家的 video 像素都不經過 renderer：Chromium 的 frame 是 `SharedImage`；Firefox 的 content 只拿到一個 handle，compositor 用它向解碼的那一端找回 texture；WebKit 的 web process 只傳遠端 context 的編號。
 - **Chromium**：能不能當 overlay 看 shared image 的用途旗標；每個平台一個 overlay processor（macOS 可以把 root pass 的 quad 全部換成 CALayer；Windows 是 DirectComposition 的 layer；Wayland 是 subsurface；X11 沒有）。最近 10 個 frame 有截圖的要求時停用 overlay。
 - **Firefox**：WebRender 對 embedder 的介面是一個 `Compositor` trait（建 surface、建外部的 surface、加進這一個 frame、順序就是加入的順序）。能升成自己的面的條件：最多 4 個、要在 root 的 tile cache 上（沒有濾鏡、混合、3D）、transform 只能是平移和縮放、overlay 不能有遮罩（單一的圓角例外）、underlay 要不透明。Windows 上 YUV 的 video 是自己的 swap chain；macOS 上 HDR、DRM 或全螢幕時用 `AVSampleBufferDisplayLayer`；Wayland 上 video 的 dmabuf 直接掛到 subsurface。
 - **WebKit**：GPU process 把 video 的 layer 包成可以遠端 host 的 context，UI process 把它掛進頁面的 layer tree；改大小用 fence 讓兩邊對齊。
@@ -195,13 +195,13 @@ compositor thread 上的捲動、輸入、動畫都不受影響。
   - 先量再決定做不做（照 RFC 0095 的「之後的可能」寫的重新打開的條件）。
   - 同一個 device 上 raster 和合成怎麼排（Chromium 的 GPU raster 一次只有一個 worker，display 的 draw 可能排在 raster 後面）。
   - tile 的大小要不要跟著改（Chromium 的 GPU raster 用大的 tile）。
-- **WebGPU**（要 G2 和 L）：DOM 的 API；renderer 這一側的 client（自己編號、成批送）；GPU process 那一側的 server（wgpu-core）；每個 device 的上限和不信任 client 的檢查；canvas 的輸出成為 shared image；device lost。要定的：
+- **WebGPU**（要 G2 和 RFC 0258 的 L2）：DOM 的 API；renderer 這一側的 client（自己編號、成批送）；GPU process 那一側的 server（wgpu-core）；每個 device 的上限和不信任 client 的檢查；canvas 的輸出成為 shared image；device lost。要定的：
   - 用不用 wgpu 上游的 `wgpu-core-remote`（Firefox 在用；它對壞的號碼是 panic，Firefox 靠 GPU process 可以重開來擋）；和 machopo 釘的 wgpu 版本合不合，開始時確認。
-  - 每個頁面的 device 和合成的 device 的關係：同一個 wgpu instance 裡的兩個 device，texture 怎麼交過去（L 的那一題）。
+  - 每個頁面的 device 和合成的 device 的關係：同一個 wgpu instance 裡的兩個 device，texture 怎麼交過去（RFC 0258 的 L2 的那一題）。
   - 沒有 GPU process（thread 模式）時 WebGPU 開不開（Firefox 預設關）。
   - API 的範圍和 WPT 的哪些目錄當驗收。
 - **WebGL**：要 ANGLE（三家都是）；指令的通道和輸出的 shared image 和 WebGPU 同一種。
-- **video**：三家的像素都不經過 renderer；解碼在 GPU process 或另一個專用的 process；frame 是背後為 OS buffer 的 shared image（L 做的那一種），要不要升成 OS 的 layer 由 Viz 決定。
+- **video**：[RFC 0258](../0258-media-roadmap/README.md)。三家硬體解碼的像素都不經過 renderer；軟體解碼的 Chromium 在 renderer、Firefox 在專用的 process，像素從那裡過去。
 
 ## machopo 自己會碰到的
 
