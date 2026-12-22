@@ -32,7 +32,7 @@
   - autoplay：沒有使用者的操作時擋不擋有聲音的（Chromium 桌面版看 Media Engagement；user activation 已經有）。
   - 控制列怎麼做：user agent 的 shadow tree（Chromium 的做法）。
   - 測試的時鐘：假的裝置照真的時間走，WPT 會慢；能不能快轉。
-- **F**：在 [RFC 0259](../0259-ffmpeg-decoders/README.md) 的「已決定的事項」和「待決定」。解出來的畫面直接寫進要交給 Viz 的共用記憶體，不在那份裡，見 V。
+- **F**：2026-12-22 做完，在 [RFC 0259](../0259-ffmpeg-decoders/README.md) 的「已決定的事項」。解出來的畫面直接寫進要交給 Viz 的共用記憶體，不在那份裡，見 V。
 - **L1**：
   - `MAX_SHARED_IMAGE_BYTES` 現在是一塊 tile（256 KiB），1080p 的 4:2:0 是約 3 MB：照種類分開的上限；每個 client 的影片額度。
   - 一張 shared image 三個 plane，或三張 shared image；region 怎麼輪流用（每秒 30 到 60 張）。

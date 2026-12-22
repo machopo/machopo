@@ -30,10 +30,10 @@
 碰到的：
 
 - 原生 Windows 的 `make` 看不懂 Git Bash 的路徑（`/c/...`、`/tmp/...`），在原始碼的資料夾裡編就沒事。
-- `make install` 失敗（指令的引號被切斷），直接從編的資料夾拿 `.lib` 和標頭檔。CI 上用 runner 附的 MSYS2，應該沒有這兩個問題，沒有試過。
+- `make install` 失敗（指令的引號被切斷），直接從編的資料夾拿 `.lib` 和標頭檔。CI 上用 runner 附的 MSYS2，也直接從編的資料夾拿。
 - `--extra-cflags=-MD` 之後 C runtime 和 Rust 一致，連結時沒有 `LNK4098`。
 
-- 執行檔多了一個系統的 DLL：`bcrypt.dll`，FFmpeg 的亂數（`av_random_seed`）用的，解碼用不到，`configure` 沒有關掉它的選項。它是 Microsoft 簽章的，renderer 的 sandbox 應該載入得了，第 2 步在 sandbox 裡確認；載入不了時改產生出來的 `config.h`。
+- 執行檔多了一個系統的 DLL：`bcrypt.dll`，FFmpeg 的亂數（`av_random_seed`）用的，解碼用不到，`configure` 沒有關掉它的選項。它是 Microsoft 簽章的，renderer 的 sandbox 載入得了（`progress.md`）。
 
 ## 正確性
 
@@ -47,7 +47,7 @@
 | Opus | 每個 sample 都相同 |
 
 - H.264 一開始不同：參考用的 MP4 是從沒有時間的 `.h264` 直接包起來的，`ffmpeg` 照時間丟了 2 張。改讀原始的 `.h264`、不丟不補（`-fps_mode passthrough`）就相同。寫測試時參考的輸出要這樣產生。
-- AAC 開頭多出來的要由播放流程丟掉（容器或 `skip_samples` 說多少），A 要處理。
+- AAC 開頭多出來的要由播放流程丟掉（容器說多少；第 11 條）。
 
 ## HE-AAC
 
@@ -94,7 +94,7 @@ AAC 每秒解約 17 萬包、Opus 約 5 萬包，可以忽略（一秒的聲音�
 - 一個只用公開 API 的 C 程式（送封包、收畫面、留著、最後再看一次），串流另外用 Python 照規範寫一份，不經過 machopo 的任何程式：Homebrew 的 FFmpeg 9.0.2 和當天的 `master`（`43ba638`）都重現，第二張從 90/90 變成 90/100。`ffmpeg` 指令解這個檔沒有任何警告。
 - FFmpeg 自己的規則是不能這樣寫：`libavutil/buffer.h` 說只剩一個參考時才可以寫，而那張畫面這時 `av_frame_is_writable` 是 0；`h264_field_start` 裡就有一段「This frame was already output, we cannot draw into it anymore」，是 2018-01 為了 OSS-Fuzz 找到的當掉加的（`476665d4de`），只看 `DELAYED_PIC_REF`，漏了這一種。
 
-同一段在 2026-11-28 又修了一個（`a08f7b803e`：畫面已經交出去、另一半不解時，沒有回報進度，多條執行緒會卡死）。它在 `master`，2026-12-22 時還不在 `release/9.1`，我們的 release 也沒有。我們有沒有碰得到，還沒試。
+同一段在 2026-11-28 又修了一個（`a08f7b803e`：畫面已經交出去、另一半不解時，沒有回報進度，多條執行緒會卡死）。它在 `master`，2026-12-22 時還不在 `release/9.1`，我們的 release 也沒有。沒有特地試過我們碰不碰得到；fuzzer 用 1 到 4 條執行緒跑、一個輸入超過 60 秒算失敗，沒有遇到。
 
 一般的 MP4 把兩半放在同一包，碰不到；惡意的檔案做得出來。只有一條執行緒時是「畫面自己變了」；用的人在別的 thread 讀、或解碼器開多條執行緒時是 data race，違反「用這個 crate 的程式不可能造成 undefined behavior」。
 
@@ -141,7 +141,7 @@ Chromium 也是直接用 FFmpeg 畫的畫面，不複製（沒有查它知不知
 
 ## 找錯用的那一份要注意的
 
-在 CI 上編得過，也解得出一樣的結果（`progress.md` 的 1b）。拿來 fuzz 過，CI 的和 macOS 上自己編的都是（`progress.md` 的 3a；關掉組合語言：`README.md` 的第 7 條）：
+在 CI 上編得過，也解得出一樣的結果，拿來 fuzz 過，CI 的和 macOS 上自己編的都是（`progress.md`；關掉組合語言：`README.md` 的第 7 條）：
 
 - 那次連結的是 clang 自己的 AddressSanitizer 的 runtime。fuzz 時由 Rust 的 nightly 提供，C 的部分是 runner 上的 clang 編的，兩邊的 LLVM 版本不同。它們的介面很少變，CI 上 clang 15 編的接得起來。macOS 上是 Homebrew 的 clang 23 編的，接得起來；蘋果自己的 clang 沒有試（它的 AddressSanitizer 用自己的版本號，接不上 Rust 的【推論】）。
 - 手寫的組合語言沒有標記：裡面的越界看不到，走到哪裡也不會回報。關掉組合語言（`--disable-asm`）時走 C 的版本，檢查得到，但是慢很多。

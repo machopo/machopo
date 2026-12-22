@@ -1,28 +1,28 @@
 # RFC 0259：FFmpeg 的解碼器（fork、預先編好的函式庫和包它的 crate）
 
 - 開始日期：2026-12-22
-- 狀態：🚧 已排程：2026-12-22（已決定的事項第 1 到 13 條）
-- 細節：`details.md`；進度：`progress.md`
+- 狀態：✅ 已完成：2026-12-22
+- 細節：`details.md`；進度和驗收：`progress.md`
 
 [RFC 0258](../0258-media-roadmap/README.md) 路線圖的 F。範圍、格式、為什麼用 FFmpeg、軟體解碼放在 renderer，都在那份決定了，這裡不重複。
 
 ## 摘要
 
-machopo 要解 H.264、VP9、AAC、Opus。這份做三樣東西：(1) FFmpeg 的 fork `machopo/grempreg`，它的 CI 把裁剪過的 FFmpeg 編成三個平台的靜態函式庫，連同 Rust 的綁定放上 release；(2) machopo 裡一個新的 crate，編譯時下載並驗證它，包成安全的「給一包壓縮資料，拿回一張畫面或一段聲音」；(3) 對這個 crate 的 fuzz 和跟著 FFmpeg 升級的做法。
+machopo 要解 H.264、VP9、AAC、Opus。這份做了三樣東西：(1) FFmpeg 的 fork `machopo/grempreg`，它的 CI 把裁剪過的 FFmpeg 編成三個平台的靜態函式庫，連同 Rust 的綁定放上 release；(2) machopo 裡一個新的 crate `media_ffmpeg`，編譯時下載並驗證它，包成安全的「給一包壓縮資料，拿回一張畫面或一段聲音」；(3) 對這個 crate 的 fuzz 和跟著 FFmpeg 升級的做法。
 
-這份做完時網頁上看不到差別：還沒有人用它。`<audio>`（路線圖的 A）的最後一段和 `<video>`（V）接上去之後才播得出來。
+網頁上還看不到差別，因為還沒有人用它。`<audio>`（路線圖的 A）的最後一段和 `<video>`（V）接上去之後才播得出來。
 
 ## 動機
 
-- machopo 沒有任何影音的解碼器。路線圖的 A 最後一段和 V 都要等這份。
+- 開始時 machopo 沒有任何影音的解碼器，路線圖的 A 最後一段和 V 都要等這份。
 - FFmpeg 是 C，解析的是網頁給的資料。誰編的、哪一版、怎麼包、怎麼測，要在有人用它之前定好，不能等播放流程寫到一半時才補。
 
 目標：
 
 1. 開發的人不用裝任何東西：`cargo build` 自己下載編好的函式庫，雜湊不符就停下來。
-2. 用這個 crate 的程式不可能造成 undefined behavior（假設 FFmpeg 本身沒有錯；它有錯時靠 renderer 的 sandbox）。
+2. 用這個 crate 的程式不可能造成 undefined behavior（假設 FFmpeg 本身沒有錯；它有錯時靠 renderer 的 sandbox）。做到了，除了第 14 條的那一種。
 3. 四個解碼器的輸出和 `ffmpeg` 相同。
-4. 出安全更新時，換一個版本只要跑一個指令、等 CI、看測試。
+4. 出安全更新時，machopo 換一個版本只要跑一個指令、看測試。
 
 **不在範圍內**：
 
@@ -54,13 +54,15 @@ decoder.flush(); // 拖曳之後
 
 1. 在 `grempreg` 把 `machopo` 分支移到新的修正版，推 `machopo-v9.1.1-1` 這樣的 tag，等 CI（每個平台幾分鐘）。
 2. 在 machopo 跑 `python3 scripts/ci.py ffmpeg machopo-v9.1.1-1`，它下載新的 release、算好雜湊、改好設定。
-3. 跑這個 crate 的測試，照它的 `soundness.md` 重看一次假設，兩邊一起 commit。
+3. 跑這個 crate 的測試和 fuzzer，照它的 `soundness.md` 重看一次假設。
+
+整個步驟在 `docs/README.md` 的「升級 FFmpeg」。
 
 ## 詳細設計
 
 ### fork：`machopo/grempreg`
 
-- `machopo` 分支從 FFmpeg 的 tag `n9.1` 開始。FFmpeg 的原始碼先不改；之後要改時照其他 fork 的規則（`machopo:` 註解、記在 `README.machopo.md`）。
+- `machopo` 分支從 FFmpeg 的 tag `n9.1` 開始。FFmpeg 的原始碼沒有改；之後要改時照其他 fork 的規則（`machopo:` 註解、記在 `README.machopo.md`）。
 - 我們的東西都在 `machopo/` 底下：裁剪的設定、編譯的腳本、給 `bindgen` 的標頭檔和要留下的函式清單。加上一個 workflow。這樣換到新的 FFmpeg 時不會衝突。
 - repo 改了名字，但 `README.machopo.md` 和 repo 的描述寫明它是 FFmpeg 的 fork，授權和版權的檔案原樣留著；函式庫照舊叫 `avcodec`、`avutil`、`swresample`。
 
@@ -82,15 +84,16 @@ decoder.flush(); // 拖曳之後
 | Linux x86-64 | clang | `ubuntu-22.04` |
 | Linux x86-64，找錯用 | clang，加上 AddressSanitizer 和 fuzz 的標記 | `ubuntu-22.04` |
 
-### machopo 的 crate
+### machopo 的 crate：`media_ffmpeg`
 
 **下載**（`build.rs`）：
 
-- 用哪個 tag、每個平台的 SHA-256 寫在 crate 裡的一個檔案。下載到 cargo 的資料夾底下，驗證過才解開；已經有驗證過的就不再下載。
-- 環境變數指到本機的資料夾時改用那一份，不下載也不驗證：改 fork、或在沒有編好的平台上用。
+- 用哪個 tag、每個平台的 SHA-256 寫在 crate 裡的 `grempreg.txt`。下載到 cargo 的資料夾底下，驗證過才解開；已經有驗證過的就不再下載。
+- 環境變數 `GREMPREG_DIR` 指到本機的資料夾時改用那一份，不下載也不驗證：改 fork、或在沒有編好的平台上用。
 - 沒有對應的平台、下載失敗、雜湊不符：停下來說明原因，不換成別的版本。
+- 編 fuzzer 時連結找錯用的那一份；沒有那一份的平台用平常的，印出警告。
 
-**安全的那一層**是 machopo 裡第四個可以寫 `unsafe` 的 crate（現在是 `bindings`、`ipc`、`viz_platform`）。它要守住的，寫進它的 `soundness.md`：
+**安全的那一層**是 machopo 裡第四個可以寫 `unsafe` 的 crate（其他的是 `bindings`、`ipc`、`viz_platform`）。它守住的，論證在它的 `soundness.md`：
 
 | 要注意的 | 怎麼守 |
 | --- | --- |
@@ -99,31 +102,32 @@ decoder.flush(); // 拖曳之後
 | 解析度、格式、聲道數在中途會變 | 每一張都重新讀，不記上一張的 |
 | 畫面的記憶體是 FFmpeg 的，解碼器還拿它當參考 | 交出去的只能讀，並且拿著它的參考計數 |
 | 解碼器在 thread 之間移動 | 可以交給別的 thread，不能同時用 |
-| 惡意的檔案說自己非常大 | 開解碼器時給長寬的上限，FFmpeg 配置之前檢查 |
+| 惡意的檔案說自己非常大 | 開解碼器時給上限：整張的在 FFmpeg 配置之前檢查，每一邊的在拿到畫面時檢查 |
 | 函式庫和綁定對不上 | 兩個在同一個壓縮檔裡；測試比對版本號 |
 | FFmpeg 的 log 寫到 stderr | 關掉 |
 
 它只做解碼：不知道檔案格式、網頁、畫面怎麼顯示，不依賴 machopo 的其他 crate（`base` 除外）。
 
-支援的像素格式先只有 8 bit 的 4:2:0（路線圖第 2 條的格式和 L1 收的）；其他的（10 bit、4:4:4）回報「不支援」，不交出去。
+支援的像素格式只有 8 bit 的 4:2:0（路線圖第 2 條的格式和 L1 收的）；其他的（10 bit、4:4:4）回報「不支援」，不交出去。
 
 ### 測試
 
-- **正確性**：四種格式各一個自己做的小檔案放在 crate 裡，影像的雜湊、聲音的 PCM 和 `ffmpeg` 的輸出比。檔案是拆好的一包一包，因為這個 crate 不認得容器。
+- **正確性**：每種格式自己做的小檔案放在 crate 裡（另外有 HE-AAC 兩版、裁切的和交錯的 H.264），影像的雜湊、聲音的 PCM 和 `ffmpeg` 的輸出比。檔案是拆好的一包一包，因為這個 crate 不認得容器。
 - **壞資料**：固定的幾組改壞的封包，不能當掉，要回報錯誤或照樣解。
 - **安全的那一層**：負的行寬、中途換解析度、拿著畫面時關掉解碼器、`flush` 之後再解。
 - **授權**：測試檢查 `avcodec_license()` 是 LGPL 2.1，不小心打開 GPL 的部分時會失敗。
 - **下載**：雜湊不符、沒有這個平台時停下來。
 - **sandbox**：在三個平台的 renderer 的 sandbox 裡真的解一張（FFmpeg 會開 thread、問 CPU 支援什麼，在 Windows 上多用一個系統的 DLL）。
-- **fuzz**：每天的 CI 用找錯用的那一份跑，四個解碼器各一個 target，和 `browser` 的 fuzzer 同一種做法。
+- **fuzz**：每天的 CI 用找錯用的那一份跑 20 分鐘，四個解碼器各一個 target，和 `browser` 的 fuzzer 同一種做法。輸入的格式就是測試的樣本，所以從樣本開始；中間穿插用的人會做的事（`flush`、先不收、留著之前的畫面、1 到 4 條執行緒），檢查和 `cargo test` 的共用。跑完把找到的輸入再用平常的那一份跑一次。
+- **升級的指令**：用假的 release 和 FFmpeg 的 repo 測，不連網路。
 
 ### 分階段
 
-1. **fork 和 CI**：建 `machopo/grempreg`，三個平台和找錯用的那一份編得過，發第一個 release。驗收：在 Windows 上下載下來、用試編時的程式解出一樣的結果。
-2. **crate**：下載和驗證、安全的那一層、測試、`soundness.md`；`sanity.py unsafe` 的清單、`docs/architecture.md`、`CLAUDE.md` 的 `unsafe` 那一條。三個平台都要跑過。
-3. **fuzz 和升級**：每天的 CI、更新雜湊的指令、發現 FFmpeg 出新的修正版時提醒；`docs/README.md` 加「升級 FFmpeg」。
+1. **fork 和 CI**：建 `machopo/grempreg`，三個平台和找錯用的那一份，第一個 release。
+2. **crate**：下載和驗證、安全的那一層、測試、`soundness.md`；`sanity.py unsafe` 的清單、`docs/architecture.md`、`CLAUDE.md` 的 `unsafe` 那一條。
+3. **fuzz 和升級**：每天的 CI、更新雜湊的指令、FFmpeg 出新的修正版時提醒；`docs/README.md` 的「升級 FFmpeg」。
 
-第 2 步做完，A 的最後一段和 V 就可以開始用。
+A 的最後一段和 V 可以開始用了；用的時候要知道的在 `crates/media_ffmpeg/README.md` 的「用法」。
 
 ## 缺點
 
@@ -173,7 +177,9 @@ decoder.flush(); // 拖曳之後
 13. **第 2 步在 macOS 上做；HE-AAC 兩版都在那裡用系統附的 `afconvert` 做出測試檔，試過的才寫「支援」**。macOS 是主要的驗收平台，在那裡編也不用等 GitHub 的機器。第 1 版在 Windows 上已經用系統的編碼器做出檔案、解對了（`details.md` 的「HE-AAC」）；第 2 版（連立體聲也省掉）Windows 做不出來。
 14. **H.264 交出去的畫面又被寫：當成已知的問題，不修，等 FFmpeg 更新**（2026-12-22，`details.md` 的「交出去的畫面又被寫」）。後果只是畫面的一半變了，不會越界，一般的影片碰不到；fork 繼續不改 FFmpeg 的原始碼。代價是 `media_ffmpeg` 的「safe 的程式不會有 undefined behavior」少了這一種，寫在它的 `soundness.md`。有一個測試確認 bug 還在，升級到修好的版本時會失敗。不選在 fork 修（每次升級要重看一個自己的修正），不選複製一份（每張多花時間，多條執行緒時還擋不完全）。
 
-15. **每天的 CI 比對 FFmpeg 的 tag，同一系列有新的修正版就失敗**（2026-12-22）：`nightly.yml` 的 `ffmpeg-release` 跑 `ci.py ffmpeg --check`，幾秒；升級之前每天都是紅的。9.2 這種新的系列只印出來：它帶來的是新功能，舊的系列還會繼續出修正版。看的是 FFmpeg 在 GitHub 的鏡像，和 fork 的上游同一個。不選只寫進文件：這份函式庫解析網頁的資料，9.0 出來後不到四個月有三個修正版、第一個只隔 9 天，靠人記容易漏。Chromium 沒有對應的做法，它跟著 `master` 定期合併。
+開始第 3 步的後半時（2026-12-22）：
+
+15. **每天的 CI 比對 FFmpeg 的 tag，同一系列有新的修正版就失敗**：`nightly.yml` 的 `ffmpeg-release` 跑 `ci.py ffmpeg --check`，幾秒；升級之前每天都是紅的。9.2 這種新的系列只印出來：它帶來的是新功能，舊的系列還會繼續出修正版。看的是 FFmpeg 在 GitHub 的鏡像，和 fork 的上游同一個。不選只寫進文件：這份函式庫解析網頁的資料，9.0 出來後不到四個月有三個修正版、第一個只隔 9 天，靠人記容易漏。Chromium 沒有對應的做法，它跟著 `master` 定期合併。
 
 ## 待決定
 

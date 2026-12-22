@@ -40,6 +40,12 @@ fuzzer（`--cfg fuzzing`）在 Linux 上連結同一個 release 的另一份（`
 
 換一個 release：`python3 scripts/ci.py ffmpeg <tag>` 下載它、算雜湊、改寫 `grempreg.txt`；整個步驟見 `docs/README.md` 的「升級 FFmpeg」。FFmpeg 出了新的修正版時，每天的 CI 會失敗（`ci.py ffmpeg --check`）。
 
+fork 發下一個 release 時一起改的：
+
+- `link.txt` 不列 `atomic`：Linux 上 `configure` 找得到就列，但是沒有東西用到它。之後拿掉 `build/prebuilt.rs` 略過它的那一段。
+- `bindings.h` 加 `AV_CODEC_FLAG_UNALIGNED`（帶轉型的巨集，`bindgen` 不產生）。之後拿掉 `src/ffi.rs` 自己寫的。
+- 看新版有沒有 `a08f7b803e`：H.264 開多條執行緒時可能卡死的修正，9.1 沒有。我們的 fuzzer 沒有遇到過，也沒有特地試過。
+
 ## 測試
 
 `cargo test -p media_ffmpeg`。整合測試在 `tests/it/`：
