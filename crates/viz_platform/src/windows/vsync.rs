@@ -7,9 +7,13 @@
 //! API is absent or unsupported (Windows 10), falls back to
 //! `IDXGIOutput::WaitForVBlank`, and finally to [`SoftwareVSyncSource`] (60 Hz)
 //! when neither display sync backend is available (headless / RDP / error).
+//!
+//! Where Viz is a GPU process, the source stays in the browser's process, as
+//! macOS's and Linux's do, and its ticks go from `VizVSyncWin` straight to
+//! the GPU process's channel ([`VSyncSource::forward_ticks`]).
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -21,8 +25,8 @@ use windows::Win32::System::Performance::QueryPerformanceFrequency;
 
 use super::{DCompLib, WinEvent};
 use crate::vsync::{
-    DEFAULT_VSYNC_INTERVAL, SoftwareVSyncSource, VSyncSource, VSyncTick, clamp_vsync_interval,
-    refresh_interval_from_dwm_timing, smooth_measured_interval,
+    DEFAULT_VSYNC_INTERVAL, ForwardTicks, SoftwareVSyncSource, VSyncSource, VSyncTick,
+    clamp_vsync_interval, refresh_interval_from_dwm_timing, smooth_measured_interval,
 };
 
 /// Timeout for each `DCompositionWaitForCompositorClock` wait so a locked
@@ -56,6 +60,8 @@ struct SharedState {
     shutdown: AtomicBool,
     interval_ns: AtomicU64,
     wake_event: WinEvent,
+    /// Where the ticks go instead of the channel Viz reads, once set.
+    forward: OnceLock<ForwardTicks>,
 }
 
 impl SharedState {
@@ -100,6 +106,7 @@ impl WindowsVSyncSource {
             shutdown: AtomicBool::new(false),
             interval_ns: AtomicU64::new(initial_ns),
             wake_event,
+            forward: OnceLock::new(),
         });
         let (tick_tx, tick_rx) = bounded::<VSyncTick>(TICK_CHANNEL_CAPACITY);
         let (init_tx, init_rx) = bounded::<Result<WindowsVSyncBackend, String>>(1);
@@ -157,6 +164,10 @@ impl VSyncSource for WindowsVSyncSource {
 
     fn external_receiver(&self) -> Option<&Receiver<VSyncTick>> {
         Some(&self.tick_rx)
+    }
+
+    fn forward_ticks(&mut self, to: ForwardTicks) -> bool {
+        self.shared.forward.set(to).is_ok()
     }
 }
 
@@ -427,10 +438,18 @@ fn run_vsync_worker(
             timestamp: now,
             interval,
         };
-        match tick_tx.try_send(tick) {
-            Ok(()) | Err(TrySendError::Full(_)) => {}
-            Err(TrySendError::Disconnected(_)) => break,
+        if !deliver(&shared, &tick_tx, tick) {
+            break;
         }
+    }
+}
+
+/// Gives `tick` to where ticks are forwarded, once that is set, and else to
+/// the channel Viz reads: false once neither takes them any more.
+fn deliver(shared: &SharedState, tick_tx: &Sender<VSyncTick>, tick: VSyncTick) -> bool {
+    match shared.forward.get() {
+        Some(forward) => forward(tick),
+        None => !matches!(tick_tx.try_send(tick), Err(TrySendError::Disconnected(_))),
     }
 }
 
@@ -485,6 +504,32 @@ mod tests {
             started.elapsed() < Duration::from_millis(200),
             "WindowsVSyncSource::drop took {:?}",
             started.elapsed()
+        );
+    }
+
+    /// Forwarded, the display's ticks go only there, on the source's thread,
+    /// while the source is active: Viz's channel gets none.
+    #[test]
+    fn forwarded_ticks_go_only_where_they_are_forwarded() {
+        let Ok(mut src) = WindowsVSyncSource::new() else {
+            return;
+        };
+        let (to_gpu, forwarded) = crossbeam_channel::unbounded();
+        assert!(src.forward_ticks(Box::new(move |tick| to_gpu.send(tick).is_ok())));
+        assert!(!src.forward_ticks(Box::new(|_| true)), "once only");
+        assert!(forwarded.recv_timeout(Duration::from_millis(40)).is_err());
+        src.set_active(true);
+        for _ in 0..3 {
+            forwarded
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the display's ticks");
+        }
+        assert!(src.tick_rx.is_empty(), "a forwarded tick isn't Viz's too");
+        // What they went to has gone: the thread ends, and drops its sender.
+        drop(forwarded);
+        assert_eq!(
+            src.tick_rx.recv_timeout(Duration::from_secs(30)),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
         );
     }
 

@@ -1,7 +1,9 @@
 //! A handle that crosses with a message to be handed on, never read here
 //! (Chromium's `mojo::PlatformHandle`, a mojom `handle<platform>`): what
 //! a child gives its host to pass to someone else, as a GPU process gives
-//! the browser the buffer it drew a frame into, for the compositor. It
+//! the browser the buffer it drew a frame into, for the compositor; or a
+//! host its child, as the browser gives a GPU process the surfaces its
+//! window shows, on Windows, for the system to make a swap chain on. It
 //! goes in a message's value as a [`PlatformHandle`]; the codec moves its
 //! handle into the message's (the payload holds which of them it is), and
 //! the value read back has the handle the receiving end was given.
@@ -52,6 +54,20 @@ impl From<PlatformHandle> for std::os::fd::OwnedFd {
 impl std::os::fd::AsFd for PlatformHandle {
     fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
         self.0.as_fd()
+    }
+}
+
+#[cfg(windows)]
+impl From<std::os::windows::io::OwnedHandle> for PlatformHandle {
+    fn from(handle: std::os::windows::io::OwnedHandle) -> Self {
+        Self(handle.into())
+    }
+}
+
+#[cfg(windows)]
+impl From<PlatformHandle> for std::os::windows::io::OwnedHandle {
+    fn from(handle: PlatformHandle) -> Self {
+        handle.0.into()
     }
 }
 

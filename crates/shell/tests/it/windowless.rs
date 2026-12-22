@@ -520,6 +520,106 @@ fn a_gpu_process_says_where_it_draws_the_window() {
     window.shutdown();
 }
 
+/// What stands in for Windows' window: it gives each GPU process two
+/// surfaces, no window showing them, and hears what the process says.
+#[cfg(windows)]
+struct Surfaces(crossbeam_channel::Sender<(u64, protocol::gpu_channel::PresentationMsg)>);
+
+#[cfg(windows)]
+impl browser::GpuPresentation for Surfaces {
+    fn connect(
+        &self,
+        _: Box<dyn Fn(protocol::gpu_channel::BufferId) + Send + Sync>,
+    ) -> Result<browser::GpuConnected, String> {
+        let surfaces = viz_platform::windows::WindowSurfaces::new()?;
+        Ok(browser::GpuConnected {
+            generation: 7,
+            surfaces: Some(protocol::gpu_channel::CompositionSurfaces {
+                content: surfaces.content.into(),
+                backdrop: surfaces.backdrop.into(),
+            }),
+        })
+    }
+
+    fn take(
+        &self,
+        generation: u64,
+        msg: protocol::gpu_channel::PresentationMsg,
+    ) -> Result<(), String> {
+        self.0.send((generation, msg)).map_err(|e| e.to_string())
+    }
+
+    fn close(&self) {}
+}
+
+/// A GPU process given Windows' window draws into the surfaces the browser
+/// gives it, whose handles cross to it, with nothing of the window in its
+/// process, and says once that there is a frame in them, however many it
+/// draws; what it draws is read back.
+#[cfg(windows)]
+#[test]
+fn a_gpu_process_draws_into_the_windows_surfaces_and_says_so_once() {
+    let size = Size::new(400, 300);
+    let (host_tx, host_rx) = unbounded();
+    let (said, presentation) = unbounded();
+    let gpu = shell::gpu_process_launcher(
+        PathBuf::from(env!("CARGO_BIN_EXE_machopo")),
+        protocol::gpu_channel::GpuOutput::Window {
+            size,
+            scale: 1.0,
+            background: gfx::Color::WHITE,
+            readback: true,
+            dmabuf: None,
+        },
+        None,
+        None,
+        Some(std::sync::Arc::new(Surfaces(said))),
+    );
+    let mut window = BrowserWindow::start(
+        browser_window::Options {
+            test_fonts: true,
+            automation: true,
+            ..Default::default()
+        },
+        size,
+        1.0,
+        gpu,
+        Box::new(NoClipboard),
+        Box::new(move |tab, msg| {
+            let _ = host_tx.send((tab, msg));
+        }),
+        Box::new(|_| {}),
+    )
+    .unwrap();
+    assert!(window.gpu_process_id().is_some());
+    for _ in 0..3 {
+        let copied = Rc::new(Cell::new(None));
+        let copy = Rc::clone(&copied);
+        window.request_copy_of_output(move |output| copy.set(Some(output)));
+        let output = loop {
+            if let Some(output) = copied.take() {
+                break output.expect("the output is read back");
+            }
+            let (tab, event) = host_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            window.on_contents_event(tab, event).unwrap();
+        };
+        assert_eq!(output.size, size);
+        window
+            .viz()
+            .send(VizMsg::Display(DisplayMsg::ForceRedraw))
+            .unwrap();
+    }
+    window.shutdown();
+    let said: Vec<_> = presentation.try_iter().collect();
+    assert!(
+        matches!(
+            said.as_slice(),
+            [(7, protocol::gpu_channel::PresentationMsg::FirstFrame)]
+        ),
+        "{said:?}"
+    );
+}
+
 /// A `wait-change` right after input compares with the element before the
 /// input, which has changed it by the time the page is looked at (`platform`
 /// lines between them don't count); any other compares with when it began.

@@ -856,9 +856,9 @@ def cmd_scenarios(args: argparse.Namespace) -> int:
     Viz is a GPU process of its own (machopo's, started again), with
     `--in-process-gpu` threads of the browser's: of the test's own process
     without `--window`. A real window has a GPU process unless said on macOS
-    and Linux, machopo's own default there; Windows' window can't show one's
-    drawing yet, so its Viz is threads of machopo's, and machopo refuses
-    `--gpu-process` with it."""
+    and Linux, machopo's own default there; on Windows its Viz is threads
+    of machopo's, its default still, but with `--gpu-process`. What the
+    window itself shows is checked with both there, unless one is said."""
     if gpu_process_with_single_process(args):
         return 2
     env = gpu_process_env(
@@ -918,9 +918,14 @@ def cmd_scenarios(args: argparse.Namespace) -> int:
         import common
         import window_pixels
 
-        switches = ["--single-process"] if args.single_process else ["--in-process-gpu"]
-        if not window_pixels.run(common.machopo_binary(), switches):
-            failures += 1
+        if args.single_process:
+            modes = ["--single-process"]
+        elif args.gpu_process is None:
+            modes = ["--in-process-gpu", "--gpu-process"]
+        else:
+            modes = ["--gpu-process" if args.gpu_process else "--in-process-gpu"]
+        binary = common.machopo_binary()
+        failures += sum(not window_pixels.run(binary, [mode]) for mode in modes)
     return 1 if failures else 0
 
 
@@ -1238,8 +1243,7 @@ def gpu_process_env(gpu_process: bool | None, can_be_process: bool = True) -> di
 
 def real_window_has_gpu_process() -> bool:
     """Whether a real window has a GPU process unless said: macOS's and
-    Linux's, machopo's own default (Windows' window can't show one's
-    drawing yet)."""
+    Linux's, machopo's own default (Windows' can, but isn't its default)."""
     return sys.platform in ("darwin", "linux")
 
 
@@ -2214,8 +2218,7 @@ def main() -> int:
             action="store_const",
             const=True,
             help="run machopo with --gpu-process: Viz a process of its own (sets MACHOPO_GPU_PROCESS=1); the "
-            "default where the run can have one (not --single-process; with --window, macOS and Linux only: "
-            "Windows' window has none)",
+            "default where the run can have one (not --single-process), but with --window on Windows",
         )
         where.add_argument(
             "--in-process-gpu",

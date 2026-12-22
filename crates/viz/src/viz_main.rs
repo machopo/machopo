@@ -120,6 +120,13 @@ fn crash() -> ! {
     {
         tracing::warn!(%error, "the crash can't skip the core dump");
     }
+    // Windows' error reporting takes a process that aborts the same way, and
+    // may send what it had to Microsoft before the process is over (50
+    // seconds, once). This one ends at once, with the status of one that
+    // aborted (STATUS_STACK_BUFFER_OVERRUN, `__fastfail`'s).
+    #[cfg(windows)]
+    ipc::platform::terminate_current_process_immediately(0xC000_0409_u32.cast_signed());
+    #[cfg(not(windows))]
     std::process::abort()
 }
 
@@ -538,18 +545,18 @@ fn tick_here(tick: gpu_channel::VSyncTick, now: Instant, now_ticks: ipc::TimeTic
 }
 
 /// A browser's window, as the GPU process draws it (`GpuOutput::Window`).
-#[cfg_attr(
-    not(target_os = "macos"),
-    expect(dead_code, reason = "what the platform's windows don't need")
-)]
+#[expect(dead_code, reason = "what another platform's windows need")]
 struct WindowOutput {
     size: gfx::Size,
     scale: f32,
     background: gfx::Color,
     readback: bool,
     /// What the window's compositor takes buffers as, on Linux.
-    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "Linux's"))]
     dmabuf: Option<Box<gpu_channel::DmabufTarget>>,
+    /// What the window shows of this process, on Windows.
+    surfaces: Option<gpu_channel::CompositionSurfaces>,
+    /// Whether Viz's ticks are a display's, not a timer's.
+    display_ticks: bool,
     /// What Viz tells the browser.
     host: FrameSinkManagerClient,
     /// The window's buffers, on Linux: what the browser is told of them,
@@ -559,6 +566,9 @@ struct WindowOutput {
         Box<dyn Fn(viz_platform::linux::BufferEvent) + Send>,
         viz_platform::linux::BufferReleases,
     ),
+    /// Tells the browser there is a frame in `surfaces`, on Windows.
+    #[cfg(windows)]
+    first_frame: Box<dyn FnOnce() + Send>,
 }
 
 /// What Viz draws a browser's window with in the GPU process
@@ -642,11 +652,37 @@ fn presentation_msg(
     })
 }
 
+/// What Viz draws a browser's window with in the GPU process on Windows
+/// (`GpuOutput::Window`; Chromium's `DCompPresenter`): on `CrGpuMain`, swap
+/// chains on the composition surfaces the browser gave this process, whose
+/// window's tree shows them once it hears there is a frame in them
+/// (`PresentationMsg::FirstFrame`).
+#[cfg(windows)]
+fn window_renderer(window: WindowOutput) -> Result<WgpuRenderer, String> {
+    let surfaces = window
+        .surfaces
+        .ok_or("the browser gave nothing of the window's to draw into")?;
+    let presenter = viz_platform::windows::WindowsDCompPresenter::new(
+        viz_platform::windows::WindowSurfaces {
+            content: surfaces.content.into(),
+            backdrop: surfaces.backdrop.into(),
+        },
+        &crate::gpu_context::instance(),
+        window.size,
+        window.scale,
+        window.background,
+        window.readback,
+        window.display_ticks,
+        Some(window.first_frame),
+    )?;
+    WgpuRenderer::with_presenter(Box::new(presenter), GpuSharedImages::new())
+}
+
 /// Elsewhere a window's output stays in the browser's process: a browser
 /// that asks for it here is told Viz can't draw.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn window_renderer(_: WindowOutput) -> Result<WgpuRenderer, String> {
-    Err("a GPU process draws a browser's window only on macOS and Linux".to_owned())
+    Err("a GPU process draws no browser's window on this platform".to_owned())
 }
 
 /// What [`run_gpu_process`] stops waiting at.
@@ -778,6 +814,7 @@ pub fn run_gpu_process(channel: Channel, watchdog: Watchdog, sandbox: GpuSandbox
         Ok(GpuInit {
             viz,
             output,
+            surfaces,
             forwarded_vsync,
         }) => {
             let host_link = link.clone();
@@ -841,15 +878,31 @@ pub fn run_gpu_process(channel: Channel, watchdog: Watchdog, sandbox: GpuSandbox
                             Box::new(send);
                         (send, releases)
                     };
+                    #[cfg(windows)]
+                    let first_frame = {
+                        let to_browser = link.clone();
+                        Box::new(move || {
+                            send_on(
+                                &to_browser,
+                                to_browser::PRESENTATION,
+                                &gpu_channel::PresentationMsg::FirstFrame,
+                                "the window's first frame after the channel",
+                            );
+                        })
+                    };
                     let window = WindowOutput {
                         size,
                         scale,
                         background,
                         readback,
                         dmabuf,
+                        surfaces,
+                        display_ticks: forwarded_vsync,
                         host: Arc::clone(&host),
                         #[cfg(target_os = "linux")]
                         buffers,
+                        #[cfg(windows)]
+                        first_frame,
                     };
                     crate::spawn_viz_compositor_thread_watched(
                         from_browser,
@@ -1104,18 +1157,23 @@ mod tests {
                 shared_image_limits: protocol::viz::SharedImageLimits::default(),
             },
             output: GpuOutput::Offscreen(gfx::Size::new(8, 8)),
+            surfaces: None,
             forwarded_vsync: false,
         };
         gpu.browser.send(to_gpu::INIT, &gpu_init).unwrap();
-        assert_eq!(first.recv_timeout(TIMEOUT), Ok(gpu_init.clone()));
+        let came = first.recv_timeout(TIMEOUT).unwrap();
         assert_eq!(
-            first.recv_timeout(Duration::from_millis(50)),
-            Err(crossbeam_channel::RecvTimeoutError::Timeout)
+            (came.viz, came.output),
+            (gpu_init.viz, gpu_init.output.clone())
+        );
+        assert_eq!(
+            first.recv_timeout(Duration::from_millis(50)).unwrap_err(),
+            crossbeam_channel::RecvTimeoutError::Timeout
         );
         gpu.browser.send(to_gpu::INIT, &gpu_init).unwrap();
         assert_eq!(
-            first.recv_timeout(TIMEOUT),
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+            first.recv_timeout(TIMEOUT).unwrap_err(),
+            crossbeam_channel::RecvTimeoutError::Disconnected
         );
     }
 

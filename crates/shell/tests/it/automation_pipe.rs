@@ -43,8 +43,7 @@ const GPU_SWITCHES: [&str; 3] = [GPU_PROCESS, "--in-process-gpu", "--single-proc
 /// [`GPU_PROCESS`], for a machopo started with `args`, unless they say
 /// where Viz runs already. A real window (not `headless`) has a GPU
 /// process by default on macOS and Linux: on Windows it has threads of
-/// machopo's, machopo's own default (its window can't show a GPU
-/// process's drawing yet).
+/// machopo's, machopo's own default.
 pub(crate) fn gpu_process_unless_said(headless: bool, args: &[&str]) -> Option<&'static str> {
     let said = args.iter().any(|arg| GPU_SWITCHES.contains(arg));
     let window_has_one = cfg!(any(target_os = "macos", target_os = "linux"));
@@ -106,12 +105,15 @@ impl Browser {
         Self::start_headless_or_not(true, true, &[], args, env, stderr)
     }
 
-    /// In the platform's window (no `--headless`), Viz threads of
-    /// machopo's own process when the run asks (`test.py scenarios
-    /// --window --in-process-gpu`, which sets `MACHOPO_GPU_PROCESS=0`).
+    /// In the platform's window (no `--headless`), Viz where the run says
+    /// (`test.py scenarios --window`, which sets `MACHOPO_GPU_PROCESS`),
+    /// else where machopo has it by default.
     fn start_in_the_real_window() -> Self {
-        let threads = std::env::var_os("MACHOPO_GPU_PROCESS").is_some_and(|said| said == "0");
-        let args: &[&str] = if threads { &["--in-process-gpu"] } else { &[] };
+        let args: &[&str] = match std::env::var("MACHOPO_GPU_PROCESS").as_deref() {
+            Ok("0") => &["--in-process-gpu"],
+            Ok("1") => &[GPU_PROCESS],
+            _ => &[],
+        };
         Self::start_headless_or_not(false, true, &[], args, &[], Stdio::null())
     }
 

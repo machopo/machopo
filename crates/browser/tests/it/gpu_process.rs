@@ -542,6 +542,96 @@ fn a_gpu_process_none_starts_again_in_place_of_falls_back_without_its_display() 
     host.shutdown();
 }
 
+/// What shows a GPU process's drawing, which has something for the first
+/// `given` to draw into and nothing for the rest; how often it was asked,
+/// and whether it was closed.
+#[derive(Default)]
+struct GivesSome {
+    given: u64,
+    asked: base::AtomicSequenceNumber<u64>,
+    closed: AtomicBool,
+}
+
+impl browser::GpuPresentation for GivesSome {
+    fn connect(
+        &self,
+        _: Box<dyn Fn(gpu_channel::BufferId) + Send + Sync>,
+    ) -> Result<browser::GpuConnected, String> {
+        let generation = self.asked.get_next();
+        if generation >= self.given {
+            return Err("the window has no more".to_owned());
+        }
+        Ok(browser::GpuConnected {
+            generation,
+            surfaces: None,
+        })
+    }
+
+    fn take(&self, _: u64, _: gpu_channel::PresentationMsg) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A GPU process with nothing to draw into isn't one that starts: neither
+/// the first, which is an error, nor one in place of one gone, where Viz
+/// fails for good. What had nothing is closed.
+#[test]
+fn a_gpu_process_with_nothing_to_draw_into_doesnt_start() {
+    let shown_by = |shows: &Arc<GivesSome>| {
+        let mut launcher = launching("viz", Size::new(1, 1), None);
+        if let GpuLauncher::Process { presentation, .. } = &mut launcher {
+            *presentation = Some(Arc::clone(shows) as Arc<dyn browser::GpuPresentation>);
+        }
+        launcher
+    };
+    let shows = Arc::new(GivesSome::default());
+    let init = protocol::viz::VizInit {
+        root_frame_sink: ROOT,
+        shared_image_limits: Default::default(),
+    };
+    let Err(error) = GpuHost::launch(shown_by(&shows), init, Arc::new(|_| {})) else {
+        panic!("nothing to draw into");
+    };
+    assert!(
+        error.to_string().contains("the window has no more"),
+        "{error}"
+    );
+    assert!(shows.closed.load(Ordering::SeqCst));
+
+    let shows = Arc::new(GivesSome {
+        given: 1,
+        ..Default::default()
+    });
+    let (mut host, from_viz) = launched_by(shown_by(&shows));
+    let info = next(&from_viz, |msg| match msg {
+        VizHostMsg::GpuInfo(info) => Some(info),
+        _ => None,
+    });
+    assert_eq!(
+        host.on_event(GpuHostEvent::GpuInfo(info)),
+        GpuHostOutcome::Nothing
+    );
+    host.viz()
+        .debug_gpu_process(gpu_channel::GpuDebug::Crash)
+        .unwrap();
+    let failed = next(&from_viz, |msg| match msg {
+        VizHostMsg::GpuFailed(error) => Some(error.into_inner()),
+        _ => None,
+    });
+    assert_eq!(
+        host.on_event(GpuHostEvent::GpuFailed(failed.clone())),
+        GpuHostOutcome::Failed(failed)
+    );
+    assert_eq!(host.gpu_process_id(), None);
+    assert_eq!(shows.asked.get_next(), 2, "asked twice before");
+    host.shutdown();
+    assert!(shows.closed.load(Ordering::SeqCst));
+}
+
 /// A display of the test's: it hands the test where the host forwards its
 /// ticks, if it can forward them (`forwards`), and tells it as it is
 /// started and stopped, and gone.

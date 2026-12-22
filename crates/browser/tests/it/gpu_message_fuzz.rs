@@ -26,8 +26,8 @@
 use std::sync::{Arc, OnceLock};
 
 use browser::{
-    BadMessageReason, ContentsEvent, GpuHost, GpuHostOutcome, GpuLauncher, GpuPresentation,
-    NetworkContextParams, Profile, StoragePartition,
+    BadMessageReason, ContentsEvent, GpuConnected, GpuHost, GpuHostOutcome, GpuLauncher,
+    GpuPresentation, NetworkContextParams, Profile, StoragePartition,
 };
 use crossbeam_channel::{Receiver, unbounded};
 use ipc::codec::{self, NoRegions};
@@ -80,8 +80,11 @@ fn partition() -> StoragePartition {
 struct Shows;
 
 impl GpuPresentation for Shows {
-    fn connect(&self, _: Box<dyn Fn(BufferId) + Send + Sync>) -> u64 {
-        1
+    fn connect(&self, _: Box<dyn Fn(BufferId) + Send + Sync>) -> Result<GpuConnected, String> {
+        Ok(GpuConnected {
+            generation: 1,
+            surfaces: None,
+        })
     }
 
     fn take(&self, _: u64, _: PresentationMsg) -> Result<(), String> {

@@ -30,7 +30,7 @@
 | 7a 不分平台的部分在 Windows 上跑過 | ✅ | 2026-12-22 |
 | 7b Windows 交畫面的原型 | ✅ | 2026-12-22 |
 | 7c1 Windows 的視窗：thread 模式畫在 composition surface 的 handle 上 | ✅ | 2026-12-22 |
-| 7c2 Windows 的視窗：GPU process 的交畫面和 VSync | | |
+| 7c2 Windows 的視窗：GPU process 的交畫面和 VSync | ✅ | 2026-12-22 |
 | 7d Windows 的 GPU process 的 sandbox | | |
 | 7e Windows 的預設換過來 | | |
 
@@ -1283,4 +1283,41 @@ A 的子視窗一直比螢幕大時（不跟著改大小）數字一樣。WARP�
 | 24 | 0.11、0.59、1.30 秒 | 3.54 秒 |
 | 24，WARP | 0.12、0.30、0.68 秒 | 4.39 秒 |
 
-所以是機器太忙時結束得慢【推論：整套測試同時跑的 machopo 有約 20 個在 WARP 上畫、佔滿 CPU，見第 7a 段】；為什麼 7a 那時三次都沒有、現在每次都有，沒有找到。改的是測試（2026-12-22 定的），不是 2 秒的上限：那個測試改看 GPU process 的結束碼是它自己的 0（被 kill 的不是），不看它 2 秒內在不在；`a_profile_is_written_as_machopo_ends` 也不算 GPU process 的那一行（7e 之後它在 Windows 上也會有 GPU process）。改完弄壞再試：GPU process 等 Viz 才結束（第 7a 段的 mutant）、上限縮到 1 µs，都抓到。改完再跑兩次整套，各有 6 行「gave up on the GPU process」，那個測試都過；失敗的是 3 個和 4 個，多出來的是 `automation_pipe::a_gpu_process_that_hung_is_ended_by_its_watchdog_and_another_draws` 兩次（截圖沒有回答；單獨跑 3 次都過【推論：它的 watchdog 只有 2 秒，忙的時候 GPU process 光建 device 就超過】）和 `images::animated_image_pauses_in_background_tab_and_resumes_on_activate` 一次。DWM 有沒有因為 machopo 的視窗愈用愈多也量了：開關 80 個視窗（visual 和 handle 各 40 個），`dwm.exe` 的 private bytes、handle 和 GPU 記憶體都沒變。同樣兩邊都有、和這一步無關的：`images::animated_image_repaints_idle_page_without_dom_mutations`（3 秒內等不到動畫的第二張）在輪流跑的六次都失敗、之前四次都過；`automation_pipe::the_machopo_domain_uses_the_window`（第 7a 段記過）。只在這一步的程式上各看到一次、沒有在之前的程式上看到的：`hot_paths::ten_frames`（少一則 `SharedImagePixelsReturned`）、`webdriver::a_session_with_a_hung_page_ends_in_time`（5.03 秒，上限 4 秒）、`unwanted_loads::an_img_given_another_src_and_a_link_taken_out_cancel_theirs`；三個都沒有平台視窗，走不到這一步改的程式，單獨跑各 5 次都過。都沒有改。
+所以是機器太忙時結束得慢（整套測試同時跑的 machopo 有約 20 個在 WARP 上畫、佔滿 CPU，見第 7a 段；第 2 步用 `--test-threads=8` 確認了）；為什麼 7a 那時三次都沒有、現在每次都有，沒有找到。改的是測試（2026-12-22 定的），不是 2 秒的上限：那個測試改看 GPU process 的結束碼是它自己的 0（被 kill 的不是），不看它 2 秒內在不在；`a_profile_is_written_as_machopo_ends` 也不算 GPU process 的那一行（7e 之後它在 Windows 上也會有 GPU process）。改完弄壞再試：GPU process 等 Viz 才結束（第 7a 段的 mutant）、上限縮到 1 µs，都抓到。改完再跑兩次整套，各有 6 行「gave up on the GPU process」，那個測試都過；失敗的是 3 個和 4 個，多出來的是 `automation_pipe::a_gpu_process_that_hung_is_ended_by_its_watchdog_and_another_draws` 兩次（截圖沒有回答；單獨跑 3 次都過【推論：它的 watchdog 只有 2 秒，忙的時候 GPU process 光建 device 就超過】）和 `images::animated_image_pauses_in_background_tab_and_resumes_on_activate` 一次。DWM 有沒有因為 machopo 的視窗愈用愈多也量了：開關 80 個視窗（visual 和 handle 各 40 個），`dwm.exe` 的 private bytes、handle 和 GPU 記憶體都沒變。同樣兩邊都有、和這一步無關的：`images::animated_image_repaints_idle_page_without_dom_mutations`（3 秒內等不到動畫的第二張）在輪流跑的六次都失敗、之前四次都過；`automation_pipe::the_machopo_domain_uses_the_window`（第 7a 段記過）。只在這一步的程式上各看到一次、沒有在之前的程式上看到的：`hot_paths::ten_frames`（少一則 `SharedImagePixelsReturned`）、`webdriver::a_session_with_a_hung_page_ends_in_time`（5.03 秒，上限 4 秒）、`unwanted_loads::an_img_given_another_src_and_a_link_taken_out_cancel_theirs`；三個都沒有平台視窗，走不到這一步改的程式，單獨跑各 5 次都過。都沒有改。
+
+#### 第 2 步：GPU process 畫視窗
+
+Browser 每啟動一個 GPU process 就從 `SurfaceHost` 拿新的一對 surface（`browser::GpuPresentation::connect`，現在可以說沒有東西給它畫：那一次啟動就失敗），handle 放在 `GpuInit` 的 `surfaces`（`ipc::platform_handle::PlatformHandle`，Windows 上可以和 `OwnedHandle` 互轉）；GPU process 的第一個 frame 之後說 `PresentationMsg::FirstFrame`，Browser 的 IO thread 換上去。`WindowsVSyncSource` 可以轉送。`--gpu-process` 可以開 Windows 的視窗，預設還是 thread（7e）。
+
+**和 thread 模式比**（`target/debug`，同一個執行檔輪流開）：
+
+| | thread | GPU process |
+| --- | --- | --- |
+| CPU（一個核心的 %，4 次、每次 12 秒）：Browser、GPU process、renderer | 35.2、沒有、12.1（共 47.3） | 2.8、33.9、13.2（共 49.9） |
+| 叫網頁換顏色到螢幕上變色，動畫在跑（240 次）：p50、p90、p99 | 29.7、33.6、34.6 ms | 27.8、33.3、34.5 ms |
+| 同上，網頁靜止 | 18.5、23.0、29.7 ms | 19.7、23.3、30.4 ms |
+| 改大小時螢幕上內容的右緣落後視窗（約 1,800 次）：p50、p90、p99、最大 | 0、22、23、45 px | 0、22、45、68 px |
+| `about:gpulost`（各 2 次） | 舊畫面留約 150、137 ms，網頁空白約 10 ms，接著動 | 舊畫面留約 137、163 ms，接著動 |
+| 結束 GPU process（3 次） | — | 舊畫面留約 668、671、663 ms，3 次有 2 次網頁白約 9 ms，接著動 |
+| private 記憶體（各 1 次）：Browser、GPU process、renderer | 1,177、沒有、42 MB | 45、1,142、43 MB |
+
+改大小時一步是 22 px：GPU process 的 p99 落後兩步、thread 的一步，p90 以下一樣；第 7b 段量的兩種最大都是 68 px。Browser 不建 wgpu 的 instance（同第 82 條），process 裡沒有 `d3d12.dll` 和 AMD 的驅動。
+
+**`window_pixels.py`**：`--gpu-process` 多了三件：GPU process 停住（`NtSuspendProcess`）時把視窗放大，舊畫面在原位、新露出來的是底色；結束 GPU process 兩次，換到新的之前每次讀約 90 到 100 遍都不黑；log 說 VSync 是轉送的、Browser 沒有載入 `d3d12.dll`。沒說 Viz 在哪裡時兩種模式都跑。WARP 上也過。
+
+**mutation test**：16 條，都抓到（spec 在 `mutants-stage7c2.toml`）。
+
+**順手修的**：
+
+- `GpuHost::shutdown` 在 GPU process 徹底失敗、沒有退路之後不關 `GpuPresentation`：視窗銷毀時它可能還在（Linux 的 `DmabufHost` 也是）。新的測試 `gpu_process::a_gpu_process_with_nothing_to_draw_into_doesnt_start` 抓到的，改成一律關。
+- `about:gpucrash` 在 Windows 上不再經過 Windows 的錯誤回報（WER）：`abort` 的 process 要等 WER 寫完 dump、有時還上傳給微軟才算結束。`windowless::a_gpu_process_by_default_that_cant_run_falls_back_to_viz_in_the_browser` 等 30 秒逾時一次，事件記錄裡那個 process 的回報從 11:44:12 到 11:45:02。現在和 Linux 跳過 core dump 一樣，當場以 `abort` 的結束碼結束；改完再跑，事件記錄裡沒有新的。renderer 的 `about:crash` 沒有改：第 7a 段記的 `discovery_tells_of_the_tabs`（200 ms 內沒結束就被 kill、說成 `killed`）多半是同一個原因【推論】。
+
+**檢查**：
+
+- `test.py scenarios --window --gpu-process`：123 個都過，加上 pipe 的和 `pixels`；沒說時（thread）的 `pixels` 兩種模式都過。
+- `cargo test -p ipc -p protocol -p viz_platform -p viz -p browser -p shell`：除了 `shell` 的整合測試都過。`shell` 的整合測試（1,129 個）照 `cargo test` 的預設同時跑 32 個時有 5 個失敗，都是第 1 步記的那幾個；`-- --test-threads=8` 時花的時間差不多（51 到 70 秒，預設的約 50 秒），沒有一個 GPU process 結束超過 2 秒、也沒有退到 WARP 的：改 `about:gpucrash` 之前三次裡兩次全過、一次是上面 WER 的那個，之後三次全過。所以第 1 步記的那些失敗是同時跑太多，不是程式壞了。
+- `test.py browser fuzz --side-by-side --jobs 2 --minutes 5`（ASan）：四個都沒有 crash、逾時或記憶體超過；`gpu_message` 12 萬次，`renderer_message` 8 萬次，`compromised_renderer` 1.3 萬次，`renderer_to_gpu` 6.7 萬次。
+- `cargo fmt --check`；`cargo clippy` 對這六個 crate；`sanity.py` 的 deps、spans、boundary、tla、unsafe、tests、numerics、docs；`protocol_overview.py --check`。`scripts/fuzz_runner_test.py` 和 `scripts/metrics_test.py` 在 Windows 上本來就有失敗（檔名的冒號、直接執行 shell script），改之前一樣。
+- Linux 和 macOS 的程式有改到（`GpuPresentation::connect` 的回傳、`GpuInit` 的欄位、`viz_main` 的 `WindowOutput`），在這台機器上編不了，沒有編過。
+
+**人看的**（2026-12-22）：`machopo --gpu-process` 開著 `about:demo`，用滑鼠拖視窗的角放大縮小：順，沒有問題。那次的 log：VSync 是轉送的、用的是 RX 7900 XTX、沒有警告，GPU process 自己以 0 結束。

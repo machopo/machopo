@@ -41,5 +41,10 @@ objc2-core-graphics.workspace = true
 objc2-foundation.workspace = true
 objc2-quartz-core.workspace = true
 
+# A window for the tests, of the system's own (in the tree already, through
+# `wgpu-hal`).
+[target.'cfg(windows)'.dev-dependencies]
+windows = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
+
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
 pollster.workspace = true

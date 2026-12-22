@@ -125,9 +125,9 @@ Options:
                       open), and shows what a GPU process draws with
                       Linux 6.0 or later and a compositor that takes
                       dmabufs: without them it opens only with
-                      --in-process-gpu. On Windows only with
-                      --remote-debugging-pipe --headless for now: a
-                      window's can't show what it draws yet.
+                      --in-process-gpu. On Windows it is in no sandbox
+                      yet, and a window shows what it draws unless
+                      WGPU_DX12_PRESENTATION_SYSTEM=hwnd is set.
   --in-process-gpu    Viz is threads of machopo's own process, as
                       Chromium's switch. The default on Windows.
   --gpu-watchdog-timeout-seconds N
@@ -1246,7 +1246,8 @@ fn gpu_process_to_start(
 
 /// What the platform's window can't show, if anything: on macOS, what a
 /// GPU process draws, by an API of the system's own it may not have
-/// (Chromium's `ui::RemoteLayerAPISupported`); on Linux, anything without
+/// (Chromium's `ui::RemoteLayerAPISupported`); on Windows, what a GPU
+/// process draws, without DirectComposition; on Linux, anything without
 /// a Wayland compositor that has what a window's content subsurface
 /// needs, and what a GPU process draws without Linux 6.0 and the
 /// compositor's dmabufs (Chromium's `WaylandBufferManagerHost` asks the
@@ -1256,7 +1257,10 @@ fn window_lacks() -> Result<(), WindowLacks> {
     return viz_platform::macos::remote_layer_api_supported().map_err(WindowLacks::GpuProcess);
     #[cfg(target_os = "linux")]
     return viz_platform::linux::wayland_window_supported().map_err(wayland_lacks);
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    return window::composition_lacks(wgpu::Dx12SwapchainKind::from_env())
+        .map_err(WindowLacks::GpuProcess);
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     Err(WindowLacks::GpuProcess(
         "this platform's window can't show another process's drawing yet".to_owned(),
     ))
@@ -1585,7 +1589,15 @@ mod tests {
                 WindowLacks::GpuProcess(why())
             );
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        // Windows' does, unless its environment says to draw on the window
+        // itself.
+        #[cfg(windows)]
+        assert_eq!(
+            lacks,
+            window::composition_lacks(wgpu::Dx12SwapchainKind::from_env())
+                .map_err(WindowLacks::GpuProcess)
+        );
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         assert!(matches!(lacks, Err(WindowLacks::GpuProcess(_))));
     }
 

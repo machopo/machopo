@@ -17,8 +17,8 @@ use ipc::endpoint::{self, Handler, Received};
 use ipc::platform::Channel;
 use protocol::control_channel::{ChannelLink, SendError, send_over};
 use protocol::gpu_channel::{
-    self, BufferId, BufferReleased, GpuInit, GpuOutput, PresentationMsg, ToClient, to_browser,
-    to_gpu,
+    self, BufferId, BufferReleased, CompositionSurfaces, GpuInit, GpuOutput, PresentationMsg,
+    ToClient, to_browser, to_gpu,
 };
 use protocol::viz::{
     CaContextId, CopyOutputRequestId, CopyOutputResult, DisplayMsg, FrameSinkClients, GpuInfo,
@@ -78,8 +78,8 @@ pub enum GpuLauncher {
     },
 }
 
-/// What shows the buffers a GPU process draws the window into, where the
-/// browser tells the window's compositor of them (Chromium's
+/// What shows what a GPU process draws the window into, where the browser
+/// tells the window's compositor of it (Chromium's
 /// `WaylandBufferManagerHost`): the embedder's, which has the window.
 /// Shared (`Arc`, and `Sync`): the UI thread connects each GPU process as
 /// it starts and closes it as Viz ends, and the browser's IO thread hands
@@ -87,19 +87,33 @@ pub enum GpuLauncher {
 pub trait GpuPresentation: Send + Sync {
     /// A GPU process starts: what the window's compositor gives back of
     /// its buffers from now on goes to `released`, on whichever thread
-    /// hears it. Its number, which what it says comes with: what the one
-    /// before said is nothing from now on.
-    fn connect(&self, released: Box<dyn Fn(BufferId) + Send + Sync>) -> u64;
+    /// hears it. What the one before says is nothing from now on. An
+    /// error, why there is nothing for it to draw into: it doesn't start.
+    fn connect(
+        &self,
+        released: Box<dyn Fn(BufferId) + Send + Sync>,
+    ) -> Result<GpuConnected, String>;
 
-    /// What GPU process `generation` said of the window's buffers. An
-    /// error, why it can't be (a buffer the compositor wouldn't take, one
-    /// it never made): its bad message. Nothing from a GPU process gone,
-    /// or after [`Self::close`].
+    /// What GPU process `generation` said of what it draws the window
+    /// into. An error, why it can't be shown (a buffer the compositor
+    /// wouldn't take, one it never made): its bad message. Nothing from a
+    /// GPU process gone, or after [`Self::close`].
     fn take(&self, generation: u64, msg: PresentationMsg) -> Result<(), String>;
 
     /// No GPU process draws the window any more: nothing of it is shown
     /// from now on. On the UI thread, before the window goes.
     fn close(&self);
+}
+
+/// A GPU process as what shows its drawing knows it
+/// ([`GpuPresentation::connect`]).
+#[derive(Debug)]
+pub struct GpuConnected {
+    /// Its number, which what it says comes with.
+    pub generation: u64,
+    /// What it draws into, where the browser gives it that: its own, no
+    /// other GPU process's.
+    pub surfaces: Option<CompositionSurfaces>,
 }
 
 /// What Viz is in place of GPU processes that can't run any more (one has
@@ -443,8 +457,11 @@ impl GpuHost {
     /// waiting get none.
     pub fn shutdown(&mut self) {
         let Some(running) = self.running.take() else {
-            // One it didn't start is another's to end.
+            // One it didn't start is another's to end; one that failed for
+            // good has ended, and what showed its drawing goes now, before
+            // the window.
             self.viz_gone();
+            self.close_presentation();
             return;
         };
         match running {
@@ -642,12 +659,13 @@ impl GpuHost {
         let io = io_thread()?;
         let started = StartedGpuProcess::start(start())?;
         let clients = FrameSinkClients::default();
+        let (started, presentation, surfaces) = started.connect(again.presentation.as_ref())?;
         let gpu_init = GpuInit {
             viz: again.init,
             output: again.output.clone(),
+            surfaces,
             forwarded_vsync: self.vsync.is_some(),
         };
-        let presentation = connect(again.presentation.as_ref(), &started.link);
         let (child, link) = started.init(
             &gpu_init,
             io,
@@ -786,7 +804,8 @@ fn start_gpu_process(
     presentation: Option<&Arc<dyn GpuPresentation>>,
 ) -> std::io::Result<GpuProcessStarted> {
     let io = io_thread()?;
-    let started = StartedGpuProcess::start(start())?;
+    let (started, presentation, surfaces) =
+        StartedGpuProcess::start(start())?.connect(presentation)?;
     let clients = FrameSinkClients::default();
     let viz = VizSender::over(started.link.clone(), clients.clone());
     // Paused till Viz asks for its ticks, which it can't before it has
@@ -799,9 +818,9 @@ fn start_gpu_process(
     let gpu_init = GpuInit {
         viz: init,
         output,
+        surfaces,
         forwarded_vsync: vsync.is_some(),
     };
-    let presentation = connect(presentation, &started.link);
     let (child, link) = started.init(
         &gpu_init,
         io,
@@ -814,31 +833,16 @@ fn start_gpu_process(
     })
 }
 
-/// Connects the GPU process whose channel is `link` to `presentation`,
-/// before it can say anything: what the compositor gives back goes to it
-/// alone. What shows its buffers, and its number there.
-fn connect(
-    presentation: Option<&Arc<dyn GpuPresentation>>,
-    link: &ChannelLink,
-) -> Option<(Arc<dyn GpuPresentation>, u64)> {
-    let presentation = presentation?;
-    let link = link.clone();
-    let generation = presentation.connect(Box::new(move |id| {
-        if send_over(&link, to_gpu::PRESENTATION, &BufferReleased(id)).is_err() {
-            tracing::trace!("a buffer given back as the GPU process has gone");
-        }
-    }));
-    Some((Arc::clone(presentation), generation))
-}
+/// What shows a GPU process's drawing, and the process's number there.
+type Presentation = (Arc<dyn GpuPresentation>, u64);
 
-/// [`connect`] for a GPU process with nothing at the other end: what the
-/// compositor gives back goes nowhere.
-fn detached_presentation(
-    presentation: Option<&Arc<dyn GpuPresentation>>,
-) -> Option<(Arc<dyn GpuPresentation>, u64)> {
+/// The [`Presentation`] of a GPU process with nothing at the other end:
+/// what the compositor gives back goes nowhere, as does what it would draw
+/// into. None, if it can't be shown.
+fn detached_presentation(presentation: Option<&Arc<dyn GpuPresentation>>) -> Option<Presentation> {
     let presentation = presentation?;
-    let generation = presentation.connect(Box::new(|_| {}));
-    Some((Arc::clone(presentation), generation))
+    let connected = presentation.connect(Box::new(|_| {})).ok()?;
+    Some((Arc::clone(presentation), connected.generation))
 }
 
 /// No GPU process can run, for `why`: Viz is what `fall_back` makes for
@@ -884,6 +888,38 @@ impl StartedGpuProcess {
             link,
             endpoint,
         })
+    }
+
+    /// Connects it to `presentation`, before it can say anything: what the
+    /// compositor gives back goes to it alone. It, what shows its drawing,
+    /// and what it is to draw into. One that has nothing to draw into is
+    /// ended.
+    fn connect(
+        self,
+        presentation: Option<&Arc<dyn GpuPresentation>>,
+    ) -> std::io::Result<(Self, Option<Presentation>, Option<CompositionSurfaces>)> {
+        let Some(presentation) = presentation else {
+            return Ok((self, None, None));
+        };
+        let link = self.link.clone();
+        let connected = presentation.connect(Box::new(move |id| {
+            if send_over(&link, to_gpu::PRESENTATION, &BufferReleased(id)).is_err() {
+                tracing::trace!("a buffer given back as the GPU process has gone");
+            }
+        }));
+        match connected {
+            Ok(GpuConnected {
+                generation,
+                surfaces,
+            }) => Ok((self, Some((Arc::clone(presentation), generation)), surfaces)),
+            Err(error) => {
+                self.link.close();
+                end_gpu_process(self.child, None);
+                Err(std::io::Error::other(format!(
+                    "nothing for the GPU process to draw into: {error}"
+                )))
+            }
+        }
     }
 
     /// Tells it how to start (Chromium's `GpuProcessHost::Init`), its
@@ -991,9 +1027,8 @@ struct GpuChannelHost {
     /// None once Viz has failed.
     host: Option<viz::FrameSinkManagerClient>,
     clients: FrameSinkClients,
-    /// What shows the buffers it draws the window into, and its number
-    /// there; none where it has none.
-    presentation: Option<(Arc<dyn GpuPresentation>, u64)>,
+    /// What shows what it draws the window into; none where nothing does.
+    presentation: Option<Presentation>,
 }
 
 impl GpuChannelHost {
@@ -1045,7 +1080,7 @@ impl GpuChannelHost {
                 let (presentation, generation) =
                     self.presentation.as_ref().ok_or(BadMessage::Rejected)?;
                 if let Err(why) = presentation.take(*generation, msg) {
-                    tracing::warn!(why, "the GPU process's buffer can't be shown");
+                    tracing::warn!(why, "what the GPU process drew can't be shown");
                     return Err(BadMessage::Rejected);
                 }
             }
@@ -1745,8 +1780,11 @@ mod tests {
     }
 
     impl GpuPresentation for Shown {
-        fn connect(&self, _: Box<dyn Fn(BufferId) + Send + Sync>) -> u64 {
-            self.connected.get_next() + 1
+        fn connect(&self, _: Box<dyn Fn(BufferId) + Send + Sync>) -> Result<GpuConnected, String> {
+            Ok(GpuConnected {
+                generation: self.connected.get_next() + 1,
+                surfaces: None,
+            })
         }
 
         fn take(&self, generation: u64, msg: PresentationMsg) -> Result<(), String> {

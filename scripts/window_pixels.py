@@ -14,7 +14,9 @@ Standard library only.
 from __future__ import annotations
 
 import ctypes
+import json
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -32,11 +34,14 @@ LIMIT = 30
 # A square in each corner of the page, CSS px, on a plain ground.
 SQUARE = 40
 GROUND = (255, 255, 0)
-# The corners' colors (left to right, the top ones first), and those the
-# page changes them to.
-BEFORE = ((255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 0, 255))
-AFTER = ((0, 255, 255), (128, 0, 0), (0, 128, 0), (0, 0, 128))
+# The corners' colors (left to right, the top ones first), as the page has
+# them at first, and as it changes them to and back.
+COLORS = (((255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 0, 255)),
+          ((0, 255, 255), (128, 0, 0), (0, 128, 0), (0, 0, 128)))
 BLACK = (0, 0, 0)
+# The window's where nothing is drawn yet, light (`BrowserTheme`'s
+# `window_backdrop_color`): driven through the pipe, it always is.
+BACKDROP = (241, 243, 244)
 
 
 def css(color: tuple[int, int, int]) -> str:
@@ -44,15 +49,15 @@ def css(color: tuple[int, int, int]) -> str:
 
 
 def page() -> str:
-    """The page, as a URL: `change()` gives the corners their next colors,
-    all in one frame."""
+    """The page, as a URL: `change(i)` gives the corners `COLORS[i]`, all in
+    one frame."""
     corners = ("left:0;top:0", "right:0;top:0", "left:0;bottom:0", "right:0;bottom:0")
-    squares = "".join(f"<div style='{at};background:{css(color)}'></div>" for at, color in zip(corners, BEFORE))
-    after = ",".join(f"'{css(color)}'" for color in AFTER)
+    squares = "".join(f"<div style='{at};background:{css(color)}'></div>" for at, color in zip(corners, COLORS[0]))
+    colors = json.dumps([[css(color) for color in each] for each in COLORS])
     return "data:text/html," + urllib.parse.quote(
         f"<!DOCTYPE html><style>html{{background:{css(GROUND)}}}"
         f"div{{position:fixed;width:{SQUARE}px;height:{SQUARE}px}}</style>{squares}"
-        f"<script>function change(){{[{after}].forEach((color, i) => "
+        f"<script>function change(to){{{colors}[to].forEach((color, i) => "
         "document.querySelectorAll('div')[i].style.background = color)}</script>")
 
 
@@ -68,6 +73,9 @@ class Screen:
         user.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
         user.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
         user.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                      ctypes.c_int, wintypes.UINT]
         user.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]
         user.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
         gdi.CreateCompatibleDC.argtypes, gdi.CreateCompatibleDC.restype = [wintypes.HDC], wintypes.HDC
@@ -98,11 +106,24 @@ class Screen:
             raise RuntimeError(f"machopo has {len(found)} windows")
         self.window = wintypes.HWND(found[0])
 
-    def read(self) -> Pixels:
-        """The window's client area as it is now."""
+    def size(self) -> tuple[int, int]:
+        """The client area's, physical px."""
         area = wintypes.RECT()
         self.user.GetClientRect(self.window, ctypes.byref(area))
-        width, height = area.right, area.bottom
+        return area.right, area.bottom
+
+    def grow(self, by: int) -> None:
+        """The window `by` px wider and higher, as dragging its corner
+        would have it: machopo isn't asked."""
+        area = wintypes.RECT()
+        self.user.GetWindowRect(self.window, ctypes.byref(area))
+        # SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+        self.user.SetWindowPos(self.window, None, 0, 0, area.right - area.left + by, area.bottom - area.top + by,
+                               0x0002 | 0x0004 | 0x0010)
+
+    def read(self) -> Pixels:
+        """The window's client area as it is now."""
+        width, height = self.size()
         screen = self.user.GetDC(None)
         dc = self.gdi.CreateCompatibleDC(screen)
         bitmap = self.gdi.CreateCompatibleBitmap(screen, width, height)
@@ -176,6 +197,36 @@ class Pixels:
         return any(self.at(*at) == BLACK for at in ((middle, 2), (middle, self.height // 2), (0, bottom), (right, bottom)))
 
 
+class GpuProcess:
+    """machopo's GPU process, to be stopped, let go on, or ended."""
+
+    def __init__(self, pid: int) -> None:
+        self.kernel, self.nt = ctypes.WinDLL("kernel32"), ctypes.WinDLL("ntdll")
+        self.kernel.OpenProcess.restype = wintypes.HANDLE
+        for call in (self.nt.NtSuspendProcess, self.nt.NtResumeProcess, self.kernel.CloseHandle):
+            call.argtypes = [wintypes.HANDLE]
+        self.kernel.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        # PROCESS_SUSPEND_RESUME | PROCESS_TERMINATE
+        self.handle = self.kernel.OpenProcess(0x0800 | 0x0001, False, pid)
+        if not self.handle:
+            raise RuntimeError(f"no GPU process {pid}")
+
+    def __enter__(self) -> GpuProcess:
+        return self
+
+    def __exit__(self, *_) -> None:
+        self.kernel.CloseHandle(self.handle)
+
+    def suspend(self) -> None:
+        self.nt.NtSuspendProcess(self.handle)
+
+    def resume(self) -> None:
+        self.nt.NtResumeProcess(self.handle)
+
+    def kill(self) -> None:
+        self.kernel.TerminateProcess(self.handle, 9)
+
+
 class Window:
     """machopo with its window, driven through the pipe."""
 
@@ -184,7 +235,8 @@ class Window:
 
         process, to_browser, from_browser = common.start_with_pipe(
             [str(binary), "--remote-debugging-pipe", *switches],
-            stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+            stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+            env={**os.environ, "RUST_LOG": "info", "NO_COLOR": "1"})
         self.pipe = common.CdpPipe(process, to_browser, from_browser)
         self.pipe.name = "machopo"
 
@@ -192,6 +244,14 @@ class Window:
         self.session = self.pipe.navigate(page())
         self.screen = Screen(self.pipe.process)
         self.square = round(SQUARE * self.pipe.evaluate("devicePixelRatio", self.session))
+
+    def gpu_process(self) -> int | None:
+        """The GPU process's id; `None` where Viz is machopo's threads."""
+        processes = self.pipe.call("SystemInfo.getProcessInfo")["processInfo"]
+        return next((process["id"] for process in processes if process["type"] == "GPU"), None)
+
+    def change(self, to: int) -> None:
+        self.pipe.evaluate(f"change({to})", self.session)
 
     def resize(self, width: int, height: int) -> None:
         self.pipe.call("Browser.setWindowBounds", {"windowId": 1, "bounds": {"width": width, "height": height}})
@@ -225,6 +285,53 @@ class Window:
                 raise RuntimeError(f"{what}: {wrong}")
 
 
+def loads_the_gpus_drivers(pid: int) -> bool:
+    """Whether the process has Direct3D 12 loaded, which wgpu's instance
+    does, and the GPU's drivers after it."""
+    psapi, kernel = ctypes.WinDLL("psapi"), ctypes.WinDLL("kernel32")
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    psapi.EnumProcessModulesEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+                                           ctypes.POINTER(wintypes.DWORD), wintypes.DWORD]
+    psapi.GetModuleBaseNameW.argtypes = [wintypes.HANDLE, wintypes.HMODULE, wintypes.LPWSTR, wintypes.DWORD]
+    # PROCESS_QUERY_INFORMATION | PROCESS_VM_READ
+    process = kernel.OpenProcess(0x0400 | 0x0010, False, pid)
+    modules, needed = (wintypes.HMODULE * 1024)(), wintypes.DWORD()
+    # LIST_MODULES_ALL
+    if not psapi.EnumProcessModulesEx(process, modules, ctypes.sizeof(modules), ctypes.byref(needed), 3):
+        raise RuntimeError("machopo's modules can't be listed")
+    name = ctypes.create_unicode_buffer(260)
+    names = set()
+    for module in modules[: needed.value // ctypes.sizeof(wintypes.HMODULE)]:
+        if psapi.GetModuleBaseNameW(process, module, name, len(name)):
+            names.add(name.value.lower())
+    kernel.CloseHandle(process)
+    return "d3d12.dll" in names
+
+
+def check_backdrop(window: Window, corners: tuple) -> None:
+    """Grown while the GPU process can't draw, the window shows its last
+    frame where it was, and the backdrop beside it."""
+    with GpuProcess(window.gpu_process()) as gpu:
+        gpu.suspend()
+        try:
+            width, height = window.screen.size()
+            window.screen.grow(60)
+            deadline = time.monotonic() + LIMIT
+            while True:
+                pixels = window.screen.read()
+                shown = [pixels.at(width - 1, height - 1), pixels.at(width + 5, height - 1),
+                         pixels.at(pixels.width - 1, pixels.height - 1)]
+                if shown == [corners[3], BACKDROP, BACKDROP]:
+                    return
+                if time.monotonic() > deadline:
+                    raise RuntimeError("the window grown while the GPU process is stopped shows "
+                                       f"{[css(color) for color in shown]}")
+                time.sleep(0.01)
+        finally:
+            gpu.resume()
+
+
 def check(binary: Path, switches: list[str], log) -> list[str]:
     """What the window shows, step by step, with machopo run with
     `switches`; `RuntimeError` at the first that is wrong."""
@@ -233,18 +340,34 @@ def check(binary: Path, switches: list[str], log) -> list[str]:
     try:
         window.open()
         window.resize(500, 400)
-        top = window.shows(BEFORE, "the page opened").ui()
+        top = window.shows(COLORS[0], "the page opened").ui()
         reads = 0
         for size in ((900, 700), (400, 350), (1000, 600), (450, 700), (800, 800), (500, 400)):
             window.resize(*size)
-            reads += window.never_blank_till(BEFORE, "the window resized to {}x{}".format(*size), top)
+            reads += window.never_blank_till(COLORS[0], "the window resized to {}x{}".format(*size), top)
         said.append(f"{reads} reads as it was resized")
         # The device lost, as a driver reset would: the last frame stays
         # till the next device's first.
         window.pipe.call("Page.navigate", {"url": "about:gpulost"}, window.session)
-        window.pipe.evaluate("change()", window.session)
-        reads = window.never_blank_till(AFTER, "the GPU device lost", top)
-        said.append(f"{reads} reads over a lost device")
+        window.change(1)
+        reads = window.never_blank_till(COLORS[1], "the GPU device lost", top)
+        said.append(f"{reads} over a lost device")
+        in_gpu_process = window.gpu_process() is not None
+        if loads_the_gpus_drivers(window.pipe.process.pid) == in_gpu_process:
+            raise RuntimeError("machopo's own process " + (
+                "loads the GPU's drivers, which its GPU process draws with" if in_gpu_process
+                else "draws without the GPU's drivers"))
+        if in_gpu_process:
+            check_backdrop(window, COLORS[1])
+            window.shows(COLORS[1], "the GPU process let go on", top)
+            # Ended, twice (the third isn't started again): the last frame
+            # stays till the next one's first.
+            for to in (0, 1):
+                with GpuProcess(window.gpu_process()) as gpu:
+                    gpu.kill()
+                window.change(to)
+                reads = window.never_blank_till(COLORS[to], "the GPU process ended", top)
+                said.append(f"{reads} over a GPU process ended")
     finally:
         window.pipe.close()
     return said
@@ -261,6 +384,11 @@ def run(binary: Path, switches: list[str]) -> bool:
     try:
         with open(log_file, "w", encoding="utf-8") as log:
             said = check(binary, switches, log)
+        # Else each GPU process has a timer of its own, which draws all the
+        # same, at 60 Hz whatever the display's.
+        ticked = re.findall(r"Viz's VSync forwarded_vsync=(\w+)", log_file.read_text(encoding="utf-8", errors="replace"))
+        if set(ticked) - {"true"} or ("--gpu-process" in switches) != bool(ticked):
+            raise RuntimeError(f"the display's ticks forwarded to the GPU processes: {ticked}")
     except (RuntimeError, OSError) as error:
         print(f"FAIL {name} ({time.monotonic() - start:.0f}s)\n{error}\n{log_file}:")
         print(log_file.read_text(encoding="utf-8", errors="replace"))

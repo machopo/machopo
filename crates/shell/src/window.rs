@@ -22,7 +22,7 @@ use crossbeam_channel::unbounded;
 use gfx::{PointF, RectF, Size};
 use protocol::TabId;
 use protocol::automation::{Message, WindowState};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 use protocol::gpu_channel::GpuOutput;
 use protocol::input::{MouseButton, ScrollDelta, WheelPhase};
 use protocol::renderer::CursorType;
@@ -303,9 +303,11 @@ impl Running {
     fn shutdown(&mut self) {
         self.browser.shutdown();
         // Nothing draws into the window any more: its tree goes while the
-        // window is alive.
+        // window is alive (a GPU process's has already, as Viz ended).
         #[cfg(windows)]
-        drop(self.surface_host.take());
+        if let Some(host) = self.surface_host.take() {
+            host.close();
+        }
     }
 }
 
@@ -347,11 +349,11 @@ struct App {
     /// `--gpu-process`, or the platform's default: what Viz's process is
     /// started from, and whether it falls back.
     #[cfg_attr(
-        not(any(target_os = "macos", target_os = "linux")),
+        not(any(windows, target_os = "macos", target_os = "linux")),
         expect(
             dead_code,
-            reason = "only macOS's and Linux's windows show what a GPU process draws: elsewhere \
-                      `main` starts none for a window, and this is always `None`"
+            reason = "this platform's window doesn't show what a GPU process draws: `main` starts \
+                      none for a window, and this is always `None`"
         )
     )]
     gpu_process: Option<shell::GpuProcess>,
@@ -416,6 +418,17 @@ fn use_windows_dcomp(override_kind: Option<wgpu::Dx12SwapchainKind>) -> bool {
     override_kind != Some(wgpu::Dx12SwapchainKind::DxgiFromHwnd)
 }
 
+/// Why a window can't show what a GPU process draws on Windows, if it can't:
+/// it has no DirectComposition tree, as `override_kind` says or as
+/// `dcomp.dll` lacks what one needs.
+#[cfg(windows)]
+pub fn composition_lacks(override_kind: Option<wgpu::Dx12SwapchainKind>) -> Result<(), String> {
+    if !use_windows_dcomp(override_kind) {
+        return Err("WGPU_DX12_PRESENTATION_SYSTEM draws on the window itself".to_owned());
+    }
+    viz_platform::windows::composition_surfaces_supported()
+}
+
 impl App {
     fn start(&mut self, event_loop: &ActiveEventLoop) -> Result<Running, String> {
         // In the screen's logical px, with `--scale` too: a window as big
@@ -475,7 +488,7 @@ impl App {
         // borrow the window handle) and then moved to `CrGpuMain`, which
         // creates the device and does all drawing.
         let display = event_loop.owned_display_handle();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let instance = window_instance(display);
 
         #[cfg(windows)]
@@ -555,40 +568,72 @@ impl App {
         };
 
         // The window's DirectComposition tree stays here, showing composition
-        // surfaces Viz draws into by their handles.
+        // surfaces Viz draws into by their handles, wherever it runs; the
+        // display's ticks go to it from here. Drawn in a GPU process, this
+        // process makes no wgpu instance, which would load the GPU's drivers.
         #[cfg(windows)]
-        let (presenter, surface_host): (Box<dyn PlatformPresenter>, _) = if want_dcomp {
-            let shown = viz_platform::NativeWindowHandles::from_host(window.as_ref())
-                .map_err(|e| format!("NativeWindowHandles: {e}"))
-                .and_then(viz_platform::windows::SurfaceHost::new)
-                .and_then(|host| {
-                    let presenter = viz_platform::windows::WindowsDCompPresenter::new(
-                        host.surfaces()?,
-                        &instance,
-                        size,
-                        scale,
-                        initial_backdrop,
-                        automation,
-                        is_hardware_vsync,
-                    )?;
-                    Ok((presenter, host))
-                });
-            match shown {
-                Ok((presenter, host)) => (Box::new(presenter), Some(host)),
-                Err(err) => {
-                    tracing::warn!(
-                        %err,
-                        "DirectComposition presenter unavailable; falling back to HWND surface"
-                    );
-                    let presenter =
-                        make_fallback_presenter(&window, &instance, self.proxy.clone())?;
-                    (presenter, None)
+        let (gpu, surface_host) = match self.gpu_process.clone() {
+            // Asked for: it never falls back.
+            Some(shell::GpuProcess { executable, .. }) => {
+                let host = window_surface_host(&window)
+                    .map_err(|e| format!("show the GPU process's drawing in the window: {e}"))?;
+                let output = GpuOutput::Window {
+                    size,
+                    scale: f32_from_f64(window.scale_factor()),
+                    background: initial_backdrop,
+                    readback: automation,
+                    dmabuf: None,
+                };
+                let presentation: Arc<dyn browser::GpuPresentation> =
+                    Arc::new(SurfacePresentation(host.clone()));
+                let gpu = shell::gpu_process_launcher(
+                    executable,
+                    output,
+                    Some(vsync),
+                    None,
+                    Some(presentation),
+                );
+                (gpu, Some(host))
+            }
+            None => {
+                let instance = window_instance(display);
+                let shown = if want_dcomp {
+                    window_surface_host(&window)
+                        .and_then(|host| {
+                            let (_, surfaces) = host.connect()?;
+                            let presenter = viz_platform::windows::WindowsDCompPresenter::new(
+                                surfaces,
+                                &instance,
+                                size,
+                                scale,
+                                initial_backdrop,
+                                automation,
+                                is_hardware_vsync,
+                                None,
+                            )?;
+                            Ok((presenter, host))
+                        })
+                        .map_err(|err| {
+                            tracing::warn!(
+                                %err,
+                                "DirectComposition presenter unavailable; falling back to HWND surface"
+                            );
+                        })
+                        .ok()
+                } else {
+                    None
+                };
+                match shown {
+                    Some((presenter, host)) => {
+                        (in_process_gpu(Box::new(presenter), vsync), Some(host))
+                    }
+                    None => {
+                        let presenter =
+                            make_fallback_presenter(&window, &instance, self.proxy.clone())?;
+                        (in_process_gpu(presenter, vsync), None)
+                    }
                 }
             }
-        } else {
-            let _ = (initial_backdrop, is_hardware_vsync);
-            let presenter = make_fallback_presenter(&window, &instance, self.proxy.clone())?;
-            (presenter, None)
         };
         // Drawn in a GPU process, the window shows the layer it draws into,
         // and the display link stays here, with the window's view: its
@@ -652,7 +697,7 @@ impl App {
             let _ = (initial_backdrop, is_hardware_vsync);
             make_fallback_presenter(&window, &instance, self.proxy.clone())?
         };
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         let gpu = in_process_gpu(presenter, vsync);
 
         let proxy = self.proxy.clone();
@@ -1633,10 +1678,17 @@ struct DmabufPresentation(viz_platform::linux::DmabufHost);
 
 #[cfg(target_os = "linux")]
 impl browser::GpuPresentation for DmabufPresentation {
-    fn connect(&self, released: Box<dyn Fn(protocol::gpu_channel::BufferId) + Send + Sync>) -> u64 {
-        self.0.connect(Box::new(move |id| {
+    fn connect(
+        &self,
+        released: Box<dyn Fn(protocol::gpu_channel::BufferId) + Send + Sync>,
+    ) -> Result<browser::GpuConnected, String> {
+        let generation = self.0.connect(Box::new(move |id| {
             released(protocol::gpu_channel::BufferId(id));
-        }))
+        }));
+        Ok(browser::GpuConnected {
+            generation,
+            surfaces: None,
+        })
     }
 
     fn take(
@@ -1666,6 +1718,59 @@ impl browser::GpuPresentation for DmabufPresentation {
             }
             PresentationMsg::Present(id) => self.0.present(generation, id.0),
             PresentationMsg::DestroyBuffer(id) => self.0.destroy_buffer(generation, id.0),
+            PresentationMsg::FirstFrame => {
+                Err("a frame in surfaces a Wayland window has none of".to_owned())
+            }
+        }
+    }
+
+    fn close(&self) {
+        self.0.close();
+    }
+}
+
+/// The tree of `window` that shows what Viz draws.
+#[cfg(windows)]
+fn window_surface_host(window: &Window) -> Result<viz_platform::windows::SurfaceHost, String> {
+    viz_platform::NativeWindowHandles::from_host(window)
+        .map_err(|e| format!("NativeWindowHandles: {e}"))
+        .and_then(viz_platform::windows::SurfaceHost::new)
+}
+
+/// What shows the surfaces a GPU process draws a Windows window into: each
+/// process gets its own, shown as the browser hears of its first frame.
+#[cfg(windows)]
+struct SurfacePresentation(viz_platform::windows::SurfaceHost);
+
+#[cfg(windows)]
+impl browser::GpuPresentation for SurfacePresentation {
+    fn connect(
+        &self,
+        _: Box<dyn Fn(protocol::gpu_channel::BufferId) + Send + Sync>,
+    ) -> Result<browser::GpuConnected, String> {
+        let (generation, surfaces) = self.0.connect()?;
+        Ok(browser::GpuConnected {
+            generation,
+            surfaces: Some(protocol::gpu_channel::CompositionSurfaces {
+                content: surfaces.content.into(),
+                backdrop: surfaces.backdrop.into(),
+            }),
+        })
+    }
+
+    fn take(
+        &self,
+        generation: u64,
+        msg: protocol::gpu_channel::PresentationMsg,
+    ) -> Result<(), String> {
+        use protocol::gpu_channel::PresentationMsg;
+        match msg {
+            PresentationMsg::FirstFrame => self.0.first_frame(generation),
+            PresentationMsg::CreateBuffer(_)
+            | PresentationMsg::Present(_)
+            | PresentationMsg::DestroyBuffer(_) => {
+                Err("a buffer of its own, not the window's surfaces".to_owned())
+            }
         }
     }
 
@@ -1779,5 +1884,9 @@ mod tests {
         assert!(!use_windows_dcomp(Some(
             wgpu::Dx12SwapchainKind::DxgiFromHwnd
         )));
+        // A GPU process's drawing needs it.
+        assert_eq!(composition_lacks(None), Ok(()));
+        let hwnd = composition_lacks(Some(wgpu::Dx12SwapchainKind::DxgiFromHwnd)).unwrap_err();
+        assert!(hwnd.contains("WGPU_DX12_PRESENTATION_SYSTEM"), "{hwnd}");
     }
 }

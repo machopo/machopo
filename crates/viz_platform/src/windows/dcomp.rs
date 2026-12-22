@@ -69,11 +69,18 @@ pub struct WindowsDCompPresenter {
     prefer_mailbox: bool,
     needs_reconfigure: bool,
     skipped: u64,
+    /// Told once the first frame has been presented.
+    first_frame: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl WindowsDCompPresenter {
-    /// Draws into `surfaces`, which a window shows: each has no swap chain
-    /// on it yet.
+    /// Draws into `surfaces`, which a window shows, if not yet, from
+    /// `first_frame` on, which is told once: each has no swap chain on it
+    /// yet.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "what a window's output is, each a type of its own"
+    )]
     pub fn new(
         surfaces: WindowSurfaces,
         instance: &wgpu::Instance,
@@ -82,6 +89,7 @@ impl WindowsDCompPresenter {
         background_color: Color,
         readback: bool,
         prefer_mailbox: bool,
+        first_frame: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<Self, String> {
         let bg_surface = create_surface_on(instance, &surfaces.backdrop)?;
         let content_surface = create_surface_on(instance, &surfaces.content)?;
@@ -101,6 +109,7 @@ impl WindowsDCompPresenter {
             prefer_mailbox,
             needs_reconfigure: false,
             skipped: 0,
+            first_frame,
         })
     }
 
@@ -341,6 +350,9 @@ impl PlatformPresenter for WindowsDCompPresenter {
     fn present(&mut self, queue: &wgpu::Queue, target: FrameTarget, _submit_lock: &Mutex<()>) {
         if let FrameTarget::Surface(surface_texture) = target {
             queue.present(surface_texture);
+            if let Some(told) = self.first_frame.take() {
+                told();
+            }
         }
     }
 }
@@ -377,16 +389,15 @@ mod tests {
             }
         }
 
-        /// `presenter` draws with this device from now on: the size of the
-        /// frame it draws, having presented it.
-        fn draw(&self, presenter: &mut WindowsDCompPresenter) -> Size {
+        /// `presenter` draws with this device from now on.
+        fn configure(&self, presenter: &mut WindowsDCompPresenter) {
             presenter
                 .configure_for_device(&self.adapter, &self.device, &self.queue, &self.submit_lock)
                 .unwrap();
-            self.draw_again(presenter)
         }
 
-        fn draw_again(&self, presenter: &mut WindowsDCompPresenter) -> Size {
+        /// `presenter` presents a frame: its size.
+        fn draw(&self, presenter: &mut WindowsDCompPresenter) -> Size {
             let target = presenter
                 .acquire_target(&self.device, &self.queue, &self.submit_lock)
                 .expect("a frame to draw into");
@@ -418,10 +429,23 @@ mod tests {
         })
     }
 
-    fn presenter(surfaces: WindowSurfaces, instance: &wgpu::Instance) -> WindowsDCompPresenter {
-        let size = Size::new(80, 60);
-        WindowsDCompPresenter::new(surfaces, instance, size, 1.0, Color::WHITE, false, true)
-            .unwrap()
+    /// A presenter of new surfaces, and what it says of its first frame.
+    fn presenter(
+        instance: &wgpu::Instance,
+    ) -> (WindowsDCompPresenter, crossbeam_channel::Receiver<()>) {
+        let (told, first_frame) = crossbeam_channel::unbounded();
+        let presenter = WindowsDCompPresenter::new(
+            WindowSurfaces::new().unwrap(),
+            instance,
+            Size::new(80, 60),
+            1.0,
+            Color::WHITE,
+            false,
+            true,
+            Some(Box::new(move || told.send(()).unwrap())),
+        )
+        .unwrap();
+        (presenter, first_frame)
     }
 
     /// The surfaces are drawn into with no window that shows them, as large
@@ -432,17 +456,22 @@ mod tests {
     #[test]
     fn surfaces_are_drawn_into_again_after_the_device_is_lost() {
         let instance = instance();
-        let mut presenter = presenter(WindowSurfaces::new().unwrap(), &instance);
+        let (mut presenter, first_frame) = presenter(&instance);
         let first = Gpu::new(&instance);
-        assert_eq!(first.draw(&mut presenter), Size::new(80, 60));
+        first.configure(&mut presenter);
         assert!(!presenter.bg_dirty, "the backdrop is drawn");
+        assert!(first_frame.is_empty(), "which isn't a frame");
+        assert_eq!(first.draw(&mut presenter), Size::new(80, 60));
+        assert_eq!(first_frame.try_iter().count(), 1);
         presenter.resize(Size::new(100, 70), 1.0);
-        assert_eq!(first.draw_again(&mut presenter), Size::new(100, 70));
+        assert_eq!(first.draw(&mut presenter), Size::new(100, 70));
 
         presenter.prepare_for_device_lost(&instance).unwrap();
         drop(first);
         let second = Gpu::new(&instance);
-        assert_eq!(second.draw(&mut presenter), Size::new(100, 70));
+        second.configure(&mut presenter);
         assert!(!presenter.bg_dirty, "the backdrop is drawn again");
+        assert_eq!(second.draw(&mut presenter), Size::new(100, 70));
+        assert!(first_frame.is_empty(), "only the first is said");
     }
 }

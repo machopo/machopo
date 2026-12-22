@@ -55,8 +55,8 @@ pub mod to_browser {
     /// [`super::ToClient`], for the client of a sink the browser
     /// registered.
     pub const CLIENT: u32 = 1;
-    /// [`super::PresentationMsg`]: the buffers the GPU process draws the
-    /// window into, for the browser to show.
+    /// [`super::PresentationMsg`]: what the GPU process draws the window
+    /// into, for the browser to show.
     pub const PRESENTATION: u32 = 2;
     /// How many there are.
     pub const COUNT: u32 = 3;
@@ -108,10 +108,12 @@ pub const fn config(browser: bool) -> Config {
 /// What the GPU process starts with (Chromium's `VizMain`'s
 /// `CreateGpuService` and `CreateFrameSinkManager` parameters): Viz's own,
 /// and what it draws into.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, MaxWireLen)]
+#[derive(Debug, Serialize, Deserialize, MaxWireLen)]
 pub struct GpuInit {
     pub viz: VizInit,
     pub output: GpuOutput,
+    /// What the browser's window shows of this GPU process, on Windows.
+    pub surfaces: Option<CompositionSurfaces>,
     /// Whether the browser sends its display's VSync ticks
     /// ([`to_gpu::VSYNC`]; Chromium's `ExternalBeginFrameSource`, as its
     /// `kCADisplayLinkInBrowser` has it): the window's display, which the
@@ -143,7 +145,10 @@ pub enum GpuOutput {
     /// the browser how to show it in the window
     /// ([`crate::viz::VizHostMsg::CaLayerParams`]); on Linux into buffers
     /// it shares with the browser, which shows them
-    /// ([`to_browser::PRESENTATION`]), made as `dmabuf` says. `readback`
+    /// ([`to_browser::PRESENTATION`]), made as `dmabuf` says; on Windows
+    /// into the surfaces the browser gave it ([`GpuInit::surfaces`]),
+    /// which the window shows once it has drawn a frame
+    /// ([`PresentationMsg::FirstFrame`]). `readback`
     /// is whether copies of the output are wanted (they cost the driver's
     /// framebuffer-only path).
     Window {
@@ -153,6 +158,18 @@ pub enum GpuOutput {
         readback: bool,
         dmabuf: Option<Box<DmabufTarget>>,
     },
+}
+
+/// The composition surfaces a window shows on Windows, by their handles
+/// (`DCompositionCreateSurfaceHandle`), for one GPU process to make its
+/// swap chains on: each takes one, and keeps a process's after it has gone,
+/// so the next GPU process gets others.
+#[derive(Debug, Serialize, Deserialize, MaxWireLen)]
+pub struct CompositionSurfaces {
+    /// The output, as large as the window.
+    pub content: ipc::platform_handle::PlatformHandle,
+    /// One pixel, the color where nothing is drawn yet.
+    pub backdrop: ipc::platform_handle::PlatformHandle,
 }
 
 /// What the window's compositor takes a GPU process's buffers as (a
@@ -303,9 +320,11 @@ pub struct DmabufBuffer {
     pub planes: BoundedVec<BufferPlane, MAX_BUFFER_PLANES>,
 }
 
-/// GPU process -> browser ([`to_browser::PRESENTATION`]): the buffers it
-/// draws the window into (Chromium's `ozone.mojom.WaylandBufferManagerHost`),
-/// taken on the browser's IO thread as they come.
+/// GPU process -> browser ([`to_browser::PRESENTATION`]): what it draws the
+/// window into, for the browser to show, taken on the browser's IO thread
+/// as it comes: the buffers a Wayland window's are (Chromium's
+/// `ozone.mojom.WaylandBufferManagerHost`), or that there is a frame in the
+/// surfaces the browser gave it.
 #[derive(Debug, Serialize, Deserialize, MaxWireLen)]
 pub enum PresentationMsg {
     /// A new buffer, not shown yet.
@@ -317,6 +336,9 @@ pub enum PresentationMsg {
     Present(BufferId),
     /// The buffer is gone: the GPU process never draws into it again.
     DestroyBuffer(BufferId),
+    /// The first frame is in [`GpuInit::surfaces`]: the window shows them
+    /// from now on, in place of what it showed.
+    FirstFrame,
 }
 
 /// Browser -> GPU process ([`to_gpu::PRESENTATION`]): the window's

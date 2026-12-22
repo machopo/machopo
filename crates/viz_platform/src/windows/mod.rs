@@ -25,7 +25,7 @@ use windows::Win32::System::Threading::{
 use windows::core::{GUID, HRESULT, Interface as _, PCWSTR, s, w};
 
 pub use dcomp::WindowsDCompPresenter;
-pub use surface_host::{SurfaceHost, WindowSurfaces};
+pub use surface_host::{SurfaceHost, WindowSurfaces, composition_surfaces_supported};
 pub use vsync::{WindowsVSyncBackend, WindowsVSyncSource, create_windows_vsync_source};
 
 type DCompositionCreateDevice2Fn = unsafe extern "system" fn(
