@@ -207,6 +207,19 @@ impl Resampler {
         self.ahead = 0;
     }
 
+    /// What is still to be passed goes on at another rate; `kernel` is as in
+    /// `new`. What was finished is to be again.
+    pub(crate) fn set_output(&mut self, output_rate: u32, kernel: Option<Arc<Kernel>>) {
+        let middle = (self.taps() / 2).saturating_sub(1);
+        let first = self.window.saturating_add(middle);
+        let left = self.input.iter().skip(first).take(self.ahead);
+        let left: Vec<_> = left.copied().collect();
+        self.output_rate = output_rate;
+        self.kernel = kernel;
+        self.clear();
+        self.push(left.into_iter());
+    }
+
     pub(crate) fn push(&mut self, frames: impl Iterator<Item = StereoFrame>) {
         self.input.drain(..self.window.min(self.input.len()));
         self.window = 0;
@@ -418,6 +431,45 @@ mod tests {
             output.extend(came);
             assert_eq!(output, expected, "{input_rate} to {output_rate}");
         }
+    }
+
+    /// To another rate, and back, from where it had got to.
+    #[test]
+    fn another_output_goes_on_with_what_is_left() {
+        let mut resampler = resampler(44_100, 48_000);
+        // One that changes so little that where it is can be read from it.
+        let slope = |n: usize| [n as f32 / 10_000.0, 0.0];
+        resampler.push((0..2_000).map(slope));
+        for _ in 0..480 {
+            resampler.next().unwrap();
+        }
+        assert_eq!(resampler.ahead(), 2_000 - 441);
+        let kernel = |rate| Some(Arc::new(Kernel::new(44_100, rate)));
+        for (rate, kernel) in [
+            (16_000, kernel(16_000)),
+            (44_100, None),
+            (48_000, kernel(48_000)),
+        ] {
+            let first = 2_000 - resampler.ahead();
+            resampler.set_output(rate, kernel);
+            assert_eq!(2_000 - resampler.ahead(), first);
+            let is_for = |kernel: &Arc<Kernel>| kernel.is_for(44_100, rate);
+            assert!(resampler.kernel().map_or(rate == 44_100, is_for));
+            // The silence before it is in the first ones.
+            for n in 0..200 {
+                let frame = resampler.next().unwrap();
+                let at = first as f32 + n as f32 * 44_100.0 / rate as f32;
+                if n > 100 {
+                    assert!((frame[0] - at / 10_000.0).abs() < 1e-4, "{rate}: {n}");
+                }
+            }
+        }
+        // The silence after the last is none of it.
+        let left = resampler.ahead();
+        resampler.finish();
+        resampler.set_output(16_000, kernel(16_000));
+        assert_eq!(resampler.ahead(), left);
+        assert!(resampler.passable() < left);
     }
 
     #[test]

@@ -17,7 +17,9 @@ and `rfcs/README.md` (the features since the MVP, each an RFC);
 
 ## Building and running
 
-The toolchain is pinned (`rust-toolchain.toml`); rustup installs it.
+The toolchain is pinned (`rust-toolchain.toml`); rustup installs it. On Linux
+it also takes the headers of fontconfig and ALSA (`libfontconfig1-dev` and
+`libasound2-dev`, or `fontconfig-devel` and `alsa-lib-devel`).
 
 ```sh
 cargo run                                  # a window with the built-in demo page

@@ -33,13 +33,14 @@ runs:
   using: composite
   steps:
     # fontconfig's headers and .pc for `yeslogic-fontconfig-sys` (fonts,
-    # Skia), whose build script every job runs, clippy's too.
+    # Skia), whose build script every job runs, clippy's too; ALSA's for
+    # `alsa-sys` (`audio`), the same.
     - name: Install system libraries
       shell: bash
       env:
         GPU: ${{ inputs.gpu }}
       run: |
-        packages=(libfontconfig1-dev)
+        packages=(libfontconfig1-dev libasound2-dev)
         if [ "$GPU" = true ]; then
           packages+=(libvulkan1 mesa-vulkan-drivers)
         fi

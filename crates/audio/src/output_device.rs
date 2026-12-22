@@ -3,70 +3,172 @@
 
 use std::io;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::thread::JoinHandle;
 use std::time::Duration;
 
 use ipc::TimeTicks;
 use protocol::audio::{AudioClientEvent, AudioHostRequest};
 
+use crate::device::{AudioDevice, AudioManager, FakeAudioDevice};
 use crate::mixer::{AudioMixer, BadAudioRequest, Events};
-use crate::output_stream::{duration_of, frames_in};
-use crate::{AudioDevice, ClientId, StereoFrame};
+use crate::output_stream::{after, duration_of, frames_in};
+use crate::{ClientId, StereoFrame};
 
 /// How much is mixed at once: what a stream does it does within this.
 const BLOCK: Duration = Duration::from_millis(10);
+
+/// How many blocks are mixed before the renderers have had time to answer:
+/// fewer than are in the piece a stream has left when it asks for the next,
+/// so that it doesn't run out when a device takes many at once (one that has
+/// just been opened, or as this thread was late).
+const AT_ONCE: usize = 2;
+
+/// The time they have for it: one answers within a fraction of this, unless
+/// it is late.
+const ANSWER: Duration = Duration::from_millis(2);
 
 /// How long the device goes on when nothing plays: the last sound has to
 /// fade and to be heard, and another often follows it, for which starting
 /// the device again would take a while (Chromium's `kStreamCloseDelay`).
 const IDLE: Duration = Duration::from_secs(5);
 
-/// The device, and when a stream last played on it.
+/// How long after a device couldn't be opened, or was lost as soon as it was,
+/// it is tried again.
+const RETRY: Duration = Duration::from_secs(1);
+
+/// What there is mixed for until a device was opened, and where there is
+/// none: most have it.
+const USUAL_RATE: u32 = 48_000;
+
+/// The device, while there is something to play.
 struct Output {
-    device: Box<dyn AudioDevice + Send>,
-    /// None while it is stopped.
-    sounded: Option<TimeTicks>,
+    manager: Box<dyn AudioManager + Send>,
+    device: Option<Box<dyn AudioDevice>>,
+    /// When that was opened.
+    opened: TimeTicks,
+    /// It is one nobody hears, in the place of one that is to be tried again
+    /// then: time goes on for what plays.
+    stand_in_until: Option<TimeTicks>,
+    /// The mixer doesn't know it yet.
+    is_new: bool,
+    /// When a stream last played.
+    played: TimeTicks,
     /// Where a block is mixed; not empty.
     block: Vec<StereoFrame>,
 }
 
 impl Output {
-    fn new(device: Box<dyn AudioDevice + Send>) -> Self {
-        let frames = frames_in(BLOCK, device.sample_rate()).max(1);
+    fn new(manager: Box<dyn AudioManager + Send>, now: TimeTicks) -> Self {
         Self {
-            device,
-            sounded: None,
-            block: vec![[0.0; 2]; frames],
+            manager,
+            device: None,
+            opened: now,
+            stand_in_until: None,
+            is_new: false,
+            played: now,
+            block: vec![[0.0; 2]],
         }
     }
 
-    /// Gives the device what it takes now. How long until it takes more, if
-    /// it isn't until a renderer asks for something.
+    /// Does what there is to do now. How long until there is more, if that
+    /// isn't when a renderer asks for something.
     fn step(
+        &mut self,
+        shared: &Shared,
+        clock: impl Fn() -> TimeTicks,
+        send: &mut impl FnMut(ClientId, AudioClientEvent),
+    ) -> Option<Duration> {
+        // Only this thread tells the renderers anything, so that is in order
+        // without the lock too.
+        let mut events = Vec::new();
+        let playing = {
+            let mut state = shared.lock();
+            state.woken = false;
+            state.mixer.ask(&mut events);
+            state.mixer.is_playing()
+        };
+        events.drain(..).for_each(|(to, event)| send(to, event));
+        // Nor does the system, which may take its time, have it: meanwhile
+        // the renderers answer.
+        self.have_device(playing, &clock);
+        let wait = self.fill(&mut shared.lock().mixer, clock(), &mut events);
+        events.drain(..).for_each(|(to, event)| send(to, event));
+        wait
+    }
+
+    /// Opens and closes the device, as there is something to play.
+    fn have_device(&mut self, playing: bool, clock: &impl Fn() -> TimeTicks) {
+        let now = clock();
+        let lost = self.device.as_ref().is_some_and(|it| it.is_lost(now));
+        if !playing {
+            if lost || now.saturating_since(self.played) >= IDLE {
+                self.close();
+            }
+            return;
+        }
+        self.played = now;
+        if self.device.is_some() && !lost && self.stand_in_until.is_none_or(|until| now < until) {
+            return;
+        }
+        let gone_already = lost && now.saturating_since(self.opened) < RETRY;
+        if lost {
+            // Before another is opened: it may be the same.
+            self.close();
+        }
+        let opened = if gone_already {
+            None
+        } else {
+            self.manager.open_output(now)
+        };
+        // It may have taken a while.
+        let now = clock();
+        let device = if let Some(device) = opened {
+            self.stand_in_until = None;
+            device
+        } else {
+            self.stand_in_until = Some(after(now, RETRY));
+            if self.device.is_some() {
+                return;
+            }
+            Box::new(FakeAudioDevice::new(
+                USUAL_RATE,
+                now,
+                |_: &[StereoFrame]| {},
+            ))
+        };
+        self.opened = now;
+        let frames = frames_in(BLOCK, device.sample_rate()).max(1);
+        self.block.resize(frames, [0.0; 2]);
+        self.device = Some(device);
+        self.is_new = true;
+    }
+
+    fn close(&mut self) {
+        self.device = None;
+        self.stand_in_until = None;
+    }
+
+    /// Gives the device what it takes now. How long until it takes more.
+    fn fill(
         &mut self,
         mixer: &mut AudioMixer,
         now: TimeTicks,
         events: &mut Events,
     ) -> Option<Duration> {
-        mixer.ask(events);
-        if mixer.is_playing() && self.sounded.replace(now).is_none() {
-            self.device.start(now);
+        let device = self.device.as_mut()?;
+        if std::mem::take(&mut self.is_new) {
+            mixer.set_output(device.sample_rate());
         }
-        if now.saturating_since(self.sounded?) >= IDLE {
-            self.device.stop();
-            self.sounded = None;
-            return None;
-        }
-        let mut room = self.device.room(now);
-        while let Some(left) = room.checked_sub(self.block.len()) {
-            mixer.mix(&mut self.block, self.device.next_heard(), events);
-            self.device.write(&self.block);
+        for _ in 0..AT_ONCE {
+            let missing = self.block.len().saturating_sub(device.room(now));
+            if missing > 0 {
+                return Some(duration_of(missing as u64, device.sample_rate()));
+            }
+            mixer.mix(&mut self.block, device.next_heard(), events);
+            device.write(&self.block);
             // It may have got to the last piece of a stream.
             mixer.ask(events);
-            room = left;
         }
-        let missing = self.block.len().saturating_sub(room);
-        Some(duration_of(missing as u64, self.device.sample_rate()))
+        Some(ANSWER)
     }
 }
 
@@ -86,6 +188,17 @@ struct Shared {
 }
 
 impl Shared {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(State {
+                mixer: AudioMixer::new(USUAL_RATE),
+                woken: false,
+                closing: false,
+            }),
+            wake: Condvar::new(),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -95,40 +208,47 @@ impl Shared {
         drop(state);
         self.wake.notify_one();
     }
+
+    /// Until a request that can't wait for the device comes, but no longer
+    /// than `wait`.
+    fn sleep(&self, wait: Option<Duration>) {
+        let state = self.lock();
+        let asleep = |state: &mut State| !state.woken && !state.closing;
+        if let Some(wait) = wait {
+            drop(self.wake.wait_timeout_while(state, wait, asleep));
+        } else {
+            drop(self.wake.wait_while(state, asleep));
+        }
+    }
 }
 
 /// An output device with every renderer's sound on it. Dropping it ends the
 /// sound.
 pub struct AudioOutputDevice {
     shared: Arc<Shared>,
-    thread: Option<JoinHandle<()>>,
 }
 
 impl AudioOutputDevice {
     /// `send` tells a renderer something, on the thread that mixes, which
     /// waits for it: one that is gone is nothing to it.
     pub fn new(
-        device: Box<dyn AudioDevice + Send>,
-        send: impl FnMut(ClientId, AudioClientEvent) + Send + 'static,
+        manager: Box<dyn AudioManager + Send>,
+        mut send: impl FnMut(ClientId, AudioClientEvent) + Send + 'static,
     ) -> io::Result<Self> {
-        let shared = Arc::new(Shared {
-            state: Mutex::new(State {
-                mixer: AudioMixer::new(device.sample_rate()),
-                woken: false,
-                closing: false,
-            }),
-            wake: Condvar::new(),
-        });
-        let thread = std::thread::Builder::new()
+        let shared = Arc::new(Shared::new());
+        std::thread::Builder::new()
             .name("AudioOutputDevice".into())
             .spawn({
                 let shared = Arc::clone(&shared);
-                move || run(&shared, Output::new(device), send)
+                move || {
+                    let mut output = Output::new(manager, TimeTicks::now());
+                    while !shared.lock().closing {
+                        let wait = output.step(&shared, TimeTicks::now, &mut send);
+                        shared.sleep(wait);
+                    }
+                }
             })?;
-        Ok(Self {
-            shared,
-            thread: Some(thread),
-        })
+        Ok(Self { shared })
     }
 
     /// What a renderer asks for. An error is a renderer that isn't one of
@@ -159,48 +279,12 @@ impl AudioOutputDevice {
 }
 
 impl Drop for AudioOutputDevice {
+    /// The thread ends by itself, and nothing waits for it: it may be
+    /// waiting for a sound system that hangs, which the browser is not to do
+    /// as it closes.
     fn drop(&mut self) {
-        let mut state = self.shared.lock();
-        state.closing = true;
-        self.shared.wake(state);
-        if let Some(thread) = self.thread.take() {
-            // It only fails if the thread panicked, which said so itself.
-            drop(thread.join());
-        }
-    }
-}
-
-fn run(shared: &Shared, mut output: Output, mut send: impl FnMut(ClientId, AudioClientEvent)) {
-    let mut events = Vec::new();
-    let mut state = shared.lock();
-    while !state.closing {
-        state.woken = false;
-        let wait = output.step(&mut state.mixer, TimeTicks::now(), &mut events);
-        if !events.is_empty() {
-            // Only this thread tells them anything, so it is in order
-            // without the lock too.
-            drop(state);
-            for (client, event) in events.drain(..) {
-                send(client, event);
-            }
-            state = shared.lock();
-        }
-        state = match wait {
-            Some(wait) => {
-                shared
-                    .wake
-                    .wait_timeout_while(state, wait, |state| !state.woken)
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0
-            }
-            None => shared
-                .wake
-                .wait_while(state, |state| !state.woken)
-                .unwrap_or_else(PoisonError::into_inner),
-        };
-    }
-    if output.sounded.is_some() {
-        output.device.stop();
+        self.shared.lock().closing = true;
+        self.shared.wake.notify_one();
     }
 }
 

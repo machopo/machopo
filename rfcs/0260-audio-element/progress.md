@@ -12,7 +12,7 @@
 | 1d 「要了才給」的原型 | 完成，40 ms 一段：Linux 來得及；macOS 來得及，核心剛好佔滿時餘裕很少；Windows 最忙時來不及，提高優先權就來得及。已決定的事項第 6 條因此改成 Windows 和 macOS 在第 1 段就提高 | 2026-12-23 |
 | 1e `ipc`：Browser 和它自己的 child 之間再開一條通道（三個平台） | Linux 完成（`Link::channel_to_peer`）；macOS、Windows 編得過，測試還沒在上面跑 | |
 | 1f `protocol` 的訊息；`audio` crate：混音、聲道、取樣率、假的裝置、時鐘 | 完成，還沒有接到 `browser` | 2026-12-23 |
-| 1g `audio` 的 `cpal` 裝置：重開、換裝置、睡眠 | | |
+| 1g `audio` 的 `cpal` 裝置：重開、換裝置、睡眠 | Linux 完成，拔耳機和睡眠還要手動試；macOS、Windows 編得過，還沒在上面跑 | |
 | 1h 接起來：renderer 的聲音的 thread、`browser`、上限、`--disable-audio-output`、提高優先權（Windows、macOS） | | |
 | 2 播得出來（MP3、WAV） | | |
 | 3 拖曳和更多格式 | | |
@@ -25,6 +25,8 @@
 | --- | --- |
 | 原型的四個條件 | `prototype/README.md` 的指令，三個平台 |
 | 混音、每一種聲道數、轉取樣率、暫停、拖曳、音量、答得太晚、名額、壞的請求 | `cargo test -p audio`；`cargo test -p protocol --lib audio` |
+| 真的裝置：開、時間、換裝置、沒有裝置、伺服器斷線、睡眠 | `cargo run -p audio --example play -- 60 0.02`，三個平台；邊放邊換預設的裝置、拔耳機、睡眠（`crates/audio/README.md` 的「測試」） |
+| 混音的 thread 和 callback 之間的記憶體順序 | `CARGO_TARGET_DIR=target/miri cargo +nightly-2026-10-01 miri test -p audio --lib -- two_threads` |
 | Browser 要了，renderer 40 ms 之內答得出來 | `pull-prototype/README.md` 的指令，三個平台；1h 之後在 Windows 和 macOS 上用 machopo 自己再量（有 sandbox、真的解碼、優先權提高） |
 
 ## 做過的檢查
@@ -247,3 +249,24 @@ own process  critical  40 ms    0.516   1.124   3.362      0 of   500      3.201
 
 - mutation：74 條，抓到 73 條（其中兩條是測試卡住）。沒抓到的一條是等價的：等名額的 stream 也算「有東西在播」；有 stream 在等時，一定有別的在播。第一次跑漏掉 7 條：5 條補了測試（關掉時淡出、混完馬上要、`Play` 叫醒 thread、裝置停了再開、轉取樣率的緩衝不會一直長），2 條是多餘的程式，刪掉了（權重每一列再正規化、停裝置之前看淡出的尾巴）。
 - 寫測試時找到的：斷音之後只多要了一段而不是兩段，因為轉取樣率留著等後面的那 32 個 frame 被當成還有一段。改成只算不用等也放得出來的。
+
+### 1g `audio` 的 `cpal` 裝置
+
+2026-12-23，Linux（Fedora 45，PipeWire 1.6.12）。
+
+- `cargo test -p audio` 49 個都過；整套 40 份同時跑、共 1,000 次，沒有失敗。clippy 在三個平台的 target 都過。
+- **內建喇叭**（`play`，44.1 kHz 的長音轉成 48 kHz）：開起來約 40 ms 後出聲，60 秒沒有斷音，也沒有一次時間的更正（差超過 5 ms 才更正）。
+- **裝置出事時**：另開一組自己的 PipeWire，只有虛擬的喇叭，不動桌面的。
+
+  | 做了什麼 | 結果 |
+  | --- | --- |
+  | 換預設的裝置（48 換 44.1 kHz）、拿掉它、全部拿掉、再加一個 96 kHz 的 | 伺服器自己改接，沒有斷音；時間更正幾次，5 到 10 ms |
+  | 伺服器結束，約 4 秒後再開 | 換成沒有人聽得到的，每秒再試，1 秒內接回來，沒有再斷 |
+  | buffer 改成 8,192 個 frame（170 ms），再改回 1,024 | 沒有斷音；時間跟著改，改回之後恢復 |
+  | 把 process 暫停 3 秒、7 秒（`SIGSTOP`） | 3 秒的連線還在，直接接著播；7 秒的重開 |
+
+- 試的時候找到的，都改了、補了測試（`Host` 的那一條只能手動試）：
+  - 接回來之後 50 ms 又斷一次。一次把裝置要的都混完，超過 stream 手上最少的一段，renderer 來不及答。改成照時間慢慢補，混 20 ms 就先停 2 ms。
+  - 伺服器斷線時 `cpal` 退到 ALSA，伺服器回來了也不接回去。改成有過伺服器就只等它。
+  - 換裝置時，正在淡出的聲音在新的裝置上冒出來；開超過 5 秒的裝置一開好就當成壞了；播久了之後，只要一次 callback 說「馬上出聲」就信。這三條是重讀程式時看到的。
+- mutation：54 條都抓到，其中 2 條是記憶體順序的，用 Miri 跑（還沒寫好就先讀到，在 x86 上看不出來）。第一次跑漏掉 10 條：9 條補了測試（多半是換到別的取樣率之後），1 條是多餘的判斷，刪掉了（取樣率一樣時不重新接）。補不了的記在 `docs/test-gaps.md`：callback 說「讀掉了」的順序，還有真的裝置。

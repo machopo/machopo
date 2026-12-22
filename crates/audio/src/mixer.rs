@@ -182,6 +182,24 @@ impl AudioMixer {
         }
     }
 
+    /// What is mixed next is for another device, at `output_rate`.
+    pub(crate) fn set_output(&mut self, output_rate: u32) {
+        self.output_rate = output_rate;
+        // It broke off with the device before.
+        self.tail = Tail::default();
+        let rates: Vec<_> = self
+            .streams
+            .iter()
+            .map(|(&key, stream)| (key, stream.sample_rate()))
+            .collect();
+        for (key, sample_rate) in rates {
+            let kernel = self.kernel(sample_rate);
+            if let Some(stream) = self.streams.get_mut(&key) {
+                stream.set_output(output_rate, kernel);
+            }
+        }
+    }
+
     /// Gives the streams that wait the places there are, and asks for what
     /// those that have one are about to need.
     pub(crate) fn ask(&mut self, events: &mut Events) {

@@ -14,7 +14,7 @@ use crate::resampler::{Kernel, Resampler};
 
 /// How long sound that breaks off, or begins in the middle of something,
 /// takes to go or to come: a jump would be heard as a click.
-const FADE: Duration = Duration::from_millis(5);
+pub(crate) const FADE: Duration = Duration::from_millis(5);
 
 /// How many pieces the browser may have of a stream, with those it asked
 /// for: one that plays, and the next.
@@ -46,13 +46,23 @@ pub(crate) fn after(at: TimeTicks, duration: Duration) -> TimeTicks {
 
 /// A volume that takes [`FADE`] from silent to full.
 #[derive(Debug)]
-struct Ramp {
-    volume: f32,
+pub(crate) struct Ramp {
+    pub(crate) volume: f32,
     step: f32,
 }
 
 impl Ramp {
-    fn toward(&mut self, target: f32) -> f32 {
+    /// At full volume, for sound at `rate`.
+    pub(crate) fn new(rate: u32) -> Self {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "few enough for an `f32` to count"
+        )]
+        let step = 1.0 / frames_in(FADE, rate).max(1) as f32;
+        Self { volume: 1.0, step }
+    }
+
+    pub(crate) fn toward(&mut self, target: f32) -> f32 {
         self.volume += (target - self.volume).clamp(-self.step, self.step);
         self.volume
     }
@@ -113,12 +123,6 @@ impl OutputStream {
         output_rate: u32,
         kernel: Option<Arc<Kernel>>,
     ) -> Self {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "few enough for an `f32` to count"
-        )]
-        let step = 1.0 / frames_in(FADE, output_rate).max(1) as f32;
-        let ramp = || Ramp { volume: 1.0, step };
         Self {
             id,
             format,
@@ -133,15 +137,39 @@ impl OutputStream {
             place: Place::None,
             over: false,
             level: 1.0,
-            volume: ramp(),
-            fade: ramp(),
+            volume: Ramp::new(output_rate),
+            fade: Ramp::new(output_rate),
             told: None,
             stops: None,
         }
     }
 
+    pub(crate) fn sample_rate(&self) -> u32 {
+        self.format.sample_rate
+    }
+
     pub(crate) fn kernel(&self) -> Option<&Arc<Kernel>> {
         self.resampler.kernel()
+    }
+
+    /// Its sound goes on on another device; `kernel` is the one for its rate
+    /// and the device's.
+    pub(crate) fn set_output(&mut self, output_rate: u32, kernel: Option<Arc<Kernel>>) {
+        self.output_rate = output_rate;
+        self.resampler.set_output(output_rate, kernel);
+        if self.last {
+            self.resampler.finish();
+        }
+        self.volume = Ramp::new(output_rate);
+        self.volume.volume = self.level;
+        let fade = if self.told.is_some() {
+            // It broke off with the device before.
+            0.0
+        } else {
+            self.fade.volume
+        };
+        self.fade = Ramp::new(output_rate);
+        self.fade.volume = fade;
     }
 
     pub(crate) fn play(&mut self, turn: u64) {

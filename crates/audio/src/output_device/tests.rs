@@ -5,8 +5,9 @@ use protocol::BoundedBigBuffer;
 use protocol::audio::{AudioFormat, AudioStreamId, MAX_OPEN_STREAMS, StopReason};
 
 use super::*;
+use crate::device::AHEAD;
 use crate::output_stream::after;
-use crate::{BadAudioRequest, FakeAudioDevice};
+use crate::{BadAudioRequest, FakeAudioManager};
 
 const RATE: u32 = 48_000;
 /// Of output, and of a stream at the same rate.
@@ -29,33 +30,72 @@ struct Source {
     sample: fn(u64) -> f32,
 }
 
-/// A device nobody hears, which is started before it is given sound, and
-/// stopped once.
-struct Checked<Device> {
-    device: Device,
-    runs: bool,
+/// The system's default device, as a test has it.
+struct System {
+    /// None if there is none.
+    sample_rate: Option<u32>,
+    /// What was open by now is gone.
+    lost: bool,
+    /// What is kept ahead of it besides what always is.
+    more: Duration,
+    /// How many were opened, and how many still are.
+    opened: usize,
+    open: usize,
+    /// All that was played.
+    sound: Vec<StereoFrame>,
 }
 
-impl<Device: AudioDevice> AudioDevice for Checked<Device> {
+#[derive(Clone)]
+struct TestSystem(Arc<Mutex<System>>);
+
+impl TestSystem {
+    fn lock(&self) -> MutexGuard<'_, System> {
+        self.0.lock().unwrap()
+    }
+
+    /// How many were opened, and how many still are.
+    fn devices(&self) -> [usize; 2] {
+        let system = self.lock();
+        [system.opened, system.open]
+    }
+}
+
+struct TestDevice {
+    device: FakeAudioDevice<fn(&[StereoFrame])>,
+    system: TestSystem,
+}
+
+impl AudioManager for TestSystem {
+    fn open_output(&mut self, now: TimeTicks) -> Option<Box<dyn AudioDevice>> {
+        let mut system = self.lock();
+        system.opened += 1;
+        let sample_rate = system.sample_rate?;
+        // Never two at once.
+        assert_eq!(system.open, 0);
+        system.open += 1;
+        system.lost = false;
+        Some(Box::new(TestDevice {
+            device: FakeAudioDevice::new(sample_rate, now, |_| {}),
+            system: self.clone(),
+        }))
+    }
+}
+
+impl AudioDevice for TestDevice {
     fn sample_rate(&self) -> u32 {
         self.device.sample_rate()
     }
 
-    fn start(&mut self, now: TimeTicks) {
-        assert!(!self.runs);
-        self.runs = true;
-        self.device.start(now);
-    }
-
-    fn stop(&mut self) {
-        assert!(self.runs);
-        self.runs = false;
-        self.device.stop();
+    fn is_lost(&self, _now: TimeTicks) -> bool {
+        self.system.lock().lost
     }
 
     fn room(&mut self, now: TimeTicks) -> usize {
-        assert!(self.runs);
-        self.device.room(now)
+        // It says so if it ran out.
+        self.device.room(now);
+        let ahead = self.next_heard().saturating_since(now);
+        let more = AHEAD + self.system.lock().more - ahead;
+        frames_in(more, self.sample_rate())
     }
 
     fn next_heard(&self) -> TimeTicks {
@@ -63,21 +103,27 @@ impl<Device: AudioDevice> AudioDevice for Checked<Device> {
     }
 
     fn write(&mut self, frames: &[StereoFrame]) {
-        assert!(self.runs);
         self.device.write(frames);
+        self.system.lock().sound.extend(frames);
+    }
+}
+
+impl Drop for TestDevice {
+    fn drop(&mut self) {
+        self.system.lock().open -= 1;
     }
 }
 
 /// A device nobody hears, played by a clock that goes when it is told to,
 /// and renderers that answer at once.
 struct World {
-    mixer: AudioMixer,
+    shared: Shared,
     output: Output,
+    system: TestSystem,
     start: TimeTicks,
     now: TimeTicks,
     /// When the output wants to go on.
     next: Option<TimeTicks>,
-    heard: mpsc::Receiver<Vec<StereoFrame>>,
     /// All that was heard, since `start`: the device plays without a break
     /// from the first sound on in a test that never leaves it silent.
     sound: Vec<StereoFrame>,
@@ -105,31 +151,39 @@ fn ms(ms: u64) -> Duration {
 
 impl World {
     fn new() -> Self {
-        // A step gives the device four blocks at most.
-        let (hears, heard) = mpsc::sync_channel(8);
-        let device = FakeAudioDevice::new(RATE, move |frames: &[StereoFrame]| {
-            hears.try_send(frames.to_vec()).unwrap();
-        });
+        let system = TestSystem(Arc::new(Mutex::new(System {
+            sample_rate: Some(RATE),
+            lost: false,
+            more: Duration::ZERO,
+            opened: 0,
+            open: 0,
+            sound: Vec::new(),
+        })));
         // Not now: what is told by this clock can't be told by another.
         let start = after(TimeTicks::now(), Duration::from_secs(1_000));
         Self {
-            mixer: AudioMixer::new(RATE),
-            output: Output::new(Box::new(Checked {
-                device,
-                runs: false,
-            })),
+            shared: Shared::new(),
+            output: Output::new(Box::new(system.clone()), start),
+            system,
             start,
             now: start,
             next: None,
-            heard,
             sound: Vec::new(),
             sources: BTreeMap::new(),
             told: Vec::new(),
         }
     }
 
+    fn try_request(&self, request: AudioHostRequest) -> Result<(), BadAudioRequest> {
+        self.shared.lock().mixer.request(CLIENT, request)
+    }
+
+    fn is_playing(&self) -> bool {
+        self.shared.lock().mixer.is_playing()
+    }
+
     fn request(&mut self, request: AudioHostRequest) {
-        self.mixer.request(CLIENT, request).unwrap();
+        self.try_request(request).unwrap();
         // The thread is woken by some; by the others it does no harm.
         self.next = Some(self.now);
     }
@@ -200,15 +254,17 @@ impl World {
                 samples: BoundedBigBuffer::try_new(samples).unwrap(),
                 last: end == source.frames,
             };
-            self.mixer.request(key.0, data).unwrap();
+            self.shared.lock().mixer.request(key.0, data).unwrap();
         }
     }
 
     fn step(&mut self) {
         let mut events = Vec::new();
-        let wait = self.output.step(&mut self.mixer, self.now, &mut events);
+        let now = self.now;
+        let mut send = |client, event| events.push((client, event));
+        let wait = self.output.step(&self.shared, || now, &mut send);
         self.next = wait.map(|wait| after(self.now, wait));
-        self.sound.extend(self.heard.try_iter().flatten());
+        self.sound.append(&mut self.system.lock().sound);
         for (client, event) in events {
             let AudioClientEvent::Ask {
                 stream,
@@ -554,7 +610,7 @@ fn a_stream_that_is_over_plays_on_after_a_seek() {
         "{told:?}"
     );
     // It gave its place back, and is asked for no more.
-    assert!(!world.mixer.is_playing() && world.source(1).asks.is_empty());
+    assert!(!world.is_playing() && world.source(1).asks.is_empty());
     // Once over, there is nothing for it to play.
     world.pause(1);
     world.play(1);
@@ -574,18 +630,12 @@ fn a_stream_with_nothing_in_it_is_over_at_once() {
     world.source(1).answers = false;
     world.play(1);
     world.step();
-    world
-        .mixer
-        .request(
-            CLIENT,
-            AudioHostRequest::Data {
-                stream: id(1),
-                piece: 0,
-                samples: BoundedBigBuffer::new(),
-                last: true,
-            },
-        )
-        .unwrap();
+    world.request(AudioHostRequest::Data {
+        stream: id(1),
+        piece: 0,
+        samples: BoundedBigBuffer::new(),
+        last: true,
+    });
     world.run(ms(50));
     assert_eq!(world.stopped(StopReason::Ended).0, 0);
 }
@@ -760,15 +810,12 @@ fn a_renderer_that_is_gone_fades_with_all_it_had() {
     world.run(ms(100));
     world.told();
     let mixed = world.sound.len();
-    world.mixer.forget_client(CLIENT);
+    world.shared.lock().mixer.forget_client(CLIENT);
     world.run(ms(100));
-    assert!(world.told().is_empty() && !world.mixer.is_playing());
+    assert!(world.told().is_empty() && !world.is_playing());
     assert!(world.sound[mixed][0] > 0.7 && world.sound[mixed + FADE] == [0.0; 2]);
     let play = AudioHostRequest::Play { stream: id(1) };
-    assert_eq!(
-        world.mixer.request(CLIENT, play),
-        Err(BadAudioRequest::NoStream)
-    );
+    assert_eq!(world.try_request(play), Err(BadAudioRequest::NoStream));
 }
 
 #[test]
@@ -793,7 +840,7 @@ fn the_device_stops_a_while_after_the_last_sound() {
     world.run(ms(4_900));
     assert!(world.next.is_some());
     world.run(ms(1_000));
-    assert!(world.next.is_none() && world.output.sounded.is_none());
+    assert!(world.next.is_none() && world.system.lock().open == 0);
     let sound = world.sound.len();
     world.run(Duration::from_secs(60));
     assert_eq!(world.sound.len(), sound);
@@ -808,6 +855,191 @@ fn the_device_stops_a_while_after_the_last_sound() {
         panic!("{told:?}");
     };
     assert!(at >= now && at <= after(now, ms(50)));
+}
+
+/// What sounds a device that is gone took with it aren't heard again; the
+/// rest is, on the next.
+#[test]
+fn sound_goes_on_on_another_device() {
+    let mut world = World::new();
+    world.open(1, (44_100, 2), u64::MAX, steady);
+    world.play(1);
+    world.run(ms(2_000));
+    let (_, first) = world.playing();
+    let mixed = world.sound.len();
+    world.system.lock().lost = true;
+    world.system.lock().sample_rate = Some(96_000);
+    world.run(ms(1_000));
+    assert_eq!(world.system.devices(), [2, 1]);
+    // It comes up from silence, as loud as it was; twice as many frames.
+    assert!(world.sound[mixed][0] < 0.01);
+    assert!((world.sound[mixed + FADE][0] - 0.25).abs() < 0.01);
+    let after = &world.sound[mixed + 2 * FADE..];
+    assert!((90_000..110_000).contains(&after.len()), "{}", after.len());
+    assert!(after.iter().all(|frame| (frame[0] - 0.5).abs() < 1e-3));
+    // The device before had 40 ms more than was heard: the renderer is told
+    // of the frame that comes after them sooner.
+    let told = world.told();
+    let [AudioClientEvent::Playing { frame, .. }] = told[..] else {
+        panic!("{told:?}");
+    };
+    assert_eq!(frame, (mixed - first) as u64 * 441 / 480);
+
+    // At the same rate too.
+    let mixed = world.sound.len();
+    world.system.lock().lost = true;
+    world.run(ms(1_000));
+    assert!(world.sound[mixed][0] < 0.01);
+    assert!((world.sound[mixed + 2 * FADE][0] - 0.5).abs() < 1e-3);
+}
+
+/// A stream that has all it is going to get, and one that is new.
+#[test]
+fn streams_end_and_begin_on_another_device() {
+    let mut world = World::new();
+    // It ends within a block.
+    const FRAMES: u64 = 88_400;
+    world.open(1, (44_100, 2), FRAMES, steady);
+    world.play(1);
+    // Its last piece came, and is not played yet.
+    world.run(ms(1_970));
+    assert_eq!(world.source(1).next, FRAMES);
+    world.system.lock().lost = true;
+    world.system.lock().sample_rate = Some(96_000);
+    world.run(ms(500));
+    assert_eq!(world.system.devices(), [2, 1]);
+    let told = world.told();
+    let [
+        AudioClientEvent::Playing { .. },
+        AudioClientEvent::Playing { frame, at, .. },
+        AudioClientEvent::Stopped {
+            frame: end,
+            at: ended,
+            reason: StopReason::Ended,
+            ..
+        },
+    ] = told[..]
+    else {
+        panic!("{told:?}");
+    };
+    assert_eq!(end, FRAMES);
+    let lasted = ended.saturating_since(at);
+    let left = duration_of(end - frame, 44_100);
+    let two_frames = duration_of(2, RATE);
+    assert!(lasted.abs_diff(left) < two_frames, "{lasted:?}, {left:?}");
+
+    world.open(2, (44_100, 2), u64::MAX, steady);
+    world.play(2);
+    world.run(ms(1_000));
+    // Two pieces ahead, and what the device has.
+    let next = world.source(2).next;
+    assert!((44_100..50_000).contains(&next), "{next}");
+}
+
+/// Nor does what was fading out on the one that is gone go on.
+#[test]
+fn a_fade_does_not_go_on_on_another_device() {
+    let mut world = World::new();
+    world.open(1, (RATE, 2), u64::MAX, steady);
+    world.play(1);
+    world.open(2, (RATE, 2), u64::MAX, |_| 0.0);
+    world.play(2);
+    world.run(ms(1_000));
+    let mixed = world.sound.len();
+    world.pause(1);
+    world.system.lock().lost = true;
+    world.run(ms(100));
+    assert!(world.sound.len() > mixed);
+    assert!(world.sound[mixed..].iter().all(|frame| *frame == [0.0; 2]));
+}
+
+/// A new device takes all that is kept ahead of it at once, wherever in a
+/// piece that is (and the time that passed since it first called, too): the
+/// renderer has the time to answer before a stream runs out.
+#[test]
+fn a_new_device_does_not_take_more_than_there_is() {
+    for phase in 0..40 {
+        let mut world = World::new();
+        world.system.lock().more = ms(10);
+        world.open(1, (RATE, 2), u64::MAX, steady);
+        world.play(1);
+        world.run(ms(1_000 + phase));
+        world.told();
+        let mixed = world.sound.len();
+        world.system.lock().lost = true;
+        world.run(ms(500));
+        let told = world.told();
+        assert!(
+            matches!(told[..], [AudioClientEvent::Playing { .. }]),
+            "at {phase} ms: {told:?}"
+        );
+        assert!(
+            world.sound[mixed + 2 * FADE..]
+                .iter()
+                .all(|frame| *frame == [0.5; 2])
+        );
+    }
+}
+
+/// Where there is none, time goes on for what plays; and once there is one,
+/// it is heard.
+#[test]
+fn without_a_device_time_goes_on() {
+    let mut world = World::new();
+    world.system.lock().sample_rate = None;
+    world.open(1, (RATE, 2), 5 * u64::from(RATE), steady);
+    world.play(1);
+    world.run(ms(3_500));
+    assert!(matches!(
+        world.told()[..],
+        [AudioClientEvent::Playing { frame: 0, .. }]
+    ));
+    // Tried again each second, not at each step.
+    assert_eq!(world.system.lock().opened, 4);
+    let next = world.source(1).next;
+    assert!((168_000..175_000).contains(&next), "{next}");
+
+    world.system.lock().sample_rate = Some(RATE);
+    world.run(ms(5_000));
+    assert_eq!(world.system.lock().opened, 5);
+    assert_eq!(world.sound[2 * FADE], [0.5; 2]);
+    let told = world.told();
+    let Some(AudioClientEvent::Stopped { frame, reason, .. }) = told.last() else {
+        panic!("{told:?}");
+    };
+    assert_eq!((*frame, *reason), (5 * 48_000, StopReason::Ended));
+}
+
+/// One that is lost as soon as it is opened isn't opened over and over.
+#[test]
+fn a_device_that_does_not_stay_is_not_opened_all_the_time() {
+    let mut world = World::new();
+    world.open(1, (RATE, 2), u64::MAX, steady);
+    world.play(1);
+    for _ in 0..400 {
+        world.run(ms(10));
+        world.system.lock().lost = true;
+    }
+    let opened = world.system.lock().opened;
+    assert!((3..=5).contains(&opened), "{opened}");
+}
+
+/// Nor is one that is lost when nothing plays, until something does.
+#[test]
+fn a_device_that_is_lost_while_nothing_plays_is_not_opened_again() {
+    let mut world = World::new();
+    world.open(1, (RATE, 2), u64::MAX, steady);
+    world.play(1);
+    world.run(ms(2_000));
+    world.pause(1);
+    world.run(ms(100));
+    world.system.lock().lost = true;
+    world.run(ms(100));
+    assert_eq!(world.system.devices(), [1, 0]);
+    assert!(world.next.is_none());
+    world.play(1);
+    world.run(ms(100));
+    assert_eq!(world.system.devices(), [2, 1]);
 }
 
 #[test]
@@ -830,16 +1062,15 @@ fn a_request_no_renderer_makes_is_refused() {
     };
     world.open(1, (RATE, 2), u64::MAX, steady);
     world.source(1).answers = false;
-    let ask = |mixer: &mut AudioMixer, request| mixer.request(CLIENT, request);
-    let mixer = &mut world.mixer;
-    assert_eq!(ask(mixer, open(1, format(RATE, 2))), Err(StreamOpen));
-    assert_eq!(ask(mixer, open(2, format(0, 2))), Err(OutOfRange));
-    assert_eq!(ask(mixer, open(2, format(RATE, 9))), Err(OutOfRange));
+    let ask = World::try_request;
+    assert_eq!(ask(&world, open(1, format(RATE, 2))), Err(StreamOpen));
+    assert_eq!(ask(&world, open(2, format(0, 2))), Err(OutOfRange));
+    assert_eq!(ask(&world, open(2, format(RATE, 9))), Err(OutOfRange));
     let volume = AudioHostRequest::SetVolume {
         stream: id(1),
         volume: 2.0,
     };
-    assert_eq!(ask(mixer, volume), Err(OutOfRange));
+    assert_eq!(ask(&world, volume), Err(OutOfRange));
     for request in [
         AudioHostRequest::Play { stream: id(2) },
         AudioHostRequest::Pause { stream: id(2) },
@@ -850,30 +1081,31 @@ fn a_request_no_renderer_makes_is_refused() {
             volume: 1.0,
         },
     ] {
-        assert_eq!(ask(mixer, request), Err(NoStream));
+        assert_eq!(ask(&world, request), Err(NoStream));
     }
     // The stream is another renderer's.
     let play = AudioHostRequest::Play { stream: id(1) };
-    assert_eq!(mixer.request(ClientId(2), play), Err(NoStream));
+    let mut state = world.shared.lock();
+    assert_eq!(state.mixer.request(ClientId(2), play), Err(NoStream));
+    drop(state);
 
-    assert_eq!(ask(mixer, data(0, PIECE, false)), Err(DataNotAskedFor));
+    assert_eq!(ask(&world, data(0, PIECE, false)), Err(DataNotAskedFor));
     world.play(1);
     world.step();
-    let mixer = &mut world.mixer;
-    assert_eq!(ask(mixer, data(1, PIECE, false)), Err(DataNotAskedFor));
-    assert_eq!(ask(mixer, data(0, PIECE - 1, false)), Err(DataLength));
-    assert_eq!(ask(mixer, data(0, PIECE + 1, true)), Err(DataLength));
+    assert_eq!(ask(&world, data(1, PIECE, false)), Err(DataNotAskedFor));
+    assert_eq!(ask(&world, data(0, PIECE - 1, false)), Err(DataLength));
+    assert_eq!(ask(&world, data(0, PIECE + 1, true)), Err(DataLength));
     let not_whole = AudioHostRequest::Data {
         stream: id(1),
         piece: 0,
         samples: BoundedBigBuffer::try_new(vec![0; 12]).unwrap(),
         last: true,
     };
-    assert_eq!(ask(mixer, not_whole), Err(DataLength));
-    assert_eq!(ask(mixer, data(0, PIECE, false)), Ok(()));
-    assert_eq!(ask(mixer, data(1, 5, true)), Ok(()));
+    assert_eq!(ask(&world, not_whole), Err(DataLength));
+    assert_eq!(ask(&world, data(0, PIECE, false)), Ok(()));
+    assert_eq!(ask(&world, data(1, 5, true)), Ok(()));
     // Two were asked for, and that was all of it.
-    assert_eq!(ask(mixer, data(2, 5, true)), Err(DataNotAskedFor));
+    assert_eq!(ask(&world, data(2, 5, true)), Err(DataNotAskedFor));
 }
 
 /// The one after the last, though it was asked for.
@@ -891,12 +1123,12 @@ fn nothing_comes_after_the_last_piece() {
         last: true,
     };
     assert_eq!(
-        world.mixer.request(CLIENT, data(1)),
+        world.try_request(data(1)),
         Err(BadAudioRequest::DataNotAskedFor)
     );
     // But after a flush.
     world.seek(1, 0);
-    assert_eq!(world.mixer.request(CLIENT, data(1)), Ok(()));
+    assert_eq!(world.try_request(data(1)), Ok(()));
 }
 
 #[test]
@@ -925,6 +1157,32 @@ fn a_renderer_has_so_many_streams_open() {
     assert_eq!(mixer.kernels(), 1);
 }
 
+/// The thread sets this back as it comes to life, and lets go of the lock when
+/// it has looked at the streams: what is asked for later it has to wake for.
+fn wait_until_it_looked(output: &AudioOutputDevice) {
+    output.shared.wake(output.shared.lock());
+    while output.shared.lock().woken {
+        std::thread::yield_now();
+    }
+}
+
+/// Nothing plays, so that only its end can wake the thread.
+#[test]
+fn the_thread_ends_with_the_device_while_it_waits() {
+    let (tell, told) = mpsc::sync_channel(1);
+    let manager = FakeAudioManager::new(RATE, |_: &[StereoFrame]| {});
+    let output = AudioOutputDevice::new(Box::new(manager), move |_, event| {
+        let _ = tell.send(event);
+    })
+    .unwrap();
+    wait_until_it_looked(&output);
+    // For it to sleep. If it doesn't yet, it sees its end before it does.
+    std::thread::sleep(ms(20));
+    drop(output);
+    // It drops what tells, and has told nothing.
+    assert_eq!(told.recv(), Err(mpsc::RecvError));
+}
+
 /// The thread itself, by the real clock: it wakes for a stream that is to
 /// play, asks, and plays; and it ends with the device.
 #[test]
@@ -932,22 +1190,17 @@ fn the_thread_plays_what_a_renderer_has_it_play() {
     // More than it is told: two pieces are asked for, and it plays, and stops.
     let (tell, told) = mpsc::sync_channel(64);
     let (hears, heard) = mpsc::sync_channel(1);
-    let device = FakeAudioDevice::new(RATE, move |frames: &[StereoFrame]| {
+    let manager = FakeAudioManager::new(RATE, move |frames: &[StereoFrame]| {
         if frames.contains(&[0.5; 2]) {
             // It may have heard already.
             let _ = hears.try_send(());
         }
     });
-    let output = AudioOutputDevice::new(Box::new(device), move |client, event| {
+    let output = AudioOutputDevice::new(Box::new(manager), move |client, event| {
         let _ = tell.send((client, event));
     })
     .unwrap();
-    // Until it waits: it sets this back as it comes to life, and has the
-    // lock from then on.
-    output.shared.wake(output.shared.lock());
-    while output.shared.lock().woken {
-        std::thread::yield_now();
-    }
+    wait_until_it_looked(&output);
 
     let request = |request| output.request(CLIENT, request).unwrap();
     request(AudioHostRequest::Open {

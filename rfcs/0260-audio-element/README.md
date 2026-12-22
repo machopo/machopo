@@ -144,17 +144,19 @@ renderer 的聲音的 thread 只等 Browser 來要，所以讀通道和答是同
 - **PCM 直接放在答的訊息裡**，f32、交錯，取樣率和聲道數是檔案的。48 kHz 雙聲道的一段是 15 KiB，5.1 的是 45 KiB，不用共用記憶體：一塊最小 64 KiB，還要借和還。
 - **拖曳、改速度不用另外做**：還沒播的都在 renderer，下一次要的時候照新的位置和速度給。
 - **取樣率和聲道都在 Browser 配合裝置**，換裝置時 renderer 不用知道。先混成雙聲道、再轉取樣率，所以 5.1 的不會多花三倍。裝置有更多聲道時，現在只有左右兩個有聲音。
-- **混音在 `AudioOutputDevice` thread**，不在系統的 callback 裡：要向 renderer 要，還要拿通道的鎖，callback 裡不能等。混好的放進 callback 前面一條短的 ring（`std` 的 atomic，不用 `unsafe`），從約 40 ms 開始試：電腦非常忙時，這條 thread 在 Linux 上晚過 18 ms，在 Windows 上提高優先權之後不到 5 ms（不提高的晚過 98 ms；`progress.md` 的 1d）。以後的 Web Audio 再縮短。
+- **混音在 `AudioOutputDevice` thread**，不在系統的 callback 裡：要向 renderer 要，還要拿通道的鎖，callback 裡不能等。混好的放進 callback 前面一條短的 ring（`std` 的 atomic，不用 `unsafe`），留約 40 ms：電腦非常忙時，這條 thread 在 Linux 上晚過 18 ms，在 Windows 上提高優先權之後不到 5 ms（不提高的晚過 98 ms；`progress.md` 的 1d）。以後的 Web Audio 再縮短。
 - **照「組」混，一組一條輸出**，現在整個 machopo 是一組（已決定的事項第 8 條）。
 - **暫停、音量在 Browser 生效**，不用等手上那一段播完：只剩已經混好的那約 40 ms 改不了。
 - **來不及時淡出、放靜音**（直接停會有「啪」的一聲，WebKit 也是淡出），stream 的位置不前進，回報斷音（元素的 `waiting`）。晚到的那一段接著用，不丟。淡出是最後 5 ms，在那之內來了就再轉大聲，不算斷音。暫停、拖曳、關掉也一樣淡出，再出聲時淡入；新開的 stream 不淡入，短的音效可能一開頭就是它的全部。
-- **沒有裝置，或裝置開不起來**：換成假的裝置，網頁的時間照樣走；有裝置了再換回來。
+- **沒有裝置，或裝置開不起來**：換成假的裝置，網頁的時間照樣走；每秒再試一次，有裝置了再換回來。
+- **callback 一次拿走的照時間慢慢補，不一次補滿**：有的裝置一次拿 170 ms，renderer 手上只有 40 到 80 ms，一次混完它來不及答。同樣的理由，混 20 ms 就先停 2 ms。
 - 沒有 stream 在播了 5 秒之後停掉裝置（和 Chromium 一樣），不佔著音效、不耗電。
 
 **`cpal` 的用法**（`details.md` 的「`cpal` 的原始碼」）：
 
 - 一律用裝置現在的格式開。`cpal` 在 macOS 上開輸出時會把**硬體**設成你要的格式和取樣率，要別的取樣率會影響其他正在播的程式。
-- Linux 打開 `pulseaudio` 的 feature，連不上時用 ALSA。
+- Linux 打開 `pulseaudio` 的 feature，連不上時用 ALSA。連上過的，斷線之後只等伺服器回來，不退到 ALSA：ALSA 可能就是硬體，佔住了伺服器反而拿不到。
+- 裝置壞了由我們重開：`cpal` 說壞了（Windows 換裝置、Linux 伺服器斷線），或 5 秒沒有 callback（睡眠時它什麼都不說）。macOS 和 Linux 換預設的裝置時系統自己會改接，不用重開。
 - 時間用 callback 給的「還要多久出喇叭」加上當下的 `TimeTicks`，不直接用 `cpal` 的時刻：它在每個平台用的時鐘不一樣，macOS 上還會多算一個 buffer 和 safety offset。
 
 ### 什麼時候可以出聲

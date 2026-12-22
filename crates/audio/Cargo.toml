@@ -15,5 +15,16 @@ doctest = false
 workspace = true
 
 [dependencies]
+cpal.workspace = true
 ipc.workspace = true
 protocol.workspace = true
+tracing.workspace = true
+
+# What the desktops have (PipeWire speaks it too): by default cpal has ALSA
+# alone.
+[target.'cfg(target_os = "linux")'.dependencies]
+cpal = { workspace = true, features = ["pulseaudio"] }
+
+[dev-dependencies]
+# What `examples/play.rs` prints of the device.
+tracing-subscriber.workspace = true

@@ -4,8 +4,9 @@
 //!
 //! - [`AudioOutputDevice`]: what the browser has: the thread that mixes, and
 //!   the renderers' requests to it.
-//! - [`AudioDevice`]: what the mixed sound comes out of; [`FakeAudioDevice`]
-//!   is one that nobody hears.
+//! - [`AudioManager`]: opens the [`AudioDevice`] the mixed sound comes out
+//!   of. [`CpalAudioManager`] opens the system's, [`FakeAudioManager`] ones
+//!   that nobody hears.
 
 #![warn(
     clippy::unwrap_used,
@@ -31,13 +32,16 @@
 )]
 
 mod channel_mixer;
+mod cpal_device;
 mod device;
 mod mixer;
 mod output_device;
 mod output_stream;
 mod resampler;
+mod ring;
 
-pub use device::{AudioDevice, FakeAudioDevice};
+pub use cpal_device::CpalAudioManager;
+pub use device::{AudioDevice, AudioManager, FakeAudioManager};
 pub use mixer::BadAudioRequest;
 pub use output_device::AudioOutputDevice;
 
