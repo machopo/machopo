@@ -198,10 +198,11 @@ fn between_with_gpu_drain(
             .iter()
             .any(|kind| event.name.starts_with(kind));
             let automation = event.name.contains("WebDriver") || event.name.contains("DevTools");
+            // By the renderer's channel to a GPU process the return is a
+            // `CompositorFrameSinkClientMsg`, by the browser a
+            // `CompositorMsg`.
             let gpu_return = event.name.starts_with("ipc::CopyFromSharedBuffer ")
-                || event
-                    .name
-                    .contains("CompositorMsg::SharedImagePixelsReturned");
+                || event.name.contains("Msg::SharedImagePixelsReturned");
             let end = if gpu_return { drained } else { to };
             if event.kind != BEGIN
                 || !counts

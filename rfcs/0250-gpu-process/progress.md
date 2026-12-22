@@ -1405,4 +1405,7 @@ Browser 每啟動一個 GPU process 就從 `SurfaceHost` 拿新的一對 surface
 - `test.py scenarios --window`：123 個都過，加上 pipe 的和 `pixels` 四種；`--in-process-gpu` 也是。`gpu-fallback` 在 Windows 的真視窗上第一次走到退回。
 - `cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 八項；`protocol_overview.py --check`；`scripts/viz_mode_test.py`；量測工具的測試五個（`speedometer`、`blink_perf`、`raster`、`census`、`ipc`）。
 - 預設的模式（GPU process，在 sandbox 裡）：`test.py reftest` 168 個都照預期，全部用 RX 7900 XTX 畫（第 7a 段約 20 個退到 WARP）；`test.py wpt` 的 `uievents`、`pointerevents`、`the-iframe-element` 和那個曾經差 128 個 pixel 的 `3dtransform-and-position-sticky-002.html`：19 項非預期，都是 `the-iframe-element` 從第 1 階段起記的那一批；`test.py boundary`（`ci`）84 個都照預期，`--explore 20` 都過。沒改到 Browser 收訊息的程式，沒跑 `browser fuzz`（第 7c2 段跑過）。
-- Linux 和 macOS 的程式有改到（`GpuPresentation::hand_over`、`EnterSandbox` 回 `Result`），在這台機器上編不了，沒有編過。NVIDIA 和 Intel 沒有試（第 100 條）。
+- push 之後的 CI（`7f91be6f`，Linux，這個 branch 第一次有 7a 到 7e）：lint（含 clippy）過；`cargo test --workspace` 兩個失敗，其他都過：
+  - `html` 的 `billion_laughs`：同上。
+  - `hot_paths::a_canvas_drawn_ten_frames`：`SharedImagePixelsReturned` 數到 9 則、不是 10 則。第 5d 段的 CI 上 `ten_frames` 也這樣壞過一次。是測試的錯：像素還回來的那一則在 GPU 忙時會晚於最後一個畫面，測試本來就把它數到 GPU 排空為止，但只認經過 Browser 的名字（`CompositorMsg::`），第 5d 段起測試的 GPU process 直接告訴 renderer（`CompositorFrameSinkClientMsg::`），不在裡面。在這台重現：暫時讓 `CrGpuMain` 還像素之前多等 40 ms，兩個測試三次都數到 9 則；改成兩種名字都認之後三次都過。
+- macOS 的程式有改到（`GpuPresentation::hand_over`、`EnterSandbox` 回 `Result`、probe），沒有編過，CI 也沒有 macOS。NVIDIA 和 Intel 沒有試（第 100 條）。
