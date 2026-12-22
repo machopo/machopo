@@ -53,7 +53,8 @@
 - **三個平台的時刻不能互相比**：macOS 是 host time，Windows 是 QPC，PulseAudio 的是從 stream 建起來那一刻算的 `Instant`。所以只用 `playback - callback` 這個差，加上進 callback 時自己取的 `TimeTicks`。
 - **macOS 上 `cpal` 的 `playback` 多算一個 buffer 和 safety offset**（內建喇叭上量到 11.65 ms）：它把 callback 的 `mHostTime` 當成「現在」，再加裝置的 buffer、safety offset 和延遲。Chromium 把同一個值當成「這些 frame 要出去的時間」，只加硬體的延遲（`AUHALStream::GetPlayoutTime`）。照上一條的做法（自己取的現在加上差）會剛好避開，原型量過。
 - **macOS 上 `cpal` 沒算 `kAudioStreamPropertyLatency`**：它只加 buffer、safety offset 和裝置的延遲。這台 MacBook Air 的內建喇叭這一項是 556 個 frame（11.6 ms），內建麥克風是 2,399 個（50 ms）。Chromium 有加（`core_audio_util_mac.cc` 的 `GetHardwareLatency`）。原型量的結果：不補多半超過 20 ms，補了估計在 20 ms 以內，所以要補。
-- **聲音停了不一定有通知**：macOS 睡眠再醒來時 `cpal` 什麼都沒有回報，只是 callback 不來、醒來之後又來。所以「還在播」要看 callback 有沒有來，不能只等錯誤。
+- **聲音停了不一定有通知**：macOS 和 Windows 睡眠再醒來時 `cpal` 什麼都沒有回報，只是 callback 不來、醒來之後又來。所以「還在播」要看 callback 有沒有來，不能只等錯誤。
+- **WASAPI 換裝置之後一定要重開 stream**：系統會自己改接，聲音聽起來正常，但是 `cpal` 說的延遲從此多出一截，換幾次就到 2 秒（原型量過），`currentTime` 會跟著錯。收到 `StreamInvalidated` 就重開，重開之後是對的。
 - **PulseAudio 上 `Host` 只建一個**：每個是一條連線和一條 thread，丟掉之後不會關，而 server 給所有程式的連線有上限；每次要問預設的裝置就建一個，約一分鐘就會讓別的程式也連不上（原型碰到過）。
 - **PulseAudio 的連線會因為 process 被暫停而斷**（睡眠再醒來、`SIGSTOP`）：`cpal` 回報 `StreamInvalidated`，要連 `Host` 一起重建。這是 `pulseaudio` 的 reactor 遇到 `EINTR` 就結束。
 - **PulseAudio 上要用 `BufferSize::Fixed`**：`Default` 由 server 決定，PipeWire 是 2 秒（原型量過）。
@@ -69,7 +70,7 @@
 | 語言 | Rust | C 的 API；WASAPI 是 C++，macOS 和 PulseAudio 是 Rust | Rust 加系統的 API |
 | 建置 | Linux 要 `libasound2-dev` | CMake；Rust 的後端由 build script 另外跑一次 Cargo 編，不在 crates.io 上 | 看怎麼綁 |
 | 播到哪裡 | 每次 callback 給時刻 | `position`、`latency` 隨時可以問 | 自己算 |
-| 裝置換掉 | macOS 自動改接，回報 `DeviceChanged`（原型試過）；Linux 由 PipeWire 自動改接，什麼都不回報（原型試過）；Windows 回報 `StreamInvalidated`，在原型確認 | 有 callback 通知 | 自己做 |
+| 裝置換掉 | macOS 自動改接，回報 `DeviceChanged`（原型試過）；Linux 由 PipeWire 自動改接，什麼都不回報（原型試過）；Windows 自動改接，回報 `StreamInvalidated`，一定要重開（原型試過） | 有 callback 通知 | 自己做 |
 | 授權 | Apache-2.0 | ISC | — |
 | machopo 要多的 `unsafe` | 無 | 包好的 crate 裡，machopo 無 | 新的 crate，三個後端 |
 

@@ -26,7 +26,9 @@ RFC 0260 第 1 段開始前要回答的四件事，看 `cpal` 0.18.2 能不能�
 | 3 換裝置 | `cargo run --release -- play --seconds 180`，播的時候換預設的裝置、插拔耳機、睡眠再醒來 | 聲音有沒有繼續；`SILENT`、`DeviceChanged`、`opening` 出現在哪 |
 | 4 和別的程式同時出聲（Linux） | 先用別的程式放音樂，再跑 `play` | 兩邊都聽得到 |
 
-`latency --input 名稱`、`--output 名稱` 用名稱裡有那幾個字的裝置錄音、放音，不用改系統的預設。Linux 上先用 `--input "Monitor of"`（送去喇叭的數位訊號）跑一次，連同 `--late-ms 30` 的對照，確認量法本身是對的。
+`latency --input 名稱`、`--output 名稱` 用名稱裡有那幾個字的裝置錄音、放音，不用改系統的預設。Linux 上先用 `--input "Monitor of"`（送去喇叭的數位訊號）跑一次，連同 `--late-ms 30` 的對照，確認量法本身是對的。Windows 上把 `--input` 和 `--output` 都給同一個輸出裝置的名稱（不要是麥克風也有的名稱），錄的就是送去那個裝置的數位訊號（loopback）；結果看 `cpal's timestamps` 那一行，其他兩行有輸入那一邊的誤差，最多 10 ms。
+
+Windows 上換預設裝置時 `cpal` 回報 `StreamInvalidated`，`play` 照著重開。加 `--keep` 不重開，看系統會不會自己接過去。兩種都跑。
 
 `latency` 每秒放一個很短的「嗒」，用同一台機器的麥克風錄回來，比 `cpal` 說的時間和錄到的時間。量到的是喇叭和麥克風兩邊的誤差加起來，再加上聲音走過去的時間（1 公尺約 3 ms）。
 

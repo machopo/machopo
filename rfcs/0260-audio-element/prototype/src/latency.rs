@@ -250,11 +250,20 @@ pub fn run(
             .input_devices()
             .expect("the inputs")
             .find(|device| name(device).contains(part))
+            // WASAPI records what an output is given (loopback).
+            .or_else(|| {
+                host.output_devices()
+                    .expect("the outputs")
+                    .find(|device| cfg!(windows) && name(device).contains(part))
+            })
             .expect("an input of that name"),
         None => host.default_input_device().expect("a microphone"),
     };
     let out_config = speaker.default_output_config().expect("a config");
-    let in_config = microphone.default_input_config().expect("a config");
+    let in_config = microphone
+        .default_input_config()
+        .or_else(|_| microphone.default_output_config())
+        .expect("a config");
     println!("host {:?}", host.id());
     println!("out: {} {out_config:?}", name(&speaker));
     println!("in:  {} {in_config:?}", name(&microphone));

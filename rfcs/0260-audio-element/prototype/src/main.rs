@@ -155,13 +155,14 @@ fn main() {
         Some("play") => play::run(
             option(&args, "--seconds", 60.0),
             option(&args, "--volume", 0.05) as f32,
+            args.iter().any(|arg| arg == "--keep"),
         ),
         _ => {
             eprintln!(
                 "usage: cpal-prototype devices\n       \
                  cpal-prototype keys\n       \
                  cpal-prototype latency [--seconds 60] [--every 1] [--volume 0.5] [--late-ms 0] [--input NAME] [--output NAME]\n       \
-                 cpal-prototype play [--seconds 60] [--volume 0.05]\n\
+                 cpal-prototype play [--seconds 60] [--volume 0.05] [--keep]\n\
                  all: [--buffer FRAMES], else as the system has it (on Linux 2 seconds)"
             );
             std::process::exit(2);

@@ -65,7 +65,10 @@ fn open(
     Ok(stream)
 }
 
-pub fn run(seconds: f64, volume: f32) {
+/// `keep` doesn't reopen the stream for `StreamInvalidated`, which is what cpal
+/// says on Windows when the default device changes: whether the system moves
+/// the stream itself.
+pub fn run(seconds: f64, volume: f32, keep: bool) {
     let stats = Arc::new(Mutex::new(Second::default()));
     let (errors, error) = mpsc::channel();
     // One for the whole run: on PulseAudio each is a connection that stays
@@ -83,10 +86,13 @@ pub fn run(seconds: f64, volume: f32) {
             .map_or(0, |since| since.as_secs() % 86_400);
         for error in error.try_iter() {
             println!("{at:7.1} {:?}: {error}", error.kind());
-            if !matches!(
-                error.kind(),
-                ErrorKind::DeviceChanged | ErrorKind::Xrun | ErrorKind::RealtimeDenied
-            ) {
+            let kept = keep && error.kind() == ErrorKind::StreamInvalidated;
+            if !kept
+                && !matches!(
+                    error.kind(),
+                    ErrorKind::DeviceChanged | ErrorKind::Xrun | ErrorKind::RealtimeDenied
+                )
+            {
                 stream = None;
             }
         }
