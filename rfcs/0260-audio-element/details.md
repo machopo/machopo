@@ -5,7 +5,7 @@
 **這些事實怎麼來的**（2026-12-22）：
 
 - machopo 的現況是讀程式和 grep 出來的。
-- Chromium 的是當天的 `main`，從原始碼讀的；`cpal` 是 v0.18.2 的原始碼；`cubeb` 是 0.39.0 的 `Cargo.toml`、build script 和 API。
+- Chromium、Firefox、WebKit 的是當天的 `main`，從原始碼讀的；`cpal` 是 v0.18.2 的原始碼；`cubeb` 是 0.39.0 的 `Cargo.toml`、build script 和 API。
 - 沒有編譯、沒有實際放過聲音。延遲、準不準、換裝置時的行為都要等原型。標【推論】的是從讀到的東西推出來的，標【照記憶】的沒有查。
 
 ## machopo 的現況
@@ -16,7 +16,7 @@
 | --- | --- | --- |
 | 串流的 body、有背壓的 data pipe | `renderer` 的 `fetch_stream.rs`，`ipc::data_pipe::Consumer` | 不讀就自然停下來；`Consumer` 交給 `Media` thread |
 | `Range` 請求和 `206` | `net` 的 `http.rs`（送 `Accept-Encoding: identity`）、`blob.rs` | 拖曳、停下來之後接下去 |
-| renderer 送共用記憶體給 Browser | `ipc::shared_buffer`（`Writer`、`SharedBuffer`、`RegionBuffer`），最小 64 KiB | 一段 PCM |
+| 兩個 child 之間的新通道 | `ipc` 的 `Link::channel_ends`（網頁到 GPU process 的那一條就是） | 聲音的通道：要加上 Browser 和它自己的 child 之間的 |
 | 共用的時鐘 | `ipc::TimeTicks`（Linux、macOS 是 `CLOCK_MONOTONIC`，Windows 是 QPC） | 「第幾個 frame 在什麼時間出喇叭」 |
 | DOM 往宿主的命令 | `dom` 的 `DomSink` | 元素給 player 的命令 |
 | 進行中的工作讓物件不被回收 | `ExecutionContext` 的 `xhrs`、`websockets` | 播放中的元素 |
@@ -81,9 +81,50 @@ Chromium 自己寫的量：macOS `audio_auhal.cc` 675 行（加上 `audio_manage
 ### 聲音輸出
 
 - 桌面版的 audio service 是自己的 utility process。renderer 的 `AudioOutputDevice` 和它共用一塊記憶體，用 `SyncSocket` 叫醒對方；service 等 renderer 寫好，最多等 buffer 時間的 95%（macOS 50%），來不及算一次 glitch（`services/audio/sync_reader.cc`）。
-- 這樣一次只有幾十毫秒在路上，Web Audio 和一般的播放走同一條。machopo 這份只有一般的播放，路上放 0.5 秒就不用等。
+- service 用掉一段就要下一段，所以一次只提前一段。一般的播放和 Web Audio 走同一條，只差一段多長（`audio_latency.cc`、`audio_device_factory.cc`）：一般的播放是 20 ms，macOS、Linux 進位到 2 的次方（48 kHz 是 1,024 個 frame，21 ms），ChromeOS 是 80 ms；Web Audio 接近硬體的 buffer。
 - renderer 裡設定相同的 stream 先混在一起（`AudioRendererMixerManager`）。取樣率在 renderer 或 service 轉（`AudioOutputResampler`）。
 - `--disable-audio-output` 時用 `FakeAudioManager`。
+
+### 三家怎麼把聲音交過去
+
+| | Chromium | Firefox | WebKit |
+| --- | --- | --- | --- |
+| `<audio>` 在哪裡解碼 | renderer | content process | GPU process：整個播放流程都在那裡，網頁的 process 只送網址、播放、暫停、拖曳（`MediaPlayerPrivateRemote.cpp`） |
+| 誰決定什麼時候送 | audio service 來要 | 系統的 callback 來要 | `<audio>` 不用送；Web Audio 由 GPU process 的 callback 來要 |
+| PCM 放在哪裡 | 共用記憶體 | 共用記憶體 | Web Audio：共用記憶體裡的 ring（2 秒長） |
+| 怎麼通知 | 每條 stream 一對 `SyncSocket`，不經過 IO thread | 每個 content process 一條聲音專用的連線（`CreateAudioIPCConnection`），一問一答（`CallbackReq::Data`） | Web Audio：semaphore，加上共用記憶體裡的計數 |
+| `<audio>` 和 Web Audio | 同一套，一段的長度不同 | 同一套（`AudioStream.cpp`、`GraphDriver.cpp` 都用 `cubeb`），要的延遲不同：一般的播放預設 100 ms | 兩套 |
+| 來不及時 | 等到期限，放靜音，記一次 glitch | callback 在等回答 | 從最後一個 sample 淡出到靜音，免得有「啪」的一聲 |
+
+**最多幾個**：
+
+| | Chromium | Firefox | WebKit |
+| --- | --- | --- | --- |
+| 上限 | 一個 frame 1,000 個播放器（`media_factory.cc`，註解說只有聲音的很多個是正常的）；整個瀏覽器 50 條輸出（macOS、Windows、PulseAudio 的 `audio_manager_*.cc`），同一個 frame 裡設定相同的先混成一條 | `audioipc2` 的 server 裡沒有找到 | `RemoteMediaPlayerManagerProxy.cpp` 裡沒有找到；有的情況下一次只准播一個（`ConcurrentPlaybackNotPermitted`，哪些情況沒有查） |
+| 超過時 | 播放器：載入失敗；輸出：換成 `NullAudioSink`，時間照走 | 開不了輸出時照系統的時鐘走，之後再試（`AudioSinkWrapper.cpp`） | 暫停其他的 |
+
+**在哪裡混**：
+
+| | Chromium | Firefox | WebKit |
+| --- | --- | --- | --- |
+| 誰混 | 同一個 frame 設定相同的在 renderer 先混（`AudioRendererMixerManager`），其他的每條 stream 一條輸出（`audio_output_dispatcher_impl.cc`），系統混。另外有 `OutputDeviceMixer`，什麼時候用沒有查 | 每條 stream 一條 `cubeb` 的輸出，系統混 | Web Audio 每個一條輸出；`<audio>` 的沒有查 |
+| 系統的 callback | 等 renderer，有期限 | 等 content 回答 | 不等，從 ring 拿，不夠就淡出 |
+| Linux 上顯示的名字 | 都是 `Playback`（`pulse_util.cc`） | `<audio>` 都是 `AudioStream` | 沒有查 |
+| Windows | 一般的都用同一個 session，合成一項（`audio_low_latency_output_win.cc`） | 沒有查 | — |
+
+**幾個聲道**：
+
+- Chromium 送檔案的和裝置的裡面多的那個，免得太早混掉，裝置之後變了就回不來（`audio_renderer_impl.cc` 的註解，crbug 379288）；比裝置多時由播放的那一邊混。取樣率則是裝置的。
+- Firefox 送檔案的（`VideoUtils.cpp` 的 `DecideAudioPlaybackChannels`），`cubeb` 混成裝置的。另外有無障礙的「單聲道」設定。
+- WebKit 的 `<audio>` 用系統的播放器，沒有查。
+
+**沒有裝置和 headless**：
+
+- Chromium 開不起來或超過上限時換成 `NullAudioSink`；`--disable-audio-output` 用假的 stream，`--mute-audio` 送靜音給裝置（`media_switches.cc`）。`headless/` 裡讀到的檔案沒有特別處理聲音，Puppeteer 和 Playwright 在 headless 時自己加 `--mute-audio`。
+- Firefox 照系統的時鐘走，之後再試（`AudioSinkWrapper.cpp`）。
+- WebKit 沒有查。
+
+machopo 的（README 已決定的事項第 6 條）最像 Firefox：聲音專用的連線、一問一答；PCM 放在回答裡，不另外放共用記憶體。
 
 ### 播放時間要多準
 
@@ -94,7 +135,7 @@ Chromium 自己寫的量：macOS `audio_auhal.cc` 675 行（加上 `audio_manage
 
 ### 一段 PCM 要多少
 
-48 kHz、雙聲道、f32 是每秒 384,000 byte。100 ms 是 38,400 byte，佔一塊最小的 region（64 KiB）的 59%；0.5 秒是 5 塊，320 KiB。`control_channel.rs` 給每個 renderer 的 region 上限是 64 MiB，和其他用途共用，所以 stream 的額度要另外定，不能只靠它。
+48 kHz、雙聲道、f32 是每秒 384,000 byte。40 ms 是 15,360 byte，5.1 的是 46,080，都不到一塊最小的 region（64 KiB），所以直接放在訊息裡。最大的（192 kHz、8 個聲道）是 245,760，很少見，一樣放在訊息裡。
 
 ### 抓資料
 

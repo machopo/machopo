@@ -1,7 +1,7 @@
 # RFC 0260：`<audio>` 和播放流程
 
 - 開始日期：2026-12-22
-- 狀態：🚧 已排程：2026-12-22（已決定的事項第 1 到 4 條）
+- 狀態：🚧 已排程：2026-12-22（已決定的事項第 1 到 11 條）
 - 進度：`progress.md`
 - 細節：`details.md`
 
@@ -9,7 +9,7 @@
 
 [RFC 0258](../0258-media-roadmap/README.md) 路線圖的 A。網頁用 `<audio>` 和 `new Audio()` 播得出聲音檔：播放、暫停、拖曳、音量、速度、事件、控制列照 HTML 的規範。
 
-renderer 抓資料、拆檔案、解碼（Symphonia：MP3、WAV、FLAC、Vorbis），把 PCM 經共用記憶體交給 Browser；Browser 一條輸出的 thread 把每個 renderer 的聲音混在一起，用 `cpal` 交給系統，並回報播到哪裡。`<video>` 之後用同一套播放流程和時鐘。AAC、Opus 在最後一段接上路線圖的 F（[RFC 0259](../0259-ffmpeg-decoders/README.md)，FFmpeg）。
+renderer 抓資料、拆檔案、解碼（Symphonia：MP3、WAV、FLAC、Vorbis），解好的 PCM 等 Browser 來要；Browser 一條輸出的 thread 向每個 renderer 要聲音、混在一起，用 `cpal` 交給系統，要的時候說什麼時候出喇叭。`<video>` 之後用同一套播放流程和時鐘。AAC、Opus 在最後一段接上路線圖的 F（[RFC 0259](../0259-ffmpeg-decoders/README.md)，FFmpeg）。
 
 ## 動機
 
@@ -81,8 +81,9 @@ machopo 的使用者看到的：分頁切到背景照樣播；換預設的喇叭
 
 | Thread | 在哪裡 | 做什麼 |
 | --- | --- | --- |
-| `Media` | renderer，一個在載入或播放的元素一條 | 讀資料（可以停下來等網路）、拆檔案、解碼、交出 PCM |
-| `AudioOutputDevice` | Browser，整個一條，有人要播時才建 | 從每條 stream 拿 PCM、轉取樣率、混音，寫進給系統的 ring |
+| `Media` | renderer，一個在載入或播放的元素一條 | 讀資料（可以停下來等網路）、拆檔案、解碼，解好的先放著 |
+| 聲音的 thread | renderer，整個一條，有人要播時才建；讀聲音的通道的另外一條（能不能合成一條，做的時候看） | Browser 要時從解好的 PCM 拿一段給它。不碰 main thread，JS 卡住時照樣答 |
+| `AudioOutputDevice` | Browser，整個一條，有人要播時才建 | 向每條 stream 要 PCM、轉取樣率、混音，寫進給系統的 ring |
 | 系統的 callback | Browser，`cpal` 或系統建的 | 只從 ring 複製出去，不拿鎖、不配置記憶體 |
 
 ### 一個檔案從頭到尾
@@ -90,9 +91,9 @@ machopo 的使用者看到的：分頁切到背景照樣播；換預設的喇叭
 1. 元素跑 HTML 的 resource selection：`src`，或依序試 `<source>`；`canPlayType` 說不行的 `<source>` 跳過。
 2. main thread 照現有的路發請求（destination 是 `audio`），回應的開頭到了之後，把 body 的 data pipe 交給 `Media` thread：之後的位元組不經過 main thread。
 3. `Media` thread 認出格式（看內容，不看 `Content-Type`）、讀出長度和取樣率，回報 main thread：`loadedmetadata`、`duration`。
-4. 解出來的 PCM 一段一段（約 100 ms）寫進共用記憶體送給 Browser，在路上的大約 0.5 秒，播掉多少補多少。
-5. Browser 混音、交給系統，回報「這條 stream 的第幾個 frame 在什麼時間出喇叭」。
-6. `Media` thread 把它換算成媒體的時間，main thread 讀 `currentTime` 時照它推算。
+4. 解出來的 PCM 留在 renderer。Browser 快要用到時要下一段（40 ms），聲音的 thread 馬上給。
+5. Browser 混音、交給系統。要的時候順便說「這一段會在什麼時間出喇叭」。
+6. renderer 知道那一段是媒體的哪裡，換算成媒體的時間，main thread 讀 `currentTime` 時照它推算。
 7. 最後一個 frame 真的出了喇叭，才是播完（`ended`，或 `loop` 時從頭）。
 
 ### 元素（`dom`、`dom_api`）
@@ -117,22 +118,25 @@ machopo 的使用者看到的：分頁切到背景照樣播；換預設的喇叭
 - Symphonia 自己去讀（`Read` 加 `Seek`）。資料還沒下載到時，`read` 在 `Media` thread 上停下來等，拖曳、換 `src` 或關掉時叫醒它、讓它回錯誤。Chromium 的 FFmpeg demuxer 也是這樣（`BlockingUrlProtocol`）。
 - 解碼器的介面：給一包壓縮的資料和時間，拿回 PCM。Symphonia 是一種實作，F 的 FFmpeg 是另一種；拆檔案的和解碼的分開，同一個容器裡的聲音可以換解碼器。
 - 只打開要用的格式（`mp3`、`wav`、`pcm`、`flac`、`ogg`、`vorbis`、ID3v2）；`canPlayType` 的表和打開的格式在同一個地方，測試核對兩者。
-- 超過雙聲道的在 renderer 先混成雙聲道。
+- 聲道不在這裡混：檔案有幾個就交出幾個（最多 8 個），由 Browser 配合裝置（已決定的事項第 10 條）。
 
 ### 聲音輸出（`protocol`、`audio`）
 
-訊息（都帶 stream 的編號，照邊界的規則寫）：
+**Browser 要了才給，走聲音自己的通道**（已決定的事項第 6 條）。那是 Browser 和 renderer 之間的第二條通道，renderer 第一次要出聲時才開。上面的訊息（都帶 stream 的編號，照邊界的規則寫）：
 
-- renderer → Browser：開（取樣率）、一段 PCM、播、停、清空（拖曳）、音量、資料送完了、關。
-- Browser → renderer：播到第幾個 frame（帶 `ipc::TimeTicks`）、斷音、這條 stream 不能用了。
+- Browser → renderer：要（第幾段、幾個 frame、這一段什麼時候出喇叭：`ipc::TimeTicks`）、放完了、斷音、這條 stream 不能用了。
+- renderer → Browser：開（取樣率、幾個聲道）、播、停（拖曳時連 Browser 手上還沒播的一起丟掉）、音量、答（第幾段、PCM、是不是最後一段）、關。
 
 做法：
 
-- **PCM 用現有的 `SharedBuffer` 一段一段送**，格式固定：f32、雙聲道、交錯，取樣率是檔案的。renderer 寫好一塊共用記憶體、送一則訊息，Browser 直接從那塊讀、讀完還回去。不加新的 `unsafe`。不照 Chromium 用兩邊同時讀寫的一塊記憶體：`ipc` 刻意不讓兩端都寫同一份狀態，那樣要加新的原語和安全論證；只有低延遲（之後的 Web Audio）才需要。
-- **取樣率在 Browser 轉一次**，轉成裝置現在的。換裝置時 renderer 不用知道，已經送出去的資料也還能用。
-- **混音在 `AudioOutputDevice` thread**，不在系統的 callback 裡：還共用記憶體要拿通道的鎖，callback 裡不能等。callback 前面有一條短的 ring（`std` 的 atomic，不用 `unsafe`）。
-- **暫停、音量在 Browser 生效**，不用等路上的 0.5 秒播完。
-- **來不及時放靜音**，stream 的位置不前進，回報斷音（元素的 `waiting`）。
+- **一次提前一段**：Browser 手上有一段在播，同時要下一段。一段 40 ms，是 stream 的設定，不寫死；之後的 Web Audio 用短的。
+- **PCM 直接放在答的訊息裡**，f32、交錯，取樣率和聲道數是檔案的。48 kHz 雙聲道的一段是 15 KiB，5.1 的是 45 KiB，不用共用記憶體：一塊最小 64 KiB，還要借和還。
+- **拖曳、改速度不用另外做**：還沒播的都在 renderer，下一次要的時候照新的位置和速度給。
+- **取樣率和聲道都在 Browser 配合裝置**，換裝置時 renderer 不用知道。先混成雙聲道、再轉取樣率，所以 5.1 的不會多花三倍。裝置有更多聲道時，現在只有左右兩個有聲音。
+- **混音在 `AudioOutputDevice` thread**，不在系統的 callback 裡：要向 renderer 要，還要拿通道的鎖，callback 裡不能等。混好的放進 callback 前面一條短的 ring（`std` 的 atomic，不用 `unsafe`），從約 40 ms 開始試：電腦非常忙時這條 thread 晚過 18 ms（`progress.md` 的 1d）。以後的 Web Audio 再縮短。
+- **照「組」混，一組一條輸出**，現在整個 machopo 是一組（已決定的事項第 8 條）。
+- **暫停、音量在 Browser 生效**，不用等手上那一段播完。
+- **來不及時淡出、放靜音**（直接停會有「啪」的一聲，WebKit 也是淡出），stream 的位置不前進，回報斷音（元素的 `waiting`）。晚到的那一段接著用，不丟。
 - **沒有裝置，或裝置開不起來**：換成假的裝置，網頁的時間照樣走；有裝置了再換回來。
 - 沒有 stream 在播時停掉裝置，不佔著音效、不耗電。
 
@@ -160,8 +164,8 @@ user agent 的 shadow tree（Blink 的 `MediaControlsImpl`），用現有的 `<i
 - **ORB**：`206` 從中間開始的，現在一律擋（`crates/net/src/orb.rs`）。照 Chromium 的 `PerFactoryState`，記住「開頭看過、是聲音或影像」的 URL，同一個 loader 之後從中間要它才放行。記的數量有上限。
 - **`Range` 只有媒體的請求能帶**：`no-cors` 的請求帶 `Range` 而 destination 不是媒體的，Browser 當成壞訊息；規範裡它是只有瀏覽器能設的 header。
 - **不混兩個網站的資料**：接下去的請求被轉到別的 origin 時當成錯誤，不把別的網站的位元組接在自己的後面。
-- **Browser 收到的 PCM 只是數字**：訊息的長度從型別算得出來，region 的長度和 frame 的數量要相符，不是有限值的當 0，取樣率不在範圍裡的是壞訊息。renderer 隨時改得了那塊記憶體，最多讓它自己的聲音不對。
-- **每個 renderer 的額度**進 `RendererBudget`：stream 的數量超過時那一條開不了（元素照沒有裝置時處理），renderer 不結束；混音的時間跟著數量走，所以它也守著那條 thread。還沒播的 PCM 超過上限是壞訊息，正常的 renderer 照回報的位置送，不會超過。
+- **Browser 收到的 PCM 只是數字**：訊息的長度從型別算得出來，PCM 的長度和要的 frame 的數量要相符，不是有限值的當 0，取樣率、聲道數不在範圍裡的是壞訊息。
+- **每個 renderer 的額度**進 `RendererBudget`：同時在播的 stream 最多 64 條，整個瀏覽器合計 256 條；超過的靜音、時間照走，有空位時再出聲（已決定的事項第 7 條），renderer 不結束。混音的時間跟著數量走，所以它也守著那條 thread。沒有要就送來的 PCM、編號或長度不對的是壞訊息，所以每條 stream 在 Browser 最多兩段。
 - **`audio` 不 panic**：它收 renderer 給的東西，和 `browser` 一樣打開 clippy 的 `unwrap_used` 那幾條，`sanity.py` 列為 Browser 這一側；`media` 列為 renderer 這一側。
 - **跟著主人**：stream 屬於開它的文件，renderer 或文件不在了就關掉。
 
@@ -172,7 +176,7 @@ F（[RFC 0259](../0259-ffmpeg-decoders/README.md)）的 crate 只做「一包壓
 ### 測試
 
 - **`media`**：每種格式的小檔案解出來的 PCM，和 `ffmpeg` 事先解好的比（無損的逐 sample，MP3、Vorbis 比誤差）；壞掉的、截斷的檔案不 panic；資料慢慢來、一次一個位元組、中途取消；拖到每一種位置。
-- **`audio`**：混音、轉取樣率、暫停、清空、斷音、換裝置，都用假的裝置和手動往前走的時鐘，不等真的時間。
+- **`audio`**：混音、每一種聲道數混成雙聲道、轉取樣率、暫停、拖曳、答得太晚和不答、換裝置，都用假的裝置和手動往前走的時鐘，不等真的時間。
 - **元素**：事件的順序和狀態用 `dom_api` 的測試；整條路（元素到假的裝置收到的 PCM）用 `browser` 的整合測試，多 process 的也跑。
 - **邊界**：`bad_messages` 加上每一種新的壞訊息；額度的壓力測試；`net` 的 ORB。
 - **WPT**：`html/semantics/embedded-content/media-elements` 裡用到 `<audio>` 的約 57 個檔案（2026-12-22 用 grep 數的，`details.md` 的「WPT」），加上 `content-security-policy/media-src`、`mixed-content`、`fetch/orb` 裡相關的。
@@ -189,6 +193,8 @@ F（[RFC 0259](../0259-ffmpeg-decoders/README.md)）的 crate 只做「一包壓
    2. 回報的播放時間穩：和送給裝置的訊號對得上，30 分鐘不漂（已決定的事項第 3 條）。喇叭實際晚多少只記下來，`<video>` 之前再處理（第 4 條）。
    3. 換預設的裝置、拔掉耳機、睡眠再醒來之後能繼續播，或能重新開。
    4. Linux 桌面上和其他程式同時出聲不衝突；PulseAudio 的 feature 要不要另外裝套件。
+
+   「要了才給」另外有一個原型（`pull-prototype/`）：電腦忙的時候，renderer 40 ms 之內答不答得出來。Linux 過了；寫 macOS 和 Windows 的那部分之前，先在那兩台上跑，過不了就回來重看第 6 條。
 2. **播得出來**：`media` crate，MP3 和 WAV；元素的狀態、事件、`play()`、`pause()`、音量；抓資料連同全部的安全檢查；autoplay 的規則。這一段 `seekable` 是空的，設 `currentTime` 沒有作用（規範對不能拖的資源就是這樣）。
 3. **拖曳和更多格式**：`Range`、快取、停下來和接下去、ORB、`seekable`、`loop`；FLAC、Ogg Vorbis。
 4. **控制列和速度**：`controls`、`playbackRate`、`preservesPitch`。
@@ -202,8 +208,9 @@ F（[RFC 0259](../0259-ffmpeg-decoders/README.md)）的 crate 只做「一包壓
 - **`cpal` 的 PulseAudio 後端很新**（2026-06），也沒有找到瀏覽器在用它。所以才有原型的四個條件和自己的介面。
 - **Linux 多一個建置的依賴**：ALSA 的開發套件（`libasound2-dev`），CI 和每台 Linux 開發機都要裝。
 - **多兩個 crate，每個在播的元素多一條 thread**。
-- **約 0.5 秒的緩衝**：改速度時要清空重來；之後的 Web Audio 用不了這條路，要另外做低延遲的。
-- **每段 PCM 佔一整塊共用記憶體**（最小 64 KiB，一段約 100 ms 只用一半左右）：一個在播的元素約 320 KiB。
+- **renderer 要準時答**：晚了 40 ms 就斷音。先送 0.5 秒過去的話，電腦再忙也不會。
+- **有聲音的 renderer 多一條通道、最多兩條 thread**，每秒被叫醒 25 次。
+- **`ipc` 要加東西**：現在只能替兩個 child 之間開新的通道，Browser 和它自己的 child 之間再開一條沒有。
 - **第一個請求不帶 `Range`**，和 Chrome 送的不一樣；有的 server 可能對兩者的回應不同。
 
 ## 理由和其他做法
@@ -211,15 +218,16 @@ F（[RFC 0259](../0259-ffmpeg-decoders/README.md)）的 crate 只做「一包壓
 完整的比較在 `details.md`。
 
 - **`cubeb`**（Firefox 的）、**自己接三個平台的 API**（Chromium 的）：第 1 條。
-- **renderer 照裝置的取樣率送**（Chromium 的做法）：少一次 Browser 裡的計算，但是換裝置時要通知 renderer、丟掉路上的資料、重新解。
-- **renderer 自己把每個元素先混好再送**（Chromium 的 `AudioRendererMixer`）：stream 少，但是暫停和音量要等緩衝播完，或另外縮短緩衝。同時播很多個 `<audio>` 的頁面少見。
-- **`ipc` 加一條反方向的 data pipe**（renderer 寫、Browser 讀）：介面最合適，但是要改核心、它的證明和 fuzzer；一秒十則的小訊息用不著。
+- **renderer 先送約 0.5 秒過去、整個播放流程放進別的 process**（WebKit 的 `<audio>`）、**直接叫醒對方的 socket**（Chromium 的）：第 6 條。
+- **renderer 照裝置的取樣率送**（Chromium 的做法）：少一次 Browser 裡的計算，但是換裝置時要通知 renderer。
+- **renderer 自己把每個元素先混好再送**（Chromium 的 `AudioRendererMixer`）：stream 少，但是要在 renderer 裡再做一次混音。同時播很多個 `<audio>` 的頁面少見。
+- **`ipc` 加一條反方向的 data pipe**（renderer 寫、Browser 讀）：它是先送過去的那一種，拖曳時要另外標出新舊的分界，還要改核心、它的證明和 fuzzer。
 - **把 `Media` thread 換成共用的一組**：讀資料時會停下來等網路，幾個慢的檔案就會佔滿，讓其他元素也播不了。
 - **不做**：路線圖的其他幾份都等它。
 
 ## 先例
 
-`details.md` 的「Chromium 怎麼做」。照做的：player 和元素分開、拆檔案的 thread 停下來等資料、資料快取前後各留一段、停下來時取消請求、ORB 記住媒體的 URL、autoplay 的規則、控制列用 shadow tree。不照做的：聲音不走兩邊同時讀寫的共用記憶體、取樣率在 Browser 轉、第一個請求不帶 `Range`、沒有獨立的 audio process（RFC 0258 第 6 條）。
+`details.md` 的「Chromium 怎麼做」。照做的：player 和元素分開、拆檔案的 thread 停下來等資料、資料快取前後各留一段、停下來時取消請求、ORB 記住媒體的 URL、autoplay 的規則、控制列用 shadow tree。聲音由播放的那一邊來要，三家都是（`details.md` 的「三家怎麼把聲音交過去」）。不照做的：PCM 和通知都走 `ipc` 的通道，不用共用記憶體加 `SyncSocket`、取樣率在 Browser 轉、第一個請求不帶 `Range`、沒有獨立的 audio process（RFC 0258 第 6 條）。
 
 ## 已決定的事項
 
@@ -240,20 +248,51 @@ F（[RFC 0259](../0259-ffmpeg-decoders/README.md)）的 crate 只做「一包壓
    - 不選一直不管：決定時估計 macOS 多半超過 20 ms。量到的是 12.2 ms，在範圍裡，但是照系統給的數字補就幾乎沒有誤差。
    - 代價：這段期間 `currentTime` 和 `ended` 會比聽到的早，這台 MacBook Air 的內建喇叭上約 12 ms。播完停掉裝置時要多等一下，免得最後一點聲音被切掉【推論】。
    - 不在這條裡、第 1 段就要做的：換裝置時重開（Windows）、指定 buffer（Linux）、不用第一個 callback 說的時間。這些不做會差很多。
+5. **取樣率在 Browser 轉一次，轉的程式自己寫**（2026-12-22）。
+   - 為什麼在 Browser：換到別的取樣率的裝置時 renderer 不用知道，只轉一次。不選在 renderer 轉（Chromium 平常這樣，裝置換了再由 audio service 轉一次）：要把裝置的取樣率告訴網頁那一側，換裝置時還要再轉一次或通知它。代價是 CPU 算在 Browser，而且要限制 renderer 給的取樣率的範圍。
+   - 為什麼自己寫：Browser 裡少一份別人的 `unsafe`，不加依賴，演算法不大（Chromium 的 `SincResampler` 那一種：64 點的 sinc，兩格之間拉直線），用純音就驗得出來。44.1 轉 48 kHz、雙聲道的試寫（256 格）：一條佔一個核心的 0.13%，18 kHz 以下音量不變，雜訊在訊號以下 105 dB；Chromium 的 32 格在 15 kHz 是 74 dB。
+   - 不選 `rubato` 5.1.1：128 點的是 0.27%、126 dB 以上，多 7 個依賴，裡面有 SIMD 的 `unsafe`。音質兩個都夠。
+   - 還沒試的：往下轉（例如 96 轉 48 kHz）。
+6. **PCM 由 Browser 來要，走聲音自己的第二條通道，一段 40 ms；高優先權的 thread 等 Web Audio 再做**（2026-12-22）。
+   - 原本打算由 renderer 先送約 0.5 秒過去，走現有的通道和共用記憶體。它播得對，也最不怕電腦忙；改掉是因為要一次做乾淨：還沒播的聲音會分在兩邊，拖曳要清空、分辨新舊，改速度要重做，Web Audio 還要另外一套。
+   - 為什麼來要：喇叭才知道什麼時候需要聲音。還沒播的都在 renderer，`<audio>`、`<video>`、Web Audio 用同一套，只差一段多長。Chromium、Firefox 的兩種聲音和 WebKit 的 Web Audio 都是由播放的那一邊來要。
+   - 為什麼第二條通道：現在只有一條，聲音的通知會排在大的下載後面。原型裡電腦非常忙時，共用的那一條連 40 ms 一段都有來不及的，第二條沒有。Chromium 和 Firefox 的聲音也有自己的連線。
+   - 為什麼 40 ms：最忙的時候最慢 17 ms，還有一倍的餘裕，不用高優先權。Chromium 放音樂時是 20 ms 左右，它有高優先權的 thread。
+   - 高優先權之後再做：三個平台各有各的做法，Linux 上要請 `rtkit`，它會拒絕（原型碰到過）。10 ms 一段時才需要；原型量過，有它時最忙也不到 1 ms。
+   - 不選 Chromium 的 `SyncSocket`（兩邊的 thread 直接叫醒對方）：快不到 1 ms，要另外寫三個平台的原語和 `unsafe`。
+   - 不選 WebKit 的 `<audio>` 的做法（下載、解碼、播放整個在 GPU process，只送播放和暫停過去）：machopo 沒有放得了解碼器的 process，不可信的檔案不能在 Browser 裡解。
+   - 代價：第 1 段的工作變多；電腦非常忙時比先送 0.5 秒的容易斷音。原型只在 Linux 上跑過，沒有 sandbox，也沒有真的解碼。
+7. **同時在播的最多每個 renderer 64 條、整個瀏覽器 256 條，超過的靜音但時間照走，有空位時再出聲**（2026-12-23）。沒在播的元素不算。
+   - 為什麼：擋住同時播幾千個的網頁，又不讓一般的網頁壞掉。一般的只有幾個，遊戲的音效可能十幾個。超過時和 Chromium 的輸出、Firefox 開不了輸出時一樣。
+   - 為什麼還要合計的：只限每個 renderer 的話，塞很多不同網站的 iframe 就繞過了。
+   - 不選讓 `play()` 失敗：很多網頁沒有處理。Chromium 只有一個 frame 超過 1,000 個播放器時才這樣。
+   - 不選不設上限：Firefox 和 WebKit 讀到的檔案裡沒有找到數量的上限，但是 machopo 的混音是 Browser 的一條 thread。
+   - 數字是照轉取樣率的成本估的（一條一個核心的 0.13%，64 條約 8%，256 條約 33%）。混音和要的成本做的時候量，太高就調低。
+8. **我們自己混好，整個 machopo 一條輸出；混音在自己的 thread，照「組」來做**（2026-12-23）。組現在只有一個，以後可以一個分頁或一個裝置一組，混音的程式不用重寫。
+   - 為什麼：系統的 callback 只從 ring 拿，永遠不用等。一個 renderer 答得慢，只有它自己沒有聲音。
+   - 不選在 callback 裡要、混：一條輸出時，等一個慢的 renderer 全部都會斷。
+   - 不選每個聲音一條輸出、讓系統混（Chromium、Firefox）：聲音一多就很耗資源，`cpal` 的 PulseAudio 後端每條輸出還有自己的幾條 thread；每次播都要重新開輸出。它們因此可以在 callback 裡等，慢的只影響自己。
+   - 不現在就做每個分頁一條輸出：對使用者最好，但是 `cpal` 不能改名字，Linux 的音量設定裡每一項都叫 `cpal-pulseaudio-` 加 process 的編號，分不出是哪個分頁。
+   - 代價：Linux 上使用者在系統的音量設定裡只能調整個 machopo，不能分開調，也不能把某一個聲音接到別的裝置。Windows 照程式分組，本來就只有一項。多約 40 ms 的延遲，回報的時間會算進去。
+9. **聲音輸出是自己的 crate `audio`，在 Browser 的 process 裡**（2026-12-23）。
+   - 為什麼：和 `net`、`viz`、`indexed_db` 一樣；單獨用假的裝置測，不用編整個 `browser`；之後搬到自己的 process 時整個拿走。Firefox 也是自己的套件（`cubeb`、`audioipc2`），跑在主 process。
+   - 不選放進 `browser`：之後要先拆出來。
+   - 不現在就做自己的 process（Chromium 桌面版）：好處是音效程式當掉只有聲音斷，但是要做啟動、重啟和 sandbox。RFC 0258 第 6 條已經定了先在 Browser。
+10. **PCM 是 f32，檔案有幾個聲道就送幾個（1 到 8），由 Browser 混成雙聲道播出**（2026-12-23）。
+   - 原本打算在 renderer 先混，一律送雙聲道。改掉是因為配合裝置應該都在 Browser（和第 5 條的取樣率一樣）：之後要支援環繞的喇叭時只改 Browser，訊息和 renderer 不用動。混的程式一樣多，只是換地方寫。Chromium、Firefox 送的也是檔案的聲道數，太多時由播放的那一邊混。
+   - 不選由 Browser 告訴 renderer 裝置有幾個聲道、在 renderer 混：換裝置時要通知它，還要把裝置的資訊給網頁那一側。
+   - 代價：5.1 的檔案送三倍的資料。接環繞喇叭的人現在只有左右兩個有聲音（在 renderer 混也一樣）。
+11. **沒有裝置、裝置開不起來、headless 時都用假的裝置：不出聲，網頁的時間照走；加 `--disable-audio-output`**（2026-12-23）。有裝置了再換回來。
+   - 為什麼：網頁在哪裡跑都一樣，只差有沒有聲音；測試和 CI 不用喇叭，還可以檢查假的裝置收到的 PCM。沒有裝置時 Chromium 和 Firefox 的時間也照走。
+   - `--disable-audio-output` 和 Chromium 的同名、同樣意思：有視窗、不想出聲的時候用。`--single-process` 不影響，看有沒有視窗。
+   - 不選沒有裝置時回報錯誤：等聲音播完才往下走的網頁會卡住。
+   - 先不加 `--mute-audio`（裝置照開，送靜音過去）：headless 本來就不出聲。Puppeteer 和 Playwright 在 headless 時會自己帶它，`machopo` 不認得的選項是錯誤；要讓它們直接啟動 `machopo` 時再加。
 
 ## 待決定
 
 每一段開始時只定那一段的。括號裡是 2026-12-22 的看法。
 
-第 1 段：
-
-- 取樣率在哪一側轉（Browser，轉一次）；用現成的 crate 或自己寫（先看現成的）。
-- PCM 怎麼過去（`SharedBuffer` 一段一段）；一段多長、在路上多少（約 100 ms、約 0.5 秒）。
-- 混音和 callback 之間要不要隔一條 thread（要）；`audio` 是自己的 crate 或 `browser` 的模組（自己的 crate）。
-- stream 的上限（每個 renderer 幾條）。
-- PCM 的格式固定成雙聲道的 f32，更多聲道在 renderer 先混（是）。
-- 沒有裝置時網頁的時間照走，或回報錯誤（照走，換成假的裝置）。
-- headless、`--single-process` 用真的還是假的裝置（headless 用假的；要不要有 `--disable-audio-output`、`--mute-audio`）。
+第 1 段的都定了（已決定的事項第 5 到 11 條）。
 
 第 2 段：
 
@@ -286,6 +325,8 @@ F（[RFC 0259](../0259-ffmpeg-decoders/README.md)）的 crate 只做「一包壓
 - 路線圖的 V、S：用這份的 player、時鐘和元素。
 - 獨立的 audio process：`audio` crate 整個搬過去。
 - **補喇叭的延遲，`<video>` 開始之前要做**（已決定的事項第 4 條）：先用有線的喇叭或耳機和麥克風量完 Windows（Linux 的內建喇叭量過，不用補；macOS 的量過，照系統給的 `stream latency` 補就準），再看 Windows 要不要補、用什麼補。
-- Web Audio：低延遲的共用記憶體、更短的緩衝。
-- 分頁上的「正在出聲」和靜音；Media Session；`setSinkId`。
+- Web Audio：同一條通道，一段縮短到約 10 ms，加上高優先權的 thread（已決定的事項第 6 條）。
+- 環繞的喇叭：只改 `audio`，要先知道裝置的每個聲道是哪個喇叭。
+- 分頁上的「正在出聲」、音量和靜音；Media Session；`setSinkId`（一個裝置一組）。
+- 一個分頁一組、一條輸出，用分頁的標題當名字：要先能替 `cpal` 的輸出取名字。
 - HTTP cache 存部分的內容。

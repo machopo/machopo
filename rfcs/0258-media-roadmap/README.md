@@ -66,7 +66,7 @@
 | 在哪裡 | 做什麼 |
 | --- | --- |
 | renderer | `HTMLMediaElement` 的狀態、抓資料（照現有的請求的路，`Range`）、拆容器、軟體解碼（自己的 thread，不佔 main thread 和 compositor thread）、影音對時、把畫面交給 Viz |
-| Browser | 聲音輸出：一條輸出的 thread 從每個 renderer 的共用記憶體取 PCM、混在一起交給系統，回報播到哪裡（第 6 條） |
+| Browser | 聲音輸出：一條輸出的 thread 向每個 renderer 要 PCM、混在一起交給系統，要的時候說什麼時候出喇叭（第 6 條） |
 | GPU process | 收影片的畫面、合成；M5 起決定要不要升成 OS layer。硬體解碼在這裡或自己的 process，H 開始時定 |
 
 ### 整條路共用的三樣東西
@@ -80,7 +80,7 @@
 照 Chromium 的「三選二」（`details.md` 的「三家的做法」）：不可信的輸入、不安全的語言、高的權限，最多佔兩個。
 
 - **FFmpeg 佔了前兩個，所以只在 renderer 的 sandbox 裡跑**，不進 Browser，也不進 GPU process（第 5 條）。它只收拆好的壓縮資料，不解析檔案的結構。
-- **Browser 只收固定格式的 PCM**：它在共用記憶體裡，renderer 隨時改得了，所以讀的位置和長度先夾在範圍裡，內容怎麼樣都只是聲音。
+- **Browser 只收固定格式的 PCM**：長度要和它要的一樣，內容怎麼樣都只是聲音。
 - FFmpeg 的 FFI 在自己的 crate，有自己的 `soundness.md`；餵壞資料的 fuzz 在 F 做。
 
 ### 測試
@@ -117,7 +117,7 @@
 
 ## 先例
 
-`details.md` 的「三家的做法」。照做的主要是 Chromium 的分工（播放流程和軟體解碼在 renderer、同一個解碼器介面、FFmpeg 只編要用的解碼器、聲音走共用記憶體）；聲音輸出在 Browser 照 Firefox（它的在 parent process）。不照做的：Chromium 用 FFmpeg 拆容器，machopo 傾向用 Rust；Chromium 的 VP9 和 Opus 是 libvpx 和 libopus，machopo 用 FFmpeg 的，少兩個 C 函式庫。
+`details.md` 的「三家的做法」。照做的主要是 Chromium 的分工（播放流程和軟體解碼在 renderer、同一個解碼器介面、FFmpeg 只編要用的解碼器、聲音由輸出的那一邊來要）；聲音輸出在 Browser 照 Firefox（它的在 parent process）。不照做的：Chromium 用 FFmpeg 拆容器，machopo 傾向用 Rust；Chromium 的 VP9 和 Opus 是 libvpx 和 libopus，machopo 用 FFmpeg 的，少兩個 C 函式庫。
 
 ## 已決定的事項
 
@@ -135,7 +135,7 @@
    - 不選放 GPU process：它最近第 3 次當掉時退回 Browser 的 process（[RFC 0250](../0250-gpu-process/README.md) 第 41 條），惡意的影片連續弄當它，FFmpeg 就在沒有 sandbox 的地方解析它的資料；Windows 上被攻破的 GPU process 能完全控制每個 renderer（RFC 0250 第 96 條）；一部壞的影片讓所有分頁都要重畫。退回之後和 `--in-process-gpu` 時還是要有另一條路，聲音也仍然在 renderer 解，所以沒有真的只剩一條。
    - 現在不選專用的解碼 process：單看安全它最好（被攻破時裡面沒有網頁的資料），但三個平台都要做啟動、sandbox、當掉重開，第一部影片會晚很多。
    - 代價：解碼器被攻破時，拿得到那個 renderer 裡的資料（renderer 照網站分，所以主要是那個網站自己的）。
-6. **聲音輸出在 Browser 的 process，用 `cpal`**：renderer 把解好的 PCM 寫進共用記憶體，輸出的 thread 直接取，不經過 UI thread、不等 renderer，來不及時放靜音；回報播到哪裡給影片對時。介面只有共用記憶體和幾個控制的訊息，之後搬到自己的 audio process 時 renderer 不用改；做麥克風或 Web Audio 時重新評估。Linux 打開 `cpal` 的 PulseAudio 後端，ALSA 當退路（Chromium 的順序）。
+6. **聲音輸出在 Browser 的 process，用 `cpal`**：輸出的 thread 向 renderer 要解好的 PCM，走聲音自己的通道，不經過 UI thread，來不及時放靜音；要的時候說這一段什麼時候出喇叭，給影片對時（原本打算由 renderer 先寫進共用記憶體，2026-12-22 改，理由在 RFC 0260 第 6 條）。介面只有那條通道上的幾個訊息，之後搬到自己的 audio process 時 renderer 不用改；做麥克風或 Web Audio 時重新評估。Linux 打開 `cpal` 的 PulseAudio 後端，ALSA 當退路（Chromium 的順序）。
    - 不選一開始就用獨立的 audio process（Chromium 桌面版）：多一種 process，三個平台都要做啟動、sandbox、重開；Browser 收的只是固定格式的數值，要防的主要是穩定，不是安全。
    - 不選 renderer 直接輸出：要替每個 renderer 的 sandbox 開音效裝置。
    - 不選 GPU process：三個平台的 sandbox 都要開洞（進了 sandbox 之後連不了 PulseAudio、載入不了 DLL），換裝置要在播放中重新開；GPU 當掉或卡住時聲音跟著斷；退回 thread 模式時還是要有 Browser 的那一份。
