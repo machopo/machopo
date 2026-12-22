@@ -323,10 +323,9 @@ fn run_in_window(scenario: &scenario::Scenario, path: &Path, out: &Path) -> Resu
         // (`test.py scenarios --window --single-process`); by default it
         // is a process of its own.
         .args(std::env::var_os("MACHOPO_SINGLE_PROCESS").map(|_| "--single-process"))
-        // Viz where the run says (`test.py scenarios --gpu-process`), which
-        // a real window has no GPU process for yet but on macOS: machopo
-        // says so. Where machopo has it by default, for a scenario that
-        // asks for that (`window gpu=default`).
+        // Viz where the run says (`test.py scenarios`); where machopo has it
+        // by default, for a scenario that asks for that (`window
+        // gpu=default`).
         .args(match std::env::var("MACHOPO_GPU_PROCESS").as_deref() {
             _ if scenario.window.gpu_by_default => None,
             Ok("1") => Some("--gpu-process"),

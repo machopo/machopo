@@ -43,10 +43,10 @@ fn run_with(dir: &Path, scenario: &str, mac: bool) -> Result<(), Failure> {
 }
 
 /// The runner's options in these tests: Viz in a GPU process of its own,
-/// machopo started as one, as machopo has by default where it can and the
-/// runs of the scenarios have. Said rather than left to the default, which
-/// differs between platforms; and not this test's executable, which finds
-/// its GPU slowly among the many in its folder.
+/// machopo started as one, as machopo has by default and the runs of the
+/// scenarios have. Said rather than left to the default, which falls back
+/// to threads; and not this test's executable, which finds its GPU slowly
+/// among the many in its folder.
 pub(crate) fn options() -> Options {
     Options {
         gpu_process: Some(machopo(false)),

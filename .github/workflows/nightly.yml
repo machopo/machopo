@@ -13,11 +13,10 @@
 # Run workflow), as `gc` after a change to the GC; started so, reftest and
 # wdspec can be run with each tab's renderer in machopo's own process
 # (machopo --single-process), and those and the scenarios with Viz threads
-# of machopo's own process (--in-process-gpu: Linux's and Windows's window
-# and the fallback have it); the daily run has each renderer in a process
-# of its own, machopo's default, and Viz in a GPU process of its own, as
-# test.py says by default. The scenarios' browsers here are in the test's
-# own process either way.
+# of machopo's own process (--in-process-gpu: the fallback has it); the
+# daily run has each renderer in a process of its own, machopo's default,
+# and Viz in a GPU process of its own, as test.py says by default. The
+# scenarios' browsers here are in the test's own process either way.
 #
 # The runners as ci.yml's: 4 CPUs, no GPU (wgpu draws with lavapipe), the
 # same Ubuntu release. The scenarios are a `cargo test` of the debug build,
@@ -194,7 +193,7 @@ jobs:
 
   # The browser's fuzzers: whatever a renderer or the GPU process sends,
   # the browser refuses or takes and goes on (`crates/browser/fuzz`). The
-  # three run side by side, two processes each (libFuzzer's fork mode), for
+  # four run side by side, two processes each (libFuzzer's fork mode), for
   # 30 minutes: in an hour on one core the renderer's two still found new
   # edges at its end, so the corpus carries over from day to day, in the
   # cache, shrunk before it is saved (a few hundred KB). Its key has no

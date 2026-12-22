@@ -1,5 +1,5 @@
-//! Windowed mode: winit on the UI thread, Viz presenting through wgpu on its
-//! own thread. This file only translates winit's events for the
+//! Windowed mode: winit on the UI thread, Viz presenting through wgpu in the
+//! GPU process, or on its own thread here. This file only translates winit's events for the
 //! [`BrowserView`](shell::browser_view::BrowserView) and applies what it
 //! asks of the window (cursor, title, IME); the rest of the browser is a
 //! [`BrowserWindow`].

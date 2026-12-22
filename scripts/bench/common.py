@@ -567,8 +567,7 @@ WITHOUT_SINGLE_PROCESS: set[Path] = set()
 # Where the tools run machopo's Viz but with `--single-process` (threads
 # of the browser's, as the renderers): a GPU process of its own
 # (`--gpu-process`), said rather than left to machopo's default, which
-# differs between platforms and falls back to threads once GPU processes
-# keep failing; or, asked (`--in-process-gpu`), threads of the browser's.
+# falls back to threads once GPU processes keep failing; or, asked (`--in-process-gpu`), threads of the browser's.
 # A build too old to know where (an `--against` version without the
 # switches) runs as it does: Viz threads of the browser's.
 GPU_PROCESS = True

@@ -52,7 +52,7 @@
 
 | 里程碑 | 做完之後 | 要的 RFC | 達成 |
 | --- | --- | --- | --- |
-| M1 | GPU process 是預設，功能和現在一樣；它當掉或卡住時 Browser 和分頁都活著、重開之後畫面回來；`--single-process` 和 thread 模式照舊 | G1、C、G2 | |
+| M1 | GPU process 是預設，功能和現在一樣；它當掉或卡住時 Browser 和分頁都活著、重開之後畫面回來；`--single-process` 和 thread 模式照舊 | G1、C、G2 | 2026-12-22（RFC 0250；三個平台） |
 | M2 | Viz 那一側收得下背後是 OS buffer 的 shared image，能把它直接交給作業系統當 layer：video 和 WebGPU 的輸出有地方去 | L | |
 
 ## 相依和可以同時做的

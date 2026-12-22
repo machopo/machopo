@@ -4,7 +4,8 @@
 //! Thread layout:
 //!
 //! - `main` (Chromium: `CrBrowserMain`): winit event loop, window, UI.
-//! - `VizCompositorThread`: aggregates frames and presents with wgpu.
+//! - `VizCompositorThread`: aggregates frames and presents with wgpu; in the
+//!   GPU process by default (`--type=gpu`), with `CrGpuMain`.
 //! - `CrRendererMain`: one per tab; V8, pipeline, cc's main side.
 //! - `Compositor`: one per tab; cc's impl side: Viz's `BeginFrame`s and the
 //!   browser's input come here, and it scrolls without the main thread.

@@ -1,10 +1,10 @@
 # RFC 0250 的細節
 
-這份放設計依據的事實、選項的比較、每個階段要回答的問題。選了什麼、為什麼在 `README.md`。
+這份放設計依據的事實、選項的比較、每個階段開始時要回答的問題和答案。選了什麼、為什麼在 `README.md`。寫到 `prototype/` 的，原型和重跑的方法在 git 的歷史裡（`bb8536a0` 的 `rfcs/0250-gpu-process/prototype/`）。
 
-**這些事實怎麼來的**（2026-12-20）：machopo 的現況是讀 `main`（`60259ca0`，RFC 0246 和 0247 做完之後）的程式和那兩份 RFC；讀的是下面列的檔案的相關部分，沒有逐行讀。三家的做法來自 RFC 0245 的 `../0245-gpu-process-roadmap/details.md`（2026-12-19 讀原始碼的報告），這份沒有再讀原始碼：照做的那幾條，各階段開始時要再讀一次。macOS 的 API 那幾條是照記憶寫的，標【沒查證】，第 3 階段的原型要先確認。
+**這些事實怎麼來的**（2026-12-20）：machopo 做之前的樣子是讀 `main`（`60259ca0`，RFC 0246 和 0247 做完之後）的程式和那兩份 RFC；讀的是下面列的檔案的相關部分，沒有逐行讀。三家的做法來自 RFC 0245 的 `../0245-gpu-process-roadmap/details.md`（2026-12-19 讀原始碼的報告），這份沒有再讀原始碼：照做的那幾條，各階段開始時要再讀一次。macOS 的 API 那幾條是照記憶寫的，標【沒查證】，第 3 階段的原型要先確認。
 
-## 現在的樣子
+## 做之前的樣子
 
 - **Viz 怎麼啟動**（`crates/browser/src/gpu_host.rs`）：`GpuHost::launch` 收一個 `GpuLauncher`、往 Viz 的佇列的兩端、`VizInit`、一條給 Browser 的路（`viz::FrameSinkManagerClient`）。launcher 只有 `InProcess { make_renderer, vsync }`：`make_renderer` 是在 `CrGpuMain` 上跑的 closure，回傳 `viz::WgpuRenderer`；`vsync` 是 `Box<dyn viz::VSyncSource>`。它呼叫 `viz::spawn_viz_compositor_thread_with_vsync`。
 - **誰給 launcher**：
@@ -25,7 +25,7 @@ RFC 0247（G1）：
 - `protocol::viz` 裡 Browser 和 Viz 之間只剩 `FrameSinkClient` 一項不能序列化（`sanity.py boundary` 的例外清單只有它）。
 - `VizInit { root_frame_sink, shared_image_limits }` 就是打算當 GPU process 的第一則訊息的。
 - 給 client 的和給 Browser 的分成兩個型別，理由就是這份：前一類改成直接到 renderer。
-- 它記下這份開始時要定的：client 的端點換成什麼（一對 process 一條通道加 sink 的號碼）、給 Browser 的訊息在 IO thread 上怎麼到 UI thread、往外的訊息的長度上限、`BadMessage` 和不信任 GPU process 怎麼一起成立、`about:gpucrash`。都列進了 `README.md` 的「待決定」。
+- 它記下這份開始時要定的：client 的端點換成什麼（一對 process 一條通道加 sink 的號碼）、給 Browser 的訊息在 IO thread 上怎麼到 UI thread、往外的訊息的長度上限、`BadMessage` 和不信任 GPU process 怎麼一起成立、`about:gpucrash`。都在 `README.md` 的已決定的事項第 2 到 47 條定了。
 
 RFC 0246（C）：
 
@@ -152,7 +152,7 @@ renderer 的 frame 少經過 Browser 的 IO thread 一次；Browser 自己的 UI
   4. 和 A 的第 3 題同樣的 resize 比較。
 - 兩個都量：一個 frame 從畫完到上畫面多久、CPU 和 GPU 的用量，和現在的 thread 模式比。
 
-**原型 A 的結果**（2026-12-20，macOS 26、Apple M4、60 Hz 的螢幕；程式和重跑的方法在 `prototype/README.md`，數字在 `progress.md` 的做過的檢查裡第 3 階段的原型那一段）：
+**原型 A 的結果**（2026-12-20，macOS 26、Apple M4、60 Hz 的螢幕；程式和重跑的方法在 `prototype/README.md`，數字在 `progress.md` 的「macOS 的交畫面的原型」）：
 
 1. 可以，但 GPU process 要自己送出 Core Animation 的 transaction：它的 thread 沒有 run loop，隱含的 transaction 不會在一輪結束時送出去（Chromium 的 GPU process 的 main thread 跑 `NSRunLoop`）。每次改 layer 和 present 之後 `CATransaction::flush()`；沒有 flush 時 surface 建得出來、frame 也 present 了，畫面上只有 Browser 的 view 的底色。
 2. 顯示得出來：方向、Retina 的 scale 對，顏色看起來和 thread 模式一樣（沒有逐像素比）。
@@ -160,7 +160,7 @@ renderer 的 frame 少經過 Browser 的 IO thread 一次；Browser 自己的 UI
 4. 沒有答：GPU process 還沒有 sandbox（第 4 階段）。至少要連 WindowServer（`CGSMainConnectionID`）。
 5. 照 Chromium 的宣告就行：`CGSMainConnectionID` 從 CoreGraphics 連得到；`CAContext`（`contextWithCGSConnection:options:`、`setLayer:`、`contextId`）和 `CALayerHost`（`setContextId:`）用 objc2 的 `AnyClass::get`、`msg_send!` 叫得到。建 context 要 34 到 39 ms，一個 GPU process 一次。
 
-兩個都量的：CPU 的總量一樣，畫圖用的從 Browser 移到 GPU process；動畫沒有掉 frame；VSync 的 tick 到 Viz 多約 50 µs（60 Hz 一個 frame 的 0.3%）。沒量的：從 present 到上螢幕多久、GPU 的用量、120 Hz 的螢幕、搬到 scale 不同的螢幕。3b 做完轉送之後量了 GPU 的用量（兩種模式一樣），也用同樣速度的腳本再比了改大小（兩種模式在同一個範圍）；其他三樣這台機器量不了（`progress.md` 的第 3b 段）。
+兩個都量的：CPU 的總量一樣，畫圖用的從 Browser 移到 GPU process；動畫沒有掉 frame；VSync 的 tick 到 Viz 多約 50 µs（60 Hz 一個 frame 的 0.3%）。沒量的：從 present 到上螢幕多久、GPU 的用量、120 Hz 的螢幕、搬到 scale 不同的螢幕。3b 做完轉送之後量了 GPU 的用量（兩種模式一樣），也用同樣速度的腳本再比了改大小（兩種模式在同一個範圍）；其他三樣這台機器量不了（`progress.md` 的「量測」）。
 
 2026-12-20 的看法：第 22 條說的四種情形（remote context 裡建不出 surface 或畫不出來、`CALayerHost` 顯示不出來、私有 API 不在、resize 比 thread 模式差很多且 fence 補不了）都沒有發生，B 不用做（`README.md` 的已決定的事項第 25 條）；不用 fence（第 26 條）。
 
@@ -258,7 +258,7 @@ A 之下 dmabuf 從哪裡來：
 - sync_file：wgpu-hal 不會打開 `VK_KHR_external_semaphore_fd`，用它的 device 匯出 semaphore 會失敗（ash 找不到 `vkGetSemaphoreFdKHR`）。改用 wgpu-hal 的 `Adapter::open_with_callback` 開 device、在 callback 裡加上這個 extension，再用 `create_device_from_hal` 包成 wgpu 的 device，RADV 和 llvmpipe 都匯得出 sync_file，`DMA_BUF_IOCTL_IMPORT_SYNC_FILE` 也成功。所以第 62 條的 (b) 要換掉 machopo 開 device 的方法（只在要它的時候）。
 - 畫面上的樣子：RADV 帶 DCC 的、llvmpipe 的 LINEAR、RADV 加 sync_file 的三種，截圖看都對（左上的白色方塊、往右變紅、往下變綠、右下黃色）。截圖用 GNOME 的 screenshot portal（`org.freedesktop.portal.Screenshot`，`interactive` 給 false）：不在 sandbox 裡的程式要截圖不會跳出詢問的對話框，所以不用人在電腦前；它把檔案存成 `~/Pictures/Screenshot.png`，截完馬上搬走。
 
-**原型的答案**（2026-12-21，這台；`prototype/wayland.patch`、`dev` 的 build；thread 模式是 `--in-process-gpu`，process 模式是 `--gpu-process`；數字和量法在 `progress.md` 的做過的檢查裡第 6b 段那一節。沒標的是量的或截圖看的）：
+**原型的答案**（2026-12-21，這台；`prototype/wayland.patch`、`dev` 的 build；thread 模式是 `--in-process-gpu`，process 模式是 `--gpu-process`；數字和量法在 `progress.md` 的「Wayland 的交畫面的原型」。沒標的是量的或截圖看的）：
 
 1. **畫得進，顯示對**。RADV 照樣從 compositor 收的 modifier 裡挑了帶 DCC、2 個 plane 的 `0x2000000104abb04`，和 thread 模式的 swapchain（Mesa 的 Vulkan WSI 也是 Vulkan 配置、匯出 dmabuf）交給 compositor 的同一個 modifier、同樣的 stride 和 offset；Browser 匯入、掛到 thread 模式的那個 subsurface 之後截圖：`anim.html` 的藍色在左上、綠色在視窗右下、紅色方塊在動、字正常，和 thread 模式一樣；scale 是 1.33 的螢幕上照 thread 模式的 viewport 的算法顯示，沒有拉伸。llvmpipe（LINEAR，第 5 題）和 sync_file 的也對。wgpu 這一側不用繞過它的 queue：交給 compositor 和拿回來的 barrier 記在 wgpu 自己的 command encoder 裡（`CommandEncoder::as_hal_mut`；同一個 encoder 不能混用 wgpu 的指令，所以另開一個），和 wgpu 的 submit 一起送；送之前用 `transition_resources` 讓 wgpu 記得 texture 是 color attachment（要讀回時 wgpu 最後一次用它是 copy）。
 2. **sync_file 比等便宜，和 thread 模式一樣快；這台看不出不同步會錯**。(a) 等那次 submit 做完：`CrGpuMain` 每個 frame 平均等 0.83 到 1.05 ms（最多 3.3 ms），frame 從 presenter 拿到到 Browser commit 的 p50 是 1.07 到 1.13 ms。(b) sync_file：用上面的 `add_signal_semaphore` 讓畫 frame 的那次 submit 也 signal 一個能匯出的 semaphore（不用另外送一個空的 submit），匯出 sync_file、`DMA_BUF_IOCTL_IMPORT_SYNC_FILE` 掛到 dmabuf 上：每個 frame 8 到 11 µs，p50 0.10 到 0.15 ms，和 thread 模式的 0.12 ms 一樣。原型裡這個 ioctl 是 GPU process 對自己手上的 fd 做的：fence 掛在 dmabuf 這個物件上（這台的 `linux/dma-buf.h` 的說明：「insert a sync_file into a dma-buf」），哪個 process 的 fd 都一樣【推論】，所以 frame 的訊息不用帶 fd、Browser 不用做 ioctl；和第 62 條寫的（Browser 做）不同，正式做時再定。看得到的錯沒有看到，但這台機器證明不了什麼：不同步的對照組（`MACHOPO_PROTO_SYNC_NONE`）送出 `Present` 的那一刻，dmabuf 上也每次都有還沒好的 write fence，也就是 amdgpu 的 kernel driver 自己在匯出的 BO 上掛了隱含的 fence【有 fence 是量的；是 amdgpu 掛的是推論】；每個 frame 換一種底色的頁面在三種同步下各截 12 張，都沒有混色。所以 (a)、(b) 在這台是多的保險，在不掛隱含的 fence 的驅動上才看得出差別【推論，沒有那種驅動可以試】。
@@ -328,7 +328,7 @@ A 之下 dmabuf 從哪裡來：
 
 **B 的 swap chain 過 process 是文件寫明的用法**（2026-12-22，7b 開始前讀的）：`DCompositionCreateSurfaceHandle` 的 `desiredAccess` 寫著「except when duplicating a surface in another process」；`ISwapChainPanelNative2::SetSwapChainHandle` 的說明就是一個 process 建 swap chain、另一個 process 的 XAML 顯示它（VoIP 的 app 的兩個 process），範例用的正是 `DCompositionCreateSurfaceHandle` 加 `CreateSwapChainForCompositionSurfaceHandle`。加上上表 Chromium 的 `MediaFoundationService`，畫的那個 process 可以關在 LPAC 裡。沒有先例的只剩「整個視窗的畫面這樣畫」。
 
-**B 的原型的答案（2026-12-22，7b）**：Windows 11 Home build 26300、Radeon RX 7900 XTX、144 Hz、scale 1.5。`prototype/windows.patch` 和 `windows.py`，數字在 `progress.md` 的第 7b 段。
+**B 的原型的答案（2026-12-22，7b）**：Windows 11 Home build 26300、Radeon RX 7900 XTX、144 Hz、scale 1.5。`prototype/windows.patch` 和 `windows.py`，數字在 `progress.md` 的「Windows 的交畫面的原型」。
 
 1. **顯示得出來，和 thread 模式一樣**。Browser 建兩個 surface 的 handle（內容、1×1 的底色），掛在和 thread 模式同一棵樹的兩個 visual 上；GPU process 在上面用 `SurfaceTargetUnsafe::SurfaceHandle` 建 swap chain，之後 present 直接到 DWM，Browser 不用 commit。只有 Browser 有視窗：GPU process 一個都沒有，視窗也沒有子視窗，所以輸入照舊。
 2. **延遲、CPU、改大小和 thread 模式分不出來**。CPU 只是從 Browser 搬到 GPU process。
@@ -418,12 +418,12 @@ RFC 0245 的 `../0245-gpu-process-roadmap/roadmap.md` 的「每一份開始時�
 
 | 路線圖的項目 | 階段 |
 | --- | --- |
-| 畫面交給視窗，每個平台各選一種 | 3（macOS）；Linux、Windows 各自的階段 |
-| thread 模式交畫面走哪一條 | 3（macOS：照舊，`README.md` 的已決定的事項第 28 條） |
-| GPU process 往 Browser 交 OS 的 handle | Linux 的階段（macOS 走 A、不用 fence：`README.md` 的已決定的事項第 25、26 條） |
-| wgpu-hal 用在哪裡、`unsafe` 放哪個 crate | Linux 的階段（macOS 走 A） |
-| VSync | 3；Linux、Windows 各自的階段 |
-| sandbox | 4（macOS）；Linux、Windows 各自的階段 |
+| 畫面交給視窗，每個平台各選一種 | 3（macOS）、6d（Wayland）、7c（Windows） |
+| thread 模式交畫面走哪一條 | 3（macOS：照舊，`README.md` 的已決定的事項第 28 條）、7c（Windows：兩種模式同一條，第 92 條） |
+| GPU process 往 Browser 交 OS 的 handle | 6c（Linux；macOS 走 A、不用 fence：`README.md` 的已決定的事項第 25、26 條；Windows 是 Browser 往 GPU process 交） |
+| wgpu-hal 用在哪裡、`unsafe` 放哪個 crate | 6d（Linux 的 `viz_platform`；另外兩個平台不用） |
+| VSync | 3、6d、7c |
+| sandbox | 4（macOS）、6e（Linux）、7d（Windows） |
 | 重開的規則、卡住怎麼偵測 | 5 |
 | renderer 怎麼重新連上 | 2（拿到通道）、5（重開之後） |
 | frame 的檢查搬到 GPU process；Browser 還要不要看 | 2 |
