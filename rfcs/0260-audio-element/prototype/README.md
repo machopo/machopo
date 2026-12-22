@@ -1,0 +1,42 @@
+# `cpal` 的原型（不合併）
+
+RFC 0260 第 1 段開始前要回答的四件事，看 `cpal` 0.18.2 能不能用。獨立的 Cargo 專案，不在 machopo 的 workspace 裡。結果寫在 `../progress.md`。
+
+**要先準備的**：
+
+- Linux：ALSA 的開發套件（Debian、Ubuntu 是 `libasound2-dev`）和 `pkg-config`。先不要裝 `libpulse-dev`：沒有它也編得過，就表示 PulseAudio 的後端不需要它；已經裝了的話記下來。
+- Windows：「設定 → 隱私權與安全性 → 麥克風」要允許傳統型應用程式使用麥克風。
+- 要有喇叭和麥克風，音量開到聽得到。沒有麥克風的只能跑 `devices` 和 `play`。
+
+**在 Linux 和 Windows 上照這個順序跑**（macOS 另外有條件 1）：`devices`、`latency` 的三個、`play`；Linux 再加條件 4。把每個指令印出來的整段貼進 `../progress.md` 的 1b（Linux）或 1c（Windows），連同日期、機器、系統版本、Linux 的音效服務（`pactl info` 的 Server Name），還有耳朵聽到的：有沒有斷、有沒有雜音。這兩台只動 `progress.md` 自己的那一節。
+
+30 分鐘的那個跑的時候不要睡眠、不要換裝置。錄音只留每聲「嗒」前後約半秒，只在記憶體裡。
+
+在這個資料夾裡跑：
+
+| 條件 | 指令 | 看什麼 |
+| --- | --- | --- |
+| 先看裝置 | `cargo run --release -- devices` | 用的是哪個 host（Linux 應該是 PulseAudio）、哪個裝置 |
+| 1 不改裝置（只有 macOS） | `play` 之前、播的時候、之後各跑一次 `swift macos_format.swift` | 三次一樣 |
+| 2 時間準 | `cargo run --release -- latency --seconds 60` | 「heard later than said」 |
+| 2 的對照 | `cargo run --release -- latency --seconds 20 --late-ms 30` | 上面的數字要剛好多 30 |
+| 2 不漂 | `cargo run --release -- latency --seconds 1800 --every 10` | 「drift」：前 5 分鐘推算的和整段的 |
+| 3 換裝置 | `cargo run --release -- play --seconds 180`，播的時候換預設的裝置、插拔耳機、睡眠再醒來 | 聲音有沒有繼續；`SILENT`、`DeviceChanged`、`opening` 出現在哪 |
+| 4 和別的程式同時出聲（Linux） | 先用別的程式放音樂，再跑 `play` | 兩邊都聽得到 |
+
+`latency` 每秒放一個很短的「嗒」，用同一台機器的麥克風錄回來，比 `cpal` 說的時間和錄到的時間。量到的是喇叭和麥克風兩邊的誤差加起來，再加上聲音走過去的時間（1 公尺約 3 ms）。
+
+- **now + delay, on the line**：RFC 打算用的算法（callback 當下的時間加上 `cpal` 說的延遲），照整段的直線算。
+- **now + delay, one callback**：同上，只看那一次 callback。
+- **cpal's timestamps**：直接用 `cpal` 給的時刻。
+
+`latency` 分不開喇叭和麥克風各差多少。macOS 上用按鍵聲單獨量麥克風：
+
+```
+swiftc -O macos_keys.swift -o /tmp/macos_keys
+/tmp/macos_keys | cargo run --release -- keys
+```
+
+跳出來的視窗會請你按 20 次鍵；鍵盤的時間戳和錄到的聲音差多少，就是麥克風晚多少（準到幾 ms）。`latency` 的數字減掉它，剩下的是喇叭的。先用 `latency --say | grep --line-buffered '^key'` 接到 `keys`，確認兩個量法對同一個「嗒」說的一樣。
+
+macOS 上 `cpal` 沒有把裝置的 `stream latency` 算進去，兩邊都是；`macos_format.swift` 印得出來，要自己減掉。
