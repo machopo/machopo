@@ -1,169 +1,35 @@
 //! Windows DirectComposition presenter (`gl::DCompPresenter` /
-//! `viz::SkiaOutputDeviceDComp`).
-//!
-//! Owns a two-visual DirectComposition tree bound to the window's `HWND`:
-//!
-//! ```text
-//! IDCompositionTarget (HWND, topmost = true)
-//!   └── root_visual
-//!         ├── bg_visual      (1×1 swapchain scaled 32768×32768, nearest-neighbor)
-//!         └── content_visual (content swapchain, 1:1 physical pixels)
-//! ```
-//!
-//! Paired with `WS_EX_NOREDIRECTIONBITMAP`, this eliminates GDI redirection
-//! bitmap flashes and HWND swapchain stretching during interactive resize: the
-//! old content frame remains anchored at 1:1 from `(0, 0)` while uncovered
-//! right/bottom edges immediately show `bg_visual`'s theme color at zero
-//! per-frame GPU cost.
+//! `viz::SkiaOutputDeviceDComp`): what Viz draws a window with, on the two
+//! composition surfaces the window shows ([`super::surface_host`], which has
+//! the window's tree): the content's, as large as the window, and a 1×1
+//! backdrop, the theme's color. It knows the surfaces by their handles alone:
+//! the window may be another process's.
 
-use std::ffi::c_void;
+use std::os::windows::io::{AsRawHandle as _, OwnedHandle};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use gfx::{Color, Size};
-use raw_window_handle::RawWindowHandle;
-use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::DirectComposition::{
-    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, IDCompositionDevice,
-    IDCompositionScaleTransform, IDCompositionTarget, IDCompositionVisual,
-};
-use windows::core::{IUnknown, Interface as _};
 
-use super::DCompLib;
+use super::surface_host::WindowSurfaces;
 use crate::presenter::{
-    FrameTarget, NativeWindowHandles, PlatformPresenter, PresentError, SurfaceAcquireOutcome,
+    FrameTarget, PlatformPresenter, PresentError, SurfaceAcquireOutcome,
     acquire_surface_with_retry, apply_surface_resize, build_surface_config, clear_color_for_format,
     sanitize_scale, select_present_mode, swap_chain_alpha_mode, swap_chain_format,
 };
 
-/// Scale factor applied to the 1×1 theme-color background visual so it covers
-/// any desktop monitor size up to 32K×32K while DWM clips it strictly to the
-/// `HWND` client area.
-const BG_VISUAL_SCALE: f32 = 32_768.0;
-
-/// Owned DirectComposition visual tree attached to a Win32 `HWND`.
-struct DCompTree {
-    // Drop order: child visuals and transform first, then root visual, then
-    // HWND target, and finally the DirectComposition device that created them.
-    content_visual: IDCompositionVisual,
-    bg_visual: IDCompositionVisual,
-    _bg_scale: IDCompositionScaleTransform,
-    _root_visual: IDCompositionVisual,
-    _target: IDCompositionTarget,
-    device: IDCompositionDevice,
-}
-
-// SAFETY: DirectComposition COM interfaces (`IDCompositionDevice`,
-// `IDCompositionTarget`, `IDCompositionVisual`, `IDCompositionScaleTransform`)
-// are free-threaded per Microsoft documentation and safe to call across threads
-// when externally synchronized. `DCompTree` is constructed on the UI thread,
-// moved once into `WindowsDCompPresenter`, and thereafter accessed exclusively
-// via `&mut self` on `CrGpuMain` (never `Sync`).
-unsafe impl Send for DCompTree {}
-
-impl DCompTree {
-    fn new(hwnd: HWND) -> Result<Self, String> {
-        let lib = DCompLib::load().ok_or("dcomp.dll is not available")?;
-        let device = lib.create_device()?;
-
-        // SAFETY: `device` is a valid `IDCompositionDevice`, and `hwnd` is a
-        // live top-level Win32 window handle whose lifetime outlives this
-        // presenter (enforced by `BrowserWindow::shutdown` joining Viz before
-        // destroying the window).
-        let target = unsafe { device.CreateTargetForHwnd(hwnd, true) }
-            .map_err(|err| format!("IDCompositionDevice::CreateTargetForHwnd: {err}"))?;
-        // SAFETY: `device` is a valid `IDCompositionDevice`.
-        let root_visual = unsafe { device.CreateVisual() }
-            .map_err(|err| format!("IDCompositionDevice::CreateVisual(root): {err}"))?;
-        // SAFETY: `device` is a valid `IDCompositionDevice`.
-        let bg_visual = unsafe { device.CreateVisual() }
-            .map_err(|err| format!("IDCompositionDevice::CreateVisual(bg): {err}"))?;
-        // SAFETY: `device` is a valid `IDCompositionDevice`.
-        let content_visual = unsafe { device.CreateVisual() }
-            .map_err(|err| format!("IDCompositionDevice::CreateVisual(content): {err}"))?;
-        // SAFETY: `device` is a valid `IDCompositionDevice`.
-        let bg_scale = unsafe { device.CreateScaleTransform() }
-            .map_err(|err| format!("IDCompositionDevice::CreateScaleTransform: {err}"))?;
-
-        // SAFETY: All COM interfaces above were created on `device` and are
-        // exclusively owned here while assembling the visual tree.
-        unsafe {
-            bg_scale
-                .SetScaleX2(BG_VISUAL_SCALE)
-                .map_err(|err| format!("IDCompositionScaleTransform::SetScaleX2: {err}"))?;
-            bg_scale
-                .SetScaleY2(BG_VISUAL_SCALE)
-                .map_err(|err| format!("IDCompositionScaleTransform::SetScaleY2: {err}"))?;
-            bg_visual
-                .SetTransform(&bg_scale)
-                .map_err(|err| format!("IDCompositionVisual::SetTransform(bg): {err}"))?;
-            bg_visual
-                .SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR)
-                .map_err(|err| {
-                    format!("IDCompositionVisual::SetBitmapInterpolationMode(bg): {err}")
-                })?;
-            root_visual
-                .AddVisual(&bg_visual, false, None)
-                .map_err(|err| format!("IDCompositionVisual::AddVisual(bg): {err}"))?;
-            root_visual
-                .AddVisual(&content_visual, true, Some(&bg_visual))
-                .map_err(|err| format!("IDCompositionVisual::AddVisual(content): {err}"))?;
-            target
-                .SetRoot(&root_visual)
-                .map_err(|err| format!("IDCompositionTarget::SetRoot: {err}"))?;
-            device
-                .Commit()
-                .map_err(|err| format!("IDCompositionDevice::Commit: {err}"))?;
-        }
-
-        Ok(Self {
-            content_visual,
-            bg_visual,
-            _bg_scale: bg_scale,
-            _root_visual: root_visual,
-            _target: target,
-            device,
-        })
-    }
-
-    fn commit(&self) {
-        // SAFETY: `self.device` is a valid `IDCompositionDevice` exclusively
-        // accessed through `&mut WindowsDCompPresenter`.
-        if let Err(err) = unsafe { self.device.Commit() } {
-            tracing::warn!(%err, "viz_platform: IDCompositionDevice::Commit failed");
-        }
-    }
-
-    fn detach_surfaces(&self) {
-        // SAFETY: `content_visual`, `bg_visual`, and `device` are valid COM
-        // objects owned by `self`; clearing visual contents before releasing
-        // swapchains guarantees DWM drops references to old back buffers.
-        unsafe {
-            let _ = self.content_visual.SetContent(Option::<&IUnknown>::None);
-            let _ = self.bg_visual.SetContent(Option::<&IUnknown>::None);
-            let _ = self.device.Commit();
-        }
-    }
-}
-
-impl Drop for DCompTree {
-    fn drop(&mut self) {
-        self.detach_surfaces();
-    }
-}
-
-fn create_surface_for_visual(
+/// What makes a swap chain on `surface` as it is configured.
+fn create_surface_on(
     instance: &wgpu::Instance,
-    visual: &IDCompositionVisual,
+    surface: &OwnedHandle,
 ) -> Result<wgpu::Surface<'static>, String> {
-    let raw = visual.as_raw();
-    // SAFETY: `visual` is a live `IDCompositionVisual` owned by `DCompTree`.
-    // `wgpu-hal`'s DX12 backend immediately clones the COM reference inside
-    // `create_surface_unsafe`, and `WindowsDCompPresenter` declares its
-    // `wgpu::Surface` fields strictly before `dcomp` so every surface drops
-    // before `DCompTree` detaches and releases the visual tree.
-    unsafe { instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(raw)) }
-        .map_err(|err| format!("create_surface_unsafe(CompositionVisual): {err}"))
+    let raw = surface.as_raw_handle();
+    // SAFETY: `surface` is a composition surface's handle, which `wgpu-hal`'s
+    // DX12 backend borrows until the `wgpu::Surface` goes: it stays open that
+    // long, as `WindowsDCompPresenter` declares its `wgpu::Surface` fields
+    // before `surfaces`, and so drops them first.
+    unsafe { instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::SurfaceHandle(raw)) }
+        .map_err(|err| format!("create_surface_unsafe(SurfaceHandle): {err}"))
 }
 
 fn build_bg_surface_config(
@@ -187,12 +53,11 @@ fn build_bg_surface_config(
 
 /// DirectComposition [`PlatformPresenter`] for Windows windows.
 pub struct WindowsDCompPresenter {
-    // CRITICAL DROP ORDER: both `wgpu::Surface`s MUST drop before `dcomp` so
-    // their DXGI swapchains release before `DCompTree::drop` detaches visual
-    // contents and releases the DirectComposition target and device.
+    // CRITICAL DROP ORDER: both `wgpu::Surface`s MUST drop before `surfaces`,
+    // whose handles they borrow.
     content_surface: Option<wgpu::Surface<'static>>,
     bg_surface: Option<wgpu::Surface<'static>>,
-    dcomp: DCompTree,
+    surfaces: WindowSurfaces,
     content_config: Option<wgpu::SurfaceConfiguration>,
     bg_config: Option<wgpu::SurfaceConfiguration>,
     requested_size: Size,
@@ -207,14 +72,10 @@ pub struct WindowsDCompPresenter {
 }
 
 impl WindowsDCompPresenter {
-    /// Creates a DirectComposition visual tree on the window's `HWND` and wraps
-    /// both its 1×1 backdrop visual and primary content visual in
-    /// `wgpu::Surface`s on `instance`.
-    ///
-    /// Must be called on the UI thread while the window handle is alive; the
-    /// returned presenter is then moved to `CrGpuMain`.
+    /// Draws into `surfaces`, which a window shows: each has no swap chain
+    /// on it yet.
     pub fn new(
-        handles: NativeWindowHandles,
+        surfaces: WindowSurfaces,
         instance: &wgpu::Instance,
         size: Size,
         scale: f32,
@@ -222,23 +83,13 @@ impl WindowsDCompPresenter {
         readback: bool,
         prefer_mailbox: bool,
     ) -> Result<Self, String> {
-        let hwnd = match handles.window {
-            RawWindowHandle::Win32(win32) => HWND(win32.hwnd.get() as *mut c_void),
-            other => {
-                return Err(format!(
-                    "WindowsDCompPresenter requires a Win32 window handle, got {other:?}"
-                ));
-            }
-        };
-
-        let dcomp = DCompTree::new(hwnd)?;
-        let bg_surface = create_surface_for_visual(instance, &dcomp.bg_visual)?;
-        let content_surface = create_surface_for_visual(instance, &dcomp.content_visual)?;
+        let bg_surface = create_surface_on(instance, &surfaces.backdrop)?;
+        let content_surface = create_surface_on(instance, &surfaces.content)?;
 
         Ok(Self {
             content_surface: Some(content_surface),
             bg_surface: Some(bg_surface),
-            dcomp,
+            surfaces,
             content_config: None,
             bg_config: None,
             requested_size: Size::new(size.width.max(1), size.height.max(1)),
@@ -265,14 +116,12 @@ impl WindowsDCompPresenter {
         let (Some(surface), Some(config)) = (&self.bg_surface, &self.bg_config) else {
             return;
         };
-        let dcomp = &self.dcomp;
         let mut needs_reconfigure = false;
         let acquired = acquire_surface_with_retry(
             &mut needs_reconfigure,
             || {
                 let _no_submits = submit_lock.lock().unwrap_or_else(|e| e.into_inner());
                 surface.configure(device, config);
-                dcomp.commit();
             },
             || SurfaceAcquireOutcome::from(surface.get_current_texture()),
         );
@@ -316,27 +165,6 @@ impl WindowsDCompPresenter {
     }
 }
 
-/// Convenience constructor for [`WindowsDCompPresenter`].
-pub fn create_dcomp_presenter(
-    handles: NativeWindowHandles,
-    instance: &wgpu::Instance,
-    size: Size,
-    scale: f32,
-    background_color: Color,
-    readback: bool,
-    prefer_mailbox: bool,
-) -> Result<WindowsDCompPresenter, String> {
-    WindowsDCompPresenter::new(
-        handles,
-        instance,
-        size,
-        scale,
-        background_color,
-        readback,
-        prefer_mailbox,
-    )
-}
-
 impl PlatformPresenter for WindowsDCompPresenter {
     fn compatible_surface(&self) -> Option<&wgpu::Surface<'static>> {
         self.content_surface.as_ref()
@@ -372,10 +200,6 @@ impl PlatformPresenter for WindowsDCompPresenter {
             bg_surface.configure(device, &bg_config);
             content_surface.configure(device, &content_config);
         }
-        // `wgpu-hal`'s `SurfaceTarget::Visual` calls `visual.SetContent(sc)`
-        // without calling `IDCompositionDevice::Commit()`, so commit the tree
-        // now to bind both swapchains atomically in DWM.
-        self.dcomp.commit();
 
         self.bg_config = Some(bg_config);
         self.content_config = Some(content_config);
@@ -395,19 +219,16 @@ impl PlatformPresenter for WindowsDCompPresenter {
     }
 
     fn prepare_for_device_lost(&mut self, instance: &wgpu::Instance) -> Result<(), String> {
-        // Release swapchains tied to the lost DX12 device before detaching
-        // visuals and creating fresh `wgpu::Surface`s on the existing tree.
+        // Release the swapchains tied to the lost DX12 device first: a
+        // composition surface takes one at a time. The window shows the last
+        // frame until the next one's first.
         self.content_surface = None;
         self.bg_surface = None;
         self.content_config = None;
         self.bg_config = None;
-        self.dcomp.detach_surfaces();
 
-        self.bg_surface = Some(create_surface_for_visual(instance, &self.dcomp.bg_visual)?);
-        self.content_surface = Some(create_surface_for_visual(
-            instance,
-            &self.dcomp.content_visual,
-        )?);
+        self.bg_surface = Some(create_surface_on(instance, &self.surfaces.backdrop)?);
+        self.content_surface = Some(create_surface_on(instance, &self.surfaces.content)?);
         self.bg_dirty = true;
         Ok(())
     }
@@ -473,15 +294,11 @@ impl PlatformPresenter for WindowsDCompPresenter {
         let (Some(surface), Some(config)) = (&self.content_surface, &self.content_config) else {
             return Err(PresentError::SkipFrame);
         };
-        let dcomp = &self.dcomp;
         let result = acquire_surface_with_retry(
             &mut self.needs_reconfigure,
             || {
                 let _no_submits = submit_lock.lock().unwrap_or_else(|e| e.into_inner());
                 surface.configure(device, config);
-                // Commit in case `wgpu-hal` recreated the composition swapchain
-                // and rebound `content_visual.SetContent`.
-                dcomp.commit();
             },
             || {
                 let asked = Instant::now();
@@ -530,29 +347,102 @@ impl PlatformPresenter for WindowsDCompPresenter {
 
 #[cfg(test)]
 mod tests {
-    use raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle, WaylandWindowHandle};
-    use std::ptr::NonNull;
-
     use super::*;
 
+    /// A device on the adapter every machine has, WARP: what is on the
+    /// screen isn't looked at here.
+    struct Gpu {
+        adapter: wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        submit_lock: Mutex<()>,
+    }
+
+    impl Gpu {
+        fn new(instance: &wgpu::Instance) -> Self {
+            let adapter =
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    force_fallback_adapter: true,
+                    ..Default::default()
+                }))
+                .expect("WARP");
+            let (device, queue) =
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                    .expect("a device");
+            Self {
+                adapter,
+                device,
+                queue,
+                submit_lock: Mutex::new(()),
+            }
+        }
+
+        /// `presenter` draws with this device from now on: the size of the
+        /// frame it draws, having presented it.
+        fn draw(&self, presenter: &mut WindowsDCompPresenter) -> Size {
+            presenter
+                .configure_for_device(&self.adapter, &self.device, &self.queue, &self.submit_lock)
+                .unwrap();
+            self.draw_again(presenter)
+        }
+
+        fn draw_again(&self, presenter: &mut WindowsDCompPresenter) -> Size {
+            let target = presenter
+                .acquire_target(&self.device, &self.queue, &self.submit_lock)
+                .expect("a frame to draw into");
+            let FrameTarget::Surface(frame) = &target else {
+                panic!("not a swap chain's");
+            };
+            let size = Size::new(frame.texture.width(), frame.texture.height());
+            let view = frame.texture.create_view(&Default::default());
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations::default(),
+                })],
+                ..Default::default()
+            });
+            self.queue.submit([encoder.finish()]);
+            presenter.present(&self.queue, target, &self.submit_lock);
+            size
+        }
+    }
+
+    fn instance() -> wgpu::Instance {
+        wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::DX12,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        })
+    }
+
+    fn presenter(surfaces: WindowSurfaces, instance: &wgpu::Instance) -> WindowsDCompPresenter {
+        let size = Size::new(80, 60);
+        WindowsDCompPresenter::new(surfaces, instance, size, 1.0, Color::WHITE, false, true)
+            .unwrap()
+    }
+
+    /// The surfaces are drawn into with no window that shows them, as large
+    /// as was last asked; and after the device is lost, with the next one:
+    /// the last one's swap chains let go of the surfaces first, which take
+    /// one at a time (with what of theirs is still on the old device, which
+    /// goes first too, as `viz`'s renderer has it).
     #[test]
-    fn dcomp_presenter_rejects_non_win32_handle() {
-        let handles = NativeWindowHandles {
-            window: RawWindowHandle::Wayland(WaylandWindowHandle::new(NonNull::dangling())),
-            display: RawDisplayHandle::Wayland(WaylandDisplayHandle::new(NonNull::dangling())),
-        };
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let err = create_dcomp_presenter(
-            handles,
-            &instance,
-            Size::new(800, 600),
-            1.0,
-            Color::WHITE,
-            false,
-            true,
-        )
-        .err()
-        .expect("non-Win32 handle must fail cleanly");
-        assert!(err.contains("Win32"), "unexpected error: {err}");
+    fn surfaces_are_drawn_into_again_after_the_device_is_lost() {
+        let instance = instance();
+        let mut presenter = presenter(WindowSurfaces::new().unwrap(), &instance);
+        let first = Gpu::new(&instance);
+        assert_eq!(first.draw(&mut presenter), Size::new(80, 60));
+        assert!(!presenter.bg_dirty, "the backdrop is drawn");
+        presenter.resize(Size::new(100, 70), 1.0);
+        assert_eq!(first.draw_again(&mut presenter), Size::new(100, 70));
+
+        presenter.prepare_for_device_lost(&instance).unwrap();
+        drop(first);
+        let second = Gpu::new(&instance);
+        assert_eq!(second.draw(&mut presenter), Size::new(100, 70));
+        assert!(!presenter.bg_dirty, "the backdrop is drawn again");
     }
 }

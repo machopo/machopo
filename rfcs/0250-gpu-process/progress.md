@@ -29,7 +29,8 @@
 | 6f Linux 的預設換過來 | ✅ | 2026-12-22 |
 | 7a 不分平台的部分在 Windows 上跑過 | ✅ | 2026-12-22 |
 | 7b Windows 交畫面的原型 | ✅ | 2026-12-22 |
-| 7c Windows 的視窗：交畫面和 VSync | | |
+| 7c1 Windows 的視窗：thread 模式畫在 composition surface 的 handle 上 | ✅ | 2026-12-22 |
+| 7c2 Windows 的視窗：GPU process 的交畫面和 VSync | | |
 | 7d Windows 的 GPU process 的 sandbox | | |
 | 7e Windows 的預設換過來 | | |
 
@@ -1241,3 +1242,45 @@ CPU 的總和 GPU process 多 3 到 5 個百分點，和每次之間的差（Bro
 | 同上，另有 40 個 process 佔滿 CPU | 1：66%、0：34% | 1：42%、0：57% | 1：41%、0：59% |
 
 A 的子視窗一直比螢幕大時（不跟著改大小）數字一樣。WARP（各 1 次）：靜止時換顏色 p50 是 253、217、243 ms；結束 GPU process 時 A 黑約 0.47 秒，B 留著舊畫面，之後兩種都有約 0.5 秒網頁沒有內容。
+
+### 第 7c 段（2026-12-22，同第 7b 段的機器）
+
+開始時定的：已決定的事項第 90 到 93 條。
+
+#### 第 1 步：thread 模式畫在 composition surface 的 handle 上
+
+`viz_platform` 的 `windows/surface_host.rs`（視窗的樹，只在 UI thread）和 `windows/dcomp.rs`（presenter，只有 handle）；`shell` 的 `window.rs` 開視窗時建 `SurfaceHost`、Viz 結束後放掉。自動測是 `scripts/window_pixels.py`（第 93 條），接在 `test.py scenarios --window` 裡。
+
+**和改之前的比**（`target/debug`，兩個執行檔輪流開，只有 `--in-process-gpu`）：
+
+| | 改之前（visual） | 改之後（handle） |
+| --- | --- | --- |
+| CPU（一個核心的 %，4 次、每次 12 秒）：Browser、renderer | 34.7、12.0（共 46.6） | 35.5、11.0（共 46.5） |
+| 叫網頁換顏色到螢幕上變色，動畫在跑（240 次）：p50、p90、p99 | 30.2、33.8、34.7 ms | 28.3、32.7、34.4 ms |
+| 同上，網頁靜止 | 17.5、22.5、26.0 ms | 18.8、22.8、24.1 ms |
+| 改大小時螢幕上內容的右緣落後視窗（約 1,890 次）：p50、p90、p99、最大 | 0、22、23、67 px | 0、22、23、45 px |
+| `about:gpulost`（各 2 次） | 什麼都沒有約 92、96 ms | 舊畫面留約 150、136 ms，接著動 |
+
+分不出差別，device 遺失時不再變黑，所以照第 92 條往下做第 2 步。
+
+**mutation test**：10 條，都抓到（spec 在 `mutants-stage7c1.toml`）。沒做 mutation 的：關視窗時先放掉 `SurfaceHost` 再放掉視窗（`Running::shutdown`）：反過來也看不到差別，靠審查（`docs/test-gaps.md` 的 Windows `unsafe` 邊界那一條）。
+
+**`window_pixels.py` 對改之前的執行檔**：每次都在 device 遺失那一步失敗（「the window went black」），所以它看得到畫面沒有上螢幕。WARP 上也過。
+
+**檢查**：
+
+- `test.py scenarios --window`：123 個都過，加上 pipe 的和 `pixels`；`WGPU_DX12_PRESENTATION_SYSTEM=hwnd` 的 `gpu-lost` 過。
+- `cargo test -p viz_platform -p viz -p shell`：`viz_platform` 25 個、`viz` 222 個、`shell` 135 + 19 個都過；`shell` 的整合測試 1,128 個跑了七次，每次 0 到 3 個失敗，看不出和這一步有關（下面）。
+- `cargo fmt --check`；`cargo clippy -p viz_platform -p viz -p browser -p shell --all-targets -- -D warnings`；`sanity.py` 的 deps、spans、boundary、tla、unsafe、tests、numerics、docs；`scripts/viz_mode_test.py`。
+
+**整套 `shell` 的整合測試裡 GPU process 結束又會超過 2 秒**：每次 1 到 11 行「gave up on the GPU process」（第 7a 段改完時三次都是 0），`automation_pipe::a_gpu_process_ends_as_machopo_does_whatever_viz_is_doing` 因此在七次裡失敗 3 次。同一天把改這一步之前的 commit（`42945918`）編出來輪流各跑三次，一樣：之前 7、8、9 行，之後 1、7、8 行（這六次那個測試都沒有剛好碰上），所以和這一步無關。失敗的那一次 GPU process 的結束碼是它自己的 0、不是被 kill 的，也就是它已經開始結束，2 秒內沒有結束完。單獨跑那個測試 10 次都過。量的（沒有平台視窗、`--gpu-process`，從叫 machopo 結束到 GPU process 不在）：
+
+| 同時一直開、畫一張、關的 machopo | GPU process 結束 p50、p90、最大 | 啟動到第一張截圖 p50 |
+| --- | --- | --- |
+| 1 | 0.09、0.09、0.10 秒 | 0.77 秒 |
+| 8 | 0.09、0.11、0.15 秒 | 0.92 秒 |
+| 16 | 0.13、0.18、0.34 秒 | 1.65 秒 |
+| 24 | 0.11、0.59、1.30 秒 | 3.54 秒 |
+| 24，WARP | 0.12、0.30、0.68 秒 | 4.39 秒 |
+
+所以是機器太忙時結束得慢【推論：整套測試同時跑的 machopo 有約 20 個在 WARP 上畫、佔滿 CPU，見第 7a 段】；為什麼 7a 那時三次都沒有、現在每次都有，沒有找到。改的是測試（2026-12-22 定的），不是 2 秒的上限：那個測試改看 GPU process 的結束碼是它自己的 0（被 kill 的不是），不看它 2 秒內在不在；`a_profile_is_written_as_machopo_ends` 也不算 GPU process 的那一行（7e 之後它在 Windows 上也會有 GPU process）。改完弄壞再試：GPU process 等 Viz 才結束（第 7a 段的 mutant）、上限縮到 1 µs，都抓到。改完再跑兩次整套，各有 6 行「gave up on the GPU process」，那個測試都過；失敗的是 3 個和 4 個，多出來的是 `automation_pipe::a_gpu_process_that_hung_is_ended_by_its_watchdog_and_another_draws` 兩次（截圖沒有回答；單獨跑 3 次都過【推論：它的 watchdog 只有 2 秒，忙的時候 GPU process 光建 device 就超過】）和 `images::animated_image_pauses_in_background_tab_and_resumes_on_activate` 一次。DWM 有沒有因為 machopo 的視窗愈用愈多也量了：開關 80 個視窗（visual 和 handle 各 40 個），`dwm.exe` 的 private bytes、handle 和 GPU 記憶體都沒變。同樣兩邊都有、和這一步無關的：`images::animated_image_repaints_idle_page_without_dom_mutations`（3 秒內等不到動畫的第二張）在輪流跑的六次都失敗、之前四次都過；`automation_pipe::the_machopo_domain_uses_the_window`（第 7a 段記過）。只在這一步的程式上各看到一次、沒有在之前的程式上看到的：`hot_paths::ten_frames`（少一則 `SharedImagePixelsReturned`）、`webdriver::a_session_with_a_hung_page_ends_in_time`（5.03 秒，上限 4 秒）、`unwanted_loads::an_img_given_another_src_and_a_link_taken_out_cancel_theirs`；三個都沒有平台視窗，走不到這一步改的程式，單獨跑各 5 次都過。都沒有改。

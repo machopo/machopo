@@ -847,8 +847,9 @@ def cmd_scenarios(args: argparse.Namespace) -> int:
     --remote-debugging-pipe`, without `--headless`), one at a time, with
     the system's keyboard shortcuts, its screenshots and machopo's log in
     `target/automation-results/`; then the pipe's test that drives the
-    window and, on Linux, the platform layer's tests against the Wayland
-    compositor. Needs a display and a GPU. Each tab's renderer is a process of
+    window; on Linux, the platform layer's tests against the Wayland
+    compositor; and on Windows, what the window itself shows
+    (`window_pixels.py`). Needs a display and a GPU. Each tab's renderer is a process of
     its own, machopo's default; with `--single-process` too, threads of
     machopo's (as for the wptrunner commands).
 
@@ -911,6 +912,15 @@ def cmd_scenarios(args: argparse.Namespace) -> int:
         else:
             failures += 1
             print(f"FAIL platform --window {took}\n{platform.stdout}{platform.stderr}")
+    # What the window itself shows: the captures above are what Viz drew.
+    if sys.platform == "win32" and (not args.filter or any(f in "pixels" for f in args.filter)):
+        sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "scripts" / "bench")]
+        import common
+        import window_pixels
+
+        switches = ["--single-process"] if args.single_process else ["--in-process-gpu"]
+        if not window_pixels.run(common.machopo_binary(), switches):
+            failures += 1
     return 1 if failures else 0
 
 
@@ -2287,7 +2297,8 @@ def main() -> int:
         action="store_true",
         help="run each in a real window of its own, one at a time, with the system's keyboard "
         "shortcuts (screenshots and logs in target/automation-results/), then the pipe's test with "
-        "the window and on Linux the platform layer's; needs a display and a GPU",
+        "the window, on Linux the platform layer's, and on Windows what the window itself shows; "
+        "needs a display and a GPU",
     )
     single_process_argument(scenarios)
     gpu_process_argument(scenarios)
@@ -2296,7 +2307,8 @@ def main() -> int:
         nargs="*",
         metavar="FILTER",
         help="run only the scenarios whose file name contains one of these, and with --window the "
-        "pipe's test if one is in `pipe` and the platform layer's if one is in `platform` "
+        "pipe's test if one is in `pipe`, the platform layer's if one is in `platform` and what the "
+        "window shows if one is in `pixels` "
         "(default: all of them)",
     )
 

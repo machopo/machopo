@@ -188,7 +188,7 @@ macOS 上依序做（已決定的事項第 1 條）；每個階段開始前只�
 7. **Windows**：第 1、2、5 階段的程式在 Windows 上跑過；交畫面、VSync、sandbox；預設換過來。分五段，每段開始前只定那一段的事，順序可以在 7b 做完時重排（已決定的事項第 83 條）：
    - **7a 不分平台的部分在 Windows 上跑過**：第 1、2、5 階段的測試（`cargo test`、情境、reftest、相關的 WPT、process 邊界的壓力測試）兩種模式都跑，只在 Windows 上壞的修掉；watchdog 在 Windows 上看機器睡過沒有（第 84 條）。
    - **7b Windows 交畫面的原型**：兩條路（`details.md` 的「Windows 的交畫面」）：(A) GPU process 自己的子視窗、Browser `SetParent`；(B) Browser 留著 DirectComposition 的樹、把 composition surface 的 handle 交給 GPU process 建 swap chain。先做 B，之後也做了 A 來比（第 88、89 條），選 B。回答跨 process 顯示不顯示得出來、改大小、延遲和 CPU、輸入落在哪裡、只有 CPU 的 adapter（WARP）行不行、sandbox 要放行什麼；做完定 7c 的做法。
-   - **7c Windows 的視窗**：交畫面和 VSync（只有 `--gpu-process`）。
+   - **7c Windows 的視窗**：先把 thread 模式改成畫在 composition surface 的 handle 上（現在的預設，量過不比較差才往下），再接 `--gpu-process` 的交畫面和 VSync（第 90 到 92 條）。
    - **7d Windows 的 GPU process 的 sandbox**：`sunaba` 要一種比 renderer 鬆的 policy（GPU 的驅動要 win32k 和不是 Microsoft 簽的 DLL），和 machopo 的清單、環境變數分兩段，開始時再排；GPU process 手上每個 renderer 的 process handle（第 3 條的代價）在這一段重看。
    - **7e Windows 的預設換過來**：視窗的退回 thread 模式、`test.py scenarios --window` 用 process 模式、重跑和量測、整個第 7 階段的檢查。
 
@@ -370,6 +370,14 @@ RFC 0245 的 `../0245-gpu-process-roadmap/details.md` 讀了三家的原始碼�
 
 89. **Windows 的視窗走 B：Browser 留著 DirectComposition 的樹，GPU process 在 Browser 給的 composition surface 的 handle 上建 swap chain**（2026-12-22，7b 的兩個原型做完之後）：每個 GPU process 一對新的 handle（內容、底色），等它畫好第一個 frame 才換上去，之前視窗留著舊畫面：一個 handle 上同時只能有一個 swap chain，GPU process 死了也不會放掉。B 的原型做完時，第 88 條回頭做 A 的四種情況都沒有發生；但那時還沒比過之後的 L（多層的 OS layer），所以 A 也做了原型、一起重量（`details.md` 的「Windows 的交畫面」，數字在 `progress.md` 的第 7b 段）。延遲、CPU、改大小、WARP、GPU process 停住時 Browser 的視窗，兩種和 thread 模式都分不出來；會動的第二層和網頁對不對得齊也一樣（三種都差一個 frame，和樹在哪個 process 無關）。理由：GPU process 死了或 device 遺失時 B 留著舊畫面，A 會黑（約 0.56 秒、約 0.1 秒）；GPU process 不用視窗和 message pump，執行檔不用另外加 manifest；L 要的 video 和 WebGPU 的 layer 每一層一個 handle，是同一條路。不選 A（GPU process 的子視窗，Chromium 和 Firefox 的做法）：量得到的沒有一項比較好。代價：主畫面這樣畫沒有別的瀏覽器的先例；L 的 layer 的位置、裁切、順序要送給 Browser 改（Wayland 也要）；之後要把 texture 直接當 layer（Chromium 的 `IDCompositionTexture`）時，Browser 要有 GPU 的 device，那時要重新看 A：要換的是 `viz_platform` 的 presenter、Browser 掛畫面的那一段，和 GPU process 的 sandbox。
 
+90. **Windows 的視窗的 VSync 留在 Browser，每個 tick 送一則給 GPU process**（2026-12-22，7c；`details.md` 的「VSync」和「Windows 的交畫面」）：現有的 `WindowsVSyncSource`（`VizVSyncWin` thread 等 `DCompositionWaitForCompositorClock`，沒有時等 `IDXGIOutput::WaitForVBlank`）不動，tick 從那條 thread 直接寫進往 GPU process 的通道，轉送和開關用第 24 條做好的那一套。和另外兩個平台選它的理由不同：macOS 是 GPU process 自己建要用 deprecated 或私有的 API（第 24 條），Linux 是只有連著 Wayland 的 Browser 收得到 frame callback（第 70 條）；Windows 上等 compositor 的時鐘不用視窗，GPU process 自己建也一樣準。理由：7d 的 sandbox 不用管裡面能不能等 VSync，GPU process 重開時 VSync 不用重建，和另外兩個平台同一條路。7b 兩種都量過，延遲、CPU 分不出來，tick 到 Viz 的 p50 差約 10 到 30 µs（144 Hz 的一個 frame 是 6.9 ms）。Chromium 是 GPU process 自己等（`ExternalBeginFrameSourceWin` 直接用同一個 process 的 `gl::VSyncThreadWin`；那個檔案沒有寫在哪個 process，是照 Viz 在 GPU process 裡推論的）；Firefox 是 parent process 每個 tick 送一則（`VsyncBridgeChild`，不分平台的程式，Windows 上沒有從頭讀到尾）；2026-12-22 讀各自 `main` 的。不選 GPU process 自己建：少一則訊息、少一次 process 的切換，但好處量不到，sandbox 裡能不能等還不知道。代價：畫面在動時每個 frame 多一則小訊息；Browser 很忙時 tick 可能晚到（沒有量過）。
+
+91. **Windows 的視窗：GPU process 說畫好第一個 frame 時，由 Browser 的 IO thread 當場把它的那一對 surface 換上去**（2026-12-22，7c；第 89 條的「畫好才換」）：接在 Wayland 用的那個介面上（`browser::GpuPresentation`，第 72 條）：GPU process 起來時（UI thread）替它準備新的一對，它說畫好了（IO thread，`PresentationMsg` 多一種）就設成 visual 的內容、commit，Viz 結束時（UI thread）關掉；每個 GPU process 有自己的號碼，上一個說的不算。理由：介面、號碼和它們的測試已經有了；UI thread 忙時不用等；之後的 L 裡 layer 的位置可能每個 frame 都要改（第 89 條的代價），那時本來就不該等 UI thread。7b 的原型在 UI thread 換、第二層在 IO thread 上每個 frame 移，同一棵樹、同一把鎖，都行。Chromium 在 Windows 上沒有對照（樹在 GPU process，Browser 只在 UI thread 上 `SetParent`）；它的 Wayland 在 UI thread。不選轉到 UI thread 換（macOS 的 `CALayerHost` 那個形狀）：樹只有一條 thread 碰、不用鎖，但要另外加「準備新的一對」和「通知 UI thread」的路，做 L 時很可能要改回來。代價：樹由 UI thread（建立、關閉）和 IO thread 共用，要一把鎖，`viz_platform` 的 `soundness.md` 要補上；換的時間沒有單獨量過，每個 GPU process 只有一次。
+
+92. **Windows 的兩種模式都畫在 composition surface 的 handle 上，presenter 只有一個；先換 thread 模式、量過再接 process 模式**（2026-12-22，7c）：樹由 Browser 的一個物件管（第 91 條的那個），presenter 只在 handle 上建 swap chain，不分模式；現在 `WindowsDCompPresenter` 裡碰樹的部分（commit、device 遺失時把內容拿下來）拿掉。分兩步，各自一個 commit：先只把 thread 模式改成畫在 handle 上，和改之前的比延遲、CPU、改大小，跑真視窗的情境；沒有比較差才接 process 模式，比較差就停下來，退回「共用一個 presenter、裡面分樹和 handle 兩種目標」（7b 的原型的做法）。理由：Windows 只剩一種畫法；7e 退回 thread 模式和 GPU process 重開是同一條路（準備新的一對、畫好才換），不用拆掉樹重建；之後的 L 放 layer 也只有一種。不選一個 presenter 分兩種目標：不動現在的預設，但到 7e 或 L 時很可能還是要改成這樣。不選兩個 presenter（macOS 的第 28 條）：那裡是不讓 thread 模式依賴私有的 API，Windows 沒有這個問題，兩份幾乎一樣。沒有 DirectComposition、或設了 `WGPU_DX12_PRESENTATION_SYSTEM=hwnd` 時，thread 模式照舊直接畫在視窗上。代價：7c 會動到 Windows 現在的預設；thread 模式畫在 handle 上還沒有直接量過（7b 量的是 process 模式在 handle 上、thread 模式在 visual 上，分不出差別）。
+
+93. **Windows 的視窗的內容有沒有真的上螢幕自動測，在 `test.py scenarios --window` 裡讀視窗的內容比對**（2026-12-22，7c；第 31 條在 Windows 上不照 macOS）：情境的截圖是 GPU 畫完讀回來的，樹沒掛好、新的 surface 沒換上時照樣對。Windows 上 `PrintWindow`（`PW_CLIENTONLY | PW_RENDERFULLCONTENT`）不用權限就讀得到視窗裡 DirectComposition 顯示的內容，視窗被遮住一部分也行；Chromium 的測試也這樣讀（`ui/gl/test/gl_test_helper.cc` 的 `GLTestHelper::ReadBackWindow`，2026-12-22 讀的），第 31 條的困難（錄製螢幕的權限）在 Windows 上沒有。查：開起來和改大小之後內容的位置和大小對；GPU process 結束後舊畫面留著、不變黑，再換成新的；device 遺失之後接著畫；兩種模式都跑。用滑鼠拖視窗邊順不順、有沒有閃照舊請人看一次。開始前試過：thread 模式、1050×750，讀一次約 7 ms，和螢幕上只差 62 個像素（圓角）。不選照 macOS 每次改到時靠人看：重開時換畫面只有約半秒，看不準，漏看了沒有東西會發現。代價：`PW_RENDERFULLCONTENT` 不在微軟的文件裡（只有測試用）；要螢幕和 GPU，只在開發機上跑（CI 沒有 Windows）。
+
 繼承 RFC 0245 的：切法照 Chromium（第 1 條）、renderer 直連而 GPU process 是能附 handle 的一端（第 3 條）、三種執行的組合（第 4 條）、Browser 不信任 GPU process 的位元組（第 5 條）。
 
 ## 待決定
@@ -400,7 +408,9 @@ RFC 0245 的 `../0245-gpu-process-roadmap/details.md` 讀了三家的原始碼�
 
 **第 7b 段（Windows 交畫面的原型）**：都定了（已決定的事項第 88、89 條）。
 
-**第 7c 到 7e 段（Windows）**：VSync 留在 Browser 還是 GPU process 自己建（7c）、sandbox 的 token、job、integrity 和 `sunaba` 的新 policy、環境變數的清單、renderer 的 process handle（7d）、視窗的退路和量測（7e），每一段開始時定那一段的（RFC 0245 的 `../0245-gpu-process-roadmap/roadmap.md` 的 G2 那幾條）。
+**第 7c 段（Windows 的視窗）**：都定了（已決定的事項第 90 到 93 條）。
+
+**第 7d、7e 段（Windows）**：sandbox 的 token、job、integrity 和 `sunaba` 的新 policy、環境變數的清單、renderer 的 process handle（7d）、視窗的退路和量測（7e），每一段開始時定那一段的（RFC 0245 的 `../0245-gpu-process-roadmap/roadmap.md` 的 G2 那幾條）。
 
 **Linux 的階段**：都定了。先記下來的 X11 的視窗和缺協定的 Wayland compositor 在預設換過來時怎麼辦，6f 定了：不開視窗（第 79 條）。
 

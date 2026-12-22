@@ -1,0 +1,76 @@
+# Mutation test for stage 7c's first step (Windows' window shows composition surfaces, Viz still threads): python3 scripts/test.py mutate rfcs/0250-gpu-process/mutants-stage7c1.toml
+# It opens windows on the screen (`window_pixels.py`).
+test = ["python", "scripts/test.py", "scenarios", "--window", "pixels"]
+timeout = 900
+
+[[mutant]]
+name = "the tree isn't committed"
+file = "crates/viz_platform/src/windows/surface_host.rs"
+from = '''        unsafe { self.device.Commit() }.map_err(|err| format!("IDCompositionDevice::Commit: {err}"))'''
+to = '''        Ok(())'''
+
+[[mutant]]
+name = "the window shows the content's surface as the backdrop, and the backdrop's as the content"
+file = "crates/viz_platform/src/windows/surface_host.rs"
+from = '''            (&self.content_visual, &surfaces.content),
+            (&self.bg_visual, &surfaces.backdrop),'''
+to = '''            (&self.content_visual, &surfaces.backdrop),
+            (&self.bg_visual, &surfaces.content),'''
+
+[[mutant]]
+name = "the window shows no backdrop"
+file = "crates/viz_platform/src/windows/surface_host.rs"
+from = '''            (&self.bg_visual, &surfaces.backdrop),'''
+to = ''''''
+
+[[mutant]]
+name = "the backdrop isn't as large as the window"
+file = "crates/viz_platform/src/windows/surface_host.rs"
+from = '''const BG_VISUAL_SCALE: f32 = 32_768.0;'''
+to = '''const BG_VISUAL_SCALE: f32 = 1.0;'''
+
+[[mutant]]
+name = "a surface's handle may only be read"
+file = "crates/viz_platform/src/windows/mod.rs"
+from = '''        const ACCESS: u32 = (COMPOSITIONOBJECT_READ | COMPOSITIONOBJECT_WRITE).cast_unsigned();'''
+to = '''        const ACCESS: u32 = (COMPOSITIONOBJECT_READ | (COMPOSITIONOBJECT_WRITE & 0)).cast_unsigned();'''
+
+[[mutant]]
+name = "the presenter draws the content into the backdrop's surface, and the backdrop into the content's"
+file = "crates/viz_platform/src/windows/dcomp.rs"
+from = '''        let bg_surface = create_surface_on(instance, &surfaces.backdrop)?;
+        let content_surface = create_surface_on(instance, &surfaces.content)?;'''
+to = '''        let bg_surface = create_surface_on(instance, &surfaces.content)?;
+        let content_surface = create_surface_on(instance, &surfaces.backdrop)?;'''
+
+[[mutant]]
+name = "after the device is lost the two surfaces are drawn into the other way round"
+file = "crates/viz_platform/src/windows/dcomp.rs"
+from = '''        self.bg_surface = Some(create_surface_on(instance, &self.surfaces.backdrop)?);
+        self.content_surface = Some(create_surface_on(instance, &self.surfaces.content)?);'''
+to = '''        self.bg_surface = Some(create_surface_on(instance, &self.surfaces.content)?);
+        self.content_surface = Some(create_surface_on(instance, &self.surfaces.backdrop)?);'''
+
+[[mutant]]
+name = "the backdrop isn't drawn on the next device"
+file = "crates/viz_platform/src/windows/dcomp.rs"
+from = '''        self.skipped = 0;
+        self.bg_dirty = true;'''
+to = '''        self.skipped = 0;
+        self.bg_dirty = false;'''
+
+[[mutant]]
+name = "the window's tree goes as it opens"
+file = "crates/shell/src/window.rs"
+from = '''                Ok((presenter, host)) => (Box::new(presenter), Some(host)),'''
+to = '''                Ok((presenter, _)) => (Box::new(presenter), None),'''
+
+[[mutant]]
+name = "on a lost device the presenter keeps the swap chains it had"
+file = "crates/viz_platform/src/windows/dcomp.rs"
+from = '''        self.content_surface = None;
+        self.bg_surface = None;'''
+to = '''        if self.bg_surface.is_some() {
+            return Ok(());
+        }'''
+test = ["cargo", "test", "-q", "-p", "viz_platform", "surfaces_are_drawn"]

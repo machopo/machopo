@@ -2220,11 +2220,22 @@ fn renderers_draw_again_by_new_channels_to_a_gpu_process_started_again() {
     assert!(browser.end().success());
 }
 
-/// As machopo ends, its GPU process ends at once, whatever Viz is doing:
+/// What machopo's log says it gave up on as it ended, but its GPU
+/// process's exit: once that process has ended itself, the system takes
+/// it apart, with all the GPU's driver has of it, which on a busy machine
+/// has taken longer than machopo waits.
+fn gave_up_but_on_the_gpu_processs_exit(log: &str) -> Vec<&str> {
+    log.lines()
+        .filter(|line| line.starts_with(browser::shutdown::GAVE_UP))
+        .filter(|line| !line.contains("the GPU process, its exit"))
+        .collect()
+}
+
+/// As machopo ends, its GPU process ends itself, whatever Viz is doing:
 /// here `CrGpuMain` hangs (`about:gpuhang`, its watchdog far too slow to
-/// end it first), and machopo neither waits it out nor kills it. Viz,
-/// let wind down, could take as long as the GPU, shared with whatever else
-/// draws, takes to do what it was given.
+/// end it first), and machopo doesn't have to kill it. Viz, let wind down,
+/// could take as long as the GPU, shared with whatever else draws, takes to
+/// do what it was given.
 #[test]
 fn a_gpu_process_ends_as_machopo_does_whatever_viz_is_doing() {
     let mut browser = Browser::start_in(
@@ -2262,15 +2273,19 @@ fn a_gpu_process_ends_as_machopo_does_whatever_viz_is_doing() {
     }
     assert!(browser.end().success());
     let log = log.join().unwrap();
-    assert!(!log.contains(browser::shutdown::GAVE_UP), "{log}");
+    assert_eq!(
+        gave_up_but_on_the_gpu_processs_exit(&log),
+        [] as [&str; 0],
+        "{log}"
+    );
     let ended: Vec<&str> = log
         .lines()
         .filter(|line| line.contains("the GPU process ended"))
         .collect();
-    assert!(
-        ended.len() == 1 && ended[0].contains("killed=false"),
-        "{ended:#?}"
-    );
+    // Its own exit code, which one killed doesn't have; not whether it was
+    // gone by the time machopo waits, which is the machine's too.
+    let itself = format!("status={:?}", Some(std::process::ExitStatus::default()));
+    assert!(ended.len() == 1 && ended[0].contains(&itself), "{ended:#?}");
 }
 
 /// `about:gpuhang` typed in the address bar hangs the GPU process's
@@ -4303,7 +4318,11 @@ fn a_profile_is_written_as_machopo_ends() {
     script(&mut first, &session, &stored, json!([])).unwrap();
     assert!(first.end().success());
     let said = std::fs::read_to_string(&log).unwrap();
-    assert!(!said.contains(browser::shutdown::GAVE_UP), "{said}");
+    assert_eq!(
+        gave_up_but_on_the_gpu_processs_exit(&said),
+        [] as [&str; 0],
+        "{said}"
+    );
     let cookies_bytes = std::fs::read(dir.join("Cookies")).expect("Cookies file written");
     assert!(
         !cookies_bytes

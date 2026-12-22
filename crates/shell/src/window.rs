@@ -162,6 +162,10 @@ struct Running {
     /// Viz is one.
     #[cfg(target_os = "macos")]
     remote_layer: Option<viz_platform::macos::RemoteLayerHost>,
+    /// Where the window shows the surfaces Viz draws into; none where Viz
+    /// draws on the window itself.
+    #[cfg(windows)]
+    surface_host: Option<viz_platform::windows::SurfaceHost>,
 }
 
 impl Running {
@@ -298,6 +302,10 @@ impl Running {
 
     fn shutdown(&mut self) {
         self.browser.shutdown();
+        // Nothing draws into the window any more: its tree goes while the
+        // window is alive.
+        #[cfg(windows)]
+        drop(self.surface_host.take());
     }
 }
 
@@ -546,33 +554,41 @@ impl App {
             surface_presenter(window, instance, proxy, size, scale, automation)
         };
 
+        // The window's DirectComposition tree stays here, showing composition
+        // surfaces Viz draws into by their handles.
         #[cfg(windows)]
-        let presenter: Box<dyn PlatformPresenter> = if want_dcomp {
-            match viz_platform::NativeWindowHandles::from_host(window.as_ref())
+        let (presenter, surface_host): (Box<dyn PlatformPresenter>, _) = if want_dcomp {
+            let shown = viz_platform::NativeWindowHandles::from_host(window.as_ref())
                 .map_err(|e| format!("NativeWindowHandles: {e}"))
-                .and_then(|handles| {
-                    viz_platform::windows::create_dcomp_presenter(
-                        handles,
+                .and_then(viz_platform::windows::SurfaceHost::new)
+                .and_then(|host| {
+                    let presenter = viz_platform::windows::WindowsDCompPresenter::new(
+                        host.surfaces()?,
                         &instance,
                         size,
                         scale,
                         initial_backdrop,
                         automation,
                         is_hardware_vsync,
-                    )
-                }) {
-                Ok(dcomp) => Box::new(dcomp),
+                    )?;
+                    Ok((presenter, host))
+                });
+            match shown {
+                Ok((presenter, host)) => (Box::new(presenter), Some(host)),
                 Err(err) => {
                     tracing::warn!(
                         %err,
                         "DirectComposition presenter unavailable; falling back to HWND surface"
                     );
-                    make_fallback_presenter(&window, &instance, self.proxy.clone())?
+                    let presenter =
+                        make_fallback_presenter(&window, &instance, self.proxy.clone())?;
+                    (presenter, None)
                 }
             }
         } else {
             let _ = (initial_backdrop, is_hardware_vsync);
-            make_fallback_presenter(&window, &instance, self.proxy.clone())?
+            let presenter = make_fallback_presenter(&window, &instance, self.proxy.clone())?;
+            (presenter, None)
         };
         // Drawn in a GPU process, the window shows the layer it draws into,
         // and the display link stays here, with the window's view: its
@@ -710,6 +726,8 @@ impl App {
             dmabuf_host,
             #[cfg(target_os = "macos")]
             remote_layer,
+            #[cfg(windows)]
+            surface_host,
         };
         // No GPU process started, and Viz fell back: it draws into the
         // window itself.

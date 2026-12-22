@@ -7,26 +7,37 @@
 //! would break Windows renderer AppContainer startup before sandbox lowering).
 
 pub mod dcomp;
+pub mod surface_host;
 pub mod vsync;
 
 use std::ffi::c_void;
+use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
 use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{CloseHandle, FreeLibrary, HANDLE, WAIT_OBJECT_0};
-use windows::Win32::Graphics::DirectComposition::IDCompositionDevice;
+use windows::Win32::Graphics::DirectComposition::{
+    COMPOSITIONOBJECT_READ, COMPOSITIONOBJECT_WRITE, IDCompositionDevice,
+};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::{
     CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForSingleObject,
 };
 use windows::core::{GUID, HRESULT, Interface as _, PCWSTR, s, w};
 
-pub use dcomp::{WindowsDCompPresenter, create_dcomp_presenter};
+pub use dcomp::WindowsDCompPresenter;
+pub use surface_host::{SurfaceHost, WindowSurfaces};
 pub use vsync::{WindowsVSyncBackend, WindowsVSyncSource, create_windows_vsync_source};
 
 type DCompositionCreateDevice2Fn = unsafe extern "system" fn(
     rendering_device: *mut c_void,
     iid: *const GUID,
     dcomposition_device: *mut *mut c_void,
+) -> HRESULT;
+
+type DCompositionCreateSurfaceHandleFn = unsafe extern "system" fn(
+    desired_access: u32,
+    security_attributes: *const c_void,
+    surface_handle: *mut HANDLE,
 ) -> HRESULT;
 
 type DCompositionWaitForCompositorClockFn =
@@ -36,6 +47,7 @@ type DCompositionWaitForCompositorClockFn =
 /// lifetime so COM objects and `wgpu-hal` never dangle into an unloaded module.
 pub(crate) struct DCompLib {
     create_device2: DCompositionCreateDevice2Fn,
+    create_surface_handle: Option<DCompositionCreateSurfaceHandleFn>,
     wait_for_compositor_clock: Option<DCompositionWaitForCompositorClockFn>,
 }
 
@@ -74,6 +86,16 @@ impl DCompLib {
         let create_device2: DCompositionCreateDevice2Fn =
             unsafe { std::mem::transmute(create_proc) };
 
+        // SAFETY: `module` is live and `s!("DCompositionCreateSurfaceHandle")`
+        // is a static null-terminated ASCII export name (Windows 8+).
+        let surface_proc = unsafe { GetProcAddress(module, s!("DCompositionCreateSurfaceHandle")) };
+        let create_surface_handle = surface_proc.map(|proc| {
+            // SAFETY: `DCompositionCreateSurfaceHandle` has the exact `system`
+            // ABI signature declared by `DCompositionCreateSurfaceHandleFn`
+            // (Windows SDK `dcomp.h`; `SECURITY_ATTRIBUTES *` is a pointer).
+            unsafe { std::mem::transmute::<_, DCompositionCreateSurfaceHandleFn>(proc) }
+        });
+
         // SAFETY: `module` is live and `s!("DCompositionWaitForCompositorClock")`
         // is a static null-terminated ASCII export name (present on Win11+).
         let wait_proc = unsafe { GetProcAddress(module, s!("DCompositionWaitForCompositorClock")) };
@@ -88,6 +110,7 @@ impl DCompLib {
         // objects created from `dcomp.dll` remain valid until process exit.
         Some(Self {
             create_device2,
+            create_surface_handle,
             wait_for_compositor_clock,
         })
     }
@@ -108,6 +131,27 @@ impl DCompLib {
         // COM interface pointer matching `IDCompositionDevice::IID` with an owned
         // reference count of 1, adopted by `IDCompositionDevice::from_raw`.
         Ok(unsafe { IDCompositionDevice::from_raw(raw) })
+    }
+
+    /// A new composition surface's handle: this process's alone (no child
+    /// inherits it), with every right to it.
+    pub(crate) fn create_surface_handle(&self) -> Result<OwnedHandle, String> {
+        // `COMPOSITIONOBJECT_ALL_ACCESS`: a visual reads it, a swap chain on
+        // it writes it.
+        const ACCESS: u32 = (COMPOSITIONOBJECT_READ | COMPOSITIONOBJECT_WRITE).cast_unsigned();
+        let create = self
+            .create_surface_handle
+            .ok_or("dcomp.dll has no DCompositionCreateSurfaceHandle")?;
+        let mut raw = HANDLE::default();
+        // SAFETY: `create` lives in the permanently loaded `dcomp.dll`; null
+        // attributes are the default ones, and `&mut raw` is a valid writable
+        // out-pointer.
+        let hr = unsafe { create(ACCESS, std::ptr::null(), &mut raw) };
+        if hr.is_err() || raw.is_invalid() {
+            return Err(format!("DCompositionCreateSurfaceHandle failed: {hr:?}"));
+        }
+        // SAFETY: the call succeeded: a new handle, this process's alone.
+        Ok(unsafe { OwnedHandle::from_raw_handle(raw.0) })
     }
 
     /// Whether `DCompositionWaitForCompositorClock` was exported by `dcomp.dll`.
