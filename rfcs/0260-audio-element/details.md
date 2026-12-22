@@ -52,7 +52,7 @@
 - **macOS 上開輸出會改硬體**：`build_output_stream_raw` 先呼叫 `set_physical_format`，失敗時退到 `set_sample_rate`，兩個設的都是裝置，不是這條 stream。所以一律用 `default_output_config` 回的（裝置現在的）開，取樣率自己轉。`BufferSize::Fixed` 改的也是整個裝置的屬性，macOS 上用 `Default`。Chromium 的 AUHAL 照 `HardwareSampleRate` 開，也不改裝置。
 - **三個平台的時刻不能互相比**：macOS 是 host time，Windows 是 QPC，PulseAudio 的是從 stream 建起來那一刻算的 `Instant`。所以只用 `playback - callback` 這個差，加上進 callback 時自己取的 `TimeTicks`。
 - **macOS 上 `cpal` 的 `playback` 多算一個 buffer 和 safety offset**（內建喇叭上量到 11.65 ms）：它把 callback 的 `mHostTime` 當成「現在」，再加裝置的 buffer、safety offset 和延遲。Chromium 把同一個值當成「這些 frame 要出去的時間」，只加硬體的延遲（`AUHALStream::GetPlayoutTime`）。照上一條的做法（自己取的現在加上差）會剛好避開，原型量過。
-- **macOS 上 `cpal` 沒算 `kAudioStreamPropertyLatency`**：它只加 buffer、safety offset 和裝置的延遲。這台 MacBook Air 的內建喇叭這一項是 556 個 frame（11.6 ms），內建麥克風是 2,399 個（50 ms）。Chromium 有加（`core_audio_util_mac.cc` 的 `GetHardwareLatency`）。原型量的結果：不補多半超過 20 ms，補了估計在 20 ms 以內，所以要補。
+- **macOS 上 `cpal` 沒算 `kAudioStreamPropertyLatency`**：它只加 buffer、safety offset 和裝置的延遲。這台 MacBook Air 的內建喇叭這一項是 556 個 frame（11.6 ms），內建麥克風是 2,399 個（50 ms）。Chromium 有加（`core_audio_util_mac.cc` 的 `GetHardwareLatency`）。原型量的結果：不補多半超過 20 ms，補了估計在 20 ms 以內。`<video>` 之前和另外兩個平台一起處理。
 - **聲音停了不一定有通知**：macOS 和 Windows 睡眠再醒來時 `cpal` 什麼都沒有回報，只是 callback 不來、醒來之後又來。所以「還在播」要看 callback 有沒有來，不能只等錯誤。
 - **WASAPI 換裝置之後一定要重開 stream**：系統會自己改接，聲音聽起來正常，但是 `cpal` 說的延遲從此多出一截，換幾次就到 2 秒（原型量過），`currentTime` 會跟著錯。收到 `StreamInvalidated` 就重開，重開之後是對的。
 - **PulseAudio 上 `Host` 只建一個**：每個是一條連線和一條 thread，丟掉之後不會關，而 server 給所有程式的連線有上限；每次要問預設的裝置就建一個，約一分鐘就會讓別的程式也連不上（原型碰到過）。
