@@ -96,8 +96,13 @@ fn child() {
             let longer = vec![region; MAX_AGGREGATED_HIT_TEST_REGIONS + 1];
             let _ = link.send(to_browser::HOST, &UncheckedHitTest::List(longer));
         }),
-        // Gone at once.
-        Some("gone") => std::process::exit(0),
+        // Gone as soon as it is told how to start. Not before: on Unix the
+        // browser may then find it gone as it tells it, and has started no
+        // GPU process at all.
+        Some("gone") => {
+            let _link = serve(channel, Goes);
+            stay()
+        }
         other => panic!("no such role: {other:?}"),
     }
 }
@@ -117,21 +122,45 @@ enum UncheckedHitTest {
 /// says with its end, then stays, its channel over or not, until the
 /// browser kills it.
 fn rogue(channel: Channel, act: impl FnOnce(&protocol::control_channel::ChannelLink)) -> ! {
-    struct Deaf;
-    impl Handler<Channel> for Deaf {
-        fn message(
-            &mut self,
-            _: Received<'_, Channel>,
-        ) -> Result<(), ipc::core::frame::BadMessage> {
-            Ok(())
-        }
-        fn gone(&mut self, _: ipc::core::channel::Gone) {}
+    act(&serve(channel, Deaf));
+    stay()
+}
+
+/// Hears nothing.
+struct Deaf;
+
+impl Handler<Channel> for Deaf {
+    fn message(&mut self, _: Received<'_, Channel>) -> Result<(), ipc::core::frame::BadMessage> {
+        Ok(())
     }
+    fn gone(&mut self, _: ipc::core::channel::Gone) {}
+}
+
+/// Ends the process at the first message.
+struct Goes;
+
+impl Handler<Channel> for Goes {
+    fn message(&mut self, _: Received<'_, Channel>) -> Result<(), ipc::core::frame::BadMessage> {
+        std::process::exit(0);
+    }
+    fn gone(&mut self, _: ipc::core::channel::Gone) {}
+}
+
+/// The GPU process's end of `channel`, what comes by it `handler`'s, on a
+/// thread of its own.
+fn serve(
+    channel: Channel,
+    handler: impl Handler<Channel> + Send + 'static,
+) -> protocol::control_channel::ChannelLink {
     let (link, endpoint) = endpoint::endpoint(channel, gpu_channel::config(false));
     let (io, handle) = IoLoop::new().expect("an IO loop");
-    handle.serve(endpoint, Deaf);
+    handle.serve(endpoint, handler);
     std::thread::spawn(move || io.run());
-    act(&link);
+    link
+}
+
+/// Till the browser kills the process.
+fn stay() -> ! {
     loop {
         std::thread::park();
     }
