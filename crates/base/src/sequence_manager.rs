@@ -438,6 +438,16 @@ impl<S: Spec> SequenceManager<S> {
         state.earliest(&wanted).is_some()
     }
 
+    /// Whether a task was lost: `due` says that work kept elsewhere, which a
+    /// task here stands for, was due, and there is no task to run it. For
+    /// the thread's own check as it is to wait. The queues are looked at
+    /// again after `due`: it reads a later clock, and a delayed task that
+    /// came due since the first look (the thread was preempted between the
+    /// two) is there, not lost.
+    pub fn has_lost_task(&self, due: impl FnOnce() -> bool) -> bool {
+        !self.has_task(|_| true) && due() && !self.has_task(|_| true)
+    }
+
     /// The call numbered `id` waits for its answer from now on: what
     /// answers it is kept for [`sync_wait`](Self::sync_wait), whenever it
     /// comes. Before the call is sent, so its answer can't come first.
@@ -683,6 +693,35 @@ mod tests {
 
     /// A wait ends with a delayed task as it comes due, with one posted
     /// from another thread, or at its timeout.
+    /// A delayed task that comes due while the work it stands for is asked
+    /// about (a thread preempted there) isn't lost: it is there to run it.
+    #[test]
+    fn a_task_that_comes_due_while_asked_about_is_not_lost() {
+        let manager = SequenceManager::<Test>::default();
+        let at = Instant::now() + Duration::from_millis(50);
+        manager.post_at(Queue::A, 1, at).unwrap();
+        let lost = manager.has_lost_task(|| {
+            std::thread::sleep(at.saturating_duration_since(Instant::now()));
+            true
+        });
+        assert!(!lost);
+        assert_eq!(drain(&manager), [1]);
+    }
+
+    /// Work due with no task to run it, now or later, was lost; none is
+    /// while nothing is due, or a task waits (what is due isn't asked).
+    #[test]
+    fn work_due_with_no_task_for_it_is_lost() {
+        let manager = SequenceManager::<Test>::default();
+        assert!(!manager.has_lost_task(|| false));
+        assert!(manager.has_lost_task(|| true));
+        let later = Instant::now() + Duration::from_secs(3600);
+        manager.post_at(Queue::A, 1, later).unwrap();
+        assert!(manager.has_lost_task(|| true));
+        manager.post(Queue::Low, 2).unwrap();
+        assert!(!manager.has_lost_task(|| unreachable!("a task waits")));
+    }
+
     #[test]
     fn waits_end_as_a_task_comes_or_time_is_up() {
         let manager = Arc::new(SequenceManager::<Test>::default());

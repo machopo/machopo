@@ -3126,7 +3126,7 @@ impl WorkerRuntime {
             // ago, past the clocks' rounding.
             #[cfg(debug_assertions)]
             assert!(
-                tasks.has_task(|_| true) || !engine.has_dom_task_due_for(5.0),
+                !tasks.has_lost_task(|| engine.has_dom_task_due_for(5.0)),
                 "a task of the worker's DOM is due with nothing in its scheduler to run it"
             );
             if !tasks.has_task(wanted) {

@@ -109,6 +109,7 @@ let task = manager.next(|q| wanted(q), timeout); // 擁有它的 thread
 - **等待**：`next` 等到有 task、要的 queue 的延後 task 到期，或 `timeout`；`try_next` 不等；`try_next_by` 也不等，照給的時刻算哪些延後的 task 到期了（測試自己的時鐘，Chromium 的 `TaskEnvironment` 的 mock time：`dom` 的 `TaskTokens` 用）；`wait_for` 只回答最早的在哪個 queue、不取，也不看延後的 task（只給沒有延後 task 的 queue 用）。
 - **在同一把鎖底下做的**：`post_with` 照使用的人的狀態決定 post 什麼；`Spec::taken` 在 task 被取走的同時告訴使用的人（例如「同一種只排一個」的紀錄要在取走時清掉，分開做的話別的 thread 剛好在中間檢查，會以為還在而不再 post）；`with_extra` 讀寫那份狀態；`take_matching` 照順序拿出一個 queue 裡符合的、其餘的順序不變；`put_back` 放回最前面。
 - **同步等回答**（mojo 的 `[Sync]` 呼叫）：呼叫在送出之前用 `expect_reply(id)` 登記（回答可能在等之前就到），送不出去時 `forget_reply(id)`；`sync_wait(id, give_up)` 只等那個編號的回答，task 都留在 queue 裡；沒登記的、thread 不在了、或 `give_up` 照使用的人的狀態說放棄時回 `None`，放棄的編號拿掉。`post_reply` 交回答：只留給登記了、還沒有回答的呼叫，其他的（放棄了的、沒送出的、第二個、沒人問的）交還給呼叫的人（`Ok(Some(reply))`），表裡不留：同一種訊息也可能是非同步的請求的（renderer 的 `RequestFailed`），交還的由呼叫的人排成 task，其他的丟掉。這張表（`sequence_manager/sync_replies.rs`）由 `crates/protocol/tla/Requests.tla` 描述，改它要一起看模型（`sanity.py tla`）。
+- **檢查丟掉的 task**：`has_lost_task(due)` 給 debug build 在要等待之前用：沒有 task、`due` 卻說別處有工作早就到期了，就是代表它的 task 丟了。問完 `due` 之後再看一次 queue：thread 在兩次之間被搶走時，剛到期的延後 task 這時才排進來，它沒有丟。
 - **`close`**：擁有它的 thread 不在了：queue 清掉，之後 post 回 `Closed`。
 
 ## `ScopedTempDir`
@@ -127,7 +128,7 @@ binding 呼叫的計數（`census` feature，預設關）：`count(Kind)` 記這
 
 ## 測試
 
-`budget` 的單元測試窮舉五步以內的記帳、加量、還（數量在上限附近），每一步對照一個簡單的模型（每一筆記了多少、合計、最多），另外讓八條 thread 同時記帳和還（任何時候都不超過上限，最後歸 0）。`sequence_manager` 的單元測試用兩個 queue、加一個低優先權的 queue 的小 `Spec`：順序、優先權（低的讓給其他 queue 晚 post 的 task、只擋到期的、延後的到期後還是低的）、延後的 task 取的時候才排、照給的時刻取、等待、同步等回答、`take_matching` 和 `put_back`、`post_with`、`close`。`ScopedTempDir` 的單元測試：每個是新的、空的，drop 和 panic 時連同裡面的東西刪掉，同名的已經在時跳過、不動它，建不了時回錯誤。
+`budget` 的單元測試窮舉五步以內的記帳、加量、還（數量在上限附近），每一步對照一個簡單的模型（每一筆記了多少、合計、最多），另外讓八條 thread 同時記帳和還（任何時候都不超過上限，最後歸 0）。`sequence_manager` 的單元測試用兩個 queue、加一個低優先權的 queue 的小 `Spec`：順序、優先權（低的讓給其他 queue 晚 post 的 task、只擋到期的、延後的到期後還是低的）、延後的 task 取的時候才排、照給的時刻取、等待、同步等回答、`take_matching` 和 `put_back`、`post_with`、丟掉的 task、`close`。`ScopedTempDir` 的單元測試：每個是新的、空的，drop 和 panic 時連同裡面的東西刪掉，同名的已經在時跳過、不動它，建不了時回錯誤。
 
 ```sh
 cargo test -p base

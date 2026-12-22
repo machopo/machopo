@@ -1143,6 +1143,13 @@ impl MainThreadScheduler {
         self.state.has_task(|queue| queues.has(queue))
     }
 
+    /// Whether work `due` says was due has no task here to run it
+    /// (`SequenceManager::has_lost_task`).
+    #[cfg(debug_assertions)]
+    pub(crate) fn has_lost_task(&self, due: impl FnOnce() -> bool) -> bool {
+        self.state.has_lost_task(due)
+    }
+
     /// The engine's (`ScriptEngine::set_devtools_queue`): the first one given.
     pub(crate) fn set_port_bridge(self: &Arc<Self>, bridge: Arc<crate::port_bridge::PortBridge>) {
         bridge.set_scheduler(Arc::downgrade(self));

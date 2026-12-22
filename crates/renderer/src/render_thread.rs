@@ -1684,13 +1684,12 @@ impl RenderThread {
 
     #[cfg(debug_assertions)]
     fn assert_no_dom_task_lost(&mut self) {
-        if self.thread.scheduler.has_task(TaskQueues::ALL) {
-            return;
-        }
-        let lost = self
-            .engine
-            .as_mut()
-            .is_some_and(|engine| engine.has_dom_task_due_for(5.0));
+        let engine = &mut self.engine;
+        let lost = self.thread.scheduler.has_lost_task(|| {
+            engine
+                .as_mut()
+                .is_some_and(|engine| engine.has_dom_task_due_for(5.0))
+        });
         assert!(
             !lost,
             "a task of the DOM's is due with nothing in the scheduler to run it"
