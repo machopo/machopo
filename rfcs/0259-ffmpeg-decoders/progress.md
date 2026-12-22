@@ -9,21 +9,19 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1a fork 的內容在本機寫好，Windows 上跑過 | ✅ | 2026-12-22 |
-| 1b 推到 `machopo/grempreg`，CI 編四份，第一個 release | 🚧 推上去了；Windows、Linux、找錯用的在 CI 上編過、解碼正確。macOS 編得過，停在打包，修好了還沒在 CI 上跑過；release 之前要再確認 | |
+| 1b 推到 `machopo/grempreg`，CI 編四份，第一個 release | ✅（`machopo-v9.1-1`） | 2026-12-22 |
 | 2 crate | 還沒開始，在 macOS 上做（下面的「接著做」） | |
 | 3 fuzz 和升級 | 還沒開始 | |
 
 ## 接著做：第 2 步，在 macOS 上
 
-2026-12-22 在 Windows 上寫的，下面的 macOS 指令都還沒有試過。
+2026-12-22 在 Windows 上寫的。`build.py` 在 CI 的 macOS 上跑過；下面其他的 macOS 指令都還沒有試過。
 
-**準備**
+**準備**：machopo 換到 `0259` branch。FFmpeg 用 release `machopo-v9.1-1` 的，不用自己編。
 
-1. machopo 換到 `0259` branch。`grempreg` 放在它旁邊的 `third_party`：`git clone -b machopo git@github.com:machopo/grempreg.git ../third_party/grempreg`（約 455 MB；只要編的話加 `--depth 1`）。要有「don't link macOS frameworks that nothing here uses」那個 commit，沒有就是還沒從 Windows 推上來。
-2. Xcode 的 command line tools、Python 3.10 以上、`cargo install bindgen-cli --version 0.73.2 --locked`。
-3. 在 `grempreg` 跑 `python3 machopo/build.py`。最後要印出四行「the same as ffmpeg's」或「within … of ffmpeg's」。過了就把結果記進 1b，`machopo/out/grempreg-aarch64-apple-darwin/` 就是第 2 步要用的函式庫；沒過先修它。
+要改綁定的函式或編譯的設定時才需要 fork：`git clone -b machopo git@github.com:machopo/grempreg.git ../third_party/grempreg`（約 455 MB；只要編的話加 `--depth 1`）、Xcode 的 command line tools、Python 3.10 以上、`cargo install bindgen-cli --version 0.73.2 --locked`，再跑 `python3 machopo/build.py`。用環境變數指到 `machopo/out/grempreg-aarch64-apple-darwin/` 試，確定了再推新的 tag（`machopo-v9.1-2`）。
 
-**寫 `crates/media_ffmpeg`**：`README.md` 的「machopo 的 crate」、「測試」和第 8 到 13 條。還沒有 release，先用環境變數指到上面那個資料夾；下載的部分照樣寫，用本機的檔案測。
+**寫 `crates/media_ffmpeg`**：`README.md` 的「machopo 的 crate」、「測試」和第 8 到 13 條。雜湊用下面 1b 的表。
 
 - 怎麼呼叫 FFmpeg，看 `grempreg` 的 `machopo/smoke.rs`（建立、送封包、收畫面、釋放）；綁定的 `GREMPREG_` 開頭的常數是錯誤碼和版本號。
 - 整張的 pixel 上限交給 FFmpeg 的 `max_pixels`，它在配置之前檢查；每一邊的上限它不管，要自己看。
@@ -33,7 +31,6 @@
 **之後**
 
 - 回 Windows：在 renderer 的 sandbox 裡真的解一張（`bcrypt.dll` 載入得了嗎），跑 crate 的測試。Linux 由 CI 跑。
-- 四份都在 CI 上編過，才能發 release；發了 release，第 2 步才能 merge 回 `main`，因為 machopo 的 CI 和其他人的電腦都從那裡下載。
 - 做 `<audio>` 的人要知道的：聲音包含開頭多出來的 sample，要自己丟（第 11 條）；`canPlayType` 只能對試過的格式說「可以」。
 
 ## 驗收
@@ -65,11 +62,21 @@
   | Windows x86-64 | `clang-cl` 19.1.5、NASM 3.02 | 2.7 MB | 過 |
   | Linux x86-64 | clang 15.0.7、NASM 2.15.05 | 2.2 MB | 過 |
   | Linux x86-64，找錯用 | clang 15.0.7，沒有組合語言 | 13.9 MB | 過 |
-  | macOS arm64 | | | 沒有跑：GitHub 的機器不夠，15 分鐘沒排到就取消了 |
+  | macOS arm64 | | | 沒有跑：GitHub 的機器不夠，15 分鐘沒排到就取消了（第三次才過，見下面） |
 
 - 第二次（https://github.com/machopo/grempreg/actions/runs/51044769598）：前三份一樣通過；macOS 還是沒排到，取消了。
-- 同一次重跑 macOS（Xcode 16.4，Apple clang 17.0.0）：`configure`、組合語言的檢查和 `make` 都過，停在打包。`configure` 只要 SDK 有 `CoreFoundation`、`CoreMedia`、`CoreVideo` 就叫 `libavutil` 連結它們，`build.py` 不認得 framework，照設計停下來。只有硬體解碼的檔案用得到，那些沒有編進去，所以改成略過這三個；解碼檢查連結時不帶它們，真的有東西用到就會失敗。Windows 上重新打包、檢查過，macOS 上還沒跑。
+- 同一次重跑 macOS（Xcode 16.4，Apple clang 17.0.0）：`configure`、組合語言的檢查和 `make` 都過，停在打包。`configure` 只要 SDK 有 `CoreFoundation`、`CoreMedia`、`CoreVideo` 就叫 `libavutil` 連結它們，`build.py` 不認得 framework，照設計停下來。只有硬體解碼的檔案用得到，那些沒有編進去，所以改成略過這三個；解碼檢查連結時不帶它們，真的有東西用到就會失敗。Windows 上重新打包、檢查過。
+- 第三次，帶著這個修正（https://github.com/machopo/grempreg/actions/runs/51052394454，`3ac2f082e0`）：四份都過，收集四份、算雜湊的那一步也過。macOS 的壓縮檔 1.9 MB，解碼檢查和其他平台一樣（影像相同，聲音差 0.5 階以內），要連結的只有 `pthread` 和 `m`。
 
 - 第一次推送帶著 FFmpeg 的整個歷史（約 12.8 萬個 commit），GitHub 沒有登記 workflow，再推一個 commit 才出現。
 - 第二次的 Windows 那一份下載下來，用試編時的程式（1080p、240 張；20 秒的聲音）連同它的綁定連起來：H.264、VP9 的 MD5 和 AAC、Opus 的每個 sample 都和試編時相同；輪流量的速度也一樣（H.264 單執行緒約 346 fps，VP9 約 295 fps）。
-- 還沒做的：macOS 的打包和解碼檢查；收集四份、算雜湊的那一步；release。
+- 第一個 release：https://github.com/machopo/grempreg/releases/tag/machopo-v9.1-1（`3ac2f082e0`）。用 `curl` 從公開的網址下載四份，雜湊和 CI 算的相同，內容齊全（函式庫、綁定、授權、編譯的紀錄）；Windows 那一份在這台上再解一次，過。
+
+  | 檔案 | SHA-256 |
+  | --- | --- |
+  | `grempreg-x86_64-pc-windows-msvc.tar.gz` | `b6fb9d51cb6d29cbb3fd898ca323f976f4aa954985a89d26aa44e222935dba39` |
+  | `grempreg-aarch64-apple-darwin.tar.gz` | `0b716692f1b1b351329cce4ee0d27638fef19d0340bdc382f287bb923ef05e1c` |
+  | `grempreg-x86_64-unknown-linux-gnu.tar.gz` | `ff2ab2637c7abc676eab574aeb84f6213488cdd4b8f92f2e772537d42281281f` |
+  | `grempreg-x86_64-unknown-linux-gnu-fuzz.tar.gz` | `49893288efef4fa25fa871788a6727819fe04d36b0ace60b6f2b80645fb6bc6f` |
+
+- 找到、還沒改的：Linux 的兩份在 `link.txt` 列了 `atomic`，但是沒有東西用到它（函式庫裡沒有 `__atomic_` 的符號，`configure` 找得到就列）。沒有裝 `libatomic` 的 Linux 會連結失敗。下一個 release 在 `build.py` 裡和沒用到的 framework 一樣略過；在那之前 `build.rs` 不要連結它。
