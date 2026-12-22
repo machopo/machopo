@@ -10,17 +10,17 @@
 | --- | --- | --- |
 | 1a fork 的內容在本機寫好，Windows 上跑過 | ✅ | 2026-12-22 |
 | 1b 推到 `machopo/grempreg`，CI 編四份，第一個 release | ✅（`machopo-v9.1-1`） | 2026-12-22 |
-| 2 crate | macOS 和 Linux（CI）上過了；Windows 還沒跑（下面的「接著做」） | |
+| 2 crate | ✅（三個平台都過） | 2026-12-22 |
 | 3a fuzz | ✅ | 2026-12-22 |
 | 3b 升級 | 寫好了；`ffmpeg-release` 還沒在 CI 上跑過 | |
 
 ## 接著做
 
-1. 下一個 `grempreg` 的 release（升級 FFmpeg 時）一起改的：
-   - `link.txt` 不列 Linux 用不到的 `atomic`（下面 1b 的最後）；之後 `build/prebuilt.rs` 可以拿掉略過它的那一段。
-   - `bindings.h` 加 `AV_CODEC_FLAG_UNALIGNED`（它是帶轉型的巨集，`bindgen` 不產生）；之後拿掉 `src/ffi.rs` 自己寫的。
-   - 看新版有沒有 `a08f7b803e`（H.264 多條執行緒會卡死的修正，9.1 沒有；我們碰不碰得到還沒試），和 `ffmpeg_still_draws_into_a_field_given_out_alone` 有沒有開始失敗（第 14 條的 bug 修好了）。
-2. Windows 上跑：`cargo test -p media_ffmpeg` 和 `cargo test -p shell --test it renderer_sandbox`。要看的是 `a_video_is_decoded_in_the_sandbox`：`machopo` 現在靜態地匯入 `bcrypt.dll`，renderer 的 sandbox 載入得了嗎。
+下一個 `grempreg` 的 release（升級 FFmpeg 時）一起改的：
+
+- `link.txt` 不列 Linux 用不到的 `atomic`（下面 1b 的最後）；之後 `build/prebuilt.rs` 可以拿掉略過它的那一段。
+- `bindings.h` 加 `AV_CODEC_FLAG_UNALIGNED`（它是帶轉型的巨集，`bindgen` 不產生）；之後拿掉 `src/ffi.rs` 自己寫的。
+- 看新版有沒有 `a08f7b803e`（H.264 多條執行緒會卡死的修正，9.1 沒有；我們碰不碰得到還沒試），和 `ffmpeg_still_draws_into_a_field_given_out_alone` 有沒有開始失敗（第 14 條的 bug 修好了）。
 
 做 `<audio>` 的人要知道的：聲音包含開頭多出來的 sample，要自己丟（第 11 條）；`canPlayType` 只能對試過的格式說「可以」；MP4 的 Opus 的 `dOps` 要先轉成 `OpusHead`。
 
@@ -38,7 +38,7 @@
 | 交出去的畫面不會再變，除了已知的那一種（第 14 條） | `cargo test -p media_ffmpeg --test it h264_fields::` |
 | 改壞的封包 | `cargo test -p media_ffmpeg --test it bad_data::` |
 | 怪的 `AVFrame`、授權是 LGPL 2.1、版本號和綁定一致 | `cargo test -p media_ffmpeg --lib` |
-| 在 renderer 的 sandbox 裡真的解一段 | `cargo test -p shell --test it renderer_sandbox` 的 `a_video_is_decoded_in_the_sandbox`（macOS、Linux 上過了） |
+| 在 renderer 的 sandbox 裡真的解一段 | `cargo test -p shell --test it renderer_sandbox` 的 `a_video_is_decoded_in_the_sandbox`（三個平台都過了） |
 | 四個 fuzzer 跑得起來、抓得到放進去的 bug；每天的 CI 跑 | `python3 scripts/test.py media_ffmpeg fuzz`；`nightly.yml` 的 `media-fuzz` |
 | 更新雜湊只要一個指令；FFmpeg 出了新的修正版時會知道 | `python3 scripts/ci_ffmpeg_test.py`；`python3 scripts/ci.py ffmpeg --check`（`nightly.yml` 的 `ffmpeg-release`） |
 
@@ -90,6 +90,7 @@
   - 畫面超過 `max_pixels` 時，VP9 說「不支援」，H.264 只說「資料壞了」（`h264_decode_frame` 把裡面的錯誤都換成同一個）。`VideoDecoder` 自己比對串流說的大小，第 10 條要的「不支援」才成立。
   - 綁定沒有 `AV_CODEC_FLAG_UNALIGNED`；沒有設它時，從左邊裁掉的寬度會被取整，畫面偏掉。
 - Linux：CI 在 `47022d2d` 上跑 `cargo test --workspace`，9031 個全部通過，包含 `a_video_is_decoded_in_the_sandbox`。
+- Windows 11（i9-13900K，debug，`eda1f8a7`）：`cargo test -p media_ffmpeg` 57 個、`cargo test -p shell --test it renderer_sandbox` 14 個，全部通過；沒有跑整個 workspace。`machopo.exe` 靜態地匯入 `bcrypt.dll`（看過它的匯入表），`a_video_is_decoded_in_the_sandbox` 過了：renderer 的 sandbox 載入得了它。
 - 裁切的樣本另外驗證：同一段不裁切、解出來之後用手裁，雜湊相同。
 - HE-AAC 的兩版用 `afconvert` 做得出來，`ffmpeg` 和 `media_ffmpeg` 都當成 48 kHz、兩聲道。
 - mutation test（`mutants.toml`，用 release 的 FFmpeg）：60 條，59 條抓到、1 條卡住（開不成的解碼器照樣當成解碼器：等不到「沒有了」，60 秒後結束，算抓到）。第一輪 61 條有 9 條沒抓到：5 條補了測試（執行緒數的上下限、封包送完才發現超過上限、剛好在上限的壞封包、壞掉的 frame、FFmpeg 不能印東西）；3 條把程式改簡單就沒有了（多看一次 full range 的格式、每一包之後要記得放掉封包、只關一次 log）；1 條是等價的（`finish` 送空的封包和送 null 對 FFmpeg 一樣），改成「`finish` 什麼都不做」，抓到。
