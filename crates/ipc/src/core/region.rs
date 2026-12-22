@@ -266,10 +266,91 @@ pub unsafe fn bytes<M: Memory + ?Sized>(memory: &M, len: usize) -> &[u8] {
     unsafe { std::slice::from_raw_parts(memory.ptr(), len) }
 }
 
+/// Regions for data too long to have its regions from the same bytes as
+/// the rest (a video's pictures, beside a page's tiles): of one length,
+/// and so many of them, counted apart. A region is never taken back, so
+/// out of one limit whoever asked first could leave the other waiting for
+/// good; and regions of several lengths would add up, where one of these
+/// is as good as another for whatever goes in them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LargeRegions {
+    /// How long each is: a length regions are made at ([`class_len`]).
+    pub len: usize,
+    /// The most of them there are.
+    pub count: usize,
+}
+
+/// What limits the regions of a length: see [`Limits::of`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitOf {
+    /// The bytes of all but the large ones together.
+    Bytes,
+    /// How many large ones there are.
+    Large { count: usize },
+}
+
+/// How many regions there may be: so many bytes, and the large ones apart
+/// from those.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub bytes: usize,
+    pub large: Option<LargeRegions>,
+}
+
+impl Limits {
+    /// What a region of `class` bytes (a length they are made at) is
+    /// limited by. `None` for one longer than the large ones, of which
+    /// there are none: whatever is that long and no large region is a
+    /// large region's to hold, so the shortest free region being a large
+    /// one says that no other is free.
+    pub const fn of(&self, class: usize) -> Option<LimitOf> {
+        match self.large {
+            Some(large) if class > large.len => None,
+            Some(large) if class == large.len => Some(LimitOf::Large { count: large.count }),
+            _ => Some(LimitOf::Bytes),
+        }
+    }
+
+    /// Whether a region of `class` bytes could be, with no other there.
+    pub const fn could_have(&self, class: usize) -> bool {
+        match self.of(class) {
+            Some(LimitOf::Bytes) => class <= self.bytes,
+            Some(LimitOf::Large { count }) => count > 0,
+            None => false,
+        }
+    }
+}
+
+/// How much has been given out of [`Limits`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Given {
+    pub bytes: usize,
+    pub large: usize,
+}
+
+impl Given {
+    /// This and a region of `class` bytes more, `None` when that is past
+    /// `limits`.
+    pub fn and(self, class: usize, limits: &Limits) -> Option<Self> {
+        match limits.of(class)? {
+            LimitOf::Bytes => admits(self.bytes, limits.bytes, class).then(|| Self {
+                bytes: self.bytes.saturating_add(class),
+                ..self
+            }),
+            LimitOf::Large { count } => (self.large < count).then(|| Self {
+                large: self.large.saturating_add(1),
+                ..self
+            }),
+        }
+    }
+}
+
 /// The regions this end writes large data into (the sending half of
 /// Chromium's `BigBuffer`, with the regions kept): each holds one piece of
 /// data at a time, and is written again only once the peer said it had
-/// read it, or whoever took it gave it back.
+/// read it, or whoever took it gave it back. What would fit a shorter
+/// region never goes in a large one ([`LargeRegions`]): those are for what
+/// fits no other.
 pub struct Pool<M> {
     /// What the search reads; `regions[i]` is slot `i`'s.
     slots: Vec<Slot>,
@@ -278,19 +359,28 @@ pub struct Pool<M> {
     /// ([`Pool::take`]). The peer hasn't heard of what is in it, so it
     /// isn't the peer's to say it was read.
     held: Vec<bool>,
-    total: usize,
-    limit: usize,
+    given: Given,
+    limits: Limits,
 }
 
 impl<M: Memory> Pool<M> {
-    /// A pool that holds `limit` bytes of regions at most.
+    /// A pool that holds `limit` bytes of regions at most, none of them
+    /// large.
     pub const fn new(limit: usize) -> Self {
+        Self::with_limits(Limits {
+            bytes: limit,
+            large: None,
+        })
+    }
+
+    /// A pool that holds what `limits` lets it.
+    pub const fn with_limits(limits: Limits) -> Self {
         Self {
             slots: Vec::new(),
             regions: Vec::new(),
             held: Vec::new(),
-            total: 0,
-            limit,
+            given: Given { bytes: 0, large: 0 },
+            limits,
         }
     }
 
@@ -307,19 +397,36 @@ impl<M: Memory> Pool<M> {
         if class_len(len) != Some(len) {
             return Err(AddError::NotAClass);
         }
-        if !admits(self.total, self.limit, len) {
+        let Some(given) = self.given.and(len, &self.limits) else {
             return Err(AddError::OverLimit);
-        }
-        self.total = self.total.saturating_add(len);
+        };
+        self.given = given;
         self.slots.push(Slot { len, out: false });
         self.regions.push((number, memory));
         self.held.push(false);
         Ok(())
     }
 
-    /// The bytes of regions held.
+    /// The bytes of regions held, the large ones' too.
     pub const fn total(&self) -> usize {
-        self.total
+        match self.limits.large {
+            Some(large) => self
+                .given
+                .bytes
+                .saturating_add(self.given.large.saturating_mul(large.len)),
+            None => self.given.bytes,
+        }
+    }
+
+    /// The slot `len` bytes go in: the shortest free one that holds them,
+    /// but not a large one that is for longer data than that.
+    fn fit(&self, len: usize) -> Option<usize> {
+        let i = best_fit(&self.slots, len)?;
+        let slot = self.slots.get(i)?;
+        match self.limits.of(slot.len)? {
+            LimitOf::Large { .. } if class_len(len) != Some(slot.len) => None,
+            _ => Some(i),
+        }
     }
 
     /// A free region of `len` bytes or more, the shortest there is, now
@@ -333,7 +440,7 @@ impl<M: Memory> Pool<M> {
 
     /// `take`, with the region's length.
     fn take_with_len(&mut self, len: usize) -> Option<(u32, usize)> {
-        let i = best_fit(&self.slots, len)?;
+        let i = self.fit(len)?;
         let slot = self.slots.get_mut(i)?;
         slot.out = true;
         let len = slot.len;
@@ -379,12 +486,13 @@ impl<M: Memory> Pool<M> {
     /// `bytes` copied into a free region, now out: its number. `None` when
     /// no free one is long enough.
     pub fn put(&mut self, bytes: &[u8]) -> Option<u32> {
-        let i = best_fit(&self.slots, bytes.len())?;
+        let i = self.fit(bytes.len())?;
         let _copy = crate::trace::copy_span!("ipc::CopyToRegion", bytes.len());
         let (number, memory) = self.regions.get(i)?;
         debug_assert!(bytes.len() <= memory.len());
-        // SAFETY: `best_fit` returns a slot whose length, the region's, is
-        // at least `bytes.len()` (proved), and the region is writable for
+        // SAFETY: `fit` returns what `best_fit` does or nothing: a slot
+        // whose length, the region's, is at least `bytes.len()` (proved),
+        // and the region is writable for
         // its length; `bytes` is this process's own memory, apart from it.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), memory.ptr(), bytes.len()) };
         self.slots.get_mut(i)?.out = true;
@@ -399,12 +507,13 @@ impl<M: Memory> Pool<M> {
         if len > source.len() {
             return None;
         }
-        let i = best_fit(&self.slots, len)?;
+        let i = self.fit(len)?;
         let _copy = crate::trace::copy_span!("ipc::CopyToRegion", len);
         let (number, memory) = self.regions.get(i)?;
         debug_assert!(len <= memory.len());
-        // SAFETY: `best_fit` returns a slot whose length, the region's, is
-        // at least `len` (proved), and the region is writable for its
+        // SAFETY: `fit` returns what `best_fit` does or nothing: a slot
+        // whose length, the region's, is at least `len` (proved), and the
+        // region is writable for its
         // length; `len` was checked against `source`'s, which is readable
         // for its length. They are two mappings of two objects (one this
         // end made for itself to write, one a peer writes), so they don't
@@ -472,7 +581,12 @@ impl<M: Memory> Pool<M> {
         }
         let slot = self.slots.swap_remove(i);
         self.held.swap_remove(i);
-        self.total = self.total.saturating_sub(slot.len);
+        match self.limits.of(slot.len) {
+            Some(LimitOf::Large { .. }) => {
+                self.given.large = self.given.large.saturating_sub(1);
+            }
+            _ => self.given.bytes = self.given.bytes.saturating_sub(slot.len),
+        }
         Some(self.regions.swap_remove(i).1)
     }
 
@@ -547,7 +661,7 @@ impl<M: Memory> Rings<M> {
     /// Whether one more ring of `len` bytes is within the limit: what to
     /// ask before making one.
     pub fn admits(&self, len: usize) -> bool {
-        admits(self.pool.total, self.pool.limit, len)
+        self.pool.given.and(len, &self.pool.limits).is_some()
     }
 
     /// The free rings, as (number, length).
@@ -800,6 +914,18 @@ mod tests {
         assert_eq!(pool.put_from(&**source, 10), None);
         assert!(pool.give_back(8));
         assert_eq!(pool.put_from(&**source, 0), Some(8));
+
+        // Nor in a large one, what a shorter would hold.
+        let mut pool = Pool::with_limits(Limits {
+            bytes: 0,
+            large: Some(LargeRegions {
+                len: 128 * KIB,
+                count: 1,
+            }),
+        });
+        pool.add(1, HeapMemory::new(128 * KIB)).unwrap();
+        assert_eq!(pool.put_from(&**source, 64 * KIB), None);
+        assert_eq!(pool.put_from(&**source, 64 * KIB + 1), Some(1));
     }
 
     #[test]
@@ -1116,6 +1242,56 @@ mod tests {
         let mut pool = Pool::new(128 * KIB);
         assert_eq!(pool.add(1, HeapMemory::new(64 * KIB)), Ok(()));
         assert_eq!(pool.add(2, HeapMemory::new(64 * KIB)), Ok(()));
+    }
+
+    /// The large ones are so many, whatever the rest take, and the rest
+    /// are so many bytes, whatever those take; and none is longer than
+    /// they are, though there be bytes for it.
+    #[test]
+    fn large_regions_are_counted_apart() {
+        let limits = Limits {
+            bytes: 256 * KIB,
+            large: Some(LargeRegions {
+                len: 128 * KIB,
+                count: 2,
+            }),
+        };
+        assert!(limits.could_have(64 * KIB));
+        assert!(limits.could_have(128 * KIB));
+        assert!(!limits.could_have(256 * KIB));
+        let mut pool = Pool::with_limits(limits);
+        let add = |pool: &mut Pool<_>, number, len| pool.add(number, HeapMemory::new(len));
+        let over = Err(AddError::OverLimit);
+        assert_eq!(add(&mut pool, 9, 256 * KIB), over);
+        assert_eq!(add(&mut pool, 1, 128 * KIB), Ok(()));
+        assert_eq!(add(&mut pool, 2, 128 * KIB), Ok(()));
+        assert_eq!(add(&mut pool, 9, 128 * KIB), over);
+        for number in 3..=6 {
+            assert_eq!(add(&mut pool, number, 64 * KIB), Ok(()));
+        }
+        assert_eq!(add(&mut pool, 9, 64 * KIB), over);
+        assert_eq!(pool.total(), 512 * KIB);
+        // One that leaves makes room for one of its kind.
+        assert!(pool.remove(1).is_some());
+        assert_eq!(pool.total(), 384 * KIB);
+        assert_eq!(add(&mut pool, 9, 64 * KIB), over);
+        assert_eq!(add(&mut pool, 1, 128 * KIB), Ok(()));
+        assert!(pool.remove(3).is_some());
+        assert_eq!(add(&mut pool, 9, 128 * KIB), over);
+        assert_eq!(add(&mut pool, 3, 64 * KIB), Ok(()));
+        // None of them, and nothing is as long.
+        let none = Limits {
+            large: limits.large.map(|large| LargeRegions { count: 0, ..large }),
+            ..limits
+        };
+        assert!(!none.could_have(128 * KIB));
+        assert!(none.could_have(64 * KIB));
+        let small = Limits {
+            bytes: 64 * KIB,
+            large: None,
+        };
+        assert!(small.could_have(64 * KIB));
+        assert!(!small.could_have(128 * KIB));
     }
 
     #[test]

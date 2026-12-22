@@ -240,6 +240,213 @@ impl ResourceFormat {
     }
 }
 
+/// How the pixels a [`CompositorFrameSinkMsg::CreateSharedImage`] brings are
+/// laid out, and what they are (`viz::SharedImageFormat`, with the color
+/// space of its `SharedImageInfo`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub enum SharedImageFormat {
+    /// [`ResourceFormat::Rgba8Premul`], its rows with nothing between them:
+    /// what a compositor rasters, which a frame draws as a
+    /// [`TransferableResource`].
+    Rgba8Premul,
+    /// A video's picture (`MultiPlaneFormat::kI420`), which a stream shows
+    /// ([`CompositorFrameSinkMsg::SetVideoFrame`]).
+    I420(I420Layout),
+}
+
+impl SharedImageFormat {
+    /// How many bytes the textures of an image of `size` take: what it is
+    /// counted as.
+    pub fn texture_bytes(self, size: Size) -> Option<u64> {
+        match self {
+            Self::Rgba8Premul => u64::try_from(size.checked_byte_size()?).ok(),
+            Self::I420(_) => {
+                let pixels = |size: Size| u64::from(size.width).checked_mul(u64::from(size.height));
+                pixels(size)?.checked_add(pixels(chroma_size(size))?.checked_mul(2)?)
+            }
+        }
+    }
+}
+
+/// Where the three planes of an 8-bit 4:2:0 picture are among the bytes
+/// that came with it, one byte a sample (`viz::SharedImageFormat`'s planes,
+/// and a `media::VideoFrameLayout`'s offset and stride for each). They may
+/// be anywhere apart from each other, with anything between their rows: a
+/// decoder pads its rows, and a GPU copies out of a buffer rows some
+/// multiple of bytes apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct I420Layout {
+    pub y: PlaneLayout,
+    pub u: PlaneLayout,
+    pub v: PlaneLayout,
+    pub color_space: YuvColorSpace,
+}
+
+/// Where a plane's rows are: the first `offset` bytes in, each of the rest
+/// `stride` bytes after the one before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct PlaneLayout {
+    pub offset: u32,
+    pub stride: u32,
+}
+
+impl PlaneLayout {
+    /// The bytes a plane of `size` samples takes, from its first to its
+    /// last (what is after the last row's isn't its); `None` if its rows
+    /// lie over each other, or it has none.
+    fn bytes(self, size: Size) -> Option<std::ops::Range<u64>> {
+        if self.stride < size.width || size.is_empty() {
+            return None;
+        }
+        let start = u64::from(self.offset);
+        let last_row = u64::from(size.height)
+            .checked_sub(1)?
+            .checked_mul(u64::from(self.stride))?;
+        let end = start
+            .checked_add(last_row)?
+            .checked_add(u64::from(size.width))?;
+        Some(start..end)
+    }
+}
+
+/// What a picture's samples stand for (`gfx::ColorSpace`, those machopo
+/// draws): the player settles on one for a picture whose file doesn't say,
+/// or says another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
+pub struct YuvColorSpace {
+    pub matrix: YuvMatrix,
+    pub range: YuvRange,
+}
+
+/// How RGB was made into Y'CbCr (`gfx::ColorSpace::MatrixID`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
+pub enum YuvMatrix {
+    /// Standard definition's (`SMPTE170M`).
+    Bt601,
+    /// High definition's (`BT709`).
+    Bt709,
+}
+
+/// Which of a byte's values the samples take (`gfx::ColorSpace::RangeID`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
+pub enum YuvRange {
+    /// 16 to 235, and 16 to 240 for the color differences (`LIMITED`).
+    Limited,
+    /// All of them (`FULL`).
+    Full,
+}
+
+/// The samples of each color difference in a 4:2:0 picture of `size`: one
+/// for each two by two pixels, and for what is left of them at an odd edge.
+pub const fn chroma_size(size: Size) -> Size {
+    Size::new(size.width.div_ceil(2), size.height.div_ceil(2))
+}
+
+/// What the rows of a buffer a GPU copies into a texture are a multiple of
+/// bytes apart (WebGPU's `bytesPerRow`).
+const GPU_ROW_ALIGNMENT: u32 = 256;
+
+impl I420Layout {
+    /// How a picture of `size` is laid out by whoever writes it for Viz,
+    /// and how many bytes that is, [`MAX_VIDEO_IMAGE_BYTES`] at most: its
+    /// planes one after the other, their rows as far apart as a GPU copies
+    /// them, or, where that is too long (a picture tall and narrow), with
+    /// nothing between them. `None` for a size no video has
+    /// ([`is_video_size`]).
+    pub fn for_size(size: Size, color_space: YuvColorSpace) -> Option<(Self, usize)> {
+        if !is_video_size(size) {
+            return None;
+        }
+        Self::with_row_alignment(size, color_space, GPU_ROW_ALIGNMENT)
+            .or_else(|| Self::with_row_alignment(size, color_space, 1))
+    }
+
+    fn with_row_alignment(
+        size: Size,
+        color_space: YuvColorSpace,
+        alignment: u32,
+    ) -> Option<(Self, usize)> {
+        let mut end = 0_u32;
+        let mut place = |size: Size| {
+            let stride = size.width.checked_next_multiple_of(alignment)?;
+            let offset = end;
+            end = offset.checked_add(stride.checked_mul(size.height)?)?;
+            Some(PlaneLayout { offset, stride })
+        };
+        let chroma = chroma_size(size);
+        let layout = Self {
+            y: place(size)?,
+            u: place(chroma)?,
+            v: place(chroma)?,
+            color_space,
+        };
+        let len = usize::try_from(end).ok()?;
+        (len <= MAX_VIDEO_IMAGE_BYTES).then_some((layout, len))
+    }
+
+    /// Each plane, and how many samples a picture of `size` has in it.
+    pub const fn planes(&self, size: Size) -> [(PlaneLayout, Size); 3] {
+        let chroma = chroma_size(size);
+        [(self.y, size), (self.u, chroma), (self.v, chroma)]
+    }
+
+    /// Whether they are the planes of a picture of `size` among `bytes`
+    /// bytes: each whole, and none where another is.
+    fn fits(&self, size: Size, bytes: usize) -> bool {
+        let Ok(bytes) = u64::try_from(bytes) else {
+            return false;
+        };
+        let [y, u, v] = self.planes(size).map(|(plane, size)| plane.bytes(size));
+        let (Some(y), Some(u), Some(v)) = (y, u, v) else {
+            return false;
+        };
+        let apart = |a: &std::ops::Range<u64>, b: &std::ops::Range<u64>| {
+            a.end <= b.start || b.end <= a.start
+        };
+        [&y, &u, &v].iter().all(|plane| plane.end <= bytes)
+            && apart(&y, &u)
+            && apart(&y, &v)
+            && apart(&u, &v)
+    }
+}
+
+/// The most bytes a video's picture is written in, and how long each region
+/// of shared memory for one is (`crate::frame_sink_channel`): all are as
+/// long, whatever the picture's size, so that a video that changes size
+/// writes into those it has.
+pub const MAX_VIDEO_IMAGE_BYTES: usize = 16 << 20;
+
+/// The most pixels a video's picture has, few enough to fit in
+/// [`MAX_VIDEO_IMAGE_BYTES`]: 4K, lying or standing.
+pub const MAX_VIDEO_PIXELS: u32 = 4096 * 2304;
+
+/// Whether Viz takes a video's picture of `size`: some, no side past
+/// [`MAX_TEXTURE_SIZE`], and no more than [`MAX_VIDEO_PIXELS`].
+pub fn is_video_size(size: Size) -> bool {
+    !size.is_empty()
+        && size.width <= MAX_TEXTURE_SIZE
+        && size.height <= MAX_TEXTURE_SIZE
+        && size
+            .width
+            .checked_mul(size.height)
+            .is_some_and(|pixels| pixels <= MAX_VIDEO_PIXELS)
+}
+
+/// A video on a page, as its frame sink's client numbers it (Firefox's
+/// `ImageContainer`'s `AsyncImagePipeline`; Chromium's video has a frame
+/// sink of its own): the page's frames say where it is
+/// ([`Material::Video`]), and its player which picture it shows
+/// ([`CompositorFrameSinkMsg::SetVideoFrame`]), without a new frame of the
+/// page's. A sink's streams are its own: another's of the same number is
+/// another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
+pub struct VideoStreamId(pub u64);
+
+/// The most videos a frame sink has pictures of in Viz, and the most a
+/// frame draws: more than a page plays at once (Chromium lets one have a
+/// thousand players).
+pub const MAX_VIDEO_STREAMS: usize = 1024;
+
 /// `gpu::Mailbox`: names a [`SharedImage`] across threads (and, once the
 /// renderer is its own process, processes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
@@ -363,6 +570,16 @@ pub enum Material {
     /// quad shows what the pass drew there, moved by its shared state as
     /// any quad's content is.
     RenderPass { render_pass_id: RenderPassId },
+    /// The picture `stream` shows as Viz draws the frame, or nothing while
+    /// it has none (Chromium's video is a `SurfaceDrawQuad`, or a
+    /// `TextureDrawQuad` of a multi-planar image): bilinearly, `uv_rect` of
+    /// it over the quad. That is a part of the whole picture, whose sides
+    /// are 1, not so many texels: a stream's next picture may be another
+    /// size, and shows in the same place.
+    Video {
+        stream: VideoStreamId,
+        uv_rect: RectF,
+    },
 }
 
 /// `viz::DrawQuad`. `rect` is in its layer's content space, which its
@@ -723,6 +940,23 @@ pub const TILE_IMAGES_PER_PROCESS: usize = SHARED_IMAGES_PER_CLIENT / 2;
 // only while it keeps to half of it.
 const _: () = assert!(TILE_IMAGES_PER_PROCESS.saturating_mul(2) <= SHARED_IMAGES_PER_CLIENT);
 
+/// The bytes of its videos' pictures Viz takes of a client process.
+pub const VIDEO_MEMORY_PER_CLIENT: u64 = 512 << 20;
+
+/// The bytes of its videos' pictures a renderer process keeps in Viz, all
+/// its local roots together: past it, a picture more isn't made, and its
+/// video shows the one it has. Half of what Viz takes, as its tile memory
+/// is: a process past Viz's limit is ended.
+pub const VIDEO_MEMORY_PER_PROCESS: u64 = VIDEO_MEMORY_PER_CLIENT / 2;
+
+/// The most pictures of videos a renderer process keeps, however small:
+/// with its tiles, still no more than Viz takes.
+pub const VIDEO_IMAGES_PER_PROCESS: usize = SHARED_IMAGES_PER_CLIENT / 4;
+
+const _: () = assert!(
+    TILE_IMAGES_PER_PROCESS.saturating_add(VIDEO_IMAGES_PER_PROCESS) <= SHARED_IMAGES_PER_CLIENT
+);
+
 /// How much of the GPU's memory Viz lets clients' shared images take
 /// (cc's limits, a renderer's own, held once more where the GPU is: in
 /// Chromium a GPU process out of memory ends, and the browser starts
@@ -730,9 +964,13 @@ const _: () = assert!(TILE_IMAGES_PER_PROCESS.saturating_mul(2) <= SHARED_IMAGES
 /// isn't made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct SharedImageLimits {
-    /// The bytes of a client process's images, all its frame sinks'.
+    /// The bytes of a client process's images, all its frame sinks', but
+    /// its videos'.
     pub bytes_per_client: u64,
-    /// How many a client process has.
+    /// The bytes of its videos' pictures, apart from the rest, so that
+    /// neither a page's tiles nor its videos leave the other without.
+    pub video_bytes_per_client: u64,
+    /// How many a client process has, videos' among them.
     pub images_per_client: usize,
     /// The bytes of every client's together.
     pub bytes: u64,
@@ -744,6 +982,7 @@ impl Default for SharedImageLimits {
     fn default() -> Self {
         Self {
             bytes_per_client: DEFAULT_TILE_MEMORY_LIMIT.saturating_mul(2),
+            video_bytes_per_client: VIDEO_MEMORY_PER_CLIENT,
             images_per_client: SHARED_IMAGES_PER_CLIENT,
             bytes: u64::MAX,
         }
@@ -822,8 +1061,10 @@ pub enum InvalidFrameSinkMsg {
     /// drawing itself).
     RenderPassNotDrawnBefore,
     /// A `CreateSharedImage` of no size, or pixels that aren't those of a
-    /// texture of its size Viz can make.
+    /// texture of its size Viz can make, or of a video's picture of it.
     SharedImagePixels,
+    /// More than [`MAX_VIDEO_STREAMS`] quads of videos in all the passes.
+    TooManyVideos,
     /// A `HitTestRegionList` exceeding [`MAX_HIT_TEST_REGIONS`], containing
     /// unknown flags, or containing non-finite or negative-size geometry.
     HitTestRegions,
@@ -917,6 +1158,7 @@ impl CompositorFrame {
         // The passes before the one being looked at: what its quads may
         // draw.
         let mut drawn = std::collections::HashSet::with_capacity(self.render_pass_list.len());
+        let mut videos = 0_usize;
         for pass in &self.render_pass_list {
             for quad in &pass.quad_list {
                 if quad.shared_quad_state >= pass.shared_quad_state_list.len() {
@@ -940,6 +1182,14 @@ impl CompositorFrame {
                         }
                         if !surface_range.is_valid() {
                             return Err(InvalidFrameSinkMsg::InvalidSurfaceRange);
+                        }
+                    }
+                    // One of a stream Viz has no picture of draws nothing,
+                    // as one whose player has sent none yet.
+                    Material::Video { .. } => {
+                        videos = videos.saturating_add(1);
+                        if videos > MAX_VIDEO_STREAMS {
+                            return Err(InvalidFrameSinkMsg::TooManyVideos);
                         }
                     }
                 }
@@ -1033,9 +1283,10 @@ pub enum CompositorFrameSinkMsg {
     DidNotProduceFrame,
     /// Pixels to put on the GPU as the shared image `mailbox`, a number of
     /// the client's own (`SharedImageInterface::CreateSharedImage` with
-    /// pixels; Chromium's client makes the mailbox too): tightly packed
-    /// RGBA, premultiplied, `size` of them. Sent as soon as they are drawn,
-    /// before the frame that shows them, which names the mailbox alone; the
+    /// pixels; Chromium's client makes the mailbox too): `size` of them, a
+    /// tile's or a video's picture's, as `format` says. Sent as soon as
+    /// they are drawn (or decoded), before the frame that shows them, which
+    /// names the mailbox alone, or the stream's message that does; the
     /// channel keeps the two in order, so there are no sync tokens. Viz
     /// hands the buffer back once the pixels are on the GPU
     /// ([`CompositorFrameSinkClientMsg::SharedImagePixelsReturned`]): the client draws its next
@@ -1044,35 +1295,68 @@ pub enum CompositorFrameSinkMsg {
     /// region of the channel's it drew in from a process of its own
     /// (which is its to draw in again when Viz lets the pixels go). From a
     /// process of its own they are never in the message, and are a tile's
-    /// at most ([`MAX_SHARED_IMAGE_BYTES`]): a client waits for a region
+    /// at most ([`MAX_SHARED_IMAGE_BYTES`]), or a video's picture's
+    /// ([`MAX_VIDEO_IMAGE_BYTES`]): a client waits for a region
     /// rather than send them any other way, so what Viz has yet to take of
     /// a renderer's pixels is never more than the regions it was given.
-    /// @boundary size=region(256KiB); retain=viz-surface; auth=sink-grants
+    /// @boundary size=region(16MiB); retain=viz-surface; auth=sink-grants
     CreateSharedImage {
         mailbox: Mailbox,
         size: Size,
+        format: SharedImageFormat,
         pixels: crate::RegionBuffer,
     },
     /// The client is done with the shared image `mailbox`
     /// (`DestroySharedImage`). Viz lets its texture go once no frame it
-    /// holds draws it.
+    /// holds draws it. A stream that shows it shows nothing from then on.
     DestroySharedImage { mailbox: Mailbox },
+    /// The picture the video `stream` shows from now on, wherever the
+    /// client's frames have it (Firefox's `CompositableOperation`'s
+    /// `OpUseTexture`): a shared image of the client's, in
+    /// [`SharedImageFormat::I420`]. `None`: the video is gone, or shows
+    /// nothing. From the video's player, whatever the compositor and the
+    /// page are doing: Viz draws again for it with the page's last frame.
+    /// One naming an image the client has none of leaves the stream as it
+    /// is.
+    SetVideoFrame {
+        stream: VideoStreamId,
+        image: Option<Mailbox>,
+    },
 }
 
 /// The most bytes of pixels a `CreateSharedImage` from a renderer process
-/// has: a tile's (256 by 256, four bytes each), which is all a renderer
-/// makes shared images of. The regions a renderer is given to draw them
-/// in are as long.
+/// has, but a video's picture's ([`MAX_VIDEO_IMAGE_BYTES`]): a tile's (256
+/// by 256, four bytes each), which is all else a renderer makes shared
+/// images of. The regions a renderer is given to draw them in are as long.
 pub const MAX_SHARED_IMAGE_BYTES: usize = 256 * 256 * 4;
 
-/// Whether a `CreateSharedImage` of `size` and `bytes` of pixels from a
-/// renderer process can be right: some size, the pixels of it
-/// ([`pixels_fit`]), and no more than a tile's.
-pub fn check_shared_image(size: Size, bytes: usize) -> Result<(), InvalidFrameSinkMsg> {
-    if size.is_empty() || !pixels_fit(size, bytes) || bytes > MAX_SHARED_IMAGE_BYTES {
-        Err(InvalidFrameSinkMsg::SharedImagePixels)
-    } else {
+/// Whether `bytes` bytes are the pixels of a shared image of `size` and
+/// `format` Viz can make: some size, and those of it ([`pixels_fit`]), or
+/// a video's picture ([`is_video_size`]) with each of its planes among
+/// them.
+pub fn is_shared_image(size: Size, format: SharedImageFormat, bytes: usize) -> bool {
+    match format {
+        SharedImageFormat::Rgba8Premul => !size.is_empty() && pixels_fit(size, bytes),
+        SharedImageFormat::I420(layout) => is_video_size(size) && layout.fits(size, bytes),
+    }
+}
+
+/// Whether a `CreateSharedImage` from a renderer process can be right:
+/// pixels of an image Viz can make ([`is_shared_image`]), no more of them
+/// than a tile's, or than a video's picture is written in.
+pub fn check_shared_image(
+    size: Size,
+    format: SharedImageFormat,
+    bytes: usize,
+) -> Result<(), InvalidFrameSinkMsg> {
+    let most = match format {
+        SharedImageFormat::Rgba8Premul => MAX_SHARED_IMAGE_BYTES,
+        SharedImageFormat::I420(_) => MAX_VIDEO_IMAGE_BYTES,
+    };
+    if is_shared_image(size, format, bytes) && bytes <= most {
         Ok(())
+    } else {
+        Err(InvalidFrameSinkMsg::SharedImagePixels)
     }
 }
 
@@ -1082,10 +1366,17 @@ impl CompositorFrameSinkMsg {
     pub fn check(&self, may_embed: bool) -> Result<(), InvalidFrameSinkMsg> {
         match self {
             Self::SubmitCompositorFrame { frame, .. } => frame.check(may_embed),
-            Self::CreateSharedImage { size, pixels, .. } => check_shared_image(*size, pixels.len()),
+            Self::CreateSharedImage {
+                size,
+                format,
+                pixels,
+                ..
+            } => check_shared_image(*size, *format, pixels.len()),
             Self::SetNeedsBeginFrame(_)
             | Self::DidNotProduceFrame
-            | Self::DestroySharedImage { .. } => Ok(()),
+            | Self::DestroySharedImage { .. }
+            // Whose image it is, and how many streams there are, Viz knows.
+            | Self::SetVideoFrame { .. } => Ok(()),
         }
     }
 }
@@ -1360,8 +1651,9 @@ pub enum FrameSinkBadMessage {
     /// let the frame's sink embed, or a revocation the frame says it was
     /// drawn after that the browser never made.
     Invalid(InvalidFrameSinkMsg),
-    /// More shared images than it may have, which its compositor, keeping
-    /// to its own tile memory, never asks for.
+    /// More shared images than it may have, or more videos: which its
+    /// compositor, keeping to its own memory for tiles and for videos'
+    /// pictures, never asks for.
     SharedImagesPastLimit,
     /// What it wrote to its channel to the GPU process isn't a message of
     /// that channel's: one that doesn't decode, or for no destination.
@@ -2154,6 +2446,19 @@ mod tests {
             .shared_quad_state_list
             .push(SharedQuadState::default());
         refused(&frame, InvalidFrameSinkMsg::TooManySharedQuadStates);
+
+        // Videos of every pass, together, of one stream or many.
+        let video = Material::Video {
+            stream: VideoStreamId(1),
+            uv_rect: RectF::new(0.0, 0.0, 1.0, 1.0),
+        };
+        let mut frame = page();
+        frame
+            .render_pass_list
+            .insert(0, pass_of(2, 1, vec![quad(0, video); MAX_VIDEO_STREAMS]));
+        assert_eq!(frame.check(false), Ok(()));
+        frame.render_pass_list[1].quad_list.push(quad(0, video));
+        refused(&frame, InvalidFrameSinkMsg::TooManyVideos);
     }
 
     fn wire_len<T: Serialize>(value: &T) -> usize {
@@ -2559,21 +2864,177 @@ mod tests {
             (Size::new(4096, 17), 4096 * 17 * 4),
         ] {
             assert_eq!(
-                check_shared_image(size, bytes),
+                check_shared_image(size, RGBA, bytes),
                 Err(InvalidFrameSinkMsg::SharedImagePixels),
                 "{size:?} {bytes}"
             );
         }
-        assert_eq!(check_shared_image(Size::new(2, 2), 16), Ok(()));
+        assert_eq!(check_shared_image(Size::new(2, 2), RGBA, 16), Ok(()));
         assert_eq!(
-            check_shared_image(Size::new(256, 256), MAX_SHARED_IMAGE_BYTES),
+            check_shared_image(Size::new(256, 256), RGBA, MAX_SHARED_IMAGE_BYTES),
             Ok(())
         );
         assert_eq!(
-            check_shared_image(Size::new(1024, 64), MAX_SHARED_IMAGE_BYTES),
+            check_shared_image(Size::new(1024, 64), RGBA, MAX_SHARED_IMAGE_BYTES),
             Ok(()),
             "a tile's bytes, whatever its shape"
         );
+    }
+
+    const RGBA: SharedImageFormat = SharedImageFormat::Rgba8Premul;
+
+    const HD: YuvColorSpace = YuvColorSpace {
+        matrix: YuvMatrix::Bt709,
+        range: YuvRange::Limited,
+    };
+
+    /// Planes at each (offset, stride).
+    fn planes(y: (u32, u32), u: (u32, u32), v: (u32, u32)) -> I420Layout {
+        let plane = |(offset, stride)| PlaneLayout { offset, stride };
+        I420Layout {
+            y: plane(y),
+            u: plane(u),
+            v: plane(v),
+            color_space: HD,
+        }
+    }
+
+    /// A video's picture is three planes among the bytes that came: each
+    /// whole, rows apart by its width or more, and none over another,
+    /// wherever they are.
+    #[test]
+    fn a_videos_planes_are_among_its_bytes_and_apart() {
+        // 5 by 3: 15 samples of Y, 3 by 2 of U and of V.
+        let size = Size::new(5, 3);
+        let check =
+            |layout, bytes| check_shared_image(size, SharedImageFormat::I420(layout), bytes);
+        let packed = planes((0, 5), (15, 3), (21, 3));
+        for (layout, bytes, what) in [
+            (packed, 27, "nothing between them"),
+            (packed, 40, "more after them"),
+            (planes((12, 5), (0, 3), (6, 3)), 27, "in another order"),
+            // Their last rows end at their widths, whatever the strides.
+            (planes((0, 8), (24, 4), (32, 4)), 39, "rows apart"),
+            (
+                planes((0, 9), (23, 3), (29, 3)),
+                35,
+                "right after a last row",
+            ),
+        ] {
+            assert_eq!(check(layout, bytes), Ok(()), "{what}");
+        }
+        for (layout, bytes, what) in [
+            (packed, 26, "a byte short"),
+            (packed, 0, "none"),
+            (planes((0, 8), (24, 4), (32, 4)), 38, "a last row short"),
+            (planes((12, 5), (0, 3), (6, 3)), 26, "a byte of Y short"),
+            (planes((0, 5), (21, 3), (15, 3)), 26, "a byte of U short"),
+            (planes((0, 4), (15, 3), (21, 3)), 27, "Y's rows overlap"),
+            (planes((0, 5), (15, 2), (21, 3)), 27, "U's rows overlap"),
+            (planes((0, 5), (15, 3), (21, 2)), 27, "V's rows overlap"),
+            (planes((0, 0), (15, 0), (21, 0)), 27, "no rows"),
+            (planes((0, 5), (14, 3), (21, 3)), 27, "U in Y's last byte"),
+            (planes((0, 5), (21, 3), (14, 3)), 27, "V in Y's last byte"),
+            (planes((0, 5), (15, 3), (20, 3)), 27, "V in U's last byte"),
+            (planes((0, 5), (15, 3), (15, 3)), 27, "V where U is"),
+            (planes((1, 5), (0, 3), (21, 3)), 27, "Y in U"),
+            (planes((0, 5), (15, 3), (u32::MAX, 3)), 27, "V far past"),
+            (planes((0, u32::MAX), (15, 3), (21, 3)), 27, "Y past"),
+            (
+                planes((u32::MAX, u32::MAX), (u32::MAX, u32::MAX), (0, 3)),
+                usize::MAX,
+                "numbers as large as they get",
+            ),
+        ] {
+            assert_eq!(
+                check(layout, bytes),
+                Err(InvalidFrameSinkMsg::SharedImagePixels),
+                "{what}"
+            );
+        }
+    }
+
+    /// How large a video's picture is, and how it is laid out for Viz: in
+    /// the bytes there are whatever its shape, as Viz takes it.
+    #[test]
+    fn a_video_is_as_large_as_its_pixels_let_it_be() {
+        let too_large = [
+            Size::new(0, 0),
+            Size::new(0, 8),
+            Size::new(8, 0),
+            Size::new(4096, 2305),
+            Size::new(4097, 2304),
+            Size::new(MAX_TEXTURE_SIZE + 1, 1),
+            Size::new(1, MAX_TEXTURE_SIZE + 1),
+            Size::new(u32::MAX, u32::MAX),
+            Size::new(1 << 16, 1 << 16),
+        ];
+        for size in too_large {
+            assert!(!is_video_size(size), "{size:?}");
+            assert_eq!(I420Layout::for_size(size, HD), None, "{size:?}");
+            // Though its planes be among the bytes and apart, as those of
+            // the ones just past are.
+            let chroma = chroma_size(size);
+            let y = size.width.saturating_mul(size.height);
+            let u = chroma.width.saturating_mul(chroma.height);
+            let layout = planes(
+                (0, size.width),
+                (y, chroma.width),
+                (y.saturating_add(u), chroma.width),
+            );
+            assert_eq!(
+                check_shared_image(size, SharedImageFormat::I420(layout), MAX_VIDEO_IMAGE_BYTES),
+                Err(InvalidFrameSinkMsg::SharedImagePixels),
+                "{size:?}"
+            );
+        }
+        // Every height, with the widest there is at it: the most bytes a
+        // picture of that height takes, and odd sides, widths that pad to
+        // much more, among them.
+        for height in 1..=MAX_TEXTURE_SIZE {
+            let width = (MAX_VIDEO_PIXELS / height).min(MAX_TEXTURE_SIZE);
+            let size = Size::new(width, height);
+            let (layout, bytes) = I420Layout::for_size(size, HD).unwrap();
+            let format = SharedImageFormat::I420(layout);
+            assert_eq!(check_shared_image(size, format, bytes), Ok(()), "{size:?}");
+            let strides = [layout.y.stride, layout.u.stride, layout.v.stride];
+            assert!(
+                strides.iter().all(|stride| stride % 256 == 0)
+                    || strides == [width, width.div_ceil(2), width.div_ceil(2)],
+                "{size:?} {strides:?}"
+            );
+        }
+        // One whose rows aren't padded, as they would take too many bytes.
+        let (layout, bytes) = I420Layout::for_size(Size::new(1537, 6140), HD).unwrap();
+        assert_eq!((layout.y.stride, layout.u.stride), (1537, 769));
+        assert_eq!(bytes, 1537 * 6140 + 2 * 769 * 3070);
+        // One whose are.
+        let (layout, bytes) = I420Layout::for_size(Size::new(1920, 1080), HD).unwrap();
+        assert_eq!((layout.y.stride, layout.u.stride), (2048, 1024));
+        assert_eq!(bytes, 2048 * 1080 + 2 * 1024 * 540);
+        // More bytes than a picture's go in: not one from a renderer.
+        let size = Size::new(16, 16);
+        let (layout, _) = I420Layout::for_size(size, HD).unwrap();
+        let format = SharedImageFormat::I420(layout);
+        let most = MAX_VIDEO_IMAGE_BYTES;
+        assert_eq!(check_shared_image(size, format, most), Ok(()));
+        assert_eq!(
+            check_shared_image(size, format, most + 1),
+            Err(InvalidFrameSinkMsg::SharedImagePixels)
+        );
+    }
+
+    /// An image is counted as what its textures take, not what its bytes
+    /// came in.
+    #[test]
+    fn an_image_is_counted_as_its_textures() {
+        assert_eq!(RGBA.texture_bytes(Size::new(3, 5)), Some(60));
+        assert_eq!(RGBA.texture_bytes(Size::new(u32::MAX, u32::MAX)), None);
+        let (layout, bytes) = I420Layout::for_size(Size::new(5, 3), HD).unwrap();
+        assert_eq!(bytes, 256 * (3 + 2 + 2));
+        let video = SharedImageFormat::I420(layout);
+        assert_eq!(video.texture_bytes(Size::new(5, 3)), Some(15 + 2 * 6));
+        assert_eq!(video.texture_bytes(Size::new(u32::MAX, u32::MAX)), None);
     }
 
     /// A message checks what it carries: a frame, or nothing.
@@ -2585,9 +3046,27 @@ mod tests {
             CompositorFrameSinkMsg::DestroySharedImage {
                 mailbox: Mailbox(1),
             },
+            CompositorFrameSinkMsg::SetVideoFrame {
+                stream: VideoStreamId(1),
+                image: Some(Mailbox(1)),
+            },
         ] {
             assert_eq!(fine.check(false), Ok(()));
         }
+        // A shared image is checked as its format is: these bytes are the
+        // pixels of one and not of the other.
+        let image = |format| CompositorFrameSinkMsg::CreateSharedImage {
+            mailbox: Mailbox(1),
+            size: Size::new(2, 2),
+            format,
+            pixels: ipc::local::writer(6).unwrap().into(),
+        };
+        let video = SharedImageFormat::I420(planes((0, 2), (4, 1), (5, 1)));
+        assert_eq!(image(video).check(false), Ok(()));
+        assert_eq!(
+            image(RGBA).check(false),
+            Err(InvalidFrameSinkMsg::SharedImagePixels)
+        );
         let submitted = |frame| CompositorFrameSinkMsg::SubmitCompositorFrame {
             local_surface_id: LocalSurfaceId::default(),
             frame,

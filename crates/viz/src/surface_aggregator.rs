@@ -19,8 +19,8 @@ use base::SequenceNumber;
 use gfx::{Color, RRectF, RectF, Size, Transform};
 use protocol::viz::{
     BlendMode, CompositorFrame, CompositorRenderPass, DrawQuad, EmbedToken, FilterOperation,
-    FrameSinkId, LocalSurfaceId, Material, RenderPassId, ResourceId, SharedQuadState, SurfaceId,
-    SurfaceRange, TransferableResource,
+    FrameSinkId, LocalSurfaceId, MAX_VIDEO_STREAMS, Mailbox, Material, RenderPassId, ResourceId,
+    SharedQuadState, SurfaceId, SurfaceRange, TransferableResource, VideoStreamId,
 };
 
 use crate::display::SharedImageHandle;
@@ -110,6 +110,76 @@ pub struct SurfaceManager {
     /// Authorized `(parent -> children)` embedding edges
     /// (`FrameSinkManagerImpl::RegisterFrameSinkHierarchy`).
     hierarchy: HashMap<FrameSinkId, HashSet<FrameSinkId>>,
+    /// The pictures the sinks' videos show.
+    pub(crate) videos: VideoStreams,
+}
+
+/// The picture each video of each sink shows, which its client changes
+/// without a new frame (`SetVideoFrame`): what a frame's
+/// [`Material::Video`] draws is looked up here as it is drawn (Firefox's
+/// `AsyncImagePipelineManager`; Chromium's video is a sink of its own, its
+/// latest surface likewise looked up).
+#[derive(Default)]
+pub(crate) struct VideoStreams {
+    by_sink: HashMap<FrameSinkId, HashMap<VideoStreamId, (Mailbox, SharedImageHandle)>>,
+}
+
+/// A sink's stream more than [`MAX_VIDEO_STREAMS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TooManyStreams;
+
+impl VideoStreams {
+    /// `stream` of `sink` shows `picture` from now on, or nothing.
+    pub(crate) fn set(
+        &mut self,
+        sink: FrameSinkId,
+        stream: VideoStreamId,
+        picture: Option<(Mailbox, SharedImageHandle)>,
+    ) -> Result<(), TooManyStreams> {
+        let Some(picture) = picture else {
+            if let Some(streams) = self.by_sink.get_mut(&sink) {
+                streams.remove(&stream);
+                if streams.is_empty() {
+                    self.by_sink.remove(&sink);
+                }
+            }
+            return Ok(());
+        };
+        let streams = self.by_sink.entry(sink).or_default();
+        if streams.len() >= MAX_VIDEO_STREAMS && !streams.contains_key(&stream) {
+            return Err(TooManyStreams);
+        }
+        streams.insert(stream, picture);
+        Ok(())
+    }
+
+    /// `sink` has no image `mailbox` any more: the streams that showed it,
+    /// which show nothing from now on.
+    pub(crate) fn image_gone(&mut self, sink: FrameSinkId, mailbox: Mailbox) -> Vec<VideoStreamId> {
+        let mut gone = Vec::new();
+        if let Some(streams) = self.by_sink.get_mut(&sink) {
+            streams.retain(|stream, (shown, _)| {
+                let keep = *shown != mailbox;
+                if !keep {
+                    gone.push(*stream);
+                }
+                keep
+            });
+            if streams.is_empty() {
+                self.by_sink.remove(&sink);
+            }
+        }
+        gone
+    }
+
+    fn sink_gone(&mut self, sink: FrameSinkId) {
+        self.by_sink.remove(&sink);
+    }
+
+    fn picture(&self, sink: FrameSinkId, stream: VideoStreamId) -> Option<&SharedImageHandle> {
+        let (_, image) = self.by_sink.get(&sink)?.get(&stream)?;
+        Some(image)
+    }
 }
 
 impl SurfaceManager {
@@ -482,6 +552,7 @@ impl SurfaceManager {
     /// any pending embedders waiting on `sink`.
     pub fn remove(&mut self, sink: FrameSinkId) -> Vec<ActivatedSurface> {
         self.surfaces.remove(&sink);
+        self.videos.sink_gone(sink);
         self.hierarchy.remove(&sink);
         self.hierarchy.retain(|_, children| {
             children.remove(&sink);
@@ -524,6 +595,9 @@ pub struct AggregatedFrame<'a> {
     /// The shared images of those resources whose client made them by
     /// `CreateSharedImage`, by the same ids.
     pub images: HashMap<ResourceId, &'a SharedImageHandle>,
+    /// The pictures of the videos its quads draw, by the aggregated
+    /// numbers those use (this frame's alone).
+    pub videos: HashMap<VideoStreamId, &'a SharedImageHandle>,
     pub background_color: Color,
     /// Size the root client produced the frame for, physical pixels.
     pub size_in_pixels: Size,
@@ -542,6 +616,7 @@ pub struct OwnedAggregatedFrame {
     pub render_pass_list: Vec<CompositorRenderPass>,
     pub resources: HashMap<ResourceId, TransferableResource>,
     pub images: HashMap<ResourceId, SharedImageHandle>,
+    pub videos: HashMap<VideoStreamId, SharedImageHandle>,
     pub background_color: Color,
     pub size_in_pixels: Size,
     pub embedded: HashSet<FrameSinkId>,
@@ -561,6 +636,11 @@ impl AggregatedFrame<'_> {
                 .images
                 .into_iter()
                 .map(|(id, img)| (id, std::sync::Arc::clone(img)))
+                .collect(),
+            videos: self
+                .videos
+                .into_iter()
+                .map(|(stream, img)| (stream, std::sync::Arc::clone(img)))
                 .collect(),
             background_color: self.background_color,
             size_in_pixels: self.size_in_pixels,
@@ -610,6 +690,9 @@ pub struct SurfaceAggregator {
     /// `ResolvedFrameData`): the renderer keeps a pass's texture by it.
     pass_ids: HashMap<PassKey, RenderPassId>,
     pass_numbers: SequenceNumber<u64>,
+    /// The videos the last frame made has, whether they had a picture or
+    /// not: a new picture of one of them needs a new draw.
+    videos: HashSet<(FrameSinkId, VideoStreamId)>,
 }
 
 impl Default for SurfaceAggregator {
@@ -619,6 +702,7 @@ impl Default for SurfaceAggregator {
             aggregated_ids: SequenceNumber::starting_at(1),
             pass_ids: HashMap::new(),
             pass_numbers: SequenceNumber::starting_at(1),
+            videos: HashSet::new(),
         }
     }
 }
@@ -629,6 +713,11 @@ struct Output<'a> {
     passes: Vec<CompositorRenderPass>,
     resources: HashMap<ResourceId, &'a TransferableResource>,
     images: HashMap<ResourceId, &'a SharedImageHandle>,
+    videos: HashMap<VideoStreamId, &'a SharedImageHandle>,
+    /// Those `videos` of each sink's, as numbered in it.
+    video_numbers: HashMap<(FrameSinkId, VideoStreamId), VideoStreamId>,
+    /// Every video a quad drew, with a picture or not.
+    videos_seen: HashSet<(FrameSinkId, VideoStreamId)>,
     embedded: HashSet<FrameSinkId>,
     /// The ids used this time; the rest are dropped after.
     used_ids: HashMap<(SurfaceId, ResourceId), ResourceId>,
@@ -643,7 +732,26 @@ struct Output<'a> {
     next_sorting_context_id: u32,
 }
 
-impl Output<'_> {
+impl<'a> Output<'a> {
+    /// `sink`'s video `stream`, as the aggregated frame numbers it; `None`
+    /// while it has no picture.
+    fn video(
+        &mut self,
+        manager: &'a SurfaceManager,
+        sink: FrameSinkId,
+        stream: VideoStreamId,
+    ) -> Option<VideoStreamId> {
+        self.videos_seen.insert((sink, stream));
+        if let Some(&number) = self.video_numbers.get(&(sink, stream)) {
+            return Some(number);
+        }
+        let picture = manager.videos.picture(sink, stream)?;
+        let number = VideoStreamId(u64::try_from(self.videos.len()).ok()?);
+        self.videos.insert(number, picture);
+        self.video_numbers.insert((sink, stream), number);
+        Some(number)
+    }
+
     /// Takes `area` from `sink`'s budget, if it has that much left.
     fn charge(&mut self, sink: FrameSinkId, area: f32) -> bool {
         match self.budgets.get_mut(&sink) {
@@ -786,6 +894,9 @@ impl SurfaceAggregator {
             passes: Vec::new(),
             resources: HashMap::new(),
             images: HashMap::new(),
+            videos: HashMap::new(),
+            video_numbers: HashMap::new(),
+            videos_seen: HashSet::new(),
             embedded: HashSet::new(),
             used_ids: HashMap::new(),
             used_pass_ids: HashMap::new(),
@@ -810,14 +921,21 @@ impl SurfaceAggregator {
         // their uploads and their textures.
         self.resource_ids = out.used_ids;
         self.pass_ids = out.used_pass_ids;
+        self.videos = out.videos_seen;
         Some(AggregatedFrame {
             render_pass_list: out.passes,
             resources: out.resources,
             images: out.images,
+            videos: out.videos,
             background_color: frame.metadata.root_background_color,
             size_in_pixels: frame.size_in_pixels(),
             embedded: out.embedded,
         })
+    }
+
+    /// Whether the last frame made has `sink`'s video `stream`.
+    pub(crate) fn draws_video(&self, sink: FrameSinkId, stream: VideoStreamId) -> bool {
+        self.videos.contains(&(sink, stream))
     }
 
     /// Copies `surface`, from `sink`: its passes but the root as passes of
@@ -1124,6 +1242,22 @@ impl SurfaceAggregator {
                             resource_id: id,
                             tex_coord_rect,
                             nearest_neighbor,
+                        },
+                    });
+                }
+                Material::Video { stream, uv_rect } => {
+                    let Some(number) = out.video(manager, sink, stream) else {
+                        continue;
+                    };
+                    let index = *states
+                        .entry(quad.shared_quad_state)
+                        .or_insert_with(|| push_state(into, quad_state));
+                    into.quads.push(DrawQuad {
+                        rect: quad.rect,
+                        shared_quad_state: index,
+                        material: Material::Video {
+                            stream: number,
+                            uv_rect,
                         },
                     });
                 }
@@ -1438,6 +1572,105 @@ mod tests {
         let mut manager = SurfaceManager::default();
         manager.register_hierarchy(BROWSER, TAB);
         manager
+    }
+
+    impl SurfaceManager {
+        /// The videos of `sink`'s that show something.
+        pub(crate) fn videos_of(&self, sink: FrameSinkId) -> Vec<VideoStreamId> {
+            let streams = self.videos.by_sink.get(&sink);
+            streams.into_iter().flatten().map(|(s, _)| *s).collect()
+        }
+    }
+
+    /// A video's place is where its page has it, under its page's
+    /// transform and clip, and a picture two of one page's places show is
+    /// one of the frame's; two pages' videos of one number are two. A
+    /// place whose video shows nothing isn't drawn, nor is its state kept,
+    /// but the frame says it is one of its own.
+    #[test]
+    fn each_pages_videos_are_its_own_numbered_in_the_frame() {
+        let uv_rect = RectF::new(0.25, 0.0, 0.5, 1.0);
+        let video = |stream, rect| DrawQuad {
+            rect,
+            shared_quad_state: 0,
+            material: Material::Video {
+                stream: VideoStreamId(stream),
+                uv_rect,
+            },
+        };
+        let picture = |n: u32| -> SharedImageHandle { std::sync::Arc::new(n) };
+        let place = RectF::new(0.0, 0.0, 2.0, 2.0);
+        let mut manager = manager_with_tab();
+        let mut set = |sink, stream, mailbox, n| {
+            manager
+                .videos
+                .set(
+                    sink,
+                    VideoStreamId(stream),
+                    Some((Mailbox(mailbox), picture(n))),
+                )
+                .unwrap();
+        };
+        set(BROWSER, 7, 1, 10);
+        set(TAB, 7, 1, 20);
+        set(TAB, 8, 2, 21);
+        let mut embedding = surface(TAB, RectF::new(0.0, 0.0, 4.0, 4.0));
+        embedding.shared_quad_state = 1;
+        let mut page = frame(vec![video(7, place), embedding], vec![], Color::WHITE);
+        page.render_pass_list[0]
+            .shared_quad_state_list
+            .push(SharedQuadState {
+                quad_to_target_transform: Transform::translate(3.0, 1.0),
+                ..Default::default()
+            });
+        submit(&mut manager, BROWSER, page);
+        submit(
+            &mut manager,
+            TAB,
+            frame(
+                vec![video(7, place), video(7, place), video(9, place)],
+                vec![],
+                Color::WHITE,
+            ),
+        );
+        let mut aggregator = SurfaceAggregator::default();
+        let made = aggregator.aggregate(&manager, BROWSER).unwrap();
+        let shown: Vec<_> = quads(&made)
+            .into_iter()
+            .filter_map(|(rect, clip, material)| match material {
+                Material::Video {
+                    stream,
+                    uv_rect: uv,
+                } => {
+                    assert_eq!(uv, uv_rect);
+                    let picture = made.videos[&stream].downcast_ref::<u32>().unwrap();
+                    Some((rect, clip, *picture))
+                }
+                _ => None,
+            })
+            .collect();
+        let moved = RectF::new(3.0, 1.0, 2.0, 2.0);
+        let clip = Some(RectF::new(3.0, 1.0, 4.0, 4.0));
+        assert_eq!(
+            shown,
+            [(place, None, 10), (moved, clip, 20), (moved, clip, 20)]
+        );
+        assert_eq!(made.videos.len(), 2, "one for each video that shows one");
+        let held = made.into_owned();
+        assert_eq!(held.videos.len(), 2);
+        let draws = |aggregator: &SurfaceAggregator, sink, stream| {
+            aggregator.draws_video(sink, VideoStreamId(stream))
+        };
+        assert!(draws(&aggregator, BROWSER, 7) && draws(&aggregator, TAB, 7));
+        assert!(draws(&aggregator, TAB, 9), "though it shows nothing");
+        assert!(!draws(&aggregator, TAB, 8), "in no frame");
+        assert!(!draws(&aggregator, BROWSER, 9));
+        // The next frame's are the next frame's.
+        submit(&mut manager, TAB, frame(vec![], vec![], Color::WHITE));
+        let made = aggregator.aggregate(&manager, BROWSER).unwrap();
+        assert_eq!(made.videos.len(), 1);
+        assert!(!draws(&aggregator, TAB, 7) && !draws(&aggregator, TAB, 9));
+        assert!(draws(&aggregator, BROWSER, 7));
     }
 
     /// The aggregated quads: where they are drawn (their rects mapped),

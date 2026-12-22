@@ -79,7 +79,8 @@ impl BeginFrameSource {
                 client.pending = None;
             }
             CompositorFrameSinkMsg::CreateSharedImage { .. }
-            | CompositorFrameSinkMsg::DestroySharedImage { .. } => {}
+            | CompositorFrameSinkMsg::DestroySharedImage { .. }
+            | CompositorFrameSinkMsg::SetVideoFrame { .. } => {}
         }
     }
 

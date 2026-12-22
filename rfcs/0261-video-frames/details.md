@@ -16,7 +16,7 @@
 | --- | --- | --- |
 | 號碼、建立、銷毀 | `compositor` 的 `SharedImages`、`ClientSharedImage` | 幾條 raster 的 thread 本來就共用它，解碼的 thread 也能用。最後一個拿著的人放手時送 `DestroySharedImage` |
 | 畫進共用記憶體 | `SharedImages::take_buffer`、`Link::wait_region` | 沒有空的 region 就等，通道結束時回 `None` |
-| 上傳 | `viz` 的 `GpuContext::stage` | 一行一行從 region 複製進 mapped 的 buffer（每一行補到 256 的倍數），下一次 submit 時 GPU 複製進 texture。建立的當下就做，不等有 frame 用它 |
+| 上傳 | `viz` 的 `GpuContext::stage` | 一行一行從 region 複製進 mapped 的 buffer（每一行補到 256 的倍數），submit 時 GPU 複製進 texture。建立的當下就做，不等有 frame 用它；Viz 沒在畫時也會送出（收完一批訊息就送 `FlushSharedImages`），staging buffer 不會堆著 |
 | 額度 | `viz` 的 `SharedImageUsage`、`protocol` 的 `SharedImageLimits`、`browser` 的 `gpu_memory` | 每個 process 的位元組和張數、全部的位元組 |
 | layer 的位置 | `compositor` 的 `LayerProperties`、`draw_layer` | transform、clip、effect、圓角、混合都從這裡來，和 layer 是哪一種無關 |
 | 自己排 `BeginFrame` | `ProxyImpl::begin_frame`、`wants_begin_frame` | 捲動的動畫和捲軸的淡出已經是「不等 main thread，自己要 `BeginFrame`、自己重畫」 |
@@ -50,6 +50,8 @@ F 的 `VideoFrame` 給的：Y、U、V 各有寬、高和一行一行的 slice，
 | 3840 × 2160 | 12.4 MB | 12.7 MB | 16 MiB |
 | 4096 × 2304 | 14.2 MB | 14.2 MB | 16 MiB |
 
+最大尺寸只限「一邊 8192、總共 4096 × 2304 個像素」時，每一行都補到 256 的倍數不一定放得下：最差的是 1537 × 6140，要 17.3 MB。行距由 renderer 說（`README.md` 的「詳細設計」），放不下時緊密排列就好：同樣的像素數最多 14.2 MB。
+
 16 MiB 的 region 只有寫過的頁面佔實體記憶體：1080p 的影片三塊約 10 MB，不是 48 MiB【推論：三個平台的共用記憶體都是碰到才配；Windows 上 commit 的量照整塊算】。第 1 段量。
 
 ## 複製要多久
@@ -69,6 +71,8 @@ F 的 `VideoFrame` 給的：Y、U、V 各有寬、高和一行一行的 slice，
 
 - **每部影片一個 frame sink**：`VideoFrameSubmitter` 自己向 Viz 要 `BeginFrame`、自己送只有一個 quad 的 `CompositorFrame`；網頁用 surface 嵌它。`cc/layers` 裡已經沒有 `video_layer`（以前影片是頁面 compositor 裡的一種 layer），`VideoFrameProvider` 這個介面還在，註解裡也還提到 `VideoLayer`。
 - **顯示的一方來問**：`OnBeginFrame` 呼叫 `UpdateCurrentFrame(deadline_min, deadline_max)`，兩個時間是這個 frame 的時間加一個和兩個 vsync 的間隔；回 `false` 就 `DidNotProduceFrame`。送了之後 `PutCurrentFrame`，播放流程藉此知道哪幾張沒顯示到。前一張還沒 ack 時不送下一張。
+- **影片最大多大、排幾張**：一邊 32767、總共約 5.4 億個像素（`media/base/limits.h`）；解好的從 4 張開始排，來不及時加到最多 24 張（`media/renderers/video_renderer_impl.cc`）。Firefox 最大 8192 × 4608（`dom/media/VideoLimits.h`）。
+- **沒寫色彩的影片**：拆檔案時就猜好，高度不到 720 的當 BT.601，其他的當 BT.709（`media/ffmpeg/ffmpeg_common.cc`；VP9 不猜）。Firefox 也用 720 分（`DefaultColorSpace`），在解碼器那裡。
 - **不需要時不要 `BeginFrame`**：`is_rendering_ && ShouldSubmit()`，看不到就停。
 - **軟體解碼的畫面**有兩條路：
   - `VideoResourceUpdater::CreateForSoftwareFrame`：要送那一張時，`WritePixelsYUV` 把每個 plane 經過共用記憶體上傳成一張多 plane 的 shared image（`MultiPlaneFormat::kI420`）。
@@ -77,6 +81,7 @@ F 的 `VideoFrame` 給的：Y、U、V 各有寬、高和一行一行的 slice，
   - 第二條複製時順便把 I420 換成 NV12，換到的是和硬體解碼的畫面同一種 buffer，能交給系統當 overlay【推論：Windows 的條件就是 overlay，程式的註解選格式時也以有沒有 overlay 為理由】。
 - **解碼器寫進自己的池子**：FFmpeg 的 `get_buffer2` 給 `FrameBufferPool` 的一塊 process 內的記憶體，不是共用記憶體，所以從解碼器到共用記憶體一樣要複製一次。配置時照 `avcodec_align_dimensions2` 放大；放大出來沒寫過的那幾行不能讓取樣碰到，不然邊緣會混到綠色（它的註解寫的 bug 578868477）。
 - **色度的位置**：建 `SkYUVAInfo` 時沒有給 siting，用預設的 `kCentered`。
+- **取樣**：最近點或線性，沒有 mipmap（`components/viz/service/display/skia_renderer.cc` 的 `GetSampling`，2026-12-23 讀的）。
 - **色彩**：`VideoResourceUpdater` 沒有色彩資訊時當成 BT.601，註解說應該是 709。
 - 影片的 quad 是 `TextureDrawQuad` 加一個 `is_video_frame`，不是自己一種。
 

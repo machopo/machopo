@@ -30,11 +30,11 @@ use protocol::message_name::Named;
 use protocol::viz::{
     AggregatedHitTestRegions, CompositorFrameSinkClientMsg, CompositorFrameSinkMsg,
     CopyOutputRequestId, DisplayMsg, FrameSinkClient, FrameSinkId, Mailbox, ResourceId,
-    TransferableResource, VizHostMsg, VizInit, VizMsg, gpu_text,
+    SharedImageFormat, TransferableResource, VideoStreamId, VizHostMsg, VizInit, VizMsg, gpu_text,
 };
 use viz_platform::{DEFAULT_VSYNC_INTERVAL, SoftwareVSyncSource, VSyncSource, VSyncTick};
 
-use crate::display::{DisplayCore, SharedImageFailure, SharedImageHandle};
+use crate::display::{DisplayCore, Pixels, SharedImageFailure, SharedImageHandle};
 use crate::gpu_watchdog::WatchedThread;
 use crate::sink_auth::{Checked, SinkGrants};
 use crate::{
@@ -84,6 +84,7 @@ enum VizToGpu {
         mailbox: Mailbox,
         id: SharedImageId,
         size: Size,
+        format: SharedImageFormat,
         pixels: SharedBuffer,
         /// The client's end, for its pixels' buffer back: a copy of
         /// `VizCompositorThread`'s, so the two threads share no table.
@@ -262,10 +263,12 @@ fn run_gpu_main<R: DirectRenderer>(
                 mailbox,
                 id,
                 size,
+                format,
                 pixels,
                 client,
             } => {
-                let created = renderer.create_shared_image(size, (&pixels).into());
+                let bytes = Pixels::from(&pixels).in_format(format);
+                let created = renderer.create_shared_image(size, bytes);
                 // The buffer is the client's again, whether or not an image
                 // came of it: release before notifying the client so pooled
                 // `Arc` buffers reach strong_count == 1 and IPC shared-memory
@@ -328,6 +331,7 @@ fn run_gpu_main<R: DirectRenderer>(
                     render_pass_list,
                     resources: owned_resources,
                     images: owned_leases,
+                    videos: owned_videos,
                     background_color,
                     size_in_pixels,
                     embedded,
@@ -336,18 +340,23 @@ fn run_gpu_main<R: DirectRenderer>(
                     .iter()
                     .map(|(&res_id, res)| (res_id, res))
                     .collect();
+                let made = |lease: &SharedImageHandle| {
+                    let lease = lease.downcast_ref::<SharedImageLease>()?;
+                    gpu_images.get(&lease.id)
+                };
                 let images: HashMap<ResourceId, &SharedImageHandle> = owned_leases
                     .iter()
-                    .filter_map(|(&res_id, lease)| {
-                        let lease = lease.downcast_ref::<SharedImageLease>()?;
-                        let backing = gpu_images.get(&lease.id)?;
-                        Some((res_id, backing))
-                    })
+                    .filter_map(|(&res_id, lease)| Some((res_id, made(lease)?)))
+                    .collect();
+                let videos: HashMap<VideoStreamId, &SharedImageHandle> = owned_videos
+                    .iter()
+                    .filter_map(|(&stream, lease)| Some((stream, made(lease)?)))
                     .collect();
                 let borrowed = AggregatedFrame {
                     render_pass_list,
                     resources,
                     images,
+                    videos,
                     background_color,
                     size_in_pixels,
                     embedded,
@@ -376,6 +385,7 @@ fn run_gpu_main<R: DirectRenderer>(
                 // stay alive for the full duration of the draw call.
                 drop(borrowed);
                 drop(owned_leases);
+                drop(owned_videos);
                 if renderer.took_new_device() {
                     if let Some(info) = renderer.gpu_info() {
                         host(VizHostMsg::GpuInfo(info));
@@ -705,10 +715,17 @@ where
                             CompositorFrameSinkMsg::CreateSharedImage {
                                 mailbox,
                                 size,
+                                format,
                                 pixels,
                             },
                         ) => {
-                            match core.validate_shared_image(sink, mailbox, size, pixels.len()) {
+                            match core.validate_shared_image(
+                                sink,
+                                mailbox,
+                                size,
+                                format,
+                                pixels.len(),
+                            ) {
                                 Ok(charge) => {
                                 let id = SharedImageId(next_shared_image_id.get_next());
                                 let lease: SharedImageHandle = Arc::new(SharedImageLease {
@@ -722,6 +739,7 @@ where
                                         mailbox,
                                         id,
                                         size,
+                                        format,
                                         pixels: pixels.into(),
                                         client: clients.get(&sink).cloned(),
                                     })
@@ -756,6 +774,18 @@ where
                             CompositorFrameSinkMsg::DestroySharedImage { mailbox },
                         ) => {
                             core.destroy_shared_image(sink, mailbox);
+                        }
+                        VizMsg::FrameSink(
+                            sink,
+                            CompositorFrameSinkMsg::SetVideoFrame { stream, image },
+                        ) => {
+                            let tell = core.set_video_frame(sink, stream, image);
+                            let process = core.sinks_in_process_of(sink);
+                            if let Some(msg) =
+                                tell.tell(process.filter_map(|s| clients.get(&s)))
+                            {
+                                host(msg);
+                            }
                         }
                         VizMsg::Display(DisplayMsg::Resize(size, scale)) => {
                             core.set_output_size(size);
@@ -1297,6 +1327,7 @@ mod tests {
                 CompositorFrameSinkMsg::CreateSharedImage {
                     mailbox: Mailbox(mailbox),
                     size: Size::new(1, 1),
+                    format: protocol::viz::SharedImageFormat::Rgba8Premul,
                     pixels: protocol::RegionBuffer::from(bytes::Bytes::from_static(&[0; 4])),
                 },
             ))
@@ -1326,6 +1357,7 @@ mod tests {
         let image = |mailbox| CompositorFrameSinkMsg::CreateSharedImage {
             mailbox: Mailbox(mailbox),
             size: Size::new(1, 1),
+            format: protocol::viz::SharedImageFormat::Rgba8Premul,
             pixels: protocol::RegionBuffer::from(bytes::Bytes::from_static(&[0; 4])),
         };
         // The first message wakes the thread; the others are behind it.
@@ -1424,6 +1456,7 @@ mod tests {
             CompositorFrameSinkMsg::CreateSharedImage {
                 mailbox: Mailbox(mailbox),
                 size: Size::new(1, 1),
+                format: protocol::viz::SharedImageFormat::Rgba8Premul,
                 pixels: protocol::RegionBuffer::from(bytes::Bytes::from_static(&[0; 4])),
             },
         ))
@@ -1462,6 +1495,7 @@ mod tests {
         };
         let limits = protocol::viz::SharedImageLimits {
             bytes_per_client: 100,
+            video_bytes_per_client: 0,
             images_per_client: 1,
             bytes: 4,
         };
@@ -2077,6 +2111,7 @@ mod tests {
                 CompositorFrameSinkMsg::CreateSharedImage {
                     mailbox,
                     size: Size::new(1, 1),
+                    format: protocol::viz::SharedImageFormat::Rgba8Premul,
                     pixels: bytes::Bytes::from_owner(Shared(pixels.clone())).into(),
                 },
             ))
@@ -2518,6 +2553,169 @@ mod tests {
         );
     }
 
+    /// Numbers the images it makes from 1, and keeps which each frame drew,
+    /// its tiles' then its videos', and in what format each was made.
+    #[derive(Clone, Default)]
+    struct RecordingImages {
+        made: Arc<Mutex<Vec<std::sync::Weak<u32>>>>,
+        formats: Arc<Mutex<Vec<SharedImageFormat>>>,
+        drawn: Arc<Mutex<Vec<Vec<u32>>>>,
+        flushed: Arc<AtomicBool>,
+    }
+
+    impl DirectRenderer for RecordingImages {
+        fn resize(&mut self, _: Size, _: f32) {}
+        fn create_shared_image(
+            &mut self,
+            _: Size,
+            pixels: crate::Pixels<'_>,
+        ) -> Result<SharedImageHandle, SharedImageFailure> {
+            let mut made = self.made.lock().unwrap();
+            let handle = Arc::new(u32::try_from(made.len()).unwrap() + 1);
+            made.push(Arc::downgrade(&handle));
+            self.formats.lock().unwrap().push(pixels.format());
+            Ok(handle)
+        }
+        fn flush_shared_images(&mut self) {
+            self.flushed.store(true, Ordering::Relaxed);
+        }
+        fn draw_frame(&mut self, frame: &AggregatedFrame<'_>) {
+            let number = |image: &&SharedImageHandle| *image.downcast_ref::<u32>().unwrap();
+            let mut ids: Vec<u32> = frame.images.values().map(number).collect();
+            ids.sort_unstable();
+            let tiles = ids.len();
+            ids.extend(frame.videos.values().map(number));
+            ids[tiles..].sort_unstable();
+            self.drawn.lock().unwrap().push(ids);
+        }
+        fn draw_frame_and_copy(
+            &mut self,
+            frame: &AggregatedFrame<'_>,
+        ) -> Result<CopyOutputResult, CopyFailure> {
+            self.draw_frame(frame);
+            Ok(CopyOutputResult::new(Size::new(1, 1), vec![0, 0, 0, 255]).unwrap())
+        }
+    }
+
+    /// A video shows the picture its client says at the next draw, with no
+    /// new frame: the thread draws again for it by itself. A picture let
+    /// go is the GPU thread's no more once nothing draws it. A client's
+    /// videos past the most it has are a bad message.
+    #[test]
+    fn a_video_told_another_picture_is_drawn_with_no_new_frame() {
+        use protocol::viz::{
+            DrawQuad, FrameSinkBadMessage, I420Layout, MAX_VIDEO_STREAMS, Material, YuvColorSpace,
+            YuvMatrix, YuvRange,
+        };
+        let renderer = RecordingImages::default();
+        let (made, formats) = (renderer.made.clone(), renderer.formats.clone());
+        let drawn = renderer.drawn.clone();
+        let (tx, rx) = unbounded();
+        let root = FrameSinkId {
+            client_id: 0,
+            sink_id: 1,
+        };
+        let hearing = Hearing::default();
+        let (to_process, told) = unbounded();
+        hearing.on_process(ChildProcessId::BROWSER, move |msg| {
+            to_process.send(msg).unwrap();
+        });
+        let init = VizInit {
+            root_frame_sink: root,
+            shared_image_limits: Default::default(),
+        };
+        let thread =
+            spawn_viz_compositor_thread(rx, init, hearing.host(), move || Ok(renderer)).unwrap();
+        tx.send(VizMsg::RegisterFrameSinkId(
+            root,
+            ChildProcessId::BROWSER,
+            deaf(),
+        ))
+        .unwrap();
+        let say = |msg| tx.send(VizMsg::FrameSink(root, msg)).unwrap();
+        let color_space = YuvColorSpace {
+            matrix: YuvMatrix::Bt601,
+            range: YuvRange::Full,
+        };
+        let size = Size::new(1, 1);
+        let (layout, len) = I420Layout::for_size(size, color_space).unwrap();
+        let create = |mailbox| {
+            say(CompositorFrameSinkMsg::CreateSharedImage {
+                mailbox: Mailbox(mailbox),
+                size,
+                format: SharedImageFormat::I420(layout),
+                pixels: bytes::Bytes::from(vec![0; len]).into(),
+            });
+        };
+        let show = |stream, mailbox: Option<u64>| {
+            say(CompositorFrameSinkMsg::SetVideoFrame {
+                stream: VideoStreamId(stream),
+                image: mailbox.map(Mailbox),
+            });
+        };
+        // Until a draw is of `expected`: each the thread's own doing.
+        let drawn_is = |expected: &[u32]| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while drawn.lock().unwrap().last().map(Vec::as_slice) != Some(expected) {
+                assert!(
+                    Instant::now() < deadline,
+                    "{expected:?}: {:?}",
+                    drawn.lock().unwrap()
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let mut frame = solid_frame(1, Color::WHITE);
+        let area = RectF::new(0.0, 0.0, 1.0, 1.0);
+        frame.render_pass_list[0].quad_list.push(DrawQuad {
+            rect: area,
+            shared_quad_state: 0,
+            material: Material::Video {
+                stream: VideoStreamId(4),
+                uv_rect: area,
+            },
+        });
+        say(CompositorFrameSinkMsg::SubmitCompositorFrame {
+            local_surface_id: LocalSurfaceId::default(),
+            frame,
+        });
+        drawn_is(&[]);
+        create(1);
+        show(4, Some(1));
+        drawn_is(&[1]);
+        create(2);
+        show(4, Some(2));
+        say(CompositorFrameSinkMsg::DestroySharedImage {
+            mailbox: Mailbox(1),
+        });
+        drawn_is(&[2]);
+        create(3);
+        show(4, Some(3));
+        drawn_is(&[3]);
+        // What the GPU thread was told before it drew the third.
+        assert!(made.lock().unwrap()[0].upgrade().is_none(), "let go");
+        assert!(made.lock().unwrap()[1].upgrade().is_some(), "still made");
+        show(4, None);
+        drawn_is(&[]);
+        assert_eq!(
+            *formats.lock().unwrap(),
+            [SharedImageFormat::I420(layout); 3]
+        );
+
+        for stream in 0..=u64::try_from(MAX_VIDEO_STREAMS).unwrap() {
+            show(stream, Some(3));
+        }
+        assert_eq!(
+            told.recv_timeout(Duration::from_secs(60)).unwrap(),
+            VizHostMsg::BadMessage(
+                ChildProcessId::BROWSER,
+                FrameSinkBadMessage::SharedImagesPastLimit
+            )
+        );
+        tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
+        thread.join().unwrap();
+    }
+
     /// FIFO `CreateSharedImage` -> `SubmitCompositorFrame` ->
     /// `DestroySharedImage` preserves GPU texture availability for the active
     /// frame across `VizCompositorThread` -> `CrGpuMain` and releases the
@@ -2526,55 +2724,9 @@ mod tests {
     fn dual_thread_shared_image_ordering_and_lease_lifetime() {
         use protocol::viz::{DrawQuad, Material, ResourceFormat, SharedImage};
 
-        struct RecordingImages {
-            next_id: u32,
-            made: Arc<Mutex<Vec<std::sync::Weak<u32>>>>,
-            drawn: Arc<Mutex<Vec<Vec<u32>>>>,
-            flushed: Arc<AtomicBool>,
-        }
-
-        impl DirectRenderer for RecordingImages {
-            fn resize(&mut self, _: Size, _: f32) {}
-            fn create_shared_image(
-                &mut self,
-                _: Size,
-                _: crate::Pixels<'_>,
-            ) -> Result<SharedImageHandle, SharedImageFailure> {
-                self.next_id += 1;
-                let handle = Arc::new(self.next_id);
-                self.made.lock().unwrap().push(Arc::downgrade(&handle));
-                Ok(handle)
-            }
-            fn flush_shared_images(&mut self) {
-                self.flushed.store(true, Ordering::Relaxed);
-            }
-            fn draw_frame(&mut self, frame: &AggregatedFrame<'_>) {
-                let mut ids: Vec<u32> = frame
-                    .images
-                    .values()
-                    .map(|img| *img.downcast_ref::<u32>().unwrap())
-                    .collect();
-                ids.sort_unstable();
-                self.drawn.lock().unwrap().push(ids);
-            }
-            fn draw_frame_and_copy(
-                &mut self,
-                frame: &AggregatedFrame<'_>,
-            ) -> Result<CopyOutputResult, CopyFailure> {
-                self.draw_frame(frame);
-                Ok(CopyOutputResult::new(Size::new(1, 1), vec![0, 0, 0, 255]).unwrap())
-            }
-        }
-
-        let made = Arc::new(Mutex::new(Vec::new()));
-        let drawn = Arc::new(Mutex::new(Vec::new()));
-        let flushed = Arc::new(AtomicBool::new(false));
-        let renderer = RecordingImages {
-            next_id: 0,
-            made: Arc::clone(&made),
-            drawn: Arc::clone(&drawn),
-            flushed: Arc::clone(&flushed),
-        };
+        let renderer = RecordingImages::default();
+        let (made, drawn) = (renderer.made.clone(), renderer.drawn.clone());
+        let flushed = renderer.flushed.clone();
         let (tx, rx) = unbounded();
         let root = FrameSinkId {
             client_id: 0,
@@ -2626,6 +2778,7 @@ mod tests {
             CompositorFrameSinkMsg::CreateSharedImage {
                 mailbox: Mailbox(1),
                 size: Size::new(1, 1),
+                format: protocol::viz::SharedImageFormat::Rgba8Premul,
                 pixels: protocol::RegionBuffer::from(bytes::Bytes::from_static(&[0; 4])),
             },
         ))

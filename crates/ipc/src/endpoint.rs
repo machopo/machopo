@@ -37,7 +37,8 @@ use crate::core::control::{CONTROL_DESTINATION, Control};
 use crate::core::frame::{BadMessage, Message};
 use crate::core::getter::part;
 use crate::core::pipe::{Incoming, Outgoing, ReadReport};
-use crate::core::region::{Memory, Pool, Rings, Table, class_len};
+pub use crate::core::region::LargeRegions;
+use crate::core::region::{Given, Limits, Memory, Pool, Rings, Table, class_len};
 use crate::data_pipe::{
     self, Consumer, Read, ReadObserver, RingEnded, RingProducer, TryWriteError,
 };
@@ -212,7 +213,8 @@ pub struct Config {
     /// The peer may open pipes to this end. Each is memory this end keeps
     /// for it, so a peer that isn't trusted may open none.
     pub peer_may_open_pipes: bool,
-    /// The most bytes of regions this end writes into.
+    /// The most bytes of regions this end writes into, but for
+    /// [`large_regions`](Self::large_regions).
     pub region_limit: usize,
     /// The most bytes of rings this end writes pipes' bytes into, free or
     /// a pipe's: past it, a pipe isn't opened. Only for the end that
@@ -231,12 +233,41 @@ pub struct Config {
     /// that makes regions.
     pub pulled_ring_spare: usize,
     /// The most bytes of regions this end makes for the peer to write
-    /// into, asked for by either end. Only for the end that makes
-    /// regions.
+    /// into, asked for by either end, but for
+    /// [`large_regions`](Self::large_regions). Only for the end that
+    /// makes regions.
     pub peer_region_limit: usize,
+    /// The regions the end that makes none writes its longest data into,
+    /// apart from the bytes the two limits above are of: both ends hold it
+    /// to them, so say the same here. With some, no region is longer than
+    /// they are.
+    pub large_regions: Option<LargeRegions>,
     /// The most bytes that wait to be written
     /// ([`channel::MAX_QUEUED_BYTES`]).
     pub queue_limit: usize,
+}
+
+impl Config {
+    /// The regions this end writes into: the large ones are for the end
+    /// that makes none.
+    const fn limits(&self) -> Limits {
+        Limits {
+            bytes: self.region_limit,
+            large: if self.may_attach {
+                None
+            } else {
+                self.large_regions
+            },
+        }
+    }
+
+    /// The regions this end makes for its peer to write into.
+    const fn peer_limits(&self) -> Limits {
+        Limits {
+            bytes: self.peer_region_limit,
+            large: self.large_regions,
+        }
+    }
 }
 
 impl Config {
@@ -1172,7 +1203,8 @@ impl<P: Platform> Link<P> {
     /// none, and the wait is for one to be read), and the wait ends when
     /// one is free, one is granted, or the channel is over. `None` when
     /// the channel is over, or no region could be `len` bytes long (none
-    /// is made that long, or it would be past [`Config::region_limit`]).
+    /// is made that long, or it would be past [`Config::region_limit`] or
+    /// longer than [`Config::large_regions`]).
     ///
     /// Not on the IO thread, which frees and grants them: there the wait
     /// would never end. At the end that makes regions it is `take_region`:
@@ -1186,7 +1218,7 @@ impl<P: Platform> Link<P> {
         if self.0.config.may_attach {
             return self.take_region(len);
         }
-        if class_len(len).is_none_or(|class| class > self.0.config.region_limit) {
+        if class_len(len).is_none_or(|class| !self.0.config.limits().could_have(class)) {
             return None;
         }
         let mut out = self.0.out();
@@ -1615,9 +1647,8 @@ pub struct Endpoint<P: Platform> {
     /// The regions the peer writes into. Each mapping is shared with
     /// whoever holds a buffer a message brought in it.
     table: Table<Arc<P::Memory>>,
-    /// The bytes of the regions this end made for the peer to write
-    /// into.
-    granted: usize,
+    /// The regions this end made for the peer to write into.
+    granted: Given,
     /// The pipes the peer writes.
     reading: Reading,
     /// The reading ends of pipes the peer opened, until a message names
@@ -1764,7 +1795,7 @@ pub fn endpoint<P: Platform>(platform: P, config: Config) -> (Link<P>, Endpoint<
     let inner = Arc::new(Inner {
         sender,
         out: Mutex::new(Out {
-            pool: Pool::new(config.region_limit),
+            pool: Pool::with_limits(config.limits()),
             next_region: 0,
             pipes: Outgoing::new(),
             feeding: Vec::new(),
@@ -1793,7 +1824,7 @@ pub fn endpoint<P: Platform>(platform: P, config: Config) -> (Link<P>, Endpoint<
         inner: inner.clone(),
         receiver,
         table: Table::new(),
-        granted: 0,
+        granted: Given::default(),
         reading: Reading {
             incoming: Incoming::new(),
             draining: Vec::new(),
@@ -1864,7 +1895,7 @@ impl<P: Platform> Endpoint<P> {
         // now, not when the last of this end's senders is dropped (a tab
         // keeps the host of a renderer that went until it is loaded
         // again).
-        out.pool = Pool::new(self.inner.config.region_limit);
+        out.pool = Pool::with_limits(self.inner.config.limits());
         out.rings = Rings::new(self.inner.config.ring_limit, self.inner.config.ring_spare);
         out.pulled_rings = Rings::new(
             self.inner.config.pulled_ring_limit,
@@ -1961,10 +1992,7 @@ impl<P: Platform> Endpoint<P> {
         let granted_len = u32::try_from(class).ok()?;
         // Whoever asked, the peer has only so much: a peer that asks
         // without end is given no more.
-        let granted = self.granted.checked_add(class)?;
-        if granted > self.inner.config.peer_region_limit {
-            return None;
-        }
+        let granted = self.granted.and(class, &self.inner.config.peer_limits())?;
         let mut out = self.inner.out();
         let number = out.next_region;
         let after = number.checked_add(1)?;
@@ -2047,12 +2075,16 @@ impl<P: Platform> Endpoint<P> {
         }
         let class = class_len(len)?;
         let granted_len = u32::try_from(class).ok()?;
-        // Out of what the peer has for all it writes: one that asks
-        // without end is given no more.
-        let granted = self.granted.checked_add(class)?;
-        if granted > self.inner.config.peer_region_limit {
-            return None;
-        }
+        // Out of what the peer has for all it writes, but for the large
+        // ones, which no lane has: one that asks without end is given no
+        // more.
+        let granted = self.granted.and(
+            class,
+            &Limits {
+                large: None,
+                ..self.inner.config.peer_limits()
+            },
+        )?;
         let mut out = self.inner.out();
         let number = out.next_region;
         let after = number.checked_add(1)?;
@@ -2364,7 +2396,7 @@ fn control<P: Platform>(
     reading: &mut Reading,
     arrived: &mut Vec<(u32, Consumer)>,
     lanes: &mut Lanes<P>,
-    granted: &mut usize,
+    granted: &mut Given,
     mut message: Message<'_, P::Handle>,
 ) -> Result<(), BadMessage> {
     let control = Control::decode(message.payload)?;
@@ -2527,7 +2559,7 @@ fn control<P: Platform>(
                     return true;
                 }
                 table.remove(region.number);
-                *granted = granted.saturating_sub(region.len);
+                granted.bytes = granted.bytes.saturating_sub(region.len);
                 false
             });
             Ok(())

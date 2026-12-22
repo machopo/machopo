@@ -43,14 +43,15 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use ipc::channel_end::ChannelEnd;
 use ipc::core::channel::MAX_QUEUED_BYTES;
 use ipc::core::frame::HEADER_LEN;
-use ipc::endpoint::{Config, Link, Platform};
+use ipc::core::region::MIN_REGION_LEN;
+use ipc::endpoint::{Config, LargeRegions, Link, Platform};
 use ipc::platform::Channel;
 use serde::{Deserialize, Serialize};
 
 use crate::MaxWireLen;
 use crate::control_channel::{SendError, to_browser, told};
 use crate::gpu_channel::ToClient;
-use crate::viz::{MAX_SHARED_IMAGE_BYTES, ToSink};
+use crate::viz::{MAX_SHARED_IMAGE_BYTES, MAX_VIDEO_IMAGE_BYTES, ToSink};
 
 /// The destinations at the GPU process's end: what a renderer's messages
 /// are for.
@@ -80,7 +81,7 @@ pub mod to_renderer {
 
 /// The most bytes of shared memory a renderer's tiles are drawn into for
 /// Viz, whichever channel takes them: past it, it waits for Viz to let go
-/// of one.
+/// of one. Its videos' pictures are apart ([`VIDEO_REGIONS`]).
 const REGION_LIMIT: usize = 64 << 20;
 
 /// How many regions a renderer's tiles are drawn into the channel that
@@ -91,6 +92,22 @@ pub const TILE_REGIONS: usize = 16;
 
 /// How long each is: a tile.
 pub const TILE_REGION_LEN: usize = MAX_SHARED_IMAGE_BYTES;
+
+/// The regions a renderer's videos' pictures are written into for Viz,
+/// whichever channel takes them, made as it asks for them: all its videos
+/// take turns with these, as Viz lets go of one once the picture in it is
+/// on the GPU. Of one length, so that a video that changes size never asks
+/// for another; and apart from the tiles', so that neither waits for one
+/// the other will never give back.
+pub const VIDEO_REGIONS: LargeRegions = LargeRegions {
+    len: MAX_VIDEO_IMAGE_BYTES,
+    count: 3,
+};
+
+const _: () = assert!(
+    VIDEO_REGIONS.len.is_power_of_two() && VIDEO_REGIONS.len >= MIN_REGION_LEN,
+    "a length regions are made at"
+);
 
 /// The most of the GPU process's messages that wait for a renderer to read
 /// them: past it, the renderer isn't reading, and is ended. A renderer's IO
@@ -115,8 +132,9 @@ pub const TO_RENDERER_QUEUE_LIMIT: usize =
 
 /// How the GPU process's end of a renderer's channel is made (`gpu`), and
 /// the renderer's. Only the GPU process attaches handles, so it makes the
-/// regions the renderer draws its tiles into; what it sends a renderer is
-/// small, and goes in the message. Neither opens pipes to the other.
+/// regions the renderer draws its tiles into and writes its videos'
+/// pictures into; what it sends a renderer is small, and goes in the
+/// message. Neither opens pipes to the other.
 pub const fn config(gpu: bool) -> Config {
     Config {
         destinations: if gpu {
@@ -134,6 +152,7 @@ pub const fn config(gpu: bool) -> Config {
         pulled_ring_limit: 0,
         pulled_ring_spare: 0,
         peer_region_limit: if gpu { REGION_LIMIT } else { 0 },
+        large_regions: Some(VIDEO_REGIONS),
         queue_limit: if gpu {
             TO_RENDERER_QUEUE_LIMIT
         } else {
@@ -798,6 +817,40 @@ mod tests {
         let answered = asked_for_a_region(&viz);
         viz.connect(link, 0);
         assert!(answer(&answered), "a region of the channel that came");
+    }
+
+    /// The regions a renderer's tiles are drawn into and those its videos'
+    /// pictures are written into are apart, by either way to Viz: with all
+    /// of one taken there are those of the other, and one of either is
+    /// never waited for once one of its kind is let go.
+    #[test]
+    fn a_renderers_tiles_and_videos_leave_each_other_their_regions() {
+        let (direct, _read, _gpu) = ends();
+        let (by_the_browser, _read, _browser) = browser_ends();
+        for link in [direct, by_the_browser] {
+            let tile = || link.wait_region(TILE_REGION_LEN).unwrap();
+            let picture = || link.wait_region(VIDEO_REGIONS.len).unwrap();
+            let mut tiles: Vec<_> = (0..REGION_LIMIT / TILE_REGION_LEN)
+                .map(|_| tile())
+                .collect();
+            assert!(link.take_region(TILE_REGION_LEN).is_none());
+            // The videos' are there all the same.
+            let mut pictures: Vec<_> = (0..VIDEO_REGIONS.count).map(|_| picture()).collect();
+            assert!(
+                pictures
+                    .iter()
+                    .all(|to| to.bytes().len() == VIDEO_REGIONS.len)
+            );
+            assert!(link.take_region(VIDEO_REGIONS.len).is_none());
+            // One free is a picture's, not a tile's, however long a tile
+            // waits.
+            pictures.pop();
+            assert!(link.take_region(TILE_REGION_LEN).is_none());
+            pictures.push(picture());
+            tiles.pop();
+            assert!(link.take_region(VIDEO_REGIONS.len).is_none());
+            tiles.push(tile());
+        }
     }
 
     #[test]

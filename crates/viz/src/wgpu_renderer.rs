@@ -22,8 +22,8 @@ use base::numerics::{f32_from_f64, saturated_cast};
 use gfx::{PointF, RRectF, RectF, Size, Transform};
 use protocol::viz::{
     BlendMode, CompositorRenderPass, CopyOutputResult, FilterOperation, GpuInfo,
-    MAX_COPY_OUTPUT_BYTES, MAX_TEXTURE_SIZE, Material, RenderPassId, ResourceId, SharedQuadState,
-    gpu_text,
+    MAX_COPY_OUTPUT_BYTES, MAX_TEXTURE_SIZE, Material, RenderPassId, ResourceId, SharedImageFormat,
+    SharedQuadState, VideoStreamId, YuvColorSpace, gpu_text, is_shared_image,
 };
 pub use viz_platform::MakeSurface;
 #[cfg(test)]
@@ -37,11 +37,14 @@ use crate::filters::{
     BackdropUniform, BackdropVertex, EdgeMode, FilterPipelines, FilterTextures, QuadMatrices,
     filter_outset, quad_matrices_at,
 };
-use crate::gpu_context::{GpuContext, GpuError, RENDER_PASS_FORMAT};
+use crate::gpu_context::{GpuContext, GpuError, QUAD_UNIFORM_SIZE, RENDER_PASS_FORMAT};
 use crate::surface_aggregator::AggregatedFrame;
+use crate::video::{UploadedVideo, VideoUniform};
 
-/// The quads' shader; `rounded_corner::ROUNDED_CLIP_WGSL` is added to it.
-pub(crate) const SHADER: &str = r#"
+/// What the shaders of every quad share: what their vertices give a pixel,
+/// and how much of it they cover. `rounded_corner::ROUNDED_CLIP_WGSL` is
+/// added to it.
+pub(crate) const QUAD_WGSL: &str = r#"
 struct VsOut {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -54,6 +57,24 @@ struct VsOut {
     @location(5) @interpolate(linear) edges: vec4<f32>,
 };
 
+// A rounded clip takes off what is outside its curves, and an anti-aliased
+// edge what of a pixel is past it (its center 0.5 inside covers it whole).
+fn quad_coverage(
+    position: vec2<f32>,
+    clip: vec4<f32>,
+    clip_rx: vec4<f32>,
+    clip_ry: vec4<f32>,
+    edges: vec4<f32>,
+) -> f32 {
+    let nearest_edge = min(min(edges.x, edges.y), min(edges.z, edges.w));
+    let edge_coverage = clamp(nearest_edge + 0.5, 0.0, 1.0);
+    return rounded_clip_coverage(position, clip, clip_rx, clip_ry) * edge_coverage;
+}
+"#;
+
+/// The quads' shader, of all but videos' (`video::VIDEO_WGSL`):
+/// [`QUAD_WGSL`] is added to it.
+pub(crate) const SHADER: &str = r#"
 @vertex
 fn vs_main(
     @location(0) position: vec4<f32>,
@@ -88,13 +109,8 @@ struct QuadMatrices {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    // Texture and color are both premultiplied; a rounded clip takes off
-    // what is outside its curves, and an anti-aliased edge what of a pixel
-    // is past it (its center 0.5 inside covers it whole).
-    let nearest_edge = min(min(in.edges.x, in.edges.y), min(in.edges.z, in.edges.w));
-    let edge_coverage = clamp(nearest_edge + 0.5, 0.0, 1.0);
-    let coverage =
-        rounded_clip_coverage(in.position.xy, in.clip, in.clip_rx, in.clip_ry) * edge_coverage;
+    // Texture and color are both premultiplied.
+    let coverage = quad_coverage(in.position.xy, in.clip, in.clip_rx, in.clip_ry, in.edges);
     // What is sampled through the matrices before the quad's opacity, as
     // a pass's filters come before its effect's opacity.
     var sampled = textureSample(quad_texture, quad_sampler, in.uv);
@@ -806,6 +822,25 @@ impl Drop for SharedImageBacking {
     }
 }
 
+/// What a video's picture holds, as [`SharedImageBacking`] does a tile's:
+/// its planes' textures, and what their samples stand for. No resource of a
+/// frame's is one, nor a tile a video's picture.
+struct VideoImageBacking {
+    generation: u64,
+    uploaded: UploadedVideo,
+    color_space: YuvColorSpace,
+    pool: Weak<crate::gpu_context::TexturePool>,
+}
+
+/// As a [`SharedImageBacking`]'s texture is: free for the next picture.
+impl Drop for VideoImageBacking {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.upgrade() {
+            pool.put_video(self.uploaded.clone());
+        }
+    }
+}
+
 /// How many times, and after how long, a lost device is made again before
 /// giving up: there is no software output to fall back to (Chromium's
 /// desktop GPU process, crashing 3 times, falls back to software
@@ -849,13 +884,13 @@ fn failure_of(error: GpuError) -> SharedImageFailure {
 }
 
 impl GpuSharedImages {
-    /// `pixels` on the device as a shared image's texture, if there is a
-    /// device and they are a texture's of `size` it can make.
+    /// `pixels` on the device as a shared image's textures, if there is a
+    /// device and they are an image's of `size` it can make.
     fn upload(
         &self,
         size: Size,
         pixels: Pixels<'_>,
-    ) -> Result<SharedImageBacking, SharedImageFailure> {
+    ) -> Result<SharedImageHandle, SharedImageFailure> {
         let gpu = self
             .gpu
             .read()
@@ -863,29 +898,51 @@ impl GpuSharedImages {
             .clone()
             .ok_or(SharedImageFailure::NoGpu)?;
         // Not one Viz can make (the GPU process checks a client's too).
-        if size.is_empty() || !protocol::viz::pixels_fit(size, pixels.len()) {
+        if !is_shared_image(size, pixels.format(), pixels.len()) {
             return Err(SharedImageFailure::NoGpu);
         }
         let _submitting = gpu.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let write = trace_event::trace_event!("SharedImage::Write");
-        let (uploaded, error) =
-            gpu.scoped("a shared image's upload", || match gpu.pool.take(size) {
-                Some(texture) => {
-                    gpu.write(&texture, pixels);
-                    texture
-                }
-                None => gpu.upload(size, pixels),
-            });
+        let generation = gpu.generation;
+        let pool = Arc::downgrade(&gpu.pool);
+        let (made, error): (SharedImageHandle, _) = match pixels.format() {
+            SharedImageFormat::Rgba8Premul => {
+                let (uploaded, error) =
+                    gpu.scoped("a shared image's upload", || match gpu.pool.take(size) {
+                        Some(texture) => {
+                            gpu.write(&texture, pixels);
+                            texture
+                        }
+                        None => gpu.upload(size, pixels),
+                    });
+                let backing = SharedImageBacking {
+                    generation,
+                    uploaded,
+                    pool,
+                };
+                (Arc::new(backing), error)
+            }
+            SharedImageFormat::I420(layout) => {
+                let (uploaded, error) = gpu.scoped("a video's picture's upload", || {
+                    let video = gpu.pool.take_video(size).unwrap_or_else(|| gpu.video(size));
+                    gpu.write_video(&video, layout, pixels);
+                    video
+                });
+                let backing = VideoImageBacking {
+                    generation,
+                    uploaded,
+                    color_space: layout.color_space,
+                    pool,
+                };
+                (Arc::new(backing), error)
+            }
+        };
         drop(write);
         // As one never made: a frame that draws it draws nothing of it.
-        if let Some(error) = error {
-            return Err(failure_of(error));
+        match error {
+            Some(error) => Err(failure_of(error)),
+            None => Ok(made),
         }
-        Ok(SharedImageBacking {
-            generation: gpu.generation,
-            uploaded,
-            pool: Arc::downgrade(&gpu.pool),
-        })
     }
 }
 
@@ -897,8 +954,7 @@ impl GpuSharedImages {
         size: Size,
         pixels: impl Into<Pixels<'a>>,
     ) -> Result<SharedImageHandle, SharedImageFailure> {
-        let backing: SharedImageHandle = Arc::new(self.upload(size, pixels.into())?);
-        Ok(backing)
+        self.upload(size, pixels.into())
     }
 
     /// Sends the GPU what the shared images made since the last call were
@@ -929,6 +985,27 @@ enum Source {
     /// The texture a pass drawn before this one in the frame was drawn
     /// into.
     RenderPass(RenderPassId),
+    /// A video's picture, by the frame's number for the video.
+    Video(VideoStreamId),
+}
+
+/// Which of the quads' shaders one is drawn by: what it is bound to
+/// differs with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum QuadShader {
+    /// [`SHADER`]: a texture's color, or a solid one.
+    Color,
+    /// `video::VIDEO_WGSL`: a video's planes made RGB.
+    Video,
+}
+
+impl Source {
+    fn shader(self) -> QuadShader {
+        match self {
+            Self::White | Self::Resource(_) | Self::RenderPass(_) => QuadShader::Color,
+            Self::Video(_) => QuadShader::Video,
+        }
+    }
 }
 
 /// One draw call's worth of state.
@@ -943,9 +1020,81 @@ struct DrawCmd {
     /// Number of vertices (6 for an unclipped quad; 3, 6, or 9 for a
     /// near-plane-clipped polygon triangulated as a fan).
     vertex_count: u32,
-    /// Which of the frame's color matrices it multiplies in (0: none).
-    matrices: u32,
+    /// Which of the frame's [`QuadUniforms`] it is drawn by: the color
+    /// matrices it multiplies in (0: none), or a video's own.
+    uniform: u32,
     blend: BlendMode,
+}
+
+/// What the frame's quads are drawn by besides their vertices, each in the
+/// shader's group 1 at its multiple of the stride the device aligns a
+/// uniform's offset to: the color matrices a quad drawing a pass multiplies
+/// in ([`QuadMatrices`]), and how a video's planes are drawn
+/// ([`VideoUniform`]).
+struct QuadUniforms {
+    stride: usize,
+    bytes: Vec<u8>,
+}
+
+impl QuadUniforms {
+    /// Which has no color matrices: every quad's that isn't of a pass with
+    /// some, or of a video.
+    const NO_MATRICES: u32 = 0;
+
+    /// With that of no color matrices, the first.
+    fn new(stride: usize) -> Self {
+        let mut uniforms = Self {
+            stride,
+            bytes: Vec::new(),
+        };
+        uniforms.push(&QuadMatrices::NONE);
+        uniforms
+    }
+
+    /// Which one `uniform` is. Past what a buffer may hold (which a frame
+    /// Viz takes doesn't get to), the first.
+    fn push<T: bytemuck::Pod>(&mut self, uniform: &T) -> u32 {
+        let uniform = bytemuck::bytes_of(uniform);
+        let at = self.bytes.len();
+        let (Some(index), Some(end)) = (
+            at.checked_div(self.stride)
+                .and_then(|index| u32::try_from(index).ok()),
+            at.checked_add(self.stride),
+        ) else {
+            return Self::NO_MATRICES;
+        };
+        self.bytes.extend_from_slice(uniform);
+        self.bytes.resize(end, 0);
+        index
+    }
+}
+
+/// What the frame's quads are drawn from, on the GPU.
+struct QuadBuffers {
+    vertices: Vec<wgpu::Buffer>,
+    /// The frame's [`QuadUniforms`], and how far apart they are.
+    uniforms: wgpu::BindGroup,
+    stride: u32,
+}
+
+/// Where the quads of an open render pass are drawn.
+#[derive(Clone, Copy)]
+struct QuadTarget {
+    format: wgpu::TextureFormat,
+    /// All of it, for a quad with no scissor.
+    full: (u32, u32, u32, u32),
+    /// Whether a mask is drawn: not in the root, whose quads are all over
+    /// what is there.
+    allow_mask: bool,
+}
+
+/// What the quads drawn so far have set in an open render pass, which the
+/// next needn't again.
+#[derive(Default)]
+struct QuadsBound {
+    pipeline: Option<(QuadShader, BlendMode)>,
+    vertices: Option<usize>,
+    uniform: Option<u32>,
 }
 
 /// Where a pass is drawn: into a texture of `size`, whose pixel (0, 0) is
@@ -1186,7 +1335,7 @@ fn build_backdrop_draw<'a>(
     texels: RectF,
     texture_size: Size,
     source: Source,
-    fg_matrices: u32,
+    fg_uniform: u32,
     sqs: &SharedQuadState,
     target_size: Size,
     content_limit: (u32, u32, u32, u32),
@@ -1346,7 +1495,7 @@ fn build_backdrop_draw<'a>(
                     source,
                     false,
                     [1.0; 4],
-                    fg_matrices,
+                    fg_uniform,
                     BlendMode::SrcOver,
                 )
             }
@@ -1365,7 +1514,7 @@ fn build_backdrop_draw<'a>(
                 source,
                 false,
                 [1.0; 4],
-                fg_matrices,
+                fg_uniform,
                 BlendMode::SrcOver,
             ),
         })
@@ -1387,7 +1536,7 @@ fn build_backdrop_draw<'a>(
         Source::White,
         true,
         [sqs.opacity; 4],
-        0,
+        QuadUniforms::NO_MATRICES,
         sqs.blend_mode,
     )?;
     Some(BackdropDraw {
@@ -1434,7 +1583,7 @@ fn push_projected_ring(
     source: Source,
     linear: bool,
     color: [f32; 4],
-    matrices: u32,
+    uniform: u32,
     blend: BlendMode,
 ) -> Option<DrawCmd> {
     let count = poly.len();
@@ -1517,7 +1666,7 @@ fn push_projected_ring(
         buffer,
         first_vertex,
         vertex_count,
-        matrices,
+        uniform,
         blend,
     })
 }
@@ -1540,7 +1689,7 @@ fn push_quad(
     source: Source,
     nearest: bool,
     color: [f32; 4],
-    matrices: u32,
+    uniform: u32,
     blend: BlendMode,
 ) -> Option<DrawCmd> {
     let linear = !nearest && !filter_has_no_effect(rect, texels, transform);
@@ -1560,7 +1709,7 @@ fn push_quad(
         source,
         linear,
         color,
-        matrices,
+        uniform,
         blend,
     )
 }
@@ -1589,7 +1738,7 @@ fn push_polygon(
     source: Source,
     nearest: bool,
     color: [f32; 4],
-    matrices: u32,
+    uniform: u32,
     blend: BlendMode,
 ) -> Option<DrawCmd> {
     let linear = !nearest && !filter_has_no_effect(rect, texels, transform);
@@ -1608,7 +1757,7 @@ fn push_polygon(
         source,
         linear,
         color,
-        matrices,
+        uniform,
         blend,
     )
 }
@@ -1704,6 +1853,9 @@ pub struct WgpuRenderer {
     shared_images: Arc<GpuSharedImages>,
     context: Arc<GpuContext>,
     resources: HashMap<ResourceId, UploadedResource>,
+    /// The pictures the frame's videos show, and what their samples stand
+    /// for: this frame's alone, as the numbers are.
+    videos: HashMap<VideoStreamId, (UploadedVideo, YuvColorSpace)>,
     /// The textures the frame's passes other than the root are drawn into,
     /// by id, kept while frames have those passes (Chromium's render pass
     /// backings).
@@ -1790,6 +1942,7 @@ impl WgpuRenderer {
             shared_images,
             context,
             resources: HashMap::new(),
+            videos: HashMap::new(),
             render_passes: HashMap::new(),
             filtered: HashMap::new(),
             filter_pipelines: None,
@@ -1955,6 +2108,15 @@ impl WgpuRenderer {
                 self.resources.insert(*id, backing.uploaded.clone());
             }
         }
+        self.videos = frame
+            .videos
+            .iter()
+            .filter_map(|(video, image)| {
+                let backing = image.downcast_ref::<VideoImageBacking>()?;
+                (backing.generation == self.context.generation)
+                    .then(|| (*video, (backing.uploaded.clone(), backing.color_space)))
+            })
+            .collect();
     }
 
     fn scissor(size: Size, clip: Option<RectF>) -> Option<(u32, u32, u32, u32)> {
@@ -2171,9 +2333,9 @@ impl WgpuRenderer {
         // VERTICES_PER_BUFFER at most.
         let mut vertices: Vec<Vec<Vertex>> = vec![Vec::new()];
         let mut passes: Vec<PassDraw<'_>> = Vec::new();
-        // The color matrices quads drawing passes multiply in, the first
-        // none (every other quad's); which of them each pass's quads do.
-        let mut matrices = vec![QuadMatrices::NONE];
+        // What the quads are drawn by besides: which of it each pass's quads
+        // multiply in.
+        let mut uniforms = QuadUniforms::new(usize::try_from(self.context.uniform_stride).ok()?);
         let mut matrices_of: HashMap<RenderPassId, u32> = HashMap::new();
         // The passes drawn so far, by id: where their textures start.
         let mut drawn: HashMap<RenderPassId, PointF> = HashMap::new();
@@ -2236,6 +2398,7 @@ impl WgpuRenderer {
                 &matrices_of,
                 &backdrops,
                 &mut vertices,
+                &mut uniforms,
             );
             let has_backdrop = steps.iter().any(|s| matches!(s, PassStep::Backdrop(_)));
             let backdrop_bounds = if id.is_some() && !pass.backdrop_filters.is_empty() {
@@ -2265,12 +2428,7 @@ impl WgpuRenderer {
             if let Some(id) = id {
                 drawn.insert(id, target.origin);
                 if let Some(quad) = QuadMatrices::of(quad_filters) {
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "one for each pass at most, MAX_RENDER_PASSES and one"
-                    )]
-                    matrices_of.insert(id, matrices.len() as u32);
-                    matrices.push(quad);
+                    matrices_of.insert(id, uniforms.push(&quad));
                 }
                 if let Some(bounds) = backdrop_bounds {
                     let (pass_filters, quad_filters) = pass
@@ -2337,27 +2495,21 @@ impl WgpuRenderer {
                 Source::White,
                 true,
                 [1.0; 4],
-                0,
+                QuadUniforms::NO_MATRICES,
                 BlendMode::SrcOver,
             )
         });
 
         let root_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        // Over what is there, and a mask's (only in a pass, as Viz takes a
-        // frame's).
-        let root_pipeline = self.context.pipeline(texture.format(), BlendMode::SrcOver);
-        let pass_pipeline = self
-            .context
-            .pipeline(RENDER_PASS_FORMAT, BlendMode::SrcOver);
-        let mask_pipeline = self.context.pipeline(RENDER_PASS_FORMAT, BlendMode::DstIn);
-
-        let buffers = vertices
-            .iter()
-            .filter(|vertices| !vertices.is_empty())
-            .map(|vertices| self.vertex_buffer(vertices))
-            .collect::<Option<Vec<_>>>()?;
-        let matrices = self.matrices_bind_group(&matrices)?;
-        let stride = u32::try_from(self.context.matrices_stride).ok()?;
+        let buffers = QuadBuffers {
+            vertices: vertices
+                .iter()
+                .filter(|vertices| !vertices.is_empty())
+                .map(|vertices| self.vertex_buffer(vertices))
+                .collect::<Option<Vec<_>>>()?,
+            uniforms: self.uniforms_bind_group(&uniforms)?,
+            stride: u32::try_from(uniforms.stride).ok()?,
+        };
 
         let bg = frame.background_color.premultiplied_f32();
         let mut encoder = self
@@ -2372,7 +2524,7 @@ impl WgpuRenderer {
             ..
         } in &passes
         {
-            let (target_tex, view, pipeline, clear, allow_mask) = match id {
+            let (target_tex, view, format, clear) = match id {
                 Some(id) => {
                     let Some(pass_tex) = self.render_passes.get(id) else {
                         continue;
@@ -2380,9 +2532,8 @@ impl WgpuRenderer {
                     (
                         &pass_tex.texture,
                         &pass_tex.view,
-                        &pass_pipeline,
+                        RENDER_PASS_FORMAT,
                         wgpu::Color::TRANSPARENT,
-                        true,
                     )
                 }
                 None => {
@@ -2393,8 +2544,8 @@ impl WgpuRenderer {
                         a: bg[3] as f64,
                     };
                     match &root_offscreen {
-                        Some(off) => (&off.texture, &off.view, &pass_pipeline, clear, false),
-                        None => (texture, &root_view, &root_pipeline, clear, false),
+                        Some(off) => (&off.texture, &off.view, RENDER_PASS_FORMAT, clear),
+                        None => (texture, &root_view, texture.format(), clear),
                     }
                 }
             };
@@ -2403,7 +2554,11 @@ impl WgpuRenderer {
             } else {
                 "viz root pass"
             };
-            let full = (0, 0, target.size.width, target.size.height);
+            let target = QuadTarget {
+                format,
+                full: (0, 0, target.size.width, target.size.height),
+                allow_mask: id.is_some(),
+            };
             let mut cleared = false;
             let mut cursor = 0_usize;
             while cursor < steps.len() {
@@ -2435,31 +2590,12 @@ impl WgpuRenderer {
                             occlusion_query_set: None,
                             multiview_mask: None,
                         });
-                        if !buffers.is_empty() {
-                            pass.set_pipeline(pipeline);
-                            let mut bound = None;
-                            let mut bound_matrices = None;
-                            let mut blend = BlendMode::SrcOver;
-                            for step in steps.get(start..cursor).unwrap_or_default() {
-                                let PassStep::Quad(cmd) = step else {
-                                    continue;
-                                };
-                                self.encode_quad(
-                                    &mut pass,
-                                    cmd,
-                                    None,
-                                    full,
-                                    allow_mask,
-                                    pipeline,
-                                    &mask_pipeline,
-                                    &buffers,
-                                    &matrices,
-                                    stride,
-                                    &mut bound,
-                                    &mut bound_matrices,
-                                    &mut blend,
-                                );
-                            }
+                        let mut bound = QuadsBound::default();
+                        for step in steps.get(start..cursor).unwrap_or_default() {
+                            let PassStep::Quad(cmd) = step else {
+                                continue;
+                            };
+                            self.encode_quad(&mut pass, cmd, None, target, &buffers, &mut bound);
                         }
                     }
                     Some(PassStep::Backdrop(bd)) => {
@@ -2574,24 +2710,18 @@ impl WgpuRenderer {
                                             occlusion_query_set: None,
                                             multiview_mask: None,
                                         });
-                                    gpass.set_pipeline(&pass_pipeline);
-                                    let mut bound = None;
-                                    let mut bound_matrices = None;
-                                    let mut blend = BlendMode::SrcOver;
+                                    let group_target = QuadTarget {
+                                        format: RENDER_PASS_FORMAT,
+                                        full: group_full,
+                                        allow_mask: false,
+                                    };
                                     self.encode_quad(
                                         &mut gpass,
                                         fg,
                                         None,
-                                        group_full,
-                                        false,
-                                        &pass_pipeline,
-                                        &mask_pipeline,
+                                        group_target,
                                         &buffers,
-                                        &matrices,
-                                        stride,
-                                        &mut bound,
-                                        &mut bound_matrices,
-                                        &mut blend,
+                                        &mut QuadsBound::default(),
                                     );
                                 }
                                 let final_tex = if group.fg_filters.is_empty() {
@@ -2632,24 +2762,13 @@ impl WgpuRenderer {
                                         occlusion_query_set: None,
                                         multiview_mask: None,
                                     });
-                                bpass.set_pipeline(pipeline);
-                                let mut bound = None;
-                                let mut bound_matrices = None;
-                                let mut blend = BlendMode::SrcOver;
                                 self.encode_quad(
                                     &mut bpass,
                                     &group.blit,
                                     Some(&final_tex),
-                                    full,
-                                    allow_mask,
-                                    pipeline,
-                                    &mask_pipeline,
+                                    target,
                                     &buffers,
-                                    &matrices,
-                                    stride,
-                                    &mut bound,
-                                    &mut bound_matrices,
-                                    &mut blend,
+                                    &mut QuadsBound::default(),
                                 );
                             }
                         }
@@ -2714,24 +2833,18 @@ impl WgpuRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&root_pipeline);
-            let mut bound = None;
-            let mut bound_matrices = None;
-            let mut blend = BlendMode::SrcOver;
+            let root_target = QuadTarget {
+                format: texture.format(),
+                full: (0, 0, size.width, size.height),
+                allow_mask: false,
+            };
             self.encode_quad(
                 &mut pass,
                 blit,
                 Some(off),
-                (0, 0, size.width, size.height),
-                false,
-                &root_pipeline,
-                &mask_pipeline,
+                root_target,
                 &buffers,
-                &matrices,
-                stride,
-                &mut bound,
-                &mut bound_matrices,
-                &mut blend,
+                &mut QuadsBound::default(),
             );
         }
         let readback = (copy && self.output().readback())
@@ -2755,76 +2868,58 @@ impl WgpuRenderer {
 
     /// Records a single [`DrawCmd`] into an open render pass, substituting
     /// `override_texture` when blitting a transient offscreen target.
-    #[expect(clippy::too_many_arguments, reason = "open render pass binding state")]
     fn encode_quad(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         cmd: &DrawCmd,
         override_texture: Option<&UploadedResource>,
-        full: (u32, u32, u32, u32),
-        allow_mask: bool,
-        src_over: &wgpu::RenderPipeline,
-        dst_in: &wgpu::RenderPipeline,
-        buffers: &[wgpu::Buffer],
-        matrices: &wgpu::BindGroup,
-        stride: u32,
-        bound: &mut Option<usize>,
-        bound_matrices: &mut Option<u32>,
-        blend: &mut BlendMode,
+        target: QuadTarget,
+        buffers: &QuadBuffers,
+        bound: &mut QuadsBound,
     ) {
-        let (x, y, w, h) = cmd.scissor.unwrap_or(full);
-        if w == 0 || h == 0 {
+        let (x, y, w, h) = cmd.scissor.unwrap_or(target.full);
+        if w == 0 || h == 0 || (cmd.blend != BlendMode::SrcOver && !target.allow_mask) {
             return;
         }
-        if cmd.blend != *blend {
-            // The root's quads are all over what is there.
-            if !allow_mask {
-                return;
-            }
-            pass.set_pipeline(match cmd.blend {
-                BlendMode::SrcOver => src_over,
-                BlendMode::DstIn => dst_in,
-            });
-            *blend = cmd.blend;
+        let texture = match (override_texture, cmd.source) {
+            (Some(texture), _) => Some(texture),
+            (None, Source::White) => Some(&self.context.white),
+            (None, Source::Resource(id)) => self.resources.get(&id),
+            (None, Source::RenderPass(id)) => self
+                .filtered
+                .get(&id)
+                .or_else(|| self.render_passes.get(&id)),
+            (None, Source::Video(_)) => None,
+        };
+        let bind_group = match (texture, cmd.source) {
+            (Some(texture), _) if cmd.linear => self.context.linear(texture),
+            (Some(texture), _) => &texture.bind_group,
+            (None, Source::Video(id)) => match self.videos.get(&id) {
+                Some((video, _)) => &video.bind_group,
+                None => return,
+            },
+            (None, _) => return,
+        };
+        let shader = cmd.source.shader();
+        if bound.pipeline != Some((shader, cmd.blend)) {
+            pass.set_pipeline(&self.context.pipeline(target.format, shader, cmd.blend));
+            bound.pipeline = Some((shader, cmd.blend));
         }
-        if *bound != Some(cmd.buffer) {
-            let Some(buffer) = buffers.get(cmd.buffer) else {
+        if bound.vertices != Some(cmd.buffer) {
+            let Some(vertices) = buffers.vertices.get(cmd.buffer) else {
                 return;
             };
-            pass.set_vertex_buffer(0, buffer.slice(..));
-            *bound = Some(cmd.buffer);
+            pass.set_vertex_buffer(0, vertices.slice(..));
+            bound.vertices = Some(cmd.buffer);
         }
         pass.set_scissor_rect(x, y, w, h);
-        let texture = match override_texture {
-            Some(tex) => tex,
-            None => match cmd.source {
-                Source::White => &self.context.white,
-                Source::Resource(id) => match self.resources.get(&id) {
-                    Some(resource) => resource,
-                    None => return,
-                },
-                Source::RenderPass(id) => match self
-                    .filtered
-                    .get(&id)
-                    .or_else(|| self.render_passes.get(&id))
-                {
-                    Some(texture) => texture,
-                    None => return,
-                },
-            },
-        };
-        let bind_group = if cmd.linear {
-            self.context.linear(texture)
-        } else {
-            &texture.bind_group
-        };
         pass.set_bind_group(0, bind_group, &[]);
-        if *bound_matrices != Some(cmd.matrices) {
-            let Some(offset) = cmd.matrices.checked_mul(stride) else {
+        if bound.uniform != Some(cmd.uniform) {
+            let Some(offset) = cmd.uniform.checked_mul(buffers.stride) else {
                 return;
             };
-            pass.set_bind_group(1, matrices, &[offset]);
-            *bound_matrices = Some(cmd.matrices);
+            pass.set_bind_group(1, &buffers.uniforms, &[offset]);
+            bound.uniform = Some(cmd.uniform);
         }
         let vertices = cmd.first_vertex..cmd.first_vertex.saturating_add(cmd.vertex_count);
         pass.draw(vertices, 0..1);
@@ -2838,6 +2933,10 @@ impl WgpuRenderer {
     /// as [`DrawPolygon`]s, depth-sorted and split along plane intersections
     /// via [`BspTree`], and emitted back-to-front. Quads with
     /// `sorting_context_id == 0` stay on the zero-overhead 2D/perspective path.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "what earlier passes left, and what the frame's quads are put in"
+    )]
     fn quads_of<'a>(
         &self,
         pass: &CompositorRenderPass,
@@ -2846,6 +2945,7 @@ impl WgpuRenderer {
         matrices_of: &HashMap<RenderPassId, u32>,
         backdrops: &HashMap<RenderPassId, BackdropSpec<'a>>,
         vertices: &mut Vec<Vec<Vertex>>,
+        uniforms: &mut QuadUniforms,
     ) -> Vec<PassStep<'a>> {
         struct ResolvedQuad<'a> {
             rect: RectF,
@@ -2856,7 +2956,7 @@ impl WgpuRenderer {
             texture_size: Size,
             nearest: bool,
             color: [f32; 4],
-            matrices: u32,
+            uniform: u32,
             backdrop: Option<BackdropSpec<'a>>,
         }
 
@@ -2865,68 +2965,84 @@ impl WgpuRenderer {
         let (dx, dy) = (-target.origin.x, -target.origin.y);
         let content_limit = (0, 0, target.content_size.width, target.content_size.height);
 
-        let resolve =
-            |quad: &protocol::viz::DrawQuad, sqs: SharedQuadState| -> Option<ResolvedQuad<'a>> {
-                let scissor = Self::scissor(target.size, sqs.clip_rect.map(|c| c.offset(dx, dy)));
-                let mut matrices = 0;
-                let mut backdrop = None;
-                let (source, texels, texture_size, nearest, color) = match quad.material {
-                    Material::SolidColor { color } => {
-                        let c = color.premultiplied_f32().map(|v| v * sqs.opacity);
-                        let unit = RectF::new(0.0, 0.0, 1.0, 1.0);
-                        (Source::White, unit, Size::new(1, 1), true, c)
-                    }
-                    Material::Texture {
-                        resource_id,
+        let mut resolve = |quad: &protocol::viz::DrawQuad,
+                           sqs: SharedQuadState|
+         -> Option<ResolvedQuad<'a>> {
+            let scissor = Self::scissor(target.size, sqs.clip_rect.map(|c| c.offset(dx, dy)));
+            let mut uniform = QuadUniforms::NO_MATRICES;
+            let mut backdrop = None;
+            let (source, texels, texture_size, nearest, color) = match quad.material {
+                Material::SolidColor { color } => {
+                    let c = color.premultiplied_f32().map(|v| v * sqs.opacity);
+                    let unit = RectF::new(0.0, 0.0, 1.0, 1.0);
+                    (Source::White, unit, Size::new(1, 1), true, c)
+                }
+                Material::Texture {
+                    resource_id,
+                    tex_coord_rect,
+                    nearest_neighbor,
+                } => {
+                    let res = self.resources.get(&resource_id)?;
+                    (
+                        Source::Resource(resource_id),
                         tex_coord_rect,
+                        res.size,
                         nearest_neighbor,
-                    } => {
-                        let res = self.resources.get(&resource_id)?;
-                        (
-                            Source::Resource(resource_id),
-                            tex_coord_rect,
-                            res.size,
-                            nearest_neighbor,
-                            [sqs.opacity; 4],
-                        )
+                        [sqs.opacity; 4],
+                    )
+                }
+                // Its rect is in that pass's space, where its texture starts at
+                // the pass's origin.
+                Material::RenderPass { render_pass_id } => {
+                    let origin = drawn.get(&render_pass_id)?;
+                    let texture = self.render_passes.get(&render_pass_id)?;
+                    let texels = quad.rect.offset(-origin.x, -origin.y);
+                    if let Some(&matrices) = matrices_of.get(&render_pass_id) {
+                        uniform = matrices;
                     }
-                    // Its rect is in that pass's space, where its texture starts at
-                    // the pass's origin.
-                    Material::RenderPass { render_pass_id } => {
-                        let origin = drawn.get(&render_pass_id)?;
-                        let texture = self.render_passes.get(&render_pass_id)?;
-                        let texels = quad.rect.offset(-origin.x, -origin.y);
-                        matrices = matrices_of.get(&render_pass_id).copied().unwrap_or(0);
-                        if let Some(&spec) = backdrops.get(&render_pass_id) {
-                            if !(sqs.opacity > 0.0 && sqs.opacity.is_finite()) {
-                                return None;
-                            }
-                            backdrop = Some(spec);
+                    if let Some(&spec) = backdrops.get(&render_pass_id) {
+                        if !(sqs.opacity > 0.0 && sqs.opacity.is_finite()) {
+                            return None;
                         }
-                        (
-                            Source::RenderPass(render_pass_id),
-                            texels,
-                            texture.size,
-                            false,
-                            [sqs.opacity; 4],
-                        )
+                        backdrop = Some(spec);
                     }
-                    // The aggregator has replaced it with the surface's quads.
-                    Material::Surface { .. } => return None,
-                };
-                Some(ResolvedQuad {
-                    rect: quad.rect,
-                    sqs,
-                    scissor,
-                    source,
-                    texels,
-                    texture_size,
-                    nearest,
-                    color,
-                    matrices,
-                    backdrop,
-                })
+                    (
+                        Source::RenderPass(render_pass_id),
+                        texels,
+                        texture.size,
+                        false,
+                        [sqs.opacity; 4],
+                    )
+                }
+                // Its part of the picture is of a whole whose sides
+                // are 1, whatever its size.
+                Material::Video { stream, uv_rect } => {
+                    let (video, color_space) = self.videos.get(&stream)?;
+                    uniform = uniforms.push(&VideoUniform::new(video.size, *color_space, uv_rect)?);
+                    (
+                        Source::Video(stream),
+                        uv_rect,
+                        Size::new(1, 1),
+                        false,
+                        [sqs.opacity; 4],
+                    )
+                }
+                // The aggregator has replaced it with the surface's quads.
+                Material::Surface { .. } => return None,
             };
+            Some(ResolvedQuad {
+                rect: quad.rect,
+                sqs,
+                scissor,
+                source,
+                texels,
+                texture_size,
+                nearest,
+                color,
+                uniform,
+                backdrop,
+            })
+        };
 
         // Walk `pass.quad_list` from back to front (`len - 1` down to `0`).
         let mut cursor = pass.quad_list.len();
@@ -2951,7 +3067,7 @@ impl WgpuRenderer {
                         item.texels,
                         item.texture_size,
                         item.source,
-                        item.matrices,
+                        item.uniform,
                         &item.sqs,
                         target.size,
                         content_limit,
@@ -2983,7 +3099,7 @@ impl WgpuRenderer {
                     item.source,
                     item.nearest,
                     item.color,
-                    item.matrices,
+                    item.uniform,
                     item.sqs.blend_mode,
                 ) {
                     steps.push(PassStep::Quad(cmd));
@@ -3049,7 +3165,7 @@ impl WgpuRenderer {
                         item.texels,
                         item.texture_size,
                         item.source,
-                        item.matrices,
+                        item.uniform,
                         &item.sqs,
                         target.size,
                         content_limit,
@@ -3083,7 +3199,7 @@ impl WgpuRenderer {
                     item.source,
                     item.nearest,
                     item.color,
-                    item.matrices,
+                    item.uniform,
                     item.sqs.blend_mode,
                 ) {
                     steps.push(PassStep::Quad(cmd));
@@ -3102,44 +3218,38 @@ impl WgpuRenderer {
         steps
     }
 
-    /// The frame's color matrices, each at its multiple of the stride the
-    /// device aligns a uniform's offset to, bound a quad's at a time; made
-    /// as [`Self::vertex_buffer`] is.
-    fn matrices_bind_group(&self, matrices: &[QuadMatrices]) -> Option<wgpu::BindGroup> {
-        let stride = usize::try_from(self.context.matrices_stride).ok()?;
-        let size = stride.checked_mul(matrices.len())?;
+    /// The frame's uniforms, bound a quad's at a time; made as
+    /// [`Self::vertex_buffer`] is.
+    fn uniforms_bind_group(&self, uniforms: &QuadUniforms) -> Option<wgpu::BindGroup> {
+        let bytes = &uniforms.bytes;
         let buffer = self.context.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("viz quad matrices"),
-            size: size as u64,
+            label: Some("viz quad uniforms"),
+            size: bytes.len() as u64,
             usage: wgpu::BufferUsages::UNIFORM,
             mapped_at_creation: true,
         });
         let Ok(mut mapped) = buffer.get_mapped_range_mut(..) else {
-            tracing::debug!(bytes = size, "viz: no buffer for a frame's color matrices");
+            tracing::debug!(
+                bytes = bytes.len(),
+                "viz: no buffer for a frame's quads' uniforms"
+            );
             return None;
         };
-        let mut bytes = vec![0; size];
-        for (into, matrices) in bytes.chunks_mut(stride).zip(matrices) {
-            let matrices = bytemuck::bytes_of(matrices);
-            if let Some(into) = into.get_mut(..matrices.len()) {
-                into.copy_from_slice(matrices);
-            }
-        }
-        mapped.slice(..).copy_from_slice(&bytes);
+        mapped.slice(..).copy_from_slice(bytes);
         drop(mapped);
         buffer.unmap();
         Some(
             self.context
                 .device
                 .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("viz quad matrices"),
-                    layout: &self.context.matrices_layout,
+                    label: Some("viz quad uniforms"),
+                    layout: &self.context.uniforms_layout,
                     entries: &[wgpu::BindGroupEntry {
                         binding: 0,
                         resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                             buffer: &buffer,
                             offset: 0,
-                            size: wgpu::BufferSize::new(std::mem::size_of::<QuadMatrices>() as u64),
+                            size: wgpu::BufferSize::new(QUAD_UNIFORM_SIZE),
                         }),
                     }],
                 }),
@@ -3589,18 +3699,12 @@ mod tests {
 
 #[cfg(test)]
 mod shader_tests {
-    use super::SHADER;
-
     /// The quads' shader, rounded clip included, parses and validates as
     /// WGSL (the drawing itself needs a GPU, which the tests don't have).
     #[test]
     fn the_shader_is_valid_wgsl() {
         use wgpu::naga;
-        let source = format!(
-            "{SHADER}{}{}",
-            crate::rounded_corner::ROUNDED_CLIP_WGSL,
-            crate::filters::COLOR_MATRIX_WGSL
-        );
+        let source = crate::gpu_context::quad_shader();
         let module = naga::front::wgsl::parse_str(&source).expect("parses");
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
@@ -3643,6 +3747,8 @@ mod drawing_tests {
 
     use super::*;
     use crate::Display;
+
+    mod video;
 
     const SINK: FrameSinkId = FrameSinkId {
         client_id: 1,
@@ -5171,6 +5277,7 @@ mod drawing_tests {
                 render_pass_list: f.render_pass_list,
                 resources,
                 images,
+                videos: HashMap::new(),
                 background_color: Color::WHITE,
                 size_in_pixels: size,
                 embedded: Default::default(),
@@ -5287,6 +5394,7 @@ mod drawing_tests {
             render_pass_list: passes,
             resources: HashMap::new(),
             images: HashMap::new(),
+            videos: HashMap::new(),
             background_color: Color::WHITE,
             size_in_pixels: size,
             embedded: Default::default(),

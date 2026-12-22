@@ -12,7 +12,7 @@ use bytes::Bytes;
 use ipc::core::channel::{self, Gone, MAX_QUEUED_BYTES, Transport};
 use ipc::core::control::{CONTROL_DESTINATION, Control};
 use ipc::core::frame::BadMessage;
-use ipc::endpoint::{self, Config, Endpoint, Event, Handler, Link, Received};
+use ipc::endpoint::{self, Config, Endpoint, Event, Handler, LargeRegions, Link, Received};
 use ipc::local::{self, Local};
 use ipc::shared_buffer::SharedBuffer;
 use serde::{Deserialize, Serialize};
@@ -50,6 +50,7 @@ fn config(host: bool) -> Config {
         pulled_ring_limit: 4 * TILE,
         pulled_ring_spare: 4 * TILE,
         peer_region_limit: 4 * TILE,
+        large_regions: None,
         queue_limit: MAX_QUEUED_BYTES,
     }
 }
@@ -491,7 +492,14 @@ fn control(sender: &channel::Sender<Local>, control: &Control) {
 /// lane open.
 fn rogue_writer() -> (End, channel::Sender<Local>, End, End) {
     let (host, child) = local::pair(None);
-    let to_writer = End::new(host, config(true));
+    let host_config = Config {
+        large_regions: Some(LargeRegions {
+            len: 8 * TILE,
+            count: 2,
+        }),
+        ..config(true)
+    };
+    let to_writer = End::new(host, host_config);
     let writer = rogue(child);
     let (host, child_end) = local::pair(None);
     let (to_reader, reader) = (
@@ -670,8 +678,9 @@ fn a_writer_that_isnt_ours_gets_nothing_by_what_it_says() {
         assert_eq!(to_writer.gone, Some(Gone::BadMessage(BadMessage::Rejected)));
     }
 
-    // A lane that isn't open, and more than the host makes for it: asked
-    // for, and not made.
+    // A lane that isn't open, and more than the host makes for it (a large
+    // region, which it may have for what isn't a lane's): asked for, and
+    // not made.
     let (mut to_writer, writer, _to_reader, _reader) = rogue_writer();
     for (len, lane) in [
         (TILE, LANE + 1),
@@ -698,6 +707,7 @@ fn a_writer_has_no_more_than_sixteen_regions_it_hasnt_said_it_mapped() {
     let (host, child) = local::pair(None);
     let host_config = Config {
         peer_region_limit: 64 * TILE,
+        large_regions: None,
         ..config(true)
     };
     let mut to_writer = End::new(host, host_config);

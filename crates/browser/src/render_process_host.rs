@@ -11623,6 +11623,7 @@ pub(crate) mod tests {
             checked(CompositorFrameSinkMsg::CreateSharedImage {
                 mailbox: protocol::viz::Mailbox(1),
                 size: gfx::Size::new(2, 2),
+                format: protocol::viz::SharedImageFormat::Rgba8Premul,
                 pixels: protocol::RegionBuffer::from(bytes::Bytes::from(vec![0; 15])),
             }),
             Err(BadMessageReason::FrameSink(

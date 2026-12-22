@@ -1,7 +1,7 @@
 # RFC 0261：影片的畫面進得了 Viz
 
 - 開始日期：2026-12-22
-- 狀態：👍 已接受：2026-12-23（已決定的事項第 1 到 6 條）
+- 狀態：🚧 已排程：2026-12-23（進度在 `progress.md`）
 - 細節：`details.md`
 
 ## 摘要
@@ -44,7 +44,8 @@
 
 ```rust
 // 解碼的 thread：解好一張就上傳，拿回一張 shared image。
-let image = images.create_video(&frame)?;      // 複製進共用記憶體，送一則訊息
+// memory 是這個 process 的影片共用的額度，滿了是 Err(NoMemory)。
+let image = images.create_video(&memory, size, color_space, planes)?;
 
 // 播放流程，在自己的 thread：接下來的幾張和各自的時間，取代上次說的。
 stream.set_frames(&[(image, show_at), /* … */]);
@@ -60,7 +61,7 @@ Layer::Video(VideoLayer { stream: stream.id(), .. })
 
 ## 詳細設計
 
-型別的名字是暫定的。沒有寫進「已決定的事項」的都是 2026-12-22 的看法，照「待決定」逐條確認。
+第 1 段的照做完的樣子寫（2026-12-23）。第 2 段的（時間、影片 layer、`ContextLost`）名字是暫定的，沒有寫進「已決定的事項」的都是 2026-12-22 的看法，照「待決定」逐條確認。
 
 ### 什麼在哪裡
 
@@ -87,8 +88,8 @@ Layer::Video(VideoLayer { stream: stream.id(), .. })
 
 ### shared image 的格式（`protocol`）
 
-- `ResourceFormat` 多一種 `I420`，帶著色彩（矩陣和範圍）。L2 再加 `NV12`。
-- `CreateSharedImage` 帶每個 plane 的**位置和行距**，不假設像素緊密排列：FFmpeg 解出來的每一行後面有空白，GPU 的上傳要 256 的倍數。這樣之後讓解碼器直接解進 region（V 評估）時，格式不用改。
+- `CreateSharedImage` 多一個 `SharedImageFormat`：`Rgba8Premul`，或帶著三個 plane 和色彩（矩陣和範圍）的 `I420`。不加進 `ResourceFormat`：那是 frame 裡的 resource 的格式，影片的畫面不是 frame 的 resource，由 stream 顯示。L2 再加 `NV12`。
+- `CreateSharedImage` 帶每個 plane 的**位置和行距**，不假設像素緊密排列：FFmpeg 解出來的每一行後面有空白，GPU 的上傳要 256 的倍數。這樣之後讓解碼器直接解進 region（V 評估）時，格式不用改。`I420Layout::for_size` 是 machopo 自己寫的那種：每一行補到 256 的倍數，放不下 16 MiB 時（又高又窄的）緊密排列。
 - **一張 shared image 三個 plane**，不是三張：一個號碼、一份額度、一起成功或一起失敗。
 - 奇數的長寬照 4:2:0 的規則，色度的兩邊除以 2 進位（和 F 的 `VideoFrame` 一樣）。
 - 檢查（`check_shared_image`，兩邊共用，不 panic）：長寬不是 0、不超過影片的上限；行距不小於那個 plane 的寬；三個 plane 都在給的位元組裡、互不重疊。不對的是壞訊息。
@@ -99,17 +100,21 @@ region 有三個現成的行為要小心（`details.md` 的「region 的三件�
 
 - **影片的 region 一律 16 MiB，一個 renderer 最多 3 塊**，第一次有影片時才要。16 MiB 放得下 4096 × 2304 的 4:2:0，畫面變大變小都用同一塊，不會因為換畫質而用完。沒碰過的頁面不佔實體記憶體（Windows 上算進 commit 的量）。
 - **上限和 tile 的分開算**：tile 的 64 MiB 不變，影片另外 48 MiB。tile 要不到影片的那一份，影片也不會因為 tile 多要了幾塊就等不到。
+- 大塊只給放不進別的 region 的資料：tile 不會拿走一塊空的影片 region。compositor 要 region 時一律說 16 MiB，不說畫面實際多長，所以小的畫面也不會拿 tile 的。
+- 兩條通道都有：renderer 直接到 GPU process 的，和到 Browser 的控制通道（Viz 是 Browser 的 thread 時走這條）。控制通道上超過 16 MiB 的內容因此不再有放得下的 region，改放在訊息裡；8 到 16 MiB 的和影片共用那 3 塊。
 - 上傳區收走像素之後 region 就空了，所以 3 塊夠同一個 renderer 裡的幾部影片輪流用。
-- **GPU 的記憶體**：`SharedImageLimits` 多影片的一份，每個 renderer 512 MiB；renderer 自己最多用一半，超過時不交那一張（畫面停在前一張），守規矩的 renderer 不會走到壞訊息。和 tile 一樣，Viz 對超過的當成壞訊息。
-- renderer 是 Browser 的 thread 時沒有 region，用 `SharedImages` 的池子。它現在照個數留 64 塊，影片的要改成照位元組算，不然會留住將近 200 MB。
+- **GPU 的記憶體**：`SharedImageLimits` 多影片的一份，每個 renderer 512 MiB；renderer 自己最多用一半，超過時不交那一張（畫面停在前一張），守規矩的 renderer 不會走到壞訊息。和 tile 一樣，Viz 對超過的當成壞訊息。renderer 這一半記在 `VideoMemory`，一個 process 一份、所有 local root 合用；Viz 收到銷毀之後才還，所以接著建的一定排在後面。張數和 tile 的一起算在 65,536 張裡，renderer 自己影片最多四分之一、tile 一半。
+- renderer 是 Browser 的 thread 時沒有 region，用 `SharedImages` 的池子：最多 64 塊、合計 64 MiB，超過時丟掉最早還回來的。留最早的話，影片換了大小或結束之後，舊的會擋住新的和 tile 的。
 
 ### 影片的 stream（`protocol`、`viz`）
 
 - **編號由 renderer 配，只在它的 frame sink 裡有意義**，和 shared image 的號碼一樣：別的 renderer 說不出這一個，所以不用 Browser 授權，也不用登記。sink 沒了，它的 stream 一起沒了。
+- **`SetVideoFrame` 說那部影片現在是哪一張**（第 1 段；第 2 段換成接下來的幾張）。`None` 是拿掉。說了一張它沒有的、或不是影片的畫面時，stream 照舊，不是壞訊息。
+- **stream 只記號碼，不讓畫面活著**：那張被銷毀，或 GPU 做不出來，那部影片就什麼都不顯示。所以播放流程先說下一張，再放掉前一張。這樣 GPU 記憶體在銷毀的當下就還了，兩邊算的額度才會一樣。
 - **和 shared image 走同一條通道**，先建立、後使用的順序不用另外保證。播放流程的 thread 直接送，不經過 compositor thread。
 - **Viz 挑**：這個 frame 大約什麼時候出現在螢幕上，就挑時間不晚於它的最後一張；還沒有一張到時間時，留著現在這一張。挑的規則是一個純函式，給時間和清單就有答案，好測。
 - **排程**：畫面上的 stream 還有沒到時間的畫面時，Viz 讓 vsync 繼續走；沒有換就不畫，24 fps 的影片在 60 Hz 的螢幕上不會多畫。
-- **上限**：一個 sink 幾個 stream、一次幾張（數字在第 2 段定），超過的是壞訊息。號碼對不上任何一張 shared image 的那一張跳過，和 tile 一樣。
+- **上限**：一個 sink 幾個 stream、一次幾張，超過的是壞訊息。第 1 段先用 1,024 個 stream（一個 frame 的影片 quad 也是），第 2 段一起定。號碼對不上任何一張 shared image 的那一張跳過，和 tile 一樣。
 - 影片換了時 Viz 整個視窗重畫，和現在每個 frame 一樣（Viz 還沒有只重畫一部分）。
 
 ### 影片 layer（`compositor`）
@@ -122,10 +127,10 @@ region 有三個現成的行為要小心（`details.md` 的「region 的三件�
 
 ### 畫（`viz`）
 
-- quad 的 `Material` 多一種 `Video`：stream 的編號、取樣的範圍。色彩跟著 shared image 走，不在 quad 裡。
-- 三張 `R8Unorm` 的 texture，亮度和色度都用線性的取樣；色度的位置當成在四個亮度的中間（Chromium 也是）。取樣的範圍往內縮半個像素，邊緣不會混到範圍外面的。
-- shader 多一個進入點，先算出 RGB，後面的圓角、邊緣、不透明度和現在的共用同一段。一個 4 × 4 的矩陣在 CPU 上照色彩算好，shader 不分種類。
-- texture 的池子照大小和格式找。影片的一組三張一起進出。
+- quad 的 `Material` 多一種 `Video`：stream 的編號、取樣的範圍（整張的幾分之幾，不是幾個 texel：下一張可能是別的大小，照樣顯示在同一個地方）。色彩跟著 shared image 走，不在 quad 裡。
+- 三張 `R8Unorm` 的 texture，亮度和色度都用線性的取樣；色度的位置當成在四個亮度的中間（Chromium 也是）。取樣的範圍往內縮半個像素，邊緣不會混到範圍外面的。沒有 mipmap，縮得很小時會有鋸齒（Chromium 影片的 quad 也是線性取樣）。
+- 影片有自己的 fragment shader（`viz` 的 `video`），先算出 RGB，後面的圓角、邊緣、不透明度和現在的共用同一段。三列的矩陣在 CPU 上照色彩算好，shader 不分種類；算出來超過 0 到 1 的夾回去。
+- 影片的 texture 有自己的池子，和 tile 的一樣最多留 32 MB。一組三張一起進出。
 
 ### 安全和邊界
 
@@ -135,7 +140,7 @@ region 有三個現成的行為要小心（`details.md` 的「region 的三件�
 
 ### 測試
 
-- **顏色**：已知的 YUV 色條（兩種矩陣、兩種範圍、奇數的長寬、有空白的行距），畫出來讀回，和 CPU 算的比，每個 channel 差 2 以內。CI 是 lavapipe；DX12、Metal、Vulkan 各在開發機跑同一份測試。
+- **顏色**：已知的 YUV 顏色（兩種矩陣、兩種範圍、奇數的長寬、有空白的行距），畫出來讀回，和 CPU 算的比，每個 channel 差 2 以內。CI 是 lavapipe；DX12、Metal、Vulkan 各在開發機跑同一份測試。
 - **合成**：圓角、`opacity`、旋轉、縮放、`filter`、在 `<iframe>` 裡、`CopyOutput`。
 - **邊界**：每一種不合法的格式都是壞訊息；超過額度、stream 和張數的上限；`gpu_message_fuzz`、`renderer_to_gpu_fuzz` 加上新的訊息。
 - **挑哪一張**：純函式的測試（早了、晚了好幾張、時間相同、清單整份換掉、空的清單）；用手動的時鐘看沒換不畫、還有下一張時 vsync 繼續走、main thread 和 compositor thread 停住時照樣換、回報的張數對。
@@ -209,17 +214,19 @@ region 有三個現成的行為要小心（`details.md` 的「region 的三件�
 6. **範圍和分兩段照「動機」和「分階段」寫的**：只做 8 bit 的 4:2:0，先讓 Viz 畫得出 YUV，再照時間換畫面。
    - 為什麼：顏色和記憶體先單獨驗證，再加上時間，出錯時比較好找；8 bit 的 4:2:0 就是 F 的解碼器交出來的格式。
    - 兩段都做完，網頁上還是看不到影片，要等 V。
+7. **影片和 tile 的共用記憶體上限在 `ipc` 分開算**（第 1 段）：通道的 `Config` 多一種「大塊」，寫明一塊多長、最多幾塊，和原本的上限分開，兩端都照它算；tile 不拿大塊。沒有影片的通道填「沒有大塊」。
+   - 為什麼：哪一塊給了、空了只有 `ipc` 知道；GPU process 也守得住兩邊各自的上限，不只是總數。
+   - 不選 `protocol` 的 `VizChannel` 自己記：只有 renderer 那一端守，而且還是要改 `ipc`，讓它說出哪一塊給了、空了。
+8. **一張畫面最大 4096 × 2304 個像素，一邊不超過 8192；GPU 的額度 Viz 每個 renderer 512 MiB，renderer 自己最多用一半**（第 1 段）。額度是先給的數字，第 2 段量過再調。
+   - 為什麼：第 4 條的 16 MiB 放得下的就是這麼大，4K 和直的影片都可以。一半是 256 MiB，1080p 約 86 張、4K 約 21 張；用完時新的畫面不交，影片停在前一張。
+   - 不選放寬到 8K（8192 × 4608，Firefox 的上限）：共用記憶體要改成 64 MiB 一塊、一個 renderer 192 MiB，而軟體解碼 8K 多半跑不順（沒有量過）。再大的等硬體解碼。
+9. **色彩由播放流程決定**（第 1 段）：交給 Viz 的一定是 BT.601 或 BT.709，加上 full 或 limited range；其他的是壞訊息。沒寫明的怎麼猜、BT.2020 怎麼辦，V 開始時定。
+   - 為什麼：播放流程知道檔案和編碼的格式、原始的大小，換畫質時也能固定用同一種；`drawImage(video)` 可以用同一個答案。Chromium 在拆檔案時猜，Firefox 在解碼器猜（`details.md` 的「Chromium 怎麼做」）。
+   - 不選 Viz 自己猜：它只看得到畫面的大小，換畫質時可能從一種跳到另一種。
 
 ## 待決定
 
-每一段開始時定，括號裡是 2026-12-22 的看法。
-
-第 1 段開始時：
-
-- 上傳的最後一步（staging buffer 到 texture）等下一次 submit 才送出：Viz 沒有在畫時，排隊的畫面會多佔一份 staging buffer，要不要自己 submit。
-- 影片和 tile 的 region 上限在哪裡分開算：`ipc` 的 `Config` 多一個照長度的上限，或 `protocol` 的 `VizChannel` 自己記。
-- 影片的最大尺寸（4096 × 2304，再大的等硬體解碼）；GPU 額度的數字（512 MiB，量過再定）。
-- 不認得的色彩（BT.2020 或沒寫的）誰決定當成什麼（播放流程，V）；Viz 只收兩種矩陣（是）。
+第 1 段要定的都定了（第 7 到 9 條）。
 
 第 2 段開始時：
 

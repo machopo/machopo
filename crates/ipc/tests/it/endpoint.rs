@@ -79,6 +79,7 @@ fn config(host: bool) -> Config {
         pulled_ring_limit: 4 << 20,
         pulled_ring_spare: 1 << 20,
         peer_region_limit: 4 << 20,
+        large_regions: None,
         queue_limit: MAX_QUEUED_BYTES,
     }
 }
@@ -237,6 +238,7 @@ fn a_host_at_its_limit_of_regions_sends_large_bytes_in_the_message() {
         Config {
             region_limit: 256 * KIB,
             peer_region_limit: 256 * KIB,
+            large_regions: None,
             ..config(true)
         },
     );

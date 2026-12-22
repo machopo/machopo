@@ -56,6 +56,7 @@ mod rounded_corner;
 mod sink_auth;
 pub mod surface_aggregator;
 mod thread;
+mod video;
 mod viz_main;
 mod wgpu_renderer;
 

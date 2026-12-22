@@ -98,6 +98,7 @@ fn config(host: bool, region_limit: usize) -> Config {
         pulled_ring_limit: 4 << 20,
         pulled_ring_spare: 1 << 20,
         peer_region_limit: 4 << 20,
+        large_regions: None,
         queue_limit: MAX_QUEUED_BYTES,
     }
 }

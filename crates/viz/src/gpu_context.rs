@@ -18,11 +18,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use gfx::Size;
 use protocol::SharedBuffer;
-use protocol::viz::{BlendMode, MAX_TEXTURE_SIZE};
+use protocol::viz::{BlendMode, I420Layout, MAX_TEXTURE_SIZE, chroma_size};
 use viz_platform::DeviceNeeds;
 
-use crate::display::Pixels;
-use crate::wgpu_renderer::{SHADER, UploadedResource, Vertex};
+use crate::display::{PixelBytes, Pixels};
+use crate::video::{UploadedVideo, VIDEO_WGSL};
+use crate::wgpu_renderer::{QUAD_WGSL, QuadShader, SHADER, UploadedResource, Vertex};
 
 /// The environment variable that picks the adapter: `cpu` for the CPU
 /// one; unset, empty or `gpu` for a GPU when there is one.
@@ -167,16 +168,22 @@ pub(crate) struct GpuContext {
     pub(crate) device: wgpu::Device,
     pub(crate) queue: wgpu::Queue,
     pub(crate) bind_group_layout: wgpu::BindGroupLayout,
-    /// The color matrices of the quads that draw passes (group 1 of the
-    /// quads' shader), and how far apart each quad's are in their buffer.
-    pub(crate) matrices_layout: wgpu::BindGroupLayout,
-    pub(crate) matrices_stride: u64,
+    /// A video's planes, and their sampler (group 0 of its quads' shader).
+    video_layout: wgpu::BindGroupLayout,
+    /// What a quad is drawn by besides its vertices (group 1 of the quads'
+    /// shaders: a pass's color matrices, how a video's planes are drawn),
+    /// and how far apart each quad's is in their buffer.
+    pub(crate) uniforms_layout: wgpu::BindGroupLayout,
+    pub(crate) uniform_stride: u64,
     pub(crate) sampler: wgpu::Sampler,
     pub(crate) linear_sampler: wgpu::Sampler,
     shader: wgpu::ShaderModule,
     pipeline_layout: wgpu::PipelineLayout,
+    /// A video's quads' fragment shader and layout, made when one is first
+    /// drawn: few pages have any.
+    video_shader: OnceLock<(wgpu::ShaderModule, wgpu::PipelineLayout)>,
     /// The quads' pipeline for each output format drawn to.
-    pipelines: Mutex<HashMap<(wgpu::TextureFormat, BlendMode), wgpu::RenderPipeline>>,
+    pipelines: Mutex<HashMap<PipelineKey, wgpu::RenderPipeline>>,
     /// 1x1 opaque white, used for solid color quads.
     pub(crate) white: UploadedResource,
     /// Held by whoever submits, and by a renderer while it configures its
@@ -193,8 +200,33 @@ pub(crate) struct GpuContext {
     pub(crate) pool: Arc<TexturePool>,
 }
 
-/// The bytes of a quad's color matrices in the quads' shader.
-const QUAD_MATRICES_SIZE: u64 = std::mem::size_of::<crate::filters::QuadMatrices>() as u64;
+/// What tells one of the quads' pipelines from another.
+type PipelineKey = (wgpu::TextureFormat, QuadShader, BlendMode);
+
+/// The bytes of what a quad is drawn by besides its vertices: its color
+/// matrices', the longest.
+pub(crate) const QUAD_UNIFORM_SIZE: u64 =
+    std::mem::size_of::<crate::filters::QuadMatrices>() as u64;
+
+const _: () =
+    assert!(std::mem::size_of::<crate::video::VideoUniform>() as u64 <= QUAD_UNIFORM_SIZE);
+
+/// The quads' shader, whole.
+pub(crate) fn quad_shader() -> String {
+    format!(
+        "{QUAD_WGSL}{SHADER}{}{}",
+        crate::rounded_corner::ROUNDED_CLIP_WGSL,
+        crate::filters::COLOR_MATRIX_WGSL
+    )
+}
+
+/// That of videos' quads.
+pub(crate) fn video_shader() -> String {
+    format!(
+        "{QUAD_WGSL}{VIDEO_WGSL}{}",
+        crate::rounded_corner::ROUNDED_CLIP_WGSL
+    )
+}
 
 /// The kinds of wgpu's errors, as Viz handles them (Chromium's GPU process
 /// loses the context on a client's error); the worst last.
@@ -265,16 +297,85 @@ fn tolerating_validation() -> bool {
 /// texture and what draws it costs about as much as copying its pixels).
 /// It keeps the newest, up to `POOL_BYTES` and `POOL_TEXTURES`: a window
 /// resized leaves tiles of many sizes that are never asked for again.
+/// Videos' pictures, each a few megabytes, are kept as much apart: they
+/// would push out every tile's.
 #[derive(Default)]
 pub(crate) struct TexturePool {
-    free: Mutex<FreeTextures>,
+    free: Mutex<FreeTextures<UploadedResource>>,
+    videos: Mutex<FreeTextures<UploadedVideo>>,
 }
 
-#[derive(Default)]
-struct FreeTextures {
+struct FreeTextures<T> {
     /// The oldest first.
-    textures: VecDeque<UploadedResource>,
+    textures: VecDeque<T>,
     bytes: usize,
+}
+
+impl<T> Default for FreeTextures<T> {
+    fn default() -> Self {
+        Self {
+            textures: VecDeque::new(),
+            bytes: 0,
+        }
+    }
+}
+
+/// What the pool keeps: how large it is, and the bytes it takes.
+trait Pooled {
+    fn size(&self) -> Size;
+    fn bytes(&self) -> usize;
+}
+
+impl Pooled for UploadedResource {
+    fn size(&self) -> Size {
+        self.size
+    }
+
+    fn bytes(&self) -> usize {
+        self.size.checked_byte_size().unwrap_or(usize::MAX)
+    }
+}
+
+impl Pooled for UploadedVideo {
+    fn size(&self) -> Size {
+        self.size
+    }
+
+    /// A byte a sample.
+    fn bytes(&self) -> usize {
+        let samples = |size: Size| {
+            let (width, height) = (usize::try_from(size.width), usize::try_from(size.height));
+            width
+                .unwrap_or(usize::MAX)
+                .saturating_mul(height.unwrap_or(usize::MAX))
+        };
+        samples(self.size).saturating_add(samples(chroma_size(self.size)).saturating_mul(2))
+    }
+}
+
+impl<T: Pooled> FreeTextures<T> {
+    fn take(&mut self, size: Size) -> Option<T> {
+        let at = self.textures.iter().rposition(|t| t.size() == size)?;
+        let texture = self.textures.remove(at)?;
+        self.bytes = self.bytes.saturating_sub(texture.bytes());
+        Some(texture)
+    }
+
+    fn put(&mut self, texture: T) {
+        let bytes = texture.bytes();
+        // Not one that would push everything else out.
+        if bytes > POOL_BYTES {
+            return;
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.textures.push_back(texture);
+        while self.bytes > POOL_BYTES || self.textures.len() > POOL_TEXTURES {
+            let Some(oldest) = self.textures.pop_front() else {
+                break;
+            };
+            self.bytes = self.bytes.saturating_sub(oldest.bytes());
+        }
+    }
 }
 
 /// The format render passes other than the root are drawn in: premultiplied
@@ -290,53 +391,50 @@ pub(crate) const POOL_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const POOL_TEXTURES: usize = 256;
 
 impl TexturePool {
-    fn free(&self) -> std::sync::MutexGuard<'_, FreeTextures> {
+    fn free(&self) -> std::sync::MutexGuard<'_, FreeTextures<UploadedResource>> {
         self.free.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn videos(&self) -> std::sync::MutexGuard<'_, FreeTextures<UploadedVideo>> {
+        self.videos.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// A texture of `size` to write over, the one put last.
     pub(crate) fn take(&self, size: Size) -> Option<UploadedResource> {
-        let mut free = self.free();
-        let at = free.textures.iter().rposition(|t| t.size == size)?;
-        let texture = free.textures.remove(at)?;
-        free.bytes = free.bytes.saturating_sub(texture_bytes(size));
-        Some(texture)
+        self.free().take(size)
     }
 
     /// Keeps `texture`, which nothing draws any more, letting the oldest
     /// go to stay within what the pool keeps.
     pub(crate) fn put(&self, texture: UploadedResource) {
-        let bytes = texture_bytes(texture.size);
-        // Not one that would push everything else out.
-        if bytes > POOL_BYTES {
-            return;
-        }
-        let mut free = self.free();
-        free.bytes = free.bytes.saturating_add(bytes);
-        free.textures.push_back(texture);
-        while free.bytes > POOL_BYTES || free.textures.len() > POOL_TEXTURES {
-            let Some(oldest) = free.textures.pop_front() else {
-                break;
-            };
-            free.bytes = free.bytes.saturating_sub(texture_bytes(oldest.size));
-        }
+        self.free().put(texture);
+    }
+
+    /// As [`Self::take`], a video's picture's planes'.
+    pub(crate) fn take_video(&self, size: Size) -> Option<UploadedVideo> {
+        self.videos().take(size)
+    }
+
+    /// As [`Self::put`], a video's picture's planes'.
+    pub(crate) fn put_video(&self, video: UploadedVideo) {
+        self.videos().put(video);
     }
 
     /// Lets every texture go (the GPU's memory is out).
     pub(crate) fn clear(&self) {
-        let mut free = self.free();
-        free.textures.clear();
-        free.bytes = 0;
+        *self.free() = FreeTextures::default();
+        *self.videos() = FreeTextures::default();
     }
 
     #[cfg(test)]
     pub(crate) fn sizes(&self) -> Vec<Size> {
         self.free().textures.iter().map(|t| t.size).collect()
     }
-}
 
-fn texture_bytes(size: Size) -> usize {
-    size.checked_byte_size().unwrap_or(usize::MAX)
+    #[cfg(test)]
+    pub(crate) fn video_sizes(&self) -> Vec<Size> {
+        self.videos().textures.iter().map(|t| t.size).collect()
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -518,59 +616,56 @@ impl GpuContext {
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("viz quad shader"),
-            source: wgpu::ShaderSource::Wgsl(
-                format!(
-                    "{SHADER}{}{}",
-                    crate::rounded_corner::ROUNDED_CLIP_WGSL,
-                    crate::filters::COLOR_MATRIX_WGSL
-                )
-                .into(),
-            ),
+            source: wgpu::ShaderSource::Wgsl(quad_shader().into()),
         });
+        let sampled = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let sampler = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("viz quad bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
+            entries: &[sampled(0), sampler(1)],
         });
-        // The color matrices a quad drawing a pass multiplies in: each
-        // quad's at its offset into one buffer of the frame's.
-        let matrices_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("viz quad matrices bgl"),
+        let video_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("viz video bgl"),
+            entries: &[sampled(0), sampled(1), sampled(2), sampler(3)],
+        });
+        // The color matrices a quad drawing a pass multiplies in, or how a
+        // video's planes are drawn: each quad's at its offset into one
+        // buffer of the frame's.
+        let uniforms_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("viz quad uniforms bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: true,
-                    min_binding_size: wgpu::BufferSize::new(QUAD_MATRICES_SIZE),
+                    min_binding_size: wgpu::BufferSize::new(QUAD_UNIFORM_SIZE),
                 },
                 count: None,
             }],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("viz quad layout"),
-            bind_group_layouts: &[Some(&bind_group_layout), Some(&matrices_layout)],
+            bind_group_layouts: &[Some(&bind_group_layout), Some(&uniforms_layout)],
             immediate_size: 0,
         });
-        // Each quad's matrices start at a multiple of the device's
-        // alignment for a uniform's offset (256 at most, by WebGPU).
-        let matrices_stride = QUAD_MATRICES_SIZE.next_multiple_of(
+        // Each quad's starts at a multiple of the device's alignment for a
+        // uniform's offset (256 at most, by WebGPU).
+        let uniform_stride = QUAD_UNIFORM_SIZE.next_multiple_of(
             u64::from(device.limits().min_uniform_buffer_offset_alignment).max(1),
         );
         // A quad drawn 1:1 is sampled at the nearest texel, which keeps
@@ -618,12 +713,14 @@ impl GpuContext {
             device,
             queue,
             bind_group_layout,
-            matrices_layout,
-            matrices_stride,
+            video_layout,
+            uniforms_layout,
+            uniform_stride,
             sampler,
             linear_sampler,
             shader,
             pipeline_layout,
+            video_shader: OnceLock::new(),
             pipelines: Mutex::default(),
             white,
             submit_lock: Arc::new(Mutex::new(())),
@@ -675,12 +772,14 @@ impl GpuContext {
         self.lost.store(true, Ordering::Release);
     }
 
-    /// The quads' pipeline for drawing to `format`, combined with what is
-    /// there by `blend`: over it (premultiplied), or keeping it as much as
-    /// a quad covers it (`DstIn`: what is there times the quad's alpha).
+    /// The pipeline of the quads drawn by `shader`, for drawing to
+    /// `format`, combined with what is there by `blend`: over it
+    /// (premultiplied), or keeping it as much as a quad covers it (`DstIn`:
+    /// what is there times the quad's alpha).
     pub(crate) fn pipeline(
         &self,
         format: wgpu::TextureFormat,
+        shader: QuadShader,
         blend: BlendMode,
     ) -> wgpu::RenderPipeline {
         let blend_state = match blend {
@@ -699,12 +798,20 @@ impl GpuContext {
         };
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         pipelines
-            .entry((format, blend))
+            .entry((format, shader, blend))
             .or_insert_with(|| {
+                let (fragment, entry_point, layout) = match shader {
+                    QuadShader::Color => (&self.shader, "fs_main", &self.pipeline_layout),
+                    QuadShader::Video => {
+                        let (module, layout) =
+                            self.video_shader.get_or_init(|| self.make_video_shader());
+                        (module, "fs_video", layout)
+                    }
+                };
                 self.device
                     .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                         label: Some("viz quad pipeline"),
-                        layout: Some(&self.pipeline_layout),
+                        layout: Some(layout),
                         vertex: wgpu::VertexState {
                             module: &self.shader,
                             entry_point: Some("vs_main"),
@@ -727,8 +834,8 @@ impl GpuContext {
                         depth_stencil: None,
                         multisample: wgpu::MultisampleState::default(),
                         fragment: Some(wgpu::FragmentState {
-                            module: &self.shader,
-                            entry_point: Some("fs_main"),
+                            module: fragment,
+                            entry_point: Some(entry_point),
                             compilation_options: Default::default(),
                             targets: &[Some(wgpu::ColorTargetState {
                                 format,
@@ -743,10 +850,80 @@ impl GpuContext {
             .clone()
     }
 
+    fn make_video_shader(&self) -> (wgpu::ShaderModule, wgpu::PipelineLayout) {
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("viz video shader"),
+                source: wgpu::ShaderSource::Wgsl(video_shader().into()),
+            });
+        let layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("viz video layout"),
+                bind_group_layouts: &[Some(&self.video_layout), Some(&self.uniforms_layout)],
+                immediate_size: 0,
+            });
+        (module, layout)
+    }
+
+    /// The textures of a video's picture of `size`, with nothing in them
+    /// yet.
+    pub(crate) fn video(&self, size: Size) -> UploadedVideo {
+        let chroma = chroma_size(size);
+        let planes = [size, chroma, chroma]
+            .map(|size| texture(&self.device, size, wgpu::TextureFormat::R8Unorm));
+        let [y, u, v] = planes
+            .each_ref()
+            .map(|plane| plane.create_view(&wgpu::TextureViewDescriptor::default()));
+        let plane = |binding, view| wgpu::BindGroupEntry {
+            binding,
+            resource: wgpu::BindingResource::TextureView(view),
+        };
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("viz video bg"),
+            layout: &self.video_layout,
+            entries: &[
+                plane(0, &y),
+                plane(1, &u),
+                plane(2, &v),
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                },
+            ],
+        });
+        UploadedVideo {
+            size,
+            planes,
+            bind_group,
+        }
+    }
+
+    /// The planes `layout` has in `pixels` over what `video`, of their
+    /// size, had: all three through one buffer.
+    pub(crate) fn write_video(
+        &self,
+        video: &UploadedVideo,
+        layout: I420Layout,
+        pixels: Pixels<'_>,
+    ) {
+        let [y, u, v] = &video.planes;
+        let [of_y, of_u, of_v] = layout.planes(video.size);
+        let plane = |texture, (plane, size): (protocol::viz::PlaneLayout, Size)| PlaneCopy {
+            texture,
+            size,
+            row: size.width,
+            offset: plane.offset,
+            stride: plane.stride,
+        };
+        self.stage([plane(y, of_y), plane(u, of_u), plane(v, of_v)], pixels);
+    }
+
     /// `pixels` (premultiplied RGBA, `size`) as a texture to draw.
     pub(crate) fn upload<'a>(&self, size: Size, pixels: impl Into<Pixels<'a>>) -> UploadedResource {
-        let texture = texture(&self.device, size);
-        self.stage(&texture, size, pixels.into());
+        let texture = texture(&self.device, size, wgpu::TextureFormat::Rgba8Unorm);
+        self.stage([PlaneCopy::packed(&texture, size)], pixels.into());
         resource(
             &self.device,
             &self.bind_group_layout,
@@ -789,12 +966,15 @@ impl GpuContext {
 
     /// `pixels` over what `resource`, of their size, had.
     pub(crate) fn write<'a>(&self, resource: &UploadedResource, pixels: impl Into<Pixels<'a>>) {
-        self.stage(&resource.texture, resource.size, pixels.into());
+        self.stage(
+            [PlaneCopy::packed(&resource.texture, resource.size)],
+            pixels.into(),
+        );
     }
 
-    /// `pixels` (of `size`, which they fit) on their way to `texture`:
-    /// copied once, into a buffer of the GPU's mapped for it, which the
-    /// next submit copies to the texture, in the order they come. Every
+    /// `pixels`, which have all of `planes`, on their way to the planes'
+    /// textures: copied once, into a buffer of the GPU's mapped for it,
+    /// which the next submit copies to them, in the order they come. Every
     /// texture's pixels go this way, whether in memory whoever drew them
     /// shares (which gives no slice for `Queue::write_texture` to copy
     /// out of) or not: the queue's own writes go before every command
@@ -802,29 +982,20 @@ impl GpuContext {
     /// is written out of order. A shared image let go puts its texture in
     /// the pool at once, its copy perhaps still waiting: the next image of
     /// its size written by the queue would have that copy land over it.
-    fn stage(&self, texture: &wgpu::Texture, size: Size, pixels: Pixels<'_>) {
+    fn stage<const N: usize>(&self, planes: [PlaneCopy<'_>; N], pixels: Pixels<'_>) {
+        let bytes = pixels.bytes();
         // Named for where the pixels come from, as the trace's readers
         // tell them apart (`scripts/bench/raster`).
-        let _write = match pixels {
-            Pixels::Own(_) => trace_event::trace_event!("SharedImage::WriteTexture"),
-            Pixels::Shared(_) => trace_event::trace_event!("SharedImage::StageTexture"),
-        };
-        #[expect(
-            clippy::arithmetic_side_effects,
-            reason = "the pixels fit their size (`pixels_fit`): no wider than MAX_TEXTURE_SIZE, \
-                      so 4 bytes a pixel, rounded up to the next 256, fit a u32"
-        )]
-        let (row, padded_row) = {
-            let row = size.width * 4;
-            (
-                row,
-                row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
-            )
+        let _write = match bytes {
+            PixelBytes::Own(_) => trace_event::trace_event!("SharedImage::WriteTexture"),
+            PixelBytes::Shared(_) => trace_event::trace_event!("SharedImage::StageTexture"),
         };
         let making = trace_event::trace_event!("SharedImage::StageBuffer");
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("viz shared pixels"),
-            size: u64::from(padded_row).saturating_mul(u64::from(size.height)),
+            size: planes.iter().fold(0, |size, plane| {
+                u64::saturating_add(size, plane.staged_bytes())
+            }),
             usage: wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: true,
         });
@@ -838,10 +1009,14 @@ impl GpuContext {
             return;
         };
         let copying = trace_event::trace_event!("SharedImage::StageCopy");
-        let copied = match pixels {
-            Pixels::Own(pixels) => copy_rows_from_slice(pixels, mapped.slice(..), row, padded_row),
-            Pixels::Shared(pixels) => copy_rows(pixels, mapped.slice(..), row, padded_row),
-        };
+        let mut into = mapped.slice(..);
+        let copied = planes.iter().all(|plane| {
+            let staged = usize::try_from(plane.staged_bytes()).unwrap_or(usize::MAX);
+            let Some(into) = into.split_off(..staged) else {
+                return false;
+            };
+            plane.copy(bytes, into).is_some()
+        });
         drop(copying);
         let unmapping = trace_event::trace_event!("SharedImage::StageUnmap");
         drop(mapped);
@@ -860,27 +1035,31 @@ impl GpuContext {
                     label: Some("viz shared pixels"),
                 })
         });
-        encoder.copy_buffer_to_texture(
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded_row),
-                    rows_per_image: Some(size.height),
+        let mut offset = 0_u64;
+        for plane in &planes {
+            encoder.copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset,
+                        bytes_per_row: Some(plane.padded_row()),
+                        rows_per_image: Some(plane.size.height),
+                    },
                 },
-            },
-            wgpu::TexelCopyTextureInfo {
-                texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::Extent3d {
-                width: size.width,
-                height: size.height,
-                depth_or_array_layers: 1,
-            },
-        );
+                wgpu::TexelCopyTextureInfo {
+                    texture: plane.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: plane.size.width,
+                    height: plane.size.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            offset = offset.saturating_add(plane.staged_bytes());
+        }
     }
 
     /// The copies staged since the last call, for whoever submits next
@@ -904,99 +1083,107 @@ impl GpuContext {
     }
 }
 
-/// `pixels`, rows of `row` bytes, into `into`, `padded_row` bytes apart:
-/// false if they aren't whole rows that fill it.
-fn copy_rows_from_slice(
-    pixels: &[u8],
-    mut into: wgpu::WriteOnly<'_, [u8]>,
+/// Rows of pixels on their way to a texture: a tile's, or one plane of a
+/// video's picture.
+#[derive(Clone, Copy)]
+struct PlaneCopy<'a> {
+    texture: &'a wgpu::Texture,
+    size: Size,
+    /// The bytes of a row, and where the rows are among the pixels: the
+    /// first `offset` bytes in, each `stride` bytes after the one before.
     row: u32,
-    padded_row: u32,
-) -> bool {
-    let (Ok(row), Ok(padded_row)) = (usize::try_from(row), usize::try_from(padded_row)) else {
-        return false;
-    };
-    if row == 0 || padded_row < row || !pixels.len().is_multiple_of(row) {
-        return false;
-    }
-    let Some(rows) = pixels.len().checked_div(row) else {
-        return false;
-    };
-    if rows.checked_mul(padded_row) != Some(into.len()) {
-        return false;
-    }
-    // Rows with nothing between them (a tile's, 256 pixels wide): all of
-    // them as one.
-    if row == padded_row {
-        into.copy_from_slice(pixels);
-        return true;
-    }
-    for from in pixels.chunks_exact(row) {
-        let Some(mut padded) = into.split_off(..padded_row) else {
-            return false;
-        };
-        padded.slice(..row).copy_from_slice(from);
-    }
-    true
+    offset: u32,
+    stride: u32,
 }
 
-/// The pixels' rows, `row` bytes each, copied to `into` `padded_row`
-/// bytes apart (a GPU copies rows out of a buffer only at multiples of
-/// 256 bytes). `false`, with `into` partly written, when the buffer
-/// hasn't that many rows or `into` no room for them.
+impl<'a> PlaneCopy<'a> {
+    /// RGBA of `size`, all there is, with nothing between its rows.
+    fn packed(texture: &'a wgpu::Texture, size: Size) -> Self {
+        let row = size.width.saturating_mul(4);
+        Self {
+            texture,
+            size,
+            row,
+            offset: 0,
+            stride: row,
+        }
+    }
+
+    /// How far apart its rows are in the buffer the GPU copies them from
+    /// (it copies rows only at multiples of 256 bytes).
+    fn padded_row(&self) -> u32 {
+        // No wider than MAX_TEXTURE_SIZE, so 4 bytes a pixel, rounded up,
+        // fit; a row that didn't would be no texture's, and not copied.
+        self.row
+            .checked_next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            .unwrap_or(u32::MAX)
+    }
+
+    /// The bytes it takes there.
+    fn staged_bytes(&self) -> u64 {
+        u64::from(self.padded_row()).saturating_mul(u64::from(self.size.height))
+    }
+
+    /// Its rows of `pixels` into `into`, as far apart as
+    /// [`Self::padded_row`] says. `None`, with `into` partly written, when
+    /// they aren't all in `pixels`, or `into` has no room for them.
+    fn copy(&self, pixels: PixelBytes<'_>, mut into: wgpu::WriteOnly<'_, [u8]>) -> Option<()> {
+        let row = usize::try_from(self.row).ok()?;
+        let padded_row = usize::try_from(self.padded_row()).ok()?;
+        let stride = usize::try_from(self.stride).ok()?;
+        let mut offset = usize::try_from(self.offset).ok()?;
+        let rows = usize::try_from(self.size.height).ok()?;
+        // Rows as far apart as they are to be (a tile's, 256 pixels wide; a
+        // video's whose player laid it out for this): all of them as one,
+        // up to the last one's end.
+        let (row, rows) = if stride == padded_row {
+            let before_last = rows.checked_sub(1)?.checked_mul(stride)?;
+            (before_last.checked_add(row)?, 1)
+        } else {
+            (row, rows)
+        };
+        for at in 0..rows {
+            if at > 0 {
+                offset = offset.checked_add(stride)?;
+                // What was left of the row before's room.
+                into.split_off(..padded_row.checked_sub(row)?)?;
+            }
+            let to = into.split_off(..row)?;
+            match pixels {
+                PixelBytes::Own(pixels) => {
+                    let mut to = to;
+                    to.copy_from_slice(pixels.get(offset..offset.checked_add(row)?)?);
+                }
+                PixelBytes::Shared(pixels) => copy_out(pixels, offset, to)?,
+            }
+        }
+        Some(())
+    }
+}
+
+/// The bytes from `offset` of `pixels` that fill `into`; `None` if there
+/// aren't so many.
 ///
 /// `into` is memory that may only be written (a mapped buffer may be
 /// write-combining), so it gives no slice to copy into: the bytes go by
-/// value, 256 at a time, which costs what a copy does.
-fn copy_rows(
-    pixels: &SharedBuffer,
-    mut into: wgpu::WriteOnly<'_, [u8]>,
-    row: u32,
-    padded_row: u32,
-) -> bool {
+/// value, 256 at a time, which costs what a copy does, and what is left
+/// after those one at a time.
+fn copy_out(pixels: &SharedBuffer, offset: usize, into: wgpu::WriteOnly<'_, [u8]>) -> Option<()> {
     const RUN: usize = 256;
-    let (Ok(row), Ok(padded_row)) = (usize::try_from(row), usize::try_from(padded_row)) else {
-        return false;
-    };
-    if padded_row < row || !pixels.len().is_multiple_of(row) {
-        return false;
-    }
-    let Some(rows) = pixels.len().checked_div(row) else {
-        return false;
-    };
-    if rows.checked_mul(padded_row) != Some(into.len()) {
-        return false;
-    }
-    // Rows with nothing between them (a tile's, 256 pixels wide): all
-    // of them as one.
-    let (row, padded_row, rows) = if row == padded_row {
-        (pixels.len(), pixels.len(), usize::from(rows > 0))
-    } else {
-        (row, padded_row, rows)
-    };
-    let mut offset = 0usize;
-    for _ in 0..rows {
-        let Some(mut padded) = into.split_off(..padded_row) else {
-            return false;
-        };
-        let (runs, rest) = padded.slice(..row).into_chunks::<RUN>();
-        let whole = runs.len().saturating_mul(RUN);
-        // A row is whole pixels, so what is left after the runs is too.
-        let (pixels_left, _) = rest.into_chunks::<4>();
-        let (Some(from_runs), Some(from_rest)) = (
-            pixels.chunks::<RUN>(offset, runs.len()),
-            pixels.chunks::<4>(offset.saturating_add(whole), pixels_left.len()),
-        ) else {
-            return false;
-        };
-        runs.write_iter(from_runs);
-        pixels_left.write_iter(from_rest);
-        offset = offset.saturating_add(row);
-    }
-    true
+    let (runs, rest) = into.into_chunks::<RUN>();
+    let (left, _) = rest.into_chunks::<1>();
+    let after_runs = runs.len().checked_mul(RUN)?.checked_add(offset)?;
+    let (from_runs, from_left) = (
+        pixels.chunks::<RUN>(offset, runs.len())?,
+        pixels.chunks::<1>(after_runs, left.len())?,
+    );
+    runs.write_iter(from_runs);
+    left.write_iter(from_left);
+    Some(())
 }
 
-/// A texture for a resource of `size`, with nothing in it yet.
-fn texture(device: &wgpu::Device, size: Size) -> wgpu::Texture {
+/// A texture of `size`, with nothing in it yet.
+fn texture(device: &wgpu::Device, size: Size, format: wgpu::TextureFormat) -> wgpu::Texture {
     let _create = trace_event::trace_event!("SharedImage::CreateTexture");
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("viz resource"),
@@ -1008,7 +1195,7 @@ fn texture(device: &wgpu::Device, size: Size) -> wgpu::Texture {
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
+        format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     })
@@ -1022,7 +1209,7 @@ fn upload(
     size: Size,
     pixels: &[u8],
 ) -> UploadedResource {
-    let texture = texture(device, size);
+    let texture = texture(device, size, wgpu::TextureFormat::Rgba8Unorm);
     write(queue, &texture, size, pixels);
     resource(device, layout, nearest, size, texture)
 }

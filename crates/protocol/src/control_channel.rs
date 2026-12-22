@@ -12,6 +12,7 @@ use ipc::core::channel::MAX_QUEUED_BYTES;
 use ipc::endpoint::{Config, Link, SendError as LinkError};
 
 use crate::LocalFrameToken;
+use crate::frame_sink_channel::VIDEO_REGIONS;
 use crate::message_name::Named;
 use crate::renderer::{RendererHostMsg, Routed};
 use crate::request::{ReplyWay, RequestFailure, RequestOwner};
@@ -61,7 +62,8 @@ pub mod to_browser {
 /// The most bytes of shared memory one end of a channel writes large
 /// data into (the regions kept to be used again): past it, large data
 /// goes in the message. A renderer's are the browser's to make, and it
-/// makes no more than this however many are asked for.
+/// makes no more than this however many are asked for, but for its
+/// videos' pictures' ([`VIDEO_REGIONS`]).
 const REGION_LIMIT: usize = 64 << 20;
 
 /// The most bytes of the rings the browser writes a renderer's pipes'
@@ -104,6 +106,9 @@ pub const fn config(browser: bool) -> Config {
         pulled_ring_limit: PULLED_RING_LIMIT,
         pulled_ring_spare: if browser { PULLED_RING_SPARE } else { 0 },
         peer_region_limit: if browser { REGION_LIMIT } else { 0 },
+        // With Viz threads of the browser's, the renderer's pictures of
+        // videos come by here, as its tiles do.
+        large_regions: Some(VIDEO_REGIONS),
         queue_limit: MAX_QUEUED_BYTES,
     }
 }

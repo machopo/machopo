@@ -20,9 +20,10 @@ use protocol::viz::{
     AggregatedHitTestRegion, ChildProcessId, CompositorFrame, CompositorFrameMetadata,
     CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, CompositorFrameSinkSender,
     CompositorRenderPass, CopyOutputResult, DrawQuad, FrameSinkClient, FrameSinkId, HitTestFlags,
-    LocalSurfaceId, MAX_AGGREGATED_HIT_TEST_REGIONS, Mailbox, Material, RenderPassId,
-    ResourceFormat, ResourceId, SharedImage, SharedQuadState, TransferableResource, VizHostMsg,
-    VizInit, VizMsg,
+    I420Layout, LocalSurfaceId, MAX_AGGREGATED_HIT_TEST_REGIONS, Mailbox, Material, RenderPassId,
+    ResourceFormat, ResourceId, SharedImage, SharedImageFormat, SharedQuadState,
+    TransferableResource, VideoStreamId, VizHostMsg, VizInit, VizMsg, YuvColorSpace, YuvMatrix,
+    YuvRange,
 };
 
 use crate::navigation::TIMEOUT;
@@ -388,6 +389,7 @@ fn viz_in_a_gpu_process_draws_a_clients_frames() {
     sink.send(CompositorFrameSinkMsg::CreateSharedImage {
         mailbox: Mailbox(1),
         size,
+        format: protocol::viz::SharedImageFormat::Rgba8Premul,
         pixels: protocol::RegionBuffer::from(bytes::Bytes::from(blue.clone())),
     })
     .unwrap();
@@ -417,6 +419,55 @@ fn viz_in_a_gpu_process_draws_a_clients_frames() {
     .unwrap();
     let drawn = copy(&mut host, &from_viz).expect("a copy");
     assert_eq!(drawn.pixels[..], blue[..]);
+
+    // A video: its pictures cross as a tile's do, in the regions that are
+    // theirs, and the one it shows changes with no new frame.
+    let color_space = YuvColorSpace {
+        matrix: YuvMatrix::Bt709,
+        range: YuvRange::Full,
+    };
+    let (layout, len) = I420Layout::for_size(size, color_space).unwrap();
+    let gray = |mailbox: u64, luma: u8| {
+        let mut planes = vec![128; len];
+        planes[..layout.u.offset as usize].fill(luma);
+        sink.send(CompositorFrameSinkMsg::CreateSharedImage {
+            mailbox: Mailbox(mailbox),
+            size,
+            format: SharedImageFormat::I420(layout),
+            pixels: protocol::RegionBuffer::from(bytes::Bytes::from(planes)),
+        })
+        .unwrap();
+        let returned = told_client.recv_timeout(TIMEOUT).expect("its pixels back");
+        assert_eq!(
+            returned,
+            CompositorFrameSinkClientMsg::SharedImagePixelsReturned(Mailbox(mailbox))
+        );
+    };
+    let show = |image| {
+        sink.send(CompositorFrameSinkMsg::SetVideoFrame {
+            stream: VideoStreamId(3),
+            image,
+        })
+        .unwrap();
+    };
+    let video = Material::Video {
+        stream: VideoStreamId(3),
+        uv_rect: RectF::new(0.0, 0.0, 1.0, 1.0),
+    };
+    sink.send(CompositorFrameSinkMsg::SubmitCompositorFrame {
+        local_surface_id: LocalSurfaceId::default(),
+        frame: frame(3, size, video, Vec::new()),
+    })
+    .unwrap();
+    for (mailbox, luma) in [(2, 200), (3, 50)] {
+        gray(mailbox, luma);
+        show(Some(Mailbox(mailbox)));
+        let drawn = copy(&mut host, &from_viz).expect("a copy");
+        for pixel in drawn.pixels.chunks(4) {
+            let near = |channel: &u8| channel.abs_diff(luma) <= 2;
+            assert!(pixel[..3].iter().all(near), "{luma}: {pixel:?}");
+        }
+    }
 
     // Ended, Viz finishes and the process exits by itself: the browser
     // kills one only once it has waited as long as a shutdown may for it.

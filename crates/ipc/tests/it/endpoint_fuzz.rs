@@ -30,7 +30,9 @@ use ipc::core::control::CONTROL_DESTINATION;
 use ipc::core::frame::BadMessage;
 use ipc::core::region::{HeapMemory, MIN_REGION_LEN, class_len};
 use ipc::data_pipe::{self, Consumer};
-use ipc::endpoint::{self, Config, Endpoint, Event, Handler, Link, Received, SendError};
+use ipc::endpoint::{
+    self, Config, Endpoint, Event, Handler, LargeRegions, Link, Received, SendError,
+};
 use ipc::file::ReadOnlyFile;
 use ipc::getter::{Getter, ReadError};
 use ipc::local::{self, Local};
@@ -38,6 +40,13 @@ use ipc::platform_handle::PlatformHandle;
 use ipc::relay_bytes::{Pended, Pender, RelayBytes};
 use ipc::shared_buffer::SharedBuffer;
 use serde::{Deserialize, Serialize};
+
+/// The large regions a child has, where it has any: twice as long as the
+/// shortest, so the longest there are.
+const LARGE: LargeRegions = LargeRegions {
+    len: 2 * MIN_REGION_LEN,
+    count: 2,
+};
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Msg {
@@ -160,6 +169,7 @@ impl<H: Handler<Local>> Ours<H> {
                 pulled_ring_limit: 4 * MIN_REGION_LEN,
                 pulled_ring_spare: 4 * MIN_REGION_LEN,
                 peer_region_limit: 4 * MIN_REGION_LEN,
+                large_regions: None,
                 queue_limit: MAX_QUEUED_BYTES,
             },
         );
@@ -299,6 +309,7 @@ fn run_with(data: &[u8], takes_platform_handles: bool) -> (usize, u64, u64) {
             pulled_ring_limit: 4 * MIN_REGION_LEN,
             pulled_ring_spare: MIN_REGION_LEN,
             peer_region_limit: 4 * MIN_REGION_LEN,
+            large_regions: takes_platform_handles.then_some(LARGE),
             queue_limit: MAX_QUEUED_BYTES,
         },
     );
@@ -548,6 +559,17 @@ fn run_with(data: &[u8], takes_platform_handles: bool) -> (usize, u64, u64) {
         }
         let (total, free) = host.regions();
         assert!(free <= total && total <= 4 * MIN_REGION_LEN);
+        // The shortest are the most there could be of the bytes the child
+        // may have, and its large ones are apart from those.
+        assert!(
+            endpoint.mapped_regions()
+                <= 4 + if takes_platform_handles {
+                    LARGE.count
+                } else {
+                    0
+                },
+            "the child was given more regions than it may have"
+        );
         let (total, free) = host.rings();
         assert!(free <= total && total <= 4 * MIN_REGION_LEN);
         assert!(
@@ -611,6 +633,19 @@ fn seeds_run() {
             writable: true,
         }),
     ));
+    // Regions asked for without end, of every length.
+    let asking: Vec<Vec<u8>> = (0..24)
+        .map(|i| {
+            step(
+                0,
+                4,
+                &control(Control::Wanted {
+                    len: (1 + i % 3) << 16,
+                }),
+            )
+        })
+        .collect();
+    run(&asking.concat());
     // What a child of ours sends, with the host busy; then each kind of
     // the core's messages, right and wrong; then each of those with every
     // byte changed.

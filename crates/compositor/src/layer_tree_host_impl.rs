@@ -5667,6 +5667,7 @@ mod tests {
                     }
                     Material::Surface { .. } => panic!("no surface"),
                     Material::RenderPass { .. } => panic!("no render pass"),
+                    Material::Video { .. } => panic!("no video"),
                 }
             }
             background.sort_by(|a, b| a.partial_cmp(b).unwrap());

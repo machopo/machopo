@@ -51,6 +51,7 @@ fn config(attaches: bool) -> Config {
         pulled_ring_limit: 8 << 20,
         pulled_ring_spare: 8 << 20,
         peer_region_limit: 64 << 20,
+        large_regions: None,
         queue_limit: MAX_QUEUED_BYTES,
     }
 }

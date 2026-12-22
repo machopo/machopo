@@ -14,7 +14,9 @@ use ipc::core::channel::{self, Gone, MAX_QUEUED_BYTES};
 use ipc::core::control::{CONTROL_DESTINATION, Control};
 use ipc::core::frame::BadMessage;
 use ipc::core::region::HeapMemory;
-use ipc::endpoint::{self, Config, Endpoint, Event, Handler, Link, Received, SendError};
+use ipc::endpoint::{
+    self, Config, Endpoint, Event, Handler, LargeRegions, Link, Received, SendError,
+};
 use ipc::local::{self, Local};
 use ipc::shared_buffer::{RegionBuffer, SharedBuffer, Writer};
 use serde::{Deserialize, Serialize};
@@ -69,6 +71,7 @@ fn config(host: bool) -> Config {
         pulled_ring_limit: 4 * TILE,
         pulled_ring_spare: 4 * TILE,
         peer_region_limit: 4 * TILE,
+        large_regions: None,
         queue_limit: MAX_QUEUED_BYTES,
     }
 }
@@ -645,6 +648,137 @@ fn a_wait_for_a_region_that_cant_be_doesnt_begin() {
     // The end that makes regions has nobody to ask: as `take_region`.
     let (host, _child) = ends(0);
     assert!(host.link.wait_region(TILE).is_none());
+}
+
+/// Longer than all the bytes of regions a child has: its large ones'.
+const LARGE: LargeRegions = LargeRegions {
+    len: 8 * TILE,
+    count: 2,
+};
+
+/// Ends of a channel whose child has large regions, with none granted.
+fn ends_with_large() -> (End, End) {
+    let (host, child) = local::pair(None);
+    let config = |host| Config {
+        large_regions: Some(LARGE),
+        ..config(host)
+    };
+    (End::new(host, config(true)), End::new(child, config(false)))
+}
+
+/// The child has all it may of one kind of region and holds them, and has
+/// the other kind all the same: neither waits for the other's.
+#[test]
+fn large_regions_are_apart_from_the_rest() {
+    for large_first in [false, true] {
+        let (mut host, mut child) = ends_with_large();
+        let mut held = Vec::new();
+        let mut take_all = |host: &mut End, child: &mut End, len: usize, count: usize| {
+            for _ in 0..count {
+                let waiter = waiting(child, len);
+                settle(host, child);
+                held.push(waiter.join().unwrap().expect("a region granted"));
+            }
+        };
+        let kinds = [(TILE, 4), (LARGE.len, LARGE.count)];
+        for i in if large_first { [1, 0] } else { [0, 1] } {
+            let (len, count) = kinds[i];
+            take_all(&mut host, &mut child, len, count);
+        }
+        let all = 4 * TILE + 2 * LARGE.len;
+        assert_eq!(child.regions(), (all, 0));
+        // No more of either, however often it is asked: whoever wants one
+        // waits for one of its kind.
+        for (len, other) in [(TILE, LARGE.len), (LARGE.len, TILE)] {
+            let waiter = waiting(&child, len);
+            host.link.grant_to_peer(len);
+            settle(&mut host, &mut child);
+            assert_eq!(child.regions(), (all, 0));
+            let i = held
+                .iter()
+                .position(|writer| writer.bytes().len() == other)
+                .unwrap();
+            drop(held.swap_remove(i));
+            if other == TILE {
+                assert!(!waiter.is_finished(), "a tile's region isn't long enough");
+            }
+            // The one of its own kind ends the wait.
+            let i = held
+                .iter()
+                .position(|writer| writer.bytes().len() == len)
+                .unwrap();
+            drop(held.swap_remove(i));
+            held.push(waiter.join().unwrap().expect("a region given back"));
+            held.push(child.link.take_region(other).expect("the other's is free"));
+        }
+        assert_eq!((host.gone, child.gone), (None, None));
+    }
+}
+
+#[test]
+fn a_large_region_is_for_what_fits_no_other() {
+    let (mut host, mut child) = ends_with_large();
+    host.link.grant_to_peer(LARGE.len);
+    settle(&mut host, &mut child);
+    assert_eq!(child.regions(), (LARGE.len, LARGE.len));
+    // A tile, and all a shorter region could hold, though it would fit:
+    // taken, copied into for a message, or waited for.
+    assert!(child.link.take_region(TILE).is_none());
+    assert!(child.link.take_region(LARGE.len / 2).is_none());
+    let pixels = Bytes::from(pattern(TILE, 1)).into();
+    child.link.send(0, &Tile { name: 0, pixels }).unwrap();
+    settle(&mut host, &mut child);
+    let tile = host.tiles.0.pop().unwrap();
+    assert!(tile.pixels.as_bytes().is_some(), "it went in the message");
+    // Asked for by that, a tile's own was granted.
+    assert_eq!(child.regions(), (LARGE.len + TILE, LARGE.len + TILE));
+    let taken = child.link.take_region(TILE).unwrap();
+    let waiter = waiting(&child, TILE);
+    assert_eq!(child.regions().1, LARGE.len);
+    settle(&mut host, &mut child);
+    assert!(waiter.join().unwrap().is_some());
+    drop(taken);
+    // What no other could hold goes in it.
+    let large = child.link.take_region(LARGE.len / 2 + 1).unwrap();
+    assert_eq!(child.regions(), (LARGE.len + 2 * TILE, 2 * TILE));
+    drop(large);
+    assert!(child.link.take_region(LARGE.len).is_some());
+    // Longer than they are there is none, and none is waited for.
+    let before = child.link.platform().written();
+    assert!(child.link.wait_region(LARGE.len + 1).is_none());
+    assert_eq!(child.link.platform().written(), before);
+    host.link.grant_to_peer(LARGE.len + 1);
+    settle(&mut host, &mut child);
+    assert_eq!(child.regions().0, LARGE.len + 2 * TILE);
+}
+
+/// The end that makes regions has none of the large ones to write into:
+/// its own are as long as its bytes of them let them be, and so many.
+#[test]
+fn large_regions_are_the_childs_alone() {
+    let (host, child) = local::pair(None);
+    let config = |host| Config {
+        region_limit: 3 * LARGE.len,
+        large_regions: Some(LARGE),
+        ..config(host)
+    };
+    let (mut host, mut child) = (End::new(host, config(true)), End::new(child, config(false)));
+    // One longer than the child's, and one as long.
+    for (name, len) in [(0, 2 * LARGE.len), (1, LARGE.len)] {
+        let pixels = Bytes::from(vec![1; len]).into();
+        host.link.send(0, &Tile { name, pixels }).unwrap();
+    }
+    settle(&mut host, &mut child);
+    assert_eq!(host.regions().0, 3 * LARGE.len);
+    assert_eq!(child.tiles.0.len(), 2);
+    for tile in &child.tiles.0 {
+        assert!(tile.pixels.as_bytes().is_none(), "it came in a region");
+    }
+    // Free, the one as long as theirs is for anything it holds.
+    child.tiles.0.clear();
+    settle(&mut host, &mut child);
+    assert!(host.link.take_region(TILE).is_some());
+    assert_eq!((host.gone, child.gone), (None, None));
 }
 
 /// A handler that waits for a region on the IO thread.

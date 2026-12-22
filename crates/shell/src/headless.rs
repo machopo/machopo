@@ -772,6 +772,7 @@ fn drive_with_partition(
                 CompositorFrameSinkMsg::CreateSharedImage {
                     mailbox,
                     size,
+                    format,
                     pixels,
                 },
             ))) => {
@@ -782,7 +783,19 @@ fn drive_with_partition(
                     sink,
                     mailbox,
                     size,
+                    format,
                     pixels,
+                );
+            }
+            Ok(Event::Viz(VizMsg::FrameSink(
+                sink,
+                CompositorFrameSinkMsg::SetVideoFrame { stream, image },
+            ))) => {
+                let tell = display.set_video_frame(sink, stream, image);
+                let process = display.sinks_in_process_of(sink);
+                tell_the_browser(
+                    &viz_host,
+                    tell.tell(process.filter_map(|s| clients.get(&s))),
                 );
             }
             Ok(Event::Viz(VizMsg::FrameSink(
@@ -1092,6 +1105,10 @@ fn drive_with_partition(
 /// A renderer's `CreateSharedImage`, as Viz takes it: made on the GPU or
 /// not, its pixels' buffer handed back, and its client told what comes
 /// of one not made.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the message's, and whom Viz answers"
+)]
 fn create_shared_image<R: viz::DirectRenderer>(
     display: &mut Display<R>,
     clients: &HashMap<protocol::viz::FrameSinkId, FrameSinkClient>,
@@ -1099,9 +1116,11 @@ fn create_shared_image<R: viz::DirectRenderer>(
     sink: protocol::viz::FrameSinkId,
     mailbox: protocol::viz::Mailbox,
     size: Size,
+    format: protocol::viz::SharedImageFormat,
     pixels: protocol::RegionBuffer,
 ) {
-    let tell = display.create_shared_image(sink, mailbox, size, &pixels);
+    let bytes = viz::Pixels::from(&pixels).in_format(format);
+    let tell = display.create_shared_image(sink, mailbox, size, bytes);
     display.flush_shared_images();
     // The buffer is the renderer's again.
     drop(pixels);
@@ -1331,6 +1350,7 @@ mod tests {
         display.add_frame_sink(child, ChildProcessId(2));
         display.set_shared_image_limits(protocol::viz::SharedImageLimits {
             bytes_per_client: 100,
+            video_bytes_per_client: 0,
             images_per_client: 1,
             bytes: 4,
         });
@@ -1358,6 +1378,7 @@ mod tests {
             root,
             Mailbox(1),
             one,
+            protocol::viz::SharedImageFormat::Rgba8Premul,
             pixel(),
         );
         create_shared_image(
@@ -1367,6 +1388,7 @@ mod tests {
             root,
             Mailbox(2),
             one,
+            protocol::viz::SharedImageFormat::Rgba8Premul,
             pixel(),
         );
         assert_eq!(
@@ -1383,6 +1405,7 @@ mod tests {
             child,
             Mailbox(1),
             one,
+            protocol::viz::SharedImageFormat::Rgba8Premul,
             pixel(),
         );
         assert_eq!(heard(&host), []);

@@ -4,7 +4,9 @@
 //! sandbox) doesn't.
 
 use gfx::Size;
-use protocol::viz::{DEFAULT_TILE_MEMORY_LIMIT, SHARED_IMAGES_PER_CLIENT, SharedImageLimits};
+use protocol::viz::{
+    DEFAULT_TILE_MEMORY_LIMIT, SHARED_IMAGES_PER_CLIENT, SharedImageLimits, VIDEO_MEMORY_PER_CLIENT,
+};
 
 /// The screen Chromium measured 1152 MB on (2056 x 1329 at a scale of 2),
 /// in pixels: the budget grows with a screen's pixels at that rate.
@@ -38,6 +40,8 @@ pub fn tile_memory_limit(screen: Size, physical_memory: Option<u64>) -> u64 {
 /// `tile_memory_limit`: twice it a client process (the browser's own UI,
 /// and a renderer's tiles that go as others come: one local root's
 /// visible tiles come before another lets its prepainted ones go),
+/// [`VIDEO_MEMORY_PER_CLIENT`] of its videos' pictures besides, whatever
+/// the screen (a picture is as large as its video),
 /// [`SHARED_IMAGES_PER_CLIENT`] images a client process, and half the
 /// machine's `physical_memory` together (none when it isn't known).
 pub fn shared_image_limits(
@@ -46,6 +50,7 @@ pub fn shared_image_limits(
 ) -> SharedImageLimits {
     SharedImageLimits {
         bytes_per_client: tile_memory_limit.saturating_mul(2),
+        video_bytes_per_client: VIDEO_MEMORY_PER_CLIENT,
         images_per_client: SHARED_IMAGES_PER_CLIENT,
         bytes: physical_memory.map_or(u64::MAX, |bytes| bytes / 2),
     }
@@ -104,6 +109,7 @@ mod tests {
             limits,
             SharedImageLimits {
                 bytes_per_client: GIB,
+                video_bytes_per_client: 512 * MIB,
                 images_per_client: SHARED_IMAGES_PER_CLIENT,
                 bytes: 32 * GIB,
             }

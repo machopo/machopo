@@ -15,6 +15,11 @@
 //! staging buffers the same way, past their limit), so a Viz that is
 //! behind slows the raster, and the pixels on their way to it are never
 //! more than the regions.
+//!
+//! A video's pictures go the same way ([`SharedImages::create_video`]),
+//! from whatever thread its player has them on, and it is told which one
+//! it shows ([`SharedImages::set_video_frame`]): no frame of the
+//! compositor's names them.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -23,12 +28,20 @@ use base::AtomicSequenceNumber;
 use bytes::Bytes;
 use gfx::Size;
 use protocol::control_channel::SendError;
-use protocol::viz::{CompositorFrameSinkMsg, Mailbox, NoRegion};
+use protocol::viz::{
+    CompositorFrameSinkMsg, I420Layout, MAX_VIDEO_IMAGE_BYTES, Mailbox, NoRegion,
+    SharedImageFormat, VIDEO_IMAGES_PER_PROCESS, VIDEO_MEMORY_PER_PROCESS, VideoStreamId,
+    YuvColorSpace,
+};
 use protocol::{RegionBuffer, SharedBufferWriter};
 
 /// How many buffers the pool keeps for the next tiles: more than a frame
-/// rasters at once come back to it, and the rest are let go.
+/// rasters at once come back to it, and the ones that came first are let
+/// go.
 const POOL_BUFFERS: usize = 64;
+/// And how many bytes of them: that many of a tile's, with several of a
+/// video's pictures.
+const POOL_BYTES: usize = 64 << 20;
 
 /// A buffer the compositor's alone: a tile is drawn into it.
 pub struct PixelBuffer(Buffer);
@@ -76,7 +89,7 @@ impl AsRef<[u8]> for Lent {
 
 #[derive(Default)]
 struct Pool {
-    /// Buffers no one else holds.
+    /// Buffers no one else holds, the last to come back last.
     free: Vec<Arc<[u8]>>,
     /// The buffers Viz has, by the shared image each went with, until it
     /// says it holds one no more.
@@ -150,7 +163,13 @@ impl SharedImages {
     /// it holds is whatever was drawn there before. `None` when the
     /// channel to Viz is over: the tile goes nowhere.
     pub fn take_buffer(&self, len: usize) -> Option<PixelBuffer> {
-        match self.wait_region.as_ref().map(|wait| wait(len)) {
+        self.take_buffer_of(len, len)
+    }
+
+    /// As [`take_buffer`](Self::take_buffer): a region of `region_len`
+    /// bytes, or a buffer of the pool's of `len`.
+    fn take_buffer_of(&self, region_len: usize, len: usize) -> Option<PixelBuffer> {
+        match self.wait_region.as_ref().map(|wait| wait(region_len)) {
             Some(Ok(region)) => return Some(PixelBuffer(Buffer::Region(region))),
             Some(Err(NoRegion::Gone)) => return None,
             Some(Err(NoRegion::WithinAProcess)) | None => {}
@@ -161,7 +180,7 @@ impl SharedImages {
             .iter()
             .position(|buffer| buffer.len() == len && Arc::strong_count(buffer) == 1);
         Some(match found {
-            Some(index) => PixelBuffer(Buffer::Pooled(pool.free.swap_remove(index))),
+            Some(index) => PixelBuffer(Buffer::Pooled(pool.free.remove(index))),
             None => {
                 pool.made = pool.made.saturating_add(1);
                 PixelBuffer(Buffer::Pooled(Arc::from(vec![0; len])))
@@ -181,8 +200,15 @@ impl SharedImages {
 
     fn put(&self, buffer: Arc<[u8]>) {
         let mut pool = self.pool();
-        if pool.free.len() < POOL_BUFFERS {
-            pool.free.push(buffer);
+        pool.free.push(buffer);
+        // The first are the likeliest of a size no longer drawn (a video's
+        // that ended).
+        let bytes = |free: &[Arc<[u8]>]| {
+            free.iter()
+                .fold(0, |bytes, one| usize::saturating_add(bytes, one.len()))
+        };
+        while pool.free.len() > POOL_BUFFERS || bytes(&pool.free) > POOL_BYTES {
+            pool.free.remove(0);
         }
     }
 
@@ -192,6 +218,69 @@ impl SharedImages {
     /// region is its channel's again when Viz lets go of it, with nothing
     /// said here.
     pub fn create(self: &Arc<Self>, size: Size, buffer: PixelBuffer) -> ClientSharedImage {
+        self.create_in(size, SharedImageFormat::Rgba8Premul, buffer, None)
+    }
+
+    /// A video's picture of `size` as a shared image, for the video to show
+    /// ([`set_video_frame`](Self::set_video_frame)): `planes` are the rows,
+    /// from the top, of its samples of Y, and of U and V (whose sides are
+    /// half its own, rounded up), copied once, into what Viz copies them to
+    /// the GPU from. It is `memory`'s till the image is let go.
+    ///
+    /// Waits, as a tile's pixels do, while Viz has every region for one:
+    /// not to be called by a thread that has more to do.
+    pub fn create_video<'a, P>(
+        self: &Arc<Self>,
+        memory: &Arc<VideoMemory>,
+        size: Size,
+        color_space: YuvColorSpace,
+        planes: [P; 3],
+    ) -> Result<ClientSharedImage, NoVideoImage>
+    where
+        P: IntoIterator<Item = &'a [u8]>,
+    {
+        let (layout, bytes) =
+            I420Layout::for_size(size, color_space).ok_or(NoVideoImage::NotAPicture)?;
+        let format = SharedImageFormat::I420(layout);
+        let charge = format
+            .texture_bytes(size)
+            .and_then(|bytes| memory.take(bytes))
+            .ok_or(NoVideoImage::NoMemory)?;
+        // Every region a video's picture goes in is as long, whatever its
+        // size: asked for any other length, one of the tiles' would come.
+        let mut buffer = self
+            .take_buffer_of(MAX_VIDEO_IMAGE_BYTES, bytes)
+            .ok_or(NoVideoImage::Gone)?;
+        let _write = trace_event::trace_event!("SharedImages::WriteVideo");
+        if write_planes(buffer.pixels_mut(), &layout, size, planes).is_none() {
+            self.recycle(buffer);
+            return Err(NoVideoImage::NotAPicture);
+        }
+        Ok(self.create_in(size, format, buffer, Some(charge)))
+    }
+
+    /// The video `stream` of this compositor's shows `picture` from now
+    /// on, or nothing: Viz draws it again wherever the last frame has the
+    /// video, whatever the compositor is doing. The picture before is let
+    /// go after this, not before, or the video would show nothing between.
+    pub fn set_video_frame(&self, stream: VideoStreamId, picture: Option<&ClientSharedImage>) {
+        debug_assert!(
+            picture.is_none_or(|picture| std::ptr::eq(&*picture.0.images, self)),
+            "a picture of another compositor's, which Viz has none of"
+        );
+        self.send(CompositorFrameSinkMsg::SetVideoFrame {
+            stream,
+            image: picture.map(ClientSharedImage::mailbox),
+        });
+    }
+
+    fn create_in(
+        self: &Arc<Self>,
+        size: Size,
+        format: SharedImageFormat,
+        buffer: PixelBuffer,
+        charge: Option<VideoCharge>,
+    ) -> ClientSharedImage {
         let mailbox = Mailbox(self.mailboxes.get_next());
         let pixels = match buffer.0 {
             Buffer::Pooled(buffer) => {
@@ -200,23 +289,27 @@ impl SharedImages {
             }
             Buffer::Region(region) => region.into(),
         };
-        self.send_create(mailbox, size, pixels)
+        self.send_create(mailbox, size, format, pixels, charge)
     }
 
     fn send_create(
         self: &Arc<Self>,
         mailbox: Mailbox,
         size: Size,
+        format: SharedImageFormat,
         pixels: RegionBuffer,
+        charge: Option<VideoCharge>,
     ) -> ClientSharedImage {
         self.send(CompositorFrameSinkMsg::CreateSharedImage {
             mailbox,
             size,
+            format,
             pixels,
         });
         ClientSharedImage(Arc::new(Owned {
             mailbox,
             images: self.clone(),
+            _charge: charge,
         }))
     }
 
@@ -244,6 +337,116 @@ pub struct ClientSharedImage(Arc<Owned>);
 struct Owned {
     mailbox: Mailbox,
     images: Arc<SharedImages>,
+    /// Given back after Viz is told (`Drop::drop` comes before the fields):
+    /// what takes its place comes to Viz after it has gone.
+    _charge: Option<VideoCharge>,
+}
+
+/// Why a video's picture isn't a shared image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoVideoImage {
+    /// Not one Viz draws: too large, of no size, or planes that aren't of
+    /// its size.
+    NotAPicture,
+    /// The process's videos' pictures take all the memory they may: the
+    /// video keeps showing the one it has, and another may fit once some
+    /// are let go.
+    NoMemory,
+    /// The channel to Viz is over: nothing is drawn again.
+    Gone,
+}
+
+/// The memory on the GPU a renderer process's videos' pictures take, every
+/// video's of every one of its compositors, within the half of what Viz
+/// takes from a process that it keeps itself to.
+pub struct VideoMemory {
+    used: Mutex<VideoMemoryUsed>,
+    most_bytes: u64,
+    most_images: usize,
+}
+
+#[derive(Default)]
+struct VideoMemoryUsed {
+    bytes: u64,
+    images: usize,
+}
+
+/// What a video's picture takes of a [`VideoMemory`], given back when it is
+/// dropped.
+struct VideoCharge {
+    bytes: u64,
+    memory: Arc<VideoMemory>,
+}
+
+impl VideoMemory {
+    /// A process's: it has one.
+    pub fn new() -> Arc<Self> {
+        Self::of(VIDEO_MEMORY_PER_PROCESS, VIDEO_IMAGES_PER_PROCESS)
+    }
+
+    fn of(most_bytes: u64, most_images: usize) -> Arc<Self> {
+        Arc::new(Self {
+            used: Mutex::default(),
+            most_bytes,
+            most_images,
+        })
+    }
+
+    fn used(&self) -> std::sync::MutexGuard<'_, VideoMemoryUsed> {
+        self.used.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn take(self: &Arc<Self>, bytes: u64) -> Option<VideoCharge> {
+        let mut used = self.used();
+        let after = used.bytes.checked_add(bytes)?;
+        if after > self.most_bytes || used.images >= self.most_images {
+            return None;
+        }
+        used.bytes = after;
+        used.images = used.images.saturating_add(1);
+        Some(VideoCharge {
+            bytes,
+            memory: self.clone(),
+        })
+    }
+}
+
+impl Drop for VideoCharge {
+    fn drop(&mut self) {
+        let mut used = self.memory.used();
+        used.bytes = used.bytes.saturating_sub(self.bytes);
+        used.images = used.images.saturating_sub(1);
+    }
+}
+
+/// Each of `planes`' rows where `layout` has it in `into`; `None` if they
+/// aren't the rows of a picture of `size`.
+fn write_planes<'a, P>(
+    into: &mut [u8],
+    layout: &I420Layout,
+    size: Size,
+    planes: [P; 3],
+) -> Option<()>
+where
+    P: IntoIterator<Item = &'a [u8]>,
+{
+    for (from, (plane, size)) in planes.into_iter().zip(layout.planes(size)) {
+        let (width, height) = (
+            usize::try_from(size.width).ok()?,
+            usize::try_from(size.height).ok()?,
+        );
+        let stride = usize::try_from(plane.stride).ok()?;
+        let into = into.get_mut(usize::try_from(plane.offset).ok()?..)?;
+        let mut from = from.into_iter();
+        for to in into.chunks_mut(stride).take(height) {
+            let row = from.next().filter(|row| row.len() == width)?;
+            to.get_mut(..width)?.copy_from_slice(row);
+        }
+        if from.next().is_some() {
+            return None;
+        }
+    }
+    Some(())
 }
 
 impl ClientSharedImage {
@@ -265,6 +468,8 @@ impl Drop for Owned {
 
 #[cfg(test)]
 mod tests {
+    use protocol::viz::{YuvMatrix, YuvRange};
+
     use super::*;
 
     type Sent = Arc<Mutex<Vec<CompositorFrameSinkMsg>>>;
@@ -306,6 +511,7 @@ mod tests {
             Some(CompositorFrameSinkMsg::CreateSharedImage {
                 mailbox,
                 size,
+                format: SharedImageFormat::Rgba8Premul,
                 pixels,
             }) => {
                 assert_eq!((mailbox, size), (image.mailbox(), Size::new(2, 1)));
@@ -407,6 +613,232 @@ mod tests {
         let (images, _sent) = super::tests::images();
         drop(images.take_buffer(8));
         assert_eq!(images.buffers_made(), 1);
+    }
+
+    /// The pool keeps the buffers that came back last, so many and so many
+    /// bytes of them: a size no longer drawn doesn't keep the next one out.
+    #[test]
+    fn the_pool_lets_go_of_the_buffers_that_came_first() {
+        let (images, _sent) = images();
+        let take = |len| images.take_buffer(len).expect("within a process");
+        let free = || -> Vec<usize> { images.pool().free.iter().map(|b| b.len()).collect() };
+        let taken: Vec<_> = (1..=POOL_BUFFERS + 1).map(take).collect();
+        for buffer in taken {
+            images.recycle(buffer);
+        }
+        assert_eq!(free(), (2..=POOL_BUFFERS + 1).collect::<Vec<_>>());
+        let half = POOL_BYTES / 2;
+        for len in [half, half + 1, half - 1] {
+            images.recycle(take(len));
+        }
+        assert_eq!(free(), [half + 1, half - 1]);
+        // One taken is the pool's no more.
+        let first = take(half + 1);
+        images.recycle(take(5));
+        assert_eq!(free(), [half - 1, 5]);
+        drop(first);
+        images.recycle(take(POOL_BYTES + 1));
+        assert_eq!(free(), [0usize; 0], "more than it keeps");
+        // The rest stay in order.
+        for buffer in [5, 6, 7].map(take) {
+            images.recycle(buffer);
+        }
+        drop(take(5));
+        assert_eq!(free(), [6, 7]);
+    }
+
+    const HD: YuvColorSpace = YuvColorSpace {
+        matrix: YuvMatrix::Bt709,
+        range: YuvRange::Limited,
+    };
+
+    /// The rows of a picture of 5 by 3, each sample its own number.
+    const ROWS: [&[&[u8]]; 3] = [
+        &[&[1, 2, 3, 4, 5], &[6, 7, 8, 9, 10], &[11, 12, 13, 14, 15]],
+        &[&[21, 22, 23], &[24, 25, 26]],
+        &[&[31, 32, 33], &[34, 35, 36]],
+    ];
+    const FIVE_BY_THREE: Size = Size::new(5, 3);
+
+    fn video(
+        images: &Arc<SharedImages>,
+        memory: &Arc<VideoMemory>,
+        size: Size,
+        planes: [&[&[u8]]; 3],
+    ) -> Result<ClientSharedImage, NoVideoImage> {
+        let planes = planes.map(|rows| rows.iter().copied());
+        images.create_video(memory, size, HD, planes)
+    }
+
+    /// A video's picture goes to Viz with its rows where its format says
+    /// they are: in a region, always of the one length a video's are, or
+    /// in a buffer of the pool's as long as it needs, which comes back.
+    #[test]
+    fn a_videos_picture_is_written_where_its_format_says() {
+        let sent = Sent::default();
+        let regions = Arc::new(Mutex::new(Vec::new()));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (free, asks) = (regions.clone(), asked.clone());
+        let images = SharedImages::with_regions(sender(&sent, None), move |len| {
+            asks.lock().unwrap().push(len);
+            free.lock().unwrap().pop().unwrap_or(Err(NoRegion::Gone))
+        });
+        let memory = VideoMemory::new();
+        let (layout, len) = I420Layout::for_size(FIVE_BY_THREE, HD).unwrap();
+        for region in [true, false] {
+            regions.lock().unwrap().push(if region {
+                Ok(ipc::local::writer(MAX_VIDEO_IMAGE_BYTES).unwrap())
+            } else {
+                Err(NoRegion::WithinAProcess)
+            });
+            let picture = video(&images, &memory, FIVE_BY_THREE, ROWS).unwrap();
+            let pixels = match sent.lock().unwrap().pop() {
+                Some(CompositorFrameSinkMsg::CreateSharedImage {
+                    mailbox,
+                    size,
+                    format,
+                    pixels,
+                }) => {
+                    assert_eq!((mailbox, size), (picture.mailbox(), FIVE_BY_THREE));
+                    assert_eq!(format, SharedImageFormat::I420(layout));
+                    pixels
+                }
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(pixels.as_bytes().is_none(), region);
+            assert_eq!(
+                pixels.len(),
+                if region { MAX_VIDEO_IMAGE_BYTES } else { len }
+            );
+            // (A region is Viz's to read, once it is a message's.)
+            if let Some(bytes) = pixels.as_bytes() {
+                for ((plane, _), rows) in layout.planes(FIVE_BY_THREE).into_iter().zip(ROWS) {
+                    for (at, row) in rows.iter().enumerate() {
+                        let start = plane.offset as usize + at * plane.stride as usize;
+                        assert_eq!(&bytes[start..start + row.len()], *row);
+                    }
+                }
+            }
+            images.pixels_returned(picture.mailbox());
+        }
+        assert_eq!(asked.lock().unwrap()[..], [MAX_VIDEO_IMAGE_BYTES; 2]);
+        assert_eq!(images.pool().free.len(), 1, "the one of the pool's");
+        // The channel over: none, and nothing said of it.
+        sent.lock().unwrap().clear();
+        let none = video(&images, &memory, FIVE_BY_THREE, ROWS).err();
+        assert_eq!(none, Some(NoVideoImage::Gone));
+        assert!(sent.lock().unwrap().is_empty());
+        assert_eq!(memory.used().images, 0);
+    }
+
+    /// Rows that aren't a picture's of that size, and a size no video is,
+    /// make none: nothing is sent, no memory is taken, and the buffer is
+    /// the pool's again.
+    #[test]
+    fn what_isnt_a_picture_makes_no_video_image() {
+        let (images, sent) = images();
+        let memory = VideoMemory::new();
+        let [y, u, v] = ROWS;
+        let long: &[&[u8]] = &[&[1, 2, 3, 4, 5, 6][..]; 3];
+        let more: &[&[u8]] = &[&[1, 2, 3][..]; 3];
+        for (what, size, planes) in [
+            ("a row too few", FIVE_BY_THREE, [&y[..2], u, v]),
+            ("of a color", FIVE_BY_THREE, [y, u, &v[..1]]),
+            ("rows too short", FIVE_BY_THREE, [u, u, v]),
+            ("rows too long", FIVE_BY_THREE, [long, u, v]),
+            ("a row too many", FIVE_BY_THREE, [y, more, v]),
+            ("another size's", Size::new(5, 5), ROWS),
+            ("no size", Size::new(0, 3), ROWS),
+            ("too large", Size::new(8193, 3), ROWS),
+            ("too many pixels", Size::new(8192, 8192), ROWS),
+        ] {
+            let none = video(&images, &memory, size, planes).err();
+            assert_eq!(none, Some(NoVideoImage::NotAPicture), "{what}");
+        }
+        assert!(sent.lock().unwrap().is_empty());
+        let used = memory.used();
+        assert_eq!((used.bytes, used.images), (0, 0));
+        assert!(images.pool().lent.is_empty());
+        assert_eq!(images.pool().free.len(), 2, "one of each size it had");
+    }
+
+    /// The process's videos' pictures take so much of the GPU's memory,
+    /// and are so many, whichever of its compositors made them: past it
+    /// there is none, till one is let go, and Viz has been told so.
+    #[test]
+    fn a_processs_videos_keep_to_their_memory() {
+        // 5 by 3, and 3 by 2 twice: as Viz counts it.
+        const ONE: u64 = 27;
+        let (one, sent) = images();
+        let (other, _sent) = images();
+        let make = |images, memory| video(images, memory, FIVE_BY_THREE, ROWS);
+        let memory = VideoMemory::of(2 * ONE, 100);
+        let first = make(&one, &memory).unwrap();
+        let second = make(&other, &memory).unwrap();
+        let sent_before = sent.lock().unwrap().len();
+        assert_eq!(make(&one, &memory).err(), Some(NoVideoImage::NoMemory));
+        assert_eq!(sent.lock().unwrap().len(), sent_before);
+        let held = first.clone();
+        drop(first);
+        assert_eq!(make(&one, &memory).err(), Some(NoVideoImage::NoMemory));
+        drop(held);
+        let third = make(&one, &memory).unwrap();
+        drop((second, third));
+        assert_eq!(memory.used().bytes, 0);
+        // A byte less, and there is one.
+        let memory = VideoMemory::of(2 * ONE - 1, 100);
+        let first = make(&one, &memory).unwrap();
+        assert_eq!(make(&one, &memory).err(), Some(NoVideoImage::NoMemory));
+        drop(first);
+        // So many.
+        let memory = VideoMemory::of(100 * ONE, 2);
+        let two = [(); 2].map(|()| make(&one, &memory).unwrap());
+        assert_eq!(make(&one, &memory).err(), Some(NoVideoImage::NoMemory));
+        drop(two);
+        assert!(make(&one, &memory).is_ok());
+
+        // Viz hears that one is gone before another takes its room.
+        let memory = VideoMemory::of(ONE, 1);
+        let at_destroy = Arc::new(Mutex::new(Vec::new()));
+        let (used, seen) = (memory.clone(), at_destroy.clone());
+        let images = SharedImages::new(move |msg| {
+            if matches!(msg, CompositorFrameSinkMsg::DestroySharedImage { .. }) {
+                seen.lock().unwrap().push(used.used().images);
+            }
+            Ok(())
+        });
+        drop(make(&images, &memory).unwrap());
+        assert_eq!(*at_destroy.lock().unwrap(), [1]);
+        assert_eq!(memory.used().images, 0);
+
+        // A process's own is half of what Viz lets it have.
+        let memory = VideoMemory::new();
+        let half = protocol::viz::VIDEO_MEMORY_PER_CLIENT / 2;
+        assert_eq!(memory.most_bytes, half);
+        assert!(memory.most_images <= protocol::viz::SHARED_IMAGES_PER_CLIENT / 2);
+    }
+
+    /// The video is told its picture by the picture's number, or that it
+    /// has none.
+    #[test]
+    fn a_video_is_told_the_picture_it_shows() {
+        let (images, sent) = images();
+        let memory = VideoMemory::new();
+        let picture = video(&images, &memory, FIVE_BY_THREE, ROWS).unwrap();
+        sent.lock().unwrap().clear();
+        let stream = VideoStreamId(4);
+        images.set_video_frame(stream, Some(&picture));
+        images.set_video_frame(stream, None);
+        let told: Vec<_> = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|msg| match msg {
+                CompositorFrameSinkMsg::SetVideoFrame { stream, image } => (*stream, *image),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(told, [(stream, Some(picture.mailbox())), (stream, None)]);
     }
 
     /// The channel over, what isn't sent is nobody's concern: the

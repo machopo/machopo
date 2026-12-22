@@ -69,6 +69,7 @@ fn child() {
                     msg: InlineMsg::CreateSharedImage {
                         mailbox: protocol::viz::Mailbox(1),
                         size: gfx::Size::new(2, 2),
+                        format: protocol::viz::SharedImageFormat::Rgba8Premul,
                         pixels: bytes::Bytes::from(vec![0; 16]).into(),
                     },
                 },
@@ -92,6 +93,35 @@ fn child() {
                     let msg = CompositorFrameSinkMsg::CreateSharedImage {
                         mailbox: protocol::viz::Mailbox(1),
                         size,
+                        format: protocol::viz::SharedImageFormat::Rgba8Premul,
+                        pixels: region.into(),
+                    };
+                    let _ = link.send(to_browser::FRAME_SINK, &ToSink { frame_sink_id, msg });
+                });
+            })
+        }
+        // A video's picture, in a region of a video's: its planes over one
+        // another.
+        Some("a video's picture that can't be right") => {
+            rogue_on_local_root(move |link, _, frame_sink_id| {
+                let link = link.clone();
+                std::thread::spawn(move || {
+                    let Some(region) = link.wait_region(protocol::viz::MAX_VIDEO_IMAGE_BYTES)
+                    else {
+                        return;
+                    };
+                    let size = gfx::Size::new(64, 64);
+                    let color_space = protocol::viz::YuvColorSpace {
+                        matrix: protocol::viz::YuvMatrix::Bt709,
+                        range: protocol::viz::YuvRange::Limited,
+                    };
+                    let (mut layout, _) =
+                        protocol::viz::I420Layout::for_size(size, color_space).unwrap();
+                    layout.u.offset -= 1;
+                    let msg = CompositorFrameSinkMsg::CreateSharedImage {
+                        mailbox: protocol::viz::Mailbox(1),
+                        size,
+                        format: protocol::viz::SharedImageFormat::I420(layout),
                         pixels: region.into(),
                     };
                     let _ = link.send(to_browser::FRAME_SINK, &ToSink { frame_sink_id, msg });
@@ -277,6 +307,7 @@ enum InlineMsg {
     CreateSharedImage {
         mailbox: protocol::viz::Mailbox,
         size: gfx::Size,
+        format: protocol::viz::SharedImageFormat,
         pixels: protocol::SharedBuffer,
     },
 }
@@ -1070,6 +1101,10 @@ fn what_viz_is_sent_that_cant_be_right_ends_its_renderer() {
         ),
         (
             "a shared image past a tile",
+            InvalidFrameSinkMsg::SharedImagePixels,
+        ),
+        (
+            "a video's picture that can't be right",
             InvalidFrameSinkMsg::SharedImagePixels,
         ),
         (

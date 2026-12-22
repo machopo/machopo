@@ -242,6 +242,7 @@ impl FullscreenHarness {
                         mailbox,
                         size,
                         pixels,
+                        ..
                     },
                 ) => {
                     self.display

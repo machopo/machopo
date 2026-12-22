@@ -11,7 +11,7 @@
 | `RendererMsg` | Browser -> Renderer | 85 | 53 | 20 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 4 | 1 | 1 |
 | `RendererHostMsg` | Renderer -> Browser | 101 | 65 | 18 |
-| `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 0 |
+| `CompositorFrameSinkMsg` | Compositor -> Viz | 6 | 2 | 0 |
 | `VizHostMsg` | Viz -> Browser | 9 | 4 | 0 |
 | `ToGpu` | Browser -> GPU process | 8 | 2 | 0 |
 | `FromBrowser` | Browser -> Renderer (Viz's way) | 3 | 1 | 0 |
@@ -245,8 +245,9 @@
 | `SubmitCompositorFrame` | `bounded(89MiB)` | — | viz-surface | sink-grants |
 | `SetNeedsBeginFrame` | `fixed` | — | — | — |
 | `DidNotProduceFrame` | `fixed` | — | — | — |
-| `CreateSharedImage` | `region(256KiB)` | — | viz-surface | sink-grants |
+| `CreateSharedImage` | `region(16MiB)` | — | viz-surface | sink-grants |
 | `DestroySharedImage` | `fixed` | — | — | — |
+| `SetVideoFrame` | `fixed` | — | — | — |
 
 ## `VizHostMsg`（Viz -> Browser）
 
@@ -271,7 +272,7 @@
 | 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
 | --- | --- | --- | --- | --- |
 | `FrameSink` | `bounded(89MiB)` | — | viz-surface | browser |
-| `CreateSharedImage` | `bounded(256KiB)` | — | viz-surface | browser |
+| `CreateSharedImage` | `bounded(16MiB)` | — | viz-surface | browser |
 | `Display` | `fixed` | — | — | — |
 | `RegisterFrameSinkId` | `fixed` | — | — | — |
 | `InvalidateFrameSinkId` | `fixed` | — | — | — |

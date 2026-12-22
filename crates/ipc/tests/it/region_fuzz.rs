@@ -16,8 +16,8 @@ use ipc::codec::{self, NoRegions};
 use ipc::core::control::Control;
 use ipc::core::frame::BadMessage;
 use ipc::core::region::{
-    AddError, HeapMemory, MAX_REGION_LEN, MIN_REGION_LEN, Memory, Pool, Rings, Table, class_len,
-    copy_out,
+    AddError, HeapMemory, LargeRegions, Limits, MAX_REGION_LEN, MIN_REGION_LEN, Memory, Pool,
+    Rings, Table, class_len, copy_out,
 };
 use ipc::core::ring;
 use serde::{Deserialize, Serialize};
@@ -34,17 +34,29 @@ struct Known {
 
 const LIMIT: usize = 4 * MIN_REGION_LEN;
 
+/// The large regions of the pool that has some: two of the second
+/// shortest length, which are then the longest there are.
+const LARGE: LargeRegions = LargeRegions {
+    len: 2 * MIN_REGION_LEN,
+    count: 2,
+};
+
 /// The pool and the table over the same regions, and the model.
 struct Ends {
     pool: Pool<Shared>,
+    large: Option<LargeRegions>,
     table: Table<Shared>,
     known: BTreeMap<u32, Known>,
 }
 
 impl Ends {
-    fn new() -> Self {
+    fn new(large: Option<LargeRegions>) -> Self {
         Self {
-            pool: Pool::new(LIMIT),
+            pool: Pool::with_limits(Limits {
+                bytes: LIMIT,
+                large,
+            }),
+            large,
             table: Table::new(),
             known: BTreeMap::new(),
         }
@@ -54,11 +66,27 @@ impl Ends {
         self.known.values().map(|known| known.len).sum()
     }
 
-    /// The shortest free region that holds `len` bytes, by the model.
+    fn is_large(&self, len: usize) -> bool {
+        self.large.is_some_and(|large| large.len == len)
+    }
+
+    /// The bytes of the regions that aren't large, and how many are.
+    fn given(&self) -> (usize, usize) {
+        let (large, rest): (Vec<usize>, Vec<usize>) = self
+            .known
+            .values()
+            .map(|known| known.len)
+            .partition(|len| self.is_large(*len));
+        (rest.into_iter().sum(), large.len())
+    }
+
+    /// The shortest free region that holds `len` bytes, by the model: a
+    /// large one only what no other could.
     fn fit(&self, len: usize) -> Option<usize> {
         self.known
             .values()
             .filter(|known| known.out.is_none() && known.len >= len)
+            .filter(|known| !self.is_large(known.len) || len > known.len / 2)
             .map(|known| known.len)
             .min()
     }
@@ -75,11 +103,17 @@ impl Ends {
                     _ => amount % (3 * MIN_REGION_LEN),
                 };
                 let memory = Arc::new(HeapMemory::new(len));
+                let (bytes, large) = self.given();
+                let over = match self.large {
+                    Some(regions) if len > regions.len => true,
+                    Some(regions) if len == regions.len => large == regions.count,
+                    _ => bytes + len > LIMIT,
+                };
                 let expected = if self.known.contains_key(&number) {
                     Err(AddError::Duplicate)
                 } else if class_len(len) != Some(len) {
                     Err(AddError::NotAClass)
-                } else if self.known.values().map(|known| known.len).sum::<usize>() + len > LIMIT {
+                } else if over {
                     Err(AddError::OverLimit)
                 } else {
                     Ok(())
@@ -205,7 +239,9 @@ impl Ends {
     fn check(&mut self) {
         let pool = &self.pool;
         assert_eq!(pool.total(), self.total());
-        assert!(pool.total() <= LIMIT);
+        let (bytes, large) = self.given();
+        assert!(bytes <= LIMIT);
+        assert!(large <= self.large.map_or(0, |large| large.count));
         let free: BTreeMap<u32, usize> = pool.free().collect();
         for (number, known) in &self.known {
             assert_eq!(
@@ -536,11 +572,13 @@ pub fn run(data: &[u8]) {
         control.encode(&mut again);
         assert_eq!(again, data);
     }
-    let mut ends = Ends::new();
+    let mut ends = Ends::new(None);
+    let mut with_large = Ends::new(Some(LARGE));
     let mut rings = RingEnds::new();
     for step in data.as_chunks::<5>().0.iter().take(64) {
         let amount = usize::from(step[2]) | usize::from(step[3]) << 8 | usize::from(step[4]) << 16;
         ends.step(step[0], u32::from(step[1] % 6), amount);
+        with_large.step(step[0], u32::from(step[1] % 6), amount);
         rings.step(step[0], u32::from(step[1] % 6), amount);
     }
 }

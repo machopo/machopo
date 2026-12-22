@@ -29,10 +29,10 @@ use protocol::renderer::{
 use protocol::viz::{
     AggregatedHitTestRegion, AggregatedHitTestRegions, BeginFrameArgs,
     CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, CopyOutputRequestId, CopyOutputResult,
-    DisplayMsg, FrameSinkClient, FrameSinkId, GpuInfo, HitTestFlags, LocalSurfaceId,
+    DisplayMsg, FrameSinkClient, FrameSinkId, GpuInfo, HitTestFlags, I420Layout, LocalSurfaceId,
     MAX_AGGREGATED_HIT_TEST_REGIONS, MAX_COPY_OUTPUT_BYTES, MAX_GPU_TEXT_BYTES,
-    MAX_SHARED_IMAGE_BYTES, Mailbox, SharedImageLimits, ToSink, VizHostMsg, VizInit, VizMsg,
-    gpu_text,
+    MAX_VIDEO_IMAGE_BYTES, Mailbox, PlaneLayout, SharedImageFormat, SharedImageLimits, ToSink,
+    VizHostMsg, VizInit, VizMsg, YuvColorSpace, YuvMatrix, YuvRange, gpu_text,
 };
 use protocol::webdriver::WebDriverCommand;
 use protocol::websocket::{WebSocketClientEvent, WebSocketHostRequest};
@@ -310,19 +310,32 @@ fn what_the_browser_tells_a_gpu_process_is_its_message() {
     ));
     assert!(matches!(msg, VizMsg::RegisterFrameSinkId(s, _, _) if s == sink));
     assert_eq!((kept, made), (Some(sink), Some(sink)));
+    // A video's picture's layout and colors cross with it.
+    let plane = |offset| PlaneLayout { offset, stride: 1 };
+    let format = SharedImageFormat::I420(I420Layout {
+        y: plane(0),
+        u: plane(2),
+        v: plane(3),
+        color_space: YuvColorSpace {
+            matrix: YuvMatrix::Bt601,
+            range: YuvRange::Full,
+        },
+    });
     let (msg, kept, made) = across(VizMsg::FrameSink(
         sink,
         CompositorFrameSinkMsg::CreateSharedImage {
             mailbox: Mailbox(9),
             size: gfx::Size::new(1, 2),
+            format,
             pixels: protocol::RegionBuffer::from(bytes::Bytes::from_static(&[1; 8])),
         },
     ));
     assert!(matches!(
         msg,
-        VizMsg::FrameSink(s, CompositorFrameSinkMsg::CreateSharedImage { mailbox: Mailbox(9), size, pixels })
+        VizMsg::FrameSink(s, CompositorFrameSinkMsg::CreateSharedImage { mailbox: Mailbox(9), size, format: came, pixels })
             if s == sink
                 && size == gfx::Size::new(1, 2)
+                && came == format
                 && pixels.as_bytes().is_some_and(|bytes| bytes[..] == [1; 8])
     ));
     assert_eq!((kept, made), (None, None));
@@ -336,6 +349,7 @@ fn what_the_browser_tells_a_gpu_process_is_its_message() {
             CompositorFrameSinkMsg::CreateSharedImage {
                 mailbox: Mailbox(9),
                 size: gfx::Size::new(1, 2),
+                format,
                 pixels: protocol::RegionBuffer::from(bytes::Bytes::from_static(&[1; 8])),
             },
         ),
@@ -413,16 +427,17 @@ fn what_the_browser_tells_a_gpu_process_is_its_message() {
         assert!(before.starts_with(expected));
         assert_eq!((kept, made), (None, None));
     }
-    // A shared image larger than a tile doesn't cross.
+    // A shared image larger than a video's picture doesn't cross.
     assert!(
         ToGpu::from_viz_msg(VizMsg::FrameSink(
             sink,
             CompositorFrameSinkMsg::CreateSharedImage {
                 mailbox: Mailbox(10),
                 size: gfx::Size::new(1, 1),
+                format,
                 pixels: protocol::RegionBuffer::from(bytes::Bytes::from(vec![
                     0;
-                    MAX_SHARED_IMAGE_BYTES
+                    MAX_VIDEO_IMAGE_BYTES
                         + 1
                 ])),
             },
@@ -440,6 +455,7 @@ fn what_viz_starts_with_round_trips() {
         },
         shared_image_limits: SharedImageLimits {
             bytes_per_client: 1 << 30,
+            video_bytes_per_client: 1 << 29,
             images_per_client: 512,
             bytes: u64::MAX,
         },

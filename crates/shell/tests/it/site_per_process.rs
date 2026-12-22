@@ -1316,6 +1316,7 @@ fn oopif_pixel_three_level_browser_view_sad_frame_and_recovery_multi_process() {
                         mailbox,
                         size,
                         pixels,
+                        ..
                     },
                 ) => {
                     display.create_shared_image(sink, mailbox, size, &pixels);
@@ -2309,6 +2310,7 @@ fn oopif_browser_view_cursor_manager_a_b_a_and_a1_b_a2_multi_process() {
                         mailbox,
                         size,
                         pixels,
+                        ..
                     },
                 ) => {
                     display.create_shared_image(sink, mailbox, size, &pixels);
@@ -3386,6 +3388,7 @@ impl OopifDisplayHarness {
                         mailbox,
                         size,
                         pixels,
+                        ..
                     },
                 ) => {
                     self.display
@@ -7835,6 +7838,7 @@ fn run_oopif_resize_sync_grow_shrink_rapid_and_gutter_timeout(launcher: Renderer
                         mailbox,
                         size,
                         pixels,
+                        ..
                     },
                 ) => {
                     display.create_shared_image(sink, mailbox, size, &pixels);
@@ -8577,6 +8581,7 @@ fn run_oopif_nested_aba_resize_and_crash_early_unblock(launcher: RendererLaunche
                             mailbox,
                             size,
                             pixels,
+                            ..
                         },
                     ) => {
                         display.create_shared_image(sink, mailbox, size, &pixels);
