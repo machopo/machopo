@@ -165,7 +165,6 @@ L1、L2 的設計替 GPU raster（GPU process 直接畫 tile）留四件事，�
 - Windows 的系統解碼：Media Foundation 的 H.264 有軟體的退路；VP9 要不要另外裝擴充。
 - Linux 各家驅動對 Vulkan Video 的 VP9 解碼支援到哪裡（擴充 2025-06 發布）；VA-API 的情況。
 - 一般筆電上 1080p 軟體解碼佔多少 CPU。
-- FFmpeg 裁剪之後的大小，靜態連結後 machopo 的執行檔大多少。
 
 ## 參考資料
 

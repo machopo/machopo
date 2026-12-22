@@ -1,0 +1,172 @@
+# RFC 0259：FFmpeg 的解碼器（fork、預先編好的函式庫和包它的 crate）
+
+- 開始日期：2026-12-22
+- 狀態：👍 已接受：2026-12-22（已決定的事項第 1 到 6 條）
+- 細節：`details.md`
+
+[RFC 0258](../0258-media-roadmap/README.md) 路線圖的 F。範圍、格式、為什麼用 FFmpeg、軟體解碼放在 renderer，都在那份決定了，這裡不重複。
+
+## 摘要
+
+machopo 要解 H.264、VP9、AAC、Opus。這份做三樣東西：(1) FFmpeg 的 fork `machopo/grempreg`，它的 CI 把裁剪過的 FFmpeg 編成三個平台的靜態函式庫，連同 Rust 的綁定放上 release；(2) machopo 裡一個新的 crate，編譯時下載並驗證它，包成安全的「給一包壓縮資料，拿回一張畫面或一段聲音」；(3) 對這個 crate 的 fuzz 和跟著 FFmpeg 升級的做法。
+
+這份做完時網頁上看不到差別：還沒有人用它。`<audio>`（路線圖的 A）的最後一段和 `<video>`（V）接上去之後才播得出來。
+
+## 動機
+
+- machopo 沒有任何影音的解碼器。路線圖的 A 最後一段和 V 都要等這份。
+- FFmpeg 是 C，解析的是網頁給的資料。誰編的、哪一版、怎麼包、怎麼測，要在有人用它之前定好，不能等播放流程寫到一半時才補。
+
+目標：
+
+1. 開發的人不用裝任何東西：`cargo build` 自己下載編好的函式庫，雜湊不符就停下來。
+2. 用這個 crate 的程式不可能造成 undefined behavior（假設 FFmpeg 本身沒有錯；它有錯時靠 renderer 的 sandbox）。
+3. 四個解碼器的輸出和 `ffmpeg` 相同。
+4. 出安全更新時，換一個版本只要跑一個指令、等 CI、看測試。
+
+**不在範圍內**：
+
+- 拆容器、播放流程、`canPlayType`、影音對時：A、V、S。
+- 把畫面直接解到要交給 Viz 的共用記憶體（FFmpeg 的 `get_buffer2`）：V 或 L1 開始時看要不要，這份的介面不擋它。
+- 硬體解碼：H。
+- 解碼器的介面（軟體和硬體共用的那一個）：V 定；這份的 crate 是它底下的一種實作。
+
+要解決的 `docs/limitations.md` 裡的限制：無。
+
+## 設計概要
+
+用這個 crate 的程式（A、V）看到的大概是這樣，名稱在第 2 步定：
+
+```rust
+let mut decoder = Decoder::new(Codec::H264, &extradata, limits)?;
+decoder.send(&packet, timestamp)?;
+while let Some(frame) = decoder.receive()? {
+    // frame.plane(0)：每一列的位元組；frame.width()、frame.timestamp()……
+}
+decoder.flush(); // 拖曳之後
+```
+
+開發 machopo 的人：和現在一樣 `cargo build`。第一次會多下載約 3 MB，之後不用網路。
+
+升級 FFmpeg 的人：
+
+1. 在 `grempreg` 把 `machopo` 分支移到新的修正版，推 `machopo-v9.1.1-1` 這樣的 tag，等 CI（每個平台幾分鐘）。
+2. 在 machopo 跑一個指令，它下載新的 release、算好雜湊、改好設定。
+3. 跑這個 crate 的測試，照它的 `soundness.md` 重看一次假設，兩邊一起 commit。
+
+## 詳細設計
+
+### fork：`machopo/grempreg`
+
+- `machopo` 分支從 FFmpeg 的 tag `n9.1` 開始。FFmpeg 的原始碼先不改；之後要改時照其他 fork 的規則（`machopo:` 註解、記在 `README.machopo.md`）。
+- 我們的東西都在 `machopo/` 底下：裁剪的設定、編譯的腳本、給 `bindgen` 的標頭檔和要留下的函式清單。加上一個 workflow。這樣換到新的 FFmpeg 時不會衝突。
+- repo 改了名字，但 `README.machopo.md` 和 repo 的描述寫明它是 FFmpeg 的 fork，授權和版權的檔案原樣留著；函式庫照舊叫 `avcodec`、`avutil`、`swresample`。
+
+**裁剪**：只編 `h264`、`vp9`、`aac`、`opus` 四個解碼器，和它們要的三個函式庫；不編拆容器、編碼、濾鏡、網路、硬體解碼，不開 GPL 和「version 3」的部分。完整的設定在 `details.md` 的「試編」。
+
+**一個 release 裡有什麼**，每個平台一個壓縮檔：
+
+- 三個靜態函式庫。
+- `bindgen` 從同一份標頭檔產生的綁定，只留用得到的函式和型別。每個平台一份：C 的 enum 在 Windows 上是有號的、其他平台不一定，不能共用。
+- FFmpeg 的授權檔案，和一份紀錄：FFmpeg 的 commit、完整的設定、編譯器的版本。
+
+| 平台 | 編譯器 | runner |
+| --- | --- | --- |
+| Windows x86-64 | `clang-cl`，動態的 C runtime（和 Rust 一致） | `windows-2022` |
+| macOS arm64 | Xcode 的 clang | `macos-15` |
+| Linux x86-64 | clang | `ubuntu-22.04` |
+| Linux x86-64，找錯用 | clang，加上 AddressSanitizer 和 fuzz 的標記 | `ubuntu-22.04` |
+
+### machopo 的 crate
+
+**下載**（`build.rs`）：
+
+- 用哪個 tag、每個平台的 SHA-256 寫在 crate 裡的一個檔案。下載到 cargo 的資料夾底下，驗證過才解開；已經有驗證過的就不再下載。
+- 環境變數指到本機的資料夾時改用那一份，不下載也不驗證：改 fork、或在沒有編好的平台上用。
+- 沒有對應的平台、下載失敗、雜湊不符：停下來說明原因，不換成別的版本。
+
+**安全的那一層**是 machopo 裡第四個可以寫 `unsafe` 的 crate（現在是 `bindings`、`ipc`、`viz_platform`）。它要守住的，寫進它的 `soundness.md`：
+
+| 要注意的 | 怎麼守 |
+| --- | --- |
+| FFmpeg 會讀到壓縮資料的結尾之後 | 複製到自己的 buffer，後面補它要求的 64 個零 |
+| 行寬（`linesize`）可以是負的，也比畫面寬 | 照每一列交出去，算位置時檢查，負的和太短的當成錯誤 |
+| 解析度、格式、聲道數在中途會變 | 每一張都重新讀，不記上一張的 |
+| 畫面的記憶體是 FFmpeg 的，解碼器還拿它當參考 | 交出去的只能讀，並且拿著它的參考計數 |
+| 解碼器在 thread 之間移動 | 可以交給別的 thread，不能同時用 |
+| 惡意的檔案說自己非常大 | 開解碼器時給長寬的上限，FFmpeg 配置之前檢查 |
+| 函式庫和綁定對不上 | 兩個在同一個壓縮檔裡；測試比對版本號 |
+| FFmpeg 的 log 寫到 stderr | 關掉 |
+
+它只做解碼：不知道檔案格式、網頁、畫面怎麼顯示，不依賴 machopo 的其他 crate（`base` 除外）。
+
+支援的像素格式先只有 8 bit 的 4:2:0（路線圖第 2 條的格式和 L1 收的）；其他的（10 bit、4:4:4）回報「不支援」，不交出去。
+
+### 測試
+
+- **正確性**：四種格式各一個自己做的小檔案放在 crate 裡，影像的雜湊、聲音的 PCM 和 `ffmpeg` 的輸出比。檔案是拆好的一包一包，因為這個 crate 不認得容器。
+- **壞資料**：固定的幾組改壞的封包，不能當掉，要回報錯誤或照樣解。
+- **安全的那一層**：負的行寬、中途換解析度、拿著畫面時關掉解碼器、`flush` 之後再解。
+- **授權**：測試檢查 `avcodec_license()` 是 LGPL 2.1，不小心打開 GPL 的部分時會失敗。
+- **下載**：雜湊不符、沒有這個平台時停下來。
+- **sandbox**：在三個平台的 renderer 的 sandbox 裡真的解一張（FFmpeg 會開 thread、問 CPU 支援什麼，在 Windows 上多用一個系統的 DLL）。
+- **fuzz**：每天的 CI 用找錯用的那一份跑，四個解碼器各一個 target，和 `browser` 的 fuzzer 同一種做法。
+
+### 分階段
+
+1. **fork 和 CI**：建 `machopo/grempreg`，三個平台和找錯用的那一份編得過，發第一個 release。驗收：在 Windows 上下載下來、用試編時的程式解出一樣的結果。
+2. **crate**：下載和驗證、安全的那一層、測試、`soundness.md`；`sanity.py unsafe` 的清單、`docs/architecture.md`、`CLAUDE.md` 的 `unsafe` 那一條。三個平台都要跑過。
+3. **fuzz 和升級**：每天的 CI、更新雜湊的指令、發現 FFmpeg 出新的修正版時提醒；`docs/README.md` 加「升級 FFmpeg」。
+
+第 2 步做完，A 的最後一段和 V 就可以開始用。
+
+## 缺點
+
+- **多一個 fork 要跟**：9.0 發布後四個月出了三個修正版；之後大約每一到兩個月要升一次，還要有人留意安全的公告。
+- **C 的記憶體錯誤擋不住，只關得住**：安全的那一層只保證我們用它的方式是對的，FFmpeg 自己的錯靠 renderer 的 sandbox。
+- **組合語言測不到**：找錯用的工具看不到手寫的組合語言裡的錯誤。
+- **執行檔大約多 4.3 MB**（Windows 上量的）。
+- **第一次編譯要網路**，和 V8 一樣。
+- **改 fork 的人在 Windows 上要多裝**：Visual Studio 的 clang、`nasm`、`make`。
+
+## 理由和其他做法
+
+- **用現成的 crate**（`ffmpeg-next`、`ffmpeg-sys-next`、`rusty_ffmpeg`）：第 3 條，比較在 `details.md` 的「現成的 crate」。
+- **微軟的 `cl`**：第 2 條。
+- **把函式庫放進 machopo 的 git**：第 6 條。
+- **像 Chromium 那樣不用 FFmpeg 的 `configure`，把每個平台的設定產生好、用自己的建置系統編**：不用 `make` 和 `sh`，但是要自己維護每個平台的檔案清單，每次升級都要重做；我們只在 CI 編一次，省不到什麼。
+- **不做**：沒有 H.264 和 AAC，大部分的影片都播不了。
+
+## 先例
+
+- **rusty_v8 的 fork**：照做的是「fork 的 CI 編好、連同綁定放上 release、編譯時下載」。不照做的是它沒有釘住雜湊。
+- **Chromium**：照做的是只編用得到的解碼器、Windows 用 `clang-cl`。不照做的是跟著 `master`、每個平台產生好設定檔。
+- **Firefox**：自己帶一份裁剪過的 FFmpeg（`media/ffvpx`），用自己的建置系統編。
+
+## 已決定的事項
+
+2026-12-22 確認：
+
+1. **用 FFmpeg 9.1 的 release branch**。每出一個修正版就升；嚴重、又影響到我們四個解碼器的漏洞不等修正版，先從 release branch 拿那個修正；大版本大約一年換一次，或 9.1 不再維護時換。不選 `master`（Chromium 的做法）：新功能我們用不到，新的程式碼卻要自己把關，沒有那個人力。不選 9.0：比較穩一點，但是更早要換大版本。
+2. **三個平台都用 clang 編，Windows 是 `clang-cl`**，CI 寫明編譯器的版本並記在 release 裡；Linux 在 `ubuntu-22.04` 編，新舊的系統都連結得了。不選微軟的 `cl`：H.264 慢約 15%（它不支援寫在 C 裡的組合語言）。
+3. **綁定由 fork 的 CI 用 `bindgen` 產生，安全的那一層自己寫，是 machopo 裡一個新的 crate，只做解碼**。不選 `ffmpeg-sys-next`：每台機器都要裝 `libclang`。不選 `ffmpeg-next`：安全的函式直接相信 FFmpeg 給的行寬，而且只在維護。不把安全的那一層放在 fork：machopo 的 `sanity.py`、mutation test 和安全文件管不到。
+4. **fork 是 `machopo/grempreg`**，在組織裡、用自己的名字；其他的 fork 之後慢慢搬過去。不選 `wusyong/FFmpeg`。
+5. **平台和編好的 V8 相同**（Windows x86-64、macOS arm64、Linux x86-64），**再加一份找錯用的 Linux x86-64**，只給每天的 CI。不選更多平台：那些平台本來就要自己編 V8，可以用同一個腳本自己編 FFmpeg。不選只有三份：沒有標記時，fuzz 只看得到當掉，看不到偷偷讀寫到範圍外。
+6. **編譯時自動下載，SHA-256 寫在 machopo，不符就停下來**；可以用環境變數改用自己編的；雜湊由指令更新，不手抄。不選不驗證（現在的 V8）：這份函式庫解析網頁的資料，release 被換掉時沒有別的地方會發現。不選放進 git：每次升級多約 8 MB，永遠留在歷史裡。
+
+## 待決定
+
+都不影響上面的決定，在那一步開始時定：
+
+- **crate 的名稱**（第 2 步）。2026-12-22 的看法：`media_ffmpeg`，對應 Chromium 的 `//media/ffmpeg`；`media` 留給 A 的播放流程。
+- **執行緒**（第 2 步）：FFmpeg 可以自己開 thread 一次解好幾張，快約三倍，但是晚幾張才拿得到畫面、多用記憶體。誰決定開幾條：看法是開解碼器時由用的人給，預設 1。
+- **長寬的上限**（第 2 步）：要大於 4K；和 L1 的 shared image 的上限一起看。
+- **HE-AAC**（第 2 步）：FFmpeg 的 AAC 解碼器有這個功能，手邊和 WPT 都沒有檔案，要找到或做出一個試過才寫「支援」。
+- **找錯用的那一份關不關組合語言**（第 1 步）：關掉時檢查得到的比較多，但測的不是真的在跑的那一條路。看法是關掉；正式的那一份另外用同樣的輸入跑，只看會不會當掉。
+- **怎麼知道出了新的修正版**（第 3 步）：每天的 CI 比對 FFmpeg 的 tag，或只寫進文件靠人看。
+
+## 之後的可能
+
+- 解到共用記憶體，省一次複製（V、L1）。
+- VP8、AV1：VP8 只要改裁剪的設定；AV1 要另外的解碼器（路線圖的「之後的可能」）。
+- rusty_v8 的 prebuilt 也釘雜湊。

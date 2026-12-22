@@ -11,7 +11,7 @@
 | 代號 | RFC | 範圍 | 規模 | 依賴 | 主要動到 | 里程碑 |
 | --- | --- | --- | --- | --- | --- | --- |
 | A | `<audio>` 和播放流程 | `HTMLMediaElement`、`HTMLAudioElement` 的狀態、方法、屬性、事件；抓資料（`Range`、`blob:`、`data:`、快取多少）；拆聲音檔；Symphonia 的格式；聲音輸出（Browser 的 thread、共用記憶體、`cpal`、假的裝置）；時鐘；拖曳、音量、速度；`controls` 的控制列；autoplay 的規則；CSP 的 `media-src`、Mixed Content、ORB 對媒體的請求。先 MP3、WAV，最後一段接上 F 的 AAC、Opus | L | —；最後一段要 F | `dom`、`dom_api`、`dom_js`、`renderer`、`protocol`、`browser`、`net`、新的媒體的 crate | M1 |
-| F | FFmpeg 的 fork 和它的 crate | fork、裁剪的設定、三個平台的 CI 和 release、安全更新怎麼跟；包 FFI 的 crate（`unsafe`、`soundness.md`、`sanity.py` 的清單）；H.264、VP9、AAC、Opus；和 `ffmpeg` 的輸出逐位元組比；壞資料的 fuzz；授權的檔案 | M | — | 新的 crate、`third_party.toml`、`scripts/`、CI | M1 |
+| F：[RFC 0259](../0259-ffmpeg-decoders/README.md) | FFmpeg 的 fork 和它的 crate | fork、裁剪的設定、三個平台的 CI 和 release、安全更新怎麼跟；包 FFI 的 crate（`unsafe`、`soundness.md`、`sanity.py` 的清單）；H.264、VP9、AAC、Opus；和 `ffmpeg` 的輸出逐位元組比；壞資料的 fuzz；授權的檔案 | M | — | 新的 crate、`third_party.toml`、`scripts/`、CI | M1 |
 | L1 | 影片的畫面進得了 Viz | shared image 收 YUV（4:2:0，8 bit）和一張影片大小的資料，上限和額度跟 tile 分開；YUV 的 quad、色彩（BT.601、BT.709、full 和 limited range）；compositor 的影片 layer，新的畫面不經過 main thread；截圖和 `CopyOutput` 照樣對 | S | — | `protocol`、`viz`、`compositor` | M2 |
 | V | `<video>` | `HTMLVideoElement`（`videoWidth`、`poster`、`object-fit`、`requestVideoFrameCallback`）；拆 MP4 再拆 WebM；解碼器的介面和軟體的實作；影音對時、丟畫面；全螢幕的控制列；`drawImage(video)`、`createImageBitmap(video)` | M | A、F、L1 | `dom`、`dom_api`、`dom_js`、`renderer`、`compositor`、`canvas`、媒體的 crate | M2 |
 | S | MSE | `MediaSource`、`SourceBuffer`、`SourceBufferList`、`MediaSource` 的 object URL；一段一段收的 MP4 和 WebM；照 coded frame 的規則插入、蓋掉、丟掉；`buffered`、記憶體的額度和 `QuotaExceededError`；換畫質（`changeType`、中途換設定） | M–L | V | `dom`、`dom_api`、`dom_js`、`renderer`、媒體的 crate | M3 |
@@ -32,19 +32,14 @@
   - autoplay：沒有使用者的操作時擋不擋有聲音的（Chromium 桌面版看 Media Engagement；user activation 已經有）。
   - 控制列怎麼做：user agent 的 shadow tree（Chromium 的做法）。
   - 測試的時鐘：假的裝置照真的時間走，WPT 會慢；能不能快轉。
-- **F**：
-  - 哪一版、跟哪個分支；出安全更新時多快要跟上，誰會知道。
-  - Windows 用 MSVC 的工具鏈編，C runtime 要和 `v8` 的一致。
-  - 綁定用現成的 crate（`rusty_ffmpeg`、`ffmpeg-sys-next`）或自己產生一份只有用到的。
-  - 記憶體：解出來的畫面能不能直接寫進要交給 Viz 的共用記憶體（自訂 `get_buffer2`），省一次複製；解碼器還在用它當參考畫面時不能給人改。
-  - 長寬和 profile 的上限，配不到記憶體時怎麼樣。
-  - HE-AAC 是不是真的解得開（用檔案試過才算）。
+- **F**：在 [RFC 0259](../0259-ffmpeg-decoders/README.md) 的「已決定的事項」和「待決定」。解出來的畫面直接寫進要交給 Viz 的共用記憶體，不在那份裡，見 V。
 - **L1**：
   - `MAX_SHARED_IMAGE_BYTES` 現在是一塊 tile（256 KiB），1080p 的 4:2:0 是約 3 MB：照種類分開的上限；每個 client 的影片額度。
   - 一張 shared image 三個 plane，或三張 shared image；region 怎麼輪流用（每秒 30 到 60 張）。
   - 影片 layer 換畫面不經過 main thread：compositor 向播放流程要「這一個 frame 該顯示哪一張」（Chromium 的 `VideoFrameProvider`），或播放流程推過來。
   - 奇數的長寬、chroma 的位置和放大的濾鏡怎麼處理；reftest 怎麼比（換算和縮放各平台的 GPU 會差一點）。
 - **V**：
+  - 解出來的畫面能不能直接寫進要交給 Viz 的共用記憶體（FFmpeg 的 `get_buffer2`），省一次複製；解碼器還在用它當參考畫面時不能給人改。
   - 拆 MP4 用 `re_mp4` 或自己寫；S 終究要自己寫一份時，直接寫好給兩邊用。
   - 解碼器的介面：一次給一包或一批、同時幾張在路上、清空、中途換設定；要讓 H 不用改它。
   - 對時的規則：晚了丟哪些、早了等多久；分頁在背景時不解碼影像。
