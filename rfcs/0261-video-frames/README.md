@@ -1,0 +1,238 @@
+# RFC 0261：影片的畫面進得了 Viz
+
+- 開始日期：2026-12-22
+- 狀態：👍 已接受：2026-12-23（已決定的事項第 1 到 6 條）
+- 細節：`details.md`
+
+## 摘要
+
+[RFC 0258](../0258-media-roadmap/README.md) 路線圖的 L1。軟體解碼出來的畫面（YUV，8 bit 的 4:2:0）經過重複使用的共用記憶體上傳到 GPU process，成為一張 shared image。頁面只留一個影片的位置（compositor 的一種新 layer）；接下來要顯示哪幾張、各在什麼時間，由播放流程直接告訴 Viz，不經過 main thread 和 compositor thread。Viz 每個 frame 照時間挑一張，畫的時候把 YUV 換成 RGB。
+
+做完時網頁上還看不到影片：`<video>` 是路線圖的 V。這份用測試的畫面驗證。
+
+## 動機
+
+現況（`details.md` 的「machopo 的現況」）：
+
+- shared image 只有 RGBA8，從 renderer 來的一張最多 256 KiB（一塊 tile）。1080p 的一張 4:2:0 是 3.1 MB。
+- compositor 的 layer 只有 `Picture` 和 `Surface`，都要 main thread commit 才換內容。
+- Viz 的 quad 只取樣一張 RGBA 的 texture，沒有 YUV。
+
+目標：
+
+1. renderer 的任何一條 thread 能把一張 YUV 的畫面交給 Viz，顯示在頁面留的位置。
+2. main thread 或 compositor thread 忙的時候，影片照樣換畫面。
+3. 影片用的共用記憶體和 GPU 記憶體有自己的上限，不擠掉 tile。
+4. 顏色對：BT.601、BT.709，full 和 limited range。
+5. 截圖、`CopyOutput`、圓角、`opacity`、transform、`filter` 對影片 layer 都和對其他 layer 一樣。
+6. 硬體解碼（路線圖的 H、L2）接上來時，layer、quad 和換畫面的規則不用改：它只多一種 shared image 的來源。
+
+**不在範圍內**：
+
+- `<video>` 元素、解碼、影音對時（算出每一張該在什麼時間顯示）、`drawImage(video)`：V。
+- 背後是作業系統 buffer 的 shared image、NV12、fence：L2。
+- 影片交給作業系統當一層：L3。
+- 10 bit、4:2:2、4:4:4、有透明度的影片、HDR、BT.2020。
+- 色彩管理：machopo 整個畫面都還沒有，影片照樣當成 sRGB 顯示。
+- Windows 上 GPU process 拿著 renderer 的 process handle（路線圖的 K）：這份照現在的方式給共用記憶體。
+
+要解決的 `docs/limitations.md` 裡的限制：無。那裡沒有寫影片的畫面（它只寫 `<video>` 沒有行為，由 V 拿掉）。
+
+## 設計概要
+
+之後做 V 的人看到的（名字是暫定的）：
+
+```rust
+// 解碼的 thread：解好一張就上傳，拿回一張 shared image。
+let image = images.create_video(&frame)?;      // 複製進共用記憶體，送一則訊息
+
+// 播放流程，在自己的 thread：接下來的幾張和各自的時間，取代上次說的。
+stream.set_frames(&[(image, show_at), /* … */]);
+
+// main thread：頁面上的位置，只在位置、大小這些改了時 commit。
+Layer::Video(VideoLayer { stream: stream.id(), .. })
+```
+
+- 換畫面不用 commit，compositor 也不用為它要 `BeginFrame`、重送頁面的 frame。
+- 影片在畫面外或分頁隱藏時，compositor 告訴播放流程，它就不再上傳。
+- Viz 換了一張時回報是哪一張、什麼時候：V 用它算丟了幾張，做 `requestVideoFrameCallback`。
+- GPU process 重開之後，播放流程把現在這一張重新交一次，暫停的影片不會變成空白。
+
+## 詳細設計
+
+型別的名字是暫定的。沒有寫進「已決定的事項」的都是 2026-12-22 的看法，照「待決定」逐條確認。
+
+### 什麼在哪裡
+
+| crate | 對應的 Chromium | 改什麼 |
+| --- | --- | --- |
+| `protocol` | `viz::SharedImageFormat`、`TextureDrawQuad`；影片的 stream 沒有對應的（Firefox 的 `ImageBridge`） | shared image 的格式、每個 plane 的位置和行距、色彩；stream 的編號、「接下來的幾張」和回報的訊息；影片的 quad；大小和額度的上限；給影片的 region |
+| `viz` | `SkiaRenderer` 取樣 YUV 的那一段；挑哪一張沒有對應的（Firefox 的 `WebRenderImageHost`） | 三張 `R8Unorm` 的 texture、換成 RGB 的 shader、影片自己的額度；每個 stream 的幾張、照時間挑、回報 |
+| `compositor` | `cc::VideoLayer` | `Layer::Video`；看不看得到、GPU 沒了，告訴播放流程；`SharedImages` 收影片的畫面 |
+| `browser` | `GetGpuMemoryPolicy` | 影片的額度（`gpu_memory`），和現在的上限一起放進 `VizInit` |
+
+不加新的 crate、thread 和外部依賴，不加 `unsafe`。
+
+### 一張畫面從頭到尾
+
+1. 解碼的 thread 向 `SharedImages` 要一塊影片的 region，沒有空的就等：Viz 落後時解碼跟著慢，在路上的像素不會多過 region。
+2. 把 Y、U、V 一行一行複製進去，送 `CreateSharedImage`（號碼、大小、格式、三個 plane 的位置和行距），拿回 `ClientSharedImage`。號碼、銷毀、和 frame 的先後都和 tile 一樣（同一條通道，不用同步的 token）。
+3. Viz 檢查、把每個 plane 放進 GPU 的上傳區、還回 region。畫面還沒顯示，像素已經在 GPU 上。
+4. 播放流程送「這個 stream 接下來是這幾張、各在什麼時間」，只帶號碼。時間變了（聲音的時鐘有偏差、改速度、拖曳）就再送一次，整份取代。
+5. 每個 vsync，Viz 替畫面上的每個 stream 挑一張：時間到了的裡面最後的一張。和上一個 frame 不同才重畫。
+6. 頁面的 frame 裡，影片的 quad 只寫 stream 的編號。Viz 取樣挑到的那一張的三個 plane、換成 RGB，再照其他 quad 一樣套圓角、不透明度和混合。
+7. 沒有人再拿著這張時（播放流程丟掉它、stream 換了下一張），texture 還給 Viz 的池子。
+
+一張畫面大約 4 則訊息（建立、接下來的幾張、銷毀、回報），和重畫一塊 tile 差不多（`docs/hot-paths.md` 的表裡重畫一塊 tile 的那一列），但是沒有一則經過 main thread 或 compositor thread。像素在 CPU 上複製兩次：解碼器到 region、region 到上傳區。
+
+### shared image 的格式（`protocol`）
+
+- `ResourceFormat` 多一種 `I420`，帶著色彩（矩陣和範圍）。L2 再加 `NV12`。
+- `CreateSharedImage` 帶每個 plane 的**位置和行距**，不假設像素緊密排列：FFmpeg 解出來的每一行後面有空白，GPU 的上傳要 256 的倍數。這樣之後讓解碼器直接解進 region（V 評估）時，格式不用改。
+- **一張 shared image 三個 plane**，不是三張：一個號碼、一份額度、一起成功或一起失敗。
+- 奇數的長寬照 4:2:0 的規則，色度的兩邊除以 2 進位（和 F 的 `VideoFrame` 一樣）。
+- 檢查（`check_shared_image`，兩邊共用，不 panic）：長寬不是 0、不超過影片的上限；行距不小於那個 plane 的寬；三個 plane 都在給的位元組裡、互不重疊。不對的是壞訊息。
+
+### 共用記憶體和額度
+
+region 有三個現成的行為要小心（`details.md` 的「region 的三件事」）：選塊是「放得下的最短的一塊」、tile 和影片會用同一個池子；GPU process 給出去的 region 不會收回；到了上限還要一塊更大的，會一直等下去。所以：
+
+- **影片的 region 一律 16 MiB，一個 renderer 最多 3 塊**，第一次有影片時才要。16 MiB 放得下 4096 × 2304 的 4:2:0，畫面變大變小都用同一塊，不會因為換畫質而用完。沒碰過的頁面不佔實體記憶體（Windows 上算進 commit 的量）。
+- **上限和 tile 的分開算**：tile 的 64 MiB 不變，影片另外 48 MiB。tile 要不到影片的那一份，影片也不會因為 tile 多要了幾塊就等不到。
+- 上傳區收走像素之後 region 就空了，所以 3 塊夠同一個 renderer 裡的幾部影片輪流用。
+- **GPU 的記憶體**：`SharedImageLimits` 多影片的一份，每個 renderer 512 MiB；renderer 自己最多用一半，超過時不交那一張（畫面停在前一張），守規矩的 renderer 不會走到壞訊息。和 tile 一樣，Viz 對超過的當成壞訊息。
+- renderer 是 Browser 的 thread 時沒有 region，用 `SharedImages` 的池子。它現在照個數留 64 塊，影片的要改成照位元組算，不然會留住將近 200 MB。
+
+### 影片的 stream（`protocol`、`viz`）
+
+- **編號由 renderer 配，只在它的 frame sink 裡有意義**，和 shared image 的號碼一樣：別的 renderer 說不出這一個，所以不用 Browser 授權，也不用登記。sink 沒了，它的 stream 一起沒了。
+- **和 shared image 走同一條通道**，先建立、後使用的順序不用另外保證。播放流程的 thread 直接送，不經過 compositor thread。
+- **Viz 挑**：這個 frame 大約什麼時候出現在螢幕上，就挑時間不晚於它的最後一張；還沒有一張到時間時，留著現在這一張。挑的規則是一個純函式，給時間和清單就有答案，好測。
+- **排程**：畫面上的 stream 還有沒到時間的畫面時，Viz 讓 vsync 繼續走；沒有換就不畫，24 fps 的影片在 60 Hz 的螢幕上不會多畫。
+- **上限**：一個 sink 幾個 stream、一次幾張（數字在第 2 段定），超過的是壞訊息。號碼對不上任何一張 shared image 的那一張跳過，和 tile 一樣。
+- 影片換了時 Viz 整個視窗重畫，和現在每個 frame 一樣（Viz 還沒有只重畫一部分）。
+
+### 影片 layer（`compositor`）
+
+- `Layer::Video(VideoLayer)`：編號、大小、property tree 裡的位置和其他 layer 一樣，加上 stream 的編號和畫面在 layer 裡的位置（`object-fit` 由 V 算）。它只產生一個 quad，不 raster。
+- layer 看不看得到、分頁有沒有隱藏，變了時告訴播放流程。V 決定怎麼做（停止解碼影像，或只留最新的一張）。
+- 還沒有第一張時什麼都不畫（`poster` 和黑色背景由 V 的 `Picture` layer 畫在下面）。
+- **GPU 沒了**（`ContextLost`）：以前交的 shared image 都不在了。compositor 告訴播放流程，它把手上這一張重新交。所以播放流程要留著現在這一張的像素（1080p 是 3.1 MB）；排在後面、還沒顯示的可以丟掉重解或重交。
+- 影片不影響 hit test：`<video>` 的盒子照樣由 main thread 找。
+
+### 畫（`viz`）
+
+- quad 的 `Material` 多一種 `Video`：stream 的編號、取樣的範圍。色彩跟著 shared image 走，不在 quad 裡。
+- 三張 `R8Unorm` 的 texture，亮度和色度都用線性的取樣；色度的位置當成在四個亮度的中間（Chromium 也是）。取樣的範圍往內縮半個像素，邊緣不會混到範圍外面的。
+- shader 多一個進入點，先算出 RGB，後面的圓角、邊緣、不透明度和現在的共用同一段。一個 4 × 4 的矩陣在 CPU 上照色彩算好，shader 不分種類。
+- texture 的池子照大小和格式找。影片的一組三張一起進出。
+
+### 安全和邊界
+
+- renderer 送的每個數字都不可信：上面的檢查在 GPU process 的 IO thread 做，和現在的 tile 一樣；`protocol`、`viz` 照舊不 panic。
+- 像素的內容怎麼樣都只是顏色。renderer 送出去之後改 region 的內容，最多是自己的畫面不對：Viz 只從裡面複製出來，不當成 slice。
+- 不多給 renderer 任何權限，也不改 `ipc` 裡誰能附 handle。
+
+### 測試
+
+- **顏色**：已知的 YUV 色條（兩種矩陣、兩種範圍、奇數的長寬、有空白的行距），畫出來讀回，和 CPU 算的比，每個 channel 差 2 以內。CI 是 lavapipe；DX12、Metal、Vulkan 各在開發機跑同一份測試。
+- **合成**：圓角、`opacity`、旋轉、縮放、`filter`、在 `<iframe>` 裡、`CopyOutput`。
+- **邊界**：每一種不合法的格式都是壞訊息；超過額度、stream 和張數的上限；`gpu_message_fuzz`、`renderer_to_gpu_fuzz` 加上新的訊息。
+- **挑哪一張**：純函式的測試（早了、晚了好幾張、時間相同、清單整份換掉、空的清單）；用手動的時鐘看沒換不畫、還有下一張時 vsync 繼續走、main thread 和 compositor thread 停住時照樣換、回報的張數對。
+- **region**：tile 用滿時影片照樣拿得到，反過來也是；一直換大小不會卡住。
+- **GPU process 結束**：重開之後，暫停的那一張還在。
+- 每一項照規矩跑 mutation test。
+- **量**：假的播放流程播 1080p 60 fps 和 4K 30 fps，記 CPU、錯過的 frame，和頁面同時在捲動時的。
+- WPT、reftest、情境、`about:demo`：網頁上看不到，等 V。
+
+### 分階段
+
+每一段可以各自 merge。
+
+1. **Viz 畫得出 YUV**：格式和檢查、region 和額度、三個 plane 的上傳、quad、shader；stream 先只有「現在這一張」，沒有時間。驗收：顏色和合成的測試，三個平台都跑過。
+2. **照時間換畫面**：接下來的幾張、Viz 挑和回報、影片 layer、看不看得到、`ContextLost`、量測。驗收：main thread 和 compositor thread 各停住 3 秒時，假的 1080p 60 fps 影片都不掉 frame。
+
+## 缺點
+
+- **Viz 多記一種狀態**：每個 stream 的幾張和時間。它在 GPU process 裡，所有分頁共用。
+- **和 Chromium 的架構不同**：看 Chromium 的程式時對不起來，對照的是 Firefox。
+- **位置和畫面不在同一個 frame 裡**：影片中途換長寬時，新的畫面可能比頁面的新排版早到一、兩個 frame，那時照舊的框縮放。
+- 在播影片的 renderer 多最多 48 MiB 的共用記憶體，影片停了也不收回，到 renderer 結束為止。
+- 播放流程要多留一張像素，給 GPU process 重開時用。
+- 排隊的幾張都在 GPU 上；最後沒顯示的（來不及、拖曳），那次上傳就白做了。
+- 做完看不到成果，要等 V。
+
+## 理由和其他做法
+
+完整的比較在 `details.md` 的「沒選的做法」。
+
+- **頁面的 compositor 交**（Chromium 以前的 `VideoLayer`），或**每部影片自己有一個 frame sink**（Chromium 現在的做法）：第 2 條。
+- **要顯示時才交出像素**（Chromium）：第 2 條。
+- **data pipe**：第 1 條。
+- **上傳時就換成 RGBA**：第 3 條。
+- **把畫面切成 256 KiB 一條一條送**，或**照畫面的大小配、不合的還回去**（Chromium、Firefox）：第 4 條。
+- **畫到那一張時才上傳到 GPU**（Firefox）：第 5 條。
+- **不做**：V、L2、L3 都等它。
+
+## 先例
+
+`details.md` 的「Chromium 怎麼做」和「其他瀏覽器怎麼做」。照 Chromium 做的：軟體解碼的畫面經過共用記憶體上傳、一張 shared image 多個 plane、畫的時候才換成 RGB。照 Firefox 做的：頁面只留位置、播放流程把接下來的幾張和時間直接交給合成的一方、由它挑。兩家都不同的：沒有色彩管理。
+
+## 已決定的事項
+
+2026-12-22 確認：
+
+1. **畫面經過現有的共用記憶體傳，一塊放一整張、重複使用**，訊息只說第幾塊。
+   - 為什麼：和 tile 同一條路，不用新的安全論證；Chromium 的軟體解碼也是。粗量 1080p 複製一次約 0.1 ms，4K 約 0.6 ms（`details.md` 的「複製要多久」），傳輸不是瓶頸。
+   - 不選 data pipe：它照順序讀完才空得出來，來不及時舊的畫面擋在前面；一張畫面可能在 ring 的尾端被切成兩段，之後不能讓解碼器直接解進去。底下一樣是共用記憶體，也不會比較快。
+   - 不選在 GPU process 解碼：RFC 0258 第 5 條已經定了軟體解碼在 renderer。
+   - 不選讓 GPU 直接讀那塊共用記憶體，或讓 renderer 直接寫 GPU 的 buffer：三個平台各一套，前者只省一次複製、後者要多開 renderer 的權限；L2 再看。
+2. **頁面只留影片的位置，播放流程把接下來的幾張和各自的時間直接交給 Viz，Viz 照時間挑**（Firefox 的做法）。
+   - 為什麼：頁面在 raster 時影片不受影響（machopo 的 tile 在 compositor thread 上同步 raster）；影片的編號和 shared image 的號碼一樣檢查，不用 Browser 授權。Chrome、Firefox 和 Safari 換畫面都不經過頁面的 compositor（`details.md` 的「其他瀏覽器怎麼做」）。
+   - 跟著定的：Viz 只能從已經有的裡面挑，所以**解好就把像素交給 GPU process**，不是要顯示時才交。到了之後什麼時候上傳到 GPU，見第 5 條。
+   - 不選頁面的 compositor 交（一種影片 layer，每個 `BeginFrame` 問播放流程）：最簡單，但是頁面忙著 raster 時影片跟著卡；之後要換的話 V 也要改。
+   - 不選每部影片一個 frame sink（Chromium 現在的做法）：每部影片都要 Browser 登記、授權、收回，GPU process 重開時要重來，換到的好處和選的這個一樣。
+3. **畫的時候才把 YUV 換成 RGB**，Viz 的 shader 直接取樣三個 plane（Chromium、Firefox 也是）。
+   - 為什麼：1080p 一張 3.1 MB，換成 RGBA 是 8.3 MB；沒顯示到的不用換；硬體解碼的畫面（NV12）只是多一種取樣，不用多複製一次。
+   - 不選上傳時先畫成一張 RGBA：`viz` 改得少（quad 和 shader 都不變），但是每張多一個整張的 pass，接硬體解碼時多半要改回來。
+4. **影片的共用記憶體另外算，一律 16 MiB 一塊，一個 renderer process 最多 3 塊**，裡面的影片輪流用，不隨影片的數量增加。
+   - 為什麼：給出去的 region 收不回來，要一塊更大的又要不到時會一直等（`details.md` 的「region 的三件事」）；大小都一樣就不會碰到。影片和 tile 各有各的上限，不會互相搶。16 MiB 放得下 4096 × 2304，再大的等硬體解碼。
+   - 不選切成 256 KiB 一條一條、和 tile 共用：1080p 一張要約 13 則訊息，和 tile 互相搶，之後不能讓解碼器直接解進去。
+   - 不選照大小配、不合的還回去（Chromium 的一條路和 Firefox 的做法）：要先改 `ipc` 的核心和它的安全論證，和路線圖的 K 動到同一段。之後讓解碼器直接解進 region 時再評估，那時 3 塊也不夠。
+
+2026-12-23 確認：
+
+5. **畫面到了 GPU process 就上傳到 GPU**，不等到要顯示那一張，和 tile 同一條路。
+   - 為什麼：上傳完共用記憶體就空出來，第 4 條的 3 塊才夠輪流用；硬體解碼的畫面交過來時也已經在 GPU 上，之後的路都一樣。
+   - 代價：排隊的幾張都佔 GPU 記憶體（1080p 一張 3.1 MB），沒顯示到的白上傳。
+   - 不選畫到那一張時才上傳（Firefox）：排隊的每一張佔一塊共用記憶體，3 塊只排得了 3 張；畫那個 frame 時多一次複製；上傳和歸還都要另外寫。
+6. **範圍和分兩段照「動機」和「分階段」寫的**：只做 8 bit 的 4:2:0，先讓 Viz 畫得出 YUV，再照時間換畫面。
+   - 為什麼：顏色和記憶體先單獨驗證，再加上時間，出錯時比較好找；8 bit 的 4:2:0 就是 F 的解碼器交出來的格式。
+   - 兩段都做完，網頁上還是看不到影片，要等 V。
+
+## 待決定
+
+每一段開始時定，括號裡是 2026-12-22 的看法。
+
+第 1 段開始時：
+
+- 上傳的最後一步（staging buffer 到 texture）等下一次 submit 才送出：Viz 沒有在畫時，排隊的畫面會多佔一份 staging buffer，要不要自己 submit。
+- 影片和 tile 的 region 上限在哪裡分開算：`ipc` 的 `Config` 多一個照長度的上限，或 `protocol` 的 `VizChannel` 自己記。
+- 影片的最大尺寸（4096 × 2304，再大的等硬體解碼）；GPU 額度的數字（512 MiB，量過再定）。
+- 不認得的色彩（BT.2020 或沒寫的）誰決定當成什麼（播放流程，V）；Viz 只收兩種矩陣（是）。
+
+第 2 段開始時：
+
+- Viz 用哪個時鐘挑：`ipc::TimeTicks` 在同一台機器的 process 之間可以比，但是 headless 的 `BeginFrameArgs::frame_time` 是照 frame 數算的假時間，測試要每次都一樣。
+- 一個 sink 幾個 stream、一次最多幾張；回報是每換一張一則，或一個 frame 一則。
+- 拖曳和暫停時已經送出去的怎麼取消（整份換成新的），播放流程怎麼確定舊的不會再出現。
+- 元素搬到另一個 frame sink（另一個 process 邊界裡的 frame）時，畫面要重新上傳：誰來做。
+
+## 之後的可能
+
+- V：`<video>` 接上 stream；解碼器直接解進 region，少一次複製。
+- L2：shared image 多一種來源（作業系統的 buffer）和 NV12。
+- 軟體解碼的畫面也放進作業系統的 buffer（Chromium 的第二條路，`details.md` 的「Chromium 怎麼做」），L3 才能把它們也交給系統當一層。路線圖沒有列，L2、L3 都有了再看值不值得。
+- L3：交給作業系統當一層時，Viz 已經知道哪個 quad 是影片、現在是哪一張，換畫面可以只換那一層。
+- Viz 只重畫有變的部分：影片在播、頁面沒動時，現在還是整個視窗重畫。
+- WebGPU 的 external texture、`<canvas>` 自己的 layer 用同樣的路。

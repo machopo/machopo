@@ -65,7 +65,7 @@
 
 | 在哪裡 | 做什麼 |
 | --- | --- |
-| renderer | `HTMLMediaElement` 的狀態、抓資料（照現有的請求的路，`Range`）、拆容器、軟體解碼（自己的 thread，不佔 main thread 和 compositor thread）、影音對時、把畫面交給 compositor |
+| renderer | `HTMLMediaElement` 的狀態、抓資料（照現有的請求的路，`Range`）、拆容器、軟體解碼（自己的 thread，不佔 main thread 和 compositor thread）、影音對時、把畫面交給 Viz |
 | Browser | 聲音輸出：一條輸出的 thread 從每個 renderer 的共用記憶體取 PCM、混在一起交給系統，回報播到哪裡（第 6 條） |
 | GPU process | 收影片的畫面、合成；M5 起決定要不要升成 OS layer。硬體解碼在這裡或自己的 process，H 開始時定 |
 
