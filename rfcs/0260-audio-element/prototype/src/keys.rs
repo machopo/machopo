@@ -2,8 +2,10 @@
 //! keyboard says it went down, no speaker in it. What is left of `latency`'s
 //! difference after this is the speaker's.
 //!
-//! The keyboard says so a little after the key closes and the key is loudest
-//! a little after that too, so this is good to several milliseconds.
+//! The keyboard says so some time after the key closes, how long isn't known,
+//! and the key is heard when it hits the bottom, a little after it closes. The
+//! first is likely the longer, so this is about the least the microphone is
+//! late by, and what is left about the most the speaker is.
 
 use std::io::BufRead;
 use std::sync::mpsc;

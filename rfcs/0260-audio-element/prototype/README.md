@@ -37,6 +37,6 @@ swiftc -O macos_keys.swift -o /tmp/macos_keys
 /tmp/macos_keys | cargo run --release -- keys
 ```
 
-跳出來的視窗會請你按 20 次鍵；鍵盤的時間戳和錄到的聲音差多少，就是麥克風晚多少（準到幾 ms）。`latency` 的數字減掉它，剩下的是喇叭的。先用 `latency --say | grep --line-buffered '^key'` 接到 `keys`，確認兩個量法對同一個「嗒」說的一樣。
+跳出來的視窗會請你按 20 次鍵；鍵盤的時間戳和錄到的聲音差多少，加上鍵盤自己回報的延遲（不知道多少，可能有 10 ms 上下），再減掉接點接通到按到底出聲的幾 ms，就是麥克風晚多少。按的節拍不重要，每一下只和自己的時間戳比。`latency` 的數字減掉它，剩下的是喇叭的，所以得到的大約是喇叭的上限，不是準確的值。先用 `latency --say | grep --line-buffered '^key'` 接到 `keys`，確認兩個量法對同一個「嗒」說的一樣。
 
 macOS 上 `cpal` 沒有把裝置的 `stream latency` 算進去，兩邊都是；`macos_format.swift` 印得出來，要自己減掉。

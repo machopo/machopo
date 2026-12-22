@@ -21,7 +21,7 @@ label.maximumNumberOfLines = 4
 window.contentView!.addSubview(label)
 
 func show() {
-    label.stringValue = "手指先放在 F 鍵上，用力按下去\n按住半秒再放開，大約一秒一次\n\n還要 \(wanted - pressed) 次"
+    label.stringValue = "手指先放在 F 鍵上，用力按到底再放開\n慢慢按，不用對節拍\n\n還要 \(wanted - pressed) 次"
 }
 show()
 NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in

@@ -140,7 +140,7 @@ machopo 的使用者看到的：分頁切到背景照樣播；換預設的喇叭
 
 - 一律用裝置現在的格式開。`cpal` 在 macOS 上開輸出時會把**硬體**設成你要的格式和取樣率，要別的取樣率會影響其他正在播的程式。
 - Linux 打開 `pulseaudio` 的 feature，連不上時用 ALSA。
-- 時間用 callback 給的「還要多久出喇叭」加上當下的 `TimeTicks`，不直接用 `cpal` 的時刻：它在每個平台用的時鐘不一樣，macOS 上還可能多算一個 buffer。
+- 時間用 callback 給的「還要多久出喇叭」加上當下的 `TimeTicks`，不直接用 `cpal` 的時刻：它在每個平台用的時鐘不一樣，macOS 上還會多算一個 buffer 和 safety offset。
 
 ### 什麼時候可以出聲
 
@@ -247,6 +247,7 @@ F（[RFC 0259](../0259-ffmpeg-decoders/README.md)）的 crate 只做「一包壓
 - stream 的上限（每個 renderer 幾條）。
 - PCM 的格式固定成雙聲道的 f32，更多聲道在 renderer 先混（是）。
 - 沒有裝置時網頁的時間照走，或回報錯誤（照走，換成假的裝置）。
+- macOS 上 `cpal` 沒算的 `stream latency`（內建喇叭 11.6 ms）怎麼補：自己問 Core Audio，或改 `cpal`（還沒看做法）。
 - headless、`--single-process` 用真的還是假的裝置（headless 用假的；要不要有 `--disable-audio-output`、`--mute-audio`）。
 
 第 2 段：

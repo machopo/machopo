@@ -51,8 +51,9 @@
 
 - **macOS 上開輸出會改硬體**：`build_output_stream_raw` 先呼叫 `set_physical_format`，失敗時退到 `set_sample_rate`，兩個設的都是裝置，不是這條 stream。所以一律用 `default_output_config` 回的（裝置現在的）開，取樣率自己轉。`BufferSize::Fixed` 改的也是整個裝置的屬性，用 `Default`。Chromium 的 AUHAL 照 `HardwareSampleRate` 開，也不改裝置。
 - **三個平台的時刻不能互相比**：macOS 是 host time，Windows 是 QPC，PulseAudio 的是從 stream 建起來那一刻算的 `Instant`。所以只用 `playback - callback` 這個差，加上進 callback 時自己取的 `TimeTicks`。
-- **macOS 上 `cpal` 的 `playback` 可能多算一個 buffer**【推論】：它把 callback 的 `mHostTime` 當成「現在」，再加裝置的 buffer、safety offset 和延遲。Chromium 把同一個值當成「這些 frame 要出去的時間」，只加硬體的延遲（`AUHALStream::GetPlayoutTime`）。照上一條的做法（自己取的現在加上差）會剛好避開，原型量的時候確認。
-- **macOS 上 `cpal` 沒算 `kAudioStreamPropertyLatency`**：它只加 buffer、safety offset 和裝置的延遲。這台 MacBook Air 的內建喇叭這一項是 556 個 frame（11.6 ms），內建麥克風是 2,399 個（50 ms）。Chromium 有加（`core_audio_util_mac.cc` 的 `GetHardwareLatency`）。
+- **macOS 上 `cpal` 的 `playback` 多算一個 buffer 和 safety offset**（內建喇叭上量到 11.65 ms）：它把 callback 的 `mHostTime` 當成「現在」，再加裝置的 buffer、safety offset 和延遲。Chromium 把同一個值當成「這些 frame 要出去的時間」，只加硬體的延遲（`AUHALStream::GetPlayoutTime`）。照上一條的做法（自己取的現在加上差）會剛好避開，原型量過。
+- **macOS 上 `cpal` 沒算 `kAudioStreamPropertyLatency`**：它只加 buffer、safety offset 和裝置的延遲。這台 MacBook Air 的內建喇叭這一項是 556 個 frame（11.6 ms），內建麥克風是 2,399 個（50 ms）。Chromium 有加（`core_audio_util_mac.cc` 的 `GetHardwareLatency`）。原型量的結果：不補多半超過 20 ms，補了估計在 20 ms 以內，所以要補。
+- **聲音停了不一定有通知**：macOS 睡眠再醒來時 `cpal` 什麼都沒有回報，只是 callback 不來、醒來之後又來。所以「還在播」要看 callback 有沒有來，不能只等錯誤。
 - **PulseAudio 的延遲是另一條 thread 輪詢來的**，兩次之間用推算的：準不準要在原型量。
 - **WASAPI 的程式有幾個 `.expect`**（例如 `QueryPerformanceCounter`）：失敗時 panic 在 `cpal` 的 thread 上。這個函式在 Windows XP 之後不會失敗【照記憶】；其他幾個原型時看過。
 - **ALSA 是必要的依賴**：只用 PulseAudio 也要編 `alsa-sys`，所以一定要 `libasound2-dev`。PulseAudio 的後端用 `pulseaudio` 0.3.2（MIT，用 Rust 寫的協定），依賴裡沒有 `libpulse`；它的 README 寫要 `libpulse-dev`，從依賴看不需要【推論】，原型時確認。
@@ -65,7 +66,7 @@
 | 語言 | Rust | C 的 API；WASAPI 是 C++，macOS 和 PulseAudio 是 Rust | Rust 加系統的 API |
 | 建置 | Linux 要 `libasound2-dev` | CMake；Rust 的後端由 build script 另外跑一次 Cargo 編，不在 crates.io 上 | 看怎麼綁 |
 | 播到哪裡 | 每次 callback 給時刻 | `position`、`latency` 隨時可以問 | 自己算 |
-| 裝置換掉 | macOS 自動改接，回報 `DeviceChanged`；Windows 回報 `StreamInvalidated`；都在原型確認 | 有 callback 通知 | 自己做 |
+| 裝置換掉 | macOS 自動改接，回報 `DeviceChanged`（原型試過）；Windows 回報 `StreamInvalidated`，在原型確認 | 有 callback 通知 | 自己做 |
 | 授權 | Apache-2.0 | ISC | — |
 | machopo 要多的 `unsafe` | 無 | 包好的 crate 裡，machopo 無 | 新的 crate，三個後端 |
 
