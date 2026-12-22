@@ -18,6 +18,7 @@ Short clips, taken out of their container (the crate reads none), and what an
 | `he_aac`, `he_aac_v2` | AAC with the high half of its frequencies described (SBR), and with one channel described by the other as well (PS) |
 | `h264_cropped` | 96 by 64, of which 92 by 58 are shown, two pixels in from the left |
 | `h264_colors` | The full range, and primaries, transfer and matrix that differ from each other |
+| `h264_interlaced` | The even and the odd rows coded apart where that is shorter (MBAFF), each picture in two slices, and CAVLC in place of the others' CABAC |
 | `h264_10bit`, `vp9_444` | What the crate says it doesn't support |
 
 The first four, all made by us from generated pictures and tones, are the

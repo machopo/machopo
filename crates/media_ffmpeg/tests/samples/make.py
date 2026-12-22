@@ -28,6 +28,7 @@ VIDEOS = {
     # 96 by 64, of which 92 by 58 are shown.
     "h264_cropped": (H264, "96x64", 4, "yuv420p", [*X264, "crop-rect=2,4,2,2"]),
     "h264_colors": (H264, "64x64", 2, "yuv420p", [*X264, "fullrange=on:colorprim=bt2020:transfer=iec61966-2-1:colormatrix=bt709"]),
+    "h264_interlaced": (H264, "96x64", 6, "yuv420p", [*X264, "tff=1:cabac=0:bframes=1:slices=2"]),
     "h264_10bit": (H264, "64x64", 2, "yuv420p10le", [*X264, "bframes=0"]),
     "vp9_444": (VP9, "64x64", 2, "yuv444p", ["-c:v", "libvpx-vp9", "-crf", "50", "-b:v", "0", "-threads", "1"]),
 }

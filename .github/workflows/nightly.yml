@@ -1,6 +1,6 @@
 # The suites too slow for every push, every day: the scenarios, machopo's
-# reftests, WPT's WebDriver tests, the GC's suites and the browser's
-# fuzzers. WPT's own tests are
+# reftests, WPT's WebDriver tests, the GC's suites, and the browser's and
+# the media decoders' fuzzers. WPT's own tests are
 # not here: they say how much of the web platform machopo covers, the whole
 # of WPT runs every day on the project's own machine for that
 # (machopo.org), and a change runs the directories it touches. So many
@@ -34,7 +34,7 @@ on:
       run:
         description: Which suites
         type: choice
-        options: [all, scenarios, reftest, wdspec, gc, browser-fuzz]
+        options: [all, scenarios, reftest, wdspec, gc, browser-fuzz, media-fuzz]
         default: all
       single_process:
         description: Each tab's renderer in machopo's own process (reftest, wdspec)
@@ -234,3 +234,39 @@ jobs:
           path: |
             target/browser-fuzz/*/artifacts/
             target/browser-fuzz/*/fuzz.log
+
+  # The fuzzers of FFmpeg's decoders (`crates/media_ffmpeg/fuzz`), whose
+  # FFmpeg has ASan and coverage in it: one process for each of the four, a
+  # CPU each. The corpus carries over from day to day as the browser's does,
+  # and at the end runs on the FFmpeg machopo links, which has the assembly.
+  media-fuzz:
+    if: contains(fromJSON('["all", "media-fuzz"]'), inputs.run || 'all')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup
+      # The nightly crates/media_ffmpeg/fuzz/rust-toolchain.toml pins.
+      - working-directory: crates/media_ffmpeg/fuzz
+        run: rustup toolchain install
+      - run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - uses: actions/cache/restore@v4
+        with:
+          path: target/media_ffmpeg-fuzz/*/corpus
+          key: media-fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: media-fuzz-corpus-
+      - run: python3 scripts/test.py media_ffmpeg fuzz --minutes 30 --side-by-side --shrink
+      - if: ${{ !cancelled() }}
+        uses: actions/cache/save@v4
+        with:
+          path: target/media_ffmpeg-fuzz/*/corpus
+          key: media-fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
+      # The input it failed on (put it in crates/media_ffmpeg/fuzz/regressions/
+      # with the fix) and each fuzzer's output.
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: media-fuzz-failures
+          path: |
+            target/media_ffmpeg-fuzz/*/artifacts/
+            target/media_ffmpeg-fuzz/*/fuzz.log

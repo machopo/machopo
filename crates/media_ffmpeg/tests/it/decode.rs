@@ -62,6 +62,16 @@ fn vp9_is_as_ffmpeg_decodes_it() {
     check_pictures("vp9", VideoCodec::Vp9, &clip!("vp9"), (177, 145));
 }
 
+#[test]
+fn h264_is_decoded_interlaced() {
+    check_pictures(
+        "h264_interlaced",
+        VideoCodec::H264,
+        &clip!("h264_interlaced"),
+        (96, 64),
+    );
+}
+
 /// Cropped where the stream says, two pixels in from the left.
 #[test]
 fn h264_is_cropped_to_the_pixel() {

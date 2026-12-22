@@ -108,6 +108,19 @@ fn a_platform_with_no_build_stops_it() {
 }
 
 #[test]
+fn a_fuzzer_links_the_build_with_checks() {
+    let list = format!(
+        "tag one\n{0}  grempreg-a.tar.gz\n{0}  grempreg-a-fuzz.tar.gz\n{0}  grempreg-b.tar.gz\n",
+        "0".repeat(64)
+    );
+    let release = Release::parse(&list).unwrap();
+    assert_eq!(release.build("a", true), "a-fuzz");
+    assert_eq!(release.build("a", false), "a");
+    // Not every target has one.
+    assert_eq!(release.build("b", true), "b");
+}
+
+#[test]
 fn a_list_that_makes_no_sense_stops_it() {
     for list in ["", "abc  a.tar.gz\n", "tag one\nwhat is this\n"] {
         assert!(Release::parse(list).is_err(), "{list:?}");

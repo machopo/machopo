@@ -1,5 +1,5 @@
 """Tests of how `test.py` runs a crate's cargo-fuzz targets (`ipc fuzz`,
-`browser fuzz`): built once first, one after another or side by side
+`browser fuzz`, `media_ffmpeg fuzz`): built once first, one after another or side by side
 (each one's last status line printed), each in one process or several (libFuzzer's fork mode, with running out
 of memory and hanging still failures), the input a failure left named (not
 a slow one), and the corpora shrunk after, failure or not. A small Python
@@ -15,6 +15,7 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -181,6 +182,12 @@ class RunFuzzers(unittest.TestCase):
         self.assertIn("one: corpus shrunk from 3 inputs to 1", output)
         self.assertIn("two: corpus shrunk from 2 inputs to 1", output)
 
+    def test_a_target_has_flags_of_its_own(self) -> None:
+        self.run_fuzzers({"run": {}}, flags={"two": ["-timeout=60"]})
+        one, two = self.calls("run")
+        self.assertNotIn("-timeout=60", one["args"])
+        self.assertEqual(two["args"][-1], "-timeout=60")
+
     def test_a_corpus_that_did_not_shrink_fails_the_run(self) -> None:
         code, output = self.run_fuzzers({"run": {}, "cmin": {"two": 1}}, shrink=True)
         self.assertEqual(code, 1)
@@ -214,6 +221,57 @@ class BrowserFuzzArguments(unittest.TestCase):
                 "shrink": True,
             },
         )
+
+
+class MediaFfmpegFuzz(unittest.TestCase):
+    """The fuzzers start from the clips, and what they kept is run again."""
+
+    def main(self, fuzzers: int, replay: str) -> tuple[int, dict, dict, str]:
+        given, replayed = {}, {}
+
+        def run_fuzzers(crate, fuzz, targets, minutes, **options):
+            given.update(crate=crate, targets=targets, minutes=minutes, **options)
+            return fuzzers
+
+        def run(command, **options):
+            replayed.update(command=command, env=options["env"])
+            return subprocess.CompletedProcess(command, 1 if replay else 0, stderr=replay)
+
+        argv = ["test.py", "media_ffmpeg", "fuzz", "--minutes", "30", "--side-by-side", "--shrink"]
+        output = io.StringIO()
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.dict(os.environ, {"GREMPREG_DIR": "/checked"}),
+            mock.patch.object(test_py, "sync_third_party", lambda: True),
+            mock.patch.object(test_py, "run_fuzzers", run_fuzzers),
+            mock.patch.object(test_py.subprocess, "run", run),
+            contextlib.redirect_stdout(output),
+        ):
+            return test_py.main(), given, replayed, output.getvalue()
+
+    def test_from_the_clips_and_then_with_what_machopo_links(self) -> None:
+        code, given, replayed, _ = self.main(0, "")
+        self.assertEqual(code, 0)
+        self.assertEqual((given["crate"], given["minutes"], given["jobs"]), ("media_ffmpeg", 30, 1))
+        self.assertTrue(given["side_by_side"] and given["shrink"])
+        self.assertEqual(given["targets"], ["h264", "vp9", "aac", "opus"])
+        seeds = {target: flags[0].removeprefix("-seed_inputs=").split(",") for target, flags in given["flags"].items()}
+        for target, paths in seeds.items():
+            self.assertTrue(all(Path(path).is_file() for path in paths), paths)
+            self.assertIn(f"{target}.packets", [Path(path).name for path in paths])
+        self.assertIn("he_aac_v2.packets", [Path(path).name for path in seeds["aac"]])
+        self.assertIn("a_field_given_out_alone.bin", [Path(path).name for path in seeds["h264"]])
+        # Not the one the fuzzers were given.
+        self.assertNotIn("GREMPREG_DIR", replayed["env"])
+        self.assertTrue(replayed["env"]["MEDIA_FFMPEG_CORPORA"].endswith("media_ffmpeg-fuzz"))
+
+    def test_either_failing_fails_it(self) -> None:
+        code, _, replayed, _ = self.main(1, "")
+        self.assertEqual(code, 1)
+        self.assertTrue(replayed, "what they kept runs still")
+        code, _, _, output = self.main(0, "corpus/one\ncorpus/two\n")
+        self.assertEqual(code, 1)
+        self.assertIn("corpus/two", output)
 
 
 if __name__ == "__main__":

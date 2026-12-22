@@ -512,3 +512,143 @@ from = '''
 '''
 to = '''
 '''
+
+[[mutant]]
+name = "a fuzzer links what machopo does"
+file = "crates/media_ffmpeg/build/prebuilt.rs"
+from = '''
+if fuzzing && self.files.iter().any(is_there) {'''
+to = '''
+if false && self.files.iter().any(is_there) {'''
+
+[[mutant]]
+name = "a build with checks that isn't there"
+file = "crates/media_ffmpeg/build/prebuilt.rs"
+from = '''
+if fuzzing && self.files.iter().any(is_there) {'''
+to = '''
+if fuzzing || self.files.iter().any(is_there) {'''
+
+[[mutant]]
+name = "everything links the build with checks"
+file = "crates/media_ffmpeg/build/prebuilt.rs"
+from = '''
+if fuzzing && self.files.iter().any(is_there) {'''
+to = '''
+if self.files.iter().any(is_there) {'''
+
+[[mutant]]
+name = "fuzz: one thread"
+file = "crates/media_ffmpeg/tests/it/decoder_fuzz.rs"
+from = '''
+threads: 1 + (codec >> 8) % 4,'''
+to = '''
+threads: 1,'''
+
+[[mutant]]
+name = "fuzz: no flush"
+file = "crates/media_ffmpeg/tests/it/decoder_fuzz.rs"
+from = '''
+        if step.flush {'''
+to = '''
+        if false && step.flush {'''
+
+[[mutant]]
+name = "fuzz: no finish"
+file = "crates/media_ffmpeg/tests/it/decoder_fuzz.rs"
+from = '''
+        if step.finish {'''
+to = '''
+        if false && step.finish {'''
+
+[[mutant]]
+name = "fuzz: always received"
+file = "crates/media_ffmpeg/tests/it/decoder_fuzz.rs"
+from = '''
+        if !step.leave {'''
+to = '''
+        if true {'''
+
+[[mutant]]
+name = "fuzz: a length past the end"
+file = "crates/media_ffmpeg/tests/it/decoder_fuzz.rs"
+from = '''
+data.split_at(data.len().min(len as usize))'''
+to = '''
+data.split_at(len as usize)'''
+
+[[mutant]]
+name = "fuzz: a change isn't seen"
+file = "crates/media_ffmpeg/tests/it/decoder_fuzz.rs"
+from = '''
+assert!(frame.stayed(&was, self.fields), "a frame given out changed");'''
+to = '''
+let _ = (frame.stayed(&was, self.fields), "a frame given out changed");'''
+
+[[mutant]]
+name = "fuzz: any picture may change"
+file = "crates/media_ffmpeg/tests/it/decoder_fuzz.rs"
+from = '''
+(fields && changed != [true; 2])'''
+to = '''
+(changed != [true; 2])'''
+
+[[mutant]]
+name = "fuzz: no field may"
+file = "crates/media_ffmpeg/tests/it/decoder_fuzz.rs"
+from = '''
+(fields && changed != [true; 2])'''
+to = '''
+(fields && false)'''
+
+[[mutant]]
+name = "fuzz: a target's flags aren't given"
+file = "scripts/test.py"
+test = ["python3", "scripts/fuzz_runner_test.py"]
+from = '''
+command += (flags or {}).get(target, [])'''
+to = '''
+command += []'''
+
+[[mutant]]
+name = "fuzz: not from the regressions"
+file = "scripts/test.py"
+test = ["python3", "scripts/fuzz_runner_test.py"]
+from = '''
+seeds += sorted((MEDIA_FFMPEG / "fuzz" / "regressions" / target).glob("*.bin"))'''
+to = '''
+seeds += []'''
+
+[[mutant]]
+name = "fuzz: what they kept isn't run"
+file = "scripts/test.py"
+test = ["python3", "scripts/fuzz_runner_test.py"]
+from = '''
+    if replayed.returncode != 0:
+        # The last'''
+to = '''
+    if False:
+        # The last'''
+
+[[mutant]]
+name = "fuzz: it runs on the fuzzers' own"
+file = "scripts/test.py"
+test = ["python3", "scripts/fuzz_runner_test.py"]
+from = '''
+    env.pop("GREMPREG_DIR", None)
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "fuzz: their failure is lost"
+file = "scripts/test.py"
+test = ["python3", "scripts/fuzz_runner_test.py"]
+from = '''
+        print("failed: an input above")
+        return 1
+    return code'''
+to = '''
+        print("failed: an input above")
+        return 1
+    return 0'''

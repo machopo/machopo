@@ -28,10 +28,23 @@ impl Release {
         Ok(Self { tag, files })
     }
 
-    /// The archive `target` links, whose hash is the one in `grempreg.txt`:
-    /// `cache`'s, or else downloaded from `releases` and kept there.
+    /// The build `target` links: for a fuzzer the one with the checks and the
+    /// coverage in it (`-fuzz`), where there is one.
+    pub fn build(&self, target: &str, fuzzing: bool) -> String {
+        let checked = format!("{target}-fuzz");
+        let is_there = |(_, name): &(_, String)| *name == file_name(&checked);
+        if fuzzing && self.files.iter().any(is_there) {
+            checked
+        } else {
+            target.to_owned()
+        }
+    }
+
+    /// The archive of `target` (or what `build` says for it), whose hash is
+    /// the one in `grempreg.txt`: `cache`'s, or else downloaded from
+    /// `releases` and kept there.
     pub fn archive(&self, target: &str, releases: &str, cache: &Path) -> Result<Vec<u8>, String> {
-        let wanted = format!("grempreg-{target}.tar.gz");
+        let wanted = file_name(target);
         let Some((hash, name)) = self.files.iter().find(|(_, name)| *name == wanted) else {
             return Err(format!(
                 "there is no FFmpeg built for {target}. Build one with grempreg's machopo/build.py \
@@ -59,6 +72,10 @@ impl Release {
         let _ = std::fs::remove_file(&partial);
         archive
     }
+}
+
+fn file_name(build: &str) -> String {
+    format!("grempreg-{build}.tar.gz")
 }
 
 fn download(url: &str, to: &Path, hash: &str) -> Result<Vec<u8>, String> {

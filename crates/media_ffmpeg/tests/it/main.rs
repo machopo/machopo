@@ -12,6 +12,7 @@
 mod bad_data;
 mod clip;
 mod decode;
+mod decoder_fuzz;
 mod h264_fields;
 mod release;
 mod use_of_it;

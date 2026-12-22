@@ -1,0 +1,45 @@
+# media_ffmpeg's fuzzers (cargo-fuzz): a workspace of its own, on the nightly
+# its rust-toolchain.toml pins. `python3 scripts/test.py media_ffmpeg fuzz`
+# runs them.
+[package]
+name = "media-ffmpeg-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+media_ffmpeg = { path = ".." }
+
+[[bin]]
+name = "h264"
+path = "fuzz_targets/h264.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vp9"
+path = "fuzz_targets/vp9.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "aac"
+path = "fuzz_targets/aac.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "opus"
+path = "fuzz_targets/opus.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

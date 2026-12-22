@@ -54,11 +54,17 @@ fn link() -> Result<(), String> {
 fn download() -> Result<PathBuf, String> {
     let variable = |name: &str| std::env::var(name).map_err(|error| format!("{name}: {error}"));
     let release = prebuilt::Release::parse(include_str!("grempreg.txt"))?;
-    let archive = release.archive(
-        &variable("TARGET")?,
-        RELEASES,
-        &cargo_home()?.join(".grempreg"),
-    )?;
+    let target = variable("TARGET")?;
+    // `cargo fuzz` builds with `--cfg fuzzing`.
+    let fuzzing = std::env::var_os("CARGO_CFG_FUZZING").is_some();
+    let build = release.build(&target, fuzzing);
+    if fuzzing && build == target {
+        println!(
+            "cargo:warning=there is no FFmpeg for {target} with the fuzzers' checks: they see \
+             only what crashes, and not where they get to"
+        );
+    }
+    let archive = release.archive(&build, RELEASES, &cargo_home()?.join(".grempreg"))?;
     let folder = Path::new(&variable("OUT_DIR")?).join("grempreg");
     prebuilt::unpack(&archive, &folder)?;
     Ok(folder)

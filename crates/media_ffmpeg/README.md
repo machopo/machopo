@@ -36,6 +36,8 @@ decoder.finish(); // 之後 receive 到 None：解碼器還留著的
 
 `GREMPREG_DIR` 指到 fork 的 `machopo/build.py` 留下的資料夾時用那一份，不下載也不驗證：改 fork 的時候，或在沒有編好的平台上用。
 
+fuzzer（`--cfg fuzzing`）在 Linux 上連結同一個 release 的另一份（`-fuzz`）：帶 AddressSanitizer 和「走到哪裡」的標記，沒有組合語言。其他平台沒有這一份，fuzzer 連結平常的，建置時有警告。
+
 換一個 release：改 `grempreg.txt` 的 tag 和雜湊，跑測試，照 `soundness.md` 的「升級時」重看一次假設。
 
 ## 測試
@@ -48,6 +50,15 @@ decoder.finish(); // 之後 receive 到 None：解碼器還留著的
 | `use_of_it.rs` | 用的人能做的事：關掉解碼器之後的畫面、`flush`、沒收就再送、上限、不支援的格式 |
 | `h264_fields.rs` | 自己寫出來的 H.264 小串流，單數行和雙數行分開送、少了一半、中途換大小：交出去的畫面不會再變，除了 FFmpeg 的一個已知的 bug（`soundness.md` 的「已知的例外」） |
 | `bad_data.rs` | 固定的幾百組改壞的封包 |
+| `decoder_fuzz.rs` | fuzzer 對解碼器做的事，和它自己的測試；重放 `fuzz/regressions/` |
 | `release.rs` | 下載和驗證（`build/prebuilt.rs`），用本機的資料夾代替 GitHub |
 
 FFmpeg 不會給、但是要擋住的畫面（行寬太短或是負的、超出記憶體、對不齊）用手做的 `AVFrame` 測，在 `src/` 各檔案的單元測試。樣本怎麼來的見 `tests/samples/README.md`。renderer 的 sandbox 裡真的解一段在 `shell` 的 `renderer_sandbox*` 測試。
+
+### Fuzz
+
+`python3 scripts/test.py media_ffmpeg fuzz` 跑四個 fuzzer，每種格式一個（`fuzz/`，cargo-fuzz）；每天的 CI 也跑。輸入是 extradata 和一串封包，加上用的人在中間做的事：幾條執行緒、`flush`、`finish`、先不收、留著或放掉之前的畫面。看的是：不當掉、不越界、一分鐘內跑得完，交出去的都在上限之內、讀得到，而且之後不變（除了「已知的例外」）。
+
+輸入的格式就是樣本的 `.packets`，所以 fuzzer 從 `tests/samples/` 開始；加一個用到新功能的樣本，它就走得到更多地方。跑完之後，找到的輸入全部再用 machopo 平常連結的那一份跑一次，看組合語言會不會當掉。
+
+在 macOS 上要讓 FFmpeg 也帶標記，要自己編一份，用 `GREMPREG_DIR` 指過去：fork 的 `machopo/build.py --fuzz` 只讓 Linux 編。

@@ -28,6 +28,8 @@
                                        # the browser's side of a tab against whatever a renderer sends:
                                        # bytes decoded, and messages made as their types say
                                        # (cargo-fuzz; nothing reaches the network)
+    python scripts/test.py media_ffmpeg fuzz [--minutes M] [--jobs N] [--side-by-side] [--shrink]
+                                       # FFmpeg's decoders against broken packets (cargo-fuzz)
     python scripts/test.py boundary [SCENARIO ...] [--browser chrome] [--explore N]
                                        # what pages do to the browser through their renderers:
                                        # tests/boundary/'s scenarios against what each is expected to end with
@@ -1854,6 +1856,7 @@ def run_fuzzers(
     jobs: int = 1,
     side_by_side: bool = False,
     shrink: bool = False,
+    flags: dict[str, list[str]] | None = None,
 ) -> int:
     """Runs a crate's cargo-fuzz targets (its `fuzz/`, a workspace of its
     own on a pinned nightly), each for `minutes`. What they find stays in
@@ -1866,7 +1869,7 @@ def run_fuzzers(
     its target/<crate>-fuzz/<target>/fuzz.log. `shrink` drops, after, the
     inputs in a target's corpus whose coverage others have (`cargo fuzz
     cmin`), whether or not the fuzzer failed: a corpus kept from run to run
-    stays small."""
+    stays small. `flags` has more of libFuzzer's flags for a target."""
     work = ROOT / "target" / f"{crate}-fuzz"
     out = subprocess.run(["rustc", "-vV"], cwd=fuzz, capture_output=True, text=True, check=True).stdout
     host = re.search(r"^host: (\S+)", out, re.M).group(1)
@@ -1884,6 +1887,7 @@ def run_fuzzers(
         for directory in (work / target / "corpus", work / target / "artifacts"):
             directory.mkdir(parents=True, exist_ok=True)
         command = fuzz_command(host, target, work / target, minutes, jobs)
+        command += (flags or {}).get(target, [])
         if side_by_side:
             log = work / target / "fuzz.log"
             print(f"--- fuzzing {target} for {minutes} minutes in {jobs} processes (output in {log})", flush=True)
@@ -1992,6 +1996,66 @@ def cmd_browser(args: argparse.Namespace) -> int:
         side_by_side=args.side_by_side,
         shrink=args.shrink,
     )
+
+
+MEDIA_FFMPEG = ROOT / "crates" / "media_ffmpeg"
+# Each fuzzer and the clips it starts from (`tests/samples/`).
+MEDIA_FFMPEG_FUZZ_TARGETS = {
+    "h264": "h264*.packets",
+    "vp9": "vp9*.packets",
+    "aac": "*aac*.packets",
+    "opus": "opus*.packets",
+}
+
+
+def cmd_media_ffmpeg(args: argparse.Namespace) -> int:
+    """`fuzz`: the decoders' fuzzers (`crates/media_ffmpeg/fuzz`, cargo-fuzz
+    on the nightly its rust-toolchain.toml pins, with ASan), one for each
+    codec, each for M minutes (default 5): any packets, with whatever a
+    decoder's user may do in between
+    (`crates/media_ffmpeg/tests/it/decoder_fuzz.rs`), starting from the
+    tests' clips. On Linux they link the FFmpeg our fork builds for them,
+    with ASan and coverage in it and no assembly; elsewhere the one machopo
+    links, of which they see only a crash, unless `GREMPREG_DIR` names
+    another. Then the one machopo links runs all they kept, once, for a
+    crash in its assembly.
+
+    On a failure it prints where the input is: put it in
+    crates/media_ffmpeg/fuzz/regressions/<codec>/ with the fix, and `cargo
+    test -p media_ffmpeg` replays it. Needs `cargo install cargo-fuzz`.
+
+    The nightly run (`nightly.yml`) runs the four side by side
+    (`--side-by-side`) for 30 minutes and shrinks the corpora after
+    (`--shrink`), which it keeps from day to day.
+
+    Non-zero on a failure."""
+    flags = {}
+    for target, clips in MEDIA_FFMPEG_FUZZ_TARGETS.items():
+        seeds = sorted((MEDIA_FFMPEG / "tests" / "samples").glob(clips))
+        seeds += sorted((MEDIA_FFMPEG / "fuzz" / "regressions" / target).glob("*.bin"))
+        # An input takes well under a second: one that takes a minute hangs.
+        flags[target] = [f"-seed_inputs={','.join(map(str, seeds))}", "-timeout=60"]
+    code = run_fuzzers(
+        "media_ffmpeg",
+        MEDIA_FFMPEG / "fuzz",
+        list(MEDIA_FFMPEG_FUZZ_TARGETS),
+        args.minutes,
+        jobs=args.jobs,
+        side_by_side=args.side_by_side,
+        shrink=args.shrink,
+        flags=flags,
+    )
+    env = dict(os.environ, MEDIA_FFMPEG_CORPORA=str(ROOT / "target" / "media_ffmpeg-fuzz"))
+    env.pop("GREMPREG_DIR", None)
+    test = ["cargo", "test", "-p", "media_ffmpeg", "--test", "it", "--", "the_fuzzers_corpora_run", "--nocapture"]
+    print("--- what they kept, with the FFmpeg machopo links", flush=True)
+    replayed = subprocess.run(test, cwd=ROOT, env=env, stderr=subprocess.PIPE, text=True, errors="replace")
+    if replayed.returncode != 0:
+        # The last input named is the one it failed on.
+        print("".join(replayed.stderr.splitlines(keepends=True)[-20:]), end="")
+        print("failed: an input above")
+        return 1
+    return code
 
 
 def cmd_boundary(args: argparse.Namespace) -> int:
@@ -2385,19 +2449,21 @@ def main() -> int:
     )
 
     browser = command("browser", cmd_browser, "the browser's side of a tab against any renderer: its fuzzers")
-    browser.add_argument("what", choices=["fuzz"], help="which check")
-    browser.add_argument(
-        "--minutes", type=float, default=5, metavar="M", help="how long each fuzzer runs (default 5)"
-    )
-    browser.add_argument(
-        "--jobs", type=int, default=1, metavar="N", help="processes per fuzzer (libFuzzer's fork mode; default 1)"
-    )
-    browser.add_argument(
-        "--side-by-side", action="store_true", help="run the fuzzers at the same time, each's output in a file"
-    )
-    browser.add_argument(
-        "--shrink", action="store_true", help="after, drop the inputs whose coverage others have (cargo fuzz cmin)"
-    )
+    media_ffmpeg = command("media_ffmpeg", cmd_media_ffmpeg, "FFmpeg's decoders against broken packets: their fuzzers")
+    for fuzzed in (browser, media_ffmpeg):
+        fuzzed.add_argument("what", choices=["fuzz"], help="which check")
+        fuzzed.add_argument(
+            "--minutes", type=float, default=5, metavar="M", help="how long each fuzzer runs (default 5)"
+        )
+        fuzzed.add_argument(
+            "--jobs", type=int, default=1, metavar="N", help="processes per fuzzer (libFuzzer's fork mode; default 1)"
+        )
+        fuzzed.add_argument(
+            "--side-by-side", action="store_true", help="run the fuzzers at the same time, each's output in a file"
+        )
+        fuzzed.add_argument(
+            "--shrink", action="store_true", help="after, drop the inputs whose coverage others have (cargo fuzz cmin)"
+        )
 
     mutate = command("mutate", cmd_mutate, "mutation testing: break the code as a spec file lists, check a test fails")
     mutate.add_argument("spec", nargs="?", metavar="SPEC", help="the TOML file that lists the mutants")
