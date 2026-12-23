@@ -348,10 +348,11 @@ fn adopted_sheets_cascade_after_the_documents_own() {
 fn user_agent_stylesheet() {
     let s = styles(
         "<!DOCTYPE html><html id=html><head id=head><title id=title>t</title>
-           <style id=style>head { display: block } noscript { display: block }</style>
+           <style id=style>head, noscript, audio { display: block }</style>
          </head>
          <body id=body><div id=div></div><span id=span></span><p id=p hidden></p>
-           <noscript id=noscript></noscript><script id=script></script></body></html>",
+           <noscript id=noscript></noscript><script id=script></script>
+           <audio id=audio></audio><audio id=controls controls></audio></body></html>",
     );
     let display = |id| style_of(&s, id).display;
     assert_eq!(display("html"), Display::Block);
@@ -366,6 +367,8 @@ fn user_agent_stylesheet() {
     assert_eq!(display("head"), Display::Block);
     // ...but not UA `!important` ones.
     assert_eq!(display("noscript"), Display::None);
+    assert_eq!(display("audio"), Display::None);
+    assert_eq!(display("controls"), Display::Block);
 }
 
 /// The UA stylesheet's rules are HTML's, as in Chrome 152: an SVG

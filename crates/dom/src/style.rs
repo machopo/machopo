@@ -504,6 +504,8 @@ pub struct ElementData {
     pub(crate) input: Member<crate::InputType>,
     /// An `<img>`'s requests, from its first update (`image`).
     pub(crate) image: Member<crate::ImageLoader>,
+    /// A media element's own, from its first use (`media`).
+    pub(crate) media: Member<crate::media::MediaData>,
     /// Its intersection observations, from the first (`intersection`).
     pub(crate) intersections: Member<HeapVector<crate::intersection::IntersectionObservation>>,
     /// Its resize observations, from the first (`resize`).
@@ -599,6 +601,7 @@ impl<'gc> Cx<'_, 'gc> {
                 form: None,
                 input: None,
                 image: None,
+                media: None,
                 intersections: None,
                 resize_observations: None,
                 canvas_context: None,

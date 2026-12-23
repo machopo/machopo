@@ -1,0 +1,1895 @@
+//! HTML's media elements (https://html.spec.whatwg.org/#media-elements):
+//! what an `<audio>` is doing (Blink's `HTMLMediaElement`), from choosing
+//! what to load to its end.
+//!
+//! The element has a player ([`MediaPlayer`], Blink's `WebMediaPlayer`),
+//! which its host makes for the load the element asks for
+//! (`Dom::take_media_loads`, `Cx::media_player_made`) and which tells what
+//! happens ([`Cx::media_player_event`]). Dropping it stops it, so an element
+//! that is collected plays no more.
+//!
+//! What script sees changes at once, and what it is told waits in tasks,
+//! one for each event and each `play()`'s promise ([`MediaTask`]), as in
+//! Blink: HTML's "queue a media element task". What HTML does once "a stable
+//! state" is reached is a microtask's (`Microtasks::MEDIA`,
+//! `Cx::run_media_update`).
+
+use std::cell::Cell;
+use std::collections::VecDeque;
+
+use elise::{
+    External, Gc, GcObject, HeapVector, JsEdge, LocalExternal, Member, Persistent, WeakMember,
+};
+use site::mixed_content::ResourceKind;
+
+use crate::window::NativeAction;
+use crate::{
+    Cx, Dom, ExecutionContext, Microtasks, NameId, Node, NodeId, NodeRef, ScriptCors, Window,
+    names, sites,
+};
+
+/// How often `timeupdate` fires while it plays, in milliseconds.
+const TIME_UPDATE_INTERVAL: f64 = 250.0;
+/// How often it is looked at whether more came, for `progress`.
+const PROGRESS_INTERVAL: f64 = 350.0;
+/// How long nothing comes before `stalled`.
+const STALLED_AFTER: f64 = 3000.0;
+
+/// `networkState`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MediaNetworkState {
+    #[default]
+    Empty = 0,
+    Idle = 1,
+    Loading = 2,
+    NoSource = 3,
+}
+
+/// `readyState`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MediaReadyState {
+    #[default]
+    Nothing = 0,
+    Metadata = 1,
+    CurrentData = 2,
+    FutureData = 3,
+    EnoughData = 4,
+}
+
+/// How much of a file is read before it is to play. (With `preload="none"`
+/// there is no player yet.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaPreload {
+    Metadata,
+    Auto,
+}
+
+/// What plays an element's file, its host's. Nothing of it calls the DOM
+/// back: what happens is told in tasks of their own.
+pub trait MediaPlayer {
+    fn play(&self);
+    fn pause(&self);
+    /// Between 0 and 1.
+    fn set_volume(&self, volume: f64);
+    fn set_preload(&self, preload: MediaPreload);
+    /// Where it is, in seconds.
+    fn position(&self) -> f64;
+    /// Which parts are there, in seconds, in order.
+    fn buffered(&self) -> Vec<(f64, f64)>;
+    /// Whether any of the file came since this was last asked.
+    fn take_progress(&self) -> bool;
+}
+
+/// What happens to a player, of the load it was made for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MediaPlayerEvent {
+    /// More of the file is on its way, or no more is for now.
+    Loading(bool),
+    /// The first: how long it is, in seconds (infinity if it isn't known).
+    Metadata { duration: f64 },
+    /// It is this long, as has turned out.
+    Duration(f64),
+    /// How much is there to play, or it has run out (`CurrentData`).
+    Ready(MediaReadyState),
+    /// All of it was heard.
+    Ended,
+    /// Nothing comes after it.
+    Failed(MediaFailure),
+}
+
+/// Why nothing can be played (any more).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaFailure {
+    /// The file didn't come (or stopped coming); else it can't be played.
+    pub network: bool,
+    /// For `MediaError`'s `message`; empty if there is nothing to add.
+    pub message: String,
+    /// The file is of another origin, which didn't say that this one may
+    /// know anything of it: not even why it failed.
+    pub opaque: bool,
+}
+
+/// A file an element is to play, for its host to make a player for
+/// (`Dom::take_media_loads`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaLoad {
+    pub element: NodeId,
+    /// Which of the element's loads it is.
+    pub player: u64,
+    /// The element's node document as it asked.
+    pub document: NodeId,
+    pub url: String,
+    pub cors: Option<ScriptCors>,
+    pub referrer_policy: crate::ReferrerPolicy,
+    /// Whether the redirects are upgraded too (`ResourceRequest`'s).
+    pub upgrade_if_insecure: bool,
+    pub preload: MediaPreload,
+}
+
+/// What choosing among `<source>`s asks of whoever knows.
+pub struct MediaSupport<'a, 'gc> {
+    /// Whether the media query list matches in the element's document.
+    pub matches: &'a dyn Fn(NodeRef<'gc>, &str) -> bool,
+    /// Whether a file of the type may be played (`canPlayType()` isn't "").
+    pub plays: &'a dyn Fn(&str) -> bool,
+}
+
+/// Why a `play()`'s promise is rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayError {
+    /// The element loads something else.
+    Load,
+    /// `pause()`.
+    Pause,
+    /// It ended before it began to play again.
+    End,
+    /// The element was taken out of its document.
+    Removed,
+    /// None of what it could load can be played.
+    NoSource,
+    /// That was known as `play()` was called.
+    NotSupported,
+}
+
+/// `play()`s' promises to settle: resolved, or rejected for `error`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettledPlays {
+    pub promises: Vec<u64>,
+    pub error: Option<PlayError>,
+}
+
+/// What an element's task turned out to be (`Cx::take_media_task`).
+#[derive(Debug)]
+pub enum DueMediaTask<'gc> {
+    /// The event fires at the node: the element, or a `<source>` of its.
+    Fire(NodeRef<'gc>, NameId),
+    Settle(SettledPlays),
+}
+
+/// A media element's task, in its state till it runs.
+#[derive(Debug)]
+enum MediaTask {
+    Fire(NameId),
+    Settle(SettledPlays),
+    /// `error` at the first of `failed_sources`.
+    SourceFailed,
+    /// The document's load event waits for the element no more: after what
+    /// was queued before.
+    StopDelaying(NodeId),
+    /// The step of a load with `preload="none"` after `suspend`.
+    Deferred,
+}
+
+/// Where what is being loaded comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    None,
+    Attribute,
+    Element,
+    /// No `<source>` is left to try: one that comes is.
+    Waiting,
+}
+
+/// A load put off till it is asked for (`preload="none"`; Blink's
+/// `DeferredLoadState`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Deferred {
+    No,
+    /// Its task is to come: then it waits.
+    Putting,
+    /// Its task is to come, and it was asked for since.
+    Asked,
+    Waiting,
+}
+
+/// The steps of the element's microtask that are due.
+const SELECT: u8 = 1 << 0;
+const NEXT_SOURCE: u8 = 1 << 1;
+const LOAD: u8 = 1 << 2;
+const REMOVED: u8 = 1 << 3;
+const POSITION: u8 = 1 << 4;
+
+struct MediaState {
+    network: MediaNetworkState,
+    ready: MediaReadyState,
+    source: Source,
+    current_src: String,
+    /// The request of what is being loaded: its URL, and whether its
+    /// redirects are upgraded.
+    request: (String, bool),
+    deferred: Deferred,
+    /// `preload="none"` counts no more: `load()` or `play()` was called.
+    ignore_preload_none: bool,
+
+    /// HTML's "can autoplay flag".
+    can_autoplay: bool,
+    paused: bool,
+    /// The player was told to play.
+    playing: bool,
+    /// It came to its end.
+    at_end: bool,
+    /// NaN if it isn't known.
+    duration: f64,
+    /// HTML's "official playback position", the same till script is done:
+    /// stale after.
+    position: f64,
+    position_stale: bool,
+    /// HTML's "default playback start position".
+    start: f64,
+    /// How far it was played, from the start.
+    played: f64,
+    volume: f64,
+    /// Whether script muted it: none if the `muted` attribute tells.
+    muted: Option<bool>,
+
+    fired_loaded_data: bool,
+    stalled: bool,
+    /// When some of the file last came, or its load began.
+    progress_at: f64,
+    /// The position as `timeupdate` last fired: NaN before the first.
+    updated_at: f64,
+    /// Which of the timers counts: 0 for none.
+    progress_timer: u64,
+    update_timer: u64,
+    timers: u64,
+
+    /// The promises of the `play()`s that wait.
+    plays: Vec<u64>,
+    tasks: VecDeque<(u64, MediaTask)>,
+    last_task: u64,
+    steps: u8,
+    /// The number of its last load, and its player once made.
+    load: u64,
+    player: Option<Box<dyn MediaPlayer>>,
+}
+
+impl Default for MediaState {
+    fn default() -> Self {
+        Self {
+            network: MediaNetworkState::Empty,
+            ready: MediaReadyState::Nothing,
+            source: Source::None,
+            current_src: String::new(),
+            request: (String::new(), false),
+            deferred: Deferred::No,
+            ignore_preload_none: false,
+            can_autoplay: true,
+            paused: true,
+            playing: false,
+            at_end: false,
+            duration: f64::NAN,
+            position: 0.0,
+            position_stale: true,
+            start: 0.0,
+            played: 0.0,
+            volume: 1.0,
+            muted: None,
+            fired_loaded_data: false,
+            stalled: false,
+            progress_at: 0.0,
+            updated_at: f64::NAN,
+            progress_timer: 0,
+            update_timer: 0,
+            timers: 0,
+            plays: Vec::new(),
+            tasks: VecDeque::new(),
+            last_task: 0,
+            steps: 0,
+            load: 0,
+            player: None,
+        }
+    }
+}
+
+/// A media element's own, from its first use.
+#[derive(GcObject)]
+pub struct MediaData {
+    /// Taken while an algorithm of the element's runs, and put back. Dropped
+    /// on the heap's thread, as a player is.
+    state: LocalExternal<Cell<Option<Box<MediaState>>>>,
+    error: Member<MediaError>,
+    /// The `<source>` being loaded.
+    current_source: Member<Node>,
+    /// The child HTML's pointer is after: none if it is before the first.
+    before_pointer: Member<Node>,
+    /// The `<source>`s whose `error` is queued, in order.
+    failed_sources: Member<HeapVector<Node>>,
+    /// The document whose load event it delays.
+    delaying: Member<Node>,
+    /// Its place in its execution context's list.
+    listed: Member<MediaRef>,
+}
+
+/// A media element in its execution context's list, which its end looks
+/// through. It keeps the element only while something is to come of it
+/// (Blink's `HTMLMediaElement::HasPendingActivity`): sound goes on, and
+/// events fire, though script let go of it.
+#[derive(GcObject)]
+pub struct MediaRef {
+    element: WeakMember<Node>,
+    kept: Member<Node>,
+}
+
+/// `MediaError`.
+#[derive(GcObject)]
+pub struct MediaError {
+    code: Cell<u16>,
+    message: External<String>,
+    wrapper: JsEdge,
+}
+
+impl MediaError {
+    pub const NETWORK: u16 = 2;
+    pub const DECODE: u16 = 3;
+    pub const SRC_NOT_SUPPORTED: u16 = 4;
+}
+
+/// A start and an end, in seconds.
+type TimeRange = (f64, f64);
+
+/// `TimeRanges`, as they were when asked for.
+#[derive(GcObject)]
+pub struct TimeRanges {
+    ranges: External<Box<[TimeRange]>>,
+    wrapper: JsEdge,
+}
+
+/// The elements whose microtask is due, and the loads asked for.
+#[derive(Default)]
+pub(crate) struct MediaChanges {
+    updates: Cell<Option<Persistent<HeapVector<Node>>>>,
+    loads: Cell<Vec<MediaLoad>>,
+    /// Promises settled in an operation, not in a task.
+    settled: Cell<Vec<SettledPlays>>,
+    /// The promises not settled yet, each with the document its realm goes
+    /// with: here, not with the elements, as an element that is collected
+    /// leaves its promises behind.
+    waiting: Cell<Vec<(NodeId, u64)>>,
+}
+
+impl Dom {
+    /// What the elements are to play, for their host to make players for
+    /// (`Cx::media_player_made`).
+    pub fn take_media_loads(&mut self) -> Vec<MediaLoad> {
+        self.changes.media.loads.take()
+    }
+}
+
+/// An algorithm of `element`'s, which has its state meanwhile.
+struct Media<'a, 'h, 'gc> {
+    cx: &'a Cx<'h, 'gc>,
+    element: NodeRef<'gc>,
+    data: Gc<'gc, MediaData>,
+    state: Box<MediaState>,
+}
+
+impl<'gc> Cx<'_, 'gc> {
+    /// Whether `element` is a media element.
+    pub fn is_media(&self, element: NodeRef<'gc>) -> bool {
+        self.is_html_named(element, names::local::AUDIO)
+    }
+
+    fn want_microtask(&self, microtask: u16) {
+        let wanted = &self.changes.microtasks;
+        wanted.set(wanted.get() | microtask);
+    }
+
+    fn media_data(&self, element: NodeRef<'gc>) -> Option<Gc<'gc, MediaData>> {
+        self.existing_element_data(element)?.media.get(self.gc)
+    }
+
+    fn media_data_or_new(&self, element: NodeRef<'gc>) -> Gc<'gc, MediaData> {
+        let data = self.element_data(element);
+        if let Some(media) = data.media.get(self.gc) {
+            return media;
+        }
+        let media = self.gc.alloc_in(
+            &sites::OTHER,
+            MediaDataInit {
+                state: LocalExternal::new(Cell::new(Some(Box::default()))),
+                error: None,
+                current_source: None,
+                before_pointer: None,
+                failed_sources: None,
+                delaying: None,
+                listed: None,
+            },
+        );
+        data.media.set(self.gc, Some(media));
+        media
+    }
+
+    fn with_media<R>(
+        &self,
+        element: NodeRef<'gc>,
+        algorithm: impl FnOnce(&mut Media<'_, '_, 'gc>) -> R,
+    ) -> R {
+        let data = self.media_data_or_new(element);
+        let cell = data.into_ref().state.get();
+        let mut media = Media {
+            cx: self,
+            element,
+            data,
+            state: cell
+                .take()
+                .expect("one algorithm of an element's at a time"),
+        };
+        let result = algorithm(&mut media);
+        media.keep();
+        cell.set(Some(media.state));
+        result
+    }
+
+    /// Something of `element`'s, or of one never used.
+    fn read_media<R>(&self, element: NodeRef<'gc>, read: impl FnOnce(&MediaState) -> R) -> R {
+        match self.media_data(element) {
+            Some(data) => {
+                let cell = data.into_ref().state.get();
+                let state = cell
+                    .take()
+                    .expect("one algorithm of an element's at a time");
+                let result = read(&state);
+                cell.set(Some(state));
+                result
+            }
+            None => read(&MediaState::default()),
+        }
+    }
+
+    // --- What script asks ---------------------------------------------------
+
+    pub fn media_network_state(&self, element: NodeRef<'gc>) -> MediaNetworkState {
+        self.read_media(element, |state| state.network)
+    }
+
+    pub fn media_ready_state(&self, element: NodeRef<'gc>) -> MediaReadyState {
+        self.read_media(element, |state| state.ready)
+    }
+
+    pub fn media_error(&self, element: NodeRef<'gc>) -> Option<Gc<'gc, MediaError>> {
+        self.media_data(element)?.error.get(self.gc)
+    }
+
+    /// `currentSrc`.
+    pub fn media_current_src(&self, element: NodeRef<'gc>) -> String {
+        self.read_media(element, |state| state.current_src.clone())
+    }
+
+    pub fn media_paused(&self, element: NodeRef<'gc>) -> bool {
+        self.read_media(element, |state| state.paused)
+    }
+
+    pub fn media_ended(&self, element: NodeRef<'gc>) -> bool {
+        self.read_media(element, MediaState::ended)
+    }
+
+    /// NaN if it isn't known.
+    pub fn media_duration(&self, element: NodeRef<'gc>) -> f64 {
+        self.read_media(element, |state| state.duration)
+    }
+
+    /// `currentTime`.
+    pub fn media_current_time(&self, element: NodeRef<'gc>) -> f64 {
+        if self.media_data(element).is_none() {
+            return 0.0;
+        }
+        self.with_media(element, |media| media.current_time())
+    }
+
+    /// `currentTime` set.
+    pub fn set_media_current_time(&self, element: NodeRef<'gc>, time: f64) {
+        self.with_media(element, |media| {
+            // Nowhere can be gone to in a file that is there: `seekable` is
+            // empty, and seeking then does nothing.
+            if media.state.ready == MediaReadyState::Nothing {
+                media.state.start = time;
+            }
+        });
+    }
+
+    /// Which parts are there, in seconds.
+    pub fn media_buffered(&self, element: NodeRef<'gc>) -> Vec<(f64, f64)> {
+        self.read_media(element, |state| {
+            state
+                .player
+                .as_ref()
+                .map_or_else(Vec::new, |player| player.buffered())
+        })
+    }
+
+    /// Which parts were played, in seconds.
+    pub fn media_played(&self, element: NodeRef<'gc>) -> Vec<(f64, f64)> {
+        if self.media_data(element).is_none() {
+            return Vec::new();
+        }
+        self.with_media(element, |media| {
+            if media.state.playing {
+                media.note_played();
+            }
+            let played = media.state.played;
+            if played > 0.0 {
+                vec![(0.0, played)]
+            } else {
+                Vec::new()
+            }
+        })
+    }
+
+    pub fn media_volume(&self, element: NodeRef<'gc>) -> f64 {
+        self.read_media(element, |state| state.volume)
+    }
+
+    /// `volume` set, to one between 0 and 1.
+    pub fn set_media_volume(&self, element: NodeRef<'gc>, volume: f64) {
+        self.with_media(element, |media| {
+            if media.state.volume == volume {
+                return;
+            }
+            media.state.volume = volume;
+            media.volume_changed();
+            media.fire(names::event::VOLUMECHANGE);
+        });
+    }
+
+    pub fn media_muted(&self, element: NodeRef<'gc>) -> bool {
+        self.read_media(element, |state| state.muted)
+            .unwrap_or_else(|| self.has_muted_attribute(element))
+    }
+
+    pub fn set_media_muted(&self, element: NodeRef<'gc>, muted: bool) {
+        self.with_media(element, |media| {
+            let was = media.muted();
+            media.state.muted = Some(muted);
+            if was != muted {
+                media.volume_changed();
+                media.fire(names::event::VOLUMECHANGE);
+            }
+        });
+    }
+
+    fn has_muted_attribute(&self, element: NodeRef<'gc>) -> bool {
+        self.attribute_value_by_id(element, names::local::MUTED)
+            .is_some()
+    }
+
+    /// `load()`.
+    pub fn load_media(&self, element: NodeRef<'gc>) {
+        self.with_media(element, |media| {
+            media.state.ignore_preload_none = true;
+            media.load();
+        });
+    }
+
+    /// `play()`, whose promise is `promise`: rejected at once if it fails.
+    pub fn play_media(&self, element: NodeRef<'gc>, promise: u64) -> Result<(), PlayError> {
+        self.with_media(element, |media| {
+            let unsupported = media
+                .data
+                .error
+                .get(media.cx.gc)
+                .is_some_and(|error| error.code.get() == MediaError::SRC_NOT_SUPPORTED);
+            if unsupported {
+                return Err(PlayError::NotSupported);
+            }
+            media.cx.play_waits(media.document(), promise);
+            media.state.plays.push(promise);
+            media.play();
+            Ok(())
+        })
+    }
+
+    /// `pause()`.
+    pub fn pause_media(&self, element: NodeRef<'gc>) {
+        self.with_media(element, |media| {
+            if media.state.network == MediaNetworkState::Empty {
+                media.select();
+            }
+            media.pause(PlayError::Pause);
+        });
+    }
+
+    // --- What happens to the element ----------------------------------------
+
+    /// An attribute of `element`'s changed: a media element's that means
+    /// something to it.
+    pub(crate) fn media_attribute_changed(
+        &self,
+        element: NodeRef<'gc>,
+        local: NameId,
+        present: bool,
+    ) {
+        if !self.is_media(element) {
+            return;
+        }
+        match local {
+            // Taking it away does nothing.
+            names::local::SRC if present => self.with_media(element, |media| {
+                media.state.ignore_preload_none = false;
+                media.load();
+            }),
+            names::local::PRELOAD | names::local::AUTOPLAY
+                if self.media_data(element).is_some() =>
+            {
+                self.with_media(element, |media| media.preload_changed());
+            }
+            names::local::MUTED if self.media_data(element).is_some() => {
+                self.with_media(element, |media| media.volume_changed());
+            }
+            _ => {}
+        }
+    }
+
+    /// `node` came into (`inserted`) or left `parent`'s children, before
+    /// `next`: a media element's `<source>`s.
+    pub(crate) fn media_children_changed(
+        &self,
+        parent: NodeRef<'gc>,
+        node: NodeRef<'gc>,
+        next: Option<NodeRef<'gc>>,
+        inserted: bool,
+    ) {
+        if !self.is_media(parent) {
+            return;
+        }
+        if inserted {
+            if self.is_html_named(node, names::local::SOURCE) {
+                self.with_media(parent, |media| media.source_added());
+            }
+        } else if let Some(data) = self.media_data(parent) {
+            let is = |member: &Member<Node>| {
+                member
+                    .get(self.gc)
+                    .is_some_and(|other| Gc::ptr_eq(other, node))
+            };
+            // The pointer stays where it is.
+            if is(&data.before_pointer) {
+                let previous = next.map_or_else(
+                    || self.last_child(parent),
+                    |next| self.previous_sibling(next),
+                );
+                data.before_pointer.set(self.gc, previous);
+            }
+            if is(&data.current_source) {
+                data.current_source.set(self.gc, None);
+            }
+        }
+    }
+
+    /// `element` is being taken out of its document: it pauses, unless it is
+    /// back in one once script is done.
+    pub(crate) fn media_removed(&self, element: NodeRef<'gc>) {
+        if self.is_media(element) && self.media_data(element).is_some() {
+            self.with_media(element, |media| media.step(REMOVED));
+        }
+    }
+
+    /// `element` has another node document. HTML has nothing happen; its
+    /// player is the old document's, though, so it loads what it had again
+    /// and goes on, as in Blink (`HTMLMediaElement::AttachToNewFrame`).
+    pub(crate) fn media_adopted(&self, element: NodeRef<'gc>) {
+        if !self.is_media(element) || self.media_data(element).is_none() {
+            return;
+        }
+        self.with_media(element, |media| media.adopted());
+    }
+
+    /// `context` is over: its media elements let go of all they have.
+    pub(crate) fn abort_context_media(&self, context: Gc<'gc, ExecutionContext>) {
+        let Some(list) = context.media.get(self.gc) else {
+            return;
+        };
+        context.media.set(self.gc, None);
+        for index in 0..list.len() {
+            let element = list
+                .get(self.gc, index)
+                .and_then(|entry| entry.element.get(self.gc));
+            if let Some(element) = element {
+                self.with_media(element, |media| media.context_destroyed());
+            }
+        }
+    }
+
+    // --- Its microtask, tasks and timers --------------------------------------
+
+    /// The elements whose microtask is due (`run_media_update`).
+    pub fn take_media_updates(&self) -> Vec<NodeRef<'gc>> {
+        let Some(list) = self.changes.media.updates.take() else {
+            return Vec::new();
+        };
+        let updates = list.get(self.gc);
+        let taken = (0..updates.len())
+            .filter_map(|index| updates.get(self.gc, index))
+            .collect();
+        updates.clear(self.gc);
+        self.changes.media.updates.set(Some(list));
+        taken
+    }
+
+    /// What HTML has `element` do once script is done.
+    pub fn run_media_update(&self, element: NodeRef<'gc>, support: &MediaSupport<'_, 'gc>) {
+        self.with_media(element, |media| {
+            let steps = std::mem::take(&mut media.state.steps);
+            if steps & POSITION != 0 {
+                media.state.position_stale = true;
+            }
+            if steps & SELECT != 0 {
+                media.select_resource(support);
+            }
+            if steps & NEXT_SOURCE != 0 {
+                media.load_next_source(support);
+            }
+            if steps & LOAD != 0 {
+                media.ask_for_player();
+            }
+            if steps & REMOVED != 0 && !media.cx.is_connected(element) {
+                media.pause(PlayError::Removed);
+            }
+        });
+    }
+
+    /// The promises settled in an operation (Blink's `load()`): before it
+    /// returns.
+    pub fn take_settled_plays(&self) -> Vec<SettledPlays> {
+        let settled = self.changes.media.settled.take();
+        for plays in &settled {
+            self.plays_settled(plays);
+        }
+        settled
+    }
+
+    /// `play()`'s promise `promise`, of an element of `document`, is yet to
+    /// be settled.
+    fn play_waits(&self, document: NodeRef<'gc>, promise: u64) {
+        // One script made (`createHTMLDocument()`) has no window: its
+        // maker's, whose origin it has.
+        let document = match self.window_of(document) {
+            Some(_) => document,
+            None => self.origin_document(document),
+        };
+        let waiting = &self.changes.media.waiting;
+        let mut all = waiting.take();
+        all.push((self.node_id(document), promise));
+        waiting.set(all);
+    }
+
+    fn plays_settled(&self, plays: &SettledPlays) {
+        let waiting = &self.changes.media.waiting;
+        let mut all = waiting.take();
+        all.retain(|(_, promise)| !plays.promises.contains(promise));
+        waiting.set(all);
+    }
+
+    /// The `play()`s' promises of `document`'s realm that wait, taken: it
+    /// goes, and they with it, never settled.
+    pub fn take_waiting_plays(&self, document: NodeRef<'gc>) -> Vec<u64> {
+        let document = self.node_id(document);
+        let waiting = &self.changes.media.waiting;
+        let (gone, stay): (Vec<_>, Vec<_>) = waiting
+            .take()
+            .into_iter()
+            .partition(|(of, _)| *of == document);
+        waiting.set(stay);
+        gone.into_iter().map(|(_, promise)| promise).collect()
+    }
+
+    /// `element`'s task numbered `task` is due: what is to be done; none if
+    /// it was called off, or done here.
+    pub fn take_media_task(&self, element: NodeRef<'gc>, task: u64) -> Option<DueMediaTask<'gc>> {
+        self.with_media(element, |media| media.take_task(task))
+    }
+
+    /// `element`'s timer `timer` is due, at `now`.
+    pub fn media_timer_due(
+        &self,
+        element: NodeRef<'gc>,
+        action: NativeAction,
+        timer: u64,
+        now: f64,
+    ) {
+        self.with_media(element, |media| match action {
+            NativeAction::MediaProgress if timer == media.state.progress_timer => {
+                media.progress_due(now);
+            }
+            NativeAction::MediaTimeUpdate if timer == media.state.update_timer => {
+                media.time_update_due(now);
+            }
+            _ => {}
+        });
+    }
+
+    // --- What its host tells --------------------------------------------------
+
+    /// The host made `player` for `load` (or could not).
+    pub fn media_player_made(&self, load: &MediaLoad, player: Option<Box<dyn MediaPlayer>>) {
+        let Some(element) = self.node_by_id(load.element) else {
+            return;
+        };
+        self.with_media(element, |media| {
+            if media.state.load != load.player {
+                return;
+            }
+            match player {
+                Some(player) => {
+                    player.set_volume(media.effective_volume());
+                    media.state.player = Some(player);
+                }
+                None => media.failed(&MediaFailure {
+                    network: false,
+                    message: String::new(),
+                    opaque: false,
+                }),
+            }
+        });
+    }
+
+    /// `event` happened to the player `element` got for its load `player`.
+    /// Nothing for one it has let go of.
+    pub fn media_player_event(&self, element: NodeRef<'gc>, player: u64, event: &MediaPlayerEvent) {
+        if self.media_data(element).is_none() {
+            return;
+        }
+        self.with_media(element, |media| {
+            if media.state.load != player || media.state.player.is_none() {
+                return;
+            }
+            match event {
+                MediaPlayerEvent::Loading(loading) => media.set_loading(*loading),
+                MediaPlayerEvent::Metadata { duration } => {
+                    media.state.duration = *duration;
+                    media.set_ready(MediaReadyState::Metadata);
+                }
+                MediaPlayerEvent::Duration(duration) => media.set_duration(*duration),
+                MediaPlayerEvent::Ready(ready) => media.set_ready(*ready),
+                MediaPlayerEvent::Ended => media.reached_end(),
+                MediaPlayerEvent::Failed(failure) => media.failed(failure),
+            }
+        });
+    }
+
+    // --- `MediaError`, `TimeRanges` ---------------------------------------------
+
+    pub fn media_error_code(&self, error: Gc<'gc, MediaError>) -> u16 {
+        error.code.get()
+    }
+
+    pub fn media_error_message(&self, error: Gc<'gc, MediaError>) -> &'gc str {
+        error.into_ref().message.get()
+    }
+
+    pub(crate) fn media_error_wrapper_edge(&self, error: Gc<'gc, MediaError>) -> &'gc JsEdge {
+        &error.into_ref().wrapper
+    }
+
+    pub fn new_time_ranges(&self, ranges: Vec<(f64, f64)>) -> Gc<'gc, TimeRanges> {
+        self.gc.alloc_in(
+            &sites::OTHER,
+            TimeRangesInit {
+                ranges: External::new(ranges.into_boxed_slice()),
+                wrapper: (),
+            },
+        )
+    }
+
+    pub fn time_ranges(&self, ranges: Gc<'gc, TimeRanges>) -> &'gc [(f64, f64)] {
+        ranges.into_ref().ranges.get()
+    }
+
+    pub(crate) fn time_ranges_wrapper_edge(&self, ranges: Gc<'gc, TimeRanges>) -> &'gc JsEdge {
+        &ranges.into_ref().wrapper
+    }
+}
+
+impl MediaState {
+    /// HTML's "ended playback".
+    fn ended(&self) -> bool {
+        self.at_end && self.ready >= MediaReadyState::Metadata && self.duration.is_finite()
+    }
+
+    /// Where the player is (HTML's "current playback position").
+    fn player_position(&self) -> f64 {
+        if self.ready == MediaReadyState::Nothing {
+            0.0
+        } else if self.ended() {
+            self.duration
+        } else {
+            self.player
+                .as_ref()
+                .map_or(self.position, |player| player.position())
+        }
+    }
+}
+
+impl<'gc> Media<'_, '_, 'gc> {
+    fn document(&self) -> NodeRef<'gc> {
+        self.cx.document_of(self.element)
+    }
+
+    /// The window of its document, while it is shown: one no window shows
+    /// (`createHTMLDocument()`'s, a template's contents') loads nothing, and
+    /// tells no one.
+    fn window(&self) -> Option<Gc<'gc, Window>> {
+        let document = self.document();
+        self.cx
+            .window_of(document)
+            .filter(|_| !self.cx.is_discarded(document))
+    }
+
+    /// What has a document's list keep the element: something of it is on
+    /// its way, or it plays, or would if enough of the file were there.
+    fn pending_activity(&self) -> bool {
+        self.data.delaying.get(self.cx.gc).is_some()
+            || self.state.network == MediaNetworkState::Loading
+            || (self.state.player.is_some() && self.would_play())
+    }
+
+    /// Its place in its document's list, as it is now.
+    fn keep(&self) {
+        let gc = self.cx.gc;
+        let kept = self.pending_activity();
+        let entry = match self.data.listed.get(gc) {
+            Some(entry) => entry,
+            None if !kept => return,
+            None => {
+                let Some(window) = self.window() else {
+                    return;
+                };
+                let context = self.cx.window_context(window);
+                let list = match context.media.get(gc) {
+                    Some(list) => list,
+                    None => {
+                        let list = HeapVector::new(gc, 1);
+                        context.media.set(gc, Some(list));
+                        list
+                    }
+                };
+                crate::intersection::prune(self.cx, list, |entry: Gc<'gc, MediaRef>| {
+                    entry.element.get(gc).is_some()
+                });
+                let entry = gc.alloc_in(
+                    &sites::OTHER,
+                    MediaRefInit {
+                        element: Some(self.element),
+                        kept: None,
+                    },
+                );
+                list.push(gc, entry);
+                self.data.listed.set(gc, Some(entry));
+                entry
+            }
+        };
+        entry.kept.set(gc, kept.then_some(self.element));
+    }
+
+    /// Out of its document's list.
+    fn unlist(&self) {
+        let gc = self.cx.gc;
+        if let Some(entry) = self.data.listed.get(gc) {
+            entry.element.set(gc, None);
+            entry.kept.set(gc, None);
+            self.data.listed.set(gc, None);
+        }
+    }
+
+    // --- Tasks ------------------------------------------------------------------
+
+    fn queue(&mut self, task: MediaTask) {
+        let Some(window) = self.window() else {
+            return;
+        };
+        self.state.last_task = self
+            .state
+            .last_task
+            .checked_add(1)
+            .expect("fewer than 2^64 tasks");
+        let number = self.state.last_task;
+        self.state.tasks.push_back((number, task));
+        self.cx.push_element_task(
+            window,
+            self.element,
+            names::NONE,
+            crate::window::MEDIA,
+            number,
+        );
+    }
+
+    fn fire(&mut self, event: NameId) {
+        self.queue(MediaTask::Fire(event));
+    }
+
+    /// `error` is to fire at `source`, which can't be used.
+    fn source_failed(&mut self, source: NodeRef<'gc>) {
+        if self.window().is_none() {
+            return;
+        }
+        let gc = self.cx.gc;
+        let failed = match self.data.failed_sources.get(gc) {
+            Some(failed) => failed,
+            None => {
+                let failed = HeapVector::new(gc, 1);
+                self.data.failed_sources.set(gc, Some(failed));
+                failed
+            }
+        };
+        failed.push(gc, source);
+        self.queue(MediaTask::SourceFailed);
+    }
+
+    /// The promises of the `play()`s so far are to be settled.
+    fn settle_plays(&mut self, error: Option<PlayError>) {
+        let promises = std::mem::take(&mut self.state.plays);
+        if !promises.is_empty() {
+            self.queue(MediaTask::Settle(SettledPlays { promises, error }));
+        }
+    }
+
+    fn settle_now(&self, plays: SettledPlays) {
+        let settled = &self.cx.changes.media.settled;
+        let mut all = settled.take();
+        all.push(plays);
+        settled.set(all);
+        self.cx.want_microtask(Microtasks::PLAYS);
+    }
+
+    fn take_task(&mut self, number: u64) -> Option<DueMediaTask<'gc>> {
+        let index = self
+            .state
+            .tasks
+            .iter()
+            .position(|(queued, _)| *queued == number)?;
+        let (_, task) = self.state.tasks.remove(index)?;
+        match task {
+            MediaTask::Fire(event) => Some(DueMediaTask::Fire(self.element, event)),
+            MediaTask::Settle(plays) => {
+                self.cx.plays_settled(&plays);
+                Some(DueMediaTask::Settle(plays))
+            }
+            MediaTask::SourceFailed => {
+                let failed = self.data.failed_sources.get(self.cx.gc)?;
+                let source = failed.get(self.cx.gc, 0)?;
+                failed.remove(self.cx.gc, 0);
+                Some(DueMediaTask::Fire(source, names::event::ERROR))
+            }
+            MediaTask::StopDelaying(document) => {
+                self.stop_delaying(document);
+                None
+            }
+            MediaTask::Deferred => {
+                self.set_delaying(false);
+                if self.state.deferred == Deferred::Asked {
+                    self.start_deferred_load();
+                } else {
+                    self.state.deferred = Deferred::Waiting;
+                }
+                None
+            }
+        }
+    }
+
+    /// The load algorithm's: the events queued never fire, the promises to
+    /// settle are settled now.
+    fn call_off_tasks(&mut self) {
+        for (_, task) in std::mem::take(&mut self.state.tasks) {
+            match task {
+                MediaTask::Settle(plays) => self.settle_now(plays),
+                MediaTask::StopDelaying(document) => self.stop_delaying(document),
+                MediaTask::Fire(_) | MediaTask::SourceFailed | MediaTask::Deferred => {}
+            }
+        }
+        self.data.failed_sources.set(self.cx.gc, None);
+    }
+
+    /// `step` is due in the element's microtask.
+    fn step(&mut self, step: u8) {
+        if self.state.steps == 0 {
+            let updates = &self.cx.changes.media.updates;
+            let list = updates
+                .take()
+                .unwrap_or_else(|| Persistent::new(self.cx.gc, HeapVector::new(self.cx.gc, 1)));
+            list.get(self.cx.gc).push(self.cx.gc, self.element);
+            updates.set(Some(list));
+            self.cx.want_microtask(Microtasks::MEDIA);
+        }
+        self.state.steps |= step;
+    }
+
+    // --- The document's load event ------------------------------------------------
+
+    /// HTML's "delaying-the-load-event flag".
+    fn set_delaying(&mut self, delays: bool) {
+        let gc = self.cx.gc;
+        let current = self.data.delaying.get(gc);
+        if delays == current.is_some() {
+            return;
+        }
+        match current {
+            None => {
+                let document = self.document();
+                self.cx.change_load_delay(document, true);
+                self.data.delaying.set(gc, Some(document));
+            }
+            Some(document) => {
+                self.data.delaying.set(gc, None);
+                let document = self.cx.node_id(document);
+                // The window's `load` comes after what this element queued.
+                if self.state.tasks.is_empty() || self.window().is_none() {
+                    self.stop_delaying(document);
+                } else {
+                    self.queue(MediaTask::StopDelaying(document));
+                }
+            }
+        }
+    }
+
+    fn stop_delaying(&self, document: NodeId) {
+        if let Some(document) = self.cx.node_by_id(document) {
+            self.cx.change_load_delay(document, false);
+        }
+    }
+
+    // --- Loading --------------------------------------------------------------------
+
+    /// HTML's "media element load algorithm".
+    fn load(&mut self) {
+        let position = self.current_time();
+        self.stop_timers();
+        self.state.deferred = Deferred::No;
+        self.state.steps &= !(SELECT | NEXT_SOURCE | LOAD);
+        self.state.stalled = false;
+        self.state.fired_loaded_data = false;
+        self.state.source = Source::None;
+        self.data.current_source.set(self.cx.gc, None);
+        self.call_off_tasks();
+        if matches!(
+            self.state.network,
+            MediaNetworkState::Loading | MediaNetworkState::Idle
+        ) {
+            self.fire(names::event::ABORT);
+        }
+        self.drop_player();
+        if self.state.network != MediaNetworkState::Empty {
+            self.fire(names::event::EMPTIED);
+            self.state.network = MediaNetworkState::Empty;
+            self.state.ready = MediaReadyState::Nothing;
+            if !self.state.paused {
+                self.state.paused = true;
+                let promises = std::mem::take(&mut self.state.plays);
+                if !promises.is_empty() {
+                    self.settle_now(SettledPlays {
+                        promises,
+                        error: Some(PlayError::Load),
+                    });
+                }
+            }
+            self.set_position(0.0);
+            if position != 0.0 {
+                self.time_update(false);
+            }
+        }
+        self.data.error.set(self.cx.gc, None);
+        self.state.can_autoplay = true;
+        self.select();
+    }
+
+    /// HTML's "resource selection algorithm", as far as it goes at once.
+    fn select(&mut self) {
+        self.state.network = MediaNetworkState::NoSource;
+        self.state.played = 0.0;
+        self.state.duration = f64::NAN;
+        self.set_delaying(true);
+        self.step(SELECT);
+        self.cx.element_asked_for_load(self.element, false);
+    }
+
+    /// The rest of it, once script is done.
+    fn select_resource(&mut self, support: &MediaSupport<'_, 'gc>) {
+        let attribute = self
+            .cx
+            .attribute_value_by_id(self.element, names::local::SRC);
+        // In no document that is shown, it is as if there were nothing to
+        // load, till it comes into one (`adopted`): what a page clones from
+        // a template's contents is loaded where it is put.
+        let nothing = attribute.is_none() && self.source_after(None).is_none();
+        if nothing || self.window().is_none() {
+            self.state.network = MediaNetworkState::Empty;
+            self.set_delaying(false);
+            return;
+        }
+        self.state.network = MediaNetworkState::Loading;
+        self.fire(names::event::LOADSTART);
+        let Some(src) = attribute else {
+            self.data.before_pointer.set(self.cx.gc, None);
+            self.load_next_source(support);
+            return;
+        };
+        self.state.source = Source::Attribute;
+        let src = src.to_owned();
+        let failure = match &*src.to_str() {
+            "" => Some("Empty src attribute"),
+            src => self.load_url(src, None, support).err(),
+        };
+        if let Some(message) = failure {
+            self.failed(&MediaFailure {
+                network: false,
+                message: format!("MEDIA_ELEMENT_ERROR: {message}"),
+                opaque: false,
+            });
+        }
+    }
+
+    /// The first `<source>` child after `child` (from the first child
+    /// without one).
+    fn source_after(&self, child: Option<NodeRef<'gc>>) -> Option<NodeRef<'gc>> {
+        let mut at = match child {
+            Some(child) => self.cx.next_sibling(child),
+            None => self.cx.first_child(self.element),
+        };
+        while let Some(node) = at {
+            if self.cx.is_html_named(node, names::local::SOURCE) {
+                return Some(node);
+            }
+            at = self.cx.next_sibling(node);
+        }
+        None
+    }
+
+    /// The next `<source>` that can be used is loaded; those before it that
+    /// can't are told so. None left: one is waited for.
+    fn load_next_source(&mut self, support: &MediaSupport<'_, 'gc>) {
+        let gc = self.cx.gc;
+        self.drop_player();
+        while let Some(source) = self.source_after(self.data.before_pointer.get(gc)) {
+            self.data.before_pointer.set(gc, Some(source));
+            let attribute = |local| {
+                self.cx
+                    .attribute_value_by_id(source, local)
+                    .map(|value| value.to_owned())
+            };
+            let (src, media, of_type) = (
+                attribute(names::local::SRC),
+                attribute(names::local::MEDIA),
+                attribute(names::local::TYPE),
+            );
+            let matches =
+                media.is_none_or(|media| (support.matches)(self.element, &media.to_str()));
+            let src = src.filter(|src| matches && !src.to_str().is_empty());
+            if let Some(src) = src {
+                self.state.source = Source::Element;
+                self.data.current_source.set(gc, Some(source));
+                let of_type = of_type.as_ref().map(|of_type| of_type.to_str());
+                if self
+                    .load_url(&src.to_str(), of_type.as_deref(), support)
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+            self.source_failed(source);
+        }
+        self.data.current_source.set(gc, None);
+        self.stop_timers();
+        self.state.source = Source::Waiting;
+        self.state.network = MediaNetworkState::NoSource;
+        self.set_delaying(false);
+    }
+
+    /// HTML's "resource fetch algorithm", up to the request, for the file at
+    /// `url`, which its `<source>` says is of `of_type`; else why not.
+    fn load_url(
+        &mut self,
+        url: &str,
+        of_type: Option<&str>,
+        support: &MediaSupport<'_, 'gc>,
+    ) -> Result<(), &'static str> {
+        const REFUSED: &str = "Media load rejected by URL safety check";
+        let cx = self.cx;
+        let mut url = cx.resolve_url(self.document(), url).ok_or(REFUSED)?;
+        // What it says of itself, if nothing else does.
+        let data_type = (url.scheme() == "data").then(|| {
+            let of_type = url.path().split([',', ';']).next().unwrap_or_default();
+            if of_type.is_empty() {
+                "text/plain".to_owned()
+            } else {
+                of_type.to_owned()
+            }
+        });
+        let of_type = of_type
+            .filter(|of_type| !of_type.is_empty())
+            .or(data_type.as_deref());
+        let plays = of_type.is_none_or(|of_type| (support.plays)(of_type));
+        let blob = url.scheme() == "blob";
+        let current_src = String::from(url.clone());
+        // A media request has no user name and password, as in Blink and
+        // Gecko (not even with `crossorigin=use-credentials`). One that
+        // can't have them has none.
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        let at = crate::CspContext::document(self.document());
+        let prepared = cx.prepare_request_url(at, ResourceKind::Audio, url.as_str());
+        if !cx.csp_allows_request_with_pre_upgrade(
+            at,
+            site::csp::RequestDestination::Audio,
+            &site::csp::FetchMetadata::default(),
+            &prepared.url,
+            prepared.pre_upgrade_url.as_deref(),
+        ) || !cx.mixed_content_allows_request(at, ResourceKind::Audio, &prepared.url)
+        {
+            return Err(REFUSED);
+        }
+        // HTML's order: a `<source>` of another type is passed over before.
+        if plays || self.state.source == Source::Attribute {
+            self.state.current_src = current_src;
+        }
+        if !plays {
+            return Err("Unable to load URL due to content type");
+        }
+        self.state.request = (prepared.url, prepared.upgrade_if_insecure);
+        if !blob && self.preload().is_none() {
+            self.loading_to_idle();
+            self.state.deferred = Deferred::Putting;
+            self.queue(MediaTask::Deferred);
+        } else {
+            self.start_progress_timer();
+            self.ask_for_player();
+        }
+        Ok(())
+    }
+
+    /// The load put off begins.
+    fn start_deferred_load(&mut self) {
+        self.state.deferred = Deferred::No;
+        self.set_delaying(true);
+        self.state.network = MediaNetworkState::Loading;
+        self.start_progress_timer();
+        self.step(LOAD);
+        self.cx.element_asked_for_load(self.element, false);
+    }
+
+    /// The host is to make a player for the file.
+    fn ask_for_player(&mut self) {
+        self.state.load = self
+            .state
+            .load
+            .checked_add(1)
+            .expect("fewer than 2^64 loads");
+        let cx = self.cx;
+        let document = self.document();
+        let (url, upgrade_if_insecure) = self.state.request.clone();
+        let load = MediaLoad {
+            element: cx.node_id(self.element),
+            player: self.state.load,
+            document: cx.node_id(document),
+            url,
+            cors: cx
+                .attribute_value_by_id(self.element, names::local::CROSSORIGIN)
+                .map(|value| ScriptCors::from_attribute(&value.borrow().to_str())),
+            referrer_policy: cx.document_referrer_policy(document).effective(),
+            upgrade_if_insecure,
+            preload: self.preload().unwrap_or(MediaPreload::Metadata),
+        };
+        let loads = &cx.changes.media.loads;
+        let mut all = loads.take();
+        all.push(load);
+        loads.set(all);
+    }
+
+    /// The player, or the one asked for, is wanted no more.
+    fn drop_player(&mut self) {
+        self.state.player = None;
+        self.state.playing = false;
+        self.state.at_end = false;
+        // What a player asked for before is made for is no load of its.
+        self.state.load = self
+            .state
+            .load
+            .checked_add(1)
+            .expect("fewer than 2^64 loads");
+    }
+
+    /// How much is to be loaded before it plays: none for nothing.
+    fn preload(&self) -> Option<MediaPreload> {
+        if self.has_autoplay() {
+            return Some(MediaPreload::Auto);
+        }
+        let preload = self
+            .cx
+            .attribute_value_by_id(self.element, names::local::PRELOAD);
+        let is = |keyword: &str| {
+            preload
+                .as_ref()
+                .is_some_and(|value| value.borrow().to_str().eq_ignore_ascii_case(keyword))
+        };
+        if is("none") && !self.state.ignore_preload_none {
+            None
+        } else if is("auto") || is("") {
+            Some(MediaPreload::Auto)
+        } else {
+            Some(MediaPreload::Metadata)
+        }
+    }
+
+    fn preload_changed(&mut self) {
+        let Some(preload) = self.preload() else {
+            return;
+        };
+        if let Some(player) = &self.state.player {
+            player.set_preload(preload);
+        }
+        match self.state.deferred {
+            Deferred::Waiting => self.start_deferred_load(),
+            Deferred::Putting => self.state.deferred = Deferred::Asked,
+            Deferred::No | Deferred::Asked => {}
+        }
+    }
+
+    /// A `<source>` came among its children.
+    fn source_added(&mut self) {
+        if self
+            .cx
+            .attribute_value_by_id(self.element, names::local::SRC)
+            .is_some()
+        {
+            return;
+        }
+        if self.state.network == MediaNetworkState::Empty {
+            self.select();
+        } else if self.state.source == Source::Waiting
+            && self
+                .source_after(self.data.before_pointer.get(self.cx.gc))
+                .is_some()
+        {
+            self.state.source = Source::Element;
+            self.set_delaying(true);
+            self.state.network = MediaNetworkState::Loading;
+            self.step(NEXT_SOURCE);
+            self.cx.element_asked_for_load(self.element, false);
+        }
+    }
+
+    /// More of the file is on its way (`loading`), or no more is for now.
+    fn set_loading(&mut self, loading: bool) {
+        match (self.state.network, loading) {
+            (MediaNetworkState::Idle, true) => {
+                self.start_progress_timer();
+                self.state.network = MediaNetworkState::Loading;
+            }
+            (MediaNetworkState::Loading, false) => self.loading_to_idle(),
+            _ => {}
+        }
+    }
+
+    fn loading_to_idle(&mut self) {
+        self.state.progress_timer = 0;
+        if self
+            .state
+            .player
+            .as_ref()
+            .is_some_and(|player| player.take_progress())
+        {
+            self.fire(names::event::PROGRESS);
+        }
+        self.fire(names::event::SUSPEND);
+        self.state.network = MediaNetworkState::Idle;
+    }
+
+    /// The load failed, or the file can't be played (on).
+    fn failed(&mut self, failure: &MediaFailure) {
+        self.stop_timers();
+        let message = |message: &str| {
+            if failure.opaque {
+                String::new()
+            } else {
+                message.to_owned()
+            }
+        };
+        if self.state.ready >= MediaReadyState::Metadata {
+            self.state.source = Source::None;
+            self.set_position(self.state.player_position());
+            let code = if failure.network {
+                MediaError::NETWORK
+            } else {
+                MediaError::DECODE
+            };
+            self.set_error(code, message(&failure.message));
+            self.fire(names::event::ERROR);
+            self.state.network = MediaNetworkState::Idle;
+            self.set_delaying(false);
+            self.data.current_source.set(self.cx.gc, None);
+            self.update_playing();
+        } else if self.state.source == Source::Element {
+            // A `<source>` taken away meanwhile isn't told.
+            if let Some(source) = self.data.current_source.get(self.cx.gc) {
+                self.source_failed(source);
+            }
+            self.step(NEXT_SOURCE);
+        } else {
+            self.state.source = Source::None;
+            let text = match &*failure.message {
+                "" if failure.network => "MEDIA_ELEMENT_ERROR: Network error",
+                "" => "MEDIA_ELEMENT_ERROR: Format error",
+                text => text,
+            };
+            self.set_error(MediaError::SRC_NOT_SUPPORTED, message(text));
+            self.drop_player();
+            self.state.network = MediaNetworkState::NoSource;
+            self.fire(names::event::ERROR);
+            self.settle_plays(Some(PlayError::NoSource));
+            self.set_delaying(false);
+        }
+    }
+
+    fn set_error(&self, code: u16, message: String) {
+        let error = self.cx.gc.alloc_in(
+            &sites::OTHER,
+            MediaErrorInit {
+                code: Cell::new(code),
+                message: External::new(message),
+                wrapper: (),
+            },
+        );
+        self.data.error.set(self.cx.gc, Some(error));
+    }
+
+    // --- What there is to play -----------------------------------------------------
+
+    fn set_ready(&mut self, ready: MediaReadyState) {
+        use MediaReadyState::{CurrentData, EnoughData, FutureData, Metadata};
+
+        let old = self.state.ready;
+        if ready == old {
+            return;
+        }
+        let ran_out = old >= FutureData && ready < FutureData && self.potentially_playing();
+        self.state.ready = ready;
+        if ran_out {
+            self.set_position(self.state.player_position());
+            self.time_update(false);
+            self.fire(names::event::WAITING);
+        }
+        if old < Metadata {
+            self.set_position(self.state.player_position());
+            self.fire(names::event::DURATIONCHANGE);
+            self.fire(names::event::LOADEDMETADATA);
+            // It would go to where it is to start: nowhere can be gone to.
+            self.state.start = 0.0;
+        }
+        if ready >= CurrentData && old < CurrentData && !self.state.fired_loaded_data {
+            self.state.fired_loaded_data = true;
+            self.fire(names::event::LOADEDDATA);
+            self.set_delaying(false);
+        }
+        if ready >= FutureData && old < FutureData {
+            self.fire(names::event::CANPLAY);
+            if self.potentially_playing() {
+                self.notify_playing();
+            }
+        }
+        if ready == EnoughData {
+            // HTML's order, which web-platform-tests looks at too: Blink's,
+            // WebKit's and Gecko's `canplaythrough` comes last.
+            self.fire(names::event::CANPLAYTHROUGH);
+            if self.eligible_for_autoplay() {
+                self.state.paused = false;
+                self.fire(names::event::PLAY);
+                self.notify_playing();
+                self.state.can_autoplay = false;
+            }
+        }
+        self.update_playing();
+    }
+
+    fn set_duration(&mut self, duration: f64) {
+        if self.state.duration == duration {
+            return;
+        }
+        self.state.duration = duration;
+        self.fire(names::event::DURATIONCHANGE);
+        if self.state.position > duration {
+            self.set_position(duration);
+        }
+    }
+
+    // --- Playing -----------------------------------------------------------------------
+
+    fn has_autoplay(&self) -> bool {
+        self.cx
+            .attribute_value_by_id(self.element, names::local::AUTOPLAY)
+            .is_some()
+    }
+
+    /// HTML's "eligible for autoplay".
+    fn eligible_for_autoplay(&self) -> bool {
+        let sandboxed = self.cx.sandbox_flags(self.document())
+            & site::sandbox::SandboxFlags::AUTOMATIC_FEATURES.bits()
+            != 0;
+        self.state.can_autoplay && self.state.paused && self.has_autoplay() && !sandboxed
+    }
+
+    /// It plays, or would if there were enough of the file.
+    fn would_play(&self) -> bool {
+        // An error after `HAVE_METADATA` is its end: nothing goes on.
+        let failed = self.data.error.get(self.cx.gc).is_some();
+        !self.state.paused && !self.state.ended() && !failed
+    }
+
+    /// HTML's "potentially playing", but for how much is there: the player
+    /// waits for that itself.
+    fn potentially_playing(&self) -> bool {
+        self.state.ready >= MediaReadyState::Metadata && self.would_play()
+    }
+
+    /// `play()`'s steps (HTML's "internal play steps").
+    fn play(&mut self) {
+        if self.state.network == MediaNetworkState::Empty {
+            self.select();
+        }
+        let enough = self.state.ready >= MediaReadyState::FutureData;
+        if self.state.paused {
+            self.state.paused = false;
+            self.fire(names::event::PLAY);
+            if enough {
+                self.notify_playing();
+            } else {
+                self.fire(names::event::WAITING);
+            }
+        } else if enough {
+            self.settle_plays(None);
+        }
+        self.state.can_autoplay = false;
+        self.state.ignore_preload_none = true;
+        self.preload_changed();
+        self.update_playing();
+    }
+
+    /// HTML's "internal pause steps", the promises rejected for `reason`.
+    fn pause(&mut self, reason: PlayError) {
+        self.state.can_autoplay = false;
+        if !self.state.paused {
+            self.state.paused = true;
+            self.time_update(false);
+            self.fire(names::event::PAUSE);
+            self.set_position(self.state.player_position());
+            self.settle_plays(Some(reason));
+        }
+        self.update_playing();
+    }
+
+    /// HTML's "notify about playing".
+    fn notify_playing(&mut self) {
+        self.fire(names::event::PLAYING);
+        self.settle_plays(None);
+    }
+
+    /// All of it was heard.
+    fn reached_end(&mut self) {
+        self.state.at_end = true;
+        if self.state.ended() {
+            self.time_update(false);
+            if !self.state.paused {
+                self.set_position(self.state.player_position());
+                self.state.paused = true;
+                self.fire(names::event::PAUSE);
+                self.settle_plays(Some(PlayError::End));
+            }
+            self.fire(names::event::ENDED);
+        }
+        self.update_playing();
+    }
+
+    /// The player is told to play, or to stop, as the state is now.
+    fn update_playing(&mut self) {
+        let plays = self.potentially_playing() && self.state.player.is_some();
+        if plays == self.state.playing {
+            return;
+        }
+        if !plays {
+            self.note_played();
+        }
+        self.state.playing = plays;
+        if let Some(player) = &self.state.player {
+            if plays {
+                player.play();
+            } else {
+                player.pause();
+            }
+        }
+        if plays {
+            self.start_update_timer(None);
+        } else {
+            self.state.update_timer = 0;
+        }
+    }
+
+    fn note_played(&mut self) {
+        self.state.played = self.official_position();
+    }
+
+    fn muted(&self) -> bool {
+        self.state
+            .muted
+            .unwrap_or_else(|| self.cx.has_muted_attribute(self.element))
+    }
+
+    fn effective_volume(&self) -> f64 {
+        if self.muted() { 0.0 } else { self.state.volume }
+    }
+
+    fn volume_changed(&self) {
+        if let Some(player) = &self.state.player {
+            player.set_volume(self.effective_volume());
+        }
+    }
+
+    // --- Where it is --------------------------------------------------------------------
+
+    fn current_time(&mut self) -> f64 {
+        if self.state.start != 0.0 {
+            return self.state.start;
+        }
+        self.official_position()
+    }
+
+    fn official_position(&mut self) -> f64 {
+        if self.state.position_stale
+            && !self.state.paused
+            && self.state.ready > MediaReadyState::CurrentData
+        {
+            self.set_position(self.state.player_position());
+        }
+        self.state.position
+    }
+
+    /// What script reads till it is done.
+    fn set_position(&mut self, position: f64) {
+        // `min` gives the other for a duration that isn't known.
+        self.state.position = position.min(self.state.duration);
+        self.state.position_stale = false;
+        self.step(POSITION);
+    }
+
+    /// `timeupdate`; for its timer (`periodic`) only if it moved on.
+    fn time_update(&mut self, periodic: bool) {
+        let position = self.state.player_position();
+        let before = self.state.updated_at;
+        let moved = if before.is_nan() {
+            position != 0.0
+        } else {
+            position != before
+        };
+        if periodic && !moved {
+            return;
+        }
+        self.fire(names::event::TIMEUPDATE);
+        self.state.updated_at = position;
+    }
+
+    // --- Timers ---------------------------------------------------------------------------
+
+    /// A timer that does `action` in `delay` milliseconds, or that long
+    /// after `from`: its number.
+    fn start_timer(&mut self, action: NativeAction, delay: f64, from: Option<f64>) -> u64 {
+        self.state.timers = self
+            .state
+            .timers
+            .checked_add(1)
+            .expect("fewer than 2^64 timers");
+        self.cx
+            .add_native_timer(self.element, action, self.state.timers, delay, from);
+        self.state.timers
+    }
+
+    fn start_update_timer(&mut self, from: Option<f64>) {
+        self.state.update_timer =
+            self.start_timer(NativeAction::MediaTimeUpdate, TIME_UPDATE_INTERVAL, from);
+    }
+
+    fn start_progress_timer(&mut self) {
+        self.state.progress_at = self.cx.now_since(self.window());
+        self.state.progress_timer =
+            self.start_timer(NativeAction::MediaProgress, PROGRESS_INTERVAL, None);
+    }
+
+    fn stop_timers(&mut self) {
+        self.state.progress_timer = 0;
+        self.state.update_timer = 0;
+    }
+
+    fn time_update_due(&mut self, now: f64) {
+        self.time_update(true);
+        self.start_update_timer(Some(now));
+    }
+
+    fn progress_due(&mut self, now: f64) {
+        self.state.progress_timer =
+            self.start_timer(NativeAction::MediaProgress, PROGRESS_INTERVAL, Some(now));
+        if self
+            .state
+            .player
+            .as_ref()
+            .is_some_and(|player| player.take_progress())
+        {
+            self.fire(names::event::PROGRESS);
+            self.state.progress_at = now;
+            self.state.stalled = false;
+        } else if now - self.state.progress_at > STALLED_AFTER && !self.state.stalled {
+            self.fire(names::event::STALLED);
+            self.state.stalled = true;
+            self.set_delaying(false);
+        }
+    }
+
+    // --- Its document -----------------------------------------------------------------------
+
+    fn adopted(&mut self) {
+        let gc = self.cx.gc;
+        self.unlist();
+        self.state.ignore_preload_none = false;
+        if let Some(old) = self.data.delaying.get(gc) {
+            let document = self.document();
+            self.cx.change_load_delay(old, false);
+            self.cx.change_load_delay(document, true);
+            self.data.delaying.set(gc, Some(document));
+        }
+        match self.state.network {
+            MediaNetworkState::Loading | MediaNetworkState::Idle => {
+                let plays = !self.state.paused;
+                self.load();
+                if plays {
+                    self.play();
+                }
+            }
+            // Of a document no window showed: it had something to load.
+            MediaNetworkState::Empty
+                if self
+                    .cx
+                    .attribute_value_by_id(self.element, names::local::SRC)
+                    .is_some()
+                    || self.source_after(None).is_some() =>
+            {
+                self.load();
+            }
+            // One that failed, or has nothing: it has no player.
+            MediaNetworkState::Empty | MediaNetworkState::NoSource => {}
+        }
+    }
+
+    /// Its document is gone: nothing comes of it any more (Blink's
+    /// `HTMLMediaElement::ContextDestroyed`).
+    fn context_destroyed(&mut self) {
+        let gc = self.cx.gc;
+        self.unlist();
+        self.stop_timers();
+        self.drop_player();
+        self.state.tasks.clear();
+        self.state.plays.clear();
+        self.state.steps = 0;
+        self.state.deferred = Deferred::No;
+        self.state.source = Source::None;
+        self.data.failed_sources.set(gc, None);
+        self.data.current_source.set(gc, None);
+        self.data.delaying.set(gc, None);
+        self.state.network = MediaNetworkState::Empty;
+        self.state.ready = MediaReadyState::Nothing;
+        self.state.paused = true;
+        self.state.position = 0.0;
+    }
+}

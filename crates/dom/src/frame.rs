@@ -297,11 +297,11 @@ impl<'gc> Cx<'_, 'gc> {
         self.has_seen(crate::form::IFRAMES_SEEN)
     }
 
-    /// Whether an `<iframe>` or a `<base>` was ever made: before then,
-    /// nothing is looked at as a subtree is disconnected.
+    /// Whether an `<iframe>`, a `<base>` or an `<audio>` was ever made:
+    /// before then, nothing is looked at as a subtree is disconnected.
     #[inline]
     pub(crate) fn has_seen_removal_steps(&self) -> bool {
-        self.has_seen(crate::form::IFRAMES_SEEN | crate::form::BASES_SEEN)
+        self.has_seen(crate::form::IFRAMES_SEEN | crate::form::BASES_SEEN | crate::form::MEDIA_SEEN)
     }
 
     /// Whether an `<iframe>`, or a script element that may run as it is
@@ -380,7 +380,8 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// `node` about to be disconnected, as its subtree is walked: an
-    /// `<iframe>` recorded. Out of line: the walk stays small.
+    /// `<iframe>` recorded, a media element told. Out of line: the walk stays
+    /// small.
     #[inline(never)]
     pub(crate) fn frame_owner_removed(&self, node: NodeRef<'gc>) {
         if self.is_iframe(node) {
@@ -388,6 +389,7 @@ impl<'gc> Cx<'_, 'gc> {
                 self.node_id(node),
             )));
         } else {
+            self.media_removed(node);
             self.base_changed(node);
         }
     }

@@ -264,7 +264,8 @@ fn main() {
     // (`form::kind`'s bits): listed 1, labelable 2, a form 4, an input 8, a
     // fieldset 16, one a `disabled` attribute disables 64, a textarea 128;
     // and what an attribute of the name is: one a form element's state
-    // (or an `<img>`'s image data, a script element's flags) follows 32.
+    // (or an `<img>`'s image data, a script element's flags, a media
+    // element's state) follows 32.
     let mut form_kinds = vec![0u8; names.len()];
     for (name, kind) in [
         ("button", 3 | 64),
@@ -306,6 +307,12 @@ fn main() {
         ("crossorigin", 32),
         ("referrerpolicy", 32),
         ("loading", 32),
+        // An `<audio>`'s (and `src`, above); as an element's name, an
+        // `<audio>`, whose making is looked at.
+        ("audio", 32),
+        ("preload", 32),
+        ("autoplay", 32),
+        ("muted", 32),
         // A script element's `async` (and `src`, above); a `<link>`'s `rel`.
         ("async", 32),
         ("rel", 32),

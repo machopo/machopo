@@ -33,6 +33,7 @@ mod intersection;
 mod kinds;
 mod link_style;
 mod markup;
+mod media;
 mod members;
 mod mutation_observer;
 mod node;
@@ -1414,6 +1415,15 @@ impl dom_api::ScriptHost for TestHost<'_, '_> {
         dom_api::typed::ScriptFront::match_validity_pattern(self.0, control, pending)
     }
 
+    fn send_media_loads(&mut self) {
+        self.with_frames(|frames, dom| frames.send_media_loads(dom));
+    }
+
+    fn settle_promises(&mut self, promises: &[u64], error: Option<ApiError>) {
+        let error = error.map_or_else(String::new, |error| format!(" {error}"));
+        self.hook(format!("settle {promises:?}{error}"));
+    }
+
     fn new_root_realms(&mut self) -> Option<()> {
         self.hook("root".to_owned());
         Some(())
@@ -1819,6 +1829,8 @@ pub fn erase(object: ObjectRef<'_>) -> elise::Gc<'_, elise::Erased> {
         ObjectRef::DomStringMap(map) => map.erase(),
         ObjectRef::ValidityState(state) => state.erase(),
         ObjectRef::PermissionsPolicy(policy) => policy.erase(),
+        ObjectRef::MediaError(error) => error.erase(),
+        ObjectRef::TimeRanges(ranges) => ranges.erase(),
         ObjectRef::CssStyleDeclaration(declaration) => declaration.erase(),
         ObjectRef::MutationObserver(observer) => observer.erase(),
         ObjectRef::MutationRecord(record) => record.erase(),

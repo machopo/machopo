@@ -4304,6 +4304,8 @@ pub(crate) fn wrap_new_object<'gc, 's, N: WrapsNew<'s>>(
         ObjectRef::DomStringMap(map) => no_gc.wrap(cx.gc, wrapper, map),
         ObjectRef::ValidityState(state) => no_gc.wrap(cx.gc, wrapper, state),
         ObjectRef::PermissionsPolicy(policy) => no_gc.wrap(cx.gc, wrapper, policy),
+        ObjectRef::MediaError(error) => no_gc.wrap(cx.gc, wrapper, error),
+        ObjectRef::TimeRanges(ranges) => no_gc.wrap(cx.gc, wrapper, ranges),
         ObjectRef::NamedNodeMap(map) => no_gc.wrap(cx.gc, wrapper, map),
         ObjectRef::DomParser(parser) => no_gc.wrap(cx.gc, wrapper, parser),
         ObjectRef::XmlSerializer(serializer) => no_gc.wrap(cx.gc, wrapper, serializer),

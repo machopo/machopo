@@ -3323,6 +3323,10 @@ pub trait ScriptHost {
     /// load sink (`image::send_image_fetches`). Nothing by default.
     fn send_image_fetches(&mut self) {}
 
+    /// The players of the media elements' loads the DOM queued made now, by
+    /// the host's load sink (`Frames::send_media_loads`). Nothing by default.
+    fn send_media_loads(&mut self) {}
+
     /// The frame of the remote window whose token is `target` is to
     /// navigate to `url` (its entry replacing the current one if
     /// `replace`), as the frame showing `initiator` asked: its host told
@@ -8311,6 +8315,34 @@ impl ObjectType for dom::PermissionsPolicy {
     }
 }
 
+impl ObjectType for dom::MediaError {
+    type Ref<'gc> = Gc<'gc, dom::MediaError>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::MediaError>(cx)
+            .expect("the front end's checks: `this` is a MediaError")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::MediaError(object)
+    }
+}
+
+impl ObjectType for dom::TimeRanges {
+    type Ref<'gc> = Gc<'gc, dom::TimeRanges>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::TimeRanges>(cx)
+            .expect("the front end's checks: `this` is a TimeRanges")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::TimeRanges(object)
+    }
+}
+
 impl ObjectType for dom::CssStyleDeclaration {
     type Ref<'gc> = Gc<'gc, dom::CssStyleDeclaration>;
 
@@ -11005,6 +11037,8 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         ObjectRef::PermissionsPolicy(_) => {
             const { crate::declare::interface_index("PermissionsPolicy") }
         }
+        ObjectRef::MediaError(_) => const { crate::declare::interface_index("MediaError") },
+        ObjectRef::TimeRanges(_) => const { crate::declare::interface_index("TimeRanges") },
         ObjectRef::NamedNodeMap(_) => const { crate::declare::interface_index("NamedNodeMap") },
         ObjectRef::DomParser(_) => const { crate::declare::interface_index("DOMParser") },
         ObjectRef::XmlSerializer(_) => const { crate::declare::interface_index("XMLSerializer") },

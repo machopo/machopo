@@ -252,7 +252,8 @@ pub(crate) fn set_range_text<'gc>(
 /// a task of its own with a microtask checkpoint after it: `select` fired
 /// at its element, trusted, bubbling; `selectionchange` at a document or a
 /// text control (bubbling at the control); an `<img>`'s `load` or `error`
-/// and `decode()` promises (`image`); a `<canvas>`'s `toBlob` callback
+/// and `decode()` promises (`image`); a media element's events and `play()`
+/// promises (`media_element`); a `<canvas>`'s `toBlob` callback
 /// (`canvas`); and the tasks of no element's (a `FileReader`'s read, the
 /// performance timeline's, geolocation's and the wake lock's permissions);
 /// the window's `load`. Whether it ran.
@@ -291,6 +292,9 @@ pub(crate) fn run_element_task<H: ScriptHost>(
             }
             (ElementTaskKind::Image(action), Some(element)) => {
                 crate::image::run_image_task(host, &element, action);
+            }
+            (ElementTaskKind::Media(task), Some(element)) => {
+                crate::media_element::run_media_task(host, &element, task);
             }
             (ElementTaskKind::CanvasBlob(id), _) => crate::canvas::run_blob_task(host, id),
             (ElementTaskKind::ImageBitmap(id), _) => crate::canvas::run_image_bitmap_task(host, id),
@@ -433,6 +437,7 @@ pub(crate) fn run_element_task<H: ScriptHost>(
             (
                 ElementTaskKind::Fire(_)
                 | ElementTaskKind::Image(_)
+                | ElementTaskKind::Media(_)
                 | ElementTaskKind::Script
                 | ElementTaskKind::HashChange(..)
                 | ElementTaskKind::Storage(_)

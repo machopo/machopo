@@ -1,0 +1,361 @@
+//! HTML's media elements (https://html.spec.whatwg.org/#media-elements):
+//! the members of `HTMLMediaElement`, `HTMLAudioElement`, `MediaError` and
+//! `TimeRanges`, and what the DOM leaves to the engine of the elements'
+//! steps (Blink's `HTMLMediaElement`): their microtask
+//! (`run_media_updates`), their tasks (`run_media_task`) and the promises
+//! `play()` gave. The DOM keeps the elements' states (`dom`'s `media`).
+
+use css::media::MediaQueryList;
+use dom::{
+    DueMediaTask, MediaError, MediaSupport, NodeRef, NodeRoot, PlayError, SettledPlays, TargetRoot,
+    TimeRanges, names,
+};
+use elise::Gc;
+use media::mime::{CanPlay, can_play_type as can_play};
+
+use crate::exception::DomException;
+use crate::typed::{PromiseOf, ScriptHost};
+use crate::{ApiCx, ApiError, DomStr, ExceptionName};
+
+/// What HTML has the media elements do once script is done, for each whose
+/// microtask is due: what to load chosen, and the players for it made.
+pub fn run_media_updates<H: ScriptHost>(host: &mut H) {
+    host.mutate(|cx| {
+        let support = MediaSupport {
+            matches: &|element, query| {
+                MediaQueryList::parse(query).matches(&crate::image::environment(cx, element))
+            },
+            plays: &may_play,
+        };
+        for element in cx.take_media_updates() {
+            cx.run_media_update(element, &support);
+        }
+    });
+    host.send_media_loads();
+}
+
+/// Task `task` of `element`'s: its event fires, or its promises settle.
+pub(crate) fn run_media_task<H: ScriptHost>(host: &mut H, element: &NodeRoot, task: u64) {
+    enum Due {
+        Fire(NodeRoot, dom::NameId),
+        Settle(SettledPlays),
+    }
+    let due = host.mutate(|cx| {
+        let task = cx.take_media_task(element.get(cx.gc), task)?;
+        Some(match task {
+            DueMediaTask::Fire(target, event) => Due::Fire(cx.root(target), event),
+            DueMediaTask::Settle(plays) => Due::Settle(plays),
+        })
+    });
+    match due {
+        Some(Due::Fire(target, event)) => {
+            crate::fire_event(host, &TargetRoot::Node(target), event, false, false);
+        }
+        Some(Due::Settle(plays)) => settle(host, &plays),
+        None => {}
+    }
+}
+
+/// The promises an operation settled (`load()`), before it returns.
+pub fn settle_plays<H: ScriptHost>(host: &mut H) {
+    for plays in host.mutate(|cx| cx.take_settled_plays()) {
+        settle(host, &plays);
+    }
+}
+
+fn settle<H: ScriptHost>(host: &mut H, plays: &SettledPlays) {
+    host.settle_promises(&plays.promises, plays.error.map(play_error));
+}
+
+/// Why `play()` failed, as Chrome says it.
+fn play_error(error: PlayError) -> ApiError {
+    let (name, message) = match error {
+        PlayError::Load => (
+            ExceptionName::Abort,
+            "The play() request was interrupted by a new load request. https://goo.gl/LdLk22",
+        ),
+        PlayError::Pause => (
+            ExceptionName::Abort,
+            "The play() request was interrupted by a call to pause(). https://goo.gl/LdLk22",
+        ),
+        PlayError::End => (
+            ExceptionName::Abort,
+            "The play() request was interrupted by end of playback. https://goo.gl/LdLk22",
+        ),
+        PlayError::Removed => (
+            ExceptionName::Abort,
+            "The play() request was interrupted because the media was removed from the document. \
+             https://goo.gl/LdLk22",
+        ),
+        PlayError::NoSource => (
+            ExceptionName::NotSupported,
+            "Failed to load because no supported source was found.",
+        ),
+        PlayError::NotSupported => (
+            ExceptionName::NotSupported,
+            "The element has no supported sources.",
+        ),
+    };
+    ApiError::Dom(DomException {
+        name,
+        message: message.to_owned(),
+    })
+}
+
+/// Whether a file a `<source>` (or a `data:` URL) says is of type `of_type`
+/// may be played: it is loaded to see for `application/octet-stream`, which
+/// says nothing.
+fn may_play(of_type: &str) -> bool {
+    site::mime::parse_mime_type(of_type).is_some_and(|parsed| {
+        let codecs = parsed.param("codecs");
+        (parsed.essence == "application/octet-stream" && codecs.is_none())
+            || can_play(&parsed.essence, codecs.unwrap_or_default()) != CanPlay::No
+    })
+}
+
+// --- HTMLAudioElement ---------------------------------------------------------
+
+/// `new Audio(src)`: an `<audio>` of the current window's document that is
+/// to load all of its file, `src` if given.
+pub(crate) fn construct_audio<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    window: Option<Gc<'gc, dom::Window>>,
+    src: Option<&str>,
+) -> Result<NodeRef<'gc>, ApiError> {
+    let window = window.ok_or_else(|| ApiError::type_error("Illegal constructor"))?;
+    let document = cx.window_document(window);
+    let audio = cx.create_element(document, dom::QualName::html("audio"));
+    cx.set_attribute(audio, "preload", "auto");
+    if let Some(src) = src {
+        cx.set_attribute(audio, "src", src);
+    }
+    Ok(audio)
+}
+
+// --- HTMLMediaElement -----------------------------------------------------------
+
+pub(crate) fn error<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: NodeRef<'gc>,
+) -> Result<Option<Gc<'gc, MediaError>>, ApiError> {
+    Ok(cx.media_error(this))
+}
+
+pub(crate) fn current_src<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: NodeRef<'gc>,
+) -> Result<DomStr<'gc>, ApiError> {
+    Ok(DomStr::fresh(cx.media_current_src(this)))
+}
+
+pub(crate) fn network_state<'gc>(cx: &ApiCx<'_, 'gc>, this: NodeRef<'gc>) -> Result<u16, ApiError> {
+    Ok(cx.media_network_state(this) as u16)
+}
+
+pub(crate) fn ready_state<'gc>(cx: &ApiCx<'_, 'gc>, this: NodeRef<'gc>) -> Result<u16, ApiError> {
+    Ok(cx.media_ready_state(this) as u16)
+}
+
+/// `preload`: `metadata` without one, as HTML suggests; the empty string is
+/// `auto`.
+pub(crate) fn preload<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: NodeRef<'gc>,
+) -> Result<DomStr<'gc>, ApiError> {
+    let empty = cx
+        .attribute_value_by_id(this, names::local::PRELOAD)
+        .is_some_and(|value| value.borrow().to_str().is_empty());
+    if empty {
+        return Ok(DomStr::fresh("auto"));
+    }
+    Ok(crate::reflect::enumerated(
+        cx,
+        this,
+        names::local::PRELOAD,
+        &["none", "metadata", "auto"],
+        Some("metadata"),
+        "metadata",
+    ))
+}
+
+pub(crate) fn buffered<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: NodeRef<'gc>,
+) -> Result<Gc<'gc, TimeRanges>, ApiError> {
+    Ok(cx.new_time_ranges(cx.media_buffered(this)))
+}
+
+pub(crate) fn played<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: NodeRef<'gc>,
+) -> Result<Gc<'gc, TimeRanges>, ApiError> {
+    Ok(cx.new_time_ranges(cx.media_played(this)))
+}
+
+/// `seekable`: nowhere yet.
+pub(crate) fn seekable<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    _: NodeRef<'gc>,
+) -> Result<Gc<'gc, TimeRanges>, ApiError> {
+    Ok(cx.new_time_ranges(Vec::new()))
+}
+
+pub(crate) fn seeking<'gc>(_: &ApiCx<'_, 'gc>, _: NodeRef<'gc>) -> Result<bool, ApiError> {
+    Ok(false)
+}
+
+pub(crate) fn load<'gc>(cx: &ApiCx<'_, 'gc>, this: NodeRef<'gc>) -> Result<(), ApiError> {
+    cx.load_media(this);
+    Ok(())
+}
+
+/// `canPlayType()`: "" for no.
+pub(crate) fn can_play_type<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: NodeRef<'gc>,
+    of_type: &str,
+) -> Result<DomStr<'gc>, ApiError> {
+    let answer = site::mime::parse_mime_type(of_type).map_or(CanPlay::No, |parsed| {
+        can_play(&parsed.essence, parsed.param("codecs").unwrap_or_default())
+    });
+    Ok(DomStr::fresh(match answer {
+        CanPlay::No => "",
+        CanPlay::Maybe => "maybe",
+        CanPlay::Probably => "probably",
+    }))
+}
+
+pub(crate) fn current_time<'gc>(cx: &ApiCx<'_, 'gc>, this: NodeRef<'gc>) -> Result<f64, ApiError> {
+    Ok(cx.media_current_time(this))
+}
+
+pub(crate) fn set_current_time<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: NodeRef<'gc>,
+    time: f64,
+) -> Result<(), ApiError> {
+    cx.set_media_current_time(this, time);
+    Ok(())
+}
+
+pub(crate) fn duration<'gc>(cx: &ApiCx<'_, 'gc>, this: NodeRef<'gc>) -> Result<f64, ApiError> {
+    Ok(cx.media_duration(this))
+}
+
+pub(crate) fn paused<'gc>(cx: &ApiCx<'_, 'gc>, this: NodeRef<'gc>) -> Result<bool, ApiError> {
+    Ok(cx.media_paused(this))
+}
+
+pub(crate) fn ended<'gc>(cx: &ApiCx<'_, 'gc>, this: NodeRef<'gc>) -> Result<bool, ApiError> {
+    Ok(cx.media_ended(this))
+}
+
+/// `play()`: resolved as it plays, rejected if it doesn't come to.
+pub(crate) fn play<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: NodeRef<'gc>,
+) -> Result<PromiseOf<'gc>, ApiError> {
+    let promise = cx.new_promise_number();
+    cx.play_media(this, promise).map_err(play_error)?;
+    Ok(PromiseOf::Pending(promise))
+}
+
+pub(crate) fn pause<'gc>(cx: &ApiCx<'_, 'gc>, this: NodeRef<'gc>) -> Result<(), ApiError> {
+    cx.pause_media(this);
+    Ok(())
+}
+
+pub(crate) fn volume<'gc>(cx: &ApiCx<'_, 'gc>, this: NodeRef<'gc>) -> Result<f64, ApiError> {
+    Ok(cx.media_volume(this))
+}
+
+pub(crate) fn set_volume<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: NodeRef<'gc>,
+    volume: f64,
+) -> Result<(), ApiError> {
+    if !(0.0..=1.0).contains(&volume) {
+        return Err(ApiError::Dom(DomException {
+            name: ExceptionName::IndexSize,
+            message: format!("The volume provided ({volume}) is outside the range [0, 1]."),
+        }));
+    }
+    cx.set_media_volume(this, volume);
+    Ok(())
+}
+
+pub(crate) fn muted<'gc>(cx: &ApiCx<'_, 'gc>, this: NodeRef<'gc>) -> Result<bool, ApiError> {
+    Ok(cx.media_muted(this))
+}
+
+pub(crate) fn set_muted<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: NodeRef<'gc>,
+    muted: bool,
+) -> Result<(), ApiError> {
+    cx.set_media_muted(this, muted);
+    Ok(())
+}
+
+// --- MediaError -------------------------------------------------------------------
+
+pub(crate) fn error_code<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, MediaError>,
+) -> Result<u16, ApiError> {
+    Ok(cx.media_error_code(this))
+}
+
+pub(crate) fn error_message<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, MediaError>,
+) -> Result<DomStr<'gc>, ApiError> {
+    Ok(DomStr::fresh(cx.media_error_message(this).to_owned()))
+}
+
+// --- TimeRanges -------------------------------------------------------------------
+
+pub(crate) fn ranges_length<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, TimeRanges>,
+) -> Result<u32, ApiError> {
+    Ok(u32::try_from(cx.time_ranges(this).len()).unwrap_or(u32::MAX))
+}
+
+fn range<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, TimeRanges>,
+    index: u32,
+) -> Result<(f64, f64), ApiError> {
+    let ranges = cx.time_ranges(this);
+    usize::try_from(index)
+        .ok()
+        .and_then(|index| ranges.get(index))
+        .copied()
+        .ok_or_else(|| {
+            ApiError::Dom(DomException {
+                name: ExceptionName::IndexSize,
+                message: format!(
+                    "The index provided ({index}) is greater than or equal to the maximum bound \
+                     ({}).",
+                    ranges.len()
+                ),
+            })
+        })
+}
+
+pub(crate) fn range_start<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, TimeRanges>,
+    index: u32,
+) -> Result<f64, ApiError> {
+    Ok(range(cx, this, index)?.0)
+}
+
+pub(crate) fn range_end<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, TimeRanges>,
+    index: u32,
+) -> Result<f64, ApiError> {
+    Ok(range(cx, this, index)?.1)
+}

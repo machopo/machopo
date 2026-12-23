@@ -338,11 +338,16 @@ impl ScriptHost for Host<'_> {
     ) {
     }
 
-    // The DOM's own animations (CSS's) and image loads have these to
-    // settle; their promises are script's, and there is none.
+    // The DOM's own animations (CSS's), image loads and media elements have
+    // these to settle; their promises are script's, and there is none.
     fn settle_animation_notices(&mut self, _: &Persistent<dom::EventTargetImpl>) {}
 
     fn settle_promises(&mut self, _: &[u64], _: Option<dom_api::ApiError>) {}
+
+    fn send_media_loads(&mut self) {
+        let dom = self.dom.as_mut().expect("the DOM, outside a guest's turn");
+        self.frames.send_media_loads(dom);
+    }
 }
 
 /// wasmtime as the DOM's engine.
@@ -1208,6 +1213,12 @@ impl ScriptEngine for WasmEngine {
             }
             if microtasks.images() {
                 dom_api::run_image_updates(&mut self.host());
+            }
+            if microtasks.plays() {
+                dom_api::settle_plays(&mut self.host());
+            }
+            if microtasks.media() {
+                dom_api::run_media_updates(&mut self.host());
             }
             if microtasks.elements() {
                 dom_api::update_elements(&mut self.host());

@@ -84,10 +84,10 @@ use crate::{
     eventsource, fetch, file_reader, focus, font_loading, form_data, forms, frame, frame_ops,
     fullscreen, geolocation, geometry, geometry_interfaces, handlers, headers, history, html,
     hyperlink, idle, image, indexed_db, inner_text, intersection_observer, location, markup,
-    media_query_list, menu_list, message, mutation_observer, navigator, node, parent_node,
-    performance, permissions_policy, popover, query, range, reflect, reporting, request,
-    resize_observer, response, screen, script, scroll, select, selection, shadow_root, slot,
-    storage, storage_access, svg, svg_geometry, table, text_control, text_encoding, timer,
+    media_element, media_query_list, menu_list, message, mutation_observer, navigator, node,
+    parent_node, performance, permissions_policy, popover, query, range, reflect, reporting,
+    request, resize_observer, response, screen, script, scroll, select, selection, shadow_root,
+    slot, storage, storage_access, svg, svg_geometry, table, text_control, text_encoding, timer,
     token_list, traversal, ui_event, url, validity, wake_lock, websocket, window,
     window_or_worker_global_scope, worker, xhr,
 };
@@ -3958,11 +3958,75 @@ crate::declare! {
         attribute border: DomString, get = reflect::string::<{ local::BORDER }>, set = reflect::set_string::<{ local::BORDER }>;
     }
 
+    // Without the members of what isn't there yet: `controls`, `loop`,
+    // `playbackRate`, `srcObject`, the tracks...
+    interface HTMLMediaElement : HTMLElement [element html] {
+        const NETWORK_EMPTY: u32 = 0;
+        const NETWORK_IDLE: u32 = 1;
+        const NETWORK_LOADING: u32 = 2;
+        const NETWORK_NO_SOURCE: u32 = 3;
+        const HAVE_NOTHING: u32 = 0;
+        const HAVE_METADATA: u32 = 1;
+        const HAVE_CURRENT_DATA: u32 = 2;
+        const HAVE_FUTURE_DATA: u32 = 3;
+        const HAVE_ENOUGH_DATA: u32 = 4;
+        attribute error: Option<MediaError>, get = media_element::error;
+        #[ce_reactions]
+        attribute src: DomString, get = reflect::url::<{ local::SRC }>, set = reflect::set_string::<{ local::SRC }>;
+        attribute currentSrc: DomString, get = media_element::current_src;
+        #[ce_reactions]
+        attribute crossOrigin: Option<DomString>, get = image::cross_origin, set = image::set_cross_origin;
+        attribute networkState: u16, get = media_element::network_state;
+        #[ce_reactions]
+        attribute preload: DomString, get = media_element::preload, set = reflect::set_string::<{ local::PRELOAD }>;
+        attribute buffered: TimeRanges, get = media_element::buffered;
+        method load() = media_element::load;
+        method canPlayType(r#type: DomString) -> DomString = media_element::can_play_type;
+        attribute readyState: u16, get = media_element::ready_state;
+        attribute seeking: bool, get = media_element::seeking;
+        attribute currentTime: f64, get = media_element::current_time, set = media_element::set_current_time;
+        attribute duration: UnrestrictedDouble, get = media_element::duration;
+        attribute paused: bool, get = media_element::paused;
+        attribute played: TimeRanges, get = media_element::played;
+        attribute seekable: TimeRanges, get = media_element::seekable;
+        attribute ended: bool, get = media_element::ended;
+        #[ce_reactions]
+        attribute autoplay: bool, get = reflect::boolean::<{ local::AUTOPLAY }>, set = reflect::set_boolean::<{ local::AUTOPLAY }>;
+        method play() -> PromiseOfAny = media_element::play;
+        method pause() = media_element::pause;
+        attribute volume: f64, get = media_element::volume, set = media_element::set_volume;
+        attribute muted: bool, get = media_element::muted, set = media_element::set_muted;
+        #[ce_reactions]
+        attribute defaultMuted: bool, get = reflect::boolean::<{ local::MUTED }>, set = reflect::set_boolean::<{ local::MUTED }>;
+    }
+
+    interface HTMLAudioElement : HTMLMediaElement [element html audio] {
+        #[window]
+        #[legacy_factory]
+        method Audio(src?: OptionalString) -> HTMLAudioElement = media_element::construct_audio;
+    }
+
+    interface MediaError [type = dom::MediaError] {
+        const MEDIA_ERR_ABORTED: u32 = 1;
+        const MEDIA_ERR_NETWORK: u32 = 2;
+        const MEDIA_ERR_DECODE: u32 = 3;
+        const MEDIA_ERR_SRC_NOT_SUPPORTED: u32 = 4;
+        attribute code: u16, get = media_element::error_code;
+        attribute message: DomString, get = media_element::error_message;
+    }
+
+    interface TimeRanges [type = dom::TimeRanges] {
+        attribute length: u32, get = media_element::ranges_length;
+        method start(index: u32) -> f64 = media_element::range_start;
+        method end(index: u32) -> f64 = media_element::range_end;
+    }
+
     // `<picture>`: no members of its own.
     interface HTMLPictureElement : HTMLElement [element html picture] {
     }
 
-    // `<source>` (a `<picture>`'s, which its `<img>` selects among).
+    // `<source>` (a `<picture>`'s, which its `<img>` selects among, or a
+    // media element's).
     interface HTMLSourceElement : HTMLElement [element html source] {
         #[ce_reactions]
         attribute src: DomString, get = reflect::url::<{ local::SRC }>, set = reflect::set_string::<{ local::SRC }>;

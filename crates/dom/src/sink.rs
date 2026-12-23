@@ -212,11 +212,13 @@ impl Dom {
 
 impl<'gc> Cx<'_, 'gc> {
     /// Idempotently aborts all `DomSink`-backed live transports owned by
-    /// `context` (`WebSocket`, `EventSource`, and `BroadcastChannel`).
+    /// `context` (`WebSocket`, `EventSource`, and `BroadcastChannel`), and
+    /// lets go of its media elements' players.
     pub fn abort_context_transports(&self, context: Gc<'gc, ExecutionContext>) {
         self.abort_context_websockets(context);
         self.abort_context_event_sources(context);
         self.abort_context_broadcast_channels(context);
+        self.abort_context_media(context);
     }
 
     /// Idempotently aborts all `DomSink`-backed live transports owned by
@@ -230,7 +232,8 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// Single-point teardown for an ending [`ExecutionContext`]: aborts active
-    /// `WebSocket`, `EventSource`, and `BroadcastChannel` instances, clears
+    /// `WebSocket`, `EventSource`, and `BroadcastChannel` instances and media
+    /// elements' players, clears
     /// rooted IndexedDB state, and closes hidden stream transfer ports.
     ///
     /// Safe to call more than once on the same context; subsequent calls emit

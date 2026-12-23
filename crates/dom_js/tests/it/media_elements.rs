@@ -1,0 +1,256 @@
+//! `HTMLAudioElement` from script: `Audio()`, the interfaces and their
+//! constants, the members reflected, what it loads asked of the load sink
+//! once script is done, `play()`'s promise settled in a task or by `load()`
+//! before it returns, and its events' order beside the microtasks'.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use dom::{MediaLoad, MediaPlayerEvent, MediaPreload, MediaReadyState};
+use dom_api::{FetchOrigin, FrameId, LoadSink, ScriptEngine};
+
+use crate::history::Page;
+
+#[derive(Default, Clone)]
+struct Sink(Rc<RefCell<Vec<(MediaLoad, FetchOrigin)>>>);
+
+struct Player;
+
+impl dom::MediaPlayer for Player {
+    fn play(&self) {}
+    fn pause(&self) {}
+    fn set_volume(&self, _: f64) {}
+    fn set_preload(&self, _: MediaPreload) {}
+    fn position(&self) -> f64 {
+        0.0
+    }
+    fn buffered(&self) -> Vec<(f64, f64)> {
+        vec![(0.0, 4.0)]
+    }
+    fn take_progress(&self) -> bool {
+        false
+    }
+}
+
+impl LoadSink for Sink {
+    fn start_fetch(&mut self, _: FrameId, _: &dom::FetchRequest, _: &FetchOrigin) -> Option<u64> {
+        None
+    }
+    fn cancel_fetch(&mut self, _: u64) {}
+    fn create_media_player(
+        &mut self,
+        _: FrameId,
+        load: &MediaLoad,
+        _: Option<&str>,
+        origin: &FetchOrigin,
+    ) -> Option<Box<dyn dom::MediaPlayer>> {
+        self.0.borrow_mut().push((load.clone(), origin.clone()));
+        Some(Box::new(Player))
+    }
+    fn register_blob_url(&self, _: FrameId, _: u64, _: &str, _: &dom::BlobData) {}
+    fn revoke_blob_url(&self, _: u64, _: &str) {}
+    fn frame_gone(&self, _: FrameId) {}
+}
+
+fn page() -> (Page, Sink) {
+    let mut page = Page::new("https://example.test/dir/page.html");
+    let sink = Sink::default();
+    page.engine.set_load_sink(Box::new(sink.clone()));
+    page.exec(
+        "var log = [];
+         function watch(audio) {
+           for (const type of ['loadstart', 'play', 'playing', 'canplay', 'pause', 'emptied']) {
+             audio.addEventListener(type, () => log.push(type));
+           }
+           return audio;
+         }
+         function played(promise, name) {
+           promise.then(() => log.push(name + ' plays'), e => log.push(name + ' ' + e.name));
+         }",
+    );
+    (page, sink)
+}
+
+/// The last player asked for told that all of `4` seconds is there.
+fn all_there(page: &mut Page, sink: &Sink) {
+    let load = sink.0.borrow().last().unwrap().0.clone();
+    page.engine.dom_mut().mutate(|cx| {
+        let element = cx.node_by_id(load.element).expect("the element");
+        for event in [
+            MediaPlayerEvent::Metadata { duration: 4.0 },
+            MediaPlayerEvent::Ready(MediaReadyState::EnoughData),
+        ] {
+            cx.media_player_event(element, load.player, &event);
+        }
+    });
+}
+
+fn log(page: &mut Page) -> String {
+    page.engine.run_all_due_tasks();
+    page.value("log.splice(0).join()")
+}
+
+#[test]
+fn the_audio_constructor_and_the_members() {
+    let (mut page, _) = page();
+    for (expression, expected) in [
+        (
+            "[Audio.prototype === HTMLAudioElement.prototype, Audio.length, Audio.name].join()",
+            "true,0,Audio",
+        ),
+        (
+            "(a => [a.localName, a.preload, a.hasAttribute('src'), a.src, a.ownerDocument === document].join())(new Audio())",
+            "audio,auto,false,,true",
+        ),
+        (
+            "(a => [a.getAttribute('src'), a.src].join())(new Audio('a.wav'))",
+            "a.wav,https://example.test/dir/a.wav",
+        ),
+        ("new Audio(undefined).hasAttribute('src')", "false"),
+        ("Audio()", "!TypeError"),
+        ("new HTMLAudioElement()", "!TypeError"),
+        ("new HTMLMediaElement()", "!TypeError"),
+        (
+            "Object.getPrototypeOf(HTMLAudioElement) === HTMLMediaElement",
+            "true",
+        ),
+        (
+            "[HTMLMediaElement.HAVE_ENOUGH_DATA, new Audio().NETWORK_NO_SOURCE, MediaError.MEDIA_ERR_DECODE].join()",
+            "4,3,3",
+        ),
+        (
+            "(a => { a.autoplay = true; a.defaultMuted = true; a.crossOrigin = 'what'; a.preload = 'none'; return a.outerHTML; })(document.createElement('audio'))",
+            "<audio autoplay=\"\" muted=\"\" crossorigin=\"what\" preload=\"none\"></audio>",
+        ),
+        (
+            "(a => { a.volume = 0.5; a.muted = true; return [a.volume, a.muted, a.hasAttribute('muted')].join(); })(new Audio())",
+            "0.5,true,false",
+        ),
+        ("new Audio().volume = 2", "!IndexSizeError"),
+        ("new Audio().volume = NaN", "!TypeError"),
+        ("new Audio().currentTime = Infinity", "!TypeError"),
+        ("new Audio().canPlayType('audio/mpeg')", "probably"),
+        (
+            "(a => [a.duration, a.buffered.length, a.buffered === a.buffered, a.error, a.seekable].join())(new Audio())",
+            "NaN,0,false,,[object TimeRanges]",
+        ),
+        ("new Audio().buffered.start(0)", "!IndexSizeError"),
+    ] {
+        assert_eq!(page.value(expression), expected, "{expression}");
+    }
+}
+
+/// The player is asked for once script is done, after the promises'
+/// reactions queued before; its events and promises come in tasks.
+#[test]
+fn from_src_to_playing() {
+    let (mut page, sink) = page();
+    page.exec(
+        "var a = watch(new Audio());
+         Promise.resolve().then(() => log.push('before ' + a.networkState));
+         a.src = 'a.wav';
+         Promise.resolve().then(() => log.push('after ' + a.networkState));
+         played(a.play(), 'first');
+         log.push(a.paused);",
+    );
+    {
+        let loads = sink.0.borrow();
+        let [(load, origin)] = &loads[..] else {
+            panic!("{loads:?}");
+        };
+        assert_eq!(load.url, "https://example.test/dir/a.wav");
+        assert_eq!(load.preload, MediaPreload::Auto);
+        assert_eq!(
+            origin.document_url.as_deref(),
+            Some("https://example.test/dir/page.html")
+        );
+    }
+    assert_eq!(log(&mut page), "false,before 3,after 2,play,loadstart");
+    all_there(&mut page, &sink);
+    assert_eq!(log(&mut page), "canplay,playing,first plays");
+    // At once: still in a task.
+    page.exec("played(a.play(), 'second'); log.push('called');");
+    assert_eq!(log(&mut page), "called,second plays");
+    assert_eq!(
+        page.value("[a.readyState, a.duration, a.buffered.end(0)].join()"),
+        "4,4,4"
+    );
+}
+
+/// `load()` settles what waits before it returns: the reactions come
+/// before what is chosen to load next.
+#[test]
+fn load_settles_what_waits() {
+    let (mut page, sink) = page();
+    page.exec("var a = watch(new Audio('a.wav')); played(a.play(), 'first');");
+    page.exec(
+        "a.load();
+         Promise.resolve().then(() => log.push('then ' + a.networkState));
+         log.push(a.paused);",
+    );
+    assert_eq!(sink.0.borrow().len(), 2);
+    assert_eq!(
+        log(&mut page),
+        "true,first AbortError,then 2,emptied,loadstart"
+    );
+    // What was to resolve does.
+    page.exec("played(a.play(), 'second');");
+    all_there(&mut page, &sink);
+    page.exec("a.load(); log.push('loads');");
+    let events = log(&mut page);
+    assert!(events.starts_with("loads,second plays,"), "{events}");
+}
+
+/// A `play()` that can't succeed says so at once, as a rejection.
+#[test]
+fn play_of_what_failed() {
+    let (mut page, _) = page();
+    page.exec("var a = new Audio(''); played(a.play(), 'first');");
+    assert_eq!(log(&mut page), "first NotSupportedError");
+    page.exec("a.play().catch(e => log.push(e.message, a.error.code, a.error.message));");
+    assert_eq!(
+        log(&mut page),
+        "The element has no supported sources.,4,MEDIA_ELEMENT_ERROR: Empty src attribute"
+    );
+}
+
+/// However an element is made: by the parser, a clone, out of a template.
+#[test]
+fn however_it_is_made() {
+    let (mut page, sink) = page();
+    let mut loaded = |script: &str| {
+        page.exec(script);
+        let loads = sink.0.borrow_mut().drain(..).collect::<Vec<_>>();
+        loads
+            .into_iter()
+            .map(|(load, _)| load.url.rsplit('/').next().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        loaded(
+            "document.body.innerHTML = '<audio src=a.wav></audio><p><audio><source src=b.wav type=audio/ogg><source src=c.wav></audio>';"
+        ),
+        ["a.wav", "c.wav"]
+    );
+    assert_eq!(
+        loaded("var clones = [...document.querySelectorAll('audio')].map(a => a.cloneNode(true));"),
+        ["a.wav", "c.wav"]
+    );
+    assert_eq!(
+        loaded(
+            "var t = document.createElement('template');
+             t.innerHTML = '<audio><source src=d.wav></audio>';"
+        ),
+        [""; 0]
+    );
+    assert_eq!(
+        loaded("document.body.append(t.content.cloneNode(true));"),
+        ["d.wav"]
+    );
+    assert_eq!(loaded("document.body.append(t.content);"), ["d.wav"]);
+    // Loaded where it is; not again as it is moved in its document.
+    assert_eq!(
+        loaded("document.body.prepend(document.body.lastChild);"),
+        [""; 0]
+    );
+}

@@ -138,6 +138,10 @@ pub(crate) const STYLE_ATTRIBUTES_BLOCKED_SEEN: u32 = 1 << 22;
 /// A listed element was given a `form` attribute: until then
 /// `inserted_connected` skips `form` attribute bloom checks.
 pub(crate) const FORM_ATTR_SEEN: u32 = 1 << 23;
+/// An `<audio>` was made: what is inserted into and removed from one is
+/// looked at for `<source>`s, and what is taken out of a document for media
+/// elements (`media`).
+pub(crate) const MEDIA_SEEN: u32 = 1 << 24;
 
 /// Bits in `FormState::seen` that require walking inserted/removed subtrees
 /// for form ownership, fieldset disabled state, datalist ancestry, radio
@@ -460,6 +464,9 @@ impl<'gc> InlineFormInsert<'gc> {
         if cx.has_seen(PICTURES_SEEN) {
             cx.picture_children_changed(parent, node, next);
         }
+        if cx.has_seen(MEDIA_SEEN) {
+            cx.media_children_changed(parent, node, next, true);
+        }
         if self.fieldsets {
             cx.fieldset_children_changed(parent, node);
             if self.has_listed {
@@ -559,6 +566,9 @@ impl<'gc> InlineFormRemove<'gc> {
     ) {
         if cx.has_seen(PICTURES_SEEN) {
             cx.picture_children_changed(parent, node, next);
+        }
+        if cx.has_seen(MEDIA_SEEN) {
+            cx.media_children_changed(parent, node, next, false);
         }
         if self.fieldsets && self.has_listed {
             cx.notify_ancestor_fieldsets_validity(parent);
@@ -715,6 +725,8 @@ impl<'gc> Cx<'_, 'gc> {
             self.select_made();
         } else if self.is_html_named(element, names::local::PICTURE) {
             self.see(PICTURES_SEEN);
+        } else if self.is_media(element) {
+            self.see(MEDIA_SEEN);
         } else if self.is_html_named(element, names::local::DATALIST) {
             self.see(DATALISTS_SEEN);
         } else if self.qualified_name(element) == Some(QualifiedName::html(names::local::OUTPUT)) {
@@ -953,13 +965,13 @@ impl<'gc> Cx<'_, 'gc> {
         node: NodeRef<'gc>,
         next: Option<NodeRef<'gc>>,
     ) {
-        if self.changes.forms.seen.get() & (FORM_SUBTREE_SEEN | PICTURES_SEEN) != 0 {
+        if self.changes.forms.seen.get() & (FORM_SUBTREE_SEEN | PICTURES_SEEN | MEDIA_SEEN) != 0 {
             self.form_subtree_inserted(parent, node, next);
         }
     }
 
     /// `form_inserted`'s, out of line: a `<picture>`'s relevant mutations
-    /// too (`image`), from the first `<picture>`.
+    /// and a media element's `<source>`s too, from the first of them.
     #[inline(never)]
     fn form_subtree_inserted(
         &self,
@@ -969,6 +981,9 @@ impl<'gc> Cx<'_, 'gc> {
     ) {
         if self.has_seen(PICTURES_SEEN) {
             self.picture_children_changed(parent, node, next);
+        }
+        if self.has_seen(MEDIA_SEEN) {
+            self.media_children_changed(parent, node, next, true);
         }
         if self.changes.forms.seen.get() & FORM_SUBTREE_SEEN == 0 {
             return;
@@ -1082,13 +1097,13 @@ impl<'gc> Cx<'_, 'gc> {
         next: Option<NodeRef<'gc>>,
         was_connected: bool,
     ) {
-        if self.changes.forms.seen.get() & (FORM_SUBTREE_SEEN | PICTURES_SEEN) != 0 {
+        if self.changes.forms.seen.get() & (FORM_SUBTREE_SEEN | PICTURES_SEEN | MEDIA_SEEN) != 0 {
             self.form_subtree_removed(parent, node, next, was_connected);
         }
     }
 
     /// `form_removed`'s, out of line: a `<picture>`'s relevant mutations
-    /// too (`image`), from the first `<picture>`.
+    /// and a media element's `<source>`s too, from the first of them.
     #[inline(never)]
     fn form_subtree_removed(
         &self,
@@ -1099,6 +1114,9 @@ impl<'gc> Cx<'_, 'gc> {
     ) {
         if self.has_seen(PICTURES_SEEN) {
             self.picture_children_changed(parent, node, next);
+        }
+        if self.has_seen(MEDIA_SEEN) {
+            self.media_children_changed(parent, node, next, false);
         }
         if self.changes.forms.seen.get() & FORM_SUBTREE_SEEN == 0 {
             return;
@@ -1208,6 +1226,9 @@ impl<'gc> Cx<'_, 'gc> {
             self.image_attribute_changed(element, local, old, new);
             self.script_attribute_changed(element, local, present);
             self.link_rel_changed(element, local);
+        } else if kind == CONTROL_ATTRIBUTE {
+            // An `<audio>`, by its name (`form_element_made`).
+            self.media_attribute_changed(element, local, present);
         }
         match local {
             names::local::FORM => self.form_attribute_changed(element, present),

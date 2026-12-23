@@ -1,0 +1,698 @@
+//! A media element as its host runs it: its members, its `<source>` chosen
+//! by the viewport and the type, its player made by its document's frame's
+//! load sink, and its tasks and timers, which fire its events and settle
+//! `play()`'s promises.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use dom::{
+    MediaFailure, MediaLoad, MediaPlayer, MediaPlayerEvent, MediaPreload, MediaReadyState,
+    NodeRoot, ObjectRoot, QualName,
+};
+use dom_api::{ApiError, FrameId, LocalFrame, MemberKind};
+use elise::Persistent;
+
+use crate::geometry::{fake, page};
+use crate::{Arg, Ret, TestDom, This, call_on, get, method, set, with_host};
+
+/// What the sink was asked for, and what the players are.
+#[derive(Default)]
+struct Asked {
+    loads: Vec<(FrameId, MediaLoad, Option<String>, dom_api::FetchOrigin)>,
+    refuses: bool,
+    position: Rc<Cell<f64>>,
+    came: Rc<Cell<bool>>,
+}
+
+struct Sink(Rc<RefCell<Asked>>);
+
+impl dom_api::LoadSink for Sink {
+    fn start_fetch(
+        &mut self,
+        _: FrameId,
+        _: &dom::FetchRequest,
+        _: &dom_api::FetchOrigin,
+    ) -> Option<u64> {
+        None
+    }
+    fn cancel_fetch(&mut self, _: u64) {}
+    fn create_media_player(
+        &mut self,
+        frame: FrameId,
+        load: &MediaLoad,
+        request_origin: Option<&str>,
+        origin: &dom_api::FetchOrigin,
+    ) -> Option<Box<dyn MediaPlayer>> {
+        let mut asked = self.0.borrow_mut();
+        asked.loads.push((
+            frame,
+            load.clone(),
+            request_origin.map(str::to_owned),
+            origin.clone(),
+        ));
+        let player = Player(asked.position.clone(), asked.came.clone());
+        (!asked.refuses).then(|| Box::new(player) as Box<dyn MediaPlayer>)
+    }
+    fn register_blob_url(&self, _: FrameId, _: u64, _: &str, _: &dom::BlobData) {}
+    fn revoke_blob_url(&self, _: u64, _: &str) {}
+    fn frame_gone(&self, _: FrameId) {}
+}
+
+struct Player(Rc<Cell<f64>>, Rc<Cell<bool>>);
+
+impl MediaPlayer for Player {
+    fn play(&self) {}
+    fn pause(&self) {}
+    fn set_volume(&self, _: f64) {}
+    fn set_preload(&self, _: MediaPreload) {}
+    fn position(&self) -> f64 {
+        self.0.get()
+    }
+    fn buffered(&self) -> Vec<(f64, f64)> {
+        vec![(0.0, 1.5), (2.0, 4.0)]
+    }
+    fn take_progress(&self) -> bool {
+        self.1.take()
+    }
+}
+
+struct Page {
+    window: Persistent<dom::Window>,
+    frame: FrameId,
+    /// An `<audio>` in the body, which logs what `EVENTS` fire at it (and
+    /// at its `<source>`s).
+    audio: Rc<NodeRoot>,
+    asked: Rc<RefCell<Asked>>,
+    dom: TestDom,
+}
+
+const EVENTS: &[&str] = &[
+    "loadstart",
+    "progress",
+    "suspend",
+    "stalled",
+    "loadedmetadata",
+    "timeupdate",
+    "play",
+    "playing",
+    "pause",
+    "ended",
+    "error",
+];
+
+/// A page at `https://example.test/dir/page`, 800 by 600.
+fn media_page() -> Page {
+    let (mut dom, nodes, _) = page(false, &["audio"]);
+    let (document, audio) = (nodes[0].clone(), nodes[3].clone());
+    let (window, frame) = dom.mutate(|cx| {
+        let document = document.get(cx.gc);
+        let window = cx.create_window(document);
+        cx.set_document_url(document, "https://example.test/dir/page");
+        let page = cx.create_page(None, true, false);
+        let frame = dom_api::frame_tree::new_root_frame(cx, dom_api::PageId(cx.page_id(page)));
+        cx.set_frame_document(cx.frame(frame.0).unwrap(), document);
+        dom_api::frame_tree::set_tokens(cx, frame, [7; 16], dom_api::DevToolsFrameToken([7; 16]));
+        (Persistent::new(cx.gc, window), frame)
+    });
+    fake(&dom, |layout| {
+        layout.viewport.size.width = 800.0;
+        layout.viewport.device_scale_factor = 1.0;
+    });
+    let asked = Rc::<RefCell<Asked>>::default();
+    {
+        let mut frames = dom.1.frames.borrow_mut();
+        frames.create_local_root(frame, ());
+        let document = dom.read(|cx| cx.root(document.get(cx.gc)));
+        frames.set(LocalFrame::new(frame, (), document, false));
+        frames.local_root_data_mut(frame).unwrap().load_sink = Some(Box::new(Sink(asked.clone())));
+    }
+    for event in EVENTS {
+        listen(&mut dom, &audio, event);
+    }
+    Page {
+        window,
+        frame,
+        audio,
+        asked,
+        dom,
+    }
+}
+
+fn listen(dom: &mut TestDom, node: &Rc<NodeRoot>, event: &'static str) {
+    let listener = [Arg::Str(event), Arg::Callback(1), Arg::Undefined];
+    method(dom, node, "EventTarget", "addEventListener", &listener).unwrap();
+}
+
+impl Page {
+    fn attribute(&mut self, name: &str, value: &str) {
+        self.dom
+            .mutate(|cx| cx.set_attribute(self.audio.get(cx.gc), name, value));
+    }
+
+    fn source(&mut self, attributes: &[(&str, &str)]) {
+        let source = self.dom.mutate(|cx| {
+            let audio = self.audio.get(cx.gc);
+            let source = cx.create_element(cx.document_of(audio), QualName::html("source"));
+            for (name, value) in attributes {
+                cx.set_attribute(source, name, value);
+            }
+            cx.append_child(audio, source).unwrap();
+            Rc::new(cx.root(source))
+        });
+        listen(&mut self.dom, &source, "error");
+    }
+
+    /// The microtask: the URLs players were asked for.
+    fn update(&mut self) -> Vec<String> {
+        let before = self.asked.borrow().loads.len();
+        with_host(&self.dom, |host| dom_api::run_media_updates(host));
+        self.asked.borrow().loads[before..]
+            .iter()
+            .map(|(_, load, ..)| load.url.clone())
+            .collect()
+    }
+
+    /// The tasks due by `now`: the events and the promises settled, in
+    /// order.
+    fn run(&mut self, now: f64) -> Vec<String> {
+        crate::run_due(
+            &self.dom,
+            &dom::GlobalRoot::Window(self.window.clone()),
+            now,
+        );
+        let mut events: Vec<String> = self
+            .dom
+            .1
+            .log
+            .borrow_mut()
+            .drain(..)
+            .map(|call| {
+                assert!(call.trusted && !call.bubbles && !call.cancelable);
+                match &*call.target {
+                    "AUDIO" => call.event_type,
+                    target => format!("{} at {target}", call.event_type),
+                }
+            })
+            .collect();
+        events.extend(self.dom.1.frame_hooks.borrow_mut().drain(..));
+        events
+    }
+
+    fn now(&self) -> f64 {
+        self.dom
+            .read(|cx| cx.now_since(Some(self.window.get(cx.gc))))
+    }
+
+    fn tell(&mut self, event: &MediaPlayerEvent) {
+        let player = self.asked.borrow().loads.last().unwrap().1.player;
+        self.dom
+            .mutate(|cx| cx.media_player_event(self.audio.get(cx.gc), player, event));
+    }
+
+    fn all_there(&mut self) {
+        self.tell(&MediaPlayerEvent::Metadata { duration: 4.0 });
+        self.tell(&MediaPlayerEvent::Ready(MediaReadyState::EnoughData));
+    }
+
+    fn play(&mut self, promise: u64) {
+        self.dom
+            .mutate(|cx| cx.play_media(self.audio.get(cx.gc), promise))
+            .unwrap();
+    }
+
+    fn get(&mut self, name: &str) -> Ret {
+        get(&mut self.dom, &self.audio, "HTMLMediaElement", name)
+    }
+
+    fn string(&mut self, name: &str) -> String {
+        self.get(name).string().to_string()
+    }
+
+    /// A `TimeRanges` member's, read through its members.
+    fn ranges(&mut self, name: &str) -> Vec<(f64, f64)> {
+        let Ret::Object(ranges) = self.get(name) else {
+            panic!("{name} is an object");
+        };
+        let ranges = Rc::new(ranges);
+        let Ok(Ret::U32(length)) =
+            object_member(&mut self.dom, &ranges, "TimeRanges", "length", None)
+        else {
+            panic!("a length");
+        };
+        let mut at = |name, index: u32| match object_member(
+            &mut self.dom,
+            &ranges,
+            "TimeRanges",
+            name,
+            Some(index),
+        ) {
+            Ok(Ret::F64(at)) => at,
+            other => panic!("{other:?}"),
+        };
+        let all = (0..length)
+            .map(|index| (at("start", index), at("end", index)))
+            .collect();
+        for name in ["start", "end"] {
+            let error = object_member(&mut self.dom, &ranges, "TimeRanges", name, Some(length))
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "IndexSizeError: The index provided ({length}) is greater than or equal to \
+                     the maximum bound ({length})."
+                )
+            );
+        }
+        all
+    }
+}
+
+/// `object`'s getter `name`, or its method called with `index`.
+fn object_member(
+    dom: &mut TestDom,
+    object: &Rc<ObjectRoot>,
+    interface: &str,
+    name: &str,
+    index: Option<u32>,
+) -> Result<Ret, ApiError> {
+    let (kind, args) = match index {
+        None => (MemberKind::Getter, vec![]),
+        Some(index) => (MemberKind::Method, vec![Arg::Number(f64::from(index))]),
+    };
+    call_on(
+        dom,
+        This::Object(object.clone()),
+        interface,
+        name,
+        kind,
+        &args,
+    )
+    .0
+}
+
+/// The load goes to its document's frame's sink, with where it is from.
+#[test]
+fn a_player_from_the_frames_sink() {
+    let mut page = media_page();
+    page.dom.mutate(|cx| {
+        cx.set_document_referrer_policy(
+            cx.document_of(page.audio.get(cx.gc)),
+            dom::ReferrerPolicy::NoReferrer,
+        );
+    });
+    page.attribute("src", "a.wav");
+    assert_eq!(page.update(), ["https://example.test/dir/a.wav"]);
+    let (frame, load, request_origin, origin) = page.asked.borrow_mut().loads.pop().unwrap();
+    assert_eq!(frame, page.frame);
+    assert_eq!(request_origin.as_deref(), Some("https://example.test"));
+    assert_eq!(
+        origin.document_url.as_deref(),
+        Some("https://example.test/dir/page")
+    );
+    assert_eq!(
+        origin.referrer.as_deref(),
+        Some("https://example.test/dir/page")
+    );
+    assert_eq!(origin.referrer_policy, dom::ReferrerPolicy::NoReferrer);
+    assert_eq!(
+        origin.frame_token,
+        Some(dom_api::DevToolsFrameToken([7; 16]).to_string())
+    );
+    assert!(!origin.upgrade_if_insecure && !load.upgrade_if_insecure);
+    // It took the player it was given.
+    page.asked
+        .borrow_mut()
+        .loads
+        .push((frame, load, None, origin));
+    page.tell(&MediaPlayerEvent::Metadata { duration: 4.0 });
+    assert!(matches!(page.get("readyState"), Ret::U32(1)));
+    // One that isn't secure is asked for as if it were, wherever it leads.
+    page.dom.mutate(|cx| {
+        let document = cx.document_of(page.audio.get(cx.gc));
+        cx.set_document_prohibits_mixed_security_contexts(document, true);
+    });
+    page.attribute("src", "http://other.test/b.wav");
+    assert_eq!(page.update(), ["https://other.test/b.wav"]);
+    assert!(
+        page.asked
+            .borrow()
+            .loads
+            .last()
+            .unwrap()
+            .3
+            .upgrade_if_insecure
+    );
+}
+
+/// No player from the sink, or no sink: the load fails.
+#[test]
+fn no_player_from_the_sink() {
+    let mut page = media_page();
+    page.asked.borrow_mut().refuses = true;
+    page.attribute("src", "a.wav");
+    page.update();
+    assert_eq!(page.run(0.0), ["loadstart", "error"]);
+
+    page.dom
+        .1
+        .frames
+        .borrow_mut()
+        .local_root_data_mut(page.frame)
+        .unwrap()
+        .load_sink = None;
+    page.attribute("src", "b.wav");
+    assert!(page.update().is_empty());
+    assert_eq!(page.run(0.0), ["loadstart", "error"]);
+}
+
+#[test]
+fn a_source_by_the_viewport_and_the_type() {
+    let mut page = media_page();
+    for attributes in [
+        [("src", "wide.wav"), ("media", "(min-width: 900px)")],
+        [("src", "a.ogg"), ("type", "audio/ogg")],
+        [("src", "a.x"), ("type", "nothing")],
+        [("src", "a.wav"), ("type", "audio/wav; codecs=\"2\"")],
+        [
+            ("src", "b.x"),
+            ("type", "application/octet-stream; codecs=1"),
+        ],
+        [("src", "a.bin"), ("type", "application/octet-stream")],
+        [("src", "b.wav"), ("media", " ")],
+        [("src", "c.wav"), ("media", "(max-width: 800px)")],
+        [("src", "d.wav"), ("type", "Audio/WAV; codecs=\"1\"")],
+    ] {
+        page.source(&attributes);
+    }
+    let mut loaded = Vec::new();
+    loop {
+        let urls = page.update();
+        if urls.is_empty() {
+            break;
+        }
+        loaded.extend(urls);
+        page.tell(&MediaPlayerEvent::Failed(MediaFailure {
+            network: false,
+            message: String::new(),
+            opaque: false,
+        }));
+    }
+    assert_eq!(
+        loaded,
+        ["a.bin", "b.wav", "c.wav", "d.wav"].map(|name| format!("https://example.test/dir/{name}"))
+    );
+    let mut expected = vec!["loadstart"];
+    expected.extend(["error at SOURCE"; 9]);
+    assert_eq!(page.run(0.0), expected);
+}
+
+#[test]
+fn promises_settled_as_chrome_says() {
+    let mut page = media_page();
+    page.attribute("src", "a.wav");
+    page.update();
+    page.play(1);
+    page.all_there();
+    assert_eq!(
+        page.run(0.0),
+        [
+            "loadstart",
+            "play",
+            "loadedmetadata",
+            "playing",
+            "settle [1]"
+        ]
+    );
+    // By `load()`: before it returns.
+    page.play(2);
+    page.dom.mutate(|cx| cx.load_media(page.audio.get(cx.gc)));
+    page.play(3);
+    page.dom.mutate(|cx| cx.load_media(page.audio.get(cx.gc)));
+    with_host(&page.dom, |host| dom_api::settle_plays(host));
+    let settled: Vec<String> = page.dom.1.frame_hooks.borrow_mut().drain(..).collect();
+    assert_eq!(
+        settled,
+        [
+            "settle [2]",
+            "settle [3] AbortError: The play() request was interrupted by a new load request. \
+             https://goo.gl/LdLk22",
+        ]
+    );
+    page.run(0.0);
+
+    let audio = page.audio.clone();
+    page.update();
+    page.play(4);
+    page.dom.mutate(|cx| cx.pause_media(audio.get(cx.gc)));
+    assert_eq!(
+        page.run(0.0).last().unwrap(),
+        "settle [4] AbortError: The play() request was interrupted by a call to pause(). \
+         https://goo.gl/LdLk22"
+    );
+    page.play(5);
+    page.dom.mutate(|cx| cx.remove(audio.get(cx.gc)));
+    page.update();
+    assert_eq!(
+        page.run(0.0).last().unwrap(),
+        "settle [5] AbortError: The play() request was interrupted because the media was removed \
+         from the document. https://goo.gl/LdLk22"
+    );
+    page.play(6);
+    page.tell(&MediaPlayerEvent::Metadata { duration: 4.0 });
+    page.tell(&MediaPlayerEvent::Ended);
+    assert_eq!(
+        page.run(0.0).last().unwrap(),
+        "settle [6] AbortError: The play() request was interrupted by end of playback. \
+         https://goo.gl/LdLk22"
+    );
+    page.attribute("src", "b.wav");
+    page.update();
+    page.play(7);
+    page.tell(&MediaPlayerEvent::Failed(MediaFailure {
+        network: true,
+        message: String::new(),
+        opaque: false,
+    }));
+    assert_eq!(
+        page.run(0.0).last().unwrap(),
+        "settle [7] NotSupportedError: Failed to load because no supported source was found."
+    );
+}
+
+/// A window that goes takes the promises that wait with it, and those of
+/// elements collected since.
+#[test]
+fn promises_forgotten_with_their_window() {
+    let mut page = media_page();
+    let document = page.dom.mutate(|cx| {
+        let document = cx.window_document(page.window.get(cx.gc));
+        cx.root(document)
+    });
+    page.play(1);
+    page.dom.mutate(|cx| {
+        let other = cx.create_element(document.get(cx.gc), dom::QualName::html("audio"));
+        cx.play_media(other, 2).unwrap();
+    });
+    page.dom.0.borrow_mut().collect();
+    page.dom.1.frame_hooks.borrow_mut().clear();
+    with_host(&page.dom, |host| {
+        dom_api::destroy_local_root(host, page.frame);
+    });
+    assert!(
+        page.dom
+            .1
+            .frame_hooks
+            .borrow()
+            .contains(&"forget [1, 2]".to_owned())
+    );
+    page.dom.mutate(|cx| {
+        assert_eq!(cx.take_waiting_plays(document.get(cx.gc)), [0; 0]);
+    });
+}
+
+/// `progress` as more comes, every 350 ms, and `stalled` once after 3 s of
+/// nothing.
+#[test]
+fn progress_and_stalled() {
+    let mut page = media_page();
+    page.attribute("src", "a.wav");
+    page.update();
+    assert_eq!(page.run(0.0), ["loadstart"]);
+    // The timers count from their own times.
+    let begun = page.now();
+    let came = page.asked.borrow().came.clone();
+    came.set(true);
+    assert_eq!(page.run(begun + 340.0), [""; 0]);
+    assert_eq!(page.run(begun + 351.0), ["progress"]);
+    assert_eq!(page.run(begun + 2900.0), [""; 0]);
+    assert!(page.dom.read(|cx| {
+        let audio = page.audio.get(cx.gc);
+        cx.load_event_delayed(cx.document_of(audio))
+    }));
+    assert_eq!(page.run(begun + 8000.0), ["stalled"]);
+    assert!(!page.dom.read(|cx| {
+        let audio = page.audio.get(cx.gc);
+        cx.load_event_delayed(cx.document_of(audio))
+    }));
+    // Nor again, till something has come.
+    assert_eq!(page.run(begun + 8400.0), [""; 0]);
+    came.set(true);
+    assert_eq!(page.run(begun + 8800.0), ["progress"]);
+    assert_eq!(page.run(begun + 11000.0), [""; 0]);
+    assert_eq!(page.run(begun + 16000.0), ["stalled"]);
+    // No more is to come.
+    page.tell(&MediaPlayerEvent::Loading(false));
+    assert_eq!(page.run(begun + 30000.0), ["suspend"]);
+    // Then more is.
+    page.tell(&MediaPlayerEvent::Loading(true));
+    came.set(true);
+    assert_eq!(page.run(begun + 60000.0), ["progress"]);
+    assert_eq!(page.run(begun + 64000.0), ["stalled"]);
+}
+
+/// `timeupdate` every 250 ms as it plays, if it goes on.
+#[test]
+fn time_updates() {
+    let mut page = media_page();
+    page.attribute("src", "a.wav");
+    page.update();
+    page.all_there();
+    page.tell(&MediaPlayerEvent::Loading(false));
+    page.play(1);
+    page.run(0.0);
+    let begun = page.now();
+    let position = page.asked.borrow().position.clone();
+    assert_eq!(page.run(begun + 251.0), [""; 0]);
+    position.set(0.3);
+    assert_eq!(page.run(begun + 490.0), [""; 0]);
+    assert_eq!(page.run(begun + 501.0), ["timeupdate"]);
+    assert_eq!(page.run(begun + 751.0), [""; 0]);
+    position.set(0.8);
+    assert_eq!(page.run(begun + 1001.0), ["timeupdate"]);
+    // Not once it pauses.
+    let audio = page.audio.clone();
+    page.dom.mutate(|cx| cx.pause_media(audio.get(cx.gc)));
+    assert_eq!(page.run(begun + 1002.0), ["timeupdate", "pause"]);
+    position.set(0.9);
+    assert_eq!(page.run(begun + 5000.0), [""; 0]);
+}
+
+#[test]
+fn members() {
+    let mut page = media_page();
+    assert!(matches!(page.get("error"), Ret::Null));
+    assert!(matches!(page.get("networkState"), Ret::U32(0)));
+    assert!(matches!(page.get("readyState"), Ret::U32(0)));
+    assert_eq!(page.string("currentSrc"), "");
+    assert!(matches!(page.get("duration"), Ret::F64(d) if d.is_nan()));
+    assert!(matches!(page.get("paused"), Ret::Bool(true)));
+    assert!(matches!(page.get("ended"), Ret::Bool(false)));
+    assert!(matches!(page.get("seeking"), Ret::Bool(false)));
+    assert!(page.ranges("buffered").is_empty());
+
+    page.attribute("src", "a.wav");
+    page.update();
+    page.all_there();
+    assert!(matches!(page.get("networkState"), Ret::U32(2)));
+    assert!(matches!(page.get("readyState"), Ret::U32(4)));
+    assert_eq!(page.string("src"), "https://example.test/dir/a.wav");
+    assert_eq!(page.string("currentSrc"), "https://example.test/dir/a.wav");
+    assert!(matches!(page.get("duration"), Ret::F64(4.0)));
+    assert_eq!(page.ranges("buffered"), [(0.0, 1.5), (2.0, 4.0)]);
+    assert!(page.ranges("seekable").is_empty());
+    assert!(page.ranges("played").is_empty());
+    page.play(1);
+    assert!(matches!(page.get("paused"), Ret::Bool(false)));
+    page.update();
+    page.asked.borrow().position.set(1.25);
+    assert!(matches!(page.get("currentTime"), Ret::F64(1.25)));
+    assert_eq!(page.ranges("played"), [(0.0, 1.25)]);
+    let audio = page.audio.clone();
+    method(&mut page.dom, &audio, "HTMLMediaElement", "pause", &[]).unwrap();
+    assert!(matches!(page.get("paused"), Ret::Bool(true)));
+    method(&mut page.dom, &audio, "HTMLMediaElement", "load", &[]).unwrap();
+    assert!(matches!(page.get("networkState"), Ret::U32(3)));
+}
+
+#[test]
+fn volume_muted_and_current_time() {
+    let mut page = media_page();
+    let audio = page.audio.clone();
+    let mut set = |name, value| set(&mut page.dom, &audio, "HTMLMediaElement", name, value);
+    for (volume, said) in [(1.5, "1.5"), (-0.25, "-0.25")] {
+        assert_eq!(
+            set("volume", Arg::Number(volume)).unwrap_err().to_string(),
+            format!("IndexSizeError: The volume provided ({said}) is outside the range [0, 1].")
+        );
+    }
+    set("volume", Arg::Number(0.0)).unwrap();
+    set("volume", Arg::Number(0.75)).unwrap();
+    set("muted", Arg::Bool(true)).unwrap();
+    set("currentTime", Arg::Number(2.0)).unwrap();
+    assert!(matches!(page.get("volume"), Ret::F64(0.75)));
+    assert!(matches!(page.get("muted"), Ret::Bool(true)));
+    assert!(matches!(page.get("defaultMuted"), Ret::Bool(false)));
+    assert!(matches!(page.get("currentTime"), Ret::F64(2.0)));
+}
+
+#[test]
+fn preload_as_it_is_read() {
+    let mut page = media_page();
+    assert_eq!(page.string("preload"), "metadata");
+    for (value, read) in [
+        ("NONE", "none"),
+        ("metadata", "metadata"),
+        ("Auto", "auto"),
+        ("", "auto"),
+        ("what", "metadata"),
+    ] {
+        page.attribute("preload", value);
+        assert_eq!(page.string("preload"), read, "{value:?}");
+    }
+}
+
+#[test]
+fn can_play_type() {
+    let mut page = media_page();
+    let audio = page.audio.clone();
+    for (of_type, answer) in [
+        ("audio/mpeg", "probably"),
+        ("AUDIO/WAV", "maybe"),
+        ("audio/wav; codecs=1", "probably"),
+        ("audio/wav; codecs=\"vorbis\"", ""),
+        ("audio/ogg", ""),
+        ("application/octet-stream", ""),
+        ("audio", ""),
+        ("", ""),
+    ] {
+        let answered = method(
+            &mut page.dom,
+            &audio,
+            "HTMLMediaElement",
+            "canPlayType",
+            &[Arg::Str(of_type)],
+        )
+        .unwrap();
+        assert_eq!(answered.string().to_string(), answer, "{of_type:?}");
+    }
+}
+
+#[test]
+fn an_error_through_its_members() {
+    let mut page = media_page();
+    page.attribute("src", "a.wav");
+    page.update();
+    page.tell(&MediaPlayerEvent::Failed(MediaFailure {
+        network: false,
+        message: "DEMUXER_ERROR".into(),
+        opaque: false,
+    }));
+    let Ret::Object(error) = page.get("error") else {
+        panic!("an error");
+    };
+    let error = Rc::new(error);
+    let mut read = |name| object_member(&mut page.dom, &error, "MediaError", name, None).unwrap();
+    assert!(matches!(read("code"), Ret::U32(4)));
+    assert_eq!(read("message").string().to_string(), "DEMUXER_ERROR");
+}

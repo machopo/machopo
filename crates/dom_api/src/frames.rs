@@ -1383,6 +1383,45 @@ impl<E: FrameEngine> Frames<E> {
         }
     }
 
+    /// The players of the media elements' loads that are queued, each made
+    /// by the load sink of its document's frame's local root. One whose
+    /// document no frame here shows (any more) fails, as one the sink makes
+    /// no player for.
+    pub fn send_media_loads(&mut self, dom: &mut Dom) {
+        for load in dom.take_media_loads() {
+            let player = self.create_media_player(dom, &load);
+            dom.mutate(|cx| cx.media_player_made(&load, player));
+        }
+    }
+
+    fn create_media_player(
+        &mut self,
+        dom: &Dom,
+        load: &dom::MediaLoad,
+    ) -> Option<Box<dyn dom::MediaPlayer>> {
+        let shown = self.of_document(dom, load.document)?;
+        let (frame, document) = (shown.id, shown.document.clone());
+        let root = self.local_root_of(dom, frame)?;
+        let token = self.devtools_token(dom, frame);
+        let (mut origin, request_origin) = crate::engine::load_origin(
+            dom,
+            load.document,
+            token.map(|token| token.to_string()),
+            Some(&document),
+            &dom::LoadInitiator::Element(load.element),
+        );
+        origin.referrer = dom.read(|cx| {
+            let document = cx.node_by_id(load.document)?;
+            crate::fetch::document_referrer_url(cx, document)
+        });
+        origin.referrer_policy = load.referrer_policy;
+        origin.upgrade_if_insecure = load.upgrade_if_insecure;
+        self.local_root_data_mut(root)?
+            .load_sink
+            .as_mut()?
+            .create_media_player(frame, load, request_origin.as_deref(), &origin)
+    }
+
     /// The scripts queued to fetch for local root `root`'s frames'
     /// documents, sent through `root`'s load sink; those of the other
     /// local roots' stay queued.

@@ -93,6 +93,7 @@ mod intersection;
 mod language;
 mod link_sheet;
 mod lists;
+mod media;
 mod media_query;
 mod message;
 mod message_pipe;
@@ -267,6 +268,11 @@ pub use link_sheet::SentSheet;
 pub use lists::{
     CssStyleDeclaration, DeclarationOwner, DomImplementation, DomMatrix, DomPoint, DomQuad,
     DomRect, DomRectList, DomStringMap, DomTokenList, NodeList, StyleTarget,
+};
+pub use media::{
+    DueMediaTask, MediaError, MediaFailure, MediaLoad, MediaNetworkState, MediaPlayer,
+    MediaPlayerEvent, MediaPreload, MediaReadyState, MediaSupport, PlayError, SettledPlays,
+    TimeRanges,
 };
 pub use message::{
     ForwardedMessage, MessageChannel, MessageEventData, MessageEventInit, MessagePort,
@@ -854,9 +860,9 @@ pub struct DocumentData {
     /// Discarded: its browsing context went (`frame`).
     pub(crate) discarded: Cell<bool>,
     /// Its sandbox flags, as its host committed them (`frame`'s
-    /// `set_sandbox`): bits the DOM keeps and doesn't read (the one that
-    /// makes its origin a new opaque one is told as its origin is
-    /// decided).
+    /// `set_sandbox`): bits the DOM keeps for its users, and reads only for
+    /// whether media may play by itself (`media`). (The one that makes its
+    /// origin a new opaque one is told as its origin is decided.)
     pub(crate) sandbox_flags: Cell<u32>,
     /// Whether this document's agent cluster is origin-keyed
     /// (`window.originAgentCluster`; Blink's
@@ -1383,6 +1389,9 @@ struct Changes {
     images: std::cell::RefCell<image::ImageCache>,
     /// The `<img>`s whose image data's microtask is queued (`image`).
     image_updates: Cell<Option<Persistent<HeapVector<Node>>>>,
+    /// The media elements whose microtask is due, and the loads they ask
+    /// for (`media`).
+    media: media::MediaChanges,
     /// Intersection observers made, targets observed or unobserved
     /// (`intersection`'s `intersection_version`).
     intersection_version: Cell<u64>,
@@ -1537,6 +1546,12 @@ impl Microtasks {
     /// to script (`Cx::queue_script`, `Cx::queue_parser_script`,
     /// `Cx::queue_module_fetch`).
     pub(crate) const SCRIPTS: u16 = 1 << 10;
+    /// HTML's steps of the media elements for once "a stable state" is
+    /// reached (`Cx::take_media_updates`).
+    pub(crate) const MEDIA: u16 = 1 << 11;
+    /// Not a microtask: `play()`s' promises settled at once, before the call
+    /// returns (`Cx::take_settled_plays`).
+    pub(crate) const PLAYS: u16 = 1 << 12;
 
     #[inline]
     pub fn is_empty(self) -> bool {
@@ -1585,6 +1600,14 @@ impl Microtasks {
 
     pub fn scripts(self) -> bool {
         self.0 & Self::SCRIPTS != 0
+    }
+
+    pub fn media(self) -> bool {
+        self.0 & Self::MEDIA != 0
+    }
+
+    pub fn plays(self) -> bool {
+        self.0 & Self::PLAYS != 0
     }
 
     /// Combines two `Microtasks` bitsets.
@@ -3185,6 +3208,7 @@ impl<'gc> Cx<'_, 'gc> {
                 }
                 self.adopt_attr_nodes(at, frame.document);
                 self.image_adopted(at);
+                self.media_adopted(at);
                 self.link_adopted(at);
                 if let Some(content) = self.template_content(at) {
                     let tpl_old = self.document_of(content);

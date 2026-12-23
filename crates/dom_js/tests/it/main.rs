@@ -63,6 +63,7 @@ mod intersection_observers;
 mod json_css_modules;
 mod links;
 mod markup;
+mod media_elements;
 mod media_queries;
 mod messages;
 mod multi_local_root;

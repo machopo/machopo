@@ -40,6 +40,8 @@ html.workspace = true
 # Grapheme clusters, which typing deletes and moves by.
 icu_segmenter.workspace = true
 style.workspace = true
+# Which types `canPlayType()` says can be played.
+media.workspace = true
 # Fetch's header list's algorithms and what a guard forbids.
 protocol.workspace = true
 # Public suffix checks for `document.domain` setter (`site::registrable_domain`).

@@ -1590,6 +1590,7 @@ dependencies = [
  "gfx",
  "html",
  "icu_segmenter",
+ "media",
  "protocol",
  "serde",
  "serde_json",

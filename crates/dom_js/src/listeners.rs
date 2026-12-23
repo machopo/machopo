@@ -676,6 +676,11 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         crate::frames::send_all_image_fetches(self.scope.state_mut().0);
     }
 
+    fn send_media_loads(&mut self) {
+        let (state, _) = self.scope.state_mut();
+        state.frames.send_media_loads(&mut state.dom);
+    }
+
     fn perform_microtask_checkpoint(&mut self) {
         perform_microtask_checkpoint(self.scope);
     }

@@ -379,6 +379,8 @@ pub enum ObjectRef<'gc> {
     DomStringMap(Gc<'gc, DomStringMap>),
     ValidityState(Gc<'gc, crate::ValidityState>),
     PermissionsPolicy(Gc<'gc, crate::PermissionsPolicy>),
+    MediaError(Gc<'gc, crate::MediaError>),
+    TimeRanges(Gc<'gc, crate::TimeRanges>),
     NamedNodeMap(Gc<'gc, crate::NamedNodeMap>),
     DomParser(Gc<'gc, crate::DomParser>),
     XmlSerializer(Gc<'gc, crate::XmlSerializer>),
@@ -485,6 +487,8 @@ impl<'gc> ObjectRef<'gc> {
             Self::DomStringMap(object) => object.erase(),
             Self::ValidityState(object) => object.erase(),
             Self::PermissionsPolicy(object) => object.erase(),
+            Self::MediaError(object) => object.erase(),
+            Self::TimeRanges(object) => object.erase(),
             Self::NamedNodeMap(object) => object.erase(),
             Self::DomParser(object) => object.erase(),
             Self::XmlSerializer(object) => object.erase(),
@@ -1146,6 +1150,18 @@ impl<'gc> From<Gc<'gc, crate::PermissionsPolicy>> for ObjectRef<'gc> {
     }
 }
 
+impl<'gc> From<Gc<'gc, crate::MediaError>> for ObjectRef<'gc> {
+    fn from(error: Gc<'gc, crate::MediaError>) -> Self {
+        Self::MediaError(error)
+    }
+}
+
+impl<'gc> From<Gc<'gc, crate::TimeRanges>> for ObjectRef<'gc> {
+    fn from(ranges: Gc<'gc, crate::TimeRanges>) -> Self {
+        Self::TimeRanges(ranges)
+    }
+}
+
 /// A root of an `ObjectRef`, kept past the operation (`Cx::root_object`).
 #[derive(Debug)]
 pub enum ObjectRoot {
@@ -1194,6 +1210,8 @@ pub enum ObjectRoot {
     DomStringMap(Persistent<DomStringMap>),
     ValidityState(Persistent<crate::ValidityState>),
     PermissionsPolicy(Persistent<crate::PermissionsPolicy>),
+    MediaError(Persistent<crate::MediaError>),
+    TimeRanges(Persistent<crate::TimeRanges>),
     NamedNodeMap(Persistent<crate::NamedNodeMap>),
     DomParser(Persistent<crate::DomParser>),
     XmlSerializer(Persistent<crate::XmlSerializer>),
@@ -1303,6 +1321,8 @@ impl ObjectRoot {
             Self::DomStringMap(root) => ObjectRef::DomStringMap(root.get(cx)),
             Self::ValidityState(root) => ObjectRef::ValidityState(root.get(cx)),
             Self::PermissionsPolicy(root) => ObjectRef::PermissionsPolicy(root.get(cx)),
+            Self::MediaError(root) => ObjectRef::MediaError(root.get(cx)),
+            Self::TimeRanges(root) => ObjectRef::TimeRanges(root.get(cx)),
             Self::NamedNodeMap(root) => ObjectRef::NamedNodeMap(root.get(cx)),
             Self::DomParser(root) => ObjectRef::DomParser(root.get(cx)),
             Self::XmlSerializer(root) => ObjectRef::XmlSerializer(root.get(cx)),
@@ -2752,6 +2772,8 @@ impl<'gc> Cx<'_, 'gc> {
             ObjectRef::DomStringMap(map) => self.string_map_wrapper_edge(map),
             ObjectRef::ValidityState(state) => self.validity_state_wrapper_edge(state),
             ObjectRef::PermissionsPolicy(policy) => self.permissions_policy_wrapper_edge(policy),
+            ObjectRef::MediaError(error) => self.media_error_wrapper_edge(error),
+            ObjectRef::TimeRanges(ranges) => self.time_ranges_wrapper_edge(ranges),
             ObjectRef::NamedNodeMap(map) => self.attribute_map_wrapper_edge(map),
             ObjectRef::DomParser(parser) => self.dom_parser_wrapper_edge(parser),
             ObjectRef::XmlSerializer(serializer) => self.xml_serializer_wrapper_edge(serializer),
@@ -2933,6 +2955,10 @@ impl<'gc> Cx<'_, 'gc> {
             }
             ObjectRef::PermissionsPolicy(policy) => {
                 ObjectRoot::PermissionsPolicy(Persistent::new(self.gc, policy))
+            }
+            ObjectRef::MediaError(error) => ObjectRoot::MediaError(Persistent::new(self.gc, error)),
+            ObjectRef::TimeRanges(ranges) => {
+                ObjectRoot::TimeRanges(Persistent::new(self.gc, ranges))
             }
             ObjectRef::NamedNodeMap(map) => ObjectRoot::NamedNodeMap(Persistent::new(self.gc, map)),
             ObjectRef::DomParser(parser) => ObjectRoot::DomParser(Persistent::new(self.gc, parser)),

@@ -386,8 +386,9 @@ fn an_iframes_policy_sent_goes_with_its_frame() {
 }
 
 /// A window that goes leaves no promise of its own pending in the engine:
-/// a `whenDefined` of a name never defined, as its frame navigates away,
-/// its iframe is removed or its local root goes. A promise asked after of
+/// a `whenDefined` of a name never defined, a `play()` of an `<audio>` with
+/// nothing to play, as its frame navigates away, its iframe is removed or
+/// its local root goes. A promise asked after of
 /// its registry, still held, is kept, and stays.
 #[test]
 fn a_window_gone_leaves_no_pending_promise() {
@@ -400,9 +401,14 @@ fn a_window_gone_leaves_no_pending_promise() {
          var g = document.body.appendChild(document.createElement('iframe'));
          var held = g.contentWindow.customElements;
          held.whenDefined('x-never');
+         new f.contentWindow.Audio().play();
+         new g.contentWindow.Audio().play();
+         new Audio().play();
          f.src = 'https://other.test/';",
     );
-    assert_eq!(engine.pending_promises(), before + 2);
+    // The page's own stays till the page goes.
+    let before = before + 1;
+    assert_eq!(engine.pending_promises(), before + 4);
     let frame = crate::child_frames(&mut engine)[0];
     drop(
         engine
@@ -413,7 +419,7 @@ fn a_window_gone_leaves_no_pending_promise() {
     run(&mut engine, "g.remove();");
     assert_eq!(
         (navigated_from, engine.pending_promises()),
-        (before + 1, before),
+        (before + 2, before),
         "navigated from, then removed"
     );
     run(
@@ -428,7 +434,7 @@ fn a_window_gone_leaves_no_pending_promise() {
     drop(engine.destroy_local_root(top));
     assert_eq!(
         engine.pending_promises(),
-        before + 1,
+        before,
         "its local root gone, but for the one asked of a window gone"
     );
 }

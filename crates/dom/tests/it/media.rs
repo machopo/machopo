@@ -1,0 +1,1428 @@
+//! A media element's algorithms, with a player the test makes: what it
+//! loads (`src`, `<source>`s, `preload`) and what is refused, what it is
+//! told of a player and what it tells in turn (events and `play()`'s
+//! promises, each in a task), playing, pausing and the end, what its
+//! document's load event waits for, its document's change and end, and what
+//! keeps it from being collected.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use dom::{
+    Cx, Dom, DueMediaTask, ElementTaskKind, MediaFailure, MediaLoad, MediaNetworkState,
+    MediaPlayer, MediaPlayerEvent, MediaPreload, MediaReadyState, MediaSupport, NodeRef, NodeRoot,
+    PlayError, QualName, SettledPlays, names,
+};
+use site::csp::{Delivery, Disposition, Policy, SelfSource};
+
+/// What a player was told, and what it says.
+#[derive(Default)]
+struct Told {
+    log: RefCell<Vec<String>>,
+    position: Cell<f64>,
+    came: Cell<bool>,
+}
+
+struct Player(Rc<Told>);
+
+impl Player {
+    fn told(&self, what: String) {
+        self.0.log.borrow_mut().push(what);
+    }
+}
+
+impl MediaPlayer for Player {
+    fn play(&self) {
+        self.told("play".into());
+    }
+    fn pause(&self) {
+        self.told("pause".into());
+    }
+    fn set_volume(&self, volume: f64) {
+        self.told(format!("volume {volume}"));
+    }
+    fn set_preload(&self, preload: MediaPreload) {
+        self.told(format!("{preload:?}"));
+    }
+    fn position(&self) -> f64 {
+        self.0.position.get()
+    }
+    fn buffered(&self) -> Vec<(f64, f64)> {
+        vec![(0.0, 4.0)]
+    }
+    fn take_progress(&self) -> bool {
+        self.0.came.take()
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.told("gone".into());
+    }
+}
+
+struct Page {
+    document: NodeRoot,
+    element: NodeRoot,
+    /// After its roots.
+    dom: Dom,
+}
+
+const AT: &str = "https://example.test/";
+
+fn window_document<'gc>(cx: &Cx<'_, 'gc>) -> NodeRef<'gc> {
+    let document = cx.create_document(true);
+    cx.create_window(document);
+    cx.set_document_url(document, AT);
+    document
+}
+
+/// A page with an `<audio>` that has `attributes`, in no tree.
+fn page(attributes: &[(&str, &str)]) -> Page {
+    let mut dom = crate::run::dom();
+    let (document, element) = dom.mutate(|cx| {
+        let document = window_document(cx);
+        let element = cx.create_element(document, QualName::html("audio"));
+        for (name, value) in attributes {
+            cx.set_attribute(element, name, value);
+        }
+        (cx.root(document), cx.root(element))
+    });
+    Page {
+        document,
+        element,
+        dom,
+    }
+}
+
+impl Page {
+    fn on<R>(&mut self, f: impl for<'gc> FnOnce(&Cx<'_, 'gc>, NodeRef<'gc>) -> R) -> R {
+        let element = self.element.clone();
+        self.dom.mutate(|cx| f(cx, element.get(cx.gc)))
+    }
+
+    /// The microtask: what it is to load. A media query of "no" doesn't
+    /// match, and neither a type of "no" nor an empty one plays.
+    fn update(&mut self) -> Vec<MediaLoad> {
+        self.dom.mutate(|cx| {
+            let support = MediaSupport {
+                matches: &|_, query| query != "no",
+                plays: &|of_type| !matches!(of_type, "no" | ""),
+            };
+            for element in cx.take_media_updates() {
+                cx.run_media_update(element, &support);
+            }
+        });
+        self.dom.take_media_loads()
+    }
+
+    /// The tasks queued so far, run: the events (a `<source>`'s with its
+    /// `src`) and the promises settled.
+    fn tasks(&mut self) -> Vec<String> {
+        let (document, element) = (self.document.clone(), self.element.clone());
+        self.dom.mutate(|cx| {
+            let element = element.get(cx.gc);
+            let window = cx.window_of(document.get(cx.gc)).expect("a window");
+            crate::run::take_element_tasks(cx, &[cx.window_context(window)])
+                .into_iter()
+                .filter_map(|(target, kind, _)| {
+                    let number = match kind {
+                        ElementTaskKind::Media(number) => number,
+                        ElementTaskKind::SecurityPolicyViolation(values) => {
+                            return Some(format!("violation {}", values.blocked_uri));
+                        }
+                        kind => panic!("{kind:?}"),
+                    };
+                    assert!(elise::Gc::ptr_eq(target.unwrap(), element));
+                    Some(match cx.take_media_task(element, number)? {
+                        DueMediaTask::Fire(at, event) if elise::Gc::ptr_eq(at, element) => {
+                            names::get(event).to_string()
+                        }
+                        DueMediaTask::Fire(at, event) => format!(
+                            "{} at {}",
+                            names::get(event),
+                            cx.attribute_value(at, "src")
+                                .map_or("-".into(), |src| src.borrow().to_str().into_owned())
+                        ),
+                        DueMediaTask::Settle(plays) => settled(&plays),
+                    })
+                })
+                .collect()
+        })
+    }
+
+    /// The first load asked for, with a player made for it.
+    fn player(&mut self) -> (u64, Rc<Told>) {
+        let loads = self.update();
+        assert_eq!(loads.len(), 1, "{loads:?}");
+        self.make(&loads[0])
+    }
+
+    fn make(&mut self, load: &MediaLoad) -> (u64, Rc<Told>) {
+        let told = Rc::<Told>::default();
+        let player = Player(told.clone());
+        self.dom
+            .mutate(|cx| cx.media_player_made(load, Some(Box::new(player))));
+        (load.player, told)
+    }
+
+    fn tell(&mut self, player: u64, event: MediaPlayerEvent) {
+        self.on(|cx, element| cx.media_player_event(element, player, &event));
+    }
+
+    fn ready(&mut self, player: u64, ready: MediaReadyState) {
+        self.tell(player, MediaPlayerEvent::Ready(ready));
+    }
+
+    /// `player` told that all is there, `seconds` long.
+    fn all_there(&mut self, player: u64, seconds: f64) {
+        self.tell(player, MediaPlayerEvent::Metadata { duration: seconds });
+        self.ready(player, MediaReadyState::CurrentData);
+        self.ready(player, MediaReadyState::EnoughData);
+    }
+
+    fn state(&mut self) -> (MediaNetworkState, MediaReadyState) {
+        self.on(|cx, element| {
+            (
+                cx.media_network_state(element),
+                cx.media_ready_state(element),
+            )
+        })
+    }
+
+    fn delays_load(&self) -> bool {
+        self.dom
+            .read(|cx| cx.load_event_delayed(self.document.get(cx.gc)))
+    }
+
+    fn error(&mut self) -> Option<(u16, String)> {
+        self.on(|cx, element| {
+            cx.media_error(element).map(|error| {
+                (
+                    cx.media_error_code(error),
+                    cx.media_error_message(error).to_owned(),
+                )
+            })
+        })
+    }
+
+    /// `play()`, its promise numbered `promise`.
+    fn play(&mut self, promise: u64) -> Result<(), PlayError> {
+        self.on(|cx, element| cx.play_media(element, promise))
+    }
+}
+
+fn settled(plays: &SettledPlays) -> String {
+    match plays.error {
+        None => format!("resolve {:?}", plays.promises),
+        Some(error) => format!("reject {:?} {error:?}", plays.promises),
+    }
+}
+
+fn log(told: &Told) -> Vec<String> {
+    told.log.take()
+}
+
+fn failure(network: bool, message: &str) -> MediaPlayerEvent {
+    MediaPlayerEvent::Failed(MediaFailure {
+        network,
+        message: message.to_owned(),
+        opaque: false,
+    })
+}
+
+#[test]
+fn an_element_no_one_used() {
+    let mut page = page(&[]);
+    page.on(|cx, element| {
+        assert_eq!(cx.media_network_state(element), MediaNetworkState::Empty);
+        assert_eq!(cx.media_ready_state(element), MediaReadyState::Nothing);
+        assert!(cx.media_error(element).is_none());
+        assert_eq!(cx.media_current_src(element), "");
+        assert!(cx.media_paused(element));
+        assert!(!cx.media_ended(element));
+        assert!(cx.media_duration(element).is_nan());
+        assert_eq!(cx.media_current_time(element), 0.0);
+        assert!(cx.media_buffered(element).is_empty());
+        assert!(cx.media_played(element).is_empty());
+        assert_eq!(cx.media_volume(element), 1.0);
+        assert!(!cx.media_muted(element));
+    });
+    assert!(!page.dom.take_microtasks().media());
+}
+
+/// `src` is loaded once script is done, and everything told in order.
+#[test]
+fn src_from_its_attribute_to_the_end() {
+    let mut page = page(&[("src", "a.wav")]);
+    assert_eq!(
+        page.state(),
+        (MediaNetworkState::NoSource, MediaReadyState::Nothing)
+    );
+    assert!(page.dom.take_microtasks().media());
+    assert!(page.dom.take_media_loads().is_empty());
+    assert!(page.delays_load());
+    let loads = page.update();
+    let (element, document) = page.dom.read(|cx| {
+        (
+            cx.node_id(page.element.get(cx.gc)),
+            cx.node_id(page.document.get(cx.gc)),
+        )
+    });
+    assert_eq!(
+        loads,
+        [MediaLoad {
+            element,
+            player: loads[0].player,
+            document,
+            url: format!("{AT}a.wav"),
+            cors: None,
+            referrer_policy: dom::ReferrerPolicy::StrictOriginWhenCrossOrigin,
+            upgrade_if_insecure: false,
+            preload: MediaPreload::Metadata,
+        }]
+    );
+    assert_eq!(
+        page.on(|cx, element| cx.media_current_src(element)),
+        format!("{AT}a.wav")
+    );
+    assert_eq!(page.state().0, MediaNetworkState::Loading);
+    let (player, told) = page.make(&loads[0]);
+    assert_eq!(log(&told), ["volume 1"]);
+    assert_eq!(page.tasks(), ["loadstart"]);
+    assert_eq!(page.play(1), Ok(()));
+    assert_eq!(page.tasks(), ["play", "waiting"]);
+    assert_eq!(log(&told), ["Metadata"], "nothing to play yet");
+
+    page.tell(player, MediaPlayerEvent::Metadata { duration: 4.0 });
+    assert_eq!(page.tasks(), ["durationchange", "loadedmetadata"]);
+    assert_eq!(page.on(|cx, element| cx.media_duration(element)), 4.0);
+    assert_eq!(log(&told), ["play"], "as soon as there is something");
+    assert!(page.delays_load());
+    page.ready(player, MediaReadyState::CurrentData);
+    assert_eq!(page.tasks(), ["loadeddata"]);
+    assert!(!page.delays_load());
+    page.ready(player, MediaReadyState::FutureData);
+    assert_eq!(page.tasks(), ["canplay", "playing", "resolve [1]"]);
+    page.ready(player, MediaReadyState::EnoughData);
+    assert_eq!(page.tasks(), ["canplaythrough"]);
+
+    told.came.set(true);
+    page.tell(player, MediaPlayerEvent::Loading(false));
+    assert_eq!(page.state().0, MediaNetworkState::Idle);
+    assert_eq!(page.tasks(), ["progress", "suspend"]);
+    page.tell(player, MediaPlayerEvent::Loading(false));
+    assert_eq!(page.tasks(), [""; 0]);
+    // More of it, and then no more.
+    page.tell(player, MediaPlayerEvent::Loading(true));
+    assert_eq!(page.state().0, MediaNetworkState::Loading);
+    assert_eq!(page.tasks(), [""; 0]);
+    page.tell(player, MediaPlayerEvent::Loading(false));
+    assert_eq!(page.tasks(), ["suspend"]);
+
+    // Wherever the player says it is.
+    told.position.set(3.9);
+    page.tell(player, MediaPlayerEvent::Ended);
+    page.on(|cx, element| {
+        assert!(cx.media_ended(element));
+        assert!(cx.media_paused(element));
+        assert_eq!(cx.media_current_time(element), 4.0);
+        assert_eq!(cx.media_played(element), [(0.0, 4.0)]);
+    });
+    assert_eq!(page.tasks(), ["timeupdate", "pause", "ended"]);
+    assert_eq!(log(&told), ["pause"]);
+    // There is nothing after it to play.
+    page.play(2).unwrap();
+    assert_eq!(log(&told), ["Metadata"]);
+}
+
+/// All there at once, in one step.
+#[test]
+fn from_nothing_to_enough() {
+    let mut page = page(&[("src", "a.wav")]);
+    let (player, _) = page.player();
+    page.tasks();
+    assert_eq!(page.play(1), Ok(()));
+    page.tell(player, MediaPlayerEvent::Metadata { duration: 4.0 });
+    page.ready(player, MediaReadyState::EnoughData);
+    assert_eq!(
+        page.tasks(),
+        [
+            "play",
+            "waiting",
+            "durationchange",
+            "loadedmetadata",
+            "loadeddata",
+            "canplay",
+            "playing",
+            "resolve [1]",
+            "canplaythrough",
+        ]
+    );
+}
+
+#[test]
+fn autoplay_begins_once_there_is_enough() {
+    let mut page = page(&[("autoplay", ""), ("src", "a.wav")]);
+    let loads = page.update();
+    assert_eq!(loads[0].preload, MediaPreload::Auto);
+    let (player, told) = page.make(&loads[0]);
+    page.tasks();
+    log(&told);
+    page.tell(player, MediaPlayerEvent::Metadata { duration: 4.0 });
+    page.ready(player, MediaReadyState::FutureData);
+    page.tasks();
+    assert!(page.on(|cx, element| cx.media_paused(element)));
+    page.ready(player, MediaReadyState::EnoughData);
+    assert_eq!(page.tasks(), ["canplaythrough", "play", "playing"]);
+    assert!(!page.on(|cx, element| cx.media_paused(element)));
+    assert_eq!(log(&told), ["play"]);
+    // Not a second time.
+    page.on(|cx, element| cx.pause_media(element));
+    page.ready(player, MediaReadyState::CurrentData);
+    page.ready(player, MediaReadyState::EnoughData);
+    assert!(page.on(|cx, element| cx.media_paused(element)));
+}
+
+/// Script that said what is to be has the last word.
+#[test]
+fn autoplay_not_after_pause() {
+    let mut page = page(&[("autoplay", ""), ("src", "a.wav")]);
+    let (player, _) = page.player();
+    page.on(|cx, element| cx.pause_media(element));
+    page.tasks();
+    page.all_there(player, 4.0);
+    assert!(page.on(|cx, element| cx.media_paused(element)));
+}
+
+#[test]
+fn autoplay_not_in_a_sandbox() {
+    let mut page = page(&[]);
+    page.on(|cx, element| {
+        let flags = site::sandbox::SandboxFlags::AUTOMATIC_FEATURES.bits();
+        cx.set_sandbox(cx.document_of(element), flags, false);
+        cx.set_attribute(element, "autoplay", "");
+        cx.set_attribute(element, "src", "a.wav");
+    });
+    let (player, _) = page.player();
+    page.all_there(player, 4.0);
+    assert!(page.on(|cx, element| cx.media_paused(element)));
+}
+
+#[test]
+fn it_runs_out_and_goes_on() {
+    let mut page = page(&[("src", "a.wav")]);
+    let (player, told) = page.player();
+    page.all_there(player, 4.0);
+    page.play(1).unwrap();
+    assert_eq!(
+        page.tasks()[5..],
+        ["canplaythrough", "play", "playing", "resolve [1]"]
+    );
+    log(&told);
+    told.position.set(1.5);
+    page.ready(player, MediaReadyState::CurrentData);
+    assert_eq!(page.tasks(), ["timeupdate", "waiting"]);
+    assert_eq!(page.on(|cx, element| cx.media_current_time(element)), 1.5);
+    page.ready(player, MediaReadyState::EnoughData);
+    assert_eq!(page.tasks(), ["canplay", "playing", "canplaythrough"]);
+    // The player waits by itself.
+    assert_eq!(log(&told), [""; 0]);
+}
+
+#[test]
+fn play_and_pause_in_turn() {
+    let mut page = page(&[("src", "a.wav")]);
+    let (player, told) = page.player();
+    page.all_there(player, 4.0);
+    page.tasks();
+    log(&told);
+    page.play(1).unwrap();
+    page.play(2).unwrap();
+    assert!(!page.on(|cx, element| cx.media_paused(element)));
+    page.on(|cx, element| cx.pause_media(element));
+    page.on(|cx, element| cx.pause_media(element));
+    assert!(page.on(|cx, element| cx.media_paused(element)));
+    assert_eq!(
+        page.tasks(),
+        [
+            "play",
+            "playing",
+            "resolve [1]",
+            "resolve [2]",
+            "timeupdate",
+            "pause"
+        ]
+    );
+    assert_eq!(log(&told), ["Metadata", "play", "Metadata", "pause"]);
+}
+
+#[test]
+fn pause_rejects_what_waits() {
+    let mut page = page(&[("src", "a.wav")]);
+    let (_, _) = page.player();
+    page.tasks();
+    page.play(1).unwrap();
+    page.play(2).unwrap();
+    page.on(|cx, element| cx.pause_media(element));
+    assert_eq!(
+        page.tasks(),
+        [
+            "play",
+            "waiting",
+            "timeupdate",
+            "pause",
+            "reject [1, 2] Pause"
+        ]
+    );
+}
+
+/// What script reads stays the same till it is done.
+#[test]
+fn the_position_while_script_runs() {
+    let mut page = page(&[("src", "a.wav")]);
+    let (player, told) = page.player();
+    page.all_there(player, 4.0);
+    page.play(1).unwrap();
+    page.update();
+    told.position.set(1.0);
+    page.on(|cx, element| {
+        assert_eq!(cx.media_current_time(element), 1.0);
+        told.position.set(2.0);
+        assert_eq!(cx.media_current_time(element), 1.0);
+    });
+    page.update();
+    assert_eq!(page.on(|cx, element| cx.media_current_time(element)), 2.0);
+    // Never past the end.
+    page.update();
+    told.position.set(5.0);
+    page.on(|cx, element| {
+        assert_eq!(cx.media_current_time(element), 4.0);
+        assert_eq!(cx.media_played(element), [(0.0, 4.0)]);
+    });
+}
+
+/// `currentTime` set before anything is there is where it is to start: it
+/// is what is read, till it would be gone to.
+#[test]
+fn the_position_set() {
+    let mut page = page(&[("src", "a.wav")]);
+    let (player, _) = page.player();
+    page.on(|cx, element| {
+        cx.set_media_current_time(element, 3.0);
+        assert_eq!(cx.media_current_time(element), 3.0);
+    });
+    page.tell(player, MediaPlayerEvent::Metadata { duration: 4.0 });
+    page.on(|cx, element| {
+        assert_eq!(cx.media_current_time(element), 0.0);
+        cx.set_media_current_time(element, 3.0);
+        assert_eq!(cx.media_current_time(element), 0.0);
+        assert_eq!(cx.media_buffered(element), [(0.0, 4.0)]);
+    });
+}
+
+#[test]
+fn the_duration_turns_out_to_be_another() {
+    let mut page = page(&[("src", "a.wav")]);
+    let (player, told) = page.player();
+    page.all_there(player, f64::INFINITY);
+    page.play(1).unwrap();
+    page.tasks();
+    page.update();
+    told.position.set(3.0);
+    page.on(|cx, element| cx.media_current_time(element));
+    page.tell(player, MediaPlayerEvent::Duration(2.5));
+    page.tell(player, MediaPlayerEvent::Duration(2.5));
+    assert_eq!(page.tasks(), ["durationchange"]);
+    page.on(|cx, element| {
+        assert_eq!(cx.media_duration(element), 2.5);
+        assert_eq!(cx.media_current_time(element), 2.5);
+    });
+}
+
+/// How long it is isn't known, so it doesn't end.
+#[test]
+fn no_end_without_a_duration() {
+    let mut page = page(&[("src", "a.wav")]);
+    let (player, _) = page.player();
+    page.all_there(player, f64::INFINITY);
+    page.play(1).unwrap();
+    page.tasks();
+    page.tell(player, MediaPlayerEvent::Ended);
+    assert_eq!(page.tasks(), [""; 0]);
+    assert!(!page.on(|cx, element| cx.media_ended(element)));
+}
+
+#[test]
+fn volume_and_muted() {
+    let mut page = page(&[("src", "a.wav"), ("muted", "")]);
+    let (_, told) = page.player();
+    page.tasks();
+    assert_eq!(log(&told), ["volume 0"]);
+    page.on(|cx, element| {
+        assert!(cx.media_muted(element));
+        cx.set_media_volume(element, 0.5);
+        cx.set_media_volume(element, 0.5);
+        assert_eq!(cx.media_volume(element), 0.5);
+        cx.set_media_muted(element, true);
+    });
+    assert_eq!(page.tasks(), ["volumechange"]);
+    assert_eq!(log(&told), ["volume 0"]);
+    page.on(|cx, element| {
+        cx.set_media_muted(element, false);
+        assert!(!cx.media_muted(element));
+        // Script said: the attribute counts no more.
+        cx.remove_attribute(element, "muted");
+        cx.set_attribute(element, "muted", "");
+        assert!(!cx.media_muted(element));
+    });
+    assert_eq!(page.tasks(), ["volumechange"]);
+    assert_eq!(log(&told), ["volume 0.5"; 3]);
+}
+
+#[test]
+fn the_muted_attribute_till_script_says() {
+    let mut page = page(&[("src", "a.wav")]);
+    let (_, told) = page.player();
+    page.on(|cx, element| {
+        cx.set_attribute(element, "muted", "");
+        assert!(cx.media_muted(element));
+        cx.remove_attribute(element, "muted");
+        assert!(!cx.media_muted(element));
+    });
+    assert_eq!(log(&told), ["volume 1", "volume 0", "volume 1"]);
+    assert_eq!(page.tasks(), ["loadstart"]);
+}
+
+/// `src` set again: what was under way is over.
+#[test]
+fn another_load() {
+    let mut page = page(&[("src", "a.wav")]);
+    let (player, told) = page.player();
+    page.all_there(player, 4.0);
+    page.play(1).unwrap();
+    page.tasks();
+    page.update();
+    told.position.set(2.0);
+    page.play(2).unwrap();
+    assert_eq!(
+        page.on(|cx, element| cx.media_played(element)),
+        [(0.0, 2.0)]
+    );
+    page.on(|cx, element| cx.set_attribute(element, "src", "b.wav"));
+    assert_eq!(log(&told).last().unwrap(), "gone");
+    // The promise that was to resolve does, before the call returns.
+    assert!(page.dom.take_microtasks().plays());
+    assert_eq!(
+        page.on(|cx, _| cx.take_settled_plays())
+            .iter()
+            .map(settled)
+            .collect::<Vec<_>>(),
+        ["resolve [2]"]
+    );
+    page.on(|cx, element| {
+        assert!(cx.media_paused(element));
+        assert!(cx.media_duration(element).is_nan());
+        assert_eq!(cx.media_current_time(element), 0.0);
+        assert!(cx.media_played(element).is_empty());
+    });
+    assert_eq!(
+        page.state(),
+        (MediaNetworkState::NoSource, MediaReadyState::Nothing)
+    );
+    assert_eq!(page.tasks(), ["abort", "emptied", "timeupdate"]);
+    // The player that went has nothing to say.
+    page.tell(player, MediaPlayerEvent::Metadata { duration: 9.0 });
+    assert_eq!(page.state().1, MediaReadyState::Nothing);
+    let loads = page.update();
+    assert_eq!(loads[0].url, format!("{AT}b.wav"));
+    assert_eq!(page.tasks(), ["loadstart"]);
+    // Nor once there is another.
+    let (_, told) = page.make(&loads[0]);
+    page.tell(player, MediaPlayerEvent::Metadata { duration: 9.0 });
+    assert_eq!(page.state().1, MediaReadyState::Nothing);
+    // Taking `src` away does nothing.
+    log(&told);
+    page.on(|cx, element| cx.remove_attribute(element, "src"));
+    assert_eq!(log(&told), [""; 0]);
+    assert!(page.update().is_empty());
+}
+
+/// One that is all there, its document's `load` about to be let go.
+#[test]
+fn another_load_after_all_is_there() {
+    let mut page = page(&[("src", "a.wav")]);
+    let (player, _) = page.player();
+    page.all_there(player, 4.0);
+    page.tell(player, MediaPlayerEvent::Loading(false));
+    page.on(|cx, element| cx.load_media(element));
+    assert_eq!(page.tasks(), ["abort", "emptied"]);
+    assert!(page.delays_load());
+    let (player, _) = page.player();
+    page.all_there(player, 4.0);
+    page.tasks();
+    assert!(!page.delays_load());
+}
+
+/// `pause()` has an element that has loaded nothing choose what to load.
+#[test]
+fn pause_before_anything_is_loaded() {
+    let mut page = page(&[]);
+    page.on(|cx, element| cx.pause_media(element));
+    assert_eq!(page.state().0, MediaNetworkState::NoSource);
+}
+
+/// Where the player is by the time it has stopped, or runs out, isn't told:
+/// a page that looks twice finds it where it was.
+#[test]
+fn the_position_while_it_doesnt_play() {
+    let mut page = page(&[("src", "a.wav")]);
+    let (player, told) = page.player();
+    page.play(1).unwrap();
+    page.all_there(player, 4.0);
+    let position = |page: &mut Page, player_at: f64| {
+        page.update();
+        told.position.set(player_at);
+        page.on(|cx, element| cx.media_current_time(element))
+    };
+    assert_eq!(position(&mut page, 1.0), 1.0);
+    page.ready(player, MediaReadyState::CurrentData);
+    assert_eq!(position(&mut page, 1.5), 1.0);
+    page.ready(player, MediaReadyState::EnoughData);
+    assert_eq!(position(&mut page, 2.0), 2.0);
+    page.on(|cx, element| cx.pause_media(element));
+    assert_eq!(position(&mut page, 2.5), 2.0);
+}
+
+/// Less is there, and then more again.
+#[test]
+fn what_is_told_and_done_once_in_a_load() {
+    let mut page = page(&[("src", "a.wav")]);
+    let (player, _) = page.player();
+    page.play(1).unwrap();
+    page.all_there(player, 4.0);
+    page.tell(player, MediaPlayerEvent::Ended);
+    page.on(|cx, element| cx.set_attribute(element, "autoplay", ""));
+    page.tasks();
+    page.ready(player, MediaReadyState::Metadata);
+    page.ready(player, MediaReadyState::EnoughData);
+    // No `loadeddata`; and no `play`, as it has played.
+    assert_eq!(page.tasks(), ["canplay", "canplaythrough"]);
+}
+
+/// What `play()` waits for is rejected as another load begins, the events
+/// queued never fire.
+#[test]
+fn a_load_while_play_waits() {
+    let mut page = page(&[("src", "a.wav")]);
+    let loads = page.update();
+    page.play(1).unwrap();
+    page.on(|cx, element| cx.load_media(element));
+    assert_eq!(
+        page.on(|cx, _| cx.take_settled_plays())
+            .iter()
+            .map(settled)
+            .collect::<Vec<_>>(),
+        ["reject [1] Load"]
+    );
+    assert_eq!(page.tasks(), ["abort", "emptied"]);
+    // Its player comes too late.
+    let (_, told) = page.make(&loads[0]);
+    assert_eq!(log(&told), ["gone"]);
+}
+
+/// `play()` first, `src` after: nothing was loaded, so it stays playing.
+#[test]
+fn play_before_src() {
+    let mut page = page(&[]);
+    page.play(1).unwrap();
+    assert_eq!(page.state().0, MediaNetworkState::NoSource);
+    assert!(page.update().is_empty());
+    assert_eq!(page.state().0, MediaNetworkState::Empty);
+    assert_eq!(page.tasks(), ["play", "waiting"]);
+    assert!(!page.delays_load());
+    page.on(|cx, element| cx.set_attribute(element, "src", "a.wav"));
+    assert!(!page.on(|cx, element| cx.media_paused(element)));
+    let (player, _) = page.player();
+    page.all_there(player, 4.0);
+    assert!(page.tasks().contains(&"resolve [1]".to_owned()));
+}
+
+#[test]
+fn a_file_that_cant_be_played() {
+    for (event, message) in [
+        (failure(false, ""), "MEDIA_ELEMENT_ERROR: Format error"),
+        (failure(true, ""), "MEDIA_ELEMENT_ERROR: Network error"),
+        (failure(false, "404: Not Found"), "404: Not Found"),
+        (
+            MediaPlayerEvent::Failed(MediaFailure {
+                network: true,
+                message: "why".into(),
+                opaque: true,
+            }),
+            "",
+        ),
+    ] {
+        let mut page = page(&[("src", "a.wav")]);
+        let (player, told) = page.player();
+        page.play(1).unwrap();
+        page.tasks();
+        page.tell(player, event);
+        assert_eq!(
+            page.state(),
+            (MediaNetworkState::NoSource, MediaReadyState::Nothing)
+        );
+        assert_eq!(page.error(), Some((4, message.to_owned())));
+        assert_eq!(log(&told).last().unwrap(), "gone");
+        assert!(page.delays_load(), "till its `error` fired");
+        assert_eq!(page.tasks(), ["error", "reject [1] NoSource"]);
+        assert!(!page.delays_load());
+        assert_eq!(page.play(2), Err(PlayError::NotSupported));
+        // Another load forgets it.
+        page.on(|cx, element| cx.load_media(element));
+        assert_eq!(page.error(), None);
+    }
+}
+
+#[test]
+fn what_fails_while_it_plays() {
+    for (network, code) in [(true, 2), (false, 3)] {
+        let mut page = page(&[("src", "a.wav")]);
+        let (player, told) = page.player();
+        page.all_there(player, 4.0);
+        page.play(1).unwrap();
+        page.tasks();
+        log(&told);
+        told.position.set(1.0);
+        page.tell(player, failure(network, "why"));
+        assert_eq!(page.error(), Some((code, "why".to_owned())));
+        assert_eq!(
+            page.state(),
+            (MediaNetworkState::Idle, MediaReadyState::EnoughData)
+        );
+        assert_eq!(page.tasks(), ["error"]);
+        assert_eq!(log(&told), ["pause"]);
+        page.on(|cx, element| {
+            assert!(!cx.media_paused(element));
+            assert_eq!(cx.media_current_time(element), 1.0);
+        });
+        // What was there is, though it doesn't go on.
+        page.play(2).unwrap();
+        assert_eq!(page.tasks(), ["resolve [2]"]);
+        assert_eq!(log(&told), ["Metadata"]);
+    }
+}
+
+/// What is wrong before anything is asked for.
+#[test]
+fn src_that_is_not_loaded() {
+    for (src, message) in [
+        ("", "MEDIA_ELEMENT_ERROR: Empty src attribute"),
+        (
+            "https://exa mple/",
+            "MEDIA_ELEMENT_ERROR: Media load rejected by URL safety check",
+        ),
+        (
+            "data:no,x",
+            "MEDIA_ELEMENT_ERROR: Unable to load URL due to content type",
+        ),
+    ] {
+        let mut page = page(&[("src", src)]);
+        assert!(page.update().is_empty(), "{src}");
+        assert_eq!(page.error(), Some((4, message.to_owned())), "{src}");
+        assert_eq!(page.tasks(), ["loadstart", "error"], "{src}");
+        assert!(!page.delays_load());
+    }
+}
+
+/// No player could be made (a revoked blob URL's).
+#[test]
+fn no_player() {
+    let mut page = page(&[("src", "a.wav")]);
+    let loads = page.update();
+    page.on(|cx, _| cx.media_player_made(&loads[0], None));
+    assert_eq!(page.state().0, MediaNetworkState::NoSource);
+    assert_eq!(page.tasks(), ["loadstart", "error"]);
+}
+
+#[test]
+fn what_the_content_security_policy_refuses() {
+    let mut page = page(&[]);
+    page.on(|cx, element| {
+        let own = SelfSource::new("https", "example.test", Some(443));
+        let policy = Policy::parse(
+            "media-src https://good.test/",
+            Disposition::Enforce,
+            Delivery::Header,
+            &own,
+        );
+        cx.set_document_content_security_policies(cx.document_of(element), [policy].into());
+        for src in ["https://bad.test/a.wav", "https://good.test/a.wav"] {
+            let source = cx.create_element(cx.document_of(element), QualName::html("source"));
+            cx.set_attribute(source, "src", src);
+            cx.append_child(element, source).unwrap();
+        }
+    });
+    let loads = page.update();
+    assert_eq!(loads[0].url, "https://good.test/a.wav");
+    assert_eq!(
+        page.tasks(),
+        [
+            "loadstart",
+            "violation https://bad.test/a.wav",
+            "error at https://bad.test/a.wav"
+        ]
+    );
+}
+
+#[test]
+fn a_request_has_no_password() {
+    let mut page = page(&[
+        ("crossorigin", "use-credentials"),
+        ("src", "https://me:secret@example.test/a.wav"),
+    ]);
+    let loads = page.update();
+    assert_eq!(loads[0].url, "https://example.test/a.wav");
+    assert_eq!(loads[0].cors, Some(dom::ScriptCors::UseCredentials));
+    assert_eq!(
+        page.on(|cx, element| cx.media_current_src(element)),
+        "https://me:secret@example.test/a.wav"
+    );
+}
+
+// --- `preload` ------------------------------------------------------------------
+
+#[test]
+fn preload_none_waits_for_play() {
+    let mut page = page(&[("preload", "none"), ("src", "a.wav")]);
+    assert!(page.update().is_empty());
+    assert_eq!(page.state().0, MediaNetworkState::Idle);
+    assert!(page.delays_load());
+    assert_eq!(page.tasks(), ["loadstart", "suspend"]);
+    assert!(!page.delays_load());
+    assert!(page.update().is_empty());
+    page.play(1).unwrap();
+    assert_eq!(page.state().0, MediaNetworkState::Loading);
+    assert!(page.delays_load());
+    let loads = page.update();
+    assert_eq!(loads[0].url, format!("{AT}a.wav"));
+    assert_eq!(page.tasks(), ["play", "waiting"]);
+    // Nor again for its next load.
+    page.on(|cx, element| cx.load_media(element));
+    assert_eq!(page.update().len(), 1);
+    // A new `src` is another matter.
+    page.on(|cx, element| cx.set_attribute(element, "src", "b.wav"));
+    assert!(page.update().is_empty());
+}
+
+/// Asked for before the task that puts it off: it begins after that.
+#[test]
+fn preload_none_and_play_at_once() {
+    let mut page = page(&[("preload", "none"), ("src", "a.wav")]);
+    assert!(page.update().is_empty());
+    page.play(1).unwrap();
+    assert!(page.update().is_empty());
+    assert_eq!(page.tasks(), ["loadstart", "suspend", "play", "waiting"]);
+    assert_eq!(page.update().len(), 1);
+}
+
+#[test]
+fn preload_none_waits_for_another_preload() {
+    let mut page = page(&[("preload", "none"), ("src", "a.wav")]);
+    page.update();
+    page.tasks();
+    page.on(|cx, element| cx.set_attribute(element, "preload", "NONE"));
+    assert!(page.update().is_empty());
+    page.on(|cx, element| cx.set_attribute(element, "preload", "Auto"));
+    let loads = page.update();
+    assert_eq!(loads[0].preload, MediaPreload::Auto);
+}
+
+#[test]
+fn preload_none_doesnt_wait_after_load() {
+    let mut page = page(&[("preload", "none"), ("src", "a.wav")]);
+    page.on(|cx, element| cx.load_media(element));
+    assert_eq!(page.update().len(), 1);
+}
+
+/// A blob URL's file is here already: it may be revoked soon.
+#[test]
+fn preload_none_of_a_blob() {
+    let mut page = page(&[("preload", "none"), ("src", "blob:https://example.test/1")]);
+    assert_eq!(page.update().len(), 1);
+}
+
+#[test]
+fn what_preload_says() {
+    for (attributes, expected) in [
+        (vec![("preload", "metadata")], MediaPreload::Metadata),
+        (vec![("preload", "what")], MediaPreload::Metadata),
+        (vec![("preload", "AUTO")], MediaPreload::Auto),
+        (vec![("preload", "")], MediaPreload::Auto),
+        (
+            vec![("preload", "none"), ("autoplay", "")],
+            MediaPreload::Auto,
+        ),
+    ] {
+        let mut page = page(&attributes);
+        page.on(|cx, element| cx.set_attribute(element, "src", "a.wav"));
+        assert_eq!(page.update()[0].preload, expected, "{attributes:?}");
+    }
+    let mut page = page(&[("src", "a.wav")]);
+    let (_, told) = page.player();
+    page.on(|cx, element| cx.set_attribute(element, "preload", "auto"));
+    page.on(|cx, element| cx.set_attribute(element, "preload", "none"));
+    page.on(|cx, element| cx.set_attribute(element, "autoplay", ""));
+    assert_eq!(log(&told), ["volume 1", "Auto", "Auto"]);
+}
+
+// --- `<source>` --------------------------------------------------------------------
+
+/// `<source>`s with `attributes` put into the element.
+fn add_sources(page: &mut Page, sources: &[&[(&str, &str)]]) -> Vec<NodeRoot> {
+    page.on(|cx, element| {
+        sources
+            .iter()
+            .map(|attributes| {
+                let source = cx.create_element(cx.document_of(element), QualName::html("source"));
+                for (name, value) in *attributes {
+                    cx.set_attribute(source, name, value);
+                }
+                cx.append_child(element, source).unwrap();
+                cx.root(source)
+            })
+            .collect()
+    })
+}
+
+#[test]
+fn sources_till_one_plays() {
+    let mut page = page(&[]);
+    add_sources(
+        &mut page,
+        &[
+            &[("media", "all")],
+            &[("src", "")],
+            &[("src", "query.wav"), ("media", "no")],
+            &[("src", "type.wav"), ("type", "no")],
+            &[("src", "https://exa mple/")],
+            &[("src", "one.wav"), ("media", "all"), ("type", "")],
+            &[("src", "two.wav"), ("type", "yes")],
+        ],
+    );
+    let loads = page.update();
+    assert_eq!(loads[0].url, format!("{AT}one.wav"));
+    assert_eq!(
+        page.tasks(),
+        [
+            "loadstart",
+            "error at -",
+            "error at ",
+            "error at query.wav",
+            "error at type.wav",
+            "error at https://exa mple/",
+        ]
+    );
+    let (player, _) = page.make(&loads[0]);
+    page.play(1).unwrap();
+    page.tell(player, failure(false, ""));
+    assert_eq!(page.error(), None);
+    let loads = page.update();
+    assert_eq!(loads[0].url, format!("{AT}two.wav"));
+    assert_eq!(page.tasks(), ["play", "waiting", "error at one.wav"]);
+    let (player, told) = page.make(&loads[0]);
+    page.tell(player, failure(false, ""));
+    assert!(page.update().is_empty());
+    assert_eq!(log(&told).last().unwrap(), "gone");
+    assert_eq!(page.state().0, MediaNetworkState::NoSource);
+    assert_eq!(page.tasks(), ["error at two.wav"], "no error of its own");
+    assert!(!page.delays_load());
+
+    // One more comes: tried, and the promise is still good.
+    add_sources(&mut page, &[&[("src", "three.wav")]]);
+    assert_eq!(page.state().0, MediaNetworkState::Loading);
+    assert!(page.delays_load());
+    let loads = page.update();
+    assert_eq!(loads[0].url, format!("{AT}three.wav"));
+    let (player, _) = page.make(&loads[0]);
+    page.all_there(player, 4.0);
+    assert!(page.tasks().contains(&"resolve [1]".to_owned()));
+}
+
+/// One put before those tried isn't tried.
+#[test]
+fn a_source_before_the_pointer() {
+    let mut page = page(&[]);
+    let sources = add_sources(&mut page, &[&[]]);
+    assert!(page.update().is_empty());
+    page.on(|cx, element| {
+        let source = cx.create_element(cx.document_of(element), QualName::html("source"));
+        cx.set_attribute(source, "src", "a.wav");
+        cx.insert(element, source, Some(sources[0].get(cx.gc)));
+    });
+    assert_eq!(page.state().0, MediaNetworkState::NoSource);
+    assert!(page.update().is_empty());
+}
+
+/// The pointer stays where it is as what is before it goes.
+#[test]
+fn a_source_taken_away() {
+    let mut page = page(&[]);
+    let sources = add_sources(
+        &mut page,
+        &[&[], &[("src", "one.wav")], &[("src", "two.wav")]],
+    );
+    let (player, _) = page.player();
+    page.tasks();
+    page.on(|cx, _| {
+        cx.remove(sources[1].get(cx.gc));
+    });
+    page.tell(player, failure(false, ""));
+    // Not told: it is no source of the element's any more.
+    let loads = page.update();
+    assert_eq!(loads[0].url, format!("{AT}two.wav"));
+    assert_eq!(page.tasks(), [""; 0]);
+    let (player, _) = page.make(&loads[0]);
+    // The last, with the pointer after it.
+    page.on(|cx, _| {
+        cx.remove(sources[2].get(cx.gc));
+    });
+    page.tell(player, failure(false, ""));
+    assert!(page.update().is_empty());
+    assert_eq!(page.tasks(), [""; 0], "the first was tried");
+    page.on(|cx, _| {
+        cx.remove(sources[0].get(cx.gc));
+    });
+    add_sources(&mut page, &[&[("src", "three.wav")]]);
+    assert_eq!(page.update()[0].url, format!("{AT}three.wav"));
+}
+
+/// `src` goes before the children, and what isn't a `<source>` is none.
+#[test]
+fn src_before_sources() {
+    let mut page = page(&[("src", "a.wav")]);
+    add_sources(&mut page, &[&[("src", "b.wav")]]);
+    assert_eq!(page.update()[0].url, format!("{AT}a.wav"));
+
+    let mut page = self::page(&[]);
+    page.on(|cx, element| {
+        let track = cx.create_element(cx.document_of(element), QualName::html("track"));
+        cx.set_attribute(track, "src", "b.wav");
+        cx.append_child(element, track).unwrap();
+    });
+    assert!(!page.dom.take_microtasks().media());
+    assert_eq!(page.state().0, MediaNetworkState::Empty);
+}
+
+// --- Its document -------------------------------------------------------------------
+
+fn in_document(page: &mut Page) {
+    let document = page.document.clone();
+    page.on(|cx, element| {
+        let document = document.get(cx.gc);
+        let root = cx.create_element(document, QualName::html("html"));
+        let outer = cx.create_element(document, QualName::html("div"));
+        cx.append_child(document, root).unwrap();
+        cx.append_child(root, outer).unwrap();
+        cx.append_child(outer, element).unwrap();
+    });
+}
+
+/// Taken out of its document it pauses, unless it is back once script is
+/// done. One that never was in one plays all the same.
+#[test]
+fn taken_out_of_the_document() {
+    let mut page = page(&[("src", "a.wav")]);
+    in_document(&mut page);
+    let (player, _) = page.player();
+    page.all_there(player, 4.0);
+    page.play(1).unwrap();
+    page.tasks();
+    page.on(|cx, element| {
+        let outer = cx.parent(element).unwrap();
+        let root = cx.parent(outer).unwrap();
+        cx.remove(outer);
+        cx.append_child(root, outer).unwrap();
+    });
+    page.update();
+    assert!(!page.on(|cx, element| cx.media_paused(element)));
+    page.on(|cx, element| {
+        let outer = cx.parent(element).unwrap();
+        cx.remove(outer);
+    });
+    assert!(!page.on(|cx, element| cx.media_paused(element)));
+    page.update();
+    assert!(page.on(|cx, element| cx.media_paused(element)));
+    assert_eq!(page.tasks(), ["timeupdate", "pause"]);
+}
+
+#[test]
+fn taken_out_while_play_waits() {
+    let mut page = page(&[("src", "a.wav")]);
+    in_document(&mut page);
+    page.player();
+    page.play(1).unwrap();
+    page.tasks();
+    page.on(|cx, element| {
+        cx.remove(element);
+    });
+    page.update();
+    assert_eq!(page.tasks(), ["timeupdate", "pause", "reject [1] Removed"]);
+}
+
+/// Another document's: it loads again there, and goes on playing. The
+/// load event of the new one waits for it.
+#[test]
+fn adopted_while_it_loads() {
+    let mut page = page(&[("src", "a.wav")]);
+    let (_, told) = page.player();
+    page.play(1).unwrap();
+    let other = page.on(|cx, element| {
+        let other = window_document(cx);
+        cx.set_document_url(other, "https://other.test/");
+        cx.adopt_node(element, other);
+        cx.root(other)
+    });
+    assert_eq!(log(&told).last().unwrap(), "gone");
+    assert!(!page.delays_load());
+    page.document = other;
+    assert!(page.delays_load());
+    assert!(!page.on(|cx, element| cx.media_paused(element)));
+    let loads = page.update();
+    assert_eq!(loads[0].url, "https://other.test/a.wav");
+    assert_eq!(
+        loads[0].document,
+        page.dom.read(|cx| cx.node_id(page.document.get(cx.gc)))
+    );
+}
+
+/// `preload="none"` counts again, as for another `src`.
+#[test]
+fn adopted_with_preload_none() {
+    let mut page = page(&[("preload", "none"), ("src", "a.wav")]);
+    page.on(|cx, element| cx.load_media(element));
+    assert_eq!(page.update().len(), 1);
+    page.on(|cx, element| cx.adopt_node(element, window_document(cx)));
+    assert!(page.update().is_empty());
+}
+
+/// Nothing is loaded in a document no window shows, only once it is in
+/// another: what is made from a template's contents.
+#[test]
+fn in_a_document_without_a_window() {
+    let mut page = page(&[]);
+    let document = page.document.clone();
+    let element = page.on(|cx, _| {
+        let inert = cx.create_document(true);
+        let element = cx.create_element(inert, QualName::html("audio"));
+        cx.set_attribute(element, "src", "a.wav");
+        cx.root(element)
+    });
+    page.element = element;
+    assert!(page.update().is_empty());
+    assert_eq!(page.state().0, MediaNetworkState::Empty);
+    page.on(|cx, element| cx.adopt_node(element, document.get(cx.gc)));
+    assert_eq!(page.update()[0].url, format!("{AT}a.wav"));
+    assert_eq!(page.tasks(), ["loadstart"]);
+
+    // Adopted before its microtask, it is as any other.
+    let element = page.on(|cx, _| {
+        let inert = cx.create_document(true);
+        let element = cx.create_element(inert, QualName::html("audio"));
+        cx.set_attribute(element, "src", "b.wav");
+        cx.adopt_node(element, document.get(cx.gc));
+        cx.root(element)
+    });
+    page.element = element;
+    assert_eq!(page.update()[0].url, format!("{AT}b.wav"));
+    assert_eq!(page.tasks(), ["loadstart"]);
+}
+
+/// As the document goes, so does all the element had.
+#[test]
+fn the_end_of_its_document() {
+    let mut page = page(&[("src", "a.wav")]);
+    let (player, told) = page.player();
+    page.all_there(player, 4.0);
+    page.play(1).unwrap();
+    let document = page.document.clone();
+    page.on(|cx, _| {
+        let window = cx.window_of(document.get(cx.gc)).unwrap();
+        cx.abort_context_transports(cx.window_context(window));
+    });
+    assert_eq!(log(&told).last().unwrap(), "gone");
+    assert_eq!(
+        page.state(),
+        (MediaNetworkState::Empty, MediaReadyState::Nothing)
+    );
+    page.on(|cx, element| {
+        assert!(cx.media_paused(element));
+        assert_eq!(cx.media_current_time(element), 0.0);
+    });
+    assert_eq!(page.tasks(), [""; 0]);
+    assert!(page.update().is_empty());
+}
+
+/// Script of a document that was navigated from still runs: what it loads
+/// goes nowhere.
+#[test]
+fn in_a_document_that_was_discarded() {
+    let mut page = page(&[]);
+    let document = page.document.clone();
+    page.on(|cx, element| {
+        cx.discard_document(document.get(cx.gc));
+        cx.set_attribute(element, "src", "a.wav");
+        cx.play_media(element, 1).unwrap();
+    });
+    assert!(page.update().is_empty());
+    assert_eq!(page.state().0, MediaNetworkState::Empty);
+    assert_eq!(page.tasks(), [""; 0]);
+}
+
+/// What it was about to load isn't, then; nor is a `<source>` put beside
+/// `src` after.
+#[test]
+fn the_end_of_its_document_before_it_loads() {
+    let mut page = page(&[("src", "a.wav")]);
+    let document = page.document.clone();
+    page.on(|cx, _| {
+        let window = cx.window_of(document.get(cx.gc)).unwrap();
+        cx.abort_context_transports(cx.window_context(window));
+    });
+    assert!(page.update().is_empty());
+    add_sources(&mut page, &[&[("src", "b.wav")]]);
+    assert_eq!(page.state().0, MediaNetworkState::Empty);
+}
+
+/// The promises that still wait as a document goes, its elements collected
+/// or not: those of others stay.
+#[test]
+fn the_promises_that_wait() {
+    let mut page = page(&[("src", "a.wav")]);
+    let waiting = |page: &mut Page| {
+        let document = page.document.clone();
+        page.on(|cx, _| cx.take_waiting_plays(document.get(cx.gc)))
+    };
+    let (player, _) = page.player();
+    page.play(1).unwrap();
+    page.all_there(player, 4.0);
+    page.on(|cx, element| cx.pause_media(element));
+    page.tasks();
+    page.play(2).unwrap();
+    page.on(|cx, element| cx.load_media(element));
+    page.on(|cx, _| cx.take_settled_plays());
+    // Settled, each its way.
+    assert!(waiting(&mut page).is_empty());
+    page.play(3).unwrap();
+    page.on(|cx, element| {
+        // Never to have anything to play.
+        let gone = cx.create_element(cx.document_of(element), QualName::html("audio"));
+        cx.play_media(gone, 4).unwrap();
+        // Another document's; and one of a document script made here.
+        let other = window_document(cx);
+        let its = cx.create_element(other, QualName::html("audio"));
+        cx.play_media(its, 5).unwrap();
+        let made = cx.create_document(true);
+        cx.commit_document_origin(made, None, false, Some(cx.document_of(element)));
+        let its = cx.create_element(made, QualName::html("audio"));
+        cx.play_media(its, 6).unwrap();
+    });
+    page.dom.collect();
+    assert_eq!(waiting(&mut page), [3, 4, 6]);
+    assert!(waiting(&mut page).is_empty());
+}
+
+// --- What keeps it ------------------------------------------------------------------
+
+/// Whether an element nothing holds is there after a collection, with
+/// what `before` does to it.
+fn stays(page: Page) -> bool {
+    // The document stays till the end (what is bound first goes last).
+    let Page {
+        mut dom,
+        document,
+        element,
+    } = page;
+    let id = dom.read(|cx| cx.node_id(element.get(cx.gc)));
+    drop(element);
+    // What a timer that was stopped holds goes as it is due.
+    dom.mutate(|cx| {
+        let window = cx.window_of(document.get(cx.gc)).unwrap();
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        for number in crate::run::tokens(|tokens| tokens.take_due_by(later)) {
+            cx.take_native_timer_numbered(cx.window_context(window), number);
+        }
+    });
+    dom.collect();
+    dom.read(|cx| cx.node_by_id(id).is_some())
+}
+
+#[test]
+fn what_keeps_an_element_no_one_holds() {
+    // Nothing of it to come.
+    assert!(!stays(page(&[])));
+
+    // It is loading.
+    let mut loading = page(&[("src", "a.wav")]);
+    loading.player();
+    loading.tasks();
+    loading.update();
+    assert!(stays(loading));
+
+    // It is, its document's `load` not waiting for it any more.
+    let mut loading = page(&[("src", "a.wav")]);
+    let (player, _) = loading.player();
+    loading.all_there(player, 4.0);
+    loading.tasks();
+    loading.update();
+    assert!(!loading.delays_load());
+    assert!(stays(loading));
+
+    // It isn't for now, but its document's `load` waits for it.
+    let mut waited_for = page(&[("src", "a.wav")]);
+    let (player, _) = waited_for.player();
+    waited_for.tell(player, MediaPlayerEvent::Metadata { duration: 4.0 });
+    waited_for.tell(player, MediaPlayerEvent::Loading(false));
+    waited_for.tasks();
+    waited_for.update();
+    assert!(waited_for.delays_load());
+    assert!(stays(waited_for));
+
+    // All of it is there, and it isn't to play.
+    let there = |play: bool| {
+        let mut page = page(&[("src", "a.wav")]);
+        let (player, told) = page.player();
+        page.all_there(player, 4.0);
+        page.tell(player, MediaPlayerEvent::Loading(false));
+        if play {
+            page.play(1).unwrap();
+        }
+        page.tasks();
+        page.update();
+        (page, player, told)
+    };
+    let (paused, _, told) = there(false);
+    assert!(!stays(paused));
+    assert_eq!(log(&told).last().unwrap(), "gone");
+
+    // It plays; and it has ended.
+    let (playing, ..) = there(true);
+    assert!(stays(playing));
+    let (mut over, player, _) = there(true);
+    over.tell(player, MediaPlayerEvent::Ended);
+    over.tasks();
+    over.update();
+    assert!(!stays(over));
+
+    // It has failed.
+    let (mut failed, player, _) = there(true);
+    failed.tell(player, failure(false, ""));
+    failed.tasks();
+    failed.update();
+    assert!(!stays(failed));
+
+    // What it has to tell.
+    let (mut telling, ..) = there(false);
+    telling.on(|cx, element| cx.set_media_volume(element, 0.5));
+    assert!(stays(telling));
+}

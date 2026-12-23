@@ -17,7 +17,7 @@
 | 2a `media` crate：資料來源、拆檔案和解碼的介面、Symphonia 的 MP3 和 WAV、`canPlayType` 的表 | 完成 | 2026-12-23 |
 | 2b `media` 的 player：`Media` thread（上限、排隊、收掉）、解好的先放著、交給聲音輸出、時鐘、播完 | 完成 | 2026-12-23 |
 | 2c 請求：`audio` 的 destination、CSP 的 `media-src`、Mixed Content、不壓縮、`Sec-Fetch-Dest` | 完成（元素送請求時去問的那一邊在 2d、2e） | 2026-12-23 |
-| 2d 元素（`dom`、`dom_api`）：選 `src`、狀態、事件、`play()`、`pause()`、音量、不被回收 | | |
+| 2d 元素（`dom`、`dom_api`）：選 `src`、狀態、事件、`play()`、`pause()`、音量、不被回收 | 完成 | 2026-12-23 |
 | 2e 接起來（`renderer`）：發請求、元素和 player 之間、文件不在了時關掉 | | |
 | 2f autoplay：規則、Permissions Policy、同一個網站換頁、`--autoplay-policy` | | |
 | 2g WPT、情境、整段的檢查 | | |
@@ -35,6 +35,7 @@
 | 拆檔案和解碼：和 `ffmpeg` 解出來的一樣、長度、標籤、一次只來一點、斷線、壞的檔案、`canPlayType` 的表 | `cargo test -p media` |
 | player：播、暫停、接著播、聲音不夠時等、播完、沒有人聽得到、排隊和上限、關掉時全部放手 | `cargo test -p media --test it player`；`cargo test -p media --lib` |
 | 請求：`Sec-Fetch-Dest: audio`、不壓縮、轉址升級成 `https:`、問 `media-src`、網址裡的帳號密碼、DevTools 的類型 | `cargo test -p net -p site -p protocol`；`cargo test -p browser --lib -- credentials`；`cargo test -p renderer --lib -- network_agent` |
+| 元素：選來源、狀態、事件的順序、`play()` 的 promise、音量、離開文件、不被回收 | `cargo test -p dom --test it -- media`；`cargo test -p dom_api --test it -- media`；`cargo test -p dom_js --test it -- media_elements a_window_gone` |
 | 原型的四個條件 | `prototype/README.md` 的指令，三個平台 |
 | 混音、每一種聲道數、轉取樣率、暫停、拖曳、音量、答得太晚、名額、壞的請求 | `cargo test -p audio`；`cargo test -p protocol --lib audio` |
 | 真的裝置：開、時間、換裝置、沒有裝置、伺服器斷線、睡眠 | `cargo run -p audio --example play -- 60 0.02`，三個平台；邊放邊換預設的裝置、拔耳機、睡眠（`crates/audio/README.md` 的「測試」） |
@@ -389,3 +390,15 @@ own process  critical  40 ms    0.516   1.124   3.362      0 of   500      3.201
 - `RequestDestination::Audio`（`protocol`、`site` 的 CSP）和 `ResourceKind::Audio`。console 的字、DevTools 的類型（`Media`）和優先順序（`Low`）照 Chromium 的 `mixed_content_checker.cc`、`resource_fetcher.cc`。
 - **HTTP cache 的 `Vary` 現在也看 `Accept-Encoding`**：以前每個請求送的都一樣，不用看；聲音的不一樣了，server 說 `Vary: Accept-Encoding` 時，`fetch()` 存的不能拿來給 `<audio>`（Chromium 也是這樣比）。
 - mutation：14 條全部抓到。
+
+### 2d 元素
+
+2026-12-23，Linux。
+
+- `cargo test` 都過：`dom`（41 + 440）、`dom_api`（87 + 289）、`dom_js`（11 + 1,068 + 1）、`style`（18 + 684）、`style_resolver`（30 + 66）、`dom_wasm`（14 + 84）。
+- **事件的順序照規範，不照 Blink 的兩個地方**（WPT 也看）：
+  - `readyState` 到了 `HAVE_ENOUGH_DATA` 時，`canplaythrough` 排在 `autoplay` 的 `play`、`playing` 前面。Blink、WebKit、Gecko 的 `canplaythrough` 都在最後。
+  - 資料變少時，本來夠（`HAVE_FUTURE_DATA` 以上）的才發 `waiting`；一直不夠的不重複發。`play()` 時不夠也發一次。
+- **還在等的 `play()` 的 promise 另外記在文件上**：文件不在了時要從 JS 那邊的表裡放掉，元素先被回收的那些從元素找不到。
+- **元素換到另一份文件時重新載入、接著播**（規範沒有說要做什麼）：player 是舊文件的，請求的來源、CSP 都跟著它，所以照 Blink 重來。
+- mutation：218 條。第一輪漏掉 35 條：5 條是多餘的程式，刪掉了（`buffered` 自己再問一次狀態、`media=""` 另外判斷、`played` 取比較大的、不定時的 `timeupdate` 重設計時器、列進名單時再看有沒有 player），1 條是等價的（已經暫停的元素沒有等著的 promise，再清一次沒有差別），其餘補了測試，第二輪全部抓到。

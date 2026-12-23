@@ -58,6 +58,8 @@ interface dom {
   type html-unknown-element = node;
   type html-iframe-element = node;
   type html-image-element = node;
+  type html-media-element = node;
+  type html-audio-element = node;
   type html-picture-element = node;
   type html-source-element = node;
   type html-canvas-element = node;

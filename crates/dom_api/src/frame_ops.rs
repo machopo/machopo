@@ -287,14 +287,21 @@ fn unload_frame<H: FrameHost>(host: &mut H, frame: FrameId) {
 }
 
 /// The windows of `documents` go: the promises their registries keep
-/// pending (`whenDefined`'s) with them, never settled, the engine
-/// forgetting what it kept to settle them by (`FrameHost::forget_promises`).
+/// pending (`whenDefined`'s) and those media elements do (`play()`'s) with
+/// them, never settled, the engine forgetting what it kept to settle them by
+/// (`FrameHost::forget_promises`).
 fn forget_promises_of_windows<H: FrameHost>(host: &mut H, documents: &[NodeRoot]) {
     let promises: Vec<u64> = host.mutate(|cx| {
         documents
             .iter()
-            .filter_map(|document| cx.window_of(document.get(cx.gc)))
-            .flat_map(|window| cx.take_all_when_defined(window))
+            .flat_map(|document| {
+                let document = document.get(cx.gc);
+                let mut promises = cx.take_waiting_plays(document);
+                if let Some(window) = cx.window_of(document) {
+                    promises.extend(cx.take_all_when_defined(window));
+                }
+                promises
+            })
             .collect()
     });
     if !promises.is_empty() {

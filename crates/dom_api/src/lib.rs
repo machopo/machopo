@@ -120,6 +120,7 @@ mod link_style;
 mod list_box;
 mod location;
 mod markup;
+mod media_element;
 mod media_query_list;
 mod menu_list;
 mod message;
@@ -283,6 +284,7 @@ pub use lifecycle::{
 };
 pub use link_style::send_sheet_fetches;
 pub use location::call_remote_navigate;
+pub use media_element::{run_media_updates, settle_plays};
 pub use media_query_list::{matches_media, report_media_query_changes};
 pub use menu_list::{
     PopupItem, PopupItemKind, PopupResult, can_keep_popup, popup_items, popup_menu_closed,

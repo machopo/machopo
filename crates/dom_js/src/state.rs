@@ -85,6 +85,8 @@ pub(crate) struct State {
     /// The `<img>`s' image data's microtask's function (`UpdateImages`),
     /// made at the first.
     pub(crate) update_images: Option<v8::Global<v8::FunctionTemplate>>,
+    /// The media elements' microtask's (`UpdateMedia`), as `update_images`.
+    pub(crate) update_media: Option<v8::Global<v8::FunctionTemplate>>,
     /// The observable array attributes' operations' templates, as their
     /// interfaces' templates are made: what an attribute's accessors are
     /// given the number of (`observable_array`).
@@ -379,6 +381,7 @@ pub(crate) fn install(isolate: &mut v8::Isolate, kind: GlobalKind) {
             deliver: None,
             process_reactions: None,
             update_images: None,
+            update_media: None,
             observable: Vec::new(),
             rejecting: Vec::new(),
             names_made: 0,
@@ -531,6 +534,7 @@ fn queue_microtasks(scope: &mut Scope<'_, '_, '_>, mut microtasks: dom::Microtas
     if microtasks.images() {
         queue_image_updates(scope);
     }
+    queue_media_steps(scope, microtasks);
     // Not a microtask: the iframes' and scripts' steps, before the call
     // returns. Preparing a `<script>` here queues its fetch (`SCRIPTS`) and
     // may record stack/CSP/microtask bits; fold them in before dispatch below.
@@ -546,6 +550,7 @@ fn queue_microtasks(scope: &mut Scope<'_, '_, '_>, mut microtasks: dom::Microtas
         if extra.images() {
             queue_image_updates(scope);
         }
+        queue_media_steps(scope, extra);
         microtasks = microtasks.union(extra);
     }
     // Neither: the promises the operation's animations settled, before the
@@ -687,6 +692,60 @@ impl bindings::StateCallback<State> for UpdateImages {
         _: v8::ReturnValue<'s>,
     ) {
         dom_api::run_image_updates(&mut crate::listeners::Host { scope: &mut scope });
+        report(&mut scope);
+    }
+}
+
+/// The media elements' microtask queued (`Cx::take_media_updates`), if the
+/// operation asked for it; before that the promises it settled, whose
+/// reactions come first.
+fn queue_media_steps(scope: &mut Scope<'_, '_, '_>, microtasks: dom::Microtasks) {
+    if microtasks.plays() {
+        dom_api::settle_plays(&mut crate::listeners::Host { scope });
+    }
+    if microtasks.media() {
+        queue_media_updates(scope);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn queue_media_updates(scope: &mut Scope<'_, '_, '_>) {
+    let cached = {
+        let (state, mut no_gc) = scope.state();
+        state
+            .update_media
+            .as_ref()
+            .map(|template| no_gc.local(template))
+    };
+    let template = match cached {
+        Some(template) => template,
+        None => {
+            let template =
+                bindings::state_function_template::<State, UpdateMedia>(scope.scope(), |builder| {
+                    builder
+                });
+            let global = v8::Global::new(scope.scope(), template);
+            scope.state_mut().0.update_media = Some(global);
+            template
+        }
+    };
+    let scope = scope.scope();
+    if let Some(function) = template.get_function(scope) {
+        scope.enqueue_microtask(function);
+    }
+}
+
+/// The media elements' microtask, out of any operation.
+struct UpdateMedia;
+
+impl bindings::StateCallback<State> for UpdateMedia {
+    fn call<'s>(
+        mut scope: Scope<'_, 's, '_>,
+        _: v8::FunctionCallbackArguments<'s>,
+        _: v8::ReturnValue<'s>,
+    ) {
+        dom_api::run_media_updates(&mut crate::listeners::Host { scope: &mut scope });
         report(&mut scope);
     }
 }

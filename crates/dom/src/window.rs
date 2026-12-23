@@ -176,6 +176,7 @@ pub(crate) const FULLSCREEN_REQUEST: u8 = 29;
 pub(crate) const FULLSCREEN_EXIT: u8 = 30;
 pub(crate) const SECURITY_POLICY_VIOLATION: u8 = 31;
 pub(crate) const REPORTING_OBSERVER: u8 = 32;
+pub(crate) const MEDIA: u8 = 33;
 
 /// What an element task does (`Cx::take_element_task_numbered`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,6 +184,8 @@ pub enum ElementTaskKind {
     /// An event of the type fired at the element.
     Fire(NameId),
     Image(crate::ImageTaskAction),
+    /// A media element's, of the number (`Cx::take_media_task`).
+    Media(u64),
     /// A canvas's `toBlob` callback called (`Cx::take_canvas_blob`), of the
     /// call the number names.
     CanvasBlob(u64),
@@ -316,6 +319,11 @@ pub enum NativeAction {
     /// An `EventSource`'s reconnection delay elapsed (its `data` holds
     /// `EventSourceState::reconnect_token`).
     EventSourceReconnect,
+    /// A media element that loads looks at whether more came, and one that
+    /// plays at how far it is (`Cx::media_timer_due`), of the timer its data
+    /// numbers.
+    MediaProgress,
+    MediaTimeUpdate,
 }
 
 impl NativeAction {
@@ -326,6 +334,8 @@ impl NativeAction {
             Self::OwnerLoad => 2,
             Self::XhrTimeout => 3,
             Self::EventSourceReconnect => 4,
+            Self::MediaProgress => 5,
+            Self::MediaTimeUpdate => 6,
         }
     }
 
@@ -335,6 +345,8 @@ impl NativeAction {
             1 => Self::AbortTimeout,
             2 => Self::OwnerLoad,
             3 => Self::XhrTimeout,
+            5 => Self::MediaProgress,
+            6 => Self::MediaTimeUpdate,
             _ => Self::EventSourceReconnect,
         }
     }
@@ -985,6 +997,7 @@ impl<'gc> Cx<'_, 'gc> {
             IMAGE_REJECT => {
                 ElementTaskKind::Image(crate::ImageTaskAction::Reject { promise: data })
             }
+            MEDIA => ElementTaskKind::Media(data),
             CANVAS_BLOB => ElementTaskKind::CanvasBlob(data),
             IMAGE_BITMAP => ElementTaskKind::ImageBitmap(data),
             SCRIPT => ElementTaskKind::Script,

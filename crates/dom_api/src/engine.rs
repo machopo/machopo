@@ -151,6 +151,23 @@ pub trait LoadSink {
         None
     }
 
+    /// The player of `load`, a media element's of a document of `frame`'s:
+    /// its request sent from `request_origin`, `origin` naming where it
+    /// comes from, as the element asks (`Frames::send_media_loads`; Blink's
+    /// `HTMLMediaElement::StartPlayerLoad`). What happens to it is told in
+    /// tasks (`Cx::media_player_event`). None if there is none (a revoked
+    /// blob URL's), which fails the load at once. None by default.
+    fn create_media_player(
+        &mut self,
+        frame: crate::FrameId,
+        load: &dom::MediaLoad,
+        request_origin: Option<&str>,
+        origin: &FetchOrigin,
+    ) -> Option<Box<dyn dom::MediaPlayer>> {
+        let _ = (frame, load, request_origin, origin);
+        None
+    }
+
     /// The script `request` (a classic script's that waits for no parser,
     /// or a module's), which `document` (`frame`'s) asked for, its request
     /// sent from `request_origin`, `origin` naming where it comes from, as

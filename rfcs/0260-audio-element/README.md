@@ -104,10 +104,11 @@ renderer 的聲音的 thread 只等 Browser 來要，所以讀通道和答是同
 
 ### 元素（`dom`、`dom_api`）
 
-- 演算法照 HTML 的「Media elements」一步一步寫，非同步的步驟用現有的 element task（media element 自己的 task source）。
-- **不讓它被回收**：在播、在載入、有等著的事件或 promise 的元素掛在 `ExecutionContext` 上（和進行中的 `XMLHttpRequest`、`WebSocket` 同一種做法；Blink 的 `HTMLMediaElement::HasPendingActivity`）。
+- 演算法照 HTML 的「Media elements」一步一步寫，非同步的步驟用現有的 element task（media element 自己的 task source）；「等 script 做完」的步驟是一個 microtask，和 `<img>` 的一樣。
+- **元素拿著它的 player**（`dom` 的 `MediaPlayer`，一個介面）：選好來源之後經過 `LoadSink::create_media_player` 向 `renderer` 要，之後元素直接叫它播、停、換音量，它的事件由 `renderer` 排回 main thread。`dom` 因此不依賴 `media`。
+- **不讓它被回收**：在播、在載入、擋著 `load` 事件的元素掛在 `ExecutionContext` 上，排著的事件自己拿著元素（和進行中的 `XMLHttpRequest`、`WebSocket` 同一種做法；Blink 的 `HTMLMediaElement::HasPendingActivity`）。
 - 離開文件時暫停（規範：下一個穩定狀態還沒放回去的話）；文件不在了時 player 丟掉、請求取消、stream 關掉。
-- 官方的播放位置在一次 script 執行裡不變（規範的 official playback position）：進 script 之前取一次。
+- 官方的播放位置在一次 script 執行裡不變（規範的 official playback position）：第一次讀時問 player，下一個 microtask 之後才再問，沒有人讀就不用問。
 - `timeupdate` 每 250 ms 一次、`progress` 每 350 ms 一次（Blink 的）。
 - 解碼時的 panic 接住，當成 `MEDIA_ERR_DECODE`：壞的檔案不讓整個 renderer 結束。
 

@@ -155,6 +155,10 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "HTMLIFrameElement",
             "PermissionsPolicy",
             "HTMLImageElement",
+            "HTMLMediaElement",
+            "HTMLAudioElement",
+            "MediaError",
+            "TimeRanges",
             "HTMLPictureElement",
             "HTMLSourceElement",
             "HTMLCanvasElement",
@@ -582,6 +586,8 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "CompositionEvent"
                 | "ValidityState"
                 | "PermissionsPolicy"
+                | "MediaError"
+                | "TimeRanges"
         );
         assert_eq!(desc.node, node, "{}", desc.name);
         assert!(node || desc.kinds.is_empty(), "{}", desc.name);

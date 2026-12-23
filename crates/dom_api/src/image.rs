@@ -159,7 +159,7 @@ pub(crate) fn select_again<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) {
 /// shows: none, at 1). A child frame never laid out is laid out first, at
 /// its iframe's content box (Blink's child frame has its size as its
 /// iframe is inserted); its viewport isn't known before.
-fn environment<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) -> MediaEnvironment {
+pub(crate) fn environment<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) -> MediaEnvironment {
     let read = |layout: &dyn crate::FrameLayout| {
         let viewport = layout.viewport();
         MediaEnvironment::new(
