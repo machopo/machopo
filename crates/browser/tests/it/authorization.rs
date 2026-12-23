@@ -62,6 +62,7 @@ fn default_flags() -> RendererFlags {
         test_fonts: true,
         web_tests: false,
         hide_scrollbars: false,
+        autoplay_without_gesture: false,
         wait_for_all_pipeline_stages_before_draw: true,
         automation: true,
         user_agent: browser::user_agent(),
@@ -2371,7 +2372,7 @@ fn sandboxed_frame_open_url_and_create_new_window_rejected() {
     }
 }
 
-/// Z5 (`RequestFocus` & `DidReceiveUserActivation`): non-main frames —
+/// Z5 (`RequestFocus` & `UpdateUserActivationState`): non-main frames —
 /// including a nested `a.test -> b.test -> sub.a.test` child sharing Process A
 /// with the main frame — cannot impersonate the main local root.
 #[test]
@@ -2420,7 +2421,8 @@ fn request_focus_and_user_activation_reject_non_main_and_nested_same_process_chi
         world.shutdown();
     }
 
-    // 2. Nested same-process child `sub.a.test` sending DidReceiveUserActivation.
+    // 2. Nested same-process child `sub.a.test` telling that the user acted
+    // in the main frame.
     {
         let mut world = DetachedWorld::new();
         let tab = world.new_tab();
@@ -2442,13 +2444,17 @@ fn request_focus_and_user_activation_reject_non_main_and_nested_same_process_chi
         world.send_from(
             nested_a.doc.renderer,
             Some(nested_a.doc.local_root),
-            RendererHostMsg::DidReceiveUserActivation,
+            RendererHostMsg::UpdateUserActivationState {
+                frame: doc_a.local_root,
+                update: protocol::renderer::UserActivationUpdate::Notify,
+            },
         );
         assert!(
-            world
-                .refused
-                .contains(&(nested_a.doc.renderer, BadMessageReason::UnknownLocalRoot)),
-            "nested same-process child sending DidReceiveUserActivation must fail: {:?}",
+            world.refused.contains(&(
+                nested_a.doc.renderer,
+                BadMessageReason::UserActivationOfUnknownFrame
+            )),
+            "nested same-process child sending the main frame's activation must fail: {:?}",
             world.refused
         );
         world.shutdown();

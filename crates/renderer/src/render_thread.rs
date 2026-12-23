@@ -170,6 +170,10 @@ pub struct RendererFlags {
     /// taken. Not with `web_tests`, which those runs through the pipe
     /// aren't, nor with `automation`, whose scenarios try the scrollbars.
     pub hide_scrollbars: bool,
+    /// Media plays though the user hasn't acted on its page (Chromium's
+    /// `--autoplay-policy=no-user-gesture-required`,
+    /// `WebPreferences::autoplay_policy`).
+    pub autoplay_without_gesture: bool,
     /// How long the parser parses at a time once its document has its
     /// body, and how much text it is given at a time.
     pub parser_budget: ParserBudget,
@@ -681,6 +685,8 @@ struct ThreadState {
     media_players: media_player::MediaPlayers,
     web_tests: bool,
     automation: bool,
+    /// `RendererFlags::autoplay_without_gesture`.
+    autoplay_without_gesture: bool,
     user_agent: Rc<str>,
     system_colors: gfx::SystemColors,
     clock: Clock,
@@ -932,7 +938,6 @@ struct LocalRootWidget {
     drag_autoscroll_scheduled: bool,
     new_content_due: Option<Instant>,
     empty_frame_wanted: bool,
-    activation_told: bool,
     /// The browser knows this local root's top window's activation was
     /// consumed since it was last activated (`tell_activation_consumed`).
     consumption_told: bool,
@@ -1293,6 +1298,7 @@ impl RenderThread {
                 media_players,
                 web_tests: flags.web_tests,
                 automation: flags.automation,
+                autoplay_without_gesture: flags.autoplay_without_gesture,
                 user_agent: Rc::from(flags.user_agent.as_str()),
                 system_colors: flags.system_colors,
                 clock: Clock::new(),
@@ -2055,7 +2061,6 @@ impl RenderThread {
                                     active.dispatch_wheel_only(event, document)
                                 }
                             }
-                            active.tell_user_activation();
                             active.tell_activation_consumed();
                         }
                         ToMainThread::RasterFailed { message, count } => active.log_raster_failure(
@@ -2190,7 +2195,6 @@ impl RenderThread {
             drag_autoscroll_scheduled: false,
             new_content_due: None,
             empty_frame_wanted: false,
-            activation_told: false,
             consumption_told: false,
             intersections_computed: None,
             intersections_due: None,
@@ -2454,7 +2458,6 @@ impl RenderThread {
                 drag_autoscroll_scheduled: false,
                 new_content_due: None,
                 empty_frame_wanted: false,
-                activation_told: false,
                 consumption_told: false,
                 intersections_computed: None,
                 intersections_due: None,
@@ -3136,6 +3139,7 @@ impl RenderThread {
                 referrer_policy,
                 permissions_policy,
                 content_security_policies,
+                user_activated,
             } => {
                 // Adopt browser-exported blob grants before any early return so
                 // detached-root or stale commits release them cleanly.
@@ -3202,6 +3206,7 @@ impl RenderThread {
                     // Parsed again here, by the parser the browser read
                     // them with.
                     content_security_policies: content_security_policies.to_site().into(),
+                    user_activated,
                     answer,
                 };
                 if let Some(mut active) = self.active_root(target) {
@@ -4180,6 +4185,7 @@ impl ActiveRoot<'_> {
             referrer_policy,
             permissions_policy,
             content_security_policies,
+            user_activated,
             answer,
         } = commit;
         let time_origin = self
@@ -4244,6 +4250,7 @@ impl ActiveRoot<'_> {
                 referrer_policy,
                 &permissions_policy,
                 &content_security_policies,
+                user_activated,
                 answer,
             )
         } else {
@@ -4282,6 +4289,7 @@ impl ActiveRoot<'_> {
                     referrer_policy,
                     permissions_policy: &permissions_policy,
                     content_security_policies: &content_security_policies,
+                    user_activated,
                 },
             )
         };
@@ -4377,6 +4385,7 @@ impl ActiveRoot<'_> {
         referrer_policy: protocol::network::ReferrerPolicy,
         permissions_policy: &protocol::permissions_policy::WirePermissionsPolicy,
         content_security_policies: &Arc<[site::csp::Policy]>,
+        user_activated: bool,
         answer: Responder<BrowserSender>,
     ) -> bool {
         if self
@@ -4417,6 +4426,7 @@ impl ActiveRoot<'_> {
             referrer_policy,
             permissions_policy,
             content_security_policies,
+            user_activated,
             answer,
         );
         true
@@ -5822,6 +5832,7 @@ mod tests {
             test_fonts: true,
             web_tests: false,
             hide_scrollbars: false,
+            autoplay_without_gesture: false,
             wait_for_all_pipeline_stages_before_draw: false,
             automation: false,
             user_agent: String::new(),
@@ -5908,6 +5919,7 @@ mod tests {
             referrer_policy: protocol::network::ReferrerPolicy::Default,
             permissions_policy: protocol::permissions_policy::WirePermissionsPolicy::default(),
             content_security_policies: Default::default(),
+            user_activated: false,
         }
     }
 
@@ -6560,6 +6572,7 @@ mod tests {
                 is_main_frame: true,
                 replication: FrameReplicationState {
                     name: protocol::bounded_frame_name("initial"),
+                    ..Default::default()
                 },
             },
         ));
@@ -6569,6 +6582,7 @@ mod tests {
                 remote: parent_remote,
                 replication: FrameReplicationState {
                     name: protocol::bounded_frame_name("updated-parent"),
+                    ..Default::default()
                 },
             },
         ));
@@ -6623,6 +6637,7 @@ mod tests {
                 parent: Some(parent_remote),
                 replication: FrameReplicationState {
                     name: protocol::bounded_frame_name("oopif-child"),
+                    ..Default::default()
                 },
                 replaces: None,
                 frame_sink_id: FrameSinkId {
@@ -6675,7 +6690,7 @@ mod tests {
         );
 
         // Subframe local root suppresses tab-level UpdateTitle,
-        // DidReceiveUserActivation, RequestClose, and NewContentTimeout, while
+        // RequestClose, and NewContentTimeout, while
         // still emitting its own routed DidCommitNavigation and DidFinishLoad.
         {
             let mut active = thread.active_root(sub_local).unwrap();
@@ -6693,7 +6708,6 @@ mod tests {
                 cx.notify_activation(win);
             });
             active.update_title();
-            active.tell_user_activation();
             active.tell_load();
             // Even if paint_holding was false on CommitNavigation, subframe must not
             // schedule a main-frame NewContentTimeout.
@@ -6720,9 +6734,7 @@ mod tests {
         assert!(
             sent.iter().all(|r| !matches!(
                 r.msg,
-                RendererHostMsg::UpdateTitle(_)
-                    | RendererHostMsg::DidReceiveUserActivation
-                    | RendererHostMsg::RequestClose
+                RendererHostMsg::UpdateTitle(_) | RendererHostMsg::RequestClose
             )),
             "subframe local root must not send tab-level host messages: {sent:?}"
         );
@@ -6738,6 +6750,7 @@ mod tests {
                 remote: child_remote,
                 replication: FrameReplicationState {
                     name: protocol::bounded_frame_name("swapped"),
+                    ..Default::default()
                 },
                 retire_epoch: 1,
             },
@@ -6748,6 +6761,7 @@ mod tests {
                 remote: child_remote,
                 replication: FrameReplicationState {
                     name: protocol::bounded_frame_name("swapped-2"),
+                    ..Default::default()
                 },
             },
         ));

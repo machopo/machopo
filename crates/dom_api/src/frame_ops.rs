@@ -453,6 +453,7 @@ fn new_proxy<'gc>(
     parent: dom::RemoteWindowParent<'gc>,
 ) -> (Persistent<dom::RemoteWindow>, FrameId) {
     let window = cx.create_remote_window(token.0, replication.name.as_str().to_owned(), parent);
+    cx.set_remote_window_user_activated(window, replication.user_activated);
     let id = frame_tree::of_remote_window(cx, window).expect("a new remote window's frame");
     frame_tree::set_tokens(cx, id, token.0, devtools_token);
     (Persistent::new(cx.gc, window), id)
@@ -590,9 +591,8 @@ pub fn discard_descendants<H: FrameHost>(host: &mut H, frame: FrameId) {
 pub fn create_remote_frame<H: FrameHost>(host: &mut H, init: RemoteFrameInit) {
     let made = host.with_frames(|frames, dom| {
         if let Some(window) = frames.update_remote_frame(dom, &init) {
-            let name = init.replication.name.as_str().to_owned();
             dom.mutate(|cx| {
-                cx.set_remote_window_name(window.get(cx.gc), name);
+                frame_tree::replicate(cx, window.get(cx.gc), &init.replication);
             });
             return None;
         }
@@ -1921,17 +1921,19 @@ impl<E: FrameEngine> Frames<E> {
     /// (`FrameClient::did_notify_user_activation`), to its local root's client.
     pub fn notify_user_activation(&mut self, dom: &Dom, document: &NodeRoot) {
         let doc_id = dom.read(|cx| cx.node_id(document.get(cx.gc)));
-        let Some(local_root) = self
-            .of_document(dom, doc_id)
-            .and_then(|frame| self.local_root_of(dom, frame.id))
-        else {
+        let Some((local_root, token)) = self.of_document(dom, doc_id).and_then(|frame| {
+            Some((
+                self.local_root_of(dom, frame.id)?,
+                self.token(dom, frame.id)?,
+            ))
+        }) else {
             return;
         };
         if let Some(client) = self
             .local_root_data_mut(local_root)
             .and_then(|data| data.client.as_mut())
         {
-            client.did_notify_user_activation();
+            client.did_notify_user_activation(token);
         }
     }
 

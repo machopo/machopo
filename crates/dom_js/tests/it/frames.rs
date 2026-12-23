@@ -393,6 +393,7 @@ fn an_iframes_policy_sent_goes_with_its_frame() {
 #[test]
 fn a_window_gone_leaves_no_pending_promise() {
     let mut engine = engine();
+    engine.dom_mut().set_autoplay_without_gesture(true);
     let before = engine.pending_promises();
     run(
         &mut engine,

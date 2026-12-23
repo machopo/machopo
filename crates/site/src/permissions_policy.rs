@@ -78,6 +78,9 @@ pub enum PermissionsPolicyFeature {
     ChUaHighEntropyValues = 15,
     /// Fullscreen API (`"fullscreen"`, default allowlist `self`).
     Fullscreen = 16,
+    /// Media that plays before the user has acted on the frame, for what they
+    /// did in one around it (`"autoplay"`, default allowlist `self`).
+    Autoplay = 17,
 }
 
 /// A feature's default allowlist when neither header nor container policy
@@ -110,10 +113,11 @@ impl PermissionsPolicyFeature {
         Self::ChUaFormFactors,
         Self::ChUaHighEntropyValues,
         Self::Fullscreen,
+        Self::Autoplay,
     ];
 
     /// Bitmask with every registered feature enabled.
-    pub const ALL_BITS: u64 = 0x1_FFFF;
+    pub const ALL_BITS: u64 = 0x3_FFFF;
 
     /// Canonical lowercase feature token name.
     pub const fn name(self) -> &'static str {
@@ -135,6 +139,7 @@ impl PermissionsPolicyFeature {
             Self::ChUaFormFactors => "ch-ua-form-factors",
             Self::ChUaHighEntropyValues => "ch-ua-high-entropy-values",
             Self::Fullscreen => "fullscreen",
+            Self::Autoplay => "autoplay",
         }
     }
 
@@ -158,6 +163,7 @@ impl PermissionsPolicyFeature {
             "ch-ua-form-factors" => Some(Self::ChUaFormFactors),
             "ch-ua-high-entropy-values" => Some(Self::ChUaHighEntropyValues),
             "fullscreen" => Some(Self::Fullscreen),
+            "autoplay" => Some(Self::Autoplay),
             _ => None,
         }
     }
@@ -198,6 +204,8 @@ impl PermissionsPolicyFeature {
             Some(Self::ChUaHighEntropyValues)
         } else if name.eq_ignore_ascii_case("fullscreen") {
             Some(Self::Fullscreen)
+        } else if name.eq_ignore_ascii_case("autoplay") {
+            Some(Self::Autoplay)
         } else {
             None
         }
@@ -223,6 +231,7 @@ impl PermissionsPolicyFeature {
             14 => Some(Self::ChUaFormFactors),
             15 => Some(Self::ChUaHighEntropyValues),
             16 => Some(Self::Fullscreen),
+            17 => Some(Self::Autoplay),
             _ => None,
         }
     }
@@ -246,7 +255,8 @@ impl PermissionsPolicyFeature {
             | Self::ChUaPlatformVersion
             | Self::ChUaWow64
             | Self::ChUaFormFactors
-            | Self::Fullscreen => DefaultAllowlist::SelfOnly,
+            | Self::Fullscreen
+            | Self::Autoplay => DefaultAllowlist::SelfOnly,
             Self::SyncXhr
             | Self::ChUa
             | Self::ChUaMobile
@@ -1267,6 +1277,26 @@ mod tests {
             bits |= feature.bit();
         }
         assert_eq!(bits, PermissionsPolicyFeature::ALL_BITS);
+    }
+
+    /// A frame of another origin plays for what the user did around it only if
+    /// its iframe says so.
+    #[test]
+    fn autoplay_goes_to_another_origin_when_delegated() {
+        let (a, b) = (origin("https://a.test"), origin("https://b.test"));
+        let root = PermissionsPolicy::create_from_parent(None, &[], Vec::new(), a.clone());
+        let child = |container: &[ParsedDeclaration], origin: &Origin| {
+            PermissionsPolicy::create_from_parent(
+                Some(&root),
+                container,
+                Vec::new(),
+                origin.clone(),
+            )
+            .is_feature_enabled(PermissionsPolicyFeature::Autoplay)
+        };
+        assert!(child(&[], &a) && !child(&[], &b));
+        let allow = parse_allow_attribute("autoplay", &a, Some(&b));
+        assert!(child(&allow, &b));
     }
 
     #[test]

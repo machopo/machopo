@@ -100,6 +100,7 @@ pub(crate) fn subframe() -> (crate::TestEngine, FrameId, LocalFrameToken, Router
             is_main_frame: parent.is_none(),
             replication: FrameReplicationState {
                 name: dom_api::bounded_frame_name(name),
+                ..Default::default()
             },
         });
     }

@@ -332,11 +332,13 @@ pub trait FrameClient {
     /// any active selection in other local roots of the same tab.
     fn selection_focus_claimed(&mut self) {}
 
-    /// User input activated a frame of this local root (HTML's activation
+    /// User input activated `frame` of this local root (HTML's activation
     /// notification steps ran here): the frames around it in other
     /// processes are the browser's to tell (Blink's
     /// `LocalFrameHost::UpdateUserActivationState`). Nothing by default.
-    fn did_notify_user_activation(&mut self) {}
+    fn did_notify_user_activation(&mut self, frame: crate::LocalFrameToken) {
+        let _ = frame;
+    }
 
     /// Requests browser authorization to enter fullscreen on behalf of local
     /// `frame` (`RendererHostMsg::RequestFullscreen`). Returns `true` when a

@@ -320,6 +320,12 @@ struct FrameTreeNode {
     /// Authoritative per-document Storage Access activation bit (W3C Storage
     /// Access API, Chromium's `RenderFrameHostImpl` storage access grant).
     has_storage_access: bool,
+    /// The user acted in its document, or in a frame below it, as their
+    /// renderers told (Chromium's `HasStickyUserActivation`).
+    user_activated: bool,
+    /// They had in the document before, and it counts for this one too
+    /// (Chromium's `has_received_user_gesture_before_nav`).
+    user_activated_before: bool,
 }
 
 /// A navigation sent to commit: which host (`local_token`) it was sent to,
@@ -336,6 +342,8 @@ struct Committing {
     loader: Option<(RendererId, u64)>,
     reporting_source: Option<net::ReportingSourceId>,
     has_storage_access: bool,
+    /// Its `CommitNavigation`'s `user_activated`.
+    user_activated: bool,
     /// The commit as the browser's request of the renderer it was sent to:
     /// its failure names it by this.
     request: Option<(RendererId, u64)>,
@@ -443,6 +451,8 @@ impl FrameTreeNode {
             finished_load: false,
             told_loading: None,
             has_storage_access: false,
+            user_activated: false,
+            user_activated_before: false,
         }
     }
 
@@ -461,6 +471,7 @@ impl FrameTreeNode {
     fn replication_state(&self) -> FrameReplicationState {
         FrameReplicationState {
             name: self.name.clone(),
+            user_activated: self.user_activated || self.user_activated_before,
         }
     }
 }
@@ -2227,6 +2238,7 @@ impl FrameTree {
                 loader: None,
                 reporting_source: None,
                 has_storage_access: false,
+                user_activated: false,
                 request: None,
                 begin: None,
                 sent_at: Instant::now(),
@@ -2405,6 +2417,59 @@ impl FrameTree {
         }
     }
 
+    /// The frames that the user's acting in `frame` activates (HTML's
+    /// activation notification steps): those around it, itself, and those
+    /// below it of its document's origin.
+    pub(crate) fn reached_by_user_activation(
+        &self,
+        frame: FrameTreeNodeId,
+    ) -> Vec<FrameTreeNodeId> {
+        let mut reached = self.ancestors_top_down(frame);
+        let mut below = self.subtree(frame);
+        below.retain(|&below| self.origin(below) == self.origin(frame));
+        reached.extend(below);
+        reached
+    }
+
+    /// `frame` is activated: whether its `replication_state` changed.
+    pub(crate) fn set_user_activated(&mut self, frame: FrameTreeNodeId) -> bool {
+        let known = self.ever_user_activated(frame);
+        if let Some(node) = self.node_mut(frame) {
+            node.user_activated = true;
+        }
+        !known
+    }
+
+    /// Whether the user acted in the document `frame` shows, or where that
+    /// reaches it.
+    pub(crate) fn user_activated(&self, frame: FrameTreeNodeId) -> bool {
+        self.node(frame).is_some_and(|node| node.user_activated)
+    }
+
+    /// Whether they did there, or before in a document this one goes on from.
+    pub fn ever_user_activated(&self, frame: FrameTreeNodeId) -> bool {
+        self.node(frame)
+            .is_some_and(|node| node.user_activated || node.user_activated_before)
+    }
+
+    /// The commit just sent to `frame` says the user acted before it.
+    pub(crate) fn set_committing_user_activated(
+        &mut self,
+        frame: FrameTreeNodeId,
+        local_token: LocalFrameToken,
+        navigation_id: u64,
+        user_activated: bool,
+    ) {
+        if let Some(node) = self.node_mut(frame)
+            && let Some(entry) =
+                node.committing.iter_mut().rev().find(|sent| {
+                    sent.navigation_id == navigation_id && sent.local_token == local_token
+                })
+        {
+            entry.user_activated = user_activated;
+        }
+    }
+
     /// Clears `has_storage_access` on every child frame (and pending commit)
     /// whose `(embedded_site, top_level_site)` matches, returning every
     /// affected `(renderer, loader)` so the caller can clear `LoaderParams`.
@@ -2555,6 +2620,7 @@ impl FrameTree {
             committed_loader,
             committed_reporting_source,
             committed_storage_access,
+            user_activated_before,
             parent,
         ) = {
             let Some(node) = self.node_mut(frame) else {
@@ -2568,6 +2634,7 @@ impl FrameTree {
                 committed_loader,
                 committed_reporting_source,
                 committed_storage_access,
+                user_activated_before,
             ) = if navigation_id == protocol::renderer::RENDERER_COMMIT {
                 let javascript = url
                     .split_once(':')
@@ -2586,6 +2653,7 @@ impl FrameTree {
                     None,
                     None,
                     false,
+                    node.user_activated_before,
                 )
             } else {
                 let Some(at) = node.committing.iter().position(|sent| {
@@ -2633,6 +2701,7 @@ impl FrameTree {
                     sent.loader,
                     sent.reporting_source,
                     sent.has_storage_access,
+                    sent.user_activated,
                 )
             };
             (
@@ -2643,6 +2712,7 @@ impl FrameTree {
                 committed_loader,
                 committed_reporting_source,
                 committed_storage_access,
+                user_activated_before,
                 node.parent,
             )
         };
@@ -2670,6 +2740,9 @@ impl FrameTree {
             node.current_loader = committed_loader;
             node.reporting_source = committed_reporting_source;
             node.has_storage_access = committed_storage_access;
+            // Its window has no activation yet.
+            node.user_activated = false;
+            node.user_activated_before = user_activated_before;
             // Only compared for equality: wrapping past 2^64 commits of a
             // frame would need it to show that one again to matter.
             node.document_sequence = node.document_sequence.wrapping_add(1);
@@ -3723,6 +3796,69 @@ mod tests {
         assert_eq!(tree.document_sequence(FrameTreeNodeId(999_999)), None);
     }
 
+    /// Acting in a frame reaches those around it, whatever their origin, and
+    /// those below it of its own; the other renderers are to be told of each
+    /// once.
+    #[test]
+    fn the_frames_a_user_acts_in() {
+        let (mut tree, root) = tree();
+        let mut child = |parent, frame, url| {
+            let child = add(&mut tree, parent, frame, "", false, SandboxFlags::NONE).unwrap();
+            commit_at(&mut tree, child, u64::from(frame), url);
+            child
+        };
+        let a = child(root, 1, "https://a.test/");
+        let beside = child(root, 2, "https://a.test/");
+        let b = child(a, 3, "https://b.test/");
+        let same = child(b, 4, "https://a.test/");
+        let activated = |tree: &FrameTree| {
+            [root, a, beside, b, same]
+                .map(|frame| tree.replication_state(frame).unwrap().user_activated)
+        };
+        assert_eq!(activated(&tree), [false; 5]);
+        assert_eq!(tree.reached_by_user_activation(a), [root, a, same]);
+        assert_eq!(tree.reached_by_user_activation(b), [root, a, b]);
+        assert_eq!(tree.reached_by_user_activation(beside), [root, beside]);
+        assert!(tree.set_user_activated(b));
+        assert!(!tree.set_user_activated(b), "known already");
+        assert_eq!(activated(&tree), [false, false, false, true, false]);
+        assert!(tree.user_activated(b) && !tree.user_activated(a));
+    }
+
+    /// A new document hasn't been acted in; the browser says whether the user's
+    /// acting before counts for it. A document its renderer makes itself in
+    /// that one's place has what it had.
+    #[test]
+    fn what_goes_on_of_a_users_acting() {
+        let (mut tree, root) = tree();
+        let f1 = add(&mut tree, root, 1, "", false, SandboxFlags::NONE).unwrap();
+        assert!(tree.set_user_activated(f1));
+        commit(&mut tree, f1, 1, "https://a.test/");
+        assert!(!tree.user_activated(f1) && !tree.ever_user_activated(f1));
+
+        for (id, activated) in [(2, true), (3, false), (4, true)] {
+            tree.committing(
+                f1,
+                id,
+                "https://a.test/",
+                CommittedOrigin::opaque(),
+                protocol::sandbox::SandboxFlags::NONE,
+                opener(CrossOriginOpenerPolicy::UnsafeNone),
+            );
+            tree.set_committing_user_activated(f1, local(1), id, activated);
+            tree.did_commit(f1, id, "https://a.test/").unwrap();
+            assert_eq!(tree.ever_user_activated(f1), activated, "{id}");
+            assert!(!tree.user_activated(f1), "{id}");
+            let told = tree.replication_state(f1).unwrap().user_activated;
+            assert_eq!(told, activated, "{id}");
+        }
+        assert!(!tree.set_user_activated(f1), "known already");
+        assert!(tree.user_activated(f1));
+        tree.did_commit(f1, protocol::renderer::RENDERER_COMMIT, "javascript:1")
+            .unwrap();
+        assert!(!tree.user_activated(f1) && tree.ever_user_activated(f1));
+    }
+
     /// The browser sent `frame` navigation `id` to commit at `url`, of an
     /// opaque origin, and the renderer committed it.
     fn commit(tree: &mut FrameTree, frame: FrameTreeNodeId, id: u64, url: &str) {
@@ -4105,6 +4241,7 @@ mod tests {
             Some(FrameReplicationState {
                 // Its container's `name`, as it was made.
                 name: protocol::bounded_frame_name("sub"),
+                user_activated: false,
             })
         );
 

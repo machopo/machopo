@@ -137,6 +137,8 @@ pub struct MediaSupport<'a, 'gc> {
 /// Why a `play()`'s promise is rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayError {
+    /// The user hasn't acted on the page.
+    NotAllowed,
     /// The element loads something else.
     Load,
     /// `pause()`.
@@ -365,9 +367,17 @@ pub(crate) struct MediaChanges {
     /// with: here, not with the elements, as an element that is collected
     /// leaves its promises behind.
     waiting: Cell<Vec<(NodeId, u64)>>,
+    /// Media plays though the user hasn't acted on its page (Chromium's
+    /// `--autoplay-policy=no-user-gesture-required`).
+    autoplay_without_gesture: Cell<bool>,
 }
 
 impl Dom {
+    /// Whether media plays though the user hasn't acted on its page.
+    pub fn set_autoplay_without_gesture(&mut self, allowed: bool) {
+        self.changes.media.autoplay_without_gesture.set(allowed);
+    }
+
     /// What the elements are to play, for their host to make players for
     /// (`Cx::media_player_made`).
     pub fn take_media_loads(&mut self) -> Vec<MediaLoad> {
@@ -583,6 +593,10 @@ impl<'gc> Cx<'_, 'gc> {
     /// `play()`, whose promise is `promise`: rejected at once if it fails.
     pub fn play_media(&self, element: NodeRef<'gc>, promise: u64) -> Result<(), PlayError> {
         self.with_media(element, |media| {
+            // One that plays is only told so.
+            if media.state.paused && !media.cx.may_play(media.document()) {
+                return Err(PlayError::NotAllowed);
+            }
             let unsupported = media
                 .data
                 .error
@@ -755,6 +769,42 @@ impl<'gc> Cx<'_, 'gc> {
             self.plays_settled(plays);
         }
         settled
+    }
+
+    /// Whether what `document` has may play though the user hasn't just acted
+    /// on it (Blink's `AutoplayPolicy::IsDocumentAllowedToPlay`): they have in
+    /// its frame, or, if it may use `autoplay`, in one around it.
+    fn may_autoplay(&self, document: NodeRef<'gc>) -> bool {
+        if self.changes.media.autoplay_without_gesture.get() {
+            return true;
+        }
+        // Only what a page shows is asked.
+        let Some(mut frame) = self.frame_of_document(document) else {
+            return true;
+        };
+        let delegated =
+            self.document_allows_feature(document, site::PermissionsPolicyFeature::Autoplay);
+        loop {
+            if self.frame_user_activated(frame) {
+                return true;
+            }
+            match self.frame_parent(frame) {
+                Some(parent) if delegated => frame = parent,
+                _ => return false,
+            }
+        }
+    }
+
+    /// Whether `play()` may play what `document` has (Blink's
+    /// `AutoplayPolicy::RequestPlay`): also in a window that the user has just
+    /// had opened, by acting on its opener.
+    fn may_play(&self, document: NodeRef<'gc>) -> bool {
+        let just_opened = || {
+            let opener = self.frame_opener(self.frame_of_document(document)?)?;
+            let window = self.window_of(self.frame_document(opener)?)?;
+            Some(self.has_transient_activation(window))
+        };
+        self.may_autoplay(document) || just_opened().unwrap_or(false)
     }
 
     /// `play()`'s promise `promise`, of an element of `document`, is yet to
@@ -1621,7 +1671,11 @@ impl<'gc> Media<'_, '_, 'gc> {
         let sandboxed = self.cx.sandbox_flags(self.document())
             & site::sandbox::SandboxFlags::AUTOMATIC_FEATURES.bits()
             != 0;
-        self.state.can_autoplay && self.state.paused && self.has_autoplay() && !sandboxed
+        self.state.can_autoplay
+            && self.state.paused
+            && self.has_autoplay()
+            && !sandboxed
+            && self.cx.may_autoplay(self.document())
     }
 
     /// It plays, or would if there were enough of the file.

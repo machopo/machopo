@@ -130,6 +130,13 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
+    /// Whether the user has acted in `window`'s frame, as the browser tells.
+    pub fn set_remote_window_user_activated(&self, window: Gc<'gc, RemoteWindow>, activated: bool) {
+        if let Some(frame) = window.frame.get(self.gc) {
+            self.set_frame_user_activated(frame, activated);
+        }
+    }
+
     /// Whether `window`'s frame is loading, as the browser last told; not
     /// once it is gone.
     pub fn remote_window_loading(&self, window: Gc<'gc, RemoteWindow>) -> bool {

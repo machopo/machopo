@@ -701,6 +701,9 @@ fn make_engine(thread: &ThreadState) -> Box<dyn ScriptEngine> {
     let mut engine = make(EngineSettings {
         web_tests: thread.web_tests,
     });
+    engine
+        .dom_mut()
+        .set_autoplay_without_gesture(thread.autoplay_without_gesture);
     if let Some(terminator) = &thread.terminator {
         terminator.set(engine.terminator());
     }

@@ -104,6 +104,7 @@ const EVENTS: &[&str] = &[
 /// A page at `https://example.test/dir/page`, 800 by 600.
 fn media_page() -> Page {
     let (mut dom, nodes, _) = page(false, &["audio"]);
+    dom.0.borrow_mut().set_autoplay_without_gesture(true);
     let (document, audio) = (nodes[0].clone(), nodes[3].clone());
     let (window, frame) = dom.mutate(|cx| {
         let document = document.get(cx.gc);

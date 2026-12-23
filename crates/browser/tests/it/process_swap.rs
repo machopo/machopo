@@ -306,7 +306,10 @@ fn the_sink_before_stands_in_till_the_new_one_draws_if_the_user_acted() {
         // As Viz tells (there is none here).
         web_contents.on_navigation_event(ContentsEvent::FirstFrame(before));
         if acted {
-            web_contents.on_renderer_message(&RendererHostMsg::DidReceiveUserActivation);
+            web_contents.on_renderer_message(&RendererHostMsg::UpdateUserActivationState {
+                frame: web_contents.frame_tree().root_local_token(),
+                update: protocol::renderer::UserActivationUpdate::Notify,
+            });
         }
         load(&mut web_contents, &host_rx, &b);
         assert_ne!(web_contents.frame_sink_id(), before);

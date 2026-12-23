@@ -1374,11 +1374,7 @@ impl FrameMouse {
             if target.is_none()
                 && (self.dialog_light_dismiss.is_some() || self.popover_light_dismiss.is_some())
             {
-                host.mutate(|cx| {
-                    if let Some(window) = cx.window_of(document.get(cx.gc)) {
-                        cx.notify_activation(window);
-                    }
-                });
+                notify_activation(host, document);
             }
         }
         let Some(target) = target else {

@@ -28,7 +28,7 @@ struct Told {
     /// made here.
     children: Vec<(Option<FrameToken>, Option<String>, bool)>,
     committed_here: Vec<LocalFrameToken>,
-    activations: usize,
+    activations: Vec<LocalFrameToken>,
     detached: Vec<FrameToken>,
     /// Each child frame made: its parent's token, its name, whether
     /// script made it, the stack given, its iframe's sandbox flags.
@@ -82,8 +82,8 @@ impl dom_api::FrameClient for Client {
     fn frame_detached(&mut self, frame: FrameToken) {
         self.0.borrow_mut().detached.push(frame);
     }
-    fn did_notify_user_activation(&mut self) {
-        self.0.borrow_mut().activations += 1;
+    fn did_notify_user_activation(&mut self, frame: LocalFrameToken) {
+        self.0.borrow_mut().activations.push(frame);
     }
     fn navigate(&mut self, _: &dom_api::NavigationAsked<'_>, _: &Dom) -> Option<u64> {
         self.1.then_some(9)
@@ -262,10 +262,10 @@ fn a_user_activation_is_told_to_the_local_roots_host() {
     let mut frames = Frames::new();
     let tree = make_tree(&mut dom, &mut frames, false);
     frames.notify_user_activation(&dom, &tree.child_document);
-    assert_eq!(tree.told.borrow().activations, 1);
+    assert_eq!(tree.told.borrow().activations, [LocalFrameToken(CHILD)]);
     let stray = dom.mutate(|cx| cx.root(cx.create_document(true)));
     frames.notify_user_activation(&dom, &stray);
-    assert_eq!(tree.told.borrow().activations, 1);
+    assert_eq!(tree.told.borrow().activations.len(), 1);
     drop((stray, tree, frames));
 }
 
@@ -372,7 +372,44 @@ fn a_key_pressed_tells_the_host_of_the_activation() {
     crate::with_host(&test_dom, |host| {
         handler.handle_key(host, &tree.document, &crate::input::key(true, "a", "a", 0));
     });
-    assert_eq!(tree.told.borrow().activations, 1);
+    assert_eq!(tree.told.borrow().activations, [LocalFrameToken(ROOT)]);
+    drop(tree);
+}
+
+/// So does a press on nothing that an open popover is dismissed by, though no
+/// event says so.
+#[test]
+fn a_press_that_dismisses_tells_the_host_of_the_activation() {
+    // Its layout, which finds nothing where the press is.
+    let (test_dom, _, _) = crate::geometry::page(false, &[]);
+    let tree = {
+        let frames = test_dom.1.frames.clone();
+        let mut dom = test_dom.0.borrow_mut();
+        make_tree(&mut dom, &mut frames.borrow_mut(), false)
+    };
+    let press = dom_api::MouseInput {
+        action: dom_api::MouseAction::Down {
+            button: dom_api::MouseButton::Primary,
+            click_count: 1,
+        },
+        point: gfx::PointF::new(1.0, 1.0),
+        buttons: 1,
+        modifiers: 0,
+    };
+    for open in [false, true] {
+        if open {
+            test_dom.0.borrow_mut().mutate(|cx| {
+                let document = tree.document.get(cx.gc);
+                let popover = cx.create_element(document, dom::QualName::html("div"));
+                cx.push_auto_popover(document, popover);
+            });
+        }
+        crate::with_host(&test_dom, |host| {
+            dom_api::EventHandler::default().handle_mouse(host, &tree.document, &press);
+        });
+        let expected: &[_] = if open { &[LocalFrameToken(ROOT)] } else { &[] };
+        assert_eq!(tree.told.borrow().activations, expected);
+    }
     drop(tree);
 }
 
@@ -587,12 +624,20 @@ fn a_proxy_told_of_is_made_once() {
         is_main_frame: false,
         replication: dom_api::FrameReplicationState {
             name: dom_api::bounded_frame_name(name),
+            user_activated: name == "two",
         },
     };
-    let named = |dom: &crate::TestDom| {
+    let told = |dom: &crate::TestDom| {
         let frames = dom.1.frames.borrow();
         let window = frames.remote_window(&dom.dom(), RemoteFrameToken([8; 16]))?;
-        Some(dom.read(|cx| cx.remote_window_name(window.get(cx.gc))))
+        Some(dom.read(|cx| {
+            let window = window.get(cx.gc);
+            let frame = cx.frame_of_token([8; 16], true).unwrap();
+            (
+                cx.remote_window_name(window),
+                cx.frame_user_activated(frame),
+            )
+        }))
     };
     let proxies = |dom: &crate::TestDom| dom.1.frames.borrow().remote_frames().count();
     assert_eq!(proxies(&dom), 1);
@@ -600,12 +645,12 @@ fn a_proxy_told_of_is_made_once() {
     crate::with_host(&dom, |host| dom_api::create_remote_frame(host, init("one")));
     assert_eq!(proxies(&dom), 2);
     assert_eq!(hooks(&dom), ["proxy false"]);
-    assert_eq!(named(&dom), Some("one".to_owned()));
+    assert_eq!(told(&dom), Some(("one".to_owned(), false)));
 
     crate::with_host(&dom, |host| dom_api::create_remote_frame(host, init("two")));
     assert_eq!(proxies(&dom), 2);
     assert!(hooks(&dom).is_empty());
-    assert_eq!(named(&dom).as_deref(), Some("two"));
+    assert_eq!(told(&dom), Some(("two".to_owned(), true)));
     drop(tree);
 }
 
@@ -630,6 +675,7 @@ fn a_child_swapped_for_a_proxy_hands_its_realm_on() {
                 RemoteFrameToken([9; 16]),
                 dom_api::FrameReplicationState {
                     name: dom_api::bounded_frame_name("swapped"),
+                    user_activated: true,
                 },
             )
         })
@@ -660,6 +706,7 @@ fn a_child_swapped_for_a_proxy_hands_its_realm_on() {
     // At its iframe, known by the token given and to DevTools as before.
     let (at_owner, devtools, name) = dom.read(|cx| {
         let id = dom_api::frame_tree::remote_of_owner(cx, tree.local_owner.get(cx.gc)).unwrap();
+        assert!(cx.frame_user_activated(cx.frame(id.0).unwrap()));
         let window = cx.remote_window(tree.local_owner.get(cx.gc)).unwrap();
         (
             dom_api::frame_tree::remote_token(cx, id),
@@ -1347,6 +1394,7 @@ fn what_the_browser_tells_of_a_proxy_is_its_windows() {
     let tree = make_tree(&mut dom, &mut frames, false);
     let told = dom_api::FrameReplicationState {
         name: dom_api::bounded_frame_name("far"),
+        user_activated: true,
     };
     assert!(!frames.update_replication_state(&mut dom, RemoteFrameToken([77; 16]), &told));
     assert!(frames.mark_remote_crashed(&dom, RemoteFrameToken(REMOTE)));
@@ -1356,6 +1404,7 @@ fn what_the_browser_tells_of_a_proxy_is_its_windows() {
     frames.set_remote_page_state(&mut dom, RemoteFrameToken([77; 16]), false, 9);
     let (name, page) = dom.read(|cx| {
         let window = tree.remote_window.get(cx.gc);
+        assert!(cx.frame_user_activated(cx.frame(tree.remote.0).unwrap()));
         (
             cx.remote_window_name(window),
             cx.remote_window_page_state(window),
@@ -1590,6 +1639,7 @@ fn a_main_frame_gone_to_another_process_leaves_a_proxy() {
         is_main_frame: true,
         replication: dom_api::FrameReplicationState {
             name: dom_api::bounded_frame_name("moved"),
+            ..Default::default()
         },
     };
 
@@ -1755,6 +1805,7 @@ fn a_local_roots_first_document_takes_its_place_in_the_tree() {
     );
     let named = |name: &str| dom_api::FrameReplicationState {
         name: dom_api::bounded_frame_name(name),
+        ..Default::default()
     };
     frames.configure_local_root(
         &mut dom,

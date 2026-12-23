@@ -213,6 +213,9 @@ pub enum BadMessageReason {
     /// `DidExitFullscreenLocal`) naming a `LocalFrameToken` that is unknown,
     /// speculative, or routed through the wrong local root.
     InvalidFullscreenRequest,
+    /// An `UpdateUserActivationState` naming a `LocalFrameToken` that is
+    /// unknown, speculative, or routed through the wrong local root.
+    UserActivationOfUnknownFrame,
     /// A Storage Access IPC (`HasStorageAccess` or `RequestStorageAccess`)
     /// naming a `LocalFrameToken` that is unknown, speculative, or routed
     /// through the wrong local root.
@@ -502,6 +505,10 @@ impl BadMessageReason {
                 check: "dom_api::Frames looks up the committed local frame token and its owning local root before calling FrameClient fullscreen methods",
                 test: "crates/browser/tests/it/fullscreen.rs",
             },
+            Self::UserActivationOfUnknownFrame => BadMessageGuard::SenderChecked {
+                check: "dom_api::Frames looks up the committed local frame token and its owning local root before calling FrameClient::did_notify_user_activation, and a consumption names the local root itself",
+                test: "crates/browser/src/web_contents.rs; crates/dom_api/tests/it/frame_ops.rs",
+            },
             Self::InvalidStorageAccessRequest => BadMessageGuard::SenderChecked {
                 check: "dom_api::Frames looks up the committed local frame token and its owning local root before calling FrameClient storage access methods",
                 test: "crates/browser/tests/it/storage_access.rs",
@@ -583,6 +590,7 @@ impl BadMessageReason {
             Self::InvalidPostData => "InvalidPostData",
             Self::InvalidClipboardRequest => "InvalidClipboardRequest",
             Self::InvalidFullscreenRequest => "InvalidFullscreenRequest",
+            Self::UserActivationOfUnknownFrame => "UserActivationOfUnknownFrame",
             Self::InvalidStorageAccessRequest => "InvalidStorageAccessRequest",
             Self::InvalidTitle => "InvalidTitle",
             Self::InvalidSrcdoc => "InvalidSrcdoc",
@@ -657,6 +665,7 @@ mod tests {
         BadMessageReason::InvalidPostData,
         BadMessageReason::InvalidClipboardRequest,
         BadMessageReason::InvalidFullscreenRequest,
+        BadMessageReason::UserActivationOfUnknownFrame,
         BadMessageReason::InvalidStorageAccessRequest,
         BadMessageReason::InvalidTitle,
         BadMessageReason::InvalidSrcdoc,

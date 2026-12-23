@@ -150,6 +150,16 @@ pub fn remote_window<'gc>(
     cx.frame_remote_window(cx.frame(frame.0)?)
 }
 
+/// What the browser tells of the frame of `window` now.
+pub fn replicate<'gc>(
+    cx: &Cx<'_, 'gc>,
+    window: elise::Gc<'gc, dom::RemoteWindow>,
+    replication: &crate::FrameReplicationState,
+) {
+    cx.set_remote_window_name(window, replication.name.as_str().to_owned());
+    cx.set_remote_window_user_activated(window, replication.user_activated);
+}
+
 /// The remote frame of `owner` (an `<iframe>`), if its document is in
 /// another process.
 pub fn remote_of_owner<'gc>(cx: &Cx<'_, 'gc>, owner: NodeRef<'gc>) -> Option<FrameId> {

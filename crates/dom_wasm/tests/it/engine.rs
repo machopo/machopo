@@ -930,6 +930,7 @@ const SIBLING: dom_api::RemoteFrameToken = dom_api::RemoteFrameToken([0xA2; 16])
 fn told(name: &str) -> dom_api::FrameReplicationState {
     dom_api::FrameReplicationState {
         name: dom_api::bounded_frame_name(name),
+        ..Default::default()
     }
 }
 

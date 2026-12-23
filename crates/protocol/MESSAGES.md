@@ -10,7 +10,7 @@
 | --- | --- | ---: | ---: | ---: |
 | `RendererMsg` | Browser -> Renderer | 86 | 54 | 20 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 5 | 2 | 1 |
-| `RendererHostMsg` | Renderer -> Browser | 102 | 66 | 18 |
+| `RendererHostMsg` | Renderer -> Browser | 101 | 67 | 18 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 7 | 3 | 0 |
 | `VizHostMsg` | Viz -> Browser | 9 | 4 | 0 |
 | `ToGpu` | Browser -> GPU process | 8 | 2 | 0 |
@@ -183,13 +183,12 @@
 | `DidAdvanceFocus` | `fixed` | for RendererMsg::AdvanceFocus | — | renderer-scope |
 | `InputEventAck` | `fixed` | — | — | — |
 | `ScrollRectToVisibleInParent` | `fixed` | — | — | — |
-| `UpdateUserActivationState` | `fixed` | — | — | — |
+| `UpdateUserActivationState` | `fixed` | none | frame-tree | renderer-frame |
 | `RequestFullscreen` | `fixed` | RendererMsg::EnterFullscreen/FullscreenRejected | frame-tree | renderer-frame |
 | `ExitFullscreen` | `fixed` | RendererMsg::ExitFullscreen | frame-tree | renderer-frame |
 | `DidExitFullscreenLocal` | `fixed` | none | frame-tree | renderer-frame |
 | `HasStorageAccess` | `fixed` | RendererMsg::StorageAccessResult | frame-tree | renderer-frame |
 | `RequestStorageAccess` | `fixed` | RendererMsg::StorageAccessResult | frame-tree | renderer-frame |
-| `DidReceiveUserActivation` | `fixed` | — | — | — |
 | `UpdateTitle` | `bounded(12KiB)` | — | frame-tree | renderer-scope |
 | `FetchResource` | `legacy-unbounded` | RendererMsg::ResourceResponse/ResourceResponseHead | loader-table | loader-origin |
 | `CancelResource` | `fixed` | none | — | renderer-scope |

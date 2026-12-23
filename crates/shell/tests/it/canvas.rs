@@ -1273,6 +1273,7 @@ w.postMessage({ kind: 'init', canvas: off }, [off]);
         test_fonts: true,
         web_tests: false,
         hide_scrollbars: false,
+        autoplay_without_gesture: false,
         wait_for_all_pipeline_stages_before_draw: false,
         automation: true,
         user_agent: browser::user_agent(),

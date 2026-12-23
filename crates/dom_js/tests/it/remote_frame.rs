@@ -293,6 +293,7 @@ impl FrameLayout for RecordingLayout {
 fn replication(name: &str, _host: &str, _sandbox: SandboxFlags) -> FrameReplicationState {
     FrameReplicationState {
         name: dom_api::bounded_frame_name(name),
+        ..Default::default()
     }
 }
 

@@ -8,7 +8,9 @@ use browser::{AudioService, RendererLauncher};
 use net::test_server::{Gate, Route, TestServer};
 
 use crate::dom_storage::titles_until;
-use crate::navigation::{SCRIPT_ENGINES, TIMEOUT, in_memory, server, tab_in, tab_launched};
+use crate::navigation::{
+    SCRIPT_ENGINES, TIMEOUT, in_memory, server, tab_in, tab_shown, tab_with_renderer_flags,
+};
 use crate::renderer_process::launching;
 
 const RATE: u32 = 8_000;
@@ -37,7 +39,8 @@ fn wav(frames: u32) -> Vec<u8> {
 type Heard = Arc<Mutex<Vec<f32>>>;
 
 /// The title that the page at `server`'s `/` ends with, which begins with `[`,
-/// in a renderer that `launcher` launches; and what was heard.
+/// in a renderer that `launcher` launches and that plays without the user's
+/// acting; and what was heard.
 fn title_and_sound(launcher: RendererLauncher, server: &TestServer) -> (String, Vec<f32>) {
     let heard = Heard::default();
     let hears = heard.clone();
@@ -49,8 +52,12 @@ fn title_and_sound(launcher: RendererLauncher, server: &TestServer) -> (String, 
             .extend(left.filter(|left| left.abs() > 0.001));
     });
     let partition = in_memory().with_audio(AudioService::new(Box::new(manager)));
+    let flags = browser::RendererFlags {
+        autoplay_without_gesture: true,
+        ..crate::window_open::flags(false)
+    };
     let (mut web_contents, host_rx) =
-        tab_launched(launcher, false, gfx::SystemColors::DEFAULT, partition);
+        tab_shown(tab_with_renderer_flags(launcher, flags, partition));
     web_contents.navigate(server.url("/"));
     let title = titles_until(&mut web_contents, &host_rx, |title| title.starts_with('['));
     web_contents.shutdown();

@@ -328,6 +328,7 @@ struct App {
     profile: browser::Profile,
     /// What the window's sound comes out of.
     audio: browser::AudioService,
+    autoplay_without_gesture: bool,
     /// Network service settings (cookie encryption, blocked loopback ports,
     /// and `--remote-debugging-pipe`'s host rules and trust anchors when present).
     network: NetworkContextParams,
@@ -742,6 +743,7 @@ impl App {
                 wait_for_all_pipeline_stages_before_draw: false,
                 caret_blink_interval,
                 hide_scrollbars: false,
+                autoplay_without_gesture: self.autoplay_without_gesture,
                 profile: self.profile.clone(),
                 audio: self.audio.clone(),
                 // Where it opens (Chromium's `initial_screen_size`): moved
@@ -1470,6 +1472,8 @@ pub struct Options {
     pub profile: browser::Profile,
     /// The system's sound output, or with `--disable-audio-output` none.
     pub audio: browser::AudioService,
+    /// `RendererFlags::autoplay_without_gesture` (`--autoplay-policy`).
+    pub autoplay_without_gesture: bool,
     /// `--scale`: the device scale factor in place of the screen's (as
     /// Chromium's `--force-device-scale-factor`), the window that many
     /// physical px a CSS px. The real window's scenarios run with 1, as
@@ -1893,6 +1897,7 @@ pub fn run(options: Options) -> Result<(), String> {
         remote_debugging,
         profile,
         audio,
+        autoplay_without_gesture,
         scale,
         gpu_process,
     } = options;
@@ -1914,6 +1919,7 @@ pub fn run(options: Options) -> Result<(), String> {
         process_per_tab,
         profile,
         audio,
+        autoplay_without_gesture,
         network,
         proxy: event_loop.create_proxy(),
         running: None,

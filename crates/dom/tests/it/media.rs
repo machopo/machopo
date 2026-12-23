@@ -9,9 +9,9 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use dom::{
-    Cx, Dom, DueMediaTask, ElementTaskKind, MediaFailure, MediaLoad, MediaNetworkState,
+    Cx, Dom, DomWindow, DueMediaTask, ElementTaskKind, MediaFailure, MediaLoad, MediaNetworkState,
     MediaPlayer, MediaPlayerEvent, MediaPreload, MediaReadyState, MediaSupport, NodeRef, NodeRoot,
-    PlayError, QualName, SettledPlays, names,
+    PlayError, QualName, RemoteWindowParent, SettledPlays, names,
 };
 use site::csp::{Delivery, Disposition, Policy, SelfSource};
 
@@ -407,6 +407,165 @@ fn autoplay_not_in_a_sandbox() {
     let (player, _) = page.player();
     page.all_there(player, 4.0);
     assert!(page.on(|cx, element| cx.media_paused(element)));
+}
+
+/// `page`'s document in a page's main frame, as a tab shows it: the frame.
+fn in_a_tab(page: &mut Page) -> u64 {
+    page.on(|cx, element| {
+        let frame = cx.create_frame(Some(cx.create_page(None, false, false)));
+        cx.set_frame_document(frame, cx.document_of(element));
+        cx.frame_id(frame)
+    })
+}
+
+/// Whether the element plays by `play()`, and by `autoplay` once all of its
+/// file is there.
+fn plays(page: &mut Page, player: u64) -> (bool, bool) {
+    page.tell(
+        player,
+        MediaPlayerEvent::Ready(MediaReadyState::CurrentData),
+    );
+    page.ready(player, MediaReadyState::EnoughData);
+    let autoplays = !page.on(|cx, element| cx.media_paused(element));
+    let plays = page.play(1);
+    assert!(matches!(plays, Ok(()) | Err(PlayError::NotAllowed)));
+    // As it was, and to autoplay again.
+    page.on(|cx, element| {
+        cx.pause_media(element);
+        cx.load_media(element);
+    });
+    (plays.is_ok(), autoplays)
+}
+
+/// A page's sound waits for the user to have acted on it, or on what is
+/// around it if that lets it.
+#[test]
+fn not_before_the_user_acts() {
+    let mut page = page(&[("autoplay", ""), ("src", "a.wav")]);
+    let try_it = |page: &mut Page| {
+        let (player, _) = page.player();
+        page.tell(player, MediaPlayerEvent::Metadata { duration: 4.0 });
+        plays(page, player)
+    };
+    assert_eq!(try_it(&mut page), (true, true), "no one shows it");
+    let frame = in_a_tab(&mut page);
+    assert_eq!(try_it(&mut page), (false, false));
+    page.dom.set_autoplay_without_gesture(true);
+    assert_eq!(try_it(&mut page), (true, true));
+    page.dom.set_autoplay_without_gesture(false);
+
+    // In the document before, as the browser says.
+    let before = |cx: &Cx<'_, '_>, activated| {
+        cx.set_frame_user_activated(cx.frame(frame).unwrap(), activated);
+    };
+    page.on(|cx, _| before(cx, true));
+    assert_eq!(try_it(&mut page), (true, true));
+    page.on(|cx, _| before(cx, false));
+    assert_eq!(try_it(&mut page), (false, false));
+    page.on(|cx, element| {
+        let window = cx.window_of(cx.document_of(element)).unwrap();
+        cx.notify_activation(window);
+        cx.consume_activation(window);
+    });
+    assert_eq!(try_it(&mut page), (true, true), "long ago");
+}
+
+/// In an iframe, of a page in another process: what the user did there counts
+/// if the page lets the iframe `autoplay`.
+#[test]
+fn for_what_the_user_did_around_it() {
+    for (allowed, expected) in [(true, Ok(())), (false, Err(PlayError::NotAllowed))] {
+        let mut page = page(&[("src", "a.wav")]);
+        let frame = in_a_tab(&mut page);
+        page.on(|cx, element| {
+            let top =
+                cx.create_remote_window([1; 16], String::new(), RemoteWindowParent::Top(None));
+            let middle = cx.create_remote_window(
+                [2; 16],
+                String::new(),
+                RemoteWindowParent::Remote {
+                    parent: top,
+                    previous: None,
+                },
+            );
+            cx.set_frame_remote_parent(cx.frame(frame).unwrap(), middle, None);
+            let origin = url::Url::parse(AT).unwrap().origin();
+            let header = if allowed { "" } else { "autoplay=()" };
+            let policy = site::PermissionsPolicy::create_from_parent(
+                None,
+                &[],
+                site::permissions_policy::parse_header_value(header, &origin),
+                origin,
+            );
+            cx.set_document_permissions_policy(cx.document_of(element), policy);
+        });
+        assert_eq!(page.play(1), Err(PlayError::NotAllowed));
+        let top_acted = |cx: &Cx<'_, '_>, acted| {
+            let top = cx.frame_of_token([1; 16], true).unwrap();
+            let DomWindow::Remote(window) = cx.frame_window(top).unwrap() else {
+                panic!("a remote window");
+            };
+            cx.set_remote_window_user_activated(window, acted);
+        };
+        page.on(|cx, _| top_acted(cx, true));
+        assert_eq!(page.play(1), expected);
+        page.on(|cx, element| {
+            cx.pause_media(element);
+            top_acted(cx, false);
+        });
+        assert_eq!(page.play(1), Err(PlayError::NotAllowed));
+        page.on(|cx, _| cx.set_frame_user_activated(cx.frame(frame).unwrap(), true));
+        assert_eq!(page.play(1), Ok(()), "in the iframe itself");
+    }
+}
+
+/// A window the user just had opened may `play()`, though it doesn't by itself.
+#[test]
+fn in_a_window_just_opened() {
+    let mut page = page(&[("autoplay", ""), ("src", "a.wav")]);
+    let frame = in_a_tab(&mut page);
+    let opener = page.on(|cx, _| {
+        let opener = cx.create_frame(Some(cx.create_page(None, false, false)));
+        let document = window_document(cx);
+        cx.set_frame_document(opener, document);
+        cx.set_frame_opener(cx.frame(frame).unwrap(), Some(opener));
+        cx.frame_id(opener)
+    });
+    let (player, _) = page.player();
+    assert_eq!(page.play(1), Err(PlayError::NotAllowed));
+    page.on(|cx, _| {
+        let document = cx.frame_document(cx.frame(opener).unwrap()).unwrap();
+        cx.notify_activation(cx.window_of(document).unwrap());
+    });
+    page.all_there(player, 4.0);
+    assert!(page.on(|cx, element| cx.media_paused(element)));
+    assert_eq!(page.play(1), Ok(()));
+    page.on(|cx, element| {
+        cx.pause_media(element);
+        let document = cx.frame_document(cx.frame(opener).unwrap()).unwrap();
+        cx.consume_activation(cx.window_of(document).unwrap());
+    });
+    assert_eq!(page.play(1), Err(PlayError::NotAllowed));
+}
+
+/// That it isn't allowed is said first; not of one that plays.
+#[test]
+fn what_play_says_when_not_allowed() {
+    let mut page = page(&[("src", "")]);
+    let frame = in_a_tab(&mut page);
+    page.update();
+    page.tasks();
+    assert!(page.error().is_some());
+    assert_eq!(page.play(1), Err(PlayError::NotAllowed));
+    let acted = |cx: &Cx<'_, '_>, acted| {
+        cx.set_frame_user_activated(cx.frame(frame).unwrap(), acted);
+    };
+    page.on(|cx, _| acted(cx, true));
+    assert_eq!(page.play(1), Err(PlayError::NotSupported));
+    page.on(|cx, element| cx.set_attribute(element, "src", "a.wav"));
+    assert_eq!(page.play(2), Ok(()));
+    page.on(|cx, _| acted(cx, false));
+    assert_eq!(page.play(3), Ok(()));
 }
 
 #[test]

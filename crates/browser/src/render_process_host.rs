@@ -892,6 +892,7 @@ impl RendererHandle {
                     protocol::content_security_policy::WireContentSecurityPolicies::from_site(
                         &document.policy_container.content_security_policies,
                     ),
+                user_activated: params.user_activated,
             },
         );
         sent.map(|()| completer)
@@ -3800,6 +3801,11 @@ pub(crate) struct CommitParams {
     /// The frame that asked for it, and its renderer: an `about:blank`
     /// that commits there has that frame's document's origin.
     initiator: Option<(RendererId, LocalFrameToken)>,
+    /// The origin of the document that asked for it as the user acted on it.
+    acted_on: Option<url::Origin>,
+    /// The user acted on the page before, for this one too
+    /// (`CommitNavigation`'s `user_activated`).
+    user_activated: bool,
 }
 
 /// A navigation's document as it commits.
@@ -3967,6 +3973,8 @@ impl CommitParams {
             browser_initiated: false,
             opener_policy_swap: false,
             initiator: None,
+            acted_on: None,
+            user_activated: false,
         }
     }
 
@@ -4034,6 +4042,26 @@ impl CommitParams {
     /// The frame that asked for it, in the renderer it is in.
     pub(crate) fn set_initiator(&mut self, renderer: RendererId, frame: LocalFrameToken) {
         self.initiator = Some((renderer, frame));
+    }
+
+    /// The origin of the document that asked for it, if the user had just
+    /// acted on it.
+    pub(crate) fn set_acted_on(&mut self, origin: Option<url::Origin>) {
+        self.acted_on = origin;
+    }
+
+    pub(crate) fn acted_on(&self) -> Option<&url::Origin> {
+        self.acted_on.as_ref()
+    }
+
+    /// Whether the user acted on the page before, for this one too, as the
+    /// browser decided as it commits.
+    pub(crate) fn set_user_activated(&mut self, activated: bool) {
+        self.user_activated = activated;
+    }
+
+    pub(crate) fn user_activated(&self) -> bool {
+        self.user_activated
     }
 
     /// The browser started it, not a page.
@@ -11008,6 +11036,7 @@ pub(crate) mod tests {
             test_fonts: true,
             web_tests: false,
             hide_scrollbars: false,
+            autoplay_without_gesture: false,
             wait_for_all_pipeline_stages_before_draw: false,
             automation: false,
             user_agent: crate::user_agent(),

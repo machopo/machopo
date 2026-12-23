@@ -43,7 +43,7 @@ fn localhost_partition() -> StoragePartition {
     .expect("storage partition starts")
 }
 
-fn key_char(ch: &str) -> [InputEvent; 2] {
+pub(crate) fn key_char(ch: &str) -> [InputEvent; 2] {
     let code_pt = u16::try_from(ch.chars().next().unwrap() as u32).unwrap();
     [
         InputEvent::Key(KeyboardEvent {

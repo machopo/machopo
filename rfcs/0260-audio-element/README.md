@@ -170,6 +170,8 @@ renderer 的聲音的 thread 只等 Browser 來要，所以讀通道和答是同
 照 Chromium 桌面版的預設，不做 Media Engagement：
 
 - 這個 frame 或它的祖先被使用者操作過（sticky activation）才可以，否則 `play()` 以 `NotAllowedError` 失敗、`autoplay` 不動作；操作過之後不會補播。
+- 之前的網頁被操作過、又由同一個網站的網頁帶到這裡，也算（已決定的事項第 18 條）。前後兩頁不一定在同一個 renderer，所以由 Browser 記著每個 frame 有沒有被操作過，commit 時告訴新的文件，也複製給有它的 proxy 的 renderer：祖先可能在別的 process。
+- 剛由使用者的操作開出來的視窗，`play()` 可以（看開它的那一頁當下的 transient activation），`autoplay` 不行。
 - 祖先的只有 Permissions Policy 的 `autoplay` 允許時才算（`site` 的清單加這個 feature，預設 `self`）；`sandbox` 沒有放行自動的功能時不行。
 - `--autoplay-policy=no-user-gesture-required`（Chromium 的同名選項）：WPT 和自動化用。
 

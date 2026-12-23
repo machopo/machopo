@@ -497,12 +497,17 @@ pub const ERROR_PAGE_URL: &str = "chrome-error://chromewebdata/";
 
 /// Frame state replicated by the browser to every process that holds a
 /// remote proxy for the frame (subset of Chromium's
-/// `blink::mojom::FrameReplicationState`): carries only the browsing context
-/// target name required for synchronous `frames[name]` / named-target lookups
-/// within the same browsing instance, never another site's origin or sandbox.
+/// `blink::mojom::FrameReplicationState`): only what the documents of other
+/// sites are to know of it, never its origin or sandbox.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct FrameReplicationState {
+    /// Its browsing context's name, for synchronous `frames[name]` and
+    /// named-target lookups within the same browsing instance.
     pub name: crate::BoundedFrameName,
+    /// The user has acted in it (Chromium's `has_active_user_gesture` and
+    /// `has_received_user_gesture_before_nav`): media in the frames it
+    /// allows `autoplay` may play for it.
+    pub user_activated: bool,
 }
 
 /// The proxy a main frame leaves in a renderer process as its document
@@ -1611,6 +1616,10 @@ pub enum RendererMsg {
         /// scheme's document the ones it inherits, each with the `'self'`
         /// it was delivered with.
         content_security_policies: crate::content_security_policy::WireContentSecurityPolicies,
+        /// The user acted on the page before, of the same site, which went on
+        /// to this one itself (Chromium's `CommitNavigationParams::
+        /// was_activated`): media in it may play as if they had acted on it.
+        user_activated: bool,
     },
     /// `URLLoaderClient::OnComplete` of the load of the document navigation
     /// `navigation_id` committed in `frame`, which hadn't ended when it
@@ -2094,8 +2103,9 @@ pub enum RendererMsg {
     /// `blink.mojom.RemoteFrame::UpdateUserActivationState`, for the frames
     /// of this local root: what user input did in a frame of another
     /// renderer's. `Notify`: `frame`'s window is activated (the browser
-    /// names each frame around the one the user acted in). `Consume`: every
-    /// window under this local root loses its transient activation.
+    /// names each frame around the one the user acted in, and each below it
+    /// of its origin). `Consume`: every window under this local root loses
+    /// its transient activation.
     UpdateUserActivationState {
         frame: Option<crate::LocalFrameToken>,
         update: UserActivationUpdate,
@@ -2988,13 +2998,17 @@ pub enum RendererHostMsg {
         rect: crate::Unverified<RectF>,
         params: gfx::ScrollIntoViewParams,
     },
-    /// `LocalFrameHost::UpdateUserActivationState`: user input activated a
-    /// frame of this local root (`Notify`: HTML's activation notification
-    /// steps, which reach the frames around it, some in other renderers),
-    /// or script consumed the page's activation (`Consume`: every window
-    /// of the page loses its transient activation). The browser passes it
-    /// on to the other renderers of the frame tree.
-    UpdateUserActivationState(UserActivationUpdate),
+    /// `LocalFrameHost::UpdateUserActivationState`: user input activated
+    /// `frame` (`Notify`: HTML's activation notification steps, which reach
+    /// the frames around it, some in other renderers), or script in it
+    /// consumed the page's activation (`Consume`: every window of the page
+    /// loses its transient activation). The browser passes it on to the other
+    /// renderers of the frame tree, and keeps which frames were activated.
+    /// @boundary size=fixed; reply=none; retain=frame-tree; auth=renderer-frame
+    UpdateUserActivationState {
+        frame: crate::LocalFrameToken,
+        update: UserActivationUpdate,
+    },
     /// Requests browser authorization to enter fullscreen on behalf of local
     /// `frame` (`blink.mojom.LocalFrameHost::EnterFullscreen`). Answered with
     /// `RendererMsg::EnterFullscreen` or `RendererMsg::FullscreenRejected`.
@@ -3040,12 +3054,6 @@ pub enum RendererHostMsg {
         frame: crate::LocalFrameToken,
         has_user_activation: bool,
     },
-    /// The top-level document has sticky activation, the user having
-    /// acted on it or a frame in it (Chromium's
-    /// `UpdateUserActivationState` with `kNotifyActivation`): once for
-    /// each document. The browser lets the next document show over its
-    /// last frame for it.
-    DidReceiveUserActivation,
     /// @boundary size=bounded(12KiB); retain=frame-tree; auth=renderer-scope
     UpdateTitle(crate::BoundedTitle),
     /// A subresource load (Blink's `ResourceFetcher` through a

@@ -88,6 +88,11 @@ pub struct Frame {
     /// Blink's `window_is_closing_`): `closed` from then on, before the
     /// browser has taken it away.
     closing: Cell<bool>,
+    /// The user has acted in it, for all that its window here doesn't know:
+    /// of a remote one, as the browser tells; of one of this process, in a
+    /// document of the same site whose page went on to this one (Blink's
+    /// `Frame::HadStickyUserActivationBeforeNavigation`).
+    user_activated: Cell<bool>,
 }
 
 /// The frames of a DOM that are in a tree, and the number the next one
@@ -129,6 +134,7 @@ impl<'gc> Cx<'_, 'gc> {
                 permitted_sandboxed_navigator: None,
                 opened_by_script: Cell::new(false),
                 closing: Cell::new(false),
+                user_activated: Cell::new(false),
             },
         );
         frames
@@ -484,6 +490,21 @@ impl<'gc> Cx<'_, 'gc> {
     /// Whether `frame`'s document is in another process.
     pub fn frame_is_remote(&self, frame: Gc<'gc, Frame>) -> bool {
         frame.remote.get()
+    }
+
+    /// Whether the user has acted in `frame`: in the document it shows, or in
+    /// one before it, as far as the browser said that this counts.
+    pub fn frame_user_activated(&self, frame: Gc<'gc, Frame>) -> bool {
+        frame.user_activated.get()
+            || self
+                .frame_document(frame)
+                .and_then(|document| self.window_of(document))
+                .is_some_and(|window| self.has_sticky_activation(window))
+    }
+
+    /// What the browser says of that, other than of the document it shows.
+    pub fn set_frame_user_activated(&self, frame: Gc<'gc, Frame>, activated: bool) {
+        frame.user_activated.set(activated);
     }
 
     /// A remote frame's window, until it is detached.

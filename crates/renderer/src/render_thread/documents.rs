@@ -214,6 +214,9 @@ pub(super) struct ChildCommit<'a> {
     pub(super) permissions_policy: &'a protocol::permissions_policy::WirePermissionsPolicy,
     /// Content Security Policies of the committed document.
     pub(super) content_security_policies: &'a Arc<[site::csp::Policy]>,
+    /// The user acted on the page before, for this one too, as the browser
+    /// worked it out.
+    pub(super) user_activated: bool,
 }
 
 enum DocumentPermissionsPolicy<'a> {
@@ -276,6 +279,16 @@ fn set_document_metadata(
             prohibits_mixed_security_contexts,
         );
         cx.set_document_insecure_requests_policy(document, insecure_requests_policy);
+    });
+}
+
+/// Whether the user acted on the page before `document` in its frame, for this
+/// one too, as its commit says.
+fn set_user_activated(dom: &mut Dom, document: &NodeRoot, activated: bool) {
+    dom.mutate(|cx| {
+        if let Some(frame) = cx.frame_of_document(document.get(cx.gc)) {
+            cx.set_frame_user_activated(frame, activated);
+        }
     });
 }
 
@@ -496,6 +509,7 @@ impl ActiveRoot<'_> {
         referrer_policy: protocol::network::ReferrerPolicy,
         permissions_policy: &protocol::permissions_policy::WirePermissionsPolicy,
         content_security_policies: &Arc<[site::csp::Policy]>,
+        user_activated: bool,
         answer: Responder<BrowserSender>,
     ) {
         let _span = trace_event::info_event!("commit_navigation", %url);
@@ -658,6 +672,7 @@ impl ActiveRoot<'_> {
             prohibits_mixed_security_contexts,
             insecure_requests_policy,
         );
+        set_user_activated(engine.dom_mut(), &document, user_activated);
         // Where its entry is in the session history, and its state.
         engine.set_session_history(
             page,
@@ -754,7 +769,6 @@ impl ActiveRoot<'_> {
         if self.root.is_main_frame {
             self.start_new_content_rendering_timeout();
         }
-        self.root.activation_told = false;
         self.start_body(top, start);
     }
 
@@ -897,9 +911,10 @@ impl ActiveRoot<'_> {
             let _ = self
                 .root
                 .to_browser
-                .send(RendererHostMsg::UpdateUserActivationState(
-                    protocol::renderer::UserActivationUpdate::Consume,
-                ));
+                .send(RendererHostMsg::UpdateUserActivationState {
+                    frame: self.root.token,
+                    update: protocol::renderer::UserActivationUpdate::Consume,
+                });
         }
         self.root.consumption_told = consumed;
     }
@@ -963,42 +978,6 @@ impl ActiveRoot<'_> {
         }
         if let Some(consumed) = self.root_activation_consumed() {
             self.root.consumption_told = consumed;
-        }
-        // The main frame's sticky activation is the browser's to know.
-        self.tell_user_activation();
-    }
-
-    /// Tells the browser once the top-level document's window has sticky
-    /// activation (Chromium's `UpdateUserActivationState`).
-    pub(super) fn tell_user_activation(&mut self) {
-        if !self.root.is_main_frame || self.root.activation_told {
-            return;
-        }
-        let Some(document) = self
-            .root
-            .render_frames
-            .top_document()
-            .map(|top| top.document.clone())
-        else {
-            return;
-        };
-        let Some(engine) = self.engine.as_mut() else {
-            return;
-        };
-        let activated = engine.dom_mut().mutate(|cx| {
-            cx.window_of(document.get(cx.gc))
-                .is_some_and(|window| cx.has_sticky_activation(window))
-        });
-        if activated {
-            self.root.activation_told = true;
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "legacy unhandled send result"
-            )]
-            let _ = self
-                .root
-                .to_browser
-                .send(RendererHostMsg::DidReceiveUserActivation);
         }
     }
 
@@ -2005,6 +1984,7 @@ impl ActiveRoot<'_> {
         // Where its entry is in the session history (every frame's), and
         // its item's state.
         if let Some(navigation) = &navigation {
+            set_user_activated(engine.dom_mut(), &document, navigation.user_activated);
             let history = &navigation.history;
             if let Some(page) = self.page.page_id {
                 engine.set_session_history(
@@ -4179,7 +4159,6 @@ impl ActiveRoot<'_> {
         self.request_next_frame_if_dom_changed();
         self.send_harness_results();
         self.sync_text_input_state();
-        self.tell_user_activation();
         self.tell_activation_consumed();
         answer.respond(|token| RendererHostMsg::ClipboardPasteAck {
             token: protocol::input::ClipboardToken(token),
@@ -6680,16 +6659,17 @@ impl dom_api::FrameClient for RendererFrameClient {
             .send(RendererHostMsg::FocusRemoteFrame { target });
     }
 
-    fn did_notify_user_activation(&mut self) {
+    fn did_notify_user_activation(&mut self, frame: LocalFrameToken) {
         #[expect(
             clippy::let_underscore_must_use,
             reason = "legacy unhandled send result"
         )]
         let _ = self
             .to_browser
-            .send(RendererHostMsg::UpdateUserActivationState(
-                protocol::renderer::UserActivationUpdate::Notify,
-            ));
+            .send(RendererHostMsg::UpdateUserActivationState {
+                frame,
+                update: protocol::renderer::UserActivationUpdate::Notify,
+            });
     }
 
     fn request_fullscreen(&mut self, request_id: u64, frame: LocalFrameToken) -> bool {

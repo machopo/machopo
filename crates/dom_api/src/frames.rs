@@ -507,9 +507,8 @@ impl<E: FrameEngine> Frames<E> {
         self.remote_frames.remove(&id)
     }
 
-    /// What the browser tells of proxy `token` now (Blink's
-    /// Updates proxy `token`'s replicated browsing context target name.
-    /// Returns whether such a proxy exists.
+    /// What the browser tells of proxy `token` now. Returns whether such a
+    /// proxy exists.
     pub fn update_replication_state(
         &mut self,
         dom: &mut Dom,
@@ -525,7 +524,7 @@ impl<E: FrameEngine> Frames<E> {
         remote.crashed = false;
         dom.mutate(|cx| {
             if let Some(window) = crate::frame_tree::remote_window(cx, id) {
-                cx.set_remote_window_name(window, replication.name.as_str().to_owned());
+                crate::frame_tree::replicate(cx, window, replication);
             }
         });
         true

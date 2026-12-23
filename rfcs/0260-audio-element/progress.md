@@ -19,7 +19,7 @@
 | 2c 請求：`audio` 的 destination、CSP 的 `media-src`、Mixed Content、不壓縮、`Sec-Fetch-Dest` | 完成（元素送請求時去問的那一邊在 2d、2e） | 2026-12-23 |
 | 2d 元素（`dom`、`dom_api`）：選 `src`、狀態、事件、`play()`、`pause()`、音量、不被回收 | 完成 | 2026-12-23 |
 | 2e 接起來（`renderer`）：發請求、元素和 player 之間、文件不在了時關掉 | 完成 | 2026-12-23 |
-| 2f autoplay：規則、Permissions Policy、同一個網站換頁、`--autoplay-policy` | | |
+| 2f autoplay：規則、Permissions Policy、同一個網站換頁、`--autoplay-policy` | 完成 | 2026-12-23 |
 | 2g WPT、情境、整段的檢查 | | |
 | 3 拖曳和更多格式 | | |
 | 4 控制列和速度 | | |
@@ -36,6 +36,7 @@
 | player：播、暫停、接著播、聲音不夠時等、播完、沒有人聽得到、排隊和上限、關掉時全部放手 | `cargo test -p media --test it player`；`cargo test -p media --lib` |
 | 請求：`Sec-Fetch-Dest: audio`、不壓縮、轉址升級成 `https:`、問 `media-src`、網址裡的帳號密碼、DevTools 的類型 | `cargo test -p net -p site -p protocol`；`cargo test -p browser --lib -- credentials`；`cargo test -p renderer --lib -- network_agent` |
 | 元素：選來源、狀態、事件的順序、`play()` 的 promise、音量、離開文件、不被回收 | `cargo test -p dom --test it -- media`；`cargo test -p dom_api --test it -- media`；`cargo test -p dom_js --test it -- media_elements a_window_gone` |
+| autoplay：這個 frame 和祖先的操作、`allow=autoplay`、剛開的視窗、同一個網站換頁、別的網站和網址列、`--autoplay-policy` | `cargo test -p dom --test it -- media`；`cargo test -p browser --test it -- autoplay`；`cargo test -p browser --lib -- a_user_acts_in users_acting a_page_is_held`；`cargo test -p shell --bin machopo -- when_pages`；`python3 scripts/test.py scenarios audio` |
 | `<audio>` 從伺服器的檔案到裝置：播完、請求的標頭、播不了的檔案、斷線、`<source>`、CSP、`blob:`、離開頁面 | `cargo test -p browser --test it -- audio_element`；`cargo test -p renderer --lib -- media_player media_elements_file` |
 | DevTools 看到的聲音的請求 | `cargo test -p shell --test it -- a_sound_files_request_is_told` |
 | 原型的四個條件 | `prototype/README.md` 的指令，三個平台 |
@@ -415,3 +416,20 @@ own process  critical  40 ms    0.516   1.124   3.362      0 of   500      3.201
 - **不是 2xx 的回應當成沒有檔案**，不去看它的內容；DevTools 和 console 照其他請求一樣說。
 - 還沒播到的滿 2 MiB 就停止下載。Chromium 會取消請求、之後用 `Range` 接下去，那是第 3 段的；現在連線一直留著（`docs/limitations.md`）。
 - mutation：第一輪 65 條，漏掉 12 條，都補了測試（1 條是兩個地方寫了一樣的程式，合成一個）；第二輪加上 `browser` 和 DevTools 的測試，31 條，漏掉 3 條，也都補了測試，重跑都抓到。補的時候確認的一件事：最後一個 `<source>` 的 `error` 事件發生時，`networkState` 已經是 `NETWORK_NO_SOURCE`（和規範、Chrome 一樣），所以告訴元素之後要當場做一次 microtask checkpoint。
+
+### 2f autoplay
+
+2026-12-23，Linux。
+
+- `cargo test` 都過：`site`（139+17）、`dom`（41+444）、`dom_api`（87+290）、`protocol`（129+25+8）、`browser`（378+495）、`renderer`（407）、`dom_js`（1,069）、`dom_wasm`（14+84）、`shell`（137+20+1,159）。情境 `audio`（新的）、`permissions-policy`、`popup-blocker` 也過。
+- **renderer 告訴 Browser 使用者動作過的訊息改成說是哪個 frame**（`UpdateUserActivationState`），Browser 記著每個 frame 的、複製給其他 renderer。原本另外有一則只給 main frame 的（`DidReceiveUserActivation`），拿掉了：Browser 從同一份記錄看得出來。
+- 順便消掉一個記著的差別：A 嵌 B 嵌 A 時，在外層的 A 動作，裡層的 A 現在也算被啟動（同一個 origin，規範和 Chromium 都是這樣）。Browser 記著整棵樹之後，多告訴它一聲就好。
+- 順便修的：在空白的地方按下去關掉 popover 或 dialog 時，自己的 window 有記成使用者動作過，Browser 和祖先沒有被告知。
+- Browser 查「這個訊息說的 frame 是不是送的人的」原本有兩份一樣的程式（全螢幕、storage access），這次要第三份，合成一個（`WebContents::resolve_sender_frame`）。
+- **一個新測試在電腦很忙時會失敗，修了**：點一下網頁，馬上用 DevTools 叫它執行 script；DevTools 的指令可能比滑鼠事件先到 main thread。48 份同時跑時 48 次失敗 41 次；改成先等 Browser 知道使用者動作過，同樣的條件 960 次沒有失敗。
+- **mutation test**：66 個，全部抓到：`dom` 的規則 20（設定、沒有 frame、自己和祖先、`autoplay` 有沒有給下去、開它的視窗、已經在播的）、`dom_api` 5（新的和已有的 proxy、關掉 popover 的那一下）、`site` 1、Browser 的記錄和換頁 19（往上、往下、換文件、同一個網站的比法）、Browser 到 renderer 17（誰問的、網址列、沒動作過、別的 local root、不認得的 frame）、paint holding 2、命令列 2。第一次跑漏了 3 個：
+  - 「不看 frame 自己」：補了只在 iframe 裡動作的測試。
+  - 「paint holding 看的是上一頁的動作」：補了 `a_page_is_held_for_what_the_user_did_on_it`。
+  - 「錯誤頁不記得誰問的」：錯誤頁沒有東西會播，那一行是多餘的，拿掉了。
+- **WPT**：`permissions-policy`、`client-hints/permissions-policy`、`html/user-activation`、`content-security-policy/sandbox` 照預期；`the-iframe-element` 有 8 個和預期不同（彈出視窗和下載的 sandbox，7 個是原本標失敗、現在過了），用第 1 階段結束時的程式跑也是同樣這 8 個，是預期結果過期，和這一步無關。
+- `shell` 的 `a_signal_ends_machopo_as_closing_it_does` 在 `sh` 的背景工作（`( … ) &`）裡跑一定失敗：shell 讓背景工作忽略 SIGINT，而 machopo 啟動時就忽略的訊號照樣忽略。在前景跑就過。

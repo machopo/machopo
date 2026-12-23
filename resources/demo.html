@@ -1791,6 +1791,87 @@
         });
       })();
     </script>
+    <div class="script" id="audio-demo">
+      <p>Sound (<code>&lt;audio&gt;</code>): a six-note tune, a WAV file that this page writes into a
+         <code>blob:</code>. Playing it before anyone clicks or types on the page is refused; from
+         then on it plays, and its time goes on while script is busy.</p>
+      <audio id="audio-tune"></audio>
+      <p>
+        <button id="audio-play-btn" type="button">Play</button>
+        <button id="audio-pause-btn" type="button">Pause</button>
+        <label>Volume <input id="audio-volume" type="range" min="0" max="1" step="0.1" value="0.5"></label>
+      </p>
+      <p id="audio-early">Not tried before a click.</p>
+      <p><span id="audio-note">Not played yet.</span> <span id="audio-time"></span></p>
+    </div>
+    <script>
+      (() => {
+        const RATE = 16000;
+        const NOTES = [523.25, 659.25, 783.99, 1046.5, 783.99, 523.25];
+        const wav = () => {
+          const perNote = RATE * 0.5;
+          const frames = perNote * NOTES.length;
+          const view = new DataView(new ArrayBuffer(44 + frames * 2));
+          const text = (at, letters) =>
+            [...letters].forEach((letter, i) => view.setUint8(at + i, letter.charCodeAt(0)));
+          text(0, "RIFF");
+          view.setUint32(4, 36 + frames * 2, true);
+          text(8, "WAVEfmt ");
+          view.setUint32(16, 16, true);
+          view.setUint16(20, 1, true); // PCM
+          view.setUint16(22, 1, true); // of one channel
+          view.setUint32(24, RATE, true);
+          view.setUint32(28, RATE * 2, true);
+          view.setUint16(32, 2, true);
+          view.setUint16(34, 16, true);
+          text(36, "data");
+          view.setUint32(40, frames * 2, true);
+          for (let i = 0; i < frames; i++) {
+            const at = i % perNote;
+            const fade = Math.min(1, at / 200, (perNote - at) / 2000);
+            const note = NOTES[Math.floor(i / perNote)];
+            const sample = Math.sin((2 * Math.PI * note * i) / RATE) * fade * 0.6;
+            view.setInt16(44 + i * 2, sample * 32767, true);
+          }
+          return new Blob([view.buffer], { type: "audio/wav" });
+        };
+        const tune = document.getElementById("audio-tune");
+        const note = document.getElementById("audio-note");
+        const early = document.getElementById("audio-early");
+        const load = () => {
+          URL.revokeObjectURL(tune.src);
+          tune.src = URL.createObjectURL(wav());
+          tune.volume = document.getElementById("audio-volume").value;
+        };
+        load();
+        tune.play().then(
+          () => {
+            tune.pause();
+            early.textContent = "Before a click: played.";
+          },
+          (error) => {
+            early.textContent = `Before a click: ${error.name}.`;
+          },
+        );
+        document.getElementById("audio-play-btn").addEventListener("click", () => {
+          if (tune.ended) load();
+          tune.play().catch((error) => {
+            if (error.name !== "AbortError") note.textContent = error.name;
+          });
+        });
+        document.getElementById("audio-pause-btn").addEventListener("click", () => tune.pause());
+        document.getElementById("audio-volume").addEventListener("input", (event) => {
+          tune.volume = event.target.value;
+        });
+        const time = document.getElementById("audio-time");
+        const say = () => {
+          note.textContent = tune.ended ? "Ended." : tune.paused ? "Paused." : "Playing.";
+          time.textContent = `${tune.currentTime.toFixed(1)} of ${tune.duration.toFixed(1)} s`;
+        };
+        for (const type of ["playing", "timeupdate", "pause", "ended"])
+          tune.addEventListener(type, say);
+      })();
+    </script>
     <div class="script" id="broadcast-channel-demo">
       <p>Broadcast Channel (<code>BroadcastChannel</code>): click to verify constructor exposure,
          channel name coercion, creation-order delivery without self-delivery, a

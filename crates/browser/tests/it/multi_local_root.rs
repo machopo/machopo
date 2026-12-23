@@ -57,6 +57,7 @@ fn default_flags() -> RendererFlags {
         test_fonts: true,
         web_tests: false,
         hide_scrollbars: false,
+        autoplay_without_gesture: false,
         wait_for_all_pipeline_stages_before_draw: true,
         automation: true,
         user_agent: browser::user_agent(),
@@ -1017,6 +1018,7 @@ fn run_two_local_roots_under_one_page_token(launcher: RendererLauncher) {
             referrer_policy: Default::default(),
             permissions_policy: protocol::permissions_policy::WirePermissionsPolicy::default(),
             content_security_policies: Default::default(),
+            user_activated: false,
         });
     };
 

@@ -271,6 +271,16 @@ const CASES: &[Case] = &[
         then: nothing_else,
     },
     Case {
+        name: "the user's acting in an unknown local frame token",
+        from: At::Committed,
+        sends: |_| RendererHostMsg::UpdateUserActivationState {
+            frame: LocalFrameToken([0xFB; 16]),
+            update: protocol::renderer::UserActivationUpdate::Notify,
+        },
+        comes: Comes::Refused(BadMessageReason::UserActivationOfUnknownFrame),
+        then: nothing_else,
+    },
+    Case {
         // 4,097 ASCII bytes fit BoundedTitle's 12,288-byte wire limit but exceed
         // MAX_TITLE_UTF16_UNITS (4,096) UTF-16 code units.
         name: "a document title exceeding MAX_TITLE_UTF16_UNITS ASCII code units",

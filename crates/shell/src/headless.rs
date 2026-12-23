@@ -471,6 +471,7 @@ fn drive_with_partition(
             web_tests: true,
             // Pixels compared: a scroll would show them for a second.
             hide_scrollbars: true,
+            autoplay_without_gesture: false,
             // Each frame has the main thread's update: the same every run.
             wait_for_all_pipeline_stages_before_draw: true,
             automation: false,

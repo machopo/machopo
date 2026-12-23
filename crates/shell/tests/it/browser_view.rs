@@ -620,6 +620,7 @@ fn test_flags() -> browser::RendererFlags {
         test_fonts: true,
         web_tests: false,
         hide_scrollbars: false,
+        autoplay_without_gesture: false,
         wait_for_all_pipeline_stages_before_draw: true,
         // To read what pages write (`Window::until_text`).
         automation: true,
@@ -2165,7 +2166,7 @@ fn the_page_before_shows_till_another_sites_renderer_draws_if_the_user_acted_on_
         window.until_pixel(at.0, at.1, GREEN);
         if acted {
             window.click(10.0, TOP + 10.0);
-            window.until(|msg| matches!(msg, RendererHostMsg::DidReceiveUserActivation));
+            window.until(|msg| matches!(msg, RendererHostMsg::UpdateUserActivationState { .. }));
         }
         let before = window.view.web_contents().renderer_id();
         window.view.navigate(&other);
@@ -2188,7 +2189,7 @@ fn the_page_before_shows_till_another_sites_renderer_draws_if_the_user_acted_on_
             // before it draws, the page before goes with it (the sad tab
             // shows).
             window.click(10.0, TOP + 10.0);
-            window.until(|msg| matches!(msg, RendererHostMsg::DidReceiveUserActivation));
+            window.until(|msg| matches!(msg, RendererHostMsg::UpdateUserActivationState { .. }));
             window.view.navigate(&server.url("/b"));
             window.until(|msg| matches!(msg, RendererHostMsg::DidCommitNavigation { .. }));
             assert!(window.view.web_contents().fallback_surface_id().is_some());
@@ -4040,7 +4041,10 @@ fn main_root_cannot_spoof_devtools_message_and_fallback_sink_ticks_out() {
         browser::ContentsEvent::Renderer {
             renderer,
             local_root: Some(main_root),
-            msg: RendererHostMsg::DidReceiveUserActivation,
+            msg: RendererHostMsg::UpdateUserActivationState {
+                frame: main_root,
+                update: protocol::renderer::UserActivationUpdate::Notify,
+            },
         },
     );
     let cross_site = srv.url_for_host("localhost", "/two");

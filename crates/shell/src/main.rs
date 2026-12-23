@@ -58,7 +58,8 @@ usage: machopo [--ui-layout LAYOUT] [--ui-theme THEME] [--scale F] [--test-fonts
            [--num-raster-threads N] [--num-style-threads N]
            [--num-image-decode-threads N] [--user-data-dir DIR]
            [--use-mock-keychain] [--single-process | --process-per-tab] [--no-sandbox]
-           [--disable-audio-output] [--gpu-process | --in-process-gpu]
+           [--disable-audio-output] [--autoplay-policy=POLICY]
+           [--gpu-process | --in-process-gpu]
            [--gpu-watchdog-timeout-seconds N | --disable-gpu-watchdog]
            [--remote-debugging-port PORT [--remote-allow-origins ORIGINS]]
            [URL|PATH]
@@ -69,7 +70,8 @@ usage: machopo [--ui-layout LAYOUT] [--ui-theme THEME] [--scale F] [--test-fonts
            [--num-raster-threads N] [--num-style-threads N]
            [--num-image-decode-threads N] [--user-data-dir DIR]
            [--use-mock-keychain] [--single-process | --process-per-tab] [--no-sandbox]
-           [--disable-audio-output] [--gpu-process | --in-process-gpu]
+           [--disable-audio-output] [--autoplay-policy=POLICY]
+           [--gpu-process | --in-process-gpu]
            [--gpu-watchdog-timeout-seconds N | --disable-gpu-watchdog]
            [--remote-debugging-port PORT [--remote-allow-origins ORIGINS]]
 
@@ -237,6 +239,12 @@ Options:
                       Pages play as always, but nothing is heard, as
                       Chromium's switch: the system's sound output isn't
                       opened. With --headless it never is.
+  --autoplay-policy POLICY
+                      When a page may play sound, as Chromium's switch:
+                      document-user-activation-required (the default), once
+                      the user has clicked or typed in it, or in a page of
+                      the same site that led to it; no-user-gesture-required,
+                      always.
   --remote-debugging-port PORT
                       In a window or with --remote-debugging-pipe: serve the
                       DevTools protocol on 127.0.0.1:PORT (0: a free port),
@@ -364,6 +372,8 @@ struct Args {
     use_mock_keychain: bool,
     /// `--disable-audio-output`: nothing is heard.
     disable_audio_output: bool,
+    /// `--autoplay-policy=no-user-gesture-required`.
+    autoplay_without_gesture: bool,
 }
 
 /// `--remote-debugging-pipe`, and the settings that go with it.
@@ -438,6 +448,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
     let mut user_data_dir = None;
     let mut use_mock_keychain = false;
     let mut disable_audio_output = false;
+    let mut autoplay_without_gesture = false;
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         // `--name=value`, as Chrome's switches are written (and the tools
@@ -515,6 +526,13 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
             shell::gpu_watchdog::DISABLE_SWITCH => disable_gpu_watchdog = true,
             "--no-sandbox" => no_sandbox = true,
             "--disable-audio-output" => disable_audio_output = true,
+            "--autoplay-policy" => {
+                autoplay_without_gesture = match value("--autoplay-policy")?.as_str() {
+                    "document-user-activation-required" => false,
+                    "no-user-gesture-required" => true,
+                    other => return Err(format!("unknown --autoplay-policy {other}")),
+                };
+            }
             "--allow-third-party-modules" => allow_third_party_modules = true,
             "--remote-debugging-pipe" => pipe = true,
             "--headless" => headless = true,
@@ -704,6 +722,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
         user_data_dir,
         use_mock_keychain,
         disable_audio_output,
+        autoplay_without_gesture,
         pipe: pipe.then_some(PipeArgs {
             headless,
             scale,
@@ -1145,6 +1164,7 @@ fn main() -> ExitCode {
             remote_debugging: args.remote_debugging,
             profile,
             audio: audio_service(args.disable_audio_output),
+            autoplay_without_gesture: args.autoplay_without_gesture,
             scale: args.window_scale,
             gpu_process,
         }),
@@ -1161,6 +1181,7 @@ fn main() -> ExitCode {
                 wait_for_all_pipeline_stages_before_draw: args_pipe
                     .wait_for_all_pipeline_stages_before_draw,
                 hide_scrollbars: args_pipe.hide_scrollbars,
+                autoplay_without_gesture: args.autoplay_without_gesture,
                 remote_debugging: args.remote_debugging,
                 profile,
                 hang_timeouts: args_pipe.hang_timeout.map(|limit| browser::HangTimeouts {
@@ -1185,6 +1206,7 @@ fn main() -> ExitCode {
             remote_debugging: args.remote_debugging,
             profile,
             audio: audio_service(args.disable_audio_output),
+            autoplay_without_gesture: args.autoplay_without_gesture,
             scale: args.window_scale,
             gpu_process,
         }),
@@ -1537,6 +1559,25 @@ mod tests {
         assert!(run(&["--disable-audio-output"]).disable_audio_output);
         assert!(run(&["--remote-debugging-pipe", "--disable-audio-output"]).disable_audio_output);
         assert!(help().contains("--disable-audio-output"));
+    }
+
+    /// Pages wait for the user to act on them before they play, as Chrome's do,
+    /// unless told otherwise.
+    #[test]
+    fn when_pages_may_play() {
+        assert!(!run(&[]).autoplay_without_gesture);
+        for (policy, expected) in [
+            ("no-user-gesture-required", true),
+            ("document-user-activation-required", false),
+        ] {
+            let policy = format!("--autoplay-policy={policy}");
+            assert_eq!(run(&[&policy]).autoplay_without_gesture, expected);
+            let piped = run(&["--remote-debugging-pipe", &policy]);
+            assert_eq!(piped.autoplay_without_gesture, expected);
+        }
+        assert!(parse(&["--autoplay-policy=user-gesture-required"]).is_err());
+        assert!(parse(&["--autoplay-policy"]).is_err());
+        assert!(help().contains("--autoplay-policy"));
     }
 
     /// Viz is a GPU process of its own or threads of machopo's as the

@@ -670,11 +670,6 @@ pub struct WebContents {
     /// (`ContentsEvent::FirstFrame`): it may stand for the page as another
     /// renderer takes its place.
     sink_drawn: bool,
-    /// The main frame's document has sticky activation, as its renderer
-    /// told (`RendererHostMsg::DidReceiveUserActivation`, Chromium's
-    /// `FrameTreeNode::HasStickyUserActivation`): the next document may
-    /// show over its last frame.
-    main_frame_activated: bool,
     /// Highest `frame_token` Viz has confirmed accepting per frame sink
     /// (`ContentsEvent::FrameTokenChanged`), mirroring Chromium's
     /// `FrameTokenMessageQueue`.
@@ -1074,6 +1069,19 @@ enum NavigationCspOutcome {
 /// from.
 fn is_local_scheme(url: &str) -> bool {
     url::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "about" | "blob" | "data"))
+}
+
+/// Whether the user's activation of a page of `from` counts for one of `to`
+/// it goes on to (Chromium's `ShouldPropagateUserActivation`): both of HTTP
+/// or HTTPS, either to either, and of one host or registrable domain.
+fn propagates_user_activation(from: &url::Origin, to: &url::Origin) -> bool {
+    let web = |origin: &url::Origin| match origin {
+        url::Origin::Tuple(scheme, ..) => matches!(scheme.as_str(), "http" | "https"),
+        url::Origin::Opaque(_) => false,
+    };
+    web(from)
+        && web(to)
+        && Site::of(from).registrable_domain_or_host() == Site::of(to).registrable_domain_or_host()
 }
 
 /// What launches this tab's renderers.
@@ -1795,7 +1803,6 @@ impl WebContents {
             told_history_length: 0,
             fallback_sink: None,
             sink_drawn: false,
-            main_frame_activated: false,
             viz_frame_tokens: HashMap::new(),
             visual_states: Vec::new(),
             idle_frames: Vec::new(),
@@ -2023,7 +2030,6 @@ impl WebContents {
             told_history_length: 0,
             fallback_sink: None,
             sink_drawn: false,
-            main_frame_activated: false,
             viz_frame_tokens: HashMap::new(),
             visual_states: Vec::new(),
             idle_frames: Vec::new(),
@@ -3967,11 +3973,35 @@ impl WebContents {
     fn allows_paint_holding(&self, origin: &url::Origin) -> bool {
         let root = self.frame_tree.root();
         self.committed_url.is_none()
-            || self.main_frame_activated
+            || self.frame_tree.user_activated(root)
             || self
                 .frame_tree
                 .committed_origin(root)
                 .is_some_and(|before| before.origin == *origin)
+    }
+
+    /// Whether the user's activation goes on to `frame`'s next document, at
+    /// `url` (Chromium's `NavigationRequest`, as its response comes, which
+    /// sets `was_activated`): a page of the same site took the frame there
+    /// that they had acted on, or opened it as they did. Only the browser
+    /// can tell: neither page need be in the renderer the next is in.
+    fn carries_user_activation(
+        &self,
+        frame: FrameTreeNodeId,
+        params: &CommitParams,
+        url: &str,
+    ) -> bool {
+        let Ok(url) = url::Url::parse(url) else {
+            return false;
+        };
+        let to = url.origin();
+        let before = self.frame_tree.ever_user_activated(frame);
+        let shown = self.frame_tree.origin(frame).filter(|_| before);
+        !params.browser_initiated()
+            && shown
+                .into_iter()
+                .chain(params.acted_on())
+                .any(|from| propagates_user_activation(from, &to))
     }
 
     /// `RenderFrameHostManager::CommitPending` for a navigation to another
@@ -4626,6 +4656,16 @@ impl WebContents {
         commit_params.set_browser_initiated(!asked.renderer_initiated && asked.elsewhere.is_none());
         if let Some(host) = asked.initiator.and_then(|node| self.frame_tree.host(node)) {
             commit_params.set_initiator(host.renderer_id(), host.local_token);
+        }
+        if asked.has_user_activation {
+            let acted_on = match asked.initiator {
+                Some(initiator) => self.frame_tree.origin(initiator).cloned(),
+                None => asked
+                    .elsewhere
+                    .as_ref()
+                    .map(|elsewhere| elsewhere.origin.origin.clone()),
+            };
+            commit_params.set_acted_on(acted_on);
         }
         let renderer_initiated = asked.renderer_initiated;
         let initiator_renderer = asked
@@ -6868,6 +6908,7 @@ impl WebContents {
                 document.post_initiator.clone()
             },
         );
+        params.set_user_activated(self.carries_user_activation(frame, &params, &document.url));
         let (target_site, target_handle, local_frame) = if frame == self.frame_tree.root() {
             if !self.prepare_main_frame_commit(
                 hosts,
@@ -7062,6 +7103,12 @@ impl WebContents {
             local_frame,
             navigation_id,
             permissions_policy,
+        );
+        self.frame_tree.set_committing_user_activated(
+            frame,
+            local_frame,
+            navigation_id,
+            params.user_activated(),
         );
         let browser_request_id = target_handle.next_request_id();
         self.frame_tree.set_committing_request(
@@ -9676,8 +9723,7 @@ impl WebContents {
     }
 
     /// Verifies that a main-frame-only message (`UpdateTitle`, `RequestClose`,
-    /// `RequestFocus`, `DidReceiveUserActivation`) came from this tab's main
-    /// local root. Terminates a renderer whose live non-main local root spoofs
+    /// `RequestFocus`) came from this tab's main local root. Terminates a renderer whose live non-main local root spoofs
     /// a main-frame-only message while silently ignoring retired/racing roots.
     fn verify_main_local_root(
         &mut self,
@@ -10387,27 +10433,42 @@ impl WebContents {
         self.devtools_ended.extend(ended);
     }
 
-    /// A local root's `UpdateUserActivationState`, passed on to the rest of
-    /// the frame tree, which that renderer can't reach (Chromium's
-    /// `FrameTreeNode::UpdateUserActivationState`, which keeps the state
-    /// and replicates it; here each renderer keeps its windows' own).
-    /// `Notify`: each frame above the local root's, in the renderer it is
-    /// in, is activated (HTML's activation notification steps reach every
-    /// ancestor, whatever its origin). `Consume`: every other local root
-    /// of the tab loses its transient activation.
+    /// `UpdateUserActivationState` of `frame`, passed on to the rest of the
+    /// frame tree, which its renderer can't reach (Chromium's
+    /// `FrameTreeNode::UpdateUserActivationState`; each renderer keeps when
+    /// its own windows were activated, and the browser which frames ever
+    /// were). `Notify`: each other frame it reaches, in the renderer it is
+    /// in, is activated (`FrameTree::reached_by_user_activation`).
+    /// `Consume`: every other local root of the tab loses its transient
+    /// activation.
     fn update_user_activation(
         &mut self,
-        sender_root: LocalFrameToken,
+        hosts: &mut RenderProcessHosts,
+        renderer: RendererId,
+        local_root: Option<LocalFrameToken>,
+        frame: LocalFrameToken,
         update: protocol::renderer::UserActivationUpdate,
     ) {
         use protocol::renderer::UserActivationUpdate;
+        let Some(node) = self.resolve_sender_frame(
+            hosts,
+            renderer,
+            local_root,
+            frame,
+            BadMessageReason::UserActivationOfUnknownFrame,
+        ) else {
+            return;
+        };
+        let Some(sender_root) = self.frame_tree.host(node).map(|host| host.local_root) else {
+            return;
+        };
         match update {
             UserActivationUpdate::Notify => {
-                let Some(node) = self.frame_tree.node_of_local(sender_root) else {
-                    return;
-                };
-                for ancestor in self.frame_tree.ancestors_top_down(node) {
-                    let Some(host) = self.frame_tree.host(ancestor) else {
+                for reached in self.frame_tree.reached_by_user_activation(node) {
+                    if self.frame_tree.set_user_activated(reached) {
+                        self.broadcast_replication_state(hosts, reached);
+                    }
+                    let Some(host) = self.frame_tree.host(reached) else {
                         continue;
                     };
                     if host.crashed || host.local_root == sender_root {
@@ -10435,41 +10496,30 @@ impl WebContents {
         }
     }
 
-    /// Validates that a fullscreen IPC from `(renderer, local_root)` names a
-    /// live committed frame belonging to that exact local root. Retired tokens
+    /// Validates that a message from `(renderer, local_root)` names a live
+    /// committed frame belonging to that exact local root. Retired tokens
     /// (racing with swap/detach) are ignored; speculative or forged tokens
-    /// terminate the offending renderer with
-    /// [`BadMessageReason::InvalidFullscreenRequest`].
-    fn resolve_fullscreen_sender_frame(
+    /// terminate the offending renderer with `reason`.
+    fn resolve_sender_frame(
         &mut self,
         hosts: &mut RenderProcessHosts,
         renderer: RendererId,
         local_root: Option<LocalFrameToken>,
         frame: LocalFrameToken,
+        reason: BadMessageReason,
     ) -> Option<FrameTreeNodeId> {
         match self.frame_tree.lookup_local(renderer, frame) {
             Some(LocalLookup::Current(node)) => {
                 let host = self.frame_tree.host(node)?;
                 if local_root.is_some_and(|routed| routed != host.local_root) {
-                    self.received_bad_message_from(
-                        hosts,
-                        renderer,
-                        BadMessageReason::InvalidFullscreenRequest,
-                    );
+                    self.received_bad_message_from(hosts, renderer, reason);
                     return None;
                 }
-                if host.crashed {
-                    return None;
-                }
-                Some(node)
+                (!host.crashed).then_some(node)
             }
             Some(LocalLookup::Retired) => None,
             Some(LocalLookup::Speculative(_)) | None => {
-                self.received_bad_message_from(
-                    hosts,
-                    renderer,
-                    BadMessageReason::InvalidFullscreenRequest,
-                );
+                self.received_bad_message_from(hosts, renderer, reason);
                 None
             }
         }
@@ -10485,8 +10535,13 @@ impl WebContents {
         request_id: u64,
         frame: LocalFrameToken,
     ) {
-        let Some(node) = self.resolve_fullscreen_sender_frame(hosts, renderer, local_root, frame)
-        else {
+        let Some(node) = self.resolve_sender_frame(
+            hosts,
+            renderer,
+            local_root,
+            frame,
+            BadMessageReason::InvalidFullscreenRequest,
+        ) else {
             return;
         };
 
@@ -10529,8 +10584,13 @@ impl WebContents {
         frame: LocalFrameToken,
         exits_document: bool,
     ) {
-        let Some(node) = self.resolve_fullscreen_sender_frame(hosts, renderer, local_root, frame)
-        else {
+        let Some(node) = self.resolve_sender_frame(
+            hosts,
+            renderer,
+            local_root,
+            frame,
+            BadMessageReason::InvalidFullscreenRequest,
+        ) else {
             return;
         };
         let transition = self
@@ -10550,8 +10610,13 @@ impl WebContents {
         frame: LocalFrameToken,
         generation: u64,
     ) {
-        let Some(node) = self.resolve_fullscreen_sender_frame(hosts, renderer, local_root, frame)
-        else {
+        let Some(node) = self.resolve_sender_frame(
+            hosts,
+            renderer,
+            local_root,
+            frame,
+            BadMessageReason::InvalidFullscreenRequest,
+        ) else {
             return;
         };
         let transition = self.fullscreen.did_exit_local(node, generation);
@@ -10789,43 +10854,6 @@ impl WebContents {
         }
     }
 
-    /// Validates that a Storage Access IPC from `(renderer, local_root)` names
-    /// a live committed frame belonging to that exact local root.
-    fn resolve_storage_access_sender_frame(
-        &mut self,
-        hosts: &mut RenderProcessHosts,
-        renderer: RendererId,
-        local_root: Option<LocalFrameToken>,
-        frame: LocalFrameToken,
-    ) -> Option<FrameTreeNodeId> {
-        match self.frame_tree.lookup_local(renderer, frame) {
-            Some(LocalLookup::Current(node)) => {
-                let host = self.frame_tree.host(node)?;
-                if local_root.is_some_and(|routed| routed != host.local_root) {
-                    self.received_bad_message_from(
-                        hosts,
-                        renderer,
-                        BadMessageReason::InvalidStorageAccessRequest,
-                    );
-                    return None;
-                }
-                if host.crashed {
-                    return None;
-                }
-                Some(node)
-            }
-            Some(LocalLookup::Retired) => None,
-            Some(LocalLookup::Speculative(_)) | None => {
-                self.received_bad_message_from(
-                    hosts,
-                    renderer,
-                    BadMessageReason::InvalidStorageAccessRequest,
-                );
-                None
-            }
-        }
-    }
-
     /// Answers `RendererHostMsg::HasStorageAccess` from the authoritative
     /// `FrameTree` and `ContentSettings` state.
     fn handle_has_storage_access(
@@ -10836,9 +10864,13 @@ impl WebContents {
         request_id: u64,
         frame: LocalFrameToken,
     ) {
-        let Some(node) =
-            self.resolve_storage_access_sender_frame(hosts, renderer, local_root, frame)
-        else {
+        let Some(node) = self.resolve_sender_frame(
+            hosts,
+            renderer,
+            local_root,
+            frame,
+            BadMessageReason::InvalidStorageAccessRequest,
+        ) else {
             return;
         };
         let secure = self.frame_tree.policy_container(node).is_web_secure_context;
@@ -10884,9 +10916,13 @@ impl WebContents {
         frame: LocalFrameToken,
         has_user_activation: bool,
     ) {
-        let Some(node) =
-            self.resolve_storage_access_sender_frame(hosts, renderer, local_root, frame)
-        else {
+        let Some(node) = self.resolve_sender_frame(
+            hosts,
+            renderer,
+            local_root,
+            frame,
+            BadMessageReason::InvalidStorageAccessRequest,
+        ) else {
             return;
         };
         let send_reply = |tree: &FrameTree, granted: bool, consume_activation: bool| {
@@ -11925,11 +11961,6 @@ impl WebContents {
         msg: &RendererHostMsg,
     ) {
         match msg {
-            RendererHostMsg::DidReceiveUserActivation => {
-                if self.verify_main_local_root(hosts, renderer, local_root) {
-                    self.main_frame_activated = true;
-                }
-            }
             // To the renderer of the frame that embeds the sender's, which
             // knows the sender's frame by its proxy there.
             RendererHostMsg::ScrollRectToVisibleInParent { rect, params } => {
@@ -11951,13 +11982,8 @@ impl WebContents {
                     });
                 }
             }
-            RendererHostMsg::UpdateUserActivationState(update) => {
-                if let Some(sender_root) = self
-                    .frame_tree
-                    .resolve_sender_local_root(renderer, local_root)
-                {
-                    self.update_user_activation(sender_root, *update);
-                }
+            RendererHostMsg::UpdateUserActivationState { frame, update } => {
+                self.update_user_activation(hosts, renderer, local_root, *frame, *update);
             }
             RendererHostMsg::RequestFullscreen { request_id, frame } => {
                 self.handle_request_fullscreen(hosts, renderer, local_root, *request_id, *frame);
@@ -12064,8 +12090,6 @@ impl WebContents {
                 self.on_fullscreen_frames_gone(&[node]);
                 if node == self.frame_tree.root() {
                     self.committed_url = Some(url.as_str().to_owned());
-                    // The new document's window has no activation yet.
-                    self.main_frame_activated = false;
                     self.clear_blocked_popups();
                 }
                 self.broadcast_replication_state(hosts, node);
@@ -14076,6 +14100,7 @@ mod tests {
             test_fonts: true,
             web_tests: false,
             hide_scrollbars: false,
+            autoplay_without_gesture: false,
             wait_for_all_pipeline_stages_before_draw: false,
             automation: false,
             user_agent: crate::user_agent(),
@@ -16977,15 +17002,14 @@ mod tests {
 
     /// A sibling local root in the same renderer (`A -> B -> sub.A`) cannot
     /// spoof main-frame-only messages (`UpdateTitle`, `RequestClose`,
-    /// `RequestFocus`, `DidReceiveUserActivation`) or commit the main frame's
-    /// local token from the child root's route.
+    /// `RequestFocus`) or commit the main frame's local token from the child
+    /// root's route.
     #[test]
     fn same_process_subframe_local_root_cannot_spoof_main_frame_messages() {
         for msg in [
             RendererHostMsg::UpdateTitle(protocol::BoundedTitle::try_new("spoof").unwrap()),
             RendererHostMsg::RequestClose,
             RendererHostMsg::RequestFocus,
-            RendererHostMsg::DidReceiveUserActivation,
         ] {
             let (mut contents, mut hosts, _events) = detached_tab(test_flags());
             let (renderer, _main_root, _child, child_root) =
@@ -16994,7 +17018,6 @@ mod tests {
             assert_eq!(contents.title(), "", "msg={msg:?}");
             assert!(!contents.take_close_requested(), "msg={msg:?}");
             assert!(!contents.take_focus_requested(), "msg={msg:?}");
-            assert!(!contents.main_frame_activated, "msg={msg:?}");
             assert_eq!(
                 contents.crashed_info().and_then(|info| info.bad_message),
                 Some(BadMessageReason::UnknownLocalRoot),
@@ -17037,6 +17060,67 @@ mod tests {
             Some(BadMessageReason::UnknownLocalRoot)
         );
         contents.shutdown(&mut hosts);
+    }
+
+    /// Another origin's page stands for the next till that draws once the user
+    /// has acted on it, not on the one before it.
+    #[test]
+    fn a_page_is_held_for_what_the_user_did_on_it() {
+        let (mut contents, mut hosts, _events) = detached_tab(test_flags());
+        let origin = |url: &str| url::Url::parse(url).unwrap().origin();
+        let next = origin("https://b.example/");
+        assert!(contents.allows_paint_holding(&next), "of the first page");
+        let root = contents.frame_tree.root();
+        let main_root = contents.frame_tree.root_local_token();
+        contents.frame_tree.committing_on(
+            root,
+            main_root,
+            5,
+            "https://a.example/",
+            CommittedOrigin {
+                origin: origin("https://a.example/"),
+                local: false,
+            },
+            SandboxFlags::NONE,
+            net::policy_container::PolicyContainer::default(),
+        );
+        contents
+            .frame_tree
+            .set_committing_user_activated(root, main_root, 5, true);
+        contents
+            .frame_tree
+            .did_commit(root, 5, "https://a.example/")
+            .unwrap();
+        contents.committed_url = Some("https://a.example/".to_owned());
+        assert!(contents.frame_tree.ever_user_activated(root));
+        assert!(!contents.allows_paint_holding(&next));
+        assert!(contents.allows_paint_holding(&origin("https://a.example/x")));
+        contents.frame_tree.set_user_activated(root);
+        assert!(contents.allows_paint_holding(&next));
+        contents.shutdown(&mut hosts);
+    }
+
+    /// Pages of one site, over HTTP or HTTPS, are gone on with; nothing else
+    /// is, itself included.
+    #[test]
+    fn pages_that_the_users_acting_goes_on_to() {
+        let goes_on = |from: &str, to: &str| {
+            let origin = |url: &str| url::Url::parse(url).unwrap().origin();
+            propagates_user_activation(&origin(from), &origin(to))
+        };
+        for (from, to, expected) in [
+            ("https://a.test/", "https://a.test/", true),
+            ("http://a.test:81/", "https://www.a.test/", true),
+            ("https://a.co.uk/", "https://b.co.uk/", false),
+            ("http://127.0.0.1:1/", "http://127.0.0.1:2/", true),
+            ("http://127.0.0.1/", "http://127.0.0.2/", false),
+            ("https://a.test/", "ftp://a.test/", false),
+            ("ftp://a.test/", "https://a.test/", false),
+            ("file:///a", "file:///a", false),
+            ("data:,a", "data:,a", false),
+        ] {
+            assert_eq!(goes_on(from, to), expected, "{from} {to}");
+        }
     }
 
     /// What a navigation's check found of a frame's document goes to it,

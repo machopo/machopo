@@ -70,6 +70,11 @@ fn settle<H: ScriptHost>(host: &mut H, plays: &SettledPlays) {
 /// Why `play()` failed, as Chrome says it.
 fn play_error(error: PlayError) -> ApiError {
     let (name, message) = match error {
+        PlayError::NotAllowed => (
+            ExceptionName::NotAllowed,
+            "play() failed because the user didn't interact with the document first. \
+             https://goo.gl/xX8pDD",
+        ),
         PlayError::Load => (
             ExceptionName::Abort,
             "The play() request was interrupted by a new load request. https://goo.gl/LdLk22",

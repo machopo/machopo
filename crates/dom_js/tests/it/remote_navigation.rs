@@ -341,6 +341,7 @@ fn sandboxed_remote_navigation_honors_permitted_navigator_and_rejects_other_top_
         is_main_frame: true,
         replication: dom_api::FrameReplicationState {
             name: protocol::bounded_frame_name("other_top"),
+            ..Default::default()
         },
     });
     engine.set_remote_page_state(other_top, true, 1);

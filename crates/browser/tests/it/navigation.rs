@@ -331,6 +331,7 @@ pub(crate) fn tab_with_launcher(
             test_fonts: false,
             web_tests: false,
             hide_scrollbars: false,
+            autoplay_without_gesture: false,
             wait_for_all_pipeline_stages_before_draw: wait,
             automation,
             user_agent: browser::user_agent(),
@@ -525,6 +526,7 @@ fn a_renderer_that_ends_on_its_own_is_reported_gone() {
             test_fonts: false,
             web_tests: false,
             hide_scrollbars: false,
+            autoplay_without_gesture: false,
             wait_for_all_pipeline_stages_before_draw: true,
             automation: false,
             user_agent: browser::user_agent(),
@@ -622,7 +624,7 @@ pub(crate) fn tab_launched(
     system_colors: gfx::SystemColors,
     partition: StoragePartition,
 ) -> (TestTab, Receiver<ContentsEvent>) {
-    let (mut web_contents, host_rx, viz_rx, mut begin_frames) = tab_with_launcher(
+    tab_shown(tab_with_launcher(
         launcher,
         true,
         automation,
@@ -630,7 +632,18 @@ pub(crate) fn tab_launched(
         Default::default(),
         browser::NEW_CONTENT_RENDERING_DELAY,
         partition,
-    );
+    ))
+}
+
+/// A tab with a 200x200 viewport that Viz takes the frames of.
+pub(crate) fn tab_shown(
+    (mut web_contents, host_rx, viz_rx, mut begin_frames): (
+        TestTab,
+        Receiver<ContentsEvent>,
+        Receiver<VizMsg>,
+        BeginFrameSource,
+    ),
+) -> (TestTab, Receiver<ContentsEvent>) {
     let initial_sink = web_contents.frame_sink_id();
     let viz_host = web_contents.viz_host.clone();
     web_contents.resize(gfx::Size::new(200, 200), 1.0);
@@ -3979,7 +3992,7 @@ document.querySelector('base').setAttribute('href', '/later/');
         let act = |web_contents: &mut TestTab, viz: &mut DrivenViz| {
             click(web_contents, 10.0, 10.0);
             viz.run_until(web_contents, &host_rx, "the activation", |_, msg| {
-                matches!(msg, Some(RendererHostMsg::DidReceiveUserActivation))
+                matches!(msg, Some(RendererHostMsg::UpdateUserActivationState { .. }))
             });
         };
         // To `url`, a document the sheet blocks: whether an empty frame

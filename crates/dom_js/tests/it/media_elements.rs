@@ -56,6 +56,7 @@ fn page() -> (Page, Sink) {
     let mut page = Page::new("https://example.test/dir/page.html");
     let sink = Sink::default();
     page.engine.set_load_sink(Box::new(sink.clone()));
+    page.engine.dom_mut().set_autoplay_without_gesture(true);
     page.exec(
         "var log = [];
          function watch(audio) {
@@ -199,6 +200,20 @@ fn load_settles_what_waits() {
     page.exec("a.load(); log.push('loads');");
     let events = log(&mut page);
     assert!(events.starts_with("loads,second plays,"), "{events}");
+}
+
+/// Before the user has acted on the page, `play()` is refused, with where to
+/// read of it.
+#[test]
+fn play_before_the_user_acts() {
+    let (mut page, _) = page();
+    page.engine.dom_mut().set_autoplay_without_gesture(false);
+    page.exec("new Audio('a.wav').play().catch(e => log.push(e.name, e.message));");
+    assert_eq!(
+        log(&mut page),
+        "NotAllowedError,play() failed because the user didn't interact with the document \
+         first. https://goo.gl/xX8pDD"
+    );
 }
 
 /// A `play()` that can't succeed says so at once, as a rejection.

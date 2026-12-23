@@ -1460,14 +1460,11 @@ fn a_mouse_press() {
         [
             "1 Receive CompositorMsg::HandleInputEvent [Chrome_ChildIOThread]",
             "1 Receive CompositorMsg::HandleInputEvent [Compositor]",
-            "1 Receive RendererHostMsg::DidReceiveUserActivation [Chrome_IOThread]",
-            "1 Receive RendererHostMsg::DidReceiveUserActivation [main]",
             "1 Receive RendererHostMsg::InputEventAck [Chrome_IOThread]",
             "1 Receive RendererHostMsg::InputEventAck [main]",
             "1 Receive RendererHostMsg::UpdateUserActivationState [Chrome_IOThread]",
             "1 Receive RendererHostMsg::UpdateUserActivationState [main]",
             "1 Send CompositorMsg::HandleInputEvent [main]",
-            "1 Send RendererHostMsg::DidReceiveUserActivation [CrRendererMain]",
             "1 Send RendererHostMsg::InputEventAck [Compositor]",
             "1 Send RendererHostMsg::UpdateUserActivationState [CrRendererMain]",
         ]
@@ -1477,14 +1474,11 @@ fn a_mouse_press() {
         counted.lines(false, KIB),
         [
             "1 Receive CompositorMsg::HandleInputEvent [Compositor]",
-            "1 Receive RendererHostMsg::DidReceiveUserActivation [Chrome_IOThread]",
-            "1 Receive RendererHostMsg::DidReceiveUserActivation [main]",
             "1 Receive RendererHostMsg::InputEventAck [Chrome_IOThread]",
             "1 Receive RendererHostMsg::InputEventAck [main]",
             "1 Receive RendererHostMsg::UpdateUserActivationState [Chrome_IOThread]",
             "1 Receive RendererHostMsg::UpdateUserActivationState [main]",
             "1 Send CompositorMsg::HandleInputEvent [main]",
-            "1 Send RendererHostMsg::DidReceiveUserActivation [CrRendererMain]",
             "1 Send RendererHostMsg::InputEventAck [Compositor]",
             "1 Send RendererHostMsg::UpdateUserActivationState [CrRendererMain]",
         ]

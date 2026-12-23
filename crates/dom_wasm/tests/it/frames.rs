@@ -166,6 +166,7 @@ impl dom_api::FrameLayout for Views {
 fn told(name: &str) -> dom_api::FrameReplicationState {
     dom_api::FrameReplicationState {
         name: dom_api::bounded_frame_name(name),
+        ..Default::default()
     }
 }
 

@@ -77,6 +77,8 @@ pub struct Options {
     pub wait_for_all_pipeline_stages_before_draw: bool,
     /// `RendererFlags::hide_scrollbars` (`--hide-scrollbars`).
     pub hide_scrollbars: bool,
+    /// `RendererFlags::autoplay_without_gesture` (`--autoplay-policy`).
+    pub autoplay_without_gesture: bool,
     /// `--remote-debugging-port`: other clients too, over HTTP and
     /// websockets.
     pub remote_debugging: Option<devtools_http_handler::Options>,
@@ -106,6 +108,7 @@ impl Default for Options {
             process_per_tab: false,
             wait_for_all_pipeline_stages_before_draw: false,
             hide_scrollbars: false,
+            autoplay_without_gesture: false,
             remote_debugging: None,
             profile: browser::Profile::in_memory(),
             hang_timeouts: None,
@@ -263,6 +266,7 @@ pub fn run(pipe: Pipe, options: Options) -> Result<(), String> {
             // A web test's: no blinking, so each frame is the same.
             caret_blink_interval: None,
             hide_scrollbars: options.hide_scrollbars,
+            autoplay_without_gesture: options.autoplay_without_gesture,
             profile: options.profile,
             // Headless: nobody listens, as nobody looks.
             audio: browser::AudioService::silent(),

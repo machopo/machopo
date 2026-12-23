@@ -42,6 +42,8 @@ pub struct Options {
     pub caret_blink_interval: Option<std::time::Duration>,
     /// `RendererFlags::hide_scrollbars`.
     pub hide_scrollbars: bool,
+    /// `RendererFlags::autoplay_without_gesture`.
+    pub autoplay_without_gesture: bool,
     /// The network service's: the user agent is the browser's whatever it
     /// says; web tests map WPT's domains and trust its root certificate.
     pub network: NetworkContextParams,
@@ -135,6 +137,7 @@ impl BrowserWindow {
                 test_fonts: options.test_fonts,
                 web_tests: false,
                 hide_scrollbars: options.hide_scrollbars,
+                autoplay_without_gesture: options.autoplay_without_gesture,
                 // Scrolling goes on while the page's script runs unless a
                 // headless test asks for deterministic full-pipeline commits.
                 wait_for_all_pipeline_stages_before_draw: options
@@ -558,6 +561,7 @@ mod tests {
                 test_fonts: true,
                 web_tests: false,
                 hide_scrollbars: false,
+                autoplay_without_gesture: false,
                 wait_for_all_pipeline_stages_before_draw: false,
                 automation: false,
                 user_agent: browser::user_agent(),

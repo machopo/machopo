@@ -52,7 +52,7 @@ renderer 和 Browser、Viz、network service 之間常走的路：一個子資�
 
 | 路 | machopo | Chromium | 測試 |
 | --- | --- | --- | --- |
-| 按下滑鼠，頁面有 listener | 4 則：`HandleInputEvent`（UI thread → renderer 的 IO thread → compositor，再交給 main），`InputEventAck`（compositor → Browser 的 IO thread → UI），`DidReceiveUserActivation` 和 `UpdateUserActivationState`（main → Browser 的 IO thread → UI） | 2 則：`WidgetInputHandler.DispatchEvent` 和它的回覆（就是 ack；按下會擋住事件流，所以走有回覆的那一個），`LocalFrameHost.UpdateUserActivationState`（每次按下都送）。UI thread 直接送到 compositor thread（`DirectReceiver`），回覆從 compositor 經過 Browser 的 IO thread 到 UI；activation 從 main 經過兩邊的 IO thread | `a_mouse_press` |
+| 按下滑鼠，頁面有 listener | 3 則：`HandleInputEvent`（UI thread → renderer 的 IO thread → compositor，再交給 main），`InputEventAck`（compositor → Browser 的 IO thread → UI），`UpdateUserActivationState`（main → Browser 的 IO thread → UI） | 2 則：`WidgetInputHandler.DispatchEvent` 和它的回覆（就是 ack；按下會擋住事件流，所以走有回覆的那一個），`LocalFrameHost.UpdateUserActivationState`（每次按下都送）。UI thread 直接送到 compositor thread（`DirectReceiver`），回覆從 compositor 經過 Browser 的 IO thread 到 UI；activation 從 main 經過兩邊的 IO thread | `a_mouse_press` |
 
 ## renderer 停下來等 Browser 的地方
 

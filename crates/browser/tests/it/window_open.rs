@@ -49,11 +49,12 @@ fn wait_loaded(tab: &mut TestTab, rx: &Receiver<ContentsEvent>) {
     }
 }
 
-fn flags(automation: bool) -> RendererFlags {
+pub(crate) fn flags(automation: bool) -> RendererFlags {
     RendererFlags {
         test_fonts: true,
         web_tests: false,
         hide_scrollbars: false,
+        autoplay_without_gesture: false,
         wait_for_all_pipeline_stages_before_draw: true,
         automation,
         user_agent: browser::user_agent(),
@@ -590,6 +591,9 @@ fn initiated_elsewhere_parks_unknown_initiator_and_starts_or_drops() {
     tab.on_renderer_message(&RendererHostMsg::NavigationCancellationWindowEnded { ids: vec![11] });
     wait_loaded(&mut tab, &rx);
     assert_eq!(tab.title(), "after");
+    // The user acted in the one that asked, of the same site.
+    let tree = tab.frame_tree();
+    assert!(tree.ever_user_activated(tree.root()));
     tab.shutdown();
 }
 
