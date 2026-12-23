@@ -8,10 +8,10 @@
 
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
-| 1 `ipc`：兩端都不能附的通道、Browser 建的共用記憶體 | 🚧 程式、測試和文件都好了，在 Windows 上過；macOS 和 Linux 只檢查過編得過，還沒跑過 | |
-| 2 換過去 | 等 RFC 0260 的第 1 段 merge | |
+| 1 `ipc`：兩端都不能附的通道、Browser 建的共用記憶體 | 🚧 程式、測試和文件都好了，在 Windows 上過；Linux 的 CI 上除了一個測試都過，那個測試改了，要再跑一次；macOS 只檢查過編得過，還沒跑過 | |
+| 2 換過去 | 還沒開始 | |
 
-第 1 段先留在 branch 上，和第 2 段一樣等 RFC 0260 的第 1 段進了 `main` 再 rebase、merge（`README.md` 的「分階段」）。
+RFC 0260 的第 1、2 段已經在 `main` 上（2026-12-23），第 1 段 rebase 上去了：Linux 和 macOS 上都跑過就能 merge。
 
 ## 驗收
 
@@ -45,7 +45,12 @@
 | `python3 scripts/test.py ipc models` | loom 3 個、shuttle 2 個通過 |
 | 新的測試重複跑 | `direct_channel` 的 18 個 200 次、之後加的 `a_region_long_enough_and_not_read_yet_is_waited_for_and_not_asked_for_again` 和 `direct_fuzz` 100 次，沒有失敗 |
 
-**Linux 和 macOS 只編過、沒跑過**：在這台機器上用 Miri 的 `--target x86_64-unknown-linux-gnu` 和 `aarch64-apple-darwin` 檢查型別（`cargo miri test --target <平台> -p ipc --lib --test it --no-run`），程式和測試都過。真的跑：Linux 靠 CI，macOS 要在那台機器上跑 `cargo test -p ipc`。
+**rebase 到 `main` 之後**（2026-12-23，`main` 在 `6c7d4545`，有 RFC 0260 的第 1、2 段）：手動解的是 Windows 通道裡建一對的那段和 `crates/ipc/soundness.md`。再跑一次：`cargo test --workspace` 9,391 個通過、0 個失敗、5 個照設計跳過；clippy、`cargo fmt --check`、`sanity.py` 八項都過；Windows 通道的 5 條 mutation 都抓到，另外弄壞合起來的那段（能附的一端、不能附的一端各當成直接通道的，兩端對調）3 條也都抓到。
+
+**Linux 和 macOS**：在這台機器上用 Miri 的 `--target x86_64-unknown-linux-gnu` 和 `aarch64-apple-darwin` 檢查型別（`cargo miri test --target <平台> -p ipc --lib --test it --no-run`），程式和測試都過。真的跑：
+
+- Linux：CI 上（rebase 之前的 commit）9,143 個通過、1 個失敗、3 個照設計跳過。失敗的是新的 `a_child_cant_map_to_write_what_it_is_only_to_read`，錯在測試（下面的「找到、改掉的」）；改了之後還沒在 Linux 上跑過。
+- macOS：還沒跑過，要在那台機器上跑 `cargo test -p ipc`。
 
 沒有跑：Verus（這台沒有裝；它證明的 `core/fit.rs`、`credit.rs`、`ring.rs`、`getter.rs` 都沒有改）；`boundary`、`browser fuzz`、`bench.py`（還沒有人用新的這一套，第 2 段跑）。
 
@@ -55,5 +60,7 @@
 - 第一次跑有 3 條沒抓到、1 條卡到時限：等的人在已經有夠長的一塊時又要一次，補了測試（弄壞時 40 次都失敗）；一條寫錯了，改了等於沒改，重寫；卡住的那條是測試自己沒有時限，加了。
 
 **找到、改掉的**：都在寫的時候。`direct` 的 fuzzer 第一次跑時的 panic 是檢查寫得太嚴（child 本來就可以送 getter 給 host），不是 `ipc` 的錯。
+
+`a_child_cant_map_to_write_what_it_is_only_to_read` 在 Linux 的 CI 上等滿 20 秒失敗，是測試的競爭：扮演「不是我們的 child」的那一個收到它的一端就放掉，另一個 child 如果在 map 第一塊之前就聽到，會對 host 說通道結束，host 照規則不再給，它就一直等不到要試的那一塊。在 Windows 上把這個順序強迫出來，失敗得一模一樣。改成留著它的一端（macOS 上一端是兩個 handle，全部留著）：強迫的順序 3 次都過，在每個先後不定的地方加 0 到 39 毫秒的隨機等待，`direct_between_children` 整組跑 100 次沒有失敗。改過的測試仍然抓得到讀的一端拿到可寫的 handle、寫的一端拿到唯讀的。
 
 **不穩定的測試**（不是這次改的，沒有動它）：`style_resolver` 的 `cascade::tests::merge_hot_from_promotes_reused_entries_and_skips_one_shots`，單獨跑 100 次失敗 5 次。快取的 hash 用 rule 的位址算（`cascade.rs` 的 `Arc::as_ptr`），20 筆放進 64 組，位址剛好讓第 0 或第 1 筆那一組滿了時，它被擠掉，之後就不算「又用到一次」。

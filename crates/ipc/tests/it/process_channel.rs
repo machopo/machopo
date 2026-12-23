@@ -183,9 +183,16 @@ impl<'a> Alone<'a> {
 
     /// The next event, and the handle a read came with.
     fn next_with_handle(&mut self) -> (Event, Option<<Channel as Transport>::Handle>) {
+        let (event, mut handles) = self.next_with_handles();
+        (event, handles.pop())
+    }
+
+    /// The next event, and every handle a read came with (a channel's end
+    /// is more than one where a platform's is).
+    pub(crate) fn next_with_handles(&mut self) -> (Event, Vec<<Channel as Transport>::Handle>) {
         self.waiter.wait(|waited| match waited {
-            Waited::Interrupted => (Event::Woken, None),
-            Waited::Channel { event, handles, .. } => (event, handles.pop()),
+            Waited::Interrupted => (Event::Woken, Vec::new()),
+            Waited::Channel { event, handles, .. } => (event, std::mem::take(handles)),
         })
     }
 

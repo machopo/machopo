@@ -129,14 +129,20 @@ fn child() {
 /// whether it can map to write the first region the host gives it.
 fn maps_to_write(channel: &Channel) -> i32 {
     let mut alone = Alone::new(channel);
-    // The first message with handles is its end.
-    let mut has_its_end = false;
+    // The first message with handles is its end, kept: were it let go, the
+    // other child would hear so and say the channel is over, and no region
+    // would come if it heard before it had mapped one.
+    let mut end = Vec::new();
     for _ in 0..100 {
-        match alone.next(Some(MIN_REGION_LEN)) {
-            (Event::Read, Some(_)) if !has_its_end => has_its_end = true,
-            (Event::Read, Some(true)) => return WRITABLE,
-            (Event::Read, Some(false)) => return 0,
+        match alone.next_with_handles() {
             (Event::PeerGone, _) => return OTHER,
+            (Event::Read, handles) if end.is_empty() => end = handles,
+            (Event::Read, mut handles) => {
+                if let Some(region) = handles.pop() {
+                    let mapped = channel.map(region, MIN_REGION_LEN, true);
+                    return if mapped.is_some() { WRITABLE } else { 0 };
+                }
+            }
             _ => {}
         }
     }
