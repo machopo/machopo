@@ -9,7 +9,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1 `ipc`：兩端都不能附的通道、Browser 建的共用記憶體 | ✅ Windows、macOS 和 Linux 上都過，還沒 merge | 2026-12-23 |
-| 2 換過去 | 🚧 做完了，Windows 上都過；macOS 和 Linux 還沒跑，還沒 merge | |
+| 2 換過去 | 🚧 做完了，Windows 和 macOS 上都過（測試改了三個檔案）；Linux 還沒跑過，還沒 merge | |
 
 RFC 0260 的第 1、2 段已經在 `main` 上（2026-12-23），第 1 段 rebase 上去了。
 
@@ -77,7 +77,7 @@ RFC 0260 的第 1、2 段已經在 `main` 上（2026-12-23），第 1 段 rebase
 
 ### 第 2 段
 
-2026-12-23，Windows 11。macOS 和 Linux 還沒跑（要在那裡跑的是 `cargo test -p ipc -p protocol -p browser -p renderer -p viz -p shell`）；`ipc` 在這兩個平台上的程式和測試，用 Miri 的 `--target` 檢查過型別。
+2026-12-23，Windows 11；macOS 的在這一段最後。Linux 還沒跑過（要在那裡跑的是 `cargo test -p ipc -p protocol -p browser -p renderer -p viz -p shell`）。`ipc` 在這兩個平台上的程式用 Miri 的 `--target` 檢查過型別，但漏了只有那個平台才編的測試（`mach_channel.rs`、`linux_channel.rs`）。
 
 **從外面看**：`a_gpu_process_that_draws_has_no_handle_to_a_process` 先在換之前的程式上跑，失敗：GPU process 手上有一個 process 的 handle（那個 renderer 的）。換了之後一個都沒有。
 
@@ -121,3 +121,20 @@ RFC 0260 的第 1、2 段已經在 `main` 上（2026-12-23），第 1 段 rebase
 - `bench.py ipc` 的其他情況不走它（renderer 和 Browser 之間的），各 3 輪，新的 ÷ 舊的時間在 0.83 到 1.07 之間，只有 `upload-body` 是 1.26。單獨輪流再跑各 51 次：1,423 和 1,369 MiB/s，兩邊各自都在 750 到 1,750 之間跳，看不出差別（Mann–Whitney，p = 0.84）。
 - `bench.py video`（全部在一個 process 裡，不走這條通道，當對照）：12 種情況換之前和之後都沒有漏看、沒有遲到。CPU 整套各跑一次時新的多半高一些，連沒有影片的對照頁也是，是機器的狀態不同：兩個版本輪流跑，各 6 次，1080p60 靜止 1.00 和 0.78 秒、1080p60 邊捲動 main thread 邊停 1.00 和 1.02 秒、4K30 靜止 0.93 和 1.01 秒，範圍都重疊。
 - `small-uploads` 在新的版本有一次 120 秒沒有回報，看起來是 Windows 上連線開太多（`docs/benchmarks.md`），不是這次的改動：連續跑這一個情況（三個同時），兩個版本都是前面各約 43 次沒有卡、最後各 6 次卡住，那時有三萬多筆 `TimeWait`；一個只開連線、沒有 machopo 的 client 到約 16,000 條時也一樣連不上。那一次本身沒有留下連線數。
+
+**macOS**
+
+2026-12-23，MacBook Air（M4，macOS 26.7.3），`aee017ea` 加上下面改的測試。
+
+| 跑了什麼 | 結果 |
+| --- | --- |
+| `cargo test -p ipc -p protocol -p browser -p renderer -p viz -p shell` | 3,389 個通過、0 個失敗、1 個照設計跳過（測試改好之前是編不過；能編之後第一次有 1 個失敗，見下面） |
+| `second_channel`、`end_in_message`、`direct` 重複跑（同時 6 份） | 改之前 600 次有 1 次失敗，改之後 1,200 次沒有失敗 |
+| `python3 scripts/test.py scenarios --window` | 124 個都過，pipe 的測試也過。183 張截圖都看了縮圖，沒有空白或缺塊的 |
+
+找到、改掉的，都在測試，`ipc` 的程式沒有動：
+
+- **編不過**：`mach_channel.rs`（兩處）和 `linux_channel.rs`（一處）還在用拿掉的 `Channel::ends`，Linux 的 CI 也因此失敗。改用 `direct_ends`，在這兩個平台上是同一個函式。Linux 那一處只改了，還沒編過。
+- **`second_channel::a_channel_within_this_process_is_as_one_to_a_child`**（這一段新加的）：不能附 handle 的一端第一次送大的內容時才去要一塊，測試第二次送完就檢查它有沒有，那一塊可能還在路上。讓收到那一塊的一端晚 200 毫秒，10 次都失敗。改成等到有了再送第二次。
+- **`mach_channel::more_out_of_line_than_a_message_is_long_is_no_message`**（本來就有的，600 次有 1 次）：child 先送太長的訊息，才請 kernel 在 host 走掉時通知它。host 先走掉的話就等不到通知：port 換到 child 手上之後，之前做過的 send right 不算數。讓 child 晚 200 毫秒去請，10 次都失敗。改成送之前先請，之後 2,000 次沒有失敗。
+- 強迫同樣的順序，改過的兩個各 10 次都過。弄壞實作也都抓得到：host 不理要一塊的訊息、收得下太長的訊息。

@@ -8,6 +8,7 @@
 
 use std::sync::mpsc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use ipc::channel_end::ChannelEnd;
@@ -285,12 +286,22 @@ fn a_channel_within_this_process_is_as_one_to_a_child() {
     assert_eq!(theirs.next(), Heard::Said(text("early")));
     // Large bytes, by regions this end makes: what opens them is put in the
     // same process.
-    for (from, to) in [(&ours, &theirs), (&theirs, &ours), (&theirs, &ours)] {
+    let goes = |from: &Second, to: &Second| {
         let body = pattern(BODY_LEN, 1);
         from.link.send(0, &Msg::Body(body.clone())).unwrap();
         assert_eq!(to.next(), Heard::Said(Msg::Body(body)));
+    };
+    goes(&ours, &theirs);
+    assert!(ours.link.regions().0 > 0);
+    // The other end has none for its first, which goes in the message and
+    // asks for one: it may come after what was sent is here.
+    goes(&theirs, &ours);
+    let waited = Instant::now();
+    while theirs.link.regions().0 == 0 {
+        assert!(waited.elapsed() < SOON, "asked for, and none came");
+        thread::sleep(Duration::from_millis(1));
     }
-    assert!(ours.link.regions().0 > 0 && theirs.link.regions().0 > 0);
+    goes(&theirs, &ours);
     theirs.link.close();
     assert_eq!(theirs.next(), Heard::Over(Gone::Closed));
     assert_eq!(ours.next(), Heard::Over(Gone::PeerClosed));

@@ -40,6 +40,10 @@ fn child() {
         return;
     };
     let outcome = raw_rights().map_or(SETUP, |(mine, to_host)| {
+        // Asked for before anything is sent: what is sent may have the host
+        // go at once, and gone before it is asked for, it is never told (a
+        // port that came in a message counts no right made to it before).
+        assert!(mine.tell_when_no_senders(1));
         let mut buffer = Buffer::with_out_of_line(64 * KIB, 256 << 20);
         let mut send = |id: i32, body: &[u8]| {
             message::try_send(&mut buffer, &to_host, id, body, &mut Vec::new()).is_ok()
@@ -77,9 +81,9 @@ fn child() {
 }
 
 /// Waits for the host's end to go: the kernel says so on this port (the
-/// last right to it is let go). What the host says meanwhile is let go.
+/// last right to it is let go), as it was asked to. What the host says
+/// meanwhile is let go.
 fn wait_for_the_host_to_go(mine: &ReceiveRight) -> i32 {
-    assert!(mine.tell_when_no_senders(1));
     let mut buffer = Buffer::with_out_of_line(64 * KIB, 256 << 20);
     loop {
         match message::receive(&mut buffer, mine.name(), Some(SOON)) {
@@ -139,11 +143,11 @@ fn messages_from_a_process_that_isnt_the_peer_are_nothing() {
 #[test]
 fn an_end_that_crosses_is_a_port_and_a_right_to_another() {
     let (channel, _rights) = Channel::pair(std::process::id()).unwrap();
-    let (attaching, plain) = channel.ends(&channel).unwrap();
+    let (one, other) = channel.direct_ends().unwrap();
     // Each goes as its port, then the right to the other's.
-    let attaching = channel.send_end(attaching).unwrap();
-    let plain = channel.send_end(plain).unwrap();
-    for rights in [&attaching, &plain] {
+    let one = channel.send_end(one).unwrap();
+    let other = channel.send_end(other).unwrap();
+    for rights in [&one, &other] {
         assert!(
             matches!(&rights[..], [Right::Receive(_), Right::Send(_)]),
             "{rights:?}"
@@ -165,37 +169,37 @@ fn an_end_that_crosses_is_a_port_and_a_right_to_another() {
     }
     // What is, is the end it was: what one writes, the other reads, and
     // one let go is heard by the other.
-    let attaching = Channel::channel(channel.end(attaching).unwrap());
-    let plain = Channel::channel(channel.end(plain).unwrap());
-    let mut reading = Alone::new(&plain);
-    assert_eq!(attaching.write(b"hi", &mut Vec::new()), Ok(2));
+    let one = Channel::channel(channel.end(one).unwrap());
+    let other = Channel::channel(channel.end(other).unwrap());
+    let mut reading = Alone::new(&other);
+    assert_eq!(one.write(b"hi", &mut Vec::new()), Ok(2));
     assert_eq!(reading.next(None), (Event::Read, None));
-    drop(attaching);
+    drop(one);
     assert_eq!(reading.next(None), (Event::PeerGone, None));
 }
 
 #[test]
 fn an_end_from_a_message_takes_whoever_sends_first_for_its_peer() {
     let (channel, _rights) = Channel::pair(std::process::id()).unwrap();
-    let (attaching, plain) = channel.ends(&channel).unwrap();
-    let mut rights = channel.send_end(attaching).unwrap().into_iter();
-    let (Some(Right::Receive(attaching)), Some(Right::Send(to_plain)), None) =
+    let (one, other) = channel.direct_ends().unwrap();
+    let mut rights = channel.send_end(one).unwrap().into_iter();
+    let (Some(Right::Receive(one)), Some(Right::Send(to_other)), None) =
         (rights.next(), rights.next(), rights.next())
     else {
         panic!("an end's two rights");
     };
     let child = command("mach_channel::child", "another").spawn().unwrap();
-    let host = Host::over(Channel::channel(plain), child);
+    let host = Host::over(Channel::channel(other), child);
     // This process sends first: it is the peer from now on.
     let mut buffer = Buffer::for_body(64 * KIB);
     let first = frame(&mut Encoder::new(), 1, &text("first"), 0);
-    assert!(message::try_send(&mut buffer, &to_plain, MESSAGE_ID, &first, &mut Vec::new()).is_ok());
+    assert!(message::try_send(&mut buffer, &to_other, MESSAGE_ID, &first, &mut Vec::new()).is_ok());
     assert_eq!(host.next(), (1, text("first")));
     // Another process given the same right sends what would be the next
     // good message: it is nothing, and ends nothing.
     Server::global().unwrap().register(
         host.child.id(),
-        vec![Right::Receive(attaching), Right::Send(to_plain)],
+        vec![Right::Receive(one), Right::Send(to_other)],
     );
     assert_eq!(
         host.got.recv_timeout(Duration::from_millis(700)),

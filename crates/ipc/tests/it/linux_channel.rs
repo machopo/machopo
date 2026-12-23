@@ -181,8 +181,8 @@ fn an_end_that_crosses_is_one_unix_stream_socket() {
     use ipc::endpoint::Platform;
 
     let (channel, _peer) = Channel::pair().unwrap();
-    let (attaching, plain) = channel.ends(&channel).unwrap();
-    for end in [&attaching, &plain] {
+    let (one, other) = channel.direct_ends().unwrap();
+    for end in [&one, &other] {
         assert!(close_on_exec(end.as_raw_fd()), "kept from what it starts");
     }
     // What isn't one end, or isn't a stream socket, is none.
@@ -203,11 +203,11 @@ fn an_end_that_crosses_is_one_unix_stream_socket() {
         assert!(channel.end(handles).is_none());
     }
     // What is, is the end it was: what one writes, the other reads.
-    let attaching = channel.end(vec![attaching]).unwrap();
-    let plain = channel.end(vec![plain]).unwrap();
-    let (mut attaching, mut plain) = (UnixStream::from(attaching), UnixStream::from(plain));
-    std::io::Write::write_all(&mut attaching, b"hi").unwrap();
+    let one = channel.end(vec![one]).unwrap();
+    let other = channel.end(vec![other]).unwrap();
+    let (mut one, mut other) = (UnixStream::from(one), UnixStream::from(other));
+    std::io::Write::write_all(&mut one, b"hi").unwrap();
     let mut got = [0; 2];
-    std::io::Read::read_exact(&mut plain, &mut got).unwrap();
+    std::io::Read::read_exact(&mut other, &mut got).unwrap();
     assert_eq!(&got, b"hi");
 }
