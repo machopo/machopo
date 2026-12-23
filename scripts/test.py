@@ -1962,7 +1962,7 @@ def is_failure(artifact: Path) -> bool:
 
 
 BROWSER_FUZZ = ROOT / "crates" / "browser" / "fuzz"
-BROWSER_FUZZ_TARGETS = ["renderer_message", "compromised_renderer", "gpu_message", "renderer_to_gpu"]
+BROWSER_FUZZ_TARGETS = ["renderer_message", "compromised_renderer", "gpu_message", "renderer_to_gpu", "gpu_to_renderer"]
 
 
 def cmd_browser(args: argparse.Namespace) -> int:
@@ -1978,15 +1978,19 @@ def cmd_browser(args: argparse.Namespace) -> int:
     Viz, or bytes as they come (`gpu_message_fuzz.rs`); against the GPU
     process's side of a renderer's channel there, a renderer taken over
     whose messages are made, naming what the browser granted it, or bytes
-    as they come, in between the grants (`renderer_to_gpu_fuzz.rs`).
+    as they come, in between the grants (`renderer_to_gpu_fuzz.rs`);
+    against a renderer's side of the same channel, a GPU process taken over
+    whose messages are made, or bytes as they come, in between what the
+    renderer draws (`gpu_to_renderer_fuzz.rs`).
     Nothing they do reaches the network (the page is a server's in the
     process). On a failure it prints where the input is: put it in
     crates/browser/fuzz/regressions/ (the second's in its
     `compromised_renderer/`, the third's in its `gpu_message/`, the
-    fourth's in its `renderer_to_gpu/`) with the fix, and `cargo test -p
-    browser` replays it. Needs `cargo install cargo-fuzz`.
+    fourth's in its `renderer_to_gpu/`, the fifth's in its
+    `gpu_to_renderer/`) with the fix, and `cargo test -p browser` replays
+    it. Needs `cargo install cargo-fuzz`.
 
-    The nightly run (`nightly.yml`) runs the four side by side
+    The nightly run (`nightly.yml`) runs the five side by side
     (`--side-by-side`), each in two processes (`--jobs 2`), for 30
     minutes, and shrinks the corpora after (`--shrink`), which it keeps
     from day to day.

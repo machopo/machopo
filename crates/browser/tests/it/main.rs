@@ -26,6 +26,7 @@ mod fake_renderer;
 mod fullscreen;
 mod gpu_message_fuzz;
 mod gpu_process;
+mod gpu_to_renderer_fuzz;
 mod hsts;
 mod loaders;
 mod message_generator;

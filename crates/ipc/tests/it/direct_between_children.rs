@@ -307,7 +307,7 @@ fn leave_one(host: Host) {
 
 /// Each child still talks to its host, which then goes, and it exits as a
 /// child whose host is gone does.
-fn leave(hosts: [Host; 2]) {
+fn leave<const N: usize>(hosts: [Host; N]) {
     for host in &hosts {
         host.link.send(0, &ToChild::Text("still".into())).unwrap();
         assert_eq!(host.next(), (0, text("echo still")));
@@ -397,4 +397,29 @@ fn a_child_killed_is_heard_by_the_other_whose_host_channel_goes_on() {
     let _ = writer.end();
     reader.link.close();
     assert_eq!(reader.end(), (Gone::Closed, 0));
+
+    // One that never read its end of it: whether that was still in the
+    // host's queue, in the kernel's, or the child's. Where a child's own end
+    // waits for it at its host (macOS's rendezvous), one killed before it
+    // took it has what was sent to it there till the host says the child is
+    // gone, as a host does once it sees it exit.
+    let (mut writer, reader) = (start("deaf"), start("reader"));
+    connect(&writer, &reader);
+    writer.child.kill().unwrap();
+    writer.child.wait().unwrap();
+    platform::child_gone(writer.child.id());
+    assert_eq!(reader.next(), (0, text("peer PeerClosed")));
+    let _ = writer.end();
+    leave([reader]);
+}
+
+#[test]
+fn an_end_never_sent_is_its_peer_gone() {
+    let (writer, reader) = (start("writer"), start("reader"));
+    let ends = writer.link.direct_channel(&reader.link, REGIONS).unwrap();
+    reader.link.send(0, &ToChild::Connect(ends.reader)).unwrap();
+    drop(ends.writer);
+    assert_eq!(reader.next(), (0, text("peer PeerClosed")));
+    // The child never sent an end has its host's channel as before.
+    leave([writer, reader]);
 }

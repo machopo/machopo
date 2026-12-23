@@ -2,9 +2,8 @@
 //! the codec attaches its handles wherever the value nests it and writes
 //! which of the message's handles they are; the value read back has the
 //! end, which is made a channel of its own. Only the end that may attach
-//! handles sends one, once. A host has two of its peers talk over such a
-//! channel without it, one of them attaching handles there as a host
-//! does. Over the local platform, turned by hand.
+//! handles sends one, once: a host, the peer's end of another channel
+//! between the two. Over the local platform, turned by hand.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -272,10 +271,16 @@ impl End {
         }
     }
 
-    /// The end that came, as an endpoint that attaches when `attaches`.
-    fn connected(&mut self, attaches: bool) -> End {
+    /// The end that came, as an endpoint.
+    fn connected(&mut self) -> End {
         let end = self.kept.end.take().expect("an end came");
-        End::new(end.into_channel().expect("an end to be"), config(attaches))
+        End::new(end.into_channel().expect("an end to be"), config(false))
+    }
+
+    /// Another channel to this one's peer: this end's of it, and the peer's.
+    fn another(&self) -> (End, ChannelEnd<Local>) {
+        let (ours, theirs) = self.link.channel_to_peer().unwrap();
+        (End::new(ours, config(true)), theirs)
     }
 }
 
@@ -287,95 +292,42 @@ fn settle_all(ends: &mut [&mut End]) {
     }
 }
 
-/// A host and two children, each over a channel of its own.
-fn host_and_two() -> (End, End, End, End) {
-    let (to_a, a) = local::pair(None);
-    let (to_b, b) = local::pair(None);
-    (
-        End::new(to_a, config(true)),
-        End::new(a, config(false)),
-        End::new(to_b, config(true)),
-        End::new(b, config(false)),
-    )
+/// A host's end of a channel to a child, and the child's.
+fn host_and_child() -> (End, End) {
+    let (host, child) = local::pair(None);
+    (End::new(host, config(true)), End::new(child, config(false)))
 }
 
 #[test]
-fn a_host_has_two_children_talk_without_it_one_attaching_as_a_host_does() {
-    let (mut to_a, mut a, mut to_b, mut b) = host_and_two();
-    let (attaching, plain) = to_a.link.channel_ends(&to_b.link).unwrap();
-    to_a.link.send(0, &Msg::Connect(attaching)).unwrap();
-    to_b.link.send(0, &Msg::Connect(plain)).unwrap();
-    settle_all(&mut [&mut to_a, &mut a, &mut to_b, &mut b]);
-    let mut a_to_b = a.connected(true);
-    let mut b_to_a = b.connected(false);
-
-    // Both ways: texts, and large bytes by regions the attaching one
-    // makes (for its own and for the other's to write).
-    a_to_b.link.send(0, &Msg::Text("from a".into())).unwrap();
-    a_to_b.link.send(0, &Msg::Body(pattern(LARGE, 1))).unwrap();
-    b_to_a.link.send(0, &Msg::Text("from b".into())).unwrap();
-    settle_all(&mut [&mut a_to_b, &mut b_to_a]);
-    b_to_a.link.send(0, &Msg::Body(pattern(LARGE, 2))).unwrap();
-    settle_all(&mut [&mut a_to_b, &mut b_to_a]);
-    assert_eq!(b_to_a.kept.texts, ["from a"]);
-    assert_eq!(b_to_a.kept.bodies, [pattern(LARGE, 1)]);
-    assert_eq!(a_to_b.kept.texts, ["from b"]);
-    assert_eq!(a_to_b.kept.bodies, [pattern(LARGE, 2)]);
-    assert!(
-        a_to_b.link.platform().created() > 0,
-        "the attaching one made regions"
-    );
-    assert_eq!(b_to_a.link.platform().created(), 0, "the other made none");
-    // The host heard none of it; its channels go on.
-    for host in [&mut to_a, &mut to_b] {
-        host.settle();
-        assert!(host.kept.texts.is_empty() && host.kept.bodies.is_empty());
-        assert_eq!(host.gone, None);
-    }
-    // One of the two gone: the other hears, on that channel alone.
-    drop(a_to_b);
-    b_to_a.settle();
-    assert_eq!(b_to_a.gone, Some(Gone::PeerClosed));
-    b.settle();
-    assert_eq!(b.gone, None);
-}
-
-#[test]
-fn only_a_host_makes_ends_and_a_child_sends_none() {
-    let (mut to_a, mut a, mut to_b, mut b) = host_and_two();
-    // None is made of a channel that doesn't attach, whichever it is.
-    assert!(a.link.channel_ends(&b.link).is_none());
-    assert!(to_a.link.channel_ends(&a.link).is_none());
-    assert!(a.link.channel_ends(&to_b.link).is_none());
+fn only_a_host_makes_another_channel_and_a_child_sends_no_end() {
+    let (mut host, mut child) = host_and_child();
+    assert!(child.link.channel_to_peer().is_none());
     // An end a child was given doesn't go on from it: refused, and gone,
     // which its other end hears.
-    let (attaching, plain) = to_a.link.channel_ends(&to_b.link).unwrap();
-    to_a.link.send(0, &Msg::Connect(attaching)).unwrap();
-    settle_all(&mut [&mut to_a, &mut a]);
-    let given = a.kept.end.take().unwrap();
+    let (mut ours, theirs) = host.another();
+    host.link.send(0, &Msg::Connect(theirs)).unwrap();
+    settle_all(&mut [&mut host, &mut child]);
+    let given = child.kept.end.take().unwrap();
     assert_eq!(
-        a.link.send(0, &Msg::Connect(given)),
+        child.link.send(0, &Msg::Connect(given)),
         Err(SendError::Refused)
     );
-    let mut other = End::new(plain.into_channel().unwrap(), config(false));
-    other.settle();
-    assert_eq!(other.gone, Some(Gone::PeerClosed));
-    settle_all(&mut [&mut to_a, &mut a, &mut to_b, &mut b]);
-    assert_eq!(to_a.gone, None);
-    assert!(to_a.kept.end.is_none());
+    ours.settle();
+    assert_eq!(ours.gone, Some(Gone::PeerClosed));
+    settle_all(&mut [&mut host, &mut child]);
+    assert_eq!((host.gone, child.gone), (None, None));
+    assert!(host.kept.end.is_none());
 }
 
 #[test]
 fn a_host_has_another_channel_to_its_own_child_apart_from_the_first() {
-    let (to_a, a) = local::pair(None);
-    let (mut to_a, mut a) = (End::new(to_a, config(true)), End::new(a, config(false)));
-    let (ours, theirs) = to_a.link.channel_to_peer().unwrap();
+    let (mut to_a, mut a) = host_and_child();
+    let (mut ours, theirs) = to_a.another();
     to_a.link.send(0, &Msg::Connect(theirs)).unwrap();
-    let mut ours = End::new(ours, config(true));
     // Said before the child has its end: there once it does.
     ours.link.send(0, &Msg::Text("early".into())).unwrap();
     settle_all(&mut [&mut to_a, &mut a]);
-    let mut theirs = a.connected(false);
+    let mut theirs = a.connected();
 
     // Both ways, by regions the host makes, as on the first.
     ours.link.send(0, &Msg::Body(pattern(LARGE, 1))).unwrap();
@@ -398,11 +350,10 @@ fn a_host_has_another_channel_to_its_own_child_apart_from_the_first() {
     assert_eq!((to_a.gone, a.gone), (None, None));
 
     // And the other way round: the first over, the other goes on.
-    let (ours, theirs) = to_a.link.channel_to_peer().unwrap();
-    let mut ours = End::new(ours, config(true));
+    let (mut ours, theirs) = to_a.another();
     to_a.link.send(0, &Msg::Connect(theirs)).unwrap();
     settle_all(&mut [&mut to_a, &mut a]);
-    let mut theirs = a.connected(false);
+    let mut theirs = a.connected();
     drop(to_a);
     a.settle();
     assert_eq!(a.gone, Some(Gone::PeerClosed));
@@ -455,39 +406,37 @@ fn handles_that_arent_an_end_where_an_end_is_are_a_bad_message() {
 fn an_end_still_in_its_hosts_queue_goes_with_the_channel() {
     // A child with little room that reads nothing: the end waits in the
     // host's queue behind a long text, and the child goes.
-    let (to_a, a) = local::pair(Some(64));
-    let (to_b, b) = local::pair(None);
-    let mut to_a = End::new(to_a, config(true));
-    let mut to_b = End::new(to_b, config(true));
-    let mut b = End::new(b, config(false));
-    let (attaching, plain) = to_a.link.channel_ends(&to_b.link).unwrap();
-    to_a.link.send(0, &Msg::Text("x".repeat(4 << 10))).unwrap();
-    to_a.link.send(0, &Msg::Connect(attaching)).unwrap();
-    to_b.link.send(0, &Msg::Connect(plain)).unwrap();
-    settle_all(&mut [&mut to_a, &mut to_b, &mut b]);
-    let mut b_to_a = b.connected(false);
-    b_to_a.settle();
-    assert_eq!(b_to_a.gone, None, "its end is on its way");
-    drop(a);
-    to_a.settle();
-    assert_eq!(to_a.gone, Some(Gone::PeerClosed));
-    b_to_a.settle();
-    assert_eq!(b_to_a.gone, Some(Gone::PeerClosed));
+    let (to_child, child) = local::pair(Some(64));
+    let mut to_child = End::new(to_child, config(true));
+    let (mut ours, theirs) = to_child.another();
+    to_child
+        .link
+        .send(0, &Msg::Text("x".repeat(4 << 10)))
+        .unwrap();
+    to_child.link.send(0, &Msg::Connect(theirs)).unwrap();
+    settle_all(&mut [&mut to_child, &mut ours]);
+    assert_eq!(ours.gone, None, "its peer's end is on its way");
+    drop(child);
+    to_child.settle();
+    assert_eq!(to_child.gone, Some(Gone::PeerClosed));
+    ours.settle();
+    assert_eq!(ours.gone, Some(Gone::PeerClosed));
 }
 
 #[test]
 fn two_ends_in_a_message_are_each_its_own_handles() {
-    let (mut to_a, mut a, mut to_b, _b) = host_and_two();
-    let (one, other) = to_a.link.channel_ends(&to_b.link).unwrap();
-    to_a.link.send(0, &Msg::Two(one, other)).unwrap();
-    settle_all(&mut [&mut to_a, &mut a, &mut to_b]);
-    assert_eq!(a.gone, None);
-    let (one, other) = a.kept.two.take().unwrap();
-    let mut one = End::new(one.into_channel().unwrap(), config(true));
-    let mut other = End::new(other.into_channel().unwrap(), config(false));
-    one.link.send(0, &Msg::Text("to the other".into())).unwrap();
-    settle_all(&mut [&mut one, &mut other]);
-    assert_eq!(other.kept.texts, ["to the other"]);
+    let (mut host, mut child) = host_and_child();
+    let (first, second) = (host.another(), host.another());
+    host.link.send(0, &Msg::Two(first.1, second.1)).unwrap();
+    settle_all(&mut [&mut host, &mut child]);
+    assert_eq!(child.gone, None);
+    let (one, other) = child.kept.two.take().unwrap();
+    for (mut ours, theirs, said) in [(first.0, one, "one"), (second.0, other, "other")] {
+        let mut theirs = End::new(theirs.into_channel().unwrap(), config(false));
+        ours.link.send(0, &Msg::Text(said.into())).unwrap();
+        settle_all(&mut [&mut ours, &mut theirs]);
+        assert_eq!(theirs.kept.texts, [said]);
+    }
 }
 
 /// A child's end of its host's channel, as a raw sender is the host's.

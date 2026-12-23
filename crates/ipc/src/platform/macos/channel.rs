@@ -199,24 +199,32 @@ impl Channel {
     /// the other's is an end. All four rights leave with the two ends, none
     /// kept here; nothing of the two peers' goes in them (each takes whoever
     /// sends first for its peer).
-    pub(crate) fn new_ends() -> Option<(PendingEnd, PendingEnd)> {
-        let attaching = ReceiveRight::new()?;
-        let plain = ReceiveRight::new()?;
-        let to_attaching = attaching.make_send()?;
-        let to_plain = plain.make_send()?;
+    fn new_ends() -> Option<(PendingEnd, PendingEnd)> {
+        let one = ReceiveRight::new()?;
+        let other = ReceiveRight::new()?;
+        let to_one = one.make_send()?;
+        let to_other = other.make_send()?;
         Some((
             PendingEnd {
-                ours: attaching,
-                theirs: to_plain,
+                ours: one,
+                theirs: to_other,
             },
             PendingEnd {
-                ours: plain,
-                theirs: to_attaching,
+                ours: other,
+                theirs: to_one,
             },
         ))
     }
 
-    /// The end an end that crossed in a message is: whoever sends first
+    /// A new channel: this process's end, and the other on its way to its
+    /// peer, whoever that is, this process too.
+    pub(crate) fn to_self() -> Option<(Self, PendingEnd)> {
+        let (ours, theirs) = Self::new_ends()?;
+        Some((Self::arrived(ours), theirs))
+    }
+
+    /// The end an end that crossed in a message is, or the one this
+    /// process kept of the channel that end is of: whoever sends first
     /// is its peer. One the kernel can't be asked about (its peer's port
     /// is dead already) is an end whose peer is gone, which its waiter
     /// tells so at once, as a socket whose peer is gone reads its end at
@@ -327,15 +335,16 @@ impl Platform for Channel {
         fileport::make_file(&handle)
     }
 
-    fn ends(&self, _other: &Self) -> Option<(PendingEnd, PendingEnd)> {
-        Self::new_ends()
+    // As one to this process: nothing of the peer goes in it.
+    fn channel_to_peer(&self) -> Option<(Self, PendingEnd)> {
+        Self::to_self()
     }
 
     // The two ends are alike: what one's peer may attach is the core's to
     // say, and what it attaches is a right of this process's own, which the
     // kernel moved here and the core lets go.
     fn direct_ends(&self) -> Option<(PendingEnd, PendingEnd)> {
-        self.ends(self)
+        Self::new_ends()
     }
 
     fn direct_end(&self, handles: Vec<Right>) -> Option<PendingEnd> {
@@ -900,15 +909,15 @@ mod tests {
     fn an_end_whose_peer_went_before_it_was_one_hears_so_first() {
         within(|| {
             let (host, _child) = ends();
-            let (attaching, plain) = host.channel.ends(&host.channel).unwrap();
-            drop(attaching);
-            let mut plain = Served::new(Channel::channel(plain));
-            assert_eq!(plain.next().unwrap().0, Event::PeerGone);
-            assert_eq!(plain.write(b"to nobody"), Err(WriteError::Closed));
+            let (one, other) = host.channel.direct_ends().unwrap();
+            drop(one);
+            let mut other = Served::new(Channel::channel(other));
+            assert_eq!(other.next().unwrap().0, Event::PeerGone);
+            assert_eq!(other.write(b"to nobody"), Err(WriteError::Closed));
             // No longer served before the wait, it is nothing: the next
             // wait is another channel's.
-            let (attaching, gone) = host.channel.ends(&host.channel).unwrap();
-            drop(attaching);
+            let (one, gone) = host.channel.direct_ends().unwrap();
+            drop(one);
             let gone = Channel::channel(gone);
             let own = std::process::id();
             let (live, rights) = Channel::pair(own).unwrap();
@@ -925,15 +934,15 @@ mod tests {
             assert_eq!(next, Some((8, Event::Read)));
             // Ends whose peers are there talk, both ways, and one let go
             // is heard by the other.
-            let (attaching, plain) = host.channel.ends(&host.channel).unwrap();
-            let mut attaching = Served::new(Channel::channel(attaching));
-            let mut plain = Served::new(Channel::channel(plain));
-            assert_eq!(attaching.write(b"hi"), Ok(2));
-            assert_eq!(plain.next(), read(b"hi", 0));
-            assert_eq!(plain.write(b"back"), Ok(4));
-            assert_eq!(attaching.next(), read(b"back", 0));
-            drop(attaching);
-            assert_eq!(plain.next().unwrap().0, Event::PeerGone);
+            let (one, other) = host.channel.direct_ends().unwrap();
+            let mut one = Served::new(Channel::channel(one));
+            let mut other = Served::new(Channel::channel(other));
+            assert_eq!(one.write(b"hi"), Ok(2));
+            assert_eq!(other.next(), read(b"hi", 0));
+            assert_eq!(other.write(b"back"), Ok(4));
+            assert_eq!(one.next(), read(b"back", 0));
+            drop(one);
+            assert_eq!(other.next().unwrap().0, Event::PeerGone);
         });
     }
 

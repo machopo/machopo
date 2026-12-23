@@ -1998,21 +1998,28 @@ impl VizSender {
         &self,
         process: ChildProcessId,
         renderer: &ChannelLink,
-    ) -> Option<ipc::channel_end::ChannelEnd<ipc::platform::Channel>> {
+    ) -> Option<crate::frame_sink_channel::RendererEnd> {
         let way = self.way();
         let VizWay::Channel { link, .. } = &*way else {
             return None;
         };
-        let (gpu_end, renderer_end) = link.channel_ends(renderer)?;
-        let sent = send_over(
+        let ends = renderer.direct_channel(link, crate::frame_sink_channel::REGIONS)?;
+        // First, as the regions the renderer has mapped go to the GPU
+        // process at once.
+        send_over(
             link,
             crate::gpu_channel::to_gpu::RENDERER,
             &crate::gpu_channel::RendererChannel {
                 process,
-                end: gpu_end,
+                end: ends.reader,
             },
-        );
-        sent.ok().map(|()| renderer_end)
+        )
+        .ok()?;
+        Some(crate::frame_sink_channel::RendererEnd {
+            renderer: renderer.clone(),
+            end: ends.writer,
+            channel: ends.channel,
+        })
     }
 
     /// Sends Viz in a GPU process a tick of the browser's display

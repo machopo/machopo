@@ -35,7 +35,6 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use ipc::channel_end::ChannelEnd;
 use ipc::core::channel::Gone;
 use ipc::core::frame::BadMessage;
 use ipc::endpoint::{self, Handler, IoLoop, Link, LoopHandle, Received};
@@ -182,18 +181,24 @@ impl Gpu {
         let (told, told_browser) = unbounded();
         handle.serve(browser_endpoint, Browser(told));
         let connect = |process| {
-            let (gpu_end, renderer_end) = local::pair(None);
+            let renderer = local::Child::new(&handle, None);
+            let ends = renderer
+                .host()
+                .direct_channel(&browser, frame_sink_channel::REGIONS)
+                .expect("the browser makes the channel");
             browser
                 .send(
                     to_gpu::RENDERER,
                     &RendererChannel {
                         process,
-                        end: ChannelEnd::<Local>::new(gpu_end),
+                        end: ends.reader,
                     },
                 )
                 .expect("the GPU process's channel takes it");
-            let (link, endpoint) =
-                endpoint::endpoint(renderer_end, frame_sink_channel::config(false));
+            let (link, endpoint) = renderer
+                .given(ends.writer)
+                .and_then(|end| end.into_endpoint(frame_sink_channel::config(false)))
+                .expect("the renderer is given its end");
             let (heard, granted) = unbounded();
             handle.serve(endpoint, Renderer(heard));
             (link, granted)

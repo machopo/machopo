@@ -21,21 +21,20 @@
 //! holds its end, until its completion is taken off the port.
 //!
 //! The pipe carries bytes alone, so the handles that go with a message
-//! go as values, and only from the end that attaches them to its peer: a
-//! host's end to its child's, or the end a host gave one of two of its
-//! children for a channel to the other ([`PendingEnd`]), which takes the
-//! other's process with it. Before each of that end's writes is a short
-//! header of this layer's own, with how many bytes follow, how many
-//! handles, and the value each handle has in the peer's process, where
-//! that end duplicated it. What the other end writes has no header: its
-//! bytes are the core's as they are, so the end that attaches makes
-//! nothing of its peer's bytes but what the core does, and has no way to
-//! take a value for a handle. On a direct channel (two of a host's
-//! children that don't trust each other) neither end attaches any, and
-//! neither writes a header or reads one: both read as that end does. An
-//! end is made knowing which of the three it is ([`Side`]), by a host's
-//! word: two ends that both took their peer's bytes to have headers would
-//! each take what the other chose for a handle of its own.
+//! go as values, and only from a host's end to its child's: it has the
+//! child's process, and an end that goes to a child ([`PendingEnd`]) has
+//! nobody's. Before each of that end's writes is a short header of this
+//! layer's own, with how many bytes follow, how many handles, and the
+//! value each handle has in the peer's process, where that end duplicated
+//! it. What the other end writes has no header: its bytes are the core's
+//! as they are, so the end that attaches makes nothing of its peer's bytes
+//! but what the core does, and has no way to take a value for a handle. On
+//! a direct channel (two of a host's children that don't trust each other)
+//! neither end attaches any, and neither writes a header or reads one:
+//! both read as the host's end does. An end is made knowing which of the
+//! three it is ([`Side`]), by a host's word: two ends that both took their
+//! peer's bytes to have headers would each take what the other chose for a
+//! handle of its own.
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -180,8 +179,8 @@ struct Reading {
 /// Which end of a channel one is: which of the two attaches handles, and
 /// so has a header before what it writes.
 enum Side {
-    /// This one, which puts them in the process it has here, its peer's. A
-    /// host's end, or that of the child the host gave the end that attaches.
+    /// This one, a host's, which puts them in the process it has here, its
+    /// peer's.
     Attaches(OwnedHandle),
     /// Its peer.
     PeerAttaches,
@@ -328,10 +327,9 @@ impl End {
             if handle.is_null() || handle == INVALID_HANDLE_VALUE {
                 return Next::Bad;
             }
-            // SAFETY: the peer attaches handles, and is trusted as a
-            // host is (it is the host, or the child the host gave the
-            // end that attaches): it put this handle in this process for
-            // this message, and tells of it once.
+            // SAFETY: the peer is this process's host, the only one that
+            // attaches handles, and is trusted: it put this handle in this
+            // process for this message, and tells of it once.
             handles.push(unsafe { OwnedHandle::from_raw_handle(handle) });
         }
         reading.start = reading.start.saturating_add(whole);
@@ -497,26 +495,20 @@ impl Channel {
         Self::new(pipe, Side::PeerAttaches)
     }
 
-    /// The two ends of a new channel, the second for `plain`, the process
-    /// the first has handles put in.
-    fn ends_to(plain: BorrowedHandle<'_>) -> Option<(PendingEnd, PendingEnd)> {
-        let peer = to_duplicate_into(plain)?;
+    /// A new channel to `process`: this process's end, which puts handles
+    /// there, and that process's, on its way to it.
+    fn to(process: BorrowedHandle<'_>) -> Option<(Self, PendingEnd)> {
         let (server, client) = pipe()?;
-        Some((
-            PendingEnd {
-                pipe: server,
-                side: Side::Attaches(peer),
-            },
-            PendingEnd {
-                pipe: client,
-                side: Side::PeerAttaches,
-            },
-        ))
+        let theirs = PendingEnd {
+            pipe: client,
+            direct: false,
+        };
+        Some((Self::host(server, process)?, theirs))
     }
 
-    /// The two ends of a new channel, both for this process.
-    pub(crate) fn new_ends() -> Option<(PendingEnd, PendingEnd)> {
-        Self::ends_to(this_process())
+    /// A new channel, both ends of which are this process's.
+    pub(crate) fn to_self() -> Option<(Self, PendingEnd)> {
+        Self::to(this_process())
     }
 
     fn new(pipe: OwnedHandle, side: Side) -> Self {
@@ -552,23 +544,32 @@ impl Channel {
     }
 }
 
-/// One end of a channel between two of a host's children, on its way to
-/// one of them in a message (Mojo's `PlatformChannelEndpoint`): a pipe's
-/// end and, for the end that attaches handles, the other child's process
-/// to put them in. Which of the two an end is, it says itself: on this
-/// platform the two ends of a channel don't read and write alike. That it
-/// is one of a direct channel, neither of which attaches any, its handles
-/// don't say (one that attaches none is a pipe alone too): the message it
-/// crosses in does ([`Platform::direct_end`]).
+/// The end of a new channel that is a host's child's, on its way to it in
+/// a message (Mojo's `PlatformChannelEndpoint`): a pipe's end, and nothing
+/// else. There is no place in it for a process: the right to duplicate
+/// handles into one is all of it (a handle to it with every right is one of
+/// the handles it has, its own pseudo-handle), and no child is given
+/// another.
 pub struct PendingEnd {
     pipe: OwnedHandle,
-    /// The other child's process, for the end that attaches, with the
-    /// right to duplicate handles into that process and no other, as a
-    /// host's to its child. That is all of the process: a handle to it with
-    /// every right is one of the handles it has (its own pseudo-handle), so
-    /// the child given this end is one the other trusts as it does its
-    /// host.
-    side: Side,
+    /// It is one of a direct channel's, neither of which attaches handles,
+    /// and not one whose peer is the host's own end, which does. On this
+    /// platform the two read their peer's bytes otherwise, and the handle
+    /// doesn't say which it is: the message it crosses in does
+    /// ([`Platform::direct_end`]).
+    direct: bool,
+}
+
+/// The end that crossed as `handles`: a pipe's, and nothing with it.
+fn crossed(handles: Vec<OwnedHandle>, direct: bool) -> Option<PendingEnd> {
+    let mut handles = handles.into_iter();
+    let (Some(pipe), None) = (handles.next(), handles.next()) else {
+        return None;
+    };
+    Some(PendingEnd {
+        pipe: a_pipe(pipe)?,
+        direct,
+    })
 }
 
 /// The pipe's end `handle` is, as `inherited` asks of one.
@@ -699,8 +700,6 @@ impl Platform for Channel {
     // goes to the reader as any handle does, by `write` on the reader's
     // channel, with the rights it has here.
     type Lane = OwnedHandle;
-    // A pipe's end; for the end that attaches, the other child's process
-    // beside it.
     type End = PendingEnd;
 
     // A handle crosses as a value the host duplicates into its child: a
@@ -734,68 +733,41 @@ impl Platform for Channel {
         Some(handle.into())
     }
 
-    // Both a host's ends, which put handles in their children: the end
-    // for this one's child takes the other's process, to put handles
-    // there as a host does. Neither pipe's end is on a port yet: each
-    // joins the port of the process that takes it.
-    fn ends(&self, other: &Self) -> Option<(PendingEnd, PendingEnd)> {
-        // (Not both locks at once: `other` may be this end.)
-        if lock(&self.0.peer).is_none() {
-            return None;
-        }
-        Self::ends_to(lock(&other.0.peer).as_ref()?.as_handle())
+    // This end's own handle to the child's process is where the new one's
+    // comes from: an end that has none makes no channel.
+    fn channel_to_peer(&self) -> Option<(Self, PendingEnd)> {
+        Self::to(lock(&self.0.peer).as_ref()?.as_handle())
     }
 
-    // Nothing of either's process goes with them: there is nowhere here to
-    // put it.
+    // Neither pipe's end is on a port yet: each joins the port of the
+    // process that takes it.
     fn direct_ends(&self) -> Option<(PendingEnd, PendingEnd)> {
         let (server, client) = pipe()?;
-        let end = |pipe| PendingEnd {
-            pipe,
-            side: Side::Direct,
-        };
+        let end = |pipe| PendingEnd { pipe, direct: true };
         Some((end(server), end(client)))
     }
 
     fn direct_end(&self, handles: Vec<OwnedHandle>) -> Option<PendingEnd> {
-        let mut handles = handles.into_iter();
-        let (Some(pipe), None) = (handles.next(), handles.next()) else {
-            return None;
-        };
-        Some(PendingEnd {
-            pipe: a_pipe(pipe)?,
-            side: Side::Direct,
-        })
+        crossed(handles, true)
     }
 
-    // The pipe's end, and the process with it: `write` puts both in the
-    // child with the rights they have here, and closes them here.
+    // `write` puts it in the child with the rights it has here, and closes
+    // it here.
     fn send_end(&self, end: PendingEnd) -> Option<Vec<OwnedHandle>> {
-        Some(match end.side {
-            Side::Attaches(peer) => vec![end.pipe, peer],
-            Side::PeerAttaches | Side::Direct => vec![end.pipe],
-        })
+        Some(vec![end.pipe])
     }
 
-    // A pipe's end, as `inherited` asks of one, and the process to put
-    // handles in when there is one. What that is isn't asked: a handle
-    // with no right but to duplicate into a process says nothing of it,
-    // and the peer that attaches handles is trusted with what it puts in
-    // this process. (A handle that isn't a process is one no handle is
-    // put in: the write is refused.)
     fn end(&self, handles: Vec<OwnedHandle>) -> Option<PendingEnd> {
-        let mut handles = handles.into_iter();
-        let (Some(pipe), peer, None) = (handles.next(), handles.next(), handles.next()) else {
-            return None;
-        };
-        Some(PendingEnd {
-            pipe: a_pipe(pipe)?,
-            side: peer.map_or(Side::PeerAttaches, Side::Attaches),
-        })
+        crossed(handles, false)
     }
 
     fn channel(end: PendingEnd) -> Self {
-        Self::new(end.pipe, end.side)
+        let side = if end.direct {
+            Side::Direct
+        } else {
+            Side::PeerAttaches
+        };
+        Self::new(end.pipe, side)
     }
 
     fn shut(&self) {
@@ -1366,7 +1338,7 @@ impl IocpWaiter {
 #[cfg(test)]
 mod tests {
     use windows_sys::Win32::Foundation::{ERROR_PIPE_BUSY, GetHandleInformation};
-    use windows_sys::Win32::System::Threading::{GetProcessHandleCount, GetProcessId};
+    use windows_sys::Win32::System::Threading::GetProcessHandleCount;
 
     use super::*;
 
@@ -1856,30 +1828,20 @@ mod tests {
     }
 
     #[test]
-    fn an_end_that_crosses_is_a_pipe_and_the_one_that_attaches_has_the_others_process() {
+    fn an_end_that_crosses_is_a_pipe_alone_and_its_peer_is_the_one_that_attaches() {
         use std::io::{Read as _, Write as _};
 
         within(|| {
-            // Two of a host's channels, each with this process for its
-            // child.
-            let (to_a, a) = channels();
-            let (to_b, b) = channels();
-            // Only ends that put handles in their children make ends;
-            // one channel may be both (with both locks not held at once).
-            assert!(a.ends(&to_b).is_none());
-            assert!(to_a.ends(&b).is_none());
-            assert!(to_a.ends(&to_a).is_some());
-            let (attaching, plain) = to_a.ends(&to_b).unwrap();
-            let attaching = to_a.send_end(attaching).unwrap();
-            let plain = to_b.send_end(plain).unwrap();
-            assert_eq!((attaching.len(), plain.len()), (2, 1));
-            // The other child's process, which nothing is asked of but
-            // to take handles.
-            // SAFETY: open for the call, which only asks.
-            let asked = unsafe { GetProcessId(attaching[1].as_raw_handle()) };
-            assert_eq!(asked, 0, "more than the right to put handles in it");
+            // A host's channel, with this process for its child. Only the
+            // end that puts handles in its child makes another to it.
+            let (host, child) = channels();
+            assert!(child.channel_to_peer().is_none());
+            let (ours, theirs) = host.channel_to_peer().unwrap();
+            let theirs = host.send_end(theirs).unwrap();
+            assert_eq!(theirs.len(), 1);
 
-            // What isn't an end is none.
+            // What isn't an end is none, of either kind: nor is one with a
+            // process beside it.
             let temp = base::ScopedTempDir::new("ipc").unwrap();
             let path = temp.path().join("file.txt");
             std::fs::File::create(&path)
@@ -1889,28 +1851,34 @@ mod tests {
             let file = || OwnedHandle::from(std::fs::File::open(&path).unwrap());
             let (_mapping, region) = memory::create(RECORD_MAX, true).unwrap();
             let process = || to_duplicate_into(this_process()).unwrap();
-            let (server, client) = pipe().unwrap();
-            for handles in [
-                vec![],
-                vec![file()],
-                vec![region],
-                vec![process()],
-                vec![process(), server],
-                vec![client, process(), file()],
-            ] {
-                assert!(to_a.end(handles).is_none());
+            assert!(child.end(vec![region]).is_none());
+            let one_of = || pipe().unwrap().0;
+            let not_ends = || {
+                [
+                    vec![],
+                    vec![file()],
+                    vec![process()],
+                    vec![one_of(), process()],
+                    vec![process(), one_of()],
+                    vec![one_of(), one_of()],
+                ]
+            };
+            for handles in not_ends() {
+                assert!(child.end(handles).is_none());
+            }
+            for handles in not_ends() {
+                assert!(child.direct_end(handles).is_none());
             }
 
-            // What is, is the end it was: the one that attaches writes a
-            // header with the value of each handle it put in the other's
-            // process (here this one), and the other's bytes have none.
-            let attaching = Channel::channel(a.end(attaching).unwrap());
-            let plain = Channel::channel(b.end(plain).unwrap());
-            let (mut attaching, mut plain) = (Served::new(attaching), Served::new(plain));
+            // What is, is the end it was: the host's writes a header with
+            // the value of each handle it put in the child's process (here
+            // this one), and the child's bytes have none.
+            let theirs = Channel::channel(child.end(theirs).unwrap());
+            let (mut ours, mut theirs) = (Served::new(ours), Served::new(theirs));
             let mut handles = vec![file()];
-            assert_eq!(attaching.channel.write(b"hi", &mut handles), Ok(2));
+            assert_eq!(ours.channel.write(b"hi", &mut handles), Ok(2));
             assert!(handles.is_empty());
-            let mut given = plain.waiter.wait(|waited| {
+            let mut given = theirs.waiter.wait(|waited| {
                 let Waited::Channel {
                     event,
                     bytes,
@@ -1926,8 +1894,8 @@ mod tests {
             let mut contents = String::new();
             given.read_to_string(&mut contents).unwrap();
             assert_eq!(contents, "file");
-            assert_eq!(plain.write(b"back"), Ok(4));
-            assert_eq!(attaching.next(), read(b"back", 0));
+            assert_eq!(theirs.write(b"back"), Ok(4));
+            assert_eq!(ours.next(), read(b"back", 0));
         });
     }
 

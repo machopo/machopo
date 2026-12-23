@@ -94,8 +94,11 @@ pub trait Platform: Transport<Handle: Send> + Send + Sync + Sized + 'static {
     /// it: what the reader's handle is made of.
     type Lane: Send + 'static;
 
-    /// One end of a channel between two of this end's kind, on its way
-    /// to be one ([`ChannelEnd`]).
+    /// A peer's end of a new channel, on its way to it in a message
+    /// ([`ChannelEnd`], [`DirectEnd`]). It attaches no handles: an end that
+    /// does is a host's own, and what it takes to attach them (where the
+    /// sender puts them in the receiver, the receiver's process) has no
+    /// place in one that goes to a peer.
     type End: Send + 'static;
 
     /// Whether a child's end attaches
@@ -144,10 +147,12 @@ pub trait Platform: Transport<Handle: Send> + Send + Sync + Sized + 'static {
     /// on this platform, or it isn't one.
     fn file(&self, handle: Self::Handle) -> Option<File>;
 
-    /// A new channel's two ends, for this channel's peer and for
-    /// `other`'s: what the platform needs to know of the two (who they
-    /// are) is on their channels. `None` when this platform makes none.
-    fn ends(&self, other: &Self) -> Option<(Self::End, Self::End)>;
+    /// Another channel between this end and its own peer: this process's
+    /// end of it, which attaches handles as this one does, and the peer's.
+    /// What the platform needs to know of the peer (who it is) is on this
+    /// channel. `None` when this platform makes none, or this end attaches
+    /// none.
+    fn channel_to_peer(&self) -> Option<(Self, Self::End)>;
 
     /// A new channel's two ends, neither of which attaches handles or
     /// takes any ([`DirectEnd`]). Where handles cross as values, neither
@@ -1174,35 +1179,23 @@ impl<P: Platform> Link<P> {
         self.0.pender.set(pender).is_ok()
     }
 
-    /// A new channel between this end's peer and `other`'s, which this
-    /// end has the two talk over without it: its two ends, the first for
-    /// this end's peer and the second for `other`'s, each to be sent to
-    /// its peer in a message ([`ChannelEnd`]). The first is the end that
-    /// attaches handles on the new channel (its peer's endpoint over it
-    /// has [`Config::may_attach`]), and the second the one that doesn't.
-    /// Only for the end that makes regions, which is the one that sends
-    /// them, as `other` is too. `None` when this platform makes none.
-    pub fn channel_ends(&self, other: &Self) -> Option<(ChannelEnd<P>, ChannelEnd<P>)> {
-        if !self.0.config.may_attach || !other.0.config.may_attach {
-            return None;
-        }
-        let (attaching, plain) = self.0.platform().ends(other.0.platform())?;
-        Some((ChannelEnd::new(attaching), ChannelEnd::new(plain)))
-    }
-
     /// Another channel between this end and its own peer, for what isn't
     /// to wait behind what this one carries (nor be read by the thread
     /// that reads it): this process's end, and the peer's, to be sent to
     /// it in a message. This process's is the one that attaches handles
-    /// there, as on this channel. The two are apart from now on: either
-    /// may be over with the other going on. Only for the end that makes
-    /// regions; `None` when this platform makes none.
+    /// there (its endpoint has [`Config::may_attach`]), as on this
+    /// channel, and is never one a message takes: two of a host's peers
+    /// talk over a channel neither end of which attaches any
+    /// ([`direct_channel`](Self::direct_channel)). The two channels are
+    /// apart from now on: either may be over with the other going on. Only
+    /// for the end that makes regions; `None` when this platform makes
+    /// none.
     pub fn channel_to_peer(&self) -> Option<(P, ChannelEnd<P>)> {
-        // The end that attaches is made for whoever puts handles in the
-        // process of `other`'s peer: with this channel as both, that is
-        // this process.
-        let (ours, theirs) = self.channel_ends(self)?;
-        Some((ours.into_channel()?, theirs))
+        if !self.0.config.may_attach {
+            return None;
+        }
+        let (ours, theirs) = self.0.platform().channel_to_peer()?;
+        Some((ours, ChannelEnd::new(theirs)))
     }
 
     /// Opens `lane`: the peer may ask for regions it writes and

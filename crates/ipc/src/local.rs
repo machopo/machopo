@@ -6,11 +6,16 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
+use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-use crate::core::channel::{Transport, WriteError};
+use crate::core::channel::{MAX_QUEUED_BYTES, Transport, WriteError};
+use crate::core::frame::BadMessage;
 use crate::core::region::{HeapMemory, Memory, Pool, class_len};
-use crate::endpoint::{Event, Key, Platform, Waited, Waiter, Wake};
+use crate::endpoint::{
+    Config, DirectEnd, Event, Handler, Key, Link, LoopHandle, Platform, Received, Waited, Waiter,
+    Wake, endpoint,
+};
 use crate::shared_buffer::{Mapped, Owner, SharedBuffer, Writer};
 
 /// A region, as a handle and as a mapping: the memory itself, shared.
@@ -245,14 +250,15 @@ impl Platform for Local {
         }
     }
 
-    // The new channel holds as much unread as this one does.
-    fn ends(&self, _other: &Self) -> Option<(Local, Local)> {
+    // The new channel holds as much unread as this one does, and the two
+    // ends of any channel here are alike: what one's peer may attach is the
+    // core's to say.
+    fn channel_to_peer(&self) -> Option<(Local, Local)> {
         Some(pair(self.0.shared.room))
     }
 
-    // The two ends of any channel here are alike.
     fn direct_ends(&self) -> Option<(Local, Local)> {
-        self.ends(self)
+        Some(pair(self.0.shared.room))
     }
 
     fn direct_end(&self, handles: Vec<Handle>) -> Option<Local> {
@@ -277,6 +283,77 @@ impl Platform for Local {
 
     fn shut(&self) {
         self.0.shut();
+    }
+}
+
+/// A host's peer in this process that does nothing but take the ends of
+/// direct channels it is given, for a test or a fuzzer of what is over one:
+/// an end is one an endpoint is made of ([`DirectEnd::into_endpoint`]) only
+/// once it crossed to the peer it is for.
+pub struct Child {
+    host: Link<Local>,
+    ends: mpsc::Receiver<DirectEnd<Local>>,
+}
+
+/// The peer's end of its host's channel.
+struct Takes(mpsc::Sender<DirectEnd<Local>>);
+
+impl Handler<Local> for Takes {
+    fn message(&mut self, mut message: Received<'_, Local>) -> Result<(), BadMessage> {
+        // Whoever was to have it may be gone: then so is the end.
+        let _ = self.0.send(message.decode()?);
+        Ok(())
+    }
+}
+
+/// The host's end of it, which the peer says nothing by but what is the
+/// endpoint's own.
+struct Host;
+
+impl Handler<Local> for Host {
+    fn message(&mut self, _: Received<'_, Local>) -> Result<(), BadMessage> {
+        Err(BadMessage::Rejected)
+    }
+}
+
+impl Child {
+    /// One whose channel to its host `io` turns both ends of. It, and the
+    /// channels made by it, hold `room` bytes unread, as [`pair`]'s do.
+    pub fn new(io: &LoopHandle<Local>, room: Option<usize>) -> Self {
+        let config = |host| Config {
+            destinations: 1,
+            may_attach: host,
+            peer_may_attach: !host,
+            child_attaches_platform_handles: false,
+            peer_may_open_pipes: false,
+            region_limit: 0,
+            ring_limit: 0,
+            ring_spare: 0,
+            pulled_ring_limit: 0,
+            pulled_ring_spare: 0,
+            peer_region_limit: 0,
+            large_regions: None,
+            queue_limit: MAX_QUEUED_BYTES,
+        };
+        let (hosts, its) = pair(room);
+        let (host, hosts) = endpoint(hosts, config(true));
+        io.serve(hosts, Host);
+        let (_, its) = endpoint(its, config(false));
+        let (takes, ends) = mpsc::channel();
+        io.serve(its, Takes(takes));
+        Self { host, ends }
+    }
+
+    /// The host's end of its channel, which makes the direct ones.
+    pub const fn host(&self) -> &Link<Local> {
+        &self.host
+    }
+
+    /// Gives it `end`: the end, as it has it. `None` when the end isn't its
+    /// to have. Not on the thread that turns its channel, which brings it.
+    pub fn given(&self, end: DirectEnd<Local>) -> Option<DirectEnd<Local>> {
+        self.host.send(0, &end).ok()?;
+        self.ends.recv().ok()
     }
 }
 

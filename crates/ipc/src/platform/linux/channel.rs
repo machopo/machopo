@@ -235,9 +235,16 @@ impl Channel {
     /// The two ends of a new channel, whoever they are for: a socket has no
     /// name, and nothing of its two peers goes in it. Both close-on-exec,
     /// as `pair` makes them.
-    pub(crate) fn new_ends() -> Option<(OwnedFd, OwnedFd)> {
-        let (attaching, plain) = UnixStream::pair().ok()?;
-        Some((attaching.into(), plain.into()))
+    fn new_ends() -> Option<(OwnedFd, OwnedFd)> {
+        let (one, other) = UnixStream::pair().ok()?;
+        Some((one.into(), other.into()))
+    }
+
+    /// A new channel: this process's end, and the other on its way to its
+    /// peer, whoever that is, this process too.
+    pub(crate) fn to_self() -> Option<(Self, OwnedFd)> {
+        let (ours, theirs) = Self::new_ends()?;
+        Some((Self::new(ours), theirs))
     }
 }
 
@@ -325,15 +332,16 @@ impl Platform for Channel {
         Some(handle.into())
     }
 
-    fn ends(&self, _other: &Self) -> Option<(OwnedFd, OwnedFd)> {
-        Self::new_ends()
+    // As one to this process: nothing of the peer goes in it.
+    fn channel_to_peer(&self) -> Option<(Self, OwnedFd)> {
+        Self::to_self()
     }
 
     // A socket's two ends are alike: what one's peer may attach is the
     // core's to say, and what it attaches is a descriptor of this process's
     // own, which the kernel made and the core lets go.
     fn direct_ends(&self) -> Option<(OwnedFd, OwnedFd)> {
-        self.ends(self)
+        Self::new_ends()
     }
 
     fn direct_end(&self, handles: Vec<OwnedFd>) -> Option<OwnedFd> {

@@ -54,6 +54,8 @@ serde.workspace = true
 tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
+# The compositor thread a GPU process's messages to a renderer are for.
+compositor.workspace = true
 # What a renderer plays, and hears of it.
 media.workspace = true
 # The tests pick the renderer's script engine.

@@ -195,15 +195,15 @@ jobs:
             target/gc-fuzz-failures/
 
   # The browser's fuzzers: whatever a renderer or the GPU process sends,
-  # the browser refuses or takes and goes on (`crates/browser/fuzz`). The
-  # four run side by side, two processes each (libFuzzer's fork mode), for
-  # 30 minutes: in an hour on one core the renderer's two still found new
-  # edges at its end, so the corpus carries over from day to day, in the
-  # cache, shrunk before it is saved (a few hundred KB). Its key has no
-  # hash of the code: an input from before a change to the messages still
-  # seeds, and the shrinking drops what no longer reaches anything new. Not
-  # the build (3.6 GB): some 12 minutes from nothing, as `browser` needs no
-  # V8.
+  # the browser refuses or takes and goes on, and so do those two with what
+  # the other sends (`crates/browser/fuzz`). The five run side by side, two
+  # processes each (libFuzzer's fork mode), for 30 minutes: in an hour on
+  # one core the renderer's two still found new edges at its end, so the
+  # corpus carries over from day to day, in the cache, shrunk before it is
+  # saved (a few hundred KB). Its key has no hash of the code: an input
+  # from before a change to the messages still seeds, and the shrinking
+  # drops what no longer reaches anything new. Not the build (3.6 GB): some
+  # 12 minutes from nothing, as `browser` needs no V8.
   browser-fuzz:
     if: contains(fromJSON('["all", "browser-fuzz"]'), inputs.run || 'all')
     runs-on: ubuntu-24.04

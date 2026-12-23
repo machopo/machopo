@@ -15,7 +15,7 @@ use sunaba::windows::{
     LOW, Mitigation, UNTRUSTED, handles, in_app_container, integrity, loader_threads, open,
 };
 
-use crate::automation_pipe::{Browser, gpu_pid};
+use crate::automation_pipe::{Browser, gpu_pid, renderer_pids};
 use crate::gpu_sandbox::PAGE;
 use crate::renderer_process::MACHOPO;
 use crate::renderer_sandbox_windows::{
@@ -83,6 +83,31 @@ fn a_gpu_process_that_draws_is_in_the_sandbox() {
     });
     assert!(inside == outside, "drawn otherwise in the sandbox");
     assert!(allowing == outside, "drawn otherwise in the sandbox");
+}
+
+/// A GPU process that has drawn what a renderer sent it has no handle to
+/// the renderer, nor to any other process: with one, whoever takes it over
+/// has every page the other process shows. In its sandbox or out of it: it
+/// is never given one.
+#[test]
+fn a_gpu_process_that_draws_has_no_handle_to_a_process() {
+    for args in [&["--gpu-process"][..], &["--gpu-process", "--no-sandbox"]] {
+        let mut browser = Browser::start_in(args, &[], Stdio::null());
+        let session = browser.attach();
+        browser.navigate(&session, PAGE);
+        browser.drawn(&session);
+        let held = handles(u32::try_from(gpu_pid(&mut browser)).unwrap()).unwrap();
+        assert!(browser.end().success(), "{args:?}");
+        let of = |kind: &str| {
+            held.iter()
+                .filter(|handle| handle.kind.as_deref() == Some(kind.as_ref()))
+                .count()
+        };
+        // They were asked what they are: it has the shared memory it draws
+        // from.
+        assert!(of("Section") > 0, "{args:?}: {held:?}");
+        assert_eq!(of("Process"), 0, "{args:?}: {held:?}");
+    }
 }
 
 /// In its sandbox it can't open its trace's file: its browser hands it
@@ -255,13 +280,26 @@ fn a_gpu_process_opens_no_file() {
 #[test]
 fn a_gpu_process_reaches_no_network_starts_no_program_and_opens_no_process() {
     let cmd = format!(r"{}\System32\cmd.exe", system_root());
-    let this = std::process::id().to_string();
+    // The user's own, which this is, and a renderer: in a sandbox itself,
+    // but another's, with a page in it.
+    let mut browser = Browser::start_in(&["--gpu-process"], &[], Stdio::null());
+    let session = browser.attach();
+    browser.navigate(&session, PAGE);
+    let renderers = renderer_pids(&mut browser);
+    let renderer = u32::try_from(renderers[0]).unwrap();
+    assert!(in_app_container(open(renderer).unwrap().as_handle()).unwrap());
+    let processes = [std::process::id(), renderer].map(|id| id.to_string());
     for thread in THREADS {
         let run = [thread, &["run", &cmd, "/c", "exit 0"]].concat();
         assert_eq!(probe(&run), DENIED, "{thread:?}");
-        let process = [thread, &["process", &this]].concat();
-        assert_eq!(probe(&process), DENIED, "{thread:?}");
+        for id in &processes {
+            let process = [thread, &["process", id]].concat();
+            assert_eq!(probe(&process), DENIED, "{process:?}");
+        }
     }
+    // It was there all the while.
+    assert_eq!(renderer_pids(&mut browser), renderers);
+    assert!(browser.end().success());
     // Winsock is loaded when a socket is first made, which a process that
     // has lowered itself can't: it ends.
     let (outcome, stderr) = probe_with_stderr(&["connect", "192.0.2.1:80"]);

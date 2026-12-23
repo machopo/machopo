@@ -1,25 +1,20 @@
 //! One end of a channel, crossing in a message (Mojo's message pipe
 //! handle in a message: a `PendingRemote` or `PendingReceiver`): how a
-//! host has two of its peers talk to each other without it in between.
-//! The host makes a new channel's two ends ([`Link::channel_ends`]) and
-//! sends each to one of the two in a message of its own; each takes the
-//! end out of the value it read and makes an endpoint of it, as a child
-//! does of the end it inherited. The codec moves the end's handles into
-//! the message's (the payload holds which of them they are), and the
-//! value read back has the end the receiving process was given. Only the
-//! end that may attach handles sends one.
+//! host talks to one peer over more than one channel. It makes another
+//! ([`Link::channel_to_peer`]), keeps an end and sends the peer the other;
+//! the peer takes the end out of the value it read and makes an endpoint
+//! of it, as a child does of the end it inherited. The codec moves the
+//! end's handles into the message's (the payload holds which of them they
+//! are), and the value read back has the end the receiving process was
+//! given. Only the end that may attach handles sends one.
 //!
-//! A host that is to talk to one peer over two channels keeps an end
-//! itself ([`Link::channel_to_peer`]).
+//! The new channel is as the first: the host's end attaches handles and
+//! makes the regions, by its [`Config`](crate::endpoint::Config), and the
+//! peer's, which is the one that crosses, doesn't. An end that attaches
+//! handles isn't one of these, and never crosses: two of a host's peers
+//! talk to each other over a channel neither end of which attaches any
+//! ([`DirectEnd`](crate::endpoint::DirectEnd)).
 //!
-//! The new channel is as any other: one of its two ends attaches handles
-//! and makes the regions, by its [`Config`](crate::endpoint::Config),
-//! and the other doesn't. Which is which is the two receivers' to be
-//! told, by whoever sends them their ends. (A channel neither end of
-//! which attaches any is a direct one,
-//! [`DirectEnd`](crate::endpoint::DirectEnd).)
-//!
-//! [`Link::channel_ends`]: crate::endpoint::Link::channel_ends
 //! [`Link::channel_to_peer`]: crate::endpoint::Link::channel_to_peer
 
 use std::any::Any;
@@ -41,11 +36,11 @@ use crate::endpoint::Platform;
 pub struct ChannelEnd<P: Platform>(Mutex<Option<P::End>>);
 
 impl<P: Platform> ChannelEnd<P> {
-    /// `end`, which the platform made: [`Link::channel_ends`] makes a
-    /// new channel's two, which is what a host has. One that isn't an
-    /// end where it arrives is the receiver's bad message.
+    /// `end`, which the platform made: [`Link::channel_to_peer`] is how a
+    /// host has one. One that isn't an end where it arrives is the
+    /// receiver's bad message.
     ///
-    /// [`Link::channel_ends`]: crate::endpoint::Link::channel_ends
+    /// [`Link::channel_to_peer`]: crate::endpoint::Link::channel_to_peer
     pub fn new(end: P::End) -> Self {
         Self(Mutex::new(Some(end)))
     }

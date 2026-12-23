@@ -261,6 +261,12 @@ impl<P: ipc::endpoint::Platform> MaxWireLen for ipc::channel_end::ChannelEnd<P> 
     const MAX_WIRE_LEN: usize = 5 + 5;
 }
 
+/// As a `ChannelEnd`, then the channel's number (a `u32`, a varint) and
+/// which of its two ends it is (one byte).
+impl<P: ipc::endpoint::Platform> MaxWireLen for ipc::endpoint::DirectEnd<P> {
+    const MAX_WIRE_LEN: usize = 5 + 5 + 5 + 1;
+}
+
 impl<T: MaxWireLen> MaxWireLen for Option<T> {
     const MAX_WIRE_LEN: usize = checked_add(1, T::MAX_WIRE_LEN);
     const IS_FULLY_BOUNDED: bool = T::IS_FULLY_BOUNDED;
@@ -1284,6 +1290,15 @@ mod tests {
             fn getter(&mut self, _bytes: bytes::Bytes) -> Option<u32> {
                 Some(u32::MAX)
             }
+            fn end(&mut self, _end: ipc::channel_end::Crossing) -> Option<(u32, u32)> {
+                Some((u32::MAX, u32::MAX))
+            }
+            fn direct_end(
+                &mut self,
+                _end: ipc::channel_end::Crossing,
+            ) -> Option<(u32, u32, u32, bool)> {
+                Some((u32::MAX, u32::MAX, u32::MAX, true))
+            }
         }
         let (_producer, consumer) = ipc::data_pipe::create(16);
         let mut pipe_wire = Vec::new();
@@ -1294,6 +1309,31 @@ mod tests {
         let mut file_wire = Vec::new();
         ipc::codec::encode(&ro, &mut MaxIdPlace, &mut file_wire).unwrap();
         assert_eq!(file_wire.len(), ipc::file::ReadOnlyFile::MAX_WIRE_LEN);
+
+        // A channel's ends, of a host's to its peer and of one between two
+        // peers: nothing is read, so nothing turns the channels.
+        type Local = ipc::local::Local;
+        let (_io, handle) = ipc::endpoint::IoLoop::<Local>::new().unwrap();
+        let [writer, reader] = [(); 2].map(|()| ipc::local::Child::new(&handle, None));
+        let (_, end) = writer.host().channel_to_peer().unwrap();
+        let mut end_wire = Vec::new();
+        ipc::codec::encode(&end, &mut MaxIdPlace, &mut end_wire).unwrap();
+        assert_eq!(
+            end_wire.len(),
+            ipc::channel_end::ChannelEnd::<Local>::MAX_WIRE_LEN
+        );
+        let ends = writer
+            .host()
+            .direct_channel(reader.host(), crate::frame_sink_channel::REGIONS)
+            .unwrap();
+        for end in [ends.reader, ends.writer] {
+            let mut end_wire = Vec::new();
+            ipc::codec::encode(&end, &mut MaxIdPlace, &mut end_wire).unwrap();
+            assert_eq!(
+                end_wire.len(),
+                ipc::endpoint::DirectEnd::<Local>::MAX_WIRE_LEN
+            );
+        }
 
         // A getter is its number and its length: the most a length of
         // its bytes here says is less than a `u64`'s 10 bytes.

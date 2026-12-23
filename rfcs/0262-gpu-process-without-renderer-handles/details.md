@@ -51,7 +51,7 @@ Windows 11 Home 10.0.26300，2026-12-23。
 | GPU process | 之後建的 | 錯誤 5 |
 | renderer | 第一條、之後建的 | 錯誤 5 |
 
-- 試的是 `PROCESS_VM_READ`，不是 `PROCESS_DUP_HANDLE`。`sunaba` 把兩種 process 的預設 DACL 都鎖起來（`lock_down_default_dacl`），拒絕的理由和要的是哪個權限無關【推論】；寫成測試時兩種都試。
+- 試的是 `PROCESS_VM_READ`，不是 `PROCESS_DUP_HANDLE`。`sunaba` 把兩種 process 的預設 DACL 都鎖起來（`lock_down_default_dacl`），拒絕的理由和要的是哪個權限無關【推論】。測試也只試 `PROCESS_VM_READ`（`docs/test-gaps.md`）。
 - 沒試降權之前的 GPU process。那時還沒有讀 renderer 送的任何東西。
 - 現在的測試（`gpu_sandbox_windows.rs` 的 `a_gpu_process_reaches_no_network_starts_no_program_and_opens_no_process`）只試開測試自己的 process。
 

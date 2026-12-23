@@ -263,12 +263,10 @@ impl GrantedSinks {
         } else {
             self.numbered_for.take()
         };
-        let channel = self.numbered_for.as_ref().map(|renderer| {
-            (
-                renderer.clone(),
-                self.viz.connect_renderer(self.process, renderer),
-            )
-        });
+        let channel = self
+            .numbered_for
+            .as_ref()
+            .map(|renderer| self.viz.connect_renderer(self.process, renderer));
         self.told = 0;
         let sinks: Vec<FrameSinkId> = self.local_root_sinks.values().copied().collect();
         for sink in sinks {
@@ -301,19 +299,14 @@ impl GrantedSinks {
         }
         let told_by_channel = channel.is_some();
         match channel {
-            Some((renderer, Some(end))) => {
-                let grants = self.told;
-                if let Err(error) = send_over(
-                    &renderer,
-                    to_renderer::VIZ,
-                    &FromBrowser::Channel { end, grants },
-                ) {
+            Some(Some(end)) => {
+                if let Err(error) = end.give(self.told) {
                     tracing::debug!(?error, "a channel to the GPU process after the renderer's");
                 }
             }
             // The GPU process has gone again, and the one started in its
             // place gives the renderer one; or none is, and machopo ends.
-            Some((_, None)) => {
+            Some(None) => {
                 tracing::debug!(process = ?self.process, "no channel to the GPU process started again");
             }
             None => {}
@@ -2538,11 +2531,7 @@ impl RenderProcessHost {
                     // it hasn't started.
                     let to_viz_direct = match to_viz {
                         Some(end) => {
-                            if let Err(error) = send_over(
-                                &link,
-                                to_renderer::VIZ,
-                                &FromBrowser::Channel { end, grants: 0 },
-                            ) {
+                            if let Err(error) = end.give(0) {
                                 end_child(child, &link, None);
                                 return Err(std::io::Error::other(format!(
                                     "the renderer's channel to the GPU process not sent: {error:?}"
@@ -2557,8 +2546,8 @@ impl RenderProcessHost {
                     // of new tiles; with none free, it asks for more, and
                     // past its limit waits for Viz to let go of one. With
                     // Viz in a GPU process its tiles go by its channel
-                    // there, which the GPU process gives regions for: none
-                    // is kept here for them.
+                    // there, which has regions of its own
+                    // (`RendererEnd::give`): none is kept here for them.
                     if !gpu_process {
                         for _ in 0..TILE_REGIONS {
                             link.grant_to_peer(TILE_REGION_LEN);

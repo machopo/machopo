@@ -604,6 +604,7 @@ dependencies = [
  "base",
  "blob_storage",
  "bytes",
+ "compositor",
  "crossbeam-channel",
  "dom_js",
  "getrandom 0.3.4",

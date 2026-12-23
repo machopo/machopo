@@ -214,7 +214,7 @@ class BrowserFuzzArguments(unittest.TestCase):
             given,
             {
                 "crate": "browser",
-                "targets": ["renderer_message", "compromised_renderer", "gpu_message", "renderer_to_gpu"],
+                "targets": ["renderer_message", "compromised_renderer", "gpu_message", "renderer_to_gpu", "gpu_to_renderer"],
                 "minutes": 30,
                 "jobs": 2,
                 "side_by_side": True,

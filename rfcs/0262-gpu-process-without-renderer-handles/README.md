@@ -113,8 +113,8 @@ RFC 0250 第 96 條先留著這一點，期限訂在 GPU process 收網頁直接
 - `ipc` 的跨 process 測試（三個平台）：Browser 給的共用記憶體一個 child 寫、另一個讀；讀的 map 不成可寫；任一端附 handle 都是壞訊息；通道關掉後兩邊放掉；超過上限的不給。
 - Windows：兩端都不能附的通道上，內容長得像表頭也只是內容。`ends_between_children.rs` 裡能附的一端給 child 的測試，第 2 段跟著 `Link::channel_ends` 拿掉。
 - **從外面看**：列出真的 GPU process 拿著的 handle，沒有一個是 process。這是整份 RFC 要保證的事，要在真的 machopo 上測。
-- GPU process 開不了 renderer：現在的測試只試了開一般權限的 process，加上 renderer。
-- fuzz：`ipc` 多一個 target（`direct`：直接通道的兩端輪流亂送；和 `endpoint` 分開，輸入的格式不同，語料也各自長）；`renderer_to_gpu_fuzz` 加上反方向（GPU process 對 renderer）。
+- GPU process 開不了 renderer：原本的測試只試了開一般權限的 process，加上一個真的 renderer。試的是 `PROCESS_VM_READ`；`PROCESS_DUP_HANDLE` 要 `sunaba` 的測試程式先有這一種（`docs/test-gaps.md`）。
+- fuzz：`ipc` 多一個 target（`direct`：直接通道的兩端輪流亂送；和 `endpoint` 分開，輸入的格式不同，語料也各自長）；`browser fuzz` 多一個反方向的 target（`gpu_to_renderer`：被接管的 GPU process 對 renderer 那一端）。原本打算加在 `renderer_to_gpu` 裡，改成分開：兩個方向被測的那一端不同（一個是 GPU process 的 IO thread，一個是 renderer 的 IO thread、送 Viz 的路和 compositor thread），輸入的格式也不同，語料要各自長。
 - TLA+：另寫一份 `Direct.tla`。`Lanes.tla` 的重點是 port 換人和 host 轉送，這裡都沒有；這裡的重點是三條通道之間沒有先後。
 - mutation test；`test.py ipc fuzz`、`miri`、`models`、`verus`、`tla`；`test.py browser fuzz`。
 - 效能：`bench.py ipc`、`bench.py video` 前後各跑一次；第一個 frame 的時間。
@@ -134,7 +134,7 @@ RFC 0250 第 96 條先留著這一點，期限訂在 GPU process 收網頁直接
 
 ## 缺點
 
-- **多建一塊時慢一點**：單程從 2 趟變 5 趟，估計多約 10 µs【推論】。同一塊第一次寫就要 76 µs（tile 的 256 KiB）到 909 µs（影片的 3.3 MB），而且之後一直重複用（`details.md` 的「成本」）。
+- **多建一塊時慢一點**：單程從 2 趟變 5 趟，估計多約 10 µs【推論】。同一塊第一次寫就要 76 µs（tile 的 256 KiB）到 909 µs（影片的 3.3 MB），而且之後一直重複用（`details.md` 的「成本」）。整體量不出來：第一個 frame 和每個 frame 都重畫的 canvas，換之前和之後一樣（`progress.md`）。
 - **Browser 的 IO thread 忙時，新的一塊要等它**。現在 GPU process 自己給，不受影響。
 - `ipc` 多一份帳和幾種控制訊息，Windows 的通道多一種。能附的一端給 child 的程式拿掉，抵掉一部分。
 
@@ -172,7 +172,7 @@ RFC 0250 第 96 條先留著這一點，期限訂在 GPU process 收網頁直接
 
 ## 待決定
 
-第 1 段的都定了。第 2 段目前沒有要先決定的。
+沒有。
 
 ## 之後的可能
 

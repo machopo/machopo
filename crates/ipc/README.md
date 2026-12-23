@@ -404,7 +404,7 @@ let writer = link.wait_region(len);                      // 寫的一端：和�
 - **`wait_region` 等的是不信任的一端**：讀的一端可以一直不說讀完，等的 thread 就停到通道結束。
 - child 裡收 region 的是 host 那條通道的端點，用它的是直接通道的端點，兩個可以在不同的 thread 上：中間經過一個信箱，直接通道的端點下一輪拿走。還沒做成端點時來的先留著。
 
-和 `channel_end` 的差別：那一種有一端能附 handle、自己建 region、開管道，另一端信任它。
+和 `channel_end` 的差別：那一種的另一端是 host 自己，它能附 handle、建 region、開管道，child 信任它。
 
 ## `file`
 
@@ -450,35 +450,30 @@ let fd: OwnedFd = buffer.into();                          // 或 buffer.as_fd()
 
 ## `channel_end`
 
-（兩端誰也不信任誰的那一種是 `endpoint::DirectEnd`，見「直接通道：兩個互不信任的對端」。）
+（host 讓兩個 child 直接講話用的是 `endpoint::DirectEnd`，見「直接通道：兩個互不信任的對端」。）
 
-跟著訊息過去的通道的一端（Mojo 在訊息裡帶的 message pipe handle：`PendingRemote`、`PendingReceiver`）：host 讓它的兩個對端直接講話，不經過它。
+跟著訊息過去的通道的一端（Mojo 在訊息裡帶的 message pipe handle：`PendingRemote`、`PendingReceiver`）：host 在一條通道旁邊再開一條到同一個對端的，自己留一端，另一端交給對端。給不能排在別的訊息後面、要由另一條 thread 讀的東西用。
 
 ```rust
-// host：兩條通道在這一端都能附 handle
-let (attaching, plain) = to_gpu.channel_ends(&to_renderer).unwrap();
-to_gpu.send(0, &ToGpu::Connect(attaching))?;
-to_renderer.send(0, &ToRenderer::Connect(plain))?;
+// host：自己的一端（能附 handle 的那一端）是通道，對端的一端放進訊息
+let (channel, theirs) = to_renderer.channel_to_peer().unwrap();
+to_renderer.send(0, &ToRenderer::Connect(theirs))?;
+let (link, endpoint) = ipc::endpoint::endpoint(channel, config);   // 交給另一條 thread 的 IoLoop
 
 // 收的一端：解碼出來的值裡是它的那一端，變成一個端點
-let ToGpu::Connect(end) = message.decode()? else { /* ... */ };
+let ToRenderer::Connect(end) = message.decode()? else { /* ... */ };
 let (link, endpoint) = ipc::endpoint::endpoint(end.into_channel().unwrap(), config);
 io.serve(endpoint, handler);
 ```
 
-- **只有 host 建得出一對**：`Link::channel_ends` 只在兩條通道在這一端都能附 handle（`Config::may_attach`）時回兩端，另外的回 `None`；拿到不能附的一端的對端交不出去（`SendError::Refused`，那一端跟著丟掉）。
-- **host 也可以自己留一端**：`Link::channel_to_peer` 在一條通道旁邊再開一條到同一個對端的，回這一端的通道（能附 handle 的那一端）和要交給對端的一端。給不能排在別的訊息後面、要由另一條 thread 讀的東西用。兩條各走各的：一條結束了另一條照常。一樣只有能附 handle 的一端開得了。
-
-  ```rust
-  let (channel, theirs) = to_renderer.channel_to_peer().unwrap();
-  to_renderer.send(0, &ToRenderer::Connect(theirs))?;
-  let (link, endpoint) = ipc::endpoint::endpoint(channel, config);   // 交給另一條 thread 的 IoLoop
-  ```
+- **只有 host 開得了**：`Link::channel_to_peer` 只在這一端能附 handle（`Config::may_attach`）時回兩端，另外的回 `None`；對端拿到的那一端交不出去（`SendError::Refused`，那一端跟著丟掉）。
+- **能附 handle 的一端從來不過去**：回來的是 host 自己的通道，不是放得進訊息的值。兩個 child 之間要通道時，兩端都不能附（`Link::direct_channel`）。
+- **兩條各走各的**：一條結束了另一條照常。
 - **同一個 process 裡的也有**：`ipc::platform::channel_to_self` 回的和 `channel_to_peer` 一樣（這一端的通道、要交出去的一端），兩端都在這個 process 裡。給有時是自己的 process、有時是這個 process 的 thread 的對端用：拿到之後兩種走同一段程式。
-- **新的通道和別的通道一樣**：一端能附 handle、建 region、開管道，另一端不能；第一個是能附的那一端，拿它的那一個用 `may_attach` 的 `Config` 建端點，另一個不用。訊息、region、管道兩個方向都走；handle 只從能附的一端過去。哪一個拿能附的一端是 host 的決定：拿另一端的那一個信任它，和 child 信任 host 一樣（`crates/ipc/soundness.md` 的「信任誰」）。
+- **新的通道和第一條一樣**：host 那一端能附 handle、建 region、開管道，用 `may_attach` 的 `Config` 建端點，對端不能；訊息、region、管道兩個方向都走，信任誰也和第一條一樣（`crates/ipc/soundness.md` 的「信任誰」）。
 - **一端只過去一次**：值裡的那一端交給訊息之後就不在值裡了，別的序列化器（JSON、純 postcard）拿不到它，值留著那一端。收的一端的值裡是它自己的一端，`into_channel` 一次變成那個平台的通道。
 - **在路上沒了也聽得到**：一端在 host 的佇列裡、在 kernel 裡、在收的一端的值裡（沒變成通道就丟掉），那一端沒了的時候，另一端都收到「對方不在了」一次；host 不留一份，所以它活著不會讓那條通道看起來還在。macOS 上 child 還沒向 rendezvous 拿它自己那一端就結束時，送給它的一端在 host 替它留著的 port 的佇列裡，host 說 child 不在了（`child_gone`）時才跟著放掉。
-- **一端佔幾個 handle 看平台**：Linux 和 `local` 一個；macOS 兩個（它的 port 的 receive right 和通往對方的 send right）；Windows 上不能附的那一端一個（pipe 的一端），能附的那一端兩個（再加另一個對端的 process handle）。都算在一則訊息最多 `MAX_HANDLES`（16）個裡。
+- **一端佔幾個 handle 看平台**：Linux 和 `local` 一個；macOS 兩個（它的 port 的 receive right 和通往對方的 send right）；Windows 一個（pipe 的一端）。都算在一則訊息最多 `MAX_HANDLES`（16）個裡。
 - **哪個平台交得了**：三個平台（`platform::linux::channel`、`platform::macos::channel`、`platform::windows::channel`）和同一個 process 裡的 `local`。
 
 ## `getter`
@@ -526,7 +521,7 @@ link.send(destination, &post)?;   // 沒有空的 region 時交給 pender，訊�
 
 ## `local`
 
-同一個 process 裡的 `Platform`：兩端各在一條 thread 上，一端寫的原樣交給另一端，region 是一般配置的記憶體（`HeapMemory`），handle 是 region、開著的檔案或通道的一端本身（`local::Handle`）。端點的測試和 fuzzer 跑在它上面，Miri 也跑得起來。`pair(room)` 的 `room` 是一端最多堆多少位元組沒讀（測傳輸沒有空間的情況）。`LocalWaiter` 是它的 `Waiter`：等好幾個這樣的一端，輪流看，一條很忙的不會讓別條一直等。`poll` 是不等、只看一端的版本，測試用它一步一步推（叫醒不經過它：手動推的測試自己用 `Link::on_wake` 接）。
+同一個 process 裡的 `Platform`：兩端各在一條 thread 上，一端寫的原樣交給另一端，region 是一般配置的記憶體（`HeapMemory`），handle 是 region、開著的檔案或通道的一端本身（`local::Handle`）。端點的測試和 fuzzer 跑在它上面，Miri 也跑得起來。`pair(room)` 的 `room` 是一端最多堆多少位元組沒讀（測傳輸沒有空間的情況）。`LocalWaiter` 是它的 `Waiter`：等好幾個這樣的一端，輪流看，一條很忙的不會讓別條一直等。`poll` 是不等、只看一端的版本，測試用它一步一步推（叫醒不經過它：手動推的測試自己用 `Link::on_wake` 接）。`Child` 是一個 host 的對端，只收 host 交給它的直接通道的一端（那一端要跨過它自己的通道，才做得成端點）：測直接通道上面的東西的用它當兩個 child（`protocol`、`viz`、`browser` 的測試和 fuzzer）。
 
 ## `platform`
 
@@ -674,7 +669,7 @@ let rights = rendezvous::fetch(std::os::unix::process::parent_id(), wait)?;
 - **收到的 fd** 帶 close-on-exec（`MSG_CMSG_CLOEXEC`）。一次讀到超過 16 個、或 kernel 說有 fd 放不下（`MSG_CTRUNC`），就當成對方不在了。控制資料的緩衝區大小不是那個上限：它會進位，多一兩個也放得下，所以另外數。
 - **緩衝區用 kernel 的預設**：量過，Linux 上把 `SO_SNDBUF` 設大沒有差別，`SO_RCVBUF` 對 Unix socket 沒有作用。socket 也不設成 non-blocking：每次讀寫自己說不等。
 - `shut` 是 `shutdown(SHUT_RDWR)`：對方讀到結尾，它的寫入被拒絕。一條通道只能有一個 waiter；shut 過的不能再加入。
-- **交給兩個 child 的通道**（`Link::channel_ends`、`Link::direct_channel`）：`socketpair` 建的兩端，跟著訊息過去的是那一端的 fd 本身（一個 handle），寫出去之後這一端就關掉，host 不留一份；收的一端只收剛好一個 Unix stream socket 的 fd，其他的是 `Rejected`。還沒寫出去的在 host 的佇列裡，通道結束時跟著佇列丟掉；寫出去、對方還沒讀的由 kernel 拿著，收的 socket 關掉時跟著放掉。所以一端在路上的任何時候它沒了，另一端都讀到串流的結尾。
+- **交給 child 的通道的一端**（`Link::channel_to_peer`、`Link::direct_channel`）：`socketpair` 建的兩端，跟著訊息過去的是那一端的 fd 本身（一個 handle），寫出去之後這一端就關掉，host 不留一份；收的一端只收剛好一個 Unix stream socket 的 fd，其他的是 `Rejected`。還沒寫出去的在 host 的佇列裡，通道結束時跟著佇列丟掉；寫出去、對方還沒讀的由 kernel 拿著，收的 socket 關掉時跟著放掉。所以一端在路上的任何時候它沒了，另一端都讀到串流的結尾。
 - `Channel::pair()`：同一個 process 裡的兩端，測試用。
 
 ### `platform::linux::memory`
@@ -721,9 +716,9 @@ let child = Channel::child(client);                 // 在 child 裡
 - **為什麼要 completion port**：pipe 滿了的時候寫入在 `write` 回來之後還在 kernel 裡進行，而 Windows 在 thread 結束時取消它發出的 I/O，除非 handle 在 completion port 上。任何 thread 都會送，送完就結束的 thread 不能把訊息帶走。
 - **交給迴圈之前不寫**：pipe 要到 `add` 才在 port 上，在那之前 `write` 回 `WouldBlock`，訊息留在核心的佇列；加入時被拒絕過的那一端收到 `Writable`。一個通道只能加入一個 waiter、一次。
 - **寫**：一次最多 64 KiB（`RECORD_MAX`，pipe 的緩衝區，host 的連表頭），其餘的核心留著。pipe 有空間時寫入在呼叫裡就完成，下一筆可以馬上寫，不用等 IO thread（pipe 設了「當場完成的不到 port」）；沒有空間時那一筆在 kernel 裡進行，這段時間 `write` 回 `WouldBlock`，它的通知被 IO thread 從 port 取走時，被拒絕過的收到 `Writable`。量過：每筆都等 port 的話，連續送慢 2 倍（一條通道）到 8 倍（四條）。
-- **handle 只從 host 往 child**（region 的 section、值裡的開著的檔案和通道的一端）：host 的每次寫入前面有這一層的表頭（後面幾個位元組、幾個 handle，各 `u32`；每個 handle 一個 8 位元組的數值）。host 寫入當下把 handle 複製進 child 的 process（它留的 process handle 只有 `PROCESS_DUP_HANDLE`），數值是 handle 在 child 裡的值；寫入沒發出去時把放進去的從 child 裡關掉。child 那一端照表頭把數值包成 handle（信任 host），handle 跟著那一次寫入的位元組借出去。下面說的 host 和 child 是通道的兩端的角色：交給兩個 child 的通道上，拿能附的一端的 child 是 host 那一端。
+- **handle 只從 host 往 child**（region 的 section、值裡的開著的檔案和通道的一端）：host 的每次寫入前面有這一層的表頭（後面幾個位元組、幾個 handle，各 `u32`；每個 handle 一個 8 位元組的數值）。host 寫入當下把 handle 複製進 child 的 process（它留的 process handle 只有 `PROCESS_DUP_HANDLE`），數值是 handle 在 child 裡的值；寫入沒發出去時把放進去的從 child 裡關掉。child 那一端照表頭把數值包成 handle（信任 host），handle 跟著那一次寫入的位元組借出去。
 - **child 往 host 沒有表頭**：寫的就是核心的位元組，host 讀到什麼原樣借給核心。host 這一側沒有任何一行把位元組變成 handle；child 的訊息說它有 handle 時由核心當成壞訊息。child 那一端被交了 handle 時放掉它們。
-- **交給兩個 child 的通道**（`Link::channel_ends`）：host 對兩個 child 的通道都是 host 那一端時才建得出一對。`pipe()` 建的兩端，server 那一端給能附的一端，另外帶著 host 對另一個 child 留的 process handle 的一份（一樣只有 `PROCESS_DUP_HANDLE`）；client 那一端給另一端。**直接通道的兩端**（`Link::direct_channel`）各只有 pipe 的一端，不帶任何 process handle；兩端都不寫也不解這一層的表頭，不然對方寫的數值會變成自己的 handle。它和不能附的一端都是一個 pipe，看不出來，所以由訊息說是哪一種（`direct_end`）。能附的那一對，一端是哪一種由它自己帶著（有沒有 process handle），變成通道時有的照 host 那一端寫和讀，沒有的照 child 那一端（Windows 的兩端本來就不對稱）。過去的是那幾個 handle 本身，host 寫入當下複製進收的 child、自己那一份關掉，不留；收的一端只收第一個是 pipe、最多兩個的，其他的是 `Rejected`，第二個是不是 process 不問（只有 `PROCESS_DUP_HANDLE` 時問不出來，信任 host）。代價：只有 `PROCESS_DUP_HANDLE` 也複製得出對方的 pseudo handle、拿到全部權限，所以拿能附的一端的 child 能完全控制另一個（`crates/ipc/soundness.md` 的「信任誰」）。一端還沒寫出去時在 host 的佇列裡，通道結束時跟著丟掉；寫出去了就在收的 child 裡，它結束時 kernel 關掉；寫入沒發出去時 host 從 child 裡關掉。所以一端在路上的任何時候它沒了，另一端的讀都會失敗。
+- **交給 child 的通道的一端**：`pipe()` 建的一端，不帶任何 process handle（`PendingEnd` 沒有地方放）。**host 的第二條通道**（`Link::channel_to_peer`）：server 那一端是 host 自己的，另外拿一份 host 對這個 child 留的 process handle（一樣只有 `PROCESS_DUP_HANDLE`），照 host 那一端寫和讀；client 那一端交給 child，照 child 那一端。**直接通道的兩端**（`Link::direct_channel`）：兩端都不寫也不解這一層的表頭，不然對方寫的數值會變成自己的 handle。它和第二條通道的 client 那一端都是一個 pipe，看不出來，所以由訊息說是哪一種（`direct_end`）。過去的是那個 handle 本身，host 寫入當下複製進收的 child、自己那一份關掉，不留；收的一端只收剛好一個 pipe，其他的是 `Rejected`。一端還沒寫出去時在 host 的佇列裡，通道結束時跟著丟掉；寫出去了就在收的 child 裡，它結束時 kernel 關掉；寫入沒發出去時 host 從 child 裡關掉。所以一端在路上的任何時候它沒了，另一端的讀都會失敗。
 - **讀**：每條通道一塊 64 KiB 的緩衝區（一次寫入的上限），讀在 IO thread 上發出；資料已經在的話當場拿到，不在的話等 port 的通知。child 那一端一次借出一次寫入的位元組（一次讀到好幾筆時一筆一筆借，切到一半的等下一次讀接起來）。
 - **一條很忙的通道不讓別條等**：借出一筆之後，下一輪換別條已經有東西的通道；連續 8 輪都在處理已經讀到的之後，一定看一次 port（只看、不等），所以別條通道在 port 裡的通知最多等 8 輪。
 - **對方不在了**：讀失敗、讀到 0 個位元組、寫入失敗或少寫、child 收到不合理的表頭（長度 0、超過一次寫入、handle 超過 16 個、數值是 0 或 -1），都是 `Event::PeerGone`，一條通道只報一次。自己 `shut` 的那一端之後什麼都不報。
@@ -821,7 +816,7 @@ python3 scripts/test.py ipc tla      # crates/ipc/tla/ 的六個 TLA+ 模型（T
 
 `src/platform/windows/memory.rs` 的單元測試（只在 Windows；同一個 process 裡把 handle 再 map 一次當成對方）：和 macOS 的那一組同樣的情況（建的一端寫的對方讀得到、是同一塊記憶體；只能讀的 handle map 成可寫會失敗；對方寫的建的一端讀得到；唯讀的 mapping 改不成可寫；有 mapping 在，放掉 handle 記憶體還在；map 超過長度失敗、少於可以、長度 0 不 map；不是整頁的長度不建；kernel 拒絕的呼叫不給 handle；不是 region 的 handle（一個檔案的）map 不了；mapping drop 就是解除；池子和表接在真的 region 上），加上：只能讀的 handle 換不成權限更多的（可寫的、全部的、改清單的都要不到），兩種 handle 都只有 map 的權限（查詢、刪除、讀清單的也要不到）；交出去的 handle 不被 child 繼承；4000 塊建了又放，process 的 handle 沒有變多，留著時一塊一個；通道的 region：寫的對端寫的、讀的對端和 host 讀得到（讀的 map 好之後才寫的也是），同一個 section 另有可寫的 handle 在時讀的對端 map 成可寫、view 改成可寫、複製出權限更多的 handle 都失敗（同樣的呼叫對寫的那一份成功），copy-on-write 的 view 和改成 copy-on-write 的 view 寫得進去、但寫的對端和 host 讀不到，讀的對端沒寫過的地方照樣讀得到寫的對端之後寫的，host 那一份改不成可寫，寫的 handle 在讀的 map 之後照樣 map 得成可寫，host 的 mapping 和所有 handle 都放掉之後兩個對端照樣共用，不是整頁的長度不建、map 超過長度失敗，2000 條建了又放 handle 沒有變多、留著時一條兩個；三種 region 的 handle 都 map 不成可執行的 view，view 也改不成可執行。
 
-`src/platform/windows/channel.rs` 的單元測試（兩端在同一個 process 裡，各有自己的 `IocpWaiter`，host 的「child」是這個 process；每個測試自己設 10 秒的時限）：一端寫的另一端拿到；長的訊息一次只收一次寫入放得下的（host 的少一個表頭），一段一段照順序到；pipe 有空間時兩個方向各連寫 20 筆都不用等、也不在 port 留下東西；pipe 滿了才有一筆在進行，這時再寫被拒絕，對方讀走、通知取走時收到 `Writable`，沒被拒絕過的不收；交給迴圈之前的寫入被拒絕、加入時被告知、之後寫得出去；0 個位元組什麼都不寫；handle 跟著訊息、送出去之後不在寫的人手上、照順序、各是原本的權限、不被繼承、map 得到同一塊；2000 則帶 handle 的送完 process 的 handle 沒有變多；對方不在時 2000 次送不出去，handle 還在寫的人手上、child 裡一個都沒留；child 被交的 handle 被放掉、host 一個都沒收到，child 寫的像表頭的位元組（數值是 host 自己的 pipe）host 當成位元組、那個 handle 還開著；host 的三筆寫入在一次讀裡，各借出去一次；最長的寫入兩筆；一個位元組一個位元組到的表頭和內容接得起來，一筆之後跟著半筆也不掉；六種不合理的表頭都是對方不在了、之前合理的照樣借出去；打斷 20 次只報一次、之後下一件事照常、另一條 thread 打斷得了；一個 waiter 等四條通道分得出各是哪一條（加入之前就到的也收得到），一條的對方不在了只有那一條被告知，關掉的、已經加入過的加不進去；拿掉的那一端有位元組、被拒絕過、或加入前被拒絕過，都不再報；關掉的一端送不出去，對方先收到關之前送的、再被告知一次，自己那一端被取消的讀什麼都不報；值丟掉就是對方不在了；讀和寫都失敗時也只報一次；host 留的 process handle 問不到 process 的狀態；送的 thread 結束之後它還在進行的寫入照樣到；300 條通道用過放掉之後 process 的 handle 沒有變多（留著時有）；進行中的讀、進行中的寫各自讓通道的內部狀態活著、通知取走之後才釋放，當場完成的讀寫不拿著它（值丟掉就釋放）；一條通道一次讀到 1000 筆要借出去時，另一條通道的訊息最多等 9 筆就輪到，那 1000 筆的順序不亂；關掉之後 pipe 和 child 的 process handle 都不在了；交給兩個 child 的通道只在兩條都是 host 那一端時建得出（同一條也行），能附的一端是 pipe 加另一個 child 的 process handle（問不到 process 的狀態）、另一端只有 pipe，沒有、一個檔案、一塊 region、一個 process、process 在前、三個都不是一端，是的那兩個變成通道之後，能附的那一個把檔案放進另一個的 process、另一個讀得到內容，另一個寫的沒有表頭；pipe 的兩端不被繼承、第二個 client 連不上、每條的名字不同；變數指到的不是 pipe（空的、0、不是數字、一個開著的檔案）就沒有通道、那個檔案還開著；拿到的那一端被設回不可繼承、變數清掉，再設一次也拿不到第二次。
+`src/platform/windows/channel.rs` 的單元測試（兩端在同一個 process 裡，各有自己的 `IocpWaiter`，host 的「child」是這個 process；每個測試自己設 10 秒的時限）：一端寫的另一端拿到；長的訊息一次只收一次寫入放得下的（host 的少一個表頭），一段一段照順序到；pipe 有空間時兩個方向各連寫 20 筆都不用等、也不在 port 留下東西；pipe 滿了才有一筆在進行，這時再寫被拒絕，對方讀走、通知取走時收到 `Writable`，沒被拒絕過的不收；交給迴圈之前的寫入被拒絕、加入時被告知、之後寫得出去；0 個位元組什麼都不寫；handle 跟著訊息、送出去之後不在寫的人手上、照順序、各是原本的權限、不被繼承、map 得到同一塊；2000 則帶 handle 的送完 process 的 handle 沒有變多；對方不在時 2000 次送不出去，handle 還在寫的人手上、child 裡一個都沒留；child 被交的 handle 被放掉、host 一個都沒收到，child 寫的像表頭的位元組（數值是 host 自己的 pipe）host 當成位元組、那個 handle 還開著；host 的三筆寫入在一次讀裡，各借出去一次；最長的寫入兩筆；一個位元組一個位元組到的表頭和內容接得起來，一筆之後跟著半筆也不掉；六種不合理的表頭都是對方不在了、之前合理的照樣借出去；打斷 20 次只報一次、之後下一件事照常、另一條 thread 打斷得了；一個 waiter 等四條通道分得出各是哪一條（加入之前就到的也收得到），一條的對方不在了只有那一條被告知，關掉的、已經加入過的加不進去；拿掉的那一端有位元組、被拒絕過、或加入前被拒絕過，都不再報；關掉的一端送不出去，對方先收到關之前送的、再被告知一次，自己那一端被取消的讀什麼都不報；值丟掉就是對方不在了；讀和寫都失敗時也只報一次；host 留的 process handle 問不到 process 的狀態；送的 thread 結束之後它還在進行的寫入照樣到；300 條通道用過放掉之後 process 的 handle 沒有變多（留著時有）；進行中的讀、進行中的寫各自讓通道的內部狀態活著、通知取走之後才釋放，當場完成的讀寫不拿著它（值丟掉就釋放）；一條通道一次讀到 1000 筆要借出去時，另一條通道的訊息最多等 9 筆就輪到，那 1000 筆的順序不亂；關掉之後 pipe 和 child 的 process handle 都不在了；第二條通道只有 host 那一端開得了，交給 child 的只有一個 pipe，沒有、一個檔案、一塊 region、一個 process、pipe 旁邊再一個 process（兩種順序）、兩個 pipe 都不是一端（直接通道的也一樣），是的那個變成通道之後，host 把檔案放進 child 的 process、child 讀得到內容，child 寫的沒有表頭；pipe 的兩端不被繼承、第二個 client 連不上、每條的名字不同；變數指到的不是 pipe（空的、0、不是數字、一個開著的檔案）就沒有通道、那個檔案還開著；拿到的那一端被設回不可繼承、變數清掉，再設一次也拿不到第二次。
 `src/platform/windows/job.rs` 的單元測試（child 是 `cmd.exe`）：兩個 child 在同一個 job，job 開著時活著、關掉時都結束；job 的 handle 不被繼承；job 收不了的 child 拿到另一個，原本的留著，全部關掉時都結束；已經結束的、正在結束的 child 不是錯、結束的代碼不變、不多留 job；還在跑而放不進去的是錯誤。
 
 `src/platform/macos/message.rs` 另外為 out-of-line 和不等的送：長的 body 走 out-of-line、到的一樣；送出去之後送的一方再改，收的一方那一份不變；不收 out-of-line 的緩衝區、上限比較小的緩衝區都拒絕，剛好到上限的收；收了又丟、被拒絕的各 2 GiB 之後位址空間沒有長大；佇列滿時帶著 right 和 16 MiB 的 body 連送 64 次，位址空間和 right 都不變，有空間之後同一個呼叫送得出去；佇列滿時帶著 receive right 連送 64 次，每次它都回到呼叫的人手上、是同一個 port（送給它的收得到），有空間之後送得出去，收的一方拿到那個 port，呼叫的人手上不留；這個 task 沒有那個 port 的別的 right 時（名字跟著它走），每次回來的都是這個 task 的 receive right、用得了；送到死掉的 port 時 receive right 還是呼叫的人的，放掉一次 port 就死了；kernel 在有空間時通知、佇列開到 1024 則、port 死掉時通知（在 port set 上也收得到，知道是哪一個 port）。
@@ -844,9 +839,9 @@ python3 scripts/test.py ipc tla      # crates/ipc/tla/ 的六個 TLA+ 模型（T
 
 `tests/it/platform_handle_in_message.rs`（值裡給對方轉交的 handle，用記下附了哪些 handle、各是什麼的假的一端，和接在 `local` 上手動推的端點）：`PlatformHandle` 在 struct、`Option`、`Vec` 裡都照值的順序當成它附上（不當成檔案），訊息裡只有編號，值留著自己的、解出來的是同一個檔案的另一個 handle；值說是它的 handle 不會被當成檔案讀，值說是檔案的也不會被當成它讀；JSON 序列化不了、讀不出，不附 handle 的一端送不出去。child 在讓它附的通道上交得出、host 拿到的是同一個檔案，child 留著自己的；host 在任何通道上都交得出；不讓它附的通道上 child 送不出去（`Refused`），讓它附的通道上 child 照樣送不出檔案；child 那一端說可以、host 那一端說不行時，host 的通道以 `HandlesNotAllowed` 結束。不是我們的 child 在讓它附的通道上：說是 `PlatformHandle` 的檔案收下；說是 `PlatformHandle` 的 region、說是檔案的檔案、說是通道的一端的一端、帶 region 的 `Granted`（可寫和唯讀）和 `RingGranted`，host 的通道都以 `Rejected` 結束，region 和拉取用的 ring 一塊都沒留。真的 child（三個平台）交一個它自己建的檔案的 handle 給 host：Linux 上 host 讀到 child 寫的內容；macOS 和 Windows 上 child 送不出去（`Refused`）、通道照常。
 
-`tests/it/end_in_message.rs`（值裡的通道的一端，用記下附了哪些一端的假的一端，和接在 `local` 上手動推的端點）：一端在 struct、`Option`、`Vec`、enum 裡都照值的順序附上、訊息裡只有兩個數，值裡不再有，解出來的是同一條通道的那一端；JSON 序列化不了、讀不出，值留著那一端；同一個值送第二次、不附 handle 的一端都送不出去（後者那一端跟著丟掉、另一端聽到）；提兩次、沒有 handle 的是 `UnknownHandle`。host 建一對交給兩個 child，兩個方向都送文字和走 region 的大位元組，region 只有拿能附的一端的那一個建；host 什麼都沒收到、它的通道照常；一邊走了另一邊聽到 `PeerClosed`，只在那條通道上。child 建不出一對，被給的一端送不出去，另一端聽到對方不在了；說是一端的 handle 是 region、或是兩個時是 `Rejected`；一端還在 host 的佇列裡時那個 child 走了，另一端也聽到。host 對自己的 child 開第二條（`channel_to_peer`）：child 還沒拿到它那一端之前送的，拿到之後收得到；大位元組兩個方向都走 host 建的 region；第一條什麼都沒收到，兩條各自結束、另一條照常；child 開不了。
+`tests/it/end_in_message.rs`（值裡的通道的一端，用記下附了哪些一端的假的一端，和接在 `local` 上手動推的端點）：一端在 struct、`Option`、`Vec`、enum 裡都照值的順序附上、訊息裡只有兩個數，值裡不再有，解出來的是同一條通道的那一端；JSON 序列化不了、讀不出，值留著那一端；同一個值送第二次、不附 handle 的一端都送不出去（後者那一端跟著丟掉、另一端聽到）；提兩次、沒有 handle 的是 `UnknownHandle`。child 開不了新的通道，被給的一端送不出去，另一端聽到對方不在了；說是一端的 handle 是 region、或是兩個時是 `Rejected`；一端還在 host 的佇列裡時那個 child 走了，另一端也聽到。host 對自己的 child 開第二條（`channel_to_peer`）：child 還沒拿到它那一端之前送的，拿到之後收得到；大位元組兩個方向都走 host 建的 region；第一條什麼都沒收到，兩條各自結束、另一條照常；child 開不了。
 
-`tests/it/ends_between_children.rs`（三個平台；測試把自己再執行兩次當成兩個 child）：host 把一條新通道的兩端交給兩個真的 child，能附的那一個送文字、大位元組和一條管道，另一個照原樣回（大位元組寫在能附的那一個建給它的 region 裡），都對；host 對兩個 child 的通道照常；一個關掉那條通道時另一個聽到 `PeerClosed`、自己是 `Closed`。一個被 kill 時另一個聽到，它和 host 的通道照常；一端送給一個從不讀的 child、那個 child 被 kill（host 看到它結束、說了 `child_gone`），另一端聽到；host 沒送出去就丟掉的一端，另一端也聽到，沒收到一端的 child 和 host 的通道照常。拿不能附的一端的 child 不是我們的時：它附 handle，能附的那一個收到 `HandlesNotAllowed`、只關那一條，兩個和 host 的通道照常；能附的那一個給它的 region 它 map 不成可寫。host 對自己的 child 開的第二條：文字、大位元組和管道都對，由 host 的另一條 thread 讀；host 關掉它，child 聽到、第一條照常；child 被 kill 時兩條都聽到，child 從不讀、還沒拿到那一端就被 kill 也是；child 在第二條上附 handle，只關第二條。
+`tests/it/second_channel.rs`（三個平台；測試把自己再執行一次當成 child）：host 對自己的 child 開的第二條：文字、大位元組和管道都對，由 host 的另一條 thread 讀；host 關掉它，child 聽到、第一條照常；child 被 kill 時兩條都聽到，child 從不讀、還沒拿到那一端就被 kill（host 看到它結束、說了 `child_gone`）也是；child 在第二條上附 handle，只關第二條。兩端都在這個 process 裡的（`channel_to_self`）：另一端變成通道之前送的收得到，大位元組兩個方向都走 region，關掉時另一端聽到。
 
 `tests/it/mach_channel.rs`（只有 macOS 的通道有的）：child 假冒四種 kernel 的通知和一種別的 id（都帶著像樣的內容），沒有任何效果；child 送超過 128 MiB 的 out-of-line，通道關掉；host 以為對方是另一個 process 時，child 送的全部被忽略、通道也不關。交給兩個對端的一端是一個 port 再一個通往另一端的 right，不是這個形狀的（沒有、只有一個、順序反了、兩個同一種、多一個）都不是一端，是的那兩個一端寫的另一端收到、一個 drop 另一個聽到；從訊息來的一端以第一個送的 process 為對方：這個 process 先送、之後拿到同一個 right 的 child 送的下一則像樣的訊息沒有任何效果，通道也不關。這兩組加 rendezvous 的重複跑 30 次都過。
 
@@ -858,7 +853,7 @@ python3 scripts/test.py ipc tla      # crates/ipc/tla/ 的六個 TLA+ 模型（T
 
 `tests/it/direct_channel.rs`（直接通道，host 和兩個 child 接在 `local` 上手動推）：寫的一端寫的內容讀的一端都讀得到，host 除了給 region 什麼都沒經手；沒有空的時放在訊息裡、同時要一塊；一個讀的對端有好幾個寫的對端的通道；region 在讀的一端有了之後寫的一端才用得到；做成端點之前來的先留著；總量和還沒 map 的塊數有上限；要一次沒有給的，之後再要；等的一方在有新的一塊、讀完一塊、通道結束時醒來。不是我們的對端：寫的一端對 host 說沒給過的 region、別條通道、說兩次；兩端對彼此說只有 host 或 child 對 host 才說的每一種、附 handle、還沒給過的 region、超過長度。一端只交一次、只交給建它的那條通道的對端、讀的先；不能附 handle 的一端建不出一對。哪一端、哪條通道結束時，帳和信箱都清掉。
 
-`tests/it/direct_between_children.rs`（三個平台；測試把自己再執行兩次當成兩個 child）：host 給兩個真的 child 一條直接通道，寫的一端等到 region、寫進去，讀的一端讀到的一樣；讀的一端拿到的 handle map 不成可寫；任何一端附 handle 時只關那一條通道，兩個和 host 的通道照常；一個被 kill 時另一個聽到，它和 host 的通道照常。
+`tests/it/direct_between_children.rs`（三個平台；測試把自己再執行兩次當成兩個 child）：host 給兩個真的 child 一條直接通道，寫的一端等到 region、寫進去，讀的一端讀到的一樣；讀的一端拿到的 handle map 不成可寫；任何一端附 handle 時只關那一條通道，兩個和 host 的通道照常；一個被 kill 時另一個聽到，它和 host 的通道照常，寫的一端從不讀、還沒拿到它那一端就被 kill 也是；host 沒送出去就丟掉的一端，另一端也聽到。
 
 `tests/it/endpoint_fuzz.rs`：fuzzer 跑的第四段檢查（`fuzz/fuzz_targets/endpoint.rs`）。每個輸入跑兩次：一次 child 什麼 handle 都不能附，一次通道讓它附 `PlatformHandle`（`child_attaches_platform_handles`）。host 的端點對一個照輸入送任何 frame 的 child（任何目的地、有沒有 handle，handle 是 region 或通道的一端，第二次也有檔案），host 自己同時送大位元組、開管道、給 region、拉 child 送的 getter（任何一段，或放掉它），把 child 送給另一個 child 的位元組（`RelayBytes`）轉過去（沒有 region 的交給 pender，再打開來讀：從 region 讀、或拉）。不能 panic、不能讀到 region 外面；說了通道結束之後不再交出訊息；host 交出的值裡沒有 child 給的檔案或通道的一端，`PlatformHandle` 只在第二次；region 和拉取用的 ring 的總量不超過上限、空著的不超過 spare；一次拉取讀到的不比要的多。重播 `fuzz/regressions/endpoint/`。
 

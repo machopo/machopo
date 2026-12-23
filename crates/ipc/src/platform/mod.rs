@@ -31,7 +31,6 @@
 //! calls like the others, in the one place that makes them.
 
 use crate::channel_end::ChannelEnd;
-use crate::endpoint::Platform;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -69,8 +68,8 @@ pub use windows::channel::{
 /// [`Link::channel_to_peer`](crate::endpoint::Link::channel_to_peer): the two
 /// are then the same from there on. `None` when the system gives none.
 pub fn channel_to_self() -> Option<(Channel, ChannelEnd<Channel>)> {
-    let (ours, theirs) = Channel::new_ends()?;
-    Some((Channel::channel(ours), ChannelEnd::new(theirs)))
+    let (ours, theirs) = Channel::to_self()?;
+    Some((ours, ChannelEnd::new(theirs)))
 }
 
 /// Has the calling thread, from now on, run as soon as it is woken, whatever

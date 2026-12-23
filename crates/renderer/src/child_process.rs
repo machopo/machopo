@@ -13,7 +13,7 @@ use std::sync::mpsc;
 use compositor::CompositorSender;
 use ipc::core::channel::Gone;
 use ipc::core::frame::BadMessage;
-use ipc::endpoint::{self, Handler, IoLoop, LoopHandle, Platform, Received};
+use ipc::endpoint::{self, DirectEnd, Handler, IoLoop, LoopHandle, Platform, Received};
 use ipc::platform::Channel;
 use protocol::control_channel::{self, BrowserSender, to_renderer};
 use protocol::frame_sink_channel::{self, FromBrowser, VizChannel};
@@ -126,18 +126,14 @@ impl Handler<Channel> for ChildHandler {
             }
             to_renderer::VIZ => match message.decode::<FromBrowser>()? {
                 FromBrowser::Channel { end, grants } => {
-                    let channel = end.into_channel().ok_or(BadMessage::Rejected)?;
-                    let (link, endpoint) =
-                        endpoint::endpoint(channel, frame_sink_channel::config(false));
-                    let number = self.viz.connect(link, grants);
-                    self.io.serve(
-                        endpoint,
-                        FromGpu {
-                            viz: self.viz.clone(),
-                            channel: number,
-                            to_compositor: self.to_compositor.clone(),
-                        },
-                    );
+                    let number = serve_viz_channel(
+                        &self.io,
+                        end,
+                        grants,
+                        &self.viz,
+                        self.to_compositor.clone(),
+                    )
+                    .ok_or(BadMessage::Rejected)?;
                     // In place of one whose GPU process has gone: what the
                     // compositors' sinks had there went with it, as their
                     // context does when Viz loses its device, and they
@@ -188,6 +184,33 @@ impl Handler<Channel> for ChildHandler {
         let _ = self.to_main.send(None, RendererMsg::Shutdown);
         self.io.stop();
     }
+}
+
+/// Serves the renderer's end of its channel to the GPU process, `end`, on
+/// `io`, its IO thread, from now on: `viz` sends by it, the browser having
+/// told the GPU process `grants` of the process's, and what Viz tells the
+/// renderer's sinks goes to `to_compositor`. The channel's number
+/// ([`VizChannel::connect`]). `None` when `end` isn't one this process was
+/// given. On a platform of their own, a test or a fuzzer is the browser,
+/// the GPU process and the compositor thread around it.
+pub fn serve_viz_channel<P: Platform>(
+    io: &LoopHandle<P>,
+    end: DirectEnd<P>,
+    grants: u64,
+    viz: &VizChannel<P>,
+    to_compositor: CompositorSender,
+) -> Option<u64> {
+    let (link, endpoint) = end.into_endpoint(frame_sink_channel::config(false))?;
+    let channel = viz.connect(link, grants);
+    io.serve(
+        endpoint,
+        FromGpu {
+            viz: viz.clone(),
+            channel,
+            to_compositor,
+        },
+    );
+    Some(channel)
 }
 
 /// The IO thread's side of the channel to the GPU process: what Viz tells

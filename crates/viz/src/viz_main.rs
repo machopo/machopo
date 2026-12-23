@@ -24,7 +24,7 @@ use ipc::core::channel::Gone;
 use ipc::core::frame::BadMessage;
 use ipc::endpoint::{self, Endpoint, Handler, IoLoop, Link, LoopHandle, Platform, Received};
 use ipc::platform::Channel;
-use protocol::frame_sink_channel::{self, TILE_REGION_LEN, TILE_REGIONS};
+use protocol::frame_sink_channel;
 use protocol::gpu_channel::{
     self, BufferId, BufferReleased, GpuDebug, GpuInit, GpuOutput, RendererChannel, ToClient, ToGpu,
     to_browser, to_gpu,
@@ -195,8 +195,10 @@ impl<P: Platform> Handler<P> for GpuChannel<P> {
             }
             to_gpu::RENDERER => {
                 let RendererChannel { process, end } = message.decode::<RendererChannel<P>>()?;
-                let channel = end.into_channel().ok_or(BadMessage::Rejected)?;
-                self.connect(process, channel);
+                let (link, endpoint) = end
+                    .into_endpoint(frame_sink_channel::config(true))
+                    .ok_or(BadMessage::Rejected)?;
+                self.connect(process, link, endpoint);
             }
             to_gpu::VSYNC => {
                 let tick = message.decode::<gpu_channel::VSyncTick>()?;
@@ -257,18 +259,12 @@ impl<P: Platform> GpuChannel<P> {
     }
 
     /// `process`'s channel came: what comes by it goes to Viz as the
-    /// process's, and its sinks' clients are told by it. It starts with
-    /// regions for a frame's worth of new tiles, as a renderer's channel
-    /// to the browser does with Viz threads of the browser's.
-    fn connect(&mut self, process: ChildProcessId, channel: P) {
-        let (link, endpoint) = endpoint::endpoint(channel, frame_sink_channel::config(true));
+    /// process's, and its sinks' clients are told by it.
+    fn connect(&mut self, process: ChildProcessId, link: Link<P>, endpoint: Endpoint<P>) {
         let Some(viz) = self.viz.clone() else {
             // Viz has ended: the channel goes, and the renderer hears it.
             return;
         };
-        for _ in 0..TILE_REGIONS {
-            link.grant_to_peer(TILE_REGION_LEN);
-        }
         // Viz can tell it what it tells its sinks from now on; what it
         // sends is read once the process may read it.
         self.renderer_channels.serve(
@@ -973,7 +969,6 @@ mod tests {
     use std::time::Duration;
 
     use crossbeam_channel::{Receiver, unbounded};
-    use ipc::channel_end::ChannelEnd;
     use ipc::core::frame::HEADER_LEN;
     use ipc::local::{self, Local};
     use protocol::frame_sink_channel::TO_RENDERER_QUEUE_LIMIT;
@@ -1100,28 +1095,35 @@ mod tests {
             (gpu, renderer_channels)
         }
 
-        /// A channel between `process` and the GPU process, its end given
-        /// the GPU process by the browser; the renderer's end is served,
-        /// what it hears going to the receiver, if it reads (`reads`),
-        /// and is otherwise left unread, `room` bytes of it at most.
+        /// A channel between `process` and the GPU process, made by the
+        /// browser, which gives each its end; the renderer's end is served,
+        /// what it hears going to the receiver, if it reads (`reads`), and
+        /// is otherwise left unread, `room` bytes of it at most.
         fn renderer(
             &self,
             process: ChildProcessId,
             reads: bool,
             room: Option<usize>,
         ) -> (Link<Local>, Receiver<Heard>) {
-            let (gpu_end, renderer_end) = local::pair(room);
+            let renderer = local::Child::new(&self.io, room);
+            let ends = renderer
+                .host()
+                .direct_channel(&self.browser, frame_sink_channel::REGIONS)
+                .unwrap();
             self.browser
                 .send(
                     to_gpu::RENDERER,
                     &RendererChannel {
                         process,
-                        end: ChannelEnd::<Local>::new(gpu_end),
+                        end: ends.reader,
                     },
                 )
                 .unwrap();
-            let (link, endpoint) =
-                endpoint::endpoint(renderer_end, frame_sink_channel::config(false));
+            let (link, endpoint) = renderer
+                .given(ends.writer)
+                .unwrap()
+                .into_endpoint(frame_sink_channel::config(false))
+                .unwrap();
             let (told, heard) = unbounded();
             if reads {
                 self.io.serve(

@@ -14,7 +14,8 @@ libfuzzer-sys = "0.4"
 browser = { path = ".." }
 # What the checks name besides `browser` (`tests/it/renderer_message_fuzz.rs`,
 # `tests/it/compromised_renderer_fuzz.rs`, `tests/it/gpu_message_fuzz.rs`,
-# `tests/it/renderer_to_gpu_fuzz.rs` and what they share).
+# `tests/it/renderer_to_gpu_fuzz.rs`, `tests/it/gpu_to_renderer_fuzz.rs` and
+# what they share).
 base = { path = "../../base" }
 gfx = { path = "../../gfx" }
 ipc = { path = "../../ipc" }
@@ -23,6 +24,10 @@ crossbeam-channel = "0.5"
 serde = "1"
 # The GPU process's IO thread, and what Viz checks by.
 viz = { path = "../../viz" }
+# The renderer's end of its channel to the GPU process, and the compositor
+# thread what comes by it goes to.
+compositor = { path = "../../compositor" }
+renderer = { path = "../../renderer" }
 # The page the compromised renderer starts from, and its origin.
 net = { path = "../../net" }
 url = "2"
@@ -51,6 +56,13 @@ bench = false
 [[bin]]
 name = "renderer_to_gpu"
 path = "fuzz_targets/renderer_to_gpu.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gpu_to_renderer"
+path = "fuzz_targets/gpu_to_renderer.rs"
 test = false
 doc = false
 bench = false

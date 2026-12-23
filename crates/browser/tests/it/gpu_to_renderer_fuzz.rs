@@ -1,0 +1,565 @@
+//! A GPU process taken over, against a renderer's side of its channel to
+//! it: the checks the fifth fuzzer runs
+//! (`fuzz/fuzz_targets/gpu_to_renderer.rs`), which are these, so what it
+//! finds is replayed here (`fuzz/regressions/gpu_to_renderer/`).
+//!
+//! The renderer's side is its own: its IO thread's end of the channel
+//! (`renderer::serve_viz_channel`), its threads' way to Viz (`VizChannel`)
+//! and its compositor thread, on a platform within this process
+//! (`ipc::local`). The harness is what is around it: the browser, which
+//! makes the channels and gives each of the two its end, and the GPU process
+//! at the other end. The renderer has no local root, so what Viz tells one's
+//! client is read, posted to the compositor thread and let go there.
+//!
+//! An input is steps. The GPU process tells a sink's client what it likes
+//! (made as its type says), says how many of the browser's grants Viz has,
+//! or sends bytes as they come, to whichever destination; the browser tells
+//! the renderer of grants, or gives it a channel to another GPU process; the
+//! renderer sends a sink a message, or a tile's pixels in a region.
+//!
+//! What it looks for: a panic, on the renderer's IO thread or its compositor
+//! thread; a channel that is over for a message the renderer takes, or isn't
+//! for one it doesn't; a message of the renderer's that waits though the GPU
+//! process said Viz has the grants; and a renderer that, whatever a GPU
+//! process sent it, no longer hears its browser, or doesn't draw by the next
+//! GPU process.
+
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use compositor::{CompositorHandle, CompositorSender};
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use ipc::codec::{self, NoRegions};
+use ipc::core::channel::Gone;
+use ipc::core::frame::BadMessage;
+use ipc::endpoint::{self, Handler, IoLoop, Link, LoopHandle, Received};
+use ipc::local::{self, Local};
+use protocol::control_channel::{self, SendError};
+use protocol::frame_sink_channel::{self, TILE_REGION_LEN, VizChannel, to_gpu, to_renderer};
+use protocol::gpu_channel::ToClient;
+use protocol::viz::{CompositorFrameSinkMsg, FrameSinkId, Mailbox, SharedImageFormat, ToSink};
+use serde::Serialize;
+use serde::ser::SerializeTuple;
+
+use crate::fake_renderer::Given;
+use crate::message_generator::{Context, generate};
+
+/// Longer than the renderer's threads take to read a message on a machine
+/// as busy as it gets: past it, what was to come of it didn't.
+const WAIT: Duration = Duration::from_secs(30);
+
+/// The renderer's sink.
+const SINK: FrameSinkId = FrameSinkId {
+    client_id: 2,
+    sink_id: 1,
+};
+
+/// The most grants a step speaks of. More is what the harness ends an input
+/// with, when all the renderer has still to send is to go.
+const MOST_GRANTS: u64 = u64::MAX >> 1;
+
+/// The most tiles an input has: they wait for the GPU process to have the
+/// grants with their regions, and past what the channel has of those the
+/// renderer would wait for one, as it is to.
+const MOST_TILES: u32 = 64;
+
+/// What an input came to.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Outcome {
+    /// How many of the GPU processes' messages the renderer took.
+    pub taken: usize,
+    /// How many of their channels were over for one it didn't take.
+    pub ended: usize,
+    /// How many of the renderer's messages for its sink the GPU processes
+    /// heard.
+    pub sent: usize,
+}
+
+/// `bytes` as they are, with nothing around them: a tuple of bytes is
+/// each of them, as the channel's codec writes it.
+struct Raw<'a>(&'a [u8]);
+
+impl Serialize for Raw<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut tuple = serializer.serialize_tuple(self.0.len())?;
+        for byte in self.0 {
+            tuple.serialize_element(byte)?;
+        }
+        tuple.end()
+    }
+}
+
+/// What a GPU process hears from the renderer.
+#[derive(Debug, PartialEq)]
+enum Heard {
+    ToSink,
+    AckRetired(u64),
+    Over(Gone),
+}
+
+/// The GPU process's end of a channel to the renderer: what comes goes to
+/// the harness, which may have gone on to another's.
+struct GpuEnd(Sender<Heard>);
+
+impl Handler<Local> for GpuEnd {
+    fn message(&mut self, mut message: Received<'_, Local>) -> Result<(), BadMessage> {
+        let heard = match message.destination() {
+            to_gpu::FRAME_SINK => {
+                message.decode::<ToSink>()?;
+                Heard::ToSink
+            }
+            to_gpu::ACK_RETIRED => Heard::AckRetired(message.decode::<u64>()?),
+            _ => return Err(BadMessage::Rejected),
+        };
+        drop(self.0.send(heard));
+        Ok(())
+    }
+
+    fn gone(&mut self, gone: Gone) {
+        assert!(
+            !matches!(gone, Gone::BadMessage(_)),
+            "the renderer sent the GPU process what it doesn't take"
+        );
+        drop(self.0.send(Heard::Over(gone)));
+    }
+}
+
+/// The renderer's end of its channel to the browser: says back the number
+/// it is told.
+struct Echo(Link<Local>);
+
+impl Handler<Local> for Echo {
+    fn message(&mut self, mut message: Received<'_, Local>) -> Result<(), BadMessage> {
+        let number = message.decode::<u64>()?;
+        self.0.send(0, &number).expect("the browser is there");
+        Ok(())
+    }
+
+    fn gone(&mut self, _: Gone) {}
+}
+
+/// The browser's end of it.
+struct Echoed(Sender<u64>);
+
+impl Handler<Local> for Echoed {
+    fn message(&mut self, mut message: Received<'_, Local>) -> Result<(), BadMessage> {
+        self.0
+            .send(message.decode()?)
+            .expect("the harness hears it");
+        Ok(())
+    }
+
+    fn gone(&mut self, _: Gone) {}
+}
+
+/// An IO loop on a thread of its own.
+struct Io {
+    handle: LoopHandle<Local>,
+    thread: JoinHandle<()>,
+}
+
+impl Io {
+    fn new() -> Self {
+        let (io, handle) = IoLoop::<Local>::new().expect("an IO loop");
+        let thread = std::thread::spawn(move || io.run());
+        Self { handle, thread }
+    }
+
+    /// Stops it: whether its thread ended without a panic.
+    fn stop(self) -> bool {
+        self.handle.stop();
+        self.thread.join().is_ok()
+    }
+}
+
+/// The renderer, and what is around it.
+struct Renderer {
+    /// The renderer's IO thread, and the one the ends of the others are
+    /// served on.
+    io: Io,
+    others: Io,
+    /// The renderer's threads' way to Viz, and its compositor thread.
+    viz: VizChannel<Local>,
+    to_compositor: CompositorSender,
+    compositor: CompositorHandle,
+    /// The renderer as whom the browser gives its ends of the channels.
+    given_ends: local::Child,
+    /// The browser's end of its channel to the renderer, and what the
+    /// renderer says back there.
+    browser: Link<Local>,
+    echoed: Receiver<u64>,
+    echoes: u64,
+    /// The GPU process's end of its channel to the renderer, and what it
+    /// hears there; none once the renderer ended it.
+    gpu: Option<(Link<Local>, Receiver<Heard>)>,
+    /// The number of the last channel, the grants the renderer knows of there
+    /// and those the GPU process said Viz has, and how many messages for its
+    /// sink the renderer sent by it and the GPU process heard.
+    channel: u64,
+    known: u64,
+    granted: u64,
+    posted: usize,
+    heard: usize,
+    /// The renderer's sink, for the messages made to name.
+    given: Given,
+    tiles: u32,
+    outcome: Outcome,
+}
+
+impl Renderer {
+    fn new() -> Self {
+        let (io, others) = (Io::new(), Io::new());
+        let (browser_end, renderer_end) = local::pair(None);
+        let (browser, endpoint) = endpoint::endpoint(browser_end, control_channel::config(true));
+        let (told, echoed) = unbounded();
+        others.handle.serve(endpoint, Echoed(told));
+        let (link, endpoint) = endpoint::endpoint(renderer_end, control_channel::config(false));
+        io.handle.serve(endpoint, Echo(link));
+        let (to_compositor, receiver) = compositor::channel();
+        let compositor =
+            CompositorHandle::spawn(receiver, 1, 1).expect("a compositor thread starts");
+        let given_ends = local::Child::new(&io.handle, None);
+        let mut given = Given::default();
+        given.hear(&SINK);
+        let mut renderer = Self {
+            io,
+            others,
+            viz: VizChannel::new(),
+            to_compositor,
+            compositor,
+            given_ends,
+            browser,
+            echoed,
+            echoes: 0,
+            gpu: None,
+            channel: 0,
+            known: 0,
+            granted: 0,
+            posted: 0,
+            heard: 0,
+            given,
+            tiles: 0,
+            outcome: Outcome::default(),
+        };
+        renderer.connect(0);
+        renderer
+    }
+
+    /// The browser gives the renderer a channel to a GPU process, in place
+    /// of the one it had, which has gone; Viz is to have `grants` of the
+    /// renderer's there.
+    fn connect(&mut self, grants: u64) {
+        if let Some((before, _)) = self.gpu.take() {
+            before.close();
+        }
+        let gpu = local::Child::new(&self.others.handle, None);
+        let ends = self
+            .given_ends
+            .host()
+            .direct_channel(gpu.host(), frame_sink_channel::REGIONS)
+            .expect("the browser makes the channel");
+        let (link, endpoint) = gpu
+            .given(ends.reader)
+            .and_then(|end| end.into_endpoint(frame_sink_channel::config(true)))
+            .expect("the GPU process is given its end");
+        let (told, heard) = unbounded();
+        self.others.handle.serve(endpoint, GpuEnd(told));
+        let end = self
+            .given_ends
+            .given(ends.writer)
+            .expect("the renderer is given its end");
+        let channel = renderer::serve_viz_channel(
+            &self.io.handle,
+            end,
+            grants,
+            &self.viz,
+            self.to_compositor.clone(),
+        )
+        .expect("an end it was given");
+        assert!(channel > self.channel, "{channel}, after {}", self.channel);
+        self.channel = channel;
+        (self.known, self.granted) = (grants, 0);
+        (self.posted, self.heard) = (0, 0);
+        self.gpu = Some((link, heard));
+    }
+
+    /// The browser tells the renderer it has given Viz `count` grants.
+    fn grants_up_to(&mut self, count: u64) {
+        self.viz.grants_up_to(count);
+        self.known = self.known.max(count);
+    }
+
+    /// The GPU process sends `msg` to `destination`. The renderer takes it,
+    /// if it is one the channel has there; if it isn't, the channel is over
+    /// once this returns, and the renderer's browser is heard as before.
+    fn gpu_sends<T: Serialize>(&mut self, destination: u32, msg: &T) {
+        let Some((link, _)) = &self.gpu else {
+            return;
+        };
+        let payload = encoded(msg);
+        let mut granted = self.granted;
+        let takes = match destination {
+            to_renderer::CLIENT => codec::decode::<ToClient>(&payload, &mut NoRegions).is_ok(),
+            to_renderer::GRANTED => match codec::decode::<u64>(&payload, &mut NoRegions) {
+                Ok(count) if count > MOST_GRANTS => return,
+                Ok(count) => {
+                    granted = granted.max(count);
+                    true
+                }
+                Err(_) => false,
+            },
+            _ => false,
+        };
+        // Its own end refuses one too long.
+        if link.send(destination, msg).is_err() {
+            return;
+        }
+        if takes {
+            self.outcome.taken += 1;
+            self.granted = granted;
+            self.hears_what_may_go();
+            return;
+        }
+        let gone = self.hears_till(|heard| matches!(heard, Heard::Over(_)));
+        assert_eq!(gone, Heard::Over(Gone::PeerClosed));
+        self.gpu = None;
+        self.outcome.ended += 1;
+        // Read by its IO thread after the end of the channel was: the
+        // renderer's threads have been told.
+        self.hears_its_browser();
+        assert_eq!(self.viz.ack_retired(0), Err(SendError::Gone));
+    }
+
+    /// What the GPU process hears from the renderer, up to what `last` is.
+    fn hears_till(&mut self, last: impl Fn(&Heard) -> bool) -> Heard {
+        let (_, heard) = self.gpu.as_ref().expect("a channel");
+        loop {
+            match heard
+                .recv_timeout(WAIT)
+                .expect("the GPU process hears the renderer")
+            {
+                heard if last(&heard) => return heard,
+                Heard::ToSink => {
+                    self.heard += 1;
+                    self.outcome.sent += 1;
+                }
+                Heard::AckRetired(_) => {}
+                Heard::Over(gone) => panic!("over for a message the renderer takes: {gone:?}"),
+            }
+        }
+    }
+
+    /// The GPU process hears all the renderer sent its sink, if it said Viz
+    /// has every grant the renderer knows of: nothing waits then.
+    fn hears_what_may_go(&mut self) {
+        while self.granted >= self.known && self.heard < self.posted {
+            let heard = self.hears_till(|heard| *heard == Heard::ToSink);
+            assert_eq!(heard, Heard::ToSink);
+            self.heard += 1;
+            self.outcome.sent += 1;
+        }
+    }
+
+    fn hears_its_browser(&mut self) {
+        // One a step: never near the end of a `u64`.
+        self.echoes = self.echoes.saturating_add(1);
+        self.browser
+            .send(0, &self.echoes)
+            .expect("the renderer is there");
+        assert_eq!(self.echoed.recv_timeout(WAIT), Ok(self.echoes));
+    }
+
+    /// The renderer sends its sink `msg`, which goes, or waits for the
+    /// grants to, while there is a channel.
+    fn sends(&mut self, msg: CompositorFrameSinkMsg) {
+        let sent = self.viz.send_sink(ToSink {
+            frame_sink_id: SINK,
+            msg,
+        });
+        assert_eq!(sent.is_ok(), self.gpu.is_some(), "{sent:?}");
+        if sent.is_ok() {
+            self.posted += 1;
+            self.hears_what_may_go();
+        }
+    }
+
+    /// A tile's pixels, in a region of the channel's, waited for as a raster
+    /// thread does.
+    fn sends_a_tile(&mut self) {
+        if self.tiles == MOST_TILES {
+            return;
+        }
+        self.tiles = self.tiles.saturating_add(1);
+        let region = self.viz.wait_region(TILE_REGION_LEN);
+        assert_eq!(region.is_some(), self.gpu.is_some());
+        if let Some(region) = region {
+            self.sends(CompositorFrameSinkMsg::CreateSharedImage {
+                mailbox: Mailbox(self.tiles.into()),
+                size: gfx::Size::new(256, 256),
+                format: SharedImageFormat::Rgba8Premul,
+                pixels: region.into(),
+            });
+        }
+    }
+
+    /// The end of an input: the renderer draws by the channel it has, or by
+    /// another when a GPU process's message ended that, and none of its
+    /// threads panicked.
+    fn end(mut self) -> Outcome {
+        if self.gpu.is_none() {
+            self.connect(0);
+        }
+        // All it sent goes once the GPU process says Viz has every grant,
+        // and it is read after all the GPU process sent before.
+        self.viz.grants_up_to(u64::MAX);
+        self.viz.ack_retired(u64::MAX).expect("the channel is open");
+        let (link, _) = self.gpu.as_ref().expect("a channel");
+        link.send(to_renderer::GRANTED, &u64::MAX)
+            .expect("the channel is open");
+        self.hears_till(|heard| *heard == Heard::AckRetired(u64::MAX));
+        assert_eq!(self.heard, self.posted, "all it sent went");
+        self.hears_its_browser();
+        assert!(self.io.stop(), "the renderer's IO thread panicked");
+        assert!(self.others.stop(), "a thread of the harness's panicked");
+        assert!(self.compositor.shutdown(), "the compositor thread panicked");
+        self.outcome
+    }
+}
+
+/// The bytes the channel's codec writes `msg` as.
+fn encoded<T: Serialize>(msg: &T) -> Vec<u8> {
+    let mut payload = Vec::new();
+    codec::encode(msg, &mut NoRegions, &mut payload).expect("it serializes");
+    payload
+}
+
+/// One input: steps of an operation, a length (two bytes) and that many
+/// bytes, which a message is made from.
+pub fn run(data: &[u8]) -> Outcome {
+    let mut renderer = Renderer::new();
+    let mut rest = data;
+    while let [op, low, high, after @ ..] = rest {
+        let len = usize::from(u16::from_le_bytes([*low, *high])).min(after.len());
+        let (bytes, after) = after.split_at(len);
+        rest = after;
+        let first = bytes.first().copied().unwrap_or(0);
+        match op % 8 {
+            // Viz tells a sink's client something, made.
+            0 | 1 => {
+                let context = Context {
+                    given: &renderer.given,
+                    page: None,
+                };
+                if let Some(msg) = generate::<ToClient>(bytes, &context) {
+                    renderer.gpu_sends(to_renderer::CLIENT, &msg);
+                }
+            }
+            // The GPU process says how many grants Viz has: few, as the
+            // browser gives, or any number.
+            2 => renderer.gpu_sends(to_renderer::GRANTED, &u64::from(first % 8)),
+            // Bytes as they come, to the destination the first is: one of
+            // the renderer's, or one it hasn't.
+            3 | 4 => {
+                let (destination, payload) = bytes
+                    .split_first()
+                    .map_or((to_renderer::CLIENT, bytes), |(first, payload)| {
+                        (u32::from(*first), payload)
+                    });
+                renderer.gpu_sends(destination, &Raw(payload));
+            }
+            // The browser tells the renderer it has so many grants.
+            5 => renderer.grants_up_to(u64::from(first % 8)),
+            // The renderer sends its sink a message, or a tile.
+            6 => {
+                if first % 2 == 0 {
+                    renderer.sends(CompositorFrameSinkMsg::SetNeedsBeginFrame(true));
+                } else {
+                    renderer.sends_a_tile();
+                }
+            }
+            // Another GPU process in place of the one there was.
+            _ => renderer.connect(u64::from(first % 8)),
+        }
+    }
+    renderer.end()
+}
+
+/// An operation's step: `op`, and `payload`'s length and bytes.
+fn step(op: u8, payload: &[u8]) -> Vec<u8> {
+    let mut step = vec![op];
+    step.extend_from_slice(
+        &u16::try_from(payload.len())
+            .expect("a short payload")
+            .to_le_bytes(),
+    );
+    step.extend_from_slice(payload);
+    step
+}
+
+#[test]
+fn an_inputs_steps_are_taken() {
+    let outcome = |taken, ended, sent| Outcome { taken, ended, sent };
+    assert_eq!(run(&[]), Outcome::default());
+    // What Viz tells a sink's client, and how many grants it has.
+    let lost = encoded(&ToClient {
+        frame_sink_id: SINK,
+        msg: protocol::viz::CompositorFrameSinkClientMsg::ContextLost,
+    });
+    let told = step(3, &[&[0][..], &lost].concat());
+    let granted = step(3, &[&[1][..], &encoded(&1_u64)].concat());
+    assert_eq!(run(&told), outcome(1, 0, 0));
+    assert_eq!(run(&granted), outcome(1, 0, 0));
+    assert_eq!(run(&step(2, &[1])), outcome(1, 0, 0));
+    // The renderer's message and its tile, the GPU process saying Viz has
+    // the grant they wait for.
+    let sends = [step(6, &[0]), step(6, &[1])].concat();
+    assert_eq!(run(&sends), outcome(0, 0, 2));
+    let waited = [step(5, &[1]), sends.clone(), granted].concat();
+    assert_eq!(run(&waited), outcome(1, 0, 2));
+    // What waited for one GPU process to have the grants doesn't go to the
+    // next.
+    let replaced = [step(5, &[1]), sends.clone(), step(7, &[1])].concat();
+    assert_eq!(run(&replaced), outcome(0, 0, 0));
+    // What needed none went to the first.
+    let went = [sends.clone(), step(7, &[1])].concat();
+    assert_eq!(run(&went), outcome(0, 0, 2));
+    // Bytes that are no message, of a client or of the grants, and a
+    // destination there is none of: the channel is over, and what either
+    // sends after goes nowhere, till there is another.
+    for bad in [&[0, 0xff, 0xff, 0xff][..], &[1], &[9, 1]] {
+        let bad = step(3, bad);
+        let after = [bad.clone(), told.clone(), sends.clone()].concat();
+        assert_eq!(run(&after), outcome(0, 1, 0), "{bad:?}");
+        let again = [after, step(7, &[0]), told.clone(), sends.clone()].concat();
+        assert_eq!(run(&again), outcome(1, 1, 2), "{bad:?}");
+        // Nothing waits for the grants of a channel that is over.
+        let waits = [step(5, &[1]), bad.clone(), sends.clone()].concat();
+        assert_eq!(run(&waits), outcome(0, 1, 0), "{bad:?}");
+    }
+}
+
+#[test]
+fn made_messages_are_ones_the_renderer_takes() {
+    let mut taken = 0;
+    for seed in 0..50 {
+        let steps: Vec<u8> = (0..4)
+            .flat_map(|n| step(0, &crate::message_generator::bytes(seed * 4 + n, 64)))
+            .collect();
+        let outcome = run(&steps);
+        assert_eq!(outcome.ended, 0, "{outcome:?}");
+        taken += outcome.taken;
+    }
+    assert!(taken > 100, "{taken}");
+}
+
+#[test]
+fn regressions_run() {
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/regressions/gpu_to_renderer");
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "bin") {
+            run(&std::fs::read(&path).unwrap());
+        }
+    }
+}

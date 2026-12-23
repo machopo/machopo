@@ -12,9 +12,8 @@
 //! Viz as threads of the browser's process has no such channel: its
 //! messages are moved, not serialized ([`crate::viz::VizSender`]).
 
-use ipc::channel_end::ChannelEnd;
 use ipc::core::channel::MAX_QUEUED_BYTES;
-use ipc::endpoint::{Config, Platform};
+use ipc::endpoint::{Config, DirectEnd, Platform};
 use ipc::platform::Channel;
 use serde::{Deserialize, Serialize};
 
@@ -479,7 +478,7 @@ impl ToGpu {
 #[serde(bound = "")]
 pub struct RendererChannel<P: Platform = Channel> {
     pub process: ChildProcessId,
-    pub end: ChannelEnd<P>,
+    pub end: DirectEnd<P>,
 }
 
 /// Browser -> GPU process (`to_gpu::DEBUG`): what a debug URL typed in the

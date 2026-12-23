@@ -1018,14 +1018,12 @@ CROSS_PROCESS_CHANNELS_ALLOWED = {
     "crates/browser/src/render_process_host.rs": 2,
     # The renderer's end of its sound's channel, and the thread that answers it.
     "crates/renderer/src/audio_output.rs": 2,
-    # The channel to the browser and its IO thread, and with Viz in a GPU
-    # process the channel there, which the browser makes and hands it.
-    "crates/renderer/src/child_process.rs": 3,
+    # The channel to the browser and its IO thread.
+    "crates/renderer/src/child_process.rs": 2,
     # The renderer's and the GPU process's ends.
     "crates/shell/src/lib.rs": 2,
-    # The GPU process's end and its IO thread, and each renderer process's
-    # channel, which the browser makes and hands it.
-    "crates/viz/src/viz_main.rs": 3,
+    # The GPU process's end and its IO thread.
+    "crates/viz/src/viz_main.rs": 2,
 }
 
 CROSS_PROCESS_CHANNEL_CALL = re.compile(

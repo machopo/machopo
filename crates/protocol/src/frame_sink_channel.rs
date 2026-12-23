@@ -3,10 +3,11 @@
 //! each sink there; here one channel for the process, as between any two
 //! processes): its local roots' messages to their sinks go straight to the
 //! GPU process, and what Viz tells their clients comes back the same way.
-//! The browser makes it (`Link::channel_ends`) as the renderer starts, and
-//! gives the GPU process the end that attaches handles: it makes the
-//! regions the renderer draws its tiles into, and the renderer trusts it as
-//! a child does its host.
+//! The browser makes it (`Link::direct_channel`) as the renderer starts,
+//! and the regions the renderer draws its tiles into: the renderer has each
+//! to write, and the GPU process only to read. Neither of the two sends the
+//! other a handle, takes one from it, or trusts it with anything: a GPU
+//! process taken over has what the renderers draw, and no way into them.
 //!
 //! Viz takes a renderer's messages as the browser let the process
 //! ([`SinkGrant`](crate::viz::SinkGrant)), which the browser tells the GPU
@@ -40,16 +41,15 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-use ipc::channel_end::ChannelEnd;
 use ipc::core::channel::MAX_QUEUED_BYTES;
 use ipc::core::frame::HEADER_LEN;
 use ipc::core::region::MIN_REGION_LEN;
-use ipc::endpoint::{Config, LargeRegions, Link, Platform};
+use ipc::endpoint::{DirectChannel, DirectConfig, DirectEnd, LargeRegions, Limits, Link, Platform};
 use ipc::platform::Channel;
 use serde::{Deserialize, Serialize};
 
 use crate::MaxWireLen;
-use crate::control_channel::{SendError, to_browser, told};
+use crate::control_channel::{ChannelLink, SendError, send_over, to_browser, told};
 use crate::gpu_channel::ToClient;
 use crate::viz::{
     BeginFrameArgs, FrameSinkId, MAX_SHARED_IMAGE_BYTES, MAX_VIDEO_IMAGE_BYTES, ToSink,
@@ -106,6 +106,13 @@ pub const VIDEO_REGIONS: LargeRegions = LargeRegions {
     count: 3,
 };
 
+/// All of a renderer's: what the browser makes for its channel to the GPU
+/// process, as it asks for them, and what the renderer may wait for there.
+pub const REGIONS: Limits = Limits {
+    bytes: REGION_LIMIT,
+    large: Some(VIDEO_REGIONS),
+};
+
 const _: () = assert!(
     VIDEO_REGIONS.len.is_power_of_two() && VIDEO_REGIONS.len >= MIN_REGION_LEN,
     "a length regions are made at"
@@ -137,28 +144,16 @@ pub const TO_RENDERER_QUEUE_LIMIT: usize = MAX_WAITING_FOR_RENDERER
     + MAX_VIDEOS_WAITING_FOR_RENDERER * (HEADER_LEN + ToClient::MAX_WIRE_LEN);
 
 /// How the GPU process's end of a renderer's channel is made (`gpu`), and
-/// the renderer's. Only the GPU process attaches handles, so it makes the
-/// regions the renderer draws its tiles into and writes its videos'
-/// pictures into; what it sends a renderer is small, and goes in the
-/// message. Neither opens pipes to the other.
-pub const fn config(gpu: bool) -> Config {
-    Config {
+/// the renderer's, which writes the regions; what the GPU process sends a
+/// renderer is small, and goes in the message.
+pub const fn config(gpu: bool) -> DirectConfig {
+    DirectConfig {
         destinations: if gpu {
             to_gpu::COUNT
         } else {
             to_renderer::COUNT
         },
-        may_attach: gpu,
-        peer_may_attach: !gpu,
-        child_attaches_platform_handles: false,
-        peer_may_open_pipes: false,
-        region_limit: if gpu { 0 } else { REGION_LIMIT },
-        ring_limit: 0,
-        ring_spare: 0,
-        pulled_ring_limit: 0,
-        pulled_ring_spare: 0,
-        peer_region_limit: if gpu { REGION_LIMIT } else { 0 },
-        large_regions: Some(VIDEO_REGIONS),
+        regions: REGIONS,
         queue_limit: if gpu {
             TO_RENDERER_QUEUE_LIMIT
         } else {
@@ -179,7 +174,7 @@ pub enum FromBrowser {
     /// process says it has as many.
     /// @boundary size=fixed; auth=browser->renderer
     Channel {
-        end: ChannelEnd<Channel>,
+        end: DirectEnd<Channel>,
         grants: u64,
     },
     /// The browser has told Viz this many of what it lets the process do
@@ -193,6 +188,38 @@ pub enum FromBrowser {
     /// regions there for its tiles; no channel to a GPU process comes
     /// again.
     ViaBrowser,
+}
+
+/// A renderer's end of its new channel to the GPU process, which has the
+/// other (`VizSender::connect_renderer`): the browser's to give it.
+#[must_use = "the renderer has no channel to Viz till it is given its end"]
+pub struct RendererEnd {
+    pub(crate) renderer: ChannelLink,
+    pub(crate) end: DirectEnd<Channel>,
+    pub(crate) channel: DirectChannel,
+}
+
+impl RendererEnd {
+    /// Gives the renderer its end, the browser having told the GPU process
+    /// `grants` of the process's; then regions for a frame's worth of new
+    /// tiles, as it has on its channel to the browser with Viz threads of
+    /// the browser's. Fails if the renderer has gone.
+    pub fn give(self, grants: u64) -> Result<(), SendError> {
+        let Self {
+            renderer,
+            end,
+            channel,
+        } = self;
+        send_over(
+            &renderer,
+            crate::control_channel::to_renderer::VIZ,
+            &FromBrowser::Channel { end, grants },
+        )?;
+        for _ in 0..TILE_REGIONS {
+            renderer.grant_direct(channel, TILE_REGION_LEN);
+        }
+        Ok(())
+    }
 }
 
 /// A renderer process's way to Viz in the GPU process, which its threads
@@ -581,9 +608,10 @@ mod tests {
         fn gone(&mut self, _: Gone) {}
     }
 
-    struct RendererEnd;
+    /// What stands in for the renderer's IO thread, which heeds nothing.
+    struct Deaf;
 
-    impl Handler<Local> for RendererEnd {
+    impl Handler<Local> for Deaf {
         fn message(&mut self, _: Received<'_, Local>) -> Result<(), BadMessage> {
             Ok(())
         }
@@ -591,31 +619,64 @@ mod tests {
         fn gone(&mut self, _: Gone) {}
     }
 
+    /// What stands in for the browser, which made a renderer's channel to a
+    /// GPU process and makes its regions.
+    struct Browser {
+        renderer: local::Child,
+        channel: DirectChannel,
+    }
+
+    impl Browser {
+        /// Gives the channel a region the renderer didn't ask for.
+        fn grant(&self, len: usize) {
+            self.renderer.host().grant_direct(self.channel, len);
+        }
+    }
+
+    /// A renderer's end of a channel to what stands in for a GPU process,
+    /// where what comes is `gpu`'s, and the browser that made it.
+    fn made(gpu: impl Handler<Local> + Send + 'static) -> (Link<Local>, Browser) {
+        let (io, handle) = IoLoop::<Local>::new().unwrap();
+        std::thread::spawn(move || io.run());
+        let gpu_process = local::Child::new(&handle, None);
+        let renderer = local::Child::new(&handle, None);
+        let ends = renderer
+            .host()
+            .direct_channel(gpu_process.host(), REGIONS)
+            .unwrap();
+        let reader = gpu_process.given(ends.reader).unwrap();
+        let (_, gpu_endpoint) = reader.into_endpoint(config(true)).unwrap();
+        handle.serve(gpu_endpoint, gpu);
+        let writer = renderer.given(ends.writer).unwrap();
+        let (link, endpoint) = writer.into_endpoint(config(false)).unwrap();
+        handle.serve(endpoint, Deaf);
+        let browser = Browser {
+            renderer,
+            channel: ends.channel,
+        };
+        (link, browser)
+    }
+
     /// A renderer's way to Viz not yet connected, its end of a channel to
     /// what stands in for the GPU process, which reads what comes to
-    /// `read`, and that end's link.
+    /// `read`, and the browser that made the channel.
     fn channel() -> (
         VizChannel<Local>,
         Link<Local>,
         mpsc::Receiver<Read>,
-        Link<Local>,
+        Browser,
     ) {
-        let (renderer_link, read, gpu_link) = ends();
-        (VizChannel::new(), renderer_link, read, gpu_link)
+        let (renderer_link, read, browser) = ends();
+        (VizChannel::new(), renderer_link, read, browser)
     }
 
     /// The renderer's end of a channel to what stands in for a GPU
-    /// process, which reads what comes to `read`, and that end's link.
-    fn ends() -> (Link<Local>, mpsc::Receiver<Read>, Link<Local>) {
-        let (io, handle) = IoLoop::<Local>::new().unwrap();
-        std::thread::spawn(move || io.run());
-        let (gpu, renderer) = local::pair(None);
-        let (gpu_link, gpu_endpoint) = endpoint::endpoint(gpu, config(true));
-        let (renderer_link, renderer_endpoint) = endpoint::endpoint(renderer, config(false));
+    /// process, which reads what comes to `read`, and the browser that made
+    /// it.
+    fn ends() -> (Link<Local>, mpsc::Receiver<Read>, Browser) {
         let (told, read) = mpsc::channel();
-        handle.serve(gpu_endpoint, GpuEnd(told));
-        handle.serve(renderer_endpoint, RendererEnd);
-        (renderer_link, read, gpu_link)
+        let (link, browser) = made(GpuEnd(told));
+        (link, read, browser)
     }
 
     fn sink(needs: bool) -> ToSink {
@@ -649,7 +710,7 @@ mod tests {
 
     #[test]
     fn what_is_sent_before_the_channel_comes_waits_for_it() {
-        let (viz, link, read, _gpu) = channel();
+        let (viz, link, read, _browser) = channel();
         viz.send_sink(sink(true)).unwrap();
         viz.ack_retired(3).unwrap();
         assert_eq!(viz.waiting(), 2);
@@ -664,7 +725,7 @@ mod tests {
 
     #[test]
     fn what_is_sent_waits_till_the_gpu_process_has_the_grants_the_renderer_knows_of() {
-        let (viz, link, read, _gpu) = channel();
+        let (viz, link, read, _browser) = channel();
         let channel = viz.connect(link, 0);
         viz.grants_up_to(2);
         viz.send_sink(sink(true)).unwrap();
@@ -726,7 +787,7 @@ mod tests {
             endpoint::endpoint(renderer, crate::control_channel::config(false));
         let (told, read) = mpsc::channel();
         handle.serve(browser_endpoint, BrowserEnd(told));
-        handle.serve(renderer_endpoint, RendererEnd);
+        handle.serve(renderer_endpoint, Deaf);
         (renderer_link, read, browser_link)
     }
 
@@ -748,15 +809,8 @@ mod tests {
     /// The renderer's end of a channel to a GPU process's that tells
     /// `ended` once the channel is over.
     fn ends_noting_their_end() -> (Link<Local>, mpsc::Receiver<()>) {
-        let (io, handle) = IoLoop::<Local>::new().unwrap();
-        std::thread::spawn(move || io.run());
-        let (gpu, renderer) = local::pair(None);
-        let (_, gpu_endpoint) = endpoint::endpoint(gpu, config(true));
-        let (renderer_link, renderer_endpoint) = endpoint::endpoint(renderer, config(false));
         let (told, ended) = mpsc::channel();
-        handle.serve(gpu_endpoint, NotesItsEnd(told));
-        handle.serve(renderer_endpoint, RendererEnd);
-        (renderer_link, ended)
+        (made(NotesItsEnd(told)).0, ended)
     }
 
     /// Once no GPU process runs, what is sent goes by the channel to the
@@ -818,17 +872,13 @@ mod tests {
 
     #[test]
     fn a_region_is_waited_for_till_the_channel_comes() {
-        let (viz, link, _read, gpu) = channel();
-        gpu.grant_to_peer(TILE_REGION_LEN);
+        let (viz, link, _read, browser) = channel();
+        browser.grant(TILE_REGION_LEN);
         let answered = asked_for_a_region(&viz);
         viz.connect(link, 0);
         assert!(answer(&answered), "a region of the channel that came");
     }
 
-    /// The regions a renderer's tiles are drawn into and those its videos'
-    /// pictures are written into are apart, by either way to Viz: with all
-    /// of one taken there are those of the other, and one of either is
-    /// never waited for once one of its kind is let go.
     #[test]
     fn what_names_a_renderers_videos_takes_no_room_of_the_rest() {
         let longest = HEADER_LEN + ToClient::MAX_WIRE_LEN;
@@ -839,9 +889,13 @@ mod tests {
         assert!(limit >= MAX_WAITING_FOR_RENDERER * begin_frame + ten_seconds);
     }
 
+    /// The regions a renderer's tiles are drawn into and those its videos'
+    /// pictures are written into are apart, by either way to Viz: with all
+    /// of one taken there are those of the other, and one of either is
+    /// never waited for once one of its kind is let go.
     #[test]
     fn a_renderers_tiles_and_videos_leave_each_other_their_regions() {
-        let (direct, _read, _gpu) = ends();
+        let (direct, _read, _made) = ends();
         let (by_the_browser, _read, _browser) = browser_ends();
         for link in [direct, by_the_browser] {
             let tile = || link.wait_region(TILE_REGION_LEN).unwrap();
@@ -871,7 +925,7 @@ mod tests {
 
     #[test]
     fn once_the_channel_is_over_nothing_waits_till_another_comes() {
-        let (viz, link, read, _gpu) = channel();
+        let (viz, link, read, _browser) = channel();
         viz.grants_up_to(1);
         viz.send_sink(sink(true)).unwrap();
         let answered = asked_for_a_region(&viz);
@@ -897,7 +951,7 @@ mod tests {
 
     #[test]
     fn a_channel_in_place_of_another_counts_its_grants_again() {
-        let (viz, first, read_first, _gpu_first) = channel();
+        let (viz, first, read_first, _browser_first) = channel();
         let before = viz.connect(first, 0);
         viz.grants_up_to(5);
         viz.granted(before, 5);
@@ -908,7 +962,7 @@ mod tests {
         viz.grants_up_to(6);
         viz.send_sink(sink(true)).unwrap();
         assert_eq!(viz.waiting(), 1);
-        let (second, read_second, _gpu_second) = ends();
+        let (second, read_second, _browser_second) = ends();
         // The GPU process started again has three of the process's grants:
         // what is sent waits for all three, by the new channel's count,
         // after the latest ack, which the grants may retire sinks as of.
