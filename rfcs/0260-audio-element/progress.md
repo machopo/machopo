@@ -20,7 +20,7 @@
 | 2d 元素（`dom`、`dom_api`）：選 `src`、狀態、事件、`play()`、`pause()`、音量、不被回收 | 完成 | 2026-12-23 |
 | 2e 接起來（`renderer`）：發請求、元素和 player 之間、文件不在了時關掉 | 完成 | 2026-12-23 |
 | 2f autoplay：規則、Permissions Policy、同一個網站換頁、`--autoplay-policy` | 完成 | 2026-12-23 |
-| 2g WPT、情境、整段的檢查 | | |
+| 2g WPT、情境、整段的檢查 | 完成 | 2026-12-23 |
 | 3 拖曳和更多格式 | | |
 | 4 控制列和速度 | | |
 | 5 AAC、Opus | | |
@@ -412,7 +412,7 @@ own process  critical  40 ms    0.516   1.124   3.362      0 of   500      3.201
 
 - `cargo test` 都過：`renderer`（407）、`browser`（374+489）、`shell` 的 `devtools`（164）。
 - 頁面的 `<audio>` 從測試的伺服器到（假的）裝置都通，同一個 process 和自己的 process 的 renderer 各一次：事件的順序、聽到的長度和音量、播完時的位置。
-- **「不再下載了」要晚一點說**：檔案常常在 player 認出它之前就下載完了。照實說的話，元素先變成 `NETWORK_IDLE`，沒有人拿著的 `new Audio(url)` 在 `loadedmetadata` 之前就可能被回收。所以等到該有的都有了（`preload="metadata"` 是第一段聲音，其他的是 `HAVE_ENOUGH_DATA`）才說。
+- **「不再下載了」要晚一點說**：檔案常常在 player 認出它之前就下載完了。照實說的話，元素先變成 `NETWORK_IDLE`，沒有人拿著的 `new Audio(url)` 在 `loadedmetadata` 之前就可能被回收。所以等到該有的都有了（`HAVE_ENOUGH_DATA`）才說。
 - **不是 2xx 的回應當成沒有檔案**，不去看它的內容；DevTools 和 console 照其他請求一樣說。
 - 還沒播到的滿 2 MiB 就停止下載。Chromium 會取消請求、之後用 `Range` 接下去，那是第 3 段的；現在連線一直留著（`docs/limitations.md`）。
 - mutation：第一輪 65 條，漏掉 12 條，都補了測試（1 條是兩個地方寫了一樣的程式，合成一個）；第二輪加上 `browser` 和 DevTools 的測試，31 條，漏掉 3 條，也都補了測試，重跑都抓到。補的時候確認的一件事：最後一個 `<source>` 的 `error` 事件發生時，`networkState` 已經是 `NETWORK_NO_SOURCE`（和規範、Chrome 一樣），所以告訴元素之後要當場做一次 microtask checkpoint。
@@ -433,3 +433,21 @@ own process  critical  40 ms    0.516   1.124   3.362      0 of   500      3.201
   - 「錯誤頁不記得誰問的」：錯誤頁沒有東西會播，那一行是多餘的，拿掉了。
 - **WPT**：`permissions-policy`、`client-hints/permissions-policy`、`html/user-activation`、`content-security-policy/sandbox` 照預期；`the-iframe-element` 有 8 個和預期不同（彈出視窗和下載的 sandbox，7 個是原本標失敗、現在過了），用第 1 階段結束時的程式跑也是同樣這 8 個，是預期結果過期，和這一步無關。
 - `shell` 的 `a_signal_ends_machopo_as_closing_it_does` 在 `sh` 的背景工作（`( … ) &`）裡跑一定失敗：shell 讓背景工作忽略 SIGINT，而 machopo 啟動時就忽略的訊號照樣忽略。在前景跑就過。
+
+### 2g WPT、情境、整段的檢查
+
+2026-12-23，Linux。
+
+- **WPT 找到一個要改的**：預設的 `preload`（`metadata`）時，player 有了第一段聲音就停，元素停在 `HAVE_CURRENT_DATA`，`canplay`、`canplaythrough` 一直不發生。等它們才 `play()` 的頁面就永遠不會播。改成「本來就只要準備這麼多」時算 `HAVE_ENOUGH_DATA`。Chromium 也特地這樣做（`WebMediaPlayerImpl::OnPipelineSeeked`，讀到 metadata 就先停的時候），用 Fedora 的 Chromium 159 跑過，事件和順序一樣；Gecko 停止下載時也進到 `HAVE_ENOUGH_DATA`。`renderer` 裡為了兩種 `preload` 分開判斷的程式因此可以拿掉。
+- WPT 加了 64 個檔案（`tests/wpt/include.txt`），另外打開 13 個因為沒有 `<audio>` 停掉的 `mixed-content`（全過）。`<audio>` 自己的部分沒過、又不是等後面的段落的只有這幾個，Chromium 159 也一樣：
+  - `networkState_during_progress.html`：檔案一下就下載完時，`progress` 發生時已經是 `NETWORK_IDLE`。
+  - `currentSrc.html` 的 `<source src="data:,">`：照類型就跳過的 `<source>` 不算正在載入的。
+  - `getter.html`（`innerText`）的 `<audio style="display:block">abc`：沒有 `controls` 的 `<audio>` 照規範一律不顯示，`innerText` 就是 `textContent`。`layout` 有一個測試寫的是以前的樣子，2d 時沒跑到，這次改了。
+- 連跑 3 次結果一樣。`mixed-content`、`upgrade-insecure-requests`、`fetch`、`html/dom`、`resource-timing`、`html/rendering`、`selection`、`focus`、`compat`、`trusted-types`、`mimesniff` 也跑了，其他和預期不同的用第 1 階段結束時的程式跑也一樣，和 `<audio>` 無關。
+- 真的視窗的情境：`popup-blocker`、`permissions-policy` 過。`audio` 會出聲，留給人聽。
+- mutation：6 個（第一段聲音算不算夠、在播的要多少才夠、什麼時候說「不再下載了」），全部抓到，其中 4 個是測試等不到該有的狀態。
+- `test.py boundary` 84 個情境都照預期；`--explore 20` 的 20 個 seed 都過。
+- `test.py browser fuzz` 四個各 5 分鐘，沒有找到問題。
+- 第 2 段做完的整套（接在 1e 到 1h 在 Windows 上的改動之後）：`cargo test --workspace` 9,247 個都過，跳過 2 個；clippy、`media`、`ipc`、`audio`、`protocol` 在 macOS 和 Windows 的 target 上的 clippy、`sanity.py` 的各項、情境 `audio`、`permissions-policy`、`popup-blocker` 都過。
+- **不穩定的測試**：`site_per_process::a_renderer_process_tells_viz_the_epoch_it_acknowledged` 在很忙時偶爾失敗（24 個同時各跑 20 次，480 次有 3 次）。是假的 Viz 在 GPU process 重開時多送一個 `BeginFrame`，和聲音無關；`main` 上已經修好（`5ff56024`、`098b1b92`），這個 branch 接到 `main` 之後就有。
+- **還沒做**：聲音的 thread 提高優先權之後，真的在解碼時 40 ms 答得及不及，macOS 和 Windows 都還沒量。

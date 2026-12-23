@@ -246,9 +246,10 @@
 - `<audio>` 只播 MP3 和 WAV，其他的檔案當成載入失敗（`MEDIA_ERR_SRC_NOT_SUPPORTED`）。`<video>`、`<track>` 是沒有行為的 `HTMLElement`。
 - 沒有寫長度的 MP3（VBR、沒有 Xing 標頭）的 `duration` 是照開頭幾包猜的，讀到最後才改成對的（`durationchange`）。
 - `<audio>` 的檔案超過 2 MiB 還沒播到時停止下載，但是連線留著：暫停著的長檔案一直佔著同一個 host 的 6 個請求之一。
+- `preload` 是 `metadata`（預設）的 `<audio>` 有了第一段聲音就說 `HAVE_ENOUGH_DATA`（等 `canplay` 才播的頁面才會播，Chromium 也這樣做）：網路很慢時，`play()` 之後要等一下才有聲音，這段時間沒有 `waiting` 事件。
 - DevTools 的 `Network.getResponseBody` 拿不到 `<audio>` 的檔案：邊下載邊播，沒有留下整份。
 - `<audio>` 不能跳到別的位置：`seekable` 是空的，檔案的長度知道之後設 `currentTime` 沒有作用（之前設的 `currentTime` 讀得回來，也不會從那裡開始播）；播完了再 `play()` 不會從頭播。
-- `HTMLMediaElement` 沒有 `controls`、`loop`、`playbackRate`、`defaultPlaybackRate`、`preservesPitch`、`fastSeek()`、`srcObject`、`textTracks`、`audioTracks`、`videoTracks`、`addTextTrack()`、`captureStream()`、`setSinkId()`、`mediaKeys`。有 `controls` 屬性的 `<audio>` 不藏起來，但是沒有控制列，是一個 inline 的框，裡面的替代內容照樣顯示。
+- `HTMLMediaElement` 沒有 `controls`、`loading`（`loading=lazy` 的 `<audio>` 馬上載入）、`loop`、`playbackRate`、`defaultPlaybackRate`、`preservesPitch`、`fastSeek()`、`srcObject`、`textTracks`、`audioTracks`、`videoTracks`、`addTextTrack()`、`captureStream()`、`setSinkId()`、`mediaKeys`。有 `controls` 屬性的 `<audio>` 不藏起來，但是沒有控制列，是一個 inline 的框，裡面的替代內容照樣顯示。
 - `<audio>` 的成員只給 JS：`dom_wasm` 的 WIT 只有它的型別。
 
 ## Paint 和 raster

@@ -379,7 +379,11 @@ impl Shared {
         if all || ahead >= state.frames_in(START) {
             state.hold = false;
         }
-        let ready = if all || ahead >= state.frames_in(AHEAD_PAUSED) {
+        // All that is to be there before it plays is enough, though it be no
+        // more than its first sound: a page may wait for that to have it play
+        // (as in Chromium's `WebMediaPlayerImpl`, once it has suspended itself).
+        let enough = state.frames_in(AHEAD_PAUSED).min(state.enough());
+        let ready = if all || ahead >= enough {
             Ready::Enough
         } else if ahead >= state.frames_in(START) {
             Ready::Future

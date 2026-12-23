@@ -386,13 +386,13 @@ fn as_much_is_read_ahead_as_there_is_use_for() {
         at_rest(&threads);
         source.read_to() / tenth
     };
-    told.until(Ready::Current);
+    // Its first sound is as much as is to be there.
+    told.until(Ready::Enough);
     let first = tenths();
     assert!(first < 4, "{first}");
     assert!(told.has_none());
 
     player.set_preload(Preload::Auto);
-    told.until(Ready::Enough);
     let some = tenths();
     assert!((5..10).contains(&some), "{some}");
 
@@ -831,7 +831,7 @@ fn those_that_wait_for_a_thread_get_theirs_in_turn_those_that_play_first() {
         player_of(Arc::new(source), &threads, Preload::Metadata)
     };
     let (rested, _rested_speaker, told) = turn(9, 60_000);
-    told.until(Ready::Current);
+    told.until(Ready::Enough);
     at_rest(&threads);
     while turns.try_recv().is_ok() {}
 
@@ -847,7 +847,7 @@ fn those_that_wait_for_a_thread_get_theirs_in_turn_those_that_play_first() {
     let (blocked, _blocked_speaker, blocked_told) = blocked;
     drop(blocked);
     for (_, _, told) in &waiting {
-        told.until(Ready::Current);
+        told.until(Ready::Enough);
     }
     at_rest(&threads);
     let mut told: Vec<_> = turns.try_iter().collect();

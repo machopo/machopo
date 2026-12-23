@@ -1128,7 +1128,7 @@ fetch/security/
 
 # Fetch Metadata request headers (`Sec-Fetch-Site`, `-Mode`, `-Dest`, `-User`):
 # those files of `fetch/metadata/` that don't depend on `window.open`,
-# `document.open()`, SVG `<image>`, `<video>`/`<audio>`/`<form>`/`@font-face`/
+# `document.open()`, SVG `<image>`, `<video>`/`<form>`/`@font-face`/
 # `<link rel=preload>`, or `css-images`'s upstream timeout bug. The `.any.js`
 # files' service worker variants error, and `Sec-Fetch-Storage-Access` isn't
 # implemented.
@@ -1140,6 +1140,8 @@ fetch/metadata/style.https.sub.html
 fetch/metadata/worker.https.sub.html
 fetch/metadata/generated/fetch.https.sub.html
 fetch/metadata/generated/fetch.sub.html
+fetch/metadata/generated/element-audio.https.sub.html
+fetch/metadata/generated/element-audio.sub.html
 fetch/metadata/generated/element-iframe.https.sub.html
 fetch/metadata/generated/element-iframe.sub.html
 fetch/metadata/generated/element-img.https.sub.html
@@ -1244,6 +1246,74 @@ content-security-policy/navigation/
 content-security-policy/reporting/
 content-security-policy/reporting-api/
 content-security-policy/sandbox/
+
+# `<audio>`: the files that test it, most of them along with `<video>`, which
+# does nothing here, so that those time out once the audio's part is done.
+# Not those that wait for what `<audio>` hasn't: `loading=lazy`, `loop`,
+# `controls`, playback rates, `srcObject` and `MediaSource`.
+content-security-policy/media-src/media-src-7_2_2.sub.html
+editing/crashtests/deleteforward-from-before-meta-pre-line-container-containing-audio.html
+html/rendering/replaced-elements/embedded-content-rendering-rules/audio-without-controls.html
+html/semantics/embedded-content/media-elements/audio_volume_check.html
+html/semantics/embedded-content/media-elements/autoplay-supported-by-permissions-policy.html
+html/semantics/embedded-content/media-elements/crashtests/no-blocking-loads-gc-crash.html
+html/semantics/embedded-content/media-elements/error-codes/error.html
+html/semantics/embedded-content/media-elements/event_canplay.html
+html/semantics/embedded-content/media-elements/event_canplay_noautoplay.html
+html/semantics/embedded-content/media-elements/event_canplaythrough.html
+html/semantics/embedded-content/media-elements/event_canplaythrough_noautoplay.html
+html/semantics/embedded-content/media-elements/event_loadeddata.html
+html/semantics/embedded-content/media-elements/event_loadeddata_noautoplay.html
+html/semantics/embedded-content/media-elements/event_loadedmetadata.html
+html/semantics/embedded-content/media-elements/event_loadedmetadata_noautoplay.html
+html/semantics/embedded-content/media-elements/event_loadstart.html
+html/semantics/embedded-content/media-elements/event_loadstart_noautoplay.html
+html/semantics/embedded-content/media-elements/event_order_canplay_canplaythrough.html
+html/semantics/embedded-content/media-elements/event_order_canplay_playing.html
+html/semantics/embedded-content/media-elements/event_order_durationchange_resize_loadedmetadata.html
+html/semantics/embedded-content/media-elements/event_order_loadedmetadata_loadeddata.html
+html/semantics/embedded-content/media-elements/event_order_loadstart_progress.html
+html/semantics/embedded-content/media-elements/event_pause.html
+html/semantics/embedded-content/media-elements/event_pause_noautoplay.html
+html/semantics/embedded-content/media-elements/event_play.html
+html/semantics/embedded-content/media-elements/event_play_noautoplay.html
+html/semantics/embedded-content/media-elements/event_playing.html
+html/semantics/embedded-content/media-elements/event_playing_noautoplay.html
+html/semantics/embedded-content/media-elements/event_progress.html
+html/semantics/embedded-content/media-elements/event_progress_noautoplay.html
+html/semantics/embedded-content/media-elements/event_timeupdate.html
+html/semantics/embedded-content/media-elements/event_timeupdate_noautoplay.html
+html/semantics/embedded-content/media-elements/event_volumechange.html
+html/semantics/embedded-content/media-elements/historical.html
+html/semantics/embedded-content/media-elements/loading-the-media-resource/autoplay-overrides-preload.html
+html/semantics/embedded-content/media-elements/location-of-the-media-resource/currentSrc.html
+html/semantics/embedded-content/media-elements/networkState_during_loadstart.html
+html/semantics/embedded-content/media-elements/networkState_during_progress.html
+html/semantics/embedded-content/media-elements/networkState_initial.html
+html/semantics/embedded-content/media-elements/no-autoplay-audio-history-back-does-not-play.html
+html/semantics/embedded-content/media-elements/paused_false_during_play.html
+html/semantics/embedded-content/media-elements/paused_true_during_pause.html
+html/semantics/embedded-content/media-elements/preload_reflects_none_autoplay.html
+html/semantics/embedded-content/media-elements/ready-states/autoplay.html
+html/semantics/embedded-content/media-elements/readyState_during_canplay.html
+html/semantics/embedded-content/media-elements/readyState_during_canplaythrough.html
+html/semantics/embedded-content/media-elements/readyState_during_loadeddata.html
+html/semantics/embedded-content/media-elements/readyState_during_loadedmetadata.html
+html/semantics/embedded-content/media-elements/readyState_during_playing.html
+html/semantics/embedded-content/media-elements/readyState_initial.html
+html/semantics/embedded-content/media-elements/src_reflects_attribute_not_source_elements.html
+html/semantics/embedded-content/media-elements/user-interface/muted.html
+html/semantics/embedded-content/media-elements/volume_nonfinite.html
+html/semantics/embedded-content/media-elements/volumechange-ratechange-queue-task.html
+html/semantics/embedded-content/the-audio-element/audio-appendChild-to-inactive-document-crash.html
+html/semantics/embedded-content/the-audio-element/audio-play-in-inactive-document-crash.html
+html/semantics/embedded-content/the-audio-element/audio-with-replaced-after-pseudo-crash.html
+html/semantics/embedded-content/the-audio-element/audio_001.htm
+html/semantics/embedded-content/the-audio-element/audio_002.htm
+html/semantics/embedded-content/the-audio-element/audio_constructor.html
+html/semantics/embedded-content/the-object-element/object-ignored-in-media-element.html
+# What a file is told by, whatever its `Content-Type` says: MP3 and WAV pass.
+mimesniff/media/media-sniff.window.js
 
 # Subresource Integrity (W3C SRI): SHA-256 / SHA-384 / SHA-512 verification
 # for classic `<script>` and `<link rel="stylesheet">` (including alternate

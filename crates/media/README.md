@@ -42,7 +42,7 @@ while let Some(packet) = demuxer.next_packet()? {
 ## player 怎麼運作
 
 - **三條 thread 碰到同一個 player**：頁面的（播、暫停、問位置）、它的 `Media`（讀和解碼）、聲音的（拿走解好的、說什麼時候聽得到）。共用的狀態在一把鎖後面，讀檔案、解碼和叫 `ready` 時都不拿著它。
-- **`Media` thread 有事做才有**（`MediaThreads`）：先解好一些（在播的 2 秒，暫停中的 0.5 秒，`Preload::Metadata` 只要第一段），夠了就收掉，剩一半時再開。一個 renderer 最多 `MAX_MEDIA_THREADS` 條，超過的排隊，在播的先。
+- **`Media` thread 有事做才有**（`MediaThreads`）：先解好一些（在播的 2 秒，暫停中的 0.5 秒，`Preload::Metadata` 只要第一段，有了就說 `Ready::Enough`），夠了就收掉，剩一半時再開。一個 renderer 最多 `MAX_MEDIA_THREADS` 條，超過的排隊，在播的先。
 - **有 200 ms 才開始出聲**，中途斷掉之後也一樣，不然馬上又會斷。檔案已經到底時不用等。
 - **位置照輸出說的算**（`AudioClock`）：「第幾個 frame 在什麼時候出來」，前後的照取樣率推。它說的時候那個 frame 多半還沒出來，所以要能往前推。不超過給出去的，也不往回走。暫停時停在當下，聲音實際停的地方晚一點點，接著播時從那裡開始，不會重複也不會漏。
 - **暫停之後把輸出關掉**，要播時再開，所以開著的不會比在播的多。從中間開始的會淡入。

@@ -376,8 +376,13 @@ fn select_replaced_svg_and_shadow_dom() {
         None
     );
     assert_eq!(
-        rendered_of("<audio id=t style='display:block'>abc</audio>", "t").as_deref(),
+        rendered_of("<audio id=t controls>abc</audio>", "t").as_deref(),
         Some("")
+    );
+    // Without controls it has no box, whatever the page says.
+    assert_eq!(
+        rendered_of("<audio id=t style='display:block'>abc</audio>", "t"),
+        None
     );
     assert_eq!(
         rendered_of(

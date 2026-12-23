@@ -308,11 +308,7 @@ impl ElementPlayer {
 
     /// Whether there is as much as is to be there before it plays.
     fn has_what_it_loads_for(&self) -> bool {
-        let wanted = match self.preload.get() {
-            Preload::Metadata => Ready::Current,
-            Preload::Auto => Ready::Enough,
-        };
-        self.ready.get().is_some_and(|ready| ready >= wanted)
+        self.ready.get() == Some(Ready::Enough)
     }
 
     /// Chromium's codes, and the start of its messages (its
@@ -916,54 +912,47 @@ mod tests {
         }
     }
 
-    /// Of no more than was asked for: `preload="metadata"`'s element has no
-    /// more to come after its first sound.
     #[test]
     fn no_more_loads_is_told_after_what_there_is() {
         let duration = Some(1.0);
         let metadata = MediaEvent::Player(PlayerEvent::Metadata { duration });
         let event = |ready| MediaEvent::Player(PlayerEvent::Ready(ready));
         let nothing_more = MediaPlayerEvent::Loading(false);
-        for (preload, enough) in [
-            (MediaPreload::Metadata, Ready::Current),
-            (MediaPreload::Auto, Ready::Enough),
-        ] {
-            let main = Main::new();
-            let handle = main.player(1, preload);
-            let player = main.players.of(1).unwrap();
-            assert_eq!(player.events(MediaEvent::Loading(false)), []);
-            assert_eq!(player.events(metadata).len(), 1);
-            for before in [Ready::Current, Ready::Future] {
-                if before < enough {
-                    assert_eq!(player.events(event(before)).len(), 1);
-                }
-            }
-            let told = player.events(event(enough));
-            assert_eq!(told.len(), 2);
-            assert_eq!(told[1], nothing_more);
-            assert_eq!(player.events(event(enough)).len(), 1);
-            // It is to have more, which is there already.
-            handle.set_preload(MediaPreload::Auto);
-            assert_eq!(player.events(event(Ready::Future)).len(), 1);
-            assert_eq!(
-                player.events(MediaEvent::Loading(true)),
-                [MediaPlayerEvent::Loading(true)]
-            );
-            assert_eq!(player.events(MediaEvent::Loading(true)), []);
-            assert_eq!(player.events(MediaEvent::Loading(false)), []);
-            assert_eq!(player.events(event(Ready::Enough))[1], nothing_more);
+        let main = Main::new();
+        let _handle = main.player(1, MediaPreload::Auto);
+        let player = main.players.of(1).unwrap();
+        assert_eq!(player.events(MediaEvent::Loading(false)), []);
+        assert_eq!(player.events(metadata).len(), 1);
+        for before in [Ready::Current, Ready::Future] {
+            assert_eq!(player.events(event(before)).len(), 1);
         }
+        let told = player.events(event(Ready::Enough));
+        assert_eq!(told.len(), 2);
+        assert_eq!(told[1], nothing_more);
+        assert_eq!(player.events(event(Ready::Enough)).len(), 1);
+        // It has run out, and more comes.
+        assert_eq!(player.events(event(Ready::Current)).len(), 1);
+        assert_eq!(
+            player.events(MediaEvent::Loading(true)),
+            [MediaPlayerEvent::Loading(true)]
+        );
+        assert_eq!(player.events(MediaEvent::Loading(true)), []);
+        assert_eq!(player.events(MediaEvent::Loading(false)), []);
+        assert_eq!(player.events(event(Ready::Enough))[1], nothing_more);
     }
 
-    /// `preload="metadata"`'s element is asked to have all of its file there.
+    /// `preload="metadata"`'s element says so too, of its first sound: a page
+    /// may wait for `canplay` before it has it play.
     #[test]
-    fn more_is_there_once_it_is_wanted() {
+    fn with_only_its_first_sound_there_it_can_play() {
         let main = Main::new();
         let handle = main.player(1, MediaPreload::Metadata);
         let _file = main.respond_all(1, RATE);
-        main.until(&ready(MediaReadyState::CurrentData));
-        handle.set_preload(MediaPreload::Auto);
         main.until(&ready(MediaReadyState::EnoughData));
+        handle.play();
+        while handle.position() == 0.0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// Nobody hears it, and it takes its time all the same.

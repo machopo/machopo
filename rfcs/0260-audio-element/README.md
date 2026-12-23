@@ -200,7 +200,7 @@ F（[RFC 0259](../0259-ffmpeg-decoders/README.md)）的 crate 只做「一包壓
 - **`audio`**：混音、每一種聲道數混成雙聲道、轉取樣率、暫停、拖曳、答得太晚和不答、換裝置，都用假的裝置和手動往前走的時鐘，不等真的時間。
 - **元素**：事件的順序和狀態用 `dom_api` 的測試；整條路（元素到假的裝置收到的 PCM）用 `browser` 的整合測試，多 process 的也跑。
 - **邊界**：`bad_messages` 加上每一種新的壞訊息；額度的壓力測試；`net` 的 ORB。
-- **WPT**：`html/semantics/embedded-content/media-elements` 裡用到 `<audio>` 的約 57 個檔案（2026-12-22 用 grep 數的，`details.md` 的「WPT」），加上 `content-security-policy/media-src`、`mixed-content`、`fetch/orb` 裡相關的。
+- **WPT**：`html/semantics/embedded-content/media-elements` 裡用到 `<audio>` 的檔案，加上 `content-security-policy/media-src`、`mixed-content`、`fetch/metadata`、`mimesniff/media` 裡相關的（`details.md` 的「WPT」）。
 - **手動**：真的出聲、換裝置、拔耳機、睡眠再醒來，三個平台各一次；記進 `docs/test-gaps.md`。
 - 情境和 `about:demo`：控制列、播放、拖曳。
 - 不排 Speedometer：沒有媒體元素的頁面不經過任何新的程式。
