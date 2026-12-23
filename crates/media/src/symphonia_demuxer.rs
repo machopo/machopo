@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, OnceLock};
 
+use protocol::audio::MAX_CHANNELS;
 use symphonia::core::codecs::CodecParameters;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
@@ -13,7 +14,7 @@ use symphonia::core::units::TimeBase;
 
 use crate::audio::{AudioConfig, AudioTrack, Demuxer, Packet};
 use crate::symphonia_decoder::codec_of;
-use crate::{DataSource, Error, MAX_CHANNELS, ReadError, or_malformed};
+use crate::{DataSource, Error, ReadError, or_malformed};
 
 /// The packets a track's length is guessed by, if the file doesn't say it.
 const GUESSED_BY: usize = 16;
@@ -28,8 +29,8 @@ pub(crate) struct SymphoniaDemuxer {
 }
 
 impl SymphoniaDemuxer {
-    pub(crate) fn open(mut source: Box<dyn DataSource>) -> Result<Self, Error> {
-        let (start, head) = skip_id3(&mut *source).map_err(Error::Read)?;
+    pub(crate) fn open(source: Arc<dyn DataSource>) -> Result<Self, Error> {
+        let (start, head) = skip_id3(&*source).map_err(Error::Read)?;
         let bytes = source.byte_len().map(|len| len.saturating_sub(start));
         let failure = Failure::default();
         let stream = Stream {
@@ -179,7 +180,7 @@ const ID3_HEADER: usize = 10;
 /// Reads past the ID3v2 tags at the start of `source`: titles and pictures,
 /// which nothing here has a use for, so nothing is to go wrong in them either.
 /// Where they end, and what was read from there on.
-fn skip_id3(source: &mut dyn DataSource) -> Result<(u64, Vec<u8>), ReadError> {
+fn skip_id3(source: &dyn DataSource) -> Result<(u64, Vec<u8>), ReadError> {
     let mut start = 0_u64;
     loop {
         let mut head = [0; ID3_HEADER];
@@ -227,7 +228,7 @@ fn id3_len(head: &[u8; ID3_HEADER]) -> Option<u64> {
 
 /// A source, as Symphonia reads one: from the start of the file's sound on.
 struct Stream {
-    source: Box<dyn DataSource>,
+    source: Arc<dyn DataSource>,
     /// What was read of it already.
     head: Vec<u8>,
     position: u64,

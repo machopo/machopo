@@ -32,6 +32,7 @@ style.workspace = true
 computed_style.workspace = true
 html.workspace = true
 ipc.workspace = true
+media.workspace = true
 # A `<link>`'s `media`, matched as its sheet starts loading, its sheet
 # parsed, the base URL a document's sheets resolve against, an SVG path's
 # data (`render_thread::documents`, `frame_view`).

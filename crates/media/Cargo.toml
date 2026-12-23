@@ -15,4 +15,9 @@ doctest = false
 workspace = true
 
 [dependencies]
+base.workspace = true
+# The clock that says when sound is heard, and what the way out for sound takes.
+ipc.workspace = true
+protocol.workspace = true
 symphonia.workspace = true
+tracing.workspace = true

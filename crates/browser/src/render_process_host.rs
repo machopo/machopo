@@ -8690,15 +8690,15 @@ pub(crate) mod tests {
     }
 
     /// Sound that never ends, and what becomes of it.
-    struct Steady(std::sync::mpsc::Sender<renderer::AudioEvent>);
+    struct Steady(std::sync::mpsc::Sender<media::AudioEvent>);
 
-    impl renderer::AudioSource for Steady {
-        fn render(&self, frames: u32, samples: &mut Vec<f32>) -> renderer::Rendered {
+    impl media::AudioSource for Steady {
+        fn render(&self, _: u32, frames: u32, samples: &mut Vec<f32>) -> media::Rendered {
             samples.resize(frames as usize, 0.5);
-            renderer::Rendered::All
+            media::Rendered::All
         }
 
-        fn event(&self, event: renderer::AudioEvent) {
+        fn event(&self, event: media::AudioEvent) {
             let _ = self.0.send(event);
         }
     }
@@ -8725,12 +8725,12 @@ pub(crate) mod tests {
             channels: 1,
         };
         let stream = output.open(format, Arc::new(Steady(events))).unwrap();
-        assert!(stream.play());
+        assert!(media::AudioSink::play(&stream));
         host.on_message(from_renderer.try_recv().unwrap());
         heard.recv().unwrap();
         assert!(matches!(
             becomes.recv(),
-            Ok(renderer::AudioEvent::Playing { frame: 0, .. })
+            Ok(media::AudioEvent::Playing { frame: 0, .. })
         ));
         assert_eq!(host.budget.playing_sounds.used(), 1);
         // It isn't the main thread's, nor the UI thread's.
@@ -8757,9 +8757,9 @@ pub(crate) mod tests {
             channels: 1,
         };
         let stream = output.open(format, Arc::new(Steady(events))).unwrap();
-        assert!(stream.play());
+        assert!(media::AudioSink::play(&stream));
         host.on_message(from_renderer.try_recv().unwrap());
-        assert_eq!(becomes.try_recv(), Ok(renderer::AudioEvent::NoRoom));
+        assert_eq!(becomes.try_recv(), Ok(media::AudioEvent::NoRoom));
         assert!(forwarded.try_recv().is_err());
     }
 

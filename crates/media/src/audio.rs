@@ -42,7 +42,7 @@ pub struct AudioConfig {
     pub codec: AudioCodec,
     /// Not 0.
     pub sample_rate: u32,
-    /// 1 to [`MAX_CHANNELS`](crate::MAX_CHANNELS).
+    /// 1 to [`MAX_CHANNELS`](protocol::audio::MAX_CHANNELS).
     pub channels: u8,
 }
 

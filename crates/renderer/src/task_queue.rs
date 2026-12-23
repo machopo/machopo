@@ -1974,12 +1974,12 @@ mod tests {
     /// thread does.
     #[test]
     fn the_channel_for_sound_goes_to_the_audio_output_not_the_main_thread() {
-        struct Silence(std::sync::mpsc::Sender<crate::AudioEvent>);
-        impl crate::AudioSource for Silence {
-            fn render(&self, _: u32, _: &mut Vec<f32>) -> crate::Rendered {
-                crate::Rendered::NotYet
+        struct Silence(std::sync::mpsc::Sender<media::AudioEvent>);
+        impl media::AudioSource for Silence {
+            fn render(&self, _: u32, _: u32, _: &mut Vec<f32>) -> media::Rendered {
+                media::Rendered::NotYet
             }
-            fn event(&self, event: crate::AudioEvent) {
+            fn event(&self, event: media::AudioEvent) {
                 self.0.send(event).unwrap();
             }
         }
@@ -1997,10 +1997,10 @@ mod tests {
             channels: 2,
         };
         let stream = output.open(format, Arc::new(Silence(hears))).unwrap();
-        assert!(stream.play());
+        assert!(media::AudioSink::play(&stream));
         assert!(from_renderer.try_recv().is_ok());
         sender.send(None, channel(None)).unwrap();
-        assert_eq!(heard.try_recv(), Ok(crate::AudioEvent::NoRoom));
+        assert_eq!(heard.try_recv(), Ok(media::AudioEvent::NoRoom));
         assert!(!receiver.scheduler.has_task(TaskQueues::ALL));
     }
 

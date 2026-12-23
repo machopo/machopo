@@ -1,22 +1,27 @@
 //! Where a file's bytes come from.
 
 /// A file's bytes, as they come (Chromium's `media::DataSource`).
-// `Sync` is what Symphonia asks of what it reads; one thread has it at a time.
+///
+/// The thread that plays the file reads it; whoever has it played ends that
+/// thread's wait, so it is shared by the two.
 pub trait DataSource: Send + Sync {
     /// The bytes from `position` on: at least one, waiting for it if it hasn't
     /// come, and at most as many as `buffer` holds. None (0) at the file's end.
     /// It is asked for them in order, each read starting where the last ended.
     /// Once it has failed, it fails for good.
-    fn read(&mut self, position: u64, buffer: &mut [u8]) -> Result<usize, ReadError>;
+    fn read(&self, position: u64, buffer: &mut [u8]) -> Result<usize, ReadError>;
 
     /// How long the file is, if that is known before it has all come.
     fn byte_len(&self) -> Option<u64>;
+
+    /// Nobody wants it any more: a read that waits, and each one after, fails.
+    fn abort(&self);
 }
 
 /// Why no more of a file comes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadError {
-    /// It isn't wanted any more: whoever has the source ended the wait.
+    /// It isn't wanted any more.
     Aborted,
     /// It broke off.
     Network,

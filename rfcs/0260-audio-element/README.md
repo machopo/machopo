@@ -81,7 +81,7 @@ machopo 的使用者看到的：分頁切到背景照樣播；換預設的喇叭
 
 | Thread | 在哪裡 | 做什麼 |
 | --- | --- | --- |
-| `Media` | renderer，有事做的元素一條，最多 128 條 | 讀資料（可以停下來等網路）、拆檔案、解碼，解好的先放著。暫停中、前面夠了、播完時收掉（已決定的事項第 16 條） |
+| `Media` | renderer，有事做的元素一條，最多 128 條 | 讀資料（可以停下來等網路）、拆檔案、解碼，解好的先放著。暫停中、前面夠了、播完時收掉（已決定的事項第 16 條）。沒有人聽得到的（輸出沒有位置）在播的時候留著，由它算時間 |
 | `AudioDeviceThread` | renderer，整個一條，有人要播時才建 | 讀聲音的通道，Browser 要時當場從解好的 PCM 拿一段給它。不碰 main thread，JS 卡住時照樣答 |
 | `AudioOutputDevice` | Browser，整個一條，有人要播時才建 | 時間到了就向每條 stream 要 PCM、轉取樣率、混音，寫進給系統的 ring |
 | `AudioIOThread` | Browser，整個一條，同時建 | 檢查 renderer 答的，放到那條 stream |

@@ -1,32 +1,6 @@
 use media::{AudioCodec, Error};
 
-use crate::files::{File, decode};
-
-fn chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
-    let mut chunk = id.to_vec();
-    chunk.extend((body.len() as u32).to_le_bytes());
-    chunk.extend(body);
-    if body.len() % 2 == 1 {
-        chunk.push(0);
-    }
-    chunk
-}
-
-fn format(tag: u16, channels: u16, sample_rate: u32, bits: u16) -> Vec<u8> {
-    let frame = channels * bits.div_ceil(8);
-    let mut format = Vec::new();
-    format.extend(tag.to_le_bytes());
-    format.extend(channels.to_le_bytes());
-    format.extend(sample_rate.to_le_bytes());
-    format.extend((sample_rate * u32::from(frame)).to_le_bytes());
-    format.extend(frame.to_le_bytes());
-    format.extend(bits.to_le_bytes());
-    if tag != 1 {
-        // How much more there is.
-        format.extend([0, 0]);
-    }
-    chunk(b"fmt ", &format)
-}
+use crate::files::{File, chunk, decode, format, riff, s16};
 
 /// A format as what has more than two channels is to have it, with which
 /// speakers they are for, and what the samples are.
@@ -40,20 +14,6 @@ fn extensible(tag: u16, channels: u16, speakers: u32, bits: u16) -> Vec<u8> {
     chunk.extend(tag.to_le_bytes());
     chunk.extend(b"\0\0\0\0\x10\0\x80\0\0\xaa\0\x38\x9b\x71");
     chunk
-}
-
-fn riff(chunks: &[Vec<u8>]) -> Vec<u8> {
-    let mut body = b"WAVE".to_vec();
-    body.extend(chunks.concat());
-    chunk(b"RIFF", &body)
-}
-
-/// What `values` are as samples of 16 bits.
-fn s16(values: &[i16]) -> Vec<u8> {
-    values
-        .iter()
-        .flat_map(|value| value.to_le_bytes())
-        .collect()
 }
 
 #[test]

@@ -14,8 +14,8 @@
 | 1f `protocol` 的訊息；`audio` crate：混音、聲道、取樣率、假的裝置、時鐘 | 完成 | 2026-12-23 |
 | 1g `audio` 的 `cpal` 裝置：重開、換裝置、睡眠 | Windows、macOS 完成；Linux 完成，拔耳機和睡眠還要手動試 | |
 | 1h 接起來：renderer 的聲音的 thread、`browser`、上限、`--disable-audio-output`、提高優先權（Windows、macOS） | 完成（提高優先權之後，忙的 thread 是核心的三倍時也來得及：Windows 96 條、macOS 30 條） | 2026-12-23 |
-| 2a `media` crate：資料來源、拆檔案和解碼的介面、Symphonia 的 MP3 和 WAV、`canPlayType` 的表 | 完成 | |
-| 2b `media` 的 player：`Media` thread（上限、排隊、收掉）、解好的先放著、交給聲音輸出、時鐘、播完 | | |
+| 2a `media` crate：資料來源、拆檔案和解碼的介面、Symphonia 的 MP3 和 WAV、`canPlayType` 的表 | 完成 | 2026-12-23 |
+| 2b `media` 的 player：`Media` thread（上限、排隊、收掉）、解好的先放著、交給聲音輸出、時鐘、播完 | 完成 | 2026-12-23 |
 | 2c 請求：`audio` 的 destination、CSP 的 `media-src`、Mixed Content、不壓縮、`Sec-Fetch-Dest` | | |
 | 2d 元素（`dom`、`dom_api`）：選 `src`、狀態、事件、`play()`、`pause()`、音量、不被回收 | | |
 | 2e 接起來（`renderer`）：發請求、元素和 player 之間、文件不在了時關掉 | | |
@@ -33,6 +33,7 @@
 | Browser：接上 renderer、它結束、壞的請求、名額、要第二次 | `cargo test -p browser --lib -- audio_service sound a_renderer_in_this_process_plays a_renderer_there_is budgets` |
 | 真的 renderer process 播的聲音從 Browser 的裝置出來 | `cargo test -p browser --test it audio_output` |
 | 拆檔案和解碼：和 `ffmpeg` 解出來的一樣、長度、標籤、一次只來一點、斷線、壞的檔案、`canPlayType` 的表 | `cargo test -p media` |
+| player：播、暫停、接著播、聲音不夠時等、播完、沒有人聽得到、排隊和上限、關掉時全部放手 | `cargo test -p media --test it player`；`cargo test -p media --lib` |
 | 原型的四個條件 | `prototype/README.md` 的指令，三個平台 |
 | 混音、每一種聲道數、轉取樣率、暫停、拖曳、音量、答得太晚、名額、壞的請求 | `cargo test -p audio`；`cargo test -p protocol --lib audio` |
 | 真的裝置：開、時間、換裝置、沒有裝置、伺服器斷線、睡眠 | `cargo run -p audio --example play -- 60 0.02`，三個平台；邊放邊換預設的裝置、拔耳機、睡眠（`crates/audio/README.md` 的「測試」） |
@@ -367,3 +368,15 @@ own process  critical  40 ms    0.516   1.124   3.362      0 of   500      3.201
 - **速度**（release，Linux 的筆電）：5 分鐘、44.1 kHz、立體聲的 MP3 解 0.19 秒（約 1,500 倍），WAV 0.04 秒；打開一個檔案約 20 微秒。
 - **壞的檔案**：改掉幾個位元組的 72 萬個檔案（release），直接給解碼器的 3,300 萬包（開著溢位檢查），沒有卡住，解碼器沒有 panic。開著溢位檢查時，WAV 的聲道數很大會讓 Symphonia 的乘法 panic，接住了；release 裡沒有。
 - mutation：51 條，49 條抓到（1 條是測試卡住）。1 條等價，1 條測不到，都記在 `docs/test-gaps.md`。第一次跑漏掉 17 條：4 條是多餘的程式，刪掉了（播完時再看一次來源有沒有失敗、失敗後不再問來源、關掉 Symphonia 自己的裁剪），其餘除了上面那兩條都補了測試。
+
+### 2b `media` 的 player
+
+2026-12-23，Linux。
+
+- `cargo test -p media` 64 個都過；player 的 32 個同時跑 24 份、共 240 次，沒有失敗。clippy 在三個平台的 target 都過，macOS 和 Windows 上還沒跑。
+- **`AudioSource`、`AudioEvent`、`Rendered` 從 `renderer` 搬到 `media`**，加上 `AudioSink` 和 `AudioSinkFactory`；`renderer` 的 `AudioOutput`、`AudioStream` 實作它們。`render` 多說一個「是第幾次清掉之後的」：答到一半被清掉時，來源不會把舊的聲音當成新的給。
+- **測試找到的兩個錯**，都改了：
+  - 輸出說的時間多半還沒到（要經過裝置的延遲），原來把那個 frame 當成現在就在播，更正時位置會提早跳過去、再停著等。改成也能往前推。
+  - 沒有人聽得到、檔案又停下來等網路時，沒有人發現聲音用完了，資料來了之後位置會跳過那段時間。改成問位置和讀完一段時都檢查。
+- mutation：136 條全部抓到（40 條是測試卡住）。第一次跑 134 條漏掉 44 條：有幾處是多餘的程式，刪掉了（叫醒在算時間的 thread、重複的狀態檢查），其餘補了測試。
+- 測試自己的競態修了三個：問位置時別的 thread 可能剛算過更晚的、排隊的順序要等第一個真的在讀了才算、比較時間時小數的誤差。

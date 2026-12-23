@@ -10,11 +10,12 @@ use browser::{AudioService, BadMessageReason};
 use ipc::core::frame::BadMessage;
 use ipc::endpoint::{self, Handler, IoLoop, Received};
 use ipc::platform::Channel;
+use media::{AudioEvent, AudioSink, AudioSource, Rendered};
 use protocol::BoundedBigBuffer;
 use protocol::audio::{AudioFormat, AudioHostRequest, AudioStreamId, StopReason};
 use protocol::control_channel::{BrowserSender, ChannelLink, config, to_browser, to_renderer};
 use protocol::renderer::{RendererHostMsg, RendererMsg, Routed};
-use renderer::{AudioEvent, AudioOutput, AudioSource, Rendered};
+use renderer::AudioOutput;
 
 use crate::navigation::{TIMEOUT, in_memory, tab_launched};
 use crate::renderer_process::{bad_message_of, launching};
@@ -37,7 +38,7 @@ const FRAMES: u32 = 9_600;
 struct Short(std::sync::Mutex<u32>);
 
 impl AudioSource for Short {
-    fn render(&self, frames: u32, samples: &mut Vec<f32>) -> Rendered {
+    fn render(&self, _: u32, frames: u32, samples: &mut Vec<f32>) -> Rendered {
         let mut left = self.0.lock().unwrap();
         let renders = frames.min(*left);
         *left -= renders;

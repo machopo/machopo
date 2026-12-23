@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use media::{AudioCodec, AudioConfig, Error};
 
 use crate::files::{Decoded, File, data, decode};
@@ -151,7 +153,7 @@ fn what_only_looks_like_a_tag_is_none() {
 
 #[test]
 fn a_decoder_of_something_else_says_so() {
-    let mut demuxer = media::open(Box::new(File::new(data("mono.mp3")))).unwrap();
+    let mut demuxer = media::open(Arc::new(File::new(data("mono.mp3")))).unwrap();
     let config = demuxer.audio().config;
     demuxer.next_packet().unwrap().unwrap();
     let packet = demuxer.next_packet().unwrap().unwrap();

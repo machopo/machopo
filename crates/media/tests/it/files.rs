@@ -1,6 +1,8 @@
 //! Files for the tests, and what they are decoded to.
 
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use media::{AudioTrack, DataSource, Error, ReadError};
 
@@ -12,7 +14,6 @@ pub(crate) fn data(name: &str) -> Vec<u8> {
 }
 
 /// A file that comes a piece at a time.
-#[derive(Clone)]
 pub(crate) struct File {
     pub(crate) bytes: Vec<u8>,
     /// The most bytes a read gives.
@@ -20,7 +21,7 @@ pub(crate) struct File {
     pub(crate) says_len: bool,
     /// Where it breaks off.
     pub(crate) fails: Option<(u64, ReadError)>,
-    next: u64,
+    next: AtomicU64,
 }
 
 impl File {
@@ -30,14 +31,14 @@ impl File {
             piece: usize::MAX,
             says_len: true,
             fails: None,
-            next: 0,
+            next: AtomicU64::new(0),
         }
     }
 }
 
 impl DataSource for File {
-    fn read(&mut self, position: u64, buffer: &mut [u8]) -> Result<usize, ReadError> {
-        assert_eq!(position, self.next, "out of order");
+    fn read(&self, position: u64, buffer: &mut [u8]) -> Result<usize, ReadError> {
+        assert_eq!(position, self.next.load(Ordering::Relaxed), "out of order");
         assert!(!buffer.is_empty());
         let mut most = buffer.len().min(self.piece);
         if let Some((at, error)) = self.fails {
@@ -49,13 +50,15 @@ impl DataSource for File {
         let rest = &self.bytes[(position as usize).min(self.bytes.len())..];
         let read = most.min(rest.len());
         buffer[..read].copy_from_slice(&rest[..read]);
-        self.next += read as u64;
+        self.next.store(position + read as u64, Ordering::Relaxed);
         Ok(read)
     }
 
     fn byte_len(&self) -> Option<u64> {
         self.says_len.then_some(self.bytes.len() as u64)
     }
+
+    fn abort(&self) {}
 }
 
 pub(crate) struct Decoded {
@@ -76,7 +79,7 @@ impl Decoded {
 
 /// All there is in `file`.
 pub(crate) fn decode(file: File) -> Result<Decoded, Error> {
-    let mut demuxer = media::open(Box::new(file))?;
+    let mut demuxer = media::open(Arc::new(file))?;
     let track = demuxer.audio();
     let channels = usize::from(track.config.channels);
     let mut decoder = media::audio_decoder(track.config)?;
@@ -111,4 +114,50 @@ pub(crate) fn decode(file: File) -> Result<Decoded, Error> {
         }
     }
     Ok(decoded)
+}
+
+pub(crate) fn chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut chunk = id.to_vec();
+    chunk.extend((body.len() as u32).to_le_bytes());
+    chunk.extend(body);
+    if body.len() % 2 == 1 {
+        chunk.push(0);
+    }
+    chunk
+}
+
+pub(crate) fn format(tag: u16, channels: u16, sample_rate: u32, bits: u16) -> Vec<u8> {
+    let frame = channels * bits.div_ceil(8);
+    let mut format = Vec::new();
+    format.extend(tag.to_le_bytes());
+    format.extend(channels.to_le_bytes());
+    format.extend(sample_rate.to_le_bytes());
+    format.extend((sample_rate * u32::from(frame)).to_le_bytes());
+    format.extend(frame.to_le_bytes());
+    format.extend(bits.to_le_bytes());
+    if tag != 1 {
+        // How much more there is.
+        format.extend([0, 0]);
+    }
+    chunk(b"fmt ", &format)
+}
+
+pub(crate) fn riff(chunks: &[Vec<u8>]) -> Vec<u8> {
+    let mut body = b"WAVE".to_vec();
+    body.extend(chunks.concat());
+    chunk(b"RIFF", &body)
+}
+
+/// What `values` are as samples of 16 bits.
+pub(crate) fn s16(values: &[i16]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
+}
+
+/// One channel at `rate`, whose samples are 0, 1, 2... of 32,768.
+pub(crate) fn counting(rate: u32, frames: u32) -> Vec<u8> {
+    let values: Vec<i16> = (0..frames).map(|frame| frame as i16).collect();
+    riff(&[format(1, 1, rate, 16), chunk(b"data", &s16(&values))])
 }

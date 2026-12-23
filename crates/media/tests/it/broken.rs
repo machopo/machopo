@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use media::mime::{CanPlay, can_play_type};
 use media::{DataSource, Error, ReadError};
 
@@ -32,7 +34,7 @@ fn a_source_that_fails_is_not_taken_for_the_file() {
 struct Panics(File);
 
 impl DataSource for Panics {
-    fn read(&mut self, position: u64, buffer: &mut [u8]) -> Result<usize, ReadError> {
+    fn read(&self, position: u64, buffer: &mut [u8]) -> Result<usize, ReadError> {
         assert!(position < 100_000, "a panic, for the test");
         self.0.read(position, buffer)
     }
@@ -40,13 +42,15 @@ impl DataSource for Panics {
     fn byte_len(&self) -> Option<u64> {
         self.0.byte_len()
     }
+
+    fn abort(&self) {}
 }
 
 #[test]
 fn a_panic_is_an_error() {
     let mut file = File::new(data("no-xing.mp3").repeat(60));
     file.piece = 1_000;
-    let mut demuxer = media::open(Box::new(Panics(file))).unwrap();
+    let mut demuxer = media::open(Arc::new(Panics(file))).unwrap();
     let mut packets = 0;
     let end = loop {
         match demuxer.next_packet() {

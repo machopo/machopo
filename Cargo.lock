@@ -610,6 +610,7 @@ dependencies = [
  "gfx",
  "indexed_db",
  "ipc",
+ "media",
  "net",
  "os_crypt",
  "protocol",
@@ -3310,7 +3311,11 @@ dependencies = [
 name = "media"
 version = "0.0.1"
 dependencies = [
+ "base",
+ "ipc",
+ "protocol",
  "symphonia",
+ "tracing",
 ]
 
 [[package]]
@@ -4947,6 +4952,7 @@ dependencies = [
  "html",
  "ipc",
  "layout",
+ "media",
  "paint",
  "protocol",
  "raster",

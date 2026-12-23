@@ -8,10 +8,13 @@
 //!   file is.
 //! - [`AudioDecoder`]: turns packets into samples. [`audio_decoder`] makes the
 //!   one for a codec.
+//! - [`AudioSink`]: where the sound goes, and what says when it is heard.
+//! - [`Player`]: plays a file: has it read and decoded ahead, gives its sink
+//!   what that asks for, and knows where it is.
 //! - [`mime`]: which types can be played, for `canPlayType()`.
 //!
-//! All of it blocks: a source waits for bytes that haven't come. So it runs on
-//! a thread of its own for each file.
+//! Reading blocks: a source waits for bytes that haven't come. So a player does
+//! it on a thread of its own ([`MediaThreads`]).
 
 #![cfg_attr(
     test,
@@ -25,18 +28,25 @@
 )]
 
 mod audio;
+mod audio_clock;
+mod audio_sink;
 mod data_source;
+mod decoded_audio;
+mod media_threads;
 pub mod mime;
+mod player;
 mod symphonia_decoder;
 mod symphonia_demuxer;
+mod track_reader;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 
 pub use audio::{AudioBuffer, AudioCodec, AudioConfig, AudioDecoder, AudioTrack, Demuxer, Packet};
+pub use audio_sink::{AudioEvent, AudioSink, AudioSinkFactory, AudioSource, Rendered};
 pub use data_source::{DataSource, ReadError};
-
-/// The most channels a track may have: as many as a sound output takes.
-pub const MAX_CHANNELS: u8 = 8;
+pub use media_threads::{MAX_MEDIA_THREADS, MediaThreads};
+pub use player::{Player, PlayerClient, PlayerEvent, Preload, Ready};
 
 /// Why a file can't be played, or no further.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,7 +61,7 @@ pub enum Error {
 
 /// Finds out what file `source` has, by what is in it, and reads as far as its
 /// first sound.
-pub fn open(source: Box<dyn DataSource>) -> Result<Box<dyn Demuxer>, Error> {
+pub fn open(source: Arc<dyn DataSource>) -> Result<Box<dyn Demuxer>, Error> {
     let demuxer = or_malformed(|| symphonia_demuxer::SymphoniaDemuxer::open(source))?;
     Ok(Box::new(demuxer))
 }

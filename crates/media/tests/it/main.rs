@@ -11,4 +11,6 @@
 mod broken;
 mod files;
 mod mp3;
+mod player;
+mod speaker;
 mod wav;

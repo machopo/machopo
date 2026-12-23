@@ -11,76 +11,19 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use ipc::TimeTicks;
 use ipc::channel_end::ChannelEnd;
 use ipc::core::channel::Gone;
 use ipc::core::frame::BadMessage;
 use ipc::endpoint::{self, Handler, IoLoop, LoopHandle, Received};
 use ipc::platform::Channel;
+use media::{AudioEvent, AudioSink, AudioSinkFactory, AudioSource, Rendered};
 use protocol::BoundedBigBuffer;
 use protocol::audio::{
     AudioClientEvent, AudioFormat, AudioHostRequest, AudioStreamId, MAX_OPEN_STREAMS, SAMPLE_BYTES,
-    StopReason, TO_BROWSER, config,
+    TO_BROWSER, config,
 };
 use protocol::control_channel::{BrowserSender, ChannelLink, SendError, send_over};
 use protocol::renderer::RendererHostMsg;
-
-/// Where a stream's sound comes from, and who hears what becomes of it
-/// (Chromium's `media::AudioRendererSink::RenderCallback`).
-///
-/// Called on the audio thread, or on the one that calls
-/// [`AudioStream::ready`], and never with a lock of this module's held: a
-/// source may keep a lock of its own as it calls its [`AudioStream`] (all but
-/// `ready`), which is how what it does and what the stream does are one step
-/// to whoever renders.
-pub trait AudioSource: Send + Sync {
-    /// Adds the next `frames` frames to `samples`, which is empty: the
-    /// channels' samples, frame by frame. Soon: the sound of every stream of
-    /// the renderer waits.
-    fn render(&self, frames: u32, samples: &mut Vec<f32>) -> Rendered;
-
-    fn event(&self, event: AudioEvent);
-}
-
-/// What a source had to give.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Rendered {
-    /// All that was asked for.
-    All,
-    /// The rest of its sound, which may be less, or none.
-    Last,
-    /// Not that many yet: nothing was taken. [`AudioStream::ready`] says when
-    /// to ask again.
-    NotYet,
-}
-
-/// What becomes of a stream. A moment of it is a frame, counted from a flush:
-/// `flushes` is what [`AudioStream::flush`] returned then (0 before any), and
-/// if that isn't the last one, the event is of the sound from before, and
-/// nothing to the source any more.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AudioEvent {
-    /// Its sound comes out, `frame` at `at` and the others after it at its
-    /// rate, until `Stopped`; again, whenever that has turned out to be
-    /// another time.
-    Playing {
-        flushes: u32,
-        frame: u64,
-        at: TimeTicks,
-    },
-    /// `frame` is the first that doesn't come out, at `at`.
-    Stopped {
-        flushes: u32,
-        frame: u64,
-        at: TimeTicks,
-        reason: StopReason,
-    },
-    /// It is heard by nobody, though it plays: its time goes on by another
-    /// clock, until `Room` or a pause.
-    NoRoom,
-    /// It is heard from now on: a flush has it go on from where it is by now.
-    Room,
-}
 
 /// A renderer's sound.
 // Shared by the threads that have streams, the audio thread, and the one the
@@ -297,7 +240,7 @@ impl AudioOutput {
             let flushes = stream.flushes;
             drop(state);
             samples.clear();
-            let rendered = source.render(frames, &mut samples);
+            let rendered = source.render(flushes, frames, &mut samples);
             let request = (rendered != Rendered::NotYet).then(|| {
                 let last = rendered == Rendered::Last;
                 let samples = piece_of(&mut samples, frames, channels, last);
@@ -360,11 +303,18 @@ pub struct AudioStream {
     id: AudioStreamId,
 }
 
-impl AudioStream {
-    /// Its sound comes out from now on, as soon as there is some. False if
-    /// nobody will hear it, as after [`AudioEvent::NoRoom`].
-    #[must_use = "nobody may hear it"]
-    pub fn play(&self) -> bool {
+impl AudioSinkFactory for AudioOutput {
+    fn create(
+        &self,
+        format: AudioFormat,
+        source: Arc<dyn AudioSource>,
+    ) -> Option<Arc<dyn AudioSink>> {
+        Some(Arc::new(self.open(format, source)?))
+    }
+}
+
+impl AudioSink for AudioStream {
+    fn play(&self) -> bool {
         let mut state = self.output.lock();
         state.tell(self.id, |stream| {
             stream.playing = true;
@@ -382,19 +332,15 @@ impl AudioStream {
         !matches!(state.connection, Connection::Over)
     }
 
-    pub fn pause(&self) {
+    fn pause(&self) {
         self.output.lock().tell(self.id, |stream| {
             stream.playing = false;
             AudioHostRequest::Pause { stream: self.id }
         });
     }
 
-    /// Drops what the browser has of it and hasn't played: what the source
-    /// renders next is from elsewhere. Returns how many flushes there have
-    /// been, by which it knows what events are of that. [`ready`](Self::ready)
-    /// has what was asked for before it answered.
-    #[must_use = "events of an earlier flush are of the sound from before"]
-    pub fn flush(&self) -> u32 {
+    /// The browser drops what it has of it and hasn't played.
+    fn flush(&self) -> u32 {
         let mut state = self.output.lock();
         let mut flushes = 0;
         state.tell(self.id, |stream| {
@@ -406,8 +352,7 @@ impl AudioStream {
         flushes
     }
 
-    /// Between 0 and 1.
-    pub fn set_volume(&self, volume: f32) {
+    fn set_volume(&self, volume: f32) {
         let volume = if volume.is_nan() {
             0.0
         } else {
@@ -422,10 +367,7 @@ impl AudioStream {
         });
     }
 
-    /// The source has sound where it had [none yet](Rendered::NotYet), or it
-    /// was flushed. Renders, if the browser waits for it, on this thread: not
-    /// to be called with a lock held that the source takes.
-    pub fn ready(&self) {
+    fn ready(&self) {
         self.output.answer(self.id);
     }
 }
@@ -517,6 +459,8 @@ mod tests {
     use std::thread::JoinHandle;
     use std::time::Duration;
 
+    use ipc::TimeTicks;
+    use protocol::audio::StopReason;
     use protocol::renderer::Routed;
 
     use super::*;
@@ -617,7 +561,7 @@ mod tests {
     }
 
     impl<F: Fn(u32, &mut Vec<f32>) -> Rendered + Send + Sync> AudioSource for Source<F> {
-        fn render(&self, frames: u32, samples: &mut Vec<f32>) -> Rendered {
+        fn render(&self, _: u32, frames: u32, samples: &mut Vec<f32>) -> Rendered {
             assert!(samples.is_empty());
             assert!(!self.rendering.swap(true, Ordering::Relaxed));
             let rendered = (self.render)(frames, samples);
@@ -909,6 +853,38 @@ mod tests {
         stream.lock().unwrap().take();
     }
 
+    /// Has one frame since each flush, which is how many there have been. It
+    /// is flushed as it is asked for the first, before it can tell.
+    struct Flushed(Mutex<Option<AudioStream>>);
+
+    impl AudioSource for Flushed {
+        fn render(&self, flushes: u32, _: u32, samples: &mut Vec<f32>) -> Rendered {
+            let stream = self.0.lock().unwrap();
+            if flushes == 0 {
+                assert_eq!(stream.as_ref().unwrap().flush(), 1);
+                return Rendered::NotYet;
+            }
+            samples.resize(2, flushes as f32);
+            Rendered::Last
+        }
+
+        fn event(&self, _: AudioEvent) {}
+    }
+
+    #[test]
+    fn a_source_knows_which_flush_it_renders_after() {
+        let (output, browser) = connected();
+        let one = Arc::new(Flushed(Mutex::new(None)));
+        let stream = output.open(FORMAT, one.clone());
+        *one.0.lock().unwrap() = stream;
+        let id = opened(&browser);
+        browser.ask(id, 0, 1);
+        assert_eq!(browser.next(), AudioHostRequest::Flush { stream: id });
+        // It is asked again, at once.
+        assert_eq!(browser.data(), (0, vec![1.0; 2], true));
+        one.0.lock().unwrap().take();
+    }
+
     #[test]
     fn nothing_comes_after_the_last_until_a_flush() {
         let (output, browser) = connected();
@@ -940,7 +916,7 @@ mod tests {
         let (output, browser) = connected();
         let open = |channels| {
             let format = AudioFormat { channels, ..FORMAT };
-            output.open(format, source(all_of(0.0)).0)
+            output.create(format, source(all_of(0.0)).0)
         };
         assert!(open(0).is_none() && open(9).is_none());
         let mut streams: Vec<_> = (0..MAX_OPEN_STREAMS).map(|_| open(2).unwrap()).collect();

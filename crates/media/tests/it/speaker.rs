@@ -1,0 +1,313 @@
+//! A way out for sound that does what a test says, and a file that comes as far
+//! as it says.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Condvar, Mutex};
+
+use ipc::TimeTicks;
+use media::{
+    AudioEvent, AudioSink, AudioSinkFactory, AudioSource, DataSource, PlayerClient, PlayerEvent,
+    ReadError, Ready, Rendered,
+};
+use protocol::audio::AudioFormat;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Call {
+    Create(AudioFormat),
+    Play,
+    Pause,
+    Flush,
+    Volume(f32),
+    Ready,
+    Close,
+}
+
+/// All sinks there are, one after another.
+pub(crate) struct Speaker {
+    calls: Mutex<Vec<Call>>,
+    /// Each sink's source, whether or not it is closed.
+    sources: Mutex<Vec<Arc<dyn AudioSource>>>,
+    /// There are none to be had.
+    pub(crate) none: AtomicBool,
+    /// Nobody hears what plays.
+    pub(crate) dead: AtomicBool,
+    called: Condvar,
+}
+
+struct Sink {
+    speaker: Arc<Speaker>,
+    flushes: Mutex<u32>,
+}
+
+/// To make sinks of, which keep it.
+pub(crate) struct Sinks(pub(crate) Arc<Speaker>);
+
+impl AudioSinkFactory for Sinks {
+    fn create(
+        &self,
+        format: AudioFormat,
+        source: Arc<dyn AudioSource>,
+    ) -> Option<Arc<dyn AudioSink>> {
+        assert!(format.check());
+        if self.0.none.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.0.sources.lock().unwrap().push(source);
+        self.0.call(Call::Create(format));
+        Some(Arc::new(Sink {
+            speaker: self.0.clone(),
+            flushes: Mutex::new(0),
+        }))
+    }
+}
+
+impl AudioSink for Sink {
+    fn play(&self) -> bool {
+        self.speaker.call(Call::Play);
+        !self.speaker.dead.load(Ordering::Relaxed)
+    }
+
+    fn pause(&self) {
+        self.speaker.call(Call::Pause);
+    }
+
+    fn flush(&self) -> u32 {
+        self.speaker.call(Call::Flush);
+        let mut flushes = self.flushes.lock().unwrap();
+        *flushes += 1;
+        *flushes
+    }
+
+    fn set_volume(&self, volume: f32) {
+        self.speaker.call(Call::Volume(volume));
+    }
+
+    fn ready(&self) {
+        self.speaker.call(Call::Ready);
+    }
+}
+
+impl Drop for Sink {
+    fn drop(&mut self) {
+        self.speaker.call(Call::Close);
+    }
+}
+
+impl Speaker {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::default(),
+            sources: Mutex::default(),
+            none: AtomicBool::new(false),
+            dead: AtomicBool::new(false),
+            called: Condvar::new(),
+        })
+    }
+
+    fn call(&self, call: Call) {
+        self.calls.lock().unwrap().push(call);
+        self.called.notify_all();
+    }
+
+    /// What was called since this was asked last, but how it was to be heard.
+    pub(crate) fn calls(&self) -> Vec<Call> {
+        let calls = std::mem::take(&mut *self.calls.lock().unwrap());
+        let told = |call: &Call| !matches!(call, Call::Create(_) | Call::Volume(_));
+        calls.into_iter().filter(told).collect()
+    }
+
+    /// And that.
+    pub(crate) fn all_calls(&self) -> Vec<Call> {
+        std::mem::take(&mut *self.calls.lock().unwrap())
+    }
+
+    /// Waits until `call` is among the calls since they were asked for last.
+    pub(crate) fn wait_for(&self, call: Call) {
+        let calls = self.calls.lock().unwrap();
+        let there = |calls: &mut Vec<Call>| !calls.contains(&call);
+        drop(self.called.wait_while(calls, there).unwrap());
+    }
+
+    pub(crate) fn source(&self, sink: usize) -> Arc<dyn AudioSource> {
+        self.sources.lock().unwrap()[sink].clone()
+    }
+
+    /// Asks the last sink's source for sound since `flushes` flushes: as whole
+    /// numbers, of which there are 32,768 up to the loudest.
+    pub(crate) fn ask(&self, flushes: u32, frames: u32) -> (Rendered, Vec<i32>) {
+        let source = self.sources.lock().unwrap().last().unwrap().clone();
+        let mut samples = Vec::new();
+        let rendered = source.render(flushes, frames, &mut samples);
+        let samples = samples.iter().map(|sample| (sample * 32_768.0) as i32);
+        (rendered, samples.collect())
+    }
+
+    /// Asks once there is so much, or no more.
+    pub(crate) fn ask_when_there(&self, frames: u32) -> (Rendered, Vec<i32>) {
+        self.wait_for_source();
+        loop {
+            self.calls();
+            match self.ask(0, frames) {
+                (Rendered::NotYet, _) => self.wait_for(Call::Ready),
+                asked => return asked,
+            }
+        }
+    }
+
+    /// Waits until there is a sink.
+    fn wait_for_source(&self) {
+        let calls = self.calls.lock().unwrap();
+        let none = |_: &mut Vec<Call>| self.sources.lock().unwrap().is_empty();
+        drop(self.called.wait_while(calls, none).unwrap());
+    }
+
+    pub(crate) fn forget_sources(&self) {
+        self.sources.lock().unwrap().clear();
+    }
+
+    pub(crate) fn tell(&self, event: AudioEvent) {
+        let source = self.sources.lock().unwrap().last().unwrap().clone();
+        source.event(event);
+    }
+}
+
+pub(crate) struct Client(Mutex<Sender<PlayerEvent>>);
+
+/// What a player tells, to read it by.
+pub(crate) struct Told(Receiver<PlayerEvent>);
+
+pub(crate) fn client() -> (Box<Client>, Told) {
+    let (sender, receiver) = channel();
+    (Box::new(Client(Mutex::new(sender))), Told(receiver))
+}
+
+impl PlayerClient for Client {
+    fn event(&self, event: PlayerEvent) {
+        let _ = self.0.lock().unwrap().send(event);
+    }
+}
+
+impl Told {
+    pub(crate) fn next(&self) -> PlayerEvent {
+        self.0.recv().unwrap()
+    }
+
+    pub(crate) fn has_none(&self) -> bool {
+        self.0.try_recv().is_err()
+    }
+
+    /// All there is by now.
+    pub(crate) fn rest(&self) -> Vec<PlayerEvent> {
+        self.0.try_iter().collect()
+    }
+
+    /// Waits until it is `ready`, whatever else it tells before that.
+    pub(crate) fn until(&self, ready: Ready) {
+        self.until_event(PlayerEvent::Ready(ready));
+    }
+
+    pub(crate) fn until_event(&self, event: PlayerEvent) {
+        while self.next() != event {}
+    }
+
+    pub(crate) fn until_ended(&self) -> TimeTicks {
+        loop {
+            if let PlayerEvent::Ended { at } = self.next() {
+                return at;
+            }
+        }
+    }
+}
+
+/// A file of which so much has come, and that waits for the rest.
+pub(crate) struct Slow {
+    bytes: Vec<u8>,
+    came: Mutex<Came>,
+    changed: Condvar,
+    /// How far it was read.
+    read: AtomicU64,
+}
+
+struct Came {
+    bytes: usize,
+    /// A read waits for more.
+    waited_for: bool,
+    over: Option<ReadError>,
+}
+
+impl Slow {
+    pub(crate) fn new(bytes: Vec<u8>, came: usize) -> Arc<Self> {
+        Arc::new(Self {
+            bytes,
+            came: Mutex::new(Came {
+                bytes: came,
+                waited_for: false,
+                over: None,
+            }),
+            changed: Condvar::new(),
+            read: AtomicU64::new(0),
+        })
+    }
+
+    pub(crate) fn whole(bytes: Vec<u8>) -> Arc<Self> {
+        let all = bytes.len();
+        Self::new(bytes, all)
+    }
+
+    /// So much has come now.
+    pub(crate) fn comes(&self, bytes: usize) {
+        let mut came = self.came.lock().unwrap();
+        (came.bytes, came.waited_for) = (bytes, false);
+        self.changed.notify_all();
+    }
+
+    /// Waits until all that has come is read, and more is waited for.
+    pub(crate) fn until_waited_for(&self) {
+        let came = self.came.lock().unwrap();
+        let not_yet = |came: &mut Came| !came.waited_for;
+        drop(self.changed.wait_while(came, not_yet).unwrap());
+    }
+
+    pub(crate) fn fails(&self, error: ReadError) {
+        self.came.lock().unwrap().over.get_or_insert(error);
+        self.changed.notify_all();
+    }
+
+    pub(crate) fn read_to(&self) -> u64 {
+        self.read.load(Ordering::Relaxed)
+    }
+}
+
+impl DataSource for Slow {
+    fn read(&self, position: u64, buffer: &mut [u8]) -> Result<usize, ReadError> {
+        let at = position as usize;
+        let mut came = self.came.lock().unwrap();
+        let waits =
+            |came: &mut Came| came.over.is_none() && at >= came.bytes && at < self.bytes.len();
+        if waits(&mut came) {
+            came.waited_for = true;
+            self.changed.notify_all();
+        }
+        let came = self.changed.wait_while(came, waits).unwrap();
+        if let Some(error) = came
+            .over
+            .filter(|error| *error == ReadError::Aborted || at >= came.bytes)
+        {
+            return Err(error);
+        }
+        let read = buffer.len().min(came.bytes.min(self.bytes.len()) - at);
+        buffer[..read].copy_from_slice(&self.bytes[at..at + read]);
+        self.read
+            .fetch_max(position + read as u64, Ordering::Relaxed);
+        Ok(read)
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        Some(self.bytes.len() as u64)
+    }
+
+    fn abort(&self) {
+        self.fails(ReadError::Aborted);
+    }
+}

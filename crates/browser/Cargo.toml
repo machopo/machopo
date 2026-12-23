@@ -54,5 +54,7 @@ serde.workspace = true
 tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
+# What a renderer plays, and hears of it.
+media.workspace = true
 # The tests pick the renderer's script engine.
 dom_js.workspace = true
