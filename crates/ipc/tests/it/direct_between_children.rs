@@ -294,6 +294,17 @@ fn connect(writer: &Host, reader: &Host) {
     writer.link.grant_direct(ends.channel, TILE);
 }
 
+/// The child says it has its end of its host's channel before that is
+/// closed: one that has only just started may not have taken it yet, and
+/// where it takes it after it started (macOS) there is none to take once
+/// the host's is closed. What else it had to say before that is let by.
+fn leave_one(host: Host) {
+    host.link.send(0, &ToChild::Text("still".into())).unwrap();
+    while host.next() != (0, text("echo still")) {}
+    host.link.close();
+    assert_eq!(host.end(), (Gone::Closed, 0));
+}
+
 /// Each child still talks to its host, which then goes, and it exits as a
 /// child whose host is gone does.
 fn leave(hosts: [Host; 2]) {
@@ -327,15 +338,13 @@ fn a_child_cant_map_to_write_what_it_is_only_to_read() {
     connect(&writer, &reader);
     let (_, code) = writer.end();
     assert_eq!(code, WRITABLE);
-    reader.link.close();
-    assert_eq!(reader.end(), (Gone::Closed, 0));
+    leave_one(reader);
 
     let (writer, reader) = (start("writer"), start("maps"));
     connect(&writer, &reader);
     let (_, code) = reader.end();
     assert_eq!(code, 0, "{WRITABLE}: mapped to write");
-    writer.link.close();
-    assert_eq!(writer.end(), (Gone::Closed, 0));
+    leave_one(writer);
 }
 
 #[test]
