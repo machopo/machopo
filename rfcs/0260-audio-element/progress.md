@@ -740,3 +740,11 @@ server 說得比較少時，600 秒的固定位元率的 MP3（沒有 Xing），
 - `test.py boundary` 84 個情境都照預期；`--explore 20` 的 20 個 seed 都過。`test.py browser fuzz` 四個各 5 分鐘，沒有找到問題（它的 `Cargo.lock` 跟上了 3c 換的 Symphonia）。這兩項和 8 個長檔案的是在改長度之前跑的，之後的改動只在 renderer 的 `media` 和 `media_player.rs`；其他各項跑的是最後的程式。
 - **mutation test**（下載完再看長度的部分）：15 個，14 個抓到，1 個等價（`docs/test-gaps.md`）。一開始沒抓到的另外 3 個：1 個弄壞的是多餘的程式，拿掉了；2 個補了測試。
 - **3e 的 `of_a_station_it_goes_back_as_far_as_is_there` 不穩定**（40 份同時跑，240 次有 3 次）：測試拿早一點量到的「讀到哪裡」去算，那時還在往前讀。改成等它停下來再量，之後 player 的測試 40 份同時跑，共 800 次都過。
+
+### 第 3 段 merge 回 `main`
+
+2026-12-23，Linux。檢查是接在 `384320eb`（RFC 0262 在裡面了）後面時跑的，沒有衝突，每個 commit 的內容都沒變；merge 前 `main` 又多了 RFC 0263 的草稿，只有文件，再接到它後面，程式一樣。
+
+- `cargo test --workspace` 9,562 個都過，跳過 3 個；clippy、`media`、`ipc`、`audio`、`protocol` 在 macOS 和 Windows 的 target 上的 clippy、`sanity.py` 的各項、情境 `audio`、`permissions-policy`、`popup-blocker` 都過。
+- WPT：和 3g 同樣的目錄，685 個檔案都照預期。
+- `test.py boundary` 84 個情境和 `--explore 20` 都照預期；`test.py browser fuzz` 五個各 5 分鐘沒有找到問題。
