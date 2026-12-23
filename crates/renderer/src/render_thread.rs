@@ -45,12 +45,15 @@ mod document_body;
 mod documents;
 mod dom_agent;
 mod log_agent;
+mod media_player;
 mod network_agent;
 mod overlay_agent;
 mod page_agent;
 mod render_frame;
 mod webdriver;
 mod webdriver_commands;
+
+pub(crate) use media_player::MediaEvent;
 
 /// The pipes a renderer is born with (Chromium hands these over as mojo
 /// endpoints when the `RenderProcessHost` launches the process).
@@ -496,6 +499,7 @@ pub(super) struct OpenedRootFactory {
     request_urls: crate::loader::RequestUrls,
     blob_urls: BlobUrls,
     xhr_streams: documents::XhrStreams,
+    media_players: media_player::MediaPlayers,
     loader_roots: Rc<RefCell<std::collections::HashMap<u64, LocalFrameToken>>>,
     pending: RefCell<Vec<PendingOpenedRoot>>,
 }
@@ -551,6 +555,7 @@ impl OpenedRootFactory {
             self.request_urls.clone(),
             self.blob_urls.clone(),
             self.xhr_streams.clone(),
+            self.media_players.clone(),
             page_agent.clone(),
             dom_agent.clone(),
             network_agent.clone(),
@@ -672,6 +677,8 @@ struct ThreadState {
     blob_urls: BlobUrls,
     /// Active streaming `XMLHttpRequest` pipes on the main thread.
     xhr_streams: documents::XhrStreams,
+    /// What plays the media elements' files.
+    media_players: media_player::MediaPlayers,
     web_tests: bool,
     automation: bool,
     user_agent: Rc<str>,
@@ -1236,6 +1243,7 @@ impl RenderThread {
             to_browser.clone(),
         );
         let xhr_streams = documents::XhrStreams::default();
+        let media_players = media_player::MediaPlayers::default();
         let opened_roots = Rc::new(OpenedRootFactory {
             process_to_browser: to_browser.clone(),
             id_prefix,
@@ -1243,6 +1251,7 @@ impl RenderThread {
             request_urls: request_urls.clone(),
             blob_urls: blob_urls.clone(),
             xhr_streams: xhr_streams.clone(),
+            media_players: media_players.clone(),
             loader_roots: workers.loader_roots(),
             pending: RefCell::new(Vec::new()),
         });
@@ -1281,6 +1290,7 @@ impl RenderThread {
                 request_urls,
                 blob_urls,
                 xhr_streams,
+                media_players,
                 web_tests: flags.web_tests,
                 automation: flags.automation,
                 user_agent: Rc::from(flags.user_agent.as_str()),
@@ -1653,6 +1663,26 @@ impl RenderThread {
         self.for_each_root(|active| active.check_popup_alive());
     }
 
+    /// Tells an element what became of its player, or of the file it asked for
+    /// by request `request_id`: nothing if it has no more to do with either.
+    fn tell_media_element(&mut self, request_id: u64, event: media_player::MediaEvent) {
+        let (Some(player), Some(engine)) =
+            (self.thread.media_players.of(request_id), &mut self.engine)
+        else {
+            return;
+        };
+        let events = player.events(event);
+        engine.dom_mut().mutate(|cx| {
+            if let Some(element) = cx.node_by_id(player.element) {
+                for event in &events {
+                    cx.media_player_event(element, player.load, event);
+                }
+            }
+        });
+        // It may go on to its next `<source>`.
+        engine.perform_microtask_checkpoint();
+    }
+
     fn owner_of_node(&mut self, node: dom::NodeId) -> Option<LocalFrameToken> {
         let engine = self.engine.as_mut()?;
         let document = engine
@@ -1874,6 +1904,10 @@ impl RenderThread {
                     }
                     crate::eventsource::EventSourceDrainEvent::Pending => {}
                 }
+                true
+            }
+            MainThreadTask::Media { request_id, event } => {
+                self.tell_media_element(request_id, event);
                 true
             }
             MainThreadTask::EventSourceLocalEvents => {
@@ -3307,7 +3341,14 @@ impl RenderThread {
                 if let Some((owner, asked)) = self.thread.request_urls.answered(request_id)
                     && let Some(mut active) = self.active_root(owner)
                 {
-                    active.did_receive_resource(request_id, asked, result);
+                    // A player's is one that was never sent: the others come as
+                    // a head and a body.
+                    if let Some(player) = active.thread.media_players.of(request_id) {
+                        let end = result.map(|response| response.encoded_body_length);
+                        active.did_receive_media_end(&player, request_id, end);
+                    } else {
+                        active.did_receive_resource(request_id, asked, result);
+                    }
                 }
             }
             // A streaming one's: the IO thread takes those whose body it
@@ -4738,6 +4779,15 @@ impl ActiveRoot<'_> {
         let engine = self.engine.as_mut()?;
         let dom = engine.dom_mut();
         let sent = dom.sent_request(request_id).or_else(|| {
+            if let Some(player) = self.thread.media_players.of(request_id) {
+                return Some(dom::SentRequest {
+                    document: player.document,
+                    destination: site::csp::RequestDestination::Audio,
+                    resource_kind: site::mixed_content::ResourceKind::Audio,
+                    metadata: site::csp::FetchMetadata::default(),
+                    url: player.url.clone(),
+                });
+            }
             let fonts = self.thread.web_fonts.borrow();
             let (document, url) = fonts.requester_of(request_id)?;
             Some(dom::SentRequest {
@@ -6806,6 +6856,7 @@ mod tests {
             request_urls: crate::loader::RequestUrls::default(),
             blob_urls: BlobUrls::new(bound.clone()),
             xhr_streams: documents::XhrStreams::default(),
+            media_players: media_player::MediaPlayers::default(),
             loader_roots: Default::default(),
             pending: RefCell::new(Vec::new()),
         });
@@ -7480,6 +7531,120 @@ mod tests {
                 retire_epoch: 0,
             },
         ));
+    }
+
+    /// A player that asked for its element's file by request 7, for `root`'s
+    /// document, with nothing else to do.
+    fn ask_for_a_media_elements_file(
+        thread: &mut RenderThread,
+        root: LocalFrameToken,
+    ) -> Box<dyn dom::MediaPlayer> {
+        let node = dom::NodeId::from_raw(1);
+        let load = dom::MediaLoad {
+            element: node,
+            player: 1,
+            document: node,
+            url: "https://a.test/a.wav".to_owned(),
+            cors: None,
+            referrer_policy: dom::ReferrerPolicy::Default,
+            upgrade_if_insecure: false,
+            preload: dom::MediaPreload::Auto,
+        };
+        let active = thread.active_root(root).unwrap();
+        let request = media_player::MediaRequest {
+            id: 7,
+            to_browser: active.root.to_browser.clone(),
+            network_agent: active.root.network_agent.clone(),
+            request_urls: active.thread.request_urls.clone(),
+        };
+        active.thread.request_urls.sent_by_sink(7, root, true);
+        let player = active
+            .thread
+            .media_players
+            .create(&load, request, &active.thread.scheduler);
+        while thread.thread.scheduler.try_next(TaskQueues::ALL).is_some() {}
+        player
+    }
+
+    fn told_there_is_no_file(thread: &RenderThread) -> bool {
+        matches!(
+            thread.thread.scheduler.try_next(TaskQueues::ALL),
+            Some(MainThreadTask::Media {
+                request_id: 7,
+                event: MediaEvent::NoFile,
+            })
+        )
+    }
+
+    /// The request for a media element's file fails before the browser has it
+    /// (its document has no loader, or the channel is closed): the element's
+    /// load fails, as if there were no such file.
+    #[test]
+    fn a_media_elements_request_that_isnt_sent_fails() {
+        let (mut thread, _from_renderer, _viz_rx) = make_test_thread();
+        let root = LocalFrameToken([0xD1; 16]);
+        create_committed_root(&mut thread, root, DevToolsFrameToken([0xD2; 16]), 1);
+        let _player = ask_for_a_media_elements_file(&mut thread, root);
+
+        let scheduler = thread.thread.scheduler.clone();
+        scheduler.post_request_failed(7, "https://a.test/a.wav");
+        let failed = scheduler.try_next(TaskQueues::ALL).unwrap();
+        assert!(thread.run_task(failed));
+        assert!(thread.thread.request_urls.owner(7).is_none());
+        assert!(told_there_is_no_file(&thread));
+        destroy_root(&mut thread, root);
+        shutdown_test_thread(thread);
+    }
+
+    /// Of a response that isn't the file's (a 404's), no more is wanted once
+    /// its head has come: its body may take for ever. Of the file's, the
+    /// request is over with its body.
+    #[test]
+    fn a_media_elements_request_is_over() {
+        for status in [404, 200] {
+            let (mut thread, from_renderer, _viz_rx) = make_test_thread();
+            let root = LocalFrameToken([0xD1; 16]);
+            create_committed_root(&mut thread, root, DevToolsFrameToken([0xD2; 16]), 1);
+            let _player = ask_for_a_media_elements_file(&mut thread, root);
+            let (_producer, body_pipe) = ipc::data_pipe::create(64);
+            let mut head = crate::body_collector::tests::head(&[]);
+            head.status = status;
+            while from_renderer.try_recv().is_ok() {}
+            assert!(thread.handle_message(
+                Some(root),
+                RendererMsg::ResourceResponseHead {
+                    request_id: 7,
+                    worker: None,
+                    head,
+                    body_pipe,
+                    collect: false,
+                },
+            ));
+            let cancelled = from_renderer
+                .try_iter()
+                .any(|sent| matches!(sent.msg, RendererHostMsg::CancelResource { .. }));
+            let refused = status == 404;
+            assert_eq!(cancelled, refused, "{status}");
+            assert_eq!(told_there_is_no_file(&thread), refused, "{status}");
+            assert_eq!(thread.thread.request_urls.owner(7).is_none(), refused);
+            if !refused {
+                assert!(thread.handle_message(
+                    Some(root),
+                    RendererMsg::ResourceComplete {
+                        request_id: 7,
+                        worker: None,
+                        status: protocol::network::CompletionStatus {
+                            error: None,
+                            encoded_body_length: 0,
+                            completion_time: ipc::TimeTicks::now(),
+                        },
+                    },
+                ));
+                assert!(thread.thread.request_urls.owner(7).is_none());
+            }
+            destroy_root(&mut thread, root);
+            shutdown_test_thread(thread);
+        }
     }
 
     const SVG_URL: &str = "https://a.test/a.svg";

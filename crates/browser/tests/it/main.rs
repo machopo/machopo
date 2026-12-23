@@ -9,6 +9,7 @@
     reason = "tests"
 )]
 
+mod audio_element;
 mod audio_output;
 mod authorization;
 mod bad_messages;

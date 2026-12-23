@@ -200,6 +200,73 @@ fn requests_are_told_with_their_responses_and_bodies() {
     assert!(gone.get("error").is_some(), "{gone}");
 }
 
+/// A sound's is told as it ends, as the others are, but for its body, which is
+/// played as it comes and kept nowhere. Where there is no such file the
+/// response is one that has ended, and the log has it.
+#[test]
+fn a_sound_files_request_is_told() {
+    let refused = refused_port();
+    let page_html = format!(
+        "<!DOCTYPE html><audio src=/a.wav></audio><audio src=/gone.wav></audio>\
+         <audio src=http://127.0.0.1:{}/none.wav></audio>",
+        refused.port()
+    );
+    // A quarter of a second of silence.
+    let mut file = b"RIFF\xc4\x0f\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+    file.extend(b"\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\xa0\x0f\0\0");
+    file.resize(44 + 4000, 0);
+    let server = server(&[
+        ("/", Route::ok("text/html", page_html)),
+        ("/a.wav", Route::ok("audio/wav", file)),
+    ]);
+    let machopo = Machopo::start();
+    let (mut page, _) = page(&machopo);
+    page.call(None, "Network.enable", json!({}));
+    page.call(None, "Log.enable", json!({}));
+    page.call(None, "Page.navigate", json!({ "url": server.url("/") }));
+    let mut events = network_events(&mut page, 4);
+    evaluate(&mut page, "0", None);
+    events.extend(page.take_events("Network."));
+
+    for (path, status) in [("/a.wav", 200), ("/gone.wav", 404)] {
+        let id = id_of(&events, path);
+        assert_eq!(
+            of(&events, "Network.requestWillBeSent", &id)["type"],
+            "Media"
+        );
+        let received = of(&events, "Network.responseReceived", &id);
+        assert_eq!(received["type"], "Media");
+        assert_eq!(received["response"]["status"], status);
+        let finished = of(&events, "Network.loadingFinished", &id);
+        let whole = finished["encodedDataLength"].as_u64() > Some(4044);
+        assert_eq!(whole, status == 200, "{finished}");
+    }
+    let failed = of(
+        &events,
+        "Network.loadingFailed",
+        &id_of(&events, "/none.wav"),
+    );
+    assert_eq!(failed["errorText"], "net::ERR_CONNECTION_REFUSED");
+    let mut logged: Vec<_> = page
+        .take_events("Log.entryAdded")
+        .iter()
+        .map(|event| {
+            let entry = &event["params"]["entry"];
+            let url = entry["url"].as_str().unwrap_or_default();
+            let file = url.rsplit('/').next().unwrap_or_default();
+            format!("{file} {}", entry["text"].as_str().unwrap_or_default())
+        })
+        .collect();
+    logged.sort();
+    assert_eq!(
+        logged,
+        [
+            "gone.wav Failed to load resource: the server responded with a status of 404 (Not Found)",
+            "none.wav Failed to load resource: net::ERR_CONNECTION_REFUSED",
+        ]
+    );
+}
+
 /// A document whose body stops short after its head ends in one
 /// `loadingFailed`, the renderer's (its document committed), after what
 /// came of its body.

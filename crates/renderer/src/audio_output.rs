@@ -453,7 +453,7 @@ impl Handler<Channel> for FromBrowser {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
     use std::thread::JoinHandle;
@@ -471,7 +471,7 @@ mod tests {
     };
 
     /// The browser's end of the channel.
-    struct Browser {
+    pub(crate) struct Browser {
         link: ChannelLink,
         io: LoopHandle<Channel>,
         thread: Option<JoinHandle<()>>,
@@ -506,7 +506,7 @@ mod tests {
             (browser, theirs)
         }
 
-        fn next(&self) -> AudioHostRequest {
+        pub(crate) fn next(&self) -> AudioHostRequest {
             self.requests.recv().unwrap()
         }
 
@@ -603,7 +603,7 @@ mod tests {
     }
 
     /// An output with its channel, asked for by a stream that is closed.
-    fn connected() -> (AudioOutput, Browser) {
+    pub(crate) fn connected() -> (AudioOutput, Browser) {
         let (output, _to_browser) = output();
         let first = output.open(FORMAT, source(all_of(0.0)).0).unwrap();
         assert!(first.play());

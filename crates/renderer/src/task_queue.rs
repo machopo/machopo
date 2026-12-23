@@ -70,6 +70,13 @@ pub(crate) enum MainThreadTask {
     EventSourceReadable { connection_id: u64 },
     /// Synthetic local `EventSource` completion events buffered during a DOM call.
     EventSourceLocalEvents,
+    /// What became of a media element's player, whose file request
+    /// `request_id` asked for: from the player's threads, or the one its file
+    /// comes on.
+    Media {
+        request_id: u64,
+        event: crate::render_thread::MediaEvent,
+    },
     /// Decoded `BroadcastChannel` delivery ready to queue on its DOM target.
     BroadcastChannel(crate::broadcast_channel::DeliveredBroadcast),
     /// From the lazy web font decoder thread: decoded SFNT/TTC bytes for job
@@ -889,6 +896,22 @@ impl MainThreadScheduler {
 
     pub(crate) fn post_event_source_local_events(&self) {
         self.post_best_effort(TaskQueue::Browser, MainThreadTask::EventSourceLocalEvents);
+    }
+
+    /// What became of a media element's player, told as `at` comes, or now. Its
+    /// element's tasks follow from it, so it waits as they do while script is
+    /// stopped in the debugger.
+    pub(crate) fn post_media_event(
+        &self,
+        request_id: u64,
+        event: crate::render_thread::MediaEvent,
+        at: Option<Instant>,
+    ) {
+        let task = MainThreadTask::Media { request_id, event };
+        match at {
+            Some(at) => self.post_at(TaskQueue::Dom, task, at),
+            None => self.post_best_effort(TaskQueue::Dom, task),
+        }
     }
 
     pub(crate) fn post_font_decoded(&self, id: u64, bytes: Option<Vec<u8>>) {
@@ -2451,6 +2474,7 @@ mod tests {
                 format!("event source {connection_id}")
             }
             MainThreadTask::EventSourceLocalEvents => "event source local events".to_owned(),
+            MainThreadTask::Media { request_id, .. } => format!("media {request_id}"),
             MainThreadTask::BroadcastChannel(delivered) => {
                 format!("broadcast channel {}", delivered.target_channel_id)
             }
@@ -2532,6 +2556,9 @@ mod tests {
         sender.send(None, RendererMsg::SetFocus(true)).unwrap();
         sender.send(None, message("a", "2", false)).unwrap();
 
+        // It fires events, which script hears.
+        scheduler.post_media_event(1, crate::render_thread::MediaEvent::NoFile, None);
+
         let paused: Vec<String> = std::iter::from_fn(|| scheduler.try_next(TaskQueues::PAUSED))
             .map(|task| kind(&task))
             .collect();
@@ -2542,7 +2569,14 @@ mod tests {
             .collect();
         assert_eq!(
             all,
-            ["browser", "canvas 1", "input", "browser", "devtools 3"]
+            [
+                "browser",
+                "canvas 1",
+                "input",
+                "browser",
+                "media 1",
+                "devtools 3"
+            ]
         );
         assert!(!scheduler.has_task(TaskQueues::ALL));
     }

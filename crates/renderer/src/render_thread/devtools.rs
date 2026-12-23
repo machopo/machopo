@@ -794,6 +794,7 @@ pub(super) fn make_local_root_hosts(
     request_urls: crate::loader::RequestUrls,
     blob_urls: crate::loader::BlobUrls,
     xhr_streams: super::documents::XhrStreams,
+    media_players: super::media_player::MediaPlayers,
     page_agent: Rc<super::page_agent::PageAgent>,
     dom_agent: Rc<super::dom_agent::DomAgent>,
     network_agent: Rc<super::network_agent::NetworkAgent>,
@@ -811,6 +812,7 @@ pub(super) fn make_local_root_hosts(
             blob_urls,
             network_agent: network_agent.clone(),
             xhr_streams,
+            media_players,
         })),
         frame_client: Some(Box::new(super::documents::RendererFrameClient {
             local_root,
@@ -854,6 +856,7 @@ fn bind_local_root_on(
         thread.request_urls.clone(),
         thread.blob_urls.clone(),
         thread.xhr_streams.clone(),
+        thread.media_players.clone(),
         root.page_agent.clone(),
         root.dom_agent.clone(),
         root.network_agent.clone(),

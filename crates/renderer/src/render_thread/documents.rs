@@ -5089,6 +5089,7 @@ impl ActiveRoot<'_> {
                 blob_urls: self.thread.blob_urls.clone(),
                 network_agent: self.root.network_agent.clone(),
                 xhr_streams: self.thread.xhr_streams.clone(),
+                media_players: self.thread.media_players.clone(),
             };
             let frame_token = self
                 .root
@@ -5370,6 +5371,17 @@ impl ActiveRoot<'_> {
         head: Box<protocol::network::ResponseHead>,
         body_pipe: ipc::data_pipe::Consumer,
     ) {
+        if let Some(player) = self.thread.media_players.of(request_id) {
+            if player.takes(&head) {
+                player.respond(head, body_pipe);
+            } else {
+                let result = Ok(super::media_player::without_body(head, 0));
+                self.log_load(request_id, None, &result);
+                self.root.network_agent.did_finish(request_id, &result);
+                player.refuse();
+            }
+            return;
+        }
         let Some(sent) = self
             .engine
             .as_mut()
@@ -5504,6 +5516,31 @@ impl ActiveRoot<'_> {
         self.send_harness_results();
     }
 
+    /// The response of `player`'s request `request_id` is over: how many bytes
+    /// its body took on the wire, or why it failed.
+    pub(super) fn did_receive_media_end(
+        &mut self,
+        player: &super::media_player::ElementPlayer,
+        request_id: u64,
+        end: Result<u64, protocol::network::NetError>,
+    ) {
+        self.thread.request_urls.answered(request_id);
+        let complete = end.is_ok();
+        let result = match end {
+            Ok(encoded_body_length) => player
+                .take_head()
+                .map(|head| Ok(super::media_player::without_body(head, encoded_body_length))),
+            Err(error) => Some(Err(error)),
+        };
+        if let Some(result) = result {
+            if !complete {
+                self.log_load(request_id, Some(&player.url), &result);
+            }
+            self.root.network_agent.did_finish(request_id, &result);
+        }
+        player.respond_end(complete);
+    }
+
     /// Handles `RendererMsg::ResourceComplete` for a main-thread streaming
     /// `XMLHttpRequest`.
     pub(super) fn did_receive_resource_complete(
@@ -5511,6 +5548,14 @@ impl ActiveRoot<'_> {
         request_id: u64,
         status: protocol::network::CompletionStatus,
     ) {
+        if let Some(player) = self.thread.media_players.of(request_id) {
+            let end = match status.error {
+                Some(error) => Err(error),
+                None => Ok(status.encoded_body_length),
+            };
+            self.did_receive_media_end(&player, request_id, end);
+            return;
+        }
         let unmatched = {
             let mut streams = self.thread.xhr_streams.borrow_mut();
             if let Some(stream) = streams.get_mut(&request_id) {
@@ -7313,6 +7358,7 @@ impl RendererLoadSink {
         mut request: ResourceRequest,
         origin: &dom_api::FetchOrigin,
     ) {
+        let streaming = request.stream_response;
         request.load_flags = crate::loader::subresource_load_flags(&request, origin.cache_mode);
         if self.network_agent.cache_disabled() {
             request.load_flags = crate::loader::cache_disabled_load_flags(request.load_flags);
@@ -7354,19 +7400,17 @@ impl RendererLoadSink {
                 initiator.as_ref(),
             );
         }
+        self.request_urls
+            .sent_by_sink(request_id, self.local_root, streaming);
         let Some(loader) = origin
             .loader
             .map(|loader| loader.loader)
             .filter(|&loader| loader != 0)
         else {
-            self.request_urls
-                .sent_by_sink(request_id, self.local_root, false);
             self.scheduler
                 .post_request_failed(request_id, request.url.as_str());
             return;
         };
-        self.request_urls
-            .sent_by_sink(request_id, self.local_root, false);
         let sent = self.to_browser.send(RendererHostMsg::FetchResource {
             request_id,
             worker: None,
@@ -7402,6 +7446,7 @@ pub(super) struct RendererLoadSink {
     /// Active main-thread streaming `XMLHttpRequest` pipes, keyed by
     /// `request_id`, so `cancel_fetch` drops `Consumer` synchronously on abort.
     pub(super) xhr_streams: XhrStreams,
+    pub(super) media_players: super::media_player::MediaPlayers,
 }
 
 /// Shared table of active main-thread streaming `XMLHttpRequest` responses.
@@ -7753,6 +7798,51 @@ impl dom_api::LoadSink for RendererLoadSink {
         Some(request_id)
     }
 
+    fn create_media_player(
+        &mut self,
+        _: FrameId,
+        load: &dom::MediaLoad,
+        request_origin: Option<&str>,
+        origin: &dom_api::FetchOrigin,
+    ) -> Option<Box<dyn dom::MediaPlayer>> {
+        // As an image's, a blob URL revoked before the element resolved it.
+        let loader = origin.loader.map_or(0, |loader| loader.loader);
+        if let Ok(parsed) = Url::parse(&load.url)
+            && parsed.scheme() == "blob"
+            && self.blob_urls.is_revoked(loader, &parsed)
+        {
+            return None;
+        }
+        let request_origin = request_origin?;
+        let mut request = ResourceRequest::try_new(&load.url, RequestDestination::Audio).ok()?;
+        request.initiator = Some(request_origin.to_owned());
+        request.referrer = crate::loader::sanitize_referrer_for_request(
+            origin.referrer.as_deref(),
+            RequestDestination::Audio,
+            Some(request_origin),
+        );
+        request.referrer_policy = origin.referrer_policy;
+        request.upgrade_if_insecure = origin.upgrade_if_insecure;
+        if let Some(cors) = load.cors {
+            request.mode = RequestMode::Cors;
+            request.credentials = crate::loader::script_credentials(cors);
+        }
+        request.stream_response = true;
+        let request_id = self.scheduler.next_request_id();
+        let player = self.media_players.create(
+            load,
+            super::media_player::MediaRequest {
+                id: request_id,
+                to_browser: self.to_browser.clone(),
+                network_agent: Rc::clone(&self.network_agent),
+                request_urls: self.request_urls.clone(),
+            },
+            &self.scheduler,
+        );
+        self.send(request_id, load.document, request, origin);
+        Some(player)
+    }
+
     fn start_script_fetch(
         &mut self,
         _: FrameId,
@@ -7853,7 +7943,7 @@ impl dom_api::LoadSink for RendererLoadSink {
 /// The renderer's request `request_id` cancelled: DevTools told, the
 /// browser's load stopped; or, its document gone (`client_gone`), left to
 /// the browser, which goes on with a keepalive request.
-fn cancel_request(
+pub(super) fn cancel_request(
     to_browser: &BrowserSender,
     network_agent: &super::network_agent::NetworkAgent,
     request_urls: &crate::loader::RequestUrls,
@@ -8491,6 +8581,7 @@ mod tests {
                 to_browser, 1, log_agent,
             )),
             xhr_streams: XhrStreams::default(),
+            media_players: super::super::media_player::MediaPlayers::default(),
         };
         let request = dom::FetchRequest {
             id: 1,
@@ -8554,6 +8645,7 @@ mod tests {
                 to_browser, 1, log_agent,
             )),
             xhr_streams: XhrStreams::default(),
+            media_players: super::super::media_player::MediaPlayers::default(),
         };
         let origin = dom_api::FetchOrigin {
             loader: Some(dom::DocumentLoader {
@@ -8597,6 +8689,147 @@ mod tests {
             Some(RendererMsg::ResourceResponse { .. })
         ));
         assert_eq!(browser_rx.try_iter().count(), 2);
+    }
+
+    /// A media element's file is asked for as an image is, but that its head
+    /// comes before its body.
+    #[test]
+    fn a_media_elements_file_is_asked_for() {
+        use dom_api::LoadSink;
+
+        let (_to_renderer, _compositor, renderer) = crate::task_queue::channel();
+        let (to_browser_tx, browser_rx) = crossbeam_channel::unbounded();
+        let to_browser = BrowserSender::from(to_browser_tx);
+        let log_agent = Rc::new(super::super::log_agent::LogAgent::new(to_browser.clone()));
+        let request_urls = crate::loader::RequestUrls::default();
+        let blob_urls = crate::loader::BlobUrls::new(to_browser.clone());
+        let media_players = super::super::media_player::MediaPlayers::default();
+        let mut sink = RendererLoadSink {
+            local_root: LocalFrameToken([1; 16]),
+            to_browser: to_browser.clone(),
+            scheduler: renderer.scheduler.clone(),
+            request_urls: request_urls.clone(),
+            blob_urls: blob_urls.clone(),
+            network_agent: Rc::new(super::super::network_agent::NetworkAgent::new(
+                to_browser, 1, log_agent,
+            )),
+            xhr_streams: XhrStreams::default(),
+            media_players: media_players.clone(),
+        };
+        let mut origin = dom_api::FetchOrigin {
+            loader: Some(dom::DocumentLoader {
+                loader: 7,
+                navigation: None,
+            }),
+            referrer: Some("https://a.example/page".to_owned()),
+            referrer_policy: protocol::network::ReferrerPolicy::Origin,
+            upgrade_if_insecure: true,
+            ..dom_api::FetchOrigin::default()
+        };
+        let node = dom::NodeId::from_raw(1);
+        let mut load = dom::MediaLoad {
+            element: node,
+            player: 1,
+            document: node,
+            url: "https://b.example/a.mp3".to_owned(),
+            cors: None,
+            referrer_policy: dom::ReferrerPolicy::Default,
+            upgrade_if_insecure: false,
+            preload: dom::MediaPreload::Metadata,
+        };
+        let from = Some("https://a.example");
+        for (cors, mode, credentials) in [
+            (None, RequestMode::NoCors, CredentialsMode::Include),
+            (
+                Some(dom::ScriptCors::Anonymous),
+                RequestMode::Cors,
+                CredentialsMode::SameOrigin,
+            ),
+            (
+                Some(dom::ScriptCors::UseCredentials),
+                RequestMode::Cors,
+                CredentialsMode::Include,
+            ),
+        ] {
+            load.cors = cors;
+            let player = sink.create_media_player(FrameId(0), &load, from, &origin);
+            let sent = browser_rx.try_recv().unwrap().msg;
+            let RendererHostMsg::FetchResource {
+                request_id,
+                loader: 7,
+                request,
+                ..
+            } = sent
+            else {
+                panic!("{sent:?}");
+            };
+            assert_eq!(request.url.as_str(), "https://b.example/a.mp3");
+            assert_eq!(request.destination, RequestDestination::Audio);
+            assert_eq!((request.mode, request.credentials), (mode, credentials));
+            assert_eq!(request.initiator.as_deref(), from);
+            let referrer = request.referrer.as_ref().unwrap();
+            referrer.verify_ref(|url| assert_eq!(url.as_str(), "https://a.example/page"));
+            assert_eq!(
+                request.referrer_policy,
+                protocol::network::ReferrerPolicy::Origin
+            );
+            assert!(request.upgrade_if_insecure && request.stream_response);
+            assert!(matches!(
+                request_urls.failure(request_id),
+                Some(RendererMsg::ResourceComplete { .. })
+            ));
+            assert!(media_players.of(request_id).is_some());
+            drop(player);
+            assert!(media_players.of(request_id).is_none());
+            assert!(matches!(
+                browser_rx.try_recv().unwrap().msg,
+                RendererHostMsg::CancelResource { .. }
+            ));
+        }
+
+        // It can't be asked for, which is found out in a task.
+        while renderer.scheduler.try_next(TaskQueues::ALL).is_some() {}
+        let loader = origin.loader.take();
+        let player = sink.create_media_player(FrameId(0), &load, from, &origin);
+        assert!(player.is_some() && browser_rx.try_recv().is_err());
+        let Some(crate::task_queue::MainThreadTask::Browser { msg, .. }) =
+            renderer.scheduler.try_next(TaskQueues::ALL)
+        else {
+            panic!("it is left waiting");
+        };
+        let RendererMsg::ResourceResponse {
+            request_id,
+            result: Err(_),
+            ..
+        } = *msg
+        else {
+            panic!("{msg:?}");
+        };
+        assert!(media_players.of(request_id).is_some());
+        drop(player);
+        browser_rx.try_iter().for_each(drop);
+        origin.loader = loader;
+
+        // From nowhere; and a blob that has just been revoked.
+        origin.upgrade_if_insecure = false;
+        assert!(
+            sink.create_media_player(FrameId(0), &load, None, &origin)
+                .is_none()
+        );
+        load.url = "blob:https://a.example/1".to_owned();
+        let blob = dom::BlobData::from_shared(std::sync::Arc::from(&b"RIFF"[..]), String::new());
+        blob_urls.register(&load.url, FrameId(0), 7, &blob);
+        assert!(
+            sink.create_media_player(FrameId(0), &load, from, &origin)
+                .is_some()
+        );
+        blob_urls.revoke(7, &load.url);
+        browser_rx.try_iter().for_each(drop);
+        assert!(
+            sink.create_media_player(FrameId(0), &load, from, &origin)
+                .is_none()
+        );
+        assert!(browser_rx.try_recv().is_err(), "nothing is asked for");
     }
 
     /// A font call that fails is a font the system doesn't have.

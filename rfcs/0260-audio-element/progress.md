@@ -18,7 +18,7 @@
 | 2b `media` 的 player：`Media` thread（上限、排隊、收掉）、解好的先放著、交給聲音輸出、時鐘、播完 | 完成 | 2026-12-23 |
 | 2c 請求：`audio` 的 destination、CSP 的 `media-src`、Mixed Content、不壓縮、`Sec-Fetch-Dest` | 完成（元素送請求時去問的那一邊在 2d、2e） | 2026-12-23 |
 | 2d 元素（`dom`、`dom_api`）：選 `src`、狀態、事件、`play()`、`pause()`、音量、不被回收 | 完成 | 2026-12-23 |
-| 2e 接起來（`renderer`）：發請求、元素和 player 之間、文件不在了時關掉 | | |
+| 2e 接起來（`renderer`）：發請求、元素和 player 之間、文件不在了時關掉 | 完成 | 2026-12-23 |
 | 2f autoplay：規則、Permissions Policy、同一個網站換頁、`--autoplay-policy` | | |
 | 2g WPT、情境、整段的檢查 | | |
 | 3 拖曳和更多格式 | | |
@@ -36,6 +36,8 @@
 | player：播、暫停、接著播、聲音不夠時等、播完、沒有人聽得到、排隊和上限、關掉時全部放手 | `cargo test -p media --test it player`；`cargo test -p media --lib` |
 | 請求：`Sec-Fetch-Dest: audio`、不壓縮、轉址升級成 `https:`、問 `media-src`、網址裡的帳號密碼、DevTools 的類型 | `cargo test -p net -p site -p protocol`；`cargo test -p browser --lib -- credentials`；`cargo test -p renderer --lib -- network_agent` |
 | 元素：選來源、狀態、事件的順序、`play()` 的 promise、音量、離開文件、不被回收 | `cargo test -p dom --test it -- media`；`cargo test -p dom_api --test it -- media`；`cargo test -p dom_js --test it -- media_elements a_window_gone` |
+| `<audio>` 從伺服器的檔案到裝置：播完、請求的標頭、播不了的檔案、斷線、`<source>`、CSP、`blob:`、離開頁面 | `cargo test -p browser --test it -- audio_element`；`cargo test -p renderer --lib -- media_player media_elements_file` |
+| DevTools 看到的聲音的請求 | `cargo test -p shell --test it -- a_sound_files_request_is_told` |
 | 原型的四個條件 | `prototype/README.md` 的指令，三個平台 |
 | 混音、每一種聲道數、轉取樣率、暫停、拖曳、音量、答得太晚、名額、壞的請求 | `cargo test -p audio`；`cargo test -p protocol --lib audio` |
 | 真的裝置：開、時間、換裝置、沒有裝置、伺服器斷線、睡眠 | `cargo run -p audio --example play -- 60 0.02`，三個平台；邊放邊換預設的裝置、拔耳機、睡眠（`crates/audio/README.md` 的「測試」） |
@@ -402,3 +404,14 @@ own process  critical  40 ms    0.516   1.124   3.362      0 of   500      3.201
 - **還在等的 `play()` 的 promise 另外記在文件上**：文件不在了時要從 JS 那邊的表裡放掉，元素先被回收的那些從元素找不到。
 - **元素換到另一份文件時重新載入、接著播**（規範沒有說要做什麼）：player 是舊文件的，請求的來源、CSP 都跟著它，所以照 Blink 重來。
 - mutation：218 條。第一輪漏掉 35 條：5 條是多餘的程式，刪掉了（`buffered` 自己再問一次狀態、`media=""` 另外判斷、`played` 取比較大的、不定時的 `timeupdate` 重設計時器、列進名單時再看有沒有 player），1 條是等價的（已經暫停的元素沒有等著的 promise，再清一次沒有差別），其餘補了測試，第二輪全部抓到。
+
+### 2e 接起來
+
+2026-12-23，Linux。
+
+- `cargo test` 都過：`renderer`（407）、`browser`（374+489）、`shell` 的 `devtools`（164）。
+- 頁面的 `<audio>` 從測試的伺服器到（假的）裝置都通，同一個 process 和自己的 process 的 renderer 各一次：事件的順序、聽到的長度和音量、播完時的位置。
+- **「不再下載了」要晚一點說**：檔案常常在 player 認出它之前就下載完了。照實說的話，元素先變成 `NETWORK_IDLE`，沒有人拿著的 `new Audio(url)` 在 `loadedmetadata` 之前就可能被回收。所以等到該有的都有了（`preload="metadata"` 是第一段聲音，其他的是 `HAVE_ENOUGH_DATA`）才說。
+- **不是 2xx 的回應當成沒有檔案**，不去看它的內容；DevTools 和 console 照其他請求一樣說。
+- 還沒播到的滿 2 MiB 就停止下載。Chromium 會取消請求、之後用 `Range` 接下去，那是第 3 段的；現在連線一直留著（`docs/limitations.md`）。
+- mutation：第一輪 65 條，漏掉 12 條，都補了測試（1 條是兩個地方寫了一樣的程式，合成一個）；第二輪加上 `browser` 和 DevTools 的測試，31 條，漏掉 3 條，也都補了測試，重跑都抓到。補的時候確認的一件事：最後一個 `<source>` 的 `error` 事件發生時，`networkState` 已經是 `NETWORK_NO_SOURCE`（和規範、Chrome 一樣），所以告訴元素之後要當場做一次 microtask checkpoint。
