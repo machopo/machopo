@@ -4,6 +4,7 @@ use media::mime::{CanPlay, can_play_type};
 use media::{DataSource, Error, Jumps, ReadError, Sought};
 
 use crate::files::{File, Seeking, counting, data, decode, jumps_if};
+use crate::mp4::Index;
 
 #[test]
 fn a_source_that_fails_is_not_taken_for_the_file() {
@@ -15,6 +16,8 @@ fn a_source_that_fails_is_not_taken_for_the_file() {
         "stereo.oga",
         "stereo-flac.oga",
         "stereo-opus.oga",
+        "stereo.m4a",
+        "chirp-fragments.m4a",
     ] {
         let bytes = if name == "tone.wav" {
             wav()
@@ -114,8 +117,16 @@ fn what_was_interrupted_is_found_all_the_same() {
         ("MP3", data("vbr.mp3").repeat(40), 350_000),
         ("FLAC", flac, 100_000),
         ("Ogg", crate::ogg::long(), 110_250),
+        (
+            "MP4",
+            crate::mp4::counting(100_000).file(Index::Last, 0),
+            100_000,
+        ),
+        ("fragments", crate::mp4_fragments::indexed(100_000), 100_000),
     ] {
-        let all = decode(File::new(bytes.clone())).unwrap();
+        let mut file = File::new(bytes.clone());
+        file.in_order = false;
+        let all = decode(file).unwrap();
         for jumps in [true, false] {
             // Until nothing is left to be interrupted.
             for after in 0.. {
@@ -205,6 +216,25 @@ fn it_may_be_sent_elsewhere_any_number_of_times() {
     assert_eq!(*source.starts.lock().unwrap(), before);
 }
 
+/// How many samples a file is decoded to, whenever they are played.
+fn sounds(file: File) -> usize {
+    let mut all = 0;
+    let Ok(mut demuxer) = media::open(Arc::new(file)) else {
+        return all;
+    };
+    let Ok(mut decoder) = media::audio_decoder(&demuxer.audio().config) else {
+        return all;
+    };
+    while let Ok(Some(packet)) = demuxer.next_packet()
+        && decoder.send(&packet).is_ok()
+    {
+        while let Some(buffer) = decoder.receive().unwrap() {
+            all += buffer.samples.len();
+        }
+    }
+    all
+}
+
 /// A file cut anywhere is what is left of it, or none; one with bytes changed
 /// is something or other. Neither takes the thread down, nor goes on forever.
 #[test]
@@ -228,6 +258,10 @@ fn one_that_is_damaged_does_no_harm() {
         data("chirp.oga"),
         data("stereo-opus.oga"),
         data("narrow-opus.oga"),
+        data("stereo.m4a"),
+        data("chirp-fragments.m4a"),
+        crate::mp4::counting(20_000).file(Index::First, 0),
+        crate::mp4_fragments::indexed(30_000),
     ] {
         let frames = decode(File::new(bytes.clone())).unwrap().frames();
         for len in (0..bytes.len()).step_by(37) {
@@ -244,11 +278,9 @@ fn one_that_is_damaged_does_no_harm() {
                 damaged[at] = random(256) as u8;
             }
             let mut file = File::new(damaged.clone());
-            file.says_len = random(2) == 0;
+            (file.says_len, file.in_order) = (random(2) == 0, false);
             let says_len = file.says_len;
-            if let Ok(decoded) = decode(file) {
-                assert!(decoded.samples.len() < 1 << 24);
-            }
+            assert!(sounds(file) < 1 << 24);
             let mut file = File::new(damaged);
             (file.says_len, file.in_order) = (says_len, false);
             file.jumps = [Jumps::Yes, Jumps::Perhaps, Jumps::No][random(3)];
@@ -288,6 +320,8 @@ fn the_types_it_says_it_plays_it_plays() {
         ("audio/ogg", "flac", data("stereo-flac.oga")),
         ("audio/ogg", "opus", data("stereo-opus.oga")),
         ("audio/flac", "", data("stereo.flac")),
+        ("audio/mp4", "mp4a.40.2", data("stereo.m4a")),
+        ("audio/x-m4a", "mp4a.40.2", data("stereo.m4a")),
     ] {
         assert_eq!(can_play_type(essence, codecs), CanPlay::Probably);
         assert!(decode(File::new(bytes)).is_ok(), "{essence}");

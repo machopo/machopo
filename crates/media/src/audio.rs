@@ -11,6 +11,7 @@ pub enum AudioCodec {
     Mp3,
     Flac,
     Vorbis,
+    Aac,
     /// It is decoded at 48,000 Hz.
     Opus,
     /// Samples as they are, little-endian: unsigned, signed, floating point.
@@ -29,7 +30,7 @@ impl AudioCodec {
     /// How long a sample is, if they are all as long.
     pub(crate) fn bytes_per_sample(self) -> Option<u64> {
         match self {
-            Self::Mp3 | Self::Flac | Self::Vorbis | Self::Opus => None,
+            Self::Mp3 | Self::Flac | Self::Vorbis | Self::Aac | Self::Opus => None,
             Self::PcmU8 | Self::PcmAlaw | Self::PcmMulaw => Some(1),
             Self::PcmS16 => Some(2),
             Self::PcmS24 => Some(3),

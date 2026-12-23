@@ -23,7 +23,7 @@ fn crc(bytes: &[u8], bits: u32, polynomial: u32) -> u32 {
 }
 
 /// Frame `number`, of `samples` as they are.
-fn frame(number: u32, samples: &[i16]) -> Vec<u8> {
+pub(crate) fn frame(number: u32, samples: &[i16]) -> Vec<u8> {
     // Of as many as follow, at the rate of the file, in one channel, of 16 bits.
     let mut frame = vec![0xff, 0xf8, 0x70, 0x08];
     // As UTF-8 has one.

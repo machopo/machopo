@@ -13,6 +13,7 @@ use protocol::audio::StopReason;
 
 use crate::files::{File, counting, data, decode, jumps_if};
 use crate::mp3_frames::{CD, Random};
+use crate::mp4;
 use crate::player::{
     HEADER, RATE, at_rest, counted, frame, has_been_heard, long_ago, player, player_of, playing,
     stopped,
@@ -584,7 +585,36 @@ fn of_a_station_it_goes_back_as_far_as_is_there() {
     }
 }
 
-/// Only an MP3's sound can be read from its middle on.
+/// Its index is what is kept of the start.
+#[test]
+fn of_an_mp4_it_goes_back_as_far_as_is_there() {
+    // 34 s of 2 bytes a frame.
+    let count = 1_500_000;
+    let station = Station::new(mp4::counting(count).file(mp4::Index::First, 0));
+    let threads = MediaThreads::new(1);
+    let (player, speaker, told) = player_of(station.clone(), &threads, Preload::Auto);
+    told.until(Ready::Enough);
+    player.play();
+    for _ in 0..30 {
+        ask_when_there(&speaker, 0, 44_100);
+    }
+    let gone = 1 << 20;
+    station.lets_go_before(gone);
+    let (from, to) = player.reach().unwrap();
+    let gone = gone as f64 / 88_200.0;
+    assert!((gone + 1.0..gone + 4.0).contains(&from), "{from}, {gone}");
+    assert!(to > 29.0, "{to}");
+    for (seeks, to) in (1..).zip([from, to, from]) {
+        player.seek(to);
+        until_sought(&told, seeks, Ready::Enough);
+        let (_, found) = ask_when_there(&speaker, seeks, 1_000);
+        let at = (to * 44_100.0).round() as i32;
+        let expected = (at..at + 1_000).map(|at| i32::from(at as i16));
+        assert!(expected.eq(found), "{to}");
+    }
+}
+
+/// The sound of others can't be read from its middle on.
 #[test]
 fn of_a_station_of_another_format_it_goes_back_while_all_is_there() {
     let station = Station::new(data("stereo.flac"));

@@ -43,7 +43,12 @@ mod media_threads;
 pub mod mime;
 mod mp3_demuxer;
 mod mp3_frame;
+mod mp4_box;
+mod mp4_demuxer;
+mod mp4_samples;
+mod mp4_track;
 mod opus;
+mod packet_times;
 mod player;
 mod symphonia_decoder;
 mod symphonia_demuxer;
@@ -63,6 +68,7 @@ use ffmpeg_decoder::FfmpegDecoder;
 pub use file_cache::MAX_KEPT;
 pub use media_threads::{MAX_MEDIA_THREADS, MediaThreads};
 use mp3_demuxer::Mp3Demuxer;
+use mp4_demuxer::Mp4Demuxer;
 use symphonia_decoder::SymphoniaDecoder;
 use symphonia_demuxer::{Format, SymphoniaDemuxer};
 
@@ -84,7 +90,11 @@ pub enum Error {
 pub fn open(source: Arc<dyn DataSource>) -> Result<Box<dyn Demuxer>, Error> {
     let mut bytes = Bytes::new(source);
     let start = id3::skip(&mut bytes).map_err(Error::Read)?;
-    Ok(match bytes.at(start, 4).map_err(Error::Read)? {
+    let head = bytes.at(start, 8).map_err(Error::Read)?;
+    if head.get(4..) == Some(b"ftyp") {
+        return Ok(Box::new(Mp4Demuxer::open(bytes, start)?));
+    }
+    Ok(match head.get(..4).unwrap_or_default() {
         b"RIFF" => Box::new(SymphoniaDemuxer::open(bytes, start, Format::Wav)?),
         b"fLaC" => Box::new(SymphoniaDemuxer::open(bytes, start, Format::Flac)?),
         b"OggS" => Box::new(SymphoniaDemuxer::open(bytes, start, Format::Ogg)?),
@@ -97,7 +107,7 @@ pub fn open(source: Arc<dyn DataSource>) -> Result<Box<dyn Demuxer>, Error> {
 /// A decoder of tracks like `config`.
 pub fn audio_decoder(config: &AudioConfig) -> Result<Box<dyn AudioDecoder>, Error> {
     Ok(match config.codec {
-        AudioCodec::Opus => Box::new(FfmpegDecoder::new(config)?),
+        AudioCodec::Aac | AudioCodec::Opus => Box::new(FfmpegDecoder::new(config)?),
         _ => Box::new(or_malformed(|| SymphoniaDecoder::new(config))?),
     })
 }

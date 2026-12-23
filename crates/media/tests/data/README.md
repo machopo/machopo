@@ -46,3 +46,13 @@ ffmpeg -filter_complex "$S" $O -mapping_family 1 -b:a 128k surround-opus.oga
 ffmpeg -f lavfi -i "aevalsrc='0.5*sin(2*PI*200*t)*(0.6+0.4*sin(2*PI*3*t))':d=0.6:s=8000" $O -b:a 8k -application voip narrow-opus.oga
 ffmpeg -f lavfi -i "aevalsrc='0.7*sin(2*PI*(200+300*t)*t)':d=5:s=48000" $O -b:a 24k -application lowdelay -page_duration 200000 chirp-opus.oga
 ```
+
+AAC 在 MP4 裡的（同一個 `ffmpeg`，`$T` 的取樣率也是 48000）。`chirp-fragments.m4a` 是同樣的聲音分成 1 秒一段。`-aac_pns 0` 是不要用亂數代替雜音，不然跳過去之後聽到的和沒跳過的不會一樣：
+
+```sh
+A="-c:a aac -aac_pns 0 -bitexact"
+ffmpeg -filter_complex "$T" $A -b:a 128k stereo.m4a
+ffmpeg -filter_complex "$S" $A -b:a 384k surround.m4a
+ffmpeg -f lavfi -i "aevalsrc='0.7*sin(2*PI*(200+300*t)*t)':d=5:s=22050" $A -b:a 24k chirp.m4a
+ffmpeg -i chirp.m4a -c copy -bitexact -movflags +frag_keyframe+empty_moov+default_base_moof -frag_duration 1000000 chirp-fragments.m4a
+```

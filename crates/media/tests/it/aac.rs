@@ -1,0 +1,179 @@
+//! AAC, whose header may say of it only half of what it is.
+
+use std::f32::consts::TAU;
+use std::path::Path;
+
+use media::{AudioCodec, Error, Jumps};
+
+use crate::files::{Decoded, File, Seeking, data, decode};
+use crate::mp4::{Index, Mp4, entry, esds, jumps};
+
+fn whole(bytes: Vec<u8>) -> Decoded {
+    let decoded = decode(File::new(bytes)).unwrap();
+    assert_eq!((decoded.end, decoded.silent), (Ok(()), 0));
+    assert_eq!(decoded.track.config.codec, AudioCodec::Aac);
+    assert_eq!(decoded.track.frames, Some(decoded.frames() as u64));
+    decoded
+}
+
+#[test]
+fn it_sounds_as_what_was_made_to_it() {
+    let decoded = whole(data("stereo.m4a"));
+    let config = &decoded.track.config;
+    assert_eq!((config.sample_rate, config.channels), (48_000, 2));
+    assert_eq!(decoded.frames(), 19_200);
+    for (at, both) in decoded.samples.chunks(2).enumerate() {
+        let tone = |hertz: f32| (TAU * hertz * at as f32 / 48_000.0).sin();
+        let was = [0.1 * tone(440.0), 0.05 * tone(1_000.0)];
+        // Its start is sharp.
+        let off = if at < 2_048 { 0.1 } else { 0.03 };
+        for (sample, was) in both.iter().zip(was) {
+            assert!((sample - was).abs() < off, "{at}: {sample} for {was}");
+        }
+    }
+}
+
+/// AAC has the middle one first.
+#[test]
+fn channels_sound_as_what_was_made_to_them() {
+    let lossless = decode(File::new(data("surround.flac"))).unwrap();
+    let decoded = whole(data("surround.m4a"));
+    assert_eq!(decoded.track.config.channels, 6);
+    assert_eq!(decoded.frames(), lossless.frames());
+    for (at, (sample, was)) in decoded.samples.iter().zip(&lossless.samples).enumerate() {
+        // Each has a tone of its own, which is 0.125 loud, and starts and ends
+        // sharply.
+        let off = if (6 * 2_048..6 * 8_500).contains(&at) {
+            0.05
+        } else {
+            0.13
+        };
+        assert!((sample - was).abs() < off, "{at}: {sample} for {was}");
+    }
+}
+
+#[test]
+fn any_moment_is_found() {
+    for (name, frames) in [("chirp.m4a", 110_250), ("chirp-fragments.m4a", 111_616)] {
+        let bytes = data(name);
+        let all = decode(jumps(bytes.clone())).unwrap();
+        assert_eq!((all.end, all.silent), (Ok(()), 0));
+        assert_eq!(all.frames(), frames);
+        for can_jump in [Jumps::Yes, Jumps::No] {
+            let mut file = jumps(bytes.clone());
+            file.jumps = can_jump;
+            let mut seeking = Seeking::new(file);
+            for to in [50_000, 0, 109_999, 1, 30_000, 100_000, 1_023, 85_000] {
+                // What only the encoder needed isn't left out of the second, and
+                // depends on what the decoder had before.
+                if to >= 1_024 || frames == 110_250 {
+                    seeking.assert_found(name, to, &all);
+                }
+            }
+        }
+    }
+}
+
+/// `media_ffmpeg`'s clip `name`, in a file whose clock has `clock` ticks a
+/// second, and what it is decoded to, in two channels. With `specific` in place
+/// of what it says of itself.
+fn clip(name: &str, clock: u32, specific: Option<&[u8]>) -> (Mp4, Vec<f32>) {
+    let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../media_ffmpeg/tests/samples");
+    let read = |kind| std::fs::read(samples.join(name).with_extension(kind)).unwrap();
+    let packets = read("packets");
+    let mut numbers = packets
+        .chunks(4)
+        .map(|four| u32::from_le_bytes(four.try_into().unwrap()));
+    let header: Vec<_> = numbers.by_ref().take(5).collect();
+    let mut rest = &packets[20..];
+    let mut take = |len: usize| {
+        let (taken, after) = rest.split_at(len);
+        rest = after;
+        taken.to_vec()
+    };
+    let said = take(header[3] as usize);
+    // Each is as long as the first kind of AAC's, at its rate.
+    let ticks = if name == "aac" { 1_024 } else { 2_048 } * clock / header[1];
+    let samples = (0..header[4]).map(|_| {
+        let len = u32::from_le_bytes(take(4).try_into().unwrap());
+        (take(len as usize), ticks)
+    });
+    let mp4 = Mp4 {
+        samples: samples.collect(),
+        entry: entry(b"mp4a", &esds(0x40, specific.unwrap_or(&said), &[0], 4)),
+        clock,
+        movie_clock: 1_000,
+        edits: Vec::new(),
+        wide: false,
+        chunks: vec![4],
+        more: Vec::new(),
+    };
+    let decoded = read("s16")
+        .chunks(2)
+        .map(|two| f32::from(i16::from_le_bytes(two.try_into().unwrap())) / 32_768.0)
+        .collect();
+    (mp4, decoded)
+}
+
+/// The two later kinds have the upper half of the sound, or one of two channels,
+/// where a decoder of the first kind doesn't look. A file says so, or it shows.
+#[test]
+fn it_is_what_shows_as_it_is_decoded() {
+    for (name, clock, specific) in [
+        ("aac", 48_000, None),
+        ("he_aac", 48_000, None),
+        ("he_aac", 24_000, None),
+        ("he_aac", 24_000, Some([0x13, 0x10])),
+        ("he_aac_v2", 48_000, None),
+        ("he_aac_v2", 24_000, None),
+        ("he_aac_v2", 24_000, Some([0x13, 0x08])),
+    ] {
+        let what = format!("{name}, {clock}, {specific:?}");
+        let (mp4, expected) = clip(name, clock, specific.as_ref().map(|two| &two[..]));
+        let decoded = whole(mp4.file(Index::First, 0));
+        let config = &decoded.track.config;
+        assert_eq!((config.sample_rate, config.channels), (48_000, 2), "{what}");
+        assert_eq!(decoded.samples.len(), expected.len(), "{what}");
+        for (sample, was) in decoded.samples.iter().zip(&expected) {
+            assert!((sample - was).abs() < 0.0001, "{what}: {sample} for {was}");
+        }
+    }
+}
+
+#[test]
+fn what_is_after_the_sound_is_left_out() {
+    let (mut mp4, _) = clip("he_aac", 24_000, None);
+    let all = whole(mp4.file(Index::First, 0));
+    let count = mp4.samples.len();
+    // It may say so by its last packet, which then is said to be shorter, or by
+    // where it ends.
+    mp4.samples[count - 1].1 = 100;
+    let short = whole(mp4.file(Index::First, 0));
+    assert_eq!(short.frames(), (count - 1) * 2_048 + 200);
+    assert!(short.samples == all.samples[..short.samples.len()]);
+    mp4.edits = vec![(200, 1_000)];
+    let edited = whole(mp4.file(Index::First, 0));
+    assert_eq!(edited.frames(), 9_600);
+    assert!(edited.samples == all.samples[4_000..4_000 + 19_200]);
+}
+
+#[test]
+fn broken_packets_are_looked_past() {
+    let (mut mp4, _) = clip("he_aac", 24_000, None);
+    let all = whole(mp4.file(Index::First, 0));
+    let count = mp4.samples.len();
+    for broken in [1, 3, 7] {
+        for (sample, _) in &mut mp4.samples[..broken] {
+            sample.fill(0xff);
+        }
+        let decoded = decode(File::new(mp4.file(Index::First, 0))).unwrap();
+        assert_eq!(decoded.track, all.track);
+        assert_eq!(decoded.silent, broken * 2_048);
+        assert_eq!(decoded.frames(), count * 2_048);
+    }
+    for (sample, _) in &mut mp4.samples {
+        sample.fill(0xff);
+    }
+    let result = decode(File::new(mp4.file(Index::First, 0)));
+    assert_eq!(result.err(), Some(Error::NotSupported));
+}

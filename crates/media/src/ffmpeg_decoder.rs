@@ -22,6 +22,7 @@ pub(crate) struct FfmpegDecoder {
 impl FfmpegDecoder {
     pub(crate) fn new(config: &AudioConfig) -> Result<Self, Error> {
         let codec = match config.codec {
+            AudioCodec::Aac => Codec::Aac,
             AudioCodec::Opus => Codec::Opus,
             AudioCodec::Mp3
             | AudioCodec::Flac
@@ -83,6 +84,31 @@ impl FfmpegDecoder {
             self.decoded = Some(AudioBuffer { start, samples });
         }
         Ok(())
+    }
+}
+
+/// What a packet of AAC is decoded to. Its header may say of it only what a
+/// decoder of the first kind of AAC makes of it, at half the rate or in one
+/// channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AacForm {
+    pub(crate) sample_rate: u32,
+    pub(crate) channels: u8,
+    /// How many frames.
+    pub(crate) frames: u32,
+}
+
+impl AacForm {
+    /// Of `packet`, of a track with `extra_data`; none if it is broken.
+    pub(crate) fn of(extra_data: &[u8], packet: &[u8]) -> Option<Self> {
+        let mut decoder = Decoder::new(Codec::Aac, extra_data).ok()?;
+        decoder.send(packet, 0).ok()?;
+        let frame = decoder.receive().ok()??;
+        Some(Self {
+            sample_rate: frame.sample_rate(),
+            channels: u8::try_from(frame.channels()).ok()?,
+            frames: u32::try_from(frame.len()).ok()?,
+        })
     }
 }
 

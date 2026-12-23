@@ -8,6 +8,7 @@
     reason = "tests"
 )]
 
+mod aac;
 mod broken;
 mod download;
 mod files;
@@ -15,6 +16,9 @@ mod flac;
 mod mp3;
 mod mp3_frames;
 mod mp3_seek;
+mod mp4;
+mod mp4_forms;
+mod mp4_fragments;
 mod ogg;
 mod opus;
 mod player;

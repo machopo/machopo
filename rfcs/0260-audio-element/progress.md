@@ -34,7 +34,7 @@
 | 4d 控制列 | 完成 | 2026-12-24 |
 | 4e WPT、情境、整段的檢查 | 完成 | 2026-12-24 |
 | 5a `media`：FFmpeg 的解碼器；Ogg 裡的 Opus | 完成 | 2026-12-24 |
-| 5b `media`：自己拆 MP4，連同分段的；AAC | | |
+| 5b `media`：自己拆 MP4，連同分段的；AAC | 完成 | 2026-12-24 |
 | 5c `media`：自己拆 WebM（Opus、Vorbis） | | |
 | 5d `media`：`.aac`（ADTS） | | |
 | 5e WPT、情境、整段的檢查 | | |
@@ -54,6 +54,7 @@
 | 拆檔案和解碼：和 `ffmpeg` 解出來的一樣、長度、標籤、一次只來一點、斷線、壞的檔案、`canPlayType` 的表 | `cargo test -p media` |
 | FLAC、Ogg：解出來的和 `ffmpeg` 一樣；拖到每一種位置；接在一起的、有兩條聲音的、對照表是錯的、讀到一半被打斷的 | `cargo test -p media --test it -- flac ogg broken` |
 | Opus：開頭和結尾不播的、解碼器留著的、聲道的順序、跳到每一種位置、壞掉的一包 | `cargo test -p media --test it opus`；`cargo test -p media --lib opus` |
+| MP4：目錄在前或在後、同一件事的各種寫法、edit list、iTunes 的長度、分段的（有沒有 `sidx`、長度）、跳到每一種位置、不準的時間；AAC 的三種 | `cargo test -p media --test it -- mp4 aac broken`；`cargo test -p media --lib` |
 | 下載：留多少、停下來、從中間接下去、沒有 `Range` 或不知道長度的伺服器、斷線、檔案換了、轉址到別的地方 | `cargo test -p media --test it download`；`cargo test -p renderer --lib -- media`；`cargo test -p browser --test it -- audio_element` |
 | player 的跳：暫停中、播放中、沒有人聽得到時、還在等資料時、連跳好幾次、跳到最後、估的位置；全部下載完才知道的長度 | `cargo test -p media --test it player_seek` |
 | `loop`：每一輪逐個 sample 相同（WAV、MP3、FLAC、Ogg）、接縫的時間、半路打開和關掉、暫停、沒有人聽得到、開頭來得晚或要不回來；事件的順序；從裝置出來的聲音沒有空隙 | `cargo test -p media --test it player_loop`；`cargo test -p dom --test it -- media`；`cargo test -p renderer --lib -- media_player`；`cargo test -p browser --test it -- a_sound_that_loops_has_no_gaps`；`python3 scripts/test.py scenarios audio` |
@@ -842,3 +843,17 @@ server 說得比較少時，600 秒的固定位元率的 MP3（沒有 Xing），
 - `test-gaps.md` 裡「`symphonia_demuxer` 算開頭不播的那些看不出來」拿掉了：Opus 看得出來。
 - **測試**：`media` 32 個單元測試、196 個整合測試都過；`media` 在三個 target 的 clippy、`sanity.py` 的各項都過。
 - **mutation test**：24 個都抓到。第一次沒抓到的 4 個：3 個補了測試（跳轉時忘掉留著的、取樣率和聲道和說的不同），1 個弄壞的是多餘的計算，拿掉了（不算在 24 個裡）。
+
+### 5b 自己拆 MP4；AAC
+
+2026-12-24，Linux。
+
+- **和 `ffmpeg` 比**（自己做的 8 個、WPT 的 9 個有聲音的 MP4）：聲音逐個 sample 相同，跳到中間和快結尾的地方也是，一次跳讀 0 到 98 KB；打開約 1 ms（建立 FFmpeg 的 AAC 解碼器）。長度不同的都說得出原因：開頭的空白 `ffmpeg` 的命令列不放、兩段 edit 的接縫它沒有先多解一點、沒有 edit list 的分段檔案它少了第一包（Chrome 說的長度和我們的一樣）。
+- **edit list 照 Chrome 全部照順序播**（量過 Chrome 152：一段 4 秒的、兩段共 3 秒的、從後面開始的，長度都對）。不同的一點：長度寫 0（到結尾）的，Chrome 說長度是無限、沒有聲音，我們播到結尾。
+- **AAC 的取樣率和聲道靠解一包看**：FFmpeg 的解碼器對 HE-AAC 從第一包就是 48 kHz、2,048 個 frame，檔案沒說是 HE-AAC 時也是。HE-AAC v2 還原上半部的資料只在第一包有，跳過去之後沒有它的話差 0.4（滿的是 1），所以多解 1 秒。
+- **錄音的時間會跳動**：Chrome 152 的 `MediaRecorder` 錄的 3 秒，每一包（60 ms）的時間和接著算的差 −6 到 12 ms，MP4 和 WebM 都是。原本照檔案說的，會補 5,621 個 frame 的靜音；改成差不到 50 ms 就接著上一包（`packet_times`；Chromium 從 50 ms 起才警告），解出來的和 `ffmpeg` 相同。
+- **沒有目錄的分段檔案，長度是猜的**：90 秒的差 0.6%，8 秒的差 1.5%。Chrome 打開時走過全部的分段，是準的。
+- **弄壞的檔案**（把各種欄位改掉、剪短，10 條 thread）：不解碼的 40 秒 316,340 份、打開 128,624 份，沒有 panic，沒有超過 0.7 秒的；最多用 63 MB（分段裡說有很多個一樣的 sample，上限 1,048,576 個）。連同解碼的 25 秒 4,182 份也沒有。
+- **5a 漏了一個測試**：`dom_api` 的 `can_play_type` 還寫著 Ogg 的 Opus 播不了，5a 那時沒有跑 `dom_api`，這一步改了。
+- **測試**：`media` 34 個單元測試、239 個整合測試，`dom` 474 個、`dom_api` 308 個、`dom_js` 1,069 個、`renderer` 416 個都過；三個 target 的 clippy、`sanity.py` 的各項都過。
+- **mutation test**：103 個都抓到，其中 3 個是測試停住（一個讓打開檔案的迴圈不前進，兩個讓檔案打不開、測試等不到聲音）。第一次沒抓到的有 44 個：41 個補了測試；1 個弄壞的是多餘的檢查，拿掉了；2 個是等價的（跳到兩行表格的交界時從哪一行起、從前一段 edit 開始多解），不算在 103 個裡。

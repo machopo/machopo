@@ -78,6 +78,24 @@ impl Bytes {
         let rest = self.read.get(skipped..).unwrap_or_default();
         Ok(rest.get(..count).unwrap_or(rest))
     }
+
+    /// The same, to be kept: as many as there may be, for nothing is set aside
+    /// for them before they come.
+    pub(crate) fn copy(&mut self, position: u64, count: u64) -> Result<Vec<u8>, ReadError> {
+        let mut copied = Vec::new();
+        loop {
+            let have = copied.len() as u64;
+            let left = usize::try_from(count.saturating_sub(have)).unwrap_or(usize::MAX);
+            if left == 0 {
+                return Ok(copied);
+            }
+            let more = self.some_at(position.saturating_add(have))?;
+            if more.is_empty() {
+                return Ok(copied);
+            }
+            copied.extend(more.get(..left).unwrap_or(more));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -119,6 +137,23 @@ mod tests {
         fn interrupt(&self, _: bool) {}
 
         fn abort(&self) {}
+    }
+
+    #[test]
+    fn a_copy_is_as_long_as_the_file_goes() {
+        let mut bytes = Bytes::new(Arc::new(Positions::default()));
+        for (position, count, has) in [
+            (5, 3, 3),
+            (8, 70_500, 70_500),
+            (90_000, u64::MAX, 10_000),
+            (LEN, 1, 0),
+            (0, 0, 0),
+        ] {
+            let copied = bytes.copy(position, count).unwrap();
+            assert_eq!(copied.len(), has, "{count} at {position}");
+            let expected = (position..).map(|position| position as u8);
+            assert!(expected.zip(&copied).all(|(one, copied)| one == *copied));
+        }
     }
 
     #[test]

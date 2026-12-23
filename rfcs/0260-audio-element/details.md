@@ -219,7 +219,7 @@ server 沒寫 `Accept-Ranges` 時 `seekable` 也是全部，拖曳那次收到 `
 | Firefox | MP4 的 `moov` 是自己的 `mp4parse`，`moof` 是自己的 C++（`MoofParser.cpp`）；WebM 是 `nestegg` | 和一般播放同一份（`TrackBuffersManager.cpp` 裡用 `MP4Demuxer`、`WebMDemuxer`） |
 | WebKit | Apple 平台的 MP4 交給 AVFoundation，WebM 是 `libwebm`；Linux 是 GStreamer | WebM 和一般播放同一份（`SourceBufferParserWebM`） |
 
-開頭和結尾：Chromium 照 FFmpeg 給的丟（MP4 的第一個 edit、Ogg 和 WebM 的 Opus）；Firefox 照 edit list 的 `media_time` 平移時間，負的丟掉，結尾照長度丟；WebKit 的 WebM 用 `CodecDelay`。
+開頭和結尾：Chromium 照 FFmpeg 給的丟（MP4 的 edit list、Ogg 和 WebM 的 Opus；edit 有好幾段時照順序播，量過 Chrome 152）；Firefox 照 edit list 的 `media_time` 平移時間，負的丟掉，結尾照長度丟；WebKit 的 WebM 用 `CodecDelay`。
 
 ## 請求和邊界
 

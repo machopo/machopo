@@ -34,7 +34,32 @@ const TYPES: &[(&str, Codecs)] = &[
     ("audio/flac", Codecs::Implied),
     ("audio/ogg", OGG),
     ("application/ogg", OGG),
+    (
+        "audio/mp4",
+        Codecs::OneOf(&[
+            "mp3", "mp4a.69", "mp4a.6B", "opus", "Opus", "flac", "fLaC", AAC[0], AAC[1], AAC[2],
+            AAC[3], AAC[4], AAC[5], AAC[6], AAC[7], AAC[8],
+        ]),
+    ),
+    ("audio/x-m4a", Codecs::OneOf(&AAC)),
 ];
+
+/// MPEG-2's three, and the three kinds of MPEG-4's, whose numbers may start with
+/// a 0.
+const AAC: [&str; 9] = [
+    "mp4a.66",
+    "mp4a.67",
+    "mp4a.68",
+    ANY_MPEG_4,
+    "mp4a.40.2",
+    "mp4a.40.02",
+    "mp4a.40.5",
+    "mp4a.40.05",
+    "mp4a.40.29",
+];
+
+/// It doesn't say which kind.
+const ANY_MPEG_4: &str = "mp4a.40";
 
 const OGG: Codecs = Codecs::OneOf(&["vorbis", "flac", "fLaC", "opus"]);
 
@@ -46,13 +71,13 @@ pub fn can_play_type(essence: &str, codecs: &str) -> CanPlay {
     };
     let unnamed = codecs.trim_ascii().is_empty();
     let named = |known: &[&str]| {
-        if codecs
-            .split(',')
-            .all(|codec| known.contains(&codec.trim_ascii()))
-        {
-            CanPlay::Probably
-        } else {
+        let mut named = codecs.split(',').map(str::trim_ascii);
+        if !named.clone().all(|codec| known.contains(&codec)) {
             CanPlay::No
+        } else if named.any(|codec| codec == ANY_MPEG_4) {
+            CanPlay::Maybe
+        } else {
+            CanPlay::Probably
         }
     };
     match known {
@@ -78,6 +103,8 @@ mod tests {
             ("audio/flac", CanPlay::Probably),
             ("audio/ogg", CanPlay::Maybe),
             ("application/ogg", CanPlay::Maybe),
+            ("audio/mp4", CanPlay::Maybe),
+            ("audio/x-m4a", CanPlay::Maybe),
             ("audio/x-flac", CanPlay::No),
             ("video/ogg", CanPlay::No),
             ("video/mp4", CanPlay::No),
@@ -112,6 +139,20 @@ mod tests {
             ("audio/ogg", "opus", CanPlay::Probably),
             ("audio/ogg", "Opus", CanPlay::No),
             ("application/ogg", "vorbis", CanPlay::Probably),
+            ("audio/mp4", "mp4a.40.2", CanPlay::Probably),
+            ("audio/mp4", "mp4a.40.05", CanPlay::Probably),
+            ("audio/mp4", "mp4a.40.29", CanPlay::Probably),
+            ("audio/mp4", "mp4a.67", CanPlay::Probably),
+            ("audio/mp4", "mp4a.6B, Opus,fLaC", CanPlay::Probably),
+            ("audio/mp4", "mp4a.40", CanPlay::Maybe),
+            ("audio/mp4", "mp4a.40, opus", CanPlay::Maybe),
+            ("audio/mp4", "mp4a.40, vorbis", CanPlay::No),
+            // One that nobody else plays by software either.
+            ("audio/mp4", "mp4a.40.42", CanPlay::No),
+            ("audio/mp4", "mp4a", CanPlay::No),
+            ("audio/mp4", "avc1.42E01E, mp4a.40.2", CanPlay::No),
+            ("audio/x-m4a", "mp4a.40.2", CanPlay::Probably),
+            ("audio/x-m4a", "mp3", CanPlay::No),
         ] {
             assert_eq!(
                 can_play_type(essence, codecs),
