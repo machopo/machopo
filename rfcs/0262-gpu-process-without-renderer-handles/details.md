@@ -4,11 +4,11 @@
 
 **這些事實怎麼來的**（2026-12-23）：
 
-- 現在的 machopo 是讀程式得來的（`main` 在 `31e8cc37`；RFC 0260 的部分是 `origin/0260` 的 `b683f6d7`）。
+- 原本的 machopo 是讀程式得來的（`main` 在 `31e8cc37`）。
 - Chromium 是當天的 `main`（`16873eff3b`），Firefox 是 `main` 的 `502de44288`，都是讀原始碼。
-- 只做了「實測」那一節的兩個小實驗，沒有寫原型。標【推論】的是推出來的，沒有量。
+- 決定之前只做了「實測」那一節的兩個小實驗，沒有寫原型。標【推論】的是推出來的，沒有量；做完之後整體的效能在 `progress.md`。
 
-## 現在的 machopo
+## 原本的 machopo
 
 | 步驟 | 在哪裡 |
 | --- | --- |
@@ -23,9 +23,9 @@
 其他相關的：
 
 - **這條通道上的 handle 只有共用記憶體**，而且只有 GPU process 給 renderer 這個方向：不開管道、不交檔案，GPU process 送的內容都很小，直接放在訊息裡。
-- `Link::channel_ends` 只有這一個地方用。RFC 0260 加了第二個（`channel_to_peer`，聲音的通道），能附的一端留在 Browser。
+- 用 `Link::channel_ends` 的另一個地方是 RFC 0260 的 `channel_to_peer`（聲音的通道），能附的一端留在 Browser。
 - 同一塊共用記憶體給了就不收回，直到通道結束。所以建立的次數有上限：tile 合計到 64 MiB 為止，影片最多 3 塊。
-- 兩個 renderer 之間的 lane 已經是「Browser 建，一個寫、另一個讀」（`Platform::create_lane`、`lane_reader`、`Control::LaneGranted`、`Mapped`），三個平台都有測試（`crates/ipc/tests/it/lanes.rs`）。不同的地方：lane 的訊息經過 Browser，所以順序由 Browser 保證，兩端的編號也不同，由 Browser 換。
+- 兩個 renderer 之間的 lane 那時就已經是「Browser 建，一個寫、另一個讀」（`Platform::create_lane`、`lane_reader`、`Control::LaneGranted`、`Mapped`），三個平台都有測試（`crates/ipc/tests/it/lanes.rs`）。不同的地方：lane 的訊息經過 Browser，所以順序由 Browser 保證，兩端的編號也不同，由 Browser 換。
 
 ### Windows 的通道為什麼要多一種
 
@@ -34,7 +34,7 @@
 - 兩端寫的都沒有表頭，兩端讀的時候都當成有。
 - 於是對方內容的前 8 個位元組變成長度和 handle 的個數，後面的變成 handle 的數值，被包成 `OwnedHandle`。
 
-這比現在更糟：任何一端都能指定對方 process 裡的 handle。所以要明確分成三種（host 的、child 的、兩端都不附的），不能只是「都不給 process handle」。macOS 和 Linux 的兩端本來就對稱，由核心的 `may_attach`、`peer_may_attach` 決定收不收。
+這比原本更糟：任何一端都能指定對方 process 裡的 handle。所以要明確分成三種（host 的、child 的、兩端都不附的），不能只是「都不給 process handle」。macOS 和 Linux 的兩端本來就對稱，由核心的 `may_attach`、`peer_may_attach` 決定收不收。
 
 ## 實測
 
@@ -53,7 +53,7 @@ Windows 11 Home 10.0.26300，2026-12-23。
 
 - 試的是 `PROCESS_VM_READ`，不是 `PROCESS_DUP_HANDLE`。`sunaba` 把兩種 process 的預設 DACL 都鎖起來（`lock_down_default_dacl`），拒絕的理由和要的是哪個權限無關【推論】。測試也只試 `PROCESS_VM_READ`（`docs/test-gaps.md`）。
 - 沒試降權之前的 GPU process。那時還沒有讀 renderer 送的任何東西。
-- 現在的測試（`gpu_sandbox_windows.rs` 的 `a_gpu_process_reaches_no_network_starts_no_program_and_opens_no_process`）只試開測試自己的 process。
+- 原本的測試（`gpu_sandbox_windows.rs` 的 `a_gpu_process_reaches_no_network_starts_no_program_and_opens_no_process`）只試開測試自己的 process，這份加上一個真的 renderer。
 
 ### 成本
 
@@ -66,8 +66,8 @@ Windows 11 Home 10.0.26300，2026-12-23。
 | map | 1.6（1.9） | 2.4（4.4） |
 | 第一次寫（影片寫 3.3 MB） | 75.6（88.0） | 908.5（1071.1） |
 
-- 之後要放進兩個 process，現在是一個（map 都是兩次），多約 2 到 3 µs。
-- 訊息多 3 個單程（要、給寫的、map 好了、給讀的、可以寫了，共 5 個；現在 2 個）。RFC 0246 量的來回一趟是 Linux 6.9 µs、macOS 6.7 µs（Windows 沒有量），所以多約 10 µs【推論】，前提是每條 IO thread 都閒著。
+- 要放進兩個 process，原本是一個（map 都是兩次），多約 2 到 3 µs。
+- 訊息多 3 個單程（要、給寫的、map 好了、給讀的、可以寫了，共 5 個；原本 2 個）。RFC 0246 量的來回一趟是 Linux 6.9 µs、macOS 6.7 µs（Windows 沒有量），所以多約 10 µs【推論】，前提是每條 IO thread 都閒著。
 - 一個 60 fps 的 frame 是 16.7 ms。
 
 ## 做法的比較
@@ -82,7 +82,7 @@ Windows 11 Home 10.0.26300，2026-12-23。
 ### B. GPU process 建，Browser 代為複製
 
 - 路線圖和 RFC 0250 第 96 條寫的是這個，因為 Chromium 這樣做。
-- Windows 上 child 寫的內容現在沒有表頭，Browser 沒有讀出 handle 的程式。要加：從 GPU process 的內容讀出一個數值，用 Browser 對它的 process handle 拉出來，再放進 renderer。
+- Windows 上 child 寫給 Browser 的內容沒有表頭，Browser 沒有讀出 handle 的程式。要加：從 GPU process 的內容讀出一個數值，用 Browser 對它的 process handle 拉出來，再放進 renderer。
 - 拉的時候要擋掉的：pseudo handle（`-1` 是「自己的 process」，拉出來就是 GPU process 的全部權限；Firefox 的註解說到 `-12` 都有問題）、不是共用記憶體的 handle（要問 kernel 是哪一種）、可寫或不可寫。漏一個，被攻破的 GPU process 就能把別的東西放進 renderer。
 - 換來的只有「GPU process 自己決定什麼時候建」，machopo 用不到。
 
@@ -100,7 +100,7 @@ Windows 11 Home 10.0.26300，2026-12-23。
 ### E. 連線時給固定幾塊
 
 - 最簡單，不用「要」這個動作。
-- tile 要多少看頁面和視窗：現在上限是 64 MiB，每個 renderer 一開始就給滿太浪費，給少了就要多複製。影片還要另外 48 MiB，而大多數頁面沒有影片。
+- tile 要多少看頁面和視窗：上限是 64 MiB，每個 renderer 一開始就給滿太浪費，給少了就要多複製。影片還要另外 48 MiB，而大多數頁面沒有影片。
 - RFC 0250 第 96 條也沒選：不夠時像素走訊息複製，沒有量過會慢多少。
 
 ### 只改 Windows，或三個平台一起
@@ -147,19 +147,6 @@ Chromium 兩種都有：沙箱裡的 process 向 broker 要共用記憶體，做
 - parent 收 child 的 handle 時不收 pseudo handle，還有 `IsAllowedHandleType`：問 kernel 是哪一種，只收清單上的。
 
 兩家的共同點：process handle 只在 Browser，child 只信 Browser 給的數值。A 也守這兩點。
-
-## 和 RFC 0260 重疊的地方
-
-`origin/0260` 改到同一段：
-
-| 檔案 | 0260 做了什麼 | K 要注意的 |
-| --- | --- | --- |
-| `crates/ipc/src/endpoint.rs` | `Link::channel_to_peer`，用 `channel_ends(self)` 建 | `channel_ends` 拿掉之後，它要用自己的函式 |
-| `crates/ipc/src/platform/mod.rs` | `channel_to_self`：兩端都在這個 process 裡（renderer 在 Browser 的 process 裡時） | 能附的一端一樣留在 Browser，不受影響；和 `channel_to_peer` 一起換 |
-| `crates/ipc/src/platform/windows/channel.rs` | `ends` 抽成 `ends_to`，加 `new_ends` | 能附的一端不再是 `PendingEnd`，直接是 Browser 自己的通道 |
-| `crates/ipc/soundness.md` | 「信任誰」、G3、K5、審查清單 | 同幾段都要再改 |
-
-第 1 段只加新的函式，這幾處都不用改，現在就能開始；第 2 段要改這幾處，等它的第 1 段 merge（`README.md` 的「分階段」）。
 
 ## 參考資料
 

@@ -1,24 +1,23 @@
 # RFC 0262：GPU process 不拿 renderer 的 process handle
 
 - 開始日期：2026-12-23
-- 狀態：🚧 已排程：2026-12-23（已決定的事項第 1 到 4 條，和下面的詳細設計）
-- 細節：`details.md`
-- 進度：`progress.md`
+- 狀態：✅ 已完成：2026-12-23
+- 細節：`details.md`；進度和驗收：`progress.md`
 
 ## 摘要
 
-[RFC 0258](../0258-media-roadmap/README.md) 路線圖的 K。現在 Windows 上的 GPU process 拿著每個 renderer 的 process handle，被攻破時能完全控制每個 renderer。它拿著只為了一件事：把共用記憶體放進 renderer。
+[RFC 0258](../0258-media-roadmap/README.md) 路線圖的 K。原本 Windows 上的 GPU process 拿著每個 renderer 的 process handle，被攻破時能完全控制每個 renderer。它拿著只為了一件事：把共用記憶體放進 renderer。
 
-改由 Browser 建這些共用記憶體，可寫的一份給 renderer、唯讀的一份給 GPU process（已決定的事項第 1 條）。renderer 和 GPU process 之間的通道照舊直接連，但上面不再有任何 handle，兩端互不信任。三個平台用同一套（第 2 條）。像素和畫面照舊直接送，只有「多建一塊共用記憶體」時經過 Browser。
+現在由 Browser 建這些共用記憶體，可寫的一份給 renderer、唯讀的一份給 GPU process（已決定的事項第 1 條）。renderer 和 GPU process 之間的通道照舊直接連，但上面不再有任何 handle，兩端互不信任。三個平台用同一套（第 2 條）。像素和畫面照舊直接送，只有「多建一塊共用記憶體」時經過 Browser。
 
 ## 動機
 
-現況（`details.md` 的「現在的 machopo」）：
+原本的樣子（`details.md` 的「原本的 machopo」）：
 
 - renderer 把 tile 和影片的畫面寫進共用記憶體，GPU process 讀。這些記憶體由 GPU process 建，再放進 renderer。
 - macOS 和 Linux 由 kernel 把 handle 搬過去。Windows 沒有這種機制：要對方的 process handle，用 `DuplicateHandle` 放進去。
 - 只有 `PROCESS_DUP_HANDLE` 的 process handle 也換得到對方的全部權限（RFC 0246 第 4 條，實測過）。所以在 Windows 上，被攻破的 GPU process 能控制每個 renderer，讀到每個開著的網站的資料。
-- renderer 這一側也信任 GPU process：把它寫的數值直接當成自己的 handle（`crates/ipc/soundness.md` 的 I5）。
+- renderer 這一側也信任 GPU process：把它寫的數值直接當成自己的 handle。
 
 RFC 0250 第 96 條先留著這一點，期限訂在 GPU process 收網頁直接給的繪圖指令（WebGL、WebGPU）之前。硬體解碼（路線圖的 H）放在 GPU process 的話，網頁給的壓縮資料也會進那裡，所以要更早。
 
@@ -37,13 +36,13 @@ RFC 0250 第 96 條先留著這一點，期限訂在 GPU process 收網頁直接
 - 它讓 renderer 當掉（送壞訊息、不還共用記憶體）：重新載入分頁就好，洩漏不了別的網站的資料。
 - WebGL、WebGPU、硬體解碼本身。
 
-要解決的 `docs/limitations.md` 裡的限制：「Windows 上 GPU process（預設）從啟動就在 sandbox 裡……」那一條的「擋不住的：(1) 被攻破的 GPU process 能完全控制每個 renderer」。`docs/architecture.md` 和 Chromium 比較的表裡，Viz 在哪個 process 那一列也寫了這件事，一起改。
+解決了 `docs/limitations.md` 裡的限制：「Windows 上 GPU process（預設）從啟動就在 sandbox 裡……」那一條的「擋不住的：被攻破的 GPU process 能完全控制每個 renderer」。
 
 ## 設計概要
 
 網頁的作者和使用者看不出差別。對改這部分程式的人：
 
-| | 現在 | 之後 |
+| | 原本 | 現在 |
 | --- | --- | --- |
 | 共用記憶體誰建 | GPU process | Browser |
 | 怎麼到 renderer | GPU process 放進去 | Browser 放進去（本來就會） |
@@ -61,38 +60,36 @@ RFC 0250 第 96 條先留著這一點，期限訂在 GPU process 收網頁直接
 5. GPU process map 好了，在直接通道上告訴 renderer「這塊可以寫了」。
 6. 之後這塊一直重複用：renderer 寫、在直接通道上說「第幾塊、多長」，GPU process 讀完還回來。Browser 不再碰它。
 
-和現在兩個 renderer 之間的 lane（`crates/ipc/README.md`）是同一套順序，差別只在訊息走直接通道、不經過 Browser。
+和兩個 renderer 之間的 lane（`crates/ipc/README.md`）是同一套順序，差別只在訊息走直接通道、不經過 Browser。
 
 ## 詳細設計
 
-2026-12-23 確認。做的時候發現不對，照 `docs/README.md` 的「做到一半、有設計改變時」改這裡。
-
 ### 直接通道：兩端都不能附 handle
 
-- 兩個 child 之間的通道，兩端都不能附。現在的 `Link::channel_ends`（其中一端能附）做完時拿掉。`PendingEnd` 不再有 process handle 這個欄位：不是「不給」，是沒有地方放。
-- **Windows 的通道要多一種**。現在一條通道一定是一端寫表頭（裡面有 handle 的數值）、另一端讀表頭。兩端都當成「不能附」直接接起來會出事：各自把對方的內容當成表頭，從裡面拿出數值當 handle。新的一種兩個方向都沒有表頭，收的一端沒有把數值變成 handle 的程式。
-- Browser 自己留一端的通道（RFC 0260 的 `Link::channel_to_peer` 和 `channel_to_self`）照舊能附：Browser 本來就拿著 child 的 process handle。它們要有自己的函式，不經過 `ChannelEnd`，這樣「能附的一端」不可能放進給 child 的訊息。
+- 兩個 child 之間的通道（`Link::direct_channel`），兩端都不能附。原本的 `Link::channel_ends`（其中一端能附）拿掉了。Windows 的 `PendingEnd` 不再有 process handle 這個欄位：不是「不給」，是沒有地方放。
+- **Windows 的通道多一種**。原本一條通道一定是一端寫表頭（裡面有 handle 的數值）、另一端讀表頭。兩端都當成「不能附」直接接起來會出事：各自把對方的內容當成表頭，從裡面拿出數值當 handle。新的一種兩個方向都沒有表頭，收的一端沒有把數值變成 handle 的程式。
+- Browser 自己留一端的通道（RFC 0260 的 `Link::channel_to_peer` 和 `channel_to_self`）照舊能附：Browser 本來就拿著 child 的 process handle。它們有自己的函式，能附的一端直接是 Browser 自己的通道，這樣「能附的一端」不可能放進給 child 的訊息。
 
 ### 共用記憶體：Browser 建
 
 - Browser 那一端的 `ipc` 為每條直接通道記一份帳（已決定的事項第 4 條）：寫的是哪個 renderer、讀的是哪個 GPU process、給了多少。要、給、map 好了都是 `ipc` 的控制訊息，走 child 和 Browser 的通道；child 那一端把收到的共用記憶體放進直接通道。編號由 Browser 給，同一塊在兩端是同一個編號。
-- 用 `Platform::create_lane` 和 `lane_reader` 建：三個平台都有，在兩個 child 之間也有測試。`create_lane` 會 map 一份給 Browser 讀，這裡用不到，建好就放掉；兩個 child 都放掉時記憶體就還給系統。
+- 和 lane 一樣用 `Platform::create_lane` 和 `lane_reader` 建。`create_lane` 會 map 一份給 Browser 讀，這裡用不到，建好就放掉；兩個 child 都放掉時記憶體就還給系統。
 - 先後順序不靠兩條通道剛好照順序到：
   - renderer 說 map 好了，Browser 才給 GPU process。Linux 本來就要這樣（先 map 成可寫，再封成唯讀）。
   - GPU process map 好了，才在直接通道上說可以寫。renderer 在那之前不用它，所以訊息不會提到 GPU process 還沒有的編號。
-  - 「可以寫了」用現在的 `Released`：renderer 收到新的一塊時先當成「送出去了、還沒還」，不用新的訊息。
-- 一開始的 16 塊 tile 由 Browser 在連線時給（`Link::grant_direct`），和現在 Viz 在 Browser 裡時一樣。
+  - 「可以寫了」用原本就有的 `Released`：renderer 收到新的一塊時先當成「送出去了、還沒還」，不用新的訊息。
+- 一開始的 16 塊 tile 由 Browser 在連線時給（`Link::grant_direct`），和 Viz 在 Browser 裡時一樣。
 - **讀的一端（GPU process）的那一端要先送**：renderer map 好的一塊馬上就給 GPU process，那時它要已經知道有這條通道，不然那一塊會被丟掉。`ipc` 直接拒絕反過來的順序，不靠上層記得。
 - child 裡，收共用記憶體的是它和 Browser 的通道，用的是直接通道，兩個可以在不同的 thread 上：中間經過一個信箱（`endpoint/direct.rs` 的 `Coming`）。
 - child 和 Browser 的通道結束時，直接通道跟著結束：沒有人會再給它共用記憶體，等的人要醒來。
 
 ### Browser 檢查什麼
 
-路線圖原本要定的是「代為複製時檢查 GPU process 交來的東西」。Browser 自己建的話，沒有東西要檢查。剩下的是 renderer 說的話：
+路線圖原本要定的是「代為複製時檢查 GPU process 交來的東西」。Browser 自己建，所以沒有這種東西要檢查。剩下的是 renderer 說的話：
 
 | renderer 說 | Browser 檢查 |
 | --- | --- |
-| 要一塊（哪條通道、多長） | 通道是它的、還開著；沒超過上限（tile 合計 64 MiB，影片 3 塊 16 MiB，和現在一樣）；它還沒 map 的不超過固定塊數。超過的不理 |
+| 要一塊（哪條通道、多長） | 通道是它的、還開著；沒超過上限（tile 合計 64 MiB，影片 3 塊 16 MiB，和原本一樣）；它還沒 map 的不超過固定塊數。超過的不理 |
 | 這塊 map 好了 | 是給它的、還沒說過；不是就是壞訊息 |
 
 通道已經換掉（GPU process 重開）時，提到舊通道的不是壞訊息：renderer 可能還沒聽說。
@@ -102,40 +99,34 @@ RFC 0250 第 96 條先留著這一點，期限訂在 GPU process 收網頁直接
 - **還沒 map 的上限**：lane 是 16 塊。這裡一開始就給 16 塊，影片的請求剛好在那時來會被丟掉，而等的人只要一次，會一直等。所以 tile 最多 32 塊、影片的大塊另外算（它的總塊數就是上限），而且等的人每次被叫醒、還是沒有夠長的一塊時再要一次（`Direct.tla` 的 `ask_once`：只要一次真的會等不到）。
 - **GPU process 重開**：新的通道有新的帳，舊的共用記憶體跟著舊通道放掉。
 - **Viz 在 Browser 裡**（`--in-process-gpu`、退回 thread）：沒有直接通道，不變。
-- **等共用記憶體的 thread**（raster、之後的解碼）：現在等 GPU process 的 IO thread，之後多等 Browser 的。IO thread 都不等人，不會互等。
+- **等共用記憶體的 thread**（raster、之後的解碼）：原本等 GPU process 的 IO thread，現在多等 Browser 的。IO thread 都不等人，不會互等。
 
 ### renderer 不再信任的地方
 
-`crates/ipc/soundness.md` 的 I5 最後一條（「兩個 child 之間的通道上……也是這幾處」）和「信任誰」裡「拿到不能附 handle 的一端的 child 信任拿到能附的一端的 child」整段刪掉，換成「兩個 child 之間互不信任」。這條通道上只剩位元組和編號，都由核心檢查。
+`crates/ipc/soundness.md` 原本寫「拿到不能附 handle 的一端的 child 信任拿到能附的一端的 child」（「信任誰」和 I5），現在是「兩個 child 之間互不信任」。這條通道上只剩位元組和編號，都由核心檢查。
 
 ### 測試
 
 - `ipc` 的跨 process 測試（三個平台）：Browser 給的共用記憶體一個 child 寫、另一個讀；讀的 map 不成可寫；任一端附 handle 都是壞訊息；通道關掉後兩邊放掉；超過上限的不給。
-- Windows：兩端都不能附的通道上，內容長得像表頭也只是內容。`ends_between_children.rs` 裡能附的一端給 child 的測試，第 2 段跟著 `Link::channel_ends` 拿掉。
-- **從外面看**：列出真的 GPU process 拿著的 handle，沒有一個是 process。這是整份 RFC 要保證的事，要在真的 machopo 上測。
+- Windows：兩端都不能附的通道上，內容長得像表頭也只是內容。
+- **從外面看**：列出真的 GPU process 拿著的 handle，沒有一個是 process。這是整份 RFC 要保證的事，所以在真的 machopo 上測。
 - GPU process 開不了 renderer：原本的測試只試了開一般權限的 process，加上一個真的 renderer。試的是 `PROCESS_VM_READ`；`PROCESS_DUP_HANDLE` 要 `sunaba` 的測試程式先有這一種（`docs/test-gaps.md`）。
-- fuzz：`ipc` 多一個 target（`direct`：直接通道的兩端輪流亂送；和 `endpoint` 分開，輸入的格式不同，語料也各自長）；`browser fuzz` 多一個反方向的 target（`gpu_to_renderer`：被接管的 GPU process 對 renderer 那一端）。原本打算加在 `renderer_to_gpu` 裡，改成分開：兩個方向被測的那一端不同（一個是 GPU process 的 IO thread，一個是 renderer 的 IO thread、送 Viz 的路和 compositor thread），輸入的格式也不同，語料要各自長。
+- fuzz：`ipc` 多一個 target（`direct`：直接通道的兩端輪流亂送；和 `endpoint` 分開，輸入的格式不同，語料也各自長）；`browser fuzz` 多一個反方向的 target（`gpu_to_renderer`：被接管的 GPU process 對 renderer 那一端）。不加在 `renderer_to_gpu` 裡：兩個方向被測的那一端不同（一個是 GPU process 的 IO thread，一個是 renderer 的 IO thread、送 Viz 的路和 compositor thread），輸入的格式也不同，語料要各自長。
 - TLA+：另寫一份 `Direct.tla`。`Lanes.tla` 的重點是 port 換人和 host 轉送，這裡都沒有；這裡的重點是三條通道之間沒有先後。
 - mutation test；`test.py ipc fuzz`、`miri`、`models`、`verus`、`tla`；`test.py browser fuzz`。
 - 效能：`bench.py ipc`、`bench.py video` 前後各跑一次；第一個 frame 的時間。
 
 ### 分階段
 
-1. **`ipc`**：兩端都不能附的通道、Browser 建的共用記憶體，三個平台，連同測試、soundness、fuzz、TLA+。只加新的，舊的 `Link::channel_ends` 照用；新的還沒有人用。
-2. **換過去**：`protocol`、`browser`、`viz`、`renderer` 改用新的；拿掉 `Link::channel_ends` 和能附的一端給 child 的程式，`channel_to_peer` 換成自己的函式；「從外面看」和「開不了 renderer」的測試、`renderer_to_gpu_fuzz`、效能；改文件。
+兩段，都在 Windows 和 macOS 的機器上跑過（CI 只有 Linux），結果在 `progress.md`：
 
-兩段都要在 Windows 和 macOS 的機器上跑過才算做完（CI 只有 Linux）。
-
-**開始的時間**：
-
-- 第 1 段不用等別的 RFC。它和 RFC 0260 碰到同幾個檔案（`details.md` 的「和 RFC 0260 重疊的地方」），但不改它用的函式，衝突只在相鄰的幾行和 `crates/ipc/soundness.md` 的同幾段。
-- 第 2 段等 RFC 0260 的第 1 段 merge：要拿掉的 `Link::channel_ends`，它的 `channel_to_peer` 正在用。
-- 第 1 段做完先留在 branch 上，等 RFC 0260 的第 1 段進了 `main` 再 rebase、merge：衝突由這邊解，`main` 上也不會有一段時間留著沒有人用的 API。
+1. **`ipc`**：兩端都不能附的通道、Browser 建的共用記憶體，三個平台，連同測試、soundness、fuzz、TLA+。
+2. **換過去**：`protocol`、`browser`、`viz`、`renderer` 改用新的；拿掉 `Link::channel_ends` 和能附的一端給 child 的程式，RFC 0260 的 `channel_to_peer` 換成自己的函式；「從外面看」和「開不了 renderer」的測試、`gpu_to_renderer` 的 fuzzer、效能。
 
 ## 缺點
 
 - **多建一塊時慢一點**：單程從 2 趟變 5 趟，估計多約 10 µs【推論】。同一塊第一次寫就要 76 µs（tile 的 256 KiB）到 909 µs（影片的 3.3 MB），而且之後一直重複用（`details.md` 的「成本」）。整體量不出來：第一個 frame 和每個 frame 都重畫的 canvas，換之前和之後一樣（`progress.md`）。
-- **Browser 的 IO thread 忙時，新的一塊要等它**。現在 GPU process 自己給，不受影響。
+- **Browser 的 IO thread 忙時，新的一塊要等它**。原本 GPU process 自己給，不受影響。
 - `ipc` 多一份帳和幾種控制訊息，Windows 的通道多一種。能附的一端給 child 的程式拿掉，抵掉一部分。
 
 ## 理由和其他做法

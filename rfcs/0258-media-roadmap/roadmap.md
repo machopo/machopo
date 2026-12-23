@@ -46,7 +46,7 @@
   - 每個 `SourceBuffer` 的額度（Chromium 桌面版影像約 150 MB【照記憶，沒讀原始碼】），丟哪些。
   - `MediaSource` 在 worker 裡做不做。
   - VP8 加 Vorbis 的 WebM：WPT 的 `media-source` 的 WebM 多半是這個，也都有 MP4 的版本。
-- **K**：在 [RFC 0262](../0262-gpu-process-without-renderer-handles/README.md) 的「已決定的事項」。留在這裡的只有順序：H 選了專用的解碼 process 時，那個 process 一開始就不拿 renderer 的 handle；K 仍然要在 WebGL、WebGPU 之前做。
+- **K**：在 [RFC 0262](../0262-gpu-process-without-renderer-handles/README.md) 的「已決定的事項」。2026-12-23 做完，三個平台都過。留給 H 的：選了專用的解碼 process 時，它和 renderer、GPU process 之間用同一種通道，一開始就不拿 renderer 的 handle。
 - **H**：
   - 在哪個 process：GPU process（Chromium；畫面和合成同一個 device），或專用的（Firefox 在 macOS 和 Linux；Windows 的也在 GPU process）。連帶決定軟體解碼要不要搬（`README.md` 第 5 條）。
   - 每個平台用哪個 API：Windows 是 D3D11 或 D3D12 Video，直接用、經過 Media Foundation，或經過 FFmpeg；Linux 是 VA-API 或 Vulkan Video（驅動支援 VP9 的情況要查）。純用 FFmpeg 的硬體解碼能省多少平台的程式。
