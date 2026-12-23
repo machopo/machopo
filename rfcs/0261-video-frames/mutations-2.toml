@@ -902,3 +902,36 @@ to = '''
                     { let _ = shown; Ok(()) },
                     "video frames shown",'''
 test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "told_what_its_videos_show"]
+
+[[mutant]]
+name = "compositor: a BeginFrame waiting as the sink is lost still waits after"
+file = "crates/compositor/src/proxy_impl.rs"
+from = '''
+        } else if std::mem::take(&mut self.begin_frame_pending) {
+            // One that waits for its main frame'''
+to = '''
+        } else if self.begin_frame_pending {
+            // One that waits for its main frame'''
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "--", "proxy_impl::"]
+
+[[mutant]]
+name = "compositor: the Viz of a lost sink isn't told of the BeginFrame that waited"
+file = "crates/compositor/src/proxy_impl.rs"
+from = '''
+            // sends no other before it.
+            self.host_impl.frame_sink().did_not_produce_frame();'''
+to = '''
+            // sends no other before it.'''
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "--", "proxy_impl::"]
+
+[[mutant]]
+name = "compositor: the Viz of a lost sink is answered though no BeginFrame waited"
+file = "crates/compositor/src/proxy_impl.rs"
+from = '''
+        } else if std::mem::take(&mut self.begin_frame_pending) {
+            // One that waits for its main frame'''
+to = '''
+        } else {
+            self.begin_frame_pending = false;
+            // One that waits for its main frame'''
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "--", "proxy_impl::"]

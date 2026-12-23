@@ -119,7 +119,7 @@
 
 **mutation test**
 
-- `mutations-2.toml`（第 2 步的，`viz`、`viz_platform`、`protocol`、`compositor`、`browser`）：90 條都抓得到，其中 1 條（等待不會結束）是測試一直等到時間到，1 條（影片的等待照系統計時器結束）只有在 Windows 上才有差別。第一次跑時漏了 9 條，都補了測試：
+- `mutations-2.toml`（第 2 步的，`viz`、`viz_platform`、`protocol`、`compositor`、`browser`）：93 條都抓得到，其中 1 條（等待不會結束）是測試一直等到時間到，1 條（影片的等待照系統計時器結束）只有在 Windows 上才有差別。第一次跑時漏了 9 條，都補了測試：
   - 影片時間的偏移沒有放掉；同一次螢幕更新挑了兩次；拿到別的 client 同號碼的影片。
   - 沒有另外叫醒 Viz，影片要等到「client 一秒沒回答」的那次醒來才換。
   - Viz thread 照的是一開始的 vsync，不是最後一個 tick 的。
@@ -140,3 +140,11 @@
 | `python3 scripts/test.py boundary`、再 `--explore 20` | 84 個情境都符合預期：82 個過，2 個（`filtered-elements`、`storage-events-near-the-quota`）本來就預期不過；20 個新的 seed 都過 |
 | `python3 scripts/test.py scenarios --window` | 123 個都過；pipe 和視窗像素的檢查都過 |
 | `python3 scripts/bench.py ipc --against 833818a6`（這份 RFC 之前的 commit） | 15 個項目裡，13 個前後差 4% 以內、範圍重疊。另外兩個單獨再量 8 次：`upload-body`（64 MiB）慢 6%，範圍重疊；**`post-message`（32 MiB 的 `postMessage`）慢 4%，範圍不重疊**（1,963 → 1,882 MiB/s）。都改成 8 MiB 再量 8 次，兩個都一樣快，所以是第 1 步的取捨：renderer 送給 Browser 超過 16 MiB 的內容不再用 region |
+
+### 第 2 步在 Linux 的 CI 上（2026-12-23）
+
+`94f9566d` 的第一次在下載預編的 FFmpeg 時斷線，沒有跑到測試；重跑的 9,105 個通過、1 個失敗。第 1 步的 2 個失敗都過了，影片的測試（顏色是 llvmpipe 畫的）也都過。
+
+- 失敗的是 `a_gpu_process_started_again_is_told_the_tab_again_in_process`，**這份 RFC 之前就有的錯**，要剛好碰上：等 main frame 做完才畫的模式（網頁測試用）裡，GPU process 沒了的時候，compositor 還沒回答的 `BeginFrame` 一直掛著；新的 Viz 不知道有它，送來下一個，compositor thread 在 debug build 的檢查 panic。平常的模式會把期限提前到當下，沒有這個問題。
+- 改成 frame sink 沒了的當下就回答（`ProxyImpl::did_lose_layer_tree_frame_sink`）。那個測試在 Windows 上重複 40 次沒有碰到，所以照順序排出來的是單元測試 `a_begin_frame_waiting_for_the_main_frame_ends_with_the_frame_sink`，改之前會失敗；弄壞的 3 條在 `mutations-2.toml`。
+- 改完之後，`cargo test -p compositor -p renderer -p browser -p shell`（Windows）2,778 個通過、0 個失敗，clippy 過。

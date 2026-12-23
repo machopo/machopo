@@ -377,6 +377,12 @@ impl ProxyImpl {
         self.needs_redraw = true;
         if self.commit_deadline.is_some() {
             self.commit_deadline = Some(Instant::now());
+        } else if std::mem::take(&mut self.begin_frame_pending) {
+            // One that waits for its main frame however long that takes. It
+            // may be of a Viz that is gone, and the one in its place sends
+            // its own without waiting for this one's answer; one still there
+            // sends no other before it.
+            self.host_impl.frame_sink().did_not_produce_frame();
         }
         // Its sink may be another's, in a GPU process started again, which
         // was never asked for `BeginFrame`s: it is told again either way
@@ -3367,6 +3373,47 @@ mod tests {
             "wait_for_all_pipeline_stages_before_draw rasters full interest inline and never queues idle prepaint"
         );
         assert_eq!(s.proxy.host_impl.resident_tiles(), 8);
+    }
+
+    /// The Viz that sent the `BeginFrame` still waiting for the main frame
+    /// may be gone, and the one in its place sends its own: the last is
+    /// answered as the sink is lost, whichever Viz it is.
+    #[test]
+    fn a_begin_frame_waiting_for_the_main_frame_ends_with_the_frame_sink() {
+        let mut s = setup_with_settings(LayerTreeSettings {
+            default_tile_size: 64,
+            wait_for_all_pipeline_stages_before_draw: true,
+            ..LayerTreeSettings::default()
+        });
+        s.host.set_document_id(DocumentId(1));
+        s.host.set_viewport_scroll_node(Some(viewport_node()));
+        s.proxy.set_needs_begin_main_frame(true);
+        s.proxy.begin_frame(args(1));
+        s.proxy.commit(commit(&mut s.host, Vec::new()));
+        s.proxy.begin_frame(args(2));
+        s.viz.take();
+
+        s.proxy.did_lose_layer_tree_frame_sink();
+        assert_eq!(
+            s.viz.take(),
+            [ToViz::DidNotProduceFrame, ToViz::NeedsBeginFrame(true)]
+        );
+        // What was drawn is drawn again, though the main frame isn't done.
+        s.proxy.begin_frame(args(1));
+        assert!(matches!(s.viz.take()[..], [ToViz::Frame { .. }]));
+        // It is no answer to a `BeginFrame` as it is done.
+        s.host
+            .set_root_layer(layer(display_list(Color::rgb(0, 0, 255))));
+        s.proxy.commit(commit(&mut s.host, Vec::new()));
+        assert_eq!(s.viz.take(), []);
+        s.proxy.begin_frame(args(2));
+        assert_eq!(s.viz.take(), []);
+        s.proxy.begin_main_frame_aborted();
+        assert!(matches!(s.viz.take()[..], [ToViz::Frame { .. }]));
+
+        // None waits: there is none to answer.
+        s.proxy.did_lose_layer_tree_frame_sink();
+        assert_eq!(s.viz.take(), [ToViz::NeedsBeginFrame(true)]);
     }
 
     #[test]
