@@ -1259,6 +1259,7 @@ html/semantics/embedded-content/media-elements/audio_loop_base.html
 html/semantics/embedded-content/media-elements/audio_loop_seek_to_eos.html
 html/semantics/embedded-content/media-elements/audio_volume_check.html
 html/semantics/embedded-content/media-elements/autoplay-supported-by-permissions-policy.html
+html/semantics/embedded-content/media-elements/controlsList.tentative.html
 html/semantics/embedded-content/media-elements/crashtests/no-blocking-loads-gc-crash.html
 html/semantics/embedded-content/media-elements/error-codes/error.html
 html/semantics/embedded-content/media-elements/event_canplay.html
@@ -1297,6 +1298,7 @@ html/semantics/embedded-content/media-elements/no-autoplay-audio-history-back-do
 html/semantics/embedded-content/media-elements/paused_false_during_play.html
 html/semantics/embedded-content/media-elements/paused_true_during_pause.html
 html/semantics/embedded-content/media-elements/preload_reflects_none_autoplay.html
+html/semantics/embedded-content/media-elements/preserves-pitch.html
 html/semantics/embedded-content/media-elements/ready-states/autoplay.html
 html/semantics/embedded-content/media-elements/readyState_during_canplay.html
 html/semantics/embedded-content/media-elements/readyState_during_canplaythrough.html

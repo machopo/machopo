@@ -30,7 +30,7 @@
 | 3g WPT、情境、整段的檢查 | 完成 | 2026-12-23 |
 | 4a 滑桿：用滑鼠拖，由左到右和由右到左 | 完成 | 2026-12-23 |
 | 4b 改速度的聲音：WSOLA、重新取樣、時鐘 | 完成 | 2026-12-24 |
-| 4c `playbackRate`、`defaultPlaybackRate`、`preservesPitch`、`controls`、`controlsList` | | |
+| 4c `playbackRate`、`defaultPlaybackRate`、`preservesPitch`、`controls`、`controlsList` | 完成 | 2026-12-24 |
 | 4d 控制列 | | |
 | 4e WPT、情境、整段的檢查 | | |
 | 5 AAC、Opus | | |
@@ -61,6 +61,7 @@
 | `<audio>` 從伺服器的檔案到裝置：播完、請求的標頭、播不了的檔案、斷線、`<source>`、CSP、`blob:`、離開頁面 | `cargo test -p browser --test it -- audio_element`；`cargo test -p renderer --lib -- media_player media_elements_file` |
 | ORB：從中間要一個檔案，從頭看過的那個文件才放行 | `cargo test -p net -- orb media_urls`；`cargo test -p browser --lib -- media_urls the_middle_of` |
 | 改速度的聲音：純音的音調和雜音、長度、換速度時沒有「啪」、聽到哪裡、要先解多少、暫停、跳、循環、沒有人聽得到時 | `cargo test -p media --lib`；`cargo test -p media --test it player_rate`；`cargo test -p media_base` |
+| `playbackRate`、`defaultPlaybackRate`、`preservesPitch`、`controls`、`controlsList` | `cargo test -p dom -p dom_api -p dom_js -p renderer media`；WPT 的 `volumechange-ratechange-queue-task.html`、`controlsList.tentative.html`、`preserves-pitch.html`；情境 `audio` |
 | 滑桿：按、拖、放開、在外面放開、拖的時候被停用；由左到右和由右到左；事件的順序；方向鍵；把手和軌道跟著值動 | `cargo test -p dom_api -- controls slider`；`cargo test -p dom --test it ua_shadow`；`cargo test -p layout --test it a_ranges_thumb`；`cargo test -p paint --test it range`；`python3 scripts/test.py scenarios demo-forms`；`python3 scripts/test.py wpt pointerevents/` |
 | DevTools 看到的聲音的請求 | `cargo test -p shell --test it -- a_sound_files_request_is_told` |
 | 原型的四個條件 | `prototype/README.md` 的指令，三個平台 |
@@ -788,3 +789,13 @@ server 說得比較少時，600 秒的固定位元率的 MP3（沒有 Xing），
 - **mutation test**：90 個都抓到（其中 7 個是測試等不到，40 秒後停掉），另有 1 個等價（`docs/test-gaps.md`）。第一次沒抓到的 19 個：3 個弄壞的是多餘的程式，拿掉了（上面 Chromium 的那一步是其中之一），14 個補了測試，1 個是跑錯了測試，1 個是等價的那個。
 - **`paused_and_played_at_once_it_keeps_its_sink` 不穩定**（4,000 次有 1 次，之前就有）：player 的 thread 讀到最後時會問現在播到哪裡，測試沒有等它讀完。等它停下來再往下走，之後 60,000 次都過。
 - **`as_much_is_read_ahead_as_there_is_use_for` 也不穩定**（16,000 次有 5 次，之前就有）：先解 2 秒是從 player 的 thread 醒來時播到的地方算，測試當成一定是要完五段之後才醒。放寬到早醒的也算，之後 16,000 次都過。
+
+### 4c 元素的屬性
+
+2026-12-24，Linux。
+
+- **做了什麼**：`playbackRate`、`defaultPlaybackRate`、`preservesPitch` 接到 4b 的 player；`controls` 和 `controlsList` 只反映屬性，控制列是 4d。速度是 0 時 player 停著，但是 `paused` 還是 false（和 Chrome 一樣）。`about:demo` 能選速度，和要不要維持音調。
+- **測試**：`dom`、`dom_api`、`dom_js`、`renderer` 和 `<audio>` 有關的都過，情境 `audio`（兩種鍵盤）過。
+- **WPT**：`media-elements/` 387 項，沒有非預期的。加了 2 份：`controlsList.tentative.html`（`<audio>` 的過，`<video>` 的不過）、`preserves-pitch.html`（前 2 項過，其他的要 `AudioContext`）；`volumechange-ratechange-queue-task.html` 原本等到逾時，現在全過。
+- **沒有加的 WPT**：`playbackRate.html` 全部是 `<video>`。`user-interface/muted-playbackrate.tentative.html` 要 `playbackRate` 是 16 或 0.0625 時 `muted` 是 true，和第 31 條（照 Chrome，都有聲音）相反。
+- **mutation test**：32 個都抓到。第一次沒抓到的 1 個（`defaultPlaybackRate` 收下不支援的速度）補了測試；1 個是編譯超過時限，放寬之後抓到。

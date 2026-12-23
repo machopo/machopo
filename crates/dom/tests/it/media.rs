@@ -43,6 +43,9 @@ impl MediaPlayer for Player {
     fn set_volume(&self, volume: f64) {
         self.told(format!("volume {volume}"));
     }
+    fn set_playback_rate(&self, rate: f64, preserves_pitch: bool) {
+        self.told(format!("rate {rate} {preserves_pitch}"));
+    }
     fn set_loop(&self, looping: bool) {
         self.told(format!("loop {looping}"));
     }
@@ -278,6 +281,9 @@ fn an_element_no_one_used() {
         assert!(cx.media_played(element).is_empty());
         assert_eq!(cx.media_volume(element), 1.0);
         assert!(!cx.media_muted(element));
+        assert_eq!(cx.media_playback_rate(element), 1.0);
+        assert_eq!(cx.media_default_playback_rate(element), 1.0);
+        assert!(cx.media_preserves_pitch(element));
     });
     assert!(!page.dom.take_microtasks().media());
 }
@@ -1151,6 +1157,94 @@ fn no_end_without_a_duration() {
     page.tell(player, MediaPlayerEvent::Ended);
     assert_eq!(page.tasks(), [""; 0]);
     assert!(!page.on(|cx, element| cx.media_ended(element)));
+}
+
+#[test]
+fn how_fast_it_plays() {
+    let (mut page, _, told) = playing();
+    page.on(|cx, element| {
+        cx.set_media_playback_rate(element, 2.0);
+        cx.set_media_playback_rate(element, 2.0);
+        cx.set_media_preserves_pitch(element, false);
+        cx.set_media_preserves_pitch(element, false);
+        assert_eq!(cx.media_playback_rate(element), 2.0);
+        assert!(!cx.media_preserves_pitch(element));
+    });
+    assert_eq!(log(&told), ["rate 2 true", "rate 2 false"]);
+    assert_eq!(page.tasks(), ["ratechange"]);
+
+    // It stands still, but isn't paused.
+    told.position.set(1.0);
+    page.on(|cx, element| {
+        cx.set_media_playback_rate(element, 0.0);
+        assert!(!cx.media_paused(element));
+        cx.set_media_preserves_pitch(element, true);
+        assert_eq!(cx.media_current_time(element), 1.0);
+    });
+    assert_eq!(log(&told), ["pause"]);
+    assert_eq!(page.tasks(), ["ratechange"]);
+    page.on(|cx, element| {
+        cx.set_media_playback_rate(element, 0.5);
+        assert_eq!(cx.media_played(element), [(0.0, 1.0)]);
+    });
+    assert_eq!(log(&told), ["rate 0.5 true", "play"]);
+    assert_eq!(page.tasks(), ["ratechange"]);
+
+    // Paused, it is told all the same: it may have more to get ready.
+    page.on(|cx, element| {
+        cx.pause_media(element);
+        cx.set_media_playback_rate(element, 4.0);
+    });
+    assert_eq!(log(&told), ["pause", "rate 4 true"]);
+}
+
+#[test]
+fn it_plays_once_it_is_to_move() {
+    let mut page = page(&[("src", "a.wav")]);
+    page.on(|cx, element| cx.set_media_playback_rate(element, 0.0));
+    let (player, told) = page.player();
+    page.all_there(player, 4.0);
+    page.play(1).unwrap();
+    assert_eq!(
+        page.tasks()[..2],
+        ["ratechange", "loadstart"],
+        "before anything else"
+    );
+    // None of that is what a player can do.
+    assert_eq!(log(&told), ["volume 1", "Metadata"]);
+    page.on(|cx, element| cx.set_media_playback_rate(element, 1.0));
+    assert_eq!(log(&told), ["rate 1 true", "play"]);
+}
+
+/// How fast each file begins: a new one's player is told, unless that is as it
+/// is.
+#[test]
+fn the_default_is_the_next_files() {
+    let (mut page, _, told) = playing();
+    page.on(|cx, element| {
+        cx.set_media_default_playback_rate(element, 1.5);
+        cx.set_media_default_playback_rate(element, 1.5);
+        assert_eq!(cx.media_default_playback_rate(element), 1.5);
+        assert_eq!(cx.media_playback_rate(element), 1.0);
+    });
+    assert_eq!(page.tasks(), ["ratechange"]);
+    assert_eq!(log(&told), Vec::<String>::new());
+    page.on(|cx, element| {
+        cx.load_media(element);
+        assert_eq!(cx.media_playback_rate(element), 1.5);
+    });
+    assert!(page.tasks().ends_with(&["ratechange".into()]));
+    let (_, told) = page.player();
+    assert_eq!(log(&told), ["volume 1", "rate 1.5 true"]);
+
+    page.on(|cx, element| {
+        cx.set_media_playback_rate(element, 1.0);
+        cx.set_media_default_playback_rate(element, 1.0);
+        cx.set_media_preserves_pitch(element, false);
+        cx.load_media(element);
+    });
+    let (_, told) = page.player();
+    assert_eq!(log(&told), ["volume 1", "rate 1 false"]);
 }
 
 #[test]

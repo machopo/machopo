@@ -219,6 +219,7 @@ contenteditable
 contextmenu
 controllerchange
 controls
+controlslist
 coords
 cos
 cosh

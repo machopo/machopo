@@ -71,6 +71,9 @@ pub trait MediaPlayer {
     fn pause(&self);
     /// Between 0 and 1.
     fn set_volume(&self, volume: f64);
+    /// At `rate` times its speed, above 0: with its pitch kept, or going with
+    /// it.
+    fn set_playback_rate(&self, rate: f64, preserves_pitch: bool);
     fn set_preload(&self, preload: MediaPreload);
     /// Whether it goes on from its start at its end, without a gap, for as long
     /// as it can: it says so each time ([`MediaPlayerEvent::StartedAgain`]).
@@ -254,6 +257,10 @@ struct MediaState {
     start: f64,
     /// What was played before it was last sent elsewhere or stopped, in order.
     played: Vec<TimeRange>,
+    /// 0 if it stands still, though it plays.
+    playback_rate: f64,
+    default_playback_rate: f64,
+    preserves_pitch: bool,
     volume: f64,
     /// Whether script muted it: none if the `muted` attribute tells.
     muted: Option<bool>,
@@ -300,6 +307,9 @@ impl Default for MediaState {
             position_stale: true,
             start: 0.0,
             played: Vec::new(),
+            playback_rate: 1.0,
+            default_playback_rate: 1.0,
+            preserves_pitch: true,
             volume: 1.0,
             muted: None,
             fired_loaded_data: false,
@@ -576,6 +586,42 @@ impl<'gc> Cx<'_, 'gc> {
             }
             media.state.played.clone()
         })
+    }
+
+    pub fn media_playback_rate(&self, element: NodeRef<'gc>) -> f64 {
+        self.read_media(element, |state| state.playback_rate)
+    }
+
+    /// `playbackRate` set, to one that a player can do, or 0.
+    pub fn set_media_playback_rate(&self, element: NodeRef<'gc>, rate: f64) {
+        self.with_media(element, |media| media.set_playback_rate(rate));
+    }
+
+    pub fn media_default_playback_rate(&self, element: NodeRef<'gc>) -> f64 {
+        self.read_media(element, |state| state.default_playback_rate)
+    }
+
+    /// `defaultPlaybackRate` set, which is its next file's `playbackRate`.
+    pub fn set_media_default_playback_rate(&self, element: NodeRef<'gc>, rate: f64) {
+        self.with_media(element, |media| {
+            if media.state.default_playback_rate != rate {
+                media.state.default_playback_rate = rate;
+                media.fire(names::event::RATECHANGE);
+            }
+        });
+    }
+
+    pub fn media_preserves_pitch(&self, element: NodeRef<'gc>) -> bool {
+        self.read_media(element, |state| state.preserves_pitch)
+    }
+
+    pub fn set_media_preserves_pitch(&self, element: NodeRef<'gc>, preserves_pitch: bool) {
+        self.with_media(element, |media| {
+            if media.state.preserves_pitch != preserves_pitch {
+                media.state.preserves_pitch = preserves_pitch;
+                media.speed_changed();
+            }
+        });
     }
 
     pub fn media_volume(&self, element: NodeRef<'gc>) -> f64 {
@@ -925,6 +971,9 @@ impl<'gc> Cx<'_, 'gc> {
                         player.set_loop(true);
                     }
                     media.state.player = Some(player);
+                    if (media.state.playback_rate, media.state.preserves_pitch) != (1.0, true) {
+                        media.speed_changed();
+                    }
                 }
                 None => media.failed(&MediaFailure {
                     network: false,
@@ -1300,6 +1349,7 @@ impl<'gc> Media<'_, '_, 'gc> {
                 self.time_update(false);
             }
         }
+        self.set_playback_rate(self.state.default_playback_rate);
         self.data.error.set(self.cx.gc, None);
         self.state.can_autoplay = true;
         self.select();
@@ -1888,7 +1938,8 @@ impl<'gc> Media<'_, '_, 'gc> {
 
     /// The player is told to play, or to stop, as the state is now.
     fn update_playing(&mut self) {
-        let plays = self.potentially_playing() && self.state.player.is_some();
+        let moves = self.state.player.is_some() && self.state.playback_rate != 0.0;
+        let plays = self.potentially_playing() && moves;
         if plays == self.state.playing {
             return;
         }
@@ -1908,6 +1959,22 @@ impl<'gc> Media<'_, '_, 'gc> {
         } else {
             self.state.update_timer = 0;
         }
+    }
+
+    fn set_playback_rate(&mut self, rate: f64) {
+        if self.state.playback_rate != rate {
+            self.state.playback_rate = rate;
+            self.speed_changed();
+            self.fire(names::event::RATECHANGE);
+        }
+    }
+
+    fn speed_changed(&mut self) {
+        let rate = self.state.playback_rate;
+        if let Some(player) = self.state.player.as_ref().filter(|_| rate != 0.0) {
+            player.set_playback_rate(rate, self.state.preserves_pitch);
+        }
+        self.update_playing();
     }
 
     fn note_played(&mut self) {

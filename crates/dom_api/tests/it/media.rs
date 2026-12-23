@@ -65,6 +65,7 @@ impl MediaPlayer for Player {
     fn play(&self) {}
     fn pause(&self) {}
     fn set_volume(&self, _: f64) {}
+    fn set_playback_rate(&self, _: f64, _: bool) {}
     fn set_loop(&self, _: bool) {}
     fn set_preload(&self, _: MediaPreload) {}
     fn seek(&self, to: f64) {
@@ -634,6 +635,39 @@ fn members() {
     assert!(matches!(page.get("currentTime"), Ret::F64(3.0)));
     method(&mut page.dom, &audio, "HTMLMediaElement", "load", &[]).unwrap();
     assert!(matches!(page.get("networkState"), Ret::U32(3)));
+}
+
+/// As fast as a player goes, or not at all; the default isn't refused aloud.
+#[test]
+fn playback_rates() {
+    let mut page = media_page();
+    let audio = page.audio.clone();
+    let set =
+        |page: &mut Page, name, value| set(&mut page.dom, &audio, "HTMLMediaElement", name, value);
+    for (rate, said) in [
+        (-1.0, "-1"),
+        (0.06, "0.06"),
+        (16.5, "16.5"),
+        (f64::MIN_POSITIVE, "0.00"),
+    ] {
+        let refused = set(&mut page, "playbackRate", Arg::Number(rate))
+            .unwrap_err()
+            .to_string();
+        let expected = format!("NotSupportedError: The provided playback rate ({said}");
+        assert!(refused.starts_with(&expected), "{refused}");
+        assert!(refused.ends_with(") is not in the supported playback range."));
+        set(&mut page, "defaultPlaybackRate", Arg::Number(rate)).unwrap();
+    }
+    assert!(matches!(page.get("defaultPlaybackRate"), Ret::F64(1.0)));
+    for rate in [0.0625, 16.0, 0.0] {
+        set(&mut page, "playbackRate", Arg::Number(rate)).unwrap();
+        set(&mut page, "defaultPlaybackRate", Arg::Number(rate)).unwrap();
+    }
+    set(&mut page, "playbackRate", Arg::Number(2.0)).unwrap();
+    set(&mut page, "preservesPitch", Arg::Bool(false)).unwrap();
+    assert!(matches!(page.get("playbackRate"), Ret::F64(2.0)));
+    assert!(matches!(page.get("defaultPlaybackRate"), Ret::F64(0.0)));
+    assert!(matches!(page.get("preservesPitch"), Ret::Bool(false)));
 }
 
 #[test]

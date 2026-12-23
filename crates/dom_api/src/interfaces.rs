@@ -3988,6 +3988,9 @@ crate::declare! {
         method fastSeek(time: f64) = media_element::fast_seek;
         attribute duration: UnrestrictedDouble, get = media_element::duration;
         attribute paused: bool, get = media_element::paused;
+        attribute defaultPlaybackRate: f64, get = media_element::default_playback_rate, set = media_element::set_default_playback_rate;
+        attribute playbackRate: f64, get = media_element::playback_rate, set = media_element::set_playback_rate;
+        attribute preservesPitch: bool, get = media_element::preserves_pitch, set = media_element::set_preserves_pitch;
         attribute played: TimeRanges, get = media_element::played;
         attribute seekable: TimeRanges, get = media_element::seekable;
         attribute ended: bool, get = media_element::ended;
@@ -3997,6 +4000,9 @@ crate::declare! {
         attribute r#loop: bool, get = reflect::boolean::<{ local::LOOP }>, set = reflect::set_boolean::<{ local::LOOP }>;
         method play() -> PromiseOfAny = media_element::play;
         method pause() = media_element::pause;
+        #[ce_reactions]
+        attribute controls: bool, get = reflect::boolean::<{ local::CONTROLS }>, set = reflect::set_boolean::<{ local::CONTROLS }>;
+        attribute controlsList: DOMTokenList, get = token_list::controls_list, set: DomString = token_list::set_controls_list;
         attribute volume: f64, get = media_element::volume, set = media_element::set_volume;
         attribute muted: bool, get = media_element::muted, set = media_element::set_muted;
         #[ce_reactions]

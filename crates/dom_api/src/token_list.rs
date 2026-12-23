@@ -47,6 +47,22 @@ pub(crate) fn set_rel_list<'gc>(
     set_value(cx, cx.attribute_token_list(this, names::local::REL), value)
 }
 
+/// A media element's `controlsList`: the same list each time.
+pub(crate) fn controls_list<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: NodeRef<'gc>,
+) -> Result<Gc<'gc, DomTokenList>, ApiError> {
+    Ok(cx.attribute_token_list(this, names::local::CONTROLSLIST))
+}
+
+pub(crate) fn set_controls_list<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: NodeRef<'gc>,
+    value: &str,
+) -> Result<(), ApiError> {
+    set_value(cx, controls_list(cx, this)?, value)
+}
+
 /// An iframe's `sandbox`: the same list each time.
 pub(crate) fn sandbox<'gc>(
     cx: &ApiCx<'_, 'gc>,
@@ -310,12 +326,21 @@ pub(crate) fn supports<'gc>(
 /// `attribute`'s supported tokens on `element`: a `<link>`'s `rel`, those
 /// it does something for; an `<a>`'s and an `<area>`'s, those a
 /// navigation follows (Blink's `HTMLAnchorElement::relList` supports the
-/// same three); none for any other.
+/// same three); a media element's `controlslist`'s, which are Blink's
+/// `HTMLMediaElementControlsList`'s; none for any other.
 fn supported_tokens<'gc>(
     cx: &ApiCx<'_, 'gc>,
     element: NodeRef<'gc>,
     attribute: dom::NameId,
 ) -> Option<&'static [&'static str]> {
+    if attribute == names::local::CONTROLSLIST {
+        return Some(&[
+            "nodownload",
+            "nofullscreen",
+            "noplaybackrate",
+            "noremoteplayback",
+        ]);
+    }
     if attribute != names::local::REL {
         return None;
     }

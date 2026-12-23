@@ -123,6 +123,7 @@ impl MediaPlayers {
             file: RefCell::new(None),
             preload: Cell::new(preload(load.preload)),
             volume: Cell::new(1.0),
+            speed: Cell::new((1.0, true)),
             looping: Cell::new(false),
             playing: Cell::new(false),
             played: Cell::new(false),
@@ -209,6 +210,8 @@ pub(super) struct ElementPlayer {
     file: RefCell<Option<File>>,
     preload: Cell<Preload>,
     volume: Cell<f32>,
+    /// How many times its speed, and whether its pitch is kept.
+    speed: Cell<(f64, bool)>,
     looping: Cell<bool>,
     playing: Cell<bool>,
     /// Now or before.
@@ -316,6 +319,8 @@ impl ElementPlayer {
             Box::new(teller),
         );
         player.set_volume(self.volume.get());
+        let (rate, preserves_pitch) = self.speed.get();
+        player.set_playback_rate(rate, preserves_pitch);
         player.set_loop(self.looping.get());
         if self.playing.get() {
             player.play();
@@ -552,6 +557,13 @@ impl dom::MediaPlayer for Handle {
         self.player.volume.set(volume);
         if let Some(started) = &*self.player.started.borrow() {
             started.player.set_volume(volume);
+        }
+    }
+
+    fn set_playback_rate(&self, rate: f64, preserves_pitch: bool) {
+        self.player.speed.set((rate, preserves_pitch));
+        if let Some(started) = &*self.player.started.borrow() {
+            started.player.set_playback_rate(rate, preserves_pitch);
         }
     }
 
@@ -1324,6 +1336,27 @@ mod tests {
         handle.play();
         main.until(&MediaPlayerEvent::Ended);
         assert_eq!(handle.position(), 4.0);
+    }
+
+    #[test]
+    fn it_plays_as_fast_as_its_element_says() {
+        for early in [true, false] {
+            let main = Main::new();
+            let handle = main.player(1, MediaPreload::Auto);
+            if early {
+                handle.set_playback_rate(0.25, false);
+            }
+            let _file = main.respond_all(1, RATE / 4);
+            main.until(&ready(MediaReadyState::EnoughData));
+            if !early {
+                handle.set_playback_rate(0.25, true);
+            }
+            let begun = Instant::now();
+            handle.play();
+            main.until(&MediaPlayerEvent::Ended);
+            assert!(begun.elapsed() >= Duration::from_secs(1));
+            assert_eq!(handle.position(), 0.25);
+        }
     }
 
     /// Told once each time, whatever its player tells before that.

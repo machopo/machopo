@@ -260,7 +260,7 @@
 - 有 `loop` 的 `<audio>` 在這些情形接回開頭時有空隙（跳回去，和 Chromium 的一樣）：檔案不到 10 ms、最後一段聲音已經送出去才設 `loop`、不知道總長度的檔案開頭已經丟掉（那時回到還留著的最前面；哪裡都不能跳的就播完）。
 - `<audio>` 暫停時跳到最後，`ended` 是 true，但是不發 `ended` 事件，和 Chrome 一樣（HTML 和 Firefox 會發）。
 - `<audio>` 的網址裡的 `#t=`（Media Fragments）沒有作用，從頭開始播。
-- `HTMLMediaElement` 沒有 `controls`、`loading`（`loading=lazy` 的 `<audio>` 馬上載入）、`playbackRate`、`defaultPlaybackRate`、`preservesPitch`、`srcObject`、`textTracks`、`audioTracks`、`videoTracks`、`addTextTrack()`、`captureStream()`、`setSinkId()`、`mediaKeys`。有 `controls` 屬性的 `<audio>` 不藏起來，但是沒有控制列，是一個 inline 的框，裡面的替代內容照樣顯示。
+- `HTMLMediaElement` 沒有 `loading`（`loading=lazy` 的 `<audio>` 馬上載入）、`srcObject`、`textTracks`、`audioTracks`、`videoTracks`、`addTextTrack()`、`captureStream()`、`setSinkId()`、`mediaKeys`。有 `controls` 屬性的 `<audio>` 不藏起來，但是沒有控制列，是一個 inline 的框，裡面的替代內容照樣顯示。
 - `<audio>` 的成員只給 JS：`dom_wasm` 的 WIT 只有它的型別。
 
 ## Paint 和 raster

@@ -1,6 +1,7 @@
 # about:demo's tune: refused before anyone acts on the page; paused after a
 # click plays it, it is where it is sent, goes on from there to its end, and
-# from its start after that, or by itself while it is to. Only in a real window
+# from its start after that, or by itself while it is to; and it goes faster, or
+# slower and lower. Only in a real window
 # is it heard; without one it takes its time all the same.
 navigate about:demo
 wait-loaded
@@ -31,3 +32,18 @@ wait-text #audio-again "Started again: 2."
 click #audio-loop
 click #audio-last-btn
 wait-text #audio-note "Ended."
+click #audio-start-btn
+click #audio-speed
+key ArrowDown
+key Enter
+wait-text #audio-rate "At 1.25 times its speed."
+click #audio-play-btn
+wait-text #audio-note "Playing."
+click #audio-pitch
+click #audio-speed
+key ArrowUp
+key ArrowUp
+key Enter
+wait-text #audio-rate "At 0.75 times its speed."
+wait-text #audio-note "Ended."
+wait-text #audio-time "3.0 of 3.0 s"

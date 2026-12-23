@@ -20,6 +20,7 @@ impl dom::MediaPlayer for Player {
     fn play(&self) {}
     fn pause(&self) {}
     fn set_volume(&self, _: f64) {}
+    fn set_playback_rate(&self, _: f64, _: bool) {}
     fn set_loop(&self, _: bool) {}
     fn set_preload(&self, _: MediaPreload) {}
     fn seek(&self, _: f64) {}
@@ -133,6 +134,20 @@ fn the_audio_constructor_and_the_members() {
             "0.5,true,false",
         ),
         ("new Audio().volume = 2", "!IndexSizeError"),
+        (
+            "(a => { a.playbackRate = 2; a.defaultPlaybackRate = 0.5; a.preservesPitch = false; return [a.playbackRate, a.defaultPlaybackRate, a.preservesPitch].join(); })(new Audio())",
+            "2,0.5,false",
+        ),
+        ("new Audio().playbackRate = -1", "!NotSupportedError"),
+        ("new Audio().playbackRate = NaN", "!TypeError"),
+        (
+            "(a => { a.controls = true; a.controlsList = 'nodownload what'; a.controlsList.add('noplaybackrate'); return a.outerHTML; })(new Audio())",
+            "<audio preload=\"auto\" controls=\"\" controlslist=\"nodownload what noplaybackrate\"></audio>",
+        ),
+        (
+            "(l => [l === l, l.supports('NoDownload'), l.supports('nofullscreen'), l.supports('noplaybackrate'), l.supports('noremoteplayback'), l.supports('what')].join())(new Audio().controlsList)",
+            "true,true,true,true,true,false",
+        ),
         ("new Audio().volume = NaN", "!TypeError"),
         ("new Audio().currentTime = Infinity", "!TypeError"),
         ("new Audio().fastSeek(NaN)", "!TypeError"),

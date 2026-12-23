@@ -278,6 +278,71 @@ pub(crate) fn pause<'gc>(cx: &ApiCx<'_, 'gc>, this: NodeRef<'gc>) -> Result<(), 
     Ok(())
 }
 
+/// The least and the most a player does (Blink's `kMinPlaybackRate` and
+/// `kMaxPlaybackRate`).
+const PLAYBACK_RATES: std::ops::RangeInclusive<f64> = 0.0625..=16.0;
+
+fn is_playback_rate(rate: f64) -> bool {
+    rate == 0.0 || PLAYBACK_RATES.contains(&rate)
+}
+
+pub(crate) fn playback_rate<'gc>(cx: &ApiCx<'_, 'gc>, this: NodeRef<'gc>) -> Result<f64, ApiError> {
+    Ok(cx.media_playback_rate(this))
+}
+
+pub(crate) fn set_playback_rate<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: NodeRef<'gc>,
+    rate: f64,
+) -> Result<(), ApiError> {
+    if !is_playback_rate(rate) {
+        return Err(ApiError::Dom(DomException {
+            name: ExceptionName::NotSupported,
+            message: format!(
+                "The provided playback rate ({rate}) is not in the supported playback range."
+            ),
+        }));
+    }
+    cx.set_media_playback_rate(this, rate);
+    Ok(())
+}
+
+pub(crate) fn default_playback_rate<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: NodeRef<'gc>,
+) -> Result<f64, ApiError> {
+    Ok(cx.media_default_playback_rate(this))
+}
+
+/// `defaultPlaybackRate = rate`: nothing for one that no player does, as in
+/// Blink (HTML takes any, and says of none what `load()` does with it).
+pub(crate) fn set_default_playback_rate<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: NodeRef<'gc>,
+    rate: f64,
+) -> Result<(), ApiError> {
+    if is_playback_rate(rate) {
+        cx.set_media_default_playback_rate(this, rate);
+    }
+    Ok(())
+}
+
+pub(crate) fn preserves_pitch<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: NodeRef<'gc>,
+) -> Result<bool, ApiError> {
+    Ok(cx.media_preserves_pitch(this))
+}
+
+pub(crate) fn set_preserves_pitch<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: NodeRef<'gc>,
+    preserves_pitch: bool,
+) -> Result<(), ApiError> {
+    cx.set_media_preserves_pitch(this, preserves_pitch);
+    Ok(())
+}
+
 pub(crate) fn volume<'gc>(cx: &ApiCx<'_, 'gc>, this: NodeRef<'gc>) -> Result<f64, ApiError> {
     Ok(cx.media_volume(this))
 }
