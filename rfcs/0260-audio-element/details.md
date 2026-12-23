@@ -235,7 +235,6 @@ server 沒寫 `Accept-Ranges` 時 `seekable` 給什麼：先當成可以，拖�
 
 - `cpal` 在 macOS 和 Linux 上，預設裝置換掉、裝置不見、睡眠再醒來時各是什麼行為：原型。
 - `cpal` 三個平台回報的播放時間差多少：原型。
-- Symphonia 對截斷的、沒有長度的 MP3 怎麼算 `duration`：第 2、3 段。
 - `media` 拆出來的時間戳夠不夠 V 和 S 用：和 V 一起看。
 - Firefox 和 WebKit 的播放流程沒有讀。
 

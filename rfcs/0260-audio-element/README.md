@@ -109,7 +109,7 @@ renderer 的聲音的 thread 只等 Browser 來要，所以讀通道和答是同
 - 離開文件時暫停（規範：下一個穩定狀態還沒放回去的話）；文件不在了時 player 丟掉、請求取消、stream 關掉。
 - 官方的播放位置在一次 script 執行裡不變（規範的 official playback position）：進 script 之前取一次。
 - `timeupdate` 每 250 ms 一次、`progress` 每 350 ms 一次（Blink 的）。
-- 解碼的 thread panic 時接住，當成 `MEDIA_ERR_DECODE`：壞的檔案不讓整個 renderer 結束。
+- 解碼時的 panic 接住，當成 `MEDIA_ERR_DECODE`：壞的檔案不讓整個 renderer 結束。
 
 ### 抓資料
 
@@ -124,7 +124,10 @@ renderer 的聲音的 thread 只等 Browser 來要，所以讀通道和答是同
 
 - Symphonia 自己去讀（`Read` 加 `Seek`）。資料還沒下載到時，`read` 在 `Media` thread 上停下來等，拖曳、換 `src` 或關掉時叫醒它、讓它回錯誤。Chromium 的 FFmpeg demuxer 也是這樣（`BlockingUrlProtocol`）。
 - 解碼器的介面：給一包壓縮的資料和時間，拿回 PCM。Symphonia 是一種實作，F 的 FFmpeg 是另一種；拆檔案的和解碼的分開，同一個容器裡的聲音可以換解碼器。
-- 只打開要用的格式（`mp3`、`wav`、`pcm`、`flac`、`ogg`、`vorbis`、ID3v2）；`canPlayType` 的表和打開的格式在同一個地方，測試核對兩者。
+- 只打開要用的格式（`mp3`、`wav`、`pcm`、`flac`、`ogg`、`vorbis`）；`canPlayType` 的表和打開的格式在同一個 crate，測試核對兩者。
+- **ID3v2（MP3 開頭的標題和封面）自己跳過**，不打開 Symphonia 的：裡面的東西用不到，給它讀的話圖片整張留在記憶體，也多一個讀不可信資料的地方。
+- **不跟 Symphonia 說來源能跳著讀**：能的話它一打開就先去檔案的最後找標題，多一個請求。代價是它不再替沒寫長度的 MP3 猜長度，自己照前 16 包的平均大小猜；拖曳時怎麼跳，第 3 段再定。
+- **Symphonia 的 panic 在呼叫它的地方接住**，當成檔案壞掉；和 `raster` 的圖片一樣。
 - 聲道不在這裡混：檔案有幾個就交出幾個（最多 8 個），由 Browser 配合裝置（已決定的事項第 10 條）。
 
 ### 聲音輸出（`protocol`、`audio`）
@@ -316,7 +319,7 @@ F（[RFC 0259](../0259-ffmpeg-decoders/README.md)）的 crate 只做「一包壓
    - 不選分兩半（拆檔案和解碼在 `media`，流程和快取在 `renderer`；最像 Chromium）：Chromium 的快取放在 Blink，是因為直接用 Blink 的載入器；我們的資料從管道讀進來，player 只要能說「從第幾個位元組開始」。分兩半時，最容易錯的正好在難測的那一半。
    - 和 RFC 0261 不重疊：它做的是畫面交出去之後怎麼顯示。`media` 不認識 `compositor`，由 `renderer` 在中間接。兩邊說時間要用同一個時鐘（聲音用的是 `ipc::TimeTicks`），那份第 2 段定時鐘時要一起看。
 14. **「拆」和「解」是 `media` 自己定的兩個介面，Symphonia 是其中一種實作；這份只定聲音的**（第 2 段，2026-12-23）。拆：給下一包、換位置。解：送一包、把解好的全部拿出來、拖曳時清掉，和 `media_ffmpeg` 的 `AudioDecoder` 一樣，直接回結果，不用 callback。
-   - 為什麼：之後「拆」有三種（聲音檔、影片、MSE），「解」有兩種（Symphonia、FFmpeg），播放流程只看得到這兩個介面。Chromium 和 Firefox 也分成這兩個；Chromium 的 Symphonia 也是包在自己的 `AudioDecoder` 後面。
+   - 為什麼：之後「拆」有三種（聲音檔、影片、MSE），「解」有兩種（Symphonia、FFmpeg），播放流程只看得到這兩個介面。Chromium 和 Firefox 也分成這兩個；Chromium 的 MP3、PCM、FLAC、Vorbis 就是 Symphonia 解的，也是包在自己的 `AudioDecoder` 後面（拆檔案還是 FFmpeg，換成 Symphonia 的還在做）。
    - 為什麼直接回：Chromium 和 Firefox 的解碼器可能在別的 thread 或 process，所以是非同步的；這裡的聲音都在播放流程自己的 thread 解。影片的解碼器由 V 另外定一個，硬體解碼才需要非同步。
    - 不選直接用 Symphonia 的介面：只有聲音時可行，也最省事（它讓別人加解碼器）。但是影片用不上：0.6.1 的 `VideoDecoder` 在實驗的開關後面，還沒有解一包的函式；一包不說是不是完整的畫面；MP4 的影像時間是錯的（RFC 0258 的 `details.md`）；它自己去讀，MSE 是推進來的。那時還是要自己定，聲音的流程也要跟著改。它 0.5 到 0.6 換過解碼器的介面，選這個時播放流程要跟著改。
    - 不選只有一個「檔案進去、PCM 出來」的介面：接 FFmpeg 和影片時要重做。

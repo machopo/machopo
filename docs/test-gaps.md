@@ -173,6 +173,7 @@
 | 三條聲音的 thread（`AudioOutputDevice`、`AudioIOThread`、`AudioDeviceThread`）一開始提高優先權（`ipc::platform::raise_thread_for_audio`） | 不提高時聲音照樣對，只在電腦很忙時斷；Linux 上本來就不做；拿掉呼叫時沒有測試失敗 | 審查；函式本身在 macOS 和 Windows 上有 `ipc` 的 `a_thread_is_raised_for_audio`。2026-12-23 手動量過，兩個平台 sandbox 裡的 renderer process 都提得上去：Windows 上 96 條忙的 thread 時不斷音，調回一般優先權就只放得出約一半；macOS（M4，10 個核心）上 30 條時不斷音，調回一般優先權就每 20 秒斷一次 | 改這三條 thread 或它們的優先權時，在這兩個平台上照樣再量一次 |
 | Windows 上開的是現在的預設裝置本身，不是 `cpal` 代表「預設」的那一個；預設換了時讓裝置算壞了（`audio` 的 `cpal_device.rs` 的 `default_output` 和 `CpalDevice::open`） | 要真的聲音系統，CI 沒有（也沒有 Windows）；改回去時沒有測試失敗，拔掉裝置之後才開不起來 | 審查；每秒問、換了或沒有了就說、關掉就停，有 `cpal_device` 的測試。2026-12-23 手動：把系統的 thread pool 的 thread 設成 STA 之後，改之前的開不起來，改之後的開得起來；真的拔掉再插回去也接得回來 | 換 `cpal` 的版本時拔一次裝置（`crates/audio/README.md` 的「測試」） |
 | 聲音的通道上被攻破的 renderer 送的東西沒有 fuzz（`browser` 的 fuzz 只走控制通道，會要到那條通道，但不在上面送） | 每一種壞的請求有 `audio` 的測試，解不開的訊息有 `browser` 的 `audio_service` 的；沒有試的是任意的先後 | 審查；`audio` 不能 panic（clippy 的 `unwrap_used` 那幾條） | 加進 `compromised_renderer_fuzz.rs`，拿著那一端送做出來的 `AudioHostRequest` |
+| `media` 的解碼器 panic 時接住（`symphonia_decoder.rs` 的 `send` 包著的 `or_malformed`） | 找不到能讓 Symphonia 的 MP3 和 PCM 的解碼器 panic 的資料（2026-12-23 試過 3,300 萬包弄壞的）；拿掉時沒有測試失敗 | 審查；打開檔案和讀下一包的那兩處有 `media` 的 `a_panic_is_an_error` 和 `one_that_is_damaged_does_no_harm` | 加新的格式時再試；找到會 panic 的就變成測試 |
 
 ## 只做過手動確認
 
@@ -772,3 +773,4 @@
 - `site` 的 `csp.rs` 的 `self_allows` 在 `'self'` 沒有 scheme 時一律不合的提早回傳：拿掉時看不出。沒有 scheme 的 `'self'`（opaque origin 的、超過上限的）也沒有 host 和 port，後面要 URL 的 host 是空的（`file:` 和不是 special 的 scheme），又要 URL 是 `https`、`wss`（一定有 host）或 `'self'` 是 `http`，都不成立。留著是把「沒有 `'self'` 什麼都不合」寫明，不靠後面的條件剛好不成立；`SelfSource` 的「沒有」改成留著 host 時不再等價。
 - `viz_platform` 的 `dmabuf_host.rs` 的 `check_buffer` 拒絕沒有 plane 的 buffer（`planes.is_empty()`）：拿掉時看不出。沒有 plane 時第一個 plane 的結尾算不出來（`planes.first()` 是 `None`），下一個檢查照樣拒絕，只是錯誤的說明不同。留著是讓 log 說得出是哪裡不對。
 - `audio` 的 `mixer.rs` 的 `is_playing` 把在等名額的 stream 也算進去：看不出。名額滿了才會等，那時一定有別的 stream 在播；一有空位，同一步裡 `ask` 就先給它。
+- `media` 的 `symphonia_demuxer.rs` 的 `read_packet` 算一包從第幾個 frame 開始播時，加上開頭不播的那些：看不出。MP3 的編碼器補的都在 0 之前，不加時是負的，照樣當成 0；WAV 沒有。留著是因為開頭不播的可以在別的位置（拖曳之後）。

@@ -14,7 +14,7 @@
 | 1f `protocol` 的訊息；`audio` crate：混音、聲道、取樣率、假的裝置、時鐘 | 完成 | 2026-12-23 |
 | 1g `audio` 的 `cpal` 裝置：重開、換裝置、睡眠 | Windows、macOS 完成；Linux 完成，拔耳機和睡眠還要手動試 | |
 | 1h 接起來：renderer 的聲音的 thread、`browser`、上限、`--disable-audio-output`、提高優先權（Windows、macOS） | 完成（提高優先權之後，忙的 thread 是核心的三倍時也來得及：Windows 96 條、macOS 30 條） | 2026-12-23 |
-| 2a `media` crate：資料來源、拆檔案和解碼的介面、Symphonia 的 MP3 和 WAV、`canPlayType` 的表 | | |
+| 2a `media` crate：資料來源、拆檔案和解碼的介面、Symphonia 的 MP3 和 WAV、`canPlayType` 的表 | 完成 | |
 | 2b `media` 的 player：`Media` thread（上限、排隊、收掉）、解好的先放著、交給聲音輸出、時鐘、播完 | | |
 | 2c 請求：`audio` 的 destination、CSP 的 `media-src`、Mixed Content、不壓縮、`Sec-Fetch-Dest` | | |
 | 2d 元素（`dom`、`dom_api`）：選 `src`、狀態、事件、`play()`、`pause()`、音量、不被回收 | | |
@@ -32,6 +32,7 @@
 | renderer 的聲音：要通道、答 Browser 要的、拖曳、音量、沒有人聽得到時 | `cargo test -p renderer --lib -- audio_output sound` |
 | Browser：接上 renderer、它結束、壞的請求、名額、要第二次 | `cargo test -p browser --lib -- audio_service sound a_renderer_in_this_process_plays a_renderer_there_is budgets` |
 | 真的 renderer process 播的聲音從 Browser 的裝置出來 | `cargo test -p browser --test it audio_output` |
+| 拆檔案和解碼：和 `ffmpeg` 解出來的一樣、長度、標籤、一次只來一點、斷線、壞的檔案、`canPlayType` 的表 | `cargo test -p media` |
 | 原型的四個條件 | `prototype/README.md` 的指令，三個平台 |
 | 混音、每一種聲道數、轉取樣率、暫停、拖曳、音量、答得太晚、名額、壞的請求 | `cargo test -p audio`；`cargo test -p protocol --lib audio` |
 | 真的裝置：開、時間、換裝置、沒有裝置、伺服器斷線、睡眠 | `cargo run -p audio --example play -- 60 0.02`，三個平台；邊放邊換預設的裝置、拔耳機、睡眠（`crates/audio/README.md` 的「測試」） |
@@ -356,3 +357,13 @@ own process  critical  40 ms    0.516   1.124   3.362      0 of   500      3.201
 - **睡著再醒來：過了**，耳朵聽到的有回來。闔上螢幕，聲音馬上停，約 4 秒後系統睡著（`Clamshell Sleep`，14:28:27 到 14:28:30），打開之後不到 1 秒就接著播，沒有跳過。`cpal` 什麼都沒有說；是裝置 5 秒以上沒有 callback，我們當成壞了重開的（1a 的原型不重開也會自己回來）。
   - **醒來之後的十幾秒，時間慢慢往後移**：重開後約 3、7、11 秒各更正一次，每次晚 5 ms，間隔越來越長；約第 17 秒停掉長音，之後還會不會有不知道。聲音沒有斷，renderer 也都收到新的時間。不是重開造成的：把 process 暫停 7 秒（`SIGSTOP`）也會重開，之後 25 秒沒有再更正。原因沒有查；`<audio>` 用不到這麼準，`<video>` 對時間之前再看。
 - **沒有試的**：取樣率不是 48 kHz 的裝置、睡得更久、所有輸出裝置都不見。
+
+### 2a `media` crate
+
+2026-12-23，Linux。
+
+- `cargo test -p media` 26 個都過，重複 20 次沒有失敗；clippy 在三個平台的 target 都過。
+- **和 `ffmpeg` 比**：WPT 的 23 個 MP3 和 WAV（七種 PCM、1 到 6 個聲道），加上自己做的 5 分鐘的兩個，frame 數一樣，每個 sample 差不到 0.000002。
+- **速度**（release，Linux 的筆電）：5 分鐘、44.1 kHz、立體聲的 MP3 解 0.19 秒（約 1,500 倍），WAV 0.04 秒；打開一個檔案約 20 微秒。
+- **壞的檔案**：改掉幾個位元組的 72 萬個檔案（release），直接給解碼器的 3,300 萬包（開著溢位檢查），沒有卡住，解碼器沒有 panic。開著溢位檢查時，WAV 的聲道數很大會讓 Symphonia 的乘法 panic，接住了；release 裡沒有。
+- mutation：51 條，49 條抓到（1 條是測試卡住）。1 條等價，1 條測不到，都記在 `docs/test-gaps.md`。第一次跑漏掉 17 條：4 條是多餘的程式，刪掉了（播完時再看一次來源有沒有失敗、失敗後不再問來源、關掉 Symphonia 自己的裁剪），其餘除了上面那兩條都補了測試。

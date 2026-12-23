@@ -1,0 +1,107 @@
+//! Which types of files can be played, for `canPlayType()` and a `<source>`'s
+//! `type` (Chromium's `media::MimeUtil`).
+
+/// `canPlayType()`'s answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CanPlay {
+    No,
+    Maybe,
+    Probably,
+}
+
+/// The codecs a type's `codecs` parameter may name.
+#[derive(Clone, Copy)]
+enum Codecs {
+    /// The type says what the codec is, and takes no parameter.
+    Implied,
+    /// It says so, and may name it.
+    ImpliedOr(&'static [&'static str]),
+    /// It is to name one of them.
+    OneOf(&'static [&'static str]),
+}
+
+/// As Chromium has them. What is here is what [`open`](crate::open) opens.
+const TYPES: &[(&str, Codecs)] = &[
+    (
+        "audio/mpeg",
+        Codecs::ImpliedOr(&["mp3", "mp4a.69", "mp4a.6B"]),
+    ),
+    ("audio/mp3", Codecs::Implied),
+    ("audio/x-mp3", Codecs::Implied),
+    // 1 is PCM's number in a WAVE file.
+    ("audio/wav", Codecs::OneOf(&["1"])),
+    ("audio/x-wav", Codecs::OneOf(&["1"])),
+];
+
+/// Whether a file of the type `essence` (lowercase), with `codecs` as its
+/// `codecs` parameter (empty if there is none), can be played.
+pub fn can_play_type(essence: &str, codecs: &str) -> CanPlay {
+    let Some((_, known)) = TYPES.iter().find(|(name, _)| *name == essence) else {
+        return CanPlay::No;
+    };
+    let unnamed = codecs.trim_ascii().is_empty();
+    let named = |known: &[&str]| {
+        if codecs
+            .split(',')
+            .all(|codec| known.contains(&codec.trim_ascii()))
+        {
+            CanPlay::Probably
+        } else {
+            CanPlay::No
+        }
+    };
+    match known {
+        Codecs::Implied | Codecs::ImpliedOr(_) if unnamed => CanPlay::Probably,
+        Codecs::OneOf(_) if unnamed => CanPlay::Maybe,
+        Codecs::Implied => CanPlay::No,
+        Codecs::ImpliedOr(known) | Codecs::OneOf(known) => named(known),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CanPlay, can_play_type};
+
+    #[test]
+    fn a_type_without_codecs() {
+        for (essence, expected) in [
+            ("audio/mpeg", CanPlay::Probably),
+            ("audio/mp3", CanPlay::Probably),
+            ("audio/x-mp3", CanPlay::Probably),
+            ("audio/wav", CanPlay::Maybe),
+            ("audio/x-wav", CanPlay::Maybe),
+            ("audio/ogg", CanPlay::No),
+            ("video/mp4", CanPlay::No),
+            ("application/octet-stream", CanPlay::No),
+            ("", CanPlay::No),
+        ] {
+            assert_eq!(can_play_type(essence, ""), expected, "{essence}");
+            assert_eq!(can_play_type(essence, " "), expected, "{essence}");
+        }
+    }
+
+    #[test]
+    fn a_type_with_codecs() {
+        for (essence, codecs, expected) in [
+            ("audio/wav", "1", CanPlay::Probably),
+            ("audio/wav", " 1 , 1 ", CanPlay::Probably),
+            ("audio/wav", "1, bogus", CanPlay::No),
+            ("audio/wav", "1,", CanPlay::No),
+            ("audio/wav", "mp3", CanPlay::No),
+            ("audio/mpeg", "mp3", CanPlay::Probably),
+            ("audio/mpeg", "mp4a.69", CanPlay::Probably),
+            ("audio/mpeg", "mp4a.6B", CanPlay::Probably),
+            // Case counts in a codec's name.
+            ("audio/mpeg", "mp4a.6b", CanPlay::No),
+            ("audio/mpeg", "1", CanPlay::No),
+            ("audio/mp3", "mp3", CanPlay::No),
+            ("audio/ogg", "vorbis", CanPlay::No),
+        ] {
+            assert_eq!(
+                can_play_type(essence, codecs),
+                expected,
+                "{essence}; codecs={codecs:?}"
+            );
+        }
+    }
+}
