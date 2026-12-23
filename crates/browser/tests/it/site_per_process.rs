@@ -81,6 +81,9 @@ struct VizLog {
     registrations: Vec<Registration>,
     /// What each process's sinks were let do, in the order Viz was told.
     grants: Vec<(ChildProcessId, SinkGrant)>,
+    /// The Viz there was has gone: the pump goes on as another, which knows
+    /// of no sink yet ([`OopifTab::start_gpu_process_again`]).
+    another: bool,
 }
 
 /// A registration Viz was told of.
@@ -155,11 +158,21 @@ impl OopifTab {
             let mut clients = HashSet::new();
             let mut frame_time = 0.0;
             loop {
-                if begin_frames.wants_begin_frame() {
-                    begin_frames.issue(frame_time);
-                    frame_time += 1000.0 / 60.0;
+                {
+                    // Locked as it sends: it sends nothing while another
+                    // Viz takes its place.
+                    let log = pump_log.lock().unwrap();
+                    if !log.another && begin_frames.wants_begin_frame() {
+                        begin_frames.issue(frame_time);
+                        frame_time += 1000.0 / 60.0;
+                    }
                 }
-                match viz_rx.recv() {
+                let msg = viz_rx.recv();
+                if std::mem::take(&mut pump_log.lock().unwrap().another) {
+                    begin_frames = BeginFrameSource::new();
+                    clients.clear();
+                }
+                match msg {
                     Ok(VizMsg::FrameSink(sink, msg)) => {
                         begin_frames.did_receive(sink, &msg);
                         match msg {
@@ -303,6 +316,17 @@ impl OopifTab {
 
     pub(crate) fn navigate(&mut self, url: impl Into<String>) {
         self.contents.navigate(&mut self.hosts, url);
+    }
+
+    /// A GPU process is started in place of one gone, and told the tab's
+    /// sinks. The pump is Viz in both: the one gone sends nothing after the
+    /// renderers hear of it, as it ended before the other was started, and
+    /// the other nothing before.
+    fn start_gpu_process_again(&mut self) {
+        let mut log = self.viz_log.lock().unwrap();
+        log.another = true;
+        self.contents.gpu_process_started_again();
+        self.hosts.gpu_process_started_again();
     }
 
     fn dispatch_renderer_event(
@@ -740,8 +764,7 @@ fn a_to_b_isolation_multi_process() {
 /// was: the tab's sinks, each as its process's, before which embeds which
 /// (Chromium's `HostFrameSinkManager::RegisterAfterConnectionLoss`); then
 /// each renderer process's grants, its sinks before what they embed. Each
-/// renderer's context is lost, and it draws all again. (Viz here is the
-/// same, told it all again.)
+/// renderer's context is lost, and it draws all again.
 fn run_a_gpu_process_started_again_is_told_the_tab_again(
     launcher: RendererLauncher,
     multi_process: bool,
@@ -812,8 +835,7 @@ fn run_a_gpu_process_started_again_is_told_the_tab_again(
         log.frame_counts.clear();
     }
 
-    tab.contents.gpu_process_started_again();
-    tab.hosts.gpu_process_started_again();
+    tab.start_gpu_process_again();
     tab.wait_for(|tab| {
         tab.viz(|log| {
             log.frame_counts.contains_key(&sink_a) && log.frame_counts.contains_key(&sink_b)
@@ -1100,8 +1122,7 @@ fn a_renderer_process_tells_viz_the_epoch_it_acknowledged() {
         log.grants.clear();
         log.frame_counts.clear();
     }
-    tab.contents.gpu_process_started_again();
-    tab.hosts.gpu_process_started_again();
+    tab.start_gpu_process_again();
     tab.wait_for(|tab| tab.viz(|log| log.frame_counts.contains_key(&main_sink)));
     let told = tab.viz(|log| log.grants.clone());
     assert_eq!(told.first(), Some(&(process, SinkGrant::Own(main_sink))));
