@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use ipc::TimeTicks;
 use media::{
-    AudioEvent, DataSource, Error, MediaThreads, Player, PlayerEvent, Preload, ReadError, Ready,
-    Rendered,
+    AudioEvent, DataSource, Error, Jumps, MediaThreads, Player, PlayerEvent, Preload, ReadError,
+    Ready, Rendered,
 };
 use protocol::audio::{AudioFormat, StopReason};
 
@@ -786,7 +786,7 @@ impl DataSource for Kept {
         self.0.byte_len()
     }
 
-    fn can_jump(&self) -> bool {
+    fn can_jump(&self) -> Jumps {
         self.0.can_jump()
     }
 
@@ -904,7 +904,7 @@ impl DataSource for Turn {
         self.0.byte_len()
     }
 
-    fn can_jump(&self) -> bool {
+    fn can_jump(&self) -> Jumps {
         self.0.can_jump()
     }
 

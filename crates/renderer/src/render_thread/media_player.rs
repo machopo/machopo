@@ -1,38 +1,45 @@
-//! The players of the page's `<audio>`s (Blink's `WebMediaPlayerImpl`, and the
-//! `MultiBufferDataSource` it reads): each has a request for its file, a
-//! [`media::Player`] that plays what comes, and an element that is told what
-//! becomes of it.
+//! The players of the page's `<audio>`s (Blink's `WebMediaPlayerImpl`): each has
+//! a [`Download`] of its file, a [`media::Player`] that plays that, and an
+//! element that is told what becomes of it.
 //!
 //! The file's bytes don't pass through the main thread: they are taken out of
 //! the response's pipe on the thread they arrive on, and read by the player on
 //! its own. What becomes of either is told to the main thread in tasks
-//! ([`MediaEvent`]), as an element changes there alone.
+//! ([`MediaEvent`]), as an element changes there alone; and it sends the
+//! requests.
+//!
+//! The first is for all of the file, without a `Range`, as the HTTP cache keeps
+//! no parts. What the download needs later is asked for with one, of the URL
+//! that the first was redirected to, and has to be of the same file.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
-use bytes::Bytes;
+use base::budget::Budget;
 use dom::{MediaFailure, MediaPlayerEvent, MediaPreload, MediaReadyState, NodeId};
 use ipc::TimeTicks;
-use ipc::data_pipe::{Consumer, Read};
+use ipc::data_pipe::Consumer;
 use media::{
-    AudioSink, AudioSinkFactory, AudioSource, DataSource, Error, MAX_MEDIA_THREADS, MediaThreads,
-    Player, PlayerClient, PlayerEvent, Preload, ReadError, Ready,
+    AudioSink, AudioSinkFactory, AudioSource, DataSource, Download, DownloadClient, DownloadEvent,
+    Error, FileInfo, MAX_KEPT, MAX_MEDIA_THREADS, MediaThreads, Player, PlayerClient, PlayerEvent,
+    Preload, Ranges, Ready,
 };
 use protocol::audio::AudioFormat;
 use protocol::control_channel::BrowserSender;
-use protocol::network::{ResponseHead, ResponseTainting};
+use protocol::network::{ResourceRequest, ResponseHead, ResponseTainting};
+use protocol::{BoundedUrl, LocalFrameToken};
 
 use crate::loader::RequestUrls;
 use crate::task_queue::MainThreadScheduler;
 
-/// How much of a file is downloaded before it is read (Chromium's
-/// `MultiBufferDataSource` has as much for one of a low bit rate): a file that
-/// is no longer than that has its connection for others at once, played or not.
-/// More is asked for when half of it is left.
-const AHEAD: usize = 2 * 1024 * 1024;
+/// How long one that was paused keeps the connection its file comes by, though
+/// there is enough of that (as Chromium's): it may be played on in a moment. One
+/// that never played doesn't: a server has six for a page, and a page may have
+/// many files.
+const KEEPS_CONNECTION: Duration = Duration::from_secs(15);
 
 /// What becomes of a player or its file, for the main thread to tell the
 /// element.
@@ -42,6 +49,11 @@ pub(crate) enum MediaEvent {
     /// Whether more of the file is being downloaded: it isn't if there is
     /// enough for now, or it is all there.
     Loading(bool),
+    /// Another part of the file is to be asked for.
+    Wanted,
+    /// It was paused so long, or there was enough of it, that others may have
+    /// its connection: if this was the last time that it was so.
+    Rested(u32),
     /// There is no such file.
     NoFile,
 }
@@ -54,9 +66,13 @@ pub(super) struct MediaPlayers(Rc<Shared>);
 
 struct Shared {
     threads: MediaThreads,
-    /// By the request each has for its file, till its element has no more use
-    /// for it. No borrow outlasts one operation of the map: an element may let
-    /// go of its player in any operation of the DOM's.
+    /// What all files together have for what is kept of them.
+    budget: Arc<Budget>,
+    // No borrow of these outlasts one operation of the map: an element may let
+    // go of its player in any operation of the DOM's.
+    /// By their numbers, till their elements have no more use for them.
+    players: RefCell<HashMap<u64, Rc<ElementPlayer>>>,
+    /// By the last request each has sent for its file.
     by_request: RefCell<HashMap<u64, Rc<ElementPlayer>>>,
 }
 
@@ -64,22 +80,28 @@ impl Default for MediaPlayers {
     fn default() -> Self {
         Self(Rc::new(Shared {
             threads: MediaThreads::new(MAX_MEDIA_THREADS),
+            budget: Arc::new(Budget::new(MAX_KEPT)),
+            players: RefCell::default(),
             by_request: RefCell::default(),
         }))
     }
 }
 
-/// How a player's request is ended.
+/// What a player asks for its file with.
 pub(super) struct MediaRequest {
+    /// The first request's number, which is the player's then.
     pub(super) id: u64,
+    pub(super) request: ResourceRequest,
+    pub(super) origin: dom_api::FetchOrigin,
+    pub(super) local_root: LocalFrameToken,
     pub(super) to_browser: BrowserSender,
     pub(super) network_agent: Rc<super::network_agent::NetworkAgent>,
     pub(super) request_urls: RequestUrls,
 }
 
 impl MediaPlayers {
-    /// The player for `load`, whose file `request` is about to ask for. The
-    /// request ends as the element drops it.
+    /// The player for `load`, whose file `request` is about to ask for. Its
+    /// requests end as the element drops it.
     pub(super) fn create(
         &self,
         load: &dom::MediaLoad,
@@ -91,13 +113,18 @@ impl MediaPlayers {
             element: load.element,
             load: load.player,
             document: load.document,
-            url: load.url.clone(),
             threads: self.0.threads.clone(),
+            budget: Arc::clone(&self.0.budget),
             scheduler: Arc::downgrade(scheduler),
             request,
+            request_id: Cell::new(id),
+            asked: Cell::new(0),
+            file: RefCell::new(None),
             preload: Cell::new(preload(load.preload)),
             volume: Cell::new(1.0),
             playing: Cell::new(false),
+            played: Cell::new(false),
+            rests: Cell::new(0),
             started: RefCell::new(None),
             head: RefCell::new(None),
             opaque: Cell::new(false),
@@ -106,19 +133,38 @@ impl MediaPlayers {
             downloading: Cell::new(true),
             told_downloading: Cell::new(true),
         });
-        self.0
-            .by_request
-            .borrow_mut()
-            .insert(id, Rc::clone(&player));
+        for by in [&self.0.players, &self.0.by_request] {
+            by.borrow_mut().insert(id, Rc::clone(&player));
+        }
         Box::new(Handle {
             player,
             players: self.clone(),
         })
     }
 
+    pub(super) fn player(&self, id: u64) -> Option<Rc<ElementPlayer>> {
+        self.0.players.borrow().get(&id).cloned()
+    }
+
     /// The one whose file request `request_id` is for.
     pub(super) fn of(&self, request_id: u64) -> Option<Rc<ElementPlayer>> {
         self.0.by_request.borrow().get(&request_id).cloned()
+    }
+
+    /// Ends `player`'s request, as another part of its file is wanted, and makes
+    /// that one, `request_id`; none if it isn't wanted any more.
+    pub(super) fn ask_again(
+        &self,
+        player: &Rc<ElementPlayer>,
+        request_id: u64,
+    ) -> Option<ResourceRequest> {
+        player.cancel();
+        let request = player.next_request()?;
+        let before = player.request_id.replace(request_id);
+        let mut by_request = self.0.by_request.borrow_mut();
+        by_request.remove(&before);
+        by_request.insert(request_id, Rc::clone(player));
+        Some(request)
     }
 }
 
@@ -130,9 +176,10 @@ struct Handle {
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        let id = self.player.request.id;
-        let player = self.players.0.by_request.borrow_mut().remove(&id);
-        drop(player);
+        let shared = &self.players.0;
+        shared.players.borrow_mut().remove(&self.player.request.id);
+        let request_id = self.player.request_id.get();
+        shared.by_request.borrow_mut().remove(&request_id);
         // Now, whoever has it for the moment.
         let started = self.player.started.borrow_mut().take();
         drop(started);
@@ -147,13 +194,22 @@ pub(super) struct ElementPlayer {
     /// Which of the element's loads it is of.
     pub(super) load: u64,
     pub(super) document: NodeId,
-    pub(super) url: String,
     threads: MediaThreads,
+    budget: Arc<Budget>,
     scheduler: Weak<MainThreadScheduler>,
-    request: MediaRequest,
+    pub(super) request: MediaRequest,
+    /// The last one sent, and from where on it asked for the file.
+    request_id: Cell<u64>,
+    asked: Cell<u64>,
+    /// Which file it is, once its first response has come.
+    file: RefCell<Option<File>>,
     preload: Cell<Preload>,
     volume: Cell<f32>,
     playing: Cell<bool>,
+    /// Now or before.
+    played: Cell<bool>,
+    /// How often there was enough of the file while it didn't play.
+    rests: Cell<u32>,
     /// Once its response has come.
     started: RefCell<Option<Started>>,
     /// Kept for DevTools.
@@ -174,25 +230,71 @@ struct Started {
 }
 
 impl ElementPlayer {
-    /// The response's head has come: whether it is the file's.
-    pub(super) fn takes(&self, head: &ResponseHead) -> bool {
-        self.opaque.set(head.tainting == ResponseTainting::Opaque);
-        (200..300).contains(&head.status)
+    /// What its file is asked for by, if it hasn't changed since.
+    pub(super) fn url(&self) -> String {
+        let file = self.file.borrow();
+        let url = file.as_ref().map(|file| &file.url);
+        url.unwrap_or(&self.request.request.url).as_str().to_owned()
     }
 
-    /// It isn't: there is no such file, whatever the response has in it.
-    pub(super) fn refuse(&self) {
-        self.cancel();
-        self.teller().tell(MediaEvent::NoFile);
+    /// Whether its last request may be redirected to `url`. The first may be led
+    /// anywhere; later ones ask for a part of what that one found, and the parts
+    /// of a file are to come from one origin.
+    pub(super) fn may_be_redirected_to(&self, url: &str) -> bool {
+        let file = self.file.borrow();
+        let Some(Ok(from)) = file.as_ref().map(|file| url::Url::parse(file.url.as_str())) else {
+            return true;
+        };
+        url::Url::parse(url).is_ok_and(|to| to.origin() == from.origin())
     }
 
-    /// It is, and its body comes in `pipe`.
-    pub(super) fn respond(&self, head: Box<ResponseHead>, pipe: Consumer) {
-        let teller = self.teller();
+    /// The head of its last request's response has come, and its body comes in
+    /// `pipe`. If it isn't its file's, it is given back.
+    pub(super) fn respond(
+        &self,
+        head: Box<ResponseHead>,
+        pipe: Consumer,
+    ) -> Result<(), Box<ResponseHead>> {
+        // As one that comes from there directly may not be, once it was.
+        let opaque = head.tainting == ResponseTainting::Opaque;
+        self.opaque.set(self.opaque.get() || opaque);
+        let Some(part) = Part::of(&head, self.asked.get()) else {
+            return Err(head);
+        };
+        if let Some(started) = &*self.started.borrow() {
+            let same_len = match (part.len, started.download.byte_len()) {
+                (Some(len), Some(known)) => len == known,
+                _ => true,
+            };
+            let file = self.file.borrow();
+            if !same_len || !file.as_ref().is_some_and(|file| file.is_of(&head)) {
+                return Err(head);
+            }
+            started.download.respond(pipe, part.at, part.ranges);
+        } else if let Some(file) = File::of(&head) {
+            self.start(file, &part, pipe);
+        } else {
+            return Err(head);
+        }
+        if self.request.network_agent.enabled() {
+            *self.head.borrow_mut() = Some(head);
+        }
+        Ok(())
+    }
+
+    fn start(&self, file: File, part: &Part, pipe: Consumer) {
         let Some(scheduler) = self.scheduler.upgrade() else {
             return;
         };
-        let download = Download::start(pipe, body_len(&head), teller.clone());
+        let url = file.url.as_str();
+        let info = FileInfo {
+            len: part.len,
+            local: !["http:", "https:"].iter().any(|of| url.starts_with(of)),
+        };
+        *self.file.borrow_mut() = Some(file);
+        let teller = self.teller();
+        let download = Download::new(info, &self.budget, Box::new(teller.clone()));
+        download.respond(pipe, part.at, part.ranges);
         let sinks: Arc<dyn AudioSinkFactory> = match scheduler.audio_output() {
             Some(output) => Arc::new(output.clone()),
             None => Arc::new(NoOutput),
@@ -209,9 +311,20 @@ impl ElementPlayer {
             player.play();
         }
         *self.started.borrow_mut() = Some(Started { player, download });
-        if self.request.network_agent.enabled() {
-            *self.head.borrow_mut() = Some(head);
-        }
+    }
+
+    /// What it wants is not to be had.
+    pub(super) fn is_not_answered(&self) {
+        // From where on is said to nobody.
+        self.next_request();
+        self.respond_end(false);
+    }
+
+    /// The response isn't its file's: there is none, if it was the first,
+    /// whatever the response has in it.
+    pub(super) fn refuse(&self) {
+        self.cancel();
+        self.respond_end(false);
     }
 
     /// The response's head, once, if DevTools are to be told how it ends.
@@ -223,32 +336,70 @@ impl ElementPlayer {
     /// there never was one.
     pub(super) fn respond_end(&self, complete: bool) {
         match &*self.started.borrow() {
-            Some(started) => started.download.end(if complete {
-                End::Complete
-            } else {
-                End::Failed(ReadError::Network)
-            }),
+            Some(started) => started.download.end(complete),
             None => self.teller().tell(MediaEvent::NoFile),
         }
+    }
+
+    /// What asks for the part of its file that is wanted now, if one is.
+    fn next_request(&self) -> Option<ResourceRequest> {
+        let (started, file) = (self.started.borrow(), self.file.borrow());
+        let url = file.as_ref()?.url.clone();
+        let from = started.as_ref()?.download.next_request()?;
+        self.asked.set(from);
+        let mut request = self.request.request.clone();
+        request.url = url;
+        if from > 0 {
+            let range = format!("bytes={from}-");
+            request.headers.push(("Range".to_owned(), range));
+        }
+        Some(request)
     }
 
     fn teller(&self) -> Teller {
         Teller {
             scheduler: self.scheduler.clone(),
-            request_id: self.request.id,
+            player: self.request.id,
         }
     }
 
-    /// No more of its file is wanted.
+    /// It doesn't play, or there is enough of its file for now: if both are so,
+    /// its connection is for others, soon.
+    fn rest(&self) {
+        if self.playing.get() {
+            return;
+        }
+        let rests = self.rests.get().wrapping_add(1);
+        self.rests.set(rests);
+        if !self.played.get() {
+            self.let_go();
+        } else if let Some(scheduler) = self.scheduler.upgrade() {
+            let at = Instant::now().checked_add(KEEPS_CONNECTION);
+            scheduler.post_media_event(self.request.id, MediaEvent::Rested(rests), at);
+        }
+    }
+
+    fn let_go(&self) {
+        let started = self.started.borrow();
+        if started
+            .as_ref()
+            .is_some_and(|started| started.download.let_go())
+        {
+            self.cancel();
+        }
+    }
+
+    /// No more of what its last request brings is wanted.
     fn cancel(&self) {
         // Otherwise it is all there, or its local root is gone, and its requests
         // with it.
-        if self.request.request_urls.owner(self.request.id).is_some() {
+        let id = self.request_id.get();
+        if self.request.request_urls.owner(id).is_some() {
             super::documents::cancel_request(
                 &self.request.to_browser,
                 &self.request.network_agent,
                 &self.request.request_urls,
-                self.request.id,
+                id,
                 false,
             );
         }
@@ -294,7 +445,19 @@ impl ElementPlayer {
                 message: String::new(),
                 opaque: self.opaque.get(),
             })),
-            MediaEvent::Loading(downloading) => self.downloading.set(downloading),
+            MediaEvent::Loading(downloading) => {
+                self.downloading.set(downloading);
+                if !downloading {
+                    self.rest();
+                }
+            }
+            MediaEvent::Rested(rests) => {
+                if !self.playing.get() && rests == self.rests.get() {
+                    self.let_go();
+                }
+            }
+            // Whoever sends requests sees to it.
+            MediaEvent::Wanted => {}
         }
         // That no more comes isn't told before what follows from all that has:
         // an element whose file isn't loading may be collected, if nobody has
@@ -339,6 +502,7 @@ impl ElementPlayer {
 impl dom::MediaPlayer for Handle {
     fn play(&self) {
         self.player.playing.set(true);
+        self.player.played.set(true);
         if let Some(started) = &*self.player.started.borrow() {
             started.player.play();
         }
@@ -349,6 +513,7 @@ impl dom::MediaPlayer for Handle {
         if let Some(started) = &*self.player.started.borrow() {
             started.player.pause();
         }
+        self.player.rest();
     }
 
     fn set_volume(&self, volume: f64) {
@@ -374,18 +539,19 @@ impl dom::MediaPlayer for Handle {
             .map_or(0.0, |started| started.player.position(TimeTicks::now()))
     }
 
-    /// The part of the file that has come, taken for the same part of its time
-    /// (Chromium's `BufferedDataSourceHostImpl`).
+    /// The parts of the file that are there, each taken for the same part of its
+    /// time (Chromium's `BufferedDataSourceHostImpl`).
     fn buffered(&self) -> Vec<(f64, f64)> {
         let duration = self.player.duration.get();
-        self.player
-            .started
-            .borrow()
-            .as_ref()
-            .and_then(|started| started.download.downloaded())
-            .filter(|_| duration.is_finite())
-            .map(|part| (0.0, part * duration))
-            .into_iter()
+        let started = self.player.started.borrow();
+        let Some(download) = started.as_ref().map(|started| &started.download) else {
+            return Vec::new();
+        };
+        let len = download.byte_len().filter(|_| duration.is_finite());
+        let time = |byte: u64| Some(byte as f64 / len? as f64 * duration);
+        let parts = download.parts().into_iter();
+        parts
+            .filter_map(|part| Some((time(part.start)?, time(part.end)?)))
             .collect()
     }
 
@@ -418,18 +584,98 @@ pub(super) fn without_body(
     }
 }
 
-/// How many bytes the body has, if its head says.
-fn body_len(head: &ResponseHead) -> Option<u64> {
-    let header = |wanted: &str| {
-        let (_, value) = head.headers.iter().find(|(name, _)| name == wanted)?;
-        Some(value.trim())
-    };
-    // The length is then of what came over the wire, and not of the file. (It
-    // was asked not to be encoded, but who knows.)
-    if header("content-encoding").is_some_and(|coding| !coding.eq_ignore_ascii_case("identity")) {
+fn header<'a>(head: &'a ResponseHead, wanted: &str) -> Option<&'a str> {
+    let (_, value) = head.headers.iter().find(|(name, _)| name == wanted)?;
+    Some(value.trim())
+}
+
+/// Which file a player's is.
+struct File {
+    /// Where the first request was led to: a later one goes there.
+    url: BoundedUrl,
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
+
+impl File {
+    /// None if it can't be asked for again.
+    fn of(head: &ResponseHead) -> Option<Self> {
+        let value = |name| header(head, name).map(str::to_owned);
+        Some(Self {
+            url: BoundedUrl::try_new(&head.url).ok()?,
+            etag: value("etag"),
+            last_modified: value("last-modified"),
+        })
+    }
+
+    /// Whether what `head` is of is this one still, for all it says.
+    fn is_of(&self, head: &ResponseHead) -> bool {
+        let same = |name, known: &Option<String>| {
+            let (known, now) = (known.as_deref()?, header(head, name)?);
+            Some(known == now)
+        };
+        same("etag", &self.etag)
+            .or_else(|| same("last-modified", &self.last_modified))
+            .unwrap_or(true)
+    }
+}
+
+/// What a response has of a file.
+#[derive(Debug, PartialEq)]
+struct Part {
+    /// Where it starts.
+    at: u64,
+    /// How long the file is, if the head says.
+    len: Option<u64>,
+    ranges: Ranges,
+}
+
+impl Part {
+    /// As `head` says, which answers a request for all from `asked` on. None if
+    /// it isn't of the file, or not what was asked for.
+    fn of(head: &ResponseHead, asked: u64) -> Option<Self> {
+        // It was asked not to be encoded, but who knows. What it says of its
+        // length is of what came over the wire then.
+        let coding = header(head, "content-encoding").unwrap_or("identity");
+        let plain = coding.eq_ignore_ascii_case("identity");
+        if head.status == 206 {
+            let (at, len) = content_range(header(head, "content-range")?)?;
+            return (plain && at <= asked).then_some(Self {
+                at,
+                len,
+                ranges: Ranges::Yes,
+            });
+        }
+        let len = header(head, "content-length").filter(|_| plain);
+        let ranges = match header(head, "accept-ranges") {
+            // It didn't.
+            _ if asked > 0 => Ranges::No,
+            Some("bytes") => Ranges::Yes,
+            Some("none") => Ranges::No,
+            _ => Ranges::Unknown,
+        };
+        (200..300).contains(&head.status).then_some(Self {
+            at: 0,
+            len: len.and_then(|len| len.parse().ok()),
+            ranges,
+        })
+    }
+}
+
+/// Where the part starts that a `Content-Range` is of, and how long the whole
+/// is, if it says.
+fn content_range(value: &str) -> Option<(u64, Option<u64>)> {
+    let (unit, range) = value.split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
         return None;
     }
-    header("content-length")?.parse().ok()
+    let (part, len) = range.split_once('/')?;
+    let (first, _) = part.split_once('-')?;
+    let len = match len.trim() {
+        "*" => None,
+        len => Some(len.parse().ok()?),
+    };
+    Some((first.trim().parse().ok()?, len))
 }
 
 /// Tells the main thread what becomes of a player, from any thread.
@@ -437,13 +683,13 @@ fn body_len(head: &ResponseHead) -> Option<u64> {
 struct Teller {
     // Weak: the players' threads may outlast the main thread by a moment.
     scheduler: Weak<MainThreadScheduler>,
-    request_id: u64,
+    player: u64,
 }
 
 impl Teller {
     fn tell(&self, event: MediaEvent) {
         if let Some(scheduler) = self.scheduler.upgrade() {
-            scheduler.post_media_event(self.request_id, event, None);
+            scheduler.post_media_event(self.player, event, None);
         }
     }
 }
@@ -457,9 +703,18 @@ impl PlayerClient for Teller {
         };
         if let Some(scheduler) = self.scheduler.upgrade() {
             let left = at.saturating_since(TimeTicks::now());
-            let at = std::time::Instant::now().checked_add(left);
-            scheduler.post_media_event(self.request_id, told, at);
+            let at = Instant::now().checked_add(left);
+            scheduler.post_media_event(self.player, told, at);
         }
+    }
+}
+
+impl DownloadClient for Teller {
+    fn event(&self, event: DownloadEvent) {
+        self.tell(match event {
+            DownloadEvent::Loading(loading) => MediaEvent::Loading(loading),
+            DownloadEvent::Wanted => MediaEvent::Wanted,
+        });
     }
 }
 
@@ -472,245 +727,25 @@ impl AudioSinkFactory for NoOutput {
     }
 }
 
-/// The body of a response, for its player to read as it comes.
-// Shared by the thread its bytes arrive on, the player's `Media` thread, which
-// waits here for them, and the main thread, which says that it is over.
-struct Download {
-    state: Mutex<DownloadState>,
-    /// There is more to read, or never will be.
-    changed: Condvar,
-    teller: Teller,
-}
-
-struct DownloadState {
-    /// None once it was read to its end.
-    pipe: Option<Consumer>,
-    /// What came out of it and wasn't read yet. In all, `come` bytes came, and
-    /// `read` of them were read.
-    pieces: VecDeque<Bytes>,
-    come: u64,
-    read: u64,
-    /// How many there are in all, if that is known.
-    len: Option<u64>,
-    end: Option<End>,
-    /// There is enough for now. The rest stays in the pipe, and what doesn't
-    /// fit there, with the server.
-    full: bool,
-    /// Something came since that was last asked.
-    progress: bool,
-    /// What is read isn't wanted any more.
-    interrupted: bool,
-}
-
-#[derive(Clone, Copy)]
-enum End {
-    Complete,
-    Failed(ReadError),
-}
-
-impl Download {
-    fn start(mut pipe: Consumer, len: Option<u64>, teller: Teller) -> Arc<Self> {
-        let download = Arc::new(Self {
-            state: Mutex::new(DownloadState {
-                pipe: None,
-                pieces: VecDeque::new(),
-                come: 0,
-                read: 0,
-                len,
-                end: None,
-                full: false,
-                progress: false,
-                interrupted: false,
-            }),
-            changed: Condvar::new(),
-            teller,
-        });
-        // Weak: the pipe is the download's.
-        let to_wake = Arc::downgrade(&download);
-        // Before the pipe is in: if there is something to read already, it
-        // calls at once, and finds nothing. What is there is taken below.
-        pipe.watch(move || {
-            if let Some(download) = to_wake.upgrade() {
-                download.change(|_| {});
-            }
-        });
-        download.change(|state| state.pipe = Some(pipe));
-        download
-    }
-
-    fn lock(&self) -> MutexGuard<'_, DownloadState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Has `change` done to it, and what follows.
-    fn change(&self, change: impl FnOnce(&mut DownloadState)) {
-        self.follow(&mut self.lock(), change);
-    }
-
-    fn follow(&self, state: &mut DownloadState, change: impl FnOnce(&mut DownloadState)) {
-        let before = state.is_loading();
-        change(state);
-        state.pull();
-        let loading = state.is_loading();
-        // Of one that failed, the player tells.
-        if loading != before && !matches!(state.end, Some(End::Failed(_))) {
-            self.teller.tell(MediaEvent::Loading(loading));
-        }
-        self.changed.notify_all();
-    }
-
-    fn end(&self, end: End) {
-        self.change(|state| {
-            state.end.get_or_insert(end);
-        });
-    }
-
-    /// How much of the file came, of 1. None if it isn't known how long it is.
-    fn downloaded(&self) -> Option<f64> {
-        let state = self.lock();
-        let all = match state.end {
-            Some(End::Complete) if state.pipe.is_none() => state.come,
-            _ => state.len?,
-        };
-        (all > 0).then(|| state.come as f64 / all as f64)
-    }
-
-    fn take_progress(&self) -> bool {
-        std::mem::take(&mut self.lock().progress)
-    }
-}
-
-impl DownloadState {
-    /// How much is in `pieces`.
-    fn unread(&self) -> usize {
-        base::numerics::saturated_cast(self.come.saturating_sub(self.read))
-    }
-
-    fn is_loading(&self) -> bool {
-        self.end.is_none() && !self.full
-    }
-
-    /// Takes what the pipe has, as far as it is wanted.
-    fn pull(&mut self) {
-        while !self.full {
-            let wanted = AHEAD.saturating_sub(self.unread());
-            let Some(pipe) = &mut self.pipe else {
-                return;
-            };
-            match pipe.read(wanted) {
-                Read::Data(piece) => {
-                    self.come = self
-                        .come
-                        .saturating_add(base::numerics::saturated_cast(piece.len()));
-                    self.pieces.push_back(piece);
-                    self.full = self.unread() >= AHEAD;
-                    self.progress = true;
-                }
-                // It calls once it has more.
-                Read::Empty => return,
-                Read::Done => self.pipe = None,
-            }
-        }
-    }
-
-    /// Whether nothing comes any more: how it ended, then.
-    fn over(&self) -> Option<Result<usize, ReadError>> {
-        if let Some(End::Failed(ReadError::Aborted)) = self.end {
-            return Some(Err(ReadError::Aborted));
-        }
-        // As soon as all of it is there, however long the main thread takes to
-        // say so.
-        if self.len == Some(self.read) {
-            return Some(Ok(0));
-        }
-        match self.end? {
-            _ if self.pipe.is_some() => None,
-            End::Complete => Some(Ok(0)),
-            End::Failed(error) => Some(Err(error)),
-        }
-    }
-}
-
-impl DataSource for Download {
-    fn read(&self, position: u64, buffer: &mut [u8]) -> Result<usize, ReadError> {
-        let mut state = self.lock();
-        loop {
-            if state.interrupted {
-                return Err(ReadError::Interrupted);
-            }
-            debug_assert_eq!(position, state.read, "read in order");
-            if let Some(piece) = state.pieces.front_mut() {
-                let count = piece.len().min(buffer.len());
-                buffer[..count].copy_from_slice(&piece.split_to(count));
-                if piece.is_empty() {
-                    state.pieces.pop_front();
-                }
-                state.read = state
-                    .read
-                    .saturating_add(base::numerics::saturated_cast(count));
-                if state.full && state.unread() < AHEAD / 2 {
-                    self.follow(&mut state, |state| state.full = false);
-                }
-                return Ok(count);
-            }
-            if let Some(over) = state.over() {
-                return over;
-            }
-            state = self
-                .changed
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-    }
-
-    fn available(&self, position: u64) -> u64 {
-        let state = self.lock();
-        if (state.read..state.come).contains(&position) {
-            state.come
-        } else {
-            position
-        }
-    }
-
-    fn byte_len(&self) -> Option<u64> {
-        self.lock().len
-    }
-
-    /// What was read is gone.
-    fn can_jump(&self) -> bool {
-        false
-    }
-
-    fn interrupt(&self, interrupted: bool) {
-        self.lock().interrupted = interrupted;
-        self.changed.notify_all();
-    }
-
-    fn abort(&self) {
-        let mut state = self.lock();
-        state.end = Some(End::Failed(ReadError::Aborted));
-        state.pieces.clear();
-        let pipe = state.pipe.take();
-        drop(state);
-        self.changed.notify_all();
-        // Its writer stops as it finds the pipe gone.
-        drop(pipe);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
     use ipc::data_pipe::{self, Producer};
-    use protocol::LocalFrameToken;
+    use media::ReadError;
     use protocol::audio::AudioHostRequest;
+    use protocol::network::RequestDestination;
     use protocol::renderer::{RendererHostMsg, Routed};
 
     use super::*;
     use crate::audio_output::tests::connected;
     use crate::body_collector::tests::head;
     use crate::task_queue::{MainThreadTask, RendererReceiver, TaskQueues};
+
+    const URL: &str = "https://a.example/a.wav";
+
+    /// How much of a file is downloaded before it is read.
+    const AHEAD: usize = 2 * 1024 * 1024;
 
     /// A second of what [`wav`] makes has as many frames.
     const RATE: u32 = 8_000;
@@ -762,6 +797,9 @@ mod tests {
                 to_browser,
                 request: Box::new(move |id| MediaRequest {
                     id,
+                    request: ResourceRequest::try_new(URL, RequestDestination::Audio).unwrap(),
+                    origin: dom_api::FetchOrigin::default(),
+                    local_root: LocalFrameToken([1; 16]),
                     to_browser: sender.clone(),
                     network_agent: network_agent.clone(),
                     request_urls: urls.clone(),
@@ -778,7 +816,7 @@ mod tests {
                 element: node,
                 player: 1,
                 document: node,
-                url: "https://a.example/a.wav".to_owned(),
+                url: URL.to_owned(),
                 cors: None,
                 referrer_policy: dom::ReferrerPolicy::Default,
                 upgrade_if_insecure: false,
@@ -792,15 +830,38 @@ mod tests {
 
         /// `bytes` in answer to request `id`, of a file that is `len` long.
         fn respond(&self, id: u64, bytes: Vec<u8>, len: Option<usize>) -> Producer {
-            let (mut producer, consumer) = data_pipe::create(4 * AHEAD);
-            producer.try_write(bytes.into()).unwrap();
             let len = len.map(|len| len.to_string());
             let headers: Vec<_> = len.iter().map(|len| ("content-length", &**len)).collect();
+            self.respond_with(id, head(&headers), bytes).unwrap()
+        }
+
+        /// The same, with `head`: none if that isn't of the file, whose request
+        /// is over then.
+        fn respond_with(
+            &self,
+            id: u64,
+            head: Box<ResponseHead>,
+            bytes: Vec<u8>,
+        ) -> Option<Producer> {
+            let (mut producer, consumer) = data_pipe::create(4 * AHEAD);
+            producer.try_write(bytes.into()).unwrap();
             let player = self.players.of(id).unwrap();
-            let head = head(&headers);
-            assert!(player.takes(&head));
-            player.respond(head, consumer);
-            producer
+            if player.respond(head, consumer).is_err() {
+                player.refuse();
+                return None;
+            }
+            Some(producer)
+        }
+
+        /// The request with which player 1's download goes on, which is sent as
+        /// `id`: its URL, and its headers.
+        fn asks_again(&self, id: u64) -> (String, Vec<(String, String)>) {
+            while self.next().0 != MediaEvent::Wanted {}
+            let player = self.players.player(1).unwrap();
+            let request = self.players.ask_again(&player, id).unwrap();
+            self.request_urls
+                .sent_by_sink(id, LocalFrameToken([1; 16]), true);
+            (request.url.as_str().to_owned(), request.headers)
         }
 
         /// All of a file that is `frames` long, but its end.
@@ -813,10 +874,10 @@ mod tests {
         /// The next that is told of a player, and what its element is told.
         fn next(&self) -> (MediaEvent, Vec<MediaPlayerEvent>) {
             let task = self.receiver.scheduler.next(TaskQueues::ALL, None);
-            let Some(MainThreadTask::Media { request_id, event }) = task else {
+            let Some(MainThreadTask::Media { player, event }) = task else {
                 panic!("a task of another kind");
             };
-            let events = self.players.of(request_id).unwrap().events(event);
+            let events = self.players.player(player).unwrap().events(event);
             (event, events)
         }
 
@@ -874,6 +935,7 @@ mod tests {
         assert_eq!(handle.buffered(), [(0.0, 1.0)]);
         assert!(handle.take_progress() && !handle.take_progress());
         producer.try_write(second.to_vec().into()).unwrap();
+        drop(producer);
         main.players.of(1).unwrap().respond_end(true);
         told.extend(main.until(&MediaPlayerEvent::Loading(false)));
         assert_eq!(told.last(), Some(&MediaPlayerEvent::Loading(false)));
@@ -1024,7 +1086,7 @@ mod tests {
         let soon = Duration::from_millis(20);
         let at = TimeTicks::now().checked_add(soon).unwrap();
         let teller = main.players.of(1).unwrap().teller();
-        teller.event(0, PlayerEvent::Ended { at });
+        PlayerClient::event(&teller, 0, PlayerEvent::Ended { at });
         let (event, told) = main.next();
         assert!(TimeTicks::now() >= at);
         assert_eq!(event, MediaEvent::Player(PlayerEvent::Ended { at }));
@@ -1064,6 +1126,7 @@ mod tests {
         assert_eq!(main.cancelled(), [1]);
         assert!(main.request_urls.owner(1).is_none());
         assert!(main.players.of(1).is_none());
+        assert!(main.players.player(1).is_none());
 
         let handle = main.player(2, MediaPreload::Auto);
         let producer = main.respond_all(2, RATE);
@@ -1090,9 +1153,7 @@ mod tests {
             let mut head = head(&[]);
             head.status = status;
             head.tainting = ResponseTainting::Opaque;
-            let player = main.players.of(1).unwrap();
-            assert!(!player.takes(&head));
-            player.refuse();
+            assert!(main.respond_with(1, head, wav(1)).is_none());
             assert_eq!(main.cancelled(), [1]);
             let opaque = MediaPlayerEvent::Failed(MediaFailure {
                 network: false,
@@ -1135,14 +1196,17 @@ mod tests {
         let handle = main.player(1, MediaPreload::Auto);
         handle.play();
         let file = wav(2 * RATE);
-        let producer = main.respond(1, file[..file.len() / 2].to_vec(), Some(file.len()));
-        while handle.position() == 0.0 {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        let half = file.len() / 2;
+        let producer = main.respond(1, file[..half].to_vec(), Some(file.len()));
+        main.request_urls.answered(1);
         drop(producer);
         main.players.of(1).unwrap().respond_end(false);
+        // The rest may come by another request; it doesn't.
+        assert_eq!(main.asks_again(2), (HEAD_URL.to_owned(), range(half)));
+        assert!(main.players.of(1).is_none());
+        main.players.of(2).unwrap().respond_end(false);
         main.until(&failed(true, "PIPELINE_ERROR_READ"));
-        assert_eq!(main.cancelled(), [1]);
+        assert_eq!(main.cancelled(), [2]);
         // It stays where it was.
         let position = handle.position();
         assert!(position > 0.0 && position <= 1.0, "{position}");
@@ -1151,197 +1215,296 @@ mod tests {
         assert_eq!(handle.position(), position);
     }
 
-    // --- The download -------------------------------------------------------
+    // --- Its requests -------------------------------------------------------
 
-    /// A download that starts with `first`, and is `len` long.
-    fn download(main: &Main, first: Vec<u8>, len: Option<u64>) -> (Producer, Arc<Download>) {
-        let (mut producer, consumer) = data_pipe::create(4 * AHEAD);
-        producer.try_write(first.into()).unwrap();
-        let teller = Teller {
-            scheduler: Arc::downgrade(&main.receiver.scheduler),
-            request_id: 1,
-        };
-        (producer, Download::start(consumer, len, teller))
+    /// What [`head`] is of: where a request was led to.
+    const HEAD_URL: &str = "https://a.example/big.js";
+
+    /// The header of a request for all from `from` on.
+    fn range(from: usize) -> Vec<(String, String)> {
+        vec![("Range".to_owned(), format!("bytes={from}-"))]
     }
 
-    /// Whether it loads, as was told since that was last asked.
-    fn told(main: &Main) -> Vec<bool> {
-        std::iter::from_fn(|| main.receiver.scheduler.try_next(TaskQueues::ALL))
-            .map(|task| match task {
-                MainThreadTask::Media {
-                    request_id: 1,
-                    event: MediaEvent::Loading(loading),
-                } => loading,
-                _ => panic!("a task of another kind"),
-            })
-            .collect()
+    fn part_head(status: u16, headers: &[(&str, &str)]) -> Box<ResponseHead> {
+        let mut head = head(headers);
+        head.status = status;
+        head
     }
 
-    fn read(download: &Download, position: u64, count: usize) -> Result<Vec<u8>, ReadError> {
-        let mut buffer = vec![0; count];
-        let count = download.read(position, &mut buffer)?;
-        buffer.truncate(count);
-        Ok(buffer)
+    /// A player whose file, of three times as much as is downloaded ahead, has
+    /// come as far, from a server that sends parts of it. The rest is in the
+    /// pipe.
+    fn with_enough(main: &Main) -> (Box<dyn dom::MediaPlayer>, Producer) {
+        let handle = main.player(1, MediaPreload::Metadata);
+        (handle, long_file(main))
     }
 
+    fn long_file(main: &Main) -> Producer {
+        let file = wav(u32::try_from(3 * AHEAD / 2).unwrap());
+        let len = file.len().to_string();
+        let headers = [("content-length", &*len), ("accept-ranges", "bytes")];
+        main.respond_with(1, head(&headers), file).unwrap()
+    }
+
+    /// Of one that never played, they end as soon as there is enough.
     #[test]
-    fn a_file_is_read_as_it_comes() {
+    fn a_file_that_nobody_plays_yet_keeps_no_connection() {
         let main = Main::new();
-        let (mut producer, download) = download(&main, b"abc".to_vec(), None);
-        assert_eq!(download.byte_len(), None);
-        assert_eq!(download.available(0), 3);
-        assert_eq!(read(&download, 0, 2), Ok(b"ab".to_vec()));
-        // What was read is gone.
-        assert_eq!([0, 2, 3, 9].map(|at| download.available(at)), [0, 3, 3, 9]);
-        assert_eq!(read(&download, 2, 2), Ok(b"c".to_vec()));
-        let more = std::thread::scope(|scope| {
-            let more = scope.spawn(|| read(&download, 3, 2));
-            producer.try_write(Bytes::from_static(b"de")).unwrap();
-            more.join().unwrap()
-        });
-        assert_eq!(more, Ok(b"de".to_vec()));
-        assert_eq!(download.downloaded(), None);
-        // Its end is known by both: there may be more in the pipe.
-        producer.try_write(Bytes::from_static(b"f")).unwrap();
-        download.end(End::Complete);
-        assert_eq!(read(&download, 5, 2), Ok(b"f".to_vec()));
-        assert_eq!(download.lock().over(), None);
-        let end = std::thread::scope(|scope| {
-            let end = scope.spawn(|| read(&download, 6, 2));
-            drop(producer);
-            end.join().unwrap()
-        });
-        assert_eq!(end, Ok(Vec::new()));
-        assert_eq!(download.downloaded(), Some(1.0));
-        assert_eq!(told(&main), [false]);
-    }
-
-    /// The main thread may be long in saying so.
-    #[test]
-    fn a_file_ends_where_its_head_says() {
-        let main = Main::new();
-        let (_producer, download) = download(&main, b"abc".to_vec(), Some(3));
-        assert_eq!(download.byte_len(), Some(3));
-        assert_eq!(download.downloaded(), Some(1.0));
-        assert_eq!(read(&download, 0, 9), Ok(b"abc".to_vec()));
-        assert_eq!(read(&download, 3, 9), Ok(Vec::new()));
-        assert_eq!(told(&main), [true; 0]);
-    }
-
-    #[test]
-    fn a_download_that_breaks_off_is_read_as_far_as_it_came() {
-        let main = Main::new();
-        let (producer, download) = download(&main, b"abc".to_vec(), Some(6));
-        assert_eq!(download.downloaded(), Some(0.5));
-        drop(producer);
-        download.end(End::Failed(ReadError::Network));
-        // How it ended first is how it did.
-        download.end(End::Complete);
-        assert_eq!(read(&download, 0, 9), Ok(b"abc".to_vec()));
-        assert_eq!(read(&download, 3, 9), Err(ReadError::Network));
-        // The player says so.
-        assert_eq!(told(&main), [true; 0]);
-    }
-
-    #[test]
-    fn a_download_that_isnt_wanted_any_more() {
-        let main = Main::new();
-        let (producer, download) = download(&main, b"abc".to_vec(), Some(6));
-        assert_eq!(read(&download, 0, 9), Ok(b"abc".to_vec()));
-        let waits = std::thread::scope(|scope| {
-            let waits = scope.spawn(|| read(&download, 3, 9));
-            // It is most likely waiting by then; it is told either way.
-            std::thread::sleep(Duration::from_millis(10));
-            download.abort();
-            waits.join().unwrap()
-        });
-        assert_eq!(waits, Err(ReadError::Aborted));
+        let (handle, producer) = with_enough(&main);
+        while main.next().0 != MediaEvent::Loading(false) {}
         assert!(producer.is_closed());
-        assert_eq!(download.downloaded(), Some(0.5), "it came, though");
-
-        let (_producer, download) = self::download(&main, b"abc".to_vec(), Some(3));
-        download.abort();
-        assert_eq!(read(&download, 0, 9), Err(ReadError::Aborted));
-
-        // Nor is the end of it, which is known.
-        let (_producer, download) = self::download(&main, b"abc".to_vec(), Some(3));
-        assert_eq!(read(&download, 0, 9), Ok(b"abc".to_vec()));
-        download.abort();
-        assert_eq!(read(&download, 3, 9), Err(ReadError::Aborted));
+        assert_eq!(main.cancelled(), [1]);
+        assert!(main.request_urls.owner(1).is_none());
+        // What is there is played.
+        handle.play();
+        while handle.position() == 0.0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
+    /// One that plays keeps it, and one that is paused, for a while.
     #[test]
-    fn a_read_that_is_interrupted_can_be_done_again() {
+    fn a_file_that_was_played_keeps_its_connection_for_a_while() {
         let main = Main::new();
-        let (_producer, download) = download(&main, b"abc".to_vec(), Some(6));
-        assert_eq!(read(&download, 0, 2), Ok(b"ab".to_vec()));
-        download.interrupt(true);
-        // Though there is some.
-        assert_eq!(read(&download, 2, 9), Err(ReadError::Interrupted));
-        download.interrupt(false);
-        assert_eq!(read(&download, 2, 9), Ok(b"c".to_vec()));
-        let waits = std::thread::scope(|scope| {
-            let waits = scope.spawn(|| read(&download, 3, 9));
-            // It is most likely waiting by then; it is told either way.
-            std::thread::sleep(Duration::from_millis(10));
-            download.interrupt(true);
-            waits.join().unwrap()
-        });
-        assert_eq!(waits, Err(ReadError::Interrupted));
-    }
-
-    #[test]
-    fn no_more_is_downloaded_than_is_played_soon() {
-        let main = Main::new();
-        let all = 3 * AHEAD;
-        let len = u64::try_from(all).unwrap();
-        let (_producer, download) = download(&main, vec![7; all], Some(len));
-        let third = Some(1.0 / 3.0);
-        assert_eq!(download.downloaded(), third);
-        assert_eq!(told(&main), [false]);
-        // As much as half of it is there yet.
-        let mut at = 0;
-        let mut read_on = |count: usize| {
-            let mut left = count;
-            while left > 0 {
-                let read = read(&download, at, left).unwrap().len();
-                at += u64::try_from(read).unwrap();
-                left -= read;
-            }
+        let handle = main.player(1, MediaPreload::Metadata);
+        handle.play();
+        let producer = long_file(&main);
+        while main.next().0 != MediaEvent::Loading(false) {}
+        let player = main.players.player(1).unwrap();
+        let rested = |rests| assert_eq!(player.events(MediaEvent::Rested(rests)), []);
+        rested(0);
+        handle.pause();
+        handle.play();
+        handle.pause();
+        rested(1);
+        handle.play();
+        rested(2);
+        assert!(!producer.is_closed(), "it plays, or was paused again since");
+        handle.pause();
+        rested(3);
+        assert!(producer.is_closed());
+        assert_eq!(main.cancelled(), [1]);
+        // It said when.
+        let told = std::iter::from_fn(|| main.receiver.scheduler.try_next(TaskQueues::ALL));
+        let is_rested = |task| {
+            let event = MediaEvent::Rested(1);
+            matches!(task, MainThreadTask::Media { event: told, .. } if told == event)
         };
-        read_on(AHEAD / 2);
-        assert_eq!(download.downloaded(), third);
-        assert_eq!(told(&main), [true; 0]);
-        read_on(1);
-        // As much came as was read, both within one read.
-        let come = AHEAD + AHEAD / 2 + 1;
-        assert_eq!(download.downloaded(), Some(come as f64 / all as f64));
-        assert_eq!(told(&main), [true; 0]);
-        read_on(AHEAD);
-        read_on(AHEAD);
-        assert_eq!(download.downloaded(), Some(1.0));
-        assert_eq!(
-            told(&main).last(),
-            Some(&true),
-            "till it is said to be over"
-        );
-        download.end(End::Complete);
-        assert_eq!(told(&main), [false]);
+        assert!(!told.into_iter().any(is_rested), "not in 15 s");
+    }
+
+    /// Each is told to end if something else is needed, and the next goes where
+    /// the first was led to.
+    #[test]
+    fn another_part_of_a_file_is_asked_for() {
+        let main = Main::new();
+        let _handle = main.player(1, MediaPreload::Metadata);
+        // Its sound is behind something long that is of no use.
+        let mut file = wav(10);
+        let other = 3 * AHEAD;
+        let data = file.split_off(36);
+        file.extend(b"junk");
+        file.extend(u32::try_from(other).unwrap().to_le_bytes());
+        let head_len = file.len();
+        let len = head_len + other + data.len();
+        file[4..8].copy_from_slice(&u32::try_from(len - 8).unwrap().to_le_bytes());
+        let len = len.to_string();
+        let first = main.respond_with(1, head(&[("content-length", &len)]), file);
+        let (url, headers) = main.asks_again(2);
+        assert_eq!(url, HEAD_URL);
+        // From a bit before it.
+        let from = headers[0].1["bytes=".len()..].trim_end_matches('-');
+        let from: usize = from.parse().unwrap();
+        assert_eq!(headers, range(from));
+        assert!((other - 128 * 1024..=other).contains(&from), "{from}");
+        assert!(first.unwrap().is_closed());
+        assert_eq!(main.cancelled(), [1]);
+        assert!(main.players.of(1).is_none());
+
+        let mut rest = vec![0; head_len + other - from];
+        rest.extend(data);
+        let is_from = format!("bytes {from}-{}/{len}", len.parse::<usize>().unwrap() - 1);
+        let head = part_head(206, &[("content-range", &is_from)]);
+        let _second = main.respond_with(2, head, rest).unwrap();
+        let duration = 10.0 / f64::from(RATE);
+        main.until(&MediaPlayerEvent::Metadata { duration });
+        // Nobody asks if it isn't wanted by the time.
+        let player = main.players.player(1).unwrap();
+        assert!(main.players.ask_again(&player, 3).is_none());
+    }
+
+    /// Whether a later response is of the same file: what the first said, what
+    /// it says, and whether it is taken.
+    #[test]
+    fn a_file_that_changed_meanwhile() {
+        let long = (3 * AHEAD + 44).to_string();
+        let long = &*long;
+        type Headers<'a> = &'a [(&'a str, &'a str)];
+        let cases: &[(Headers, u16, Headers, bool)] = &[
+            (&[], 200, &[], true),
+            (&[], 200, &[("content-length", long)], true),
+            (&[], 200, &[("content-length", "9")], false),
+            (&[], 404, &[], false),
+            (&[], 416, &[], false),
+            (&[("etag", "a")], 200, &[("etag", "a")], true),
+            (&[("etag", "a")], 200, &[("etag", "b")], false),
+            (&[("etag", "a")], 200, &[], true),
+            (&[], 200, &[("etag", "b")], true),
+            (
+                &[("last-modified", "1")],
+                200,
+                &[("last-modified", "1")],
+                true,
+            ),
+            (
+                &[("last-modified", "1")],
+                200,
+                &[("last-modified", "2")],
+                false,
+            ),
+            // The better of the two.
+            (
+                &[("etag", "a"), ("last-modified", "1")],
+                200,
+                &[("etag", "a"), ("last-modified", "2")],
+                true,
+            ),
+        ];
+        for (first, status, second, taken) in cases {
+            let main = Main::new();
+            let _handle = main.player(1, MediaPreload::Metadata);
+            let mut headers = first.to_vec();
+            headers.push(("content-length", long));
+            let file = wav(u32::try_from(3 * AHEAD / 2).unwrap());
+            let producer = main.respond_with(1, head(&headers), file[..99].to_vec());
+            drop(producer);
+            main.players.of(1).unwrap().respond_end(false);
+            assert_eq!(main.asks_again(2).1, range(99));
+            main.cancelled();
+            let there = file[99..107].to_vec();
+            let answer = main.respond_with(2, part_head(*status, second), file);
+            assert_eq!(answer.is_some(), *taken, "{first:?} {status} {second:?}");
+            if *taken {
+                // It is all of the file, not what is from there on.
+                let player = main.players.of(2).unwrap();
+                let download = Arc::clone(&player.started.borrow().as_ref().unwrap().download);
+                let mut read = [0; 8];
+                assert_eq!(download.read(99, &mut read), Ok(8));
+                assert_eq!(read, *there);
+            }
+            if !*taken {
+                assert_eq!(main.cancelled(), [2]);
+            }
+            let ends = if *taken {
+                ready(MediaReadyState::EnoughData)
+            } else {
+                failed(true, "PIPELINE_ERROR_READ")
+            };
+            main.until(&ends);
+        }
     }
 
     #[test]
-    fn how_long_a_body_is() {
-        let len = |headers: &[(&str, &str)]| body_len(&head(headers));
-        assert_eq!(len(&[]), None);
-        assert_eq!(len(&[("content-length", " 12 ")]), Some(12));
-        assert_eq!(len(&[("content-length", "-1")]), None);
+    fn a_server_that_has_no_parts_is_asked_for_all_again() {
+        let main = Main::new();
+        let _handle = main.player(1, MediaPreload::Metadata);
+        let file = wav(u32::try_from(3 * AHEAD / 2).unwrap());
+        let len = file.len().to_string();
+        let headers = [("content-length", &*len), ("accept-ranges", "none")];
+        let producer = main.respond_with(1, head(&headers), file[..99].to_vec());
+        drop(producer);
+        main.players.of(1).unwrap().respond_end(false);
+        assert_eq!(main.asks_again(2), (HEAD_URL.to_owned(), vec![]));
+        let _file = main.respond_with(2, head(&headers), file).unwrap();
+        main.until(&ready(MediaReadyState::EnoughData));
+    }
+
+    #[test]
+    fn a_later_request_stays_where_the_file_is() {
+        let main = Main::new();
+        let _handle = main.player(1, MediaPreload::Metadata);
+        let player = main.players.of(1).unwrap();
+        assert_eq!(player.url(), URL);
+        assert!(player.may_be_redirected_to("http://b.example/"));
+        let _file = main.respond_all(1, RATE);
+        assert_eq!(player.url(), HEAD_URL);
+        assert!(player.may_be_redirected_to("https://a.example/b"));
+        for other in ["http://a.example/a", "https://b.example/", "none"] {
+            assert!(!player.may_be_redirected_to(other), "{other}");
+        }
+    }
+
+    /// Once it was of another origin, the page knows nothing of it, wherever
+    /// else its parts say that they come from.
+    #[test]
+    fn a_file_that_was_opaque_once_is_so() {
+        let main = Main::new();
+        let _handle = main.player(1, MediaPreload::Metadata);
+        let len = (3 * AHEAD).to_string();
+        let mut opaque = head(&[("content-length", &len)]);
+        opaque.tainting = ResponseTainting::Opaque;
+        drop(main.respond_with(1, opaque, wav(9)[..50].to_vec()));
+        main.players.of(1).unwrap().respond_end(false);
+        main.asks_again(2);
+        assert!(main.respond_with(2, part_head(404, &[]), vec![]).is_none());
+        let player = main.players.player(1).unwrap();
+        assert!(player.failure(Error::Malformed).opaque);
+    }
+
+    #[test]
+    fn what_a_response_has_of_a_file() {
+        let part = |status, asked, headers: &[(&str, &str)]| {
+            Part::of(&part_head(status, headers), asked).map(|part| (part.at, part.len))
+        };
+        assert_eq!(part(200, 0, &[]), Some((0, None)));
         assert_eq!(
-            len(&[("content-encoding", "Identity"), ("content-length", "12")]),
-            Some(12)
+            part(200, 7, &[("content-length", " 12 ")]),
+            Some((0, Some(12)))
         );
-        assert_eq!(
-            len(&[("content-encoding", "gzip"), ("content-length", "12")]),
-            None
-        );
+        assert_eq!(part(200, 0, &[("content-length", "-1")]), Some((0, None)));
+        for (coding, len) in [("Identity", Some(12)), ("gzip", None)] {
+            let headers = [("content-encoding", coding), ("content-length", "12")];
+            assert_eq!(part(200, 0, &headers), Some((0, len)));
+        }
+        for (says, asked, found) in [
+            ("bytes 5-11/12", 5, Some((5, Some(12)))),
+            ("Bytes 5-11/ 12", 6, Some((5, Some(12)))),
+            ("bytes 5-11/*", 5, Some((5, None))),
+            ("bytes 0-11/12", 0, Some((0, Some(12)))),
+            ("bytes 5-11/12", 4, None),
+            ("bytes */12", 5, None),
+            ("bytes 5-11", 5, None),
+            ("bytes 5-11/a", 5, None),
+            ("bytes a-11/12", 5, None),
+            ("5-11/12", 5, None),
+            ("lines 5-11/12", 5, None),
+        ] {
+            let headers = [("content-range", says), ("content-length", "7")];
+            assert_eq!(part(206, asked, &headers), found, "{says}");
+        }
+        assert_eq!(part(206, 5, &[]), None);
+        let encoded = [
+            ("content-range", "bytes 5-11/12"),
+            ("content-encoding", "br"),
+        ];
+        assert_eq!(part(206, 5, &encoded), None);
+        for status in [100, 199, 300, 404, 416, 500] {
+            assert_eq!(part(status, 0, &[]), None, "{status}");
+        }
+        assert!(part(299, 0, &[]).is_some());
+    }
+
+    #[test]
+    fn whether_a_server_sends_parts() {
+        let ranges = |status, asked, headers: &[(&str, &str)]| {
+            Part::of(&part_head(status, headers), asked).unwrap().ranges
+        };
+        assert_eq!(ranges(200, 0, &[]), Ranges::Unknown);
+        assert_eq!(ranges(200, 0, &[("accept-ranges", "bytes")]), Ranges::Yes);
+        assert_eq!(ranges(200, 0, &[("accept-ranges", "none")]), Ranges::No);
+        // It says so, and yet it did not.
+        assert_eq!(ranges(200, 5, &[("accept-ranges", "bytes")]), Ranges::No);
+        let part = [("content-range", "bytes 0-1/2")];
+        assert_eq!(ranges(206, 0, &part), Ranges::Yes);
     }
 }

@@ -22,22 +22,24 @@ pub(crate) async fn load(url: Url) -> Result<Response, NetError> {
     let opened = {
         let path = path.clone();
         tokio::task::spawn_blocking(move || match path.is_dir() {
-            true => directory_listing(&path).map(|page| (Body::whole(page.into()), true)),
+            true => directory_listing(&path).map(|page| (Body::whole(page.into()), None, true)),
             false => std::fs::File::open(&path).map(|file| {
+                let len = len(&file);
                 let body = Body::file(FileBody {
                     file: Some(file),
                     path,
                 });
-                (body, false)
+                (body, len, false)
             }),
         })
         .await
     };
-    let (body, is_dir) = match opened {
+    let (body, len, is_dir) = match opened {
         Ok(Ok(opened)) => opened,
         Ok(Err(err)) => return Err(file_error(&path, &err)),
         Err(join) => return Err(NetError::new(NetErrorCode::Failed, join.to_string())),
     };
+    let len = len.map(|len| ("content-length".to_owned(), len.to_string()));
     Ok(Response {
         head: ResponseHead {
             url: url.into(),
@@ -51,7 +53,7 @@ pub(crate) async fn load(url: Url) -> Result<Response, NetError> {
             }
             .to_owned(),
             charset: None,
-            headers: Vec::new(),
+            headers: len.into_iter().collect(),
             // Timed by whoever loaded it.
             timing: None,
             remote_address: None,
@@ -64,6 +66,14 @@ pub(crate) async fn load(url: Url) -> Result<Response, NetError> {
         },
         body,
     })
+}
+
+/// How long `file` is, if it says: some of the system's, which are written as
+/// they are read, say that they are empty.
+fn len(file: &std::fs::File) -> Option<u64> {
+    let metadata = file.metadata().ok()?;
+    let len = metadata.len();
+    (metadata.is_file() && len > 0).then_some(len)
 }
 
 /// A file's contents, read a piece at a time on a blocking thread

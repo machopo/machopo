@@ -17,11 +17,33 @@ player.pause();                                            // 丟掉 player 就�
 
 | 介面 | 做什麼 | 誰實作 |
 | --- | --- | --- |
-| `DataSource` | 給檔案裡任何位置的位元組，還沒來就等；`available` 說從一個位置起不用等的到哪裡；`can_jump` 說能不能直接讀別的地方，不用先等前面的全部；`interrupt` 讓等著的人先放手，去做別的；`abort` 是不要了 | 讀回應的那一邊 |
+| `DataSource` | 給檔案裡任何位置的位元組，還沒來就等；`available` 說從一個位置起不用等的到哪裡；`can_jump` 說能不能直接讀別的地方，不用先等前面的全部（`Jumps`：能、不能、試了才知道）；`interrupt` 讓等著的人先放手，去做別的；`abort` 是不要了 | `Download`（下面） |
 | `AudioSinkFactory`、`AudioSink` | 出聲音：播、暫停、清掉、音量 | `renderer` 的 `AudioOutput`、`AudioStream` |
 | `PlayerClient` | 聽 player 說發生了什麼：長度、`Ready`（`readyState` 的後四級）、跳到了、播完、錯誤。每件事都帶著那之前 `seek` 過幾次：和元素自己數的不一樣，就是跳之前的事 | 元素的那一邊。呼叫時 player 的鎖還拿著，所以不能回頭呼叫 player，排一個 task 就好 |
 
 聲音是輸出來要的：`AudioSink` 向 `AudioSource`（player 自己）要接下來幾個 frame，沒有就先回 `NotYet`，有了再用 `ready` 叫它。
+
+## 下載一個檔案：`Download`
+
+```rust
+let budget = Arc::new(Budget::new(MAX_KEPT));              // 一個 renderer 一份
+let download = Download::new(FileInfo { len, local }, &budget, client);
+download.respond(pipe, 0, ranges);                         // 第一個回應來了：從第 0 個位元組起
+// client 聽到 DownloadEvent::Wanted 之後：
+if let Some(from) = download.next_request() {              // 前一個請求不要了，從 from 起再要一次
+    // 送出去；回應來了叫 respond，沒有回應、或不是同一個檔案就叫 end(false)
+}
+download.end(complete);                                    // 回應結束了：全部來了，還是斷掉
+```
+
+它是一個 `DataSource`，決定要下載哪裡、留著哪些；請求由用的人送，回應是不是同一個檔案也由用的人看（`renderer` 的 `media_player`）。
+
+- **同一時間最多一個請求**。照順序拿，前面有 2 MiB 就停：資料留在 pipe 裡，伺服器跟著停下來。連線開著時每讀掉 256 KiB 再拿一次，不讓伺服器以為沒有人要了（Apache 和 nginx 預設 60 秒就斷）。
+- **`let_go` 把連線讓給別人**：夠了、而且知道之後要得回來（`Ranges::Yes`，也知道多長）才放，回 `true` 時由用的人取消請求。放掉之後剩一半才再要。
+- **要讀的地方還沒來時**，差 256 KiB 以內就等，更遠的才另外要。不超過 2 MiB 的檔案、這台電腦裡的（`FileInfo::local`）、伺服器給不了一段的（`Ranges::No`），多遠都等。所以短的檔案一定只有一個請求。
+- **斷掉了就從那裡再要**，每次至少要多來一個位元組，不然就是 `ReadError::Network`。不知道檔案多長的不能再要。
+- **留著的**（`file_cache`）：25 MiB 以下的整個留著，合計最多 `MAX_KEPT`；更長的、或合計滿了之後才來的，留讀的位置附近的 4 MiB，離得最遠的先丟。一塊 64 KiB，每塊從頭開始留。
+- **`client` 在鎖裡面被叫**，不能回頭呼叫 `Download`，排一個 task 就好。
 
 ## 只拆和解
 
@@ -83,4 +105,4 @@ while let Some(packet) = demuxer.next_packet()? {
 
 ## 測試
 
-`cargo test -p media`。測試用的 MP3、FLAC、Ogg 和 `ffmpeg` 解出來的樣子在 `tests/data/`（怎麼做的見那裡的 README）；WAV 和 FLAC（`flac.rs`）由測試自己組，Ogg 的頁由測試拆開再組（`ogg.rs`）。`broken.rs` 把檔案剪短、改掉幾個位元組，確認不會 panic 也不會卡住，拖曳也是；也在每一次讀的時候打斷它，看之後跳到別的地方對不對。`mp3_frames.rs` 自己做出每一種版本、位元率、聲道的 frame，逐個 packet 和 Symphonia 從頭拆的比；`mp3_seek.rs` 看拖曳之後的聲音和從頭解的是不是一樣，估的差多少。`player.rs` 用測試自己的喇叭和檔案（`speaker.rs`）：檔案的每個 sample 是它的編號，所以看拿到的聲音就知道是從哪裡來的；什麼時候聽得到由測試說，不用真的等。`player_seek.rs` 是 player 的跳。
+`cargo test -p media`。測試用的 MP3、FLAC、Ogg 和 `ffmpeg` 解出來的樣子在 `tests/data/`（怎麼做的見那裡的 README）；WAV 和 FLAC（`flac.rs`）由測試自己組，Ogg 的頁由測試拆開再組（`ogg.rs`）。`broken.rs` 把檔案剪短、改掉幾個位元組，確認不會 panic 也不會卡住，拖曳也是；也在每一次讀的時候打斷它，看之後跳到別的地方對不對。`mp3_frames.rs` 自己做出每一種版本、位元率、聲道的 frame，逐個 packet 和 Symphonia 從頭拆的比；`mp3_seek.rs` 看拖曳之後的聲音和從頭解的是不是一樣，估的差多少。`player.rs` 用測試自己的喇叭和檔案（`speaker.rs`）：檔案的每個 sample 是它的編號，所以看拿到的聲音就知道是從哪裡來的；什麼時候聽得到由測試說，不用真的等。`player_seek.rs` 是 player 的跳。`download.rs` 由測試當伺服器：給不給一段、什麼時候斷、從哪裡開始給都由它說；最後一個用固定的亂數讀任何地方，看讀到的對不對、會不會等不到。

@@ -96,6 +96,9 @@ pub struct Route {
     /// What its `304` says in place of the route's headers of the same
     /// names (a server telling a new freshness, say).
     pub not_modified_headers: Vec<(String, String)>,
+    /// Answers a request for the body from some byte on (`Range: bytes=9-`)
+    /// with that part of it, a `206` ([`with_ranges`](Self::with_ranges)).
+    pub ranges: bool,
     /// What answers every request after the first: a page that moved
     /// meanwhile, say ([`then`](Self::then)). Shared by the route's clones.
     pub next: Option<(Arc<AtomicBool>, Box<Route>)>,
@@ -141,6 +144,7 @@ impl Route {
             unanswered: Unanswered::Never,
             revalidates: false,
             not_modified_headers: Vec::new(),
+            ranges: false,
             next: None,
             gate: None,
             stray_on_reused_connection: Vec::new(),
@@ -208,8 +212,29 @@ impl Route {
         self
     }
 
-    /// Revalidated (see [`revalidated`](Self::revalidated)), its `304`
-    /// saying `name: value` in place of the route's `name`.
+    /// See [`ranges`](Self::ranges); says so, too.
+    pub fn with_ranges(mut self) -> Self {
+        self.ranges = true;
+        self.with_header("Accept-Ranges", "bytes")
+    }
+
+    /// What answers a request of `headers` (names lowercase) that asks for a
+    /// part of the body, as [`ranges`](Self::ranges) says.
+    fn part(&self, headers: &[(String, String)]) -> Option<Route> {
+        let (_, range) = headers.iter().find(|(name, _)| name == "range")?;
+        let from = range.strip_prefix("bytes=")?.strip_suffix('-')?;
+        let len = self.body.len();
+        let from: usize = from.parse().ok()?;
+        if !self.ranges || from >= len {
+            return None;
+        }
+        let mut part = self.clone();
+        part.status = 206;
+        part.body.drain(..from);
+        let last = len.saturating_sub(1);
+        Some(part.with_header("Content-Range", &format!("bytes {from}-{last}/{len}")))
+    }
+
     /// This route for the first request, `next` for those after.
     pub fn then(mut self, next: Route) -> Self {
         self.next = Some((Arc::default(), Box::new(next)));
@@ -238,6 +263,8 @@ impl Route {
         self
     }
 
+    /// Revalidated (see [`revalidated`](Self::revalidated)), its `304`
+    /// saying `name: value` in place of the route's `name`.
     pub fn with_304_header(mut self, name: &str, value: &str) -> Self {
         self.revalidates = true;
         self.not_modified_headers.push((name.into(), value.into()));
@@ -271,7 +298,8 @@ pub struct Request {
     /// As long as its `Content-Length` says (none without one).
     pub body: Vec<u8>,
     /// Over HTTP, the client closed the connection before the server
-    /// answered (once the route's delay was over): it gave the request up.
+    /// answered (once the route's delay was over), or had sent it the body: it
+    /// gave the request up.
     pub abandoned: bool,
     /// Which connection it came on, numbered from 1 as they were accepted.
     pub connection: u64,
@@ -911,6 +939,8 @@ fn serve(
         mark_abandoned(requests, index);
         return None;
     }
+    let part = route.part(&asked);
+    let route = part.as_ref().unwrap_or(route);
     let not_modified = route.not_modified(&asked);
     let status = if not_modified { 304 } else { route.status };
     let head_only = head_only || not_modified;
@@ -959,7 +989,7 @@ fn serve(
             Some((at, _)) => route.body.split_at(at.min(route.body.len())),
             None => (&route.body[..], &[][..]),
         };
-        let _ = stream.write_all(first);
+        let mut sent = stream.write_all(first);
         if let Some((_, pause)) = route.body_pause {
             let _ = stream.flush();
             std::thread::sleep(pause);
@@ -968,7 +998,10 @@ fn serve(
                 return None;
             }
         }
-        let _ = stream.write_all(rest);
+        sent = sent.and_then(|()| stream.write_all(rest));
+        if sent.is_err() {
+            mark_abandoned(requests, index);
+        }
     }
     let _ = stream.flush();
     Some(route.clone())

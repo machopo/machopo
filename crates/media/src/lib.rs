@@ -3,7 +3,8 @@
 //! knows nothing of elements, documents or requests. Each part is behind an
 //! interface, so that another file format or decoder takes one's place alone.
 //!
-//! - [`DataSource`]: where a file's bytes come from.
+//! - [`DataSource`]: where a file's bytes come from. [`Download`] is one that is
+//!   downloaded as far as it is needed, by requests that others send.
 //! - [`Demuxer`]: takes a file apart into packets. [`open`] finds out what a
 //!   file is.
 //! - [`AudioDecoder`]: turns packets into samples. [`audio_decoder`] makes the
@@ -33,6 +34,8 @@ mod audio_sink;
 mod bytes;
 mod data_source;
 mod decoded_audio;
+mod download;
+mod file_cache;
 mod id3;
 mod media_threads;
 pub mod mime;
@@ -51,7 +54,9 @@ pub use audio::{
 };
 pub use audio_sink::{AudioEvent, AudioSink, AudioSinkFactory, AudioSource, Rendered};
 use bytes::Bytes;
-pub use data_source::{DataSource, ReadError};
+pub use data_source::{DataSource, Jumps, ReadError};
+pub use download::{Download, DownloadClient, DownloadEvent, FileInfo, Ranges};
+pub use file_cache::MAX_KEPT;
 pub use media_threads::{MAX_MEDIA_THREADS, MediaThreads};
 use mp3_demuxer::Mp3Demuxer;
 use symphonia_decoder::SymphoniaDecoder;

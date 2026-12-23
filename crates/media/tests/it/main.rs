@@ -9,6 +9,7 @@
 )]
 
 mod broken;
+mod download;
 mod files;
 mod flac;
 mod mp3;

@@ -5060,16 +5060,7 @@ impl ActiveRoot<'_> {
             if queued.is_empty() {
                 break;
             }
-            let sink = RendererLoadSink {
-                local_root: self.root.token,
-                to_browser: self.root.to_browser.clone(),
-                scheduler: self.thread.scheduler.clone(),
-                request_urls: self.thread.request_urls.clone(),
-                blob_urls: self.thread.blob_urls.clone(),
-                network_agent: self.root.network_agent.clone(),
-                xhr_streams: self.thread.xhr_streams.clone(),
-                media_players: self.thread.media_players.clone(),
-            };
+            let sink = self.load_sink();
             let frame_token = self
                 .root
                 .render_frames
@@ -5351,9 +5342,7 @@ impl ActiveRoot<'_> {
         body_pipe: ipc::data_pipe::Consumer,
     ) {
         if let Some(player) = self.thread.media_players.of(request_id) {
-            if player.takes(&head) {
-                player.respond(head, body_pipe);
-            } else {
+            if let Err(head) = player.respond(head, body_pipe) {
                 let result = Ok(super::media_player::without_body(head, 0));
                 self.log_load(request_id, None, &result);
                 self.root.network_agent.did_finish(request_id, &result);
@@ -5495,6 +5484,31 @@ impl ActiveRoot<'_> {
         self.send_harness_results();
     }
 
+    /// What sends requests for the documents of this local root when it isn't
+    /// script that asks.
+    fn load_sink(&self) -> RendererLoadSink {
+        RendererLoadSink {
+            local_root: self.root.token,
+            to_browser: self.root.to_browser.clone(),
+            scheduler: self.thread.scheduler.clone(),
+            request_urls: self.thread.request_urls.clone(),
+            blob_urls: self.thread.blob_urls.clone(),
+            network_agent: self.root.network_agent.clone(),
+            xhr_streams: self.thread.xhr_streams.clone(),
+            media_players: self.thread.media_players.clone(),
+        }
+    }
+
+    /// Asks for the part of its file that `player` needs now, if it still does.
+    pub(super) fn ask_for_more_media(&mut self, player: &Rc<super::media_player::ElementPlayer>) {
+        let request_id = self.thread.scheduler.next_request_id();
+        if let Some(request) = self.thread.media_players.ask_again(player, request_id) {
+            let origin = &player.request.origin;
+            self.load_sink()
+                .send(request_id, player.document, request, origin);
+        }
+    }
+
     /// The response of `player`'s request `request_id` is over: how many bytes
     /// its body took on the wire, or why it failed.
     pub(super) fn did_receive_media_end(
@@ -5513,7 +5527,7 @@ impl ActiveRoot<'_> {
         };
         if let Some(result) = result {
             if !complete {
-                self.log_load(request_id, Some(&player.url), &result);
+                self.log_load(request_id, Some(&player.url()), &result);
             }
             self.root.network_agent.did_finish(request_id, &result);
         }
@@ -7813,6 +7827,9 @@ impl dom_api::LoadSink for RendererLoadSink {
             load,
             super::media_player::MediaRequest {
                 id: request_id,
+                request: request.clone(),
+                origin: origin.clone(),
+                local_root: self.local_root,
                 to_browser: self.to_browser.clone(),
                 network_agent: Rc::clone(&self.network_agent),
                 request_urls: self.request_urls.clone(),

@@ -768,7 +768,7 @@ mod tests {
     use protocol::audio::AudioFormat;
 
     use super::*;
-    use crate::ReadError;
+    use crate::{Jumps, ReadError};
 
     /// A file of one channel at 8 kHz, that has so many frames.
     struct Silence(u32);
@@ -796,8 +796,8 @@ mod tests {
             None
         }
 
-        fn can_jump(&self) -> bool {
-            true
+        fn can_jump(&self) -> Jumps {
+            Jumps::Yes
         }
 
         fn interrupt(&self, _: bool) {}

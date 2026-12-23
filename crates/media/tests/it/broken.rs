@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use media::mime::{CanPlay, can_play_type};
-use media::{DataSource, Error, ReadError, Sought};
+use media::{DataSource, Error, Jumps, ReadError, Sought};
 
-use crate::files::{File, Seeking, counting, data, decode};
+use crate::files::{File, Seeking, counting, data, decode, jumps_if};
 
 #[test]
 fn a_source_that_fails_is_not_taken_for_the_file() {
@@ -54,8 +54,8 @@ impl DataSource for Panics {
         self.0.byte_len()
     }
 
-    fn can_jump(&self) -> bool {
-        true
+    fn can_jump(&self) -> Jumps {
+        Jumps::Yes
     }
 
     fn interrupt(&self, _: bool) {}
@@ -121,7 +121,7 @@ fn what_was_interrupted_is_found_all_the_same() {
                 let mut file = File::new(bytes.clone());
                 // So that there are many.
                 (file.piece, file.come) = (1_500, bytes.len() as u64);
-                (file.jumps, file.in_order) = (jumps, false);
+                (file.jumps, file.in_order) = (jumps_if(jumps), false);
                 let file = Arc::new(file);
                 let mut seeking = Seeking::of(Arc::clone(&file));
                 *file.interrupted_after.lock().unwrap() = Some(after);
@@ -190,7 +190,7 @@ fn a_panic_of_a_decoder_is_an_error() {
 #[test]
 fn it_may_be_sent_elsewhere_any_number_of_times() {
     let mut file = File::new(wav());
-    file.jumps = true;
+    file.jumps = Jumps::Yes;
     file.in_order = false;
     let source = Arc::new(file);
     let mut demuxer = media::open(Arc::clone(&source) as _).unwrap();
@@ -248,7 +248,7 @@ fn one_that_is_damaged_does_no_harm() {
             }
             let mut file = File::new(damaged);
             (file.says_len, file.in_order) = (says_len, false);
-            file.jumps = random(3) > 0;
+            file.jumps = [Jumps::Yes, Jumps::Perhaps, Jumps::No][random(3)];
             file.come = random(file.bytes.len() + 1) as u64;
             let Ok(mut demuxer) = media::open(Arc::new(file)) else {
                 continue;

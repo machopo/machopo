@@ -5,13 +5,17 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use media::{AudioDecoder, AudioTrack, DataSource, Demuxer, Error, ReadError, Sought};
+use media::{AudioDecoder, AudioTrack, DataSource, Demuxer, Error, Jumps, ReadError, Sought};
 
 pub(crate) fn data(name: &str) -> Vec<u8> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/data")
         .join(name);
     std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+pub(crate) fn jumps_if(it_can: bool) -> Jumps {
+    if it_can { Jumps::Yes } else { Jumps::No }
 }
 
 /// A file that comes a piece at a time.
@@ -23,7 +27,7 @@ pub(crate) struct File {
     /// Where it breaks off.
     pub(crate) fails: Option<(u64, ReadError)>,
     /// Any part of it may be asked for next.
-    pub(crate) jumps: bool,
+    pub(crate) jumps: Jumps,
     /// How many of its bytes are there without waiting.
     pub(crate) come: u64,
     /// Only what follows is asked for: nothing is left out, or read twice.
@@ -44,7 +48,7 @@ impl File {
             piece: usize::MAX,
             says_len: true,
             fails: None,
-            jumps: false,
+            jumps: Jumps::No,
             come: 0,
             in_order: true,
             next: AtomicU64::new(0),
@@ -94,7 +98,7 @@ impl DataSource for File {
         self.says_len.then_some(self.bytes.len() as u64)
     }
 
-    fn can_jump(&self) -> bool {
+    fn can_jump(&self) -> Jumps {
         self.jumps
     }
 

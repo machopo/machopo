@@ -14,7 +14,7 @@ use symphonia::core::units::{TimeBase, Timestamp};
 use crate::audio::{AudioConfig, AudioTrack, Demuxer, Packet, Sought};
 use crate::bytes::Bytes;
 use crate::symphonia_decoder::codec_of;
-use crate::{DataSource, Error, ReadError, or_malformed};
+use crate::{DataSource, Error, Jumps, ReadError, or_malformed};
 
 /// How often the reader may go elsewhere in the file for one moment. It looks
 /// for that in the middle of what is left each time, so it needs few; but a
@@ -66,16 +66,17 @@ struct Opened {
 }
 
 impl Opened {
-    fn new(bytes: Bytes, start: u64, jumps: bool) -> Result<Self, Error> {
-        or_malformed(|| Self::open(bytes, start, jumps))
+    fn new(bytes: Bytes, start: u64, format: Format, jumps: bool) -> Result<Self, Error> {
+        or_malformed(|| Self::open(bytes, start, format, jumps))
     }
 
-    fn open(bytes: Bytes, start: u64, jumps: bool) -> Result<Self, Error> {
+    fn open(bytes: Bytes, start: u64, format: Format, jumps: bool) -> Result<Self, Error> {
         let link = Arc::new(Link::default());
         let stream = Stream {
             bytes,
             start,
             position: 0,
+            format,
             jumps,
             link: Arc::clone(&link),
         };
@@ -207,7 +208,7 @@ impl SymphoniaDemuxer {
     pub(crate) fn open(bytes: Bytes, start: u64, format: Format) -> Result<Self, Error> {
         let source = Arc::clone(bytes.source());
         let jumps = is_searchable(format, &*source);
-        let opened = Opened::new(bytes, start, jumps)?;
+        let opened = Opened::new(bytes, start, format, jumps)?;
         Ok(Self {
             source,
             start,
@@ -219,15 +220,16 @@ impl SymphoniaDemuxer {
 
     fn open_again(&mut self, jumps: bool) -> Result<(), Error> {
         let bytes = Bytes::new(Arc::clone(&self.source));
-        self.opened = Opened::new(bytes, self.start, jumps)?;
+        self.opened = Opened::new(bytes, self.start, self.format, jumps)?;
         Ok(())
     }
 }
 
-/// Whether a reader of `source` is to go anywhere in the file for a moment. To
-/// look for one, it needs to know where the file ends.
+/// Whether a reader of `source` is to go anywhere in the file for a moment. It
+/// goes to where that is in one of WAV; in others it looks for it in many
+/// places, and needs to know where the file ends.
 fn is_searchable(format: Format, source: &dyn DataSource) -> bool {
-    format == Format::Wav || source.can_jump() && source.byte_len().is_some()
+    format == Format::Wav || source.can_jump() == Jumps::Yes && source.byte_len().is_some()
 }
 
 impl Demuxer for SymphoniaDemuxer {
@@ -313,6 +315,7 @@ struct Stream {
     bytes: Bytes,
     start: u64,
     position: u64,
+    format: Format,
     jumps: bool,
     link: Arc<Link>,
 }
@@ -347,7 +350,10 @@ impl io::Seek for Stream {
         self.position = position.ok_or(io::ErrorKind::InvalidInput)?;
         let mut link = self.link.lock();
         link.jumps = link.jumps.saturating_add(1);
-        if link.jumps > MOST_JUMPS {
+        // It has turned out by now, maybe, that the source can't: each place
+        // where a moment is looked for has all before it come once more.
+        let looks = self.format != Format::Wav;
+        if link.jumps > MOST_JUMPS || looks && self.bytes.source().can_jump() == Jumps::No {
             return Err(io::ErrorKind::QuotaExceeded.into());
         }
         Ok(self.position)
@@ -386,8 +392,8 @@ mod tests {
             None
         }
 
-        fn can_jump(&self) -> bool {
-            true
+        fn can_jump(&self) -> Jumps {
+            Jumps::Yes
         }
 
         fn interrupt(&self, _: bool) {}
@@ -404,6 +410,7 @@ mod tests {
             bytes: Bytes::new(Arc::new(Nothing)),
             start: 0,
             position: 0,
+            format: Format::Flac,
             jumps: true,
             link: Arc::clone(&link),
         };

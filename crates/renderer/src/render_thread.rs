@@ -1669,12 +1669,21 @@ impl RenderThread {
         self.for_each_root(|active| active.check_popup_alive());
     }
 
-    /// Tells an element what became of its player, or of the file it asked for
-    /// by request `request_id`: nothing if it has no more to do with either.
-    fn tell_media_element(&mut self, request_id: u64, event: media_player::MediaEvent) {
-        let (Some(player), Some(engine)) =
-            (self.thread.media_players.of(request_id), &mut self.engine)
-        else {
+    /// Tells an element what became of its player `player`, or of its file:
+    /// nothing if it has no more to do with either.
+    fn tell_media_element(&mut self, player: u64, event: media_player::MediaEvent) {
+        let Some(player) = self.thread.media_players.player(player) else {
+            return;
+        };
+        if matches!(event, media_player::MediaEvent::Wanted) {
+            match self.active_root(player.request.local_root) {
+                Some(mut active) => active.ask_for_more_media(&player),
+                // As with the requests that it had.
+                None => player.is_not_answered(),
+            }
+            return;
+        }
+        let Some(engine) = &mut self.engine else {
             return;
         };
         let events = player.events(event);
@@ -1912,8 +1921,8 @@ impl RenderThread {
                 }
                 true
             }
-            MainThreadTask::Media { request_id, event } => {
-                self.tell_media_element(request_id, event);
+            MainThreadTask::Media { player, event } => {
+                self.tell_media_element(player, event);
                 true
             }
             MainThreadTask::EventSourceLocalEvents => {
@@ -4778,7 +4787,8 @@ impl ActiveRoot<'_> {
         None
     }
 
-    /// Evaluates Fetch §4.1 redirect security policies (CSP first, then Mixed
+    /// Whether a media element's file is somewhere else now than where it was,
+    /// or else evaluates Fetch §4.1 redirect security policies (CSP first, then Mixed
     /// Content Level 2) for the document that sent `request_id`, returning the
     /// refusing `NetErrorCode` when blocked.
     fn redirect_refusal(
@@ -4786,16 +4796,22 @@ impl ActiveRoot<'_> {
         request_id: u64,
         redirect: &RedirectInfo,
     ) -> Option<protocol::network::NetErrorCode> {
+        let player = self.thread.media_players.of(request_id);
+        if let Some(player) = &player
+            && !player.may_be_redirected_to(&redirect.new_url)
+        {
+            return Some(protocol::network::NetErrorCode::UnsafeRedirect);
+        }
         let engine = self.engine.as_mut()?;
         let dom = engine.dom_mut();
         let sent = dom.sent_request(request_id).or_else(|| {
-            if let Some(player) = self.thread.media_players.of(request_id) {
+            if let Some(player) = &player {
                 return Some(dom::SentRequest {
                     document: player.document,
                     destination: site::csp::RequestDestination::Audio,
                     resource_kind: site::mixed_content::ResourceKind::Audio,
                     metadata: site::csp::FetchMetadata::default(),
-                    url: player.url.clone(),
+                    url: player.url(),
                 });
             }
             let fonts = self.thread.web_fonts.borrow();
@@ -7565,8 +7581,12 @@ mod tests {
             preload: dom::MediaPreload::Auto,
         };
         let active = thread.active_root(root).unwrap();
+        let destination = protocol::network::RequestDestination::Audio;
         let request = media_player::MediaRequest {
             id: 7,
+            request: protocol::network::ResourceRequest::try_new(&load.url, destination).unwrap(),
+            origin: dom_api::FetchOrigin::default(),
+            local_root: root,
             to_browser: active.root.to_browser.clone(),
             network_agent: active.root.network_agent.clone(),
             request_urls: active.thread.request_urls.clone(),
@@ -7584,7 +7604,7 @@ mod tests {
         matches!(
             thread.thread.scheduler.try_next(TaskQueues::ALL),
             Some(MainThreadTask::Media {
-                request_id: 7,
+                player: 7,
                 event: MediaEvent::NoFile,
             })
         )
@@ -7657,6 +7677,67 @@ mod tests {
                 assert!(thread.thread.request_urls.owner(7).is_none());
             }
             destroy_root(&mut thread, root);
+            shutdown_test_thread(thread);
+        }
+    }
+
+    /// The rest of a file is asked for in the name of the document that asked
+    /// for it first; not if that one's local root is gone. The player is told
+    /// that it doesn't come, rather than to wait for ever.
+    #[test]
+    fn the_rest_of_a_media_elements_file() {
+        for goes in [false, true] {
+            let (mut thread, from_renderer, _viz_rx) = make_test_thread();
+            let root = LocalFrameToken([0xD1; 16]);
+            create_committed_root(&mut thread, root, DevToolsFrameToken([0xD2; 16]), 1);
+            let _player = ask_for_a_media_elements_file(&mut thread, root);
+            let (mut producer, body_pipe) = ipc::data_pipe::create(64);
+            producer.try_write(vec![0; 9].into()).unwrap();
+            drop(producer);
+            let respond = RendererMsg::ResourceResponseHead {
+                request_id: 7,
+                worker: None,
+                head: crate::body_collector::tests::head(&[("content-length", "99")]),
+                body_pipe,
+                collect: false,
+            };
+            assert!(thread.handle_message(Some(root), respond));
+            let breaks_off = RendererMsg::ResourceComplete {
+                request_id: 7,
+                worker: None,
+                status: protocol::network::CompletionStatus {
+                    error: Some(protocol::network::NetError::new(
+                        protocol::network::NetErrorCode::ConnectionReset,
+                        "",
+                    )),
+                    encoded_body_length: 9,
+                    completion_time: ipc::TimeTicks::now(),
+                },
+            };
+            assert!(thread.handle_message(Some(root), breaks_off));
+            if goes {
+                destroy_root(&mut thread, root);
+            }
+            while from_renderer.try_recv().is_ok() {}
+            let scheduler = thread.thread.scheduler.clone();
+            // Its loader is none, in this test: the request fails here.
+            let mut events = Vec::new();
+            while !matches!(events.last(), Some(MediaEvent::Player(_))) {
+                let task = scheduler.next(TaskQueues::ALL, None).unwrap();
+                if let MainThreadTask::Media { player: 7, event } = task {
+                    events.push(event);
+                }
+                assert!(thread.run_task(task));
+            }
+            assert_eq!(events[0], MediaEvent::Wanted);
+            let network = media::Error::Read(media::ReadError::Network);
+            let failed = MediaEvent::Player(media::PlayerEvent::Error(network));
+            assert_eq!(events.last(), Some(&failed));
+            let players = &thread.thread.media_players;
+            assert_eq!(players.of(7).is_some(), goes, "it is of another request");
+            if !goes {
+                destroy_root(&mut thread, root);
+            }
             shutdown_test_thread(thread);
         }
     }

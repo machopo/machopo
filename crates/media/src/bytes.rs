@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::{DataSource, ReadError};
+use crate::{DataSource, Jumps, ReadError};
 
 /// How much is asked for at once.
 const PIECE: usize = 16 * 1024;
@@ -49,7 +49,8 @@ impl Bytes {
             .checked_sub(self.start)
             .and_then(|skipped| usize::try_from(skipped).ok())
             .filter(|skipped| {
-                *skipped <= self.read.len().saturating_add(KEPT) || !self.source.can_jump()
+                *skipped <= self.read.len().saturating_add(KEPT)
+                    || self.source.can_jump() == Jumps::No
             });
         let mut skipped = known.unwrap_or_else(|| {
             self.read.clear();
@@ -111,8 +112,8 @@ mod tests {
             None
         }
 
-        fn can_jump(&self) -> bool {
-            self.1
+        fn can_jump(&self) -> Jumps {
+            if self.1 { Jumps::Perhaps } else { Jumps::No }
         }
 
         fn interrupt(&self, _: bool) {}

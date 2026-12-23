@@ -7,10 +7,12 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use ipc::TimeTicks;
 use media::{
-    AudioEvent, AudioSink, AudioSinkFactory, AudioSource, DataSource, PlayerClient, PlayerEvent,
-    ReadError, Ready, Rendered,
+    AudioEvent, AudioSink, AudioSinkFactory, AudioSource, DataSource, Jumps, PlayerClient,
+    PlayerEvent, ReadError, Ready, Rendered,
 };
 use protocol::audio::AudioFormat;
+
+use crate::files::jumps_if;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Call {
@@ -328,8 +330,8 @@ impl DataSource for Slow {
         Some(self.bytes.len() as u64)
     }
 
-    fn can_jump(&self) -> bool {
-        self.jumps
+    fn can_jump(&self) -> Jumps {
+        jumps_if(self.jumps)
     }
 
     fn interrupt(&self, interrupted: bool) {

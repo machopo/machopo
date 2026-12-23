@@ -70,11 +70,10 @@ pub(crate) enum MainThreadTask {
     EventSourceReadable { connection_id: u64 },
     /// Synthetic local `EventSource` completion events buffered during a DOM call.
     EventSourceLocalEvents,
-    /// What became of a media element's player, whose file request
-    /// `request_id` asked for: from the player's threads, or the one its file
-    /// comes on.
+    /// What became of a media element's player: from the player's threads, or
+    /// the one its file comes on.
     Media {
-        request_id: u64,
+        player: u64,
         event: crate::render_thread::MediaEvent,
     },
     /// Decoded `BroadcastChannel` delivery ready to queue on its DOM target.
@@ -903,11 +902,11 @@ impl MainThreadScheduler {
     /// stopped in the debugger.
     pub(crate) fn post_media_event(
         &self,
-        request_id: u64,
+        player: u64,
         event: crate::render_thread::MediaEvent,
         at: Option<Instant>,
     ) {
-        let task = MainThreadTask::Media { request_id, event };
+        let task = MainThreadTask::Media { player, event };
         match at {
             Some(at) => self.post_at(TaskQueue::Dom, task, at),
             None => self.post_best_effort(TaskQueue::Dom, task),
@@ -2474,7 +2473,7 @@ mod tests {
                 format!("event source {connection_id}")
             }
             MainThreadTask::EventSourceLocalEvents => "event source local events".to_owned(),
-            MainThreadTask::Media { request_id, .. } => format!("media {request_id}"),
+            MainThreadTask::Media { player, .. } => format!("media {player}"),
             MainThreadTask::BroadcastChannel(delivered) => {
                 format!("broadcast channel {}", delivered.target_channel_id)
             }

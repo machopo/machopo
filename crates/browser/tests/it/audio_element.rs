@@ -319,3 +319,142 @@ a.onloadstart = () => fetch('/asked').then(() => location.href = '/next');
     assert!(server.wait_for_abandoned("/a.wav", TIMEOUT));
     web_contents.shutdown();
 }
+
+/// What the requests for `target` said of the part that they were for, and
+/// whether each was given up.
+fn parts_asked_for(server: &TestServer, target: &str) -> Vec<(Option<String>, bool)> {
+    let requests = server.requests().into_iter();
+    requests
+        .filter(|request| request.target == target)
+        .map(|request| {
+            let range = request.header("range").map(str::to_owned);
+            (range, request.abandoned)
+        })
+        .collect()
+}
+
+/// [`wav`]'s sound, behind 6 MiB that are of no use.
+fn sound_far_on() -> Vec<u8> {
+    let mut file = wav(RATE / 4);
+    let sound = file.split_off(36);
+    file.extend(b"junk");
+    file.extend((6_u32 << 20).to_le_bytes());
+    file.resize(file.len() + (6 << 20), 0);
+    file.extend(sound);
+    let len = u32::try_from(file.len() - 8).unwrap();
+    file[4..8].copy_from_slice(&len.to_le_bytes());
+    file
+}
+
+const PLAYS: &str = r"<!DOCTYPE html><script>
+const a = new Audio(FILE);
+a.onended = () => document.title = JSON.stringify([a.duration]);
+a.onerror = () => document.title = JSON.stringify([a.duration, a.error.message]);
+a.play();
+</script>";
+
+fn plays(url: &str) -> Route {
+    html(PLAYS.replace("FILE", &format!("'{url}'")))
+}
+
+/// Where the first request was led to, from where on it is needed. The page may
+/// know nothing of the file, and the browser lets it through all the same.
+#[test]
+fn what_is_far_on_in_a_file_is_asked_for() {
+    let file = Route::ok("audio/wav", sound_far_on()).with_header("ETag", "a");
+    let other = server(&[("/a.wav", file.clone().with_ranges()), ("/none.wav", file)]);
+    for (name, has_parts) in [("/a.wav", true), ("/none.wav", false)] {
+        let moved = Route::redirect(302, &other.url(name));
+        let server = server(&[("/", plays("/moved.wav")), ("/moved.wav", moved)]);
+        let (title, heard) = title_and_sound(RendererLauncher::InProcess(SCRIPT_ENGINES), &server);
+        assert_eq!(title, "[0.25]");
+        assert!((11_500..12_500).contains(&heard.len()), "{}", heard.len());
+        assert_eq!(parts_asked_for(&server, "/moved.wav").len(), 1);
+        let asked = parts_asked_for(&other, name);
+        assert_eq!(asked[0], (None, true), "{name}");
+        let range = asked[1].0.as_deref().unwrap();
+        let from = range.strip_prefix("bytes=").unwrap().trim_end_matches('-');
+        assert!(from.parse::<u32>().unwrap() > 5 << 20, "{range}");
+        assert!(!asked[1].1, "{name}: all of it comes if there are no parts");
+        assert_eq!(asked.len(), 2, "{name} {has_parts}: {asked:?}");
+    }
+}
+
+/// The server breaks off in the middle, and sends the rest when it is asked for
+/// that; which has to be of the same file, and from the same place.
+#[test]
+fn a_file_that_breaks_off_is_gone_on_with() {
+    let file = wav(RATE / 4);
+    let len = file.len().to_string();
+    let half = file.len() / 2;
+    let other = server(&[("/a.wav", Route::ok("audio/wav", file.clone()).with_ranges())]);
+    for (tag, moved, plays_on) in [("a", false, true), ("b", false, false), ("a", true, false)] {
+        let rest = if moved {
+            Route::redirect(302, &other.url("/a.wav"))
+        } else {
+            Route::ok("audio/wav", file.clone())
+                .with_header("ETag", tag)
+                .with_ranges()
+        };
+        let broken = Route::ok("audio/wav", file[..half].to_vec())
+            .with_header("Content-Length", &len)
+            .with_header("ETag", "a")
+            .close_delimited()
+            .then(rest);
+        let server = server(&[("/", plays("/a.wav")), ("/a.wav", broken)]);
+        let (title, heard) = title_and_sound(RendererLauncher::InProcess(SCRIPT_ENGINES), &server);
+        let (told, samples) = if plays_on {
+            ("[0.25]", 11_500..12_500)
+        } else {
+            (r#"[0.25,"PIPELINE_ERROR_READ"]"#, 0..6_500)
+        };
+        assert_eq!(title, told, "{tag} {moved}");
+        assert!(samples.contains(&heard.len()), "{}", heard.len());
+        let asked = parts_asked_for(&server, "/a.wav");
+        let rest = Some(format!("bytes={half}-"));
+        assert_eq!(asked, [(None, false), (rest, false)]);
+        assert!(other.requests().is_empty(), "nobody asks there");
+    }
+}
+
+/// There is enough before the user plays it: others may have its connection.
+/// The rest is asked for as it is played.
+#[test]
+fn a_long_file_is_asked_for_again_as_it_is_played() {
+    const PAGE: &str = r"<!DOCTYPE html><script>
+const a = new Audio('/a.wav');
+a.preload = 'auto';
+let ahead;
+a.onsuspend = () => {
+  a.onsuspend = null;
+  ahead = a.buffered.end(0);
+  a.play();
+};
+a.ontimeupdate = () => {
+  if (a.buffered.end(0) > ahead) document.title = JSON.stringify([a.duration, ahead]);
+};
+a.onerror = () => document.title = JSON.stringify([a.error.message]);
+</script>";
+    // Of four channels, at a rate as high as that: 1.5 MiB are a second.
+    const FRAMES: u32 = 192_000;
+    let mut file = wav(FRAMES * 4 * 8);
+    file[22] = 4;
+    file[24..28].copy_from_slice(&FRAMES.to_le_bytes());
+    file[28..32].copy_from_slice(&(FRAMES * 8).to_le_bytes());
+    file[32] = 8;
+    let server = server(&[
+        ("/", html(PAGE)),
+        ("/a.wav", Route::ok("audio/wav", file).with_ranges()),
+    ]);
+    let title = title(&server);
+    let ahead = title.strip_prefix("[8,").unwrap().trim_end_matches(']');
+    let ahead = ahead.parse::<f64>().unwrap() * f64::from(FRAMES * 8);
+    let asked = parts_asked_for(&server, "/a.wav");
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert_eq!(asked[0], (None, true));
+    let range = asked[1].0.as_deref().unwrap();
+    let from = range.strip_prefix("bytes=").unwrap().trim_end_matches('-');
+    let from: f64 = from.parse().unwrap();
+    assert!(from >= 2_097_152.0, "{range}");
+    assert!((from - ahead).abs() < 100.0, "{range}, from {ahead} on");
+}

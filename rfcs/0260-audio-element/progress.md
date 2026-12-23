@@ -24,7 +24,7 @@
 | 3a ORB 記住媒體的網址，從中間要才放行 | 完成 | 2026-12-23 |
 | 3b `media`：自己拆 MP3，和 Symphonia 逐個 packet 比對；拆檔案的跳 | 完成 | 2026-12-23 |
 | 3c `media`：player 的跳；FLAC、Ogg Vorbis | 完成 | 2026-12-23 |
-| 3d 請求：快取、停下來和用 `Range` 接下去、同一個檔案的檢查 | | |
+| 3d 請求：快取、停下來和用 `Range` 接下去、同一個檔案的檢查 | 完成 | 2026-12-23 |
 | 3e 元素：`currentTime`、`fastSeek()`、`seekable`、`buffered`、`seeking` 和 `seeked` | | |
 | 3f `loop`，無縫 | | |
 | 3g WPT、情境、整段的檢查 | | |
@@ -40,6 +40,7 @@
 | 真的 renderer process 播的聲音從 Browser 的裝置出來 | `cargo test -p browser --test it audio_output` |
 | 拆檔案和解碼：和 `ffmpeg` 解出來的一樣、長度、標籤、一次只來一點、斷線、壞的檔案、`canPlayType` 的表 | `cargo test -p media` |
 | FLAC、Ogg：解出來的和 `ffmpeg` 一樣；拖到每一種位置；接在一起的、有兩條聲音的、對照表是錯的、讀到一半被打斷的 | `cargo test -p media --test it -- flac ogg broken` |
+| 下載：留多少、停下來、從中間接下去、沒有 `Range` 或不知道長度的伺服器、斷線、檔案換了、轉址到別的地方 | `cargo test -p media --test it download`；`cargo test -p renderer --lib -- media`；`cargo test -p browser --test it -- audio_element` |
 | player 的跳：暫停中、播放中、沒有人聽得到時、還在等資料時、連跳好幾次、跳到最後、估的位置 | `cargo test -p media --test it player_seek` |
 | MP3：和 Symphonia 拆的一樣；拖曳到讀過的地方是準的，沒讀過的估得多準；WAV 的拖曳 | `cargo test -p media --test it -- mp3 wav broken`；`cargo test -p media --lib` |
 | player：播、暫停、接著播、聲音不夠時等、播完、沒有人聽得到、排隊和上限、關掉時全部放手 | `cargo test -p media --test it player`；`cargo test -p media --lib` |
@@ -603,3 +604,28 @@ server 說得比較少時，600 秒的固定位元率的 MP3（沒有 Xing），
 - **對照表是錯的 FLAC** 在 release 會讓 Symphonia 一直找下去（debug 是溢位的 panic），所以一次拖曳最多跳 128 次，之後改成順著讀。
 - **WPT**：`mimesniff/media` 多過 12 個（FLAC、Ogg，各種標錯的 `Content-Type`），`content-security-policy/media-src/media-src-7_2.html`（Ogg）會過了，加進清單；`html/semantics/embedded-content/media-elements` 和 `content-security-policy/media-src` 其他的照預期。
 - **mutation test**：換成 `main` 之後 93 個，全部抓到。另外三個測不到，記在 `docs/test-gaps.md`：拆 FLAC 和 Ogg 時加上「這一包開頭不播的」（兩個，現在的格式都沒有這種），和建立解碼器時接住 panic。第一輪（0.6.1）沒抓到 20 個：兩個是多餘的程式，拿掉了；其他的補了測試。
+
+### 3d 下載：停下來、接下去
+
+2026-12-23，Linux。頁面還拖不了（元素的 `currentTime` 是 3e），但拆檔案時已經會跳：FLAC 和 Ogg 找位置、跳過很長的標籤和用不到的區塊。
+
+- `cargo test` 都過：`media`（14+147）、`renderer --lib`（411）、`net`（248+276）、`browser`（381+499）、`dom_api`（290）、`shell` 的 `a_sound_files_request_is_told`；`scenarios audio`。clippy 在 Linux 上，`media` 的也在 Windows 和 macOS 的 target 上。
+- **`media` 的測試在很忙時重複跑**（24 個核心）：`download` 的 24 份同時、6 輪，加上 8 份整套的 4 輪，沒有失敗。
+- **伺服器等多久就斷**：Apache 2.4.72，預設的 `Timeout`（60 秒），20 MB 的檔案。讀 2 MiB 之後停 5 秒再讀，全部拿得到；停 90 秒，只拿到 5,051,390 個 byte，然後不聲不響地斷了。nginx 的 `send_timeout` 預設也是 60 秒。128 kbps 的檔案，2 MiB 的一半要播 65 秒，所以開著的連線每讀掉 256 KiB 就補一次；斷了的用 `Range` 接下去。
+- **打開和跳各要幾個請求、多久**：10.6 MB 的 FLAC 和 12 MB 的 Ogg，測試用的伺服器加上延遲和頻寬（臨時的測試，沒有留下）。依序跳到 50、51、25、99、10%；每一格是「請求數，毫秒」：
+
+  | 網路 | 檔案 | 打開 | 50% | 51% | 25% | 99% | 10% |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | 20 ms、100 Mbit/s | FLAC，沒有對照表 | 1，20 | 5，149 | 6，147 | 3，96 | 3，99 | 2，58 |
+  | | FLAC，有對照表 | 1，20 | 1，25 | 0，9 | 1，24 | 1，27 | 1，29 |
+  | | Ogg | 2，48 | 4，191 | 1，0 | 2，107 | 3，160 | 2，69 |
+  | 50 ms、20 Mbit/s | FLAC，沒有對照表 | 1，50 | 5，481 | 6，412 | 3，312 | 3，314 | 2，182 |
+  | | FLAC，有對照表 | 1，50 | 1，76 | 0，44 | 1，70 | 1，86 | 1，87 |
+  | | Ogg | 2，146 | 4，744 | 0，0 | 3，372 | 3，616 | 1，189 |
+  | 100 ms、10 Mbit/s | FLAC，沒有對照表 | 1，100 | 5，957 | 6，820 | 3，617 | 3，623 | 2，363 |
+  | | FLAC，有對照表 | 1，100 | 1，152 | 0，89 | 1，140 | 1，172 | 1，174 |
+  | | Ogg | 2，286 | 4，1471 | 0，0 | 3，742 | 3，1235 | 1，379 |
+
+  沒有對照表的 FLAC 和 Ogg 是用二分法找的，每找一次就是一個請求；`flac` 編出來的檔案預設有對照表。
+- **WPT**：`html/semantics/embedded-content/media-elements`、`content-security-policy/media-src`、`mimesniff/media`、`fetch/range`、`fetch/metadata` 照預期，除了和影音無關、本來就會失敗的一個（`fetch/metadata/generated/element-img.https.sub.html` 的 HTTPS downgrade-upgrade）。
+- **mutation test**：142 個，第一輪沒抓到 19 個：16 個補了測試之後抓到；一個是多餘的程式（回應結束說了兩次時留第一次的，其實只說一次），改簡單了；兩個是等價的，記在 `docs/test-gaps.md`。

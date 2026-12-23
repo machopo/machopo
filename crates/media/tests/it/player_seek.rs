@@ -6,11 +6,12 @@ use std::time::Duration;
 
 use ipc::TimeTicks;
 use media::{
-    AudioEvent, DataSource, Error, MediaThreads, PlayerEvent, Preload, ReadError, Ready, Rendered,
+    AudioEvent, DataSource, Error, Jumps, MediaThreads, PlayerEvent, Preload, ReadError, Ready,
+    Rendered,
 };
 use protocol::audio::StopReason;
 
-use crate::files::{File, counting, data, decode};
+use crate::files::{File, counting, data, decode, jumps_if};
 use crate::mp3_frames::{CD, Random};
 use crate::player::{
     HEADER, RATE, counted, frame, has_been_heard, long_ago, player, player_of, playing, stopped,
@@ -450,8 +451,8 @@ impl DataSource for Later {
         self.0.byte_len()
     }
 
-    fn can_jump(&self) -> bool {
-        self.1.load(Ordering::Relaxed)
+    fn can_jump(&self) -> Jumps {
+        jumps_if(self.1.load(Ordering::Relaxed))
     }
 
     fn interrupt(&self, _: bool) {}

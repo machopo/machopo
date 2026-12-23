@@ -3,9 +3,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use media::{AudioCodec, DataSource, Demuxer, Error, ReadError, Sought};
+use media::{AudioCodec, DataSource, Demuxer, Error, Jumps, ReadError, Sought};
 
-use crate::files::{Decoded, File, Seeking, data, decode};
+use crate::files::{Decoded, File, Seeking, data, decode, jumps_if};
 
 /// How many samples a frame has.
 const BLOCK: usize = 4_096;
@@ -87,7 +87,7 @@ pub(crate) fn counting(count: usize, says: u64, table: Option<Change>) -> Vec<u8
 /// One of which any part may be asked for.
 fn jumps(bytes: Vec<u8>) -> File {
     let mut file = File::new(bytes);
-    (file.jumps, file.in_order) = (true, false);
+    (file.jumps, file.in_order) = (Jumps::Yes, false);
     file
 }
 
@@ -175,7 +175,7 @@ fn any_moment_is_found() {
     ] {
         let what = format!("{can_jump}, {says_len}, {says}");
         let mut file = jumps(counting(COUNT, says, None));
-        (file.jumps, file.says_len) = (can_jump, says_len);
+        (file.jumps, file.says_len) = (jumps_if(can_jump), says_len);
         let mut seeking = Seeking::new(file);
         for to in MOMENTS {
             seeking.assert_found(&what, to, &all);
@@ -225,7 +225,7 @@ impl DataSource for Later {
         self.0.byte_len().filter(|_| self.1.load(Ordering::Relaxed))
     }
 
-    fn can_jump(&self) -> bool {
+    fn can_jump(&self) -> Jumps {
         self.0.jumps
     }
 
@@ -242,7 +242,7 @@ struct Long {
 }
 
 impl Long {
-    fn new(bytes: Vec<u8>, can_jump: bool, says_len: bool) -> Self {
+    fn new(bytes: Vec<u8>, can_jump: Jumps, says_len: bool) -> Self {
         let mut file = jumps(bytes);
         file.jumps = can_jump;
         let source = Arc::new(Later(file, AtomicBool::new(says_len)));
@@ -267,7 +267,7 @@ const LONG: usize = 3_000_000;
 fn it_reads_little_for_a_moment_where_it_can_jump() {
     let bytes = counting(LONG, LONG as u64, None);
     let little = bytes.len() as u64 / 8;
-    let mut long = Long::new(bytes, true, true);
+    let mut long = Long::new(bytes, Jumps::Yes, true);
     for (to, starts) in [
         (2_000_000, 0),
         (LONG as u64 - 1, 0),
@@ -301,18 +301,23 @@ fn it_reads_little_for_a_moment_where_it_can_jump() {
 fn it_reads_all_that_is_before_a_moment_where_it_can_not_find_it() {
     let bytes = counting(LONG, LONG as u64, None);
     let len = bytes.len() as u64;
-    for (can_jump, says_len) in [(false, true), (true, false)] {
+    for (can_jump, says_len) in [
+        (Jumps::No, true),
+        // Many places for one moment, for each of which all may come again.
+        (Jumps::Perhaps, true),
+        (Jumps::Yes, false),
+    ] {
         let mut long = Long::new(bytes.clone(), can_jump, says_len);
         let (read, _) = long.read_for(2_000_000);
         assert!((len / 2..len * 3 / 4).contains(&read), "{read} of {len}");
         // Only until it is known where the file ends.
         long.source.1.store(true, Ordering::Relaxed);
         let (read, _) = long.read_for(1_500_000);
-        assert_eq!(read < len / 8, can_jump, "{read} of {len}");
+        assert_eq!(read < len / 8, can_jump == Jumps::Yes, "{read} of {len}");
     }
     // Its table is wrong, which is found out once.
     let bytes = counting(LONG, LONG as u64, Some(&|places| places.fill(1 << 40)));
-    let mut long = Long::new(bytes, true, true);
+    let mut long = Long::new(bytes, Jumps::Yes, true);
     let (read, _) = long.read_for(1_000_000);
     assert!(read > len / 4, "{read} of {len}");
     let (read, starts) = long.read_for(1_200_000);
@@ -324,7 +329,7 @@ fn it_goes_on_from_where_it_is_if_it_can_not_jump() {
     let bytes = counting(COUNT, COUNT as u64, None);
     let len = bytes.len() as u64;
     let mut file = jumps(bytes);
-    file.jumps = false;
+    file.jumps = Jumps::No;
     let source = Arc::new(file);
     let mut demuxer = media::open(Arc::clone(&source) as _).unwrap();
     for to in (0..COUNT as u64).step_by(20_000) {
@@ -368,7 +373,7 @@ fn one_that_is_shorter_than_it_says_ends_there() {
     assert_counts("all", &all, COUNT);
     for can_jump in [true, false] {
         let mut file = jumps(counting(COUNT, says, None));
-        file.jumps = can_jump;
+        file.jumps = jumps_if(can_jump);
         let mut seeking = Seeking::new(file);
         for to in [says, says - 1, COUNT as u64 + 100_000] {
             assert_eq!(seeking.demuxer.seek(to), Ok(Sought::Exactly));

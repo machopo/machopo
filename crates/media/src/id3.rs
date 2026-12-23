@@ -10,16 +10,7 @@ const HEADER: usize = 10;
 pub(crate) fn skip(bytes: &mut Bytes) -> Result<u64, ReadError> {
     let mut start = 0_u64;
     while let Some(len) = bytes.at(start, HEADER)?.first_chunk().and_then(tag_len) {
-        let end = start.saturating_add(len);
-        // One after the other: what comes after it does, too.
-        while start < end {
-            let left = usize::try_from(end.saturating_sub(start)).unwrap_or(usize::MAX);
-            let count = bytes.at(start, left.min(16 * 1024))?.len();
-            if count == 0 {
-                return Ok(start);
-            }
-            start = start.saturating_add(count as u64);
-        }
+        start = start.saturating_add(len);
     }
     Ok(start)
 }

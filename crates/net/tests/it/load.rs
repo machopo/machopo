@@ -256,6 +256,13 @@ fn files_and_other_schemes() {
     let response = fetch(&network, &url, RequestDestination::Style).unwrap();
     assert_eq!(response.head.mime_type, "text/css");
     assert_eq!(response.body, &b"p {}"[..]);
+    let len = |len: &str| ("content-length".to_owned(), len.to_owned());
+    assert_eq!(response.head.headers, [len("4")]);
+    // One that says it is empty may not be.
+    std::fs::write(dir.join("empty"), "").unwrap();
+    let empty = net::file_url(&dir.join("empty")).unwrap();
+    let response = fetch(&network, &empty, RequestDestination::Audio).unwrap();
+    assert_eq!((response.head.headers, response.body.len()), (vec![], 0));
 
     let missing = fetch(
         &network,

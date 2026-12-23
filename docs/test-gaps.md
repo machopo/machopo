@@ -779,3 +779,5 @@
 - `audio` 的 `mixer.rs` 的 `is_playing` 把在等名額的 stream 也算進去：看不出。名額滿了才會等，那時一定有別的 stream 在播；一有空位，同一步裡 `ask` 就先給它。
 - `media` 的 `symphonia_demuxer.rs` 的 `next_packet` 算一包從第幾個 frame 開始播時，加上開頭不播的那些：看不出，它拆的（WAV、FLAC、Ogg 裡的 Vorbis 和 FLAC）都沒有這種。留著是因為 Symphonia 的 packet 說的時間是連那些一起算的，別的格式（Opus）會有。
 - `media` 的 `mp3_demuxer.rs` 的 `seek` 把要找的位置加上編碼器在開頭補的那段：看不出。不加時只是早一點點開始（多半 25 ms），往前多讀的一秒照樣夠解碼器用。留著是因為兩邊的位置本來就差那麼多。
+- `media` 的 `file_cache.rs` 的 `trim` 先看檔案夠不夠短，才把留著的算進全部檔案共用的上限：反過來看不出。太長的算進去之後，下一行就全部還回去。照現在的順序，別的檔案不會剛好在那一刻以為滿了。
+- `media` 的 `file_cache.rs` 的 `fill` 丟掉用不到的資料時，一次丟到那一塊的結尾：一次只丟一個 byte 也看不出，只是慢。

@@ -18,10 +18,9 @@ pub trait DataSource: Send + Sync {
     /// How long the file is, if that is known before it has all come.
     fn byte_len(&self) -> Option<u64>;
 
-    /// Whether any part of the file may be read next, and takes no longer than
-    /// another. If not, all that is before it has to come first: it is better
-    /// read in order then.
-    fn can_jump(&self) -> bool;
+    /// Whether what is far on in the file may be read next, without all that is
+    /// before it having to come first, or not for long.
+    fn can_jump(&self) -> Jumps;
 
     /// What is read isn't wanted, but something else will be: a read that waits
     /// and each one after fails, until this is over.
@@ -29,6 +28,17 @@ pub trait DataSource: Send + Sync {
 
     /// Nobody wants it any more: a read that waits, and each one after, fails.
     fn abort(&self);
+}
+
+/// Whether a file's parts can be read in any order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Jumps {
+    Yes,
+    /// It shows as one is read that is far on: it may take as long as all that
+    /// is before it.
+    Perhaps,
+    /// It is better read in order.
+    No,
 }
 
 /// Why no more of a file comes.

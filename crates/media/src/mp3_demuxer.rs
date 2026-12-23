@@ -11,7 +11,7 @@ use std::ops::Range;
 use crate::audio::{AudioCodec, AudioConfig, AudioTrack, Demuxer, Packet, Sought};
 use crate::bytes::Bytes;
 use crate::mp3_frame::{FrameHeader, HEADER, Info, Place};
-use crate::{Error, ReadError};
+use crate::{Error, Jumps, ReadError};
 
 /// How far into the file its first frame is looked for (FFmpeg's).
 const FIRST_WITHIN: u64 = 64 * 1024;
@@ -203,10 +203,10 @@ impl Mp3Demuxer {
         let mut place = self.known.end;
         // Whatever starts before this, there is all of it.
         let source = self.bytes.source();
-        let mut there = if source.can_jump() {
-            source.available(place.byte)
-        } else {
+        let mut there = if source.can_jump() == Jumps::No {
             u64::MAX
+        } else {
+            source.available(place.byte)
         };
         if source.byte_len() != Some(there) {
             there = there.saturating_sub(MOST_FRAME);

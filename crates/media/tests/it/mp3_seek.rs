@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use media::{Demuxer, Sought};
+use media::{Demuxer, Jumps, Sought};
 
 use crate::files::{Decoded, File, Seeking, data, decode};
 use crate::mp3_frames::{CD, Kind, Random};
@@ -11,7 +11,7 @@ use crate::mp3_frames::{CD, Kind, Random};
 fn file(bytes: Vec<u8>, come: usize) -> File {
     let mut file = File::new(bytes);
     file.come = come as u64;
-    (file.jumps, file.in_order) = (true, false);
+    (file.jumps, file.in_order) = (Jumps::Perhaps, false);
     file
 }
 

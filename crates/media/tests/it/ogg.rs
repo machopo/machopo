@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use media::{AudioCodec, Error, Sought};
+use media::{AudioCodec, Error, Jumps, Sought};
 
-use crate::files::{Decoded, File, Seeking, data, decode};
+use crate::files::{Decoded, File, Seeking, data, decode, jumps_if};
 
 const FIRST: u8 = 2;
 const LAST: u8 = 4;
@@ -85,7 +85,7 @@ fn file(pages: &[Page]) -> Vec<u8> {
 /// One of which any part may be asked for.
 fn jumps(bytes: Vec<u8>) -> File {
     let mut file = File::new(bytes);
-    (file.jumps, file.in_order) = (true, false);
+    (file.jumps, file.in_order) = (Jumps::Yes, false);
     file
 }
 
@@ -141,7 +141,7 @@ fn vorbis_sounds_as_what_was_made_to_it() {
     let lossless = decode(File::new(data("stereo.flac"))).unwrap();
     for (can_jump, frames) in [(false, None), (true, Some(8_820))] {
         let mut file = File::new(data("stereo.oga"));
-        (file.jumps, file.in_order) = (can_jump, !can_jump);
+        (file.jumps, file.in_order) = (jumps_if(can_jump), !can_jump);
         let decoded = decode(file).unwrap();
         let track = &decoded.track;
         assert_eq!(track.config.codec, AudioCodec::Vorbis);
@@ -191,7 +191,7 @@ fn any_moment_is_found() {
         for (can_jump, says_len) in [(true, true), (true, false), (false, true)] {
             let what = format!("{name}, {can_jump}, {says_len}");
             let mut file = jumps(bytes.clone());
-            (file.jumps, file.says_len) = (can_jump, says_len);
+            (file.jumps, file.says_len) = (jumps_if(can_jump), says_len);
             let mut seeking = Seeking::new(file);
             for to in MOMENTS {
                 seeking.assert_found(&what, to, &all);
@@ -219,7 +219,7 @@ fn one_that_was_cut_out_of_another_starts_at_0() {
     let bytes = file(&pages);
     for (can_jump, frames) in [(true, Some(FRAMES)), (false, None)] {
         let mut file = jumps(bytes.clone());
-        file.jumps = can_jump;
+        file.jumps = jumps_if(can_jump);
         let mut seeking = Seeking::new(file);
         assert_eq!(seeking.demuxer.audio().frames, frames);
         for to in MOMENTS {
@@ -259,7 +259,7 @@ fn of_files_in_a_row_it_has_the_first() {
     assert!(decoded.samples == all.samples);
     for can_jump in [true, false] {
         let mut file = jumps(bytes.clone());
-        file.jumps = can_jump;
+        file.jumps = jumps_if(can_jump);
         let mut seeking = Seeking::new(file);
         for _ in 0..2 {
             while seeking.demuxer.next_packet().unwrap().is_some() {}
@@ -346,7 +346,7 @@ fn what_it_has_may_be_nothing_that_is_played() {
     ] {
         for can_jump in [true, false] {
             let mut file = jumps(file(&pages));
-            file.jumps = can_jump;
+            file.jumps = jumps_if(can_jump);
             assert_eq!(decode(file).err(), Some(Error::NotSupported), "{what}");
         }
     }
