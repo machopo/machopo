@@ -169,7 +169,7 @@ machopo 的（README 已決定的事項第 6 條）最像 Firefox：聲音專用
 
 HTML 的規範兩種都寫了：`byteRange` 可以是「entire resource」。只有 HTTP cache 存得了部分的內容之後，帶 `Range` 才沒有這個代價。
 
-server 沒寫 `Accept-Ranges` 時 `seekable` 給什麼：先當成可以，拖曳那次收到 `200` 就從頭讀到那個位置。第 3 段確認。
+server 沒寫 `Accept-Ranges` 時 `seekable` 也是全部，拖曳那次收到 `200` 就從頭讀到那個位置（已決定的事項第 24 條）。
 
 ### 元素
 

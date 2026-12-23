@@ -21,7 +21,13 @@
 | 2e 接起來（`renderer`）：發請求、元素和 player 之間、文件不在了時關掉 | 完成 | 2026-12-23 |
 | 2f autoplay：規則、Permissions Policy、同一個網站換頁、`--autoplay-policy` | 完成 | 2026-12-23 |
 | 2g WPT、情境、整段的檢查 | 完成 | 2026-12-23 |
-| 3 拖曳和更多格式 | | |
+| 3a ORB 記住媒體的網址，從中間要才放行 | | |
+| 3b `media`：自己拆 MP3，和 Symphonia 逐個 packet 比對 | | |
+| 3c `media`：拖曳（拆檔案的跳、player 的跳）；FLAC、Ogg Vorbis | | |
+| 3d 請求：快取、停下來和用 `Range` 接下去、同一個檔案的檢查 | | |
+| 3e 元素：`currentTime`、`fastSeek()`、`seekable`、`buffered`、`seeking` 和 `seeked` | | |
+| 3f `loop`，無縫 | | |
+| 3g WPT、情境、整段的檢查 | | |
 | 4 控制列和速度 | | |
 | 5 AAC、Opus | | |
 
@@ -460,3 +466,45 @@ own process  critical  40 ms    0.516   1.124   3.362      0 of   500      3.201
 - `cargo test --workspace` 9,372 個都過，跳過 3 個；clippy、`media`、`ipc`、`audio`、`protocol` 在 macOS 和 Windows 的 target 上的 clippy、`sanity.py` 的各項、情境 `audio`、`permissions-policy`、`popup-blocker` 都過。
 - `test.py boundary` 84 個情境和 `--explore 20` 都照預期；`test.py browser fuzz` 四個各 5 分鐘沒有找到問題。
 - WPT：`media-elements`、`mimesniff/media`、`fetch/metadata/generated`、`mixed-content/tentative`、`media-src` 997 項，和預期不同的只有 `element-img.https.sub.html` 的 `HTTPS downgrade-upgrade`（`<img>` 的，第 1 段結束時的程式也一樣）。
+
+### 第 3 段的決定之前量的
+
+2026-12-23，Linux，HTTP/1.1，本機的 server。一頁 8 個 10 MB 的 MP3，過一陣子再向同一個 server 要一個小檔案，看它拿不拿得到、大檔案的請求什麼時候斷掉。
+
+| | machopo（`6c7d4545`） | Chromium | Firefox 162 |
+| --- | --- | --- | --- |
+| 沒按播放，預設的 `preload` | 到結束（5 秒）都拿不到 | 馬上取消，拿得到 | 馬上取消，拿得到 |
+| 沒按播放，`preload="auto"` | 到結束（5 秒）都拿不到 | 約 15 秒後取消 | 44 秒都沒有取消 |
+| 播 1.5 秒再暫停 | 到結束（5 秒）都拿不到 | 約 15 秒後取消 | 43 秒都沒有取消 |
+
+- 停著的連線，server 送出了 3.4 到 5.1 MiB，machopo 只收 2 MiB：其餘的在 socket 的 buffer 裡，取消時丟掉。
+- Firefox 要等它啟動完再放 `<audio>`：啟動後大約第一秒內的請求走舊的建立連線的方式，之後的走 Happy Eyeballs，兩種各算 6 條，混在一起時小檔案拿得到。
+
+`<audio>` 的網址先轉到第二個網站，拖到還沒下載的地方：
+
+| 第二個網站對拖曳的請求 | Chromium | Firefox 162 |
+| --- | --- | --- |
+| 照樣回 `206` | 直接向第二個網站要，跳過去了 | 同左 |
+| 轉到第三個網站 | `error`，沒有連到第三個 | 連到第三個之後 `error` |
+| 回 `403` | `error` | `error` |
+
+拖到 10 分鐘的 MP3 的 8 個位置（60 到 570 秒），聽到的和 `currentTime` 差幾秒。檔案的音高跟著時間升高，用 Web Audio 量音高：
+
+| | Chromium | Firefox 162 | 照比例算（計算的，200 個位置） | 照對照表算（計算的，200 個位置） |
+| --- | --- | --- | --- | --- |
+| 固定位元率 | 0.1 以內 | 0.7 以內 | 0.03 以內 | 沒有對照表 |
+| 變動位元率，內容平均 | 0.7 到 1.8 | 1.0 到 7.1（4 個位置沒錄到聲音，不算） | 最多 21，平均 8 | 最多 5.8，平均 1.6 |
+| 變動位元率，前半安靜、後半很吵 | 0.5 到 4.7 | 19 到 147 | 最多 153，平均 79 | 最多 5.4，平均 1.8 |
+
+同樣的變動位元率的檔案沒有 Xing 時，600 秒的 `duration`：前半安靜的 Chromium 1232 秒、Firefox 1202 秒；內容平均的 407 秒、397 秒。
+
+server 說得比較少時，600 秒的固定位元率的 MP3（沒有 Xing），播 1.5 秒後拖到 300 秒：
+
+| server | Chromium | Firefox 162 |
+| --- | --- | --- |
+| 支援 `Range`，沒寫 `Accept-Ranges` | 和有寫的一樣 | 同左 |
+| 不支援 `Range`，有長度 | `seekable` 是 0 到 0，跳回 0 秒 | `seekable` 是下載過的，停在下載到的最後 |
+| 沒有長度（chunked），下載得完 | `duration` 一直是 `Infinity`，`seekable` 是 0 到 `Infinity`，跳過去了 | 下載完之後 `duration` 變成 600，跳過去了 |
+| 沒有長度，照播放的速度送（直播） | `duration` 是 `Infinity`，`seekable` 是 0 到 `Infinity`，等了 4 秒沒有 `seeked` | `duration` 是 `Infinity`，`seekable` 是下載過的，停在下載到的最後 |
+
+`loop` 接回開頭時的空隙，2 秒的單音循環 5 次，用 Web Audio 量（WAV、MP3、FLAC 都一樣）：Chromium 5.6 到 8.5 ms，Firefox 162 沒有。兩家每次都有 `seeking`、`seeked`，沒有 `ended`。
