@@ -28,6 +28,16 @@ impl Default for FakeGpu {
 }
 
 impl FakeGpu {
+    /// Where what is sent is kept.
+    pub(crate) fn sent(&self) -> Arc<Mutex<Vec<CompositorFrameSinkMsg>>> {
+        self.sent.clone()
+    }
+
+    /// What was sent since last asked, which the rest forget.
+    pub(crate) fn take_sent(&self) -> Vec<CompositorFrameSinkMsg> {
+        std::mem::take(&mut self.sent.lock().unwrap())
+    }
+
     /// The shared images made, in order: each one's mailbox and pixels.
     pub(crate) fn created(&self) -> Vec<(Mailbox, bytes::Bytes)> {
         let sent = self.sent.lock().unwrap();

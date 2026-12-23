@@ -17,8 +17,8 @@
 //! more than the regions.
 //!
 //! A video's pictures go the same way ([`SharedImages::create_video`]),
-//! from whatever thread its player has them on, and it is told which one
-//! it shows ([`SharedImages::set_video_frame`]): no frame of the
+//! from whatever thread its player has them on, and Viz is told which of
+//! them the video shows and when ([`crate::VideoStream`]): no frame of the
 //! compositor's names them.
 
 use std::collections::HashMap;
@@ -30,10 +30,11 @@ use gfx::Size;
 use protocol::control_channel::SendError;
 use protocol::viz::{
     CompositorFrameSinkMsg, I420Layout, MAX_VIDEO_IMAGE_BYTES, Mailbox, NoRegion,
-    SharedImageFormat, VIDEO_IMAGES_PER_PROCESS, VIDEO_MEMORY_PER_PROCESS, VideoStreamId,
-    YuvColorSpace,
+    SharedImageFormat, VIDEO_IMAGES_PER_PROCESS, VIDEO_MEMORY_PER_PROCESS, YuvColorSpace,
 };
 use protocol::{RegionBuffer, SharedBufferWriter};
+
+use crate::video_stream::Videos;
 
 /// How many buffers the pool keeps for the next tiles: more than a frame
 /// rasters at once come back to it, and the ones that came first are let
@@ -106,6 +107,7 @@ pub struct SharedImages {
     wait_region: Option<WaitRegion>,
     mailboxes: AtomicSequenceNumber<u64>,
     pool: Mutex<Pool>,
+    pub(crate) videos: Videos,
 }
 
 impl SharedImages {
@@ -134,6 +136,7 @@ impl SharedImages {
             wait_region,
             mailboxes: AtomicSequenceNumber::<u64>::starting_at(1),
             pool: Mutex::new(Pool::default()),
+            videos: Videos::default(),
         })
     }
 
@@ -145,7 +148,7 @@ impl SharedImages {
     /// again. Refused is this end's mistake (a message that can't cross,
     /// which a tile's never is): a test fails, and a user's page is
     /// missing the tile till it is drawn again.
-    fn send(&self, msg: CompositorFrameSinkMsg) {
+    pub(crate) fn send(&self, msg: CompositorFrameSinkMsg) {
         match (self.send)(msg) {
             Ok(()) | Err(SendError::Gone) => {}
             Err(SendError::Refused) => {
@@ -222,7 +225,7 @@ impl SharedImages {
     }
 
     /// A video's picture of `size` as a shared image, for the video to show
-    /// ([`set_video_frame`](Self::set_video_frame)): `planes` are the rows,
+    /// ([`crate::VideoStream::set_frames`]): `planes` are the rows,
     /// from the top, of its samples of Y, and of U and V (whose sides are
     /// half its own, rounded up), copied once, into what Viz copies them to
     /// the GPU from. It is `memory`'s till the image is let go.
@@ -257,21 +260,6 @@ impl SharedImages {
             return Err(NoVideoImage::NotAPicture);
         }
         Ok(self.create_in(size, format, buffer, Some(charge)))
-    }
-
-    /// The video `stream` of this compositor's shows `picture` from now
-    /// on, or nothing: Viz draws it again wherever the last frame has the
-    /// video, whatever the compositor is doing. The picture before is let
-    /// go after this, not before, or the video would show nothing between.
-    pub fn set_video_frame(&self, stream: VideoStreamId, picture: Option<&ClientSharedImage>) {
-        debug_assert!(
-            picture.is_none_or(|picture| std::ptr::eq(&*picture.0.images, self)),
-            "a picture of another compositor's, which Viz has none of"
-        );
-        self.send(CompositorFrameSinkMsg::SetVideoFrame {
-            stream,
-            image: picture.map(ClientSharedImage::mailbox),
-        });
     }
 
     fn create_in(
@@ -452,6 +440,11 @@ where
 impl ClientSharedImage {
     pub fn mailbox(&self) -> Mailbox {
         self.0.mailbox
+    }
+
+    /// Whether `images` made it.
+    pub(crate) fn is_of(&self, images: &Arc<SharedImages>) -> bool {
+        Arc::ptr_eq(&self.0.images, images)
     }
 }
 
@@ -816,29 +809,6 @@ mod tests {
         let half = protocol::viz::VIDEO_MEMORY_PER_CLIENT / 2;
         assert_eq!(memory.most_bytes, half);
         assert!(memory.most_images <= protocol::viz::SHARED_IMAGES_PER_CLIENT / 2);
-    }
-
-    /// The video is told its picture by the picture's number, or that it
-    /// has none.
-    #[test]
-    fn a_video_is_told_the_picture_it_shows() {
-        let (images, sent) = images();
-        let memory = VideoMemory::new();
-        let picture = video(&images, &memory, FIVE_BY_THREE, ROWS).unwrap();
-        sent.lock().unwrap().clear();
-        let stream = VideoStreamId(4);
-        images.set_video_frame(stream, Some(&picture));
-        images.set_video_frame(stream, None);
-        let told: Vec<_> = sent
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|msg| match msg {
-                CompositorFrameSinkMsg::SetVideoFrame { stream, image } => (*stream, *image),
-                other => panic!("{other:?}"),
-            })
-            .collect();
-        assert_eq!(told, [(stream, Some(picture.mailbox())), (stream, None)]);
     }
 
     /// The channel over, what isn't sent is nobody's concern: the

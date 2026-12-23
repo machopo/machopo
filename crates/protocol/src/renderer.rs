@@ -2464,6 +2464,12 @@ pub enum CompositorMsg {
     /// Routed to no local root, it is every local root's: a GPU process was
     /// started in place of one gone, and every frame sink went with it.
     ContextLost,
+    /// The pictures the local root's videos show since the frame Viz just
+    /// drew. The one of these the compositor thread doesn't take: whoever
+    /// posts it to the thread hands it to the videos' players instead, so
+    /// that they hear of it while the thread is busy.
+    /// @boundary size=bounded(21KiB)
+    VideoFramesShown(crate::viz::VideoFramesShown),
 }
 
 /// What Viz told a sink's client, as the sink's compositor takes it.
@@ -2476,6 +2482,7 @@ impl From<crate::viz::CompositorFrameSinkClientMsg> for CompositorMsg {
                 Self::SharedImagePixelsReturned { mailbox }
             }
             Client::ContextLost => Self::ContextLost,
+            Client::VideoFramesShown(shown) => Self::VideoFramesShown(shown),
         }
     }
 }

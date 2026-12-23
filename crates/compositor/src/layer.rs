@@ -4,7 +4,7 @@ use base::AtomicSequenceNumber;
 use compositor_paint::DisplayItemList;
 
 use gfx::{Color, PointF, RectF, SizeF};
-use protocol::viz::SurfaceRange;
+use protocol::viz::{SurfaceRange, VideoStreamId};
 
 use crate::{ClipNodeId, EffectNodeId, TransformNodeId};
 
@@ -53,6 +53,7 @@ pub struct PictureLayer {
 pub enum Layer {
     Picture(PictureLayer),
     Surface(SurfaceLayer),
+    Video(VideoLayer),
 }
 
 impl Layer {
@@ -60,6 +61,7 @@ impl Layer {
         match self {
             Self::Picture(layer) => layer.id,
             Self::Surface(layer) => layer.id,
+            Self::Video(layer) => layer.id,
         }
     }
 
@@ -67,6 +69,7 @@ impl Layer {
         match self {
             Self::Picture(layer) => layer.bounds,
             Self::Surface(layer) => layer.bounds,
+            Self::Video(layer) => layer.bounds,
         }
     }
 
@@ -74,6 +77,7 @@ impl Layer {
         match self {
             Self::Picture(layer) => layer.properties,
             Self::Surface(layer) => layer.properties,
+            Self::Video(layer) => layer.properties,
         }
     }
 
@@ -81,7 +85,7 @@ impl Layer {
     pub fn as_picture(&self) -> Option<&PictureLayer> {
         match self {
             Self::Picture(layer) => Some(layer),
-            Self::Surface(_) => None,
+            Self::Surface(_) | Self::Video(_) => None,
         }
     }
 }
@@ -95,6 +99,12 @@ impl From<PictureLayer> for Layer {
 impl From<SurfaceLayer> for Layer {
     fn from(layer: SurfaceLayer) -> Self {
         Self::Surface(layer)
+    }
+}
+
+impl From<VideoLayer> for Layer {
+    fn from(layer: VideoLayer) -> Self {
+        Self::Video(layer)
     }
 }
 
@@ -149,4 +159,24 @@ pub struct SurfaceLayer {
     /// an exact hit test (rounded / `clip-path` / non-axis-aligned clip, or a
     /// hittable overlay painted after the surface).
     pub hit_test_ask: bool,
+}
+
+/// A video's place on the page (cc's `VideoLayer`, before Chromium's videos
+/// had frame sinks of their own). Draws as one quad naming its stream, where
+/// Viz puts the picture the video is at: another picture takes no commit and
+/// no frame. Nothing is drawn while it has none; what shows then, and beside
+/// the picture where that leaves some of the layer bare, is in the layers
+/// under it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoLayer {
+    pub id: LayerId,
+    /// Layer size in CSS px.
+    pub bounds: SizeF,
+    /// The video of this compositor's ([`crate::VideoStream::id`]).
+    pub stream: VideoStreamId,
+    /// Where its whole picture is, whatever its size, in the layer's space,
+    /// CSS px (`object-fit` and `object-position`): cut to `bounds`.
+    pub picture_rect: RectF,
+    /// Where the layer is: its nodes in the host's property trees.
+    pub properties: LayerProperties,
 }

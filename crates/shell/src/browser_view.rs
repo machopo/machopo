@@ -477,6 +477,8 @@ impl BrowserView {
             CompositorFrameSinkClientMsg::ContextLost => {
                 on_ui_frame_sink(UiFrameSinkEvent::ContextLost);
             }
+            // The UI has no videos.
+            CompositorFrameSinkClientMsg::VideoFramesShown(_) => {}
         });
         let _ = viz.send(VizMsg::RegisterFrameSinkId(
             BROWSER_FRAME_SINK,

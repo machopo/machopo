@@ -14,7 +14,7 @@ use ipc::platform::Channel;
 use net::test_server::Route;
 use protocol::LocalFrameToken;
 use protocol::control_channel::{ChannelLink, config, to_browser, to_renderer};
-use protocol::renderer::{RendererHostMsg, RendererMsg, Routed};
+use protocol::renderer::{CompositorMsg, RendererHostMsg, RendererMsg, Routed};
 use protocol::viz::{CompositorFrameSinkMsg, FrameSinkId, SinkGrant, ToSink, VizMsg};
 
 use crate::navigation::{
@@ -117,7 +117,7 @@ fn child() {
                     };
                     let (mut layout, _) =
                         protocol::viz::I420Layout::for_size(size, color_space).unwrap();
-                    layout.u.offset -= 1;
+                    layout.u.offset = layout.y.offset;
                     let msg = CompositorFrameSinkMsg::CreateSharedImage {
                         mailbox: protocol::viz::Mailbox(1),
                         size,
@@ -147,6 +147,7 @@ fn child() {
             })
         }
         Some("told its grants again") => ends_with_its_grants_again(),
+        Some("told what its videos show") => ends_with_what_its_video_shows(),
         Some("an unknown frame sink") => {
             let msg = frame_sink_msg("a frame that can be right");
             rogue(|link| {
@@ -244,6 +245,34 @@ fn ends_with_its_grants_again() -> ! {
     let (_link, endpoint) = endpoint::endpoint(channel, config(false));
     let (io, io_handle) = IoLoop::new().expect("a way to wait");
     io_handle.serve(endpoint, Channels(0));
+    std::thread::spawn(move || io.run());
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+
+/// A process that takes a renderer's end of the channel and ends with 10
+/// and the number of the picture its compositor is told a video shows.
+fn ends_with_what_its_video_shows() -> ! {
+    struct Shown;
+    impl Handler<Channel> for Shown {
+        fn message(&mut self, mut received: Received<'_, Channel>) -> Result<(), BadMessage> {
+            if received.destination() == to_renderer::COMPOSITOR
+                && let Ok(Routed {
+                    local_root: Some(_),
+                    msg: CompositorMsg::VideoFramesShown(shown),
+                }) = received.decode::<Routed<CompositorMsg>>()
+            {
+                let image = shown.frames.first().map_or(0, |frame| frame.image.0);
+                std::process::exit(i32::try_from(image).map_or(9, |image| image + 10));
+            }
+            Ok(())
+        }
+    }
+    let channel = ipc::platform::inherited().expect("its end of the channel");
+    let (_link, endpoint) = endpoint::endpoint(channel, config(false));
+    let (io, io_handle) = IoLoop::new().expect("a way to wait");
+    io_handle.serve(endpoint, Shown);
     std::thread::spawn(move || io.run());
     loop {
         std::thread::sleep(std::time::Duration::from_secs(60));
@@ -618,6 +647,40 @@ fn a_renderer_process_out_of_shared_memory_waits_and_is_given_more() {
         assert!(read.chunks(4).any(|pixel| pixel != &read[..4]));
     }
     web_contents.shutdown();
+}
+
+/// Viz, on threads of the browser's, says what a tab's video shows by the
+/// tab's end, which tells the renderer's compositor over the channel.
+#[test]
+fn a_renderer_process_is_told_what_its_videos_show() {
+    use protocol::viz::{CompositorFrameSinkClientMsg, Mailbox, ShownVideoFrame, VideoFramesShown};
+    let (mut web_contents, host_rx) = tab_launched(
+        launching("told what its videos show"),
+        false,
+        gfx::SystemColors::DEFAULT,
+        in_memory(),
+    );
+    let shown = ShownVideoFrame {
+        stream: protocol::viz::VideoStreamId(1),
+        image: Mailbox(3),
+    };
+    web_contents
+        .frame_sink_client()
+        .send(CompositorFrameSinkClientMsg::VideoFramesShown(
+            VideoFramesShown {
+                frames: protocol::BoundedVec::try_new(vec![shown]).unwrap(),
+                at: ipc::TimeTicks::now(),
+            },
+        ));
+    loop {
+        let msg = next_message(&mut web_contents, &host_rx, TIMEOUT).expect("the renderer goes");
+        web_contents.on_renderer_message(&msg);
+        if matches!(msg, RendererHostMsg::RendererGone) {
+            break;
+        }
+    }
+    let exit = web_contents.renderer_exit().expect("ended");
+    assert_eq!(exit.status.and_then(|status| status.code()), Some(13));
 }
 
 #[test]
@@ -1063,7 +1126,6 @@ fn a_process_that_doesnt_read_is_ended_as_not_responding() {
 /// surface embedded, which a renderer's compositor never does) is its
 /// bad message, which ends it, and Viz never has it; what can goes on to
 /// Viz.
-#[cfg(unix)]
 #[test]
 fn what_viz_is_sent_that_cant_be_right_ends_its_renderer() {
     use protocol::viz::InvalidFrameSinkMsg;
@@ -1113,6 +1175,7 @@ fn what_viz_is_sent_that_cant_be_right_ends_its_renderer() {
         ),
     ] {
         let (mut web_contents, host_rx, viz_rx) = tab(role);
+        #[cfg(unix)]
         let pid = web_contents.renderer_pid().expect("a process of its own");
         assert_eq!(
             bad_message_of(&mut web_contents, &host_rx),
@@ -1120,8 +1183,11 @@ fn what_viz_is_sent_that_cant_be_right_ends_its_renderer() {
             "{role}"
         );
         assert!(web_contents.is_crashed(), "{role}");
-        assert_eq!(ended_by(&web_contents), Some(KILLED), "{role}");
-        assert_eq!(state_of(pid), None, "{role}: still there");
+        #[cfg(unix)]
+        {
+            assert_eq!(ended_by(&web_contents), Some(KILLED), "{role}");
+            assert_eq!(state_of(pid), None, "{role}: still there");
+        }
         // Checked before it went on: Viz would have had it by now.
         assert_eq!(to_viz(&viz_rx), Vec::<String>::new(), "{role}");
         web_contents.shutdown();

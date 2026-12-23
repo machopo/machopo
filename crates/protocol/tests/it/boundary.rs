@@ -31,13 +31,15 @@ use protocol::viz::{
     CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, CopyOutputRequestId, CopyOutputResult,
     DisplayMsg, FrameSinkClient, FrameSinkId, GpuInfo, HitTestFlags, I420Layout, LocalSurfaceId,
     MAX_AGGREGATED_HIT_TEST_REGIONS, MAX_COPY_OUTPUT_BYTES, MAX_GPU_TEXT_BYTES,
-    MAX_VIDEO_IMAGE_BYTES, Mailbox, PlaneLayout, SharedImageFormat, SharedImageLimits, ToSink,
-    VizHostMsg, VizInit, VizMsg, YuvColorSpace, YuvMatrix, YuvRange, gpu_text,
+    MAX_VIDEO_IMAGE_BYTES, Mailbox, PlaneLayout, SharedImageFormat, SharedImageLimits,
+    ShownVideoFrame, ToSink, VideoFramesShown, VideoStreamId, VizHostMsg, VizInit, VizMsg,
+    YuvColorSpace, YuvMatrix, YuvRange, gpu_text,
 };
 use protocol::webdriver::WebDriverCommand;
 use protocol::websocket::{WebSocketClientEvent, WebSocketHostRequest};
 use protocol::{
-    DevToolsFrameToken, FrameToken, LocalFrameToken, MaxWireLen, PageToken, RemoteFrameToken,
+    BoundedVec, DevToolsFrameToken, FrameToken, LocalFrameToken, MaxWireLen, PageToken,
+    RemoteFrameToken,
 };
 
 /// A message that may go to another process.
@@ -114,6 +116,14 @@ fn what_viz_tells_the_client_and_the_browser_round_trips() {
         }),
         CompositorFrameSinkClientMsg::SharedImagePixelsReturned(Mailbox(11)),
         CompositorFrameSinkClientMsg::ContextLost,
+        CompositorFrameSinkClientMsg::VideoFramesShown(VideoFramesShown {
+            frames: BoundedVec::try_new(vec![ShownVideoFrame {
+                stream: VideoStreamId(12),
+                image: Mailbox(13),
+            }])
+            .unwrap(),
+            at: ipc::TimeTicks::now(),
+        }),
     ] {
         assert_eq!(round_trip(&msg), msg);
     }

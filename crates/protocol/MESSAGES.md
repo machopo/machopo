@@ -9,9 +9,9 @@
 | 頂層 Enum | 方向 | 變體數 | 非預設標註數 | 含舊無界欄位 |
 | --- | --- | ---: | ---: | ---: |
 | `RendererMsg` | Browser -> Renderer | 85 | 53 | 20 |
-| `CompositorMsg` | Browser/Viz -> Compositor | 4 | 1 | 1 |
+| `CompositorMsg` | Browser/Viz -> Compositor | 5 | 2 | 1 |
 | `RendererHostMsg` | Renderer -> Browser | 101 | 65 | 18 |
-| `CompositorFrameSinkMsg` | Compositor -> Viz | 6 | 2 | 0 |
+| `CompositorFrameSinkMsg` | Compositor -> Viz | 7 | 3 | 0 |
 | `VizHostMsg` | Viz -> Browser | 9 | 4 | 0 |
 | `ToGpu` | Browser -> GPU process | 8 | 2 | 0 |
 | `FromBrowser` | Browser -> Renderer (Viz's way) | 3 | 1 | 0 |
@@ -127,6 +127,7 @@
 | `BeginFrame` | `fixed` | — | — | — |
 | `HandleInputEvent` | `legacy-unbounded` | RendererHostMsg::InputEventAck | — | browser->renderer |
 | `ContextLost` | `fixed` | — | — | — |
+| `VideoFramesShown` | `bounded(21KiB)` | — | — | — |
 
 ## `RendererHostMsg`（Renderer -> Browser）
 
@@ -247,7 +248,8 @@
 | `DidNotProduceFrame` | `fixed` | — | — | — |
 | `CreateSharedImage` | `region(16MiB)` | — | viz-surface | sink-grants |
 | `DestroySharedImage` | `fixed` | — | — | — |
-| `SetVideoFrame` | `fixed` | — | — | — |
+| `SetVideoFrames` | `bounded(1KiB)` | — | viz-surface | sink-grants |
+| `RemoveVideo` | `fixed` | — | — | — |
 
 ## `VizHostMsg`（Viz -> Browser）
 

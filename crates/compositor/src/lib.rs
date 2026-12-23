@@ -56,6 +56,7 @@ mod shared_image;
 mod single_thread_proxy;
 mod swap_promise;
 mod synced_scroll_offset;
+mod video_stream;
 
 pub use begin_frame_observers::{BeginFrameNotify, BeginFrameRegistrar, BeginFrameSubscription};
 pub use frame_sink::LayerTreeFrameSink;
@@ -63,7 +64,7 @@ pub use image_decode_pool::{
     DecodeCancelToken, DecodePriority, ImageDecodePool, ImageDecodeScheduler,
     MAX_IMAGE_DECODE_THREADS, default_image_decode_threads,
 };
-pub use layer::{Layer, LayerId, LayerProperties, PictureLayer, SurfaceLayer};
+pub use layer::{Layer, LayerId, LayerProperties, PictureLayer, SurfaceLayer, VideoLayer};
 pub use layer_tree_host::{
     DEFAULT_BEGIN_IMPL_FRAME_DEADLINE, DocumentId, LayerTreeHost, LayerTreeSettings,
 };
@@ -87,3 +88,4 @@ pub use scroll_utils::{Key as ScrollKey, key_scroll_delta, wheel_scroll_delta};
 pub use shared_image::{ClientSharedImage, NoVideoImage, PixelBuffer, SharedImages, VideoMemory};
 pub use single_thread_proxy::SingleThreadProxy;
 pub use swap_promise::SwapPromise;
+pub use video_stream::{VideoEvent, VideoStream};

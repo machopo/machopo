@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 use base::SequenceNumber;
 use crossbeam_channel::{Receiver, Select, SelectTimeoutError, Sender, TryRecvError, unbounded};
 use gfx::Size;
+use ipc::TimeTicks;
 use protocol::SharedBuffer;
 use protocol::message_name::Named;
 use protocol::viz::{
@@ -37,6 +38,7 @@ use viz_platform::{DEFAULT_VSYNC_INTERVAL, SoftwareVSyncSource, VSyncSource, VSy
 use crate::display::{DisplayCore, Pixels, SharedImageFailure, SharedImageHandle};
 use crate::gpu_watchdog::WatchedThread;
 use crate::sink_auth::{Checked, SinkGrants};
+use crate::video_streams::Refresh;
 use crate::{
     AggregatedFrame, BeginFrameSource, CopyFailure, DirectRenderer, DisplayScheduler,
     OwnedAggregatedFrame,
@@ -200,6 +202,35 @@ fn wait_for_event(
         }
     } else {
         WakeEvent::Timeout
+    }
+}
+
+/// How often the channels are looked at in a wait that is to end on time
+/// ([`wait_for_event_until`]), where a wait on them doesn't.
+const LOOK_INTERVAL: Duration = Duration::from_millis(1);
+
+/// As [`wait_for_event`], till `by`, and not much past it. A wait on
+/// channels ends on Windows at a tick of the system's timer, up to 15.6 ms
+/// late: by then the refresh a video's picture was for has gone. A sleep
+/// there is on a finer timer (`std::thread::sleep`'s own), so the channels
+/// are looked at between short ones. Chromium makes the system's timer finer
+/// instead (`base::Time::ActivateHighResolutionTimer`), for all it runs.
+fn wait_for_event_until(
+    viz_rx: &Receiver<VizMsg>,
+    gpu_rx: &Receiver<GpuToViz>,
+    vsync_rx: Option<&Receiver<VSyncTick>>,
+    by: Instant,
+) -> WakeEvent {
+    loop {
+        let left = by.saturating_duration_since(Instant::now());
+        let wait = if cfg!(windows) { Duration::ZERO } else { left };
+        let event = wait_for_event(viz_rx, gpu_rx, vsync_rx, Some(wait));
+        if left.is_zero() || !matches!(event, WakeEvent::Timeout) {
+            return event;
+        }
+        if cfg!(windows) {
+            std::thread::sleep(left.min(LOOK_INTERVAL));
+        }
     }
 }
 
@@ -560,6 +591,8 @@ where
             // A VSync tick that fired while all interested clients were still
             // busy answering the previous BeginFrame (Chromium's MISSED catch-up).
             let mut missed_vsync: Option<VSyncTick> = None;
+            // When the display refreshes, by its last tick.
+            let mut refresh = Refresh::new(TimeTicks::now(), vsync.interval());
 
             let notify_activated = |core: &mut DisplayCore, told: Vec<VizHostMsg>| {
                 if told.is_empty() {
@@ -623,6 +656,7 @@ where
                 let wants_vsync = scheduler.wants_vsync(
                     begin_frames.has_clients_needing_begin_frame(),
                     core.has_pending_surfaces(),
+                    core.awaits_video_frame(),
                 );
                 vsync.set_active(wants_vsync);
             };
@@ -643,13 +677,26 @@ where
                 if let Some(unanswered) = begin_frames.next_unanswered(UNANSWERED) {
                     cap(unanswered.saturating_duration_since(now));
                 }
+                if let Some(by) = scheduler.draw_videos_by() {
+                    cap(by.saturating_duration_since(now));
+                }
 
                 let had_pending_surfaces = core.has_pending_surfaces();
                 let mut external_tick: Option<VSyncTick> = None;
                 let mut first_viz: Option<VizMsg> = None;
 
-                let event =
-                    task.idle(|| wait_for_event(&rx, &from_gpu, vsync.external_receiver(), wait));
+                // A video's picture waits for the clients' frames for part of
+                // an interval at most, so this does no more than that often.
+                let on_time = scheduler.draw_videos_by().and(wait);
+                let event = task.idle(|| match on_time {
+                    Some(wait) => wait_for_event_until(
+                        &rx,
+                        &from_gpu,
+                        vsync.external_receiver(),
+                        after(now, wait),
+                    ),
+                    None => wait_for_event(&rx, &from_gpu, vsync.external_receiver(), wait),
+                });
                 match event {
                     WakeEvent::Viz(msg) => first_viz = take(&mut grants, msg, &host),
                     WakeEvent::Gpu(msg) => handle_gpu_msg(msg, &mut scheduler, &mut core, &clients),
@@ -777,9 +824,10 @@ where
                         }
                         VizMsg::FrameSink(
                             sink,
-                            CompositorFrameSinkMsg::SetVideoFrame { stream, image },
+                            CompositorFrameSinkMsg::SetVideoFrames { stream, frames },
                         ) => {
-                            let tell = core.set_video_frame(sink, stream, image);
+                            let seen = refresh.after(TimeTicks::now());
+                            let tell = core.set_video_frames(sink, stream, &frames, seen);
                             let process = core.sinks_in_process_of(sink);
                             if let Some(msg) =
                                 tell.tell(process.filter_map(|s| clients.get(&s)))
@@ -787,6 +835,10 @@ where
                                 host(msg);
                             }
                         }
+                        VizMsg::FrameSink(
+                            sink,
+                            CompositorFrameSinkMsg::RemoveVideo { stream },
+                        ) => core.remove_video(sink, stream),
                         VizMsg::Display(DisplayMsg::Resize(size, scale)) => {
                             core.set_output_size(size);
                             if to_gpu.send(VizToGpu::Resize(size, scale)).is_err() {
@@ -915,13 +967,18 @@ where
                     }
                     let allow_begin_frame = scheduler
                         .should_issue_begin_frame(core.needs_draw(), core.has_pending_surfaces());
+                    let mut asked = 0;
                     if allow_begin_frame && begin_frames.wants_begin_frame() {
-                        begin_frames
+                        asked = begin_frames
                             .issue_with_interval(frame_time_ms(now, start), tick.interval_ms());
                         missed_vsync = None;
                     } else if begin_frames.has_clients_needing_begin_frame() {
                         missed_vsync = Some(tick);
                     }
+                    let now_ticks = TimeTicks::now();
+                    refresh = Refresh::of(tick, Instant::now(), now_ticks);
+                    let changed = core.pick_video_frames(refresh.after(now_ticks));
+                    scheduler.videos_changed(tick, changed, asked > 0);
                 } else if scheduler
                     .should_issue_begin_frame(core.needs_draw(), core.has_pending_surfaces())
                     && begin_frames.wants_begin_frame()
@@ -935,11 +992,16 @@ where
                     missed_vsync = None;
                 }
 
-                if scheduler.should_draw(core.needs_draw())
-                    && let Some(frame) = core.aggregate_owned()
-                {
+                let drawing = begin_frames.is_last_pending();
+                let draw = scheduler.should_draw(core.needs_draw())
+                    || scheduler.should_draw_videos(Instant::now(), drawing);
+                let seen = refresh.after(TimeTicks::now());
+                if draw {
+                    scheduler.did_draw_videos();
+                }
+                if draw && let Some(frame) = core.aggregate_owned(seen) {
                     let copy_requests = core.take_copy_requests();
-                    core.finish_draw(frame.embedded.clone());
+                    let videos_shown = core.finish_draw(frame.embedded.clone(), seen);
                     scheduler.on_swap_submitted();
                     if to_gpu
                         .send(VizToGpu::DrawFrame {
@@ -949,6 +1011,11 @@ where
                         .is_err()
                     {
                         break 'run;
+                    }
+                    for (sink, shown) in videos_shown {
+                        if let Some(client) = clients.get(&sink) {
+                            client.send(CompositorFrameSinkClientMsg::VideoFramesShown(shown));
+                        }
                     }
                 }
 
@@ -2597,16 +2664,104 @@ mod tests {
         }
     }
 
-    /// A video shows the picture its client says at the next draw, with no
-    /// new frame: the thread draws again for it by itself. A picture let
-    /// go is the GPU thread's no more once nothing draws it. A client's
-    /// videos past the most it has are a bad message.
+    /// A wait to a moment is over soon after it, though the system's own
+    /// timer may be coarser than an interval of the display's: of waits one
+    /// after another, each from where the last ended, some are, however busy
+    /// the machine. What comes meanwhile ends it.
+    #[test]
+    fn a_wait_to_a_moment_is_over_soon_after_it() {
+        let (viz, viz_rx) = unbounded();
+        let (_gpu, gpu_rx) = unbounded();
+        let wait = Duration::from_millis(3);
+        let late = (0..50).map(|_| {
+            let by = Instant::now() + wait;
+            let event = wait_for_event_until(&viz_rx, &gpu_rx, None, by);
+            assert!(matches!(event, WakeEvent::Timeout));
+            let now = Instant::now();
+            assert!(now >= by, "{:?} early", by - now);
+            now - by
+        });
+        let least = late.skip(1).min().unwrap();
+        assert!(least < Duration::from_millis(5), "{least:?} late");
+
+        let by = Instant::now() + BUSY;
+        viz.send(VizMsg::Display(DisplayMsg::ForceRedraw)).unwrap();
+        let event = wait_for_event_until(&viz_rx, &gpu_rx, None, by);
+        assert!(matches!(event, WakeEvent::Viz(_)));
+        assert!(Instant::now() < by);
+    }
+
+    /// A frame with a video, [`STREAM`], and nothing else.
+    fn video_frame() -> CompositorFrame {
+        use protocol::viz::{DrawQuad, Material};
+        let mut frame = solid_frame(1, Color::WHITE);
+        let area = RectF::new(0.0, 0.0, 1.0, 1.0);
+        frame.render_pass_list[0].quad_list.push(DrawQuad {
+            rect: area,
+            shared_quad_state: 0,
+            material: Material::Video {
+                stream: STREAM,
+                uv_rect: area,
+            },
+        });
+        frame
+    }
+
+    const STREAM: VideoStreamId = VideoStreamId(4);
+
+    /// A picture of a video's, one pixel, as `mailbox`.
+    fn create_picture(mailbox: u64) -> CompositorFrameSinkMsg {
+        use protocol::viz::{I420Layout, YuvColorSpace, YuvMatrix, YuvRange};
+        let size = Size::new(1, 1);
+        let color_space = YuvColorSpace {
+            matrix: YuvMatrix::Bt601,
+            range: YuvRange::Full,
+        };
+        let (layout, len) = I420Layout::for_size(size, color_space).unwrap();
+        CompositorFrameSinkMsg::CreateSharedImage {
+            mailbox: Mailbox(mailbox),
+            size,
+            format: SharedImageFormat::I420(layout),
+            pixels: bytes::Bytes::from(vec![0; len]).into(),
+        }
+    }
+
+    /// `stream` shows `images` next, each from when it says.
+    fn set_video_frames(
+        stream: VideoStreamId,
+        images: &[(u64, TimeTicks)],
+    ) -> CompositorFrameSinkMsg {
+        let frame = |&(image, show_at)| protocol::viz::VideoFrame {
+            image: Mailbox(image),
+            show_at,
+        };
+        let frames: Vec<_> = images.iter().map(frame).collect();
+        CompositorFrameSinkMsg::SetVideoFrames {
+            stream,
+            frames: protocol::BoundedVec::try_new(frames).unwrap(),
+        }
+    }
+
+    /// Until what `drawn` recorded last is `expected`.
+    fn drawn_is(drawn: &Mutex<Vec<Vec<u32>>>, expected: &[u32]) {
+        let deadline = Instant::now() + BUSY;
+        while drawn.lock().unwrap().last().map(Vec::as_slice) != Some(expected) {
+            assert!(
+                Instant::now() < deadline,
+                "{expected:?}: {:?}",
+                drawn.lock().unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A video shows the picture its client says as its time comes, with no
+    /// new frame: the thread draws again for it by itself, and its client
+    /// is told. A picture let go is the GPU thread's no more once nothing
+    /// draws it. A client's videos past the most it has are a bad message.
     #[test]
     fn a_video_told_another_picture_is_drawn_with_no_new_frame() {
-        use protocol::viz::{
-            DrawQuad, FrameSinkBadMessage, I420Layout, MAX_VIDEO_STREAMS, Material, YuvColorSpace,
-            YuvMatrix, YuvRange,
-        };
+        use protocol::viz::{FrameSinkBadMessage, MAX_VIDEO_STREAMS, ShownVideoFrame};
         let renderer = RecordingImages::default();
         let (made, formats) = (renderer.made.clone(), renderer.formats.clone());
         let drawn = renderer.drawn.clone();
@@ -2626,84 +2781,67 @@ mod tests {
         };
         let thread =
             spawn_viz_compositor_thread(rx, init, hearing.host(), move || Ok(renderer)).unwrap();
+        let (shown, hears) = unbounded();
+        let client = FrameSinkClient::new(move |msg| {
+            if let CompositorFrameSinkClientMsg::VideoFramesShown(told) = msg {
+                shown.send(told).unwrap();
+            }
+        });
         tx.send(VizMsg::RegisterFrameSinkId(
             root,
             ChildProcessId::BROWSER,
-            deaf(),
+            client,
         ))
         .unwrap();
         let say = |msg| tx.send(VizMsg::FrameSink(root, msg)).unwrap();
-        let color_space = YuvColorSpace {
-            matrix: YuvMatrix::Bt601,
-            range: YuvRange::Full,
+        // Each drawn of the thread's own doing.
+        let is_shown = |image: u64, number: u32| {
+            drawn_is(&drawn, &[number]);
+            let told = hears.recv_timeout(BUSY).unwrap();
+            let image = Mailbox(image);
+            let stream = STREAM;
+            assert_eq!(told.frames.as_slice(), [ShownVideoFrame { stream, image }]);
         };
-        let size = Size::new(1, 1);
-        let (layout, len) = I420Layout::for_size(size, color_space).unwrap();
-        let create = |mailbox| {
-            say(CompositorFrameSinkMsg::CreateSharedImage {
-                mailbox: Mailbox(mailbox),
-                size,
-                format: SharedImageFormat::I420(layout),
-                pixels: bytes::Bytes::from(vec![0; len]).into(),
-            });
-        };
-        let show = |stream, mailbox: Option<u64>| {
-            say(CompositorFrameSinkMsg::SetVideoFrame {
-                stream: VideoStreamId(stream),
-                image: mailbox.map(Mailbox),
-            });
-        };
-        // Until a draw is of `expected`: each the thread's own doing.
-        let drawn_is = |expected: &[u32]| {
-            let deadline = Instant::now() + Duration::from_secs(60);
-            while drawn.lock().unwrap().last().map(Vec::as_slice) != Some(expected) {
-                assert!(
-                    Instant::now() < deadline,
-                    "{expected:?}: {:?}",
-                    drawn.lock().unwrap()
-                );
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        };
-        let mut frame = solid_frame(1, Color::WHITE);
-        let area = RectF::new(0.0, 0.0, 1.0, 1.0);
-        frame.render_pass_list[0].quad_list.push(DrawQuad {
-            rect: area,
-            shared_quad_state: 0,
-            material: Material::Video {
-                stream: VideoStreamId(4),
-                uv_rect: area,
-            },
-        });
+        let now = TimeTicks::now();
         say(CompositorFrameSinkMsg::SubmitCompositorFrame {
             local_surface_id: LocalSurfaceId::default(),
-            frame,
+            frame: video_frame(),
         });
-        drawn_is(&[]);
-        create(1);
-        show(4, Some(1));
-        drawn_is(&[1]);
-        create(2);
-        show(4, Some(2));
+        drawn_is(&drawn, &[]);
+        say(create_picture(11));
+        say(set_video_frames(STREAM, &[(11, now)]));
+        is_shown(11, 1);
+        say(create_picture(12));
+        say(set_video_frames(STREAM, &[(12, now)]));
         say(CompositorFrameSinkMsg::DestroySharedImage {
-            mailbox: Mailbox(1),
+            mailbox: Mailbox(11),
         });
-        drawn_is(&[2]);
-        create(3);
-        show(4, Some(3));
-        drawn_is(&[3]);
+        is_shown(12, 2);
+        // Two to come, each as its time does.
+        say(create_picture(13));
+        say(create_picture(14));
+        let soon = |ms| {
+            let now = TimeTicks::now();
+            now.checked_add(Duration::from_millis(ms)).unwrap()
+        };
+        say(set_video_frames(STREAM, &[(13, soon(60)), (14, soon(160))]));
+        is_shown(13, 3);
         // What the GPU thread was told before it drew the third.
         assert!(made.lock().unwrap()[0].upgrade().is_none(), "let go");
         assert!(made.lock().unwrap()[1].upgrade().is_some(), "still made");
-        show(4, None);
-        drawn_is(&[]);
-        assert_eq!(
-            *formats.lock().unwrap(),
-            [SharedImageFormat::I420(layout); 3]
+        is_shown(14, 4);
+        say(CompositorFrameSinkMsg::RemoveVideo { stream: STREAM });
+        drawn_is(&drawn, &[]);
+        let formats = formats.lock().unwrap();
+        assert_eq!(formats.len(), 4);
+        assert!(
+            formats
+                .iter()
+                .all(|format| matches!(format, SharedImageFormat::I420(_)))
         );
 
         for stream in 0..=u64::try_from(MAX_VIDEO_STREAMS).unwrap() {
-            show(stream, Some(3));
+            say(set_video_frames(VideoStreamId(stream), &[(13, now)]));
         }
         assert_eq!(
             told.recv_timeout(Duration::from_secs(60)).unwrap(),
@@ -2712,6 +2850,154 @@ mod tests {
                 FrameSinkBadMessage::SharedImagesPastLimit
             )
         );
+        tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
+        thread.join().unwrap();
+    }
+
+    /// The display ticks while a video on it has a picture to come, and no
+    /// longer. At a tick its picture is drawn once, with the frame a client
+    /// makes for it: drawn as the client answers, if it was asked, and at
+    /// once if it is still at one of a tick before (it isn't running). One
+    /// that never answers holds the picture up for part of the interval.
+    #[test]
+    fn a_videos_picture_is_drawn_with_the_frame_its_page_makes_for_the_tick() {
+        /// Whatever waits part of it never comes to it here.
+        const LONG: Duration = Duration::from_secs(3600);
+        let renderer = RecordingImages::default();
+        let drawn = renderer.drawn.clone();
+        let (vsync, ticks, transitions) = FakeVSync::new(LONG);
+        let (tx, rx) = unbounded();
+        let root = FrameSinkId {
+            client_id: 0,
+            sink_id: 1,
+        };
+        let init = VizInit {
+            root_frame_sink: root,
+            shared_image_limits: Default::default(),
+        };
+        let vsync = Box::new(vsync);
+        let thread =
+            spawn_viz_compositor_thread_with_vsync(rx, init, no_host(), vsync, move || {
+                Ok(renderer)
+            })
+            .unwrap();
+        let (told, hears) = unbounded();
+        let client = FrameSinkClient::new(move |msg| told.send(msg).unwrap());
+        let process = ChildProcessId::BROWSER;
+        tx.send(VizMsg::RegisterFrameSinkId(root, process, client))
+            .unwrap();
+        let say = |msg| tx.send(VizMsg::FrameSink(root, msg)).unwrap();
+        let tick = |interval| {
+            let timestamp = Instant::now();
+            ticks
+                .send(VSyncTick {
+                    timestamp,
+                    interval,
+                })
+                .unwrap();
+        };
+        let ticking = |expected: bool| {
+            let deadline = Instant::now() + BUSY;
+            while transitions.lock().unwrap().last() != Some(&expected) {
+                assert!(Instant::now() < deadline, "ticking: {expected}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let hears = |what: &str, wanted: fn(&CompositorFrameSinkClientMsg) -> bool| loop {
+            let msg = hears.recv_timeout(BUSY).expect(what);
+            if wanted(&msg) {
+                return msg;
+            }
+        };
+        let asked = || {
+            hears("a BeginFrame", |msg| {
+                matches!(msg, CompositorFrameSinkClientMsg::OnBeginFrame(_))
+            });
+        };
+        let shown = || {
+            let msg = hears("a picture shown", |msg| {
+                matches!(msg, CompositorFrameSinkClientMsg::VideoFramesShown(_))
+            });
+            let CompositorFrameSinkClientMsg::VideoFramesShown(shown) = msg else {
+                unreachable!("as asked for");
+            };
+            shown.at
+        };
+        // Whatever the thread drew before it took this has been drawn.
+        let next_picture = |image: u64| {
+            say(create_picture(image));
+            hears("the pixels back", |msg| {
+                matches!(
+                    msg,
+                    CompositorFrameSinkClientMsg::SharedImagePixelsReturned(_)
+                )
+            });
+        };
+        let now = TimeTicks::now();
+        let submit = || {
+            say(CompositorFrameSinkMsg::SubmitCompositorFrame {
+                local_surface_id: LocalSurfaceId::default(),
+                frame: video_frame(),
+            });
+        };
+        submit();
+        drawn_is(&drawn, &[]);
+        assert!(transitions.lock().unwrap().is_empty(), "nothing to come");
+
+        // Nobody is asked for a frame.
+        next_picture(1);
+        say(set_video_frames(STREAM, &[(1, now)]));
+        ticking(true);
+        next_picture(2);
+        assert_eq!(drawn.lock().unwrap().len(), 1, "at the tick");
+        tick(LONG);
+        shown();
+        ticking(false);
+        // The client hears as the frame goes to the GPU's thread.
+        drawn_is(&drawn, &[1]);
+        assert_eq!(drawn.lock().unwrap().len(), 2, "once");
+
+        // A client is, and answers with none, or one.
+        say(CompositorFrameSinkMsg::SetNeedsBeginFrame(true));
+        say(set_video_frames(STREAM, &[(2, now)]));
+        ticking(true);
+        tick(LONG);
+        asked();
+        next_picture(3);
+        assert_eq!(drawn.lock().unwrap().len(), 2, "it hasn't answered");
+        say(CompositorFrameSinkMsg::DidNotProduceFrame);
+        shown();
+        say(set_video_frames(STREAM, &[(3, now)]));
+        tick(LONG);
+        asked();
+        next_picture(4);
+        assert_eq!(drawn.lock().unwrap().len(), 3);
+        submit();
+        shown();
+        // It doesn't answer: at the tick after, nothing waits for it.
+        say(set_video_frames(STREAM, &[(4, now)]));
+        tick(LONG);
+        asked();
+        tick(LONG);
+        shown();
+        next_picture(5);
+        let each_once = [vec![], vec![1], vec![2], vec![3], vec![4]];
+        assert_eq!(*drawn.lock().unwrap(), each_once);
+        // Nor past its time, with no tick after: seen at the refresh after
+        // the tick, some of the times however busy the machine is.
+        let interval = Duration::from_millis(100);
+        let mut in_time = [5, 4].into_iter().cycle().take(10).map(|image| {
+            say(CompositorFrameSinkMsg::DidNotProduceFrame);
+            say(set_video_frames(STREAM, &[(image, now)]));
+            let before = TimeTicks::now();
+            tick(interval);
+            asked();
+            let ahead = shown().saturating_since(before);
+            // By the last tick's refreshes, not by those before it.
+            assert!(!ahead.is_zero() && ahead < LONG / 2, "{ahead:?}");
+            ahead < interval * 2
+        });
+        assert!(in_time.any(|in_time| in_time));
         tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
         thread.join().unwrap();
     }

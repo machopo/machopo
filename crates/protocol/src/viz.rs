@@ -250,7 +250,7 @@ pub enum SharedImageFormat {
     /// [`TransferableResource`].
     Rgba8Premul,
     /// A video's picture (`MultiPlaneFormat::kI420`), which a stream shows
-    /// ([`CompositorFrameSinkMsg::SetVideoFrame`]).
+    /// ([`CompositorFrameSinkMsg::SetVideoFrames`]).
     I420(I420Layout),
 }
 
@@ -435,8 +435,8 @@ pub fn is_video_size(size: Size) -> bool {
 /// A video on a page, as its frame sink's client numbers it (Firefox's
 /// `ImageContainer`'s `AsyncImagePipeline`; Chromium's video has a frame
 /// sink of its own): the page's frames say where it is
-/// ([`Material::Video`]), and its player which picture it shows
-/// ([`CompositorFrameSinkMsg::SetVideoFrame`]), without a new frame of the
+/// ([`Material::Video`]), and its player which pictures it shows, and when
+/// ([`CompositorFrameSinkMsg::SetVideoFrames`]), without a new frame of the
 /// page's. A sink's streams are its own: another's of the same number is
 /// another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
@@ -446,6 +446,49 @@ pub struct VideoStreamId(pub u64);
 /// frame draws: more than a page plays at once (Chromium lets one have a
 /// thousand players).
 pub const MAX_VIDEO_STREAMS: usize = 1024;
+
+/// The most pictures a player says at once are next in a video: half a
+/// second of them at 60 a second, more than any player keeps ready
+/// (Chromium's keeps 24 at most, and Firefox's asks for 10).
+pub const MAX_VIDEO_FRAMES: usize = 32;
+
+/// A picture of a video's, and when it is to be seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct VideoFrame {
+    /// A shared image of the client's, in [`SharedImageFormat::I420`].
+    pub image: Mailbox,
+    /// On the clock every process reads alike: the display shows it from
+    /// its first refresh at or after this, until the next picture's.
+    pub show_at: ipc::TimeTicks,
+}
+
+/// How far Viz takes a picture's time to be from what its player said, at
+/// most (Firefox's `BIAS_TIME_MS`). A video of as many pictures a second as
+/// the display shows, whose times fall just about when it shows them, would
+/// have some picture shown twice and the next not at all each time one fell
+/// just after rather than just before: Viz moves the times a little to one
+/// side of the display's while they are that close.
+///
+/// So one whose time is as long past as this is one Viz takes to have come,
+/// whichever way it moves them: its player may let go of those before it.
+pub const VIDEO_TIME_BIAS: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// A video that shows a picture it didn't, in the frame Viz just drew.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct ShownVideoFrame {
+    pub stream: VideoStreamId,
+    pub image: Mailbox,
+}
+
+/// The videos of one client's that show another picture in the frame Viz
+/// just drew than in the one before, or are back on the screen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct VideoFramesShown {
+    pub frames: crate::BoundedVec<ShownVideoFrame, MAX_VIDEO_STREAMS>,
+    /// About when they are seen: the display's refresh the frame was drawn
+    /// for.
+    pub at: ipc::TimeTicks,
+}
 
 /// `gpu::Mailbox`: names a [`SharedImage`] across threads (and, once the
 /// renderer is its own process, processes).
@@ -1308,20 +1351,28 @@ pub enum CompositorFrameSinkMsg {
     },
     /// The client is done with the shared image `mailbox`
     /// (`DestroySharedImage`). Viz lets its texture go once no frame it
-    /// holds draws it. A stream that shows it shows nothing from then on.
+    /// holds draws it. A stream that shows it shows nothing from then on,
+    /// and one it was next in goes on without it.
     DestroySharedImage { mailbox: Mailbox },
-    /// The picture the video `stream` shows from now on, wherever the
-    /// client's frames have it (Firefox's `CompositableOperation`'s
-    /// `OpUseTexture`): a shared image of the client's, in
-    /// [`SharedImageFormat::I420`]. `None`: the video is gone, or shows
-    /// nothing. From the video's player, whatever the compositor and the
-    /// page are doing: Viz draws again for it with the page's last frame.
-    /// One naming an image the client has none of leaves the stream as it
-    /// is.
-    SetVideoFrame {
+    /// The pictures the video `stream` shows next, wherever the client's
+    /// frames have it, in the order of their times (Firefox's
+    /// `CompositableOperation`'s `OpUseTexture`), in place of those it was
+    /// told of before and hasn't come to. From the video's player,
+    /// whatever the compositor and the page are doing: as each display
+    /// refresh comes Viz picks the last whose time has come, and draws
+    /// again for it with the page's last frame.
+    ///
+    /// Until the time of one comes the video keeps the picture it has: the
+    /// last of those before whose time had come as this did. So with none
+    /// it stays where it is, which is how a player pauses. One naming an
+    /// image the client has none of is passed over.
+    /// @boundary size=bounded(1KiB); retain=viz-surface; auth=sink-grants
+    SetVideoFrames {
         stream: VideoStreamId,
-        image: Option<Mailbox>,
+        frames: crate::BoundedVec<VideoFrame, MAX_VIDEO_FRAMES>,
     },
+    /// The video `stream` is gone: it shows nothing.
+    RemoveVideo { stream: VideoStreamId },
 }
 
 /// The most bytes of pixels a `CreateSharedImage` from a renderer process
@@ -1375,8 +1426,10 @@ impl CompositorFrameSinkMsg {
             Self::SetNeedsBeginFrame(_)
             | Self::DidNotProduceFrame
             | Self::DestroySharedImage { .. }
-            // Whose image it is, and how many streams there are, Viz knows.
-            | Self::SetVideoFrame { .. } => Ok(()),
+            // Whose images they are, and how many streams there are, Viz
+            // knows.
+            | Self::SetVideoFrames { .. }
+            | Self::RemoveVideo { .. } => Ok(()),
         }
     }
 }
@@ -1461,6 +1514,12 @@ pub enum CompositorFrameSinkClientMsg {
     /// GPU process loses the client's context,
     /// `CommandBufferClient::OnDestroyed`).
     ContextLost,
+    /// What the client's videos show in the frame just drawn that they
+    /// didn't in the last (Firefox's `ImageCompositeNotification`): one
+    /// message a frame, however many they are, and none for a frame in
+    /// which none changed. For their players, which count by it the
+    /// pictures no one saw, whatever the client's compositor is doing.
+    VideoFramesShown(VideoFramesShown),
 }
 
 /// The client's end that Viz tells it by ([`CompositorFrameSinkClientMsg`]),
@@ -2489,6 +2548,44 @@ mod tests {
         }
     }
 
+    /// What names a client's videos is as long, at the most of them and of
+    /// their pictures, as its bound: under what each message says of its
+    /// size.
+    #[test]
+    fn what_names_a_clients_videos_is_as_long_as_its_bound() {
+        // The clock's last moments: a time is no longer than those.
+        let time = ipc::TimeTicks::MAX_WIRE_LEN;
+        let now = ipc::TimeTicks::now();
+        let times = |n: usize| n * (time - wire_len(&now));
+        let next = CompositorFrameSinkMsg::SetVideoFrames {
+            stream: VideoStreamId(u64::MAX),
+            frames: crate::BoundedVec::try_new(vec![
+                VideoFrame {
+                    image: Mailbox(u64::MAX),
+                    show_at: now,
+                };
+                MAX_VIDEO_FRAMES
+            ])
+            .unwrap(),
+        };
+        let longest = wire_len(&next) + times(MAX_VIDEO_FRAMES);
+        assert!(longest <= 1 << 10, "{longest}");
+        let shown = VideoFramesShown {
+            frames: crate::BoundedVec::try_new(vec![
+                ShownVideoFrame {
+                    stream: VideoStreamId(u64::MAX),
+                    image: Mailbox(u64::MAX),
+                };
+                MAX_VIDEO_STREAMS
+            ])
+            .unwrap(),
+            at: now,
+        };
+        let longest = wire_len(&shown) + times(1);
+        assert_eq!(longest, VideoFramesShown::MAX_WIRE_LEN);
+        assert!((20 << 10..=21 << 10).contains(&longest), "{longest}");
+    }
+
     /// The hand-written bounds of a frame and its parts are what a frame
     /// with every list at the most `check` lets it have, and every element
     /// at its longest, takes: each field is counted, and none twice. The
@@ -3046,9 +3143,16 @@ mod tests {
             CompositorFrameSinkMsg::DestroySharedImage {
                 mailbox: Mailbox(1),
             },
-            CompositorFrameSinkMsg::SetVideoFrame {
+            CompositorFrameSinkMsg::SetVideoFrames {
                 stream: VideoStreamId(1),
-                image: Some(Mailbox(1)),
+                frames: crate::BoundedVec::try_new(vec![VideoFrame {
+                    image: Mailbox(1),
+                    show_at: ipc::TimeTicks::now(),
+                }])
+                .unwrap(),
+            },
+            CompositorFrameSinkMsg::RemoveVideo {
+                stream: VideoStreamId(1),
             },
         ] {
             assert_eq!(fine.check(false), Ok(()));

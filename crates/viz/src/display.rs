@@ -1,15 +1,19 @@
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
+use base::SequenceNumber;
 use gfx::Size;
-use protocol::SharedBuffer;
+use ipc::TimeTicks;
 use protocol::viz::{
     AggregatedHitTestRegion, ChildProcessId, CompositorFrame, CompositorFrameSinkClientMsg,
     CopyOutputRequestId, CopyOutputResult, FrameSinkBadMessage, FrameSinkClient, FrameSinkId,
-    GpuInfo, LocalSurfaceId, Mailbox, SharedImageFormat, SharedImageLimits, VideoStreamId,
-    VizHostMsg, is_shared_image,
+    GpuInfo, LocalSurfaceId, Mailbox, SharedImageFormat, SharedImageLimits, ShownVideoFrame,
+    VideoFrame, VideoFramesShown, VideoStreamId, VizHostMsg, is_shared_image,
 };
+use protocol::{BoundedVec, SharedBuffer};
+use viz_platform::DEFAULT_VSYNC_INTERVAL;
 
 /// A shared image as its renderer keeps it (its texture): what Viz's table
 /// and the frames that draw it hold. The renderer that made it knows what
@@ -78,6 +82,7 @@ use crate::hit_test::HitTestAggregator;
 use crate::surface_aggregator::{
     ActivatedSurface, AggregatedFrame, OwnedAggregatedFrame, SurfaceAggregator, SurfaceManager,
 };
+use crate::video_streams::{Picture, Refresh};
 
 /// `viz::DirectRenderer`: draws an aggregated frame to some output.
 pub trait DirectRenderer {
@@ -150,6 +155,8 @@ struct SharedImageUsage {
     /// (Chromium's GPU process stops the client's channel at the first,
     /// and takes nothing more from it).
     told: HashMap<ChildProcessId, Told>,
+    /// The next image's number ([`SharedImageCharge::number`]).
+    numbers: SequenceNumber<u64>,
 }
 
 /// What a client process's shared images are.
@@ -182,9 +189,11 @@ impl ProcessImages {
 /// What a process was told of an image not made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Told {
-    /// Till it has no images left: its compositor, told, destroys them
-    /// all before it makes any again.
-    ContextLost,
+    /// Till it has none left of the images it had then, those numbered
+    /// before `before`: told, its compositor destroys its tiles before it
+    /// makes any again, and its videos' players their pictures, each on a
+    /// thread of its own, so that it may never be without any at once.
+    ContextLost { before: u64, left: usize },
     /// Till its sinks go: the browser is ending it.
     BadMessage,
 }
@@ -221,6 +230,8 @@ pub(crate) struct SharedImageCharge {
     process: ChildProcessId,
     bytes: u64,
     video: bool,
+    /// In the order they are made, of every process's; 0 till it is.
+    number: u64,
 }
 
 impl SharedImageUsage {
@@ -250,32 +261,37 @@ impl SharedImageUsage {
         }
     }
 
-    /// Whether `process` is to be told `told` now: not if what it was
-    /// told before stands (a bad message, whatever comes after).
-    fn tell(&mut self, process: ChildProcessId, told: Told) -> bool {
-        match self.told.get(&process) {
-            Some(Told::BadMessage) => false,
-            Some(Told::ContextLost) if told == Told::ContextLost => false,
-            Some(Told::ContextLost) | None => {
-                self.told.insert(process, told);
-                true
-            }
-        }
+    /// Whether `process` is to be told of a bad message now: once.
+    fn tell_bad_message(&mut self, process: ChildProcessId) -> bool {
+        self.told.insert(process, Told::BadMessage) != Some(Told::BadMessage)
     }
 
-    /// `process` destroyed an image: with none left, the context lost it
-    /// was told of has been answered.
+    /// Whether `process` is to be told its context is lost now: not if what
+    /// it was told before stands.
+    fn tell_context_lost(&mut self, process: ChildProcessId) -> bool {
+        if self.told.contains_key(&process) {
+            return false;
+        }
+        let left = self.by_process.get(&process).map_or(0, |has| has.images);
+        let before = self.numbers.peek();
+        self.told
+            .insert(process, Told::ContextLost { before, left });
+        true
+    }
+
+    /// `process` destroyed an image: with none left of those it had, the
+    /// context lost it was told of has been answered.
     fn destroyed(&mut self, process: ChildProcessId) {
-        if !self.by_process.contains_key(&process)
-            && self.told.get(&process) == Some(&Told::ContextLost)
-        {
+        if let Some(Told::ContextLost { left: 0, .. }) = self.told.get(&process) {
             self.told.remove(&process);
         }
     }
 
     /// The process's bytes and images now, if its bytes are more than
     /// they have been.
-    fn add(&mut self, charge: SharedImageCharge) -> Option<(u64, usize)> {
+    fn add(&mut self, charge: &mut SharedImageCharge) -> Option<(u64, usize)> {
+        charge.number = self.numbers.get_next();
+        let charge = *charge;
         let process = self.by_process.entry(charge.process).or_default();
         let bytes = process.bytes_as(charge);
         *bytes = bytes.saturating_add(charge.bytes);
@@ -291,6 +307,11 @@ impl SharedImageUsage {
 
     /// A process with none left is forgotten (one that ended has none).
     fn remove(&mut self, charge: SharedImageCharge) {
+        if let Some(Told::ContextLost { before, left }) = self.told.get_mut(&charge.process)
+            && charge.number < *before
+        {
+            *left = left.saturating_sub(1);
+        }
         if let Some(process) = self.by_process.get_mut(&charge.process) {
             let bytes = process.bytes_as(charge);
             *bytes = bytes.saturating_sub(charge.bytes);
@@ -329,6 +350,9 @@ pub(crate) struct DisplayCore {
     /// The sinks the last frame drawn embedded: a new frame from one of
     /// them is drawn too.
     embedded: HashSet<FrameSinkId>,
+    /// The videos the last frame drawn has, each with the picture it shows
+    /// there: another needs a new draw.
+    videos: HashMap<(FrameSinkId, VideoStreamId), Option<Mailbox>>,
     /// The shared images each client made (`CreateSharedImage`) and hasn't
     /// destroyed, by the client's sink and its own number for each
     /// (Chromium's `SharedImageManager`, by mailbox): a client names its
@@ -364,6 +388,7 @@ impl DisplayCore {
             surfaces: SurfaceManager::default(),
             aggregator: SurfaceAggregator::default(),
             embedded: HashSet::new(),
+            videos: HashMap::new(),
             shared_images: HashMap::new(),
             usage: SharedImageUsage::default(),
             limits: SharedImageLimits::default(),
@@ -545,6 +570,7 @@ impl DisplayCore {
             process,
             bytes: format.texture_bytes(size).unwrap_or(u64::MAX),
             video: matches!(format, SharedImageFormat::I420(_)),
+            number: 0,
         };
         match self.usage.past(charge, &self.limits) {
             None => Ok(charge),
@@ -577,14 +603,14 @@ impl DisplayCore {
         match not_made {
             NotMade::Invalid => TellClient::Nothing,
             NotMade::PastProcessLimit(process) => {
-                if self.usage.tell(process, Told::BadMessage) {
+                if self.usage.tell_bad_message(process) {
                     TellClient::BadMessage(process)
                 } else {
                     TellClient::Nothing
                 }
             }
             NotMade::NoMemory(process) => {
-                if self.usage.tell(process, Told::ContextLost) {
+                if self.usage.tell_context_lost(process) {
                     TellClient::ContextLost
                 } else {
                     TellClient::Nothing
@@ -598,10 +624,11 @@ impl DisplayCore {
         sink: FrameSinkId,
         mailbox: Mailbox,
         image: SharedImageHandle,
-        charge: SharedImageCharge,
+        mut charge: SharedImageCharge,
     ) {
+        let most_yet = self.usage.add(&mut charge);
         self.shared_images.insert((sink, mailbox), (image, charge));
-        if let Some((bytes, images)) = self.usage.add(charge) {
+        if let Some((bytes, images)) = most_yet {
             tracing::debug!(
                 process = charge.process.0,
                 bytes,
@@ -632,7 +659,7 @@ impl DisplayCore {
         }
         match self.shared_images.remove(&(sink, mailbox)) {
             Some((_, charge)) => {
-                self.no_longer_shown(sink, mailbox, charge);
+                self.no_video_shows(sink, mailbox, charge);
                 self.failed(charge, failure)
             }
             None => TellClient::Nothing,
@@ -665,52 +692,57 @@ impl DisplayCore {
     pub(crate) fn destroy_shared_image(&mut self, sink: FrameSinkId, mailbox: Mailbox) {
         if let Some((_, charge)) = self.shared_images.remove(&(sink, mailbox)) {
             self.usage.remove(charge);
-            self.no_longer_shown(sink, mailbox, charge);
+            self.no_video_shows(sink, mailbox, charge);
         }
         if let Some(&process) = self.frame_sinks.get(&sink) {
             self.usage.destroyed(process);
         }
     }
 
-    /// `mailbox`, counted as `charge`, is the client's no more: a video
-    /// that shows it shows nothing. (A frame holds the tiles it draws; a
-    /// stream only says which image is its picture, so that every picture
-    /// of a video there is on the GPU is one its client is counted for.)
-    fn no_longer_shown(&mut self, sink: FrameSinkId, mailbox: Mailbox, charge: SharedImageCharge) {
-        if !charge.video {
-            return;
-        }
-        for stream in self.surfaces.videos.image_gone(sink, mailbox) {
-            self.redraw_for_video(sink, stream);
+    /// `mailbox`, counted as `charge`, is the client's no more: no video of
+    /// its shows it, or comes to it.
+    fn no_video_shows(&mut self, sink: FrameSinkId, mailbox: Mailbox, charge: SharedImageCharge) {
+        if charge.video {
+            self.surfaces.videos.image_gone(sink, mailbox);
         }
     }
 
-    /// The client's `SetVideoFrame`: what it is told of it (its process is
-    /// ended for a video more than a client has:
-    /// `protocol::viz::MAX_VIDEO_STREAMS`).
-    pub(crate) fn set_video_frame(
+    /// The client's `SetVideoFrames`, as the display's next refresh is at
+    /// `seen`: what it is told of it (its process is ended for a video more
+    /// than a client has: `protocol::viz::MAX_VIDEO_STREAMS`).
+    pub(crate) fn set_video_frames(
         &mut self,
         sink: FrameSinkId,
         stream: VideoStreamId,
-        image: Option<Mailbox>,
+        frames: &[VideoFrame],
+        seen: TimeTicks,
     ) -> TellClient {
         let Some(&process) = self.frame_sinks.get(&sink) else {
             tracing::debug!(?sink, "viz: no video for a sink it doesn't know");
             return TellClient::Nothing;
         };
-        let picture = match image {
-            None => None,
-            Some(mailbox) => match self.shared_images.get(&(sink, mailbox)) {
-                Some((image, charge)) if charge.video => Some((mailbox, image.clone())),
-                // One of a lost GPU, one not made, or a tile: the video
-                // keeps showing what it does.
+        let images = &self.shared_images;
+        let next = frames.iter().filter_map(|frame| {
+            let mailbox = frame.image;
+            match images.get(&(sink, mailbox)) {
+                Some((image, charge)) if charge.video => Some(Picture {
+                    mailbox,
+                    image: image.clone(),
+                    show_at: frame.show_at,
+                }),
+                // One of a lost GPU, one not made, or a tile.
                 _ => {
                     tracing::debug!(?sink, ?stream, ?mailbox, "viz: no such picture of a video");
-                    return TellClient::Nothing;
+                    None
                 }
-            },
-        };
-        if self.surfaces.videos.set(sink, stream, picture).is_err() {
+            }
+        });
+        if self
+            .surfaces
+            .videos
+            .set_next(sink, stream, next, seen)
+            .is_err()
+        {
             tracing::error!(
                 ?sink,
                 ?process,
@@ -718,16 +750,69 @@ impl DisplayCore {
             );
             return self.refuse(NotMade::PastProcessLimit(process));
         }
-        self.redraw_for_video(sink, stream);
         TellClient::Nothing
     }
 
-    /// What `stream` shows changed: drawn again if the last frame drawn
-    /// has it.
-    fn redraw_for_video(&mut self, sink: FrameSinkId, stream: VideoStreamId) {
-        if self.aggregator.draws_video(sink, stream) {
-            self.needs_draw = true;
+    /// The client's `RemoveVideo`.
+    pub(crate) fn remove_video(&mut self, sink: FrameSinkId, stream: VideoStreamId) {
+        self.surfaces.videos.remove(sink, stream);
+    }
+
+    /// The display refreshes next at `seen`: whether a video on the screen
+    /// is to show another picture then than it does, or none.
+    pub(crate) fn pick_video_frames(&mut self, seen: TimeTicks) -> bool {
+        self.surfaces.videos.pick(seen);
+        self.videos_changed()
+    }
+
+    /// Whether a video on the screen shows another picture than the last
+    /// frame drawn has of it, or none any more.
+    fn videos_changed(&self) -> bool {
+        self.videos
+            .iter()
+            .any(|(&video, &drawn)| self.shown_in(video) != drawn)
+    }
+
+    /// Whether a video on the screen has another picture to show as the
+    /// display refreshes, now or later: the display's ticks are wanted.
+    pub(crate) fn awaits_video_frame(&self) -> bool {
+        let videos = &self.surfaces.videos;
+        self.videos
+            .keys()
+            .any(|&(sink, stream)| videos.has_next(sink, stream))
+            || self.videos_changed()
+    }
+
+    fn shown_in(&self, (sink, stream): (FrameSinkId, VideoStreamId)) -> Option<Mailbox> {
+        let picture = self.surfaces.videos.shown(sink, stream)?;
+        Some(picture.mailbox)
+    }
+
+    /// The frame just made, seen at `seen`, is drawn: what each client is
+    /// told its videos show in it that they didn't in the last.
+    fn videos_drawn(&mut self, seen: TimeTicks) -> Vec<(FrameSinkId, VideoFramesShown)> {
+        let drawn: HashMap<_, _> = self
+            .aggregator
+            .videos()
+            .map(|video| (video, self.shown_in(video)))
+            .collect();
+        let mut told: HashMap<FrameSinkId, Vec<ShownVideoFrame>> = HashMap::new();
+        for (&(sink, stream), &shown) in &drawn {
+            if let Some(image) = shown
+                && self.videos.get(&(sink, stream)) != Some(&shown)
+            {
+                let frames = told.entry(sink).or_default();
+                frames.push(ShownVideoFrame { stream, image });
+            }
         }
+        self.videos = drawn;
+        told.into_iter()
+            .filter_map(|(sink, frames)| {
+                // No more than a client's streams with a picture are.
+                let frames = BoundedVec::try_new(frames).ok()?;
+                Some((sink, VideoFramesShown { frames, at: seen }))
+            })
+            .collect()
     }
 
     pub(crate) fn shared_image_count(&self, sink: FrameSinkId) -> usize {
@@ -809,23 +894,36 @@ impl DisplayCore {
     }
 
     /// Aggregates the current surface tree into an owned snapshot for
-    /// `CrGpuMain`, returning `None` if nothing is drawable or the draw is
-    /// deferred while a resized root waits on its activation deadline.
-    pub(crate) fn aggregate_owned(&mut self) -> Option<OwnedAggregatedFrame> {
+    /// `CrGpuMain`, each video in it with its picture for the display's
+    /// next refresh, at `seen`, returning `None` if nothing is drawable or
+    /// the draw is deferred while a resized root waits on its activation
+    /// deadline.
+    pub(crate) fn aggregate_owned(&mut self, seen: TimeTicks) -> Option<OwnedAggregatedFrame> {
         if self.should_defer_root_resize() {
             self.needs_draw = false;
             return None;
         }
         self.needs_draw = false;
         let _span = trace_event::trace_event!("Display::Aggregate");
+        self.surfaces.videos.pick(seen);
         let frame = self
             .aggregator
-            .aggregate(&self.surfaces, self.root_frame_sink)?;
-        Some(frame.into_owned())
+            .aggregate(&self.surfaces, self.root_frame_sink);
+        if frame.is_none() {
+            self.videos.clear();
+        }
+        Some(frame?.into_owned())
     }
 
-    pub(crate) fn finish_draw(&mut self, embedded: HashSet<FrameSinkId>) {
+    /// The frame just made, to be seen at `seen`, goes to the screen: what
+    /// each client is told its videos show since.
+    pub(crate) fn finish_draw(
+        &mut self,
+        embedded: HashSet<FrameSinkId>,
+        seen: TimeTicks,
+    ) -> Vec<(FrameSinkId, VideoFramesShown)> {
         self.embedded = embedded;
+        let videos_shown = self.videos_drawn(seen);
         self.update_hit_test();
         if tracing::enabled!(tracing::Level::DEBUG) {
             let sinks = std::iter::once(self.root_frame_sink).chain(self.embedded.iter().copied());
@@ -840,6 +938,7 @@ impl DisplayCore {
                 }
             }
         }
+        videos_shown
     }
 
     pub(crate) fn update_hit_test(&mut self) {
@@ -870,6 +969,12 @@ pub struct Display<R: DirectRenderer> {
     /// The answers to copy requests drawn for, till the driver takes them
     /// ([`Self::take_copy_results`]).
     copy_results: Vec<(CopyOutputRequestId, Option<CopyOutputResult>)>,
+    /// When its output refreshes: nothing says, so 60 times a second from
+    /// when it was made.
+    refresh: Refresh,
+    /// What clients are to be told of their videos, till the driver takes
+    /// it ([`Self::take_videos_shown`]).
+    videos_shown: Vec<(FrameSinkId, VideoFramesShown)>,
 }
 
 impl<R: DirectRenderer> Display<R> {
@@ -882,6 +987,8 @@ impl<R: DirectRenderer> Display<R> {
             renderer,
             shared_images_made: false,
             copy_results: Vec::new(),
+            refresh: Refresh::new(TimeTicks::now(), DEFAULT_VSYNC_INTERVAL),
+            videos_shown: Vec::new(),
         }
     }
 
@@ -1010,16 +1117,50 @@ impl<R: DirectRenderer> Display<R> {
         self.core.destroy_shared_image(sink, mailbox);
     }
 
-    /// `sink`'s `SetVideoFrame`: its video `stream` shows `image`, a
-    /// video's picture it made, wherever its frames have it. What the
-    /// client is to be told of it.
-    pub fn set_video_frame(
+    /// `sink`'s `SetVideoFrames`: its video `stream` shows `frames`,
+    /// videos' pictures it made, as their times come, wherever its frames
+    /// have it. What the client is to be told of it. Whoever drives the
+    /// display calls [`Self::tick_videos`] as each comes
+    /// ([`Self::next_video_tick`]).
+    pub fn set_video_frames(
         &mut self,
         sink: FrameSinkId,
         stream: VideoStreamId,
-        image: Option<Mailbox>,
+        frames: &[VideoFrame],
     ) -> TellClient {
-        self.core.set_video_frame(sink, stream, image)
+        let seen = self.refresh.after(TimeTicks::now());
+        self.core.set_video_frames(sink, stream, frames, seen)
+    }
+
+    /// `sink`'s `RemoveVideo`: its video `stream` shows nothing.
+    pub fn remove_video(&mut self, sink: FrameSinkId, stream: VideoStreamId) {
+        self.core.remove_video(sink, stream);
+    }
+
+    /// How long until the output's next refresh, if a video in the last
+    /// frame drawn has another picture to show then or later.
+    pub fn next_video_tick(&self) -> Option<Duration> {
+        let now = TimeTicks::now();
+        self.core
+            .awaits_video_frame()
+            .then(|| self.refresh.after(now).saturating_since(now))
+    }
+
+    /// The output refreshes: it is to be drawn for the next refresh if a
+    /// video in the last frame drawn shows another picture then.
+    pub fn tick_videos(&mut self) {
+        let seen = self.refresh.after(TimeTicks::now());
+        if self.core.pick_video_frames(seen) {
+            self.core.set_needs_draw();
+        }
+    }
+
+    /// What each client is to be told of the pictures its videos show since
+    /// the frames drawn since last asked. Whoever drives the display tells
+    /// them (`CompositorFrameSinkClientMsg::VideoFramesShown`), as Viz's
+    /// thread does.
+    pub fn take_videos_shown(&mut self) -> Vec<(FrameSinkId, VideoFramesShown)> {
+        std::mem::take(&mut self.videos_shown)
     }
 
     /// After a batch of messages: what the shared images made in it were
@@ -1121,6 +1262,8 @@ impl<R: DirectRenderer> Display<R> {
         }
         self.core.needs_draw = false;
         let _span = trace_event::trace_event!("Display::DrawAndSwap");
+        let seen = self.refresh.after(TimeTicks::now());
+        self.core.surfaces.videos.pick(seen);
         match self
             .core
             .aggregator
@@ -1131,22 +1274,25 @@ impl<R: DirectRenderer> Display<R> {
                     self.renderer.draw_frame(&frame);
                 } else {
                     let copy = match self.renderer.draw_frame_and_copy(&frame) {
-                        Ok(copy) => Some(copy),
-                        Err(CopyFailure::Unsupported) => None,
-                        Err(CopyFailure::NotDrawn) => {
-                            self.core.embedded = frame.embedded;
-                            self.core.update_hit_test();
-                            return true;
-                        }
+                        Ok(copy) => Some(Some(copy)),
+                        Err(CopyFailure::Unsupported) => Some(None),
+                        // The requests wait for the next frame.
+                        Err(CopyFailure::NotDrawn) => None,
                     };
-                    let answered = self.core.copy_requests.drain(..);
-                    self.copy_results
-                        .extend(answered.map(|request| (request, copy.clone())));
+                    if let Some(copy) = copy {
+                        let answered = self.core.copy_requests.drain(..);
+                        self.copy_results
+                            .extend(answered.map(|request| (request, copy.clone())));
+                    }
                 }
-                self.core.finish_draw(frame.embedded);
+                let shown = self.core.finish_draw(frame.embedded, seen);
+                self.videos_shown.extend(shown);
                 true
             }
-            None => false,
+            None => {
+                self.core.videos.clear();
+                false
+            }
         }
     }
 
@@ -2077,11 +2223,20 @@ mod tests {
         assert_eq!(display.shared_image_count(TAB), 2);
     }
 
+    /// `image` of a video's, to show from now on.
+    fn from_now(image: u64) -> VideoFrame {
+        VideoFrame {
+            image: Mailbox(image),
+            show_at: TimeTicks::now(),
+        }
+    }
+
     /// A video shows a picture its own client made, till it is told
-    /// another, or none, or its client lets the picture go: a stream holds
-    /// none that isn't counted. Told of an image that is no picture of its
-    /// client's, it shows what it did. It is drawn again when what it
-    /// shows changes, if the frame drawn last has it, and not else.
+    /// another, or is gone, or its client lets the picture go: a stream
+    /// holds none that isn't counted. Told of an image that is no picture
+    /// of its client's, or of none, it shows what it did. It is drawn again
+    /// when what it shows changes, if the frame drawn last has it, and not
+    /// else.
     #[test]
     fn a_video_shows_what_its_client_says_and_has() {
         let mut display = Display::new(Images::default(), ROOT);
@@ -2094,29 +2249,43 @@ mod tests {
         make_picture(&mut display, TAB, 14);
         display.submit_compositor_frame(ROOT, LocalSurfaceId::default(), frame_of_videos(&[1, 2]));
         display.draw_and_swap();
-        let mut told = |stream, mailbox: Option<u64>, shown: Option<&[u32]>| {
+        let mut told = |stream, mailboxes: &[u64], shown: Option<&[u32]>| {
             assert!(!display.needs_draw());
-            let tell = display.set_video_frame(ROOT, VideoStreamId(stream), mailbox.map(Mailbox));
+            let next: Vec<_> = mailboxes.iter().copied().map(from_now).collect();
+            let tell = display.set_video_frames(ROOT, VideoStreamId(stream), &next);
             assert_eq!(tell, TellClient::Nothing);
-            let what = format!("{stream} told {mailbox:?}");
+            let what = format!("{stream} told {mailboxes:?}");
+            assert!(!display.needs_draw(), "{what}: at the next refresh");
+            assert!(shown.is_none() || display.next_video_tick().is_some());
+            display.tick_videos();
             assert_eq!(display.needs_draw(), shown.is_some(), "{what}");
             if let Some(shown) = shown {
                 display.draw_and_swap();
                 assert_eq!(display.renderer().videos.last().unwrap(), shown, "{what}");
             }
         };
-        told(1, Some(11), Some(&[1]));
-        told(2, Some(12), Some(&[1, 2]));
+        told(1, &[11], Some(&[1]));
+        told(2, &[12], Some(&[1, 2]));
         // One picture of two videos.
-        told(2, Some(11), Some(&[1, 1]));
-        told(1, Some(12), Some(&[1, 2]));
-        // Not there, a tile, and another client's.
+        told(2, &[11], Some(&[1, 1]));
+        told(1, &[11, 12], Some(&[1, 2]));
+        // Not there, a tile, and another client's; none at all.
         for none in [10, 13, 14] {
-            told(1, Some(none), None);
+            told(1, &[none], None);
         }
+        told(1, &[], None);
         // A video no frame has, which is there once one has.
-        told(3, Some(11), None);
-        told(1, None, Some(&[1]));
+        told(3, &[11], None);
+        assert_eq!(display.next_video_tick(), None);
+        display.remove_video(TAB, VideoStreamId(1));
+        display.tick_videos();
+        assert!(!display.needs_draw(), "another client's");
+        display.remove_video(ROOT, VideoStreamId(1));
+        assert!(display.next_video_tick().is_some());
+        display.tick_videos();
+        assert!(display.needs_draw());
+        display.draw_and_swap();
+        assert_eq!(display.renderer().videos.last().unwrap(), &[1]);
         display.submit_compositor_frame(ROOT, LocalSurfaceId::default(), frame_of_videos(&[3, 1]));
         display.draw_and_swap();
         assert_eq!(display.renderer().videos.last().unwrap(), &[1]);
@@ -2125,8 +2294,11 @@ mod tests {
         assert!(!display.needs_draw());
         display.destroy_shared_image(ROOT, Mailbox(12));
         display.destroy_shared_image(ROOT, Mailbox(13));
+        display.tick_videos();
         assert!(!display.needs_draw());
         display.destroy_shared_image(ROOT, Mailbox(11));
+        assert!(display.next_video_tick().is_some());
+        display.tick_videos();
         assert!(display.needs_draw());
         assert!(display.renderer().made[0].upgrade().is_none());
         display.draw_and_swap();
@@ -2136,17 +2308,128 @@ mod tests {
         // number has none.
         let page = || frame_of_videos(&[1]);
         display.register_frame_sink_hierarchy(ROOT, TAB);
-        let told = display.set_video_frame(TAB, VideoStreamId(1), Some(Mailbox(14)));
+        let told = display.set_video_frames(TAB, VideoStreamId(1), &[from_now(14)]);
         assert_eq!(told, TellClient::Nothing);
         assert!(display.renderer().made[3].upgrade().is_some());
         display.remove_frame_sink(TAB);
         assert!(display.renderer().made[3].upgrade().is_none());
         display.add_frame_sink(TAB, ChildProcessId(1));
         display.submit_compositor_frame(TAB, LocalSurfaceId::default(), page());
-        assert!(display.core.surfaces.videos_of(TAB).is_empty());
+        assert!(display.core.surfaces.videos.of(TAB).is_empty());
         // One it doesn't know has none.
-        let told = display.set_video_frame(OTHER, VideoStreamId(1), None);
+        let told = display.set_video_frames(OTHER, VideoStreamId(1), &[]);
         assert_eq!(told, TellClient::Nothing);
+    }
+
+    /// A client is told of each of its videos that shows another picture
+    /// than in the frame drawn before: once, all of a frame's in one, only
+    /// those the frame has, and when it is seen. Those of one that shows
+    /// nothing any more aren't, nor is a picture no frame showed. One back
+    /// on the screen is told of again.
+    #[test]
+    fn a_client_is_told_what_its_videos_show_as_it_changes() {
+        let start = TimeTicks::now();
+        let refresh = Duration::from_millis(10);
+        let at = |n: u32| start.checked_add(refresh * n).unwrap();
+        let mut display = Display::new(Images::default(), ROOT);
+        display.add_frame_sink(ROOT, ChildProcessId::BROWSER);
+        display.add_frame_sink(TAB, ChildProcessId(1));
+        display.register_frame_sink_hierarchy(ROOT, TAB);
+        for mailbox in 1..=5 {
+            make_picture(&mut display, ROOT, mailbox);
+        }
+        let submit = |display: &mut Display<Images>, streams: &[u64]| {
+            let id = LocalSurfaceId::default();
+            display.submit_compositor_frame(ROOT, id, frame_of_videos(streams));
+        };
+        let core = |display: &mut Display<Images>, seen| {
+            let frame = display.core.aggregate_owned(seen).unwrap();
+            let mut told = display.core.finish_draw(frame.embedded.clone(), seen);
+            assert!(told.len() <= 1, "one client's, together");
+            let (sink, shown) = told.pop()?;
+            assert_eq!((sink, shown.at), (ROOT, seen));
+            let mut frames: Vec<_> = shown
+                .frames
+                .iter()
+                .map(|shown| (shown.stream.0, shown.image.0))
+                .collect();
+            frames.sort_unstable();
+            Some(frames)
+        };
+        let next = |display: &mut Display<Images>, stream, frames: &[(u64, u32)], seen| {
+            let frames: Vec<_> = frames
+                .iter()
+                .map(|&(image, n)| VideoFrame {
+                    image: Mailbox(image),
+                    show_at: at(n),
+                })
+                .collect();
+            let stream = VideoStreamId(stream);
+            let told = display.core.set_video_frames(ROOT, stream, &frames, seen);
+            assert_eq!(told, TellClient::Nothing);
+        };
+        submit(&mut display, &[1, 2, 4]);
+        next(&mut display, 1, &[(1, 1), (2, 2), (3, 4)], at(1));
+        next(&mut display, 2, &[(4, 1)], at(1));
+        next(&mut display, 3, &[(5, 1)], at(1));
+        assert_eq!(core(&mut display, at(1)), Some(vec![(1, 1), (2, 4)]));
+        assert_eq!(core(&mut display, at(1)), None, "the same");
+        assert!(display.core.pick_video_frames(at(2)));
+        assert_eq!(core(&mut display, at(2)), Some(vec![(1, 2)]));
+        assert!(!display.core.pick_video_frames(at(3)));
+        assert!(display.core.awaits_video_frame(), "the third");
+        assert_eq!(core(&mut display, at(3)), None);
+        // Off the screen, and back on it.
+        submit(&mut display, &[1]);
+        assert_eq!(core(&mut display, at(3)), None);
+        submit(&mut display, &[1, 2, 3]);
+        assert_eq!(
+            core(&mut display, at(4)),
+            Some(vec![(1, 3), (2, 4), (3, 5)])
+        );
+        assert!(!display.core.awaits_video_frame());
+        display.core.destroy_shared_image(ROOT, Mailbox(3));
+        assert!(display.core.pick_video_frames(at(5)));
+        assert_eq!(core(&mut display, at(5)), None, "shows nothing");
+        assert!(!display.core.pick_video_frames(at(6)));
+        // No frame of the root's, and none of its videos.
+        next(&mut display, 1, &[(1, 9)], at(6));
+        assert!(display.core.awaits_video_frame());
+        display.core.remove_frame_sink(ROOT);
+        assert!(display.core.aggregate_owned(at(6)).is_none());
+        assert!(!display.core.awaits_video_frame());
+    }
+
+    /// The display a test or headless drives says when it is to be ticked
+    /// for its videos, and what their clients are to be told, once.
+    #[test]
+    fn a_driven_display_ticks_for_its_videos_and_keeps_what_they_showed() {
+        let mut display = Display::new(Images::default(), ROOT);
+        display.add_frame_sink(ROOT, ChildProcessId::BROWSER);
+        make_picture(&mut display, ROOT, 1);
+        display.submit_compositor_frame(ROOT, LocalSurfaceId::default(), frame_of_videos(&[1]));
+        display.draw_and_swap();
+        assert_eq!(display.next_video_tick(), None);
+        let before = TimeTicks::now();
+        let later = VideoFrame {
+            image: Mailbox(1),
+            show_at: before.checked_add(Duration::from_secs(3600)).unwrap(),
+        };
+        display.set_video_frames(ROOT, VideoStreamId(1), &[later]);
+        assert!(display.next_video_tick().unwrap() <= DEFAULT_VSYNC_INTERVAL);
+        display.tick_videos();
+        assert!(!display.needs_draw(), "not yet");
+        display.set_video_frames(ROOT, VideoStreamId(1), &[from_now(1)]);
+        display.tick_videos();
+        display.draw_and_swap();
+        let told = display.take_videos_shown();
+        let [(ROOT, shown)] = &told[..] else {
+            panic!("{told:?}");
+        };
+        assert_eq!(shown.frames.len(), 1);
+        assert!(shown.at > before);
+        assert!(display.take_videos_shown().is_empty());
+        assert_eq!(display.next_video_tick(), None);
     }
 
     /// The GPU makes no picture of what it was given: the video told to
@@ -2156,7 +2439,7 @@ mod tests {
         let mut display = Display::new(Images::default(), ROOT);
         display.add_frame_sink(ROOT, ChildProcessId::BROWSER);
         make_picture(&mut display, ROOT, 1);
-        display.set_video_frame(ROOT, VideoStreamId(1), Some(Mailbox(1)));
+        display.set_video_frames(ROOT, VideoStreamId(1), &[from_now(1)]);
         display.submit_compositor_frame(ROOT, LocalSurfaceId::default(), frame_of_videos(&[1]));
         display.draw_and_swap();
         assert_eq!(display.renderer().videos, [vec![1]]);
@@ -2167,6 +2450,7 @@ mod tests {
             SharedImageFailure::OutOfMemory,
         );
         assert_eq!(told, TellClient::ContextLost);
+        display.tick_videos();
         assert!(display.needs_draw());
         display.draw_and_swap();
         assert_eq!(display.renderer().videos, [vec![1], vec![]]);
@@ -2186,20 +2470,24 @@ mod tests {
         make_picture(&mut display, TAB, 2);
         make_picture(&mut display, SUBFRAME, 1);
         let most = u64::try_from(MAX_VIDEO_STREAMS).unwrap();
-        let mut set = |sink, stream, mailbox: Option<u64>| {
-            display.set_video_frame(sink, VideoStreamId(stream), mailbox.map(Mailbox))
+        let mut set = |sink, stream, mailbox: u64| {
+            display.set_video_frames(sink, VideoStreamId(stream), &[from_now(mailbox)])
         };
         for stream in 0..most {
-            assert_eq!(set(TAB, stream, Some(1)), TellClient::Nothing);
+            assert_eq!(set(TAB, stream, 1), TellClient::Nothing);
         }
-        assert_eq!(set(TAB, 5, Some(2)), TellClient::Nothing, "one it has");
-        assert_eq!(set(SUBFRAME, most, Some(1)), TellClient::Nothing);
-        assert_eq!(set(TAB, 5, None), TellClient::Nothing);
-        assert_eq!(set(TAB, most, Some(1)), TellClient::Nothing, "its room");
+        assert_eq!(set(TAB, 5, 2), TellClient::Nothing, "one it has");
+        assert_eq!(set(SUBFRAME, most, 1), TellClient::Nothing);
+        assert_eq!(set(TAB, most, 9), TellClient::Nothing, "of no picture");
+        display.remove_video(TAB, VideoStreamId(5));
+        let mut set = |sink, stream, mailbox: u64| {
+            display.set_video_frames(sink, VideoStreamId(stream), &[from_now(mailbox)])
+        };
+        assert_eq!(set(TAB, most, 1), TellClient::Nothing, "its room");
         let bad = TellClient::BadMessage(ChildProcessId(1));
-        assert_eq!(set(TAB, 5, Some(1)), bad);
+        assert_eq!(set(TAB, 5, 1), bad);
         assert_eq!(
-            display.core.surfaces.videos_of(TAB).len(),
+            display.core.surfaces.videos.of(TAB).len(),
             MAX_VIDEO_STREAMS
         );
     }
@@ -2289,6 +2577,24 @@ mod tests {
             TellClient::ContextLost,
             "answered"
         );
+        // Its images of before are gone though it has made another since:
+        // its videos and its tiles go each on their own.
+        let bytes = 64;
+        display.set_shared_image_limits(SharedImageLimits {
+            bytes_per_client: 1000,
+            video_bytes_per_client: 0,
+            images_per_client: 100,
+            bytes,
+        });
+        assert_eq!(made(&mut display, TAB, 8), TellClient::Nothing);
+        assert_eq!(made(&mut display, TAB, 9), TellClient::Nothing, "stands");
+        display.destroy_shared_image(TAB, Mailbox(8));
+        assert_eq!(made(&mut display, TAB, 10), TellClient::Nothing);
+        assert_eq!(made(&mut display, TAB, 11), TellClient::Nothing, "stands");
+        display.destroy_shared_image(TAB, Mailbox(5));
+        assert_eq!(made(&mut display, TAB, 12), TellClient::Nothing);
+        assert_eq!(made(&mut display, TAB, 13), TellClient::ContextLost);
+        display.destroy_shared_image(TAB, Mailbox(12));
         // One of its sinks gone, the other's is what it was told.
         display.remove_frame_sink(SUBFRAME);
         assert_eq!(

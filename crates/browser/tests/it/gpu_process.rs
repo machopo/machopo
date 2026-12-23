@@ -15,15 +15,16 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use gfx::{Color, RectF, Size};
 use ipc::endpoint::{self, Handler, IoLoop, Received};
 use ipc::platform::Channel;
+use protocol::BoundedVec;
 use protocol::gpu_channel::{self, GpuOutput, to_browser};
 use protocol::viz::{
     AggregatedHitTestRegion, ChildProcessId, CompositorFrame, CompositorFrameMetadata,
     CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, CompositorFrameSinkSender,
     CompositorRenderPass, CopyOutputResult, DrawQuad, FrameSinkClient, FrameSinkId, HitTestFlags,
     I420Layout, LocalSurfaceId, MAX_AGGREGATED_HIT_TEST_REGIONS, Mailbox, Material, RenderPassId,
-    ResourceFormat, ResourceId, SharedImage, SharedImageFormat, SharedQuadState,
-    TransferableResource, VideoStreamId, VizHostMsg, VizInit, VizMsg, YuvColorSpace, YuvMatrix,
-    YuvRange,
+    ResourceFormat, ResourceId, SharedImage, SharedImageFormat, SharedQuadState, ShownVideoFrame,
+    TransferableResource, VideoFrame, VideoStreamId, VizHostMsg, VizInit, VizMsg, YuvColorSpace,
+    YuvMatrix, YuvRange,
 };
 
 use crate::navigation::TIMEOUT;
@@ -421,7 +422,8 @@ fn viz_in_a_gpu_process_draws_a_clients_frames() {
     assert_eq!(drawn.pixels[..], blue[..]);
 
     // A video: its pictures cross as a tile's do, in the regions that are
-    // theirs, and the one it shows changes with no new frame.
+    // theirs, and the one it shows changes with no new frame, as its
+    // client hears.
     let color_space = YuvColorSpace {
         matrix: YuvMatrix::Bt709,
         range: YuvRange::Full,
@@ -444,11 +446,24 @@ fn viz_in_a_gpu_process_draws_a_clients_frames() {
         );
     };
     let show = |image| {
-        sink.send(CompositorFrameSinkMsg::SetVideoFrame {
-            stream: VideoStreamId(3),
+        let stream = VideoStreamId(3);
+        let next = VideoFrame {
             image,
+            show_at: ipc::TimeTicks::now(),
+        };
+        sink.send(CompositorFrameSinkMsg::SetVideoFrames {
+            stream,
+            frames: BoundedVec::try_new(vec![next]).unwrap(),
         })
         .unwrap();
+        let told = told_client.recv_timeout(TIMEOUT).expect("it is shown");
+        let CompositorFrameSinkClientMsg::VideoFramesShown(shown) = told else {
+            panic!("{told:?}");
+        };
+        assert_eq!(shown.frames.as_slice(), [ShownVideoFrame { stream, image }]);
+        // The clock both processes read.
+        let ahead = shown.at.saturating_since(next.show_at);
+        assert!(!ahead.is_zero() && ahead < TIMEOUT, "{ahead:?}");
     };
     let video = Material::Video {
         stream: VideoStreamId(3),
@@ -461,7 +476,7 @@ fn viz_in_a_gpu_process_draws_a_clients_frames() {
     .unwrap();
     for (mailbox, luma) in [(2, 200), (3, 50)] {
         gray(mailbox, luma);
-        show(Some(Mailbox(mailbox)));
+        show(Mailbox(mailbox));
         let drawn = copy(&mut host, &from_viz).expect("a copy");
         for pixel in drawn.pixels.chunks(4) {
             let near = |channel: &u8| channel.abs_diff(luma) <= 2;

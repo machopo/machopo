@@ -19,14 +19,11 @@ base.workspace = true
 bytes.workspace = true
 gfx.workspace = true
 compositor_paint.workspace = true
+# The clock a video's player and Viz, in their processes, read alike.
+ipc.workspace = true
 raster.workspace = true
 protocol.workspace = true
 tracing.workspace = true
 trace_event.workspace = true
 crossbeam-channel.workspace = true
 rayon.workspace = true
-
-[dev-dependencies]
-# Pixels in a region of shared memory with no channel under it, for the
-# tests of what draws in one and what reads one.
-ipc.workspace = true

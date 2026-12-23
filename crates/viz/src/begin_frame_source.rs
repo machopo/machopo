@@ -28,6 +28,8 @@ struct Client {
 #[derive(Clone, Copy)]
 struct Pending {
     sent: Instant,
+    /// The `BeginFrame`'s number.
+    sequence: u64,
     /// It has been told of as unanswered ([`BeginFrameSource::take_unanswered`]).
     told: bool,
 }
@@ -80,7 +82,8 @@ impl BeginFrameSource {
             }
             CompositorFrameSinkMsg::CreateSharedImage { .. }
             | CompositorFrameSinkMsg::DestroySharedImage { .. }
-            | CompositorFrameSinkMsg::SetVideoFrame { .. } => {}
+            | CompositorFrameSinkMsg::SetVideoFrames { .. }
+            | CompositorFrameSinkMsg::RemoveVideo { .. } => {}
         }
     }
 
@@ -102,6 +105,16 @@ impl BeginFrameSource {
     /// Whether a client is still working on a `BeginFrame`.
     pub fn is_pending(&self) -> bool {
         self.clients.values().any(|c| c.pending.is_some())
+    }
+
+    /// Whether a client is still working on the last `BeginFrame` sent, not
+    /// one before it: one that is behind by more isn't waited for.
+    pub(crate) fn is_last_pending(&self) -> bool {
+        self.clients.values().any(|c| {
+            c.pending.is_some_and(|pending| {
+                pending.sequence.checked_add(1) == Some(self.sequence.peek())
+            })
+        })
     }
 
     /// When a client's `BeginFrame` not yet told of will have gone
@@ -163,6 +176,7 @@ impl BeginFrameSource {
             (client.send)(args);
             client.pending = Some(Pending {
                 sent: now,
+                sequence: args.sequence,
                 told: false,
             });
             sent = sent.saturating_add(1);
@@ -193,6 +207,7 @@ mod tests {
         let mut source = BeginFrameSource::new();
         source.add_client(sink(1), Box::new(move |args| tx.send(args).unwrap()));
         assert!(!source.wants_begin_frame(), "nobody asked");
+        assert!(!source.is_last_pending());
 
         source.did_receive(sink(1), &CompositorFrameSinkMsg::SetNeedsBeginFrame(true));
         assert!(source.wants_begin_frame());
@@ -270,9 +285,12 @@ mod tests {
             "no other went to sink 2"
         );
 
+        assert!(source.is_last_pending(), "sink 1's");
+        source.did_receive(sink(1), &CompositorFrameSinkMsg::DidNotProduceFrame);
+        assert!(source.is_pending() && !source.is_last_pending());
+
         // An answer and the next BeginFrame start it over.
         source.did_receive(sink(2), &CompositorFrameSinkMsg::DidNotProduceFrame);
-        source.did_receive(sink(1), &CompositorFrameSinkMsg::DidNotProduceFrame);
         assert_eq!(source.issue(32.0), 2);
         assert!(source.next_unanswered(LIMIT).is_some());
         // A sink that goes holds up nothing.

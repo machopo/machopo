@@ -3,7 +3,7 @@
 //! renderer process.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -13,12 +13,14 @@ use protocol::LocalFrameToken;
 use protocol::control_channel::{BrowserSender, ChannelLink, SendError, send_over, to_renderer};
 use protocol::message_name::Named;
 use protocol::renderer::{CompositorMsg, Routed};
-use protocol::viz::{CompositorFrameSinkClientMsg, FrameSinkId};
+use protocol::viz::{CompositorFrameSinkClientMsg, FrameSinkId, VideoFramesShown};
 
 use crate::begin_frame_observers::{BeginFrameRegistrar, ObserverOp};
 use crate::layer_tree_host_impl::{CommitState, TileMemory};
 use crate::proxy_impl::{DecodeKind, NotifyDecodeDone, ProxyImpl, ToMainThread};
-use crate::{LayerTreeFrameSink, LayerTreeHost, LayerTreeSettings, RasterPool, SwapPromise};
+use crate::{
+    LayerTreeFrameSink, LayerTreeHost, LayerTreeSettings, RasterPool, SharedImages, SwapPromise,
+};
 
 /// One task for the compositor thread. Everything it does arrives here, in
 /// the order it was posted, whichever thread posted it.
@@ -67,10 +69,52 @@ pub(crate) enum CompositorTask {
 /// the compositor thread's end.
 pub fn channel() -> (CompositorSender, CompositorReceiver) {
     let (tx, rx) = crossbeam_channel::unbounded();
+    let videos = Arc::new(VideoRoutes::default());
     (
-        CompositorSender(Way::Local(tx.clone())),
-        CompositorReceiver { rx, tx },
+        CompositorSender(Way::Local(tx.clone(), videos.clone())),
+        CompositorReceiver { rx, tx, videos },
     )
+}
+
+/// Which local root's videos what Viz says they show is for. It doesn't go
+/// by the compositor thread's queue, as Viz's other messages do: a player
+/// hears of its video whatever that thread is at. The senders look it up,
+/// from their threads, and the main thread's side of each local root is in
+/// it for as long as it is there: so it is shared, and locked for no longer
+/// than a look.
+#[derive(Default)]
+struct VideoRoutes(Mutex<HashMap<LocalFrameToken, VideoRoute>>);
+
+struct VideoRoute {
+    /// Where the local root's frames go, if Viz names that.
+    sink: Option<FrameSinkId>,
+    images: Arc<SharedImages>,
+}
+
+impl VideoRoutes {
+    fn lock(&self) -> MutexGuard<'_, HashMap<LocalFrameToken, VideoRoute>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn of_root(&self, local_root: Option<LocalFrameToken>) -> Option<Arc<SharedImages>> {
+        Some(self.lock().get(&local_root?)?.images.clone())
+    }
+
+    fn of_sink(&self, sink: FrameSinkId) -> Option<Arc<SharedImages>> {
+        let routes = self.lock();
+        let route = routes.values().find(|route| route.sink == Some(sink))?;
+        Some(route.images.clone())
+    }
+}
+
+/// Viz's `shown` to the players of `images`, on the thread that has it.
+fn tell_players(images: Option<Arc<SharedImages>>, shown: &VideoFramesShown) {
+    let _span = trace_event::trace_event!("Receive", message = "VideoFramesShown");
+    match images {
+        Some(images) => images.video_frames_shown(shown),
+        // Gone since it drew them.
+        None => tracing::debug!("Viz's word of the videos of no local root"),
+    }
 }
 
 /// How Viz and the browser reach a renderer's compositor thread (the
@@ -83,7 +127,7 @@ pub struct CompositorSender(Way);
 
 #[derive(Clone)]
 enum Way {
-    Local(Sender<CompositorTask>),
+    Local(Sender<CompositorTask>, Arc<VideoRoutes>),
     Channel(ChannelLink),
 }
 
@@ -107,35 +151,46 @@ impl CompositorSender {
 
     /// [`send`](Self::send), for the renderer's IO thread: a message the
     /// browser or Viz sent, which has crossed already (its trace has it
-    /// sent once), to the compositor thread.
+    /// sent once), to the compositor thread; what its videos show, to their
+    /// players.
     pub fn deliver(
         &self,
         local_root: Option<LocalFrameToken>,
         msg: CompositorMsg,
     ) -> Result<(), SendError> {
-        let routed = Routed { local_root, msg };
-        match &self.0 {
-            Way::Local(queue) => queue
-                .send(CompositorTask::External(routed))
+        match (&self.0, msg) {
+            (Way::Local(_, videos), CompositorMsg::VideoFramesShown(shown)) => {
+                tell_players(videos.of_root(local_root), &shown);
+                Ok(())
+            }
+            (Way::Local(queue, _), msg) => queue
+                .send(CompositorTask::External(Routed { local_root, msg }))
                 .map_err(|_| SendError::Gone),
-            Way::Channel(link) => send_over(link, to_renderer::COMPOSITOR, &routed),
+            (Way::Channel(link), msg) => {
+                send_over(link, to_renderer::COMPOSITOR, &Routed { local_root, msg })
+            }
         }
     }
 
     /// For the renderer's IO thread: what Viz in a GPU process told the
     /// client of `sink`, to the compositor thread, which finds the local
-    /// root whose frames go there. Only within the renderer's process:
-    /// the browser names a local root ([`deliver`](Self::deliver)).
+    /// root whose frames go there; what its videos show, to their players.
+    /// Only within the renderer's process: the browser names a local root
+    /// ([`deliver`](Self::deliver)).
     pub fn deliver_to_sink(
         &self,
         sink: FrameSinkId,
         msg: CompositorFrameSinkClientMsg,
     ) -> Result<(), SendError> {
-        match &self.0 {
-            Way::Local(queue) => queue
+        match (&self.0, msg) {
+            (Way::Local(_, videos), CompositorFrameSinkClientMsg::VideoFramesShown(shown)) => {
+                tell_players(videos.of_sink(sink), &shown);
+                Ok(())
+            }
+            (Way::Local(queue, _), msg) => queue
                 .send(CompositorTask::FromViz(sink, msg))
                 .map_err(|_| SendError::Gone),
-            Way::Channel(_) => Err(SendError::Refused),
+            (Way::Channel(_), _) => Err(SendError::Refused),
         }
     }
 }
@@ -147,6 +202,8 @@ pub struct CompositorReceiver {
     rx: Receiver<CompositorTask>,
     /// For the main side's `CompositorHandle` and `ProxyMain`s.
     tx: Sender<CompositorTask>,
+    /// For the `ProxyMain`s too.
+    videos: Arc<VideoRoutes>,
 }
 
 impl CompositorReceiver {
@@ -158,10 +215,11 @@ impl CompositorReceiver {
         num_raster_threads: usize,
         num_image_decode_threads: usize,
     ) -> (CompositorHandle, CompositorRunner) {
-        let CompositorReceiver { rx, tx } = self;
+        let CompositorReceiver { rx, tx, videos } = self;
         (
             CompositorHandle {
                 tx,
+                videos,
                 raster_pool: Arc::new(RasterPool::new(num_raster_threads)),
                 image_decode_pool: Arc::new(crate::ImageDecodePool::new(num_image_decode_threads)),
                 next_observer_id: Arc::new(base::AtomicSequenceNumber::<u64>::starting_at(1)),
@@ -180,6 +238,7 @@ impl CompositorReceiver {
 /// posts [`CompositorTask::Exit`] and joins the compositor thread.
 pub struct CompositorHandle {
     tx: Sender<CompositorTask>,
+    videos: Arc<VideoRoutes>,
     raster_pool: Arc<RasterPool>,
     image_decode_pool: Arc<crate::ImageDecodePool>,
     /// Per-compositor observer id counter (never process-global so in-process
@@ -540,6 +599,8 @@ fn dispatch_external(proxy: &mut ProxyImpl, msg: CompositorMsg) {
         CompositorMsg::SharedImagePixelsReturned { mailbox } => {
             proxy.shared_image_pixels_returned(mailbox)
         }
+        // Its players', who were told as it came: none is on the queue.
+        CompositorMsg::VideoFramesShown(_) => {}
     }
 }
 
@@ -550,6 +611,8 @@ fn dispatch_external(proxy: &mut ProxyImpl, msg: CompositorMsg) {
 pub struct ProxyMain {
     local_root: LocalFrameToken,
     to_impl: Sender<CompositorTask>,
+    /// Where its videos' players are to be found, by Viz's messages.
+    videos: Arc<VideoRoutes>,
     /// What the impl side was last told.
     needs_begin_main_frame: bool,
     /// The viewport's offset the last commit carried, CSS px. Moving it
@@ -569,6 +632,8 @@ impl ProxyMain {
 
 impl Drop for ProxyMain {
     fn drop(&mut self) {
+        let route = self.videos.lock().remove(&self.local_root);
+        drop(route);
         self.post(CompositorTask::Shutdown(self.local_root));
     }
 }
@@ -594,9 +659,18 @@ impl LayerTreeHost<ProxyMain> {
         if settings.image_decode_pool.is_none() {
             settings.image_decode_pool = Some(compositor.image_decode_pool());
         }
+        // From before anything of its can be drawn.
+        compositor.videos.lock().insert(
+            local_root,
+            VideoRoute {
+                sink: frame_sink.frame_sink_id(),
+                images: settings.shared_images.clone(),
+            },
+        );
         let proxy = ProxyMain {
             local_root,
             to_impl: compositor.tx.clone(),
+            videos: compositor.videos.clone(),
             needs_begin_main_frame: false,
             committed_scroll_offset: PointF::new(0.0, 0.0),
             visible: true,
@@ -916,6 +990,90 @@ mod tests {
                 "SetNeedsBeginMainFrame(false)"
             ]
         );
+    }
+
+    /// What Viz says a video shows comes to its player though neither the
+    /// compositor thread (which doesn't run here) nor the main one (which
+    /// this is) does anything: from the browser by the local root, and from
+    /// a GPU process by the sink. Once the local root has gone it is no
+    /// one's.
+    #[test]
+    fn a_player_hears_of_its_video_whatever_the_compositor_thread_is_at() {
+        struct Named(FrameSinkId);
+        impl LayerTreeFrameSink for Named {
+            fn submit_compositor_frame(&mut self, _: LocalSurfaceId, _: CompositorFrame) -> bool {
+                true
+            }
+            fn frame_sink_id(&self) -> Option<FrameSinkId> {
+                Some(self.0)
+            }
+        }
+        let (viz, compositor) = channel();
+        let (handle, runner) = compositor.split(1, 0);
+        let roots = [1, 2].map(|n| {
+            let gpu = FakeGpu::default();
+            let (heard, hears) = unbounded();
+            let video = gpu
+                .images
+                .open_video(move |event| heard.send(event).unwrap())
+                .expect("room for one");
+            let sink = FrameSinkId {
+                client_id: 1,
+                sink_id: n,
+            };
+            let host = LayerTreeHost::new_threaded(
+                token(n as u8),
+                LayerTreeSettings {
+                    shared_images: gpu.images.clone(),
+                    ..LayerTreeSettings::default()
+                },
+                Box::new(Named(sink)),
+                &handle,
+                |_| {},
+                unbounded().0.into(),
+            );
+            (host, video, sink, hears)
+        });
+        runner.rx.try_iter().for_each(drop);
+        let at = ipc::TimeTicks::now();
+        // Both videos have the same number, each among its compositor's.
+        let stream = roots[0].1.id();
+        assert_eq!(roots[1].1.id(), stream);
+        let shown = |image| VideoFramesShown {
+            frames: protocol::BoundedVec::try_new(vec![protocol::viz::ShownVideoFrame {
+                stream,
+                image: protocol::viz::Mailbox(image),
+            }])
+            .unwrap(),
+            at,
+        };
+        let event = |image| crate::VideoEvent::Shown {
+            image: protocol::viz::Mailbox(image),
+            at,
+        };
+        let by_root = |n, image| {
+            let msg = CompositorMsg::VideoFramesShown(shown(image));
+            viz.send(Some(token(n)), msg).unwrap();
+        };
+        let by_sink = |sink, image| {
+            let msg = CompositorFrameSinkClientMsg::VideoFramesShown(shown(image));
+            viz.deliver_to_sink(sink, msg).unwrap();
+        };
+        by_root(2, 5);
+        by_sink(roots[0].2, 6);
+        let [
+            (host, _video, sink, first),
+            (_host, _other_video, _, second),
+        ] = roots;
+        assert_eq!(second.try_iter().collect::<Vec<_>>(), [event(5)]);
+        assert_eq!(first.try_iter().collect::<Vec<_>>(), [event(6)]);
+        assert!(runner.rx.try_recv().is_err(), "nothing for the thread");
+        drop(host);
+        by_root(1, 7);
+        by_sink(sink, 8);
+        by_root(2, 9);
+        assert_eq!(first.try_iter().collect::<Vec<_>>(), []);
+        assert_eq!(second.try_iter().collect::<Vec<_>>(), [event(9)]);
     }
 
     #[test]

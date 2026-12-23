@@ -764,6 +764,12 @@ impl RendererHandle {
                     "context lost",
                 );
             }
+            CompositorFrameSinkClientMsg::VideoFramesShown(shown) => {
+                log_unsent(
+                    to_compositor.send(Some(local_root), CompositorMsg::VideoFramesShown(shown)),
+                    "video frames shown",
+                );
+            }
         })
     }
 

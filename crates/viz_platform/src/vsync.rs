@@ -369,7 +369,9 @@ impl VSyncSource for SoftwareVSyncSource {
         self.next_tick = Some(next);
         self.last_scheduled = Some(next);
         Some(VSyncTick {
-            timestamp: now,
+            // When it was due, not when the thread came to it: what is
+            // timed by the ticks is as even as they are.
+            timestamp: next.checked_sub(self.interval).unwrap_or(now),
             interval: self.interval,
         })
     }
@@ -471,6 +473,21 @@ mod tests {
         src.set_active_at(true, later);
         assert_eq!(src.next_tick_at(), Some(later));
         assert!(src.poll_tick(later).is_some());
+    }
+
+    /// A tick polled late is of when it was due, so that the next is an
+    /// interval from it; one more than an interval late starts anew.
+    #[test]
+    fn a_software_tick_polled_late_is_of_when_it_was_due() {
+        let t0 = Instant::now();
+        let mut src = SoftwareVSyncSource::default_60hz();
+        src.set_active_at(true, t0);
+        let mut polled = |at: Instant| src.poll_tick(at).map(|tick| tick.timestamp);
+        assert_eq!(polled(t0 + Duration::from_millis(3)), Some(t0));
+        let second = t0 + DEFAULT_VSYNC_INTERVAL;
+        assert_eq!(polled(second + Duration::from_millis(5)), Some(second));
+        let stalled = second + DEFAULT_VSYNC_INTERVAL * 3;
+        assert_eq!(polled(stalled), Some(stalled));
     }
 
     #[test]

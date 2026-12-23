@@ -253,93 +253,6 @@ to = '''        if size.is_empty() {'''
 # --- viz: streams ------------------------------------------------------------
 
 [[mutant]]
-name = "viz: a picture let go is still shown"
-file = "crates/viz/src/display.rs"
-from = '''            self.usage.remove(charge);
-            self.no_longer_shown(sink, mailbox, charge);'''
-to = '''            self.usage.remove(charge);'''
-
-[[mutant]]
-name = "viz: a picture not made is still shown"
-file = "crates/viz/src/display.rs"
-from = '''                self.no_longer_shown(sink, mailbox, charge);
-                self.failed(charge, failure)'''
-to = '''                self.failed(charge, failure)'''
-
-[[mutant]]
-name = "viz: nothing is drawn again for a picture gone"
-file = "crates/viz/src/display.rs"
-from = '''        for stream in self.surfaces.videos.image_gone(sink, mailbox) {
-            self.redraw_for_video(sink, stream);
-        }'''
-to = '''        for _stream in self.surfaces.videos.image_gone(sink, mailbox) {}'''
-
-[[mutant]]
-name = "viz: a video shows a tile"
-file = "crates/viz/src/display.rs"
-from = '''                Some((image, charge)) if charge.video => Some((mailbox, image.clone())),'''
-to = '''                Some((image, _)) => Some((mailbox, image.clone())),'''
-
-[[mutant]]
-name = "viz: an image it hasn't is none"
-file = "crates/viz/src/display.rs"
-from = '''                    tracing::debug!(?sink, ?stream, ?mailbox, "viz: no such picture of a video");
-                    return TellClient::Nothing;'''
-to = '''                    tracing::debug!(?sink, ?stream, ?mailbox, "viz: no such picture of a video");
-                    None'''
-
-[[mutant]]
-name = "viz: a video too many is let be"
-file = "crates/viz/src/display.rs"
-from = '''            return self.refuse(NotMade::PastProcessLimit(process));
-        }
-        self.redraw_for_video(sink, stream);'''
-to = '''            return TellClient::Nothing;
-        }
-        self.redraw_for_video(sink, stream);'''
-
-[[mutant]]
-name = "viz: nothing is drawn again for a new picture"
-file = "crates/viz/src/display.rs"
-from = '''            return self.refuse(NotMade::PastProcessLimit(process));
-        }
-        self.redraw_for_video(sink, stream);'''
-to = '''            return self.refuse(NotMade::PastProcessLimit(process));
-        }'''
-
-[[mutant]]
-name = "viz: drawn again for a video no frame has"
-file = "crates/viz/src/display.rs"
-from = '''        if self.aggregator.draws_video(sink, stream) {'''
-to = '''        if self.aggregator.draws_video(sink, stream) || sink.client_id < u32::MAX {'''
-
-[[mutant]]
-name = "viz: a video more than there may be"
-file = "crates/viz/src/surface_aggregator.rs"
-from = '''        if streams.len() >= MAX_VIDEO_STREAMS && !streams.contains_key(&stream) {'''
-to = '''        if streams.len() > MAX_VIDEO_STREAMS && !streams.contains_key(&stream) {'''
-
-[[mutant]]
-name = "viz: one of the most there may be changes no more"
-file = "crates/viz/src/surface_aggregator.rs"
-from = '''        if streams.len() >= MAX_VIDEO_STREAMS && !streams.contains_key(&stream) {'''
-to = '''        if streams.len() >= MAX_VIDEO_STREAMS {'''
-
-[[mutant]]
-name = "viz: a video told nothing keeps what it has"
-file = "crates/viz/src/surface_aggregator.rs"
-from = '''                streams.remove(&stream);
-'''
-to = '''                let _ = stream;
-'''
-
-[[mutant]]
-name = "viz: every video of a sink goes with one's picture"
-file = "crates/viz/src/surface_aggregator.rs"
-from = '''                let keep = *shown != mailbox;'''
-to = '''                let keep = *shown != mailbox && false;'''
-
-[[mutant]]
 name = "viz: a sink gone leaves its videos"
 file = "crates/viz/src/surface_aggregator.rs"
 from = '''        self.videos.sink_gone(sink);'''
@@ -365,7 +278,7 @@ name = "viz: a video with nothing to show isn't seen"
 file = "crates/viz/src/surface_aggregator.rs"
 from = '''        self.videos_seen.insert((sink, stream));
         if let Some(&number)'''
-to = '''        if manager.videos.picture(sink, stream).is_some() { self.videos_seen.insert((sink, stream)); }
+to = '''        if manager.videos.shown(sink, stream).is_some() { self.videos_seen.insert((sink, stream)); }
         if let Some(&number)'''
 
 [[mutant]]
@@ -394,13 +307,6 @@ file = "crates/viz/src/thread.rs"
 from = '''                let bytes = Pixels::from(&pixels).in_format(format);'''
 to = '''                let bytes = Pixels::from(&pixels);
                 let _ = format;'''
-
-[[mutant]]
-name = "viz: the thread tells no one of a video too many"
-file = "crates/viz/src/thread.rs"
-from = '''                            let tell = core.set_video_frame(sink, stream, image);'''
-to = '''                            let _told = core.set_video_frame(sink, stream, image);
-                            let tell = crate::TellClient::Nothing;'''
 
 # --- viz: the GPU ------------------------------------------------------------
 
@@ -684,11 +590,4 @@ name = "compositor: the pool's order is lost"
 file = "crates/compositor/src/shared_image.rs"
 from = '''PixelBuffer(Buffer::Pooled(pool.free.remove(index)))'''
 to = '''PixelBuffer(Buffer::Pooled(pool.free.swap_remove(index)))'''
-test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "shared_image"]
-
-[[mutant]]
-name = "compositor: a video told it has none is told nothing"
-file = "crates/compositor/src/shared_image.rs"
-from = '''            image: picture.map(ClientSharedImage::mailbox),'''
-to = '''            image: Some(picture.map_or(Mailbox(0), ClientSharedImage::mailbox)),'''
 test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "shared_image"]

@@ -440,7 +440,7 @@ impl BadMessageReason {
                 test: "crates/protocol/src/frame_sink_channel.rs; crates/viz/src/viz_main.rs",
             },
             Self::NotReadingViz => BadMessageGuard::SenderChecked {
-                check: "the renderer's IO thread reads its channel to the GPU process as it does its channel to the browser, whatever its other threads do, and posts each message on; TO_RENDERER_QUEUE_LIMIT holds 65536 of the GPU process's longest message to it, eighteen minutes of one sink's BeginFrames at 60 Hz",
+                check: "the renderer's IO thread reads its channel to the GPU process as it does its channel to the browser, whatever its other threads do, and posts each message on; TO_RENDERER_QUEUE_LIMIT holds 65536 BeginFrames, eighteen minutes of one sink's at 60 Hz, and ten seconds of the longest that name its videos",
                 test: "crates/viz/src/viz_main.rs; crates/protocol/src/frame_sink_channel.rs",
             },
             Self::UnknownFrameSink => BadMessageGuard::SenderChecked {

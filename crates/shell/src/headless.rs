@@ -594,6 +594,9 @@ fn drive_with_partition(
     let mut post_input_state_asked: Option<u64> = None;
     let mut post_input_synced = false;
     let mut pending_deadline_at: Option<Instant> = None;
+    // The output's next refresh, while a video on it has another picture to
+    // show: unlike the `BeginFrame`s', a video's times are the clock's.
+    let mut video_tick_at: Option<Instant> = None;
     let mut last_event = Instant::now();
     // In-memory clipboard so headless runs never touch the OS clipboard.
     let mut clipboard: Option<String> = None;
@@ -644,6 +647,27 @@ fn drive_with_partition(
                     .then(|| now.checked_add(DEADLINE_TICK_INTERVAL).unwrap_or(now));
             }
         }
+        if video_tick_at.is_some_and(|tick_at| Instant::now() >= tick_at) {
+            display.tick_videos();
+            let root_sink = web_contents.frame_sink_id();
+            apply_headless_activated(
+                Vec::new(),
+                root_sink,
+                &viz_host,
+                &clients,
+                &mut display,
+                |regions| web_contents.set_hit_test_regions(regions),
+                &mut frames_drawn,
+                &mut first_copy,
+                &mut drawn_token,
+                &mut drawn_tokens,
+                &mut first_drawn_after,
+                started,
+            );
+        }
+        video_tick_at = display
+            .next_video_tick()
+            .and_then(|wait| Instant::now().checked_add(wait));
         // Loaded and drawn, unless a newer navigation has started since.
         if let (Some((navigation_id, loaded)), Some(drawn)) = (loaded, drawn_token)
             && navigation_id == web_contents.latest_navigation_id()
@@ -722,6 +746,7 @@ fn drive_with_partition(
             deadline,
             reftest_waiting.map(|(_, d)| d),
             pending_deadline_at,
+            video_tick_at,
             hang_deadline,
             fallback_deadline,
         ]
@@ -789,15 +814,19 @@ fn drive_with_partition(
             }
             Ok(Event::Viz(VizMsg::FrameSink(
                 sink,
-                CompositorFrameSinkMsg::SetVideoFrame { stream, image },
+                CompositorFrameSinkMsg::SetVideoFrames { stream, frames },
             ))) => {
-                let tell = display.set_video_frame(sink, stream, image);
+                let tell = display.set_video_frames(sink, stream, &frames);
                 let process = display.sinks_in_process_of(sink);
                 tell_the_browser(
                     &viz_host,
                     tell.tell(process.filter_map(|s| clients.get(&s))),
                 );
             }
+            Ok(Event::Viz(VizMsg::FrameSink(
+                sink,
+                CompositorFrameSinkMsg::RemoveVideo { stream },
+            ))) => display.remove_video(sink, stream),
             Ok(Event::Viz(VizMsg::FrameSink(
                 sink,
                 CompositorFrameSinkMsg::DestroySharedImage { mailbox },
@@ -1195,6 +1224,11 @@ fn apply_headless_activated<R: viz::DirectRenderer>(
         for (_, copy) in display.take_copy_results() {
             *first_copy = copy;
         }
+        for (sink, shown) in display.take_videos_shown() {
+            if let Some(client) = clients.get(&sink) {
+                client.send(CompositorFrameSinkClientMsg::VideoFramesShown(shown));
+            }
+        }
         if display.took_new_device() {
             for client in clients.values() {
                 client.send(CompositorFrameSinkClientMsg::ContextLost);
@@ -1364,6 +1398,7 @@ mod tests {
                     }
                     CompositorFrameSinkClientMsg::ContextLost => (sink, "context lost"),
                     CompositorFrameSinkClientMsg::OnBeginFrame(_) => (sink, "begin frame"),
+                    CompositorFrameSinkClientMsg::VideoFramesShown(_) => (sink, "video shown"),
                 });
             })
         };

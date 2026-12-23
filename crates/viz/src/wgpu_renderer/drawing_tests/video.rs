@@ -195,9 +195,30 @@ fn create(display: &mut Display<WgpuRenderer>, mailbox: Mailbox, picture: &Pictu
     display.flush_shared_images();
 }
 
+/// `stream` shows `image` from now on, or is gone.
 fn show(display: &mut Display<WgpuRenderer>, stream: VideoStreamId, image: Option<Mailbox>) {
-    let told = display.set_video_frame(SINK, stream, image);
+    match image {
+        Some(image) => show_in(display, SINK, stream, image),
+        None => {
+            display.remove_video(SINK, stream);
+            display.tick_videos();
+        }
+    }
+}
+
+fn show_in(
+    display: &mut Display<WgpuRenderer>,
+    sink: FrameSinkId,
+    stream: VideoStreamId,
+    image: Mailbox,
+) {
+    let next = VideoFrame {
+        image,
+        show_at: ipc::TimeTicks::now(),
+    };
+    let told = display.set_video_frames(sink, stream, &[next]);
     assert_eq!(told, crate::TellClient::Nothing);
+    display.tick_videos();
 }
 
 fn submit(display: &mut Display<WgpuRenderer>, frame: CompositorFrame) {
@@ -369,7 +390,9 @@ fn a_pictures_planes_are_what_is_drawn() {
 fn a_part_of_a_picture_is_drawn_alone_and_between_its_samples() {
     let _gpu = gpu();
     // Twice as large. (The gentler the slopes, the less the GPU's coarse
-    // weights show.)
+    // weights show.) What is between two samples is a whole byte's on some
+    // (llvmpipe): each of Y, U and V may be one off, which is as much as 3.3
+    // of a color's 255.
     let size = Size::new(11, 6);
     let picture = Picture::new(size, HD, |plane, x, y| {
         (90 + 6 * x + 5 * y + 20 * plane as u32) as u8
@@ -379,7 +402,7 @@ fn a_part_of_a_picture_is_drawn_alone_and_between_its_samples() {
     for y in 0..twice.height {
         for x in 0..twice.width {
             let expected = picture.color_at((f64::from(x) + 0.5) / 2.0, (f64::from(y) + 0.5) / 2.0);
-            assert_within(2, px(&copy, x, y), expected, (x, y));
+            assert_within(4, px(&copy, x, y), expected, (x, y));
         }
     }
     // Four bars; the second and third alone, eight times as large.
@@ -800,6 +823,7 @@ fn a_video_shows_the_picture_its_client_says_with_no_new_frame() {
     shows(Some(Mailbox(2)), green);
     // Let go while it shows it.
     display.destroy_shared_image(SINK, Mailbox(2));
+    display.tick_videos();
     assert!(display.needs_draw());
     assert_eq!(px(&draw(&mut display), 4, 4), [255; 4]);
 
@@ -885,7 +909,7 @@ fn a_video_in_an_embedded_page_is_its_own_pages() {
     let bytes = picture.laid_out(&layout, len);
     let pixels = Pixels::from(&bytes).in_format(SharedImageFormat::I420(layout));
     display.create_shared_image(CHILD, Mailbox(1), picture_size, pixels);
-    display.set_video_frame(CHILD, STREAM, Some(Mailbox(1)));
+    show_in(&mut display, CHILD, STREAM, Mailbox(1));
     display.submit_compositor_frame(
         CHILD,
         LocalSurfaceId::default(),

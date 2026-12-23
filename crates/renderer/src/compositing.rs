@@ -859,7 +859,7 @@ mod tests {
             .into_iter()
             .map(|layer| match layer {
                 Layer::Picture(layer) => layer,
-                Layer::Surface(_) => panic!("no surface here"),
+                _ => panic!("a picture layer"),
             })
             .collect();
         (pictures, trees)
@@ -1430,7 +1430,7 @@ mod tests {
             .into_iter()
             .map(|layer| match layer {
                 Layer::Picture(layer) => layer,
-                Layer::Surface(_) => panic!("no surface here"),
+                _ => panic!("a picture layer"),
             })
             .collect();
         let sticky: Vec<(TransformNodeId, StickyPositionConstraint)> = trees

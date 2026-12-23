@@ -10,8 +10,9 @@ use protocol::input::{InputEvent, MouseButton};
 use protocol::viz::{
     BlendMode, CompositorFrame, CompositorFrameMetadata, CompositorRenderPass, DrawQuad,
     FilterOperation, HitTestFlags, HitTestRegion, HitTestRegionList, LocalSurfaceId,
-    MAX_ACTIVATION_DEADLINE_IN_FRAMES, MAX_ACTIVATION_DEPENDENCIES, MAX_HIT_TEST_REGIONS, Material,
-    RenderPassId, ResourceFormat, ResourceId, SharedQuadState, SurfaceId, TransferableResource,
+    MAX_ACTIVATION_DEADLINE_IN_FRAMES, MAX_ACTIVATION_DEPENDENCIES, MAX_HIT_TEST_REGIONS,
+    MAX_VIDEO_STREAMS, Material, RenderPassId, ResourceFormat, ResourceId, SharedQuadState,
+    SurfaceId, TransferableResource, VideoStreamId,
 };
 use raster::PlaybackParams;
 
@@ -31,7 +32,7 @@ use crate::synced_scroll_offset::SyncedScrollOffset;
 use crate::{
     ClipNodeId, EffectNode, EffectNodeId, ElementId, Layer, LayerProperties, LayerTreeFrameSink,
     LayerTreeSettings, PictureLayer, PropertyTrees, RenderSurfaceReason, ScrollNode, ScrollNodeId,
-    ScrollOffsets, ScrollTreeNode, SurfaceLayer, SwapPromise, TransformNodeId,
+    ScrollOffsets, ScrollTreeNode, SurfaceLayer, SwapPromise, TransformNodeId, VideoLayer,
 };
 
 /// Outcome of [`LayerTreeHostImpl::scroll_from`] or smooth scroll: whether any
@@ -536,6 +537,7 @@ impl PictureLayerImpl {
 enum LayerImpl {
     Picture(PictureLayerImpl),
     Surface(SurfaceLayer),
+    Video(VideoLayer),
 }
 
 impl LayerImpl {
@@ -543,6 +545,7 @@ impl LayerImpl {
         match self {
             Self::Picture(layer) => layer.layer.id,
             Self::Surface(layer) => layer.id,
+            Self::Video(layer) => layer.id,
         }
     }
 
@@ -550,6 +553,7 @@ impl LayerImpl {
         match self {
             Self::Picture(layer) => layer.layer.bounds,
             Self::Surface(layer) => layer.bounds,
+            Self::Video(layer) => layer.bounds,
         }
     }
 
@@ -557,15 +561,18 @@ impl LayerImpl {
         match self {
             Self::Picture(layer) => layer.layer.properties,
             Self::Surface(layer) => layer.properties,
+            Self::Video(layer) => layer.properties,
         }
     }
 
     /// Its content's physical pixels per CSS px along each axis: its
-    /// tiles', or a surface's, at the device's.
+    /// tiles', or a surface's or a video's, at the device's.
     fn contents_scale(&self, device_scale_factor: f32) -> Vector2dF {
         match self {
             Self::Picture(layer) => layer.tiling.contents_scale,
-            Self::Surface(_) => Vector2dF::new(device_scale_factor, device_scale_factor),
+            Self::Surface(_) | Self::Video(_) => {
+                Vector2dF::new(device_scale_factor, device_scale_factor)
+            }
         }
     }
 }
@@ -588,6 +595,13 @@ struct LayerTreeImpl {
     viewport_is_rtl: bool,
     root_scroll_origin: PointF,
     source_frame_number: u64,
+}
+
+impl LayerTreeImpl {
+    fn has_videos(&self) -> bool {
+        let is_video = |layer: &LayerImpl| matches!(layer, LayerImpl::Video(_));
+        self.layers.iter().any(is_video)
+    }
 }
 
 /// Process-wide tile raster worker pool (`cc::CategorizedWorkerPool`),
@@ -661,6 +675,8 @@ pub struct LayerTreeHostImpl {
     drawn_document: Option<DocumentId>,
     /// The commit (its source frame number) of the last frame submitted.
     drawn_commit: Option<u64>,
+    /// The videos the last frame submitted has; none while it is hidden.
+    videos_on_screen: HashSet<VideoStreamId>,
     /// The viewport's scroll offset: the main thread's, and what the impl
     /// side scrolled since. Scrolling here needs no commit, and the tiles
     /// stay.
@@ -765,6 +781,7 @@ impl LayerTreeHostImpl {
             swap_promises: Vec::new(),
             drawn_document: None,
             drawn_commit: None,
+            videos_on_screen: HashSet::new(),
             scroll: SyncedScrollOffset::default(),
             container_scrolls: HashMap::new(),
             animator: ScrollAnimator::default(),
@@ -862,6 +879,7 @@ impl LayerTreeHostImpl {
                         LayerImpl::Picture(PictureLayerImpl { layer, tiling })
                     }
                     Layer::Surface(layer) => LayerImpl::Surface(layer),
+                    Layer::Video(layer) => LayerImpl::Video(layer),
                 }
             })
             .collect();
@@ -984,8 +1002,8 @@ impl LayerTreeHostImpl {
     /// What a commit to the same document changes of what is drawn, in the
     /// document's physical pixels: each layer with a new display list, its
     /// invalidation where the layer is, cut by its clip. Anything else that
-    /// changed (the layers or where they are, the viewport, the surface
-    /// layers, the background) changes all of it.
+    /// changed (the layers or where they are, the viewport, the surface and
+    /// video layers, the background) changes all of it.
     fn damage_of_commit(
         &self,
         previous: &LayerTreeImpl,
@@ -1024,6 +1042,13 @@ impl LayerTreeHostImpl {
                 }
                 // A new embedded surface id, fallback, or background color.
                 (LayerImpl::Surface(was), LayerImpl::Surface(is)) => {
+                    if was == is {
+                        continue;
+                    }
+                    &all
+                }
+                // Another video, or its picture elsewhere in it.
+                (LayerImpl::Video(was), LayerImpl::Video(is)) => {
                     if was == is {
                         continue;
                     }
@@ -1095,19 +1120,21 @@ impl LayerTreeHostImpl {
         true
     }
 
-    /// `DidLoseLayerTreeFrameSink`, and what cc does on getting a new one
-    /// (`RecreateTileResources`, `SetFullViewportDamage`): the GPU the
-    /// tiles' shared images were on was lost. Every tile with a resource is
-    /// rastered again at the next `prepare_tiles`, the ones of one color
-    /// (no resource) stay, and all of the next frame is damaged.
     /// Viz holds the buffer that went with the shared image `mailbox` no
     /// more.
     pub(crate) fn shared_image_pixels_returned(&self, mailbox: protocol::viz::Mailbox) {
         self.settings.shared_images.pixels_returned(mailbox);
     }
 
+    /// `DidLoseLayerTreeFrameSink`, and what cc does on getting a new one
+    /// (`RecreateTileResources`, `SetFullViewportDamage`): the GPU the
+    /// tiles' shared images were on was lost. Every tile with a resource is
+    /// rastered again at the next `prepare_tiles`, the ones of one color
+    /// (no resource) stay, and all of the next frame is damaged. The
+    /// videos' players make their pictures again.
     pub(crate) fn did_lose_layer_tree_frame_sink(&mut self) {
         self.release_tile_resources();
+        self.settings.shared_images.videos_lost_context();
     }
 
     /// `ReleaseTileResources`: every tile with a resource goes (its shared
@@ -1126,7 +1153,7 @@ impl LayerTreeHostImpl {
                                 && !matches!(tile.draw_info, Some(TileDrawInfo::Resource(..)))
                         });
                     }
-                    LayerImpl::Surface(_) => {}
+                    LayerImpl::Surface(_) | LayerImpl::Video(_) => {}
                 }
             }
         }
@@ -1138,7 +1165,8 @@ impl LayerTreeHostImpl {
 
     /// `SetVisible`: hidden, it lets go of its tiles at once (it draws no
     /// frame while it is, and their memory is its process's); shown again,
-    /// they are prepared before the next frame is drawn.
+    /// they are prepared before the next frame is drawn. Its videos are on
+    /// no screen while it is.
     pub(crate) fn set_visible(&mut self, visible: bool) {
         if visible == self.visible {
             return;
@@ -1148,6 +1176,20 @@ impl LayerTreeHostImpl {
             self.tiles_prepared_for = None;
         } else {
             self.release_tile_resources();
+            self.set_videos_on_screen(HashSet::new());
+        }
+    }
+
+    /// The videos on the screen are `videos` now: the player of each that
+    /// wasn't, or isn't any more, hears so.
+    fn set_videos_on_screen(&mut self, videos: HashSet<VideoStreamId>) {
+        let before = std::mem::replace(&mut self.videos_on_screen, videos);
+        let images = &self.settings.shared_images;
+        for &gone in before.difference(&self.videos_on_screen) {
+            images.video_visible(gone, false);
+        }
+        for &new in self.videos_on_screen.difference(&before) {
+            images.video_visible(new, true);
         }
     }
 
@@ -1213,7 +1255,7 @@ impl LayerTreeHostImpl {
                 .iter()
                 .filter_map(|layer| match layer {
                     LayerImpl::Picture(layer) => Some(layer),
-                    LayerImpl::Surface(_) => None,
+                    LayerImpl::Surface(_) | LayerImpl::Video(_) => None,
                 })
                 .flat_map(|layer| layer.tiling.tiles.values())
                 .filter(|t| t.draw_info.is_some())
@@ -1230,7 +1272,7 @@ impl LayerTreeHostImpl {
                 .iter()
                 .filter_map(|layer| match layer {
                     LayerImpl::Picture(layer) => Some(layer),
-                    LayerImpl::Surface(_) => None,
+                    LayerImpl::Surface(_) | LayerImpl::Video(_) => None,
                 })
                 .flat_map(|layer| layer.tiling.tiles.values())
                 .filter(|t| t.incomplete_images)
@@ -3027,7 +3069,7 @@ impl LayerTreeHostImpl {
         {
             let layer = match layer {
                 LayerImpl::Picture(layer) => layer,
-                LayerImpl::Surface(_) => continue,
+                LayerImpl::Surface(_) | LayerImpl::Video(_) => continue,
             };
             // The interest rect in the layer's own space: its bounds there,
             // where the layer is turned. None for one not drawn.
@@ -3518,6 +3560,11 @@ impl LayerTreeHostImpl {
                 tree.document_id,
                 tree.source_frame_number,
             );
+            let videos = if tree.has_videos() {
+                videos_of(&frame)
+            } else {
+                HashSet::new()
+            };
             // A frame Viz didn't get is one the user doesn't see: what was
             // drawn last stays what input is aimed at, and the promises
             // hear of no frame.
@@ -3529,6 +3576,7 @@ impl LayerTreeHostImpl {
             }
             self.drawn_document = Some(document);
             self.drawn_commit = Some(commit);
+            self.set_videos_on_screen(videos);
             // With Viz's "frame drawn" of the same token: how long a
             // frame takes from here to the screen.
             tracing::debug!(frame_token = token, "frame submitted");
@@ -3645,6 +3693,9 @@ impl LayerTreeHostImpl {
             shared_quad_state_list: states,
             quad_list: quads,
         });
+        if tree.has_videos() {
+            fit_videos_to_limit(&mut passes);
+        }
         fit_to_limits(&mut passes);
         let token = self.frame_tokens.get_next();
         let (activation_dependencies, deadline_in_frames) = activation.into_metadata();
@@ -4995,6 +5046,26 @@ impl Drawing<'_> {
                 });
                 return Some((map_rect(&to_target, rect), clip_rect));
             }
+            // `VideoLayerImpl::AppendQuads`: one quad, of the part of the
+            // picture that is in the layer and its clips.
+            LayerImpl::Video(layer) => {
+                let bounds = scale_rect(RectF::from_size(layer.bounds), contents_scale);
+                let picture = scale_rect(layer.picture_rect, contents_scale);
+                let rect = cut_to(picture.intersect(&bounds));
+                if rect.is_empty() || rect.intersect(&visible).is_empty() {
+                    return None;
+                }
+                out.states.push(state(bounds));
+                quads.push(DrawQuad {
+                    rect,
+                    shared_quad_state: index,
+                    material: Material::Video {
+                        stream: layer.stream,
+                        uv_rect: part_of(&picture, &rect),
+                    },
+                });
+                return Some((map_rect(&to_target, rect), clip_rect));
+            }
         };
         let (width, height) = layer.tiling.content_size;
         #[expect(
@@ -5332,6 +5403,43 @@ fn ideal_contents_scale(
     let most = (i32::MAX as f32 / bounds.width.max(bounds.height).max(1.0)).min(10_000.0);
     let fit = |v: f32| v.min(cap).clamp(least, most.max(least));
     Vector2dF::new(fit(scales.x), fit(scales.y))
+}
+
+/// Where `part` is in `whole`, whose sides are 1.
+fn part_of(whole: &RectF, part: &RectF) -> RectF {
+    let along = |start: f32, size: f32, at: f32| ((at - start) / size).clamp(0.0, 1.0);
+    let left = along(whole.x, whole.width, part.x);
+    let top = along(whole.y, whole.height, part.y);
+    let right = along(whole.x, whole.width, part.right());
+    let bottom = along(whole.y, whole.height, part.bottom());
+    RectF::new(left, top, right - left, bottom - top)
+}
+
+/// The videos `frame` draws.
+fn videos_of(frame: &CompositorFrame) -> HashSet<VideoStreamId> {
+    let quads = frame.render_pass_list.iter().flat_map(|p| &p.quad_list);
+    quads
+        .filter_map(|quad| match quad.material {
+            Material::Video { stream, .. } => Some(stream),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Keeps a frame's videos within what Viz takes ([`MAX_VIDEO_STREAMS`]), as
+/// [`fit_to_limits`] does its quads.
+fn fit_videos_to_limit(passes: &mut [CompositorRenderPass]) {
+    let mut left = MAX_VIDEO_STREAMS;
+    for pass in passes {
+        pass.quad_list.retain(|quad| match quad.material {
+            Material::Video { .. } => {
+                let fits = left > 0;
+                left = left.saturating_sub(1);
+                fits
+            }
+            _ => true,
+        });
+    }
 }
 
 /// Keeps a frame's quads (front to back) and their states within what Viz
@@ -6624,7 +6732,7 @@ mod tests {
                         .values()
                         .filter(|t| t.draw_info.is_none())
                         .count(),
-                    LayerImpl::Surface(_) => 0,
+                    LayerImpl::Surface(_) | LayerImpl::Video(_) => 0,
                 })
                 .sum::<usize>();
             assert_eq!(tiles, 0, "every tile has what it is drawn with");
@@ -7843,6 +7951,243 @@ mod tests {
         );
     }
 
+    /// A page of 100 by 100 (CSS px).
+    fn page_of_dots() -> PictureLayer {
+        let mut page = DisplayItemList::new();
+        dots(&mut page, 100.0, 100.0);
+        page.finalize();
+        PictureLayer {
+            id: LayerId(1),
+            bounds: SizeF::new(100.0, 100.0),
+            display_list: Arc::new(page),
+            contents_opaque: true,
+            background_color: Color::WHITE,
+            invalidation: None,
+            properties: Default::default(),
+        }
+    }
+
+    /// Draws `page` with `videos` over it, at a scale of 2.
+    fn draw_with_videos(
+        host: &mut LayerTreeHost<SingleThreadProxy>,
+        page: PictureLayer,
+        videos: Vec<crate::VideoLayer>,
+        trees: PropertyTrees,
+    ) {
+        let videos = videos.into_iter().map(crate::Layer::from);
+        let layers = std::iter::once(crate::Layer::from(page)).chain(videos);
+        host.set_layers(layers, trees);
+        host.set_viewport_rect_and_scale(Size::new(200, 200), 2.0, LocalSurfaceId::default());
+        host.composite();
+    }
+
+    /// The video `stream` in a layer of 60 by 40 at (10, 20), its picture
+    /// `picture_rect` of it.
+    fn video_layer(stream: u64, picture_rect: RectF) -> crate::VideoLayer {
+        crate::VideoLayer {
+            id: LayerId(1 + u32::try_from(stream).unwrap()),
+            bounds: SizeF::new(60.0, 40.0),
+            stream: protocol::viz::VideoStreamId(stream),
+            picture_rect,
+            properties: LayerProperties {
+                origin: gfx::PointF::new(10.0, 20.0),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// The videos' quads of `frame`'s root pass, front to back: where each
+    /// is drawn, and what part of its picture is there.
+    fn videos_in(frame: &CompositorFrame) -> Vec<(u64, RectF, RectF)> {
+        let pass = frame.root_pass().unwrap();
+        pass.quad_list
+            .iter()
+            .filter_map(|quad| match quad.material {
+                Material::Video { stream, uv_rect } => {
+                    Some((stream.0, drawn_at(pass, quad), uv_rect))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A video layer is one quad naming its video, over what is under it:
+    /// what is in the layer of where its picture is, and that part of the
+    /// picture, at the screen's pixels.
+    #[test]
+    fn a_video_layer_is_one_quad_of_what_of_its_picture_is_in_it() {
+        let whole = RectF::new(0.0, 0.0, 1.0, 1.0);
+        for (picture, at, part) in [
+            // All of the layer.
+            (
+                RectF::new(0.0, 0.0, 60.0, 40.0),
+                RectF::new(20.0, 40.0, 120.0, 80.0),
+                whole,
+            ),
+            // Narrower, as `object-fit: contain` has it.
+            (
+                RectF::new(20.0, 0.0, 20.0, 40.0),
+                RectF::new(60.0, 40.0, 40.0, 80.0),
+                whole,
+            ),
+            // Wider, as `cover` does, and higher up, as
+            // `object-position` may.
+            (
+                RectF::new(-30.0, -10.0, 120.0, 40.0),
+                RectF::new(20.0, 40.0, 120.0, 60.0),
+                RectF::new(0.25, 0.25, 0.5, 0.75),
+            ),
+        ] {
+            let (mut host, frames) = host();
+            draw_with_videos(
+                &mut host,
+                page_of_dots(),
+                vec![video_layer(4, picture)],
+                PropertyTrees::default(),
+            );
+            let frames = frames.lock().unwrap();
+            assert_eq!(videos_in(&frames[0]), [(4, at, part)], "{picture:?}");
+            let quads = &frames[0].root_pass().unwrap().quad_list;
+            assert!(matches!(quads[0].material, Material::Video { .. }));
+            assert!(quads.len() > 1, "over the page's");
+        }
+        // Beside its layer, or of no size: nothing.
+        for picture in [
+            RectF::new(60.0, 0.0, 60.0, 40.0),
+            RectF::new(0.0, 0.0, 0.0, 40.0),
+        ] {
+            let (mut host, frames) = host();
+            draw_with_videos(
+                &mut host,
+                page_of_dots(),
+                vec![video_layer(4, picture)],
+                PropertyTrees::default(),
+            );
+            assert_eq!(videos_in(&frames.lock().unwrap()[0]), [], "{picture:?}");
+        }
+    }
+
+    /// Where a clip keeps the layer's axes but not the screen's, the quad
+    /// is cut to it, and to that part of the picture: it scales nothing.
+    #[test]
+    fn a_video_layer_cut_by_a_clip_in_its_space_shows_that_part() {
+        let mut trees = PropertyTrees::default();
+        trees.transform.push(TransformNode {
+            parent: Some(TransformNodeId(0)),
+            matrix: gfx::Transform::rotate(30.0),
+            ..Default::default()
+        });
+        trees.clip.push(ClipNode {
+            parent: Some(ClipNodeId(0)),
+            transform: TransformNodeId(1),
+            rect: Some(RectF::new(25.0, 20.0, 30.0, 10.0)),
+            radii: Default::default(),
+            paths: None,
+        });
+        let mut layer = video_layer(4, RectF::new(0.0, 0.0, 60.0, 40.0));
+        layer.properties.transform = TransformNodeId(1);
+        layer.properties.clip = ClipNodeId(1);
+        let (mut host, frames) = host();
+        draw_with_videos(&mut host, page_of_dots(), vec![layer], trees);
+        let frames = frames.lock().unwrap();
+        let quads = &frames[0].root_pass().unwrap().quad_list;
+        let Material::Video { uv_rect, .. } = quads[0].material else {
+            panic!("a video: {:?}", quads[0]);
+        };
+        assert_eq!(quads[0].rect, RectF::new(30.0, 0.0, 60.0, 20.0));
+        assert_eq!(uv_rect, RectF::new(0.25, 0.0, 0.5, 0.25));
+    }
+
+    /// Another picture's place, or another video, is damage where the layer
+    /// is; a commit with neither is none.
+    #[test]
+    fn a_video_layer_changed_is_damage_where_it_is() {
+        let (mut host, frames) = host();
+        let page = page_of_dots();
+        let whole = RectF::new(0.0, 0.0, 60.0, 40.0);
+        let mut damage = |layers| {
+            draw_with_videos(&mut host, page.clone(), layers, PropertyTrees::default());
+            let frames = frames.lock().unwrap();
+            frames.last().unwrap().root_pass().unwrap().damage_rect
+        };
+        damage(vec![video_layer(4, whole)]);
+        assert!(damage(vec![video_layer(4, whole)]).is_empty());
+        let there = RectF::new(20.0, 40.0, 120.0, 80.0);
+        let half = RectF::new(0.0, 0.0, 30.0, 40.0);
+        assert_eq!(damage(vec![video_layer(4, half)]), there);
+        let mut other = video_layer(5, half);
+        other.id = video_layer(4, half).id;
+        assert_eq!(damage(vec![other]), there);
+    }
+
+    /// A video's player hears when the page has it on the screen, and when
+    /// it hasn't any more: scrolled away, no layer of the page's, or the
+    /// page hidden. Not again while nothing changes.
+    #[test]
+    fn a_player_hears_when_its_video_is_on_the_screen() {
+        use crate::VideoEvent::{ContextLost, Visible};
+        let gpu = FakeGpu::default();
+        let (mut host, _frames) = host_with(gpu.images.clone());
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let videos = ["first", "second"].map(|name| {
+            let to = heard.clone();
+            gpu.images
+                .open_video(move |event| to.lock().unwrap().push((name, event)))
+                .expect("room")
+        });
+        let heard = || std::mem::take(&mut *heard.lock().unwrap());
+        let whole = RectF::new(0.0, 0.0, 60.0, 40.0);
+        let at = |video: &crate::VideoStream, y| {
+            let mut layer = video_layer(video.id().0, whole);
+            layer.properties.origin.y = y;
+            layer
+        };
+        let show = |host: &mut LayerTreeHost<SingleThreadProxy>, layers| {
+            draw_with_videos(host, page_of_dots(), layers, PropertyTrees::default());
+        };
+        let [first, second] = &videos;
+        show(&mut host, vec![at(first, 0.0), at(second, 200.0)]);
+        assert_eq!(heard(), [("first", Visible(true))]);
+        show(&mut host, vec![at(first, 10.0), at(second, 200.0)]);
+        assert_eq!(heard(), []);
+        show(&mut host, vec![at(first, -100.0), at(second, 90.0)]);
+        assert_eq!(
+            heard(),
+            [("first", Visible(false)), ("second", Visible(true))]
+        );
+        host.host_impl_mut().set_visible(false);
+        assert_eq!(heard(), [("second", Visible(false))]);
+        host.host_impl_mut().set_visible(true);
+        assert_eq!(heard(), [], "till it is drawn");
+        show(&mut host, vec![at(second, 90.0)]);
+        assert_eq!(heard(), [("second", Visible(true))]);
+        show(&mut host, Vec::new());
+        assert_eq!(heard(), [("second", Visible(false))]);
+        host.host_impl_mut().did_lose_layer_tree_frame_sink();
+        let mut lost = heard();
+        lost.sort_by_key(|(name, _)| *name);
+        assert_eq!(lost, [("first", ContextLost), ("second", ContextLost)]);
+    }
+
+    /// A frame has no more videos than Viz takes: the ones furthest back
+    /// are left out, and nothing else.
+    #[test]
+    fn a_frame_has_no_more_videos_than_viz_takes() {
+        use protocol::viz::MAX_VIDEO_STREAMS;
+        let gpu = FakeGpu::default();
+        let (mut host, frames) = host_with(gpu.images.clone());
+        let whole = RectF::new(0.0, 0.0, 60.0, 40.0);
+        let last = MAX_VIDEO_STREAMS as u64 + 3;
+        let layers = (1..=last).map(|n| video_layer(n, whole)).collect();
+        draw_with_videos(&mut host, page_of_dots(), layers, PropertyTrees::default());
+        let frames = frames.lock().unwrap();
+        assert_eq!(frames[0].check(false), Ok(()));
+        let drawn: Vec<_> = videos_in(&frames[0]).iter().map(|v| v.0).collect();
+        assert_eq!(drawn, (4..=last).rev().collect::<Vec<_>>());
+        let quads = &frames[0].root_pass().unwrap().quad_list;
+        assert!(quads.len() > MAX_VIDEO_STREAMS, "the page is there");
+    }
+
     #[test]
     fn a_surface_layer_is_one_surface_quad_over_the_root() {
         use protocol::viz::{FrameSinkId, SurfaceId};
@@ -8155,7 +8500,7 @@ mod tests {
     fn picture(host: &LayerTreeHost<SingleThreadProxy>, index: usize) -> &super::PictureLayerImpl {
         match &host.host_impl().active_tree.as_ref().unwrap().layers[index] {
             LayerImpl::Picture(layer) => layer,
-            LayerImpl::Surface(_) => panic!("not a picture layer"),
+            _ => panic!("not a picture layer"),
         }
     }
 
@@ -9228,7 +9573,7 @@ mod tests {
             host.composite();
             let tiles = match &host.host_impl().active_tree.as_ref().unwrap().layers[1] {
                 LayerImpl::Picture(layer) => layer.tiling.tiles.len(),
-                LayerImpl::Surface(_) => panic!("a picture layer"),
+                _ => panic!("a picture layer"),
             };
             assert_eq!(tiles > 0, made, "sigma {sigma}");
         }

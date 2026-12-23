@@ -51,7 +51,9 @@ use serde::{Deserialize, Serialize};
 use crate::MaxWireLen;
 use crate::control_channel::{SendError, to_browser, told};
 use crate::gpu_channel::ToClient;
-use crate::viz::{MAX_SHARED_IMAGE_BYTES, MAX_VIDEO_IMAGE_BYTES, ToSink};
+use crate::viz::{
+    BeginFrameArgs, FrameSinkId, MAX_SHARED_IMAGE_BYTES, MAX_VIDEO_IMAGE_BYTES, ToSink,
+};
 
 /// The destinations at the GPU process's end: what a renderer's messages
 /// are for.
@@ -116,19 +118,23 @@ const _: () = assert!(
 /// `BeginFrame`s a second, so this is a quarter of an hour of one sink's.
 const MAX_WAITING_FOR_RENDERER: usize = 1 << 16;
 
-/// The longest of the GPU process's messages to a renderer.
-const MAX_TO_RENDERER_LEN: usize = if ToClient::MAX_WIRE_LEN > u64::MAX_WIRE_LEN {
-    ToClient::MAX_WIRE_LEN
-} else {
-    u64::MAX_WIRE_LEN
-};
+/// As long as the GPU process's messages to a renderer are, but those that
+/// name its videos: a `BeginFrame`, the longest of the rest.
+const TO_RENDERER_LEN: usize =
+    FrameSinkId::MAX_WIRE_LEN + u32::MAX_WIRE_LEN + BeginFrameArgs::MAX_WIRE_LEN;
+
+/// The most of those that name its videos, a frame's each, that wait beside
+/// the rest were each to name as many as there may be: ten seconds of them
+/// at 60 a second. One that names one video is as short as a `BeginFrame`.
+const MAX_VIDEOS_WAITING_FOR_RENDERER: usize = 600;
 
 /// The most bytes that wait at the GPU process's end for a renderer: its
 /// messages are small, and a renderer that doesn't read them isn't the GPU
 /// process's to keep them for, as a channel's ends do by default
 /// ([`MAX_QUEUED_BYTES`]).
-pub const TO_RENDERER_QUEUE_LIMIT: usize =
-    MAX_WAITING_FOR_RENDERER * (HEADER_LEN + MAX_TO_RENDERER_LEN);
+pub const TO_RENDERER_QUEUE_LIMIT: usize = MAX_WAITING_FOR_RENDERER
+    * (HEADER_LEN + TO_RENDERER_LEN)
+    + MAX_VIDEOS_WAITING_FOR_RENDERER * (HEADER_LEN + ToClient::MAX_WIRE_LEN);
 
 /// How the GPU process's end of a renderer's channel is made (`gpu`), and
 /// the renderer's. Only the GPU process attaches handles, so it makes the
@@ -823,6 +829,16 @@ mod tests {
     /// pictures are written into are apart, by either way to Viz: with all
     /// of one taken there are those of the other, and one of either is
     /// never waited for once one of its kind is let go.
+    #[test]
+    fn what_names_a_renderers_videos_takes_no_room_of_the_rest() {
+        let longest = HEADER_LEN + ToClient::MAX_WIRE_LEN;
+        let begin_frame = HEADER_LEN + TO_RENDERER_LEN;
+        assert!(longest > 100 * begin_frame, "{longest}, {begin_frame}");
+        let limit = config(true).queue_limit;
+        let ten_seconds = 10 * 60 * longest;
+        assert!(limit >= MAX_WAITING_FOR_RENDERER * begin_frame + ten_seconds);
+    }
+
     #[test]
     fn a_renderers_tiles_and_videos_leave_each_other_their_regions() {
         let (direct, _read, _gpu) = ends();

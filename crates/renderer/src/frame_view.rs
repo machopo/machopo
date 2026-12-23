@@ -6431,7 +6431,7 @@ fn swap_remote_surfaces(
                 }),
                 None => layer.clone(),
             },
-            Layer::Picture(_) => layer.clone(),
+            Layer::Picture(_) | Layer::Video(_) => layer.clone(),
         })
         .collect();
     *output = Some(Arc::new(PaintOutput {

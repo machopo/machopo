@@ -19,11 +19,12 @@ use base::SequenceNumber;
 use gfx::{Color, RRectF, RectF, Size, Transform};
 use protocol::viz::{
     BlendMode, CompositorFrame, CompositorRenderPass, DrawQuad, EmbedToken, FilterOperation,
-    FrameSinkId, LocalSurfaceId, MAX_VIDEO_STREAMS, Mailbox, Material, RenderPassId, ResourceId,
-    SharedQuadState, SurfaceId, SurfaceRange, TransferableResource, VideoStreamId,
+    FrameSinkId, LocalSurfaceId, Material, RenderPassId, ResourceId, SharedQuadState, SurfaceId,
+    SurfaceRange, TransferableResource, VideoStreamId,
 };
 
 use crate::display::SharedImageHandle;
+use crate::video_streams::VideoStreams;
 
 /// Maximum number of activated `LocalSurfaceId` versions kept per
 /// [`FrameSinkId`] within a single [`EmbedToken`] allocation. Bounds GPU
@@ -110,76 +111,8 @@ pub struct SurfaceManager {
     /// Authorized `(parent -> children)` embedding edges
     /// (`FrameSinkManagerImpl::RegisterFrameSinkHierarchy`).
     hierarchy: HashMap<FrameSinkId, HashSet<FrameSinkId>>,
-    /// The pictures the sinks' videos show.
+    /// The pictures of the sinks' videos.
     pub(crate) videos: VideoStreams,
-}
-
-/// The picture each video of each sink shows, which its client changes
-/// without a new frame (`SetVideoFrame`): what a frame's
-/// [`Material::Video`] draws is looked up here as it is drawn (Firefox's
-/// `AsyncImagePipelineManager`; Chromium's video is a sink of its own, its
-/// latest surface likewise looked up).
-#[derive(Default)]
-pub(crate) struct VideoStreams {
-    by_sink: HashMap<FrameSinkId, HashMap<VideoStreamId, (Mailbox, SharedImageHandle)>>,
-}
-
-/// A sink's stream more than [`MAX_VIDEO_STREAMS`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TooManyStreams;
-
-impl VideoStreams {
-    /// `stream` of `sink` shows `picture` from now on, or nothing.
-    pub(crate) fn set(
-        &mut self,
-        sink: FrameSinkId,
-        stream: VideoStreamId,
-        picture: Option<(Mailbox, SharedImageHandle)>,
-    ) -> Result<(), TooManyStreams> {
-        let Some(picture) = picture else {
-            if let Some(streams) = self.by_sink.get_mut(&sink) {
-                streams.remove(&stream);
-                if streams.is_empty() {
-                    self.by_sink.remove(&sink);
-                }
-            }
-            return Ok(());
-        };
-        let streams = self.by_sink.entry(sink).or_default();
-        if streams.len() >= MAX_VIDEO_STREAMS && !streams.contains_key(&stream) {
-            return Err(TooManyStreams);
-        }
-        streams.insert(stream, picture);
-        Ok(())
-    }
-
-    /// `sink` has no image `mailbox` any more: the streams that showed it,
-    /// which show nothing from now on.
-    pub(crate) fn image_gone(&mut self, sink: FrameSinkId, mailbox: Mailbox) -> Vec<VideoStreamId> {
-        let mut gone = Vec::new();
-        if let Some(streams) = self.by_sink.get_mut(&sink) {
-            streams.retain(|stream, (shown, _)| {
-                let keep = *shown != mailbox;
-                if !keep {
-                    gone.push(*stream);
-                }
-                keep
-            });
-            if streams.is_empty() {
-                self.by_sink.remove(&sink);
-            }
-        }
-        gone
-    }
-
-    fn sink_gone(&mut self, sink: FrameSinkId) {
-        self.by_sink.remove(&sink);
-    }
-
-    fn picture(&self, sink: FrameSinkId, stream: VideoStreamId) -> Option<&SharedImageHandle> {
-        let (_, image) = self.by_sink.get(&sink)?.get(&stream)?;
-        Some(image)
-    }
 }
 
 impl SurfaceManager {
@@ -691,7 +624,7 @@ pub struct SurfaceAggregator {
     pass_ids: HashMap<PassKey, RenderPassId>,
     pass_numbers: SequenceNumber<u64>,
     /// The videos the last frame made has, whether they had a picture or
-    /// not: a new picture of one of them needs a new draw.
+    /// not: another picture of one of them needs a new draw.
     videos: HashSet<(FrameSinkId, VideoStreamId)>,
 }
 
@@ -745,7 +678,7 @@ impl<'a> Output<'a> {
         if let Some(&number) = self.video_numbers.get(&(sink, stream)) {
             return Some(number);
         }
-        let picture = manager.videos.picture(sink, stream)?;
+        let picture = &manager.videos.shown(sink, stream)?.image;
         let number = VideoStreamId(u64::try_from(self.videos.len()).ok()?);
         self.videos.insert(number, picture);
         self.video_numbers.insert((sink, stream), number);
@@ -933,9 +866,9 @@ impl SurfaceAggregator {
         })
     }
 
-    /// Whether the last frame made has `sink`'s video `stream`.
-    pub(crate) fn draws_video(&self, sink: FrameSinkId, stream: VideoStreamId) -> bool {
-        self.videos.contains(&(sink, stream))
+    /// The videos the last frame made has, with a picture or not.
+    pub(crate) fn videos(&self) -> impl Iterator<Item = (FrameSinkId, VideoStreamId)> + '_ {
+        self.videos.iter().copied()
     }
 
     /// Copies `surface`, from `sink`: its passes but the root as passes of
@@ -1472,6 +1405,7 @@ mod tests {
     use protocol::viz::{CompositorFrameMetadata, ResourceFormat, SurfaceId};
 
     use super::*;
+    use crate::video_streams::Picture;
 
     const BROWSER: FrameSinkId = FrameSinkId {
         client_id: 0,
@@ -1574,14 +1508,6 @@ mod tests {
         manager
     }
 
-    impl SurfaceManager {
-        /// The videos of `sink`'s that show something.
-        pub(crate) fn videos_of(&self, sink: FrameSinkId) -> Vec<VideoStreamId> {
-            let streams = self.videos.by_sink.get(&sink);
-            streams.into_iter().flatten().map(|(s, _)| *s).collect()
-        }
-    }
-
     /// A video's place is where its page has it, under its page's
     /// transform and clip, and a picture two of one page's places show is
     /// one of the frame's; two pages' videos of one number are two. A
@@ -1598,22 +1524,24 @@ mod tests {
                 uv_rect,
             },
         };
-        let picture = |n: u32| -> SharedImageHandle { std::sync::Arc::new(n) };
+        let now = ipc::TimeTicks::now();
         let place = RectF::new(0.0, 0.0, 2.0, 2.0);
         let mut manager = manager_with_tab();
-        let mut set = |sink, stream, mailbox, n| {
+        let mut set = |sink, stream, mailbox, n: u32| {
+            let picture = Picture {
+                mailbox: protocol::viz::Mailbox(mailbox),
+                image: std::sync::Arc::new(n),
+                show_at: now,
+            };
             manager
                 .videos
-                .set(
-                    sink,
-                    VideoStreamId(stream),
-                    Some((Mailbox(mailbox), picture(n))),
-                )
+                .set_next(sink, VideoStreamId(stream), [picture], now)
                 .unwrap();
         };
         set(BROWSER, 7, 1, 10);
         set(TAB, 7, 1, 20);
         set(TAB, 8, 2, 21);
+        manager.videos.pick(now);
         let mut embedding = surface(TAB, RectF::new(0.0, 0.0, 4.0, 4.0));
         embedding.shared_quad_state = 1;
         let mut page = frame(vec![video(7, place), embedding], vec![], Color::WHITE);
@@ -1659,7 +1587,9 @@ mod tests {
         let held = made.into_owned();
         assert_eq!(held.videos.len(), 2);
         let draws = |aggregator: &SurfaceAggregator, sink, stream| {
-            aggregator.draws_video(sink, VideoStreamId(stream))
+            aggregator
+                .videos()
+                .any(|video| video == (sink, VideoStreamId(stream)))
         };
         assert!(draws(&aggregator, BROWSER, 7) && draws(&aggregator, TAB, 7));
         assert!(draws(&aggregator, TAB, 9), "though it shows nothing");
@@ -3538,7 +3468,7 @@ mod tests {
                     size: Size::new(4, 4),
                     format: ResourceFormat::Rgba8Premul,
                     shared_image: SharedImage {
-                        mailbox: Mailbox(mailbox),
+                        mailbox: protocol::viz::Mailbox(mailbox),
                     },
                 }],
                 color,

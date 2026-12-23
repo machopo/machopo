@@ -57,6 +57,7 @@ mod sink_auth;
 pub mod surface_aggregator;
 mod thread;
 mod video;
+mod video_streams;
 mod viz_main;
 mod wgpu_renderer;
 

@@ -5,6 +5,7 @@ its results in `target/bench/<name>/`.
 
     python scripts/bench.py speedometer [--inventory]  # Speedometer 3.1 in Chrome and machopo; what its suites need that machopo lacks
     python scripts/bench.py raster [--window]  # machopo's tile raster while pages scroll and its window is resized
+    python scripts/bench.py video [--cases 1080p60-still-main,...]  # a video on a page that scrolls or stops: the pictures nobody sees, and its CPU time
     python scripts/bench.py blink-perf [dom/ ...] [--against REV | --gc]  # Blink's perf tests in Chrome and machopo (or two machopos; or their GC, from traces): the list, or part of it
     python scripts/bench.py calls [--cases firstChild,...]  # what one DOM call costs from JS, in instructions
     python scripts/bench.py census blink-perf [--dirs bindings,dom] | speedometer  # what each binding call makes: scopes, roots, operations, counted
@@ -118,6 +119,17 @@ def main() -> int:
     raster.add_argument("--binary", help="measure this machopo (another commit's build), not this tree's")
     raster.add_argument("--name", help="keep the results in target/bench/raster/NAME/, to compare runs")
     raster.set_defaults(func=cmd_raster)
+
+    video = sub.add_parser(
+        "video",
+        help="whether a video plays on while its page scrolls, or its main or compositor thread stops, and its CPU "
+        "time, with a player that stands in for a decoder's (target/bench/video/video.md)",
+    )
+    video.add_argument("--cases", help="only these (comma-separated): VIDEO-PAGE-STOPS, a video of 1080p60 or 4k30, a "
+                       "page still or scrolls, what stops nothing, main or compositor (1080p60-scrolls-main)")
+    video.add_argument("--runs", type=int, default=3, help="runs of each, the median taken (default 3)")
+    video.add_argument("--profile", default="perf", help="the cargo profile (default perf: machopo's, measured)")
+    video.set_defaults(func=cmd_video)
 
     blink_perf = sub.add_parser(
         "blink-perf",
@@ -287,6 +299,13 @@ def cmd_raster(args: argparse.Namespace) -> int:
     import raster
 
     return raster.cmd_raster(args)
+
+
+def cmd_video(args: argparse.Namespace) -> int:
+    sys.path.insert(0, str(BENCH / "video"))
+    import video
+
+    return video.cmd_video(args)
 
 
 if __name__ == "__main__":
