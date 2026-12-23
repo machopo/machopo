@@ -173,6 +173,7 @@
 | `audio` 的 `ring.rs` 裡，callback 說「讀掉了」的順序（`read` 的 `Release`，混音那一頭的 `Acquire`）：少了它，混音的可能蓋掉還沒讀出來的 frame | 要處理器把讀排到後面的寫之後才會發生，x86 不會，Miri 也模擬不出來（反方向的 `written` 它抓得到） | 審查；每個 sample 都是 atomic，錯了只會有雜音，沒有未定義行為 | 有能窮舉記憶體順序的工具（loom）時再看 |
 | 三條聲音的 thread（`AudioOutputDevice`、`AudioIOThread`、`AudioDeviceThread`）一開始提高優先權（`ipc::platform::raise_thread_for_audio`） | 不提高時聲音照樣對，只在電腦很忙時斷；Linux 上本來就不做；拿掉呼叫時沒有測試失敗 | 審查；函式本身在 macOS 和 Windows 上有 `ipc` 的 `a_thread_is_raised_for_audio`。2026-12-23 手動量過，兩個平台 sandbox 裡的 renderer process 都提得上去：Windows 上 96 條忙的 thread 時不斷音，調回一般優先權就只放得出約一半；macOS（M4，10 個核心）上 30 條時不斷音，調回一般優先權就每 20 秒斷一次 | 改這三條 thread 或它們的優先權時，在這兩個平台上照樣再量一次 |
 | Windows 上開的是現在的預設裝置本身，不是 `cpal` 代表「預設」的那一個；預設換了時讓裝置算壞了（`audio` 的 `cpal_device.rs` 的 `default_output` 和 `CpalDevice::open`） | 要真的聲音系統，CI 沒有（也沒有 Windows）；改回去時沒有測試失敗，拔掉裝置之後才開不起來 | 審查；每秒問、換了或沒有了就說、關掉就停，有 `cpal_device` 的測試。2026-12-23 手動：把系統的 thread pool 的 thread 設成 STA 之後，改之前的開不起來，改之後的開得起來；真的拔掉再插回去也接得回來 | 換 `cpal` 的版本時拔一次裝置（`crates/audio/README.md` 的「測試」） |
+| `media` 建立解碼器時接住 panic（`lib.rs` 的 `audio_decoder` 包著的 `or_malformed`） | 找不到能讓 Symphonia 建立解碼器時 panic 的資料（2026-12-23 試過 7,700 萬份弄壞的設定；它的上一個發行版有）；拿掉時沒有測試失敗 | 審查；解碼、打開檔案、讀下一包、拖曳的那幾處有 `media` 的 `broken.rs` | 加新的格式、換 Symphonia 的版本時再試；找到會 panic 的就變成測試 |
 | 聲音的通道上被攻破的 renderer 送的東西沒有 fuzz（`browser` 的 fuzz 只走控制通道，會要到那條通道，但不在上面送） | 每一種壞的請求有 `audio` 的測試，解不開的訊息有 `browser` 的 `audio_service` 的；沒有試的是任意的先後 | 審查；`audio` 不能 panic（clippy 的 `unwrap_used` 那幾條） | 加進 `compromised_renderer_fuzz.rs`，拿著那一端送做出來的 `AudioHostRequest` |
 
 ## 只做過手動確認

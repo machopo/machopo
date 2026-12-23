@@ -185,10 +185,6 @@ fn a_panic_of_a_decoder_is_an_error() {
     config.extra_data[3_393] ^= 0x40;
     let mut decoder = media::audio_decoder(&config).unwrap();
     assert_eq!(decoder.send(&packet), Err(Error::Malformed));
-    // A codebook has a word of more than 32 bits, which it asserts there isn't.
-    config.extra_data[433] = 0xb3;
-    let decoder = media::audio_decoder(&config);
-    assert_eq!(decoder.err(), Some(Error::Malformed));
 }
 
 #[test]

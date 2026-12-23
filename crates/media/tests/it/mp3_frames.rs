@@ -201,13 +201,15 @@ fn theirs(file: Vec<u8>) -> (Vec<Packet>, Option<u64>) {
     let packets = std::iter::from_fn(|| reader.next_packet().ok().flatten())
         .map(|packet| {
             let skip_start = packet.trim_start.get();
+            // It may say so of more than the packet has.
+            let has = if packet.data[1] & 8 == 0 { 576 } else { 1_152 };
+            let skip_end = packet.trim_end.get().min(has);
             let start = packet.pts.get() + skip_start as i64;
             Packet {
                 data: packet.data,
                 start: start.max(0) as u64,
                 skip_start: skip_start as u32,
-                // It may say so of more than the packet has.
-                skip_end: packet.trim_end.get().min(packet.dur.get()) as u32,
+                skip_end: skip_end as u32,
             }
         })
         .collect();

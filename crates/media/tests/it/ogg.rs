@@ -168,18 +168,17 @@ fn flac_in_it_is_the_same_as_alone() {
     assert!(decoded.samples == alone.samples);
 }
 
-/// Vorbis has them in an order of its own.
+/// Vorbis has them in an order of its own, and says of some two what they have
+/// in common.
 #[test]
-fn channels_are_in_the_order_of_all_files() {
+fn channels_sound_as_what_was_made_to_them() {
+    let lossless = decode(File::new(data("surround.flac"))).unwrap();
     let decoded = decode(File::new(data("surround.oga"))).unwrap();
-    let samples = decoded.samples.as_chunks::<6>().0;
-    assert_eq!(samples.len(), 9_600);
-    // A tenth of a second in the middle.
-    let samples = &samples[2_400..7_201];
-    for (channel, hertz) in [500, 700, 300, 100, 1_100, 1_300].into_iter().enumerate() {
-        let rises = |two: &&[[f32; 6]]| two[0][channel] < 0.0 && two[1][channel] >= 0.0;
-        let found = samples.windows(2).filter(rises).count() * 10;
-        assert!(found.abs_diff(hertz) <= 30, "{channel}: {found} Hz");
+    assert_eq!(decoded.track.config.channels, 6);
+    assert_eq!(decoded.frames(), lossless.frames());
+    // Each has a tone of its own, which is 0.125 loud.
+    for (at, (sample, was)) in decoded.samples.iter().zip(&lossless.samples).enumerate() {
+        assert!((sample - was).abs() < 0.07, "{at}: {sample} for {was}");
     }
 }
 
@@ -383,7 +382,14 @@ fn it_reads_little_for_a_moment_where_it_can_jump() {
     }
     // Of which it has to find out again where the first ends.
     let in_a_row = [&pages[..], &second].concat();
-    for (what, pages) in [("one", pages), ("cut", cut), ("in a row", in_a_row)] {
+    let mut two = in_a_row.clone();
+    two.sort_by_key(|page| (page.end > 0, page.flags & FIRST == 0, page.number));
+    for (what, pages) in [
+        ("one", pages),
+        ("cut", cut),
+        ("in a row", in_a_row),
+        ("two tracks", two),
+    ] {
         let bytes = file(&pages);
         let len = bytes.len() as u64;
         for to in [60_000, FRAMES - 1] {

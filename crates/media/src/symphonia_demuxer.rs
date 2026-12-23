@@ -212,9 +212,7 @@ impl SymphoniaDemuxer {
             source,
             start,
             format,
-            // Symphonia 0.6.1 looks for ever for a moment in an Ogg file with
-            // more than one track that it knows.
-            unsearchable: opened.reader.tracks().len() > 1,
+            unsearchable: false,
             opened,
         })
     }
@@ -251,7 +249,7 @@ impl Demuxer for SymphoniaDemuxer {
 
     fn seek(&mut self, to: u64) -> Result<Sought, Error> {
         if !self.unsearchable && is_searchable(self.format, &*self.source) {
-            // Symphonia 0.6.1 may still take a frame of FLAC for none if it
+            // Symphonia may still take a frame of FLAC for none if it
             // isn't after the last one, though it was sent back.
             let goes_back = self.format == Format::Flac && self.opened.end > to;
             if self.opened.lost || !self.opened.jumps || goes_back {

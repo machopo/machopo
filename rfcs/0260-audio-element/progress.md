@@ -588,17 +588,18 @@ server 說得比較少時，600 秒的固定位元率的 MP3（沒有 Xing），
 
 - `cargo test` 都過：`media`（14+124）、`renderer` 的聲音和 `media_player`（32）、`dom_api` 的 `media`（13）、`browser` 的 `audio_element`、`autoplay`、`audio_output`（17）；`scenarios audio`。clippy 在 Linux 上，`media` 的也在 Windows 和 macOS 的 target 上。
 - **`media` 的測試在很忙時重複跑**：24 份同時、`player` 的 25 輪，加上 12 份整套的 5 輪，沒有失敗。
-- **Symphonia 0.6.1 的錯，碰到的四個**，修好的都在上游的 `main`（`a0fded45`，2026-12-05），還沒有發行：
+- **Symphonia 0.6.1 的錯，碰到的四個**。先用 0.6.1 做完，再換成上游的 `main`（`a0fded45`，已決定的事項第 28 條）：
 
-  | 什麼 | 上游 | 這裡怎麼做 |
+  | 什麼 | 上游的 `main` | 這裡怎麼做 |
   | --- | --- | --- |
-  | 三個聲道以上的 Vorbis 聲音是錯的（把合在一起的聲道拆開時，順序反了） | 修好了（#604） | 沒有繞，記在 `docs/limitations.md`。改一份 Symphonia 試過，六個聲道就都和 `ffmpeg` 一樣 |
-  | Ogg 裡有兩條認得的聲音時，拖曳會無限迴圈 | 修好了（#548） | 這種檔案不用它找，順著讀 |
+  | 三個聲道以上的 Vorbis 聲音是錯的（把合在一起的聲道拆開時，順序反了） | 修好了（#604） | 有 5.1 的測試，在 0.6.1 上會失敗 |
+  | Ogg 裡有兩條認得的聲音時，拖曳會無限迴圈 | 修好了（#548） | 原本順著讀繞過，換了之後拿掉。測試在 0.6.1 上會卡住 |
   | FLAC 往回拖到正好是一包的開頭時，後面的會不見 | 還沒（#564） | 往回時重新打開檔案 |
-  | 壞的檔案讓它 panic：打開、拆、找位置、建立解碼器、解碼時都有 | 建立 Vorbis 解碼器的 `assert` 修好了（#589），解碼時除以零還在 | 全部接住，當成檔案壞掉。建立解碼器的那一處是這次才發現漏了 |
+  | 壞的檔案讓它 panic：打開、拆、找位置、建立解碼器、解碼時都有 | 建立 Vorbis 解碼器的 `assert` 修好了（#589），其他的還在 | 全部接住，當成檔案壞掉。建立解碼器的那一處是這次才發現漏了，現在留著防之後的 |
 
-- 沒有繞、也沒有修的還有一個：上游知道 Vorbis 的設定可以讓解碼器配很多記憶體（#652）。在 renderer 裡，影響的是那個頁面。
-- **找壞資料**：弄壞的封包 2,360 萬個、弄壞的解碼器設定 2.3 億份，會 panic 的有四個地方（FLAC 兩個，是加法溢位，release 不會；Vorbis 兩個，除以零和 `assert`，release 也會）。Vorbis 的兩個變成測試，`docs/test-gaps.md` 的那一條因此拿掉。
+  換的時候測試調整了三個：兩個是和 Symphonia 比對 MP3 的（它把一包剩多長算對了，測試裡繞過舊算法的那一行要改），一個是上面的 `assert`。
+- 沒有修、也沒有繞的還有一個：上游知道 Vorbis 的設定可以讓解碼器配很多記憶體（#652）。在 renderer 裡，影響的是那個頁面。
+- **找壞資料**：用 `main` 解弄壞的封包 1,980 萬個，會 panic 的有三個地方（FLAC 兩個，是加法溢位，release 不會；Vorbis 的除以零，release 也會，變成測試）；弄壞的解碼器設定 7,700 萬份，沒有（記在 `docs/test-gaps.md`）。
 - **對照表是錯的 FLAC** 在 release 會讓 Symphonia 一直找下去（debug 是溢位的 panic），所以一次拖曳最多跳 128 次，之後改成順著讀。
 - **WPT**：`mimesniff/media` 多過 12 個（FLAC、Ogg，各種標錯的 `Content-Type`），`content-security-policy/media-src/media-src-7_2.html`（Ogg）會過了，加進清單；`html/semantics/embedded-content/media-elements` 和 `content-security-policy/media-src` 其他的照預期。
-- **mutation test**：97 個，95 個抓到。剩下兩個是同一件事：拆 FLAC 和 Ogg 時加上「這一包開頭不播的」，現在的格式都沒有這種，看不出（記在 `docs/test-gaps.md`）。第一輪沒抓到的 20 個裡，兩個是多餘的程式，拿掉了；其他的補了測試。
+- **mutation test**：換成 `main` 之後 93 個，全部抓到。另外三個測不到，記在 `docs/test-gaps.md`：拆 FLAC 和 Ogg 時加上「這一包開頭不播的」（兩個，現在的格式都沒有這種），和建立解碼器時接住 panic。第一輪（0.6.1）沒抓到 20 個：兩個是多餘的程式，拿掉了；其他的補了測試。

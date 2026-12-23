@@ -56,7 +56,8 @@ by how much of the web uses them (`target/features/priority.md`).
 
 ## Dependencies and forks
 
-`cargo build` fetches everything it builds: crates.io's crates, and our
+`cargo build` fetches everything it builds: crates.io's crates, a commit of
+[Symphonia](https://github.com/pdeljanov/Symphonia) after its last release, and our
 forks of [rusty_v8](https://github.com/wusyong/rusty_v8) (V8 itself comes
 prebuilt from its releases, for Linux x86-64, macOS arm64 and Windows
 x86-64; elsewhere, build it with `ci.py v8`, below),
