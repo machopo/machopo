@@ -31,6 +31,11 @@
 | 4 控制列和速度 | | |
 | 5 AAC、Opus | | |
 
+**第 3 段起，Windows 和 macOS 等整份做完再一次測**（2026-12-23）。第 3 段沒有動到 `audio`、`ipc` 這些碰系統的 crate，也沒有平台專屬的程式；期間每一步照樣在 Linux 上跑 `media` 在這兩個 target 的 clippy。CI 只有 Linux，所以在那之前這兩個平台上沒有東西會抓到問題。到時候兩個平台各跑：
+
+- `cargo test --workspace`、`python3 scripts/test.py scenarios audio`。
+- 人聽 `about:demo` 的 `<audio>`：播、拖曳、勾「Again and again」之後接回開頭有沒有空隙。
+
 ## 驗收
 
 | 項目 | 怎麼驗證 |
