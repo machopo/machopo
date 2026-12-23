@@ -1249,12 +1249,16 @@ content-security-policy/sandbox/
 
 # `<audio>`: the files that test it, most of them along with `<video>`, which
 # does nothing here, so that those time out once the audio's part is done.
-# Not those that wait for what `<audio>` hasn't: `loading=lazy`, `controls`,
-# playback rates, `srcObject` and `MediaSource`.
+# Not those that wait for what `<audio>` hasn't: `loading=lazy`, `srcObject`
+# and `MediaSource`.
 content-security-policy/media-src/media-src-7_2.html
 content-security-policy/media-src/media-src-7_2_2.sub.html
 editing/crashtests/deleteforward-from-before-meta-pre-line-container-containing-audio.html
+html/rendering/replaced-elements/embedded-content-rendering-rules/audio-controls-001.html
+html/rendering/replaced-elements/embedded-content-rendering-rules/audio-controls-002.html
 html/rendering/replaced-elements/embedded-content-rendering-rules/audio-without-controls.html
+html/rendering/replaced-elements/embedded-content/audio-controls-intrinsic-size.html
+html/rendering/widgets/shadow-dom.html
 html/semantics/embedded-content/media-elements/audio_loop_base.html
 html/semantics/embedded-content/media-elements/audio_loop_seek_to_eos.html
 html/semantics/embedded-content/media-elements/audio_volume_check.html

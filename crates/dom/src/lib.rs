@@ -94,6 +94,7 @@ mod language;
 mod link_sheet;
 mod lists;
 mod media;
+mod media_controls;
 mod media_query;
 mod message;
 mod message_pipe;
@@ -274,6 +275,7 @@ pub use media::{
     MediaPlayerEvent, MediaPreload, MediaReadyState, MediaSupport, PlayError, SettledPlays,
     TimeRanges,
 };
+pub use media_controls::MediaControl;
 pub use message::{
     ForwardedMessage, MessageChannel, MessageEventData, MessageEventInit, MessagePort,
     PostedMessage, SerializedMessage, StoredSerializedValue, TakenMessage,
@@ -300,8 +302,8 @@ pub use reporting::{
     ReportBodyKind, ReportingContext, ReportingObserver,
 };
 pub use resize::{
-    BoxSize, ResizeObservationState, ResizeObserver, ResizeObserverBox, ResizeObserverEntry,
-    ResizeObserverEntryValues, ResizeObserverSize,
+    BoxSize, NativeResizeObserver, ResizeObservationState, ResizeObserver, ResizeObserverBox,
+    ResizeObserverEntry, ResizeObserverEntryValues, ResizeObserverSize,
 };
 pub use screen::{BarProp, BarPropKind, Screen};
 pub use script::{
@@ -850,6 +852,9 @@ pub struct DocumentData {
     /// GetLazyLoadedAutoSizedImgObserver`): made the first time one is.
     pub(crate) lazy_load_observer: Member<IntersectionObserver>,
     pub(crate) auto_sizes_observer: Member<ResizeObserver>,
+    /// The one its media elements' controls know their room by (Blink's
+    /// `MediaControlsImpl`s have one each), made with the first.
+    pub(crate) media_controls_observer: Member<ResizeObserver>,
     /// The fonts its canvases were given, parsed (`canvas`'s
     /// `CanvasFontCache`); taken and put back, none until the first.
     pub(crate) canvas_fonts: External<Cell<Option<Box<canvas::CanvasFontCache>>>>,

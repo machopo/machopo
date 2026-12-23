@@ -31,14 +31,14 @@
 | 4a 滑桿：用滑鼠拖，由左到右和由右到左 | 完成 | 2026-12-23 |
 | 4b 改速度的聲音：WSOLA、重新取樣、時鐘 | 完成 | 2026-12-24 |
 | 4c `playbackRate`、`defaultPlaybackRate`、`preservesPitch`、`controls`、`controlsList` | 完成 | 2026-12-24 |
-| 4d 控制列 | | |
+| 4d 控制列 | 完成 | 2026-12-24 |
 | 4e WPT、情境、整段的檢查 | | |
 | 5 AAC、Opus | | |
 
 **第 3 段起，Windows 和 macOS 等整份做完再一次測**（2026-12-23）。第 3 段沒有動到 `audio`、`ipc` 這些碰系統的 crate，也沒有平台專屬的程式；期間每一步照樣在 Linux 上跑 `media` 在這兩個 target 的 clippy。CI 只有 Linux，所以在那之前這兩個平台上沒有東西會抓到問題。到時候兩個平台各跑：
 
 - `cargo test --workspace`、`python3 scripts/test.py scenarios audio`。
-- 人聽 `about:demo` 的 `<audio>`：播、拖曳、勾「Again and again」之後接回開頭有沒有空隙。
+- 人聽 `about:demo` 的 `<audio>`：播、拖曳、勾「Again and again」之後接回開頭有沒有空隙；用它自己的控制列播、拖進度和音量、從「⋮」換速度。
 
 ## 驗收
 
@@ -62,6 +62,7 @@
 | ORB：從中間要一個檔案，從頭看過的那個文件才放行 | `cargo test -p net -- orb media_urls`；`cargo test -p browser --lib -- media_urls the_middle_of` |
 | 改速度的聲音：純音的音調和雜音、長度、換速度時沒有「啪」、聽到哪裡、要先解多少、暫停、跳、循環、沒有人聽得到時 | `cargo test -p media --lib`；`cargo test -p media --test it player_rate`；`cargo test -p media_base` |
 | `playbackRate`、`defaultPlaybackRate`、`preservesPitch`、`controls`、`controlsList` | `cargo test -p dom -p dom_api -p dom_js -p renderer media`；WPT 的 `volumechange-ratechange-queue-task.html`、`controlsList.tentative.html`、`preserves-pitch.html`；情境 `audio` |
+| 控制列：有哪些、跟著元素的狀態、太窄時藏哪些；滑鼠和按鍵；頁面收到哪些事件；樣子和大小 | `cargo test -p dom -- media_controls`；`cargo test -p dom_api --test it media_controls`；`cargo test -p style --test it parts`；`cargo test -p layout --test it an_audio_with_controls`；`python3 scripts/test.py wpt html/rendering/`；`python3 scripts/test.py scenarios audio` |
 | 滑桿：按、拖、放開、在外面放開、拖的時候被停用；由左到右和由右到左；事件的順序；方向鍵；把手和軌道跟著值動 | `cargo test -p dom_api -- controls slider`；`cargo test -p dom --test it ua_shadow`；`cargo test -p layout --test it a_ranges_thumb`；`cargo test -p paint --test it range`；`python3 scripts/test.py scenarios demo-forms`；`python3 scripts/test.py wpt pointerevents/` |
 | DevTools 看到的聲音的請求 | `cargo test -p shell --test it -- a_sound_files_request_is_told` |
 | 原型的四個條件 | `prototype/README.md` 的指令，三個平台 |
@@ -799,3 +800,20 @@ server 說得比較少時，600 秒的固定位元率的 MP3（沒有 Xing），
 - **WPT**：`media-elements/` 387 項，沒有非預期的。加了 2 份：`controlsList.tentative.html`（`<audio>` 的過，`<video>` 的不過）、`preserves-pitch.html`（前 2 項過，其他的要 `AudioContext`）；`volumechange-ratechange-queue-task.html` 原本等到逾時，現在全過。
 - **沒有加的 WPT**：`playbackRate.html` 全部是 `<video>`。`user-interface/muted-playbackrate.tentative.html` 要 `playbackRate` 是 16 或 0.0625 時 `muted` 是 true，和第 31 條（照 Chrome，都有聲音）相反。
 - **mutation test**：32 個都抓到。第一次沒抓到的 1 個（`defaultPlaybackRate` 收下不支援的速度）補了測試；1 個是編譯超過時限，放寬之後抓到。
+
+### 4d 控制列
+
+2026-12-24，Linux。
+
+- **做了什麼**：`<audio controls>` 的控制列（`dom` 和 `dom_api` 的 `media_controls`，樣子在 `html.css`），由一般的按鈕、滑桿和 `<select>` 組成。`about:demo` 的 `<audio>` 用它自己的控制列，頁面原本的按鈕也留著，兩邊互相跟著。
+- **和 Chrome 152 對照**（同一個頁面，用 CDP 送一樣的滑鼠和按鍵，比大小、事件、`activeElement` 和截圖）：大小、放不下時藏的順序、頁面收到的事件、Tab 的順序、網頁改 part 的樣式的結果都一樣。刻意不同的寫在 `docs/limitations.md`。
+- **對照時找到的錯**，都修了，各有測試：
+  - 沒有東西可播時，播放和靜音的按鈕沒有變淡：一般按鈕停用時的規則蓋過了控制列的。
+  - 靜音的按鈕有焦點時，外框被裁掉一半，也被旁邊的音量滑桿蓋住。
+  - 元素的 `tabIndex` 是 -1。
+  - 焦點在控制列裡面時，元素的 `blur()` 沒有作用。這不只是 `<audio>`：任何焦點在自己的 shadow tree 裡的元素都是。
+  - 控制列放在 `<label>` 裡時，點它的空白處會去按 `<label>` 的控制項。
+- **測試**：`dom`（44 個單元測試、474 個整合測試，下同）、`dom_api`（90、308）、`dom_js`（11、1,069）、`layout`（75、582）、`paint`（14、405）、`renderer`（416）、`style`（18、685）、`style_resolver`（30、66）都過；這些 crate 的 clippy、`sanity.py` 的各項都過。
+- **情境** `audio` 加了用滑鼠和按鍵操作控制列的一段，兩種鍵盤都過。select 的選單開著時按下頁面，在它關上之前的幾毫秒按的鍵還是給選單，情境因此先點一個按鈕再等；這是 `<select>` 原本就有的，和控制列無關。
+- **WPT**：加了 4 個檔案（控制列的大小和位置、`shadow-dom.html`；後者預期不過的兩項早就過了，拿掉）。`html/rendering`、`media-elements`、`the-audio-element`、label、select、input、focus、`resize-observer`、`pointerevents`、`uievents`、`css-ui`、`shadow-dom` 共 1,077 個測試，5 個和預期不同，都和控制列無關：`input-type-button-clip.html` 失敗、`input-text-overflow-ellipsis-focused.html` 通過（4a 時就是）、`shadow-dom/` 的 3 個通過。
+- **mutation test**：110 個都抓到。第一次沒抓到的有 10 個：2 個弄壞的是多餘的檢查，拿掉了（不算在 110 個裡）；8 個補了測試（只有媒體元素有控制列、`<source>` 都試過之後、還沒載入就設的位置、播的時候走到哪裡、不在清單裡的速度、再加一次 `controls` 時不重新觀察、和圖片的 resize observer 分開、平行算 style 時也看得到 `pseudo` 屬性的規則）。

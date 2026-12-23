@@ -34,6 +34,7 @@ mod kinds;
 mod link_style;
 mod markup;
 mod media;
+mod media_controls;
 mod members;
 mod mutation_observer;
 mod node;

@@ -34,6 +34,11 @@ audio:not([controls]) {
   display: none !important;
 }
 
+audio {
+  width: 300px;
+  height: 54px;
+}
+
 dialog:not([open]):not(:popover-open) {
   display: none;
 }
@@ -730,6 +735,228 @@ input[type=reset i]:disabled, button:disabled {
   color: rgba(16, 16, 16, 0.3);
   background-color: rgba(239, 239, 239, 0.3);
   border-color: rgba(118, 118, 118, 0.3);
+}
+
+/* An `<audio>`'s controls (Chrome's `mediaControls.css`): on a pill at its
+   bottom, in a row. Chrome's look is its own images': the icons are drawn,
+   and what is before and after the thumb is its track's backgrounds, whose
+   sizes the DOM gives. After the ranges' own rules, which its two win over by
+   the order. */
+audio::-webkit-media-controls {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  width: 100%;
+  height: 100%;
+  direction: ltr;
+  color: #000;
+  font: 14px Roboto, Noto, sans-serif;
+  letter-spacing: normal;
+  word-spacing: normal;
+  text-align: start;
+  text-indent: 0;
+  text-transform: none;
+  white-space: nowrap;
+}
+
+audio::-webkit-media-controls-enclosure {
+  display: flex;
+  flex: 1;
+  justify-content: flex-end;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 0;
+  max-height: 54px;
+  overflow: hidden;
+  background-color: #f1f3f4;
+  border-radius: 100px;
+}
+
+audio::-webkit-media-controls-panel {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  min-width: 48px;
+  padding: 0 10px;
+  overflow: hidden;
+  user-select: none;
+}
+
+audio::-webkit-media-controls-play-button,
+audio::-webkit-media-controls-mute-button,
+audio::-internal-media-controls-overflow-button {
+  appearance: none;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 16px;
+  background-color: rgba(32, 33, 36, 0);
+  color: inherit;
+  cursor: pointer;
+}
+
+audio::-webkit-media-controls-play-button,
+audio::-internal-media-controls-overflow-button {
+  transition: background-color 0.25s;
+}
+
+button[pseudo="-webkit-media-controls-play-button"]:enabled:hover,
+button[pseudo="-webkit-media-controls-play-button"]:enabled:focus,
+audio::-internal-media-controls-overflow-button:hover,
+audio::-internal-media-controls-overflow-button:focus {
+  background-color: rgba(32, 33, 36, 0.06);
+}
+
+button[pseudo="-webkit-media-controls-play-button"]:disabled,
+button[pseudo="-webkit-media-controls-mute-button"]:disabled {
+  opacity: 0.3;
+  background-color: rgba(32, 33, 36, 0);
+  cursor: default;
+}
+
+/* Over the slider beside it, whose thumb is wider than that is at first */
+audio::-webkit-media-controls-mute-button {
+  position: relative;
+}
+
+audio::-internal-media-controls-icon {
+  display: block;
+  width: 20px;
+  height: 20px;
+  margin: 0 auto;
+}
+
+/* Three dots, and none of the label of the speed. */
+audio::-internal-media-controls-overflow-button {
+  background-image:
+    radial-gradient(circle at 16px 10.5px, #000 1.7px, transparent 2.3px),
+    radial-gradient(circle at 16px 16px, #000 1.7px, transparent 2.3px),
+    radial-gradient(circle at 16px 21.5px, #000 1.7px, transparent 2.3px);
+}
+
+select[pseudo="-internal-media-controls-overflow-button"]::-internal-menulist-inner {
+  visibility: hidden;
+}
+
+audio::-webkit-media-controls-current-time-display,
+audio::-webkit-media-controls-time-remaining-display {
+  flex: none;
+  opacity: 0.87;
+}
+
+audio::-webkit-media-controls-current-time-display {
+  margin-left: 5px;
+}
+
+audio::-webkit-media-controls-time-remaining-display {
+  margin-left: 4px;
+}
+
+/* The volume's slider isn't seen till the pointer has been on the button for
+   a while, or one of them has the focus. */
+audio::-webkit-media-controls-volume-control-container {
+  display: flex;
+  flex: none;
+  justify-content: flex-end;
+  min-width: 32px;
+  height: 32px;
+  border-radius: 16px;
+  background-color: rgba(32, 33, 36, 0);
+  transition: background-color 0.25s;
+}
+
+audio::-webkit-media-controls-volume-control-container:hover {
+  background-color: rgba(32, 33, 36, 0.06);
+  transition-delay: 0.2s;
+}
+
+audio::-webkit-media-controls-volume-control-container:focus-within {
+  background-color: rgba(32, 33, 36, 0.06);
+  transition-delay: 0s;
+}
+
+input[pseudo="-webkit-media-controls-timeline"],
+input[pseudo="-webkit-media-controls-volume-slider"] {
+  appearance: none;
+  box-sizing: content-box;
+  height: 4px;
+  margin: 0;
+  padding: 14px 16px;
+  border: 0;
+  border-radius: 2px;
+  background-color: transparent;
+  cursor: pointer;
+}
+
+input[pseudo="-webkit-media-controls-timeline"] {
+  flex: 1 0 0px;
+  width: 0;
+}
+
+input[pseudo="-webkit-media-controls-timeline"]:disabled {
+  cursor: default;
+}
+
+input[pseudo="-webkit-media-controls-volume-slider"] {
+  flex: none;
+  width: 0;
+  padding: 14px 0;
+  opacity: 0;
+  transition: width 0.3s, margin-left 0.3s, opacity 0.3s;
+}
+
+div[pseudo="-webkit-media-controls-volume-control-container"]:hover > input {
+  width: 52px;
+  margin-left: 16px;
+  opacity: 1;
+  transition-delay: 0.2s;
+}
+
+div[pseudo="-webkit-media-controls-volume-control-container"]:focus-within > input {
+  width: 52px;
+  margin-left: 16px;
+  opacity: 1;
+  transition-delay: 0s;
+}
+
+input[pseudo="-webkit-media-controls-timeline"]::-webkit-slider-runnable-track,
+input[pseudo="-webkit-media-controls-volume-slider"]::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 2px;
+  background-color: rgba(0, 0, 0, 0.2);
+  background-image:
+    linear-gradient(rgba(0, 0, 0, 0.87), rgba(0, 0, 0, 0.87)),
+    linear-gradient(rgba(0, 0, 0, 0.54), rgba(0, 0, 0, 0.54));
+  background-repeat: no-repeat;
+}
+
+/* The thumb's place, where there is no room for more */
+input[pseudo="-webkit-media-controls-timeline"]::-webkit-slider-runnable-track {
+  min-width: 12px;
+}
+
+input[pseudo="-webkit-media-controls-timeline"]::-webkit-slider-thumb,
+input[pseudo="-webkit-media-controls-volume-slider"]::-webkit-slider-thumb {
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  margin-top: -4px;
+  border-radius: 6px;
+  background-color: rgba(0, 0, 0, 0.87);
+  box-shadow: 0 0 10px 0 #fff;
+  opacity: 0;
+  transition: opacity 0.3s;
+}
+
+input[pseudo="-webkit-media-controls-timeline"]:enabled:hover::-webkit-slider-thumb,
+input[pseudo="-webkit-media-controls-timeline"]:enabled:focus::-webkit-slider-thumb,
+input[pseudo="-webkit-media-controls-volume-slider"]:hover::-webkit-slider-thumb,
+input[pseudo="-webkit-media-controls-volume-slider"]:focus::-webkit-slider-thumb {
+  opacity: 1;
 }
 
 /* Replaced elements clip their content (Chrome's: with

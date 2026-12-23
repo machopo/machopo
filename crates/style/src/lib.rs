@@ -7016,7 +7016,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         let mut attr_bits = 0u64;
         self.cx.for_each_attribute_local(element, |local| {
             // UA `html.css` only has subject attribute selectors on `hidden`,
-            // `dir`, `type`, and `popover`; skip hashing dynamic
+            // `dir`, `type`, `popover`, and `pseudo`; skip hashing dynamic
             // `data-*`/`aria-*`/etc. attributes when no author/shadow index
             // has subject attribute rules.
             if any_author_attr
@@ -7026,6 +7026,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                         | names::local::DIR
                         | names::local::TYPE
                         | names::local::POPOVER
+                        | names::local::PSEUDO
                 )
             {
                 let hash = names::lower_hash(local);

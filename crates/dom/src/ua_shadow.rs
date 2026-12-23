@@ -14,7 +14,8 @@
 //! options (`HTMLOptGroupElement`), an `<option>` its label before a slot
 //! of its children, one of the two shown: the label where it has one
 //! (`HTMLOptionElement`). The light children of a menu list (its options,
-//! which its popup would show) aren't rendered: nothing slots them. Each
+//! which its popup would show) aren't rendered: nothing slots them, nor an
+//! `<audio>`'s, whose tree is its controls (`media_controls`). Each
 //! element of the tree has its shadow
 //! pseudo id (its `pseudo` attribute, Blink's `ShadowPseudoId`): the
 //! pseudo-element of the host it is, which style matches its rules
@@ -92,6 +93,8 @@ enum Tree {
     OptGroup,
     /// An option's: its label and the slot of its children.
     Option,
+    /// A media element's: its controls, once it is to have any.
+    Media,
 }
 
 impl<'gc> Cx<'_, 'gc> {
@@ -112,6 +115,9 @@ impl<'gc> Cx<'_, 'gc> {
         }
         if self.is_option(element) {
             return Some(Tree::Option);
+        }
+        if self.is_media(element) {
+            return Some(Tree::Media);
         }
         Some(match self.input_kind(element)? {
             InputKind::Text
@@ -147,6 +153,9 @@ impl<'gc> Cx<'_, 'gc> {
         }
         if self.is_slot(first) {
             return Some(Tree::ListBox);
+        }
+        if self.is_part(first, crate::media_controls::CONTROLS) {
+            return Some(Tree::Media);
         }
         if self.is_part(first, DECORATION_CONTAINER) {
             let part = [CANCEL_BUTTON, SPIN_BUTTON]
@@ -243,7 +252,8 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// A node connected now, from the first control on (`inserted_connected`):
-    /// an input, a textarea, a select, an optgroup or an option scheduled.
+    /// an input, a textarea, a select, an optgroup, an option or an
+    /// `<audio>` scheduled.
     /// Out of line: the insertion's walk stays small.
     #[inline(never)]
     pub(crate) fn schedule_control_tree(&self, node: NodeRef<'gc>) {
@@ -251,6 +261,7 @@ impl<'gc> Cx<'_, 'gc> {
             || self.is_select(node)
             || self.is_option(node)
             || self.is_optgroup(node)
+            || self.is_media(node)
         {
             self.schedule_shadow_tree(node);
         }
@@ -260,7 +271,13 @@ impl<'gc> Cx<'_, 'gc> {
     /// its document is styled again, if it needs one and its document has
     /// a window (`create_scheduled_shadow_trees`).
     pub(crate) fn schedule_shadow_tree(&self, element: NodeRef<'gc>) {
-        if self.user_agent_shadow_root(element).is_some() || self.tree_of(element).is_none() {
+        let done = match self.tree_of(element) {
+            // Another document's observer may have it.
+            Some(Tree::Media) => false,
+            Some(_) => self.user_agent_shadow_root(element).is_some(),
+            None => true,
+        };
+        if done {
             return;
         }
         let id = self.node_id(element);
@@ -275,21 +292,25 @@ impl<'gc> Cx<'_, 'gc> {
     /// connected to a document with a window. The host calls it before
     /// each style update.
     pub fn create_scheduled_shadow_trees(&self) {
-        let scheduled = self.changes.forms.scheduled.take();
-        if scheduled.is_empty() {
-            self.changes.forms.scheduled.set(scheduled);
-            return;
-        }
-        // In the order the controls were made (ids are given in order), as
-        // they were scheduled, most often.
-        let mut scheduled: Vec<crate::NodeId> = scheduled.into_iter().collect();
-        scheduled.sort_unstable();
-        for id in scheduled {
-            let Some(element) = self.node_by_id(id) else {
-                continue;
-            };
-            if self.is_connected(element) && self.window_of(self.document_of(element)).is_some() {
-                self.ensure_shadow_tree(element);
+        // Again for the controls that a tree has of its own (an `<audio>`'s).
+        loop {
+            let scheduled = self.changes.forms.scheduled.take();
+            if scheduled.is_empty() {
+                self.changes.forms.scheduled.set(scheduled);
+                return;
+            }
+            // In the order the controls were made (ids are given in order),
+            // as they were scheduled, most often.
+            let mut scheduled: Vec<crate::NodeId> = scheduled.into_iter().collect();
+            scheduled.sort_unstable();
+            for id in scheduled {
+                let Some(element) = self.node_by_id(id) else {
+                    continue;
+                };
+                if self.is_connected(element) && self.window_of(self.document_of(element)).is_some()
+                {
+                    self.ensure_shadow_tree(element);
+                }
             }
         }
     }
@@ -315,8 +336,12 @@ impl<'gc> Cx<'_, 'gc> {
             ),
             None => return,
         };
-        if self.first_child(root).is_none() {
+        let shows = tree != Tree::Media || self.has_media_controls(element);
+        if shows && self.first_child(root).is_none() {
             self.build_shadow_tree(root, tree);
+        }
+        if shows && tree == Tree::Media {
+            self.observe_media_controls(element);
         }
         self.sync_shadow_tree(element);
     }
@@ -374,6 +399,7 @@ impl<'gc> Cx<'_, 'gc> {
             Tree::Button => append(root, self.create_text(document, "")),
             Tree::MenuList => labeled(MENU_LIST_INNER),
             Tree::ListBox => slot(),
+            Tree::Media => self.build_media_controls(root),
             Tree::OptGroup => {
                 labeled(OPTGROUP_LABEL);
                 slot();
@@ -478,12 +504,13 @@ impl<'gc> Cx<'_, 'gc> {
             Some(Tree::MenuList) => self.sync_menu_list(element, root),
             Some(Tree::OptGroup) => self.sync_optgroup_label(element, root),
             Some(Tree::Option) => self.sync_option_label(element, root),
+            Some(Tree::Media) => self.sync_media_controls(element),
             Some(Tree::ListBox) | None => {}
         }
     }
 
     /// `node`'s data made `data` if it isn't.
-    fn set_data_if_changed(&self, node: NodeRef<'gc>, data: &str) {
+    pub(crate) fn set_data_if_changed(&self, node: NodeRef<'gc>, data: &str) {
         let same = self.data(node).is_some_and(|old| *old.to_str() == *data);
         if !same {
             self.set_data(node, data);
@@ -492,7 +519,12 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// `element`'s attribute `name` made `value` (or removed, none) if it
     /// isn't.
-    fn set_attribute_if_changed(&self, element: NodeRef<'gc>, name: &str, value: Option<&str>) {
+    pub(crate) fn set_attribute_if_changed(
+        &self,
+        element: NodeRef<'gc>,
+        name: &str,
+        value: Option<&str>,
+    ) {
         let old = self
             .attribute_value_ns(element, None, name)
             .map(|old| old.to_owned());

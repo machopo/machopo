@@ -85,14 +85,14 @@ impl MediaPlayer for Player {
     }
 }
 
-struct Page {
-    window: Persistent<dom::Window>,
+pub(crate) struct Page {
+    pub(crate) window: Persistent<dom::Window>,
     frame: FrameId,
     /// An `<audio>` in the body, which logs what `EVENTS` fire at it (and
     /// at its `<source>`s).
-    audio: Rc<NodeRoot>,
+    pub(crate) audio: Rc<NodeRoot>,
     asked: Rc<RefCell<Asked>>,
-    dom: TestDom,
+    pub(crate) dom: TestDom,
 }
 
 const EVENTS: &[&str] = &[
@@ -110,7 +110,7 @@ const EVENTS: &[&str] = &[
 ];
 
 /// A page at `https://example.test/dir/page`, 800 by 600.
-fn media_page() -> Page {
+pub(crate) fn media_page() -> Page {
     let (mut dom, nodes, _) = page(false, &["audio"]);
     dom.0.borrow_mut().set_autoplay_without_gesture(true);
     let (document, audio) = (nodes[0].clone(), nodes[3].clone());
@@ -154,7 +154,7 @@ fn listen(dom: &mut TestDom, node: &Rc<NodeRoot>, event: &'static str) {
 }
 
 impl Page {
-    fn attribute(&mut self, name: &str, value: &str) {
+    pub(crate) fn attribute(&mut self, name: &str, value: &str) {
         self.dom
             .mutate(|cx| cx.set_attribute(self.audio.get(cx.gc), name, value));
     }
@@ -173,7 +173,7 @@ impl Page {
     }
 
     /// The microtask: the URLs players were asked for.
-    fn update(&mut self) -> Vec<String> {
+    pub(crate) fn update(&mut self) -> Vec<String> {
         let before = self.asked.borrow().loads.len();
         with_host(&self.dom, |host| dom_api::run_media_updates(host));
         self.asked.borrow().loads[before..]
@@ -184,7 +184,7 @@ impl Page {
 
     /// The tasks due by `now`: the events and the promises settled, in
     /// order.
-    fn run(&mut self, now: f64) -> Vec<String> {
+    pub(crate) fn run(&mut self, now: f64) -> Vec<String> {
         crate::run_due(
             &self.dom,
             &dom::GlobalRoot::Window(self.window.clone()),
@@ -213,18 +213,18 @@ impl Page {
             .read(|cx| cx.now_since(Some(self.window.get(cx.gc))))
     }
 
-    fn tell(&mut self, event: &MediaPlayerEvent) {
+    pub(crate) fn tell(&mut self, event: &MediaPlayerEvent) {
         let player = self.asked.borrow().loads.last().unwrap().1.player;
         self.dom
             .mutate(|cx| cx.media_player_event(self.audio.get(cx.gc), player, event));
     }
 
-    fn all_there(&mut self) {
+    pub(crate) fn all_there(&mut self) {
         self.tell(&MediaPlayerEvent::Metadata { duration: 4.0 });
         self.tell(&MediaPlayerEvent::Ready(MediaReadyState::EnoughData));
     }
 
-    fn play(&mut self, promise: u64) {
+    pub(crate) fn play(&mut self, promise: u64) {
         self.dom
             .mutate(|cx| cx.play_media(self.audio.get(cx.gc), promise))
             .unwrap();

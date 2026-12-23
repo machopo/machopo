@@ -260,7 +260,12 @@
 - 有 `loop` 的 `<audio>` 在這些情形接回開頭時有空隙（跳回去，和 Chromium 的一樣）：檔案不到 10 ms、最後一段聲音已經送出去才設 `loop`、不知道總長度的檔案開頭已經丟掉（那時回到還留著的最前面；哪裡都不能跳的就播完）。
 - `<audio>` 暫停時跳到最後，`ended` 是 true，但是不發 `ended` 事件，和 Chrome 一樣（HTML 和 Firefox 會發）。
 - `<audio>` 的網址裡的 `#t=`（Media Fragments）沒有作用，從頭開始播。
-- `HTMLMediaElement` 沒有 `loading`（`loading=lazy` 的 `<audio>` 馬上載入）、`srcObject`、`textTracks`、`audioTracks`、`videoTracks`、`addTextTrack()`、`captureStream()`、`setSinkId()`、`mediaKeys`。有 `controls` 屬性的 `<audio>` 不藏起來，但是沒有控制列，是一個 inline 的框，裡面的替代內容照樣顯示。
+- `HTMLMediaElement` 沒有 `loading`（`loading=lazy` 的 `<audio>` 馬上載入）、`srcObject`、`textTracks`、`audioTracks`、`videoTracks`、`addTextTrack()`、`captureStream()`、`setSinkId()`、`mediaKeys`。
+- `<audio controls>` 的控制列照 Chrome 152（300 × 54，太窄時藏掉的順序也是），不同的地方：
+  - 「⋮」直接列出 8 種速度，沒有「下載」，所以 `controlsList` 只有 `noplaybackrate` 有作用；有了它、或長度是無限的（電台）時沒有「⋮」（Chrome 還有「下載」）。
+  - 靜音的圖示是喇叭加一個叉（Chrome 是一條斜線）；時間的文字往左約半個 pixel；選單裡的「Normal」只有英文。
+  - 焦點在 `<audio>` 本身時的方向鍵、Home、End、Space 在頁面的 listener 之後才做，頁面能用 `preventDefault()` 擋掉（Chrome 在那之前就做了）。
+  - 進度條上「載入好的」那一段只到播放位置後面約 2 MiB：machopo 只先下載那麼多。
 - `<audio>` 的成員只給 JS：`dom_wasm` 的 WIT 只有它的型別。
 
 ## Paint 和 raster

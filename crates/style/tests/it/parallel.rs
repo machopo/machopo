@@ -298,6 +298,7 @@ fn html_presentational_hints_tables_dir_and_contenteditable() {
         <div id='autodir' dir='auto'>\u{05D0}\u{05D1}</div>
         <bdi id='bdi'>abc</bdi>
         <img id='img' width='40' height='20'>
+        <button id='pseudo' pseudo='-webkit-media-controls-play-button'></button>
         <ol id='ol' start='5' reversed><li id='oli' value='9'>x</li></ol>
         <table id='tbl' border='2' cellpadding='6' bordercolor='navy'>
             <thead><tr><th id='th0' align='right'>H</th></tr></thead>

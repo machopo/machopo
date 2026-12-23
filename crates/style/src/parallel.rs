@@ -1714,6 +1714,7 @@ fn push_node_record<'gc>(
                         | names::local::DIR
                         | names::local::TYPE
                         | names::local::POPOVER
+                        | names::local::PSEUDO
                 )
             {
                 let hash = names::lower_hash(attr_local);

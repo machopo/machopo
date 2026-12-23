@@ -474,7 +474,8 @@ fn retarget_target<'gc>(
 /// targets each entry sees are `shadow_entries`', worked out before any
 /// listener).
 /// A slottable goes on to its slot, into the shadow tree, whose root's
-/// host is in the target's tree: the target stays.
+/// host is in the target's tree: the target stays. Not DOM's: what the user
+/// does with a media element's controls doesn't leave them.
 fn shadow_path<'gc>(
     cx: &dom::Cx<'_, 'gc>,
     event: Gc<'gc, Event>,
@@ -501,6 +502,12 @@ fn shadow_path<'gc>(
     // for a run of parents (`Retargeter`).
     let mut last_in: Option<(ScopeKey<'gc>, bool)> = None;
     while let Some(parent) = parent_of(cx, event, at, first_root) {
+        if let TargetRef::Node(root) = at
+            && cx.is_shadow_root(root)
+            && crate::media_controls::keeps(cx, event, &path)
+        {
+            break;
+        }
         // Whether the parent is in the tree of the target so far (a
         // window is the document's): it sees that target, not itself.
         let key = ScopeKey::of(cx, parent);

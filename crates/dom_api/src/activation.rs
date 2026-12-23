@@ -46,8 +46,8 @@ pub(crate) enum Activation {
     },
     /// A label, and the node the event was dispatched at.
     Label { target: NodeRoot },
-    /// A button that submits/resets its form owner or invokes a popover, plus
-    /// the original click target.
+    /// A button that submits/resets its form owner or invokes a popover, or
+    /// one of a media element's controls, plus the original click target.
     Button { target: NodeRoot },
     /// An `<a>` or `<area>` with an `href`.
     Hyperlink,
@@ -68,6 +68,7 @@ pub(crate) fn has_activation_behavior<'gc>(cx: &ApiCx<'_, 'gc>, target: TargetRe
         || (cx.qualified_name(node) == Some(QualifiedName::html(local::LABEL))
             && cx.label_control(node).is_some())
         || crate::hyperlink::is_hyperlink(cx, node)
+        || crate::media_controls::is_button(cx, node)
 }
 
 /// A click's activation target (DOM's): `path`'s target if it has an
@@ -222,6 +223,9 @@ fn activation_behavior<H: ScriptHost>(
         Activation::Button {
             target: orig_target,
         } => {
+            if crate::media_controls::clicked(host, element) {
+                return;
+            }
             enum ButtonAction {
                 None,
                 Reset(NodeRoot),
@@ -363,8 +367,8 @@ fn fire_input_event<H: ScriptHost>(
 }
 
 /// HTML's interactive content (Blink's `IsInteractiveContent`): a click on
-/// it in a label is its own, not the label's control's. `<audio>` and
-/// `<video>` with controls, `<img usemap>` aren't yet.
+/// it in a label is its own, not the label's control's. `<img usemap>`
+/// isn't yet.
 fn is_interactive<'gc>(cx: &ApiCx<'_, 'gc>, node: NodeRef<'gc>) -> bool {
     let Some(name) = cx.qualified_name(node) else {
         return false;
@@ -375,6 +379,7 @@ fn is_interactive<'gc>(cx: &ApiCx<'_, 'gc>, node: NodeRef<'gc>) -> bool {
     match name.local() {
         local::A => cx.attribute_value_by_id(node, local::HREF).is_some(),
         local::INPUT => cx.input_kind(node) != Some(InputKind::Hidden),
+        local::AUDIO => cx.has_media_controls(node),
         local::BUTTON
         | local::DETAILS
         | local::EMBED
@@ -411,7 +416,8 @@ fn label_activation<H: ScriptHost>(
             if in_label && is_interactive(cx, node) {
                 return None;
             }
-            at = cx.parent(node);
+            // From inside a control's own tree too.
+            at = cx.parent_or_shadow_host(node);
         }
         if cx.is_disabled_form_control(control) {
             return None;

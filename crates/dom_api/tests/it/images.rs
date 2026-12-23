@@ -332,7 +332,10 @@ fn sizes_auto_is_the_width() {
     let observed = dom.read(|cx| {
         let window = cx.window_of(cx.document_of(narrow.get(cx.gc))).unwrap();
         let observer = cx.window_resize_observers(window)[0];
-        assert!(cx.is_auto_sizes_observer(observer));
+        assert_eq!(
+            cx.native_resize_observer_of(observer),
+            Some(dom::NativeResizeObserver::AutoSizes)
+        );
         cx.resize_observations(observer).len()
     });
     assert_eq!(observed, 2, "the lazy ones");

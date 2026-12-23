@@ -2289,12 +2289,14 @@ mod tests {
         assert!(ua.other.iter().any(|h| !ua.cold(*h).is_multi_selector()));
 
         // Verify `collect_rule_blocks`'s UA-only attribute fast filter: every
-        // subject attribute in `html.css` must be in {HIDDEN, DIR, TYPE, POPOVER}.
+        // subject attribute in `html.css` must be in {HIDDEN, DIR, TYPE, POPOVER,
+        // PSEUDO}.
         let allowed = [
             names::local::HIDDEN,
             names::local::DIR,
             names::local::TYPE,
             names::local::POPOVER,
+            names::local::PSEUDO,
         ];
         for &attr_key in ua.attrs.keys() {
             assert!(

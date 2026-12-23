@@ -2401,6 +2401,7 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
         responsive_images: None,
         lazy_load_observer: None,
         auto_sizes_observer: None,
+        media_controls_observer: None,
         canvas_fonts: elise::External::new(Cell::new(None)),
         origin: None,
         discarded: Cell::new(false),

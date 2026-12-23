@@ -3,10 +3,11 @@
 //! editor`, `::placeholder`), the author's (the host's tree's: the
 //! document's, or the shadow tree's it is in, not another), styled again
 //! with their host; a control's native look (`effective_appearance`), its
-//! parts' too, none where the author styles it.
+//! parts' too, none where the author styles it; an `<audio>`'s controls,
+//! whose own parts' rules win over a page's controls'.
 
-use computed_style::{ComputedStyle, Display, EffectiveAppearance, WhiteSpaceCollapse};
-use dom::{ShadowRootInit, ShadowRootMode, SlotAssignmentMode};
+use computed_style::{ComputedStyle, Display, EffectiveAppearance, Size, WhiteSpaceCollapse};
+use dom::{MediaControl, ShadowRootInit, ShadowRootMode, SlotAssignmentMode};
 use gfx::Color;
 
 use crate::Page;
@@ -146,4 +147,110 @@ fn a_controls_native_look() {
             .effective_appearance
     });
     assert_eq!(cancel, EffectiveAppearance::SearchFieldCancelButton);
+}
+
+#[test]
+fn an_audios_controls() {
+    let mut page = Page::new(
+        "<!doctype html><style>
+           audio::-webkit-media-controls-mute-button { display: none }
+           audio::-webkit-media-controls-panel { background-color: rgb(1, 2, 3) }
+           audio::-webkit-media-controls-play-button,
+           audio::-webkit-media-controls-volume-slider { transition: none }
+           input { width: 77px; margin: 9px } button { width: 99px }
+         </style><audio id=a controls></audio>",
+    );
+    page.with("a", |cx, audio| cx.ensure_shadow_tree(audio));
+    /// The style of a control, or of what is `up` elements up from it.
+    fn styles(page: &mut Page, control: MediaControl, up: usize) -> std::sync::Arc<ComputedStyle> {
+        page.recalc();
+        let token = &page.token;
+        let document = &page.document;
+        page.dom.read(|cx| {
+            let audio = crate::by_id(cx, document.get(cx.gc), "a").unwrap();
+            let control = cx.media_control_of(audio, control).unwrap();
+            let node = std::iter::successors(Some(control), |&node| cx.parent(node)).nth(up);
+            cx.computed_style(node.unwrap(), token)
+                .expect("styled")
+                .clone()
+        })
+    }
+    /// A slider's track and thumb.
+    fn slider(page: &mut Page, control: MediaControl) -> [std::sync::Arc<ComputedStyle>; 2] {
+        page.recalc();
+        let token = &page.token;
+        let document = &page.document;
+        page.dom.read(|cx| {
+            let audio = crate::by_id(cx, document.get(cx.gc), "a").unwrap();
+            let slider = cx.media_control_of(audio, control).unwrap();
+            let thumb = cx.slider_thumb(slider).unwrap();
+            [cx.parent(thumb).unwrap(), thumb]
+                .map(|node| cx.computed_style(node, token).expect("styled").clone())
+        })
+    }
+    let px = |px: f32| Size::Px(px);
+    // The page's rules for its own controls aren't these', but the pseudo
+    // elements' are.
+    let play = styles(&mut page, MediaControl::Play, 0);
+    assert_eq!(
+        (play.box_data.width.clone(), play.box_data.height.clone()),
+        (px(32.0), px(32.0))
+    );
+    assert_eq!(play.effective_appearance, EffectiveAppearance::None);
+    // Nothing to play.
+    assert_eq!(play.opacity, 0.3);
+    assert_eq!(play.resolve(&play.background_color).a, 0);
+    assert_eq!(
+        styles(&mut page, MediaControl::Mute, 0).display,
+        Display::None
+    );
+    // The focus ring of the one that mutes is all there: not under the
+    // slider beside it, nor cut off by what is around both.
+    let mute = styles(&mut page, MediaControl::Mute, 0);
+    assert_eq!(mute.position, computed_style::Position::Relative);
+    let around = styles(&mut page, MediaControl::Mute, 1);
+    assert_eq!(around.overflow_x, computed_style::Overflow::Visible);
+    let panel = styles(&mut page, MediaControl::Play, 1);
+    assert_eq!(panel.resolve(&panel.background_color), Color::rgb(1, 2, 3));
+    page.with("a", |cx, audio| {
+        let play = cx.media_control_of(audio, MediaControl::Play).unwrap();
+        cx.remove_attribute(play, "disabled");
+        cx.set_hover_element(cx.document_of(audio), Some(play));
+    });
+    let play = styles(&mut page, MediaControl::Play, 0);
+    assert_eq!(play.opacity, 1.0);
+    let hovered = play.resolve(&play.background_color);
+    assert_eq!(hovered, Color::rgba(32, 33, 36, 15));
+    // Both sliders are drawn as CSS says, not as the platform does, though
+    // the rules for any range are as specific.
+    for control in [MediaControl::Timeline, MediaControl::Volume] {
+        let style = styles(&mut page, control, 0);
+        assert_eq!(style.box_data.width, px(0.0), "{control:?}");
+        assert_eq!(style.effective_appearance, EffectiveAppearance::None);
+        let [track, thumb] = slider(&mut page, control);
+        assert_eq!(track.box_data.height, px(4.0));
+        assert_eq!(track.backgrounds.background_image.len(), 2);
+        assert_eq!(thumb.effective_appearance, EffectiveAppearance::None);
+        assert_eq!(
+            (thumb.box_data.width.clone(), thumb.box_data.height.clone()),
+            (px(12.0), px(12.0))
+        );
+        assert_eq!(thumb.opacity, 0.0);
+    }
+    // The volume's is there once the pointer is on it or on its button.
+    page.with("a", |cx, audio| {
+        let mute = cx.media_control_of(audio, MediaControl::Mute).unwrap();
+        cx.set_hover_element(cx.document_of(audio), Some(mute));
+    });
+    let volume = styles(&mut page, MediaControl::Volume, 0);
+    assert_eq!(
+        (volume.box_data.width.clone(), volume.opacity),
+        (px(52.0), 1.0)
+    );
+    // What is hidden has no box, whatever the parts' own `display`.
+    page.with("a", |cx, audio| cx.set_media_controls_width(audio, 60.0));
+    assert_eq!(
+        styles(&mut page, MediaControl::Volume, 1).display,
+        Display::None
+    );
 }

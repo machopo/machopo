@@ -7,8 +7,8 @@
 //! `LocalFrameView::NotifyResizeObservers` in its lifecycle's loop).
 
 use dom::{
-    BoxSize, ErrorInfo, NodeKind, NodeRef, ResizeObserver, ResizeObserverBox, ResizeObserverEntry,
-    ResizeObserverEntryValues, ResizeObserverSize, Window,
+    BoxSize, ErrorInfo, NativeResizeObserver, NodeKind, NodeRef, ResizeObserver, ResizeObserverBox,
+    ResizeObserverEntry, ResizeObserverEntryValues, ResizeObserverSize, Window,
 };
 use elise::{Gc, Persistent};
 
@@ -188,15 +188,13 @@ pub fn gather_and_broadcast<H: ScriptHost>(
         gathered
     });
     for (observer, targets) in gathered {
-        // A document's observer of its lazy `<img>`s with `sizes="auto"`:
-        // each still so, and rendered, selects its source again (Blink's
-        // `HTMLImageElement::OnResize`; one that stopped being rendered
-        // isn't a relevant mutation), no script called.
-        let auto_sizes = host.mutate(|cx| {
+        // A document's own: no script called. Nothing is done for a target
+        // that stopped being rendered.
+        let native = host.mutate(|cx| {
             let observer = observer.get(cx.gc);
-            if !cx.is_auto_sizes_observer(observer) {
+            let Some(native) = cx.native_resize_observer_of(observer) else {
                 return false;
-            }
+            };
             for target in &targets {
                 let target = target.get(cx.gc);
                 let values = entry_values(cx, target);
@@ -206,16 +204,25 @@ pub fn gather_and_broadcast<H: ScriptHost>(
                         layout.element_box(cx.node_id(target)).is_some()
                     })
                     .unwrap_or(false);
-                if rendered
-                    && cx.allows_auto_sizes(target)
-                    && cx.image_uses_srcset_or_picture(target)
-                {
-                    crate::image::select_again(cx, target);
+                if !rendered {
+                    continue;
+                }
+                match native {
+                    // One still lazy with `sizes="auto"` selects its source
+                    // again (Blink's `HTMLImageElement::OnResize`).
+                    NativeResizeObserver::AutoSizes => {
+                        if cx.allows_auto_sizes(target) && cx.image_uses_srcset_or_picture(target) {
+                            crate::image::select_again(cx, target);
+                        }
+                    }
+                    NativeResizeObserver::MediaControls => {
+                        cx.set_media_controls_width(target, values.content_box.inline);
+                    }
                 }
             }
             true
         });
-        if auto_sizes {
+        if native {
             continue;
         }
         let entries: Vec<Persistent<ResizeObserverEntry>> = host.mutate(|cx| {

@@ -1799,8 +1799,10 @@
          it plays or not (<code>currentTime</code>), and plays from its start again after its end:
          by itself if it is to (<code>loop</code>), with no gap in between. Slower or faster
          (<code>playbackRate</code>), its notes stay as high as they are, unless they are not to
-         (<code>preservesPitch</code>).</p>
-      <audio id="audio-tune"></audio>
+         (<code>preservesPitch</code>). Its own controls (<code>controls</code>) and the page's
+         below work the same tune: with the mouse, or with the keys, on one of them or on all of
+         it (Space, the arrows, Home and End).</p>
+      <audio id="audio-tune" controls></audio>
       <p>
         <button id="audio-play-btn" type="button">Play</button>
         <button id="audio-pause-btn" type="button">Pause</button>
@@ -1882,16 +1884,22 @@
             tune.currentTime = to;
           });
         }
-        document.getElementById("audio-volume").addEventListener("input", (event) => {
-          tune.volume = event.target.value;
+        const volume = document.getElementById("audio-volume");
+        volume.addEventListener("input", () => {
+          tune.volume = volume.value;
+        });
+        tune.addEventListener("volumechange", () => {
+          volume.value = tune.volume;
         });
         document.getElementById("audio-loop").addEventListener("change", (event) => {
           tune.loop = event.target.checked;
         });
-        document.getElementById("audio-speed").addEventListener("change", (event) => {
-          tune.playbackRate = event.target.value;
+        const speed = document.getElementById("audio-speed");
+        speed.addEventListener("change", () => {
+          tune.playbackRate = speed.value;
         });
         tune.addEventListener("ratechange", () => {
+          speed.value = tune.playbackRate;
           document.getElementById("audio-rate").textContent = `At ${tune.playbackRate} times its speed.`;
         });
         document.getElementById("audio-pitch").addEventListener("change", (event) => {

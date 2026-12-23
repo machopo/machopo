@@ -768,8 +768,10 @@ pub(crate) fn fire_change<H: ScriptHost>(host: &mut H, element: &NodeRoot) {
 
 /// A trusted plain `input` at `element` (HTML's "fire an event named
 /// input", as WebDriver's clear does): bubbling, composed, not cancelable.
+/// Then what a media element's controls do.
 pub(crate) fn fire_plain_input<H: ScriptHost>(host: &mut H, element: &NodeRoot) {
     fire_plain(host, element, event::INPUT, true);
+    crate::media_controls::changed(host, element);
 }
 
 fn fire_plain<H: ScriptHost>(host: &mut H, element: &NodeRoot, event_type: NameId, composed: bool) {

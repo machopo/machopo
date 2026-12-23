@@ -59,12 +59,38 @@ pub struct ResizeObserver {
     callback: JsEdge,
     /// Its observations, weakly: the elements keep them.
     observations: Member<HeapVector<ResizeObservationRef>>,
-    /// Whether it is a document's observer of its lazy `<img>`s with
-    /// `sizes="auto"` (no script's: the engine selects their sources
-    /// again in its stead), delivered before the others (Blink's
-    /// `DeliveryTime::kBeforeOthers`).
-    auto_sizes: Cell<bool>,
+    /// Of a document's own, what it is for: `NativeResizeObserver::code`'s,
+    /// 0 for a script's.
+    native: Cell<u8>,
     wrapper: JsEdge,
+}
+
+/// What a document's own observer is for: no script is called, the engine
+/// does something in its stead (Blink's `ResizeObserver::Delegate`), before
+/// the scripts' observers are (its `DeliveryTime::kBeforeOthers`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeResizeObserver {
+    /// Its lazy `<img>`s with `sizes="auto"` select their sources again.
+    AutoSizes,
+    /// Its media elements' controls hide what there is no room for.
+    MediaControls,
+}
+
+impl NativeResizeObserver {
+    fn code(self) -> u8 {
+        match self {
+            Self::AutoSizes => 1,
+            Self::MediaControls => 2,
+        }
+    }
+
+    fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::AutoSizes),
+            2 => Some(Self::MediaControls),
+            _ => None,
+        }
+    }
 }
 
 /// An observation held weakly, on its observer's list.
@@ -144,7 +170,7 @@ impl<'gc> Cx<'_, 'gc> {
             ResizeObserverInit {
                 callback: (),
                 observations: None,
-                auto_sizes: Cell::new(false),
+                native: Cell::new(0),
                 wrapper: (),
             },
         );
@@ -368,31 +394,61 @@ impl<'gc> Cx<'_, 'gc> {
         let mut observers: Vec<_> = (0..list.len())
             .filter_map(|index| list.get(self.gc, index)?.observer.get(self.gc))
             .collect();
-        observers.sort_by_key(|observer| !observer.auto_sizes.get());
+        observers.sort_by_key(|observer| observer.native.get() == 0);
         observers
     }
 
-    /// `document`'s observer of its lazy `<img>`s with `sizes="auto"`,
-    /// made at the first; none without a window.
-    pub(crate) fn auto_sizes_observer(
+    /// `document`'s own observer for `native`, made at the first; none
+    /// without a window.
+    fn native_resize_observer(
         &self,
         document: NodeRef<'gc>,
+        native: NativeResizeObserver,
     ) -> Option<Gc<'gc, ResizeObserver>> {
         let window = self.window_of(document)?;
         let data = self.document_data(document)?;
-        if let Some(observer) = data.auto_sizes_observer.get(self.gc) {
+        let member = match native {
+            NativeResizeObserver::AutoSizes => &data.auto_sizes_observer,
+            NativeResizeObserver::MediaControls => &data.media_controls_observer,
+        };
+        if let Some(observer) = member.get(self.gc) {
             return Some(observer);
         }
         let observer = self.create_resize_observer(window);
-        observer.auto_sizes.set(true);
-        data.auto_sizes_observer.set(self.gc, Some(observer));
+        observer.native.set(native.code());
+        member.set(self.gc, Some(observer));
         Some(observer)
     }
 
-    /// Whether `observer` is a document's observer of its lazy `<img>`s
-    /// with `sizes="auto"`.
-    pub fn is_auto_sizes_observer(&self, observer: Gc<'gc, ResizeObserver>) -> bool {
-        observer.auto_sizes.get()
+    /// What `observer` is for, if it is a document's own.
+    pub fn native_resize_observer_of(
+        &self,
+        observer: Gc<'gc, ResizeObserver>,
+    ) -> Option<NativeResizeObserver> {
+        NativeResizeObserver::from_code(observer.native.get())
+    }
+
+    /// `element`, a media element with controls, observed by its document's
+    /// observer of those, and by no other document's.
+    pub(crate) fn observe_media_controls(&self, element: NodeRef<'gc>) {
+        let native = NativeResizeObserver::MediaControls;
+        let Some(observer) = self.native_resize_observer(self.document_of(element), native) else {
+            return;
+        };
+        if self.resize_observation_of(observer, element).is_some() {
+            return;
+        }
+        let observations = self.element_resize_observations(element, false);
+        let others: Vec<_> = observations
+            .into_iter()
+            .flat_map(|list| (0..list.len()).filter_map(move |index| list.get(self.gc, index)))
+            .filter_map(|observation| observation.observer.get(self.gc))
+            .filter(|of| of.native.get() == native.code())
+            .collect();
+        for other in others {
+            self.unobserve_resize(other, element);
+        }
+        self.observe_resize(observer, element, ResizeObserverBox::ContentBox);
     }
 
     /// `element`, an `<img>` whose source size is its width
@@ -402,7 +458,8 @@ impl<'gc> Cx<'_, 'gc> {
     pub fn observe_auto_sizes(&self, element: NodeRef<'gc>, observe: bool) {
         let document = self.document_of(element);
         if observe {
-            if let Some(observer) = self.auto_sizes_observer(document) {
+            let native = NativeResizeObserver::AutoSizes;
+            if let Some(observer) = self.native_resize_observer(document, native) {
                 self.observe_resize(observer, element, ResizeObserverBox::ContentBox);
             }
         } else if let Some(observer) = self

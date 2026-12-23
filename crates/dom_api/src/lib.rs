@@ -120,6 +120,7 @@ mod link_style;
 mod list_box;
 mod location;
 mod markup;
+mod media_controls;
 mod media_element;
 mod media_query_list;
 mod menu_list;

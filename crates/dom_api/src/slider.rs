@@ -21,6 +21,8 @@ use crate::typed::ScriptHost;
 pub(crate) struct Slider {
     range: NodeRoot,
     thumb: NodeRoot,
+    /// The media element that waits for the release to play on.
+    waits: Option<NodeRoot>,
 }
 
 /// A press of the primary button on `target` (its `mousedown` not
@@ -31,7 +33,7 @@ pub(crate) fn pressed<H: ScriptHost>(
     target: &NodeRoot,
     point: PointF,
 ) -> Option<Slider> {
-    let (slider, on_thumb) = host.mutate(|cx| {
+    let (mut slider, on_thumb) = host.mutate(|cx| {
         let target = target.get(cx.gc);
         let (range, thumb) = cx
             .slider_at(target)
@@ -41,9 +43,11 @@ pub(crate) fn pressed<H: ScriptHost>(
         let slider = Slider {
             range: cx.root(range),
             thumb: cx.root(thumb),
+            waits: None,
         };
         Some((slider, Gc::ptr_eq(target, thumb)))
     })?;
+    slider.waits = crate::media_controls::scrubs(host, &slider.range);
     if !on_thumb {
         slide_to(host, &slider, point);
     }
@@ -72,6 +76,9 @@ pub(crate) fn released<H: ScriptHost>(host: &mut H, slider: &Slider) {
         let _ = cx.release_pointer_capture(slider.thumb.get(cx.gc), MOUSE_POINTER_ID);
     });
     crate::editing::commit(host, &slider.range);
+    if let Some(element) = &slider.waits {
+        crate::media_controls::scrubbed(host, element);
+    }
 }
 
 /// The value where the middle of the thumb is at `point`, or as near as it

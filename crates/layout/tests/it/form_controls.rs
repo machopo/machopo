@@ -257,6 +257,52 @@ fn controls_baselines() {
     assert_eq!(r["textarea"].bottom(), r["z2"].bottom());
 }
 
+/// An `<audio>` with controls is a box of its own size, on the line on its
+/// bottom margin edge; its shadow tree is laid out in it, neither its
+/// children nor its pseudo-elements are.
+#[test]
+fn an_audio_with_controls() {
+    let r = lay_out(
+        "<style>.t::before { content: ''; display: block; height: 90px }</style>
+         <div style='font: 20px/40px Lato'>
+           <span style='display: inline-block' id=z></span>
+           <audio controls id=inline style='margin: 3px 0 5px' class=t>x</audio>
+         </div>
+         <div style='width: 400px'>
+           <audio controls id=block style='display: block'></audio>
+           <audio controls id=wide style='width: 100%; height: 70px; box-sizing: border-box;
+                                          border: 5px solid'></audio>
+           <audio controls id=auto style='width: auto; height: auto'></audio>
+           <audio id=none style='display: block'></audio>
+         </div>
+         <div style='display: flex; width: 400px'>
+           <audio controls id=item style='height: auto; align-self: center'></audio>
+         </div>",
+    );
+    assert_size(&r, "inline", 300.0, 54.0);
+    assert_eq!(r["inline"].bottom() + 5.0, r["z"].bottom());
+    // It doesn't fill its container.
+    assert_size(&r, "block", 300.0, 54.0);
+    assert_size(&r, "wide", 400.0, 70.0);
+    assert_size(&r, "auto", 0.0, 0.0);
+    assert!(!r.contains_key("none"));
+    assert_size(&r, "item", 300.0, 0.0);
+    // Its controls fill it, up to a pill's height at its bottom.
+    let at = |id: &str, part: &str| {
+        let (outer, inner) = (r[id], r[&format!("{id}{part}")]);
+        (
+            inner.x - outer.x,
+            inner.y - outer.y,
+            inner.width,
+            inner.height,
+        )
+    };
+    assert_eq!(at("inline", "/0"), (0.0, 0.0, 300.0, 54.0));
+    assert!(!r.contains_key("inline/1"));
+    assert_eq!(at("wide", "/0"), (5.0, 5.0, 390.0, 60.0));
+    assert_eq!(at("wide", "/0/0"), (5.0, 11.0, 390.0, 54.0));
+}
+
 #[test]
 fn a_buttons_content_is_centered_in_it() {
     let r = lay_out(

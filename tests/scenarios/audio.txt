@@ -1,8 +1,9 @@
 # about:demo's tune: refused before anyone acts on the page; paused after a
 # click plays it, it is where it is sent, goes on from there to its end, and
 # from its start after that, or by itself while it is to; and it goes faster, or
-# slower and lower. Only in a real window
-# is it heard; without one it takes its time all the same.
+# slower and lower. Then the same with its own controls, the mouse and the
+# keys. Only in a real window is it heard; without one it takes its time all
+# the same.
 navigate about:demo
 wait-loaded
 wait-text #audio-early "Before a click: NotAllowedError."
@@ -47,3 +48,29 @@ key Enter
 wait-text #audio-rate "At 0.75 times its speed."
 wait-text #audio-note "Ended."
 wait-text #audio-time "3.0 of 3.0 s"
+# Its controls: pressed in the middle, on the timeline, it goes there, and
+# the keys take it to its ends. (Not at once after the menu above: till the
+# press has closed that, it takes the keys.)
+click #audio-start-btn
+wait-text #audio-time "0.0 of 3.0 s"
+click #audio-tune
+key End
+wait-text #audio-time "3.0 of 3.0 s"
+key Home
+wait-text #audio-time "0.0 of 3.0 s"
+# The button before the timeline plays.
+key shift+Tab
+key Space
+wait-text #audio-note "Playing."
+key Tab
+key End
+wait-text #audio-note "Ended."
+# The speeds are the last of them, past the volume and what mutes it.
+key Tab
+key Tab
+key Tab
+key Space
+key ArrowDown
+key Enter
+wait-text #audio-rate "At 1 times its speed."
+screenshot controls

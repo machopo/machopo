@@ -103,7 +103,8 @@ fn clear_and_search<H: ScriptHost>(host: &mut H, field: &NodeRoot) {
 /// arrows go a step up or down (`slider::arrow_key`), PageUp and PageDown
 /// a tenth of the range, Home and End to the ends, `input` and `change` if
 /// the value changed; a search field's Escape, while it has a value, empties it and
-/// fires `search`. Whether it took the key.
+/// fires `search`; an `<audio>`'s go to its controls
+/// (`media_controls::keydown`). Whether it took the key.
 pub(crate) fn keydown<H: ScriptHost>(host: &mut H, element: &NodeRoot, key: &str) -> bool {
     let (kind, mutable, disabled) = host.read(|cx| {
         let node = element.get(cx.gc);
@@ -161,7 +162,8 @@ pub(crate) fn keydown<H: ScriptHost>(host: &mut H, element: &NodeRoot, key: &str
             clear_and_search(host, element);
             true
         }
-        _ => false,
+        Some(_) => false,
+        None => crate::media_controls::keydown(host, element, key),
     }
 }
 
@@ -193,12 +195,16 @@ fn clicked_by<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>, enter: bool) -> b
 /// What a key at `target` clicks (`clicked_by`): `target` or the nearest
 /// element around it in the flat tree that the key clicks, as Blink's
 /// `HTMLButtonElement::DefaultEventHandler` takes a key bubbling up from
-/// an element in the button; none if that is a disabled form control.
+/// an element in the button; an `<audio>`'s own play button; none if that is
+/// a disabled form control.
 pub(crate) fn key_clicked<'gc>(
     cx: &ApiCx<'_, 'gc>,
     target: NodeRef<'gc>,
     enter: bool,
 ) -> Option<NodeRef<'gc>> {
+    let target = cx
+        .media_control_of(target, dom::MediaControl::Play)
+        .unwrap_or(target);
     std::iter::successors(Some(target), |&node| cx.flat_tree_parent(node))
         .find(|&node| clicked_by(cx, node, enter))
         .filter(|&clicked| !cx.is_disabled_form_control(clicked))

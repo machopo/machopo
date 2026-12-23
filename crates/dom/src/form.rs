@@ -727,6 +727,7 @@ impl<'gc> Cx<'_, 'gc> {
             self.see(PICTURES_SEEN);
         } else if self.is_media(element) {
             self.see(MEDIA_SEEN);
+            self.see(CONTROLS_SEEN);
         } else if self.is_html_named(element, names::local::DATALIST) {
             self.see(DATALISTS_SEEN);
         } else if self.qualified_name(element) == Some(QualifiedName::html(names::local::OUTPUT)) {

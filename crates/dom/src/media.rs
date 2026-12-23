@@ -22,6 +22,7 @@ use elise::{
 };
 use site::mixed_content::ResourceKind;
 
+use crate::media_controls::Shown;
 use crate::window::NativeAction;
 use crate::{
     Cx, Dom, ExecutionContext, Microtasks, NameId, Node, NodeId, NodeRef, ScriptCors, Window,
@@ -264,6 +265,9 @@ struct MediaState {
     volume: f64,
     /// Whether script muted it: none if the `muted` attribute tells.
     muted: Option<bool>,
+    /// How wide its content box is, which its controls have to fit in: as
+    /// wide as style has it by itself till it was laid out.
+    width: f64,
 
     fired_loaded_data: bool,
     stalled: bool,
@@ -312,6 +316,7 @@ impl Default for MediaState {
             preserves_pitch: true,
             volume: 1.0,
             muted: None,
+            width: 300.0,
             fired_loaded_data: false,
             stalled: false,
             progress_at: 0.0,
@@ -417,6 +422,8 @@ struct Media<'a, 'h, 'gc> {
     element: NodeRef<'gc>,
     data: Gc<'gc, MediaData>,
     state: Box<MediaState>,
+    /// Its controls may show something else now.
+    shows: bool,
 }
 
 impl<'gc> Cx<'_, 'gc> {
@@ -469,10 +476,15 @@ impl<'gc> Cx<'_, 'gc> {
             state: cell
                 .take()
                 .expect("one algorithm of an element's at a time"),
+            shows: false,
         };
         let result = algorithm(&mut media);
         media.keep();
+        let shows = media.shows;
         cell.set(Some(media.state));
+        if shows {
+            self.sync_media_controls(element);
+        }
         result
     }
 
@@ -691,6 +703,15 @@ impl<'gc> Cx<'_, 'gc> {
         })
     }
 
+    /// The user has it play from its controls, or pause if it plays.
+    pub fn toggle_media(&self, element: NodeRef<'gc>) {
+        if self.media_paused(element) {
+            self.with_media(element, |media| media.play());
+        } else {
+            self.pause_media(element);
+        }
+    }
+
     /// `pause()`.
     pub fn pause_media(&self, element: NodeRef<'gc>) {
         self.with_media(element, |media| {
@@ -698,6 +719,39 @@ impl<'gc> Cx<'_, 'gc> {
                 media.select();
             }
             media.pause(PlayError::Pause);
+        });
+    }
+
+    /// What its controls show.
+    pub(crate) fn media_shown(&self, element: NodeRef<'gc>) -> Shown {
+        let muted = self.media_muted(element);
+        self.read_media(element, |state| Shown {
+            network: state.network,
+            ready: state.ready,
+            paused: state.paused,
+            ended: state.ended(),
+            time: if state.start == 0.0 {
+                state.moved_on().unwrap_or(state.position)
+            } else {
+                state.start
+            },
+            duration: state.duration,
+            buffered: state
+                .player
+                .as_ref()
+                .map_or_else(Vec::new, |player| player.buffered()),
+            volume: if muted { 0.0 } else { state.volume },
+            playback_rate: state.playback_rate,
+            width: state.width,
+        })
+    }
+
+    /// `element`'s content box is `width` wide now: its controls show what
+    /// there is room for.
+    pub fn set_media_controls_width(&self, element: NodeRef<'gc>, width: f64) {
+        self.with_media(element, |media| {
+            media.state.width = width;
+            media.shows = true;
         });
     }
 
@@ -715,6 +769,8 @@ impl<'gc> Cx<'_, 'gc> {
             return;
         }
         match local {
+            names::local::CONTROLS if present => self.shadow_tree_type_changed(element),
+            names::local::CONTROLSLIST => self.sync_media_controls(element),
             // Taking it away does nothing.
             names::local::SRC if present => self.with_media(element, |media| {
                 media.state.ignore_preload_none = false;
@@ -733,7 +789,10 @@ impl<'gc> Cx<'_, 'gc> {
                 });
             }
             names::local::MUTED if self.media_data(element).is_some() => {
-                self.with_media(element, |media| media.volume_changed());
+                self.with_media(element, |media| {
+                    media.volume_changed();
+                    media.shows = true;
+                });
             }
             _ => {}
         }
@@ -1061,6 +1120,12 @@ impl MediaState {
         }
     }
 
+    /// Where it has gone on to, if `position` doesn't say any more.
+    fn moved_on(&self) -> Option<f64> {
+        (self.position_stale && !self.paused && self.ready > MediaReadyState::CurrentData)
+            .then(|| self.player_position())
+    }
+
     fn seekable(&self) -> Option<TimeRange> {
         let player = self.player.as_ref()?;
         player
@@ -1176,7 +1241,10 @@ impl<'gc> Media<'_, '_, 'gc> {
         );
     }
 
+    /// `event` is to fire: whatever controls show has one when it changes
+    /// (Blink's listen to them).
     fn fire(&mut self, event: NameId) {
+        self.shows = true;
         self.queue(MediaTask::Fire(event));
     }
 
@@ -1455,6 +1523,7 @@ impl<'gc> Media<'_, '_, 'gc> {
         self.stop_timers();
         self.state.source = Source::Waiting;
         self.state.network = MediaNetworkState::NoSource;
+        self.shows = true;
         self.set_delaying(false);
     }
 
@@ -2011,11 +2080,8 @@ impl<'gc> Media<'_, '_, 'gc> {
         if self.state.start != 0.0 {
             return self.state.start;
         }
-        if self.state.position_stale
-            && !self.state.paused
-            && self.state.ready > MediaReadyState::CurrentData
-        {
-            self.set_position(self.state.player_position());
+        if let Some(position) = self.state.moved_on() {
+            self.set_position(position);
         }
         self.state.position
     }

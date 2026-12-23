@@ -68,7 +68,7 @@ fn tabindex<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) -> Option<i32> {
 
 /// Whether `element` is focusable, rendering aside: a valid `tabindex`, an
 /// `<a>` or `<area>` with an `href`, a form control (an input whose type
-/// isn't hidden), an iframe showing a document (HTML's navigable
+/// isn't hidden), an `<audio>` with controls, an iframe showing a document (HTML's navigable
 /// container, Blink's `HTMLFrameOwnerElement::SupportsFocus`), an SVG
 /// graphics element listening for focus events; none that
 /// is a disabled form control (Blink's `SupportsFocus`,
@@ -803,13 +803,19 @@ fn scroll_focused_into_view<H: ScriptHost>(host: &mut H, document: &NodeRoot, el
 }
 
 /// `blur()`: HTML's unfocusing steps: if it is its document's focused
-/// element, the viewport takes the focus (Blink's `Element::blur`).
+/// element, or that is in its shadow tree, the viewport takes the focus
+/// (Blink's `Element::blur`).
 pub(crate) fn blur<H: ScriptHost>(host: &mut H, this: NodeRoot) -> Result<(), ApiError> {
-    let document = host.mutate(|cx| cx.root(cx.document_of(this.get(cx.gc))));
-    if !has_focus_now(host, &document, &this) {
-        return Ok(());
+    let document = host.mutate(|cx| {
+        let this = this.get(cx.gc);
+        let document = cx.document_of(this);
+        cx.focused_element(document)
+            .is_some_and(|focused| Gc::ptr_eq(cx.retarget(focused, Some(this)), this))
+            .then(|| cx.root(document))
+    });
+    if let Some(document) = document {
+        focusing_steps(host, &document, None, None);
     }
-    focusing_steps(host, &document, None, None);
     Ok(())
 }
 
@@ -834,7 +840,8 @@ pub(crate) fn tab_index<'gc>(cx: &ApiCx<'_, 'gc>, this: NodeRef<'gc>) -> Result<
             local::SELECT,
             local::TEXTAREA,
         ],
-    ) || cx.qualified_name(this) == Some(dom::QualifiedName::svg(local::A));
+    ) || cx.qualified_name(this) == Some(dom::QualifiedName::svg(local::A))
+        || cx.has_media_controls(this);
     Ok(if default { 0 } else { -1 })
 }
 
@@ -1102,6 +1109,7 @@ fn focusable_by_default<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) -> bool
             .input_kind(element)
             .is_some_and(|kind| kind != dom::InputKind::Hidden)
         || cx.is_editing_host(element)
+        || cx.has_media_controls(element)
 }
 
 /// `document`'s sequential focus navigation order (HTML's, Blink's

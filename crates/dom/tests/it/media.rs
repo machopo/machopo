@@ -17,9 +17,9 @@ use site::csp::{Delivery, Disposition, Policy, SelfSource};
 
 /// What a player was told, and what it says.
 #[derive(Default)]
-struct Told {
+pub(crate) struct Told {
     log: RefCell<Vec<String>>,
-    position: Cell<f64>,
+    pub(crate) position: Cell<f64>,
     /// Where it can be sent.
     seekable: Cell<Option<(f64, f64)>>,
     came: Cell<bool>,
@@ -76,11 +76,11 @@ impl Drop for Player {
     }
 }
 
-struct Page {
-    document: NodeRoot,
-    element: NodeRoot,
+pub(crate) struct Page {
+    pub(crate) document: NodeRoot,
+    pub(crate) element: NodeRoot,
     /// After its roots.
-    dom: Dom,
+    pub(crate) dom: Dom,
 }
 
 const AT: &str = "https://example.test/";
@@ -93,7 +93,7 @@ fn window_document<'gc>(cx: &Cx<'_, 'gc>) -> NodeRef<'gc> {
 }
 
 /// A page with an `<audio>` that has `attributes`, in no tree.
-fn page(attributes: &[(&str, &str)]) -> Page {
+pub(crate) fn page(attributes: &[(&str, &str)]) -> Page {
     let mut dom = crate::run::dom();
     let (document, element) = dom.mutate(|cx| {
         let document = window_document(cx);
@@ -111,14 +111,14 @@ fn page(attributes: &[(&str, &str)]) -> Page {
 }
 
 impl Page {
-    fn on<R>(&mut self, f: impl for<'gc> FnOnce(&Cx<'_, 'gc>, NodeRef<'gc>) -> R) -> R {
+    pub(crate) fn on<R>(&mut self, f: impl for<'gc> FnOnce(&Cx<'_, 'gc>, NodeRef<'gc>) -> R) -> R {
         let element = self.element.clone();
         self.dom.mutate(|cx| f(cx, element.get(cx.gc)))
     }
 
     /// The microtask: what it is to load. A media query of "no" doesn't
     /// match, and neither a type of "no" nor an empty one plays.
-    fn update(&mut self) -> Vec<MediaLoad> {
+    pub(crate) fn update(&mut self) -> Vec<MediaLoad> {
         self.dom.mutate(|cx| {
             let support = MediaSupport {
                 matches: &|_, query| query != "no",
@@ -133,7 +133,7 @@ impl Page {
 
     /// The tasks queued so far, run: the events (a `<source>`'s with its
     /// `src`) and the promises settled.
-    fn tasks(&mut self) -> Vec<String> {
+    pub(crate) fn tasks(&mut self) -> Vec<String> {
         let (document, element) = (self.document.clone(), self.element.clone());
         self.dom.mutate(|cx| {
             let element = element.get(cx.gc);
@@ -167,7 +167,7 @@ impl Page {
     }
 
     /// The first load asked for, with a player made for it.
-    fn player(&mut self) -> (u64, Rc<Told>) {
+    pub(crate) fn player(&mut self) -> (u64, Rc<Told>) {
         let loads = self.update();
         assert_eq!(loads.len(), 1, "{loads:?}");
         self.make(&loads[0])
@@ -182,16 +182,16 @@ impl Page {
         (load.player, told)
     }
 
-    fn tell(&mut self, player: u64, event: MediaPlayerEvent) {
+    pub(crate) fn tell(&mut self, player: u64, event: MediaPlayerEvent) {
         self.on(|cx, element| cx.media_player_event(element, player, &event));
     }
 
-    fn ready(&mut self, player: u64, ready: MediaReadyState) {
+    pub(crate) fn ready(&mut self, player: u64, ready: MediaReadyState) {
         self.tell(player, MediaPlayerEvent::Ready(ready));
     }
 
     /// `player` told that all is there, `seconds` long.
-    fn all_there(&mut self, player: u64, seconds: f64) {
+    pub(crate) fn all_there(&mut self, player: u64, seconds: f64) {
         self.tell(player, MediaPlayerEvent::Metadata { duration: seconds });
         self.ready(player, MediaReadyState::CurrentData);
         self.ready(player, MediaReadyState::EnoughData);
@@ -227,7 +227,7 @@ impl Page {
     }
 
     /// `play()`, its promise numbered `promise`.
-    fn play(&mut self, promise: u64) -> Result<(), PlayError> {
+    pub(crate) fn play(&mut self, promise: u64) -> Result<(), PlayError> {
         self.on(|cx, element| cx.play_media(element, promise))
     }
 }
@@ -251,11 +251,11 @@ fn settled(plays: &SettledPlays) -> String {
     }
 }
 
-fn log(told: &Told) -> Vec<String> {
+pub(crate) fn log(told: &Told) -> Vec<String> {
     told.log.take()
 }
 
-fn failure(network: bool, message: &str) -> MediaPlayerEvent {
+pub(crate) fn failure(network: bool, message: &str) -> MediaPlayerEvent {
     MediaPlayerEvent::Failed(MediaFailure {
         network,
         message: message.to_owned(),
@@ -1810,7 +1810,7 @@ fn src_before_sources() {
 
 // --- Its document -------------------------------------------------------------------
 
-fn in_document(page: &mut Page) {
+pub(crate) fn in_document(page: &mut Page) {
     let document = page.document.clone();
     page.on(|cx, element| {
         let document = document.get(cx.gc);

@@ -74,7 +74,7 @@ fn control_state<'gc>(
 }
 
 /// Whether `element` is atomic even when its `display` is `inline`: a form
-/// control, whose content is its own, or an `<img>`, `<canvas>` or
+/// control or an `<audio>`, whose content is its own, or an `<img>`, `<canvas>` or
 /// `<iframe>`, replaced elements.
 fn is_atomic_when_inline<'gc>(dom: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
     use names::local;
@@ -89,6 +89,7 @@ fn is_atomic_when_inline<'gc>(dom: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> bool 
         local::IMG,
         local::CANVAS,
         local::IFRAME,
+        local::AUDIO,
     ]
     .into_iter()
     .any(|name| is_html(dom, element, name))

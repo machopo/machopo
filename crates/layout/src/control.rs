@@ -30,6 +30,7 @@ pub(crate) enum ControlName {
     Button,
     Option,
     Slot,
+    Audio,
     Other,
 }
 
@@ -62,6 +63,7 @@ impl<'a, 'gc> ControlElement<'a, 'gc> {
             local::BUTTON => ControlName::Button,
             local::OPTION => ControlName::Option,
             local::SLOT => ControlName::Slot,
+            local::AUDIO => ControlName::Audio,
             _ => ControlName::Other,
         }
     }
@@ -161,6 +163,9 @@ pub(crate) enum ControlKind {
         rows: u32,
         empty_row: f32,
     },
+    /// An `<audio>`'s: its controls are laid out in the size its style gives
+    /// it (Blink's `LayoutMedia`).
+    Media,
 }
 
 /// A menu list's room for its native look (`LayoutThemeDefault`'s
@@ -276,6 +281,9 @@ impl Control {
                 ControlKind::TextArea,
                 SizeF::new(width, rows as f32 * line_height(style, &metrics)),
             )
+        } else if name == ControlName::Audio {
+            // Nothing by itself: the UA stylesheet sizes it.
+            (ControlKind::Media, SizeF::new(0.0, 0.0))
         } else {
             return None;
         };
@@ -288,7 +296,7 @@ impl Control {
 
     /// Its baseline from its border box's top, `border_box` big; `None`:
     /// its bottom margin edge (a text area, as a box that clips its
-    /// overflow).
+    /// overflow, and an `<audio>`, as a replaced element).
     pub(crate) fn baseline(&self, border_box: SizeF, edge: &Edge) -> Option<f32> {
         match self.kind {
             // Its text's (empty or not), its line centered in its content
@@ -317,7 +325,7 @@ impl Control {
             }
             // Its border box's bottom, its margin below (Chrome's).
             ControlKind::Slider | ControlKind::Toggle => Some(border_box.height),
-            ControlKind::TextArea | ControlKind::ListBox { .. } => None,
+            ControlKind::TextArea | ControlKind::ListBox { .. } | ControlKind::Media => None,
         }
     }
 
@@ -448,12 +456,13 @@ pub(crate) fn is_input_button(element: ControlElement<'_, '_>) -> bool {
 }
 
 /// Whether `element`'s `::before` and `::after` are rendered (Blink's
-/// `CanHaveGeneratedChildren`): not a text control's, a `<select>`'s, nor
+/// `CanHaveGeneratedChildren`): not a text control's, a `<select>`'s, an
+/// `<audio>`'s, nor
 /// those of an `<input>` of the button types or `image`; a check box's, a
 /// slider's and a date field's are, inside its box.
 pub(crate) fn has_generated_children(element: ControlElement<'_, '_>) -> bool {
     match element.control_name() {
-        ControlName::TextArea | ControlName::Select => false,
+        ControlName::TextArea | ControlName::Select | ControlName::Audio => false,
         ControlName::Input => matches!(
             element.input_type(),
             "checkbox"

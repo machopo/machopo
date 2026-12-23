@@ -179,7 +179,12 @@ renderer 的聲音的 thread 只等 Browser 來要，所以讀通道和答是同
 
 ### 控制列
 
-user agent 的 shadow tree（Blink 的 `MediaControlsImpl`），用現有的 `<input type=range>`（已決定的事項第 29 條）和按鈕組成，和文字欄位、滑桿的 shadow tree 放在一起。內容和樣子：已決定的事項第 30 條。
+user agent 的 shadow tree（Blink 的 `MediaControlsImpl`），由一般的控制項組成：播放和靜音是 `<button>`，進度和音量是 `<input type=range>`（已決定的事項第 29 條），「⋮」是 `<select>`。和文字欄位、滑桿的 shadow tree 放在一起、同樣的時機建。內容和樣子：已決定的事項第 30 條。
+
+- **單向**：元素變了（要發事件時）整條重新對一次，只改不一樣的；使用者做的事走一般控制項的路，最後才變成元素的動作（播放、跳、改音量），再從元素回來。控制列自己不記任何狀態。
+- **樣子全部在 UA stylesheet**，用 Chrome 的 part 的名稱（`::-webkit-media-controls-play-button` 等），網頁改得了的和 Chrome 一樣。
+- **放不放得下**照元素的寬度算，寬度由內部的 resize observer 說，和 `<img sizes=auto>` 的同一種（不呼叫 script）。
+- **使用者在控制列上的按下、點擊、按鍵不讓頁面看到**（Blink 的 `KeepEventInNode`）；`input`、滑鼠移過、控制列的空白處看得到，和 Chrome 一樣。
 
 ### 安全和邊界
 

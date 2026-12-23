@@ -6,8 +6,8 @@
 //! delay, and `decode()`'s promises.
 
 use dom::{
-    Cx, Dom, ElementTaskKind, ImageEvent, ImageRequestState, ImageState, ImageTaskAction, NodeRef,
-    QualName,
+    Cx, Dom, ElementTaskKind, ImageEvent, ImageRequestState, ImageState, ImageTaskAction,
+    NativeResizeObserver, NodeRef, QualName,
 };
 
 /// A document with a window, at `https://example.test/`.
@@ -962,7 +962,10 @@ fn the_auto_sizes_observer() {
         cx.observe_auto_sizes(element, true);
         let observers = cx.window_resize_observers(window);
         assert_eq!(observers.len(), 2);
-        assert!(cx.is_auto_sizes_observer(observers[0]));
+        assert_eq!(
+            cx.native_resize_observer_of(observers[0]),
+            Some(NativeResizeObserver::AutoSizes)
+        );
         assert!(elise::Gc::ptr_eq(observers[1], script));
         assert_eq!(cx.resize_observations(observers[0]).len(), 1);
         cx.observe_auto_sizes(element, false);

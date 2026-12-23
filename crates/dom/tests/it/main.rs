@@ -29,6 +29,7 @@ mod kinds;
 mod language;
 mod link_sheets;
 mod media;
+mod media_controls;
 mod message_ports;
 mod mutation;
 mod names;
