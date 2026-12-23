@@ -177,7 +177,7 @@ renderer 的聲音的 thread 只等 Browser 來要，所以讀通道和答是同
 
 ### 控制列
 
-user agent 的 shadow tree（Blink 的 `MediaControlsImpl`），用現有的 `<input type=range>` 和按鈕組成，和文字欄位、滑桿的 shadow tree 放在一起。內容：播放和暫停、進度、現在的時間和長度、靜音、音量。
+user agent 的 shadow tree（Blink 的 `MediaControlsImpl`），用現有的 `<input type=range>`（要先能用滑鼠拖，見「待決定」）和按鈕組成，和文字欄位、滑桿的 shadow tree 放在一起。內容：播放和暫停、進度、現在的時間和長度、靜音、音量。
 
 ### 安全和邊界
 
@@ -413,6 +413,7 @@ F（[RFC 0259](../0259-ffmpeg-decoders/README.md)）的 crate 只做「一包壓
 
 - 改速度不變調用什麼（Chromium 是 WSOLA，自己寫的）；支援的速度的範圍。
 - 控制列的外觀。
+- `<input type=range>` 用滑鼠操作：現在拖不動，點軌道也不動，只能用鍵盤（2026-12-23 在 Windows 上試 `about:demo` 時碰到）。進度和音量都用它，不先做好，控制列等於只能用鍵盤操作，所以放進這一段。範圍要定：只做滑鼠，還是連觸控、直的和從右到左的一起。
 
 第 5 段：
 

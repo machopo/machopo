@@ -386,7 +386,7 @@ own process  critical  40 ms    0.516   1.124   3.362      0 of   500      3.201
 
 2026-12-23，Linux。
 
-- `cargo test -p media` 64 個都過；player 的 32 個同時跑 24 份、共 240 次，沒有失敗。clippy 在三個平台的 target 都過，macOS 和 Windows 上還沒跑。
+- `cargo test -p media` 64 個都過；player 的 32 個同時跑 24 份、共 240 次，沒有失敗。clippy 在三個平台的 target 都過。Windows 上跑過（見「第 2 段在 Windows 上」），macOS 上還沒跑。
 - **`AudioSource`、`AudioEvent`、`Rendered` 從 `renderer` 搬到 `media`**，加上 `AudioSink` 和 `AudioSinkFactory`；`renderer` 的 `AudioOutput`、`AudioStream` 實作它們。`render` 多說一個「是第幾次清掉之後的」：答到一半被清掉時，來源不會把舊的聲音當成新的給。
 - **測試找到的兩個錯**，都改了：
   - 輸出說的時間多半還沒到（要經過裝置的延遲），原來把那個 frame 當成現在就在播，更正時位置會提早跳過去、再停著等。改成也能往前推。
@@ -458,7 +458,7 @@ own process  critical  40 ms    0.516   1.124   3.362      0 of   500      3.201
 - `test.py browser fuzz` 四個各 5 分鐘，沒有找到問題。
 - 第 2 段做完的整套（接在 1e 到 1h 在 Windows 上的改動之後）：`cargo test --workspace` 9,247 個都過，跳過 2 個；clippy、`media`、`ipc`、`audio`、`protocol` 在 macOS 和 Windows 的 target 上的 clippy、`sanity.py` 的各項、情境 `audio`、`permissions-policy`、`popup-blocker` 都過。
 - **不穩定的測試**：`site_per_process::a_renderer_process_tells_viz_the_epoch_it_acknowledged` 在很忙時偶爾失敗（24 個同時各跑 20 次，480 次有 3 次）。是假的 Viz 在 GPU process 重開時多送一個 `BeginFrame`，和聲音無關；`main` 上已經修好（`5ff56024`、`098b1b92`）。
-- **還沒做**：聲音的 thread 提高優先權之後，真的在解碼時 40 ms 答得及不及，macOS 和 Windows 都還沒量。
+- **還沒做**：聲音的 thread 提高優先權之後，真的在解碼時 40 ms 答得及不及，macOS 還沒量。Windows 量過，答得及（見「第 2 段在 Windows 上」）。
 
 ### 第 1、2 段 merge 回 `main`
 
@@ -468,6 +468,26 @@ own process  critical  40 ms    0.516   1.124   3.362      0 of   500      3.201
 - `cargo test --workspace` 9,372 個都過，跳過 3 個；clippy、`media`、`ipc`、`audio`、`protocol` 在 macOS 和 Windows 的 target 上的 clippy、`sanity.py` 的各項、情境 `audio`、`permissions-policy`、`popup-blocker` 都過。
 - `test.py boundary` 84 個情境和 `--explore 20` 都照預期；`test.py browser fuzz` 四個各 5 分鐘沒有找到問題。
 - WPT：`media-elements`、`mimesniff/media`、`fetch/metadata/generated`、`mixed-content/tentative`、`media-src` 997 項，和預期不同的只有 `element-img.https.sub.html` 的 `HTTPS downgrade-upgrade`（`<img>` 的，第 1 段結束時的程式也一樣）。
+
+### 第 2 段在 Windows 上
+
+2026-12-23，i9-13900K（32 條邏輯核心）、Windows 11，程式是 `6c7d4545`，輸出是 DELL 螢幕（48 kHz）。都沒問題，程式沒有改。
+
+- 測試都過：`media` 64 個、`renderer` 的 `media_player` 18 個、`browser` 的 `audio_element` 和 `autoplay` 15 個。重複跑沒有失敗：`media` 的整合測試和 `media_player` 各 200 次，`browser` 的 100 次。
+- **電腦很忙時用 `<audio>` 播 MP3，40 ms 都答得及**。44.1 kHz、雙聲道、192 kbps；真的 renderer process、有 sandbox、真的裝置：
+
+  | 優先權 | 忙的 thread | 次數 | 結果 |
+  | --- | --- | --- | --- |
+  | 提高（現在的程式） | 0 | 1 | 最慢 0.69 ms |
+  | 提高 | 32 | 1 | 最慢 0.69 ms |
+  | 提高 | 96 | 4 | 最慢 5.23 ms |
+  | 一般（對照組） | 96 | 2 | 6 秒的檔案播了 11.8 和 15.4 秒，裝置缺了 5.3 和 8.8 秒的聲音 |
+
+  - 提高的那三種，沒有一段超過 40 ms，裝置沒有缺聲音，頁面除了一開始也沒有收到 `waiting`。
+  - 對照組的 `Starved` 是 0：晚的是 Browser 混音的 thread，不是 renderer。之後再量時要直接數裝置那裡缺多少，只看 `Starved` 看不出來。
+  - **沒有查的**：96 條時，從 `play()` 到 `ended` 比檔案長，15 秒的多 3.4 到 3.6 秒，6 秒的多 0.6 秒，中間沒有斷。
+  - 沒有量的：同時播好幾個、播更久、其他取樣率。
+- `about:demo` 用耳朵聽過，正常。音量的拉桿不能用滑鼠拖；用方向鍵時音量的值會變，沒有特別用耳朵比大小聲。
 
 ### 第 3 段的決定之前量的
 
