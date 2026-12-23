@@ -159,7 +159,9 @@ machopo 的（README 已決定的事項第 6 條）最像 Firefox：聲音專用
 
 ### 請求的第一個要不要帶 `Range`
 
-| | 不帶（看法） | 帶 `bytes=0-`（Chromium） |
+決定不帶（`README.md` 的「已決定的事項」第 17 條）。
+
+| | 不帶 | 帶 `bytes=0-`（Chromium、Firefox） |
 | --- | --- | --- |
 | 進 machopo 的 HTTP cache | 會 | 不會，每次重新下載 |
 | 知道 server 支不支援 `Range` | 看 `Accept-Ranges`，沒寫時拖曳的那一次才知道 | 第一個回應就知道 |
@@ -185,7 +187,7 @@ server 沒寫 `Accept-Ranges` 時 `seekable` 給什麼：先當成可以，拖�
 `autoplay_policy.cc`：
 
 - 文件可以播：這個 frame 有過使用者操作（或導覽前的同網站的頁面有過）；或者 Permissions Policy 的 `autoplay` 允許時，祖先有過。最上層的 frame 另外看 Media Engagement。
-- `play()`：有 transient activation 時放行並記住這個元素；文件不可以播時以 `NotAllowedError` 拒絕。
+- `play()`：文件不可以播時以 `NotAllowedError` 拒絕；有 transient activation 時放行（自己的 frame 有的話文件本來就可以播，所以差別只在 opener 的）。記住「這個元素可以播」的只有手機版的規則。
 - `autoplay` 屬性：不可以播時不播，也不報錯。
 - 靜音就能自動播放只給 `<video>`；`<audio>` 沒有。
 
@@ -195,11 +197,11 @@ server 沒寫 `Accept-Ranges` 時 `seekable` 給什麼：先當成可以，拖�
 
 ## 請求和邊界
 
-`Range` 只准媒體的 destination 帶：
+`no-cors` 的請求裡的 `Range`：
 
-- Fetch 的規範把 `Range` 放在「privileged no-CORS request-header」：網頁的 `fetch(url, { mode: "no-cors", headers: { Range } })` 會在 renderer 被拿掉。所以 Browser 收到 `no-cors`、有 `Range`、destination 不是媒體的，只可能是壞掉的 renderer。
-- `cors` 和 `same-origin` 的請求照舊可以自己帶。
-- 有了 Service Worker 之後要重看：把媒體的請求原樣再 `fetch()` 一次的，destination 會是空的。machopo 現在沒有 Service Worker。
+- Fetch 的規範把 `Range` 放在「privileged no-CORS request-header」：網頁的 `fetch(url, { mode: "no-cors", headers: { Range } })` 會在 renderer 被拿掉，瀏覽器自己的（媒體、下載）留著。`cors` 和 `same-origin` 的請求可以自己帶。
+- Browser 不檢查 destination（`README.md` 的「已決定的事項」第 15 條）：那是 renderer 自己說的。守住的是 ORB。
+- Service Worker 把媒體的請求原樣再 `fetch()` 一次時，destination 是空的、`Range` 還在。machopo 現在沒有 Service Worker。
 
 接下去的請求和第一個不同 origin 時當成錯誤：不然一個網站可以讓前半段是自己的、後半段轉到別的網站，從長度或能不能解出來推出那邊的內容。
 
@@ -207,11 +209,10 @@ server 沒寫 `Accept-Ranges` 時 `seekable` 給什麼：先當成可以，拖�
 
 | 它做什麼 | Browser 怎麼辦 |
 | --- | --- |
-| 開很多條 stream | 超過額度的那一條開不了 |
-| 送 PCM 比播的快很多 | 還沒播的量有上限，超過的是壞訊息（正常的 renderer 照回報的位置送，不會超過） |
+| 開很多條 stream | 開著的最多 128 條，再開是壞訊息；同時在播的有名額，超過的靜音 |
+| 沒有要就送 PCM，或長度、順序不對 | 壞訊息：Browser 要了才給，每條最多兩段沒答 |
 | 寫 NaN、無限大、很大的值 | 當 0；混音之後夾在 -1 到 1 |
-| 送完之後改那塊記憶體 | 只讀一次、讀出來就轉換，值不影響長度和位置 |
-| 用別的文件的 stream 編號 | 編號照 renderer 分開；沒開過的是壞訊息，剛關掉的丟掉 |
+| 用別的 renderer 的 stream 編號 | 編號照 renderer 分開，沒有開著的是壞訊息 |
 | 沒有使用者操作就出聲 | 攔不住：autoplay 是 renderer 判斷的，Chromium 也是 |
 
 ## WPT

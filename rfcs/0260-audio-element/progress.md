@@ -14,7 +14,13 @@
 | 1f `protocol` 的訊息；`audio` crate：混音、聲道、取樣率、假的裝置、時鐘 | 完成 | 2026-12-23 |
 | 1g `audio` 的 `cpal` 裝置：重開、換裝置、睡眠 | Windows、macOS 完成；Linux 完成，拔耳機和睡眠還要手動試 | |
 | 1h 接起來：renderer 的聲音的 thread、`browser`、上限、`--disable-audio-output`、提高優先權（Windows、macOS） | 完成（提高優先權之後，忙的 thread 是核心的三倍時也來得及：Windows 96 條、macOS 30 條） | 2026-12-23 |
-| 2 播得出來（MP3、WAV） | | |
+| 2a `media` crate：資料來源、拆檔案和解碼的介面、Symphonia 的 MP3 和 WAV、`canPlayType` 的表 | | |
+| 2b `media` 的 player：`Media` thread（上限、排隊、收掉）、解好的先放著、交給聲音輸出、時鐘、播完 | | |
+| 2c 請求：`audio` 的 destination、CSP 的 `media-src`、Mixed Content、不壓縮、`Sec-Fetch-Dest` | | |
+| 2d 元素（`dom`、`dom_api`）：選 `src`、狀態、事件、`play()`、`pause()`、音量、不被回收 | | |
+| 2e 接起來（`renderer`）：發請求、元素和 player 之間、文件不在了時關掉 | | |
+| 2f autoplay：規則、Permissions Policy、同一個網站換頁、`--autoplay-policy` | | |
+| 2g WPT、情境、整段的檢查 | | |
 | 3 拖曳和更多格式 | | |
 | 4 控制列和速度 | | |
 | 5 AAC、Opus | | |

@@ -1,7 +1,7 @@
 # RFC 0260：`<audio>` 和播放流程
 
 - 開始日期：2026-12-22
-- 狀態：🚧 已排程：2026-12-22（已決定的事項第 1 到 12 條）
+- 狀態：🚧 已排程：2026-12-22（已決定的事項第 1 到 19 條）
 - 進度：`progress.md`
 - 細節：`details.md`
 
@@ -81,7 +81,7 @@ machopo 的使用者看到的：分頁切到背景照樣播；換預設的喇叭
 
 | Thread | 在哪裡 | 做什麼 |
 | --- | --- | --- |
-| `Media` | renderer，一個在載入或播放的元素一條 | 讀資料（可以停下來等網路）、拆檔案、解碼，解好的先放著 |
+| `Media` | renderer，有事做的元素一條，最多 128 條 | 讀資料（可以停下來等網路）、拆檔案、解碼，解好的先放著。暫停中、前面夠了、播完時收掉（已決定的事項第 16 條） |
 | `AudioDeviceThread` | renderer，整個一條，有人要播時才建 | 讀聲音的通道，Browser 要時當場從解好的 PCM 拿一段給它。不碰 main thread，JS 卡住時照樣答 |
 | `AudioOutputDevice` | Browser，整個一條，有人要播時才建 | 時間到了就向每條 stream 要 PCM、轉取樣率、混音，寫進給系統的 ring |
 | `AudioIOThread` | Browser，整個一條，同時建 | 檢查 renderer 答的，放到那條 stream |
@@ -113,7 +113,8 @@ renderer 的聲音的 thread 只等 Browser 來要，所以讀通道和答是同
 
 ### 抓資料
 
-- **第一個請求不帶 `Range`**，拖到還沒下載的地方時才帶。HTML 的規範兩種都可以。Chromium 一律帶 `Range: bytes=0-`，但是它的 HTTP cache 存得了部分的內容，machopo 的不行：帶 `Range` 的請求完全不進 HTTP cache，`new Audio("ding.wav")` 每次都會重新下載。
+- **第一個請求不帶 `Range`**，拖到還沒下載的地方時才帶。HTML 的規範兩種都可以。Chromium 一律帶 `Range: bytes=0-`，但是它的 HTTP cache 存得了部分的內容，machopo 的不行：帶 `Range` 的請求完全不進 HTTP cache，`new Audio("ding.wav")` 每次都會重新下載（已決定的事項第 17 條）。
+- **媒體的請求都請 server 不要壓縮**（`Accept-Encoding: identity`，`net` 照 destination 送）：壓縮過的 `Content-Length` 不是檔案的長度，算不出總長度。
 - **快取**：每個 player 留一段已經下載的位元組，播放位置前後各一段，小的檔案整個留著（重播、`loop`、往回拖不用再抓）。`buffered` 從它算。
 - **夠了就停**：`preload="metadata"`、暫停中、或前面留夠了時不再讀 body。HTTP/1 的一個 server 同時最多 6 個請求，body 沒讀完的一直佔著一個，所以六個暫停的 `<audio>` 會讓那個 server 的其他請求全部等著：停下來時把請求取消，要用時再用 `Range` 接下去（Chromium 的 `cancel_on_defer`）。server 不支援 `Range` 時不取消。
 - **接下去的要是同一個檔案**：總長度、`ETag` 或 `Last-Modified` 變了就當成網路錯誤，不把兩個檔案接在一起。
@@ -176,7 +177,7 @@ user agent 的 shadow tree（Blink 的 `MediaControlsImpl`），用現有的 `<i
 
 - **每個請求照現有的檢查走**：CSP 的 `media-src`、Mixed Content（`<audio>` 是可以升級成 `https:` 的一類）、CORP、COEP、`crossorigin`、`referrerpolicy`、`Sec-Fetch-Dest: audio`。和第一個請求在同一段做：分段 merge 時 `main` 上不能有沒檢查的請求。
 - **ORB**：`206` 從中間開始的，現在一律擋（`crates/net/src/orb.rs`）。照 Chromium 的 `PerFactoryState`，記住「開頭看過、是聲音或影像」的 URL，同一個 loader 之後從中間要它才放行。記的數量有上限。
-- **`Range` 只有媒體的請求能帶**：`no-cors` 的請求帶 `Range` 而 destination 不是媒體的，Browser 當成壞訊息；規範裡它是只有瀏覽器能設的 header。
+- **網頁不能在 `no-cors` 的請求加 `Range`**：renderer 照規範拿掉（已經有了）。Browser 不另外檢查（已決定的事項第 15 條），別的網站的內容由 ORB 擋。
 - **不混兩個網站的資料**：接下去的請求被轉到別的 origin 時當成錯誤，不把別的網站的位元組接在自己的後面。
 - **Browser 收到的 PCM 只是數字**：訊息的長度從型別算得出來，PCM 的長度和要的 frame 的數量要相符，不是有限值的當 0，取樣率、聲道數不在範圍裡的是壞訊息。
 - **每個 renderer 的額度**進 `RendererBudget`：同時在播的 stream 最多 64 條，整個瀏覽器合計 256 條；超過的靜音、時間照走，有空位時再出聲（已決定的事項第 7 條），renderer 不結束。混音的時間跟著數量走，所以它也守著那條 thread。沒有要就送來的 PCM、編號或長度不對的是壞訊息，所以每條 stream 在 Browser 最多兩段；開著的（含暫停的）每個 renderer 最多 128 條。
@@ -224,7 +225,7 @@ F（[RFC 0259](../0259-ffmpeg-decoders/README.md)）的 crate 只做「一包壓
 - **多兩個 crate，每個在播的元素多一條 thread**。
 - **renderer 要準時答**：晚了 40 ms 就斷音。先送 0.5 秒過去的話，電腦再忙也不會。
 - **有聲音的 renderer 多一條通道、一條 thread**，每秒被叫醒 25 次；Browser 多兩條 thread，有聲音時才有。
-- **第一個請求不帶 `Range`**，和 Chrome 送的不一樣；有的 server 可能對兩者的回應不同。
+- **第一個請求不帶 `Range`**，和 Chrome 送的不一樣；有的 server 可能對兩者的回應不同。HTTP cache 存得了部分的內容之後改成和 Chrome 一樣。
 
 ## 理由和其他做法
 
@@ -309,22 +310,52 @@ F（[RFC 0259](../0259-ffmpeg-decoders/README.md)）的 crate 只做「一包壓
    - 不選 fork `cpal`：改的只有幾行，換裝置也由系統馬上通知，但是每次升級都要跟著維護。
    - 在另一條 thread 上問：問一次要 2 ms 左右，最慢 9 ms，而且是在等系統的另一個 process，混音的 thread 等不起。
    - 代價：換預設的裝置時最多晚約 1 秒；`cpal` 每問一次漏約 150 bytes（`docs/limitations.md` 的「平台和建置」）。
+13. **播放流程整個放在新的 `media` crate**，`renderer` 只負責 thread 和接線（第 2 段，2026-12-23）。它不依賴 `dom` 和 `renderer`，和外面接的是介面：要資料、出聲音，之後加上畫面。
+   - 為什麼：最容易出錯的是拖曳、快取、斷線接回，這樣不用頁面，給假的檔案和假的輸出就測得到；對壞檔案做 fuzz 只編這一塊；`<video>` 和 MSE 直接接上來。`webcrypto` 和 `canvas` 也是這樣分的。編譯時間不是理由：改一行重編測試，小的 crate 0.3 秒，`renderer` 1.8 秒。
+   - 不選寫在 `renderer` 裡：介面少寫一點，但是不碰 DOM 只能靠自律。三家的元素和 player 之間都有一層介面，省不掉。
+   - 不選分兩半（拆檔案和解碼在 `media`，流程和快取在 `renderer`；最像 Chromium）：Chromium 的快取放在 Blink，是因為直接用 Blink 的載入器；我們的資料從管道讀進來，player 只要能說「從第幾個位元組開始」。分兩半時，最容易錯的正好在難測的那一半。
+   - 和 RFC 0261 不重疊：它做的是畫面交出去之後怎麼顯示。`media` 不認識 `compositor`，由 `renderer` 在中間接。兩邊說時間要用同一個時鐘（聲音用的是 `ipc::TimeTicks`），那份第 2 段定時鐘時要一起看。
+14. **「拆」和「解」是 `media` 自己定的兩個介面，Symphonia 是其中一種實作；這份只定聲音的**（第 2 段，2026-12-23）。拆：給下一包、換位置。解：送一包、把解好的全部拿出來、拖曳時清掉，和 `media_ffmpeg` 的 `AudioDecoder` 一樣，直接回結果，不用 callback。
+   - 為什麼：之後「拆」有三種（聲音檔、影片、MSE），「解」有兩種（Symphonia、FFmpeg），播放流程只看得到這兩個介面。Chromium 和 Firefox 也分成這兩個；Chromium 的 Symphonia 也是包在自己的 `AudioDecoder` 後面。
+   - 為什麼直接回：Chromium 和 Firefox 的解碼器可能在別的 thread 或 process，所以是非同步的；這裡的聲音都在播放流程自己的 thread 解。影片的解碼器由 V 另外定一個，硬體解碼才需要非同步。
+   - 不選直接用 Symphonia 的介面：只有聲音時可行，也最省事（它讓別人加解碼器）。但是影片用不上：0.6.1 的 `VideoDecoder` 在實驗的開關後面，還沒有解一包的函式；一包不說是不是完整的畫面；MP4 的影像時間是錯的（RFC 0258 的 `details.md`）；它自己去讀，MSE 是推進來的。那時還是要自己定，聲音的流程也要跟著改。它 0.5 到 0.6 換過解碼器的介面，選這個時播放流程要跟著改。
+   - 不選只有一個「檔案進去、PCM 出來」的介面：接 FFmpeg 和影片時要重做。
+   - 代價：多一層薄的轉換，之後多一個影片的介面。
+15. **`no-cors` 的請求帶 `Range` 時，Browser 不檢查 destination 是不是媒體的**（第 2 段，2026-12-23）。擋別的網站的內容靠 ORB：它看內容和網址，不看 renderer 說自己是什麼。
+   - 原本打算當成壞訊息。改掉是因為擋不住：被攻破的 renderer 說自己是 `audio` 就過了。剩下的用處只有抓到我們自己漏拿掉 `Range`；之後有了 Service Worker，它轉送媒體的請求時 destination 是空的，還會誤殺。
+   - 不選由 Browser 拿掉 `Range`：一樣擋不住，還會把我們自己的錯藏起來。
+   - Chromium（`cors_url_loader_factory.cc`、`cors_url_loader.cc`）、Firefox（`HttpChannelParent.cpp`）、WebKit（`NetworkLoadChecker.cpp`、`NetworkConnectionToWebProcess.cpp`）讀到的檔案裡都沒有這項檢查；三家都在 renderer 那邊照規範拿掉。
+16. **有事做的元素各一條 `Media` thread，用 `std::thread`；一個 renderer 最多 128 條，超過的排隊，按了播放的先做**（第 2 段，2026-12-23）。暫停中、前面留夠了、播完的元素把 thread 收掉，狀態留著，要用時再開。
+   - 為什麼：Symphonia 自己去讀檔案，資料還沒到時那條 thread 就停在那裡，讀到一半放不了手。各一條時，慢的檔案只有自己等。只在等的空 thread 一條約 8 KiB、開一條約 15 到 30 微秒（Linux，16 到 256 條；真的解碼時多用多少還沒量）。
+   - 為什麼 128：和一個 renderer 最多開幾條 stream 一樣，是能同時出聲的 64 條的兩倍。
+   - 不選固定幾條共用（Firefox：讀和解碼各最多 4 條）或全部一條：慢的檔案佔住它，正在播的跟著斷。Chromium 解碼只用一條 `Media`，但是讀檔案另外排在可以等的共用 thread 上，一個檔案一份。
+   - 不用 `rayon`、`threadpool`：thread 數固定，適合不用等的計算。不用 Tokio 的 `spawn_blocking`：底下也是一個工作一條；它的文件寫明長時間會等的工作要用專屬的 thread；已經開始的取消不了，也沒有先後順序。
+   - 之後自己寫的拆檔案（MP4、MSE）可以做成資料不夠時先放手，那時再看要不要共用；第 14 條的介面不擋。
+   - 代價：128 個一直在播的時候，第 129 個載入不了（Chromium 是一個 frame 1,000 個，超過就失敗）。
+17. **第一個請求不帶 `Range`；HTTP cache 存部分的內容另外開一份 RFC，在 `<video>` 開始之前做，做好之後改成和 Chrome 一樣帶 `bytes=0-`**（第 2 段，2026-12-23）。媒體的請求都請 server 不要壓縮。
+   - 為什麼：不帶的就是普通的下載，現在的 HTTP cache 直接能用，短的音效播第二次不用重新下載。長的檔案下載到一半取消時不存，要等部分的內容做好。
+   - 代價：server 沒寫 `Accept-Ranges` 時，拖曳的那一次才知道它支不支援。試過的三個放音檔的網站（MDN、Wikimedia、Freesound）都有寫。
+   - 不選現在就帶：machopo 的 HTTP cache 跳過帶 `Range` 的請求，每次播都重新下載。
+   - 不選帶了再讓 HTTP cache 只認得 `bytes=0-`（Firefox）：部分的內容做好之後那條規則要拆掉。
+   - 不在這份 RFC 裡做部分的內容（Chromium）：要接起不同時候下載的幾段，確認檔案沒有換過，處理同時的讀寫；全部網頁的請求都經過它，要自己測清楚。`<audio>` 沒有它也能播。
+   - WebKit：Linux 版的第一個請求不帶，macOS 版由系統的播放器決定；HTTP cache 只認得範圍一模一樣的請求。
+18. **autoplay 照 Chromium 桌面版的規則，同一個網站的網頁自己換頁之後，之前的操作也算；不做 Media Engagement**（第 2 段，2026-12-23）。
+   - 換頁的條件照 `navigation_request.cc` 的 `ShouldPropagateUserActivation`：前後都是 `http:` 或 `https:`，host 或 registrable domain 一樣，而且是網頁發起的（在網址列打的不算）。Browser 記住，commit 時告訴新的文件；一路換下去一直算。
+   - 為什麼：網頁照 Chrome 的行為寫，音樂網站點連結、下一頁自動播很常見。
+   - 不選換頁就重來（Firefox：讀到的檔案裡沒有會延續的程式）：那種網頁要再點一次。不選每次播放都要剛操作過（WebKit：看 transient activation，擋不擋由嵌入的程式設定）：為 Chrome 寫的網頁壞得多。
+   - 不做 Media Engagement：要長期記錄使用者在哪些網站聽聲音，沒有它最多是多點一下。
+   - 靜音的 `<audio>` 一樣擋（Chromium；Firefox 會放行），靜音就放行的只有 `<video>`。
+   - `--autoplay-policy=no-user-gesture-required` 把限制關掉，WPT 和自動化用（wptrunner 跑 Chrome 時也加這個）。
+19. **假的裝置照真的時間走，不加快轉**（第 2 段，2026-12-23）。
+   - 原本擔心 WPT 會慢。查過之後不會：相關目錄裡用到聲音的 100 個檔案（用 grep 找的），提到播完、循環或播放進度的 7 個看過，沒有一個要把 5 秒的檔案播完；循環的用不到 0.1 秒的檔案。
+   - 不選快轉：聲音變快、網頁的 `setTimeout` 沒有，事件的先後會和真的不一樣。不選讓測試控制時間：要連網頁的時間一起控制。
+   - Chromium 的 `FakeAudioWorker` 照真的時間走；Firefox 沒有輸出時用系統的時鐘；WebKit 沒有找到快轉。
 
 ## 待決定
 
 每一段開始時只定那一段的。括號裡是 2026-12-22 的看法。
 
-第 1 段的都定了（已決定的事項第 5 到 11 條）。
-
-第 2 段：
-
-- 播放流程放新的 `media` crate，或放在 `renderer` 裡（新的 crate）。
-- `media` 的介面，尤其解碼器的：先只定聲音要的，V 和 H 之後加得上去。
-- 不是媒體的 `no-cors` 請求帶 `Range` 時，Browser 當成壞訊息或只拿掉 header（壞訊息）。
-- 一個元素一條 thread 夠不夠好，同時最多幾條（超過的排隊）。
-- 第一個請求帶不帶 `Range`（不帶）。
-- autoplay 的規則照不照 Chromium 桌面版（照，不做 Media Engagement）；同一個網站導覽之後，之前的操作算不算。
-- WPT 用照真的時間走的假裝置會慢，要不要能快轉。
+第 1 段（已決定的事項第 5 到 11 條）和第 2 段（第 13 到 19 條）的都定了。
 
 第 3 段：
 
@@ -351,4 +382,4 @@ F（[RFC 0259](../0259-ffmpeg-decoders/README.md)）的 crate 只做「一包壓
 - 環繞的喇叭：只改 `audio`，要先知道裝置的每個聲道是哪個喇叭。
 - 分頁上的「正在出聲」、音量和靜音；Media Session；`setSinkId`（一個裝置一組）。
 - 一個分頁一組、一條輸出，用分頁的標題當名字：要先能替 `cpal` 的輸出取名字。
-- HTTP cache 存部分的內容。
+- **HTTP cache 存部分的內容，`<video>` 開始之前要做，另外開一份 RFC**（已決定的事項第 17 條）：記得每個檔案存了哪幾段，缺的才下載（Chromium 的 `PartialData`）。做好之後第一個請求改成帶 `Range: bytes=0-`。
