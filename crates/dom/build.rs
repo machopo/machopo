@@ -312,6 +312,7 @@ fn main() {
         ("audio", 32),
         ("preload", 32),
         ("autoplay", 32),
+        ("loop", 32),
         ("muted", 32),
         // A script element's `async` (and `src`, above); a `<link>`'s `rel`.
         ("async", 32),

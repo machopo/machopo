@@ -245,7 +245,7 @@
 
 - `<audio>` 只播 MP3、WAV、FLAC 和 Ogg（裡面是 Vorbis 或 FLAC），其他的檔案當成載入失敗（`MEDIA_ERR_SRC_NOT_SUPPORTED`）。`<video>`、`<track>` 是沒有行為的 `HTMLElement`。
 - 沒有寫長度的 MP3（VBR、沒有 Xing 標頭）的 `duration` 是照開頭幾包猜的，讀到最後才改成對的（`durationchange`）。
-- 超過 2 MiB 的 Ogg，伺服器沒有用 `Accept-Ranges: bytes` 說它給得了檔案的一段時，`duration` 是 `Infinity`，讀到最後才改成對的（`durationchange`）：長度寫在檔案的最後，不知道能不能先去那裡讀。
+- 超過 2 MiB 的 Ogg，伺服器沒有用 `Accept-Ranges: bytes` 說它給得了檔案的一段時，`duration` 是 `Infinity`，讀到最後才改成對的（`durationchange`）：長度寫在檔案的最後，不知道能不能先去那裡讀。伺服器沒說檔案多大（沒有 `Content-Length`）的 Ogg，打開時還沒全部下載完的也是，再短也一樣。
 - 接在一起的 Ogg（網路電台：一首歌一個檔案）只播第一個，播完就當成整個結束。
 - `<audio>` 的檔案前面已經有 2 MiB 時停止下載，但是有些情形連線留著，佔著同一個 host 的 6 個請求之一：正在播的、暫停不到 15 秒的、伺服器沒有用 `Accept-Ranges: bytes` 說它給得了檔案的一段的、不知道多長的。
 - `<audio>` 的檔案下載到一半斷線時馬上再要一次，那一次一個位元組都沒來（例如網路斷了）就是錯誤（`MEDIA_ERR_NETWORK`）。Chromium 隔一段時間再試，到大約 29 秒才放棄。
@@ -256,9 +256,10 @@
 - `<audio>` 跳到 MP3 還沒讀過的地方時，位置是照檔案開頭的對照表或位元組的比例估的：變動位元率的可能差幾秒，沒有對照表的更多（讀過的地方是準的，往回跳聽到的是同一個聲音）。`fastSeek()` 和設 `currentTime` 一樣，沒有比較快也沒有比較不準。
 - 不知道總長度的 `<audio>`（伺服器和檔案都沒說，例如電台）超過 25 MiB、開頭已經丟掉之後，只有 MP3 能往回跳到還留著的部分；FLAC、Ogg 和 WAV 哪裡都不能跳，`seekable` 是空的。
 - 超過 25 MiB 的 `blob:` 只留著播放位置前後各 2 MiB：頁面 `revokeObjectURL()` 之後再跳到別的地方就是錯誤（`MEDIA_ERR_NETWORK`）。
+- 有 `loop` 的 `<audio>` 在這些情形接回開頭時有空隙（跳回去，和 Chromium 的一樣）：檔案不到 10 ms、最後一段聲音已經送出去才設 `loop`、不知道總長度的檔案開頭已經丟掉（那時回到還留著的最前面；哪裡都不能跳的就播完）。
 - `<audio>` 暫停時跳到最後，`ended` 是 true，但是不發 `ended` 事件，和 Chrome 一樣（HTML 和 Firefox 會發）。
 - `<audio>` 的網址裡的 `#t=`（Media Fragments）沒有作用，從頭開始播。
-- `HTMLMediaElement` 沒有 `controls`、`loading`（`loading=lazy` 的 `<audio>` 馬上載入）、`loop`、`playbackRate`、`defaultPlaybackRate`、`preservesPitch`、`srcObject`、`textTracks`、`audioTracks`、`videoTracks`、`addTextTrack()`、`captureStream()`、`setSinkId()`、`mediaKeys`。有 `controls` 屬性的 `<audio>` 不藏起來，但是沒有控制列，是一個 inline 的框，裡面的替代內容照樣顯示。
+- `HTMLMediaElement` 沒有 `controls`、`loading`（`loading=lazy` 的 `<audio>` 馬上載入）、`playbackRate`、`defaultPlaybackRate`、`preservesPitch`、`srcObject`、`textTracks`、`audioTracks`、`videoTracks`、`addTextTrack()`、`captureStream()`、`setSinkId()`、`mediaKeys`。有 `controls` 屬性的 `<audio>` 不藏起來，但是沒有控制列，是一個 inline 的框，裡面的替代內容照樣顯示。
 - `<audio>` 的成員只給 JS：`dom_wasm` 的 WIT 只有它的型別。
 
 ## Paint 和 raster

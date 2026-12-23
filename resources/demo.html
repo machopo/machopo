@@ -1795,7 +1795,8 @@
       <p>Sound (<code>&lt;audio&gt;</code>): a six-note tune, a WAV file that this page writes into a
          <code>blob:</code>. Playing it before anyone clicks or types on the page is refused; from
          then on it plays, and its time goes on while script is busy. It can be sent anywhere, as
-         it plays or not (<code>currentTime</code>), and plays from its start again after its end.</p>
+         it plays or not (<code>currentTime</code>), and plays from its start again after its end:
+         by itself if it is to (<code>loop</code>), with no gap in between.</p>
       <audio id="audio-tune"></audio>
       <p>
         <button id="audio-play-btn" type="button">Play</button>
@@ -1803,9 +1804,11 @@
         <button id="audio-start-btn" type="button">To its start</button>
         <button id="audio-last-btn" type="button">To its last note</button>
         <label>Volume <input id="audio-volume" type="range" min="0" max="1" step="0.1" value="0.5"></label>
+        <label><input id="audio-loop" type="checkbox"> Again and again</label>
       </p>
       <p id="audio-early">Not tried before a click.</p>
-      <p><span id="audio-note">Not played yet.</span> <span id="audio-time"></span></p>
+      <p><span id="audio-note">Not played yet.</span> <span id="audio-time"></span>
+         <span id="audio-again"></span></p>
     </div>
     <script>
       (() => {
@@ -1860,11 +1863,25 @@
         document.getElementById("audio-pause-btn").addEventListener("click", () => tune.pause());
         for (const [button, to] of [["audio-start-btn", 0], ["audio-last-btn", 2.5]]) {
           document.getElementById(button).addEventListener("click", () => {
+            sent = true;
             tune.currentTime = to;
           });
         }
         document.getElementById("audio-volume").addEventListener("input", (event) => {
           tune.volume = event.target.value;
+        });
+        document.getElementById("audio-loop").addEventListener("change", (event) => {
+          tune.loop = event.target.checked;
+        });
+        // It is sent to its start then, though nobody asked for it.
+        let sent = false;
+        let times = 0;
+        tune.addEventListener("seeking", () => {
+          if (!sent && tune.loop && !tune.paused) {
+            times += 1;
+            document.getElementById("audio-again").textContent = `Started again: ${times}.`;
+          }
+          sent = false;
         });
         const time = document.getElementById("audio-time");
         const say = () => {

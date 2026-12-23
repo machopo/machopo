@@ -11,6 +11,7 @@ player.play();
 player.position(TimeTicks::now());                         // 秒，照喇叭實際放出來的
 player.seek(12.5);                                         // 從那裡接著播
 player.reach();                                            // 從哪裡到哪裡可以跳，和讀到哪裡
+player.set_loop(true);                                     // 到了結尾接著播開頭，中間沒有空隙
 player.pause();                                            // 丟掉 player 就是關掉
 ```
 
@@ -76,6 +77,11 @@ while let Some(packet) = demuxer.next_packet()? {
 - **猜的長度不準時**，讀到底之後用 `PlayerEvent::Duration` 再說一次。估的位置（`Sought::About`）讀到的底不算數，位置最多走到原本說的長度。
 - **跳的時候**（`Player::seek`）位置馬上就是新的，解好的和輸出手上的都丟掉；讀檔案的那條 thread 可能正在等不要了的資料，用 `DataSource::interrupt` 叫它放手，由它自己去新的地方讀。跳了之後說的第一個 `PlayerEvent::Ready` 就是新的地方有聲音了（或到了結尾），之後和剛開始一樣，有 200 ms 才出聲。暫停時聲音還在淡出，也直接關掉輸出：混音的那一邊會淡完。
 - **能跳到哪裡**（`Player::reach`）：知道多長的檔案哪裡都可以，沒有的再要就好。不知道多長的（電台）丟掉的要不回來，所以記著每 64 KiB 是第幾個 frame（`Demuxer::place`），從留著的部分往後一點起才算：跳過去之前可能又丟掉一些，解碼器也要先吃一段。只有 MP3 從中間讀得懂，其他的開頭丟掉之後就不能跳。
+- **循環時**（`Player::set_loop`）讀到底就回到第 0 個 frame 接著讀，解好的排在同一條隊伍後面，輸出不知道有接縫。player 裡的時間（給到哪裡、聽到哪裡）一直往前數，不回頭；`turns` 是還沒聽到的接縫，減掉這一輪的開頭才是檔案裡的位置。
+  - 解好 2 秒，所以開頭要重新下載的長檔案，會提早差不多 2 秒去要。還沒來就停在結尾等，不算已經從頭開始。
+  - 聲音過了接縫時說 `PlayerEvent::StartsAgain`，帶著那個時間。那是預告：之後可能暫停、斷掉、或時間變了再說一次，所以到了那時用 `Player::rounds` 問過了幾輪，和上次一樣就不算。
+  - 半路關掉時，接上去的開頭丟掉；已經給了輸出的話，從聽到的地方重新給。
+  - 不到 10 ms 的、開頭要不回來的（電台）、最後一段已經給了輸出才打開的，不接，照樣說 `Ended`，由用的人自己跳回去。
 
 ## 拆和解怎麼運作
 
@@ -107,4 +113,4 @@ while let Some(packet) = demuxer.next_packet()? {
 
 ## 測試
 
-`cargo test -p media`。測試用的 MP3、FLAC、Ogg 和 `ffmpeg` 解出來的樣子在 `tests/data/`（怎麼做的見那裡的 README）；WAV 和 FLAC（`flac.rs`）由測試自己組，Ogg 的頁由測試拆開再組（`ogg.rs`）。`broken.rs` 把檔案剪短、改掉幾個位元組，確認不會 panic 也不會卡住，拖曳也是；也在每一次讀的時候打斷它，看之後跳到別的地方對不對。`mp3_frames.rs` 自己做出每一種版本、位元率、聲道的 frame，逐個 packet 和 Symphonia 從頭拆的比；`mp3_seek.rs` 看拖曳之後的聲音和從頭解的是不是一樣，估的差多少。`player.rs` 用測試自己的喇叭和檔案（`speaker.rs`）：檔案的每個 sample 是它的編號，所以看拿到的聲音就知道是從哪裡來的；什麼時候聽得到由測試說，不用真的等。`player_seek.rs` 是 player 的跳。`download.rs` 由測試當伺服器：給不給一段、什麼時候斷、從哪裡開始給都由它說；最後一個用固定的亂數讀任何地方，看讀到的對不對、會不會等不到。
+`cargo test -p media`。測試用的 MP3、FLAC、Ogg 和 `ffmpeg` 解出來的樣子在 `tests/data/`（怎麼做的見那裡的 README）；WAV 和 FLAC（`flac.rs`）由測試自己組，Ogg 的頁由測試拆開再組（`ogg.rs`）。`broken.rs` 把檔案剪短、改掉幾個位元組，確認不會 panic 也不會卡住，拖曳也是；也在每一次讀的時候打斷它，看之後跳到別的地方對不對。`mp3_frames.rs` 自己做出每一種版本、位元率、聲道的 frame，逐個 packet 和 Symphonia 從頭拆的比；`mp3_seek.rs` 看拖曳之後的聲音和從頭解的是不是一樣，估的差多少。`player.rs` 用測試自己的喇叭和檔案（`speaker.rs`）：檔案的每個 sample 是它的編號，所以看拿到的聲音就知道是從哪裡來的；什麼時候聽得到由測試說，不用真的等。`player_seek.rs` 是 player 的跳，`player_loop.rs` 是循環。`download.rs` 由測試當伺服器：給不給一段、什麼時候斷、從哪裡開始給都由它說；最後一個用固定的亂數讀任何地方，看讀到的對不對、會不會等不到。

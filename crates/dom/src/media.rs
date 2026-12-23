@@ -72,6 +72,9 @@ pub trait MediaPlayer {
     /// Between 0 and 1.
     fn set_volume(&self, volume: f64);
     fn set_preload(&self, preload: MediaPreload);
+    /// Whether it goes on from its start at its end, without a gap, for as long
+    /// as it can: it says so each time ([`MediaPlayerEvent::StartedAgain`]).
+    fn set_loop(&self, looping: bool);
     /// Goes on from `to`, in seconds, which is `seekable`. None of the file is
     /// there to play till a `MediaPlayerEvent::Ready` says so.
     fn seek(&self, to: f64);
@@ -96,6 +99,8 @@ pub enum MediaPlayerEvent {
     Duration(f64),
     /// How much is there to play, or it has run out (`CurrentData`).
     Ready(MediaReadyState),
+    /// It has gone on from its start by itself.
+    StartedAgain,
     /// All of it was heard.
     Ended,
     /// Nothing comes after it.
@@ -477,6 +482,11 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
+    fn has_loop(&self, element: NodeRef<'gc>) -> bool {
+        self.attribute_value_by_id(element, names::local::LOOP)
+            .is_some()
+    }
+
     // --- What script asks ---------------------------------------------------
 
     pub fn media_network_state(&self, element: NodeRef<'gc>) -> MediaNetworkState {
@@ -501,7 +511,9 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     pub fn media_ended(&self, element: NodeRef<'gc>) -> bool {
-        self.read_media(element, MediaState::ended)
+        self.read_media(element, |state| {
+            state.ended() && !(state.duration > 0.0 && self.has_loop(element))
+        })
     }
 
     /// NaN if it isn't known.
@@ -666,6 +678,13 @@ impl<'gc> Cx<'_, 'gc> {
                 if self.media_data(element).is_some() =>
             {
                 self.with_media(element, |media| media.preload_changed());
+            }
+            names::local::LOOP if self.media_data(element).is_some() => {
+                self.with_media(element, |media| {
+                    if let Some(player) = &media.state.player {
+                        player.set_loop(present);
+                    }
+                });
             }
             names::local::MUTED if self.media_data(element).is_some() => {
                 self.with_media(element, |media| media.volume_changed());
@@ -902,6 +921,9 @@ impl<'gc> Cx<'_, 'gc> {
             match player {
                 Some(player) => {
                     player.set_volume(media.effective_volume());
+                    if self.has_loop(element) {
+                        player.set_loop(true);
+                    }
                     media.state.player = Some(player);
                 }
                 None => media.failed(&MediaFailure {
@@ -931,6 +953,7 @@ impl<'gc> Cx<'_, 'gc> {
                 }
                 MediaPlayerEvent::Duration(duration) => media.set_duration(*duration),
                 MediaPlayerEvent::Ready(ready) => media.set_ready(*ready),
+                MediaPlayerEvent::StartedAgain => media.started_again(),
                 MediaPlayerEvent::Ended => media.reached_end(),
                 MediaPlayerEvent::Failed(failure) => media.failed(failure),
             }
@@ -971,7 +994,7 @@ impl<'gc> Cx<'_, 'gc> {
 }
 
 impl MediaState {
-    /// HTML's "ended playback".
+    /// HTML's "ended playback", though it is to start again.
     fn ended(&self) -> bool {
         self.at_end && self.ready >= MediaReadyState::Metadata && self.duration.is_finite()
     }
@@ -1748,6 +1771,16 @@ impl<'gc> Media<'_, '_, 'gc> {
         self.fire(names::event::SEEKED);
     }
 
+    /// As if it had been sent to its start as it ended, but that it plays on
+    /// meanwhile (as in Gecko; Blink does send it there).
+    fn started_again(&mut self) {
+        self.has_played(self.state.duration);
+        self.state.sought = 0.0;
+        self.fire(names::event::SEEKING);
+        self.time_update(false);
+        self.fire(names::event::SEEKED);
+    }
+
     // --- Playing -----------------------------------------------------------------------
 
     fn has_autoplay(&self) -> bool {
@@ -1832,6 +1865,13 @@ impl<'gc> Media<'_, '_, 'gc> {
         if self.state.at_end {
             return;
         }
+        // Its player couldn't start again by itself.
+        let loops = self.state.duration > 0.0 && self.cx.has_loop(self.element);
+        if loops && self.state.seekable().is_some() {
+            self.has_played(self.state.duration);
+            self.seek(0.0);
+            return;
+        }
         self.state.at_end = true;
         if self.state.ended() {
             self.time_update(false);
@@ -1871,7 +1911,12 @@ impl<'gc> Media<'_, '_, 'gc> {
     }
 
     fn note_played(&mut self) {
-        let (from, to) = (self.state.sought, self.current_time());
+        let to = self.current_time();
+        self.has_played(to);
+    }
+
+    fn has_played(&mut self, to: f64) {
+        let from = self.state.sought;
         if from < to {
             add_range(&mut self.state.played, (from, to));
         }

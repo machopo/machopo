@@ -27,6 +27,14 @@ impl AudioClock {
         self.until
             .map_or(frames, |until| frames.min(self::frames(until)))
     }
+
+    /// When `frame` has come out: a little later than it begins to. As soon as
+    /// can be told, if that was before this clock's.
+    pub(crate) fn time_of(&self, frame: u64) -> TimeTicks {
+        let after = frame.saturating_add(1).saturating_sub(self.frame);
+        let after = duration_of(frames(after), self.rate);
+        self.at.checked_add(after).unwrap_or(self.at)
+    }
 }
 
 /// `count` frames, as a number that has parts of them.

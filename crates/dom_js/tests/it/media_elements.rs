@@ -20,6 +20,7 @@ impl dom::MediaPlayer for Player {
     fn play(&self) {}
     fn pause(&self) {}
     fn set_volume(&self, _: f64) {}
+    fn set_loop(&self, _: bool) {}
     fn set_preload(&self, _: MediaPreload) {}
     fn seek(&self, _: f64) {}
     fn position(&self) -> f64 {
@@ -124,8 +125,8 @@ fn the_audio_constructor_and_the_members() {
             "4,3,3",
         ),
         (
-            "(a => { a.autoplay = true; a.defaultMuted = true; a.crossOrigin = 'what'; a.preload = 'none'; return a.outerHTML; })(document.createElement('audio'))",
-            "<audio autoplay=\"\" muted=\"\" crossorigin=\"what\" preload=\"none\"></audio>",
+            "(a => { a.autoplay = true; a.defaultMuted = true; a.crossOrigin = 'what'; a.preload = 'none'; a.loop = !a.loop; return a.outerHTML; })(document.createElement('audio'))",
+            "<audio autoplay=\"\" muted=\"\" crossorigin=\"what\" preload=\"none\" loop=\"\"></audio>",
         ),
         (
             "(a => { a.volume = 0.5; a.muted = true; return [a.volume, a.muted, a.hasAttribute('muted')].join(); })(new Audio())",

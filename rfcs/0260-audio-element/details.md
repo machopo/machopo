@@ -228,7 +228,7 @@ server 沒寫 `Accept-Ranges` 時 `seekable` 也是全部，拖曳那次收到 `
 
 - 45 個的 video 那一半這份做完時還是失敗，大部分會逾時：audio 的那一半過了之後一直等 video 的事件。
 - `track/` 有 153 個檔案，不在範圍內。
-- 第 2 段列進 `tests/wpt/include.txt` 的是這個目錄裡 audio 的部分至少過一項的 51 個。沒有列的，和各要等什麼：`loop`（`audio_loop_base.html`、`audio_loop_seek_to_eos.html`，第 3 段）；`preservesPitch`、`playbackRate`、`controlsList`（第 4 段）；`MediaSource`、`srcObject`（不在範圍內）；`moveBefore()`（machopo 沒有）；`the-audio-element/audio-loading-*.html` 的 `loading=lazy`（沒有做）。
+- 第 2 段列進 `tests/wpt/include.txt` 的是這個目錄裡 audio 的部分至少過一項的 51 個。第 3 段加上 `loop` 的 `audio_loop_base.html` 和 `audio_loop_seek_to_eos.html`。沒有列的，和各要等什麼：`preservesPitch`、`playbackRate`、`controlsList`（第 4 段）；`MediaSource`、`srcObject`（不在範圍內）；`moveBefore()`（machopo 沒有）；`the-audio-element/audio-loading-*.html` 的 `loading=lazy`（沒有做）。
 - 測試用的聲音檔大多是 `/media/` 的 MP3 和 Ogg 各一份，先問 `canPlayType('audio/ogg')`，不支援就用 MP3。`mimesniff/media/media-sniff.window.js` 有 FLAC、Ogg、MP4、WebM、MP3、WAV，MP4 和 WebM 還不過。
 
 ## 沒確認的

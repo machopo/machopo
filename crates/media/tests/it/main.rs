@@ -17,6 +17,7 @@ mod mp3_frames;
 mod mp3_seek;
 mod ogg;
 mod player;
+mod player_loop;
 mod player_seek;
 mod speaker;
 mod wav;

@@ -3993,6 +3993,8 @@ crate::declare! {
         attribute ended: bool, get = media_element::ended;
         #[ce_reactions]
         attribute autoplay: bool, get = reflect::boolean::<{ local::AUTOPLAY }>, set = reflect::set_boolean::<{ local::AUTOPLAY }>;
+        #[ce_reactions]
+        attribute r#loop: bool, get = reflect::boolean::<{ local::LOOP }>, set = reflect::set_boolean::<{ local::LOOP }>;
         method play() -> PromiseOfAny = media_element::play;
         method pause() = media_element::pause;
         attribute volume: f64, get = media_element::volume, set = media_element::set_volume;

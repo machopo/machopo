@@ -26,7 +26,7 @@
 | 3c `media`：player 的跳；FLAC、Ogg Vorbis | 完成 | 2026-12-23 |
 | 3d 請求：快取、停下來和用 `Range` 接下去、同一個檔案的檢查 | 完成 | 2026-12-23 |
 | 3e 元素：`currentTime`、`fastSeek()`、`seekable`、`buffered`、`seeking` 和 `seeked` | 完成 | 2026-12-23 |
-| 3f `loop`，無縫 | | |
+| 3f `loop`，無縫 | 完成 | 2026-12-23 |
 | 3g WPT、情境、整段的檢查 | | |
 | 4 控制列和速度 | | |
 | 5 AAC、Opus | | |
@@ -42,6 +42,7 @@
 | FLAC、Ogg：解出來的和 `ffmpeg` 一樣；拖到每一種位置；接在一起的、有兩條聲音的、對照表是錯的、讀到一半被打斷的 | `cargo test -p media --test it -- flac ogg broken` |
 | 下載：留多少、停下來、從中間接下去、沒有 `Range` 或不知道長度的伺服器、斷線、檔案換了、轉址到別的地方 | `cargo test -p media --test it download`；`cargo test -p renderer --lib -- media`；`cargo test -p browser --test it -- audio_element` |
 | player 的跳：暫停中、播放中、沒有人聽得到時、還在等資料時、連跳好幾次、跳到最後、估的位置 | `cargo test -p media --test it player_seek` |
+| `loop`：每一輪逐個 sample 相同（WAV、MP3、FLAC、Ogg）、接縫的時間、半路打開和關掉、暫停、沒有人聽得到、開頭來得晚或要不回來；事件的順序；從裝置出來的聲音沒有空隙 | `cargo test -p media --test it player_loop`；`cargo test -p dom --test it -- media`；`cargo test -p renderer --lib -- media_player`；`cargo test -p browser --test it -- a_sound_that_loops_has_no_gaps`；`python3 scripts/test.py scenarios audio` |
 | 元素的拖曳：事件和狀態照 Chrome 的順序；檔案的資訊還沒來時設的、連設好幾次、拖到最後、播完再播、拖曳中斷線；`seekable`、`played`；不知道長度的檔案 | `cargo test -p dom --test it -- media`；`cargo test -p dom_api --test it -- media`；`cargo test -p renderer --lib -- media_player`；`cargo test -p browser --test it -- where_a_page_sends_its_sound`；`python3 scripts/test.py scenarios audio` |
 | MP3：和 Symphonia 拆的一樣；拖曳到讀過的地方是準的，沒讀過的估得多準；WAV 的拖曳 | `cargo test -p media --test it -- mp3 wav broken`；`cargo test -p media --lib` |
 | player：播、暫停、接著播、聲音不夠時等、播完、沒有人聽得到、排隊和上限、關掉時全部放手 | `cargo test -p media --test it player`；`cargo test -p media --lib` |
@@ -654,3 +655,28 @@ server 說得比較少時，600 秒的固定位元率的 MP3（沒有 Xing），
 - **WPT**：`html/semantics/embedded-content/media-elements`、`content-security-policy/media-src` 和 `fetch/range` 照預期，沒有新的過。`seeking/`、`offsets-into-the-media-resource/`、`played-loop.html`、`loop-from-ended.tentative.html` 和 `play-in-detached-document.html` 用的都是 `<video>`，過不了（9 個裡只過了不必播的 `duration.html`）。它們查的事（跳到現在的位置、`Number.MAX_VALUE`、負的、檔案的資訊來之前設）在 `dom` 的測試裡用 `<audio>` 查。
 - **`dom_js` 的 `however_it_is_made` 從 3c 起就是壞的**：它拿 `audio/ogg` 當播不了的類型，Ogg 播得了之後沒有跟著改；3c 時沒有跑 `dom_js` 的測試。改成一個沒有的類型。
 - **mutation test**：92 個，第一輪沒抓到 17 個：7 個弄壞的是多餘的程式，拿掉了（正在跳的時候另外算位置、已經做過的檢查）；7 個補了測試之後抓到；3 個是等價的，記在 `docs/test-gaps.md`。
+
+### 3f `loop`，無縫
+
+2026-12-23，Linux。
+
+- `cargo test` 都過：`media`（14+168）、`dom`（41+457）、`dom_api`（87+290）、`dom_js`（11+1069+1）、`renderer --lib`（414）、`browser`（381+501）；`scenarios audio`。clippy 在 Linux 上，`media` 的也在 Windows 和 macOS 的 target 上。`player_loop` 40 份同時跑，共 480 次都過。
+- **Chrome 和 Firefox 的事件順序**：同 3e 的版本，2 秒的 WAV。接縫照 Firefox 的（它也是無縫的），其他照 Chrome 的。
+
+  | 做什麼 | Chrome（播完跳回去） | Firefox（無縫） |
+  | --- | --- | --- |
+  | 播到結尾 | `seeking`、`waiting`、`timeupdate`、`seeked`、`canplay`、`playing`、`canplaythrough`；`readyState` 降到 1 再回來 | `seeking`、`timeupdate`、`seeked`；`readyState` 一直是 4 |
+  | 播放中跳到最後 | 跳的那一串，接著上面那一串 | 跳的那一串，接著上面的三個 |
+  | 播到 1.8 秒才設 `loop` | 會循環 | 一樣 |
+  | 播到 1.9 秒拿掉 `loop` | 到 2 秒時 `timeupdate`、`pause`、`ended` | 一樣 |
+  | 暫停時跳到最後 | 停在那裡，`ended` 是 false；`play()` 從 0 開始 | 一樣 |
+  | 播完之後才設 `loop` | `ended` 變成 false，還是暫停；`play()` 從 0 開始 | `ended` 還是 true |
+
+  兩家在接縫之後 `played` 都是播過的每一段，到結尾和從 0 開始各一段。
+- **從裝置出來的聲音**（`a_sound_that_loops_has_no_gaps`）：檔案從頭到尾越來越大聲，每次從最大聲接到最小聲都在 3 ms 以內（轉取樣率的過渡），中間沒有靜音。
+- **開頭來得晚時會漏掉一次通知**：重看程式時發現的，先寫了會失敗的測試。原本聲音到了結尾就算進了下一輪，開頭要重新下載、還沒來的時候，之後接上了也不會再說。改成下一輪有聲音出來才算。
+- **`audio_element` 有兩個測試不穩定**（3d 和 3e 寫的），機器忙時失敗過，都不是播放的錯：
+  - `seeked` 之後馬上 `play()`，那時可能只有一點點聲音，照規範會多一個 `waiting`。改成等到 `canplay`。
+  - 測試伺服器要到寫不出去時才知道請求被取消了，6 MiB 的檔案有時整個塞得進兩邊的 socket 緩衝區，它就一直不知道（等 30 秒也沒用，重複 96 次有 2 次）。檔案改成 20 MiB，再等到伺服器知道。改了之後 12 份同時跑，共 192 次都過。
+- **WPT**：`audio_loop_base.html` 過。`audio_loop_seek_to_eos.html` 看先後：`wptserve` 沒被要求 `Range` 時不說檔案多大，Ogg 的長度又寫在最後，打開時檔案還沒下載完的話 `duration` 是 `Infinity`。標成 known intermittent，`docs/limitations.md` 補了這種檔案；它查的事在 `dom` 的測試裡查。其他照預期。
+- **mutation test**：75 個都抓到。做的途中沒抓到 14 個：6 個弄壞的是多餘的程式或可以更簡單，拿掉或簡化了（重複對時、播完和出錯之後的特例、`started_again` 自己設位置）；8 個補了測試之後抓到（一次越過好幾輪、`reach`、關掉循環時放開等著的 thread、那次讀取不算錯誤、斷掉時關掉也會播完、`StartsAgain` 到了那個時間才說、回應來之前設的 `loop`，兩個）。`一律循環` 的那個會讓測試一直收集聲音、把記憶體吃光，整組跟著被關掉，看起來像跑完了：跑測試的指令加上 `ulimit -v`，並確認每一組的紀錄都有最後的總數。

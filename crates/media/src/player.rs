@@ -33,6 +33,10 @@ const START: Duration = Duration::from_millis(200);
 const AHEAD_PAUSED: Duration = Duration::from_millis(500);
 const AHEAD_PLAYING: Duration = Duration::from_secs(2);
 
+/// The least that is played round after round without a gap: each one takes a
+/// seek.
+const SHORTEST_ROUND: Duration = Duration::from_millis(10);
+
 /// How much of a file is read before it plays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Preload {
@@ -64,6 +68,11 @@ pub enum PlayerEvent {
     /// Where it is sent there is none of it (`Metadata`), which isn't told: the
     /// first of these after that says that it is there, or at the end.
     Ready(Ready),
+    /// It goes on from its start by itself ([`Player::set_loop`]), whose first
+    /// sound has come out at `at`, a little later than now. If nothing comes in
+    /// between, that is: [`Player::rounds`] says then whether it has, and if it
+    /// hasn't, this is told again.
+    StartsAgain { at: TimeTicks },
     /// The last of it has come out at `at`, which may be a little later than
     /// now.
     Ended { at: TimeTicks },
@@ -97,6 +106,10 @@ impl Player {
             seeks: 0,
             elsewhere: false,
             about: false,
+            looping: false,
+            round: 0,
+            turns: VecDeque::new(),
+            rounds: 0,
             working: false,
             closed: false,
             failed: false,
@@ -163,7 +176,7 @@ impl Player {
         if !state.playing {
             return;
         }
-        state.heard = state.position(TimeTicks::now());
+        state.heard = self.0.position(&mut state, TimeTicks::now());
         state.playing = false;
         let sounds = state.clock.is_some_and(|clock| clock.until.is_none());
         match &state.sink {
@@ -192,6 +205,8 @@ impl Player {
         // It may wait for what was to come next.
         self.0.source.interrupt(true);
         state.decoded.restart(from);
+        (state.round, state.rounds) = (0, 0);
+        state.turns.clear();
         state.end = None;
         state.over = None;
         state.clock = None;
@@ -200,13 +215,10 @@ impl Player {
         state.ready = Ready::Metadata;
         if state.playing {
             state.given = from;
-            match &mut state.sink {
-                Some(sink) => {
-                    sink.base = from;
-                    sink.flushes = sink.sink.flush();
-                    state.waited_for = true;
-                }
-                None => self.0.open_sink(&mut state),
+            if state.sink.is_some() {
+                state.flush();
+            } else {
+                self.0.open_sink(&mut state);
             }
         } else {
             state.close_sink(from);
@@ -227,6 +239,51 @@ impl Player {
         Some((in_seconds(from), in_seconds(state.reach)))
     }
 
+    /// Whether it goes on from its start when it comes to its end, with nothing
+    /// in between, as if that were what follows: it doesn't if the start isn't
+    /// to be had again, or if it is too short, and ends.
+    pub fn set_loop(&self, looping: bool) {
+        let mut state = self.0.lock();
+        state.looping = looping;
+        self.0.position(&mut state, TimeTicks::now());
+        if looping {
+            // Its sink may have been told so by now: it ends then.
+            if let Some(end) = state.end.take() {
+                self.0.is_decoded_to(&mut state, end);
+                self.0.start(&mut state);
+            }
+            return;
+        }
+        let Some(turn) = state.turns.front().copied() else {
+            return;
+        };
+        // What it was to go on with is of no use, nor what is read by now.
+        state.turns.clear();
+        state.decoded.forget_from(turn);
+        state.end = Some(turn);
+        state.elsewhere = true;
+        self.0.source.interrupt(true);
+        if state.given > turn {
+            let from = clamp_floor(state.heard);
+            if state.playing {
+                state.given = from;
+                state.flush();
+            } else {
+                state.close_sink(from);
+            }
+        }
+        self.0.settle(&mut state);
+        drop(self.0.answer(state));
+    }
+
+    /// How many times it has started again by `now`, since it was last sent
+    /// elsewhere.
+    pub fn rounds(&self, now: TimeTicks) -> u32 {
+        let mut state = self.0.lock();
+        self.0.position(&mut state, now);
+        state.rounds
+    }
+
     /// Between 0 and 1.
     pub fn set_volume(&self, volume: f32) {
         let mut state = self.0.lock();
@@ -240,11 +297,12 @@ impl Player {
     pub fn position(&self, now: TimeTicks) -> f64 {
         let mut state = self.0.lock();
         self.0.keep_time(&mut state, now);
-        let position = state.position(now);
+        let position = self.0.position(&mut state, now) - frames(state.round);
         // By a guess it is not exactly known where it is, but that it isn't
         // after the end.
         let end = state.track.and_then(|track| track.frames).map(frames);
-        let position = match end.filter(|_| state.about || state.end.is_some()) {
+        let known = state.about || state.end.is_some() || !state.turns.is_empty();
+        let position = match end.filter(|_| known) {
             Some(end) if state.over.is_some_and(|at| now >= at) => end,
             Some(end) => position.min(end),
             None => position,
@@ -278,7 +336,9 @@ pub(crate) struct Shared {
     sought: Condvar,
 }
 
-/// A moment is a frame of the track.
+/// A moment is a frame of the track. One that starts again counts on: they are
+/// those of its first round since it was last sent elsewhere, and then those of
+/// the next.
 struct State {
     /// None while the `Media` thread has it.
     reader: Option<TrackReader>,
@@ -288,6 +348,14 @@ struct State {
     elsewhere: bool,
     /// The file doesn't say where it is by now: about there.
     about: bool,
+    /// It is to go on from its start at its end.
+    looping: bool,
+    /// The moment with which the round began that is heard.
+    round: u64,
+    /// And those after it, as far as they are decoded.
+    turns: VecDeque<u64>,
+    /// How many there have been.
+    rounds: u32,
     /// It has a `Media` thread, or waits for one.
     working: bool,
     closed: bool,
@@ -303,7 +371,7 @@ struct State {
     decoded: DecodedAudio,
     /// The track's end, once it is decoded.
     end: Option<u64>,
-    /// The last frame that ever was.
+    /// The track's last frame that ever was.
     reach: u64,
     /// Frames, and the bytes of the file where they are: a block of it apart,
     /// for as long as they are there. For a file whose length isn't known.
@@ -382,7 +450,18 @@ impl State {
             // A time that has turned out to be another may be an earlier one.
             self.heard = self.heard.max(clock.frames_at(now).min(frames(most)));
         }
+        // Only once some of the next round is heard: that may be long in coming.
+        while let Some(turn) = self.turns.pop_front_if(|turn| frames(*turn) < self.heard) {
+            self.round = turn;
+            self.rounds = self.rounds.wrapping_add(1);
+        }
         self.heard
+    }
+
+    /// The track's frame that is decoded next.
+    fn next_frame(&self) -> u64 {
+        let round = self.turns.back().copied().unwrap_or(self.round);
+        self.decoded.end().saturating_sub(round)
     }
 
     /// The first frame that it can go back to, if there is one. Of a file whose
@@ -411,6 +490,16 @@ impl State {
         let kept = source.kept_from();
         while self.places.front().is_some_and(|(_, byte)| *byte < kept) {
             self.places.pop_front();
+        }
+    }
+
+    /// What its sink has isn't what comes next any more, which is from `given`
+    /// on.
+    fn flush(&mut self) {
+        if let Some(sink) = &mut self.sink {
+            sink.base = self.given;
+            sink.flushes = sink.sink.flush();
+            (self.clock, self.waited_for) = (None, true);
         }
     }
 
@@ -536,6 +625,17 @@ impl Shared {
         self.tell(state, PlayerEvent::Ended { at });
     }
 
+    /// [`State::position`]; and tells of one that nobody hears that it has
+    /// started again.
+    fn position(&self, state: &mut State, now: TimeTicks) -> f64 {
+        let rounds = state.rounds;
+        let position = state.position(now);
+        if state.silent && state.rounds != rounds {
+            self.tell(state, PlayerEvent::StartsAgain { at: now });
+        }
+        position
+    }
+
     /// Sees to what follows from the time of one that nobody hears, which no
     /// sink tells: whenever somebody asks where it is, too, as its `Media`
     /// thread may wait for the file.
@@ -543,7 +643,7 @@ impl Shared {
         if state.over.is_some() || !state.silent || state.clock.is_none() {
             return;
         }
-        let position = state.position(now);
+        let position = self.position(state, now);
         state.given = clamp_floor(position);
         if state.end.is_some_and(|end| position >= frames(end)) {
             self.end(state, now);
@@ -571,7 +671,10 @@ impl Shared {
         }
         // Until there is something to read again, or its end.
         let left = if state.end.is_some() { 0 } else { enough / 2 };
-        let until = frames(state.decoded.end().saturating_sub(left));
+        let until = state.decoded.end().saturating_sub(left);
+        // It is told when it starts again.
+        let turn = state.turns.front().map(|turn| turn.saturating_add(1));
+        let until = frames(turn.map_or(until, |turn| until.min(turn)));
         Next::Sleep(duration_of(until - state.heard, state.rate()))
     }
 
@@ -598,7 +701,7 @@ impl Shared {
                     return;
                 }
             }
-            let from = state.decoded.end();
+            let from = state.next_frame();
             let elsewhere = std::mem::take(&mut state.elsewhere);
             if elsewhere {
                 self.source.interrupt(false);
@@ -622,16 +725,22 @@ impl Shared {
             if let Some(place) = place {
                 state.is_at(place, &*self.source);
             }
-            if state.waited_for && !state.hold {
-                state.waited_for = false;
-                let sink = state.sink.as_ref().map(|sink| Arc::clone(&sink.sink));
-                drop(state);
-                if let Some(sink) = sink {
-                    sink.ready();
-                }
-                state = self.lock();
-            }
+            state = self.answer(state);
         }
+    }
+
+    /// Lets its sink have what it waits for, if that is there.
+    fn answer<'a>(&'a self, mut state: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        if !state.waited_for || state.hold {
+            return state;
+        }
+        state.waited_for = false;
+        let sink = state.sink.as_ref().map(|sink| Arc::clone(&sink.sink));
+        drop(state);
+        if let Some(sink) = sink {
+            sink.ready();
+        }
+        self.lock()
     }
 
     /// What a `Media` thread read.
@@ -656,25 +765,52 @@ impl Shared {
                 }
             }
             Ok(Read::Samples(samples)) => {
-                let heard = clamp_floor(state.position(TimeTicks::now()));
+                let heard = clamp_floor(self.position(state, TimeTicks::now()));
                 state.decoded.forget_before(heard);
                 state.decoded.push(samples);
-                state.reach = state.reach.max(state.decoded.end());
+                state.reach = state.reach.max(state.next_frame());
             }
             Ok(Read::End(shown)) => {
                 let end = state.decoded.end();
-                state.end = Some(end);
                 let known = state.track.and_then(|track| track.frames);
                 self.has_frames(state, shown.or(known).unwrap_or(end));
+                self.is_decoded_to(state, end);
             }
             Err(error) => {
-                state.heard = state.position(TimeTicks::now());
+                state.heard = self.position(state, TimeTicks::now());
                 state.close_sink(0);
                 state.failed = true;
                 self.tell(state, PlayerEvent::Error(error));
             }
         }
         self.settle(state);
+    }
+
+    /// The track is decoded to its end, which is at `end`: it starts again
+    /// there, or that is all.
+    fn is_decoded_to(&self, state: &mut State, end: u64) {
+        let is_there = frames(end) <= self.position(state, TimeTicks::now());
+        let is_short = state.next_frame() < state.frames_in(SHORTEST_ROUND);
+        let is_gone = state.back_to(&*self.source) != Some(0);
+        if !state.looping || is_there || is_short || is_gone {
+            state.end = Some(end);
+            return;
+        }
+        state.turns.push_back(end);
+        state.elsewhere = true;
+    }
+
+    /// It is known by now when it starts again, of what was given from `from`
+    /// on.
+    fn tell_turns(&self, state: &State, from: u64) {
+        let Some(clock) = state.clock else {
+            return;
+        };
+        let given = |turn: &&u64| from <= **turn && **turn < state.given;
+        for turn in state.turns.iter().filter(given) {
+            let at = clock.time_of(*turn);
+            self.tell(state, PlayerEvent::StartsAgain { at });
+        }
     }
 
     /// The track has so many frames, as far as is known by now.
@@ -724,9 +860,11 @@ impl AudioSource for Source {
             state.waited_for = true;
             return Rendered::NotYet;
         }
-        let to = state.given.saturating_add(asked.min(ahead));
-        state.decoded.copy(state.given, to, samples);
+        let from = state.given;
+        let to = from.saturating_add(asked.min(ahead));
+        state.decoded.copy(from, to, samples);
         state.given = to;
+        self.player.tell_turns(&state, from);
         self.player.start(&mut state);
         if state.end == Some(to) {
             Rendered::Last
@@ -745,13 +883,14 @@ impl AudioSource for Source {
                 if flushes == last_flush && !state.silent =>
             {
                 // What was heard until now was by the last clock.
-                state.heard = state.position(TimeTicks::now());
+                state.heard = self.player.position(&mut state, TimeTicks::now());
                 state.clock = Some(AudioClock {
                     rate,
                     frame: base.saturating_add(frame),
                     at,
                     until: None,
                 });
+                self.player.tell_turns(&state, 0);
             }
             AudioEvent::Stopped {
                 flushes,
@@ -790,19 +929,11 @@ impl AudioSource for Source {
                 }
             }
             AudioEvent::Room => {
-                state.heard = state.position(TimeTicks::now());
+                state.heard = self.player.position(&mut state, TimeTicks::now());
                 state.given = clamp_floor(state.heard);
                 state.silent = false;
-                state.clock = None;
-                let given = state.given;
-                let Some(sink) = &mut state.sink else {
-                    return;
-                };
-                sink.base = given;
-                sink.flushes = sink.sink.flush();
-                let sink = Arc::clone(&sink.sink);
-                drop(state);
-                sink.ready();
+                state.flush();
+                drop(self.player.answer(state));
             }
         }
     }

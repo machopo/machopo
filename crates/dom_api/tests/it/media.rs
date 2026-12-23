@@ -65,6 +65,7 @@ impl MediaPlayer for Player {
     fn play(&self) {}
     fn pause(&self) {}
     fn set_volume(&self, _: f64) {}
+    fn set_loop(&self, _: bool) {}
     fn set_preload(&self, _: MediaPreload) {}
     fn seek(&self, to: f64) {
         self.0.set(to);

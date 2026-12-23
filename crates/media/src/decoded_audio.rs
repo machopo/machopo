@@ -50,6 +50,11 @@ impl DecodedAudio {
         self.start = frame.clamp(self.start, end);
     }
 
+    /// Those from `frame` on aren't there any more.
+    pub(crate) fn forget_from(&mut self, frame: u64) {
+        self.samples.truncate(self.before(frame));
+    }
+
     /// Adds the frames from `from` up to `to` to `samples`.
     pub(crate) fn copy(&self, from: u64, to: u64, samples: &mut Vec<f32>) {
         let (from, to) = (self.before(from), self.before(to));
@@ -88,6 +93,10 @@ mod tests {
         audio.push(vec![3.0, 3.5]);
         assert_eq!(audio.end(), 4);
         assert_eq!(copied(&audio, 3, 4), [3.0, 3.5]);
+        audio.forget_from(4);
+        assert_eq!(audio.end(), 4);
+        audio.forget_from(3);
+        assert_eq!(audio.end(), 3);
         // Back again.
         audio.restart(1);
         assert_eq!(audio.end(), 1);

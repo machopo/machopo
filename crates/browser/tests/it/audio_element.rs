@@ -35,21 +35,25 @@ fn wav(frames: u32) -> Vec<u8> {
     file
 }
 
-/// What was heard: the samples that aren't silent, on the left.
+/// What was heard, on the left.
 type Heard = Arc<Mutex<Vec<f32>>>;
 
 /// The title that the page at `server`'s `/` ends with, which begins with `[`,
 /// in a renderer that `launcher` launches and that plays without the user's
-/// acting; and what was heard.
+/// acting; and what was heard, but for silence.
 fn title_and_sound(launcher: RendererLauncher, server: &TestServer) -> (String, Vec<f32>) {
+    let (title, mut heard) = title_and_all_sound(launcher, server);
+    heard.retain(|left| left.abs() > 0.001);
+    (title, heard)
+}
+
+/// And with what silence there was.
+fn title_and_all_sound(launcher: RendererLauncher, server: &TestServer) -> (String, Vec<f32>) {
     let heard = Heard::default();
     let hears = heard.clone();
     let manager = audio::FakeAudioManager::new(48_000, move |frames: &[audio::StereoFrame]| {
         let left = frames.iter().map(|[left, _]| *left);
-        hears
-            .lock()
-            .unwrap()
-            .extend(left.filter(|left| left.abs() > 0.001));
+        hears.lock().unwrap().extend(left);
     });
     let partition = in_memory().with_audio(AudioService::new(Box::new(manager)));
     let flags = browser::RendererFlags {
@@ -333,13 +337,18 @@ fn parts_asked_for(server: &TestServer, target: &str) -> Vec<(Option<String>, bo
         .collect()
 }
 
-/// [`wav`]'s sound, behind 6 MiB that are of no use.
+/// More than fits between a server and a page that doesn't read it: the sockets
+/// of both ends may take 10 MiB and more. A server that has got rid of all of a
+/// file doesn't notice that it was given up.
+const MUCH: u32 = 20 << 20;
+
+/// [`wav`]'s sound, behind much that is of no use.
 fn sound_far_on() -> Vec<u8> {
     let mut file = wav(RATE / 4);
     let sound = file.split_off(36);
     file.extend(b"junk");
-    file.extend((6_u32 << 20).to_le_bytes());
-    file.resize(file.len() + (6 << 20), 0);
+    file.extend(MUCH.to_le_bytes());
+    file.resize(file.len() + MUCH as usize, 0);
     file.extend(sound);
     let len = u32::try_from(file.len() - 8).unwrap();
     file[4..8].copy_from_slice(&len.to_le_bytes());
@@ -370,11 +379,12 @@ fn what_is_far_on_in_a_file_is_asked_for() {
         assert_eq!(title, "[0.25]");
         assert!((11_500..12_500).contains(&heard.len()), "{}", heard.len());
         assert_eq!(parts_asked_for(&server, "/moved.wav").len(), 1);
+        assert!(other.wait_for_abandoned(name, TIMEOUT), "{name}");
         let asked = parts_asked_for(&other, name);
         assert_eq!(asked[0], (None, true), "{name}");
         let range = asked[1].0.as_deref().unwrap();
         let from = range.strip_prefix("bytes=").unwrap().trim_end_matches('-');
-        assert!(from.parse::<u32>().unwrap() > 5 << 20, "{range}");
+        assert!(from.parse::<u32>().unwrap() > MUCH - (1 << 20), "{range}");
         assert!(!asked[1].1, "{name}: all of it comes if there are no parts");
         assert_eq!(asked.len(), 2, "{name} {has_parts}: {asked:?}");
     }
@@ -437,7 +447,8 @@ a.onerror = () => document.title = JSON.stringify([a.error.message]);
 </script>";
     // Of four channels, at a rate as high as that: 1.5 MiB are a second.
     const FRAMES: u32 = 192_000;
-    let mut file = wav(FRAMES * 4 * 8);
+    let mut file = wav(FRAMES * 4 * 14);
+    assert!(file.len() > MUCH as usize);
     file[22] = 4;
     file[24..28].copy_from_slice(&FRAMES.to_le_bytes());
     file[28..32].copy_from_slice(&(FRAMES * 8).to_le_bytes());
@@ -447,8 +458,9 @@ a.onerror = () => document.title = JSON.stringify([a.error.message]);
         ("/a.wav", Route::ok("audio/wav", file).with_ranges()),
     ]);
     let title = title(&server);
-    let ahead = title.strip_prefix("[8,").unwrap().trim_end_matches(']');
+    let ahead = title.strip_prefix("[14,").unwrap().trim_end_matches(']');
     let ahead = ahead.parse::<f64>().unwrap() * f64::from(FRAMES * 8);
+    assert!(server.wait_for_abandoned("/a.wav", TIMEOUT));
     let asked = parts_asked_for(&server, "/a.wav");
     assert_eq!(asked.len(), 2, "{asked:?}");
     assert_eq!(asked[0], (None, true));
@@ -478,6 +490,8 @@ const once = (type) => new Promise((done) => a.addEventListener(type, done, { on
   told.push(a.seeking, a.currentTime);
   await once('seeked');
   told.push(a.seeking, a.currentTime);
+  // Or it may have to wait.
+  if (a.readyState < a.HAVE_FUTURE_DATA) await once('canplay');
   a.play();
   await once('ended');
   // From its start again, but not for long.
@@ -513,4 +527,59 @@ const once = (type) => new Promise((done) => a.addEventListener(type, done, { on
     let range = asked[1].0.as_deref().unwrap();
     let from = range.strip_prefix("bytes=").unwrap().trim_end_matches('-');
     assert!(from.parse::<usize>().unwrap() > loud - (1 << 20), "{range}");
+}
+
+/// What is heard is the file again and again, and nothing in between.
+#[test]
+fn a_sound_that_loops_has_no_gaps() {
+    const PAGE: &str = r"<!DOCTYPE html><script>
+const a = new Audio('/a.wav');
+a.loop = true;
+const told = [];
+let rounds = 0;
+for (const type of ['play', 'playing', 'waiting', 'seeking', 'seeked', 'pause', 'ended', 'error'])
+  a.addEventListener(type, () => told.push(type));
+a.addEventListener('seeked', () => {
+  told.push(a.readyState, a.ended);
+  if (++rounds == 3) a.loop = false;
+});
+a.addEventListener('ended', () => {
+  told.push(a.currentTime, a.ended, a.played.length, a.played.end(0));
+  document.title = JSON.stringify(told);
+});
+a.play();
+</script>";
+    const FRAMES: u32 = RATE / 4;
+    // It gets louder from its start to its end: from a tenth to a fifth.
+    let mut file = wav(FRAMES);
+    for (at, sample) in (0..FRAMES).zip(file[44..].chunks_mut(2)) {
+        let level = (3_277 + 3_277 * at / FRAMES) as i16;
+        sample.copy_from_slice(&level.to_le_bytes());
+    }
+    let server = server(&[("/", html(PAGE)), ("/a.wav", Route::ok("audio/wav", file))]);
+    let launcher = RendererLauncher::InProcess(SCRIPT_ENGINES);
+    let (title, heard) = title_and_all_sound(launcher, &server);
+    // A page that is late to say that it is enough hears it once more.
+    let round = r#""seeking","seeked",4,false,"#;
+    let told = title.matches(round).count();
+    assert!(told >= 3, "{title}");
+    assert_eq!(
+        title.replace(round, ""),
+        r#"["play","waiting","playing","pause","ended",0.25,true,1,0.25]"#
+    );
+
+    // Where the loudest was last, before each time that it is the least loud.
+    let (mut turns, mut loudest) = (0, None);
+    for (at, left) in heard.iter().enumerate() {
+        if *left > 0.195 {
+            loudest = Some(at);
+        } else if (0.09..0.105).contains(left)
+            && let Some(loudest) = loudest.take()
+        {
+            turns += 1;
+            // Of the conversion to the device's rate, 3 ms have some of both.
+            assert!(at - loudest < 48 * 3, "{} frames", at - loudest);
+        }
+    }
+    assert!(turns >= told, "{turns}, {told}");
 }

@@ -19,17 +19,17 @@ use crate::player::{
 use crate::speaker::{Call, Slow, Speaker, Told};
 
 /// Frame `at`, in seconds.
-fn moment(at: f64) -> f64 {
+pub(crate) fn moment(at: f64) -> f64 {
     at / f64::from(RATE)
 }
 
 /// Waits until it is `ready` where it was sent, after `seeks` seeks.
-fn until_sought(told: &Told, seeks: u32, ready: Ready) {
+pub(crate) fn until_sought(told: &Told, seeks: u32, ready: Ready) {
     while told.next_of() != (seeks, PlayerEvent::Ready(ready)) {}
 }
 
 /// Asks for sound since `flushes` flushes, once there is so much, or no more.
-fn ask_when_there(speaker: &Speaker, flushes: u32, frames: u32) -> (Rendered, Vec<i32>) {
+pub(crate) fn ask_when_there(speaker: &Speaker, flushes: u32, frames: u32) -> (Rendered, Vec<i32>) {
     loop {
         speaker.calls();
         match speaker.ask(flushes, frames) {
@@ -475,14 +475,14 @@ fn how_long_it_is_may_show_as_it_is_sent_elsewhere() {
 
 /// What nobody knows the length of, or a file, and of which what is before
 /// `gone` is gone.
-struct Station {
+pub(crate) struct Station {
     bytes: Arc<Slow>,
     is_file: bool,
     gone: AtomicU64,
 }
 
 impl Station {
-    fn new(bytes: Vec<u8>) -> Arc<Self> {
+    pub(crate) fn new(bytes: Vec<u8>) -> Arc<Self> {
         Arc::new(Self {
             bytes: Slow::whole(bytes),
             is_file: false,
@@ -490,7 +490,7 @@ impl Station {
         })
     }
 
-    fn lets_go_before(&self, byte: u64) {
+    pub(crate) fn lets_go_before(&self, byte: u64) {
         self.gone.store(byte, Ordering::Relaxed);
     }
 }

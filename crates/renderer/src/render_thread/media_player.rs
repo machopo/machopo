@@ -123,10 +123,12 @@ impl MediaPlayers {
             file: RefCell::new(None),
             preload: Cell::new(preload(load.preload)),
             volume: Cell::new(1.0),
+            looping: Cell::new(false),
             playing: Cell::new(false),
             played: Cell::new(false),
             rests: Cell::new(0),
             seeks: Cell::new(0),
+            rounds: Cell::new(0),
             started: RefCell::new(None),
             head: RefCell::new(None),
             opaque: Cell::new(false),
@@ -207,6 +209,7 @@ pub(super) struct ElementPlayer {
     file: RefCell<Option<File>>,
     preload: Cell<Preload>,
     volume: Cell<f32>,
+    looping: Cell<bool>,
     playing: Cell<bool>,
     /// Now or before.
     played: Cell<bool>,
@@ -214,6 +217,8 @@ pub(super) struct ElementPlayer {
     rests: Cell<u32>,
     /// How often it was sent elsewhere.
     seeks: Cell<u32>,
+    /// How often it has started again since then, as it was told.
+    rounds: Cell<u32>,
     /// Once its response has come.
     started: RefCell<Option<Started>>,
     /// Kept for DevTools.
@@ -311,6 +316,7 @@ impl ElementPlayer {
             Box::new(teller),
         );
         player.set_volume(self.volume.get());
+        player.set_loop(self.looping.get());
         if self.playing.get() {
             player.play();
         }
@@ -414,9 +420,10 @@ impl ElementPlayer {
         let mut events = Vec::new();
         match event {
             // Of where it was before.
-            MediaEvent::Player(seeks, PlayerEvent::Ready(_) | PlayerEvent::Ended { .. })
-                if seeks != self.seeks.get() =>
-            {
+            MediaEvent::Player(
+                seeks,
+                PlayerEvent::Ready(_) | PlayerEvent::StartsAgain { .. } | PlayerEvent::Ended { .. },
+            ) if seeks != self.seeks.get() => {
                 return events;
             }
             MediaEvent::Player(_, PlayerEvent::Metadata { duration }) => {
@@ -438,6 +445,17 @@ impl ElementPlayer {
                     Ready::Future => MediaReadyState::FutureData,
                     Ready::Enough => MediaReadyState::EnoughData,
                 }));
+            }
+            // If it wasn't paused before that, or ran out.
+            MediaEvent::Player(_, PlayerEvent::StartsAgain { .. }) => {
+                let started = self.started.borrow();
+                let now = TimeTicks::now();
+                let rounds = started
+                    .as_ref()
+                    .map_or(0, |started| started.player.rounds(now));
+                if self.rounds.replace(rounds) != rounds {
+                    events.push(MediaPlayerEvent::StartedAgain);
+                }
             }
             MediaEvent::Player(_, PlayerEvent::Ended { .. }) => {
                 events.push(MediaPlayerEvent::Ended)
@@ -541,9 +559,17 @@ impl dom::MediaPlayer for Handle {
         }
     }
 
+    fn set_loop(&self, looping: bool) {
+        self.player.looping.set(looping);
+        if let Some(started) = &*self.player.started.borrow() {
+            started.player.set_loop(looping);
+        }
+    }
+
     fn seek(&self, to: f64) {
         if let Some(started) = &*self.player.started.borrow() {
             self.player.seeks.set(started.player.seek(to));
+            self.player.rounds.set(0);
             self.player.ready.set(Some(Ready::Metadata));
         }
     }
@@ -728,7 +754,7 @@ impl Teller {
 impl PlayerClient for Teller {
     fn event(&self, seeks: u32, event: PlayerEvent) {
         let told = MediaEvent::Player(seeks, event);
-        let PlayerEvent::Ended { at } = event else {
+        let (PlayerEvent::StartsAgain { at } | PlayerEvent::Ended { at }) = event else {
             self.tell(told);
             return;
         };
@@ -1115,13 +1141,20 @@ mod tests {
         let main = Main::new();
         let _handle = main.player(1, MediaPreload::Auto);
         let soon = Duration::from_millis(20);
-        let at = TimeTicks::now().checked_add(soon).unwrap();
         let teller = main.players.of(1).unwrap().teller();
-        PlayerClient::event(&teller, 0, PlayerEvent::Ended { at });
-        let (event, told) = main.next();
-        assert!(TimeTicks::now() >= at);
-        assert_eq!(event, MediaEvent::Player(0, PlayerEvent::Ended { at }));
-        assert_eq!(told, [MediaPlayerEvent::Ended]);
+        // The other hasn't happened then.
+        for (ends, expected) in [(false, vec![]), (true, vec![MediaPlayerEvent::Ended])] {
+            let at = TimeTicks::now().checked_add(soon).unwrap();
+            let event = if ends {
+                PlayerEvent::Ended { at }
+            } else {
+                PlayerEvent::StartsAgain { at }
+            };
+            PlayerClient::event(&teller, 0, event);
+            let told = main.next();
+            assert!(TimeTicks::now() >= at, "{event:?}");
+            assert_eq!(told, (MediaEvent::Player(0, event), expected));
+        }
     }
 
     #[test]
@@ -1288,6 +1321,48 @@ mod tests {
         handle.play();
         main.until(&MediaPlayerEvent::Ended);
         assert_eq!(handle.position(), 4.0);
+    }
+
+    /// Told once each time, whatever its player tells before that.
+    #[test]
+    fn it_starts_again_at_its_end() {
+        for early in [true, false] {
+            let main = Main::new();
+            let handle = main.player(1, MediaPreload::Auto);
+            if early {
+                handle.set_loop(true);
+            }
+            let _file = main.respond_all(1, RATE / 4);
+            main.until(&ready(MediaReadyState::EnoughData));
+            if !early {
+                handle.set_loop(true);
+            }
+            let player = main.players.of(1).unwrap();
+            let at = TimeTicks::now();
+            let starts = |seeks| {
+                let event = PlayerEvent::StartsAgain { at };
+                player.events(MediaEvent::Player(seeks, event))
+            };
+            assert_eq!(starts(0), []);
+            let begun = Instant::now();
+            handle.play();
+            for round in 1..=3 {
+                main.until(&MediaPlayerEvent::StartedAgain);
+                assert!(begun.elapsed() >= Duration::from_millis(250) * round);
+                assert!(handle.position() < 0.25);
+                assert_eq!(starts(0), []);
+            }
+            // Of where it was before; and it hasn't since.
+            handle.seek(0.0);
+            player.rounds.set(7);
+            assert_eq!(starts(0), []);
+            assert_eq!(player.rounds.get(), 7);
+            handle.seek(0.0);
+            assert_eq!(starts(2), []);
+            handle.set_loop(false);
+            main.until(&MediaPlayerEvent::Ended);
+            assert_eq!(handle.position(), 0.25);
+        }
     }
 
     /// As a station: it may go on for ever.
