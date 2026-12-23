@@ -1697,7 +1697,7 @@ def restore_originals() -> list[str]:
 
 IPC_FUZZ = ROOT / "crates" / "ipc" / "fuzz"
 # The fuzzers there are (`[[bin]]`s of its Cargo.toml).
-IPC_FUZZ_TARGETS = ["endpoint", "frame", "pipe", "region"]
+IPC_FUZZ_TARGETS = ["direct", "endpoint", "frame", "pipe", "region"]
 # The endpoint's integration tests that run under Miri.
 IPC_MIRI_ENDPOINT_TESTS = [
     "endpoint::messages_arrive",
@@ -1716,6 +1716,10 @@ IPC_MIRI_ENDPOINT_TESTS = [
     "getter::whatever_",
     "relay_bytes::",
     "end_in_message::",
+    # The direct channel's, but for those that go through whole tiles.
+    "direct_channel::a_",
+    "direct_channel::an_",
+    "direct_channel::neither_",
 ]
 # The Verus release `ipc`'s proofs are checked with (the one elise's are).
 IPC_VERUS_VERSION = "0.2026.10.18.7d82994"
@@ -1791,7 +1795,8 @@ def cmd_ipc(args: argparse.Namespace) -> int:
     `verus --version` names.
 
     `tla`: the TLA+ models of its protocols (`crates/ipc/tla/`: one end of
-    a channel, the regions, the lanes between two peers, a data pipe),
+    a channel, the regions, the lanes between two peers, a direct channel
+    between them, a data pipe, a getter),
     checked with TLC as they are and
     with each part taken out (`crates/ipc/tla/check.py`, whose `-h` says
     where TLC and Java come from: it downloads TLC's jar once, pinned, into

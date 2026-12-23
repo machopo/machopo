@@ -331,6 +331,17 @@ impl Platform for Channel {
         Self::new_ends()
     }
 
+    // The two ends are alike: what one's peer may attach is the core's to
+    // say, and what it attaches is a right of this process's own, which the
+    // kernel moved here and the core lets go.
+    fn direct_ends(&self) -> Option<(PendingEnd, PendingEnd)> {
+        self.ends(self)
+    }
+
+    fn direct_end(&self, handles: Vec<Right>) -> Option<PendingEnd> {
+        self.end(handles)
+    }
+
     // The port moves, and the right to the peer's goes as a copy, let go
     // here once sent.
     fn send_end(&self, end: PendingEnd) -> Option<Vec<Right>> {

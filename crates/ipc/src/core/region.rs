@@ -418,15 +418,39 @@ impl<M: Memory> Pool<M> {
         }
     }
 
+    /// [`add`](Self::add), of a region that joins as one sent and not yet
+    /// read: free once the peer says it was ([`Pool::released`]).
+    pub fn add_out(&mut self, number: u32, memory: M) -> Result<(), AddError> {
+        self.add(number, memory)?;
+        if let Some(slot) = self.slots.last_mut() {
+            slot.out = true;
+        }
+        Ok(())
+    }
+
     /// The slot `len` bytes go in: the shortest free one that holds them,
     /// but not a large one that is for longer data than that.
     fn fit(&self, len: usize) -> Option<usize> {
         let i = best_fit(&self.slots, len)?;
-        let slot = self.slots.get(i)?;
-        match self.limits.of(slot.len)? {
-            LimitOf::Large { .. } if class_len(len) != Some(slot.len) => None,
-            _ => Some(i),
+        self.is_for(self.slots.get(i)?.len, len).then_some(i)
+    }
+
+    /// Whether a region of `region` bytes, no shorter than `len`, is one
+    /// that `len` bytes go in.
+    fn is_for(&self, region: usize, len: usize) -> bool {
+        match self.limits.of(region) {
+            Some(LimitOf::Large { .. }) => class_len(len) == Some(region),
+            Some(LimitOf::Bytes) => true,
+            None => false,
         }
+    }
+
+    /// Whether `len` bytes would go in a region here once it is free, if
+    /// it isn't: whoever waits for one has one to wait for.
+    pub fn has(&self, len: usize) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| slot.len >= len && self.is_for(slot.len, len))
     }
 
     /// A free region of `len` bytes or more, the shortest there is, now
@@ -873,6 +897,38 @@ mod tests {
         (0..len)
             .map(|i| (i as u8).wrapping_mul(31).wrapping_add(salt))
             .collect()
+    }
+
+    #[test]
+    fn a_region_that_joins_as_one_out_is_free_once_it_is_read() {
+        let limits = Limits {
+            bytes: 256 * KIB,
+            large: Some(LargeRegions {
+                len: 1 << 20,
+                count: 1,
+            }),
+        };
+        let mut pool = Pool::with_limits(limits);
+        let region = |len| Arc::new(HeapMemory::new(len));
+        assert!(!pool.has(1));
+        assert_eq!(pool.add_out(4, region(128 * KIB)), Ok(()));
+        assert_eq!(pool.total(), 128 * KIB);
+        assert_eq!(pool.free().count(), 0);
+        assert_eq!(pool.put(&[1]), None);
+        // There is one to wait for, for what goes in it.
+        assert!(pool.has(1) && pool.has(128 * KIB) && !pool.has(128 * KIB + 1));
+        assert_eq!(pool.released(4), Ok(()));
+        assert_eq!(pool.put(&[1]), Some(4));
+        assert!(pool.has(1), "though it is out");
+        // Not in a large one, but for what is as long.
+        assert_eq!(pool.add_out(5, region(1 << 20)), Ok(()));
+        assert!(!pool.has(128 * KIB + 1) && !pool.has(512 * KIB));
+        assert!(pool.has(512 * KIB + 1) && pool.has(1 << 20));
+        // Those that can't join don't, and nothing else is out for them.
+        assert_eq!(pool.released(5), Ok(()));
+        assert!(pool.add_out(5, region(64 * KIB)).is_err());
+        assert!(pool.add_out(6, region(256 * KIB)).is_err());
+        assert!(pool.free().any(|(number, _)| number == 5));
     }
 
     #[test]

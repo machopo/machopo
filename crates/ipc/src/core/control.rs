@@ -78,6 +78,27 @@ pub enum Control {
     },
     /// The getter `getter` is let go: none of it is pulled again.
     GetterReleased { getter: u32 },
+    /// A region of the direct channel `channel` the sender gave the
+    /// receiver an end of (`crate::endpoint::DirectEnd`), its handle with the message:
+    /// `writable` at the end that writes it, which maps it and says so
+    /// (`DirectMapped`); otherwise at the one that reads it, which says
+    /// so to the other, on the channel itself (`Released`). The sender
+    /// made it, and the number is the region's at both ends.
+    DirectGranted {
+        number: u32,
+        len: u32,
+        channel: u32,
+        writable: bool,
+    },
+    /// `Wanted`, for a region of the direct channel `channel`, which the
+    /// sender writes.
+    DirectWanted { len: u32, channel: u32 },
+    /// The region `number` of the direct channel `channel` is mapped by
+    /// the end that writes it.
+    DirectMapped { number: u32, channel: u32 },
+    /// The direct channel `channel`, which the sender wrote, is over: it
+    /// is given no more regions for it.
+    DirectClosed { channel: u32 },
 }
 
 const RELEASED: u8 = 0;
@@ -96,6 +117,10 @@ const WITHDRAWN: u8 = 12;
 const RING_GRANTED: u8 = 13;
 const GETTER_READ: u8 = 14;
 const GETTER_RELEASED: u8 = 15;
+const DIRECT_GRANTED: u8 = 16;
+const DIRECT_WANTED: u8 = 17;
+const DIRECT_MAPPED: u8 = 18;
+const DIRECT_CLOSED: u8 = 19;
 
 fn word(bytes: &[u8]) -> Result<u32, BadMessage> {
     bytes
@@ -197,13 +222,42 @@ impl Control {
                 out.push(GETTER_RELEASED);
                 out.extend_from_slice(&getter.to_le_bytes());
             }
+            Self::DirectGranted {
+                number,
+                len,
+                channel,
+                writable,
+            } => {
+                out.push(DIRECT_GRANTED);
+                out.extend_from_slice(&number.to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&channel.to_le_bytes());
+                out.push(u8::from(*writable));
+            }
+            Self::DirectWanted { len, channel } => {
+                out.push(DIRECT_WANTED);
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&channel.to_le_bytes());
+            }
+            Self::DirectMapped { number, channel } => {
+                out.push(DIRECT_MAPPED);
+                out.extend_from_slice(&number.to_le_bytes());
+                out.extend_from_slice(&channel.to_le_bytes());
+            }
+            Self::DirectClosed { channel } => {
+                out.push(DIRECT_CLOSED);
+                out.extend_from_slice(&channel.to_le_bytes());
+            }
         }
     }
 
     /// How many handles come with the message.
     pub const fn handles(&self) -> usize {
         match self {
-            Self::Granted { .. } | Self::LaneGranted { .. } | Self::RingGranted { .. } => 1,
+            Self::Granted { .. }
+            | Self::LaneGranted { .. }
+            | Self::RingGranted { .. }
+            | Self::DirectGranted { .. } => 1,
             _ => 0,
         }
     }
@@ -283,6 +337,23 @@ impl Control {
                 })
             }
             (GETTER_RELEASED, []) => Ok(Self::GetterReleased { getter: first }),
+            (DIRECT_GRANTED, &[a, b, c, d, e, f, g, h, writable @ (0 | 1)]) => {
+                Ok(Self::DirectGranted {
+                    number: first,
+                    len: u32::from_le_bytes([a, b, c, d]),
+                    channel: u32::from_le_bytes([e, f, g, h]),
+                    writable: writable == 1,
+                })
+            }
+            (DIRECT_WANTED, &[a, b, c, d]) => Ok(Self::DirectWanted {
+                len: first,
+                channel: u32::from_le_bytes([a, b, c, d]),
+            }),
+            (DIRECT_MAPPED, &[a, b, c, d]) => Ok(Self::DirectMapped {
+                number: first,
+                channel: u32::from_le_bytes([a, b, c, d]),
+            }),
+            (DIRECT_CLOSED, []) => Ok(Self::DirectClosed { channel: first }),
             _ => Err(BadMessage::Rejected),
         }
     }
@@ -352,6 +423,27 @@ mod tests {
                 len: 1 << 40,
             },
             Control::GetterReleased { getter: u32::MAX },
+            Control::DirectGranted {
+                number: 7,
+                len: 1 << 18,
+                channel: 3,
+                writable: true,
+            },
+            Control::DirectGranted {
+                number: u32::MAX,
+                len: 1 << 30,
+                channel: u32::MAX,
+                writable: false,
+            },
+            Control::DirectWanted {
+                len: 1 << 24,
+                channel: 0x0102_0304,
+            },
+            Control::DirectMapped {
+                number: 5,
+                channel: 6,
+            },
+            Control::DirectClosed { channel: 9 },
         ];
         for control in &messages {
             let mut payload = vec![];
@@ -364,6 +456,7 @@ mod tests {
                     Control::Granted { .. }
                         | Control::LaneGranted { .. }
                         | Control::RingGranted { .. }
+                        | Control::DirectGranted { .. }
                 ))
             );
         }
@@ -379,7 +472,8 @@ mod tests {
         assert_eq!(
             tags,
             [
-                0, 0, 1, 1, 7, 7, 8, 8, 9, 10, 10, 11, 12, 2, 3, 3, 4, 4, 5, 6, 13, 14, 15
+                0, 0, 1, 1, 7, 7, 8, 8, 9, 10, 10, 11, 12, 2, 3, 3, 4, 4, 5, 6, 13, 14, 15, 16, 16,
+                17, 18, 19
             ]
         );
     }
@@ -463,11 +557,40 @@ mod tests {
             }),
             [0xaa, 15, 4, 3, 2, 1]
         );
+        assert_eq!(
+            payload(Control::DirectGranted {
+                number: 0x0102_0304,
+                len: 0x0506_0708,
+                channel: 0x090a_0b0c,
+                writable: true
+            }),
+            [0xaa, 16, 4, 3, 2, 1, 8, 7, 6, 5, 0x0c, 0x0b, 0x0a, 9, 1]
+        );
+        assert_eq!(
+            payload(Control::DirectWanted {
+                len: 0x0102_0304,
+                channel: 0x0506_0708
+            }),
+            [0xaa, 17, 4, 3, 2, 1, 8, 7, 6, 5]
+        );
+        assert_eq!(
+            payload(Control::DirectMapped {
+                number: 0x0102_0304,
+                channel: 0x0506_0708
+            }),
+            [0xaa, 18, 4, 3, 2, 1, 8, 7, 6, 5]
+        );
+        assert_eq!(
+            payload(Control::DirectClosed {
+                channel: 0x0102_0304
+            }),
+            [0xaa, 19, 4, 3, 2, 1]
+        );
     }
 
     #[test]
     fn a_control_message_nobody_writes_is_a_bad_message() {
-        let bad: [&[u8]; 32] = [
+        let bad: [&[u8]; 42] = [
             &[],
             &[8],
             &[8, 0, 0, 0, 0],
@@ -515,6 +638,18 @@ mod tests {
             // GetterReleased: short, long.
             &[15, 0, 0, 0],
             &[15, 0, 0, 0, 0, 0],
+            // DirectGranted: short, long, a flag that is neither.
+            &[16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+            &[16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0],
+            // DirectWanted, DirectMapped, DirectClosed: short, long.
+            &[17, 0, 0, 0, 0, 0, 0, 0],
+            &[17, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[18, 0, 0, 0, 0, 0, 0, 0],
+            &[18, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[19, 0, 0, 0],
+            &[19, 0, 0, 0, 0, 0],
+            &[20, 0, 0, 0, 0],
         ];
         for payload in bad {
             assert_eq!(

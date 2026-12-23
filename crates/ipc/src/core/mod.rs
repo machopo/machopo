@@ -8,6 +8,7 @@
 pub mod channel;
 pub mod control;
 pub mod credit;
+pub mod direct;
 pub mod fit;
 pub mod frame;
 pub mod getter;

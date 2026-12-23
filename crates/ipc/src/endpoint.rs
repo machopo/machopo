@@ -18,7 +18,12 @@
 //! Only one end of a channel makes regions (the one that may attach
 //! handles, a Browser): the numbers of both directions' regions are its
 //! own. It is the one that sends open files and channels' ends too, and
-//! the one that opens pipes: their rings are regions of its own.
+//! the one that opens pipes: their rings are regions of its own. On a
+//! channel between two peers that don't trust each other neither end
+//! makes any: the host of both does, and gives each its own mapping of
+//! them over its channel to it ([`direct`]).
+
+mod direct;
 
 use std::fs::File;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,14 +42,17 @@ use crate::core::control::{CONTROL_DESTINATION, Control};
 use crate::core::frame::{BadMessage, Message};
 use crate::core::getter::part;
 use crate::core::pipe::{Incoming, Outgoing, ReadReport};
-pub use crate::core::region::LargeRegions;
-use crate::core::region::{Given, Limits, Memory, Pool, Rings, Table, class_len};
+use crate::core::region::{Given, Memory, Pool, Rings, Table, class_len};
+pub use crate::core::region::{LargeRegions, Limits};
 use crate::data_pipe::{
     self, Consumer, Read, ReadObserver, RingEnded, RingProducer, TryWriteError,
 };
 use crate::getter::{Getter, Pull, ReadError};
 use crate::relay_bytes::{Pended, Pender};
 use crate::shared_buffer::{self, Mapped, Owner, Relayed, Writer};
+use direct::{Coming, Direct, DirectOp, Directs, Joined};
+pub(crate) use direct::{DIRECT_END_NAME, DirectRun};
+pub use direct::{DirectChannel, DirectConfig, DirectEnd, DirectEnds};
 
 /// What there is for an endpoint to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,6 +148,17 @@ pub trait Platform: Transport<Handle: Send> + Send + Sync + Sized + 'static {
     /// `other`'s: what the platform needs to know of the two (who they
     /// are) is on their channels. `None` when this platform makes none.
     fn ends(&self, other: &Self) -> Option<(Self::End, Self::End)>;
+
+    /// A new channel's two ends, neither of which attaches handles or
+    /// takes any ([`DirectEnd`]). Where handles cross as values, neither
+    /// reads any of its peer's bytes as one. `None` when this platform
+    /// makes none.
+    fn direct_ends(&self) -> Option<(Self::End, Self::End)>;
+
+    /// [`end`](Self::end), of a channel [`direct_ends`](Self::direct_ends)
+    /// made: the message says which of the two kinds its handles are, as
+    /// they alone may not.
+    fn direct_end(&self, handles: Vec<Self::Handle>) -> Option<Self::End>;
 
     /// The handles that take `end` to the peer, which no longer has it
     /// here. `None` when ends don't cross on this platform.
@@ -344,6 +363,16 @@ struct Out<P: Platform> {
     relays: Vec<Relay>,
     /// Lanes to open and to close, for the IO thread.
     lane_ops: Vec<LaneOp<P>>,
+    /// The next number of the direct channels this end's peer has an end
+    /// of, at the end that makes them.
+    next_direct: u32,
+    /// Direct channels to open, and regions to make for them, for the IO
+    /// thread.
+    direct_ops: Vec<DirectOp<P>>,
+    /// The direct channels this end's peer, its host, gave this process an
+    /// end of, by their numbers here: where the regions it makes for each
+    /// go. Not kept by this: each is its end's.
+    joined: Vec<(u32, Weak<Coming<P>>)>,
     /// The channel is over, or its IO thread's end is gone: no region
     /// is freed or granted from now on.
     over: bool,
@@ -402,6 +431,9 @@ struct Inner<P: Platform> {
     /// end holds. Not `out`'s: a getter is let go of anywhere, `out`'s
     /// lock held or not.
     relay_getters_held: Mutex<usize>,
+    /// The channel is a direct one: what this end has of the one to its
+    /// host, which makes its regions.
+    direct: Option<Joined<P>>,
 }
 
 /// How many times a message named a lane's region to its reader instead
@@ -466,6 +498,16 @@ impl<P: Platform> Inner<P> {
         let mut payload = Vec::new();
         control.encode(&mut payload);
         Ok(self.sender.send(CONTROL_DESTINATION, &payload, handles)?)
+    }
+
+    /// Asks whoever makes the regions this end writes into for one more,
+    /// of `len` bytes: the peer, or, of a direct channel, the host. `None`
+    /// when there is nobody to ask.
+    fn want(&self, len: u32) -> Option<()> {
+        match &self.direct {
+            Some(joined) => joined.want(len),
+            None => self.control(&Control::Wanted { len }, Vec::new()).ok(),
+        }
     }
 }
 
@@ -722,7 +764,7 @@ impl<P: Platform> Placing<'_, P> {
                 // told there was none free for them: it may grant one
                 // more, for the next that long. Nothing waits for it.
                 if let Ok(len) = u32::try_from(len) {
-                    let _ = self.inner.control(&Control::Wanted { len }, Vec::new());
+                    let _ = self.inner.want(len);
                 }
                 return None;
             }
@@ -749,6 +791,17 @@ impl<P: Platform> Placing<'_, P> {
                 .control(&Control::LaneWanted { len, lane }, Vec::new());
         }
         None
+    }
+
+    /// The handles `end` crosses as, with the message's: the first of
+    /// them, and how many.
+    fn attach_end(&mut self, end: P::End) -> Option<(u32, u32)> {
+        let handles = self.inner.platform().send_end(end)?;
+        // Past the most a message has, the core refuses the message.
+        let first = u32::try_from(self.handles.len()).ok()?;
+        let count = u32::try_from(handles.len()).ok()?;
+        self.handles.extend(handles);
+        Some((first, count))
     }
 
     fn give_back(&mut self, number: u32) {
@@ -895,18 +948,22 @@ impl<P: Platform> Place for Placing<'_, P> {
         }
         // Another platform's: not one of this end's to send.
         let end = end.downcast::<P::End>().ok()?;
-        let handles = self.inner.platform().send_end(*end)?;
-        // Past the most a message has, the core refuses the message.
-        let first = u32::try_from(self.handles.len()).ok()?;
-        let count = u32::try_from(handles.len()).ok()?;
-        self.handles.extend(handles);
-        Some((first, count))
+        self.attach_end(*end)
+    }
+
+    fn direct_end(&mut self, end: channel_end::Crossing) -> Option<DirectRun> {
+        let direct = end.downcast::<Direct<P>>().ok()?;
+        // Only one this end made: it may attach handles, then.
+        let (end, channel, writes) = direct.send_over(self.inner)?;
+        let (first, count) = self.attach_end(end)?;
+        Some((first, count, channel, writes))
     }
 
     fn getter(&mut self, bytes: Bytes) -> Option<u32> {
         // The end that makes regions pulls: nobody pulls from it, as
-        // only it makes the rings to pull through.
-        if self.inner.config.may_attach {
+        // only it makes the rings to pull through (and nobody on a direct
+        // channel, neither end of which makes any).
+        if !self.inner.config.peer_may_attach {
             return None;
         }
         let number = *self.next_getter;
@@ -925,7 +982,7 @@ impl<P: Platform> Place for Placing<'_, P> {
     }
 
     fn sends_getters(&self) -> bool {
-        !self.inner.config.may_attach
+        self.inner.config.peer_may_attach
     }
 
     fn ungetter(&mut self, number: u32) {
@@ -1035,7 +1092,9 @@ impl<P: Platform> Link<P> {
             placed: Vec::new(),
             piped: Vec::new(),
             handles: Vec::new(),
-            lane,
+            // A direct channel has none: its bytes go to one reader as they
+            // are.
+            lane: lane.filter(|_| self.0.direct.is_none()),
             lanes,
             relays,
             relayed: Vec::new(),
@@ -1216,7 +1275,10 @@ impl<P: Platform> Link<P> {
     /// never more than the regions. The end that makes regions is asked
     /// for one more as the wait begins (once: past its limit it makes
     /// none, and the wait is for one to be read), and the wait ends when
-    /// one is free, one is granted, or the channel is over. `None` when
+    /// one is free, one is granted, or the channel is over. On a direct
+    /// channel ([`DirectEnd`]) the host is asked, at the end that writes its
+    /// regions, and again each time some region came or was read while none
+    /// there is, read or not, is long enough. `None` when
     /// the channel is over, or no region could be `len` bytes long (none
     /// is made that long, or it would be past [`Config::region_limit`] or
     /// longer than [`Config::large_regions`]).
@@ -1252,7 +1314,11 @@ impl<P: Platform> Link<P> {
                 let memory: Mapped = memory;
                 return Some(Writer::new(memory, number, len, self.0.clone()));
             }
-            if !asked {
+            // A host makes no more while too many it made are yet to be
+            // mapped: asked in vain, a region that is long enough isn't on
+            // its way, but one that isn't is, and wakes this.
+            let again = self.0.direct.is_some() && !out.pool.has(len);
+            if !asked || again {
                 asked = true;
                 // In the trace for as long as it waits: how long a
                 // writer waited for the peer to read.
@@ -1260,7 +1326,7 @@ impl<P: Platform> Link<P> {
                 let len = u32::try_from(len).ok()?;
                 // A channel that is over sends nothing: there is nothing
                 // to wait for.
-                self.0.control(&Control::Wanted { len }, Vec::new()).ok()?;
+                self.0.want(len)?;
             }
             out = self
                 .0
@@ -1529,6 +1595,30 @@ impl<P: Platform> Arriving<'_, P> {
         let from: Arc<dyn Pull> = self.inner.clone();
         Ok(Getter::of_peer(from, number, len, relayed))
     }
+
+    /// The message's `count` handles from `first`, which a channel's end
+    /// crossed as.
+    fn take_ends_handles(&mut self, first: u32, count: u32) -> Result<Vec<P::Handle>, BadMessage> {
+        // An end is a channel to a peer, which only the end trusted to
+        // attach handles gives: not a child that attaches platform
+        // handles alone.
+        if !self.inner.config.peer_may_attach {
+            return Err(BadMessage::Rejected);
+        }
+        let unknown = BadMessage::UnknownHandle { index: first };
+        let run = usize::try_from(first)
+            .ok()
+            .zip(usize::try_from(count).ok())
+            .and_then(|(first, count)| Some(first..first.checked_add(count)?))
+            .and_then(|run| self.handles.get_mut(run))
+            .ok_or(unknown)?;
+        // Each handle is a value's once: one a part of the value took
+        // already is no end's.
+        if run.iter().any(Option::is_none) {
+            return Err(unknown);
+        }
+        Ok(run.iter_mut().filter_map(Option::take).collect())
+    }
 }
 
 impl<P: Platform> Resolve for Arriving<'_, P> {
@@ -1582,31 +1672,27 @@ impl<P: Platform> Resolve for Arriving<'_, P> {
     }
 
     fn end(&mut self, first: u32, count: u32) -> Result<channel_end::Crossing, BadMessage> {
-        // An end is a channel to a peer, which only the end trusted to
-        // attach handles gives: not a child that attaches platform
-        // handles alone.
-        if !self.inner.config.peer_may_attach {
-            return Err(BadMessage::Rejected);
-        }
-        let unknown = BadMessage::UnknownHandle { index: first };
-        let run = usize::try_from(first)
-            .ok()
-            .zip(usize::try_from(count).ok())
-            .and_then(|(first, count)| Some(first..first.checked_add(count)?))
-            .and_then(|run| self.handles.get_mut(run))
-            .ok_or(unknown)?;
-        // Each handle is a value's once: one a part of the value took
-        // already is no end's.
-        if run.iter().any(Option::is_none) {
-            return Err(unknown);
-        }
-        let handles = run.iter_mut().filter_map(Option::take).collect();
+        let handles = self.take_ends_handles(first, count)?;
         let end = self
             .inner
             .platform()
             .end(handles)
             .ok_or(BadMessage::Rejected)?;
         Ok(Box::new(end))
+    }
+
+    fn direct_end(
+        &mut self,
+        (first, count, channel, writes): DirectRun,
+    ) -> Result<channel_end::Crossing, BadMessage> {
+        let handles = self.take_ends_handles(first, count)?;
+        let end = self
+            .inner
+            .platform()
+            .direct_end(handles)
+            .ok_or(BadMessage::Rejected)?;
+        let direct = Direct::arrived(self.inner, end, channel, writes);
+        Ok(Box::new(direct.ok_or(BadMessage::Rejected)?))
     }
 
     fn getter(&mut self, number: u32, len: u64) -> Result<Getter, BadMessage> {
@@ -1629,8 +1715,9 @@ impl<P: Platform> Resolve for Arriving<'_, P> {
     fn pending(&mut self, id: u64, len: u64) -> Result<(), BadMessage> {
         let _ = (id, len);
         // Only the end that makes regions pends bytes: the other, which
-        // trusts it, waits for them; it doesn't take them from the other.
-        if self.inner.config.may_attach {
+        // trusts it, waits for them; it doesn't take them from the other,
+        // and nobody does on a direct channel.
+        if !self.inner.config.peer_may_attach {
             return Err(BadMessage::Rejected);
         }
         Ok(())
@@ -1680,8 +1767,21 @@ pub struct Endpoint<P: Platform> {
 /// stops.
 impl<P: Platform> Drop for Endpoint<P> {
     fn drop(&mut self) {
-        self.inner.out().over = true;
+        let joined = {
+            let mut out = self.inner.out();
+            out.over = true;
+            std::mem::take(&mut out.joined)
+        };
         self.inner.freed();
+        host_gone(&joined);
+    }
+}
+
+/// The channel to a host is over: so are the direct ones it gave this
+/// process an end of. Not with the lock of the host's channel held.
+fn host_gone<P: Platform>(joined: &[(u32, Weak<Coming<P>>)]) {
+    for coming in joined.iter().filter_map(|(_, coming)| coming.upgrade()) {
+        coming.host_gone();
     }
 }
 
@@ -1727,7 +1827,9 @@ struct LaneRegion<P: Platform> {
 /// region of the lane free (`Placing::place`).
 const MAX_UNMAPPED_LANE_REGIONS: usize = 16;
 
-/// The lanes an end's peer writes in, and their regions: the IO thread's.
+/// The lanes an end's peer writes in, and their regions; and the direct
+/// channels it writes in, whose regions are other peers' to read as well.
+/// The IO thread's.
 struct Lanes<P: Platform> {
     lanes: Vec<LaneTo<P>>,
     regions: Vec<LaneRegion<P>>,
@@ -1736,6 +1838,7 @@ struct Lanes<P: Platform> {
     /// The highest number a lane was opened by. A lane's number is used
     /// once: the peer may still hold regions of one that is over.
     last: Option<u32>,
+    directs: Directs<P>,
 }
 
 impl<P: Platform> Lanes<P> {
@@ -1745,6 +1848,7 @@ impl<P: Platform> Lanes<P> {
             regions: Vec::new(),
             wanted: Vec::new(),
             last: None,
+            directs: Directs::new(),
         }
     }
 
@@ -1795,6 +1899,16 @@ impl<P: Platform> Lanes<P> {
 /// An endpoint over `platform`: its sending side, for any thread, and its
 /// receiving side, for the IO thread.
 pub fn endpoint<P: Platform>(platform: P, config: Config) -> (Link<P>, Endpoint<P>) {
+    build(platform, config, None)
+}
+
+/// [`endpoint`], over an end of a direct channel with what it has of its
+/// host's (`direct`).
+fn build<P: Platform>(
+    platform: P,
+    config: Config,
+    direct: Option<Joined<P>>,
+) -> (Link<P>, Endpoint<P>) {
     let (sender, receiver) = channel::channel(
         platform,
         channel::Config {
@@ -1826,6 +1940,9 @@ pub fn endpoint<P: Platform>(platform: P, config: Config) -> (Link<P>, Endpoint<
             lanes: Vec::new(),
             relays: Vec::new(),
             lane_ops: Vec::new(),
+            next_direct: 0,
+            direct_ops: Vec::new(),
+            joined: Vec::new(),
             over: false,
         }),
         freed: Condvar::new(),
@@ -1834,6 +1951,7 @@ pub fn endpoint<P: Platform>(platform: P, config: Config) -> (Link<P>, Endpoint<
         relayed: AtomicU64::new(0),
         pender: OnceLock::new(),
         relay_getters_held: Mutex::new(0),
+        direct,
     });
     let endpoint = Endpoint {
         inner: inner.clone(),
@@ -1891,9 +2009,11 @@ impl<P: Platform> Endpoint<P> {
             self.over();
             return gone;
         }
+        self.take_coming();
         self.lane_ops();
         self.grant();
         self.grant_lanes();
+        self.lanes.directs.ops(&self.inner);
         self.drain_pulls();
         self.feed_pipes();
         self.inner.sender.flush();
@@ -1925,6 +2045,8 @@ impl<P: Platform> Endpoint<P> {
         };
         out.lanes.clear();
         out.lane_ops.clear();
+        let direct_ops = std::mem::take(&mut out.direct_ops);
+        let joined = std::mem::take(&mut out.joined);
         out.over = true;
         self.inner.freed();
         // What the peer was to read of other peers' regions it reads no
@@ -1936,6 +2058,15 @@ impl<P: Platform> Endpoint<P> {
         drop(out);
         drop(relays);
         drop(getters);
+        // The direct channels the peer wrote in are given nothing more, nor
+        // are those it gave this process an end of: they are over too. And
+        // if this is one, its host hears so.
+        drop(direct_ops);
+        self.lanes.directs.clear();
+        host_gone(&joined);
+        if let Some(joined) = &self.inner.direct {
+            joined.over();
+        }
         // And the regions the peer wrote for the peers of other channels
         // are theirs no more.
         self.lanes.withdraw(None);
@@ -2424,6 +2555,11 @@ fn control<P: Platform>(
     if control.handles() != 0 && !inner.config.peer_may_attach {
         return Err(BadMessage::Rejected);
     }
+    // The peer on a direct channel is neither this end's host nor its
+    // child: it says what it has read, and nothing else is its to say.
+    if inner.direct.is_some() && !matches!(control, Control::Released(_)) {
+        return Err(BadMessage::Rejected);
+    }
     match control {
         Control::Released(numbers) => {
             // What kept the regions of other peers from being written
@@ -2831,6 +2967,22 @@ fn control<P: Platform>(
             inner.freed();
             Ok(())
         }
+        Control::DirectGranted {
+            number,
+            len,
+            channel,
+            writable,
+        } => {
+            // The end that makes the regions is handed none.
+            if inner.config.may_attach {
+                return Err(BadMessage::Rejected);
+            }
+            let handle = message.handles.pop().ok_or(BadMessage::Rejected)?;
+            direct::granted(inner, handle, number, len, channel, writable)
+        }
+        Control::DirectWanted { len, channel } => lanes.directs.wanted(inner, channel, len),
+        Control::DirectMapped { number, channel } => lanes.directs.mapped(inner, channel, number),
+        Control::DirectClosed { channel } => lanes.directs.closed(inner, channel),
     }
 }
 

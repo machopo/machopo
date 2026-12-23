@@ -2,10 +2,11 @@
 """Model-check ipc's protocols with TLC: Channel.tla (one end of a channel:
 its queue's limit, its end told once), Regions.tla (regions made for a
 peer, written, read and given back), Lanes.tla (regions one peer writes
-and one other reads, and when a port's end is given back) and Pipe.tla (a
-data pipe's credit, and when its ring is another pipe's, whichever end
-the ring is of), and Getter.tla (bytes one end keeps for the other to
-pull, and when it lets them go).
+and one other reads, and when a port's end is given back), Direct.tla (the
+regions of a channel between two peers, which their host makes and gives
+each over its own channel to it), Pipe.tla (a data pipe's credit, and when
+its ring is another pipe's, whichever end the ring is of), and Getter.tla
+(bytes one end keeps for the other to pull, and when it lets them go).
 Each is checked as it is, and with each part of it taken out (its
 `Mutation`): the first must hold, and each mutation must give the
 counterexample listed below.
@@ -39,6 +40,8 @@ CHANNEL = ["TypeOK", "QueueBound", "ToldOnce", "ToldFirstReason", "ReasonStays",
 REGIONS = ["TypeOK", "ReadsWhatWasSent", "ToldBeforeNamed", "NoFalseBad", "OnePeerEver", "TableIsOwn"]
 LANES = ["TypeOK", "ReadsWhatWasSent", "ToldBeforeNamed", "NoFalseBad", "OneReaderEver", "SeesOnlyItsOwn",
          "ToldWhileThere"]
+DIRECT = ["TypeOK", "ReadsWhatWasSent", "ToldBeforeNamed", "NoFalseBad", "MappedBeforeReadOnly", "NothingLost",
+          "UnmappedBound", "NotStuck"]
 PIPE = ["TypeOK", "WindowBound", "HeldBound", "NoFalseBad", "NoStrayRead", "NoStrayWrite", "Accounted",
         "Conserved", "NotStuck", "CloseHeard", "RingReturned"]
 GETTER = ["TypeOK", "NoFalseBad", "OneHandle", "WholePulls", "Kept", "LetGo", "NoPastAsked"]
@@ -108,6 +111,31 @@ MODELS = {
             ("regrant_after_reader_gone", {}, ["OneReaderEver"], "OneReaderEver",
              "a gone reader's region, which it may still map, made another's"),
             ("grant_to_two", {}, ["OneReaderEver"], "OneReaderEver", "one region in two readers' hands"),
+        ],
+    },
+    "Direct": {
+        "sizes": [
+            {"Regions": "{r1, r2}", "MaxUnmapped": "1", "MaxData": "2"},
+            {"Regions": "{r1, r2, r3}", "MaxUnmapped": "2", "MaxData": "2"},
+        ],
+        "checks": [
+            ("none", {}, DIRECT, None, "a direct channel's regions"),
+            ("free_from_the_start", {}, ["ToldBeforeNamed"], "ToldBeforeNamed",
+             "a region written as soon as the writer has it: the message that names it passes the host's to the reader"),
+            ("reader_told_at_once", {}, ["MappedBeforeReadOnly"], "MappedBeforeReadOnly",
+             "a region given to its reader as it is made: read only before its writer mapped it to write"),
+            ("writer_end_first", {}, ["NothingLost"], "NothingLost",
+             "the writer sent its end first: its regions come to a reader that hasn't heard of the channel"),
+            ("reuse_without_release", {}, ["ReadsWhatWasSent"], "ReadsWhatWasSent",
+             "a region written again before its reader read the first piece"),
+            ("release_on_arrival", {}, ["ReadsWhatWasSent"], "ReadsWhatWasSent",
+             "given back when the message arrived, written again before the reader got to it"),
+            ("ask_once", {}, ["NotStuck"], "NotStuck",
+             "a writer that asked while too many were yet to be mapped, and doesn't ask again: it waits for ever"),
+            ("late_word_is_bad", {}, ["NoFalseBad"], "NoFalseBad",
+             "what a writer said before it heard its channel was over taken for a bad message"),
+            ("no_unmapped_limit", {}, ["UnmappedBound"], "UnmappedBound",
+             "a writer that maps nothing given all there may be, each with a handle kept for its reader"),
         ],
     },
     "Pipe": {

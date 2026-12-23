@@ -32,6 +32,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "direct"
+path = "fuzz_targets/direct.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "pipe"
 path = "fuzz_targets/pipe.rs"
 test = false

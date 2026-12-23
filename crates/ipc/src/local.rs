@@ -250,6 +250,15 @@ impl Platform for Local {
         Some(pair(self.0.shared.room))
     }
 
+    // The two ends of any channel here are alike.
+    fn direct_ends(&self) -> Option<(Local, Local)> {
+        self.ends(self)
+    }
+
+    fn direct_end(&self, handles: Vec<Handle>) -> Option<Local> {
+        self.end(handles)
+    }
+
     fn send_end(&self, end: Local) -> Option<Vec<Handle>> {
         Some(vec![Handle::End(end)])
     }

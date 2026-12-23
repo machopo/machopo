@@ -15,7 +15,9 @@
 //! The new channel is as any other: one of its two ends attaches handles
 //! and makes the regions, by its [`Config`](crate::endpoint::Config),
 //! and the other doesn't. Which is which is the two receivers' to be
-//! told, by whoever sends them their ends.
+//! told, by whoever sends them their ends. (A channel neither end of
+//! which attaches any is a direct one,
+//! [`DirectEnd`](crate::endpoint::DirectEnd).)
 //!
 //! [`Link::channel_ends`]: crate::endpoint::Link::channel_ends
 //! [`Link::channel_to_peer`]: crate::endpoint::Link::channel_to_peer
@@ -101,7 +103,7 @@ pub(crate) fn set_crossing(end: Crossing) {
 
 /// What a serializer that isn't the codec gets to write of an end:
 /// nothing.
-struct OnlyInAMessage;
+pub(crate) struct OnlyInAMessage;
 
 impl Serialize for OnlyInAMessage {
     fn serialize<S: Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {

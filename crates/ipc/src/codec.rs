@@ -47,6 +47,7 @@ use crate::channel_end::{self, END_NAME};
 use crate::core::frame::BadMessage;
 use crate::core::region::{MIN_REGION_LEN, Memory, Pool, Table};
 use crate::data_pipe::{self, CONSUMER_NAME, Consumer};
+use crate::endpoint::{DIRECT_END_NAME, DirectRun};
 use crate::file::{self as open_file, FILE_NAME};
 use crate::getter::{self, GETTER_NAME, Getter};
 use crate::platform_handle::{self, PLATFORM_HANDLE_NAME};
@@ -144,6 +145,15 @@ pub trait Place {
         None
     }
 
+    /// [`end`](Self::end), of a direct channel
+    /// ([`DirectEnd`](crate::endpoint::DirectEnd)): with the first of its
+    /// handles and how many, the channel's number for the peer, and whether
+    /// the end is the one that writes its regions.
+    fn direct_end(&mut self, end: channel_end::Crossing) -> Option<DirectRun> {
+        drop(end);
+        None
+    }
+
     /// Keeps `bytes` for the peer to pull, as a getter: its number.
     /// `None` when this end sends none (the value doesn't serialize).
     fn getter(&mut self, bytes: Bytes) -> Option<u32> {
@@ -221,6 +231,16 @@ pub trait Resolve {
     /// `first`, none of which a part of the value has taken yet.
     fn end(&mut self, first: u32, count: u32) -> Result<channel_end::Crossing, BadMessage> {
         let _ = count;
+        Err(BadMessage::UnknownHandle { index: first })
+    }
+
+    /// [`end`](Self::end), of the direct channel `channel`, whose regions
+    /// this end writes when `writes`.
+    fn direct_end(
+        &mut self,
+        (first, count, channel, writes): DirectRun,
+    ) -> Result<channel_end::Crossing, BadMessage> {
+        let _ = (count, channel, writes);
         Err(BadMessage::UnknownHandle { index: first })
     }
 
@@ -717,6 +737,18 @@ impl<'a, 'r, S: Serializer> Serializer for Ser<'a, 'r, S> {
                 .ok_or_else(|| ser::Error::custom("this end attaches no channel's ends"))?;
             return self.inner.serialize_newtype_struct(name, &run);
         }
+        // An end of a direct channel, as one of any other.
+        if name == DIRECT_END_NAME {
+            let end = channel_end::take_crossing()
+                .ok_or_else(|| ser::Error::custom("no channel's end to send"))?;
+            let run = self
+                .placing
+                .borrow_mut()
+                .regions
+                .direct_end(end)
+                .ok_or_else(|| ser::Error::custom("not an end for this one to send"))?;
+            return self.inner.serialize_newtype_struct(name, &run);
+        }
         // A getter, which left its bytes beside the value: they are kept
         // at this end, and their number and length are what is written.
         if name == GETTER_NAME {
@@ -1149,6 +1181,22 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for De<'_, '_, D> {
             };
             channel_end::set_crossing(end);
             let value = visitor.visit_u32(first);
+            // A visitor that isn't an end's took none: it goes.
+            drop(channel_end::take_crossing());
+            return value;
+        }
+        // An end of a direct channel, as one of any other.
+        if name == DIRECT_END_NAME {
+            let run = <DirectRun as de::Deserialize>::deserialize(self.inner)?;
+            let end = match self.resolving.regions.direct_end(run) {
+                Ok(end) => end,
+                Err(bad) => {
+                    self.resolving.bad.get_or_insert(bad);
+                    return Err(de::Error::custom("no such channel's end"));
+                }
+            };
+            channel_end::set_crossing(end);
+            let value = visitor.visit_u32(run.0);
             // A visitor that isn't an end's took none: it goes.
             drop(channel_end::take_crossing());
             return value;

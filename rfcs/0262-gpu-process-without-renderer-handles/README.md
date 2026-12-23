@@ -1,8 +1,9 @@
 # RFC 0262：GPU process 不拿 renderer 的 process handle
 
 - 開始日期：2026-12-23
-- 狀態：👍 已接受：2026-12-23（已決定的事項第 1 到 4 條，和下面的詳細設計）
+- 狀態：🚧 已排程：2026-12-23（已決定的事項第 1 到 4 條，和下面的詳細設計）
 - 細節：`details.md`
+- 進度：`progress.md`
 
 ## 摘要
 
@@ -80,7 +81,10 @@ RFC 0250 第 96 條先留著這一點，期限訂在 GPU process 收網頁直接
   - renderer 說 map 好了，Browser 才給 GPU process。Linux 本來就要這樣（先 map 成可寫，再封成唯讀）。
   - GPU process map 好了，才在直接通道上說可以寫。renderer 在那之前不用它，所以訊息不會提到 GPU process 還沒有的編號。
   - 「可以寫了」用現在的 `Released`：renderer 收到新的一塊時先當成「送出去了、還沒還」，不用新的訊息。
-- 一開始的 16 塊 tile 由 Browser 在連線時給，和現在 Viz 在 Browser 裡時一樣。
+- 一開始的 16 塊 tile 由 Browser 在連線時給（`Link::grant_direct`），和現在 Viz 在 Browser 裡時一樣。
+- **讀的一端（GPU process）的那一端要先送**：renderer map 好的一塊馬上就給 GPU process，那時它要已經知道有這條通道，不然那一塊會被丟掉。`ipc` 直接拒絕反過來的順序，不靠上層記得。
+- child 裡，收共用記憶體的是它和 Browser 的通道，用的是直接通道，兩個可以在不同的 thread 上：中間經過一個信箱（`endpoint/direct.rs` 的 `Coming`）。
+- child 和 Browser 的通道結束時，直接通道跟著結束：沒有人會再給它共用記憶體，等的人要醒來。
 
 ### Browser 檢查什麼
 
@@ -95,7 +99,7 @@ RFC 0250 第 96 條先留著這一點，期限訂在 GPU process 收網頁直接
 
 ### 邊界情況
 
-- **還沒 map 的上限**：lane 是 16 塊。這裡一開始就給 16 塊，影片的請求剛好在那時來會被丟掉，而等的人只要一次，會一直等。tile 和影片要分開算，或把上限設成大於兩者的和。
+- **還沒 map 的上限**：lane 是 16 塊。這裡一開始就給 16 塊，影片的請求剛好在那時來會被丟掉，而等的人只要一次，會一直等。所以 tile 最多 32 塊、影片的大塊另外算（它的總塊數就是上限），而且等的人每次被叫醒、還是沒有夠長的一塊時再要一次（`Direct.tla` 的 `ask_once`：只要一次真的會等不到）。
 - **GPU process 重開**：新的通道有新的帳，舊的共用記憶體跟著舊通道放掉。
 - **Viz 在 Browser 裡**（`--in-process-gpu`、退回 thread）：沒有直接通道，不變。
 - **等共用記憶體的 thread**（raster、之後的解碼）：現在等 GPU process 的 IO thread，之後多等 Browser 的。IO thread 都不等人，不會互等。
@@ -110,8 +114,8 @@ RFC 0250 第 96 條先留著這一點，期限訂在 GPU process 收網頁直接
 - Windows：兩端都不能附的通道上，內容長得像表頭也只是內容。`ends_between_children.rs` 裡能附的一端給 child 的測試，第 2 段跟著 `Link::channel_ends` 拿掉。
 - **從外面看**：列出真的 GPU process 拿著的 handle，沒有一個是 process。這是整份 RFC 要保證的事，要在真的 machopo 上測。
 - GPU process 開不了 renderer：現在的測試只試了開一般權限的 process，加上 renderer。
-- fuzz：`endpoint` 加上兩端都不能附的設定；`renderer_to_gpu_fuzz` 加上反方向（GPU process 對 renderer）。
-- TLA+：`Lanes.tla` 加上「內容走另一條通道」，或另寫一份。
+- fuzz：`ipc` 多一個 target（`direct`：直接通道的兩端輪流亂送；和 `endpoint` 分開，輸入的格式不同，語料也各自長）；`renderer_to_gpu_fuzz` 加上反方向（GPU process 對 renderer）。
+- TLA+：另寫一份 `Direct.tla`。`Lanes.tla` 的重點是 port 換人和 host 轉送，這裡都沒有；這裡的重點是三條通道之間沒有先後。
 - mutation test；`test.py ipc fuzz`、`miri`、`models`、`verus`、`tla`；`test.py browser fuzz`。
 - 效能：`bench.py ipc`、`bench.py video` 前後各跑一次；第一個 frame 的時間。
 

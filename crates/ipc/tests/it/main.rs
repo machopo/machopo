@@ -11,6 +11,11 @@
 
 mod codec;
 mod data_pipe;
+// Wherever a platform makes channels' ends.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod direct_between_children;
+mod direct_channel;
+mod direct_fuzz;
 mod disk_space;
 mod end_in_message;
 mod endpoint;

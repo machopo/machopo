@@ -329,6 +329,17 @@ impl Platform for Channel {
         Self::new_ends()
     }
 
+    // A socket's two ends are alike: what one's peer may attach is the
+    // core's to say, and what it attaches is a descriptor of this process's
+    // own, which the kernel made and the core lets go.
+    fn direct_ends(&self) -> Option<(OwnedFd, OwnedFd)> {
+        self.ends(self)
+    }
+
+    fn direct_end(&self, handles: Vec<OwnedFd>) -> Option<OwnedFd> {
+        self.end(handles)
+    }
+
     // The descriptor crosses as it is, and is closed here once written.
     fn send_end(&self, end: OwnedFd) -> Option<Vec<OwnedFd>> {
         Some(vec![end])
