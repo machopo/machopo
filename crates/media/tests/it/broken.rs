@@ -5,6 +5,7 @@ use media::{DataSource, Error, Jumps, ReadError, Sought};
 
 use crate::files::{File, Seeking, counting, data, decode, jumps_if};
 use crate::mp4::Index;
+use crate::webm::Cues;
 
 #[test]
 fn a_source_that_fails_is_not_taken_for_the_file() {
@@ -18,11 +19,14 @@ fn a_source_that_fails_is_not_taken_for_the_file() {
         "stereo-opus.oga",
         "stereo.m4a",
         "chirp-fragments.m4a",
+        "opus.webm",
+        "vorbis.webm",
     ] {
-        let bytes = if name == "tone.wav" {
-            wav()
-        } else {
-            data(name)
+        let bytes = match name {
+            "tone.wav" => wav(),
+            "opus.webm" => webm("stereo-opus.oga"),
+            "vorbis.webm" => webm("stereo.oga"),
+            _ => data(name),
         };
         let len = bytes.len() as u64;
         for error in [ReadError::Aborted, ReadError::Network] {
@@ -123,6 +127,7 @@ fn what_was_interrupted_is_found_all_the_same() {
             100_000,
         ),
         ("fragments", crate::mp4_fragments::indexed(100_000), 100_000),
+        ("WebM", crate::webm::long("chirp.oga", 1).file(), 110_250),
     ] {
         let mut file = File::new(bytes.clone());
         file.in_order = false;
@@ -171,6 +176,13 @@ fn what_is_no_sound() {
         let result = decode(File::new(bytes));
         assert_eq!(result.err(), Some(Error::NotSupported), "{what}");
     }
+}
+
+/// What `name` has, with an index at its end.
+fn webm(name: &str) -> Vec<u8> {
+    let (mut webm, _) = crate::webm::of(name);
+    webm.cues = Cues::Last;
+    webm.file()
 }
 
 fn wav() -> Vec<u8> {
@@ -258,6 +270,9 @@ fn one_that_is_damaged_does_no_harm() {
         data("chirp.oga"),
         data("stereo-opus.oga"),
         data("narrow-opus.oga"),
+        webm("stereo-opus.oga"),
+        webm("chirp.oga"),
+        webm("surround.oga"),
         data("stereo.m4a"),
         data("chirp-fragments.m4a"),
         crate::mp4::counting(20_000).file(Index::First, 0),
@@ -266,7 +281,8 @@ fn one_that_is_damaged_does_no_harm() {
         let frames = decode(File::new(bytes.clone())).unwrap().frames();
         for len in (0..bytes.len()).step_by(37) {
             if let Ok(decoded) = decode(File::new(bytes[..len].to_vec())) {
-                assert!(decoded.frames() <= frames, "{len} bytes");
+                // How much of its last packet isn't played may be cut off.
+                assert!(decoded.frames() <= frames + 960, "{len} bytes");
             }
         }
         for _ in 0..1_500 {

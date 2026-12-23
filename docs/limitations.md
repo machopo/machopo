@@ -243,12 +243,15 @@
 
 ## 影音
 
-- `<audio>` 只播 MP3、WAV、FLAC、Ogg（裡面是 Vorbis、Opus 或 FLAC）和 MP4（裡面是 AAC、MP3、Opus 或 FLAC），其他的檔案當成載入失敗（`MEDIA_ERR_SRC_NOT_SUPPORTED`）。`<video>`、`<track>` 是沒有行為的 `HTMLElement`。
+- `<audio>` 只播 MP3、WAV、FLAC、Ogg（裡面是 Vorbis、Opus 或 FLAC）、MP4（裡面是 AAC、MP3、Opus 或 FLAC）和 WebM（裡面是 Opus 或 Vorbis），其他的檔案當成載入失敗（`MEDIA_ERR_SRC_NOT_SUPPORTED`）。`<video>`、`<track>` 是沒有行為的 `HTMLElement`。
 - `<audio>` 的 MP4：
   - 分段的（fragmented）檔案沒說多長、也沒有目錄（`sidx`）時，`duration` 先照第一段的大小猜，讀到最後才是準的（量過的差 0.6% 到 1.5%）；跳到還沒讀過的地方要一段一段走過去。Chromium 打開時就走過全部的分段，一開始就準。
   - 裡面有影像時，`duration` 是聲音的長度，不是整個檔案的。
   - 聲音的設定中途換了的（`stsd` 裡不只一種，用到第二種）播到那裡為止。
   - 加密的、QuickTime 自己的寫法（聲音的設定放在 `wave` 裡的 `.mov`）播不了。
+- `<audio>` 的 WebM：
+  - 裡面是沒有壓縮的聲音（`A_PCM/FLOAT/IEEE`，Chrome 的 `MediaRecorder` 用 `audio/webm;codecs=pcm` 錄的）或加密的播不了。
+  - 沒寫長度的（`MediaRecorder` 分段拿、或直接寫到 pipe 的）全部下載完才知道 `duration`（`durationchange`），之前是 `Infinity`。Chrome 要播到最後才知道。
 - 沒有寫長度的 MP3（VBR、沒有 Xing 標頭）的 `duration` 是照開頭幾包猜的，讀到最後才改成對的（`durationchange`）。
 - 超過 2 MiB 的 Ogg，伺服器沒有用 `Accept-Ranges: bytes` 說它給得了檔案的一段時，`duration` 是 `Infinity`，讀到最後才改成對的（`durationchange`）：長度寫在檔案的最後，不知道能不能先去那裡讀。
 - 伺服器沒說檔案多大（沒有 `Content-Length`）、檔案開頭也沒寫長度（沒有 Xing 標頭的 MP3、Ogg）的 `<audio>`：全部下載完才知道 `duration`（`durationchange`），之前是 `Infinity`，`seekable` 只到解碼過的地方，比播放的位置多約 2 秒。前面有 2 MiB 就停止下載，所以超過 2 MiB 的檔案要播到剩不到 2 MiB 才知道，超過 25 MiB 的（開頭已經丟掉）播到最後才知道。Firefox 對這種檔案不停，一開始就整個下載完；Chromium 一直是 `Infinity`。
@@ -260,7 +263,7 @@
 - `preload` 是 `metadata`（預設）的 `<audio>` 有了第一段聲音就說 `HAVE_ENOUGH_DATA`（等 `canplay` 才播的頁面才會播，Chromium 也這樣做）：網路很慢時，`play()` 之後要等一下才有聲音，這段時間沒有 `waiting` 事件。
 - DevTools 的 `Network.getResponseBody` 拿不到 `<audio>` 的檔案：邊下載邊播，沒有留下整份。
 - `<audio>` 跳到 MP3 還沒讀過的地方時，位置是照檔案開頭的對照表或位元組的比例估的：變動位元率的可能差幾秒，沒有對照表的更多（讀過的地方是準的，往回跳聽到的是同一個聲音）。`fastSeek()` 和設 `currentTime` 一樣，沒有比較快也沒有比較不準。
-- 不知道總長度的 `<audio>`（伺服器和檔案都沒說，例如電台）超過 25 MiB、開頭已經丟掉之後，只有 MP3 和 MP4 能往回跳到還留著的部分；FLAC、Ogg 和 WAV 哪裡都不能跳，`seekable` 是空的。
+- 不知道總長度的 `<audio>`（伺服器和檔案都沒說，例如電台）超過 25 MiB、開頭已經丟掉之後，只有 MP3、MP4 和 WebM 能往回跳到還留著的部分；FLAC、Ogg 和 WAV 哪裡都不能跳，`seekable` 是空的。
 - 超過 25 MiB 的 `blob:` 只留著播放位置前後各 2 MiB：頁面 `revokeObjectURL()` 之後再跳到別的地方就是錯誤（`MEDIA_ERR_NETWORK`）。
 - 有 `loop` 的 `<audio>` 在這些情形接回開頭時有空隙（跳回去，和 Chromium 的一樣）：檔案不到 10 ms、最後一段聲音已經送出去才設 `loop`、不知道總長度的檔案開頭已經丟掉（那時回到還留著的最前面；哪裡都不能跳的就播完）。
 - `<audio>` 暫停時跳到最後，`ended` 是 true，但是不發 `ended` 事件，和 Chrome 一樣（HTML 和 Firefox 會發）。

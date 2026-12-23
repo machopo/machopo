@@ -8,11 +8,13 @@ use protocol::audio::MAX_CHANNELS;
 use crate::audio::{AudioCodec, AudioConfig, AudioTrack, Demuxer, Packet, Sought};
 use crate::bytes::Bytes;
 use crate::ffmpeg_decoder::AacForm;
+use crate::fields::Fields;
 use crate::mp3_frame::FrameHeader;
-use crate::mp4_box::{BoxHeader, Fields};
+use crate::mp4_box::BoxHeader;
 use crate::mp4_samples::{Cursor, Defaults, Fragment, Sample, SampleTable};
 use crate::mp4_track::{Description, Edit, Track};
-use crate::packet_times::PacketTimes;
+use crate::packet_times::{PacketTimes, scale};
+use crate::places::{Place, Places};
 use crate::{Error, ReadError, opus};
 
 /// How many samples are looked at for what they are decoded to, if the first
@@ -62,7 +64,7 @@ impl Mp4Demuxer {
                     timescale: track.timescale,
                     defaults,
                     start: first.byte,
-                    places: vec![first],
+                    places: Places::new(first),
                     next: first,
                     fragment: Fragment::default(),
                     from: end,
@@ -212,16 +214,6 @@ impl Demuxer for Mp4Demuxer {
     }
 }
 
-/// `time` by a clock of `from` ticks a second, by one of `to`, to the nearest.
-fn scale(time: u64, to: u32, from: u32) -> u64 {
-    let half = u128::from(from / 2);
-    let scaled = u128::from(time)
-        .saturating_mul(u128::from(to))
-        .saturating_add(half)
-        .checked_div(u128::from(from));
-    u64::try_from(scaled.unwrap_or(0)).unwrap_or(u64::MAX)
-}
-
 /// What the sound is decoded to.
 struct Form {
     /// Not 0.
@@ -273,14 +265,6 @@ impl Form {
     }
 }
 
-/// Where in the file a time of the track is: a box starts there, and all from
-/// that time on is after it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Place {
-    tick: u64,
-    byte: u64,
-}
-
 /// A track's samples, in the file's index and in its fragments.
 struct Samples {
     bytes: Bytes,
@@ -297,7 +281,7 @@ struct Fragments {
     start: u64,
     /// Where one starts, of those that were come by, and of others as the file
     /// says, which may be off a little. The first one always.
-    places: Vec<Place>,
+    places: Places,
     /// What comes after `fragment`.
     next: Place,
     /// The one it is in, where that starts, and which of its samples is next.
@@ -316,10 +300,8 @@ impl Samples {
         let Some(fragments) = &mut self.fragments else {
             return Ok(());
         };
-        let after = fragments.places.partition_point(|place| place.tick <= tick);
-        for back in 1..=2 {
-            let place = fragments.places.get(after.saturating_sub(back));
-            fragments.next = place.copied().unwrap_or(fragments.next);
+        for back in 0..2 {
+            fragments.next = fragments.places.before(tick, back);
             fragments.fragment = Fragment::default();
             while tick >= fragments.next.tick && fragments.read(&mut self.bytes)? {}
             let first = fragments.fragment.samples.first();
@@ -441,7 +423,7 @@ impl Fragments {
                 Fragment::read(&index, place.byte, self.track, self.defaults, place.tick);
             self.next.tick = fragment.end;
             if let Some(first) = fragment.samples.first() {
-                self.know(Place {
+                self.places.know(Place {
                     tick: first.start,
                     byte: place.byte,
                 });
@@ -450,21 +432,6 @@ impl Fragments {
             }
         }
         Ok(false)
-    }
-
-    fn know(&mut self, place: Place) {
-        let found = self
-            .places
-            .binary_search_by_key(&place.tick, |place| place.tick);
-        match found {
-            // The later of two is nearer to what is there.
-            Ok(at) => {
-                if let Some(known) = self.places.get_mut(at) {
-                    known.byte = known.byte.max(place.byte);
-                }
-            }
-            Err(at) => self.places.insert(at, place),
-        }
     }
 
     /// Takes the places that `sidx` has, which ends at `end`: how long the parts
@@ -493,7 +460,7 @@ impl Fragments {
         }
         self.said.get_or_insert((from, place(time, byte)));
         for place in places {
-            self.know(place);
+            self.places.know(place);
         }
         Some(())
     }

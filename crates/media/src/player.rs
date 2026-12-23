@@ -590,7 +590,9 @@ impl State {
         let unknown = self.track.is_some_and(|track| track.frames.is_none());
         // Where it is sent goes first: nothing else can be read till then.
         let may = unknown && !self.measured && !self.elsewhere;
-        may && source.byte_len().is_some() && source.kept_from() == 0
+        // Nothing is to be waited for.
+        let is_there = |len| source.available(0) >= len;
+        may && source.byte_len().is_some_and(is_there)
     }
 
     fn has_work(&self) -> bool {

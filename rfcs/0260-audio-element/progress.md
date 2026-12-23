@@ -35,7 +35,7 @@
 | 4e WPT、情境、整段的檢查 | 完成 | 2026-12-24 |
 | 5a `media`：FFmpeg 的解碼器；Ogg 裡的 Opus | 完成 | 2026-12-24 |
 | 5b `media`：自己拆 MP4，連同分段的；AAC | 完成 | 2026-12-24 |
-| 5c `media`：自己拆 WebM（Opus、Vorbis） | | |
+| 5c `media`：自己拆 WebM（Opus、Vorbis） | 完成 | 2026-12-24 |
 | 5d `media`：`.aac`（ADTS） | | |
 | 5e WPT、情境、整段的檢查 | | |
 
@@ -55,6 +55,7 @@
 | FLAC、Ogg：解出來的和 `ffmpeg` 一樣；拖到每一種位置；接在一起的、有兩條聲音的、對照表是錯的、讀到一半被打斷的 | `cargo test -p media --test it -- flac ogg broken` |
 | Opus：開頭和結尾不播的、解碼器留著的、聲道的順序、跳到每一種位置、壞掉的一包 | `cargo test -p media --test it opus`；`cargo test -p media --lib opus` |
 | MP4：目錄在前或在後、同一件事的各種寫法、edit list、iTunes 的長度、分段的（有沒有 `sidx`、長度）、跳到每一種位置、不準的時間；AAC 的三種 | `cargo test -p media --test it -- mp4 aac broken`；`cargo test -p media --lib` |
+| WebM：索引在前、在後、沒有，說不說長度，一個 block 有好幾包，開頭和結尾不播的，聲音比畫面晚開始，不準的時間，跳到每一種位置，沒寫長度的什麼時候知道 | `cargo test -p media --test it -- webm broken of_a_webm`；`cargo test -p media --lib -- ebml vorbis` |
 | 下載：留多少、停下來、從中間接下去、沒有 `Range` 或不知道長度的伺服器、斷線、檔案換了、轉址到別的地方 | `cargo test -p media --test it download`；`cargo test -p renderer --lib -- media`；`cargo test -p browser --test it -- audio_element` |
 | player 的跳：暫停中、播放中、沒有人聽得到時、還在等資料時、連跳好幾次、跳到最後、估的位置；全部下載完才知道的長度 | `cargo test -p media --test it player_seek` |
 | `loop`：每一輪逐個 sample 相同（WAV、MP3、FLAC、Ogg）、接縫的時間、半路打開和關掉、暫停、沒有人聽得到、開頭來得晚或要不回來；事件的順序；從裝置出來的聲音沒有空隙 | `cargo test -p media --test it player_loop`；`cargo test -p dom --test it -- media`；`cargo test -p renderer --lib -- media_player`；`cargo test -p browser --test it -- a_sound_that_loops_has_no_gaps`；`python3 scripts/test.py scenarios audio` |
@@ -857,3 +858,17 @@ server 說得比較少時，600 秒的固定位元率的 MP3（沒有 Xing），
 - **5a 漏了一個測試**：`dom_api` 的 `can_play_type` 還寫著 Ogg 的 Opus 播不了，5a 那時沒有跑 `dom_api`，這一步改了。
 - **測試**：`media` 34 個單元測試、239 個整合測試，`dom` 474 個、`dom_api` 308 個、`dom_js` 1,069 個、`renderer` 416 個都過；三個 target 的 clippy、`sanity.py` 的各項都過。
 - **mutation test**：103 個都抓到，其中 3 個是測試停住（一個讓打開檔案的迴圈不前進，兩個讓檔案打不開、測試等不到聲音）。第一次沒抓到的有 44 個：41 個補了測試；1 個弄壞的是多餘的檢查，拿掉了；2 個是等價的（跳到兩行表格的交界時從哪一行起、從前一段 edit 開始多解），不算在 103 個裡。
+
+### 5c 自己拆 WebM（Opus、Vorbis）
+
+2026-12-24，Linux。
+
+- **和 `ffmpeg` 比**（自己做的 4 個、Chrome 152 錄的 4 個、WPT 的 `media/` 裡 7 個有聲音的）：聲音逐個 sample 相同，連同 Chrome 分段拿的錄音（不說整個檔案和每個 cluster 多長）。
+- **時間照整個檔案的起點算**：影片裡聲音比畫面晚開始時，前面是靜音，開頭要丟的那一小段也不會被播出來。第一版從聲音的第一包算起，寫測試時改的。
+- **沒寫長度的檔案走一遍**：90 秒的 0.6 ms，一小時的（62 MB，已經在記憶體裡）16 ms。原本只要知道檔案多大，player 就會重新打開一次去量；改成全部都來了才量，免得去等還沒下載的部分。
+- **拿掉一個捷徑**：沒有索引、但是每個 cluster 有寫長度的檔案，第一版跳的時候只看每個 cluster 的開頭。一般的走法本來就照長度略過不要的，多這一個只省幾次讀取，這種檔案又少見，所以不留。
+- **三個寫好之後讀程式找到、改掉的**：讀到 cluster 的開頭、還沒讀到它的時間就被打斷時，記下的「這個時間在哪裡」會錯一個 cluster；時鐘的刻度寫 0 時每一包都在同一個時間；一個 block 說自己有幾 TB 時，沒有長度的來源會一直讀進記憶體（現在超過 16 MiB 的跳過）。
+- **一個不穩定的測試**：新的「電台的 WebM 能往回跳到哪裡」大約三次失敗一次。跳到的時間看當時讀到多遠；秒換回 frame 時 player 是捨去，測試用四捨五入，有些時間差一個 frame。MP4 和 MP3 的那兩個測試是同樣的寫法，三個都改了；整套在很忙時跑 12 次、那三個單獨跑 200 次都過。
+- **弄壞的檔案**（7 個檔案，10 條 thread，不解碼的和解碼的各 45 秒）：168,913 份、打開 123,959 份，我們的程式沒有 panic；連同解碼的 56,097 份裡，Symphonia 的 Vorbis 解碼器有一種會除以 0，本來就會接住，也有測試。改完之後不解碼的再跑 40 秒 230,489 份，沒有 panic。
+- **測試**：`media` 42 個單元測試、261 個整合測試，`dom` 474 個、`dom_api` 308 個、`dom_js` 1,069 個、`renderer` 416 個都過；三個 target 的 clippy、`sanity.py` 的各項都過。
+- **mutation test**：145 個都抓到，其中 2 個是測試停住（一直重新打開檔案量長度、跳的時候從已經丟掉的開頭讀）。第一次沒抓到的有 46 個：40 個補了測試，多半是 Vorbis 一包多長（時間會接著算，錯了也聽不出來，改成直接測）；6 個弄壞的是多餘的程式，拿掉了（再看一次檔頭、遇到接在後面的檔案就停、讀過前面的索引就不讀後面的、超過 8 個位元組的數字、同一個時間的兩個位置挑哪一個、`CodecDelay` 有寫時不看第一包）。

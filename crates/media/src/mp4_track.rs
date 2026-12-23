@@ -3,7 +3,8 @@
 use std::ops::Range;
 
 use crate::audio::AudioCodec;
-use crate::mp4_box::{Fields, boxes, find};
+use crate::fields::Fields;
+use crate::mp4_box::{boxes, find};
 use crate::mp4_samples::{Defaults, SampleTable};
 
 /// More than anybody cuts a track into. Each is looked for in all of the track.

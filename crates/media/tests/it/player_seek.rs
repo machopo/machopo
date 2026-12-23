@@ -493,7 +493,7 @@ impl Station {
     }
 
     /// All of it has come, and that was it.
-    fn is_over(&self) {
+    pub(crate) fn is_over(&self) {
         self.is_file.store(true, Ordering::Relaxed);
     }
 
@@ -509,7 +509,9 @@ impl DataSource for Station {
     }
 
     fn available(&self, position: u64) -> u64 {
-        position
+        let is_kept = position >= self.kept_from();
+        let all = self.byte_len().filter(|_| is_kept);
+        all.unwrap_or(position).max(position)
     }
 
     fn byte_len(&self) -> Option<u64> {
@@ -567,7 +569,7 @@ fn of_a_station_it_goes_back_as_far_as_is_there() {
             seeks += 1;
             until_sought(&told, seeks, Ready::Enough);
             let (_, found) = ask_when_there(&speaker, seeks, 1_000);
-            let at = (to * 44_100.0).round() as usize * 2;
+            let at = (to * 44_100.0) as usize * 2;
             let expected = all.samples[at..][..2_000].iter();
             let expected = expected.map(|sample| (sample * 32_768.0) as i32);
             assert!(expected.eq(found), "{to}");
@@ -608,9 +610,41 @@ fn of_an_mp4_it_goes_back_as_far_as_is_there() {
         player.seek(to);
         until_sought(&told, seeks, Ready::Enough);
         let (_, found) = ask_when_there(&speaker, seeks, 1_000);
-        let at = (to * 44_100.0).round() as i32;
+        // A player takes the frame that it is in.
+        let at = (to * 44_100.0) as i32;
         let expected = (at..at + 1_000).map(|at| i32::from(at as i16));
         assert!(expected.eq(found), "{to}");
+    }
+}
+
+#[test]
+fn of_a_webm_it_goes_back_as_far_as_is_there() {
+    let bytes = crate::webm::long("chirp-opus.oga", 8).file();
+    let len = bytes.len() as f64;
+    let all = decode(File::new(bytes.clone())).unwrap();
+    let station = Station::new(bytes);
+    let threads = MediaThreads::new(1);
+    let (player, speaker, told) = player_of(station.clone(), &threads, Preload::Auto);
+    told.until(Ready::Enough);
+    player.play();
+    for _ in 0..35 {
+        ask_when_there(&speaker, 0, 48_000);
+    }
+    let gone = 1 << 21;
+    station.lets_go_before(gone);
+    let (from, to) = player.reach().unwrap();
+    let gone = gone as f64 / len * all.frames() as f64 / 48_000.0;
+    assert!((gone + 1.0..gone + 4.0).contains(&from), "{from}, {gone}");
+    assert!(to > 34.0, "{to}");
+    for (seeks, to) in (1..).zip([from, to, from]) {
+        player.seek(to);
+        until_sought(&told, seeks, Ready::Enough);
+        let (_, found) = ask_when_there(&speaker, seeks, 1_000);
+        // A player takes the frame that it is in.
+        let at = (to * 48_000.0) as usize;
+        let expected = all.samples[at..at + 1_000].iter();
+        let mut both = expected.map(|was| (was * 32_768.0) as i32).zip(found);
+        assert!(both.all(|(was, found)| (was - found).abs() < 40), "{to}");
     }
 }
 
@@ -758,7 +792,7 @@ impl DataSource for Held {
     }
 
     fn available(&self, position: u64) -> u64 {
-        position
+        self.byte_len().unwrap_or(position).max(position)
     }
 
     fn byte_len(&self) -> Option<u64> {

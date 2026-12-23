@@ -5,7 +5,8 @@
 //! 5 bytes or so for a sample, and looked up in: no number in it is taken for
 //! how much there is of something.
 
-use crate::mp4_box::{Fields, boxes, find};
+use crate::fields::Fields;
+use crate::mp4_box::{boxes, find};
 
 /// The most samples of a fragment that are all alike: they take no room in the
 /// file by which to tell that there can't be so many.

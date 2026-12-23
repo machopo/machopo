@@ -42,6 +42,7 @@ const TYPES: &[(&str, Codecs)] = &[
         ]),
     ),
     ("audio/x-m4a", Codecs::OneOf(&AAC)),
+    ("audio/webm", Codecs::OneOf(&["opus", "vorbis"])),
 ];
 
 /// MPEG-2's three, and the three kinds of MPEG-4's, whose numbers may start with
@@ -108,6 +109,8 @@ mod tests {
             ("audio/x-flac", CanPlay::No),
             ("video/ogg", CanPlay::No),
             ("video/mp4", CanPlay::No),
+            ("audio/webm", CanPlay::Maybe),
+            ("video/webm", CanPlay::No),
             ("application/octet-stream", CanPlay::No),
             ("", CanPlay::No),
         ] {
@@ -137,6 +140,10 @@ mod tests {
             ("audio/ogg", "vorbis,fLaC", CanPlay::Probably),
             ("audio/ogg", "vorbis, theora", CanPlay::No),
             ("audio/ogg", "opus", CanPlay::Probably),
+            ("audio/webm", "opus", CanPlay::Probably),
+            ("audio/webm", "opus, vorbis", CanPlay::Probably),
+            ("audio/webm", "vp8, vorbis", CanPlay::No),
+            ("audio/webm", "flac", CanPlay::No),
             ("audio/ogg", "Opus", CanPlay::No),
             ("application/ogg", "vorbis", CanPlay::Probably),
             ("audio/mp4", "mp4a.40.2", CanPlay::Probably),

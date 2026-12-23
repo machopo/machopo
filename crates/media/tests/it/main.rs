@@ -27,3 +27,4 @@ mod player_rate;
 mod player_seek;
 mod speaker;
 mod wav;
+mod webm;

@@ -27,10 +27,14 @@ impl PacketTimes {
     /// The first frame of the next packet, which has `frames` of them, if that
     /// is known; the file says it is `said`.
     pub(crate) fn start(&mut self, said: u64, frames: Option<u64>) -> u64 {
-        let start = self
-            .end
-            .filter(|end| end.abs_diff(said) <= self.most_off)
-            .unwrap_or(said);
+        self.end = self.end.filter(|end| end.abs_diff(said) <= self.most_off);
+        self.follow(said, frames)
+    }
+
+    /// The same, of one that has no time of its own: what the file says is how
+    /// long ago the first of a few was.
+    pub(crate) fn follow(&mut self, said: u64, frames: Option<u64>) -> u64 {
+        let start = self.end.unwrap_or(said);
         self.end = frames.map(|frames| start.saturating_add(frames));
         start
     }
@@ -39,6 +43,16 @@ impl PacketTimes {
     pub(crate) fn reset(&mut self) {
         self.end = None;
     }
+}
+
+/// `time` by a clock of `from` ticks a second, by one of `to`, to the nearest.
+pub(crate) fn scale(time: u64, to: u32, from: u32) -> u64 {
+    let half = u128::from(from / 2);
+    let scaled = u128::from(time)
+        .saturating_mul(u128::from(to))
+        .saturating_add(half)
+        .checked_div(u128::from(from));
+    u64::try_from(scaled.unwrap_or(0)).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
@@ -63,7 +77,11 @@ mod tests {
         ] {
             assert_eq!(times.start(said, frames), start, "{said}");
         }
+        // Nor does it matter how far it is from what is said for others.
+        assert_eq!(times.follow(431, Some(9)), 540);
+        assert_eq!(times.follow(431, Some(9)), 549);
         times.reset();
+        assert_eq!(times.follow(541, None), 541);
         assert_eq!(times.start(541, Some(u64::MAX)), 541);
         assert_eq!(times.start(u64::MAX, Some(1)), u64::MAX);
     }

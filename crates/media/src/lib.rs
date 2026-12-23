@@ -36,7 +36,9 @@ mod bytes;
 mod data_source;
 mod decoded_audio;
 mod download;
+mod ebml;
 mod ffmpeg_decoder;
+mod fields;
 mod file_cache;
 mod id3;
 mod media_threads;
@@ -49,10 +51,14 @@ mod mp4_samples;
 mod mp4_track;
 mod opus;
 mod packet_times;
+mod places;
 mod player;
 mod symphonia_decoder;
 mod symphonia_demuxer;
 mod track_reader;
+mod vorbis;
+mod webm_demuxer;
+mod webm_track;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -71,6 +77,7 @@ use mp3_demuxer::Mp3Demuxer;
 use mp4_demuxer::Mp4Demuxer;
 use symphonia_decoder::SymphoniaDecoder;
 use symphonia_demuxer::{Format, SymphoniaDemuxer};
+use webm_demuxer::WebmDemuxer;
 
 pub use player::{Player, PlayerClient, PlayerEvent, Preload, Ready};
 
@@ -95,6 +102,7 @@ pub fn open(source: Arc<dyn DataSource>) -> Result<Box<dyn Demuxer>, Error> {
         return Ok(Box::new(Mp4Demuxer::open(bytes, start)?));
     }
     Ok(match head.get(..4).unwrap_or_default() {
+        b"\x1a\x45\xdf\xa3" => Box::new(WebmDemuxer::open(bytes, start)?),
         b"RIFF" => Box::new(SymphoniaDemuxer::open(bytes, start, Format::Wav)?),
         b"fLaC" => Box::new(SymphoniaDemuxer::open(bytes, start, Format::Flac)?),
         b"OggS" => Box::new(SymphoniaDemuxer::open(bytes, start, Format::Ogg)?),

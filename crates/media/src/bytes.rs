@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::{DataSource, Jumps, ReadError};
+use crate::{DataSource, Error, Jumps, ReadError};
 
 /// How much is asked for at once.
 const PIECE: usize = 16 * 1024;
@@ -11,6 +11,10 @@ const PIECE: usize = 16 * 1024;
 /// than left out, though the source can jump: looking a little ahead and coming
 /// back is to have it read in order, and once.
 const KEPT: usize = 64 * 1024;
+
+/// The most that is read of a part that has to be there as a whole: an index. A
+/// film of a day has less.
+const MOST: u64 = 64 * 1024 * 1024;
 
 /// What a source has, read a piece at a time.
 pub(crate) struct Bytes {
@@ -95,6 +99,17 @@ impl Bytes {
             }
             copied.extend(more.get(..left).unwrap_or(more));
         }
+    }
+
+    /// An index that starts at `start` and ends at `end`, or where the file does,
+    /// as far as that goes.
+    pub(crate) fn part(&mut self, start: u64, end: Option<u64>) -> Result<Vec<u8>, Error> {
+        let len = end
+            .or(self.source.byte_len())
+            .and_then(|end| end.checked_sub(start))
+            .filter(|len| *len <= MOST)
+            .ok_or(Error::Malformed)?;
+        self.copy(start, len).map_err(Error::Read)
     }
 }
 
