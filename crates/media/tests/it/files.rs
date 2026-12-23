@@ -24,7 +24,7 @@ pub(crate) struct File {
     /// The most bytes a read gives.
     pub(crate) piece: usize,
     pub(crate) says_len: bool,
-    /// Where it breaks off.
+    /// Where it breaks off. What is after that is there, for who jumps over it.
     pub(crate) fails: Option<(u64, ReadError)>,
     /// Any part of it may be asked for next.
     pub(crate) jumps: Jumps,
@@ -76,7 +76,9 @@ impl DataSource for File {
             if position == at {
                 return Err(error);
             }
-            most = most.min((at - position) as usize);
+            if position < at {
+                most = most.min((at - position) as usize);
+            }
         }
         let rest = &self.bytes[(position as usize).min(self.bytes.len())..];
         let read = most.min(rest.len());

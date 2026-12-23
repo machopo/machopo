@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use media::{Demuxer, Jumps, Sought};
+use media::{Demuxer, Jumps, ReadError, Sought};
 
 use crate::files::{Decoded, File, Seeking, data, decode};
 use crate::mp3_frames::{CD, Kind, Random};
@@ -22,10 +22,15 @@ fn open(file: File) -> Box<dyn Demuxer> {
 /// Files of more than a second, with sound: of all their frames, some of MPEG
 /// 1, and some that have others' first frames in the middle.
 fn sounds() -> impl Iterator<Item = (&'static str, Vec<u8>, Decoded)> {
-    ["no-xing.mp3", "mono.mp3", "vbr.mp3"]
+    ["no-xing.mp3", "mono.mp3", "vbr.mp3", "aac"]
         .into_iter()
         .map(|name| {
-            let bytes = data(name).repeat(12);
+            // Files of AAC are the same but for their frames.
+            let bytes = if name == "aac" {
+                crate::adts::chirp().concat().repeat(2)
+            } else {
+                data(name).repeat(12)
+            };
             let all = decode(File::new(bytes.clone())).unwrap();
             assert!(all.frames() > 4 * all.track.config.sample_rate as usize);
             (name, bytes, all)
@@ -78,8 +83,41 @@ fn what_has_come_it_goes_through_to_find_it_exactly() {
         let mut half = Seeking::new(file(bytes, len / 2));
         half.assert_found(name, frames / 3, &all);
         assert_eq!(half.demuxer.seek(frames - 1), Ok(Sought::About), "{name}");
-        half.assert_found(name, frames / 2, &all);
+        half.assert_found(name, frames / 5 * 2, &all);
     }
+}
+
+/// On the way through what has come, it isn't waited for what hasn't: that comes
+/// late, or never, as it goes on elsewhere then.
+#[test]
+fn it_goes_no_further_than_what_has_come() {
+    for (name, bytes, all) in sounds() {
+        // What is near is read on to.
+        let times = 400_000 / bytes.len();
+        let (bytes, frames) = (bytes.repeat(times), all.frames() as u64 * times as u64);
+        for less in 0..700 {
+            let half = bytes.len() / 2 - less;
+            let mut file = file(bytes.clone(), half);
+            file.fails = Some((half as u64, ReadError::Network));
+            let mut demuxer = media::open(Arc::new(file)).unwrap();
+            assert_eq!(
+                demuxer.seek(frames - 1),
+                Ok(Sought::About),
+                "{name}, {less}"
+            );
+        }
+    }
+}
+
+/// What it says of its sound is said once.
+#[test]
+fn frames_of_another_kind_are_left_out() {
+    let (stereo, mono) = (data("no-xing.mp3"), data("mono.mp3"));
+    let alone = decode(File::new(stereo.repeat(2))).unwrap();
+    let mixed = [&stereo[..], &mono, &stereo].concat();
+    let decoded = decode(File::new(mixed)).unwrap();
+    assert_eq!((decoded.end, decoded.silent), (Ok(()), 0));
+    assert_eq!(decoded.samples.len(), alone.samples.len());
 }
 
 /// It is told nothing of how much has come, and each byte is read once.

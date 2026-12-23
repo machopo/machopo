@@ -10,37 +10,38 @@ use crate::{Error, opus};
 
 pub(crate) struct FfmpegDecoder {
     decoder: Decoder,
-    codec: AudioCodec,
-    sample_rate: u32,
-    channels: usize,
+    config: AudioConfig,
     /// How many frames of what it was sent the decoder has kept so far: they
     /// come before those of the next packet.
     held: u32,
     decoded: Option<AudioBuffer>,
 }
 
+/// A decoder of tracks like `config`, that has decoded nothing.
+fn open(config: &AudioConfig) -> Result<Decoder, Error> {
+    let codec = match config.codec {
+        AudioCodec::Aac => Codec::Aac,
+        AudioCodec::Opus => Codec::Opus,
+        AudioCodec::Mp3
+        | AudioCodec::Flac
+        | AudioCodec::Vorbis
+        | AudioCodec::PcmU8
+        | AudioCodec::PcmS16
+        | AudioCodec::PcmS24
+        | AudioCodec::PcmS32
+        | AudioCodec::PcmF32
+        | AudioCodec::PcmF64
+        | AudioCodec::PcmAlaw
+        | AudioCodec::PcmMulaw => return Err(Error::NotSupported),
+    };
+    Decoder::new(codec, &config.extra_data).map_err(|_| Error::NotSupported)
+}
+
 impl FfmpegDecoder {
     pub(crate) fn new(config: &AudioConfig) -> Result<Self, Error> {
-        let codec = match config.codec {
-            AudioCodec::Aac => Codec::Aac,
-            AudioCodec::Opus => Codec::Opus,
-            AudioCodec::Mp3
-            | AudioCodec::Flac
-            | AudioCodec::Vorbis
-            | AudioCodec::PcmU8
-            | AudioCodec::PcmS16
-            | AudioCodec::PcmS24
-            | AudioCodec::PcmS32
-            | AudioCodec::PcmF32
-            | AudioCodec::PcmF64
-            | AudioCodec::PcmAlaw
-            | AudioCodec::PcmMulaw => return Err(Error::NotSupported),
-        };
         Ok(Self {
-            decoder: Decoder::new(codec, &config.extra_data).map_err(|_| Error::NotSupported)?,
-            codec: config.codec,
-            sample_rate: config.sample_rate,
-            channels: usize::from(config.channels),
+            decoder: open(config)?,
+            config: config.clone(),
             held: 0,
             decoded: None,
         })
@@ -48,12 +49,13 @@ impl FfmpegDecoder {
 
     /// `frame`, which came for `packet`, without the frames that aren't played.
     fn played(&mut self, frame: &AudioFrame, packet: &Packet) -> Result<(), Error> {
-        if frame.channels() != self.channels || frame.sample_rate() != self.sample_rate {
+        let count = usize::from(self.config.channels);
+        if frame.channels() != count || frame.sample_rate() != self.config.sample_rate {
             return Err(Error::Malformed);
         }
         let short = |frames: usize| u32::try_from(frames).unwrap_or(u32::MAX);
         let came = short(frame.len());
-        let sent = match self.codec {
+        let sent = match self.config.codec {
             AudioCodec::Opus => opus::frames(&packet.data).unwrap_or(came),
             _ => came,
         };
@@ -73,8 +75,8 @@ impl FfmpegDecoder {
         let played = before..came.saturating_sub(after);
         let played = played.start as usize..played.end as usize;
 
-        let mut samples = Vec::with_capacity(played.len().saturating_mul(self.channels));
-        let channels: Vec<_> = (0..self.channels)
+        let mut samples = Vec::with_capacity(played.len().saturating_mul(count));
+        let channels: Vec<_> = (0..count)
             .filter_map(|channel| frame.samples(channel)?.get(played.clone()))
             .collect();
         for at in 0..played.len() {
@@ -131,7 +133,12 @@ impl AudioDecoder for FfmpegDecoder {
     }
 
     fn reset(&mut self) {
-        self.decoder.flush();
+        // Its own way to start anew leaves some of the sound of HE-AAC, which is
+        // heard then at the start of the file.
+        match open(&self.config) {
+            Ok(decoder) => self.decoder = decoder,
+            Err(_) => self.decoder.flush(),
+        }
         self.held = 0;
         self.decoded = None;
     }

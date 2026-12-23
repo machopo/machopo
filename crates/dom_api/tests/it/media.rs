@@ -726,6 +726,7 @@ fn can_play_type() {
         ("audio/webm; codecs=vorbis", "probably"),
         ("audio/webm; codecs=vp9", ""),
         ("video/webm", ""),
+        ("audio/aac", "probably"),
         ("audio/mp4", "maybe"),
         ("audio/mp4; codecs=\"mp4a.40.2\"", "probably"),
         ("audio/mp4; codecs=\"mp4a.40\"", "maybe"),

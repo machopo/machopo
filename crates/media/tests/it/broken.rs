@@ -21,11 +21,13 @@ fn a_source_that_fails_is_not_taken_for_the_file() {
         "chirp-fragments.m4a",
         "opus.webm",
         "vorbis.webm",
+        "chirp.aac",
     ] {
         let bytes = match name {
             "tone.wav" => wav(),
             "opus.webm" => webm("stereo-opus.oga"),
             "vorbis.webm" => webm("stereo.oga"),
+            "chirp.aac" => aac(),
             _ => data(name),
         };
         let len = bytes.len() as u64;
@@ -128,6 +130,7 @@ fn what_was_interrupted_is_found_all_the_same() {
         ),
         ("fragments", crate::mp4_fragments::indexed(100_000), 100_000),
         ("WebM", crate::webm::long("chirp.oga", 1).file(), 110_250),
+        ("AAC", aac().repeat(8), 892_928),
     ] {
         let mut file = File::new(bytes.clone());
         file.in_order = false;
@@ -183,6 +186,10 @@ fn webm(name: &str) -> Vec<u8> {
     let (mut webm, _) = crate::webm::of(name);
     webm.cues = Cues::Last;
     webm.file()
+}
+
+fn aac() -> Vec<u8> {
+    crate::adts::chirp().concat()
 }
 
 fn wav() -> Vec<u8> {
@@ -277,6 +284,7 @@ fn one_that_is_damaged_does_no_harm() {
         data("chirp-fragments.m4a"),
         crate::mp4::counting(20_000).file(Index::First, 0),
         crate::mp4_fragments::indexed(30_000),
+        aac(),
     ] {
         let frames = decode(File::new(bytes.clone())).unwrap().frames();
         for len in (0..bytes.len()).step_by(37) {
@@ -338,6 +346,7 @@ fn the_types_it_says_it_plays_it_plays() {
         ("audio/flac", "", data("stereo.flac")),
         ("audio/mp4", "mp4a.40.2", data("stereo.m4a")),
         ("audio/x-m4a", "mp4a.40.2", data("stereo.m4a")),
+        ("audio/aac", "", aac()),
     ] {
         assert_eq!(can_play_type(essence, codecs), CanPlay::Probably);
         assert!(decode(File::new(bytes)).is_ok(), "{essence}");

@@ -42,6 +42,7 @@ const TYPES: &[(&str, Codecs)] = &[
         ]),
     ),
     ("audio/x-m4a", Codecs::OneOf(&AAC)),
+    ("audio/aac", Codecs::Implied),
     ("audio/webm", Codecs::OneOf(&["opus", "vorbis"])),
 ];
 
@@ -98,6 +99,7 @@ mod tests {
         for (essence, expected) in [
             ("audio/mpeg", CanPlay::Probably),
             ("audio/mp3", CanPlay::Probably),
+            ("audio/aac", CanPlay::Probably),
             ("audio/x-mp3", CanPlay::Probably),
             ("audio/wav", CanPlay::Maybe),
             ("audio/x-wav", CanPlay::Maybe),

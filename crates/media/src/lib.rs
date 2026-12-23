@@ -28,6 +28,7 @@
     )
 )]
 
+mod adts;
 mod audio;
 mod audio_clock;
 mod audio_renderer_algorithm;
@@ -43,12 +44,12 @@ mod file_cache;
 mod id3;
 mod media_threads;
 pub mod mime;
-mod mp3_demuxer;
 mod mp3_frame;
 mod mp4_box;
 mod mp4_demuxer;
 mod mp4_samples;
 mod mp4_track;
+mod mpeg_audio_demuxer;
 mod opus;
 mod packet_times;
 mod places;
@@ -73,8 +74,8 @@ pub use download::{Download, DownloadClient, DownloadEvent, FileInfo, Ranges};
 use ffmpeg_decoder::FfmpegDecoder;
 pub use file_cache::MAX_KEPT;
 pub use media_threads::{MAX_MEDIA_THREADS, MediaThreads};
-use mp3_demuxer::Mp3Demuxer;
 use mp4_demuxer::Mp4Demuxer;
+use mpeg_audio_demuxer::MpegAudioDemuxer;
 use symphonia_decoder::SymphoniaDecoder;
 use symphonia_demuxer::{Format, SymphoniaDemuxer};
 use webm_demuxer::WebmDemuxer;
@@ -108,7 +109,7 @@ pub fn open(source: Arc<dyn DataSource>) -> Result<Box<dyn Demuxer>, Error> {
         b"OggS" => Box::new(SymphoniaDemuxer::open(bytes, start, Format::Ogg)?),
         // It has nothing to know one by: whether it is one shows as its first
         // frames are looked for.
-        _ => Box::new(Mp3Demuxer::open(bytes, start)?),
+        _ => Box::new(MpegAudioDemuxer::open(bytes, start)?),
     })
 }
 

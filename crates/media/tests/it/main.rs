@@ -9,6 +9,7 @@
 )]
 
 mod aac;
+mod adts;
 mod broken;
 mod download;
 mod files;
