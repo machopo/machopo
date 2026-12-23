@@ -1321,7 +1321,7 @@ html/semantics/embedded-content/the-audio-element/audio_001.htm
 html/semantics/embedded-content/the-audio-element/audio_002.htm
 html/semantics/embedded-content/the-audio-element/audio_constructor.html
 html/semantics/embedded-content/the-object-element/object-ignored-in-media-element.html
-# What a file is told by, whatever its `Content-Type` says: MP3 and WAV pass.
+# What a file is told by, whatever its `Content-Type` says.
 mimesniff/media/media-sniff.window.js
 
 # Subresource Integrity (W3C SRI): SHA-256 / SHA-384 / SHA-512 verification

@@ -2,8 +2,8 @@
 # click plays it, it is where it is sent, goes on from there to its end, and
 # from its start after that, or by itself while it is to; and it goes faster, or
 # slower and lower. Then the same with its own controls, the mouse and the
-# keys. Only in a real window is it heard; without one it takes its time all
-# the same.
+# keys, and from the files of AAC and of Opus. Only in a real window is it
+# heard; without one it takes its time all the same.
 navigate about:demo
 wait-loaded
 wait-text #audio-early "Before a click: NotAllowedError."
@@ -35,6 +35,8 @@ click #audio-last-btn
 wait-text #audio-note "Ended."
 click #audio-start-btn
 click #audio-speed
+# The menu is shown once the click is handled (keys don't wait for it).
+capture menu-open
 key ArrowDown
 key Enter
 wait-text #audio-rate "At 1.25 times its speed."
@@ -42,6 +44,7 @@ click #audio-play-btn
 wait-text #audio-note "Playing."
 click #audio-pitch
 click #audio-speed
+capture menu-open
 key ArrowUp
 key ArrowUp
 key Enter
@@ -49,8 +52,7 @@ wait-text #audio-rate "At 0.75 times its speed."
 wait-text #audio-note "Ended."
 wait-text #audio-time "3.0 of 3.0 s"
 # Its controls: pressed in the middle, on the timeline, it goes there, and
-# the keys take it to its ends. (Not at once after the menu above: till the
-# press has closed that, it takes the keys.)
+# the keys take it to its ends.
 click #audio-start-btn
 wait-text #audio-time "0.0 of 3.0 s"
 click #audio-tune
@@ -70,7 +72,29 @@ key Tab
 key Tab
 key Tab
 key Space
+capture menu-open
 key ArrowDown
 key Enter
 wait-text #audio-rate "At 1 times its speed."
 screenshot controls
+# The same tune in the other files.
+click #audio-file
+capture menu-open
+key ArrowDown
+key Enter
+wait-text #audio-file-note "AAC in MP4: 3.0 s."
+click #audio-play-btn
+wait-text #audio-note "Playing."
+click #audio-last-btn
+wait-text #audio-note "Ended."
+wait-text #audio-time "3.0 of 3.0 s"
+click #audio-file
+capture menu-open
+key ArrowDown
+key Enter
+wait-text #audio-file-note "Opus in WebM: 3.0 s."
+click #audio-play-btn
+wait-text #audio-note "Playing."
+click #audio-last-btn
+wait-text #audio-note "Ended."
+wait-text #audio-time "3.0 of 3.0 s"

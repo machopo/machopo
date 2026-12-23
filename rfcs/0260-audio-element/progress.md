@@ -37,12 +37,12 @@
 | 5b `media`：自己拆 MP4，連同分段的；AAC | 完成 | 2026-12-24 |
 | 5c `media`：自己拆 WebM（Opus、Vorbis） | 完成 | 2026-12-24 |
 | 5d `media`：`.aac`（ADTS） | 完成 | 2026-12-24 |
-| 5e WPT、情境、整段的檢查 | | |
+| 5e WPT、情境、整段的檢查 | 完成 | 2026-12-24 |
 
 **第 3 段起，Windows 和 macOS 等整份做完再一次測**（2026-12-23）。第 3 段沒有動到 `audio`、`ipc` 這些碰系統的 crate，第 4 段只把 `audio` 的重新取樣搬進 `media_base`；兩段都沒有平台專屬的程式。期間每一步照樣在 Linux 上跑 `media` 在這兩個 target 的 clippy。CI 只有 Linux，所以在那之前這兩個平台上沒有東西會抓到問題。到時候兩個平台各跑：
 
 - `cargo test --workspace`、`python3 scripts/test.py scenarios audio`。
-- 人聽 `about:demo` 的 `<audio>`：播、拖曳、勾「Again and again」之後接回開頭有沒有空隙；用它自己的控制列播、拖進度和音量、從「⋮」換速度。
+- 人聽 `about:demo` 的 `<audio>`：播、拖曳、勾「Again and again」之後接回開頭有沒有空隙；用它自己的控制列播、拖進度和音量、從「⋮」換速度；「File」換成 AAC 和 Opus 各播一次，和 WAV 的聽起來一樣（FFmpeg 的解碼器在這兩個平台上第一次用在頁面裡）。
 
 ## 驗收
 
@@ -57,6 +57,7 @@
 | MP4：目錄在前或在後、同一件事的各種寫法、edit list、iTunes 的長度、分段的（有沒有 `sidx`、長度）、跳到每一種位置、不準的時間；AAC 的三種 | `cargo test -p media --test it -- mp4 aac broken`；`cargo test -p media --lib` |
 | WebM：索引在前、在後、沒有，說不說長度，一個 block 有好幾包，開頭和結尾不播的，聲音比畫面晚開始，不準的時間，跳到每一種位置，沒寫長度的什麼時候知道 | `cargo test -p media --test it -- webm broken of_a_webm`；`cargo test -p media --lib -- ebml vorbis` |
 | `.aac`：和同一段聲音在 MP4 裡時一樣，HE-AAC 的兩種，有沒有檢查碼，長度，跳到每一種位置，不一樣的 frame；跳了之後沒有留下前面的聲音 | `cargo test -p media --test it -- adts mp3_seek broken`；`cargo test -p media --lib -- adts` |
+| AAC 和 Opus 在頁面裡播得出來、和 WAV 一樣長 | `python3 scripts/test.py scenarios audio`；`python3 scripts/test.py wpt mimesniff/media/` |
 | 下載：留多少、停下來、從中間接下去、沒有 `Range` 或不知道長度的伺服器、斷線、檔案換了、轉址到別的地方 | `cargo test -p media --test it download`；`cargo test -p renderer --lib -- media`；`cargo test -p browser --test it -- audio_element` |
 | player 的跳：暫停中、播放中、沒有人聽得到時、還在等資料時、連跳好幾次、跳到最後、估的位置；全部下載完才知道的長度 | `cargo test -p media --test it player_seek` |
 | `loop`：每一輪逐個 sample 相同（WAV、MP3、FLAC、Ogg）、接縫的時間、半路打開和關掉、暫停、沒有人聽得到、開頭來得晚或要不回來；事件的順序；從裝置出來的聲音沒有空隙 | `cargo test -p media --test it player_loop`；`cargo test -p dom --test it -- media`；`cargo test -p renderer --lib -- media_player`；`cargo test -p browser --test it -- a_sound_that_loops_has_no_gaps`；`python3 scripts/test.py scenarios audio` |
@@ -886,3 +887,14 @@ server 說得比較少時，600 秒的固定位元率的 MP3（沒有 Xing），
 - **弄壞的檔案**（6 個檔案，10 條 thread，不解碼的和解碼的各 25 秒）：323,483 份，沒有 panic。
 - **測試**：`media` 43 個單元測試、268 個整合測試，`dom` 474 個、`dom_api` 308 個、`dom_js` 1,069 個、`renderer` 416 個都過；三個 target 的 clippy、`sanity.py` 的各項都過。
 - **mutation test**：35 個都抓到。第一次沒抓到的有 9 個：5 個補了測試（標頭的每一個欄位、交給解碼器的不含標頭、還沒下載的部分不去等）；4 個是多餘的程式，拿掉了（取樣率和聲道數不對時解碼器本來就打不開，佔 3 個；MP3 不一樣的 frame 的特例）。
+
+### 5e WPT、情境、整段的檢查
+
+2026-12-24，Linux。
+
+- `cargo test --workspace`：9,735 個都過，跳過 3 個。整個 workspace 的 clippy、`media` 在 Windows 和 macOS 的 target 上的 clippy、`sanity.py` 的各項都過。
+- **WPT**：`media-elements`、`the-audio-element`、`mimesniff/media`、`content-security-policy/media-src`、`html/rendering/replaced-elements`、`fetch/orb`、`fetch/range` 和 `element-audio` 的兩個。`media-sniff` 的 MP4 和 WebM 有 12 項從預期不過變成過，它的 `.ini` 拿掉了。沒有別的可以加進清單：其他用 MP4 或 WebM 的都要 `<video>`。
+- **`about:demo`** 的曲子多了 AAC（MP4）和 Opus（WebM）的檔案，情境 `audio` 換成這兩個各播到最後。
+- **情境裡一個先後的問題**（不是瀏覽器的）：按鍵不等選單在視窗裡打開，太早到的方向鍵進了頁面，直接換了選項，選單才打開並留著。第 4 段寫情境時看過這個樣子，那時以為是選單關得慢。改成先等選單打開，和 `demo-forms` 一樣。
+- 這一段只動了 `media`，沒有動到 Browser 和 renderer 之間的東西，所以沒有跑 `test.py boundary` 和 `browser fuzz`（第 4 段做完時跑過）。
+- **還沒做的**：用耳朵聽 AAC 和 Opus；Windows 和 macOS（步驟的表下面列了要跑什麼）。

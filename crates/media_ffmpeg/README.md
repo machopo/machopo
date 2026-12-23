@@ -27,7 +27,7 @@ decoder.finish(); // 之後 receive 到 None：解碼器還留著的
 - **執行緒數由用的人給**（1 到 16）：只有它知道畫面多大、同時有幾個影片、分頁是不是在背景。多一條，畫面就可能晚一包出來，也多佔一張畫面的記憶體。
 - **聲音開頭多出來的 sample 沒有丟**：Opus 的寫在 `OpusHead`、AAC 的寫在容器裡，由用的人丟。
 - **`extradata`**：H.264 是 MP4 的 `avcC`（封包就是 MP4 裡的樣子）；AAC 是 `AudioSpecificConfig`；Opus 是 `OpusHead`（MP4 的 `dOps` 內容相同、順序不同，要先轉）；VP9 沒有。
-- **`flush`** 用在拖曳：之前送的都忘掉，下一包要是 key frame。
+- **`flush`** 用在拖曳：之前送的都忘掉，下一包要是 key frame。例外是 HE-AAC：FFmpeg 只清掉 AAC 的，它的上半部（SBR）還在，下一包有前面的聲音。不要的話重開一個解碼器（約 0.1 ms）。
 - 畫面和聲音可以留著、交給別的 thread，解碼器先關掉也沒關係。留著的畫面是解碼器的記憶體，多留一張就多配置一張。
 
 ## FFmpeg 從哪裡來
