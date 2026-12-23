@@ -239,7 +239,7 @@ fn every_kind_is_taken_apart_as_symphonia_does() {
         let frames = kind.stream(&mut random, 56, rate);
         let file = frames.concat();
         let demuxer = assert_as_theirs(&format!("{kind:?}"), file.clone());
-        let config = demuxer.audio().config;
+        let config = &demuxer.audio().config;
         assert_eq!(config.sample_rate as usize, kind.sample_rate());
         assert_eq!(config.channels, if kind.mono { 1 } else { 2 });
 

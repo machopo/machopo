@@ -1251,6 +1251,7 @@ content-security-policy/sandbox/
 # does nothing here, so that those time out once the audio's part is done.
 # Not those that wait for what `<audio>` hasn't: `loading=lazy`, `loop`,
 # `controls`, playback rates, `srcObject` and `MediaSource`.
+content-security-policy/media-src/media-src-7_2.html
 content-security-policy/media-src/media-src-7_2_2.sub.html
 editing/crashtests/deleteforward-from-before-meta-pre-line-container-containing-audio.html
 html/rendering/replaced-elements/embedded-content-rendering-rules/audio-without-controls.html

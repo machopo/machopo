@@ -55,7 +55,7 @@ pub use data_source::{DataSource, ReadError};
 pub use media_threads::{MAX_MEDIA_THREADS, MediaThreads};
 use mp3_demuxer::Mp3Demuxer;
 use symphonia_decoder::SymphoniaDecoder;
-use symphonia_demuxer::SymphoniaDemuxer;
+use symphonia_demuxer::{Format, SymphoniaDemuxer};
 
 pub use player::{Player, PlayerClient, PlayerEvent, Preload, Ready};
 
@@ -76,7 +76,9 @@ pub fn open(source: Arc<dyn DataSource>) -> Result<Box<dyn Demuxer>, Error> {
     let mut bytes = Bytes::new(source);
     let start = id3::skip(&mut bytes).map_err(Error::Read)?;
     Ok(match bytes.at(start, 4).map_err(Error::Read)? {
-        b"RIFF" => Box::new(or_malformed(|| SymphoniaDemuxer::open(bytes, start))?),
+        b"RIFF" => Box::new(SymphoniaDemuxer::open(bytes, start, Format::Wav)?),
+        b"fLaC" => Box::new(SymphoniaDemuxer::open(bytes, start, Format::Flac)?),
+        b"OggS" => Box::new(SymphoniaDemuxer::open(bytes, start, Format::Ogg)?),
         // It has nothing to know one by: whether it is one shows as its first
         // frames are looked for.
         _ => Box::new(Mp3Demuxer::open(bytes, start)?),
@@ -84,8 +86,9 @@ pub fn open(source: Arc<dyn DataSource>) -> Result<Box<dyn Demuxer>, Error> {
 }
 
 /// A decoder of tracks like `config`.
-pub fn audio_decoder(config: AudioConfig) -> Result<Box<dyn AudioDecoder>, Error> {
-    Ok(Box::new(SymphoniaDecoder::new(config)?))
+pub fn audio_decoder(config: &AudioConfig) -> Result<Box<dyn AudioDecoder>, Error> {
+    let decoder = or_malformed(|| SymphoniaDecoder::new(config))?;
+    Ok(Box::new(decoder))
 }
 
 /// Runs `call`, into code of others that reads what is in a file. One that is

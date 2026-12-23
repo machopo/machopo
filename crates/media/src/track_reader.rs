@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use protocol::audio::AudioFormat;
 
-use crate::audio::{AudioBuffer, AudioDecoder, AudioTrack, Demuxer};
+use crate::audio::{AudioBuffer, AudioDecoder, Demuxer, Sought};
 use crate::{DataSource, Error};
 
 /// The most silence that is made up at once, in frames: what is missing may be
@@ -22,16 +22,44 @@ pub(crate) enum TrackReader {
         decoder: Box<dyn AudioDecoder>,
         /// Comes after silence that is still to be made up.
         next: Option<AudioBuffer>,
+        /// Where the last sound that was decoded ends, of what was read since
+        /// it was last elsewhere; and whether that is where it is in the track,
+        /// and not about there.
+        end: Option<u64>,
+        exact: bool,
     },
 }
 
 pub(crate) enum Read {
     /// What is in the file: the first of all.
-    Track(AudioTrack),
+    Track(Track),
+    /// It goes on from elsewhere, and what is known of the track by now.
+    Sought(Sought, Track),
     /// The samples that follow.
     Samples(Vec<f32>),
-    /// There are none.
-    End,
+    /// There are none. The track has so many frames, if that has shown.
+    End(Option<u64>),
+}
+
+/// What a player has to know of a file.
+#[derive(Clone, Copy)]
+pub(crate) struct Track {
+    pub(crate) format: AudioFormat,
+    /// See [`AudioTrack::frames`](crate::AudioTrack::frames).
+    pub(crate) frames: Option<u64>,
+}
+
+impl Track {
+    fn of(demuxer: &dyn Demuxer) -> Self {
+        let track = demuxer.audio();
+        Self {
+            format: AudioFormat {
+                sample_rate: track.config.sample_rate,
+                channels: track.config.channels,
+            },
+            frames: track.frames,
+        }
+    }
 }
 
 impl TrackReader {
@@ -49,17 +77,24 @@ impl TrackReader {
                 demuxer,
                 decoder,
                 next,
+                end,
+                exact,
             } => loop {
                 let buffer = match next.take() {
                     Some(buffer) => buffer,
                     None => match decoder.receive()? {
-                        Some(buffer) => buffer,
+                        Some(buffer) => {
+                            let frames = buffer.samples.len().checked_div(*channels);
+                            let last = buffer.start.saturating_add(frames.unwrap_or(0) as u64);
+                            *end = Some(end.map_or(last, |end| end.max(last)));
+                            buffer
+                        }
                         None => match demuxer.next_packet()? {
                             Some(packet) => {
                                 decoder.send(&packet)?;
                                 continue;
                             }
-                            None => return Ok(Read::End),
+                            None => return Ok(Read::End(end.filter(|_| *exact))),
                         },
                     },
                 };
@@ -81,6 +116,27 @@ impl TrackReader {
             },
         }
     }
+
+    /// The next read is from frame `to` on, wherever the last one ended. What
+    /// that failed with is over, if it was only interrupted.
+    pub(crate) fn seek(&mut self, to: u64) -> Result<Read, Error> {
+        let Self::Open {
+            demuxer,
+            decoder,
+            next,
+            end,
+            exact,
+            ..
+        } = self
+        else {
+            return Err(Error::NotSupported);
+        };
+        let sought = demuxer.seek(to)?;
+        decoder.reset();
+        (*next, *end) = (None, None);
+        *exact = sought == Sought::Exactly;
+        Ok(Read::Sought(sought, Track::of(&**demuxer)))
+    }
 }
 
 /// How many samples `frames` have.
@@ -90,21 +146,19 @@ fn samples(frames: u64, channels: usize) -> usize {
         .saturating_mul(channels)
 }
 
-fn open(source: Arc<dyn DataSource>) -> Result<(AudioTrack, TrackReader), Error> {
+fn open(source: Arc<dyn DataSource>) -> Result<(Track, TrackReader), Error> {
     let demuxer = crate::open(source)?;
-    let track = demuxer.audio();
-    let format = AudioFormat {
-        sample_rate: track.config.sample_rate,
-        channels: track.config.channels,
-    };
-    if !format.check() {
+    let track = Track::of(&*demuxer);
+    if !track.format.check() {
         return Err(Error::NotSupported);
     }
     let open = TrackReader::Open {
-        channels: usize::from(track.config.channels),
+        channels: usize::from(track.format.channels),
+        decoder: crate::audio_decoder(&demuxer.audio().config)?,
         demuxer,
-        decoder: crate::audio_decoder(track.config)?,
         next: None,
+        end: Some(0),
+        exact: true,
     };
     Ok((track, open))
 }
@@ -112,24 +166,16 @@ fn open(source: Arc<dyn DataSource>) -> Result<(AudioTrack, TrackReader), Error>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::{AudioCodec, AudioConfig, Packet, Sought};
+    use crate::audio::{AudioCodec, AudioConfig, AudioTrack, Packet};
 
     /// Buffers of one channel, whose samples are their frames' numbers: where
-    /// each starts, and how many it has.
-    struct Buffers(std::vec::IntoIter<(u64, usize)>);
-
-    const CONFIG: AudioConfig = AudioConfig {
-        codec: AudioCodec::PcmF32,
-        sample_rate: 8_000,
-        channels: 1,
-    };
+    /// each starts, and how many it has. A seek leaves out none; to an odd frame
+    /// it is about there.
+    struct Buffers(std::vec::IntoIter<(u64, usize)>, AudioTrack);
 
     impl Demuxer for Buffers {
-        fn audio(&self) -> AudioTrack {
-            AudioTrack {
-                config: CONFIG,
-                frames: None,
-            }
+        fn audio(&self) -> &AudioTrack {
+            &self.1
         }
 
         fn next_packet(&mut self) -> Result<Option<Packet>, Error> {
@@ -141,8 +187,12 @@ mod tests {
             }))
         }
 
-        fn seek(&mut self, _: u64) -> Result<Sought, Error> {
-            Err(Error::NotSupported)
+        fn seek(&mut self, to: u64) -> Result<Sought, Error> {
+            Ok(if to.is_multiple_of(2) {
+                Sought::Exactly
+            } else {
+                Sought::About
+            })
         }
     }
 
@@ -165,13 +215,29 @@ mod tests {
         fn reset(&mut self) {}
     }
 
-    fn read(buffers: Vec<(u64, usize)>) -> Vec<Vec<f32>> {
-        let mut reader = TrackReader::Open {
+    fn reader(buffers: Vec<(u64, usize)>) -> TrackReader {
+        let config = AudioConfig {
+            codec: AudioCodec::PcmF32,
+            sample_rate: 8_000,
             channels: 1,
-            demuxer: Box::new(Buffers(buffers.into_iter())),
+            extra_data: Box::default(),
+        };
+        let track = AudioTrack {
+            config,
+            frames: None,
+        };
+        TrackReader::Open {
+            channels: 1,
+            demuxer: Box::new(Buffers(buffers.into_iter(), track)),
             decoder: Box::new(Numbers(None)),
             next: None,
-        };
+            end: Some(0),
+            exact: true,
+        }
+    }
+
+    fn read(buffers: Vec<(u64, usize)>) -> Vec<Vec<f32>> {
+        let mut reader = reader(buffers);
         let (mut from, mut all) = (0, Vec::new());
         while let Read::Samples(samples) = reader.read(from).unwrap() {
             from += samples.len() as u64;
@@ -199,5 +265,45 @@ mod tests {
         let all = read(vec![(0, 4), (2, 4), (3, 3), (1, 2), (5, 3)]);
         let expected = [vec![0.0, 1.0, 2.0, 3.0], vec![4.0, 5.0], vec![6.0, 7.0]];
         assert_eq!(all, expected);
+    }
+
+    #[test]
+    fn sent_elsewhere_it_has_nothing_from_before() {
+        let mut reader = reader(vec![(9_000, 2), (4, 2)]);
+        // Its first sound comes after silence that isn't at its end yet.
+        assert!(matches!(reader.read(0), Ok(Read::Samples(_))));
+        assert!(matches!(
+            reader.seek(4),
+            Ok(Read::Sought(Sought::Exactly, _))
+        ));
+        let Ok(Read::Samples(samples)) = reader.read(4) else {
+            panic!("no samples");
+        };
+        assert_eq!(samples, [4.0, 5.0]);
+        assert!(matches!(reader.read(6), Ok(Read::End(Some(6)))));
+    }
+
+    #[test]
+    fn where_the_end_is_shows_only_if_it_is_known_where_it_is() {
+        let end = |seeks: &[u64]| {
+            let mut reader = reader(vec![(10, 2)]);
+            for to in seeks {
+                reader.seek(*to).unwrap();
+            }
+            let mut from = seeks.last().copied().unwrap_or(10);
+            loop {
+                match reader.read(from).unwrap() {
+                    Read::Samples(samples) => from += samples.len() as u64,
+                    Read::End(end) => return end,
+                    Read::Track(_) | Read::Sought(..) => panic!("not read"),
+                }
+            }
+        };
+        assert_eq!(end(&[]), Some(12));
+        assert_eq!(end(&[8]), Some(12));
+        assert_eq!(end(&[9]), None);
+        assert_eq!(end(&[9, 8]), Some(12));
+        // Though that is after it.
+        assert_eq!(end(&[50]), Some(12));
     }
 }

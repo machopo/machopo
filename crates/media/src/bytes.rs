@@ -8,8 +8,8 @@ use crate::{DataSource, ReadError};
 const PIECE: usize = 16 * 1024;
 
 /// How much is kept of what was gone past, and how much is gone through rather
-/// than left out: looking a little ahead and coming back is to have the source
-/// read in order, and once.
+/// than left out, though the source can jump: looking a little ahead and coming
+/// back is to have it read in order, and once.
 const KEPT: usize = 64 * 1024;
 
 /// What a source has, read a piece at a time.
@@ -29,8 +29,8 @@ impl Bytes {
         }
     }
 
-    pub(crate) fn source(&self) -> &dyn DataSource {
-        &*self.source
+    pub(crate) fn source(&self) -> &Arc<dyn DataSource> {
+        &self.source
     }
 
     /// What there is at `position`, waiting for the first of it: none if the
@@ -48,14 +48,16 @@ impl Bytes {
         let known = position
             .checked_sub(self.start)
             .and_then(|skipped| usize::try_from(skipped).ok())
-            .filter(|skipped| *skipped <= self.read.len().saturating_add(KEPT));
+            .filter(|skipped| {
+                *skipped <= self.read.len().saturating_add(KEPT) || !self.source.can_jump()
+            });
         let mut skipped = known.unwrap_or_else(|| {
             self.read.clear();
             self.start = position;
             0
         });
         while self.read.len() < skipped.saturating_add(count) {
-            let old = skipped.saturating_sub(KEPT);
+            let old = skipped.saturating_sub(KEPT).min(self.read.len());
             self.read.drain(..old);
             self.start = self.start.saturating_add(old as u64);
             skipped = skipped.saturating_sub(old);
@@ -84,9 +86,9 @@ mod tests {
     use super::*;
 
     /// 100,000 bytes, each its position's lowest eight bits, that come 1,000
-    /// at a time; and where it was read.
+    /// at a time; and where it was read, and whether it can jump.
     #[derive(Default)]
-    struct Positions(Mutex<Vec<u64>>);
+    struct Positions(Mutex<Vec<u64>>, bool);
 
     const LEN: u64 = 100_000;
 
@@ -109,29 +111,43 @@ mod tests {
             None
         }
 
+        fn can_jump(&self) -> bool {
+            self.1
+        }
+
+        fn interrupt(&self, _: bool) {}
+
         fn abort(&self) {}
     }
 
     #[test]
     fn they_are_what_the_file_has_there() {
-        let mut bytes = Bytes::new(Arc::new(Positions::default()));
-        // On, back a little, far on, far back, at the end and after it.
-        for (position, count, has) in [
-            (0, 4, 4),
-            (2, 2_500, 2_500),
-            (80_000, 5, 5),
-            (79_000, 1_100, 1_100),
-            (300, 20, 20),
-            (300, 60_000, 60_000),
-            (99_990, 20, 10),
-            (100_000, 4, 0),
-            (100_010, 4, 0),
-        ] {
-            let found = bytes.at(position, count).unwrap();
-            assert_eq!(found.len(), has, "{count} at {position}");
-            for (at, byte) in found.iter().enumerate() {
-                assert_eq!(*byte, (position + at as u64) as u8);
+        for jumps in [true, false] {
+            let source = Arc::new(Positions(Mutex::default(), jumps));
+            let mut bytes = Bytes::new(Arc::clone(&source) as _);
+            // On, back a little, far on, far back, at the end and after it.
+            for (position, count, has) in [
+                (0, 4, 4),
+                (2, 2_500, 2_500),
+                (80_000, 5, 5),
+                (79_000, 1_100, 1_100),
+                (300, 20, 20),
+                (300, 60_000, 60_000),
+                (99_990, 20, 10),
+                (100_000, 4, 0),
+                (100_010, 4, 0),
+                (1 << 40, 4, 0),
+            ] {
+                let found = bytes.at(position, count).unwrap();
+                assert_eq!(found.len(), has, "{count} at {position}");
+                for (at, byte) in found.iter().enumerate() {
+                    assert_eq!(*byte, (position + at as u64) as u8);
+                }
             }
+            // It leaves out what is before only if it can.
+            let left_out = |two: &[u64]| two[1] > two[0] + 1_000;
+            let reads = source.0.lock().unwrap().clone();
+            assert_eq!(reads.windows(2).any(left_out), jumps, "{reads:?}");
         }
     }
 

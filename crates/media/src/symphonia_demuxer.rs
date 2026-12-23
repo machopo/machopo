@@ -1,7 +1,7 @@
 //! Files taken apart by Symphonia.
 
 use std::io;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use protocol::audio::MAX_CHANNELS;
 use symphonia::core::codecs::CodecParameters;
@@ -14,24 +14,70 @@ use symphonia::core::units::{TimeBase, Timestamp};
 use crate::audio::{AudioConfig, AudioTrack, Demuxer, Packet, Sought};
 use crate::bytes::Bytes;
 use crate::symphonia_decoder::codec_of;
-use crate::{Error, ReadError, or_malformed};
+use crate::{DataSource, Error, ReadError, or_malformed};
 
-pub(crate) struct SymphoniaDemuxer {
-    reader: Box<dyn FormatReader>,
-    failure: Failure,
-    audio: AudioTrack,
-    track: u32,
+/// How often the reader may go elsewhere in the file for one moment. It looks
+/// for that in the middle of what is left each time, so it needs few; but a
+/// file whose index is wrong may have it look for ever.
+const MOST_JUMPS: u32 = 128;
+
+/// How much of what is before a moment is decoded for it, in frames, where the
+/// packets are only gone through: more than any codec here needs, which is two
+/// of Vorbis's longest blocks.
+const PREROLL: u64 = 16_384;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Format {
+    /// Where a frame is follows from its number.
+    Wav,
+    Flac,
+    Ogg,
 }
 
-impl SymphoniaDemuxer {
-    /// Of the file that `bytes` has from `start` on.
-    pub(crate) fn open(bytes: Bytes, start: u64) -> Result<Self, Error> {
-        let failure = Failure::default();
+pub(crate) struct SymphoniaDemuxer {
+    source: Arc<dyn DataSource>,
+    /// Where in it the file starts.
+    start: u64,
+    format: Format,
+    /// The reader doesn't find a moment in it.
+    unsearchable: bool,
+    opened: Opened,
+}
+
+/// A file as it is after it was opened. That happens again where the reader is
+/// of no more use.
+struct Opened {
+    reader: Box<dyn FormatReader>,
+    link: Arc<Link>,
+    audio: AudioTrack,
+    track: u32,
+    /// When the track starts: what was cut out of a longer one may not start
+    /// at 0.
+    start: i64,
+    /// The reader takes any part of the file; otherwise it only goes on.
+    jumps: bool,
+    /// Where the last packet ended.
+    end: u64,
+    /// Packets that end before this aren't wanted.
+    from: u64,
+    /// It is at another file, which comes after the first in the same one, or
+    /// in no known state.
+    lost: bool,
+}
+
+impl Opened {
+    fn new(bytes: Bytes, start: u64, jumps: bool) -> Result<Self, Error> {
+        or_malformed(|| Self::open(bytes, start, jumps))
+    }
+
+    fn open(bytes: Bytes, start: u64, jumps: bool) -> Result<Self, Error> {
+        let link = Arc::new(Link::default());
         let stream = Stream {
             bytes,
             start,
             position: 0,
-            failure: failure.clone(),
+            jumps,
+            link: Arc::clone(&link),
         };
         let len = stream.byte_len();
         let reader = symphonia::default::get_probe()
@@ -41,7 +87,7 @@ impl SymphoniaDemuxer {
                 Default::default(),
                 Default::default(),
             )
-            .map_err(|_| failure.or(Error::NotSupported))?;
+            .map_err(|_| link.failure().unwrap_or(Error::NotSupported))?;
 
         let track = reader
             .default_track(TrackType::Audio)
@@ -61,30 +107,42 @@ impl SymphoniaDemuxer {
                 .and_then(|channels| u8::try_from(channels.count()).ok())
                 .filter(|channels| (1..=MAX_CHANNELS).contains(channels))
                 .ok_or(Error::NotSupported)?,
+            extra_data: params.extra_data.clone().unwrap_or_default(),
         };
         // A packet's times are frames then.
         if track.time_base != TimeBase::try_from_recip(config.sample_rate) {
             return Err(Error::NotSupported);
         }
+        // What the decoder needs before its first sound isn't of the track.
+        let delay = i64::from(track.delay.unwrap_or(0));
+        let start = track.start_ts.get().saturating_add(delay).max(0);
         // One that doesn't say has as many as there is room for.
         let size = config
             .codec
             .bytes_per_sample()
             .map(|sample| sample.saturating_mul(u64::from(config.channels)));
         let room = len.zip(size).and_then(|(len, size)| len.checked_div(size));
+        let frames = track
+            .num_frames
+            .map(|end| end.saturating_sub(start.unsigned_abs()));
         Ok(Self {
-            failure,
             audio: AudioTrack {
                 config,
-                frames: track.num_frames.or(room),
+                frames: frames.or(room),
             },
             track: track.id,
+            start,
+            jumps,
+            end: 0,
+            from: 0,
+            lost: false,
+            link,
             reader,
         })
     }
 
-    fn read_packet(&mut self) -> Result<Option<Packet>, Error> {
-        loop {
+    fn next_packet(&mut self) -> Result<Option<Packet>, Error> {
+        while !self.lost {
             let packet = match self.reader.next_packet() {
                 Ok(Some(packet)) => packet,
                 Ok(None) => return Ok(None),
@@ -93,7 +151,11 @@ impl SymphoniaDemuxer {
                 {
                     return Ok(None);
                 }
-                Err(_) => return Err(self.failure.or(Error::Malformed)),
+                Err(SymphoniaError::ResetRequired) => {
+                    self.lost = true;
+                    break;
+                }
+                Err(_) => return Err(self.link.failure().unwrap_or(Error::Malformed)),
             };
             if packet.track_id != self.track {
                 continue;
@@ -102,52 +164,149 @@ impl SymphoniaDemuxer {
                 u32::try_from(duration.get()).unwrap_or(u32::MAX)
             };
             let skip_start = frames(packet.trim_start);
-            let start = packet.pts.get().saturating_add(i64::from(skip_start));
+            let start = packet.pts.get().saturating_sub(self.start);
+            let start = start.saturating_add(i64::from(skip_start));
+            // One that is all before the start plays nothing.
+            let start = u64::try_from(start).unwrap_or(0);
+            self.end = start.saturating_add(packet.dur.get());
+            if self.end < self.from {
+                continue;
+            }
             return Ok(Some(Packet {
                 data: packet.data,
-                // One that is all before the start plays nothing.
-                start: u64::try_from(start).unwrap_or(0),
+                start,
                 skip_start,
                 skip_end: frames(packet.trim_end),
             }));
         }
+        Ok(None)
     }
 
-    fn go_to(&mut self, frame: u64) -> Result<Sought, Error> {
-        let frame = frame.min(self.audio.frames.unwrap_or(u64::MAX));
-        let to = SeekTo::Timestamp {
-            ts: Timestamp::new(i64::try_from(frame).unwrap_or(i64::MAX)),
-            track_id: self.track,
+    /// Looks for a packet from which on the decoder has all from `frame` on as
+    /// it is: the next one. If there is none, the reader is of no more use,
+    /// unless it was the source's fault.
+    fn search(&mut self, frame: u64) -> Result<(), Error> {
+        let to = i64::try_from(frame).unwrap_or(i64::MAX);
+        let ts = Timestamp::new(to.saturating_add(self.start));
+        let track_id = self.track;
+        self.link.restart();
+        or_malformed(|| {
+            let to = SeekTo::Timestamp { ts, track_id };
+            match self.reader.seek(SeekMode::Accurate, to) {
+                Ok(sought) if sought.actual_ts <= ts => Ok(()),
+                // An index that is wrong can have it pass by what is wanted.
+                Ok(_) => Err(Error::Malformed),
+                Err(_) => Err(self.link.failure().unwrap_or(Error::Malformed)),
+            }
+        })
+    }
+}
+
+impl SymphoniaDemuxer {
+    /// Of the file that `bytes` has from `start` on.
+    pub(crate) fn open(bytes: Bytes, start: u64, format: Format) -> Result<Self, Error> {
+        let source = Arc::clone(bytes.source());
+        let jumps = is_searchable(format, &*source);
+        let opened = Opened::new(bytes, start, jumps)?;
+        Ok(Self {
+            source,
+            start,
+            format,
+            // Symphonia 0.6.1 looks for ever for a moment in an Ogg file with
+            // more than one track that it knows.
+            unsearchable: opened.reader.tracks().len() > 1,
+            opened,
+        })
+    }
+
+    fn open_again(&mut self, jumps: bool) -> Result<(), Error> {
+        let bytes = Bytes::new(Arc::clone(&self.source));
+        self.opened = Opened::new(bytes, self.start, jumps)?;
+        Ok(())
+    }
+}
+
+/// Whether a reader of `source` is to go anywhere in the file for a moment. To
+/// look for one, it needs to know where the file ends.
+fn is_searchable(format: Format, source: &dyn DataSource) -> bool {
+    format == Format::Wav || source.can_jump() && source.byte_len().is_some()
+}
+
+impl Demuxer for SymphoniaDemuxer {
+    fn audio(&self) -> &AudioTrack {
+        &self.opened.audio
+    }
+
+    fn next_packet(&mut self) -> Result<Option<Packet>, Error> {
+        let packet = or_malformed(|| self.opened.next_packet());
+        // It may have stopped in the middle of something, which a reader that
+        // goes elsewhere leaves behind.
+        self.opened.lost |= match packet {
+            Ok(_) => false,
+            Err(Error::Read(_)) => !self.opened.jumps,
+            Err(Error::NotSupported | Error::Malformed) => true,
         };
-        self.reader
-            .seek(SeekMode::Accurate, to)
-            .map_err(|_| self.failure.or(Error::Malformed))?;
+        packet
+    }
+
+    fn seek(&mut self, to: u64) -> Result<Sought, Error> {
+        if !self.unsearchable && is_searchable(self.format, &*self.source) {
+            // Symphonia 0.6.1 may still take a frame of FLAC for none if it
+            // isn't after the last one, though it was sent back.
+            let goes_back = self.format == Format::Flac && self.opened.end > to;
+            if self.opened.lost || !self.opened.jumps || goes_back {
+                self.open_again(true)?;
+            }
+            let audio = &self.opened.audio;
+            let mut last = audio.frames.unwrap_or(u64::MAX);
+            if self.format != Format::Wav {
+                // It may not find what is in the last packets of a file, as it
+                // looks for the start of another after them.
+                last = last.saturating_sub(u64::from(audio.config.sample_rate));
+            }
+            match self.opened.search(to.min(last)) {
+                Ok(()) => return Ok(Sought::Exactly),
+                Err(Error::Read(error)) => return Err(Error::Read(error)),
+                // Something is wrong in the file, or it is shorter than it says.
+                Err(Error::NotSupported | Error::Malformed) => self.unsearchable = true,
+            }
+        }
+        // Through all that is before it: from where it is, if that is before
+        // it, or from the start.
+        let from = to.saturating_sub(PREROLL);
+        if self.opened.lost || self.opened.jumps || self.opened.end > from {
+            self.open_again(false)?;
+        }
+        self.opened.from = from;
         Ok(Sought::Exactly)
     }
 }
 
-impl Demuxer for SymphoniaDemuxer {
-    fn audio(&self) -> AudioTrack {
-        self.audio
-    }
+/// What the reader's stream and the demuxer have to tell each other.
+// Shared, as the reader has the stream for its own.
+#[derive(Default)]
+struct Link(Mutex<LinkState>);
 
-    fn next_packet(&mut self) -> Result<Option<Packet>, Error> {
-        or_malformed(|| self.read_packet())
-    }
-
-    fn seek(&mut self, to: u64) -> Result<Sought, Error> {
-        or_malformed(|| self.go_to(to))
-    }
+#[derive(Default)]
+struct LinkState {
+    /// What the source failed with, if it did: as Symphonia opens a file, it
+    /// says of that that it doesn't know the format.
+    failure: Option<ReadError>,
+    /// How often the reader went elsewhere.
+    jumps: u32,
 }
 
-/// What the source failed with, if it did: as Symphonia opens a file, it says
-/// of that that it doesn't know the format.
-#[derive(Clone, Default)]
-struct Failure(Arc<OnceLock<ReadError>>);
+impl Link {
+    fn lock(&self) -> MutexGuard<'_, LinkState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
-impl Failure {
-    fn or(&self, error: Error) -> Error {
-        self.0.get().map_or(error, |failure| Error::Read(*failure))
+    fn failure(&self) -> Option<Error> {
+        self.lock().failure.map(Error::Read)
+    }
+
+    fn restart(&self) {
+        *self.lock() = LinkState::default();
     }
 }
 
@@ -156,7 +315,8 @@ struct Stream {
     bytes: Bytes,
     start: u64,
     position: u64,
-    failure: Failure,
+    jumps: bool,
+    link: Arc<Link>,
 }
 
 impl io::Read for Stream {
@@ -166,7 +326,7 @@ impl io::Read for Stream {
         }
         let position = self.start.saturating_add(self.position);
         let found = self.bytes.some_at(position).map_err(|error| {
-            let _: &ReadError = self.failure.0.get_or_init(|| error);
+            self.link.lock().failure.get_or_insert(error);
             // Not `Interrupted` for an abort: that is tried again.
             io::Error::from(io::ErrorKind::Other)
         })?;
@@ -187,17 +347,74 @@ impl io::Seek for Stream {
             io::SeekFrom::End(by) => self.byte_len().and_then(|end| end.checked_add_signed(by)),
         };
         self.position = position.ok_or(io::ErrorKind::InvalidInput)?;
+        let mut link = self.link.lock();
+        link.jumps = link.jumps.saturating_add(1);
+        if link.jumps > MOST_JUMPS {
+            return Err(io::ErrorKind::QuotaExceeded.into());
+        }
         Ok(self.position)
     }
 }
 
 impl MediaSource for Stream {
     fn is_seekable(&self) -> bool {
-        true
+        self.jumps
     }
 
     fn byte_len(&self) -> Option<u64> {
         let len = self.bytes.source().byte_len()?;
         Some(len.saturating_sub(self.start))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Seek, SeekFrom};
+
+    use super::*;
+
+    struct Nothing;
+
+    impl DataSource for Nothing {
+        fn read(&self, _: u64, _: &mut [u8]) -> Result<usize, ReadError> {
+            Ok(0)
+        }
+
+        fn available(&self, position: u64) -> u64 {
+            position
+        }
+
+        fn byte_len(&self) -> Option<u64> {
+            None
+        }
+
+        fn can_jump(&self) -> bool {
+            true
+        }
+
+        fn interrupt(&self, _: bool) {}
+
+        fn abort(&self) {}
+    }
+
+    /// In a file that is broken, Symphonia may look for a moment for ever: a
+    /// release build does, whose numbers wrap around.
+    #[test]
+    fn a_moment_is_looked_for_in_so_many_places() {
+        let link = Arc::new(Link::default());
+        let mut stream = Stream {
+            bytes: Bytes::new(Arc::new(Nothing)),
+            start: 0,
+            position: 0,
+            jumps: true,
+            link: Arc::clone(&link),
+        };
+        for _ in 0..2 {
+            for place in 0..u64::from(MOST_JUMPS) {
+                assert_eq!(stream.seek(SeekFrom::Start(place)).unwrap(), place);
+            }
+            stream.seek(SeekFrom::Start(0)).unwrap_err();
+            link.restart();
+        }
     }
 }

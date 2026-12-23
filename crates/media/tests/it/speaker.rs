@@ -172,10 +172,10 @@ impl Speaker {
     }
 }
 
-pub(crate) struct Client(Mutex<Sender<PlayerEvent>>);
+pub(crate) struct Client(Mutex<Sender<(u32, PlayerEvent)>>);
 
 /// What a player tells, to read it by.
-pub(crate) struct Told(Receiver<PlayerEvent>);
+pub(crate) struct Told(Receiver<(u32, PlayerEvent)>);
 
 pub(crate) fn client() -> (Box<Client>, Told) {
     let (sender, receiver) = channel();
@@ -183,13 +183,18 @@ pub(crate) fn client() -> (Box<Client>, Told) {
 }
 
 impl PlayerClient for Client {
-    fn event(&self, event: PlayerEvent) {
-        let _ = self.0.lock().unwrap().send(event);
+    fn event(&self, seeks: u32, event: PlayerEvent) {
+        let _ = self.0.lock().unwrap().send((seeks, event));
     }
 }
 
 impl Told {
     pub(crate) fn next(&self) -> PlayerEvent {
+        self.next_of().1
+    }
+
+    /// And how many seeks there were before it.
+    pub(crate) fn next_of(&self) -> (u32, PlayerEvent) {
         self.0.recv().unwrap()
     }
 
@@ -199,7 +204,7 @@ impl Told {
 
     /// All there is by now.
     pub(crate) fn rest(&self) -> Vec<PlayerEvent> {
-        self.0.try_iter().collect()
+        self.0.try_iter().map(|(_, event)| event).collect()
     }
 
     /// Waits until it is `ready`, whatever else it tells before that.
@@ -227,6 +232,8 @@ pub(crate) struct Slow {
     changed: Condvar,
     /// How far it was read.
     read: AtomicU64,
+    /// Any part of it may be asked for next.
+    jumps: bool,
 }
 
 struct Came {
@@ -234,6 +241,7 @@ struct Came {
     /// A read waits for more.
     waited_for: bool,
     over: Option<ReadError>,
+    interrupted: bool,
 }
 
 impl Slow {
@@ -244,9 +252,11 @@ impl Slow {
                 bytes: came,
                 waited_for: false,
                 over: None,
+                interrupted: false,
             }),
             changed: Condvar::new(),
             read: AtomicU64::new(0),
+            jumps: true,
         })
     }
 
@@ -283,23 +293,30 @@ impl DataSource for Slow {
     fn read(&self, position: u64, buffer: &mut [u8]) -> Result<usize, ReadError> {
         let at = position as usize;
         let mut came = self.came.lock().unwrap();
-        let waits =
-            |came: &mut Came| came.over.is_none() && at >= came.bytes && at < self.bytes.len();
+        let waits = |came: &mut Came| {
+            let there = at < came.bytes || at >= self.bytes.len();
+            !there && came.over.is_none() && !came.interrupted
+        };
         if waits(&mut came) {
             came.waited_for = true;
             self.changed.notify_all();
         }
         let came = self.changed.wait_while(came, waits).unwrap();
+        if came.interrupted {
+            return Err(ReadError::Interrupted);
+        }
         if let Some(error) = came
             .over
             .filter(|error| *error == ReadError::Aborted || at >= came.bytes)
         {
             return Err(error);
         }
-        let read = buffer.len().min(came.bytes.min(self.bytes.len()) - at);
-        buffer[..read].copy_from_slice(&self.bytes[at..at + read]);
-        self.read
-            .fetch_max(position + read as u64, Ordering::Relaxed);
+        let there = came.bytes.min(self.bytes.len()).saturating_sub(at);
+        let read = buffer.len().min(there);
+        if read > 0 {
+            buffer[..read].copy_from_slice(&self.bytes[at..at + read]);
+            self.read.fetch_max((at + read) as u64, Ordering::Relaxed);
+        }
         Ok(read)
     }
 
@@ -309,6 +326,15 @@ impl DataSource for Slow {
 
     fn byte_len(&self) -> Option<u64> {
         Some(self.bytes.len() as u64)
+    }
+
+    fn can_jump(&self) -> bool {
+        self.jumps
+    }
+
+    fn interrupt(&self, interrupted: bool) {
+        self.came.lock().unwrap().interrupted = interrupted;
+        self.changed.notify_all();
     }
 
     fn abort(&self) {

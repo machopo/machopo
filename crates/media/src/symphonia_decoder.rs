@@ -13,6 +13,8 @@ use crate::{Error, or_malformed};
 
 const CODECS: &[(AudioCodec, AudioCodecId)] = &[
     (AudioCodec::Mp3, well_known::CODEC_ID_MP3),
+    (AudioCodec::Flac, well_known::CODEC_ID_FLAC),
+    (AudioCodec::Vorbis, well_known::CODEC_ID_VORBIS),
     (AudioCodec::PcmU8, well_known::CODEC_ID_PCM_U8),
     (AudioCodec::PcmS16, well_known::CODEC_ID_PCM_S16LE),
     (AudioCodec::PcmS24, well_known::CODEC_ID_PCM_S24LE),
@@ -32,12 +34,13 @@ pub(crate) fn codec_of(id: AudioCodecId) -> Option<AudioCodec> {
 
 pub(crate) struct SymphoniaDecoder {
     decoder: Box<dyn Decoder>,
-    config: AudioConfig,
+    sample_rate: u32,
+    channels: usize,
     decoded: Option<AudioBuffer>,
 }
 
 impl SymphoniaDecoder {
-    pub(crate) fn new(config: AudioConfig) -> Result<Self, Error> {
+    pub(crate) fn new(config: &AudioConfig) -> Result<Self, Error> {
         let (_, id) = CODECS
             .iter()
             .find(|(codec, _)| *codec == config.codec)
@@ -46,13 +49,15 @@ impl SymphoniaDecoder {
         params
             .for_codec(*id)
             .with_sample_rate(config.sample_rate)
-            .with_channels(Channels::Discrete(u16::from(config.channels)));
+            .with_channels(Channels::Discrete(u16::from(config.channels)))
+            .with_extra_data(config.extra_data.clone());
         let decoder = symphonia::default::get_codecs()
             .make_audio_decoder(&params, &AudioDecoderOptions::default())
             .map_err(|_| Error::NotSupported)?;
         Ok(Self {
             decoder,
-            config,
+            sample_rate: config.sample_rate,
+            channels: usize::from(config.channels),
             decoded: None,
         })
     }
@@ -73,11 +78,11 @@ impl SymphoniaDecoder {
             Err(SymphoniaError::DecodeError(_) | SymphoniaError::IoError(_)) => return Ok(()),
             Err(_) => return Err(Error::Malformed),
         };
-        let channels = usize::from(self.config.channels);
+        let channels = self.channels;
         if decoded.is_empty() {
             return Ok(());
         }
-        if decoded.num_planes() != channels || decoded.spec().rate() != self.config.sample_rate {
+        if decoded.num_planes() != channels || decoded.spec().rate() != self.sample_rate {
             return Err(Error::Malformed);
         }
         let mut samples = Vec::new();

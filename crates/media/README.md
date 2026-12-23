@@ -9,6 +9,7 @@ let threads = MediaThreads::new(MAX_MEDIA_THREADS);        // 一個 renderer �
 let player = Player::new(source, sinks, &threads, Preload::Auto, client);
 player.play();
 player.position(TimeTicks::now());                         // 秒，照喇叭實際放出來的
+player.seek(12.5);                                         // 從那裡接著播
 player.pause();                                            // 丟掉 player 就是關掉
 ```
 
@@ -16,9 +17,9 @@ player.pause();                                            // 丟掉 player 就�
 
 | 介面 | 做什麼 | 誰實作 |
 | --- | --- | --- |
-| `DataSource` | 給檔案裡任何位置的位元組，還沒來就等；`available` 說從一個位置起不用等的到哪裡；`abort` 讓等著的人馬上拿到錯誤 | 讀回應的那一邊 |
+| `DataSource` | 給檔案裡任何位置的位元組，還沒來就等；`available` 說從一個位置起不用等的到哪裡；`can_jump` 說能不能直接讀別的地方，不用先等前面的全部；`interrupt` 讓等著的人先放手，去做別的；`abort` 是不要了 | 讀回應的那一邊 |
 | `AudioSinkFactory`、`AudioSink` | 出聲音：播、暫停、清掉、音量 | `renderer` 的 `AudioOutput`、`AudioStream` |
-| `PlayerClient` | 聽 player 說發生了什麼：長度、`Ready`（`readyState` 的後四級）、播完、錯誤 | 元素的那一邊。呼叫時 player 的鎖還拿著，所以不能回頭呼叫 player，排一個 task 就好 |
+| `PlayerClient` | 聽 player 說發生了什麼：長度、`Ready`（`readyState` 的後四級）、跳到了、播完、錯誤。每件事都帶著那之前 `seek` 過幾次：和元素自己數的不一樣，就是跳之前的事 | 元素的那一邊。呼叫時 player 的鎖還拿著，所以不能回頭呼叫 player，排一個 task 就好 |
 
 聲音是輸出來要的：`AudioSink` 向 `AudioSource`（player 自己）要接下來幾個 frame，沒有就先回 `NotYet`，有了再用 `ready` 叫它。
 
@@ -27,7 +28,7 @@ player.pause();                                            // 丟掉 player 就�
 ```rust
 let mut demuxer = media::open(source)?;                    // 看內容認出是什麼檔案，讀到第一個聲音
 let track = demuxer.audio();                               // 格式，和有幾個 frame（檔案說的，或照長度猜的）
-let mut decoder = media::audio_decoder(track.config)?;
+let mut decoder = media::audio_decoder(&track.config)?;
 while let Some(packet) = demuxer.next_packet()? {
     decoder.send(&packet)?;
     while let Some(buffer) = decoder.receive()? {          // f32，每個聲道輪流；從第幾個 frame 開始
@@ -49,22 +50,30 @@ while let Some(packet) = demuxer.next_packet()? {
 - **暫停之後把輸出關掉**，要播時再開，所以開著的不會比在播的多。從中間開始的會淡入。
 - **沒有人聽得到時時間照走**（輸出滿了、開不了、通道斷了）：`Media` thread 留著，照系統的時鐘丟掉該播過的，照樣會播完。輸出有位置時，從那時的位置接著出聲。它一直佔著一條 thread；那條在等檔案時，由問位置的人發現聲音用完了，所以播的時候要定時問（元素的 `timeupdate` 本來就會）。
 - **少掉的聲音補靜音，重複的只播一次**（`TrackReader`）。一次最多補 4,096 個 frame，壞檔案說中間空了很久時不會一次配一大塊。
-- **猜的長度不準時**，讀到底之後用 `PlayerEvent::Duration` 再說一次。
+- **猜的長度不準時**，讀到底之後用 `PlayerEvent::Duration` 再說一次。估的位置（`Sought::About`）讀到的底不算數，位置最多走到原本說的長度。
+- **跳的時候**（`Player::seek`）位置馬上就是新的，解好的和輸出手上的都丟掉；讀檔案的那條 thread 可能正在等不要了的資料，用 `DataSource::interrupt` 叫它放手，由它自己去新的地方讀。新的地方有第一段聲音時說 `PlayerEvent::Sought`，之後和剛開始一樣，有 200 ms 才出聲。暫停時聲音還在淡出，也直接關掉輸出：混音的那一邊會淡完。
 
 ## 拆和解怎麼運作
 
-- **`Demuxer` 和 `AudioDecoder` 是自己的介面**：解碼的都是 Symphonia（`symphonia_decoder`），拆檔案的 WAV 是 Symphonia（`symphonia_demuxer`），MP3 是自己的（`mp3_demuxer`、`mp3_frame`）。同一種檔案可以換解碼器，也可以換拆檔案的。
+- **`Demuxer` 和 `AudioDecoder` 是自己的介面**：解碼的都是 Symphonia（`symphonia_decoder`），拆檔案的 WAV、FLAC、Ogg 是 Symphonia（`symphonia_demuxer`），MP3 是自己的（`mp3_demuxer`、`mp3_frame`）。同一種檔案可以換解碼器，也可以換拆檔案的。
 - **認檔案看開頭 4 個位元組**：認不得的當成 MP3，在前 64 KiB 找得到連續兩個同一種的 frame 才算（和 FFmpeg 一樣），找不到就是播不了的檔案。
 - **MP3 自己拆是為了拖曳**：檔案裡沒有寫時間，Symphonia 只會照比例跳，或從頭讀過去。
   - 從頭讀過的部分（播過的，和拖曳時順著已經下載好的走過的）每一秒記一個位置，在裡面拖曳是準的。記滿 65,536 個時隔一個丟一個，之後每兩秒記一個。
   - 沒讀過的用估的：開頭的 Xing 或 VBRI 有對照表就用它，沒有就照比例，從讀過的地方算到檔案的最後。估完之後從那裡讀過的也記著，往回拖時同一個時間是同一個聲音。
-  - 不知道檔案多長、也沒有對照表時沒得估，從讀過的地方一路讀過去。
+  - 不知道檔案多長、也沒有對照表時沒得估，從讀過的地方一路讀過去。來源不能跳時也是：反正前面的都要先來，順便數就是準的。
   - 開頭寫的大小和檔案差超過十六分之一時，它說的長度和對照表都不算：是接起來的好幾個檔案，或被剪掉了一段。
-- **`Bytes` 讓拆檔案的直接看檔案裡的位元組**：往前看一點再回來（64 KiB 以內）不會跟來源要第二次。
+- **FLAC 和 Ogg 的拖曳**：WAV 的位置算得出來，這兩種要找。都找得準（`Sought::Exactly`）。
+  - 來源能跳、也知道多長時，由 Symphonia 在檔案裡折半找（FLAC 有對照表就先用它縮小範圍）。最後一秒從前一秒開始找：它要看得到後面的一包才找得到。
+  - 不能的話順著讀，要的地方之前的只拆不解；要往回時從頭再讀。
+  - 找不到時（檔案壞了、比它說的短、對照表是錯的）也改成順著讀，之後都是。對照表可以錯到讓它一直找下去，所以跳了 128 次就不找了。
+  - Symphonia 0.6.1 有三個錯要繞過：FLAC 往回跳時可能把後面的當成假的丟掉，所以往回就重新打開檔案；Ogg 裡有兩條認得的聲音時它會無限迴圈，所以順著讀；三個聲道以上的 Vorbis 會解錯，這個沒有繞。升級它時看上游修了沒有。
+- **Ogg 的長度寫在最後一頁**：來源能跳時打開檔案就先去讀（多一個請求），不能就等讀到最後才知道。
+- **接在一起的 Ogg 只有第一個**：後面的可能是別的取樣率和聲道，當成結束。
+- **`Bytes` 讓拆檔案的直接看檔案裡的位元組**：往前看一點再回來（64 KiB 以內）不會跟來源要第二次。來源不能跳時，往前多遠都是照順序讀過去。
 - **壞掉的一包沒有聲音，後面的照播**，位置不變：`AudioBuffer::start` 會跳過那一段，由用的人補靜音。檔案被截斷時，播到斷掉的地方就結束。
 - **Symphonia 遇到壞檔案可能 panic**，所以呼叫它的地方都接住（`or_malformed`），當成檔案壞掉。
-- **來源壞了要自己記**（`Failure`）：打開檔案時，Symphonia 會把讀取的錯誤說成「認不得的格式」，原因要看我們記的。來源失敗一次之後就要一直失敗：Symphonia 會略過有些讀取的錯誤，再讀一次時才會發現。
-- **Symphonia 讀標題的功能不要打開**（`symphonia` 的 `id3v1`、`ape` 這些 feature）：打開的話，它開每個檔案都先去最後面找，網路上的檔案要多一個請求。
+- **來源壞了要自己記**（`Link`）：打開檔案時，Symphonia 會把讀取的錯誤說成「認不得的格式」，原因要看我們記的。來源失敗一次之後就要一直失敗（被 `interrupt` 打斷的到取消為止）：Symphonia 會略過有些讀取的錯誤，再讀一次時才會發現。
+- **Symphonia 讀標題的功能不要打開**（`symphonia` 的 `id3v1`、`ape` 這些 feature）：打開的話，它開每個檔案都先去最後面找，網路上的檔案要多一個請求。FLAC 和 Ogg 的標題和封面是格式的一部分，它一定會讀，留在記憶體裡。
 - **ID3v2 自己跳過**（`id3`）：裡面是標題和封面圖片，用不到；給 Symphonia 讀的話，圖片會整張留在記憶體，標籤太長時（超過 1 MB）也找不到後面的聲音。
 - **長度**：檔案有說就用它的。沒說時，PCM 用位元組數算；MP3 先看 16 個 frame，用平均的大小推（位元率一直變的檔案會不準）。伺服器沒說檔案多長時就不知道。
 
@@ -74,4 +83,4 @@ while let Some(packet) = demuxer.next_packet()? {
 
 ## 測試
 
-`cargo test -p media`。測試用的 MP3 和 `ffmpeg` 解出來的樣子在 `tests/data/`（怎麼做的見那裡的 README）；WAV 由測試自己組。`broken.rs` 把檔案剪短、改掉幾個位元組，確認不會 panic 也不會卡住，拖曳也是。`mp3_frames.rs` 自己做出每一種版本、位元率、聲道的 frame，逐個 packet 和 Symphonia 從頭拆的比；`mp3_seek.rs` 看拖曳之後的聲音和從頭解的是不是一樣，估的差多少。`player.rs` 用測試自己的喇叭和檔案（`speaker.rs`）：檔案的每個 sample 是它的編號，所以看拿到的聲音就知道是從哪裡來的；什麼時候聽得到由測試說，不用真的等。
+`cargo test -p media`。測試用的 MP3、FLAC、Ogg 和 `ffmpeg` 解出來的樣子在 `tests/data/`（怎麼做的見那裡的 README）；WAV 和 FLAC（`flac.rs`）由測試自己組，Ogg 的頁由測試拆開再組（`ogg.rs`）。`broken.rs` 把檔案剪短、改掉幾個位元組，確認不會 panic 也不會卡住，拖曳也是；也在每一次讀的時候打斷它，看之後跳到別的地方對不對。`mp3_frames.rs` 自己做出每一種版本、位元率、聲道的 frame，逐個 packet 和 Symphonia 從頭拆的比；`mp3_seek.rs` 看拖曳之後的聲音和從頭解的是不是一樣，估的差多少。`player.rs` 用測試自己的喇叭和檔案（`speaker.rs`）：檔案的每個 sample 是它的編號，所以看拿到的聲音就知道是從哪裡來的；什麼時候聽得到由測試說，不用真的等。`player_seek.rs` 是 player 的跳。

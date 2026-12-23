@@ -162,6 +162,7 @@ impl Mp3Demuxer {
                     codec: AudioCodec::Mp3,
                     sample_rate: header.sample_rate,
                     channels: header.channels,
+                    extra_data: Box::default(),
                 },
                 frames: all.map(|_| played.saturating_sub(delay)),
             },
@@ -197,12 +198,16 @@ impl Mp3Demuxer {
     }
 
     /// Goes on through what is known, up to `frame`, as far as the file is
-    /// there.
+    /// there; or as it comes, if all of it has to come before `frame` does.
     fn know(&mut self, frame: u64) -> Result<(), ReadError> {
         let mut place = self.known.end;
         // Whatever starts before this, there is all of it.
         let source = self.bytes.source();
-        let mut there = source.available(place.byte);
+        let mut there = if source.can_jump() {
+            source.available(place.byte)
+        } else {
+            u64::MAX
+        };
         if source.byte_len() != Some(there) {
             there = there.saturating_sub(MOST_FRAME);
         }
@@ -231,8 +236,8 @@ impl Mp3Demuxer {
 }
 
 impl Demuxer for Mp3Demuxer {
-    fn audio(&self) -> AudioTrack {
-        self.audio
+    fn audio(&self) -> &AudioTrack {
+        &self.audio
     }
 
     fn next_packet(&mut self) -> Result<Option<Packet>, Error> {

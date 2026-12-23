@@ -22,11 +22,17 @@ pub(crate) struct File {
     pub(crate) says_len: bool,
     /// Where it breaks off.
     pub(crate) fails: Option<(u64, ReadError)>,
+    /// Any part of it may be asked for next.
+    pub(crate) jumps: bool,
     /// How many of its bytes are there without waiting.
     pub(crate) come: u64,
     /// Only what follows is asked for: nothing is left out, or read twice.
     pub(crate) in_order: bool,
     next: AtomicU64,
+    /// It is interrupted after so many reads, until this says no more.
+    pub(crate) interrupted_after: Mutex<Option<u32>>,
+    /// How often its start was read.
+    pub(crate) starts: Mutex<u32>,
     /// How many bytes were read.
     pub(crate) read: Mutex<u64>,
 }
@@ -38,9 +44,12 @@ impl File {
             piece: usize::MAX,
             says_len: true,
             fails: None,
+            jumps: false,
             come: 0,
             in_order: true,
             next: AtomicU64::new(0),
+            interrupted_after: Mutex::new(None),
+            starts: Mutex::new(0),
             read: Mutex::new(0),
         }
     }
@@ -52,6 +61,12 @@ impl DataSource for File {
             assert_eq!(position, self.next.load(Ordering::Relaxed), "out of order");
         }
         assert!(!buffer.is_empty());
+        let mut after = self.interrupted_after.lock().unwrap();
+        match &mut *after {
+            Some(0) => return Err(ReadError::Interrupted),
+            Some(left) => *left -= 1,
+            None => {}
+        }
         let mut most = buffer.len().min(self.piece);
         if let Some((at, error)) = self.fails {
             if position == at {
@@ -64,6 +79,10 @@ impl DataSource for File {
         buffer[..read].copy_from_slice(&rest[..read]);
         self.next.store(position + read as u64, Ordering::Relaxed);
         self.read.lock().unwrap().add_assign(read as u64);
+        self.starts
+            .lock()
+            .unwrap()
+            .add_assign(u32::from(position == 0));
         Ok(read)
     }
 
@@ -74,6 +93,12 @@ impl DataSource for File {
     fn byte_len(&self) -> Option<u64> {
         self.says_len.then_some(self.bytes.len() as u64)
     }
+
+    fn can_jump(&self) -> bool {
+        self.jumps
+    }
+
+    fn interrupt(&self, _: bool) {}
 
     fn abort(&self) {}
 }
@@ -97,9 +122,9 @@ impl Decoded {
 /// All there is in `file`.
 pub(crate) fn decode(file: File) -> Result<Decoded, Error> {
     let mut demuxer = media::open(Arc::new(file))?;
-    let track = demuxer.audio();
+    let track = demuxer.audio().clone();
     let channels = usize::from(track.config.channels);
-    let mut decoder = media::audio_decoder(track.config)?;
+    let mut decoder = media::audio_decoder(&track.config)?;
     let mut decoded = Decoded {
         track,
         samples: Vec::new(),
@@ -141,8 +166,12 @@ pub(crate) struct Seeking {
 
 impl Seeking {
     pub(crate) fn new(file: File) -> Self {
-        let demuxer = media::open(Arc::new(file)).unwrap();
-        let decoder = media::audio_decoder(demuxer.audio().config).unwrap();
+        Self::of(Arc::new(file))
+    }
+
+    pub(crate) fn of(file: Arc<File>) -> Self {
+        let demuxer = media::open(file).unwrap();
+        let decoder = media::audio_decoder(&demuxer.audio().config).unwrap();
         Self { demuxer, decoder }
     }
 

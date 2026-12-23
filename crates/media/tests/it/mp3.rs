@@ -42,6 +42,7 @@ fn it_is_decoded_as_ffmpeg_does() {
                 codec: AudioCodec::Mp3,
                 sample_rate,
                 channels,
+                extra_data: Box::default(),
             },
             "{name}"
         );
@@ -154,23 +155,23 @@ fn what_only_looks_like_a_tag_is_none() {
 #[test]
 fn a_decoder_of_something_else_says_so() {
     let mut demuxer = media::open(Arc::new(File::new(data("mono.mp3")))).unwrap();
-    let config = demuxer.audio().config;
+    let config = demuxer.audio().config.clone();
     demuxer.next_packet().unwrap().unwrap();
     let packet = demuxer.next_packet().unwrap().unwrap();
     for config in [
         AudioConfig {
             channels: 2,
-            ..config
+            ..config.clone()
         },
         AudioConfig {
             sample_rate: 48_000,
-            ..config
+            ..config.clone()
         },
     ] {
-        let mut decoder = media::audio_decoder(config).unwrap();
+        let mut decoder = media::audio_decoder(&config).unwrap();
         assert_eq!(decoder.send(&packet), Err(Error::Malformed), "{config:?}");
     }
-    assert_eq!(media::audio_decoder(config).unwrap().send(&packet), Ok(()));
+    assert_eq!(media::audio_decoder(&config).unwrap().send(&packet), Ok(()));
 }
 
 #[test]

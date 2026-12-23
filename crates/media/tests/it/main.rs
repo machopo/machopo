@@ -10,9 +10,12 @@
 
 mod broken;
 mod files;
+mod flac;
 mod mp3;
 mod mp3_frames;
 mod mp3_seek;
+mod ogg;
 mod player;
+mod player_seek;
 mod speaker;
 mod wav;

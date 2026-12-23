@@ -278,6 +278,8 @@ impl ElementPlayer {
                     Ready::Enough => MediaReadyState::EnoughData,
                 }));
             }
+            // No element sends its player anywhere yet.
+            MediaEvent::Player(PlayerEvent::Sought) => {}
             MediaEvent::Player(PlayerEvent::Ended { .. }) => events.push(MediaPlayerEvent::Ended),
             MediaEvent::Player(PlayerEvent::Error(error)) => {
                 events.push(MediaPlayerEvent::Failed(self.failure(error)));
@@ -447,7 +449,7 @@ impl Teller {
 }
 
 impl PlayerClient for Teller {
-    fn event(&self, event: PlayerEvent) {
+    fn event(&self, _seeks: u32, event: PlayerEvent) {
         let told = MediaEvent::Player(event);
         let PlayerEvent::Ended { at } = event else {
             self.tell(told);
@@ -496,6 +498,8 @@ struct DownloadState {
     full: bool,
     /// Something came since that was last asked.
     progress: bool,
+    /// What is read isn't wanted any more.
+    interrupted: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -516,6 +520,7 @@ impl Download {
                 end: None,
                 full: false,
                 progress: false,
+                interrupted: false,
             }),
             changed: Condvar::new(),
             teller,
@@ -629,8 +634,11 @@ impl DownloadState {
 impl DataSource for Download {
     fn read(&self, position: u64, buffer: &mut [u8]) -> Result<usize, ReadError> {
         let mut state = self.lock();
-        debug_assert_eq!(position, state.read, "read in order");
         loop {
+            if state.interrupted {
+                return Err(ReadError::Interrupted);
+            }
+            debug_assert_eq!(position, state.read, "read in order");
             if let Some(piece) = state.pieces.front_mut() {
                 let count = piece.len().min(buffer.len());
                 buffer[..count].copy_from_slice(&piece.split_to(count));
@@ -666,6 +674,16 @@ impl DataSource for Download {
 
     fn byte_len(&self) -> Option<u64> {
         self.lock().len
+    }
+
+    /// What was read is gone.
+    fn can_jump(&self) -> bool {
+        false
+    }
+
+    fn interrupt(&self, interrupted: bool) {
+        self.lock().interrupted = interrupted;
+        self.changed.notify_all();
     }
 
     fn abort(&self) {
@@ -1006,7 +1024,7 @@ mod tests {
         let soon = Duration::from_millis(20);
         let at = TimeTicks::now().checked_add(soon).unwrap();
         let teller = main.players.of(1).unwrap().teller();
-        teller.event(PlayerEvent::Ended { at });
+        teller.event(0, PlayerEvent::Ended { at });
         let (event, told) = main.next();
         assert!(TimeTicks::now() >= at);
         assert_eq!(event, MediaEvent::Player(PlayerEvent::Ended { at }));
@@ -1250,6 +1268,26 @@ mod tests {
         assert_eq!(read(&download, 0, 9), Ok(b"abc".to_vec()));
         download.abort();
         assert_eq!(read(&download, 3, 9), Err(ReadError::Aborted));
+    }
+
+    #[test]
+    fn a_read_that_is_interrupted_can_be_done_again() {
+        let main = Main::new();
+        let (_producer, download) = download(&main, b"abc".to_vec(), Some(6));
+        assert_eq!(read(&download, 0, 2), Ok(b"ab".to_vec()));
+        download.interrupt(true);
+        // Though there is some.
+        assert_eq!(read(&download, 2, 9), Err(ReadError::Interrupted));
+        download.interrupt(false);
+        assert_eq!(read(&download, 2, 9), Ok(b"c".to_vec()));
+        let waits = std::thread::scope(|scope| {
+            let waits = scope.spawn(|| read(&download, 3, 9));
+            // It is most likely waiting by then; it is told either way.
+            std::thread::sleep(Duration::from_millis(10));
+            download.interrupt(true);
+            waits.join().unwrap()
+        });
+        assert_eq!(waits, Err(ReadError::Interrupted));
     }
 
     #[test]

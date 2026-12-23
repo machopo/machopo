@@ -23,7 +23,7 @@
 | 2g WPT、情境、整段的檢查 | 完成 | 2026-12-23 |
 | 3a ORB 記住媒體的網址，從中間要才放行 | 完成 | 2026-12-23 |
 | 3b `media`：自己拆 MP3，和 Symphonia 逐個 packet 比對；拆檔案的跳 | 完成 | 2026-12-23 |
-| 3c `media`：player 的跳；FLAC、Ogg Vorbis | | |
+| 3c `media`：player 的跳；FLAC、Ogg Vorbis | 完成 | 2026-12-23 |
 | 3d 請求：快取、停下來和用 `Range` 接下去、同一個檔案的檢查 | | |
 | 3e 元素：`currentTime`、`fastSeek()`、`seekable`、`buffered`、`seeking` 和 `seeked` | | |
 | 3f `loop`，無縫 | | |
@@ -39,6 +39,8 @@
 | Browser：接上 renderer、它結束、壞的請求、名額、要第二次 | `cargo test -p browser --lib -- audio_service sound a_renderer_in_this_process_plays a_renderer_there_is budgets` |
 | 真的 renderer process 播的聲音從 Browser 的裝置出來 | `cargo test -p browser --test it audio_output` |
 | 拆檔案和解碼：和 `ffmpeg` 解出來的一樣、長度、標籤、一次只來一點、斷線、壞的檔案、`canPlayType` 的表 | `cargo test -p media` |
+| FLAC、Ogg：解出來的和 `ffmpeg` 一樣；拖到每一種位置；接在一起的、有兩條聲音的、對照表是錯的、讀到一半被打斷的 | `cargo test -p media --test it -- flac ogg broken` |
+| player 的跳：暫停中、播放中、沒有人聽得到時、還在等資料時、連跳好幾次、跳到最後、估的位置 | `cargo test -p media --test it player_seek` |
 | MP3：和 Symphonia 拆的一樣；拖曳到讀過的地方是準的，沒讀過的估得多準；WAV 的拖曳 | `cargo test -p media --test it -- mp3 wav broken`；`cargo test -p media --lib` |
 | player：播、暫停、接著播、聲音不夠時等、播完、沒有人聽得到、排隊和上限、關掉時全部放手 | `cargo test -p media --test it player`；`cargo test -p media --lib` |
 | 請求：`Sec-Fetch-Dest: audio`、不壓縮、轉址升級成 `https:`、問 `media-src`、網址裡的帳號密碼、DevTools 的類型 | `cargo test -p net -p site -p protocol`；`cargo test -p browser --lib -- credentials`；`cargo test -p renderer --lib -- network_agent` |
@@ -578,4 +580,25 @@ server 說得比較少時，600 秒的固定位元率的 MP3（沒有 Xing），
   最後一種很少見（編碼器都會寫 Xing），三家也都不準；下載好的部分照樣是準的。10 分鐘的檔案都下載好時，拖到九成的地方要 0.6 到 1.6 ms。
 - Xing 的對照表是一百分之一的時間在檔案的 256 分之幾，取那一格的中間，差的比取開頭的約少一半。
 - 認不得的檔案不再進 Symphonia，它在 log 裡寫的「probe reached EOF」跟著不見。
-- **mutation test**：82 個，80 個抓到。剩下兩個：拖曳時沒有加上編碼器在開頭補的那段是等價的（記在 `docs/test-gaps.md`）；`seek` 裡接住 panic 的那一層要有拖曳時會讀檔案的格式才測得到，3c 加 FLAC 時補。
+- **mutation test**：82 個，80 個抓到。剩下兩個：拖曳時沒有加上編碼器在開頭補的那段是等價的（記在 `docs/test-gaps.md`）；`seek` 裡接住 panic 的那一層要有拖曳時會讀檔案的格式才測得到，3c 加了 FLAC 之後抓得到。
+
+### 3c player 的跳；FLAC、Ogg Vorbis
+
+2026-12-23，Linux。頁面還拖不了：元素的 `currentTime` 是 3e，下載那一邊還不能跳（3d），所以 FLAC 和 Ogg 現在都從頭順著讀。
+
+- `cargo test` 都過：`media`（14+124）、`renderer` 的聲音和 `media_player`（32）、`dom_api` 的 `media`（13）、`browser` 的 `audio_element`、`autoplay`、`audio_output`（17）；`scenarios audio`。clippy 在 Linux 上，`media` 的也在 Windows 和 macOS 的 target 上。
+- **`media` 的測試在很忙時重複跑**：24 份同時、`player` 的 25 輪，加上 12 份整套的 5 輪，沒有失敗。
+- **Symphonia 0.6.1 的錯，碰到的四個**，修好的都在上游的 `main`（`a0fded45`，2026-12-05），還沒有發行：
+
+  | 什麼 | 上游 | 這裡怎麼做 |
+  | --- | --- | --- |
+  | 三個聲道以上的 Vorbis 聲音是錯的（把合在一起的聲道拆開時，順序反了） | 修好了（#604） | 沒有繞，記在 `docs/limitations.md`。改一份 Symphonia 試過，六個聲道就都和 `ffmpeg` 一樣 |
+  | Ogg 裡有兩條認得的聲音時，拖曳會無限迴圈 | 修好了（#548） | 這種檔案不用它找，順著讀 |
+  | FLAC 往回拖到正好是一包的開頭時，後面的會不見 | 還沒（#564） | 往回時重新打開檔案 |
+  | 壞的檔案讓它 panic：打開、拆、找位置、建立解碼器、解碼時都有 | 建立 Vorbis 解碼器的 `assert` 修好了（#589），解碼時除以零還在 | 全部接住，當成檔案壞掉。建立解碼器的那一處是這次才發現漏了 |
+
+- 沒有繞、也沒有修的還有一個：上游知道 Vorbis 的設定可以讓解碼器配很多記憶體（#652）。在 renderer 裡，影響的是那個頁面。
+- **找壞資料**：弄壞的封包 2,360 萬個、弄壞的解碼器設定 2.3 億份，會 panic 的有四個地方（FLAC 兩個，是加法溢位，release 不會；Vorbis 兩個，除以零和 `assert`，release 也會）。Vorbis 的兩個變成測試，`docs/test-gaps.md` 的那一條因此拿掉。
+- **對照表是錯的 FLAC** 在 release 會讓 Symphonia 一直找下去（debug 是溢位的 panic），所以一次拖曳最多跳 128 次，之後改成順著讀。
+- **WPT**：`mimesniff/media` 多過 12 個（FLAC、Ogg，各種標錯的 `Content-Type`），`content-security-policy/media-src/media-src-7_2.html`（Ogg）會過了，加進清單；`html/semantics/embedded-content/media-elements` 和 `content-security-policy/media-src` 其他的照預期。
+- **mutation test**：97 個，95 個抓到。剩下兩個是同一件事：拆 FLAC 和 Ogg 時加上「這一包開頭不播的」，現在的格式都沒有這種，看不出（記在 `docs/test-gaps.md`）。第一輪沒抓到的 20 個裡，兩個是多餘的程式，拿掉了；其他的補了測試。

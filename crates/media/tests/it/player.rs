@@ -17,13 +17,13 @@ use crate::speaker::{Call, Sinks, Slow, Speaker, Told, client};
 
 /// The rate of the files here, at which 200 ms are 1,600 frames, and a frame is
 /// two bytes.
-const RATE: u32 = 8_000;
-const HEADER: usize = 44;
+pub(crate) const RATE: u32 = 8_000;
+pub(crate) const HEADER: usize = 44;
 
 const HOUR: Duration = Duration::from_secs(3_600);
 
 /// A time that has long passed, and one that is far off.
-fn long_ago() -> TimeTicks {
+pub(crate) fn long_ago() -> TimeTicks {
     let now = TimeTicks::now();
     now.checked_sub(HOUR).unwrap_or_else(|| {
         // The computer has just started.
@@ -31,11 +31,11 @@ fn long_ago() -> TimeTicks {
     })
 }
 
-fn far_off() -> TimeTicks {
+pub(crate) fn far_off() -> TimeTicks {
     TimeTicks::now().checked_add(HOUR).unwrap()
 }
 
-fn player_of(
+pub(crate) fn player_of(
     source: Arc<dyn DataSource>,
     threads: &MediaThreads,
     preload: Preload,
@@ -47,15 +47,15 @@ fn player_of(
     (player, speaker, told)
 }
 
-fn player(source: Arc<dyn DataSource>) -> (Player, Arc<Speaker>, Told) {
+pub(crate) fn player(source: Arc<dyn DataSource>) -> (Player, Arc<Speaker>, Told) {
     player_of(source, &MediaThreads::new(4), Preload::Auto)
 }
 
-fn playing(flushes: u32, frame: u64, at: TimeTicks) -> AudioEvent {
+pub(crate) fn playing(flushes: u32, frame: u64, at: TimeTicks) -> AudioEvent {
     AudioEvent::Playing { flushes, frame, at }
 }
 
-fn stopped(flushes: u32, frame: u64, reason: StopReason) -> AudioEvent {
+pub(crate) fn stopped(flushes: u32, frame: u64, reason: StopReason) -> AudioEvent {
     AudioEvent::Stopped {
         flushes,
         frame,
@@ -64,7 +64,7 @@ fn stopped(flushes: u32, frame: u64, reason: StopReason) -> AudioEvent {
     }
 }
 
-fn counted(from: u16, to: u16) -> Vec<i32> {
+pub(crate) fn counted(from: u16, to: u16) -> Vec<i32> {
     (i32::from(from)..i32::from(to)).collect()
 }
 
@@ -75,12 +75,12 @@ fn after(at: TimeTicks, millis: u64) -> TimeTicks {
 
 /// Where it is, in frames: no further than what was asked for, so that what
 /// [`has_been_heard`] is exact.
-fn frame(player: &Player) -> f64 {
+pub(crate) fn frame(player: &Player) -> f64 {
     player.position(TimeTicks::now()) * f64::from(RATE)
 }
 
 /// All that was asked for since `flushes` flushes.
-fn has_been_heard(speaker: &Speaker, flushes: u32) {
+pub(crate) fn has_been_heard(speaker: &Speaker, flushes: u32) {
     speaker.tell(playing(flushes, 0, long_ago()));
 }
 
@@ -360,7 +360,7 @@ fn a_sink_that_is_closed_takes_nothing_and_is_not_heard_of() {
 }
 
 /// The `Media` thread that all of these share has nothing to do any more.
-fn at_rest(threads: &MediaThreads) {
+pub(crate) fn at_rest(threads: &MediaThreads) {
     let bytes = Slow::whole(counting(RATE, 10));
     let (_player, _speaker, told) = player_of(bytes, threads, Preload::Auto);
     told.until(Ready::Enough);
@@ -786,6 +786,14 @@ impl DataSource for Kept {
         self.0.byte_len()
     }
 
+    fn can_jump(&self) -> bool {
+        self.0.can_jump()
+    }
+
+    fn interrupt(&self, interrupted: bool) {
+        self.0.interrupt(interrupted);
+    }
+
     fn abort(&self) {
         self.0.abort();
     }
@@ -894,6 +902,14 @@ impl DataSource for Turn {
 
     fn byte_len(&self) -> Option<u64> {
         self.0.byte_len()
+    }
+
+    fn can_jump(&self) -> bool {
+        self.0.can_jump()
+    }
+
+    fn interrupt(&self, interrupted: bool) {
+        self.0.interrupt(interrupted);
     }
 
     fn abort(&self) {

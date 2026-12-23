@@ -9,6 +9,8 @@ use crate::Error;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioCodec {
     Mp3,
+    Flac,
+    Vorbis,
     /// Samples as they are, little-endian: unsigned, signed, floating point.
     PcmU8,
     PcmS16,
@@ -25,7 +27,7 @@ impl AudioCodec {
     /// How long a sample is, if they are all as long.
     pub(crate) fn bytes_per_sample(self) -> Option<u64> {
         match self {
-            Self::Mp3 => None,
+            Self::Mp3 | Self::Flac | Self::Vorbis => None,
             Self::PcmU8 | Self::PcmAlaw | Self::PcmMulaw => Some(1),
             Self::PcmS16 => Some(2),
             Self::PcmS24 => Some(3),
@@ -37,16 +39,19 @@ impl AudioCodec {
 
 /// What a decoder has to know of a track (Chromium's
 /// `media::AudioDecoderConfig`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioConfig {
     pub codec: AudioCodec,
     /// Not 0.
     pub sample_rate: u32,
     /// 1 to [`MAX_CHANNELS`](protocol::audio::MAX_CHANNELS).
     pub channels: u8,
+    /// What the file has for the decoder before the first packet, in the form
+    /// that the codec has: empty if it has no such.
+    pub extra_data: Box<[u8]>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioTrack {
     pub config: AudioConfig,
     /// How many frames it has: what the file says, or else a guess by its
@@ -90,7 +95,7 @@ pub enum Sought {
 /// Takes a file apart (Chromium's `media::Demuxer`).
 pub trait Demuxer: Send {
     /// The track that is played.
-    fn audio(&self) -> AudioTrack;
+    fn audio(&self) -> &AudioTrack;
 
     /// The track's next packet; none at its end. A file that is cut short ends
     /// where it is cut. After an error there is nothing more.

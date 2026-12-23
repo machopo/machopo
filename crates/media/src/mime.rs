@@ -31,7 +31,12 @@ const TYPES: &[(&str, Codecs)] = &[
     // 1 is PCM's number in a WAVE file.
     ("audio/wav", Codecs::OneOf(&["1"])),
     ("audio/x-wav", Codecs::OneOf(&["1"])),
+    ("audio/flac", Codecs::Implied),
+    ("audio/ogg", OGG),
+    ("application/ogg", OGG),
 ];
+
+const OGG: Codecs = Codecs::OneOf(&["vorbis", "flac", "fLaC"]);
 
 /// Whether a file of the type `essence` (lowercase), with `codecs` as its
 /// `codecs` parameter (empty if there is none), can be played.
@@ -70,7 +75,11 @@ mod tests {
             ("audio/x-mp3", CanPlay::Probably),
             ("audio/wav", CanPlay::Maybe),
             ("audio/x-wav", CanPlay::Maybe),
-            ("audio/ogg", CanPlay::No),
+            ("audio/flac", CanPlay::Probably),
+            ("audio/ogg", CanPlay::Maybe),
+            ("application/ogg", CanPlay::Maybe),
+            ("audio/x-flac", CanPlay::No),
+            ("video/ogg", CanPlay::No),
             ("video/mp4", CanPlay::No),
             ("application/octet-stream", CanPlay::No),
             ("", CanPlay::No),
@@ -95,7 +104,13 @@ mod tests {
             ("audio/mpeg", "mp4a.6b", CanPlay::No),
             ("audio/mpeg", "1", CanPlay::No),
             ("audio/mp3", "mp3", CanPlay::No),
-            ("audio/ogg", "vorbis", CanPlay::No),
+            ("audio/flac", "flac", CanPlay::No),
+            ("audio/ogg", "vorbis", CanPlay::Probably),
+            ("audio/ogg", "flac", CanPlay::Probably),
+            ("audio/ogg", "vorbis,fLaC", CanPlay::Probably),
+            ("audio/ogg", "vorbis, theora", CanPlay::No),
+            ("audio/ogg", "opus", CanPlay::No),
+            ("application/ogg", "vorbis", CanPlay::Probably),
         ] {
             assert_eq!(
                 can_play_type(essence, codecs),

@@ -6,18 +6,18 @@
 //! decoded and says when it is heard. What they share is behind one lock, which
 //! none of them keeps while it waits for anything.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use base::numerics::clamp_floor;
 use ipc::TimeTicks;
-use protocol::audio::{AudioFormat, StopReason};
+use protocol::audio::StopReason;
 
-use crate::audio::AudioTrack;
+use crate::audio::Sought;
 use crate::audio_clock::{AudioClock, duration_of, frames};
 use crate::audio_sink::{AudioEvent, AudioSink, AudioSinkFactory, AudioSource, Rendered};
 use crate::decoded_audio::DecodedAudio;
-use crate::track_reader::{Read, TrackReader};
+use crate::track_reader::{Read, Track, TrackReader};
 use crate::{DataSource, Error, MediaThreads};
 
 /// How much sound there has to be for it to start, and to go on after there was
@@ -58,6 +58,9 @@ pub enum PlayerEvent {
     Metadata { duration: Option<f64> },
     /// It has this many, as has turned out.
     Duration(f64),
+    /// It is where it was sent, and what it plays there is there, if it isn't
+    /// the end.
+    Sought,
     /// More is there than was, or it has run out while it played (`Current`).
     Ready(Ready),
     /// The last of it has come out at `at`, which may be a little later than
@@ -70,8 +73,11 @@ pub enum PlayerEvent {
 /// Who has a file played.
 pub trait PlayerClient: Send + Sync {
     /// Called on any thread, in the order in which things happen, with the
-    /// player's lock held: not to call the player back.
-    fn event(&self, event: PlayerEvent);
+    /// player's lock held: not to call the player back. It happened after
+    /// `seeks` calls of [`Player::seek`]: if there have been more by now, how
+    /// much is there, that it was sought and that it ended are of where it was
+    /// before.
+    fn event(&self, seeks: u32, event: PlayerEvent);
 }
 
 /// A file that plays, or is to. It ends as it is dropped.
@@ -88,6 +94,10 @@ impl Player {
     ) -> Self {
         let state = State {
             reader: Some(TrackReader::New(Arc::clone(&source))),
+            seeks: 0,
+            elsewhere: false,
+            seeking: false,
+            about: false,
             working: false,
             closed: false,
             failed: false,
@@ -114,6 +124,7 @@ impl Player {
             client,
             threads: threads.clone(),
             state: Mutex::new(state),
+            sought: Condvar::new(),
         });
         shared.start(&mut shared.lock());
         Self(shared)
@@ -164,6 +175,46 @@ impl Player {
         }
     }
 
+    /// Goes on from `to`, in seconds, or from the end if that is before it.
+    /// Before it is known what the file has, and after an error, it stays where
+    /// it is. Returns how many times this was called.
+    pub fn seek(&self, to: f64) -> u32 {
+        let mut state = self.0.lock();
+        let Some(track) = state.track.filter(|_| !state.failed) else {
+            return state.seeks;
+        };
+        let end = track.frames.map_or(f64::INFINITY, frames);
+        let to = (to * f64::from(state.rate())).max(0.0).min(end);
+        let from = clamp_floor(to);
+        state.seeks = state.seeks.wrapping_add(1);
+        (state.elsewhere, state.seeking) = (true, true);
+        // It may wait for what was to come next.
+        self.0.source.interrupt(true);
+        state.decoded.restart(from);
+        state.end = None;
+        state.over = None;
+        state.clock = None;
+        state.heard = to;
+        state.hold = true;
+        state.ready = Ready::Metadata;
+        if state.playing {
+            state.given = from;
+            match &mut state.sink {
+                Some(sink) => {
+                    sink.base = from;
+                    sink.flushes = sink.sink.flush();
+                    state.waited_for = true;
+                }
+                None => self.0.open_sink(&mut state),
+            }
+        } else {
+            state.close_sink(from);
+        }
+        self.0.start(&mut state);
+        self.0.sought.notify_all();
+        state.seeks
+    }
+
     /// Between 0 and 1.
     pub fn set_volume(&self, volume: f32) {
         let mut state = self.0.lock();
@@ -178,6 +229,14 @@ impl Player {
         let mut state = self.0.lock();
         self.0.keep_time(&mut state, now);
         let position = state.position(now);
+        // By a guess it is not exactly known where it is, but that it isn't
+        // after the end.
+        let end = state.track.and_then(|track| track.frames).map(frames);
+        let position = match end.filter(|_| state.about || state.end.is_some()) {
+            Some(end) if state.over.is_some_and(|at| now >= at) => end,
+            Some(end) => position.min(end),
+            None => position,
+        };
         seconds(position, state.rate())
     }
 }
@@ -203,12 +262,22 @@ pub(crate) struct Shared {
     client: Box<dyn PlayerClient>,
     threads: MediaThreads,
     state: Mutex<State>,
+    /// It was sent elsewhere.
+    sought: Condvar,
 }
 
 /// A moment is a frame of the track.
 struct State {
     /// None while the `Media` thread has it.
     reader: Option<TrackReader>,
+    /// How many times it was sent elsewhere.
+    seeks: u32,
+    /// The reader has yet to go there, whatever it reads until then.
+    elsewhere: bool,
+    /// What it plays there isn't there yet.
+    seeking: bool,
+    /// The file doesn't say where it is by now: about there.
+    about: bool,
     /// It has a `Media` thread, or waits for one.
     working: bool,
     closed: bool,
@@ -218,7 +287,7 @@ struct State {
     playing: bool,
     volume: f32,
 
-    track: Option<AudioTrack>,
+    track: Option<Track>,
     /// From what is heard on: what has been given to the sink too, as it may
     /// stop before that.
     decoded: DecodedAudio,
@@ -264,7 +333,7 @@ enum Next {
 
 impl State {
     fn rate(&self) -> u32 {
-        self.track.map_or(1, |track| track.config.sample_rate)
+        self.track.map_or(1, |track| track.format.sample_rate)
     }
 
     /// How many frames `duration` has.
@@ -327,6 +396,10 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn tell(&self, state: &State, event: PlayerEvent) {
+        self.client.event(state.seeks, event);
+    }
+
     /// Has a `Media` thread see to what there is to do.
     fn start(self: &Arc<Self>, state: &mut State) {
         if !state.working && state.has_work() {
@@ -340,17 +413,13 @@ impl Shared {
             // It is opened as soon as the file is.
             return;
         };
-        let format = AudioFormat {
-            sample_rate: track.config.sample_rate,
-            channels: track.config.channels,
-        };
         state.hold = true;
         state.sinks = state.sinks.saturating_add(1);
         let source = Source {
             player: Arc::clone(self),
             sink: state.sinks,
         };
-        let Some(sink) = self.sinks.create(format, Arc::new(source)) else {
+        let Some(sink) = self.sinks.create(track.format, Arc::new(source)) else {
             state.be_silent(TimeTicks::now());
             return;
         };
@@ -379,6 +448,10 @@ impl Shared {
         if all || ahead >= state.frames_in(START) {
             state.hold = false;
         }
+        if state.seeking && (all || ahead > 0) {
+            state.seeking = false;
+            self.tell(state, PlayerEvent::Sought);
+        }
         // All that is to be there before it plays is enough, though it be no
         // more than its first sound: a page may wait for that to have it play
         // (as in Chromium's `WebMediaPlayerImpl`, once it has suspended itself).
@@ -394,7 +467,7 @@ impl Shared {
         };
         if ready > state.ready {
             state.ready = ready;
-            self.client.event(PlayerEvent::Ready(ready));
+            self.tell(state, PlayerEvent::Ready(ready));
         }
         if state.silent && !state.hold && state.clock.is_none() {
             state.clock = Some(AudioClock {
@@ -414,13 +487,13 @@ impl Shared {
         }
         state.hold = true;
         state.ready = Ready::Current;
-        self.client.event(PlayerEvent::Ready(Ready::Current));
+        self.tell(state, PlayerEvent::Ready(Ready::Current));
     }
 
     fn end(&self, state: &mut State, at: TimeTicks) {
         state.over = Some(at);
         state.sink = None;
-        self.client.event(PlayerEvent::Ended { at });
+        self.tell(state, PlayerEvent::Ended { at });
     }
 
     /// Sees to what follows from the time of one that nobody hears, which no
@@ -473,10 +546,10 @@ impl Shared {
                 Next::Read => {}
                 Next::Sleep(duration) => {
                     // Not for longer than there is sound, so there is no need
-                    // to be woken as it is paused, dropped or heard again.
-                    drop(state);
-                    std::thread::sleep(duration);
-                    state = self.lock();
+                    // to be woken as it is paused, dropped or heard again. But
+                    // where it is sent to there may be none.
+                    let slept = self.sought.wait_timeout(state, duration);
+                    (state, _) = slept.unwrap_or_else(PoisonError::into_inner);
                     continue;
                 }
                 Next::Rest => {
@@ -486,11 +559,23 @@ impl Shared {
                 }
             }
             let from = state.decoded.end();
+            let elsewhere = std::mem::take(&mut state.elsewhere);
+            if elsewhere {
+                self.source.interrupt(false);
+            }
             drop(state);
-            let read = reader.read(from);
+            let read = if elsewhere {
+                reader.seek(from)
+            } else {
+                reader.read(from)
+            };
             state = self.lock();
             if state.closed {
                 return;
+            }
+            if state.elsewhere {
+                // It isn't wanted any more, or was interrupted.
+                continue;
             }
             self.took(&mut state, read);
             if state.waited_for && !state.hold {
@@ -511,13 +596,19 @@ impl Shared {
         self.keep_time(state, TimeTicks::now());
         match read {
             Ok(Read::Track(track)) => {
-                let rate = track.config.sample_rate;
+                let rate = track.format.sample_rate;
                 state.track = Some(track);
-                state.decoded = DecodedAudio::new(track.config.channels);
+                state.decoded = DecodedAudio::new(track.format.channels);
                 let duration = track.frames.map(|count| seconds(frames(count), rate));
-                self.client.event(PlayerEvent::Metadata { duration });
+                self.tell(state, PlayerEvent::Metadata { duration });
                 if state.playing {
                     self.open_sink(state);
+                }
+            }
+            Ok(Read::Sought(sought, track)) => {
+                state.about = sought == Sought::About;
+                if let Some(frames) = track.frames {
+                    self.has_frames(state, frames);
                 }
             }
             Ok(Read::Samples(samples)) => {
@@ -525,22 +616,31 @@ impl Shared {
                 state.decoded.forget_before(heard);
                 state.decoded.push(samples);
             }
-            Ok(Read::End) => {
+            Ok(Read::End(shown)) => {
                 let end = state.decoded.end();
                 state.end = Some(end);
-                if state.track.is_some_and(|track| track.frames != Some(end)) {
-                    let duration = seconds(frames(end), state.rate());
-                    self.client.event(PlayerEvent::Duration(duration));
-                }
+                let known = state.track.and_then(|track| track.frames);
+                self.has_frames(state, shown.or(known).unwrap_or(end));
             }
             Err(error) => {
                 state.heard = state.position(TimeTicks::now());
                 state.close_sink(0);
                 state.failed = true;
-                self.client.event(PlayerEvent::Error(error));
+                self.tell(state, PlayerEvent::Error(error));
             }
         }
         self.settle(state);
+    }
+
+    /// The track has so many frames, as far as is known by now.
+    fn has_frames(&self, state: &mut State, count: u64) {
+        let Some(track) = &mut state.track else {
+            return;
+        };
+        if track.frames.replace(count) != Some(count) {
+            let duration = seconds(frames(count), state.rate());
+            self.tell(state, PlayerEvent::Duration(duration));
+        }
     }
 }
 
@@ -665,6 +765,8 @@ impl AudioSource for Source {
 
 #[cfg(test)]
 mod tests {
+    use protocol::audio::AudioFormat;
+
     use super::*;
     use crate::ReadError;
 
@@ -694,6 +796,12 @@ mod tests {
             None
         }
 
+        fn can_jump(&self) -> bool {
+            true
+        }
+
+        fn interrupt(&self, _: bool) {}
+
         fn abort(&self) {}
     }
 
@@ -709,7 +817,7 @@ mod tests {
     struct NoClient;
 
     impl PlayerClient for NoClient {
-        fn event(&self, _: PlayerEvent) {}
+        fn event(&self, _: u32, _: PlayerEvent) {}
     }
 
     /// One that nobody hears, with no thread but the test's.

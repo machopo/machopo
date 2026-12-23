@@ -372,7 +372,7 @@ fn a_source_by_the_viewport_and_the_type() {
     let mut page = media_page();
     for attributes in [
         [("src", "wide.wav"), ("media", "(min-width: 900px)")],
-        [("src", "a.ogg"), ("type", "audio/ogg")],
+        [("src", "a.ogv"), ("type", "video/ogg")],
         [("src", "a.x"), ("type", "nothing")],
         [("src", "a.wav"), ("type", "audio/wav; codecs=\"2\"")],
         [
@@ -662,7 +662,10 @@ fn can_play_type() {
         ("AUDIO/WAV", "maybe"),
         ("audio/wav; codecs=1", "probably"),
         ("audio/wav; codecs=\"vorbis\"", ""),
-        ("audio/ogg", ""),
+        ("audio/flac", "probably"),
+        ("audio/ogg", "maybe"),
+        ("audio/ogg; codecs=vorbis", "probably"),
+        ("audio/ogg; codecs=opus", ""),
         ("application/octet-stream", ""),
         ("audio", ""),
         ("", ""),

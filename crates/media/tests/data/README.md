@@ -13,3 +13,26 @@ ffmpeg -filter_complex "$T" $MP3 -ac 1 -ar 44100 -b:a 48k mono.mp3
 
 - `*.s16`：同名的 MP3 由 `ffmpeg` 解出來的樣子，`ffmpeg -i x.mp3 -f s16le x.s16`。
 - `no-xing.mp3` 沒有說自己多長，也沒有說前後哪些是編碼器補的。
+
+FLAC 和 Ogg 的是同樣的兩個音，不轉取樣率：
+
+```sh
+ffmpeg -filter_complex "$T" -c:a flac -bitexact stereo.flac
+ffmpeg -filter_complex "$T" -c:a flac -bitexact -f ogg stereo-flac.oga
+ffmpeg -filter_complex "$T" -c:a libvorbis -q:a 2 -bitexact stereo.oga
+```
+
+`surround.*` 是 5.1 的，每個聲道一個音（依照 `ffmpeg` 解出來的順序：500、700、300、100、1,100、1,300 Hz），0.2 秒：
+
+```sh
+for f in 300 500 700 100 1100 1300; do S="$S""sine=frequency=$f:sample_rate=48000:duration=0.2[c$f];"; done
+S="$S[c300][c500][c700][c100][c1100][c1300]join=inputs=6:channel_layout=5.1"
+ffmpeg -filter_complex "$S" -c:a flac -bitexact surround.flac
+ffmpeg -filter_complex "$S" -c:a libvorbis -q:a 0 -bitexact surround.oga
+```
+
+`chirp.oga` 是一直往上的音，5 秒，一頁 0.2 秒，用來看拖曳到哪裡：
+
+```sh
+ffmpeg -f lavfi -i "aevalsrc='0.7*sin(2*PI*(200+300*t)*t)':d=5:s=22050" -c:a libvorbis -q:a -1 -bitexact -page_duration 200000 chirp.oga
+```

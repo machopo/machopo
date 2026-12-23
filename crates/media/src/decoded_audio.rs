@@ -21,6 +21,12 @@ impl DecodedAudio {
         }
     }
 
+    /// None any more: what is decoded next is from `frame` on.
+    pub(crate) fn restart(&mut self, frame: u64) {
+        self.samples.clear();
+        self.start = frame;
+    }
+
     /// The first frame that isn't decoded.
     pub(crate) fn end(&self) -> u64 {
         let frames = self.samples.len().checked_div(self.channels).unwrap_or(0);
@@ -82,5 +88,10 @@ mod tests {
         audio.push(vec![3.0, 3.5]);
         assert_eq!(audio.end(), 4);
         assert_eq!(copied(&audio, 3, 4), [3.0, 3.5]);
+        // Back again.
+        audio.restart(1);
+        assert_eq!(audio.end(), 1);
+        audio.push(vec![1.0, 1.5]);
+        assert_eq!(copied(&audio, 0, 4), [1.0, 1.5]);
     }
 }

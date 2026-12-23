@@ -11,7 +11,7 @@ use crate::mp3_frames::{CD, Kind, Random};
 fn file(bytes: Vec<u8>, come: usize) -> File {
     let mut file = File::new(bytes);
     file.come = come as u64;
-    file.in_order = false;
+    (file.jumps, file.in_order) = (true, false);
     file
 }
 
@@ -56,6 +56,18 @@ fn what_has_come_it_goes_through_to_find_it_exactly() {
         half.assert_found(name, frames / 3, &all);
         assert_eq!(half.demuxer.seek(frames - 1), Ok(Sought::About), "{name}");
         half.assert_found(name, frames / 2, &all);
+    }
+}
+
+/// It is told nothing of how much has come, and each byte is read once.
+#[test]
+fn what_has_to_come_first_it_goes_through_to_find_it_exactly() {
+    for (name, bytes, all) in sounds() {
+        let frames = all.frames() as u64;
+        let mut seeking = Seeking::new(File::new(bytes));
+        for to in [frames / 4, frames / 2, frames - 1] {
+            seeking.assert_found(name, to, &all);
+        }
     }
 }
 

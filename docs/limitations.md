@@ -243,8 +243,11 @@
 
 ## 影音
 
-- `<audio>` 只播 MP3 和 WAV，其他的檔案當成載入失敗（`MEDIA_ERR_SRC_NOT_SUPPORTED`）。`<video>`、`<track>` 是沒有行為的 `HTMLElement`。
+- `<audio>` 只播 MP3、WAV、FLAC 和 Ogg（裡面是 Vorbis 或 FLAC），其他的檔案當成載入失敗（`MEDIA_ERR_SRC_NOT_SUPPORTED`）。`<video>`、`<track>` 是沒有行為的 `HTMLElement`。
 - 沒有寫長度的 MP3（VBR、沒有 Xing 標頭）的 `duration` 是照開頭幾包猜的，讀到最後才改成對的（`durationchange`）。
+- Ogg 的 `duration` 是 `Infinity`，讀到最後才改成對的（`durationchange`）：長度寫在檔案的最後，現在不會先去那裡讀。
+- 三個聲道以上的 Vorbis 可能播得很難聽（有雜音、聲道混在一起）：Symphonia 0.6.1 解錯（把合在一起的聲道拆開時順序反了）。單聲道和雙聲道是對的。上游的 `main` 修好了，還沒有發行。
+- 接在一起的 Ogg（網路電台：一首歌一個檔案）只播第一個，播完就當成整個結束。
 - `<audio>` 的檔案超過 2 MiB 還沒播到時停止下載，但是連線留著：暫停著的長檔案一直佔著同一個 host 的 6 個請求之一。
 - `preload` 是 `metadata`（預設）的 `<audio>` 有了第一段聲音就說 `HAVE_ENOUGH_DATA`（等 `canplay` 才播的頁面才會播，Chromium 也這樣做）：網路很慢時，`play()` 之後要等一下才有聲音，這段時間沒有 `waiting` 事件。
 - DevTools 的 `Network.getResponseBody` 拿不到 `<audio>` 的檔案：邊下載邊播，沒有留下整份。

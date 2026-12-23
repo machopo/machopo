@@ -1,13 +1,20 @@
 use std::sync::Arc;
 
 use media::mime::{CanPlay, can_play_type};
-use media::{DataSource, Error, ReadError};
+use media::{DataSource, Error, ReadError, Sought};
 
-use crate::files::{File, data, decode};
+use crate::files::{File, Seeking, counting, data, decode};
 
 #[test]
 fn a_source_that_fails_is_not_taken_for_the_file() {
-    for name in ["no-xing.mp3", "vbr.mp3", "tone.wav"] {
+    for name in [
+        "no-xing.mp3",
+        "vbr.mp3",
+        "tone.wav",
+        "stereo.flac",
+        "stereo.oga",
+        "stereo-flac.oga",
+    ] {
         let bytes = if name == "tone.wav" {
             wav()
         } else {
@@ -47,6 +54,12 @@ impl DataSource for Panics {
         self.0.byte_len()
     }
 
+    fn can_jump(&self) -> bool {
+        true
+    }
+
+    fn interrupt(&self, _: bool) {}
+
     fn abort(&self) {}
 }
 
@@ -57,7 +70,10 @@ fn a_panic_is_an_error() {
     wav[4..8].fill(0xff);
     wav[40..44].fill(0xff);
     wav.resize(200_000, 0);
-    let mut demuxer = media::open(Arc::new(Panics(File::new(wav)))).unwrap();
+    let mut file = File::new(wav);
+    file.in_order = false;
+    let source = Arc::new(Panics(file));
+    let mut demuxer = media::open(Arc::clone(&source) as _).unwrap();
     let mut read = 0;
     let end = loop {
         match demuxer.next_packet() {
@@ -67,6 +83,12 @@ fn a_panic_is_an_error() {
     };
     assert_eq!(end, Err(Error::Malformed));
     assert!(read > 60_000, "{read}");
+    // Whatever that left behind isn't used again.
+    let starts = || *source.0.starts.lock().unwrap();
+    let before = starts();
+    assert_eq!(demuxer.seek(0), Ok(Sought::Exactly));
+    assert!(demuxer.next_packet().unwrap().is_some());
+    assert_eq!(starts(), before + 1);
 }
 
 #[test]
@@ -80,6 +102,48 @@ fn what_came_before_the_failure_is_played() {
     assert_eq!(decoded.end, Err(Error::Read(ReadError::Network)));
     assert!(decoded.frames() > 35 * 576, "{}", decoded.frames());
     assert_eq!(decoded.samples[..10_000], whole.samples[..10_000]);
+}
+
+/// Whatever it was in the middle of, what it is sent to next is as it was.
+#[test]
+fn what_was_interrupted_is_found_all_the_same() {
+    let flac = crate::flac::counting(100_000, 100_000, None);
+    for (name, bytes, frames) in [
+        ("WAV", counting(44_100, 100_000), 100_000),
+        ("MP3", data("vbr.mp3").repeat(40), 350_000),
+        ("FLAC", flac, 100_000),
+        ("Ogg", crate::ogg::long(), 110_250),
+    ] {
+        let all = decode(File::new(bytes.clone())).unwrap();
+        for jumps in [true, false] {
+            // Until nothing is left to be interrupted.
+            for after in 0.. {
+                let mut file = File::new(bytes.clone());
+                // So that there are many.
+                (file.piece, file.come) = (1_500, bytes.len() as u64);
+                (file.jumps, file.in_order) = (jumps, false);
+                let file = Arc::new(file);
+                let mut seeking = Seeking::of(Arc::clone(&file));
+                *file.interrupted_after.lock().unwrap() = Some(after);
+                let mut interrupted = false;
+                for _ in 0..5 {
+                    interrupted |= seeking.demuxer.next_packet().is_err();
+                }
+                interrupted = interrupted
+                    || seeking.demuxer.seek(frames / 2).is_err()
+                    || seeking.demuxer.next_packet().is_err();
+                *file.interrupted_after.lock().unwrap() = None;
+                let what = format!("{name}, {jumps}, after {after}");
+                for to in [frames * 2 / 3, frames / 4] {
+                    seeking.assert_found(&what, to, &all);
+                }
+                if !interrupted {
+                    assert!(after > 3, "{what}");
+                    break;
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -110,6 +174,40 @@ fn wav() -> Vec<u8> {
     wav
 }
 
+/// Of Vorbis, whose decoder has a file's word for how it is set up.
+#[test]
+fn a_panic_of_a_decoder_is_an_error() {
+    let mut demuxer = media::open(Arc::new(File::new(data("stereo.oga")))).unwrap();
+    let packet = demuxer.next_packet().unwrap().unwrap();
+    let mut config = demuxer.audio().config.clone();
+    // Two points of a curve are at the same place, and Symphonia divides by the
+    // distance between them.
+    config.extra_data[3_393] ^= 0x40;
+    let mut decoder = media::audio_decoder(&config).unwrap();
+    assert_eq!(decoder.send(&packet), Err(Error::Malformed));
+    // A codebook has a word of more than 32 bits, which it asserts there isn't.
+    config.extra_data[433] = 0xb3;
+    let decoder = media::audio_decoder(&config);
+    assert_eq!(decoder.err(), Some(Error::Malformed));
+}
+
+#[test]
+fn it_may_be_sent_elsewhere_any_number_of_times() {
+    let mut file = File::new(wav());
+    file.jumps = true;
+    file.in_order = false;
+    let source = Arc::new(file);
+    let mut demuxer = media::open(Arc::clone(&source) as _).unwrap();
+    let before = *source.starts.lock().unwrap();
+    for to in (0..1_000).map(|at| at * 1_709 % 8_000) {
+        assert_eq!(demuxer.seek(to), Ok(Sought::Exactly));
+        let packet = demuxer.next_packet().unwrap().unwrap();
+        assert!((packet.start..packet.start + 2_000).contains(&to));
+    }
+    // By no other way after a while.
+    assert_eq!(*source.starts.lock().unwrap(), before);
+}
+
 /// A file cut anywhere is what is left of it, or none; one with bytes changed
 /// is something or other. Neither takes the thread down, nor goes on forever.
 #[test]
@@ -122,7 +220,16 @@ fn one_that_is_damaged_does_no_harm() {
         state ^= state << 17;
         (state % below as u64) as usize
     };
-    for bytes in [data("vbr.mp3"), data("no-xing.mp3"), wav()] {
+    for bytes in [
+        data("vbr.mp3"),
+        data("no-xing.mp3"),
+        wav(),
+        data("stereo.flac"),
+        crate::flac::counting(30_000, 30_000, Some(&|_| {})),
+        data("stereo-flac.oga"),
+        data("stereo.oga"),
+        data("chirp.oga"),
+    ] {
         let frames = decode(File::new(bytes.clone())).unwrap().frames();
         for len in (0..bytes.len()).step_by(37) {
             if let Ok(decoded) = decode(File::new(bytes[..len].to_vec())) {
@@ -145,11 +252,14 @@ fn one_that_is_damaged_does_no_harm() {
             }
             let mut file = File::new(damaged);
             (file.says_len, file.in_order) = (says_len, false);
+            file.jumps = random(3) > 0;
             file.come = random(file.bytes.len() + 1) as u64;
             let Ok(mut demuxer) = media::open(Arc::new(file)) else {
                 continue;
             };
-            let mut decoder = media::audio_decoder(demuxer.audio().config).unwrap();
+            let Ok(mut decoder) = media::audio_decoder(&demuxer.audio().config) else {
+                continue;
+            };
             for _ in 0..4 {
                 let to = random(frames * 5 / 4) as u64;
                 if demuxer.seek(to).is_err() {
@@ -175,6 +285,9 @@ fn the_types_it_says_it_plays_it_plays() {
     for (essence, codecs, bytes) in [
         ("audio/mpeg", "mp3", data("cbr.mp3")),
         ("audio/wav", "1", wav()),
+        ("audio/ogg", "vorbis", data("stereo.oga")),
+        ("audio/ogg", "flac", data("stereo-flac.oga")),
+        ("audio/flac", "", data("stereo.flac")),
     ] {
         assert_eq!(can_play_type(essence, codecs), CanPlay::Probably);
         assert!(decode(File::new(bytes)).is_ok(), "{essence}");
