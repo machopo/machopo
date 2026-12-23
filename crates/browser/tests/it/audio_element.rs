@@ -458,3 +458,59 @@ a.onerror = () => document.title = JSON.stringify([a.error.message]);
     assert!(from >= 2_097_152.0, "{range}");
     assert!((from - ahead).abs() < 100.0, "{range}, from {ahead} on");
 }
+
+/// It is heard from there on, and what is far on is asked for at once: the page
+/// needn't wait for all that is before it.
+#[test]
+fn where_a_page_sends_its_sound() {
+    const PAGE: &str = r"<!DOCTYPE html><script>
+const a = new Audio('/a.wav');
+const told = [];
+const times = (ranges) => [...Array(ranges.length).keys()].map(
+  (i) => [ranges.start(i), ranges.end(i)]);
+for (const type of ['play', 'playing', 'waiting', 'seeking', 'seeked', 'pause', 'ended', 'error'])
+  a.addEventListener(type, () => told.push(type));
+const once = (type) => new Promise((done) => a.addEventListener(type, done, { once: true }));
+(async () => {
+  await once('loadeddata');
+  told.push(times(a.seekable));
+  a.currentTime = 599.75;
+  told.push(a.seeking, a.currentTime);
+  await once('seeked');
+  told.push(a.seeking, a.currentTime);
+  a.play();
+  await once('ended');
+  // From its start again, but not for long.
+  a.play();
+  told.push(a.currentTime);
+  await once('playing');
+  a.currentTime = 599.875;
+  await once('ended');
+  told.push(a.played.end(a.played.length - 1));
+  document.title = JSON.stringify(told);
+})();
+</script>";
+    // It is loud at its end only.
+    let mut file = wav(600 * RATE);
+    let loud = file.len() - RATE as usize / 2;
+    file[44..loud].fill(0);
+    let server = server(&[
+        ("/", html(PAGE)),
+        ("/a.wav", Route::ok("audio/wav", file).with_ranges()),
+    ]);
+    let (title, heard) = title_and_sound(RendererLauncher::InProcess(SCRIPT_ENGINES), &server);
+    assert_eq!(
+        title,
+        concat!(
+            r#"[[[0,600]],true,599.75,"seeking","seeked",false,599.75,"play","playing","#,
+            r#""pause","ended",0,"seeking","play","waiting","seeked","playing","seeking","#,
+            r#""waiting","seeked","playing","pause","ended",600]"#
+        )
+    );
+    // A quarter of a second, and an eighth.
+    assert!((17_500..18_500).contains(&heard.len()), "{}", heard.len());
+    let asked = parts_asked_for(&server, "/a.wav");
+    let range = asked[1].0.as_deref().unwrap();
+    let from = range.strip_prefix("bytes=").unwrap().trim_end_matches('-');
+    assert!(from.parse::<usize>().unwrap() > loud - (1 << 20), "{range}");
+}

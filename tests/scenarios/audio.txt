@@ -1,12 +1,22 @@
 # about:demo's tune: refused before anyone acts on the page; paused after a
-# click plays it, it goes on from there to its end. Only in a real window is
-# it heard; without one it takes its time all the same.
+# click plays it, it is where it is sent, goes on from there to its end, and
+# from its start after that. Only in a real window is it heard; without one it
+# takes its time all the same.
 navigate about:demo
 wait-loaded
 wait-text #audio-early "Before a click: NotAllowedError."
 click #audio-play-btn
 click #audio-pause-btn
 wait-text #audio-note "Paused."
+click #audio-last-btn
+wait-text #audio-time "2.5 of 3.0 s"
 click #audio-play-btn
 wait-text #audio-note "Ended."
 wait-text #audio-time "3.0 of 3.0 s"
+click #audio-play-btn
+wait-text #audio-note "Playing."
+click #audio-last-btn
+wait-text #audio-note "Ended."
+click #audio-start-btn
+wait-text #audio-note "Paused."
+wait-text #audio-time "0.0 of 3.0 s"

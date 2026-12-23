@@ -1,7 +1,7 @@
 //! A player that is sent elsewhere.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use ipc::TimeTicks;
@@ -23,9 +23,8 @@ fn moment(at: f64) -> f64 {
     at / f64::from(RATE)
 }
 
-/// Waits until it is where it was sent, and `ready`; both after `seeks` seeks.
+/// Waits until it is `ready` where it was sent, after `seeks` seeks.
 fn until_sought(told: &Told, seeks: u32, ready: Ready) {
-    while told.next_of() != (seeks, PlayerEvent::Sought) {}
     while told.next_of() != (seeks, PlayerEvent::Ready(ready)) {}
 }
 
@@ -46,7 +45,6 @@ fn paused_it_plays_from_there_as_it_plays_again() {
     told.until(Ready::Enough);
     assert_eq!(player.seek(moment(20_000.5)), 1);
     assert_eq!(frame(&player), 20_000.5);
-    assert_eq!(told.next_of(), (1, PlayerEvent::Sought));
     until_enough(&told, 1);
     assert_eq!(speaker.calls(), []);
     assert_eq!(frame(&player), 20_000.5);
@@ -259,7 +257,6 @@ fn what_it_waits_for_is_not_waited_for_any_more() {
     for (seeks, to) in [(2, 10_000.0), (3, 0.0)] {
         player.seek(moment(to));
         // Not of the first, nor that it is broken.
-        assert_eq!(told.next_of(), (seeks, PlayerEvent::Sought));
         until_enough(&told, seeks);
         assert_eq!(frame(&player), to);
     }
@@ -428,7 +425,7 @@ fn how_long_it_is_may_show_after_it_was_sent_elsewhere() {
     player.seek(moment(50_000.0));
     until_sought(&told, 1, Ready::Enough);
     player.seek(moment(29_900.0));
-    assert_eq!(told.next_of(), (2, PlayerEvent::Sought));
+    until_sought(&told, 2, Ready::Enough);
     player.set_preload(Preload::Auto);
     told.until_event(PlayerEvent::Duration(3.75));
     player.seek(moment(50_000.0));
@@ -472,6 +469,149 @@ fn how_long_it_is_may_show_as_it_is_sent_elsewhere() {
     source.1.store(true, Ordering::Relaxed);
     player.seek(1.0);
     assert_eq!(told.next_of(), (1, PlayerEvent::Duration(5.0)));
-    assert_eq!(told.next_of(), (1, PlayerEvent::Sought));
+    until_enough(&told, 1);
     assert_eq!(player.position(TimeTicks::now()), 1.0);
+}
+
+/// What nobody knows the length of, or a file, and of which what is before
+/// `gone` is gone.
+struct Station {
+    bytes: Arc<Slow>,
+    is_file: bool,
+    gone: AtomicU64,
+}
+
+impl Station {
+    fn new(bytes: Vec<u8>) -> Arc<Self> {
+        Arc::new(Self {
+            bytes: Slow::whole(bytes),
+            is_file: false,
+            gone: AtomicU64::new(0),
+        })
+    }
+
+    fn lets_go_before(&self, byte: u64) {
+        self.gone.store(byte, Ordering::Relaxed);
+    }
+}
+
+impl DataSource for Station {
+    fn read(&self, position: u64, buffer: &mut [u8]) -> Result<usize, ReadError> {
+        assert!(position >= self.kept_from(), "{position} is gone");
+        self.bytes.read(position, buffer)
+    }
+
+    fn available(&self, position: u64) -> u64 {
+        position
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.bytes.byte_len().filter(|_| self.is_file)
+    }
+
+    fn kept_from(&self) -> u64 {
+        self.gone.load(Ordering::Relaxed)
+    }
+
+    fn can_jump(&self) -> Jumps {
+        Jumps::No
+    }
+
+    fn interrupt(&self, interrupted: bool) {
+        self.bytes.interrupt(interrupted);
+    }
+
+    fn abort(&self) {
+        self.bytes.abort();
+    }
+}
+
+#[test]
+fn of_a_station_it_goes_back_as_far_as_is_there() {
+    // 78 s of 320 kbit/s.
+    let bytes = CD.stream(&mut Random(1), 3_000, |_| 14).concat();
+    let all = decode(File::new(bytes.clone())).unwrap();
+    let byte_rate = 40_000.0;
+    let station = Station::new(bytes);
+    let (player, speaker, told) = player(station.clone());
+    assert_eq!(told.next(), PlayerEvent::Metadata { duration: None });
+    told.until(Ready::Enough);
+    player.play();
+    for _ in 0..60 {
+        ask_when_there(&speaker, 0, 44_100);
+    }
+    let (from, mut to) = player.reach().unwrap();
+    assert!(from == 0.0 && (60.0..64.0).contains(&to), "{from} to {to}");
+
+    let mut seeks = 0;
+    for gone in [1_u64 << 20, 1 << 21] {
+        station.lets_go_before(gone);
+        let (from, reached) = player.reach().unwrap();
+        // A few seconds are left out, as more may go meanwhile.
+        let gone = gone as f64 / byte_rate;
+        assert!((gone + 5.0..gone + 8.0).contains(&from), "{from}, {gone}");
+        assert!(reached >= to, "it is known though it was gone back from");
+        to = reached;
+        // What is there is where it is read, at the last.
+        for to in [from, reached, from, reached] {
+            player.seek(to);
+            seeks += 1;
+            until_sought(&told, seeks, Ready::Enough);
+            let (_, found) = ask_when_there(&speaker, seeks, 1_000);
+            let at = (to * 44_100.0).round() as usize * 2;
+            let expected = all.samples[at..][..2_000].iter();
+            let expected = expected.map(|sample| (sample * 32_768.0) as i32);
+            assert!(expected.eq(found), "{to}");
+            let still = player.reach().unwrap();
+            assert!(still.0 == from && still.1 >= reached, "{still:?}");
+        }
+    }
+    // There is less than those few seconds; and nothing.
+    let nearly_all = (to * byte_rate) as u64 - (3 << 16);
+    for gone in [nearly_all, 1 << 30] {
+        station.lets_go_before(gone);
+        assert_eq!(player.reach(), None, "{gone}");
+    }
+}
+
+/// Only an MP3's sound can be read from its middle on.
+#[test]
+fn of_a_station_of_another_format_it_goes_back_while_all_is_there() {
+    let station = Station::new(data("stereo.flac"));
+    let (player, _speaker, told) = player(station.clone());
+    told.until(Ready::Enough);
+    let (from, to) = player.reach().unwrap();
+    assert!(from == 0.0 && to >= 0.4, "{from} to {to}");
+    station.lets_go_before(1);
+    assert_eq!(player.reach(), None);
+}
+
+/// Of another file, what isn't there is asked for again.
+#[test]
+fn of_a_file_it_goes_back_to_what_is_gone() {
+    let file = Arc::new(Station {
+        bytes: Slow::whole(counting(RATE, 30_000)),
+        is_file: true,
+        gone: AtomicU64::new(0),
+    });
+    let (player, _speaker, told) = player(file.clone());
+    told.until(Ready::Enough);
+    file.lets_go_before(1);
+    assert_eq!(player.reach().unwrap().0, 0.0);
+}
+
+#[test]
+fn of_a_file_it_goes_back_to_its_start() {
+    let source = Slow::new(counting(RATE, 30_000), 0);
+    let (player, _speaker, told) = player(source.clone());
+    assert_eq!(player.reach(), None);
+    source.comes(HEADER + 2 * 10_000);
+    told.until(Ready::Enough);
+    let (from, to) = player.reach().unwrap();
+    assert!(from == 0.0 && (0.5..=1.25).contains(&to), "{from} to {to}");
+    source.fails(ReadError::Network);
+    player.play();
+    player.seek(moment(20_000.0));
+    told.until_event(PlayerEvent::Error(Error::Read(ReadError::Network)));
+    assert_eq!(player.reach(), None);
 }

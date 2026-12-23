@@ -253,8 +253,12 @@
 - `<audio>` 的檔案載入到一半，頁面才用 `<meta>` 加上不准它的 CSP 時，剩下的照樣去要。
 - `preload` 是 `metadata`（預設）的 `<audio>` 有了第一段聲音就說 `HAVE_ENOUGH_DATA`（等 `canplay` 才播的頁面才會播，Chromium 也這樣做）：網路很慢時，`play()` 之後要等一下才有聲音，這段時間沒有 `waiting` 事件。
 - DevTools 的 `Network.getResponseBody` 拿不到 `<audio>` 的檔案：邊下載邊播，沒有留下整份。
-- `<audio>` 不能跳到別的位置：`seekable` 是空的，檔案的長度知道之後設 `currentTime` 沒有作用（之前設的 `currentTime` 讀得回來，也不會從那裡開始播）；播完了再 `play()` 不會從頭播。
-- `HTMLMediaElement` 沒有 `controls`、`loading`（`loading=lazy` 的 `<audio>` 馬上載入）、`loop`、`playbackRate`、`defaultPlaybackRate`、`preservesPitch`、`fastSeek()`、`srcObject`、`textTracks`、`audioTracks`、`videoTracks`、`addTextTrack()`、`captureStream()`、`setSinkId()`、`mediaKeys`。有 `controls` 屬性的 `<audio>` 不藏起來，但是沒有控制列，是一個 inline 的框，裡面的替代內容照樣顯示。
+- `<audio>` 跳到 MP3 還沒讀過的地方時，位置是照檔案開頭的對照表或位元組的比例估的：變動位元率的可能差幾秒，沒有對照表的更多（讀過的地方是準的，往回跳聽到的是同一個聲音）。`fastSeek()` 和設 `currentTime` 一樣，沒有比較快也沒有比較不準。
+- 不知道總長度的 `<audio>`（伺服器和檔案都沒說，例如電台）超過 25 MiB、開頭已經丟掉之後，只有 MP3 能往回跳到還留著的部分；FLAC、Ogg 和 WAV 哪裡都不能跳，`seekable` 是空的。
+- 超過 25 MiB 的 `blob:` 只留著播放位置前後各 2 MiB：頁面 `revokeObjectURL()` 之後再跳到別的地方就是錯誤（`MEDIA_ERR_NETWORK`）。
+- `<audio>` 暫停時跳到最後，`ended` 是 true，但是不發 `ended` 事件，和 Chrome 一樣（HTML 和 Firefox 會發）。
+- `<audio>` 的網址裡的 `#t=`（Media Fragments）沒有作用，從頭開始播。
+- `HTMLMediaElement` 沒有 `controls`、`loading`（`loading=lazy` 的 `<audio>` 馬上載入）、`loop`、`playbackRate`、`defaultPlaybackRate`、`preservesPitch`、`srcObject`、`textTracks`、`audioTracks`、`videoTracks`、`addTextTrack()`、`captureStream()`、`setSinkId()`、`mediaKeys`。有 `controls` 屬性的 `<audio>` 不藏起來，但是沒有控制列，是一個 inline 的框，裡面的替代內容照樣顯示。
 - `<audio>` 的成員只給 JS：`dom_wasm` 的 WIT 只有它的型別。
 
 ## Paint 和 raster

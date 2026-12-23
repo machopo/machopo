@@ -571,6 +571,7 @@ fn a_file_of_some_length_is_kept_as_a_whole() {
         let budget = Arc::new(Budget::new(MAX_KEPT));
         let page = read_through(whole, says_len, &budget);
         assert_eq!(page.parts(), [(0, whole)]);
+        assert_eq!(page.download.kept_from(), 0);
         assert_eq!(budget.used(), whole);
         drop(page);
         assert_eq!(budget.used(), 0);
@@ -578,7 +579,9 @@ fn a_file_of_some_length_is_kept_as_a_whole() {
         // Of a longer one, what is around the place where it is read.
         let len = whole + 1;
         let page = read_through(len, says_len, &budget);
-        assert_eq!(page.parts(), [(len - 1 - 4 * MIB + BLOCK, len)]);
+        let from = len - 1 - 4 * MIB + BLOCK;
+        assert_eq!(page.parts(), [(from, len)]);
+        assert_eq!(page.download.kept_from(), from);
         assert_eq!(budget.used(), 0);
     }
 }

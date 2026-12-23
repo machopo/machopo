@@ -163,6 +163,12 @@ impl FileCache {
         }
     }
 
+    /// Where the first part of the file starts that is there.
+    pub(crate) fn first(&self) -> u64 {
+        let block = self.blocks.keys().next();
+        block.map_or(0, |block| block.saturating_mul(BLOCK))
+    }
+
     /// The parts of the file that are there, in order.
     pub(crate) fn parts(&self) -> Vec<Range<u64>> {
         let mut parts: Vec<Range<u64>> = Vec::new();

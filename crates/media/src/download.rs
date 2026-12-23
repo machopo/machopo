@@ -427,6 +427,10 @@ impl DataSource for Download {
         self.lock().info.len
     }
 
+    fn kept_from(&self) -> u64 {
+        self.lock().cache.first()
+    }
+
     fn can_jump(&self) -> Jumps {
         let state = self.lock();
         match state.ranges {

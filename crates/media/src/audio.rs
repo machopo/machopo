@@ -105,6 +105,12 @@ pub trait Demuxer: Send {
     /// [reset](AudioDecoder::reset) has all from `to` on as it is. If the track
     /// ends before that, there may be some of its end, or none.
     fn seek(&mut self, to: u64) -> Result<Sought, Error>;
+
+    /// The next packet's first frame, and the byte of the file where it is; none
+    /// if a seek back to it needs the start of the file too.
+    fn place(&self) -> Option<(u64, u64)> {
+        None
+    }
 }
 
 /// Decodes a track (Chromium's `media::AudioDecoder`).

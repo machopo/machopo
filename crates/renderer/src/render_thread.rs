@@ -7722,7 +7722,7 @@ mod tests {
             let scheduler = thread.thread.scheduler.clone();
             // Its loader is none, in this test: the request fails here.
             let mut events = Vec::new();
-            while !matches!(events.last(), Some(MediaEvent::Player(_))) {
+            while !matches!(events.last(), Some(MediaEvent::Player(..))) {
                 let task = scheduler.next(TaskQueues::ALL, None).unwrap();
                 if let MainThreadTask::Media { player: 7, event } = task {
                     events.push(event);
@@ -7731,7 +7731,7 @@ mod tests {
             }
             assert_eq!(events[0], MediaEvent::Wanted);
             let network = media::Error::Read(media::ReadError::Network);
-            let failed = MediaEvent::Player(media::PlayerEvent::Error(network));
+            let failed = MediaEvent::Player(0, media::PlayerEvent::Error(network));
             assert_eq!(events.last(), Some(&failed));
             let players = &thread.thread.media_players;
             assert_eq!(players.of(7).is_some(), goes, "it is of another request");

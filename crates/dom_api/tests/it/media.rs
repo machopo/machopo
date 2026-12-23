@@ -66,8 +66,14 @@ impl MediaPlayer for Player {
     fn pause(&self) {}
     fn set_volume(&self, _: f64) {}
     fn set_preload(&self, _: MediaPreload) {}
+    fn seek(&self, to: f64) {
+        self.0.set(to);
+    }
     fn position(&self) -> f64 {
         self.0.get()
+    }
+    fn seekable(&self) -> Option<(f64, f64)> {
+        Some((0.5, 4.0))
     }
     fn buffered(&self) -> Vec<(f64, f64)> {
         vec![(0.0, 1.5), (2.0, 4.0)]
@@ -601,7 +607,7 @@ fn members() {
     assert_eq!(page.string("currentSrc"), "https://example.test/dir/a.wav");
     assert!(matches!(page.get("duration"), Ret::F64(4.0)));
     assert_eq!(page.ranges("buffered"), [(0.0, 1.5), (2.0, 4.0)]);
-    assert!(page.ranges("seekable").is_empty());
+    assert_eq!(page.ranges("seekable"), [(0.5, 4.0)]);
     assert!(page.ranges("played").is_empty());
     page.play(1);
     assert!(matches!(page.get("paused"), Ret::Bool(false)));
@@ -612,6 +618,19 @@ fn members() {
     let audio = page.audio.clone();
     method(&mut page.dom, &audio, "HTMLMediaElement", "pause", &[]).unwrap();
     assert!(matches!(page.get("paused"), Ret::Bool(true)));
+    set(
+        &mut page.dom,
+        &audio,
+        "HTMLMediaElement",
+        "currentTime",
+        Arg::Number(2.0),
+    )
+    .unwrap();
+    assert!(matches!(page.get("seeking"), Ret::Bool(true)));
+    assert!(matches!(page.get("currentTime"), Ret::F64(2.0)));
+    let to = [Arg::Number(3.0)];
+    method(&mut page.dom, &audio, "HTMLMediaElement", "fastSeek", &to).unwrap();
+    assert!(matches!(page.get("currentTime"), Ret::F64(3.0)));
     method(&mut page.dom, &audio, "HTMLMediaElement", "load", &[]).unwrap();
     assert!(matches!(page.get("networkState"), Ret::U32(3)));
 }

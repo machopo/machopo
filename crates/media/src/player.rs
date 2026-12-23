@@ -6,6 +6,7 @@
 //! decoded and says when it is heard. What they share is behind one lock, which
 //! none of them keeps while it waits for anything.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -17,6 +18,7 @@ use crate::audio::Sought;
 use crate::audio_clock::{AudioClock, duration_of, frames};
 use crate::audio_sink::{AudioEvent, AudioSink, AudioSinkFactory, AudioSource, Rendered};
 use crate::decoded_audio::DecodedAudio;
+use crate::file_cache::BLOCK;
 use crate::track_reader::{Read, Track, TrackReader};
 use crate::{DataSource, Error, MediaThreads};
 
@@ -58,10 +60,9 @@ pub enum PlayerEvent {
     Metadata { duration: Option<f64> },
     /// It has this many, as has turned out.
     Duration(f64),
-    /// It is where it was sent, and what it plays there is there, if it isn't
-    /// the end.
-    Sought,
     /// More is there than was, or it has run out while it played (`Current`).
+    /// Where it is sent there is none of it (`Metadata`), which isn't told: the
+    /// first of these after that says that it is there, or at the end.
     Ready(Ready),
     /// The last of it has come out at `at`, which may be a little later than
     /// now.
@@ -75,8 +76,7 @@ pub trait PlayerClient: Send + Sync {
     /// Called on any thread, in the order in which things happen, with the
     /// player's lock held: not to call the player back. It happened after
     /// `seeks` calls of [`Player::seek`]: if there have been more by now, how
-    /// much is there, that it was sought and that it ended are of where it was
-    /// before.
+    /// much is there and that it ended are of where it was before.
     fn event(&self, seeks: u32, event: PlayerEvent);
 }
 
@@ -96,7 +96,6 @@ impl Player {
             reader: Some(TrackReader::New(Arc::clone(&source))),
             seeks: 0,
             elsewhere: false,
-            seeking: false,
             about: false,
             working: false,
             closed: false,
@@ -107,6 +106,8 @@ impl Player {
             track: None,
             decoded: DecodedAudio::new(1),
             end: None,
+            reach: 0,
+            places: VecDeque::new(),
             given: 0,
             sink: None,
             sinks: 0,
@@ -187,7 +188,7 @@ impl Player {
         let to = (to * f64::from(state.rate())).max(0.0).min(end);
         let from = clamp_floor(to);
         state.seeks = state.seeks.wrapping_add(1);
-        (state.elsewhere, state.seeking) = (true, true);
+        state.elsewhere = true;
         // It may wait for what was to come next.
         self.0.source.interrupt(true);
         state.decoded.restart(from);
@@ -213,6 +214,17 @@ impl Player {
         self.0.start(&mut state);
         self.0.sought.notify_all();
         state.seeks
+    }
+
+    /// From where on it can be sent anywhere, and how far it has come, in
+    /// seconds; none before it is known what the file has, after an error, and
+    /// if it can't be sent anywhere.
+    pub fn reach(&self) -> Option<(f64, f64)> {
+        let state = self.0.lock();
+        state.track.filter(|_| !state.failed)?;
+        let from = state.back_to(&*self.0.source)?;
+        let in_seconds = |at| seconds(frames(at), state.rate());
+        Some((in_seconds(from), in_seconds(state.reach)))
     }
 
     /// Between 0 and 1.
@@ -274,8 +286,6 @@ struct State {
     seeks: u32,
     /// The reader has yet to go there, whatever it reads until then.
     elsewhere: bool,
-    /// What it plays there isn't there yet.
-    seeking: bool,
     /// The file doesn't say where it is by now: about there.
     about: bool,
     /// It has a `Media` thread, or waits for one.
@@ -293,6 +303,11 @@ struct State {
     decoded: DecodedAudio,
     /// The track's end, once it is decoded.
     end: Option<u64>,
+    /// The last frame that ever was.
+    reach: u64,
+    /// Frames, and the bytes of the file where they are: a block of it apart,
+    /// for as long as they are there. For a file whose length isn't known.
+    places: VecDeque<(u64, u64)>,
     /// The next frame to give to the sink.
     given: u64,
 
@@ -368,6 +383,35 @@ impl State {
             self.heard = self.heard.max(clock.frames_at(now).min(frames(most)));
         }
         self.heard
+    }
+
+    /// The first frame that it can go back to, if there is one. Of a file whose
+    /// length isn't known, what is let go of doesn't come again.
+    fn back_to(&self, source: &dyn DataSource) -> Option<u64> {
+        let kept = source.kept_from();
+        if source.byte_len().is_some() || kept == 0 {
+            return Some(0);
+        }
+        // More of it may go until it is read there.
+        let safe = kept.saturating_add(2 * BLOCK);
+        let (frame, _) = self.places.iter().find(|(_, byte)| *byte >= safe)?;
+        // A demuxer goes a bit further back, so that the decoder has something
+        // to start with.
+        let from = frame.saturating_add(self.frames_in(Duration::from_secs(2)));
+        (from <= self.reach).then_some(from)
+    }
+
+    /// Frame `frame` is at `byte` of the file.
+    fn is_at(&mut self, (frame, byte): (u64, u64), source: &dyn DataSource) {
+        let last = self.places.back().map(|(_, byte)| *byte);
+        if last.is_some_and(|last| byte < last.saturating_add(BLOCK)) {
+            return;
+        }
+        self.places.push_back((frame, byte));
+        let kept = source.kept_from();
+        while self.places.front().is_some_and(|(_, byte)| *byte < kept) {
+            self.places.pop_front();
+        }
     }
 
     /// Its sound is over for now: what comes next is from `from`.
@@ -447,10 +491,6 @@ impl Shared {
         let all = state.end.is_some();
         if all || ahead >= state.frames_in(START) {
             state.hold = false;
-        }
-        if state.seeking && (all || ahead > 0) {
-            state.seeking = false;
-            self.tell(state, PlayerEvent::Sought);
         }
         // All that is to be there before it plays is enough, though it be no
         // more than its first sound: a page may wait for that to have it play
@@ -569,6 +609,7 @@ impl Shared {
             } else {
                 reader.read(from)
             };
+            let place = reader.place();
             state = self.lock();
             if state.closed {
                 return;
@@ -578,6 +619,9 @@ impl Shared {
                 continue;
             }
             self.took(&mut state, read);
+            if let Some(place) = place {
+                state.is_at(place, &*self.source);
+            }
             if state.waited_for && !state.hold {
                 state.waited_for = false;
                 let sink = state.sink.as_ref().map(|sink| Arc::clone(&sink.sink));
@@ -615,6 +659,7 @@ impl Shared {
                 let heard = clamp_floor(state.position(TimeTicks::now()));
                 state.decoded.forget_before(heard);
                 state.decoded.push(samples);
+                state.reach = state.reach.max(state.decoded.end());
             }
             Ok(Read::End(shown)) => {
                 let end = state.decoded.end();

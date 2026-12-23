@@ -25,7 +25,7 @@
 | 3b `media`：自己拆 MP3，和 Symphonia 逐個 packet 比對；拆檔案的跳 | 完成 | 2026-12-23 |
 | 3c `media`：player 的跳；FLAC、Ogg Vorbis | 完成 | 2026-12-23 |
 | 3d 請求：快取、停下來和用 `Range` 接下去、同一個檔案的檢查 | 完成 | 2026-12-23 |
-| 3e 元素：`currentTime`、`fastSeek()`、`seekable`、`buffered`、`seeking` 和 `seeked` | | |
+| 3e 元素：`currentTime`、`fastSeek()`、`seekable`、`buffered`、`seeking` 和 `seeked` | 完成 | 2026-12-23 |
 | 3f `loop`，無縫 | | |
 | 3g WPT、情境、整段的檢查 | | |
 | 4 控制列和速度 | | |
@@ -42,6 +42,7 @@
 | FLAC、Ogg：解出來的和 `ffmpeg` 一樣；拖到每一種位置；接在一起的、有兩條聲音的、對照表是錯的、讀到一半被打斷的 | `cargo test -p media --test it -- flac ogg broken` |
 | 下載：留多少、停下來、從中間接下去、沒有 `Range` 或不知道長度的伺服器、斷線、檔案換了、轉址到別的地方 | `cargo test -p media --test it download`；`cargo test -p renderer --lib -- media`；`cargo test -p browser --test it -- audio_element` |
 | player 的跳：暫停中、播放中、沒有人聽得到時、還在等資料時、連跳好幾次、跳到最後、估的位置 | `cargo test -p media --test it player_seek` |
+| 元素的拖曳：事件和狀態照 Chrome 的順序；檔案的資訊還沒來時設的、連設好幾次、拖到最後、播完再播、拖曳中斷線；`seekable`、`played`；不知道長度的檔案 | `cargo test -p dom --test it -- media`；`cargo test -p dom_api --test it -- media`；`cargo test -p renderer --lib -- media_player`；`cargo test -p browser --test it -- where_a_page_sends_its_sound`；`python3 scripts/test.py scenarios audio` |
 | MP3：和 Symphonia 拆的一樣；拖曳到讀過的地方是準的，沒讀過的估得多準；WAV 的拖曳 | `cargo test -p media --test it -- mp3 wav broken`；`cargo test -p media --lib` |
 | player：播、暫停、接著播、聲音不夠時等、播完、沒有人聽得到、排隊和上限、關掉時全部放手 | `cargo test -p media --test it player`；`cargo test -p media --lib` |
 | 請求：`Sec-Fetch-Dest: audio`、不壓縮、轉址升級成 `https:`、問 `media-src`、網址裡的帳號密碼、DevTools 的類型 | `cargo test -p net -p site -p protocol`；`cargo test -p browser --lib -- credentials`；`cargo test -p renderer --lib -- network_agent` |
@@ -629,3 +630,27 @@ server 說得比較少時，600 秒的固定位元率的 MP3（沒有 Xing），
   沒有對照表的 FLAC 和 Ogg 是用二分法找的，每找一次就是一個請求；`flac` 編出來的檔案預設有對照表。
 - **WPT**：`html/semantics/embedded-content/media-elements`、`content-security-policy/media-src`、`mimesniff/media`、`fetch/range`、`fetch/metadata` 照預期，除了和影音無關、本來就會失敗的一個（`fetch/metadata/generated/element-img.https.sub.html` 的 HTTPS downgrade-upgrade）。
 - **mutation test**：142 個，第一輪沒抓到 19 個：16 個補了測試之後抓到；一個是多餘的程式（回應結束說了兩次時留第一次的，其實只說一次），改簡單了；兩個是等價的，記在 `docs/test-gaps.md`。
+
+### 3e 元素的拖曳
+
+2026-12-23，Linux。
+
+- `cargo test` 都過：`media`（14+152）、`dom`（41+453）、`dom_api`（87+290）、`dom_js`（11+1069+1）、`renderer --lib`（413）、`browser`（381+500）；`scenarios audio`。clippy 在 Linux 上，`media` 的也在 Windows 和 macOS 的 target 上。
+- **Chrome 和 Firefox 的事件順序**：Chrome for Testing 152.0.7977.82 和 Firefox，headless，2 秒的 WAV。machopo 照 Chrome 的，`dom` 的測試就是這張表。
+
+  | 做什麼 | Chrome 發的事件 |
+  | --- | --- |
+  | 暫停時跳到 1 秒（或跳到現在的位置） | `seeking`、`timeupdate`、`seeked`、`canplay`、`canplaythrough` |
+  | 暫停時跳到最後 | 一樣；`ended` 變成 true，但是不發 `ended` |
+  | 接著 `play()` | `seeking`、`play`、`waiting`、`timeupdate`、`seeked`、`canplay`、`playing`、`canplaythrough`，從 0 開始 |
+  | 播放中跳到 1 秒 | `seeking`、`waiting`、`timeupdate`、`seeked`、`canplay`、`playing`、`canplaythrough` |
+  | 播放中連跳兩次 | `seeking`、`waiting`、`seeking`、`timeupdate`、`seeked`、`canplay`、`playing`、`canplaythrough` |
+  | 播放中跳了馬上暫停 | `seeking`、`waiting`、`timeupdate`、`pause`、`timeupdate`、`seeked`、`canplay`、`canplaythrough` |
+  | 播放中跳到最後 | `seeking`、`waiting`、`timeupdate`、`seeked`、`canplay`、`playing`、`canplaythrough`、`timeupdate`、`pause`、`ended` |
+  | 檔案的資訊還沒來時設 | `durationchange`、`loadedmetadata`、`seeking`、`timeupdate`、`seeked`、`loadeddata`、`canplay`、`canplaythrough` |
+
+  設完馬上讀：`currentTime` 是新的位置、`seeking` 是 true、`readyState` 是 1。Firefox 不同的地方：`readyState` 晚一點才降、暫停時跳到最後也發 `ended`、有 `fastSeek()`（Chrome 沒有）。
+- **player 的「跳到了」拿掉了**：跳了之後第一個 `Ready` 就是到了，兩件事說的是同一件。
+- **WPT**：`html/semantics/embedded-content/media-elements`、`content-security-policy/media-src` 和 `fetch/range` 照預期，沒有新的過。`seeking/`、`offsets-into-the-media-resource/`、`played-loop.html`、`loop-from-ended.tentative.html` 和 `play-in-detached-document.html` 用的都是 `<video>`，過不了（9 個裡只過了不必播的 `duration.html`）。它們查的事（跳到現在的位置、`Number.MAX_VALUE`、負的、檔案的資訊來之前設）在 `dom` 的測試裡用 `<audio>` 查。
+- **`dom_js` 的 `however_it_is_made` 從 3c 起就是壞的**：它拿 `audio/ogg` 當播不了的類型，Ogg 播得了之後沒有跟著改；3c 時沒有跑 `dom_js` 的測試。改成一個沒有的類型。
+- **mutation test**：92 個，第一輪沒抓到 17 個：7 個弄壞的是多餘的程式，拿掉了（正在跳的時候另外算位置、已經做過的檢查）；7 個補了測試之後抓到；3 個是等價的，記在 `docs/test-gaps.md`。

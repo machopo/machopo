@@ -45,7 +45,8 @@ const KEEPS_CONNECTION: Duration = Duration::from_secs(15);
 /// element.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum MediaEvent {
-    Player(PlayerEvent),
+    /// After it was sent elsewhere so many times.
+    Player(u32, PlayerEvent),
     /// Whether more of the file is being downloaded: it isn't if there is
     /// enough for now, or it is all there.
     Loading(bool),
@@ -125,6 +126,7 @@ impl MediaPlayers {
             playing: Cell::new(false),
             played: Cell::new(false),
             rests: Cell::new(0),
+            seeks: Cell::new(0),
             started: RefCell::new(None),
             head: RefCell::new(None),
             opaque: Cell::new(false),
@@ -210,6 +212,8 @@ pub(super) struct ElementPlayer {
     played: Cell<bool>,
     /// How often there was enough of the file while it didn't play.
     rests: Cell<u32>,
+    /// How often it was sent elsewhere.
+    seeks: Cell<u32>,
     /// Once its response has come.
     started: RefCell<Option<Started>>,
     /// Kept for DevTools.
@@ -409,18 +413,24 @@ impl ElementPlayer {
     pub(super) fn events(&self, event: MediaEvent) -> Vec<MediaPlayerEvent> {
         let mut events = Vec::new();
         match event {
-            MediaEvent::Player(PlayerEvent::Metadata { duration }) => {
+            // Of where it was before.
+            MediaEvent::Player(seeks, PlayerEvent::Ready(_) | PlayerEvent::Ended { .. })
+                if seeks != self.seeks.get() =>
+            {
+                return events;
+            }
+            MediaEvent::Player(_, PlayerEvent::Metadata { duration }) => {
                 // Of a file that may go on for ever, for all that is known.
                 let duration = duration.unwrap_or(f64::INFINITY);
                 self.duration.set(duration);
                 self.ready.set(Some(Ready::Metadata));
                 events.push(MediaPlayerEvent::Metadata { duration });
             }
-            MediaEvent::Player(PlayerEvent::Duration(duration)) => {
+            MediaEvent::Player(_, PlayerEvent::Duration(duration)) => {
                 self.duration.set(duration);
                 events.push(MediaPlayerEvent::Duration(duration));
             }
-            MediaEvent::Player(PlayerEvent::Ready(ready)) => {
+            MediaEvent::Player(_, PlayerEvent::Ready(ready)) => {
                 self.ready.set(Some(ready));
                 events.push(MediaPlayerEvent::Ready(match ready {
                     Ready::Metadata => MediaReadyState::Metadata,
@@ -429,10 +439,10 @@ impl ElementPlayer {
                     Ready::Enough => MediaReadyState::EnoughData,
                 }));
             }
-            // No element sends its player anywhere yet.
-            MediaEvent::Player(PlayerEvent::Sought) => {}
-            MediaEvent::Player(PlayerEvent::Ended { .. }) => events.push(MediaPlayerEvent::Ended),
-            MediaEvent::Player(PlayerEvent::Error(error)) => {
+            MediaEvent::Player(_, PlayerEvent::Ended { .. }) => {
+                events.push(MediaPlayerEvent::Ended)
+            }
+            MediaEvent::Player(_, PlayerEvent::Error(error)) => {
                 events.push(MediaPlayerEvent::Failed(self.failure(error)));
                 // It stays where it is.
                 if let Some(started) = &*self.started.borrow() {
@@ -531,6 +541,13 @@ impl dom::MediaPlayer for Handle {
         }
     }
 
+    fn seek(&self, to: f64) {
+        if let Some(started) = &*self.player.started.borrow() {
+            self.player.seeks.set(started.player.seek(to));
+            self.player.ready.set(Some(Ready::Metadata));
+        }
+    }
+
     fn position(&self) -> f64 {
         self.player
             .started
@@ -539,19 +556,33 @@ impl dom::MediaPlayer for Handle {
             .map_or(0.0, |started| started.player.position(TimeTicks::now()))
     }
 
+    /// Up to its end, or, if nobody knows where that is, to where it has come.
+    fn seekable(&self) -> Option<(f64, f64)> {
+        let duration = self.player.duration.get();
+        let started = self.player.started.borrow();
+        let (from, to) = started.as_ref()?.player.reach()?;
+        Some((from, if duration.is_finite() { duration } else { to }))
+    }
+
     /// The parts of the file that are there, each taken for the same part of its
-    /// time (Chromium's `BufferedDataSourceHostImpl`).
+    /// time (Chromium's `BufferedDataSourceHostImpl`). Of one whose length isn't
+    /// known, what it can go back to.
     fn buffered(&self) -> Vec<(f64, f64)> {
         let duration = self.player.duration.get();
         let started = self.player.started.borrow();
-        let Some(download) = started.as_ref().map(|started| &started.download) else {
+        let Some(Started { player, download }) = &*started else {
             return Vec::new();
         };
-        let len = download.byte_len().filter(|_| duration.is_finite());
-        let time = |byte: u64| Some(byte as f64 / len? as f64 * duration);
+        let Some(len) = download.byte_len() else {
+            return player.reach().into_iter().collect();
+        };
+        if !duration.is_finite() {
+            return Vec::new();
+        }
+        let time = |byte: u64| byte as f64 / len as f64 * duration;
         let parts = download.parts().into_iter();
         parts
-            .filter_map(|part| Some((time(part.start)?, time(part.end)?)))
+            .map(|part| (time(part.start), time(part.end)))
             .collect()
     }
 
@@ -695,8 +726,8 @@ impl Teller {
 }
 
 impl PlayerClient for Teller {
-    fn event(&self, _seeks: u32, event: PlayerEvent) {
-        let told = MediaEvent::Player(event);
+    fn event(&self, seeks: u32, event: PlayerEvent) {
+        let told = MediaEvent::Player(seeks, event);
         let PlayerEvent::Ended { at } = event else {
             self.tell(told);
             return;
@@ -951,7 +982,7 @@ mod tests {
         let handle = main.player(1, MediaPreload::Auto);
         let producer = main.respond_all(1, RATE);
         let player = main.players.of(1).unwrap();
-        let events = |event| player.events(MediaEvent::Player(event));
+        let events = |event| player.events(MediaEvent::Player(0, event));
         let duration = f64::INFINITY;
         assert_eq!(
             events(PlayerEvent::Metadata { duration: None }),
@@ -988,7 +1019,7 @@ mod tests {
             let main = Main::new();
             let _handle = main.player(1, MediaPreload::Auto);
             let player = main.players.of(1).unwrap();
-            let events = |event| player.events(MediaEvent::Player(event));
+            let events = |event| player.events(MediaEvent::Player(0, event));
             if known {
                 let duration = Some(1.0);
                 assert_eq!(events(PlayerEvent::Metadata { duration }).len(), 1);
@@ -1004,8 +1035,8 @@ mod tests {
     #[test]
     fn no_more_loads_is_told_after_what_there_is() {
         let duration = Some(1.0);
-        let metadata = MediaEvent::Player(PlayerEvent::Metadata { duration });
-        let event = |ready| MediaEvent::Player(PlayerEvent::Ready(ready));
+        let metadata = MediaEvent::Player(0, PlayerEvent::Metadata { duration });
+        let event = |ready| MediaEvent::Player(0, PlayerEvent::Ready(ready));
         let nothing_more = MediaPlayerEvent::Loading(false);
         let main = Main::new();
         let _handle = main.player(1, MediaPreload::Auto);
@@ -1060,7 +1091,7 @@ mod tests {
         while !ended {
             let (event, told) = main.next();
             ended = told == [MediaPlayerEvent::Ended];
-            if let MediaEvent::Player(PlayerEvent::Ended { at }) = event {
+            if let MediaEvent::Player(_, PlayerEvent::Ended { at }) = event {
                 assert!(TimeTicks::now() >= at, "not before it has ended");
             }
         }
@@ -1089,7 +1120,7 @@ mod tests {
         PlayerClient::event(&teller, 0, PlayerEvent::Ended { at });
         let (event, told) = main.next();
         assert!(TimeTicks::now() >= at);
-        assert_eq!(event, MediaEvent::Player(PlayerEvent::Ended { at }));
+        assert_eq!(event, MediaEvent::Player(0, PlayerEvent::Ended { at }));
         assert_eq!(told, [MediaPlayerEvent::Ended]);
     }
 
@@ -1213,6 +1244,103 @@ mod tests {
         assert_eq!(handle.buffered(), [(0.0, 1.0)]);
         std::thread::sleep(Duration::from_millis(5));
         assert_eq!(handle.position(), position);
+    }
+
+    /// What there was of it before is of no interest by then.
+    #[test]
+    fn it_is_told_of_where_it_was_sent_last() {
+        for preload in [MediaPreload::Metadata, MediaPreload::Auto] {
+            it_is_sent(preload);
+        }
+    }
+
+    fn it_is_sent(preload: MediaPreload) {
+        let main = Main::new();
+        let handle = main.player(1, preload);
+        assert_eq!(handle.seekable(), None);
+        // There is nothing yet that could be sent anywhere.
+        handle.seek(1.0);
+        let _file = main.respond_all(1, 4 * RATE);
+        main.until(&ready(MediaReadyState::EnoughData));
+        assert_eq!(handle.position(), 0.0);
+        assert_eq!(handle.seekable(), Some((0.0, 4.0)));
+        let player = main.players.of(1).unwrap();
+        let events = |seeks, event| player.events(MediaEvent::Player(seeks, event));
+        let at = TimeTicks::now();
+        player.events(MediaEvent::Loading(true));
+        handle.seek(3.0);
+        assert_eq!(handle.position(), 3.0);
+        assert_eq!(events(0, PlayerEvent::Ready(Ready::Enough)), []);
+        assert_eq!(events(0, PlayerEvent::Ended { at }), []);
+        // Nor that no more comes, before there is something.
+        assert_eq!(player.events(MediaEvent::Loading(false)), []);
+        // But how long it is.
+        assert_eq!(
+            events(0, PlayerEvent::Duration(5.0)),
+            [MediaPlayerEvent::Duration(5.0)]
+        );
+        assert_eq!(handle.seekable(), Some((0.0, 5.0)));
+        assert_eq!(
+            events(1, PlayerEvent::Ended { at }),
+            [MediaPlayerEvent::Ended]
+        );
+        main.until(&ready(MediaReadyState::EnoughData));
+        handle.play();
+        main.until(&MediaPlayerEvent::Ended);
+        assert_eq!(handle.position(), 4.0);
+    }
+
+    /// As a station: it may go on for ever.
+    #[test]
+    fn a_file_of_which_nobody_knows_how_long_it_is() {
+        let main = Main::new();
+        let handle = main.player(1, MediaPreload::Auto);
+        let file = include_bytes!("../../../media/tests/data/no-xing.mp3").repeat(4);
+        let mut producer = main.respond(1, file.clone(), None);
+        let duration = f64::INFINITY;
+        let told = main.until(&ready(MediaReadyState::EnoughData));
+        assert_eq!(told[0], MediaPlayerEvent::Metadata { duration });
+        // It isn't decoded much further than it is to play.
+        let (from, to) = handle.seekable().unwrap();
+        assert!(from == 0.0 && (0.5..1.5).contains(&to), "{to}");
+        assert_eq!(handle.buffered().len(), 1);
+        assert_eq!(handle.buffered()[0].0, 0.0);
+        handle.seek(to);
+        main.until(&ready(MediaReadyState::EnoughData));
+        assert!(handle.seekable().unwrap().1 > to);
+
+        // What it has let go of is gone.
+        let more = file.repeat((4 << 20) / file.len());
+        let mut to = to;
+        for _ in 0..7 {
+            producer.try_write(more.clone().into()).unwrap();
+            // It is 64 kbit/s.
+            to += (more.len() / 8_000) as f64;
+            handle.seek(to);
+            main.until(&ready(MediaReadyState::EnoughData));
+        }
+        // It knows its way only where it hasn't jumped.
+        for _ in 0..8 {
+            to += 0.4;
+            handle.seek(to);
+            main.until(&ready(MediaReadyState::EnoughData));
+        }
+        let (from, reached) = handle.seekable().unwrap();
+        assert!((to - 3.0..to).contains(&from) && reached > to, "{from}");
+        assert_eq!(handle.buffered(), [(from, reached)]);
+
+        // Until it has ended.
+        drop(producer);
+        main.players.of(1).unwrap().respond_end(true);
+        handle.seek(to + 3.5);
+        handle.play();
+        let told = main.until(&MediaPlayerEvent::Ended);
+        let [.., MediaPlayerEvent::Duration(duration), _] = told[..] else {
+            panic!("{told:?}");
+        };
+        assert!(duration > to);
+        assert_eq!(handle.seekable().unwrap().1, duration);
+        assert_eq!(handle.buffered()[0].1, duration);
     }
 
     // --- Its requests -------------------------------------------------------

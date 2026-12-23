@@ -18,6 +18,12 @@ pub trait DataSource: Send + Sync {
     /// How long the file is, if that is known before it has all come.
     fn byte_len(&self) -> Option<u64>;
 
+    /// Where what there is starts, of a file whose length isn't known: what was
+    /// before it doesn't come again.
+    fn kept_from(&self) -> u64 {
+        0
+    }
+
     /// Whether what is far on in the file may be read next, without all that is
     /// before it having to come first, or not for long.
     fn can_jump(&self) -> Jumps;

@@ -72,8 +72,13 @@ pub trait MediaPlayer {
     /// Between 0 and 1.
     fn set_volume(&self, volume: f64);
     fn set_preload(&self, preload: MediaPreload);
+    /// Goes on from `to`, in seconds, which is `seekable`. None of the file is
+    /// there to play till a `MediaPlayerEvent::Ready` says so.
+    fn seek(&self, to: f64);
     /// Where it is, in seconds.
     fn position(&self) -> f64;
+    /// Where it can be sent, in seconds: from and to; none if it can't.
+    fn seekable(&self) -> Option<(f64, f64)>;
     /// Which parts are there, in seconds, in order.
     fn buffered(&self) -> Vec<(f64, f64)>;
     /// Whether any of the file came since this was last asked.
@@ -230,6 +235,10 @@ struct MediaState {
     playing: bool,
     /// It came to its end.
     at_end: bool,
+    /// HTML's `seeking`: it was sent to `sought`, and nothing is there yet.
+    seeking: bool,
+    /// Where it was last sent, or the start (Blink's `last_seek_time_`).
+    sought: f64,
     /// NaN if it isn't known.
     duration: f64,
     /// HTML's "official playback position", the same till script is done:
@@ -238,8 +247,8 @@ struct MediaState {
     position_stale: bool,
     /// HTML's "default playback start position".
     start: f64,
-    /// How far it was played, from the start.
-    played: f64,
+    /// What was played before it was last sent elsewhere or stopped, in order.
+    played: Vec<TimeRange>,
     volume: f64,
     /// Whether script muted it: none if the `muted` attribute tells.
     muted: Option<bool>,
@@ -279,11 +288,13 @@ impl Default for MediaState {
             paused: true,
             playing: false,
             at_end: false,
+            seeking: false,
+            sought: 0.0,
             duration: f64::NAN,
             position: 0.0,
             position_stale: true,
             start: 0.0,
-            played: 0.0,
+            played: Vec::new(),
             volume: 1.0,
             muted: None,
             fired_loaded_data: false,
@@ -509,12 +520,27 @@ impl<'gc> Cx<'_, 'gc> {
     /// `currentTime` set.
     pub fn set_media_current_time(&self, element: NodeRef<'gc>, time: f64) {
         self.with_media(element, |media| {
-            // Nowhere can be gone to in a file that is there: `seekable` is
-            // empty, and seeking then does nothing.
             if media.state.ready == MediaReadyState::Nothing {
                 media.state.start = time;
+            } else {
+                media.seek(time);
             }
         });
+    }
+
+    /// `fastSeek()`: nowhere before it is known what the file has. It goes
+    /// there as `currentTime` does, as that is as fast.
+    pub fn fast_seek_media(&self, element: NodeRef<'gc>, time: f64) {
+        self.with_media(element, |media| media.seek(time));
+    }
+
+    pub fn media_seeking(&self, element: NodeRef<'gc>) -> bool {
+        self.read_media(element, |state| state.seeking)
+    }
+
+    /// Which parts can be gone to, in seconds.
+    pub fn media_seekable(&self, element: NodeRef<'gc>) -> Vec<(f64, f64)> {
+        self.read_media(element, |state| state.seekable().into_iter().collect())
     }
 
     /// Which parts are there, in seconds.
@@ -536,12 +562,7 @@ impl<'gc> Cx<'_, 'gc> {
             if media.state.playing {
                 media.note_played();
             }
-            let played = media.state.played;
-            if played > 0.0 {
-                vec![(0.0, played)]
-            } else {
-                Vec::new()
-            }
+            media.state.played.clone()
         })
     }
 
@@ -967,6 +988,26 @@ impl MediaState {
                 .map_or(self.position, |player| player.position())
         }
     }
+
+    fn seekable(&self) -> Option<TimeRange> {
+        let player = self.player.as_ref()?;
+        player
+            .seekable()
+            .filter(|_| self.ready != MediaReadyState::Nothing)
+    }
+}
+
+/// Adds `from` to `to` to `ranges`, which stay in order and apart.
+fn add_range(ranges: &mut Vec<TimeRange>, (mut from, mut to): TimeRange) {
+    ranges.retain(|range| {
+        let apart = range.1 < from || to < range.0;
+        if !apart {
+            (from, to) = (from.min(range.0), to.max(range.1));
+        }
+        apart
+    });
+    let after = ranges.partition_point(|range| range.0 < from);
+    ranges.insert(after, (from, to));
 }
 
 impl<'gc> Media<'_, '_, 'gc> {
@@ -989,6 +1030,7 @@ impl<'gc> Media<'_, '_, 'gc> {
     fn pending_activity(&self) -> bool {
         self.data.delaying.get(self.cx.gc).is_some()
             || self.state.network == MediaNetworkState::Loading
+            || self.state.seeking
             || (self.state.player.is_some() && self.would_play())
     }
 
@@ -1243,7 +1285,8 @@ impl<'gc> Media<'_, '_, 'gc> {
     /// HTML's "resource selection algorithm", as far as it goes at once.
     fn select(&mut self) {
         self.state.network = MediaNetworkState::NoSource;
-        self.state.played = 0.0;
+        self.state.played.clear();
+        self.state.sought = 0.0;
         self.state.duration = f64::NAN;
         self.set_delaying(true);
         self.step(SELECT);
@@ -1447,6 +1490,7 @@ impl<'gc> Media<'_, '_, 'gc> {
         self.state.player = None;
         self.state.playing = false;
         self.state.at_end = false;
+        self.state.seeking = false;
         // What a player asked for before is made for is no load of its.
         self.state.load = self
             .state
@@ -1554,6 +1598,7 @@ impl<'gc> Media<'_, '_, 'gc> {
         if self.state.ready >= MediaReadyState::Metadata {
             self.state.source = Source::None;
             self.set_position(self.state.player_position());
+            self.state.seeking = false;
             let code = if failure.network {
                 MediaError::NETWORK
             } else {
@@ -1611,16 +1656,24 @@ impl<'gc> Media<'_, '_, 'gc> {
         let ran_out = old >= FutureData && ready < FutureData && self.potentially_playing();
         self.state.ready = ready;
         if ran_out {
-            self.set_position(self.state.player_position());
-            self.time_update(false);
+            if !self.state.seeking {
+                self.set_position(self.state.player_position());
+                self.time_update(false);
+            }
             self.fire(names::event::WAITING);
         }
         if old < Metadata {
             self.set_position(self.state.player_position());
             self.fire(names::event::DURATIONCHANGE);
             self.fire(names::event::LOADEDMETADATA);
-            // It would go to where it is to start: nowhere can be gone to.
-            self.state.start = 0.0;
+            let start = std::mem::take(&mut self.state.start);
+            if start > 0.0 {
+                self.seek(start);
+            }
+        }
+        let sought = self.state.seeking && ready >= CurrentData;
+        if sought {
+            self.finish_seek();
         }
         if ready >= CurrentData && old < CurrentData && !self.state.fired_loaded_data {
             self.state.fired_loaded_data = true;
@@ -1644,6 +1697,15 @@ impl<'gc> Media<'_, '_, 'gc> {
                 self.state.can_autoplay = false;
             }
         }
+        // There is nothing left to be heard.
+        if sought && self.state.sought >= self.state.duration {
+            if self.state.paused {
+                // As in Blink: Gecko fires `ended` too.
+                self.state.at_end = true;
+            } else {
+                self.reached_end();
+            }
+        }
         self.update_playing();
     }
 
@@ -1656,6 +1718,34 @@ impl<'gc> Media<'_, '_, 'gc> {
         if self.state.position > duration {
             self.set_position(duration);
         }
+    }
+
+    // --- Seeking -----------------------------------------------------------------------
+
+    /// HTML's "seek", as far as it goes at once.
+    fn seek(&mut self, time: f64) {
+        let Some((from, to)) = self.state.seekable() else {
+            self.state.seeking = false;
+            return;
+        };
+        self.note_played();
+        let time = time.min(to).max(from);
+        self.state.sought = time;
+        self.state.seeking = true;
+        self.state.at_end = false;
+        self.set_position(time);
+        self.fire(names::event::SEEKING);
+        if let Some(player) = &self.state.player {
+            player.seek(time);
+        }
+        self.set_ready(MediaReadyState::Metadata);
+    }
+
+    /// The rest, once there is something to play there.
+    fn finish_seek(&mut self) {
+        self.state.seeking = false;
+        self.time_update(false);
+        self.fire(names::event::SEEKED);
     }
 
     // --- Playing -----------------------------------------------------------------------
@@ -1696,6 +1786,9 @@ impl<'gc> Media<'_, '_, 'gc> {
         if self.state.network == MediaNetworkState::Empty {
             self.select();
         }
+        if self.state.ended() {
+            self.seek(0.0);
+        }
         let enough = self.state.ready >= MediaReadyState::FutureData;
         if self.state.paused {
             self.state.paused = false;
@@ -1735,6 +1828,10 @@ impl<'gc> Media<'_, '_, 'gc> {
 
     /// All of it was heard.
     fn reached_end(&mut self) {
+        // It was sent there, and that was enough.
+        if self.state.at_end {
+            return;
+        }
         self.state.at_end = true;
         if self.state.ended() {
             self.time_update(false);
@@ -1774,7 +1871,10 @@ impl<'gc> Media<'_, '_, 'gc> {
     }
 
     fn note_played(&mut self) {
-        self.state.played = self.official_position();
+        let (from, to) = (self.state.sought, self.current_time());
+        if from < to {
+            add_range(&mut self.state.played, (from, to));
+        }
     }
 
     fn muted(&self) -> bool {
@@ -1799,10 +1899,6 @@ impl<'gc> Media<'_, '_, 'gc> {
         if self.state.start != 0.0 {
             return self.state.start;
         }
-        self.official_position()
-    }
-
-    fn official_position(&mut self) -> f64 {
         if self.state.position_stale
             && !self.state.paused
             && self.state.ready > MediaReadyState::CurrentData

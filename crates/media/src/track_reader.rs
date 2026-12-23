@@ -117,6 +117,14 @@ impl TrackReader {
         }
     }
 
+    /// See [`Demuxer::place`].
+    pub(crate) fn place(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::New(_) => None,
+            Self::Open { demuxer, .. } => demuxer.place(),
+        }
+    }
+
     /// The next read is from frame `to` on, wherever the last one ended. What
     /// that failed with is over, if it was only interrupted.
     pub(crate) fn seek(&mut self, to: u64) -> Result<Read, Error> {

@@ -197,16 +197,15 @@ pub(crate) fn played<'gc>(
     Ok(cx.new_time_ranges(cx.media_played(this)))
 }
 
-/// `seekable`: nowhere yet.
 pub(crate) fn seekable<'gc>(
     cx: &ApiCx<'_, 'gc>,
-    _: NodeRef<'gc>,
+    this: NodeRef<'gc>,
 ) -> Result<Gc<'gc, TimeRanges>, ApiError> {
-    Ok(cx.new_time_ranges(Vec::new()))
+    Ok(cx.new_time_ranges(cx.media_seekable(this)))
 }
 
-pub(crate) fn seeking<'gc>(_: &ApiCx<'_, 'gc>, _: NodeRef<'gc>) -> Result<bool, ApiError> {
-    Ok(false)
+pub(crate) fn seeking<'gc>(cx: &ApiCx<'_, 'gc>, this: NodeRef<'gc>) -> Result<bool, ApiError> {
+    Ok(cx.media_seeking(this))
 }
 
 pub(crate) fn load<'gc>(cx: &ApiCx<'_, 'gc>, this: NodeRef<'gc>) -> Result<(), ApiError> {
@@ -240,6 +239,15 @@ pub(crate) fn set_current_time<'gc>(
     time: f64,
 ) -> Result<(), ApiError> {
     cx.set_media_current_time(this, time);
+    Ok(())
+}
+
+pub(crate) fn fast_seek<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: NodeRef<'gc>,
+    time: f64,
+) -> Result<(), ApiError> {
+    cx.fast_seek_media(this, time);
     Ok(())
 }
 

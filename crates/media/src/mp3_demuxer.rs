@@ -279,6 +279,11 @@ impl Demuxer for Mp3Demuxer {
         }))
     }
 
+    fn place(&self) -> Option<(u64, u64)> {
+        let frame = self.next.frame.saturating_sub(self.delay);
+        Some((frame, self.next.byte))
+    }
+
     fn seek(&mut self, to: u64) -> Result<Sought, Error> {
         // A frame may have some of its bytes in those before it, and sounds
         // into the next. A second is more than that.

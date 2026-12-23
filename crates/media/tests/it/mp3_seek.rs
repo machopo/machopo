@@ -32,6 +32,29 @@ fn sounds() -> impl Iterator<Item = (&'static str, Vec<u8>, Decoded)> {
         })
 }
 
+/// The sound's first frame, without what the encoder put before it.
+#[test]
+fn it_says_where_the_next_packet_is() {
+    for (name, bytes, _) in sounds() {
+        let len = bytes.len();
+        let mut demuxer = open(file(bytes, len));
+        let mut places = Vec::new();
+        loop {
+            let place = demuxer.place().unwrap();
+            let Some(packet) = demuxer.next_packet().unwrap() else {
+                break;
+            };
+            assert_eq!(place.0, packet.start, "{name}");
+            places.push(place.1);
+        }
+        assert!(
+            places.is_sorted_by(|before, after| before < after),
+            "{name}"
+        );
+        assert!(places.len() > 10 && *places.last().unwrap() < len as u64);
+    }
+}
+
 #[test]
 fn where_it_was_before_it_finds_exactly() {
     for (name, bytes, all) in sounds() {

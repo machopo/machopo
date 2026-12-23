@@ -3985,6 +3985,7 @@ crate::declare! {
         attribute readyState: u16, get = media_element::ready_state;
         attribute seeking: bool, get = media_element::seeking;
         attribute currentTime: f64, get = media_element::current_time, set = media_element::set_current_time;
+        method fastSeek(time: f64) = media_element::fast_seek;
         attribute duration: UnrestrictedDouble, get = media_element::duration;
         attribute paused: bool, get = media_element::paused;
         attribute played: TimeRanges, get = media_element::played;

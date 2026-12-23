@@ -21,8 +21,12 @@ impl dom::MediaPlayer for Player {
     fn pause(&self) {}
     fn set_volume(&self, _: f64) {}
     fn set_preload(&self, _: MediaPreload) {}
+    fn seek(&self, _: f64) {}
     fn position(&self) -> f64 {
         0.0
+    }
+    fn seekable(&self) -> Option<(f64, f64)> {
+        Some((0.0, 4.0))
     }
     fn buffered(&self) -> Vec<(f64, f64)> {
         vec![(0.0, 4.0)]
@@ -130,6 +134,9 @@ fn the_audio_constructor_and_the_members() {
         ("new Audio().volume = 2", "!IndexSizeError"),
         ("new Audio().volume = NaN", "!TypeError"),
         ("new Audio().currentTime = Infinity", "!TypeError"),
+        ("new Audio().fastSeek(NaN)", "!TypeError"),
+        ("new Audio().fastSeek()", "!TypeError"),
+        ("new Audio().fastSeek(1)", "undefined"),
         ("new Audio().canPlayType('audio/mpeg')", "probably"),
         (
             "(a => [a.duration, a.buffered.length, a.buffered === a.buffered, a.error, a.seekable].join())(new Audio())",
@@ -243,7 +250,7 @@ fn however_it_is_made() {
     };
     assert_eq!(
         loaded(
-            "document.body.innerHTML = '<audio src=a.wav></audio><p><audio><source src=b.wav type=audio/ogg><source src=c.wav></audio>';"
+            "document.body.innerHTML = '<audio src=a.wav></audio><p><audio><source src=b.wav type=audio/none><source src=c.wav></audio>';"
         ),
         ["a.wav", "c.wav"]
     );

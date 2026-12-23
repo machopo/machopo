@@ -20,6 +20,8 @@ use site::csp::{Delivery, Disposition, Policy, SelfSource};
 struct Told {
     log: RefCell<Vec<String>>,
     position: Cell<f64>,
+    /// Where it can be sent.
+    seekable: Cell<Option<(f64, f64)>>,
     came: Cell<bool>,
 }
 
@@ -44,8 +46,15 @@ impl MediaPlayer for Player {
     fn set_preload(&self, preload: MediaPreload) {
         self.told(format!("{preload:?}"));
     }
+    fn seek(&self, to: f64) {
+        self.told(format!("seek {to}"));
+        self.0.position.set(to);
+    }
     fn position(&self) -> f64 {
         self.0.position.get()
+    }
+    fn seekable(&self) -> Option<(f64, f64)> {
+        self.0.seekable.get()
     }
     fn buffered(&self) -> Vec<(f64, f64)> {
         vec![(0.0, 4.0)]
@@ -160,6 +169,7 @@ impl Page {
 
     fn make(&mut self, load: &MediaLoad) -> (u64, Rc<Told>) {
         let told = Rc::<Told>::default();
+        told.seekable.set(Some((0.0, 4.0)));
         let player = Player(told.clone());
         self.dom
             .mutate(|cx| cx.media_player_made(load, Some(Box::new(player))));
@@ -206,10 +216,26 @@ impl Page {
         })
     }
 
+    fn position(&mut self) -> f64 {
+        self.on(|cx, element| cx.media_current_time(element))
+    }
+
     /// `play()`, its promise numbered `promise`.
     fn play(&mut self, promise: u64) -> Result<(), PlayError> {
         self.on(|cx, element| cx.play_media(element, promise))
     }
+}
+
+/// A page whose `<audio>` plays, as nothing told yet says.
+fn playing() -> (Page, u64, Rc<Told>) {
+    let mut page = page(&[("src", "a.wav")]);
+    let (player, told) = page.player();
+    page.all_there(player, 4.0);
+    page.play(1).unwrap();
+    page.tasks();
+    page.update();
+    log(&told);
+    (page, player, told)
 }
 
 fn settled(plays: &SettledPlays) -> String {
@@ -244,6 +270,8 @@ fn an_element_no_one_used() {
         assert!(cx.media_duration(element).is_nan());
         assert_eq!(cx.media_current_time(element), 0.0);
         assert!(cx.media_buffered(element).is_empty());
+        assert!(cx.media_seekable(element).is_empty());
+        assert!(!cx.media_seeking(element));
         assert!(cx.media_played(element).is_empty());
         assert_eq!(cx.media_volume(element), 1.0);
         assert!(!cx.media_muted(element));
@@ -331,9 +359,6 @@ fn src_from_its_attribute_to_the_end() {
     });
     assert_eq!(page.tasks(), ["timeupdate", "pause", "ended"]);
     assert_eq!(log(&told), ["pause"]);
-    // There is nothing after it to play.
-    page.play(2).unwrap();
-    assert_eq!(log(&told), ["Metadata"]);
 }
 
 /// All there at once, in one step.
@@ -661,22 +686,327 @@ fn the_position_while_script_runs() {
     });
 }
 
-/// `currentTime` set before anything is there is where it is to start: it
-/// is what is read, till it would be gone to.
+/// `currentTime` set before anything is there is where it is to start.
 #[test]
-fn the_position_set() {
+fn the_position_set_before_it_is_known_what_the_file_has() {
+    for (set, starts) in [(3.0, 3.0), (9.0, 4.0), (-1.0, 0.0)] {
+        let mut page = page(&[("src", "a.wav")]);
+        let (player, told) = page.player();
+        page.tasks();
+        page.on(|cx, element| {
+            // It isn't known yet where that would be.
+            cx.fast_seek_media(element, 1.0);
+            assert_eq!(cx.media_current_time(element), 0.0);
+            cx.set_media_current_time(element, set);
+            assert_eq!(cx.media_current_time(element), set);
+            assert!(!cx.media_seeking(element));
+            assert!(cx.media_seekable(element).is_empty());
+        });
+        log(&told);
+        page.tell(player, MediaPlayerEvent::Metadata { duration: 4.0 });
+        assert_eq!(page.position(), starts);
+        assert!(page.on(|cx, element| cx.media_played(element).is_empty()));
+        let sent = starts > 0.0;
+        assert_eq!(page.on(|cx, element| cx.media_seeking(element)), sent);
+        let known = ["durationchange", "loadedmetadata", "seeking"];
+        assert_eq!(page.tasks(), known[..2 + usize::from(sent)]);
+        assert_eq!(log(&told).len(), usize::from(sent));
+        page.ready(player, MediaReadyState::EnoughData);
+        let ready = [
+            "timeupdate",
+            "seeked",
+            "loadeddata",
+            "canplay",
+            "canplaythrough",
+        ];
+        assert_eq!(page.tasks(), ready[if sent { 0 } else { 2 }..]);
+        assert_eq!(page.position(), starts);
+    }
+}
+
+#[test]
+fn paused_it_goes_elsewhere() {
     let mut page = page(&[("src", "a.wav")]);
-    let (player, _) = page.player();
+    let (player, told) = page.player();
+    page.all_there(player, 4.0);
+    page.tasks();
+    log(&told);
+    // Where it is, too.
+    for to in [3.0, 3.0] {
+        page.on(|cx, element| {
+            cx.set_media_current_time(element, to);
+            assert_eq!(cx.media_current_time(element), to);
+            assert!(cx.media_seeking(element));
+            assert_eq!(cx.media_ready_state(element), MediaReadyState::Metadata);
+        });
+        assert_eq!(log(&told), [format!("seek {to}")]);
+        // As near as the player gets, which isn't seen.
+        told.position.set(to + 1e-9);
+        page.update();
+        assert_eq!(page.position(), to);
+        page.ready(player, MediaReadyState::CurrentData);
+        assert!(!page.on(|cx, element| cx.media_seeking(element)));
+        page.ready(player, MediaReadyState::EnoughData);
+        assert_eq!(
+            page.tasks(),
+            [
+                "seeking",
+                "timeupdate",
+                "seeked",
+                "canplay",
+                "canplaythrough"
+            ]
+        );
+        page.update();
+        assert_eq!(page.position(), to);
+    }
+    page.on(|cx, element| {
+        assert!(cx.media_paused(element));
+        assert!(cx.media_played(element).is_empty());
+        cx.fast_seek_media(element, 1.0);
+        assert_eq!(cx.media_current_time(element), 1.0);
+    });
+    assert_eq!(log(&told), ["seek 1"]);
+}
+
+/// Sent on before anything of it is there, it is where it was sent last.
+#[test]
+fn as_it_plays_it_goes_elsewhere() {
+    let (mut page, player, told) = playing();
+    told.position.set(1.0);
+    page.update();
     page.on(|cx, element| {
         cx.set_media_current_time(element, 3.0);
+        cx.set_media_current_time(element, 2.0);
+        assert_eq!(cx.media_current_time(element), 2.0);
+        assert_eq!(cx.media_played(element), [(0.0, 1.0)]);
+    });
+    // It wasn't stopped.
+    assert_eq!(log(&told), ["seek 3", "seek 2"]);
+    page.ready(player, MediaReadyState::EnoughData);
+    assert_eq!(
+        page.tasks(),
+        [
+            "seeking",
+            "waiting",
+            "seeking",
+            "timeupdate",
+            "seeked",
+            "canplay",
+            "playing",
+            "canplaythrough"
+        ]
+    );
+    page.update();
+    told.position.set(2.5);
+    assert_eq!(page.position(), 2.5);
+    assert_eq!(log(&told), [""; 0]);
+}
+
+#[test]
+fn paused_and_played_while_it_goes_elsewhere() {
+    let (mut page, player, told) = playing();
+    page.on(|cx, element| {
+        cx.set_media_current_time(element, 3.0);
+        cx.pause_media(element);
         assert_eq!(cx.media_current_time(element), 3.0);
     });
-    page.tell(player, MediaPlayerEvent::Metadata { duration: 4.0 });
+    assert_eq!(page.tasks(), ["seeking", "waiting", "timeupdate", "pause"]);
+    page.play(2).unwrap();
+    assert_eq!(page.tasks(), ["play", "waiting"]);
+    assert_eq!(log(&told), ["seek 3", "pause", "Metadata", "play"]);
+    page.ready(player, MediaReadyState::FutureData);
+    assert_eq!(
+        page.tasks(),
+        ["timeupdate", "seeked", "canplay", "playing", "resolve [2]"]
+    );
+}
+
+#[test]
+fn it_goes_only_where_it_can() {
+    let mut page = page(&[("src", "a.wav")]);
+    let (player, told) = page.player();
+    page.all_there(player, 4.0);
+    page.tasks();
+    let goes = |page: &mut Page, to| {
+        page.on(|cx, element| cx.set_media_current_time(element, to));
+        page.position()
+    };
+    assert_eq!(goes(&mut page, -3.0), 0.0);
+    assert_eq!(goes(&mut page, f64::MAX), 4.0);
+    // Of a station: what is there of it.
+    told.seekable.set(Some((1.0, 3.0)));
+    assert_eq!(
+        page.on(|cx, element| cx.media_seekable(element)),
+        [(1.0, 3.0)]
+    );
+    assert_eq!(goes(&mut page, 0.0), 1.0);
+    assert_eq!(goes(&mut page, 3.5), 3.0);
+    // Its host may know of another end before it says so.
+    told.seekable.set(Some((0.0, 9.0)));
+    assert_eq!(goes(&mut page, 9.0), 4.0);
+    page.ready(player, MediaReadyState::EnoughData);
+    page.tasks();
+    log(&told);
+    // Nowhere, nor where it was on its way to.
+    told.seekable.set(None);
+    assert_eq!(goes(&mut page, 2.0), 4.0);
+    assert!(!page.on(|cx, element| cx.media_seeking(element)));
+    assert_eq!(page.tasks(), [""; 0]);
+    told.seekable.set(Some((0.0, 4.0)));
+    goes(&mut page, 1.0);
+    told.seekable.set(None);
+    goes(&mut page, 2.0);
+    assert!(!page.on(|cx, element| cx.media_seeking(element)));
+    assert_eq!(page.tasks(), ["seeking"]);
+    assert_eq!(log(&told), ["seek 1"]);
+}
+
+#[test]
+fn sent_to_its_end() {
+    let mut page = page(&[("src", "a.wav")]);
+    let (player, told) = page.player();
+    page.all_there(player, 4.0);
+    page.tasks();
+    log(&told);
+    page.on(|cx, element| cx.set_media_current_time(element, 4.0));
+    assert!(!page.on(|cx, element| cx.media_ended(element)));
+    page.ready(player, MediaReadyState::EnoughData);
+    assert!(page.on(|cx, element| cx.media_ended(element)));
+    assert_eq!(
+        page.tasks(),
+        [
+            "seeking",
+            "timeupdate",
+            "seeked",
+            "canplay",
+            "canplaythrough"
+        ]
+    );
+    assert_eq!(log(&told), ["seek 4"]);
+    // From its start again.
+    page.play(1).unwrap();
+    assert!(!page.on(|cx, element| cx.media_ended(element)));
+    assert_eq!(page.position(), 0.0);
+    assert_eq!(page.tasks(), ["seeking", "play", "waiting"]);
+    assert_eq!(log(&told), ["seek 0", "Metadata", "play"]);
+
+    page.on(|cx, element| cx.set_media_current_time(element, 4.0));
+    page.ready(player, MediaReadyState::EnoughData);
     page.on(|cx, element| {
-        assert_eq!(cx.media_current_time(element), 0.0);
+        assert!(cx.media_ended(element) && cx.media_paused(element));
+        assert!(cx.media_played(element).is_empty());
+    });
+    // The player may have been about to say so.
+    page.tell(player, MediaPlayerEvent::Ended);
+    assert_eq!(
+        page.tasks(),
+        [
+            "seeking",
+            "timeupdate",
+            "seeked",
+            "canplay",
+            "playing",
+            "resolve [1]",
+            "canplaythrough",
+            "timeupdate",
+            "pause",
+            "ended"
+        ]
+    );
+    assert_eq!(log(&told), ["seek 4", "pause"]);
+}
+
+#[test]
+fn from_its_end_it_plays_again() {
+    let (mut page, player, told) = playing();
+    page.tell(player, MediaPlayerEvent::Ended);
+    page.tasks();
+    log(&told);
+    // Or from elsewhere.
+    page.on(|cx, element| cx.set_media_current_time(element, 1.0));
+    assert!(!page.on(|cx, element| cx.media_ended(element)));
+    page.ready(player, MediaReadyState::EnoughData);
+    page.play(2).unwrap();
+    assert_eq!(log(&told), ["seek 1", "Metadata", "play"]);
+    page.tell(player, MediaPlayerEvent::Ended);
+    assert!(page.on(|cx, element| cx.media_ended(element)));
+    page.play(3).unwrap();
+    assert_eq!(log(&told), ["pause", "seek 0", "Metadata", "play"]);
+}
+
+/// Each part once, in order.
+#[test]
+fn what_was_played() {
+    let (mut page, player, told) = playing();
+    let plays = |page: &mut Page, from: f64, to: f64| {
+        page.on(|cx, element| cx.set_media_current_time(element, from));
+        page.ready(player, MediaReadyState::EnoughData);
+        told.position.set(to);
+        page.update();
+        page.on(|cx, element| cx.media_played(element))
+    };
+    assert_eq!(plays(&mut page, 2.0, 2.5), [(2.0, 2.5)]);
+    assert_eq!(plays(&mut page, 0.5, 1.0), [(0.5, 1.0), (2.0, 2.5)]);
+    assert_eq!(
+        plays(&mut page, 3.0, 3.5),
+        [(0.5, 1.0), (2.0, 2.5), (3.0, 3.5)]
+    );
+    assert_eq!(
+        plays(&mut page, 1.5, 2.0),
+        [(0.5, 1.0), (1.5, 2.5), (3.0, 3.5)]
+    );
+    assert_eq!(plays(&mut page, 1.0, 3.25), [(0.5, 3.5)]);
+    assert_eq!(plays(&mut page, 1.0, 1.25), [(0.5, 3.5)]);
+    // What another file had is forgotten.
+    page.on(|cx, element| {
+        cx.set_attribute(element, "src", "b.wav");
+        assert!(cx.media_played(element).is_empty());
+    });
+    let (player, told) = page.player();
+    page.all_there(player, 4.0);
+    page.play(9).unwrap();
+    page.update();
+    told.position.set(0.25);
+    assert_eq!(
+        page.on(|cx, element| cx.media_played(element)),
+        [(0.0, 0.25)]
+    );
+}
+
+#[test]
+fn what_goes_wrong_as_it_goes_elsewhere() {
+    // The file.
+    let (mut page, player, _) = playing();
+    page.on(|cx, element| cx.set_media_current_time(element, 3.0));
+    page.tell(player, failure(true, ""));
+    assert_eq!(page.position(), 3.0);
+    assert!(!page.on(|cx, element| cx.media_seeking(element)));
+    assert_eq!(page.tasks(), ["seeking", "waiting", "error"]);
+
+    // It is to play another.
+    let (mut page, ..) = playing();
+    page.on(|cx, element| {
         cx.set_media_current_time(element, 3.0);
+        cx.load_media(element);
+        assert!(!cx.media_seeking(element));
         assert_eq!(cx.media_current_time(element), 0.0);
-        assert_eq!(cx.media_buffered(element), [(0.0, 4.0)]);
+    });
+}
+
+/// It ends before where it was sent.
+#[test]
+fn the_duration_turns_out_to_be_another_as_it_goes_elsewhere() {
+    let mut page = page(&[("src", "a.wav")]);
+    let (player, _) = page.player();
+    page.all_there(player, 4.0);
+    page.tasks();
+    page.on(|cx, element| cx.set_media_current_time(element, 3.5));
+    page.tell(player, MediaPlayerEvent::Duration(3.0));
+    page.ready(player, MediaReadyState::EnoughData);
+    page.on(|cx, element| {
+        assert_eq!(cx.media_current_time(element), 3.0);
+        assert!(cx.media_ended(element));
     });
 }
 
@@ -1563,6 +1893,13 @@ fn what_keeps_an_element_no_one_holds() {
     let (paused, _, told) = there(false);
     assert!(!stays(paused));
     assert_eq!(log(&told).last().unwrap(), "gone");
+
+    // It is on its way elsewhere.
+    let (mut sent, ..) = there(false);
+    sent.on(|cx, element| cx.set_media_current_time(element, 2.0));
+    sent.tasks();
+    sent.update();
+    assert!(stays(sent));
 
     // It plays; and it has ended.
     let (playing, ..) = there(true);

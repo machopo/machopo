@@ -1794,11 +1794,14 @@
     <div class="script" id="audio-demo">
       <p>Sound (<code>&lt;audio&gt;</code>): a six-note tune, a WAV file that this page writes into a
          <code>blob:</code>. Playing it before anyone clicks or types on the page is refused; from
-         then on it plays, and its time goes on while script is busy.</p>
+         then on it plays, and its time goes on while script is busy. It can be sent anywhere, as
+         it plays or not (<code>currentTime</code>), and plays from its start again after its end.</p>
       <audio id="audio-tune"></audio>
       <p>
         <button id="audio-play-btn" type="button">Play</button>
         <button id="audio-pause-btn" type="button">Pause</button>
+        <button id="audio-start-btn" type="button">To its start</button>
+        <button id="audio-last-btn" type="button">To its last note</button>
         <label>Volume <input id="audio-volume" type="range" min="0" max="1" step="0.1" value="0.5"></label>
       </p>
       <p id="audio-early">Not tried before a click.</p>
@@ -1838,12 +1841,8 @@
         const tune = document.getElementById("audio-tune");
         const note = document.getElementById("audio-note");
         const early = document.getElementById("audio-early");
-        const load = () => {
-          URL.revokeObjectURL(tune.src);
-          tune.src = URL.createObjectURL(wav());
-          tune.volume = document.getElementById("audio-volume").value;
-        };
-        load();
+        tune.src = URL.createObjectURL(wav());
+        tune.volume = document.getElementById("audio-volume").value;
         tune.play().then(
           () => {
             tune.pause();
@@ -1854,12 +1853,16 @@
           },
         );
         document.getElementById("audio-play-btn").addEventListener("click", () => {
-          if (tune.ended) load();
           tune.play().catch((error) => {
             if (error.name !== "AbortError") note.textContent = error.name;
           });
         });
         document.getElementById("audio-pause-btn").addEventListener("click", () => tune.pause());
+        for (const [button, to] of [["audio-start-btn", 0], ["audio-last-btn", 2.5]]) {
+          document.getElementById(button).addEventListener("click", () => {
+            tune.currentTime = to;
+          });
+        }
         document.getElementById("audio-volume").addEventListener("input", (event) => {
           tune.volume = event.target.value;
         });
@@ -1868,7 +1871,7 @@
           note.textContent = tune.ended ? "Ended." : tune.paused ? "Paused." : "Playing.";
           time.textContent = `${tune.currentTime.toFixed(1)} of ${tune.duration.toFixed(1)} s`;
         };
-        for (const type of ["playing", "timeupdate", "pause", "ended"])
+        for (const type of ["playing", "timeupdate", "seeked", "pause", "ended"])
           tune.addEventListener(type, say);
       })();
     </script>

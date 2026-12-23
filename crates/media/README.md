@@ -10,6 +10,7 @@ let player = Player::new(source, sinks, &threads, Preload::Auto, client);
 player.play();
 player.position(TimeTicks::now());                         // 秒，照喇叭實際放出來的
 player.seek(12.5);                                         // 從那裡接著播
+player.reach();                                            // 從哪裡到哪裡可以跳，和讀到哪裡
 player.pause();                                            // 丟掉 player 就是關掉
 ```
 
@@ -17,9 +18,9 @@ player.pause();                                            // 丟掉 player 就�
 
 | 介面 | 做什麼 | 誰實作 |
 | --- | --- | --- |
-| `DataSource` | 給檔案裡任何位置的位元組，還沒來就等；`available` 說從一個位置起不用等的到哪裡；`can_jump` 說能不能直接讀別的地方，不用先等前面的全部（`Jumps`：能、不能、試了才知道）；`interrupt` 讓等著的人先放手，去做別的；`abort` 是不要了 | `Download`（下面） |
+| `DataSource` | 給檔案裡任何位置的位元組，還沒來就等；`available` 說從一個位置起不用等的到哪裡；`can_jump` 說能不能直接讀別的地方，不用先等前面的全部（`Jumps`：能、不能、試了才知道）；`kept_from` 說不知道多長的檔案開頭丟到哪裡了；`interrupt` 讓等著的人先放手，去做別的；`abort` 是不要了 | `Download`（下面） |
 | `AudioSinkFactory`、`AudioSink` | 出聲音：播、暫停、清掉、音量 | `renderer` 的 `AudioOutput`、`AudioStream` |
-| `PlayerClient` | 聽 player 說發生了什麼：長度、`Ready`（`readyState` 的後四級）、跳到了、播完、錯誤。每件事都帶著那之前 `seek` 過幾次：和元素自己數的不一樣，就是跳之前的事 | 元素的那一邊。呼叫時 player 的鎖還拿著，所以不能回頭呼叫 player，排一個 task 就好 |
+| `PlayerClient` | 聽 player 說發生了什麼：長度、`Ready`（`readyState` 的後四級）、播完、錯誤。每件事都帶著那之前 `seek` 過幾次：和元素自己數的不一樣，就是跳之前的事 | 元素的那一邊。呼叫時 player 的鎖還拿著，所以不能回頭呼叫 player，排一個 task 就好 |
 
 聲音是輸出來要的：`AudioSink` 向 `AudioSource`（player 自己）要接下來幾個 frame，沒有就先回 `NotYet`，有了再用 `ready` 叫它。
 
@@ -73,7 +74,8 @@ while let Some(packet) = demuxer.next_packet()? {
 - **沒有人聽得到時時間照走**（輸出滿了、開不了、通道斷了）：`Media` thread 留著，照系統的時鐘丟掉該播過的，照樣會播完。輸出有位置時，從那時的位置接著出聲。它一直佔著一條 thread；那條在等檔案時，由問位置的人發現聲音用完了，所以播的時候要定時問（元素的 `timeupdate` 本來就會）。
 - **少掉的聲音補靜音，重複的只播一次**（`TrackReader`）。一次最多補 4,096 個 frame，壞檔案說中間空了很久時不會一次配一大塊。
 - **猜的長度不準時**，讀到底之後用 `PlayerEvent::Duration` 再說一次。估的位置（`Sought::About`）讀到的底不算數，位置最多走到原本說的長度。
-- **跳的時候**（`Player::seek`）位置馬上就是新的，解好的和輸出手上的都丟掉；讀檔案的那條 thread 可能正在等不要了的資料，用 `DataSource::interrupt` 叫它放手，由它自己去新的地方讀。新的地方有第一段聲音時說 `PlayerEvent::Sought`，之後和剛開始一樣，有 200 ms 才出聲。暫停時聲音還在淡出，也直接關掉輸出：混音的那一邊會淡完。
+- **跳的時候**（`Player::seek`）位置馬上就是新的，解好的和輸出手上的都丟掉；讀檔案的那條 thread 可能正在等不要了的資料，用 `DataSource::interrupt` 叫它放手，由它自己去新的地方讀。跳了之後說的第一個 `PlayerEvent::Ready` 就是新的地方有聲音了（或到了結尾），之後和剛開始一樣，有 200 ms 才出聲。暫停時聲音還在淡出，也直接關掉輸出：混音的那一邊會淡完。
+- **能跳到哪裡**（`Player::reach`）：知道多長的檔案哪裡都可以，沒有的再要就好。不知道多長的（電台）丟掉的要不回來，所以記著每 64 KiB 是第幾個 frame（`Demuxer::place`），從留著的部分往後一點起才算：跳過去之前可能又丟掉一些，解碼器也要先吃一段。只有 MP3 從中間讀得懂，其他的開頭丟掉之後就不能跳。
 
 ## 拆和解怎麼運作
 
