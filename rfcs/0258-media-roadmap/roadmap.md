@@ -15,7 +15,7 @@
 | L1：[RFC 0261](../0261-video-frames/README.md) | 影片的畫面進得了 Viz | shared image 收 YUV（4:2:0，8 bit）和一張影片大小的資料，上限和額度跟 tile 分開；YUV 的 quad、色彩（BT.601、BT.709、full 和 limited range）；頁面只留影片的位置，新的畫面由播放流程直接交給 Viz，不經過 main thread 和 compositor thread；截圖和 `CopyOutput` 照樣對 | S | — | `protocol`、`viz`、`compositor` | M2 |
 | V | `<video>` | `HTMLVideoElement`（`videoWidth`、`poster`、`object-fit`、`requestVideoFrameCallback`）；拆 MP4 再拆 WebM；解碼器的介面和軟體的實作；影音對時、丟畫面；全螢幕的控制列；`drawImage(video)`、`createImageBitmap(video)` | M | A、F、L1 | `dom`、`dom_api`、`dom_js`、`renderer`、`compositor`、`canvas`、媒體的 crate | M2 |
 | S | MSE | `MediaSource`、`SourceBuffer`、`SourceBufferList`、`MediaSource` 的 object URL；一段一段收的 MP4 和 WebM；照 coded frame 的規則插入、蓋掉、丟掉；`buffered`、記憶體的額度和 `QuotaExceededError`；換畫質（`changeType`、中途換設定） | M–L | V | `dom`、`dom_api`、`dom_js`、`renderer`、媒體的 crate | M3 |
-| K | GPU process 不拿 renderer 的 process handle | Windows 上由 Browser 代為複製（Chromium 的 broker）。被攻破的 GPU process 不能再直接接管 renderer，和 macOS、Linux 一樣；它仍然看得到、改得了畫面 | S | — | `ipc`（核心、`soundness.md`、fuzzer）、`browser`、`viz` | M4 |
+| K：[RFC 0262](../0262-gpu-process-without-renderer-handles/README.md) | GPU process 不拿 renderer 的 process handle | 共用記憶體改由 Browser 建，直接給 renderer 和 GPU process 各一份。被攻破的 GPU process 不能再直接接管 renderer，和 macOS、Linux 一樣；它仍然看得到、改得了畫面 | S | — | `ipc`（核心、`soundness.md`、fuzzer）、`browser`、`viz` | M4 |
 | H | 硬體解碼 | 三個平台的硬體解碼：Windows 的 Direct3D、macOS 的 VideoToolbox、Linux 的 VA-API 或 Vulkan Video；在哪個 process 和它的 sandbox；依序試、失敗時換軟體；解得動什麼回報給 `canPlayType` | L 以上；開始時再看要不要一個平台一份 | V；在 GPU process 解碼時要先有 K | `viz`、`viz_platform`、`shell`（sandbox）、`protocol`、媒體的 crate | M4 |
 | L2 | OS buffer 的 shared image | shared image 多一種「背後是 OS 的 buffer」（dmabuf、IOSurface、DXGI 的共用 handle），合成的 device 能取樣它，解碼的畫面不複製；NV12；同步用的 fence；種類之後可以再加（GPU raster 的 tile、WebGPU 的輸出） | S；和 H 一起設計，可以併成一份 | L1 | `viz`、`viz_platform`、`protocol` | M4 |
 | L3 | 多層的 OS layer | presenter 從一層擴成多層；Viz 決定哪些 quad 升成 OS 的 layer、不行時照常合成；截圖和 `CopyOutput` 照樣對；捲動和動畫時不抖 | M | H、L2 | `viz`、`viz_platform`、`browser`（Windows 和 Wayland 的那一半） | M5 |
@@ -45,11 +45,7 @@
   - 每個 `SourceBuffer` 的額度（Chromium 桌面版影像約 150 MB【照記憶，沒讀原始碼】），丟哪些。
   - `MediaSource` 在 worker 裡做不做。
   - VP8 加 Vorbis 的 WebM：WPT 的 `media-source` 的 WebM 多半是這個，也都有 MP4 的版本。
-- **K**：
-  - Browser 代為複製時檢查什麼：只收 GPU process 自己的共用記憶體，只放進它本來就有通道的 renderer。
-  - renderer 還信任 GPU process 的地方（`crates/ipc/soundness.md` 的 I5）要收回哪些：Windows 上 renderer 把對方寫的數值直接當成 handle，改由 Browser 代為複製之後，這個數值要從 Browser 來或另外檢查。
-  - 照 RFC 0250 第 96 條寫的：由 Browser 代為複製要改 `ipc` 的核心、它的 soundness 和 fuzzer；多一趟 Browser 的成本。
-  - H 選了專用的解碼 process 時，那個 process 一開始就不拿 renderer 的 handle；K 仍然要在 WebGL、WebGPU 之前做。
+- **K**：在 [RFC 0262](../0262-gpu-process-without-renderer-handles/README.md) 的「已決定的事項」。留在這裡的只有順序：H 選了專用的解碼 process 時，那個 process 一開始就不拿 renderer 的 handle；K 仍然要在 WebGL、WebGPU 之前做。
 - **H**：
   - 在哪個 process：GPU process（Chromium；畫面和合成同一個 device），或專用的（Firefox 在 macOS 和 Linux；Windows 的也在 GPU process）。連帶決定軟體解碼要不要搬（`README.md` 第 5 條）。
   - 每個平台用哪個 API：Windows 是 D3D11 或 D3D12 Video，直接用、經過 Media Foundation，或經過 FFmpeg；Linux 是 VA-API 或 Vulkan Video（驅動支援 VP9 的情況要查）。純用 FFmpeg 的硬體解碼能省多少平台的程式。
