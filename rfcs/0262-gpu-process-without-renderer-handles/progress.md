@@ -8,10 +8,10 @@
 
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
-| 1 `ipc`：兩端都不能附的通道、Browser 建的共用記憶體 | 🚧 程式、測試和文件都好了，在 Windows 上過；Linux 的 CI 上除了一個測試都過，那個測試改了，要再跑一次；macOS 上過，同一個測試又改了一處 | |
+| 1 `ipc`：兩端都不能附的通道、Browser 建的共用記憶體 | ✅ Windows、macOS 和 Linux 上都過，還沒 merge | 2026-12-23 |
 | 2 換過去 | 還沒開始 | |
 
-RFC 0260 的第 1、2 段已經在 `main` 上（2026-12-23），第 1 段 rebase 上去了：Linux 和 macOS 上都跑過就能 merge。
+RFC 0260 的第 1、2 段已經在 `main` 上（2026-12-23），第 1 段 rebase 上去了。
 
 ## 驗收
 
@@ -49,8 +49,8 @@ RFC 0260 的第 1、2 段已經在 `main` 上（2026-12-23），第 1 段 rebase
 
 **Linux 和 macOS**：在這台機器上用 Miri 的 `--target x86_64-unknown-linux-gnu` 和 `aarch64-apple-darwin` 檢查型別（`cargo miri test --target <平台> -p ipc --lib --test it --no-run`），程式和測試都過。真的跑：
 
-- Linux：CI 上（rebase 之前的 commit）9,143 個通過、1 個失敗、3 個照設計跳過。失敗的是新的 `a_child_cant_map_to_write_what_it_is_only_to_read`，錯在測試（下面的「找到、改掉的」）；改了之後還沒在 Linux 上跑過。
-- macOS（MacBook Air M4，macOS 26.7.3，`566dbcaf`）：`cargo test -p ipc` 單元測試 140 個、整合測試 241 個通過。名字有 `direct` 的整合測試重複跑（同時 6 份），600 次有 81 次失敗，都是 `a_child_cant_map_to_write_what_it_is_only_to_read`，錯在測試（下面的「找到、改掉的」）。改了之後 900 次沒有失敗，整套 `ipc`、它的 clippy 和 `cargo fmt --check` 也都過；這一處改動還沒在 Linux 和 Windows 上跑過。
+- Linux：CI 上（rebase 之前的 commit）9,143 個通過、1 個失敗、3 個照設計跳過。失敗的是新的 `a_child_cant_map_to_write_what_it_is_only_to_read`，錯在測試（下面的「找到、改掉的」）。改了之後（`56117dd3`）`ipc` 單元測試 123 個、整合測試 231 個都過；整個 workspace 9,408 個通過、1 個失敗、3 個照設計跳過，失敗的和這次的改動無關（下面的「不穩定的測試」的第二個）。
+- macOS（MacBook Air M4，macOS 26.7.3，`566dbcaf`）：`cargo test -p ipc` 單元測試 140 個、整合測試 241 個通過。名字有 `direct` 的整合測試重複跑（同時 6 份），600 次有 81 次失敗，都是 `a_child_cant_map_to_write_what_it_is_only_to_read`，錯在測試（下面的「找到、改掉的」）。改了之後 900 次沒有失敗，整套 `ipc`、它的 clippy 和 `cargo fmt --check` 也都過。這一處改動在 Windows 上：整套 `ipc` 都過（單元測試 148 個、整合測試 232 個），改到的那個同時 6 份重複跑 2,978 次沒有失敗。
 
 沒有跑：Verus（這台沒有裝；它證明的 `core/fit.rs`、`credit.rs`、`ring.rs`、`getter.rs` 都沒有改）；`boundary`、`browser fuzz`、`bench.py`（還沒有人用新的這一套，第 2 段跑）。
 
@@ -65,4 +65,7 @@ RFC 0260 的第 1、2 段已經在 `main` 上（2026-12-23），第 1 段 rebase
 
 同一個測試在 macOS 上還有另一個競爭：要試的那一個結束之後，測試馬上關掉另一個 child 的 host 通道，那個 child 可能才剛啟動。macOS 的 child 是啟動之後才去跟 host 拿它的一端，這時拿到的一端對面已經不在，`platform::inherited()` 回 `None`，child 以 `SETUP` 結束，不是 0。讓 child 晚 200 毫秒去拿，10 次都失敗。改成先等 child 回一句話再關（`leave_one`）：強迫的順序 10 次都過。在 macOS 上把讀的一端換成可寫的 handle、寫的一端換成唯讀的，改過的測試都抓到。
 
-**不穩定的測試**（不是這次改的，沒有動它）：`style_resolver` 的 `cascade::tests::merge_hot_from_promotes_reused_entries_and_skips_one_shots`，單獨跑 100 次失敗 5 次。快取的 hash 用 rule 的位址算（`cascade.rs` 的 `Arc::as_ptr`），20 筆放進 64 組，位址剛好讓第 0 或第 1 筆那一組滿了時，它被擠掉，之後就不算「又用到一次」。
+**不穩定的測試**（不是這次改的，沒有動它們）：
+
+- `style_resolver` 的 `cascade::tests::merge_hot_from_promotes_reused_entries_and_skips_one_shots`，單獨跑 100 次失敗 5 次。快取的 hash 用 rule 的位址算（`cascade.rs` 的 `Arc::as_ptr`），20 筆放進 64 組，位址剛好讓第 0 或第 1 筆那一組滿了時，它被擠掉，之後就不算「又用到一次」。
+- `shell` 的 `trace::marks_and_measures_are_chromes_user_timing_events`，在 Linux 的 CI 上失敗一次：mark 和 measure 的時間要差不到 0.05 毫秒，差了 0.13 毫秒。兩個時間各從兩個時鐘讀來，兩次讀取之間 CPU 被搶走時就會差這麼多；RFC 0205 也碰過一次。
