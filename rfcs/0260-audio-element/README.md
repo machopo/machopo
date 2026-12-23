@@ -265,7 +265,7 @@ F（[RFC 0259](../0259-ffmpeg-decoders/README.md)）的 crate 只做「一包壓
    - 不選 40 ms（一整個畫面）：比較容易過，加上選畫面的誤差之後可能看得出來。
    - 不選只看穩不穩：不用錄音，但是做到 `<video>` 才發現不準時要回頭換後端。
 4. **喇叭的延遲先不補，`<video>` 開始之前量清楚，再用一個做法處理三個平台**（量到的在 `progress.md` 的 1a 到 1c）。
-   - 為什麼：只有聲音時沒有畫面可以對，差一、二十 ms 看不出來。決定時知道的也不夠：macOS 有一項 `cpal` 漏算的（`stream latency`，內建喇叭 11.6 ms），Windows 和 Linux 沒有找到漏算的，三個平台的喇叭實際晚多少都還沒有量。之後量到兩個：Linux 的內建喇叭約 2 到 3 ms，macOS 的 12.2 ms，補上漏算的那一項剩 0.6 ms。只剩 Windows 沒有量。
+   - 為什麼：只有聲音時沒有畫面可以對，差一、二十 ms 看不出來。決定時知道的也不夠：macOS 有一項 `cpal` 漏算的（`stream latency`，內建喇叭 11.6 ms），Windows 和 Linux 沒有找到漏算的，三個平台的喇叭實際晚多少都還沒有量。之後都量到了：Linux 的內建喇叭約 2 到 3 ms；macOS 的 12.2 ms，補上漏算的那一項剩 0.6 ms；Windows 看裝置，DELL 螢幕的耳機孔約 5 到 12 ms，Realtek 的耳機孔約 32 到 39 ms。
    - 不選先補 macOS 的：做法還沒看過，等另外兩個平台量完可能要重做。
    - 不選一直不管：決定時估計 macOS 多半超過 20 ms。量到的是 12.2 ms，在範圍裡，但是照系統給的數字補就幾乎沒有誤差。
    - 代價：這段期間 `currentTime` 和 `ended` 會比聽到的早，這台 MacBook Air 的內建喇叭上約 12 ms。播完停掉裝置時要多等一下，免得最後一點聲音被切掉【推論】。
@@ -432,7 +432,10 @@ F（[RFC 0259](../0259-ffmpeg-decoders/README.md)）的 crate 只做「一包壓
 
 - 路線圖的 V、S：用這份的 player、時鐘和元素。
 - 獨立的 audio process：`audio` crate 整個搬過去。
-- **補喇叭的延遲，`<video>` 開始之前要做**（已決定的事項第 4 條）：先用有線的喇叭或耳機和麥克風量完 Windows（Linux 的內建喇叭量過，不用補；macOS 的量過，照系統給的 `stream latency` 補就準），再看 Windows 要不要補、用什麼補。
+- **補喇叭的延遲，`<video>` 開始之前要做**（已決定的事項第 4 條）：三個平台都量過了（`progress.md` 的 1a 到 1c），要怎麼補還沒決定。建議：
+  - macOS：每次開裝置時問 `stream latency`，加進去。系統給的數字是準的，Chromium 也加。
+  - Linux：不補，沒有漏算的。
+  - Windows：不補。Realtek 的耳機孔約晚 32 到 39 ms，超過第 3 條的 20 ms，但是系統沒有給數字；寫死一個值，在別的裝置（DELL 螢幕約 5 到 12 ms）上就補過頭。Chromium 和 Firefox 也沒有補。這一種裝置要記成已知的限制，並先查清楚聲音晚 40 ms 看不看得出來。
 - Web Audio：同一條通道，一段縮短到約 10 ms，Linux 也提高優先權（已決定的事項第 6 條）。
 - 環繞的喇叭：只改 `audio`，要先知道裝置的每個聲道是哪個喇叭。
 - 分頁上的「正在出聲」、音量和靜音；Media Session；`setSinkId`（一個裝置一組）。
