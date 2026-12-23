@@ -7,10 +7,12 @@ use std::io::Write as _;
 use std::time::Duration;
 
 use crossbeam_channel::unbounded;
-use net::test_server::{Route, TestServer};
-use net::{NetworkContext, NetworkContextParams};
+use ipc::data_pipe;
+use net::test_server::{Gate, Route, TestServer};
+use net::{AtRedirects, LoadHandle, NetworkContext, NetworkContextParams, UrlLoaderClient};
 use protocol::network::{
-    LoadFlags, LoadResult, NetErrorCode, RequestDestination, ResourceRequest, TrustedParams,
+    CompletionStatus, LoadFlags, LoadResult, NetErrorCode, RedirectInfo, RequestDestination,
+    ResourceRequest, ResponseHead, TrustedParams,
 };
 
 fn server(routes: &[(&str, Route)]) -> TestServer {
@@ -374,9 +376,341 @@ fn request_headers_say_how_the_cache_is_used() {
     // `If-Match`: past the cache.
     body(&network, with_header(image(&url), "if-match", "\"v1\""));
     assert_eq!(hits(&server, "/i"), 4);
-    // `Range`: past it too, the cache keeping no part of the resource.
-    body(&network, with_header(image(&url), "range", "bytes=0-1"));
+    // One that also has a `Range` too.
+    let both = with_header(image(&url), "if-match", "\"v1\"");
+    body(&network, with_header(both, "range", "bytes=0-1"));
     assert_eq!(hits(&server, "/i"), 5);
+}
+
+/// `url`, the part of it `range` says.
+fn part(url: &str, range: &str) -> ResourceRequest {
+    with_header(image(url), "range", range)
+}
+
+fn response_header<'a>(response: &'a LoadResult, name: &str) -> Option<&'a str> {
+    let head = &response.as_ref().expect("it loads").head;
+    let mut values = head.headers.iter().filter(|(header, _)| header == name);
+    let value = values.next().map(|(_, value)| value.as_str());
+    assert!(values.next().is_none(), "one {name} at most");
+    value
+}
+
+/// The status, body and `Content-Range` of what `request` gets.
+fn answered(network: &NetworkContext, request: ResourceRequest) -> (u16, Vec<u8>, Option<String>) {
+    let response = load(network, request);
+    let range = response_header(&response, "content-range").map(str::to_owned);
+    let response = response.expect("it loads");
+    (response.head.status, response.body.to_vec(), range)
+}
+
+#[test]
+fn a_part_is_answered_from_a_whole_stored_response() {
+    let route = Route::ok("image/png", "0123456789")
+        .with_header("Cache-Control", "max-age=60")
+        .with_header("ETag", "\"v1\"")
+        .with_ranges();
+    let server = server(&[("/i", route)]);
+    let network = network();
+    let url = server.url("/i");
+    body(&network, image(&url));
+    for (range, bytes, content_range) in [
+        ("bytes=0-1", "01", "bytes 0-1/10"),
+        ("bytes=7-", "789", "bytes 7-9/10"),
+        ("bytes=-4", "6789", "bytes 6-9/10"),
+        ("bytes=8-99", "89", "bytes 8-9/10"),
+    ] {
+        let response = load(&network, part(&url, range));
+        assert_eq!(
+            response_header(&response, "content-range"),
+            Some(content_range)
+        );
+        assert_eq!(
+            response_header(&response, "content-length"),
+            Some(bytes.len().to_string().as_str())
+        );
+        assert_eq!(response_header(&response, "etag"), Some("\"v1\""));
+        let response = response.expect("it loads");
+        assert_eq!(
+            (response.head.status, response.body.to_vec()),
+            (206, bytes.into())
+        );
+        assert_eq!(response.head.status_text, "Partial Content");
+        assert_eq!(response.encoded_body_length, 0);
+    }
+    // One it can't satisfy gets the whole.
+    let whole = (200, b"0123456789".to_vec(), None);
+    assert_eq!(answered(&network, part(&url, "bytes=10-")), whole);
+    // From the cache or not at all, too.
+    let mut only = part(&url, "bytes=0-1");
+    only.load_flags.only_from_cache = true;
+    assert_eq!(answered(&network, only).1, b"01");
+    assert_eq!(hits(&server, "/i"), 1);
+    // Past the cache: what isn't one valid range, a method that isn't
+    // `GET`, and one with the caller's own validation.
+    body(&network, part(&url, "bytes=0-1,3-4"));
+    body(&network, part(&url, "bytes=2-1"));
+    let mut head = part(&url, "bytes=0-1");
+    head.method = "HEAD".to_owned();
+    load(&network, head).expect("it loads");
+    body(
+        &network,
+        with_header(part(&url, "bytes=0-1"), "if-none-match", "\"v1\""),
+    );
+    assert_eq!(hits(&server, "/i"), 5);
+    assert_eq!(
+        sent(&server, "/i", 1, "range").as_deref(),
+        Some("bytes=0-1,3-4")
+    );
+    // None of which changed what is stored.
+    assert_eq!(answered(&network, image(&url)), whole);
+    assert_eq!(hits(&server, "/i"), 5);
+}
+
+#[test]
+fn a_part_says_its_own_range_and_not_a_stored_one() {
+    let server = server(&[(
+        "/i",
+        Route::ok("image/png", "0123456789")
+            .with_header("Content-Range", "bytes 0-9/10")
+            .with_header("Cache-Control", "max-age=60"),
+    )]);
+    let network = network();
+    let url = server.url("/i");
+    body(&network, image(&url));
+    let of_it = (206, b"23".to_vec(), Some("bytes 2-3/10".to_owned()));
+    assert_eq!(answered(&network, part(&url, "bytes=2-3")), of_it);
+    assert_eq!(hits(&server, "/i"), 1);
+}
+
+#[test]
+fn a_part_of_a_stale_one_is_answered_once_validated() {
+    let route = Route::ok("image/png", "0123456789")
+        .with_header("Cache-Control", "no-cache")
+        .with_header("ETag", "\"v1\"")
+        .with_304_header("Cache-Control", "max-age=60")
+        .with_ranges();
+    let server = server(&[("/i", route)]);
+    let network = network();
+    let url = server.url("/i");
+    body(&network, image(&url));
+    let of_it = (206, b"23".to_vec(), Some("bytes 2-3/10".to_owned()));
+    assert_eq!(answered(&network, part(&url, "bytes=2-3")), of_it);
+    assert_eq!(hits(&server, "/i"), 2);
+    assert_eq!(
+        sent(&server, "/i", 1, "range").as_deref(),
+        Some("bytes=2-3")
+    );
+    assert_eq!(
+        sent(&server, "/i", 1, "if-none-match").as_deref(),
+        Some("\"v1\"")
+    );
+    // The `304` freshened all of it.
+    assert_eq!(answered(&network, part(&url, "bytes=2-3")), of_it);
+    assert_eq!(body(&network, image(&url)), b"0123456789");
+    assert_eq!(hits(&server, "/i"), 2);
+}
+
+/// What is left stored of `/i`, a stale `first` loaded whole, once a
+/// request for bytes 2 and 3 of it got `then`: its body, if any.
+fn left_after(first: Route, then: Route) -> Option<Vec<u8>> {
+    let server = server(&[("/i", first.then(then))]);
+    let network = network();
+    let url = server.url("/i");
+    body(&network, image(&url));
+    body(&network, part(&url, "bytes=2-3"));
+    assert_eq!(hits(&server, "/i"), 2);
+    let stored = flagged(&url, |flags| {
+        flags.only_from_cache = true;
+        flags.skip_cache_validation = true;
+    });
+    match load(&network, stored) {
+        Ok(response) => Some(response.body.to_vec()),
+        Err(error) => {
+            assert_eq!(error.code, NetErrorCode::CacheMiss);
+            None
+        }
+    }
+}
+
+#[test]
+fn a_part_of_another_version_drops_what_is_stored() {
+    let version = |body: &str, validator: (&str, &str)| {
+        Route::ok("image/png", body)
+            .with_header("Cache-Control", "no-cache")
+            .with_header(validator.0, validator.1)
+            .with_ranges()
+    };
+    let (v1, v2) = (("ETag", "\"v1\""), ("ETag", "\"v2\""));
+    let old = || version("0123456789", v1);
+    let kept = Some(b"0123456789".to_vec());
+    // The server answers with a part though nothing changed: it stays.
+    assert_eq!(left_after(old(), old()), kept);
+    // Another version, by its `ETag`, its length, or having none.
+    assert_eq!(left_after(old(), version("abcdefghij", v2)), None);
+    assert_eq!(left_after(old(), version("0123456789a", v1)), None);
+    let dated = |date| version("0123456789", ("Last-Modified", date));
+    let (monday, tuesday) = (
+        "Mon, 01 Jan 2024 00:00:00 GMT",
+        "Tue, 02 Jan 2024 00:00:00 GMT",
+    );
+    assert_eq!(left_after(old(), dated(monday)), None);
+    // Without an `ETag`, by `Last-Modified`.
+    assert_eq!(left_after(dated(monday), dated(monday)), kept);
+    assert_eq!(left_after(dated(monday), dated(tuesday)), None);
+    // The range isn't one of the resource any more.
+    let gone = Route::new(416, "").with_header("Content-Range", "bytes */1");
+    assert_eq!(left_after(old(), gone.clone()), None);
+    // With nothing to validate it with, that says nothing of it.
+    let bare = Route::ok("image/png", "0123456789");
+    assert_eq!(left_after(bare, gone), kept);
+    // A server without ranges sends all of the new one.
+    let whole = Route::ok("image/png", "new").with_header("ETag", "\"v2\"");
+    assert_eq!(left_after(old(), whole), Some(b"new".to_vec()));
+}
+
+#[test]
+fn a_part_with_nothing_stored_isnt_kept_but_a_whole_answer_is() {
+    let server = server(&[
+        (
+            "/parts",
+            Route::ok("image/png", "0123456789")
+                .with_header("Cache-Control", "max-age=60")
+                .with_ranges(),
+        ),
+        (
+            "/whole",
+            Route::ok("image/png", "0123456789").with_header("Cache-Control", "max-age=60"),
+        ),
+    ]);
+    let network = network();
+    let (parts, whole) = (server.url("/parts"), server.url("/whole"));
+    let of_it = (206, b"01".to_vec(), Some("bytes 0-1/10".to_owned()));
+    for _ in 0..2 {
+        assert_eq!(answered(&network, part(&parts, "bytes=0-1")), of_it);
+    }
+    assert_eq!(hits(&server, "/parts"), 2);
+    // A server without ranges sent all there is.
+    let all = (200, b"0123456789".to_vec(), None);
+    assert_eq!(answered(&network, part(&whole, "bytes=0-1")), all);
+    assert_eq!(answered(&network, part(&whole, "bytes=0-1")), of_it);
+    assert_eq!(body(&network, image(&whole)), b"0123456789");
+    assert_eq!(hits(&server, "/whole"), 1);
+    // Fetched again though it is stored, a part leaves it.
+    let mut again = part(&whole, "bytes=0-1");
+    again.load_flags.bypass_cache = true;
+    assert_eq!(answered(&network, again), all);
+    assert_eq!(hits(&server, "/whole"), 2);
+}
+
+#[test]
+fn a_part_fetched_again_leaves_the_same_version_stored() {
+    let route = |tag: &str| {
+        Route::ok("image/png", "0123456789")
+            .with_header("Cache-Control", "max-age=60")
+            .with_header("ETag", tag)
+            .with_ranges()
+    };
+    let server = server(&[
+        ("/same", route("\"v1\"")),
+        ("/new", route("\"v1\"").then(route("\"v2\""))),
+    ]);
+    let network = network();
+    for (path, hits_after) in [("/same", 2), ("/new", 3)] {
+        let url = server.url(path);
+        body(&network, image(&url));
+        let mut again = part(&url, "bytes=0-1");
+        again.load_flags.bypass_cache = true;
+        assert_eq!(answered(&network, again).0, 206);
+        assert_eq!(sent(&server, path, 1, "if-none-match"), None);
+        body(&network, image(&url));
+        assert_eq!(hits(&server, path), hits_after, "{path}");
+    }
+}
+
+#[test]
+fn a_part_of_one_in_a_coding_goes_to_the_network() {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(b"0123456789").unwrap();
+    let coded = Route::ok("image/png", encoder.finish().unwrap())
+        .with_header("Content-Encoding", "gzip")
+        .with_header("ETag", "\"gzip\"")
+        .with_header("Cache-Control", "max-age=60");
+    let plain = Route::ok("image/png", "0123456789")
+        .with_header("ETag", "\"plain\"")
+        .with_ranges();
+    let server = server(&[("/i", coded.then(plain))]);
+    let network = network();
+    let url = server.url("/i");
+    assert_eq!(body(&network, image(&url)), b"0123456789");
+    let mut only = part(&url, "bytes=2-3");
+    only.load_flags.only_from_cache = true;
+    let error = load(&network, only).expect_err("a miss");
+    assert_eq!(error.code, NetErrorCode::CacheMiss);
+    assert_eq!(answered(&network, part(&url, "bytes=2-3")).1, b"23");
+    assert_eq!(hits(&server, "/i"), 2);
+    assert_eq!(sent(&server, "/i", 1, "if-none-match"), None);
+    // The coded one stays, for who wants all of it.
+    assert_eq!(body(&network, image(&url)), b"0123456789");
+    assert_eq!(hits(&server, "/i"), 2);
+}
+
+#[test]
+fn a_part_of_a_stored_error_or_redirect_is_all_of_it() {
+    let server = server(&[(
+        "/gone",
+        Route::new(404, "not here")
+            .with_header("Content-Type", "image/png")
+            .with_header("Cache-Control", "max-age=60"),
+    )]);
+    let network = network();
+    let url = server.url("/gone");
+    let all = (404, b"not here".to_vec(), None);
+    assert_eq!(answered(&network, part(&url, "bytes=0-1")), all);
+    assert_eq!(answered(&network, part(&url, "bytes=0-1")), all);
+    assert_eq!(hits(&server, "/gone"), 1);
+}
+
+#[test]
+fn a_part_of_what_was_an_error_drops_the_error() {
+    // Nothing but its status tells it from the resource.
+    let server = server(&[(
+        "/back",
+        Route::new(404, "0123456789")
+            .with_header("Content-Type", "image/png")
+            .with_header("Cache-Control", "max-age=60")
+            .then(
+                Route::ok("image/png", "0123456789")
+                    .with_header("Cache-Control", "max-age=60")
+                    .with_ranges(),
+            ),
+    )]);
+    let network = network();
+    let url = server.url("/back");
+    assert_eq!(answered(&network, image(&url)).0, 404);
+    let mut again = part(&url, "bytes=0-1");
+    again.load_flags.bypass_cache = true;
+    assert_eq!(answered(&network, again).0, 206);
+    assert_eq!(answered(&network, image(&url)).0, 200);
+    assert_eq!(hits(&server, "/back"), 3);
+}
+
+#[test]
+fn a_small_answer_to_a_range_keeps_no_other_load_waiting() {
+    // More than its pipe takes, less than a large one.
+    let file = bytes(MIB * 3 / 2);
+    let server = server(&[(
+        "/file",
+        Route::ok("audio/mpeg", file.clone()).with_header("Cache-Control", "max-age=60"),
+    )]);
+    let network = network();
+    let url = server.url("/file");
+    let _playing = stalled(&network, part(&url, "bytes=0-"));
+    // The second is kept: one that had waited in vain would have gone past
+    // the cache.
+    for _ in 0..2 {
+        assert!(body(&network, image(&url)) == file);
+        assert_eq!(hits(&server, "/file"), 2);
+    }
 }
 
 #[test]
@@ -563,6 +897,103 @@ fn loads_at_once_for_one_key_reach_the_server_once() {
         assert_eq!(result.expect("it loads").body.to_vec(), b"pixels");
     }
     assert_eq!(hits(&server, "/slow"), 1);
+}
+
+/// A load whose response came and whose body nobody reads: a player with
+/// enough of its file, say. The body stops once its pipe is full.
+struct Stalled {
+    _handle: LoadHandle,
+    _body: data_pipe::Consumer,
+}
+
+fn stalled(network: &NetworkContext, request: ResourceRequest) -> Stalled {
+    struct Client(crossbeam_channel::Sender<data_pipe::Consumer>);
+    impl UrlLoaderClient for Client {
+        fn on_receive_redirect(&mut self, _: RedirectInfo) {}
+        fn on_receive_response(&mut self, _: ResponseHead, body: data_pipe::Consumer) {
+            let _ = self.0.send(body);
+        }
+        fn on_complete(&mut self, _: CompletionStatus) {}
+    }
+    let (tx, rx) = unbounded();
+    let handle = network.load(request, AtRedirects::Follow, Client(tx));
+    Stalled {
+        _handle: handle,
+        _body: rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the response comes"),
+    }
+}
+
+const MIB: usize = 1024 * 1024;
+
+/// A body of `length` bytes, no two pieces of it alike.
+fn bytes(length: usize) -> Vec<u8> {
+    (0..length).map(|n| (n % 251) as u8).collect()
+}
+
+#[test]
+fn a_large_file_being_loaded_keeps_no_other_load_waiting() {
+    let file = bytes(3 * MIB);
+    let server = server(&[(
+        "/file",
+        Route::ok("audio/mpeg", file.clone()).with_header("Cache-Control", "max-age=60"),
+    )]);
+    let network = network();
+    let url = server.url("/file");
+    let playing = stalled(&network, image(&url));
+    // While it plays, another gets all of it, and keeps it for the next.
+    assert!(body(&network, image(&url)) == file);
+    assert_eq!(hits(&server, "/file"), 2);
+    assert!(body(&network, image(&url)) == file);
+    assert_eq!(hits(&server, "/file"), 2);
+    // The first one given up on, what was kept stays.
+    drop(playing);
+    assert!(body(&network, image(&url)) == file);
+    assert_eq!(hits(&server, "/file"), 2);
+}
+
+#[test]
+fn a_load_kept_waiting_too_long_goes_past_the_cache() {
+    let gate = Gate::new();
+    let server = server(&[(
+        "/slow",
+        Route::ok("image/png", "first")
+            .with_header("Cache-Control", "max-age=60")
+            .held(&gate)
+            .then(Route::ok("image/png", "second").with_header("Cache-Control", "max-age=60")),
+    )]);
+    let network = NetworkContext::start(NetworkContextParams {
+        http_cache_lock_timeout: Duration::from_millis(100),
+        ..NetworkContextParams::default()
+    })
+    .expect("the network service starts");
+    let url = server.url("/slow");
+    let (tx, rx) = unbounded();
+    crate::whole::fetch(&network, image(&url), move |result| {
+        let _ = tx.send(result);
+    });
+    // The server has the first one's request, which it doesn't answer: the
+    // cache is that load's.
+    while hits(&server, "/slow") == 0 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let error = load(
+        &network,
+        flagged(&url, |flags| flags.only_from_cache = true),
+    )
+    .expect_err("the cache is busy");
+    assert_eq!(error.code, NetErrorCode::CacheMiss);
+    assert_eq!(body(&network, image(&url)), b"second");
+    gate.open();
+    let first = rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the network service answers")
+        .expect("it loads");
+    assert_eq!(first.body.to_vec(), b"first");
+    // Only the one that had its turn is kept.
+    assert_eq!(body(&network, image(&url)), b"first");
+    assert_eq!(hits(&server, "/slow"), 2);
 }
 
 fn flagged(url: &str, set: impl FnOnce(&mut LoadFlags)) -> ResourceRequest {

@@ -23,6 +23,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use crate::http_cache::range::{ByteRange, content_range};
+
 /// Holds the answers of the routes it is given to ([`Route::held`]) until
 /// it is opened: their requests reach the server, which records them, and
 /// waits; one the client gives up meanwhile (over HTTP) is recorded
@@ -96,8 +98,8 @@ pub struct Route {
     /// What its `304` says in place of the route's headers of the same
     /// names (a server telling a new freshness, say).
     pub not_modified_headers: Vec<(String, String)>,
-    /// Answers a request for the body from some byte on (`Range: bytes=9-`)
-    /// with that part of it, a `206` ([`with_ranges`](Self::with_ranges)).
+    /// Answers a request for one range of the body's bytes with that part of
+    /// it, a `206` ([`with_ranges`](Self::with_ranges)).
     pub ranges: bool,
     /// What answers every request after the first: a page that moved
     /// meanwhile, say ([`then`](Self::then)). Shared by the route's clones.
@@ -222,17 +224,16 @@ impl Route {
     /// part of the body, as [`ranges`](Self::ranges) says.
     fn part(&self, headers: &[(String, String)]) -> Option<Route> {
         let (_, range) = headers.iter().find(|(name, _)| name == "range")?;
-        let from = range.strip_prefix("bytes=")?.strip_suffix('-')?;
-        let len = self.body.len();
-        let from: usize = from.parse().ok()?;
-        if !self.ranges || from >= len {
+        if !self.ranges {
             return None;
         }
+        let len = u64::try_from(self.body.len()).ok()?;
+        let of_it = ByteRange::parse(range)?.of(len)?;
+        let bytes = usize::try_from(of_it.start).ok()?..usize::try_from(of_it.end).ok()?;
         let mut part = self.clone();
         part.status = 206;
-        part.body.drain(..from);
-        let last = len.saturating_sub(1);
-        Some(part.with_header("Content-Range", &format!("bytes {from}-{last}/{len}")))
+        part.body = self.body.get(bytes)?.to_vec();
+        Some(part.with_header("Content-Range", &content_range(&of_it, len)))
     }
 
     /// This route for the first request, `next` for those after.

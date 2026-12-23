@@ -21,6 +21,7 @@ use crate::blocked_loopback::BlockedLoopbackPorts;
 use crate::content_encoding;
 use crate::host_mapping::{HostMapping, HostMappingRules};
 use crate::http_cache;
+use crate::http_cache::body::{ReadFailure, StoredBody};
 use crate::request_groups::{GroupKey, MAX_REQUESTS_PER_GROUP, RequestGroups, RequestSlot};
 
 /// Default idle read timeout applied to response headers and non-EventSource
@@ -418,8 +419,8 @@ impl HttpTransport {
 /// its codings undone (`HttpStreamParser::ReadResponseBody`, then the
 /// `SourceStream`s). Dropping it before its end closes the connection
 /// (HTTP/1) or the stream (HTTP/2): a preflight's and a redirect's aren't
-/// read. One the HTTP cache answers has the pieces it stored instead, still
-/// in their codings, which it undoes the same way.
+/// read. One the HTTP cache answers has the body it stored instead, still
+/// in its codings, which it undoes the same way.
 pub(crate) struct HttpBody {
     /// Until the body is over.
     source: Option<Source>,
@@ -429,7 +430,7 @@ pub(crate) struct HttpBody {
     close_delimited: bool,
     decoder: content_encoding::Decoder,
     /// How many bytes it takes on the wire, before decoding, if that is
-    /// known ahead (`Content-Length`, or a stored body's pieces).
+    /// known ahead (`Content-Length`, or a stored body's).
     wire_length: Option<u64>,
     /// How many bytes came on the wire so far, before decoding.
     encoded_length: u64,
@@ -447,18 +448,15 @@ enum Source {
         response: reqwest::Response,
         _turn: Option<RequestSlot>,
     },
-    Stored(std::collections::VecDeque<Bytes>),
+    Stored(StoredBody),
 }
 
 impl HttpBody {
-    /// A stored body, its pieces as they came on the wire, in
-    /// `content_encoding`.
-    pub(crate) fn stored(url: Url, pieces: Vec<Bytes>, content_encoding: Option<&str>) -> Self {
-        let wire_length = pieces.iter().try_fold(0u64, |length, piece| {
-            length.checked_add(u64::try_from(piece.len()).ok()?)
-        });
+    /// A stored body, as it came on the wire, in `content_encoding`.
+    pub(crate) fn stored(url: Url, body: StoredBody, content_encoding: Option<&str>) -> Self {
+        let wire_length = Some(body.length());
         Self {
-            source: Some(Source::Stored(pieces.into())),
+            source: Some(Source::Stored(body)),
             url,
             close_delimited: false,
             decoder: content_encoding::Decoder::new(content_encoding),
@@ -517,7 +515,16 @@ impl HttpBody {
                         }
                     }
                 }
-                Source::Stored(pieces) => pieces.pop_front(),
+                Source::Stored(body) => match body.next().await {
+                    Ok(piece) => piece,
+                    Err(ReadFailure) => {
+                        self.source = None;
+                        return Err(NetError::new(
+                            NetErrorCode::Failed,
+                            format!("{}: the HTTP cache couldn't read the body on", self.url),
+                        ));
+                    }
+                },
             };
             let decoded = match chunk {
                 Some(chunk) => {
@@ -558,6 +565,11 @@ impl HttpBody {
     /// was undone): all of them, once it is over; none for a stored one.
     pub(crate) fn encoded_length(&self) -> u64 {
         self.encoded_length
+    }
+
+    /// How long the body is on the wire, if that is known ahead.
+    pub(crate) fn wire_length(&self) -> Option<u64> {
+        self.wire_length
     }
 
     /// How long the body will be once decoded, if that is known ahead:
@@ -1172,8 +1184,8 @@ mod tests {
     #[test]
     fn a_bodys_decoded_length_is_known_ahead_only_when_nothing_is_to_decode() {
         let url = Url::parse("http://a.test/").unwrap();
-        let pieces = vec![Bytes::from_static(b"abc"), Bytes::from_static(b"de")];
-        let stored = |coding| HttpBody::stored(url.clone(), pieces.clone(), coding);
+        let pieces = [Bytes::from_static(b"abc"), Bytes::from_static(b"de")];
+        let stored = |coding| HttpBody::stored(url.clone(), pieces.clone().into(), coding);
         assert_eq!(stored(None).expected_len(), Some(5));
         assert_eq!(stored(Some("identity")).expected_len(), Some(5));
         // A coded body's length on the wire says nothing of its decoded

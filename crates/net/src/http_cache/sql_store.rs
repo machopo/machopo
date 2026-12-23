@@ -5,13 +5,17 @@
 //! its head; its body is rows of `blobs`, pieces of at most
 //! [`WRITE_BUFFER`] written as they come. A row is complete once its body
 //! is all there: one that isn't (its load still going, or the browser gone
-//! before it ended) isn't read, and goes at the next start.
+//! before it ended) isn't read, and goes at the next start; so does one that
+//! was complete and no key has any more, kept for the body still read from it.
+//! A body is read a piece at a time, a `blobs` row or what is wanted of
+//! it; its first comes with the head, so a small one takes one trip.
 //!
 //! Commits don't wait for the disk (`synchronous=OFF`): what was written
 //! survives machopo crashing, not the system. A database found damaged in
 //! use is razed, and the cache starts over empty (`RazeAndPoison`).
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 
@@ -20,7 +24,9 @@ use sql::rusqlite::{self, OptionalExtension, params};
 use sql::{Database, Synchronous};
 use tokio::sync::oneshot;
 
-use super::entry::StoredResponse;
+use super::entry::{EntryId, StoredResponse};
+use super::length_of;
+use super::range::ByteRange;
 use super::vary::VaryData;
 use crate::cookies::Time;
 use crate::database_thread::DatabaseThread;
@@ -61,34 +67,72 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE resources (
         PRIMARY KEY (res_id, start)
     ) WITHOUT ROWID;"];
 
+/// The highest number a database's entries may have as it is opened, which
+/// leaves enough for those to come. This machopo gives none near it: one
+/// that has it is damaged.
+const MAX_ENTRY_ID: EntryId = i64::MAX / 2;
+
 /// A complete entry as the database has it, for the cache's index.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct IndexEntry {
+    pub(crate) id: EntryId,
     pub(crate) key: String,
     pub(crate) size: u64,
     pub(crate) last_used: Time,
 }
 
+/// A complete entry as it is opened: its head, how long its body is, the
+/// part of it that was asked for, if not all, and the first piece of that.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Opened {
+    pub(crate) response: StoredResponse,
+    pub(crate) length: u64,
+    pub(crate) part: Option<Range<u64>>,
+    pub(crate) first: Bytes,
+}
+
+/// Entries that are no longer a key's.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Gone {
+    /// Those whose rows go, also what was written of one not complete.
+    pub(crate) deleted: Vec<EntryId>,
+    /// Those whose rows stay until they are read, or the next start.
+    pub(crate) doomed: Vec<EntryId>,
+}
+
+impl Gone {
+    pub(crate) fn deleted(id: EntryId) -> Self {
+        Self {
+            deleted: vec![id],
+            doomed: Vec::new(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.deleted.is_empty() && self.doomed.is_empty()
+    }
+}
+
 /// What the thread is told to do (Chromium's store's operations), and the
-/// order to close. A write is known by its key: the cache lets one load
-/// at a time write a key.
+/// order to close. An entry is known by its number: a key may have several
+/// at once, being written, or no longer its.
 enum Op {
-    Read(String, oneshot::Sender<Option<StoredResponse>>),
+    Open(EntryId, Option<ByteRange>, oneshot::Sender<Option<Opened>>),
+    /// The first piece there is of these bytes of the entry's body.
+    Read(EntryId, Range<u64>, oneshot::Sender<Option<Bytes>>),
     /// A new entry for the key, its head (its body to come): a row not yet
     /// complete.
-    Begin(String, Box<StoredResponse>),
-    Append(String, Bytes),
-    /// The body is all there: the entry replaces the key's last one.
-    Finish(String, Time),
-    /// The load ended short: what was written of it goes.
-    Abandon(String),
-    /// The key's complete entry has a new head (a `304`'s), the size it
-    /// makes, and was used then.
-    UpdateHead(String, Box<StoredResponse>, u64, Time),
-    Remove(String),
-    RemoveKeys(Vec<String>, Box<dyn FnOnce() + Send>),
-    Touch(String, Time),
-    Clear(Box<dyn FnOnce() + Send>),
+    Begin(EntryId, String, Box<StoredResponse>),
+    Append(EntryId, Bytes),
+    /// The body is all there, and what the entry replaces goes.
+    Finish(EntryId, Time, Gone),
+    /// The entry has a new head (a `304`'s), the size it makes, and was
+    /// used then.
+    UpdateHead(EntryId, Box<StoredResponse>, u64, Time),
+    Remove(Gone, Option<Box<dyn FnOnce() + Send>>),
+    Touch(EntryId, Time),
+    /// Every entry goes but the rows of these, which are doomed.
+    Clear(Vec<EntryId>, Box<dyn FnOnce() + Send>),
     Close,
 }
 
@@ -156,64 +200,73 @@ impl SqlStore {
         ))
     }
 
-    /// The key's complete entry, body and all, once read; none if there
-    /// is none, or it can't be read.
-    pub(crate) fn read(&self, key: &str) -> oneshot::Receiver<Option<StoredResponse>> {
-        let (read, answer) = oneshot::channel();
-        self.send(Op::Read(key.to_owned(), read));
+    /// Entry `id`, its body from where `range` asks for it, once read; none
+    /// if there is none, or it can't be read.
+    pub(crate) fn open_entry(
+        &self,
+        id: EntryId,
+        range: Option<ByteRange>,
+    ) -> oneshot::Receiver<Option<Opened>> {
+        let (opened, answer) = oneshot::channel();
+        self.send(Op::Open(id, range, opened));
         answer
     }
 
-    /// Starts a new entry for `key`: `head` (its body ignored) with the
-    /// body [`Self::append`] gives, complete at [`Self::finish`].
-    pub(crate) fn begin(&self, key: &str, head: StoredResponse) {
-        self.send(Op::Begin(key.to_owned(), Box::new(head)));
+    /// The first piece, never an empty one, of the bytes `wanted` of entry
+    /// `id`'s body, once read; none if they aren't there.
+    pub(crate) fn read(&self, id: EntryId, wanted: Range<u64>) -> oneshot::Receiver<Option<Bytes>> {
+        let (read, answer) = oneshot::channel();
+        self.send(Op::Read(id, wanted, read));
+        answer
     }
 
-    pub(crate) fn append(&self, key: &str, piece: Bytes) {
-        self.send(Op::Append(key.to_owned(), piece));
+    /// Starts a new entry for `key`, `id`: `head` with the body
+    /// [`Self::append`] gives, complete at [`Self::finish`].
+    pub(crate) fn begin(&self, id: EntryId, key: &str, head: StoredResponse) {
+        self.send(Op::Begin(id, key.to_owned(), Box::new(head)));
     }
 
-    /// The body is all there: the entry, last used at `now`, replaces the
-    /// key's last one.
-    pub(crate) fn finish(&self, key: &str, now: Time) {
-        self.send(Op::Finish(key.to_owned(), now));
+    pub(crate) fn append(&self, id: EntryId, piece: Bytes) {
+        self.send(Op::Append(id, piece));
     }
 
-    /// The body won't all come: what was written of it goes.
-    pub(crate) fn abandon(&self, key: &str) {
-        self.send(Op::Abandon(key.to_owned()));
+    /// The body is all there: the entry, last used at `now`, is complete,
+    /// in place of `gone` (at once: never both, or neither).
+    pub(crate) fn finish(&self, id: EntryId, now: Time, gone: Gone) {
+        self.send(Op::Finish(id, now, gone));
     }
 
-    /// The key's complete entry has `head` (its body ignored), which makes
-    /// it `size`, and was used at `at`.
-    pub(crate) fn update_head(&self, key: &str, head: StoredResponse, size: u64, at: Time) {
-        self.send(Op::UpdateHead(key.to_owned(), Box::new(head), size, at));
+    /// The entry has `head`, which makes it `size`, and was used at `at`.
+    pub(crate) fn update_head(&self, id: EntryId, head: StoredResponse, size: u64, at: Time) {
+        self.send(Op::UpdateHead(id, Box::new(head), size, at));
     }
 
-    /// The key's complete entry goes (one being written stays).
-    pub(crate) fn remove(&self, key: &str) {
-        self.send(Op::Remove(key.to_owned()));
+    /// `gone` is no key's any more.
+    pub(crate) fn remove(&self, gone: Gone) {
+        if !gone.is_empty() {
+            self.send(Op::Remove(gone, None));
+        }
     }
 
-    /// Deletes every complete or in-flight entry in `keys` in one transaction,
-    /// then calls `done` (including immediately if the store thread has gone).
-    pub(crate) fn remove_keys(&self, keys: Vec<String>, done: impl FnOnce() + Send + 'static) {
-        if let Err(mpsc::SendError(Op::RemoveKeys(_, done))) =
-            self.ops.send(Op::RemoveKeys(keys, Box::new(done)))
+    /// `gone` is no key's any more, in one transaction, then calls `done`
+    /// (including immediately if the store thread has gone).
+    pub(crate) fn remove_then(&self, gone: Gone, done: impl FnOnce() + Send + 'static) {
+        if let Err(mpsc::SendError(Op::Remove(_, Some(done)))) =
+            self.ops.send(Op::Remove(gone, Some(Box::new(done))))
         {
             done();
         }
     }
 
-    /// The key's complete entry was used at `at`.
-    pub(crate) fn touch(&self, key: &str, at: Time) {
-        self.send(Op::Touch(key.to_owned(), at));
+    /// The entry was used at `at`.
+    pub(crate) fn touch(&self, id: EntryId, at: Time) {
+        self.send(Op::Touch(id, at));
     }
 
-    /// Every entry goes, those being written too; then `done`.
-    pub(crate) fn clear(&self, done: impl FnOnce() + Send + 'static) {
-        self.send(Op::Clear(Box::new(done)));
+    /// Every entry goes, those being written too, but the rows of `doomed`,
+    /// still being read; then `done`.
+    pub(crate) fn clear(&self, doomed: Vec<EntryId>, done: impl FnOnce() + Send + 'static) {
+        self.send(Op::Clear(doomed, Box::new(done)));
     }
 
     fn send(&self, op: Op) {
@@ -222,9 +275,8 @@ impl SqlStore {
     }
 }
 
-/// An entry being written: its row, and its body's pieces not written yet.
+/// An entry being written: its body's pieces not written yet.
 struct Writing {
-    res_id: i64,
     buffer: Vec<Bytes>,
     buffered: usize,
     /// Where the next piece written starts in the body.
@@ -236,7 +288,7 @@ struct Writing {
 /// entries being written.
 struct Store<'a> {
     database: Option<Database>,
-    writing: HashMap<String, Writing>,
+    writing: HashMap<EntryId, Writing>,
     on_razed: &'a dyn Fn(),
 }
 
@@ -281,97 +333,92 @@ fn run(
 impl Store<'_> {
     fn handle(&mut self, op: Op) {
         match op {
-            Op::Read(key, read) => {
-                let response = self.with(|db| read_entry(db, &key)).flatten();
-                let _ = read.send(response);
+            // Not for one given up on meanwhile.
+            Op::Open(_, _, opened) if opened.is_closed() => {}
+            Op::Read(_, _, read) if read.is_closed() => {}
+            Op::Open(id, range, opened) => {
+                let entry = self.with(|db| open_entry(db, id, range)).flatten();
+                let _ = opened.send(entry);
             }
-            Op::Begin(key, head) => self.begin(key, &head),
-            Op::Append(key, piece) => self.append(&key, piece),
-            Op::Finish(key, now) => self.finish(&key, now),
-            Op::Abandon(key) => {
-                if let Some(writing) = self.writing.remove(&key) {
-                    self.with(|db| delete_rows(db, writing.res_id));
+            Op::Read(id, wanted, read) => {
+                let piece = self.with(|db| read_piece(db, id, &wanted)).flatten();
+                let _ = read.send(piece);
+            }
+            Op::Begin(id, key, head) => self.begin(id, key, &head),
+            Op::Append(id, piece) => self.append(id, piece),
+            Op::Finish(id, now, gone) => self.finish(id, now, &gone),
+            Op::UpdateHead(id, head, size, at) => self.update_head(id, &head, size, at),
+            Op::Remove(gone, done) => {
+                for id in &gone.deleted {
+                    self.writing.remove(id);
+                }
+                self.with(|db| {
+                    let transaction = db.transaction()?;
+                    remove(&transaction, &gone)?;
+                    transaction.commit()
+                });
+                if let Some(done) = done {
+                    done();
                 }
             }
-            Op::UpdateHead(key, head, size, at) => self.update_head(&key, &head, size, at),
-            Op::Remove(key) => {
-                self.with(|db| delete_complete(db, &key));
-            }
-            Op::RemoveKeys(keys, done) => {
-                let mut abandoned = Vec::new();
-                for key in &keys {
-                    if let Some(writing) = self.writing.remove(key) {
-                        abandoned.push(writing.res_id);
-                    }
-                }
-                if !keys.is_empty() {
-                    self.with(|db| {
-                        let transaction = db.transaction()?;
-                        for res_id in &abandoned {
-                            delete_rows(&transaction, *res_id)?;
-                        }
-                        for key in &keys {
-                            delete_complete(&transaction, key)?;
-                        }
-                        transaction.commit()
-                    });
-                }
-                done();
-            }
-            Op::Touch(key, at) => {
+            Op::Touch(id, at) => {
                 self.with(|db| {
                     db.execute(
-                        "UPDATE resources SET last_used = ? WHERE cache_key = ? AND complete = 1",
-                        params![at.unix_micros(), key],
+                        "UPDATE resources SET last_used = ? WHERE res_id = ?",
+                        params![at.unix_micros(), id],
                     )
                 });
             }
-            Op::Clear(done) => {
+            Op::Clear(doomed, done) => {
                 self.writing.clear();
-                self.with(|db| db.execute_batch("DELETE FROM blobs; DELETE FROM resources;"));
+                self.with(|db| clear(db, doomed));
                 done();
             }
             Op::Close => {}
         }
     }
 
-    /// Deletes what wasn't complete (the browser gone before its load
-    /// ended), and reads the rest: the complete entries.
+    /// Deletes what wasn't complete (the browser gone before its load, or
+    /// what read a doomed one, ended), and reads the rest: the complete
+    /// entries.
     fn load(&mut self) -> Option<Vec<IndexEntry>> {
-        self.with(|db| {
+        let entries = self.with(|db| {
             db.execute_batch(
                 "DELETE FROM blobs WHERE res_id IN (SELECT res_id FROM resources WHERE complete = 0);
                  DELETE FROM resources WHERE complete = 0;",
             )?;
             let mut statement =
-                db.prepare("SELECT cache_key, size, last_used FROM resources")?;
+                db.prepare("SELECT res_id, cache_key, size, last_used FROM resources")?;
             let rows = statement.query_map([], |row| {
                 Ok(IndexEntry {
-                    key: row.get(0)?,
-                    size: u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
-                    last_used: Time::from_unix_micros(row.get(2)?),
+                    id: row.get(0)?,
+                    key: row.get(1)?,
+                    size: u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
+                    last_used: Time::from_unix_micros(row.get(3)?),
                 })
             })?;
-            rows.collect()
-        })
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        if entries.iter().any(|entry| entry.id > MAX_ENTRY_ID) {
+            tracing::warn!("the HTTP cache's entries have no numbers left: started over");
+            self.raze();
+            return None;
+        }
+        Some(entries)
     }
 
-    fn begin(&mut self, key: String, head: &StoredResponse) {
-        // A write of the key not finished (its load gone without a word)
-        // gives way.
-        if let Some(old) = self.writing.remove(&key) {
-            self.with(|db| delete_rows(db, old.res_id));
-        }
+    fn begin(&mut self, id: EntryId, key: String, head: &StoredResponse) {
         let Some(headers) = encode_headers(&head.headers) else {
             return;
         };
         let vary = vary_column(head.vary.as_ref());
-        let res_id = self.with(|db| {
+        let begun = self.with(|db| {
             db.execute(
-                "INSERT INTO resources (cache_key, complete, last_used, size, status, status_text,
-                     protocol, headers, request_time, response_time, vary)
-                 VALUES (?, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO resources (res_id, cache_key, complete, last_used, size, status,
+                     status_text, protocol, headers, request_time, response_time, vary)
+                 VALUES (?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?)",
                 params![
+                    id,
                     key,
                     head.status,
                     head.status_text,
@@ -381,29 +428,22 @@ impl Store<'_> {
                     head.response_time.unix_micros(),
                     vary,
                 ],
-            )?;
-            Ok(db.last_insert_rowid())
+            )
         });
-        if let Some(res_id) = res_id {
-            let size = StoredResponse {
-                body: Vec::new(),
-                ..head.clone()
-            }
-            .size();
+        if begun.is_some() {
             self.writing.insert(
-                key,
+                id,
                 Writing {
-                    res_id,
                     buffer: Vec::new(),
                     buffered: 0,
                     written: 0,
-                    size,
+                    size: head.size(),
                 },
             );
         }
     }
 
-    fn update_head(&mut self, key: &str, head: &StoredResponse, size: u64, at: Time) {
+    fn update_head(&mut self, id: EntryId, head: &StoredResponse, size: u64, at: Time) {
         let Some(headers) = encode_headers(&head.headers) else {
             return;
         };
@@ -412,7 +452,7 @@ impl Store<'_> {
             db.execute(
                 "UPDATE resources SET last_used = ?, size = ?, status = ?, status_text = ?,
                      protocol = ?, headers = ?, request_time = ?, response_time = ?, vary = ?
-                 WHERE cache_key = ? AND complete = 1",
+                 WHERE res_id = ?",
                 params![
                     at.unix_micros(),
                     i64::try_from(size).unwrap_or(i64::MAX),
@@ -423,31 +463,29 @@ impl Store<'_> {
                     head.request_time.unix_micros(),
                     head.response_time.unix_micros(),
                     vary,
-                    key,
+                    id,
                 ],
             )
         });
     }
 
-    fn append(&mut self, key: &str, piece: Bytes) {
-        let Some(writing) = self.writing.get_mut(key) else {
+    fn append(&mut self, id: EntryId, piece: Bytes) {
+        let Some(writing) = self.writing.get_mut(&id) else {
             // Cleared, or razed, since it began.
             return;
         };
-        writing.size = writing
-            .size
-            .saturating_add(u64::try_from(piece.len()).unwrap_or(u64::MAX));
+        writing.size = writing.size.saturating_add(length_of(&piece));
         writing.buffered = writing.buffered.saturating_add(piece.len());
         writing.buffer.push(piece);
         if writing.buffered >= WRITE_BUFFER {
-            self.flush(key);
+            self.flush(id);
         }
     }
 
-    /// Writes what `key`'s write holds of its body as a piece; a write
-    /// that fails is abandoned.
-    fn flush(&mut self, key: &str) {
-        let Some(writing) = self.writing.get_mut(key) else {
+    /// Writes what is held of entry `id`'s body as a piece; a write that
+    /// fails is abandoned.
+    fn flush(&mut self, id: EntryId) {
+        let Some(writing) = self.writing.get_mut(&id) else {
             return;
         };
         if writing.buffer.is_empty() {
@@ -455,38 +493,41 @@ impl Store<'_> {
         }
         let piece = std::mem::take(&mut writing.buffer).concat();
         writing.buffered = 0;
-        let (res_id, start) = (writing.res_id, writing.written);
+        let start = writing.written;
         writing.written = start.saturating_add(u64::try_from(piece.len()).unwrap_or(u64::MAX));
         let written = self.with(|db| {
             db.execute(
                 "INSERT INTO blobs (res_id, start, blob) VALUES (?, ?, ?)",
-                params![res_id, i64::try_from(start).unwrap_or(i64::MAX), piece],
+                params![id, i64::try_from(start).unwrap_or(i64::MAX), piece],
             )
         });
-        if written.is_none()
-            && let Some(writing) = self.writing.remove(key)
-        {
-            self.with(|db| delete_rows(db, writing.res_id));
+        if written.is_none() && self.writing.remove(&id).is_some() {
+            self.with(|db| delete_rows(db, id));
         }
     }
 
-    fn finish(&mut self, key: &str, now: Time) {
-        self.flush(key);
-        let Some(writing) = self.writing.remove(key) else {
-            return;
-        };
-        let size = i64::try_from(writing.size).unwrap_or(i64::MAX);
+    fn finish(&mut self, id: EntryId, now: Time, gone: &Gone) {
+        self.flush(id);
+        // None if it was abandoned: not complete, even if the rows that were
+        // to go are still there. What it was to replace goes all the same,
+        // as the cache no longer knows it.
+        let size = self
+            .writing
+            .remove(&id)
+            .map(|writing| i64::try_from(writing.size).unwrap_or(i64::MAX));
         let finished = self.with(|db| {
             let transaction = db.transaction()?;
-            delete_complete(&transaction, key)?;
-            transaction.execute(
-                "UPDATE resources SET complete = 1, size = ?, last_used = ? WHERE res_id = ?",
-                params![size, now.unix_micros(), writing.res_id],
-            )?;
+            remove(&transaction, gone)?;
+            if let Some(size) = size {
+                transaction.execute(
+                    "UPDATE resources SET complete = 1, size = ?, last_used = ? WHERE res_id = ?",
+                    params![size, now.unix_micros(), id],
+                )?;
+            }
             transaction.commit()
         });
         if finished.is_none() {
-            self.with(|db| delete_rows(db, writing.res_id));
+            self.with(|db| delete_rows(db, id));
         }
     }
 
@@ -534,55 +575,111 @@ fn vary_column(vary: Option<&VaryData>) -> Option<Vec<u8>> {
     })
 }
 
-/// The key's complete entry (and its body), if any.
-fn delete_complete(db: &rusqlite::Connection, key: &str) -> rusqlite::Result<usize> {
-    db.execute(
-        "DELETE FROM blobs WHERE res_id IN
-             (SELECT res_id FROM resources WHERE cache_key = ? AND complete = 1)",
-        [key],
-    )?;
-    db.execute(
-        "DELETE FROM resources WHERE cache_key = ? AND complete = 1",
-        [key],
-    )
+fn delete_rows(db: &rusqlite::Connection, id: EntryId) -> rusqlite::Result<usize> {
+    db.execute("DELETE FROM blobs WHERE res_id = ?", [id])?;
+    db.execute("DELETE FROM resources WHERE res_id = ?", [id])
 }
 
-fn delete_rows(db: &rusqlite::Connection, res_id: i64) -> rusqlite::Result<usize> {
-    db.execute("DELETE FROM blobs WHERE res_id = ?", [res_id])?;
-    db.execute("DELETE FROM resources WHERE res_id = ?", [res_id])
+/// The rows of `gone.deleted` go; those of `gone.doomed` are no complete
+/// entry's any more, so go at the next start if not before.
+fn remove(db: &rusqlite::Connection, gone: &Gone) -> rusqlite::Result<()> {
+    for id in &gone.doomed {
+        db.execute("UPDATE resources SET complete = 0 WHERE res_id = ?", [id])?;
+    }
+    for id in &gone.deleted {
+        delete_rows(db, *id)?;
+    }
+    Ok(())
 }
 
-/// The key's complete entry, its body's pieces in order; none if there is
-/// none, or its row isn't one this machopo could have written.
-fn read_entry(db: &rusqlite::Connection, key: &str) -> rusqlite::Result<Option<StoredResponse>> {
+/// Every row goes but those of `doomed`.
+fn clear(db: &mut rusqlite::Connection, doomed: Vec<EntryId>) -> rusqlite::Result<()> {
+    if doomed.is_empty() {
+        return db.execute_batch("DELETE FROM blobs; DELETE FROM resources;");
+    }
+    let transaction = db.transaction()?;
+    let deleted = transaction
+        .prepare("SELECT res_id FROM resources")?
+        .query_map([], |row| row.get(0))?
+        .filter(|id| !id.as_ref().is_ok_and(|id| doomed.contains(id)))
+        .collect::<rusqlite::Result<Vec<EntryId>>>()?;
+    remove(&transaction, &Gone { deleted, doomed })?;
+    transaction.commit()
+}
+
+/// The first piece there is of the bytes `wanted` of entry `id`'s body;
+/// none if they aren't there.
+fn read_piece(
+    db: &rusqlite::Connection,
+    id: EntryId,
+    wanted: &Range<u64>,
+) -> rusqlite::Result<Option<Bytes>> {
+    let Ok(from) = i64::try_from(wanted.start) else {
+        return Ok(None);
+    };
+    let row = db
+        .prepare_cached(
+            "SELECT start, blob FROM blobs WHERE res_id = ? AND start <= ?
+             ORDER BY start DESC LIMIT 1",
+        )?
+        .query_row(params![id, from], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
+        .optional()?;
+    Ok(row.and_then(|(start, blob)| {
+        let within = |at: u64| usize::try_from(at.checked_sub(u64::try_from(start).ok()?)?).ok();
+        let blob = Bytes::from(blob);
+        let (from, to) = (within(wanted.start)?, within(wanted.end)?.min(blob.len()));
+        (from < to).then(|| blob.slice(from..to))
+    }))
+}
+
+/// How long entry `id`'s body is: where its last piece ends.
+fn body_length(db: &rusqlite::Connection, id: EntryId) -> rusqlite::Result<Option<u64>> {
+    let last = db
+        .query_row(
+            "SELECT start, length(blob) FROM blobs WHERE res_id = ? ORDER BY start DESC LIMIT 1",
+            [id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()?;
+    Ok(match last {
+        None => Some(0),
+        Some((start, length)) => start
+            .checked_add(length)
+            .and_then(|end| u64::try_from(end).ok()),
+    })
+}
+
+/// Entry `id`, the first piece of what `range` asks of its body with it;
+/// none if there is none, or its rows aren't ones this machopo could have
+/// written.
+fn open_entry(
+    db: &rusqlite::Connection,
+    id: EntryId,
+    range: Option<ByteRange>,
+) -> rusqlite::Result<Option<Opened>> {
     let row = db
         .query_row(
-            "SELECT res_id, status, status_text, protocol, headers, request_time, response_time,
-                 vary
-             FROM resources WHERE cache_key = ? AND complete = 1",
-            [key],
+            "SELECT status, status_text, protocol, headers, request_time, response_time, vary
+             FROM resources WHERE res_id = ?",
+            [id],
             |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, Vec<u8>>(4)?,
+                    row.get::<_, Vec<u8>>(3)?,
+                    row.get::<_, i64>(4)?,
                     row.get::<_, i64>(5)?,
-                    row.get::<_, i64>(6)?,
-                    row.get::<_, Option<Vec<u8>>>(7)?,
+                    row.get::<_, Option<Vec<u8>>>(6)?,
                 ))
             },
         )
         .optional()?;
-    let Some((res_id, status, status_text, protocol, headers, request, response, vary)) = row
-    else {
+    let Some((status, status_text, protocol, headers, request, response, vary)) = row else {
         return Ok(None);
     };
-    let mut statement = db.prepare("SELECT blob FROM blobs WHERE res_id = ? ORDER BY start")?;
-    let body = statement
-        .query_map([res_id], |row| row.get::<_, Vec<u8>>(0).map(Bytes::from))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
     let vary = match vary {
         None => Some(None),
         Some(bytes) if bytes.is_empty() => Some(Some(VaryData::Star)),
@@ -599,10 +696,24 @@ fn read_entry(db: &rusqlite::Connection, key: &str) -> rusqlite::Result<Option<S
             request_time: Time::from_unix_micros(request),
             response_time: Time::from_unix_micros(response),
             vary: vary?,
-            body,
         })
     })();
-    Ok(response)
+    let (Some(response), Some(length)) = (response, body_length(db, id)?) else {
+        return Ok(None);
+    };
+    let part = response.part(range, length);
+    let wanted = part.clone().unwrap_or(0..length);
+    let first = if wanted.is_empty() {
+        Some(Bytes::new())
+    } else {
+        read_piece(db, id, &wanted)?
+    };
+    Ok(first.map(|first| Opened {
+        response,
+        length,
+        part,
+        first,
+    }))
 }
 
 /// The protocol's name as the transport gives it (`protocol_name`).
@@ -681,16 +792,33 @@ mod tests {
             request_time: Time::from_unix_micros(1_000),
             response_time: Time::from_unix_micros(2_000),
             vary: None,
-            body: vec![Bytes::from_static(b"ignored")],
         }
     }
 
-    fn read(store: &SqlStore, key: &str) -> Option<StoredResponse> {
-        store.read(key).blocking_recv().unwrap()
+    fn opened(store: &SqlStore, id: EntryId, range: Option<ByteRange>) -> Option<Opened> {
+        store.open_entry(id, range).blocking_recv().unwrap()
     }
 
-    fn body(response: &StoredResponse) -> Vec<u8> {
-        response.body.concat()
+    fn piece(store: &SqlStore, id: EntryId, wanted: Range<u64>) -> Option<Bytes> {
+        store.read(id, wanted).blocking_recv().unwrap()
+    }
+
+    /// Entry `id`'s body, read to its end; none if there is no such entry.
+    fn body(store: &SqlStore, id: EntryId) -> Option<Vec<u8>> {
+        let opened = opened(store, id, None)?;
+        let mut body = opened.first.to_vec();
+        while length_of(&body.clone().into()) < opened.length {
+            let from = length_of(&body.clone().into());
+            body.extend_from_slice(&piece(store, id, from..opened.length).unwrap());
+        }
+        Some(body)
+    }
+
+    /// An entry of `key`, `id`, whose body is `text`, complete.
+    fn write(store: &SqlStore, id: EntryId, key: &str, text: &'static [u8]) {
+        store.begin(id, key, head());
+        store.append(id, Bytes::from_static(text));
+        store.finish(id, Time::UNIX_EPOCH, Gone::default());
     }
 
     #[test]
@@ -699,43 +827,35 @@ mod tests {
         let dir = temp.path();
         let (store, thread, entries) = open(dir);
         assert_eq!(entries, []);
-        store.begin("k", head());
-        store.append("k", Bytes::from_static(b"p {"));
-        store.append("k", Bytes::from_static(b"}"));
-        store.finish("k", Time::from_unix_micros(5_000));
-        let read_now = read(&store, "k").unwrap();
+        store.begin(1, "k", head());
+        store.append(1, Bytes::from_static(b"p {"));
+        store.append(1, Bytes::from_static(b"}"));
+        store.finish(1, Time::from_unix_micros(5_000), Gone::default());
+        let read_now = opened(&store, 1, None).unwrap();
         drop(thread);
         let (store, _thread, entries) = open(dir);
-        let again = read(&store, "k").unwrap();
-        assert_eq!(read_now, again);
-        // Its head as it was, its body as it came, in one piece.
+        assert_eq!(opened(&store, 1, None).unwrap(), read_now);
+        // Its head as it was, and all of its body with it: one trip.
         assert_eq!(
-            StoredResponse {
-                body: Vec::new(),
-                ..again.clone()
-            },
-            StoredResponse {
-                body: Vec::new(),
-                ..head()
+            read_now,
+            Opened {
+                response: head(),
+                length: 4,
+                part: None,
+                first: Bytes::from_static(b"p {}"),
             }
         );
-        assert_eq!(body(&again), b"p {}");
-        assert_eq!(again.body.len(), 1);
         // Its size counts its head and body, as the memory backend's.
-        let size = StoredResponse {
-            body: vec![Bytes::from_static(b"p {}")],
-            ..head()
-        }
-        .size();
         assert_eq!(
             entries,
             [IndexEntry {
+                id: 1,
                 key: "k".to_owned(),
-                size,
+                size: head().size() + 4,
                 last_used: Time::from_unix_micros(5_000),
             }]
         );
-        assert_eq!(read(&store, "other"), None);
+        assert_eq!(opened(&store, 2, None), None);
     }
 
     #[test]
@@ -743,27 +863,74 @@ mod tests {
         let temp = scratch("pieces");
         let dir = temp.path();
         let (store, thread, _) = open(dir);
-        store.begin("k", head());
+        store.begin(1, "k", head());
         let piece = Bytes::from(vec![7u8; 200 * 1024]);
         for _ in 0..6 {
-            store.append("k", piece.clone());
+            store.append(1, piece.clone());
         }
-        store.finish("k", Time::UNIX_EPOCH);
-        let response = read(&store, "k").unwrap();
-        assert_eq!(body(&response), [7u8; 1200 * 1024]);
+        store.finish(1, Time::UNIX_EPOCH, Gone::default());
+        assert_eq!(body(&store, 1).unwrap(), [7u8; 1200 * 1024]);
         drop(thread);
         // 600 KiB, 600 KiB: a row each time 512 KiB or more is held.
         assert_eq!(rows(dir, "blobs"), 2);
     }
 
     #[test]
-    fn what_isnt_complete_isnt_read_and_goes_at_the_next_start() {
+    fn any_bytes_of_a_body_are_read_a_row_at_a_time() {
+        let temp = scratch("rows");
+        let (store, _thread, _) = open(temp.path());
+        store.begin(1, "k", head());
+        // Two rows of a byte more than what is held at most, and one of 10.
+        let row = WRITE_BUFFER + 1;
+        let whole: Vec<u8> = (0..2 * row + 10).map(|n| (n % 251) as u8).collect();
+        for part in whole.chunks(row) {
+            store.append(1, Bytes::copy_from_slice(part));
+        }
+        store.finish(1, Time::UNIX_EPOCH, Gone::default());
+        let at = |n: usize| u64::try_from(n).unwrap();
+        let end = whole.len();
+        for (from, to, read) in [
+            (0, end, row),
+            (row - 1, end, 1),
+            (row, end, row),
+            (row + 3, end, row - 3),
+            (row + 3, row + 5, 2),
+            (2 * row, end, 10),
+            (end - 1, end, 1),
+        ] {
+            let piece = piece(&store, 1, at(from)..at(to)).unwrap();
+            assert!(piece == whole[from..from + read], "{from}..{to}");
+        }
+        // Past its end, and of none.
+        assert_eq!(piece(&store, 1, at(end)..at(end + 1)), None);
+        assert_eq!(piece(&store, 2, 0..1), None);
+        assert_eq!(piece(&store, 1, u64::MAX - 1..u64::MAX), None);
+        // Opened for a part, it comes with the first of that.
+        let part = opened(&store, 1, Some(ByteRange::Last(12))).unwrap();
+        assert_eq!(part.length, at(end));
+        assert_eq!(part.part, Some(at(end - 12)..at(end)));
+        assert!(part.first == whole[end - 12..end - 10]);
+        let whole_of_it = opened(&store, 1, Some(ByteRange::From(at(end), None))).unwrap();
+        assert_eq!(whole_of_it.part, None);
+        assert!(whole_of_it.first == whole[..row]);
+    }
+
+    #[test]
+    fn an_empty_body_is_opened() {
+        let temp = scratch("empty");
+        let (store, _thread, _) = open(temp.path());
+        write(&store, 1, "k", b"");
+        let opened = opened(&store, 1, None).unwrap();
+        assert_eq!((opened.length, opened.first), (0, Bytes::new()));
+    }
+
+    #[test]
+    fn what_isnt_complete_goes_at_the_next_start() {
         let temp = scratch("incomplete");
         let dir = temp.path();
         let (store, thread, _) = open(dir);
-        store.begin("k", head());
-        store.append("k", Bytes::from(vec![1u8; WRITE_BUFFER]));
-        assert_eq!(read(&store, "k"), None);
+        store.begin(1, "k", head());
+        store.append(1, Bytes::from(vec![1u8; WRITE_BUFFER]));
         // The browser goes before the load ends.
         drop(thread);
         assert_eq!(rows(dir, "resources"), 1);
@@ -776,36 +943,40 @@ mod tests {
     }
 
     #[test]
-    fn a_write_begun_again_drops_the_one_before() {
-        let temp = scratch("begun-again");
+    fn two_writes_of_a_key_dont_mix() {
+        let temp = scratch("two-writes");
         let dir = temp.path();
         let (store, thread, _) = open(dir);
-        store.begin("k", head());
-        store.append("k", Bytes::from(vec![1u8; WRITE_BUFFER]));
-        store.begin("k", head());
-        store.append("k", Bytes::from_static(b"x"));
-        store.finish("k", Time::UNIX_EPOCH);
-        assert_eq!(body(&read(&store, "k").unwrap()), b"x");
+        store.begin(1, "k", head());
+        store.begin(2, "k", head());
+        // A row of each, and the rest of each held.
+        for (id, byte) in [(1, 1u8), (2, 2), (1, 1), (2, 2)] {
+            store.append(id, Bytes::from(vec![byte; WRITE_BUFFER]));
+        }
+        store.append(1, Bytes::from_static(b"x"));
+        store.append(2, Bytes::from_static(b"y"));
+        store.finish(2, Time::UNIX_EPOCH, Gone::default());
+        store.finish(1, Time::UNIX_EPOCH, Gone::default());
+        for (id, byte, last) in [(1, 1u8, b'x'), (2, 2, b'y')] {
+            let mut whole = vec![byte; 2 * WRITE_BUFFER];
+            whole.push(last);
+            assert!(body(&store, id).unwrap() == whole);
+        }
+        // One of two that goes takes nothing of the other's.
+        store.begin(3, "k", head());
+        store.begin(4, "k", head());
+        store.append(3, Bytes::from(vec![3u8; WRITE_BUFFER]));
+        store.append(4, Bytes::from_static(b"z"));
+        store.remove(Gone::deleted(3));
+        // What still comes of it is written nowhere.
+        store.append(3, Bytes::from(vec![3u8; WRITE_BUFFER]));
+        store.finish(3, Time::UNIX_EPOCH, Gone::default());
+        store.finish(4, Time::UNIX_EPOCH, Gone::default());
+        assert_eq!(body(&store, 3), None);
+        assert_eq!(body(&store, 4).unwrap(), b"z");
         drop(thread);
-        assert_eq!(rows(dir, "resources"), 1);
-        assert_eq!(rows(dir, "blobs"), 1);
-    }
-
-    #[test]
-    fn an_abandoned_write_goes_and_leaves_the_last_entry() {
-        let temp = scratch("abandon");
-        let dir = temp.path();
-        let (store, thread, _) = open(dir);
-        store.begin("k", head());
-        store.append("k", Bytes::from_static(b"old"));
-        store.finish("k", Time::UNIX_EPOCH);
-        store.begin("k", head());
-        store.append("k", Bytes::from(vec![1u8; WRITE_BUFFER]));
-        store.abandon("k");
-        assert_eq!(body(&read(&store, "k").unwrap()), b"old");
-        drop(thread);
-        assert_eq!(rows(dir, "resources"), 1);
-        assert_eq!(rows(dir, "blobs"), 1);
+        assert_eq!(rows(dir, "resources"), 3);
+        assert_eq!(rows(dir, "blobs"), 7);
     }
 
     #[test]
@@ -813,55 +984,118 @@ mod tests {
         let temp = scratch("replace");
         let dir = temp.path();
         let (store, thread, _) = open(dir);
-        for text in [&b"old"[..], b"new"] {
-            store.begin("k", head());
-            store.append("k", Bytes::copy_from_slice(text));
-            // The last one is read until this one is done.
-            if text == b"new" {
-                assert_eq!(body(&read(&store, "k").unwrap()), b"old");
-            }
-            store.finish("k", Time::UNIX_EPOCH);
-        }
-        assert_eq!(body(&read(&store, "k").unwrap()), b"new");
+        write(&store, 1, "k", b"old");
+        store.begin(2, "k", head());
+        store.append(2, Bytes::from_static(b"new"));
+        // The last one is read until this one is done.
+        assert_eq!(body(&store, 1).unwrap(), b"old");
+        store.finish(2, Time::UNIX_EPOCH, Gone::deleted(1));
+        assert_eq!(body(&store, 1), None);
+        assert_eq!(body(&store, 2).unwrap(), b"new");
+        // One abandoned meanwhile makes none, and what it was to replace
+        // goes: the cache knows it no longer.
+        store.finish(3, Time::UNIX_EPOCH, Gone::deleted(2));
+        assert_eq!(body(&store, 2), None);
         drop(thread);
-        assert_eq!(rows(dir, "resources"), 1);
-        assert_eq!(rows(dir, "blobs"), 1);
+        assert_eq!(rows(dir, "resources"), 0);
+        assert_eq!(rows(dir, "blobs"), 0);
     }
 
     #[test]
-    fn remove_touch_and_clear() {
-        let temp = scratch("remove");
+    fn a_doomed_entry_is_read_and_goes_when_told_or_at_the_next_start() {
+        let temp = scratch("doomed");
         let dir = temp.path();
         let (store, thread, _) = open(dir);
-        for key in ["a", "b"] {
-            store.begin(key, head());
-            store.append(key, Bytes::from_static(b"x"));
-            store.finish(key, Time::UNIX_EPOCH);
+        write(&store, 1, "k", b"one");
+        write(&store, 2, "k", b"two");
+        store.remove(Gone {
+            deleted: Vec::new(),
+            doomed: vec![1, 2],
+        });
+        assert_eq!(body(&store, 1).unwrap(), b"one");
+        assert_eq!(body(&store, 2).unwrap(), b"two");
+        store.remove(Gone::deleted(1));
+        assert_eq!(body(&store, 1), None);
+        drop(thread);
+        assert_eq!(rows(dir, "resources"), 1);
+        let (_store, thread, entries) = open(dir);
+        assert_eq!(entries, []);
+        drop(thread);
+        assert_eq!(rows(dir, "resources"), 0);
+        assert_eq!(rows(dir, "blobs"), 0);
+    }
+
+    #[test]
+    fn touch_and_clear() {
+        let temp = scratch("clear");
+        let dir = temp.path();
+        let (store, thread, _) = open(dir);
+        for (id, key) in [(1, "a"), (2, "b"), (3, "c")] {
+            write(&store, id, key, b"x");
         }
-        store.touch("b", Time::from_unix_micros(9));
-        store.remove("a");
-        assert_eq!(read(&store, "a"), None);
+        store.touch(2, Time::from_unix_micros(9));
+        store.remove(Gone::deleted(1));
         drop(thread);
         let (store, thread, entries) = open(dir);
         let entries: Vec<_> = entries
             .into_iter()
-            .map(|entry| (entry.key, entry.last_used))
+            .map(|entry| (entry.id, entry.key, entry.last_used))
             .collect();
-        assert_eq!(entries, [("b".to_owned(), Time::from_unix_micros(9))]);
-        // Cleared: those being written too.
-        store.begin("c", head());
+        assert_eq!(
+            entries,
+            [
+                (2, "b".to_owned(), Time::from_unix_micros(9)),
+                (3, "c".to_owned(), Time::UNIX_EPOCH)
+            ]
+        );
+        let clear = |doomed| {
+            let (cleared, done) = oneshot::channel();
+            store.clear(doomed, move || {
+                let _ = cleared.send(());
+            });
+            done.blocking_recv().unwrap();
+        };
+        // Those being written too, but not what is still read.
+        store.begin(4, "d", head());
+        clear(vec![3]);
+        store.append(4, Bytes::from_static(b"x"));
+        store.finish(4, Time::UNIX_EPOCH, Gone::default());
+        assert_eq!(body(&store, 2), None);
+        assert_eq!(body(&store, 3).unwrap(), b"x");
+        assert_eq!(body(&store, 4), None);
+        drop(thread);
+        assert_eq!(rows(dir, "resources"), 1);
+        assert_eq!(rows(dir, "blobs"), 1);
+        // Which is no entry any more.
+        let (store, thread, entries) = open(dir);
+        assert_eq!(entries, []);
+        write(&store, 5, "e", b"x");
         let (cleared, done) = oneshot::channel();
-        store.clear(move || {
+        store.clear(Vec::new(), move || {
             let _ = cleared.send(());
         });
         done.blocking_recv().unwrap();
-        store.append("c", Bytes::from_static(b"x"));
-        store.finish("c", Time::UNIX_EPOCH);
-        assert_eq!(read(&store, "b"), None);
-        assert_eq!(read(&store, "c"), None);
+        assert_eq!(body(&store, 5), None);
         drop(thread);
         assert_eq!(rows(dir, "resources"), 0);
         assert_eq!(rows(dir, "blobs"), 0);
+    }
+
+    #[test]
+    fn a_database_with_no_numbers_left_starts_over() {
+        let temp = scratch("numbers");
+        let dir = temp.path();
+        let (store, thread, _) = open(dir);
+        write(&store, MAX_ENTRY_ID, "k", b"x");
+        drop(thread);
+        let (store, thread, entries) = open(dir);
+        assert_eq!(entries.len(), 1);
+        write(&store, MAX_ENTRY_ID + 1, "l", b"x");
+        drop(thread);
+        let (_store, thread, entries) = open(dir);
+        assert_eq!(entries, []);
+        drop(thread);
+        assert_eq!(rows(dir, "resources"), 0);
     }
 
     #[test]
@@ -871,18 +1105,19 @@ mod tests {
         let (store, thread, _) = open(dir);
         let request = [("cookie".to_owned(), "id=a-secret".to_owned())];
         let response = [("vary".to_owned(), "Cookie".to_owned())];
-        for (key, vary) in [
-            ("values", VaryData::new(&request, &response)),
-            ("star", Some(VaryData::Star)),
+        for (id, vary) in [
+            (1, VaryData::new(&request, &response)),
+            (2, Some(VaryData::Star)),
         ] {
-            store.begin(key, StoredResponse { vary, ..head() });
-            store.finish(key, Time::UNIX_EPOCH);
+            store.begin(id, "k", StoredResponse { vary, ..head() });
+            store.finish(id, Time::UNIX_EPOCH, Gone::default());
         }
-        let values = read(&store, "values").unwrap().vary.unwrap();
+        let kept = |id| opened(&store, id, None).unwrap().response.vary;
+        let values = kept(1).unwrap();
         assert!(matches!(values, VaryData::Digest(_)));
         assert!(values.matches(&request, &response));
         assert!(!values.matches(&[], &response));
-        assert_eq!(read(&store, "star").unwrap().vary, Some(VaryData::Star));
+        assert_eq!(kept(2), Some(VaryData::Star));
         drop(thread);
         let file = std::fs::read(dir.join(DATABASE)).unwrap();
         assert!(!file.windows(11).any(|bytes| bytes == b"id=a-secret"));
@@ -893,10 +1128,10 @@ mod tests {
         let temp = scratch("razed");
         let dir = temp.path();
         let (store, thread, _) = open(dir);
-        for key in ["a", "b"] {
-            store.begin(key, head());
-            store.append(key, Bytes::from(vec![1u8; 64 * 1024]));
-            store.finish(key, Time::UNIX_EPOCH);
+        for (id, key) in [(1, "a"), (2, "b")] {
+            store.begin(id, key, head());
+            store.append(id, Bytes::from(vec![1u8; 64 * 1024]));
+            store.finish(id, Time::UNIX_EPOCH, Gone::default());
         }
         drop(thread);
         // Its schema readable, its tables' pages not.
@@ -916,10 +1151,8 @@ mod tests {
         assert_eq!(loaded.blocking_recv().unwrap(), []);
         assert_eq!(*razed.lock().unwrap(), 1);
         // A new one, which works.
-        store.begin("c", head());
-        store.append("c", Bytes::from_static(b"x"));
-        store.finish("c", Time::UNIX_EPOCH);
-        assert_eq!(body(&read(&store, "c").unwrap()), b"x");
+        write(&store, 3, "c", b"x");
+        assert_eq!(body(&store, 3).unwrap(), b"x");
         drop(thread);
         assert_eq!(rows(dir, "resources"), 1);
     }
@@ -936,9 +1169,8 @@ mod tests {
         }
         let (store, _thread, entries) = open(dir);
         assert_eq!(entries, []);
-        store.begin("k", head());
-        store.finish("k", Time::UNIX_EPOCH);
-        assert_eq!(read(&store, "k"), None);
+        write(&store, 1, "k", b"x");
+        assert_eq!(body(&store, 1), None);
     }
 
     #[test]
@@ -946,9 +1178,7 @@ mod tests {
         let temp = scratch("head");
         let dir = temp.path();
         let (store, thread, _) = open(dir);
-        store.begin("k", head());
-        store.append("k", Bytes::from_static(b"body"));
-        store.finish("k", Time::UNIX_EPOCH);
+        write(&store, 1, "k", b"body");
         let request = [("accept".to_owned(), "text/css".to_owned())];
         let new = StoredResponse {
             status_text: "Fine".to_owned(),
@@ -958,23 +1188,23 @@ mod tests {
             vary: VaryData::new(&request, &[("vary".to_owned(), "Accept".to_owned())]),
             ..head()
         };
-        store.update_head("k", new.clone(), 99, Time::from_unix_micros(9));
-        // A key with no complete entry has none to update.
-        store.update_head("none", new.clone(), 99, Time::from_unix_micros(9));
+        store.update_head(1, new.clone(), 99, Time::from_unix_micros(9));
+        // One that went has none to update.
+        store.update_head(2, new.clone(), 99, Time::from_unix_micros(9));
         drop(thread);
         let (store, _thread, entries) = open(dir);
-        let read = read(&store, "k").unwrap();
         assert_eq!(
-            read,
+            opened(&store, 1, None).unwrap().response,
             StoredResponse {
                 vary: new.vary.clone().map(VaryData::digested),
-                body: vec![Bytes::from_static(b"body")],
                 ..new
             }
         );
+        assert_eq!(body(&store, 1).unwrap(), b"body");
         assert_eq!(
             entries,
             [IndexEntry {
+                id: 1,
                 key: "k".to_owned(),
                 size: 99,
                 last_used: Time::from_unix_micros(9),

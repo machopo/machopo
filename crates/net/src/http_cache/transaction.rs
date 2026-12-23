@@ -18,6 +18,14 @@
 //!   answered from it (`UPDATE` mode): it goes out as it is; if the stored
 //!   `200`'s validators are the ones it sends, a `304` updates the entry and
 //!   a new response replaces it.
+//! - A `GET` of one `Range` is answered with that part of a stored `200`,
+//!   as a `206` (`PartialData`). Of one stored in a coding, whose bytes
+//!   aren't the resource's, it isn't: it goes out as it is. A range the
+//!   stored one can't satisfy gets all of it, as from a server without
+//!   ranges. What the network answers with a part isn't kept; if it is of
+//!   another version than what is stored, that goes. Another range (or of
+//!   another method, or with the caller's own validation) goes past the
+//!   cache.
 //! - A `HEAD` only uses a `GET`'s entry: a fresh one answers it without its
 //!   body; one validated with a `304` is updated, one answered with a
 //!   `200` dropped (that answer has no body to keep). It never makes one.
@@ -27,18 +35,22 @@
 //!   is validated first (Chromium uses it only for loads that ask).
 //! - While a load goes to the network for a key, a later one for the same
 //!   key waits until it is over, then looks again: what it stored, if it
-//!   could store it.
+//!   could store it. Of a large body, or of what answers a `Range`, it
+//!   waits for the head alone, and each gets its own. One that waited too
+//!   long goes past the cache.
 
 use std::time::Duration;
 
 use protocol::network::{LoadFlags, NetError, NetErrorCode, ResourceRequest};
 use url::Url;
 
-use super::entry::StoredResponse;
+use super::body::StoredBody;
+use super::entry::{Entry, StoredResponse};
 use super::headers::{self, Validation};
 use super::key::cache_key;
+use super::range::{ByteRange, content_range, resource_length};
 use super::request_headers::{ExternalValidation, HeaderFlag, header_flag};
-use super::vary::VaryData;
+use super::vary::{VaryData, request_header};
 use super::{HttpCache, Recorder, Slot};
 use crate::cookies::Time;
 use crate::http::{
@@ -91,6 +103,13 @@ pub(crate) async fn send(
         flags.disable_cache = true;
         None
     });
+    let range = request_header(hop.headers, "range").and_then(|asked| {
+        let range = (hop.method == "GET" && external.is_none())
+            .then(|| ByteRange::parse(asked))
+            .flatten();
+        flags.disable_cache |= range.is_none();
+        range
+    });
     let miss = || {
         Err(NetError::new(
             NetErrorCode::CacheMiss,
@@ -138,19 +157,19 @@ pub(crate) async fn send(
         seen.push(("accept".to_owned(), hop.accept.types.to_owned()));
     }
     seen.push(("accept-encoding".to_owned(), hop.accept.codings.to_owned()));
-    let slot = loop {
-        match cache.begin(&key) {
-            Ok(slot) => break slot,
-            // Another load is getting it: once it is over, look again.
-            Err(told) => {
-                let _ = told.await;
-            }
-        }
+    let Some(slot) = cache.begin_in_turn(&key).await else {
+        // The cache is busy: past it.
+        return if flags.only_from_cache {
+            miss()
+        } else {
+            network(transport, &hop, hop.headers, asked, body_read_timeout).await
+        };
     };
-    let stored = cache.get(&key).await;
+    let stored = cache.get(&key, range).await;
     if let Some(external) = external {
         let validating = stored
             .as_ref()
+            .map(|stored| &stored.response)
             .is_some_and(|stored| stored.status == 200 && external.matches(&stored.headers));
         if !validating {
             return network(transport, &hop, hop.headers, asked, body_read_timeout).await;
@@ -181,17 +200,31 @@ pub(crate) async fn send(
             response_time,
         ));
     }
+    let usable =
+        |stored: &Entry| !flags.bypass_cache && !(range.is_some() && stored.response.is_coded());
     let stored = match stored {
-        Some(stored) if !flags.bypass_cache => stored,
+        Some(stored) if usable(&stored) => stored,
         // Nothing, or from the cache only and not from it (nonsense, in
         // Chromium's words): a miss either way.
         _ if flags.only_from_cache => return miss(),
         // Nothing to use: a `HEAD` makes no entry.
         _ if head => return network(transport, &hop, hop.headers, asked, body_read_timeout).await,
-        _ => {
+        stored => {
             let request_time = Time::now();
             let response = network(transport, &hop, hop.headers, asked, body_read_timeout).await?;
             let response_time = Time::now();
+            if range.is_some() {
+                let stored = stored.as_ref();
+                return Ok(keep_for_range(
+                    slot,
+                    response,
+                    stored,
+                    false,
+                    &seen,
+                    request_time,
+                    response_time,
+                ));
+            }
             return Ok(keep(
                 slot,
                 response,
@@ -202,10 +235,11 @@ pub(crate) async fn send(
             ));
         }
     };
-    let vary_mismatch = stored
+    let kept = &stored.response;
+    let vary_mismatch = kept
         .vary
         .as_ref()
-        .is_some_and(|vary| !vary.matches(&seen, &stored.headers));
+        .is_some_and(|vary| !vary.matches(&seen, &kept.headers));
     let validation = if vary_mismatch {
         Validation::Synchronous
     } else if flags.skip_cache_validation {
@@ -214,10 +248,10 @@ pub(crate) async fn send(
         Validation::Synchronous
     } else {
         headers::requires_validation(
-            stored.status,
-            &stored.headers,
-            stored.request_time,
-            stored.response_time,
+            kept.status,
+            &kept.headers,
+            kept.request_time,
+            kept.response_time,
             Time::now(),
         )
     };
@@ -228,12 +262,8 @@ pub(crate) async fn send(
     if flags.only_from_cache {
         return miss();
     }
-    let validators = headers::validation_headers(
-        stored.status,
-        stored.protocol,
-        &stored.headers,
-        vary_mismatch,
-    );
+    let validators =
+        headers::validation_headers(kept.status, kept.protocol, &kept.headers, vary_mismatch);
     let mut sent = hop.headers.to_vec();
     if let Some(validators) = &validators {
         sent.extend(validators.iter().cloned());
@@ -252,6 +282,17 @@ pub(crate) async fn send(
             response_time,
         );
         return Ok(answer(updated, hop.url, head));
+    }
+    if range.is_some() {
+        return Ok(keep_for_range(
+            slot,
+            response,
+            Some(&stored),
+            validators.is_some(),
+            &seen,
+            request_time,
+            response_time,
+        ));
     }
     Ok(keep(
         slot,
@@ -330,7 +371,7 @@ fn keep(
     request_time: Time,
     response_time: Time,
 ) -> RawResponse {
-    // Nor a part of the resource: the cache keeps none (no `Range` uses it).
+    // Nor a part of the resource nobody asked for.
     if head || response.status == 206 || !headers::is_storable(&response.headers) {
         slot.cache.remove(&slot.key);
         return response;
@@ -343,30 +384,92 @@ fn keep(
         request_time,
         response_time,
         vary: VaryData::new(seen, &response.headers),
-        body: Vec::new(),
     };
-    response.body.record(Recorder::new(slot, stored));
+    let length = response.body.wire_length();
+    response.body.record(Recorder::new(slot, stored, length));
     response
 }
 
-/// The stored response updated by a `304` to its validation
+/// What the network answered a request for a part of the resource with,
+/// `stored` being what the cache has of it, which the request `validated`
+/// or not. A part isn't kept, nor what is about the range alone: `stored`
+/// stays, unless it is no longer the resource. Anything else is all there
+/// is (a server without ranges, an error), kept as ever; but who asked for
+/// a part may stop reading it (a player that has enough), so no other load
+/// waits for its body.
+fn keep_for_range(
+    mut slot: Slot,
+    response: RawResponse,
+    stored: Option<&Entry>,
+    validated: bool,
+    seen: &[(String, String)],
+    request_time: Time,
+    response_time: Time,
+) -> RawResponse {
+    let changed = match response.status {
+        206 => stored.is_some_and(|stored| !is_part_of(&response, stored)),
+        // The validators come first: a server whose resource is still
+        // `stored` says `304`.
+        416 => validated,
+        304 => false,
+        _ => {
+            slot.let_go();
+            return keep(slot, response, false, seen, request_time, response_time);
+        }
+    };
+    if changed {
+        slot.cache.remove(&slot.key);
+    }
+    response
+}
+
+/// Whether `response`, a `206`, is a part of the resource as `stored` has
+/// it, by their validators and what the `Content-Range` says of its length
+/// (`ValidatePartialResponse` and `PartialData::ResponseHeadersOK`). One
+/// stored in a coding isn't the same representation, so this says nothing
+/// of it.
+fn is_part_of(response: &RawResponse, stored: &Entry) -> bool {
+    if stored.response.is_coded() {
+        return true;
+    }
+    let both = |name| {
+        (
+            headers::first_value(&response.headers, name),
+            headers::first_value(&stored.response.headers, name),
+        )
+    };
+    let same_version = match both("etag") {
+        (None, None) => {
+            let (now, then) = both("last-modified");
+            now == then
+        }
+        (now, then) => now == then,
+    };
+    let length = headers::first_value(&response.headers, "content-range").and_then(resource_length);
+    stored.response.status == 200
+        && same_version
+        && length.is_none_or(|length| length == stored.length)
+}
+
+/// The entry updated by a `304` to its validation
 /// (`DoUpdateCachedResponse`): its headers merged, its times the
 /// validation's, its `Vary` again; kept, unless it now says `no-store`.
 fn update(
     cache: &HttpCache,
     key: &str,
-    mut stored: StoredResponse,
+    mut stored: Entry,
     response: &RawResponse,
     seen: &[(String, String)],
     request_time: Time,
     response_time: Time,
-) -> StoredResponse {
-    stored.headers = without_cookies(&headers::update(&stored.headers, &response.headers));
-    stored.request_time = request_time;
-    stored.response_time = response_time;
-    stored.vary = VaryData::new(seen, &stored.headers);
-    if headers::is_storable(&stored.headers) {
-        cache.update(key, stored.clone());
+) -> Entry {
+    let kept = &mut stored.response;
+    kept.headers = without_cookies(&headers::update(&kept.headers, &response.headers));
+    kept.request_time = request_time;
+    kept.response_time = response_time;
+    kept.vary = VaryData::new(seen, &kept.headers);
+    if headers::is_storable(&kept.headers) {
+        cache.update(key, stored.id, kept.clone(), stored.length);
     } else {
         cache.remove(key);
     }
@@ -385,11 +488,33 @@ fn without_cookies(headers: &[(String, String)]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The response `stored` answers with, to `url`; a `HEAD`'s without the
-/// body (over HTTP, only the server leaves a `HEAD`'s out).
-fn answer(stored: StoredResponse, url: &Url, head: bool) -> RawResponse {
+/// The response `entry` answers with, to `url`: a `206` if it was asked for
+/// a part; a `HEAD`'s without the body (over HTTP, only the server leaves a
+/// `HEAD`'s out).
+fn answer(entry: Entry, url: &Url, head: bool) -> RawResponse {
+    let mut stored = entry.response;
+    if let Some(part) = &entry.part {
+        // `HttpResponseHeaders::UpdateWithNewRange`.
+        stored.status = 206;
+        stored.status_text = "Partial Content".to_owned();
+        stored.headers.retain(|(name, _)| {
+            !name.eq_ignore_ascii_case("content-length")
+                && !name.eq_ignore_ascii_case("content-range")
+        });
+        stored.headers.extend([
+            (
+                "content-range".to_owned(),
+                content_range(part, entry.length),
+            ),
+            ("content-length".to_owned(), entry.body.length().to_string()),
+        ]);
+    }
     let content_encoding = headers_value(&stored.headers, "content-encoding");
-    let body = if head { Vec::new() } else { stored.body };
+    let body = if head {
+        StoredBody::from([])
+    } else {
+        entry.body
+    };
     RawResponse {
         status: stored.status,
         status_text: stored.status_text,
@@ -419,7 +544,7 @@ mod tests {
             status: 304,
             status_text: String::new(),
             headers: lines(headers),
-            body: HttpBody::stored(url, Vec::new(), None),
+            body: HttpBody::stored(url, StoredBody::from([]), None),
             timing: local_timing(ipc::TimeTicks::now()),
             remote_address: None,
             protocol: "http/1.1",
@@ -427,6 +552,9 @@ mod tests {
             from_cache: false,
         }
     }
+
+    /// What `stored` and `keep_stored` have as their body.
+    const BODY: &[u8] = b"body";
 
     fn stored() -> StoredResponse {
         StoredResponse {
@@ -437,15 +565,31 @@ mod tests {
             request_time: Time::UNIX_EPOCH,
             response_time: Time::UNIX_EPOCH,
             vary: Some(VaryData::Values("old\n".to_owned())),
-            body: vec![bytes::Bytes::from_static(b"body")],
         }
     }
 
-    fn get(cache: &HttpCache, key: &str) -> Option<StoredResponse> {
+    /// `key`'s entry, kept now with `stored`'s response.
+    fn keep_stored(cache: &HttpCache, key: &str) -> Entry {
+        let mut recorder = Recorder::new(cache.begin(key).ok().unwrap(), stored(), None);
+        recorder.push(&bytes::Bytes::from_static(BODY));
+        recorder.finish();
+        get(cache, key).expect("it was kept")
+    }
+
+    fn get(cache: &HttpCache, key: &str) -> Option<Entry> {
         tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
-            .block_on(cache.get(key))
+            .block_on(cache.get(key, None))
+    }
+
+    fn body(mut entry: Entry) -> bytes::Bytes {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(entry.body.next())
+            .expect("it is read")
+            .expect("one piece")
     }
 
     #[test]
@@ -459,38 +603,40 @@ mod tests {
         let updated = update(
             &cache,
             "k",
-            stored(),
+            keep_stored(&cache, "k"),
             &not_modified(&[("cache-control", "max-age=60"), ("set-cookie", "a=1")]),
             &seen,
             asked,
             came,
         );
+        let head = updated.response.clone();
         assert_eq!(
-            updated.headers,
+            head.headers,
             lines(&[("vary", "x-mode"), ("cache-control", "max-age=60")])
         );
-        assert_eq!((updated.request_time, updated.response_time), (asked, came));
-        assert_eq!(updated.vary, Some(VaryData::Values("new\n".to_owned())));
-        assert_eq!(updated.body, stored().body);
-        assert_eq!(get(&cache, "k"), Some(updated));
+        assert_eq!((head.request_time, head.response_time), (asked, came));
+        assert_eq!(head.vary, Some(VaryData::Values("new\n".to_owned())));
+        assert_eq!(body(updated), BODY);
+        let kept = get(&cache, "k").expect("it stays");
+        assert_eq!(kept.response, head);
+        assert_eq!(body(kept), BODY);
     }
 
     #[test]
     fn a_304_that_says_no_store_drops_it() {
         let cache = HttpCache::default();
-        cache.update("k", stored());
         let updated = update(
             &cache,
             "k",
-            stored(),
+            keep_stored(&cache, "k"),
             &not_modified(&[("cache-control", "no-store")]),
             &[],
             Time::UNIX_EPOCH,
             Time::UNIX_EPOCH,
         );
         // It still answers this time.
-        assert_eq!(updated.body, stored().body);
-        assert_eq!(get(&cache, "k"), None);
+        assert_eq!(body(updated), BODY);
+        assert!(get(&cache, "k").is_none());
     }
 
     #[test]

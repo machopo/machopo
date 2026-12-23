@@ -12,9 +12,7 @@ use super::vary::request_header;
 pub(crate) enum HeaderFlag {
     /// `If-Unmodified-Since`, `If-Match` or `If-Range`: past the cache, in
     /// and out (`LOAD_DISABLE_CACHE`), as a stored answer could be an
-    /// unexpected `412`. And `Range`: the cache keeps no part of a resource
-    /// (Chromium's `PartialData` does; a range it can't handle disables the
-    /// cache too).
+    /// unexpected `412`.
     Disable,
     /// `Cache-Control: no-cache` or `Pragma: no-cache`: from the network,
     /// and stored (`LOAD_BYPASS_CACHE`).
@@ -27,7 +25,7 @@ pub(crate) enum HeaderFlag {
 /// The flag `request`'s headers give its load, if any: the first of
 /// [`HeaderFlag`]'s, in its order (`kSpecialHeaders`).
 pub(crate) fn header_flag(request: &[(String, String)]) -> Option<HeaderFlag> {
-    if ["if-unmodified-since", "if-match", "if-range", "range"]
+    if ["if-unmodified-since", "if-match", "if-range"]
         .iter()
         .any(|name| request_header(request, name).is_some())
     {
@@ -114,6 +112,8 @@ mod tests {
             header_flag(&headers(&[("If-Match", "\"a\""), ("pragma", "no-cache")])),
             Some(HeaderFlag::Disable)
         );
+        // `Range` alone keeps no request from the cache.
+        assert_eq!(header_flag(&headers(&[("range", "bytes=0-1")])), None);
         assert_eq!(
             header_flag(&headers(&[("cache-control", "max-age=0, No-Cache")])),
             Some(HeaderFlag::Bypass)

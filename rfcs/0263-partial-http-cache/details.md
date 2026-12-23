@@ -32,6 +32,8 @@
 
 所以只要第一個停著，第二個就一直等。body 的 pipe 是 512 KiB，比它小的檔案沒有人讀也收得完，不受影響。
 
+第 1 段修好了：一樣的情形現在是測試（`cargo test -p net --test it a_large_file_being_loaded`），第一個停著時第二個收得到整份，也存得下來。
+
 Chromium 遇過同一個問題（`http_cache_transaction.cc` 的註解，crbug.com/31014：同一個影片不能同時播兩個），因此讓帶 `Range` 的只等 25 ms。
 
 ## 做法的比較

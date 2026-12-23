@@ -471,6 +471,9 @@ pub struct NetworkContextParams {
     /// (`NetworkContextParams::http_cache_max_size`); 0: as Chromium's
     /// `PreferredCacheSize` makes of what its disk has free.
     pub http_cache_max_size: u64,
+    /// How long a load waits for another of the same URL before it goes past
+    /// the HTTP cache (Chromium's 20 seconds; tests make it shorter).
+    pub http_cache_lock_timeout: Duration,
     /// Loopback TCP ports blocked from web-originated HTTP(S) and WebSocket
     /// requests (e.g., local DevTools or WebDriver control servers).
     pub blocked_loopback_ports: Vec<u16>,
@@ -504,6 +507,7 @@ impl std::fmt::Debug for NetworkContextParams {
             )
             .field("http_cache_directory", &self.http_cache_directory)
             .field("http_cache_max_size", &self.http_cache_max_size)
+            .field("http_cache_lock_timeout", &self.http_cache_lock_timeout)
             .field("blocked_loopback_ports", &self.blocked_loopback_ports)
             .field("detached_load_timeout", &self.detached_load_timeout)
             .finish()
@@ -523,6 +527,7 @@ impl Default for NetworkContextParams {
             storage_access_policy: None,
             http_cache_directory: None,
             http_cache_max_size: 0,
+            http_cache_lock_timeout: http_cache::LOCK_TIMEOUT,
             blocked_loopback_ports: Vec::new(),
             detached_load_timeout: DETACHED_LOAD_TIMEOUT,
         }
@@ -617,6 +622,7 @@ impl NetworkContext {
             }
             None => (http_cache::HttpCache::default(), None),
         };
+        let cache = cache.with_lock_timeout(params.http_cache_lock_timeout);
         let (transport_security, transport_security_owner) =
             transport_security::TransportSecurityState::open(params.data_directory.as_deref())?;
         let transport_security_owner = Arc::new(transport_security_owner);

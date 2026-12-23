@@ -1,12 +1,22 @@
-//! A stored response (what Chromium's `HttpResponseInfo` and an entry's
-//! body stream keep): its head as the transport gave it, when it was asked
-//! for and came, its `Vary`, and its body, still in its `Content-Encoding`.
+//! A stored response (Chromium's `HttpResponseInfo`): its head as the
+//! transport gave it, when it was asked for and came, and its `Vary`; and
+//! an entry as a load gets it, with its body.
 
-use bytes::Bytes;
+use std::ops::Range;
 
+use super::body::StoredBody;
+use super::headers::first_value;
+use super::range::ByteRange;
 use super::vary::VaryData;
 use crate::cookies::Time;
 
+/// An entry's number: the load's that wrote it, and on disk its row's
+/// (Chromium's `ResId`). The cache hands them out, higher ones later, and
+/// none twice while machopo runs, not even for a database started over: an
+/// entry's is never another's.
+pub(crate) type EntryId = i64;
+
+/// A response's head, as it is kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StoredResponse {
     pub(crate) status: u16,
@@ -21,14 +31,12 @@ pub(crate) struct StoredResponse {
     pub(crate) request_time: Time,
     pub(crate) response_time: Time,
     pub(crate) vary: Option<VaryData>,
-    /// The body as the wire had it, in the pieces it came in.
-    pub(crate) body: Vec<Bytes>,
 }
 
 impl StoredResponse {
-    /// What it takes of the cache's size, in bytes: its headers, its
-    /// `Vary`'s values and its body (Chromium counts an entry's key and its
-    /// data streams).
+    /// What it takes of the cache's size without its body, in bytes: its
+    /// headers and its `Vary`'s values (Chromium counts an entry's key and
+    /// its data streams).
     pub(crate) fn size(&self) -> u64 {
         let len = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
         let headers = self.headers.iter().fold(0u64, |sum, (name, value)| {
@@ -40,24 +48,47 @@ impl StoredResponse {
             Some(VaryData::Digest(digest)) => len(digest.len()),
             Some(VaryData::Star) | None => 0,
         };
-        let body = self
-            .body
-            .iter()
-            .fold(0u64, |sum, piece| sum.saturating_add(len(piece.len())));
         headers
             .saturating_add(len(self.status_text.len()))
             .saturating_add(vary)
-            .saturating_add(body)
     }
+
+    /// Whether its body is in a coding: its bytes aren't the resource's,
+    /// which a `Range` counts.
+    pub(crate) fn is_coded(&self) -> bool {
+        first_value(&self.headers, "content-encoding").is_some()
+    }
+
+    /// Which bytes of its body, `length` in all, answer a request for
+    /// `range`; none if all of it does: there is no range, or this isn't
+    /// the resource, or it hasn't those (`DoSetupEntryForRead` answers one
+    /// it can't satisfy with the whole response).
+    pub(crate) fn part(&self, range: Option<ByteRange>, length: u64) -> Option<Range<u64>> {
+        if self.status != 200 || self.is_coded() {
+            return None;
+        }
+        range?.of(length)
+    }
+}
+
+/// An entry, as a load that looks for one gets it.
+pub(crate) struct Entry {
+    pub(crate) id: EntryId,
+    pub(crate) response: StoredResponse,
+    /// How long all of its body is.
+    pub(crate) length: u64,
+    /// What `body` is of it, if not all.
+    pub(crate) part: Option<Range<u64>>,
+    /// The body as the wire had it.
+    pub(crate) body: StoredBody,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn its_size_counts_headers_vary_status_text_and_body() {
-        let response = StoredResponse {
+    fn response() -> StoredResponse {
+        StoredResponse {
             status: 200,
             status_text: "OK".to_owned(),
             protocol: "h2",
@@ -65,20 +96,43 @@ mod tests {
             request_time: Time::UNIX_EPOCH,
             response_time: Time::UNIX_EPOCH,
             vary: Some(VaryData::Values("en\n".to_owned())),
-            body: vec![Bytes::from_static(b"abc"), Bytes::from_static(b"de")],
-        };
-        // 4 + 4, 2, 3, 3 + 2.
-        assert_eq!(response.size(), 18);
+        }
+    }
+
+    #[test]
+    fn its_size_counts_headers_vary_and_status_text() {
+        let response = response();
+        // 4 + 4, 2, 3.
+        assert_eq!(response.size(), 13);
         let star = StoredResponse {
             vary: Some(VaryData::Star),
             ..response.clone()
         };
-        assert_eq!(star.size(), 15);
+        assert_eq!(star.size(), 10);
         // One on disk: its values' digest.
         let digest = StoredResponse {
             vary: response.vary.clone().map(VaryData::digested),
             ..response
         };
-        assert_eq!(digest.size(), 15 + 32);
+        assert_eq!(digest.size(), 10 + 32);
+    }
+
+    #[test]
+    fn a_range_is_answered_with_a_part_of_an_uncoded_200() {
+        let range = Some(ByteRange::From(2, Some(4)));
+        let whole = response();
+        assert_eq!(whole.part(range, 10), Some(2..5));
+        assert_eq!(whole.part(None, 10), None);
+        assert_eq!(whole.part(range, 2), None);
+        let not_found = StoredResponse {
+            status: 404,
+            ..response()
+        };
+        assert_eq!(not_found.part(range, 10), None);
+        let coded = StoredResponse {
+            headers: vec![("content-encoding".to_owned(), "gzip".to_owned())],
+            ..response()
+        };
+        assert_eq!(coded.part(range, 10), None);
     }
 }

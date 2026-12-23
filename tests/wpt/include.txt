@@ -7004,8 +7004,10 @@ css/css-overflow/single-axis-overflow-clip-rtl.html
 html/webappapis/atob/
 
 # The HTTP cache: freshness, validation and `304`, `Vary`, invalidation,
-# the request's `Cache-Control` and `fetch()`'s `cache`.
+# the request's `Cache-Control` and `fetch()`'s `cache`, and a part of what
+# is stored.
 fetch/http-cache/
+fetch/range/cache-revalidate-construct-range-response.html
 
 # CSS Cascade (`@layer`, `@scope`, `revert`, `revert-layer`, presentational
 # hints, and the `all` shorthand). Tests depending on `@import` (including

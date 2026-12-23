@@ -13,16 +13,25 @@
 //! go until it is down to 90%, those longest unused and biggest first: by
 //! how long since each was used times its size and 300 bytes (Chromium's
 //! `CalculateSortValue`, Simple Cache's alike), so of two as old the bigger
-//! goes, of two as big the older.
+//! goes, of two as big the older. Those being read go last.
+//!
+//! An entry whose body is being read as it goes (replaced, evicted,
+//! cleared) is no longer found, but its rows stay until it is read
+//! (Chromium's `doomed_entries_`). They count in the cache's size, and take
+//! at most a quarter of it, which Chromium doesn't bound: a page that keeps
+//! replacing what it doesn't finish reading would fill the disk. Past that
+//! the oldest go, and their reads fail.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use bytes::Bytes;
 use tokio::sync::oneshot;
 
-use super::entry::StoredResponse;
-use super::sql_store::{IndexEntry, SqlStore};
+use super::entry::{EntryId, StoredResponse};
+use super::range::ByteRange;
+use super::sql_store::{Gone, IndexEntry, Opened, SqlStore};
 use crate::cookies::Time;
 
 /// Chromium's `kDefaultCacheSize`.
@@ -93,11 +102,20 @@ const ENTRY_OVERHEAD: u64 = 300;
 pub(crate) struct DiskBackend {
     store: SqlStore,
     max_size: u64,
+    /// What the entries take, the doomed ones' too.
     size: u64,
     index: HashMap<String, Indexed>,
+    /// How many are reading each entry's body, of those any is.
+    readers: HashMap<EntryId, usize>,
+    /// The entries no key has any more, still being read: their sizes, the
+    /// oldest first.
+    doomed: BTreeMap<EntryId, u64>,
+    /// What those take.
+    doomed_size: u64,
 }
 
 struct Indexed {
+    id: EntryId,
     size: u64,
     last_used: Time,
 }
@@ -111,15 +129,28 @@ impl DiskBackend {
             max_size,
             size: 0,
             index: HashMap::new(),
+            readers: HashMap::new(),
+            doomed: BTreeMap::new(),
+            doomed_size: 0,
         }
     }
 
     /// The complete entries the store read as it opened, past the bound's
     /// evicted.
     pub(crate) fn load(&mut self, entries: Vec<IndexEntry>, now: Time) {
+        let mut gone = Gone::default();
         for entry in entries {
-            self.set(entry.key, entry.size, entry.last_used);
+            self.set(
+                entry.key,
+                Indexed {
+                    id: entry.id,
+                    size: entry.size,
+                    last_used: entry.last_used,
+                },
+                &mut gone,
+            );
         }
+        self.store.remove(gone);
         self.evict(now);
     }
 
@@ -128,126 +159,185 @@ impl DiskBackend {
         (self.max_size / 8).max(MIN_MAX_ENTRY_SIZE)
     }
 
-    /// `key`'s entry, now used, as the store reads it; none if there is
-    /// none.
-    pub(crate) fn read(
+    /// `key`'s entry, now used, as the store opens it, its body or the part
+    /// of it `range` asks for; none if there is none. It counts as read
+    /// until [`Self::read_over`] says it isn't.
+    pub(crate) fn open(
         &mut self,
         key: &str,
+        range: Option<ByteRange>,
         now: Time,
-    ) -> Option<oneshot::Receiver<Option<StoredResponse>>> {
+    ) -> Option<(EntryId, oneshot::Receiver<Option<Opened>>)> {
         let indexed = self.index.get_mut(key)?;
         indexed.last_used = now;
-        self.store.touch(key, now);
-        Some(self.store.read(key))
+        let id = indexed.id;
+        let readers = self.readers.entry(id).or_default();
+        *readers = readers.saturating_add(1);
+        self.store.touch(id, now);
+        Some((id, self.store.open_entry(id, range)))
     }
 
-    /// A new entry for `key` begins: `head`, its body to come.
-    pub(crate) fn begin(&self, key: &str, head: &StoredResponse) {
-        self.store.begin(
-            key,
-            StoredResponse {
-                body: Vec::new(),
-                ..head.clone()
+    /// One of those reading entry `id` no longer does: a doomed one goes
+    /// with the last of them.
+    pub(crate) fn read_over(&mut self, id: EntryId) {
+        let Some(readers) = self.readers.get_mut(&id) else {
+            return;
+        };
+        *readers = readers.saturating_sub(1);
+        if *readers > 0 {
+            return;
+        }
+        self.readers.remove(&id);
+        if let Some(size) = self.doomed.remove(&id) {
+            self.doomed_size = self.doomed_size.saturating_sub(size);
+            self.size = self.size.saturating_sub(size);
+            self.store.remove(Gone::deleted(id));
+        }
+    }
+
+    /// The store, for a body to be read on from.
+    pub(crate) fn store(&self) -> SqlStore {
+        self.store.clone()
+    }
+
+    /// A new entry for `key` begins, `id`: `head`, its body to come.
+    pub(crate) fn begin(&self, id: EntryId, key: &str, head: &StoredResponse) {
+        self.store.begin(id, key, head.clone());
+    }
+
+    pub(crate) fn append(&self, id: EntryId, piece: Bytes) {
+        self.store.append(id, piece);
+    }
+
+    pub(crate) fn abandon(&self, id: EntryId) {
+        self.store.remove(Gone::deleted(id));
+    }
+
+    /// `key`'s new entry `id`, `size` bytes, is complete: it replaces the
+    /// one before.
+    pub(crate) fn finish(&mut self, id: EntryId, key: &str, size: u64, now: Time) {
+        let mut gone = Gone::default();
+        self.set(
+            key.to_owned(),
+            Indexed {
+                id,
+                size,
+                last_used: now,
             },
+            &mut gone,
         );
-    }
-
-    pub(crate) fn append(&self, key: &str, piece: Bytes) {
-        self.store.append(key, piece);
-    }
-
-    pub(crate) fn abandon(&self, key: &str) {
-        self.store.abandon(key);
-    }
-
-    /// `key`'s new entry, `size` bytes, is complete: it replaces the one
-    /// before.
-    pub(crate) fn finish(&mut self, key: &str, size: u64, now: Time) {
-        self.store.finish(key, now);
-        self.set(key.to_owned(), size, now);
+        self.store.finish(id, now, gone);
         self.evict(now);
     }
 
-    /// `key`'s entry has `response`'s head (a `304`'s), its body as it was;
-    /// one grown too big goes.
-    pub(crate) fn update(&mut self, key: &str, response: StoredResponse, now: Time) {
-        if !self.index.contains_key(key) {
+    /// `key`'s entry has `response`'s head (a `304`'s), its body, `length`
+    /// bytes, as it was, if it is still entry `id`; one grown too big goes.
+    pub(crate) fn update(
+        &mut self,
+        key: &str,
+        id: EntryId,
+        response: StoredResponse,
+        length: u64,
+        now: Time,
+    ) {
+        let size = response.size().saturating_add(length);
+        let max_size = self.max_entry_size();
+        let Some(indexed) = self.index.get_mut(key).filter(|indexed| indexed.id == id) else {
             return;
-        }
-        let size = response.size();
-        if size > self.max_entry_size() {
+        };
+        if size > max_size {
             self.remove(key);
             return;
         }
-        self.store.update_head(
-            key,
-            StoredResponse {
-                body: Vec::new(),
-                ..response
-            },
-            size,
-            now,
-        );
-        self.set(key.to_owned(), size, now);
+        self.size = self.size.saturating_sub(indexed.size).saturating_add(size);
+        indexed.size = size;
+        indexed.last_used = now;
+        self.store.update_head(id, response, size, now);
         self.evict(now);
     }
 
     /// `key`'s entry goes (`DoomEntry`).
     pub(crate) fn remove(&mut self, key: &str) {
-        if self.forget(key) {
-            self.store.remove(key);
+        if let Some(indexed) = self.index.remove(key) {
+            let mut gone = Gone::default();
+            self.doom(&indexed, &mut gone);
+            self.store.remove(gone);
         }
     }
 
-    /// `key`'s entry is no longer known here (the store couldn't read it);
-    /// whether it was.
-    pub(crate) fn forget(&mut self, key: &str) -> bool {
-        let Some(gone) = self.index.remove(key) else {
-            return false;
-        };
-        self.size = self.size.saturating_sub(gone.size);
-        true
+    /// `key`'s entry goes if it is still entry `id`, which the store
+    /// couldn't read.
+    pub(crate) fn remove_unreadable(&mut self, key: &str, id: EntryId) {
+        if self.index.get(key).is_some_and(|indexed| indexed.id == id) {
+            self.remove(key);
+        }
+    }
+
+    /// `indexed` is no longer a key's entry: its rows go with `gone`, or
+    /// stay while it is being read. Those that stay take a quarter of the
+    /// cache at most.
+    fn doom(&mut self, indexed: &Indexed, gone: &mut Gone) {
+        if !self.readers.contains_key(&indexed.id) {
+            self.size = self.size.saturating_sub(indexed.size);
+            gone.deleted.push(indexed.id);
+            return;
+        }
+        gone.doomed.push(indexed.id);
+        self.doomed.insert(indexed.id, indexed.size);
+        self.doomed_size = self.doomed_size.saturating_add(indexed.size);
+        while self.doomed_size > self.max_size / 4
+            && let Some((id, size)) = self.doomed.pop_first()
+        {
+            self.doomed_size = self.doomed_size.saturating_sub(size);
+            self.size = self.size.saturating_sub(size);
+            gone.deleted.push(id);
+        }
     }
 
     /// Every entry goes, those being written too; then `done`.
     pub(crate) fn clear(&mut self, done: impl FnOnce() + Send + 'static) {
-        self.razed();
-        self.store.clear(done);
+        let mut gone = Gone::default();
+        for indexed in std::mem::take(&mut self.index).into_values() {
+            self.doom(&indexed, &mut gone);
+        }
+        // The rest of what there is goes with those.
+        self.store
+            .clear(self.doomed.keys().copied().collect(), done);
     }
 
     /// Drops every indexed entry whose key matches `predicate` immediately so
-    /// subsequent loads miss at once, and deletes those keys plus any in-flight
-    /// `doomed_writing_keys` from disk in one transaction before calling `done`.
+    /// subsequent loads miss at once, and deletes those keys plus what the
+    /// loads `written` wrote from disk in one transaction before calling `done`.
     pub(crate) fn remove_matching(
         &mut self,
         mut predicate: impl FnMut(&str) -> bool,
-        doomed_writing_keys: Vec<String>,
+        written: Vec<EntryId>,
         done: impl FnOnce() + Send + 'static,
     ) {
-        let mut keys: Vec<String> = self
+        let mut gone = Gone {
+            deleted: written,
+            doomed: Vec::new(),
+        };
+        let matching: Vec<Indexed> = self
             .index
-            .keys()
-            .filter(|key| predicate(key))
-            .cloned()
+            .extract_if(|key, _| predicate(key))
+            .map(|(_, indexed)| indexed)
             .collect();
-        for key in &keys {
-            self.forget(key);
+        for indexed in &matching {
+            self.doom(indexed, &mut gone);
         }
-        for writing_key in doomed_writing_keys {
-            if !keys.iter().any(|existing| existing == &writing_key) {
-                keys.push(writing_key);
-            }
-        }
-        if keys.is_empty() {
+        if gone.is_empty() {
             done();
             return;
         }
-        self.store.remove_keys(keys, done);
+        self.store.remove_then(gone, done);
     }
 
     /// The store started over: none of what was known is there.
     pub(crate) fn razed(&mut self) {
         self.index.clear();
+        self.doomed.clear();
+        self.doomed_size = 0;
         self.size = 0;
     }
 
@@ -262,42 +352,45 @@ impl DiskBackend {
         self.index.contains_key(key)
     }
 
-    fn set(&mut self, key: String, size: u64, last_used: Time) {
-        self.size = self.size.saturating_add(size);
-        if let Some(old) = self.index.insert(key, Indexed { size, last_used }) {
-            self.size = self.size.saturating_sub(old.size);
+    /// `indexed` is `key`'s entry; the one before goes with `gone`.
+    fn set(&mut self, key: String, indexed: Indexed, gone: &mut Gone) {
+        self.size = self.size.saturating_add(indexed.size);
+        if let Some(old) = self.index.insert(key, indexed) {
+            self.doom(&old, gone);
         }
     }
 
     /// Past 95% of the bound, entries go until it is down to 90%, by how
     /// long unused times how big (`StartEvictionIfNeeded`,
-    /// `kSqlBackendEvictionHighWaterMarkPermille`).
+    /// `kSqlBackendEvictionHighWaterMarkPermille`); those being read (which
+    /// Chromium never evicts) only once no other is left.
     fn evict(&mut self, now: Time) {
         let twentieth = self.max_size / 20;
         if self.size <= self.max_size.saturating_sub(twentieth) {
             return;
         }
         let low = self.max_size.saturating_sub(twentieth.saturating_mul(2));
-        let mut by_score: Vec<(u128, &String, u64)> = self
+        let mut by_score: Vec<(bool, Reverse<u128>, String)> = self
             .index
             .iter()
-            .map(|(key, indexed)| (score(indexed, now), key, indexed.size))
+            .map(|(key, indexed)| {
+                let read = self.readers.contains_key(&indexed.id);
+                (read, Reverse(score(indexed, now)), key.clone())
+            })
             .collect();
         // The highest first; of the same score, by key, so it is always the
         // same.
-        by_score.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-        let mut size = self.size;
-        let mut gone = Vec::new();
-        for (_, key, entry_size) in by_score {
-            if size <= low {
+        by_score.sort_unstable();
+        let mut gone = Gone::default();
+        for (_, _, key) in by_score {
+            if self.size <= low {
                 break;
             }
-            size = size.saturating_sub(entry_size);
-            gone.push(key.clone());
+            if let Some(indexed) = self.index.remove(&key) {
+                self.doom(&indexed, &mut gone);
+            }
         }
-        for key in gone {
-            self.remove(&key);
-        }
+        self.store.remove(gone);
     }
 }
 
@@ -329,8 +422,11 @@ mod tests {
         (temp, DiskBackend::new(store, max_size), thread)
     }
 
+    /// One of another number each time.
     fn entry(key: &str, size: u64, last_used: i64) -> IndexEntry {
+        static ID: base::AtomicSequenceNumber<u64> = base::AtomicSequenceNumber::<u64>::new();
         IndexEntry {
+            id: 1000 + i64::try_from(ID.get_next()).unwrap(),
             key: key.to_owned(),
             size,
             last_used: Time::from_unix_micros(last_used),
@@ -384,7 +480,6 @@ mod tests {
             request_time: Time::UNIX_EPOCH,
             response_time: Time::UNIX_EPOCH,
             vary: None,
-            body: Vec::new(),
         }
     }
 
@@ -396,7 +491,11 @@ mod tests {
             headers: vec![("x".to_owned(), "x".repeat(899))],
             ..head()
         };
-        disk.update("b", grown, NOW);
+        let id = disk.index["b"].id;
+        // Not another entry's than the one it has.
+        disk.update("b", id + 1, grown.clone(), 0, NOW);
+        assert_eq!(disk.size(), 200);
+        disk.update("b", id, grown, 0, NOW);
         assert!(!disk.has("old"));
         assert_eq!(disk.size(), 900);
     }
@@ -407,16 +506,17 @@ mod tests {
         let dir = temp.path();
         let (store, thread, _) = SqlStore::open(dir, || {}).unwrap();
         let mut disk = DiskBackend::new(store, 1000);
-        for key in ["a", "b"] {
-            disk.begin(key, &head());
-            disk.finish(key, 400, Time::UNIX_EPOCH);
+        for (id, key) in [(1, "a"), (2, "b")] {
+            disk.begin(id, key, &head());
+            disk.finish(id, key, 400, Time::UNIX_EPOCH);
         }
         // Read, `a` is newer than `b`: `b` goes for `c`.
-        let _ = disk.read("a", NOW);
+        disk.open("a", None, NOW).unwrap();
+        disk.read_over(1);
         disk.load(vec![entry("c", 200, 1_000_000)], NOW);
         assert!(disk.has("a"));
         assert!(!disk.has("b"));
-        assert!(disk.read("b", NOW).is_none());
+        assert!(disk.open("b", None, NOW).is_none());
         drop(thread);
         // And kept so.
         let (_store, _thread, loaded) = SqlStore::open(dir, || {}).unwrap();
@@ -443,26 +543,184 @@ mod tests {
         disk.load(vec![entry("a", 100, 0), entry("b", 200, 0)], NOW);
         assert_eq!(disk.size(), 300);
         // Replaced, the old size goes.
-        disk.finish("a", 50, NOW);
+        disk.finish(1, "a", 50, NOW);
         assert_eq!(disk.size(), 250);
         disk.remove("b");
         assert_eq!(disk.size(), 50);
-        assert!(!disk.forget("b"));
-        assert!(disk.forget("a"));
+        disk.remove("b");
+        disk.remove("a");
         assert_eq!(disk.size(), 0);
         disk.load(vec![entry("c", 1, 0)], NOW);
         disk.razed();
         assert_eq!((disk.size(), disk.has("c")), (0, false));
     }
 
+    /// An entry of `size` bytes, being read as many times as told.
+    fn read_entry(disk: &mut DiskBackend, id: EntryId, key: &str, size: u64, readers: usize) {
+        disk.begin(id, key, &head());
+        disk.finish(id, key, size, NOW);
+        for _ in 0..readers {
+            assert_eq!(disk.open(key, None, NOW).unwrap().0, id);
+        }
+    }
+
+    /// Whether entry `id` still has its rows.
+    fn has_rows(disk: &DiskBackend, id: EntryId) -> bool {
+        let opened = disk.store.open_entry(id, None);
+        opened.blocking_recv().unwrap().is_some()
+    }
+
+    #[test]
+    fn one_being_read_goes_once_it_isnt() {
+        let (_temp, mut disk, _thread) = backend("doomed", 1000);
+        read_entry(&mut disk, 1, "k", 100, 2);
+        disk.remove("k");
+        // Not found, but there, and it takes what it took.
+        assert!(!disk.has("k"));
+        assert!(disk.open("k", None, NOW).is_none());
+        assert!(has_rows(&disk, 1));
+        assert_eq!(disk.size(), 100);
+        disk.read_over(1);
+        assert!(has_rows(&disk, 1));
+        disk.read_over(1);
+        assert!(!has_rows(&disk, 1));
+        assert_eq!(disk.size(), 0);
+        // One nobody reads goes at once; one read before too.
+        read_entry(&mut disk, 2, "k", 100, 1);
+        disk.read_over(2);
+        assert!(has_rows(&disk, 2));
+        disk.remove("k");
+        assert!(!has_rows(&disk, 2));
+        assert_eq!(disk.size(), 0);
+    }
+
+    #[test]
+    fn replaced_and_cleared_ones_being_read_stay_too() {
+        let (_temp, mut disk, _thread) = backend("replaced", 1000);
+        read_entry(&mut disk, 1, "k", 100, 1);
+        read_entry(&mut disk, 2, "k", 30, 1);
+        read_entry(&mut disk, 3, "other", 5, 0);
+        assert_eq!(disk.size(), 135);
+        disk.clear(|| {});
+        assert_eq!(disk.size(), 130);
+        assert!(!disk.has("k") && !disk.has("other"));
+        assert!(has_rows(&disk, 1) && has_rows(&disk, 2) && !has_rows(&disk, 3));
+        // Of some keys: the same, with what is being written of them.
+        read_entry(&mut disk, 4, "k", 10, 1);
+        read_entry(&mut disk, 5, "other", 10, 1);
+        disk.begin(6, "k", &head());
+        disk.remove_matching(|key| key == "k", vec![6], || {});
+        assert!(!disk.has("k") && disk.has("other"));
+        assert!(has_rows(&disk, 4) && !has_rows(&disk, 6));
+        assert_eq!(disk.size(), 150);
+        for id in [1, 2, 4, 5] {
+            disk.read_over(id);
+        }
+        assert!([1, 2, 4].iter().all(|id| !has_rows(&disk, *id)));
+        assert!(has_rows(&disk, 5));
+        assert_eq!(disk.size(), 10);
+    }
+
+    #[test]
+    fn one_that_cant_be_read_goes_not_the_one_after_it() {
+        let (_temp, mut disk, _thread) = backend("unreadable", 1000);
+        read_entry(&mut disk, 1, "k", 100, 1);
+        // Replaced by the time the store says it can't read it.
+        read_entry(&mut disk, 2, "k", 30, 0);
+        disk.remove_unreadable("k", 1);
+        assert!(disk.has("k"));
+        disk.remove_unreadable("k", 2);
+        assert!(!disk.has("k"));
+    }
+
+    #[test]
+    fn those_doomed_take_a_quarter_at_most_the_oldest_going() {
+        let (_temp, mut disk, _thread) = backend("quarter", 1000);
+        for id in 1..=3 {
+            read_entry(&mut disk, id, "k", 100, 1);
+        }
+        // 1 and 2 doomed: 200 of 250.
+        assert!(has_rows(&disk, 1) && has_rows(&disk, 2));
+        read_entry(&mut disk, 4, "k", 50, 1);
+        // 3 too: 300, so the oldest went.
+        assert!(!has_rows(&disk, 1) && has_rows(&disk, 2) && has_rows(&disk, 3));
+        assert_eq!(disk.size(), 250);
+        disk.remove("k");
+        // 250: not past it.
+        assert!(has_rows(&disk, 2) && has_rows(&disk, 4));
+        // The one that went is no longer read: nothing changes.
+        disk.read_over(1);
+        assert_eq!(disk.size(), 250);
+        // One that isn't the oldest is over first.
+        disk.read_over(3);
+        assert_eq!(disk.size(), 150);
+        assert!(has_rows(&disk, 2) && !has_rows(&disk, 3) && has_rows(&disk, 4));
+        // Read again in full, the room is there again.
+        read_entry(&mut disk, 5, "k", 100, 1);
+        disk.remove("k");
+        assert!([2, 4, 5].iter().all(|id| has_rows(&disk, *id)));
+    }
+
+    #[test]
+    fn a_store_that_started_over_has_none_of_those_read_either() {
+        let (_temp, mut disk, _thread) = backend("razed", 1000);
+        read_entry(&mut disk, 1, "k", 100, 1);
+        disk.remove("k");
+        disk.razed();
+        assert_eq!(disk.size(), 0);
+        read_entry(&mut disk, 2, "k", 30, 0);
+        // Its reader hears of it only as it goes on.
+        disk.read_over(1);
+        assert_eq!(disk.size(), 30);
+    }
+
+    #[test]
+    fn those_being_read_are_evicted_last() {
+        let (_temp, mut disk, _thread) = backend("evict-read", 1000);
+        // By score `playing` would go first: older and bigger.
+        read_entry(&mut disk, 1, "playing", 500, 0);
+        disk.open("playing", None, Time::UNIX_EPOCH).unwrap();
+        disk.load(
+            vec![entry("a", 200, 500_000), entry("b", 300, 900_000)],
+            NOW,
+        );
+        assert!(disk.has("playing"));
+        assert!(!disk.has("a") && disk.has("b"));
+        // All of them being read: they go all the same, by score, and past a
+        // quarter for good, so it keeps to its size.
+        let (b, _) = disk.open("b", None, NOW).unwrap();
+        disk.update("b", b, head(), 460, NOW);
+        assert!(!disk.has("playing") && disk.has("b"));
+        assert!(!has_rows(&disk, 1));
+        assert_eq!(disk.size(), 460);
+    }
+
+    #[test]
+    fn of_two_entries_of_a_key_the_last_is_kept() {
+        let (_temp, mut disk, _thread) = backend("twice", 1000);
+        for id in [1, 2] {
+            disk.begin(id, "k", &head());
+            disk.store.finish(id, NOW, Gone::default());
+        }
+        let loaded = [1, 2].map(|id| IndexEntry {
+            id,
+            ..entry("k", 10, 0)
+        });
+        disk.load(loaded.into(), NOW);
+        assert_eq!(disk.size(), 10);
+        assert!(!has_rows(&disk, 1) && has_rows(&disk, 2));
+    }
+
     #[test]
     fn a_clock_gone_back_counts_as_just_used() {
         let future = Indexed {
+            id: 1,
             size: 10,
             last_used: Time::from_unix_micros(2_000_000),
         };
         assert_eq!(score(&future, NOW), 0);
         let past = Indexed {
+            id: 1,
             size: 10,
             last_used: Time::from_unix_micros(0),
         };
