@@ -324,7 +324,7 @@ own process  critical  40 ms    0.516   1.124   3.362      0 of   500      3.201
 
   - **一般優先權時聲音是壞的**：9 秒該要約 225 段，只要了一半，時間更正了一百多次。`Starved` 是 0，因為晚的是 Browser 混音的 thread 自己，裝置那裡先空了，renderer 沒有答得慢：只看 `Starved` 看不出這種斷音。
   - sandbox 裡的 renderer 提得上去：三條 thread 讀回來的優先權都是 `TIME_CRITICAL`。`cpal` 的 callback 是 13，由它的 `realtime` 提高的。
-  - 沒有量的：真的解碼（還沒有），只提高一部分。
+  - 沒有量的：真的解碼（還沒有；第 2 段做完之後量了，見「第 2 段在 Windows 上」），只提高一部分。
 - **換預設的裝置：過了**。`play` 放著時在 INZONE 和 DELL 螢幕之間切換，每次 `StreamInvalidated` 之後 16 到 103 ms 就在新的裝置上重開。
 - **拔掉再插回耳機的接收器：原本沒過，改了之後過了**。改之前試了兩次，一次拔掉之後就沒有聲音，一次拔掉時 1 秒後換到 DELL、插回去之後沒有聲音。每秒都有再開，每次都失敗，到程式結束為止（52 秒和 19 秒）；另外開一個 process 馬上就開得起來。
   - 失敗的是 `RPC_E_CHANGED_MODE`（0x80010106）。`cpal` 0.18.2（現在最新的）收到系統說有裝置不見時，在那個通知裡問預設的裝置是哪一個（`wasapi/stream.rs` 的 `OnDeviceStateChanged`、`OnDeviceRemoved`），順便把那條 thread 設成 STA，不還原。那是系統的 thread pool 的 thread；之後 `cpal` 開預設的裝置（`ActivateAudioInterfaceAsync`）也要用 thread pool，用到它就失敗。
@@ -357,7 +357,7 @@ own process  critical  40 ms    0.516   1.124   3.362      0 of   500      3.201
 
   - **一般優先權時，30 條忙的 thread 三次都斷了一次音**（5 到 27 ms），提高之後一次都沒有。1d 的原型是 10 條時最慢，30 條時反而沒事；原型的 renderer 和 Browser 不出聲、量的時間也從該要的時間算起，和這裡不同，原因沒有查。
   - sandbox 裡的 renderer 提得上去：三條 thread 讀回來都是即時的，期限 3 ms、每 10 ms 一次。要用的時間讀回來是 1.5 ms，我們設的是 1 ms，是系統改的。
-  - 沒有量的：真的解碼（還沒有）。
+  - 沒有量的：真的解碼（還沒有；第 2 段做完之後量了，見「第 2 段在 macOS 上」）。
 - **重複跑時碰到一個早就不穩定的測試，不是這份 RFC 的**：`ipc` 的 `inherited_pipe::children_started_at_once_each_have_their_own_ends_alone`，60 秒後 `BrokenPipe`。同樣的跑法（6 份同時跑），`main`（`31e8cc37`）800 次卡住 17 次，這個 branch 800 次卡住 13 次。原因：macOS 沒有 `pipe2`，標準函式庫的 `io::pipe` 先開、再設 close-on-exec；另一條 thread 剛好在中間啟動 child，那個 child 就多拿到一端，兩個 child 互等到自己的 60 秒上限【從標準函式庫的程式和卡住的樣子推的，沒有直接看到多出來的那一端】。`spawn_with_pipe` 在 macOS 上因此守不住「別的 child 沒有它的兩端」。還沒修。
 - **換預設的裝置、耳機斷線：過了**，耳朵聽到的三次都有接回來。`play` 放著時從 AirPods Pro 換到喇叭、換回 AirPods、再把耳機放回盒子。都是系統自己接過去的，沒有重開；`cpal` 每次都說 `default output device changed`。沒有 `Starved`，每次更正一次時間，之後就不再更正：
 
@@ -386,7 +386,7 @@ own process  critical  40 ms    0.516   1.124   3.362      0 of   500      3.201
 
 2026-12-23，Linux。
 
-- `cargo test -p media` 64 個都過；player 的 32 個同時跑 24 份、共 240 次，沒有失敗。clippy 在三個平台的 target 都過。Windows 上跑過（見「第 2 段在 Windows 上」），macOS 上還沒跑。
+- `cargo test -p media` 64 個都過；player 的 32 個同時跑 24 份、共 240 次，沒有失敗。clippy 在三個平台的 target 都過。Windows 和 macOS 上也跑過（見「第 2 段在 Windows 上」和「第 2 段在 macOS 上」）。
 - **`AudioSource`、`AudioEvent`、`Rendered` 從 `renderer` 搬到 `media`**，加上 `AudioSink` 和 `AudioSinkFactory`；`renderer` 的 `AudioOutput`、`AudioStream` 實作它們。`render` 多說一個「是第幾次清掉之後的」：答到一半被清掉時，來源不會把舊的聲音當成新的給。
 - **測試找到的兩個錯**，都改了：
   - 輸出說的時間多半還沒到（要經過裝置的延遲），原來把那個 frame 當成現在就在播，更正時位置會提早跳過去、再停著等。改成也能往前推。
@@ -458,7 +458,7 @@ own process  critical  40 ms    0.516   1.124   3.362      0 of   500      3.201
 - `test.py browser fuzz` 四個各 5 分鐘，沒有找到問題。
 - 第 2 段做完的整套（接在 1e 到 1h 在 Windows 上的改動之後）：`cargo test --workspace` 9,247 個都過，跳過 2 個；clippy、`media`、`ipc`、`audio`、`protocol` 在 macOS 和 Windows 的 target 上的 clippy、`sanity.py` 的各項、情境 `audio`、`permissions-policy`、`popup-blocker` 都過。
 - **不穩定的測試**：`site_per_process::a_renderer_process_tells_viz_the_epoch_it_acknowledged` 在很忙時偶爾失敗（24 個同時各跑 20 次，480 次有 3 次）。是假的 Viz 在 GPU process 重開時多送一個 `BeginFrame`，和聲音無關；`main` 上已經修好（`5ff56024`、`098b1b92`）。
-- **還沒做**：聲音的 thread 提高優先權之後，真的在解碼時 40 ms 答得及不及，macOS 還沒量。Windows 量過，答得及（見「第 2 段在 Windows 上」）。
+- 聲音的 thread 提高優先權之後，真的在解碼時 40 ms 答得及不及，之後在 Windows 和 macOS 上都量了，都答得及（見「第 2 段在 Windows 上」和「第 2 段在 macOS 上」）。
 
 ### 第 1、2 段 merge 回 `main`
 
@@ -488,6 +488,25 @@ own process  critical  40 ms    0.516   1.124   3.362      0 of   500      3.201
   - **沒有查的**：96 條時，從 `play()` 到 `ended` 比檔案長，15 秒的多 3.4 到 3.6 秒，6 秒的多 0.6 秒，中間沒有斷。
   - 沒有量的：同時播好幾個、播更久、其他取樣率。
 - `about:demo` 用耳朵聽過，正常。音量的拉桿不能用滑鼠拖；用方向鍵時音量的值會變，沒有特別用耳朵比大小聲。
+
+### 第 2 段在 macOS 上
+
+2026-12-23，和 1e 到 1h 同一台 MacBook Air（M4，10 個核心，macOS 26.7.3），用電池，輸出是內建喇叭。程式是 `6c7d4545`（merge 進 `main` 的那一個）。
+
+- `cargo test --workspace` 9,370 個都過，跳過 3 個。單獨跑的：`media` 64 個、`renderer` 的 `media_player` 18 個、`browser` 的 `audio_element` 和 `autoplay` 15 個，都過。
+- **人聽過，正常**：在真的視窗裡開 `about:demo#audio-demo`，按 Play，旋律從內建喇叭出來。紀錄裡裝置只開了一次，沒有警告。
+- **很忙時播 MP3 不會斷音**。量法和 1e 到 1h 的一樣，差別是真的網頁用 `<audio>` 從測試的伺服器播 MP3（320 kbps、44.1 kHz、立體聲），renderer process 在 renderer 的 sandbox 裡，播了 1 秒之後才開忙的 thread。每次 20 秒、約 500 段，每一格三次：
+
+  | 三條聲音的 thread | 忙的 thread | 中位數 | 最慢，三次 | 超過 40 ms 的，三次 | 裝置缺了幾個 frame，三次 |
+  | --- | --- | --- | --- | --- | --- |
+  | 提高（現在的） | 10 | 0.07 ms | 0.18、0.18、0.17 ms | 0、0、0 | 0、0、0 |
+  | 提高 | 30 | 0.07 ms | 0.15、0.17、0.19 ms | 0、0、0 | 0、0、0 |
+  | 一般（量的時候調回來的） | 10 | 1.3 到 1.8 ms | 10.68、8.79、8.05 ms | 0、0、0 | 0、0、0 |
+  | 一般 | 30 | 0.07 ms | 35.09、36.59、45.26 ms | 0、0、1 | 128、672、800 |
+
+  - 和沒有解碼時差不多：聲音的 thread 只拿先解好的（在播時留 2 秒）。解碼的 `Media` thread 沒有提高優先權，30 條時也跟得上：元素沒有再發 `waiting`，也沒有 `Starved`。
+  - 一般優先權、30 條時三次都斷了一下（3 到 17 ms），提高之後一次都沒有。
+  - 沒有量的：同時播很多個、renderer 的 main thread 也很忙時、release 的程式（這是測試用的 profile，解碼的套件有最佳化）。
 
 ### 第 3 段的決定之前量的
 

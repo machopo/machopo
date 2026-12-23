@@ -282,7 +282,7 @@ F（[RFC 0259](../0259-ffmpeg-decoders/README.md)）的 crate 只做「一包壓
    - 提高哪些：Browser 混音的和讀聲音的通道的、renderer 的聲音的 thread（原型裡讀和答是兩條，做的時候合成一條）。只提高要和答的不夠，Linux 上量過。Windows 上再打開 `cpal` 的 `realtime`，它的 callback 預設是一般的優先權。
    - 用什麼提高（2026-12-23，1h 定的）：我們自己寫，放在 `ipc::platform`（`raise_thread_for_audio`），照原型量過的設：macOS 是 `THREAD_TIME_CONSTRAINT_POLICY`（每 10 ms 用 1 ms、3 ms 內做完），Windows 是 `SetThreadPriority` 的 `TIME_CRITICAL`，Chromium 在 Windows 上也是這個。兩個平台合起來三處 `unsafe`。原本想用 Firefox 的 `audio_thread_priority`，看過它的程式之後不用：在 macOS 上它把期限設成一整段、要一半的 CPU，不是量過的那一種；在 Windows 上它要載入 `avrt.dll`、向系統登記成「Audio」，sandbox 裡的 renderer 不一定做得到。`cpal` 的 `realtime` 在 Windows 上還是帶著它，只給 `cpal` 的 callback 用。
    - Linux 為什麼等 Web Audio：40 ms 一段不需要，10 ms 的才需要。sandbox 裡的 renderer 不能自己提高，要由 Browser 請 `rtkit`；`rtkit` 對每個使用者有名額，會拒絕（原型碰到過），所以做了也不能靠它。那時先試 nice -11（10 ms 一段最忙時最慢 8.5 ms）：即時的要先替整個 process 設 CPU 時間的上限，超過時系統會結束那個 process。
-   - 1h 接起來之後，在 Windows 和 macOS 上再量一次：有 sandbox、真的解碼，忙的 thread 是核心的一倍和三倍。sandbox 裡的 renderer 能不能提高自己的優先權也在那時確認。（2026-12-23 量了，還沒有真的解碼：兩個平台都來得及，sandbox 裡也提得上去，見 `progress.md`。）
+   - 1h 接起來之後，在 Windows 和 macOS 上再量一次：有 sandbox、真的解碼，忙的 thread 是核心的一倍和三倍。sandbox 裡的 renderer 能不能提高自己的優先權也在那時確認。（2026-12-23 量了：兩個平台都來得及，sandbox 裡也提得上去。那時還沒有真的解碼，第 2 段做完之後用 `<audio>` 播 MP3 又量了一次，兩個平台也都來得及。見 `progress.md`。）
    - 不選 Chromium 的 `SyncSocket`（兩邊的 thread 直接叫醒對方）：快不到 1 ms，要另外寫三個平台的原語和 `unsafe`。
    - 不選 WebKit 的 `<audio>` 的做法（下載、解碼、播放整個在 GPU process，只送播放和暫停過去）：machopo 沒有放得了解碼器的 process，不可信的檔案不能在 Browser 裡解。
    - 代價：第 1 段的工作變多；電腦非常忙時比先送 0.5 秒的容易斷音。原型沒有 sandbox，也沒有真的解碼。拿不到高優先權時，Windows 上電腦非常忙就會斷音。
