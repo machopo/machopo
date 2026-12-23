@@ -449,5 +449,14 @@ own process  critical  40 ms    0.516   1.124   3.362      0 of   500      3.201
 - `test.py boundary` 84 個情境都照預期；`--explore 20` 的 20 個 seed 都過。
 - `test.py browser fuzz` 四個各 5 分鐘，沒有找到問題。
 - 第 2 段做完的整套（接在 1e 到 1h 在 Windows 上的改動之後）：`cargo test --workspace` 9,247 個都過，跳過 2 個；clippy、`media`、`ipc`、`audio`、`protocol` 在 macOS 和 Windows 的 target 上的 clippy、`sanity.py` 的各項、情境 `audio`、`permissions-policy`、`popup-blocker` 都過。
-- **不穩定的測試**：`site_per_process::a_renderer_process_tells_viz_the_epoch_it_acknowledged` 在很忙時偶爾失敗（24 個同時各跑 20 次，480 次有 3 次）。是假的 Viz 在 GPU process 重開時多送一個 `BeginFrame`，和聲音無關；`main` 上已經修好（`5ff56024`、`098b1b92`），這個 branch 接到 `main` 之後就有。
+- **不穩定的測試**：`site_per_process::a_renderer_process_tells_viz_the_epoch_it_acknowledged` 在很忙時偶爾失敗（24 個同時各跑 20 次，480 次有 3 次）。是假的 Viz 在 GPU process 重開時多送一個 `BeginFrame`，和聲音無關；`main` 上已經修好（`5ff56024`、`098b1b92`）。
 - **還沒做**：聲音的 thread 提高優先權之後，真的在解碼時 40 ms 答得及不及，macOS 和 Windows 都還沒量。
+
+### 第 1、2 段 merge 回 `main`
+
+2026-12-23，Linux。接在 `d2803613` 後面（RFC 0259、0261 都在裡面了）。
+
+- 衝突都是兩邊改了相鄰的行。git 看不出來的一處：`ipc` 的 `Config` 多了 `large_regions`，聲音的通道填 `None`。
+- `cargo test --workspace` 9,372 個都過，跳過 3 個；clippy、`media`、`ipc`、`audio`、`protocol` 在 macOS 和 Windows 的 target 上的 clippy、`sanity.py` 的各項、情境 `audio`、`permissions-policy`、`popup-blocker` 都過。
+- `test.py boundary` 84 個情境和 `--explore 20` 都照預期；`test.py browser fuzz` 四個各 5 分鐘沒有找到問題。
+- WPT：`media-elements`、`mimesniff/media`、`fetch/metadata/generated`、`mixed-content/tentative`、`media-src` 997 項，和預期不同的只有 `element-img.https.sub.html` 的 `HTTPS downgrade-upgrade`（`<img>` 的，第 1 段結束時的程式也一樣）。
