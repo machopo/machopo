@@ -1,0 +1,15 @@
+[package]
+name = "media_base"
+description = "What both the renderer's playback and the browser's sound output work samples out with (Chromium's media/base)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license = "MIT OR Apache-2.0"
+
+# No doc examples: skip rustdoc's pass in `cargo test`.
+[lib]
+doctest = false
+
+[lints]
+workspace = true

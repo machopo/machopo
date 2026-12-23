@@ -261,9 +261,13 @@ fn paused_before_it_is_heard_it_starts_again() {
 
 #[test]
 fn paused_and_played_at_once_it_keeps_its_sink() {
-    let (player, speaker, told) = player(Slow::whole(counting(RATE, 4_000)));
+    let threads = MediaThreads::new(1);
+    let source = Slow::whole(counting(RATE, 4_000));
+    let (player, speaker, told) = player_of(source, &threads, Preload::Auto);
     told.until(Ready::Enough);
     player.play();
+    // It asks where it is as it reads the rest.
+    at_rest(&threads);
     speaker.ask(0, 320);
     has_been_heard(&speaker, 0);
     speaker.calls();
@@ -409,7 +413,8 @@ fn as_much_is_read_ahead_as_there_is_use_for() {
     assert_eq!(tenths(), more);
     play(5);
     let more = tenths();
-    assert!((33..39).contains(&more), "{more}");
+    // Two seconds from where it was as its thread came to it.
+    assert!((31..39).contains(&more), "{more}");
     // It was never asked for sound it hadn't.
     assert_eq!(speaker.calls(), [Call::Play]);
     assert!(told.has_none());

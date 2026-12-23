@@ -29,7 +29,7 @@
 | 3f `loop`，無縫 | 完成 | 2026-12-23 |
 | 3g WPT、情境、整段的檢查 | 完成 | 2026-12-23 |
 | 4a 滑桿：用滑鼠拖，由左到右和由右到左 | 完成 | 2026-12-23 |
-| 4b 改速度的聲音：WSOLA、重新取樣、時鐘 | | |
+| 4b 改速度的聲音：WSOLA、重新取樣、時鐘 | 完成 | 2026-12-24 |
 | 4c `playbackRate`、`defaultPlaybackRate`、`preservesPitch`、`controls`、`controlsList` | | |
 | 4d 控制列 | | |
 | 4e WPT、情境、整段的檢查 | | |
@@ -60,6 +60,7 @@
 | autoplay：這個 frame 和祖先的操作、`allow=autoplay`、剛開的視窗、同一個網站換頁、別的網站和網址列、`--autoplay-policy` | `cargo test -p dom --test it -- media`；`cargo test -p browser --test it -- autoplay`；`cargo test -p browser --lib -- a_user_acts_in users_acting a_page_is_held`；`cargo test -p shell --bin machopo -- when_pages`；`python3 scripts/test.py scenarios audio` |
 | `<audio>` 從伺服器的檔案到裝置：播完、請求的標頭、播不了的檔案、斷線、`<source>`、CSP、`blob:`、離開頁面 | `cargo test -p browser --test it -- audio_element`；`cargo test -p renderer --lib -- media_player media_elements_file` |
 | ORB：從中間要一個檔案，從頭看過的那個文件才放行 | `cargo test -p net -- orb media_urls`；`cargo test -p browser --lib -- media_urls the_middle_of` |
+| 改速度的聲音：純音的音調和雜音、長度、換速度時沒有「啪」、聽到哪裡、要先解多少、暫停、跳、循環、沒有人聽得到時 | `cargo test -p media --lib`；`cargo test -p media --test it player_rate`；`cargo test -p media_base` |
 | 滑桿：按、拖、放開、在外面放開、拖的時候被停用；由左到右和由右到左；事件的順序；方向鍵；把手和軌道跟著值動 | `cargo test -p dom_api -- controls slider`；`cargo test -p dom --test it ua_shadow`；`cargo test -p layout --test it a_ranges_thumb`；`cargo test -p paint --test it range`；`python3 scripts/test.py scenarios demo-forms`；`python3 scripts/test.py wpt pointerevents/` |
 | DevTools 看到的聲音的請求 | `cargo test -p shell --test it -- a_sound_files_request_is_told` |
 | 原型的四個條件 | `prototype/README.md` 的指令，三個平台 |
@@ -766,3 +767,24 @@ server 說得比較少時，600 秒的固定位元率的 MP3（沒有 Xing），
 - **WPT**：新加五個檔案。`pointerevent_range_input.html` 的 5 個 subtest 過 3 個，另外 2 個是直立的。`the-input-element`、`pointerevents`、`html/rendering/widgets`、`css-writing-modes/forms`、`css-ui` 共 404 個測試，只有 `html/rendering/widgets` 的 3 個和預期不同（`shadow-dom.html`、`input-text-overflow-ellipsis-focused.html` 是非預期的通過，`input-type-button-clip.html` 失敗）；用改動之前的程式跑，結果一樣，和滑桿無關。
 - **mutation test**：41 個都抓到。一開始沒抓到的：3 個補了測試（沒有空間可以拖、值對齊到 `step`、停用之後放掉指標），1 個弄壞的是多餘的檢查，拿掉了，1 個是弄壞的寫法本身沒有作用，改寫後抓到。
 - **`timers_through_the_windows_members` 不穩定**（`dom_api`，和滑桿無關）：它拿真的時間算兩次呼叫之間過了多久，機器忙的時候就超過。改成離現在很遠的時間，不再受影響。
+
+### 4b 改速度的聲音
+
+2026-12-24，Linux。只有 `media` 的 player，元素還沒有接上（4c）。
+
+- **做了什麼**：`media` 的 `audio_renderer_algorithm`（WSOLA 和重新取樣）、`AudioTimeline`（輸出的第幾個 frame 是檔案的哪裡），和 `Player::set_playback_rate`。重新取樣的比重從 `audio` 搬到新的 crate `media_base`，兩邊共用。
+- **速度**（release，48 kHz 雙聲道的音樂，一個核心）：
+
+  | 倍速 | 0.25 | 0.5 | 0.9 | 1.25 | 1.5 | 2 | 4 | 16 |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | 決定之前的雛形 | 0.39% | 0.32% | 0.10% | 0.21% | 0.34% | 0.49% | 0.75% | 0.73% |
+  | 現在 | 0.22% | 0.18% | 0.05% | 0.11% | 0.21% | 0.30% | 0.48% | 0.48% |
+
+  少掉的是找位置時先每 5 個比一次、再比附近的，不算每一個。
+- **440 Hz 的純音，雜音比它低多少**：中間的都是 78.6 dB（雛形是 37 到 79 dB）；最差的 100 ms 是檔案的最後，0.25 倍時 31 dB。那是後面沒有東西可以接的 50 ms。頻率和取樣率湊不整的純音差一些（310 Hz 是 24 到 37 dB）：只能挪整數個 frame，Chromium 也是。
+- **少做 Chromium 的一步**：找到的那一塊先和原本會接下去的混一次。兩種純音、像人聲的（110 Hz 和它的 11 個倍頻）、兩個不合的音、和弦，各六種速度，中位數最多差 1.4 dB，有好有壞，所以拿掉。
+- **Browser 轉取樣率沒有變慢**：搬過去之後一個 frame 21 ns 變 26 ns，原因是寫了 `#[inline]`；拿掉之後 20 ns。
+- **測試**：`media` 218 個、`media_base` 3 個、`audio` 51 個都過；這三個加上 `renderer`、`browser` 的 clippy、前三個在 Windows 和 macOS 的 target 上的 clippy、`sanity.py` 的各項都過。`player_rate` 的測試 40 份同時跑，共 800 次都過。
+- **mutation test**：90 個都抓到（其中 7 個是測試等不到，40 秒後停掉），另有 1 個等價（`docs/test-gaps.md`）。第一次沒抓到的 19 個：3 個弄壞的是多餘的程式，拿掉了（上面 Chromium 的那一步是其中之一），14 個補了測試，1 個是跑錯了測試，1 個是等價的那個。
+- **`paused_and_played_at_once_it_keeps_its_sink` 不穩定**（4,000 次有 1 次，之前就有）：player 的 thread 讀到最後時會問現在播到哪裡，測試沒有等它讀完。等它停下來再往下走，之後 60,000 次都過。
+- **`as_much_is_read_ahead_as_there_is_use_for` 也不穩定**（16,000 次有 5 次，之前就有）：先解 2 秒是從 player 的 thread 醒來時播到的地方算，測試當成一定是要完五段之後才醒。放寬到早醒的也算，之後 16,000 次都過。

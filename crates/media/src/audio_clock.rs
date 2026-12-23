@@ -1,9 +1,91 @@
 //! What of a track is heard when (Chromium's `media::AudioClock`).
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use base::numerics::saturated_cast;
 use ipc::TimeTicks;
+
+/// What the frames that come out are of a track, whatever its speed: counted
+/// from one with which it was somewhere else.
+#[derive(Debug, Default)]
+pub(crate) struct AudioTimeline {
+    /// Each until the next begins.
+    spans: VecDeque<Span>,
+    /// How many frames there are.
+    count: u64,
+}
+
+/// Frames from `frame` on are of the track from `position` on, each `speed`
+/// further.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Span {
+    frame: u64,
+    position: f64,
+    speed: f64,
+}
+
+impl Span {
+    fn position_at(&self, frame: f64) -> f64 {
+        self.position + (frame - frames(self.frame)) * self.speed
+    }
+}
+
+impl AudioTimeline {
+    pub(crate) fn clear(&mut self) {
+        self.spans.clear();
+        self.count = 0;
+    }
+
+    /// The next `count` frames are of the track from `position` on, each
+    /// `speed` further.
+    pub(crate) fn go_on(&mut self, position: f64, speed: f64, count: u64) {
+        let goes_on = self.spans.back().is_some_and(|last| {
+            let off = last.position_at(frames(self.count)) - position;
+            last.speed == speed && off.abs() < 1e-3
+        });
+        if !goes_on {
+            self.spans.push_back(Span {
+                frame: self.count,
+                position,
+                speed,
+            });
+        }
+        self.count = self.count.saturating_add(count);
+    }
+
+    /// Where in the track it is, `frame` frames having come out.
+    pub(crate) fn position_at(&self, frame: f64) -> Option<f64> {
+        let is_before = |span: &&Span| frames(span.frame) <= frame;
+        let span = self.spans.iter().rfind(is_before);
+        Some(span.or(self.spans.front())?.position_at(frame))
+    }
+
+    /// How many frames have come out as it gets to `position`, for the last
+    /// time.
+    pub(crate) fn frame_at(&self, position: f64) -> Option<f64> {
+        let mut end = f64::INFINITY;
+        for span in self.spans.iter().rev() {
+            if span.position <= position {
+                let after = (position - span.position) / span.speed;
+                return Some((frames(span.frame) + after).min(end));
+            }
+            end = frames(span.frame);
+        }
+        None
+    }
+
+    /// Nobody asks for what came out before `frame` any more.
+    pub(crate) fn forget_before(&mut self, frame: f64) {
+        while self
+            .spans
+            .get(1)
+            .is_some_and(|span| frames(span.frame) <= frame)
+        {
+            self.spans.pop_front();
+        }
+    }
+}
 
 /// Sound that comes out: `frame` at `at`, and the others before and after it
 /// at their rate, as far as `until`.
@@ -56,12 +138,72 @@ pub(crate) fn duration_of(count: f64, rate: u32) -> Duration {
 mod tests {
     use std::time::Duration;
 
-    use super::duration_of;
+    use super::{AudioTimeline, duration_of};
 
     #[test]
     fn a_duration_is_no_shorter_than_its_frames() {
         assert_eq!(duration_of(24_000.0, 48_000), Duration::from_millis(500));
         assert_eq!(duration_of(1.0, 3), Duration::from_nanos(333_333_334));
         assert_eq!(duration_of(-1.0, 3), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_timeline_tells_where_a_frame_is_from() {
+        let mut timeline = AudioTimeline::default();
+        assert_eq!(timeline.position_at(0.0), None);
+        assert_eq!(timeline.frame_at(0.0), None);
+        // As its own, twice as fast in two pieces, and slower from a bit
+        // further back.
+        timeline.go_on(100.0, 1.0, 50);
+        timeline.go_on(150.0, 2.0, 10);
+        timeline.go_on(170.0, 2.0, 20);
+        timeline.go_on(200.0, 0.5, 40);
+        assert_eq!(timeline.spans.len(), 3);
+        for (frame, position) in [
+            // Before it began, too.
+            (-1.0, 99.0),
+            (0.0, 100.0),
+            (49.5, 149.5),
+            (50.0, 150.0),
+            (55.0, 160.0),
+            (65.0, 180.0),
+            (80.0, 200.0),
+            (100.0, 210.0),
+            // It would go on like that.
+            (200.0, 260.0),
+        ] {
+            assert_eq!(timeline.position_at(frame), Some(position), "{frame}");
+        }
+        for (position, frame) in [
+            (99.0, None),
+            (100.0, Some(0.0)),
+            (149.0, Some(49.0)),
+            (150.0, Some(50.0)),
+            (180.0, Some(65.0)),
+            // It had been there before; and of what was left out, as it came
+            // to what is after that.
+            (200.0, Some(80.0)),
+            (205.0, Some(90.0)),
+        ] {
+            assert_eq!(timeline.frame_at(position), frame, "{position}");
+        }
+        timeline.go_on(300.0, 1.0, 10);
+        assert_eq!(timeline.frame_at(299.0), Some(120.0));
+        // As fast, but from elsewhere.
+        timeline.go_on(400.0, 1.0, 10);
+        assert_eq!(timeline.position_at(131.0), Some(401.0));
+
+        timeline.forget_before(49.0);
+        assert_eq!(timeline.spans.len(), 5);
+        timeline.forget_before(80.0);
+        assert_eq!(timeline.spans.len(), 3);
+        assert_eq!(timeline.position_at(100.0), Some(210.0));
+        // One stays: it goes on.
+        timeline.forget_before(1e9);
+        assert_eq!(timeline.position_at(135.0), Some(405.0));
+        timeline.clear();
+        assert_eq!(timeline.position_at(1.0), None);
+        timeline.go_on(7.0, 1.0, 1);
+        assert_eq!(timeline.position_at(0.0), Some(7.0));
     }
 }

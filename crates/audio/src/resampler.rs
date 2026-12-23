@@ -1,152 +1,11 @@
-//! Sound at one rate as sound at another (Chromium's
+//! A stream's sound at one rate as sound at another (Chromium's
 //! `media::SincResampler`).
-//!
-//! A moment of the output is the input's frames around it, each weighed by a
-//! windowed sinc: 64 of them (twice Chromium's), or, when there are fewer
-//! frames in the output, as many more as the lower frequencies it can have
-//! take. The weights are worked out beforehand for a number of moments
-//! between two frames, and taken along a line between two of those.
 
-use std::f64::consts::PI;
 use std::sync::Arc;
 
+use media_base::SincKernel;
+
 use crate::StereoFrame;
-
-/// How many of the input's frames make one of the output's, when the output
-/// has no fewer.
-const TAPS: u32 = 64;
-
-/// They are summed this many at a time: a kernel has a multiple of it.
-const LANES: usize = 8;
-
-/// Between how many moments from one frame to the next the weights are
-/// known, for a kernel of [`TAPS`].
-const OFFSETS: u32 = 256;
-
-/// Where the highest frequency that passes at half strength is, as a part of
-/// the highest that both rates can have: what is above that would come back
-/// as a lower one, and the filter takes some room to fall.
-const CUTOFF: f64 = 0.93;
-
-/// The weights.
-#[derive(Debug)]
-pub(crate) struct Kernel {
-    /// The rates' ratio, where the output's is the lower; else 1 to 1, as all
-    /// of those have the same weights.
-    rates: (u32, u32),
-    taps: usize,
-    offsets: u32,
-    /// `taps` weights for each offset from 0 to `offsets`, both included.
-    weights: Vec<f32>,
-}
-
-impl Kernel {
-    fn rates(input: u32, output: u32) -> (u32, u32) {
-        if input > output {
-            (input, output)
-        } else {
-            (1, 1)
-        }
-    }
-
-    pub(crate) fn new(input_rate: u32, output_rate: u32) -> Self {
-        let rates = Self::rates(input_rate, output_rate);
-        // How many times as wide it is as one of `TAPS`.
-        let width = f64::from(rates.0) / f64::from(rates.1.max(1));
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "both are positive, and an `as` from a float saturates"
-        )]
-        let (taps, offsets) = (
-            ((f64::from(TAPS) * width) as usize).next_multiple_of(LANES),
-            // A wider one changes as much slower from one frame to the next.
-            ((f64::from(OFFSETS) / width).ceil() as u32).max(1),
-        );
-        let cutoff = CUTOFF / width;
-        #[expect(
-            clippy::cast_precision_loss,
-            clippy::cast_possible_truncation,
-            reason = "a kernel's frames are few enough for an `f64` to count; a weight is to the nearest `f32`"
-        )]
-        let weights = (0..=offsets)
-            .flat_map(|offset| {
-                let center = (taps / 2) as f64 - 1.0 + f64::from(offset) / f64::from(offsets);
-                (0..taps).map(move |tap| {
-                    let x = tap as f64 - center;
-                    let sinc = if x == 0.0 {
-                        cutoff
-                    } else {
-                        (PI * x * cutoff).sin() / (PI * x)
-                    };
-                    (sinc * blackman_harris(x / taps as f64)) as f32
-                })
-            })
-            .collect();
-        Self {
-            rates,
-            taps,
-            offsets,
-            weights,
-        }
-    }
-
-    /// Whether it is the one for these rates.
-    pub(crate) fn is_for(&self, input_rate: u32, output_rate: u32) -> bool {
-        self.rates == Self::rates(input_rate, output_rate)
-    }
-
-    fn row(&self, offset: usize) -> &[f32] {
-        self.weights
-            .chunks_exact(self.taps)
-            .nth(offset)
-            .unwrap_or_default()
-    }
-
-    /// The output's frame `along` (0 to 1) the way from the frame before the
-    /// middle of `window`, which has `taps`, to the one after it.
-    fn convolve(&self, along: f32, window: &[StereoFrame]) -> StereoFrame {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "the offsets are few enough for an `f32` to count"
-        )]
-        let at = along * self.offsets as f32;
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "it isn't negative, and `row` finds none that is too high"
-        )]
-        let offset = at as usize;
-        let between = at.fract();
-        let (before, after) = (self.row(offset), self.row(offset.saturating_add(1)));
-        let mut sums = [[0.0f32; 2]; LANES];
-        for ((frames, before), after) in window
-            .as_chunks::<LANES>()
-            .0
-            .iter()
-            .zip(before.as_chunks::<LANES>().0)
-            .zip(after.as_chunks::<LANES>().0)
-        {
-            for (((sum, frame), before), after) in
-                sums.iter_mut().zip(frames).zip(before).zip(after)
-            {
-                let weight = before + (after - before) * between;
-                sum[0] += frame[0] * weight;
-                sum[1] += frame[1] * weight;
-            }
-        }
-        sums.iter()
-            .fold([0.0; 2], |all, sum| [all[0] + sum[0], all[1] + sum[1]])
-    }
-}
-
-/// The window, `x` from its middle, being 1 wide.
-fn blackman_harris(x: f64) -> f64 {
-    let cos = (2.0 * PI * x).cos();
-    // The cosines of twice and three times the angle, by the first.
-    let (cos_2, cos_3) = (2.0 * cos * cos - 1.0, (4.0 * cos * cos - 3.0) * cos);
-    0.35875 + 0.48829 * cos + 0.14128 * cos_2 + 0.01168 * cos_3
-}
 
 /// A stream's sound, from its rate to the output's.
 #[derive(Debug)]
@@ -156,7 +15,7 @@ pub(crate) struct Resampler {
     /// None when the rates are the same: the frames go through as they are.
     /// The streams at a rate share theirs, which is the bulk of what one
     /// takes.
-    kernel: Option<Arc<Kernel>>,
+    kernel: Option<Arc<SincKernel>>,
     /// What came and is still needed: `window` is the next frame's, which
     /// begins where the last one ended.
     input: Vec<StereoFrame>,
@@ -173,7 +32,7 @@ pub(crate) struct Resampler {
 impl Resampler {
     /// `kernel` is the one for the two rates, neither of which is 0, unless
     /// they are the same.
-    pub(crate) fn new(input_rate: u32, output_rate: u32, kernel: Option<Arc<Kernel>>) -> Self {
+    pub(crate) fn new(input_rate: u32, output_rate: u32, kernel: Option<Arc<SincKernel>>) -> Self {
         let mut resampler = Self {
             input_rate,
             output_rate,
@@ -187,12 +46,12 @@ impl Resampler {
         resampler
     }
 
-    pub(crate) fn kernel(&self) -> Option<&Arc<Kernel>> {
+    pub(crate) fn kernel(&self) -> Option<&Arc<SincKernel>> {
         self.kernel.as_ref()
     }
 
     fn taps(&self) -> usize {
-        self.kernel.as_ref().map_or(1, |kernel| kernel.taps)
+        self.kernel.as_ref().map_or(1, |kernel| kernel.taps())
     }
 
     /// Drops what came: what comes next is the beginning of something else.
@@ -209,7 +68,7 @@ impl Resampler {
 
     /// What is still to be passed goes on at another rate; `kernel` is as in
     /// `new`. What was finished is to be again.
-    pub(crate) fn set_output(&mut self, output_rate: u32, kernel: Option<Arc<Kernel>>) {
+    pub(crate) fn set_output(&mut self, output_rate: u32, kernel: Option<Arc<SincKernel>>) {
         let middle = (self.taps() / 2).saturating_sub(1);
         let first = self.window.saturating_add(middle);
         let left = self.input.iter().skip(first).take(self.ahead);
@@ -296,7 +155,7 @@ mod tests {
 
     fn resampler(input_rate: u32, output_rate: u32) -> Resampler {
         let kernel =
-            (input_rate != output_rate).then(|| Arc::new(Kernel::new(input_rate, output_rate)));
+            (input_rate != output_rate).then(|| Arc::new(SincKernel::new(input_rate, output_rate)));
         Resampler::new(input_rate, output_rate, kernel)
     }
 
@@ -444,7 +303,7 @@ mod tests {
             resampler.next().unwrap();
         }
         assert_eq!(resampler.ahead(), 2_000 - 441);
-        let kernel = |rate| Some(Arc::new(Kernel::new(44_100, rate)));
+        let kernel = |rate| Some(Arc::new(SincKernel::new(44_100, rate)));
         for (rate, kernel) in [
             (16_000, kernel(16_000)),
             (44_100, None),
@@ -453,7 +312,7 @@ mod tests {
             let first = 2_000 - resampler.ahead();
             resampler.set_output(rate, kernel);
             assert_eq!(2_000 - resampler.ahead(), first);
-            let is_for = |kernel: &Arc<Kernel>| kernel.is_for(44_100, rate);
+            let is_for = |kernel: &Arc<SincKernel>| kernel.is_for(44_100, rate);
             assert!(resampler.kernel().map_or(rate == 44_100, is_for));
             // The silence before it is in the first ones.
             for n in 0..200 {
@@ -500,10 +359,10 @@ mod tests {
     /// The rates up share one kernel; each ratio down has its own.
     #[test]
     fn a_kernel_is_for_its_ratio() {
-        let up = Kernel::new(44_100, 48_000);
+        let up = SincKernel::new(44_100, 48_000);
         assert!(up.is_for(8_000, 48_000) && up.is_for(44_100, 96_000));
         assert!(!up.is_for(96_000, 48_000));
-        let down = Kernel::new(96_000, 48_000);
+        let down = SincKernel::new(96_000, 48_000);
         assert!(down.is_for(96_000, 48_000));
         assert!(!down.is_for(44_100, 48_000) && !down.is_for(192_000, 48_000));
     }

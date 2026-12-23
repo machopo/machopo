@@ -6,12 +6,13 @@ use std::time::Duration;
 
 use base::budget::{Budget, Charge};
 use ipc::TimeTicks;
+use media_base::SincKernel;
 use protocol::audio::{AudioClientEvent, AudioFormat, AudioStreamId, StopReason};
 
 use crate::StereoFrame;
 use crate::channel_mixer::to_stereo;
 use crate::mixer::BadAudioRequest;
-use crate::resampler::{Kernel, Resampler};
+use crate::resampler::Resampler;
 
 /// How long sound that breaks off, or begins in the middle of something,
 /// takes to go or to come: a jump would be heard as a click.
@@ -131,7 +132,7 @@ impl OutputStream {
         id: AudioStreamId,
         format: AudioFormat,
         output_rate: u32,
-        kernel: Option<Arc<Kernel>>,
+        kernel: Option<Arc<SincKernel>>,
         playing_of_client: Arc<Budget>,
     ) -> Self {
         Self {
@@ -160,13 +161,13 @@ impl OutputStream {
         self.format.sample_rate
     }
 
-    pub(crate) fn kernel(&self) -> Option<&Arc<Kernel>> {
+    pub(crate) fn kernel(&self) -> Option<&Arc<SincKernel>> {
         self.resampler.kernel()
     }
 
     /// Its sound goes on on another device; `kernel` is the one for its rate
     /// and the device's.
-    pub(crate) fn set_output(&mut self, output_rate: u32, kernel: Option<Arc<Kernel>>) {
+    pub(crate) fn set_output(&mut self, output_rate: u32, kernel: Option<Arc<SincKernel>>) {
         self.output_rate = output_rate;
         self.resampler.set_output(output_rate, kernel);
         if self.last {

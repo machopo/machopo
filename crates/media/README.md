@@ -13,6 +13,7 @@ player.seek(12.5);                                         // 從那裡接著播
 player.reach();                                            // 從哪裡到哪裡可以跳，和讀到哪裡
 player.loaded();                                           // 檔案可能全部來了：不知道多長的，再看一次
 player.set_loop(true);                                     // 到了結尾接著播開頭，中間沒有空隙
+player.set_playback_rate(1.5, true);                       // 從現在起快一半，音調不變
 player.pause();                                            // 丟掉 player 就是關掉
 ```
 
@@ -72,6 +73,13 @@ while let Some(packet) = demuxer.next_packet()? {
 - **`Media` thread 有事做才有**（`MediaThreads`）：先解好一些（在播的 2 秒，暫停中的 0.5 秒，`Preload::Metadata` 只要第一段，有了就說 `Ready::Enough`），夠了就收掉，剩一半時再開。一個 renderer 最多 `MAX_MEDIA_THREADS` 條，超過的排隊，在播的先。
 - **有 200 ms 才開始出聲**，中途斷掉之後也一樣，不然馬上又會斷。檔案已經到底時不用等。
 - **位置照輸出說的算**（`AudioClock`）：「第幾個 frame 在什麼時候出來」，前後的照取樣率推。它說的時候那個 frame 多半還沒出來，所以要能往前推。不超過給出去的，也不往回走。暫停時停在當下，聲音實際停的地方晚一點點，接著播時從那裡開始，不會重複也不會漏。
+- **改速度**（`Player::set_playback_rate`，`audio_renderer_algorithm`）：解好的是原來的速度，輸出要的時候才改，所以改了之後只有已經給出去的還是舊的速度。
+  - 音調不變時是 WSOLA（照 Chromium 的 `AudioRendererAlgorithm`）：一塊 20 ms，前一半疊在上一塊的後一半上；下一塊從「照速度該到的地方」前後 15 ms 裡挑接起來最像的。先每 5 個位置比一次，再比最好的那個附近。只在檔案裡面挑，不拿開頭之前和結尾之後的靜音。
+  - 不管音調時（`preservesPitch` 是 false）重新取樣，用 `media_base` 的 `SincKernel`。比重每 1/16 倍速一份，在 player 的鎖外面算。
+  - 和 1 倍差不到一塊一個 frame 的，照原樣播。
+  - 換速度時從聲音現在的地方接過去，沒有「啪」的一聲；最多多播一塊舊的（10 ms）。
+  - **輸出的 frame 不再等於檔案的 frame**：`AudioTimeline` 記著從第幾個 frame 起是檔案的哪裡、多快，`AudioClock` 只管輸出的 frame 什麼時候出來，兩個合起來才是位置。清掉輸出（`flush`）或重開時從 0 重新數。
+  - 要先解好多少照聽到的時間算：2 倍時要兩倍的檔案，最多算到 4 倍。
 - **暫停之後把輸出關掉**，要播時再開，所以開著的不會比在播的多。從中間開始的會淡入。
 - **沒有人聽得到時時間照走**（輸出滿了、開不了、通道斷了）：`Media` thread 留著，照系統的時鐘丟掉該播過的，照樣會播完。輸出有位置時，從那時的位置接著出聲。它一直佔著一條 thread；那條在等檔案時，由問位置的人發現聲音用完了，所以播的時候要定時問（元素的 `timeupdate` 本來就會）。
 - **少掉的聲音補靜音，重複的只播一次**（`TrackReader`）。一次最多補 4,096 個 frame，壞檔案說中間空了很久時不會一次配一大塊。
@@ -114,4 +122,4 @@ while let Some(packet) = demuxer.next_packet()? {
 
 ## 測試
 
-`cargo test -p media`。測試用的 MP3、FLAC、Ogg 和 `ffmpeg` 解出來的樣子在 `tests/data/`（怎麼做的見那裡的 README）；WAV 和 FLAC（`flac.rs`）由測試自己組，Ogg 的頁由測試拆開再組（`ogg.rs`）。`broken.rs` 把檔案剪短、改掉幾個位元組，確認不會 panic 也不會卡住，拖曳也是；也在每一次讀的時候打斷它，看之後跳到別的地方對不對。`mp3_frames.rs` 自己做出每一種版本、位元率、聲道的 frame，逐個 packet 和 Symphonia 從頭拆的比；`mp3_seek.rs` 看拖曳之後的聲音和從頭解的是不是一樣，估的差多少。`player.rs` 用測試自己的喇叭和檔案（`speaker.rs`）：檔案的每個 sample 是它的編號，所以看拿到的聲音就知道是從哪裡來的；什麼時候聽得到由測試說，不用真的等。`player_seek.rs` 是 player 的跳，`player_loop.rs` 是循環。`download.rs` 由測試當伺服器：給不給一段、什麼時候斷、從哪裡開始給都由它說；最後一個用固定的亂數讀任何地方，看讀到的對不對、會不會等不到。
+`cargo test -p media`。測試用的 MP3、FLAC、Ogg 和 `ffmpeg` 解出來的樣子在 `tests/data/`（怎麼做的見那裡的 README）；WAV 和 FLAC（`flac.rs`）由測試自己組，Ogg 的頁由測試拆開再組（`ogg.rs`）。`broken.rs` 把檔案剪短、改掉幾個位元組，確認不會 panic 也不會卡住，拖曳也是；也在每一次讀的時候打斷它，看之後跳到別的地方對不對。`mp3_frames.rs` 自己做出每一種版本、位元率、聲道的 frame，逐個 packet 和 Symphonia 從頭拆的比；`mp3_seek.rs` 看拖曳之後的聲音和從頭解的是不是一樣，估的差多少。`player.rs` 用測試自己的喇叭和檔案（`speaker.rs`）：檔案的每個 sample 是它的編號，所以看拿到的聲音就知道是從哪裡來的；什麼時候聽得到由測試說，不用真的等。`player_seek.rs` 是 player 的跳，`player_loop.rs` 是循環，`player_rate.rs` 是別的速度時什麼時候聽到哪裡（改出來的聲音好不好由 `audio_renderer_algorithm` 自己的測試量：純音的音調和雜音、換速度時有沒有跳、時間對不對）。`download.rs` 由測試當伺服器：給不給一段、什麼時候斷、從哪裡開始給都由它說；最後一個用固定的亂數讀任何地方，看讀到的對不對、會不會等不到。

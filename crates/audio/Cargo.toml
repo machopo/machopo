@@ -18,6 +18,7 @@ workspace = true
 base.workspace = true
 cpal.workspace = true
 ipc.workspace = true
+media_base.workspace = true
 protocol.workspace = true
 tracing.workspace = true
 

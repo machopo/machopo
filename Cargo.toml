@@ -31,6 +31,7 @@ sql = { path = "crates/sql" }
 os_crypt = { path = "crates/os_crypt" }
 audio = { path = "crates/audio" }
 media = { path = "crates/media" }
+media_base = { path = "crates/media_base" }
 blob_storage = { path = "crates/blob_storage" }
 indexed_db = { path = "crates/indexed_db" }
 # machopo's own projects (not forks), released on crates.io; Cargo.lock pins

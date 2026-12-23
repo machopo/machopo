@@ -11,12 +11,12 @@ use std::sync::Arc;
 
 use base::budget::Budget;
 use ipc::TimeTicks;
+use media_base::SincKernel;
 use protocol::audio::{
     AudioClientEvent, AudioFormat, AudioHostRequest, AudioStreamId, MAX_OPEN_STREAMS,
 };
 
 use crate::output_stream::{OutputStream, Place, Tail};
-use crate::resampler::Kernel;
 use crate::{ClientId, StereoFrame};
 
 /// How many streams of one renderer play at once: each takes the mixing thread
@@ -74,7 +74,7 @@ pub(crate) struct AudioMixer {
     output_rate: u32,
     /// The one of the streams at a lower rate than the output's, most of
     /// what there is. The others share theirs with each other.
-    kernel_up: Arc<Kernel>,
+    kernel_up: Arc<SincKernel>,
     streams: BTreeMap<(ClientId, AudioStreamId), OutputStream>,
     /// How many of them play.
     playing: Arc<Budget>,
@@ -88,7 +88,7 @@ impl AudioMixer {
     pub(crate) fn new(output_rate: u32) -> Self {
         Self {
             output_rate,
-            kernel_up: Arc::new(Kernel::new(output_rate, output_rate)),
+            kernel_up: Arc::new(SincKernel::new(output_rate, output_rate)),
             streams: BTreeMap::new(),
             playing: Arc::new(Budget::new(MAX_PLAYING)),
             tail: Tail::default(),
@@ -165,7 +165,7 @@ impl AudioMixer {
     }
 
     /// The one for a stream at `sample_rate`; none if that is the output's.
-    fn kernel(&self, sample_rate: u32) -> Option<Arc<Kernel>> {
+    fn kernel(&self, sample_rate: u32) -> Option<Arc<SincKernel>> {
         if sample_rate == self.output_rate {
             return None;
         }
@@ -174,7 +174,7 @@ impl AudioMixer {
             .find(|kernel| kernel.is_for(sample_rate, self.output_rate));
         Some(match made {
             Some(kernel) => Arc::clone(kernel),
-            None => Arc::new(Kernel::new(sample_rate, self.output_rate)),
+            None => Arc::new(SincKernel::new(sample_rate, self.output_rate)),
         })
     }
 

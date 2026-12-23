@@ -369,6 +369,7 @@ dependencies = [
  "base",
  "cpal",
  "ipc",
+ "media_base",
  "protocol",
  "tracing",
  "tracing-subscriber",
@@ -3315,10 +3316,15 @@ version = "0.0.1"
 dependencies = [
  "base",
  "ipc",
+ "media_base",
  "protocol",
  "symphonia",
  "tracing",
 ]
+
+[[package]]
+name = "media_base"
+version = "0.0.1"
 
 [[package]]
 name = "media_ffmpeg"

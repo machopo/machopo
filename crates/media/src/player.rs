@@ -10,12 +10,13 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use base::numerics::clamp_floor;
+use base::numerics::{clamp_ceil, clamp_floor};
 use ipc::TimeTicks;
-use protocol::audio::StopReason;
+use protocol::audio::{AudioFormat, StopReason};
 
 use crate::audio::Sought;
-use crate::audio_clock::{AudioClock, duration_of, frames};
+use crate::audio_clock::{AudioClock, AudioTimeline, duration_of, frames};
+use crate::audio_renderer_algorithm::AudioRendererAlgorithm;
 use crate::audio_sink::{AudioEvent, AudioSink, AudioSinkFactory, AudioSource, Rendered};
 use crate::decoded_audio::DecodedAudio;
 use crate::file_cache::BLOCK;
@@ -24,7 +25,8 @@ use crate::{DataSource, Error, MediaThreads};
 
 /// How much sound there has to be for it to start, and to go on after there was
 /// none: with less it would soon break off again. (Chromium's
-/// `AudioRendererAlgorithm` starts with as much.)
+/// `AudioRendererAlgorithm` starts with as much.) As long as it is heard, as
+/// all of these: at twice the speed that is twice as much of the track.
 const START: Duration = Duration::from_millis(200);
 
 /// How much is decoded ahead: for one that may play soon, and for one that
@@ -32,6 +34,11 @@ const START: Duration = Duration::from_millis(200);
 /// time for it to.
 const AHEAD_PAUSED: Duration = Duration::from_millis(500);
 const AHEAD_PLAYING: Duration = Duration::from_secs(2);
+
+/// How many times as much of the track that takes at most, for one that plays
+/// that much faster or more: up to 16 times is a lot to keep. (Chromium's keeps
+/// no more than at its own speed.)
+const MOST_AHEAD: f64 = 4.0;
 
 /// The least that is played round after round without a gap: each one takes a
 /// seek.
@@ -119,10 +126,14 @@ impl Player {
             volume: 1.0,
             track: None,
             decoded: DecodedAudio::new(1),
+            algorithm: AudioRendererAlgorithm::new(AudioFormat {
+                sample_rate: 1,
+                channels: 1,
+            }),
+            timeline: AudioTimeline::default(),
             end: None,
             reach: 0,
             places: VecDeque::new(),
-            given: 0,
             sink: None,
             sinks: 0,
             silent: false,
@@ -190,6 +201,29 @@ impl Player {
         }
     }
 
+    /// At `rate` times its speed from now on, above 0: with its pitch kept, or
+    /// as a tape that runs so much faster. What has been given to its sink by
+    /// now is still heard as it was.
+    pub fn set_playback_rate(&self, rate: f64, preserves_pitch: bool) {
+        let kernel = (!preserves_pitch).then(|| {
+            // It takes a while, and only the page changes it.
+            let current = self.0.lock().algorithm.kernel();
+            AudioRendererAlgorithm::kernel_for(current, rate)
+        });
+        let mut state = self.0.lock();
+        self.0.keep_time(&mut state, TimeTicks::now());
+        state.algorithm.set_speed(rate, kernel);
+        if state.silent {
+            // From where it is by now; and its thread sleeps for as long as it
+            // would have taken.
+            state.clock = None;
+            self.0.sought.notify_all();
+        }
+        self.0.settle(&mut state);
+        self.0.start(&mut state);
+        drop(self.0.answer(state));
+    }
+
     /// Goes on from `to`, in seconds, or from the end if that is before it.
     /// Before it is known what the file has, and after an error, it stays where
     /// it is. Returns how many times this was called.
@@ -215,7 +249,7 @@ impl Player {
         state.hold = true;
         state.ready = Ready::Metadata;
         if state.playing {
-            state.given = from;
+            state.algorithm.restart(from);
             if state.sink.is_some() {
                 state.flush();
             } else {
@@ -273,10 +307,10 @@ impl Player {
         state.end = Some(turn);
         state.elsewhere = true;
         self.0.source.interrupt(true);
-        if state.given > turn {
+        if state.algorithm.position() > frames(turn) {
             let from = clamp_floor(state.heard);
             if state.playing {
-                state.given = from;
+                state.algorithm.restart(from);
                 state.flush();
             } else {
                 state.close_sink(from);
@@ -388,8 +422,11 @@ struct State {
     /// Frames, and the bytes of the file where they are: a block of it apart,
     /// for as long as they are there. For a file whose length isn't known.
     places: VecDeque<(u64, u64)>,
-    /// The next frame to give to the sink.
-    given: u64,
+    /// Makes what the sink is given of that, and has the next frame to give.
+    algorithm: AudioRendererAlgorithm,
+    /// What the sink's frames are of the track, since its last flush, or what
+    /// they would be.
+    timeline: AudioTimeline,
 
     /// While it plays, and as its sound stops after that.
     sink: Option<Sink>,
@@ -413,8 +450,7 @@ struct State {
 
 struct Sink {
     sink: Arc<dyn AudioSink>,
-    /// Its frames are counted from this one, since so many flushes.
-    base: u64,
+    /// Its frames are counted since so many flushes.
     flushes: u32,
 }
 
@@ -438,16 +474,28 @@ impl State {
         clamp_floor(duration.as_secs_f64() * f64::from(self.rate()))
     }
 
+    /// How many it takes to be heard for `duration`; slower than its own speed
+    /// as many as at that, as some are looked at that are heard later.
+    fn frames_for(&self, duration: Duration) -> u64 {
+        let speed = self.algorithm.playback_rate().clamp(1.0, MOST_AHEAD);
+        clamp_floor(duration.as_secs_f64() * f64::from(self.rate()) * speed)
+    }
+
+    /// The next frame to give to the sink.
+    fn given(&self) -> u64 {
+        clamp_floor(self.algorithm.position())
+    }
+
     /// How many frames are decoded and not given.
     fn ahead(&self) -> u64 {
-        self.decoded.end().saturating_sub(self.given)
+        self.decoded.end().saturating_sub(self.given())
     }
 
     /// How many of them there are to be.
     fn enough(&self) -> u64 {
         match self.preload {
-            _ if self.playing => self.frames_in(AHEAD_PLAYING),
-            Preload::Auto => self.frames_in(AHEAD_PAUSED),
+            _ if self.playing => self.frames_for(AHEAD_PLAYING),
+            Preload::Auto => self.frames_for(AHEAD_PAUSED),
             Preload::Metadata => 1,
         }
     }
@@ -457,12 +505,17 @@ impl State {
             self.heard = frames(end);
         } else if let Some(clock) = self.clock.filter(|_| self.playing) {
             let most = if self.silent {
-                self.decoded.end()
+                frames(self.decoded.end())
             } else {
-                self.given
+                self.algorithm.position()
             };
-            // A time that has turned out to be another may be an earlier one.
-            self.heard = self.heard.max(clock.frames_at(now).min(frames(most)));
+            let out = clock.frames_at(now);
+            if let Some(position) = self.timeline.position_at(out) {
+                // A time that has turned out to be another may be an earlier
+                // one.
+                self.heard = self.heard.max(position.min(most));
+            }
+            self.timeline.forget_before(out);
         }
         // Only once some of the next round is heard: that may be long in coming.
         while let Some(turn) = self.turns.pop_front_if(|turn| frames(*turn) < self.heard) {
@@ -507,12 +560,11 @@ impl State {
         }
     }
 
-    /// What its sink has isn't what comes next any more, which is from `given`
-    /// on.
+    /// What its sink has isn't what comes next any more.
     fn flush(&mut self) {
         if let Some(sink) = &mut self.sink {
-            sink.base = self.given;
             sink.flushes = sink.sink.flush();
+            self.timeline.clear();
             (self.clock, self.waited_for) = (None, true);
         }
     }
@@ -522,7 +574,7 @@ impl State {
         self.sink = None;
         self.silent = false;
         self.clock = None;
-        self.given = from;
+        self.algorithm.restart(from);
     }
 
     /// Nobody hears it from now on, but its time goes on.
@@ -588,13 +640,11 @@ impl Shared {
         sink.set_volume(state.volume);
         // After a flush it fades in: a sound may start as it likes, but not in
         // the middle.
-        let flushes = if state.given > 0 { sink.flush() } else { 0 };
+        let from_middle = state.algorithm.position() > 0.0;
+        let flushes = if from_middle { sink.flush() } else { 0 };
         let heard = sink.play();
-        state.sink = Some(Sink {
-            sink,
-            base: state.given,
-            flushes,
-        });
+        state.sink = Some(Sink { sink, flushes });
+        state.timeline.clear();
         if !heard {
             state.be_silent(TimeTicks::now());
         }
@@ -607,16 +657,16 @@ impl Shared {
         }
         let ahead = state.ahead();
         let all = state.end.is_some();
-        if all || ahead >= state.frames_in(START) {
+        if all || ahead >= state.frames_for(START) {
             state.hold = false;
         }
         // All that is to be there before it plays is enough, though it be no
         // more than its first sound: a page may wait for that to have it play
         // (as in Chromium's `WebMediaPlayerImpl`, once it has suspended itself).
-        let enough = state.frames_in(AHEAD_PAUSED).min(state.enough());
+        let enough = state.frames_for(AHEAD_PAUSED).min(state.enough());
         let ready = if all || ahead >= enough {
             Ready::Enough
-        } else if ahead >= state.frames_in(START) {
+        } else if ahead >= state.frames_for(START) {
             Ready::Future
         } else if ahead > 0 {
             Ready::Current
@@ -628,9 +678,13 @@ impl Shared {
             self.tell(state, PlayerEvent::Ready(ready));
         }
         if state.silent && !state.hold && state.clock.is_none() {
+            // It is as if it came out from here on, all at one speed.
+            state.timeline.clear();
+            let speed = state.algorithm.playback_rate();
+            state.timeline.go_on(state.heard, speed, 0);
             state.clock = Some(AudioClock {
                 rate: state.rate(),
-                frame: clamp_floor(state.heard),
+                frame: 0,
                 at: TimeTicks::now(),
                 until: None,
             });
@@ -639,7 +693,7 @@ impl Shared {
 
     /// It has run out: it goes on once there is more.
     fn starve(&self, state: &mut State) {
-        if state.end.is_some() || state.ahead() >= state.frames_in(START) {
+        if state.end.is_some() || state.ahead() >= state.frames_for(START) {
             // There is more: whoever was to give it was late.
             return;
         }
@@ -673,7 +727,7 @@ impl Shared {
             return;
         }
         let position = self.position(state, now);
-        state.given = clamp_floor(position);
+        state.algorithm.restart(clamp_floor(position));
         if state.end.is_some_and(|end| position >= frames(end)) {
             self.end(state, now);
         } else if position >= frames(state.decoded.end()) {
@@ -707,7 +761,8 @@ impl Shared {
         // It is told when it starts again.
         let turn = state.turns.front().map(|turn| turn.saturating_add(1));
         let until = frames(turn.map_or(until, |turn| until.min(turn)));
-        Next::Sleep(duration_of(until - state.heard, state.rate()))
+        let left = (until - state.heard) / state.algorithm.playback_rate();
+        Next::Sleep(duration_of(left, state.rate()))
     }
 
     /// On a `Media` thread: until there is nothing to do for now.
@@ -795,6 +850,7 @@ impl Shared {
                 let rate = track.format.sample_rate;
                 state.track = Some(track);
                 state.decoded = DecodedAudio::new(track.format.channels);
+                state.algorithm.set_format(track.format);
                 let duration = track.frames.map(|count| seconds(frames(count), rate));
                 self.tell(state, PlayerEvent::Metadata { duration });
                 if state.playing {
@@ -809,7 +865,8 @@ impl Shared {
             }
             Ok(Read::Samples(samples)) => {
                 let heard = clamp_floor(self.position(state, TimeTicks::now()));
-                state.decoded.forget_before(heard);
+                let needed = state.algorithm.needs_from();
+                state.decoded.forget_before(needed.min(heard));
                 state.decoded.push(samples);
                 state.reach = state.reach.max(state.next_frame());
             }
@@ -833,7 +890,7 @@ impl Shared {
     /// there, or that is all.
     fn is_decoded_to(&self, state: &mut State, end: u64) {
         let is_there = frames(end) <= self.position(state, TimeTicks::now());
-        let is_short = state.next_frame() < state.frames_in(SHORTEST_ROUND);
+        let is_short = state.next_frame() < state.frames_for(SHORTEST_ROUND);
         let is_gone = state.back_to(&*self.source) != Some(0);
         if !state.looping || is_there || is_short || is_gone {
             state.end = Some(end);
@@ -845,13 +902,19 @@ impl Shared {
 
     /// It is known by now when it starts again, of what was given from `from`
     /// on.
-    fn tell_turns(&self, state: &State, from: u64) {
+    fn tell_turns(&self, state: &State, from: f64) {
         let Some(clock) = state.clock else {
             return;
         };
-        let given = |turn: &&u64| from <= **turn && **turn < state.given;
-        for turn in state.turns.iter().filter(given) {
-            let at = clock.time_of(*turn);
+        for turn in &state.turns {
+            let turn = frames(*turn);
+            if turn < from || turn >= state.algorithm.position() {
+                continue;
+            }
+            let Some(frame) = state.timeline.frame_at(turn) else {
+                continue;
+            };
+            let at = clock.time_of(clamp_ceil(frame));
             self.tell(state, PlayerEvent::StartsAgain { at });
         }
     }
@@ -880,36 +943,44 @@ struct Source {
 }
 
 impl Source {
-    /// The player, if it still has this sink, and the frame that one's are
-    /// counted from since its last flush, and how many of those there were.
-    fn lock(&self) -> Option<(MutexGuard<'_, State>, u64, u32)> {
+    /// The player, if it still has this sink, and how many flushes of that
+    /// there were.
+    fn lock(&self) -> Option<(MutexGuard<'_, State>, u32)> {
         let state = self.player.lock();
         let sink = state.sink.as_ref().filter(|_| state.sinks == self.sink)?;
-        let (base, flushes) = (sink.base, sink.flushes);
-        Some((state, base, flushes))
+        let flushes = sink.flushes;
+        Some((state, flushes))
     }
 }
 
 impl AudioSource for Source {
-    fn render(&self, flushes: u32, frames: u32, samples: &mut Vec<f32>) -> Rendered {
-        let Some((mut state, _, last_flush)) = self.lock() else {
+    fn render(&self, flushes: u32, count: u32, samples: &mut Vec<f32>) -> Rendered {
+        let Some((mut guard, last_flush)) = self.lock() else {
             return Rendered::NotYet;
         };
         if flushes != last_flush {
             return Rendered::NotYet;
         }
-        let (asked, ahead) = (u64::from(frames), state.ahead());
-        if state.hold || (ahead < asked && state.end.is_none()) {
+        let state = &mut *guard;
+        let from = state.algorithm.position();
+        let is_there = !state.hold
+            && state.algorithm.fill(
+                &state.decoded,
+                state.end,
+                usize::try_from(count).unwrap_or(usize::MAX),
+                &mut state.timeline,
+                samples,
+            );
+        if !is_there {
             state.waited_for = true;
             return Rendered::NotYet;
         }
-        let from = state.given;
-        let to = from.saturating_add(asked.min(ahead));
-        state.decoded.copy(from, to, samples);
-        state.given = to;
-        self.player.tell_turns(&state, from);
-        self.player.start(&mut state);
-        if state.end == Some(to) {
+        self.player.tell_turns(state, from);
+        self.player.start(state);
+        if state
+            .end
+            .is_some_and(|end| state.algorithm.position() >= frames(end))
+        {
             Rendered::Last
         } else {
             Rendered::All
@@ -917,7 +988,7 @@ impl AudioSource for Source {
     }
 
     fn event(&self, event: AudioEvent) {
-        let Some((mut state, base, last_flush)) = self.lock() else {
+        let Some((mut state, last_flush)) = self.lock() else {
             return;
         };
         let rate = state.rate();
@@ -929,11 +1000,11 @@ impl AudioSource for Source {
                 state.heard = self.player.position(&mut state, TimeTicks::now());
                 state.clock = Some(AudioClock {
                     rate,
-                    frame: base.saturating_add(frame),
+                    frame,
                     at,
                     until: None,
                 });
-                self.player.tell_turns(&state, 0);
+                self.player.tell_turns(&state, 0.0);
             }
             AudioEvent::Stopped {
                 flushes,
@@ -941,11 +1012,11 @@ impl AudioSource for Source {
                 at,
                 reason,
             } if flushes == last_flush && !state.silent => {
-                let frame = base.saturating_add(frame);
                 if !state.playing {
                     // The page was told less, and is told no more for now.
-                    let from = frame.max(clamp_floor(state.heard));
-                    state.close_sink(from);
+                    let position = state.timeline.position_at(frames(frame));
+                    let from = position.unwrap_or(0.0).max(state.heard);
+                    state.close_sink(clamp_floor(from));
                     return;
                 }
                 if let Some(clock) = &mut state.clock {
@@ -973,7 +1044,8 @@ impl AudioSource for Source {
             }
             AudioEvent::Room => {
                 state.heard = self.player.position(&mut state, TimeTicks::now());
-                state.given = clamp_floor(state.heard);
+                let from = clamp_floor(state.heard);
+                state.algorithm.restart(from);
                 state.silent = false;
                 state.flush();
                 drop(self.player.answer(state));
@@ -984,7 +1056,6 @@ impl AudioSource for Source {
 
 #[cfg(test)]
 mod tests {
-    use protocol::audio::AudioFormat;
 
     use super::*;
     use crate::{Jumps, ReadError};
@@ -1103,6 +1174,6 @@ mod tests {
             let clock = state.clock.as_mut().unwrap();
             clock.frame += 10_000;
         }
-        assert!(player.0.lock().given >= 30_000);
+        assert!(player.0.lock().given() >= 30_000);
     }
 }
