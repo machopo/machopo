@@ -17,6 +17,7 @@ pub fn resource_type(destination: RequestDestination) -> &'static str {
         RequestDestination::Style => "Stylesheet",
         RequestDestination::Image => "Image",
         RequestDestination::Font => "Font",
+        RequestDestination::Audio => "Media",
         RequestDestination::Script
         | RequestDestination::Worker
         | RequestDestination::SharedWorker => "Script",
@@ -30,7 +31,7 @@ pub fn resource_type(destination: RequestDestination) -> &'static str {
 pub fn priority(kind: &str) -> &'static str {
     match kind {
         "Document" | "Stylesheet" => "VeryHigh",
-        "Image" => "Low",
+        "Image" | "Media" => "Low",
         _ => "High",
     }
 }

@@ -241,6 +241,30 @@ fn vary_accept_goes_by_the_accept_the_transport_sends() {
     assert_eq!(hits(&server, "/r"), 2);
 }
 
+/// A `fetch()`'s may come compressed, a sound's not.
+#[test]
+fn vary_accept_encoding_goes_by_the_codings_the_transport_asks_for() {
+    for (vary, expected) in [("Accept-Encoding", 2), ("Accept-Language", 1)] {
+        let server = server(&[(
+            "/r",
+            Route::ok("audio/mpeg", "la")
+                .with_header("Cache-Control", "max-age=60")
+                .with_header("Vary", vary),
+        )]);
+        let network = network();
+        let request = |destination| {
+            let mut request = image(&server.url("/r"));
+            request.destination = destination;
+            request
+        };
+        body(&network, request(RequestDestination::Empty));
+        body(&network, request(RequestDestination::Audio));
+        assert_eq!(hits(&server, "/r"), expected, "{vary}");
+        body(&network, request(RequestDestination::Audio));
+        assert_eq!(hits(&server, "/r"), expected, "{vary}");
+    }
+}
+
 #[test]
 fn entries_are_kept_by_top_level_and_frame_site() {
     let server = server(&[(

@@ -1832,6 +1832,7 @@ fn a_nonce_allows_a_scripts_or_a_stylesheets_request() {
         );
     }
     for destination in [
+        RequestDestination::Audio,
         RequestDestination::Empty,
         RequestDestination::Font,
         RequestDestination::Image,
@@ -1843,6 +1844,25 @@ fn a_nonce_allows_a_scripts_or_a_stylesheets_request() {
             "{destination:?}"
         );
     }
+}
+
+/// A sound's request is asked of `media-src`, or of `default-src` without one.
+#[test]
+fn a_sound_is_asked_of_media_src() {
+    let song = url("https://b.example/song.mp3");
+    let refused = |text| {
+        let metadata = FetchMetadata::default();
+        let policies = [policy(text)];
+        let audio = RequestDestination::Audio;
+        let violations = violations_of_request(&policies, audio, &metadata, &song, &song, false);
+        violations
+            .first()
+            .map(|violation| violation.effective_directive)
+    };
+    assert_eq!(refused("media-src 'self'"), Some(Directive::MediaSrc));
+    assert_eq!(refused("default-src 'self'"), Some(Directive::MediaSrc));
+    assert_eq!(refused("default-src 'self'; media-src *"), None);
+    assert_eq!(refused("img-src 'self'; connect-src 'self'"), None);
 }
 
 /// With `'strict-dynamic'`, a script the parser didn't insert is allowed

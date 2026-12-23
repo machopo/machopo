@@ -21,8 +21,8 @@ use crate::blob_source::BlobSourceBody;
 use crate::cors::Cors;
 use crate::cors_preflight_cache::{CorsPreflightCache, PreflightCacheKey};
 use crate::file::FileBody;
-use crate::http::{HttpBody, HttpTransport, RawResponse};
-use crate::{data, file, mime};
+use crate::http::{Accept, HttpBody, HttpTransport, RawResponse};
+use crate::{content_encoding, data, file, mime};
 
 /// `kMaxRedirects` in Chromium's `URLRequest`.
 const MAX_REDIRECTS: usize = 20;
@@ -483,7 +483,7 @@ pub(crate) async fn load(
                             .send(
                                 "OPTIONS",
                                 &wire_url,
-                                "*/*",
+                                accept_for(RequestDestination::Empty),
                                 &preflight,
                                 None,
                                 Some(crate::http::DEFAULT_READ_TIMEOUT),
@@ -1302,10 +1302,10 @@ fn embedder_policy_allows_credentials(
     origin == url.origin() && !is_redirect_tainted_origin(initiator, chain, url)
 }
 
-/// Chromium's `Accept` header for each destination, advertising only the
-/// image formats machopo currently decodes.
-fn accept_for(destination: RequestDestination) -> &'static str {
-    match destination {
+/// What Chromium's requests accept for each destination: of image formats, only
+/// those machopo decodes.
+fn accept_for(destination: RequestDestination) -> Accept {
+    let types = match destination {
         RequestDestination::Document | RequestDestination::Iframe => {
             "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8"
         }
@@ -1315,12 +1315,21 @@ fn accept_for(destination: RequestDestination) -> &'static str {
             "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
         }
         RequestDestination::Font
+        | RequestDestination::Audio
         | RequestDestination::Script
         | RequestDestination::Worker
         | RequestDestination::SharedWorker
         | RequestDestination::Report
         | RequestDestination::Empty => "*/*",
-    }
+    };
+    // Compressed, how long a sound file is wouldn't be known, nor where to
+    // seek in it (Chromium's `ResourceMultiBufferDataProvider`).
+    let codings = if destination == RequestDestination::Audio {
+        content_encoding::IDENTITY
+    } else {
+        content_encoding::ACCEPT_ENCODING
+    };
+    Accept { types, codings }
 }
 
 /// HTTP's `token` (a method).
@@ -1454,7 +1463,7 @@ struct UpgradedRedirect {
 
 /// Applies explicit `upgrade-insecure-requests` (`request.upgrade_if_insecure`
 /// or `upgrade_insecure_navigations` for navigations) or Mixed Content Level 2
-/// §4.2 image autoupgrading to a redirect target URL.
+/// §4.2 autoupgrading (of images and sound) to a redirect target URL.
 fn maybe_upgrade_redirect_url(
     request: &ResourceRequest,
     prohibits_mixed_security_contexts: bool,
@@ -1470,19 +1479,25 @@ fn maybe_upgrade_redirect_url(
             upgrade_insecure_navigations,
             next,
         );
-    let by_mc2_image = request.destination == RequestDestination::Image
-        && site::mixed_content::should_autoupgrade_mixed_content(
+    let mc2_kind = match request.destination {
+        RequestDestination::Image => Some(site::mixed_content::ResourceKind::Image),
+        RequestDestination::Audio => Some(site::mixed_content::ResourceKind::Audio),
+        _ => None,
+    };
+    let by_mc2 = mc2_kind.is_some_and(|kind| {
+        site::mixed_content::should_autoupgrade_mixed_content(
             prohibits_mixed_security_contexts,
-            site::mixed_content::ResourceKind::Image,
+            kind,
             next,
-        );
-    let should_upgrade = request.upgrade_if_insecure || by_uir_nav || by_mc2_image;
+        )
+    });
+    let should_upgrade = request.upgrade_if_insecure || by_uir_nav || by_mc2;
     if !should_upgrade {
         return Ok(None);
     }
     let by_upgrade_insecure_requests = by_uir_nav
         || (request.upgrade_if_insecure
-            && (insecure_requests_policy.upgrades_insecure_requests() || !by_mc2_image));
+            && (insecure_requests_policy.upgrades_insecure_requests() || !by_mc2));
     let Some(upgraded) = site::mixed_content::upgrade_insecure_url(next) else {
         return Ok(None);
     };
@@ -1628,7 +1643,8 @@ mod tests {
     }
 
     #[test]
-    fn accept_headers_advertise_supported_image_formats() {
+    fn what_a_request_accepts_goes_by_its_destination() {
+        let accept_for = |destination| super::accept_for(destination).types;
         assert_eq!(
             accept_for(RequestDestination::Image),
             "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
@@ -1647,5 +1663,6 @@ mod tests {
             "application/json,*/*;q=0.5"
         );
         assert_eq!(accept_for(RequestDestination::Script), "*/*");
+        assert_eq!(accept_for(RequestDestination::Audio), "*/*");
     }
 }

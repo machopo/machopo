@@ -1101,6 +1101,7 @@ pub fn strip_blocked_url_for_report(
 /// requests are made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestDestination {
+    Audio,
     Empty,
     Font,
     Image,
@@ -1115,6 +1116,7 @@ impl RequestDestination {
     #[must_use]
     pub const fn directive(self) -> Directive {
         match self {
+            Self::Audio => Directive::MediaSrc,
             Self::Empty => Directive::ConnectSrc,
             Self::Font => Directive::FontSrc,
             Self::Image => Directive::ImgSrc,

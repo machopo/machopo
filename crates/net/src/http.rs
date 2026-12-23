@@ -62,6 +62,15 @@ impl RawResponse {
     }
 }
 
+/// What a request says it takes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Accept {
+    /// `Accept`, unless its headers have one.
+    pub(crate) types: &'static str,
+    /// `Accept-Encoding`, unless it is for a range.
+    pub(crate) codings: &'static str,
+}
+
 /// Cheap to clone: reqwest's client is shared behind it, and so is its
 /// connection pool.
 #[derive(Clone)]
@@ -146,7 +155,7 @@ impl HttpTransport {
         client: &reqwest::Client,
         method: reqwest::Method,
         url: &Url,
-        accept: &str,
+        accept: Accept,
         headers: &[(String, String)],
         body: Option<OutgoingBody<'_>>,
     ) -> reqwest::RequestBuilder {
@@ -178,7 +187,7 @@ impl HttpTransport {
             .iter()
             .any(|(name, _)| name.eq_ignore_ascii_case("accept"))
         {
-            request = request.header(reqwest::header::ACCEPT, accept);
+            request = request.header(reqwest::header::ACCEPT, accept.types);
         }
         // The codings the body may come in, which `net` undoes; none for a
         // range (`URLRequestHttpJob::AddExtraHeaders`: a server could
@@ -189,9 +198,9 @@ impl HttpTransport {
         request = request.header(
             reqwest::header::ACCEPT_ENCODING,
             if ranged {
-                "identity"
+                content_encoding::IDENTITY
             } else {
-                content_encoding::ACCEPT_ENCODING
+                accept.codings
             },
         );
         for (name, value) in headers {
@@ -202,7 +211,7 @@ impl HttpTransport {
         request
     }
 
-    /// `accept` as `Accept` unless they have one, and `body`. A `POST` or
+    /// what `accept` says, and `body`. A `POST` or
     /// `PUT` without a body says `Content-Length: 0` (Fetch's
     /// "HTTP-network-or-cache fetch"). Answers once the response's head has
     /// come; its body comes as it is read. It goes out once its group
@@ -211,7 +220,7 @@ impl HttpTransport {
         &self,
         method: &str,
         url: &Url,
-        accept: &str,
+        accept: Accept,
         headers: &[(String, String)],
         body: Option<OutgoingBody<'_>>,
         body_read_timeout: Option<Duration>,

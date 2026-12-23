@@ -42,19 +42,19 @@ use super::vary::VaryData;
 use super::{HttpCache, Recorder, Slot};
 use crate::cookies::Time;
 use crate::http::{
-    DEFAULT_READ_TIMEOUT, HttpBody, HttpTransport, OutgoingBody, RawResponse, headers_value,
+    Accept, DEFAULT_READ_TIMEOUT, HttpBody, HttpTransport, OutgoingBody, RawResponse, headers_value,
 };
 use crate::url_loader::local_timing;
 
-/// What a hop sends: its request's method, URL, `Accept` (unless the
-/// headers have one), headers and body.
+/// What a hop sends: its request's method, URL, what it accepts, headers and
+/// body.
 pub(crate) struct Hop<'a> {
     /// Whether it sends credentials (Fetch's includeCredentials): its
     /// cache entries are apart from those of a hop that doesn't.
     pub(crate) credentials: bool,
     pub(crate) method: &'a str,
     pub(crate) url: &'a Url,
-    pub(crate) accept: &'a str,
+    pub(crate) accept: Accept,
     pub(crate) headers: &'a [(String, String)],
     pub(crate) body: Option<OutgoingBody<'a>>,
     /// Force skipping any cached response for this hop without modifying the
@@ -128,15 +128,16 @@ pub(crate) async fn send(
     if external.is_some() && flags.only_from_cache {
         return miss();
     }
-    // What the cache sees of the request: its headers, with the `Accept`
-    // the transport adds (one a `Vary` may name).
+    // What the cache sees of the request: its headers, with those the
+    // transport adds (which a `Vary` may name).
     let mut seen = hop.headers.to_vec();
     if !seen
         .iter()
         .any(|(name, _)| name.eq_ignore_ascii_case("accept"))
     {
-        seen.push(("accept".to_owned(), hop.accept.to_owned()));
+        seen.push(("accept".to_owned(), hop.accept.types.to_owned()));
     }
+    seen.push(("accept-encoding".to_owned(), hop.accept.codings.to_owned()));
     let slot = loop {
         match cache.begin(&key) {
             Ok(slot) => break slot,

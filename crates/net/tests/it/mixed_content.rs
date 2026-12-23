@@ -133,7 +133,7 @@ fn url_loader_blocks_mixed_content_when_context_prohibits_it() {
 }
 
 #[test]
-fn url_loader_autoupgrades_image_redirects_and_respects_exclusions() {
+fn url_loader_autoupgrades_media_redirects_and_respects_exclusions() {
     let https = https_server(&[
         (
             "/pic.png",
@@ -162,25 +162,28 @@ fn url_loader_autoupgrades_image_redirects_and_respects_exclusions() {
     ]);
     let network = network_with_mapping();
 
-    // 1. `no-cors` image redirecting to non-IP HTTP autoupgrades to HTTPS (preserving port).
-    let mut img_nocors = ResourceRequest::try_new(
-        redirector.url_for_host("web-platform.test", "/img-redir"),
-        RequestDestination::Image,
-    )
-    .unwrap();
-    img_nocors.mode = RequestMode::NoCors;
-    img_nocors.redirect = RedirectMode::Follow;
-    let res = fetch_sync(
-        &network,
-        img_nocors,
-        LoadOptions {
-            prohibits_mixed_security_contexts: true,
-            ..LoadOptions::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(res.body.as_bytes().as_ref(), b"PNGDATA");
-    assert!(res.head.url.starts_with("https://web-platform.test:"));
+    // 1. `no-cors` image or sound redirecting to non-IP HTTP autoupgrades to HTTPS
+    // (preserving port).
+    for destination in [RequestDestination::Image, RequestDestination::Audio] {
+        let mut nocors = ResourceRequest::try_new(
+            redirector.url_for_host("web-platform.test", "/img-redir"),
+            destination,
+        )
+        .unwrap();
+        nocors.mode = RequestMode::NoCors;
+        nocors.redirect = RedirectMode::Follow;
+        let res = fetch_sync(
+            &network,
+            nocors,
+            LoadOptions {
+                prohibits_mixed_security_contexts: true,
+                ..LoadOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.body.as_bytes().as_ref(), b"PNGDATA");
+        assert!(res.head.url.starts_with("https://web-platform.test:"));
+    }
 
     // 2. `cors` image redirecting to HTTP ALSO autoupgrades per Mixed Content Level 2 §4.1.
     let mut img_cors = ResourceRequest::try_new(
@@ -242,7 +245,7 @@ fn url_loader_autoupgrades_image_redirects_and_respects_exclusions() {
     .unwrap_err();
     assert_eq!(err.code, NetErrorCode::BlockedByMixedContent);
 
-    // 5. Non-image (`Script`) redirect is NOT autoupgraded by Mixed Content and is blocked.
+    // 5. A redirect of what is no media (`Script`) is NOT autoupgraded by Mixed Content and is blocked.
     let script_req = ResourceRequest::try_new(
         redirector.url_for_host("web-platform.test", "/script-redir"),
         RequestDestination::Script,
@@ -259,7 +262,7 @@ fn url_loader_autoupgrades_image_redirects_and_respects_exclusions() {
     .unwrap_err();
     assert_eq!(err.code, NetErrorCode::BlockedByMixedContent);
 
-    // 6. Explicit `upgrade_if_insecure` upgrades non-image redirect targets before next hop.
+    // 6. Explicit `upgrade_if_insecure` upgrades its redirect targets before next hop.
     let mut upgraded_script = ResourceRequest::try_new(
         redirector.url_for_host("web-platform.test", "/script-redir"),
         RequestDestination::Script,

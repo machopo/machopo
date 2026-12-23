@@ -370,8 +370,8 @@ impl<'gc> Cx<'_, 'gc> {
     ///   already `https:`), insecure non-trustworthy `http:`/`ws:` URLs are
     ///   rewritten to `https:`/`wss:` with `pre_upgrade_url` preserved for
     ///   `Report-Only` CSP (§3.4), and no Mixed Content warning is logged.
-    /// - Otherwise, eligible images (`ResourceKind::Image`, excluding
-    ///   `ImageSet` for `<picture>` / `srcset`) in a mixed-content-prohibiting
+    /// - Otherwise, what is upgradeable (`ResourceKind::is_upgradeable`:
+    ///   sound; images, but for `<picture>` / `srcset`) in a mixed-content-prohibiting
     ///   context are autoupgraded with a Security Warning console note
     ///   (W3C Mixed Content Level 2 §4.1).
     pub fn prepare_request_url(

@@ -93,6 +93,17 @@ fn a_range_asks_for_no_coding() {
 }
 
 #[test]
+fn sound_asks_for_no_coding() {
+    let server = server(&[("/song", Route::ok("audio/mpeg", "la"))]);
+    load(ResourceRequest::try_new(server.url("/song"), RequestDestination::Audio).unwrap())
+        .unwrap();
+    assert_eq!(
+        server.requests()[0].header("accept-encoding"),
+        Some("identity")
+    );
+}
+
+#[test]
 fn a_body_that_doesnt_decode_is_a_network_error() {
     let server = server(&[(
         "/bad",

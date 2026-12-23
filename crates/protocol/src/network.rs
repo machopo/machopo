@@ -19,6 +19,8 @@ pub enum RequestDestination {
     Style,
     Image,
     Font,
+    /// An `<audio>` element's file.
+    Audio,
     Script,
     /// A JSON module script (`with { type: "json" }`, Fetch's `json`).
     Json,
@@ -36,7 +38,7 @@ impl RequestDestination {
     /// Whether Fetch / CSS / HTML permits a cross-origin referrer URL (such as
     /// a cross-origin stylesheet or ES module URL) for this destination.
     ///
-    /// Every other destination (`Empty`, `Worker`, `SharedWorker`, etc.) must
+    /// Every other destination (`Empty`, `Audio`, `Worker`, etc.) must
     /// match the requesting loader's origin lock (or omit the referrer in
     /// opaque contexts).
     #[must_use]
@@ -57,6 +59,7 @@ impl RequestDestination {
             Self::Style => "style",
             Self::Image => "image",
             Self::Font => "font",
+            Self::Audio => "audio",
             Self::Script => "script",
             Self::Json => "json",
             Self::Worker => "worker",
@@ -1726,8 +1729,10 @@ mod post_data_tests {
             );
         }
         assert_eq!(RequestDestination::Json.as_report_str(), "json");
+        assert_eq!(RequestDestination::Audio.as_report_str(), "audio");
         for locked in [
             RequestDestination::Empty,
+            RequestDestination::Audio,
             RequestDestination::Document,
             RequestDestination::Iframe,
             RequestDestination::Worker,

@@ -16,7 +16,7 @@
 | 1h 接起來：renderer 的聲音的 thread、`browser`、上限、`--disable-audio-output`、提高優先權（Windows、macOS） | 完成（提高優先權之後，忙的 thread 是核心的三倍時也來得及：Windows 96 條、macOS 30 條） | 2026-12-23 |
 | 2a `media` crate：資料來源、拆檔案和解碼的介面、Symphonia 的 MP3 和 WAV、`canPlayType` 的表 | 完成 | 2026-12-23 |
 | 2b `media` 的 player：`Media` thread（上限、排隊、收掉）、解好的先放著、交給聲音輸出、時鐘、播完 | 完成 | 2026-12-23 |
-| 2c 請求：`audio` 的 destination、CSP 的 `media-src`、Mixed Content、不壓縮、`Sec-Fetch-Dest` | | |
+| 2c 請求：`audio` 的 destination、CSP 的 `media-src`、Mixed Content、不壓縮、`Sec-Fetch-Dest` | 完成（元素送請求時去問的那一邊在 2d、2e） | 2026-12-23 |
 | 2d 元素（`dom`、`dom_api`）：選 `src`、狀態、事件、`play()`、`pause()`、音量、不被回收 | | |
 | 2e 接起來（`renderer`）：發請求、元素和 player 之間、文件不在了時關掉 | | |
 | 2f autoplay：規則、Permissions Policy、同一個網站換頁、`--autoplay-policy` | | |
@@ -34,6 +34,7 @@
 | 真的 renderer process 播的聲音從 Browser 的裝置出來 | `cargo test -p browser --test it audio_output` |
 | 拆檔案和解碼：和 `ffmpeg` 解出來的一樣、長度、標籤、一次只來一點、斷線、壞的檔案、`canPlayType` 的表 | `cargo test -p media` |
 | player：播、暫停、接著播、聲音不夠時等、播完、沒有人聽得到、排隊和上限、關掉時全部放手 | `cargo test -p media --test it player`；`cargo test -p media --lib` |
+| 請求：`Sec-Fetch-Dest: audio`、不壓縮、轉址升級成 `https:`、問 `media-src`、網址裡的帳號密碼、DevTools 的類型 | `cargo test -p net -p site -p protocol`；`cargo test -p browser --lib -- credentials`；`cargo test -p renderer --lib -- network_agent` |
 | 原型的四個條件 | `prototype/README.md` 的指令，三個平台 |
 | 混音、每一種聲道數、轉取樣率、暫停、拖曳、音量、答得太晚、名額、壞的請求 | `cargo test -p audio`；`cargo test -p protocol --lib audio` |
 | 真的裝置：開、時間、換裝置、沒有裝置、伺服器斷線、睡眠 | `cargo run -p audio --example play -- 60 0.02`，三個平台；邊放邊換預設的裝置、拔耳機、睡眠（`crates/audio/README.md` 的「測試」） |
@@ -380,3 +381,11 @@ own process  critical  40 ms    0.516   1.124   3.362      0 of   500      3.201
   - 沒有人聽得到、檔案又停下來等網路時，沒有人發現聲音用完了，資料來了之後位置會跳過那段時間。改成問位置和讀完一段時都檢查。
 - mutation：136 條全部抓到（40 條是測試卡住）。第一次跑 134 條漏掉 44 條：有幾處是多餘的程式，刪掉了（叫醒在算時間的 thread、重複的狀態檢查），其餘補了測試。
 - 測試自己的競態修了三個：問位置時別的 thread 可能剛算過更晚的、排隊的順序要等第一個真的在讀了才算、比較時間時小數的誤差。
+
+### 2c 請求
+
+2026-12-23，Linux。
+
+- `RequestDestination::Audio`（`protocol`、`site` 的 CSP）和 `ResourceKind::Audio`。console 的字、DevTools 的類型（`Media`）和優先順序（`Low`）照 Chromium 的 `mixed_content_checker.cc`、`resource_fetcher.cc`。
+- **HTTP cache 的 `Vary` 現在也看 `Accept-Encoding`**：以前每個請求送的都一樣，不用看；聲音的不一樣了，server 說 `Vary: Accept-Encoding` 時，`fetch()` 存的不能拿來給 `<audio>`（Chromium 也是這樣比）。
+- mutation：14 條全部抓到。

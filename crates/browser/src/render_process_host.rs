@@ -12382,6 +12382,7 @@ pub(crate) mod tests {
         // Subresources with credentials are blocked unless matching top-level origin + user + pass.
         for dest in [
             RequestDestination::Image,
+            RequestDestination::Audio,
             RequestDestination::Script,
             RequestDestination::Style,
             RequestDestination::Font,

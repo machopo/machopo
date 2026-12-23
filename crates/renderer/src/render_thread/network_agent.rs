@@ -950,6 +950,13 @@ mod tests {
             agent.kept_content("s", "F", "https://a.test/i.png"),
             Some(json!({ "content": "/wAQ", "base64Encoded": true }))
         );
+
+        let song =
+            ResourceRequest::try_new("https://a.test/s.mp3", RequestDestination::Audio).unwrap();
+        agent.will_send(9, &song, NetworkResourceKind::Default, frame(), None);
+        let params = &sent(&from)[0].1["params"];
+        assert_eq!(params["type"], "Media");
+        assert_eq!(params["request"]["initialPriority"], "Low");
     }
 
     /// A failure and a cancel end in `loadingFailed`, told apart; a

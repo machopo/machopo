@@ -13,6 +13,9 @@ use flate2::{Crc, Decompress, FlushDecompress, Status};
 /// also offers `zstd`).
 pub(crate) const ACCEPT_ENCODING: &str = "gzip, deflate, br";
 
+/// It is to come as it is.
+pub(crate) const IDENTITY: &str = "identity";
+
 /// How much more room inflating makes for its output at a time.
 const OUTPUT_STEP: usize = 32 * 1024;
 
