@@ -243,7 +243,7 @@
 
 ## 影音
 
-- `<audio>` 只播 MP3、WAV、FLAC 和 Ogg（裡面是 Vorbis 或 FLAC），其他的檔案當成載入失敗（`MEDIA_ERR_SRC_NOT_SUPPORTED`）。`<video>`、`<track>` 是沒有行為的 `HTMLElement`。
+- `<audio>` 只播 MP3、WAV、FLAC 和 Ogg（裡面是 Vorbis、Opus 或 FLAC），其他的檔案當成載入失敗（`MEDIA_ERR_SRC_NOT_SUPPORTED`）。`<video>`、`<track>` 是沒有行為的 `HTMLElement`。
 - 沒有寫長度的 MP3（VBR、沒有 Xing 標頭）的 `duration` 是照開頭幾包猜的，讀到最後才改成對的（`durationchange`）。
 - 超過 2 MiB 的 Ogg，伺服器沒有用 `Accept-Ranges: bytes` 說它給得了檔案的一段時，`duration` 是 `Infinity`，讀到最後才改成對的（`durationchange`）：長度寫在檔案的最後，不知道能不能先去那裡讀。
 - 伺服器沒說檔案多大（沒有 `Content-Length`）、檔案開頭也沒寫長度（沒有 Xing 標頭的 MP3、Ogg）的 `<audio>`：全部下載完才知道 `duration`（`durationchange`），之前是 `Infinity`，`seekable` 只到解碼過的地方，比播放的位置多約 2 秒。前面有 2 MiB 就停止下載，所以超過 2 MiB 的檔案要播到剩不到 2 MiB 才知道，超過 25 MiB 的（開頭已經丟掉）播到最後才知道。Firefox 對這種檔案不停，一開始就整個下載完；Chromium 一直是 `Infinity`。

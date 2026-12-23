@@ -3317,6 +3317,7 @@ dependencies = [
  "base",
  "ipc",
  "media_base",
+ "media_ffmpeg",
  "protocol",
  "symphonia",
  "tracing",

@@ -94,7 +94,7 @@ while let Some(packet) = demuxer.next_packet()? {
 
 ## 拆和解怎麼運作
 
-- **`Demuxer` 和 `AudioDecoder` 是自己的介面**：解碼的都是 Symphonia（`symphonia_decoder`），拆檔案的 WAV、FLAC、Ogg 是 Symphonia（`symphonia_demuxer`），MP3 是自己的（`mp3_demuxer`、`mp3_frame`）。同一種檔案可以換解碼器，也可以換拆檔案的。
+- **`Demuxer` 和 `AudioDecoder` 是自己的介面**：解碼的是 Symphonia（`symphonia_decoder`），Opus 是 FFmpeg（`ffmpeg_decoder`）；拆檔案的 WAV、FLAC、Ogg 是 Symphonia（`symphonia_demuxer`），MP3 是自己的（`mp3_demuxer`、`mp3_frame`）。同一種檔案可以換解碼器，也可以換拆檔案的。
 - **認檔案看開頭 4 個位元組**：認不得的當成 MP3，在前 64 KiB 找得到連續兩個同一種的 frame 才算（和 FFmpeg 一樣），找不到就是播不了的檔案。
 - **MP3 自己拆是為了拖曳**：檔案裡沒有寫時間，Symphonia 只會照比例跳，或從頭讀過去。
   - 從頭讀過的部分（播過的，和拖曳時順著已經下載好的走過的）每一秒記一個位置，在裡面拖曳是準的。記滿 65,536 個時隔一個丟一個，之後每兩秒記一個。
@@ -106,6 +106,8 @@ while let Some(packet) = demuxer.next_packet()? {
   - 不能的話順著讀，要的地方之前的只拆不解；要往回時從頭再讀。
   - 找不到時（檔案壞了、比它說的短、對照表是錯的）也改成順著讀，之後都是。對照表可以錯到讓它一直找下去，所以跳了 128 次就不找了。
   - Symphonia 有一個錯要繞過：FLAC 往回跳時可能把後面的當成假的丟掉，所以往回就重新打開檔案。升級它時看上游修了沒有。
+- **Opus 解出來的不一定是一包對一包**：FFmpeg 解最窄的那一種時留著 24 個 frame，下一包才交出來。`FfmpegDecoder` 記著還欠多少（一包該有多長寫在它的開頭，`opus`），時間照那個算；不記的話，那 24 個會變成一段靜音。
+- **跳到 Opus 的中間時，多解前面約 0.34 秒**：規範說至少 80 ms，但是純音那時還差兩成；0.34 秒之後和沒有跳過一樣。
 - **Ogg 的長度寫在最後一頁**：來源能跳時打開檔案就先去讀（多一個請求），不能就等讀到最後才知道。
 - **接在一起的 Ogg 只有第一個**：後面的可能是別的取樣率和聲道，當成結束。
 - **`Bytes` 讓拆檔案的直接看檔案裡的位元組**：往前看一點再回來（64 KiB 以內）不會跟來源要第二次。來源不能跳時，往前多遠都是照順序讀過去。
@@ -122,4 +124,4 @@ while let Some(packet) = demuxer.next_packet()? {
 
 ## 測試
 
-`cargo test -p media`。測試用的 MP3、FLAC、Ogg 和 `ffmpeg` 解出來的樣子在 `tests/data/`（怎麼做的見那裡的 README）；WAV 和 FLAC（`flac.rs`）由測試自己組，Ogg 的頁由測試拆開再組（`ogg.rs`）。`broken.rs` 把檔案剪短、改掉幾個位元組，確認不會 panic 也不會卡住，拖曳也是；也在每一次讀的時候打斷它，看之後跳到別的地方對不對。`mp3_frames.rs` 自己做出每一種版本、位元率、聲道的 frame，逐個 packet 和 Symphonia 從頭拆的比；`mp3_seek.rs` 看拖曳之後的聲音和從頭解的是不是一樣，估的差多少。`player.rs` 用測試自己的喇叭和檔案（`speaker.rs`）：檔案的每個 sample 是它的編號，所以看拿到的聲音就知道是從哪裡來的；什麼時候聽得到由測試說，不用真的等。`player_seek.rs` 是 player 的跳，`player_loop.rs` 是循環，`player_rate.rs` 是別的速度時什麼時候聽到哪裡（改出來的聲音好不好由 `audio_renderer_algorithm` 自己的測試量：純音的音調和雜音、換速度時有沒有跳、時間對不對）。`download.rs` 由測試當伺服器：給不給一段、什麼時候斷、從哪裡開始給都由它說；最後一個用固定的亂數讀任何地方，看讀到的對不對、會不會等不到。
+`cargo test -p media`。測試用的 MP3、FLAC、Ogg 和 `ffmpeg` 解出來的樣子在 `tests/data/`（怎麼做的見那裡的 README）；WAV 和 FLAC（`flac.rs`）由測試自己組，Ogg 的頁由測試拆開再組（`ogg.rs`）。`broken.rs` 把檔案剪短、改掉幾個位元組，確認不會 panic 也不會卡住，拖曳也是；也在每一次讀的時候打斷它，看之後跳到別的地方對不對。`mp3_frames.rs` 自己做出每一種版本、位元率、聲道的 frame，逐個 packet 和 Symphonia 從頭拆的比；`mp3_seek.rs` 看拖曳之後的聲音和從頭解的是不是一樣，估的差多少。`opus.rs` 是 Opus：開頭不播的有多少種、解碼器留著的。`player.rs` 用測試自己的喇叭和檔案（`speaker.rs`）：檔案的每個 sample 是它的編號，所以看拿到的聲音就知道是從哪裡來的；什麼時候聽得到由測試說，不用真的等。`player_seek.rs` 是 player 的跳，`player_loop.rs` 是循環，`player_rate.rs` 是別的速度時什麼時候聽到哪裡（改出來的聲音好不好由 `audio_renderer_algorithm` 自己的測試量：純音的音調和雜音、換速度時有沒有跳、時間對不對）。`download.rs` 由測試當伺服器：給不給一段、什麼時候斷、從哪裡開始給都由它說；最後一個用固定的亂數讀任何地方，看讀到的對不對、會不會等不到。

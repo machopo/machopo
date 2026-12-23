@@ -10,7 +10,7 @@ const FIRST: u8 = 2;
 const LAST: u8 = 4;
 
 #[derive(Clone)]
-struct Page {
+pub(crate) struct Page {
     flags: u8,
     /// How many frames there are by its end.
     end: i64,
@@ -18,7 +18,7 @@ struct Page {
     number: u32,
     /// How long the parts of its packets are.
     parts: Vec<u8>,
-    body: Vec<u8>,
+    pub(crate) body: Vec<u8>,
 }
 
 impl Page {
@@ -56,7 +56,7 @@ impl Page {
     }
 }
 
-fn pages(mut bytes: &[u8]) -> Vec<Page> {
+pub(crate) fn pages(mut bytes: &[u8]) -> Vec<Page> {
     let mut pages = Vec::new();
     while !bytes.is_empty() {
         let four = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
@@ -78,7 +78,7 @@ fn pages(mut bytes: &[u8]) -> Vec<Page> {
     pages
 }
 
-fn file(pages: &[Page]) -> Vec<u8> {
+pub(crate) fn file(pages: &[Page]) -> Vec<u8> {
     pages.iter().flat_map(Page::bytes).collect()
 }
 
@@ -330,9 +330,11 @@ fn one_without_its_last_page_ends_where_it_does() {
 #[test]
 fn what_it_has_may_be_nothing_that_is_played() {
     let (pages, _) = chirp();
-    let mut opus = pages[0].clone();
-    opus.body = b"OpusHead\x01\x02\x38\x01\x80\xbb\0\0\0\0\0".to_vec();
-    opus.parts = vec![opus.body.len() as u8];
+    // Nine channels, each on its own.
+    let mut nine = pages[0].clone();
+    nine.body = b"OpusHead\x01\x09\x38\x01\x80\xbb\0\0\0\0\xff\x09\0".to_vec();
+    nine.body.extend(0..9);
+    nine.parts = vec![nine.body.len() as u8];
     let mut tags = pages[1].clone();
     tags.body = b"OpusTags\0\0\0\0\0\0\0\0".to_vec();
     tags.parts = vec![tags.body.len() as u8];
@@ -342,7 +344,7 @@ fn what_it_has_may_be_nothing_that_is_played() {
     for (what, pages) in [
         ("another stream", vec![Page::other(0)]),
         ("only the first page", pages[..1].to_vec()),
-        ("Opus", vec![opus, tags, sound]),
+        ("nine channels", vec![nine, tags, sound]),
     ] {
         for can_jump in [true, false] {
             let mut file = jumps(file(&pages));

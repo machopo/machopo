@@ -11,10 +11,12 @@ use symphonia::core::units::{Duration, Timestamp};
 use crate::audio::{AudioBuffer, AudioCodec, AudioConfig, AudioDecoder, Packet};
 use crate::{Error, or_malformed};
 
+/// Its names for them: of some it knows the files only.
 const CODECS: &[(AudioCodec, AudioCodecId)] = &[
     (AudioCodec::Mp3, well_known::CODEC_ID_MP3),
     (AudioCodec::Flac, well_known::CODEC_ID_FLAC),
     (AudioCodec::Vorbis, well_known::CODEC_ID_VORBIS),
+    (AudioCodec::Opus, well_known::CODEC_ID_OPUS),
     (AudioCodec::PcmU8, well_known::CODEC_ID_PCM_U8),
     (AudioCodec::PcmS16, well_known::CODEC_ID_PCM_S16LE),
     (AudioCodec::PcmS24, well_known::CODEC_ID_PCM_S24LE),

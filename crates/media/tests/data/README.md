@@ -36,3 +36,13 @@ ffmpeg -filter_complex "$S" -c:a libvorbis -q:a 0 -bitexact surround.oga
 ```sh
 ffmpeg -f lavfi -i "aevalsrc='0.7*sin(2*PI*(200+300*t)*t)':d=5:s=22050" -c:a libvorbis -q:a -1 -bitexact -page_duration 200000 chirp.oga
 ```
+
+Opus 的（`ffmpeg` 9.0.3，`$T` 和 `$S` 是上面的，`$T` 的取樣率改成 48000）。`narrow-opus.oga` 是最窄的那一種（SILK，8 kHz），解碼器會留著一些；`chirp-opus.oga` 只用 CELT，跳過去之後很快就和沒跳過的一樣：
+
+```sh
+O="-c:a libopus -bitexact"
+ffmpeg -filter_complex "$T" $O -b:a 64k stereo-opus.oga
+ffmpeg -filter_complex "$S" $O -mapping_family 1 -b:a 128k surround-opus.oga
+ffmpeg -f lavfi -i "aevalsrc='0.5*sin(2*PI*200*t)*(0.6+0.4*sin(2*PI*3*t))':d=0.6:s=8000" $O -b:a 8k -application voip narrow-opus.oga
+ffmpeg -f lavfi -i "aevalsrc='0.7*sin(2*PI*(200+300*t)*t)':d=5:s=48000" $O -b:a 24k -application lowdelay -page_duration 200000 chirp-opus.oga
+```

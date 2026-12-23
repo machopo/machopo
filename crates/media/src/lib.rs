@@ -36,12 +36,14 @@ mod bytes;
 mod data_source;
 mod decoded_audio;
 mod download;
+mod ffmpeg_decoder;
 mod file_cache;
 mod id3;
 mod media_threads;
 pub mod mime;
 mod mp3_demuxer;
 mod mp3_frame;
+mod opus;
 mod player;
 mod symphonia_decoder;
 mod symphonia_demuxer;
@@ -57,6 +59,7 @@ pub use audio_sink::{AudioEvent, AudioSink, AudioSinkFactory, AudioSource, Rende
 use bytes::Bytes;
 pub use data_source::{DataSource, Jumps, ReadError};
 pub use download::{Download, DownloadClient, DownloadEvent, FileInfo, Ranges};
+use ffmpeg_decoder::FfmpegDecoder;
 pub use file_cache::MAX_KEPT;
 pub use media_threads::{MAX_MEDIA_THREADS, MediaThreads};
 use mp3_demuxer::Mp3Demuxer;
@@ -93,8 +96,10 @@ pub fn open(source: Arc<dyn DataSource>) -> Result<Box<dyn Demuxer>, Error> {
 
 /// A decoder of tracks like `config`.
 pub fn audio_decoder(config: &AudioConfig) -> Result<Box<dyn AudioDecoder>, Error> {
-    let decoder = or_malformed(|| SymphoniaDecoder::new(config))?;
-    Ok(Box::new(decoder))
+    Ok(match config.codec {
+        AudioCodec::Opus => Box::new(FfmpegDecoder::new(config)?),
+        _ => Box::new(or_malformed(|| SymphoniaDecoder::new(config))?),
+    })
 }
 
 /// Runs `call`, into code of others that reads what is in a file. One that is

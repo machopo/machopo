@@ -14,6 +14,7 @@ fn a_source_that_fails_is_not_taken_for_the_file() {
         "stereo.flac",
         "stereo.oga",
         "stereo-flac.oga",
+        "stereo-opus.oga",
     ] {
         let bytes = if name == "tone.wav" {
             wav()
@@ -225,6 +226,8 @@ fn one_that_is_damaged_does_no_harm() {
         data("stereo-flac.oga"),
         data("stereo.oga"),
         data("chirp.oga"),
+        data("stereo-opus.oga"),
+        data("narrow-opus.oga"),
     ] {
         let frames = decode(File::new(bytes.clone())).unwrap().frames();
         for len in (0..bytes.len()).step_by(37) {
@@ -283,6 +286,7 @@ fn the_types_it_says_it_plays_it_plays() {
         ("audio/wav", "1", wav()),
         ("audio/ogg", "vorbis", data("stereo.oga")),
         ("audio/ogg", "flac", data("stereo-flac.oga")),
+        ("audio/ogg", "opus", data("stereo-opus.oga")),
         ("audio/flac", "", data("stereo.flac")),
     ] {
         assert_eq!(can_play_type(essence, codecs), CanPlay::Probably);

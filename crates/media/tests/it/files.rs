@@ -166,6 +166,9 @@ pub(crate) fn decode(file: File) -> Result<Decoded, Error> {
 pub(crate) struct Seeking {
     pub(crate) demuxer: Box<dyn Demuxer>,
     decoder: Box<dyn AudioDecoder>,
+    /// How far a sample may be from what it is without a seek: some decoders
+    /// take a while to come as near to it as can't be heard.
+    pub(crate) apart: f32,
 }
 
 impl Seeking {
@@ -176,7 +179,11 @@ impl Seeking {
     pub(crate) fn of(file: Arc<File>) -> Self {
         let demuxer = media::open(file).unwrap();
         let decoder = media::audio_decoder(&demuxer.audio().config).unwrap();
-        Self { demuxer, decoder }
+        Self {
+            demuxer,
+            decoder,
+            apart: 0.0,
+        }
     }
 
     /// It finds frame `to`, and what is decoded there is what `all` has.
@@ -199,7 +206,12 @@ impl Seeking {
                 assert!(start <= next, "{what}: {start} after {next}");
                 let found = &buffer.samples[(next - start) * channels..];
                 let expected = &all.samples[next * channels..end * channels];
-                assert!(found == expected, "{what}: other sound at {next}");
+                let mut both = found.iter().zip(expected);
+                assert!(
+                    found.len() == expected.len()
+                        && both.all(|(found, was)| (found - was).abs() <= self.apart),
+                    "{what}: other sound at {next}"
+                );
                 next = end;
             }
         }

@@ -36,7 +36,7 @@ const TYPES: &[(&str, Codecs)] = &[
     ("application/ogg", OGG),
 ];
 
-const OGG: Codecs = Codecs::OneOf(&["vorbis", "flac", "fLaC"]);
+const OGG: Codecs = Codecs::OneOf(&["vorbis", "flac", "fLaC", "opus"]);
 
 /// Whether a file of the type `essence` (lowercase), with `codecs` as its
 /// `codecs` parameter (empty if there is none), can be played.
@@ -109,7 +109,8 @@ mod tests {
             ("audio/ogg", "flac", CanPlay::Probably),
             ("audio/ogg", "vorbis,fLaC", CanPlay::Probably),
             ("audio/ogg", "vorbis, theora", CanPlay::No),
-            ("audio/ogg", "opus", CanPlay::No),
+            ("audio/ogg", "opus", CanPlay::Probably),
+            ("audio/ogg", "Opus", CanPlay::No),
             ("application/ogg", "vorbis", CanPlay::Probably),
         ] {
             assert_eq!(

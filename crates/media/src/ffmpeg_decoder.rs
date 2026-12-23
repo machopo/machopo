@@ -1,0 +1,112 @@
+//! Tracks decoded by FFmpeg (Chromium's `media::FFmpegAudioDecoder`): the codecs
+//! that Symphonia doesn't have, or not all of.
+
+use media_ffmpeg::{
+    AudioCodec as Codec, AudioDecoder as Decoder, AudioFrame, Error as FfmpegError,
+};
+
+use crate::audio::{AudioBuffer, AudioCodec, AudioConfig, AudioDecoder, Packet};
+use crate::{Error, opus};
+
+pub(crate) struct FfmpegDecoder {
+    decoder: Decoder,
+    codec: AudioCodec,
+    sample_rate: u32,
+    channels: usize,
+    /// How many frames of what it was sent the decoder has kept so far: they
+    /// come before those of the next packet.
+    held: u32,
+    decoded: Option<AudioBuffer>,
+}
+
+impl FfmpegDecoder {
+    pub(crate) fn new(config: &AudioConfig) -> Result<Self, Error> {
+        let codec = match config.codec {
+            AudioCodec::Opus => Codec::Opus,
+            AudioCodec::Mp3
+            | AudioCodec::Flac
+            | AudioCodec::Vorbis
+            | AudioCodec::PcmU8
+            | AudioCodec::PcmS16
+            | AudioCodec::PcmS24
+            | AudioCodec::PcmS32
+            | AudioCodec::PcmF32
+            | AudioCodec::PcmF64
+            | AudioCodec::PcmAlaw
+            | AudioCodec::PcmMulaw => return Err(Error::NotSupported),
+        };
+        Ok(Self {
+            decoder: Decoder::new(codec, &config.extra_data).map_err(|_| Error::NotSupported)?,
+            codec: config.codec,
+            sample_rate: config.sample_rate,
+            channels: usize::from(config.channels),
+            held: 0,
+            decoded: None,
+        })
+    }
+
+    /// `frame`, which came for `packet`, without the frames that aren't played.
+    fn played(&mut self, frame: &AudioFrame, packet: &Packet) -> Result<(), Error> {
+        if frame.channels() != self.channels || frame.sample_rate() != self.sample_rate {
+            return Err(Error::Malformed);
+        }
+        let short = |frames: usize| u32::try_from(frames).unwrap_or(u32::MAX);
+        let came = short(frame.len());
+        let sent = match self.codec {
+            AudioCodec::Opus => opus::frames(&packet.data).unwrap_or(came),
+            _ => came,
+        };
+        let held = self.held;
+        self.held = held.saturating_add(sent).saturating_sub(came);
+
+        // Those that were held are of the packet before, whose end isn't left
+        // out where this one's start is played.
+        let (start, before) = if packet.skip_start > 0 {
+            (packet.start, packet.skip_start.saturating_add(held))
+        } else {
+            let start = packet.start.saturating_sub(u64::from(held));
+            let short_of = u64::from(held).saturating_sub(packet.start);
+            (start, u32::try_from(short_of).unwrap_or(u32::MAX))
+        };
+        let after = packet.skip_end.saturating_sub(self.held);
+        let played = before..came.saturating_sub(after);
+        let played = played.start as usize..played.end as usize;
+
+        let mut samples = Vec::with_capacity(played.len().saturating_mul(self.channels));
+        let channels: Vec<_> = (0..self.channels)
+            .filter_map(|channel| frame.samples(channel)?.get(played.clone()))
+            .collect();
+        for at in 0..played.len() {
+            samples.extend(channels.iter().filter_map(|channel| channel.get(at)));
+        }
+        if !samples.is_empty() {
+            self.decoded = Some(AudioBuffer { start, samples });
+        }
+        Ok(())
+    }
+}
+
+impl AudioDecoder for FfmpegDecoder {
+    fn send(&mut self, packet: &Packet) -> Result<(), Error> {
+        // It gives a frame for a packet, at once.
+        let frame = self
+            .decoder
+            .send(&packet.data, 0)
+            .and_then(|()| self.decoder.receive());
+        match frame {
+            Ok(Some(frame)) => self.played(&frame, packet),
+            Ok(None) | Err(FfmpegError::InvalidData) => Ok(()),
+            Err(_) => Err(Error::Malformed),
+        }
+    }
+
+    fn receive(&mut self) -> Result<Option<AudioBuffer>, Error> {
+        Ok(self.decoded.take())
+    }
+
+    fn reset(&mut self) {
+        self.decoder.flush();
+        self.held = 0;
+        self.decoded = None;
+    }
+}

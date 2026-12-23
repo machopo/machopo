@@ -33,7 +33,11 @@
 | 4c `playbackRate`、`defaultPlaybackRate`、`preservesPitch`、`controls`、`controlsList` | 完成 | 2026-12-24 |
 | 4d 控制列 | 完成 | 2026-12-24 |
 | 4e WPT、情境、整段的檢查 | 完成 | 2026-12-24 |
-| 5 AAC、Opus | | |
+| 5a `media`：FFmpeg 的解碼器；Ogg 裡的 Opus | 完成 | 2026-12-24 |
+| 5b `media`：自己拆 MP4，連同分段的；AAC | | |
+| 5c `media`：自己拆 WebM（Opus、Vorbis） | | |
+| 5d `media`：`.aac`（ADTS） | | |
+| 5e WPT、情境、整段的檢查 | | |
 
 **第 3 段起，Windows 和 macOS 等整份做完再一次測**（2026-12-23）。第 3 段沒有動到 `audio`、`ipc` 這些碰系統的 crate，第 4 段只把 `audio` 的重新取樣搬進 `media_base`；兩段都沒有平台專屬的程式。期間每一步照樣在 Linux 上跑 `media` 在這兩個 target 的 clippy。CI 只有 Linux，所以在那之前這兩個平台上沒有東西會抓到問題。到時候兩個平台各跑：
 
@@ -49,6 +53,7 @@
 | 真的 renderer process 播的聲音從 Browser 的裝置出來 | `cargo test -p browser --test it audio_output` |
 | 拆檔案和解碼：和 `ffmpeg` 解出來的一樣、長度、標籤、一次只來一點、斷線、壞的檔案、`canPlayType` 的表 | `cargo test -p media` |
 | FLAC、Ogg：解出來的和 `ffmpeg` 一樣；拖到每一種位置；接在一起的、有兩條聲音的、對照表是錯的、讀到一半被打斷的 | `cargo test -p media --test it -- flac ogg broken` |
+| Opus：開頭和結尾不播的、解碼器留著的、聲道的順序、跳到每一種位置、壞掉的一包 | `cargo test -p media --test it opus`；`cargo test -p media --lib opus` |
 | 下載：留多少、停下來、從中間接下去、沒有 `Range` 或不知道長度的伺服器、斷線、檔案換了、轉址到別的地方 | `cargo test -p media --test it download`；`cargo test -p renderer --lib -- media`；`cargo test -p browser --test it -- audio_element` |
 | player 的跳：暫停中、播放中、沒有人聽得到時、還在等資料時、連跳好幾次、跳到最後、估的位置；全部下載完才知道的長度 | `cargo test -p media --test it player_seek` |
 | `loop`：每一輪逐個 sample 相同（WAV、MP3、FLAC、Ogg）、接縫的時間、半路打開和關掉、暫停、沒有人聽得到、開頭來得晚或要不回來；事件的順序；從裝置出來的聲音沒有空隙 | `cargo test -p media --test it player_loop`；`cargo test -p dom --test it -- media`；`cargo test -p renderer --lib -- media_player`；`cargo test -p browser --test it -- a_sound_that_loops_has_no_gaps`；`python3 scripts/test.py scenarios audio` |
@@ -827,3 +832,13 @@ server 說得比較少時，600 秒的固定位元率的 MP3（沒有 Xing），
 - 情境 `audio`、`demo-forms`、`focus-ring`、`popup-blocker`、`permissions-policy` 過；真的視窗的 `demo-forms`、`focus-ring` 也過。真的視窗的 `audio` 會出聲，留給人聽。
 - `test.py boundary` 84 個情境和 `--explore 20` 都照預期；`test.py browser fuzz` 四個各 5 分鐘，沒有找到問題（它的 `Cargo.lock` 跟上了 `media_base`）。
 - **還沒做的**：用耳朵聽人聲和音樂在其他速度的聲音（第 31 條）。
+
+### 5a FFmpeg 的解碼器；Ogg 裡的 Opus
+
+2026-12-24，Linux。`media` 接上 `media_ffmpeg`（`FfmpegDecoder`），Ogg 裡的 Opus 播得出來；AAC 的檔案在 5b。
+
+- **低位元率的 Opus 不是一包對一包**：8 kbps 的人聲（SILK 的 8 kHz）第一包少 24 個 frame，最後才補上；12 kbps 以上的沒有。照一包一段算的話，開頭和每次跳轉之後會多 0.5 ms 靜音。最後那 24 個只在檔案的結尾沒有任何要丟的時候才聽得到，沒有另外去要。
+- **跳轉之前多解多少**：和從頭解的比，純音的檔案（48 kHz、24 kbps，振幅 0.7）在規範的 80 ms 之後還差 0.09 到 0.16，160 ms 差 0.01，320 ms 差 0.00004。所以用現有的 16,384 個 frame（0.34 秒）。SILK 的純音更久（中位數 80 ms 0.10、160 ms 0.01），少數會突然很大聲；`libopus` 一樣，人聲不會（從中間開始解馬上就和原本的一樣）。
+- `test-gaps.md` 裡「`symphonia_demuxer` 算開頭不播的那些看不出來」拿掉了：Opus 看得出來。
+- **測試**：`media` 32 個單元測試、196 個整合測試都過；`media` 在三個 target 的 clippy、`sanity.py` 的各項都過。
+- **mutation test**：24 個都抓到。第一次沒抓到的 4 個：3 個補了測試（跳轉時忘掉留著的、取樣率和聲道和說的不同），1 個弄壞的是多餘的計算，拿掉了（不算在 24 個裡）。

@@ -777,7 +777,6 @@
 - `site` 的 `csp.rs` 的 `self_allows` 在 `'self'` 沒有 scheme 時一律不合的提早回傳：拿掉時看不出。沒有 scheme 的 `'self'`（opaque origin 的、超過上限的）也沒有 host 和 port，後面要 URL 的 host 是空的（`file:` 和不是 special 的 scheme），又要 URL 是 `https`、`wss`（一定有 host）或 `'self'` 是 `http`，都不成立。留著是把「沒有 `'self'` 什麼都不合」寫明，不靠後面的條件剛好不成立；`SelfSource` 的「沒有」改成留著 host 時不再等價。
 - `viz_platform` 的 `dmabuf_host.rs` 的 `check_buffer` 拒絕沒有 plane 的 buffer（`planes.is_empty()`）：拿掉時看不出。沒有 plane 時第一個 plane 的結尾算不出來（`planes.first()` 是 `None`），下一個檢查照樣拒絕，只是錯誤的說明不同。留著是讓 log 說得出是哪裡不對。
 - `audio` 的 `mixer.rs` 的 `is_playing` 把在等名額的 stream 也算進去：看不出。名額滿了才會等，那時一定有別的 stream 在播；一有空位，同一步裡 `ask` 就先給它。
-- `media` 的 `symphonia_demuxer.rs` 的 `next_packet` 算一包從第幾個 frame 開始播時，加上開頭不播的那些：看不出，它拆的（WAV、FLAC、Ogg 裡的 Vorbis 和 FLAC）都沒有這種。留著是因為 Symphonia 的 packet 說的時間是連那些一起算的，別的格式（Opus）會有。
 - `media` 的 `player.rs` 的 `is_at` 每 64 KiB 才記一個位置、已經丟掉的部分不再記著：看不出，多記的只佔記憶體。留著是因為電台可以一直播下去。
 - `media` 的 `player.rs` 的 `position` 丟掉 `AudioTimeline` 裡已經播過的部分：看不出，多記的只佔記憶體。留著是因為頁面可以一直改速度，每次多一筆。
 - `media` 的 `player.rs` 的 `loaded` 先看長度是不是現在才知道，才叫 `Media` thread 去看：不看也一樣，只是每次檔案停止下載時多開一條馬上收掉的 thread。

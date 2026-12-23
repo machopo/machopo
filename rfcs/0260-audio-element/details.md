@@ -195,6 +195,32 @@ server 沒寫 `Accept-Ranges` 時 `seekable` 也是全部，拖曳那次收到 `
 
 `services/network/public/cpp/orb/`：每個 `URLLoaderFactory` 一個 `PerFactoryState`，是一組網址。回應的開頭看出是聲音或影像時把網址加進去；從中間開始的 `206`，網址在裡面才放行。這一組沒有上限；machopo 的放在 Browser，要有。
 
+## 拆 MP4 和 WebM
+
+第 5 段的決定（已決定的事項第 32 條）之前量的，2026-12-24，Linux。用 `ffmpeg` 9.0.3 做了 11 個 90 秒的檔案（MP4 目錄在前、在後、分段、分段加 `sidx`，ADTS，Opus 在 Ogg、WebM、MP4，Vorbis 在 WebM，兩個帶影片的 WebM 和 44.1 kHz 的 MP4）和三個一小時的，逐包和 `ffprobe` 比；壞檔案是把 8 秒的檔案的前 6,000 個位元組改掉、插入、刪掉幾個，每種 45 秒。
+
+| | 正常的檔案 | 跳 | 壞檔案 |
+| --- | --- | --- | --- |
+| Symphonia `a0fded45`，MP4 | 每一包的大小都對；時間差一個固定的值，因為不看 edit list（AAC 1,024 個 frame，Opus 312 個） | 有目錄的準，只讀那一段；分段的從現在的地方一路讀過去 | 360 萬個（目錄在前）沒有問題；36 萬個分段的有 43 個 panic，一個 128 KB 的檔案打開後要 1.8 秒才結束 |
+| Symphonia，WebM | 大小都對，時間差 1 ms 以內；開頭丟多少已經從時間裡扣掉，結尾的（`DiscardPadding`）沒有交出來 | 跳到 10 秒落在 14.975 秒：把 cue 的時間當成奈秒（上游的 #568、#662、#690，還沒合併） | 142 萬個沒有問題 |
+| Symphonia，Ogg 的 Opus | 大小和時間都對，開頭 312、結尾 648 個 frame 都有 | 準 | 之前試過（3c） |
+| Symphonia，ADTS | 大小和時間都對 | 從現在的地方一路讀過去；打開時讀 259 KB 來估長度 | 沒有試 |
+| `re_mp4` 0.6.0 | 沒有量 | 沒有量 | 一次要 3.7 GB 以上，配置不到就中止 |
+| `mp4parse` 0.17.0 | 沒有量；不認得 `moof` | 沒有這個功能 | 386 萬個沒有 panic；有一個要約 480 GB，要不到時回錯誤 |
+| `matroska-demuxer` 0.8.3 | 大小都對；結尾要丟多少沒有交出來 | 準，差 1 ms | 280 萬個沒有問題；打開一小時的檔案要在裡面跳 16,127 次，走到最後 |
+
+拆 90 秒的檔案都在 5 ms 左右，不是選擇的理由。
+
+三家（讀原始碼，2026-12-24 的主線）：
+
+| | 一般播放 | MSE |
+| --- | --- | --- |
+| Chromium | FFmpeg 的 `libavformat`（`ffmpeg_demuxer.cc`）；另有一個用 Symphonia、只拆聲音的，還在實驗（`symphonia_demuxer.h`） | 自己寫的（`mp4_stream_parser.cc`、`webm_stream_parser.cc`） |
+| Firefox | MP4 的 `moov` 是自己的 `mp4parse`，`moof` 是自己的 C++（`MoofParser.cpp`）；WebM 是 `nestegg` | 和一般播放同一份（`TrackBuffersManager.cpp` 裡用 `MP4Demuxer`、`WebMDemuxer`） |
+| WebKit | Apple 平台的 MP4 交給 AVFoundation，WebM 是 `libwebm`；Linux 是 GStreamer | WebM 和一般播放同一份（`SourceBufferParserWebM`） |
+
+開頭和結尾：Chromium 照 FFmpeg 給的丟（MP4 的第一個 edit、Ogg 和 WebM 的 Opus）；Firefox 照 edit list 的 `media_time` 平移時間，負的丟掉，結尾照長度丟；WebKit 的 WebM 用 `CodecDelay`。
+
 ## 請求和邊界
 
 `no-cors` 的請求裡的 `Range`：

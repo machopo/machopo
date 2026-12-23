@@ -16,6 +16,7 @@ mod mp3;
 mod mp3_frames;
 mod mp3_seek;
 mod ogg;
+mod opus;
 mod player;
 mod player_loop;
 mod player_rate;

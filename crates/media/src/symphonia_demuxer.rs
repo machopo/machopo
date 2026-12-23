@@ -11,7 +11,7 @@ use symphonia::core::formats::{FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::units::{TimeBase, Timestamp};
 
-use crate::audio::{AudioConfig, AudioTrack, Demuxer, Packet, Sought};
+use crate::audio::{AudioCodec, AudioConfig, AudioTrack, Demuxer, Packet, Sought};
 use crate::bytes::Bytes;
 use crate::symphonia_decoder::codec_of;
 use crate::{DataSource, Error, Jumps, ReadError, or_malformed};
@@ -22,8 +22,9 @@ use crate::{DataSource, Error, Jumps, ReadError, or_malformed};
 const MOST_JUMPS: u32 = 128;
 
 /// How much of what is before a moment is decoded for it, in frames, where the
-/// packets are only gone through: more than any codec here needs, which is two
-/// of Vorbis's longest blocks.
+/// reader doesn't see to that: more than two of Vorbis's longest blocks, and
+/// what it takes Opus to sound as it does without a seek. (After the 80 ms of
+/// RFC 7845 a tone may still be a fifth too loud.)
 const PREROLL: u64 = 16_384;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56,7 +57,8 @@ struct Opened {
     start: i64,
     /// The reader takes any part of the file; otherwise it only goes on.
     jumps: bool,
-    /// Where the last packet ended.
+    /// Where the last packet ended, or a little after that: at the start, what
+    /// isn't played counts too.
     end: u64,
     /// Packets that end before this aren't wanted.
     from: u64,
@@ -164,10 +166,13 @@ impl Opened {
             let frames = |duration: symphonia::core::units::Duration| {
                 u32::try_from(duration.get()).unwrap_or(u32::MAX)
             };
-            let skip_start = frames(packet.trim_start);
             let start = packet.pts.get().saturating_sub(self.start);
+            // What is before the start plays nothing.
+            let before = start.min(0).unsigned_abs().min(packet.dur.get());
+            let skip_start = u32::try_from(before)
+                .unwrap_or(u32::MAX)
+                .saturating_add(frames(packet.trim_start));
             let start = start.saturating_add(i64::from(skip_start));
-            // One that is all before the start plays nothing.
             let start = u64::try_from(start).unwrap_or(0);
             self.end = start.saturating_add(packet.dur.get());
             if self.end < self.from {
@@ -187,7 +192,11 @@ impl Opened {
     /// it is: the next one. If there is none, the reader is of no more use,
     /// unless it was the source's fault.
     fn search(&mut self, frame: u64) -> Result<(), Error> {
-        let to = i64::try_from(frame).unwrap_or(i64::MAX);
+        let preroll = match self.audio.config.codec {
+            AudioCodec::Opus => PREROLL,
+            _ => 0,
+        };
+        let to = i64::try_from(frame.saturating_sub(preroll)).unwrap_or(i64::MAX);
         let ts = Timestamp::new(to.saturating_add(self.start));
         let track_id = self.track;
         self.link.restart();

@@ -19,6 +19,7 @@ base.workspace = true
 # The clock that says when sound is heard, and what the way out for sound takes.
 ipc.workspace = true
 media_base.workspace = true
+media_ffmpeg.workspace = true
 protocol.workspace = true
 symphonia.workspace = true
 tracing.workspace = true
