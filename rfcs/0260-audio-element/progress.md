@@ -28,7 +28,11 @@
 | 3e 元素：`currentTime`、`fastSeek()`、`seekable`、`buffered`、`seeking` 和 `seeked` | 完成 | 2026-12-23 |
 | 3f `loop`，無縫 | 完成 | 2026-12-23 |
 | 3g WPT、情境、整段的檢查 | 完成 | 2026-12-23 |
-| 4 控制列和速度 | | |
+| 4a 滑桿：用滑鼠拖，三種方向 | 進行中 | |
+| 4b 改速度的聲音：WSOLA、重新取樣、時鐘 | | |
+| 4c `playbackRate`、`defaultPlaybackRate`、`preservesPitch`、`controls`、`controlsList` | | |
+| 4d 控制列 | | |
+| 4e WPT、情境、整段的檢查 | | |
 | 5 AAC、Opus | | |
 
 **第 3 段起，Windows 和 macOS 等整份做完再一次測**（2026-12-23）。第 3 段沒有動到 `audio`、`ipc` 這些碰系統的 crate，也沒有平台專屬的程式；期間每一步照樣在 Linux 上跑 `media` 在這兩個 target 的 clippy。CI 只有 Linux，所以在那之前這兩個平台上沒有東西會抓到問題。到時候兩個平台各跑：
