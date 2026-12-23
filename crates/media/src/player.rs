@@ -106,6 +106,7 @@ impl Player {
             seeks: 0,
             elsewhere: false,
             about: false,
+            measured: false,
             looping: false,
             round: 0,
             turns: VecDeque::new(),
@@ -239,6 +240,15 @@ impl Player {
         Some((in_seconds(from), in_seconds(state.reach)))
     }
 
+    /// More of the file has come. Of one that nobody knew the length of, that
+    /// may be all, and it may show then how long it is.
+    pub fn loaded(&self) {
+        let mut state = self.0.lock();
+        if state.is_to_measure(&*self.0.source) {
+            self.0.wake(&mut state);
+        }
+    }
+
     /// Whether it goes on from its start when it comes to its end, with nothing
     /// in between, as if that were what follows: it doesn't if the start isn't
     /// to be had again, or if it is too short, and ends.
@@ -348,6 +358,8 @@ struct State {
     elsewhere: bool,
     /// The file doesn't say where it is by now: about there.
     about: bool,
+    /// It was looked at again for how long it is, as all of it was there.
+    measured: bool,
     /// It is to go on from its start at its end.
     looping: bool,
     /// The moment with which the round began that is heard.
@@ -409,6 +421,8 @@ struct Sink {
 /// What a `Media` thread does next.
 enum Next {
     Read,
+    /// How long it is may show by now.
+    Measure,
     Sleep(Duration),
     /// There is nothing to do for now.
     Rest,
@@ -518,6 +532,15 @@ impl State {
         self.silent = true;
     }
 
+    /// Whether how long it is can be told now, and couldn't as it was opened:
+    /// it is as if it were opened now, for which it takes its start.
+    fn is_to_measure(&self, source: &dyn DataSource) -> bool {
+        let unknown = self.track.is_some_and(|track| track.frames.is_none());
+        // Where it is sent goes first: nothing else can be read till then.
+        let may = unknown && !self.measured && !self.elsewhere;
+        may && source.byte_len().is_some() && source.kept_from() == 0
+    }
+
     fn has_work(&self) -> bool {
         let little = self.ahead() < (self.enough() / 2).max(1);
         self.track.is_none() || self.silent || (self.end.is_none() && little)
@@ -535,7 +558,13 @@ impl Shared {
 
     /// Has a `Media` thread see to what there is to do.
     fn start(self: &Arc<Self>, state: &mut State) {
-        if !state.working && state.has_work() {
+        if state.has_work() {
+            self.wake(state);
+        }
+    }
+
+    fn wake(self: &Arc<Self>, state: &mut State) {
+        if !state.working {
             state.working = true;
             self.threads.start(Arc::clone(self), state.playing);
         }
@@ -662,6 +691,9 @@ impl Shared {
         if state.track.is_none() {
             return Next::Read;
         }
+        if state.is_to_measure(&*self.source) {
+            return Next::Measure;
+        }
         let enough = state.enough();
         if state.end.is_none() && state.ahead() < enough {
             return Next::Read;
@@ -687,6 +719,17 @@ impl Shared {
         loop {
             match self.next(&mut state) {
                 Next::Read => {}
+                Next::Measure => {
+                    drop(state);
+                    let demuxer = crate::open(Arc::clone(&self.source));
+                    state = self.lock();
+                    // It may have been interrupted.
+                    state.measured = !state.elsewhere;
+                    if let Some(frames) = demuxer.ok().and_then(|new| new.audio().frames) {
+                        self.has_frames(&mut state, frames);
+                    }
+                    continue;
+                }
                 Next::Sleep(duration) => {
                     // Not for longer than there is sound, so there is no need
                     // to be woken as it is paused, dropped or heard again. But
@@ -1019,7 +1062,7 @@ mod tests {
                     player.0.took(&mut state, read);
                 }
                 Next::Sleep(duration) => return duration,
-                Next::Rest => panic!("nothing to do"),
+                Next::Measure | Next::Rest => panic!("nothing to do"),
             }
         }
     }

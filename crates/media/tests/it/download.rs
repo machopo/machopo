@@ -461,6 +461,28 @@ fn a_file_without_a_length_that_breaks_off() {
     assert_eq!(page.told(), []);
 }
 
+/// Once all of it is there, nobody has to be asked for a part of it.
+#[test]
+fn a_file_without_a_length_that_has_ended() {
+    for (len, jumps) in [(3 * AHEAD, Jumps::Yes), (26 * MIB, Jumps::No)] {
+        let (page, mut server) = Page::of(None, Ranges::No, 3);
+        let mut at = 3;
+        while at < len {
+            let more = MIB.min(len - at);
+            server.try_write(bytes(at, more).into()).unwrap();
+            page.read_all(at, more);
+            assert_eq!(page.download.can_jump(), Jumps::No);
+            at += more;
+        }
+        drop(server);
+        page.download.end(true);
+        assert_eq!(page.download.byte_len(), Some(len));
+        // The start of the longer one is gone.
+        assert_eq!(page.download.can_jump(), jumps);
+        assert_eq!(page.download.kept_from() == 0, jumps == Jumps::Yes);
+    }
+}
+
 /// As one that goes on for ever: what is far on is waited for, and what is gone
 /// can't be asked for.
 #[test]

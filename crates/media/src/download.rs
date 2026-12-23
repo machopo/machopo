@@ -286,6 +286,12 @@ impl State {
         self.info.local || self.info.len.is_some_and(|len| len <= AHEAD)
     }
 
+    /// All of it, whether or not it could be asked for again.
+    fn is_there(&self) -> bool {
+        let there = self.cache.missing(0, u64::MAX);
+        self.info.len.is_some_and(|len| there >= len)
+    }
+
     /// Whether a response that goes on from `at` brings what is missing, and
     /// sooner than another request.
     fn brings(&self, at: u64, missing: u64) -> bool {
@@ -437,6 +443,7 @@ impl DataSource for Download {
             _ if state.info.len.is_none() => Jumps::No,
             _ if state.comes_soon() => Jumps::Yes,
             Ranges::Yes => Jumps::Yes,
+            _ if state.is_there() => Jumps::Yes,
             Ranges::Unknown => Jumps::Perhaps,
             Ranges::No => Jumps::No,
         }

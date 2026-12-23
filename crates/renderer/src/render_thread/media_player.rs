@@ -476,6 +476,9 @@ impl ElementPlayer {
             MediaEvent::Loading(downloading) => {
                 self.downloading.set(downloading);
                 if !downloading {
+                    if let Some(started) = &*self.started.borrow() {
+                        started.player.loaded();
+                    }
                     self.rest();
                 }
             }
@@ -1363,6 +1366,28 @@ mod tests {
             main.until(&MediaPlayerEvent::Ended);
             assert_eq!(handle.position(), 0.25);
         }
+    }
+
+    /// Nobody plays it, and all of it has come: it can be sent anywhere then.
+    #[test]
+    fn how_long_it_is_shows_as_its_file_has_ended() {
+        let main = Main::new();
+        let handle = main.player(1, MediaPreload::Auto);
+        let file = include_bytes!("../../../media/tests/data/no-xing.mp3").repeat(4);
+        let producer = main.respond(1, file, None);
+        let told = main.until(&ready(MediaReadyState::EnoughData));
+        let duration = f64::INFINITY;
+        assert_eq!(told[0], MediaPlayerEvent::Metadata { duration });
+        drop(producer);
+        main.players.of(1).unwrap().respond_end(true);
+        let duration = loop {
+            let told = main.next().1;
+            if let Some(MediaPlayerEvent::Duration(duration)) = told.first() {
+                break *duration;
+            }
+        };
+        assert!((1.8..2.0).contains(&duration), "{duration}");
+        assert_eq!(handle.seekable(), Some((0.0, duration)));
     }
 
     /// As a station: it may go on for ever.

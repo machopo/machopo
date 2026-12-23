@@ -14,7 +14,8 @@ use protocol::audio::StopReason;
 use crate::files::{File, counting, data, decode, jumps_if};
 use crate::mp3_frames::{CD, Random};
 use crate::player::{
-    HEADER, RATE, counted, frame, has_been_heard, long_ago, player, player_of, playing, stopped,
+    HEADER, RATE, at_rest, counted, frame, has_been_heard, long_ago, player, player_of, playing,
+    stopped,
 };
 use crate::speaker::{Call, Slow, Speaker, Told};
 
@@ -477,7 +478,7 @@ fn how_long_it_is_may_show_as_it_is_sent_elsewhere() {
 /// `gone` is gone.
 pub(crate) struct Station {
     bytes: Arc<Slow>,
-    is_file: bool,
+    is_file: AtomicBool,
     gone: AtomicU64,
 }
 
@@ -485,9 +486,14 @@ impl Station {
     pub(crate) fn new(bytes: Vec<u8>) -> Arc<Self> {
         Arc::new(Self {
             bytes: Slow::whole(bytes),
-            is_file: false,
+            is_file: AtomicBool::new(false),
             gone: AtomicU64::new(0),
         })
+    }
+
+    /// All of it has come, and that was it.
+    fn is_over(&self) {
+        self.is_file.store(true, Ordering::Relaxed);
     }
 
     pub(crate) fn lets_go_before(&self, byte: u64) {
@@ -506,7 +512,8 @@ impl DataSource for Station {
     }
 
     fn byte_len(&self) -> Option<u64> {
-        self.bytes.byte_len().filter(|_| self.is_file)
+        let is_file = self.is_file.load(Ordering::Relaxed);
+        self.bytes.byte_len().filter(|_| is_file)
     }
 
     fn kept_from(&self) -> u64 {
@@ -514,7 +521,7 @@ impl DataSource for Station {
     }
 
     fn can_jump(&self) -> Jumps {
-        Jumps::No
+        jumps_if(self.is_file.load(Ordering::Relaxed))
     }
 
     fn interrupt(&self, interrupted: bool) {
@@ -533,7 +540,8 @@ fn of_a_station_it_goes_back_as_far_as_is_there() {
     let all = decode(File::new(bytes.clone())).unwrap();
     let byte_rate = 40_000.0;
     let station = Station::new(bytes);
-    let (player, speaker, told) = player(station.clone());
+    let threads = MediaThreads::new(1);
+    let (player, speaker, told) = player_of(station.clone(), &threads, Preload::Auto);
     assert_eq!(told.next(), PlayerEvent::Metadata { duration: None });
     told.until(Ready::Enough);
     player.play();
@@ -567,6 +575,8 @@ fn of_a_station_it_goes_back_as_far_as_is_there() {
         }
     }
     // There is less than those few seconds; and nothing.
+    at_rest(&threads);
+    let (_, to) = player.reach().unwrap();
     let nearly_all = (to * byte_rate) as u64 - (3 << 16);
     for gone in [nearly_all, 1 << 30] {
         station.lets_go_before(gone);
@@ -589,11 +599,8 @@ fn of_a_station_of_another_format_it_goes_back_while_all_is_there() {
 /// Of another file, what isn't there is asked for again.
 #[test]
 fn of_a_file_it_goes_back_to_what_is_gone() {
-    let file = Arc::new(Station {
-        bytes: Slow::whole(counting(RATE, 30_000)),
-        is_file: true,
-        gone: AtomicU64::new(0),
-    });
+    let file = Station::new(counting(RATE, 30_000));
+    file.is_over();
     let (player, _speaker, told) = player(file.clone());
     told.until(Ready::Enough);
     file.lets_go_before(1);
@@ -614,4 +621,158 @@ fn of_a_file_it_goes_back_to_its_start() {
     player.seek(moment(20_000.0));
     told.until_event(PlayerEvent::Error(Error::Read(ReadError::Network)));
     assert_eq!(player.reach(), None);
+}
+
+/// As if it were opened then: the same length as of one that says so at once.
+#[test]
+fn how_long_it_is_shows_once_all_of_it_is_there() {
+    for name in ["no-xing.mp3", "chirp.oga"] {
+        let bytes = if name == "no-xing.mp3" {
+            data(name).repeat(20)
+        } else {
+            data(name)
+        };
+        let (_known, _, told) = player(Slow::whole(bytes.clone()));
+        let PlayerEvent::Metadata {
+            duration: Some(duration),
+        } = told.next()
+        else {
+            panic!("{name}: no duration");
+        };
+
+        let threads = MediaThreads::new(1);
+        let station = Station::new(bytes);
+        let (player, _speaker, told) = player_of(station.clone(), &threads, Preload::Metadata);
+        assert_eq!(told.next(), PlayerEvent::Metadata { duration: None });
+        told.until(Ready::Enough);
+        // There is more to come.
+        player.loaded();
+        at_rest(&threads);
+        assert_eq!(told.rest(), [], "{name}");
+        station.is_over();
+        player.loaded();
+        assert_eq!(told.next(), PlayerEvent::Duration(duration), "{name}");
+        // Only once.
+        player.loaded();
+        at_rest(&threads);
+        assert_eq!(told.rest(), [], "{name}");
+        // And it can be sent to what nobody has read.
+        player.seek(duration * 0.75);
+        until_sought(&told, 1, Ready::Enough);
+        assert_eq!(player.position(TimeTicks::now()), duration * 0.75);
+    }
+}
+
+/// Of one that is played nobody needs to say so.
+#[test]
+fn how_long_it_is_shows_as_it_is_read() {
+    let station = Station::new(data("no-xing.mp3").repeat(20));
+    let (player, speaker, told) = player(station.clone());
+    told.until(Ready::Enough);
+    player.play();
+    station.is_over();
+    ask_when_there(&speaker, 0, 44_100);
+    while !matches!(told.next(), PlayerEvent::Duration(_)) {}
+}
+
+#[test]
+fn how_long_it_is_does_not_show_if_its_start_is_gone() {
+    let threads = MediaThreads::new(1);
+    let station = Station::new(data("no-xing.mp3").repeat(20));
+    let (player, _speaker, told) = player_of(station.clone(), &threads, Preload::Metadata);
+    told.until(Ready::Enough);
+    station.lets_go_before(1);
+    station.is_over();
+    player.loaded();
+    at_rest(&threads);
+    assert_eq!(told.rest(), []);
+}
+
+/// A file that says how long it is once it has ended, and that tells when it is
+/// opened.
+struct Held {
+    file: Arc<Slow>,
+    ended: AtomicBool,
+    opened: AtomicU64,
+    /// As it is opened next, that waits until something else is wanted.
+    holds: AtomicBool,
+    interrupted: AtomicBool,
+}
+
+impl Held {
+    fn new(ended: bool) -> Arc<Self> {
+        Arc::new(Self {
+            file: Slow::whole(data("no-xing.mp3").repeat(20)),
+            ended: AtomicBool::new(ended),
+            opened: AtomicU64::new(0),
+            holds: AtomicBool::new(false),
+            interrupted: AtomicBool::new(false),
+        })
+    }
+}
+
+impl DataSource for Held {
+    fn read(&self, position: u64, buffer: &mut [u8]) -> Result<usize, ReadError> {
+        if position == 0 {
+            let before = self.opened.load(Ordering::Relaxed);
+            self.opened.store(before + 1, Ordering::Relaxed);
+            while self.holds.load(Ordering::Relaxed) && !self.interrupted.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            self.holds.store(false, Ordering::Relaxed);
+        }
+        if self.interrupted.load(Ordering::Relaxed) {
+            return Err(ReadError::Interrupted);
+        }
+        self.file.read(position, buffer)
+    }
+
+    fn available(&self, position: u64) -> u64 {
+        position
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        let ended = self.ended.load(Ordering::Relaxed);
+        self.file.byte_len().filter(|_| ended)
+    }
+
+    fn can_jump(&self) -> Jumps {
+        Jumps::No
+    }
+
+    fn interrupt(&self, interrupted: bool) {
+        self.interrupted.store(interrupted, Ordering::Relaxed);
+    }
+
+    fn abort(&self) {
+        self.interrupted.store(true, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn sent_elsewhere_it_is_looked_at_again_later() {
+    let file = Held::new(false);
+    let (player, _speaker, told) = player(file.clone());
+    told.until(Ready::Enough);
+    file.holds.store(true, Ordering::Relaxed);
+    file.ended.store(true, Ordering::Relaxed);
+    player.loaded();
+    while file.opened.load(Ordering::Relaxed) < 2 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    player.seek(0.0);
+    let mut told = std::iter::from_fn(|| Some(told.next()));
+    let found = told.find(|event| !matches!(event, PlayerEvent::Ready(_)));
+    assert!(matches!(found, Some(PlayerEvent::Duration(_))), "{found:?}");
+}
+
+#[test]
+fn what_says_how_long_it_is_is_not_looked_at_again() {
+    let threads = MediaThreads::new(1);
+    let file = Held::new(true);
+    let (player, _speaker, told) = player_of(file.clone(), &threads, Preload::Auto);
+    told.until(Ready::Enough);
+    player.loaded();
+    at_rest(&threads);
+    assert_eq!(file.opened.load(Ordering::Relaxed), 1);
 }

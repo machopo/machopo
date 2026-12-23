@@ -27,7 +27,7 @@
 | 3d 請求：快取、停下來和用 `Range` 接下去、同一個檔案的檢查 | 完成 | 2026-12-23 |
 | 3e 元素：`currentTime`、`fastSeek()`、`seekable`、`buffered`、`seeking` 和 `seeked` | 完成 | 2026-12-23 |
 | 3f `loop`，無縫 | 完成 | 2026-12-23 |
-| 3g WPT、情境、整段的檢查 | | |
+| 3g WPT、情境、整段的檢查 | 完成 | 2026-12-23 |
 | 4 控制列和速度 | | |
 | 5 AAC、Opus | | |
 
@@ -41,7 +41,7 @@
 | 拆檔案和解碼：和 `ffmpeg` 解出來的一樣、長度、標籤、一次只來一點、斷線、壞的檔案、`canPlayType` 的表 | `cargo test -p media` |
 | FLAC、Ogg：解出來的和 `ffmpeg` 一樣；拖到每一種位置；接在一起的、有兩條聲音的、對照表是錯的、讀到一半被打斷的 | `cargo test -p media --test it -- flac ogg broken` |
 | 下載：留多少、停下來、從中間接下去、沒有 `Range` 或不知道長度的伺服器、斷線、檔案換了、轉址到別的地方 | `cargo test -p media --test it download`；`cargo test -p renderer --lib -- media`；`cargo test -p browser --test it -- audio_element` |
-| player 的跳：暫停中、播放中、沒有人聽得到時、還在等資料時、連跳好幾次、跳到最後、估的位置 | `cargo test -p media --test it player_seek` |
+| player 的跳：暫停中、播放中、沒有人聽得到時、還在等資料時、連跳好幾次、跳到最後、估的位置；全部下載完才知道的長度 | `cargo test -p media --test it player_seek` |
 | `loop`：每一輪逐個 sample 相同（WAV、MP3、FLAC、Ogg）、接縫的時間、半路打開和關掉、暫停、沒有人聽得到、開頭來得晚或要不回來；事件的順序；從裝置出來的聲音沒有空隙 | `cargo test -p media --test it player_loop`；`cargo test -p dom --test it -- media`；`cargo test -p renderer --lib -- media_player`；`cargo test -p browser --test it -- a_sound_that_loops_has_no_gaps`；`python3 scripts/test.py scenarios audio` |
 | 元素的拖曳：事件和狀態照 Chrome 的順序；檔案的資訊還沒來時設的、連設好幾次、拖到最後、播完再播、拖曳中斷線；`seekable`、`played`；不知道長度的檔案 | `cargo test -p dom --test it -- media`；`cargo test -p dom_api --test it -- media`；`cargo test -p renderer --lib -- media_player`；`cargo test -p browser --test it -- where_a_page_sends_its_sound`；`python3 scripts/test.py scenarios audio` |
 | MP3：和 Symphonia 拆的一樣；拖曳到讀過的地方是準的，沒讀過的估得多準；WAV 的拖曳 | `cargo test -p media --test it -- mp3 wav broken`；`cargo test -p media --lib` |
@@ -693,3 +693,32 @@ server 說得比較少時，600 秒的固定位元率的 MP3（沒有 Xing），
   - 測試伺服器要到寫不出去時才知道請求被取消了，6 MiB 的檔案有時整個塞得進兩邊的 socket 緩衝區，它就一直不知道（等 30 秒也沒用，重複 96 次有 2 次）。檔案改成 20 MiB，再等到伺服器知道。改了之後 12 份同時跑，共 192 次都過。
 - **WPT**：`audio_loop_base.html` 過。`audio_loop_seek_to_eos.html` 看先後：`wptserve` 沒被要求 `Range` 時不說檔案多大，Ogg 的長度又寫在最後，打開時檔案還沒下載完的話 `duration` 是 `Infinity`。標成 known intermittent，`docs/limitations.md` 補了這種檔案；它查的事在 `dom` 的測試裡查。其他照預期。
 - **mutation test**：75 個都抓到。做的途中沒抓到 14 個：6 個弄壞的是多餘的程式或可以更簡單，拿掉或簡化了（重複對時、播完和出錯之後的特例、`started_again` 自己設位置）；8 個補了測試之後抓到（一次越過好幾輪、`reach`、關掉循環時放開等著的 thread、那次讀取不算錯誤、斷掉時關掉也會播完、`StartsAgain` 到了那個時間才說、回應來之前設的 `loop`，兩個）。`一律循環` 的那個會讓測試一直收集聲音、把記憶體吃光，整組跟著被關掉，看起來像跑完了：跑測試的指令加上 `ulimit -v`，並確認每一組的紀錄都有最後的總數。
+
+### 3g WPT、情境、整段的檢查
+
+2026-12-23，Linux。
+
+- **對照決定時找到 3e 漏的一件事**：第 25 條說不知道總長度的檔案下載完就改成真的長度，做出來的是讀到最後才改。伺服器不說多大、MP3 也沒寫長度時，全部下載完了 `duration` 還是 `Infinity`，跳到 300 秒停在 5 秒。改成下載完時 `Media` thread 再看一次檔案的開頭，和一開始就知道多大的檔案說一樣的長度。Ogg 也是，因此全部在手上的檔案一律當成能跳著讀，不管伺服器給不給得了一段。用真的伺服器（chunked）和沒有 Xing 的 MP3 量：
+
+  | | 什麼時候知道長度 |
+  | --- | --- |
+  | machopo，1 MB | 一載入就知道（69 秒），跳得到 60 秒 |
+  | machopo，2.5 MB，播放中 | 播到 47.8 秒，還剩 1.8 MB 時（172.7 秒） |
+  | machopo，60 MB，沒按播放 | 前面有 2 MiB 就停，一直是 `Infinity` |
+  | Firefox 162，60 MB，沒按播放 | 0.2 秒，整個下載完時 |
+  | Chrome 152，60 MB，沒按播放 | 一直是 `Infinity`，也停下載 |
+
+- **8 個長檔案不再擋住同一個伺服器的其他請求**（和「第 3 段的決定之前量的」同一頁）：
+
+  | | 大檔案的請求什麼時候斷掉 | 之後的小檔案 |
+  | --- | --- | --- |
+  | 沒按播放，預設的 `preload` | 馬上 | 7 ms |
+  | 沒按播放，`preload="auto"` | 馬上（Chromium 約 15 秒，Firefox 不斷） | 6 ms |
+  | 播 1.5 秒再暫停 | 暫停後約 15 秒，排隊的第 7、8 個接著拿到 | 8 ms |
+
+- `cargo test --workspace`：9,528 個都過，跳過 3 個。整個 workspace 的 clippy、`media` 在 Windows 和 macOS 的 target 上的 clippy、`sanity.py` 的各項都過。
+- **WPT**：`media-elements`、`content-security-policy/media-src`、`fetch/range`、`fetch/orb`、`mimesniff` 共 685 個檔案，都照預期。
+- 情境 `audio`、`popup-blocker`、`permissions-policy` 過；真的視窗的 `popup-blocker`、`permissions-policy` 也過。真的視窗的 `audio` 會出聲，留給人聽。
+- `test.py boundary` 84 個情境都照預期；`--explore 20` 的 20 個 seed 都過。`test.py browser fuzz` 四個各 5 分鐘，沒有找到問題（它的 `Cargo.lock` 跟上了 3c 換的 Symphonia）。這兩項和 8 個長檔案的是在改長度之前跑的，之後的改動只在 renderer 的 `media` 和 `media_player.rs`；其他各項跑的是最後的程式。
+- **mutation test**（下載完再看長度的部分）：15 個，14 個抓到，1 個等價（`docs/test-gaps.md`）。一開始沒抓到的另外 3 個：1 個弄壞的是多餘的程式，拿掉了；2 個補了測試。
+- **3e 的 `of_a_station_it_goes_back_as_far_as_is_there` 不穩定**（40 份同時跑，240 次有 3 次）：測試拿早一點量到的「讀到哪裡」去算，那時還在往前讀。改成等它停下來再量，之後 player 的測試 40 份同時跑，共 800 次都過。

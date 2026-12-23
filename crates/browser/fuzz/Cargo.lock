@@ -4475,22 +4475,34 @@ dependencies = [
 [[package]]
 name = "symphonia"
 version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7edef6a96b696d4e0cab5ee9ebb7ca155ed95f30a6b45bbb8b97d2727f02424"
+source = "git+https://github.com/pdeljanov/Symphonia?rev=a0fded45fa47152393f544ce1a65fa56c9b3a46a#a0fded45fa47152393f544ce1a65fa56c9b3a46a"
 dependencies = [
  "lazy_static",
+ "symphonia-bundle-flac",
  "symphonia-bundle-mp3",
  "symphonia-codec-pcm",
+ "symphonia-codec-vorbis",
  "symphonia-core",
+ "symphonia-format-ogg",
  "symphonia-format-riff",
+ "symphonia-metadata",
+]
+
+[[package]]
+name = "symphonia-bundle-flac"
+version = "0.6.1"
+source = "git+https://github.com/pdeljanov/Symphonia?rev=a0fded45fa47152393f544ce1a65fa56c9b3a46a#a0fded45fa47152393f544ce1a65fa56c9b3a46a"
+dependencies = [
+ "log",
+ "symphonia-common",
+ "symphonia-core",
  "symphonia-metadata",
 ]
 
 [[package]]
 name = "symphonia-bundle-mp3"
 version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98ea5ffc8716bff677dfb3b01b420c7b758de901a72b8c330bf2040ab74b4add"
+source = "git+https://github.com/pdeljanov/Symphonia?rev=a0fded45fa47152393f544ce1a65fa56c9b3a46a#a0fded45fa47152393f544ce1a65fa56c9b3a46a"
 dependencies = [
  "lazy_static",
  "log",
@@ -4500,8 +4512,26 @@ dependencies = [
 [[package]]
 name = "symphonia-codec-pcm"
 version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e04ba75686acbe43542fdd374571195f0530c0b7785ca25cc6840e9c6c4b6eea"
+source = "git+https://github.com/pdeljanov/Symphonia?rev=a0fded45fa47152393f544ce1a65fa56c9b3a46a#a0fded45fa47152393f544ce1a65fa56c9b3a46a"
+dependencies = [
+ "log",
+ "symphonia-core",
+]
+
+[[package]]
+name = "symphonia-codec-vorbis"
+version = "0.6.1"
+source = "git+https://github.com/pdeljanov/Symphonia?rev=a0fded45fa47152393f544ce1a65fa56c9b3a46a#a0fded45fa47152393f544ce1a65fa56c9b3a46a"
+dependencies = [
+ "log",
+ "symphonia-common",
+ "symphonia-core",
+]
+
+[[package]]
+name = "symphonia-common"
+version = "0.6.1"
+source = "git+https://github.com/pdeljanov/Symphonia?rev=a0fded45fa47152393f544ce1a65fa56c9b3a46a#a0fded45fa47152393f544ce1a65fa56c9b3a46a"
 dependencies = [
  "log",
  "symphonia-core",
@@ -4510,8 +4540,7 @@ dependencies = [
 [[package]]
 name = "symphonia-core"
 version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01c412864d599d4750d0c3d684d7e093ec05e5309681ef5252cc1096a437f6e0"
+source = "git+https://github.com/pdeljanov/Symphonia?rev=a0fded45fa47152393f544ce1a65fa56c9b3a46a#a0fded45fa47152393f544ce1a65fa56c9b3a46a"
 dependencies = [
  "bitflags",
  "bytemuck",
@@ -4522,10 +4551,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "symphonia-format-ogg"
+version = "0.6.1"
+source = "git+https://github.com/pdeljanov/Symphonia?rev=a0fded45fa47152393f544ce1a65fa56c9b3a46a#a0fded45fa47152393f544ce1a65fa56c9b3a46a"
+dependencies = [
+ "log",
+ "symphonia-common",
+ "symphonia-core",
+ "symphonia-metadata",
+]
+
+[[package]]
 name = "symphonia-format-riff"
 version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ff70929083a8c1a5f6cd7c904b6071c7914ad04739b510c2f7239dfc9b7dabe"
+source = "git+https://github.com/pdeljanov/Symphonia?rev=a0fded45fa47152393f544ce1a65fa56c9b3a46a#a0fded45fa47152393f544ce1a65fa56c9b3a46a"
 dependencies = [
  "extended",
  "log",
@@ -4536,8 +4575,7 @@ dependencies = [
 [[package]]
 name = "symphonia-metadata"
 version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83713a97705d77bdef7cdbc0768fd6e5a54e4cd7e48d60a806ae85639e2c87c6"
+source = "git+https://github.com/pdeljanov/Symphonia?rev=a0fded45fa47152393f544ce1a65fa56c9b3a46a#a0fded45fa47152393f544ce1a65fa56c9b3a46a"
 dependencies = [
  "lazy_static",
  "log",
