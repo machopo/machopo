@@ -32,10 +32,10 @@
 | 4b 改速度的聲音：WSOLA、重新取樣、時鐘 | 完成 | 2026-12-24 |
 | 4c `playbackRate`、`defaultPlaybackRate`、`preservesPitch`、`controls`、`controlsList` | 完成 | 2026-12-24 |
 | 4d 控制列 | 完成 | 2026-12-24 |
-| 4e WPT、情境、整段的檢查 | | |
+| 4e WPT、情境、整段的檢查 | 完成 | 2026-12-24 |
 | 5 AAC、Opus | | |
 
-**第 3 段起，Windows 和 macOS 等整份做完再一次測**（2026-12-23）。第 3 段沒有動到 `audio`、`ipc` 這些碰系統的 crate，也沒有平台專屬的程式；期間每一步照樣在 Linux 上跑 `media` 在這兩個 target 的 clippy。CI 只有 Linux，所以在那之前這兩個平台上沒有東西會抓到問題。到時候兩個平台各跑：
+**第 3 段起，Windows 和 macOS 等整份做完再一次測**（2026-12-23）。第 3 段沒有動到 `audio`、`ipc` 這些碰系統的 crate，第 4 段只把 `audio` 的重新取樣搬進 `media_base`；兩段都沒有平台專屬的程式。期間每一步照樣在 Linux 上跑 `media` 在這兩個 target 的 clippy。CI 只有 Linux，所以在那之前這兩個平台上沒有東西會抓到問題。到時候兩個平台各跑：
 
 - `cargo test --workspace`、`python3 scripts/test.py scenarios audio`。
 - 人聽 `about:demo` 的 `<audio>`：播、拖曳、勾「Again and again」之後接回開頭有沒有空隙；用它自己的控制列播、拖進度和音量、從「⋮」換速度。
@@ -817,3 +817,13 @@ server 說得比較少時，600 秒的固定位元率的 MP3（沒有 Xing），
 - **情境** `audio` 加了用滑鼠和按鍵操作控制列的一段，兩種鍵盤都過。select 的選單開著時按下頁面，在它關上之前的幾毫秒按的鍵還是給選單，情境因此先點一個按鈕再等；這是 `<select>` 原本就有的，和控制列無關。
 - **WPT**：加了 4 個檔案（控制列的大小和位置、`shadow-dom.html`；後者預期不過的兩項早就過了，拿掉）。`html/rendering`、`media-elements`、`the-audio-element`、label、select、input、focus、`resize-observer`、`pointerevents`、`uievents`、`css-ui`、`shadow-dom` 共 1,077 個測試，5 個和預期不同，都和控制列無關：`input-type-button-clip.html` 失敗、`input-text-overflow-ellipsis-focused.html` 通過（4a 時就是）、`shadow-dom/` 的 3 個通過。
 - **mutation test**：110 個都抓到。第一次沒抓到的有 10 個：2 個弄壞的是多餘的檢查，拿掉了（不算在 110 個裡）；8 個補了測試（只有媒體元素有控制列、`<source>` 都試過之後、還沒載入就設的位置、播的時候走到哪裡、不在清單裡的速度、再加一次 `controls` 時不重新觀察、和圖片的 resize observer 分開、平行算 style 時也看得到 `pseudo` 屬性的規則）。
+
+### 4e WPT、情境、整段的檢查
+
+2026-12-24，Linux。
+
+- `cargo test --workspace`：9,642 個都過，跳過 3 個。整個 workspace 的 clippy、`media`、`media_base`、`audio`、`protocol`、`ipc` 在 Windows 和 macOS 的 target 上的 clippy、`sanity.py` 的各項都過。
+- **WPT**：`media-elements`、`html/rendering/replaced-elements`、`content-security-policy/media-src`、`fetch/range`、`fetch/orb`、`mimesniff`、`html/dom`。`reflection-embedded.html` 有 76 項從預期不過變成過（`<audio>` 的 `loop` 和 `controls` 屬性，各 38 項；`loop` 是第 3 段做的，那時沒有跑到 `html/dom`），預期改了。另外 `dir_auto-pre-N-between-Rs.html` 和 `dir_auto-pre-mixed.html` 也變成過，是 `dir=auto` 的，這一段沒有動到，沒有改它們的預期。
+- 情境 `audio`、`demo-forms`、`focus-ring`、`popup-blocker`、`permissions-policy` 過；真的視窗的 `demo-forms`、`focus-ring` 也過。真的視窗的 `audio` 會出聲，留給人聽。
+- `test.py boundary` 84 個情境和 `--explore 20` 都照預期；`test.py browser fuzz` 四個各 5 分鐘，沒有找到問題（它的 `Cargo.lock` 跟上了 `media_base`）。
+- **還沒做的**：用耳朵聽人聲和音樂在其他速度的聲音（第 31 條）。
