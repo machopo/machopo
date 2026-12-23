@@ -778,6 +778,10 @@ impl DataSource for Kept {
         self.0.read(position, buffer)
     }
 
+    fn available(&self, position: u64) -> u64 {
+        position
+    }
+
     fn byte_len(&self) -> Option<u64> {
         self.0.byte_len()
     }
@@ -882,6 +886,10 @@ impl DataSource for Turn {
     fn read(&self, position: u64, buffer: &mut [u8]) -> Result<usize, ReadError> {
         self.2.send(self.1).unwrap();
         self.0.read(position, buffer)
+    }
+
+    fn available(&self, position: u64) -> u64 {
+        position
     }
 
     fn byte_len(&self) -> Option<u64> {

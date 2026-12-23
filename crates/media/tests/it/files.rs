@@ -1,10 +1,11 @@
 //! Files for the tests, and what they are decoded to.
 
+use std::ops::AddAssign;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-use media::{AudioTrack, DataSource, Error, ReadError};
+use media::{AudioDecoder, AudioTrack, DataSource, Demuxer, Error, ReadError, Sought};
 
 pub(crate) fn data(name: &str) -> Vec<u8> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -21,7 +22,13 @@ pub(crate) struct File {
     pub(crate) says_len: bool,
     /// Where it breaks off.
     pub(crate) fails: Option<(u64, ReadError)>,
+    /// How many of its bytes are there without waiting.
+    pub(crate) come: u64,
+    /// Only what follows is asked for: nothing is left out, or read twice.
+    pub(crate) in_order: bool,
     next: AtomicU64,
+    /// How many bytes were read.
+    pub(crate) read: Mutex<u64>,
 }
 
 impl File {
@@ -31,14 +38,19 @@ impl File {
             piece: usize::MAX,
             says_len: true,
             fails: None,
+            come: 0,
+            in_order: true,
             next: AtomicU64::new(0),
+            read: Mutex::new(0),
         }
     }
 }
 
 impl DataSource for File {
     fn read(&self, position: u64, buffer: &mut [u8]) -> Result<usize, ReadError> {
-        assert_eq!(position, self.next.load(Ordering::Relaxed), "out of order");
+        if self.in_order {
+            assert_eq!(position, self.next.load(Ordering::Relaxed), "out of order");
+        }
         assert!(!buffer.is_empty());
         let mut most = buffer.len().min(self.piece);
         if let Some((at, error)) = self.fails {
@@ -51,7 +63,12 @@ impl DataSource for File {
         let read = most.min(rest.len());
         buffer[..read].copy_from_slice(&rest[..read]);
         self.next.store(position + read as u64, Ordering::Relaxed);
+        self.read.lock().unwrap().add_assign(read as u64);
         Ok(read)
+    }
+
+    fn available(&self, position: u64) -> u64 {
+        position.max(self.come)
     }
 
     fn byte_len(&self) -> Option<u64> {
@@ -114,6 +131,50 @@ pub(crate) fn decode(file: File) -> Result<Decoded, Error> {
         }
     }
     Ok(decoded)
+}
+
+/// A file that is played from here and there.
+pub(crate) struct Seeking {
+    pub(crate) demuxer: Box<dyn Demuxer>,
+    decoder: Box<dyn AudioDecoder>,
+}
+
+impl Seeking {
+    pub(crate) fn new(file: File) -> Self {
+        let demuxer = media::open(Arc::new(file)).unwrap();
+        let decoder = media::audio_decoder(demuxer.audio().config).unwrap();
+        Self { demuxer, decoder }
+    }
+
+    /// It finds frame `to`, and what is decoded there is what `all` has.
+    pub(crate) fn assert_found(&mut self, what: &str, to: u64, all: &Decoded) {
+        let what = format!("{what}, frame {to}");
+        assert_eq!(self.demuxer.seek(to), Ok(Sought::Exactly), "{what}");
+        self.decoder.reset();
+        assert_eq!(self.decoder.receive(), Ok(None));
+        let channels = usize::from(all.track.config.channels);
+        let mut next = to as usize;
+        while next < (to as usize + 6_000).min(all.frames()) {
+            let packet = self.demuxer.next_packet().unwrap().expect(&what);
+            self.decoder.send(&packet).unwrap();
+            while let Some(buffer) = self.decoder.receive().unwrap() {
+                let start = buffer.start as usize;
+                let end = start + buffer.samples.len() / channels;
+                if end <= next {
+                    continue;
+                }
+                assert!(start <= next, "{what}: {start} after {next}");
+                let found = &buffer.samples[(next - start) * channels..];
+                let expected = &all.samples[next * channels..end * channels];
+                assert!(found == expected, "{what}: other sound at {next}");
+                next = end;
+            }
+        }
+        // Something that is left, for the next one to be without.
+        if let Some(packet) = self.demuxer.next_packet().unwrap() {
+            self.decoder.send(&packet).unwrap();
+        }
+    }
 }
 
 pub(crate) fn chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {

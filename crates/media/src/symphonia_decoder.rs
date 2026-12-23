@@ -107,4 +107,9 @@ impl AudioDecoder for SymphoniaDecoder {
     fn receive(&mut self) -> Result<Option<AudioBuffer>, Error> {
         Ok(self.decoded.take())
     }
+
+    fn reset(&mut self) {
+        self.decoder.reset();
+        self.decoded = None;
+    }
 }

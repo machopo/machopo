@@ -77,6 +77,16 @@ pub struct AudioBuffer {
     pub samples: Vec<f32>,
 }
 
+/// How well a [`Demuxer`] found a moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sought {
+    Exactly,
+    /// It is about there: the file doesn't say where its moments are. What
+    /// follows has its times counted from there, and what is sought from now on
+    /// is found by them as long as it was gone through since.
+    About,
+}
+
 /// Takes a file apart (Chromium's `media::Demuxer`).
 pub trait Demuxer: Send {
     /// The track that is played.
@@ -85,6 +95,11 @@ pub trait Demuxer: Send {
     /// The track's next packet; none at its end. A file that is cut short ends
     /// where it is cut. After an error there is nothing more.
     fn next_packet(&mut self) -> Result<Option<Packet>, Error>;
+
+    /// The next packet is one so far before frame `to` that a decoder that was
+    /// [reset](AudioDecoder::reset) has all from `to` on as it is. If the track
+    /// ends before that, there may be some of its end, or none.
+    fn seek(&mut self, to: u64) -> Result<Sought, Error>;
 }
 
 /// Decodes a track (Chromium's `media::AudioDecoder`).
@@ -96,4 +111,7 @@ pub trait AudioDecoder: Send {
     /// What there is of the packets so far, without the frames that aren't
     /// played: a buffer at a time, until there is none.
     fn receive(&mut self) -> Result<Option<AudioBuffer>, Error>;
+
+    /// What it was sent is forgotten: the next packet is from elsewhere.
+    fn reset(&mut self);
 }

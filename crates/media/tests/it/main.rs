@@ -11,6 +11,8 @@
 mod broken;
 mod files;
 mod mp3;
+mod mp3_frames;
+mod mp3_seek;
 mod player;
 mod speaker;
 mod wav;

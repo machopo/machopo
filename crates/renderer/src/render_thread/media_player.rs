@@ -655,6 +655,15 @@ impl DataSource for Download {
         }
     }
 
+    fn available(&self, position: u64) -> u64 {
+        let state = self.lock();
+        if (state.read..state.come).contains(&position) {
+            state.come
+        } else {
+            position
+        }
+    }
+
     fn byte_len(&self) -> Option<u64> {
         self.lock().len
     }
@@ -1162,7 +1171,10 @@ mod tests {
         let main = Main::new();
         let (mut producer, download) = download(&main, b"abc".to_vec(), None);
         assert_eq!(download.byte_len(), None);
+        assert_eq!(download.available(0), 3);
         assert_eq!(read(&download, 0, 2), Ok(b"ab".to_vec()));
+        // What was read is gone.
+        assert_eq!([0, 2, 3, 9].map(|at| download.available(at)), [0, 3, 3, 9]);
         assert_eq!(read(&download, 2, 2), Ok(b"c".to_vec()));
         let more = std::thread::scope(|scope| {
             let more = scope.spawn(|| read(&download, 3, 2));

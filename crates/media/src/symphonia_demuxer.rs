@@ -1,6 +1,5 @@
 //! Files taken apart by Symphonia.
 
-use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, OnceLock};
 
@@ -8,38 +7,33 @@ use protocol::audio::MAX_CHANNELS;
 use symphonia::core::codecs::CodecParameters;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatReader, TrackType};
+use symphonia::core::formats::{FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
-use symphonia::core::units::TimeBase;
+use symphonia::core::units::{TimeBase, Timestamp};
 
-use crate::audio::{AudioConfig, AudioTrack, Demuxer, Packet};
+use crate::audio::{AudioConfig, AudioTrack, Demuxer, Packet, Sought};
+use crate::bytes::Bytes;
 use crate::symphonia_decoder::codec_of;
-use crate::{DataSource, Error, ReadError, or_malformed};
-
-/// The packets a track's length is guessed by, if the file doesn't say it.
-const GUESSED_BY: usize = 16;
+use crate::{Error, ReadError, or_malformed};
 
 pub(crate) struct SymphoniaDemuxer {
     reader: Box<dyn FormatReader>,
     failure: Failure,
     audio: AudioTrack,
     track: u32,
-    /// Packets that have been read and not given yet.
-    read: VecDeque<Packet>,
 }
 
 impl SymphoniaDemuxer {
-    pub(crate) fn open(source: Arc<dyn DataSource>) -> Result<Self, Error> {
-        let (start, head) = skip_id3(&*source).map_err(Error::Read)?;
-        let bytes = source.byte_len().map(|len| len.saturating_sub(start));
+    /// Of the file that `bytes` has from `start` on.
+    pub(crate) fn open(bytes: Bytes, start: u64) -> Result<Self, Error> {
         let failure = Failure::default();
         let stream = Stream {
-            source,
-            head,
-            position: start,
-            len: bytes,
+            bytes,
+            start,
+            position: 0,
             failure: failure.clone(),
         };
+        let len = stream.byte_len();
         let reader = symphonia::default::get_probe()
             .probe(
                 &Hint::new(),
@@ -72,51 +66,24 @@ impl SymphoniaDemuxer {
         if track.time_base != TimeBase::try_from_recip(config.sample_rate) {
             return Err(Error::NotSupported);
         }
-        let frames = track.num_frames;
-        let track = track.id;
-
-        let mut demuxer = Self {
-            reader,
+        // One that doesn't say has as many as there is room for.
+        let size = config
+            .codec
+            .bytes_per_sample()
+            .map(|sample| sample.saturating_mul(u64::from(config.channels)));
+        let room = len.zip(size).and_then(|(len, size)| len.checked_div(size));
+        Ok(Self {
             failure,
-            audio: AudioTrack { config, frames },
-            track,
-            read: VecDeque::new(),
-        };
-        if frames.is_none()
-            && let Some(bytes) = bytes
-        {
-            demuxer.audio.frames = demuxer.guess_frames(bytes)?;
-        }
-        Ok(demuxer)
+            audio: AudioTrack {
+                config,
+                frames: track.num_frames.or(room),
+            },
+            track: track.id,
+            reader,
+        })
     }
 
-    /// How many frames `bytes` have, if the rest is like the first packets: an
-    /// MP3 file that doesn't say it is seldom of a changing bit rate.
-    fn guess_frames(&mut self, bytes: u64) -> Result<Option<u64>, Error> {
-        let config = self.audio.config;
-        if let Some(sample) = config.codec.bytes_per_sample() {
-            let frame = sample.saturating_mul(u64::from(config.channels));
-            return Ok(bytes.checked_div(frame));
-        }
-        let mut frames = 0_u64;
-        let mut size = 0_u64;
-        while self.read.len() < GUESSED_BY {
-            let Some((packet, lasts)) = self.read_packet()? else {
-                // That was all of it.
-                return Ok(Some(frames));
-            };
-            frames = frames.saturating_add(lasts);
-            size = size.saturating_add(packet.data.len().try_into().unwrap_or(u64::MAX));
-            self.read.push_back(packet);
-        }
-        Ok((u128::from(bytes))
-            .checked_mul(u128::from(frames))
-            .and_then(|product| product.checked_div(u128::from(size)))
-            .and_then(|frames| u64::try_from(frames).ok()))
-    }
-
-    /// The next packet of the file, and how many frames it is decoded to.
-    fn read_packet(&mut self) -> Result<Option<(Packet, u64)>, Error> {
+    fn read_packet(&mut self) -> Result<Option<Packet>, Error> {
         loop {
             let packet = match self.reader.next_packet() {
                 Ok(Some(packet)) => packet,
@@ -136,17 +103,26 @@ impl SymphoniaDemuxer {
             };
             let skip_start = frames(packet.trim_start);
             let start = packet.pts.get().saturating_add(i64::from(skip_start));
-            return Ok(Some((
-                Packet {
-                    data: packet.data,
-                    // One that is all before the start plays nothing.
-                    start: u64::try_from(start).unwrap_or(0),
-                    skip_start,
-                    skip_end: frames(packet.trim_end),
-                },
-                packet.dur.get(),
-            )));
+            return Ok(Some(Packet {
+                data: packet.data,
+                // One that is all before the start plays nothing.
+                start: u64::try_from(start).unwrap_or(0),
+                skip_start,
+                skip_end: frames(packet.trim_end),
+            }));
         }
+    }
+
+    fn go_to(&mut self, frame: u64) -> Result<Sought, Error> {
+        let frame = frame.min(self.audio.frames.unwrap_or(u64::MAX));
+        let to = SeekTo::Timestamp {
+            ts: Timestamp::new(i64::try_from(frame).unwrap_or(i64::MAX)),
+            track_id: self.track,
+        };
+        self.reader
+            .seek(SeekMode::Accurate, to)
+            .map_err(|_| self.failure.or(Error::Malformed))?;
+        Ok(Sought::Exactly)
     }
 }
 
@@ -156,11 +132,11 @@ impl Demuxer for SymphoniaDemuxer {
     }
 
     fn next_packet(&mut self) -> Result<Option<Packet>, Error> {
-        if let Some(packet) = self.read.pop_front() {
-            return Ok(Some(packet));
-        }
-        let packet = or_malformed(|| self.read_packet())?;
-        Ok(packet.map(|(packet, _)| packet))
+        or_malformed(|| self.read_packet())
+    }
+
+    fn seek(&mut self, to: u64) -> Result<Sought, Error> {
+        or_malformed(|| self.go_to(to))
     }
 }
 
@@ -175,64 +151,11 @@ impl Failure {
     }
 }
 
-const ID3_HEADER: usize = 10;
-
-/// Reads past the ID3v2 tags at the start of `source`: titles and pictures,
-/// which nothing here has a use for, so nothing is to go wrong in them either.
-/// Where they end, and what was read from there on.
-fn skip_id3(source: &dyn DataSource) -> Result<(u64, Vec<u8>), ReadError> {
-    let mut start = 0_u64;
-    loop {
-        let mut head = [0; ID3_HEADER];
-        let mut filled = 0;
-        while let Some(rest) = head.get_mut(filled..).filter(|rest| !rest.is_empty()) {
-            let position = start.saturating_add(filled as u64);
-            match source.read(position, rest)? {
-                0 => break,
-                read => filled = filled.saturating_add(read),
-            }
-        }
-        let Some(mut left) = id3_len(&head).filter(|_| filled == ID3_HEADER) else {
-            return Ok((start, head.get(..filled).unwrap_or_default().to_vec()));
-        };
-        start = start.saturating_add(ID3_HEADER as u64);
-        let mut skipped = vec![0; 16 * 1024];
-        while left > 0 {
-            let most = usize::try_from(left).map_or(skipped.len(), |left| left.min(skipped.len()));
-            match source.read(start, skipped.get_mut(..most).unwrap_or_default())? {
-                0 => return Ok((start, Vec::new())),
-                read => {
-                    start = start.saturating_add(read as u64);
-                    left = left.saturating_sub(read as u64);
-                }
-            }
-        }
-    }
-}
-
-/// How long the ID3v2 tag that starts with `head` is after it, if it is one.
-fn id3_len(head: &[u8; ID3_HEADER]) -> Option<u64> {
-    let [b'I', b'D', b'3', major, minor, flags, size @ ..] = *head else {
-        return None;
-    };
-    // The bytes that no tag has there.
-    if major == 0xff || minor == 0xff || size.iter().any(|byte| *byte >= 0x80) {
-        return None;
-    }
-    let size = size
-        .iter()
-        .fold(0_u64, |size, byte| size << 7 | u64::from(*byte));
-    let footer = if flags & 0x10 != 0 { ID3_HEADER } else { 0 };
-    Some(size.saturating_add(footer as u64))
-}
-
-/// A source, as Symphonia reads one: from the start of the file's sound on.
+/// A file, as Symphonia reads one: from `start` on.
 struct Stream {
-    source: Arc<dyn DataSource>,
-    /// What was read of it already.
-    head: Vec<u8>,
+    bytes: Bytes,
+    start: u64,
     position: u64,
-    len: Option<u64>,
     failure: Failure,
 }
 
@@ -241,37 +164,40 @@ impl io::Read for Stream {
         if buffer.is_empty() {
             return Ok(0);
         }
-        let read = if self.head.is_empty() {
-            self.source.read(self.position, buffer).map_err(|error| {
-                let _: &ReadError = self.failure.0.get_or_init(|| error);
-                // Not `Interrupted` for an abort: that is tried again.
-                io::Error::from(io::ErrorKind::Other)
-            })?
-        } else {
-            let read = self.head.len().min(buffer.len());
-            for (to, from) in buffer.iter_mut().zip(self.head.drain(..read)) {
-                *to = from;
-            }
-            read
-        };
+        let position = self.start.saturating_add(self.position);
+        let found = self.bytes.some_at(position).map_err(|error| {
+            let _: &ReadError = self.failure.0.get_or_init(|| error);
+            // Not `Interrupted` for an abort: that is tried again.
+            io::Error::from(io::ErrorKind::Other)
+        })?;
+        let read = found.len().min(buffer.len());
+        for (to, from) in buffer.iter_mut().zip(found) {
+            *to = *from;
+        }
         self.position = self.position.saturating_add(read as u64);
         Ok(read)
     }
 }
 
 impl io::Seek for Stream {
-    fn seek(&mut self, _: io::SeekFrom) -> io::Result<u64> {
-        Err(io::ErrorKind::Unsupported.into())
+    fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
+        let position = match to {
+            io::SeekFrom::Start(position) => Some(position),
+            io::SeekFrom::Current(by) => self.position.checked_add_signed(by),
+            io::SeekFrom::End(by) => self.byte_len().and_then(|end| end.checked_add_signed(by)),
+        };
+        self.position = position.ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(self.position)
     }
 }
 
 impl MediaSource for Stream {
-    /// It would look for more at the file's end first, if it were.
     fn is_seekable(&self) -> bool {
-        false
+        true
     }
 
     fn byte_len(&self) -> Option<u64> {
-        self.len
+        let len = self.bytes.source().byte_len()?;
+        Some(len.saturating_sub(self.start))
     }
 }

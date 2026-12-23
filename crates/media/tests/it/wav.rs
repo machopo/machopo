@@ -1,6 +1,8 @@
-use media::{AudioCodec, Error};
+use std::sync::Arc;
 
-use crate::files::{File, chunk, decode, format, riff, s16};
+use media::{AudioCodec, Error, Sought};
+
+use crate::files::{File, Seeking, chunk, counting, decode, format, riff, s16};
 
 /// A format as what has more than two channels is to have it, with which
 /// speakers they are for, and what the samples are.
@@ -219,4 +221,50 @@ fn what_there_is_no_playing_of() {
         let result = decode(File::new(wav));
         assert_eq!(result.err(), Some(Error::NotSupported), "{what}");
     }
+}
+
+#[test]
+fn any_moment_is_found() {
+    let wav = counting(44_100, 30_000);
+    let all = decode(File::new(wav.clone())).unwrap();
+    // Longer than what Symphonia looks through for what a file is.
+    let mut tag = b"ID3\x04\0\0\x01\0\0\0".to_vec();
+    tag.resize(tag.len() + (1 << 21), 0xff);
+    let tagged = [tag.clone(), wav.clone()].concat();
+    let unknown = [tag, of_unknown_length(wav.clone())].concat();
+    let opened = media::open(Arc::new(File::new(unknown))).unwrap();
+    assert_eq!(opened.audio().frames, Some(30_022));
+    for (what, bytes, says_len) in [
+        ("as it is", wav.clone(), true),
+        ("after a tag", tagged, true),
+        ("one of no known length", wav.clone(), false),
+        (
+            "one that doesn't say its length",
+            of_unknown_length(wav),
+            true,
+        ),
+    ] {
+        let mut file = File::new(bytes);
+        (file.in_order, file.says_len) = (false, says_len);
+        let mut seeking = Seeking::new(file);
+        for to in [20_000, 0, 29_999, 1, 12_345, 1_152, 28_000] {
+            seeking.assert_found(what, to, &all);
+        }
+        for after in [30_000, 1 << 40, u64::MAX] {
+            assert_eq!(seeking.demuxer.seek(after), Ok(Sought::Exactly), "{what}");
+            let rest = std::iter::from_fn(|| seeking.demuxer.next_packet().unwrap());
+            assert!(rest.count() <= 1, "{what}, {after}");
+        }
+        seeking.assert_found(what, 5_000, &all);
+    }
+}
+
+#[test]
+fn it_is_opened_without_a_look_at_its_end() {
+    let wav = counting(44_100, 200_000);
+    let source = Arc::new(File::new(wav));
+    let mut demuxer = media::open(Arc::clone(&source) as _).unwrap();
+    assert!(demuxer.next_packet().unwrap().is_some());
+    let read = *source.read.lock().unwrap();
+    assert!(read < 100_000, "{read}");
 }

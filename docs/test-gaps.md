@@ -777,4 +777,5 @@
 - `site` 的 `csp.rs` 的 `self_allows` 在 `'self'` 沒有 scheme 時一律不合的提早回傳：拿掉時看不出。沒有 scheme 的 `'self'`（opaque origin 的、超過上限的）也沒有 host 和 port，後面要 URL 的 host 是空的（`file:` 和不是 special 的 scheme），又要 URL 是 `https`、`wss`（一定有 host）或 `'self'` 是 `http`，都不成立。留著是把「沒有 `'self'` 什麼都不合」寫明，不靠後面的條件剛好不成立；`SelfSource` 的「沒有」改成留著 host 時不再等價。
 - `viz_platform` 的 `dmabuf_host.rs` 的 `check_buffer` 拒絕沒有 plane 的 buffer（`planes.is_empty()`）：拿掉時看不出。沒有 plane 時第一個 plane 的結尾算不出來（`planes.first()` 是 `None`），下一個檢查照樣拒絕，只是錯誤的說明不同。留著是讓 log 說得出是哪裡不對。
 - `audio` 的 `mixer.rs` 的 `is_playing` 把在等名額的 stream 也算進去：看不出。名額滿了才會等，那時一定有別的 stream 在播；一有空位，同一步裡 `ask` 就先給它。
-- `media` 的 `symphonia_demuxer.rs` 的 `read_packet` 算一包從第幾個 frame 開始播時，加上開頭不播的那些：看不出。MP3 的編碼器補的都在 0 之前，不加時是負的，照樣當成 0；WAV 沒有。留著是因為開頭不播的可以在別的位置（拖曳之後）。
+- `media` 的 `symphonia_demuxer.rs` 的 `read_packet` 算一包從第幾個 frame 開始播時，加上開頭不播的那些：看不出，它拆的只有 WAV，沒有這種。留著是因為 Symphonia 的 packet 說的時間是連那些一起算的，別的格式會有。
+- `media` 的 `mp3_demuxer.rs` 的 `seek` 把要找的位置加上編碼器在開頭補的那段：看不出。不加時只是早一點點開始（多半 25 ms），往前多讀的一秒照樣夠解碼器用。留著是因為兩邊的位置本來就差那麼多。

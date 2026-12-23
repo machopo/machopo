@@ -22,8 +22,8 @@
 | 2f autoplay：規則、Permissions Policy、同一個網站換頁、`--autoplay-policy` | 完成 | 2026-12-23 |
 | 2g WPT、情境、整段的檢查 | 完成 | 2026-12-23 |
 | 3a ORB 記住媒體的網址，從中間要才放行 | 完成 | 2026-12-23 |
-| 3b `media`：自己拆 MP3，和 Symphonia 逐個 packet 比對 | | |
-| 3c `media`：拖曳（拆檔案的跳、player 的跳）；FLAC、Ogg Vorbis | | |
+| 3b `media`：自己拆 MP3，和 Symphonia 逐個 packet 比對；拆檔案的跳 | 完成 | 2026-12-23 |
+| 3c `media`：player 的跳；FLAC、Ogg Vorbis | | |
 | 3d 請求：快取、停下來和用 `Range` 接下去、同一個檔案的檢查 | | |
 | 3e 元素：`currentTime`、`fastSeek()`、`seekable`、`buffered`、`seeking` 和 `seeked` | | |
 | 3f `loop`，無縫 | | |
@@ -39,6 +39,7 @@
 | Browser：接上 renderer、它結束、壞的請求、名額、要第二次 | `cargo test -p browser --lib -- audio_service sound a_renderer_in_this_process_plays a_renderer_there_is budgets` |
 | 真的 renderer process 播的聲音從 Browser 的裝置出來 | `cargo test -p browser --test it audio_output` |
 | 拆檔案和解碼：和 `ffmpeg` 解出來的一樣、長度、標籤、一次只來一點、斷線、壞的檔案、`canPlayType` 的表 | `cargo test -p media` |
+| MP3：和 Symphonia 拆的一樣；拖曳到讀過的地方是準的，沒讀過的估得多準；WAV 的拖曳 | `cargo test -p media --test it -- mp3 wav broken`；`cargo test -p media --lib` |
 | player：播、暫停、接著播、聲音不夠時等、播完、沒有人聽得到、排隊和上限、關掉時全部放手 | `cargo test -p media --test it player`；`cargo test -p media --lib` |
 | 請求：`Sec-Fetch-Dest: audio`、不壓縮、轉址升級成 `https:`、問 `media-src`、網址裡的帳號密碼、DevTools 的類型 | `cargo test -p net -p site -p protocol`；`cargo test -p browser --lib -- credentials`；`cargo test -p renderer --lib -- network_agent` |
 | 元素：選來源、狀態、事件的順序、`play()` 的 promise、音量、離開文件、不被回收 | `cargo test -p dom --test it -- media`；`cargo test -p dom_api --test it -- media`；`cargo test -p dom_js --test it -- media_elements a_window_gone` |
@@ -519,3 +520,23 @@ server 說得比較少時，600 秒的固定位元率的 MP3（沒有 Xing），
 - 只有文件有這份紀錄，worker 沒有：worker 裡沒有媒體元素。文件換掉、frame 拿掉、分頁關掉時清掉。
 - **mutation test**：19 個，全部抓到：紀錄本身 7（滿了丟哪一個、再用到一次、`#` 之後的不算）、ORB 6（誰的都放行、都不放行、記轉過去之前的網址、圖片也記）、Browser 6（每個文件各一份、worker 沒有、不在了就清掉）。
 - **WPT**：`fetch/orb` 有 3 個檔案的預期結果過期，是第 2 段做出 `<audio>` 之後的事，那時漏了這個目錄：`<audio>` 的現在會過，換成停在 `<video>` 的。更新了。`fetch/corb` 照預期。
+
+### 3b 自己拆 MP3
+
+2026-12-23，Linux。`mp3_demuxer`、`mp3_frame`、`id3`、`bytes` 一共約 700 行（不算測試），比決定時估的 400 行多：多的是自己讀 VBRI、跳過 ID3、直接看檔案裡位元組的 `Bytes`。
+
+- `cargo test` 都過：`media`（11+80）、`renderer` 的 `media_player`（18）。
+- **和 Symphonia 從頭拆的比**：三種版本、各三種取樣率、一或兩個聲道、有沒有 checksum、14 種位元率、Xing、LAME、VBRI，每個 packet 的內容、時間、頭尾不播的都一樣；剪短的檔案也一樣。改壞的檔案（標頭改一個 bit、少幾個位元組、中間多一段別的）1,500 份，留下的好的 frame 每一份都不比它少，八成以上完全一樣，其他的差在壞掉之後怎麼找下一個。
+- **拖曳**：讀過的地方、已經下載好的地方，解出來的每個 sample 和從頭解的一樣。沒讀過的，用「第 3 段的決定之前量的」那些 10 分鐘的檔案，各拖 199 個位置，開始讀的地方差幾秒：
+
+  | 檔案 | 平均 | 最多 |
+  | --- | --- | --- |
+  | 固定位元率，沒有 Xing | 0.01 | 0.03 |
+  | 固定位元率，有 Xing | 0.4 到 0.6 | 1.8 到 2.0 |
+  | 變動位元率，有 Xing | 0.7 到 0.8 | 2.5 到 3.1 |
+  | 變動位元率，沒有 Xing（長度也是猜的） | 60 到 139 | 119 到 402 |
+
+  最後一種很少見（編碼器都會寫 Xing），三家也都不準；下載好的部分照樣是準的。10 分鐘的檔案都下載好時，拖到九成的地方要 0.6 到 1.6 ms。
+- Xing 的對照表是一百分之一的時間在檔案的 256 分之幾，取那一格的中間，差的比取開頭的約少一半。
+- 認不得的檔案不再進 Symphonia，它在 log 裡寫的「probe reached EOF」跟著不見。
+- **mutation test**：82 個，80 個抓到。剩下兩個：拖曳時沒有加上編碼器在開頭補的那段是等價的（記在 `docs/test-gaps.md`）；`seek` 裡接住 panic 的那一層要有拖曳時會讀檔案的格式才測得到，3c 加 FLAC 時補。

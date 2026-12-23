@@ -39,6 +39,10 @@ impl DataSource for Panics {
         self.0.read(position, buffer)
     }
 
+    fn available(&self, position: u64) -> u64 {
+        position
+    }
+
     fn byte_len(&self) -> Option<u64> {
         self.0.byte_len()
     }
@@ -48,18 +52,21 @@ impl DataSource for Panics {
 
 #[test]
 fn a_panic_is_an_error() {
-    let mut file = File::new(data("no-xing.mp3").repeat(60));
-    file.piece = 1_000;
-    let mut demuxer = media::open(Arc::new(Panics(file))).unwrap();
-    let mut packets = 0;
+    let mut wav = wav();
+    // It goes on for longer than it says.
+    wav[4..8].fill(0xff);
+    wav[40..44].fill(0xff);
+    wav.resize(200_000, 0);
+    let mut demuxer = media::open(Arc::new(Panics(File::new(wav)))).unwrap();
+    let mut read = 0;
     let end = loop {
         match demuxer.next_packet() {
-            Ok(Some(_)) => packets += 1,
+            Ok(Some(packet)) => read += packet.data.len(),
             end => break end,
         }
     };
     assert_eq!(end, Err(Error::Malformed));
-    assert!(packets > 300, "{packets}");
+    assert!(read > 60_000, "{read}");
 }
 
 #[test]
@@ -130,10 +137,34 @@ fn one_that_is_damaged_does_no_harm() {
                 let at = random(within);
                 damaged[at] = random(256) as u8;
             }
-            let mut file = File::new(damaged);
+            let mut file = File::new(damaged.clone());
             file.says_len = random(2) == 0;
+            let says_len = file.says_len;
             if let Ok(decoded) = decode(file) {
                 assert!(decoded.samples.len() < 1 << 24);
+            }
+            let mut file = File::new(damaged);
+            (file.says_len, file.in_order) = (says_len, false);
+            file.come = random(file.bytes.len() + 1) as u64;
+            let Ok(mut demuxer) = media::open(Arc::new(file)) else {
+                continue;
+            };
+            let mut decoder = media::audio_decoder(demuxer.audio().config).unwrap();
+            for _ in 0..4 {
+                let to = random(frames * 5 / 4) as u64;
+                if demuxer.seek(to).is_err() {
+                    break;
+                }
+                decoder.reset();
+                for _ in 0..5 {
+                    let Ok(Some(packet)) = demuxer.next_packet() else {
+                        break;
+                    };
+                    if decoder.send(&packet).is_err() {
+                        break;
+                    }
+                    while decoder.receive().unwrap().is_some() {}
+                }
             }
         }
     }

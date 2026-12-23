@@ -686,6 +686,10 @@ mod tests {
             Ok(read)
         }
 
+        fn available(&self, position: u64) -> u64 {
+            position
+        }
+
         fn byte_len(&self) -> Option<u64> {
             None
         }

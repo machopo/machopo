@@ -7,9 +7,12 @@
 pub trait DataSource: Send + Sync {
     /// The bytes from `position` on: at least one, waiting for it if it hasn't
     /// come, and at most as many as `buffer` holds. None (0) at the file's end.
-    /// It is asked for them in order, each read starting where the last ended.
     /// Once it has failed, it fails for good.
     fn read(&self, position: u64, buffer: &mut [u8]) -> Result<usize, ReadError>;
+
+    /// Where what has come from `position` on ends: up to there, a read doesn't
+    /// wait. `position` itself if there is nothing.
+    fn available(&self, position: u64) -> u64;
 
     /// How long the file is, if that is known before it has all come.
     fn byte_len(&self) -> Option<u64>;

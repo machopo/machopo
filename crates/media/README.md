@@ -16,7 +16,7 @@ player.pause();                                            // 丟掉 player 就�
 
 | 介面 | 做什麼 | 誰實作 |
 | --- | --- | --- |
-| `DataSource` | 給位元組，還沒來就等；`abort` 讓等著的人馬上拿到錯誤 | 讀回應的那一邊 |
+| `DataSource` | 給檔案裡任何位置的位元組，還沒來就等；`available` 說從一個位置起不用等的到哪裡；`abort` 讓等著的人馬上拿到錯誤 | 讀回應的那一邊 |
 | `AudioSinkFactory`、`AudioSink` | 出聲音：播、暫停、清掉、音量 | `renderer` 的 `AudioOutput`、`AudioStream` |
 | `PlayerClient` | 聽 player 說發生了什麼：長度、`Ready`（`readyState` 的後四級）、播完、錯誤 | 元素的那一邊。呼叫時 player 的鎖還拿著，所以不能回頭呼叫 player，排一個 task 就好 |
 
@@ -35,6 +35,7 @@ while let Some(packet) = demuxer.next_packet()? {
 }
 ```
 
+- **拖曳**：`demuxer.seek(frame)` 之後叫 `decoder.reset()`，接著的 packet 從那個位置之前一點開始，前面多的由用的人丟掉（MP3 的解碼器要先吃一段才會對）。回 `Sought::About` 的是估的：接下來的時間從估的位置算起。
 - **都會等**：資料還沒來時 `DataSource::read` 停在那裡，所以每個檔案在自己的 thread 上跑。要它放手時叫 `DataSource::abort`。
 - **時間都是 frame**：從聲音的開頭數，照檔案的取樣率。編碼器在前後多補的那些不算，解碼器會拿掉。
 - **`Error`**：`Read` 是資料來不了（不要了，或斷線），`NotSupported` 是播不了的檔案，`Malformed` 是壞掉的。出錯之後那個 demuxer 或 decoder 就不能再用。
@@ -52,13 +53,20 @@ while let Some(packet) = demuxer.next_packet()? {
 
 ## 拆和解怎麼運作
 
-- **`Demuxer` 和 `AudioDecoder` 是自己的介面**，Symphonia 是其中一種實作（`symphonia_demuxer`、`symphonia_decoder`）。同一種檔案可以換解碼器，也可以換拆檔案的。
+- **`Demuxer` 和 `AudioDecoder` 是自己的介面**：解碼的都是 Symphonia（`symphonia_decoder`），拆檔案的 WAV 是 Symphonia（`symphonia_demuxer`），MP3 是自己的（`mp3_demuxer`、`mp3_frame`）。同一種檔案可以換解碼器，也可以換拆檔案的。
+- **認檔案看開頭 4 個位元組**：認不得的當成 MP3，在前 64 KiB 找得到連續兩個同一種的 frame 才算（和 FFmpeg 一樣），找不到就是播不了的檔案。
+- **MP3 自己拆是為了拖曳**：檔案裡沒有寫時間，Symphonia 只會照比例跳，或從頭讀過去。
+  - 從頭讀過的部分（播過的，和拖曳時順著已經下載好的走過的）每一秒記一個位置，在裡面拖曳是準的。記滿 65,536 個時隔一個丟一個，之後每兩秒記一個。
+  - 沒讀過的用估的：開頭的 Xing 或 VBRI 有對照表就用它，沒有就照比例，從讀過的地方算到檔案的最後。估完之後從那裡讀過的也記著，往回拖時同一個時間是同一個聲音。
+  - 不知道檔案多長、也沒有對照表時沒得估，從讀過的地方一路讀過去。
+  - 開頭寫的大小和檔案差超過十六分之一時，它說的長度和對照表都不算：是接起來的好幾個檔案，或被剪掉了一段。
+- **`Bytes` 讓拆檔案的直接看檔案裡的位元組**：往前看一點再回來（64 KiB 以內）不會跟來源要第二次。
 - **壞掉的一包沒有聲音，後面的照播**，位置不變：`AudioBuffer::start` 會跳過那一段，由用的人補靜音。檔案被截斷時，播到斷掉的地方就結束。
 - **Symphonia 遇到壞檔案可能 panic**，所以呼叫它的地方都接住（`or_malformed`），當成檔案壞掉。
 - **來源壞了要自己記**（`Failure`）：打開檔案時，Symphonia 會把讀取的錯誤說成「認不得的格式」，原因要看我們記的。來源失敗一次之後就要一直失敗：Symphonia 會略過有些讀取的錯誤，再讀一次時才會發現。
-- **跟它說來源不能跳著讀**：能跳的話，它一打開就先去檔案的最後找標題，網路上的檔案要多一個請求。
-- **ID3v2 自己跳過**：裡面是標題和封面圖片，用不到；給 Symphonia 讀的話，圖片會整張留在記憶體，標籤太長時（超過 1 MB）也找不到後面的聲音。
-- **長度**：檔案有說就用它的。沒說時，PCM 用位元組數算；MP3 先讀 16 包，用平均的大小推（位元率一直變的檔案會不準）。伺服器沒說檔案多長時就不知道。
+- **Symphonia 讀標題的功能不要打開**（`symphonia` 的 `id3v1`、`ape` 這些 feature）：打開的話，它開每個檔案都先去最後面找，網路上的檔案要多一個請求。
+- **ID3v2 自己跳過**（`id3`）：裡面是標題和封面圖片，用不到；給 Symphonia 讀的話，圖片會整張留在記憶體，標籤太長時（超過 1 MB）也找不到後面的聲音。
+- **長度**：檔案有說就用它的。沒說時，PCM 用位元組數算；MP3 先看 16 個 frame，用平均的大小推（位元率一直變的檔案會不準）。伺服器沒說檔案多長時就不知道。
 
 ## `canPlayType` 的表
 
@@ -66,4 +74,4 @@ while let Some(packet) = demuxer.next_packet()? {
 
 ## 測試
 
-`cargo test -p media`。測試用的 MP3 和 `ffmpeg` 解出來的樣子在 `tests/data/`（怎麼做的見那裡的 README）；WAV 由測試自己組。`broken.rs` 把檔案剪短、改掉幾個位元組，確認不會 panic 也不會卡住。`player.rs` 用測試自己的喇叭和檔案（`speaker.rs`）：檔案的每個 sample 是它的編號，所以看拿到的聲音就知道是從哪裡來的；什麼時候聽得到由測試說，不用真的等。
+`cargo test -p media`。測試用的 MP3 和 `ffmpeg` 解出來的樣子在 `tests/data/`（怎麼做的見那裡的 README）；WAV 由測試自己組。`broken.rs` 把檔案剪短、改掉幾個位元組，確認不會 panic 也不會卡住，拖曳也是。`mp3_frames.rs` 自己做出每一種版本、位元率、聲道的 frame，逐個 packet 和 Symphonia 從頭拆的比；`mp3_seek.rs` 看拖曳之後的聲音和從頭解的是不是一樣，估的差多少。`player.rs` 用測試自己的喇叭和檔案（`speaker.rs`）：檔案的每個 sample 是它的編號，所以看拿到的聲音就知道是從哪裡來的；什麼時候聽得到由測試說，不用真的等。

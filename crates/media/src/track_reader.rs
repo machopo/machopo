@@ -112,7 +112,7 @@ fn open(source: Arc<dyn DataSource>) -> Result<(AudioTrack, TrackReader), Error>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::{AudioCodec, AudioConfig, Packet};
+    use crate::audio::{AudioCodec, AudioConfig, Packet, Sought};
 
     /// Buffers of one channel, whose samples are their frames' numbers: where
     /// each starts, and how many it has.
@@ -140,6 +140,10 @@ mod tests {
                 skip_end: 0,
             }))
         }
+
+        fn seek(&mut self, _: u64) -> Result<Sought, Error> {
+            Err(Error::NotSupported)
+        }
     }
 
     struct Numbers(Option<AudioBuffer>);
@@ -157,6 +161,8 @@ mod tests {
         fn receive(&mut self) -> Result<Option<AudioBuffer>, Error> {
             Ok(self.0.take())
         }
+
+        fn reset(&mut self) {}
     }
 
     fn read(buffers: Vec<(u64, usize)>) -> Vec<Vec<f32>> {

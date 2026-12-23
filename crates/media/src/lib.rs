@@ -30,10 +30,14 @@
 mod audio;
 mod audio_clock;
 mod audio_sink;
+mod bytes;
 mod data_source;
 mod decoded_audio;
+mod id3;
 mod media_threads;
 pub mod mime;
+mod mp3_demuxer;
+mod mp3_frame;
 mod player;
 mod symphonia_decoder;
 mod symphonia_demuxer;
@@ -42,10 +46,17 @@ mod track_reader;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
-pub use audio::{AudioBuffer, AudioCodec, AudioConfig, AudioDecoder, AudioTrack, Demuxer, Packet};
+pub use audio::{
+    AudioBuffer, AudioCodec, AudioConfig, AudioDecoder, AudioTrack, Demuxer, Packet, Sought,
+};
 pub use audio_sink::{AudioEvent, AudioSink, AudioSinkFactory, AudioSource, Rendered};
+use bytes::Bytes;
 pub use data_source::{DataSource, ReadError};
 pub use media_threads::{MAX_MEDIA_THREADS, MediaThreads};
+use mp3_demuxer::Mp3Demuxer;
+use symphonia_decoder::SymphoniaDecoder;
+use symphonia_demuxer::SymphoniaDemuxer;
+
 pub use player::{Player, PlayerClient, PlayerEvent, Preload, Ready};
 
 /// Why a file can't be played, or no further.
@@ -62,13 +73,19 @@ pub enum Error {
 /// Finds out what file `source` has, by what is in it, and reads as far as its
 /// first sound.
 pub fn open(source: Arc<dyn DataSource>) -> Result<Box<dyn Demuxer>, Error> {
-    let demuxer = or_malformed(|| symphonia_demuxer::SymphoniaDemuxer::open(source))?;
-    Ok(Box::new(demuxer))
+    let mut bytes = Bytes::new(source);
+    let start = id3::skip(&mut bytes).map_err(Error::Read)?;
+    Ok(match bytes.at(start, 4).map_err(Error::Read)? {
+        b"RIFF" => Box::new(or_malformed(|| SymphoniaDemuxer::open(bytes, start))?),
+        // It has nothing to know one by: whether it is one shows as its first
+        // frames are looked for.
+        _ => Box::new(Mp3Demuxer::open(bytes, start)?),
+    })
 }
 
 /// A decoder of tracks like `config`.
 pub fn audio_decoder(config: AudioConfig) -> Result<Box<dyn AudioDecoder>, Error> {
-    Ok(Box::new(symphonia_decoder::SymphoniaDecoder::new(config)?))
+    Ok(Box::new(SymphoniaDecoder::new(config)?))
 }
 
 /// Runs `call`, into code of others that reads what is in a file. One that is
