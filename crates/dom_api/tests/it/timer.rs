@@ -76,7 +76,7 @@ fn timers_through_the_windows_members() {
         &mut dom,
         &object,
         "setTimeout",
-        &[Arg::Callback(1), Arg::Number(50.0)],
+        &[Arg::Callback(1), Arg::Number(600_000.0)],
     ));
     let soon = id(call(
         &mut dom,
@@ -105,13 +105,15 @@ fn timers_through_the_windows_members() {
     assert_eq!(run(&mut dom, &window, start), 1);
     // The rest arguments' count, the tests' word; nested one level.
     assert_eq!(calls(&dom), [(2, 2, 1)]);
-    assert_eq!(run(&mut dom, &window, start + 20.0), 1);
+    // Long after the interval is due and long before the other, however long
+    // the machine took from one call to the next.
+    assert_eq!(run(&mut dom, &window, start + 300_000.0), 1);
     assert_eq!(calls(&dom), [(3, 0, 1)]);
     // `clearTimeout` clears the interval, `clearInterval` the timeout.
     call(&mut dom, &object, "clearTimeout", &[Arg::Number(interval)]).unwrap();
     call(&mut dom, &object, "clearInterval", &[Arg::Number(later)]).unwrap();
     call(&mut dom, &object, "clearTimeout", &[]).unwrap();
-    assert_eq!(run(&mut dom, &window, start + 1000.0), 0);
+    assert_eq!(run(&mut dom, &window, start + 1_200_000.0), 0);
     assert_eq!(
         dom_api::next_due(&dom.dom(), &dom::GlobalRoot::Window(window.clone())),
         None

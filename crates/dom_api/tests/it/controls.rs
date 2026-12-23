@@ -4,7 +4,8 @@
 //! release, on the element it went down on), Enter a button; a number's
 //! ↑ and ↓, a range's keys, a search field's Escape; a number's spin
 //! button held (its steps, its repeat by the window's native timer, the
-//! half the pointer is in, its release's commit) and a search field's
+//! half the pointer is in, its release's commit), a range's track and thumb
+//! pressed and dragged, and a search field's
 //! clear button; a menu list's keys, its popup asked for and closed with
 //! the user's pick, `showPicker()` and the user activation it needs.
 
@@ -297,6 +298,292 @@ fn a_numbers_and_a_ranges_keys() {
     key(&mut page, true, "Home", "");
     key(&mut page, true, "PageUp", "");
     assert_eq!(value(&page, &range), "10");
+}
+
+/// A page of one range, 25 of 100, 129px long with a thumb 16px long from
+/// 40 on, which the pointer works; its track and its thumb.
+struct RangePage {
+    range: Rc<NodeRoot>,
+    track: NodeId,
+    thumb: NodeId,
+    /// After its node: a root goes before its heap.
+    page: Page,
+}
+
+const PRIMARY: MouseAction = MouseAction::Down {
+    button: MouseButton::Primary,
+    click_count: 1,
+};
+const RELEASE: MouseAction = MouseAction::Up {
+    button: MouseButton::Primary,
+    click_count: 1,
+};
+
+fn range_page() -> RangePage {
+    let mut page = controls_page(&["range"]);
+    let range = page.controls[0].clone();
+    let (track, thumb) = page.dom.mutate(|cx| {
+        let node = range.get(cx.gc);
+        cx.set_input_value(node, "25").unwrap();
+        let thumb = cx.slider_thumb(node).unwrap();
+        (cx.node_id(cx.parent(thumb).unwrap()), cx.node_id(thumb))
+    });
+    let mut page = RangePage {
+        range,
+        track,
+        thumb,
+        page,
+    };
+    page.lay_out(1.0);
+    page.page.events_and_order();
+    page
+}
+
+impl Page {
+    /// [`events`], those of the pointer's capture too.
+    fn events_and_order(&self) -> Vec<String> {
+        let mut log = self.dom.1.log.borrow_mut();
+        log.drain(..).map(|call| call.event_type).collect()
+    }
+}
+
+impl RangePage {
+    /// Its track from x 40, shown `scale` times as large.
+    fn lay_out(&mut self, scale: f32) {
+        let (track, thumb) = (self.track, self.thumb);
+        fake(&self.page.dom, |fake| {
+            let size = |width: f32| crate::geometry::block(0.0, 0.0, width, 16.0, [0.0; 4]);
+            fake.boxes.insert(track, size(129.0));
+            fake.boxes.insert(thumb, size(16.0));
+            let shown = RectF::new(40.0, 0.0, 129.0 * scale, 16.0 * scale);
+            fake.rects.insert(track, vec![shown]);
+        });
+    }
+
+    /// The pointer at `x` from the track's start.
+    fn pointer(&mut self, action: MouseAction, over: NodeId, x: f32) {
+        let point = PointF::new(40.0 + x, 5.0);
+        mouse(&mut self.page, action, over, point);
+    }
+
+    fn value(&self) -> String {
+        value(&self.page, &self.range)
+    }
+
+    fn events(&self) -> Vec<String> {
+        events(&self.page)
+    }
+
+    fn set(&mut self, name: &str, value: &str) {
+        self.page
+            .dom
+            .mutate(|cx| cx.set_attribute(self.range.get(cx.gc), name, value));
+    }
+}
+
+/// Half of the thumb's length, and how far it goes.
+const HALF: f32 = 8.0;
+const ROOM: f32 = 113.0;
+
+#[test]
+fn a_range_pressed_on_its_track() {
+    let mut range = range_page();
+    for (index, event_type) in ["focus", "gotpointercapture", "lostpointercapture"]
+        .into_iter()
+        .enumerate()
+    {
+        let document = range.page.document.clone();
+        listen(&mut range.page.dom, &document, event_type, index as u64 + 7);
+    }
+    // The thumb goes there before the range has the focus.
+    let track = range.track;
+    range.pointer(PRIMARY, track, HALF + 0.8 * ROOM);
+    assert_eq!(range.value(), "80");
+    assert_eq!(range.page.events_and_order(), ["input", "focus"]);
+    // And follows the pointer, whatever that is over.
+    let elsewhere = id(&range.page.dom, &range.page.document);
+    range.pointer(MouseAction::Move, elsewhere, HALF + 0.5 * ROOM);
+    assert_eq!(range.value(), "50");
+    range.pointer(MouseAction::Move, elsewhere, 1000.0);
+    assert_eq!(range.value(), "100");
+    // No event for the value it has.
+    range.pointer(MouseAction::Move, elsewhere, 1001.0);
+    range.pointer(MouseAction::Move, elsewhere, -1000.0);
+    assert_eq!(range.value(), "0");
+    let moves = ["gotpointercapture", "input", "input", "input"];
+    assert_eq!(range.page.events_and_order(), moves);
+    range.pointer(RELEASE, elsewhere, -1000.0);
+    let released = ["lostpointercapture", "mouseup", "change", "click"];
+    assert_eq!(range.page.events_and_order(), released);
+    // It doesn't any more.
+    range.pointer(MouseAction::Move, track, HALF + 0.5 * ROOM);
+    assert_eq!(range.value(), "0");
+}
+
+#[test]
+fn a_range_pressed_on_its_thumb() {
+    let mut range = range_page();
+    // Not in its middle: it stays until the pointer moves.
+    let thumb = range.thumb;
+    let off_middle = 0.25 * ROOM + 1.0;
+    range.pointer(PRIMARY, thumb, off_middle);
+    range.pointer(RELEASE, thumb, off_middle);
+    assert_eq!(range.value(), "25");
+    assert_eq!(range.events(), ["mouseup", "click"].map(shown));
+    range.pointer(PRIMARY, thumb, off_middle);
+    range.pointer(MouseAction::Move, thumb, HALF + 0.4 * ROOM);
+    assert_eq!(range.value(), "40");
+    // There and back is no change.
+    range.pointer(MouseAction::Move, thumb, HALF + 0.25 * ROOM);
+    range.pointer(RELEASE, thumb, HALF + 0.25 * ROOM);
+    assert_eq!(range.value(), "25");
+    let there_and_back = ["input", "input", "mouseup", "click"];
+    assert_eq!(range.events(), there_and_back.map(shown));
+}
+
+/// An event as [`events`] has it.
+fn shown(event_type: &str) -> String {
+    match event_type {
+        "click" => "click true".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+#[test]
+fn a_ranges_pointer_goes_by_its_steps_and_its_layout() {
+    let mut range = range_page();
+    let track = range.track;
+    let at = |range: &mut RangePage, x: f32| {
+        range.pointer(PRIMARY, track, x);
+        range.pointer(RELEASE, track, x);
+        range.value()
+    };
+    for (name, value) in [("min", "-10"), ("max", "10"), ("step", "4")] {
+        range.set(name, value);
+    }
+    // -10, -6, -2, 2, 6 and 10: 3 is nearest to 2.
+    assert_eq!(at(&mut range, HALF + 0.65 * ROOM), "2");
+    // Nearest to it still: no other value.
+    range.events();
+    assert_eq!(at(&mut range, HALF + 0.55 * ROOM), "2");
+    assert_eq!(range.events(), ["mouseup", "click"].map(shown));
+    range.set("step", "any");
+    assert_eq!(at(&mut range, HALF + 0.625 * ROOM), "2.5");
+    // Shown twice as large.
+    range.lay_out(2.0);
+    assert_eq!(at(&mut range, 2.0 * (HALF + 0.25 * ROOM)), "-5");
+    // From right to left.
+    range.lay_out(1.0);
+    let node = id(&range.page.dom, &range.range);
+    let mut style = computed_style::ComputedStyle::initial();
+    style.rare_inherited_mut().direction = computed_style::Direction::Rtl;
+    fake(&range.page.dom, |fake| {
+        fake.style_overrides.insert(node, style);
+    });
+    assert_eq!(at(&mut range, HALF + 0.25 * ROOM), "5");
+    range.set("step", "1");
+    press(&mut range.page, "ArrowLeft");
+    assert_eq!(range.value(), "6");
+    press(&mut range.page, "ArrowRight");
+    press(&mut range.page, "ArrowDown");
+    assert_eq!(range.value(), "4");
+    press(&mut range.page, "ArrowUp");
+    assert_eq!(range.value(), "5");
+}
+
+#[test]
+fn a_range_the_pointer_does_nothing_to() {
+    let mut range = range_page();
+    let (track, thumb) = (range.track, range.thumb);
+    // Another button.
+    let secondary = MouseAction::Down {
+        button: MouseButton::Secondary,
+        click_count: 1,
+    };
+    range.pointer(secondary, track, 100.0);
+    range.pointer(MouseAction::Move, track, 110.0);
+    let release = MouseAction::Up {
+        button: MouseButton::Secondary,
+        click_count: 1,
+    };
+    range.pointer(release, track, 110.0);
+    assert_eq!(range.value(), "25");
+    // A disabled one, which isn't clicked either.
+    range.set("disabled", "");
+    range.events();
+    for part in [track, thumb] {
+        range.pointer(PRIMARY, part, 100.0);
+        range.pointer(MouseAction::Move, part, 110.0);
+        range.pointer(RELEASE, part, 110.0);
+    }
+    assert_eq!(range.value(), "25");
+    assert_eq!(range.events(), ["mouseup", "mouseup"]);
+}
+
+#[test]
+fn a_ranges_thumb_let_go_of_before_the_release() {
+    let half = HALF + 0.5 * ROOM;
+    let held = || {
+        let mut range = range_page();
+        let track = range.track;
+        range.pointer(PRIMARY, track, half);
+        assert_eq!(range.events(), ["input"]);
+        range
+    };
+    let let_go = |mut range: RangePage| {
+        let track = range.track;
+        range.pointer(MouseAction::Move, track, 100.0);
+        assert_eq!(range.events(), ["change"]);
+        range.pointer(MouseAction::Move, track, 110.0);
+        assert_eq!(range.value(), "50");
+        assert_eq!(range.events(), Vec::<String>::new());
+        assert!(!range.page.dom.read(|cx| {
+            let thumb = cx.slider_thumb(range.range.get(cx.gc)).unwrap();
+            cx.has_pointer_capture(thumb, dom::MOUSE_POINTER_ID)
+        }));
+    };
+    // Disabled.
+    let mut range = held();
+    range.set("disabled", "");
+    let_go(range);
+    // The page gives the pointer to another element.
+    let mut range = held();
+    range.page.dom.mutate(|cx| {
+        let node = range.range.get(cx.gc);
+        cx.set_pointer_capture(node, dom::MOUSE_POINTER_ID).unwrap();
+    });
+    let_go(range);
+    // The release went to another window.
+    let mut range = held();
+    fake(&range.page.dom, |fake| fake.at = Some(range.track));
+    let input = MouseInput {
+        action: MouseAction::Move,
+        point: PointF::new(100.0, 5.0),
+        buttons: 0,
+        modifiers: 0,
+    };
+    let document = range.page.document.clone();
+    let handler = &mut range.page.handler;
+    with_host(&range.page.dom, |host| {
+        handler.handle_mouse(host, &document, &input)
+    });
+    assert_eq!(range.value(), "50");
+    assert_eq!(range.events(), ["change"]);
+    // The pointer left the page.
+    let mut range = held();
+    let document = range.page.document.clone();
+    let handler = &mut range.page.handler;
+    with_host(&range.page.dom, |host| handler.mouse_leave(host, &document));
+    assert_eq!(range.events(), ["change"]);
+    // Taken out by the page's `mousedown`: nothing to hold.
+    let mut range = range_page();
+    let track = range.track;
+    range
+        .page
+        .dom
+        .mutate(|cx| cx.remove(range.range.get(cx.gc)));
+    range.pointer(PRIMARY, track, half);
+    assert_eq!(range.value(), "25");
 }
 
 #[test]

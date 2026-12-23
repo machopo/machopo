@@ -147,6 +147,7 @@ mod select;
 mod selection;
 mod selection_modify;
 mod shadow_root;
+mod slider;
 mod slot;
 mod storage;
 mod storage_access;

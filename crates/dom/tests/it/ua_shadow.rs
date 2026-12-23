@@ -303,6 +303,9 @@ fn the_tree_follows_the_control() {
                 .map(|value| value.borrow().to_str().into_owned())
         };
         assert_eq!(ratio(thumb).as_deref(), Some("0.5"));
+        // By the attribute, while the value is still its.
+        cx.set_attribute(range, "value", "10");
+        assert_eq!(ratio(thumb).as_deref(), Some("0.1"));
         cx.set_input_value(range, "25").unwrap();
         assert_eq!(ratio(thumb).as_deref(), Some("0.25"));
         cx.set_attribute(range, "max", "50");

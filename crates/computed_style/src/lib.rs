@@ -2086,6 +2086,11 @@ impl WritingDirectionMode {
     pub fn is_ltr(self) -> bool {
         self.direction == Direction::Ltr
     }
+
+    /// Its inline direction goes against its axis: leftwards, or upwards.
+    pub fn is_flipped_inlines(self) -> bool {
+        self.is_ltr() == (self.writing_mode == WritingMode::SidewaysLr)
+    }
 }
 
 /// A canvas's `textBaseline`: which line of the text is at the `y` it is

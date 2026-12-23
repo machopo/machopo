@@ -263,6 +263,16 @@ impl<'gc> Cx<'_, 'gc> {
         ((value - range.min) / (range.max - range.min)).clamp(0.0, 1.0)
     }
 
+    /// A range's value `proportion` of the way from its minimum to its
+    /// maximum, aligned, as a string, if it isn't the one it has (Blink's
+    /// `StepRange::ValueFromProportion`): where its thumb was taken.
+    pub fn range_value_at(&self, element: NodeRef<'gc>, proportion: f64) -> Option<String> {
+        let range = StepRange::of(self, element);
+        let value = range.clamp(range.min + proportion * (range.max - range.min));
+        let current = number(&self.input_value(element).to_str());
+        (Some(value) != current).then(|| number_to_string(value))
+    }
+
     /// Whether `element` steps: a number or a range (HTML's `stepUp()` and
     /// `valueAsNumber` apply to it; the date and time types aren't yet).
     pub fn steps(&self, element: NodeRef<'gc>) -> bool {

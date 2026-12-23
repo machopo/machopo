@@ -99,10 +99,10 @@ fn clear_and_search<H: ScriptHost>(host: &mut H, field: &NodeRoot) {
 
 /// What `key` does on its `keydown` (nobody canceled it) in the focused
 /// `element`, if it is a form control that takes it: a number's ↑ and ↓
-/// step it unless it is read-only, then commit its change; a range's ↑
-/// and → go a step up, ↓ and ← down, PageUp and PageDown a tenth of the
-/// range, Home and End to the ends, `input` and `change` if the value
-/// changed; a search field's Escape, while it has a value, empties it and
+/// step it unless it is read-only, then commit its change; a range's
+/// arrows go a step up or down (`slider::arrow_key`), PageUp and PageDown
+/// a tenth of the range, Home and End to the ends, `input` and `change` if
+/// the value changed; a search field's Escape, while it has a value, empties it and
 /// fires `search`. Whether it took the key.
 pub(crate) fn keydown<H: ScriptHost>(host: &mut H, element: &NodeRoot, key: &str) -> bool {
     let (kind, mutable, disabled) = host.read(|cx| {
@@ -126,13 +126,18 @@ pub(crate) fn keydown<H: ScriptHost>(host: &mut H, element: &NodeRoot, key: &str
         }
         Some(InputKind::Range) if !disabled => {
             let key = match key {
-                "ArrowUp" | "ArrowRight" => RangeKey::Up,
-                "ArrowDown" | "ArrowLeft" => RangeKey::Down,
                 "PageUp" => RangeKey::PageUp,
                 "PageDown" => RangeKey::PageDown,
                 "Home" => RangeKey::Home,
                 "End" => RangeKey::End,
-                _ => return false,
+                _ => {
+                    let arrow =
+                        host.read(|cx| crate::slider::arrow_key(cx, element.get(cx.gc), key));
+                    let Some(arrow) = arrow else {
+                        return false;
+                    };
+                    arrow
+                }
             };
             let changed = host.mutate(|cx| {
                 let node = element.get(cx.gc);

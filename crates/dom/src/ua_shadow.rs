@@ -224,6 +224,19 @@ impl<'gc> Cx<'_, 'gc> {
         self.field_of_part(part, SPIN_BUTTON)
     }
 
+    /// The range `node` is, or whose UA shadow tree it is in, and its thumb.
+    pub fn slider_at(&self, node: NodeRef<'gc>) -> Option<(NodeRef<'gc>, NodeRef<'gc>)> {
+        let slider = |range| Some((range, self.slider_thumb(range)?));
+        slider(node).or_else(|| slider(self.shadow_host(self.containing_shadow_root(node)?)?))
+    }
+
+    /// `range`'s thumb, if it is a range and has its UA shadow tree.
+    pub fn slider_thumb(&self, range: NodeRef<'gc>) -> Option<NodeRef<'gc>> {
+        let root = self.user_agent_shadow_root(range)?;
+        let container = self.child_part(root, SLIDER_CONTAINER)?;
+        self.child_part(self.child_part(container, SLIDER_TRACK)?, SLIDER_THUMB)
+    }
+
     /// The search field whose clear button `part` is, if it is one.
     pub fn cancel_button_field(&self, part: NodeRef<'gc>) -> Option<NodeRef<'gc>> {
         self.field_of_part(part, CANCEL_BUTTON)
@@ -460,7 +473,7 @@ impl<'gc> Cx<'_, 'gc> {
         };
         match self.tree_in(root) {
             Some(Tree::Button) => self.sync_label(element, root),
-            Some(Tree::Slider) => self.sync_thumb(element, root),
+            Some(Tree::Slider) => self.sync_thumb(element),
             Some(tree @ (Tree::Field(_) | Tree::Area)) => self.sync_text(element, root, tree),
             Some(Tree::MenuList) => self.sync_menu_list(element, root),
             Some(Tree::OptGroup) => self.sync_optgroup_label(element, root),
@@ -565,14 +578,20 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// Gives the range's thumb its ratio, from the value (Blink's
     /// `SliderThumbElement::SetPositionFromValue`).
-    fn sync_thumb(&self, element: NodeRef<'gc>, root: NodeRef<'gc>) {
-        let thumb = self
-            .first_child(root)
-            .and_then(|container| self.first_child(container))
-            .and_then(|track| self.first_child(track))
-            .expect("the thumb");
+    fn sync_thumb(&self, element: NodeRef<'gc>) {
+        let thumb = self.slider_thumb(element).expect("the thumb");
         let ratio = self.range_ratio(element).to_string();
-        self.set_attribute_if_changed(thumb, "ratio", Some(&ratio));
+        let same = self
+            .attribute_value_ns(thumb, None, "ratio")
+            .is_some_and(|old| *old.to_owned().to_str() == *ratio);
+        if !same {
+            self.set_attribute(thumb, "ratio", &ratio);
+            // Where it is: its box, which has the ratio, built again
+            // (Blink's `SetNeedsLayoutAndFullPaintInvalidation`).
+            if self.is_connected(element) {
+                self.mark_layout(thumb, crate::LayoutTreeFlags::NEEDS_REATTACH);
+            }
+        }
     }
 
     /// Makes the inner editor hold `element`'s value, the placeholder

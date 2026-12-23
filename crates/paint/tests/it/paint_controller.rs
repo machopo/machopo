@@ -291,6 +291,23 @@ fn a_color_paints_that_box_again_and_nothing_else() {
     assert_eq!(painted.repainted().len(), 2);
 }
 
+/// A range's own look has its value's part, up to its thumb: another box's
+/// place.
+#[test]
+fn a_ranges_value_paints_its_track_again() {
+    let mut page = Page::of(page::Page::with(
+        "<input type=range id=range><input type=range id=other>",
+        page::ensure_shadow_trees,
+    ));
+    let (range, other) = (page.id("range"), page.id("other"));
+    let painted = page.change(|cx, document| {
+        cx.set_input_value(find(cx, document, "range"), "80")
+            .unwrap();
+    });
+    assert!(painted.repainted().contains(&Some(range)));
+    assert!(!painted.repainted().contains(&Some(other)));
+}
+
 #[test]
 fn a_box_that_grows_moves_those_after_it() {
     let mut page = Page::new(PAGE);

@@ -363,6 +363,28 @@ fn ranges() {
     assert_eq!(colors(&p, "disabled::-webkit-slider-thumb"), ["#cbcbcb"]);
 }
 
+/// Where text goes from right to left, so does a range: its thumb and its
+/// value's part are from its right end on.
+#[test]
+fn a_range_from_right_to_left() {
+    let p = paint(
+        "<style>input { margin: 0 }</style>
+         <div dir=rtl style='width: 129px'><input type=range value=25 id=quarter></div>",
+        Pointer::default(),
+    );
+    let rects: Vec<RectF> = ops(&p, "quarter")
+        .into_iter()
+        .filter_map(|op| match op {
+            PaintOp::DrawRRect { rrect, .. } => Some(rrect.rect),
+            _ => None,
+        })
+        .collect();
+    let (track, value) = (rects[0], rects[1]);
+    // Up to its thumb's middle: 16 / 2 + 25% of (129 − 16).
+    assert_eq!(value.width, 8.0 + 0.25 * (129.0 - 16.0));
+    assert_eq!(value.x + value.width, track.x + track.width);
+}
+
 /// A search field's clear button (a cross) while it has a value, a number
 /// field's spin button (two arrows): drawn in their boxes, transparent
 /// until the field has the pointer or the focus.

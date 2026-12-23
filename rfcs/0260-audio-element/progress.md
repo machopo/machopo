@@ -28,7 +28,7 @@
 | 3e 元素：`currentTime`、`fastSeek()`、`seekable`、`buffered`、`seeking` 和 `seeked` | 完成 | 2026-12-23 |
 | 3f `loop`，無縫 | 完成 | 2026-12-23 |
 | 3g WPT、情境、整段的檢查 | 完成 | 2026-12-23 |
-| 4a 滑桿：用滑鼠拖，三種方向 | 進行中 | |
+| 4a 滑桿：用滑鼠拖，由左到右和由右到左 | 完成 | 2026-12-23 |
 | 4b 改速度的聲音：WSOLA、重新取樣、時鐘 | | |
 | 4c `playbackRate`、`defaultPlaybackRate`、`preservesPitch`、`controls`、`controlsList` | | |
 | 4d 控制列 | | |
@@ -60,6 +60,7 @@
 | autoplay：這個 frame 和祖先的操作、`allow=autoplay`、剛開的視窗、同一個網站換頁、別的網站和網址列、`--autoplay-policy` | `cargo test -p dom --test it -- media`；`cargo test -p browser --test it -- autoplay`；`cargo test -p browser --lib -- a_user_acts_in users_acting a_page_is_held`；`cargo test -p shell --bin machopo -- when_pages`；`python3 scripts/test.py scenarios audio` |
 | `<audio>` 從伺服器的檔案到裝置：播完、請求的標頭、播不了的檔案、斷線、`<source>`、CSP、`blob:`、離開頁面 | `cargo test -p browser --test it -- audio_element`；`cargo test -p renderer --lib -- media_player media_elements_file` |
 | ORB：從中間要一個檔案，從頭看過的那個文件才放行 | `cargo test -p net -- orb media_urls`；`cargo test -p browser --lib -- media_urls the_middle_of` |
+| 滑桿：按、拖、放開、在外面放開、拖的時候被停用；由左到右和由右到左；事件的順序；方向鍵；把手和軌道跟著值動 | `cargo test -p dom_api -- controls slider`；`cargo test -p dom --test it ua_shadow`；`cargo test -p layout --test it a_ranges_thumb`；`cargo test -p paint --test it range`；`python3 scripts/test.py scenarios demo-forms`；`python3 scripts/test.py wpt pointerevents/` |
 | DevTools 看到的聲音的請求 | `cargo test -p shell --test it -- a_sound_files_request_is_told` |
 | 原型的四個條件 | `prototype/README.md` 的指令，三個平台 |
 | 混音、每一種聲道數、轉取樣率、暫停、拖曳、音量、答得太晚、名額、壞的請求 | `cargo test -p audio`；`cargo test -p protocol --lib audio` |
@@ -752,3 +753,16 @@ server 說得比較少時，600 秒的固定位元率的 MP3（沒有 Xing），
 - `cargo test --workspace` 9,562 個都過，跳過 3 個；clippy、`media`、`ipc`、`audio`、`protocol` 在 macOS 和 Windows 的 target 上的 clippy、`sanity.py` 的各項、情境 `audio`、`permissions-policy`、`popup-blocker` 都過。
 - WPT：和 3g 同樣的目錄，685 個檔案都照預期。
 - `test.py boundary` 84 個情境和 `--explore 20` 都照預期；`test.py browser fuzz` 五個各 5 分鐘沒有找到問題。
+
+### 4a 滑桿
+
+2026-12-23，Linux。
+
+- **直立的滑桿沒有做**：決定時說四個方向都做，開始做才發現 machopo 完全沒有 `writing-mode`，直立的滑桿排不出來。滑鼠的位置和方向鍵對每一種書寫方向都算好了，也有單元測試，等有了 `writing-mode` 就能用；第 29 條照這樣改了。
+- **和 Chrome 152 對照**（用 CDP 送一樣的滑鼠動作，記下頁面收到的事件）：順序一樣，兩處不同。`lostpointercapture` 在 machopo 排在 `mouseup` 前面，照規格；停用的滑桿在 Chrome 收不到 `mousedown`、`mouseup`，machopo 收得到，是原本就有的限制（`docs/limitations.md`）。
+- **找到兩個原本就有的錯**，拖的時候截圖才看出來：只有值變的時候，把手留在原來的地方（layout 不知道要重排），軌道的藍色部分也不重畫（paint 的快取沒有比它）。script 設 `value` 也一樣。兩個都修了，各有測試。
+- 停用的滑桿裡面的把手和軌道被點到時，原本還是會送 `click`，也改了。
+- **測試**：`computed_style`、`dom`、`dom_api`、`dom_js`、`layout`、`paint`、`style`、`renderer` 都過；這些 crate 的 clippy、`sanity.py` 的各項都過；情境 `demo-forms`、`audio` 過。
+- **WPT**：新加五個檔案。`pointerevent_range_input.html` 的 5 個 subtest 過 3 個，另外 2 個是直立的。`the-input-element`、`pointerevents`、`html/rendering/widgets`、`css-writing-modes/forms`、`css-ui` 共 404 個測試，只有 `html/rendering/widgets` 的 3 個和預期不同（`shadow-dom.html`、`input-text-overflow-ellipsis-focused.html` 是非預期的通過，`input-type-button-clip.html` 失敗）；用改動之前的程式跑，結果一樣，和滑桿無關。
+- **mutation test**：41 個都抓到。一開始沒抓到的：3 個補了測試（沒有空間可以拖、值對齊到 `step`、停用之後放掉指標），1 個弄壞的是多餘的檢查，拿掉了，1 個是弄壞的寫法本身沒有作用，改寫後抓到。
+- **`timers_through_the_windows_members` 不穩定**（`dom_api`，和滑桿無關）：它拿真的時間算兩次呼叫之間過了多久，機器忙的時候就超過。改成離現在很遠的時間，不再受影響。

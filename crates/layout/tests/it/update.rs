@@ -3023,6 +3023,39 @@ fn native_looks_follow_their_controls_states() {
     assert!(state(&page, "thumb").disabled);
 }
 
+/// A range's thumb is where its value is, however that changed, each time
+/// as built anew.
+#[test]
+fn a_ranges_thumb_follows_its_value() {
+    let mut page = Page::without_shadow_trees("<input type=range id=range>");
+    page.change(ensure_shadow_trees);
+    let thumb = page.dom.read(|cx| {
+        let range = find(cx, page.document.get(cx.gc), "range");
+        cx.node_id(cx.slider_thumb(range).expect("a thumb"))
+    });
+    // In its track.
+    fn offset_of(f: &BoxFragment, node: gfx::NodeId) -> Option<f32> {
+        f.children.iter().find_map(|c| {
+            let found = c.fragment.node == Some(node);
+            found
+                .then_some(c.offset.x)
+                .or_else(|| offset_of(&c.fragment, node))
+        })
+    }
+    let at = |page: &Page| offset_of(&page.view(), thumb).expect("the thumb's box");
+    assert_eq!(at(&page), 0.5 * 113.0);
+    // By the attribute, then by the value.
+    set(&mut page, "range", "value", "20");
+    assert_eq!(at(&page), 0.2 * 113.0);
+    page.change(|cx, document| {
+        cx.set_input_value(find(cx, document, "range"), "80")
+            .unwrap();
+    });
+    assert_eq!(at(&page), 0.8 * 113.0);
+    set(&mut page, "range", "max", "160");
+    assert_eq!(at(&page), 0.5 * 113.0);
+}
+
 /// A menu list follows its options: a longer label widens it, another
 /// selected option shows, `multiple` makes it a list box and back; each
 /// as built anew.

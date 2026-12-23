@@ -55,7 +55,10 @@ wait-text #step-note "Stepped: the number is 10, the slider 50, the search \"mac
 click #step-range
 key ArrowRight
 wait-text #step-note "Moved: the number is 10, the slider 60, the search \"machopo\"."
+# Its middle: its track now, not its thumb.
+click #step-range
+wait-text #step-note "Moved: the number is 10, the slider 50, the search \"machopo\"."
 click #step-search
 key Escape
-wait-text #step-note "Searched: the number is 10, the slider 60, the search \"\"."
+wait-text #step-note "Searched: the number is 10, the slider 50, the search \"\"."
 screenshot stepped

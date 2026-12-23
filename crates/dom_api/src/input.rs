@@ -18,6 +18,7 @@ use dom::{
 use elise::{Gc, Persistent};
 use gfx::PointF;
 
+use crate::slider::Slider;
 use crate::typed::ScriptHost;
 use crate::{ApiCx, dispatch};
 
@@ -227,6 +228,8 @@ struct FrameMouse {
     /// A number field and its spin button the primary button is holding
     /// (`controls`: its moves and release go to the press).
     spin: Option<(NodeRoot, NodeRoot)>,
+    /// A range whose thumb the primary button is holding.
+    slider: Option<Slider>,
     /// Active primary-button text-selection drag inside a text control
     /// (`editing`: its moves extend the selection and auto-scroll).
     text_drag: Option<crate::editing::TextControlDrag>,
@@ -302,6 +305,9 @@ impl EventHandler {
         let last = self.last_mouse.take();
         for index in (0..self.frames.len()).rev() {
             let left = self.frames[index].0.clone();
+            if let Some(slider) = self.frames[index].1.slider.take() {
+                crate::slider::released(host, &slider);
+            }
             let has_capture = host.read(|cx| {
                 let doc = left.get(cx.gc);
                 cx.has_pointer_capture_in(doc) || cx.has_lost_pointer_capture_in(doc)
@@ -1311,13 +1317,23 @@ impl FrameMouse {
             && fire_mouse(host, &mouse_target, event::MOUSEMOVE, &info, None)
             && input.buttons & 1 != 0
         {
-            // A list box's drag (the primary button held).
+            // A list box's drag (the primary button held), or a range's.
             crate::list_box::mouse_moved(host, &mouse_target);
+            if let Some(slider) = self
+                .slider
+                .take_if(|slider| !crate::slider::moved(host, slider, input.point))
+            {
+                crate::slider::released(host, &slider);
+            }
         }
         if let Some((field, part)) = &self.spin {
             crate::controls::spin_moved(host, field, part, input.point);
         }
         if input.buttons & 1 == 0 {
+            // The release was missed.
+            if let Some(slider) = self.slider.take() {
+                crate::slider::released(host, &slider);
+            }
             self.text_drag = None;
             self.page_drag = None;
         } else if let Some(drag) = &mut self.text_drag {
@@ -1433,6 +1449,10 @@ impl FrameMouse {
                 None,
             )
         {
+            // Before it has the focus, as in Chrome.
+            if button == MouseButton::Primary {
+                self.slider = crate::slider::pressed(host, &target, input.point);
+            }
             let before_focus = host.read(|cx| cx.script_text_selection_snapshot());
             crate::focus::mouse_focus(host, document, &target);
             let after_focus = host.read(|cx| cx.script_text_selection_snapshot());
@@ -1440,6 +1460,7 @@ impl FrameMouse {
                 .then_some(after_focus.1)
                 .flatten();
             if button == MouseButton::Primary
+                && self.slider.is_none()
                 && !crate::menu_list::mouse_down(host, &target)
                 && !crate::list_box::mouse_down(host, &target, input.modifiers)
             {
@@ -1595,6 +1616,9 @@ impl FrameMouse {
             self.page_drag = None;
             if let Some((field, _)) = self.spin.take() {
                 crate::controls::spin_released(host, &field);
+            }
+            if let Some(slider) = self.slider.take() {
+                crate::slider::released(host, &slider);
             }
         }
         let click = match (&pressed, &capture_at_up, &released) {

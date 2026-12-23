@@ -435,14 +435,15 @@ fn label_activation<H: ScriptHost>(
 /// Whether `node` or an ancestor is a disabled form control: the user's
 /// click on it isn't dispatched (HTML's "a form control that is disabled
 /// must prevent any click events that are queued on the user interaction
-/// task source"; a disabled button's text is the button's).
+/// task source"; a disabled button's text is the button's, and so are the
+/// parts of a disabled control's shadow tree).
 pub(crate) fn in_disabled_control<'gc>(cx: &ApiCx<'_, 'gc>, node: NodeRef<'gc>) -> bool {
     let mut at = Some(node);
     while let Some(node) = at {
         if cx.is_disabled_form_control(node) {
             return true;
         }
-        at = cx.parent(node);
+        at = cx.parent(node).or_else(|| cx.shadow_host(node));
     }
     false
 }

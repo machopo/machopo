@@ -2443,6 +2443,7 @@ html/semantics/forms/the-input-element/radio-multiple-selected.html
 html/semantics/forms/the-input-element/radio.html
 html/semantics/forms/the-input-element/range-2.html
 html/semantics/forms/the-input-element/range-restore-oninput-onchange-event.https.html
+html/semantics/forms/the-input-element/range-setattribute-value.html
 html/semantics/forms/the-input-element/range.html
 html/semantics/forms/the-input-element/required_attribute.html
 html/semantics/forms/the-input-element/reset.html
@@ -6984,6 +6985,8 @@ css/css-writing-modes/bidi-unset-009.html
 css/css-writing-modes/bidi-unset-010.html
 css/css-writing-modes/unicode-bidi-parsing-001.html
 css/css-writing-modes/unicode-bidi-parsing-002.html
+css/css-writing-modes/forms/range-input-appearance-native-horizontal-rtl.optional.html
+css/css-writing-modes/forms/range-input-appearance-none-horizontal-rtl.optional.html
 
 # Scroll containers whose scroll origin is at their end (`rtl`): their
 # offsets from it, what overflows toward the start.
@@ -7567,6 +7570,7 @@ IndexedDB/blob-valid-before-commit.any.js
 IndexedDB/keypath-special-identifiers.any.js
 
 # Pointer Events mouse core and interface; touch/pen variants are disabled in metadata.
+pointerevents/bugs/drag_on_added_range_input.html
 pointerevents/compat/pointerevent_mouse-pointer-preventdefault-passive.html
 pointerevents/compat/pointerevent_mouse-pointer-preventdefault.html
 pointerevents/compat/pointerevent_mouse-pointer-updown-events.html
@@ -7610,6 +7614,7 @@ pointerevents/pointerevent_pointermove.html
 pointerevents/pointerevent_pointermove_isprimary_same_as_pointerdown.html
 pointerevents/pointerevent_pointermove_on_chorded_mouse_button.html
 pointerevents/pointerevent_pointerout_received_once.html
+pointerevents/pointerevent_range_input.html
 pointerevents/pointerevent_releasepointercapture_events_to_original_target.html
 pointerevents/pointerevent_releasepointercapture_invalid_pointerid.html
 pointerevents/pointerevent_releasepointercapture_onpointerup_mouse.html

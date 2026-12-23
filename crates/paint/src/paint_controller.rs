@@ -44,7 +44,7 @@ use rustc_hash::FxHashMap;
 use crate::cull_rect::{
     self, Changes, CullInputs, CullRects, Judged, LineCull, ScrollRecords, Viewport,
 };
-use crate::{BackgroundImages, FragmentProperties, PaintArtifact, PrePaint, table_part};
+use crate::{BackgroundImages, FragmentProperties, PaintArtifact, PrePaint, table_part, theme};
 
 /// Which paint an artifact is from: the items it copied say which paint
 /// they came from.
@@ -352,14 +352,16 @@ impl Previous {
                 // padding changes only an image's content box, which is
                 // in its size (`box-sizing` aside, a replaced element is
                 // sized by its content box). A native look paints its
-                // control's state too, which isn't in its style.
+                // control's state too, which isn't in its style, and a
+                // range's how far its thumb is.
                 let same = a.lines.is_empty()
                     && a.layout_box == b.layout_box
                     && Arc::ptr_eq(&a.style, &b.style)
                     && a.size == b.size
                     && a.image == b.image
                     && a.svg_image == b.svg_image
-                    && a.control_state == b.control_state;
+                    && a.control_state == b.control_state
+                    && theme::slider_value_end(a) == theme::slider_value_end(b);
                 if !same {
                     return None;
                 }

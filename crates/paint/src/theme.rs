@@ -369,13 +369,15 @@ fn slider_track(ops: &mut Vec<PaintOp>, fragment: &BoxFragment, rect: RectF, sta
     );
     let radius = SLIDER_TRACK_RADIUS.min(track.height / 2.0);
     fill(ops, rrect(track, radius), FILL.of(theme));
-    if let Some(middle) = thumb_middle(fragment) {
-        let value = RectF::new(
-            track.x,
-            track.y,
-            (rect.x + middle - track.x).max(0.0),
-            track.height,
-        );
+    if let Some(middle) = slider_value_end(fragment) {
+        let (left, right) = (track.x, track.x + track.width);
+        // From where the text would start.
+        let (left, right) = if fragment.style.writing_direction().is_flipped_inlines() {
+            (rect.x + middle, right)
+        } else {
+            (left, rect.x + middle)
+        };
+        let value = RectF::new(left, track.y, (right - left).max(0.0), track.height);
         fill(ops, rrect(value, radius), SLIDER.of(theme));
     }
     let mut border = BORDER.of(theme);
@@ -390,9 +392,13 @@ fn slider_track(ops: &mut Vec<PaintOp>, fragment: &BoxFragment, rect: RectF, sta
     );
 }
 
-/// The middle of a range's thumb across it, from its border box's start:
-/// the thumb is its UA shadow tree's container's track's child.
-fn thumb_middle(fragment: &BoxFragment) -> Option<f32> {
+/// Where a range's native look ends its value's part, from its border box's
+/// left: the middle of its thumb, its UA shadow tree's container's track's
+/// child. None for another box.
+pub(crate) fn slider_value_end(fragment: &BoxFragment) -> Option<f32> {
+    if fragment.style.effective_appearance != EffectiveAppearance::SliderHorizontal {
+        return None;
+    }
     let mut at = 0.0;
     let mut box_ = fragment;
     for _ in 0..3 {
