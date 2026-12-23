@@ -199,22 +199,53 @@ impl Handler<Channel> for RendererAudioHost {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::mpsc;
+    use std::thread::JoinHandle;
 
     use ipc::channel_end::ChannelEnd;
-    use ipc::endpoint::Endpoint;
     use protocol::audio::{AudioFormat, AudioStreamId, TO_BROWSER};
 
     use super::*;
 
     const RENDERER: RendererId = RendererId(7);
 
-    /// A renderer's end of a channel, which nobody reads; closed as it is
-    /// dropped.
-    struct End {
-        link: ChannelLink,
-        _endpoint: Endpoint<Channel>,
+    /// A renderer's end of a channel, which makes nothing of what it is told;
+    /// closed as it is dropped. Served, as a renderer's is: on Windows nothing
+    /// is written before a loop has the channel.
+    pub(crate) struct End {
+        pub(crate) link: ChannelLink,
+        io: LoopHandle<Channel>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    struct Ignores;
+
+    impl Handler<Channel> for Ignores {
+        fn message(&mut self, _message: Received<'_, Channel>) -> Result<(), BadMessage> {
+            Ok(())
+        }
+    }
+
+    impl End {
+        pub(crate) fn new(end: ChannelEnd<Channel>) -> Self {
+            let (link, endpoint) = endpoint::endpoint(end.into_channel().unwrap(), config(false));
+            let (io, handle) = IoLoop::new().unwrap();
+            handle.serve(endpoint, Ignores);
+            Self {
+                link,
+                io: handle,
+                thread: Some(std::thread::spawn(move || io.run())),
+            }
+        }
+    }
+
+    impl Drop for End {
+        fn drop(&mut self) {
+            self.io.stop();
+            let ended = self.thread.take().unwrap().join();
+            assert!(ended.is_ok() || std::thread::panicking());
+        }
     }
 
     /// Its end of a channel to `service`, and what was bad.
@@ -228,9 +259,7 @@ mod tests {
         service.connect(RENDERER, ours, Arc::clone(playing), move |reason| {
             bad.send(reason).unwrap();
         });
-        let end = ChannelEnd::into_channel(theirs).unwrap();
-        let (link, _endpoint) = endpoint::endpoint(end, config(false));
-        (End { link, _endpoint }, was_bad)
+        (End::new(theirs), was_bad)
     }
 
     fn play(end: &End) {

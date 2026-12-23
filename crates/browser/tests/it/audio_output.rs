@@ -123,13 +123,25 @@ fn ask(link: &ChannelLink) {
     link.send(to_browser::HOST, &request).unwrap();
 }
 
+/// Makes nothing of what it is told.
+struct Ignores;
+
+impl Handler<Channel> for Ignores {
+    fn message(&mut self, _message: Received<'_, Channel>) -> Result<(), BadMessage> {
+        Ok(())
+    }
+}
+
 /// No renderer of ours: it sends sound that nobody asked it for.
 pub(crate) fn sends_what_nobody_asked_for() -> ! {
     renderer_with(ask, |end| {
         let channel = end.into_channel().expect("a channel");
         let (link, endpoint) = endpoint::endpoint(channel, protocol::audio::config(false));
-        // It stays, whatever becomes of its channel.
-        std::mem::forget(endpoint);
+        // Served, or nothing is written on Windows. It stays, whatever becomes
+        // of its channel.
+        let (io, io_handle) = IoLoop::new().expect("a way to wait");
+        io_handle.serve(endpoint, Ignores);
+        std::thread::spawn(move || io.run());
         let stream = AudioStreamId(1);
         let open = AudioHostRequest::Open {
             stream,

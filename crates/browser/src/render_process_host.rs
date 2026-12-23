@@ -8789,12 +8789,11 @@ pub(crate) mod tests {
             .connect(RendererId(7), ours, playing, move |reason| {
                 forward(Err(reason))
             });
-        let end = theirs.into_channel().unwrap();
-        let (link, _endpoint) = ipc::endpoint::endpoint(end, protocol::audio::config(false));
+        let end = crate::audio_service::tests::End::new(theirs);
         let play = protocol::audio::AudioHostRequest::Play {
             stream: protocol::audio::AudioStreamId(1),
         };
-        link.send(protocol::audio::TO_BROWSER, &play).unwrap();
+        end.link.send(protocol::audio::TO_BROWSER, &play).unwrap();
         assert_eq!(
             forwarded.recv().unwrap().unwrap_err(),
             BadMessageReason::AudioRequest(audio::BadAudioRequest::NoStream)

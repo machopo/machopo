@@ -1,7 +1,7 @@
 # RFC 0260：`<audio>` 和播放流程
 
 - 開始日期：2026-12-22
-- 狀態：🚧 已排程：2026-12-22（已決定的事項第 1 到 11 條）
+- 狀態：🚧 已排程：2026-12-22（已決定的事項第 1 到 12 條）
 - 進度：`progress.md`
 - 細節：`details.md`
 
@@ -85,6 +85,7 @@ machopo 的使用者看到的：分頁切到背景照樣播；換預設的喇叭
 | `AudioDeviceThread` | renderer，整個一條，有人要播時才建 | 讀聲音的通道，Browser 要時當場從解好的 PCM 拿一段給它。不碰 main thread，JS 卡住時照樣答 |
 | `AudioOutputDevice` | Browser，整個一條，有人要播時才建 | 時間到了就向每條 stream 要 PCM、轉取樣率、混音，寫進給系統的 ring |
 | `AudioIOThread` | Browser，整個一條，同時建 | 檢查 renderer 答的，放到那條 stream |
+| `AudioDeviceListener` | Browser，只有 Windows，裝置開著時一條 | 每秒問一次預設的裝置換了沒有，換了就重開（已決定的事項第 12 條）；一般的優先權 |
 | 系統的 callback | Browser，`cpal` 或系統建的 | 只從 ring 複製出去，不拿鎖、不配置記憶體 |
 
 Windows 和 macOS 上，`Media` 以外的這幾條都提高優先權，拿不到就記一筆、照一般的播（已決定的事項第 6 條）。所以它們只做很短的事：解碼留在 `Media`，讀聲音的通道不能用讀別的訊息的那條 IO thread（`Chrome_IOThread`、`Chrome_ChildIOThread`）。
@@ -303,6 +304,11 @@ F（[RFC 0259](../0259-ffmpeg-decoders/README.md)）的 crate 只做「一包壓
    - `--disable-audio-output` 和 Chromium 的同名、同樣意思：有視窗、不想出聲的時候用。`--single-process` 不影響，看有沒有視窗。
    - 不選沒有裝置時回報錯誤：等聲音播完才往下走的網頁會卡住。
    - 先不加 `--mute-audio`（裝置照開，送靜音過去）：headless 本來就不出聲。Puppeteer 和 Playwright 在 headless 時會自己帶它，`machopo` 不認得的選項是錯誤；要讓它們直接啟動 `machopo` 時再加。
+12. **Windows 上自己找出預設的裝置直接開，每秒看一次預設換了沒有**（2026-12-23）。其他平台照舊開 `cpal` 的預設裝置。
+   - 為什麼：拔掉裝置之後聲音再也回不來。`cpal` 0.18.2 收到有裝置不見的通知時，把系統的 thread pool 的一條 thread 設成 STA，之後它開預設的裝置就一直失敗（`progress.md` 的「1e 到 1h 在 Windows 上」）。直接開那個裝置不經過那一段，`cpal` 也不會去登記通知。Chromium 也是開裝置本身，預設換了由系統通知它（`AudioDeviceListenerWin`）。
+   - 不選 fork `cpal`：改的只有幾行，換裝置也由系統馬上通知，但是每次升級都要跟著維護。
+   - 在另一條 thread 上問：問一次要 2 ms 左右，最慢 9 ms，而且是在等系統的另一個 process，混音的 thread 等不起。
+   - 代價：換預設的裝置時最多晚約 1 秒；`cpal` 每問一次漏約 150 bytes（`docs/limitations.md` 的「平台和建置」）。
 
 ## 待決定
 

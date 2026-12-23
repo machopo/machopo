@@ -10,10 +10,10 @@
 | 1b `cpal` 的原型：Linux | 完成：能用，要指定 buffer，睡眠之後要重開；內建喇叭晚約 2 到 3 ms | 2026-12-22 |
 | 1c `cpal` 的原型：Windows | 完成：能用，換裝置時一定要重開（喇叭的誤差 `<video>` 之前再量，要有線的喇叭或耳機） | 2026-12-22 |
 | 1d 「要了才給」的原型 | 完成，40 ms 一段：Linux 來得及；macOS 來得及，核心剛好佔滿時餘裕很少；Windows 最忙時來不及，提高優先權就來得及。已決定的事項第 6 條因此改成 Windows 和 macOS 在第 1 段就提高 | 2026-12-23 |
-| 1e `ipc`：Browser 和它自己的 child 之間再開一條通道（三個平台） | Linux 完成（`Link::channel_to_peer`）；macOS、Windows 編得過，測試還沒在上面跑 | |
+| 1e `ipc`：Browser 和它自己的 child 之間再開一條通道（三個平台） | Linux、Windows 完成（`Link::channel_to_peer`）；macOS 編得過，測試還沒在上面跑 | |
 | 1f `protocol` 的訊息；`audio` crate：混音、聲道、取樣率、假的裝置、時鐘 | 完成 | 2026-12-23 |
-| 1g `audio` 的 `cpal` 裝置：重開、換裝置、睡眠 | Linux 完成，拔耳機和睡眠還要手動試；macOS、Windows 編得過，還沒在上面跑 | |
-| 1h 接起來：renderer 的聲音的 thread、`browser`、上限、`--disable-audio-output`、提高優先權（Windows、macOS） | Linux 完成；macOS、Windows 還沒在上面跑，提高優先權之後也還要再量 | |
+| 1g `audio` 的 `cpal` 裝置：重開、換裝置、睡眠 | Windows 完成；Linux 完成，拔耳機和睡眠還要手動試；macOS 編得過，還沒在上面跑 | |
+| 1h 接起來：renderer 的聲音的 thread、`browser`、上限、`--disable-audio-output`、提高優先權（Windows、macOS） | Linux、Windows 完成（Windows 提高優先權之後，96 條忙的 thread 時也來得及）；macOS 還沒在上面跑，提高優先權之後也還要再量 | |
 | 2 播得出來（MP3、WAV） | | |
 | 3 拖曳和更多格式 | | |
 | 4 控制列和速度 | | |
@@ -229,9 +229,9 @@ own process  critical  40 ms    0.516   1.124   3.362      0 of   500      3.201
 2026-12-23，Linux。
 
 - 三個平台建一對通道的函式本來就收得下「兩邊是同一個 child」，所以平台層沒有改，也沒有新的 `unsafe`。`Link::channel_to_peer` 只是把能附 handle 的那一端留給自己。
-- 測試：`end_in_message.rs` 一個（同一個 process 裡），`ends_between_children.rs` 三個（真的 child）。`cargo test -p ipc` 過，clippy 三個平台的 target 都過。**macOS 和 Windows 上要各跑一次 `cargo test -p ipc`**。
+- 測試：`end_in_message.rs` 一個（同一個 process 裡），`ends_between_children.rs` 三個（真的 child）。`cargo test -p ipc` 過，clippy 三個平台的 target 都過。Windows 上跑過（2026-12-23，`ipc` 的 338 個都過）；**macOS 上要跑一次 `cargo test -p ipc`**。
 - Miri 只跑了 `end_in_message` 那一組（11 個，都過）：整套在 10 分鐘的上限內沒跑完，到那裡為止都過。fuzz 沒有跑：收訊息的檢查沒有改。
-- mutation：child 也開得了、給對方的是另一條通道的一端，都抓到。兩端對調在 Linux 上抓不到，是等價的（兩端都是一樣的 socket）；Windows 上能附的那一端多帶一個 process handle，才分得出來。
+- mutation：child 也開得了、給對方的是另一條通道的一端，都抓到。兩端對調在 Linux 上抓不到，是等價的（兩端都是一樣的 socket）；Windows 上能附的那一端多帶一個 process handle，才分得出來：2026-12-23 在 Windows 上跑，抓到。
 - **修了一個早就不穩定的測試**：Linux 的 `a_child_has_its_end_and_nothing_else_of_its_hosts`。同一個檔案的另一個測試暫時讓 fd 可以被繼承，剛好那時啟動的 child 會多拿到一個。只挑名字有 `end` 的測試重複跑，改之前 1,500 次有 28 次失敗（還沒有這一步的程式），改之後 3,000 次都過，整套另外跑 300 次也都過。`ipc` 本身沒有問題：它是 fork 之後在 child 裡才讓 fd 可以繼承。
 
 ### 1f 訊息和 `audio` crate
@@ -283,4 +283,38 @@ own process  critical  40 ms    0.516   1.124   3.362      0 of   500      3.201
 - mutation：75 條，74 條抓到（有些是測試卡住），1 條等價，記在 `docs/test-gaps.md`。第一次跑漏掉 5 條，等價的那條以外都補了測試：同一條 stream 同時要來源給兩次、最後一段給太長、沒有新的聲音卻一直問、壞的請求之後還繼續讀。
 - 第 1 段做完的整套：`cargo test --workspace` 9,063 個都過；`test.py boundary` 84 個情境和 `--explore 20` 都照預期，`test.py browser fuzz` 四個各 5 分鐘沒有找到問題。網頁還播不了聲音，所以邊界的情境裡聲音的帳都是 0。
 - `sanity.py boundary` 的清單多登記兩個建立通道的地方（`audio_service.rs`、`audio_output.rs`），就是聲音的那一條。
-- **還沒做**：macOS 和 Windows 上跑測試、聽聲音，還有提高優先權之後再量一次答得及不及。拿掉提高優先權的呼叫，沒有測試會失敗。
+- **還沒做**：macOS 上跑測試、聽聲音，還有提高優先權之後再量一次答得及不及。拿掉提高優先權的呼叫，沒有測試會失敗。
+
+### 1e 到 1h 在 Windows 上
+
+2026-12-23，和 1d 同一台桌機（i9-13900K，32 條邏輯核心，Windows 11 Home 10.0.26300），輸出是 INZONE Buds（2.4 GHz 無線耳機）。
+
+- **有五個測試在 Windows 上跑不完，是測試的問題，改好了**：`audio_service` 的三個、`a_renderers_sound_that_is_wrong_is_a_bad_message`（這四個一直空轉），和 `a_renderer_whose_sound_is_no_renderers_is_ended`（30 秒逾時）。它們當 renderer 的那一端沒有交給 `IoLoop`；Windows 的通道在交給它之前不寫，訊息留在佇列，Browser 一直收不到。Linux 的 socket 當場就寫，所以看不出來。改成那一端也有自己的 IO thread，和真的 renderer 一樣；產品的程式沒有改。
+- 改完之後聲音的 11 個（`browser` 的 9 個和真的 renderer process 的 2 個）重複跑 50 次，沒有失敗。改到的六個 crate 整套都過，clippy 也過（`browser` 和 `renderer` 第一次在 Windows 上檢查）。`cargo test --workspace` 9,043 個都過，跳過 3 個。
+- **真的裝置**（`play`，44.1 kHz 轉 48 kHz）：放 30 秒沒有斷音。在編譯的同時放 6 次 7 秒的，也沒有。這 7 次裡有 6 次，開始 20 ms 之後更正一次時間，晚 10 ms，之後就不再更正：正好是裝置的一個週期，多半是前幾次 callback 說的延遲少算一個【推論】。
+- **提高優先權之後，40 ms 答得及**。真的 renderer process，在 renderer 用的那種 sandbox 裡，經 `AudioService` 和真的裝置播無聲的 9 秒，旁邊開忙的 thread（在 Browser 的 process 裡，一般優先權）：
+
+  | 三條聲音的 thread | 忙的 thread | 來不及（`Starved`） | 要了幾段 | 說了幾次時間 |
+  | --- | --- | --- | --- | --- |
+  | 提高（現在的） | 0 | 0 | 226 | 2 |
+  | 提高 | 32 | 0 | 228 | 2 |
+  | 提高 | 96，兩次 | 0，0 | 227，228 | 1，2 |
+  | 一般（量的時候調回來的） | 96，兩次 | 0，0 | 106，118 | 148，139 |
+
+  - **一般優先權時聲音是壞的**：9 秒該要約 225 段，只要了一半，時間更正了一百多次。`Starved` 是 0，因為晚的是 Browser 混音的 thread 自己，裝置那裡先空了，renderer 沒有答得慢：只看 `Starved` 看不出這種斷音。
+  - sandbox 裡的 renderer 提得上去：三條 thread 讀回來的優先權都是 `TIME_CRITICAL`。`cpal` 的 callback 是 13，由它的 `realtime` 提高的。
+  - 沒有量的：真的解碼（還沒有），只提高一部分。
+- **換預設的裝置：過了**。`play` 放著時在 INZONE 和 DELL 螢幕之間切換，每次 `StreamInvalidated` 之後 16 到 103 ms 就在新的裝置上重開。
+- **拔掉再插回耳機的接收器：原本沒過，改了之後過了**。改之前試了兩次，一次拔掉之後就沒有聲音，一次拔掉時 1 秒後換到 DELL、插回去之後沒有聲音。每秒都有再開，每次都失敗，到程式結束為止（52 秒和 19 秒）；另外開一個 process 馬上就開得起來。
+  - 失敗的是 `RPC_E_CHANGED_MODE`（0x80010106）。`cpal` 0.18.2（現在最新的）收到系統說有裝置不見時，在那個通知裡問預設的裝置是哪一個（`wasapi/stream.rs` 的 `OnDeviceStateChanged`、`OnDeviceRemoved`），順便把那條 thread 設成 STA，不還原。那是系統的 thread pool 的 thread；之後 `cpal` 開預設的裝置（`ActivateAudioInterfaceAsync`）也要用 thread pool，用到它就失敗。
+  - 不拔裝置也重現得出來：把 thread pool 的 thread 設成 STA 之後，用 `default_output_device()` 開，6 次都是同樣的錯誤，換一條 thread 開也一樣；從 `output_devices()` 找出同一個裝置來開，5 次都成功。通知用的是同一個 thread pool，是從這兩件事推的【推論】。
+  - 上游沒有找到有人回報（只用搜尋引擎找過）。
+  - 重試的錯誤只記第一次的，後面的看不到，所以從 log 看不出一直在失敗。改成每次都記（`debug`）。
+  - **改成直接開現在的預設裝置**，另外一條 thread 每秒問預設換了沒有（已決定的事項第 12 條）。用 `AudioOutputDevice` 比：先開一次，把 thread pool 的 21 到 24 條 thread 設成 STA，再開一次。改之前的每秒試一次、4 次都是同樣的錯誤，改之後的一次就開起來。先弄壞再開第一次的話，改之前的也開得起來，所以順序要照這樣。
+  - 問一次的成本（各幾百到幾千次）：中位數約 2 ms，最慢 9 ms；`cpal` 的 `Device::id` 每次漏約 150 bytes。
+  - mutation：5 條都抓到（別的裝置當成一樣、沒有裝置當成一樣、裝置關了還繼續問、不等就問、換了不說）。第一次「不等就問」沒抓到，測試改成量至少過了多久。`audio` 的 51 個測試重複跑 200 次，沒有失敗。
+- **改了之後再走一遍，都過了，耳朵聽到的也都有回來**：
+  - 拔掉接收器：19 ms 後在系統選的下一個裝置上重開（Steam 的虛擬喇叭）；插回去、系統把耳機設回預設之後，每秒的那一問看到了，回到耳機。
+  - 換到 DELL 螢幕再換回來：看到之後約 40 ms 重開。
+  - 睡眠 15 秒（Modern Standby，事件記錄的 506 到 507）：醒來時裝置已經 5 秒以上沒有 callback，當成壞了重開，不到 1 秒就接著播。睡著時沒有播的從原來的地方接下去，沒有跳過。
+- **沒有試的**：睡得更久、休眠、所有輸出裝置都不見。

@@ -1,12 +1,15 @@
 //! The system's output, by cpal: Core Audio, WASAPI, and on Linux PulseAudio
 //! (or PipeWire's of the same protocol) or ALSA.
 
+use std::convert::Infallible;
+use std::io;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
-    BufferSize, ErrorKind, FromSample, I24, OutputCallbackInfo, SampleFormat, SizedSample,
-    SupportedBufferSize, SupportedStreamConfig,
+    BufferSize, DeviceId, ErrorKind, FromSample, I24, OutputCallbackInfo, SampleFormat,
+    SizedSample, SupportedBufferSize, SupportedStreamConfig,
 };
 use ipc::TimeTicks;
 
@@ -16,6 +19,10 @@ use crate::ring::{RingReader, RingWriter, ring};
 
 /// How long a device may take to open, where cpal can give it up.
 const OPENING: Duration = Duration::from_secs(2);
+
+/// How often it is seen whether the system's default is another device now,
+/// where the one that was is opened by itself ([`default_output`]).
+const FOLLOW: Duration = Duration::from_secs(1);
 
 /// Opens the system's default output.
 #[derive(Default)]
@@ -66,15 +73,68 @@ impl CpalAudioManager {
 }
 
 fn open_default(host: &cpal::Host, now: TimeTicks) -> Result<CpalDevice, cpal::Error> {
-    let device = host
-        .default_output_device()
-        .ok_or(ErrorKind::DeviceNotAvailable)?;
+    let (device, follows) = default_output(host)?;
     // Always what the device is set to: on macOS another rate or format would
     // change the device's, for every program.
     let config = device.default_output_config()?;
-    let opened = CpalDevice::open(&device, &config, now)?;
+    let opened = CpalDevice::open(&device, &config, follows, now)?;
     tracing::info!(host = host.id().name(), %device, ?config, "opened the output");
     Ok(opened)
+}
+
+/// The device that is the default now, and which it is where a stream on it
+/// isn't told that the default has become another: on Windows.
+///
+/// There cpal has one that stands for the default, whichever it is, and tells
+/// its streams. That can't be opened again once a device was unplugged: told
+/// of it, cpal makes the thread it is told on a single-threaded apartment
+/// (`current_default_endpoint`), and that is one of the system's pool, which
+/// opening the default needs in the other kind. It fails from then on, for as
+/// long as the process runs. So the device is opened by itself here, by which
+/// cpal isn't told of any.
+fn default_output(host: &cpal::Host) -> Result<(cpal::Device, Option<DeviceId>), cpal::Error> {
+    let default = host
+        .default_output_device()
+        .ok_or(ErrorKind::DeviceNotAvailable)?;
+    if !cfg!(windows) {
+        return Ok((default, None));
+    }
+    let id = default.id()?;
+    let device = host
+        .device_by_id(&id)
+        .ok_or(ErrorKind::DeviceNotAvailable)?;
+    Ok((device, Some(id)))
+}
+
+/// Which device is the default now.
+fn default_output_id() -> Option<DeviceId> {
+    cpal::default_host().default_output_device()?.id().ok()
+}
+
+/// Asks for the `default` each time `every` has passed, and says so once it
+/// isn't `id` any more (Chromium's `AudioDeviceListenerWin`, which the system
+/// tells), until what this returns is dropped.
+// On a thread of its own, of the usual priority: the system takes some
+// milliseconds to answer, and more when the machine is busy, which the thread
+// that mixes can't wait for.
+fn follow<Id: PartialEq + Send + 'static>(
+    id: Id,
+    every: Duration,
+    mut default: impl FnMut() -> Option<Id> + Send + 'static,
+    changed: impl FnOnce() + Send + 'static,
+) -> io::Result<mpsc::SyncSender<Infallible>> {
+    let (open, closed) = mpsc::sync_channel(0);
+    std::thread::Builder::new()
+        .name("AudioDeviceListener".into())
+        .spawn(move || {
+            while closed.recv_timeout(every) == Err(RecvTimeoutError::Timeout) {
+                if default().as_ref() != Some(&id) {
+                    changed();
+                    return;
+                }
+            }
+        })?;
+    Ok(open)
 }
 
 impl AudioManager for CpalAudioManager {
@@ -91,7 +151,9 @@ impl AudioManager for CpalAudioManager {
             }
             Err(error) => {
                 // It is tried again each second.
-                if !std::mem::replace(&mut self.failed, true) {
+                if std::mem::replace(&mut self.failed, true) {
+                    tracing::debug!(%error, "still can't open the output");
+                } else {
                     tracing::warn!(%error, "can't open the output");
                 }
                 None
@@ -104,15 +166,19 @@ struct CpalDevice {
     ring: RingWriter,
     /// Plays until it is dropped.
     _stream: cpal::Stream,
+    /// Sees whether the default is another now, until it is dropped.
+    _follows: Option<mpsc::SyncSender<Infallible>>,
 }
 
 impl CpalDevice {
     fn open(
         device: &cpal::Device,
         config: &SupportedStreamConfig,
+        follows: Option<DeviceId>,
         now: TimeTicks,
     ) -> Result<Self, cpal::Error> {
         let (writer, reader) = ring(config.sample_rate(), now);
+        let lose = reader.loser();
         let stream = match config.sample_format() {
             SampleFormat::F32 => build::<f32>(device, config, reader),
             SampleFormat::I16 => build::<i16>(device, config, reader),
@@ -123,9 +189,18 @@ impl CpalDevice {
         }?;
         stream.play()?;
         writer.started(TimeTicks::now());
+        let follows = follows.and_then(|id| {
+            follow(id, FOLLOW, default_output_id, move || {
+                tracing::info!("the default output is another now");
+                lose();
+            })
+            .inspect_err(|error| tracing::warn!(%error, "the default output isn't followed"))
+            .ok()
+        });
         Ok(Self {
             ring: writer,
             _stream: stream,
+            _follows: follows,
         })
     }
 }
@@ -235,5 +310,48 @@ mod tests {
         let mut six = [9.0f32; 6];
         put(frame, &mut six);
         assert_eq!(six, [0.5, -1.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    /// What [`follow`]ing 1 says as the default is each of `defaults` in turn:
+    /// whether by the last but one, and in the end.
+    fn followed(defaults: [Option<u32>; 3]) -> (bool, bool) {
+        // Each is taken before the next is given.
+        let (is, default) = mpsc::sync_channel(0);
+        let (says, said) = mpsc::channel();
+        let ask = move || default.recv().unwrap();
+        let every = Duration::from_millis(10);
+        let start = std::time::Instant::now();
+        let _open = follow(1, every, ask, move || says.send(()).unwrap()).unwrap();
+        let [first, second, last] = defaults;
+        is.send(first).unwrap();
+        is.send(second).unwrap();
+        // It is done with the first.
+        let early = said.try_recv().is_ok();
+        is.send(last).unwrap();
+        assert!(start.elapsed() >= every * 3);
+        // To ask again would end it.
+        drop(is);
+        (early, said.recv().is_ok())
+    }
+
+    #[test]
+    fn the_default_is_followed_to_another_or_none() {
+        assert_eq!(followed([Some(1), Some(1), Some(2)]), (false, true));
+        assert_eq!(followed([Some(1), Some(1), None]), (false, true));
+    }
+
+    #[test]
+    fn a_device_that_is_closed_follows_nothing() {
+        let (asks, asked) = mpsc::channel::<()>();
+        let says = asks.clone();
+        let ask = move || {
+            asks.send(()).unwrap();
+            None
+        };
+        let hour = Duration::from_secs(3_600);
+        let open = follow(1, hour, ask, move || says.send(()).unwrap()).unwrap();
+        drop(open);
+        // The thread has ended, and did neither.
+        assert_eq!(asked.recv(), Err(mpsc::RecvError));
     }
 }
