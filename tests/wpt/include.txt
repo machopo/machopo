@@ -1110,8 +1110,8 @@ fetch/cross-origin-resource-policy/
 # blocks a renderer's no-cors opaque response that is plainly HTML, XML or
 # JSON): `fetch/orb/` is the full ORB's, tentative, `fetch/corb/` its
 # predecessor's. Their results are Chrome's but where machopo lacks what
-# a test uses: `<audio>` and `<video>` (the `.any.html` files' later
-# subtests don't run after the first media one times out; the `.worker`
+# a test uses: `<video>` (the `.any.html` files' later subtests don't run
+# after the first one with it times out; the `.worker`
 # ones have the `fetch()` subtests alone), `<link rel=preload>`, and blob
 # URLs kept apart by origin (`script-html-via-cross-origin-blob-url`).
 # `fetch()` gets an empty opaque response, not an error, as in Chrome.

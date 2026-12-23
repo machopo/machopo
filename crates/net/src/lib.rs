@@ -79,6 +79,7 @@ mod host_mapping;
 mod http;
 mod http_cache;
 mod keepalive;
+mod media_urls;
 mod mime;
 mod orb;
 pub mod origin_agent_cluster;
@@ -122,6 +123,7 @@ pub use corp::blocks_navigation;
 pub use file::{file_path, file_url};
 pub use host_mapping::{HostMapping, HostMappingRules};
 pub use keepalive::{MAX_KEEPALIVE_LOADS, MAX_KEEPALIVE_LOADS_PER_TOP_FRAME, TopFrameId};
+pub use media_urls::MediaUrls;
 pub use reporting::{
     CoepReportingContext, CspReportUriRequest, QueuedReport, ReportingSourceId,
     ReportingSourceRegistration, encode_test_report_body,
@@ -225,6 +227,9 @@ pub struct LoadOptions {
     /// redirect hops of navigation requests whose target `(host, port)` is in
     /// the set (W3C Upgrade Insecure Requests §4.1).
     pub upgrade_insecure_navigations: Arc<[site::mixed_content::UpgradeInsecureNavigationHost]>,
+    /// What opaque response blocking knows from the earlier requests of the
+    /// document that makes this one. None: nothing, and it isn't to learn.
+    pub media_urls: Option<MediaUrls>,
 }
 
 struct Load {
@@ -237,6 +242,7 @@ struct Load {
     prohibits_mixed_security_contexts: bool,
     insecure_requests_policy: site::mixed_content::InsecureRequestPolicy,
     upgrade_insecure_navigations: Arc<[site::mixed_content::UpgradeInsecureNavigationHost]>,
+    media_urls: Option<MediaUrls>,
     listener: Listener,
     state: Arc<Mutex<LoadState>>,
 }
@@ -807,6 +813,7 @@ impl NetworkContext {
                             job.prohibits_mixed_security_contexts,
                             job.insecure_requests_policy,
                             job.upgrade_insecure_navigations,
+                            job.media_urls,
                             job.listener,
                             job.state.clone(),
                         );
@@ -986,6 +993,7 @@ impl NetworkContext {
             prohibits_mixed_security_contexts: options.prohibits_mixed_security_contexts,
             insecure_requests_policy: options.insecure_requests_policy,
             upgrade_insecure_navigations: options.upgrade_insecure_navigations,
+            media_urls: options.media_urls,
             listener,
             state: state.clone(),
         });
@@ -1523,6 +1531,7 @@ async fn run(
     prohibits_mixed_security_contexts: bool,
     insecure_requests_policy: site::mixed_content::InsecureRequestPolicy,
     upgrade_insecure_navigations: Arc<[site::mixed_content::UpgradeInsecureNavigationHost]>,
+    media_urls: Option<MediaUrls>,
     listener: Listener,
     state: Arc<Mutex<LoadState>>,
 ) {
@@ -1552,6 +1561,7 @@ async fn run(
             prohibits_mixed_security_contexts,
             insecure_requests_policy,
             &upgrade_insecure_navigations,
+            media_urls.as_ref(),
             &request,
             upload_body,
             redirects,

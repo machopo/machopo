@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crossbeam_channel::unbounded;
 use net::test_server::{Route, TestServer, refused_port};
-use net::{NetworkContext, NetworkContextParams};
+use net::{LoadOptions, MediaUrls, NetworkContext, NetworkContextParams};
 use protocol::network::{
     CredentialsMode, LoadResult, NetErrorCode, RedirectMode, RequestBody, RequestDestination,
     RequestMode, ResourceRequest, ResponseTainting, Upload,
@@ -1728,4 +1728,91 @@ fn orb_blocks_fetch_and_subresource_gaps_and_preserves_unlabeled_images() {
     let blocked_img = no_cors("/html-nosniff-png", RequestDestination::Image)
         .expect_err("PNG mislabeled as text/html + nosniff must be blocked");
     assert_eq!(blocked_img.code, NetErrorCode::BlockedByOrb);
+}
+
+/// The middle of a file looks like nothing, so it is let through by what the
+/// file's beginning was, to who saw that: a document's media element asks for
+/// the rest of what it plays.
+#[test]
+fn orb_lets_through_the_middle_of_what_began_as_sound() {
+    let sound = [b"OggS\0", &[0x55; 95][..]].concat();
+    let part = |first: usize, body: &[u8]| {
+        let last = first + body.len() - 1;
+        Route::new(206, body.to_vec())
+            .with_header("Content-Range", &format!("bytes {first}-{last}/100"))
+    };
+    let whole_then_rest = |whole: Route, rest: &[u8]| whole.then(part(50, rest));
+    let octets = |body: &[u8]| Route::ok("application/octet-stream", body.to_vec());
+    let page = server(&[]);
+    let origin = origin_of(&page);
+    let other = server(&[
+        ("/sound", whole_then_rest(octets(&sound), &sound[50..])),
+        ("/moved", Route::redirect(302, "/sound-moved")),
+        (
+            "/sound-moved",
+            whole_then_rest(octets(&sound), &sound[50..]),
+        ),
+        (
+            "/from-start",
+            part(0, &sound[..50]).then(part(50, &sound[50..])),
+        ),
+        (
+            "/image",
+            whole_then_rest(octets(b"\x89PNG\x0D\x0A\x1A\x0A"), &sound[50..]),
+        ),
+        (
+            "/labelled",
+            Route::ok("audio/ogg", sound.clone())
+                .then(part(50, &sound[50..]).with_header("Content-Type", "audio/ogg")),
+        ),
+    ]);
+    let network = NetworkContext::start(params()).unwrap();
+    let load = |urls: Option<&MediaUrls>, path: &str| {
+        let mut request = script(other.url(path), &origin, RequestMode::NoCors);
+        request.destination = RequestDestination::Audio;
+        // The cache would answer the second request with all of the first's.
+        request.load_flags.disable_cache = true;
+        let options = LoadOptions {
+            media_urls: urls.cloned(),
+            ..LoadOptions::default()
+        };
+        let (tx, rx) = unbounded();
+        crate::whole::fetch_with_options(&network, request, options, move |result| {
+            let _ = tx.send(result);
+        });
+        rx.recv_timeout(Duration::from_secs(30))
+            .expect("the network service answers")
+    };
+    let blocked = |result: LoadResult| matches!(result, Err(error) if error.code == NetErrorCode::BlockedByOrb);
+
+    let urls = MediaUrls::default();
+    assert_eq!(load(Some(&urls), "/sound").unwrap().body[..], sound);
+    assert_eq!(load(Some(&urls), "/sound").unwrap().body[..], sound[50..]);
+    // It is let through again, to who saw its beginning alone.
+    assert_eq!(load(Some(&urls), "/sound").unwrap().body[..], sound[50..]);
+    assert!(blocked(load(Some(&MediaUrls::default()), "/sound")));
+    assert!(blocked(load(None, "/sound")));
+
+    // By the URL that answered.
+    assert_eq!(load(Some(&urls), "/moved").unwrap().body[..], sound);
+    assert_eq!(
+        load(Some(&urls), "/sound-moved").unwrap().body[..],
+        sound[50..]
+    );
+
+    assert_eq!(
+        load(Some(&urls), "/from-start").unwrap().body[..],
+        sound[..50]
+    );
+    assert_eq!(
+        load(Some(&urls), "/from-start").unwrap().body[..],
+        sound[50..]
+    );
+
+    assert!(load(Some(&urls), "/image").is_ok());
+    assert!(blocked(load(Some(&urls), "/image")));
+
+    // What says that it is sound isn't looked at, its middle neither.
+    assert!(load(None, "/labelled").is_ok());
+    assert!(load(None, "/labelled").is_ok());
 }

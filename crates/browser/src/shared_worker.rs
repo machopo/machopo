@@ -431,6 +431,7 @@ impl SharedWorkerService {
                         .policy_container
                         .insecure_requests_policy,
                     upgrade_insecure_navigations: Arc::from([]),
+                    media_urls: None,
                 },
                 AtRedirects::Follow,
                 script_client,

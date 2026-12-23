@@ -182,7 +182,7 @@ user agent 的 shadow tree（Blink 的 `MediaControlsImpl`），用現有的 `<i
 ### 安全和邊界
 
 - **每個請求照現有的檢查走**：CSP 的 `media-src`、Mixed Content（`<audio>` 是可以升級成 `https:` 的一類）、CORP、COEP、`crossorigin`、`referrerpolicy`、`Sec-Fetch-Dest: audio`。和第一個請求在同一段做：分段 merge 時 `main` 上不能有沒檢查的請求。
-- **ORB**：`206` 從中間開始的，現在一律擋（`crates/net/src/orb.rs`）。照 Chromium 的 `PerFactoryState`，記住「開頭看過、是聲音或影像」的 URL，同一個文件之後從中間要它才放行，最多記 1024 個（已決定的事項第 27 條）。
+- **ORB**：`Content-Type` 是 `audio/*` 或 `video/*` 的不檢查，從中間要也一樣。其他的（沒有標、標成 `application/octet-stream` 之類），從中間開始的 `206` 要擋：照 Chromium 的 `PerFactoryState`，記住「開頭看過、是聲音或影像」的 URL，同一個文件之後從中間要它才放行，最多記 1024 個（已決定的事項第 27 條）。
 - **網頁不能在 `no-cors` 的請求加 `Range`**：renderer 照規範拿掉（已經有了）。Browser 不另外檢查（已決定的事項第 15 條），別的網站的內容由 ORB 擋。
 - **不混兩個網站的資料**：接下去的請求被轉到別的 origin 時當成錯誤，不把別的網站的位元組接在自己的後面。
 - **Browser 收到的 PCM 只是數字**：訊息的長度從型別算得出來，PCM 的長度和要的 frame 的數量要相符，不是有限值的當 0，取樣率、聲道數不在範圍裡的是壞訊息。
@@ -401,7 +401,7 @@ F（[RFC 0259](../0259-ffmpeg-decoders/README.md)）的 crate 只做「一包壓
    - 為什麼：拖曳的請求一定是載入它的那個文件發的，不需要和別的頁面共用；文件不在了就一起清掉。Chromium 是這樣（`PerFactoryState`），但是沒有上限；紀錄在 Browser process，網頁可以一直加，網址最長 2 MB，所以存指紋、有上限。
    - 不選同一個網站的文件共用（Firefox）：要多一份共用的，沒有換到什麼。
    - 不選整個瀏覽器共用：一個網頁看過的，別的網頁也能從中間要；而且不知道什麼時候清。
-   - 代價：一個文件有超過 1024 個別的網站的聲音時，最久沒用到的拖到還沒下載的地方會出錯。
+   - 代價：一個文件有超過 1024 個別的網站的、沒有標成聲音的檔案時，最久沒用到的拖到還沒下載的地方會出錯。標成 `audio/*` 的本來就不檢查，不受影響。
 
 ## 待決定
 

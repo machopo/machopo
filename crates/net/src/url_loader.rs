@@ -214,6 +214,7 @@ pub(crate) async fn load(
     prohibits_mixed_security_contexts: bool,
     insecure_requests_policy: site::mixed_content::InsecureRequestPolicy,
     upgrade_insecure_navigations: &[site::mixed_content::UpgradeInsecureNavigationHost],
+    media_urls: Option<&crate::MediaUrls>,
     request: &ResourceRequest,
     mut upload_body: Option<crate::blob_source::UploadBody>,
     mut redirects: Redirects<'_>,
@@ -1036,7 +1037,7 @@ pub(crate) async fn load(
                     )
                     .await?,
                 );
-                let mut response = crate::orb::check(request, response).await?;
+                let mut response = crate::orb::check(request, media_urls, response).await?;
                 if let Some(cors) = &cors {
                     cors.discard_opaque_fetch_body(&mut response);
                 }

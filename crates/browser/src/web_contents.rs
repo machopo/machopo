@@ -4978,6 +4978,7 @@ impl WebContents {
                     prohibits_mixed_security_contexts: parent_prohibits_mixed,
                     insecure_requests_policy: parent_insecure_policy,
                     upgrade_insecure_navigations: nav_upgrade_set,
+                    media_urls: None,
                 },
                 net::AtRedirects::Wait,
                 client,
@@ -10021,13 +10022,11 @@ impl WebContents {
         }
     }
 
-    fn destroy_loader_reporting_source(
-        hosts: &RenderProcessHosts,
-        renderer: RendererId,
-        loader: u64,
-    ) {
+    /// The document of `loader` is gone: what is kept for it goes too.
+    fn forget_loader(hosts: &RenderProcessHosts, renderer: RendererId, loader: u64) {
         if let Some(host) = hosts.host_by_id(renderer) {
             host.destroy_loader_reporting_source(loader);
+            host.forget_media_urls(loader);
         }
     }
 
@@ -12081,7 +12080,7 @@ impl WebContents {
                 if let Some((old_renderer, old_loader)) = previous_loader
                     && self.frame_tree.current_loader(node) != Some((old_renderer, old_loader))
                 {
-                    Self::destroy_loader_reporting_source(hosts, old_renderer, old_loader);
+                    Self::forget_loader(hosts, old_renderer, old_loader);
                     hosts.shared_worker_document_gone(old_renderer, old_loader);
                 }
                 if let Some(old_host) = replaced {
@@ -13505,7 +13504,7 @@ impl WebContents {
         let mut epoch_delivered: Vec<RendererId> = Vec::new();
         for node in removed {
             if let Some((old_renderer, old_loader)) = node.current_loader {
-                Self::destroy_loader_reporting_source(hosts, old_renderer, old_loader);
+                Self::forget_loader(hosts, old_renderer, old_loader);
                 hosts.shared_worker_document_gone(old_renderer, old_loader);
             }
             for nav_id in node.pending_navigations {
@@ -13859,7 +13858,7 @@ impl WebContents {
         hosts.set_overdue_of(self.tab, &[]);
         for frame in self.frame_tree.frames() {
             if let Some((old_renderer, old_loader)) = self.frame_tree.current_loader(frame) {
-                Self::destroy_loader_reporting_source(hosts, old_renderer, old_loader);
+                Self::forget_loader(hosts, old_renderer, old_loader);
             }
         }
         let local_roots = self.frame_tree.distinct_local_roots();
@@ -13932,7 +13931,7 @@ impl WebContents {
         let mut first_gave_up = None;
         for frame in self.frame_tree.frames() {
             if let Some((old_renderer, old_loader)) = self.frame_tree.current_loader(frame) {
-                Self::destroy_loader_reporting_source(hosts, old_renderer, old_loader);
+                Self::forget_loader(hosts, old_renderer, old_loader);
             }
         }
         let local_roots = self.frame_tree.distinct_local_roots();
@@ -15516,6 +15515,75 @@ mod tests {
             .expect("a commit sent");
         assert!(!carried.and_deny_all);
         assert_eq!(carried.to_site(), policies.as_ref());
+        let _ = contents.shutdown(&mut hosts);
+    }
+
+    #[test]
+    fn the_media_urls_of_a_document_go_as_another_takes_its_place() {
+        let (mut contents, mut hosts, _events) = detached_tab(test_flags());
+        let main = contents.renderer_id();
+        let root = contents.frame_tree.root_local_token();
+        let known = |hosts: &RenderProcessHosts, loader: u64| {
+            hosts.host_by_id(main).unwrap().knows_media_urls_of(loader)
+        };
+        let mut loaders = Vec::new();
+        for id in [9, 10] {
+            contents.on_renderer_message_for_root(
+                &mut hosts,
+                main,
+                Some(root),
+                &RendererHostMsg::BeginNavigation {
+                    frame: FrameToken::Local(root),
+                    initiator: root,
+                    id,
+                    kind: BeginNavigationKind::To {
+                        url: protocol::BoundedUrl::try_new("about:blank").unwrap(),
+                        replace: false,
+                        post_data: None,
+                        form_submission: false,
+                    },
+                    devtools_initiator: None,
+                    history_in_new_child_frame: false,
+                    load_flags: Default::default(),
+                    has_user_activation: false,
+                    referrer_policy: Default::default(),
+                },
+            );
+            contents.on_renderer_message_from(
+                &mut hosts,
+                main,
+                &RendererHostMsg::NavigationCancellationWindowEnded { ids: vec![id] },
+            );
+            let (navigation_id, loader) = hosts
+                .host_by_id(main)
+                .unwrap()
+                .drain_detached_messages_for_testing()
+                .into_iter()
+                .find_map(|(_, msg)| match msg {
+                    RendererMsg::CommitNavigation {
+                        navigation_id,
+                        loader,
+                        ..
+                    } => Some((navigation_id, loader)),
+                    _ => None,
+                })
+                .expect("a commit sent");
+            // The one there may ask for more until the other is.
+            assert!(loaders.iter().all(|earlier| known(&hosts, *earlier)));
+            contents.on_renderer_message_for_root(
+                &mut hosts,
+                main,
+                Some(root),
+                &RendererHostMsg::DidCommitNavigation {
+                    frame: root,
+                    navigation_id,
+                    url: protocol::BoundedUrl::try_new("about:blank").unwrap(),
+                },
+            );
+            assert!(loaders.iter().all(|earlier| !known(&hosts, *earlier)));
+            assert!(known(&hosts, loader));
+            loaders.push(loader);
+        }
         let _ = contents.shutdown(&mut hosts);
     }
 

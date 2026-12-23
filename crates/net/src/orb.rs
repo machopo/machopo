@@ -12,6 +12,7 @@
 
 use protocol::network::{NetError, NetErrorCode, RequestMode, ResourceRequest, ResponseTainting};
 
+use crate::MediaUrls;
 use crate::url_loader::Response;
 
 /// How many of the body's first bytes are sniffed (MIME Sniffing §6).
@@ -38,6 +39,9 @@ pub(crate) enum Blocked {
 enum Decision {
     Allow,
     Block(Blocked),
+    /// It is of the middle of something, so its first bytes tell nothing:
+    /// allowed if an earlier response from the same URL was sound or video.
+    AllowIfMedia,
     SniffMore,
 }
 
@@ -149,9 +153,7 @@ fn mime_type(headers: &[(String, String)]) -> Option<String> {
 }
 
 /// A `206` of the middle of a resource: its `Content-Range` starts after
-/// its first byte. Chromium lets one through for a URL it sniffed as media
-/// before (a media element's later requests); machopo has no media
-/// elements, so it lets none.
+/// its first byte.
 fn range_from_the_middle(status: u16, headers: &[(String, String)]) -> bool {
     status == 206
         && headers
@@ -190,7 +192,7 @@ fn decide(
         }
     }
     if range_from_the_middle(status, headers) {
-        return Decision::Block(Blocked::UnexpectedRangeResponse);
+        return Decision::AllowIfMedia;
     }
     Decision::SniffMore
 }
@@ -819,9 +821,10 @@ fn applies(request: &ResourceRequest, tainting: ResponseTainting) -> bool {
 
 /// `response` to `request`, or the network error it is blocked as: its
 /// first bytes read ahead (they still come from its body) if its head
-/// doesn't decide.
+/// doesn't decide. `media_urls` are the requesting document's.
 pub(crate) async fn check(
     request: &ResourceRequest,
+    media_urls: Option<&MediaUrls>,
     mut response: Response,
 ) -> Result<Response, NetError> {
     if !applies(request, response.head.tainting) {
@@ -837,8 +840,19 @@ pub(crate) async fn check(
     ) {
         Decision::Allow => Ok(()),
         Decision::Block(why) => Err(why),
+        // By the URL that answered, as the first time: an element asks there
+        // again, and not where it was sent on from.
+        Decision::AllowIfMedia => media_urls
+            .is_some_and(|urls| urls.contains(&response.head.url))
+            .then_some(())
+            .ok_or(Blocked::UnexpectedRangeResponse),
         Decision::SniffMore => {
             let start = response.body.read_ahead(READ_AHEAD_LENGTH).await?;
+            if let Some(urls) = media_urls
+                && is_audio_or_video_magic(&start)
+            {
+                urls.insert(&response.head.url);
+            }
             let complete = start.len() <= SNIFF_LENGTH;
             sniff(
                 mime_type.as_deref(),
@@ -885,6 +899,7 @@ mod tests {
         match decide(mime_type, status, nosniff, hdrs) {
             Decision::Allow => Ok(()),
             Decision::Block(why) => Err(why),
+            Decision::AllowIfMedia => Err(Blocked::UnexpectedRangeResponse),
             Decision::SniffMore => sniff(mime_type, nosniff, body, complete),
         }
     }
@@ -1070,7 +1085,7 @@ mod tests {
         let middle = headers(&[("content-range", "bytes 10-19/100")]);
         assert_eq!(
             decide(Some("image/png"), 206, false, &middle),
-            Decision::Block(Blocked::UnexpectedRangeResponse)
+            Decision::AllowIfMedia
         );
         let start = headers(&[("content-range", "bytes 0-9/100")]);
         assert_eq!(

@@ -1126,6 +1126,9 @@ pub(crate) struct Loaders {
     /// thread fetches never race with startup).
     shared_workers: HashMap<SharedWorkerToken, Worker>,
     worker_partitions: HashMap<WorkerToken, (BlobPartition, Option<WorkerToken>)>,
+    /// By the loader of a document that is there, or whose going the UI thread
+    /// hasn't heard of. None for a worker: it has no media elements.
+    media_urls: HashMap<u64, net::MediaUrls>,
     last: u64,
 }
 
@@ -2956,7 +2959,23 @@ impl RenderProcessHost {
         }
         let id = loaders.last;
         loaders.params.insert(id, params);
+        loaders.media_urls.insert(id, net::MediaUrls::default());
         Ok(id)
+    }
+
+    /// Document `loader` is gone: no later request of its media elements comes.
+    pub(crate) fn forget_media_urls(&self, loader: u64) {
+        self.loaders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .media_urls
+            .remove(&loader);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn knows_media_urls_of(&self, loader: u64) -> bool {
+        let loaders = self.loaders.lock().unwrap_or_else(PoisonError::into_inner);
+        loaders.media_urls.contains_key(&loader)
     }
 
     /// Returns a snapshot of document `loader`'s [`LoaderParams`], or `None`
@@ -5097,6 +5116,7 @@ impl IoThreadHost {
                                     .policy_container
                                     .insecure_requests_policy,
                                 upgrade_insecure_navigations: Arc::from([]),
+                                media_urls: None,
                             },
                             Some(check),
                             Arc::clone(
@@ -5685,14 +5705,22 @@ impl IoThreadHost {
         let reply_error = |err: NetError| {
             answer_at_once(load.responder(&self.to_renderer), load, streaming, err);
         };
-        let checked = check_request(
-            self.renderer_id,
-            &self.loaders.lock().unwrap_or_else(PoisonError::into_inner),
-            &self.workers,
-            worker,
-            loader,
-            &request,
-        );
+        let (checked, media_urls) = {
+            let loaders = self.loaders.lock().unwrap_or_else(PoisonError::into_inner);
+            let checked = check_request(
+                self.renderer_id,
+                &loaders,
+                &self.workers,
+                worker,
+                loader,
+                &request,
+            );
+            let media_urls = worker
+                .is_none()
+                .then(|| loaders.media_urls.get(&loader).cloned())
+                .flatten();
+            (checked, media_urls)
+        };
         let checked = match checked {
             Ok(checked) => checked,
             Err(reason) => {
@@ -5764,6 +5792,7 @@ impl IoThreadHost {
                 prohibits_mixed_security_contexts: checked.prohibits_mixed_security_contexts,
                 insecure_requests_policy: checked.insecure_requests_policy,
                 upgrade_insecure_navigations: Arc::from([]),
+                media_urls,
             },
             checked.content_security_policies,
         );
@@ -9221,6 +9250,77 @@ pub(crate) mod tests {
         assert!(forwarded.try_recv().is_err());
     }
 
+    /// The middle of what one document played isn't another's to have, nor a
+    /// worker's of its own.
+    #[test]
+    fn the_middle_of_a_file_is_for_the_document_that_saw_its_beginning() {
+        use net::test_server::{Route, TestServer};
+        use protocol::network::RequestMode;
+
+        let server = TestServer::start(HashMap::from([(
+            "/a".to_owned(),
+            Route::new(200, b"OggS\0 and more".to_vec()).then(
+                Route::new(206, b"more".to_vec()).with_header("Content-Range", "bytes 10-13/14"),
+            ),
+        )]))
+        .expect("test server starts");
+        let (mut host, _forwarded, renderer) = io_thread_host();
+        let worker = dedicated(1);
+        let worker = WorkerToken::Dedicated(worker);
+        let document = LoaderParams {
+            origin: url::Url::parse("https://a.example/").unwrap().origin(),
+            ..loader_of(None)
+        };
+        for loader in [11, 12] {
+            let mut loaders = host.loaders.lock().unwrap();
+            loaders.params.insert(loader, document.clone());
+            loaders.media_urls.insert(loader, net::MediaUrls::default());
+        }
+        host.workers.insert(
+            worker,
+            Worker::for_child(worker, 11, &document, false, false, None),
+        );
+        renderer.add_worker_for_testing(worker);
+        let mut request_id = 0;
+        let mut ask = |worker: Option<WorkerToken>, loader: u64| {
+            request_id += 1;
+            let mut request =
+                ResourceRequest::try_new(server.url("/a"), RequestDestination::Audio).unwrap();
+            request.initiator = Some("https://a.example".to_owned());
+            request.mode = RequestMode::NoCors;
+            request.load_flags.disable_cache = true;
+            host.on_message(routed(RendererHostMsg::FetchResource {
+                request_id,
+                worker,
+                loader,
+                request,
+            }));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                let sent = match worker {
+                    Some(worker) => renderer.drain_worker_messages_for_testing(worker),
+                    None => renderer
+                        .drain_browser_messages_for_testing()
+                        .into_iter()
+                        .map(|(_, msg)| msg)
+                        .collect(),
+                };
+                for msg in sent {
+                    if let RendererMsg::ResourceResponse { result, .. } = msg {
+                        return result.map(|_| ()).map_err(|error| error.code);
+                    }
+                }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let blocked = Err(NetErrorCode::BlockedByOrb);
+        assert_eq!(ask(None, 11), Ok(()), "its beginning");
+        assert_eq!(ask(None, 11), Ok(()));
+        assert_eq!(ask(None, 12), blocked);
+        assert_eq!(ask(Some(worker), 11), blocked);
+    }
+
     /// A dedicated worker's script's redirects the browser follows are asked
     /// of its creator's policies (`worker-src`), what they find told to the
     /// worker's thread, which waits for its script, before how it ended;
@@ -11184,6 +11284,23 @@ pub(crate) mod tests {
             plain.register_loader(loader(Some(&a))),
             Err(ProcessLockMismatch)
         );
+    }
+
+    #[test]
+    fn media_urls_are_a_documents_till_it_goes() {
+        let host = detached();
+        let known = |loader| host.knows_media_urls_of(loader);
+        let opaque = || LoaderParams {
+            origin: url::Origin::new_opaque(),
+            ..loader_of(None)
+        };
+        let first = host.register_loader(opaque()).unwrap();
+        let second = host.register_loader(opaque()).unwrap();
+        assert!(known(first) && known(second));
+        host.forget_media_urls(first);
+        assert!(!known(first) && known(second));
+        // What else is known of it stays, for its requests on their way.
+        assert!(host.loader_params(first).is_some());
     }
 
     /// The first document of a site a renderer commits locks it to that

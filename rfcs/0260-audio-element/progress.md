@@ -21,7 +21,7 @@
 | 2e 接起來（`renderer`）：發請求、元素和 player 之間、文件不在了時關掉 | 完成 | 2026-12-23 |
 | 2f autoplay：規則、Permissions Policy、同一個網站換頁、`--autoplay-policy` | 完成 | 2026-12-23 |
 | 2g WPT、情境、整段的檢查 | 完成 | 2026-12-23 |
-| 3a ORB 記住媒體的網址，從中間要才放行 | | |
+| 3a ORB 記住媒體的網址，從中間要才放行 | 完成 | 2026-12-23 |
 | 3b `media`：自己拆 MP3，和 Symphonia 逐個 packet 比對 | | |
 | 3c `media`：拖曳（拆檔案的跳、player 的跳）；FLAC、Ogg Vorbis | | |
 | 3d 請求：快取、停下來和用 `Range` 接下去、同一個檔案的檢查 | | |
@@ -44,6 +44,7 @@
 | 元素：選來源、狀態、事件的順序、`play()` 的 promise、音量、離開文件、不被回收 | `cargo test -p dom --test it -- media`；`cargo test -p dom_api --test it -- media`；`cargo test -p dom_js --test it -- media_elements a_window_gone` |
 | autoplay：這個 frame 和祖先的操作、`allow=autoplay`、剛開的視窗、同一個網站換頁、別的網站和網址列、`--autoplay-policy` | `cargo test -p dom --test it -- media`；`cargo test -p browser --test it -- autoplay`；`cargo test -p browser --lib -- a_user_acts_in users_acting a_page_is_held`；`cargo test -p shell --bin machopo -- when_pages`；`python3 scripts/test.py scenarios audio` |
 | `<audio>` 從伺服器的檔案到裝置：播完、請求的標頭、播不了的檔案、斷線、`<source>`、CSP、`blob:`、離開頁面 | `cargo test -p browser --test it -- audio_element`；`cargo test -p renderer --lib -- media_player media_elements_file` |
+| ORB：從中間要一個檔案，從頭看過的那個文件才放行 | `cargo test -p net -- orb media_urls`；`cargo test -p browser --lib -- media_urls the_middle_of` |
 | DevTools 看到的聲音的請求 | `cargo test -p shell --test it -- a_sound_files_request_is_told` |
 | 原型的四個條件 | `prototype/README.md` 的指令，三個平台 |
 | 混音、每一種聲道數、轉取樣率、暫停、拖曳、音量、答得太晚、名額、壞的請求 | `cargo test -p audio`；`cargo test -p protocol --lib audio` |
@@ -508,3 +509,13 @@ server 說得比較少時，600 秒的固定位元率的 MP3（沒有 Xing），
 | 沒有長度，照播放的速度送（直播） | `duration` 是 `Infinity`，`seekable` 是 0 到 `Infinity`，等了 4 秒沒有 `seeked` | `duration` 是 `Infinity`，`seekable` 是下載過的，停在下載到的最後 |
 
 `loop` 接回開頭時的空隙，2 秒的單音循環 5 次，用 Web Audio 量（WAV、MP3、FLAC 都一樣）：Chromium 5.6 到 8.5 ms，Firefox 162 沒有。兩家每次都有 `seeking`、`seeked`，沒有 `ended`。
+
+### 3a ORB 記住媒體的網址
+
+2026-12-23，Linux。
+
+- `cargo test` 都過：`net`（248+276）、`browser`（381+496）。
+- **標成 `audio/*`、`video/*` 的，ORB 本來就不檢查**，從中間要也放行，Chromium 一樣。所以要記的只有沒有標、或標錯的（`application/octet-stream`）：第 27 條的代價原本寫得太重，改了。
+- 只有文件有這份紀錄，worker 沒有：worker 裡沒有媒體元素。文件換掉、frame 拿掉、分頁關掉時清掉。
+- **mutation test**：19 個，全部抓到：紀錄本身 7（滿了丟哪一個、再用到一次、`#` 之後的不算）、ORB 6（誰的都放行、都不放行、記轉過去之前的網址、圖片也記）、Browser 6（每個文件各一份、worker 沒有、不在了就清掉）。
+- **WPT**：`fetch/orb` 有 3 個檔案的預期結果過期，是第 2 段做出 `<audio>` 之後的事，那時漏了這個目錄：`<audio>` 的現在會過，換成停在 `<video>` 的。更新了。`fetch/corb` 照預期。
