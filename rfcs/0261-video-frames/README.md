@@ -1,18 +1,18 @@
 # RFC 0261：影片的畫面進得了 Viz
 
 - 開始日期：2026-12-22
-- 狀態：🚧 已排程：2026-12-23（進度在 `progress.md`）
-- 細節：`details.md`
+- 狀態：🚧 已排程：2026-12-23
+- 細節：`details.md`；進度和驗收：`progress.md`
 
 ## 摘要
 
 [RFC 0258](../0258-media-roadmap/README.md) 路線圖的 L1。軟體解碼出來的畫面（YUV，8 bit 的 4:2:0）經過重複使用的共用記憶體上傳到 GPU process，成為一張 shared image。頁面只留一個影片的位置（compositor 的一種新 layer）；接下來要顯示哪幾張、各在什麼時間，由播放流程直接告訴 Viz，不經過 main thread 和 compositor thread。Viz 每個 frame 照時間挑一張，畫的時候把 YUV 換成 RGB。
 
-做完時網頁上還看不到影片：`<video>` 是路線圖的 V。這份用測試的畫面驗證。
+網頁上還看不到影片：`<video>` 是路線圖的 V。這份用測試的畫面和假的播放流程驗證。
 
 ## 動機
 
-現況（`details.md` 的「machopo 的現況」）：
+做之前（`details.md` 的「做之前的 machopo」）：
 
 - shared image 只有 RGBA8，從 renderer 來的一張最多 256 KiB（一塊 tile）。1080p 的一張 4:2:0 是 3.1 MB。
 - compositor 的 layer 只有 `Picture` 和 `Surface`，都要 main thread commit 才換內容。
@@ -40,15 +40,18 @@
 
 ## 設計概要
 
-之後做 V 的人看到的（名字是暫定的）：
+之後做 V 的人看到的（`compositor`）：
 
 ```rust
-// 解碼的 thread：解好一張就上傳，拿回一張 shared image。
-// memory 是這個 process 的影片共用的額度，滿了是 Err(NoMemory)。
+// 解碼的 thread：解好一張就上傳，拿回一張 shared image。沒有空的
+// 共用記憶體就等。memory 是這個 process 的影片共用的額度，滿了是
+// Err(NoVideoImage::NoMemory)，不等。
 let image = images.create_video(&memory, size, color_space, planes)?;
 
-// 播放流程，在自己的 thread：接下來的幾張和各自的時間，取代上次說的；
-// 空的就停在現在這一張。
+// 播放流程：開一部影片，聽它顯示了哪一張、看不看得到、GPU 沒了。
+// 聽的可能在別的 thread 上，只能轉交。
+let stream = images.open_video(move |event: VideoEvent| { /* … */ })?;
+// 接下來的幾張和各自的時間，取代上次說的；空的就停在現在這一張。
 stream.set_frames(&[(image, show_at), /* … */]);
 
 // main thread：頁面上的位置，只在位置、大小這些改了時 commit。
@@ -56,13 +59,11 @@ Layer::Video(VideoLayer { stream: stream.id(), .. })
 ```
 
 - 換畫面不用 commit，compositor 也不用為它要 `BeginFrame`、重送頁面的 frame。
-- 影片在畫面外或分頁隱藏時，compositor 告訴播放流程，它就不再上傳。
+- 影片在畫面外或分頁隱藏時，compositor 告訴播放流程，它可以不再上傳。
 - Viz 換了一張時回報是哪一張、什麼時候：V 用它算丟了幾張，做 `requestVideoFrameCallback`。
 - GPU process 重開之後，播放流程把現在這一張重新交一次，暫停的影片不會變成空白。
 
 ## 詳細設計
-
-照做完的樣子寫（2026-12-23）。
 
 ### 什麼在哪裡
 
@@ -87,7 +88,7 @@ Layer::Video(VideoLayer { stream: stream.id(), .. })
 7. Viz 告訴播放流程換到了哪一張、大約什麼時候出現在螢幕上。
 8. `VideoStream` 放掉這張（什麼時候可以放，見「已決定的事項」第 12 條）、播放流程自己也不拿著、畫著它的 frame 也畫完之後，texture 還給 Viz 的池子。
 
-一張畫面大約 4 則訊息（建立、接下來的幾張、銷毀、回報），和重畫一塊 tile 差不多（`docs/hot-paths.md` 的表裡重畫一塊 tile 的那一列），但是沒有一則經過 main thread 或 compositor thread。像素在 CPU 上複製兩次：解碼器到 region、region 到上傳區。
+一張畫面大約 4 則訊息（建立、接下來的幾張、銷毀、回報），和重畫一塊 tile 差不多（`docs/hot-paths.md` 的表裡重畫一塊 tile 的那一列），但是沒有一則要等 main thread 或 compositor thread。像素在 CPU 上複製兩次：解碼器到 region、region 到上傳區。
 
 ### shared image 的格式（`protocol`）
 
@@ -101,10 +102,10 @@ Layer::Video(VideoLayer { stream: stream.id(), .. })
 
 region 有三個現成的行為要小心（`details.md` 的「region 的三件事」）：選塊是「放得下的最短的一塊」、tile 和影片會用同一個池子；GPU process 給出去的 region 不會收回；到了上限還要一塊更大的，會一直等下去。所以：
 
-- **影片的 region 一律 16 MiB，一個 renderer 最多 3 塊**，第一次有影片時才要。16 MiB 放得下 4096 × 2304 的 4:2:0，畫面變大變小都用同一塊，不會因為換畫質而用完。沒碰過的頁面不佔實體記憶體（Windows 上算進 commit 的量）。
+- **影片的 region 一律 16 MiB，一個 renderer 最多 3 塊**，第一次有影片時才要。16 MiB 放得下 4096 × 2304 的 4:2:0，畫面變大變小都用同一塊，不會因為換畫質而用完。沒寫過的部分不佔實體記憶體：1080p 的影片三塊合計約 9.5 MB（Windows 上 commit 照整塊算，48 MiB；`details.md` 的「region 的三件事」）。
 - **上限和 tile 的分開算**：tile 的 64 MiB 不變，影片另外 48 MiB。tile 要不到影片的那一份，影片也不會因為 tile 多要了幾塊就等不到。
 - 大塊只給放不進別的 region 的資料：tile 不會拿走一塊空的影片 region。compositor 要 region 時一律說 16 MiB，不說畫面實際多長，所以小的畫面也不會拿 tile 的。
-- 兩條通道都有：renderer 直接到 GPU process 的，和到 Browser 的控制通道（Viz 是 Browser 的 thread 時走這條）。控制通道上超過 16 MiB 的內容因此不再有放得下的 region，改放在訊息裡；8 到 16 MiB 的和影片共用那 3 塊。
+- 兩條通道都有：renderer 直接到 GPU process 的，和到 Browser 的控制通道（Viz 是 Browser 的 thread 時走這條）。**代價**：renderer 送給 Browser 的內容超過 16 MiB 時不再有放得下的 region（之前是 64 MiB），8 到 16 MiB 的和影片共用那 3 塊。放不進去的，要轉交給別的 renderer 的（window 的 `postMessage`、`BroadcastChannel`、還沒有專用通道的 `MessagePort`）留在送的一方，由 Browser 經 data pipe 拉過去，拉完之前送的 renderer 當掉就沒了；給 Browser 自己的放在訊息裡。32 MiB 的 `postMessage` 慢約 4%（`progress.md`）。Browser 送給 renderer 的、兩個 renderer 之間專用的通道不受影響。
 - 上傳區收走像素之後 region 就空了，所以 3 塊夠同一個 renderer 裡的幾部影片輪流用。
 - **GPU 的記憶體**：`SharedImageLimits` 多影片的一份，每個 renderer 512 MiB；renderer 自己最多用一半，超過時不交那一張（畫面停在前一張），守規矩的 renderer 不會走到壞訊息。和 tile 一樣，Viz 對超過的當成壞訊息。renderer 這一半記在 `VideoMemory`，一個 process 一份、所有 local root 合用；Viz 收到銷毀之後才還，所以接著建的一定排在後面。張數和 tile 的一起算在 65,536 張裡，renderer 自己影片最多四分之一、tile 一半。
 - renderer 是 Browser 的 thread 時沒有 region，用 `SharedImages` 的池子：最多 64 塊、合計 64 MiB，超過時丟掉最早還回來的。留最早的話，影片換了大小或結束之後，舊的會擋住新的和 tile 的。
@@ -147,22 +148,21 @@ region 有三個現成的行為要小心（`details.md` 的「region 的三件�
 
 ### 測試
 
-- **顏色**：已知的 YUV 顏色（兩種矩陣、兩種範圍、奇數的長寬、有空白的行距），畫出來讀回，和 CPU 算的比，每個 channel 差 2 以內；內插出來的差 4 以內（llvmpipe 內插的結果是整數，三個 plane 各差 1，換成 RGB 最多差 3.3）。CI 是 lavapipe；DX12、Metal、Vulkan 各在開發機跑同一份測試。
+- **顏色**：已知的 YUV 顏色（兩種矩陣、兩種範圍、奇數的長寬、有空白的行距），畫出來讀回，和 CPU 算的比，每個 channel 差 2 以內；內插出來的差 4 以內（llvmpipe 內插的結果是整數，三個 plane 各差 1，換成 RGB 最多差 3.3）。CI 的 Linux 是軟體繪圖（llvmpipe）；DX12、Metal 各在開發機跑同一份測試。有真的顯示卡的 Linux 沒有跑過。
 - **合成**：圓角、`opacity`、旋轉、縮放、`filter`、在 `<iframe>` 裡、`CopyOutput`。
-- **邊界**：每一種不合法的格式都是壞訊息；超過額度、stream 和張數的上限；`gpu_message_fuzz`、`renderer_to_gpu_fuzz` 加上新的訊息。
-- **挑哪一張**：純函式的測試（早了、晚了好幾張、時間相同、清單整份換掉、空的清單）；用手動的時鐘看沒換不畫、還有下一張時 vsync 繼續走、main thread 和 compositor thread 停住時照樣換、回報的張數對。
+- **邊界**：每一種不合法的格式都是壞訊息；超過額度、stream 和張數的上限；真的 renderer process 送來時結束它。Browser 和 GPU process 的四個 fuzzer 照訊息的型別產生內容，新的訊息自動包含在內。
+- **挑哪一張**：給時間和清單就有答案的測試（早了、晚了好幾張、時間相同、清單整份換掉、空的清單）；沒換不畫、還有下一張時 vsync 繼續走、main thread 和 compositor thread 停住時照樣換、回報的張數對。
 - **region**：tile 用滿時影片照樣拿得到，反過來也是；一直換大小不會卡住。
 - **GPU process 結束**：重開之後，暫停的那一張還在。
-- 每一項照規矩跑 mutation test。
 - **量**：`bench.py video`，假的播放流程播 1080p 60 fps 和 4K 30 fps，記 CPU、錯過的 frame，和頁面同時在捲動、main thread 或 compositor thread 停住 3 秒時的。數字在 `progress.md`。
-- WPT、reftest、情境、`about:demo`：網頁上看不到，等 V。
+- WPT、reftest、情境、`about:demo`、在視窗裡順不順：網頁上看不到，等 V。
 
 ### 分階段
 
-每一段可以各自 merge。
+兩段，結果在 `progress.md`：
 
-1. **Viz 畫得出 YUV**：格式和檢查、region 和額度、三個 plane 的上傳、quad、shader；stream 先只有「現在這一張」，沒有時間。驗收：顏色和合成的測試，三個平台都跑過。
-2. **照時間換畫面**：接下來的幾張、Viz 挑和回報、影片 layer、看不看得到、`ContextLost`、量測。驗收：main thread 和 compositor thread 各停住 3 秒時，假的 1080p 60 fps 影片都不掉 frame。
+1. **Viz 畫得出 YUV**：格式和檢查、region 和額度、三個 plane 的上傳、quad、shader。
+2. **照時間換畫面**：接下來的幾張、Viz 挑和回報、影片 layer、看不看得到、GPU 沒了、量測。main thread 和 compositor thread 各停住 3 秒時，假的 1080p 60 fps 和 4K 30 fps 影片都不掉 frame。
 
 ## 缺點
 
@@ -170,6 +170,7 @@ region 有三個現成的行為要小心（`details.md` 的「region 的三件�
 - **和 Chromium 的架構不同**：看 Chromium 的程式時對不起來，對照的是 Firefox。
 - **位置和畫面不在同一個 frame 裡**：影片中途換長寬時，新的畫面可能比頁面的新排版早到一、兩個 frame，那時照舊的框縮放。
 - 在播影片的 renderer 多最多 48 MiB 的共用記憶體，影片停了也不收回，到 renderer 結束為止。
+- renderer 送給 Browser 超過 16 MiB 的內容不再放進共用記憶體，沒有影片時也一樣（「共用記憶體和額度」）。
 - 播放流程要多留一張像素，給 GPU process 重開時用。
 - 排隊的幾張都在 GPU 上；最後沒顯示的（來不及、拖曳），那次上傳就白做了。
 - 做完看不到成果，要等 V。
@@ -223,8 +224,9 @@ region 有三個現成的行為要小心（`details.md` 的「region 的三件�
    - 兩段都做完，網頁上還是看不到影片，要等 V。
 7. **影片和 tile 的共用記憶體上限在 `ipc` 分開算**（第 1 段）：通道的 `Config` 多一種「大塊」，寫明一塊多長、最多幾塊，和原本的上限分開，兩端都照它算；tile 不拿大塊。沒有影片的通道填「沒有大塊」。
    - 為什麼：哪一塊給了、空了只有 `ipc` 知道；GPU process 也守得住兩邊各自的上限，不只是總數。
+   - 代價：大塊也是最長的一種 region，所以控制通道上超過 16 MiB 的內容沒有 region 可以放（「共用記憶體和額度」）。
    - 不選 `protocol` 的 `VizChannel` 自己記：只有 renderer 那一端守，而且還是要改 `ipc`，讓它說出哪一塊給了、空了。
-8. **一張畫面最大 4096 × 2304 個像素，一邊不超過 8192；GPU 的額度 Viz 每個 renderer 512 MiB，renderer 自己最多用一半**（第 1 段）。額度是先給的數字，第 2 段量過再調。
+8. **一張畫面最大 4096 × 2304 個像素，一邊不超過 8192；GPU 的額度 Viz 每個 renderer 512 MiB，renderer 自己最多用一半**（第 1 段）。量的時候排 10 張，1080p 和 4K 都沒有碰到額度，所以照用。
    - 為什麼：第 4 條的 16 MiB 放得下的就是這麼大，4K 和直的影片都可以。一半是 256 MiB，1080p 約 86 張、4K 約 21 張；用完時新的畫面不交，影片停在前一張。
    - 不選放寬到 8K（8192 × 4608，Firefox 的上限）：共用記憶體要改成 64 MiB 一塊、一個 renderer 192 MiB，而軟體解碼 8K 多半跑不順（沒有量過）。再大的等硬體解碼。
 9. **色彩由播放流程決定**（第 1 段）：交給 Viz 的一定是 BT.601 或 BT.709，加上 full 或 limited range；其他的是壞訊息。沒寫明的怎麼猜、BT.2020 怎麼辦，V 開始時定。
@@ -242,11 +244,11 @@ region 有三個現成的行為要小心（`details.md` 的「region 的三件�
     - 為什麼一個 frame 一則：影片多的時候訊息不會跟著變多（50 部 60 fps 是每秒 60 則，不是 3,000 則），只有一部時和每換一張一則一樣。Firefox 也是合成一次、一個 process 一則。
     - 回報直接交給播放流程，不經過 main thread 和 compositor thread。沒有回報到就被後面的蓋過去的，播放流程當成丟掉的。
     - 不選不回報、播放流程自己照時間猜：Viz 晚了或沒有畫時它不知道，算不準丟了幾張。
-12. **清單只說「接下來的」，整份取代上一份；Viz 自己留著現在這一張，直到新清單裡有一張到了時間**（第 2 段）。暫停就是送空的清單。整部影片拿掉是另一則訊息。
+12. **清單只說「接下來的」，整份取代上一份；Viz 自己留著現在這一張，直到新清單裡有一張到了時間**（第 2 段）。暫停就是送空的清單。整部影片拿掉是另一則訊息。收到新清單時，Viz 先照舊清單走到當時該顯示的那一張，再換清單。
     - 為什麼：播放流程不確定 Viz 剛剛換到哪一張，由它說「停在這一張」可能會往回跳一張。Viz 自己留著就不會；Chromium 停止之後也是留著目前這一張。
     - 舊的不會再出現：訊息照順序到，收到新清單之後，舊清單裡還沒顯示的就不會被挑到。在那之前最多可能再換一、兩張，哪一種做法都一樣。
     - **播放流程什麼時候可以放掉舊的畫面**：回報說換到比它新的一張了，或新清單裡已經有一張到了時間。暫停時不放掉排隊的，繼續播放時還要用。所以不用 Viz 另外確認。代價：拖曳時，舊的幾張在 GPU 上多留到新的畫面出來。
-    - **做的時候補的**（2026-12-23）：收到新清單時，Viz 先照舊清單走到當時該顯示的那一張，再換清單。頁面不在畫面上時 Viz 不畫，沒有這一步的話，它留著的會是很久以前的一張，播放流程也不知道哪些可以放掉。
+    - 為什麼先照舊清單走（做的時候補的）：頁面不在畫面上時 Viz 不畫，沒有這一步的話，它留著的會是很久以前的一張，播放流程也不知道哪些可以放掉。
     - 不選清單從現在這一張開始（Firefox）：它要特別跳過時間已過的，註解寫是為了暫停時不會回到比較早的一張。
     - 不選每份清單編號、Viz 回答收到了：每份多一則訊息，換到的只是早一點放掉舊的。
 13. **stream 綁在一個 frame sink，不搬；影片元素換到另一個 frame sink 時，播放流程在那裡開新的 stream，把現在這一張重新上傳**（第 2 段）。
@@ -257,7 +259,7 @@ region 有三個現成的行為要小心（`details.md` 的「region 的三件�
 
 ## 待決定
 
-無。第 1 段的是第 7 到 9 條，第 2 段的是第 10 到 13 條。
+無。
 
 ## 之後的可能
 

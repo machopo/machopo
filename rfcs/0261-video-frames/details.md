@@ -4,11 +4,11 @@
 
 **這些事實怎麼來的**（2026-12-22）：
 
-- machopo 的現況是讀程式和 grep 出來的（`main` 在 `8b5e9782`；F 的 `VideoFrame` 是 `crates/media_ffmpeg/src/video.rs`）。
+- 做之前的 machopo 是讀程式和 grep 出來的（`main` 在 `8b5e9782`；F 的 `VideoFrame` 是 `crates/media_ffmpeg/src/video.rs`）。
 - Chromium 的是當天的 `main`（約 `18e1811cba`），從原始碼讀的；Firefox、WebKit、Servo 也是當天的 `main`。
 - 沒有寫任何原型。標【推論】的是從讀到的東西推出來的，標【照記憶】的沒有查。
 
-## machopo 的現況
+## 做之前的 machopo
 
 已經有、用得上的：
 
@@ -21,7 +21,7 @@
 | layer 的位置 | `compositor` 的 `LayerProperties`、`draw_layer` | transform、clip、effect、圓角、混合都從這裡來，和 layer 是哪一種無關 |
 | 自己排 `BeginFrame` | `ProxyImpl::begin_frame`、`wants_begin_frame` | 捲動的動畫和捲軸的淡出已經是「不等 main thread，自己要 `BeginFrame`、自己重畫」 |
 
-缺的：
+缺的（這份補上了）：
 
 - `MAX_SHARED_IMAGE_BYTES` 是 256 × 256 × 4；`check_shared_image` 只認緊密排列的 RGBA。
 - `ResourceFormat` 只有 `Rgba8Premul`；`UploadedResource` 只有一張 texture、一個 view；texture 的池子只照大小找，最多留 32 MB。
@@ -52,7 +52,7 @@ F 的 `VideoFrame` 給的：Y、U、V 各有寬、高和一行一行的 slice，
 
 最大尺寸只限「一邊 8192、總共 4096 × 2304 個像素」時，每一行都補到 256 的倍數不一定放得下：最差的是 1537 × 6140，要 17.3 MB。行距由 renderer 說（`README.md` 的「詳細設計」），放不下時緊密排列就好：同樣的像素數最多 14.2 MB。
 
-16 MiB 的 region 只有寫過的頁面佔實體記憶體：1080p 的影片三塊約 10 MB，不是 48 MiB【推論：三個平台的共用記憶體都是碰到才配；Windows 上 commit 的量照整塊算】。第 1 段量。
+16 MiB 的 region 只有寫過的頁面佔實體記憶體：1080p 的影片三塊約 9.5 MB、4K 約 36.5 MB，不是 48 MiB；commit 的量照整塊算，一建好就是 48 MiB（2026-12-23，Windows 11，用 Python 建三塊一樣的 section、各寫一張畫面的量。macOS 和 Linux 的共用記憶體也是碰到才配【推論】，沒有量）。
 
 ## 複製要多久
 
@@ -63,7 +63,7 @@ F 的 `VideoFrame` 給的：Y、U、V 各有寬、高和一行一行的 slice，
 | 1080p（3.1 MB） | 0.08 ms | 0.11 ms |
 | 4K（12.4 MB） | 0.62 ms | 0.71 ms |
 
-只看數量級：不是真的路（那是一行一行、從共用記憶體到 GPU 的上傳區），1080p 的還可能都在快取裡。60 fps 的一個 frame 是 16.7 ms。整條路的在 `progress.md`。
+只看數量級：不是真的路（那是一行一行、從共用記憶體到 GPU 的上傳區），1080p 的還可能都在快取裡。60 fps 的一個 frame 是 16.7 ms。整條路的 CPU 在 `progress.md`。
 
 ## Chromium 怎麼做
 
@@ -133,7 +133,7 @@ Safari 的影片是系統的 layer，這三件事都在系統裡，原始碼看�
 
 ## 沒選的做法
 
-四項都定了，是 `README.md` 的第 2 到 5 條。
+`README.md` 的第 2 到 5 條選了什麼、和什麼比。
 
 ### 1. 誰把影片的畫面交給 Viz
 
@@ -151,8 +151,8 @@ Safari 的影片是系統的 layer，這三件事都在系統裡，原始碼看�
 - Chrome、Firefox 和 Safari 換畫面都不經過頁面的 compositor；WebKit 的 GTK、WPE 版像 A。Chrome 從 A 換成 B，寫下的理由是 Picture-in-Picture 和省電，不是卡頓；它的 raster 不在 compositor thread 上，machopo 的在，A 的弱點對 machopo 更大。
 - C 有 B 的好處，沒有 B 最大的一塊：影片的編號只在自己的 frame sink 裡有意義，和 shared image 的號碼一樣檢查，不用 Browser 授權。
 - Viz 每次都整個重畫（沒有用 `damage_rect`），影片換了只要設 `needs_draw`，不用另外算哪裡髒了。
-- 那時還沒有把握的，第 2 段開始時定了（第 10 到 13 條）：Viz 照什麼時鐘挑、一次送幾張、怎麼取消已經送的、換了 frame sink 怎麼辦。
-- 播放流程看到的介面和 A 不同（把接下來的幾張交出去，不是等人來問），所以 A 之後換成 C 時 V 要跟著改；A 換成 B 不用。
+- Viz 照什麼時鐘挑、一次送幾張、怎麼取消已經送的、換了 frame sink 怎麼辦：第 10 到 13 條。
+- 播放流程看到的介面和 A 不同（把接下來的幾張交出去，不是等人來問），所以先做 A、之後再換成 C 的話，V 要跟著改。
 
 ### 2. 什麼時候換成 RGB
 
@@ -178,7 +178,6 @@ Safari 的影片是系統的 layer，這三件事都在系統裡，原始碼看�
 選 A（第 4 條）。Chromium 和 Firefox 都是照大小配、不合的就丟（C），它們丟得掉；machopo 的 region 給出去就收不回來，要先改 `ipc` 的核心。A 用固定的大小避開這件事，代價是位址空間和 Windows 的 commit，不是實體記憶體。
 
 3 塊只夠「複製完就還」。之後讓 FFmpeg 直接解進 region（Firefox 的做法）時，解碼器會拿著當參考的畫面不放，塊數要重算，那時多半要改成 C：V 評估。
-
 
 ### 4. 什麼時候上傳
 
