@@ -34,7 +34,7 @@
 - **K**：在 [RFC 0262](../0262-gpu-process-without-renderer-handles/README.md) 的「已決定的事項」。2026-12-23 做完，三個平台都過。之後真的有專用的解碼 process 時（H 選了 GPU process），它和 renderer、GPU process 之間用同一種通道，一開始就不拿 renderer 的 handle。
 - **H**：
   - 在 GPU process，Windows 的 H.264 由 FFmpeg 解析、用 D3D11（[RFC 0265](../0265-hardware-decoding-windows/README.md) 第 1 到 3 條）。其他的每一段開始時定，在它的「待決定」。
-  - macOS 和 Linux：用哪個 API（Linux 是 VA-API 或 Vulkan Video，驅動支援 VP9 的情況要查），FFmpeg 的硬體解碼能省多少平台的程式；進 sandbox 之前要先載入什麼（Chromium 先初始化 VA-API），GPU process 的 sandbox 裡做不做得到。
+  - macOS 和 Linux：用哪個 API（Linux 是 VA-API 或 Vulkan Video，驅動支援 VP9 的情況要查；2026-12-24 問過一台 Fedora 45、Radeon 890M 的筆電，VA-API 有 VP9 和 AV1，沒有 H.264），FFmpeg 的硬體解碼能省多少平台的程式；進 sandbox 之前要先載入什麼（Chromium 先初始化 VA-API），GPU process 的 sandbox 裡做不做得到。
 - **L2**（Windows 的在 RFC 0265）：
   - OS buffer 由誰配置（GPU process；Chromium 的 `SharedImage` 也是 GPU process 那一側擁有 backing），解碼器要的配置方式。
   - 合成的 device 怎麼取樣一張 OS buffer：同一個 device 建的直接用；別的 device 建的要用 wgpu-hal 匯入（Firefox 三個平台各一套，Windows 還要求同一張 adapter）。wgpu 30.0.1 的 NV12 在 DX12 和 Vulkan 有、Metal 沒有；wgpu-hal 的 Vulkan 匯入 dmabuf 只支援單一 plane。
