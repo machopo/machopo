@@ -202,6 +202,7 @@ impl Page {
             MediaPlayerEvent::Metadata {
                 duration: seconds,
                 video: None,
+                has_sound: true,
             },
         );
         self.ready(player, MediaReadyState::CurrentData);
@@ -299,6 +300,7 @@ fn a_video_has_the_size_of_its_pictures() {
     let metadata = |video| MediaPlayerEvent::Metadata {
         duration: 4.0,
         video,
+        has_sound: true,
     };
     page.tell(player, metadata(Some(Size::new(320, 240))));
     assert_eq!(size(&mut page), Some(Size::new(320, 240)));
@@ -400,6 +402,7 @@ fn src_from_its_attribute_to_the_end() {
         MediaPlayerEvent::Metadata {
             duration: 4.0,
             video: None,
+            has_sound: true,
         },
     );
     assert_eq!(page.tasks(), ["durationchange", "loadedmetadata"]);
@@ -452,6 +455,7 @@ fn from_nothing_to_enough() {
         MediaPlayerEvent::Metadata {
             duration: 4.0,
             video: None,
+            has_sound: true,
         },
     );
     page.ready(player, MediaReadyState::EnoughData);
@@ -484,6 +488,7 @@ fn autoplay_begins_once_there_is_enough() {
         MediaPlayerEvent::Metadata {
             duration: 4.0,
             video: None,
+            has_sound: true,
         },
     );
     page.ready(player, MediaReadyState::FutureData);
@@ -565,6 +570,7 @@ fn not_before_the_user_acts() {
             MediaPlayerEvent::Metadata {
                 duration: 4.0,
                 video: None,
+                has_sound: true,
             },
         );
         plays(page, player)
@@ -707,6 +713,20 @@ impl Page {
         self.on(|cx, element| cx.media_seen(element, seen));
     }
 
+    /// Its page is hidden, or shown again.
+    fn hidden(&mut self, hidden: bool) {
+        self.dom.mutate(|cx| {
+            let document = self.document.get(cx.gc);
+            assert!(cx.set_page_is_hidden(cx.document_page(document).unwrap(), hidden));
+            let window = cx.window_of(document).unwrap();
+            if hidden {
+                cx.pause_hidden_videos(window);
+            } else {
+                cx.resume_hidden_videos(window);
+            }
+        });
+    }
+
     fn acted(&mut self, frame: u64, acted: bool) {
         self.on(|cx, _| cx.set_frame_user_activated(cx.frame(frame).unwrap(), acted));
     }
@@ -810,6 +830,231 @@ fn what_is_upgraded() {
         assert_eq!(notes.len(), 1);
         assert!(notes[0].text.contains(called), "{}", notes[0].text);
     }
+}
+
+/// One that nobody hears, which script plays, in a tab whose user has done nothing yet.
+fn plays_silently() -> (Page, u64, u64, Rc<Told>) {
+    let (mut page, frame, player, told) = video_in_a_tab(&[("muted", "")]);
+    page.play(1).unwrap();
+    assert_eq!(page.tasks(), ["play", "playing", "resolve [1]"]);
+    log(&told);
+    (page, frame, player, told)
+}
+
+/// Nobody sees or hears it: it is paused as long as its page is hidden, and goes on
+/// from there.
+#[test]
+fn a_silent_video_rests_while_its_page_is_hidden() {
+    let (mut page, _, player, told) = plays_silently();
+    told.position.set(1.5);
+    page.hidden(true);
+    assert!(page.paused());
+    assert_eq!(page.tasks(), ["timeupdate", "pause"]);
+    assert_eq!(log(&told), ["pause"]);
+    page.hidden(false);
+    assert!(!page.paused());
+    assert_eq!(page.tasks(), ["play", "playing"]);
+    assert_eq!(log(&told), ["Metadata", "play"]);
+    assert_eq!(page.position(), 1.5);
+    // Each time.
+    page.hidden(true);
+    assert!(page.paused());
+    page.hidden(false);
+    // But not once it is over.
+    told.position.set(4.0);
+    page.tell(player, MediaPlayerEvent::Ended);
+    assert!(page.paused());
+    page.hidden(true);
+    page.hidden(false);
+    assert!(page.paused());
+}
+
+/// Others play on; and none plays that didn't.
+#[test]
+fn what_rests_while_its_page_is_hidden() {
+    let try_it = |name: &str, attributes: &[(&str, &str)], has_sound: bool| {
+        let mut page = page_with(name, attributes);
+        page.on(|cx, element| cx.set_attribute(element, "src", "a.mp4"));
+        page.dom.set_autoplay_without_gesture(true);
+        in_a_tab(&mut page);
+        let (player, _) = page.player();
+        page.tell(
+            player,
+            MediaPlayerEvent::Metadata {
+                duration: 4.0,
+                video: Some(Size::new(4, 3)),
+                has_sound,
+            },
+        );
+        page.ready(player, MediaReadyState::EnoughData);
+        page.play(1).unwrap();
+        page.hidden(true);
+        page.paused()
+    };
+    assert!(!try_it("video", &[], true));
+    assert!(try_it("video", &[], false));
+    assert!(try_it("video", &[("muted", "")], true));
+    assert!(!try_it("audio", &[("muted", "")], true));
+
+    let (mut page, _, _, told) = video_in_a_tab(&[("muted", "")]);
+    page.hidden(true);
+    page.hidden(false);
+    assert!(page.paused());
+    assert!(page.tasks().is_empty() && log(&told).is_empty());
+}
+
+/// What waits for it to play is told why it doesn't.
+#[test]
+fn a_video_that_was_about_to_play_as_its_page_is_hidden() {
+    let about_to_play = || {
+        let mut page = page_with("video", &[("muted", ""), ("src", "a.mp4")]);
+        in_a_tab(&mut page);
+        let (player, told) = page.player();
+        page.play(1).unwrap();
+        (page, player, told)
+    };
+    let metadata = MediaPlayerEvent::Metadata {
+        duration: 4.0,
+        video: None,
+        has_sound: true,
+    };
+    let (mut page, player, _) = about_to_play();
+    page.tell(player, metadata.clone());
+    assert!(!page.paused(), "its page is seen");
+
+    let (mut page, player, told) = about_to_play();
+    // Nobody knows yet whether it will.
+    page.hidden(true);
+    assert!(!page.paused());
+    page.tasks();
+    page.tell(player, metadata);
+    assert!(page.paused());
+    let tasks = page.tasks();
+    assert_eq!(
+        tasks[tasks.len() - 3..],
+        ["timeupdate", "pause", "reject [1] Hidden"]
+    );
+    page.ready(player, MediaReadyState::EnoughData);
+    assert!(page.paused());
+    page.tasks();
+    page.hidden(false);
+    assert_eq!(page.tasks(), ["play", "playing"]);
+    assert_eq!(log(&told).last().unwrap(), "play");
+}
+
+/// Whatever is done with it meanwhile counts.
+#[test]
+fn a_video_of_a_hidden_page_does_what_script_says() {
+    let (mut page, _, _, _) = plays_silently();
+    page.hidden(true);
+    page.on(|cx, element| cx.pause_media(element));
+    page.hidden(false);
+    assert!(page.paused());
+
+    let (mut page, _, _, _) = plays_silently();
+    page.hidden(true);
+    page.play(2).unwrap();
+    assert!(!page.paused());
+    page.tasks();
+    page.hidden(false);
+    assert!(!page.paused());
+    assert_eq!(page.tasks(), [""; 0], "it plays already");
+
+    let (mut page, _, _, _) = plays_silently();
+    page.hidden(true);
+    page.on(|cx, element| cx.load_media(element));
+    page.hidden(false);
+    assert!(page.paused());
+}
+
+/// One that plays by its `autoplay` goes on only as its page is shown, whatever else
+/// comes; and is still paused where it isn't seen.
+#[test]
+fn an_autoplaying_video_of_a_hidden_page() {
+    let (mut page, _, player, _) = video_in_a_tab(MUTED_AUTOPLAY);
+    page.seen(true);
+    page.hidden(true);
+    assert!(page.paused());
+    page.seen(true);
+    page.ready(player, MediaReadyState::FutureData);
+    page.ready(player, MediaReadyState::EnoughData);
+    assert!(page.paused());
+    page.hidden(false);
+    assert!(!page.paused() && page.is_watched());
+    page.seen(false);
+    assert!(page.paused());
+
+    // As one is that everybody could hear, had it any sound.
+    let mut page = page_with("video", &[("autoplay", ""), ("src", "a.mp4")]);
+    let frame = in_a_tab(&mut page);
+    page.acted(frame, true);
+    let (player, _) = page.player();
+    page.tell(
+        player,
+        MediaPlayerEvent::Metadata {
+            duration: 4.0,
+            video: None,
+            has_sound: false,
+        },
+    );
+    page.ready(player, MediaReadyState::EnoughData);
+    assert!(!page.paused());
+    page.hidden(true);
+    page.ready(player, MediaReadyState::FutureData);
+    page.ready(player, MediaReadyState::EnoughData);
+    assert!(page.paused());
+}
+
+/// Once it is heard it plays, if it may.
+#[test]
+fn a_video_of_a_hidden_page_that_is_heard() {
+    fn unmute<'gc>(cx: &Cx<'_, 'gc>, element: NodeRef<'gc>) {
+        cx.set_media_muted(element, false);
+    }
+
+    let (mut page, frame, _, _) = plays_silently();
+    page.acted(frame, true);
+    page.hidden(true);
+    page.on(|cx, element| cx.set_media_volume(element, 0.5));
+    assert!(page.paused(), "it is still muted");
+    page.on(unmute);
+    assert!(!page.paused());
+    // It isn't paused as nobody hears it again: its page was hidden before.
+    page.on(|cx, element| cx.set_media_muted(element, true));
+    assert!(!page.paused());
+
+    let (mut page, _, _, _) = plays_silently();
+    page.hidden(true);
+    page.on(unmute);
+    assert!(page.paused());
+    assert_eq!(page.dom.take_console_notes().len(), 1);
+    page.hidden(false);
+    assert!(page.paused(), "nor is it heard then");
+
+    // There is nothing to be heard of this one.
+    let (mut page, frame, player, _) = plays_silently();
+    page.acted(frame, true);
+    page.tell(
+        player,
+        MediaPlayerEvent::Metadata {
+            duration: 4.0,
+            video: None,
+            has_sound: false,
+        },
+    );
+    page.hidden(true);
+    page.on(unmute);
+    assert!(page.paused());
+    page.hidden(false);
+    assert!(!page.paused());
+
+    // One that was paused isn't played by that.
+    let (mut page, frame, _, _) = plays_silently();
+    page.acted(frame, true);
+    page.on(|cx, element| cx.pause_media(element));
+    page.hidden(true);
+    page.on(unmute);
+    assert!(page.paused());
 }
 
 /// Script may play it too, wherever it is, and has the last word.
@@ -1089,6 +1334,7 @@ fn the_position_set_before_it_is_known_what_the_file_has() {
             MediaPlayerEvent::Metadata {
                 duration: 4.0,
                 video: None,
+                has_sound: true,
             },
         );
         assert_eq!(page.position(), starts);
@@ -1709,6 +1955,7 @@ fn another_load() {
         MediaPlayerEvent::Metadata {
             duration: 9.0,
             video: None,
+            has_sound: true,
         },
     );
     assert_eq!(page.state().1, MediaReadyState::Nothing);
@@ -1722,6 +1969,7 @@ fn another_load() {
         MediaPlayerEvent::Metadata {
             duration: 9.0,
             video: None,
+            has_sound: true,
         },
     );
     assert_eq!(page.state().1, MediaReadyState::Nothing);
@@ -2487,6 +2735,7 @@ fn what_keeps_an_element_no_one_holds() {
         MediaPlayerEvent::Metadata {
             duration: 4.0,
             video: None,
+            has_sound: true,
         },
     );
     waited_for.tell(player, MediaPlayerEvent::Loading(false));

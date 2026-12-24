@@ -642,7 +642,8 @@ fn how_long_it_is_shows_to_who_plays_it() {
         told.next(),
         PlayerEvent::Metadata {
             duration: None,
-            video: None
+            video: None,
+            has_sound: true
         }
     );
     station.is_over();
@@ -657,7 +658,8 @@ fn how_long_it_is_shows_to_who_plays_it() {
         told.next(),
         PlayerEvent::Metadata {
             duration,
-            video: None
+            video: None,
+            has_sound: true
         }
     );
 }

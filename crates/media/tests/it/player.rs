@@ -92,7 +92,8 @@ fn a_file_is_played_from_its_start_to_its_end() {
         told.next(),
         PlayerEvent::Metadata {
             duration,
-            video: None
+            video: None,
+            has_sound: true
         }
     );
     told.until(Ready::Enough);
@@ -566,7 +567,8 @@ fn how_long_it_is_is_told_again_once_it_is_known() {
         told.next(),
         PlayerEvent::Metadata {
             duration: None,
-            video: None
+            video: None,
+            has_sound: true
         }
     );
     let whole = 10_368.0 / 22_050.0;
@@ -580,7 +582,8 @@ fn how_long_it_is_is_told_again_once_it_is_known() {
         told.next(),
         PlayerEvent::Metadata {
             duration,
-            video: None
+            video: None,
+            has_sound: true
         }
     );
     loop {

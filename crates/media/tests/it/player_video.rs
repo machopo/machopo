@@ -300,6 +300,7 @@ fn the_first_picture_is_seen_before_it_plays() {
             PlayerEvent::Metadata {
                 duration: Some(99.0 / 25.0),
                 video: Some(video),
+                has_sound: true
             }
         );
         cinema.told.until(Ready::Enough);
@@ -726,7 +727,12 @@ fn pictures_alone_go_by_the_clock_of_the_computer() {
     let mut unknown = Movie::new(18);
     unknown.sound.entry = entry(b"ac-3", &[]);
     for movie in [without, unknown] {
-        let cinema = Cinema::of_movie(&movie);
+        let cinema = Parts::of_movie(&movie, &hardware(Kind::Works)).plays(times(18), RATE);
+        let PlayerEvent::Metadata { has_sound, .. } = cinema.told.next() else {
+            panic!("it is told first");
+        };
+        assert!(!has_sound);
+        cinema.told.until(Ready::Enough);
         let started = Instant::now();
         cinema.player.play();
         cinema.screen.until_seen(LONG * 17);

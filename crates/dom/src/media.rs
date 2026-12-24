@@ -98,10 +98,14 @@ pub trait MediaPlayer {
 pub enum MediaPlayerEvent {
     /// More of the file is on its way, or no more is for now.
     Loading(bool),
-    /// The first: how long it is, in seconds (infinity if it isn't known), and
-    /// how large its pictures are seen, in CSS pixels, if it has some and they
-    /// are.
-    Metadata { duration: f64, video: Option<Size> },
+    /// The first: how long it is, in seconds (infinity if it isn't known), how
+    /// large its pictures are seen, in CSS pixels, if it has some and they are, and
+    /// whether it has sound.
+    Metadata {
+        duration: f64,
+        video: Option<Size>,
+        has_sound: bool,
+    },
     /// What is seen from now on is of another size.
     Resized(Size),
     /// It is this long, as has turned out.
@@ -168,6 +172,8 @@ pub enum PlayError {
     End,
     /// The element was taken out of its document.
     Removed,
+    /// Nobody hears it, and its page was hidden.
+    Hidden,
     /// None of what it could load can be played.
     NoSource,
     /// That was known as `play()` was called.
@@ -247,6 +253,9 @@ struct MediaState {
     /// HTML's "can autoplay flag".
     can_autoplay: bool,
     paused: bool,
+    /// It is only because its page is hidden, and goes on once that is shown
+    /// (Chromium's `visibility_pause_reason_`).
+    is_paused_hidden: bool,
     /// The player was told to play.
     playing: bool,
     /// It came to its end.
@@ -259,6 +268,8 @@ struct MediaState {
     duration: f64,
     /// How large its pictures are, if there are any to be seen.
     video: Option<Size>,
+    /// Of a file whose metadata is there.
+    has_sound: bool,
     /// HTML's "official playback position", the same till script is done:
     /// stale after.
     position: f64,
@@ -311,12 +322,14 @@ impl Default for MediaState {
             ignore_preload_none: false,
             can_autoplay: true,
             paused: true,
+            is_paused_hidden: false,
             playing: false,
             at_end: false,
             seeking: false,
             sought: 0.0,
             duration: f64::NAN,
             video: None,
+            has_sound: false,
             position: 0.0,
             position_stale: true,
             start: 0.0,
@@ -893,19 +906,38 @@ impl<'gc> Cx<'_, 'gc> {
         self.with_media(element, |media| media.adopted());
     }
 
+    /// The media elements of `context`, but for those that never did anything.
+    fn context_media(&self, context: Gc<'gc, ExecutionContext>) -> Vec<NodeRef<'gc>> {
+        let Some(list) = context.media.get(self.gc) else {
+            return Vec::new();
+        };
+        (0..list.len())
+            .filter_map(|index| list.get(self.gc, index)?.element.get(self.gc))
+            .collect()
+    }
+
     /// `context` is over: its media elements let go of all they have.
     pub(crate) fn abort_context_media(&self, context: Gc<'gc, ExecutionContext>) {
-        let Some(list) = context.media.get(self.gc) else {
-            return;
-        };
+        let elements = self.context_media(context);
         context.media.set(self.gc, None);
-        for index in 0..list.len() {
-            let element = list
-                .get(self.gc, index)
-                .and_then(|entry| entry.element.get(self.gc));
-            if let Some(element) = element {
-                self.with_media(element, |media| media.context_destroyed());
-            }
+        for element in elements {
+            self.with_media(element, |media| media.context_destroyed());
+        }
+    }
+
+    /// `window`'s page was hidden: its videos that nobody hears are paused, until it
+    /// is shown again (Chromium's
+    /// `WebMediaPlayerImpl::UpdateBackgroundVideoOptimizationState`).
+    pub fn pause_hidden_videos(&self, window: Gc<'gc, Window>) {
+        for element in self.context_media(self.window_context(window)) {
+            self.with_media(element, |media| media.pause_hidden());
+        }
+    }
+
+    /// `window`'s page is shown: those go on.
+    pub fn resume_hidden_videos(&self, window: Gc<'gc, Window>) {
+        for element in self.context_media(self.window_context(window)) {
+            self.with_media(element, |media| media.resume_hidden());
         }
     }
 
@@ -1096,10 +1128,19 @@ impl<'gc> Cx<'_, 'gc> {
             }
             match event {
                 MediaPlayerEvent::Loading(loading) => media.set_loading(*loading),
-                MediaPlayerEvent::Metadata { duration, video } => {
+                MediaPlayerEvent::Metadata {
+                    duration,
+                    video,
+                    has_sound,
+                } => {
                     media.state.duration = *duration;
+                    media.state.has_sound = *has_sound;
                     media.set_video(*video);
                     media.set_ready(MediaReadyState::Metadata);
+                    let window = media.window();
+                    if window.is_some_and(|window| self.page_hidden(window)) {
+                        media.pause_hidden();
+                    }
                 }
                 MediaPlayerEvent::Resized(size) => {
                     media.set_video(Some(*size));
@@ -1692,6 +1733,7 @@ impl<'gc> Media<'_, '_, 'gc> {
         self.state.player = None;
         self.set_video(None);
         self.state.playing = false;
+        self.state.is_paused_hidden = false;
         self.state.at_end = false;
         self.state.seeking = false;
         // What a player asked for before is made for is no load of its.
@@ -1980,6 +2022,7 @@ impl<'gc> Media<'_, '_, 'gc> {
             != 0;
         self.state.can_autoplay
             && self.state.paused
+            && !self.state.is_paused_hidden
             && self.has_autoplay()
             && !sandboxed
             && (self.cx.may_autoplay(self.document()) || self.may_play_muted())
@@ -2031,9 +2074,14 @@ impl<'gc> Media<'_, '_, 'gc> {
         self.state.ready >= MediaReadyState::Metadata && self.would_play()
     }
 
-    /// `play()`'s steps (HTML's "internal play steps").
+    /// `play()`'s steps.
     fn play(&mut self) {
         self.stop_watching();
+        self.play_internal();
+    }
+
+    /// HTML's "internal play steps".
+    fn play_internal(&mut self) {
         if self.state.network == MediaNetworkState::Empty {
             self.select();
         }
@@ -2053,6 +2101,7 @@ impl<'gc> Media<'_, '_, 'gc> {
             self.settle_plays(None);
         }
         self.state.can_autoplay = false;
+        self.state.is_paused_hidden = false;
         self.state.ignore_preload_none = true;
         self.preload_changed();
         self.update_playing();
@@ -2061,6 +2110,7 @@ impl<'gc> Media<'_, '_, 'gc> {
     /// HTML's "internal pause steps", the promises rejected for `reason`.
     fn pause(&mut self, reason: PlayError) {
         self.state.can_autoplay = false;
+        self.state.is_paused_hidden = false;
         if !self.state.paused {
             self.state.paused = true;
             self.time_update(false);
@@ -2069,6 +2119,27 @@ impl<'gc> Media<'_, '_, 'gc> {
             self.settle_plays(Some(reason));
         }
         self.update_playing();
+    }
+
+    /// Its page is hidden. If nobody hears it either it is paused: neither is it
+    /// decoded then, nor read.
+    fn pause_hidden(&mut self) {
+        let is_silent = !self.state.has_sound || self.effective_volume() == 0.0;
+        if is_silent && self.cx.is_video(self.element) && self.potentially_playing() {
+            let can_autoplay = self.state.can_autoplay;
+            self.pause(PlayError::Hidden);
+            self.state.can_autoplay = can_autoplay;
+            self.state.is_paused_hidden = true;
+        }
+    }
+
+    /// It goes on as if it hadn't been paused for that, if it was.
+    fn resume_hidden(&mut self) {
+        if self.state.is_paused_hidden {
+            let can_autoplay = self.state.can_autoplay;
+            self.play_internal();
+            self.state.can_autoplay = can_autoplay;
+        }
     }
 
     /// HTML's "notify about playing".
@@ -2187,8 +2258,16 @@ impl<'gc> Media<'_, '_, 'gc> {
     /// Nobody heard it until now: it may have been let play only for that (Blink's
     /// `AutoplayPolicy::RequestAutoplayUnmute`).
     fn check_unmute(&mut self) {
-        let is_heard = self.effective_volume() > 0.0 && !self.state.paused;
-        if is_heard && !self.cx.may_autoplay(self.document()) {
+        let would_play = !self.state.paused || self.state.is_paused_hidden;
+        if self.effective_volume() == 0.0 || !would_play {
+            return;
+        }
+        if self.cx.may_autoplay(self.document()) {
+            // It is heard now, though its page is hidden.
+            if self.state.has_sound {
+                self.resume_hidden();
+            }
+        } else {
             self.cx.warn_console(
                 Some(self.cx.node_id(self.document())),
                 "Unmuting failed and the element was paused instead because the user didn't \

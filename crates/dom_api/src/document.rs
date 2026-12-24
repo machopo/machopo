@@ -887,7 +887,9 @@ pub(crate) fn prerendering<'gc>(_: &ApiCx<'_, 'gc>, _: NodeRef<'gc>) -> Result<b
 /// Before that, the windows' page visibility observers (Blink's
 /// `PageVisibilityObserver`s, as `Page::SetVisibilityState` tells them
 /// first): hidden, their wake locks are released; shown, their
-/// geolocations start the requests made while hidden.
+/// geolocations start the requests made while hidden. After it, the videos
+/// that nobody hears are paused, or go on, as in Chromium: a page that pauses
+/// its videos itself, and plays those again that did, finds them playing.
 pub fn page_visibility_changed<H: crate::typed::ScriptHost>(
     host: &mut H,
     top: &dom::NodeRoot,
@@ -901,9 +903,8 @@ pub fn page_visibility_changed<H: crate::typed::ScriptHost>(
             if let Some(window) = cx.window_of(document) {
                 if visible {
                     crate::geolocation::page_shown(cx, window);
-                } else {
-                    windows.push(elise::Persistent::new(cx.gc, window));
                 }
+                windows.push(elise::Persistent::new(cx.gc, window));
             }
         }
         (
@@ -914,8 +915,10 @@ pub fn page_visibility_changed<H: crate::typed::ScriptHost>(
             windows,
         )
     });
-    for window in &windows {
-        crate::wake_lock::page_hidden(host, window);
+    if !visible {
+        for window in &windows {
+            crate::wake_lock::page_hidden(host, window);
+        }
     }
     for document in documents {
         crate::event_target::fire_event(
@@ -926,4 +929,14 @@ pub fn page_visibility_changed<H: crate::typed::ScriptHost>(
             false,
         );
     }
+    host.mutate(|cx| {
+        for window in &windows {
+            let window = window.get(cx.gc);
+            if visible {
+                cx.resume_hidden_videos(window);
+            } else {
+                cx.pause_hidden_videos(window);
+            }
+        }
+    });
 }

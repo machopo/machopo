@@ -92,6 +92,11 @@ fn play_error(error: PlayError) -> ApiError {
             "The play() request was interrupted because the media was removed from the document. \
              https://goo.gl/LdLk22",
         ),
+        PlayError::Hidden => (
+            ExceptionName::Abort,
+            "The play() request was interrupted because video-only background media was paused \
+             to save power. https://goo.gl/LdLk22",
+        ),
         PlayError::NoSource => (
             ExceptionName::NotSupported,
             "Failed to load because no supported source was found.",

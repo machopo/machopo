@@ -18,14 +18,14 @@
 | 1h WPT、情境、`about:demo`、整段的檢查 | ✅ | 2026-12-24 |
 | 2a WebM 和 MP4 裡的 VP9 | ✅ | 2026-12-24 |
 | 2b 沒有人看時不解碼；解碼器 10 秒沒有用到就放掉 | ✅ | 2026-12-25 |
-| 2c 沒有聲音的影片在背景分頁裡暫停 | | |
+| 2c 沒有聲音的影片在背景分頁裡暫停 | ✅ | 2026-12-25 |
 | 2d 用真的 `<video>` 量 1080p 60 fps；整段的檢查 | | |
 | 3 控制列、`poster`、全螢幕 | | |
 | 4 script 拿得到畫面 | | |
 
 ## 驗收
 
-指令的簡寫：**拆**是 `cargo test -p media --test it mp4_pictures`，**WebM** 是 `cargo test -p media --test it webm_pictures`，**下載**是 `cargo test -p media --test it download`，**解**是 `cargo test -p media --test it video_decoder`，**單元**是 `cargo test -p media --lib`，**播**是 `cargo test -p media --test it player_video`，**沒人看**是 `cargo test -p media --test it player_unwatched`（真的等 10 秒，共約 20 秒），**交**是 `cargo test -p renderer --lib video_output`，**元素**是 `cargo test -p renderer --lib media_player`。
+指令的簡寫：**拆**是 `cargo test -p media --test it mp4_pictures`，**WebM** 是 `cargo test -p media --test it webm_pictures`，**下載**是 `cargo test -p media --test it download`，**解**是 `cargo test -p media --test it video_decoder`，**單元**是 `cargo test -p media --lib`，**播**是 `cargo test -p media --test it player_video`，**沒人看**是 `cargo test -p media --test it player_unwatched`（真的等 10 秒，共約 20 秒），**交**是 `cargo test -p renderer --lib video_output`，**元素**是 `cargo test -p renderer --lib media_player`，**DOM** 是 `cargo test -p dom --test it media`。
 
 | 步驟 | 項目 | 怎麼驗證 |
 | --- | --- | --- |
@@ -100,6 +100,12 @@
 | | 只在 GPU 上的畫面不見了，放掉解碼器之後也拿得回來 | 沒人看：`one_whose_picture_is_lost` |
 | | 捲出畫面、分頁到背景傳得到播放器 | 交：`it_hears_whether_it_is_on_the_screen` |
 | | Linux 上放掉的記憶體還給系統 | `cargo test -p media_ffmpeg --test it memory` |
+| 2c | 靜音的、檔案沒有聲音的 `<video>` 在分頁藏起來時暫停，切回來從停的地方接著播；有聲音的、`<audio>`、本來就沒在播的不受影響 | DOM：`a_silent_video_rests_while_its_page_is_hidden`、`what_rests_while_its_page_is_hidden`；`python3 scripts/test.py scenarios video` |
+| | 正要播的 `play()` 失敗，訊息和 Chrome 一樣；檔案有沒有聲音後來才知道時也會停 | DOM：`a_video_that_was_about_to_play_as_its_page_is_hidden` |
+| | 之後 script 做的事說了算；取消靜音就接著播，還不准出聲音的不播 | DOM：`a_video_of_a_hidden_page_does_what_script_says`、`a_video_of_a_hidden_page_that_is_heard` |
+| | 靠 `autoplay` 播的，藏著時不會自己又播，回來之後捲出畫面照樣暫停 | DOM：`an_autoplaying_video_of_a_hidden_page` |
+| | 網頁的 `visibilitychange` 跑完才暫停、才接著播 | `cargo test -p dom_js --test it media_elements`：`a_silent_video_while_the_page_is_hidden` |
+| | 播放器說得出檔案有沒有聲音 | 播：`pictures_alone_go_by_the_clock_of_the_computer`；元素：`what_a_player_says_is_told_to_its_element` |
 
 ## 做過的檢查
 
@@ -225,3 +231,11 @@
   - 換新的解碼器之前就記成「來不及了」，趕上之後多丟一張。
   - 放掉解碼器時沒有重說現在這一張，看的人手上可能還排著之後的。
 - mutation test：弄壞 82 個地方，漏了 18 個。6 個弄壞的是多餘的程式，拿掉了；9 個補了測試，重跑都抓到；剩下 3 個看不出或做不出來（`docs/test-gaps.md`）。
+
+**2c**
+
+2026-12-25，同一台。
+
+- `cargo test`：`dom` 534、`dom_api` 399、`dom_js` 1,083、`media` 480、`renderer` 427，全過；clippy、`cargo fmt --check`、`sanity.py` 的八項和 `scenarios video` 也是。
+- 上游的 WPT 沒有測這件事的（`page-visibility/` 和 `media-elements/` 都沒有），所以寫在 `dom`、`dom_js` 的測試和情境裡。
+- mutation test：弄壞 32 個地方，漏了 3 個。2 個補了測試，重跑都抓到（播完之後切走再切回來不會又從頭播；分頁看得到時，知道檔案有沒有聲音那一刻不會停）；另一個是等價的（`docs/test-gaps.md`）。

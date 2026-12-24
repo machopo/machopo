@@ -79,10 +79,12 @@ pub enum Ready {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PlayerEvent {
     /// The first: how many seconds the file has, as far as it says or can be
-    /// guessed; and what its pictures are, if it is played with them.
+    /// guessed; what its pictures are, if it is played with them; and whether it
+    /// has sound.
     Metadata {
         duration: Option<f64>,
         video: Option<VideoInfo>,
+        has_sound: bool,
     },
     /// It has this many seconds, as has turned out.
     Duration(f64),
@@ -1009,7 +1011,12 @@ impl Shared {
                     .zip(self.video.as_ref())
                     .map(|(config, output)| Video::new(config, output));
                 let duration = track.frames.map(|count| seconds(frames(count), track.rate));
-                self.tell(state, PlayerEvent::Metadata { duration, video });
+                let metadata = PlayerEvent::Metadata {
+                    duration,
+                    video,
+                    has_sound: track.format.is_some(),
+                };
+                self.tell(state, metadata);
                 if state.playing {
                     self.open_sink(state);
                 }

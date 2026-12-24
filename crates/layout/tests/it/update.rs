@@ -593,6 +593,7 @@ fn told_of_pictures(page: &mut Page, size: gfx::Size) {
         let metadata = dom::MediaPlayerEvent::Metadata {
             duration: 1.0,
             video: Some(size),
+            has_sound: true,
         };
         cx.media_player_event(element, load.player, &metadata);
     });

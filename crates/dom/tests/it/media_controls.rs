@@ -361,6 +361,7 @@ fn it_goes_elsewhere() {
         MediaPlayerEvent::Metadata {
             duration: 8.0,
             video: None,
+            has_sound: true,
         },
     );
     assert_eq!(times(&mut page), "0:03 / 0:08");
@@ -438,6 +439,7 @@ fn without_an_end() {
         MediaPlayerEvent::Metadata {
             duration: f64::INFINITY,
             video: None,
+            has_sound: true,
         },
     );
     page.ready(player, MediaReadyState::EnoughData);

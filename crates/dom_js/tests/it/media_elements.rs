@@ -87,6 +87,7 @@ fn all_there(page: &mut Page, sink: &Sink) {
             MediaPlayerEvent::Metadata {
                 duration: 4.0,
                 video: None,
+                has_sound: true,
             },
             MediaPlayerEvent::Ready(MediaReadyState::EnoughData),
         ] {
@@ -232,6 +233,7 @@ fn how_large_a_video_is() {
         MediaPlayerEvent::Metadata {
             duration: 4.0,
             video: Some(gfx::Size::new(320, 240)),
+            has_sound: true,
         },
         MediaPlayerEvent::Resized(gfx::Size::new(200, 150)),
     ] {
@@ -243,6 +245,40 @@ fn how_large_a_video_is() {
     }
     assert_eq!(page.value("log.join()"), "320x240x1,200x150x1");
     assert_eq!(page.value("[v.width, v.height].join()"), "100,0");
+}
+
+/// A page that pauses its videos itself as it is hidden, and plays those again that did,
+/// finds them playing; and is told why one it is about to play doesn't.
+#[test]
+fn a_silent_video_while_the_page_is_hidden() {
+    let (mut page, sink) = page();
+    page.exec(
+        "var v = watch(document.body.appendChild(document.createElement('video')));
+         v.muted = true;
+         v.src = 'a.mp4';
+         v.play().catch(() => {});
+         document.onvisibilitychange = () => log.push([document.visibilityState, v.paused].join(' '));",
+    );
+    all_there(&mut page, &sink);
+    log(&mut page);
+    page.engine.set_page_visible(false);
+    assert_eq!(log(&mut page), "hidden false,pause");
+    assert_eq!(page.value("v.paused"), "true");
+    page.engine.set_page_visible(true);
+    assert_eq!(log(&mut page), "visible true,play,playing");
+
+    page.exec(
+        "v.load();
+         v.play().catch(e => log.push(e.name + ': ' + e.message));",
+    );
+    page.engine.set_page_visible(false);
+    log(&mut page);
+    all_there(&mut page, &sink);
+    assert_eq!(
+        log(&mut page),
+        "pause,AbortError: The play() request was interrupted because video-only background \
+         media was paused to save power. https://goo.gl/LdLk22,canplay"
+    );
 }
 
 /// `load()` settles what waits before it returns: the reactions come

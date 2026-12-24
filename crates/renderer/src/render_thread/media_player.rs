@@ -496,14 +496,25 @@ impl ElementPlayer {
             ) if seeks != self.seeks.get() => {
                 return events;
             }
-            MediaEvent::Player(_, PlayerEvent::Metadata { duration, video }) => {
+            MediaEvent::Player(
+                _,
+                PlayerEvent::Metadata {
+                    duration,
+                    video,
+                    has_sound,
+                },
+            ) => {
                 // Of a file that may go on for ever, for all that is known.
                 let duration = duration.unwrap_or(f64::INFINITY);
                 self.duration.set(duration);
                 self.ready.set(Some(Ready::Metadata));
                 self.rotation.set(video.map(|video| video.rotation));
                 let video = video.map(|video| video.size);
-                events.push(MediaPlayerEvent::Metadata { duration, video });
+                events.push(MediaPlayerEvent::Metadata {
+                    duration,
+                    video,
+                    has_sound,
+                });
             }
             MediaEvent::Player(_, PlayerEvent::Resized(size)) => {
                 events.push(MediaPlayerEvent::Resized(size));
@@ -1111,6 +1122,7 @@ mod tests {
         MediaPlayerEvent::Metadata {
             duration,
             video: None,
+            has_sound: true,
         }
     }
 
@@ -1118,6 +1130,7 @@ mod tests {
         PlayerEvent::Metadata {
             duration,
             video: None,
+            has_sound: true,
         }
     }
 
@@ -1144,7 +1157,9 @@ mod tests {
                 told.extend(events);
             }
             let is_size = |event: &MediaPlayerEvent| match event {
-                MediaPlayerEvent::Metadata { duration, video } => {
+                MediaPlayerEvent::Metadata {
+                    duration, video, ..
+                } => {
                     assert!((2.0..2.1).contains(duration), "{what}: {duration}");
                     Some(*video)
                 }
@@ -1210,6 +1225,17 @@ mod tests {
         let duration = f64::INFINITY;
         assert_eq!(events(metadata(None)), [metadata_told(duration)]);
         assert_eq!(handle.buffered(), [], "of nobody knows how long");
+        let silent = PlayerEvent::Metadata {
+            duration: None,
+            video: None,
+            has_sound: false,
+        };
+        let told = MediaPlayerEvent::Metadata {
+            duration,
+            video: None,
+            has_sound: false,
+        };
+        assert_eq!(events(silent), [told]);
         assert_eq!(
             events(PlayerEvent::Duration(4.0)),
             [MediaPlayerEvent::Duration(4.0)]

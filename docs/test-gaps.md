@@ -782,6 +782,7 @@
 - `media` 的 `player.rs` 的 `is_at` 每 64 KiB 才記一個位置、已經丟掉的部分不再記著：看不出，多記的只佔記憶體。留著是因為電台可以一直播下去。
 - `media` 的 `player.rs` 的 `position` 丟掉 `AudioTimeline` 裡已經播過的部分：看不出，多記的只佔記憶體。留著是因為頁面可以一直改速度，每次多一筆。
 - `media` 的 `player.rs` 的 `loaded` 先看長度是不是現在才知道，才叫 `Media` thread 去看：不看也一樣，只是每次檔案停止下載時多開一條馬上收掉的 thread。
+- `dom_api` 的 `page_visibility_changed` 只在藏起來時放掉 wake lock：顯示時也放一次沒有差別，藏著時拿不到，那時一個都沒有。
 - `media` 的 `media_threads.rs` 的 `next` 只留一條 thread 等過一陣子才有事做的 player：每條都等也看不出，只是多佔著 thread。
 - `media` 的 `player/video_renderer.rs` 的 `see_to_pictures` 在影像的 thread 沒在跑時丟掉已經過去的封包：看不出。不丟時積到 300 張或 75 MiB，影像的 thread 會起來一次把它們丟掉，中間多佔著記憶體。
 - `media` 的 `mpeg_audio_demuxer.rs` 的 `seek` 把要找的位置加上編碼器在開頭補的那段：看不出。不加時只是早一點點開始（多半 25 ms），往前多讀的一秒照樣夠解碼器用。留著是因為兩邊的位置本來就差那麼多。

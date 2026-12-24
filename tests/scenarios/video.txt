@@ -1,5 +1,6 @@
 # about:demo's test card, a <video> that nobody hears: it plays by itself
-# where it is seen, before anyone acts on the page, and is paused elsewhere.
+# where it is seen, before anyone acts on the page, and is paused elsewhere,
+# and while another tab is shown.
 # After a click it is where it is sent, with that second's picture, fills its
 # frame as it is told to, and goes to its end, with its sound too. So does the
 # same as WebM.
@@ -12,6 +13,12 @@ wait-text #video-note "Playing."
 scroll-to h1
 wait-text #video-note "Paused."
 scroll-to #video-film
+wait-text #video-note "Playing."
+key primary+t
+navigate pages/tab-one.html
+wait-text #name "one"
+key primary+1
+wait-text #video-hidden "It was paused while this tab was in the background."
 wait-text #video-note "Playing."
 click #video-pause-btn
 wait-text #video-note "Paused."

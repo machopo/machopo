@@ -427,7 +427,8 @@ fn how_long_it_is_may_show_after_it_was_sent_elsewhere() {
         told.next(),
         PlayerEvent::Metadata {
             duration,
-            video: None
+            video: None,
+            has_sound: true
         }
     );
     told.until(Ready::Enough);
@@ -478,7 +479,8 @@ fn how_long_it_is_may_show_as_it_is_sent_elsewhere() {
         told.next(),
         PlayerEvent::Metadata {
             duration: None,
-            video: None
+            video: None,
+            has_sound: true
         }
     );
     told.until(Ready::Enough);
@@ -563,7 +565,8 @@ fn of_a_station_it_goes_back_as_far_as_is_there() {
         told.next(),
         PlayerEvent::Metadata {
             duration: None,
-            video: None
+            video: None,
+            has_sound: true
         }
     );
     told.until(Ready::Enough);
@@ -732,7 +735,8 @@ fn how_long_it_is_shows_once_all_of_it_is_there() {
             told.next(),
             PlayerEvent::Metadata {
                 duration: None,
-                video: None
+                video: None,
+                has_sound: true
             }
         );
         told.until(Ready::Enough);

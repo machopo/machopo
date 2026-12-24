@@ -228,6 +228,7 @@ impl Page {
         self.tell(&MediaPlayerEvent::Metadata {
             duration: 4.0,
             video: None,
+            has_sound: true,
         });
         self.tell(&MediaPlayerEvent::Ready(MediaReadyState::EnoughData));
     }
@@ -345,6 +346,7 @@ fn a_player_from_the_frames_sink() {
     page.tell(&MediaPlayerEvent::Metadata {
         duration: 4.0,
         video: None,
+        has_sound: true,
     });
     assert!(matches!(page.get("readyState"), Ret::U32(1)));
     // One that isn't secure is asked for as if it were, wherever it leads.
@@ -482,6 +484,7 @@ fn promises_settled_as_chrome_says() {
     page.tell(&MediaPlayerEvent::Metadata {
         duration: 4.0,
         video: None,
+        has_sound: true,
     });
     page.tell(&MediaPlayerEvent::Ended);
     assert_eq!(
