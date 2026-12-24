@@ -72,6 +72,41 @@ fn a_page_shows_its_video() {
     assert_drawn(&frame, [0, 0, 0]);
 }
 
+/// Its poster is where its picture would be, though that is there, till it is sent
+/// somewhere: then the picture is.
+#[test]
+fn a_poster_is_drawn_until_the_video_is_used() {
+    for (test, uses) in [("poster", false), ("poster-used", true)] {
+        let frame = render(
+            test,
+            &format!(
+                "<video preload=auto src=turned.mp4 poster=\"data:image/svg+xml,
+                   <svg xmlns='http://www.w3.org/2000/svg' width='64' height='96'>
+                   <rect width='64' height='96' fill='rgb(10,200,30)'/></svg>\"></video>
+                 <script>
+                   const root = document.documentElement;
+                   root.className = 'reftest-wait';
+                   const video = document.querySelector('video');
+                   const drawn = () => requestAnimationFrame(() => root.className = '');
+                   video.onseeked = drawn;
+                   video.oncanplaythrough = () => {{
+                     video.oncanplaythrough = null;
+                     if ({uses}) video.currentTime = 0; else drawn();
+                   }};
+                 </script>"
+            ),
+        );
+        if uses {
+            assert_drawn(&frame, [128, 128, 128]);
+            continue;
+        }
+        for (x, expected) in [(10, [128; 3]), (30, [10, 200, 30]), (74, [10, 200, 30])] {
+            let i = (10 * SIZE.width as usize + x) * 4;
+            assert_eq!(frame.pixels[i..i + 3], expected, "at {x}");
+        }
+    }
+}
+
 /// Nothing else on the page asks for the frame that has it.
 #[test]
 fn a_video_that_comes_is_drawn() {

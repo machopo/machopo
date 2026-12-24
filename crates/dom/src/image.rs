@@ -19,6 +19,10 @@
 //! fired. An update since makes an older step do nothing (the loader's
 //! generation).
 //!
+//! A `<video>`'s `poster` is loaded the same way (Blink's
+//! `HTMLVideoElement` has an `ImageLoader` too): its requests wait and delay
+//! the load event as an `<img>`'s, but no event tells of them.
+//!
 //! The DOM keeps the file and its natural size, which the host read from
 //! its header; raster decodes it when it draws it. An element in a
 //! document no window shows doesn't load (`createHTMLDocument`'s).
@@ -289,7 +293,8 @@ impl Requests {
     }
 }
 
-/// An `<img>`'s requests (Blink's `ImageLoader`), made at its first update.
+/// The requests of an `<img>`, or of a `<video>` for its poster (Blink's
+/// `ImageLoader`), made at its first update.
 #[derive(GcObject)]
 pub struct ImageLoader {
     /// Taken and put back (a move, no borrow).
@@ -421,7 +426,8 @@ pub enum ImageTaskAction {
 }
 
 /// What an image's event task found (`Cx::take_image_event`): the event to
-/// fire (none for an `error` of a reaction to environment changes), and
+/// fire (none for an `error` of a reaction to environment changes, nor for a
+/// poster), and
 /// the `decode()` promises to resolve (`load`) or reject.
 pub struct ImageEvent {
     pub load: bool,
@@ -664,10 +670,18 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
-    /// `element`, an `<img>`, was adopted into another document: its image
-    /// data updated (HTML's relevant mutations).
+    /// `element`, a `<video>`, has another `poster`, or none.
+    pub(crate) fn poster_changed(&self, element: NodeRef<'gc>) {
+        // One that never had any has no requests to change.
+        if self.image_loader(element).is_some() || self.image_src(element).is_some() {
+            self.update_image_data(element);
+        }
+    }
+
+    /// `element`, an `<img>` or a `<video>` with a poster, was adopted into
+    /// another document: its image data updated (HTML's relevant mutations).
     pub(crate) fn image_adopted(&self, element: NodeRef<'gc>) {
-        if self.is_img(element) {
+        if self.is_img(element) || self.is_video(element) && self.image_loader(element).is_some() {
             // The images it waits for its new document uses now: one its
             // update waits for still isn't asked for again, and its old
             // document's shutting down doesn't make it unwanted.
@@ -689,12 +703,13 @@ impl<'gc> Cx<'_, 'gc> {
             .is_some_and(|loading| loading.borrow().to_str().eq_ignore_ascii_case("lazy"))
     }
 
-    /// HTML's "will lazy load element steps" for `element`: lazy, scripting
-    /// enabled for its document (a window, and not sandboxed without
+    /// HTML's "will lazy load element steps" for `element`, an `<img>`: lazy,
+    /// scripting enabled for its document (a window, and not sandboxed without
     /// `allow-scripts`; Blink's `CanExecuteScripts`).
     fn will_lazy_load(&self, element: NodeRef<'gc>) -> bool {
         let document = self.document_of(element);
-        self.is_lazy_image(element)
+        self.is_img(element)
+            && self.is_lazy_image(element)
             && self.window_of(document).is_some()
             && !self.scripts_sandboxed(document)
     }
@@ -814,10 +829,16 @@ impl<'gc> Cx<'_, 'gc> {
             .is_some_and(|loader| self.read_requests(loader, |requests| requests.wait_for(key)))
     }
 
-    /// `element`'s `src`, if not empty, at density 1: its source when it
-    /// doesn't use `srcset` or `<picture>`.
+    /// `element`'s `src`, or a `<video>`'s `poster` (Blink's
+    /// `ImageSourceURL`), if not empty, at density 1: its source when it doesn't
+    /// use `srcset` or `<picture>`.
     pub fn image_src(&self, element: NodeRef<'gc>) -> Option<(String, f64)> {
-        let src = self.attribute_value_by_id(element, names::local::SRC)?;
+        let name = if self.is_video(element) {
+            names::local::POSTER
+        } else {
+            names::local::SRC
+        };
+        let src = self.attribute_value_by_id(element, name)?;
         let src = src.borrow().to_str().into_owned();
         (!src.is_empty()).then_some((src, 1.0))
     }
@@ -837,15 +858,17 @@ impl<'gc> Cx<'_, 'gc> {
         Some(self.resolve_image_url(element, &src))
     }
 
-    /// Whether `element`, an `<img>`, uses `srcset` or `<picture>` (HTML's):
-    /// its source depends on the environment, selected in its update's
+    /// Whether `element` is an `<img>` that uses `srcset` or `<picture>`
+    /// (HTML's): its source depends on the environment, selected in its update's
     /// microtask.
     pub fn image_uses_srcset_or_picture(&self, element: NodeRef<'gc>) -> bool {
-        self.attribute_value_by_id(element, names::local::SRCSET)
-            .is_some()
-            || self
-                .parent(element)
-                .is_some_and(|parent| self.is_html_named(parent, names::local::PICTURE))
+        self.is_img(element)
+            && (self
+                .attribute_value_by_id(element, names::local::SRCSET)
+                .is_some()
+                || self
+                    .parent(element)
+                    .is_some_and(|parent| self.is_html_named(parent, names::local::PICTURE)))
     }
 
     /// HTML's "update the image data" for `element` again (its environment
@@ -1394,10 +1417,11 @@ impl<'gc> Cx<'_, 'gc> {
                 self.reject_decodes(element, &rejected);
                 self.set_needs_reattach(element);
                 // No image is an error with a `src` (an empty one).
-                let has_src = self
-                    .attribute_value_by_id(element, names::local::SRC)
-                    .is_some();
-                if has_src && has_window {
+                let tells = self.is_img(element)
+                    && self
+                        .attribute_value_by_id(element, names::local::SRC)
+                        .is_some();
+                if tells && has_window {
                     self.set_delaying(loader, element, true);
                     self.queue_image_task(
                         element,
@@ -1620,8 +1644,10 @@ impl<'gc> Cx<'_, 'gc> {
         let id = self.node_id(element);
         let doc = self.document_of(element);
         let document = self.node_id(doc);
+        // A `<video>` has no `referrerpolicy`.
         let referrer_policy = self
             .attribute_value_by_id(element, names::local::REFERRERPOLICY)
+            .filter(|_| self.is_img(element))
             .and_then(|value| crate::ReferrerPolicy::parse_token(&value.borrow().to_str()))
             .unwrap_or_default()
             .or_fallback(self.document_referrer_policy(doc))
@@ -2025,7 +2051,7 @@ impl<'gc> Cx<'_, 'gc> {
         self.set_delaying(loader, element, false);
         Some(ImageEvent {
             load,
-            fire: load || !loader.reacting.get(),
+            fire: self.is_img(element) && (load || !loader.reacting.get()),
             decodes,
         })
     }

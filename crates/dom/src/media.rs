@@ -26,8 +26,8 @@ use site::mixed_content::ResourceKind;
 use crate::media_controls::Shown;
 use crate::window::NativeAction;
 use crate::{
-    Cx, Dom, ExecutionContext, IntersectionObserverPurpose, Microtasks, NameId, Node, NodeId,
-    NodeRef, ScriptCors, Window, names, sites,
+    Cx, Dom, ExecutionContext, ImageState, IntersectionObserverPurpose, Microtasks, NameId, Node,
+    NodeId, NodeRef, ScriptCors, Window, names, sites,
 };
 
 /// How often `timeupdate` fires while it plays, in milliseconds.
@@ -268,6 +268,12 @@ struct MediaState {
     duration: f64,
     /// How large its pictures are, if there are any to be seen.
     video: Option<Size>,
+    /// HTML's "show poster flag": nothing was played, or sought, since its load
+    /// began.
+    show_poster: bool,
+    /// A picture of its file has been there to be seen (Blink's
+    /// `HasAvailableVideoFrame`).
+    has_picture: bool,
     /// Of a file whose metadata is there.
     has_sound: bool,
     /// HTML's "official playback position", the same till script is done:
@@ -329,6 +335,8 @@ impl Default for MediaState {
             sought: 0.0,
             duration: f64::NAN,
             video: None,
+            show_poster: true,
+            has_picture: false,
             has_sound: false,
             position: 0.0,
             position_stale: true,
@@ -461,6 +469,18 @@ impl<'gc> Cx<'_, 'gc> {
 
     pub fn is_video(&self, element: NodeRef<'gc>) -> bool {
         self.is_html_named(element, names::local::VIDEO)
+    }
+
+    /// The poster of `element`, a `<video>`, while that is what it shows (Blink's
+    /// `LayoutVideo::GetDisplayMode`), even if it is still to come: none
+    /// without one, or if it can't be had, as HTML has it (Blink shows
+    /// nothing then).
+    pub fn video_poster(&self, element: NodeRef<'gc>) -> Option<ImageState> {
+        let shows = self.read_media(element, MediaState::shows_poster);
+        shows
+            .then(|| self.image_state(element))
+            .flatten()
+            .filter(|poster| !matches!(poster, ImageState::Failed))
     }
 
     /// How large the pictures of `element`, a `<video>`, are (HTML's natural width
@@ -831,6 +851,7 @@ impl<'gc> Cx<'_, 'gc> {
         match local {
             names::local::CONTROLS if present => self.shadow_tree_type_changed(element),
             names::local::CONTROLSLIST => self.sync_media_controls(element),
+            names::local::POSTER if self.is_video(element) => self.poster_changed(element),
             // Taking it away does nothing.
             names::local::SRC if present => self.with_media(element, |media| {
                 media.state.ignore_preload_none = false;
@@ -1189,6 +1210,11 @@ impl<'gc> Cx<'_, 'gc> {
 }
 
 impl MediaState {
+    /// Whether a poster would be shown, not the file's pictures.
+    fn shows_poster(&self) -> bool {
+        self.show_poster || !self.has_picture
+    }
+
     /// HTML's "ended playback", though it is to start again.
     fn ended(&self) -> bool {
         self.at_end && self.ready >= MediaReadyState::Metadata && self.duration.is_finite()
@@ -1514,6 +1540,7 @@ impl<'gc> Media<'_, '_, 'gc> {
     /// HTML's "resource selection algorithm", as far as it goes at once.
     fn select(&mut self) {
         self.state.network = MediaNetworkState::NoSource;
+        self.set_show_poster(true);
         self.state.played.clear();
         self.state.sought = 0.0;
         self.state.duration = f64::NAN;
@@ -1611,6 +1638,7 @@ impl<'gc> Media<'_, '_, 'gc> {
         self.stop_timers();
         self.state.source = Source::Waiting;
         self.state.network = MediaNetworkState::NoSource;
+        self.set_show_poster(true);
         self.shows = true;
         self.set_delaying(false);
     }
@@ -1728,10 +1756,28 @@ impl<'gc> Media<'_, '_, 'gc> {
         }
     }
 
+    fn set_show_poster(&mut self, show: bool) {
+        self.change_poster_state(|state| state.show_poster = show);
+    }
+
+    fn set_has_picture(&mut self, has: bool) {
+        self.change_poster_state(|state| state.has_picture = has);
+    }
+
+    /// Its poster comes, or goes, by what `change` does: it is laid out anew then.
+    fn change_poster_state(&mut self, change: impl FnOnce(&mut MediaState)) {
+        let shown = self.state.shows_poster();
+        change(&mut self.state);
+        if self.state.shows_poster() != shown && self.cx.image_state(self.element).is_some() {
+            self.cx.set_needs_reattach(self.element);
+        }
+    }
+
     /// The player, or the one asked for, is wanted no more.
     fn drop_player(&mut self) {
         self.state.player = None;
         self.set_video(None);
+        self.set_has_picture(false);
         self.state.playing = false;
         self.state.is_paused_hidden = false;
         self.state.at_end = false;
@@ -1919,6 +1965,9 @@ impl<'gc> Media<'_, '_, 'gc> {
                 self.seek(start);
             }
         }
+        if ready >= CurrentData && self.state.video.is_some() {
+            self.set_has_picture(true);
+        }
         let sought = self.state.seeking && ready >= CurrentData;
         if sought {
             self.finish_seek();
@@ -1973,6 +2022,7 @@ impl<'gc> Media<'_, '_, 'gc> {
 
     /// HTML's "seek", as far as it goes at once.
     fn seek(&mut self, time: f64) {
+        self.set_show_poster(false);
         let Some((from, to)) = self.state.seekable() else {
             self.state.seeking = false;
             return;
@@ -2039,10 +2089,16 @@ impl<'gc> Media<'_, '_, 'gc> {
 
     /// It plays by its `autoplay`.
     fn autoplay(&mut self) {
-        self.state.paused = false;
-        self.fire(names::event::PLAY);
+        self.unpause();
         self.notify_playing();
         self.update_playing();
+    }
+
+    /// It is to play from now on.
+    fn unpause(&mut self) {
+        self.state.paused = false;
+        self.set_show_poster(false);
+        self.fire(names::event::PLAY);
     }
 
     /// It is to play as long as it is seen, whatever the user did (Blink's
@@ -2090,8 +2146,7 @@ impl<'gc> Media<'_, '_, 'gc> {
         }
         let enough = self.state.ready >= MediaReadyState::FutureData;
         if self.state.paused {
-            self.state.paused = false;
-            self.fire(names::event::PLAY);
+            self.unpause();
             if enough {
                 self.notify_playing();
             } else {
@@ -2194,6 +2249,8 @@ impl<'gc> Media<'_, '_, 'gc> {
             }
         }
         if plays {
+            // It was to play before there was a source, as in Blink.
+            self.set_show_poster(false);
             self.start_update_timer(None);
         } else {
             self.state.update_timer = 0;

@@ -97,11 +97,10 @@ fn is_atomic_when_inline<'gc>(dom: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> bool 
     .any(|name| is_html(dom, element, name))
 }
 
-/// An `<img>`'s replaced content: its element's current request's image
-/// (`Cx::image_state`), an SVG image the renderer's by its number; none
-/// without one to show.
-fn image_replaced<'gc>(dom: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> Replaced {
-    Replaced::new(dom.image_state(element).map(|state| match state {
+/// An image an element shows (`Cx::image_state`): an SVG image is the
+/// renderer's, by its number.
+fn image_state(state: dom::ImageState) -> ImageState {
+    match state {
         dom::ImageState::Loading => ImageState::Loading,
         dom::ImageState::Loaded(dom::Image::Raster(data, size)) => {
             ImageState::Loaded { data, size }
@@ -111,7 +110,7 @@ fn image_replaced<'gc>(dom: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> Replaced {
             natural,
         },
         dom::ImageState::Failed => ImageState::Failed,
-    }))
+    }
 }
 
 /// A replaced element: its box shows the image, canvas, video, frame or SVG,
@@ -1825,11 +1824,15 @@ impl BoxTree {
             let replaced = if dom.is_canvas(element) {
                 Replaced::canvas(dom.canvas_size(element))
             } else if dom.is_video(element) {
-                Replaced::video(dom.video_size(element))
+                let size = dom.video_size(element);
+                match dom.video_poster(element) {
+                    Some(poster) => Replaced::poster(image_state(poster), size),
+                    None => Replaced::video(size),
+                }
             } else if dom.is_iframe(element) {
                 Replaced::iframe()
             } else if dom.is_img(element) {
-                image_replaced(dom, element)
+                Replaced::new(dom.image_state(element).map(image_state))
             } else {
                 let (replaced, content) = svg_replaced(cx.dom, element, cx.text);
                 lookups.extend(content);

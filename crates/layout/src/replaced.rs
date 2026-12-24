@@ -132,6 +132,18 @@ impl Replaced {
         }
     }
 
+    /// A video that shows its `poster`: an image, as big, but that it is as big as
+    /// the video, whose pictures are of `size`, till it is there (as HTML has
+    /// it: Blink's takes no room then).
+    pub(crate) fn poster(poster: ImageState, size: Option<Size>) -> Self {
+        let image = Self::new(Some(poster));
+        let is_there = image.image.is_some() || image.svg_image.is_some();
+        Self {
+            kind: None,
+            ..if is_there { image } else { Self::video(size) }
+        }
+    }
+
     /// An iframe: no natural size or ratio, so the default object size.
     pub(crate) fn iframe() -> Self {
         Self {

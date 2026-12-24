@@ -1142,6 +1142,8 @@ fetch/metadata/generated/element-audio.https.sub.html
 fetch/metadata/generated/element-audio.sub.html
 fetch/metadata/generated/element-video.https.sub.html
 fetch/metadata/generated/element-video.sub.html
+fetch/metadata/generated/element-video-poster.https.sub.html
+fetch/metadata/generated/element-video-poster.sub.html
 fetch/metadata/generated/element-iframe.https.sub.html
 fetch/metadata/generated/element-iframe.sub.html
 fetch/metadata/generated/element-img.https.sub.html
@@ -1249,9 +1251,9 @@ content-security-policy/sandbox/
 
 # `<audio>` and `<video>`: the files that test them, and those of other areas that
 # have a `<video>`. Not those that wait for what they haven't: `controls` of a
-# `<video>`, `poster`, `<track>`, `loading=lazy`, `srcObject` and `MediaSource`;
-# nor those of VP8 alone. `video_initially_paused.html` compares a
-# picture with an image of it, which no browser draws alike.
+# `<video>`, `<track>`, `loading=lazy`, `srcObject` and `MediaSource`; nor those
+# of VP8 alone. `video_initially_paused.html` compares a picture with an image of
+# it, which no browser draws alike.
 content-security-policy/media-src/media-src-7_1.html
 content-security-policy/media-src/media-src-7_2.html
 content-security-policy/media-src/media-src-7_2_2.sub.html
@@ -1365,13 +1367,18 @@ html/semantics/embedded-content/the-audio-element/audio_constructor.html
 html/semantics/embedded-content/the-embed-element/embed-ignored-in-media-element.html
 html/semantics/embedded-content/the-embed-element/embed-represent-nothing-03.html
 html/semantics/embedded-content/the-object-element/object-ignored-in-media-element.html
+html/semantics/embedded-content/the-video-element/intrinsic_sizes.htm
 html/semantics/embedded-content/the-video-element/resize-during-playback.html
 html/semantics/embedded-content/the-video-element/video-import-to-inactive-document-crash.html
 html/semantics/embedded-content/the-video-element/video-loading-eager.html
+html/semantics/embedded-content/the-video-element/video-poster-clone-template.html
+html/semantics/embedded-content/the-video-element/video-poster-shown-preload-auto.html
 html/semantics/embedded-content/the-video-element/video-tabindex.html
 html/semantics/embedded-content/the-video-element/video_content_image.htm
 html/semantics/embedded-content/the-video-element/video_content_text.htm
 html/semantics/embedded-content/the-video-element/video_crash_empty_src.html
+html/semantics/embedded-content/the-video-element/video_dynamic_poster_absolute.htm
+html/semantics/embedded-content/the-video-element/video_dynamic_poster_relative.htm
 html/semantics/embedded-content/the-video-element/video_size_preserved_after_ended.html
 html/semantics/embedded-content/the-video-element/video_timeupdate_on_seek.html
 html/semantics/grouping-content/the-ol-element/grouping-ol.html
@@ -4495,65 +4502,109 @@ css/css-transforms/ttwf-transform-translatey-001.html
 css/css-transforms/webkit-transform-origin-x-supports-crash.html
 css/css-transforms/z-index-does-not-apply.html
 
-# `object-fit` and `object-position` (css/css-images): on `<img>` and
-# `<canvas>` (`<embed>` and `<object>` machopo hasn't, nor the `poster` that
-# those with a `<video>` use), and their parsing.
+# `object-fit` and `object-position` (css/css-images): on `<img>`, `<canvas>`
+# and a `<video>`'s `poster` (`<embed>` and `<object>` machopo hasn't), and their
+# parsing.
 css/css-images/object-fit-contain-png-001c.html
 css/css-images/object-fit-contain-png-001i.html
+css/css-images/object-fit-contain-png-001p.html
 css/css-images/object-fit-contain-png-002c.html
 css/css-images/object-fit-contain-png-002i.html
+css/css-images/object-fit-contain-png-002p.html
 css/css-images/object-fit-contain-svg-001i.html
+css/css-images/object-fit-contain-svg-001p.html
 css/css-images/object-fit-contain-svg-002i.html
+css/css-images/object-fit-contain-svg-002p.html
 css/css-images/object-fit-contain-svg-003i.html
+css/css-images/object-fit-contain-svg-003p.html
 css/css-images/object-fit-contain-svg-004i.html
+css/css-images/object-fit-contain-svg-004p.html
 css/css-images/object-fit-contain-svg-005i.html
+css/css-images/object-fit-contain-svg-005p.html
 css/css-images/object-fit-contain-svg-006i.html
+css/css-images/object-fit-contain-svg-006p.html
 css/css-images/object-fit-cover-png-001c.html
 css/css-images/object-fit-cover-png-001i.html
+css/css-images/object-fit-cover-png-001p.html
 css/css-images/object-fit-cover-png-002c.html
 css/css-images/object-fit-cover-png-002i.html
+css/css-images/object-fit-cover-png-002p.html
 css/css-images/object-fit-cover-svg-001i.html
+css/css-images/object-fit-cover-svg-001p.html
 css/css-images/object-fit-cover-svg-002i.html
+css/css-images/object-fit-cover-svg-002p.html
 css/css-images/object-fit-cover-svg-003i.html
+css/css-images/object-fit-cover-svg-003p.html
 css/css-images/object-fit-cover-svg-004i.html
+css/css-images/object-fit-cover-svg-004p.html
 css/css-images/object-fit-cover-svg-005i.html
+css/css-images/object-fit-cover-svg-005p.html
 css/css-images/object-fit-cover-svg-006i.html
+css/css-images/object-fit-cover-svg-006p.html
 css/css-images/object-fit-fill-png-001c.html
 css/css-images/object-fit-fill-png-001i.html
+css/css-images/object-fit-fill-png-001p.html
 css/css-images/object-fit-fill-png-002c.html
 css/css-images/object-fit-fill-png-002i.html
+css/css-images/object-fit-fill-png-002p.html
 css/css-images/object-fit-fill-svg-001i.html
+css/css-images/object-fit-fill-svg-001p.html
 css/css-images/object-fit-fill-svg-002i.html
+css/css-images/object-fit-fill-svg-002p.html
 css/css-images/object-fit-fill-svg-003i.html
+css/css-images/object-fit-fill-svg-003p.html
 css/css-images/object-fit-fill-svg-004i.html
+css/css-images/object-fit-fill-svg-004p.html
 css/css-images/object-fit-fill-svg-005i.html
+css/css-images/object-fit-fill-svg-005p.html
 css/css-images/object-fit-fill-svg-006i.html
+css/css-images/object-fit-fill-svg-006p.html
 css/css-images/object-fit-none-png-001c.html
 css/css-images/object-fit-none-png-001i.html
+css/css-images/object-fit-none-png-001p.html
 css/css-images/object-fit-none-png-002c.html
 css/css-images/object-fit-none-png-002i.html
+css/css-images/object-fit-none-png-002p.html
 css/css-images/object-fit-none-svg-001i.html
+css/css-images/object-fit-none-svg-001p.html
 css/css-images/object-fit-none-svg-002i.html
+css/css-images/object-fit-none-svg-002p.html
 css/css-images/object-fit-none-svg-003i.html
+css/css-images/object-fit-none-svg-003p.html
 css/css-images/object-fit-none-svg-004i.html
+css/css-images/object-fit-none-svg-004p.html
 css/css-images/object-fit-none-svg-005i.html
+css/css-images/object-fit-none-svg-005p.html
 css/css-images/object-fit-none-svg-006i.html
+css/css-images/object-fit-none-svg-006p.html
 css/css-images/object-fit-scale-down-png-001c.html
 css/css-images/object-fit-scale-down-png-001i.html
+css/css-images/object-fit-scale-down-png-001p.html
 css/css-images/object-fit-scale-down-png-002c.html
 css/css-images/object-fit-scale-down-png-002i.html
+css/css-images/object-fit-scale-down-png-002p.html
 css/css-images/object-fit-scale-down-svg-001i.html
+css/css-images/object-fit-scale-down-svg-001p.html
 css/css-images/object-fit-scale-down-svg-002i.html
+css/css-images/object-fit-scale-down-svg-002p.html
 css/css-images/object-fit-scale-down-svg-003i.html
+css/css-images/object-fit-scale-down-svg-003p.html
 css/css-images/object-fit-scale-down-svg-004i.html
+css/css-images/object-fit-scale-down-svg-004p.html
 css/css-images/object-fit-scale-down-svg-005i.html
+css/css-images/object-fit-scale-down-svg-005p.html
 css/css-images/object-fit-scale-down-svg-006i.html
+css/css-images/object-fit-scale-down-svg-006p.html
 css/css-images/object-position-png-001c.html
 css/css-images/object-position-png-001i.html
+css/css-images/object-position-png-001p.html
 css/css-images/object-position-png-002c.html
 css/css-images/object-position-png-002i.html
+css/css-images/object-position-png-002p.html
 css/css-images/object-position-svg-001i.html
+css/css-images/object-position-svg-001p.html
 css/css-images/object-position-svg-002i.html
+css/css-images/object-position-svg-002p.html
 css/css-images/parsing/gradient-interpolation-method-computed.html
 css/css-images/parsing/gradient-interpolation-method-invalid.html
 css/css-images/parsing/gradient-interpolation-method-valid.html
@@ -7495,6 +7546,8 @@ css/css-sizing/aspect-ratio/replaced-element-022.html
 css/css-sizing/aspect-ratio/replaced-element-023.html
 css/css-sizing/aspect-ratio/replaced-element-024.html
 css/css-sizing/aspect-ratio/replaced-element-025.html
+css/css-sizing/aspect-ratio/replaced-element-026.html
+css/css-sizing/aspect-ratio/replaced-element-027.html
 css/css-sizing/aspect-ratio/replaced-element-029.html
 css/css-sizing/aspect-ratio/replaced-element-030.html
 css/css-sizing/aspect-ratio/replaced-element-031.html

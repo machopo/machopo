@@ -638,6 +638,83 @@ fn a_video_takes_the_size_of_its_pictures() {
     assert_eq!(size(&page, "v"), unknown);
 }
 
+/// A video that shows its poster is as large as that, and draws it; as large as the video
+/// till it is there, and if it never is. SVG images are, too.
+#[test]
+fn a_video_takes_the_size_of_its_poster() {
+    let mut page = Page::new(
+        "<style>video { object-fit: contain }</style>
+         <p><video id=v src=a.mp4 poster=a.png></video>
+         <video id=alone poster=b.png></video> <video id=svg poster=c.svg></video></p>",
+    );
+    let there = |page: &Page, id: &str| {
+        let fragment = &fragments(&page.view(), page)[id];
+        let shows = (
+            fragment.image.is_some(),
+            fragment.svg_image.is_some(),
+            fragment.video,
+        );
+        (fragment.size, shows)
+    };
+    let unknown = SizeF::new(300.0, 150.0);
+    let nothing = (false, false, false);
+    let picture = (false, false, true);
+    // Not asked for by a document no window shows.
+    assert_eq!(there(&page, "v"), (unknown, picture));
+    told_of_pictures(&mut page, gfx::Size::new(160, 80));
+    page.change(|cx, document| {
+        for id in ["v", "alone", "svg"] {
+            let element = find(cx, document, id);
+            let poster = cx.attribute_value(element, "poster").unwrap();
+            let poster = poster.borrow().to_str().into_owned();
+            cx.set_attribute(element, "poster", &poster);
+        }
+        for element in cx.take_image_updates() {
+            cx.run_image_update(element, cx.image_src(element));
+        }
+    });
+    let video = SizeF::new(160.0, 80.0);
+    assert_eq!(there(&page, "v"), (video, nothing));
+    assert_eq!(there(&page, "alone"), (unknown, nothing));
+
+    let raster = |width, height| {
+        dom::Image::Raster(
+            gfx::ImageData::new(vec![0; 4]),
+            gfx::Size::new(width, height),
+        )
+    };
+    let natural = gfx::svg::SvgNaturalSize {
+        width: Some(20.0),
+        height: None,
+        ratio: Some(2.0),
+    };
+    page.change(|cx, _| {
+        let url = |name: &str| format!("{BASE_URL}{name}");
+        cx.image_fetched(&url("a.png"), Some(raster(40, 40)), true);
+        cx.image_fetched(&url("b.png"), None, true);
+        let svg = dom::Image::Svg(dom::SvgImageRef::new(1), natural);
+        cx.image_fetched(&url("c.svg"), Some(svg), true);
+    });
+    let image = (true, false, false);
+    assert_eq!(there(&page, "v"), (SizeF::new(40.0, 40.0), image));
+    assert_eq!(there(&page, "alone"), (unknown, picture));
+    let svg = (false, true, false);
+    assert_eq!(there(&page, "svg"), (SizeF::new(20.0, 10.0), svg));
+    set_style(&mut page, "v", "width: 100px; height: 50px");
+    let object = fragments(&page.view(), &page)["v"].object_rect;
+    assert_eq!(object, Some(gfx::RectF::new(25.0, 0.0, 50.0, 50.0)));
+
+    // It plays, and is as large as its pictures.
+    set_style(&mut page, "v", "");
+    page.change(|cx, document| {
+        let element = find(cx, document, "v");
+        let ready = dom::MediaPlayerEvent::Ready(dom::MediaReadyState::EnoughData);
+        cx.media_player_event(element, 2, &ready);
+        cx.play_media(element, 1).unwrap();
+    });
+    assert_eq!(there(&page, "v"), (video, picture));
+}
+
 /// Of a video or an iframe with a ratio but no size of its own, as the `width` and
 /// `height` attributes give one, the width is that there is, and the height comes from it
 /// (Blink's `ComputeReplacedSize`). A size for one side gives the other; the size of its

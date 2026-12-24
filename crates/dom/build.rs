@@ -317,6 +317,7 @@ fn main() {
         ("muted", 32),
         ("controls", 32),
         ("controlslist", 32),
+        ("poster", 32),
         // A script element's `async` (and `src`, above); a `<link>`'s `rel`.
         ("async", 32),
         ("rel", 32),

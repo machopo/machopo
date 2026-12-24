@@ -1492,3 +1492,128 @@ fn clear_loaded_images_for_origin_evicts_matching_loaded_and_keeps_inflight_acti
     });
     assert_eq!(fetched_urls(&dom), ["https://example.test/loaded.png"]);
 }
+
+/// A `<video>`'s `poster` comes as an `<img>`'s `src` does, and the page waits for it,
+/// but no event tells of it.
+#[test]
+fn a_poster_is_loaded_and_nothing_tells() {
+    let mut dom = crate::run::dom();
+    let (document, video) = dom.mutate(|cx| {
+        let document = window_document(cx);
+        let video = cx.create_element(document, QualName::html("video"));
+        cx.set_attribute(video, "poster", "a.png");
+        assert!(cx.image_update_queued(video));
+        run_updates(cx);
+        assert!(cx.load_event_delayed(document));
+        assert!(matches!(cx.video_poster(video), Some(ImageState::Loading)));
+        (cx.root(document), cx.root(video))
+    });
+    assert_eq!(fetched_urls(&dom), ["https://example.test/a.png"]);
+    // It comes, then another that doesn't.
+    for (image, is_there) in [(Some(image(7)), true), (None, false)] {
+        dom.mutate(|cx| {
+            let (document, video) = (document.get(cx.gc), video.get(cx.gc));
+            let url = if is_there { "a.png" } else { "b.png" };
+            cx.set_attribute(video, "poster", url);
+            run_updates(cx);
+            cx.image_fetched(&format!("https://example.test/{url}"), image, true);
+            assert_eq!(shows(cx, video), is_there.then_some(7));
+            assert_eq!(cx.video_poster(video).is_some(), is_there);
+            let queued = tasks(cx, document);
+            assert_eq!(queued.len(), 1);
+            assert!(cx.load_event_delayed(document));
+            let told = event(cx, video, queued[0].1).expect("its request's");
+            assert!(told.load == is_there && !told.fire);
+            assert!(!cx.load_event_delayed(document));
+        });
+        dom.take_image_fetches();
+    }
+}
+
+/// Without any it asks for none; one that is taken away, empty or no URL is gone at once,
+/// whatever file the element plays.
+#[test]
+fn a_poster_goes() {
+    let mut dom = crate::run::dom();
+    dom.mutate(|cx| {
+        let document = window_document(cx);
+        let video = cx.create_element(document, QualName::html("video"));
+        cx.set_attribute(video, "src", "a.mp4");
+        cx.set_attribute(video, "poster", "");
+        assert!(!cx.image_update_queued(video));
+        let audio = cx.create_element(document, QualName::html("audio"));
+        cx.set_attribute(audio, "src", "a.mp3");
+        cx.set_attribute(audio, "poster", "a.png");
+        assert!(!cx.image_update_queued(audio));
+        // How many tasks of it there are after.
+        let put = |url: &str| {
+            cx.set_attribute(video, "poster", url);
+            run_updates(cx);
+            cx.image_fetched("https://example.test/a.png", Some(image(7)), true);
+            let window = cx.window_context(cx.window_of(document).unwrap());
+            crate::run::take_element_tasks(cx, &[window])
+                .iter()
+                .filter(|(_, kind, _)| matches!(kind, ElementTaskKind::Image(_)))
+                .count()
+        };
+        assert_eq!(put("a.png"), 1);
+        assert_eq!(shows(cx, video), Some(7));
+        cx.remove_attribute(video, "poster");
+        assert_eq!(shows(cx, video), None);
+        for bad in ["", "http://["] {
+            put("a.png");
+            assert_eq!(shows(cx, video), Some(7), "{bad}");
+            assert_eq!(put(bad), 0, "{bad}");
+            assert!(cx.video_poster(video).is_none(), "{bad}");
+        }
+    });
+}
+
+/// What says which image an `<img>` has, and when, is nothing to a poster: but in which
+/// document it is, and `crossorigin`.
+#[test]
+fn a_poster_is_no_img() {
+    let mut dom = crate::run::dom();
+    let video = dom.mutate(|cx| {
+        let document = window_document(cx);
+        let picture = cx.create_element(document, QualName::html("picture"));
+        let source = cx.create_element(document, QualName::html("source"));
+        let video = cx.create_element(document, QualName::html("video"));
+        for (name, value) in [
+            ("srcset", "large.png 2x"),
+            ("loading", "lazy"),
+            ("referrerpolicy", "no-referrer"),
+            ("crossorigin", ""),
+            ("poster", "a.png"),
+        ] {
+            cx.set_attribute(video, name, value);
+        }
+        cx.set_attribute(source, "srcset", "other.png");
+        cx.append_child(picture, source).unwrap();
+        cx.append_child(picture, video).unwrap();
+        assert!(!cx.image_uses_srcset_or_picture(video));
+        run_updates(cx);
+        assert!(cx.load_event_delayed(document));
+        cx.root(video)
+    });
+    let fetches = dom.take_image_fetches();
+    assert_eq!(fetches.len(), 1);
+    assert_eq!(fetches[0].key.url, "https://example.test/a.png");
+    assert_eq!(fetches[0].key.cors, Some(dom::ScriptCors::Anonymous));
+    assert_eq!(
+        fetches[0].referrer_policy,
+        dom::ReferrerPolicy::default().effective()
+    );
+    dom.mutate(|cx| {
+        let video = video.get(cx.gc);
+        let other = window_document(cx);
+        cx.set_document_url(other, "https://other.test/");
+        cx.adopt_node(video, other);
+        run_updates(cx);
+        // One that has none isn't asked for by moving.
+        let without = cx.create_element(cx.create_document(true), QualName::html("video"));
+        cx.adopt_node(without, other);
+        assert!(!cx.image_update_queued(without));
+    });
+    assert_eq!(fetched_urls(&dom), ["https://other.test/a.png"]);
+}

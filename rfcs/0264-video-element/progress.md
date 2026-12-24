@@ -20,7 +20,7 @@
 | 2b 沒有人看時不解碼；解碼器 10 秒沒有用到就放掉 | ✅ | 2026-12-25 |
 | 2c 沒有聲音的影片在背景分頁裡暫停 | ✅ | 2026-12-25 |
 | 2d 用真的 `<video>` 量 1080p 60 fps；Wayland 上照螢幕真正的更新時刻挑圖；整段的檢查 | ✅ | 2026-12-25 |
-| 3a `poster`：載入、顯示到第一次播、大小 | | |
+| 3a `poster`：載入、顯示到第一次播、大小 | ✅ | 2026-12-25 |
 | 3b 控制列的樣子：兩排、漸層，太窄時收進「⋮」；等資料時轉圈 | | |
 | 3c 播放中 2.5 秒沒有動就藏起來，連同游標；點影片播放或暫停；鍵盤 | | |
 | 3d 全螢幕：按鈕、點兩下、沒有 `controls` 時給控制列 | | |
@@ -113,6 +113,10 @@
 | 2d | 真的 `<video>` 播 1080p 60 fps，幾張沒有人看到、哪裡停住、花多少 CPU | `python3 scripts/bench.py video --files 檔案… --window`；工具自己的測試：`python3 scripts/bench/video/video_test.py` |
 | | Wayland 的每拍帶著螢幕上一次真正的更新，不管通知什麼時候來；閒置之後還認得；沒有回報、別的時鐘的不用 | `cargo test -p viz_platform --lib vsync`：`a_callbacks_tick_has_the_outputs_last_refresh`、`a_time_of_another_clock_is_none`；真的視窗：`MACHOPO_WINDOW_TESTS=1 cargo test -p viz_platform --lib a_window_is_shown` |
 | | 它送得到 GPU process；圖照它挑，等網頁一起畫的期限照通知的時刻 | `cargo test -p browser --lib gpu_host`、`cargo test -p viz --lib -- viz_main video_streams display_scheduler` |
+| 3a | 照 `<img>` 的方式載入，`window` 的 `load` 等它，自己不觸發事件；拿掉、空的、不是網址的馬上不見；搬到別的文件重新載入 | `cargo test -p dom --test it poster`：`a_poster_is_loaded_and_nothing_tells`、`a_poster_goes`、`a_poster_is_no_img` |
+| | 顯示到第一次播或拖曳、而且有畫面為止；重新載入又顯示；沒有畫面的檔案一直顯示 | 同上：`a_video_shows_its_poster_till_it_plays`、`a_video_without_a_poster_isnt_laid_out_as_it_plays` |
+| | 大小是 `poster` 的，還沒到或載入失敗時是影片的；`object-fit` 用得到，SVG 也是 | `cargo test -p layout --test it poster` |
+| | 整個瀏覽器裡看得到，拖曳之後換成影片 | `cargo test -p shell --test it a_poster_is_drawn_until_the_video_is_used`；`python3 scripts/test.py wpt html/semantics/embedded-content/the-video-element/` |
 
 ## 做過的檢查
 
@@ -266,3 +270,14 @@
 - mutation test：弄壞 22 個地方，漏了 1 個（等網頁一起畫的期限從哪個時刻算），測試裡兩個時刻剛好一樣，改了之後抓到。
 - **整段**：`cargo test --workspace` 10,074 個過（3 個 ignored）、clippy、`cargo fmt --check`、八個 `sanity.py`、`protocol_overview.py --check` 都過。WPT 跑 `media-elements/`、`the-video-element/`、CSP 的 `media-src/`、`mixed-content` 裡有影片的、`screen-wake-lock/` 和三個版面的：165 個測試、593 項檢查，都和預期一樣（5 個停用）。真視窗的情境 `video` 過，截圖看過。
 - 沒有跑 `test.py boundary`：這一段沒有動到 Browser 和 renderer 之間的東西（只有 Browser 送給 GPU process 的那一拍多一個時刻）。
+
+**3a**
+
+2026-12-25，同一台。
+
+- `cargo test`：`dom` 539、`dom_api` 399、`layout` 586，`shell` 的 `video_element` 6，全過；clippy、`cargo fmt --check` 和 `sanity.py` 的八項也是。
+- **WPT 納管多了 53 個檔案**：`css/css-images` 裡用 `poster` 的 44 個、`the-video-element/` 5 個、`css-sizing/aspect-ratio` 2 個、`fetch/metadata` 2 個。`reflection-embedded.html` 裡 `<video>` 的屬性除了 `loading` 都過了。
+- **變成沒過的一個**：`content-visibility-video.html`。machopo 沒有 `content-visibility`，原本會過只是因為 `poster` 從來沒有畫出來。
+- **沒有納管的**：要 `<embed>`、`<object>`、`corner-shape`、圖片自己寫的密度、Resource Timing、`loading=lazy` 的。
+- WPT 跑 `the-video-element/`、`media-elements/`、`the-img-element/`、`css-contain/`、`css-sizing/aspect-ratio/` 和上面那些：831 個測試、13,223 項檢查，3 個原本預期失敗的過了（`contain-paint-clip-002.html` 和兩份 `animated-*-update.tentative.html`），裡面沒有 `<video>`，和這一步無關，沒有改它們的預期。
+- mutation test：弄壞 35 個地方，漏了 5 個。4 個補了測試，重跑都抓到；剩下 1 個是等價的（`docs/test-gaps.md`）。

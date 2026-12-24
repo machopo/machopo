@@ -328,6 +328,159 @@ fn a_video_has_the_size_of_its_pictures() {
     assert_eq!(page.tasks(), known);
 }
 
+/// A `<video>` with a poster shows it till it plays or is sent elsewhere, and has a
+/// picture to show; and again with each new load.
+#[test]
+fn a_video_shows_its_poster_till_it_plays() {
+    use MediaReadyState::{CurrentData, EnoughData, Metadata};
+
+    // The poster is there: whether it shows, and is to be laid out again since.
+    fn shows(page: &mut Page) -> (bool, bool) {
+        page.on(|cx, element| {
+            let flags = cx.layout_tree_flags(element);
+            cx.clear_layout_tree_flags(element);
+            (
+                cx.video_poster(element).is_some(),
+                flags.contains(LayoutTreeFlags::NEEDS_REATTACH),
+            )
+        })
+    }
+    const POSTER: (bool, bool) = (true, false);
+    const VIDEO: (bool, bool) = (false, false);
+    fn video() -> Page {
+        let mut page = page_with("video", &[("poster", "a.png")]);
+        in_document(&mut page);
+        page.on(|cx, element| {
+            cx.run_image_update(element, cx.image_src(element));
+            let image = dom::Image::Raster(gfx::ImageData::new(vec![0; 4]), Size::new(1, 1));
+            cx.image_fetched("https://example.test/a.png", Some(image), true);
+            let window = cx.window_of(cx.document_of(element)).unwrap();
+            crate::run::take_element_tasks(cx, &[cx.window_context(window)]);
+        });
+        shows(&mut page);
+        page
+    }
+    fn load(page: &mut Page, src: &str, has_pictures: bool) -> u64 {
+        page.on(|cx, element| cx.set_attribute(element, "src", src));
+        known(page, has_pictures)
+    }
+    /// How large the pictures of what is to load are, if it has any.
+    fn known(page: &mut Page, has_pictures: bool) -> u64 {
+        let (player, _told) = page.player();
+        let video = has_pictures.then_some(Size::new(2, 2));
+        page.tell(
+            player,
+            MediaPlayerEvent::Metadata {
+                duration: 4.0,
+                video,
+                has_sound: true,
+            },
+        );
+        page.ready(player, Metadata);
+        shows(page);
+        player
+    }
+
+    let mut page = video();
+    assert_eq!(shows(&mut page), POSTER);
+    let player = load(&mut page, "a.mp4", true);
+    assert_eq!(shows(&mut page), POSTER);
+    page.ready(player, EnoughData);
+    assert!(shows(&mut page).0);
+    page.play(1).unwrap();
+    assert_eq!(shows(&mut page), (false, true));
+    page.on(|cx, element| cx.pause_media(element));
+    assert_eq!(shows(&mut page), VIDEO);
+
+    // Another file, played before there is any of it: the poster stays till there is, and
+    // the picture while it is sent elsewhere.
+    let player = load(&mut page, "b.mp4", true);
+    assert_eq!(shows(&mut page), POSTER);
+    page.play(2).unwrap();
+    assert!(shows(&mut page).0);
+    page.ready(player, CurrentData);
+    assert_eq!(shows(&mut page), (false, true));
+    page.on(|cx, element| cx.set_media_current_time(element, 2.0));
+    assert_eq!(shows(&mut page), VIDEO);
+
+    // It is sent elsewhere before it plays.
+    let player = load(&mut page, "c.mp4", true);
+    page.ready(player, EnoughData);
+    assert!(shows(&mut page).0);
+    page.on(|cx, element| cx.set_media_current_time(element, 2.0));
+    assert_eq!(shows(&mut page), (false, true));
+
+    // It plays by itself.
+    let mut page = video();
+    page.dom.set_autoplay_without_gesture(true);
+    page.on(|cx, element| cx.set_attribute(element, "autoplay", ""));
+    let player = load(&mut page, "a.mp4", true);
+    page.ready(player, EnoughData);
+    assert!(!shows(&mut page).0);
+    // At no speed, which is playing all the same.
+    page.on(|cx, element| cx.set_media_default_playback_rate(element, 0.0));
+    let player = load(&mut page, "b.mp4", true);
+    assert!(shows(&mut page).0);
+    page.ready(player, EnoughData);
+    assert!(!shows(&mut page).0);
+
+    // It was to play before there was anything to: it does once there is. If it isn't to
+    // any more, that was nothing.
+    for plays in [true, false] {
+        let mut page = video();
+        page.play(1).unwrap();
+        assert!(shows(&mut page).0);
+        add_sources(&mut page, &[&[("src", "a.mp4"), ("type", "no")]]);
+        assert!(page.update().is_empty());
+        if !plays {
+            page.on(|cx, element| cx.pause_media(element));
+        }
+        add_sources(&mut page, &[&[("src", "a.mp4")]]);
+        let player = known(&mut page, true);
+        page.ready(player, EnoughData);
+        assert_eq!(shows(&mut page).0, !plays, "plays: {plays}");
+    }
+
+    // One without pictures has nothing else to show.
+    let mut page = video();
+    let player = load(&mut page, "a.mp3", false);
+    page.ready(player, EnoughData);
+    page.play(1).unwrap();
+    assert_eq!(shows(&mut page), POSTER);
+
+    // Neither has one that can't be played.
+    let mut page = video();
+    let player = load(&mut page, "a.mp4", true);
+    page.ready(player, EnoughData);
+    page.play(1).unwrap();
+    assert!(!shows(&mut page).0);
+    page.on(|cx, element| cx.set_attribute(element, "src", ""));
+    page.update();
+    assert!(shows(&mut page).0);
+}
+
+/// Without a poster nothing is laid out for having shown none.
+#[test]
+fn a_video_without_a_poster_isnt_laid_out_as_it_plays() {
+    let mut page = page_with("video", &[("src", "a.mp4")]);
+    in_document(&mut page);
+    let (player, _told) = page.player();
+    let metadata = MediaPlayerEvent::Metadata {
+        duration: 4.0,
+        video: Some(Size::new(2, 2)),
+        has_sound: true,
+    };
+    page.tell(player, metadata);
+    page.on(|cx, element| cx.clear_layout_tree_flags(element));
+    page.ready(player, MediaReadyState::EnoughData);
+    page.play(1).unwrap();
+    page.on(|cx, element| {
+        let flags = cx.layout_tree_flags(element);
+        assert!(!flags.contains(LayoutTreeFlags::NEEDS_REATTACH));
+        assert!(cx.video_poster(element).is_none());
+    });
+}
+
 #[test]
 fn an_element_no_one_used() {
     let mut page = page(&[]);

@@ -99,6 +99,8 @@ Chromium 只關 key frame 隔得近的（整部短於 5.5 秒，或平均間隔�
 - **旋轉**：Chromium 從 MP4 的矩陣算出 0、90、180、270 度和有沒有左右翻轉；Firefox 只有四種角度。都是畫的時候轉。
 - **像素的形狀**：Chromium 先看容器寫的，再看編碼裡寫的。
 - **元素的大小**：正在顯示 `poster` 時是 `poster` 的自然大小，否則是影片的；都沒有時沒有自然大小，用 300 × 150（Chromium 的 `LayoutVideo::GetNaturalDimensions`，和 HTML 寫的一樣）。
+- **`poster` 什麼時候顯示**：從開始載入到第一次播或拖曳；播了但是還沒有畫面時也繼續顯示，免得閃一下空的（Chromium 的 `HasAvailableVideoFrame`、Firefox 的 `ShouldDisplayPoster`【只讀了程式】）。重新載入時又顯示。它延遲 `window` 的 `load`，自己不觸發 `load`、`error`（2026-12-25 用 Chrome 152 試過）。
+- **`poster` 還沒到，或載入失敗**：Chrome 還沒到時是 0 × 0，載入失敗時 300 × 150、播之前一片空白（同一次試的）。machopo 照 HTML 和 Firefox：還沒到時是影片的大小，失敗時當作沒有 `poster`，顯示第一張畫面。
 
 ### 搬到別的文件
 

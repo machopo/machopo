@@ -246,7 +246,7 @@
 
 - `<audio>` 只播 MP3、WAV、FLAC、Ogg（裡面是 Vorbis、Opus 或 FLAC）、MP4（裡面是 AAC、MP3、Opus 或 FLAC）、WebM（裡面是 Opus 或 Vorbis）和 AAC（ADTS，`.aac`），其他的檔案當成載入失敗（`MEDIA_ERR_SRC_NOT_SUPPORTED`）。`<track>` 是沒有行為的 `HTMLElement`。
 - `<video>` 的影像只播 MP4 裡的 H.264 和 VP9，和 WebM 裡的 VP9，都要是 8 bit、4:2:0 的（VP8、AV1、HEVC 播不了），最大 4096 × 2304 個像素、一邊最多 8192；影像播不了的檔案整個當成載入失敗，不會只播聲音。只有聲音的檔案和 `<audio>` 播一樣的那些。下面 `<audio>` 的限制，`<video>` 也有。
-- `<video>` 沒有控制列（`controls` 沒有作用）、`poster`、全螢幕、子母畫面、`getVideoPlaybackQuality()` 和 `requestVideoFrameCallback()`；畫面也還不能交給 `drawImage()`、`createImageBitmap()`。
+- `<video>` 沒有控制列（`controls` 沒有作用）、全螢幕、子母畫面、`getVideoPlaybackQuality()` 和 `requestVideoFrameCallback()`；畫面也還不能交給 `drawImage()`、`createImageBitmap()`。
 - `canPlayType()` 對 VP8、AV1，和 10 bit、4:2:2、4:4:4 的 H.264 和 VP9 回答空字串（播不了；Chrome 播得了）。
 - 分頁在背景時，靜音的 `<video>` 一律暫停，切回來再接著播；Chrome 只暫停從來沒有出過聲音的，播到一半才靜音的在背景照樣走。
 - 使用者還沒碰過網頁時的靜音 `<video>` 照 Chromium（寫 `autoplay` 的看得到才播，script 取消靜音就暫停），兩個地方不同：播完的捲回來時不再發一次 `play`；script 沒有設過 `muted` 時，拿掉 `muted` 屬性也算取消靜音，會暫停（這裡拿掉屬性就聽得到聲音，Chrome 不會）。

@@ -4023,6 +4023,8 @@ crate::declare! {
         attribute videoWidth: u32, get = media_element::video_width;
         attribute videoHeight: u32, get = media_element::video_height;
         #[ce_reactions]
+        attribute poster: DomString, get = reflect::url::<{ local::POSTER }>, set = reflect::set_string::<{ local::POSTER }>;
+        #[ce_reactions]
         attribute playsInline: bool, get = reflect::boolean::<{ local::PLAYSINLINE }>, set = reflect::set_boolean::<{ local::PLAYSINLINE }>;
     }
 

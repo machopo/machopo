@@ -790,3 +790,4 @@
 - `media` 的 `webm_demuxer.rs` 的 `look_for_keys` 看要去的時間是不是在知道的最後一個 cluster 之前：剛好相等時算不算都一樣。要去的時間是那個 sample 結束前的最後一奈秒，不會剛好是 cluster 開始的時間。
 - `media` 的 `file_cache.rs` 的 `trim` 先看檔案夠不夠短，才把留著的算進全部檔案共用的上限：反過來看不出。太長的算進去之後，下一行就全部還回去。照現在的順序，別的檔案不會剛好在那一刻以為滿了。
 - `media` 的 `file_cache.rs` 的 `fill` 丟掉用不到的資料時，一次丟到那一塊的結尾：一次只丟一個 byte 也看不出，只是慢。
+- `dom` 的 `media.rs` 的 `MediaState` 一開始就說要顯示 `poster`（`show_poster`）：說不要也看不出。還沒有載入過時沒有畫面，本來就顯示 `poster`；開始載入時會再設一次。照 HTML 寫。
