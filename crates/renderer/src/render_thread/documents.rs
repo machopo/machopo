@@ -4361,6 +4361,8 @@ impl ActiveRoot<'_> {
             .view
             .set_parent_viewport_intersection(parent_intersection_css);
         frame.view.sync_remote_frames(&remote_attachments);
+        let videos = self.thread.media_players.videos(self.root.token);
+        frame.view.sync_videos(videos);
         (next.rendered_version, next.rendered_canvas_draws) =
             dom.read(|cx| (cx.tree_version(), cx.canvas_draws_version()));
         update_lifecycle_and_layers(

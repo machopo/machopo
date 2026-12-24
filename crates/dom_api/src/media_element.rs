@@ -1,6 +1,6 @@
 //! HTML's media elements (https://html.spec.whatwg.org/#media-elements):
-//! the members of `HTMLMediaElement`, `HTMLAudioElement`, `MediaError` and
-//! `TimeRanges`, and what the DOM leaves to the engine of the elements'
+//! the members of `HTMLMediaElement`, `HTMLAudioElement`, `HTMLVideoElement`,
+//! `MediaError` and `TimeRanges`, and what the DOM leaves to the engine of the elements'
 //! steps (Blink's `HTMLMediaElement`): their microtask
 //! (`run_media_updates`), their tasks (`run_media_task`) and the promises
 //! `play()` gave. The DOM keeps the elements' states (`dom`'s `media`).
@@ -135,6 +135,17 @@ pub(crate) fn construct_audio<'gc>(
         cx.set_attribute(audio, "src", src);
     }
     Ok(audio)
+}
+
+// --- HTMLVideoElement ---------------------------------------------------------
+
+/// `videoWidth`: 0 while it isn't known.
+pub(crate) fn video_width<'gc>(cx: &ApiCx<'_, 'gc>, this: NodeRef<'gc>) -> Result<u32, ApiError> {
+    Ok(cx.video_size(this).map_or(0, |size| size.width))
+}
+
+pub(crate) fn video_height<'gc>(cx: &ApiCx<'_, 'gc>, this: NodeRef<'gc>) -> Result<u32, ApiError> {
+    Ok(cx.video_size(this).map_or(0, |size| size.height))
 }
 
 // --- HTMLMediaElement -----------------------------------------------------------

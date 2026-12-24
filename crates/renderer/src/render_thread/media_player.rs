@@ -27,7 +27,7 @@ use ipc::data_pipe::Consumer;
 use media::{
     AudioSink, AudioSinkFactory, AudioSource, DataSource, Download, DownloadClient, DownloadEvent,
     Error, FileInfo, MAX_KEPT, MAX_MEDIA_THREADS, MediaThreads, Player, PlayerClient, PlayerEvent,
-    Preload, Ranges, Ready,
+    Preload, Ranges, Ready, VideoRotation,
 };
 use protocol::audio::AudioFormat;
 use protocol::control_channel::BrowserSender;
@@ -35,6 +35,7 @@ use protocol::network::{ResourceRequest, ResponseHead, ResponseTainting};
 use protocol::viz::VideoStreamId;
 use protocol::{BoundedUrl, LocalFrameToken};
 
+use crate::compositing::ShownVideo;
 use crate::loader::RequestUrls;
 use crate::task_queue::MainThreadScheduler;
 use crate::video_output::VideoOutput;
@@ -137,6 +138,8 @@ impl MediaPlayers {
             threads: self.0.threads.clone(),
             budget: Arc::clone(&self.0.budget),
             is_video: load.is_video,
+            stream: Cell::new(None),
+            rotation: Cell::new(None),
             video_memory: Arc::clone(&self.0.video_memory),
             scheduler: Arc::downgrade(scheduler),
             request,
@@ -171,6 +174,22 @@ impl MediaPlayers {
 
     pub(super) fn player(&self, id: u64) -> Option<Rc<ElementPlayer>> {
         self.0.players.borrow().get(&id).cloned()
+    }
+
+    /// What shows the pictures of the videos of `local_root`'s frames, by element.
+    pub(super) fn videos(&self, local_root: LocalFrameToken) -> HashMap<NodeId, ShownVideo> {
+        let players = self.0.players.borrow();
+        let its = players
+            .values()
+            .filter(|player| player.request.local_root == local_root);
+        its.filter_map(|player| {
+            let shown = ShownVideo {
+                stream: player.stream.get()?,
+                rotation: player.rotation.get()?,
+            };
+            Some((player.element, shown))
+        })
+        .collect()
     }
 
     /// The one whose file request `request_id` is for.
@@ -225,6 +244,9 @@ pub(super) struct ElementPlayer {
     budget: Arc<Budget>,
     /// Its pictures are to be seen.
     is_video: bool,
+    /// Where they go, and how they are turned, once known.
+    stream: Cell<Option<VideoStreamId>>,
+    rotation: Cell<Option<VideoRotation>>,
     video_memory: Arc<VideoMemory>,
     scheduler: Weak<MainThreadScheduler>,
     pub(super) request: MediaRequest,
@@ -469,6 +491,7 @@ impl ElementPlayer {
                 let duration = duration.unwrap_or(f64::INFINITY);
                 self.duration.set(duration);
                 self.ready.set(Some(Ready::Metadata));
+                self.rotation.set(video.map(|video| video.rotation));
                 let video = video.map(|video| video.size);
                 events.push(MediaPlayerEvent::Metadata { duration, video });
             }
@@ -531,8 +554,8 @@ impl ElementPlayer {
             }
             // Whoever sends requests sees to it.
             MediaEvent::Wanted => {}
-            // No layer shows it.
-            MediaEvent::Stream(_) => {}
+            // Its page shows it from its next frame on.
+            MediaEvent::Stream(stream) => self.stream.set(Some(stream)),
         }
         // That no more comes isn't told before what follows from all that has:
         // an element whose file isn't loading may be collected, if nobody has
@@ -1119,13 +1142,23 @@ mod tests {
             };
             let size = is_video.then_some(Size::new(178, 146));
             assert_eq!(told.iter().find_map(is_size), Some(size), "{what}");
+            let local_root = main.players.of(1).unwrap().request.local_root;
+            let shown = main.players.videos(local_root);
+            assert!(main.players.videos(LocalFrameToken([9; 16])).is_empty());
             if !(is_video && has_screen) {
                 assert!(streams.is_empty() && viz.sent.is_empty(), "{what}");
+                assert!(shown.is_empty(), "{what}");
                 continue;
             }
             let [stream] = streams[..] else {
                 panic!("{what}: {streams:?}");
             };
+            let rotation = VideoRotation::None;
+            let its = ShownVideo { stream, rotation };
+            assert_eq!(
+                shown,
+                HashMap::from([(main.players.of(1).unwrap().element, its)])
+            );
             // The first, before it plays.
             let shown = viz.hear(|msg| match msg {
                 CompositorFrameSinkMsg::SetVideoFrames { stream, frames } => {
@@ -1136,6 +1169,7 @@ mod tests {
             assert_eq!(shown, (stream, 1));
             handle.play();
             drop(handle);
+            assert!(main.players.videos(local_root).is_empty());
             let closed = viz.hear(|msg| match msg {
                 CompositorFrameSinkMsg::RemoveVideo { stream } => Some(*stream),
                 _ => None,

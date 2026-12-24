@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use gfx::Size;
+use gfx::{Size, VideoRotation};
 use protocol::viz::{YuvColorSpace, YuvMatrix, YuvRange};
 
 use crate::h264;
@@ -12,28 +12,6 @@ use crate::video_frame::natural_size;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoCodec {
     H264,
-}
-
-/// How far a picture is to be turned to be upright, clockwise: a phone writes
-/// them as its camera has them, however it is held (Chromium's
-/// `media::VideoRotation`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum VideoRotation {
-    #[default]
-    None,
-    Quarter,
-    Half,
-    ThreeQuarters,
-}
-
-impl VideoRotation {
-    /// How large a picture of `size` is once it is turned.
-    pub fn turned(self, size: Size) -> Size {
-        match self {
-            Self::None | Self::Half => size,
-            Self::Quarter | Self::ThreeQuarters => Size::new(size.height, size.width),
-        }
-    }
 }
 
 /// What a decoder has to know of a track, and what the file says of how its

@@ -307,9 +307,10 @@ fn main() {
         ("crossorigin", 32),
         ("referrerpolicy", 32),
         ("loading", 32),
-        // An `<audio>`'s (and `src`, above); as an element's name, an
-        // `<audio>`, whose making is looked at.
+        // A media element's (and `src`, above); as an element's name, an
+        // `<audio>` or `<video>`, whose making is looked at.
         ("audio", 32),
+        ("video", 32),
         ("preload", 32),
         ("autoplay", 32),
         ("loop", 32),

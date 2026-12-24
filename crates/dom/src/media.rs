@@ -1,5 +1,5 @@
 //! HTML's media elements (https://html.spec.whatwg.org/#media-elements):
-//! what an `<audio>` is doing (Blink's `HTMLMediaElement`), from choosing
+//! what an `<audio>` or a `<video>` is doing (Blink's `HTMLMediaElement`), from choosing
 //! what to load to its end.
 //!
 //! The element has a player ([`MediaPlayer`], Blink's `WebMediaPlayer`),
@@ -257,6 +257,8 @@ struct MediaState {
     sought: f64,
     /// NaN if it isn't known.
     duration: f64,
+    /// How large its pictures are, if there are any to be seen.
+    video: Option<Size>,
     /// HTML's "official playback position", the same till script is done:
     /// stale after.
     position: f64,
@@ -314,6 +316,7 @@ impl Default for MediaState {
             seeking: false,
             sought: 0.0,
             duration: f64::NAN,
+            video: None,
             position: 0.0,
             position_stale: true,
             start: 0.0,
@@ -436,7 +439,22 @@ struct Media<'a, 'h, 'gc> {
 impl<'gc> Cx<'_, 'gc> {
     /// Whether `element` is a media element.
     pub fn is_media(&self, element: NodeRef<'gc>) -> bool {
+        self.is_audio(element) || self.is_video(element)
+    }
+
+    pub(crate) fn is_audio(&self, element: NodeRef<'gc>) -> bool {
         self.is_html_named(element, names::local::AUDIO)
+    }
+
+    pub fn is_video(&self, element: NodeRef<'gc>) -> bool {
+        self.is_html_named(element, names::local::VIDEO)
+    }
+
+    /// How large the pictures of `element`, a `<video>`, are (HTML's natural width
+    /// and height of the video, in CSS pixels): none before that is known, or if it
+    /// has none.
+    pub fn video_size(&self, element: NodeRef<'gc>) -> Option<Size> {
+        self.read_media(element, |state| state.video)
     }
 
     fn want_microtask(&self, microtask: u16) {
@@ -1062,12 +1080,15 @@ impl<'gc> Cx<'_, 'gc> {
             }
             match event {
                 MediaPlayerEvent::Loading(loading) => media.set_loading(*loading),
-                MediaPlayerEvent::Metadata { duration, .. } => {
+                MediaPlayerEvent::Metadata { duration, video } => {
                     media.state.duration = *duration;
+                    media.set_video(*video);
                     media.set_ready(MediaReadyState::Metadata);
                 }
-                // Nothing shows it.
-                MediaPlayerEvent::Resized(_) => {}
+                MediaPlayerEvent::Resized(size) => {
+                    media.set_video(Some(*size));
+                    media.fire(names::event::RESIZE);
+                }
                 MediaPlayerEvent::Duration(duration) => media.set_duration(*duration),
                 MediaPlayerEvent::Ready(ready) => media.set_ready(*ready),
                 MediaPlayerEvent::StartedAgain => media.started_again(),
@@ -1629,7 +1650,7 @@ impl<'gc> Media<'_, '_, 'gc> {
             referrer_policy: cx.document_referrer_policy(document).effective(),
             upgrade_if_insecure,
             preload: self.preload().unwrap_or(MediaPreload::Metadata),
-            is_video: false,
+            is_video: cx.is_video(self.element),
         };
         let loads = &cx.changes.media.loads;
         let mut all = loads.take();
@@ -1637,9 +1658,17 @@ impl<'gc> Media<'_, '_, 'gc> {
         loads.set(all);
     }
 
+    /// Its pictures are of `size`, and it is laid out as they are.
+    fn set_video(&mut self, size: Option<Size>) {
+        if std::mem::replace(&mut self.state.video, size) != size {
+            self.cx.set_needs_reattach(self.element);
+        }
+    }
+
     /// The player, or the one asked for, is wanted no more.
     fn drop_player(&mut self) {
         self.state.player = None;
+        self.set_video(None);
         self.state.playing = false;
         self.state.at_end = false;
         self.state.seeking = false;
@@ -1817,6 +1846,10 @@ impl<'gc> Media<'_, '_, 'gc> {
         if old < Metadata {
             self.set_position(self.state.player_position());
             self.fire(names::event::DURATIONCHANGE);
+            // Whether it has pictures or not, as in HTML and Blink.
+            if self.cx.is_video(self.element) {
+                self.fire(names::event::RESIZE);
+            }
             self.fire(names::event::LOADEDMETADATA);
             let start = std::mem::take(&mut self.state.start);
             if start > 0.0 {

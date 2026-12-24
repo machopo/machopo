@@ -4015,6 +4015,17 @@ crate::declare! {
         method Audio(src?: OptionalString) -> HTMLAudioElement = media_element::construct_audio;
     }
 
+    interface HTMLVideoElement : HTMLMediaElement [element html video] {
+        #[ce_reactions]
+        attribute width: u32, get = reflect::unsigned::<{ local::WIDTH }, 0>, set = reflect::set_unsigned::<{ local::WIDTH }, 0>;
+        #[ce_reactions]
+        attribute height: u32, get = reflect::unsigned::<{ local::HEIGHT }, 0>, set = reflect::set_unsigned::<{ local::HEIGHT }, 0>;
+        attribute videoWidth: u32, get = media_element::video_width;
+        attribute videoHeight: u32, get = media_element::video_height;
+        #[ce_reactions]
+        attribute playsInline: bool, get = reflect::boolean::<{ local::PLAYSINLINE }>, set = reflect::set_boolean::<{ local::PLAYSINLINE }>;
+    }
+
     interface MediaError [type = dom::MediaError] {
         const MEDIA_ERR_ABORTED: u32 = 1;
         const MEDIA_ERR_NETWORK: u32 = 2;

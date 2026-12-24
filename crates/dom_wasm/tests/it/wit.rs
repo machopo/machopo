@@ -216,6 +216,7 @@ fn a_guest_gets_the_plain_members() {
             "HTMLImageElement",
             "HTMLMediaElement",
             "HTMLAudioElement",
+            "HTMLVideoElement",
             "MediaError",
             "TimeRanges",
             "HTMLSourceElement",

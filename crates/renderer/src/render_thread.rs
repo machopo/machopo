@@ -1683,6 +1683,11 @@ impl RenderThread {
             }
             return;
         }
+        if matches!(event, media_player::MediaEvent::Stream(_))
+            && let Some(mut active) = self.active_root(player.request.local_root)
+        {
+            active.request_main_frame();
+        }
         let Some(engine) = &mut self.engine else {
             return;
         };
@@ -7627,6 +7632,35 @@ mod tests {
         assert!(thread.run_task(failed));
         assert!(thread.thread.request_urls.owner(7).is_none());
         assert!(told_there_is_no_file(&thread));
+        destroy_root(&mut thread, root);
+        shutdown_test_thread(thread);
+    }
+
+    /// The stream of a video's pictures may be known long after the element was told
+    /// how large they are: its page is drawn again for it.
+    #[test]
+    fn a_videos_stream_asks_for_a_frame() {
+        let (mut thread, _from_renderer, _viz_rx) = make_test_thread();
+        let root = LocalFrameToken([0xD1; 16]);
+        create_committed_root(&mut thread, root, DevToolsFrameToken([0xD2; 16]), 1);
+        let _player = ask_for_a_media_elements_file(&mut thread, root);
+        // A frame that is asked for while there are none is seen by this.
+        let is_asked_for = |thread: &mut RenderThread, event| {
+            let root = thread
+                .local_roots
+                .iter_mut()
+                .find(|r| r.token == root)
+                .unwrap();
+            root.visual_properties.throttled = true;
+            root.intersections_due = None;
+            let token = root.token;
+            thread.tell_media_element(7, event);
+            let root = thread.local_roots.iter().find(|r| r.token == token);
+            root.unwrap().intersections_due.is_some()
+        };
+        let stream = protocol::viz::VideoStreamId(1);
+        assert!(!is_asked_for(&mut thread, MediaEvent::NoFile));
+        assert!(is_asked_for(&mut thread, MediaEvent::Stream(stream)));
         destroy_root(&mut thread, root);
         shutdown_test_thread(thread);
     }

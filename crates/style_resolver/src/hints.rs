@@ -281,6 +281,7 @@ pub enum HintElement {
     Img,
     Iframe,
     Canvas,
+    Video,
     Input,
 }
 
@@ -330,8 +331,8 @@ pub trait HintSource: Sized {
 }
 
 /// HTML element `element`'s presentational hints, as `source` has its
-/// attributes: the lists', the tables', the legacy ones, and `<img>`'s and
-/// `<iframe>`'s.
+/// attributes: the lists', the tables', the legacy ones, and `<img>`'s,
+/// `<video>`'s and `<iframe>`'s.
 #[doc(hidden)]
 pub fn html_hints(element: HintElement, source: &impl HintSource) -> Vec<Declaration> {
     let mut out = Vec::new();
@@ -339,7 +340,8 @@ pub fn html_hints(element: HintElement, source: &impl HintSource) -> Vec<Declara
     table_declarations(element, source, &mut out);
     legacy_declarations(element, source, &mut out);
     let iframe = element == HintElement::Iframe;
-    let img = element == HintElement::Img;
+    // The two have the same.
+    let img = matches!(element, HintElement::Img | HintElement::Video);
     let image_input = element == HintElement::Input
         && source
             .attribute(HintAttribute::Type)
@@ -348,7 +350,7 @@ pub fn html_hints(element: HintElement, source: &impl HintSource) -> Vec<Declara
     if !img && !iframe && !image_input && !canvas {
         return out;
     }
-    // HTML §15.4.4: `<img>` and `<input type=image>` map non-percentage
+    // HTML §15.4.4: `<img>`, `<video>` and `<input type=image>` map non-percentage
     // `width` + `height` dimension attributes to `aspect-ratio: auto w / h`;
     // `<canvas>` maps valid non-negative integer `width` + `height` without
     // mapping CSS `width` / `height`. `<iframe>` never maps `aspect-ratio`.

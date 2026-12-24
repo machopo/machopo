@@ -92,8 +92,9 @@ use symphonia_decoder::SymphoniaDecoder;
 use symphonia_demuxer::{Format, SymphoniaDemuxer};
 use webm_demuxer::WebmDemuxer;
 
+pub use gfx::VideoRotation;
 pub use player::{Player, PlayerClient, PlayerEvent, Preload, Ready};
-pub use video::{VideoCodec, VideoConfig, VideoInfo, VideoPacket, VideoRotation};
+pub use video::{VideoCodec, VideoConfig, VideoInfo, VideoPacket};
 pub use video_decoder::{
     Received, Sent, VideoDecoder, VideoDecoderError, VideoDecoderFactory, Wake,
 };

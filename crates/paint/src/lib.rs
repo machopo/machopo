@@ -87,7 +87,7 @@ pub use intersection::{
     RemoteFrameGeometry, intersections, remote_frame_box, remote_frame_geometries,
 };
 pub use layerize::{
-    CompositedEffect, LAYER_GRID, PendingLayer, RemoteFrameLayer, composited_effects,
+    CompositedEffect, ForeignContent, ForeignLayer, LAYER_GRID, PendingLayer, composited_effects,
     composited_scrollers, composited_sticky, layerize, layerize_with,
 };
 pub use paint_controller::{CachedItems, PaintController, PaintId};
@@ -172,6 +172,9 @@ pub enum DisplayItemKind {
     RemoteFrame {
         hittable: bool,
     },
+    /// Where a video's pictures are, in a chunk of its own (Blink's foreign layer
+    /// of a `VideoPainter`): what shows them isn't painted.
+    Video,
     /// A crashed out-of-process `<iframe>`'s placeholder painted by the parent
     /// (`ChildFrameCompositingHelper::ChildFrameGone`).
     SadFrame,
@@ -2458,7 +2461,7 @@ impl Painter<'_> {
         let index = self.artifact.items.len();
         let alone = matches!(
             item.kind,
-            DisplayItemKind::Canvas | DisplayItemKind::RemoteFrame { .. }
+            DisplayItemKind::Canvas | DisplayItemKind::RemoteFrame { .. } | DisplayItemKind::Video
         );
         if !self.artifact.has_images && compositor_paint::op_has_image(&item.op) {
             self.artifact.has_images = true;
@@ -2468,15 +2471,17 @@ impl Painter<'_> {
         let items = &self.artifact.items;
         let end = items.len();
         match self.artifact.chunks.last_mut() {
-            // A canvas's or remote frame's item is a chunk on its own, as
-            // Blink's foreign layers are.
+            // A canvas's, remote frame's or video's item is a chunk on its own,
+            // as Blink's foreign layers are.
             Some(chunk)
                 if chunk.state == state
                     && !alone
                     && items[chunk.items.clone()].last().is_some_and(|last| {
                         !matches!(
                             last.kind,
-                            DisplayItemKind::Canvas | DisplayItemKind::RemoteFrame { .. }
+                            DisplayItemKind::Canvas
+                                | DisplayItemKind::RemoteFrame { .. }
+                                | DisplayItemKind::Video
                         )
                     }) =>
             {
@@ -3485,6 +3490,28 @@ impl Painter<'_> {
                 object,
                 properties.contents,
             );
+        }
+        // The place of a video's pictures, which the compositor shows there
+        // (Blink's `VideoPainter`).
+        if fragment.video
+            && visible
+            && let Some(node) = fragment.node.filter(|&node| self.images.video(node))
+        {
+            let snapped = snap(object, self.pre.device_scale_factor);
+            if !snapped.is_empty() {
+                self.push(
+                    properties.contents,
+                    Drawing {
+                        client: Some(node),
+                        kind: DisplayItemKind::Video,
+                        visual_rect: snapped,
+                        op: PaintOp::DrawRect {
+                            rect: snapped,
+                            flags: PaintFlags::fill(Color::TRANSPARENT),
+                        },
+                    },
+                );
+            }
         }
         // An iframe's child frame, where an image would be (Blink's
         // `EmbeddedContentPainter`).

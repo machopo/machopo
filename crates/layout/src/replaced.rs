@@ -55,8 +55,11 @@ impl Images for () {
 pub(crate) struct Replaced {
     /// The image and its natural size, once loaded.
     pub(crate) image: Option<(ImageData, Size)>,
-    /// A canvas's natural size: its bitmap's, in CSS px.
-    canvas: Option<SizeF>,
+    /// What it shows that isn't layout's.
+    kind: Option<ReplacedKind>,
+    /// The natural size of a canvas, its bitmap's, or of a video, its pictures', in
+    /// CSS px.
+    natural: Option<SizeF>,
     /// What it is sized as where it has no natural size (CSS's default
     /// object size): an iframe's 300×150. An image has none: without one
     /// loaded it takes only the room its style gives.
@@ -68,6 +71,13 @@ pub(crate) struct Replaced {
     /// An SVG image: the renderer's number for it, and its natural
     /// dimensions, which may be one, a ratio, or none.
     pub(crate) svg_image: Option<(u64, SvgNaturalSize)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplacedKind {
+    Canvas,
+    Video,
+    Control,
 }
 
 /// CSS's default object size (css-images 3, "default sizing algorithm").
@@ -82,7 +92,8 @@ impl Replaced {
         };
         Self {
             image,
-            canvas: None,
+            kind: None,
+            natural: None,
             // An SVG image lacking a natural dimension takes the default
             // object size's there.
             default_size: svg_image.map(|_| DEFAULT_OBJECT_SIZE),
@@ -98,8 +109,23 @@ impl Replaced {
     pub(crate) fn canvas((width, height): (u32, u32)) -> Self {
         Self {
             image: None,
-            canvas: Some(SizeF::new(width as f32, height as f32)),
+            kind: Some(ReplacedKind::Canvas),
+            natural: Some(SizeF::new(width as f32, height as f32)),
             default_size: None,
+            svg: None,
+            svg_natural: None,
+            svg_image: None,
+        }
+    }
+
+    /// A video whose pictures are of `size`: without any it has no natural size or
+    /// ratio, as an iframe (Blink's `LayoutVideo::GetNaturalDimensions`).
+    pub(crate) fn video(size: Option<Size>) -> Self {
+        Self {
+            image: None,
+            kind: Some(ReplacedKind::Video),
+            natural: size.map(|size| SizeF::new(size.width as f32, size.height as f32)),
+            default_size: Some(DEFAULT_OBJECT_SIZE),
             svg: None,
             svg_natural: None,
             svg_image: None,
@@ -110,7 +136,8 @@ impl Replaced {
     pub(crate) fn iframe() -> Self {
         Self {
             image: None,
-            canvas: None,
+            kind: None,
+            natural: None,
             default_size: Some(DEFAULT_OBJECT_SIZE),
             svg: None,
             svg_natural: None,
@@ -124,7 +151,8 @@ impl Replaced {
     pub(crate) fn control(content: SizeF) -> Self {
         Self {
             image: None,
-            canvas: None,
+            kind: Some(ReplacedKind::Control),
+            natural: None,
             default_size: Some(content),
             svg: None,
             svg_natural: None,
@@ -141,7 +169,8 @@ impl Replaced {
     pub(crate) fn svg(source: SvgSource, natural: SvgNaturalSize) -> Self {
         Self {
             image: None,
-            canvas: None,
+            kind: None,
+            natural: None,
             default_size: Some(DEFAULT_OBJECT_SIZE),
             svg: Some(Arc::new(source)),
             svg_natural: Some(natural),
@@ -158,7 +187,11 @@ impl Replaced {
 
     /// Whether it is a canvas.
     pub(crate) fn is_canvas(&self) -> bool {
-        self.canvas.is_some()
+        self.kind == Some(ReplacedKind::Canvas)
+    }
+
+    pub(crate) fn is_video(&self) -> bool {
+        self.kind == Some(ReplacedKind::Video)
     }
 
     /// Its natural size, where it has one on both axes.
@@ -167,7 +200,7 @@ impl Replaced {
             .image
             .as_ref()
             .map(|(_, size)| SizeF::new(size.width as f32, size.height as f32))
-            .or(self.canvas);
+            .or(self.natural);
         let svg = self
             .svg_dimensions()
             .and_then(|n| Some(SizeF::new(n.width?, n.height?)));
@@ -265,14 +298,21 @@ impl Replaced {
             .or_else(|| self.svg_dimensions()?.ratio)
     }
 
-    /// A natural ratio without a natural dimension (an `<svg>`, or an SVG
-    /// image, with only a `viewBox`): with no size given, it fills the
-    /// containing block's width, its height through the ratio (CSS 2 §
-    /// 10.3.2, as Chrome does).
+    /// A ratio without a natural dimension (an `<svg>`, or an SVG image, with
+    /// only a `viewBox`; an iframe, or a video of which nothing is known, whose
+    /// style gives one, as its `width` and `height` attributes do): with no size
+    /// given, it fills the containing block's width, its height through the ratio
+    /// (CSS 2 § 10.3.2; Blink's `ComputeReplacedSize`). Not an image that isn't
+    /// there, which has no size, nor a form control, which isn't a replaced element.
     pub(crate) fn fills_width(&self, style: &ComputedStyle) -> bool {
-        !crate::applied_containment(style).contains(computed_style::Contain::INLINE_SIZE)
+        use computed_style::Contain;
+        let contain = crate::applied_containment(style);
+        let takes_given_ratio =
+            self.default_size.is_some() && self.kind != Some(ReplacedKind::Control);
+        !contain.contains(Contain::INLINE_SIZE)
             && self.natural_dimensions() == (None, None)
-            && self.ratio().is_some()
+            && (self.ratio().is_some() || takes_given_ratio)
+            && self.effective_ratio(style).0.is_some()
             && !style.box_data.width.is_length_percentage()
             && !style.box_data.height.is_length_percentage()
     }
@@ -599,7 +639,14 @@ impl Replaced {
                             - margin(&style.surround.margin.right))
                         .max(0.0)
                     });
-                    (width, width / ratio)
+                    let height = ratio_height_from_width(
+                        width,
+                        ratio,
+                        border_box_ratio,
+                        extra.horizontal,
+                        extra.vertical,
+                    );
+                    (width, height)
                 }
                 None => natural.map_or((0.0, 0.0), |n| {
                     if uses_box_sizing
@@ -767,7 +814,8 @@ mod tests {
     fn loaded(w: u32, h: u32) -> Replaced {
         Replaced {
             image: Some((ImageData::new(&b""[..]), Size::new(w, h))),
-            canvas: None,
+            kind: None,
+            natural: None,
             default_size: None,
             svg: None,
             svg_natural: None,

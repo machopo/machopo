@@ -71,6 +71,9 @@ pub struct BoxFragment {
     /// context's bitmap in its content box, which the canvas, not layout,
     /// has.
     pub canvas: bool,
+    /// A `<video>`'s box (Blink's `LayoutVideo`): paint leaves a place for its
+    /// pictures, which its player has.
+    pub video: bool,
     /// An outermost `<svg>`'s content, laid out in its content box.
     pub svg: Option<Arc<SvgFragment>>,
     /// An SVG image drawn into its content box: the renderer's number for

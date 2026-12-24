@@ -87,7 +87,7 @@ machopo 的使用者看到的：有 `controls` 的影片下面有一條控制列
 | `dom`、`dom_api`、`dom_js` | `core/html/media`、`modules/video_rvfc`、`modules/media_controls` | `HTMLVideoElement`；靜音的自動播放；`resize`；`requestVideoFrameCallback()`；控制列 |
 | `style_resolver`、`layout`、`paint` | `html.css`、`layout_video.cc`、`video_painter.cc` | 元素的大小、`object-fit`、`poster`；影片在頁面上的位置 |
 | `renderer` | `WebMediaPlayerImpl`、`VideoFrameCompositor` | 元素和 player 的接線；把 `media` 的畫面交給 `compositor` 的 `VideoStream`；有沒有人在看 |
-| `compositor`、`protocol`、`viz` | `cc::VideoLayer` | 只加旋轉 |
+| `compositor` | `cc::VideoLayer` | 只加旋轉；`protocol` 和 `viz` 不用改 |
 | `canvas` | `modules/canvas` | 圖片的來源多一種：影片現在這一張 |
 | `site`、`net`、`protocol` | — | 請求的 destination 多一種：`video` |
 
@@ -163,8 +163,8 @@ machopo 的使用者看到的：有 `controls` 的影片下面有一條控制列
 
 - **`HTMLVideoElement`**：`width`、`height`、`videoWidth`、`videoHeight`、`poster`、`playsInline`、`getVideoPlaybackQuality()`、`requestVideoFrameCallback()`、`cancelVideoFrameCallback()`；`resize` 事件。其他的都在 `HTMLMediaElement`，已經有。
 - **大小**：replaced 元素，和 `<img>`、`<iframe>` 走同一條路。`videoWidth`、`videoHeight` 是旋轉和像素的形狀都算進去之後的；中途換大小時發 `resize`、重新 layout。
-- **畫面**：`paint` 只留一個位置，合成時變成 `Layer::Video`，和別的 process 的 `<iframe>` 同一種做法。`object-fit` 算出來的位置放在 `picture_rect`。換一張畫面不經過 style、layout、paint。
-- **旋轉**（手機拍的 MP4）：`VideoLayer` 多一個欄位，Viz 畫 quad 時轉，像素不動。
+- **畫面**：`paint` 只留一個位置，合成時變成 `Layer::Video`，和別的 process 的 `<iframe>` 同一種做法。layer 的範圍就是 `object-fit` 算出來的位置，超出元素的部分由元素自己的 clip 切掉（Chromium 的 `VideoPainter`），所以 `VideoLayer` 不用另外帶畫面在哪裡。換一張畫面不經過 style、layout、paint。
+- **旋轉**（手機拍的 MP4）：`VideoLayer` 多一個欄位，compositor 把 quad 的矩陣轉過去（Chromium 的 `VideoLayerImpl::AppendQuads`），像素不動。原本打算 Viz 畫的時候轉；那樣 `protocol` 要多帶一個值，Viz 也多一種畫法，而 quad 本來就帶著矩陣。
 - **色彩**先聽串流的，再聽檔案的；像素的形狀反過來（Chromium 都是這個順序）。H.264 兩邊都沒寫時，高度不到 720 當成 BT.601，其他的 BT.709（Chromium 和 Firefox 都是）；只說了用全部的範圍，是 JPEG 的（BT.601）；寫著 GBR 的 4:2:0 當成 BT.709 的 limited range，不管它說什麼範圍。8 bit 的 BT.2020 很少見，Viz 只有前面兩種，先當成 BT.709 畫，寫成限制。
 - **自動播放**照 Chromium（已決定的事項第 9 條）：靜音的 `<video>` 不用使用者碰過網頁；靠 `autoplay` 屬性開始的，看得到才播、捲出去就停；沒碰過網頁時 script 取消靜音，影片會暫停。看不看得到用引擎自己的 `IntersectionObserver`，和 `loading=lazy` 的圖片一樣。
 - 搬到別的文件時從頭載入，和 `<audio>` 現在一樣（Chromium 也是）。
@@ -180,7 +180,7 @@ machopo 的使用者看到的：有 `controls` 的影片下面有一條控制列
 - 請求的檢查和 `<audio>` 走同一段程式：CSP 的 `media-src`、Mixed Content、CORP、COEP、ORB。只有 `Sec-Fetch-Dest` 不同。
 - 解碼在 renderer 的 sandbox 裡（RFC 0258 第 5 條）；壞的封包是 `MEDIA_ERR_DECODE`，不讓 renderer 結束。
 - 上限：畫面的大小、佇列的位元組、thread 的總數；GPU 記憶體和影片的數量 RFC 0261 已經有。
-- renderer 送給別的 process 的東西，新的只有旋轉（四個值的 enum）和 destination。
+- renderer 送給別的 process 的東西，新的只有 destination。
 
 ### 測試
 
@@ -210,7 +210,7 @@ machopo 的使用者看到的：有 `controls` 的影片下面有一條控制列
 - **每一張在 CPU 上複製兩次**：解碼器到共用記憶體、共用記憶體到 GPU 的上傳區。
 - **player 變複雜**：現在整個建立在「有一條聲音」上，要改成時間和聲音分開、最多兩條軌。動到的是 `<audio>` 正在用的程式。
 - **聲音會比畫面晚一點**：看裝置，2 到 39 ms（已決定的事項第 1 條）。
-- 旋轉是為了手機拍的影片在 Viz 多出來的一種畫法。
+- 旋轉是為了手機拍的影片，在 compositor 多出來的一個矩陣。
 
 ## 理由和其他做法
 

@@ -358,11 +358,11 @@ fn samples(frames: u64, channels: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use gfx::Size;
+    use gfx::{Size, VideoRotation};
 
     use super::*;
     use crate::audio::{AudioCodec, AudioConfig, AudioTrack};
-    use crate::video::{VideoCodec, VideoRotation};
+    use crate::video::VideoCodec;
 
     /// Buffers of one channel, whose samples are their frames' numbers: where
     /// each starts, and how many it has. A seek leaves out none; to an odd frame

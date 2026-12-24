@@ -800,6 +800,7 @@ ping
 pitch
 placeholder
 plaintext
+playsinline
 playbackorder
 plus
 pointer-events

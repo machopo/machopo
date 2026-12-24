@@ -1,4 +1,4 @@
-//! `HTMLAudioElement` from script: `Audio()`, the interfaces and their
+//! `HTMLAudioElement` and `HTMLVideoElement` from script: `Audio()`, the interfaces and their
 //! constants, the members reflected, what it loads asked of the load sink
 //! once script is done, `play()`'s promise settled in a task or by `load()`
 //! before it returns, and its events' order beside the microtasks'.
@@ -162,6 +162,19 @@ fn the_audio_constructor_and_the_members() {
             "NaN,0,false,,[object TimeRanges]",
         ),
         ("new Audio().buffered.start(0)", "!IndexSizeError"),
+        (
+            "(v => { v.width = 160; v.height = 90; v.playsInline = true; return v.outerHTML; })(document.createElement('video'))",
+            "<video width=\"160\" height=\"90\" playsinline=\"\"></video>",
+        ),
+        (
+            "(v => [v.width, v.height, v.videoWidth, v.videoHeight, v.playsInline].join())(document.createElement('video'))",
+            "0,0,0,0,false",
+        ),
+        ("new HTMLVideoElement()", "!TypeError"),
+        (
+            "Object.getPrototypeOf(HTMLVideoElement) === HTMLMediaElement",
+            "true",
+        ),
     ] {
         assert_eq!(page.value(expression), expected, "{expression}");
     }
@@ -202,6 +215,34 @@ fn from_src_to_playing() {
         page.value("[a.readyState, a.duration, a.buffered.end(0)].join()"),
         "4,4,4"
     );
+}
+
+/// Script reads how large a video's pictures are, whatever size it asks for itself.
+#[test]
+fn how_large_a_video_is() {
+    let (mut page, sink) = page();
+    page.exec(
+        "var v = document.createElement('video');
+         v.width = 100;
+         v.onresize = () => log.push([v.videoWidth, v.videoHeight, v.readyState].join('x'));
+         v.src = 'a.mp4';",
+    );
+    let load = sink.0.borrow().last().unwrap().0.clone();
+    for event in [
+        MediaPlayerEvent::Metadata {
+            duration: 4.0,
+            video: Some(gfx::Size::new(320, 240)),
+        },
+        MediaPlayerEvent::Resized(gfx::Size::new(200, 150)),
+    ] {
+        page.engine.dom_mut().mutate(|cx| {
+            let element = cx.node_by_id(load.element).expect("the element");
+            cx.media_player_event(element, load.player, &event);
+        });
+        page.engine.run_all_due_tasks();
+    }
+    assert_eq!(page.value("log.join()"), "320x240x1,200x150x1");
+    assert_eq!(page.value("[v.width, v.height].join()"), "100,0");
 }
 
 /// `load()` settles what waits before it returns: the reactions come

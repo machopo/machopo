@@ -81,22 +81,32 @@ pub struct PendingLayer {
     /// pixels like what is painted in it, so its content lands on the
     /// pixel grid in the layer as in the document.
     pub bounds: RectF,
-    /// An out-of-process `<iframe>`'s layer: its one chunk is the remote
-    /// frame's item, which the compositor draws as a `SurfaceLayer` (Blink's
-    /// foreign layer of a `RemoteFrameView`).
-    pub remote_frame: Option<RemoteFrameLayer>,
+    /// A layer whose content paint has only the place of: its one chunk is the
+    /// item that says so.
+    pub foreign: Option<ForeignLayer>,
 }
 
-/// What a remote frame's layer is of: the `<iframe>` element, where its item
-/// is, and whether hit testing may enter it.
+/// What a layer of content that isn't painted is of (Blink's foreign layer): the
+/// element, and where its item is.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct RemoteFrameLayer {
+pub struct ForeignLayer {
     pub element: NodeId,
     /// Its chunk's: the layer's space and clip are its own.
     pub state: PropertyTreeState,
-    /// Whether hit testing may target this remote frame (`pointer-events` is
-    /// not `none` on the iframe or on an enclosing local iframe).
-    pub hittable: bool,
+    pub content: ForeignContent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForeignContent {
+    /// An out-of-process `<iframe>`'s frame, which the compositor draws as a
+    /// `SurfaceLayer` (Blink's `RemoteFrameView`'s).
+    RemoteFrame {
+        /// Whether hit testing may target this remote frame (`pointer-events`
+        /// is not `none` on the iframe or on an enclosing local iframe).
+        hittable: bool,
+    },
+    /// A video's pictures: a `VideoLayer`.
+    Video,
 }
 
 /// Whether content under `transform` can be a layer of its own: its space
@@ -138,23 +148,25 @@ pub fn composited_scrollers(trees: &PropertyTrees) -> Vec<bool> {
         .collect()
 }
 
-/// The remote `<iframe>` whose layer `chunk` is, if it is a remote frame's
-/// chunk whose space is not flattened.
-fn remote_frame_layer(
+/// What layer of its own `chunk` is, if what it has isn't painted and its space is
+/// not flattened.
+fn foreign_layer(
     artifact: &PaintArtifact,
     trees: &PropertyTrees,
     chunk: usize,
-) -> Option<RemoteFrameLayer> {
+) -> Option<ForeignLayer> {
     let chunk = &artifact.chunks[chunk];
     let item = &artifact.items[chunk.items.start];
     let state = chunk.state;
-    let DisplayItemKind::RemoteFrame { hittable } = item.kind else {
-        return None;
+    let content = match item.kind {
+        DisplayItemKind::RemoteFrame { hittable } => ForeignContent::RemoteFrame { hittable },
+        DisplayItemKind::Video => ForeignContent::Video,
+        _ => return None,
     };
-    can_be_layer(trees, state.transform).then_some(RemoteFrameLayer {
+    can_be_layer(trees, state.transform).then_some(ForeignLayer {
         element: item.client?,
         state,
-        hittable,
+        content,
     })
 }
 
@@ -373,7 +385,7 @@ pub fn layerize_with(
         chunks: 0..0,
         effect: EffectNodeId(0),
         bounds: RectF::default(),
-        remote_frame: None,
+        foreign: None,
     }];
     for (index, chunk) in artifact.chunks.iter().enumerate() {
         let scroller = scroller_of[chunk.state.transform.0];
@@ -382,7 +394,7 @@ pub fn layerize_with(
         let perspective_clip =
             perspective.map(|p| outer_clip_for_perspective(trees, chunk.state.clip, p));
         let fixed = trees.is_fixed(chunk.state.transform);
-        let remote_frame = remote_frame_layer(artifact, trees, index);
+        let foreign = foreign_layer(artifact, trees, index);
         #[expect(
             clippy::arithmetic_side_effects,
             reason = "index < artifact.chunks.len()"
@@ -395,8 +407,8 @@ pub fn layerize_with(
                     && last.perspective == perspective
                     && last.perspective_clip == perspective_clip
                     && last.fixed == fixed
-                    && last.remote_frame.is_none()
-                    && remote_frame.is_none() =>
+                    && last.foreign.is_none()
+                    && foreign.is_none() =>
             {
                 if last.chunks.is_empty() {
                     last.chunks.start = index;
@@ -412,7 +424,7 @@ pub fn layerize_with(
                 chunks: index..next,
                 effect: EffectNodeId(0),
                 bounds: RectF::default(),
-                remote_frame,
+                foreign,
             }),
         }
     }
@@ -421,9 +433,9 @@ pub fn layerize_with(
     let dsf = artifact.device_scale_factor;
     let root = TransformNodeId(0);
     for (index, layer) in layers.iter_mut().enumerate() {
-        // A remote frame's: its item's rect, in its own space (snapped
-        // already).
-        if layer.remote_frame.is_some() {
+        // Content that isn't painted: its item's rect, in its own space
+        // (snapped already).
+        if layer.foreign.is_some() {
             layer.bounds =
                 artifact.items[artifact.chunks[layer.chunks.start].items.start].visual_rect;
             continue;
@@ -526,7 +538,7 @@ fn handed_effects(
                         Some(at) if at != index => handed[effect.0] = true,
                         Some(_) => {}
                     }
-                    if layer.remote_frame.is_some() {
+                    if layer.foreign.is_some() {
                         handed[effect.0] = true;
                     }
                 }
@@ -903,7 +915,10 @@ fn layer_effects(
             // shifting the child surface's origin; synthesize an axis-alignment
             // render surface instead when no definite intermediate surface
             // already bears the clip.
-            let layer_can_bear = layer.remote_frame.is_none();
+            let is_remote_frame = |foreign: ForeignLayer| {
+                matches!(foreign.content, ForeignContent::RemoteFrame { .. })
+            };
+            let layer_can_bear = !layer.foreign.is_some_and(is_remote_frame);
             if !sure && layer_can_bear {
                 bearers.push(layer_space);
             }
@@ -1051,12 +1066,12 @@ fn snap_out(rect: RectF, grid: f32) -> RectF {
 }
 
 impl PendingLayer {
-    /// The space the layer's content is in: a remote frame's own, its
+    /// The space the layer's content is in: a foreign layer's own, its
     /// sticky box's translation, its container's scroll translation, or the
     /// root's.
     pub fn transform(&self, trees: &PropertyTrees) -> TransformNodeId {
-        if let Some(remote_frame) = self.remote_frame {
-            return remote_frame.state.transform;
+        if let Some(foreign) = self.foreign {
+            return foreign.state.transform;
         }
         if let Some(perspective) = self.perspective {
             return perspective;
@@ -1068,13 +1083,13 @@ impl PendingLayer {
             .map_or(TransformNodeId(0), |s| trees.scroll(s).scroll_translation)
     }
 
-    /// The clip the compositor applies to the whole layer: a remote frame's
+    /// The clip the compositor applies to the whole layer: a foreign layer's
     /// own (and so all around it), the ancestor clip outside a promoted
     /// perspective layer, the one its sticky box is under, its container's
     /// overflow clip, or none.
     pub fn clip(&self, trees: &PropertyTrees) -> ClipNodeId {
-        let base = if let Some(remote_frame) = self.remote_frame {
-            remote_frame.state.clip
+        let base = if let Some(foreign) = self.foreign {
+            foreign.state.clip
         } else if let Some(clip) = self.perspective_clip {
             clip
         } else if let Some(sticky) = self.sticky {

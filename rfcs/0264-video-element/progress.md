@@ -13,7 +13,7 @@
 | 1c `media`：影像的解碼器用問的，給硬體解碼留的六件；FFmpeg 的 thread 數和色彩；行為像硬體的假解碼器。做完先 push，RFC 0265 那邊對一次 | ✅ | 2026-12-24 |
 | 1d `media`：player 播影像：影像的 thread、對時、拖曳、`loop`、改速度、解不過來的時候 | ✅ | 2026-12-24 |
 | 1e `renderer`：把畫面交給 Viz；元素要知道的事件 | ✅ | 2026-12-24 |
-| 1f `HTMLVideoElement`：大小、`object-fit`、`Layer::Video`、`resize`、旋轉 | | |
+| 1f `HTMLVideoElement`：大小、`object-fit`、`Layer::Video`、`resize`、旋轉 | ✅ | 2026-12-24 |
 | 1g 請求的 destination `video`、換下一個 `<source>`、`canPlayType`、靜音的自動播放 | | |
 | 1h WPT、情境、`about:demo`、整段的檢查 | | |
 | 2 WebM，和省著用 | | |
@@ -62,6 +62,14 @@
 | | GPU process 重開後全部再做一次，只做一次；只在 GPU 上的畫不出來時，後面的不搶先出現 | 交：`what_the_gpu_has_lost_is_made_again`、`one_that_is_only_on_the_gpu_ends_what_is_shown` |
 | | 沒有螢幕、影片太多時沒有畫面，聲音照播；`<audio>` 不解影像 | 交：`there_may_be_no_way_to_the_screen`；元素：`the_pictures_of_a_video_go_to_its_page` |
 | | 元素知道畫面多大、換了大小；所有影片共用一份 GPU 的記憶體 | 元素：`the_pictures_of_a_video_go_to_its_page`、`what_a_player_says_is_told_to_its_element`、`all_videos_have_one_share_of_the_gpu` |
+| 1f | 網頁裡的 `<video>` 看得到畫面：原本的大小、照檔案寫的方向轉、留邊、裁掉、被外面的東西切掉、頁面自己再轉 | 頁：`v1-pictures.html`；瀏覽器：`a_page_shows_its_video` |
+| | 影片來了，頁面沒有別的事也會畫出來 | 瀏覽器：`a_video_that_comes_is_drawn` |
+| | 還不知道多大時是 300 × 150；知道之後照畫面的大小和比例；`object-fit`、`object-position`；換檔案時回到不知道 | 版面：`a_video_takes_the_size_of_its_pictures` |
+| | 有比例沒有大小時撐滿寬度（寫了 `width`、`height` 屬性，CSS 又設成 `auto`） | 版面：`a_ratio_without_a_size_fills_the_width` |
+| | `resize` 在 `durationchange` 之後、`loadedmetadata` 之前，中途換了大小再發一次；`videoWidth`、`videoHeight` | `cargo test -p dom --test it -- a_video_has_the_size_of_its_pictures`、`cargo test -p dom_js --test it -- how_large_a_video_is` |
+| | 影片是自己的一層，在它前後的東西之間；看不到、沒有大小、沒有東西在顯示時沒有 | `cargo test -p paint --test it -- a_video` |
+| | 換了 stream 或方向還是同一層，不重畫別的 | `cargo test -p renderer --lib what_shows_a_video_is_a_layer_of_its_page` |
+| | 轉四個方向，被切掉時切對的那一邊 | `cargo test -p compositor --lib a_video_layer`、`cargo test -p gfx --lib a_picture_is_turned_to_fill_its_place` |
 
 ## 做過的檢查
 
@@ -124,12 +132,22 @@
   - 斷音的那一刻，最多有 3 張可能早一點出現、再換回來：接下來的時間是用「聲音會接著走」推的，Chromium 也這樣推。
   - 網路停下來又接上時，可能少顯示幾張沒有別張用到的。
   - 分段的檔案聲音先沒有、伺服器又給不了檔案的一段時，要讀到檔案的最後才知道後面沒有聲音，在那之前會停下來等。
-- **有了 `<video>`（1f）之後要寫進 `docs/limitations.md` 的**：分段的檔案沒有索引時猜的長度，有影像的可能差到兩倍（1a 量的）；MP4 裡有第二種設定的只播到換的地方；8 bit 的 BT.2020 當成 BT.709；鏡像的 `tkhd` 沒有作用；影像只有章節圖片的檔案。
+- 這時還沒有 `<video>`，看得出來的限制在 1f 寫進 `docs/limitations.md`。
 - mutation test：弄壞 189 個地方，第一輪漏了 53 個。10 個是用不到的程式（例如已經有別人會叫醒的再叫一次、時間到了結尾另外算一次），拿掉了；其他補了測試，連新的地方共 52 個再跑一輪，漏了 4 個，又補了測試，都抓到。補的時候找到上面那個晚一個刻度的錯，還有一個：在最後一刻暫停，剩下的聲音照樣放完，畫面卻停住，現在一起放完。
 
 **1e**
 
 - `cargo test` 的 `renderer`（424 個）、`compositor`（264）、`dom`（518）、`dom_api`（398）、`dom_js`（1,081）都過。`renderer` 新的測試六個 process 一起跑、共重複 17,149 次，沒有失敗。
 - **畫面不經過 main thread 和 compositor thread**：影像的 thread 自己複製、自己告訴 Viz。main thread 只知道是哪一個 stream，1f 放進 `Layer::Video`。
-- **頁面的 compositor 從哪裡來，現在沒有測試守著**：請求的頭回來時從那個 local root 的 `LayerTreeHost` 拿。還沒有元素會要影像，1f 的情境會走到。
+- 頁面的 compositor 從哪裡來（請求的頭回來時從那個 local root 的 `LayerTreeHost` 拿），這一步沒有測試守著，1f 的補上了。
 - mutation test：弄壞 19 個地方，都抓到。
+
+**1f**
+
+- `cargo test` 的 `gfx`（45 個）、`media`（435）、`style`（703）、`layout`（660）、`paint`（423）、`dom`（520）、`dom_api`（398）、`dom_js`（1,082）、`dom_wasm`（98）、`compositor`（265）、`renderer`（426）都過，`shell` 的 `video_element`（3）也是。
+- `test.py reftest video/`：1 個頁面、9 個檢查都過，截圖也看過：原本的大小、檔案寫的 90 度、`contain` 留邊、`cover` 裁掉、被外面的圓角切掉、頁面自己再轉 180 度。兩個樣本是 `ffmpeg` 的 `libopenh264` 編的四塊顏色，各 1 KB，第二個用 `-display_rotation` 寫上方向。
+- **旋轉在 compositor 做**，把那個 quad 的矩陣轉過去（和 Chromium 一樣）：`protocol` 和 Viz 的 shader 都不用改。
+- **WPT 找到版面的一個錯，和 `<iframe>` 是同一個**：寫了 `width`、`height` 屬性，CSS 又把兩個都設成 `auto` 時，影片還沒來就要照那個比例撐滿寬度（Blink 的 `ComputeReplacedSize`）。原來只有 `viewBox` 的 SVG 會撐滿；現在只要 replaced element 只有比例、沒有大小就會，`<iframe>` 也對了。表單控制項和載不到的圖片不算。
+- WPT 納管的七個目錄（`css-sizing`、`css-flexbox`、`css-images`、`css-contain`、`css-grid`、`html/rendering`、`embedded-content`）共 22,959 個檢查，非預期沒過的 4 個都不是這一步造成的：`networkState_during_progress.html` 的影片那一半和 `<audio>` 的一樣（Chrome 也沒過）；`iframe_sandbox_allow_top_navigation_by_user_activation_with_user_gesture.html` 和 `iframe_sandbox_navigation_download_allow_downloads.sub.tentative.html` 逾時，`input-type-button-clip.html` 是按鈕的長字沒有變成刪節號，這三個把這一步拿掉再跑也一樣沒過。影片的測試在 1h 納管。
+- **兩個新的 `shell` 測試不穩定，大約每 1,000 次壞 1 次**，原因在測試用的 headless 迴圈（`shell::headless`）：它為了換影片的下一張畫面醒來，頁面剛好還沒載入完，就把這次醒來當成「30 秒沒有動靜」。原來每種醒來的理由各寫一個例外，影片的漏了；現在併成一條：真的 30 秒沒動靜才算失敗。瀏覽器本身沒有這個問題。新的測試 `a_video_changes_before_its_page_is_loaded` 在舊的程式上每次都失敗；改好之後，三個測試在 12 個 process 裡共重複 3,144 輪，沒有失敗。
+- mutation test：弄壞 76 個地方，第一輪漏了 13 個。6 個弄壞的是有沒有都一樣的程式（共 5 處，例如大小是 0 的影片，解碼器那裡就擋下來了），拿掉了；1 個由 `shell` 的測試抓到；6 個補了測試，重跑都抓到。

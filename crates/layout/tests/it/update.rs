@@ -545,6 +545,180 @@ fn a_canvas_takes_its_new_size() {
     assert_eq!(size(&page), SizeF::new(40.0, 10.0));
 }
 
+/// A player that plays nothing.
+struct Still;
+
+impl dom::MediaPlayer for Still {
+    fn play(&self) {}
+    fn pause(&self) {}
+    fn set_volume(&self, _: f64) {}
+    fn set_playback_rate(&self, _: f64, _: bool) {}
+    fn set_preload(&self, _: dom::MediaPreload) {}
+    fn set_loop(&self, _: bool) {}
+    fn seek(&self, _: f64) {}
+    fn position(&self) -> f64 {
+        0.0
+    }
+    fn seekable(&self) -> Option<(f64, f64)> {
+        None
+    }
+    fn buffered(&self) -> Vec<(f64, f64)> {
+        Vec::new()
+    }
+    fn take_progress(&self) -> bool {
+        false
+    }
+}
+
+/// The page's `<video>` with a `src` is told that its pictures are of `size`.
+fn told_of_pictures(page: &mut Page, size: gfx::Size) {
+    page.change(|cx, document| {
+        cx.create_window(document);
+        cx.set_document_url(document, BASE_URL);
+        let support = dom::MediaSupport {
+            matches: &|_, _| true,
+            plays: &|_| true,
+        };
+        for element in cx.take_media_updates() {
+            cx.run_media_update(element, &support);
+        }
+    });
+    let loads = page.dom.take_media_loads();
+    let [load] = &loads[..] else {
+        panic!("{loads:?}");
+    };
+    page.change(|cx, _| {
+        cx.media_player_made(load, Some(Box::new(Still)));
+        let element = cx.node_by_id(load.element).expect("there");
+        let metadata = dom::MediaPlayerEvent::Metadata {
+            duration: 1.0,
+            video: Some(size),
+        };
+        cx.media_player_event(element, load.player, &metadata);
+    });
+}
+
+/// A video is as large as its pictures once that is known, and before that as what has
+/// no size: 300 by 150, whose sides have nothing to do with each other. Its pictures are
+/// where `object-fit` has them.
+#[test]
+fn a_video_takes_the_size_of_its_pictures() {
+    let mut page = Page::new(
+        "<style>video { object-fit: contain }</style>
+         <p>Text <video id=v src=a.mp4></video> <video id=none></video>
+         <video id=wide style='width: 100px'></video> more</p>",
+    );
+    let size = |page: &Page, id: &str| fragments(&page.view(), page)[id].size;
+    let unknown = SizeF::new(300.0, 150.0);
+    assert_eq!(size(&page, "v"), unknown);
+    assert_eq!(size(&page, "none"), unknown);
+    assert_eq!(size(&page, "wide"), SizeF::new(100.0, 150.0));
+
+    told_of_pictures(&mut page, gfx::Size::new(160, 80));
+    assert_eq!(size(&page, "v"), SizeF::new(160.0, 80.0));
+    assert_eq!(size(&page, "none"), unknown);
+    set_style(&mut page, "v", "width: 100px");
+    assert_eq!(size(&page, "v"), SizeF::new(100.0, 50.0));
+    let object = |page: &Page| fragments(&page.view(), page)["v"].object_rect;
+    set_style(&mut page, "v", "width: 100px; height: 100px");
+    let contained = gfx::RectF::new(0.0, 25.0, 100.0, 50.0);
+    assert_eq!(object(&page), Some(contained));
+    set_style(
+        &mut page,
+        "v",
+        "width: 100px; height: 100px; object-fit: cover; object-position: left",
+    );
+    let covering = gfx::RectF::new(0.0, 0.0, 200.0, 100.0);
+    assert_eq!(object(&page), Some(covering));
+
+    // Another file, of which nothing is known.
+    set_style(&mut page, "v", "");
+    set(&mut page, "v", "src", "b.mp4");
+    assert_eq!(size(&page, "v"), unknown);
+}
+
+/// Of a video or an iframe with a ratio but no size of its own, as the `width` and
+/// `height` attributes give one, the width is that there is, and the height comes from it
+/// (Blink's `ComputeReplacedSize`). A size for one side gives the other; the size of its
+/// pictures, once there is one, comes first.
+#[test]
+fn a_ratio_without_a_size_fills_the_width() {
+    let ratios = "aspect-ratio: auto 2.5; margin: 0 10px; padding: 0 15px; border: 0";
+    let mut page = Page::new(&format!(
+        "<style>body {{ margin: 0 }} .b {{ display: block }} video, iframe {{ {ratios} }}</style>
+         <div style='width: 300px'>
+           <video id=block class=b></video><video id=inline></video><iframe id=frame></iframe>
+           <video id=high style='height: 40px'></video>
+           <video id=low class=b style='max-height: 50px'></video>
+           <video id=low-inline style='max-height: 50px'></video>
+           <video id=narrow class=b style='max-width: 100px'></video>
+           <video id=whole class=b style='aspect-ratio: 2; box-sizing: border-box'></video>
+           <video id=whole-inline style='aspect-ratio: 2; box-sizing: border-box'></video>
+           <video id=contained class=b style='contain: size'></video>
+           <video id=narrowed class=b style='contain: inline-size'></video>
+           <video id=narrowed-inline style='contain: inline-size'></video>
+           <video id=none class=b style='aspect-ratio: auto'></video>
+           <img id=img class=b style='{ratios}' src=none.png>
+           <button id=button style='{ratios}'></button>
+           <input id=input class=b style='{ratios}'>
+           <select id=select class=b style='{ratios}'></select>
+         </div>
+         <video id=v class=b src=a.mp4></video>"
+    ));
+    let size = |page: &Page, id: &str| fragments(&page.view(), page)[id].size;
+    // Border boxes: what is left of the 300 is 250 wide.
+    let whole = SizeF::new(280.0, 100.0);
+    let there = [
+        ("block", whole),
+        ("inline", whole),
+        ("frame", whole),
+        ("high", SizeF::new(130.0, 40.0)),
+        ("low", SizeF::new(155.0, 50.0)),
+        ("low-inline", SizeF::new(155.0, 50.0)),
+        ("narrow", SizeF::new(130.0, 40.0)),
+        ("whole", SizeF::new(280.0, 140.0)),
+        ("whole-inline", SizeF::new(280.0, 140.0)),
+        ("contained", SizeF::new(30.0, 0.0)),
+        ("none", SizeF::new(330.0, 150.0)),
+        ("img", SizeF::new(30.0, 0.0)),
+    ];
+    for (id, expected) in there {
+        assert_eq!(size(&page, id), expected, "{id}");
+    }
+    for id in ["narrowed", "narrowed-inline"] {
+        assert_eq!(size(&page, id).width, 30.0, "{id}");
+    }
+    for id in ["button", "input", "select"] {
+        assert!(size(&page, id).width < 250.0, "{id}: {:?}", size(&page, id));
+    }
+    told_of_pictures(&mut page, gfx::Size::new(160, 80));
+    assert_eq!(size(&page, "v"), SizeF::new(190.0, 80.0));
+}
+
+/// What is in it is for who has no `<video>`.
+#[test]
+fn a_video_has_no_boxes_in_it() {
+    let mut page = Page::new(
+        "<video id=v><p id=fallback>None here</p><dialog id=inside open></dialog></video>
+         <p id=after>x</p><dialog id=outside open></dialog>",
+    );
+    page.change(|cx, document| {
+        for id in ["inside", "outside"] {
+            cx.add_to_top_layer(document, find(cx, document, id));
+        }
+    });
+    let there = fragments(&page.view(), &page);
+    let is_video = |id: &str| there[id].video;
+    assert!(is_video("v") && !is_video("after"));
+    assert!(there["v"].children.is_empty());
+    assert!(!there.contains_key("fallback"));
+    let ids = page.ids();
+    let view = page.view();
+    let on_top = view.top_layer.iter().filter(|b| b.pseudo.is_none());
+    let on_top: Vec<&str> = on_top.map(|b| &*ids[&b.node.unwrap()]).collect();
+    assert_eq!(on_top, ["outside"]);
+}
+
 #[test]
 fn a_replaced_box_has_no_content() {
     let mut page = Page::new("<img id=i style='display: block; width: 10px; height: 10px'>");

@@ -120,8 +120,10 @@ fn guess(is_full_range: bool, height: u32) -> YuvColorSpace {
 
 #[cfg(test)]
 mod tests {
+    use gfx::VideoRotation;
+
     use super::*;
-    use crate::video::{VideoCodec, VideoRotation};
+    use crate::video::VideoCodec;
 
     /// Of a track of 1280 by 720, but for what `config` changes.
     fn frame(config: impl Fn(&mut VideoConfig), info: DecodedInfo) -> VideoFrame {

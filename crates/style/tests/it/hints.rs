@@ -384,12 +384,12 @@ fn dynamic_dir_bdi_contenteditable_and_svg_single_pass_hints() {
 }
 
 /// HTML `width` / `height` attributes map to `aspect-ratio: auto w / h` on
-/// `<img>`, `<input type="image">` (dimension rules, rejecting `%`), and
+/// `<img>`, `<video>`, `<input type="image">` (dimension rules, rejecting `%`), and
 /// `<canvas>` (non-negative integers, without mapping CSS `width` / `height`),
 /// while leaving `<iframe>` and other `<input>` types at `auto`.
 #[test]
 fn aspect_ratio_presentational_hints() {
-    use computed_style::{AspectRatio, Size};
+    use computed_style::{AspectRatio, ObjectFit, Size};
     let mut page = Page::new(
         "<img id=img1 width=10 height=20>
          <img id=img-dec width=0.5 height=1.5>
@@ -403,6 +403,8 @@ fn aspect_ratio_presentational_hints() {
          <canvas id=cv-dec width=0.5 height=1.5></canvas>
          <canvas id=cv-pct width=10% height=20></canvas>
          <canvas id=cv-bad width=xx height=20></canvas>
+         <video id=vid width=160 height=90></video>
+         <video id=vid-pct width=50% height=90></video>
          <iframe id=ifr width=300 height=150></iframe>",
     );
     let ar = |page: &mut Page, id: &str| page.style(id).rare.aspect_ratio;
@@ -426,6 +428,15 @@ fn aspect_ratio_presentational_hints() {
         AspectRatio::AutoAndRatio(16.0, 9.0)
     );
     assert_eq!(ar(&mut page, "inp-sub"), AspectRatio::Auto);
+    assert_eq!(ar(&mut page, "vid"), AspectRatio::AutoAndRatio(160.0, 90.0));
+    assert_eq!(page.style("vid").box_data.width, px(160.0));
+    assert_eq!(page.style("vid").box_data.height, px(90.0));
+    assert_eq!(ar(&mut page, "vid-pct"), AspectRatio::Auto);
+    assert_eq!(page.style("vid-pct").box_data.width, Size::Percent(50.0));
+    // Its pictures keep their shape in it, unless the page says otherwise.
+    let fit = |page: &mut Page, id: &str| page.style(id).rare.object_fit;
+    assert_eq!(fit(&mut page, "vid"), ObjectFit::Contain);
+    assert_eq!(fit(&mut page, "img1"), ObjectFit::Fill);
     assert_eq!(
         ar(&mut page, "cv-int"),
         AspectRatio::AutoAndRatio(10.0, 20.0)

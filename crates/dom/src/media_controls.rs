@@ -168,9 +168,10 @@ fn timeline_segments(shown: &Shown) -> String {
 }
 
 impl<'gc> Cx<'_, 'gc> {
-    /// Whether `element` is a media element with controls to work.
+    /// Whether `element` is a media element with controls to work: a `<video>` has
+    /// none yet.
     pub fn has_media_controls(&self, element: NodeRef<'gc>) -> bool {
-        self.is_media(element)
+        self.is_audio(element)
             && self
                 .attribute_value_by_id(element, names::local::CONTROLS)
                 .is_some()

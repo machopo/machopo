@@ -9,10 +9,11 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use dom::{
-    Cx, Dom, DomWindow, DueMediaTask, ElementTaskKind, MediaFailure, MediaLoad, MediaNetworkState,
-    MediaPlayer, MediaPlayerEvent, MediaPreload, MediaReadyState, MediaSupport, NodeRef, NodeRoot,
-    PlayError, QualName, RemoteWindowParent, SettledPlays, names,
+    Cx, Dom, DomWindow, DueMediaTask, ElementTaskKind, LayoutTreeFlags, MediaFailure, MediaLoad,
+    MediaNetworkState, MediaPlayer, MediaPlayerEvent, MediaPreload, MediaReadyState, MediaSupport,
+    NodeRef, NodeRoot, PlayError, QualName, RemoteWindowParent, SettledPlays, names,
 };
+use gfx::Size;
 use site::csp::{Delivery, Disposition, Policy, SelfSource};
 
 /// What a player was told, and what it says.
@@ -94,10 +95,14 @@ fn window_document<'gc>(cx: &Cx<'_, 'gc>) -> NodeRef<'gc> {
 
 /// A page with an `<audio>` that has `attributes`, in no tree.
 pub(crate) fn page(attributes: &[(&str, &str)]) -> Page {
+    page_with("audio", attributes)
+}
+
+pub(crate) fn page_with(name: &str, attributes: &[(&str, &str)]) -> Page {
     let mut dom = crate::run::dom();
     let (document, element) = dom.mutate(|cx| {
         let document = window_document(cx);
-        let element = cx.create_element(document, QualName::html("audio"));
+        let element = cx.create_element(document, QualName::html(name));
         for (name, value) in attributes {
             cx.set_attribute(element, name, value);
         }
@@ -267,6 +272,58 @@ pub(crate) fn failure(network: bool, message: &str) -> MediaPlayerEvent {
         message: message.to_owned(),
         opaque: false,
     })
+}
+
+/// A `<video>` has the size of its pictures from when it is known until it has another
+/// file, and is laid out anew for each. It says so for a file without any too, before the
+/// rest that is known then (HTML's "resize").
+#[test]
+fn a_video_has_the_size_of_its_pictures() {
+    let mut page = page_with("video", &[("src", "a.mp4")]);
+    in_document(&mut page);
+    let size = |page: &mut Page| page.on(|cx, element| cx.video_size(element));
+    // Whether it was to be laid out again since.
+    let laid_out = |page: &mut Page| {
+        page.on(|cx, element| {
+            let flags = cx.layout_tree_flags(element);
+            cx.clear_layout_tree_flags(element);
+            flags.contains(LayoutTreeFlags::NEEDS_REATTACH)
+        })
+    };
+    let loads = page.update();
+    assert!(loads[0].is_video);
+    let (player, _told) = page.make(&loads[0]);
+    page.tasks();
+    laid_out(&mut page);
+    assert_eq!(size(&mut page), None);
+    let metadata = |video| MediaPlayerEvent::Metadata {
+        duration: 4.0,
+        video,
+    };
+    page.tell(player, metadata(Some(Size::new(320, 240))));
+    assert_eq!(size(&mut page), Some(Size::new(320, 240)));
+    assert!(laid_out(&mut page));
+    let known = ["durationchange", "resize", "loadedmetadata"];
+    assert_eq!(page.tasks(), known);
+
+    page.tell(player, MediaPlayerEvent::Resized(Size::new(200, 150)));
+    assert_eq!(size(&mut page), Some(Size::new(200, 150)));
+    assert!(laid_out(&mut page));
+    assert_eq!(page.tasks(), ["resize"]);
+    page.ready(player, MediaReadyState::CurrentData);
+    assert!(!laid_out(&mut page));
+    page.tasks();
+
+    page.on(|cx, element| cx.set_attribute(element, "src", "b.mp4"));
+    assert_eq!(size(&mut page), None);
+    assert!(laid_out(&mut page));
+    let (player, _told) = page.player();
+    page.tasks();
+    laid_out(&mut page);
+    page.tell(player, metadata(None));
+    assert_eq!(size(&mut page), None);
+    assert!(!laid_out(&mut page));
+    assert_eq!(page.tasks(), known);
 }
 
 #[test]

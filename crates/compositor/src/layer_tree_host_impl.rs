@@ -5047,21 +5047,28 @@ impl Drawing<'_> {
                 return Some((map_rect(&to_target, rect), clip_rect));
             }
             // `VideoLayerImpl::AppendQuads`: one quad, of the part of the
-            // picture that is in the layer and its clips.
+            // picture that is in the layer's clips. It is in the picture's own
+            // space, which is turned into the layer's.
             LayerImpl::Video(layer) => {
                 let bounds = scale_rect(RectF::from_size(layer.bounds), contents_scale);
-                let picture = scale_rect(layer.picture_rect, contents_scale);
-                let rect = cut_to(picture.intersect(&bounds));
-                if rect.is_empty() || rect.intersect(&visible).is_empty() {
+                let rect = cut_to(bounds);
+                if rect.intersect(&visible).is_empty() {
                     return None;
                 }
-                out.states.push(state(bounds));
+                let turn = layer.rotation.to_fill(bounds.size());
+                let picture = RectF::from_size(layer.rotation.before(bounds.size()));
+                let in_picture = map_rect(&turn.inverse()?, rect);
+                out.states.push(SharedQuadState {
+                    quad_to_target_transform: to_target.then(&turn),
+                    quad_layer_rect: Some(in_picture),
+                    ..state(bounds)
+                });
                 quads.push(DrawQuad {
-                    rect,
+                    rect: in_picture,
                     shared_quad_state: index,
                     material: Material::Video {
                         stream: layer.stream,
-                        uv_rect: part_of(&picture, &rect),
+                        uv_rect: part_of(&picture, &in_picture),
                     },
                 });
                 return Some((map_rect(&to_target, rect), clip_rect));
@@ -5722,7 +5729,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use compositor_paint::{DisplayItemList, PaintFlags, PaintOp};
-    use gfx::{Color, RectF, Size, SizeF};
+    use gfx::{Color, RectF, Size, SizeF, VideoRotation};
     use protocol::viz::{CompositorFrame, LocalSurfaceId, Material};
 
     use crate::{
@@ -7981,14 +7988,13 @@ mod tests {
         host.composite();
     }
 
-    /// The video `stream` in a layer of 60 by 40 at (10, 20), its picture
-    /// `picture_rect` of it.
-    fn video_layer(stream: u64, picture_rect: RectF) -> crate::VideoLayer {
+    /// The video `stream` in a layer of 60 by 40 at (10, 20).
+    fn video_layer(stream: u64) -> crate::VideoLayer {
         crate::VideoLayer {
             id: LayerId(1 + u32::try_from(stream).unwrap()),
             bounds: SizeF::new(60.0, 40.0),
             stream: protocol::viz::VideoStreamId(stream),
-            picture_rect,
+            rotation: VideoRotation::None,
             properties: LayerProperties {
                 origin: gfx::PointF::new(10.0, 20.0),
                 ..Default::default()
@@ -8011,59 +8017,94 @@ mod tests {
             .collect()
     }
 
-    /// A video layer is one quad naming its video, over what is under it:
-    /// what is in the layer of where its picture is, and that part of the
-    /// picture, at the screen's pixels.
+    /// A video layer is one quad naming its video, over what is under it, which its
+    /// whole picture fills, at the screen's pixels.
     #[test]
-    fn a_video_layer_is_one_quad_of_what_of_its_picture_is_in_it() {
+    fn a_video_layer_is_one_quad_that_its_picture_fills() {
         let whole = RectF::new(0.0, 0.0, 1.0, 1.0);
-        for (picture, at, part) in [
-            // All of the layer.
-            (
-                RectF::new(0.0, 0.0, 60.0, 40.0),
-                RectF::new(20.0, 40.0, 120.0, 80.0),
-                whole,
-            ),
-            // Narrower, as `object-fit: contain` has it.
-            (
-                RectF::new(20.0, 0.0, 20.0, 40.0),
-                RectF::new(60.0, 40.0, 40.0, 80.0),
-                whole,
-            ),
-            // Wider, as `cover` does, and higher up, as
-            // `object-position` may.
-            (
-                RectF::new(-30.0, -10.0, 120.0, 40.0),
-                RectF::new(20.0, 40.0, 120.0, 60.0),
-                RectF::new(0.25, 0.25, 0.5, 0.75),
-            ),
-        ] {
+        let (mut shown, frames) = host();
+        draw_with_videos(
+            &mut shown,
+            page_of_dots(),
+            vec![video_layer(4)],
+            PropertyTrees::default(),
+        );
+        let frames = frames.lock().unwrap();
+        let at = RectF::new(20.0, 40.0, 120.0, 80.0);
+        assert_eq!(videos_in(&frames[0]), [(4, at, whole)]);
+        let quads = &frames[0].root_pass().unwrap().quad_list;
+        assert!(matches!(quads[0].material, Material::Video { .. }));
+        assert!(quads.len() > 1, "over the page's");
+        // Of no size, or off the screen: nothing.
+        let mut flat = video_layer(4);
+        flat.bounds.width = 0.0;
+        let mut below = video_layer(4);
+        below.properties.origin.y = 100.0;
+        for layer in [flat, below] {
+            let what = format!("{layer:?}");
             let (mut host, frames) = host();
             draw_with_videos(
                 &mut host,
                 page_of_dots(),
-                vec![video_layer(4, picture)],
+                vec![layer],
                 PropertyTrees::default(),
             );
-            let frames = frames.lock().unwrap();
-            assert_eq!(videos_in(&frames[0]), [(4, at, part)], "{picture:?}");
-            let quads = &frames[0].root_pass().unwrap().quad_list;
-            assert!(matches!(quads[0].material, Material::Video { .. }));
-            assert!(quads.len() > 1, "over the page's");
+            assert_eq!(videos_in(&frames.lock().unwrap()[0]), [], "{what}");
         }
-        // Beside its layer, or of no size: nothing.
-        for picture in [
-            RectF::new(60.0, 0.0, 60.0, 40.0),
-            RectF::new(0.0, 0.0, 0.0, 40.0),
-        ] {
-            let (mut host, frames) = host();
-            draw_with_videos(
-                &mut host,
-                page_of_dots(),
-                vec![video_layer(4, picture)],
-                PropertyTrees::default(),
-            );
-            assert_eq!(videos_in(&frames.lock().unwrap()[0]), [], "{picture:?}");
+    }
+
+    /// Its picture is turned to fill the same place: each of its corners comes to
+    /// where that of the layer is so many quarters on, clockwise.
+    #[test]
+    fn a_video_layer_turns_its_picture() {
+        use VideoRotation::{Half, None, Quarter, ThreeQuarters};
+        // At the screen's pixels, from its top left clockwise.
+        let corners = [(20.0, 40.0), (140.0, 40.0), (140.0, 120.0), (20.0, 120.0)];
+        for (quarters, rotation) in [None, Quarter, Half, ThreeQuarters].into_iter().enumerate() {
+            let mut layer = video_layer(4);
+            layer.rotation = rotation;
+            // The right half of what is seen is all that is left of it.
+            let clipped = |layer: &crate::VideoLayer| {
+                let mut trees = PropertyTrees::default();
+                trees.clip.push(ClipNode {
+                    parent: Some(ClipNodeId(0)),
+                    transform: TransformNodeId(0),
+                    rect: Some(RectF::new(40.0, 0.0, 100.0, 100.0)),
+                    radii: Default::default(),
+                    paths: Option::None,
+                });
+                let mut layer = layer.clone();
+                layer.properties.clip = ClipNodeId(1);
+                (layer, trees)
+            };
+            for (layer, trees, is_whole) in [
+                (layer.clone(), PropertyTrees::default(), true),
+                (clipped(&layer).0, clipped(&layer).1, false),
+            ] {
+                let (mut host, frames) = host();
+                draw_with_videos(&mut host, page_of_dots(), vec![layer], trees);
+                let frames = frames.lock().unwrap();
+                let pass = frames[0].root_pass().unwrap();
+                let quad = &pass.quad_list[0];
+                let state = &pass.shared_quad_state_list[quad.shared_quad_state];
+                let whole = RectF::new(0.0, 0.0, 1.0, 1.0);
+                assert_eq!(videos_in(&frames[0])[0].2, whole, "{rotation:?}");
+                assert_eq!(state.quad_layer_rect, Some(quad.rect));
+                let clip = RectF::new(80.0, 0.0, 200.0, 200.0);
+                assert_eq!(state.clip_rect, (!is_whole).then_some(clip));
+                let own = [
+                    (quad.rect.x, quad.rect.y),
+                    (quad.rect.right(), quad.rect.y),
+                    (quad.rect.right(), quad.rect.bottom()),
+                    (quad.rect.x, quad.rect.bottom()),
+                ];
+                for (corner, (x, y)) in own.into_iter().enumerate() {
+                    let point = gfx::PointF::new(x, y);
+                    let at = state.quad_to_target_transform.map_point_2d(point).unwrap();
+                    let expected = corners[(corner + quarters) % 4];
+                    assert_eq!((at.x, at.y), expected, "{rotation:?}, corner {corner}");
+                }
+            }
         }
     }
 
@@ -8084,39 +8125,58 @@ mod tests {
             radii: Default::default(),
             paths: None,
         });
-        let mut layer = video_layer(4, RectF::new(0.0, 0.0, 60.0, 40.0));
+        let mut layer = video_layer(4);
         layer.properties.transform = TransformNodeId(1);
         layer.properties.clip = ClipNodeId(1);
-        let (mut host, frames) = host();
-        draw_with_videos(&mut host, page_of_dots(), vec![layer], trees);
-        let frames = frames.lock().unwrap();
-        let quads = &frames[0].root_pass().unwrap().quad_list;
-        let Material::Video { uv_rect, .. } = quads[0].material else {
-            panic!("a video: {:?}", quads[0]);
-        };
-        assert_eq!(quads[0].rect, RectF::new(30.0, 0.0, 60.0, 20.0));
-        assert_eq!(uv_rect, RectF::new(0.25, 0.0, 0.5, 0.25));
+        // The same part of what is seen, whichever way its picture is turned.
+        for (rotation, rect, part) in [
+            (
+                VideoRotation::None,
+                RectF::new(30.0, 0.0, 60.0, 20.0),
+                RectF::new(0.25, 0.0, 0.5, 0.25),
+            ),
+            (
+                VideoRotation::Quarter,
+                RectF::new(0.0, 30.0, 20.0, 60.0),
+                RectF::new(0.0, 0.25, 0.25, 0.5),
+            ),
+        ] {
+            layer.rotation = rotation;
+            let (mut host, frames) = host();
+            draw_with_videos(
+                &mut host,
+                page_of_dots(),
+                vec![layer.clone()],
+                trees.clone(),
+            );
+            let frames = frames.lock().unwrap();
+            let quads = &frames[0].root_pass().unwrap().quad_list;
+            let Material::Video { uv_rect, .. } = quads[0].material else {
+                panic!("a video: {:?}", quads[0]);
+            };
+            assert_eq!((quads[0].rect, uv_rect), (rect, part), "{rotation:?}");
+        }
     }
 
-    /// Another picture's place, or another video, is damage where the layer
+    /// Its picture turned, or another video, is damage where the layer
     /// is; a commit with neither is none.
     #[test]
     fn a_video_layer_changed_is_damage_where_it_is() {
         let (mut host, frames) = host();
         let page = page_of_dots();
-        let whole = RectF::new(0.0, 0.0, 60.0, 40.0);
         let mut damage = |layers| {
             draw_with_videos(&mut host, page.clone(), layers, PropertyTrees::default());
             let frames = frames.lock().unwrap();
             frames.last().unwrap().root_pass().unwrap().damage_rect
         };
-        damage(vec![video_layer(4, whole)]);
-        assert!(damage(vec![video_layer(4, whole)]).is_empty());
+        damage(vec![video_layer(4)]);
+        assert!(damage(vec![video_layer(4)]).is_empty());
         let there = RectF::new(20.0, 40.0, 120.0, 80.0);
-        let half = RectF::new(0.0, 0.0, 30.0, 40.0);
-        assert_eq!(damage(vec![video_layer(4, half)]), there);
-        let mut other = video_layer(5, half);
-        other.id = video_layer(4, half).id;
+        let mut turned = video_layer(4);
+        turned.rotation = VideoRotation::Half;
+        assert_eq!(damage(vec![turned]), there);
+        let mut other = video_layer(5);
+        other.id = video_layer(4).id;
         assert_eq!(damage(vec![other]), there);
     }
 
@@ -8136,9 +8196,8 @@ mod tests {
                 .expect("room")
         });
         let heard = || std::mem::take(&mut *heard.lock().unwrap());
-        let whole = RectF::new(0.0, 0.0, 60.0, 40.0);
         let at = |video: &crate::VideoStream, y| {
-            let mut layer = video_layer(video.id().0, whole);
+            let mut layer = video_layer(video.id().0);
             layer.properties.origin.y = y;
             layer
         };
@@ -8176,9 +8235,8 @@ mod tests {
         use protocol::viz::MAX_VIDEO_STREAMS;
         let gpu = FakeGpu::default();
         let (mut host, frames) = host_with(gpu.images.clone());
-        let whole = RectF::new(0.0, 0.0, 60.0, 40.0);
         let last = MAX_VIDEO_STREAMS as u64 + 3;
-        let layers = (1..=last).map(|n| video_layer(n, whole)).collect();
+        let layers = (1..=last).map(video_layer).collect();
         draw_with_videos(&mut host, page_of_dots(), layers, PropertyTrees::default());
         let frames = frames.lock().unwrap();
         assert_eq!(frames[0].check(false), Ok(()));

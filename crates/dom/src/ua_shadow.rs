@@ -116,7 +116,7 @@ impl<'gc> Cx<'_, 'gc> {
         if self.is_option(element) {
             return Some(Tree::Option);
         }
-        if self.is_media(element) {
+        if self.is_audio(element) {
             return Some(Tree::Media);
         }
         Some(match self.input_kind(element)? {

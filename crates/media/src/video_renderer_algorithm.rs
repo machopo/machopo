@@ -383,10 +383,10 @@ impl VideoRendererAlgorithm {
 
 #[cfg(test)]
 mod tests {
-    use gfx::Size;
+    use gfx::{Size, VideoRotation};
 
     use super::*;
-    use crate::video::{VideoCodec, VideoRotation};
+    use crate::video::VideoCodec;
     use crate::video_frame::DecodedInfo;
 
     /// What the first slice of a picture starts with: one that is made from no other,

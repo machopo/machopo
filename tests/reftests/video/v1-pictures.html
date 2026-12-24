@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html class="reftest-wait">
+<title>A video's pictures: turned as its file says, where object-fit has them, in the page's order (WPT has no file that is turned, and compares none of it with boxes)</title>
+<link rel="match" href="v1-pictures-ref.html">
+<!-- What is made of the file's colors, which aren't RGB. The bars hide where they meet,
+     whose colors run into each other. -->
+<meta name="fuzzy" content="maxDifference=0-3;totalPixels=0-60000">
+<style>
+  body { margin: 0; background: white; }
+  div, video { position: absolute; }
+  video { background: gray; }
+  .bar { background: black; }
+</style>
+<!-- As large as its pictures. -->
+<video style="left: 10px; top: 10px" src="resources/quadrants-96x64.mp4"></video>
+<div class="bar" style="left: 50px; top: 10px; width: 16px; height: 64px"></div>
+<div class="bar" style="left: 10px; top: 34px; width: 96px; height: 16px"></div>
+<!-- The same file, held sideways. -->
+<video style="left: 120px; top: 10px" src="resources/quadrants-turned.mp4"></video>
+<div class="bar" style="left: 144px; top: 10px; width: 16px; height: 96px"></div>
+<div class="bar" style="left: 120px; top: 50px; width: 64px; height: 16px"></div>
+<!-- Its shape is kept: bars at its sides, the video's own background. -->
+<video style="left: 200px; top: 10px; width: 136px; height: 64px" src="resources/quadrants-96x64.mp4"></video>
+<div class="bar" style="left: 260px; top: 10px; width: 16px; height: 64px"></div>
+<div class="bar" style="left: 200px; top: 34px; width: 136px; height: 16px"></div>
+<!-- Larger than its box, and cut by it: its right half is seen. -->
+<video style="left: 350px; top: 10px; width: 48px; height: 64px; object-fit: cover; object-position: right" src="resources/quadrants-96x64.mp4"></video>
+<div class="bar" style="left: 350px; top: 34px; width: 48px; height: 16px"></div>
+<div class="bar" style="left: 350px; top: 10px; width: 8px; height: 64px"></div>
+<!-- Turned, and cut by what it is in. -->
+<div style="left: 410px; top: 10px; width: 64px; height: 40px; overflow: hidden">
+  <video style="left: 0; top: 0" src="resources/quadrants-turned.mp4"></video>
+</div>
+<div class="bar" style="left: 434px; top: 10px; width: 16px; height: 40px"></div>
+<!-- Turned by the page too: half a turn and a quarter. -->
+<video style="left: 490px; top: 10px; transform: rotate(180deg)" src="resources/quadrants-turned.mp4"></video>
+<div class="bar" style="left: 514px; top: 10px; width: 16px; height: 96px"></div>
+<div class="bar" style="left: 490px; top: 50px; width: 64px; height: 16px"></div>
+<script>
+  const videos = [...document.querySelectorAll("video")];
+  for (const video of videos) video.preload = "auto";
+  Promise.all(videos.map(video => video.readyState >= 2 ||
+      new Promise(resolve => video.onloadeddata = resolve))).then(() => {
+    requestAnimationFrame(() => requestAnimationFrame(() =>
+        document.documentElement.classList.remove("reftest-wait")));
+  });
+</script>
+</html>

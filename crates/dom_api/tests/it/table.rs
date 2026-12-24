@@ -157,6 +157,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "HTMLImageElement",
             "HTMLMediaElement",
             "HTMLAudioElement",
+            "HTMLVideoElement",
             "MediaError",
             "TimeRanges",
             "HTMLPictureElement",

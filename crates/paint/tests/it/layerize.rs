@@ -104,7 +104,7 @@ fn scrollers_with_nothing_to_scroll_or_scaled_to_nothing_stay_painted() {
                 chunks: 0..p.artifact.chunks.len(),
                 effect: EffectNodeId(0),
                 bounds: RectF::new(0.0, 0.0, document.width, document.height),
-                remote_frame: None,
+                foreign: None,
             }],
             "{style}"
         );
@@ -417,7 +417,7 @@ fn the_documents_layer_comes_first_even_with_nothing_in_it() {
             chunks: 0..0,
             effect: EffectNodeId(0),
             bounds: RectF::new(0.0, 0.0, VIEWPORT.width, VIEWPORT.height),
-            remote_frame: None,
+            foreign: None,
         }]
     );
 }
@@ -1437,10 +1437,12 @@ fn remote_frame_becomes_a_layer_with_inner_clip_and_handed_effects() {
     let layers = layers_of(&p);
     let remote = layers
         .iter()
-        .find(|l| l.remote_frame.is_some())
+        .find(|l| l.foreign.is_some())
         .expect("a remote frame layer");
-    let rf = remote.remote_frame.unwrap();
+    let rf = remote.foreign.unwrap();
     assert_eq!(rf.element, iframe_node);
+    let content = paint::ForeignContent::RemoteFrame { hittable: true };
+    assert_eq!(rf.content, content);
     // Bounds match the snapped content box (200x100 inside border 4 + padding 6).
     assert_eq!(remote.bounds, RectF::new(10.0, 10.0, 200.0, 100.0));
     // Ancestor opacity + filter are handed to the compositor.
@@ -1467,7 +1469,7 @@ fn borderless_remote_frame_with_own_opacity_hands_effect_to_compositor() {
     let layers = layers_of(&p);
     let remote = layers
         .iter()
-        .find(|l| l.remote_frame.is_some())
+        .find(|l| l.foreign.is_some())
         .expect("a remote frame layer");
     // Only the remote frame layer sits under `opacity: 0.5`: `handed_effects`
     // must still hand the effect to the compositor since a surface layer has
@@ -1492,7 +1494,7 @@ fn remote_frame_under_turned_clip_synthesizes_axis_alignment_effect() {
     let layers = layers_of(&p);
     let index = layers
         .iter()
-        .position(|l| l.remote_frame.is_some())
+        .position(|l| l.foreign.is_some())
         .expect("a remote frame layer");
     let effects = paint::composited_effects(&p.pre.trees, &layers);
     assert!(
@@ -1517,7 +1519,7 @@ fn remote_frame_crashed_paints_sad_frame_and_skips_icon_when_too_small() {
     );
     let layers = layers_of(&p);
     assert!(
-        layers.iter().all(|l| l.remote_frame.is_none()),
+        layers.iter().all(|l| l.foreign.is_none()),
         "crashed remote frames paint into picture layers, not surface layers"
     );
     let big_items: Vec<_> = p
@@ -1606,9 +1608,9 @@ fn plain_remote_frame_gets_its_own_chunk_and_layer_between_siblings() {
     );
     let layers = layers_of(&p);
     assert_eq!(layers.len(), 3, "before, remote frame, after: {layers:?}");
-    assert!(layers[0].remote_frame.is_none());
-    assert!(layers[1].remote_frame.is_some());
-    assert!(layers[2].remote_frame.is_none());
+    assert!(layers[0].foreign.is_none());
+    assert!(layers[1].foreign.is_some());
+    assert!(layers[2].foreign.is_none());
     assert_eq!(
         p.artifact.chunks[layers[1].chunks.start].items.len(),
         1,
@@ -1706,12 +1708,13 @@ fn remote_frame_hittable_and_opacity_zero() {
         let node = p.ids[id];
         layers
             .iter()
-            .find_map(|l| l.remote_frame.filter(|rf| rf.element == node))
+            .find_map(|l| l.foreign.filter(|rf| rf.element == node))
             .expect("remote frame layer")
     };
-    assert!(remote("plain").hittable);
-    assert!(!remote("none").hittable);
-    assert!(remote("zero").hittable);
+    let content = |hittable| paint::ForeignContent::RemoteFrame { hittable };
+    assert_eq!(remote("plain").content, content(true));
+    assert_eq!(remote("none").content, content(false));
+    assert_eq!(remote("zero").content, content(true));
     assert!(remote_ask_of(&p).is_empty());
 }
 
@@ -1739,7 +1742,7 @@ fn remote_frame_irregular_clips_set_ask_and_clean_rotation_stays_fast() {
     let layers = layers_of(&p);
     let rounded_rf = layers
         .iter()
-        .find_map(|l| l.remote_frame.filter(|rf| rf.element == p.ids["rounded"]))
+        .find_map(|l| l.foreign.filter(|rf| rf.element == p.ids["rounded"]))
         .expect("rounded layer");
     assert!(
         p.pre
@@ -2678,4 +2681,109 @@ fn preserve_3d_layerizes_distinct_planes_merges_coplanar_and_flattens_nested_3d(
         !remote_ask_of(&rf_2d).contains(&rf_2d.ids["rf2d"]),
         "earlier-painted sibling outside 3D context must not force ASK"
     );
+}
+
+/// Those that would have something that shows their pictures, if they were videos.
+struct Shown(Vec<gfx::NodeId>);
+
+impl paint::BackgroundImages for Shown {
+    fn image(&self, _url: &str) -> Option<(gfx::ImageData, gfx::Size)> {
+        None
+    }
+
+    fn video(&self, element: gfx::NodeId) -> bool {
+        self.0.contains(&element)
+    }
+}
+
+/// `html` painted with the videos that have an `id` shown by something.
+fn paint_video(html: &str) -> Painted {
+    let html =
+        format!("<style>html, body {{ margin: 0 }} video {{ display: block }}</style>{html}");
+    let (view, ids) = page::lay_out(&html, VIEWPORT);
+    let pre = paint::pre_paint(&view, &Default::default(), 1.0);
+    let images = Shown(ids.values().copied().collect());
+    let artifact = paint::paint(&view, &pre, layout::document_size(&view), &images);
+    Painted {
+        view,
+        pre,
+        artifact,
+        ids,
+    }
+}
+
+/// A video that something shows is a layer of its own, between those of what is before
+/// and after it: where its pictures are, cut by its box.
+#[test]
+fn a_video_is_a_layer_of_its_own() {
+    let p = paint_video(
+        "<div style='height: 10px; background: red'></div>
+         <video id=v style='width: 90.4px; height: 60px; border: 2px solid; padding: 3px;
+                            background: black'></video>
+         <div id=after style='position: relative; top: -20px; height: 40px; background: blue'></div>
+         <video style='width: 50px; height: 50px'></video>",
+    );
+    let layers = layers_of(&p);
+    let [before, video, after] = &layers[..] else {
+        panic!("{layers:?}");
+    };
+    assert!(before.foreign.is_none() && after.foreign.is_none());
+    let foreign = video.foreign.expect("the video's");
+    assert_eq!(foreign.element, p.ids["v"]);
+    assert_eq!(foreign.content, paint::ForeignContent::Video);
+    // At whole pixels.
+    assert_eq!(video.bounds, RectF::new(5.0, 15.0, 90.0, 60.0));
+    assert_eq!(video.chunks.len(), 1);
+    let chunk = &p.artifact.chunks[video.chunks.start];
+    let items = &p.artifact.items[chunk.items.clone()];
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].kind, paint::DisplayItemKind::Video);
+}
+
+/// Nothing is left out for one that isn't seen.
+#[test]
+fn a_video_that_isnt_seen_is_no_layer() {
+    for (style, is_layer) in [
+        ("", true),
+        ("visibility: hidden", false),
+        ("width: 0", false),
+        ("height: 0", false),
+    ] {
+        let p = paint_video(&format!("<video id=v style='{style}'></video><p>Text</p>"));
+        let layers = layers_of(&p);
+        let is_there = layers.iter().any(|l| l.foreign.is_some());
+        assert_eq!(is_there, is_layer, "{style}");
+    }
+}
+
+/// What is wider than its box is cut by it, and what is over it by its corners.
+#[test]
+fn a_video_is_cut_by_its_box() {
+    let p =
+        paint_video("<video id=v style='width: 100px; height: 60px; border-radius: 12px'></video>");
+    let layers = layers_of(&p);
+    let video = layers.iter().find(|l| l.foreign.is_some()).unwrap();
+    let chain = p.pre.trees.clip_chain(video.clip(&p.pre.trees));
+    assert!(chain.iter().any(|c| p.pre.trees.clip[c.0].is_rounded()));
+}
+
+/// A turned clip in the layer's space can be a video's own, whose quad can be cut: unlike
+/// a remote frame it needs no surface for it.
+#[test]
+fn a_video_bears_a_turned_clip() {
+    let p = paint_video(
+        "<div style='position: absolute; left: 100px; top: 50px; width: 200px; height: 150px;
+                     overflow: hidden; transform: rotate(30deg)'>
+           <div style='opacity: 0.5; transform: rotate(-30deg)'>
+             <div style='height: 10px; background: yellow'></div>
+             <video id=v style='width: 80px; height: 60px; transform: rotate(30deg)'></video>
+           </div>
+         </div>",
+    );
+    let layers = layers_of(&p);
+    let index = layers.iter().position(|l| l.foreign.is_some()).unwrap();
+    let effects = paint::composited_effects(&p.pre.trees, &layers);
+    let is_axis =
+        |e: &paint::CompositedEffect| matches!(e, paint::CompositedEffect::AxisAlignment(_));
+    assert!(!effects[index].iter().any(is_axis), "{:?}", effects[index]);
 }

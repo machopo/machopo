@@ -1055,18 +1055,9 @@ fn drive_with_partition(
             // A wait for `reftest-wait` ends at the top of the loop, once
             // its time is up.
             Err(e) if e.is_timeout() && reftest_waiting.is_some() => {}
-            // Real-time 16.67 ms activation deadline tick while a surface waits
-            // on dependencies: return to the top of the loop to tick deadlines
-            // unless overall inactivity has hit `FRAME_TIMEOUT`.
-            Err(e)
-                if e.is_timeout()
-                    && pending_deadline_at.is_some()
-                    && last_event.elapsed() < FRAME_TIMEOUT => {}
-            // A renderer's or fallback surface's deadline: checked at the top of the loop.
-            Err(e)
-                if e.is_timeout()
-                    && (hang_deadline.is_some() || fallback_deadline.is_some())
-                    && last_event.elapsed() < FRAME_TIMEOUT => {}
+            // It was woken for something that is due, at the top of the loop: only
+            // that nothing came for so long ends it.
+            Err(e) if e.is_timeout() && last_event.elapsed() < FRAME_TIMEOUT => {}
             Err(e) => {
                 break Err(format!(
                     "the page didn't finish loading and drawing: {e} (loaded: {loaded:?}, drawn: {drawn_token:?})"

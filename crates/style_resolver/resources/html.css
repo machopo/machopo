@@ -966,6 +966,10 @@ img, video, canvas, embed, object {
   overflow: clip;
 }
 
+video {
+  object-fit: contain;
+}
+
 /* Embedded content (`frameborder` is a presentational hint) */
 iframe {
   border: 2px inset;

@@ -84,6 +84,7 @@ mod style_sheets;
 mod trace;
 mod transitions;
 mod unwanted_loads;
+mod video_element;
 mod videos;
 mod wasm_documents;
 mod web_animations;

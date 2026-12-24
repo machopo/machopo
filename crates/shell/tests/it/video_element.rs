@@ -1,0 +1,109 @@
+//! A `<video>` in a whole browser: its file is fetched and decoded by the renderer, whose
+//! page has a layer for it, and Viz draws its picture there.
+
+use std::io::{Read as _, Write as _};
+use std::net::TcpListener;
+use std::path::Path;
+
+use shell::headless::{self, Frame};
+
+const SIZE: gfx::Size = gfx::Size::new(200, 100);
+
+/// Four colors, held sideways: 64 by 96 as it is shown.
+const TURNED: &str = "../../tests/reftests/video/resources/quadrants-turned.mp4";
+
+/// `body` on a page of `test`'s, beside the file as `turned.mp4`, as it is once loaded.
+fn render(test: &str, body: &str) -> Frame {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("shell-video-element")
+        .join(test);
+    std::fs::create_dir_all(&dir).unwrap();
+    let video = Path::new(env!("CARGO_MANIFEST_DIR")).join(TURNED);
+    std::fs::copy(video, dir.join("turned.mp4")).unwrap();
+    let page = dir.join("index.html");
+    let html = format!(
+        "<!doctype html>
+         <style>body {{ margin: 0; background: gray }} video {{ display: block; margin-left: 20px }}</style>
+         {body}"
+    );
+    std::fs::write(&page, html).unwrap();
+    let url = net::file_url(&page).expect("an absolute path");
+    headless::render(&url, SIZE, 1.0, true).expect("drawn")
+}
+
+/// Checks that the picture is at (20, 0), beside `around`.
+fn assert_drawn(frame: &Frame, around: [u8; 3]) {
+    // What it is made of isn't RGB: near enough.
+    for (x, y, expected) in [
+        (10, 10, around),
+        (30, 10, [0, 0, 208]),
+        (74, 10, [255, 255, 255]),
+        (30, 80, [208, 0, 0]),
+        (74, 80, [0, 160, 0]),
+        (94, 80, around),
+    ] {
+        let i = (y * SIZE.width as usize + x) * 4;
+        let is = &frame.pixels[i..i + 3];
+        let is_near = is.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 4);
+        assert!(is_near, "at {x}, {y}: {is:?}, not {expected:?}");
+    }
+}
+
+/// Its first picture is there once it says so, before it plays.
+#[test]
+fn a_page_shows_its_video() {
+    let frame = render(
+        "script",
+        "<video preload=auto src=turned.mp4></video>
+         <script>
+           const root = document.documentElement;
+           root.className = 'reftest-wait';
+           document.querySelector('video').onloadeddata = event => {
+             document.body.style.background = event.target.videoWidth == 64 ? 'black' : 'red';
+             requestAnimationFrame(() => root.className = '');
+           };
+         </script>",
+    );
+    assert_drawn(&frame, [0, 0, 0]);
+}
+
+/// Nothing else on the page asks for the frame that has it.
+#[test]
+fn a_video_that_comes_is_drawn() {
+    let frame = render("alone", "<video width=64 height=96 src=turned.mp4></video>");
+    assert_drawn(&frame, [128, 128, 128]);
+}
+
+/// Another picture is seen at a refresh of the display's while nothing else happens on
+/// the page, which still waits for another file.
+#[test]
+fn a_video_changes_before_its_page_is_loaded() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // What is asked for first comes once something else is asked for.
+    let server = std::thread::spawn(move || {
+        let two: Vec<_> = listener.incoming().take(2).map(Result::unwrap).collect();
+        for mut stream in two {
+            let mut request = [0; 4096];
+            assert!(stream.read(&mut request).unwrap() > 0);
+            let answer = b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+            stream.write_all(answer).unwrap();
+        }
+    });
+    let frame = render(
+        "waits",
+        &format!(
+            "<video preload=auto src=turned.mp4></video>
+             <img src='http://127.0.0.1:{port}/first' hidden>
+             <script>
+               const video = document.querySelector('video');
+               video.onloadeddata = () => setTimeout(() => video.currentTime = 0.3, 100);
+               video.onseeked = () => setTimeout(() => {{
+                 new Image().src = 'http://127.0.0.1:{port}/then';
+               }}, 100);
+             </script>"
+        ),
+    );
+    server.join().unwrap();
+    assert_drawn(&frame, [128, 128, 128]);
+}

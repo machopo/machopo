@@ -13,7 +13,8 @@
 //! `ControlElement`), its content its UA shadow tree's. An `<img>` is
 //! replaced, its image its element's current request's
 //! (`Cx::image_state`); a `<canvas>` too, at its bitmap's size
-//! (`Cx::canvas_size`), and an `<iframe>`, whose content is its frame's.
+//! (`Cx::canvas_size`), a `<video>`, at its pictures' (`Cx::video_size`), and
+//! an `<iframe>`, whose content is its frame's.
 //! An outermost `<svg>` is replaced by its content, captured whole
 //! (`svg::SvgSource`, through `SvgElement`); the SVG elements in it have no
 //! boxes.
@@ -74,8 +75,8 @@ fn control_state<'gc>(
 }
 
 /// Whether `element` is atomic even when its `display` is `inline`: a form
-/// control or an `<audio>`, whose content is its own, or an `<img>`, `<canvas>` or
-/// `<iframe>`, replaced elements.
+/// control or an `<audio>`, whose content is its own, or an `<img>`, `<canvas>`,
+/// `<video>` or `<iframe>`, replaced elements.
 fn is_atomic_when_inline<'gc>(dom: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
     use names::local;
     if is_svg_root(dom, element) {
@@ -90,6 +91,7 @@ fn is_atomic_when_inline<'gc>(dom: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> bool 
         local::CANVAS,
         local::IFRAME,
         local::AUDIO,
+        local::VIDEO,
     ]
     .into_iter()
     .any(|name| is_html(dom, element, name))
@@ -112,11 +114,12 @@ fn image_replaced<'gc>(dom: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> Replaced {
     }))
 }
 
-/// A replaced element: its box shows the image, canvas, frame or SVG,
+/// A replaced element: its box shows the image, canvas, video, frame or SVG,
 /// not its children.
 pub(crate) fn is_replaced<'gc>(dom: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
     dom.is_img(element)
         || dom.is_canvas(element)
+        || dom.is_video(element)
         || dom.is_iframe(element)
         || is_svg_root(dom, element)
 }
@@ -449,12 +452,13 @@ fn is_top_layer_visible<'gc>(dom: Reader<'_, 'gc>, element: NodeRef<'gc>) -> boo
                     return false;
                 }
                 // Descendants of non-SVG replaced elements (`<img>`, `<canvas>`,
-                // `<iframe>`) or table columns do not generate layout boxes
+                // `<video>`, `<iframe>`) or table columns do not generate layout boxes
                 // even when promoted to the top layer. `<svg>` is excluded
                 // because `<svg><foreignObject><dialog>` still renders.
                 if dom.id(node) != dom.id(element)
                     && (dom.dom.is_img(node)
                         || dom.dom.is_canvas(node)
+                        || dom.dom.is_video(node)
                         || dom.dom.is_iframe(node)
                         || matches!(
                             style.display,
@@ -1820,6 +1824,8 @@ impl BoxTree {
         if is_replaced(dom, element) {
             let replaced = if dom.is_canvas(element) {
                 Replaced::canvas(dom.canvas_size(element))
+            } else if dom.is_video(element) {
+                Replaced::video(dom.video_size(element))
             } else if dom.is_iframe(element) {
                 Replaced::iframe()
             } else if dom.is_img(element) {

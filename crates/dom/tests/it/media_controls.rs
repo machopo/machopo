@@ -8,7 +8,7 @@ use dom::{
     Cx, MediaControl, MediaPlayerEvent, MediaReadyState, NativeResizeObserver, NodeRef, QualName,
 };
 
-use crate::media::{Page, failure, in_document, log, page};
+use crate::media::{Page, failure, in_document, log, page, page_with};
 
 const PARTS: [&str; 8] = [
     "-webkit-media-controls-play-button",
@@ -27,6 +27,24 @@ fn shown(attributes: &[(&str, &str)]) -> Page {
     in_document(&mut page);
     page.dom.mutate(|cx| cx.create_scheduled_shadow_trees());
     page
+}
+
+/// A `<video>` has none yet, whatever it asks for.
+#[test]
+fn a_video_has_no_controls() {
+    for (name, has_any) in [("audio", true), ("video", false)] {
+        let mut page = page_with(name, &[("controls", "")]);
+        in_document(&mut page);
+        page.dom.mutate(|cx| cx.create_scheduled_shadow_trees());
+        page.on(|cx, element| {
+            assert_eq!(
+                cx.user_agent_shadow_root(element).is_some(),
+                has_any,
+                "{name}"
+            );
+            assert_eq!(cx.has_media_controls(element), has_any, "{name}");
+        });
+    }
 }
 
 /// `shown`, with a file 8 seconds long that is all there.

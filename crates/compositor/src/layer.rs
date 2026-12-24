@@ -3,7 +3,7 @@ use std::sync::Arc;
 use base::AtomicSequenceNumber;
 use compositor_paint::DisplayItemList;
 
-use gfx::{Color, PointF, RectF, SizeF};
+use gfx::{Color, PointF, RectF, SizeF, VideoRotation};
 use protocol::viz::{SurfaceRange, VideoStreamId};
 
 use crate::{ClipNodeId, EffectNodeId, TransformNodeId};
@@ -164,19 +164,17 @@ pub struct SurfaceLayer {
 /// A video's place on the page (cc's `VideoLayer`, before Chromium's videos
 /// had frame sinks of their own). Draws as one quad naming its stream, where
 /// Viz puts the picture the video is at: another picture takes no commit and
-/// no frame. Nothing is drawn while it has none; what shows then, and beside
-/// the picture where that leaves some of the layer bare, is in the layers
-/// under it.
+/// no frame. Nothing is drawn while it has none: what shows then is in the
+/// layers under it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VideoLayer {
     pub id: LayerId,
-    /// Layer size in CSS px.
+    /// Layer size in CSS px, which its picture fills, whatever its size.
     pub bounds: SizeF,
     /// The video of this compositor's ([`crate::VideoStream::id`]).
     pub stream: VideoStreamId,
-    /// Where its whole picture is, whatever its size, in the layer's space,
-    /// CSS px (`object-fit` and `object-position`): cut to `bounds`.
-    pub picture_rect: RectF,
+    /// How its pictures, as they are, are turned to fill `bounds`.
+    pub rotation: VideoRotation,
     /// Where the layer is: its nodes in the host's property trees.
     pub properties: LayerProperties,
 }

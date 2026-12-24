@@ -13,12 +13,13 @@ use compositor::{
     ClipNode, ClipNodeId, EffectNode, EffectNodeId, ElementId, Layer, LayerId, LayerProperties,
     PictureLayer, PropertyTrees, RenderSurfaceReason, ScrollNode, ScrollNodeId, ScrollTreeNode,
     StickyPositionConstraint, StickyRegions, SurfaceLayer, TransformNode, TransformNodeId,
+    VideoLayer,
 };
 use compositor_paint::{DisplayItemList, PaintOp};
 use gfx::{Color, SizeF};
 use layout::{StickyConstraints, StickyKey};
 use paint::{PaintArtifact, PaintedLayer};
-use protocol::viz::{BlendMode, LocalSurfaceId, SurfaceId, SurfaceRange};
+use protocol::viz::{BlendMode, LocalSurfaceId, SurfaceId, SurfaceRange, VideoStreamId};
 
 /// Builds a same-allocation [`SurfaceRange`] allowing fallback to earlier
 /// versions under the same `(FrameSinkId, EmbedToken)`.
@@ -80,7 +81,7 @@ fn layer_keys(
         .iter()
         .enumerate()
         .map(|(index, layer)| {
-            if layer.remote_frame.is_some() {
+            if layer.foreign.is_some() {
                 return None;
             }
             let scroller = layer.scroller.map(|s| trees.scroll(s).element);
@@ -140,9 +141,9 @@ pub(crate) struct PaintArtifactCompositor {
     layers: HashMap<LayerKey, KeptLayer>,
     /// The keys of the layers in `layers` by their places.
     places: HashMap<LayerPlace, LayerKey>,
-    /// The remote frames that are surface layers, by `<iframe>` element: each
+    /// The remote frames and videos that are layers, by their elements: each
     /// keeps its layer's id while it is one.
-    remote_frames: HashMap<gfx::NodeId, LayerId>,
+    foreign: HashMap<gfx::NodeId, LayerId>,
     /// The mask layers of the path clips the compositor draws, by clip:
     /// each keeps its id, and its display list, while its paths and bounds
     /// are the same (nothing to raster again).
@@ -158,6 +159,13 @@ type Mask = (LayerId, Arc<[gfx::Path]>, gfx::RectF, Arc<DisplayItemList>);
 /// currently bound.
 pub(crate) type RemoteFrameSurface<'a> =
     &'a dyn Fn(gfx::NodeId) -> Option<(SurfaceId, Option<u32>)>;
+
+/// What shows a `<video>`'s pictures: its player's stream, and how they are turned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ShownVideo {
+    pub(crate) stream: VideoStreamId,
+    pub(crate) rotation: gfx::VideoRotation,
+}
 
 impl PaintArtifactCompositor {
     /// The layers of `artifact` (painted with the composited containers
@@ -184,6 +192,7 @@ impl PaintArtifactCompositor {
         sticky: &StickyBoxes,
         is_main_frame: bool,
         remote_frames: RemoteFrameSurface<'_>,
+        videos: &HashMap<gfx::NodeId, ShownVideo>,
     ) -> (Vec<Layer>, PropertyTrees) {
         let pending = paint::layerize_with(artifact, trees, document, composited);
         let effects = paint::composited_effects(trees, &pending);
@@ -209,7 +218,7 @@ impl PaintArtifactCompositor {
                 *taken = last_places.get(place).and_then(|key| last.remove(key));
             }
         }
-        let mut last_remote_frames = std::mem::take(&mut self.remote_frames);
+        let mut last_foreign = std::mem::take(&mut self.foreign);
         let mut last_masks = std::mem::take(&mut self.masks);
         let mut layers = Vec::with_capacity(pending.len());
         for (index, layer) in pending.iter().enumerate() {
@@ -223,22 +232,38 @@ impl PaintArtifactCompositor {
                     fixed: layer.fixed,
                     blend_mode: BlendMode::SrcOver,
                 };
-                if let Some(remote) = layer.remote_frame {
-                    let (surface_id, deadline_in_frames) = remote_frames(remote.element)?;
-                    let id = last_remote_frames
-                        .remove(&remote.element)
-                        .unwrap_or_else(LayerId::next);
-                    self.remote_frames.insert(remote.element, id);
-                    return Some(Layer::Surface(SurfaceLayer {
-                        id,
-                        bounds: SizeF::new(bounds.width, bounds.height),
-                        surface_range: same_token_surface_range(surface_id),
-                        deadline_in_frames,
-                        background_color: Color::TRANSPARENT,
-                        properties,
-                        hit_testable: remote.hittable,
-                        hit_test_ask: remote.hittable && remote_ask.contains(&remote.element),
-                    }));
+                if let Some(paint::ForeignLayer {
+                    element, content, ..
+                }) = layer.foreign
+                {
+                    let id = last_foreign.remove(&element).unwrap_or_else(LayerId::next);
+                    let made = match content {
+                        paint::ForeignContent::RemoteFrame { hittable } => {
+                            let (surface_id, deadline_in_frames) = remote_frames(element)?;
+                            Layer::Surface(SurfaceLayer {
+                                id,
+                                bounds: bounds.size(),
+                                surface_range: same_token_surface_range(surface_id),
+                                deadline_in_frames,
+                                background_color: Color::TRANSPARENT,
+                                properties,
+                                hit_testable: hittable,
+                                hit_test_ask: hittable && remote_ask.contains(&element),
+                            })
+                        }
+                        paint::ForeignContent::Video => {
+                            let &ShownVideo { stream, rotation } = videos.get(&element)?;
+                            Layer::Video(VideoLayer {
+                                id,
+                                bounds: bounds.size(),
+                                stream,
+                                rotation,
+                                properties,
+                            })
+                        }
+                    };
+                    self.foreign.insert(element, id);
+                    return Some(made);
                 }
                 let (key, place) = keys.get(index).copied().flatten()?;
                 let (painted, id, invalidation, display_list) =
@@ -386,7 +411,7 @@ impl PaintArtifactCompositor {
     /// The surface layer the remote `<iframe>` `element` is, if the last
     /// update made it one.
     pub(crate) fn remote_frame_layer(&self, element: gfx::NodeId) -> Option<LayerId> {
-        self.remote_frames.get(&element).copied()
+        self.foreign.get(&element).copied()
     }
 }
 
@@ -955,6 +980,7 @@ mod tests {
             &sticky,
             true,
             &|_| None,
+            &HashMap::new(),
         )
     }
 
@@ -1552,6 +1578,7 @@ mod tests {
             &sticky,
             false,
             &|node| (node == iframe).then_some((surface_id, None)),
+            &HashMap::new(),
         );
         let pic = layers
             .iter()
@@ -1588,6 +1615,7 @@ mod tests {
             &sticky,
             true,
             &|node| (node == iframe).then_some((surface_id, None)),
+            &HashMap::new(),
         );
         let pic2 = layers2
             .iter()
@@ -1642,6 +1670,7 @@ mod tests {
                 &StickyBoxes::default(),
                 true,
                 &|_| None,
+                &HashMap::new(),
             )
         };
 

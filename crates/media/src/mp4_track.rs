@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use gfx::Size;
+use gfx::{Size, VideoRotation};
 use protocol::viz::is_video_size;
 
 use crate::audio::AudioCodec;
@@ -10,7 +10,7 @@ use crate::fields::Fields;
 use crate::h264;
 use crate::mp4_box::{boxes, find};
 use crate::mp4_samples::{Defaults, SampleTable};
-use crate::video::{VideoCodec, VideoConfig, VideoRotation, color_space};
+use crate::video::{VideoCodec, VideoConfig, color_space};
 
 /// More than anybody cuts a track into. Each is looked for in all of the track.
 const MOST_EDITS: u32 = 1_000;

@@ -1164,11 +1164,11 @@ fn replaced_taffy_style(
     if !border_box_ratio {
         taffy_style.box_sizing = taffy::BoxSizing::ContentBox;
     }
-    // Only a natural ratio: its margin box the containing block's width
-    // (CSS 2 § 10.3.3's `auto` width, as a block's), the height through
-    // the ratio (`Replaced::fills_width`).
+    // Only a ratio: its margin box the containing block's width (CSS 2 §
+    // 10.3.3's `auto` width, as a block's), the height through the ratio
+    // (`Replaced::fills_width`).
     if replaced.fills_width(style) {
-        let (mut px, mut percent) = (-(style.border.width.left + style.border.width.right), 100.0);
+        let (mut px, mut percent) = (0.0, 100.0);
         let mut expr_subtractions: Vec<computed_style::CalcExprNode> = Vec::new();
         let mut leave = |value: &LengthPercentage| match value {
             LengthPercentage::Px(v) => px -= *v,
@@ -1188,8 +1188,13 @@ fn replaced_taffy_style(
                 leave(margin);
             }
         }
-        leave(&style.surround.padding.left);
-        leave(&style.surround.padding.right);
+        // The ratio is of the content box, or of the border box.
+        if !border_box_ratio {
+            leave(&LengthPercentage::Px(style.border.width.left));
+            leave(&LengthPercentage::Px(style.border.width.right));
+            leave(&style.surround.padding.left);
+            leave(&style.surround.padding.right);
+        }
         taffy_style.size.width = if expr_subtractions.is_empty() {
             Dimension::calc(calcs.handle(px, percent, true))
         } else {
@@ -1202,7 +1207,6 @@ fn replaced_taffy_style(
             Dimension::calc(calcs.handle_expr(&expr))
         };
         taffy_style.size.height = Dimension::auto();
-        taffy_style.box_sizing = taffy::BoxSizing::ContentBox;
         taffy_style.aspect_ratio = effective_ratio;
         return taffy_style;
     }
@@ -2048,6 +2052,10 @@ impl BoxTree {
                 .replaced
                 .as_ref()
                 .is_some_and(replaced::Replaced::is_canvas),
+            video: b
+                .replaced
+                .as_ref()
+                .is_some_and(replaced::Replaced::is_video),
             svg: b
                 .replaced
                 .as_ref()
@@ -6158,6 +6166,7 @@ mod reach_tests {
             inline_lines: Default::default(),
             image: None,
             canvas: false,
+            video: false,
             svg: None,
             svg_image: None,
             object_rect: None,

@@ -151,6 +151,12 @@ pub trait BackgroundImages {
         None
     }
 
+    /// Whether the video `element` has something that shows its pictures.
+    fn video(&self, element: gfx::NodeId) -> bool {
+        let _ = element;
+        false
+    }
+
     /// The SVG image a background's URL shows, once loaded: the number
     /// layout knows it by, and its natural dimensions.
     fn svg_url(&self, url: &str) -> Option<(u64, SvgNaturalSize)> {

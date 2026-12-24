@@ -36,7 +36,7 @@ use layout::svg_dom::SvgElement;
 use layout::{BoxFragment, BoxTree, TextContext};
 use paint::PrePaint;
 
-use crate::compositing;
+use crate::compositing::{self, ShownVideo};
 use crate::scroll::{self, ScrollState};
 use crate::svg_image::SvgImage;
 
@@ -184,6 +184,8 @@ pub(crate) struct FrameView {
     /// Attached out-of-process `<iframe>` visual states for this local root,
     /// keyed by owner `<iframe>` element.
     remote_frames: HashMap<NodeId, RemoteFramePaintState>,
+    /// What shows each `<video>`'s pictures ([`Self::sync_videos`]).
+    videos: HashMap<NodeId, ShownVideo>,
     /// Latest attached remote frames supplied by the engine via
     /// [`Self::sync_remote_frames`], preserved for `PrePaint -> Paint`
     /// parent-side `LocalSurfaceId` allocation.
@@ -458,6 +460,7 @@ struct FrameImages<'a> {
     missing: RefCell<Vec<(u64, SizeF, Option<NodeId>)>>,
     canvases: &'a HashMap<NodeId, gfx::ImageData>,
     remote_frames: &'a HashMap<NodeId, RemoteFramePaintState>,
+    videos: &'a HashMap<NodeId, ShownVideo>,
     /// Each frame's selected text, the tree's.
     selected: Vec<&'a HashMap<NodeId, paint::TextSelection>>,
     composition: Option<(NodeId, paint::CompositionUnderline)>,
@@ -518,6 +521,10 @@ impl paint::BackgroundImages for FrameImages<'_> {
             RemoteFramePaintState::Live(None) => None,
             RemoteFramePaintState::Crashed => Some(paint::RemoteFramePaint::Crashed),
         }
+    }
+
+    fn video(&self, element: NodeId) -> bool {
+        self.videos.contains_key(&element)
     }
 
     fn selection(&self, text: NodeId) -> Option<paint::TextSelection> {
@@ -602,6 +609,7 @@ impl FrameView {
             canvases: HashMap::new(),
             is_main_frame: true,
             remote_frames: HashMap::new(),
+            videos: HashMap::new(),
             remote_attachments: Vec::new(),
             remote_visual_sync: HashMap::new(),
             last_sent_child_visuals: HashMap::new(),
@@ -810,6 +818,22 @@ impl FrameView {
             self.paint_dirty = true;
             self.remote_surfaces_updated.clear();
         }
+    }
+
+    /// What shows the pictures of the frame tree's `<video>`s from this frame on, by
+    /// element: those with something else than before, or nothing, are painted again.
+    pub(crate) fn sync_videos(&mut self, videos: HashMap<NodeId, ShownVideo>) {
+        if videos == self.videos {
+            return;
+        }
+        let either = videos.keys().chain(self.videos.keys());
+        let changed: Vec<_> = either
+            .filter(|&element| videos.get(element) != self.videos.get(element))
+            .copied()
+            .collect();
+        self.videos = videos;
+        self.paint_controller.invalidate(changed);
+        self.paint_dirty = true;
     }
 
     /// Runs between `update_pre_paint` and `paint` (`blink::RemoteFrameView::
@@ -3037,6 +3061,7 @@ impl FrameView {
             missing: RefCell::default(),
             canvases: &self.canvases,
             remote_frames: &self.remote_frames,
+            videos: &self.videos,
             selected: selection_tables(&self.selected, &self.children),
             composition: self.composition.clone(),
             caret: self.caret.filter(|_| self.caret_shown),
@@ -3108,6 +3133,7 @@ impl FrameView {
                         }
                         _ => None,
                     },
+                    &self.videos,
                 )
             },
         );
@@ -8023,6 +8049,69 @@ mod tests {
         assert!(page.view.paint_dirty);
         let third = page.update(SIZE, 1.0);
         assert!(surface_of(&third).is_none());
+    }
+
+    /// A video is a layer while something shows its pictures: of another stream, or
+    /// turned otherwise, it is the same one, and nothing else is painted again.
+    #[test]
+    fn what_shows_a_video_is_a_layer_of_its_page() {
+        use gfx::VideoRotation;
+        use protocol::viz::VideoStreamId;
+        let mut page = Page::new(
+            "<style>body { margin: 0 } video { display: block }</style>\
+             <p>Before</p><video id=v style='width: 120px; height: 80px'></video>\
+             <video id=other></video><p>After</p>",
+        );
+        let video = page.dom.read(|cx| {
+            let document = page.view.document.get(cx.gc);
+            cx.node_id(cx.element_by_id(document, "v").unwrap())
+        });
+        let videos_of = |output: &PaintOutput| -> Vec<compositor::VideoLayer> {
+            let layers = output.layers.iter();
+            layers
+                .filter_map(|layer| match layer {
+                    Layer::Video(video) => Some(video.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let first = page.update(SIZE, 1.0);
+        assert!(videos_of(&first).is_empty());
+        let shown = |stream, rotation| {
+            HashMap::from([(
+                video,
+                ShownVideo {
+                    stream: VideoStreamId(stream),
+                    rotation,
+                },
+            )])
+        };
+        page.view.sync_videos(shown(7, VideoRotation::None));
+        let [layer] = &videos_of(&page.update(SIZE, 1.0))[..] else {
+            panic!("one video");
+        };
+        assert_eq!(layer.bounds, SizeF::new(120.0, 80.0));
+        assert_eq!(layer.stream, VideoStreamId(7));
+
+        // Told of the same: nothing to do.
+        page.view.sync_videos(shown(7, VideoRotation::None));
+        assert!(!page.view.paint_dirty);
+        for (stream, rotation) in [(7, VideoRotation::Quarter), (8, VideoRotation::Quarter)] {
+            page.view.sync_videos(shown(stream, rotation));
+            let [now] = &videos_of(&page.update(SIZE, 1.0))[..] else {
+                panic!("one video");
+            };
+            assert_eq!(now.id, layer.id);
+            assert_eq!(
+                (now.stream, now.rotation),
+                (VideoStreamId(stream), rotation)
+            );
+        }
+        // With none, nothing parts what is before and after it.
+        page.view.sync_videos(HashMap::new());
+        let last = page.update(SIZE, 1.0);
+        assert!(videos_of(&last).is_empty());
+        assert_eq!(last.layers.len(), first.layers.len());
     }
 
     /// The id of the element `id` names in `document`, then its

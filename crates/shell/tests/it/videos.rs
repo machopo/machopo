@@ -239,7 +239,7 @@ impl Page {
             id: LayerId(2),
             bounds,
             stream: video.id(),
-            picture_rect: RectF::from_size(bounds),
+            rotation: Default::default(),
             properties: compositor::LayerProperties {
                 transform: compositor::TransformNodeId(1),
                 origin: PointF::new(100.0, 100.0),

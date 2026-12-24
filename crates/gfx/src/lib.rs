@@ -25,6 +25,7 @@ mod path_shapes;
 mod path_shapes_tests;
 pub mod svg;
 mod transform;
+mod video_rotation;
 
 use std::fmt;
 use std::sync::Arc;
@@ -44,6 +45,7 @@ pub use crate::transform::{
     Decomposed3d, NEAR_W_EPS, Transform, quaternion_from_axis_angle, quaternion_slerp,
     quaternion_to_axis_angle, quaternion_to_matrix,
 };
+pub use crate::video_rotation::VideoRotation;
 
 /// Integer size in physical pixels (`gfx::Size`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
