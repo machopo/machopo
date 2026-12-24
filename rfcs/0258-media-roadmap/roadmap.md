@@ -2,7 +2,7 @@
 
 這份放「影音要切成哪些 RFC、順序、相依和規模」。為什麼這樣切、路線圖層級的選項在 `README.md`；量測、三家的做法和沒選的做法在 `details.md`，這裡不重複。
 
-**狀態**：里程碑的內容和順序 2026-12-22 確認（`README.md` 的已決定的事項第 7、8 條）。切成哪幾份和規模是 2026-12-22 的看法，每一份開始時重估。
+**狀態**：里程碑的內容和順序 2026-12-22 確認（`README.md` 的已決定的事項第 7、8 條）。切成哪幾份和規模是 2026-12-22 的看法，每一份開始時重估；H 和 L2 2026-12-24 重新切過：一個平台一份（Windows 的 H.264 和 VP9 分開），每一份帶自己的 L2。
 
 ## 要開的 RFC
 
@@ -16,8 +16,8 @@
 | V：[RFC 0264](../0264-video-element/README.md) | `<video>` | `HTMLVideoElement`（`videoWidth`、`poster`、`object-fit`、`requestVideoFrameCallback`）；拆 MP4 再拆 WebM；解碼器的介面和軟體的實作；影音對時、丟畫面；全螢幕的控制列；`drawImage(video)`、`createImageBitmap(video)` | M | A、F、L1 | `dom`、`dom_api`、`dom_js`、`renderer`、`compositor`、`canvas`、媒體的 crate | M2 |
 | S | MSE | `MediaSource`、`SourceBuffer`、`SourceBufferList`、`MediaSource` 的 object URL；一段一段收的 MP4 和 WebM；照 coded frame 的規則插入、蓋掉、丟掉；`buffered`、記憶體的額度和 `QuotaExceededError`；換畫質（`changeType`、中途換設定） | M–L | V | `dom`、`dom_api`、`dom_js`、`renderer`、媒體的 crate | M3 |
 | K：[RFC 0262](../0262-gpu-process-without-renderer-handles/README.md) | GPU process 不拿 renderer 的 process handle | 共用記憶體改由 Browser 建，直接給 renderer 和 GPU process 各一份。被攻破的 GPU process 不能再直接接管 renderer，和 macOS、Linux 一樣；它仍然看得到、改得了畫面 | S | — | `ipc`（核心、`soundness.md`、fuzzer）、`browser`、`viz` | M4 |
-| H | 硬體解碼 | 三個平台的硬體解碼：Windows 的 Direct3D、macOS 的 VideoToolbox、Linux 的 VA-API 或 Vulkan Video；在哪個 process 和它的 sandbox；依序試、失敗時換軟體；解得動什麼回報給 `canPlayType` | L 以上；開始時再看要不要一個平台一份 | V；在 GPU process 解碼時要先有 K | `viz`、`viz_platform`、`shell`（sandbox）、`protocol`、媒體的 crate | M4 |
-| L2 | OS buffer 的 shared image | shared image 多一種「背後是 OS 的 buffer」（dmabuf、IOSurface、DXGI 的共用 handle），合成的 device 能取樣它，解碼的畫面不複製；NV12；同步用的 fence；種類之後可以再加（GPU raster 的 tile、WebGPU 的輸出） | S；和 H 一起設計，可以併成一份 | L1 | `viz`、`viz_platform`、`protocol` | M4 |
+| H：第一份是 [RFC 0265](../0265-hardware-decoding-windows/README.md) | 硬體解碼 | 一個平台一份，L2 跟著做。第一份是三個平台共用的部分（送壓縮資料的訊息、Viz 收得下已經在 GPU 上的畫面、失敗時換軟體）和 Windows 的 H.264；之後是 Windows 的 VP9、macOS 的 VideoToolbox、Linux 的 VA-API 或 Vulkan Video | 第一份和 L1 差不多；其他的開始時再估 | V（第一份的前兩段不用等）；K；Windows 的 VP9 等 S | `viz`、`viz_platform`、`shell`（sandbox）、`protocol`、媒體的 crate | M4 |
+| L2 | OS buffer 的 shared image | 併進 H 的每一份：shared image 多一種「背後是 OS 的 buffer」（dmabuf、IOSurface、DXGI 的共用 handle），合成的 device 能取樣它；NV12；同步；種類之後可以再加（GPU raster 的 tile、WebGPU 的輸出） | 算在 H 裡 | L1 | `viz`、`viz_platform`、`protocol` | M4 |
 | L3 | 多層的 OS layer | presenter 從一層擴成多層；Viz 決定哪些 quad 升成 OS 的 layer、不行時照常合成；截圖和 `CopyOutput` 照樣對；捲動和動畫時不抖 | M | H、L2 | `viz`、`viz_platform`、`browser`（Windows 和 Wayland 的那一半） | M5 |
 
 ### 每一份開始時要定的（先記下來）
@@ -31,16 +31,12 @@
   - 每個 `SourceBuffer` 的額度（Chromium 桌面版影像約 150 MB【照記憶，沒讀原始碼】），丟哪些。
   - `MediaSource` 在 worker 裡做不做。
   - VP8 加 Vorbis 的 WebM：WPT 的 `media-source` 的 WebM 多半是這個，也都有 MP4 的版本。
-- **K**：在 [RFC 0262](../0262-gpu-process-without-renderer-handles/README.md) 的「已決定的事項」。2026-12-23 做完，三個平台都過。留給 H 的：選了專用的解碼 process 時，它和 renderer、GPU process 之間用同一種通道，一開始就不拿 renderer 的 handle。
+- **K**：在 [RFC 0262](../0262-gpu-process-without-renderer-handles/README.md) 的「已決定的事項」。2026-12-23 做完，三個平台都過。之後真的有專用的解碼 process 時（H 選了 GPU process），它和 renderer、GPU process 之間用同一種通道，一開始就不拿 renderer 的 handle。
 - **H**：
-  - 在哪個 process：GPU process（Chromium；畫面和合成同一個 device），或專用的（Firefox 在 macOS 和 Linux；Windows 的也在 GPU process）。連帶決定軟體解碼要不要搬（`README.md` 第 5 條）。
-  - 每個平台用哪個 API：Windows 是 D3D11 或 D3D12 Video，直接用、經過 Media Foundation，或經過 FFmpeg；Linux 是 VA-API 或 Vulkan Video（驅動支援 VP9 的情況要查）。純用 FFmpeg 的硬體解碼能省多少平台的程式。
-  - sandbox：進去之前要先載入什麼（Chromium 進 sandbox 之前先初始化 Media Foundation 和 VA-API）。
-  - GPU process 退回 thread 模式、`--in-process-gpu` 時不用硬體解碼：網頁的資料不在 Browser 裡交給驅動。
-  - GPU process 重開時，正在播的影片從前一張完整的畫面重來。
-  - 自動測試做不到：CI 沒有 GPU。
-- **L2**：
-  - OS buffer 由誰配置（GPU process；Chromium 的 `SharedImage` 也是 GPU process 那一側擁有 backing），解碼器要的配置方式（例如 Windows 的解碼器要 texture array）。
+  - 在 GPU process，Windows 的 H.264 由 FFmpeg 解析、用 D3D11（[RFC 0265](../0265-hardware-decoding-windows/README.md) 第 1 到 3 條）。其他的每一段開始時定，在它的「待決定」。
+  - macOS 和 Linux：用哪個 API（Linux 是 VA-API 或 Vulkan Video，驅動支援 VP9 的情況要查），FFmpeg 的硬體解碼能省多少平台的程式；進 sandbox 之前要先載入什麼（Chromium 先初始化 VA-API），GPU process 的 sandbox 裡做不做得到。
+- **L2**（Windows 的在 RFC 0265）：
+  - OS buffer 由誰配置（GPU process；Chromium 的 `SharedImage` 也是 GPU process 那一側擁有 backing），解碼器要的配置方式。
   - 合成的 device 怎麼取樣一張 OS buffer：同一個 device 建的直接用；別的 device 建的要用 wgpu-hal 匯入（Firefox 三個平台各一套，Windows 還要求同一張 adapter）。wgpu 30.0.1 的 NV12 在 DX12 和 Vulkan 有、Metal 沒有；wgpu-hal 的 Vulkan 匯入 dmabuf 只支援單一 plane。
   - 影片送進來的同時 WebGPU 的輸出也要用得上：格式、用途的旗標、fence 的種類。
 - **L3**：
@@ -56,7 +52,7 @@
 | M1 | `<audio>` 播得出 MP3、WAV、FLAC、Vorbis、AAC、Opus，拖得了、有控制列；三個平台 | A、F | 2026-12-24 |
 | M2 | `<video>` 播得出 MP4（H.264）和 WebM（VP9），影音對得上；三個平台的行為一樣 | L1、V | |
 | M3 | MSE：常見的播放器動得了，串流網站的基本條件有了 | S | |
-| M4 | 硬體解碼是預設，不行時退回軟體；4K 播得順；解碼的畫面不複製就能合成 | K、H、L2 | |
+| M4 | 硬體解碼是預設，不行時退回軟體；4K 播得順；解碼的畫面不經過 CPU 就能合成（原本寫「不複製」；Windows 上在 GPU 上複製一次，RFC 0265 第 3 條） | K、H、L2 | |
 | M5 | 影片直接交給作業系統當 layer，不行時照常合成 | L3 | |
 
 ## 相依和可以同時做的
@@ -64,16 +60,15 @@
 ```
 A ──┐
 F ──┼─► V ─┬─► S
-L1 ─┤      └─► H ──┐
-    │          ▲   ├─► L3
-K ──┼──────────┘   │
-    └─► L2 ────────┘
+L1 ─┘      └─► H（連同 L2）──► L3
+               ▲
+K ─────────────┘
 ```
 
 - A、F、L1 動的地方不同（播放流程和聲音、建置和 FFI、Viz 和 compositor），可以同時做，也可以交給不同的機器。A 的最後一段（AAC、Opus）等 F。
 - K 只動 `ipc` 和 Windows 的那一側，隨時可以做；最晚在 H 之前（H 選 GPU process 時），或 WebGL、WebGPU 之前。
-- S 和 H 都只等 V，互不依賴（`README.md` 第 7 條先做 S）。
-- H 和 L2 要一起設計：解碼器怎麼配置 buffer 決定 shared image 的樣子。
+- S 和 H 都只等 V，互不依賴（`README.md` 第 7 條先做 S）。H 的第一份（RFC 0265）前兩段不用等 V，可以和它同時做；第三段等 V 的第 1 段。兩份碰在一起的是解碼器的介面，V 定的時候要留什麼在 RFC 0265 的「和 RFC 0264 同時做」。
+- H 和 L2 一起做：解碼器怎麼配置 buffer 決定 shared image 的樣子。
 
 ## 每個里程碑之後還沒有的
 

@@ -11,7 +11,7 @@
 
 `<audio>`、`<video>` 現在是沒有行為的 `HTMLElement`：沒有解碼、沒有聲音輸出，Viz 也收不下影片的畫面。這份是路線圖，不直接實作：把「網頁播得出聲音和影片、串流網站要的 MSE、硬體解碼，和影片直接交給作業系統合成（OS layer）」拆成九份 RFC、排順序、估規模，每一份開始時再各自決定設計。
 
-分工照 Chromium：純計算的（拆容器、軟體解碼、影音對時）在 renderer 的 sandbox 裡，要碰裝置的才在別的 process（聲音輸出在 Browser，硬體解碼的位置到那一份再定）。軟體解碼用 FFmpeg 和 Symphonia，先做；硬體解碼後做，和軟體的用同一個解碼器介面。五個里程碑：`<audio>` → `<video>`（軟體解碼）→ MSE → 硬體解碼 → 多層的 OS layer。
+分工照 Chromium：純計算的（拆容器、軟體解碼、影音對時）在 renderer 的 sandbox 裡，要碰裝置的才在別的 process（聲音輸出在 Browser，硬體解碼在 GPU process）。軟體解碼用 FFmpeg 和 Symphonia，先做；硬體解碼後做，和軟體的用同一個解碼器介面。五個里程碑：`<audio>` → `<video>`（軟體解碼）→ MSE → 硬體解碼 → 多層的 OS layer。
 
 ## 動機
 
@@ -67,7 +67,7 @@
 | --- | --- |
 | renderer | `HTMLMediaElement` 的狀態、抓資料（照現有的請求的路，`Range`）、拆容器、軟體解碼（自己的 thread，不佔 main thread 和 compositor thread）、影音對時、把畫面交給 Viz |
 | Browser | 聲音輸出：一條輸出的 thread 向每個 renderer 要 PCM、混在一起交給系統，要的時候說什麼時候出喇叭（第 6 條） |
-| GPU process | 收影片的畫面、合成；M5 起決定要不要升成 OS layer。硬體解碼在這裡或自己的 process，H 開始時定 |
+| GPU process | 收影片的畫面、合成；硬體解碼（第 5 條）；M5 起決定要不要升成 OS layer |
 
 ### 整條路共用的三樣東西
 
@@ -79,7 +79,7 @@
 
 照 Chromium 的「三選二」（`details.md` 的「三家的做法」）：不可信的輸入、不安全的語言、高的權限，最多佔兩個。
 
-- **FFmpeg 佔了前兩個，所以只在 renderer 的 sandbox 裡跑**，不進 Browser，也不進 GPU process（第 5 條）。它只收拆好的壓縮資料，不解析檔案的結構。
+- **FFmpeg 佔了前兩個，所以只在 renderer 的 sandbox 裡跑**，不進 Browser，也不進 GPU process（第 5 條）。它只收拆好的壓縮資料，不解析檔案的結構。**例外是 Windows 的硬體解碼**：FFmpeg 解析的部分在 GPU process 裡跑，解像素的是顯示卡（2026-12-24，[RFC 0265](../0265-hardware-decoding-windows/README.md) 第 2 條）。
 - **Browser 只收固定格式的 PCM**：長度要和它要的一樣，內容怎麼樣都只是聲音。
 - FFmpeg 的 FFI 在自己的 crate，有自己的 `soundness.md`；餵壞資料的 fuzz 在 F 做。
 
@@ -131,7 +131,7 @@
    - [RFC 0230](../0230-modern-image-formats/README.md) 的圖片解碼不用 C 函式庫和 `nasm`，影音的解碼不照那一條；那份的 AVIF 不變。`nasm` 只有編 fork 的 CI 要，開發的機器不用裝。
    - 不選純 Rust 的解碼器：見「理由和其他做法」。不選每台機器自己從原始碼編：Windows 上要另外裝 `make`、`nasm`。不選連結系統裝的 FFmpeg：Windows 的 renderer 只載入 Microsoft 簽章的 DLL，Linux 各發行版的版本不同。
 4. **軟體解碼先做，硬體解碼後做，兩個都在這份路線圖裡**。硬體做好之後優先用硬體，不行時退回軟體。不選硬體先：CI 測不到、三個平台各一套，第一部影片會晚很多。1080p 的軟體解碼撐得住（`details.md` 的「解碼的速度」；只在一台高階的 CPU 上量過）。
-5. **軟體解碼在 renderer，和硬體的用同一個解碼器介面**（Chromium 的做法）。硬體解碼在 GPU process 還是專用的 process，H 開始時定；選專用的 process 時，再看軟體解碼要不要一起搬過去（Firefox 的 RDD process），播放流程不用改。
+5. **軟體解碼在 renderer，和硬體的用同一個解碼器介面**（Chromium 的做法）。硬體解碼在 GPU process，軟體解碼不跟著搬；這件事原本留到 H 開始時，2026-12-24 定的（[RFC 0265](../0265-hardware-decoding-windows/README.md) 第 1 條）。
    - 不選放 GPU process：它最近第 3 次當掉時退回 Browser 的 process（[RFC 0250](../0250-gpu-process/README.md) 第 41 條），惡意的影片連續弄當它，FFmpeg 就在沒有 sandbox 的地方解析它的資料；Windows 上被攻破的 GPU process 能完全控制每個 renderer（RFC 0250 第 96 條）；一部壞的影片讓所有分頁都要重畫。退回之後和 `--in-process-gpu` 時還是要有另一條路，聲音也仍然在 renderer 解，所以沒有真的只剩一條。
    - 現在不選專用的解碼 process：單看安全它最好（被攻破時裡面沒有網頁的資料），但三個平台都要做啟動、sandbox、當掉重開，第一部影片會晚很多。
    - 代價：解碼器被攻破時，拿得到那個 renderer 裡的資料（renderer 照網站分，所以主要是那個網站自己的）。
@@ -146,7 +146,6 @@
 ## 待決定
 
 - **拆容器用什麼**：不在路線圖定（2026-12-22），A、V、S 開始時各自定。2026-12-22 的看法：聲音檔和 WebM 用 Symphonia；MP4 的影片不能用它（它跳過 `ctts` 和 `stss`，有 B-frame 的時間是錯的，`details.md` 的「拆容器」），用 `re_mp4` 或自己寫；MSE 多半要自己寫，MP4 的那一份可以和 V 共用。A 定了（2026-12-24）：MP4 和 WebM 都自己拆，之後給 V 和 S 用（RFC 0260 已決定的事項第 32 條）。
-- **硬體解碼在哪個 process**：H 開始時定（第 5 條）。
 - **授權和專利**：正式發布編好的 machopo 之前確認。FFmpeg 的 LGPL 2.1 在靜態連結時要讓拿到的人能換掉它重新連結；H.264 和 AAC 的專利授權。只發布原始碼時，prebuilt 的函式庫放在 fork 的 release，也要附上授權和原始碼的位置。
 
 每一份開始時要定的其他事在 `roadmap.md` 的「每一份開始時要定的（先記下來）」。

@@ -1,0 +1,40 @@
+--- a/machopo/bindings.h
++++ b/machopo/bindings.h
+@@ -8,6 +8,8 @@
+ #include <libavutil/channel_layout.h>
+ #include <libavutil/error.h>
+ #include <libavutil/frame.h>
++#include <libavutil/buffer.h>
++#include <libavutil/hwcontext.h>
+ #include <libavutil/log.h>
+ 
+ // Macros with parameters or casts in them, which bindgen leaves out: as
+--- a/machopo/build.py
++++ b/machopo/build.py
+@@ -47,7 +47,7 @@
+ DECODERS = ["h264", "vp9", "aac", "opus"]
+ # Everything `config_components.h` may turn on: the decoders and what
+ # `configure` adds because the VP9 one selects it.
+-COMPONENTS = {f"{name.upper()}_DECODER" for name in DECODERS} | {"VP9_PARSER", "VP9_SUPERFRAME_SPLIT_BSF"}
++COMPONENTS = {f"{name.upper()}_DECODER" for name in DECODERS} | {"VP9_PARSER", "VP9_SUPERFRAME_SPLIT_BSF", "H264_D3D11VA_HWACCEL", "VP9_D3D11VA_HWACCEL", "H264_D3D11VA2_HWACCEL", "H264_D3D12VA_HWACCEL", "VP9_D3D11VA2_HWACCEL", "VP9_D3D12VA_HWACCEL"}
+ CONFIGURE = [
+     "--disable-everything",
+     "--disable-all",
+@@ -63,6 +63,9 @@
+     "--disable-debug",
+     "--disable-iamf",
+     "--disable-checkasm",
++    "--enable-d3d11va",
++    "--enable-d3d12va",
++    "--enable-hwaccel=h264_d3d11va,h264_d3d11va2,h264_d3d12va,vp9_d3d11va,vp9_d3d11va2,vp9_d3d12va",
+ ]
+ LICENSE = "LGPL version 2.1 or later"
+ # What `configure` has avutil link on macOS whenever the SDK has it: it is for
+@@ -78,6 +81,7 @@
+     "av_(packet_alloc|packet_free|packet_unref|new_packet)",
+     "av_(frame_alloc|frame_free|frame_unref|frame_move_ref)",
+     "av_(mallocz|log_set_level|channel_layout_default)",
++    "av_hwdevice_ctx_(alloc|init|create)", "av_hwframe_ctx_(alloc|init)", "av_buffer_(ref|unref)", "av_hwframe_transfer_data", "avcodec_get_hw_frames_parameters", "avcodec_get_hw_config", "av_strerror",
+ ]
+ VARIABLES = [
+     "AV_(INPUT_BUFFER_PADDING_SIZE|LOG_QUIET|CODEC_FLAG2_SKIP_MANUAL)",

@@ -106,7 +106,7 @@ FFmpeg 的 Opus 解碼器依賴 `libswresample`（`configure` 的 `opus_decoder_
 | | Chromium 桌面版 | Firefox 桌面版 | machopo |
 | --- | --- | --- | --- |
 | 軟體解碼 | renderer | 專用的 process | renderer |
-| 硬體解碼 | GPU process | Windows：GPU process；macOS、Linux：專用的 process | H 開始時定 |
+| 硬體解碼 | GPU process | Windows：GPU process；macOS、Linux：專用的 process | GPU process（RFC 0265） |
 | 聲音輸出 | 獨立的 audio process | parent process | Browser |
 | H.264 | FFmpeg | 系統的解碼器（Linux 是系統的 FFmpeg） | FFmpeg |
 | VP9 | libvpx | FFmpeg | FFmpeg |
