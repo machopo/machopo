@@ -84,7 +84,10 @@ fn all_there(page: &mut Page, sink: &Sink) {
     page.engine.dom_mut().mutate(|cx| {
         let element = cx.node_by_id(load.element).expect("the element");
         for event in [
-            MediaPlayerEvent::Metadata { duration: 4.0 },
+            MediaPlayerEvent::Metadata {
+                duration: 4.0,
+                video: None,
+            },
             MediaPlayerEvent::Ready(MediaReadyState::EnoughData),
         ] {
             cx.media_player_event(element, load.player, &event);

@@ -5342,7 +5342,9 @@ impl ActiveRoot<'_> {
         body_pipe: ipc::data_pipe::Consumer,
     ) {
         if let Some(player) = self.thread.media_players.of(request_id) {
-            if let Err(head) = player.respond(head, body_pipe) {
+            let widget = self.widget_opt();
+            let images = widget.map(|widget| widget.layer_tree_host.shared_images().clone());
+            if let Err(head) = player.respond(head, body_pipe, images) {
                 let result = Ok(super::media_player::without_body(head, 0));
                 self.log_load(request_id, None, &result);
                 self.root.network_agent.did_finish(request_id, &result);
@@ -8731,6 +8733,7 @@ mod tests {
             referrer_policy: dom::ReferrerPolicy::Default,
             upgrade_if_insecure: false,
             preload: dom::MediaPreload::Metadata,
+            is_video: false,
         };
         let from = Some("https://a.example");
         for (cors, mode, credentials) in [

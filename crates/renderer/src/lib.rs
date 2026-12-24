@@ -66,6 +66,7 @@ mod svg_image;
 mod task_queue;
 #[cfg(test)]
 mod testing;
+mod video_output;
 mod web_fonts;
 mod websocket;
 mod worker_thread;

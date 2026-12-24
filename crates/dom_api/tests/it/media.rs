@@ -220,7 +220,10 @@ impl Page {
     }
 
     pub(crate) fn all_there(&mut self) {
-        self.tell(&MediaPlayerEvent::Metadata { duration: 4.0 });
+        self.tell(&MediaPlayerEvent::Metadata {
+            duration: 4.0,
+            video: None,
+        });
         self.tell(&MediaPlayerEvent::Ready(MediaReadyState::EnoughData));
     }
 
@@ -334,7 +337,10 @@ fn a_player_from_the_frames_sink() {
         .borrow_mut()
         .loads
         .push((frame, load, None, origin));
-    page.tell(&MediaPlayerEvent::Metadata { duration: 4.0 });
+    page.tell(&MediaPlayerEvent::Metadata {
+        duration: 4.0,
+        video: None,
+    });
     assert!(matches!(page.get("readyState"), Ret::U32(1)));
     // One that isn't secure is asked for as if it were, wherever it leads.
     page.dom.mutate(|cx| {
@@ -468,7 +474,10 @@ fn promises_settled_as_chrome_says() {
          from the document. https://goo.gl/LdLk22"
     );
     page.play(6);
-    page.tell(&MediaPlayerEvent::Metadata { duration: 4.0 });
+    page.tell(&MediaPlayerEvent::Metadata {
+        duration: 4.0,
+        video: None,
+    });
     page.tell(&MediaPlayerEvent::Ended);
     assert_eq!(
         page.run(0.0).last().unwrap(),

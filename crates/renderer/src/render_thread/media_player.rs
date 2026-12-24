@@ -1,4 +1,4 @@
-//! The players of the page's `<audio>`s (Blink's `WebMediaPlayerImpl`): each has
+//! The players of the page's media elements (Blink's `WebMediaPlayerImpl`): each has
 //! a [`Download`] of its file, a [`media::Player`] that plays that, and an
 //! element that is told what becomes of it.
 //!
@@ -20,6 +20,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use base::budget::Budget;
+use compositor::{SharedImages, VideoMemory};
 use dom::{MediaFailure, MediaPlayerEvent, MediaPreload, MediaReadyState, NodeId};
 use ipc::TimeTicks;
 use ipc::data_pipe::Consumer;
@@ -31,10 +32,12 @@ use media::{
 use protocol::audio::AudioFormat;
 use protocol::control_channel::BrowserSender;
 use protocol::network::{ResourceRequest, ResponseHead, ResponseTainting};
+use protocol::viz::VideoStreamId;
 use protocol::{BoundedUrl, LocalFrameToken};
 
 use crate::loader::RequestUrls;
 use crate::task_queue::MainThreadScheduler;
+use crate::video_output::VideoOutput;
 
 /// How long one that was paused keeps the connection its file comes by, though
 /// there is enough of that (as Chromium's): it may be played on in a moment. One
@@ -58,6 +61,8 @@ pub(crate) enum MediaEvent {
     Rested(u32),
     /// There is no such file.
     NoFile,
+    /// Its pictures go to this stream from now on.
+    Stream(VideoStreamId),
 }
 
 /// The renderer's players.
@@ -70,6 +75,8 @@ struct Shared {
     threads: MediaThreads,
     /// What all files together have for what is kept of them.
     budget: Arc<Budget>,
+    /// What all pictures together have on the GPU.
+    video_memory: Arc<VideoMemory>,
     // No borrow of these outlasts one operation of the map: an element may let
     // go of its player in any operation of the DOM's.
     /// By their numbers, till their elements have no more use for them.
@@ -83,6 +90,7 @@ impl Default for MediaPlayers {
         Self(Rc::new(Shared {
             threads: MediaThreads::new(MAX_MEDIA_THREADS),
             budget: Arc::new(Budget::new(MAX_KEPT)),
+            video_memory: VideoMemory::new(),
             players: RefCell::default(),
             by_request: RefCell::default(),
         }))
@@ -128,6 +136,8 @@ impl MediaPlayers {
             document: load.document,
             threads: self.0.threads.clone(),
             budget: Arc::clone(&self.0.budget),
+            is_video: load.is_video,
+            video_memory: Arc::clone(&self.0.video_memory),
             scheduler: Arc::downgrade(scheduler),
             request,
             request_id: Cell::new(id),
@@ -213,6 +223,9 @@ pub(super) struct ElementPlayer {
     pub(super) document: NodeId,
     threads: MediaThreads,
     budget: Arc<Budget>,
+    /// Its pictures are to be seen.
+    is_video: bool,
+    video_memory: Arc<VideoMemory>,
     scheduler: Weak<MainThreadScheduler>,
     pub(super) request: MediaRequest,
     /// The last one sent, and from where on it asked for the file.
@@ -273,11 +286,13 @@ impl ElementPlayer {
     }
 
     /// The head of its last request's response has come, and its body comes in
-    /// `pipe`. If it isn't its file's, it is given back.
+    /// `pipe`. If it isn't its file's, it is given back. Its pictures are made by
+    /// `images`, those of the page's compositor.
     pub(super) fn respond(
         &self,
         head: Box<ResponseHead>,
         pipe: Consumer,
+        images: Option<Arc<SharedImages>>,
     ) -> Result<(), Box<ResponseHead>> {
         // As one that comes from there directly may not be, once it was.
         let opaque = head.tainting == ResponseTainting::Opaque;
@@ -296,7 +311,7 @@ impl ElementPlayer {
             }
             started.download.respond(pipe, part.at, part.ranges);
         } else if let Some(file) = File::of(&head) {
-            self.start(file, &part, pipe);
+            self.start(file, &part, pipe, images);
         } else {
             return Err(head);
         }
@@ -306,7 +321,7 @@ impl ElementPlayer {
         Ok(())
     }
 
-    fn start(&self, file: File, part: &Part, pipe: Consumer) {
+    fn start(&self, file: File, part: &Part, pipe: Consumer, images: Option<Arc<SharedImages>>) {
         let Some(scheduler) = self.scheduler.upgrade() else {
             return;
         };
@@ -323,10 +338,19 @@ impl ElementPlayer {
             Some(output) => Arc::new(output.clone()),
             None => Arc::new(NoOutput),
         };
+        let to_main = teller.clone();
+        let video = self.is_video.then(|| media::VideoOutput {
+            sinks: Arc::new(VideoOutput {
+                images,
+                memory: Arc::clone(&self.video_memory),
+                on_open: Box::new(move |stream| to_main.tell(MediaEvent::Stream(stream))),
+            }),
+            decoders: None,
+        });
         let player = Player::new(
             Arc::clone(&download) as Arc<dyn DataSource>,
             sinks,
-            None,
+            video,
             &self.threads,
             self.preload.get(),
             Box::new(teller),
@@ -440,15 +464,17 @@ impl ElementPlayer {
             ) if seeks != self.seeks.get() => {
                 return events;
             }
-            MediaEvent::Player(_, PlayerEvent::Metadata { duration, .. }) => {
+            MediaEvent::Player(_, PlayerEvent::Metadata { duration, video }) => {
                 // Of a file that may go on for ever, for all that is known.
                 let duration = duration.unwrap_or(f64::INFINITY);
                 self.duration.set(duration);
                 self.ready.set(Some(Ready::Metadata));
-                events.push(MediaPlayerEvent::Metadata { duration });
+                let video = video.map(|video| video.size);
+                events.push(MediaPlayerEvent::Metadata { duration, video });
             }
-            // Only sound is played.
-            MediaEvent::Player(_, PlayerEvent::Resized(_)) => {}
+            MediaEvent::Player(_, PlayerEvent::Resized(size)) => {
+                events.push(MediaPlayerEvent::Resized(size));
+            }
             MediaEvent::Player(_, PlayerEvent::Duration(duration)) => {
                 self.duration.set(duration);
                 events.push(MediaPlayerEvent::Duration(duration));
@@ -505,6 +531,8 @@ impl ElementPlayer {
             }
             // Whoever sends requests sees to it.
             MediaEvent::Wanted => {}
+            // No layer shows it.
+            MediaEvent::Stream(_) => {}
         }
         // That no more comes isn't told before what follows from all that has:
         // an element whose file isn't loading may be collected, if nobody has
@@ -815,16 +843,19 @@ impl AudioSinkFactory for NoOutput {
 mod tests {
     use std::time::Duration;
 
+    use gfx::Size;
     use ipc::data_pipe::{self, Producer};
     use media::ReadError;
     use protocol::audio::AudioHostRequest;
     use protocol::network::RequestDestination;
     use protocol::renderer::{RendererHostMsg, Routed};
+    use protocol::viz::CompositorFrameSinkMsg;
 
     use super::*;
     use crate::audio_output::tests::connected;
     use crate::body_collector::tests::head;
     use crate::task_queue::{MainThreadTask, RendererReceiver, TaskQueues};
+    use crate::video_output::tests::{Images, file};
 
     const URL: &str = "https://a.example/a.wav";
 
@@ -861,6 +892,8 @@ mod tests {
         request: Box<dyn Fn(u64) -> MediaRequest>,
         players: MediaPlayers,
         request_urls: RequestUrls,
+        /// Those of the page's compositor.
+        images: Option<Arc<SharedImages>>,
     }
 
     impl Main {
@@ -890,11 +923,22 @@ mod tests {
                 }),
                 players: MediaPlayers::default(),
                 request_urls,
+                images: None,
             }
         }
 
         /// A player whose file was asked for by request `id`.
         fn player(&self, id: u64, preload: MediaPreload) -> Box<dyn dom::MediaPlayer> {
+            self.player_of(id, preload, false)
+        }
+
+        /// The same, whose pictures are seen or not.
+        fn player_of(
+            &self,
+            id: u64,
+            preload: MediaPreload,
+            is_video: bool,
+        ) -> Box<dyn dom::MediaPlayer> {
             let node = dom::Dom::new().mutate(|cx| cx.node_id(cx.create_document(false)));
             let load = dom::MediaLoad {
                 element: node,
@@ -905,6 +949,7 @@ mod tests {
                 referrer_policy: dom::ReferrerPolicy::Default,
                 upgrade_if_insecure: false,
                 preload,
+                is_video,
             };
             self.request_urls
                 .sent_by_sink(id, LocalFrameToken([1; 16]), true);
@@ -930,7 +975,7 @@ mod tests {
             let (mut producer, consumer) = data_pipe::create(4 * AHEAD);
             producer.try_write(bytes.into()).unwrap();
             let player = self.players.of(id).unwrap();
-            if player.respond(head, consumer).is_err() {
+            if player.respond(head, consumer, self.images.clone()).is_err() {
                 player.refuse();
                 return None;
             }
@@ -1015,7 +1060,7 @@ mod tests {
         let mut producer = main.respond(1, first.to_vec(), Some(file.len()));
         assert_eq!(handle.buffered(), [], "of nobody knows how long");
         let mut told = main.until(&ready(MediaReadyState::EnoughData));
-        assert_eq!(told[0], MediaPlayerEvent::Metadata { duration: 2.0 });
+        assert_eq!(told[0], metadata_told(2.0));
         assert_eq!(handle.buffered(), [(0.0, 1.0)]);
         assert!(handle.take_progress() && !handle.take_progress());
         producer.try_write(second.to_vec().into()).unwrap();
@@ -1028,10 +1073,85 @@ mod tests {
         assert_eq!(handle.position(), 0.0);
     }
 
+    /// Of a file that has only sound, or of which only that matters.
+    fn metadata_told(duration: f64) -> MediaPlayerEvent {
+        MediaPlayerEvent::Metadata {
+            duration,
+            video: None,
+        }
+    }
+
     fn metadata(duration: Option<f64>) -> PlayerEvent {
         PlayerEvent::Metadata {
             duration,
             video: None,
+        }
+    }
+
+    /// They are seen for one kind of element, and if there is a screen; its sound is
+    /// played all the same.
+    #[test]
+    fn the_pictures_of_a_video_go_to_its_page() {
+        for (is_video, has_screen) in [(true, true), (true, false), (false, true)] {
+            let what = format!("{is_video}, {has_screen}");
+            let viz = Images::new();
+            let mut main = Main::new();
+            main.images = has_screen.then(|| Arc::clone(&viz.images));
+            let handle = main.player_of(1, MediaPreload::Auto, is_video);
+            let bytes = file();
+            let len = bytes.len();
+            drop(main.respond(1, bytes, Some(len)));
+            main.players.of(1).unwrap().respond_end(true);
+            let (mut streams, mut told) = (Vec::new(), Vec::new());
+            while !told.contains(&ready(MediaReadyState::EnoughData)) {
+                let (event, events) = main.next();
+                if let MediaEvent::Stream(stream) = event {
+                    streams.push(stream);
+                }
+                told.extend(events);
+            }
+            let is_size = |event: &MediaPlayerEvent| match event {
+                MediaPlayerEvent::Metadata { duration, video } => {
+                    assert!((2.0..2.1).contains(duration), "{what}: {duration}");
+                    Some(*video)
+                }
+                _ => None,
+            };
+            let size = is_video.then_some(Size::new(178, 146));
+            assert_eq!(told.iter().find_map(is_size), Some(size), "{what}");
+            if !(is_video && has_screen) {
+                assert!(streams.is_empty() && viz.sent.is_empty(), "{what}");
+                continue;
+            }
+            let [stream] = streams[..] else {
+                panic!("{what}: {streams:?}");
+            };
+            // The first, before it plays.
+            let shown = viz.hear(|msg| match msg {
+                CompositorFrameSinkMsg::SetVideoFrames { stream, frames } => {
+                    Some((*stream, frames.len()))
+                }
+                _ => None,
+            });
+            assert_eq!(shown, (stream, 1));
+            handle.play();
+            drop(handle);
+            let closed = viz.hear(|msg| match msg {
+                CompositorFrameSinkMsg::RemoveVideo { stream } => Some(*stream),
+                _ => None,
+            });
+            assert_eq!(closed, stream);
+        }
+    }
+
+    #[test]
+    fn all_videos_have_one_share_of_the_gpu() {
+        let main = Main::new();
+        let _handles = [1, 2].map(|id| main.player_of(id, MediaPreload::Auto, true));
+        for id in [1, 2] {
+            let player = main.players.of(id).unwrap();
+            let memory = &main.players.0.video_memory;
+            assert!(Arc::ptr_eq(&player.video_memory, memory));
         }
     }
 
@@ -1044,16 +1164,18 @@ mod tests {
         let player = main.players.of(1).unwrap();
         let events = |event| player.events(MediaEvent::Player(0, event));
         let duration = f64::INFINITY;
-        assert_eq!(
-            events(metadata(None)),
-            [MediaPlayerEvent::Metadata { duration }]
-        );
+        assert_eq!(events(metadata(None)), [metadata_told(duration)]);
         assert_eq!(handle.buffered(), [], "of nobody knows how long");
         assert_eq!(
             events(PlayerEvent::Duration(4.0)),
             [MediaPlayerEvent::Duration(4.0)]
         );
         assert_eq!(handle.buffered(), [(0.0, 4.0)]);
+        let size = Size::new(200, 100);
+        assert_eq!(
+            events(PlayerEvent::Resized(size)),
+            [MediaPlayerEvent::Resized(size)]
+        );
         for (said, told) in [
             (Ready::Metadata, MediaReadyState::Metadata),
             (Ready::Current, MediaReadyState::CurrentData),
@@ -1429,7 +1551,7 @@ mod tests {
         let producer = main.respond(1, file, None);
         let told = main.until(&ready(MediaReadyState::EnoughData));
         let duration = f64::INFINITY;
-        assert_eq!(told[0], MediaPlayerEvent::Metadata { duration });
+        assert_eq!(told[0], metadata_told(duration));
         drop(producer);
         main.players.of(1).unwrap().respond_end(true);
         let duration = loop {
@@ -1451,7 +1573,7 @@ mod tests {
         let mut producer = main.respond(1, file.clone(), None);
         let duration = f64::INFINITY;
         let told = main.until(&ready(MediaReadyState::EnoughData));
-        assert_eq!(told[0], MediaPlayerEvent::Metadata { duration });
+        assert_eq!(told[0], metadata_told(duration));
         // It isn't decoded much further than it is to play.
         let (from, to) = handle.seekable().unwrap();
         assert!(from == 0.0 && (0.5..1.5).contains(&to), "{to}");
@@ -1607,7 +1729,7 @@ mod tests {
         let head = part_head(206, &[("content-range", &is_from)]);
         let _second = main.respond_with(2, head, rest).unwrap();
         let duration = 10.0 / f64::from(RATE);
-        main.until(&MediaPlayerEvent::Metadata { duration });
+        main.until(&metadata_told(duration));
         // Nobody asks if it isn't wanted by the time.
         let player = main.players.player(1).unwrap();
         assert!(main.players.ask_again(&player, 3).is_none());

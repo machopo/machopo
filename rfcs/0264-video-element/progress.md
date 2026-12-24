@@ -12,7 +12,7 @@
 | 1b `media`：下載先準備 10 秒；快取同時留著兩個位置附近的資料 | ✅ | 2026-12-24 |
 | 1c `media`：影像的解碼器用問的，給硬體解碼留的六件；FFmpeg 的 thread 數和色彩；行為像硬體的假解碼器。做完先 push，RFC 0265 那邊對一次 | ✅ | 2026-12-24 |
 | 1d `media`：player 播影像：影像的 thread、對時、拖曳、`loop`、改速度、解不過來的時候 | ✅ | 2026-12-24 |
-| 1e `renderer`：把畫面交給 Viz；元素要知道的事件 | | |
+| 1e `renderer`：把畫面交給 Viz；元素要知道的事件 | ✅ | 2026-12-24 |
 | 1f `HTMLVideoElement`：大小、`object-fit`、`Layer::Video`、`resize`、旋轉 | | |
 | 1g 請求的 destination `video`、換下一個 `<source>`、`canPlayType`、靜音的自動播放 | | |
 | 1h WPT、情境、`about:demo`、整段的檢查 | | |
@@ -22,7 +22,7 @@
 
 ## 驗收
 
-指令的簡寫：**拆**是 `cargo test -p media --test it mp4_pictures`，**下載**是 `cargo test -p media --test it download`，**解**是 `cargo test -p media --test it video_decoder`，**單元**是 `cargo test -p media --lib`，**播**是 `cargo test -p media --test it player_video`。
+指令的簡寫：**拆**是 `cargo test -p media --test it mp4_pictures`，**下載**是 `cargo test -p media --test it download`，**解**是 `cargo test -p media --test it video_decoder`，**單元**是 `cargo test -p media --lib`，**播**是 `cargo test -p media --test it player_video`，**交**是 `cargo test -p renderer --lib video_output`，**元素**是 `cargo test -p renderer --lib media_player`。
 
 | 步驟 | 項目 | 怎麼驗證 |
 | --- | --- | --- |
@@ -57,6 +57,11 @@
 | | 硬體的解碼器隨時不行了換軟體的；GPU process 重開後畫面再交一次，只在 GPU 上的再解一次 | 播：`a_decoder_may_be_lost_at_any_moment`、`there_may_be_no_hardware_that_does_it`、`a_screen_that_has_lost_its_pictures_gets_them_again`、`the_screen_and_the_decoder_may_be_lost_at_once` |
 | | 解碼器卡住時別人不等它；thread 不夠時正在播的先；關掉之後什麼都不留 | 播：`nobody_waits_for_a_decoder`、`one_that_plays_goes_before_those_that_do_not`、`dropped_it_leaves_nothing` |
 | | 任意的動作排在一起，之後看到的還是對的 | 播：`it_comes_through_anything` |
+| 1e | 每張畫面只複製一次，時間變了不用再複製；過去了的把記憶體讓出來；player 關掉時全部放掉 | 交：`each_picture_is_copied_once`、`those_that_are_over_make_room` |
+| | 交給 Viz 的是解出來的那一張：大小、色彩、內容 | 交：`what_is_copied_is_what_the_picture_has` |
+| | GPU process 重開後全部再做一次，只做一次；只在 GPU 上的畫不出來時，後面的不搶先出現 | 交：`what_the_gpu_has_lost_is_made_again`、`one_that_is_only_on_the_gpu_ends_what_is_shown` |
+| | 沒有螢幕、影片太多時沒有畫面，聲音照播；`<audio>` 不解影像 | 交：`there_may_be_no_way_to_the_screen`；元素：`the_pictures_of_a_video_go_to_its_page` |
+| | 元素知道畫面多大、換了大小；所有影片共用一份 GPU 的記憶體 | 元素：`the_pictures_of_a_video_go_to_its_page`、`what_a_player_says_is_told_to_its_element`、`all_videos_have_one_share_of_the_gpu` |
 
 ## 做過的檢查
 
@@ -121,3 +126,10 @@
   - 分段的檔案聲音先沒有、伺服器又給不了檔案的一段時，要讀到檔案的最後才知道後面沒有聲音，在那之前會停下來等。
 - **有了 `<video>`（1f）之後要寫進 `docs/limitations.md` 的**：分段的檔案沒有索引時猜的長度，有影像的可能差到兩倍（1a 量的）；MP4 裡有第二種設定的只播到換的地方；8 bit 的 BT.2020 當成 BT.709；鏡像的 `tkhd` 沒有作用；影像只有章節圖片的檔案。
 - mutation test：弄壞 189 個地方，第一輪漏了 53 個。10 個是用不到的程式（例如已經有別人會叫醒的再叫一次、時間到了結尾另外算一次），拿掉了；其他補了測試，連新的地方共 52 個再跑一輪，漏了 4 個，又補了測試，都抓到。補的時候找到上面那個晚一個刻度的錯，還有一個：在最後一刻暫停，剩下的聲音照樣放完，畫面卻停住，現在一起放完。
+
+**1e**
+
+- `cargo test` 的 `renderer`（424 個）、`compositor`（264）、`dom`（518）、`dom_api`（398）、`dom_js`（1,081）都過。`renderer` 新的測試六個 process 一起跑、共重複 17,149 次，沒有失敗。
+- **畫面不經過 main thread 和 compositor thread**：影像的 thread 自己複製、自己告訴 Viz。main thread 只知道是哪一個 stream，1f 放進 `Layer::Video`。
+- **頁面的 compositor 從哪裡來，現在沒有測試守著**：請求的頭回來時從那個 local root 的 `LayerTreeHost` 拿。還沒有元素會要影像，1f 的情境會走到。
+- mutation test：弄壞 19 個地方，都抓到。

@@ -20,6 +20,7 @@ use std::collections::VecDeque;
 use elise::{
     External, Gc, GcObject, HeapVector, JsEdge, LocalExternal, Member, Persistent, WeakMember,
 };
+use gfx::Size;
 use site::mixed_content::ResourceKind;
 
 use crate::media_controls::Shown;
@@ -97,8 +98,12 @@ pub trait MediaPlayer {
 pub enum MediaPlayerEvent {
     /// More of the file is on its way, or no more is for now.
     Loading(bool),
-    /// The first: how long it is, in seconds (infinity if it isn't known).
-    Metadata { duration: f64 },
+    /// The first: how long it is, in seconds (infinity if it isn't known), and
+    /// how large its pictures are seen, in CSS pixels, if it has some and they
+    /// are.
+    Metadata { duration: f64, video: Option<Size> },
+    /// What is seen from now on is of another size.
+    Resized(Size),
     /// It is this long, as has turned out.
     Duration(f64),
     /// How much is there to play, or it has run out (`CurrentData`).
@@ -138,6 +143,8 @@ pub struct MediaLoad {
     /// Whether the redirects are upgraded too (`ResourceRequest`'s).
     pub upgrade_if_insecure: bool,
     pub preload: MediaPreload,
+    /// Its pictures are seen, too, if it has some.
+    pub is_video: bool,
 }
 
 /// What choosing among `<source>`s asks of whoever knows.
@@ -1055,10 +1062,12 @@ impl<'gc> Cx<'_, 'gc> {
             }
             match event {
                 MediaPlayerEvent::Loading(loading) => media.set_loading(*loading),
-                MediaPlayerEvent::Metadata { duration } => {
+                MediaPlayerEvent::Metadata { duration, .. } => {
                     media.state.duration = *duration;
                     media.set_ready(MediaReadyState::Metadata);
                 }
+                // Nothing shows it.
+                MediaPlayerEvent::Resized(_) => {}
                 MediaPlayerEvent::Duration(duration) => media.set_duration(*duration),
                 MediaPlayerEvent::Ready(ready) => media.set_ready(*ready),
                 MediaPlayerEvent::StartedAgain => media.started_again(),
@@ -1620,6 +1629,7 @@ impl<'gc> Media<'_, '_, 'gc> {
             referrer_policy: cx.document_referrer_policy(document).effective(),
             upgrade_if_insecure,
             preload: self.preload().unwrap_or(MediaPreload::Metadata),
+            is_video: false,
         };
         let loads = &cx.changes.media.loads;
         let mut all = loads.take();

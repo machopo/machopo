@@ -7579,6 +7579,7 @@ mod tests {
             referrer_policy: dom::ReferrerPolicy::Default,
             upgrade_if_insecure: false,
             preload: dom::MediaPreload::Auto,
+            is_video: false,
         };
         let active = thread.active_root(root).unwrap();
         let destination = protocol::network::RequestDestination::Audio;

@@ -338,7 +338,13 @@ fn it_goes_elsewhere() {
     page.on(|cx, element| cx.set_media_current_time(element, 3.0));
     let (player, _) = page.player();
     assert_eq!(times(&mut page), "0:03 / 0:00");
-    page.tell(player, MediaPlayerEvent::Metadata { duration: 8.0 });
+    page.tell(
+        player,
+        MediaPlayerEvent::Metadata {
+            duration: 8.0,
+            video: None,
+        },
+    );
     assert_eq!(times(&mut page), "0:03 / 0:08");
 }
 
@@ -413,6 +419,7 @@ fn without_an_end() {
         player,
         MediaPlayerEvent::Metadata {
             duration: f64::INFINITY,
+            video: None,
         },
     );
     page.ready(player, MediaReadyState::EnoughData);

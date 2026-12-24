@@ -192,7 +192,13 @@ impl Page {
 
     /// `player` told that all is there, `seconds` long.
     pub(crate) fn all_there(&mut self, player: u64, seconds: f64) {
-        self.tell(player, MediaPlayerEvent::Metadata { duration: seconds });
+        self.tell(
+            player,
+            MediaPlayerEvent::Metadata {
+                duration: seconds,
+                video: None,
+            },
+        );
         self.ready(player, MediaReadyState::CurrentData);
         self.ready(player, MediaReadyState::EnoughData);
     }
@@ -317,6 +323,7 @@ fn src_from_its_attribute_to_the_end() {
             referrer_policy: dom::ReferrerPolicy::StrictOriginWhenCrossOrigin,
             upgrade_if_insecure: false,
             preload: MediaPreload::Metadata,
+            is_video: false,
         }]
     );
     assert_eq!(
@@ -331,7 +338,13 @@ fn src_from_its_attribute_to_the_end() {
     assert_eq!(page.tasks(), ["play", "waiting"]);
     assert_eq!(log(&told), ["Metadata"], "nothing to play yet");
 
-    page.tell(player, MediaPlayerEvent::Metadata { duration: 4.0 });
+    page.tell(
+        player,
+        MediaPlayerEvent::Metadata {
+            duration: 4.0,
+            video: None,
+        },
+    );
     assert_eq!(page.tasks(), ["durationchange", "loadedmetadata"]);
     assert_eq!(page.on(|cx, element| cx.media_duration(element)), 4.0);
     assert_eq!(log(&told), ["play"], "as soon as there is something");
@@ -377,7 +390,13 @@ fn from_nothing_to_enough() {
     let (player, _) = page.player();
     page.tasks();
     assert_eq!(page.play(1), Ok(()));
-    page.tell(player, MediaPlayerEvent::Metadata { duration: 4.0 });
+    page.tell(
+        player,
+        MediaPlayerEvent::Metadata {
+            duration: 4.0,
+            video: None,
+        },
+    );
     page.ready(player, MediaReadyState::EnoughData);
     assert_eq!(
         page.tasks(),
@@ -403,7 +422,13 @@ fn autoplay_begins_once_there_is_enough() {
     let (player, told) = page.make(&loads[0]);
     page.tasks();
     log(&told);
-    page.tell(player, MediaPlayerEvent::Metadata { duration: 4.0 });
+    page.tell(
+        player,
+        MediaPlayerEvent::Metadata {
+            duration: 4.0,
+            video: None,
+        },
+    );
     page.ready(player, MediaReadyState::FutureData);
     page.tasks();
     assert!(page.on(|cx, element| cx.media_paused(element)));
@@ -478,7 +503,13 @@ fn not_before_the_user_acts() {
     let mut page = page(&[("autoplay", ""), ("src", "a.wav")]);
     let try_it = |page: &mut Page| {
         let (player, _) = page.player();
-        page.tell(player, MediaPlayerEvent::Metadata { duration: 4.0 });
+        page.tell(
+            player,
+            MediaPlayerEvent::Metadata {
+                duration: 4.0,
+                video: None,
+            },
+        );
         plays(page, player)
     };
     assert_eq!(try_it(&mut page), (true, true), "no one shows it");
@@ -712,7 +743,13 @@ fn the_position_set_before_it_is_known_what_the_file_has() {
             assert!(cx.media_seekable(element).is_empty());
         });
         log(&told);
-        page.tell(player, MediaPlayerEvent::Metadata { duration: 4.0 });
+        page.tell(
+            player,
+            MediaPlayerEvent::Metadata {
+                duration: 4.0,
+                video: None,
+            },
+        );
         assert_eq!(page.position(), starts);
         assert!(page.on(|cx, element| cx.media_played(element).is_empty()));
         let sent = starts > 0.0;
@@ -1326,14 +1363,26 @@ fn another_load() {
     );
     assert_eq!(page.tasks(), ["abort", "emptied", "timeupdate"]);
     // The player that went has nothing to say.
-    page.tell(player, MediaPlayerEvent::Metadata { duration: 9.0 });
+    page.tell(
+        player,
+        MediaPlayerEvent::Metadata {
+            duration: 9.0,
+            video: None,
+        },
+    );
     assert_eq!(page.state().1, MediaReadyState::Nothing);
     let loads = page.update();
     assert_eq!(loads[0].url, format!("{AT}b.wav"));
     assert_eq!(page.tasks(), ["loadstart"]);
     // Nor once there is another.
     let (_, told) = page.make(&loads[0]);
-    page.tell(player, MediaPlayerEvent::Metadata { duration: 9.0 });
+    page.tell(
+        player,
+        MediaPlayerEvent::Metadata {
+            duration: 9.0,
+            video: None,
+        },
+    );
     assert_eq!(page.state().1, MediaReadyState::Nothing);
     // Taking `src` away does nothing.
     log(&told);
@@ -2075,7 +2124,13 @@ fn what_keeps_an_element_no_one_holds() {
     // It isn't for now, but its document's `load` waits for it.
     let mut waited_for = page(&[("src", "a.wav")]);
     let (player, _) = waited_for.player();
-    waited_for.tell(player, MediaPlayerEvent::Metadata { duration: 4.0 });
+    waited_for.tell(
+        player,
+        MediaPlayerEvent::Metadata {
+            duration: 4.0,
+            video: None,
+        },
+    );
     waited_for.tell(player, MediaPlayerEvent::Loading(false));
     waited_for.tasks();
     waited_for.update();

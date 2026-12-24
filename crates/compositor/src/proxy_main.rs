@@ -613,6 +613,7 @@ pub struct ProxyMain {
     to_impl: Sender<CompositorTask>,
     /// Where its videos' players are to be found, by Viz's messages.
     videos: Arc<VideoRoutes>,
+    images: Arc<SharedImages>,
     /// What the impl side was last told.
     needs_begin_main_frame: bool,
     /// The viewport's offset the last commit carried, CSS px. Moving it
@@ -671,6 +672,7 @@ impl LayerTreeHost<ProxyMain> {
             local_root,
             to_impl: compositor.tx.clone(),
             videos: compositor.videos.clone(),
+            images: settings.shared_images.clone(),
             needs_begin_main_frame: false,
             committed_scroll_offset: PointF::new(0.0, 0.0),
             visible: true,
@@ -697,6 +699,12 @@ impl LayerTreeHost<ProxyMain> {
         );
         proxy.post(CompositorTask::Initialize(local_root, Box::new(impl_side)));
         Self::with_proxy(proxy)
+    }
+
+    /// What makes the images of its layers: a video's player has its pictures
+    /// made there ([`SharedImages::open_video`]), past both of its threads.
+    pub fn shared_images(&self) -> &Arc<SharedImages> {
+        &self.proxy.images
     }
 
     /// Whether the main thread wants main frames. Posted only when it
