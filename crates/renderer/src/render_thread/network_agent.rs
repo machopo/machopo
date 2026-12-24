@@ -951,12 +951,13 @@ mod tests {
             Some(json!({ "content": "/wAQ", "base64Encoded": true }))
         );
 
-        let song =
-            ResourceRequest::try_new("https://a.test/s.mp3", RequestDestination::Audio).unwrap();
-        agent.will_send(9, &song, NetworkResourceKind::Default, frame(), None);
-        let params = &sent(&from)[0].1["params"];
-        assert_eq!(params["type"], "Media");
-        assert_eq!(params["request"]["initialPriority"], "Low");
+        for destination in [RequestDestination::Audio, RequestDestination::Video] {
+            let media = ResourceRequest::try_new("https://a.test/s.mp4", destination).unwrap();
+            agent.will_send(9, &media, NetworkResourceKind::Default, frame(), None);
+            let params = &sent(&from)[0].1["params"];
+            assert_eq!(params["type"], "Media");
+            assert_eq!(params["request"]["initialPriority"], "Low");
+        }
     }
 
     /// A failure and a cancel end in `loadingFailed`, told apart; a

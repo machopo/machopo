@@ -17,7 +17,7 @@ pub fn resource_type(destination: RequestDestination) -> &'static str {
         RequestDestination::Style => "Stylesheet",
         RequestDestination::Image => "Image",
         RequestDestination::Font => "Font",
-        RequestDestination::Audio => "Media",
+        RequestDestination::Audio | RequestDestination::Video => "Media",
         RequestDestination::Script
         | RequestDestination::Worker
         | RequestDestination::SharedWorker => "Script",

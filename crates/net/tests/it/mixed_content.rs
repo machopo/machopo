@@ -162,9 +162,13 @@ fn url_loader_autoupgrades_media_redirects_and_respects_exclusions() {
     ]);
     let network = network_with_mapping();
 
-    // 1. `no-cors` image or sound redirecting to non-IP HTTP autoupgrades to HTTPS
-    // (preserving port).
-    for destination in [RequestDestination::Image, RequestDestination::Audio] {
+    // 1. `no-cors` image, sound or video redirecting to non-IP HTTP autoupgrades to
+    // HTTPS (preserving port).
+    for destination in [
+        RequestDestination::Image,
+        RequestDestination::Audio,
+        RequestDestination::Video,
+    ] {
         let mut nocors = ResourceRequest::try_new(
             redirector.url_for_host("web-platform.test", "/img-redir"),
             destination,

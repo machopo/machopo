@@ -23,10 +23,24 @@ use gfx::{Margins, RectF};
 
 use crate::{Cx, Node, NodeRef, Window, sites};
 
+/// Whom an observer tells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntersectionObserverPurpose {
+    /// Script, by its callback.
+    Script,
+    /// Its document's lazy images (Blink's `LazyLoadImageObserver`): those that come
+    /// near resume their loads.
+    LazyLoad,
+    /// Its document's videos that play by `autoplay` as long as they are seen (Blink's
+    /// `AutoplayPolicy`s have one each).
+    Autoplay,
+}
+
 /// What an observer was made with (`IntersectionObserverInit`, parsed):
 /// fixed for its life.
 #[derive(Clone, Debug, PartialEq)]
 pub struct IntersectionObserverOptions {
+    pub purpose: IntersectionObserverPurpose,
     pub root_margin: Margins,
     pub scroll_margin: Margins,
     /// Sorted, never empty.
@@ -56,9 +70,6 @@ pub struct IntersectionObserver {
     /// Whether it is on its window's list of observers waiting for the
     /// task.
     pending: Cell<bool>,
-    /// Whether it is a document's lazy load observer (no script's: the
-    /// engine resumes its targets' loads in its stead).
-    lazy_load: Cell<bool>,
     wrapper: JsEdge,
 }
 
@@ -168,7 +179,6 @@ impl<'gc> Cx<'_, 'gc> {
                 options: External::new(Box::new(options)),
                 entries: None,
                 pending: Cell::new(false),
-                lazy_load: Cell::new(false),
                 wrapper: (),
             },
         );
@@ -207,31 +217,70 @@ impl<'gc> Cx<'_, 'gc> {
         &self,
         document: NodeRef<'gc>,
     ) -> Option<Gc<'gc, IntersectionObserver>> {
+        let (vertical, horizontal) = (gfx::MarginLength::Px(1250.0), gfx::MarginLength::Px(625.0));
+        self.document_observer(
+            document,
+            IntersectionObserverPurpose::LazyLoad,
+            &self.document_data(document)?.into_ref().lazy_load_observer,
+            [vertical, horizontal, vertical, horizontal],
+        )
+    }
+
+    /// The one that `document`'s videos wait for that play by `autoplay` as long as
+    /// they are seen, made with the first: any part of one in the viewport. None
+    /// without a window.
+    pub(crate) fn autoplay_observer(
+        &self,
+        document: NodeRef<'gc>,
+    ) -> Option<Gc<'gc, IntersectionObserver>> {
+        self.document_observer(
+            document,
+            IntersectionObserverPurpose::Autoplay,
+            &self.document_data(document)?.into_ref().autoplay_observer,
+            [gfx::MarginLength::Px(0.0); 4],
+        )
+    }
+
+    /// `document`'s own observer for `purpose`, which it has in `kept`: of any
+    /// intersection at all, within `margins` around.
+    fn document_observer(
+        &self,
+        document: NodeRef<'gc>,
+        purpose: IntersectionObserverPurpose,
+        kept: &'gc Member<IntersectionObserver>,
+        margins: Margins,
+    ) -> Option<Gc<'gc, IntersectionObserver>> {
         let window = self.window_of(document)?;
-        let data = self.document_data(document)?;
-        if let Some(observer) = data.lazy_load_observer.get(self.gc) {
+        if let Some(observer) = kept.get(self.gc) {
             return Some(observer);
         }
-        let (vertical, horizontal) = (gfx::MarginLength::Px(1250.0), gfx::MarginLength::Px(625.0));
         let observer = self.create_intersection_observer(
             window,
             None,
             IntersectionObserverOptions {
-                root_margin: [vertical, horizontal, vertical, horizontal],
-                scroll_margin: [vertical, horizontal, vertical, horizontal],
+                purpose,
+                root_margin: margins,
+                scroll_margin: margins,
                 thresholds: vec![f64::from(f32::MIN_POSITIVE)],
                 delay_micros: 0,
                 track_visibility: false,
             },
         );
-        observer.lazy_load.set(true);
-        data.lazy_load_observer.set(self.gc, Some(observer));
+        kept.set(self.gc, Some(observer));
         Some(observer)
     }
 
-    /// Whether `observer` is a document's lazy load observer.
-    pub fn is_lazy_load_observer(&self, observer: Gc<'gc, IntersectionObserver>) -> bool {
-        observer.lazy_load.get()
+    /// The observer for `purpose` that observes `target`, though that may have come
+    /// into another document since.
+    pub(crate) fn intersection_observer_of(
+        &self,
+        target: NodeRef<'gc>,
+        purpose: IntersectionObserverPurpose,
+    ) -> Option<Gc<'gc, IntersectionObserver>> {
+        let list = self.element_observations(target, false)?;
+        (0..list.len())
+            .filter_map(|index| list.get(self.gc, index)?.observer.get(self.gc))
+            .find(|observer| self.intersection_observer_options(*observer).purpose == purpose)
     }
 
     /// `observer`'s reference to its callback, which only the engine reads

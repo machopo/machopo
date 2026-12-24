@@ -234,6 +234,7 @@ pub enum ResourceKind {
     /// blockable rather than upgradeable under Mixed Content Level 2 §4.1.
     ImageSet,
     Audio,
+    Video,
     Style,
     Script,
     Font,
@@ -250,11 +251,10 @@ pub enum ResourceKind {
 
 impl ResourceKind {
     /// Whether Mixed Content Level 2 classifies this destination as
-    /// upgradeable (`image` excluding `imageset`, `audio`; and `video`, which
-    /// machopo has none of).
+    /// upgradeable (`image` excluding `imageset`, `audio` and `video`).
     #[must_use]
     pub const fn is_upgradeable(self) -> bool {
-        matches!(self, Self::Image | Self::Audio)
+        matches!(self, Self::Image | Self::Audio | Self::Video)
     }
 
     /// Human-readable resource noun for Chromium-style Mixed Content console
@@ -264,6 +264,7 @@ impl ResourceKind {
         match self {
             Self::Image | Self::ImageSet => "image",
             Self::Audio => "audio file",
+            Self::Video => "video",
             Self::Style => "stylesheet",
             Self::Script => "script",
             Self::Font => "font",
@@ -382,7 +383,7 @@ pub fn downgrade_https_url_to_http(url: &Url) -> Option<Url> {
 /// under W3C Mixed Content Level 2 §4.1 (`MixedContentChecker::ShouldAutoupgrade`):
 ///
 /// - caller context prohibits mixed security contexts,
-/// - destination is upgradeable (`Audio`; `Image`, not `ImageSet` / `<picture>` / `srcset`),
+/// - destination is upgradeable (`Audio`; `Video`; `Image`, not `ImageSet` / `<picture>` / `srcset`),
 ///   regardless of fetch mode (`no-cors` and `cors` both upgrade per Level 2 §4.1),
 /// - target URL uses `http:` and is not already potentially trustworthy
 ///   (loopback / `localhost` stay untouched),
@@ -600,6 +601,11 @@ mod tests {
             ResourceKind::Audio,
             &url("http://example.test/song.mp3"),
         ));
+        assert!(should_autoupgrade_mixed_content(
+            true,
+            ResourceKind::Video,
+            &url("http://example.test/film.mp4"),
+        ));
         // Non-mixed context: never autoupgrade.
         assert!(!should_autoupgrade_mixed_content(
             false,
@@ -724,6 +730,8 @@ mod tests {
         let song = url("http://b.test/song.mp3");
         let upgraded = autoupgraded_message("https://a.test/", ResourceKind::Audio, &song);
         assert!(upgraded.contains("insecure audio file 'http://b.test/song.mp3'"));
+        let upgraded = autoupgraded_message("https://a.test/", ResourceKind::Video, &song);
+        assert!(upgraded.contains("insecure video 'http://b.test/song.mp3'"));
 
         let form = mixed_form_warning_message("https://a.test/", &url("http://b.test/submit"));
         assert!(form.contains("Mixed Content:"));

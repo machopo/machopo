@@ -4813,8 +4813,8 @@ impl ActiveRoot<'_> {
             if let Some(player) = &player {
                 return Some(dom::SentRequest {
                     document: player.document,
-                    destination: site::csp::RequestDestination::Audio,
-                    resource_kind: site::mixed_content::ResourceKind::Audio,
+                    destination: site::csp::RequestDestination::Media,
+                    resource_kind: player.resource_kind(),
                     metadata: site::csp::FetchMetadata::default(),
                     url: player.url(),
                 });

@@ -1832,10 +1832,10 @@ fn a_nonce_allows_a_scripts_or_a_stylesheets_request() {
         );
     }
     for destination in [
-        RequestDestination::Audio,
         RequestDestination::Empty,
         RequestDestination::Font,
         RequestDestination::Image,
+        RequestDestination::Media,
     ] {
         let policies = [policy("default-src 'nonce-abc'")];
         assert_eq!(
@@ -1853,8 +1853,8 @@ fn a_sound_is_asked_of_media_src() {
     let refused = |text| {
         let metadata = FetchMetadata::default();
         let policies = [policy(text)];
-        let audio = RequestDestination::Audio;
-        let violations = violations_of_request(&policies, audio, &metadata, &song, &song, false);
+        let media = RequestDestination::Media;
+        let violations = violations_of_request(&policies, media, &metadata, &song, &song, false);
         violations
             .first()
             .map(|violation| violation.effective_directive)

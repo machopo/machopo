@@ -1097,14 +1097,15 @@ pub fn strip_blocked_url_for_report(
 /// request destination): `Empty` is the empty string, a `fetch()`'s, an
 /// XHR's, a beacon's, an `EventSource`'s and a `WebSocket`'s; `Worker` a
 /// dedicated or a shared worker's script (`worker` and `sharedworker`,
-/// which one directive governs). A new kind is a row here and where its
+/// which one directive governs), and `Media` a sound or a video (`audio` and
+/// `video`, likewise). A new kind is a row here and where its
 /// requests are made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestDestination {
-    Audio,
     Empty,
     Font,
     Image,
+    Media,
     Script,
     Style,
     Worker,
@@ -1116,10 +1117,10 @@ impl RequestDestination {
     #[must_use]
     pub const fn directive(self) -> Directive {
         match self {
-            Self::Audio => Directive::MediaSrc,
             Self::Empty => Directive::ConnectSrc,
             Self::Font => Directive::FontSrc,
             Self::Image => Directive::ImgSrc,
+            Self::Media => Directive::MediaSrc,
             Self::Script => Directive::ScriptSrcElem,
             Self::Style => Directive::StyleSrcElem,
             Self::Worker => Directive::WorkerSrc,

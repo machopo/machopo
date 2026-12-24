@@ -14,7 +14,7 @@
 | 1d `media`：player 播影像：影像的 thread、對時、拖曳、`loop`、改速度、解不過來的時候 | ✅ | 2026-12-24 |
 | 1e `renderer`：把畫面交給 Viz；元素要知道的事件 | ✅ | 2026-12-24 |
 | 1f `HTMLVideoElement`：大小、`object-fit`、`Layer::Video`、`resize`、旋轉 | ✅ | 2026-12-24 |
-| 1g 請求的 destination `video`、換下一個 `<source>`、`canPlayType`、靜音的自動播放 | | |
+| 1g 請求的 destination `video`、換下一個 `<source>`、`canPlayType`、靜音的自動播放 | ✅ | 2026-12-24 |
 | 1h WPT、情境、`about:demo`、整段的檢查 | | |
 | 2 WebM，和省著用 | | |
 | 3 控制列、`poster`、全螢幕 | | |
@@ -70,6 +70,11 @@
 | | 影片是自己的一層，在它前後的東西之間；看不到、沒有大小、沒有東西在顯示時沒有 | `cargo test -p paint --test it -- a_video` |
 | | 換了 stream 或方向還是同一層，不重畫別的 | `cargo test -p renderer --lib what_shows_a_video_is_a_layer_of_its_page` |
 | | 轉四個方向，被切掉時切對的那一邊 | `cargo test -p compositor --lib a_video_layer`、`cargo test -p gfx --lib a_picture_is_turned_to_fill_its_place` |
+| 1g | 請求的 destination 是 `video`：`Sec-Fetch-Dest`、CSP 的 `media-src`、`https:` 頁面裡的 `http:` 自動升級、不要壓縮 | `cargo test -p renderer --lib a_media_elements_file_is_asked_for`、`cargo test -p net --test it mixed_content`、`cargo test -p net --test it sound_and_pictures_ask_for_no_coding`、`cargo test -p site` |
+| | 影像播不了就換下一個 `<source>`；Ogg 裡有影像的也算播不了，`<audio>` 照樣播 | 瀏覽器：`a_video_has_another_source`；`cargo test -p media --test it ogg_with_pictures` |
+| | `canPlayType()` 說播得了的都播得了；H.264 看 profile 和 level | 單元：`what_a_types_parameter_names`；`cargo test -p media --test it the_types_it_says_it_plays_it_plays`、`cargo test -p dom_api --test it can_play_type` |
+| | 使用者還沒碰過網頁時，靜音的 `<video>` 看得到才播、看不到就停、回來接著播；script 說過 `play()`、`pause()`、`load()` 就不再管 | 瀏覽器：`a_muted_video_plays_by_itself_where_it_is_seen`；`cargo test -p dom --test it muted_video`、`cargo test -p dom --test it what_waits_to_be_seen`、`cargo test -p dom_api --test it a_muted_video_plays_as_its_observer_sees_it` |
+| | 沒碰過網頁時取消靜音，先暫停才出聲，console 有一條警告 | `cargo test -p dom --test it a_muted_video_isnt_heard_before_the_user_acts` |
 
 ## 做過的檢查
 
@@ -151,3 +156,12 @@
 - WPT 納管的七個目錄（`css-sizing`、`css-flexbox`、`css-images`、`css-contain`、`css-grid`、`html/rendering`、`embedded-content`）共 22,959 個檢查，非預期沒過的 4 個都不是這一步造成的：`networkState_during_progress.html` 的影片那一半和 `<audio>` 的一樣（Chrome 也沒過）；`iframe_sandbox_allow_top_navigation_by_user_activation_with_user_gesture.html` 和 `iframe_sandbox_navigation_download_allow_downloads.sub.tentative.html` 逾時，`input-type-button-clip.html` 是按鈕的長字沒有變成刪節號，這三個把這一步拿掉再跑也一樣沒過。影片的測試在 1h 納管。
 - **兩個新的 `shell` 測試不穩定，大約每 1,000 次壞 1 次**，原因在測試用的 headless 迴圈（`shell::headless`）：它為了換影片的下一張畫面醒來，頁面剛好還沒載入完，就把這次醒來當成「30 秒沒有動靜」。原來每種醒來的理由各寫一個例外，影片的漏了；現在併成一條：真的 30 秒沒動靜才算失敗。瀏覽器本身沒有這個問題。新的測試 `a_video_changes_before_its_page_is_loaded` 在舊的程式上每次都失敗；改好之後，三個測試在 12 個 process 裡共重複 3,144 輪，沒有失敗。
 - mutation test：弄壞 76 個地方，第一輪漏了 13 個。6 個弄壞的是有沒有都一樣的程式（共 5 處，例如大小是 0 的影片，解碼器那裡就擋下來了），拿掉了；1 個由 `shell` 的測試抓到；6 個補了測試，重跑都抓到。
+
+**1g**
+
+- `cargo test` 的 `media`（437 個）、`net`（640）、`site`（156）、`protocol`（160）、`dom`（527）、`dom_api`（399）、`renderer`（426）、`dom_js`（1,082）、`dom_wasm`（98）都過，`shell` 的 `video_element`（5）也是；這 5 個在 12 個 process 裡共重複 1,800 輪，沒有失敗。
+- **第 8 條也適用 Ogg**：裡面有影像（Theora、VP8、Dirac、OGM）的，`<video>` 當成不支援，看每條軌的第一頁就知道。原本只會播出聲音。
+- **`canPlayType()` 的 H.264** 對照 Chromium 的 `ParseAVCCodecId` 和 `IsValidH264Level` 寫。10 bit、4:2:2、4:4:4 的回答不一樣（空字串），因為真的播不了，網頁才會換別的來源。
+- **自動播放和 Chromium 不同的兩處**：播完的捲回來時不再「播」一次（Chromium 會再發 `play`）；拿掉 `muted` 屬性也當成取消靜音，因為這裡的 player 照那個屬性決定出不出聲。取消靜音時先暫停才告訴 player 音量，不會漏出一點聲音。
+- 三種 observer（script 的、lazy 圖片的、自動播放的）的分別原本是一個 `bool`，改成建立時就定好的 `IntersectionObserverPurpose`。
+- mutation test：弄壞 84 個地方，第一輪漏了 15 個。4 個弄壞的是有沒有都一樣的條件，拿掉了；10 個補了測試，重跑都抓到；剩下 1 個是找元素的 observer 時不看是哪一種（只有圖片在等 lazy 的，所以現在找到的一定是對的），留著是因為 `<video>` 之後也會有 `loading=lazy`。

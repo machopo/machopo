@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use media::mime::{CanPlay, can_play_type};
-use media::{DataSource, Error, Jumps, ReadError, Sought};
+use media::{DataSource, Error, Jumps, ReadError, Sought, Tracks};
 
 use crate::files::{File, Seeking, Sound, counting, data, decode, jumps_if, open_sound};
 use crate::mp4::Index;
@@ -181,6 +181,48 @@ fn what_is_no_sound() {
     }
 }
 
+/// Who wants to see an Ogg file, too, may have another one with pictures that can be.
+#[test]
+fn ogg_with_pictures() {
+    // The first page of FFmpeg's Theora, with all that its first packet has.
+    let theora = b"OggS\0\x02\0\0\0\0\0\0\0\0\x37\x96\x43\xbb\0\0\0\0\xa9\xcd\x7b\xbe\x01\x2a\
+        \x80theora\x03\x02\x01\0\x01\0\x01\0\0\x10\0\0\x10\0\0\0\0\0\x05\0\0\0\x01\0\0\x01\0\
+        \0\x01\0\x03\x0d\x40\0\xc0";
+    let sound = data("stereo.oga");
+    let first = sound
+        .windows(4)
+        .skip(1)
+        .position(|at| at == b"OggS")
+        .unwrap()
+        + 1;
+    let (before, after) = sound.split_at(first);
+    let opened = |bytes: &[u8], tracks| {
+        let opened = media::open(Arc::new(File::new(bytes.to_vec())), tracks);
+        opened.map(|_| ()).err()
+    };
+    assert_eq!(opened(&sound, Tracks::SoundAndPictures), None);
+    for with in [
+        [&theora[..], &sound].concat(),
+        [before, theora, after].concat(),
+    ] {
+        let error = opened(&with, Tracks::SoundAndPictures);
+        assert_eq!(error, Some(Error::NotSupported));
+        assert_eq!(opened(&with, Tracks::Sound), None);
+    }
+    // Where its sound is, or in what is no page, such words are nothing.
+    let no_page = [before, b"oggs", &theora[4..], after].concat();
+    for with in [[&sound[..], theora].concat(), no_page] {
+        let error = opened(&with, Tracks::Sound);
+        assert_eq!(opened(&with, Tracks::SoundAndPictures), error);
+    }
+    // One that ends before is as broken as it is without pictures.
+    for len in [27, 28, 30, first, first + 27] {
+        let cut = &sound[..len];
+        let error = opened(cut, Tracks::Sound);
+        assert_eq!(opened(cut, Tracks::SoundAndPictures), error, "{len}");
+    }
+}
+
 /// What `name` has, with an index at its end.
 fn webm(name: &str) -> Vec<u8> {
     let (mut webm, _) = crate::webm::of(name);
@@ -347,6 +389,7 @@ fn the_types_it_says_it_plays_it_plays() {
         ("audio/mp4", "mp4a.40.2", data("stereo.m4a")),
         ("audio/x-m4a", "mp4a.40.2", data("stereo.m4a")),
         ("audio/aac", "", aac()),
+        ("video/mp4", "avc1.64000C, mp4a.40.2", data("pictures.mp4")),
     ] {
         assert_eq!(can_play_type(essence, codecs), CanPlay::Probably);
         assert!(decode(File::new(bytes)).is_ok(), "{essence}");

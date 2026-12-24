@@ -26,8 +26,8 @@ use site::mixed_content::ResourceKind;
 use crate::media_controls::Shown;
 use crate::window::NativeAction;
 use crate::{
-    Cx, Dom, ExecutionContext, Microtasks, NameId, Node, NodeId, NodeRef, ScriptCors, Window,
-    names, sites,
+    Cx, Dom, ExecutionContext, IntersectionObserverPurpose, Microtasks, NameId, Node, NodeId,
+    NodeRef, ScriptCors, Window, names, sites,
 };
 
 /// How often `timeupdate` fires while it plays, in milliseconds.
@@ -668,12 +668,11 @@ impl<'gc> Cx<'_, 'gc> {
     /// `volume` set, to one between 0 and 1.
     pub fn set_media_volume(&self, element: NodeRef<'gc>, volume: f64) {
         self.with_media(element, |media| {
-            if media.state.volume == volume {
-                return;
+            if media.state.volume != volume {
+                let was = media.effective_volume();
+                media.state.volume = volume;
+                media.volume_changed(was);
             }
-            media.state.volume = volume;
-            media.volume_changed();
-            media.fire(names::event::VOLUMECHANGE);
         });
     }
 
@@ -684,11 +683,10 @@ impl<'gc> Cx<'_, 'gc> {
 
     pub fn set_media_muted(&self, element: NodeRef<'gc>, muted: bool) {
         self.with_media(element, |media| {
-            let was = media.muted();
+            let (was_muted, was) = (media.muted(), media.effective_volume());
             media.state.muted = Some(muted);
-            if was != muted {
-                media.volume_changed();
-                media.fire(names::event::VOLUMECHANGE);
+            if was_muted != muted {
+                media.volume_changed(was);
             }
         });
     }
@@ -710,7 +708,8 @@ impl<'gc> Cx<'_, 'gc> {
     pub fn play_media(&self, element: NodeRef<'gc>, promise: u64) -> Result<(), PlayError> {
         self.with_media(element, |media| {
             // One that plays is only told so.
-            if media.state.paused && !media.cx.may_play(media.document()) {
+            let may_play = media.cx.may_play(media.document()) || media.may_play_muted();
+            if media.state.paused && !may_play {
                 return Err(PlayError::NotAllowed);
             }
             let unsupported = media
@@ -743,7 +742,30 @@ impl<'gc> Cx<'_, 'gc> {
             if media.state.network == MediaNetworkState::Empty {
                 media.select();
             }
+            media.stop_watching();
             media.pause(PlayError::Pause);
+        });
+    }
+
+    /// `element`, which plays by its `autoplay` as long as it is seen, is seen now,
+    /// or isn't any more (Blink's `AutoplayPolicy::UpdateAutoplayMutedWhenVisible`).
+    pub fn media_seen(&self, element: NodeRef<'gc>, seen: bool) {
+        let observer =
+            self.intersection_observer_of(element, IntersectionObserverPurpose::Autoplay);
+        if observer.is_none() {
+            // It was told something else since.
+            return;
+        }
+        self.with_media(element, |media| {
+            if seen {
+                if media.eligible_for_autoplay() && !media.state.ended() {
+                    media.autoplay();
+                }
+            } else if media.state.can_autoplay && media.has_autoplay() {
+                media.pause(PlayError::Pause);
+                // It goes on from there once it is seen again.
+                media.state.can_autoplay = true;
+            }
         });
     }
 
@@ -815,7 +837,8 @@ impl<'gc> Cx<'_, 'gc> {
             }
             names::local::MUTED if self.media_data(element).is_some() => {
                 self.with_media(element, |media| {
-                    media.volume_changed();
+                    media.check_unmute();
+                    media.tell_volume();
                     media.shows = true;
                 });
             }
@@ -1414,6 +1437,7 @@ impl<'gc> Media<'_, '_, 'gc> {
     fn load(&mut self) {
         let position = self.current_time();
         self.stop_timers();
+        self.stop_watching();
         self.state.deferred = Deferred::No;
         self.state.steps &= !(SELECT | NEXT_SOURCE | LOAD);
         self.state.stalled = false;
@@ -1589,14 +1613,19 @@ impl<'gc> Media<'_, '_, 'gc> {
         let _ = url.set_username("");
         let _ = url.set_password(None);
         let at = crate::CspContext::document(self.document());
-        let prepared = cx.prepare_request_url(at, ResourceKind::Audio, url.as_str());
+        let kind = if cx.is_video(self.element) {
+            ResourceKind::Video
+        } else {
+            ResourceKind::Audio
+        };
+        let prepared = cx.prepare_request_url(at, kind, url.as_str());
         if !cx.csp_allows_request_with_pre_upgrade(
             at,
-            site::csp::RequestDestination::Audio,
+            site::csp::RequestDestination::Media,
             &site::csp::FetchMetadata::default(),
             &prepared.url,
             prepared.pre_upgrade_url.as_deref(),
-        ) || !cx.mixed_content_allows_request(at, ResourceKind::Audio, &prepared.url)
+        ) || !cx.mixed_content_allows_request(at, kind, &prepared.url)
         {
             return Err(REFUSED);
         }
@@ -1876,10 +1905,11 @@ impl<'gc> Media<'_, '_, 'gc> {
             // WebKit's and Gecko's `canplaythrough` comes last.
             self.fire(names::event::CANPLAYTHROUGH);
             if self.eligible_for_autoplay() {
-                self.state.paused = false;
-                self.fire(names::event::PLAY);
-                self.notify_playing();
-                self.state.can_autoplay = false;
+                if self.may_play_muted() {
+                    self.autoplay_when_seen();
+                } else {
+                    self.autoplay();
+                }
             }
         }
         // There is nothing left to be heard.
@@ -1960,7 +1990,40 @@ impl<'gc> Media<'_, '_, 'gc> {
             && self.state.paused
             && self.has_autoplay()
             && !sandboxed
-            && self.cx.may_autoplay(self.document())
+            && (self.cx.may_autoplay(self.document()) || self.may_play_muted())
+    }
+
+    /// Whether it may play though the user hasn't acted on its page, as long as
+    /// nobody hears it: a video, where others may not (Blink's
+    /// `AutoplayPolicy::IsEligibleForAutoplayMuted`).
+    fn may_play_muted(&self) -> bool {
+        self.cx.is_video(self.element)
+            && self.effective_volume() == 0.0
+            && !self.cx.changes.media.autoplay_without_gesture.get()
+    }
+
+    /// It plays by its `autoplay`.
+    fn autoplay(&mut self) {
+        self.state.paused = false;
+        self.fire(names::event::PLAY);
+        self.notify_playing();
+        self.update_playing();
+    }
+
+    /// It is to play as long as it is seen, whatever the user did (Blink's
+    /// `AutoplayPolicy::StartAutoplayMutedWhenVisible`).
+    fn autoplay_when_seen(&self) {
+        if let Some(observer) = self.cx.autoplay_observer(self.document()) {
+            self.cx.observe_intersection(observer, self.element);
+        }
+    }
+
+    /// Whether it is seen doesn't matter any more.
+    fn stop_watching(&self) {
+        let purpose = IntersectionObserverPurpose::Autoplay;
+        if let Some(observer) = self.cx.intersection_observer_of(self.element, purpose) {
+            self.cx.unobserve_intersection(observer, self.element);
+        }
     }
 
     /// It plays, or would if there were enough of the file.
@@ -1978,6 +2041,7 @@ impl<'gc> Media<'_, '_, 'gc> {
 
     /// `play()`'s steps (HTML's "internal play steps").
     fn play(&mut self) {
+        self.stop_watching();
         if self.state.network == MediaNetworkState::Empty {
             self.select();
         }
@@ -2111,9 +2175,35 @@ impl<'gc> Media<'_, '_, 'gc> {
         if self.muted() { 0.0 } else { self.state.volume }
     }
 
-    fn volume_changed(&self) {
+    fn tell_volume(&self) {
         if let Some(player) = &self.state.player {
             player.set_volume(self.effective_volume());
+        }
+    }
+
+    /// Script set how loud it is, which was `was`.
+    fn volume_changed(&mut self, was: f64) {
+        self.fire(names::event::VOLUMECHANGE);
+        if was == 0.0 {
+            self.check_unmute();
+        }
+        // Not before it is paused, or it is heard for a moment.
+        self.tell_volume();
+        self.stop_watching();
+    }
+
+    /// Nobody heard it until now: it may have been let play only for that (Blink's
+    /// `AutoplayPolicy::RequestAutoplayUnmute`).
+    fn check_unmute(&mut self) {
+        let is_heard = self.effective_volume() > 0.0 && !self.state.paused;
+        if is_heard && !self.cx.may_autoplay(self.document()) {
+            self.cx.warn_console(
+                Some(self.cx.node_id(self.document())),
+                "Unmuting failed and the element was paused instead because the user didn't \
+                 interact with the document before. https://goo.gl/xX8pDD"
+                    .to_owned(),
+            );
+            self.pause(PlayError::Pause);
         }
     }
 

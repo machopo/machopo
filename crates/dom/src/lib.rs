@@ -263,7 +263,8 @@ pub use input::{
 };
 pub use intersection::{
     IntersectionEntryValues, IntersectionObservationState, IntersectionObserver,
-    IntersectionObserverEntry, IntersectionObserverOptions, IntersectionObserverRoot,
+    IntersectionObserverEntry, IntersectionObserverOptions, IntersectionObserverPurpose,
+    IntersectionObserverRoot,
 };
 pub use link_sheet::SentSheet;
 pub use lists::{
@@ -851,6 +852,9 @@ pub struct DocumentData {
     /// `sizes="auto"` select again by (`Document::
     /// GetLazyLoadedAutoSizedImgObserver`): made the first time one is.
     pub(crate) lazy_load_observer: Member<IntersectionObserver>,
+    /// The one its videos are seen by that play by `autoplay` as long as they are
+    /// (`media`), made with the first.
+    pub(crate) autoplay_observer: Member<IntersectionObserver>,
     pub(crate) auto_sizes_observer: Member<ResizeObserver>,
     /// The one its media elements' controls know their room by (Blink's
     /// `MediaControlsImpl`s have one each), made with the first.

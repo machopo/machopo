@@ -174,7 +174,7 @@ decoder.finish();                                          // 沒有下一包了
 
 ## `canPlayType` 的表
 
-在 `mime`，和 Chromium 的 `media::MimeUtil` 一樣；`video/*` 在有 `<video>` 之前都是空字串。加一種格式時，`Cargo.toml` 的 `symphonia` 的 feature、`AudioCodec`、這張表和測試一起改。
+在 `mime`，和 Chromium 的 `media::MimeUtil` 一樣，`video/webm` 還是空字串。H.264 的 `codecs` 寫著 profile、限制和 level（`avc1.640028`），由 `h264::can_play` 看：Chrome 解得了的裡面，10 bit、4:2:2、4:4:4 的這裡解不了，回答空字串。加一種格式時，`Cargo.toml` 的 `symphonia` 的 feature、`AudioCodec`、這張表和測試一起改。
 
 ## 測試
 

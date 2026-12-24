@@ -57,6 +57,7 @@ mod mp4_samples;
 mod mp4_track;
 mod mp4_walk;
 mod mpeg_audio_demuxer;
+mod ogg;
 mod opus;
 mod packet_times;
 mod places;
@@ -125,7 +126,12 @@ pub fn open(source: Arc<dyn DataSource>, tracks: Tracks) -> Result<Box<dyn Demux
         b"\x1a\x45\xdf\xa3" => Box::new(WebmDemuxer::open(bytes, start, tracks)?),
         b"RIFF" => Box::new(SymphoniaDemuxer::open(bytes, start, Format::Wav)?),
         b"fLaC" => Box::new(SymphoniaDemuxer::open(bytes, start, Format::Flac)?),
-        b"OggS" => Box::new(SymphoniaDemuxer::open(bytes, start, Format::Ogg)?),
+        b"OggS" => {
+            if tracks == Tracks::SoundAndPictures && ogg::has_pictures(&mut bytes, start)? {
+                return Err(Error::NotSupported);
+            }
+            Box::new(SymphoniaDemuxer::open(bytes, start, Format::Ogg)?)
+        }
         // It has nothing to know one by: whether it is one shows as its first
         // frames are looked for.
         _ => Box::new(MpegAudioDemuxer::open(bytes, start)?),

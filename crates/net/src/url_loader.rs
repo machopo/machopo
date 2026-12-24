@@ -1323,15 +1323,20 @@ fn accept_for(destination: RequestDestination) -> Accept {
         }
         RequestDestination::Font
         | RequestDestination::Audio
+        | RequestDestination::Video
         | RequestDestination::Script
         | RequestDestination::Worker
         | RequestDestination::SharedWorker
         | RequestDestination::Report
         | RequestDestination::Empty => "*/*",
     };
-    // Compressed, how long a sound file is wouldn't be known, nor where to
+    // Compressed, how long a media file is wouldn't be known, nor where to
     // seek in it (Chromium's `ResourceMultiBufferDataProvider`).
-    let codings = if destination == RequestDestination::Audio {
+    let is_media = matches!(
+        destination,
+        RequestDestination::Audio | RequestDestination::Video
+    );
+    let codings = if is_media {
         content_encoding::IDENTITY
     } else {
         content_encoding::ACCEPT_ENCODING
@@ -1489,6 +1494,7 @@ fn maybe_upgrade_redirect_url(
     let mc2_kind = match request.destination {
         RequestDestination::Image => Some(site::mixed_content::ResourceKind::Image),
         RequestDestination::Audio => Some(site::mixed_content::ResourceKind::Audio),
+        RequestDestination::Video => Some(site::mixed_content::ResourceKind::Video),
         _ => None,
     };
     let by_mc2 = mc2_kind.is_some_and(|kind| {
@@ -1671,5 +1677,6 @@ mod tests {
         );
         assert_eq!(accept_for(RequestDestination::Script), "*/*");
         assert_eq!(accept_for(RequestDestination::Audio), "*/*");
+        assert_eq!(accept_for(RequestDestination::Video), "*/*");
     }
 }

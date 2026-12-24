@@ -815,7 +815,10 @@ fn a_lazy_image_waits_for_its_lazy_load() {
         let window = cx.window_of(document).unwrap();
         let observers = cx.window_intersection_observers(window);
         assert_eq!(observers.len(), 1);
-        assert!(cx.is_lazy_load_observer(observers[0]));
+        assert_eq!(
+            cx.intersection_observer_options(observers[0]).purpose,
+            dom::IntersectionObserverPurpose::LazyLoad
+        );
         assert_eq!(cx.intersection_observations(observers[0]).len(), 1);
         // The same `src` again: it still waits.
         cx.set_attribute(element, "src", "a.png");

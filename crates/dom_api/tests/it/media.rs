@@ -88,8 +88,8 @@ impl MediaPlayer for Player {
 pub(crate) struct Page {
     pub(crate) window: Persistent<dom::Window>,
     frame: FrameId,
-    /// An `<audio>` in the body, which logs what `EVENTS` fire at it (and
-    /// at its `<source>`s).
+    /// An `<audio>` in the body, or what else it is asked for, which logs what
+    /// `EVENTS` fire at it (and at its `<source>`s).
     pub(crate) audio: Rc<NodeRoot>,
     asked: Rc<RefCell<Asked>>,
     pub(crate) dom: TestDom,
@@ -111,7 +111,12 @@ const EVENTS: &[&str] = &[
 
 /// A page at `https://example.test/dir/page`, 800 by 600.
 pub(crate) fn media_page() -> Page {
-    let (mut dom, nodes, _) = page(false, &["audio"]);
+    page_of("audio")
+}
+
+/// The same with a `name` in it.
+fn page_of(name: &'static str) -> Page {
+    let (mut dom, nodes, _) = page(false, &[name]);
     dom.0.borrow_mut().set_autoplay_without_gesture(true);
     let (document, audio) = (nodes[0].clone(), nodes[3].clone());
     let (window, frame) = dom.mutate(|cx| {
@@ -199,7 +204,7 @@ impl Page {
             .map(|call| {
                 assert!(call.trusted && !call.bubbles && !call.cancelable);
                 match &*call.target {
-                    "AUDIO" => call.event_type,
+                    "AUDIO" | "VIDEO" => call.event_type,
                     target => format!("{} at {target}", call.event_type),
                 }
             })
@@ -716,6 +721,49 @@ fn preload_as_it_is_read() {
     }
 }
 
+/// The one observer of the document's videos that play as long as they are seen: its
+/// task plays and pauses them, as it is by then, and calls no script.
+#[test]
+fn a_muted_video_plays_as_its_observer_sees_it() {
+    let mut page = page_of("video");
+    page.dom.0.borrow_mut().set_autoplay_without_gesture(false);
+    for (name, value) in [("autoplay", ""), ("muted", ""), ("src", "a.mp4")] {
+        page.attribute(name, value);
+    }
+    page.update();
+    page.all_there();
+    page.run(1.0);
+    let mut seen = |all: &[bool]| {
+        page.dom.mutate(|cx| {
+            let window = page.window.get(cx.gc);
+            let observers = cx.window_intersection_observers(window);
+            assert_eq!(observers.len(), 1);
+            let rect = Some(gfx::RectF::new(0.0, 0.0, 10.0, 10.0));
+            for seen in all {
+                let computed = [dom_api::ComputedIntersection {
+                    observer: observers[0],
+                    target: page.audio.get(cx.gc),
+                    target_rect: rect,
+                    intersection_rect: rect.filter(|_| *seen),
+                    root_bounds: rect,
+                    is_visible: false,
+                }];
+                let cx = dom_api::ApiCx::new(cx);
+                dom_api::update_intersections(&cx, window, &computed, 1.0);
+            }
+        });
+        with_host(&page.dom, |host| {
+            dom_api::notify_intersection_observers(host, &page.window);
+        });
+        assert!(page.dom.1.intersection_log.borrow().is_empty());
+        page.run(2.0)
+    };
+    assert_eq!(seen(&[false]), [""; 0]);
+    assert_eq!(seen(&[true]), ["play", "playing"]);
+    assert_eq!(seen(&[false, true]), [""; 0], "it was for a moment");
+    assert_eq!(seen(&[false]), ["timeupdate", "pause"]);
+}
+
 #[test]
 fn can_play_type() {
     let mut page = media_page();
@@ -739,6 +787,9 @@ fn can_play_type() {
         ("audio/mp4", "maybe"),
         ("audio/mp4; codecs=\"mp4a.40.2\"", "probably"),
         ("audio/mp4; codecs=\"mp4a.40\"", "maybe"),
+        ("video/mp4", "maybe"),
+        ("video/mp4; codecs=\"avc1.42E01E, mp4a.40.2\"", "probably"),
+        ("video/mp4; codecs=\"hvc1.1.6.L93.B0\"", ""),
         ("application/octet-stream", ""),
         ("audio", ""),
         ("", ""),

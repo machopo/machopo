@@ -2,6 +2,7 @@
 //! `media::H264Parser`).
 
 use crate::fields::Fields;
+use crate::mime::CanPlay;
 
 /// The profiles that say of what kind their samples are. In the others there is
 /// only one: 4:2:0 of 8 bits.
@@ -43,6 +44,49 @@ fn says_so(record: &[u8]) -> Option<bool> {
     }
     // How many bits more than 8 the brightness has, and the colors.
     Some(bits.number()? == 0 && bits.number()? == 0)
+}
+
+/// Whether H.264 that a type's `codecs` parameter calls `codec` can be played
+/// (Chromium's `ParseAVCCodecId`): `avc1.` or `avc3.`, then its profile, which
+/// limits it keeps and its level, each in two hexadecimal digits.
+pub(crate) fn can_play(codec: &str) -> CanPlay {
+    let named = codec.strip_prefix("avc1").or(codec.strip_prefix("avc3"));
+    let said = match named {
+        // It doesn't say which kind.
+        Some("") => return CanPlay::Maybe,
+        Some(said) => said.strip_prefix('.'),
+        None => None,
+    };
+    let said = said.filter(|said| said.len() == 6);
+    let Some(said) = said.and_then(|said| u32::from_str_radix(said, 16).ok()) else {
+        return CanPlay::No;
+    };
+    let [_, profile, limits, level] = said.to_be_bytes();
+    // Those two are for later.
+    if limits & 0b11 != 0 {
+        return CanPlay::No;
+    }
+    // Those of the Baseline, the Main and the Extended profile.
+    let (baseline, main, extended) = (0x80, 0x40, 0x20);
+    let profile = match profile {
+        66 | 77 => CanPlay::Probably,
+        83 | 86 | 88 | 100 | 110 | 118 | 122 | 128 | 244 if limits & (baseline | main) != 0 => {
+            CanPlay::Probably
+        }
+        100 | 110 | 122 | 244 if limits & extended != 0 => CanPlay::Maybe,
+        100 => CanPlay::Probably,
+        // Such as few make, or of which more than this is needed for all of it.
+        83 | 86 | 88 | 118 | 128 => CanPlay::Maybe,
+        // Of more bits or colors than are decoded, or none that there is.
+        _ => CanPlay::No,
+    };
+    let is_level = matches!(level, 10..=13 | 20..=22 | 30..=32 | 40..=42 | 50..=52 | 60..=62);
+    let level = if is_level {
+        CanPlay::Probably
+    } else {
+        CanPlay::Maybe
+    };
+    profile.min(level)
 }
 
 /// Whether other pictures are made from that of `packet`, as its first slice says
@@ -131,6 +175,55 @@ mod tests {
         record[0] = 2;
         assert!(!is_supported(&record));
         assert!(!is_supported(&[]));
+    }
+
+    #[test]
+    fn what_a_types_parameter_names() {
+        use CanPlay::{Maybe, No, Probably};
+
+        for (codec, expected) in [
+            ("avc1.42E01E", Probably),
+            ("avc3.42e01e", Probably),
+            ("avc1.4D401F", Probably),
+            ("avc1.640028", Probably),
+            // As good as the lesser one whose limits it keeps.
+            ("avc1.58A01E", Probably),
+            ("avc1.6E401E", Probably),
+            ("avc1.F4801E", Probably),
+            ("avc1.64201E", Maybe),
+            ("avc1.7A201E", Maybe),
+            // Extended, and those with more than one picture in each.
+            ("avc1.58001E", Maybe),
+            ("avc1.53001E", Maybe),
+            ("avc1.56001E", Maybe),
+            ("avc1.76001E", Maybe),
+            ("avc1.80001E", Maybe),
+            // Of 10 bits, of 4:2:2, of 4:4:4.
+            ("avc1.6E001E", No),
+            ("avc1.7A001E", No),
+            ("avc1.F4001E", No),
+            // No such profile, limits or level.
+            ("avc1.43E01E", No),
+            ("avc1.42E11E", No),
+            ("avc1.42E21E", No),
+            ("avc1.42E00E", Maybe),
+            ("avc1.42E03F", Maybe),
+            ("avc1.42E03E", Probably),
+            ("avc1", Maybe),
+            ("avc3", Maybe),
+            ("avc1.", No),
+            ("avc1.42E0", No),
+            ("avc1.42E01E1", No),
+            ("avc1.0042E01E", No),
+            ("avc1.+2E01E", No),
+            ("avc1.66.30", No),
+            ("avc142E01E1", No),
+            ("avc2.42E01E", No),
+            ("AVC1.42E01E", No),
+            ("", No),
+        ] {
+            assert_eq!(can_play(codec), expected, "{codec}");
+        }
     }
 
     /// A record with a set of `profile` whose numbers are `bits`.

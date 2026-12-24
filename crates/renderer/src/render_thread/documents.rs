@@ -7812,11 +7812,16 @@ impl dom_api::LoadSink for RendererLoadSink {
             return None;
         }
         let request_origin = request_origin?;
-        let mut request = ResourceRequest::try_new(&load.url, RequestDestination::Audio).ok()?;
+        let destination = if load.is_video {
+            RequestDestination::Video
+        } else {
+            RequestDestination::Audio
+        };
+        let mut request = ResourceRequest::try_new(&load.url, destination).ok()?;
         request.initiator = Some(request_origin.to_owned());
         request.referrer = crate::loader::sanitize_referrer_for_request(
             origin.referrer.as_deref(),
-            RequestDestination::Audio,
+            destination,
             Some(request_origin),
         );
         request.referrer_policy = origin.referrer_policy;
@@ -8738,20 +8743,23 @@ mod tests {
             is_video: false,
         };
         let from = Some("https://a.example");
-        for (cors, mode, credentials) in [
-            (None, RequestMode::NoCors, CredentialsMode::Include),
+        for (is_video, cors, mode, credentials) in [
+            (false, None, RequestMode::NoCors, CredentialsMode::Include),
             (
+                true,
                 Some(dom::ScriptCors::Anonymous),
                 RequestMode::Cors,
                 CredentialsMode::SameOrigin,
             ),
             (
+                false,
                 Some(dom::ScriptCors::UseCredentials),
                 RequestMode::Cors,
                 CredentialsMode::Include,
             ),
         ] {
             load.cors = cors;
+            load.is_video = is_video;
             let player = sink.create_media_player(FrameId(0), &load, from, &origin);
             let sent = browser_rx.try_recv().unwrap().msg;
             let RendererHostMsg::FetchResource {
@@ -8764,7 +8772,18 @@ mod tests {
                 panic!("{sent:?}");
             };
             assert_eq!(request.url.as_str(), "https://b.example/a.mp3");
-            assert_eq!(request.destination, RequestDestination::Audio);
+            let (destination, kind) = if is_video {
+                (
+                    RequestDestination::Video,
+                    site::mixed_content::ResourceKind::Video,
+                )
+            } else {
+                (
+                    RequestDestination::Audio,
+                    site::mixed_content::ResourceKind::Audio,
+                )
+            };
+            assert_eq!(request.destination, destination);
             assert_eq!((request.mode, request.credentials), (mode, credentials));
             assert_eq!(request.initiator.as_deref(), from);
             let referrer = request.referrer.as_ref().unwrap();
@@ -8778,8 +8797,9 @@ mod tests {
                 request_urls.failure(request_id),
                 Some(RendererMsg::ResourceComplete { .. })
             ));
-            assert!(media_players.of(request_id).is_some());
-            drop(player);
+            let its_player = media_players.of(request_id).unwrap();
+            assert_eq!(its_player.resource_kind(), kind);
+            drop((player, its_player));
             assert!(media_players.of(request_id).is_none());
             assert!(matches!(
                 browser_rx.try_recv().unwrap().msg,

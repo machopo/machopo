@@ -670,6 +670,290 @@ fn in_a_window_just_opened() {
     assert_eq!(page.play(1), Err(PlayError::NotAllowed));
 }
 
+/// A `<video>` of a tab whose user has done nothing yet, with `attributes`: all of its
+/// file is there. And its frame, its player, and what that was told.
+fn video_in_a_tab(attributes: &[(&str, &str)]) -> (Page, u64, u64, Rc<Told>) {
+    let mut page = page_with("video", attributes);
+    page.on(|cx, element| cx.set_attribute(element, "src", "a.mp4"));
+    let frame = in_a_tab(&mut page);
+    let (player, told) = page.player();
+    page.all_there(player, 4.0);
+    page.tasks();
+    log(&told);
+    (page, frame, player, told)
+}
+
+impl Page {
+    fn paused(&mut self) -> bool {
+        self.on(|cx, element| cx.media_paused(element))
+    }
+
+    /// Whether it is told when it is seen on this page.
+    fn is_watched(&mut self) -> bool {
+        self.dom.mutate(|cx| {
+            let window = cx.window_of(self.document.get(cx.gc)).unwrap();
+            let observers = cx.window_intersection_observers(window);
+            observers.into_iter().any(|observer| {
+                let purpose = cx.intersection_observer_options(observer).purpose;
+                assert_eq!(purpose, dom::IntersectionObserverPurpose::Autoplay);
+                let observed = cx.intersection_observations(observer);
+                assert!(observed.len() < 2);
+                !observed.is_empty()
+            })
+        })
+    }
+
+    fn seen(&mut self, seen: bool) {
+        self.on(|cx, element| cx.media_seen(element, seen));
+    }
+
+    fn acted(&mut self, frame: u64, acted: bool) {
+        self.on(|cx, _| cx.set_frame_user_activated(cx.frame(frame).unwrap(), acted));
+    }
+}
+
+const MUTED_AUTOPLAY: &[(&str, &str)] = &[("autoplay", ""), ("muted", "")];
+
+/// Nobody hears it: it plays by `autoplay` though the user has done nothing, as long as
+/// it is seen, and goes on where it was.
+#[test]
+fn a_muted_video_plays_while_it_is_seen() {
+    let (mut page, _, _, told) = video_in_a_tab(MUTED_AUTOPLAY);
+    assert!(page.paused() && page.is_watched());
+    page.seen(false);
+    assert_eq!(page.tasks(), [""; 0], "it hasn't played");
+    page.seen(true);
+    assert!(!page.paused());
+    assert_eq!(page.tasks(), ["play", "playing"]);
+    assert_eq!(log(&told), ["play"]);
+    // As it does already.
+    page.seen(true);
+    assert_eq!(page.tasks(), [""; 0]);
+    told.position.set(1.5);
+    page.seen(false);
+    assert!(page.paused() && page.is_watched());
+    assert_eq!(page.tasks(), ["timeupdate", "pause"]);
+    assert_eq!(log(&told), ["pause"]);
+    page.seen(true);
+    assert_eq!(page.tasks(), ["play", "playing"]);
+    assert_eq!(log(&told), ["play"]);
+    assert_eq!(page.position(), 1.5);
+}
+
+/// It waits to be seen whatever the user has done; not if everything may play, nor
+/// does what is heard, or has no pictures.
+#[test]
+fn what_waits_to_be_seen() {
+    let (mut page, _, _, _) = video_in_a_tab(MUTED_AUTOPLAY);
+    page.dom.mutate(|cx| {
+        let window = cx.window_of(page.document.get(cx.gc)).unwrap();
+        let observers = cx.window_intersection_observers(window);
+        assert_eq!(observers.len(), 1);
+        let options = cx.intersection_observer_options(observers[0]);
+        let none = [gfx::MarginLength::Px(0.0); 4];
+        assert_eq!((options.root_margin, options.scroll_margin), (none, none));
+    });
+
+    let try_it = |name: &str, attributes: &[(&str, &str)], acted: bool, all_may: bool| {
+        let mut page = page_with(name, attributes);
+        page.on(|cx, element| cx.set_attribute(element, "src", "a.mp4"));
+        page.dom.set_autoplay_without_gesture(all_may);
+        let frame = in_a_tab(&mut page);
+        page.acted(frame, acted);
+        let (player, _) = page.player();
+        page.all_there(player, 4.0);
+        (page.is_watched(), !page.paused())
+    };
+    let (waits, plays, neither) = ((true, false), (false, true), (false, false));
+    assert_eq!(try_it("video", MUTED_AUTOPLAY, false, false), waits);
+    assert_eq!(try_it("video", MUTED_AUTOPLAY, true, false), waits);
+    assert_eq!(try_it("video", MUTED_AUTOPLAY, false, true), plays);
+    assert_eq!(try_it("video", &[("autoplay", "")], false, false), neither);
+    assert_eq!(try_it("video", &[("autoplay", "")], true, false), plays);
+    assert_eq!(try_it("video", &[("muted", "")], true, false), neither);
+    assert_eq!(try_it("audio", MUTED_AUTOPLAY, false, false), neither);
+    assert_eq!(try_it("audio", MUTED_AUTOPLAY, true, false), plays);
+}
+
+/// Once its page has let go of it, it is paused for good.
+#[test]
+fn a_muted_video_that_was_taken_out() {
+    let (mut page, _, _, _) = video_in_a_tab(MUTED_AUTOPLAY);
+    fn put_in<'gc>(cx: &Cx<'_, 'gc>, element: NodeRef<'gc>) {
+        cx.append_child(cx.document_of(element), element).unwrap();
+    }
+    page.on(put_in);
+    page.seen(true);
+    assert!(!page.paused());
+    page.on(|cx, element| cx.remove(element));
+    page.update();
+    assert!(page.paused());
+    page.seen(false);
+    page.on(put_in);
+    page.seen(true);
+    assert!(page.paused());
+}
+
+/// The console says what it is whose file is asked for by `https:` instead.
+#[test]
+fn what_is_upgraded() {
+    for (name, called) in [
+        ("audio", "insecure audio file"),
+        ("video", "insecure video"),
+    ] {
+        let mut page = page_with(name, &[("src", "http://b.test/a.mp4")]);
+        page.on(|cx, element| {
+            cx.set_document_prohibits_mixed_security_contexts(cx.document_of(element), true);
+        });
+        assert_eq!(page.update()[0].url, "https://b.test/a.mp4");
+        let notes = page.dom.take_console_notes();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].text.contains(called), "{}", notes[0].text);
+    }
+}
+
+/// Script may play it too, wherever it is, and has the last word.
+#[test]
+fn a_muted_video_does_what_script_says() {
+    let (mut page, _, _, _) = video_in_a_tab(MUTED_AUTOPLAY);
+    assert_eq!(page.play(1), Ok(()));
+    assert!(!page.paused() && !page.is_watched());
+    // Said before that.
+    page.seen(false);
+    assert!(!page.paused());
+
+    let (mut page, _, _, _) = video_in_a_tab(MUTED_AUTOPLAY);
+    page.on(|cx, element| cx.pause_media(element));
+    assert!(!page.is_watched());
+    page.seen(true);
+    assert!(page.paused());
+
+    let (mut page, _, _, _) = video_in_a_tab(MUTED_AUTOPLAY);
+    page.on(|cx, element| cx.load_media(element));
+    assert!(!page.is_watched());
+
+    let (mut page, frame, _, _) = video_in_a_tab(MUTED_AUTOPLAY);
+    page.seen(true);
+    page.acted(frame, true);
+    page.on(|cx, element| cx.set_media_muted(element, false));
+    page.seen(false);
+    assert!(!page.paused(), "it is heard");
+
+    // Its document knows no more of it as it is another's.
+    let (mut page, _, _, _) = video_in_a_tab(MUTED_AUTOPLAY);
+    page.on(|cx, element| {
+        let other = window_document(cx);
+        cx.adopt_node(element, other);
+    });
+    assert!(!page.is_watched());
+
+    // It plays by itself no more, nor stops.
+    let (mut page, _, _, _) = video_in_a_tab(MUTED_AUTOPLAY);
+    page.on(|cx, element| cx.remove_attribute(element, "autoplay"));
+    page.seen(true);
+    assert!(page.paused());
+    page.on(|cx, element| cx.set_attribute(element, "autoplay", ""));
+    page.seen(true);
+    page.on(|cx, element| cx.remove_attribute(element, "autoplay"));
+    page.seen(false);
+    assert!(!page.paused());
+
+    // Volume 0 is as good; and sound isn't let play by it.
+    for (name, expected) in [("video", Ok(())), ("audio", Err(PlayError::NotAllowed))] {
+        let mut page = page_with(name, &[("src", "a.mp4")]);
+        in_a_tab(&mut page);
+        assert_eq!(page.play(1), Err(PlayError::NotAllowed));
+        page.on(|cx, element| cx.set_media_volume(element, 0.0));
+        assert_eq!(page.play(1), expected);
+    }
+}
+
+/// One that plays as nobody hears it is paused as it is to be heard, if the user has
+/// done nothing by then.
+#[test]
+fn a_muted_video_isnt_heard_before_the_user_acts() {
+    const NOTE: &str = "Unmuting failed and the element was paused instead because the user \
+                        didn't interact with the document before. https://goo.gl/xX8pDD";
+    let notes = |page: &Page| {
+        let notes = page.dom.take_console_notes().into_iter();
+        notes.map(|note| note.text).collect::<Vec<_>>()
+    };
+    fn unmute<'gc>(cx: &Cx<'_, 'gc>, element: NodeRef<'gc>) {
+        cx.set_media_muted(element, false);
+    }
+
+    let (mut page, _, _, told) = video_in_a_tab(MUTED_AUTOPLAY);
+    page.seen(true);
+    page.tasks();
+    log(&told);
+    // It still isn't heard, but script has taken over.
+    page.on(|cx, element| cx.set_media_volume(element, 0.5));
+    assert!(!page.paused() && !page.is_watched());
+    page.on(unmute);
+    assert!(page.paused());
+    assert_eq!(notes(&page), [NOTE]);
+    assert_eq!(
+        page.tasks(),
+        ["volumechange", "volumechange", "timeupdate", "pause"]
+    );
+    assert_eq!(log(&told), ["volume 0", "pause", "volume 0.5"]);
+    // As it doesn't play, there is nothing to stop.
+    page.on(|cx, element| cx.set_media_muted(element, true));
+    page.on(unmute);
+    assert_eq!(notes(&page), [""; 0]);
+
+    // Without its attribute, which tells no one.
+    let (mut page, _, _, told) = video_in_a_tab(MUTED_AUTOPLAY);
+    page.seen(true);
+    page.tasks();
+    log(&told);
+    page.on(|cx, element| cx.remove_attribute(element, "muted"));
+    assert!(page.paused());
+    assert_eq!(notes(&page), [NOTE]);
+    assert_eq!(page.tasks(), ["timeupdate", "pause"]);
+    assert_eq!(log(&told), ["pause", "volume 1"]);
+    page.on(|cx, element| {
+        cx.set_attribute(element, "muted", "");
+        cx.set_media_muted(element, true);
+    });
+    assert_eq!(page.play(1), Ok(()));
+    page.on(|cx, element| cx.remove_attribute(element, "muted"));
+    assert!(!page.paused(), "script said that it is muted");
+
+    // By its volume; and louder is no other than heard.
+    let (mut page, frame, _, _) = video_in_a_tab(&[]);
+    page.on(|cx, element| cx.set_media_volume(element, 0.0));
+    assert_eq!(page.play(1), Ok(()));
+    page.on(|cx, element| cx.set_media_volume(element, 0.5));
+    assert!(page.paused());
+    assert_eq!(notes(&page), [NOTE]);
+    page.acted(frame, true);
+    assert_eq!(page.play(2), Ok(()));
+    page.acted(frame, false);
+    page.on(|cx, element| cx.set_media_volume(element, 1.0));
+    assert!(!page.paused());
+    page.acted(frame, true);
+    page.on(|cx, element| cx.set_media_volume(element, 0.0));
+    page.on(|cx, element| cx.set_media_volume(element, 1.0));
+    assert!(!page.paused());
+    assert_eq!(notes(&page), [""; 0]);
+}
+
+/// Seen again after its end, it doesn't play again.
+#[test]
+fn a_muted_video_plays_once() {
+    let (mut page, _, player, told) = video_in_a_tab(MUTED_AUTOPLAY);
+    page.seen(true);
+    told.position.set(4.0);
+    page.tell(player, MediaPlayerEvent::Ended);
+    assert!(page.paused());
+    page.tasks();
+    page.seen(false);
+    page.seen(true);
+    assert!(page.paused());
+    assert_eq!(page.tasks(), [""; 0]);
+}
+
 /// That it isn't allowed is said first; not of one that plays.
 #[test]
 fn what_play_says_when_not_allowed() {

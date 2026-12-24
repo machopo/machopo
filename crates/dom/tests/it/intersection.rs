@@ -5,14 +5,15 @@
 //! observers waiting for the task.
 
 use dom::{
-    Dom, IntersectionEntryValues, IntersectionObserverOptions, IntersectionObserverRoot, NodeRoot,
-    QualName,
+    Dom, IntersectionEntryValues, IntersectionObserverOptions, IntersectionObserverPurpose,
+    IntersectionObserverRoot, NodeRoot, QualName,
 };
 use elise::Persistent;
 use gfx::{MarginLength, RectF};
 
 fn options() -> IntersectionObserverOptions {
     IntersectionObserverOptions {
+        purpose: IntersectionObserverPurpose::Script,
         root_margin: [MarginLength::Px(0.0); 4],
         scroll_margin: [MarginLength::Px(0.0); 4],
         thresholds: vec![0.0],

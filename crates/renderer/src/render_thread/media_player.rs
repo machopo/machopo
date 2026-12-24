@@ -34,6 +34,7 @@ use protocol::control_channel::BrowserSender;
 use protocol::network::{ResourceRequest, ResponseHead, ResponseTainting};
 use protocol::viz::VideoStreamId;
 use protocol::{BoundedUrl, LocalFrameToken};
+use site::mixed_content::ResourceKind;
 
 use crate::compositing::ShownVideo;
 use crate::loader::RequestUrls;
@@ -294,6 +295,15 @@ impl ElementPlayer {
         let file = self.file.borrow();
         let url = file.as_ref().map(|file| &file.url);
         url.unwrap_or(&self.request.request.url).as_str().to_owned()
+    }
+
+    /// What its file is, for the page's console.
+    pub(super) fn resource_kind(&self) -> ResourceKind {
+        if self.is_video {
+            ResourceKind::Video
+        } else {
+            ResourceKind::Audio
+        }
     }
 
     /// Whether its last request may be redirected to `url`. The first may be led

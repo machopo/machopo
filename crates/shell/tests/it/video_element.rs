@@ -12,14 +12,19 @@ const SIZE: gfx::Size = gfx::Size::new(200, 100);
 /// Four colors, held sideways: 64 by 96 as it is shown.
 const TURNED: &str = "../../tests/reftests/video/resources/quadrants-turned.mp4";
 
-/// `body` on a page of `test`'s, beside the file as `turned.mp4`, as it is once loaded.
+/// `body` on a page of `test`'s, as it is once loaded. The file is beside it as
+/// `turned.mp4`, and as `unknown.mp4` with pictures that nobody has heard of.
 fn render(test: &str, body: &str) -> Frame {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("shell-video-element")
         .join(test);
     std::fs::create_dir_all(&dir).unwrap();
     let video = Path::new(env!("CARGO_MANIFEST_DIR")).join(TURNED);
-    std::fs::copy(video, dir.join("turned.mp4")).unwrap();
+    let mut video = std::fs::read(video).unwrap();
+    std::fs::write(dir.join("turned.mp4"), &video).unwrap();
+    let kind = video.windows(4).rposition(|at| at == b"avc1").unwrap();
+    video[kind] = b'x';
+    std::fs::write(dir.join("unknown.mp4"), &video).unwrap();
     let page = dir.join("index.html");
     let html = format!(
         "<!doctype html>
@@ -106,4 +111,35 @@ fn a_video_changes_before_its_page_is_loaded() {
     );
     server.join().unwrap();
     assert_drawn(&frame, [128, 128, 128]);
+}
+
+/// One whose pictures can't be decoded isn't played at all: there may be another.
+#[test]
+fn a_video_has_another_source() {
+    let frame = render(
+        "sources",
+        "<video><source src=unknown.mp4><source src=turned.mp4></video>",
+    );
+    assert_drawn(&frame, [128, 128, 128]);
+}
+
+/// The user has done nothing on the page.
+#[test]
+fn a_muted_video_plays_by_itself_where_it_is_seen() {
+    let frame = render(
+        "muted",
+        "<video muted autoplay src=turned.mp4></video>
+         <video muted autoplay src=turned.mp4 style='position: absolute; top: 1000px'></video>
+         <script>
+           const root = document.documentElement;
+           root.className = 'reftest-wait';
+           const [seen, unseen] = document.querySelectorAll('video');
+           seen.onended = () => {
+             const waits = unseen.readyState == 4 && unseen.paused && unseen.played.length == 0;
+             document.body.style.background = waits ? 'black' : 'red';
+             requestAnimationFrame(() => root.className = '');
+           };
+         </script>",
+    );
+    assert_drawn(&frame, [0, 0, 0]);
 }

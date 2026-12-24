@@ -5,8 +5,9 @@
 //! (`notify_intersection_observers`).
 
 use dom::{
-    IntersectionEntryValues, IntersectionObserver, IntersectionObserverEntry,
-    IntersectionObserverOptions, IntersectionObserverRoot, NodeKind, NodeRef, Window,
+    Cx, IntersectionEntryValues, IntersectionObserver, IntersectionObserverEntry,
+    IntersectionObserverOptions, IntersectionObserverPurpose, IntersectionObserverRoot, NodeKind,
+    NodeRef, Window,
 };
 use elise::{Gc, Persistent};
 use gfx::RectF;
@@ -78,6 +79,7 @@ pub(crate) fn construct<'gc, O: OpFront>(
         window,
         root,
         IntersectionObserverOptions {
+            purpose: IntersectionObserverPurpose::Script,
             root_margin,
             scroll_margin,
             thresholds,
@@ -417,22 +419,17 @@ pub fn notify_intersection_observers<H: ScriptHost>(host: &mut H, window: &Persi
             .collect()
     });
     for observer in observers {
-        // A document's lazy load observer: its targets that intersect
-        // resume their loads (Blink's `LazyLoadImageObserver::
-        // LoadIfNearViewport`), no script called.
-        let lazy_load = host.mutate(|cx| {
+        // The engine's own call no script.
+        let is_scripts = host.mutate(|cx| {
             let observer = observer.get(cx.gc);
-            if !cx.is_lazy_load_observer(observer) {
-                return false;
+            match cx.intersection_observer_options(observer).purpose {
+                IntersectionObserverPurpose::Script => return true,
+                IntersectionObserverPurpose::LazyLoad => load_images(cx, observer),
+                IntersectionObserverPurpose::Autoplay => play_videos(cx, observer),
             }
-            for entry in cx.take_intersection_entries(observer) {
-                if cx.intersection_entry_values(entry).1 {
-                    cx.resume_lazy_image(cx.intersection_entry_target(entry));
-                }
-            }
-            true
+            false
         });
-        if lazy_load {
+        if !is_scripts {
             continue;
         }
         let entries: Vec<Persistent<IntersectionObserverEntry>> = host.mutate(|cx| {
@@ -445,5 +442,30 @@ pub fn notify_intersection_observers<H: ScriptHost>(host: &mut H, window: &Persi
             continue;
         }
         host.call_intersection_callback(&observer, &entries);
+    }
+}
+
+/// The images that came near resume their loads (Blink's
+/// `LazyLoadImageObserver::LoadIfNearViewport`).
+fn load_images<'gc>(cx: &Cx<'_, 'gc>, observer: Gc<'gc, IntersectionObserver>) {
+    for entry in cx.take_intersection_entries(observer) {
+        if cx.intersection_entry_values(entry).1 {
+            cx.resume_lazy_image(cx.intersection_entry_target(entry));
+        }
+    }
+}
+
+/// The videos that came to be seen play, and those that are no more pause (Blink's
+/// `AutoplayPolicy::OnIntersectionChangedForAutoplay`): as it is by now.
+fn play_videos<'gc>(cx: &Cx<'_, 'gc>, observer: Gc<'gc, IntersectionObserver>) {
+    let entries = cx.take_intersection_entries(observer);
+    for (at, entry) in entries.iter().enumerate() {
+        let target = cx.intersection_entry_target(*entry);
+        let is_later = |later: &Gc<'gc, IntersectionObserverEntry>| {
+            Gc::ptr_eq(cx.intersection_entry_target(*later), target)
+        };
+        if !entries.iter().skip(at).skip(1).any(is_later) {
+            cx.media_seen(target, cx.intersection_entry_values(*entry).1);
+        }
     }
 }

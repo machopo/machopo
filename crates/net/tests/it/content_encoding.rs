@@ -93,14 +93,14 @@ fn a_range_asks_for_no_coding() {
 }
 
 #[test]
-fn sound_asks_for_no_coding() {
-    let server = server(&[("/song", Route::ok("audio/mpeg", "la"))]);
-    load(ResourceRequest::try_new(server.url("/song"), RequestDestination::Audio).unwrap())
-        .unwrap();
-    assert_eq!(
-        server.requests()[0].header("accept-encoding"),
-        Some("identity")
-    );
+fn sound_and_pictures_ask_for_no_coding() {
+    let server = server(&[("/film", Route::ok("video/mp4", "la"))]);
+    for destination in [RequestDestination::Audio, RequestDestination::Video] {
+        load(ResourceRequest::try_new(server.url("/film"), destination).unwrap()).unwrap();
+        let requests = server.requests();
+        let coding = requests.last().unwrap().header("accept-encoding");
+        assert_eq!(coding, Some("identity"), "{destination:?}");
+    }
 }
 
 #[test]

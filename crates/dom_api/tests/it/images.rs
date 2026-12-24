@@ -236,35 +236,37 @@ fn the_lazy_load_observers_task_resumes_the_load() {
         &[("loading", "lazy"), ("src", "a.png")],
     );
     assert!(update(&mut dom).is_empty(), "it waits");
-    let window = dom.mutate(|cx| {
-        let window = cx.window_of(cx.document_of(img.get(cx.gc))).unwrap();
-        let observer = cx.window_intersection_observers(window)[0];
-        let target = img.get(cx.gc);
-        let rect = Some(gfx::RectF::new(0.0, 0.0, 10.0, 10.0));
-        let computed = [dom_api::ComputedIntersection {
-            observer,
-            target,
-            target_rect: rect,
-            intersection_rect: rect,
-            root_bounds: rect,
-            is_visible: false,
-        }];
-        assert!(dom_api::update_intersections(
-            &dom_api::ApiCx::new(cx),
-            window,
-            &computed,
-            1.0
-        ));
-        elise::Persistent::new(cx.gc, window)
-    });
-    with_host(&dom, |host| {
-        dom_api::notify_intersection_observers(host, &window)
-    });
-    assert!(
-        dom.1.intersection_log.borrow().is_empty(),
-        "no script called"
-    );
-    assert_eq!(update(&mut dom), ["https://example.test/a.png"]);
+    for (is_near, loads) in [(false, &[][..]), (true, &["https://example.test/a.png"])] {
+        let window = dom.mutate(|cx| {
+            let window = cx.window_of(cx.document_of(img.get(cx.gc))).unwrap();
+            let observer = cx.window_intersection_observers(window)[0];
+            let target = img.get(cx.gc);
+            let rect = Some(gfx::RectF::new(0.0, 0.0, 10.0, 10.0));
+            let computed = [dom_api::ComputedIntersection {
+                observer,
+                target,
+                target_rect: rect,
+                intersection_rect: rect.filter(|_| is_near),
+                root_bounds: rect,
+                is_visible: false,
+            }];
+            assert!(dom_api::update_intersections(
+                &dom_api::ApiCx::new(cx),
+                window,
+                &computed,
+                1.0
+            ));
+            elise::Persistent::new(cx.gc, window)
+        });
+        with_host(&dom, |host| {
+            dom_api::notify_intersection_observers(host, &window)
+        });
+        assert!(
+            dom.1.intersection_log.borrow().is_empty(),
+            "no script called"
+        );
+        assert_eq!(update(&mut dom), loads);
+    }
 }
 
 /// `sizes="auto"` where the element allows auto-sizes (lazy): its content

@@ -7,7 +7,10 @@
 
 use std::rc::Rc;
 
-use dom::{IntersectionObserver, IntersectionObserverOptions, NodeRoot, QualName, Window};
+use dom::{
+    IntersectionObserver, IntersectionObserverOptions, IntersectionObserverPurpose, NodeRoot,
+    QualName, Window,
+};
 use dom_api::{ApiCx, ComputedIntersection};
 use elise::Persistent;
 use gfx::MarginLength;
@@ -61,6 +64,7 @@ impl Page {
                 window.get(cx.gc),
                 None,
                 IntersectionObserverOptions {
+                    purpose: IntersectionObserverPurpose::Script,
                     root_margin: [MarginLength::Px(0.0); 4],
                     scroll_margin: [MarginLength::Px(0.0); 4],
                     thresholds: thresholds.to_vec(),
