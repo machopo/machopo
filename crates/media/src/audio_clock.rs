@@ -12,6 +12,8 @@ use ipc::TimeTicks;
 pub(crate) struct AudioTimeline {
     /// Each until the next begins.
     spans: VecDeque<Span>,
+    /// How many there ever were.
+    spans_begun: u64,
     /// How many frames there are.
     count: u64,
 }
@@ -45,6 +47,7 @@ impl AudioTimeline {
             last.speed == speed && off.abs() < 1e-3
         });
         if !goes_on {
+            self.spans_begun = self.spans_begun.wrapping_add(1);
             self.spans.push_back(Span {
                 frame: self.count,
                 position,
@@ -52,6 +55,11 @@ impl AudioTimeline {
             });
         }
         self.count = self.count.saturating_add(count);
+    }
+
+    /// Another number whenever what follows isn't what would have been thought.
+    pub(crate) fn spans_begun(&self) -> u64 {
+        self.spans_begun
     }
 
     /// Where in the track it is, `frame` frames having come out.
@@ -110,6 +118,21 @@ impl AudioClock {
             .map_or(frames, |until| frames.min(self::frames(until)))
     }
 
+    /// When `frame` begins to come out, if it does: a number that has parts of
+    /// frames.
+    pub(crate) fn time_at(&self, frame: f64) -> Option<TimeTicks> {
+        if self.until.is_some_and(|until| frame >= frames(until)) {
+            return None;
+        }
+        let after = frame - frames(self.frame);
+        let duration = duration_of(after.abs(), self.rate);
+        if after < 0.0 {
+            self.at.checked_sub(duration)
+        } else {
+            self.at.checked_add(duration)
+        }
+    }
+
     /// When `frame` has come out: a little later than it begins to. As soon as
     /// can be told, if that was before this clock's.
     pub(crate) fn time_of(&self, frame: u64) -> TimeTicks {
@@ -138,7 +161,9 @@ pub(crate) fn duration_of(count: f64, rate: u32) -> Duration {
 mod tests {
     use std::time::Duration;
 
-    use super::{AudioTimeline, duration_of};
+    use ipc::TimeTicks;
+
+    use super::{AudioClock, AudioTimeline, duration_of};
 
     #[test]
     fn a_duration_is_no_shorter_than_its_frames() {
@@ -158,7 +183,7 @@ mod tests {
         timeline.go_on(150.0, 2.0, 10);
         timeline.go_on(170.0, 2.0, 20);
         timeline.go_on(200.0, 0.5, 40);
-        assert_eq!(timeline.spans.len(), 3);
+        assert_eq!((timeline.spans.len(), timeline.spans_begun()), (3, 3));
         for (frame, position) in [
             // Before it began, too.
             (-1.0, 99.0),
@@ -205,5 +230,30 @@ mod tests {
         assert_eq!(timeline.position_at(1.0), None);
         timeline.go_on(7.0, 1.0, 1);
         assert_eq!(timeline.position_at(0.0), Some(7.0));
+        // Of all that there were.
+        assert_eq!(timeline.spans_begun(), 6);
+    }
+
+    #[test]
+    fn a_frame_comes_out_before_and_after_the_one_that_is_known() {
+        let at = TimeTicks::now();
+        let clock = AudioClock {
+            rate: 1_000,
+            frame: 500,
+            at,
+            until: Some(701),
+        };
+        let millis = Duration::from_millis;
+        assert_eq!(clock.time_at(500.0), Some(at));
+        assert_eq!(clock.time_at(700.0), at.checked_add(millis(200)));
+        assert_eq!(clock.time_at(400.0), at.checked_sub(millis(100)));
+        // Parts of frames count.
+        let half = Duration::from_micros(500);
+        assert_eq!(clock.time_at(500.5), at.checked_add(half));
+        assert_eq!(clock.time_at(499.5), at.checked_sub(half));
+        // It is told when one has come out, too, which is a frame later.
+        assert_eq!(Some(clock.time_of(699)), clock.time_at(700.0));
+        // What is after the last one doesn't.
+        assert!(clock.time_at(700.9).is_some() && clock.time_at(701.0).is_none());
     }
 }

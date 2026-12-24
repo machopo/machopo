@@ -21,7 +21,7 @@ pub(crate) const RECORD: &[u8] = b"\x01\x64\x00\x0c\xff\xe1\x00\x1a\x67\x64\x00\
     \xe9\x78\x44\xb2\x2c\xfd\xf8\xf8\x00";
 
 /// How many ticks of its clock a picture is shown for, and how long that is.
-const TICKS: u32 = 512;
+pub(crate) const TICKS: u32 = 512;
 const CLOCK: u32 = 12_800;
 const LONG: Duration = Duration::from_millis(40);
 
@@ -33,6 +33,24 @@ const GROUP: [usize; 9] = [0, 4, 2, 1, 3, 8, 6, 5, 7];
 /// As which of all the one is shown that is decoded as number `at`.
 pub(crate) fn shown(at: usize) -> usize {
     at - at % GROUP.len() + GROUP[at % GROUP.len()]
+}
+
+/// What a picture is coded as that is decoded as number `at`: a unit that says
+/// whether others are made from it, and has its number, so many times over.
+fn coded(at: usize, count: usize) -> Vec<u8> {
+    let head = match GROUP[at % GROUP.len()] {
+        0 => 0x65,
+        shown if shown % 2 == 0 => 0x41,
+        _ => 0x01,
+    };
+    let body = (at as u32).to_be_bytes().repeat(count);
+    let len = body.len() as u32 + 1;
+    [&len.to_be_bytes()[..], &[head], &body].concat()
+}
+
+/// Which it is.
+pub(crate) fn number(coded: &[u8]) -> usize {
+    u32::from_be_bytes(coded[5..9].try_into().unwrap()) as usize
 }
 
 /// How pictures are described, of `width` by `height`, with `inner` for the
@@ -68,7 +86,7 @@ impl Pictures {
         // Two later than they could be: so none is shown before it is decoded.
         let offset = |at| (shown(at) + 2 - at) as i32 * TICKS as i32;
         // Each is another one, and as long as no other near it.
-        let data = |at: usize| (at as u32).to_be_bytes().repeat(30 + at * 7 % 40);
+        let data = |at: usize| coded(at, 30 + at * 7 % 40);
         let size = (320, 240);
         Self {
             mp4: Mp4 {
@@ -249,8 +267,7 @@ fn apart(packets: Vec<Packet>) -> (Vec<AudioPacket>, Vec<VideoPacket>) {
 
 /// Which each is, and what of it is shown: it says more than the packets
 /// themselves would where they aren't the same.
-fn told(pictures: &[VideoPacket]) -> Vec<(u32, Option<Duration>, Duration, bool)> {
-    let number = |data: &[u8]| u32::from_be_bytes(data[..4].try_into().unwrap());
+fn told(pictures: &[VideoPacket]) -> Vec<(usize, Option<Duration>, Duration, bool)> {
     let one = |one: &VideoPacket| (number(&one.data), one.time, one.duration, one.is_key);
     pictures.iter().map(one).collect()
 }
@@ -344,6 +361,140 @@ fn tracks_that_are_far_apart_take_turns() {
         let order = movie.order();
         assert!(kinds.eq(order.iter().map(|(is_picture, _)| *is_picture)));
         assert!(apart(packets) == both, "{later}, {delay}");
+    }
+}
+
+/// From when on there may be more sound, and more pictures.
+type More = (Option<u64>, Option<Duration>);
+
+/// All that is left of it, each with what was said before it came; and what is after
+/// the last.
+fn rest_and_more(demuxer: &mut dyn Demuxer) -> (Vec<(Packet, More)>, More) {
+    let mut packets = Vec::new();
+    loop {
+        let more = (demuxer.audio_to(), demuxer.video_to());
+        match demuxer.next_packet().unwrap() {
+            Some(packet) => packets.push((packet, more)),
+            None => return (packets, (demuxer.audio_to(), demuxer.video_to())),
+        }
+    }
+}
+
+/// No picture of `packets` is from before what was said until it came.
+fn assert_none_is_earlier(what: &str, packets: &[(Packet, More)]) {
+    let mut first = Duration::MAX;
+    for (packet, (_, pictures_to)) in packets.iter().rev() {
+        if let Packet::Video(packet) = packet {
+            first = first.min(packet.time.unwrap_or(Duration::MAX));
+        }
+        let to = pictures_to.unwrap_or(Duration::MAX);
+        assert!(to <= first, "{what}: {to:?}, {first:?}");
+    }
+    assert!(first < Duration::MAX, "{what}: there is none");
+}
+
+/// Nothing comes later that is from before what it says.
+#[test]
+fn it_says_from_when_on_there_may_be_more() {
+    for (later, sound_starts, pictures_start, is_early) in [
+        (0, 0, 0, false),
+        (0, 0, 0, true),
+        (900, 0, 0, false),
+        (-900, 0, 3, false),
+        (0, 5, 0, false),
+    ] {
+        let what = format!("{later}, {sound_starts}, {pictures_start}, {is_early}");
+        let mut movie = Movie {
+            later,
+            ..Movie::new(99)
+        };
+        if is_early {
+            // Some are shown before they are decoded, by what the file says.
+            for offset in &mut movie.pictures.offsets {
+                *offset -= 2 * TICKS as i32;
+            }
+            movie.pictures.mp4.edits = vec![(0, 0)];
+        }
+        if sound_starts > 0 {
+            movie.sound.edits = vec![(sound_starts * CLOCK, -1), (99 * TICKS, 0)];
+        }
+        if pictures_start > 0 {
+            let edits = &mut movie.pictures.mp4.edits;
+            edits.insert(0, (pictures_start * CLOCK, -1));
+        }
+        let mut demuxer = open(jumps(movie.file(Index::First)));
+        let (packets, after) = rest_and_more(&mut *demuxer);
+        assert_eq!(after, (None, None), "{what}");
+        // How many there were by then.
+        let (mut sounds, mut pictures) = (0, 0_u32);
+        for (packet, (sound_to, pictures_to)) in packets {
+            let sound = u64::from(sound_starts * RATE) + sounds * BLOCK as u64;
+            let sound = (sounds < movie.sound.samples.len() as u64).then_some(sound);
+            assert_eq!(sound_to, sound, "{what}");
+            // One that is decoded two later may be shown next.
+            let picture = LONG * pictures.saturating_sub(2);
+            let picture = picture + Duration::from_secs(pictures_start.into());
+            let picture = (pictures < 99).then_some(picture);
+            assert_eq!(pictures_to, picture, "{what}");
+            match packet {
+                Packet::Audio(_) => sounds += 1,
+                Packet::Video(_) => pictures += 1,
+            }
+        }
+    }
+
+    // Though a part of them is left out in the middle of one, or comes again.
+    for (edits, count) in [
+        (
+            [(TICKS * 19 / 2, 2 * TICKS as i32), (0, 20 * TICKS as i32)],
+            10 + 81,
+        ),
+        (
+            [
+                (TICKS * 99, 2 * TICKS as i32),
+                (TICKS * 9, 2 * TICKS as i32),
+            ],
+            99 + 9,
+        ),
+    ] {
+        let what = format!("{edits:?}");
+        let mut movie = Movie::new(99);
+        movie.pictures.mp4.edits = edits.to_vec();
+        let mut demuxer = open(jumps(movie.file(Index::First)));
+        let (packets, after) = rest_and_more(&mut *demuxer);
+        assert_eq!(after, (None, None), "{what}");
+        assert_none_is_earlier(&what, &packets);
+        let (_, pictures) = apart(packets.into_iter().map(|(packet, _)| packet).collect());
+        let shown = pictures.iter().filter(|one| one.time.is_some());
+        assert_eq!(shown.count(), count, "{what}");
+    }
+
+    let movie = Movie::new(99);
+    for kind in kinds() {
+        let mut demuxer = open(jumps(movie.fragments(kind)));
+        for sought in [None, Some(100_000), Some(20_000)] {
+            let what = format!("{kind:?}, {sought:?}");
+            if let Some(to) = sought {
+                demuxer.seek(to).unwrap();
+            }
+            let (packets, after) = rest_and_more(&mut *demuxer);
+            assert_eq!(after, (None, None), "{what}");
+            let (mut sound, mut picture) = (u64::MAX, Duration::MAX);
+            for (packet, (sound_to, picture_to)) in packets.iter().rev() {
+                match packet {
+                    Packet::Audio(packet) => sound = sound.min(packet.start),
+                    Packet::Video(packet) => picture = picture.min(packet.time.unwrap()),
+                }
+                assert!(sound_to.unwrap_or(u64::MAX) <= sound, "{what}");
+                assert!(picture_to.unwrap_or(Duration::MAX) <= picture, "{what}");
+                // Nor is it much earlier: where a fragment starts may only be known
+                // once it is read.
+                let is_near = sound == u64::MAX || sound_to.unwrap() + 2_000 >= sound;
+                assert!(is_near, "{what}: {sound_to:?} {sound}");
+                let is_near = picture == Duration::MAX || picture_to.unwrap() + LONG * 5 >= picture;
+                assert!(is_near, "{what}: {picture_to:?} {picture:?}");
+            }
+        }
     }
 }
 
@@ -994,7 +1145,7 @@ fn how_long_the_pictures_are() {
     // One by one, the first tells nothing of the others.
     for at in 0..99 {
         if movie.pictures.keys.contains(&at) {
-            movie.pictures.mp4.samples[at].0 = (at as u32).to_be_bytes().repeat(8_000);
+            movie.pictures.mp4.samples[at].0 = coded(at, 8_000);
         }
     }
     guessed(jumps(movie.fragments(Kind { count: 1, ..KIND })), 0.3);
@@ -1024,7 +1175,7 @@ fn an_index_leads_to_a_picture() {
     let mut movie = Movie::new(1_800);
     for at in 0..1_800 {
         // As large as if they were of a real one.
-        movie.pictures.mp4.samples[at].0 = (at as u32).to_be_bytes().repeat(300);
+        movie.pictures.mp4.samples[at].0 = coded(at, 300);
     }
     let kind = |count, index| Kind {
         count,
@@ -1352,7 +1503,9 @@ fn pictures_may_come_long_before_the_first_sound() {
         file.in_order = later > -1_000;
         let mut demuxer = open(file);
         assert_eq!(demuxer.sound().config, mp3.sound().config);
-        let packets = rest(&mut *demuxer);
+        let (packets, _) = rest_and_more(&mut *demuxer);
+        assert_none_is_earlier(&format!("{later}"), &packets);
+        let packets: Vec<_> = packets.into_iter().map(|(packet, _)| packet).collect();
         if later > -1_000 {
             let kinds = packets.iter().map(|one| matches!(one, Packet::Video(_)));
             let order = movie.order();

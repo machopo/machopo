@@ -9,8 +9,11 @@ const INAUDIBLE: f32 = 1e-15;
 
 /// The frames of a track from one on, as far as they are decoded.
 pub(crate) struct DecodedAudio {
+    /// None, if there is only something to be seen: its time goes on all the
+    /// same.
     channels: usize,
     start: u64,
+    end: u64,
     /// The channels' samples, frame by frame.
     samples: VecDeque<f32>,
 }
@@ -19,8 +22,9 @@ impl DecodedAudio {
     /// None yet, from the track's start on.
     pub(crate) fn new(channels: u8) -> Self {
         Self {
-            channels: usize::from(channels.max(1)),
+            channels: usize::from(channels),
             start: 0,
+            end: 0,
             samples: VecDeque::new(),
         }
     }
@@ -28,35 +32,49 @@ impl DecodedAudio {
     /// None any more: what is decoded next is from `frame` on.
     pub(crate) fn restart(&mut self, frame: u64) {
         self.samples.clear();
-        self.start = frame;
+        (self.start, self.end) = (frame, frame);
     }
 
     /// The first frame that isn't decoded.
     pub(crate) fn end(&self) -> u64 {
-        let frames = self.samples.len().checked_div(self.channels).unwrap_or(0);
-        self.start.saturating_add(frames as u64)
+        self.end
     }
 
     pub(crate) fn push(&mut self, samples: Vec<f32>) {
+        let frames = samples.len().checked_div(self.channels).unwrap_or(0);
+        self.end = self.end.saturating_add(frames as u64);
         self.samples.extend(samples);
+    }
+
+    /// So many frames of silence follow.
+    pub(crate) fn push_silence(&mut self, frames: u64) {
+        self.end = self.end.saturating_add(frames);
+        let samples = self.samples_in(frames);
+        self.samples.extend(std::iter::repeat_n(0.0, samples));
+    }
+
+    /// How many samples `frames` have.
+    fn samples_in(&self, frames: u64) -> usize {
+        let frames = usize::try_from(frames).unwrap_or(usize::MAX);
+        frames.saturating_mul(self.channels)
     }
 
     /// How many samples there are before `frame`, of those that are here.
     fn before(&self, frame: u64) -> usize {
-        let frames = usize::try_from(frame.saturating_sub(self.start)).unwrap_or(usize::MAX);
-        frames.saturating_mul(self.channels).min(self.samples.len())
+        self.samples_in(frame.saturating_sub(self.start))
+            .min(self.samples.len())
     }
 
     /// Those before `frame` aren't played any more.
     pub(crate) fn forget_before(&mut self, frame: u64) {
-        let end = self.end();
         self.samples.drain(..self.before(frame));
-        self.start = frame.clamp(self.start, end);
+        self.start = frame.clamp(self.start, self.end);
     }
 
     /// Those from `frame` on aren't there any more.
     pub(crate) fn forget_from(&mut self, frame: u64) {
         self.samples.truncate(self.before(frame));
+        self.end = frame.clamp(self.start, self.end);
     }
 
     /// Adds the frames from `from` up to `to` to `samples`.
@@ -86,7 +104,7 @@ impl DecodedAudio {
             samples.clear();
             samples.extend(
                 frames
-                    .chunks_exact(self.channels)
+                    .chunks_exact(self.channels.max(1))
                     .filter_map(|frame| frame.get(channel))
                     .map(|sample| {
                         if sample.abs() < INAUDIBLE {
@@ -167,5 +185,30 @@ mod tests {
         assert_eq!(audio.end(), 1);
         audio.push(vec![1.0, 1.5]);
         assert_eq!(copied(&audio, 0, 4), [1.0, 1.5]);
+        audio.push_silence(2);
+        audio.push(vec![4.0, 4.5]);
+        assert_eq!(audio.end(), 5);
+        assert_eq!(
+            copied(&audio, 1, 5),
+            [1.0, 1.5, 0.0, 0.0, 0.0, 0.0, 4.0, 4.5]
+        );
+    }
+
+    #[test]
+    fn what_has_no_sound_has_frames_all_the_same() {
+        let mut audio = DecodedAudio::new(0);
+        audio.push_silence(u64::MAX / 2);
+        assert_eq!(audio.end(), u64::MAX / 2);
+        audio.restart(5);
+        audio.push_silence(10);
+        audio.forget_before(8);
+        audio.forget_from(12);
+        assert_eq!((audio.start, audio.end()), (8, 12));
+        audio.forget_from(7);
+        assert_eq!(audio.end(), 8);
+        assert!(copied(&audio, 0, 20).is_empty());
+        let mut channels = Vec::new();
+        audio.read(8, 2, &mut Vec::new(), &mut channels);
+        assert!(channels.is_empty());
     }
 }

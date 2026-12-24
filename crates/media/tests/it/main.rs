@@ -29,6 +29,8 @@ mod player;
 mod player_loop;
 mod player_rate;
 mod player_seek;
+mod player_video;
+mod screen;
 mod speaker;
 mod video_decoder;
 mod wav;

@@ -326,6 +326,7 @@ impl ElementPlayer {
         let player = Player::new(
             Arc::clone(&download) as Arc<dyn DataSource>,
             sinks,
+            None,
             &self.threads,
             self.preload.get(),
             Box::new(teller),
@@ -439,13 +440,15 @@ impl ElementPlayer {
             ) if seeks != self.seeks.get() => {
                 return events;
             }
-            MediaEvent::Player(_, PlayerEvent::Metadata { duration }) => {
+            MediaEvent::Player(_, PlayerEvent::Metadata { duration, .. }) => {
                 // Of a file that may go on for ever, for all that is known.
                 let duration = duration.unwrap_or(f64::INFINITY);
                 self.duration.set(duration);
                 self.ready.set(Some(Ready::Metadata));
                 events.push(MediaPlayerEvent::Metadata { duration });
             }
+            // Only sound is played.
+            MediaEvent::Player(_, PlayerEvent::Resized(_)) => {}
             MediaEvent::Player(_, PlayerEvent::Duration(duration)) => {
                 self.duration.set(duration);
                 events.push(MediaPlayerEvent::Duration(duration));
@@ -1025,6 +1028,13 @@ mod tests {
         assert_eq!(handle.position(), 0.0);
     }
 
+    fn metadata(duration: Option<f64>) -> PlayerEvent {
+        PlayerEvent::Metadata {
+            duration,
+            video: None,
+        }
+    }
+
     /// What the player says, in the element's words.
     #[test]
     fn what_a_player_says_is_told_to_its_element() {
@@ -1035,7 +1045,7 @@ mod tests {
         let events = |event| player.events(MediaEvent::Player(0, event));
         let duration = f64::INFINITY;
         assert_eq!(
-            events(PlayerEvent::Metadata { duration: None }),
+            events(metadata(None)),
             [MediaPlayerEvent::Metadata { duration }]
         );
         assert_eq!(handle.buffered(), [], "of nobody knows how long");
@@ -1072,7 +1082,7 @@ mod tests {
             let events = |event| player.events(MediaEvent::Player(0, event));
             if known {
                 let duration = Some(1.0);
-                assert_eq!(events(PlayerEvent::Metadata { duration }).len(), 1);
+                assert_eq!(events(metadata(duration)).len(), 1);
             }
             let message = if known { "PIPELINE_ERROR_READ" } else { "" };
             assert_eq!(
@@ -1085,7 +1095,7 @@ mod tests {
     #[test]
     fn no_more_loads_is_told_after_what_there_is() {
         let duration = Some(1.0);
-        let metadata = MediaEvent::Player(0, PlayerEvent::Metadata { duration });
+        let metadata = MediaEvent::Player(0, metadata(duration));
         let event = |ready| MediaEvent::Player(0, PlayerEvent::Ready(ready));
         let nothing_more = MediaPlayerEvent::Loading(false);
         let main = Main::new();

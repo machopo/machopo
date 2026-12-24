@@ -114,10 +114,10 @@ impl User {
     }
 }
 
-type Seen = (Duration, Vec<u8>);
+pub(crate) type Seen = (Duration, Vec<u8>);
 
 /// What is in a picture: its planes, or what it was decoded from.
-fn content(frame: &VideoFrame) -> Vec<u8> {
+pub(crate) fn content(frame: &VideoFrame) -> Vec<u8> {
     match &frame.pixels {
         VideoPixels::OnGpu(picture) => picture.downcast_ref::<Picture>().unwrap().data.to_vec(),
         VideoPixels::InMemory(_) => {
@@ -128,7 +128,7 @@ fn content(frame: &VideoFrame) -> Vec<u8> {
 }
 
 /// The pictures of a file: 24, twice, in the order that they are decoded in.
-fn pictures() -> (VideoConfig, Vec<VideoPacket>) {
+pub(crate) fn pictures() -> (VideoConfig, Vec<VideoPacket>) {
     let file = Arc::new(jumps(data("pictures.mp4")));
     let mut demuxer = media::open(file, Tracks::SoundAndPictures).unwrap();
     let mut packets = Vec::new();
@@ -141,7 +141,7 @@ fn pictures() -> (VideoConfig, Vec<VideoPacket>) {
 }
 
 /// What each decoder is to make of all of them.
-fn expected(packets: &[VideoPacket]) -> [Vec<Seen>; 2] {
+pub(crate) fn expected(packets: &[VideoPacket]) -> [Vec<Seen>; 2] {
     let (said, clip) = clip("h264");
     let limits = VideoLimits {
         max_side: 1_000,
@@ -543,7 +543,9 @@ fn hardware_can_be_lost_at_any_time() {
         (0, 0, 0),
         (20, 18, 0),
         // It was sent the next key, and still has pictures from before that.
-        (25, 23, 0),
+        (24, 22, 0),
+        // They all came as it got to that one.
+        (25, 24, 24),
         (27, 25, 24),
     ] {
         let hardware = Hardware::new(Kind::Waits);

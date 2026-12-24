@@ -360,6 +360,7 @@ fn where_it_is_about_it_ends_with_the_file() {
     let (player, speaker, told) = player(Slow::whole(bytes));
     let PlayerEvent::Metadata {
         duration: Some(duration),
+        ..
     } = told.next()
     else {
         panic!("no duration");
@@ -394,6 +395,7 @@ fn where_it_is_about_it_is_never_after_its_end() {
     let (player, speaker, told) = player(Slow::whole(frames.concat()));
     let PlayerEvent::Metadata {
         duration: Some(duration),
+        ..
     } = told.next()
     else {
         panic!("no duration");
@@ -421,7 +423,13 @@ fn how_long_it_is_may_show_after_it_was_sent_elsewhere() {
     let source = Slow::whole(bytes);
     let (player, _speaker, told) = player_of(source, &MediaThreads::new(1), Preload::Metadata);
     let duration = Some(7.5);
-    assert_eq!(told.next(), PlayerEvent::Metadata { duration });
+    assert_eq!(
+        told.next(),
+        PlayerEvent::Metadata {
+            duration,
+            video: None
+        }
+    );
     told.until(Ready::Enough);
     // After its end nothing shows.
     player.seek(moment(50_000.0));
@@ -466,7 +474,13 @@ fn how_long_it_is_may_show_as_it_is_sent_elsewhere() {
     let source = Arc::new(Later(file, AtomicBool::new(false)));
     let threads = MediaThreads::new(1);
     let (player, _speaker, told) = player_of(source.clone(), &threads, Preload::Metadata);
-    assert_eq!(told.next(), PlayerEvent::Metadata { duration: None });
+    assert_eq!(
+        told.next(),
+        PlayerEvent::Metadata {
+            duration: None,
+            video: None
+        }
+    );
     told.until(Ready::Enough);
     source.1.store(true, Ordering::Relaxed);
     player.seek(1.0);
@@ -545,7 +559,13 @@ fn of_a_station_it_goes_back_as_far_as_is_there() {
     let station = Station::new(bytes);
     let threads = MediaThreads::new(1);
     let (player, speaker, told) = player_of(station.clone(), &threads, Preload::Auto);
-    assert_eq!(told.next(), PlayerEvent::Metadata { duration: None });
+    assert_eq!(
+        told.next(),
+        PlayerEvent::Metadata {
+            duration: None,
+            video: None
+        }
+    );
     told.until(Ready::Enough);
     player.play();
     for _ in 0..60 {
@@ -699,6 +719,7 @@ fn how_long_it_is_shows_once_all_of_it_is_there() {
         let (_known, _, told) = player(Slow::whole(bytes.clone()));
         let PlayerEvent::Metadata {
             duration: Some(duration),
+            ..
         } = told.next()
         else {
             panic!("{name}: no duration");
@@ -707,7 +728,13 @@ fn how_long_it_is_shows_once_all_of_it_is_there() {
         let threads = MediaThreads::new(1);
         let station = Station::new(bytes);
         let (player, _speaker, told) = player_of(station.clone(), &threads, Preload::Metadata);
-        assert_eq!(told.next(), PlayerEvent::Metadata { duration: None });
+        assert_eq!(
+            told.next(),
+            PlayerEvent::Metadata {
+                duration: None,
+                video: None
+            }
+        );
         told.until(Ready::Enough);
         // There is more to come.
         player.loaded();

@@ -21,7 +21,7 @@ pub(crate) struct PacketTimes {
 impl PacketTimes {
     pub(crate) fn new(sample_rate: u32) -> Self {
         Self {
-            most_off: u64::from(sample_rate / MOST_OFF),
+            most_off: most_off(sample_rate),
             end: None,
         }
     }
@@ -47,6 +47,11 @@ impl PacketTimes {
     }
 }
 
+/// How many frames a packet may be from where the file says that it starts.
+pub(crate) fn most_off(sample_rate: u32) -> u64 {
+    u64::from(sample_rate / MOST_OFF)
+}
+
 /// How many parts of a second are microseconds.
 pub(crate) const MICROSECONDS: u32 = 1_000_000;
 
@@ -67,6 +72,22 @@ pub(crate) fn time_of(time: u64, from: u32) -> Duration {
         .saturating_mul(u128::from(MICROSECONDS))
         .checked_div(u128::from(from));
     Duration::from_micros(u64::try_from(micros.unwrap_or(0)).unwrap_or(u64::MAX))
+}
+
+/// How many ticks of a clock of `to` a second have passed by `time`, which is a
+/// whole number of microseconds.
+pub(crate) fn ticks_by(time: Duration, to: u32) -> u64 {
+    let ticks = time
+        .as_micros()
+        .saturating_mul(u128::from(to))
+        .checked_div(u128::from(MICROSECONDS));
+    u64::try_from(ticks.unwrap_or(0)).unwrap_or(u64::MAX)
+}
+
+/// How many have to pass until it is `time`.
+pub(crate) fn ticks_until(time: Duration, to: u32) -> u64 {
+    let ticks = time.as_micros().saturating_mul(u128::from(to));
+    u64::try_from(ticks.div_ceil(u128::from(MICROSECONDS))).unwrap_or(u64::MAX)
 }
 
 /// The last tick that a clock of `to` a second has while one of `from` a second
@@ -126,6 +147,30 @@ mod tests {
             (333_333, 666_666, 1_000_000)
         );
         assert_eq!(micros(u64::MAX, 1), u128::from(u64::MAX));
+    }
+
+    #[test]
+    fn a_time_in_ticks() {
+        let ticks = |micros, to| {
+            let time = Duration::from_micros(micros);
+            (ticks_by(time, to), ticks_until(time, to))
+        };
+        for (micros, expected) in [
+            (0, (0, 0)),
+            (1, (0, 1)),
+            (333_333, (0, 1)),
+            (333_334, (1, 2)),
+            (999_999, (2, 3)),
+            (1_000_000, (3, 3)),
+        ] {
+            assert_eq!(ticks(micros, 3), expected, "{micros}");
+        }
+        assert_eq!(ticks(7, MICROSECONDS), (7, 7));
+        // It may have passed as `time_of` says.
+        assert!((0..200).all(|tick| ticks_until(time_of(tick, 44_100), 44_100) == tick));
+        assert_eq!(ticks(u64::MAX, u32::MAX), (u64::MAX, u64::MAX));
+        let longest = (ticks_by(Duration::MAX, 1), ticks_until(Duration::MAX, 1));
+        assert_eq!(longest, (u64::MAX, u64::MAX));
     }
 
     /// One of 3 ticks a second, while one of 10 is at a time that lasts a tenth.

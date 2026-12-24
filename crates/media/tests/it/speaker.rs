@@ -158,7 +158,7 @@ impl Speaker {
     }
 
     /// Waits until there is a sink.
-    fn wait_for_source(&self) {
+    pub(crate) fn wait_for_source(&self) {
         let calls = self.calls.lock().unwrap();
         let none = |_: &mut Vec<Call>| self.sources.lock().unwrap().is_empty();
         drop(self.called.wait_while(calls, none).unwrap());
@@ -218,6 +218,17 @@ impl Told {
         while self.next() != event {}
     }
 
+    /// Waits until it is known what the file has.
+    pub(crate) fn until_known(&self) {
+        while !matches!(self.next(), PlayerEvent::Metadata { .. }) {}
+    }
+
+    /// Whether it has told by now that it ended.
+    pub(crate) fn has_ended(&self) -> bool {
+        let is_end = |event: &PlayerEvent| matches!(event, PlayerEvent::Ended { .. });
+        self.rest().iter().any(is_end)
+    }
+
     pub(crate) fn until_ended(&self) -> TimeTicks {
         loop {
             if let PlayerEvent::Ended { at } = self.next() {
@@ -242,6 +253,8 @@ pub(crate) struct Slow {
 
 struct Came {
     bytes: usize,
+    /// How much is there once its end was read, if that is less.
+    after_end: Option<usize>,
     /// A read waits for more.
     waited_for: bool,
     over: Option<ReadError>,
@@ -254,6 +267,7 @@ impl Slow {
             bytes,
             came: Mutex::new(Came {
                 bytes: came,
+                after_end: None,
                 waited_for: false,
                 over: None,
                 interrupted: false,
@@ -275,6 +289,11 @@ impl Slow {
         let mut came = self.came.lock().unwrap();
         (came.bytes, came.waited_for) = (bytes, false);
         self.changed.notify_all();
+    }
+
+    /// Once its end is read, all but so much has to come again.
+    pub(crate) fn forgets_from(&self, bytes: usize) {
+        self.came.lock().unwrap().after_end = Some(bytes);
     }
 
     /// Waits until all that has come is read, and more is waited for.
@@ -310,7 +329,7 @@ impl DataSource for Slow {
             came.waited_for = true;
             self.changed.notify_all();
         }
-        let came = self.changed.wait_while(came, waits).unwrap();
+        let mut came = self.changed.wait_while(came, waits).unwrap();
         if came.interrupted {
             return Err(ReadError::Interrupted);
         }
@@ -325,6 +344,11 @@ impl DataSource for Slow {
         if read > 0 {
             buffer[..read].copy_from_slice(&self.bytes[at..at + read]);
             self.read.fetch_max((at + read) as u64, Ordering::Relaxed);
+        }
+        if at + read == self.bytes.len()
+            && let Some(bytes) = came.after_end.take()
+        {
+            came.bytes = bytes;
         }
         Ok(read)
     }

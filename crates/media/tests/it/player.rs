@@ -43,7 +43,7 @@ pub(crate) fn player_of(
     let speaker = Speaker::new();
     let (client, told) = client();
     let sinks = Arc::new(Sinks(speaker.clone()));
-    let player = Player::new(source, sinks, threads, preload, client);
+    let player = Player::new(source, sinks, None, threads, preload, client);
     (player, speaker, told)
 }
 
@@ -88,7 +88,13 @@ pub(crate) fn has_been_heard(speaker: &Speaker, flushes: u32) {
 fn a_file_is_played_from_its_start_to_its_end() {
     let (player, speaker, told) = player(Slow::whole(counting(RATE, 1_000)));
     let duration = Some(0.125);
-    assert_eq!(told.next(), PlayerEvent::Metadata { duration });
+    assert_eq!(
+        told.next(),
+        PlayerEvent::Metadata {
+            duration,
+            video: None
+        }
+    );
     told.until(Ready::Enough);
     assert_eq!(speaker.all_calls(), []);
     assert_eq!(frame(&player), 0.0);
@@ -556,7 +562,13 @@ fn how_long_it_is_is_told_again_once_it_is_known() {
     let mut file = crate::files::File::new(data("no-xing.mp3"));
     file.says_len = false;
     let (_player, _speaker, told) = player(Arc::new(file));
-    assert_eq!(told.next(), PlayerEvent::Metadata { duration: None });
+    assert_eq!(
+        told.next(),
+        PlayerEvent::Metadata {
+            duration: None,
+            video: None
+        }
+    );
     let whole = 10_368.0 / 22_050.0;
     told.until_event(PlayerEvent::Duration(whole));
     told.until(Ready::Enough);
@@ -564,7 +576,13 @@ fn how_long_it_is_is_told_again_once_it_is_known() {
     // One that said so rightly doesn't tell again.
     let (_player, _speaker, told) = player(Slow::whole(data("cbr.mp3")));
     let duration = Some(0.4);
-    assert_eq!(told.next(), PlayerEvent::Metadata { duration });
+    assert_eq!(
+        told.next(),
+        PlayerEvent::Metadata {
+            duration,
+            video: None
+        }
+    );
     loop {
         match told.next() {
             PlayerEvent::Ready(Ready::Enough) => break,
@@ -810,7 +828,7 @@ fn sound_that_is_missing_is_silence() {
 }
 
 /// Tells when it is let go of.
-struct Kept(Arc<Slow>, std::sync::mpsc::Sender<()>);
+pub(crate) struct Kept(pub(crate) Arc<Slow>, pub(crate) std::sync::mpsc::Sender<()>);
 
 impl DataSource for Kept {
     fn read(&self, position: u64, buffer: &mut [u8]) -> Result<usize, ReadError> {

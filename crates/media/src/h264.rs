@@ -45,6 +45,32 @@ fn says_so(record: &[u8]) -> Option<bool> {
     Some(bits.number()? == 0 && bits.number()? == 0)
 }
 
+/// Whether other pictures are made from that of `packet`, as its first slice says
+/// (`nal_ref_idc`): it has to be decoded then, whether it is seen or not. How
+/// long the lengths in it are, `record` has.
+pub(crate) fn is_referred_to(record: &[u8], packet: &[u8]) -> bool {
+    let len = record.get(4).map_or(3, |byte| byte & 3).saturating_add(1);
+    let mut fields = Fields(packet);
+    let mut unit = || {
+        let len = fields.take(len.into())?;
+        let len = len
+            .iter()
+            .fold(0_usize, |len, byte| len << 8 | usize::from(*byte));
+        fields.take(len)
+    };
+    while let Some(unit) = unit() {
+        let head = unit.first().copied().unwrap_or(0);
+        match head & 0x1f {
+            1 | 5 => return head & 0x60 != 0,
+            // How others that follow are coded.
+            7 | 8 => return true,
+            _ => {}
+        }
+    }
+    // Nothing says so.
+    true
+}
+
 struct Bits<'a> {
     data: &'a [u8],
     at: usize,
@@ -166,5 +192,59 @@ mod tests {
         assert!(is_supported(&record(100, &"0".repeat(200))));
         let large = format!("1{}1{}", "0".repeat(40), "1".repeat(40));
         assert!(is_supported(&record(100, &large)));
+    }
+
+    #[test]
+    fn whether_others_are_made_from_a_picture_shows_in_its_first_slice() {
+        // Lengths are of 1, 2 and 4 bytes, by the record.
+        let lens = [(0xfc, 1), (0xfd, 2), (0xff, 4)];
+        let packet = |bytes: usize, units: &[&[u8]]| {
+            let unit = |unit: &&[u8]| {
+                let len = (unit.len() as u32).to_be_bytes();
+                [&len[4 - bytes..], unit].concat()
+            };
+            units.iter().flat_map(unit).collect::<Vec<_>>()
+        };
+        let referred = |units: &[&[u8]]| {
+            let is = lens.map(|(byte, bytes)| {
+                let record = [1, 100, 0, 12, byte, 0xe1];
+                is_referred_to(&record, &packet(bytes, units))
+            });
+            assert!(is[0] == is[1] && is[1] == is[2], "{units:?}");
+            is[0]
+        };
+        for (units, is) in [
+            // One of a picture that is made from others, and from none.
+            (&[&[0x01, 9][..]][..], false),
+            (&[&[0x21, 9]], true),
+            (&[&[0x61, 9]], true),
+            // That bit says nothing.
+            (&[&[0x81, 9]], false),
+            (&[&[0x05, 9]], false),
+            (&[&[0x65, 9]], true),
+            // Only the first counts, and what is before it doesn't matter: where a
+            // picture starts, and what else is known of it.
+            (&[&[0x01, 9], &[0x61, 9]], false),
+            (&[&[0x09, 0x10], &[0x06, 5, 1, 0x80], &[0x01, 9]], false),
+            (&[&[0x69, 0x10], &[0x66, 5, 1, 0x80], &[0x01, 9]], false),
+            (&[&[], &[0x01, 9]], false),
+            // Those after it may need what it brings.
+            (&[&[0x67, 100, 0, 12], &[0x01, 9]], true),
+            (&[&[0x68, 9], &[0x01, 9]], true),
+            // Nothing says so.
+            (&[&[0x06, 5]], true),
+            (&[], true),
+        ] {
+            assert_eq!(referred(units), is, "{units:?}");
+        }
+        // One that is cut short.
+        let record = [1, 100, 0, 12, 0xff];
+        for cut in [&[0, 0, 0, 9, 0x01, 9][..], &[0, 0, 0], &[0xff; 9]] {
+            assert!(is_referred_to(&record, cut), "{cut:?}");
+        }
+        // A record that doesn't say is most likely as others are.
+        assert!(!is_referred_to(&[], &[0, 0, 0, 2, 0x01, 9]));
+        let long = [&[0, 0, 1, 1, 0x61][..], &[9; 256]].concat();
+        assert!(is_referred_to(&[], &long));
     }
 }

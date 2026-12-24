@@ -383,6 +383,7 @@ fn where_it_is_about_it_starts_again_after_all_of_it() {
     let (player, speaker, told) = player(Slow::whole(frames.concat()));
     let PlayerEvent::Metadata {
         duration: Some(duration),
+        ..
     } = told.next()
     else {
         panic!("no duration");

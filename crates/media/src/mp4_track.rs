@@ -97,11 +97,11 @@ impl<'a> Movie<'a> {
         let mut all = self.tracks(b"vide").filter_map(|(trak, mut track)| {
             let config = pictures(trak, track.entry(trak)?);
             let end = track.all().media.end;
-            for edit in &mut track.edits {
-                if edit.media.end == end {
-                    // The last one is there, though it be for no time.
-                    edit.media.end = end.saturating_add(1);
-                }
+            if let Some(edit) = track.edits.last_mut()
+                && edit.media.end == end
+            {
+                // The last one is there, though it be for no time.
+                edit.media.end = end.saturating_add(1);
             }
             Some((track, config))
         });

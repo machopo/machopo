@@ -9,25 +9,47 @@ use crate::player::Shared;
 /// sinks, twice what is heard at once.
 pub const MAX_MEDIA_THREADS: usize = 128;
 
-/// The `Media` threads of a renderer: one for each player that has something
-/// to do, as reading a file may wait as long as the network does. The players
-/// that have to wait for one, as there are only so many, get theirs in turn,
-/// those that play first.
+/// The threads of a renderer that see to its players: for each one that has
+/// something to do, a `Media` thread, as reading a file may wait as long as the
+/// network does; and if it has pictures, a `VideoDecoder` thread, as decoding
+/// those takes long.
 #[derive(Clone)]
-pub struct MediaThreads(Arc<Mutex<Threads>>);
+pub struct MediaThreads {
+    pub(crate) media: Pool,
+    pub(crate) pictures: Pool,
+}
+
+impl MediaThreads {
+    /// At most `most` of either kind at once.
+    pub fn new(most: usize) -> Self {
+        Self {
+            media: Pool::new("Media", most, Shared::work),
+            pictures: Pool::new("VideoDecoder", most, Shared::work_on_pictures),
+        }
+    }
+}
+
+/// Threads of one kind. The players that have to wait for one, as there are only
+/// so many, get theirs in turn, those that play first.
+#[derive(Clone)]
+pub(crate) struct Pool(Arc<Mutex<Threads>>);
 
 struct Threads {
+    name: &'static str,
     most: usize,
+    /// What one does for a player.
+    work: fn(Arc<Shared>),
     running: usize,
     playing: VecDeque<Arc<Shared>>,
     others: VecDeque<Arc<Shared>>,
 }
 
-impl MediaThreads {
-    /// At most `most` of them at once.
-    pub fn new(most: usize) -> Self {
+impl Pool {
+    fn new(name: &'static str, most: usize, work: fn(Arc<Shared>)) -> Self {
         Self(Arc::new(Mutex::new(Threads {
+            name,
             most,
+            work,
             running: 0,
             playing: VecDeque::new(),
             others: VecDeque::new(),
@@ -50,11 +72,12 @@ impl MediaThreads {
             return;
         }
         let these = self.clone();
+        let work = threads.work;
         let started = std::thread::Builder::new()
-            .name("Media".into())
+            .name(threads.name.into())
             .spawn(move || {
                 while let Some(player) = these.next() {
-                    player.work();
+                    work(player);
                 }
             });
         match started {

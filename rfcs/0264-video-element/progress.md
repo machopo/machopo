@@ -11,7 +11,7 @@
 | 1a `media`：拆 MP4 的影像；兩條軌的封包照檔案裡的順序拿 | ✅ | 2026-12-24 |
 | 1b `media`：下載先準備 10 秒；快取同時留著兩個位置附近的資料 | ✅ | 2026-12-24 |
 | 1c `media`：影像的解碼器用問的，給硬體解碼留的六件；FFmpeg 的 thread 數和色彩；行為像硬體的假解碼器。做完先 push，RFC 0265 那邊對一次 | ✅ | 2026-12-24 |
-| 1d `media`：player 播影像：影像的 thread、對時、拖曳、`loop`、改速度、解不過來的時候 | | |
+| 1d `media`：player 播影像：影像的 thread、對時、拖曳、`loop`、改速度、解不過來的時候 | ✅ | 2026-12-24 |
 | 1e `renderer`：把畫面交給 Viz；元素要知道的事件 | | |
 | 1f `HTMLVideoElement`：大小、`object-fit`、`Layer::Video`、`resize`、旋轉 | | |
 | 1g 請求的 destination `video`、換下一個 `<source>`、`canPlayType`、靜音的自動播放 | | |
@@ -22,7 +22,7 @@
 
 ## 驗收
 
-指令的簡寫：**拆**是 `cargo test -p media --test it mp4_pictures`，**下載**是 `cargo test -p media --test it download`，**解**是 `cargo test -p media --test it video_decoder`，**單元**是 `cargo test -p media --lib`。
+指令的簡寫：**拆**是 `cargo test -p media --test it mp4_pictures`，**下載**是 `cargo test -p media --test it download`，**解**是 `cargo test -p media --test it video_decoder`，**單元**是 `cargo test -p media --lib`，**播**是 `cargo test -p media --test it player_video`。
 
 | 步驟 | 項目 | 怎麼驗證 |
 | --- | --- | --- |
@@ -49,6 +49,14 @@
 | | FFmpeg 開幾條 thread 照畫面的大小 | 解：`larger_pictures_have_more_threads`；單元：`larger_pictures_are_decoded_by_more_threads` |
 | | 壞的檔案、不支援的檔案分得開 | 解：`a_file_may_be_one_that_no_decoder_makes_anything_of` |
 | | 給硬體解碼留的六件：由外面建、晚一點才回、收不下、隨時不行了、只在 GPU 上、最多給人拿著幾張 | 解：`hardware_answers_later`、`hardware_has_only_so_many_pictures`、`hardware_can_be_lost_at_any_time`；前三列的五個測試也在假的硬體解碼器上跑 |
+| 1d | 還沒播就看得到第一張；之後每一刻看到的都是那時聽到的那一張，內容和檔案的一樣；下一張的時間先說好 | 播：`the_first_picture_is_seen_before_it_plays`、`each_picture_is_seen_as_its_sound_is_heard`、`what_is_seen_is_what_the_file_has`、`it_is_told_when_the_next_ones_are_seen` |
+| | 暫停、拖曳（往前、往後、還沒到又拖一次）、`loop`（中途打開、關掉）、改速度 | 播：`paused_the_picture_stays_with_which_its_sound_stops`、`sent_elsewhere_the_picture_that_is_there_is_seen`、`sent_elsewhere_it_waits_for_its_picture`、`pictures_go_round_with_the_sound`、`which_ones_follow_the_last_may_change`、`at_another_speed_they_are_seen_at_other_times`、`paused_the_pictures_go_on_as_long_as_the_sound`、`paused_none_follows_of_what_nobody_hears`、`sent_elsewhere_nothing_follows_from_before`、`what_comes_from_where_it_was_is_not_seen` |
+| | 解不過來時聲音不停，先不解沒有別張用到的，再不行從下一個 key frame 接 | 播：`sound_does_not_wait_for_a_slow_decoder`；單元：`video_renderer_algorithm`、`h264` |
+| | 聲音比影像短、比較長、沒有、沒有人聽得到；第一張晚一點才開始、一張都沒有 | 播：`the_sound_may_be_shorter_or_longer`、`pictures_alone_go_by_the_clock_of_the_computer`、`what_nobody_hears_is_seen_all_the_same`、`the_first_picture_may_start_later`、`there_may_be_no_picture`、`a_picture_may_be_seen_for_days`、`pictures_may_be_seconds_apart` |
+| | 檔案來得慢時兩個一起等；影像太大放不下時當檔案到那裡為止 | 播：`both_wait_for_the_file`、`pictures_wait_for_their_sound`、`what_nobody_hears_waits_for_the_file`、`each_round_waits_for_the_file`、`sound_that_comes_early_is_kept_as_the_file_has_it`、`so_many_pictures_are_kept_at_most` |
+| | 硬體的解碼器隨時不行了換軟體的；GPU process 重開後畫面再交一次，只在 GPU 上的再解一次 | 播：`a_decoder_may_be_lost_at_any_moment`、`there_may_be_no_hardware_that_does_it`、`a_screen_that_has_lost_its_pictures_gets_them_again`、`the_screen_and_the_decoder_may_be_lost_at_once` |
+| | 解碼器卡住時別人不等它；thread 不夠時正在播的先；關掉之後什麼都不留 | 播：`nobody_waits_for_a_decoder`、`one_that_plays_goes_before_those_that_do_not`、`dropped_it_leaves_nothing` |
+| | 任意的動作排在一起，之後看到的還是對的 | 播：`it_comes_through_anything` |
 
 ## 做過的檢查
 
@@ -94,3 +102,22 @@
 - **解碼器的測試六個一起跑、共重複 360 次**，沒有失敗。第一次這樣跑時，硬體不行了換軟體接著解的那個測試 360 次失敗 15 次，少了上一組的最後一張：假的硬體已經收下後面的 key frame，前面的畫面還沒交出來，軟體的從那個 key frame 接就跳過了它。測試改成固定停在這種地方，也寫進 README 的「解碼」：RFC 0265 換軟體時會碰到同一件事。
 - **色彩和大小的規則對過 Chromium 的原始碼**，和原本寫的差兩點，照它改了：寫著 GBR 的 4:2:0 一律是 limited range；只說了用全部範圍的是 BT.601。
 - mutation test：弄壞 53 個地方，都抓到。第一輪漏了一個（FFmpeg 開幾條 thread 沒有照大小），補了測試。
+
+**1d**
+
+- `cargo test -p media`：84 個單元測試、351 個整合測試都過；`cargo test -p renderer --lib` 416 個也過（頁面還沒有用到影像）。
+- **亂數的測試跑了 63,000 個不同的種子**（14 個 process，記憶體限制在 6 GB 裡），mutation test 之後改過的程式又跑了 28,000 個，沒有失敗；平常跑 60 個。每一個種子是一串任意的動作（播、暫停、拖曳、改速度、`loop`、弄丟解碼器或螢幕），之後拖到一個地方看是不是那一張、播到完、關掉後檔案和畫面都要放掉。`player_video` 另外在很忙的機器上重複 330 次、`video_decoder` 120 次，也沒有失敗。
+- 這些測試找到、修好的錯：
+  - 關掉 `loop` 又打開時，影像的 thread 以為沒有下一輪了，要等到下一張的時間才醒。
+  - 關掉 `loop` 時已經交給解碼器的下一輪，會被當成再打開之後那一輪的畫面。
+  - GPU process 剛重開時，硬體正要交出來的那一張其實已經不見了，還是被拿去顯示。
+  - 同一刻有兩張時，看到的是前面那一張。
+  - player 關掉之後，只要還有人拿著它的聲音來源，畫面就一直留著。
+  - MP4 把同一段放兩次時，「接下來的畫面最早從什麼時候開始」晚說了一個刻度。
+- **第一次用很多種子跑時把整台機器的記憶體用完了**：24 個 process、沒有設上限，測試的假喇叭又讓每一輪的 player 都放不掉（一輪 1.2 MB）。player 自己沒有漏。測試改成每輪都確認檔案放掉了；跑 1,600 個種子，記憶體停在 24 MiB。
+- **接受的**：
+  - 斷音的那一刻，最多有 3 張可能早一點出現、再換回來：接下來的時間是用「聲音會接著走」推的，Chromium 也這樣推。
+  - 網路停下來又接上時，可能少顯示幾張沒有別張用到的。
+  - 分段的檔案聲音先沒有、伺服器又給不了檔案的一段時，要讀到檔案的最後才知道後面沒有聲音，在那之前會停下來等。
+- **有了 `<video>`（1f）之後要寫進 `docs/limitations.md` 的**：分段的檔案沒有索引時猜的長度，有影像的可能差到兩倍（1a 量的）；MP4 裡有第二種設定的只播到換的地方；8 bit 的 BT.2020 當成 BT.709；鏡像的 `tkhd` 沒有作用；影像只有章節圖片的檔案。
+- mutation test：弄壞 189 個地方，第一輪漏了 53 個。10 個是用不到的程式（例如已經有別人會叫醒的再叫一次、時間到了結尾另外算一次），拿掉了；其他補了測試，連新的地方共 52 個再跑一輪，漏了 4 個，又補了測試，都抓到。補的時候找到上面那個晚一個刻度的錯，還有一個：在最後一刻暫停，剩下的聲音照樣放完，畫面卻停住，現在一起放完。

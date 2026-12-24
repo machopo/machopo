@@ -55,6 +55,19 @@ pub trait Demuxer: Send {
         None
     }
 
+    /// From which moment on there may be sound that hasn't been read: if that is
+    /// later than where the last of it ends, there is none in between. None if
+    /// all of it has been, or if that isn't known.
+    fn audio_to(&self) -> Option<u64> {
+        None
+    }
+
+    /// From when on, since the start of the file, pictures may be shown that
+    /// haven't been read; none if all have been.
+    fn video_to(&self) -> Option<Duration> {
+        None
+    }
+
     /// How many moments a second has.
     fn rate(&self) -> u32 {
         self.audio()

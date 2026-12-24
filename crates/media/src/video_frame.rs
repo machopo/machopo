@@ -90,7 +90,7 @@ impl VideoFrame {
 /// It grows one way or the other, and never shrinks, so that none is lost
 /// (Chromium's `media::VideoAspectRatio::GetNaturalSize`). It stays as it is if
 /// that would be too large, or if there are no such pixels.
-fn natural_size(size: Size, (width, height): (u32, u32)) -> Size {
+pub(crate) fn natural_size(size: Size, (width, height): (u32, u32)) -> Size {
     let aspect = f64::from(width) / f64::from(height);
     let (width, height) = (f64::from(size.width), f64::from(size.height));
     let (width, height) = if aspect >= 1.0 {

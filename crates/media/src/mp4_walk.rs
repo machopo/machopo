@@ -1,12 +1,14 @@
 //! The tracks of an MP4 file, each gone through by itself: what is next of it,
 //! and where in the file that is.
 
+use std::time::Duration;
+
 use crate::bytes::Bytes;
 use crate::fields::Fields;
 use crate::mp4_box::{BoxHeader, boxes};
 use crate::mp4_samples::{Cursor, Defaults, Fragment, Sample};
 use crate::mp4_track::{Edit, Track};
-use crate::packet_times::{MICROSECONDS, scale};
+use crate::packet_times::{MICROSECONDS, scale, time_of};
 use crate::places::{Place, Places};
 use crate::{Error, Jumps, ReadError};
 
@@ -350,23 +352,51 @@ impl Walk {
 
     /// What is next of it; none at the end.
     pub(crate) fn ahead(&self) -> Option<Ahead> {
-        let edit = self.edit()?;
-        let sample = self.sample().map(|sample| Place {
-            tick: sample.start,
-            byte: sample.byte,
-        });
-        // Nothing is read to see that there is no more.
-        let end = Place {
-            tick: edit.media.end,
-            byte: 0,
-        };
-        let next = sample.or(self.next_box()).unwrap_or(end);
+        let (edit, next) = self.next_place()?;
         let since = next.tick.saturating_sub(edit.media.start);
         let tick = edit.at.saturating_add(since);
         Some(Ahead {
             time: scale(tick, MICROSECONDS, self.track.timescale),
             byte: next.byte,
         })
+    }
+
+    /// From when on, since the file's start, any that follows is shown; none at
+    /// the end.
+    pub(crate) fn shown_from(&self) -> Option<Duration> {
+        let (edit, next) = self.next_place()?;
+        // One that is decoded later may be shown before it.
+        let least = i64::from(self.least_offset());
+        let first = next.tick.saturating_add_signed(least);
+        let since = first.min(edit.media.end).saturating_sub(edit.media.start);
+        let tick = edit.at.saturating_add(since);
+        Some(time_of(tick, self.track.timescale))
+    }
+
+    /// When what is next is decoded, and where that is, or what is read first to
+    /// know; and which edit that is in.
+    fn next_place(&self) -> Option<(&Edit, Place)> {
+        let edit = self.edit()?;
+        let sample = self.sample().map(|sample| Place {
+            tick: sample.start,
+            byte: sample.byte,
+        });
+        // Nothing is read to go to the next edit.
+        let end = Place {
+            tick: edit.media.end,
+            byte: 0,
+        };
+        let is_last = self.next_edit() >= self.track.edits.len();
+        let end = (!is_last).then_some(end);
+        Some((edit, sample.or(self.next_box()).or(end)?))
+    }
+
+    /// How much later than it is decoded any sample is shown at least, of those
+    /// that are known.
+    fn least_offset(&self) -> i32 {
+        let least = self.track.least_offset;
+        let fragments = self.fragments.as_ref();
+        fragments.map_or(least, |fragments| fragments.least_offset.min(least))
     }
 
     /// Does what is next.
@@ -377,10 +407,8 @@ impl Walk {
         };
         let end = self.edit().map_or(0, |edit| edit.media.end);
         // Those after it may be shown before it.
-        let least = self.track.least_offset;
-        let fragments = self.fragments.as_ref();
-        let least = fragments.map_or(least, |fragments| fragments.least_offset.min(least));
-        if sample.start.saturating_add_signed(i64::from(least)) >= end {
+        let least = i64::from(self.least_offset());
+        if sample.start.saturating_add_signed(least) >= end {
             return Ok(Step::EditEnds);
         }
         let Some(data) = file.data(&sample)? else {

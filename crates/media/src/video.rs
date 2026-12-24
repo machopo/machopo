@@ -5,6 +5,9 @@ use std::time::Duration;
 use gfx::Size;
 use protocol::viz::{YuvColorSpace, YuvMatrix, YuvRange};
 
+use crate::h264;
+use crate::video_frame::natural_size;
+
 /// How a track's pictures are coded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoCodec {
@@ -23,6 +26,16 @@ pub enum VideoRotation {
     ThreeQuarters,
 }
 
+impl VideoRotation {
+    /// How large a picture of `size` is once it is turned.
+    pub fn turned(self, size: Size) -> Size {
+        match self {
+            Self::None | Self::Half => size,
+            Self::Quarter | Self::ThreeQuarters => Size::new(size.height, size.width),
+        }
+    }
+}
+
 /// What a decoder has to know of a track, and what the file says of how its
 /// pictures are shown (Chromium's `media::VideoDecoderConfig`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +52,40 @@ pub struct VideoConfig {
     /// What the file has for the decoder before the first packet, in the form
     /// that the codec has.
     pub extra_data: Box<[u8]>,
+}
+
+impl VideoConfig {
+    /// How large its pictures are shown before they are turned, as far as the file
+    /// says: see [`VideoFrame::natural_size`](crate::VideoFrame::natural_size).
+    pub fn natural_size(&self) -> Size {
+        let aspect = self.pixel_aspect;
+        aspect.map_or(self.size, |aspect| natural_size(self.size, aspect))
+    }
+
+    /// Whether other pictures may be made from that of `packet`.
+    pub(crate) fn is_referred_to(&self, packet: &VideoPacket) -> bool {
+        match self.codec {
+            VideoCodec::H264 => h264::is_referred_to(&self.extra_data, &packet.data),
+        }
+    }
+}
+
+/// How a file's pictures are shown, as far as it says before one is decoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoInfo {
+    /// How large, upright.
+    pub size: Size,
+    /// How far they are to be turned for that.
+    pub rotation: VideoRotation,
+}
+
+impl VideoInfo {
+    pub(crate) fn of(config: &VideoConfig) -> Self {
+        Self {
+            size: config.rotation.turned(config.natural_size()),
+            rotation: config.rotation,
+        }
+    }
 }
 
 /// A picture, as the file has it (Chromium's `media::DecoderBuffer`).
@@ -105,5 +152,32 @@ mod tests {
             (color_space(0, false), color_space(0, true)),
             (was_rgb, was_rgb)
         );
+    }
+
+    /// Upright, with pixels that are square.
+    #[test]
+    fn how_large_pictures_are_shown_is_known_before_there_is_one() {
+        let shown = |pixel_aspect, rotation| {
+            let info = VideoInfo::of(&VideoConfig {
+                codec: VideoCodec::H264,
+                size: Size::new(720, 576),
+                pixel_aspect,
+                rotation,
+                color_space: None,
+                extra_data: Box::default(),
+            });
+            assert_eq!(info.rotation, rotation);
+            (info.size.width, info.size.height)
+        };
+        for (rotation, is_across) in [
+            (VideoRotation::None, false),
+            (VideoRotation::Quarter, true),
+            (VideoRotation::Half, false),
+            (VideoRotation::ThreeQuarters, true),
+        ] {
+            let turned = |size: (u32, u32)| if is_across { (size.1, size.0) } else { size };
+            assert_eq!(shown(None, rotation), turned((720, 576)));
+            assert_eq!(shown(Some((16, 15)), rotation), turned((768, 576)));
+        }
     }
 }

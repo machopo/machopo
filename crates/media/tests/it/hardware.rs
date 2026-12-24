@@ -25,6 +25,7 @@ pub(crate) struct Hardware {
     kind: Kind,
     /// Those that were made.
     made: Mutex<Vec<Arc<Shared>>>,
+    changed: Condvar,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +58,10 @@ struct State {
     held: usize,
     /// How many packets it may still decode; none if as many as there are.
     may: Option<usize>,
+    /// When those are shown that it decoded.
+    decoded: Vec<Duration>,
+    /// How often it was reset.
+    resets: usize,
     is_finished: bool,
     is_lost: bool,
     is_closed: bool,
@@ -105,7 +110,14 @@ impl State {
         let mut keeps_back = 0;
         if let Some(packet) = self.packets.pop_front() {
             self.may = self.may.map(|count| count - 1);
-            if let Some(time) = packet.time {
+            self.decoded.extend(packet.time);
+            if packet.is_key {
+                // None is shown before one from before that.
+                self.done.extend(std::mem::take(&mut self.kept_back));
+            }
+            // One whose unit has nothing but its head makes no picture.
+            let makes_one = packet.data.len() > 5;
+            if let Some(time) = packet.time.filter(|_| makes_one) {
                 self.kept_back.insert(time, packet.data);
             }
             keeps_back = REORDERED;
@@ -121,6 +133,7 @@ impl Hardware {
         Self {
             kind,
             made: Mutex::default(),
+            changed: Condvar::new(),
         }
     }
 
@@ -136,6 +149,39 @@ impl Hardware {
         self.each(|state| state.may = state.may.map(|may| may + count));
     }
 
+    /// Waits until one was made.
+    pub(crate) fn until_made(&self) {
+        let made = self.made.lock().unwrap();
+        drop(
+            self.changed
+                .wait_while(made, |made| made.is_empty())
+                .unwrap(),
+        );
+    }
+
+    /// When those are shown that they decoded, one after another.
+    pub(crate) fn decoded(&self) -> Vec<Duration> {
+        let made = self.made.lock().unwrap();
+        let decoded = made.iter().map(|shared| shared.lock().decoded.clone());
+        decoded.collect::<Vec<_>>().concat()
+    }
+
+    /// Waits until the last one has got as many packets as it takes at a time.
+    pub(crate) fn until_full(&self) {
+        let made = self.made.lock().unwrap();
+        let last = made.last().unwrap();
+        let has_room = |state: &mut State| state.packets.len() < ON_THE_WAY;
+        drop(last.changed.wait_while(last.lock(), has_room).unwrap());
+    }
+
+    /// Waits until the last one was reset so many times.
+    pub(crate) fn until_reset(&self, times: usize) {
+        let made = self.made.lock().unwrap();
+        let last = made.last().unwrap();
+        let is_before = |state: &mut State| state.resets < times;
+        drop(last.changed.wait_while(last.lock(), is_before).unwrap());
+    }
+
     /// All of them are gone.
     pub(crate) fn lose(&self) {
         self.each(|state| state.is_lost = true);
@@ -145,6 +191,27 @@ impl Hardware {
     pub(crate) fn held(&self) -> usize {
         let made = self.made.lock().unwrap();
         made.iter().map(|shared| shared.lock().held).sum()
+    }
+
+    /// Waits until others have so many.
+    pub(crate) fn until_held(&self, count: usize) {
+        while self.held() < count {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// How many were made.
+    pub(crate) fn made(&self) -> usize {
+        self.made.lock().unwrap().len()
+    }
+
+    /// Waits until nobody has any of them, or of their pictures.
+    pub(crate) fn until_closed(&self) {
+        for shared in &*self.made.lock().unwrap() {
+            let state = shared.lock();
+            let is_used = |state: &mut State| !state.is_closed || state.held > 0;
+            drop(shared.changed.wait_while(state, is_used).unwrap());
+        }
     }
 }
 
@@ -164,6 +231,7 @@ impl VideoDecoderFactory for Hardware {
             wake,
         });
         self.made.lock().unwrap().push(shared.clone());
+        self.changed.notify_all();
         let its = shared.clone();
         let thread = Some(std::thread::spawn(move || its.work()));
         Some(Box::new(Decoder { shared, thread }))
@@ -227,6 +295,7 @@ impl VideoDecoder for Decoder {
             state.kept_back.clear();
             state.done.clear();
             state.is_finished = false;
+            state.resets += 1;
         });
     }
 

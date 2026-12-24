@@ -234,6 +234,19 @@ impl Demuxer for Mp4Demuxer {
         self.video_len
     }
 
+    fn audio_to(&self) -> Option<u64> {
+        let ahead = self.sound.as_ref()?.walk.ahead()?;
+        Some(scale(ahead.time, self.rate(), MICROSECONDS))
+    }
+
+    fn video_to(&self) -> Option<Duration> {
+        if !self.read.is_empty() {
+            // They are from the start of the file.
+            return Some(Duration::ZERO);
+        }
+        self.pictures.as_ref()?.walk.shown_from()
+    }
+
     fn next_packet(&mut self) -> Result<Option<Packet>, Error> {
         if let Some(packet) = self.read.pop_front() {
             return Ok(Some(Packet::Video(packet)));

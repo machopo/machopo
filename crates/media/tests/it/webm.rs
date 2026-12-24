@@ -638,7 +638,13 @@ fn how_long_it_is_shows_to_who_plays_it() {
     let duration = alone.frames() as f64 / 48_000.0;
     let station = Station::new(webm.file());
     let (playing, _speaker, told) = player(station.clone());
-    assert_eq!(told.next(), PlayerEvent::Metadata { duration: None });
+    assert_eq!(
+        told.next(),
+        PlayerEvent::Metadata {
+            duration: None,
+            video: None
+        }
+    );
     station.is_over();
     playing.loaded();
     let mut told = std::iter::from_fn(|| Some(told.next()));
@@ -647,7 +653,13 @@ fn how_long_it_is_shows_to_who_plays_it() {
 
     let (_player, _speaker, told) = player(station);
     let duration = Some(duration);
-    assert_eq!(told.next(), PlayerEvent::Metadata { duration });
+    assert_eq!(
+        told.next(),
+        PlayerEvent::Metadata {
+            duration,
+            video: None
+        }
+    );
 }
 
 #[test]

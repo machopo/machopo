@@ -12,8 +12,9 @@
 //! - [`VideoDecoder`]: turns packets into pictures. [`video_decoder`] makes one
 //!   that does so in this process, a [`VideoDecoderFactory`] those of others.
 //! - [`AudioSink`]: where the sound goes, and what says when it is heard.
-//! - [`Player`]: plays a file: has it read and decoded ahead, gives its sink
-//!   what that asks for, and knows where it is.
+//! - [`VideoSink`]: where the pictures go, which are told ahead when each is seen.
+//! - [`Player`]: plays a file: has it read and decoded ahead, gives its sinks
+//!   what they need, and knows where it is.
 //! - [`mime`]: which types can be played, for `canPlayType()`.
 //!
 //! Reading blocks: a source waits for bytes that haven't come. So a player does
@@ -66,6 +67,8 @@ mod track_reader;
 mod video;
 mod video_decoder;
 mod video_frame;
+mod video_renderer_algorithm;
+mod video_sink;
 mod vorbis;
 mod webm_demuxer;
 mod webm_track;
@@ -90,11 +93,12 @@ use symphonia_demuxer::{Format, SymphoniaDemuxer};
 use webm_demuxer::WebmDemuxer;
 
 pub use player::{Player, PlayerClient, PlayerEvent, Preload, Ready};
-pub use video::{VideoCodec, VideoConfig, VideoPacket, VideoRotation};
+pub use video::{VideoCodec, VideoConfig, VideoInfo, VideoPacket, VideoRotation};
 pub use video_decoder::{
     Received, Sent, VideoDecoder, VideoDecoderError, VideoDecoderFactory, Wake,
 };
 pub use video_frame::{DecodedInfo, VideoFrame, VideoPixels};
+pub use video_sink::{VideoEvent, VideoOutput, VideoSink, VideoSinkFactory, VideoSource};
 
 /// Why a file can't be played, or no further.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

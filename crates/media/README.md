@@ -6,7 +6,7 @@ renderer 這一側的播放流程（對應 Chromium 的 `media/filters/` 和 `me
 
 ```rust
 let threads = MediaThreads::new(MAX_MEDIA_THREADS);        // 一個 renderer 一份，所有的 player 共用
-let player = Player::new(source, sinks, &threads, Preload::Auto, client);
+let player = Player::new(source, sinks, video, &threads, Preload::Auto, client); // `video` 是 `None` 就只播聲音
 player.play();
 player.position(TimeTicks::now());                         // 秒，照喇叭實際放出來的
 player.seek(12.5);                                         // 從那裡接著播
@@ -17,12 +17,14 @@ player.set_playback_rate(1.5, true);                       // 從現在起快一
 player.pause();                                            // 丟掉 player 就是關掉
 ```
 
-外面接三樣東西，都是介面：
+外面接的都是介面：
 
 | 介面 | 做什麼 | 誰實作 |
 | --- | --- | --- |
 | `DataSource` | 給檔案裡任何位置的位元組，還沒來就等；`available` 說從一個位置起不用等的到哪裡；`can_jump` 說能不能直接讀別的地方，不用先等前面的全部（`Jumps`：能、不能、試了才知道）；`kept_from` 說不知道多長的檔案開頭丟到哪裡了；`set_byte_rate` 是 player 告訴它播一秒平均要讀多少（在播、或 `Preload::Auto` 時才說）；`interrupt` 讓等著的人先放手，去做別的；`abort` 是不要了 | `Download`（下面） |
 | `AudioSinkFactory`、`AudioSink` | 出聲音：播、暫停、清掉、音量 | `renderer` 的 `AudioOutput`、`AudioStream` |
+| `VideoSinkFactory`、`VideoSink`（`VideoOutput`） | 出畫面：`show` 說現在是哪一張、接下來各在什麼時間，每次都換掉之前說的全部；空的是留在現在這一張。它說畫面不見了（`VideoEvent::Lost`）時會重說一次 | 還只有測試的（`tests/it/screen.rs`） |
+| `VideoDecoderFactory`（也在 `VideoOutput` 裡，可以沒有） | 先試的解碼器，例如顯示卡的；建不出來、中途不行了就用這個 process 裡的 | 還只有測試的（`tests/it/hardware.rs`） |
 | `PlayerClient` | 聽 player 說發生了什麼：長度、`Ready`（`readyState` 的後四級）、播完、錯誤。每件事都帶著那之前 `seek` 過幾次：和元素自己數的不一樣，就是跳之前的事 | 元素的那一邊。呼叫時 player 的鎖還拿著，所以不能回頭呼叫 player，排一個 task 就好 |
 
 聲音是輸出來要的：`AudioSink` 向 `AudioSource`（player 自己）要接下來幾個 frame，沒有就先回 `NotYet`，有了再用 `ready` 叫它。
@@ -86,7 +88,7 @@ decoder.finish();                                          // 沒有下一包了
 
 ## player 怎麼運作
 
-- **三條 thread 碰到同一個 player**：頁面的（播、暫停、問位置）、它的 `Media`（讀和解碼）、聲音的（拿走解好的、說什麼時候聽得到）。共用的狀態在一把鎖後面，讀檔案、解碼和叫 `ready` 時都不拿著它。
+- **幾條 thread 碰到同一個 player**：頁面的（播、暫停、問位置）、它的 `Media`（讀檔案、解聲音）、聲音的（拿走解好的、說什麼時候聽得到），有影像時還有它的 `VideoDecoder`。共用的狀態在一把鎖後面，讀檔案、解碼、叫 `ready` 和 `VideoSink::show` 時都不拿著它。
 - **`Media` thread 有事做才有**（`MediaThreads`）：先解好一些（在播的 2 秒，暫停中的 0.5 秒，`Preload::Metadata` 只要第一段，有了就說 `Ready::Enough`），夠了就收掉，剩一半時再開。一個 renderer 最多 `MAX_MEDIA_THREADS` 條，超過的排隊，在播的先。
 - **有 200 ms 才開始出聲**，中途斷掉之後也一樣，不然馬上又會斷。檔案已經到底時不用等。
 - **位置照輸出說的算**（`AudioClock`）：「第幾個 frame 在什麼時候出來」，前後的照取樣率推。它說的時候那個 frame 多半還沒出來，所以要能往前推。不超過給出去的，也不往回走。暫停時停在當下，聲音實際停的地方晚一點點，接著播時從那裡開始，不會重複也不會漏。
@@ -108,6 +110,20 @@ decoder.finish();                                          // 沒有下一包了
   - 聲音過了接縫時說 `PlayerEvent::StartsAgain`，帶著那個時間。那是預告：之後可能暫停、斷掉、或時間變了再說一次，所以到了那時用 `Player::rounds` 問過了幾輪，和上次一樣就不算。
   - 半路關掉時，接上去的開頭丟掉；已經給了輸出的話，從聽到的地方重新給。
   - 不到 10 ms 的、開頭要不回來的（電台）、最後一段已經給了輸出才打開的，不接，照樣說 `Ended`，由用的人自己跳回去。
+
+### 有影像時
+
+- **影像的 thread（`player/video_renderer.rs`）一圈一圈走**：看現在的時間，決定下一件事（`next_step`，只看不做），放開鎖去做。沒事做時睡到下一張的時間，或被叫醒（`Signal`）；停著而且夠了就收掉。改了任何它看的東西，都要叫 `see_to_pictures`。
+- **哪幾張、現在是哪一張在 `VideoRendererAlgorithm`**，不碰 thread 和時鐘，所以能單獨測。解好的最多排 4 張；解碼器只給人拿著幾張時（`most_held`）排得比那少一張，因為看的人可能還拿著上一張。
+- **時間只有一個，是聲音的**。一張畫面的時間從「它在檔案的第幾個 frame」和 `AudioTimeline`、`AudioClock` 算出來，改速度、循環都在裡面。沒有聲音的地方補靜音；整個檔案都沒有聲音時，一個 frame 是一微秒，不開輸出。
+- **一張畫面從它的時間起就是現在這一張**，到下一張的時間為止。第一張晚一點才開始的，之前也顯示它。
+- **`Ready::Current` 以上要等現在這一張解好**，開始走之前還要接下來 200 ms 內的。走了之後聲音不等影像：來不及的照樣顯示，除非更新的一張也到時間了；該顯示的還沒解好時，沒有別張用到的先不解（`is_skipping`），排回 2 張為止；後面的 key frame 時間到了還沒追上，就清空解碼器從它接。
+- **能走到哪裡**看兩條軌裡讀得比較少的那一條（`State::there`）：影像還沒讀到的地方，聲音先不交給輸出。只有讀完的那一條不算。
+- **兩條軌的封包由 `TrackReader` 一起讀**：兩條都有 2 秒了才停。影像的放進佇列；聲音已經夠了、影像還不夠時，讀到的聲音先留著不解。一共最多 150 MiB，超過就當檔案到這裡為止（Chromium 也是）。
+- **跳了之後，那裡的那一張解好之前，原本的畫面留著**。解碼器要由它的 thread 清空，在那之前它給的都不要；中間沒有別張用到的不解。
+- **循環時影像也接得起來**：兩輪的封包交給同一個解碼器，時間加上那一輪的開頭。半路關掉時，已經交給解碼器的下一輪記成不要，它給了就丟。
+- **解碼器不行了（`Lost`）就換這個 process 裡的**，從最後一個時間已經到了的 key frame 接，所以那之後的封包留著（只有可能不行的解碼器才留）。只在 GPU 上的畫面和 GPU process 一起不見時，清空同一個解碼器再解一次。
+- **關掉 player 不等解碼器**：影像的 thread 自己收，解碼器卡住時也只有它卡住。
 
 ## 拆和解怎麼運作
 
@@ -162,4 +178,4 @@ decoder.finish();                                          // 沒有下一包了
 
 ## 測試
 
-`cargo test -p media`。測試用的 MP3、FLAC、Ogg 和 `ffmpeg` 解出來的樣子在 `tests/data/`（怎麼做的見那裡的 README）；WAV（`wav.rs`）和 FLAC（`flac.rs`）由測試自己組，Ogg 的頁由測試拆開再組（`ogg.rs`）。`broken.rs` 把檔案剪短、改掉幾個位元組，確認不會 panic 也不會卡住，拖曳也是；也在每一次讀的時候打斷它，看之後跳到別的地方對不對。`mp3_frames.rs` 自己做出每一種版本、位元率、聲道的 frame，逐個 packet 和 Symphonia 從頭拆的比；`mp3_seek.rs` 看拖曳之後的聲音和從頭解的是不是一樣，估的差多少。`opus.rs` 是 Opus：開頭不播的有多少種、解碼器留著的。`mp4.rs`、`mp4_forms.rs`、`mp4_fragments.rs` 自己組 MP4（裡面多半是每個 sample 是自己編號的 FLAC）：目錄在前或在後、edit list、同一件事的各種寫法、分段的；`mp4_pictures.rs` 是有影像的：兩條軌放得多開、一段幾張、哪幾張顯示多久、怎麼轉、多長、跳到哪裡，和 `ffmpeg` 做的 `pictures.mp4`；`aac.rs` 是 AAC 的三種，用 `media_ffmpeg` 的樣本和 `tests/data/` 的 `.m4a`；`adts.rs` 是 `.aac`。`webm.rs` 把 Ogg 裡的那幾包裝進自己組的 WebM，解出來的要和 Ogg 的一樣：索引在前、在後、沒有，說不說長度，一個 block 有幾包，時間跳動的。`video_decoder.rs` 是影像的解碼器：畫面的內容、順序、時間、大小和色彩，清空，中途換大小，壞掉的。前五個測試也跑在一個行為像硬體的假解碼器上（`hardware.rs`：自己的 thread、晚一點才回、在路上的包和給人拿著的畫面都有上限、隨時可能不行了）；灰色的 H.264 由測試自己寫（`h264.rs`），大小、像素的形狀和色彩隨它說。`player.rs` 用測試自己的喇叭和檔案（`speaker.rs`）：檔案的每個 sample 是它的編號，所以看拿到的聲音就知道是從哪裡來的；什麼時候聽得到由測試說，不用真的等。`player_seek.rs` 是 player 的跳，`player_loop.rs` 是循環，`player_rate.rs` 是別的速度時什麼時候聽到哪裡（改出來的聲音好不好由 `audio_renderer_algorithm` 自己的測試量：純音的音調和雜音、換速度時有沒有跳、時間對不對）。`download.rs` 由測試當伺服器：給不給一段、什麼時候斷、從哪裡開始給都由它說；`a_file_that_is_read_anywhere` 用固定的亂數讀任何地方，看讀到的對不對、會不會等不到。
+`cargo test -p media`。測試用的 MP3、FLAC、Ogg 和 `ffmpeg` 解出來的樣子在 `tests/data/`（怎麼做的見那裡的 README）；WAV（`wav.rs`）和 FLAC（`flac.rs`）由測試自己組，Ogg 的頁由測試拆開再組（`ogg.rs`）。`broken.rs` 把檔案剪短、改掉幾個位元組，確認不會 panic 也不會卡住，拖曳也是；也在每一次讀的時候打斷它，看之後跳到別的地方對不對。`mp3_frames.rs` 自己做出每一種版本、位元率、聲道的 frame，逐個 packet 和 Symphonia 從頭拆的比；`mp3_seek.rs` 看拖曳之後的聲音和從頭解的是不是一樣，估的差多少。`opus.rs` 是 Opus：開頭不播的有多少種、解碼器留著的。`mp4.rs`、`mp4_forms.rs`、`mp4_fragments.rs` 自己組 MP4（裡面多半是每個 sample 是自己編號的 FLAC）：目錄在前或在後、edit list、同一件事的各種寫法、分段的；`mp4_pictures.rs` 是有影像的：兩條軌放得多開、一段幾張、哪幾張顯示多久、怎麼轉、多長、跳到哪裡，和 `ffmpeg` 做的 `pictures.mp4`；`aac.rs` 是 AAC 的三種，用 `media_ffmpeg` 的樣本和 `tests/data/` 的 `.m4a`；`adts.rs` 是 `.aac`。`webm.rs` 把 Ogg 裡的那幾包裝進自己組的 WebM，解出來的要和 Ogg 的一樣：索引在前、在後、沒有，說不說長度，一個 block 有幾包，時間跳動的。`video_decoder.rs` 是影像的解碼器：畫面的內容、順序、時間、大小和色彩，清空，中途換大小，壞掉的。前五個測試也跑在一個行為像硬體的假解碼器上（`hardware.rs`：自己的 thread、晚一點才回、在路上的包和給人拿著的畫面都有上限、隨時可能不行了）；灰色的 H.264 由測試自己寫（`h264.rs`），大小、像素的形狀和色彩隨它說。`player.rs` 用測試自己的喇叭和檔案（`speaker.rs`）：檔案的每個 sample 是它的編號，所以看拿到的聲音就知道是從哪裡來的；什麼時候聽得到由測試說，不用真的等。`player_video.rs` 是有影像的 player：測試的螢幕（`screen.rs`）照被告訴的時間換畫面，看每一刻看到的是不是那時聽到的那一張；檔案和喇叭由測試做，解碼器是 FFmpeg 或假的硬體；最後一個測試用固定的亂數做各種動作、弄丟解碼器和螢幕，看之後還對不對、有沒有東西沒放掉。`player_seek.rs` 是 player 的跳，`player_loop.rs` 是循環，`player_rate.rs` 是別的速度時什麼時候聽到哪裡（改出來的聲音好不好由 `audio_renderer_algorithm` 自己的測試量：純音的音調和雜音、換速度時有沒有跳、時間對不對）。`download.rs` 由測試當伺服器：給不給一段、什麼時候斷、從哪裡開始給都由它說；`a_file_that_is_read_anywhere` 用固定的亂數讀任何地方，看讀到的對不對、會不會等不到。

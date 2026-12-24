@@ -37,7 +37,9 @@ pub trait VideoDecoder: Send {
     fn reset(&mut self);
 
     /// How many of its pictures others may have at a time: while they have as
-    /// many, it gives none. To wait for more is to wait for ever.
+    /// many, it gives none. To wait for more is to wait for ever. A player needs
+    /// at least three: the one that is seen, the next, and one that the sink
+    /// hasn't let go of yet.
     fn most_held(&self) -> usize;
 }
 

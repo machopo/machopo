@@ -1,16 +1,21 @@
 //! Plays a file (Chromium's `media::PipelineImpl` and `AudioRendererImpl`).
 //!
-//! Three threads meet in a player: the page's, which has it play and asks where
-//! it is; its `Media` thread ([`MediaThreads`]), which reads and decodes ahead,
-//! and ends when that is enough for now; and the sound's, which takes what is
-//! decoded and says when it is heard. What they share is behind one lock, which
-//! none of them keeps while it waits for anything.
+//! Up to four threads meet in a player: the page's, which has it play and asks
+//! where it is; its `Media` thread ([`MediaThreads`]), which reads the file and
+//! decodes the sound ahead, and ends when that is enough for now; the sound's,
+//! which takes what is decoded and says when it is heard; and if the file has
+//! pictures, their own ([`video_renderer`]). What they share is behind one lock,
+//! which none of them keeps while it waits for anything.
+//!
+//! There is one time for all of it, that of the sound. A file that has none for a
+//! while, or none at all, is silent there: its pictures go by what would be heard.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use base::numerics::{clamp_ceil, clamp_floor};
+use gfx::Size;
 use ipc::TimeTicks;
 use protocol::audio::{AudioFormat, StopReason};
 
@@ -20,8 +25,15 @@ use crate::audio_sink::{AudioEvent, AudioSink, AudioSinkFactory, AudioSource, Re
 use crate::decoded_audio::DecodedAudio;
 use crate::demuxer::{Sought, Tracks};
 use crate::file_cache::BLOCK;
+use crate::packet_times::{ticks_by, time_of};
 use crate::track_reader::{Read, Track, TrackReader};
+use crate::video::VideoInfo;
+use crate::video_sink::VideoOutput;
 use crate::{DataSource, Error, MediaThreads};
+
+mod video_renderer;
+
+use video_renderer::{Signal, Video};
 
 /// How much sound there has to be for it to start, and to go on after there was
 /// none: with less it would soon break off again. (Chromium's
@@ -47,7 +59,7 @@ const SHORTEST_ROUND: Duration = Duration::from_millis(10);
 /// How much of a file is read before it plays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Preload {
-    /// What it is, and its first sound.
+    /// What it is, its first sound and its first picture.
     Metadata,
     /// So much that it can start at once.
     Auto,
@@ -67,10 +79,15 @@ pub enum Ready {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PlayerEvent {
     /// The first: how many seconds the file has, as far as it says or can be
-    /// guessed.
-    Metadata { duration: Option<f64> },
-    /// It has this many, as has turned out.
+    /// guessed; and what its pictures are, if it is played with them.
+    Metadata {
+        duration: Option<f64>,
+        video: Option<VideoInfo>,
+    },
+    /// It has this many seconds, as has turned out.
     Duration(f64),
+    /// The picture that is seen is so large from now on, upright.
+    Resized(Size),
     /// More is there than was, or it has run out while it played (`Current`).
     /// Where it is sent there is none of it (`Metadata`), which isn't told: the
     /// first of these after that says that it is there, or at the end.
@@ -100,16 +117,23 @@ pub trait PlayerClient: Send + Sync {
 pub struct Player(Arc<Shared>);
 
 impl Player {
-    /// Of the file `source` has, paused, at full volume.
+    /// Of the file `source` has, paused, at full volume. Its pictures are played
+    /// only if there is a `video` that they go to: without, what it has of them
+    /// doesn't matter.
     pub fn new(
         source: Arc<dyn DataSource>,
         sinks: Arc<dyn AudioSinkFactory>,
+        video: Option<VideoOutput>,
         threads: &MediaThreads,
         preload: Preload,
         client: Box<dyn PlayerClient>,
     ) -> Self {
+        let tracks = match &video {
+            Some(_) => Tracks::SoundAndPictures,
+            None => Tracks::Sound,
+        };
         let state = State {
-            reader: Some(TrackReader::New(Arc::clone(&source))),
+            reader: Some(TrackReader::New(Arc::clone(&source), tracks)),
             seeks: 0,
             elsewhere: false,
             about: false,
@@ -140,17 +164,21 @@ impl Player {
             clock: None,
             heard: 0.0,
             over: None,
+            video: None,
             hold: true,
             waited_for: false,
             ready: Ready::Metadata,
         };
         let shared = Arc::new(Shared {
             source,
+            tracks,
             sinks,
+            video,
             client,
             threads: threads.clone(),
             state: Mutex::new(state),
             sought: Condvar::new(),
+            signal: Arc::default(),
         });
         shared.start(&mut shared.lock());
         Self(shared)
@@ -160,6 +188,7 @@ impl Player {
         let mut state = self.0.lock();
         state.preload = preload;
         self.0.start(&mut state);
+        self.0.see_to_pictures(&mut state);
     }
 
     /// Plays from where it is, as soon as it can.
@@ -179,8 +208,10 @@ impl Player {
             None => self.0.open_sink(&mut state),
         }
         self.0.settle(&mut state);
-        self.0.threads.hurry(&self.0);
+        self.0.threads.media.hurry(&self.0);
+        self.0.threads.pictures.hurry(&self.0);
         self.0.start(&mut state);
+        self.0.see_to_pictures(&mut state);
     }
 
     pub fn pause(&self) {
@@ -194,11 +225,14 @@ impl Player {
         match &state.sink {
             // It says how far the sound got.
             Some(sink) if sounds && !state.silent => sink.sink.pause(),
+            // What is left comes out all the same, and its pictures with it.
+            _ if state.over.is_some() => {}
             _ => {
                 let from = clamp_floor(state.heard);
                 state.close_sink(from);
             }
         }
+        self.0.see_to_pictures(&mut state);
     }
 
     /// At `rate` times its speed from now on, above 0: with its pitch kept, or
@@ -240,6 +274,9 @@ impl Player {
         // It may wait for what was to come next.
         self.0.source.interrupt(true);
         state.decoded.restart(from);
+        if let Some(video) = &mut state.video {
+            video.restart();
+        }
         (state.round, state.rounds) = (0, 0);
         state.turns.clear();
         state.end = None;
@@ -259,6 +296,7 @@ impl Player {
             state.close_sink(from);
         }
         self.0.start(&mut state);
+        self.0.see_to_pictures(&mut state);
         self.0.sought.notify_all();
         state.seeks
     }
@@ -304,6 +342,10 @@ impl Player {
         // What it was to go on with is of no use, nor what is read by now.
         state.turns.clear();
         state.decoded.forget_from(turn);
+        let turned = time_of(turn, state.rate());
+        if let Some(video) = &mut state.video {
+            video.pictures.forget_from(turned);
+        }
         state.end = Some(turn);
         state.elsewhere = true;
         self.0.source.interrupt(true);
@@ -317,6 +359,7 @@ impl Player {
             }
         }
         self.0.settle(&mut state);
+        self.0.see_to_pictures(&mut state);
         drop(self.0.answer(state));
     }
 
@@ -347,7 +390,7 @@ impl Player {
         let end = state.track.and_then(|track| track.frames).map(frames);
         let known = state.about || state.end.is_some() || !state.turns.is_empty();
         let position = match end.filter(|_| known) {
-            Some(end) if state.over.is_some_and(|at| now >= at) => end,
+            Some(end) if state.is_over(now) => end,
             Some(end) => position.min(end),
             None => position,
         };
@@ -361,9 +404,10 @@ impl Drop for Player {
         state.closed = true;
         // What it has for a source is this player.
         state.sink = None;
+        self.0.close_pictures(&mut state);
         drop(state);
         self.0.source.abort();
-        self.0.threads.forget(&self.0);
+        self.0.threads.media.forget(&self.0);
     }
 }
 
@@ -372,12 +416,17 @@ impl Drop for Player {
 // may be in the middle of a read as the page drops the player.
 pub(crate) struct Shared {
     source: Arc<dyn DataSource>,
+    tracks: Tracks,
     sinks: Arc<dyn AudioSinkFactory>,
+    video: Option<VideoOutput>,
     client: Box<dyn PlayerClient>,
     threads: MediaThreads,
     state: Mutex<State>,
-    /// It was sent elsewhere.
+    /// It was sent elsewhere, or its pictures wait for a packet.
     sought: Condvar,
+    /// What its `VideoDecoder` thread waits for.
+    // An `Arc`, as a decoder has it too, which may do its work after that thread.
+    signal: Arc<Signal>,
 }
 
 /// A moment is a frame of the track. One that starts again counts on: they are
@@ -441,7 +490,10 @@ struct State {
     /// All of it has been heard, at this time.
     over: Option<TimeTicks>,
 
-    /// Its sound waits until there is more of it.
+    /// None if there is nothing to be seen, or nobody to see it.
+    video: Option<Video>,
+
+    /// It waits until there is more of it.
     hold: bool,
     /// The sink asked for sound that wasn't there.
     waited_for: bool,
@@ -456,7 +508,9 @@ struct Sink {
 
 /// What a `Media` thread does next.
 enum Next {
-    Read,
+    Read {
+        wants_sound: bool,
+    },
     /// How long it is may show by now.
     Measure,
     Sleep(Duration),
@@ -466,7 +520,7 @@ enum Next {
 
 impl State {
     fn rate(&self) -> u32 {
-        self.track.map_or(1, |track| track.format.sample_rate)
+        self.track.map_or(1, |track| track.rate)
     }
 
     /// How many frames `duration` has.
@@ -486,9 +540,25 @@ impl State {
         clamp_floor(self.algorithm.position())
     }
 
-    /// How many frames are decoded and not given.
+    /// Up to where its pictures have been read.
+    fn pictures_end(&self) -> u64 {
+        let read_to = self
+            .video
+            .as_ref()
+            .and_then(|video| video.pictures.read_to());
+        read_to.map_or(u64::MAX, |read_to| ticks_by(read_to, self.rate()))
+    }
+
+    /// Up to where there is all that it takes to play: sound that is decoded, and
+    /// pictures that are read. It waits for the file there, but not for those to be
+    /// decoded: the sound goes on if that takes too long.
+    fn there(&self) -> u64 {
+        self.decoded.end().min(self.pictures_end())
+    }
+
+    /// How many frames there are that haven't been given.
     fn ahead(&self) -> u64 {
-        self.decoded.end().saturating_sub(self.given())
+        self.there().saturating_sub(self.given())
     }
 
     /// How many of them there are to be.
@@ -511,22 +581,30 @@ impl State {
         Some(clamp_ceil(bytes_a_frame * f64::from(self.rate()) * speed))
     }
 
+    fn is_over(&self, now: TimeTicks) -> bool {
+        self.over.is_some_and(|at| now >= at)
+    }
+
+    /// Where what comes out at `now` is from, if anything does.
+    fn out_by(&self, now: TimeTicks) -> Option<f64> {
+        let clock = self.clock.as_ref()?;
+        let position = self.timeline.position_at(clock.frames_at(now))?;
+        let most = if self.silent {
+            frames(self.there())
+        } else {
+            self.algorithm.position()
+        };
+        Some(position.min(most))
+    }
+
     fn position(&mut self, now: TimeTicks) -> f64 {
-        if let Some(end) = self.end.filter(|_| self.over.is_some_and(|at| now >= at)) {
+        if let Some(end) = self.end.filter(|_| self.is_over(now)) {
             self.heard = frames(end);
         } else if let Some(clock) = self.clock.filter(|_| self.playing) {
-            let most = if self.silent {
-                frames(self.decoded.end())
-            } else {
-                self.algorithm.position()
-            };
-            let out = clock.frames_at(now);
-            if let Some(position) = self.timeline.position_at(out) {
-                // A time that has turned out to be another may be an earlier
-                // one.
-                self.heard = self.heard.max(position.min(most));
-            }
-            self.timeline.forget_before(out);
+            // A time that has turned out to be another may be an earlier one.
+            let out = self.out_by(now).unwrap_or(0.0);
+            self.heard = self.heard.max(out);
+            self.timeline.forget_before(clock.frames_at(now));
         }
         // Only once some of the next round is heard: that may be long in coming.
         while let Some(turn) = self.turns.pop_front_if(|turn| frames(*turn) < self.heard) {
@@ -536,10 +614,23 @@ impl State {
         self.heard
     }
 
+    /// The moment with which the round began that is read.
+    fn round_read(&self) -> u64 {
+        self.turns.back().copied().unwrap_or(self.round)
+    }
+
     /// The track's frame that is decoded next.
     fn next_frame(&self) -> u64 {
-        let round = self.turns.back().copied().unwrap_or(self.round);
-        self.decoded.end().saturating_sub(round)
+        self.decoded.end().saturating_sub(self.round_read())
+    }
+
+    /// Whether a picture that is seen soon can't be decoded for want of another
+    /// packet: it may take some that are far ahead, however much sound there is.
+    fn needs_packet(&self) -> bool {
+        let soon = self.given().saturating_add(self.enough());
+        let soon = duration_of(frames(soon), self.rate());
+        let video = self.video.as_ref();
+        video.is_some_and(|video| video.needs_packet_by(soon))
     }
 
     /// The first frame that it can go back to, if there is one. Of a file whose
@@ -607,7 +698,7 @@ impl State {
     }
 
     fn has_work(&self) -> bool {
-        let little = self.ahead() < (self.enough() / 2).max(1);
+        let little = self.ahead() < (self.enough() / 2).max(1) || self.needs_packet();
         self.track.is_none() || self.silent || (self.end.is_none() && little)
     }
 }
@@ -631,7 +722,7 @@ impl Shared {
     fn wake(self: &Arc<Self>, state: &mut State) {
         if !state.working {
             state.working = true;
-            self.threads.start(Arc::clone(self), state.playing);
+            self.threads.media.start(Arc::clone(self), state.playing);
         }
     }
 
@@ -646,7 +737,11 @@ impl Shared {
             player: Arc::clone(self),
             sink: state.sinks,
         };
-        let Some(sink) = self.sinks.create(track.format, Arc::new(source)) else {
+        let sink = track.format.and_then(|format| {
+            let source = Arc::new(source);
+            self.sinks.create(format, source)
+        });
+        let Some(sink) = sink else {
             state.be_silent(TimeTicks::now());
             return;
         };
@@ -664,20 +759,29 @@ impl Shared {
     }
 
     /// Sees to what follows from how much there is.
-    fn settle(&self, state: &mut State) {
+    fn settle(self: &Arc<Self>, state: &mut State) {
         if state.track.is_none() || state.failed {
             return;
         }
         let ahead = state.ahead();
         let all = state.end.is_some();
-        if all || ahead >= state.frames_for(START) {
+        // A picture that has to be decoded first is waited for only here: as it
+        // starts, and where it was sent to.
+        let start = state.given().saturating_add(state.frames_for(START));
+        let start = duration_of(frames(start), state.rate());
+        let video = state.video.as_ref();
+        let is_seen = video.is_none_or(|video| video.pictures.is_found());
+        let can_start = video.is_none_or(|video| video.pictures.can_start(start));
+        if can_start && (all || ahead >= state.frames_for(START)) {
             state.hold = false;
         }
         // All that is to be there before it plays is enough, though it be no
         // more than its first sound: a page may wait for that to have it play
         // (as in Chromium's `WebMediaPlayerImpl`, once it has suspended itself).
         let enough = state.frames_for(AHEAD_PAUSED).min(state.enough());
-        let ready = if all || ahead >= enough {
+        let ready = if !is_seen {
+            Ready::Metadata
+        } else if all || ahead >= enough {
             Ready::Enough
         } else if ahead >= state.frames_for(START) {
             Ready::Future
@@ -701,6 +805,7 @@ impl Shared {
                 at: TimeTicks::now(),
                 until: None,
             });
+            self.see_to_pictures(state);
         }
     }
 
@@ -743,7 +848,7 @@ impl Shared {
         state.algorithm.restart(clamp_floor(position));
         if state.end.is_some_and(|end| position >= frames(end)) {
             self.end(state, now);
-        } else if position >= frames(state.decoded.end()) {
+        } else if position >= frames(state.there()) {
             state.clock = None;
             self.starve(state);
         }
@@ -756,21 +861,24 @@ impl Shared {
             return Next::Rest;
         }
         if state.track.is_none() {
-            return Next::Read;
+            return Next::Read { wants_sound: true };
         }
         if state.is_to_measure(&*self.source) {
             return Next::Measure;
         }
         let enough = state.enough();
-        if state.end.is_none() && state.ahead() < enough {
-            return Next::Read;
+        if state.end.is_none() && (state.ahead() < enough || state.needs_packet()) {
+            let sound = state.decoded.end().saturating_sub(state.given());
+            return Next::Read {
+                wants_sound: sound < enough,
+            };
         }
         if !state.silent {
             return Next::Rest;
         }
         // Until there is something to read again, or its end.
         let left = if state.end.is_some() { 0 } else { enough / 2 };
-        let until = state.decoded.end().saturating_sub(left);
+        let until = state.there().saturating_sub(left);
         // It is told when it starts again.
         let turn = state.turns.front().map(|turn| turn.saturating_add(1));
         let until = frames(turn.map_or(until, |turn| until.min(turn)));
@@ -785,16 +893,18 @@ impl Shared {
             return;
         };
         loop {
-            match self.next(&mut state) {
-                Next::Read => {}
+            let wants_sound = match self.next(&mut state) {
+                Next::Read { wants_sound } => wants_sound,
                 Next::Measure => {
                     drop(state);
-                    let demuxer = crate::open(Arc::clone(&self.source), Tracks::Sound);
+                    let mut again = TrackReader::New(Arc::clone(&self.source), self.tracks);
+                    let read = again.read(0, true);
                     state = self.lock();
                     // It may have been interrupted.
                     state.measured = !state.elsewhere;
-                    let frames = demuxer.ok().and_then(|new| new.audio()?.frames);
-                    if let Some(frames) = frames {
+                    if let Ok(Read::Track(track, _)) = read
+                        && let Some(frames) = track.frames
+                    {
                         self.has_frames(&mut state, frames);
                     }
                     continue;
@@ -812,7 +922,7 @@ impl Shared {
                     state.working = false;
                     return;
                 }
-            }
+            };
             let from = state.next_frame();
             let elsewhere = std::mem::take(&mut state.elsewhere);
             if elsewhere {
@@ -825,9 +935,9 @@ impl Shared {
             let read = if elsewhere {
                 reader.seek(from)
             } else {
-                reader.read(from)
+                reader.read(from, wants_sound)
             };
-            let place = reader.place();
+            let (place, video_to) = (reader.place(), reader.video_to());
             state = self.lock();
             if state.closed {
                 return;
@@ -836,9 +946,13 @@ impl Shared {
                 // It isn't wanted any more, or was interrupted.
                 continue;
             }
-            self.took(&mut state, read);
+            self.took(&mut state, read, video_to);
             if let Some(place) = place {
                 state.is_at(place, &*self.source);
+            }
+            let video = state.video.as_ref();
+            if video.is_some_and(|video| video.pictures.is_full()) {
+                reader.cut();
             }
             state = self.answer(state);
         }
@@ -858,21 +972,42 @@ impl Shared {
         self.lock()
     }
 
-    /// What a `Media` thread read.
-    fn took(self: &Arc<Self>, state: &mut State, read: Result<Read, Error>) {
+    /// What a `Media` thread read. From `video_to` on, since the start of the file,
+    /// there may be pictures that it hasn't; none if it has them all.
+    fn took(
+        self: &Arc<Self>,
+        state: &mut State,
+        read: Result<Read, Error>,
+        video_to: Option<Duration>,
+    ) {
         // It may have run out as this was read.
         self.keep_time(state, TimeTicks::now());
+        let pictures_waited = state.pictures_wait();
+        let round = time_of(state.round_read(), state.rate());
+        let in_round = |time: Duration| time.saturating_add(round);
+        if let Some(video) = &mut state.video {
+            video.pictures.set_read_to(video_to.map(in_round));
+        }
         match read {
-            Ok(Read::Track(track)) => {
-                let rate = track.format.sample_rate;
+            Ok(Read::Track(track, pictures)) => {
                 state.track = Some(track);
-                state.decoded = DecodedAudio::new(track.format.channels);
-                state.algorithm.set_format(track.format);
-                let duration = track.frames.map(|count| seconds(frames(count), rate));
-                self.tell(state, PlayerEvent::Metadata { duration });
+                // It keeps the time of one that has no sound, too.
+                let format = track.format.unwrap_or(AudioFormat {
+                    sample_rate: track.rate,
+                    channels: 0,
+                });
+                state.decoded = DecodedAudio::new(format.channels);
+                state.algorithm.set_format(format);
+                let video = pictures.as_ref().map(VideoInfo::of);
+                state.video = pictures
+                    .zip(self.video.as_ref())
+                    .map(|(config, output)| Video::new(config, output));
+                let duration = track.frames.map(|count| seconds(frames(count), track.rate));
+                self.tell(state, PlayerEvent::Metadata { duration, video });
                 if state.playing {
                     self.open_sink(state);
                 }
+                self.see_to_pictures(state);
             }
             Ok(Read::Sought(sought, frames)) => {
                 state.about = sought == Sought::About;
@@ -881,11 +1016,20 @@ impl Shared {
                 }
             }
             Ok(Read::Samples(samples)) => {
-                let heard = clamp_floor(self.position(state, TimeTicks::now()));
-                let needed = state.algorithm.needs_from();
-                state.decoded.forget_before(needed.min(heard));
+                self.forget_heard(state);
                 state.decoded.push(samples);
                 state.reach = state.reach.max(state.next_frame());
+            }
+            Ok(Read::Silence(count)) => {
+                self.forget_heard(state);
+                state.decoded.push_silence(count);
+                state.reach = state.reach.max(state.next_frame());
+            }
+            Ok(Read::Picture(mut packet)) => {
+                packet.time = packet.time.map(in_round);
+                if let Some(video) = &mut state.video {
+                    video.push(packet);
+                }
             }
             Ok(Read::End(shown)) => {
                 let end = state.decoded.end();
@@ -893,14 +1037,27 @@ impl Shared {
                 self.has_frames(state, shown.or(known).unwrap_or(end));
                 self.is_decoded_to(state, end);
             }
-            Err(error) => {
-                state.heard = self.position(state, TimeTicks::now());
-                state.close_sink(0);
-                state.failed = true;
-                self.tell(state, PlayerEvent::Error(error));
-            }
+            Err(error) => self.fail(state, error),
         }
         self.settle(state);
+        if pictures_waited {
+            self.see_to_pictures(state);
+        }
+    }
+
+    /// There is room again for as much sound as was heard.
+    fn forget_heard(&self, state: &mut State) {
+        let heard = clamp_floor(self.position(state, TimeTicks::now()));
+        let needed = state.algorithm.needs_from();
+        state.decoded.forget_before(needed.min(heard));
+    }
+
+    /// It goes no further, for what is in its file.
+    fn fail(&self, state: &mut State, error: Error) {
+        state.heard = self.position(state, TimeTicks::now());
+        state.close_sink(0);
+        state.failed = true;
+        self.tell(state, PlayerEvent::Error(error));
     }
 
     /// The track is decoded to its end, which is at `end`: it starts again
@@ -980,7 +1137,12 @@ impl AudioSource for Source {
         }
         let state = &mut *guard;
         let from = state.algorithm.position();
+        let speed = state.algorithm.playback_rate();
+        let to = from + frames(count.into()) * speed;
+        let has_pictures = state.end.is_some() || to <= frames(state.pictures_end());
+        let spans = state.timeline.spans_begun();
         let is_there = !state.hold
+            && has_pictures
             && state.algorithm.fill(
                 &state.decoded,
                 state.end,
@@ -994,6 +1156,10 @@ impl AudioSource for Source {
         }
         self.player.tell_turns(state, from);
         self.player.start(state);
+        if state.timeline.spans_begun() != spans {
+            // At another speed, the pictures that follow are seen at other times.
+            self.player.see_to_pictures(state);
+        }
         if state
             .end
             .is_some_and(|end| state.algorithm.position() >= frames(end))
@@ -1029,21 +1195,21 @@ impl AudioSource for Source {
                 at,
                 reason,
             } if flushes == last_flush && !state.silent => {
-                if !state.playing {
+                if state.playing {
+                    if let Some(clock) = &mut state.clock {
+                        clock.until = Some(frame);
+                    }
+                    match reason {
+                        StopReason::Ended => self.player.end(&mut state, at),
+                        StopReason::Starved => self.player.starve(&mut state),
+                        // And it plays again.
+                        StopReason::Paused => {}
+                    }
+                } else {
                     // The page was told less, and is told no more for now.
                     let position = state.timeline.position_at(frames(frame));
                     let from = position.unwrap_or(0.0).max(state.heard);
                     state.close_sink(clamp_floor(from));
-                    return;
-                }
-                if let Some(clock) = &mut state.clock {
-                    clock.until = Some(frame);
-                }
-                match reason {
-                    StopReason::Ended => self.player.end(&mut state, at),
-                    StopReason::Starved => self.player.starve(&mut state),
-                    // And it plays again.
-                    StopReason::Paused => {}
                 }
             }
             // From before it was flushed, or before nobody heard it.
@@ -1065,9 +1231,10 @@ impl AudioSource for Source {
                 state.algorithm.restart(from);
                 state.silent = false;
                 state.flush();
-                drop(self.player.answer(state));
+                state = self.player.answer(state);
             }
         }
+        self.player.see_to_pictures(&mut state);
     }
 }
 
@@ -1132,6 +1299,7 @@ mod tests {
         let player = Player::new(
             Arc::new(Silence(frames)),
             Arc::new(NoSinks),
+            None,
             &MediaThreads::new(0),
             Preload::Auto,
             Box::new(NoClient),
@@ -1145,9 +1313,9 @@ mod tests {
         let mut state = player.0.lock();
         loop {
             match player.0.next(&mut state) {
-                Next::Read => {
-                    let read = reader.read(state.decoded.end());
-                    player.0.took(&mut state, read);
+                Next::Read { wants_sound } => {
+                    let read = reader.read(state.decoded.end(), wants_sound);
+                    player.0.took(&mut state, read, None);
                 }
                 Next::Sleep(duration) => return duration,
                 Next::Measure | Next::Rest => panic!("nothing to do"),
