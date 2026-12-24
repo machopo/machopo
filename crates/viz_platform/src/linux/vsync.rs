@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
 use rustix::io::Errno;
-use rustix::time::Timespec;
+use rustix::time::{ClockId, Timespec, clock_gettime};
 use wayland_client::EventQueue;
 use wayland_client::backend::{ReadEventsGuard, WaylandError};
 
@@ -58,6 +58,10 @@ pub(crate) struct CallbackPacer {
     /// `interval` is what the compositor reported, not what was measured
     /// between callbacks.
     reported: bool,
+    /// A refresh the compositor reported, from which the others are
+    /// counted. It stays good over idle time: the interval is told to the
+    /// nanosecond, and the first request after asks anew.
+    refresh: Option<Instant>,
     active: bool,
     /// When the callback that hasn't come yet was asked for.
     outstanding: Option<Instant>,
@@ -74,6 +78,7 @@ impl CallbackPacer {
         Self {
             interval: clamp_vsync_interval(interval),
             reported: false,
+            refresh: None,
             active: false,
             outstanding: None,
             last_callback: None,
@@ -86,10 +91,34 @@ impl CallbackPacer {
         self.interval
     }
 
-    /// The compositor reported the output's refresh interval.
-    pub(crate) fn set_reported_interval(&mut self, interval: Duration) {
-        self.interval = clamp_vsync_interval(interval);
-        self.reported = true;
+    /// The compositor reported that the output refreshed at `at`, and does
+    /// every `interval`, as far as it says either.
+    pub(crate) fn on_presented(&mut self, at: Option<Instant>, interval: Option<Duration>) {
+        // Without an interval there are no others to count from this one.
+        self.refresh = interval.and(at);
+        if let Some(interval) = interval {
+            self.interval = clamp_vsync_interval(interval);
+            self.reported = true;
+        }
+    }
+
+    /// The output's last refresh by `now`.
+    fn last_refresh(&self, now: Instant) -> Instant {
+        self.refresh
+            .and_then(|refresh| {
+                let part = |of: Duration| {
+                    let nanos = of.as_nanos().checked_rem(self.interval.as_nanos())?;
+                    u64::try_from(nanos).ok().map(Duration::from_nanos)
+                };
+                let past = if refresh <= now {
+                    part(now.saturating_duration_since(refresh))?
+                } else {
+                    self.interval
+                        .checked_sub(part(refresh.saturating_duration_since(now))?)?
+                };
+                now.checked_sub(past)
+            })
+            .unwrap_or(now)
     }
 
     fn request(&mut self, now: Instant) -> FrameRequest {
@@ -105,10 +134,7 @@ impl CallbackPacer {
     }
 
     fn tick(&self, now: Instant) -> VSyncTick {
-        VSyncTick {
-            timestamp: now,
-            interval: self.interval,
-        }
+        VSyncTick::new(now, self.interval)
     }
 
     /// Ticks are wanted, or no longer. A callback to ask for, if none is on
@@ -150,7 +176,11 @@ impl CallbackPacer {
                 smooth_measured_interval(self.interval, now.saturating_duration_since(previous));
         }
         self.last_callback = Some(now);
-        (Some(self.tick(now)), Some(self.request(now)))
+        let tick = VSyncTick {
+            refresh: self.last_refresh(now),
+            ..self.tick(now)
+        };
+        (Some(tick), Some(self.request(now)))
     }
 
     /// The timer's tick, if one is due at `now`: the first when the
@@ -189,6 +219,18 @@ impl CallbackPacer {
     pub(crate) fn is_software(&self) -> bool {
         self.software_next.is_some()
     }
+}
+
+/// `at`, a time the compositor told, where our own clock says `clock` at
+/// `now`. A compositor may have another clock, whose times are far from ours:
+/// feedback comes within a few refreshes of what it is about, on either
+/// side. (The kernel's time of a refresh is when its first line is scanned
+/// out, up to a millisecond after it tells the compositor.)
+fn on_our_clock(at: Duration, now: Instant, clock: Duration) -> Option<Instant> {
+    let (ago, ahead) = (clock.saturating_sub(at), at.saturating_sub(clock));
+    (ago.max(ahead) < Duration::from_secs(1))
+        .then(|| now.checked_sub(ago)?.checked_add(ahead))
+        .flatten()
 }
 
 /// What `VizCompositorThread` and the worker share.
@@ -358,12 +400,14 @@ fn run_vsync_worker(
             break;
         }
         let now = Instant::now();
-        if let Some(interval) = events
-            .refresh_ns
-            .take()
-            .and_then(refresh_interval_from_presentation_feedback)
-        {
-            pacer.set_reported_interval(interval);
+        if let Some(presented) = events.presented.take() {
+            let clock = clock_gettime(ClockId::Monotonic);
+            pacer.on_presented(
+                presented
+                    .at
+                    .and_then(|at| on_our_clock(at, now, Duration::try_from(clock).ok()?)),
+                refresh_interval_from_presentation_feedback(presented.refresh_ns),
+            );
         }
         let mut request = pacer.set_active(control.active.load(Ordering::SeqCst), now);
         let mut tick = None;
@@ -467,13 +511,7 @@ mod tests {
 
         let t1 = at(t0, 5_000);
         let (tick, request) = pacer.on_callback(t1);
-        assert_eq!(
-            tick,
-            Some(VSyncTick {
-                timestamp: t1,
-                interval: HZ60
-            })
-        );
+        assert_eq!(tick, Some(VSyncTick::new(t1, HZ60)));
         assert_eq!(
             request,
             Some(FrameRequest {
@@ -548,13 +586,7 @@ mod tests {
 
         assert_eq!(pacer.on_time(at(t0, 99_999)), None);
         let t1 = at(t0, 100_000);
-        assert_eq!(
-            pacer.on_time(t1),
-            Some(VSyncTick {
-                timestamp: t1,
-                interval: HZ60
-            })
-        );
+        assert_eq!(pacer.on_time(t1), Some(VSyncTick::new(t1, HZ60)));
         assert!(pacer.is_software());
         assert_eq!(pacer.deadline(), Some(t1 + HZ60));
 
@@ -625,13 +657,82 @@ mod tests {
 
         // Reported, it is taken as it is and measuring stops.
         let reported = Duration::from_nanos(6_944_444);
-        pacer.set_reported_interval(reported);
+        pacer.on_presented(None, Some(reported));
         pacer.on_callback(at(t0, 25_000));
         pacer.on_callback(at(t0, 60_000));
         assert_eq!(pacer.interval(), reported);
         // Out of a display's range, it is clamped.
-        pacer.set_reported_interval(Duration::from_secs(1));
+        pacer.on_presented(None, Some(Duration::from_secs(1)));
         assert_eq!(pacer.interval(), crate::MAX_HARDWARE_VSYNC_INTERVAL);
+    }
+
+    /// The compositor's callbacks come as unevenly as they like; the
+    /// refreshes their ticks tell are whole intervals from the one it
+    /// reported.
+    #[test]
+    fn a_callbacks_tick_has_the_outputs_last_refresh() {
+        let t0 = Instant::now();
+        let ten = Duration::from_millis(10);
+        let mut pacer = CallbackPacer::new(HZ60);
+        pacer.set_active(true, t0);
+        let refresh = |pacer: &mut CallbackPacer, micros| {
+            let (tick, _) = pacer.on_callback(at(t0, micros));
+            let tick = tick.unwrap();
+            assert_eq!(tick.timestamp, at(t0, micros));
+            tick.refresh
+        };
+        // None is known.
+        assert_eq!(refresh(&mut pacer, 1_000), at(t0, 1_000));
+        pacer.on_presented(Some(at(t0, 5_000)), Some(ten));
+        for (callback, last) in [
+            (5_000, 5_000),
+            (14_999, 5_000),
+            (15_000, 15_000),
+            (26_000, 25_000),
+            (44_000, 35_000),
+        ] {
+            assert_eq!(refresh(&mut pacer, callback), at(t0, last), "{callback}");
+        }
+
+        // One may be reported before it comes.
+        pacer.on_presented(Some(at(t0, 60_000)), Some(ten));
+        for (callback, last) in [(49_000, 40_000), (59_000, 50_000), (60_000, 60_000)] {
+            assert_eq!(refresh(&mut pacer, callback), at(t0, last), "{callback}");
+        }
+
+        // It is still known after idle time.
+        pacer.set_active(false, at(t0, 70_000));
+        pacer.on_callback(at(t0, 71_000));
+        pacer.set_active(true, at(t0, 900_000));
+        assert_eq!(refresh(&mut pacer, 908_000), at(t0, 900_000));
+
+        // The timer that stands in for the callbacks has its own.
+        let stood_in = at(t0, 1_009_000);
+        assert_eq!(pacer.on_time(stood_in).unwrap().refresh, stood_in);
+
+        // An output that doesn't refresh evenly, and a time of no refresh.
+        pacer.on_presented(Some(at(t0, 1_020_000)), None);
+        assert_eq!(refresh(&mut pacer, 1_028_000), at(t0, 1_028_000));
+        assert_eq!(pacer.interval(), ten);
+        pacer.on_presented(Some(at(t0, 1_030_000)), Some(ten));
+        assert_eq!(refresh(&mut pacer, 1_038_000), at(t0, 1_030_000));
+        pacer.on_presented(None, Some(ten));
+        assert_eq!(refresh(&mut pacer, 1_048_000), at(t0, 1_048_000));
+    }
+
+    /// A time of the compositor's is as long ago, or to come, as its clock,
+    /// which is ours, says; one a second away is another clock's.
+    #[test]
+    fn a_time_of_another_clock_is_none() {
+        let now = Instant::now();
+        let clock = Duration::from_secs(100);
+        let ago = |ms| on_our_clock(clock - Duration::from_millis(ms), now, clock);
+        assert_eq!(ago(0), Some(now));
+        assert_eq!(ago(999), Some(now - Duration::from_millis(999)));
+        assert_eq!(ago(1000), None);
+        let ahead = |ms| on_our_clock(clock + Duration::from_millis(ms), now, clock);
+        assert_eq!(ahead(1), Some(now + Duration::from_millis(1)));
+        assert_eq!(ahead(1000), None);
     }
 
     #[test]

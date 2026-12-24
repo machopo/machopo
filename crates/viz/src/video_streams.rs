@@ -18,17 +18,20 @@ use crate::display::SharedImageHandle;
 /// those after it moved ([`Bias`]).
 const CLOSE: Duration = Duration::from_micros(1500);
 
-/// When the display refreshes: at a tick, and each `interval` from there.
+/// When the display refreshes: `last` before a tick, and each `interval`
+/// from there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Refresh {
     tick: TimeTicks,
+    last: TimeTicks,
     interval: Duration,
 }
 
 impl Refresh {
-    pub(crate) fn new(tick: TimeTicks, interval: Duration) -> Self {
+    pub(crate) fn new(tick: TimeTicks, last: TimeTicks, interval: Duration) -> Self {
         Self {
             tick,
+            last,
             interval: interval.max(MIN_VSYNC_INTERVAL),
         }
     }
@@ -36,14 +39,19 @@ impl Refresh {
     /// As `tick` says, whose time is this process's own alone: `now` and
     /// `now_ticks` are the same moment on both clocks.
     pub(crate) fn of(tick: VSyncTick, now: Instant, now_ticks: TimeTicks) -> Self {
-        let ago = now.saturating_duration_since(tick.timestamp);
-        Self::new(
-            now_ticks.checked_sub(ago).unwrap_or(now_ticks),
-            tick.interval,
-        )
+        let ticks = |at| {
+            let ago = now.saturating_duration_since(at);
+            now_ticks.checked_sub(ago).unwrap_or(now_ticks)
+        };
+        Self::new(ticks(tick.timestamp), ticks(tick.refresh), tick.interval)
     }
 
-    /// The first refresh after `now`: when what is drawn now is seen.
+    /// When what is drawn `now` is seen: for an interval from the tick, at
+    /// the refresh after `last`, and so on. What is drawn from one tick to
+    /// the next is seen at once, wherever in between the display refreshes.
+    ///
+    /// A window's compositor may take a refresh more to show it, which isn't
+    /// counted, as Chromium doesn't: every picture is as much later.
     pub(crate) fn after(self, now: TimeTicks) -> TimeTicks {
         let since = now.saturating_since(self.tick).as_nanos();
         let ahead = since
@@ -53,7 +61,7 @@ impl Refresh {
             .and_then(|nanos| u64::try_from(nanos).ok());
         // Past half a thousand years of nanoseconds, or the clock's end.
         ahead
-            .and_then(|nanos| self.tick.checked_add(Duration::from_nanos(nanos)))
+            .and_then(|nanos| self.last.checked_add(Duration::from_nanos(nanos)))
             .unwrap_or(now)
     }
 }
@@ -317,7 +325,7 @@ mod tests {
     /// tick, however long ago that was, and never the moment itself.
     #[test]
     fn the_next_refresh_is_intervals_from_the_tick() {
-        let refresh = Refresh::new(at(500), Duration::from_millis(2));
+        let refresh = Refresh::new(at(500), at(500), Duration::from_millis(2));
         for (now, next) in [
             (500, 2500),
             (501, 2500),
@@ -327,21 +335,31 @@ mod tests {
         ] {
             assert_eq!(refresh.after(at(now)), at(next), "{now}");
         }
+        // Where the refreshes aren't at the ticks, what is drawn till the
+        // next tick is seen at one, on either side of a refresh between.
+        let refresh = Refresh::new(at(500), at(-1000), Duration::from_millis(2));
+        for (now, next) in [(500, 1000), (1001, 1000), (2499, 1000), (2500, 3000)] {
+            assert_eq!(refresh.after(at(now)), at(next), "{now}");
+        }
         // An interval no display has, and a tick of the clock's end.
-        let none = Refresh::new(at(0), Duration::ZERO);
+        let none = Refresh::new(at(0), at(0), Duration::ZERO);
         assert_eq!(none.after(at(0)), at(1000));
         let end = at(0).checked_add(Duration::MAX / 2).unwrap();
-        assert_eq!(Refresh::new(at(0), REFRESH).after(end), end);
-        let long = Refresh::new(end, Duration::MAX);
+        assert_eq!(Refresh::new(at(0), at(0), REFRESH).after(end), end);
+        let long = Refresh::new(end, end, Duration::MAX);
         assert_eq!(long.after(end), end);
 
         // A tick is as long ago on one clock as on the other.
         let (now, ticks) = (Instant::now(), at(5000));
         let tick = VSyncTick {
             timestamp: now - Duration::from_micros(300),
+            refresh: now - Duration::from_micros(700),
             interval: Duration::from_micros(1000),
         };
-        assert_eq!(Refresh::of(tick, now, ticks).after(ticks), at(5700));
+        assert_eq!(
+            Refresh::of(tick, now, ticks),
+            Refresh::new(at(4700), at(4300), Duration::from_micros(1000))
+        );
     }
 
     /// The last picture whose time has come is shown, however many have,

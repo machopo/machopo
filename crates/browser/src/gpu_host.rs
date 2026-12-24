@@ -990,9 +990,13 @@ fn on_the_shared_clock(
     now: Instant,
     now_ticks: ipc::TimeTicks,
 ) -> gpu_channel::VSyncTick {
-    let ago = now.saturating_duration_since(tick.timestamp);
+    let shared = |at| {
+        let ago = now.saturating_duration_since(at);
+        now_ticks.checked_sub(ago).unwrap_or(now_ticks)
+    };
     gpu_channel::VSyncTick {
-        at: now_ticks.checked_sub(ago).unwrap_or(now_ticks),
+        at: shared(tick.timestamp),
+        refresh: shared(tick.refresh),
         interval: tick.interval,
     }
 }
@@ -1370,13 +1374,14 @@ mod tests {
     fn a_ticks_time_goes_on_the_clock_every_process_reads() {
         let (now, now_ticks) = (Instant::now(), ipc::TimeTicks::now());
         let interval = Duration::from_micros(8_333);
-        let tick = |timestamp| viz::VSyncTick {
-            timestamp,
-            interval,
-        };
         let ago = Duration::from_millis(3);
+        let tick = |timestamp| viz::VSyncTick {
+            refresh: now - ago * 2,
+            ..viz::VSyncTick::new(timestamp, interval)
+        };
         let sent = on_the_shared_clock(tick(now - ago), now, now_ticks);
         assert_eq!(sent.at, now_ticks.checked_sub(ago).unwrap());
+        assert_eq!(sent.refresh, now_ticks.checked_sub(ago * 2).unwrap());
         assert_eq!(sent.interval, interval);
         let ahead = on_the_shared_clock(tick(now + ago), now, now_ticks);
         assert_eq!(ahead.at, now_ticks);

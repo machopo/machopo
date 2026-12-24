@@ -560,9 +560,13 @@ impl<P: Platform> HeldChannels<P> {
 /// as the clock every process reads (`now_ticks`, read with `now`) says
 /// it was. The interval is a display's, whatever the browser said.
 fn tick_here(tick: gpu_channel::VSyncTick, now: Instant, now_ticks: ipc::TimeTicks) -> VSyncTick {
-    let ago = now_ticks.saturating_since(tick.at);
+    let here = |at| {
+        let ago = now_ticks.saturating_since(at);
+        now.checked_sub(ago).unwrap_or(now)
+    };
     VSyncTick {
-        timestamp: now.checked_sub(ago).unwrap_or(now),
+        timestamp: here(tick.at),
+        refresh: here(tick.refresh),
         interval: viz_platform::clamp_vsync_interval(tick.interval),
     }
 }
@@ -1538,15 +1542,18 @@ mod tests {
         let (now, now_ticks) = (Instant::now(), ipc::TimeTicks::now());
         let tick = |ago: Duration, interval| gpu_channel::VSyncTick {
             at: now_ticks.checked_sub(ago).unwrap(),
+            refresh: now_ticks.checked_sub(ago / 3).unwrap(),
             interval,
         };
         let eight = Duration::from_micros(8_333);
         let here = tick_here(tick(Duration::from_millis(3), eight), now, now_ticks);
         assert_eq!(here.timestamp, now - Duration::from_millis(3));
+        assert_eq!(here.refresh, now - Duration::from_millis(1));
         assert_eq!(here.interval, eight);
 
         let ahead = gpu_channel::VSyncTick {
             at: now_ticks.checked_add(Duration::from_millis(3)).unwrap(),
+            refresh: now_ticks,
             interval: eight,
         };
         assert_eq!(tick_here(ahead, now, now_ticks).timestamp, now);
@@ -1571,6 +1578,7 @@ mod tests {
         let gpu = Gpu::ticked(Some(ticks));
         let tick = |micros| gpu_channel::VSyncTick {
             at: ipc::TimeTicks::now(),
+            refresh: ipc::TimeTicks::now(),
             interval: Duration::from_micros(micros),
         };
         gpu.browser.send(to_gpu::VSYNC, &tick(8_333)).unwrap();

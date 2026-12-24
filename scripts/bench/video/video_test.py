@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tests of `bench.py video` (`video.py`): what it makes of what the test
-says, the CPU time of a process, and its report.
+says or a trace has, the CPU time of a process, and its reports.
 
     python3 scripts/bench/video/video_test.py
 """
@@ -9,11 +9,19 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import video  # noqa: E402
+
+
+def message(*fields) -> bytes:
+    """A protobuf message of `(number, value)`, all of them small: an int, or
+    bytes."""
+    return b"".join(bytes([number << 3, value]) if isinstance(value, int)
+                    else bytes([number << 3 | 2, len(value)]) + value for number, value in fields)
 
 
 class Video(unittest.TestCase):
@@ -43,6 +51,36 @@ class Video(unittest.TestCase):
         got = {"pictures": 300, "unseen": 0, "unseen_most": 1, "late": 0, "late_most": 0, "cpu": 0.25}
         text = video.report(dict.fromkeys(video.CASES, got), 3, "perf")
         self.assertEqual(text.count("| 0 (1) | 0 (0) | 25.0% |"), len(video.CASES))
+
+    def test_a_picture_is_seen_as_viz_says_so(self):
+        # A `TrackEvent`'s type and track, and its name, whose number has two bytes.
+        def packet(at: int, name: bytes) -> bytes:
+            event = message((9, 1), (11, 7)) + b"\xba\x01" + bytes([len(name)]) + name
+            return message((1, message((10, 1), (8, at), (11, event))))
+
+        with tempfile.TemporaryDirectory() as folder:
+            trace = Path(folder) / "t.pftrace"
+            trace.write_bytes(packet(30, b"Receive VideoFramesShown") + packet(10, b"Receive BeginFrame")
+                              + packet(20, b"Receive VideoFramesShown") + packet(40, b"Send VideoFramesShown"))
+            self.assertEqual(video.shown_at(trace), [20, 30])
+
+    def test_what_nobody_saw_of_a_file(self):
+        # Ten a second, of which the first is seen before it plays.
+        every = [100 * n * 10**6 for n in range(1, 10)]
+        self.assertEqual(video.of_file([1, *every], 2, 10), {"seen": 10, "unseen": 0, "stood": []})
+        # The fifth isn't, and the ninth is late.
+        some = [at for at in every if at != 400 * 10**6]
+        some[-2] += 60 * 10**6
+        self.assertEqual(video.of_file(some, 2, 10), {"seen": 9, "unseen": 1, "stood": [(0.2, 200.0), (0.6, 160.0)]})
+        with self.assertRaises(SystemExit):
+            video.of_file([1], 2, 10)
+
+    def test_every_file_is_in_the_report(self):
+        run = {"seen": 10, "unseen": 0, "stood": [], "cpu": None}
+        worst = {"seen": 7, "unseen": 3, "stood": [(0.2, 200.0), (0.6, 160.0)], "cpu": 0.5}
+        text = video.files_report({"a.mp4": [run, worst, run], "b.webm": [run]}, True)
+        self.assertIn("| a.mp4 | 3 | 10 | 0 (3) | 0 (2) | 200 ms | 50% |\n", text)
+        self.assertIn("| b.webm | 1 | 10 | 0 (0) | 0 (0) | — | — |\n", text)
 
 
 if __name__ == "__main__":

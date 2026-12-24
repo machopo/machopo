@@ -583,10 +583,7 @@ fn a_gpu_process_that_crashed_is_started_again_and_draws() {
     draw(blue, 2).unwrap();
     let drawn = copy(&mut host, &from_viz).expect("a copy from the new one");
     assert_eq!(drawn.pixels[..], [0, 0, 255, 255].repeat(8)[..]);
-    let tick = viz::VSyncTick {
-        timestamp: Instant::now(),
-        interval: Duration::from_micros(8_333),
-    };
+    let tick = viz::VSyncTick::new(Instant::now(), Duration::from_micros(8_333));
     assert!(forward(tick), "ticks go to the new one");
 
     host.shutdown();
@@ -631,10 +628,7 @@ fn a_gpu_process_none_starts_again_in_place_of_falls_back_without_its_display() 
     );
     assert_eq!(host.gpu_process_id(), None);
     assert!(seen.gone.load(Ordering::SeqCst), "the display is let go");
-    let tick = viz::VSyncTick {
-        timestamp: Instant::now(),
-        interval: Duration::from_micros(8_333),
-    };
+    let tick = viz::VSyncTick::new(Instant::now(), Duration::from_micros(8_333));
     assert!(!forward(tick), "a tick forwarded");
     host.viz()
         .send(VizMsg::Display(protocol::viz::DisplayMsg::ForceRedraw))
@@ -876,10 +870,7 @@ fn a_gpu_process_is_ticked_by_the_browsers_display() {
     );
     assert_eq!(seen.starts.try_recv(), Ok(true));
 
-    let tick = viz::VSyncTick {
-        timestamp: Instant::now(),
-        interval: Duration::from_micros(8_333),
-    };
+    let tick = viz::VSyncTick::new(Instant::now(), Duration::from_micros(8_333));
     assert!(forward(tick));
     let deadline = Instant::now() + TIMEOUT;
     let args = loop {

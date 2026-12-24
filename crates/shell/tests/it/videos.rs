@@ -58,10 +58,7 @@ impl Display {
             while !has_ended.load(Ordering::Relaxed) {
                 timestamp += REFRESH;
                 std::thread::sleep(timestamp.saturating_duration_since(Instant::now()));
-                let tick = VSyncTick {
-                    timestamp,
-                    interval: REFRESH,
-                };
+                let tick = VSyncTick::new(timestamp, REFRESH);
                 if is_active.load(Ordering::Relaxed) && to.send(tick).is_err() {
                     return;
                 }

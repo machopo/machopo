@@ -236,9 +236,10 @@ mod tests {
     fn a_videos_picture_waits_for_the_clients_frames_but_not_past_its_time() {
         let start = Instant::now();
         let ms = |n| start + Duration::from_millis(n);
+        // A tick's time is what counts, not the refresh before it.
         let tick = |timestamp| VSyncTick {
-            timestamp,
-            interval: Duration::from_millis(9),
+            refresh: timestamp - Duration::from_millis(4),
+            ..VSyncTick::new(timestamp, Duration::from_millis(9))
         };
         let mut scheduler = DisplayScheduler::new();
         assert!(!scheduler.should_draw_videos(start, false));

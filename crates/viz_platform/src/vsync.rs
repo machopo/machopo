@@ -147,11 +147,25 @@ pub fn smooth_measured_interval(previous: Duration, sample: Duration) -> Duratio
 /// A single VSync pulse emitted by a hardware display clock or software timer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VSyncTick {
+    /// When it came: there is about an `interval` from here to draw in.
     pub timestamp: Instant,
+    /// The display's last refresh before it, which is what is as even as
+    /// the display: a Wayland compositor's callback comes as long after as
+    /// it likes, each time anew. `timestamp` where nothing else is known.
+    pub refresh: Instant,
     pub interval: Duration,
 }
 
 impl VSyncTick {
+    /// One that comes as evenly as the display refreshes.
+    pub const fn new(timestamp: Instant, interval: Duration) -> Self {
+        Self {
+            timestamp,
+            refresh: timestamp,
+            interval,
+        }
+    }
+
     /// Nominal refresh interval in milliseconds for `BeginFrameArgs`.
     pub fn interval_ms(self) -> f64 {
         self.interval.as_secs_f64() * 1000.0
@@ -368,12 +382,10 @@ impl VSyncSource for SoftwareVSyncSource {
         let next = advance_interval(scheduled, now, self.interval);
         self.next_tick = Some(next);
         self.last_scheduled = Some(next);
-        Some(VSyncTick {
-            // When it was due, not when the thread came to it: what is
-            // timed by the ticks is as even as they are.
-            timestamp: next.checked_sub(self.interval).unwrap_or(now),
-            interval: self.interval,
-        })
+        // When it was due, not when the thread came to it: what is timed by
+        // the ticks is as even as they are.
+        let due = next.checked_sub(self.interval).unwrap_or(now);
+        Some(VSyncTick::new(due, self.interval))
     }
 }
 
@@ -396,10 +408,7 @@ mod tests {
         src.set_active(false);
         assert_eq!(heard.try_iter().collect::<Vec<_>>(), [true, false]);
 
-        let tick = VSyncTick {
-            timestamp: Instant::now(),
-            interval: Duration::from_micros(8_333),
-        };
+        let tick = VSyncTick::new(Instant::now(), Duration::from_micros(8_333));
         sent.send(tick).unwrap();
         let rx = src.external_receiver().expect("ticks come by a receiver");
         assert_eq!(rx.try_recv(), Ok(tick));

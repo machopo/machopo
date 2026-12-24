@@ -23,7 +23,9 @@ use wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
 
 use super::*;
-use crate::{DEFAULT_VSYNC_INTERVAL, NativeWindowHandles, PlatformPresenter, VSyncSource};
+use crate::{
+    DEFAULT_VSYNC_INTERVAL, NativeWindowHandles, PlatformPresenter, VSyncSource, VSyncTick,
+};
 
 #[derive(Default)]
 struct HostState {
@@ -453,10 +455,19 @@ fn a_window_is_shown_ticked_by_the_compositor_and_resized_without_error() {
     // commit with a buffer would have the timer tick here, after the
     // watchdog's time.)
     while ticks.try_recv().is_ok() {}
+    let mut last: Option<VSyncTick> = None;
     for _ in 0..12 {
-        ticks
+        let tick = ticks
             .recv_timeout(Duration::from_secs(10))
             .expect("ticks go on");
+        // The refreshes they tell are whole intervals apart, however the
+        // callbacks come (but for what the interval says anew).
+        if let Some(last) = last.replace(tick) {
+            let intervals = (tick.refresh - last.refresh).div_duration_f64(tick.interval);
+            let off = (intervals - intervals.round()).abs();
+            assert!(off < 0.05, "{last:?} {tick:?}");
+        }
+        assert!(tick.refresh < tick.timestamp, "no refresh was reported");
     }
     assert!(vsync.ticked_by_frame_callbacks());
 

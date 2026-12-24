@@ -126,10 +126,12 @@ pub struct GpuInit {
 /// Browser -> GPU process ([`to_gpu::VSYNC`]): the browser's display
 /// ticked (Chromium's `BeginFrameArgs`' `frame_time` and `interval`):
 /// `at` on the clock every process of the machine reads alike, so the GPU
-/// process has the time on its own; `interval` until the next.
+/// process has the time on its own; the display's last `refresh` before it,
+/// on the same; `interval` until the next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct VSyncTick {
     pub at: ipc::TimeTicks,
+    pub refresh: ipc::TimeTicks,
     pub interval: std::time::Duration,
 }
 

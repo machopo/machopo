@@ -16,22 +16,34 @@ process for each second of the video, less that of the same page with a
 small video paused. Each is the median of `--runs` runs; the pictures' most
 is there too.
 
+With `--files`, those files in a `<video>` instead, muted, from their start to
+their end, in machopo as it is run otherwise (`--window`: in a real window, on
+the screen as it is): what is decoded, whose time its sound tells. Its trace
+says when Viz drew another picture. The report (`files.md`, `files.json`) has
+the pictures nobody saw, how often one stood longer than its time and the
+longest of those, and the CPU time of all machopo's processes (on Linux).
+
 Standard library only.
 """
 
 from __future__ import annotations
 
 import ctypes
+import html
 import json
 import os
 import statistics
 import subprocess
 import sys
+import time
 from datetime import date
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "calls"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "raster"))
+import common  # noqa: E402
+from raster import trace_now  # noqa: E402
 from calls import test_binary  # noqa: E402
 from common import ROOT  # noqa: E402
 
@@ -131,6 +143,118 @@ def report(results: dict[str, dict[str, float]], runs: int, profile: str) -> str
     return "\n".join(lines) + "\n"
 
 
+# A page that is one video.
+PAGE = """<!DOCTYPE html>
+<title>A video</title>
+<style>body { margin: 0; background: black } video { display: block; width: 100vw; height: 100vh }</style>
+<video src="%s" muted preload="auto"></video>
+"""
+
+
+def shown_at(trace: Path) -> list[int]:
+    """When another picture was seen, ns: each time Viz told the renderer whose
+    `trace` it is so, which it does as it has drawn it."""
+    return sorted(at for _, at, _, _, name, *_ in common.perfetto_track_packets(trace)
+                  if name == "Receive VideoFramesShown")
+
+
+def of_file(times: list[int], start: int, rate: float) -> dict:
+    """What was seen, `times` (`shown_at`), of a file of `rate` pictures a
+    second that was played from `start` on, its first picture seen before:
+    how many were, how many nobody saw between the second and the last of
+    them, and after how many seconds one stood for how long, ms, that stood
+    half as long again as it should."""
+    times = [at for at in times if at >= start]
+    if not times:
+        raise SystemExit("nothing was seen, as its trace has it")
+    stood = [(round((one - times[0]) / 1e9, 2), round((next_ - one) / 1e6, 1))
+             for one, next_ in zip(times, times[1:]) if next_ - one > 1.5e9 / rate]
+    unseen = round((times[-1] - times[0]) * rate / 1e9) + 1 - len(times)
+    return {"seen": len(times) + 1, "unseen": max(0, unseen), "stood": stood}
+
+
+def play_file(binary: Path, file: Path, rate: float, window: bool) -> dict:
+    """`file` played once by a machopo of its own."""
+    page, trace = RESULTS / "file.html", RESULTS / "file.pftrace"
+    page.write_text(PAGE % html.escape(file.as_uri()), encoding="utf-8", newline="\n")
+    for old in [trace, *common.child_traces(trace)]:
+        old.unlink(missing_ok=True)
+    arguments = [str(binary), "--remote-debugging-pipe", *([] if window else ["--headless"])]
+    with (RESULTS / "file.log").open("w", encoding="utf-8", newline="\n") as log:
+        process, to_browser, from_browser = common.start_with_pipe(
+            arguments, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+            env={**os.environ, "MACHOPO_TRACE": str(trace)})
+        machopo = common.CdpPipe(process, to_browser, from_browser)
+        machopo.name = "machopo"
+        try:
+            session = machopo.navigate(page.as_uri())
+            machopo.call("Machopo.waitForLoad", {}, timeout=60)
+
+            def video(expression: str):
+                return machopo.evaluate(f"(video => {expression})(document.querySelector('video'))", session)
+
+            def until(expression: str, seconds: float) -> None:
+                deadline = time.monotonic() + seconds
+                while not video(expression):
+                    if video("video.error") or time.monotonic() > deadline:
+                        raise SystemExit(f"{file} isn't played: {RESULTS / 'file.log'}")
+                    time.sleep(0.2)
+
+            until("video.readyState == HTMLMediaElement.HAVE_ENOUGH_DATA", 30)
+            # The window has come up by then, and its first picture.
+            time.sleep(2)
+            seconds = video("video.duration")
+            before, start = common.process_tree_cpu(process.pid), trace_now()
+            video("void video.play()")
+            until("video.ended", seconds + 30)
+            after = common.process_tree_cpu(process.pid)
+        finally:
+            machopo.close()
+    traces = [shown_at(child) for child in common.child_traces(trace)]
+    cpu = None if before is None or after is None else (after - before) / seconds
+    return {**of_file(max(traces, key=len, default=[]), start, rate), "cpu": cpu}
+
+
+def files_report(runs: dict[str, list[dict]], window: bool) -> str:
+    lines = [
+        f"# Files in a `<video>` ({date.today().isoformat()})",
+        "",
+        f"machopo {'in a real window' if window else 'headless'}; the median of the runs, and the most of any in "
+        "brackets. Stood: how often a picture was seen half as long again as it should, and the longest. CPU: of one "
+        "CPU, all of machopo's processes.",
+        "",
+        "| File | Runs | Seen | Never seen | Stood | Longest | CPU |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for file, got in runs.items():
+        unseen, stood = [run["unseen"] for run in got], [len(run["stood"]) for run in got]
+        longest = max((ms for run in got for _, ms in run["stood"]), default=None)
+        cpu = [run["cpu"] for run in got if run["cpu"] is not None]
+        lines.append(f"| {file} | {len(got)} | {statistics.median(run['seen'] for run in got):g} | {statistics.median(unseen):g} ({max(unseen)}) | "
+                     f"{statistics.median(stood):g} ({max(stood)}) | {f'{longest:g} ms' if longest else '—'} | "
+                     f"{f'{statistics.median(cpu):.0%}' if cpu else '—'} |")
+    return "\n".join(lines) + "\n"
+
+
+def play_files(args) -> int:
+    files = [Path(file).resolve() for file in args.files]
+    for file in files:
+        if not file.is_file():
+            print(f"no file {file}")
+            return 2
+    binary = common.machopo_binary(args.profile)
+    runs: dict[str, list[dict]] = {file.name: [] for file in files}
+    for n in range(args.runs):
+        for file in files:
+            runs[file.name].append(play_file(binary, file, args.rate, args.window))
+            print(f"{n + 1}/{args.runs} {file.name}: {runs[file.name][-1]}", flush=True)
+    (RESULTS / "files.json").write_text(json.dumps(runs, indent=2), encoding="utf-8", newline="\n")
+    text = files_report(runs, args.window)
+    (RESULTS / "files.md").write_text(text, encoding="utf-8", newline="\n")
+    print(text)
+    return 0
+
+
 def cmd_video(args) -> int:
     cases = args.cases.split(",") if args.cases else CASES
     for case in cases:
@@ -138,6 +262,8 @@ def cmd_video(args) -> int:
             print(f"no case {case}; the cases: {', '.join(CASES)}")
             return 2
     RESULTS.mkdir(parents=True, exist_ok=True)
+    if args.files:
+        return play_files(args)
     binary = test_binary("shell", args.profile)
     every = list(dict.fromkeys([*map(without_video, cases), *cases]))
     runs: dict[str, list[dict]] = {case: [] for case in every}

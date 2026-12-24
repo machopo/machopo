@@ -123,8 +123,12 @@ def main() -> int:
     video = sub.add_parser(
         "video",
         help="whether a video plays on while its page scrolls, or its main or compositor thread stops, and its CPU "
-        "time, with a player that stands in for a decoder's (target/bench/video/video.md)",
+        "time, with a player that stands in for a decoder's (target/bench/video/video.md); or with --files, whether "
+        "all pictures of those are seen in a <video> (target/bench/video/files.md)",
     )
+    video.add_argument("--files", nargs="+", metavar="FILE", help="play these instead, each from its start to its end")
+    video.add_argument("--rate", type=float, default=60, help="how many pictures a second --files have (default 60)")
+    video.add_argument("--window", action="store_true", help="play --files in a real window, not headless")
     video.add_argument("--cases", help="only these (comma-separated): VIDEO-PAGE-STOPS, a video of 1080p60 or 4k30, a "
                        "page still or scrolls, what stops nothing, main or compositor (1080p60-scrolls-main)")
     video.add_argument("--runs", type=int, default=3, help="runs of each, the median taken (default 3)")

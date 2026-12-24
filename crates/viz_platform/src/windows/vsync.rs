@@ -434,10 +434,7 @@ fn run_vsync_worker(
             last_tick = Some(now);
         }
 
-        let tick = VSyncTick {
-            timestamp: now,
-            interval,
-        };
+        let tick = VSyncTick::new(now, interval);
         if !deliver(&shared, &tick_tx, tick) {
             break;
         }

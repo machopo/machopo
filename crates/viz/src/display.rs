@@ -987,7 +987,7 @@ impl<R: DirectRenderer> Display<R> {
             renderer,
             shared_images_made: false,
             copy_results: Vec::new(),
-            refresh: Refresh::new(TimeTicks::now(), DEFAULT_VSYNC_INTERVAL),
+            refresh: Refresh::new(TimeTicks::now(), TimeTicks::now(), DEFAULT_VSYNC_INTERVAL),
             videos_shown: Vec::new(),
         }
     }

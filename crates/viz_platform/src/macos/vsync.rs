@@ -196,10 +196,7 @@ define_class!(
                         "viz_platform: macOS CADisplayLink refresh interval changed"
                     );
                 }
-                let tick = VSyncTick {
-                    timestamp: Instant::now(),
-                    interval,
-                };
+                let tick = VSyncTick::new(Instant::now(), interval);
                 // One that isn't taken any more is ended by the loop's next
                 // heartbeat, or by the source's drop.
                 deliver(&ivars.shared, &ivars.tick_tx, tick);
@@ -502,10 +499,7 @@ fn run_vsync_worker(
             // Window occluded / off-screen / display asleep: emit a low-rate
             // heartbeat tick so activation deadlines never stall indefinitely.
             tracing::debug!("viz_platform: macOS CADisplayLink heartbeat timeout");
-            let tick = VSyncTick {
-                timestamp: Instant::now(),
-                interval: shared.load_interval(),
-            };
+            let tick = VSyncTick::new(Instant::now(), shared.load_interval());
             if !deliver(&shared, &tick_tx, tick) {
                 break;
             }
@@ -576,10 +570,7 @@ mod tests {
     fn a_tick_goes_where_it_is_forwarded_once_it_is() {
         let shared = SharedState::new(DEFAULT_VSYNC_INTERVAL);
         let (tick_tx, tick_rx) = bounded(TICK_CHANNEL_CAPACITY);
-        let tick = VSyncTick {
-            timestamp: Instant::now(),
-            interval: Duration::from_micros(8_333),
-        };
+        let tick = VSyncTick::new(Instant::now(), Duration::from_micros(8_333));
         assert!(deliver(&shared, &tick_tx, tick));
         assert_eq!(tick_rx.try_recv(), Ok(tick));
         // A full channel drops the tick, and goes on.

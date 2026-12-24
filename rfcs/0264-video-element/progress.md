@@ -19,7 +19,7 @@
 | 2a WebM 和 MP4 裡的 VP9 | ✅ | 2026-12-24 |
 | 2b 沒有人看時不解碼；解碼器 10 秒沒有用到就放掉 | ✅ | 2026-12-25 |
 | 2c 沒有聲音的影片在背景分頁裡暫停 | ✅ | 2026-12-25 |
-| 2d 用真的 `<video>` 量 1080p 60 fps；整段的檢查 | | |
+| 2d 用真的 `<video>` 量 1080p 60 fps；Wayland 上照螢幕真正的更新時刻挑圖；整段的檢查 | ✅ | 2026-12-25 |
 | 3 控制列、`poster`、全螢幕 | | |
 | 4 script 拿得到畫面 | | |
 
@@ -106,6 +106,9 @@
 | | 靠 `autoplay` 播的，藏著時不會自己又播，回來之後捲出畫面照樣暫停 | DOM：`an_autoplaying_video_of_a_hidden_page` |
 | | 網頁的 `visibilitychange` 跑完才暫停、才接著播 | `cargo test -p dom_js --test it media_elements`：`a_silent_video_while_the_page_is_hidden` |
 | | 播放器說得出檔案有沒有聲音 | 播：`pictures_alone_go_by_the_clock_of_the_computer`；元素：`what_a_player_says_is_told_to_its_element` |
+| 2d | 真的 `<video>` 播 1080p 60 fps，幾張沒有人看到、哪裡停住、花多少 CPU | `python3 scripts/bench.py video --files 檔案… --window`；工具自己的測試：`python3 scripts/bench/video/video_test.py` |
+| | Wayland 的每拍帶著螢幕上一次真正的更新，不管通知什麼時候來；閒置之後還認得；沒有回報、別的時鐘的不用 | `cargo test -p viz_platform --lib vsync`：`a_callbacks_tick_has_the_outputs_last_refresh`、`a_time_of_another_clock_is_none`；真的視窗：`MACHOPO_WINDOW_TESTS=1 cargo test -p viz_platform --lib a_window_is_shown` |
+| | 它送得到 GPU process；圖照它挑，等網頁一起畫的期限照通知的時刻 | `cargo test -p browser --lib gpu_host`、`cargo test -p viz --lib -- viz_main video_streams display_scheduler` |
 
 ## 做過的檢查
 
@@ -239,3 +242,23 @@
 - `cargo test`：`dom` 534、`dom_api` 399、`dom_js` 1,083、`media` 480、`renderer` 427，全過；clippy、`cargo fmt --check`、`sanity.py` 的八項和 `scenarios video` 也是。
 - 上游的 WPT 沒有測這件事的（`page-visibility/` 和 `media-elements/` 都沒有），所以寫在 `dom`、`dom_js` 的測試和情境裡。
 - mutation test：弄壞 32 個地方，漏了 3 個。2 個補了測試，重跑都抓到（播完之後切走再切回來不會又從頭播；分頁看得到時，知道檔案有沒有聲音那一刻不會停）；另一個是等價的（`docs/test-gaps.md`）。
+
+**2d**
+
+2026-12-25，同一台（AMD Ryzen AI、Radeon 890M，GNOME 的 Wayland，60 Hz），`perf` profile。
+
+- **`bench.py video --files`**：`ffmpeg` 剪的三個檔案，都有聲音、靜音播。CPU 是所有 process 加起來，100% 是一顆。
+
+| 檔案 | 張數 | 真的視窗 5 次：沒有人看到的，中位數（最多） | headless 2 次 | CPU |
+| --- | ---: | ---: | ---: | ---: |
+| H.264 1080p 60 fps，20 秒 | 1,208 | 1（2） | 0 | 37% |
+| VP9 1080p 60 fps，20 秒 | 1,200 | 0（2） | 0 | 41% |
+| H.264 4K 60 fps，16 秒 | 976，檔案結尾自己少 4 張 | 6（7） | 4 | 78% |
+
+- 視窗裡漏的：開頭最多 1 張，其他是 GNOME 自己跳過一次更新、沒有通知我們的時候（用 `WAYLAND_DEBUG` 的紀錄對過 6 次，漏的張數等於跳過的次數加 1 或 2）。
+- **量的時候找到一個錯，已改**：我們把 GNOME 通知「可以畫了」的時刻當成螢幕更新的時刻，但是通知在更新之後 1 到 16 毫秒來，每次不一樣。圖片的時間剛好落在邊上時，會有的停兩次更新、有的看不到：同樣的檔案，有幾次一次漏 24 到 30 張。現在用 `wp_presentation` 回報的更新時刻，20 秒只差 0.04 毫秒；Chromium 也用它校正。第一版把「比收到的時候還晚一點點」的回報當成別的時鐘丟掉，所以只好了一半，也已改（驅動說的是第一行開始掃描的時刻，會比通知晚不到 1 毫秒）。
+- 一張圖實際出現在螢幕上，比 Viz 算的固定晚一次更新（GNOME 在下一次合成才拿我們畫的）；不另外算，和 Chromium 一樣。
+- **Windows 和 macOS 最後量的時候要看的**：兩邊的每一拍還是用收到的時刻。`bench.py video --files … --window` 漏得多時，macOS 可以改用 display link 自己說的時刻（`timestamp`）。
+- mutation test：弄壞 22 個地方，漏了 1 個（等網頁一起畫的期限從哪個時刻算），測試裡兩個時刻剛好一樣，改了之後抓到。
+- **整段**：`cargo test --workspace` 10,074 個過（3 個 ignored）、clippy、`cargo fmt --check`、八個 `sanity.py`、`protocol_overview.py --check` 都過。WPT 跑 `media-elements/`、`the-video-element/`、CSP 的 `media-src/`、`mixed-content` 裡有影片的、`screen-wake-lock/` 和三個版面的：165 個測試、593 項檢查，都和預期一樣（5 個停用）。真視窗的情境 `video` 過，截圖看過。
+- 沒有跑 `test.py boundary`：這一段沒有動到 Browser 和 renderer 之間的東西（只有 Browser 送給 GPU process 的那一拍多一個時刻）。

@@ -48,10 +48,34 @@ use crate::presenter::{
 pub(crate) struct Events {
     /// A `wl_surface.frame` callback came.
     pub frame_done: bool,
-    /// The refresh interval a presentation feedback reported, in nanoseconds.
-    pub refresh_ns: Option<u32>,
+    /// What a presentation feedback reported.
+    pub presented: Option<Presented>,
     /// The compositor's dmabuf feedback, read as a GPU process's window opens.
     pub feedback: super::dmabuf_host::FeedbackReader,
+}
+
+/// A presentation feedback's `presented` event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Presented {
+    /// The output's refresh, on the compositor's clock: `None` if what was
+    /// presented wasn't with one.
+    pub at: Option<Duration>,
+    /// The time from one refresh to the next, in nanoseconds; 0 if there is
+    /// no such.
+    pub refresh_ns: u32,
+}
+
+impl Presented {
+    /// As the event has it: the time in seconds, whose upper half is on its
+    /// own, and nanoseconds.
+    fn new(secs: (u32, u32), nanos: u32, refresh_ns: u32, with_refresh: bool) -> Self {
+        let secs = u64::from(secs.0) << 32 | u64::from(secs.1);
+        let at = Duration::from_secs(secs).saturating_add(Duration::from_nanos(nanos.into()));
+        Self {
+            at: with_refresh.then_some(at),
+            refresh_ns,
+        }
+    }
 }
 
 delegate_noop!(Events: ignore WlCompositor);
@@ -101,8 +125,24 @@ impl Dispatch<WpPresentationFeedback, ()> for Events {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wp_presentation_feedback::Event::Presented { refresh, .. } = event {
-            state.refresh_ns = Some(refresh);
+        if let wp_presentation_feedback::Event::Presented {
+            tv_sec_hi,
+            tv_sec_lo,
+            tv_nsec,
+            refresh,
+            flags,
+            ..
+        } = event
+        {
+            let with_refresh = flags
+                .into_result()
+                .is_ok_and(|kind| kind.contains(wp_presentation_feedback::Kind::Vsync));
+            state.presented = Some(Presented::new(
+                (tv_sec_hi, tv_sec_lo),
+                tv_nsec,
+                refresh,
+                with_refresh,
+            ));
         }
     }
 }
@@ -717,6 +757,18 @@ mod tests {
             physical: Size::new(width, height),
             scale,
         }
+    }
+
+    #[test]
+    fn a_presented_events_time_is_that_of_a_refresh_or_none() {
+        let presented = Presented::new((1, 2), 3, 4, true);
+        assert_eq!(presented.at, Some(Duration::new((1 << 32) + 2, 3)));
+        assert_eq!(presented.refresh_ns, 4);
+        let without = Presented::new((1, 2), 3, 4, false);
+        assert_eq!((without.at, without.refresh_ns), (None, 4));
+        // More nanoseconds than a second has, and the longest time.
+        let most = Presented::new((u32::MAX, u32::MAX), u32::MAX, 0, true);
+        assert_eq!(most.at, Some(Duration::MAX));
     }
 
     #[test]

@@ -592,7 +592,8 @@ where
             // busy answering the previous BeginFrame (Chromium's MISSED catch-up).
             let mut missed_vsync: Option<VSyncTick> = None;
             // When the display refreshes, by its last tick.
-            let mut refresh = Refresh::new(TimeTicks::now(), vsync.interval());
+            let now_ticks = TimeTicks::now();
+            let mut refresh = Refresh::new(now_ticks, now_ticks, vsync.interval());
 
             let notify_activated = |core: &mut DisplayCore, told: Vec<VizHostMsg>| {
                 if told.is_empty() {
@@ -2889,12 +2890,7 @@ mod tests {
         let say = |msg| tx.send(VizMsg::FrameSink(root, msg)).unwrap();
         let tick = |interval| {
             let timestamp = Instant::now();
-            ticks
-                .send(VSyncTick {
-                    timestamp,
-                    interval,
-                })
-                .unwrap();
+            ticks.send(VSyncTick::new(timestamp, interval)).unwrap();
         };
         let ticking = |expected: bool| {
             let deadline = Instant::now() + BUSY;
@@ -3265,10 +3261,7 @@ mod tests {
 
         // Push one 120 Hz VSync pulse and verify `BeginFrameArgs.interval_ms`.
         vsync_tx
-            .send(VSyncTick {
-                timestamp: Instant::now(),
-                interval: interval_120hz,
-            })
+            .send(VSyncTick::new(Instant::now(), interval_120hz))
             .unwrap();
         let args = bf_rx
             .recv_timeout(Duration::from_secs(10))
@@ -3581,10 +3574,7 @@ mod tests {
 
         // 1. VSync 1 -> BeginFrame #0 -> submit Frame 1 which blocks CrGpuMain.
         vsync_tx
-            .send(VSyncTick {
-                timestamp: Instant::now(),
-                interval,
-            })
+            .send(VSyncTick::new(Instant::now(), interval))
             .unwrap();
         assert_eq!(
             bf_rx
@@ -3608,10 +3598,7 @@ mod tests {
         //    pipelining issues BeginFrame #1; client submits Frame 2 (now queued
         //    undrawn behind Frame 1).
         vsync_tx
-            .send(VSyncTick {
-                timestamp: Instant::now(),
-                interval,
-            })
+            .send(VSyncTick::new(Instant::now(), interval))
             .unwrap();
         assert_eq!(
             bf_rx
@@ -3635,10 +3622,7 @@ mod tests {
         //    (`vsync_tx` drained + non-embedded `probe` frame token) so we do
         //    not rely on wall-clock sleeps.
         vsync_tx
-            .send(VSyncTick {
-                timestamp: Instant::now(),
-                interval,
-            })
+            .send(VSyncTick::new(Instant::now(), interval))
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while !vsync_tx.is_empty() {
@@ -3664,10 +3648,7 @@ mod tests {
         release_tx.send(()).unwrap();
         assert_eq!(entered_rx.recv_timeout(Duration::from_secs(10)), Ok(()));
         vsync_tx
-            .send(VSyncTick {
-                timestamp: Instant::now(),
-                interval,
-            })
+            .send(VSyncTick::new(Instant::now(), interval))
             .unwrap();
         assert_eq!(
             bf_rx
