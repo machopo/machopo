@@ -5,13 +5,14 @@ use std::time::Duration;
 use gfx::{Size, VideoRotation};
 use protocol::viz::{YuvColorSpace, YuvMatrix, YuvRange};
 
-use crate::h264;
 use crate::video_frame::natural_size;
+use crate::{h264, vp9};
 
 /// How a track's pictures are coded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoCodec {
     H264,
+    Vp9,
 }
 
 /// What a decoder has to know of a track, and what the file says of how its
@@ -44,6 +45,17 @@ impl VideoConfig {
     pub(crate) fn is_referred_to(&self, packet: &VideoPacket) -> bool {
         match self.codec {
             VideoCodec::H264 => h264::is_referred_to(&self.extra_data, &packet.data),
+            // Those that follow may go by how it was coded, even if they aren't
+            // made from it.
+            VideoCodec::Vp9 => true,
+        }
+    }
+
+    /// Whether anything of the packet that is `data` is shown, if the file says when.
+    pub(crate) fn is_shown(&self, data: &[u8]) -> bool {
+        match self.codec {
+            VideoCodec::H264 => true,
+            VideoCodec::Vp9 => vp9::is_shown(data),
         }
     }
 }
@@ -156,6 +168,30 @@ mod tests {
             let turned = |size: (u32, u32)| if is_across { (size.1, size.0) } else { size };
             assert_eq!(shown(None, rotation), turned((720, 576)));
             assert_eq!(shown(Some((16, 15)), rotation), turned((768, 576)));
+        }
+    }
+
+    /// A decoder of these may need any of them for the next, even one that isn't
+    /// shown.
+    #[test]
+    fn none_of_vp9_can_be_left_out() {
+        let config = VideoConfig {
+            codec: VideoCodec::Vp9,
+            size: Size::new(320, 240),
+            pixel_aspect: None,
+            rotation: VideoRotation::None,
+            color_space: None,
+            extra_data: Box::default(),
+        };
+        for (head, is_shown) in [(0x86, true), (0x84, false)] {
+            assert_eq!(config.is_shown(&[head, 0x49]), is_shown);
+            let packet = VideoPacket {
+                data: [head, 0x49].into(),
+                time: None,
+                duration: Duration::ZERO,
+                is_key: false,
+            };
+            assert!(config.is_referred_to(&packet));
         }
     }
 }

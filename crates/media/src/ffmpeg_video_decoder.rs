@@ -34,6 +34,7 @@ impl FfmpegVideoDecoder {
     pub(crate) fn new(config: &VideoConfig) -> Result<Self, Error> {
         let codec = match config.codec {
             VideoCodec::H264 => Codec::H264,
+            VideoCodec::Vp9 => Codec::Vp9,
         };
         let cpus = available_parallelism().map_or(1, |cpus| cpus.get());
         let threads = threads(config.size, cpus.try_into().unwrap_or(u32::MAX));

@@ -71,6 +71,7 @@ mod video_frame;
 mod video_renderer_algorithm;
 mod video_sink;
 mod vorbis;
+mod vp9;
 mod webm_demuxer;
 mod webm_track;
 

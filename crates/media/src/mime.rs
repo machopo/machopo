@@ -1,7 +1,8 @@
 //! Which types of files can be played, for `canPlayType()` and a `<source>`'s
 //! `type` (Chromium's `media::MimeUtil`).
 
-use crate::h264;
+use crate::video::VideoCodec;
+use crate::{h264, vp9};
 
 /// `canPlayType()`'s answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -20,8 +21,8 @@ enum Codecs {
     ImpliedOr(&'static [&'static str]),
     /// It is to name some of them.
     OneOf(&'static [&'static str]),
-    /// Or H.264, which is named with what of it is used.
-    OneOfOrH264(&'static [&'static str]),
+    /// Or of these pictures, which are named with what of them is used.
+    OneOfOrPictures(&'static [&'static str], &'static [VideoCodec]),
 }
 
 /// As Chromium has them. What is here is what [`open`](crate::open) opens.
@@ -42,9 +43,23 @@ const TYPES: &[(&str, Codecs)] = &[
     ("audio/x-m4a", Codecs::OneOf(&AAC)),
     ("audio/aac", Codecs::Implied),
     ("audio/webm", Codecs::OneOf(&["opus", "vorbis"])),
-    ("video/mp4", Codecs::OneOfOrH264(MP4_SOUND)),
-    ("video/x-m4v", Codecs::OneOfOrH264(&AAC)),
-    ("video/3gpp", Codecs::OneOfOrH264(&AAC)),
+    (
+        "video/mp4",
+        Codecs::OneOfOrPictures(MP4_SOUND, &[VideoCodec::H264, VideoCodec::Vp9]),
+    ),
+    (
+        "video/x-m4v",
+        Codecs::OneOfOrPictures(&AAC, &[VideoCodec::H264]),
+    ),
+    (
+        "video/3gpp",
+        Codecs::OneOfOrPictures(&AAC, &[VideoCodec::H264]),
+    ),
+    (
+        "video/webm",
+        // The short names are of what there was first, and only here.
+        Codecs::OneOfOrPictures(&["opus", "vorbis", "vp9", "vp9.0"], &[VideoCodec::Vp9]),
+    ),
 ];
 
 const MP4_SOUND: &[&str] = &[
@@ -78,11 +93,11 @@ pub fn can_play_type(essence: &str, codecs: &str) -> CanPlay {
         return CanPlay::No;
     };
     // How sure it is without a parameter, and what that may name.
-    let (unnamed, known, or_h264) = match known {
-        Codecs::Implied => (CanPlay::Probably, &[][..], false),
-        Codecs::ImpliedOr(known) => (CanPlay::Probably, *known, false),
-        Codecs::OneOf(known) => (CanPlay::Maybe, *known, false),
-        Codecs::OneOfOrH264(known) => (CanPlay::Maybe, *known, true),
+    let (unnamed, known, pictures) = match known {
+        Codecs::Implied => (CanPlay::Probably, &[][..], &[][..]),
+        Codecs::ImpliedOr(known) => (CanPlay::Probably, *known, &[][..]),
+        Codecs::OneOf(known) => (CanPlay::Maybe, *known, &[][..]),
+        Codecs::OneOfOrPictures(known, pictures) => (CanPlay::Maybe, *known, *pictures),
     };
     if codecs.trim_ascii().is_empty() {
         return unnamed;
@@ -91,8 +106,13 @@ pub fn can_play_type(essence: &str, codecs: &str) -> CanPlay {
     let each = codecs.split(',').map(|codec| match codec.trim_ascii() {
         ANY_MPEG_4 if known.contains(&ANY_MPEG_4) => CanPlay::Maybe,
         codec if known.contains(&codec) => CanPlay::Probably,
-        codec if or_h264 => h264::can_play(codec),
-        _ => CanPlay::No,
+        codec => {
+            let of_each = pictures.iter().map(|pictures| match pictures {
+                VideoCodec::H264 => h264::can_play(codec),
+                VideoCodec::Vp9 => vp9::can_play(codec),
+            });
+            of_each.max().unwrap_or(CanPlay::No)
+        }
     });
     each.min().unwrap_or(CanPlay::No)
 }
@@ -121,7 +141,8 @@ mod tests {
             ("video/x-m4v", CanPlay::Maybe),
             ("video/3gpp", CanPlay::Maybe),
             ("audio/webm", CanPlay::Maybe),
-            ("video/webm", CanPlay::No),
+            ("video/webm", CanPlay::Maybe),
+            ("video/x-matroska", CanPlay::No),
             ("application/octet-stream", CanPlay::No),
             ("", CanPlay::No),
         ] {
@@ -181,7 +202,21 @@ mod tests {
             ("video/mp4", "avc1.42E01E, vorbis", CanPlay::No),
             ("video/mp4", "avc1.42E01E, bogus", CanPlay::No),
             ("video/mp4", "avc1.42E01E,", CanPlay::No),
-            ("video/mp4", "vp09.00.10.08", CanPlay::No),
+            ("video/mp4", "vp09.00.10.08", CanPlay::Probably),
+            ("video/mp4", "vp09.00.10.08, mp4a.40", CanPlay::Maybe),
+            ("video/mp4", "vp09.02.10.10", CanPlay::No),
+            ("video/mp4", "vp9", CanPlay::No),
+            ("video/x-m4v", "vp09.00.10.08", CanPlay::No),
+            ("video/webm", "vp9", CanPlay::Probably),
+            ("video/webm", "vp9.0, opus", CanPlay::Probably),
+            ("video/webm", "vp09.00.10.08, vorbis", CanPlay::Probably),
+            ("video/webm", "vp09.02.10.10, opus", CanPlay::No),
+            ("video/webm", "opus", CanPlay::Probably),
+            ("video/webm", "vp8, vorbis", CanPlay::No),
+            ("video/webm", "avc1.42E01E", CanPlay::No),
+            ("video/webm", "vp9, mp4a.40.2", CanPlay::No),
+            ("audio/webm", "vp9", CanPlay::No),
+            ("audio/webm", "vp09.00.10.08", CanPlay::No),
             ("video/mp4", "hvc1.1.6.L93.B0", CanPlay::No),
             ("video/x-m4v", "avc1.4D401E, mp4a.40.2", CanPlay::Probably),
             ("video/x-m4v", "avc1.4D401E, mp3", CanPlay::No),

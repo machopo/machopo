@@ -7,10 +7,10 @@ use protocol::viz::is_video_size;
 
 use crate::audio::AudioCodec;
 use crate::fields::Fields;
-use crate::h264;
 use crate::mp4_box::{boxes, find};
 use crate::mp4_samples::{Defaults, SampleTable};
 use crate::video::{VideoCodec, VideoConfig, color_space};
+use crate::{h264, vp9};
 
 /// More than anybody cuts a track into. Each is looked for in all of the track.
 const MOST_EDITS: u32 = 1_000;
@@ -302,12 +302,22 @@ fn pictures(trak: &[u8], (kind, entry): ([u8; 4], &[u8])) -> Option<VideoConfig>
     fields.take(24)?;
     let size = Size::new(u32::from(fields.u16()?), u32::from(fields.u16()?));
     let inner = entry.get(78..)?;
-    let extra_data = match &kind {
+    let (codec, extra_data, is_supported, by_codec) = match &kind {
         // The other one may have some of that among its pictures.
-        b"avc1" | b"avc3" => find(inner, &[b"avcC"])?,
+        b"avc1" | b"avc3" => {
+            let record = find(inner, &[b"avcC"])?;
+            (VideoCodec::H264, record, h264::is_supported(record), None)
+        }
+        b"vp09" => {
+            let (_, _, mut fields) = Fields::versioned(find(inner, &[b"vpcC"])?)?;
+            let [profile, _, samples, _, _, matrix] = fields.array()?;
+            let colors = color_space(matrix.into(), samples & 1 != 0);
+            // The pictures say themselves all that is needed.
+            (VideoCodec::Vp9, &[][..], vp9::is_supported(profile), colors)
+        }
         _ => return None,
     };
-    if !is_video_size(size) || !h264::is_supported(extra_data) {
+    if !is_video_size(size) || !is_supported {
         return None;
     }
 
@@ -353,11 +363,11 @@ fn pictures(trak: &[u8], (kind, entry): ([u8; 4], &[u8])) -> Option<VideoConfig>
             color_space(matrix, says_range && fields.u8()? & 0x80 != 0)
         });
     Some(VideoConfig {
-        codec: VideoCodec::H264,
+        codec,
         size,
         pixel_aspect: pasp.filter(is_ratio).or(by_track.filter(is_ratio)),
         rotation,
-        color_space: colors,
+        color_space: colors.or(by_codec),
         extra_data: extra_data.into(),
     })
 }

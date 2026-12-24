@@ -11,6 +11,7 @@
 mod aac;
 mod adts;
 mod broken;
+mod broken_pictures;
 mod download;
 mod files;
 mod flac;
@@ -35,3 +36,4 @@ mod speaker;
 mod video_decoder;
 mod wav;
 mod webm;
+mod webm_pictures;

@@ -57,17 +57,20 @@ ffmpeg -f lavfi -i "aevalsrc='0.7*sin(2*PI*(200+300*t)*t)':d=5:s=22050" $A -b:a 
 ffmpeg -i chirp.m4a -c copy -bitexact -movflags +frag_keyframe+empty_moov+default_base_moof -frag_duration 1000000 chirp-fragments.m4a
 ```
 
-有影像的是 `pictures.py` 做的（同一個 `ffmpeg`，只是裝起來，沒有重新編碼）：`crates/media_ffmpeg/tests/samples/h264.packets` 的 24 張（178×146，有 B-frame，第一張是 key frame）接兩次，一秒 24 張，和 `chirp.m4a` 開頭 2 秒的聲音。`pictures.mp4` 的目錄在最後，`pictures-fragments.mp4` 是分段的，一個 key frame 一段，最後有目錄（`mfra`）：
+有影像的是 `pictures.py` 做的（同一個 `ffmpeg`，只是裝起來，沒有重新編碼）。MP4 的：`crates/media_ffmpeg/tests/samples/h264.packets` 的 24 張（178×146，有 B-frame，第一張是 key frame）接兩次，一秒 24 張，和 `chirp.m4a` 開頭 2 秒的聲音。`pictures.mp4` 的目錄在最後，`pictures-fragments.mp4` 是分段的，一個 key frame 一段，最後有目錄（`mfra`）。`pictures.webm` 是 `vp9.packets` 的 24 張（177×145，第一張是 key frame）接兩次，和 `chirp-opus.oga` 開頭 2 秒的聲音：
 
 ```sh
 python3 crates/media/tests/data/pictures.py
 ```
 
-`flash-and-beep.mp4` 用來看影音對不對得上：3 秒的黑畫面（64×48，一秒 25 張）和靜音，從 0.52 秒起每 0.68 秒有一張白的，同一刻開始 0.1 秒的 1,000 Hz，共 4 次：
+`flash-and-beep.mp4` 和 `.webm` 用來看影音對不對得上：3 秒的黑畫面（64×48，一秒 25 張）和靜音，從 0.52 秒起每 0.68 秒有一張白的，同一刻開始 0.1 秒的 1,000 Hz，共 4 次：
 
 ```sh
 FLASH="gte(T,0.5)*lt(mod(T-0.5,0.68),0.04)"; BEEP="gte(t,0.52)*lt(mod(t-0.52,0.68),0.1)"
-ffmpeg -f lavfi -i "color=black:s=64x48:r=25:d=3,format=yuv420p,geq=lum='16+219*$FLASH':cb=128:cr=128" \
-  -f lavfi -i "aevalsrc='0.6*sin(2*PI*1000*t)*$BEEP':s=48000:d=3" \
-  -c:v libopenh264 -b:v 100k -g 25 -c:a aac -b:a 64k -bitexact flash-and-beep.mp4
+flash_and_beep() {
+  ffmpeg -f lavfi -i "color=black:s=64x48:r=25:d=3,format=yuv420p,geq=lum='16+219*$FLASH':cb=128:cr=128" \
+    -f lavfi -i "aevalsrc='0.6*sin(2*PI*1000*t)*$BEEP':s=48000:d=3" -b:v 100k -g 25 -bitexact "$@"
+}
+flash_and_beep -c:v libopenh264 -c:a aac -b:a 64k flash-and-beep.mp4
+flash_and_beep -c:v libvpx-vp9 -c:a libopus -b:a 24k flash-and-beep.webm
 ```

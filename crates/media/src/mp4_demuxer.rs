@@ -409,8 +409,9 @@ impl Pictures {
         };
         let (from, to) = (time(start), time(end));
         // One that is there already as the edit starts is seen, too.
-        let is_shown =
-            start < edit.media.end && end.max(start.saturating_add(1)) > edit.media.start;
+        let is_shown = start < edit.media.end
+            && end.max(start.saturating_add(1)) > edit.media.start
+            && self.config.is_shown(&data);
         if sample.is_key {
             // Sound that goes with it may have come before it, or be before it in
             // the file and come later.

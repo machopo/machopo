@@ -26,7 +26,7 @@ use crate::player::{Kept, at_rest, far_off, player_of, playing, stopped};
 use crate::player_seek::until_sought;
 use crate::screen::{Screen, Shown};
 use crate::speaker::{Call, Sinks, Slow, Speaker, Told, client};
-use crate::video_decoder::{Seen, content, expected, pictures};
+use crate::video_decoder::{Seen, content, expected, expected_of_vp9, pictures};
 
 /// How long a picture of a [`Movie`] is seen, and how many frames of its sound that
 /// is.
@@ -362,23 +362,28 @@ fn it_is_told_when_the_next_ones_are_seen() {
 #[test]
 fn what_is_seen_is_what_the_file_has() {
     let [decoded, _] = expected(&pictures().1);
-    for name in ["pictures.mp4", "pictures-fragments.mp4"] {
+    for (name, decoded) in [
+        ("pictures.mp4", &decoded),
+        ("pictures-fragments.mp4", &decoded),
+        ("pictures.webm", &expected_of_vp9()),
+    ] {
         // Each one by itself, there and back, from the moment on in which it starts.
-        let cinema = Cinema::of_file(name, None, &decoded);
+        let cinema = Cinema::of_file(name, None, decoded);
         for (seeks, at) in (1..).zip((0..48).map(|at| at * 29 % 48)) {
-            let seconds = at as f64 / 24.0;
+            let (time, expected) = &decoded[at];
+            // One file says it a little too early, the other to the millisecond.
+            let seconds = time.as_secs_f64().max(at as f64 / 24.0);
             cinema.player.seek(seconds);
             cinema.sought(seeks);
-            let (time, expected) = &decoded[at];
             let seen = cinema.screen.until_seen(*time);
             assert!(content(&seen) == *expected, "{name}, {at}");
             assert_eq!(cinema.player.position(TimeTicks::now()), seconds);
         }
 
         // And all of them, as it plays.
-        let mut cinema = Cinema::of_file(name, None, &decoded);
+        let mut cinema = Cinema::of_file(name, None, decoded);
         cinema.player.play();
-        for (time, expected) in &decoded {
+        for (time, expected) in decoded {
             cinema.plays_to((time.as_secs_f64() * f64::from(cinema.rate)).ceil() as u64);
             let seen = cinema.screen.until_seen(*time);
             assert!(content(&seen) == *expected, "{name}, {time:?}");

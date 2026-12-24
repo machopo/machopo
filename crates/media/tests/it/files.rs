@@ -58,8 +58,9 @@ pub(crate) struct File {
     pub(crate) interrupted_after: Mutex<Option<u32>>,
     /// How often its start was read.
     pub(crate) starts: Mutex<u32>,
-    /// How many bytes were read.
+    /// How many bytes were read, and where the last of them is.
     pub(crate) read: Mutex<u64>,
+    pub(crate) farthest: Mutex<u64>,
 }
 
 impl File {
@@ -76,6 +77,7 @@ impl File {
             interrupted_after: Mutex::new(None),
             starts: Mutex::new(0),
             read: Mutex::new(0),
+            farthest: Mutex::new(0),
         }
     }
 }
@@ -106,6 +108,8 @@ impl DataSource for File {
         buffer[..read].copy_from_slice(&rest[..read]);
         self.next.store(position + read as u64, Ordering::Relaxed);
         self.read.lock().unwrap().add_assign(read as u64);
+        let mut farthest = self.farthest.lock().unwrap();
+        *farthest = (*farthest).max(position + read as u64);
         self.starts
             .lock()
             .unwrap()

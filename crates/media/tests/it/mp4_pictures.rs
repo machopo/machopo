@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use gfx::Size;
 use media::{
-    AudioPacket, DataSource, Demuxer, Error, Jumps, Packet, ReadError, Sought, Tracks, VideoCodec,
+    AudioPacket, DataSource, Demuxer, Error, Jumps, Packet, Sought, Tracks, VideoCodec,
     VideoConfig, VideoPacket, VideoRotation,
 };
 use protocol::viz::{YuvColorSpace, YuvMatrix, YuvRange};
@@ -244,17 +244,17 @@ pub(crate) fn open(file: impl DataSource + 'static) -> Box<dyn Demuxer> {
 }
 
 /// The same, of one that is looked at while it is read.
-fn open_shared(file: &Arc<impl DataSource + 'static>) -> Box<dyn Demuxer> {
+pub(crate) fn open_shared(file: &Arc<impl DataSource + 'static>) -> Box<dyn Demuxer> {
     media::open(Arc::clone(file) as _, Tracks::SoundAndPictures).unwrap()
 }
 
 /// All that is left of it.
-fn rest(demuxer: &mut dyn Demuxer) -> Vec<Packet> {
+pub(crate) fn rest(demuxer: &mut dyn Demuxer) -> Vec<Packet> {
     std::iter::from_fn(|| demuxer.next_packet().unwrap()).collect()
 }
 
 /// The sound of `packets`, and the pictures.
-fn apart(packets: Vec<Packet>) -> (Vec<AudioPacket>, Vec<VideoPacket>) {
+pub(crate) fn apart(packets: Vec<Packet>) -> (Vec<AudioPacket>, Vec<VideoPacket>) {
     let (mut sounds, mut pictures) = (Vec::new(), Vec::new());
     for packet in packets {
         match packet {
@@ -500,22 +500,22 @@ fn it_says_from_when_on_there_may_be_more() {
 
 /// How a file in fragments is made.
 #[derive(Clone, Copy, Debug)]
-struct Kind {
+pub(crate) struct Kind {
     /// How many pictures are before the first fragment, with the sound that goes
     /// with them, as in a file that has none.
-    whole: usize,
+    pub(crate) whole: usize,
     /// How many each has.
-    count: usize,
+    pub(crate) count: usize,
     /// It isn't said when each starts.
-    no_times: bool,
+    pub(crate) no_times: bool,
     /// What isn't said of each picture is said of the first of a fragment, and of
     /// all others.
-    first_apart: bool,
+    pub(crate) first_apart: bool,
     /// An index of them all is before the first one, or after the last one.
-    index: Option<Index>,
+    pub(crate) index: Option<Index>,
 }
 
-const KIND: Kind = Kind {
+pub(crate) const KIND: Kind = Kind {
     whole: 0,
     count: 9,
     no_times: false,
@@ -555,7 +555,7 @@ impl Movie {
     }
 
     /// The same in fragments.
-    fn fragments(&self, kind: Kind) -> Vec<u8> {
+    pub(crate) fn fragments(&self, kind: Kind) -> Vec<u8> {
         /// What says that a sample needs others, and that nobody can start with it.
         const NO_KEY: u32 = 0x101_0000;
 
@@ -1401,6 +1401,54 @@ fn it_says_how_its_pictures_are_shown() {
     }
 }
 
+/// How pictures are described that are VP9 of `profile`, whose colors have these
+/// primaries, transfer and matrix, and are of the full range or not.
+fn vp9(profile: u8, [primaries, transfer, matrix]: [u8; 3], is_full: bool) -> Vec<u8> {
+    let bits = if profile < 2 { 8 } else { 10 };
+    let samples = bits << 4 | 1 << 1 | u8::from(is_full);
+    let said = [
+        1, 0, 0, 0, profile, 10, samples, primaries, transfer, matrix, 0, 0,
+    ];
+    picture_entry(b"vp09", (320, 240), &mp4_box(b"vpcC", &[&said]))
+}
+
+#[test]
+fn they_may_be_vp9() {
+    let plain = VideoConfig {
+        codec: VideoCodec::Vp9,
+        size: Size::new(320, 240),
+        pixel_aspect: None,
+        rotation: VideoRotation::None,
+        color_space: None,
+        extra_data: [].into(),
+    };
+    let (sd, hd) = (YuvMatrix::Bt601, YuvMatrix::Bt709);
+    let (limited, full) = (YuvRange::Limited, YuvRange::Full);
+    for (colors, is_full, expected) in [
+        ([1, 1, 1], false, Some((hd, limited))),
+        ([1, 13, 6], true, Some((sd, full))),
+        ([1, 1, 2], false, None),
+    ] {
+        let expected = VideoConfig {
+            color_space: expected.map(|(matrix, range)| YuvColorSpace { matrix, range }),
+            ..plain.clone()
+        };
+        assert_eq!(config(|mp4| mp4.entry = vp9(0, colors, is_full)), expected);
+    }
+
+    // One that is only there for others to be made from it says so itself.
+    let mut movie = Movie::new(9);
+    movie.pictures.mp4.entry = vp9(0, [1, 1, 1], false);
+    for (at, (data, _)) in movie.pictures.mp4.samples.iter_mut().enumerate() {
+        // Which it is is after a byte.
+        data[0] = if at == 4 { 0x84 } else { 0x86 };
+    }
+    let mut expected = movie.pictures.packets();
+    expected[4].time = None;
+    let mut demuxer = open(File::new(movie.file(Index::First)));
+    assert_same("one is hidden", &apart(rest(&mut *demuxer)).1, &expected);
+}
+
 /// A page may have another file for those who can't show this one. Whoever only
 /// wants to hear it doesn't mind.
 #[test]
@@ -1435,6 +1483,14 @@ fn what_of_a_file_can_be_played() {
             false,
         ),
         ("cut short", mp4_box(b"avc1", &[&[0; 27]]), false),
+        ("VP9", vp9(0, [1, 1, 1], false), true),
+        ("VP9 with 4:4:4", vp9(1, [1, 1, 1], false), false),
+        ("VP9 of 10 bits", vp9(2, [9, 16, 9], false), false),
+        (
+            "VP9 without what goes first",
+            picture_entry(b"vp09", size, &[]),
+            false,
+        ),
     ] {
         let mut movie = Movie::new(9);
         movie.pictures.mp4.entry = entry;
@@ -1603,149 +1659,6 @@ fn files_of_ffmpeg() {
             demuxer.seek(to).unwrap();
             let (_, pictures) = apart(rest(&mut *demuxer));
             assert_same(name, &pictures, &expected[first..]);
-        }
-    }
-}
-
-/// Those that may be read again and again, or be damaged.
-fn files() -> Vec<Vec<u8>> {
-    let movie = Movie::new(45);
-    let kind = |count, index| Kind {
-        count,
-        index,
-        ..KIND
-    };
-    vec![
-        data("pictures.mp4"),
-        data("pictures-fragments.mp4"),
-        movie.file(Index::First),
-        movie.fragments(kind(9, Some(Index::First))),
-        movie.fragments(kind(4, Some(Index::Last))),
-    ]
-}
-
-#[test]
-fn a_source_that_fails_is_not_taken_for_the_file() {
-    for bytes in files() {
-        let len = bytes.len() as u64;
-        for at in (0..2_000).step_by(7).chain((2_000..len).step_by(997)) {
-            let mut file = jumps(bytes.clone());
-            file.fails = Some((at, ReadError::Network));
-            let mut opened = media::open(Arc::new(file), Tracks::SoundAndPictures);
-            let error = loop {
-                match &mut opened {
-                    Err(error) => break Some(*error),
-                    Ok(demuxer) => match demuxer.next_packet() {
-                        Ok(Some(_)) => {}
-                        Ok(None) => break None,
-                        Err(error) => break Some(error),
-                    },
-                }
-            };
-            // An index at the end may not have been needed.
-            let is_whole = error.is_none() && len - at < 1_000;
-            assert!(
-                is_whole || error == Some(Error::Read(ReadError::Network)),
-                "byte {at}"
-            );
-        }
-    }
-}
-
-/// Whatever it was in the middle of, what it is sent to next is as it was.
-#[test]
-fn what_was_interrupted_is_found_all_the_same() {
-    for bytes in files() {
-        let mut demuxer = open(jumps(bytes.clone()));
-        let mut from = |to: u64| {
-            demuxer.seek(to).unwrap();
-            rest(&mut *demuxer)
-        };
-        let expected = [from(60_000), from(20_000)];
-        // Until nothing is left to be interrupted.
-        for after in 0.. {
-            let mut file = jumps(bytes.clone());
-            // So that there are many.
-            file.piece = 1_500;
-            let file = Arc::new(file);
-            let mut demuxer = open_shared(&file);
-            *file.interrupted_after.lock().unwrap() = Some(after);
-            let mut interrupted = false;
-            for _ in 0..5 {
-                interrupted |= demuxer.next_packet().is_err();
-            }
-            interrupted =
-                interrupted || demuxer.seek(40_000).is_err() || demuxer.next_packet().is_err();
-            *file.interrupted_after.lock().unwrap() = None;
-            for (to, expected) in [60_000, 20_000].into_iter().zip(&expected) {
-                demuxer.seek(to).unwrap();
-                assert!(rest(&mut *demuxer) == *expected, "after {after}, {to}");
-            }
-            if !interrupted {
-                // The small ones are there by then, all of them.
-                assert!(after > 3 || bytes.len() < 1 << 16);
-                break;
-            }
-        }
-    }
-}
-
-/// It is something or other, or nothing; but it neither takes the thread down
-/// nor goes on forever.
-#[test]
-fn one_that_is_damaged_does_no_harm() {
-    // Xorshift: the same damage each time.
-    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-    let mut random = move |below: usize| {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        (state % below as u64) as usize
-    };
-    let read = |file: File, to: &[u64]| {
-        let Ok(mut demuxer) = media::open(Arc::new(file), Tracks::SoundAndPictures) else {
-            return;
-        };
-        let mut packets = 0;
-        while let Ok(Some(_)) = demuxer.next_packet() {
-            packets += 1;
-            assert!(packets < 1 << 21);
-        }
-        for to in to {
-            if demuxer.seek(*to).is_err() {
-                return;
-            }
-            for _ in 0..20 {
-                let _ = demuxer.next_packet();
-            }
-        }
-    };
-    for bytes in files() {
-        for len in (0..bytes.len()).step_by(bytes.len() / 500) {
-            read(jumps(bytes[..len].to_vec()), &[]);
-        }
-        // Where the headers are, and the indexes of the fragments.
-        let end = bytes.len();
-        let headers: Vec<_> = [b"moov", b"moof", b"sidx", b"mfra"]
-            .into_iter()
-            .flat_map(|name| {
-                let places = bytes.windows(4).enumerate();
-                let places = places.filter(move |(_, part)| part == name);
-                places.map(|(at, _)| at - 4..(at + 2_000).min(end))
-            })
-            .collect();
-        for _ in 0..3_000 {
-            let mut damaged = bytes.clone();
-            for _ in 0..=random(4) {
-                let within = headers[random(headers.len())].clone();
-                let at = within.start + random(within.len());
-                damaged[at] = [0, 1, 0x7f, 0x80, 0xff, random(256) as u8][random(6)];
-            }
-            let mut file = jumps(damaged);
-            file.jumps = [Jumps::Yes, Jumps::No][random(2)];
-            file.says_len = random(4) > 0;
-            let to = [random(90_000) as u64, random(90_000) as u64];
-            read(file, &to);
         }
     }
 }

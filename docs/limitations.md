@@ -245,14 +245,15 @@
 ## 影音
 
 - `<audio>` 只播 MP3、WAV、FLAC、Ogg（裡面是 Vorbis、Opus 或 FLAC）、MP4（裡面是 AAC、MP3、Opus 或 FLAC）、WebM（裡面是 Opus 或 Vorbis）和 AAC（ADTS，`.aac`），其他的檔案當成載入失敗（`MEDIA_ERR_SRC_NOT_SUPPORTED`）。`<track>` 是沒有行為的 `HTMLElement`。
-- `<video>` 的影像只播 MP4 裡的 H.264（8 bit、4:2:0），最大 4096 × 2304 個像素、一邊最多 8192；影像播不了的檔案整個當成載入失敗，不會只播聲音。只有聲音的檔案和 `<audio>` 播一樣的那些。下面 `<audio>` 的限制，`<video>` 也有。
+- `<video>` 的影像只播 MP4 裡的 H.264 和 VP9，和 WebM 裡的 VP9，都要是 8 bit、4:2:0 的（VP8、AV1、HEVC 播不了），最大 4096 × 2304 個像素、一邊最多 8192；影像播不了的檔案整個當成載入失敗，不會只播聲音。只有聲音的檔案和 `<audio>` 播一樣的那些。下面 `<audio>` 的限制，`<video>` 也有。
 - `<video>` 沒有控制列（`controls` 沒有作用）、`poster`、全螢幕、子母畫面、`getVideoPlaybackQuality()` 和 `requestVideoFrameCallback()`；畫面也還不能交給 `drawImage()`、`createImageBitmap()`。
-- `canPlayType()` 對 `video/webm` 和 10 bit、4:2:2、4:4:4 的 H.264 回答空字串（播不了；Chrome 播得了）。
+- `canPlayType()` 對 VP8、AV1，和 10 bit、4:2:2、4:4:4 的 H.264 和 VP9 回答空字串（播不了；Chrome 播得了）。
 - 使用者還沒碰過網頁時的靜音 `<video>` 照 Chromium（寫 `autoplay` 的看得到才播，script 取消靜音就暫停），兩個地方不同：播完的捲回來時不再發一次 `play`；script 沒有設過 `muted` 時，拿掉 `muted` 屬性也算取消靜音，會暫停（這裡拿掉屬性就聽得到聲音，Chrome 不會）。
 - 往回拖到已經丟掉的地方要重新下載。HTTP cache 一個檔案最多用八分之一（硬碟空間夠大時，Windows 上 40 MiB，約 1 分鐘的 1080p；macOS、Linux 160 MiB，約 4.5 分鐘），影音沒有另外一份（Firefox 有 500 MB 的）。25 MiB 以內的檔案播放器多半整份留著，不用下載。
 - `<video>` 的畫面：
   - 色彩是 BT.2020 的 8 bit 影片照 BT.709 畫，顏色比較淡。
-  - 照檔案寫的方向轉四個方向，鏡像的（少見）沒有左右翻過來。
+  - MP4 照檔案寫的方向轉四個方向，鏡像的（少見）沒有左右翻過來。WebM 寫的旋轉（`Projection`）和裁切（`PixelCrop`）不看。
+  - WebM 裡透明的影片（alpha）當成不透明的畫。
   - 拖曳時，從之後的畫面才解得出來的 key frame（open GOP）只有檔案標了（`rap ` 的 sample group）才認得，沒標的到了那裡可能先有幾張是壞的。
 - `<audio>` 的 MP4：
   - 分段的（fragmented）檔案沒說多長、也沒有目錄（開頭的 `sidx`，或最後面的 `mfra`）時，`duration` 先照開頭 2 秒的大小猜，讀到最後才是準的（量過的差 2% 到 18%，看開頭是不是和後面一樣大；有影像的差得更多，量到 30 秒的猜成 63 秒）；跳到還沒讀過的地方要一段一段走過去。伺服器給不了檔案的一段時不看最後面的目錄，只照第一段猜。Chromium 打開時就走過全部的分段，一開始就準。

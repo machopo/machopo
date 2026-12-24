@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Makes the files with pictures: `h264.packets`, which `media_ffmpeg` has for its tests, twice, and the sound of
-`chirp.m4a`.
+"""Makes the files with pictures: `h264.packets` and `vp9.packets`, which `media_ffmpeg` has for its tests, each twice,
+and the sound of `chirp.m4a` or of `chirp-opus.oga`.
 
     python3 crates/media/tests/data/pictures.py
 
@@ -13,7 +13,7 @@ import tempfile
 from pathlib import Path
 
 OUT = Path(__file__).resolve().parent
-PACKETS = OUT.parents[2] / "media_ffmpeg/tests/samples/h264.packets"
+SAMPLES = OUT.parents[2] / "media_ffmpeg/tests/samples"
 # As the 24th of which second each is shown, in the order in which they are decoded.
 SHOWN = [0, 4, 2, 1, 3, 8, 6, 5, 7, 12, 10, 9, 11, 16, 14, 13, 15, 20, 18, 17, 19, 23, 21, 22]
 START = b"\0\0\0\1"
@@ -30,16 +30,27 @@ def units(data: bytes, count: int, header: str) -> tuple[list[bytes], bytes]:
     return found, data
 
 
-def main() -> None:
-    data = PACKETS.read_bytes()
+def clip(name: str) -> tuple[bytes, list[bytes]]:
+    """What a decoder is told of the clip `name`, and its packets."""
+    data = (SAMPLES / f"{name}.packets").read_bytes()
     _, _, _, extra, count = struct.unpack("<5I", data[:20])
     record, data = data[20 : 20 + extra], data[20 + extra :]
+    return record, units(data, count, "<I")[0]
+
+
+def main() -> None:
+    record, packets = clip("h264")
     sequence, rest = units(record[6:], 1, ">H")
     picture, _ = units(rest[1:], 1, ">H")
-    packets, _ = units(data, count, "<I")
     stream = b"".join(START + unit for unit in sequence + picture)
     for packet in packets:
         stream += b"".join(START + unit for unit in units(packet, len(packet), ">I")[0])
+
+    _, frames = clip("vp9")
+    # A file of nothing but them (IVF), of 177 by 145, 24 a second.
+    ivf = struct.pack("<4s2H4s2H4I", b"DKIF", 0, 32, b"VP90", 177, 145, 24, 1, len(frames), 0)
+    for time, frame in enumerate(frames):
+        ivf += struct.pack("<IQ", len(frame), time) + frame
 
     shown = "+".join(f"{time}*eq(N,{at})" for at, time in enumerate(SHOWN))
     times = f"setts=pts='({shown})/(24*TB)':dts='(N-2)/(24*TB)':duration='1/(24*TB)'"
@@ -47,6 +58,8 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as directory:
         raw, once = Path(directory, "one.h264"), Path(directory, "one.mp4")
         raw.write_bytes(stream)
+        vp9 = Path(directory, "one.ivf")
+        vp9.write_bytes(ivf)
         for arguments in [
             # What says how all of them are decoded is in the file's index.
             ["-framerate", "24", "-i", raw, *copy, "-bsf:v", f"{times},filter_units=remove_types=7|8"]
@@ -54,6 +67,7 @@ def main() -> None:
             ["-stream_loop", "1", "-i", once, "-i", OUT / "chirp.m4a", "-t", "2", *copy, OUT / "pictures.mp4"],
             ["-i", OUT / "pictures.mp4", *copy, "-movflags", "+frag_keyframe+delay_moov+default_base_moof"]
             + [OUT / "pictures-fragments.mp4"],
+            ["-stream_loop", "1", "-i", vp9, "-i", OUT / "chirp-opus.oga", "-t", "2", *copy, OUT / "pictures.webm"],
         ]:
             subprocess.run(["ffmpeg", "-hide_banner", "-v", "error", "-y", *arguments], check=True)
 

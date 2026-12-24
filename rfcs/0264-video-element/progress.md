@@ -16,8 +16,8 @@
 | 1f `HTMLVideoElement`：大小、`object-fit`、`Layer::Video`、`resize`、旋轉 | ✅ | 2026-12-24 |
 | 1g 請求的 destination `video`、換下一個 `<source>`、`canPlayType`、靜音的自動播放 | ✅ | 2026-12-24 |
 | 1h WPT、情境、`about:demo`、整段的檢查 | ✅ | 2026-12-24 |
-| 2a WebM 和 MP4 裡的 VP9 | 🚧 | |
-| 2b 沒有人看時不解碼；解碼器 10 秒沒有用到就放掉 | | |
+| 2a WebM 和 MP4 裡的 VP9 | ✅ | 2026-12-24 |
+| 2b 沒有人看時不解碼；解碼器 10 秒沒有用到就放掉 | 🚧 | |
 | 2c 沒有聲音的影片在背景分頁裡暫停 | | |
 | 2d 用真的 `<video>` 量 1080p 60 fps；整段的檢查 | | |
 | 3 控制列、`poster`、全螢幕 | | |
@@ -25,7 +25,7 @@
 
 ## 驗收
 
-指令的簡寫：**拆**是 `cargo test -p media --test it mp4_pictures`，**下載**是 `cargo test -p media --test it download`，**解**是 `cargo test -p media --test it video_decoder`，**單元**是 `cargo test -p media --lib`，**播**是 `cargo test -p media --test it player_video`，**交**是 `cargo test -p renderer --lib video_output`，**元素**是 `cargo test -p renderer --lib media_player`。
+指令的簡寫：**拆**是 `cargo test -p media --test it mp4_pictures`，**WebM** 是 `cargo test -p media --test it webm_pictures`，**下載**是 `cargo test -p media --test it download`，**解**是 `cargo test -p media --test it video_decoder`，**單元**是 `cargo test -p media --lib`，**播**是 `cargo test -p media --test it player_video`，**交**是 `cargo test -p renderer --lib video_output`，**元素**是 `cargo test -p renderer --lib media_player`。
 
 | 步驟 | 項目 | 怎麼驗證 |
 | --- | --- | --- |
@@ -39,7 +39,7 @@
 | | 大小、像素的形狀、旋轉、色彩 | 拆：`it_says_how_its_pictures_are_shown`；單元：`colors_are_as_h273_numbers_them` |
 | | 影像不會解的檔案整個不支援，只要聲音時照樣播；聲音不會解的只有畫面 | 拆：`what_of_a_file_can_be_played`；單元：`h264`；WebM 的在 `webm.rs` 的 `of_several_tracks_the_first_that_can_be_played_is` |
 | | 聲音是什麼要到第一包才知道時，之前的畫面不會少 | 拆：`pictures_may_come_long_before_the_first_sound` |
-| | `ffmpeg` 做的檔案；讀不到、被打斷、壞掉的檔案 | 拆：`files_of_ffmpeg`、`a_source_that_fails_is_not_taken_for_the_file`、`what_was_interrupted_is_found_all_the_same`、`one_that_is_damaged_does_no_harm` |
+| | `ffmpeg` 做的檔案；讀不到、被打斷、壞掉的檔案 | 拆：`files_of_ffmpeg`；`cargo test -p media --test it broken_pictures` |
 | 1b | 先下載 10 秒份，最少 2 MiB、最多 50 MiB；player 在播或 `preload` 是 `auto` 時才說一秒要讀多少 | 下載：`what_is_played_in_ten_seconds_is_downloaded`；`cargo test -p media --test it its_file_is_told` |
 | | 長的檔案從頭讀到尾，每個部分只下載一次 | 下載：`a_long_file_comes_once` |
 | | 輪流讀兩個位置：附近的都留著，請求不跟著每一包換，每個部分也只下載一次 | 下載：`a_file_that_is_read_in_two_places`、`two_places_that_are_read_in_turns_come_once`、`what_is_kept_is_around_where_it_is_read`、`where_it_is_read_again_is_kept` |
@@ -82,6 +82,16 @@
 | | 事件、狀態、拖曳、換檔案、`canPlayType()`、大小、CSP 和 mixed content，照 WPT | `python3 scripts/test.py wpt html/semantics/embedded-content/media-elements/ html/semantics/embedded-content/the-video-element/ mixed-content/` |
 | | 影音對得上：檔案裡同一刻的閃光和嗶聲，畫面交給 Viz 的時間和音效裝置播出的時間一樣；網頁在 Browser 的 process 或自己的都一樣 | `cargo test -p browser --test it a_flash_is_seen_as_its_beep_is_heard` |
 | | 等著的 `<source>` 載入到一半被拿掉，照樣收到 `error` | `cargo test -p dom --test it a_source` |
+| 2a | 兩條軌照檔案的順序出來，檔案從頭讀到尾一次：索引在前、在後、沒有，cluster 長短，說不說長度，聲音早一點、晚一點，旗標寫錯 | WebM：`both_come_as_the_file_has_them` |
+| | 跳到任何位置，從前面最近的 key frame 開始，聲音夠解碼器用；索引只有聲音的、沒有索引的也一樣 | WebM：`any_moment_is_found`、`the_first_moment_is_found_as_any_other`、`pictures_may_be_seconds_apart` |
+| | 跳的時候讀多少：有索引的不讀其他的部分，沒有的只看每一塊的開頭，近的不去拿索引 | WebM：`an_index_leads_to_a_picture` |
+| | 一條軌先沒有、晚開始、只有影像、從中間剪下來的；不顯示的畫面；多長 | WebM：`it_says_from_when_on_there_may_be_more`、`sound_may_start_later_than_the_pictures`、`pictures_may_come_alone`、`it_starts_with_a_picture_that_is_made_from_no_other`、`some_pictures_are_not_shown`、`how_long_the_pictures_are` |
+| | 大小、像素的形狀、色彩；不會解的檔案整個不支援，只要聲音時照樣播 | WebM：`it_says_how_its_pictures_are_shown`、`what_of_a_file_can_be_played` |
+| | MP4 裡的 VP9 | 拆：`they_may_be_vp9`、`what_of_a_file_can_be_played` |
+| | 解出來的和 FFmpeg 直接解的一樣，播的時候每一刻看到的也是那一張 | 解：1c 前三列的五個測試也跑 VP9；播：`what_is_seen_is_what_the_file_has` |
+| | 讀不到、被打斷、壞掉的檔案 | `cargo test -p media --test it broken_pictures` |
+| | `canPlayType()` 對 `video/webm` 和 `vp09` | 單元：`what_a_types_parameter_names` |
+| | WebM 的影音對得上；`about:demo` 換成 WebM 照樣播、拖曳 | `cargo test -p browser --test it a_flash_is_seen_as_its_beep_is_heard`、`python3 scripts/test.py scenarios video` |
 
 ## 做過的檢查
 
@@ -185,3 +195,12 @@
 - **影音對得上**：真的網頁播一個有閃光和嗶聲的檔案，記下畫面預定出現的時間，和音效裝置播出嗶聲的時間。4 次都差 0.04 毫秒，是嗶聲的第一個波還不夠大的那 2 個 sample；差 1 毫秒以上測試就失敗。比的是預定的時間，螢幕照那個時間換畫面另外有測試（RFC 0261）。喇叭自己晚多少不在裡面（已決定的事項第 1 條）。12 個 process 裡共重複 300 次都過；畫面早 5 毫秒、晚 5 毫秒、一交出去就顯示，三種弄壞的都抓到。
 - `test.py boundary`：84 個情境都和預期一樣；`--explore 20` 的 20 個新 seed 都過。
 - 整段：`cargo test --workspace` 10,018 個過（3 個 ignored）、`clippy`、`cargo fmt --check`、八個 `sanity.py`、`protocol_overview.py --check`、`test.py reftest video/` 都過。之後才加的影音對得上的測試，和 `browser` 的全部（888 個）再跑過一次。
+
+**2a**
+
+- `cargo test` 的 `media`（459 個）、`browser`（888）、`dom`（528）、`dom_api`（399）、`dom_js`（1,082）、`renderer`（426）都過，`clippy`、`cargo fmt --check` 和八個 `sanity.py` 也是。`about:demo` 換成 WebM 播放、拖曳的情境過。
+- **和 `ffprobe` 對照**：用 `ffmpeg` 做 12 個 WebM（索引在前、在後、沒有，直播和 pipe 寫出來的，短的和小的 cluster，聲音或影像晚開始，從中間剪下來的，Vorbis）和 2 個 VP9 的 MP4，加上測試的兩個檔案和 WPT 的 16 個。每一包的資料、時間、是不是 key frame 都一樣，長度差不到 0.67 毫秒；每個檔案跳 86 到 440 個位置，開始的 key frame 都對。VP8、VP9 profile 1 和 2 的檔案照決定不支援。
+- 對照時找到一個錯：聲音比影像晚開始的檔案，一打開就跳到前面，會聽到編碼器在開頭補的那一小段（312 個 sample，約 6 毫秒）。已改，加了測試。
+- mutation test：弄壞 104 個地方，漏了 12 個。4 個弄壞的是多餘的程式（找 key frame 時分開看聲音、記著索引裡有沒有影像），拿掉了；7 個補了測試，重跑都抓到；剩下 1 個等價（`docs/test-gaps.md`）。
+- **WPT 納管多了 4 個檔案**（`media-src-7_1.html`、`media-src-redir-bug.sub.html`、`clip-path-scaled-video.html`、`video-loading-eager.html`），各重複 5 次都過。原本預期失敗的 10 項現在過了：`canPlayType.html` 的 7 項，`mixed-content` 的兩份 `.ini` 整份拿掉。跑的範圍是納管的檔案裡有 `<video>`、`<audio>` 或 WebM 的。
+- **變成沒過的兩個**：`video-aspect-ratio.html`、`video_loop_base.html`。它們問會不會播 VP9，會的話就拿 `2x2-green.webm`，那個檔案裡面卻是 VP8，照決定不支援。原因寫在各自的 `.ini`。

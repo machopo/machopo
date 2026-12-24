@@ -46,6 +46,10 @@ impl Places {
         self.more.sort_by_key(|place| (place.tick, place.byte));
     }
 
+    pub(crate) fn first(&self) -> Place {
+        self.first
+    }
+
     pub(crate) fn last(&self) -> Place {
         *self.more.last().unwrap_or(&self.first)
     }

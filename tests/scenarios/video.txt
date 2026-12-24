@@ -1,7 +1,8 @@
 # about:demo's test card, a <video> that nobody hears: it plays by itself
 # where it is seen, before anyone acts on the page, and is paused elsewhere.
 # After a click it is where it is sent, with that second's picture, fills its
-# frame as it is told to, and goes to its end, with its sound too.
+# frame as it is told to, and goes to its end, with its sound too. So does the
+# same as WebM.
 navigate about:demo
 wait-loaded
 wait-text #video-note "Not played yet."
@@ -32,3 +33,15 @@ click #video-sound
 click #video-play-btn
 wait-text #video-note "Ended."
 wait-text #video-time "3.0 of 3.0 s"
+click #video-file
+key ArrowDown
+key Enter
+wait-text #video-note "Playing."
+wait-text #video-note "Ended."
+click #video-start-btn
+wait-text #video-time "0.0 of 3.0 s"
+capture first-of-webm
+click #video-last-btn
+wait-text #video-time "2.0 of 3.0 s"
+expect-differs first-of-webm #video-film
+screenshot webm

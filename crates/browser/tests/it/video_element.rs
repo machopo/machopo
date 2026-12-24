@@ -17,7 +17,18 @@ use crate::renderer_process::launching;
 
 /// 3 s of black and silence, but for a white picture and the beginning of a beep each
 /// at 0.52 s and every 0.68 s from there: four of them.
-const FLASH_AND_BEEP: &[u8] = include_bytes!("../../../media/tests/data/flash-and-beep.mp4");
+const FLASH_AND_BEEP: [(&str, &str, &[u8]); 2] = [
+    (
+        "/mp4",
+        "video/mp4",
+        include_bytes!("../../../media/tests/data/flash-and-beep.mp4"),
+    ),
+    (
+        "/webm",
+        "video/webm",
+        include_bytes!("../../../media/tests/data/flash-and-beep.webm"),
+    ),
+];
 const RATE: u32 = 48_000;
 
 /// When each beep is heard.
@@ -117,23 +128,26 @@ impl Flashes {
     }
 }
 
-/// Whichever process the page is in.
+/// Whichever process the page is in, and of whichever kind the file is.
 #[test]
 fn a_flash_is_seen_as_its_beep_is_heard() {
-    const PAGE: &str = r"<!DOCTYPE html><video src=/v.mp4></video><script>
+    const PAGE: &str = r"<!DOCTYPE html><video></video><script>
 const v = document.querySelector('video');
+v.src = location.search.slice(1);
 v.onended = () => document.title = '[]';
 v.play();
 </script>";
-    let server = server(&[
-        ("/", Route::ok("text/html", PAGE)),
-        ("/v.mp4", Route::ok("video/mp4", FLASH_AND_BEEP)),
-    ]);
+    let mut routes = vec![("/", Route::ok("text/html", PAGE))];
+    routes.extend(FLASH_AND_BEEP.map(|(path, of_type, file)| (path, Route::ok(of_type, file))));
+    let server = server(&routes);
     std::thread::scope(|scope| {
-        for launcher in [
+        for (launcher, (path, ..)) in [
             RendererLauncher::InProcess(SCRIPT_ENGINES),
             launching("a renderer"),
-        ] {
+        ]
+        .into_iter()
+        .flat_map(|launcher| FLASH_AND_BEEP.map(|file| (launcher.clone(), file)))
+        {
             let server = &server;
             scope.spawn(move || {
                 let beeps = Beeps::default();
@@ -151,13 +165,13 @@ v.play();
                     tab_with_renderer_flags(launcher, flags, partition),
                     move |msg| sees.lock().unwrap().see(msg),
                 );
-                web_contents.navigate(server.url("/"));
+                web_contents.navigate(server.url(&format!("/?{path}")));
                 titles_until(&mut web_contents, &host_rx, |title| title == "[]");
                 web_contents.shutdown();
                 let beeps = std::mem::take(&mut *beeps.lock().unwrap());
                 let flashes = std::mem::take(&mut flashes.lock().unwrap().white);
                 let flashes: Vec<_> = flashes.into_values().flatten().collect();
-                assert_eq!((beeps.len(), flashes.len()), (4, 4));
+                assert_eq!((beeps.len(), flashes.len()), (4, 4), "{path}");
                 let apart: Vec<_> = std::iter::zip(&beeps, &flashes)
                     .map(|(beep, flash)| {
                         flash.saturating_since(*beep) + beep.saturating_since(*flash)
@@ -167,7 +181,7 @@ v.play();
                 // they were to: they differ by where in its first wave a beep is one.
                 assert!(
                     apart.iter().all(|apart| *apart < Duration::from_millis(1)),
-                    "{apart:?}"
+                    "{path}: {apart:?}"
                 );
             });
         }

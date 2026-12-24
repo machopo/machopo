@@ -27,7 +27,7 @@ pub(crate) fn element(id: u32, body: &[u8]) -> Vec<u8> {
 }
 
 /// One that doesn't say how long it is.
-fn open(id: u32, body: &[u8]) -> Vec<u8> {
+pub(crate) fn open(id: u32, body: &[u8]) -> Vec<u8> {
     [named(id), vec![0xff], body.to_vec()].concat()
 }
 

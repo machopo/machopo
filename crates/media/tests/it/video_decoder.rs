@@ -129,7 +129,11 @@ pub(crate) fn content(frame: &VideoFrame) -> Vec<u8> {
 
 /// The pictures of a file: 24, twice, in the order that they are decoded in.
 pub(crate) fn pictures() -> (VideoConfig, Vec<VideoPacket>) {
-    let file = Arc::new(jumps(data("pictures.mp4")));
+    pictures_of("pictures.mp4")
+}
+
+fn pictures_of(name: &str) -> (VideoConfig, Vec<VideoPacket>) {
+    let file = Arc::new(jumps(data(name)));
     let mut demuxer = media::open(file, Tracks::SoundAndPictures).unwrap();
     let mut packets = Vec::new();
     while let Some(packet) = demuxer.next_packet().unwrap() {
@@ -142,12 +146,27 @@ pub(crate) fn pictures() -> (VideoConfig, Vec<VideoPacket>) {
 
 /// What each decoder is to make of all of them.
 pub(crate) fn expected(packets: &[VideoPacket]) -> [Vec<Seen>; 2] {
-    let (said, clip) = clip("h264");
+    expected_of("h264", media_ffmpeg::VideoCodec::H264, packets)
+}
+
+/// What there is to be seen in the file that has them as VP9.
+pub(crate) fn expected_of_vp9() -> Vec<Seen> {
+    let (_, packets) = pictures_of("pictures.webm");
+    let [decoded, _] = expected_of("vp9", media_ffmpeg::VideoCodec::Vp9, &packets);
+    decoded
+}
+
+/// `packets` are those of the clip `name`, twice.
+fn expected_of(
+    name: &str,
+    codec: media_ffmpeg::VideoCodec,
+    packets: &[VideoPacket],
+) -> [Vec<Seen>; 2] {
+    let (said, clip) = clip(name);
     let limits = VideoLimits {
         max_side: 1_000,
         max_pixels: 1_000_000,
     };
-    let codec = media_ffmpeg::VideoCodec::H264;
     let mut decoder = media_ffmpeg::VideoDecoder::new(codec, &said, limits, 1).unwrap();
     let mut frames = Vec::new();
     for packet in &clip {
@@ -180,6 +199,8 @@ fn each(test: impl Fn(User, &[VideoPacket], &[Seen])) {
     let (config, packets) = pictures();
     let [decoded, shown] = expected(&packets);
     test(User::of_ffmpeg(&config), &packets, &decoded);
+    let (vp9, of_vp9) = pictures_of("pictures.webm");
+    test(User::of_ffmpeg(&vp9), &of_vp9, &expected_of_vp9());
     let hardware = Hardware::new(Kind::Works);
     test(User::of_hardware(&hardware, &config), &packets, &shown);
     assert_eq!(hardware.held(), 0);

@@ -1250,13 +1250,15 @@ content-security-policy/sandbox/
 # `<audio>` and `<video>`: the files that test them, and those of other areas that
 # have a `<video>`. Not those that wait for what they haven't: `controls` of a
 # `<video>`, `poster`, `<track>`, `loading=lazy`, `srcObject` and `MediaSource`;
-# nor those of WebM's pictures alone. `video_initially_paused.html` compares a
+# nor those of VP8 alone. `video_initially_paused.html` compares a
 # picture with an image of it, which no browser draws alike.
+content-security-policy/media-src/media-src-7_1.html
 content-security-policy/media-src/media-src-7_2.html
 content-security-policy/media-src/media-src-7_2_2.sub.html
 content-security-policy/media-src/media-src-blocked-blob-url.html
 content-security-policy/media-src/media-src-blocked-data-url.html
 content-security-policy/media-src/media-src-blocked.sub.html
+content-security-policy/media-src/media-src-redir-bug.sub.html
 css/CSS2/linebox/video-needs-layout-crash.html
 css/CSS2/normal-flow/video-paint-order.html
 css/css-break/table/repeated-section/special-elements-crash.html
@@ -1264,6 +1266,7 @@ css/css-contain/content-visibility/content-visibility-video.html
 css/css-flexbox/fixedpos-video-in-abspos-quirk-crash.html
 css/css-flexbox/flexbox-basic-video-horiz-001.xhtml
 css/css-flexbox/flexbox-basic-video-vert-001.xhtml
+css/css-masking/clip-path/clip-path-scaled-video.html
 css/css-multicol/crashtests/nested-multicol-spanner-reframe.html
 css/css-multicol/crashtests/video-container-become-multicol.html
 css/css-overflow/overflow-video-hidden.html
@@ -1364,6 +1367,7 @@ html/semantics/embedded-content/the-embed-element/embed-represent-nothing-03.htm
 html/semantics/embedded-content/the-object-element/object-ignored-in-media-element.html
 html/semantics/embedded-content/the-video-element/resize-during-playback.html
 html/semantics/embedded-content/the-video-element/video-import-to-inactive-document-crash.html
+html/semantics/embedded-content/the-video-element/video-loading-eager.html
 html/semantics/embedded-content/the-video-element/video-tabindex.html
 html/semantics/embedded-content/the-video-element/video_content_image.htm
 html/semantics/embedded-content/the-video-element/video_content_text.htm
