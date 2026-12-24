@@ -16,7 +16,10 @@
 | 1f `HTMLVideoElement`：大小、`object-fit`、`Layer::Video`、`resize`、旋轉 | ✅ | 2026-12-24 |
 | 1g 請求的 destination `video`、換下一個 `<source>`、`canPlayType`、靜音的自動播放 | ✅ | 2026-12-24 |
 | 1h WPT、情境、`about:demo`、整段的檢查 | ✅ | 2026-12-24 |
-| 2 WebM，和省著用 | | |
+| 2a WebM 和 MP4 裡的 VP9 | 🚧 | |
+| 2b 沒有人看時不解碼；解碼器 10 秒沒有用到就放掉 | | |
+| 2c 沒有聲音的影片在背景分頁裡暫停 | | |
+| 2d 用真的 `<video>` 量 1080p 60 fps；整段的檢查 | | |
 | 3 控制列、`poster`、全螢幕 | | |
 | 4 script 拿得到畫面 | | |
 

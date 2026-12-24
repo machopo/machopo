@@ -249,6 +249,7 @@
 - `<video>` 沒有控制列（`controls` 沒有作用）、`poster`、全螢幕、子母畫面、`getVideoPlaybackQuality()` 和 `requestVideoFrameCallback()`；畫面也還不能交給 `drawImage()`、`createImageBitmap()`。
 - `canPlayType()` 對 `video/webm` 和 10 bit、4:2:2、4:4:4 的 H.264 回答空字串（播不了；Chrome 播得了）。
 - 使用者還沒碰過網頁時的靜音 `<video>` 照 Chromium（寫 `autoplay` 的看得到才播，script 取消靜音就暫停），兩個地方不同：播完的捲回來時不再發一次 `play`；script 沒有設過 `muted` 時，拿掉 `muted` 屬性也算取消靜音，會暫停（這裡拿掉屬性就聽得到聲音，Chrome 不會）。
+- 往回拖到已經丟掉的地方要重新下載。HTTP cache 一個檔案最多用八分之一（硬碟空間夠大時，Windows 上 40 MiB，約 1 分鐘的 1080p；macOS、Linux 160 MiB，約 4.5 分鐘），影音沒有另外一份（Firefox 有 500 MB 的）。25 MiB 以內的檔案播放器多半整份留著，不用下載。
 - `<video>` 的畫面：
   - 色彩是 BT.2020 的 8 bit 影片照 BT.709 畫，顏色比較淡。
   - 照檔案寫的方向轉四個方向，鏡像的（少見）沒有左右翻過來。
