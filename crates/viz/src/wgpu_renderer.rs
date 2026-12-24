@@ -21,9 +21,10 @@ use std::time::Duration;
 use base::numerics::{f32_from_f64, saturated_cast};
 use gfx::{PointF, RRectF, RectF, Size, Transform};
 use protocol::viz::{
-    BlendMode, CompositorRenderPass, CopyOutputResult, FilterOperation, GpuInfo,
-    MAX_COPY_OUTPUT_BYTES, MAX_TEXTURE_SIZE, Material, RenderPassId, ResourceId, SharedImageFormat,
-    SharedQuadState, VideoStreamId, YuvColorSpace, gpu_text, is_shared_image,
+    BlendMode, ChildProcessId, CompositorRenderPass, CopyOutputResult, DecodedPictureId, DrawQuad,
+    FilterOperation, GpuInfo, MAX_COPY_OUTPUT_BYTES, MAX_TEXTURE_SIZE, Material, RenderPassId,
+    ResourceId, SharedImageFormat, SharedQuadState, VideoStreamId, YuvColorSpace, gpu_text,
+    is_shared_image,
 };
 pub use viz_platform::MakeSurface;
 #[cfg(test)]
@@ -31,6 +32,7 @@ use viz_platform::swap_chain_format;
 use viz_platform::{DeviceNeeds, FrameTarget, PlatformPresenter, SurfacePresenter};
 
 use crate::bsp_tree::BspTree;
+use crate::decoded_pictures::DecodedPictures;
 use crate::display::{CopyFailure, DirectRenderer, Pixels, SharedImageFailure, SharedImageHandle};
 use crate::draw_polygon::{DrawPolygon, NEAR_W_EPS};
 use crate::filters::{
@@ -39,7 +41,7 @@ use crate::filters::{
 };
 use crate::gpu_context::{GpuContext, GpuError, QUAD_UNIFORM_SIZE, RENDER_PASS_FORMAT};
 use crate::surface_aggregator::AggregatedFrame;
-use crate::video::{UploadedVideo, VideoUniform};
+use crate::video::{PlaneConfig, UploadedVideo, VideoPicture};
 
 /// What the shaders of every quad share: what their vertices give a pixel,
 /// and how much of it they cover. `rounded_corner::ROUNDED_CLIP_WGSL` is
@@ -823,20 +825,53 @@ impl Drop for SharedImageBacking {
 }
 
 /// What a video's picture holds, as [`SharedImageBacking`] does a tile's:
-/// its planes' textures, and what their samples stand for. No resource of a
-/// frame's is one, nor a tile a video's picture.
-struct VideoImageBacking {
-    generation: u64,
-    uploaded: UploadedVideo,
-    color_space: YuvColorSpace,
-    pool: Weak<crate::gpu_context::TexturePool>,
+/// what it is drawn by, and its textures. No resource of a frame's is one,
+/// nor a tile a video's picture.
+pub(crate) struct VideoImageBacking {
+    pub(crate) generation: u64,
+    pub(crate) picture: VideoPicture,
+    pub(crate) textures: VideoTextures,
 }
 
-/// As a [`SharedImageBacking`]'s texture is: free for the next picture.
+/// Whose a video's picture's textures are, which has them again when its
+/// shared image is let go.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one a picture, on the heap already as its shared image is"
+)]
+pub(crate) enum VideoTextures {
+    /// Viz's, its client's pixels copied into them.
+    Uploaded {
+        uploaded: UploadedVideo,
+        pool: Weak<crate::gpu_context::TexturePool>,
+    },
+    /// Its decoder's, which writes into them again once `held` is dropped.
+    Decoded {
+        /// The device they are on.
+        gpu: Weak<GpuContext>,
+        held: Option<Box<dyn std::any::Any + Send + Sync>>,
+    },
+}
+
 impl Drop for VideoImageBacking {
     fn drop(&mut self) {
-        if let Some(pool) = self.pool.upgrade() {
-            pool.put_video(self.uploaded.clone());
+        match &mut self.textures {
+            // As a [`SharedImageBacking`]'s texture is: free for the next
+            // picture.
+            VideoTextures::Uploaded { uploaded, pool } => {
+                if let Some(pool) = pool.upgrade() {
+                    pool.put_video(uploaded.clone());
+                }
+            }
+            // What was drawn of it and is still on its way to the screen may
+            // be read yet, and the decoder doesn't write by the queue that
+            // would keep the two in order. A device that has gone reads
+            // nothing: it waited for the GPU as it went.
+            VideoTextures::Decoded { gpu, held } => {
+                if let Some((gpu, held)) = gpu.upgrade().zip(held.take()) {
+                    gpu.drop_once_read(held);
+                }
+            }
         }
     }
 }
@@ -860,6 +895,9 @@ const RECREATE_WAITS: [Duration; 3] = [
 #[derive(Default)]
 pub struct GpuSharedImages {
     gpu: RwLock<Option<Arc<GpuContext>>>,
+    /// What decoders in this process left on it, for clients to make images
+    /// of.
+    pub(crate) decoded: DecodedPictures,
 }
 
 impl GpuSharedImages {
@@ -869,6 +907,10 @@ impl GpuSharedImages {
 
     fn set_gpu(&self, gpu: Option<Arc<GpuContext>>) {
         *self.gpu.write().unwrap_or_else(|e| e.into_inner()) = gpu;
+    }
+
+    pub(crate) fn gpu(&self) -> Option<Arc<GpuContext>> {
+        self.gpu.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -891,12 +933,7 @@ impl GpuSharedImages {
         size: Size,
         pixels: Pixels<'_>,
     ) -> Result<SharedImageHandle, SharedImageFailure> {
-        let gpu = self
-            .gpu
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .ok_or(SharedImageFailure::NoGpu)?;
+        let gpu = self.gpu().ok_or(SharedImageFailure::NoGpu)?;
         // Not one Viz can make (the GPU process checks a client's too).
         if !is_shared_image(size, pixels.format(), pixels.len()) {
             return Err(SharedImageFailure::NoGpu);
@@ -930,9 +967,8 @@ impl GpuSharedImages {
                 });
                 let backing = VideoImageBacking {
                     generation,
-                    uploaded,
-                    color_space: layout.color_space,
-                    pool,
+                    picture: VideoPicture::uploaded(&uploaded, layout.color_space),
+                    textures: VideoTextures::Uploaded { uploaded, pool },
                 };
                 (Arc::new(backing), error)
             }
@@ -961,7 +997,7 @@ impl GpuSharedImages {
     /// made from: after those there are to make for now, not each (until
     /// then their pixels are held as copies waiting to go).
     pub fn flush(&self) {
-        let Some(gpu) = self.gpu.read().unwrap_or_else(|e| e.into_inner()).clone() else {
+        let Some(gpu) = self.gpu() else {
             return;
         };
         // The writes go out at the next submit, which the renderer doesn't
@@ -985,8 +1021,9 @@ enum Source {
     /// The texture a pass drawn before this one in the frame was drawn
     /// into.
     RenderPass(RenderPassId),
-    /// A video's picture, by the frame's number for the video.
-    Video(VideoStreamId),
+    /// A video's picture, by the frame's number for the video, and how its
+    /// planes are laid out.
+    Video(VideoStreamId, PlaneConfig),
 }
 
 /// Which of the quads' shaders one is drawn by: what it is bound to
@@ -995,15 +1032,15 @@ enum Source {
 pub(crate) enum QuadShader {
     /// [`SHADER`]: a texture's color, or a solid one.
     Color,
-    /// `video::VIDEO_WGSL`: a video's planes made RGB.
-    Video,
+    /// `video::VIDEO_WGSL`: a video's planes, laid out so, made RGB.
+    Video(PlaneConfig),
 }
 
 impl Source {
     fn shader(self) -> QuadShader {
         match self {
             Self::White | Self::Resource(_) | Self::RenderPass(_) => QuadShader::Color,
-            Self::Video(_) => QuadShader::Video,
+            Self::Video(_, config) => QuadShader::Video(config),
         }
     }
 }
@@ -1030,7 +1067,7 @@ struct DrawCmd {
 /// shader's group 1 at its multiple of the stride the device aligns a
 /// uniform's offset to: the color matrices a quad drawing a pass multiplies
 /// in ([`QuadMatrices`]), and how a video's planes are drawn
-/// ([`VideoUniform`]).
+/// ([`crate::video::VideoUniform`]).
 struct QuadUniforms {
     stride: usize,
     bytes: Vec<u8>,
@@ -1853,9 +1890,9 @@ pub struct WgpuRenderer {
     shared_images: Arc<GpuSharedImages>,
     context: Arc<GpuContext>,
     resources: HashMap<ResourceId, UploadedResource>,
-    /// The pictures the frame's videos show, and what their samples stand
-    /// for: this frame's alone, as the numbers are.
-    videos: HashMap<VideoStreamId, (UploadedVideo, YuvColorSpace)>,
+    /// The pictures the frame's videos show: this frame's alone, as the
+    /// numbers are.
+    videos: HashMap<VideoStreamId, VideoPicture>,
     /// The textures the frame's passes other than the root are drawn into,
     /// by id, kept while frames have those passes (Chromium's render pass
     /// backings).
@@ -2114,7 +2151,7 @@ impl WgpuRenderer {
             .filter_map(|(video, image)| {
                 let backing = image.downcast_ref::<VideoImageBacking>()?;
                 (backing.generation == self.context.generation)
-                    .then(|| (*video, (backing.uploaded.clone(), backing.color_space)))
+                    .then(|| (*video, backing.picture.clone()))
             })
             .collect();
     }
@@ -2179,6 +2216,17 @@ impl DirectRenderer for WgpuRenderer {
         self.shared_images.create_shared_image(size, pixels)
     }
 
+    fn create_decoded_image(
+        &mut self,
+        process: ChildProcessId,
+        picture: DecodedPictureId,
+        color_space: YuvColorSpace,
+    ) -> Result<SharedImageHandle, SharedImageFailure> {
+        self.shared_images
+            .take_decoded_picture(process, picture, color_space)
+            .ok_or(SharedImageFailure::NoPicture)
+    }
+
     fn flush_shared_images(&mut self) {
         self.shared_images.flush();
     }
@@ -2186,6 +2234,10 @@ impl DirectRenderer for WgpuRenderer {
     fn lose_context(&mut self) {
         tracing::warn!("viz: losing the GPU device on request");
         self.context.lose();
+    }
+
+    fn still_reads(&self) -> bool {
+        self.context.still_reads()
     }
 
     fn took_new_device(&mut self) -> bool {
@@ -2889,13 +2941,13 @@ impl WgpuRenderer {
                 .filtered
                 .get(&id)
                 .or_else(|| self.render_passes.get(&id)),
-            (None, Source::Video(_)) => None,
+            (None, Source::Video(..)) => None,
         };
         let bind_group = match (texture, cmd.source) {
             (Some(texture), _) if cmd.linear => self.context.linear(texture),
             (Some(texture), _) => &texture.bind_group,
-            (None, Source::Video(id)) => match self.videos.get(&id) {
-                Some((video, _)) => &video.bind_group,
+            (None, Source::Video(id, _)) => match self.videos.get(&id) {
+                Some(picture) => &picture.bind_group,
                 None => return,
             },
             (None, _) => return,
@@ -2965,9 +3017,7 @@ impl WgpuRenderer {
         let (dx, dy) = (-target.origin.x, -target.origin.y);
         let content_limit = (0, 0, target.content_size.width, target.content_size.height);
 
-        let mut resolve = |quad: &protocol::viz::DrawQuad,
-                           sqs: SharedQuadState|
-         -> Option<ResolvedQuad<'a>> {
+        let mut resolve = |quad: &DrawQuad, sqs: SharedQuadState| -> Option<ResolvedQuad<'a>> {
             let scissor = Self::scissor(target.size, sqs.clip_rect.map(|c| c.offset(dx, dy)));
             let mut uniform = QuadUniforms::NO_MATRICES;
             let mut backdrop = None;
@@ -3017,10 +3067,10 @@ impl WgpuRenderer {
                 // Its part of the picture is of a whole whose sides
                 // are 1, whatever its size.
                 Material::Video { stream, uv_rect } => {
-                    let (video, color_space) = self.videos.get(&stream)?;
-                    uniform = uniforms.push(&VideoUniform::new(video.size, *color_space, uv_rect)?);
+                    let picture = self.videos.get(&stream)?;
+                    uniform = uniforms.push(&picture.uniform(uv_rect)?);
                     (
-                        Source::Video(stream),
+                        Source::Video(stream, picture.config),
                         uv_rect,
                         Size::new(1, 1),
                         false,
@@ -3742,7 +3792,7 @@ mod drawing_tests {
 
     use std::sync::Mutex;
 
-    use gfx::{Color, PointF, RRectF, RectF, Size, SizeF, Transform, Vector2dF};
+    use gfx::{Color, PointF, RRectF, Rect, RectF, Size, SizeF, Transform, Vector2dF};
     use protocol::viz::*;
 
     use super::*;

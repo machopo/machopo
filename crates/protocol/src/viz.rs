@@ -473,6 +473,22 @@ pub fn is_video_size(size: Size) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
 pub struct VideoStreamId(pub u64);
 
+/// A video's decoder in Viz's process, as the client process it decodes for
+/// numbers it (Chromium's has a pipe of its own, `media.mojom.VideoDecoder`).
+/// A process's decoders are its own: another's of the same number is
+/// another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
+pub struct VideoDecoderId(pub u64);
+
+/// A picture a decoder in Viz's process left on the GPU, till its client
+/// makes it a shared image ([`CompositorFrameSinkMsg::CreateDecodedImage`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
+pub struct DecodedPictureId {
+    pub decoder: VideoDecoderId,
+    /// The decoder's own, which counts the pictures it gives.
+    pub number: u64,
+}
+
 /// The most videos a frame sink has pictures of in Viz, and the most a
 /// frame draws: more than a page plays at once (Chromium lets one have a
 /// thousand players).
@@ -486,7 +502,9 @@ pub const MAX_VIDEO_FRAMES: usize = 32;
 /// A picture of a video's, and when it is to be seen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct VideoFrame {
-    /// A shared image of the client's, in [`SharedImageFormat::I420`].
+    /// A shared image of the client's: one in [`SharedImageFormat::I420`],
+    /// or a decoder's picture
+    /// ([`CompositorFrameSinkMsg::CreateDecodedImage`]).
     pub image: Mailbox,
     /// On the clock every process reads alike: the display shows it from
     /// its first refresh at or after this, until the next picture's.
@@ -1380,6 +1398,24 @@ pub enum CompositorFrameSinkMsg {
         format: SharedImageFormat,
         pixels: crate::RegionBuffer,
     },
+    /// The picture a decoder of the client process's, in Viz's process, left
+    /// on the GPU, as the shared image `mailbox`: for a stream to show as it
+    /// does one whose pixels came with it. (Chromium's decoder makes the
+    /// shared image itself, and its client hears the mailbox.) Nothing is
+    /// copied: Viz draws the decoder's own textures, and the decoder has them
+    /// again once the image is gone and the GPU has read it for the last
+    /// time.
+    ///
+    /// What its samples stand for is the client's to say, who settles it for
+    /// each of a video's pictures alike, whoever decoded them. Its first
+    /// image is a picture's only one. Of one that isn't there (its decoder
+    /// may have gone meanwhile) none is made, which isn't a bad message.
+    /// @boundary size=fixed; retain=viz-surface; auth=sink-grants
+    CreateDecodedImage {
+        mailbox: Mailbox,
+        picture: DecodedPictureId,
+        color_space: YuvColorSpace,
+    },
     /// The client is done with the shared image `mailbox`
     /// (`DestroySharedImage`). Viz lets its texture go once no frame it
     /// holds draws it. A stream that shows it shows nothing from then on,
@@ -1456,6 +1492,8 @@ impl CompositorFrameSinkMsg {
             } => check_shared_image(*size, *format, pixels.len()),
             Self::SetNeedsBeginFrame(_)
             | Self::DidNotProduceFrame
+            // Which pictures there are, Viz knows.
+            | Self::CreateDecodedImage { .. }
             | Self::DestroySharedImage { .. }
             // Whose images they are, and how many streams there are, Viz
             // knows.
@@ -3251,6 +3289,14 @@ mod tests {
         for fine in [
             CompositorFrameSinkMsg::SetNeedsBeginFrame(true),
             CompositorFrameSinkMsg::DidNotProduceFrame,
+            CompositorFrameSinkMsg::CreateDecodedImage {
+                mailbox: Mailbox(1),
+                picture: DecodedPictureId {
+                    decoder: VideoDecoderId(1),
+                    number: 1,
+                },
+                color_space: HD,
+            },
             CompositorFrameSinkMsg::DestroySharedImage {
                 mailbox: Mailbox(1),
             },

@@ -9,6 +9,9 @@ with this computer's GPU, for a display of 60 refreshes a second: `shell`'s
 ignored test `videos::bench_video`, of the `perf` profile, all in one
 process, once for each case. The page is still or scrolls; nothing
 stops, or its main thread or its compositor thread does for three seconds.
+Of a video named `gpu` (`1080p60gpu`) the pictures are in textures of the
+player's, as a decoder on the GPU leaves them, four ahead, and nothing is
+copied: they come to be shown the same way, so nothing stops for them.
 
 The report (`target/bench/video/video.md`, and `video.json`) has the
 pictures nobody saw, those a refresh or more late, and the CPU time of the
@@ -53,6 +56,7 @@ VIDEOS = ("1080p60", "4k30")
 PAGES = ("still", "scrolls")
 STOPS = ("nothing", "main", "compositor")
 CASES = [f"{video}-{page}-{stops}" for video in VIDEOS for page in PAGES for stops in STOPS]
+CASES += [f"{video}gpu-{page}-nothing" for video in VIDEOS for page in PAGES]
 
 # How long each video is (`MEASURED` in the test).
 SECONDS = 5

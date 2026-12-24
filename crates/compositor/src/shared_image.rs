@@ -19,7 +19,8 @@
 //! A video's pictures go the same way ([`SharedImages::create_video`]),
 //! from whatever thread its player has them on, and Viz is told which of
 //! them the video shows and when ([`crate::VideoStream`]): no frame of the
-//! compositor's names them.
+//! compositor's names them. One its decoder has put on the GPU already goes
+//! by its name there, with no pixels ([`SharedImages::create_decoded`]).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -29,7 +30,7 @@ use bytes::Bytes;
 use gfx::Size;
 use protocol::control_channel::SendError;
 use protocol::viz::{
-    CompositorFrameSinkMsg, I420Layout, MAX_VIDEO_IMAGE_BYTES, Mailbox, NoRegion,
+    CompositorFrameSinkMsg, DecodedPictureId, I420Layout, MAX_VIDEO_IMAGE_BYTES, Mailbox, NoRegion,
     SharedImageFormat, VIDEO_IMAGES_PER_PROCESS, VIDEO_MEMORY_PER_PROCESS, YuvColorSpace,
 };
 use protocol::{RegionBuffer, SharedBufferWriter};
@@ -262,6 +263,28 @@ impl SharedImages {
         Ok(self.create_in(size, format, buffer, Some(charge)))
     }
 
+    /// The picture that a decoder of this process's, in Viz's process, left
+    /// on the GPU as `picture`, as a shared image for its video to show as
+    /// one of [`create_video`](Self::create_video)'s: the first made of it,
+    /// alone. Nothing is copied: the decoder has its textures again once the
+    /// image is let go and drawn no more. Their bytes are its to count; the
+    /// image is one of `memory`'s all the same, as it is one of Viz's.
+    pub fn create_decoded(
+        self: &Arc<Self>,
+        memory: &Arc<VideoMemory>,
+        picture: DecodedPictureId,
+        color_space: YuvColorSpace,
+    ) -> Result<ClientSharedImage, NoVideoImage> {
+        let charge = memory.take(0).ok_or(NoVideoImage::NoMemory)?;
+        let mailbox = Mailbox(self.mailboxes.get_next());
+        self.send(CompositorFrameSinkMsg::CreateDecodedImage {
+            mailbox,
+            picture,
+            color_space,
+        });
+        Ok(self.made(mailbox, Some(charge)))
+    }
+
     fn create_in(
         self: &Arc<Self>,
         size: Size,
@@ -294,6 +317,11 @@ impl SharedImages {
             format,
             pixels,
         });
+        self.made(mailbox, charge)
+    }
+
+    /// The image Viz was told of as `mailbox`.
+    fn made(self: &Arc<Self>, mailbox: Mailbox, charge: Option<VideoCharge>) -> ClientSharedImage {
         ClientSharedImage(Arc::new(Owned {
             mailbox,
             images: self.clone(),
@@ -753,6 +781,50 @@ mod tests {
         assert_eq!((used.bytes, used.images), (0, 0));
         assert!(images.pool().lent.is_empty());
         assert_eq!(images.pool().free.len(), 2, "one of each size it had");
+    }
+
+    /// A picture a decoder left on the GPU goes to Viz by its name there,
+    /// with no pixels and no buffer for any, as an image numbered among the
+    /// rest; it is one of so many of the process's videos', of no bytes.
+    #[test]
+    fn a_decoders_picture_goes_by_its_name() {
+        use protocol::viz::VideoDecoderId;
+        let (images, sent) = images();
+        let picture = |number| DecodedPictureId {
+            decoder: VideoDecoderId(4),
+            number,
+        };
+        let memory = VideoMemory::of(27, 2);
+        let used = || {
+            let used = memory.used();
+            (used.bytes, used.images)
+        };
+        let copied = video(&images, &memory, FIVE_BY_THREE, ROWS).unwrap();
+        assert_eq!(used(), (27, 1), "all the bytes there are");
+        sent.lock().unwrap().clear();
+        let made = images.create_decoded(&memory, picture(9), HD).unwrap();
+        assert_ne!(made.mailbox(), copied.mailbox());
+        assert!(matches!(
+            sent.lock().unwrap()[..],
+            [CompositorFrameSinkMsg::CreateDecodedImage { mailbox, picture: named, color_space: HD }]
+                if mailbox == made.mailbox() && named == picture(9)
+        ));
+        assert_eq!(used(), (27, 2));
+        let none = images.create_decoded(&memory, picture(10), HD).err();
+        assert_eq!(none, Some(NoVideoImage::NoMemory));
+        assert_eq!(sent.lock().unwrap().len(), 1, "nothing said of it");
+
+        let mailbox = made.mailbox();
+        let shown = made.clone();
+        drop(made);
+        assert_eq!(sent.lock().unwrap().len(), 1, "held still");
+        drop(shown);
+        assert!(matches!(
+            sent.lock().unwrap()[..],
+            [_, CompositorFrameSinkMsg::DestroySharedImage { mailbox: gone }] if gone == mailbox
+        ));
+        assert_eq!(used(), (27, 1));
+        assert_eq!(images.buffers_made(), 1, "the other's");
     }
 
     /// The process's videos' pictures take so much of the GPU's memory,

@@ -1,10 +1,10 @@
 # `viz_platform`
 
-Viz 的平台視窗呈現與系統 VSync 邊界（對應 Chromium 的 `//ui/gfx`、`//ui/gl` 與 `//components/viz/service/display_embedder` 平台層）。
+Viz 的平台視窗呈現與系統 VSync 邊界（對應 Chromium 的 `//ui/gfx`、`//ui/gl` 與 `//components/viz/service/display_embedder` 平台層），和影片解碼器留在顯示卡上的 texture（`gpu::D3DImageBacking`）。
 
 ## 職責與邊界
 
-- **隔離所有視窗合成與 VSync 相關的平台 FFI `unsafe`**：`viz`、`shell` 與 `browser` 維持 `unsafe_code = "deny"`，所有需要對接 OS 合成器（DirectComposition、Core Animation、Wayland）與顯示器 VSync 的原生程式集中在此 crate，並由 `soundness.md` 與 `scripts/sanity.py unsafe` 守門。
+- **隔離所有視窗合成、VSync 與解碼器的 texture 相關的平台 FFI `unsafe`**：`viz`、`shell` 與 `browser` 維持 `unsafe_code = "deny"`，所有需要對接 OS 合成器（DirectComposition、Core Animation、Wayland）、顯示器 VSync 與圖形 API 的原生 texture 的程式集中在此 crate，並由 `soundness.md` 與 `scripts/sanity.py unsafe` 守門。
 - **嚴格不依賴 `winit` 與上層瀏覽器 crate**：只接受標準 `raw-window-handle` 原生 handle（由 `scripts/sanity.py deps` 強制禁止依賴 `winit`、`browser`、`renderer`、`dom*`、`shell`、`ui`、`viz`），以便未來替換視窗宿主時零改動沿用。
 - **不給 renderer 側依賴**：屬於 Browser 側 crate（由 `scripts/sanity.py boundary` 強制守門）。
 
@@ -17,6 +17,8 @@ Viz 的平台視窗呈現與系統 VSync 邊界（對應 Chromium 的 `//ui/gfx`
   - `WindowsVSyncSource` 與 `create_windows_vsync_source`（`src/windows/vsync.rs`）：獨立 `VizVSyncWin` 執行緒優先呼叫 Windows 11 `DCompositionWaitForCompositorClock`（配 `DwmGetCompositionTimingInfo` 取得權威更新率，無支援時退回 `IDXGIOutput::WaitForVBlank`，再退回 `SoftwareVSyncSource`）。設了 `forward_ticks` 之後（Viz 是 GPU process 時）每拍只送到那裡。
   - `SurfaceHost` 與 `WindowSurfaces`（`src/windows/surface_host.rs`）：視窗顯示的那一半，在視窗所在的 process（Browser）。建立 `IDCompositionDevice` → `IDCompositionTarget`（綁 `HWND`）→ `root_visual` 雙層樹，底層 `bg_visual` 以 `IDCompositionScaleTransform`＋`NearestNeighbor` 把 1×1 的底色放大，上層 `content_visual` 是內容；各以 `CreateSurfaceFromHandle` 顯示一個 composition surface（`DCompositionCreateSurfaceHandle` 建的核心物件，`WindowSurfaces` 是這一對的 handle）。每一個來畫的（這個 process 的 Viz，或一個接一個的 GPU process）先 `connect`，拿到自己的編號和新的一對 surface；第一個的立刻顯示，之後的等它說有第一個 frame（`first_frame`，帶編號，上一個說的不算）才換，之前留著舊的。`Arc` 加一把鎖：UI 主執行緒 `connect` 和 `close`（視窗銷毀之前），聽到有第一個 frame 的執行緒 `first_frame`（GPU process 的是 Browser 的 IO 執行緒，退回 thread 的 Viz 的是 `CrGpuMain`）。`composition_surfaces_supported` 查系統有沒有。
   - `WindowsDCompPresenter`（`src/windows/dcomp.rs`）：畫的那一半，在 Viz 所在的 process（Browser 或 GPU process），只拿 `WindowSurfaces`，不碰樹；第一個 frame present 之後說一次（`first_frame`）。以 `SurfaceTargetUnsafe::SurfaceHandle` 在兩個 surface 上建 DX12 swapchain，內容配 `CompositeAlphaMode::Opaque` 與 `PresentMode::Mailbox`，1×1 底色僅於啟動、深淺色切換與 device lost 重建時重畫一次；present 直接到 DWM，不用 commit 樹。一個 surface 同時只能有一個 swapchain，device lost 時先放掉舊的（和還在舊 device 上的東西）再於 `CrGpuMain` 重建，中間視窗留著舊畫面。設 `WGPU_DX12_PRESENTATION_SYSTEM=hwnd` 可切回一般 HWND `SurfacePresenter` 供 RenderDoc 等工具除錯。
+  - `nv12_texture`（`src/windows/nv12.rs`）：把影片解碼器寫的 NV12 texture（`ID3D12Resource`）包成 wgpu 的，同一塊記憶體、不複製，讓 Viz 取樣。要是同一個 device 的、單獨一張、能取樣的，不是就回 `Err`。D3D12 不排解碼的 queue 和 wgpu 的 queue 的先後，所以呼叫者要守：畫它的東西 submit 之前已經寫完，GPU 讀完之前不再寫。
+  - `test_decoder`（`src/windows/test_decoder.rs`）：測試裡代替解碼器的 `TestDecoder`（用自己的 queue 把一張圖寫進 NV12 的 texture，寫完才回來：wgpu 不能寫 NV12）和擋住 wgpu 的 queue 的 `HeldQueue`。上層 crate 的測試也要用，而它們不能有 `unsafe`，所以一直編進去；產品的程式不呼叫。
   - `gpu_listed`（`src/windows/adapters.rs`）：機器有的第一張 GPU 的名字（DXGI 列的，WARP 不算），不管 D3D12 在它上面建不建得出 device：wgpu 跳過建不出的、不說原因，GPU process 用它分辨「沒有 GPU」和「有 GPU 卻用不了」。
 - macOS 原生後端（`src/macos/`，僅於 `cfg(target_os = "macos")` 編譯）：
   - `MacOSCoreAnimationPresenter`、`create_ca_presenter` 與 `visual_top_left_gravity`（`src/macos/ca.rs`）：維持 layer-backed `NSView`（`wantsLayer = YES`，保住 `winit` 的 IME／`drawRect:` 與 `wgpu-hal` 沿 `superlayer` 檢查 `NSWindow.occlusionState`），於 backing `root_layer` 下掛載自有 `CAMetalLayer` 子類 `MachopoMetalLayer`（以 `Weak<CALayer>` KVO 即時同步 `bounds` 與真實螢幕 `contentsScale`、依 `contentsAreFlipped()` 設視覺左上角 `contentsGravity` 消除拉伸、以 `actions = NSNull` 字典與顯式 `CATransaction` 關掉隱式動畫、同步主題 `backgroundColor` 至 `MachopoMetalLayer`／`root_layer`／初始 `NSWindow`，並保持 `presentsWithTransaction = false` 與 `PresentMode::Fifo`）。另於 `src/macos/mod.rs` 提供 `set_window_background_color` 供深淺色切換時在 UI 主執行緒同步 `NSWindow.backgroundColor`。

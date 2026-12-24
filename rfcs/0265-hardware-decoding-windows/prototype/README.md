@@ -2,7 +2,7 @@
 
 回答開始寫 RFC 之前的三個問題：machopo 的 GPU process 的 sandbox 裡能不能用顯示卡解影片、用哪一套 API、解好的畫面 Viz 的 wgpu device 能不能直接取樣。答案和數字在 `../details.md` 的「實測紀錄」。這份 RFC 做完之後整個資料夾可以刪掉。
 
-> **會讓顯示卡的影片引擎當掉**：2026-12-24 在一張 AMD 的卡上跑到整台電腦都不能用硬體解碼，要重新開機。一次只跑一個，不要同時跑好幾個；`ff12`、`mf12` 和 16 × 16 的影片不要跑。跑之前先存好別的工作。解出來的雜湊都不對、又沒有錯誤時，多半是引擎已經壞了。用現成的 `ffmpeg` 確認，兩行印的要一樣：
+> **會讓顯示卡的影片引擎當掉**：2026-12-24 在一張 AMD 的卡上跑到整台電腦都不能用硬體解碼，要重新開機。一次只跑一個；`mf12` 和 16 × 16 的影片不要跑（兩個都是還沒排除的懷疑，`../details.md` 的「顯示卡當掉的經過」）。重開機之後 `ff11` 和 `ff12` 都試過，沒有事，`multi` 的好幾個同時也是。跑之前先存好別的工作，用 `guard.py` 跑。解出來的雜湊都不對、又沒有錯誤時，多半是引擎已經壞了。用現成的 `ffmpeg` 確認，兩行印的要一樣：
 >
 > ```sh
 > ffmpeg -v error -i a.mp4 -frames:v 5 -an -vf format=yuv420p -f md5 -
@@ -16,6 +16,8 @@
   - `gpu.rs`：Viz 的那一半。照 `viz::gpu_context` 開 wgpu 的 device，把 NV12 的 texture 包成 wgpu 的，取樣、讀回來算雜湊。
   - `ff.rs`：FFmpeg 的軟體解碼、D3D11VA、D3D12VA。`mf.rs`：Media Foundation。`share.rs`：D3D11 的 device、複製、兩個 device 共用的 texture 和 fence。
   - `caps.rs`：驅動說它解得了什麼。`stats.rs`：CPU、記憶體、載入了哪些 DLL。`clip.rs`：讀封包、算雜湊。
+  - `bin/multi/`：第二個程式 `multi`，好幾個解碼器同時。每個一條 thread、共用一個 FFmpeg 的 device、在 CPU 上等一張做完、和軟體解的逐張比。`../details.md` 的「重開機之後，兩種各試一輪」是它跑的。
+- `guard.py`：一次只讓一個跑，跑完看 Windows 的錯誤報告，再用現成的 `ffmpeg` 核對影片引擎還好；有一次不對，之後就什麼都不跑。
 - `packets.py`：把影片檔拆成 `hwprobe` 讀的封包（用 `ffprobe` 和 `ffmpeg`）。
 - `grempreg.patch`：對 fork `grempreg` 的 `3ac2f082e0` 的 patch，多編 D3D11VA 和 D3D12VA。
 
@@ -50,5 +52,18 @@
 | `--validate`、`--warp` | D3D12 的除錯層；沒有 GPU 的 device |
 
 例如 `hwprobe ff11 h264_1080p60.pk --take=copy --check --sandbox --warm=decoder`。
+
+5. `multi <ff11|ff12> <幾個> <封包的檔案，用逗號接好幾個> [選項]`，永遠在 sandbox 裡（`--out` 不在），解 `--seconds` 秒（預設 5）：
+
+| 選項 | 做什麼 |
+| --- | --- |
+| `--pace`、`--every=N` | 照播放的速度；每 N 張比一張，0 是不比 |
+| `--switch` | 每個解碼器輪流解所有的檔案（中途換大小） |
+| `--churn=N` | 每 N 包換一個新的解碼器 |
+| `--processes=N`、`--mixed` | N 個程式同時；單數的用另一種 API |
+| `--bad=<seed>` | 先弄壞封包：改幾個 bit、截斷、蓋掉一段、整包丟掉 |
+| `--hold=N`、`--by-level` | 拿著 N 張；D3D11 的 texture 照影片的 level 配 |
+
+   用 `guard.py` 跑，在 repo 以外的資料夾：`python <這裡>/guard.py h264_1080p60.mp4 60 <外面>/target/release/multi ff12 8 h264_1080p60.pk`。
 
 不照規則寫的：沒有測試、`unsafe` 沒有寫理由、錯誤多半直接 panic。正式做時重寫，不從這裡搬。

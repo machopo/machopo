@@ -8,9 +8,10 @@ use gfx::Size;
 use ipc::TimeTicks;
 use protocol::viz::{
     AggregatedHitTestRegion, ChildProcessId, CompositorFrame, CompositorFrameSinkClientMsg,
-    CopyOutputRequestId, CopyOutputResult, FrameSinkBadMessage, FrameSinkClient, FrameSinkId,
-    GpuInfo, LocalSurfaceId, Mailbox, SharedImageFormat, SharedImageLimits, ShownVideoFrame,
-    VideoFrame, VideoFramesShown, VideoStreamId, VizHostMsg, is_shared_image,
+    CopyOutputRequestId, CopyOutputResult, DecodedPictureId, FrameSinkBadMessage, FrameSinkClient,
+    FrameSinkId, GpuInfo, LocalSurfaceId, Mailbox, SharedImageFormat, SharedImageLimits,
+    ShownVideoFrame, VideoFrame, VideoFramesShown, VideoStreamId, VizHostMsg, YuvColorSpace,
+    is_shared_image,
 };
 use protocol::{BoundedVec, SharedBuffer};
 use viz_platform::DEFAULT_VSYNC_INTERVAL;
@@ -31,6 +32,10 @@ pub enum SharedImageFailure {
     /// The GPU had no memory for it: its client's process is told
     /// ([`TellClient::ContextLost`]).
     OutOfMemory,
+    /// There is no such picture of a decoder's: it is another image already,
+    /// or its decoder has gone. The client isn't told: it was the one to let
+    /// the decoder go, or hears of it by the decoder's own way.
+    NoPicture,
 }
 
 /// What a client is told of a shared image Viz didn't make for it.
@@ -112,9 +117,26 @@ pub trait DirectRenderer {
     ) -> Result<SharedImageHandle, SharedImageFailure> {
         Err(SharedImageFailure::NoGpu)
     }
+    /// The picture a decoder of `process`'s left on the GPU as `picture`, as
+    /// a shared image whose samples stand for what `color_space` says, or
+    /// why there is none.
+    fn create_decoded_image(
+        &mut self,
+        _process: ChildProcessId,
+        _picture: DecodedPictureId,
+        _color_space: YuvColorSpace,
+    ) -> Result<SharedImageHandle, SharedImageFailure> {
+        Err(SharedImageFailure::NoPicture)
+    }
     /// Sends the GPU what the shared images made since the last call were
     /// made from: after a batch of them, not each.
     fn flush_shared_images(&mut self) {}
+    /// Whether the GPU has yet to be done with what a shared image let go is
+    /// to give back (a decoder's textures): what it is done with is given
+    /// back by this, so it is asked again soon as long as that is so.
+    fn still_reads(&self) -> bool {
+        false
+    }
     /// Loses the GPU device as a driver reset would (`about:gpulost`);
     /// the next draw makes a new one.
     fn lose_context(&mut self) {}
@@ -232,6 +254,13 @@ pub(crate) struct SharedImageCharge {
     video: bool,
     /// In the order they are made, of every process's; 0 till it is.
     number: u64,
+}
+
+impl SharedImageCharge {
+    /// Whose it is.
+    pub(crate) fn process(&self) -> ChildProcessId {
+        self.process
+    }
 }
 
 impl SharedImageUsage {
@@ -547,11 +576,6 @@ impl DisplayCore {
         format: SharedImageFormat,
         pixel_bytes: usize,
     ) -> Result<SharedImageCharge, NotMade> {
-        // The root's too: its images are counted with its process's.
-        let Some(&process) = self.frame_sinks.get(&sink) else {
-            tracing::debug!(?sink, "viz: no shared image for a sink it doesn't know");
-            return Err(NotMade::Invalid);
-        };
         if !is_shared_image(size, format, pixel_bytes) {
             tracing::error!(
                 ?sink,
@@ -562,14 +586,44 @@ impl DisplayCore {
             );
             return Err(NotMade::Invalid);
         }
+        let bytes = format.texture_bytes(size).unwrap_or(u64::MAX);
+        let video = matches!(format, SharedImageFormat::I420(_));
+        self.room_for(sink, mailbox, bytes, video)
+    }
+
+    /// As [`Self::validate_shared_image`], for `CreateDecodedImage`. The
+    /// picture's memory is its decoder's, which has it whether it is an
+    /// image too or not: counted as an image of no bytes.
+    pub(crate) fn validate_decoded_image(
+        &self,
+        sink: FrameSinkId,
+        mailbox: Mailbox,
+    ) -> Result<SharedImageCharge, NotMade> {
+        self.room_for(sink, mailbox, 0, true)
+    }
+
+    /// What one more image of `sink`'s, `mailbox`, of `bytes` (of a video's
+    /// or not), is counted as, if the sink may have it.
+    fn room_for(
+        &self,
+        sink: FrameSinkId,
+        mailbox: Mailbox,
+        bytes: u64,
+        video: bool,
+    ) -> Result<SharedImageCharge, NotMade> {
+        // The root's too: its images are counted with its process's.
+        let Some(&process) = self.frame_sinks.get(&sink) else {
+            tracing::debug!(?sink, "viz: no shared image for a sink it doesn't know");
+            return Err(NotMade::Invalid);
+        };
         if self.shared_images.contains_key(&(sink, mailbox)) {
             tracing::error!(?sink, ?mailbox, "viz: a shared image made twice");
             return Err(NotMade::Invalid);
         }
         let charge = SharedImageCharge {
             process,
-            bytes: format.texture_bytes(size).unwrap_or(u64::MAX),
-            video: matches!(format, SharedImageFormat::I420(_)),
+            bytes,
+            video,
             number: 0,
         };
         match self.usage.past(charge, &self.limits) {
@@ -578,7 +632,7 @@ impl DisplayCore {
                 tracing::error!(
                     ?sink,
                     ?process,
-                    ?size,
+                    bytes,
                     past,
                     "viz: a shared image past its client process's limit: a bad message"
                 );
@@ -588,7 +642,7 @@ impl DisplayCore {
                 tracing::warn!(
                     ?sink,
                     ?process,
-                    ?size,
+                    bytes,
                     all = self.usage.bytes,
                     "viz: every client's shared images at the limit: this one isn't made"
                 );
@@ -681,7 +735,7 @@ impl DisplayCore {
         failure: SharedImageFailure,
     ) -> TellClient {
         match failure {
-            SharedImageFailure::NoGpu => TellClient::Nothing,
+            SharedImageFailure::NoGpu | SharedImageFailure::NoPicture => TellClient::Nothing,
             SharedImageFailure::OutOfMemory => self.refuse(NotMade::NoMemory(charge.process)),
         }
     }
@@ -1104,6 +1158,34 @@ impl<R: DirectRenderer> Display<R> {
             Ok(image) => {
                 self.core.insert_shared_image(sink, mailbox, image, charge);
                 self.shared_images_made = true;
+                TellClient::Nothing
+            }
+            Err(failure) => self.core.not_created(charge, failure),
+        }
+    }
+
+    /// `sink`'s `CreateDecodedImage`: the picture a decoder of its process's
+    /// left on the GPU as `picture`, as its `mailbox`. Not made if the sink
+    /// isn't one that may submit, its client has an image of that number
+    /// already or as many as it may, or there is no such picture. What the
+    /// client is to be told of it.
+    pub fn create_decoded_image(
+        &mut self,
+        sink: FrameSinkId,
+        mailbox: Mailbox,
+        picture: DecodedPictureId,
+        color_space: YuvColorSpace,
+    ) -> TellClient {
+        let charge = match self.core.validate_decoded_image(sink, mailbox) {
+            Ok(charge) => charge,
+            Err(not_made) => return self.core.refuse(not_made),
+        };
+        match self
+            .renderer
+            .create_decoded_image(charge.process, picture, color_space)
+        {
+            Ok(image) => {
+                self.core.insert_shared_image(sink, mailbox, image, charge);
                 TellClient::Nothing
             }
             Err(failure) => self.core.not_created(charge, failure),
@@ -1777,11 +1859,24 @@ mod tests {
     struct Images {
         /// Why it makes none, if it doesn't.
         fails: Option<SharedImageFailure>,
+        /// The pictures decoders left, and whose they are.
+        left: Vec<(ChildProcessId, DecodedPictureId)>,
         made: Vec<std::sync::Weak<u32>>,
         flushed: u32,
         drawn: Vec<Vec<u32>>,
         /// The videos' pictures of each frame drawn.
         videos: Vec<Vec<u32>>,
+    }
+
+    impl Images {
+        fn make(&mut self) -> Result<SharedImageHandle, SharedImageFailure> {
+            if let Some(failure) = self.fails {
+                return Err(failure);
+            }
+            let image = Arc::new(u32::try_from(self.made.len()).unwrap() + 1);
+            self.made.push(Arc::downgrade(&image));
+            Ok(image)
+        }
     }
 
     impl DirectRenderer for Images {
@@ -1807,12 +1902,18 @@ mod tests {
             _: Size,
             _: Pixels<'_>,
         ) -> Result<SharedImageHandle, SharedImageFailure> {
-            if let Some(failure) = self.fails {
-                return Err(failure);
-            }
-            let image = Arc::new(u32::try_from(self.made.len()).unwrap() + 1);
-            self.made.push(Arc::downgrade(&image));
-            Ok(image)
+            self.make()
+        }
+        fn create_decoded_image(
+            &mut self,
+            process: ChildProcessId,
+            picture: DecodedPictureId,
+            _: YuvColorSpace,
+        ) -> Result<SharedImageHandle, SharedImageFailure> {
+            let mut left = self.left.iter();
+            let at = left.position(|&left| left == (process, picture));
+            self.left.remove(at.ok_or(SharedImageFailure::NoPicture)?);
+            self.make()
         }
         fn flush_shared_images(&mut self) {
             self.flushed += 1;
@@ -2221,6 +2322,84 @@ mod tests {
         make_picture(&mut display, TAB, 1);
         make_picture(&mut display, TAB, 2);
         assert_eq!(display.shared_image_count(TAB), 2);
+    }
+
+    /// A picture a decoder left is an image of its client's, to show as any
+    /// other, but of no bytes: they are its decoder's. None is made for a
+    /// sink Viz doesn't know, of a number the client has an image of, or
+    /// past how many its process may have, and the picture is there still;
+    /// nor of a picture there isn't, or isn't the process's, which takes no
+    /// room, and which the client isn't told of.
+    #[test]
+    fn a_decoders_picture_is_an_image_of_no_bytes() {
+        use protocol::viz::{VideoDecoderId, YuvMatrix, YuvRange};
+        let color_space = YuvColorSpace {
+            matrix: YuvMatrix::Bt709,
+            range: YuvRange::Limited,
+        };
+        let picture = |number| DecodedPictureId {
+            decoder: VideoDecoderId(1),
+            number,
+        };
+        let (ours, theirs) = (ChildProcessId(1), ChildProcessId(2));
+        let mut display = Display::new(Images::default(), ROOT);
+        display.add_frame_sink(ROOT, ChildProcessId::BROWSER);
+        display.add_frame_sink(TAB, ours);
+        display.add_frame_sink(SUBFRAME, ours);
+        // No bytes are left with a tile and a picture whose pixels came with
+        // it, of any kind; and two images are.
+        display.set_shared_image_limits(SharedImageLimits {
+            bytes_per_client: 16,
+            video_bytes_per_client: 6,
+            images_per_client: 4,
+            bytes: 22,
+        });
+        display.create_shared_image(TAB, Mailbox(1), SMALL, &[0; 16]);
+        assert_eq!(make_picture(&mut display, TAB, 2), TellClient::Nothing);
+        assert_eq!(display.shared_image_count(TAB), 2);
+        let left = [(ours, 1), (ours, 2), (ours, 3), (theirs, 4)];
+        display.renderer_mut().left = left.map(|(process, n)| (process, picture(n))).to_vec();
+        let make = |display: &mut Display<Images>, sink, mailbox, number| {
+            display.create_decoded_image(sink, Mailbox(mailbox), picture(number), color_space)
+        };
+        let has = |display: &Display<Images>, images: (usize, usize), left: &[u64]| {
+            let count = |sink| display.shared_image_count(sink);
+            assert_eq!((count(TAB), count(SUBFRAME)), images);
+            let still = display.renderer().left.iter();
+            assert_eq!(still.map(|(_, at)| at.number).collect::<Vec<_>>(), left);
+        };
+        assert_eq!(make(&mut display, TAB, 3, 1), TellClient::Nothing);
+        has(&display, (3, 0), &[2, 3, 4]);
+        for (sink, mailbox, number, what) in [
+            (OTHER, 4, 2, "a sink Viz doesn't know"),
+            (TAB, 3, 2, "a number it has an image of"),
+            (TAB, 4, 1, "an image already"),
+            (TAB, 4, 4, "another process's"),
+            (TAB, 4, 5, "none"),
+        ] {
+            let told = make(&mut display, sink, mailbox, number);
+            assert_eq!(told, TellClient::Nothing, "{what}");
+            has(&display, (3, 0), &[2, 3, 4]);
+        }
+        assert_eq!(make(&mut display, SUBFRAME, 3, 2), TellClient::Nothing);
+        has(&display, (3, 1), &[3, 4]);
+        let bad = TellClient::BadMessage(ours);
+        assert_eq!(make(&mut display, TAB, 4, 3), bad, "a fifth");
+        has(&display, (3, 1), &[3, 4]);
+
+        // It is a video's as long as it is an image.
+        display.submit_compositor_frame(ROOT, LocalSurfaceId::default(), frame(Color::WHITE));
+        display.set_video_frames(TAB, VideoStreamId(1), &[from_now(3)]);
+        assert_eq!(display.core.surfaces.videos.of(TAB).len(), 1);
+        display.destroy_shared_image(TAB, Mailbox(3));
+        assert!(display.core.surfaces.videos.of(TAB).is_empty());
+        assert!(display.renderer().made[2].upgrade().is_none());
+        // Its room is another's, and no byte was given back.
+        make(&mut display, TAB, 4, 3);
+        has(&display, (3, 1), &[4]);
+        display.destroy_shared_image(TAB, Mailbox(4));
+        make_picture(&mut display, TAB, 5);
+        has(&display, (2, 1), &[4]);
     }
 
     /// `image` of a video's, to show from now on.

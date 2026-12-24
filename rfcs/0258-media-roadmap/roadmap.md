@@ -29,7 +29,7 @@
 - **S**：在 [RFC 0266](../0266-media-source/README.md) 的「待決定」。播放器用到的 API 和三家的額度在它的 `details.md`。
 - **K**：在 [RFC 0262](../0262-gpu-process-without-renderer-handles/README.md) 的「已決定的事項」。2026-12-23 做完，三個平台都過。之後真的有專用的解碼 process 時（H 選了 GPU process），它和 renderer、GPU process 之間用同一種通道，一開始就不拿 renderer 的 handle。
 - **H**：
-  - 在 GPU process，Windows 的 H.264 由 FFmpeg 解析、用 D3D11（[RFC 0265](../0265-hardware-decoding-windows/README.md) 第 1 到 3 條）。其他的每一段開始時定，在它的「待決定」。
+  - 在 GPU process，Windows 的 H.264 由 FFmpeg 解析、用 D3D12、和 Viz 共用 device（[RFC 0265](../0265-hardware-decoding-windows/README.md) 第 1 到 3 條）。其他的每一段開始時定，在它的「待決定」。
   - macOS 和 Linux：用哪個 API（Linux 是 VA-API 或 Vulkan Video，驅動支援 VP9 的情況要查；2026-12-24 問過一台 Fedora 45、Radeon 890M 的筆電，VA-API 有 VP9 和 AV1，沒有 H.264），FFmpeg 的硬體解碼能省多少平台的程式；進 sandbox 之前要先載入什麼（Chromium 先初始化 VA-API），GPU process 的 sandbox 裡做不做得到。
 - **L2**（Windows 的在 RFC 0265）：
   - OS buffer 由誰配置（GPU process；Chromium 的 `SharedImage` 也是 GPU process 那一側擁有 backing），解碼器要的配置方式。
@@ -48,7 +48,7 @@
 | M1 | `<audio>` 播得出 MP3、WAV、FLAC、Vorbis、AAC、Opus，拖得了、有控制列；三個平台 | A、F | 2026-12-24 |
 | M2 | `<video>` 播得出 MP4（H.264）和 WebM（VP9），影音對得上；三個平台的行為一樣 | L1、V | 2026-12-25 |
 | M3 | MSE：常見的播放器動得了，串流網站的基本條件有了 | S | |
-| M4 | 硬體解碼是預設，不行時退回軟體；4K 播得順；解碼的畫面不經過 CPU 就能合成（原本寫「不複製」；Windows 上在 GPU 上複製一次，RFC 0265 第 3 條） | K、H、L2 | |
+| M4 | 硬體解碼是預設，不行時退回軟體；4K 播得順；解碼的畫面不複製就能合成 | K、H、L2 | |
 | M5 | 影片直接交給作業系統當 layer，不行時照常合成 | L3 | |
 
 ## 相依和可以同時做的

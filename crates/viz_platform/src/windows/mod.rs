@@ -8,7 +8,9 @@
 
 pub mod adapters;
 pub mod dcomp;
+pub mod nv12;
 pub mod surface_host;
+pub mod test_decoder;
 pub mod vsync;
 
 use std::ffi::c_void;
@@ -27,6 +29,7 @@ use windows::core::{GUID, HRESULT, Interface as _, PCWSTR, s, w};
 
 pub use adapters::gpu_listed;
 pub use dcomp::WindowsDCompPresenter;
+pub use nv12::nv12_texture;
 pub use surface_host::{SurfaceHost, WindowSurfaces, composition_surfaces_supported};
 pub use vsync::{WindowsVSyncBackend, WindowsVSyncSource, create_windows_vsync_source};
 

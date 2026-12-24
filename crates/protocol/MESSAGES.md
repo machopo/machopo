@@ -11,7 +11,7 @@
 | `RendererMsg` | Browser -> Renderer | 86 | 54 | 20 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 5 | 2 | 1 |
 | `RendererHostMsg` | Renderer -> Browser | 101 | 67 | 18 |
-| `CompositorFrameSinkMsg` | Compositor -> Viz | 7 | 3 | 0 |
+| `CompositorFrameSinkMsg` | Compositor -> Viz | 8 | 4 | 0 |
 | `VizHostMsg` | Viz -> Browser | 9 | 4 | 0 |
 | `ToGpu` | Browser -> GPU process | 8 | 2 | 0 |
 | `FromBrowser` | Browser -> Renderer (Viz's way) | 3 | 1 | 0 |
@@ -250,6 +250,7 @@
 | `SetNeedsBeginFrame` | `fixed` | — | — | — |
 | `DidNotProduceFrame` | `fixed` | — | — | — |
 | `CreateSharedImage` | `region(16MiB)` | — | viz-surface | sink-grants |
+| `CreateDecodedImage` | `fixed` | — | viz-surface | sink-grants |
 | `DestroySharedImage` | `fixed` | — | — | — |
 | `SetVideoFrames` | `bounded(1KiB)` | — | viz-surface | sink-grants |
 | `RemoveVideo` | `fixed` | — | — | — |

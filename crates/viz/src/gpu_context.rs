@@ -198,6 +198,10 @@ pub(crate) struct GpuContext {
     staged: Mutex<Option<wgpu::CommandEncoder>>,
     /// The textures of shared images let go, for the next ones.
     pub(crate) pool: Arc<TexturePool>,
+    /// Cloned for each of what [`GpuContext::drop_once_read`] has yet to
+    /// drop, and dropped with it: wgpu does that, on whatever thread finds
+    /// that the GPU has read it.
+    being_read: Arc<()>,
 }
 
 /// What tells one of the quads' pipelines from another.
@@ -457,6 +461,17 @@ fn request_device_exporting_sync_files(
 /// threads as it draws, and LLVM's globals torn down under them crashed it.
 static SHARED: Mutex<Option<Arc<GpuContext>>> = Mutex::new(None);
 
+/// What the device has past what every one does, of what `adapter` can: on
+/// Windows, textures of NV12, which its video decoders leave their pictures
+/// in. Without it there are none of theirs to draw.
+fn features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    if cfg!(windows) {
+        adapter.features() & wgpu::Features::TEXTURE_FORMAT_NV12
+    } else {
+        wgpu::Features::empty()
+    }
+}
+
 /// Whether a device made for what `made_for` says serves a window that
 /// `needs` this: one that needs nothing, or the same.
 fn serves(made_for: &DeviceNeeds, needs: &DeviceNeeds) -> bool {
@@ -532,6 +547,37 @@ impl GpuContext {
         }
     }
 
+    /// Drops `held` once the GPU has done everything submitted to the device
+    /// till now, on the thread that finds it has: this one, if so already.
+    /// [`still_reads`](Self::still_reads) is asked till then.
+    pub(crate) fn drop_once_read(&self, held: impl Send + 'static) {
+        let being_read = self.being_read.clone();
+        {
+            // It submits the writes that are waiting for the next submit.
+            let _submitting = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.queue
+                .on_submitted_work_done(move || drop((held, being_read)));
+        }
+        self.still_reads();
+    }
+
+    /// Whether [`drop_once_read`](Self::drop_once_read) has yet to drop
+    /// something, what the GPU has read by now dropped. wgpu looks at what
+    /// the GPU has done only as something is submitted or the device polled,
+    /// and nothing may be submitted for long (a video that is paused).
+    pub(crate) fn still_reads(&self) -> bool {
+        let waits = || Arc::strong_count(&self.being_read) > 1;
+        if !waits() {
+            return false;
+        }
+        if let Err(err) = self.device.poll(wgpu::PollType::Poll) {
+            // A lost device's go with its queue.
+            tracing::debug!(%err, "viz: looking at what the GPU has done");
+            return false;
+        }
+        waits()
+    }
+
     /// Waits until the GPU has done everything submitted to the device.
     pub(crate) fn finish(&self) {
         if let Err(err) = self.device.poll(wgpu::PollType::wait_indefinitely()) {
@@ -604,6 +650,7 @@ impl GpuContext {
 
         let descriptor = wgpu::DeviceDescriptor {
             label: Some("viz"),
+            required_features: features(&adapter),
             required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
             ..Default::default()
         };
@@ -726,6 +773,7 @@ impl GpuContext {
             submit_lock: Arc::new(Mutex::new(())),
             staged: Mutex::new(None),
             pool,
+            being_read: Arc::new(()),
         })
     }
 
@@ -802,10 +850,10 @@ impl GpuContext {
             .or_insert_with(|| {
                 let (fragment, entry_point, layout) = match shader {
                     QuadShader::Color => (&self.shader, "fs_main", &self.pipeline_layout),
-                    QuadShader::Video => {
+                    QuadShader::Video(config) => {
                         let (module, layout) =
                             self.video_shader.get_or_init(|| self.make_video_shader());
-                        (module, "fs_video", layout)
+                        (module, config.entry_point(), layout)
                     }
                 };
                 self.device
@@ -873,31 +921,36 @@ impl GpuContext {
         let chroma = chroma_size(size);
         let planes = [size, chroma, chroma]
             .map(|size| texture(&self.device, size, wgpu::TextureFormat::R8Unorm));
-        let [y, u, v] = planes
+        let views = planes
             .each_ref()
             .map(|plane| plane.create_view(&wgpu::TextureViewDescriptor::default()));
+        UploadedVideo {
+            size,
+            bind_group: self.video_bind_group(views.each_ref()),
+            planes,
+        }
+    }
+
+    /// What a video's picture is drawn with, its planes these: Y, U and V,
+    /// or, U and V in one, that one for both.
+    pub(crate) fn video_bind_group(&self, [y, u, v]: [&wgpu::TextureView; 3]) -> wgpu::BindGroup {
         let plane = |binding, view| wgpu::BindGroupEntry {
             binding,
             resource: wgpu::BindingResource::TextureView(view),
         };
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("viz video bg"),
             layout: &self.video_layout,
             entries: &[
-                plane(0, &y),
-                plane(1, &u),
-                plane(2, &v),
+                plane(0, y),
+                plane(1, u),
+                plane(2, v),
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
                 },
             ],
-        });
-        UploadedVideo {
-            size,
-            planes,
-            bind_group,
-        }
+        })
     }
 
     /// The planes `layout` has in `pixels` over what `video`, of their

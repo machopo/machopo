@@ -1,5 +1,6 @@
 //! Platform window presentation and native display VSync boundary for Viz
-//! (`//ui/gfx`, `//ui/gl`, `//components/viz/service/display_embedder`).
+//! (`//ui/gfx`, `//ui/gl`, `//components/viz/service/display_embedder`), and
+//! the textures the system's video decoders write, for Viz to draw.
 //!
 //! Isolates OS compositor and display-sync integration behind safe traits and
 //! `raw-window-handle` so `viz`, `shell`, and `browser` remain 100% safe Rust
@@ -9,7 +10,7 @@
     any(windows, target_os = "macos", target_os = "linux"),
     allow(
         unsafe_code,
-        reason = "OS compositor and display VSync FFI isolated in platform modules (see soundness.md)"
+        reason = "FFI of OS compositors, display VSync and decoders' textures isolated in platform modules (see soundness.md)"
     )
 )]
 // Runs inside the browser process: avoid accidental panics on window/GPU edge

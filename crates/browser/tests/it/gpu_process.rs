@@ -20,11 +20,11 @@ use protocol::gpu_channel::{self, GpuOutput, to_browser};
 use protocol::viz::{
     AggregatedHitTestRegion, ChildProcessId, CompositorFrame, CompositorFrameMetadata,
     CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, CompositorFrameSinkSender,
-    CompositorRenderPass, CopyOutputResult, DrawQuad, FrameSinkClient, FrameSinkId, HitTestFlags,
-    I420Layout, LocalSurfaceId, MAX_AGGREGATED_HIT_TEST_REGIONS, Mailbox, Material, RenderPassId,
-    ResourceFormat, ResourceId, SharedImage, SharedImageFormat, SharedQuadState, ShownVideoFrame,
-    TransferableResource, VideoFrame, VideoStreamId, VizHostMsg, VizInit, VizMsg, YuvColorSpace,
-    YuvMatrix, YuvRange,
+    CompositorRenderPass, CopyOutputResult, DecodedPictureId, DrawQuad, FrameSinkClient,
+    FrameSinkId, HitTestFlags, I420Layout, LocalSurfaceId, MAX_AGGREGATED_HIT_TEST_REGIONS,
+    Mailbox, Material, RenderPassId, ResourceFormat, ResourceId, SharedImage, SharedImageFormat,
+    SharedQuadState, ShownVideoFrame, TransferableResource, VideoDecoderId, VideoFrame,
+    VideoStreamId, VizHostMsg, VizInit, VizMsg, YuvColorSpace, YuvMatrix, YuvRange,
 };
 
 use crate::navigation::TIMEOUT;
@@ -483,6 +483,19 @@ fn viz_in_a_gpu_process_draws_a_clients_frames() {
             assert!(pixel[..3].iter().all(near), "{luma}: {pixel:?}");
         }
     }
+    // One of a decoder's that isn't there is none: the video shows what it
+    // did, and the GPU process goes on.
+    sink.send(CompositorFrameSinkMsg::CreateDecodedImage {
+        mailbox: Mailbox(4),
+        picture: DecodedPictureId {
+            decoder: VideoDecoderId(1),
+            number: 1,
+        },
+        color_space,
+    })
+    .unwrap();
+    let drawn = copy(&mut host, &from_viz).expect("a copy");
+    assert!(drawn.pixels[0].abs_diff(50) <= 2);
 
     // Ended, Viz finishes and the process exits by itself: the browser
     // kills one only once it has waited as long as a shutdown may for it.

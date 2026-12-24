@@ -5,6 +5,8 @@
 
 use super::*;
 
+mod decoded;
+
 const STREAM: VideoStreamId = VideoStreamId(5);
 const WHOLE: RectF = RectF::new(0.0, 0.0, 1.0, 1.0);
 const HD: YuvColorSpace = YuvColorSpace {
@@ -639,19 +641,21 @@ fn a_video_is_composited_as_a_tile_is() {
         uv_rect: WHOLE,
     };
     let mut display = display(size);
+    // Copied to the GPU, and as its decoder leaves it there.
     create(&mut display, Mailbox(1), &picture);
-    show(&mut display, STREAM, Some(Mailbox(1)));
+    let mut images = decoded::create_each(&mut display, 10, &picture);
+    images.push(Mailbox(1));
     display.create_shared_image(SINK, Mailbox(2), tile_size, &color.repeat(48 * 32));
-    let mut shown = |sink: FrameSinkId, frame: CompositorFrame, what: &str| {
-        display.submit_compositor_frame(sink, LocalSurfaceId::default(), frame);
-        let copy = draw(&mut display);
+    let shown = |display: &mut Display<WgpuRenderer>, frame: CompositorFrame, what: &str| {
+        submit(display, frame);
+        let copy = draw(display);
         assert!(
             copy.pixels.chunks(4).any(|pixel| pixel != [255; 4]),
             "{what}: something is drawn"
         );
         copy
     };
-    let same = |video: &CopyOutputResult, tile: &CopyOutputResult, what: &str| {
+    let same = |video: &CopyOutputResult, tile: &CopyOutputResult, what: (&str, Mailbox)| {
         for y in 0..size.height {
             for x in 0..size.width {
                 assert_within(2, px(video, x, y), px(tile, x, y), (what, x, y));
@@ -665,17 +669,20 @@ fn a_video_is_composited_as_a_tile_is() {
     for ((way, video), (_, tile)) in ways(size, stream).into_iter().zip(as_tiles) {
         assert_eq!(video.check(false), Ok(()), "{way}");
         assert_eq!(tile.check(false), Ok(()), "{way}");
-        let video = shown(SINK, video, way);
-        let tile = shown(SINK, tile, way);
-        same(&video, &tile, way);
-        assert!(
-            way != "as it is" || px(&video, 32, 24) != [255; 4],
-            "the video is where it is"
-        );
-        // Where it isn't, the page.
-        if way == "as it is" {
-            assert_eq!(px(&video, 7, 24), [255; 4]);
-            assert_eq!(px(&video, 56, 24), [255; 4]);
+        let tile = shown(&mut display, tile, way);
+        for &image in &images {
+            show(&mut display, STREAM, Some(image));
+            let video = shown(&mut display, video.clone(), way);
+            same(&video, &tile, (way, image));
+            assert!(
+                way != "as it is" || px(&video, 32, 24) != [255; 4],
+                "the video is where it is"
+            );
+            // Where it isn't, the page.
+            if way == "as it is" {
+                assert_eq!(px(&video, 7, 24), [255; 4]);
+                assert_eq!(px(&video, 56, 24), [255; 4]);
+            }
         }
     }
 }

@@ -1,0 +1,394 @@
+# Mutants of what draws a decoder's pictures (`test.py mutate`): gone once
+# the RFC is done.
+test = ["cargo", "test", "-q", "-p", "viz", "--", "video", "decode", "gpu_is_looked"]
+timeout = 180
+
+# ---- The shader, and where a picture is in its planes
+
+[[mutant]]
+name = "U and V the other way around"
+file = "crates/viz/src/video.rs"
+from = '''textureSample(u_plane, plane_sampler, at.zw).rg;'''
+to = '''textureSample(u_plane, plane_sampler, at.zw).gr;'''
+
+[[mutant]]
+name = "a decoder's picture drawn as three planes"
+file = "crates/viz/src/video.rs"
+from = '''Self::Nv12 => "fs_nv12",'''
+to = '''Self::Nv12 => "fs_i420",'''
+
+[[mutant]]
+name = "a picture always at its planes' corner"
+file = "crates/viz/src/video.rs"
+from = '''    let at = uv.xyxy * video.scale + video.offset;'''
+to = '''    let at = uv.xyxy * video.scale;'''
+
+[[mutant]]
+name = "a picture as large as its planes"
+file = "crates/viz/src/video.rs"
+from = '''    let at = uv.xyxy * video.scale + video.offset;'''
+to = '''    let at = uv.xyxy + video.offset;'''
+
+[[mutant]]
+name = "Y of what is around the picture mixed in"
+file = "crates/viz/src/video.rs"
+from = '''        clamp(at.xy, video.luma.xy, video.luma.zw),'''
+to = '''        at.xy,'''
+
+[[mutant]]
+name = "U and V of what is around the picture mixed in"
+file = "crates/viz/src/video.rs"
+from = '''        clamp(at.zw, video.chroma.xy, video.chroma.zw),'''
+to = '''        at.zw,'''
+
+[[mutant]]
+name = "a picture's samples are all its planes'"
+file = "crates/viz/src/video.rs"
+from = '''let (its_first, its_end) = (self.from.floor(), (self.from + self.length).ceil());'''
+to = '''let (its_first, its_end) = (0.0, self.samples);'''
+
+[[mutant]]
+name = "U and V start where Y does"
+file = "crates/viz/src/video.rs"
+from = '''                from: f64::from(from) * samples_per_pixel,'''
+to = '''                from: f64::from(from),'''
+
+[[mutant]]
+name = "a picture past its planes' lower side"
+file = "crates/viz/src/video.rs"
+from = '''is_within(y, height, coded_size.height)'''
+to = '''is_within(y, height, u32::MAX)'''
+
+[[mutant]]
+name = "a picture past its planes' right side"
+file = "crates/viz/src/video.rs"
+from = '''is_within(x, width, coded_size.width)'''
+to = '''is_within(x, width, u32::MAX)'''
+
+[[mutant]]
+name = "a picture of no length"
+file = "crates/viz/src/video.rs"
+from = '''.is_some_and(|to| length > 0 && to <= side)'''
+to = '''.is_some_and(|to| to <= side)'''
+
+# ---- What a decoder leaves
+
+[[mutant]]
+name = "textures of any format"
+file = "crates/viz/src/decoded_pictures.rs"
+from = '''    let is_one = texture.format() == format'''
+to = '''    let is_one = (texture.format() == format || true)'''
+
+[[mutant]]
+name = "textures not to sample"
+file = "crates/viz/src/decoded_pictures.rs"
+from = '''            .contains(wgpu::TextureUsages::TEXTURE_BINDING)'''
+to = '''            .contains(wgpu::TextureUsages::empty())'''
+
+[[mutant]]
+name = "textures of any dimension"
+file = "crates/viz/src/decoded_pictures.rs"
+from = '''        && texture.dimension() == wgpu::TextureDimension::D2'''
+to = ''''''
+
+[[mutant]]
+name = "textures of many layers"
+file = "crates/viz/src/decoded_pictures.rs"
+from = '''        && texture.depth_or_array_layers() == 1'''
+to = ''''''
+
+[[mutant]]
+name = "textures with smaller ones"
+file = "crates/viz/src/decoded_pictures.rs"
+from = '''        && texture.mip_level_count() == 1'''
+to = ''''''
+
+[[mutant]]
+name = "textures of many samples a pixel"
+file = "crates/viz/src/decoded_pictures.rs"
+from = '''        && texture.sample_count() == 1;'''
+to = '''        ;'''
+
+[[mutant]]
+name = "U and V of any size"
+file = "crates/viz/src/decoded_pictures.rs"
+from = '''(chroma == chroma_size(coded_size)).then_some(coded_size)'''
+to = '''(chroma == chroma_size(coded_size) || true).then_some(coded_size)'''
+
+[[mutant]]
+name = "a picture larger than a video's"
+file = "crates/viz/src/decoded_pictures.rs"
+from = '''        if !is_video_size(Size::new(visible_rect.width, visible_rect.height)) {'''
+to = '''        if false && !is_video_size(Size::new(visible_rect.width, visible_rect.height)) {'''
+
+[[mutant]]
+name = "Y for U and V"
+file = "crates/viz/src/decoded_pictures.rs"
+from = '''gpu.video_bind_group([&y, &uv, &uv])'''
+to = '''gpu.video_bind_group([&y, &y, &uv])'''
+
+[[mutant]]
+name = "a picture whosever its decoder is"
+file = "crates/viz/src/decoded_pictures.rs"
+from = '''        let picture = pictures.remove(&(process, id))?;'''
+to = '''        let _ = process; let key = *pictures.keys().find(|key| key.1 == id)?; let picture = pictures.remove(&key)?;'''
+
+[[mutant]]
+name = "what a picture stands for not as its client says"
+file = "crates/viz/src/decoded_pictures.rs"
+from = '''        Some(picture.into_image(color_space))'''
+to = '''        Some(picture.into_image(YuvColorSpace { matrix: protocol::viz::YuvMatrix::Bt709, ..color_space }))'''
+
+[[mutant]]
+name = "a picture given back in the lock"
+file = "crates/viz/src/decoded_pictures.rs"
+from = '''        drop(pictures);
+        drop(before);'''
+to = '''        drop(before);
+        drop(pictures);'''
+
+[[mutant]]
+name = "a picture of any device drawn"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''                (backing.generation == self.context.generation)
+                    .then(|| (*video, backing.picture.clone()))'''
+to = '''                (backing.generation == self.context.generation || true)
+                    .then(|| (*video, backing.picture.clone()))'''
+
+# ---- When the decoder has its textures again
+
+[[mutant]]
+name = "given back as the image goes"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''                    gpu.drop_once_read(held);'''
+to = '''                    drop((gpu, held));'''
+
+[[mutant]]
+name = "given back before the GPU is done"
+file = "crates/viz/src/gpu_context.rs"
+from = '''                .on_submitted_work_done(move || drop((held, being_read)));'''
+to = '''                .on_submitted_work_done(move || drop(being_read)); drop(held);'''
+
+[[mutant]]
+name = "not looked at as it is let go"
+file = "crates/viz/src/gpu_context.rs"
+from = '''                .on_submitted_work_done(move || drop((held, being_read)));
+        }
+        self.still_reads();'''
+to = '''                .on_submitted_work_done(move || drop((held, being_read)));
+        }'''
+
+[[mutant]]
+name = "nothing is still read"
+file = "crates/viz/src/gpu_context.rs"
+from = '''        let waits = || Arc::strong_count(&self.being_read) > 1;'''
+to = '''        let waits = || false && Arc::strong_count(&self.being_read) > 1;'''
+
+[[mutant]]
+name = "something always is"
+file = "crates/viz/src/gpu_context.rs"
+from = '''        let waits = || Arc::strong_count(&self.being_read) > 1;'''
+to = '''        let waits = || Arc::strong_count(&self.being_read) > 0;'''
+
+[[mutant]]
+name = "what is still read not looked for"
+file = "crates/viz/src/gpu_context.rs"
+from = '''        if let Err(err) = self.device.poll(wgpu::PollType::Poll) {
+            // A lost device's go with its queue.'''
+to = '''        if let Err(err) = Ok::<(), wgpu::PollError>(()) {
+            // A lost device's go with its queue.'''
+
+[[mutant]]
+name = "the renderer says nothing is still read"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''        self.context.still_reads()'''
+to = '''        self.context.still_reads() && false'''
+
+[[mutant]]
+name = "the thread doesn't look"
+file = "crates/viz/src/thread.rs"
+from = '''    while renderer.still_reads() {'''
+to = '''    while false && renderer.still_reads() {'''
+
+[[mutant]]
+name = "the thread looks once"
+file = "crates/viz/src/thread.rs"
+from = '''            Err(RecvTimeoutError::Timeout) => {}
+            next => return next.ok(),'''
+to = '''            Err(RecvTimeoutError::Timeout) => break,
+            next => return next.ok(),'''
+
+[[mutant]]
+name = "the thread ends as nothing comes"
+file = "crates/viz/src/thread.rs"
+from = '''            Err(RecvTimeoutError::Timeout) => {}
+            next => return next.ok(),'''
+to = '''            next => return next.ok(),'''
+
+# ---- The message, and what its client may have
+
+[[mutant]]
+name = "a decoder's picture of a byte"
+file = "crates/viz/src/display.rs"
+from = '''        self.room_for(sink, mailbox, 0, true)'''
+to = '''        self.room_for(sink, mailbox, 1, true)'''
+
+[[mutant]]
+name = "a decoder's picture counted with the tiles"
+file = "crates/viz/src/display.rs"
+from = '''        self.room_for(sink, mailbox, 0, true)'''
+to = '''        self.room_for(sink, mailbox, 0, false)'''
+
+[[mutant]]
+name = "an image made twice"
+file = "crates/viz/src/display.rs"
+from = '''        if self.shared_images.contains_key(&(sink, mailbox)) {
+            tracing::error!(?sink, ?mailbox, "viz: a shared image made twice");'''
+to = '''        if false && self.shared_images.contains_key(&(sink, mailbox)) {
+            tracing::error!(?sink, ?mailbox, "viz: a shared image made twice");'''
+
+[[mutant]]
+name = "a client told of a picture that isn't there"
+file = "crates/viz/src/display.rs"
+from = '''            SharedImageFailure::NoGpu | SharedImageFailure::NoPicture => TellClient::Nothing,
+            SharedImageFailure::OutOfMemory =>'''
+to = '''            SharedImageFailure::NoGpu => TellClient::Nothing,
+            SharedImageFailure::NoPicture | SharedImageFailure::OutOfMemory =>'''
+
+[[mutant]]
+name = "a display asks for the browser's"
+file = "crates/viz/src/display.rs"
+from = '''            .create_decoded_image(charge.process, picture, color_space)'''
+to = '''            .create_decoded_image(ChildProcessId::BROWSER, picture, color_space)'''
+
+[[mutant]]
+name = "the thread asks for the browser's"
+file = "crates/viz/src/thread.rs"
+from = '''                                    process: charge.process(),'''
+to = '''                                    process: ChildProcessId::BROWSER,'''
+
+[[mutant]]
+name = "a picture that isn't there takes room"
+file = "crates/viz/src/thread.rs"
+from = '''            } => match renderer.create_decoded_image(process, picture, color_space) {
+                Ok(handle) => {
+                    gpu_images.insert(id, handle);
+                }'''
+to = '''            } => match renderer.create_decoded_image(process, picture, color_space) {
+                Err(SharedImageFailure::NoPicture) => {}
+                Ok(handle) => {
+                    gpu_images.insert(id, handle);
+                }'''
+
+# ---- The client's side
+
+[[mutant]]
+name = "the client counts a byte"
+test = ["cargo", "test", "-q", "-p", "compositor", "--", "shared_image"]
+file = "crates/compositor/src/shared_image.rs"
+from = '''        let charge = memory.take(0).ok_or(NoVideoImage::NoMemory)?;'''
+to = '''        let charge = memory.take(1).ok_or(NoVideoImage::NoMemory)?;'''
+
+[[mutant]]
+name = "the client's image isn't one of its videos'"
+test = ["cargo", "test", "-q", "-p", "compositor", "--", "shared_image"]
+file = "crates/compositor/src/shared_image.rs"
+from = '''        Ok(self.made(mailbox, Some(charge)))'''
+to = '''        drop(charge); Ok(self.made(mailbox, None))'''
+
+[[mutant]]
+name = "the client asks for a picture it has no room for"
+test = ["cargo", "test", "-q", "-p", "compositor", "--", "shared_image"]
+file = "crates/compositor/src/shared_image.rs"
+from = '''        let charge = memory.take(0).ok_or(NoVideoImage::NoMemory)?;
+        let mailbox = Mailbox(self.mailboxes.get_next());
+        self.send(CompositorFrameSinkMsg::CreateDecodedImage {
+            mailbox,
+            picture,
+            color_space,
+        });'''
+to = '''        let mailbox = Mailbox(self.mailboxes.get_next());
+        self.send(CompositorFrameSinkMsg::CreateDecodedImage {
+            mailbox,
+            picture,
+            color_space,
+        });
+        let charge = memory.take(0).ok_or(NoVideoImage::NoMemory)?;'''
+
+# ---- A texture of Direct3D 12's
+
+[[mutant]]
+name = "a buffer"
+test = ["cargo", "test", "-q", "-p", "viz_platform", "nv12"]
+file = "crates/viz_platform/src/windows/nv12.rs"
+from = '''    let is_one = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.Format == DXGI_FORMAT_NV12'''
+to = '''    let is_one = (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D || true)
+        && desc.Format == DXGI_FORMAT_NV12'''
+
+[[mutant]]
+name = "another format"
+test = ["cargo", "test", "-q", "-p", "viz_platform", "nv12"]
+file = "crates/viz_platform/src/windows/nv12.rs"
+from = '''        && desc.Format == DXGI_FORMAT_NV12
+        && desc.DepthOrArraySize == 1'''
+to = '''        && (desc.Format == DXGI_FORMAT_NV12 || true)
+        && desc.DepthOrArraySize == 1'''
+
+[[mutant]]
+name = "an array"
+test = ["cargo", "test", "-q", "-p", "viz_platform", "nv12"]
+file = "crates/viz_platform/src/windows/nv12.rs"
+from = '''        && desc.DepthOrArraySize == 1'''
+to = ''''''
+
+[[mutant]]
+name = "smaller ones"
+test = ["cargo", "test", "-q", "-p", "viz_platform", "nv12"]
+file = "crates/viz_platform/src/windows/nv12.rs"
+from = '''        && desc.MipLevels == 1'''
+to = ''''''
+
+[[mutant]]
+name = "many samples a pixel"
+test = ["cargo", "test", "-q", "-p", "viz_platform", "nv12"]
+file = "crates/viz_platform/src/windows/nv12.rs"
+from = '''        && desc.SampleDesc.Count == 1'''
+to = ''''''
+
+[[mutant]]
+name = "a decoder's own reference"
+test = ["cargo", "test", "-q", "-p", "viz_platform", "nv12"]
+file = "crates/viz_platform/src/windows/nv12.rs"
+from = '''        && !desc
+            .Flags
+            .contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);'''
+to = '''        ;'''
+
+[[mutant]]
+name = "a width cut to 32 bits"
+test = ["cargo", "test", "-q", "-p", "viz_platform", "nv12"]
+file = "crates/viz_platform/src/windows/nv12.rs"
+from = '''    let width = u32::try_from(desc.Width).ok().filter(|_| is_one)?;'''
+to = '''    let width = Some(desc.Width as u32).filter(|_| is_one)?;'''
+
+[[mutant]]
+name = "a device that samples no NV12"
+test = ["cargo", "test", "-q", "-p", "viz_platform", "nv12"]
+file = "crates/viz_platform/src/windows/nv12.rs"
+from = '''        return Err("a device that samples no NV12".to_owned());'''
+to = '''        '''
+
+[[mutant]]
+name = "another device's"
+test = ["cargo", "test", "-q", "-p", "viz_platform", "nv12"]
+file = "crates/viz_platform/src/windows/nv12.rs"
+from = '''        return Err("a texture of another device".to_owned());'''
+to = '''        '''
+
+[[mutant]]
+name = "the held queue isn't"
+test = ["cargo", "test", "-q", "-p", "viz_platform", "nv12"]
+file = "crates/viz_platform/src/windows/test_decoder.rs"
+from = '''                queue.as_raw().Wait(&fence, 1)?;'''
+to = '''                queue.as_raw().Wait(&fence, 0)?;'''

@@ -1,0 +1,222 @@
+//! The pictures a video's decoder in Viz's process leaves on the GPU, on
+//! the device Viz draws with (Chromium's `D3DImageBacking` of a decoder's
+//! picture buffer). Viz draws the decoder's own textures, with no copy, and
+//! lets the decoder have each again once the GPU has read it for the last
+//! time.
+//!
+//! A decoder adds a picture before its client hears that there is one
+//! ([`GpuSharedImages::add_decoded_picture`]); the client makes it a shared
+//! image of its own, for its video to show
+//! (`CompositorFrameSinkMsg::CreateDecodedImage`), and from then on it is as
+//! one whose pixels came with it.
+
+use std::any::Any;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+
+use gfx::{Rect, Size};
+use protocol::viz::{ChildProcessId, DecodedPictureId, YuvColorSpace, chroma_size, is_video_size};
+
+use crate::display::SharedImageHandle;
+use crate::gpu_context::GpuContext;
+use crate::video::{PictureArea, PlaneConfig, VideoPicture};
+use crate::wgpu_renderer::{GpuSharedImages, VideoImageBacking, VideoTextures};
+
+/// The planes a GPU's decoder leaves a picture in: Y, and U and V side by
+/// side in one half as wide and as high, a byte each (NV12).
+#[derive(Clone, Copy, Debug)]
+pub enum DecodedPlanes<'a> {
+    /// Both in a texture of [`wgpu::TextureFormat::NV12`]: Direct3D's
+    /// decoders write into one.
+    Together(&'a wgpu::Texture),
+    /// A texture each, of `R8Unorm` and of `Rg8Unorm`: where the graphics
+    /// API, or wgpu for it, has none for both.
+    Apart {
+        y: &'a wgpu::Texture,
+        uv: &'a wgpu::Texture,
+    },
+}
+
+/// The size of `texture`, if it is of `format` and one plane's, or one
+/// picture's, to sample.
+fn size_as(texture: &wgpu::Texture, format: wgpu::TextureFormat) -> Option<Size> {
+    let is_one = texture.format() == format
+        && texture
+            .usage()
+            .contains(wgpu::TextureUsages::TEXTURE_BINDING)
+        && texture.dimension() == wgpu::TextureDimension::D2
+        && texture.depth_or_array_layers() == 1
+        && texture.mip_level_count() == 1
+        && texture.sample_count() == 1;
+    is_one.then(|| Size::new(texture.width(), texture.height()))
+}
+
+impl DecodedPlanes<'_> {
+    /// How many samples of Y there are, if they are such planes.
+    fn coded_size(self) -> Option<Size> {
+        match self {
+            Self::Together(texture) => size_as(texture, wgpu::TextureFormat::NV12),
+            Self::Apart { y, uv } => {
+                let coded_size = size_as(y, wgpu::TextureFormat::R8Unorm)?;
+                let chroma = size_as(uv, wgpu::TextureFormat::Rg8Unorm)?;
+                (chroma == chroma_size(coded_size)).then_some(coded_size)
+            }
+        }
+    }
+
+    /// What the plane of Y, and that of U and V, are sampled by.
+    fn views(self) -> [wgpu::TextureView; 2] {
+        let view = |texture: &wgpu::Texture, aspect, format| {
+            texture.create_view(&wgpu::TextureViewDescriptor {
+                aspect,
+                format: Some(format),
+                ..Default::default()
+            })
+        };
+        let (y, uv, of_y, of_uv) = match self {
+            Self::Together(texture) => (
+                texture,
+                texture,
+                wgpu::TextureAspect::Plane0,
+                wgpu::TextureAspect::Plane1,
+            ),
+            Self::Apart { y, uv } => (y, uv, wgpu::TextureAspect::All, wgpu::TextureAspect::All),
+        };
+        [
+            view(y, of_y, wgpu::TextureFormat::R8Unorm),
+            view(uv, of_uv, wgpu::TextureFormat::Rg8Unorm),
+        ]
+    }
+}
+
+/// The device Viz draws with, for a decoder to leave its pictures on
+/// (Chromium's decoders get theirs from the `SharedContextState`). It is
+/// Viz's to let go as it ends: held only as long as something is made with
+/// it.
+#[derive(Clone)]
+pub struct DecodingDevice(Arc<GpuContext>);
+
+impl DecodingDevice {
+    pub fn device(&self) -> &wgpu::Device {
+        &self.0.device
+    }
+
+    /// For what stands in for a decoder in tests to write its textures by. A
+    /// decoder has a queue of its own: what is submitted to this one isn't
+    /// kept from coming in between as Viz makes a window's surface anew.
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.0.queue
+    }
+
+    /// The picture at `visible_rect` of `planes`, textures of this device's
+    /// whose samples are all there: nothing the GPU has yet to do writes
+    /// them. Nothing may till `held` is dropped, which it is once the
+    /// picture is gone and the GPU reads it no more: on whatever thread, one
+    /// about to submit a frame among them, so that is to take no time.
+    ///
+    /// `None` if they aren't the planes of a picture Viz draws, or it isn't
+    /// within them.
+    pub fn picture(
+        &self,
+        planes: DecodedPlanes<'_>,
+        visible_rect: Rect,
+        held: impl Send + Sync + 'static,
+    ) -> Option<DecodedPicture> {
+        let Self(gpu) = self;
+        if !is_video_size(Size::new(visible_rect.width, visible_rect.height)) {
+            return None;
+        }
+        let area = PictureArea::within(planes.coded_size()?, visible_rect)?;
+        let (bind_group, error) = gpu.scoped("a decoded picture's planes", || {
+            let [y, uv] = planes.views();
+            gpu.video_bind_group([&y, &uv, &uv])
+        });
+        error.is_none().then(|| DecodedPicture {
+            gpu: Arc::downgrade(gpu),
+            generation: gpu.generation,
+            bind_group,
+            area,
+            held: Box::new(held),
+        })
+    }
+}
+
+/// A picture on the GPU, in its decoder's textures.
+pub struct DecodedPicture {
+    /// The device it is on.
+    gpu: Weak<GpuContext>,
+    generation: u64,
+    bind_group: wgpu::BindGroup,
+    area: PictureArea,
+    held: Box<dyn Any + Send + Sync>,
+}
+
+impl DecodedPicture {
+    /// As a shared image, its samples standing for what `color_space` says.
+    fn into_image(self, color_space: YuvColorSpace) -> SharedImageHandle {
+        Arc::new(VideoImageBacking {
+            generation: self.generation,
+            picture: VideoPicture {
+                config: PlaneConfig::Nv12,
+                bind_group: self.bind_group,
+                area: self.area,
+                color_space,
+            },
+            textures: VideoTextures::Decoded {
+                gpu: self.gpu,
+                held: Some(self.held),
+            },
+        })
+    }
+}
+
+/// The pictures decoders left that no client has made an image of yet, by
+/// whose the decoder is.
+#[derive(Default)]
+pub(crate) struct DecodedPictures {
+    pictures: Mutex<HashMap<(ChildProcessId, DecodedPictureId), DecodedPicture>>,
+}
+
+impl GpuSharedImages {
+    /// The device clients' images are put on now: none while there is none
+    /// (a lost one not made again yet).
+    pub fn decoding_device(&self) -> Option<DecodingDevice> {
+        self.gpu().map(DecodingDevice)
+    }
+
+    /// `picture`, which a decoder of `process`'s left as `id`, for the
+    /// process to make a shared image of. Before it hears that there is one.
+    pub fn add_decoded_picture(
+        &self,
+        process: ChildProcessId,
+        id: DecodedPictureId,
+        picture: DecodedPicture,
+    ) {
+        let mut pictures = self
+            .decoded
+            .pictures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let before = pictures.insert((process, id), picture);
+        // Whatever its decoder does as it is given back, not in the lock.
+        drop(pictures);
+        drop(before);
+    }
+
+    /// The picture a decoder of `process`'s left as `id`, as a shared image
+    /// whose samples stand for what `color_space` says: the first time only.
+    pub(crate) fn take_decoded_picture(
+        &self,
+        process: ChildProcessId,
+        id: DecodedPictureId,
+        color_space: YuvColorSpace,
+    ) -> Option<SharedImageHandle> {
+        let mut pictures = self
+            .decoded
+            .pictures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let picture = pictures.remove(&(process, id))?;
+        Some(picture.into_image(color_space))
+    }
+}

@@ -45,6 +45,7 @@
 
 mod begin_frame_source;
 mod bsp_tree;
+mod decoded_pictures;
 mod display;
 mod display_scheduler;
 mod draw_polygon;
@@ -62,6 +63,7 @@ mod viz_main;
 mod wgpu_renderer;
 
 pub use begin_frame_source::{BeginFrameClient, BeginFrameSource};
+pub use decoded_pictures::{DecodedPicture, DecodedPlanes, DecodingDevice};
 pub use display::{
     CopyFailure, DirectRenderer, Display, HitTestObserver, Pixels, SharedImageFailure, TellClient,
 };

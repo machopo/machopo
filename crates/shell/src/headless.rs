@@ -805,6 +805,21 @@ fn drive_with_partition(
             }
             Ok(Event::Viz(VizMsg::FrameSink(
                 sink,
+                CompositorFrameSinkMsg::CreateDecodedImage {
+                    mailbox,
+                    picture,
+                    color_space,
+                },
+            ))) => {
+                let tell = display.create_decoded_image(sink, mailbox, picture, color_space);
+                let process = display.sinks_in_process_of(sink);
+                tell_the_browser(
+                    &viz_host,
+                    tell.tell(process.filter_map(|s| clients.get(&s))),
+                );
+            }
+            Ok(Event::Viz(VizMsg::FrameSink(
+                sink,
                 CompositorFrameSinkMsg::SetVideoFrames { stream, frames },
             ))) => {
                 let tell = display.set_video_frames(sink, stream, &frames);

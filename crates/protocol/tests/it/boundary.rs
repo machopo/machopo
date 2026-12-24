@@ -29,11 +29,11 @@ use protocol::renderer::{
 use protocol::viz::{
     AggregatedHitTestRegion, AggregatedHitTestRegions, BeginFrameArgs,
     CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, CopyOutputRequestId, CopyOutputResult,
-    DisplayMsg, FrameSinkClient, FrameSinkId, GpuInfo, HitTestFlags, I420Layout, LocalSurfaceId,
-    MAX_AGGREGATED_HIT_TEST_REGIONS, MAX_COPY_OUTPUT_BYTES, MAX_GPU_TEXT_BYTES,
+    DecodedPictureId, DisplayMsg, FrameSinkClient, FrameSinkId, GpuInfo, HitTestFlags, I420Layout,
+    LocalSurfaceId, MAX_AGGREGATED_HIT_TEST_REGIONS, MAX_COPY_OUTPUT_BYTES, MAX_GPU_TEXT_BYTES,
     MAX_VIDEO_IMAGE_BYTES, Mailbox, PlaneLayout, SharedImageFormat, SharedImageLimits,
-    ShownVideoFrame, ToSink, VideoFramesShown, VideoStreamId, VizHostMsg, VizInit, VizMsg,
-    YuvColorSpace, YuvMatrix, YuvRange, gpu_text,
+    ShownVideoFrame, ToSink, VideoDecoderId, VideoFramesShown, VideoStreamId, VizHostMsg, VizInit,
+    VizMsg, YuvColorSpace, YuvMatrix, YuvRange, gpu_text,
 };
 use protocol::webdriver::WebDriverCommand;
 use protocol::websocket::{WebSocketClientEvent, WebSocketHostRequest};
@@ -409,6 +409,23 @@ fn what_the_browser_tells_a_gpu_process_is_its_message() {
     for (msg, expected) in [
         (
             VizMsg::FrameSink(sink, CompositorFrameSinkMsg::SetNeedsBeginFrame(true)),
+            "FrameSink",
+        ),
+        (
+            VizMsg::FrameSink(
+                sink,
+                CompositorFrameSinkMsg::CreateDecodedImage {
+                    mailbox: Mailbox(11),
+                    picture: DecodedPictureId {
+                        decoder: VideoDecoderId(12),
+                        number: 13,
+                    },
+                    color_space: YuvColorSpace {
+                        matrix: YuvMatrix::Bt709,
+                        range: YuvRange::Limited,
+                    },
+                },
+            ),
             "FrameSink",
         ),
         (

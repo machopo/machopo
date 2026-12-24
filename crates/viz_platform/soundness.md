@@ -1,10 +1,10 @@
 # `viz_platform` 的 soundness
 
-這份文件說明 `viz_platform` 的安全邊界、平台 handle 生命週期與執行緒歸屬規則，以及每一處 `unsafe` 的安全論證。`viz_platform` 是 workspace 裡少數允許撰寫 `unsafe` 的 crate 之一（由 `scripts/sanity.py unsafe` 守門），專門隔離作業系統視窗合成器與顯示器 VSync 的 FFI 呼叫。
+這份文件說明 `viz_platform` 的安全邊界、平台 handle 生命週期與執行緒歸屬規則，以及每一處 `unsafe` 的安全論證。`viz_platform` 是 workspace 裡少數允許撰寫 `unsafe` 的 crate 之一（由 `scripts/sanity.py unsafe` 守門），專門隔離作業系統視窗合成器、顯示器 VSync 與影片解碼器的 texture 的 FFI 呼叫。
 
 ## 結論
 
-- **目標**：不寫 `unsafe` 的上層 crate（`viz`、`shell`、`browser`）僅透過 `viz_platform` 的 safe API 操作視窗呈現與 VSync，不得因無效視窗尺寸、視窗關閉、裝置遺失（`about:gpucrash`）或跨執行緒生命週期交錯而造成 undefined behavior。
+- **目標**：不寫 `unsafe` 的上層 crate（`viz`、`shell`、`browser`）僅透過 `viz_platform` 的 safe API 操作視窗呈現、VSync 與影片解碼器留在顯示卡上的 texture，不得因無效視窗尺寸、視窗關閉、裝置遺失（`about:gpucrash`）或跨執行緒生命週期交錯而造成 undefined behavior。
 - **信任誰**：`viz_platform` 只接收來自 Browser 進程內 UI 執行緒的原生視窗 handle（`raw-window-handle`）與經過 `viz` 驗證的尺寸／顏色數值；它不直接解讀任何來自不可信 renderer 行程的位元組，且由 `scripts/sanity.py boundary` 禁止 renderer 側依賴。例外是 Linux 上 GPU process 畫的 Wayland 視窗：Browser 的 `DmabufHost` 收 GPU process 說的 buffer（一個 file descriptor、大小、modifier、各 plane 的 offset 和 stride）並交給 compositor。GPU process 被攻破時這些都是假的，所以它和 renderer 的訊息同等對待：交給 compositor 之前先檢查（見 I7 的規則 (4)），檢查不過是 GPU process 的 bad message；descriptor 只交給 compositor，Browser 自己不 map、不讀寫它的內容。
 
 ## 執行緒與生命週期不變式
@@ -37,6 +37,12 @@
 | `windows/vsync.rs` | `query_qpc_frequency`、`query_dwm_refresh_interval` | `QueryPerformanceFrequency`、`DwmGetCompositionTimingInfo(HWND::default(), &mut info)` | `dwmapi.dll` 已在 `build.rs` 延遲載入；`info.cbSize` 明確填為 `size_of::<DWM_TIMING_INFO>() as u32`，`hwnd` 傳 NULL 符合 Windows 8+ MSDN 規範；回傳值經過 `refresh_interval_from_dwm_timing` 範圍檢查與夾緊 |
 | `windows/surface_host.rs` | `DCompTree`（`unsafe impl Send`、`new`、`show`、`Drop`） | 建立與操作 `IDCompositionDevice`、`IDCompositionTarget`（`CreateTargetForHwnd`）、`IDCompositionVisual`（root / bg / content）、`IDCompositionScaleTransform`，以 `CreateSurfaceFromHandle` + `SetContent` 顯示一對 composition surface | 每個 COM 物件都由同一個 `device` 建立、由 `DCompTree` 持有。微軟的文件寫明這些 API 是 thread-safe、物件不綁執行緒（「Architecture and components」、「Basic concepts」），建好之後的每一次使用都在 `SurfaceHost` 的鎖裡（I3），不實作 `Sync`；`hwnd` 生命週期由 I2 守住；`WindowSurfaces` 的 handle 是 `OwnedHandle`、呼叫期間開著，顯示中的那一對由 `SurfaceHost` 留到樹釋放之後；`Drop` 先 `SetContent(None)` 再 `Commit()` |
 | `windows/dcomp.rs` | `create_surface_on` | `instance.create_surface_unsafe(SurfaceTargetUnsafe::SurfaceHandle(raw))` | `raw` 是 `WindowSurfaces` 的 composition surface 的 handle；`wgpu-hal` DX12 後端只借用它（不複製、不關），所以依 I4 它要活得比 `wgpu::Surface` 久 |
+| `windows/nv12.rs` | `d3d12_device`（`Device::as_hal`、`raw_device`） | 取 wgpu 底下的 `ID3D12Device`，複製一個 reference | `as_hal` 只在 DX12 後端回 `Some`；只多拿一個 COM reference，不經它銷毀任何東西 |
+| `windows/nv12.rs` | `nv12_texture`（`GetDevice`、`GetDesc`、`texture_from_raw`、`create_texture_from_hal`） | 把影片解碼器的 NV12 texture 包成 wgpu 的，是同一塊記憶體 | 先查 device 是同一個（比 `IUnknown`）；格式、大小、層數都照 `GetDesc` 說的，不是能取樣的一張 NV12 就拒絕，所以交給 wgpu 的描述和實物一樣，usage 只有 `TEXTURE_BINDING`（wgpu 不會去寫它）。`texture_from_raw` 拿自己的 COM reference，wgpu 留到用到它的 submission 都做完，所以 GPU 還在讀時記憶體一定在，和解碼器有沒有放掉無關。內容寫完了沒有、狀態是不是 `D3D12_RESOURCE_STATE_COMMON` 查不到，由呼叫者守：錯了 GPU 讀到的是別的像素，或 device 遺失，不會寫到任何地方 |
+| `windows/test_decoder.rs` | `TestDecoder::new`、`resource`（`CreateCommandQueue`、`CreateCommandAllocator`、`CreateCommandList`、`CreateFence`、`CreateCommittedResource`） | 在 wgpu 的 device 上建測試用的 copy queue、texture 和上傳用的 buffer（這個檔案只給測試用，產品的程式不呼叫） | 描述都是活過呼叫的區域變數，out 參數是一個 `Option`；COM 介面由 `windows-rs` 自動管理參考計數 |
+| `windows/test_decoder.rs` | `TestDecoder::write`（`GetDesc`、`GetCopyableFootprints`、`Map`、`from_raw_parts_mut`、`Unmap`） | 把一張圖的兩個 plane 寫進上傳用的 buffer | 先查給的位元組剛好是這張 texture 的兩個 plane；footprint 的陣列有兩個，NV12 就是兩個 plane。`Map` 出來的長度是建 buffer 時的長度，`Unmap` 之前只有這個 slice 用它；每一列經 `get_mut` 寫，超出的不寫 |
+| `windows/test_decoder.rs` | `TestDecoder::copy`（`Reset`、`CopyTextureRegion`、`Close`、`ExecuteCommandLists`、`Signal`、`SetEventOnCompletion`） | 用自己的 queue 把兩個 plane 複製進 texture，在 CPU 上等它做完 | 上一次的已經等過，所以 allocator 可以重來；`ManuallyDrop` 裡的 reference 呼叫完就放掉；兩個 resource 都活到等完，那是呼叫者手上的。event 給 null 時 `SetEventOnCompletion` 等到 fence 到了才回來 |
+| `windows/test_decoder.rs` | `HeldQueue`（`Queue::as_hal`、`GetDevice`、`CreateFence`、`Wait`、`Signal`、`SetEventOnCompletion`） | 讓 wgpu 的 queue 等一個 fence，測試才擋得住「GPU 還沒做完」 | `ID3D12CommandQueue` 可以從任何執行緒叫；fence 由它持有，`Drop` 先讓 queue 過去、等 queue 也 signal 過才放掉 |
 
 ### macOS 模組（`crates/viz_platform/src/macos/`）
 

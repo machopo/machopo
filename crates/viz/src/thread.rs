@@ -23,15 +23,18 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use base::SequenceNumber;
-use crossbeam_channel::{Receiver, Select, SelectTimeoutError, Sender, TryRecvError, unbounded};
+use crossbeam_channel::{
+    Receiver, RecvTimeoutError, Select, SelectTimeoutError, Sender, TryRecvError, unbounded,
+};
 use gfx::Size;
 use ipc::TimeTicks;
 use protocol::SharedBuffer;
 use protocol::message_name::Named;
 use protocol::viz::{
-    AggregatedHitTestRegions, CompositorFrameSinkClientMsg, CompositorFrameSinkMsg,
-    CopyOutputRequestId, DisplayMsg, FrameSinkClient, FrameSinkId, Mailbox, ResourceId,
-    SharedImageFormat, TransferableResource, VideoStreamId, VizHostMsg, VizInit, VizMsg, gpu_text,
+    AggregatedHitTestRegions, ChildProcessId, CompositorFrameSinkClientMsg, CompositorFrameSinkMsg,
+    CopyOutputRequestId, DecodedPictureId, DisplayMsg, FrameSinkClient, FrameSinkId, Mailbox,
+    ResourceId, SharedImageFormat, TransferableResource, VideoStreamId, VizHostMsg, VizInit,
+    VizMsg, YuvColorSpace, gpu_text,
 };
 use viz_platform::{DEFAULT_VSYNC_INTERVAL, SoftwareVSyncSource, VSyncSource, VSyncTick};
 
@@ -92,6 +95,15 @@ enum VizToGpu {
         /// `VizCompositorThread`'s, so the two threads share no table.
         client: Option<FrameSinkClient>,
     },
+    /// An image of the picture a decoder of `process`'s left on the GPU.
+    CreateDecodedImage {
+        sink: FrameSinkId,
+        mailbox: Mailbox,
+        id: SharedImageId,
+        process: ChildProcessId,
+        picture: DecodedPictureId,
+        color_space: YuvColorSpace,
+    },
     FlushSharedImages,
     ReleaseSharedImage(SharedImageId),
     Resize(Size, f32),
@@ -125,9 +137,9 @@ enum GpuToViz {
     SwapAck {
         retry_copy_requests: Vec<CopyOutputRequestId>,
     },
-    /// `DirectRenderer::create_shared_image` made none, so
-    /// `VizCompositorThread` can reclaim the quota slot if still current,
-    /// and tell the client why.
+    /// `DirectRenderer::create_shared_image` (or `create_decoded_image`)
+    /// made none, so `VizCompositorThread` can reclaim the quota slot if
+    /// still current, and tell the client why.
     SharedImageFailed {
         sink: FrameSinkId,
         mailbox: Mailbox,
@@ -270,6 +282,28 @@ fn next_taken(
     }
 }
 
+/// How often the GPU is looked at, nothing else to be done, for whether it is
+/// done with what is to be given back ([`DirectRenderer::still_reads`]):
+/// longer than most displays' frames last, as each frame drawn looks too.
+const READ_INTERVAL: Duration = Duration::from_millis(20);
+
+/// The next command for `CrGpuMain`, once there is one, or none when there
+/// are no more: waiting for it isn't a part of `task`. Meanwhile what the
+/// GPU gets done with is given back.
+fn next_command(
+    renderer: &impl DirectRenderer,
+    rx: &Receiver<VizToGpu>,
+    task: &crate::gpu_watchdog::Task<'_>,
+) -> Option<VizToGpu> {
+    while renderer.still_reads() {
+        match task.idle(|| rx.recv_timeout(READ_INTERVAL)) {
+            Err(RecvTimeoutError::Timeout) => {}
+            next => return next.ok(),
+        }
+    }
+    task.idle(|| rx.recv()).ok()
+}
+
 /// Runs on the dedicated `CrGpuMain` thread, owning `renderer` and the live
 /// GPU shared-image table exclusively. What it has for the browser goes to
 /// `host`.
@@ -286,8 +320,8 @@ fn run_gpu_main<R: DirectRenderer>(
         host(VizHostMsg::GpuInfo(info));
     }
 
-    // Each command is a task; waiting for the next isn't.
-    while let Ok(cmd) = task.idle(|| rx.recv()) {
+    // Each command is a task.
+    while let Some(cmd) = next_command(&renderer, &rx, task) {
         match cmd {
             VizToGpu::CreateSharedImage {
                 sink,
@@ -329,6 +363,30 @@ fn run_gpu_main<R: DirectRenderer>(
                     ));
                 }
             }
+            // On the GPU already: there is nothing to flush.
+            VizToGpu::CreateDecodedImage {
+                sink,
+                mailbox,
+                id,
+                process,
+                picture,
+                color_space,
+            } => match renderer.create_decoded_image(process, picture, color_space) {
+                Ok(handle) => {
+                    gpu_images.insert(id, handle);
+                }
+                Err(failure) => {
+                    let failed = GpuToViz::SharedImageFailed {
+                        sink,
+                        mailbox,
+                        id,
+                        failure,
+                    };
+                    if tx.send(failed).is_err() {
+                        break;
+                    }
+                }
+            },
             VizToGpu::FlushSharedImages => {
                 // Coalesce back-to-back flushes while more commands (e.g. more
                 // `CreateSharedImage` uploads or a `DrawFrame`) are already
@@ -817,6 +875,43 @@ where
                                 }
                             }
                         }
+                        VizMsg::FrameSink(
+                            sink,
+                            CompositorFrameSinkMsg::CreateDecodedImage {
+                                mailbox,
+                                picture,
+                                color_space,
+                            },
+                        ) => match core.validate_decoded_image(sink, mailbox) {
+                            Ok(charge) => {
+                                let id = SharedImageId(next_shared_image_id.get_next());
+                                let lease: SharedImageHandle = Arc::new(SharedImageLease {
+                                    id,
+                                    release_tx: to_gpu.clone(),
+                                });
+                                core.insert_shared_image(sink, mailbox, lease, charge);
+                                let create = VizToGpu::CreateDecodedImage {
+                                    sink,
+                                    mailbox,
+                                    id,
+                                    process: charge.process(),
+                                    picture,
+                                    color_space,
+                                };
+                                if to_gpu.send(create).is_err() {
+                                    break 'run;
+                                }
+                            }
+                            Err(not_made) => {
+                                let tell = core.refuse(not_made);
+                                let process = core.sinks_in_process_of(sink);
+                                if let Some(msg) =
+                                    tell.tell(process.filter_map(|s| clients.get(&s)))
+                                {
+                                    host(msg);
+                                }
+                            }
+                        },
                         VizMsg::FrameSink(
                             sink,
                             CompositorFrameSinkMsg::DestroySharedImage { mailbox },
@@ -2621,14 +2716,83 @@ mod tests {
         );
     }
 
+    /// While the GPU is to be done with something it is looked at, with
+    /// nothing else to do; once it is done, no more, till there is something
+    /// again.
+    #[test]
+    fn the_gpu_is_looked_at_till_it_is_done_with_what_waits_for_it() {
+        /// Once resized, it is found done the time after as many as its
+        /// width.
+        struct Reads {
+            left: std::cell::Cell<u32>,
+            looked: Sender<bool>,
+        }
+        impl DirectRenderer for Reads {
+            fn resize(&mut self, size: Size, _: f32) {
+                self.left.set(size.width);
+            }
+            fn draw_frame(&mut self, _: &AggregatedFrame<'_>) {}
+            fn still_reads(&self) -> bool {
+                let left = self.left.get();
+                self.left.set(left.saturating_sub(1));
+                self.looked.send(left > 0).unwrap();
+                left > 0
+            }
+        }
+        let (looked, looks) = unbounded();
+        let (tx, rx) = unbounded();
+        let init = VizInit {
+            root_frame_sink: FrameSinkId {
+                client_id: 0,
+                sink_id: 1,
+            },
+            shared_image_limits: Default::default(),
+        };
+        let renderer = Reads {
+            left: Default::default(),
+            looked,
+        };
+        let thread =
+            spawn_viz_compositor_thread(rx, init, Hearing::default().host(), move || Ok(renderer))
+                .unwrap();
+        let found = || looks.recv_timeout(BUSY).unwrap();
+        assert!(!found(), "nothing is read yet");
+        for times in [3, 1] {
+            let resize = DisplayMsg::Resize(Size::new(times, 1), 1.0);
+            tx.send(VizMsg::Display(resize)).unwrap();
+            for _ in 0..times {
+                assert!(found());
+            }
+            assert!(!found());
+            // Time enough to look again, were it to.
+            std::thread::sleep(3 * READ_INTERVAL);
+            assert!(looks.is_empty(), "{times}");
+        }
+        tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
+        thread.join().unwrap();
+    }
+
     /// Numbers the images it makes from 1, and keeps which each frame drew,
     /// its tiles' then its videos', and in what format each was made.
     #[derive(Clone, Default)]
     struct RecordingImages {
         made: Arc<Mutex<Vec<std::sync::Weak<u32>>>>,
         formats: Arc<Mutex<Vec<SharedImageFormat>>>,
+        /// The pictures decoders left, and whose they are: images of what
+        /// their client says.
+        left: Arc<Mutex<Vec<(ChildProcessId, DecodedPictureId)>>>,
+        color_spaces: Arc<Mutex<Vec<YuvColorSpace>>>,
         drawn: Arc<Mutex<Vec<Vec<u32>>>>,
         flushed: Arc<AtomicBool>,
+    }
+
+    impl RecordingImages {
+        fn make(&self) -> SharedImageHandle {
+            let mut made = self.made.lock().unwrap();
+            let handle = Arc::new(u32::try_from(made.len()).unwrap() + 1);
+            made.push(Arc::downgrade(&handle));
+            handle
+        }
     }
 
     impl DirectRenderer for RecordingImages {
@@ -2638,11 +2802,20 @@ mod tests {
             _: Size,
             pixels: crate::Pixels<'_>,
         ) -> Result<SharedImageHandle, SharedImageFailure> {
-            let mut made = self.made.lock().unwrap();
-            let handle = Arc::new(u32::try_from(made.len()).unwrap() + 1);
-            made.push(Arc::downgrade(&handle));
             self.formats.lock().unwrap().push(pixels.format());
-            Ok(handle)
+            Ok(self.make())
+        }
+        fn create_decoded_image(
+            &mut self,
+            process: ChildProcessId,
+            picture: DecodedPictureId,
+            color_space: YuvColorSpace,
+        ) -> Result<SharedImageHandle, SharedImageFailure> {
+            let mut left = self.left.lock().unwrap();
+            let at = left.iter().position(|&left| left == (process, picture));
+            left.remove(at.ok_or(SharedImageFailure::NoPicture)?);
+            self.color_spaces.lock().unwrap().push(color_space);
+            Ok(self.make())
         }
         fn flush_shared_images(&mut self) {
             self.flushed.store(true, Ordering::Relaxed);
@@ -2853,6 +3026,107 @@ mod tests {
         );
         tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
         thread.join().unwrap();
+    }
+
+    /// The pictures a client process's decoders left are its videos' to show,
+    /// as many as it may have images. One that isn't there takes no one's
+    /// room, and the process isn't told of it.
+    #[test]
+    fn a_decoders_picture_is_drawn_once_its_client_has_it() {
+        use protocol::viz::{
+            FrameSinkBadMessage, SharedImageLimits, VideoDecoderId, YuvMatrix, YuvRange,
+        };
+        const PROCESS: ChildProcessId = ChildProcessId(7);
+        let picture = |number| DecodedPictureId {
+            decoder: VideoDecoderId(1),
+            number,
+        };
+        let color_space = YuvColorSpace {
+            matrix: YuvMatrix::Bt601,
+            range: YuvRange::Full,
+        };
+        let renderer = RecordingImages::default();
+        let (left, drawn) = (renderer.left.clone(), renderer.drawn.clone());
+        let (made, color_spaces) = (renderer.made.clone(), renderer.color_spaces.clone());
+        *left.lock().unwrap() = vec![
+            (PROCESS, picture(1)),
+            (PROCESS, picture(2)),
+            (ChildProcessId::BROWSER, picture(3)),
+        ];
+        let (tx, rx) = unbounded();
+        let root = FrameSinkId {
+            client_id: 0,
+            sink_id: 1,
+        };
+        let hearing = Hearing::default();
+        let (to_process, told) = unbounded();
+        hearing.on_process(PROCESS, move |msg| {
+            to_process.send(msg).unwrap();
+        });
+        let init = VizInit {
+            root_frame_sink: root,
+            shared_image_limits: SharedImageLimits {
+                images_per_client: 1,
+                ..Default::default()
+            },
+        };
+        let thread =
+            spawn_viz_compositor_thread(rx, init, hearing.host(), move || Ok(renderer)).unwrap();
+        let client = FrameSinkClient::new(|_| {});
+        tx.send(VizMsg::RegisterFrameSinkId(root, PROCESS, client))
+            .unwrap();
+        let say = |msg| tx.send(VizMsg::FrameSink(root, msg)).unwrap();
+        let create = |mailbox, number| {
+            say(CompositorFrameSinkMsg::CreateDecodedImage {
+                mailbox: Mailbox(mailbox),
+                picture: picture(number),
+                color_space,
+            });
+        };
+        let now = TimeTicks::now();
+        // Drawn, and the one after it: what the GPU thread said before the
+        // first of them has been heard.
+        let draw_twice = || {
+            for _ in 0..2 {
+                let before = drawn.lock().unwrap().len();
+                say(CompositorFrameSinkMsg::SubmitCompositorFrame {
+                    local_surface_id: LocalSurfaceId::default(),
+                    frame: video_frame(),
+                });
+                let deadline = Instant::now() + BUSY;
+                while drawn.lock().unwrap().len() == before {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        };
+        // One room: neither of these takes it.
+        create(11, 9);
+        draw_twice();
+        create(12, 3);
+        draw_twice();
+        create(13, 1);
+        say(set_video_frames(STREAM, &[(13, now)]));
+        drawn_is(&drawn, &[1]);
+        assert_eq!(*color_spaces.lock().unwrap(), [color_space]);
+        say(CompositorFrameSinkMsg::DestroySharedImage {
+            mailbox: Mailbox(13),
+        });
+        drawn_is(&drawn, &[]);
+        create(14, 2);
+        say(set_video_frames(STREAM, &[(14, now)]));
+        drawn_is(&drawn, &[2]);
+        assert!(made.lock().unwrap()[0].upgrade().is_none(), "let go");
+        assert!(told.is_empty());
+        create(15, 1);
+        assert_eq!(
+            told.recv_timeout(BUSY).unwrap(),
+            VizHostMsg::BadMessage(PROCESS, FrameSinkBadMessage::SharedImagesPastLimit)
+        );
+        tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
+        thread.join().unwrap();
+        let left = left.lock().unwrap();
+        assert_eq!(*left, [(ChildProcessId::BROWSER, picture(3))]);
     }
 
     /// The display ticks while a video on it has a picture to come, and no
