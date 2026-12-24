@@ -257,7 +257,7 @@
 - 超過 2 MiB 的 Ogg，伺服器沒有說它給得了檔案的一段（回 `206`，或 `Accept-Ranges: bytes`）時，`duration` 先是 `Infinity`：長度寫在檔案的最後，不知道能不能先去那裡讀。什麼時候知道和下一條一樣。
 - 伺服器沒說檔案多大（沒有 `Content-Length`）、檔案開頭也沒寫長度（沒有 Xing 標頭的 MP3、AAC、Ogg）的 `<audio>`：全部下載完才知道 `duration`（`durationchange`），之前是 `Infinity`，`seekable` 只到解碼過的地方，比播放的位置多約 2 秒。前面有 2 MiB 就停止下載，所以超過 2 MiB 的檔案要播到剩不到 2 MiB 才知道，超過 25 MiB 的（開頭已經丟掉）播到最後才知道。Firefox 對這種檔案不停，一開始就整個下載完；Chromium 一直是 `Infinity`。
 - 接在一起的 Ogg（網路電台：一首歌一個檔案）只播第一個，播完就當成整個結束。
-- `<audio>` 的檔案前面已經有 2 MiB 時停止下載，但是有些情形連線留著，佔著同一個 host 的 6 個請求之一：正在播的、暫停不到 15 秒的、伺服器沒有說它給得了檔案的一段（回 `206`，或 `Accept-Ranges: bytes`）的、不知道多長的。
+- `<audio>` 的檔案前面已經有 10 秒份（最少 2 MiB）時停止下載，但是有些情形連線留著，佔著同一個 host 的 6 個請求之一：正在播的、暫停不到 15 秒的、伺服器沒有說它給得了檔案的一段（回 `206`，或 `Accept-Ranges: bytes`）的、不知道多長的。
 - `<audio>` 的檔案下載到一半斷線時馬上再要一次，那一次一個位元組都沒來（例如網路斷了）就是錯誤（`MEDIA_ERR_NETWORK`）。Chromium 隔一段時間再試，到大約 29 秒才放棄。
 - `<audio>` 的檔案載入到一半，頁面才用 `<meta>` 加上不准它的 CSP 時，剩下的照樣去要。
 - `preload` 是 `metadata`（預設）的 `<audio>` 有了第一段聲音就說 `HAVE_ENOUGH_DATA`（等 `canplay` 才播的頁面才會播，Chromium 也這樣做）：網路很慢時，`play()` 之後要等一下才有聲音，這段時間沒有 `waiting` 事件。
@@ -265,7 +265,7 @@
 - DevTools 的 `Network.getResponseBody` 拿不到 `<audio>` 的檔案：邊下載邊播，沒有留下整份。
 - `<audio>` 跳到 MP3 或 AAC（`.aac`）還沒讀過的地方時，位置是照檔案開頭的對照表或位元組的比例估的：變動位元率的可能差幾秒，沒有對照表的更多（讀過的地方是準的，往回跳聽到的是同一個聲音）。`fastSeek()` 和設 `currentTime` 一樣，沒有比較快也沒有比較不準。
 - 不知道總長度的 `<audio>`（伺服器和檔案都沒說，例如電台）超過 25 MiB、開頭已經丟掉之後，只有 MP3、AAC（`.aac`）、MP4 和 WebM 能往回跳到還留著的部分；FLAC、Ogg 和 WAV 哪裡都不能跳，`seekable` 是空的。
-- 超過 25 MiB 的 `blob:` 只留著播放位置前後各 2 MiB：頁面 `revokeObjectURL()` 之後再跳到別的地方就是錯誤（`MEDIA_ERR_NETWORK`）。
+- 超過 25 MiB 的 `blob:` 只留著播放位置前後各 10 秒份（最少 2 MiB）：頁面 `revokeObjectURL()` 之後再跳到別的地方就是錯誤（`MEDIA_ERR_NETWORK`）。
 - 有 `loop` 的 `<audio>` 在這些情形接回開頭時有空隙（跳回去，和 Chromium 的一樣）：檔案不到 10 ms、最後一段聲音已經送出去才設 `loop`、不知道總長度的檔案開頭已經丟掉（那時回到還留著的最前面；哪裡都不能跳的就播完）。
 - `<audio>` 暫停時跳到最後，`ended` 是 true，但是不發 `ended` 事件，和 Chrome 一樣（HTML 和 Firefox 會發）。
 - `<audio>` 的網址裡的 `#t=`（Media Fragments）沒有作用，從頭開始播。
@@ -274,7 +274,7 @@
   - 「⋮」直接列出 8 種速度，沒有「下載」，所以 `controlsList` 只有 `noplaybackrate` 有作用；有了它、或長度是無限的（電台）時沒有「⋮」（Chrome 還有「下載」）。
   - 靜音的圖示是喇叭加一個叉（Chrome 是一條斜線）；時間的文字往左約半個 pixel；選單裡的「Normal」只有英文。
   - 焦點在 `<audio>` 本身時的方向鍵、Home、End、Space 在頁面的 listener 之後才做，頁面能用 `preventDefault()` 擋掉（Chrome 在那之前就做了）。
-  - 進度條上「載入好的」那一段只到播放位置後面約 2 MiB：machopo 只先下載那麼多。
+  - 進度條上「載入好的」那一段只到播放位置後面約 10 秒份（最少 2 MiB）：machopo 只先下載那麼多。
 - `<audio>` 的成員只給 JS：`dom_wasm` 的 WIT 只有它的型別。
 
 ## Paint 和 raster

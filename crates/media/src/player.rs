@@ -500,6 +500,17 @@ impl State {
         }
     }
 
+    /// How many bytes of its file it plays in a second, on the average, if it
+    /// plays or is to be able to at once: one that may never play has the least
+    /// of it downloaded.
+    fn byte_rate(&self, source: &dyn DataSource) -> Option<u64> {
+        let is_to_play = self.playing || self.preload == Preload::Auto;
+        let count = self.track.filter(|_| is_to_play)?.frames?;
+        let bytes_a_frame = source.byte_len()? as f64 / frames(count);
+        let speed = self.algorithm.playback_rate().max(1.0);
+        Some(clamp_ceil(bytes_a_frame * f64::from(self.rate()) * speed))
+    }
+
     fn position(&mut self, now: TimeTicks) -> f64 {
         if let Some(end) = self.end.filter(|_| self.over.is_some_and(|at| now >= at)) {
             self.heard = frames(end);
@@ -806,6 +817,9 @@ impl Shared {
             let elsewhere = std::mem::take(&mut state.elsewhere);
             if elsewhere {
                 self.source.interrupt(false);
+            }
+            if let Some(byte_rate) = state.byte_rate(&*self.source) {
+                self.source.set_byte_rate(byte_rate);
             }
             drop(state);
             let read = if elsewhere {

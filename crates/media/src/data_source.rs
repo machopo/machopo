@@ -11,6 +11,11 @@ pub trait DataSource: Send + Sync {
     /// [`Interrupted`](ReadError::Interrupted).
     fn read(&self, position: u64, buffer: &mut [u8]) -> Result<usize, ReadError>;
 
+    /// So many bytes of it are read in a second as it plays, on the average, for
+    /// as long as nothing else is said: so much more has to be there before it is
+    /// read.
+    fn set_byte_rate(&self, _bytes_a_second: u64) {}
+
     /// Where what has come from `position` on ends: up to there, a read doesn't
     /// wait. `position` itself if there is nothing.
     fn available(&self, position: u64) -> u64;

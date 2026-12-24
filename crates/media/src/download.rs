@@ -7,6 +7,10 @@
 //! whoever sends the requests may end that one then. Where something is read
 //! that the request doesn't bring, or not for long, another is wanted, for the
 //! file from there on.
+//!
+//! Some files have their tracks far apart, and are read in two places in turns.
+//! What is around both is kept, and the request stays with one of them until
+//! there is enough there, or nothing is left to be read at the other.
 
 use std::ops::Range;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -14,13 +18,15 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use base::budget::Budget;
 use ipc::data_pipe::{Consumer, Read};
 
-use crate::file_cache::{FileCache, Filled};
+use crate::file_cache::{BLOCK, FileCache, Filled, WHOLE};
 use crate::{DataSource, Jumps, ReadError};
 
-/// How much is downloaded before it is read (Chromium's for a file of a low bit
-/// rate): a file that is no longer than that is downloaded by one request,
-/// played or not.
-const AHEAD: u64 = 2 * 1024 * 1024;
+/// How much is downloaded before it is read: what is played in so many seconds,
+/// by the file's average, but at least and at most so much (Chromium's
+/// `kTargetSecondsBufferedAhead`, `kMinBufferPreload` and `kMaxBufferPreload`).
+const SECONDS_AHEAD: u64 = 10;
+const LEAST_AHEAD: u64 = 2 * 1024 * 1024;
+const MOST_AHEAD: u64 = 50 * 1024 * 1024;
 
 /// More is taken as soon as so much of that was read: every 16 seconds at
 /// 128 kbit/s. Servers break off a response of which nothing was taken for a
@@ -31,7 +37,8 @@ const READ: u64 = 256 * 1024;
 
 /// How much of a longer file is waited for though it isn't wanted, rather than
 /// to ask for what comes after it: about as much as comes in the time that takes
-/// (Chromium's `kMaxWaitForWriterOffset` is 160 KiB).
+/// (Chromium's `kMaxWaitForWriterOffset` is 160 KiB). And how much a request
+/// brings at least before it ends for the other of two places.
 const NEAR: u64 = 256 * 1024;
 
 /// What becomes of a download.
@@ -65,8 +72,9 @@ pub enum Ranges {
 pub struct FileInfo {
     /// How long it is, if that is known.
     pub len: Option<u64>,
-    /// It is in this computer: all that is before a place in it comes sooner
-    /// than an answer to another request.
+    /// It is in this computer. If it is one that is kept as a whole, all of it
+    /// comes by the first request, and soon: a page may have revoked its `blob:`
+    /// URL by the time that another would be sent.
     pub local: bool,
 }
 
@@ -81,13 +89,20 @@ pub struct Download {
 
 struct State {
     cache: FileCache,
-    /// Where it is read next, as far as is known.
+    /// Where it is read next, as far as is known; of two places, the one that it
+    /// is downloaded for.
     position: u64,
+    /// The other, or where it was read before.
+    other: Option<u64>,
+    /// It was sent elsewhere, and hasn't been read there yet.
+    sent: bool,
+    /// How much is to be there from its place on, in whole blocks.
+    ahead: u64,
     connection: Connection,
     info: FileInfo,
     ranges: Ranges,
-    /// There is enough for now. The rest stays in the pipe, and what doesn't fit
-    /// there, with the server.
+    /// There is enough for now, or all there is. The rest stays in the pipe, and
+    /// what doesn't fit there, with the server.
     full: bool,
     /// Why no more comes.
     failed: Option<ReadError>,
@@ -126,6 +141,9 @@ impl Download {
             state: Mutex::new(State {
                 cache: FileCache::new(budget),
                 position: 0,
+                other: None,
+                sent: false,
+                ahead: LEAST_AHEAD,
                 connection: Connection::Asked { at: 0, missing: 0 },
                 info,
                 ranges: Ranges::Unknown,
@@ -270,7 +288,48 @@ impl State {
     /// Where the first byte is that has yet to come, of those that are read
     /// next.
     fn missing(&self) -> u64 {
-        self.cache.missing(self.position, AHEAD)
+        self.cache.missing(self.position, self.ahead)
+    }
+
+    /// Whether there is all of the file up to `end`, if that is known.
+    fn is_at_end(&self, end: u64) -> bool {
+        self.info.len.is_some_and(|len| end >= len)
+    }
+
+    /// Whether what is between is there, or as good as.
+    fn is_one_place(&self, one: u64, two: u64) -> bool {
+        let (from, to) = (one.min(two), one.max(two));
+        let there = self.cache.missing(from, to.saturating_sub(from));
+        to.saturating_sub(there) <= NEAR
+    }
+
+    /// It is read at `position` by now.
+    fn is_read_at(&mut self, position: u64) {
+        let sent = std::mem::take(&mut self.sent);
+        // What a server sends without end isn't there a second time.
+        if self.info.len.is_none() || self.is_one_place(self.position, position) {
+            self.position = position;
+            return;
+        }
+        let there = self.cache.missing(position, self.ahead);
+        let there = there.saturating_sub(position);
+        // With nothing at both, each would have the request end that was sent for
+        // the other a moment ago, for one packet after the other.
+        let returns = self
+            .other
+            .is_some_and(|other| self.is_one_place(other, position));
+        let brought = match self.connection {
+            Connection::Open { at, missing, .. } => at.saturating_sub(missing),
+            _ => 0,
+        };
+        let is_empty = there == 0 && (!returns || brought >= NEAR);
+        // Otherwise not before the one that it is downloaded for has enough.
+        let is_low = there <= self.ahead / 2 && self.full;
+        self.other = Some(if sent || is_empty || is_low {
+            std::mem::replace(&mut self.position, position)
+        } else {
+            position
+        });
     }
 
     fn is_loading(&self) -> bool {
@@ -283,7 +342,8 @@ impl State {
 
     /// Whether all of it comes by one request, and soon.
     fn comes_soon(&self) -> bool {
-        self.info.local || self.info.len.is_some_and(|len| len <= AHEAD)
+        let short = if self.info.local { WHOLE } else { LEAST_AHEAD };
+        self.info.len.is_some_and(|len| len <= short)
     }
 
     /// All of it, whether or not it could be asked for again.
@@ -302,11 +362,10 @@ impl State {
     }
 
     fn needs_another(&self) -> bool {
-        let missing = self.missing();
-        let all = self.info.len.is_some_and(|len| missing >= len);
-        if self.failed.is_some() || self.full || all {
+        if self.failed.is_some() || self.full {
             return false;
         }
+        let missing = self.missing();
         match self.connection {
             Connection::None => true,
             Connection::Wanted => false,
@@ -320,10 +379,10 @@ impl State {
             let missing = self.missing();
             let ahead = missing.saturating_sub(self.position);
             let enough = match self.connection {
-                Connection::None => AHEAD / 2,
-                _ => AHEAD - READ,
+                Connection::None => self.ahead / 2,
+                _ => self.ahead.saturating_sub(READ),
             };
-            if ahead >= AHEAD {
+            if ahead >= self.ahead || self.is_at_end(missing) {
                 self.full = true;
             } else if ahead <= enough {
                 self.full = false;
@@ -331,7 +390,7 @@ impl State {
             let Connection::Open { at, .. } = self.connection else {
                 return;
             };
-            let all = self.info.len.is_some_and(|len| at >= len);
+            let all = self.is_at_end(at);
             if !all && (self.full || !self.brings(at, missing)) {
                 return;
             }
@@ -351,7 +410,8 @@ impl State {
                 Filled::With(count) => {
                     *at = at.saturating_add(count);
                     self.progress = true;
-                    self.cache.trim(self.position, self.info.len);
+                    self.cache
+                        .trim(self.position, self.other, self.ahead, self.info.len);
                 }
                 // It calls once it has more.
                 Filled::Empty => return,
@@ -361,7 +421,6 @@ impl State {
                         return;
                     };
                     self.finish(all, complete);
-                    return;
                 }
                 Filled::NoMemory => {
                     self.connection = Connection::None;
@@ -408,20 +467,31 @@ impl DataSource for Download {
             let count = state.cache.read(position, buffer);
             let next = position.saturating_add(base::numerics::saturated_cast(count));
             if count > 0 {
-                self.follow(&mut state, |state| state.position = next);
+                self.follow(&mut state, |state| state.is_read_at(next));
                 return Ok(count);
             }
             if let Some(error) = state.failed {
                 return Err(error);
             }
             if state.position != position {
-                self.follow(&mut state, |state| state.position = position);
-                continue;
+                self.follow(&mut state, |state| state.is_read_at(position));
+                if state.position == position {
+                    continue;
+                }
             }
             state = self
                 .changed
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn set_byte_rate(&self, bytes_a_second: u64) {
+        let ahead = bytes_a_second.saturating_mul(SECONDS_AHEAD);
+        let ahead = ahead.clamp(LEAST_AHEAD, MOST_AHEAD).next_multiple_of(BLOCK);
+        let mut state = self.lock();
+        if state.ahead != ahead {
+            self.follow(&mut state, |state| state.ahead = ahead);
         }
     }
 
@@ -450,7 +520,10 @@ impl DataSource for Download {
     }
 
     fn interrupt(&self, interrupted: bool) {
-        self.lock().interrupted = interrupted;
+        let mut state = self.lock();
+        state.interrupted = interrupted;
+        state.sent |= interrupted;
+        drop(state);
         self.changed.notify_all();
     }
 

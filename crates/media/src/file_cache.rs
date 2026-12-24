@@ -14,13 +14,10 @@ pub(crate) const BLOCK: u64 = 64 * 1024;
 /// A file no longer than this is kept as a whole, if there is room for it: who
 /// plays it again, or goes back, doesn't download it again. (Chromium's
 /// `kDefaultPinSize`: 27 minutes at 128 kbit/s.)
-const WHOLE: u64 = 25 * 1024 * 1024;
-
-/// Of another, what is around the place where it is read.
-const AROUND: u64 = 4 * 1024 * 1024;
+pub(crate) const WHOLE: u64 = 25 * 1024 * 1024;
 
 /// How much is kept of all files together that are kept as a whole. When that is
-/// full, others are kept around the place where they are read, however short.
+/// full, others are kept around the places where they are read, however short.
 pub const MAX_KEPT: u64 = 128 * 1024 * 1024;
 
 pub(crate) struct FileCache {
@@ -87,16 +84,20 @@ impl FileCache {
     /// `position` on: before it, if its block has nothing yet. It is looked for
     /// up to `enough` bytes after `position`.
     pub(crate) fn missing(&self, position: u64, enough: u64) -> u64 {
-        let (mut block, _) = place(position);
-        loop {
-            let start = block.saturating_mul(BLOCK);
-            let has = self.blocks.get(&block).map_or(0, |has| len(has));
-            let end = start.saturating_add(has);
-            if has < BLOCK || end >= position.saturating_add(enough) {
-                return end;
+        let (block, _) = place(position);
+        let mut end = block.saturating_mul(BLOCK);
+        let enough = position.saturating_add(enough);
+        for (block, has) in self.blocks.range(block..) {
+            // The one before has less than all of it, or there is none.
+            if block.saturating_mul(BLOCK) != end {
+                break;
             }
-            block = block.saturating_add(1);
+            end = end.saturating_add(len(has));
+            if end >= enough {
+                break;
+            }
         }
+        end
     }
 
     /// Takes some of what `pipe` has next, which is the file's from `at` on.
@@ -138,25 +139,34 @@ impl FileCache {
         }
     }
 
-    /// Lets go of what is too much, the furthest from `position` first. The
-    /// file is `file_len` long, if that is known.
-    pub(crate) fn trim(&mut self, position: u64, file_len: Option<u64>) {
+    /// Lets go of what is too much, if the file isn't kept as a whole: that is
+    /// more than what is `ahead` of each place where it is read, `position` and
+    /// maybe another, as much before it, and the block where it is. What is the
+    /// furthest from them goes first. `ahead` is of whole blocks, and the file
+    /// `file_len` long, if that is known.
+    pub(crate) fn trim(
+        &mut self,
+        position: u64,
+        other: Option<u64>,
+        ahead: u64,
+        file_len: Option<u64>,
+    ) {
         let uncharged = self.kept.saturating_sub(self.charge.amount());
         let short = file_len.unwrap_or(self.reach) <= WHOLE;
         if short && self.charge.grow(uncharged).is_ok() {
             return;
         }
         self.charge = self.budget.empty_charge();
-        let (here, _) = place(position);
-        while self.kept > AROUND {
-            let first = self.blocks.keys().next().copied().unwrap_or(here);
-            let last = self.blocks.keys().next_back().copied().unwrap_or(here);
-            let furthest = if here.abs_diff(first) >= here.abs_diff(last) {
-                first
-            } else {
-                last
-            };
-            let Some(gone) = self.blocks.remove(&furthest) else {
+        let around = ahead.saturating_mul(2).saturating_add(BLOCK);
+        let most = around.saturating_mul(if other.is_some() { 2 } else { 1 });
+        let distance = |block: &u64| {
+            let from = |at| place(at).0.abs_diff(*block);
+            from(position).min(other.map_or(u64::MAX, from))
+        };
+        while self.kept > most {
+            // There are some hundreds, and one goes as another comes.
+            let furthest = self.blocks.keys().copied().max_by_key(distance);
+            let Some(gone) = furthest.and_then(|furthest| self.blocks.remove(&furthest)) else {
                 break;
             };
             self.kept = self.kept.saturating_sub(len(&gone));

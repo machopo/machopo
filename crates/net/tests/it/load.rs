@@ -298,6 +298,60 @@ fn files_and_other_schemes() {
     assert_eq!(invalid.code, NetErrorCode::InvalidUrl);
 }
 
+/// A player asks for parts of a file that is long.
+#[test]
+fn parts_of_a_file() {
+    let temp = base::ScopedTempDir::new("net").unwrap();
+    let path = temp.path().join("ten.txt");
+    std::fs::write(&path, "0123456789").unwrap();
+    let network = NetworkContext::start(params()).unwrap();
+    let ask = |path: &std::path::Path, name: &str, range: &str| {
+        let url = net::file_url(path).unwrap();
+        let mut request = ResourceRequest::try_new(&url, RequestDestination::Audio).unwrap();
+        request.headers = vec![(name.into(), range.into())];
+        load(&network, request).unwrap()
+    };
+    let header = |name: &str, value: String| (name.to_owned(), value);
+    for (name, range, part) in [
+        ("Range", "bytes=0-", 0..10),
+        ("range", "bytes=3-", 3..10),
+        ("Range", "bytes=3-5", 3..6),
+        ("Range", "bytes=9-99", 9..10),
+        ("Range", "bytes=-2", 8..10),
+    ] {
+        let response = ask(&path, name, range);
+        assert_eq!(response.head.status, 206, "{range}");
+        assert_eq!(response.body, b"0123456789"[part.clone()], "{range}");
+        assert_eq!(response.head.mime_type, "text/plain");
+        let of = format!("bytes {}-{}/10", part.start, part.end - 1);
+        let headers = [
+            header("content-length", part.len().to_string()),
+            header("content-range", of),
+        ];
+        assert_eq!(response.head.headers, headers, "{range}");
+    }
+    // As a server that has no parts: all of it.
+    for (name, range) in [
+        ("Range", "bytes=10-"),
+        ("Range", "bytes=5-3"),
+        ("Range", "bytes=0-1,3-4"),
+        ("If-Range", "bytes=3-"),
+    ] {
+        let response = ask(&path, name, range);
+        assert_eq!(response.head.status, 200, "{range}");
+        assert_eq!(response.body, &b"0123456789"[..], "{range}");
+        let len = header("content-length", "10".to_owned());
+        assert_eq!(response.head.headers, [len], "{range}");
+    }
+    // Neither has a length to have a part of.
+    let empty = temp.path().join("empty.txt");
+    std::fs::write(&empty, "").unwrap();
+    for path in [&empty, temp.path()] {
+        let response = ask(path, "Range", "bytes=0-");
+        assert_eq!((response.head.status, response.head.headers), (200, vec![]));
+    }
+}
+
 /// WPT's test certificates (`tools/certs` of the checkout next to the
 /// repo): `web-platform.test`'s, and the root that signs it, which web
 /// tests trust.

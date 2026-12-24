@@ -234,6 +234,8 @@ pub(crate) struct Slow {
     changed: Condvar,
     /// How far it was read.
     read: AtomicU64,
+    /// How fast it is, as was told last: 0 if nobody did.
+    byte_rate: AtomicU64,
     /// Any part of it may be asked for next.
     jumps: bool,
 }
@@ -258,6 +260,7 @@ impl Slow {
             }),
             changed: Condvar::new(),
             read: AtomicU64::new(0),
+            byte_rate: AtomicU64::new(0),
             jumps: true,
         })
     }
@@ -288,6 +291,10 @@ impl Slow {
 
     pub(crate) fn read_to(&self) -> u64 {
         self.read.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn byte_rate(&self) -> u64 {
+        self.byte_rate.load(Ordering::Relaxed)
     }
 }
 
@@ -320,6 +327,10 @@ impl DataSource for Slow {
             self.read.fetch_max((at + read) as u64, Ordering::Relaxed);
         }
         Ok(read)
+    }
+
+    fn set_byte_rate(&self, bytes_a_second: u64) {
+        self.byte_rate.store(bytes_a_second, Ordering::Relaxed);
     }
 
     fn available(&self, position: u64) -> u64 {

@@ -18,10 +18,14 @@ use crate::{flac, mp3_frames};
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
 
-/// How much is downloaded before it is read, and what a file is kept in parts
-/// of.
+/// How much is downloaded before it is read, if nobody says how fast it plays,
+/// and what a file is kept in parts of.
 const AHEAD: u64 = 2 * MIB;
 const BLOCK: u64 = 64 * KIB;
+
+/// How much a request brings before it ends for another place that is read in
+/// turns with its own, and how much is waited for.
+const NEAR: u64 = 256 * KIB;
 
 struct Client(Sender<DownloadEvent>);
 
@@ -186,14 +190,14 @@ fn it_ends_where_its_head_says() {
     assert_eq!(page.read(0, 9), Ok(bytes(0, 3)));
     assert_eq!(page.read(3, 9), Ok(vec![]));
     assert_eq!(page.read(30, 9), Ok(vec![]));
+    assert_eq!(page.told(), [DownloadEvent::Loading(false)]);
     // There is no more of it, whatever comes.
     server.try_write(vec![0; 9].into()).unwrap();
     assert_eq!(page.download.available(0), 3);
     page.read_all(0, 3);
-    assert_eq!(page.told(), []);
     page.download.end(true);
     drop(server);
-    assert_eq!(page.told(), [DownloadEvent::Loading(false)]);
+    assert_eq!(page.told(), []);
     assert_eq!(page.parts(), [(0, 3)]);
 }
 
@@ -252,11 +256,178 @@ fn no_more_is_downloaded_than_is_read_soon() {
     assert_eq!(page.read(3 * AHEAD, 1), Ok(vec![]));
 }
 
+#[test]
+fn what_is_left_out_is_as_well_as_read() {
+    let (page, _server) = Page::of(3 * AHEAD, Ranges::Yes, 3 * AHEAD);
+    let on = AHEAD / 4;
+    page.read_all(on, 4);
+    assert_eq!(page.download.available(0), on + AHEAD + BLOCK);
+}
+
+#[test]
+fn what_is_played_in_ten_seconds_is_downloaded() {
+    let (page, _server) = Page::of(100 * MIB, Ranges::Yes, 60 * MIB);
+    let ahead = |bytes_a_second| {
+        page.download.set_byte_rate(bytes_a_second);
+        page.download.available(0)
+    };
+    assert_eq!(ahead(AHEAD / 10), AHEAD);
+    assert_eq!(page.told(), [DownloadEvent::Loading(false)]);
+    assert_eq!(ahead(MIB), 10 * MIB);
+    // In whole parts.
+    assert_eq!(ahead(2 * MIB + 1), 20 * MIB + BLOCK);
+    assert_eq!(ahead(5 * MIB), 50 * MIB);
+    assert_eq!(ahead(u64::MAX), 50 * MIB);
+    // What is there stays there.
+    assert_eq!(ahead(0), 50 * MIB);
+    assert!(!page.told().contains(&DownloadEvent::Wanted));
+    // One that was let go of is asked for again.
+    let (page, server) = Page::of(100 * MIB, Ranges::Yes, AHEAD);
+    assert!(page.download.let_go() && server.is_closed());
+    page.told();
+    page.download.set_byte_rate(MIB);
+    let starts = DownloadEvent::Loading(true);
+    assert_eq!(page.told(), [DownloadEvent::Wanted, starts]);
+    assert_eq!(page.download.next_request(), Some(AHEAD));
+}
+
+/// Some files have all their pictures before all their sound, and both are read
+/// in turns.
+#[test]
+fn a_file_that_is_read_in_two_places() {
+    let wanted = |page: &Page| page.told().contains(&DownloadEvent::Wanted);
+    let (page, first) = Page::of(100 * MIB, Ranges::Yes, MIB);
+    page.read_all(0, MIB);
+    let far = 60 * MIB;
+    let (_, mut second) = page.jump(far, Ranges::Yes);
+    assert!(first.is_closed());
+    // What is left out between isn't another place.
+    let (found, ()) = page.waits_for(far + 100, || {
+        second.try_write(bytes(far + 4, NEAR - 5).into()).unwrap();
+    });
+    assert_eq!(found, Ok(bytes(far + 100, 4)));
+    // Nothing is left of what was there first, but the request that was sent
+    // just now goes on till it was worth it.
+    let (read, mut third) = page.waits_for(MIB, || {
+        assert!(!wanted(&page) && !second.is_closed());
+        second.try_write(bytes(far + NEAR - 1, 1).into()).unwrap();
+        assert_eq!(page.asked(), MIB);
+        let mut third = page.respond(MIB, Ranges::Yes);
+        third.try_write(bytes(MIB, 100).into()).unwrap();
+        third
+    });
+    assert_eq!(read, Ok(bytes(MIB, 4)));
+    assert!(second.is_closed());
+
+    // Though there is little at the other, too, this one goes on till it has all
+    // that it is to have.
+    page.read_all(far, NEAR - 100);
+    third
+        .try_write(bytes(MIB + 100, AHEAD - 200).into())
+        .unwrap();
+    page.read_all(far + NEAR - 100, 99);
+    assert!(!wanted(&page) && !third.is_closed());
+    page.read_all(MIB, 4);
+    third
+        .try_write(bytes(MIB + AHEAD - 100, 104).into())
+        .unwrap();
+    assert!(!wanted(&page) && !third.is_closed());
+    page.read_all(far + NEAR - 1, 1);
+    assert_eq!(page.asked(), far + NEAR);
+    assert!(third.is_closed());
+    let mut fourth = page.respond(far + NEAR, Ranges::Yes);
+    fourth
+        .try_write(bytes(far + NEAR, 2 * AHEAD).into())
+        .unwrap();
+
+    // That is there, and nothing is wanted until half of it is read at one of
+    // them.
+    let here = MIB + 4;
+    page.read_all(here, MIB - 1);
+    page.read_all(far + NEAR, AHEAD);
+    page.told();
+    assert!(!fourth.is_closed());
+    page.read_all(here + MIB - 1, 1);
+    assert_eq!(page.asked(), MIB + AHEAD + 4);
+    assert!(fourth.is_closed());
+}
+
+/// They are read on for longer than what is kept of them: nothing comes twice,
+/// nor is there a request for each piece.
+#[test]
+fn two_places_that_are_read_in_turns_come_once() {
+    let places = [0, 50 * MIB];
+    let some = 20 * MIB;
+    let (Page { download, events }, first) = Page::of(100 * MIB, Ranges::Yes, some);
+    let there = Arc::downgrade(&download);
+    let server = std::thread::spawn(move || {
+        let (mut asked, mut connection) = (Vec::new(), first);
+        // Until it is gone.
+        for event in events {
+            let Some(download) = there.upgrade() else {
+                break;
+            };
+            if event == DownloadEvent::Wanted
+                && let Some(from) = download.next_request()
+            {
+                asked.push(from);
+                let (mut server, pipe) = data_pipe::create(some as usize);
+                server.try_write(bytes(from, some).into()).unwrap();
+                download.respond(pipe, from, Ranges::Yes);
+                connection = server;
+            }
+        }
+        drop(connection);
+        asked
+    });
+    // As after it was sent somewhere.
+    download.interrupt(true);
+    download.interrupt(false);
+    let mut read_to = places;
+    while read_to[1] < places[1] + 15 * MIB {
+        for at in &mut read_to {
+            let found = read(&download, *at, 16 * KIB).unwrap();
+            assert_eq!(found, bytes(*at, found.len() as u64));
+            *at += found.len() as u64;
+        }
+    }
+    drop(download);
+    let asked = server.join().unwrap();
+    let (one, other): (Vec<u64>, Vec<u64>) = asked.iter().partition(|from| **from < places[1]);
+    for asked in [one, other] {
+        let is_after = |one: &u64, next: &u64| one + AHEAD / 2 <= *next;
+        assert!(asked.len() > 5 && asked.is_sorted_by(is_after), "{asked:?}");
+    }
+}
+
+/// There is nothing more to come where it is: the request for what it was read
+/// at before isn't kept.
+#[test]
+fn at_the_end_nothing_is_downloaded() {
+    let len = 100 * MIB;
+    let (page, _first) = Page::of(len, Ranges::Yes, 100);
+    let (_, mut second) = page.jump(len - MIB, Ranges::Yes);
+    let rest = bytes(len - MIB + 4, MIB - 4);
+    second.try_write(rest.into()).unwrap();
+    page.download.end(true);
+    drop(second);
+    let (_, third) = page.jump(10 * MIB, Ranges::Yes);
+    page.told();
+    assert!(!page.download.let_go());
+    page.download.interrupt(true);
+    page.download.interrupt(false);
+    page.read_all(len - 100, 4);
+    assert_eq!(page.told(), [DownloadEvent::Loading(false)]);
+    assert!(page.download.let_go() && third.is_closed());
+    page.read_all(len - 96, 96);
+    assert_eq!(page.told(), []);
+}
+
 /// One that is so short, or in this computer, is all waited for: whatever is
 /// read first, one request brings it.
 #[test]
 fn a_short_file_takes_one_request() {
-    for (len, local) in [(AHEAD, false), (5 * AHEAD, LOCAL)] {
+    for (len, local) in [(AHEAD, false), (5 * AHEAD, LOCAL), (25 * MIB, LOCAL)] {
         for ranges in [Ranges::Yes, Ranges::Unknown, Ranges::No] {
             let page = Page::new(Some(len), local, &Arc::new(Budget::new(MAX_KEPT)));
             let mut server = page.respond(0, ranges);
@@ -273,12 +444,18 @@ fn a_short_file_takes_one_request() {
 
 #[test]
 fn what_is_far_on_in_a_long_file_is_asked_for() {
-    for (says, jumps) in [(Ranges::Yes, Jumps::Yes), (Ranges::Unknown, Jumps::Perhaps)] {
-        let len = 10 * AHEAD;
-        let (page, mut server) = Page::of(len, says, 100);
+    for (len, local, says, jumps) in [
+        (10 * AHEAD, false, Ranges::Yes, Jumps::Yes),
+        (10 * AHEAD, false, Ranges::Unknown, Jumps::Perhaps),
+        // One in this computer, too, if it isn't kept as a whole.
+        (25 * MIB + 1, LOCAL, Ranges::Yes, Jumps::Yes),
+    ] {
+        let page = Page::new(Some(len), local, &Arc::new(Budget::new(MAX_KEPT)));
+        let mut server = page.respond(0, says);
+        server.try_write(bytes(0, 100).into()).unwrap();
         assert_eq!(page.download.can_jump(), jumps);
         // What isn't is waited for.
-        let near = 256 * KIB + 100;
+        let near = NEAR + 100;
         let (found, ()) = page.waits_for(near, || {
             server.try_write(bytes(100, near - 96).into()).unwrap();
         });
@@ -286,14 +463,16 @@ fn what_is_far_on_in_a_long_file_is_asked_for() {
 
         // From where a part that is kept begins.
         let come = near + 4;
-        let far = come + 256 * KIB + BLOCK;
-        let (from, second) = page.jump(far, Ranges::Yes);
+        let far = come + NEAR + BLOCK;
+        let (from, mut second) = page.jump(far, Ranges::Yes);
         assert_eq!(from, block_of(far));
         assert!(server.is_closed() && !second.is_closed());
         assert_eq!(page.download.can_jump(), Jumps::Yes);
         assert_eq!(page.parts(), [(0, come), (from, far + 4)]);
 
         // Back there is what was there, and what comes after it isn't.
+        let more = bytes(far + 4, from + NEAR - (far + 4));
+        second.try_write(more.into()).unwrap();
         page.read_all(0, come);
         assert_eq!(page.asked(), come);
         assert!(second.is_closed());
@@ -326,8 +505,8 @@ fn a_file_of_which_there_are_no_parts() {
     assert_eq!(found, Ok(bytes(further, 4)));
     assert!(!page.told().contains(&DownloadEvent::Wanted));
     // And what isn't there any more, from the start on.
-    assert_eq!(page.parts().len(), 1);
-    let (from, _third) = page.jump(far, Ranges::Unknown);
+    assert!(page.parts()[0].0 > MIB);
+    let (from, _third) = page.jump(MIB, Ranges::Unknown);
     assert_eq!(from, 0);
     assert!(second.is_closed());
     assert_eq!(page.download.can_jump(), Jumps::No, "that is known");
@@ -602,29 +781,81 @@ fn a_file_of_some_length_is_kept_as_a_whole() {
         // Of a longer one, what is around the place where it is read.
         let len = whole + 1;
         let page = read_through(len, says_len, &budget);
-        let from = len - 1 - 4 * MIB + BLOCK;
+        let from = whole - 2 * AHEAD;
         assert_eq!(page.parts(), [(from, len)]);
         assert_eq!(page.download.kept_from(), from);
         assert_eq!(budget.used(), 0);
     }
 }
 
-/// In the middle of it: as much before that place as after it.
+/// In the middle of it: as much before that place as after it, and its block.
 #[test]
 fn what_is_kept_is_around_where_it_is_read() {
     let (page, _server) = Page::of(100 * MIB, Ranges::Yes, 30 * MIB);
-    page.read_all(0, AHEAD);
-    page.read_all(AHEAD, AHEAD);
-    page.read_all(2 * AHEAD, AHEAD);
-    page.read_all(3 * AHEAD, AHEAD);
-    assert_eq!(page.parts(), [(3 * AHEAD, 5 * AHEAD)]);
-    // Of what is far apart, what is further from it goes first.
-    let (_, mut second) = page.jump(60 * MIB, Ranges::Yes);
-    assert_eq!(page.parts()[0].1, 5 * AHEAD);
-    second.try_write(bytes(60 * MIB + 4, AHEAD).into()).unwrap();
+    for part in 0..4 {
+        page.read_all(part * AHEAD, AHEAD);
+    }
+    let first = (3 * AHEAD - BLOCK, 5 * AHEAD);
+    assert_eq!(page.parts(), [first]);
+    // And around the place where it was before.
+    let far = 60 * MIB;
+    let (_, mut second) = page.jump(far, Ranges::Yes);
+    second.try_write(bytes(far + 4, 5 * AHEAD).into()).unwrap();
+    for part in 0..3 {
+        page.read_all(far + part * AHEAD, AHEAD);
+    }
     let parts = page.parts();
-    assert_eq!(parts[0].1, 5 * AHEAD);
-    assert_eq!(parts[1], (60 * MIB, 62 * MIB + 4));
+    let [kept, (from, to)] = parts[..] else {
+        panic!("{parts:?}");
+    };
+    assert_eq!(kept, first);
+    assert!(from <= far + 2 * AHEAD && to >= far + 4 * AHEAD - NEAR);
+    assert!(to - from <= 2 * AHEAD + BLOCK, "{from} to {to}");
+    // But not around those before that, once there is as much at a third.
+    let further = 80 * MIB;
+    let (_, mut third) = page.jump(further, Ranges::Yes);
+    let more = bytes(further + 4, 5 * AHEAD);
+    third.try_write(more.into()).unwrap();
+    for part in 0..3 {
+        page.read_all(further + part * AHEAD, AHEAD);
+    }
+    let kept = page.parts()[0];
+    assert!((from..=from + BLOCK).contains(&kept.0), "{kept:?}");
+    assert_eq!(kept.1, to);
+}
+
+/// Of three places, those that it was read at last.
+#[test]
+fn where_it_is_read_again_is_kept() {
+    let (page, _first) = Page::of(100 * MIB, Ranges::Yes, AHEAD);
+    let (_, _second) = page.jump(60 * MIB, Ranges::Yes);
+    let far = 80 * MIB;
+    let (_, mut third) = page.jump(far, Ranges::Yes);
+    // There is enough of it, so the request stays where it is.
+    page.read_all(0, 4);
+    third.try_write(bytes(far + 4, 5 * AHEAD).into()).unwrap();
+    for part in 0..3 {
+        page.read_all(far + part * AHEAD, AHEAD);
+    }
+    let parts = page.parts();
+    assert_eq!((parts[0], parts.len()), ((0, AHEAD), 2), "{parts:?}");
+}
+
+/// Whatever a second of it has: what was downloaded isn't let go of before it is
+/// read.
+#[test]
+fn a_long_file_comes_once() {
+    for bytes_a_second in [0, 299_999, 300_001, 777_777] {
+        let len = 26 * MIB;
+        let page = Page::new(Some(len), !LOCAL, &Arc::new(Budget::new(MAX_KEPT)));
+        page.download.set_byte_rate(bytes_a_second);
+        let mut server = page.respond(0, Ranges::Yes);
+        server.try_write(bytes(0, len).into()).unwrap();
+        for at in (0..len).step_by(100_003) {
+            page.read_all(at, 100_003.min(len - at));
+        }
+        assert!(!server.is_closed() && !page.told().contains(&DownloadEvent::Wanted));
+    }
 }
 
 /// Others keep what they have; one that comes when there is no room has less.
@@ -636,7 +867,7 @@ fn files_share_the_room_for_what_is_kept() {
     let third = read_through(6 * MIB, true, &budget);
     assert_eq!(first.parts(), [(0, 6 * MIB)]);
     assert_eq!(second.parts(), [(0, 6 * MIB)]);
-    assert_eq!(third.parts(), [(2 * MIB, 6 * MIB)]);
+    assert_eq!(third.parts(), [(2 * MIB - BLOCK, 6 * MIB)]);
     drop(first);
     let fourth = read_through(6 * MIB, true, &budget);
     assert_eq!(fourth.parts(), [(0, 6 * MIB)]);

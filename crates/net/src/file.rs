@@ -1,12 +1,13 @@
 //! `file:` URLs (`FileURLLoader`), and converting between them and paths.
 
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom, Take};
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 use protocol::network::{NetError, NetErrorCode, ResponseHead, ResponseTainting};
 use url::Url;
 
+use crate::http_cache::range::{ByteRange, content_range};
 use crate::mime;
 use crate::url_loader::{Body, Response};
 
@@ -14,36 +15,52 @@ use crate::url_loader::{Body, Response};
 const READ_SIZE: usize = 64 * 1024;
 
 /// The file `url` is for, opened, or the page listing the directory it is
-/// for. Its contents come as they are read.
-pub(crate) async fn load(url: Url) -> Result<Response, NetError> {
+/// for. Its contents come as they are read: those that `range` asks for (which
+/// `FileURLLoader` reads too, for a player), or all if it has none of them.
+pub(crate) async fn load(url: Url, range: Option<ByteRange>) -> Result<Response, NetError> {
     let Some(path) = file_path(url.as_str()) else {
         return Err(NetError::new(NetErrorCode::InvalidUrl, url.as_str()));
     };
     let opened = {
         let path = path.clone();
         tokio::task::spawn_blocking(move || match path.is_dir() {
-            true => directory_listing(&path).map(|page| (Body::whole(page.into()), None, true)),
-            false => std::fs::File::open(&path).map(|file| {
+            true => {
+                directory_listing(&path).map(|page| (Body::whole(page.into()), None, None, true))
+            }
+            false => std::fs::File::open(&path).and_then(|mut file| {
                 let len = len(&file);
+                let part = range.zip(len).and_then(|(range, len)| range.of(len));
+                let (start, end) = part.as_ref().map_or((0, u64::MAX), |p| (p.start, p.end));
+                if start > 0 {
+                    file.seek(SeekFrom::Start(start))?;
+                }
                 let body = Body::file(FileBody {
-                    file: Some(file),
+                    file: Some(file.take(end.saturating_sub(start))),
                     path,
                 });
-                (body, len, false)
+                Ok((body, len, part, false))
             }),
         })
         .await
     };
-    let (body, len, is_dir) = match opened {
+    let (body, len, part, is_dir) = match opened {
         Ok(Ok(opened)) => opened,
         Ok(Err(err)) => return Err(file_error(&path, &err)),
         Err(join) => return Err(NetError::new(NetErrorCode::Failed, join.to_string())),
     };
-    let len = len.map(|len| ("content-length".to_owned(), len.to_string()));
+    let mut headers = Vec::new();
+    if let Some(len) = len {
+        let part_len = part.as_ref().map(|p| p.end.saturating_sub(p.start));
+        let body_len = part_len.unwrap_or(len);
+        headers.push(("content-length".to_owned(), body_len.to_string()));
+        if let Some(part) = &part {
+            headers.push(("content-range".to_owned(), content_range(part, len)));
+        }
+    }
     Ok(Response {
         head: ResponseHead {
             url: url.into(),
-            status: 200,
+            status: if part.is_some() { 206 } else { 200 },
             status_text: String::new(),
             redirected: false,
             tainting: ResponseTainting::Basic,
@@ -53,7 +70,7 @@ pub(crate) async fn load(url: Url) -> Result<Response, NetError> {
             }
             .to_owned(),
             charset: None,
-            headers: len.into_iter().collect(),
+            headers,
             // Timed by whoever loaded it.
             timing: None,
             remote_address: None,
@@ -79,8 +96,8 @@ fn len(file: &std::fs::File) -> Option<u64> {
 /// A file's contents, read a piece at a time on a blocking thread
 /// (`FileURLLoader`'s reads into its data pipe).
 pub(crate) struct FileBody {
-    /// Until it was read to its end.
-    file: Option<std::fs::File>,
+    /// What is to be read of it, until it was read to its end.
+    file: Option<Take<std::fs::File>>,
     path: PathBuf,
 }
 

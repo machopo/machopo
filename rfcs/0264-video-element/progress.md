@@ -9,7 +9,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1a `media`：拆 MP4 的影像；兩條軌的封包照檔案裡的順序拿 | ✅ | 2026-12-24 |
-| 1b `media`：下載先準備 10 秒；快取同時留著兩個位置附近的資料 | | |
+| 1b `media`：下載先準備 10 秒；快取同時留著兩個位置附近的資料 | ✅ | 2026-12-24 |
 | 1c `media`：影像的解碼器用問的，給硬體解碼留的六件；FFmpeg 的 thread 數和色彩；行為像硬體的假解碼器。做完先 push，RFC 0265 那邊對一次 | | |
 | 1d `media`：player 播影像：影像的 thread、對時、拖曳、`loop`、改速度、解不過來的時候 | | |
 | 1e `renderer`：把畫面交給 Viz；元素要知道的事件 | | |
@@ -22,7 +22,7 @@
 
 ## 驗收
 
-指令的簡寫：**拆**是 `cargo test -p media --test it mp4_pictures`，**單元**是 `cargo test -p media --lib`。
+指令的簡寫：**拆**是 `cargo test -p media --test it mp4_pictures`，**下載**是 `cargo test -p media --test it download`，**單元**是 `cargo test -p media --lib`。
 
 | 步驟 | 項目 | 怎麼驗證 |
 | --- | --- | --- |
@@ -37,6 +37,11 @@
 | | 影像不會解的檔案整個不支援，只要聲音時照樣播；聲音不會解的只有畫面 | 拆：`what_of_a_file_can_be_played`；單元：`h264`；WebM 的在 `webm.rs` 的 `of_several_tracks_the_first_that_can_be_played_is` |
 | | 聲音是什麼要到第一包才知道時，之前的畫面不會少 | 拆：`pictures_may_come_long_before_the_first_sound` |
 | | `ffmpeg` 做的檔案；讀不到、被打斷、壞掉的檔案 | 拆：`files_of_ffmpeg`、`a_source_that_fails_is_not_taken_for_the_file`、`what_was_interrupted_is_found_all_the_same`、`one_that_is_damaged_does_no_harm` |
+| 1b | 先下載 10 秒份，最少 2 MiB、最多 50 MiB；player 在播或 `preload` 是 `auto` 時才說一秒要讀多少 | 下載：`what_is_played_in_ten_seconds_is_downloaded`；`cargo test -p media --test it its_file_is_told` |
+| | 長的檔案從頭讀到尾，每個部分只下載一次 | 下載：`a_long_file_comes_once` |
+| | 輪流讀兩個位置：附近的都留著，請求不跟著每一包換，每個部分也只下載一次 | 下載：`a_file_that_is_read_in_two_places`、`two_places_that_are_read_in_turns_come_once`、`what_is_kept_is_around_where_it_is_read`、`where_it_is_read_again_is_kept` |
+| | 檔案的結尾已經有了就不再下載，連線讓得出來 | 下載：`at_the_end_nothing_is_downloaded`、`it_ends_where_its_head_says` |
+| | 這台電腦裡的檔案：25 MiB 以下一個請求拿完，更長的只要後面那一段；`file:` 看得懂 `Range` | 下載：`a_short_file_takes_one_request`、`what_is_far_on_in_a_long_file_is_asked_for`；`cargo test -p net --test it parts_of_a_file` |
 
 ## 做過的檢查
 
@@ -50,6 +55,28 @@
   - 分段的檔案裡時間差（`trun` 的 offset）是負的時，FFmpeg 把全部的時間往後推兩張，我們從 0 開始。
   - 聲音說的時間和上一包的結尾差不到 50 ms 時當成接著它（`<audio>` 本來就這樣）。
 - **不支援的 20 個都是預期的**：HEVC、AV1、VP9、4:4:4、MPEG-4 Part 2、IAMF、加密的、壞的、沒有 `moov` 的。
-- **跳**：上面的每個檔案跳到 40 個位置，和每張畫面的開始、前一刻、後一刻（一個檔案 40 到 157 個位置）：接著來的都是從該有的 key frame 起、一直到那一張，和從頭讀的一樣。四個 WPT 檔案（`test-av-*-10kfr.mp4`）各有 3 個位置差在比對的工具自己四捨五入。
+- **跳**：上面的每個檔案跳到 40 個位置，和每張畫面的開始、前一刻、後一刻（一個檔案 40 到 157 個位置）：接著來的都是從該有的 key frame 起、一直到那一張，和從頭讀的一樣。四個 WPT 檔案（`test-av-*-10kfr.mp4`）各有 3 個位置和工具說的不一樣，是工具錯了：它把畫面開始的時間捨到整數微秒，換成 44,100 Hz 的 sample 就早了一個。
 - **沒有索引的分段檔猜多長**：30.1 秒的影片猜成 62.8 秒（開頭複雜得多），6 秒的 6.4，3 秒的 `.ismv` 5.3；只看第一段時是 332 秒。只有聲音的差 2% 到 18%。有 `mfra` 或 `sidx` 的都準。
 - mutation test：弄壞 159 個地方，抓到 158 個，剩下一個是等價的（`docs/test-gaps.md` 的「等價、不用處理的 mutation」）。過程中補了 13 個測試的檔案，也因此簡化了三處程式。
+
+**1b**
+
+- `cargo test -p media -p net`：`media` 49 個單元測試、297 個整合測試，`net` 314 和 326 個，都過。`renderer` 的 `media_player` 26 個、`browser` 的 `audio_element` 16 個也過。`download` 的測試六個一起跑、共重複 120 次，player 的新測試重複 200 次，都沒有失敗。
+- **模擬的網路**：真的 player 播一個假的伺服器給的檔案，伺服器有自己的速度和來回時間。檔案是 1080p、30 fps、65.6 MB、199 秒（平均 2.6 Mbps，開頭 20 秒約 3.5 Mbps），全部的影像放在全部的聲音前面，每一包都要換位置。播 20 秒：
+
+  | 網路（速度、來回） | 原本的請求 | 原本停下來 | 現在的請求 | 現在停下來 |
+  | --- | --- | --- | --- | --- |
+  | 3 Mbps、50 ms | 761 | 57 次，40.7 秒 | 5 | 10 次，3.3 秒 |
+  | 3 Mbps、200 ms | 762 | 78 次，144.4 秒 | 5 | 10 次，3.6 秒 |
+  | 4 Mbps、100 ms | 684 | 67 次，64.5 秒 | 5 | 沒有 |
+  | 8 Mbps、50 ms | 679 | 47 次，23.4 秒 | 5 | 沒有 |
+  | 8 Mbps、200 ms | 649 | 76 次，108.1 秒 | 5 | 沒有 |
+  | 30 Mbps、50 ms | 414 | 12 次，2.8 秒 | 5 | 沒有 |
+  | 30 Mbps、200 ms | 350 | 54 次，45.4 秒 | 5 | 沒有 |
+  | 100 Mbps、50 ms | 484 | 沒有 | 5 | 沒有 |
+
+  同樣的內容照一般的方式排（影像和聲音交錯）時都是 1 個請求，只有 3 Mbps 的停下來（10 次，2.4 秒）：網路比影片慢。播 60 秒時，現在的是 5 到 9 個請求。
+- **來回的兩個位置至少拿 256 KiB 才換**：什麼都沒有就換的話，慢的網路上一秒還是有 32 到 36 個請求。也試過 64 和 128 KiB（播 60 秒，3 Mbps、200 ms：22 個請求停 8.4 秒，11 個停 6.6 秒；256 KiB 是 9 個停 7.4 秒），差不多，用和「差多少以內就等」一樣的數字。
+- 模擬也找到一個錯：先下載的量不是 64 KiB 的整數倍時，剛下載的一塊馬上被丟掉、再要一次（一般的檔案一分鐘 10 到 12 個請求）。改成整塊整塊算。
+- **這台電腦裡的大檔案**：1.5 GB 的一段一段要，從頭讀到尾 0.25 到 0.31 秒（release，都在一個 process 裡）。
+- mutation test：弄壞 67 個地方（`media` 57 個、`net` 10 個），都抓到，其中 20 個是測試一直等不到（算抓到）。過程中補了 4 個測試，也因此簡化了一處，順便修好一個錯：檔案的結尾已經有了時，之前開的連線還留著。

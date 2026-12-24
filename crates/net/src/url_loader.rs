@@ -22,6 +22,7 @@ use crate::cors::Cors;
 use crate::cors_preflight_cache::{CorsPreflightCache, PreflightCacheKey};
 use crate::file::FileBody;
 use crate::http::{Accept, HttpBody, HttpTransport, RawResponse};
+use crate::http_cache::range::ByteRange;
 use crate::{content_encoding, data, file, mime};
 
 /// `kMaxRedirects` in Chromium's `URLRequest`.
@@ -283,7 +284,12 @@ pub(crate) async fn load(
         .and_then(|trusted| trusted.referrer.as_deref())
         .and_then(|value| Url::parse(value).ok());
     match url.scheme() {
-        "file" => return head(local(file::load(url).await)),
+        "file" => {
+            let mut headers = request.headers.iter();
+            let range = headers.find(|(name, _)| name.eq_ignore_ascii_case("range"));
+            let range = range.and_then(|(_, value)| ByteRange::parse(value));
+            return head(local(file::load(url, range).await));
+        }
         "data" => {
             let effective_referrer = current_referrer.as_ref().and_then(|source| {
                 crate::referrer::determine_referrer(source, &url, current_policy)

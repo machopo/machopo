@@ -420,6 +420,40 @@ fn as_much_is_read_ahead_as_there_is_use_for() {
     assert!(told.has_none());
 }
 
+/// So that more of it is downloaded than the least there is to be, if it plays or
+/// soon may.
+#[test]
+fn its_file_is_told_how_much_of_it_a_second_has() {
+    let threads = MediaThreads::new(1);
+    let of = |preload| {
+        let source = Slow::whole(counting(RATE, RATE * 80));
+        let (player, speaker, told) = player_of(source.clone(), &threads, preload);
+        told.until(Ready::Enough);
+        at_rest(&threads);
+        (player, speaker, source)
+    };
+    // Two bytes a frame, and what its header has.
+    let once = u64::from(RATE) * 2 + 1;
+    let (_player, _speaker, source) = of(Preload::Auto);
+    assert_eq!(source.byte_rate(), once);
+
+    let (player, speaker, source) = of(Preload::Metadata);
+    assert_eq!(source.byte_rate(), 0);
+    player.play();
+    at_rest(&threads);
+    assert_eq!(source.byte_rate(), once);
+    // The more, the faster it plays, but not less if it is slow.
+    for (rate, bytes) in [(2.0, 2 * once), (0.5, once), (1.5, 24_001)] {
+        player.set_playback_rate(rate, true);
+        // It is told as more is read.
+        for _ in 0..100 {
+            speaker.ask_when_there(RATE / 10);
+        }
+        at_rest(&threads);
+        assert_eq!(source.byte_rate(), bytes, "{rate}");
+    }
+}
+
 #[test]
 fn it_waits_for_some_sound_to_start_and_to_go_on() {
     let threads = MediaThreads::new(1);
