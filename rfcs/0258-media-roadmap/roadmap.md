@@ -32,6 +32,7 @@
   - 對時的規則：晚了丟哪些、早了等多久；分頁在背景時不解碼影像。
   - 開始之前：決定喇叭晚的要怎麼補。三個平台都量過了，看法在 [RFC 0260](../0260-audio-element/README.md) 的「之後的可能」。
   - 旋轉（MP4 的 matrix）、非正方形的 pixel、中途換大小。
+  - 做好後量一次 HTTP cache 夠不夠：它已經存得了檔案的一部分（[RFC 0263](../0263-partial-http-cache/README.md)），但是一個檔案最多留 cache 的 1/8，Windows 上是 40 MiB，約 1 分鐘的 1080p。不夠的話，要不要給影音另外一份。
 - **S**：
   - 先列出 hls.js、dash.js、Shaka Player 和 YouTube 用到的 API；YouTube 能不能播在這一份實測。
   - 每個 `SourceBuffer` 的額度（Chromium 桌面版影像約 150 MB【照記憶，沒讀原始碼】），丟哪些。
