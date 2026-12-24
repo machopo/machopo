@@ -39,10 +39,10 @@
 | 5d `media`：`.aac`（ADTS） | 完成 | 2026-12-24 |
 | 5e WPT、情境、整段的檢查 | 完成 | 2026-12-24 |
 
-**第 3 段起，Windows 和 macOS 等整份做完再一次測**（2026-12-23）。第 3 段沒有動到 `audio`、`ipc` 這些碰系統的 crate，第 4 段只把 `audio` 的重新取樣搬進 `media_base`；兩段都沒有平台專屬的程式。期間每一步照樣在 Linux 上跑 `media` 在這兩個 target 的 clippy。CI 只有 Linux，所以在那之前這兩個平台上沒有東西會抓到問題。Windows 2026-12-24 跑過了（見「第 3 到 5 段在 Windows 上」），剩 macOS。兩個平台各跑：
+**第 3 段起，Windows 和 macOS 等整份做完再一次測**（2026-12-23）。第 3 段沒有動到 `audio`、`ipc` 這些碰系統的 crate，第 4 段只把 `audio` 的重新取樣搬進 `media_base`；兩段都沒有平台專屬的程式。期間每一步照樣在 Linux 上跑 `media` 在這兩個 target 的 clippy。CI 只有 Linux，所以在那之前這兩個平台上沒有東西會抓到問題。2026-12-24 兩個平台都做完了，都正常（「第 3 到 5 段在 macOS 上」和「第 3 到 5 段在 Windows 上」）。各跑了：
 
 - `cargo test --workspace`、`python3 scripts/test.py scenarios audio`。
-- 人聽 `about:demo` 的 `<audio>`：播、拖曳、勾「Again and again」之後接回開頭有沒有空隙；用它自己的控制列播、拖進度和音量、從「⋮」換速度；「File」換成 AAC 和 Opus 各播一次，和 WAV 的聽起來一樣（FFmpeg 的解碼器在這兩個平台上第一次用在頁面裡）。
+- 人聽 `about:demo` 的 `<audio>`：播、拖曳、勾「Again and again」之後接回開頭有沒有空隙；用它自己的控制列播、拖進度和音量、從「⋮」換速度；「File」換成 AAC 和 Opus 各播一次（FFmpeg 的解碼器在這兩個平台上第一次用在頁面裡）。這兩個聽得到一點和 WAV 不同的雜音是正常的：檔案壓縮時就有。
 
 ## 驗收
 
@@ -835,7 +835,7 @@ server 說得比較少時，600 秒的固定位元率的 MP3（沒有 Xing），
 - **WPT**：`media-elements`、`html/rendering/replaced-elements`、`content-security-policy/media-src`、`fetch/range`、`fetch/orb`、`mimesniff`、`html/dom`。`reflection-embedded.html` 有 76 項從預期不過變成過（`<audio>` 的 `loop` 和 `controls` 屬性，各 38 項；`loop` 是第 3 段做的，那時沒有跑到 `html/dom`），預期改了。另外 `dir_auto-pre-N-between-Rs.html` 和 `dir_auto-pre-mixed.html` 也變成過，是 `dir=auto` 的，這一段沒有動到，沒有改它們的預期。
 - 情境 `audio`、`demo-forms`、`focus-ring`、`popup-blocker`、`permissions-policy` 過；真的視窗的 `demo-forms`、`focus-ring` 也過。真的視窗的 `audio` 會出聲，留給人聽。
 - `test.py boundary` 84 個情境和 `--explore 20` 都照預期；`test.py browser fuzz` 四個各 5 分鐘，沒有找到問題（它的 `Cargo.lock` 跟上了 `media_base`）。
-- 人聲和音樂在其他速度的聲音（第 31 條）用耳朵聽過，正常（2026-12-24，Linux，release，內建喇叭）。
+- 人聲和音樂在其他速度的聲音（第 31 條）之後用耳朵聽過，正常（2026-12-24）：Linux（release，內建喇叭），和 macOS（「第 3 到 5 段在 macOS 上」）。
 
 ### 5a FFmpeg 的解碼器；Ogg 裡的 Opus
 
@@ -898,7 +898,17 @@ server 說得比較少時，600 秒的固定位元率的 MP3（沒有 Xing），
 - **情境裡一個先後的問題**（不是瀏覽器的）：按鍵不等選單在視窗裡打開，太早到的方向鍵進了頁面，直接換了選項，選單才打開並留著。第 4 段寫情境時看過這個樣子，那時以為是選單關得慢。改成先等選單打開，和 `demo-forms` 一樣。
 - 這一段只動了 `media`，沒有動到 Browser 和 renderer 之間的東西，所以沒有跑 `test.py boundary` 和 `browser fuzz`（第 4 段做完時跑過）。
 - **用耳朵聽過**（release，真的視窗，內建喇叭）：`about:demo` 的 Sound 那一段，連同 AAC 和 Opus，正常。
-- **還沒做的**：macOS（步驟的表下面列了要跑什麼）。Windows 和用耳朵聽 AAC、Opus，之後做了（見「第 3 到 5 段在 Windows 上」）。
+- Windows 和 macOS 之後做完了（「第 3 到 5 段在 macOS 上」和「第 3 到 5 段在 Windows 上」）。
+
+### 第 3 到 5 段在 macOS 上
+
+2026-12-24，和前面同一台 MacBook Air（M4，10 個核心，macOS 26.7.3），輸出是內建喇叭。程式是 `11296e40`。
+
+- `cargo test --workspace` 9,733 個都過，跳過 3 個；整個 workspace 的 clippy、情境 `audio` 也過。
+- 聲音的測試重複跑（同時 6 份），沒有失敗：`audio` 51 個、`browser` 的 `audio_element`、`autoplay`、`audio_output` 22 個、`renderer` 的聲音和 `media_player` 39 個各 200 次，`media` 268 個 40 次。
+- **人聽過 `about:demo#audio-demo`，都正常**：播、拖曳；勾「Again and again」之後接回開頭；它自己的控制列（播、拖進度和音量、從「⋮」換速度）；「File」換成 AAC 和 Opus。
+- **人聽過人聲和音樂變速（第 31 條），正常**：自己做的一頁，請人聽的是 `<audio>` 用 0.5、0.75、1.5、2 倍播的。人聲是 macOS 的 `say` 說的中文（AAC，160 kbps），音樂是合成的撥弦加鼓（Opus，128 kbps）。沒有聽真人的錄音和真的歌曲。
+- **AAC 和 Opus 聽得到一點和 WAV 不同的雜音，是檔案壓縮時就有的**：那兩個檔案只有約 20 和 17 kbps。每個音底下的雜音，WAV 是 -92 dB，AAC 是 -17 到 -31 dB，Opus 是 -29 到 -42 dB。`media` 在這台上解出來的和 `ffmpeg` 的命令列一樣長，差最多 0.0000001（AAC）和 0.00002（Opus）。
 
 ### 第 3 到 5 段在 Windows 上
 
