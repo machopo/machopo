@@ -4587,7 +4587,8 @@ impl Painter<'_> {
     /// line), each drawn as its style says (Blink's `BoxBorderPainter`):
     /// filled bands, shaded for `inset`, `outset`, `groove` and `ridge`,
     /// two for `double`, or dashes and dots. Each side is the part of the
-    /// ring in the trapezoid between the edges and the corners' diagonals.
+    /// ring in the trapezoid between the edges and the corners' diagonals
+    /// (`side_polygons`).
     /// When the four are the same, the ring is drawn whole, with no
     /// diagonal joins for anti-aliasing to leave a pixel of what is under
     /// it through (Blink's `DrawDRRect` fast path); on a box without
@@ -4603,7 +4604,7 @@ impl Painter<'_> {
     ) {
         let [top, right, bottom, left] = sides.map(|side| side.width);
         let inner = outer.inset(top, right, bottom, left);
-        let polygons = side_polygons(outer.rect, inner.rect);
+        let polygons = side_polygons(outer.rect, &inner);
         let dsf = self.pre.device_scale_factor;
         let looks: Vec<(usize, SideLook)> = (0..4)
             .filter(|&i| sides[i].is_visible())
@@ -4658,7 +4659,7 @@ impl Painter<'_> {
                     for (from, to, color) in bands {
                         let (o, inside) = band(from, to);
                         if outer.is_rect() {
-                            let polygon = side_polygons(o.rect, inside.rect)[i].clone();
+                            let polygon = side_polygons(o.rect, &inside)[i].clone();
                             match groups.iter_mut().find(|(c, _)| *c == color) {
                                 Some((_, polygons)) => polygons.push(polygon),
                                 None => groups.push((color, vec![polygon])),
@@ -5323,17 +5324,29 @@ fn shade(color: Color, darken: bool) -> Color {
 }
 
 /// The trapezoid of each side (top, right, bottom, left) of the ring
-/// between `outer` and `inner`, split at the corners' diagonals.
-fn side_polygons(outer: RectF, inner: RectF) -> [Vec<PointF>; 4] {
+/// between `outer` and `inner`, split at the corners' diagonals: those go on
+/// through a rounded corner of `inner`, to where nothing of the ring is
+/// behind (Blink's `BoxBorderPainter::ClipBorderSidePolygon`).
+fn side_polygons(outer: RectF, inner: &RRectF) -> [Vec<PointF>; 4] {
     let (x0, y0, x1, y1) = (outer.x, outer.y, outer.right(), outer.bottom());
-    let (ix0, iy0, ix1, iy1) = (inner.x, inner.y, inner.right(), inner.bottom());
-    let p = PointF::new;
-    [
-        vec![p(x0, y0), p(x1, y0), p(ix1, iy0), p(ix0, iy0)],
-        vec![p(x1, y0), p(x1, y1), p(ix1, iy1), p(ix1, iy0)],
-        vec![p(x1, y1), p(x0, y1), p(ix0, iy1), p(ix1, iy1)],
-        vec![p(x0, y1), p(x0, y0), p(ix0, iy0), p(ix0, iy1)],
-    ]
+    let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| PointF::new(x, y));
+    let rect = inner.rect;
+    let (ix0, iy0, ix1, iy1) = (rect.x, rect.y, rect.right(), rect.bottom());
+    let inside = [(ix0, iy0), (ix1, iy0), (ix1, iy1), (ix0, iy1)];
+    let ends: [PointF; 4] = std::array::from_fn(|i| {
+        let (corner, (x, y), radii) = (corners[i], inside[i], inner.radii[i]);
+        let (dx, dy) = (x - corner.x, y - corner.y);
+        // Where the diagonal crosses the line between the curve's ends.
+        let along = dx.abs() * radii.height + dy.abs() * radii.width;
+        let t = if along > 0.0 {
+            radii.width * radii.height / along
+        } else {
+            0.0
+        };
+        PointF::new(x + dx * t, y + dy * t)
+    });
+    let side = |from: usize, to: usize| vec![corners[from], corners[to], ends[to], ends[from]];
+    [side(0, 1), side(1, 2), side(2, 3), side(3, 0)]
 }
 
 /// The ring between `outer` and `inner` as one path: `inner`

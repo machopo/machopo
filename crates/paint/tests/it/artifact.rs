@@ -1678,6 +1678,55 @@ fn rounded_backgrounds_and_borders() {
     );
 }
 
+/// The diagonal between two sides goes on through the curve inside, as far as there is
+/// anything of the border.
+#[test]
+fn the_sides_of_a_rounded_border_meet_on_its_curves() {
+    let clips = |style: &str| {
+        let artifact = paint_html(&format!(
+            "<style>html, body {{ margin: 0 }}</style>
+             <div style='width: 100px; height: 100px; box-sizing: border-box; {style}'></div>"
+        ));
+        let mut clips: Vec<Vec<(f32, f32)>> = Vec::new();
+        for item in &artifact.items {
+            match &item.op {
+                PaintOp::DrawDRRect {
+                    clip: Some(clip), ..
+                } => clips.push(clip.iter().map(|p| (p.x, p.y)).collect()),
+                op => panic!("{op:?}"),
+            }
+        }
+        clips
+    };
+    // A ring 10px wide: the curve inside is a circle around (50, 50).
+    assert_eq!(
+        clips("border: 10px solid red; border-top-color: blue; border-radius: 50%"),
+        [
+            [(0.0, 0.0), (100.0, 0.0), (70.0, 30.0), (30.0, 30.0)],
+            [(100.0, 0.0), (100.0, 100.0), (70.0, 70.0), (70.0, 30.0)],
+            [(100.0, 100.0), (0.0, 100.0), (30.0, 70.0), (70.0, 70.0)],
+            [(0.0, 100.0), (0.0, 0.0), (30.0, 30.0), (30.0, 70.0)],
+        ]
+    );
+    // The border is wider than the corner is round: that is square inside.
+    assert_eq!(
+        clips("border: 10px solid red; border-top-color: blue; border-radius: 10px")[0],
+        [(0.0, 0.0), (100.0, 0.0), (90.0, 10.0), (10.0, 10.0)]
+    );
+    // Along the edge of a side that isn't there, and as steep as the widths
+    // are: a corner 20 by 40 inside.
+    assert_eq!(
+        clips(
+            "border: solid; border-color: red green blue; border-width: 10px 20px 0 0;
+             border-radius: 0 40px 0 0 / 0 50px 0 0"
+        ),
+        [
+            [(0.0, 0.0), (100.0, 0.0), (64.0, 18.0), (0.0, 10.0)],
+            [(100.0, 0.0), (100.0, 100.0), (80.0, 100.0), (64.0, 18.0)],
+        ]
+    );
+}
+
 #[test]
 fn a_rounded_border_with_a_side_missing_is_its_sides() {
     // One color, but no left side: not the whole ring, whose left corners
