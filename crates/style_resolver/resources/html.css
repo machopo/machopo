@@ -789,6 +789,7 @@ audio::-webkit-media-controls-mute-button,
 audio::-internal-media-controls-overflow-button,
 video::-webkit-media-controls-play-button,
 video::-webkit-media-controls-mute-button,
+video::-webkit-media-controls-fullscreen-button,
 video::-internal-media-controls-overflow-button {
   appearance: none;
   flex: none;
@@ -806,6 +807,7 @@ video::-internal-media-controls-overflow-button {
 audio::-webkit-media-controls-play-button,
 audio::-internal-media-controls-overflow-button,
 video::-webkit-media-controls-play-button,
+video::-webkit-media-controls-fullscreen-button,
 video::-internal-media-controls-overflow-button {
   transition: background-color 0.25s;
 }
@@ -818,7 +820,8 @@ audio::-internal-media-controls-overflow-button:focus {
 }
 
 button[pseudo="-webkit-media-controls-play-button"]:disabled,
-button[pseudo="-webkit-media-controls-mute-button"]:disabled {
+button[pseudo="-webkit-media-controls-mute-button"]:disabled,
+button[pseudo="-webkit-media-controls-fullscreen-button"]:disabled {
   opacity: 0.3;
   background-color: rgba(32, 33, 36, 0);
   cursor: default;
@@ -1056,7 +1059,7 @@ div[pseudo="-internal-media-controls-button-panel"] > select {
 }
 
 /* The room before it is for the time, when that comes first. */
-div[pseudo="-internal-media-controls-button-panel"] > button {
+div[pseudo="-internal-media-controls-button-panel"] > button[pseudo="-webkit-media-controls-play-button"] {
   margin-left: -16px;
 }
 

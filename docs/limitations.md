@@ -246,7 +246,7 @@
 
 - `<audio>` 只播 MP3、WAV、FLAC、Ogg（裡面是 Vorbis、Opus 或 FLAC）、MP4（裡面是 AAC、MP3、Opus 或 FLAC）、WebM（裡面是 Opus 或 Vorbis）和 AAC（ADTS，`.aac`），其他的檔案當成載入失敗（`MEDIA_ERR_SRC_NOT_SUPPORTED`）。`<track>` 是沒有行為的 `HTMLElement`。
 - `<video>` 的影像只播 MP4 裡的 H.264 和 VP9，和 WebM 裡的 VP9，都要是 8 bit、4:2:0 的（VP8、AV1、HEVC 播不了），最大 4096 × 2304 個像素、一邊最多 8192；影像播不了的檔案整個當成載入失敗，不會只播聲音。只有聲音的檔案和 `<audio>` 播一樣的那些。下面 `<audio>` 的限制，`<video>` 也有。
-- `<video>` 的控制列沒有全螢幕的按鈕，點兩下影片沒有作用。沒有子母畫面、`getVideoPlaybackQuality()` 和 `requestVideoFrameCallback()`；畫面也還不能交給 `drawImage()`、`createImageBitmap()`。
+- `<video>` 沒有子母畫面、`getVideoPlaybackQuality()` 和 `requestVideoFrameCallback()`；畫面也還不能交給 `drawImage()`、`createImageBitmap()`。
 - `canPlayType()` 對 VP8、AV1，和 10 bit、4:2:2、4:4:4 的 H.264 和 VP9 回答空字串（播不了；Chrome 播得了）。
 - 分頁在背景時，靜音的 `<video>` 一律暫停，切回來再接著播；Chrome 只暫停從來沒有出過聲音的，播到一半才靜音的在背景照樣走。
 - 使用者還沒碰過網頁時的靜音 `<video>` 照 Chromium（寫 `autoplay` 的看得到才播，script 取消靜音就暫停），兩個地方不同：播完的捲回來時不再發一次 `play`；script 沒有設過 `muted` 時，拿掉 `muted` 屬性也算取消靜音，會暫停（這裡拿掉屬性就聽得到聲音，Chrome 不會）。
@@ -285,12 +285,13 @@
 - `<audio>` 的網址裡的 `#t=`（Media Fragments）沒有作用，從頭開始播。
 - `HTMLMediaElement` 沒有 `loading`（`loading=lazy` 的 `<audio>` 馬上載入）、`srcObject`、`textTracks`、`audioTracks`、`videoTracks`、`addTextTrack()`、`captureStream()`、`setSinkId()`、`mediaKeys`；CSS 沒有 `:playing`、`:paused`、`:seeking`、`:buffering`、`:stalled`、`:muted`、`:volume-locked`。
 - `<audio controls>` 的控制列照 Chrome 152（300 × 54，太窄時藏掉的順序也是），不同的地方：
-  - 「⋮」直接列出 8 種速度，沒有「下載」，所以 `controlsList` 只有 `noplaybackrate` 有作用；有了它、或長度是無限的（電台）時沒有「⋮」（Chrome 還有「下載」）。
+  - 「⋮」直接列出 8 種速度，沒有「下載」，所以 `controlsList` 只有 `noplaybackrate`（和 `<video>` 的 `nofullscreen`）有作用；有了它、或長度是無限的（電台）時沒有「⋮」（Chrome 還有「下載」）。
+  - 窄於 118 px 時先收起來的是「⋮」，不是靜音。
   - 靜音的圖示是喇叭加一個叉（Chrome 是一條斜線）；時間的文字往左約半個 pixel；選單裡的「Normal」只有英文。
   - 焦點在 `<audio>` 本身時的方向鍵、Home、End、Space 在頁面的 listener 之後才做，頁面能用 `preventDefault()` 擋掉（Chrome 在那之前就做了）。
   - 進度條上「載入好的」那一段只到播放位置後面約 10 秒份（最少 2 MiB）：machopo 只先下載那麼多。
 - `<video controls>` 的控制列也照 Chrome 152（兩排，太窄時收進「⋮」的順序也是），上面幾條一樣成立，另外：
-  - 「⋮」是下拉選單，放不下的靜音在最上面，下面是 8 種速度；沒有「下載」、「子母畫面」、投放和字幕。
+  - 「⋮」是下拉選單，放不下的全螢幕和靜音在最上面，下面是 8 種速度；沒有「下載」、「子母畫面」、投放和字幕。
   - 等資料時轉的圈是白的，在一塊深色的圓上，資料一來就不見；Chrome 的照頁面的 `color-scheme` 是黑的或白的，轉完那一圈才不見。
   - 只有聲音的檔案照樣是影片的樣子（Chrome 換成 `<audio>` 的）。
   - 點影片一定播放或暫停；在不准全螢幕的 `<iframe>` 裡，Chrome 點了沒有作用（Firefox、Safari 有）。

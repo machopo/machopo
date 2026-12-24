@@ -844,6 +844,7 @@ impl<'gc> Cx<'_, 'gc> {
                 .as_ref()
                 .map_or_else(Vec::new, |player| player.buffered()),
             has_sound: state.has_sound && state.ready != MediaReadyState::Nothing,
+            has_pictures: state.video.is_some(),
             volume: if muted { 0.0 } else { state.volume },
             playback_rate: state.playback_rate,
             width: state.size.0,
@@ -877,6 +878,20 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
+    /// `element` fills the screen from now on, or doesn't any more: a `<video>`
+    /// without `controls` has them only while it does.
+    pub(crate) fn media_fullscreen_changed(&self, element: NodeRef<'gc>) {
+        if !self.is_video(element) {
+            return;
+        }
+        if self.has_media_controls(element) {
+            self.shadow_tree_type_changed(element);
+        } else {
+            self.sync_media_controls(element);
+        }
+        self.media_controls_used(element);
+    }
+
     /// `element`, or one of its controls, has the focus now.
     pub(crate) fn media_focused(&self, element: NodeRef<'gc>) {
         if self.is_video(element) {
@@ -889,15 +904,15 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// The user clicked on `element`'s pictures: it pauses at once, or plays if no
     /// second click comes. After that it is as it was (Blink's
-    /// `MediaControlsImpl::HandleClickEvent`).
-    pub fn media_pictures_clicked(&self, element: NodeRef<'gc>) {
+    /// `MediaControlsImpl::HandleClickEvent`). Whether this was the second.
+    pub fn media_pictures_clicked(&self, element: NodeRef<'gc>) -> bool {
         self.with_media(element, |media| {
             let is_second = std::mem::take(&mut media.state.click_timer) != 0;
             if is_second {
                 if std::mem::take(&mut media.state.is_paused_by_click) {
                     media.play();
                 }
-                return;
+                return true;
             }
             if !media.state.paused {
                 media.stop_watching();
@@ -906,7 +921,8 @@ impl<'gc> Cx<'_, 'gc> {
             }
             media.state.click_timer =
                 media.start_timer(NativeAction::MediaClick, SECOND_CLICK_WITHIN, None);
-        });
+            false
+        })
     }
 
     /// `element`'s content box is `width` by `height` now: its controls show

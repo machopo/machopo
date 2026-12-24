@@ -23,7 +23,7 @@
 | 3a `poster`：載入、顯示到第一次播、大小 | ✅ | 2026-12-25 |
 | 3b 控制列的樣子：兩排、漸層，太窄時收進「⋮」；等資料時轉圈 | ✅ | 2026-12-25 |
 | 3c 播放中 2.5 秒沒有動就藏起來，連同游標；點影片播放或暫停；鍵盤 | ✅ | 2026-12-25 |
-| 3d 全螢幕：按鈕、點兩下、沒有 `controls` 時給控制列 | | |
+| 3d 全螢幕：按鈕、點兩下、沒有 `controls` 時給控制列 | ✅ | 2026-12-25 |
 | 3e WPT、情境、`about:demo`、整段的檢查 | | |
 | 4 script 拿得到畫面 | | |
 
@@ -127,6 +127,10 @@
 | | 不管指標動幾次都只有一個計時器；沒在播、沒有控制列、`<audio>` 都沒有 | 同上：`the_wait_of_a_videos_controls` |
 | | 真的指標來去、按鍵調滑桿時一樣；點影片馬上暫停，或等 300 ms 後播，點兩下和沒點一樣；頁面取消了就不算 | `cargo test -p dom_api --test it media_controls`：`the_pointer_over_a_video`、`a_key_on_a_videos_slider`、`a_click_on_a_video` |
 | | 1 秒淡出、0.25 秒回來；藏著時沒有游標 | `cargo test -p style --test it a_videos_controls_out_of_sight` |
+| 3d | 按鈕、鍵盤、「⋮」裡的那一項和點兩下影片都進出全螢幕，點兩下時播放或暫停和原本一樣；選單開再久都有用 | `cargo test -p dom_api --test it media_controls`：`a_video_that_fills_the_screen`、`the_menu_of_a_narrow_video` |
+| | 沒有畫面、外面的頁面不准、`controlslist=nofullscreen` 時不能按；已經在全螢幕時一定能離開 | `cargo test -p dom --test it media_controls`：`what_a_video_fills_the_screen_with` |
+| | 沒有 `controls` 的影片在全螢幕時有控制列，也會藏，離開或拿掉就沒有；`<audio>` 不會 | 同上：`a_video_that_fills_the_screen_has_controls`、`the_controls_of_a_video_that_fills_the_screen_hide`；`dom_api`：`a_video_without_controls_that_fills_the_screen` |
+| | 太窄時先收時間，再收全螢幕，再收靜音，寬度和 Chrome 一樣 | `cargo test -p dom --lib media_controls`、`cargo test -p dom --test it media_controls`：`what_there_is_no_room_for_over_a_video` |
 
 ## 做過的檢查
 
@@ -314,3 +318,13 @@
 - **找到的錯**（都有測試）：很短的影片設了 `loop` 時，每次重來都當成跳到別處，控制列永遠不藏；播到一半換檔案時，新的檔案停著，控制列卻還藏著。
 - **WPT**：`the-video-element/`、`media-elements/`、`the-audio-element/`、`css/CSS2/normal-flow/`、`html/rendering/replaced-elements/embedded-content/`、`the-label-element/`，271 個測試，沒有非預期的結果。
 - mutation test：弄壞 81 個地方，漏了 19 個。3 個是多餘的檢查，拿掉了；14 個補了測試，連同改過的地方重跑都抓到；剩下 2 個是等價的（`docs/test-gaps.md`）。
+
+**3d**
+
+2026-12-25，同一台。
+
+- `cargo test`：`dom` 566、`dom_api` 407、`style` 705、`style_resolver` 96，`shell` 的 `video_element` 7，全過；clippy、`cargo fmt --check` 和 `sanity.py` 的八項也是。
+- **和 Chrome 152 比**：同一頁、同樣的動作開在兩邊：按按鈕進全螢幕，點兩下離開再進去，拿掉 `controls` 之後點影片播放、再點暫停，3 秒後，最後由網頁離開。每一步的截圖，和 `document.fullscreenElement`、有沒有在播、收到的事件都一樣。不准全螢幕的 `<iframe>`、`controlslist=nofullscreen`、寬 1,500 px 的也比過截圖。
+- **時間估得寬了 1 px**：比 26 種寬度時發現，`0:00` 在 Chrome 估成 27 px，這裡是 28 px，所以剛好在那 1 px 的寬度藏得比 Chrome 早（`<audio>` 也是）。照 Chromium 的數字改了（冒號 3 px，斜線和空格一共 9 px），`<video>` 的 26 種和 Chrome 都一樣。窄於 118 px 的 `<audio>` 還是不同：Chrome 第一次排的時候把還沒顯示的按鈕當成 48 px，所以先收靜音。
+- **WPT**：`fullscreen/`、`css/selectors/` 和 3c 那幾個目錄，485 個測試，沒有退步。
+- mutation test：弄壞 70 個地方，漏了 12 個。1 個是多餘的檢查，拿掉了；10 個補了測試，重跑都抓到；剩下 1 個是等價的（`docs/test-gaps.md`）。

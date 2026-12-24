@@ -67,8 +67,12 @@ fn part<'gc>(cx: &Cx<'_, 'gc>, element: NodeRef<'gc>, id: &str) -> NodeRef<'gc> 
 fn parts(page: &mut Page) -> String {
     page.on(|cx, element| {
         let has = |part, name| cx.attribute_value(part, name).is_some();
-        PARTS
+        let (menu, others) = PARTS.split_last().unwrap();
+        let fullscreen = cx.is_video(element).then_some(&FULLSCREEN);
+        others
             .iter()
+            .chain(fullscreen)
+            .chain([menu])
             .map(|id| (part(cx, element, id), id))
             .filter(|&(part, _)| !has(part, "hidden"))
             .map(|(part, id)| {
@@ -90,6 +94,8 @@ fn parts(page: &mut Page) -> String {
 }
 
 const ALL: &str = "play current-time time-remaining timeline volume volume-slider mute overflow";
+const ALL_OVER_VIDEO: &str =
+    "play current-time time-remaining timeline volume volume-slider mute fullscreen overflow";
 
 /// The times shown.
 fn times(page: &mut Page) -> String {
@@ -440,9 +446,9 @@ fn what_there_is_no_room_for() {
     let (mut page, ..) = loaded(&[]);
     for (width, shown) in [
         (300.0, ALL),
-        (180.0, ALL),
+        (179.0, ALL),
         (
-            179.0,
+            178.0,
             "play current-time timeline volume volume-slider mute overflow",
         ),
         (120.0, "play timeline volume volume-slider mute overflow"),
@@ -584,6 +590,7 @@ const ROW: &str = "-internal-media-controls-button-panel";
 const LOADING: &str = "-internal-media-controls-loading-panel";
 const TIMELINE: &str = PARTS[3];
 const MUTE: &str = PARTS[6];
+const FULLSCREEN: &str = "-webkit-media-controls-fullscreen-button";
 const MENU: &str = PARTS[7];
 
 /// Whether the part `id` has the attribute `name`.
@@ -624,7 +631,7 @@ fn a_videos_tree() {
                 .map(|id| id.to_str().into_owned())
         })
     };
-    for id in [PARTS[0], PARTS[1], PARTS[2], PARTS[4], MENU] {
+    for id in [PARTS[0], PARTS[1], PARTS[2], PARTS[4], FULLSCREEN, MENU] {
         assert_eq!(of(&mut page, id).as_deref(), Some(ROW), "{id}");
     }
     for id in [ROW, TIMELINE] {
@@ -641,6 +648,7 @@ fn a_videos_tree() {
             (MediaControl::Timeline, TIMELINE),
             (MediaControl::Volume, PARTS[5]),
             (MediaControl::Mute, MUTE),
+            (MediaControl::Fullscreen, FULLSCREEN),
             (MediaControl::Menu, MENU),
         ] {
             let node = part(cx, element, id);
@@ -685,7 +693,7 @@ fn a_video_from_nothing_to_enough() {
     };
     assert_eq!(
         parts(&mut page),
-        "(play) current-time (timeline) volume (mute) (overflow)"
+        "(play) current-time (timeline) volume (mute) (fullscreen) (overflow)"
     );
     assert_eq!(class(&mut page).as_deref(), Some("use-default-poster"));
     // Its poster is to be seen, not the controls' background.
@@ -702,10 +710,10 @@ fn a_video_from_nothing_to_enough() {
     let (player, _) = page.player();
     assert_eq!(
         parts(&mut page),
-        "play current-time timeline volume (mute) overflow"
+        "play current-time timeline volume (mute) (fullscreen) overflow"
     );
     known(&mut page, player, true);
-    assert_eq!(parts(&mut page), ALL);
+    assert_eq!(parts(&mut page), ALL_OVER_VIDEO);
     assert_eq!(class(&mut page).as_deref(), Some("sizing-large"));
     resize(&mut page, 1440.0, 200.0);
     assert_eq!(class(&mut page), None);
@@ -714,7 +722,7 @@ fn a_video_from_nothing_to_enough() {
     page.player();
     assert_eq!(
         parts(&mut page),
-        "play current-time timeline volume (mute) overflow"
+        "play current-time timeline volume (mute) (fullscreen) overflow"
     );
 }
 
@@ -724,13 +732,15 @@ fn a_silent_video() {
     let (mut page, _) = loaded_video(false);
     assert_eq!(
         parts(&mut page),
-        "play current-time time-remaining timeline volume (mute) overflow"
+        "play current-time time-remaining timeline volume (mute) fullscreen overflow"
     );
     resize(&mut page, 130.0, 200.0);
     assert_eq!(parts(&mut page), "play timeline (mute) overflow");
-    assert_eq!(menu(&mut page), SPEEDS);
+    assert_eq!(menu(&mut page), format!("Fullscreen | {SPEEDS}"));
     // Nor is there a menu for that.
-    page.on(|cx, element| cx.set_attribute(element, "controlslist", "noplaybackrate"));
+    page.on(|cx, element| {
+        cx.set_attribute(element, "controlslist", "noplaybackrate nofullscreen");
+    });
     resize(&mut page, 121.0, 200.0);
     assert!(!parts(&mut page).contains("overflow"));
 }
@@ -768,24 +778,24 @@ fn what_turns_while_a_video_waits() {
 #[test]
 fn what_there_is_no_room_for_over_a_video() {
     let (mut page, _) = loaded_video(true);
-    for (width, shown) in [
-        (300.0, ALL),
-        (234.0, ALL),
+    for (width, first, last) in [
         (
-            233.0,
-            "play current-time timeline volume volume-slider mute overflow",
+            281.0,
+            "play current-time time-remaining timeline volume",
+            " fullscreen",
         ),
-        (
-            186.0,
-            "play current-time timeline volume volume-slider mute overflow",
-        ),
-        (185.0, "play timeline volume volume-slider mute overflow"),
-        (150.0, "play timeline volume volume-slider mute overflow"),
-        (149.0, "play timeline volume-slider mute overflow"),
-        (122.0, "play timeline volume-slider mute overflow"),
-        (121.0, "timeline volume-slider mute overflow"),
+        (280.0, "play current-time timeline volume", " fullscreen"),
+        (233.0, "play current-time timeline volume", " fullscreen"),
+        (232.0, "play timeline volume", " fullscreen"),
+        (197.0, "play timeline volume", " fullscreen"),
+        (196.0, "play timeline volume", ""),
+        (170.0, "play timeline volume", ""),
+        (169.0, "play timeline", ""),
+        (122.0, "play timeline", ""),
+        (121.0, "timeline", ""),
     ] {
         resize(&mut page, width, 200.0);
+        let shown = format!("{first} volume-slider mute{last} overflow");
         assert_eq!(parts(&mut page), shown, "{width}");
     }
     // The row of buttons goes before the timeline, which may be there alone.
@@ -811,7 +821,20 @@ fn what_there_is_no_room_for_over_a_video() {
 fn the_menu_of_a_narrow_video() {
     let (mut page, _) = loaded_video(true);
     assert_eq!(menu(&mut page), SPEEDS);
+    resize(&mut page, 190.0, 200.0);
+    assert_eq!(menu(&mut page), format!("Fullscreen | {SPEEDS}"));
     resize(&mut page, 140.0, 200.0);
+    assert_eq!(menu(&mut page), format!("Fullscreen Mute | {SPEEDS}"));
+    page.on(|cx, element| {
+        let menu = part(cx, element, MENU);
+        let first = cx.first_child(menu).unwrap();
+        assert!(cx.is_media_menu_button(menu, first));
+        cx.select_only(menu, Some(first));
+        assert_eq!(cx.media_menu_choice(menu), Some(MediaMenuItem::Fullscreen));
+        cx.sync_media_controls(element);
+    });
+    assert_eq!(menu(&mut page), format!("Fullscreen Mute | {SPEEDS}"));
+    page.on(|cx, element| cx.set_attribute(element, "controlslist", "nofullscreen"));
     assert_eq!(menu(&mut page), format!("Mute | {SPEEDS}"));
     // With another label, but the same as it was.
     page.on(|cx, element| {
@@ -843,14 +866,31 @@ fn the_menu_of_a_narrow_video() {
     assert_eq!(menu(&mut page), format!("Mute | {twice}"));
     // Without speeds there is room for it here, where the menu was; narrower,
     // it is all that the menu has.
-    page.on(|cx, element| cx.set_attribute(element, "controlslist", "noplaybackrate"));
+    page.on(|cx, element| {
+        cx.set_attribute(element, "controlslist", "noplaybackrate nofullscreen");
+    });
     assert_eq!(menu(&mut page), "");
     assert_eq!(parts(&mut page), "play timeline volume volume-slider mute");
     resize(&mut page, 121.0, 200.0);
     assert_eq!(menu(&mut page), "Mute");
     assert_eq!(parts(&mut page), "timeline volume-slider mute overflow");
     page.on(|cx, element| cx.remove_attribute(element, "controlslist"));
-    assert_eq!(menu(&mut page), format!("Mute | {twice}"));
+    assert_eq!(menu(&mut page), format!("Fullscreen Mute | {twice}"));
+    page.on(|cx, element| cx.set_attribute(element, "controlslist", "noplaybackrate"));
+    assert_eq!(menu(&mut page), "Fullscreen Mute");
+    page.on(|cx, element| cx.remove_attribute(element, "controlslist"));
+    assert_eq!(menu(&mut page), format!("Fullscreen Mute | {twice}"));
+    // It is there for the one button that has no room.
+    page.on(|cx, element| {
+        cx.set_attribute(element, "controlslist", "noplaybackrate");
+        cx.set_media_muted(element, true);
+    });
+    resize(&mut page, 169.0, 200.0);
+    assert_eq!(menu(&mut page), "Fullscreen Unmute");
+    assert_eq!(
+        parts(&mut page),
+        "play timeline volume-slider mute overflow"
+    );
 }
 
 /// What the user chooses from stays where it is till it is chosen.
@@ -865,7 +905,136 @@ fn an_open_menu_keeps_what_it_has() {
     assert_eq!(menu(&mut page), SPEEDS);
     open(&mut page, false);
     resize(&mut page, 140.0, 200.0);
-    assert_eq!(menu(&mut page), format!("Mute | {SPEEDS}"));
+    assert_eq!(menu(&mut page), format!("Fullscreen Mute | {SPEEDS}"));
+}
+
+/// Whether its button is there to be pressed, and is to leave.
+fn fullscreen(page: &mut Page) -> (bool, bool) {
+    let leaves = page.on(|cx, element| {
+        let icon = cx.first_child(part(cx, element, FULLSCREEN)).unwrap();
+        let path = cx.attribute_value(cx.first_child(icon).unwrap(), "d");
+        path.unwrap().borrow().to_str().starts_with("M8 5h2v5")
+    });
+    (!has(page, FULLSCREEN, "disabled"), leaves)
+}
+
+fn fill_screen(page: &mut Page, fills: bool) {
+    page.on(|cx, element| {
+        let document = cx.document_of(element);
+        if fills {
+            assert!(cx.enter_fullscreen_element(document, element));
+        } else {
+            assert!(cx.exit_fullscreen_element(document, element));
+        }
+    });
+}
+
+/// It needs pictures, and to be let: by the page around, and by `controlslist`.
+#[test]
+fn what_a_video_fills_the_screen_with() {
+    let (may, may_not) = ((true, false), (false, false));
+    let (mut page, _) = loaded_video(true);
+    assert_eq!(fullscreen(&mut page), may);
+    page.on(|cx, element| cx.set_attribute(element, "controlslist", "nodownload NoFullscreen"));
+    assert_eq!(fullscreen(&mut page), may_not);
+    // It is to leave with, however it came there.
+    fill_screen(&mut page, true);
+    assert_eq!(fullscreen(&mut page), (true, true));
+    fill_screen(&mut page, false);
+    assert_eq!(fullscreen(&mut page), may_not);
+    page.on(|cx, element| cx.remove_attribute(element, "controlslist"));
+    assert_eq!(fullscreen(&mut page), may);
+    // Another file: not known yet, and then nothing but sound.
+    page.on(|cx, element| cx.set_attribute(element, "src", "b.mp4"));
+    let (player, _) = page.player();
+    assert_eq!(fullscreen(&mut page), may_not);
+    page.all_there(player, 8.0);
+    assert_eq!(fullscreen(&mut page), may_not);
+
+    let mut page = video(&[("src", "a.mp4")]);
+    page.on(|cx, element| {
+        let origin = url::Url::parse("https://example.test/").unwrap().origin();
+        let policy = site::PermissionsPolicy::create_from_parent(
+            None,
+            &[],
+            site::permissions_policy::parse_header_value("fullscreen=()", &origin),
+            origin,
+        );
+        cx.set_document_permissions_policy(cx.document_of(element), policy);
+    });
+    let (player, _) = page.player();
+    known(&mut page, player, true);
+    assert_eq!(fullscreen(&mut page), may_not);
+}
+
+/// As narrow as that it says so in the menu.
+#[test]
+fn the_menu_of_a_narrow_screen() {
+    let (mut page, _) = loaded_video(true);
+    resize(&mut page, 190.0, 200.0);
+    fill_screen(&mut page, true);
+    assert_eq!(menu(&mut page), format!("Exit fullscreen | {SPEEDS}"));
+    fill_screen(&mut page, false);
+    assert_eq!(menu(&mut page), format!("Fullscreen | {SPEEDS}"));
+}
+
+/// Without `controls` it has them only while it fills the screen, but for an `<audio>`.
+#[test]
+fn a_video_that_fills_the_screen_has_controls() {
+    let mut page = page_with("video", &[("src", "a.mp4")]);
+    in_document(&mut page);
+    let has_them = |page: &mut Page| {
+        page.dom.mutate(|cx| cx.create_scheduled_shadow_trees());
+        page.on(|cx, element| {
+            let made = cx
+                .user_agent_shadow_root(element)
+                .and_then(|root| cx.first_child(root));
+            let shown = made.is_some_and(|made| cx.attribute_value(made, "hidden").is_none());
+            assert_eq!(cx.has_media_controls(element), shown);
+            shown
+        })
+    };
+    let (player, _) = page.player();
+    known(&mut page, player, true);
+    assert!(!has_them(&mut page));
+    fill_screen(&mut page, true);
+    assert!(has_them(&mut page));
+    assert_eq!(fullscreen(&mut page), (true, true));
+    fill_screen(&mut page, false);
+    assert!(!has_them(&mut page));
+    // What it shows is as it is now, not as it was then.
+    page.on(|cx, element| cx.set_media_muted(element, true));
+    fill_screen(&mut page, true);
+    assert!(has_them(&mut page));
+    assert!(icons(&mut page).1);
+    // Taken out it leaves too.
+    page.on(|cx, element| cx.remove(element));
+    assert!(!has_them(&mut page));
+
+    let mut page = crate::media::page(&[]);
+    in_document(&mut page);
+    fill_screen(&mut page, true);
+    assert!(!page.on(|cx, element| cx.has_media_controls(element)));
+}
+
+/// They wait from there on, whether the user moved or not.
+#[test]
+fn the_controls_of_a_video_that_fills_the_screen_hide() {
+    let mut page = page_with("video", &[("src", "a.mp4")]);
+    in_document(&mut page);
+    let (player, _) = page.player();
+    known(&mut page, player, true);
+    page.ready(player, MediaReadyState::EnoughData);
+    page.on(|cx, element| cx.toggle_media(element));
+    page.tasks();
+    let started = timers(&mut page);
+    fill_screen(&mut page, true);
+    page.dom.mutate(|cx| cx.create_scheduled_shadow_trees());
+    assert!(!hidden(&mut page));
+    assert_eq!(started.take().len(), 1);
+    let later = now(&mut page) + 2500.0;
+    due(&mut page, dom::NativeAction::MediaIdle, later);
+    assert!(hidden(&mut page));
 }
 
 /// An `<audio>`'s has no more room in its menu than beside it.
@@ -876,6 +1045,30 @@ fn the_menu_of_a_narrow_audio() {
     assert_eq!(menu(&mut page), SPEEDS);
     page.on(|cx, element| cx.set_attribute(element, "controlslist", "noplaybackrate"));
     assert!(!parts(&mut page).contains("overflow"));
+    // Nor is it anything to fill a screen with, though its page may have it do so.
+    page.on(|cx, element| {
+        cx.remove_attribute(element, "controlslist");
+        cx.enter_fullscreen_element(cx.document_of(element), element);
+        cx.sync_media_controls(element);
+        assert!(
+            cx.media_control_of(element, MediaControl::Fullscreen)
+                .is_none()
+        );
+        let buttons = |around| {
+            std::iter::successors(cx.first_child(around), |&at| cx.next_sibling(at))
+                .filter(|&at| {
+                    cx.shadow_pseudo_id(at)
+                        .is_some_and(|id| id.to_str().ends_with("button"))
+                })
+                .count()
+        };
+        assert_eq!(
+            buttons(part(cx, element, PANEL)),
+            2,
+            "to play, and the menu"
+        );
+    });
+    assert_eq!(menu(&mut page), SPEEDS);
 }
 
 /// Whether its controls are out of sight.
@@ -1271,7 +1464,9 @@ fn the_focus_brings_a_videos_controls() {
 #[test]
 fn a_click_on_the_pictures() {
     let (mut page, _) = loaded_video(true);
-    let click = |page: &mut Page| page.on(|cx, element| cx.media_pictures_clicked(element));
+    let click_is_second =
+        |page: &mut Page| page.on(|cx, element| cx.media_pictures_clicked(element));
+    let click = |page: &mut Page| assert!(!click_is_second(page));
     let wait = |page: &mut Page| due(page, dom::NativeAction::MediaClick, 0.0);
     let paused = |page: &mut Page| page.on(|cx, element| cx.media_paused(element));
     click(&mut page);
@@ -1286,13 +1481,13 @@ fn a_click_on_the_pictures() {
     assert!(paused(&mut page));
     // Two while it is paused, and two while it plays.
     click(&mut page);
-    click(&mut page);
+    assert!(click_is_second(&mut page));
     wait(&mut page);
     assert!(paused(&mut page));
     page.on(|cx, element| cx.toggle_media(element));
     click(&mut page);
     assert!(paused(&mut page));
-    click(&mut page);
+    assert!(click_is_second(&mut page));
     assert!(!paused(&mut page));
     wait(&mut page);
     assert!(!paused(&mut page));

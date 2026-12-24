@@ -30,6 +30,7 @@ const TIMELINE: &str = "-webkit-media-controls-timeline";
 const VOLUME_CONTAINER: &str = "-webkit-media-controls-volume-control-container";
 const VOLUME: &str = "-webkit-media-controls-volume-slider";
 const MUTE: &str = "-webkit-media-controls-mute-button";
+const FULLSCREEN: &str = "-webkit-media-controls-fullscreen-button";
 const MENU: &str = "-internal-media-controls-overflow-button";
 const ICON: &str = "-internal-media-controls-icon";
 
@@ -44,6 +45,12 @@ const SOUND_ICON: &str = "M3 9h4l5-5v16l-5-5H3z\
 const MUTED_ICON: &str = "M3 9h4l5-5v16l-5-5H3z\
     M15 9.2l1.2-1.2 2.8 2.8 2.8-2.8 1.2 1.2-2.8 2.8 2.8 2.8-1.2 1.2-2.8-2.8-2.8 2.8-1.2-1.2 2.8-2.8z";
 
+/// The corners of a square: around it, and within.
+const FULLSCREEN_ICON: &str =
+    "M5 5h5v2H7v3H5zM14 5h5v5h-2V7h-3zM5 14h2v3h3v2H5zM17 14h2v5h-5v-2h3z";
+const EXIT_FULLSCREEN_ICON: &str =
+    "M8 5h2v5H5V8h3zM14 5h2v3h3v2h-5zM5 14h5v5H8v-3H5zM14 14h5v2h-3v3h-2z";
+
 /// The speeds to choose from, as Chrome has them.
 const SPEEDS: [(f64, &str); 8] = [
     (0.25, "0.25"),
@@ -56,7 +63,8 @@ const SPEEDS: [(f64, &str); 8] = [
     (2.0, "2"),
 ];
 
-/// The value of the menu's option that is the button of the sound.
+/// The values of the menu's options that are buttons.
+const FULLSCREEN_VALUE: &str = "fullscreen";
 const MUTE_VALUE: &str = "mute";
 
 /// How large the controls are, in px, as the UA stylesheet has them.
@@ -66,20 +74,24 @@ struct Sizes {
     padding: f64,
     /// A button's sides, and how high a `<video>`'s row is.
     button: f64,
+    has_fullscreen: bool,
 }
 
 const AUDIO_SIZES: Sizes = Sizes {
     padding: 20.0,
     button: 32.0,
+    has_fullscreen: false,
 };
 const VIDEO_SIZES: Sizes = Sizes {
     padding: 26.0,
     button: 48.0,
+    has_fullscreen: true,
 };
 /// A `<video>`'s that is as wide as `LARGE_WIDTH` (Blink's `sizing-large`).
 const LARGE_VIDEO_SIZES: Sizes = Sizes {
     padding: 26.0,
     button: 64.0,
+    has_fullscreen: true,
 };
 const LARGE_WIDTH: f64 = 1441.0;
 /// How high a `<video>`'s timeline is, with what is below it.
@@ -92,6 +104,7 @@ pub enum MediaControl {
     Timeline,
     Volume,
     Mute,
+    Fullscreen,
     Menu,
 }
 
@@ -100,8 +113,16 @@ pub enum MediaControl {
 pub enum MediaMenuItem {
     /// How fast it plays.
     Speed(f64),
-    /// The button of the sound, for which there was no room.
+    /// The buttons for which there was no room.
+    Fullscreen,
     Mute,
+}
+
+impl MediaMenuItem {
+    /// It does something, and isn't what stays chosen.
+    fn is_button(self) -> bool {
+        !matches!(self, Self::Speed(_))
+    }
 }
 
 /// What the controls show of their element.
@@ -114,6 +135,7 @@ pub(crate) struct Shown {
     pub(crate) duration: f64,
     pub(crate) buffered: Vec<(f64, f64)>,
     pub(crate) has_sound: bool,
+    pub(crate) has_pictures: bool,
     /// 0 while it is muted.
     pub(crate) volume: f64,
     pub(crate) playback_rate: f64,
@@ -139,46 +161,64 @@ impl Shown {
 struct Fits {
     play: bool,
     mute: bool,
+    fullscreen: bool,
     current_time: bool,
     duration: bool,
     menu: bool,
 }
 
+/// Which buttons go into the menu without room of their own.
+#[derive(Debug, Clone, Copy)]
+struct InMenu {
+    mute: bool,
+    fullscreen: bool,
+}
+
 /// What fits in `width`, in the order Chrome keeps them. The menu takes the place
-/// of the last that would: it is there for the `speed`s, or if `mute` goes there
-/// without room of its own (Blink's `UpdateOverflowMenuWanted`).
+/// of the last that would: it is there for the `speed`s, or if one of `in_menu`
+/// goes there (Blink's `UpdateOverflowMenuWanted`).
 fn what_fits(
     sizes: Sizes,
     width: f64,
     current_time: &str,
     duration: Option<&str>,
     speed: bool,
-    mute_in_menu: bool,
+    in_menu: InMenu,
 ) -> Fits {
-    let mut room = width - sizes.padding;
-    let mut fit = 0_u8;
     let parts = [
         Some(sizes.button),
         Some(sizes.button),
+        sizes.has_fullscreen.then_some(sizes.button),
         Some(text_width(current_time)),
         duration.map(text_width),
     ];
-    for part in parts.into_iter().flatten() {
+    let mut room = width - sizes.padding;
+    let mut fits = [false; 5];
+    for (part, fits) in parts.into_iter().zip(&mut fits) {
+        let Some(part) = part else {
+            continue;
+        };
         if part > room {
             break;
         }
         room -= part;
-        fit = fit.saturating_add(1);
+        *fits = true;
     }
-    let menu = speed || (mute_in_menu && fit < 2);
-    if menu && room < sizes.button {
-        fit = fit.saturating_sub(1);
+    let [_, mute, fullscreen, ..] = fits;
+    let menu = speed || (in_menu.mute && !mute) || (in_menu.fullscreen && !fullscreen);
+    if menu
+        && room < sizes.button
+        && let Some(last) = fits.iter_mut().rfind(|fits| **fits)
+    {
+        *last = false;
     }
+    let [play, mute, fullscreen, current_time, duration] = fits;
     Fits {
-        play: fit > 0,
-        mute: fit > 1,
-        current_time: fit > 2,
-        duration: fit > 3,
+        play,
+        mute,
+        fullscreen,
+        current_time,
+        duration,
         menu,
     }
 }
@@ -187,7 +227,12 @@ fn what_fits(
 /// is: Blink's estimate, so that nothing needs to be laid out to be hidden.
 fn text_width(text: &str) -> f64 {
     text.chars()
-        .map(|c| if c.is_ascii_digit() { 8.0 } else { 4.0 })
+        .map(|c| match c {
+            '0'..='9' => 8.0,
+            ':' => 3.0,
+            '/' => 5.0,
+            _ => 4.0,
+        })
         .sum()
 }
 
@@ -235,12 +280,14 @@ fn timeline_segments(shown: &Shown) -> String {
 
 impl<'gc> Cx<'_, 'gc> {
     /// Whether `element` is a media element with controls to work (Blink's
-    /// `ShouldShowControls`).
+    /// `ShouldShowControls`): a `<video>` that fills the screen has them
+    /// anyway, since nothing else of its page is there to work it.
     pub fn has_media_controls(&self, element: NodeRef<'gc>) -> bool {
         self.is_media(element)
-            && self
+            && (self
                 .attribute_value_by_id(element, names::local::CONTROLS)
                 .is_some()
+                || (self.is_fullscreen(element) && self.is_video(element)))
     }
 
     /// Which control of which media element `node` is, if it is one.
@@ -251,6 +298,7 @@ impl<'gc> Cx<'_, 'gc> {
             TIMELINE => MediaControl::Timeline,
             VOLUME => MediaControl::Volume,
             MUTE => MediaControl::Mute,
+            FULLSCREEN => MediaControl::Fullscreen,
             MENU => MediaControl::Menu,
             _ => return None,
         };
@@ -274,6 +322,7 @@ impl<'gc> Cx<'_, 'gc> {
             MediaControl::Timeline => parts.timeline,
             MediaControl::Volume => parts.volume,
             MediaControl::Mute => parts.mute,
+            MediaControl::Fullscreen => parts.over_video?.fullscreen,
             MediaControl::Menu => parts.menu,
         })
     }
@@ -335,13 +384,16 @@ impl<'gc> Cx<'_, 'gc> {
     pub fn is_media_menu_button(&self, menu: NodeRef<'gc>, option: NodeRef<'gc>) -> bool {
         self.media_control(menu)
             .is_some_and(|(_, control)| control == MediaControl::Menu)
-            && self.media_menu_item(option) == Some(MediaMenuItem::Mute)
+            && self
+                .media_menu_item(option)
+                .is_some_and(MediaMenuItem::is_button)
     }
 
     fn media_menu_item(&self, option: NodeRef<'gc>) -> Option<MediaMenuItem> {
         let value = self.attribute_value_by_id(option, names::local::VALUE)?;
         let value = value.borrow();
         match &*value.to_str() {
+            FULLSCREEN_VALUE => Some(MediaMenuItem::Fullscreen),
             MUTE_VALUE => Some(MediaMenuItem::Mute),
             rate => rate.parse().ok().map(MediaMenuItem::Speed),
         }
@@ -422,6 +474,9 @@ impl<'gc> Cx<'_, 'gc> {
         append(volume, slider(VOLUME, "1"));
         append(volume, button(MUTE));
         append(row, volume);
+        if is_video {
+            append(row, button(FULLSCREEN));
+        }
         append(row, element("select", MENU));
 
         let enclosure = element("div", ENCLOSURE);
@@ -448,6 +503,7 @@ impl<'gc> Cx<'_, 'gc> {
                 loading: self.next_sibling(enclosure)?,
                 row,
                 timeline: self.next_sibling(row)?,
+                fullscreen: self.previous_sibling(self.last_child(row)?)?,
             })
         } else {
             None
@@ -461,7 +517,7 @@ impl<'gc> Cx<'_, 'gc> {
         // Or what is there instead.
         let timeline = parts.next()?;
         let volume_container = parts.next()?;
-        let menu = parts.next()?;
+        let menu = parts.last()?;
         let volume = self.first_child(volume_container)?;
         Some(Parts {
             controls,
@@ -478,7 +534,7 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// Makes `element`'s controls show what it is now, if it has any.
-    pub(crate) fn sync_media_controls(&self, element: NodeRef<'gc>) {
+    pub fn sync_media_controls(&self, element: NodeRef<'gc>) {
         let Some(parts) = self.media_controls_parts(element) else {
             return;
         };
@@ -513,13 +569,19 @@ impl<'gc> Cx<'_, 'gc> {
             None => AUDIO_SIZES,
             Some(video) => self.sync_over_video(element, video, parts.controls, &shown),
         };
+        let is_fullscreen = self.is_fullscreen(element);
+        let may_fill_screen =
+            parts.over_video.is_some() && (is_fullscreen || self.may_fill_screen(element, &shown));
         let fits = what_fits(
             sizes,
             shown.width,
             &current_time,
             duration.as_deref(),
             speed,
-            parts.over_video.is_some() && shown.has_sound,
+            InMenu {
+                mute: parts.over_video.is_some() && shown.has_sound,
+                fullscreen: may_fill_screen,
+            },
         );
         flag(parts.play, "hidden", !fits.play);
         flag(parts.current_time, "hidden", !fits.current_time);
@@ -536,6 +598,18 @@ impl<'gc> Cx<'_, 'gc> {
         flag(parts.volume_container, "hidden", !fits.mute);
         flag(parts.volume, "hidden", !shown.has_sound);
         flag(parts.menu, "hidden", !fits.menu);
+        if let Some(video) = &parts.over_video {
+            flag(video.fullscreen, "disabled", !may_fill_screen);
+            flag(video.fullscreen, "hidden", !fits.fullscreen);
+            self.set_icon(
+                video.fullscreen,
+                if is_fullscreen {
+                    EXIT_FULLSCREEN_ICON
+                } else {
+                    FULLSCREEN_ICON
+                },
+            );
+        }
 
         self.set_icon(
             parts.play,
@@ -576,14 +650,33 @@ impl<'gc> Cx<'_, 'gc> {
             &format!("0 100%, {volume}% 100%"),
         );
 
-        let mute = (parts.over_video.is_some() && shown.has_sound && !fits.mute).then_some(
-            if shown.volume == 0.0 {
-                "Unmute"
-            } else {
-                "Mute"
-            },
-        );
-        self.sync_media_menu(parts.menu, mute, speed, shown.playback_rate);
+        let fullscreen = if is_fullscreen {
+            "Exit fullscreen"
+        } else {
+            "Fullscreen"
+        };
+        let mute = if shown.volume == 0.0 {
+            "Unmute"
+        } else {
+            "Mute"
+        };
+        let has_mute = parts.over_video.is_some() && shown.has_sound && !fits.mute;
+        let buttons = [
+            (may_fill_screen && !fits.fullscreen).then_some((FULLSCREEN_VALUE, fullscreen)),
+            has_mute.then_some((MUTE_VALUE, mute)),
+        ];
+        self.sync_media_menu(parts.menu, buttons, speed, shown.playback_rate);
+    }
+
+    /// Whether the `<video>` `element` has something to fill the screen with, and
+    /// is let (Blink's `ShouldShowFullscreenButton`).
+    fn may_fill_screen(&self, element: NodeRef<'gc>, shown: &Shown) -> bool {
+        shown.has_pictures
+            && self.document_allows_feature(
+                self.document_of(element),
+                site::PermissionsPolicyFeature::Fullscreen,
+            )
+            && !self.media_controls_list_has(element, "nofullscreen")
     }
 
     /// What a `<video>`'s controls have besides an `<audio>`'s. How large they are.
@@ -622,20 +715,35 @@ impl<'gc> Cx<'_, 'gc> {
         sizes
     }
 
-    /// `menu` has the button of the sound, if it is there as `mute`, and the
-    /// `speed`s if they are to choose from; that it plays at `rate` is what is
-    /// chosen.
-    fn sync_media_menu(&self, menu: NodeRef<'gc>, mute: Option<&str>, speed: bool, rate: f64) {
+    /// `menu` has `buttons`, each its value and its label, and the `speed`s if they
+    /// are to choose from; that it plays at `rate` is what is chosen.
+    fn sync_media_menu(
+        &self,
+        menu: NodeRef<'gc>,
+        buttons: [Option<(&str, &str)>; 2],
+        speed: bool,
+        rate: f64,
+    ) {
         let document = self.document_of(menu);
         let items = || std::iter::successors(self.first_child(menu), |&at| self.next_sibling(at));
-        // What it is made of, but for the label of the one that has two.
-        let has_mute = items().any(|item| self.media_menu_item(item) == Some(MediaMenuItem::Mute));
+        let item_of = |value: &str| {
+            items().find(|&item| {
+                self.attribute_value_by_id(item, names::local::VALUE)
+                    .is_some_and(|is| &*is.borrow().to_str() == value)
+            })
+        };
+        let buttons = || buttons.into_iter().flatten();
+        // What it is made of, but for the labels of those that have two.
+        let is_so = [FULLSCREEN_VALUE, MUTE_VALUE]
+            .iter()
+            .all(|value| item_of(value).is_some() == buttons().any(|(button, _)| button == *value));
         let has_speed = self
             .last_child(menu)
-            .is_some_and(|last| self.media_menu_item(last) != Some(MediaMenuItem::Mute));
+            .and_then(|last| self.media_menu_item(last))
+            .is_some_and(|last| !last.is_button());
         // The user chooses from it by where things are.
         let is_open = self.select_popup_open(menu);
-        if !is_open && (has_mute, has_speed) != (mute.is_some(), speed) {
+        if !is_open && !(is_so && has_speed == speed) {
             while let Some(item) = self.first_child(menu) {
                 self.remove(item);
             }
@@ -647,22 +755,22 @@ impl<'gc> Cx<'_, 'gc> {
                 }
                 self.insert(menu, item, None);
             };
-            if mute.is_some() {
-                add("option", Some(MUTE_VALUE), "");
-                if speed {
+            for (value, label) in buttons() {
+                add("option", Some(value), label);
+            }
+            if speed {
+                if self.first_child(menu).is_some() {
                     add("hr", None, "");
                 }
-            }
-            for (rate, label) in SPEEDS.iter().filter(|_| speed) {
-                add("option", Some(&rate.to_string()), label);
+                for (rate, label) in SPEEDS {
+                    add("option", Some(&rate.to_string()), label);
+                }
             }
         }
-        if let Some(label) = mute
-            && let Some(text) = items()
-                .find(|item| self.media_menu_item(*item) == Some(MediaMenuItem::Mute))
-                .and_then(|item| self.first_child(item))
-        {
-            self.set_data_if_changed(text, label);
+        for (value, label) in buttons() {
+            if let Some(text) = item_of(value).and_then(|item| self.first_child(item)) {
+                self.set_data_if_changed(text, label);
+            }
         }
         if self.media_menu_choice(menu) != Some(MediaMenuItem::Speed(rate)) {
             let speed = MediaMenuItem::Speed(rate);
@@ -738,6 +846,7 @@ struct OverVideo<'gc> {
     /// The buttons and the times.
     row: NodeRef<'gc>,
     timeline: NodeRef<'gc>,
+    fullscreen: NodeRef<'gc>,
 }
 
 #[cfg(test)]
@@ -764,50 +873,77 @@ mod tests {
     fn what_there_is_no_room_for_is_hidden() {
         let shown = |width, speed| {
             let duration = Some("/ 10:00");
-            let fits = what_fits(AUDIO_SIZES, width, "0:00", duration, speed, false);
-            assert_eq!(fits.menu, speed);
+            let in_menu = InMenu {
+                mute: false,
+                fullscreen: false,
+            };
+            let fits = what_fits(AUDIO_SIZES, width, "0:00", duration, speed, in_menu);
+            assert_eq!((fits.menu, fits.fullscreen), (speed, false));
             [fits.play, fits.mute, fits.current_time, fits.duration]
         };
-        // 20, then 32, 32, 28 and 44, and 32 for the speeds.
+        // 20, then 32, 32, 27 and 44, and 32 for the speeds.
         for (width, fits) in [
-            (188.0, [true; 4]),
-            (187.0, [true, true, true, false]),
-            (144.0, [true, true, true, false]),
-            (143.0, [true, true, false, false]),
+            (187.0, [true; 4]),
+            (186.0, [true, true, true, false]),
+            (143.0, [true, true, true, false]),
+            (142.0, [true, true, false, false]),
             // The speeds take the time's place, till there is none for it
             // either.
-            (112.0, [true, true, false, false]),
-            (111.0, [true, false, false, false]),
+            (111.0, [true, true, false, false]),
+            (110.0, [true, false, false, false]),
             (84.0, [true, false, false, false]),
             (83.0, [false; 4]),
             (0.0, [false; 4]),
         ] {
             assert_eq!(shown(width, true), fits, "{width}");
         }
-        assert_eq!(shown(156.0, false), [true; 4]);
-        assert_eq!(shown(155.0, false), [true, true, true, false]);
+        assert_eq!(shown(155.0, false), [true; 4]);
+        assert_eq!(shown(154.0, false), [true, true, true, false]);
         assert_eq!(shown(52.0, false), [true, false, false, false]);
         assert_eq!(shown(51.0, false), [false; 4]);
     }
 
-    /// The menu is there for the button of the sound too, once that has no room.
+    /// The menu is there for the buttons too, once they have no room.
     #[test]
-    fn the_button_of_the_sound_brings_the_menu() {
-        let shown = |width, speed| {
-            let fits = what_fits(VIDEO_SIZES, width, "0:00", None, speed, true);
-            [fits.play, fits.mute, fits.current_time, fits.menu]
+    fn the_buttons_bring_the_menu() {
+        let of = |mute, fullscreen, width, speed| {
+            let in_menu = InMenu { mute, fullscreen };
+            let fits = what_fits(VIDEO_SIZES, width, "0:00", None, speed, in_menu);
+            let buttons = [fits.play, fits.mute, fits.fullscreen];
+            (buttons, fits.current_time, fits.menu)
         };
-        // 26, then 48, 48 and 28, and 48 for the menu.
-        assert_eq!(shown(150.0, false), [true, true, true, false]);
-        assert_eq!(shown(149.0, false), [true, true, false, false]);
-        assert_eq!(shown(122.0, false), [true, true, false, false]);
-        assert_eq!(shown(121.0, false), [false, false, false, true]);
-        assert_eq!(shown(198.0, true), [true; 4]);
-        assert_eq!(shown(197.0, true), [true, true, false, true]);
-        assert_eq!(shown(150.0, true), [true, true, false, true]);
-        assert_eq!(shown(149.0, true), [true, false, false, true]);
-        assert_eq!(shown(122.0, true), [true, false, false, true]);
-        assert_eq!(shown(121.0, true), [false, false, false, true]);
+        let shown = |width, speed| of(true, true, width, speed);
+        // 26, then three of 48 and 27, and 48 for the menu.
+        for (width, buttons, time, menu) in [
+            (197.0, [true; 3], true, false),
+            (196.0, [true; 3], false, false),
+            (170.0, [true; 3], false, false),
+            (169.0, [true, false, false], false, true),
+            (122.0, [true, false, false], false, true),
+            (121.0, [false; 3], false, true),
+        ] {
+            assert_eq!(shown(width, false), (buttons, time, menu), "{width}");
+        }
+        for (width, buttons, time) in [
+            (245.0, [true; 3], true),
+            (244.0, [true; 3], false),
+            (197.0, [true; 3], false),
+            (196.0, [true, true, false], false),
+            (170.0, [true, true, false], false),
+            (169.0, [true, false, false], false),
+            (122.0, [true, false, false], false),
+            (121.0, [false; 3], false),
+        ] {
+            assert_eq!(shown(width, true), (buttons, time, true), "{width}");
+        }
+        // One that can't be pressed isn't there either, nor is the menu for it.
+        let two = ([true, true, false], false, false);
+        assert_eq!(of(true, false, 169.0, false), two);
+        assert_eq!(of(false, false, 169.0, false), two);
+        let one = ([true, false, false], false, false);
+        assert_eq!(of(false, false, 121.0, false), one);
+        assert_eq!(of(false, true, 121.0, false), ([false; 3], false, true));
+        assert_eq!(of(true, false, 121.0, false), ([false; 3], false, true));
     }
 
     #[test]
@@ -822,6 +958,7 @@ mod tests {
                 duration: 8.0,
                 buffered: buffered.to_vec(),
                 has_sound: true,
+                has_pictures: false,
                 volume: 1.0,
                 playback_rate: 1.0,
                 width: 300.0,

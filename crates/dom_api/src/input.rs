@@ -2037,7 +2037,7 @@ fn select_cursor<H: ScriptHost>(
 /// HTML's activation notification steps for user input at `target`, before
 /// its event is dispatched: its document's window activated, and those of
 /// the frames around it (`frame::notify_activation`).
-fn notify_activation<H: ScriptHost>(host: &mut H, target: &NodeRoot) {
+pub(crate) fn notify_activation<H: ScriptHost>(host: &mut H, target: &NodeRoot) {
     let document = host.mutate(|cx| {
         let document = cx.document_of(target.get(cx.gc));
         crate::frame::notify_activation(cx, document);

@@ -1117,6 +1117,7 @@ impl<'gc> Cx<'_, 'gc> {
             if !top_layer_changed && self.is_connected(element) {
                 self.mark_local_style_recalc(element);
             }
+            self.media_fullscreen_changed(element);
         }
         !was_fullscreen || top_layer_changed
     }
@@ -1176,6 +1177,7 @@ impl<'gc> Cx<'_, 'gc> {
             self.mark_local_style_recalc(element);
             self.set_needs_reattach(element);
         }
+        self.media_fullscreen_changed(element);
         true
     }
 
@@ -1403,6 +1405,9 @@ impl<'gc> Cx<'_, 'gc> {
             self.set_needs_reattach(element);
         }
         self.refresh_hover_chain(document);
+        if was_fullscreen {
+            self.media_fullscreen_changed(element);
+        }
         true
     }
 

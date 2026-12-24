@@ -75,13 +75,17 @@ fn controls_page_of(name: &'static str) -> Page {
     fake(&page.media.dom, |fake| {
         fake.boxes.insert(audio, block_box(audio));
     });
+    let of_video = (name == "video").then_some(MediaControl::Fullscreen);
     for control in [
         MediaControl::Play,
         MediaControl::Mute,
         MediaControl::Menu,
         MediaControl::Timeline,
         MediaControl::Volume,
-    ] {
+    ]
+    .into_iter()
+    .chain(of_video)
+    {
         let node = page.id(control);
         fake(&page.media.dom, |fake| {
             fake.boxes.insert(node, block_box(node));
@@ -411,8 +415,84 @@ fn a_click_on_a_video() {
     assert!(page.paused());
 }
 
-/// A narrow video's menu has the button of the sound too: chosen from it, it is
-/// pressed, and the speed stays. The keys that go from one speed to the next don't come by.
+impl Page {
+    /// Whether it does once all that was asked for is done.
+    fn fills_screen(&mut self) -> bool {
+        self.wait(0.0);
+        self.media.dom.read(|cx| {
+            let video = self.media.audio.get(cx.gc);
+            cx.is_fullscreen(video)
+        })
+    }
+}
+
+/// Its button has a video fill the screen, or leave it, and so do two clicks on its
+/// pictures, which leave it playing or paused as it was; not one that may not.
+#[test]
+fn a_video_that_fills_the_screen() {
+    let mut page = controls_page_of("video");
+    let button = page.id(MediaControl::Fullscreen);
+    let (panel, _) = page.around();
+    for other in [MediaControl::Mute, MediaControl::Play, MediaControl::Play] {
+        let other = page.id(other);
+        page.click(other);
+        assert!(!page.fills_screen());
+    }
+    page.click(button);
+    assert!(page.seen().is_empty());
+    assert!(page.fills_screen());
+    page.click(button);
+    assert!(!page.fills_screen());
+    page.focus(Some(MediaControl::Fullscreen));
+    page.key("Enter");
+    assert!(page.fills_screen());
+    page.key(" ");
+    assert!(!page.fills_screen());
+
+    for (plays, fills) in [(false, true), (true, false), (true, true), (false, false)] {
+        if page.paused() == plays {
+            let play = page.id(MediaControl::Play);
+            page.click(play);
+        }
+        page.click(panel);
+        page.click(panel);
+        page.wait(310.0);
+        assert_eq!((!page.paused(), page.fills_screen()), (plays, fills));
+    }
+    // One is only for playing.
+    page.click(panel);
+    page.wait(310.0);
+    assert!(!page.paused() && !page.fills_screen());
+
+    page.media.attribute("controlslist", "nofullscreen");
+    page.click(button);
+    assert!(!page.fills_screen());
+    page.click(panel);
+    page.click(panel);
+    assert!(!page.paused() && !page.fills_screen());
+}
+
+/// One without `controls` that its page had fill the screen is worked as if it had them.
+#[test]
+fn a_video_without_controls_that_fills_the_screen() {
+    let mut page = controls_page_of("video");
+    page.media.dom.mutate(|cx| {
+        let video = page.media.audio.get(cx.gc);
+        cx.remove_attribute(video, "controls");
+        cx.enter_fullscreen_element(cx.document_of(video), video);
+    });
+    page.focus(None);
+    page.key(" ");
+    assert!(!page.paused());
+    let button = page.id(MediaControl::Fullscreen);
+    page.click(button);
+    assert!(!page.fills_screen());
+    page.key(" ");
+    assert!(!page.paused(), "it isn't there any more");
+}
+
+/// A narrow video's menu has the buttons too: chosen from it, one is pressed, and the
+/// speed stays. The keys that go from one speed to the next don't come by.
 #[test]
 fn the_menu_of_a_narrow_video() {
     let mut page = controls_page_of("video");
@@ -420,12 +500,17 @@ fn the_menu_of_a_narrow_video() {
         let video = page.media.audio.get(cx.gc);
         cx.set_media_controls_size(video, 140.0, 200.0);
         let menu = cx.media_control_of(video, MediaControl::Menu).unwrap();
-        assert_eq!(cx.option_text(cx.list_of_options(menu)[0]), "Mute");
+        let buttons = [0, 1].map(|index| cx.option_text(cx.list_of_options(menu)[index]));
+        assert_eq!(buttons, ["Fullscreen", "Mute"]);
         Rc::new(cx.root(menu))
     });
     let choose = |page: &mut Page, index: u32| {
         page.focus(Some(MediaControl::Menu));
         page.key(" ");
+        // It was open for so long that this doesn't count any more.
+        page.media
+            .dom
+            .mutate(|cx| cx.consume_activation(page.media.window.get(cx.gc)));
         with_host(&page.media.dom, |host| {
             let chosen = dom_api::PopupResult::Accepted {
                 index,
@@ -434,12 +519,22 @@ fn the_menu_of_a_narrow_video() {
             dom_api::popup_menu_closed(host, &menu, chosen);
         });
     };
-    choose(&mut page, 0);
+    choose(&mut page, 1);
     assert_eq!(page.state(), (true, 0.0, 1.0, true, 1.0));
-    choose(&mut page, 0);
+    choose(&mut page, 1);
     assert_eq!(page.state(), (true, 0.0, 1.0, false, 1.0));
-    // After the button and the line below it.
-    choose(&mut page, 2);
+    for fills in [true, false] {
+        choose(&mut page, 0);
+        // To be chosen again if nothing comes of it.
+        page.media.dom.read(|cx| {
+            let choice = cx.media_menu_choice(menu.get(cx.gc));
+            assert_eq!(choice, Some(dom::MediaMenuItem::Speed(1.0)));
+        });
+        assert_eq!(page.fills_screen(), fills);
+        assert_eq!(page.state(), (true, 0.0, 1.0, false, 1.0));
+    }
+    // After the buttons and the line below them.
+    choose(&mut page, 3);
     assert_eq!(page.state(), (true, 0.0, 1.0, false, 0.25));
     for (key, rate) in [
         ("ArrowUp", 0.25),

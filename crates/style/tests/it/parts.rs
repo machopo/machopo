@@ -298,6 +298,13 @@ fn a_videos_controls_have_their_own_look() {
     assert_eq!(sizes(&play), (px(48.0), px(48.0), margin(-16.0)));
     let menu = styles(&mut page, MediaControl::Menu, 0);
     assert_eq!(sizes(&menu), (px(48.0), px(48.0), margin(0.0)));
+    // It is there, but there are no pictures.
+    let fullscreen = styles(&mut page, MediaControl::Fullscreen, 0);
+    assert_eq!(sizes(&fullscreen), (px(48.0), px(48.0), margin(0.0)));
+    assert_eq!(fullscreen.opacity, 0.3);
+    assert!(fullscreen.border == play.border);
+    assert_eq!(fullscreen.background_color, play.background_color);
+    assert_eq!(fullscreen.transitions.duration, play.transitions.duration);
     // The popup's text is as dark as any menu's.
     assert_eq!(menu.color, Color::rgb(0, 0, 0));
     let row = styles(&mut page, MediaControl::Play, 1);
@@ -323,6 +330,8 @@ fn a_videos_controls_have_their_own_look() {
     assert_eq!(sizes(&play), (px(64.0), px(64.0), margin(-16.0)));
     let menu = styles(&mut page, MediaControl::Menu, 0);
     assert_eq!(sizes(&menu), (px(64.0), px(64.0), margin(0.0)));
+    let fullscreen = styles(&mut page, MediaControl::Fullscreen, 0);
+    assert_eq!(sizes(&fullscreen), (px(64.0), px(64.0), margin(0.0)));
     let row = styles(&mut page, MediaControl::Play, 1);
     assert_eq!(row.box_data.height, px(64.0));
 
