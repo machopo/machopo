@@ -1,6 +1,6 @@
 # media_ffmpeg
 
-FFmpeg 的 H.264、VP9、AAC、Opus 解碼器，包成 safe 的 API（Chromium 的 `//media/ffmpeg`，和它的 `FFmpegVideoDecoder`、`FFmpegAudioDecoder` 對封包做的事）。它只解碼：壓縮的封包進來，畫面或聲音出去；不認得檔案格式（MP4、WebM）、網頁和畫面怎麼顯示，只依賴 `base`（`sanity.py deps` 檢查）。
+FFmpeg 的 H.264、VP9、AAC、Opus 解碼器，包成 safe 的 API（Chromium 的 `//media/ffmpeg`，和它的 `FFmpegVideoDecoder`、`FFmpegAudioDecoder` 對封包做的事）。它只解碼：壓縮的封包進來，畫面或聲音出去；不認得檔案格式（MP4、WebM）、網頁和畫面怎麼顯示，只依賴 `base`，Linux 上另外有 `libc`（`sanity.py deps` 檢查）。
 
 FFmpeg 是 C，所以這個 crate 可以寫 `unsafe`，論證在 `soundness.md`。
 
@@ -29,6 +29,7 @@ decoder.finish(); // 之後 receive 到 None：解碼器還留著的
 - **`extradata`**：H.264 是 MP4 的 `avcC`（封包就是 MP4 裡的樣子）；AAC 是 `AudioSpecificConfig`；Opus 是 `OpusHead`（MP4 的 `dOps` 內容相同、順序不同，要先轉）；VP9 沒有。
 - **`flush`** 用在拖曳：之前送的都忘掉，下一包要是 key frame。例外是 HE-AAC：FFmpeg 只清掉 AAC 的，它的上半部（SBR）還在，下一包有前面的聲音。不要的話重開一個解碼器（約 0.1 ms）。
 - 畫面和聲音可以留著、交給別的 thread，解碼器先關掉也沒關係。留著的畫面是解碼器的記憶體，多留一張就多配置一張。
+- **解碼器關掉、畫面都放掉之後，記憶體還給系統**。Linux 的 glibc 平常會自己留著大部分，所以開影像的解碼器時改它的設定（`src/memory.rs`）：整個 process 裡用 `malloc` 的，128 KiB 以上的都直接向系統要。
 
 ## FFmpeg 從哪裡來
 
@@ -54,6 +55,7 @@ fork 發下一個 release 時一起改的：
 | --- | --- |
 | `decode.rs` | 每種格式解出來的和 `ffmpeg` 的相同：畫面逐位元組（1 條和 4 條執行緒），聲音差在 16 bit 的 2 階以內 |
 | `use_of_it.rs` | 用的人能做的事：關掉解碼器之後的畫面、`flush`、沒收就再送、上限、不支援的格式 |
+| `memory.rs` | 放掉的大塊記憶體還給系統（只有 Linux 的 glibc） |
 | `h264_fields.rs` | 自己寫出來的 H.264 小串流，單數行和雙數行分開送、少了一半、中途換大小：交出去的畫面不會再變，除了 FFmpeg 的一個已知的 bug（`soundness.md` 的「已知的例外」） |
 | `bad_data.rs` | 固定的幾百組改壞的封包 |
 | `decoder_fuzz.rs` | fuzzer 對解碼器做的事，和它自己的測試；重放 `fuzz/regressions/` |

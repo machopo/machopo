@@ -112,8 +112,9 @@ WASMTIME_DEPENDENCIES = {"wasmtime", "wasmtime-wasi"}
 # a decision of its own, with why, where the crate's design is recorded.
 UI_DEPENDENCIES = {"base", "gfx", "compositor_paint", "text", "taffy"}
 # `media_ffmpeg` only decodes: it knows no container, page or screen, and its
-# `unsafe` is read without the rest of machopo.
-MEDIA_FFMPEG_DEPENDENCIES = {"base"}
+# `unsafe` is read without the rest of machopo. (`libc` is for what it tells
+# the platform's `malloc`.)
+MEDIA_FFMPEG_DEPENDENCIES = {"base", "libc"}
 # `viz_platform` isolates OS presentation and display VSync FFI behind
 # `raw-window-handle` so `viz`/`shell`/`browser` stay safe and `viz_platform`
 # never couples to `winit` or higher browser/renderer layers.

@@ -33,8 +33,11 @@ impl VideoSinkFactory for VideoOutput {
                 lost.store(true, Ordering::Release);
                 source.event(VideoEvent::Lost);
             }
-            // The player goes by the clock, and shows what it has to whoever looks.
-            compositor::VideoEvent::Shown { .. } | compositor::VideoEvent::Visible(_) => {}
+            compositor::VideoEvent::Visible(is_visible) => {
+                source.event(VideoEvent::Visible(is_visible));
+            }
+            // The player goes by the clock.
+            compositor::VideoEvent::Shown { .. } => {}
         })?;
         (self.on_open)(stream.id());
         Some(Box::new(Pictures {
@@ -107,7 +110,8 @@ pub(crate) mod tests {
     use std::time::Duration;
 
     use compositor::{
-        CompositorHandle, CompositorSender, LayerTreeHost, LayerTreeSettings, ProxyMain, channel,
+        CompositorHandle, CompositorSender, Layer, LayerId, LayerTreeHost, LayerTreeSettings,
+        PropertyTrees, ProxyMain, ToMainThread, VideoLayer, channel,
     };
     use crossbeam_channel::{Receiver, Sender, unbounded};
     use gfx::Size;
@@ -118,7 +122,8 @@ pub(crate) mod tests {
     use protocol::LocalFrameToken;
     use protocol::renderer::CompositorMsg;
     use protocol::viz::{
-        CompositorFrameSinkMsg, I420Layout, MAX_VIDEO_STREAMS, Mailbox, SharedImageFormat,
+        BeginFrameArgs, CompositorFrameSinkMsg, I420Layout, LocalSurfaceId, MAX_VIDEO_STREAMS,
+        Mailbox, SharedImageFormat,
     };
 
     use super::*;
@@ -387,10 +392,17 @@ pub(crate) mod tests {
 
     const LOCAL_ROOT: LocalFrameToken = LocalFrameToken([1; 16]);
 
-    /// A page whose images these are, and how Viz speaks to it.
+    /// A page whose images these are, how Viz speaks to it, and what its main thread
+    /// is asked for.
     fn page(
         images: &Arc<SharedImages>,
-    ) -> (LayerTreeHost<ProxyMain>, CompositorHandle, CompositorSender) {
+    ) -> (
+        LayerTreeHost<ProxyMain>,
+        CompositorHandle,
+        CompositorSender,
+        Receiver<ToMainThread>,
+    ) {
+        let (ask, asked) = unbounded();
         let (to_compositor, receiver) = channel();
         let compositor = CompositorHandle::spawn(receiver, 1, 0).unwrap();
         let settings = LayerTreeSettings {
@@ -402,16 +414,19 @@ pub(crate) mod tests {
             settings,
             Box::new(|_, _| {}),
             &compositor,
-            |_| {},
+            move |task| {
+                // The test may not listen, or be over.
+                let _ = ask.send(task);
+            },
             unbounded().0.into(),
         );
-        (host, compositor, to_compositor)
+        (host, compositor, to_compositor, asked)
     }
 
     #[test]
     fn what_the_gpu_has_lost_is_made_again() {
         let mut viz = Images::new();
-        let (host, _compositor, to_compositor) = page(&viz.images);
+        let (host, _compositor, to_compositor, _) = page(&viz.images);
         let (mut sink, stream, heard) = open(host.shared_images()).unwrap();
         let (_, pictures) = pictures(2);
         let start = TimeTicks::now();
@@ -431,6 +446,38 @@ pub(crate) mod tests {
                 .unwrap();
             assert_eq!(heard.recv_timeout(LONG), Ok(VideoEvent::Lost));
         }
+    }
+
+    #[test]
+    fn it_hears_whether_it_is_on_the_screen() {
+        let viz = Images::new();
+        let (mut host, _compositor, to_compositor, asked) = page(&viz.images);
+        let (_sink, stream, heard) = open(host.shared_images()).unwrap();
+        let bounds = Size::new(64, 32);
+        host.set_viewport_rect_and_scale(bounds, 1.0, LocalSurfaceId::default());
+        let video = VideoLayer {
+            id: LayerId(1),
+            bounds: bounds.to_f32(),
+            stream,
+            rotation: Default::default(),
+            properties: Default::default(),
+        };
+        host.set_layers([Layer::from(video)], PropertyTrees::default());
+        host.set_needs_begin_main_frame(true);
+        let args = BeginFrameArgs {
+            sequence: 1,
+            frame_time: 0.0,
+            interval_ms: 16.0,
+        };
+        to_compositor
+            .send(Some(LOCAL_ROOT), CompositorMsg::BeginFrame(args))
+            .unwrap();
+        let frame = asked.recv_timeout(LONG);
+        assert!(matches!(frame, Ok(ToMainThread::BeginMainFrame { .. })));
+        host.commit(Vec::new());
+        assert_eq!(heard.recv_timeout(LONG), Ok(VideoEvent::Visible(true)));
+        host.set_visible(false);
+        assert_eq!(heard.recv_timeout(LONG), Ok(VideoEvent::Visible(false)));
     }
 
     #[test]

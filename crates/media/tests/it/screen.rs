@@ -66,6 +66,8 @@ impl VideoSinkFactory for Sinks {
         if self.0.none.load(Ordering::Relaxed) {
             return None;
         }
+        // It is watched from the start, whatever else a test does.
+        source.event(VideoEvent::Visible(true));
         self.0.change(|state| state.source = Some(source));
         Some(Box::new(Sink(self.0.clone())))
     }
@@ -205,11 +207,18 @@ impl Screen {
 
     /// It has none of them any more.
     pub(crate) fn lose(&self) {
-        let mut state = self.state.lock().unwrap();
-        state.pictures.clear();
-        let source = state.source.clone().unwrap();
-        drop(state);
-        source.event(VideoEvent::Lost);
+        self.state.lock().unwrap().pictures.clear();
+        self.tell(VideoEvent::Lost);
+    }
+
+    /// Somebody sees it, or nobody any more.
+    pub(crate) fn is_seen(&self, is_seen: bool) {
+        self.tell(VideoEvent::Visible(is_seen));
+    }
+
+    fn tell(&self, event: VideoEvent) {
+        let source = self.state.lock().unwrap().source.clone();
+        source.unwrap().event(event);
     }
 }
 

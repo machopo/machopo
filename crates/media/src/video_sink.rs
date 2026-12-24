@@ -54,4 +54,7 @@ pub enum VideoEvent {
     /// again. Or it was told one that was only on the GPU and is gone: those are
     /// decoded again.
     Lost,
+    /// Whether anybody sees them now: they are on the screen, or not. They aren't
+    /// till it says so.
+    Visible(bool),
 }

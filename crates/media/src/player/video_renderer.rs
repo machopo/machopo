@@ -30,6 +30,12 @@ type Shown = (Arc<VideoFrame>, TimeTicks);
 /// new one every few milliseconds at most.
 const NEAR: Duration = Duration::from_millis(1);
 
+/// For how long nobody waits for another picture before the decoder is let go of:
+/// it may have a lot of memory, and pictures that nobody sees cost as much as
+/// others. Who comes back sooner notices nothing. (Chromium keeps one that is
+/// paused for 15 seconds, and Firefox for 5.)
+const LEFT: Duration = Duration::from_secs(10);
+
 /// The pictures of a file that has some, if anybody is to see them.
 pub(super) struct Video {
     pub(super) pictures: VideoRendererAlgorithm,
@@ -41,6 +47,10 @@ pub(super) struct Video {
     needs_packet: bool,
     /// The sink has none of them any more.
     is_lost: bool,
+    /// What the sink shows is on the screen.
+    is_on_screen: bool,
+    /// Since when nobody waits for another picture.
+    left_at: Option<TimeTicks>,
     /// How large the one is that is seen, upright.
     size: Size,
 }
@@ -78,6 +88,7 @@ enum Step {
     /// What the sink is told.
     Show(Vec<Shown>),
     OpenDecoder,
+    CloseDecoder,
     Reset,
     Receive,
     Send,
@@ -87,8 +98,10 @@ enum Step {
         until: Option<TimeTicks>,
         needs_packet: bool,
     },
-    /// There is nothing to do for now.
-    Rest,
+    /// There is nothing to do for now, or before then.
+    Rest {
+        until: Option<TimeTicks>,
+    },
 }
 
 /// Has a player's `VideoDecoder` thread look again at what there is to do.
@@ -137,7 +150,16 @@ impl Video {
             working: false,
             needs_packet: false,
             is_lost: false,
+            is_on_screen: false,
+            left_at: None,
         }
+    }
+
+    /// When its decoder is let go of if nobody comes, if that is still to come at
+    /// `now`.
+    fn rests_at(&self, now: TimeTicks) -> Option<TimeTicks> {
+        let at = self.left_at?.checked_add(LEFT);
+        at.filter(|at| *at > now)
     }
 
     /// All that comes from now on is from elsewhere.
@@ -233,7 +255,6 @@ impl Worker {
     /// The decoder is of no use any more.
     fn failed(&mut self, error: VideoDecoderError) -> VideoDecoderError {
         self.decoder = None;
-        self.forget();
         if error == VideoDecoderError::Lost {
             // Another one of them would be too, most likely.
             self.decoders = None;
@@ -273,6 +294,24 @@ impl State {
         self.clock.as_ref()?.time_at(frame)
     }
 
+    /// Sees to whether anybody waits for another picture at `now`: while they are
+    /// played on the screen, and until the one is there with which it goes on.
+    pub(super) fn see_who_watches(&mut self, now: TimeTicks) {
+        let is_played = self.playing && self.over.is_none();
+        if let Some(video) = &mut self.video {
+            let is_watched = is_played && video.is_on_screen || !video.pictures.is_found();
+            let left_at = video.left_at.unwrap_or(now);
+            video.left_at = (!is_watched).then_some(left_at);
+        }
+    }
+
+    /// Whether pictures are decoded at `now`: for somebody, or since it would take
+    /// too long to go on without.
+    pub(super) fn needs_decoder(&self, video: &Video, now: TimeTicks) -> bool {
+        let is_waited_for = video.left_at.is_none() || video.rests_at(now).is_some();
+        is_waited_for || video.pictures.is_far_from_key(self.seen_at(now))
+    }
+
     /// Whether time goes on, whatever pictures are ready.
     fn is_running(&self) -> bool {
         self.playing && !self.hold
@@ -292,25 +331,38 @@ impl State {
         let pictures = &video.pictures;
         let is_known = |last| self.frames_by(last) < frames(self.there());
         let are_known = pictures.is_found() && pictures.ready_to().is_none_or(is_known);
-        // It may have thought that there are no more.
-        video.needs_packet || pictures.is_over() || !are_known
+        // It may have thought that there are no more. And while it has nothing to do,
+        // somebody else has to forget what is over.
+        video.needs_packet || pictures.is_over() || !are_known || !video.working
     }
 }
 
 impl Shared {
     /// Something has changed that the pictures go by.
     pub(super) fn see_to_pictures(self: &Arc<Self>, state: &mut State) {
-        let Some(video) = &state.video else {
+        let now = TimeTicks::now();
+        state.see_who_watches(now);
+        let time = state.seen_at(now);
+        let Some(video) = &mut state.video else {
             return;
         };
         if video.working {
             self.signal.ring();
             return;
         }
-        let step = |worker| next_step(state, worker, TimeTicks::now());
-        if !matches!(video.worker.as_ref().map(step), None | Some(Step::Rest)) {
-            self.start_pictures(state);
+        video.pictures.forget_passed(time);
+        let video = state.video.as_ref();
+        let worker = video.and_then(|video| video.worker.as_ref());
+        match worker.map(|worker| next_step(state, worker, now)) {
+            None | Some(Step::Rest { until: None }) => {}
+            Some(Step::Rest { until: Some(until) }) => self.rest_until(until),
+            Some(_) => self.start_pictures(state),
         }
+    }
+
+    /// The pictures' thread looks again then, whatever happens.
+    fn rest_until(self: &Arc<Self>, until: TimeTicks) {
+        self.threads.pictures.start_later(Arc::clone(self), until);
     }
 
     fn start_pictures(self: &Arc<Self>, state: &mut State) {
@@ -334,7 +386,11 @@ impl Shared {
     /// On a `VideoDecoder` thread: until there is nothing to do for now.
     pub(crate) fn work_on_pictures(self: Arc<Self>) {
         let mut state = self.lock();
-        let Some(mut worker) = state.video.as_mut().and_then(|video| video.worker.take()) else {
+        let Some(mut worker) = state.video.as_mut().and_then(|video| {
+            let worker = video.worker.take();
+            video.working |= worker.is_some();
+            worker
+        }) else {
             return;
         };
         while !state.closed {
@@ -374,14 +430,26 @@ impl Shared {
                     drop(state);
                     let opened = config.map(|config| worker.open_decoder(&config, &self.signal));
                     let mut state = self.lock();
+                    let time = state.seen_at(TimeTicks::now());
                     match (opened, &mut state.video) {
                         (Some(Ok((most_held, may_be_lost))), Some(video)) => {
-                            video.pictures.set_decoder(most_held, may_be_lost);
+                            let pictures = &mut video.pictures;
+                            pictures.set_decoder(most_held, may_be_lost, time);
                         }
                         (Some(Err(error)), _) => self.fail(&mut state, error),
                         _ => {}
                     }
                     state
+                }
+                Step::CloseDecoder => {
+                    if let Some(video) = &mut state.video {
+                        video.pictures.rest();
+                    }
+                    drop(state);
+                    worker.decoder = None;
+                    // The sink may still have others: it is told the one again.
+                    worker.told.clear();
+                    self.lock()
                 }
                 Step::Reset => {
                     if let Some(video) = &mut state.video {
@@ -437,10 +505,13 @@ impl Shared {
                     }
                     self.lock()
                 }
-                Step::Rest => {
+                Step::Rest { until } => {
                     if let Some(video) = &mut state.video {
                         video.working = false;
                         video.worker = Some(worker);
+                    }
+                    if let Some(until) = until {
+                        self.rest_until(until);
                     }
                     return;
                 }
@@ -510,8 +581,8 @@ impl Shared {
 
 /// What there is to do for the pictures.
 fn next_step(state: &State, worker: &Worker, now: TimeTicks) -> Step {
-    let Some(video) = state.video.as_ref().filter(|_| !state.failed) else {
-        return Step::Rest;
+    let Some(video) = &state.video else {
+        return Step::Rest { until: None };
     };
     if worker.sink.is_none() {
         return Step::OpenSink;
@@ -520,6 +591,15 @@ fn next_step(state: &State, worker: &Worker, now: TimeTicks) -> Step {
     if video.is_lost || !is_told(&pictures, &worker.told) {
         return Step::Show(pictures);
     }
+    if state.failed || !state.needs_decoder(video, now) {
+        return if worker.decoder.is_some() {
+            Step::CloseDecoder
+        } else {
+            Step::Rest { until: None }
+        };
+    }
+    // Until then it does, if nothing happens.
+    let left = video.rests_at(now);
     let pictures = &video.pictures;
     if worker.decoder.is_some() && pictures.needs_reset() {
         return Step::Reset;
@@ -544,13 +624,13 @@ fn next_step(state: &State, worker: &Worker, now: TimeTicks) -> Step {
     let next = pictures.seen().nth(1);
     let is_still = !state.playing && state.clock.is_none();
     if (is_still || next.is_none()) && (!wants_more || pictures.is_over()) {
-        return Step::Rest;
+        return Step::Rest { until: left };
     }
     let until = next.and_then(|next| state.due_at(next.time));
+    // If that has come, it waits for its sound, which is late: that isn't for long.
+    let until = until.map(|until| until.max(now.checked_add(NEAR).unwrap_or(now)));
     Step::Wait {
-        // If that has come, it waits for its sound, which is late: that isn't for
-        // long.
-        until: until.map(|until| until.max(now.checked_add(NEAR).unwrap_or(now))),
+        until: until.into_iter().chain(left).min(),
         needs_packet,
     }
 }
@@ -599,6 +679,11 @@ impl VideoSource for Source {
                 if let Some(video) = &mut state.video {
                     video.is_lost = true;
                     video.pictures.gpu_was_lost();
+                }
+            }
+            VideoEvent::Visible(is_visible) => {
+                if let Some(video) = &mut state.video {
+                    video.is_on_screen = is_visible;
                 }
             }
         }

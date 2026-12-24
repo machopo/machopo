@@ -23,7 +23,7 @@ player.pause();                                            // 丟掉 player 就�
 | --- | --- | --- |
 | `DataSource` | 給檔案裡任何位置的位元組，還沒來就等；`available` 說從一個位置起不用等的到哪裡；`can_jump` 說能不能直接讀別的地方，不用先等前面的全部（`Jumps`：能、不能、試了才知道）；`kept_from` 說不知道多長的檔案開頭丟到哪裡了；`set_byte_rate` 是 player 告訴它播一秒平均要讀多少（在播、或 `Preload::Auto` 時才說）；`interrupt` 讓等著的人先放手，去做別的；`abort` 是不要了 | `Download`（下面） |
 | `AudioSinkFactory`、`AudioSink` | 出聲音：播、暫停、清掉、音量 | `renderer` 的 `AudioOutput`、`AudioStream` |
-| `VideoSinkFactory`、`VideoSink`（`VideoOutput`） | 出畫面：`show` 說現在是哪一張、接下來各在什麼時間，每次都換掉之前說的全部；空的是留在現在這一張。它說畫面不見了（`VideoEvent::Lost`）時會重說一次 | `renderer` 的 `VideoOutput`、`Pictures` |
+| `VideoSinkFactory`、`VideoSink`（`VideoOutput`） | 出畫面：`show` 說現在是哪一張、接下來各在什麼時間，每次都換掉之前說的全部；空的是留在現在這一張。它說畫面不見了（`VideoEvent::Lost`）時會重說一次。在不在螢幕上由它說（`VideoEvent::Visible`），沒說過就是不在 | `renderer` 的 `VideoOutput`、`Pictures` |
 | `VideoDecoderFactory`（也在 `VideoOutput` 裡，可以沒有） | 先試的解碼器，例如顯示卡的；建不出來、中途不行了就用這個 process 裡的 | 還只有測試的（`tests/it/hardware.rs`） |
 | `PlayerClient` | 聽 player 說發生了什麼：長度、`Ready`（`readyState` 的後四級）、播完、錯誤。每件事都帶著那之前 `seek` 過幾次：和元素自己數的不一樣，就是跳之前的事 | 元素的那一邊。呼叫時 player 的鎖還拿著，所以不能回頭呼叫 player，排一個 task 就好 |
 
@@ -89,7 +89,7 @@ decoder.finish();                                          // 沒有下一包了
 ## player 怎麼運作
 
 - **幾條 thread 碰到同一個 player**：頁面的（播、暫停、問位置）、它的 `Media`（讀檔案、解聲音）、聲音的（拿走解好的、說什麼時候聽得到），有影像時還有它的 `VideoDecoder`。共用的狀態在一把鎖後面，讀檔案、解碼、叫 `ready` 和 `VideoSink::show` 時都不拿著它。
-- **`Media` thread 有事做才有**（`MediaThreads`）：先解好一些（在播的 2 秒，暫停中的 0.5 秒，`Preload::Metadata` 只要第一段，有了就說 `Ready::Enough`），夠了就收掉，剩一半時再開。一個 renderer 最多 `MAX_MEDIA_THREADS` 條，超過的排隊，在播的先。
+- **`Media` thread 有事做才有**（`MediaThreads`）：先解好一些（在播的 2 秒，暫停中的 0.5 秒，`Preload::Metadata` 只要第一段，有了就說 `Ready::Enough`），夠了就收掉，剩一半時再開。一個 renderer 最多 `MAX_MEDIA_THREADS` 條，超過的排隊，在播的先。過一陣子才有事做的（停著的影像）不各佔一條：由一條替全部的等（`Pool::start_later`）。
 - **有 200 ms 才開始出聲**，中途斷掉之後也一樣，不然馬上又會斷。檔案已經到底時不用等。
 - **位置照輸出說的算**（`AudioClock`）：「第幾個 frame 在什麼時候出來」，前後的照取樣率推。它說的時候那個 frame 多半還沒出來，所以要能往前推。不超過給出去的，也不往回走。暫停時停在當下，聲音實際停的地方晚一點點，接著播時從那裡開始，不會重複也不會漏。
 - **改速度**（`Player::set_playback_rate`，`audio_renderer_algorithm`）：解好的是原來的速度，輸出要的時候才改，所以改了之後只有已經給出去的還是舊的速度。
@@ -122,7 +122,10 @@ decoder.finish();                                          // 沒有下一包了
 - **兩條軌的封包由 `TrackReader` 一起讀**：兩條都有 2 秒了才停。影像的放進佇列；聲音已經夠了、影像還不夠時，讀到的聲音先留著不解。一共最多 150 MiB，超過就當檔案到這裡為止（Chromium 也是）。
 - **跳了之後，那裡的那一張解好之前，原本的畫面留著**。解碼器要由它的 thread 清空，在那之前它給的都不要；中間沒有別張用到的不解。
 - **循環時影像也接得起來**：兩輪的封包交給同一個解碼器，時間加上那一輪的開頭。半路關掉時，已經交給解碼器的下一輪記成不要，它給了就丟。
-- **解碼器不行了（`Lost`）就換這個 process 裡的**，從最後一個時間已經到了的 key frame 接，所以那之後的封包留著（只有可能不行的解碼器才留）。只在 GPU 上的畫面和 GPU process 一起不見時，清空同一個解碼器再解一次。
+- **沒有人等下一張 10 秒後就放掉解碼器**（`LEFT`，`State::see_who_watches`）：暫停、播完，或在播但是不在螢幕上（捲出去、分頁在背景）。看得到的那一張留著，聲音和時間照走。要找的那一張還沒解好時不算，所以沒有人看時拖曳照樣會有新的一張。
+- **之後換一個解碼器從最後一個時間已經到了的 key frame 接**，所以那之後的封包都留著，不用重新讀檔案。趕到現在的位置之前，原本那一張不換；中間沒有別張用到的不解。
+- **要趕的超過 300 張時不放**（`is_far_from_key`；1080p 約 0.5 到 0.7 秒），那之後的封包超過 75 MiB 時也一樣：照有人看時那樣解，等下一個 key frame 的時間到了再放。
+- **解碼器不行了（`Lost`）就換這個 process 裡的**，也從那個 key frame 接。只在 GPU 上的畫面和 GPU process 一起不見時，清空同一個解碼器再解一次。
 - **關掉 player 不等解碼器**：影像的 thread 自己收，解碼器卡住時也只有它卡住。
 
 ## 拆和解怎麼運作

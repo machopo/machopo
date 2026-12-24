@@ -763,6 +763,8 @@ impl Shared {
         if state.track.is_none() || state.failed {
             return;
         }
+        let now = TimeTicks::now();
+        state.see_who_watches(now);
         let ahead = state.ahead();
         let all = state.end.is_some();
         // A picture that has to be decoded first is waited for only here: as it
@@ -771,7 +773,10 @@ impl Shared {
         let start = duration_of(frames(start), state.rate());
         let video = state.video.as_ref();
         let is_seen = video.is_none_or(|video| video.pictures.is_found());
-        let can_start = video.is_none_or(|video| video.pictures.can_start(start));
+        let can_start = video.is_none_or(|video| {
+            // If none are decoded there is nothing to wait for.
+            video.pictures.can_start(start) || !state.needs_decoder(video, now)
+        });
         if can_start && (all || ahead >= state.frames_for(START)) {
             state.hold = false;
         }
@@ -802,7 +807,7 @@ impl Shared {
             state.clock = Some(AudioClock {
                 rate: state.rate(),
                 frame: 0,
-                at: TimeTicks::now(),
+                at: now,
                 until: None,
             });
             self.see_to_pictures(state);
@@ -820,10 +825,11 @@ impl Shared {
         self.tell(state, PlayerEvent::Ready(Ready::Current));
     }
 
-    fn end(&self, state: &mut State, at: TimeTicks) {
+    fn end(self: &Arc<Self>, state: &mut State, at: TimeTicks) {
         state.over = Some(at);
         state.sink = None;
         self.tell(state, PlayerEvent::Ended { at });
+        self.see_to_pictures(state);
     }
 
     /// [`State::position`]; and tells of one that nobody hears that it has
@@ -840,7 +846,7 @@ impl Shared {
     /// Sees to what follows from the time of one that nobody hears, which no
     /// sink tells: whenever somebody asks where it is, too, as its `Media`
     /// thread may wait for the file.
-    fn keep_time(&self, state: &mut State, now: TimeTicks) {
+    fn keep_time(self: &Arc<Self>, state: &mut State, now: TimeTicks) {
         if state.over.is_some() || !state.silent || state.clock.is_none() {
             return;
         }
@@ -855,7 +861,7 @@ impl Shared {
     }
 
     /// What there is to do now.
-    fn next(&self, state: &mut State) -> Next {
+    fn next(self: &Arc<Self>, state: &mut State) -> Next {
         self.keep_time(state, TimeTicks::now());
         if state.closed || state.failed || state.over.is_some() {
             return Next::Rest;
@@ -1053,11 +1059,12 @@ impl Shared {
     }
 
     /// It goes no further, for what is in its file.
-    fn fail(&self, state: &mut State, error: Error) {
+    fn fail(self: &Arc<Self>, state: &mut State, error: Error) {
         state.heard = self.position(state, TimeTicks::now());
         state.close_sink(0);
         state.failed = true;
         self.tell(state, PlayerEvent::Error(error));
+        self.see_to_pictures(state);
     }
 
     /// The track is decoded to its end, which is at `end`: it starts again
@@ -1239,8 +1246,7 @@ impl AudioSource for Source {
 }
 
 #[cfg(test)]
-mod tests {
-
+pub(crate) mod tests {
     use super::*;
     use crate::{Jumps, ReadError};
 
@@ -1306,6 +1312,11 @@ mod tests {
         );
         player.play();
         player
+    }
+
+    /// One that is over, for who only has to tell it from others.
+    pub(crate) fn any() -> Arc<Shared> {
+        Arc::clone(&playing(1).0)
     }
 
     /// Does what its `Media` thread would, until that would sleep.

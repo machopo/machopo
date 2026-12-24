@@ -50,6 +50,7 @@ FFmpeg 自己的記憶體錯誤（解析壞資料時越界）不在這個保證�
 | `frame.rs` | `RawFrame::rows` | 讀 `buf[]` 指到的 `AVBufferRef`（A1） |
 | `frame.rs` | `Rows` 的 `Send`、`Sync`、`get` | I3；`get` 是 `unsafe fn`：呼叫的人保證 frame 還在（I5）；A3、A4 |
 | `video.rs` | `VideoPlane::row` | 借用 `VideoFrame`（I5） |
+| `memory.rs` | `give_large_blocks_back` 的 `mallopt` | 只有 Linux 的 glibc。man page 說它不是 thread-safe；它在 lock 裡改 glibc 自己的兩個數字（`mp_.mmap_threshold`、`mp_.no_dyn_threshold`），而 `free` 本來就在任何 thread、不加 lock 改第一個、讀第二個（2.44 的 `malloc/malloc.c`）。兩個數字只決定下一塊記憶體從哪裡來，碰巧同時改到時最多是這次的設定沒有用，下一次開解碼器會再設 |
 | `audio.rs` | `AudioFrame` 的 `Send`、`Sync`、`samples` | I3、I5、A2 到 A4；任何 bit 都是合法的 `f32` |
 
 ## 已知的例外

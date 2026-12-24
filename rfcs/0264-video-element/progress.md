@@ -17,7 +17,7 @@
 | 1g 請求的 destination `video`、換下一個 `<source>`、`canPlayType`、靜音的自動播放 | ✅ | 2026-12-24 |
 | 1h WPT、情境、`about:demo`、整段的檢查 | ✅ | 2026-12-24 |
 | 2a WebM 和 MP4 裡的 VP9 | ✅ | 2026-12-24 |
-| 2b 沒有人看時不解碼；解碼器 10 秒沒有用到就放掉 | 🚧 | |
+| 2b 沒有人看時不解碼；解碼器 10 秒沒有用到就放掉 | ✅ | 2026-12-25 |
 | 2c 沒有聲音的影片在背景分頁裡暫停 | | |
 | 2d 用真的 `<video>` 量 1080p 60 fps；整段的檢查 | | |
 | 3 控制列、`poster`、全螢幕 | | |
@@ -25,7 +25,7 @@
 
 ## 驗收
 
-指令的簡寫：**拆**是 `cargo test -p media --test it mp4_pictures`，**WebM** 是 `cargo test -p media --test it webm_pictures`，**下載**是 `cargo test -p media --test it download`，**解**是 `cargo test -p media --test it video_decoder`，**單元**是 `cargo test -p media --lib`，**播**是 `cargo test -p media --test it player_video`，**交**是 `cargo test -p renderer --lib video_output`，**元素**是 `cargo test -p renderer --lib media_player`。
+指令的簡寫：**拆**是 `cargo test -p media --test it mp4_pictures`，**WebM** 是 `cargo test -p media --test it webm_pictures`，**下載**是 `cargo test -p media --test it download`，**解**是 `cargo test -p media --test it video_decoder`，**單元**是 `cargo test -p media --lib`，**播**是 `cargo test -p media --test it player_video`，**沒人看**是 `cargo test -p media --test it player_unwatched`（真的等 10 秒，共約 20 秒），**交**是 `cargo test -p renderer --lib video_output`，**元素**是 `cargo test -p renderer --lib media_player`。
 
 | 步驟 | 項目 | 怎麼驗證 |
 | --- | --- | --- |
@@ -92,6 +92,14 @@
 | | 讀不到、被打斷、壞掉的檔案 | `cargo test -p media --test it broken_pictures` |
 | | `canPlayType()` 對 `video/webm` 和 `vp09` | 單元：`what_a_types_parameter_names` |
 | | WebM 的影音對得上；`about:demo` 換成 WebM 照樣播、拖曳 | `cargo test -p browser --test it a_flash_is_seen_as_its_beep_is_heard`、`python3 scripts/test.py scenarios video` |
+| 2b | 暫停、播完、從沒播過、播不下去的，10 秒後放掉解碼器，看得到的那一張留著；再播時接得上，一張都不少 | 沒人看：`one_that_never_played`、`one_that_is_paused`、`one_that_has_ended`、`one_that_has_failed`、`one_that_is_at_its_last_picture` |
+| | 在播但看不到的也一樣，聲音和時間照走；回來時從最後一個 key frame 解起，不快轉中間的；10 秒以內回來的不受影響 | 沒人看：`one_that_nobody_sees`、`one_that_nobody_sees_or_hears`、`one_that_is_seen_now_and_then`；單元：`it_goes_on_after_a_rest` |
+| | 看不到時按播放、拖曳、畫面來得慢 | 沒人看：`one_that_is_played_unseen`、`one_whose_pictures_are_late` |
+| | 要趕超過 300 張、封包太多時照樣解，到下一個 key frame 再停；過去的封包會丟掉 | 沒人看：`one_whose_keys_are_far_apart`、`one_that_is_paused_far_from_a_key`、`one_without_sound`；單元：`it_may_be_too_far_to_go_back` |
+| | 很多部一起停著只有一條 thread 在等，不擋別的，先到的先放；關掉 player 不用等到那時 | 沒人看：`many_at_once`、`one_that_comes_while_another_rests`、`the_first_goes_first`、`one_that_is_dropped`；單元：`those_that_wait_have_their_turn_when_it_is_time` |
+| | 只在 GPU 上的畫面不見了，放掉解碼器之後也拿得回來 | 沒人看：`one_whose_picture_is_lost` |
+| | 捲出畫面、分頁到背景傳得到播放器 | 交：`it_hears_whether_it_is_on_the_screen` |
+| | Linux 上放掉的記憶體還給系統 | `cargo test -p media_ffmpeg --test it memory` |
 
 ## 做過的檢查
 
@@ -204,3 +212,16 @@
 - mutation test：弄壞 104 個地方，漏了 12 個。4 個弄壞的是多餘的程式（找 key frame 時分開看聲音、記著索引裡有沒有影像），拿掉了；7 個補了測試，重跑都抓到；剩下 1 個等價（`docs/test-gaps.md`）。
 - **WPT 納管多了 4 個檔案**（`media-src-7_1.html`、`media-src-redir-bug.sub.html`、`clip-path-scaled-video.html`、`video-loading-eager.html`），各重複 5 次都過。原本預期失敗的 10 項現在過了：`canPlayType.html` 的 7 項，`mixed-content` 的兩份 `.ini` 整份拿掉。跑的範圍是納管的檔案裡有 `<video>`、`<audio>` 或 WebM 的。
 - **變成沒過的兩個**：`video-aspect-ratio.html`、`video_loop_base.html`。它們問會不會播 VP9，會的話就拿 `2x2-green.webm`，那個檔案裡面卻是 VP8，照決定不支援。原因寫在各自的 `.ini`。
+
+**2b**
+
+2026-12-25，同一台。
+
+- `cargo test`：`media` 480、`media_ffmpeg` 59、`renderer` 427、`browser` 888，全過；clippy、`cargo fmt --check` 和 `sanity.py` 的八項也是。
+- **300 張要趕多久**：1080p 0.46 到 0.71 秒，4K 0.86 到 0.91 秒（`details.md` 的「同時很多部」）。決定時估 0.6 秒，數字不改。
+- **記憶體**：20 部 1080p 各解 30 張後停著是 835 MB，放掉解碼器後剩 40 MB（沒有改 glibc 的設定時剩 626 MB）；4 部 4K 從 1,343 MB 剩 41 MB（沒有改時 1,263 MB）。
+- 新的測試一次跑 16 到 24 份找不穩定的，途中找到三個實作的錯，都改了：
+  - key frame 隔很遠的影片在背景趕路時，丟掉的那幾張沒算進「還差幾張」，以為夠近了，解碼器開了馬上又關。
+  - 換新的解碼器之前就記成「來不及了」，趕上之後多丟一張。
+  - 放掉解碼器時沒有重說現在這一張，看的人手上可能還排著之後的。
+- mutation test：弄壞 82 個地方，漏了 18 個。6 個弄壞的是多餘的程式，拿掉了；9 個補了測試，重跑都抓到；剩下 3 個看不出或做不出來（`docs/test-gaps.md`）。

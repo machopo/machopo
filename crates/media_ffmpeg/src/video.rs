@@ -8,6 +8,7 @@ use crate::context::Context;
 use crate::error::Error;
 use crate::ffi;
 use crate::frame::{RawFrame, Rows};
+use crate::memory;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoCodec {
@@ -46,6 +47,7 @@ impl VideoDecoder {
         limits: VideoLimits,
         threads: u32,
     ) -> Result<Self, Error> {
+        memory::give_large_blocks_back();
         let codec = match codec {
             VideoCodec::H264 => ffi::AVCodecID::AV_CODEC_ID_H264,
             VideoCodec::Vp9 => ffi::AVCodecID::AV_CODEC_ID_VP9,

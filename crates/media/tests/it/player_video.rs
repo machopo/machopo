@@ -30,17 +30,17 @@ use crate::video_decoder::{Seen, content, expected, expected_of_vp9, pictures};
 
 /// How long a picture of a [`Movie`] is seen, and how many frames of its sound that
 /// is.
-const LONG: Duration = Duration::from_millis(40);
-const FRAMES: u64 = RATE as u64 / 25;
+pub(crate) const LONG: Duration = Duration::from_millis(40);
+pub(crate) const FRAMES: u64 = RATE as u64 / 25;
 
 /// What plays a file, and all that it plays it with.
-struct Cinema {
-    player: Player,
-    speaker: Arc<Speaker>,
-    screen: Arc<Screen>,
-    told: Told,
+pub(crate) struct Cinema {
+    pub(crate) player: Player,
+    pub(crate) speaker: Arc<Speaker>,
+    pub(crate) screen: Arc<Screen>,
+    pub(crate) told: Told,
     /// When the pictures of the file are seen, one after another.
-    times: Vec<Duration>,
+    pub(crate) times: Vec<Duration>,
     rate: u32,
     /// How often its sound was flushed, from which frame on, and how many were asked
     /// for since.
@@ -49,15 +49,15 @@ struct Cinema {
     given: u64,
 }
 
-type Decoders = Option<Arc<dyn VideoDecoderFactory>>;
+pub(crate) type Decoders = Option<Arc<dyn VideoDecoderFactory>>;
 
 /// What it is made of.
-struct Parts {
-    source: Arc<dyn DataSource>,
-    decoders: Decoders,
-    preload: Preload,
-    threads: MediaThreads,
-    screen: Arc<Screen>,
+pub(crate) struct Parts {
+    pub(crate) source: Arc<dyn DataSource>,
+    pub(crate) decoders: Decoders,
+    pub(crate) preload: Preload,
+    pub(crate) threads: MediaThreads,
+    pub(crate) screen: Arc<Screen>,
 }
 
 impl Parts {
@@ -71,11 +71,11 @@ impl Parts {
         }
     }
 
-    fn of_movie(movie: &Movie, hardware: &Arc<Hardware>) -> Self {
+    pub(crate) fn of_movie(movie: &Movie, hardware: &Arc<Hardware>) -> Self {
         Self::of(movie.file(Index::First), Some(hardware.clone()))
     }
 
-    fn plays(self, times: Vec<Duration>, rate: u32) -> Cinema {
+    pub(crate) fn plays(self, times: Vec<Duration>, rate: u32) -> Cinema {
         let speaker = Speaker::new();
         let (client, told) = client();
         let player = Player::new(
@@ -100,12 +100,12 @@ impl Parts {
     }
 }
 
-fn hardware(kind: Kind) -> Arc<Hardware> {
+pub(crate) fn hardware(kind: Kind) -> Arc<Hardware> {
     Arc::new(Hardware::new(kind))
 }
 
 /// When the pictures of a movie are seen that has so many.
-fn times(count: usize) -> Vec<Duration> {
+pub(crate) fn times(count: usize) -> Vec<Duration> {
     let mut times: Vec<_> = (0..count).map(|at| LONG * shown(at) as u32).collect();
     times.sort();
     times
@@ -136,18 +136,18 @@ impl Cinema {
     }
 
     /// Its sink was flushed, or is a new one: its first frame is `from` now.
-    fn is_from(&mut self, flushes: u32, from: u64) {
+    pub(crate) fn is_from(&mut self, flushes: u32, from: u64) {
         (self.flushes, self.from, self.given) = (flushes, from, 0);
     }
 
     /// The first frame that wasn't asked for.
-    fn at(&self) -> u64 {
+    pub(crate) fn at(&self) -> u64 {
         self.from + self.given
     }
 
     /// The speaker asks for `frames`, once there are as many or no more. Returns what
     /// it gets.
-    fn give(&mut self, frames: u64) -> (Rendered, Vec<i32>) {
+    pub(crate) fn give(&mut self, frames: u64) -> (Rendered, Vec<i32>) {
         self.speaker.wait_for_source();
         loop {
             self.speaker.calls();
@@ -163,7 +163,7 @@ impl Cinema {
 
     /// All that was asked for has been heard, and the next frame comes at a time that
     /// is far off, which is returned.
-    fn is_heard(&self) -> TimeTicks {
+    pub(crate) fn is_heard(&self) -> TimeTicks {
         let at = self.goes_on();
         // As if it were then: it doesn't go back after that.
         self.player.position(at);
@@ -188,7 +188,7 @@ impl Cinema {
 
     /// Waits until the picture is seen that is of the next frame, and as many follow
     /// as are ready, each at its time, if that frame comes `at` then.
-    fn sees(&self, at: TimeTicks) {
+    pub(crate) fn sees(&self, at: TimeTicks) {
         let seen = self.number_at(self.at());
         let after = |time: &Duration| {
             let after = time.as_secs_f64() - self.at() as f64 / f64::from(self.rate);
@@ -203,14 +203,14 @@ impl Cinema {
     }
 
     /// Waits until the picture is seen that is of the next frame, and none follows.
-    fn sees_one(&self) {
+    pub(crate) fn sees_one(&self) {
         let seen = self.times[self.number_at(self.at())];
         self.screen.until_told(seen, &[]);
     }
 
     /// It plays until all before `frame` is heard, each picture being seen in its
     /// turn.
-    fn plays_to(&mut self, frame: u64) {
+    pub(crate) fn plays_to(&mut self, frame: u64) {
         while self.at() < frame {
             let step = u64::from(self.rate) / 25;
             let (rendered, _) = self.give(step.min(frame - self.at()));
@@ -223,7 +223,7 @@ impl Cinema {
     }
 
     /// And until its end.
-    fn plays_out(&mut self) {
+    pub(crate) fn plays_out(&mut self) {
         while self.give(u64::from(self.rate) / 25).0 != Rendered::Last {
             self.sees(self.is_heard());
         }
@@ -235,7 +235,7 @@ impl Cinema {
 
     /// Its decoder fell behind, and has caught up by `frame`. Until then some may be
     /// missing.
-    fn catches_up(&mut self, frame: u64) {
+    pub(crate) fn catches_up(&mut self, frame: u64) {
         loop {
             self.is_heard();
             let time = self.times[self.number_at(self.at())];
@@ -251,16 +251,16 @@ impl Cinema {
 
     /// Its threads have done by now, most likely, what they do of themselves: nothing
     /// has them look again but what comes next.
-    fn settles(&self) {
+    pub(crate) fn settles(&self) {
         std::thread::sleep(Duration::from_millis(30));
     }
 
     /// Its sound has stopped, after all that was asked for.
-    fn stops(&self, reason: StopReason) {
+    pub(crate) fn stops(&self, reason: StopReason) {
         self.speaker.tell(stopped(self.flushes, self.given, reason));
     }
 
-    fn sought(&self, seeks: u32) {
+    pub(crate) fn sought(&self, seeks: u32) {
         until_sought(&self.told, seeks, Ready::Enough);
     }
 }
@@ -1221,19 +1221,18 @@ fn a_file_may_have_pictures_that_are_broken() {
     assert_eq!(cinema.speaker.all_calls(), []);
 }
 
-/// A movie without sound, each of whose pictures is as large as one may be, with
-/// nothing in it.
-struct Large {
+/// A movie without sound, whose pictures are large, with nothing in them.
+pub(crate) struct Large {
     head: Vec<u8>,
     len: u64,
 }
 
 impl Large {
-    fn of(count: usize) -> Self {
+    /// Of so many, each of which has so many bytes.
+    pub(crate) fn of(count: usize, long: usize) -> Self {
         let mut movie = Movie::new(count);
         movie.sound.samples.clear();
         let mut head = movie.file(Index::First);
-        let long = 16 << 20;
         let data = place(&head, b"mdat").start;
         head.truncate(data + 8);
         let (sizes, places) = (place(&head, b"stsz").start, place(&head, b"stco").start);
@@ -1288,7 +1287,7 @@ fn so_many_pictures_are_kept_at_most() {
     // None is decoded for now.
     let hardware = hardware(Kind::Waits);
     let mut parts = Parts::of_movie(&Movie::new(1), &hardware);
-    (parts.source, parts.threads) = (Arc::new(Large::of(27)), threads.clone());
+    (parts.source, parts.threads) = (Arc::new(Large::of(27, 16 << 20)), threads.clone());
     let cinema = parts.plays(times(27), RATE);
     // It would have two seconds of them before it plays.
     cinema.player.set_playback_rate(4.0, true);
@@ -1495,13 +1494,13 @@ fn what_comes_from_where_it_was_is_not_seen() {
 }
 
 /// A file, and what is told once nobody has it any more.
-fn kept(bytes: Vec<u8>) -> (Arc<dyn DataSource>, Receiver<()>) {
+pub(crate) fn kept(bytes: Vec<u8>) -> (Arc<dyn DataSource>, Receiver<()>) {
     let (dropped, drops) = channel();
     (Arc::new(Kept(Slow::whole(bytes), dropped)), drops)
 }
 
 /// The player of `cinema` is dropped, and all goes that it had.
-fn leaves_nothing(cinema: Cinema, hardware: &Hardware, file: &Receiver<()>) {
+pub(crate) fn leaves_nothing(cinema: Cinema, hardware: &Hardware, file: &Receiver<()>) {
     let Cinema {
         player,
         screen,

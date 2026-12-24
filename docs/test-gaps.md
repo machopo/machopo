@@ -152,6 +152,8 @@
 | Wayland 的 `wp_presentation` 更新率與沒有它時的量測（`crates/viz_platform/src/linux/vsync.rs`）、最小化時計時器接手再切回 | 只有一台 60 Hz 的螢幕；最小化和還原要人操作視窗（`linux::tests` 用沒有 role 的 surface 測計時器接手，callback 回來切回只有 `CallbackPacer` 的單元測試） | `CallbackPacer` 的單元測試與 mutation test、`refresh_interval_from_presentation_feedback` 的單元測試 | 有高更新率的螢幕時確認 `interval_ms` 跟著變 |
 | macOS 13 以下 `CADisplayLink` 版本閘門退回 `SoftwareVSyncSource`（`crates/viz_platform/src/macos/vsync.rs` 的 `available!(macos = 14.0)`） | 開發機為 macOS 26 且 CI 僅跑 Linux，測試不會在 macOS 13 上走進版本閘門退路 | 審查；工廠退路行為（`create_macos_vsync_source` 錯誤時退回 60 Hz `SoftwareVSyncSource`）已有單元測試守住 | 有 macOS 13 測試環境時跑一次 `viz_platform` 單元測試與真視窗啟動確認 |
 | `media_ffmpeg` 相信 FFmpeg 的部分裡和 thread 有關的（`crates/media_ffmpeg/src/context.rs`、`frame.rs`：參考計數是 atomic 的、解碼器自己的 thread 不寫使用者的 `AVCodecContext`、交出去的畫面除了已知的例外不再寫），和 `Drop` 有沒有放掉記憶體 | 編好的 FFmpeg 沒有 ThreadSanitizer 的標記，C 那一側的 data race 工具看不到；漏放只會多用記憶體，沒有測試失敗 | `crates/media_ffmpeg/soundness.md` 的「相信 FFmpeg 的」寫著每一條看過哪個檔案；`h264_fields.rs` 和 `bad_data.rs` 比對交出去的畫面有沒有變（只看得到還留在手上的），1 到 4 條執行緒 | 升級 FFmpeg 時照 `soundness.md` 的「升級時」重看 |
+| `media` 的影像 thread 自己到時間起來時（`player/video_renderer.rs` 的 `work_on_pictures`）記著它在跑 | 沒記時，只有它正在關解碼器的那一刻又有人要看，之後的通知才會漏掉；測試做不出這個先後 | 審查 | 假的硬體解碼器能停在關閉的途中時（`player_video.rs` 的 `Gate` 有一半）補一個 |
+| `media_ffmpeg` 改 glibc 的設定時（`crates/media_ffmpeg/src/memory.rs` 的 `mallopt`），別的 thread 正在 `malloc`、`free` | man page 說它不是 thread-safe；glibc 沒有 ThreadSanitizer 的標記，碰巧同時發生時也看不出來 | `crates/media_ffmpeg/soundness.md` 寫著讀過 glibc 的哪裡：`free` 本來就在任何 thread 不加 lock 改同樣的數字 | 換到別的 libc（例如 musl），或 glibc 改寫 `malloc` 時重看 |
 | FFmpeg 的解碼器的四個 fuzzer（`python3 scripts/test.py media_ffmpeg fuzz`） | 每天的 CI 只跑 20 分鐘，一種格式一個 process；帶檢查的 FFmpeg 沒有組合語言，組合語言裡的越界只在剛好當掉時看得到；同一個 struct 裡面的越界、讀到封包後面 64 個零裡面的，AddressSanitizer 看不到；data race 看不到 | 語料每天留下來接著用；找到的輸入全部再用平常的那一份跑一次；上游自己的 fuzz（OSS-Fuzz）也在找同樣的東西；renderer 的 sandbox 關住剩下的 | 有新的功能（交錯、多個 slice 這類）沒有走到時加一個用到它的樣本 |
 | FFmpeg 有沒有我們還沒有的修正（每天的 CI 的 `ffmpeg-release`） | 只看出了的修正版：已經在 `release/9.1` 分支上、還沒出版的看不到；也不說那一版修的東西在不在我們編進去的部分；這個系列不再出修正版時沒有東西會說 | 失敗時印出兩版之間的 commit 的網址；新的系列每天都印在 log 裡 | 看到 FFmpeg 公布的漏洞碰到這四個解碼器、修正還沒出版時，照 fork 的 `README.machopo.md` 只拿那一個 |
 | Browser 轉送另一個通道的 region、自己的池子又沒有空的時，把內容複製進訊息的兩次複製在 trace 裡各是一個 span（`ipc` 的 `codec.rs` 的 `HELD_NAME` 那一段的 `ipc::CopyFromRegion`、`ipc::CopyToMessage`） | 要池子剛好沒有空的 region，計數的測試走的熱路徑碰不到；拿掉這兩個 span 時沒有測試失敗 | 審查：和轉送進 region 的那一處（有測試數著）並排 | 不處理：不是熱路徑 |
@@ -780,6 +782,8 @@
 - `media` 的 `player.rs` 的 `is_at` 每 64 KiB 才記一個位置、已經丟掉的部分不再記著：看不出，多記的只佔記憶體。留著是因為電台可以一直播下去。
 - `media` 的 `player.rs` 的 `position` 丟掉 `AudioTimeline` 裡已經播過的部分：看不出，多記的只佔記憶體。留著是因為頁面可以一直改速度，每次多一筆。
 - `media` 的 `player.rs` 的 `loaded` 先看長度是不是現在才知道，才叫 `Media` thread 去看：不看也一樣，只是每次檔案停止下載時多開一條馬上收掉的 thread。
+- `media` 的 `media_threads.rs` 的 `next` 只留一條 thread 等過一陣子才有事做的 player：每條都等也看不出，只是多佔著 thread。
+- `media` 的 `player/video_renderer.rs` 的 `see_to_pictures` 在影像的 thread 沒在跑時丟掉已經過去的封包：看不出。不丟時積到 300 張或 75 MiB，影像的 thread 會起來一次把它們丟掉，中間多佔著記憶體。
 - `media` 的 `mpeg_audio_demuxer.rs` 的 `seek` 把要找的位置加上編碼器在開頭補的那段：看不出。不加時只是早一點點開始（多半 25 ms），往前多讀的一秒照樣夠解碼器用。留著是因為兩邊的位置本來就差那麼多。
 - `media` 的 `mp4_samples.rs` 的 `at` 找一張畫面在 `ctts` 的第幾行：剛好是一行的結尾時，停在那一行或下一行都一樣。`next` 讀之前自己會換到下一行。
 - `media` 的 `webm_demuxer.rs` 的 `look_for_keys` 看要去的時間是不是在知道的最後一個 cluster 之前：剛好相等時算不算都一樣。要去的時間是那個 sample 結束前的最後一奈秒，不會剛好是 cluster 開始的時間。

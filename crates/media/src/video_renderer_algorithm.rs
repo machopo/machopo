@@ -22,15 +22,29 @@ pub(crate) const MOST_READY: usize = 4;
 /// With so many the decoder has caught up.
 const CAUGHT_UP: usize = 2;
 
+/// How many pictures another decoder may have to go through to come to the one that
+/// is due, for this one to be let go of: at 1920x1080 that takes half a second or
+/// so. Most files have a key every 250 at least, as encoders make them if they
+/// aren't told anything.
+const MOST_BEHIND: usize = 300;
+
 pub(crate) struct VideoRendererAlgorithm {
     config: VideoConfig,
     /// What was read and the decoder hasn't got yet, in the order in which it gets
     /// it.
     packets: VecDeque<Arc<VideoPacket>>,
-    /// What it has got since the last key that is due, if another decoder may have
-    /// to go on from there.
+    /// What it has got since the last key that is due: another decoder may have to
+    /// go on from there.
     sent: VecDeque<Arc<VideoPacket>>,
+    /// Whether that is all of it. It isn't if it was too much, until there is
+    /// another key.
     keeps_sent: bool,
+    /// How many the decoder didn't get, as it could do without, since the last key that
+    /// is due.
+    left_out: usize,
+    /// The decoder is in another process, which may be gone from one moment to the
+    /// next, or its pictures.
+    may_be_lost: bool,
     /// How many bytes those two have.
     bytes: usize,
     /// From when on pictures may be seen that haven't been read; none if all have
@@ -47,6 +61,8 @@ pub(crate) struct VideoRendererAlgorithm {
     /// The first of them is the one that is seen. Until that is known, after it was
     /// sent elsewhere, none of them is.
     is_found: bool,
+    /// Where it was as this decoder came: what is before that is over.
+    began: Duration,
     /// The decoder is too slow: it doesn't get what it can do without.
     is_skipping: bool,
     /// What the decoder gets next doesn't follow what it has.
@@ -68,7 +84,9 @@ impl VideoRendererAlgorithm {
             config,
             packets: VecDeque::new(),
             sent: VecDeque::new(),
-            keeps_sent: false,
+            keeps_sent: true,
+            left_out: 0,
+            may_be_lost: false,
             bytes: 0,
             read_to: Some(Duration::ZERO),
             in_decoder: Vec::new(),
@@ -76,6 +94,7 @@ impl VideoRendererAlgorithm {
             ready: VecDeque::new(),
             most_ready: MOST_READY,
             is_found: false,
+            began: Duration::ZERO,
             is_skipping: false,
             needs_reset: false,
         }
@@ -85,12 +104,15 @@ impl VideoRendererAlgorithm {
         &self.config
     }
 
-    /// There is another decoder from now on, of whose pictures others may have so
-    /// many, and which may be lost or not.
-    pub(crate) fn set_decoder(&mut self, most_held: usize, may_be_lost: bool) {
+    /// There is another decoder from now on, when it is `time`. Others may have so
+    /// many of its pictures, and it may be lost or not.
+    pub(crate) fn set_decoder(&mut self, most_held: usize, may_be_lost: bool, time: Duration) {
         // Whoever shows them may still have one that is over.
         self.most_ready = most_held.saturating_sub(1).clamp(2, MOST_READY);
-        self.keeps_sent = may_be_lost;
+        self.may_be_lost = may_be_lost;
+        self.began = time;
+        // It isn't too slow because there was none.
+        self.is_skipping = false;
     }
 
     /// All that comes from now on is from elsewhere.
@@ -99,12 +121,15 @@ impl VideoRendererAlgorithm {
         self.read_to = Some(Duration::ZERO);
         self.ready.clear();
         self.is_found = false;
+        self.began = Duration::ZERO;
     }
 
     /// What the decoder has, and is to get, is of no use.
     fn forget_packets(&mut self) {
         self.packets.clear();
         self.sent.clear();
+        self.keeps_sent = true;
+        self.left_out = 0;
         self.bytes = 0;
         self.drained();
         self.is_skipping = false;
@@ -141,6 +166,7 @@ impl VideoRendererAlgorithm {
         if self.bytes > MOST_KEPT {
             // A decoder that is lost is rare: it goes on from the next key then.
             self.forget_sent(self.sent.len());
+            self.keeps_sent = false;
         }
         self.packets.push_back(Arc::new(packet));
     }
@@ -187,6 +213,22 @@ impl VideoRendererAlgorithm {
         while self.ready.get(1).is_some_and(|next| next.time <= time) {
             self.ready.pop_front();
         }
+        self.forget_passed(time);
+
+        self.is_found = self.is_found || self.finds(time);
+        let last = self.ready.back().map(|last| last.time);
+        let is_late = self
+            .to_come()
+            .any(|at| at <= time && last.is_none_or(|last| at > last));
+        if is_running && is_late && !self.is_on_the_way() {
+            self.is_skipping = true;
+        } else if !is_running || self.ready.len() >= CAUGHT_UP {
+            self.is_skipping = false;
+        }
+    }
+
+    /// What was read before the last key that is due at `time` is of no use.
+    pub(crate) fn forget_passed(&mut self, time: Duration) {
         // What the decoder gets before a key is seen before it: that is too late
         // once the key is due.
         let is_start = |packet: &Arc<VideoPacket>| {
@@ -199,20 +241,23 @@ impl VideoRendererAlgorithm {
                 self.bytes = packets.iter().map(|packet| packet.data.len()).sum();
                 self.packets = packets;
             }
-        } else if let Some(start) = self.sent.iter().rposition(is_start) {
+        } else if let Some(start) = self.sent.iter().rposition(is_start)
+            && start > 0
+        {
             self.forget_sent(start);
+            self.left_out = 0;
         }
+    }
 
-        self.is_found = self.is_found || self.finds(time);
-        let last = self.ready.back().map(|last| last.time);
-        let is_late = self
-            .to_come()
-            .any(|at| at <= time && last.is_none_or(|last| at > last));
-        if is_running && is_late {
-            self.is_skipping = true;
-        } else if !is_running || self.ready.len() >= CAUGHT_UP {
-            self.is_skipping = false;
-        }
+    /// Whether another decoder would need too long to come to `time`, from the last
+    /// key on that is due by then.
+    pub(crate) fn is_far_from_key(&self, time: Duration) -> bool {
+        let packets = self.sent.iter().chain(&self.packets);
+        let due = packets.filter(|packet| packet.time.is_some_and(|at| at <= time));
+        // Otherwise it would be nearer the more are left out on the way.
+        let due = due.count().saturating_add(self.left_out);
+        // There has to be room for what follows, too.
+        !self.keeps_sent || self.bytes > MOST_KEPT / 2 || due > MOST_BEHIND
     }
 
     /// When those are seen that have been read and aren't ready.
@@ -291,6 +336,7 @@ impl VideoRendererAlgorithm {
         while let Some(packet) = self.packets.pop_front() {
             if self.can_do_without(&packet, time) {
                 self.bytes = self.bytes.saturating_sub(packet.data.len());
+                self.left_out = self.left_out.saturating_add(1);
                 continue;
             }
             self.in_decoder.extend(packet.time.map(|time| Owed {
@@ -298,6 +344,7 @@ impl VideoRendererAlgorithm {
                 time,
                 is_wanted: true,
             }));
+            self.keeps_sent |= packet.is_key;
             if self.keeps_sent {
                 self.sent.push_back(Arc::clone(&packet));
             } else {
@@ -317,7 +364,18 @@ impl VideoRendererAlgorithm {
                 self.to_come().any(is_later)
             })
         };
-        (self.is_skipping || (!self.is_found && is_passed())) && !self.config.is_referred_to(packet)
+        let is_missed = if self.is_on_the_way() {
+            is_passed()
+        } else {
+            self.is_skipping
+        };
+        is_missed && !self.config.is_referred_to(packet)
+    }
+
+    /// Whether the decoder hasn't come yet to where it was sent, or to where it was
+    /// as it came.
+    fn is_on_the_way(&self) -> bool {
+        !self.is_found || self.ready_to().is_some_and(|last| last < self.began)
     }
 
     /// `frame` came out of the decoder.
@@ -331,6 +389,11 @@ impl VideoRendererAlgorithm {
             if !came.is_wanted {
                 return;
             }
+        }
+        // The one that is seen stays till the decoder has come to where it is.
+        let is_passed = |at: Duration| at > time && at <= self.began;
+        if self.to_come().any(is_passed) {
+            return;
         }
         match self.ready_to() {
             // As in a file whose times are wrong. Or it was there already.
@@ -360,6 +423,14 @@ impl VideoRendererAlgorithm {
         }
         self.bytes = packets.iter().map(|packet| packet.data.len()).sum();
         self.packets = packets;
+        self.keeps_sent = true;
+    }
+
+    /// Nobody waits for another picture, so there is no decoder any more; only the
+    /// one that is seen stays. The next decoder goes on as if this one was lost.
+    pub(crate) fn rest(&mut self) {
+        self.lost();
+        self.ready.truncate(1);
     }
 
     /// Pictures that were only on the GPU are gone. They are decoded again, from the
@@ -373,7 +444,7 @@ impl VideoRendererAlgorithm {
         }
         // If it isn't, the decoder is another one than theirs by now, which has yet
         // to give those.
-        if self.keeps_sent {
+        if self.may_be_lost {
             // It may be about to give one that is gone, too.
             self.lost();
             self.needs_reset = true;
@@ -607,7 +678,7 @@ mod tests {
 
         // One is seen though another is before it, if there is no room for that.
         let mut pictures = VideoRendererAlgorithm::new(config());
-        pictures.set_decoder(4, false);
+        pictures.set_decoder(4, false, at(0));
         for (kind, number) in [(KEY, 2), (NEEDED, 3), (NEEDED, 4), (NEEDED, 0)] {
             pictures.push(packet(kind, number));
         }
@@ -749,7 +820,7 @@ mod tests {
     #[test]
     fn sent_elsewhere_it_has_none_from_before() {
         let mut pictures = groups(2);
-        pictures.set_decoder(8, true);
+        pictures.set_decoder(8, true, at(0));
         sent(&mut pictures, 5, at(0));
         come(&mut pictures, [0, 1]);
         pictures.advance(at(1), true);
@@ -783,13 +854,13 @@ mod tests {
     #[test]
     fn what_was_to_follow_may_not() {
         let mut pictures = groups(2);
-        pictures.set_decoder(8, false);
+        pictures.set_decoder(8, false, at(0));
         let len = pictures.bytes;
         sent(&mut pictures, 11, at(0));
         come(&mut pictures, [0, 1]);
         pictures.advance(at(0), true);
         pictures.forget_from(at(9));
-        assert_eq!((pictures.read_to(), pictures.bytes), (None, 0));
+        assert_eq!((pictures.read_to(), pictures.bytes), (None, len / 2));
         assert!(len > 0 && !pictures.has_packets());
         // The decoder has some of them all the same.
         come(&mut pictures, (2..10).chain([13]));
@@ -821,7 +892,7 @@ mod tests {
     fn what_was_not_to_follow_may_all_the_same() {
         for may_be_lost in [false, true] {
             let mut pictures = groups(2);
-            pictures.set_decoder(8, may_be_lost);
+            pictures.set_decoder(8, may_be_lost, at(0));
             assert_eq!(sent(&mut pictures, 13, at(0))[9..], [9, 13, 11, 10]);
             come(&mut pictures, 0..10);
             pictures.advance(at(7), false);
@@ -888,7 +959,7 @@ mod tests {
     #[test]
     fn another_decoder_goes_on_from_the_last_key_that_is_due() {
         let mut pictures = groups(3);
-        pictures.set_decoder(8, true);
+        pictures.set_decoder(8, true, at(0));
         let all = pictures.bytes;
         // It has got the second key, but owes some from before that.
         sent(&mut pictures, 12, at(0));
@@ -911,21 +982,186 @@ mod tests {
         assert_eq!(pictures.bytes, all / 3 * 2);
         pictures.lost();
         assert_eq!(sent(&mut pictures, 2, at(9)), [9, 13]);
+    }
 
-        // One that can't be lost has nothing kept for others.
+    /// Nobody waits for another one: only what is seen stays, until the next decoder
+    /// has come to where it is by then.
+    #[test]
+    fn it_goes_on_after_a_rest() {
+        // In the middle of a picture, too: that is the one.
+        for time in [at(16), before(17)] {
+            let mut pictures = groups(3);
+            pictures.set_decoder(8, false, at(0));
+            sent(&mut pictures, 20, at(0));
+            come(&mut pictures, 0..13);
+            pictures.advance(at(10), true);
+            assert_eq!(seen(&pictures), [10, 11, 12]);
+            let bytes = pictures.bytes;
+            pictures.rest();
+            assert_eq!(seen(&pictures), [10]);
+            assert_eq!(pictures.bytes, bytes);
+            assert!(pictures.is_found() && !pictures.is_over());
+
+            // It is behind by then, of course.
+            pictures.advance(time, true);
+            assert!(pictures.is_skipping);
+            pictures.set_decoder(8, false, time);
+            pictures.advance(time, true);
+            assert!(!pictures.is_skipping);
+            assert_eq!(sent(&mut pictures, 6, time), [9, 13, 11, 17, 15, 16]);
+            for number in [9, 11, 13, 15] {
+                come(&mut pictures, [number]);
+                pictures.advance(time, true);
+                assert_eq!(seen(&pictures), [10], "{number}");
+            }
+            come(&mut pictures, [16]);
+            pictures.advance(time, true);
+            assert_eq!(seen(&pictures), [16]);
+        }
+
+        // It takes so long that the next one is due: then that one isn't decoded, and
+        // the last one before it is seen until it is.
         let mut pictures = groups(2);
-        pictures.set_decoder(8, false);
-        sent(&mut pictures, 12, at(0));
-        assert_eq!(pictures.bytes, all / 3 / 9 * 6);
+        pictures.set_decoder(8, false, at(0));
+        sent(&mut pictures, 3, at(0));
+        come(&mut pictures, [0]);
+        pictures.advance(at(0), true);
+        pictures.rest();
+        pictures.set_decoder(8, false, at(16));
+        pictures.advance(at(16), true);
+        assert_eq!(sent(&mut pictures, 5, at(16)), [9, 13, 11, 17, 15]);
+        assert!(sent(&mut pictures, 1, at(17)).is_empty());
+        come(&mut pictures, [9, 11, 13]);
+        assert_eq!(seen(&pictures), [0]);
+        come(&mut pictures, [15, 17]);
+        assert_eq!(seen(&pictures), [0, 15, 17]);
+
+        // Where it was then doesn't matter any more once it is sent elsewhere.
+        let mut pictures = groups(1);
+        pictures.set_decoder(8, false, at(9));
+        pictures.restart();
+        for (kind, number) in GROUP {
+            pictures.push(packet(kind, number));
+        }
+        pictures.set_read_to(None);
+        sent(&mut pictures, 9, at(0));
+        come(&mut pictures, [0]);
+        pictures.advance(at(0), false);
+        come(&mut pictures, [1, 2]);
+        assert_eq!(seen(&pictures), [0, 1, 2]);
+    }
+
+    #[test]
+    fn it_may_be_too_far_to_go_back() {
+        let long = |count: u32| {
+            let mut pictures = VideoRendererAlgorithm::new(config());
+            for number in 0..count {
+                let kind = if number == 0 { KEY } else { NEEDED };
+                pictures.push(packet(kind, number));
+            }
+            pictures
+        };
+        let most = MOST_BEHIND as u32;
+        let mut pictures = long(most + 10);
+        // Whether the decoder has some of them by now or not.
+        for count in [0, 100] {
+            sent(&mut pictures, count, at(0));
+            assert!(!pictures.is_far_from_key(before(most)), "{count}");
+            assert!(pictures.is_far_from_key(at(most)), "{count}");
+        }
+        // It is near again once the next key is due.
+        pictures.push(packet(KEY, most + 10));
+        pictures.forget_passed(before(most + 10));
+        assert!(pictures.is_far_from_key(before(most + 10)));
+        pictures.forget_passed(at(most + 10));
+        assert!(!pictures.is_far_from_key(at(most + 10)));
+
+        // Or as far as it was, if some are left out on the way.
+        let mut pictures = VideoRendererAlgorithm::new(config());
+        for number in 0..=most + 1 {
+            let kind = [KEY, NEEDED, LAST][number.min(1 + number % 2) as usize];
+            pictures.push(packet(kind, number));
+        }
+        sent(&mut pictures, 1, at(0));
+        come(&mut pictures, [0]);
+        pictures.advance(at(0), true);
+        pictures.set_decoder(4, false, at(most));
+        let count = sent(&mut pictures, 1_000, at(most)).len();
+        assert!(count < MOST_BEHIND * 2 / 3, "{count}");
+        assert!(pictures.is_far_from_key(at(most)));
         pictures.lost();
-        assert!(!pictures.has_packets(), "none of them starts anything");
-        assert_eq!(pictures.bytes, 0);
+        assert!(pictures.is_far_from_key(at(most)));
+        for (is_sent, number) in [(true, most + 2), (false, most + 3)] {
+            pictures.push(packet(KEY, number));
+            assert_eq!(
+                sent(&mut pictures, usize::from(is_sent) * 1_000, at(0)).is_empty(),
+                !is_sent
+            );
+            pictures.forget_passed(before(number));
+            assert!(pictures.is_far_from_key(before(number)) == is_sent);
+            pictures.forget_passed(at(number));
+            assert!(!pictures.is_far_from_key(at(number)));
+            assert_eq!(pictures.left_out, 0);
+        }
+        pictures.left_out = MOST_BEHIND;
+        pictures.restart();
+        pictures.push(packet(KEY, 0));
+        assert!(!pictures.is_far_from_key(at(0)));
+
+        // Or it is too much.
+        let large = |kind, number, len| {
+            let mut large = packet(kind, number);
+            let mut data = large.data.into_vec();
+            data.resize(len, 0);
+            large.data = data.into();
+            large
+        };
+        let mut pictures = long(1);
+        pictures.push(large(NEEDED, 1, MOST_KEPT / 2 - 6));
+        assert!(!pictures.is_far_from_key(at(0)));
+        pictures.push(packet(NEEDED, 2));
+        assert!(pictures.is_far_from_key(at(0)));
+
+        // Of which not all is kept, up to the next key.
+        sent(&mut pictures, 2, at(0));
+        pictures.push(large(NEEDED, 3, MOST_KEPT / 2));
+        assert!(!pictures.keeps_sent && pictures.sent.is_empty());
+        sent(&mut pictures, 2, at(0));
+        assert!(pictures.sent.is_empty() && pictures.bytes == 0);
+        assert!(pictures.is_far_from_key(at(0)));
+        for (kind, number) in [(NEEDED, 4), (KEY, 5), (NEEDED, 6)] {
+            pictures.push(packet(kind, number));
+            sent(&mut pictures, 1, at(0));
+            let kept = pictures.sent.len();
+            assert_eq!(kept, number.saturating_sub(4) as usize);
+            assert_eq!(pictures.is_far_from_key(at(0)), number < 5);
+        }
+
+        // Another decoder starts at the next key then, and so it does if it is sent
+        // elsewhere.
+        for is_sought in [false, true] {
+            let mut pictures = long(1);
+            sent(&mut pictures, 1, at(0));
+            pictures.push(large(NEEDED, 1, MOST_KEPT));
+            for (kind, number) in [(NEEDED, 2), (KEY, 3)] {
+                pictures.push(packet(kind, number));
+            }
+            assert!(pictures.is_far_from_key(at(0)));
+            if is_sought {
+                pictures.restart();
+                assert!(!pictures.has_packets());
+            } else {
+                pictures.lost();
+                assert_eq!(pictures.packets.len(), 1);
+            }
+            assert!(!pictures.is_far_from_key(at(0)));
+        }
     }
 
     #[test]
     fn what_was_only_on_the_gpu_is_decoded_again() {
         let mut pictures = groups(3);
-        pictures.set_decoder(8, true);
+        pictures.set_decoder(8, true, at(0));
         sent(&mut pictures, 20, at(0));
         come(&mut pictures, 0..13);
         pictures.advance(at(10), false);
@@ -940,7 +1176,7 @@ mod tests {
 
         // None of them is ready, but the decoder may have some.
         let mut pictures = groups(1);
-        pictures.set_decoder(8, true);
+        pictures.set_decoder(8, true, at(0));
         sent(&mut pictures, 5, at(0));
         pictures.gpu_was_lost();
         assert!(pictures.needs_reset());
@@ -956,12 +1192,12 @@ mod tests {
         // They are from a decoder that is lost, too, and the next one is at work on
         // what follows from there on.
         let mut pictures = groups(1);
-        pictures.set_decoder(8, true);
+        pictures.set_decoder(8, true, at(0));
         sent(&mut pictures, 5, at(0));
         come(&mut pictures, [0, 1]);
         pictures.advance(at(0), false);
         pictures.lost();
-        pictures.set_decoder(4, false);
+        pictures.set_decoder(4, false, at(0));
         sent(&mut pictures, 5, at(0));
         pictures.gpu_was_lost();
         assert!(!pictures.is_found() && !pictures.needs_reset());
@@ -974,7 +1210,7 @@ mod tests {
     fn so_many_are_ready_at_most() {
         for (most_held, most) in [(0, 2), (3, 2), (4, 3), (5, 4), (8, 4), (100, 4)] {
             let mut pictures = groups(1);
-            pictures.set_decoder(most_held, false);
+            pictures.set_decoder(most_held, false, at(0));
             sent(&mut pictures, 9, at(0));
             let mut count = 0;
             while pictures.wants_more(false) {
@@ -1016,7 +1252,7 @@ mod tests {
             ..packet(kind, number)
         };
         let mut pictures = VideoRendererAlgorithm::new(config());
-        pictures.set_decoder(8, true);
+        pictures.set_decoder(8, true, at(0));
         pictures.push(large(KEY, 0));
         pictures.push(large(NEEDED, 1));
         assert_eq!(sent(&mut pictures, 1, at(0)), [0]);

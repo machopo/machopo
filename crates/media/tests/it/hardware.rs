@@ -205,6 +205,21 @@ impl Hardware {
         self.made.lock().unwrap().len()
     }
 
+    /// How many there are.
+    pub(crate) fn count(&self) -> usize {
+        let made = self.made.lock().unwrap();
+        made.iter()
+            .filter(|shared| !shared.lock().is_closed)
+            .count()
+    }
+
+    /// Waits until there is none, though others have so many of their pictures.
+    pub(crate) fn until_gone(&self, held: usize) {
+        while self.count() > 0 || self.held() != held {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// Waits until nobody has any of them, or of their pictures.
     pub(crate) fn until_closed(&self) {
         for shared in &*self.made.lock().unwrap() {

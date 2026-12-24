@@ -28,6 +28,7 @@ mod context;
 mod error;
 mod ffi;
 mod frame;
+mod memory;
 mod video;
 
 pub use audio::{AudioCodec, AudioDecoder, AudioFrame};
