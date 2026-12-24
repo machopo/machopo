@@ -835,7 +835,7 @@ server 說得比較少時，600 秒的固定位元率的 MP3（沒有 Xing），
 - **WPT**：`media-elements`、`html/rendering/replaced-elements`、`content-security-policy/media-src`、`fetch/range`、`fetch/orb`、`mimesniff`、`html/dom`。`reflection-embedded.html` 有 76 項從預期不過變成過（`<audio>` 的 `loop` 和 `controls` 屬性，各 38 項；`loop` 是第 3 段做的，那時沒有跑到 `html/dom`），預期改了。另外 `dir_auto-pre-N-between-Rs.html` 和 `dir_auto-pre-mixed.html` 也變成過，是 `dir=auto` 的，這一段沒有動到，沒有改它們的預期。
 - 情境 `audio`、`demo-forms`、`focus-ring`、`popup-blocker`、`permissions-policy` 過；真的視窗的 `demo-forms`、`focus-ring` 也過。真的視窗的 `audio` 會出聲，留給人聽。
 - `test.py boundary` 84 個情境和 `--explore 20` 都照預期；`test.py browser fuzz` 四個各 5 分鐘，沒有找到問題（它的 `Cargo.lock` 跟上了 `media_base`）。
-- **還沒做的**：用耳朵聽人聲和音樂在其他速度的聲音（第 31 條）。
+- 人聲和音樂在其他速度的聲音（第 31 條）用耳朵聽過，正常（2026-12-24，Linux，release，內建喇叭）。
 
 ### 5a FFmpeg 的解碼器；Ogg 裡的 Opus
 
@@ -897,6 +897,7 @@ server 說得比較少時，600 秒的固定位元率的 MP3（沒有 Xing），
 - **`about:demo`** 的曲子多了 AAC（MP4）和 Opus（WebM）的檔案，情境 `audio` 換成這兩個各播到最後。
 - **情境裡一個先後的問題**（不是瀏覽器的）：按鍵不等選單在視窗裡打開，太早到的方向鍵進了頁面，直接換了選項，選單才打開並留著。第 4 段寫情境時看過這個樣子，那時以為是選單關得慢。改成先等選單打開，和 `demo-forms` 一樣。
 - 這一段只動了 `media`，沒有動到 Browser 和 renderer 之間的東西，所以沒有跑 `test.py boundary` 和 `browser fuzz`（第 4 段做完時跑過）。
+- **用耳朵聽過**（release，真的視窗，內建喇叭）：`about:demo` 的 Sound 那一段，連同 AAC 和 Opus，正常。
 - **還沒做的**：macOS（步驟的表下面列了要跑什麼）。Windows 和用耳朵聽 AAC、Opus，之後做了（見「第 3 到 5 段在 Windows 上」）。
 
 ### 第 3 到 5 段在 Windows 上
