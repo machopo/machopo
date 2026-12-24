@@ -858,6 +858,14 @@ fn resets_next(stream: &TcpStream, site: &Site) -> bool {
     }
 }
 
+/// Writes `body` as its reader takes it. Windows takes one write whole,
+/// however long: the server would be done with a body whose reader gives it
+/// up, and not know that it did.
+fn write_in_pieces(stream: &mut impl Write, body: &[u8]) -> std::io::Result<()> {
+    body.chunks(64 * 1024)
+        .try_for_each(|piece| stream.write_all(piece))
+}
+
 /// Answers one request, which came on `connection` (`reused`: it answered
 /// one before), with its route, which it returns (`None` if no request
 /// came, or the route leaves it unanswered): how the connection ends
@@ -989,7 +997,7 @@ fn serve(
             Some((at, _)) => route.body.split_at(at.min(route.body.len())),
             None => (&route.body[..], &[][..]),
         };
-        let mut sent = stream.write_all(first);
+        let mut sent = write_in_pieces(stream, first);
         if let Some((_, pause)) = route.body_pause {
             let _ = stream.flush();
             std::thread::sleep(pause);
@@ -998,7 +1006,7 @@ fn serve(
                 return None;
             }
         }
-        sent = sent.and_then(|()| stream.write_all(rest));
+        sent = sent.and_then(|()| write_in_pieces(stream, rest));
         if sent.is_err() {
             mark_abandoned(requests, index);
         }

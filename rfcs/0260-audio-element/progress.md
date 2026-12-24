@@ -39,7 +39,7 @@
 | 5d `media`：`.aac`（ADTS） | 完成 | 2026-12-24 |
 | 5e WPT、情境、整段的檢查 | 完成 | 2026-12-24 |
 
-**第 3 段起，Windows 和 macOS 等整份做完再一次測**（2026-12-23）。第 3 段沒有動到 `audio`、`ipc` 這些碰系統的 crate，第 4 段只把 `audio` 的重新取樣搬進 `media_base`；兩段都沒有平台專屬的程式。期間每一步照樣在 Linux 上跑 `media` 在這兩個 target 的 clippy。CI 只有 Linux，所以在那之前這兩個平台上沒有東西會抓到問題。到時候兩個平台各跑：
+**第 3 段起，Windows 和 macOS 等整份做完再一次測**（2026-12-23）。第 3 段沒有動到 `audio`、`ipc` 這些碰系統的 crate，第 4 段只把 `audio` 的重新取樣搬進 `media_base`；兩段都沒有平台專屬的程式。期間每一步照樣在 Linux 上跑 `media` 在這兩個 target 的 clippy。CI 只有 Linux，所以在那之前這兩個平台上沒有東西會抓到問題。Windows 2026-12-24 跑過了（見「第 3 到 5 段在 Windows 上」），剩 macOS。兩個平台各跑：
 
 - `cargo test --workspace`、`python3 scripts/test.py scenarios audio`。
 - 人聽 `about:demo` 的 `<audio>`：播、拖曳、勾「Again and again」之後接回開頭有沒有空隙；用它自己的控制列播、拖進度和音量、從「⋮」換速度；「File」換成 AAC 和 Opus 各播一次，和 WAV 的聽起來一樣（FFmpeg 的解碼器在這兩個平台上第一次用在頁面裡）。
@@ -897,4 +897,14 @@ server 說得比較少時，600 秒的固定位元率的 MP3（沒有 Xing），
 - **`about:demo`** 的曲子多了 AAC（MP4）和 Opus（WebM）的檔案，情境 `audio` 換成這兩個各播到最後。
 - **情境裡一個先後的問題**（不是瀏覽器的）：按鍵不等選單在視窗裡打開，太早到的方向鍵進了頁面，直接換了選項，選單才打開並留著。第 4 段寫情境時看過這個樣子，那時以為是選單關得慢。改成先等選單打開，和 `demo-forms` 一樣。
 - 這一段只動了 `media`，沒有動到 Browser 和 renderer 之間的東西，所以沒有跑 `test.py boundary` 和 `browser fuzz`（第 4 段做完時跑過）。
-- **還沒做的**：用耳朵聽 AAC 和 Opus；Windows 和 macOS（步驟的表下面列了要跑什麼）。
+- **還沒做的**：macOS（步驟的表下面列了要跑什麼）。Windows 和用耳朵聽 AAC、Opus，之後做了（見「第 3 到 5 段在 Windows 上」）。
+
+### 第 3 到 5 段在 Windows 上
+
+2026-12-24，i9-13900K（32 條邏輯核心）、Windows 11，程式是 `11296e40`，輸出是 INZONE Buds（2.4 GHz 無線耳機，48 kHz）。播放的程式沒有改。
+
+- `cargo test --workspace`：9,716 個過，跳過 4 個，2 個失敗：`browser` 的 `what_is_far_on_in_a_file_is_asked_for` 和 `a_long_file_is_asked_for_again_as_it_is_played`。
+- **那兩個是測試用的 server 的問題，改好了**：它們等 server 發現 client 放棄了 body。Windows 的一次 `send` 不管多長都整個收下（21 MiB 9 ms 就回來），server 寫完了，看不到後來的放棄。`net` 的 `test_server` 改成一次寫 64 KiB。改完重跑用到它的三個 crate，`net`（248+276）、`browser`（381+500）、`shell`（139+1,145）都過；`audio_element` 的 14 個重複跑 40 次沒有失敗。整個 workspace 沒有再跑一次。
+- 情境 `audio` 兩種鍵盤都過。
+- `about:demo` 用耳朵聽過，都正常：播放、用滑鼠拖進度和音量、換速度、「Again and again」接回開頭、AAC 和 Opus 的檔案。
+- 沒有做的：人聲和音樂在其他速度的聲音（第 31 條；demo 只有單音的曲子）。
