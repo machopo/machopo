@@ -67,6 +67,31 @@ fn a_stacking_contexts_children_are_in_paint_order() {
     assert_eq!(named(&found, &page.ids()), ["in-top"]);
 }
 
+/// A video's controls are its pictures' to those around: no positioned box in
+/// them is its stacking context's, whether that is the video or one around it.
+#[test]
+fn a_videos_controls_keep_what_is_in_them() {
+    let mut page = Page::with(
+        "<style>html, body { margin: 0 }</style>\
+         <video id=plain controls></video>\
+         <video id=own controls style='opacity: 0.5'></video>\
+         <div id=after style='position: relative'></div>",
+        crate::page::ensure_shadow_trees,
+    );
+    let view = page.lay_out(VIEWPORT);
+    let (found, _) = paint::stacking_children_walked_for_testing(&view);
+    assert_eq!(named(&found, &page.ids()), ["own", "after"]);
+    for (id, stacked) in [("plain", false), ("own", true)] {
+        let video = box_of(&view, page.id(id)).expect("a video's box");
+        assert_eq!(video.stacked, stacked);
+        assert!(!video.stacked_below);
+        let controls = &video.children[0].fragment;
+        assert!(!controls.stacked && controls.stacking_context);
+        let (found, _) = paint::stacking_children_walked_for_testing(controls);
+        assert!(!found.is_empty(), "{id}");
+    }
+}
+
 /// Finding them walks into the boxes on the way to them, not into the
 /// boxes with none below them, nor into a stacked box with none in it, nor
 /// into a stacking context with none in it.

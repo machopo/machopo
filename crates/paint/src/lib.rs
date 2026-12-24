@@ -3398,6 +3398,11 @@ impl Painter<'_> {
             if child.stacked {
                 continue;
             }
+            // Over the pictures, painted above.
+            if child.role == BoxRole::MediaControls {
+                self.stacking_context(child);
+                continue;
+            }
             if whole {
                 if !self.backgrounds(child) {
                     continue;
@@ -5434,9 +5439,13 @@ fn best_dash_gap(length: f32, dash: f32, gap: f32, closed: bool) -> f32 {
 /// pixels.
 /// Whether `fragment`'s children are painted whole, each where it comes
 /// in the line phase: a flex or grid container's items (Blink's
-/// `IsPaintedAtomically`).
+/// `IsPaintedAtomically`), and a video's controls.
 pub(crate) fn paints_children_whole(fragment: &BoxFragment) -> bool {
     fragment.style.display.is_flexible_or_grid()
+        || fragment
+            .children
+            .first()
+            .is_some_and(|child| child.fragment.role == BoxRole::MediaControls)
 }
 
 /// What a line paints, in the order it paints it.
@@ -5611,22 +5620,23 @@ fn assert_stacking_children_as_walked(
     ) {
         let node = fragment.node.or(around);
         let mut take = |child: &'f Arc<BoxFragment>| {
+            let in_place = child.role == BoxRole::MediaControls;
             assert_eq!(
                 child.stacked,
-                child.style.is_stacked(),
+                child.style.is_stacked() && !in_place,
                 "stacked: {:?}",
                 child.node
             );
             assert_eq!(
                 child.stacking_context,
-                child.style.is_stacking_context(),
+                child.style.is_stacking_context() || in_place,
                 "a stacking context: {:?}",
                 child.node
             );
-            if child.style.is_stacked() {
+            if child.stacked {
                 out.push((child.style.stack_level(), child, node));
             }
-            if !child.style.is_stacking_context() {
+            if !child.stacking_context {
                 walk(child, node, out);
             }
         };
@@ -5642,7 +5652,7 @@ fn assert_stacking_children_as_walked(
         places.for_each(|place| take(&place.fragment));
     }
     let mut walked = Vec::new();
-    if root.role == BoxRole::LayoutView || root.style.is_stacking_context() || root.top_layer_box {
+    if root.role == BoxRole::LayoutView || root.stacking_context || root.top_layer_box {
         walk(root, around, &mut walked);
     }
     walked.sort_by_key(|&(level, ..)| level);

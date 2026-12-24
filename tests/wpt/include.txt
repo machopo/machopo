@@ -1250,9 +1250,8 @@ content-security-policy/reporting-api/
 content-security-policy/sandbox/
 
 # `<audio>` and `<video>`: the files that test them, and those of other areas that
-# have a `<video>`. Not those that wait for what they haven't: `controls` of a
-# `<video>`, `<track>`, `loading=lazy`, `srcObject` and `MediaSource`; nor those
-# of VP8 alone. `video_initially_paused.html` compares a picture with an image of
+# have a `<video>`. Not those that wait for what they haven't: `<track>`,
+# `loading=lazy`, `srcObject` and `MediaSource`; nor those of VP8 alone. `video_initially_paused.html` compares a picture with an image of
 # it, which no browser draws alike.
 content-security-policy/media-src/media-src-7_1.html
 content-security-policy/media-src/media-src-7_2.html
@@ -1262,6 +1261,8 @@ content-security-policy/media-src/media-src-blocked-data-url.html
 content-security-policy/media-src/media-src-blocked.sub.html
 content-security-policy/media-src/media-src-redir-bug.sub.html
 css/CSS2/linebox/video-needs-layout-crash.html
+css/CSS2/normal-flow/video-controls-hit-test-order.html
+css/CSS2/normal-flow/video-controls-paint-order.html
 css/CSS2/normal-flow/video-paint-order.html
 css/css-break/table/repeated-section/special-elements-crash.html
 css/css-contain/content-visibility/content-visibility-video.html
@@ -1292,6 +1293,9 @@ html/rendering/replaced-elements/embedded-content-rendering-rules/audio-controls
 html/rendering/replaced-elements/embedded-content-rendering-rules/audio-controls-002.html
 html/rendering/replaced-elements/embedded-content-rendering-rules/audio-without-controls.html
 html/rendering/replaced-elements/embedded-content/audio-controls-intrinsic-size.html
+html/rendering/replaced-elements/embedded-content/video-controls-stacking-hit-test.html
+html/rendering/replaced-elements/embedded-content/video-controls-stacking.html
+html/rendering/replaced-elements/embedded-content/video-controls-vertical-writing-mode.html
 html/rendering/replaced-elements/embedded-content/video-stacking-hit-test.html
 html/semantics/embedded-content/media-elements/audio_loop_base.html
 html/semantics/embedded-content/media-elements/audio_loop_seek_to_eos.html
@@ -1374,6 +1378,7 @@ html/semantics/embedded-content/the-video-element/video-loading-eager.html
 html/semantics/embedded-content/the-video-element/video-poster-clone-template.html
 html/semantics/embedded-content/the-video-element/video-poster-shown-preload-auto.html
 html/semantics/embedded-content/the-video-element/video-tabindex.html
+html/semantics/embedded-content/the-video-element/video-transparent-controls.html
 html/semantics/embedded-content/the-video-element/video_content_image.htm
 html/semantics/embedded-content/the-video-element/video_content_text.htm
 html/semantics/embedded-content/the-video-element/video_crash_empty_src.html
@@ -2399,6 +2404,7 @@ html/semantics/forms/the-form-element/form-indexed-element.html
 html/semantics/forms/the-form-element/form-indexed-property-names.html
 html/semantics/forms/the-form-element/form-length.html
 html/semantics/forms/the-form-element/form-nameditem.html
+html/semantics/forms/the-label-element/clicking-interactive-content.html
 html/semantics/forms/the-label-element/label-attributes.sub.html
 html/semantics/forms/the-label-element/labelable-elements.html
 html/semantics/forms/the-label-element/labels-live-attribute-changes.html

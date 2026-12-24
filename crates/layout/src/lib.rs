@@ -2079,8 +2079,8 @@ impl BoxTree {
             fixed_to_viewport,
             inside_inline: b.inside_inline,
             sticky_below,
-            stacked: b.style.is_stacked(),
-            stacking_context: b.style.is_stacking_context(),
+            stacked: b.style.is_stacked() && b.role != BoxRole::MediaControls,
+            stacking_context: b.style.is_stacking_context() || b.role == BoxRole::MediaControls,
             stacked_below,
             clip_path: clip_path::box_clip_paths(
                 &b.style,
@@ -2285,6 +2285,25 @@ trait LayoutOps: LayoutDriver + Sized {
         );
         self.tree_mut().boxes[index].ordered = ordered;
         measured.size
+    }
+
+    /// Lays out the controls in `id`, a video of `size` whatever they are: as
+    /// large as its content box (Blink's `LayoutMedia::LayoutChildren`).
+    fn lay_out_in_replaced(&mut self, id: taffy::NodeId, size: taffy::Size<f32>) {
+        let inputs = LayoutInput {
+            known_dimensions: size.map(Some),
+            known_dimensions_are_definite: taffy::Size {
+                width: true,
+                height: true,
+            },
+            parent_size: taffy::Size::NONE,
+            available_space: size.map(AvailableSpace::Definite),
+            sizing_mode: SizingMode::InherentSize,
+            run_mode: RunMode::PerformLayout,
+            axis: RequestedAxis::Both,
+            vertical_margins_are_collapsible: taffy::Line::FALSE,
+        };
+        compute_block_layout(self, id, inputs, None);
     }
 
     /// Lays out inline formatting context `index`: a leaf to taffy, whose
@@ -3157,7 +3176,8 @@ trait LayoutOps: LayoutDriver + Sized {
                 inputs.known_dimensions.width = Some(inset.left + inset.right);
             }
             let known = inputs.known_dimensions;
-            compute_leaf_layout(
+            let has_controls = !children.is_empty();
+            let output = compute_leaf_layout(
                 inputs,
                 &*taffy_style,
                 |_, _| 0.0,
@@ -3175,7 +3195,11 @@ trait LayoutOps: LayoutDriver + Sized {
                         height: size.height,
                     }
                 },
-            )
+            );
+            if has_controls && inputs.run_mode == RunMode::PerformLayout {
+                self.lay_out_in_replaced(id, output.size);
+            }
+            output
         } else if children.is_empty() {
             compute_leaf_layout(
                 inputs,
@@ -5469,6 +5493,13 @@ macro_rules! impl_layout_driver_traits {
                 if let Some(replaced) = &self.tree().boxes[index].replaced {
                     let border_box = edge.outset(replaced.content_size(&style, width), false);
                     self.tree_mut().set_atomic_layout(index, border_box, &edge);
+                    if !self.tree().boxes[index].children.is_empty() {
+                        let size = taffy::Size {
+                            width: border_box.width,
+                            height: border_box.height,
+                        };
+                        self.lay_out_in_replaced(id, size);
+                    }
                     return AtomicLayout {
                         margin_box: with_margin(border_box),
                         baseline: None,

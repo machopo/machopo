@@ -1,11 +1,14 @@
-//! An `<audio>`'s controls: its UA shadow tree, with and without
+//! A media element's controls: its UA shadow tree, with and without
 //! `controls`; what its parts show as it is loaded, played, sent elsewhere,
 //! muted and at another speed, none of it by a mere read; what there is no
 //! room for; which part is which control; what tells how much room there
-//! is; and the user's playing and pausing.
+//! is; and the user's playing and pausing. A `<video>`'s: over its pictures in
+//! two rows, what turns while it waits, and the menu that has the buttons there
+//! is no room for.
 
 use dom::{
-    Cx, MediaControl, MediaPlayerEvent, MediaReadyState, NativeResizeObserver, NodeRef, QualName,
+    Cx, MediaControl, MediaMenuItem, MediaPlayerEvent, MediaReadyState, NativeResizeObserver,
+    NodeRef, QualName,
 };
 
 use crate::media::{Page, failure, in_document, log, page, page_with};
@@ -27,24 +30,6 @@ fn shown(attributes: &[(&str, &str)]) -> Page {
     in_document(&mut page);
     page.dom.mutate(|cx| cx.create_scheduled_shadow_trees());
     page
-}
-
-/// A `<video>` has none yet, whatever it asks for.
-#[test]
-fn a_video_has_no_controls() {
-    for (name, has_any) in [("audio", true), ("video", false)] {
-        let mut page = page_with(name, &[("controls", "")]);
-        in_document(&mut page);
-        page.dom.mutate(|cx| cx.create_scheduled_shadow_trees());
-        page.on(|cx, element| {
-            assert_eq!(
-                cx.user_agent_shadow_root(element).is_some(),
-                has_any,
-                "{name}"
-            );
-            assert_eq!(cx.has_media_controls(element), has_any, "{name}");
-        });
-    }
 }
 
 /// `shown`, with a file 8 seconds long that is all there.
@@ -412,12 +397,15 @@ fn how_fast() {
             .into_iter()
             .map(|option| {
                 cx.select_only(speeds, Some(option));
-                cx.media_speed_chosen(speeds).unwrap()
+                cx.media_menu_choice(speeds).unwrap()
             })
             .collect();
-        assert_eq!(chosen, [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]);
+        assert_eq!(
+            chosen,
+            [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0].map(MediaMenuItem::Speed)
+        );
         cx.select_only(speeds, None);
-        assert_eq!(cx.media_speed_chosen(speeds), None);
+        assert_eq!(cx.media_menu_choice(speeds), None);
     });
     // The page may say that it isn't for the user to choose.
     for (list, wanted) in [
@@ -463,7 +451,7 @@ fn what_there_is_no_room_for() {
         (90.0, "play timeline volume-slider mute overflow"),
         (60.0, "timeline volume-slider mute overflow"),
     ] {
-        page.on(|cx, element| cx.set_media_controls_width(element, width));
+        page.on(|cx, element| cx.set_media_controls_size(element, width, 54.0));
         assert_eq!(parts(&mut page), shown, "{width}");
     }
 }
@@ -477,7 +465,7 @@ fn which_control_a_part_is() {
             MediaControl::Timeline,
             MediaControl::Volume,
             MediaControl::Mute,
-            MediaControl::Speed,
+            MediaControl::Menu,
         ];
         let ids = [PARTS[0], PARTS[3], PARTS[5], PARTS[6], PARTS[7]];
         for (control, id) in controls.into_iter().zip(ids) {
@@ -557,4 +545,337 @@ fn the_user_plays_and_pauses() {
     assert!(page.on(|cx, element| cx.media_paused(element)));
     page.update();
     assert_eq!(log(&told).last().unwrap(), "pause");
+}
+
+/// A page whose `<video>`, with `attributes` too, has controls.
+fn video(attributes: &[(&str, &str)]) -> Page {
+    let mut page = page_with("video", &[&[("controls", "")], attributes].concat());
+    in_document(&mut page);
+    page.dom.mutate(|cx| cx.create_scheduled_shadow_trees());
+    page
+}
+
+/// `video`, with a file 8 seconds long that is all there.
+fn loaded_video(has_sound: bool) -> (Page, u64) {
+    let mut page = video(&[("src", "a.mp4")]);
+    let (player, _) = page.player();
+    known(&mut page, player, has_sound);
+    page.ready(player, MediaReadyState::EnoughData);
+    page.tasks();
+    (page, player)
+}
+
+fn known(page: &mut Page, player: u64, has_sound: bool) {
+    page.tell(
+        player,
+        MediaPlayerEvent::Metadata {
+            duration: 8.0,
+            video: Some(gfx::Size::new(2, 2)),
+            has_sound,
+        },
+    );
+}
+
+fn resize(page: &mut Page, width: f64, height: f64) {
+    page.on(|cx, element| cx.set_media_controls_size(element, width, height));
+}
+
+const CONTROLS: &str = "-webkit-media-controls";
+const PANEL: &str = "-webkit-media-controls-panel";
+const ROW: &str = "-internal-media-controls-button-panel";
+const LOADING: &str = "-internal-media-controls-loading-panel";
+const TIMELINE: &str = PARTS[3];
+const MUTE: &str = PARTS[6];
+const MENU: &str = PARTS[7];
+
+/// Whether the part `id` has the attribute `name`.
+fn has(page: &mut Page, id: &str, name: &str) -> bool {
+    page.on(|cx, element| cx.attribute_value(part(cx, element, id), name).is_some())
+}
+
+/// What the menu has, what is chosen in parentheses, a line for one across it.
+fn menu(page: &mut Page) -> String {
+    page.on(|cx, element| {
+        let menu = part(cx, element, MENU);
+        let chosen = cx.first_selected_option(menu);
+        std::iter::successors(cx.first_child(menu), |&item| cx.next_sibling(item))
+            .map(|item| {
+                if !cx.is_option(item) {
+                    "|".to_owned()
+                } else if chosen.is_some_and(|chosen| elise::Gc::ptr_eq(chosen, item)) {
+                    format!("({})", cx.option_text(item))
+                } else {
+                    cx.option_text(item)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    })
+}
+
+const SPEEDS: &str = "0.25 0.5 0.75 (Normal) 1.25 1.5 1.75 2";
+
+/// The buttons are in a row, the timeline below that, and what turns over all.
+#[test]
+fn a_videos_tree() {
+    let mut page = video(&[]);
+    let of = |page: &mut Page, id: &str| {
+        page.on(|cx, element| {
+            let around = cx.parent(part(cx, element, id)).unwrap();
+            cx.shadow_pseudo_id(around)
+                .map(|id| id.to_str().into_owned())
+        })
+    };
+    for id in [PARTS[0], PARTS[1], PARTS[2], PARTS[4], MENU] {
+        assert_eq!(of(&mut page, id).as_deref(), Some(ROW), "{id}");
+    }
+    for id in [ROW, TIMELINE] {
+        assert_eq!(of(&mut page, id).as_deref(), Some(PANEL), "{id}");
+    }
+    assert_eq!(of(&mut page, LOADING).as_deref(), Some(CONTROLS));
+    // What the UA stylesheet tells it by from an `<audio>`'s.
+    assert!(has(&mut page, TIMELINE, "class"));
+    assert!(!has(&mut shown(&[]), TIMELINE, "class"));
+    page.on(|cx, element| {
+        assert!(cx.has_media_controls(element));
+        for (control, id) in [
+            (MediaControl::Play, PARTS[0]),
+            (MediaControl::Timeline, TIMELINE),
+            (MediaControl::Volume, PARTS[5]),
+            (MediaControl::Mute, MUTE),
+            (MediaControl::Menu, MENU),
+        ] {
+            let node = part(cx, element, id);
+            assert_eq!(cx.media_control(node).unwrap().1, control);
+            let found = cx.media_control_of(element, control).unwrap();
+            assert!(elise::Gc::ptr_eq(found, node), "{id}");
+        }
+        assert!(cx.is_on_media_panel(part(cx, element, ROW)));
+        assert!(cx.is_on_media_panel(part(cx, element, TIMELINE)));
+        assert!(!cx.is_on_media_panel(part(cx, element, PANEL)));
+        assert!(!cx.is_on_media_panel(part(cx, element, LOADING)));
+    });
+}
+
+/// Without `controls` it is there to be seen itself: they are hidden, and show what it is
+/// when they are back.
+#[test]
+fn a_videos_controls_come_and_go() {
+    let (mut page, _) = loaded_video(true);
+    assert!(!has(&mut page, CONTROLS, "hidden"));
+    page.on(|cx, element| cx.remove_attribute(element, "controls"));
+    assert!(has(&mut page, CONTROLS, "hidden"));
+    page.on(|cx, element| {
+        assert!(!cx.has_media_controls(element));
+        cx.set_media_muted(element, true);
+    });
+    assert!(!icons(&mut page).1, "nobody looks");
+    page.on(|cx, element| cx.set_attribute(element, "controls", ""));
+    assert!(!has(&mut page, CONTROLS, "hidden"));
+    assert!(icons(&mut page).1);
+}
+
+#[test]
+fn a_video_from_nothing_to_enough() {
+    let mut page = video(&[]);
+    resize(&mut page, 400.0, 200.0);
+    let class = |page: &mut Page| {
+        page.on(|cx, element| {
+            let class = cx.attribute_value(part(cx, element, CONTROLS), "class")?;
+            Some(class.borrow().to_str().into_owned())
+        })
+    };
+    assert_eq!(
+        parts(&mut page),
+        "(play) current-time (timeline) volume (mute) (overflow)"
+    );
+    assert_eq!(class(&mut page).as_deref(), Some("use-default-poster"));
+    // Its poster is to be seen, not the controls' background.
+    page.on(|cx, element| cx.set_attribute(element, "poster", "a.png"));
+    assert_eq!(class(&mut page), None);
+    page.on(|cx, element| cx.set_attribute(element, "poster", ""));
+    assert_eq!(class(&mut page).as_deref(), Some("use-default-poster"));
+    resize(&mut page, 1441.0, 200.0);
+    assert_eq!(
+        class(&mut page).as_deref(),
+        Some("sizing-large use-default-poster")
+    );
+    page.on(|cx, element| cx.set_attribute(element, "src", "a.mp4"));
+    let (player, _) = page.player();
+    assert_eq!(
+        parts(&mut page),
+        "play current-time timeline volume (mute) overflow"
+    );
+    known(&mut page, player, true);
+    assert_eq!(parts(&mut page), ALL);
+    assert_eq!(class(&mut page).as_deref(), Some("sizing-large"));
+    resize(&mut page, 1440.0, 200.0);
+    assert_eq!(class(&mut page), None);
+    // Whether another file has a sound isn't known yet.
+    page.on(|cx, element| cx.set_attribute(element, "src", "b.mp4"));
+    page.player();
+    assert_eq!(
+        parts(&mut page),
+        "play current-time timeline volume (mute) overflow"
+    );
+}
+
+/// One without any sound has nothing to turn off or down.
+#[test]
+fn a_silent_video() {
+    let (mut page, _) = loaded_video(false);
+    assert_eq!(
+        parts(&mut page),
+        "play current-time time-remaining timeline volume (mute) overflow"
+    );
+    resize(&mut page, 130.0, 200.0);
+    assert_eq!(parts(&mut page), "play timeline (mute) overflow");
+    assert_eq!(menu(&mut page), SPEEDS);
+    // Nor is there a menu for that.
+    page.on(|cx, element| cx.set_attribute(element, "controlslist", "noplaybackrate"));
+    resize(&mut page, 121.0, 200.0);
+    assert!(!parts(&mut page).contains("overflow"));
+}
+
+/// What turns does so till it is known what is loaded, and while it can't go on.
+#[test]
+fn what_turns_while_a_video_waits() {
+    let turns = |page: &mut Page| !has(page, LOADING, "hidden");
+    let mut page = video(&[]);
+    assert!(!turns(&mut page), "there is nothing to wait for");
+    page.on(|cx, element| cx.set_attribute(element, "src", "a.mp4"));
+    let (player, _) = page.player();
+    assert!(turns(&mut page));
+    known(&mut page, player, true);
+    assert!(!turns(&mut page), "it needn't go on");
+    page.play(1).unwrap();
+    assert!(turns(&mut page));
+    page.ready(player, MediaReadyState::EnoughData);
+    assert!(!turns(&mut page));
+    page.ready(player, MediaReadyState::CurrentData);
+    assert!(turns(&mut page));
+    page.on(|cx, element| cx.pause_media(element));
+    assert!(!turns(&mut page));
+    page.play(2).unwrap();
+    assert!(turns(&mut page));
+    page.tell(player, failure(true, "gone"));
+    assert!(!turns(&mut page), "nothing comes any more");
+    // Nothing was asked for.
+    let mut page = video(&[("src", "a.mp4"), ("preload", "none")]);
+    page.update();
+    page.tasks();
+    assert!(!turns(&mut page));
+}
+
+#[test]
+fn what_there_is_no_room_for_over_a_video() {
+    let (mut page, _) = loaded_video(true);
+    for (width, shown) in [
+        (300.0, ALL),
+        (234.0, ALL),
+        (
+            233.0,
+            "play current-time timeline volume volume-slider mute overflow",
+        ),
+        (
+            186.0,
+            "play current-time timeline volume volume-slider mute overflow",
+        ),
+        (185.0, "play timeline volume volume-slider mute overflow"),
+        (150.0, "play timeline volume volume-slider mute overflow"),
+        (149.0, "play timeline volume-slider mute overflow"),
+        (122.0, "play timeline volume-slider mute overflow"),
+        (121.0, "timeline volume-slider mute overflow"),
+    ] {
+        resize(&mut page, width, 200.0);
+        assert_eq!(parts(&mut page), shown, "{width}");
+    }
+    // The row of buttons goes before the timeline, which may be there alone.
+    for (width, height, row, timeline) in [
+        (300.0, 72.0, true, true),
+        (300.0, 71.0, true, false),
+        (300.0, 48.0, true, false),
+        (300.0, 47.0, false, true),
+        (300.0, 24.0, false, true),
+        (300.0, 23.0, false, false),
+        (1500.0, 88.0, true, true),
+        (1500.0, 87.0, true, false),
+        (1500.0, 63.0, false, true),
+    ] {
+        resize(&mut page, width, height);
+        let there = [ROW, TIMELINE].map(|id| !has(&mut page, id, "hidden"));
+        assert_eq!(there, [row, timeline], "{width} {height}");
+    }
+}
+
+/// The button of the sound is in the menu while there is no room for it beside.
+#[test]
+fn the_menu_of_a_narrow_video() {
+    let (mut page, _) = loaded_video(true);
+    assert_eq!(menu(&mut page), SPEEDS);
+    resize(&mut page, 140.0, 200.0);
+    assert_eq!(menu(&mut page), format!("Mute | {SPEEDS}"));
+    // With another label, but the same as it was.
+    page.on(|cx, element| {
+        let first = cx.first_child(part(cx, element, MENU)).unwrap();
+        cx.set_media_muted(element, true);
+        let still = cx.first_child(part(cx, element, MENU)).unwrap();
+        assert!(elise::Gc::ptr_eq(first, still));
+    });
+    assert_eq!(menu(&mut page), format!("Unmute | {SPEEDS}"));
+    page.on(|cx, element| {
+        let menu = part(cx, element, MENU);
+        let mute = cx.first_child(menu).unwrap();
+        assert!(cx.is_media_menu_button(menu, mute));
+        assert!(!cx.is_media_menu_button(menu, cx.last_child(menu).unwrap()));
+        // It was chosen: that does something, and isn't what stays chosen.
+        cx.select_only(menu, Some(mute));
+        assert_eq!(cx.media_menu_choice(menu), Some(MediaMenuItem::Mute));
+        cx.set_media_muted(element, false);
+        // A page's own isn't one.
+        let select = cx.create_element(cx.document_of(element), QualName::html("select"));
+        let option = cx.create_element(cx.document_of(element), QualName::html("option"));
+        cx.set_attribute(option, "value", "mute");
+        cx.append_child(select, option).unwrap();
+        assert!(!cx.is_media_menu_button(select, option));
+    });
+    assert_eq!(menu(&mut page), format!("Mute | {SPEEDS}"));
+    page.on(|cx, element| cx.set_media_playback_rate(element, 2.0));
+    let twice = "0.25 0.5 0.75 Normal 1.25 1.5 1.75 (2)";
+    assert_eq!(menu(&mut page), format!("Mute | {twice}"));
+    // Without speeds there is room for it here, where the menu was; narrower,
+    // it is all that the menu has.
+    page.on(|cx, element| cx.set_attribute(element, "controlslist", "noplaybackrate"));
+    assert_eq!(menu(&mut page), "");
+    assert_eq!(parts(&mut page), "play timeline volume volume-slider mute");
+    resize(&mut page, 121.0, 200.0);
+    assert_eq!(menu(&mut page), "Mute");
+    assert_eq!(parts(&mut page), "timeline volume-slider mute overflow");
+    page.on(|cx, element| cx.remove_attribute(element, "controlslist"));
+    assert_eq!(menu(&mut page), format!("Mute | {twice}"));
+}
+
+/// What the user chooses from stays where it is till it is chosen.
+#[test]
+fn an_open_menu_keeps_what_it_has() {
+    let (mut page, _) = loaded_video(true);
+    let open = |page: &mut Page, open| {
+        page.on(|cx, element| cx.set_select_popup_open(part(cx, element, MENU), open));
+    };
+    open(&mut page, true);
+    resize(&mut page, 140.0, 200.0);
+    assert_eq!(menu(&mut page), SPEEDS);
+    open(&mut page, false);
+    resize(&mut page, 140.0, 200.0);
+    assert_eq!(menu(&mut page), format!("Mute | {SPEEDS}"));
+}
+
+/// An `<audio>`'s has no more room in its menu than beside it.
+#[test]
+fn the_menu_of_a_narrow_audio() {
+    let (mut page, ..) = loaded(&[]);
+    resize(&mut page, 60.0, 54.0);
+    assert_eq!(menu(&mut page), SPEEDS);
+    page.on(|cx, element| cx.set_attribute(element, "controlslist", "noplaybackrate"));
+    assert!(!parts(&mut page).contains("overflow"));
 }

@@ -136,7 +136,9 @@ pub(crate) fn keydown<H: ScriptHost>(
     }
     let option = host.read(|cx| {
         let node = select.get(cx.gc);
-        let items = list_items(cx, node);
+        let mut items = list_items(cx, node);
+        // No key on the way from a speed to another is to turn the sound off.
+        items.retain(|&item| !cx.is_media_menu_button(node, item));
         let index = cx
             .first_selected_option(node)
             .and_then(|selected| items.iter().position(|item| Gc::ptr_eq(*item, selected)))

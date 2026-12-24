@@ -379,7 +379,7 @@ fn is_interactive<'gc>(cx: &ApiCx<'_, 'gc>, node: NodeRef<'gc>) -> bool {
     match name.local() {
         local::A => cx.attribute_value_by_id(node, local::HREF).is_some(),
         local::INPUT => cx.input_kind(node) != Some(InputKind::Hidden),
-        local::AUDIO => cx.has_media_controls(node),
+        local::AUDIO | local::VIDEO => cx.has_media_controls(node),
         local::BUTTON
         | local::DETAILS
         | local::EMBED

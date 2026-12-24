@@ -115,7 +115,7 @@ pub(crate) fn media_page() -> Page {
 }
 
 /// The same with a `name` in it.
-fn page_of(name: &'static str) -> Page {
+pub(crate) fn page_of(name: &'static str) -> Page {
     let (mut dom, nodes, _) = page(false, &[name]);
     dom.0.borrow_mut().set_autoplay_without_gesture(true);
     let (document, audio) = (nodes[0].clone(), nodes[3].clone());

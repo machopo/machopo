@@ -2292,6 +2292,13 @@ impl<V: WalkVisitor> Walker<'_, V> {
         };
         for child in children.iter().rev() {
             let child = &child.fragment;
+            // Over the video's pictures, its own border box.
+            if child.role == BoxRole::MediaControls {
+                if let Some(hit) = self.stacking_context(child, node) {
+                    return Some(hit);
+                }
+                continue;
+            }
             // A stacked one is found from its stacking context's lists, as
             // paint paints it; one painted whole and culled, in none of its
             // phases.

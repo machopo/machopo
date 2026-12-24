@@ -3,10 +3,13 @@
 //! editor`, `::placeholder`), the author's (the host's tree's: the
 //! document's, or the shadow tree's it is in, not another), styled again
 //! with their host; a control's native look (`effective_appearance`), its
-//! parts' too, none where the author styles it; an `<audio>`'s controls,
+//! parts' too, none where the author styles it; a media element's controls,
 //! whose own parts' rules win over a page's controls'.
 
-use computed_style::{ComputedStyle, Display, EffectiveAppearance, Size, WhiteSpaceCollapse};
+use computed_style::{
+    ComputedStyle, Display, EffectiveAppearance, LengthPercentage, LengthPercentageOrAuto, Size,
+    WhiteSpaceCollapse,
+};
 use dom::{MediaControl, ShadowRootInit, ShadowRootMode, SlotAssignmentMode};
 use gfx::Color;
 
@@ -248,9 +251,113 @@ fn an_audios_controls() {
         (px(52.0), 1.0)
     );
     // What is hidden has no box, whatever the parts' own `display`.
-    page.with("a", |cx, audio| cx.set_media_controls_width(audio, 60.0));
+    page.with("a", |cx, audio| {
+        cx.set_media_controls_size(audio, 60.0, 54.0)
+    });
     assert_eq!(
         styles(&mut page, MediaControl::Volume, 1).display,
         Display::None
     );
+}
+
+/// A `<video>`'s controls are white on what is darker than its pictures, larger on a large
+/// one, and what turns while it waits does so as the UA stylesheet's `@keyframes` say, not
+/// the page's of that name.
+#[test]
+fn a_videos_controls_have_their_own_look() {
+    let mut page = Page::new(
+        "<!doctype html><style id=s>
+           @keyframes -internal-media-controls-spin { from { opacity: 1 } to { opacity: 0 } }
+           @keyframes page { from { opacity: 1 } to { opacity: 0 } }
+         </style><video id=v controls src=a.mp4></video><p id=p></p>",
+    );
+    page.with("v", |cx, video| cx.ensure_shadow_tree(video));
+    fn styles(page: &mut Page, control: MediaControl, up: usize) -> std::sync::Arc<ComputedStyle> {
+        page.recalc();
+        let token = &page.token;
+        let document = &page.document;
+        page.dom.read(|cx| {
+            let video = crate::by_id(cx, document.get(cx.gc), "v").unwrap();
+            let control = cx.media_control_of(video, control).unwrap();
+            let node = std::iter::successors(Some(control), |&node| cx.parent(node)).nth(up);
+            cx.computed_style(node.unwrap(), token)
+                .expect("styled")
+                .clone()
+        })
+    }
+    let px = |px: f32| Size::Px(px);
+    let sizes = |style: &ComputedStyle| {
+        (
+            style.box_data.width.clone(),
+            style.box_data.height.clone(),
+            style.surround.margin.left.clone(),
+        )
+    };
+    let margin = |px: f32| LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(px));
+    let play = styles(&mut page, MediaControl::Play, 0);
+    assert_eq!(sizes(&play), (px(48.0), px(48.0), margin(-16.0)));
+    let menu = styles(&mut page, MediaControl::Menu, 0);
+    assert_eq!(sizes(&menu), (px(48.0), px(48.0), margin(0.0)));
+    // The popup's text is as dark as any menu's.
+    assert_eq!(menu.color, Color::rgb(0, 0, 0));
+    let row = styles(&mut page, MediaControl::Play, 1);
+    assert_eq!(row.color, Color::WHITE);
+    assert_eq!(row.box_data.height, px(48.0));
+    let panel = styles(&mut page, MediaControl::Play, 2);
+    assert_eq!(panel.backgrounds.background_image.len(), 1);
+    let padding = |style: &ComputedStyle| style.surround.padding.bottom.clone();
+    let timeline = styles(&mut page, MediaControl::Timeline, 0);
+    assert_eq!(padding(&timeline), LengthPercentage::Px(20.0));
+    // Nothing is behind them, as long as there are no pictures.
+    let controls = styles(&mut page, MediaControl::Play, 4);
+    assert_eq!(
+        controls.resolve(&controls.background_color),
+        Color::rgb(0x33, 0x33, 0x33)
+    );
+
+    // As large as a large screen.
+    page.with("v", |cx, video| {
+        cx.set_media_controls_size(video, 1441.0, 900.0);
+    });
+    let play = styles(&mut page, MediaControl::Play, 0);
+    assert_eq!(sizes(&play), (px(64.0), px(64.0), margin(-16.0)));
+    let menu = styles(&mut page, MediaControl::Menu, 0);
+    assert_eq!(sizes(&menu), (px(64.0), px(64.0), margin(0.0)));
+    let row = styles(&mut page, MediaControl::Play, 1);
+    assert_eq!(row.box_data.height, px(64.0));
+
+    // Rules of one name: whose each finds, and that it is what turns.
+    page.recalc();
+    let animation = page.dom.read(|cx| {
+        let video = crate::by_id(cx, page.document.get(cx.gc), "v").unwrap();
+        let controls = cx.first_child(cx.user_agent_shadow_root(video).unwrap());
+        let loading = cx.last_child(controls.unwrap()).unwrap();
+        let spinner = cx.first_child(loading).unwrap();
+        let style = cx.computed_style(spinner, &page.token).expect("styled");
+        style.rare.animations.name.to_vec()
+    });
+    let turns = "-internal-media-controls-spin";
+    assert_eq!(format!("{animation:?}"), format!("[Name({turns:?})]"));
+    let found = |page: &Page, name: &str| -> Vec<Option<usize>> {
+        page.dom.read(|cx| {
+            let document = page.document.get(cx.gc);
+            let paragraph = crate::by_id(cx, document, "p").unwrap();
+            let video = crate::by_id(cx, document, "v").unwrap();
+            let controls = cx.first_child(cx.user_agent_shadow_root(video).unwrap());
+            let loading = cx.last_child(controls.unwrap()).unwrap();
+            let spinner = cx.first_child(loading).unwrap();
+            [spinner, paragraph]
+                .map(|element| {
+                    let rule = page.engine.keyframes_rule(cx, element, name)?;
+                    Some(rule.keyframes().count())
+                })
+                .to_vec()
+        })
+    };
+    assert_eq!(found(&page, turns), [Some(1), Some(2)]);
+    // A page has its own name for what it does with these.
+    assert_eq!(found(&page, "page"), [Some(2), Some(2)]);
+    page.with("s", |cx, style| cx.remove(style));
+    page.recalc();
+    assert_eq!(found(&page, turns), [Some(1), None]);
 }

@@ -2545,7 +2545,7 @@ impl StyleEngine {
             .author
             .as_ref()
             .map_or(&[][..], |author| &author.indexes[..]);
-        find_keyframes(cx, &self.shadow, author, element, name)
+        find_keyframes(cx, &self.ua, &self.shadow, author, element, name)
     }
 
     /// Active valid `@font-face` rules for the document scope in ascending
@@ -6967,7 +6967,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
     /// The `@keyframes` named `name` that `element`'s `animation-name`
     /// finds (`find_keyframes`).
     fn find_keyframes(&self, element: NodeRef<'gc>, name: &str) -> Option<Arc<css::KeyframesRule>> {
-        find_keyframes(self.cx, self.shadow, self.author, element, name)
+        find_keyframes(self.cx, self.ua, self.shadow, self.author, element, name)
     }
 
     /// Collects the rule declaration blocks `element` matches (Blink's
@@ -8867,8 +8867,11 @@ fn find_keyframes_in_scope(indexes: &[ScopedIndex], name: &str) -> Option<Arc<cs
 /// shadow tree's (for its `:host` rules), then its tree scope's and those
 /// around it, out to the document's; within each scope, by cascade layer order
 /// then declaration order (css-scoping's tree-scoped names + css-cascade 5).
+/// What is in a UA shadow tree finds the UA stylesheet's before the page's,
+/// and nothing else does (Blink's `StyleResolver::FindKeyframesRule`).
 fn find_keyframes<'gc>(
     cx: &Cx<'_, 'gc>,
+    ua: &RuleIndex,
     shadow: &ShadowScopes,
     author: &[ScopedIndex],
     element: NodeRef<'gc>,
@@ -8881,8 +8884,14 @@ fn find_keyframes<'gc>(
     }
     let mut at = cx.containing_shadow_root(element);
     while let Some(root) = at {
-        if let Some(found) = in_scope(root) {
-            return Some(found);
+        let found = if cx.is_user_agent_shadow_root(root) {
+            let of_ua = ua.set.keyframes_for(name).last();
+            of_ua.map(|active| Arc::clone(&active.rule))
+        } else {
+            in_scope(root)
+        };
+        if found.is_some() {
+            return found;
         }
         at = cx
             .shadow_host(root)

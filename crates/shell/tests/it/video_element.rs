@@ -178,3 +178,29 @@ fn a_muted_video_plays_by_itself_where_it_is_seen() {
     );
     assert_drawn(&frame, [0, 0, 0]);
 }
+
+/// Its controls are over the picture, which is darker below them.
+#[test]
+fn a_videos_controls_are_over_its_picture() {
+    let frame = render(
+        "controls",
+        "<div style='height: 4px; background: rgb(0, 0, 208)'></div>
+         <video controls preload=auto src=turned.mp4 style='width: 64px; height: 96px'></video>
+         <div style='position: absolute; top: 0; left: 100px; width: 90px; height: 90px;
+                     overflow: hidden'>
+           <video controls preload=auto src=turned.mp4
+                  style='width: 180px; height: 200px; margin: -110px 0 0 0'></video>
+         </div>",
+    );
+    let at = |x: usize, y: usize| {
+        let i = (y * SIZE.width as usize + x) * 4;
+        <[u8; 3]>::try_from(&frame.pixels[i..i + 3]).unwrap()
+    };
+    let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 16);
+    assert!(near(at(30, 6), [0, 0, 208]), "{:?}", at(30, 6));
+    let below = at(30, 98);
+    assert!(near(below, [16, 0, 0]), "{below:?}");
+    // The button that plays: a white triangle, 24px from the left and 48 from
+    // the bottom.
+    assert!(near(at(100 + 24, 90 - 48), [255; 3]), "{:?}", at(124, 42));
+}

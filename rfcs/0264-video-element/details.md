@@ -7,7 +7,8 @@
 - machopo 的現況是讀程式和 grep 出來的（`e16d1463`）。
 - 三家瀏覽器是當天從原始碼讀的：Chromium 的 `main`（`ca2a7079`，後來補讀的檔案是 `c6618abc`）、Firefox 的 `ea99c8e5`、WebKit 的 `5462582d1e`。沒有開起來實測。標【推論】的是從讀到的東西推出來的。
 - 還沒有寫任何程式，也沒有播過影片。解碼和複製的速度是之前的 RFC 量的，各自寫著出處。
-- 還沒讀的：Chrome 的 `<video>` 控制列（第 3 段開始時讀）；macOS 上的 WebKit 把播放交給系統（AVFoundation），原始碼看不到。
+- Chrome 的控制列是第 3 段開始時讀的（2026-12-25），外觀是開 Chrome 152 一張一張比的。
+- 還沒讀的：macOS 上的 WebKit 把播放交給系統（AVFoundation），原始碼看不到。
 
 ## machopo 的現況
 
@@ -101,6 +102,20 @@ Chromium 只關 key frame 隔得近的（整部短於 5.5 秒，或平均間隔�
 - **元素的大小**：正在顯示 `poster` 時是 `poster` 的自然大小，否則是影片的；都沒有時沒有自然大小，用 300 × 150（Chromium 的 `LayoutVideo::GetNaturalDimensions`，和 HTML 寫的一樣）。
 - **`poster` 什麼時候顯示**：從開始載入到第一次播或拖曳；播了但是還沒有畫面時也繼續顯示，免得閃一下空的（Chromium 的 `HasAvailableVideoFrame`、Firefox 的 `ShouldDisplayPoster`【只讀了程式】）。重新載入時又顯示。它延遲 `window` 的 `load`，自己不觸發 `load`、`error`（2026-12-25 用 Chrome 152 試過）。
 - **`poster` 還沒到，或載入失敗**：Chrome 還沒到時是 0 × 0，載入失敗時 300 × 150、播之前一片空白（同一次試的）。machopo 照 HTML 和 Firefox：還沒到時是影片的大小，失敗時當作沒有 `poster`，顯示第一張畫面。
+
+### 控制列
+
+2026-12-25 讀 Chromium 的 `media_controls_impl.cc` 和 `mediaControls.css`、Firefox 的 `videocontrols.js`、WebKit 的 `media-controls`：
+
+| | Chrome | Firefox | Safari |
+| --- | --- | --- | --- |
+| 太窄時 | 照順序（播放、靜音、全螢幕、時間）放到放不下為止，其他的進「⋮」 | 直接藏掉 | 進「⋯」，用系統的選單 |
+| 多久沒動就藏 | 2.5 秒，1 秒淡出 | 2 秒 | 4 秒 |
+| 滑鼠離開影片 | 馬上淡出 | 馬上淡出 | 馬上淡出 |
+| 全螢幕但是沒有 `controls` | 自動給 | 不給 | 自動給 |
+| 等資料時 | 影片中間轉圈（`loading`、`play` 的狀態都算，暫停著載入 metadata 時也是） | 轉圈 | 時間的地方換成說明狀態的字 |
+
+Chrome 的按鈕是 48 px，寬 1,441 px 以上的影片是 64 px；左右一共留 26 px。「⋮」沒有自己的位置時，最後一個放得下的讓給它。
 
 ### 搬到別的文件
 

@@ -14,8 +14,8 @@
 //! options (`HTMLOptGroupElement`), an `<option>` its label before a slot
 //! of its children, one of the two shown: the label where it has one
 //! (`HTMLOptionElement`). The light children of a menu list (its options,
-//! which its popup would show) aren't rendered: nothing slots them, nor an
-//! `<audio>`'s, whose tree is its controls (`media_controls`). Each
+//! which its popup would show) aren't rendered: nothing slots them, nor a
+//! media element's, whose tree is its controls (`media_controls`). Each
 //! element of the tree has its shadow
 //! pseudo id (its `pseudo` attribute, Blink's `ShadowPseudoId`): the
 //! pseudo-element of the host it is, which style matches its rules
@@ -116,7 +116,7 @@ impl<'gc> Cx<'_, 'gc> {
         if self.is_option(element) {
             return Some(Tree::Option);
         }
-        if self.is_audio(element) {
+        if self.is_media(element) {
             return Some(Tree::Media);
         }
         Some(match self.input_kind(element)? {
@@ -173,10 +173,14 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// `element`'s UA shadow root, if it has one.
     pub fn user_agent_shadow_root(&self, element: NodeRef<'gc>) -> Option<NodeRef<'gc>> {
-        self.shadow_root(element).filter(|root| {
-            self.shadow_root_init(*root)
-                .is_some_and(|init| init.mode == ShadowRootMode::UserAgent)
-        })
+        self.shadow_root(element)
+            .filter(|root| self.is_user_agent_shadow_root(*root))
+    }
+
+    /// Whether `root` is a UA shadow root.
+    pub fn is_user_agent_shadow_root(&self, root: NodeRef<'gc>) -> bool {
+        self.shadow_root_init(root)
+            .is_some_and(|init| init.mode == ShadowRootMode::UserAgent)
     }
 
     /// `element`'s shadow pseudo id, if it is an element of a UA shadow

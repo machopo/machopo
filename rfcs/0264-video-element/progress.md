@@ -21,7 +21,7 @@
 | 2c 沒有聲音的影片在背景分頁裡暫停 | ✅ | 2026-12-25 |
 | 2d 用真的 `<video>` 量 1080p 60 fps；Wayland 上照螢幕真正的更新時刻挑圖；整段的檢查 | ✅ | 2026-12-25 |
 | 3a `poster`：載入、顯示到第一次播、大小 | ✅ | 2026-12-25 |
-| 3b 控制列的樣子：兩排、漸層，太窄時收進「⋮」；等資料時轉圈 | | |
+| 3b 控制列的樣子：兩排、漸層，太窄時收進「⋮」；等資料時轉圈 | ✅ | 2026-12-25 |
 | 3c 播放中 2.5 秒沒有動就藏起來，連同游標；點影片播放或暫停；鍵盤 | | |
 | 3d 全螢幕：按鈕、點兩下、沒有 `controls` 時給控制列 | | |
 | 3e WPT、情境、`about:demo`、整段的檢查 | | |
@@ -117,6 +117,12 @@
 | | 顯示到第一次播或拖曳、而且有畫面為止；重新載入又顯示；沒有畫面的檔案一直顯示 | 同上：`a_video_shows_its_poster_till_it_plays`、`a_video_without_a_poster_isnt_laid_out_as_it_plays` |
 | | 大小是 `poster` 的，還沒到或載入失敗時是影片的；`object-fit` 用得到，SVG 也是 | `cargo test -p layout --test it poster` |
 | | 整個瀏覽器裡看得到，拖曳之後換成影片 | `cargo test -p shell --test it a_poster_is_drawn_until_the_video_is_used`；`python3 scripts/test.py wpt html/semantics/embedded-content/the-video-element/` |
+| 3b | `controls` 加上、拿掉、影片換檔案和載入到哪裡，控制列都跟著；沒有聲音的靜音不能按；等資料時轉圈 | `cargo test -p dom --test it media_controls`：`a_videos_tree`、`a_videos_controls_come_and_go`、`a_video_from_nothing_to_enough`、`a_silent_video`、`what_turns_while_a_video_waits` |
+| | 太窄、太矮時藏哪些照 Chrome；放不下的靜音進「⋮」，按了有用，選的速度不變；選單開著時不動它 | 同上：`what_there_is_no_room_for_over_a_video`、`the_menu_of_a_narrow_video`、`an_open_menu_keeps_what_it_has`；`cargo test -p dom_api --test it media_controls`：`the_menu_of_a_narrow_video`、`how_high_it_is` |
+| | 控制列和影片的內容框一樣大，不影響影片的大小；`display`、`float`、flex 都一樣；`controls` 加上拿掉時只動它 | `cargo test -p layout --test it video`：`a_video_with_controls`、`a_videos_controls_come_and_go` |
+| | 蓋住影片的也蓋住控制列，點得到的也是；裡面的疊放順序不影響外面 | `cargo test -p paint --test it videos_controls`；`python3 scripts/test.py wpt css/CSS2/normal-flow/video-controls-paint-order.html html/rendering/replaced-elements/embedded-content/` |
+| | 整個瀏覽器裡疊在畫面上，下緣有漸層 | `cargo test -p shell --test it a_videos_controls_are_over_its_picture` |
+| | 圓角、四邊不同顏色的框，顏色在圓弧上接起來 | `cargo test -p paint --test it the_sides_of_a_rounded_border`；`python3 scripts/test.py reftest backgrounds/r4-rounded-sides.html` |
 
 ## 做過的檢查
 
@@ -281,3 +287,15 @@
 - **沒有納管的**：要 `<embed>`、`<object>`、`corner-shape`、圖片自己寫的密度、Resource Timing、`loading=lazy` 的。
 - WPT 跑 `the-video-element/`、`media-elements/`、`the-img-element/`、`css-contain/`、`css-sizing/aspect-ratio/` 和上面那些：831 個測試、13,223 項檢查，3 個原本預期失敗的過了（`contain-paint-clip-002.html` 和兩份 `animated-*-update.tentative.html`），裡面沒有 `<video>`，和這一步無關，沒有改它們的預期。
 - mutation test：弄壞 35 個地方，漏了 5 個。4 個補了測試，重跑都抓到；剩下 1 個是等價的（`docs/test-gaps.md`）。
+
+**3b**
+
+2026-12-25，同一台。
+
+- `cargo test`：`dom` 548、`dom_api` 402、`layout` 666、`paint` 427、`style` 704、`style_resolver` 96，`shell` 的 `video_element` 7，全過；clippy、`cargo fmt --check` 和 `sanity.py` 的八項也是。
+- **和 Chrome 152 比**：同一頁開在兩邊，寬 160 到 1,500 px、有沒有聲音、等資料、`poster`、`controlslist` 都比過截圖。寬 198 到 233 px 時 Chrome 放全螢幕按鈕的地方，這裡還是時間（3d 才有那個按鈕）。
+- **WPT 納管多了 7 個檔案**：`video-controls-*` 5 個、`video-transparent-controls.html`、`the-label-element/clicking-interactive-content.html`（裡面 `<img usemap>` 的一項沒過）。跑 `css/css-backgrounds/`、所有用到 `<video>` 或 `<audio>` 的和 `the-label-element/`：662 個測試，沒有非預期的結果。
+- **WPT 找到的一個錯**：控制列裡有定位的部分原本和外面的元素一起排先後，蓋在影片上的東西反而在它們下面（`video-controls-paint-order.html`、`video-controls-stacking.html`）。改成控制列自己是一個 stacking context，畫在影片的位置。
+- **UA stylesheet 不能用 `+` 和 `~`**：有一條的話，頁面上每次改 class 或屬性都要往後看一個元素，`style` 的兩個測試因此沒過。時間軸改用自己的 class 認。
+- **順便修的**：四邊顏色不同的圓角邊框，兩種顏色的交界在轉角裡面少了一塊（`paint` 的 `side_polygons`；轉圈的那個就是這樣畫的）。原本就有的錯，和控制列分開 commit，reftest 是 `backgrounds/r4-rounded-sides.html`。
+- mutation test：弄壞 94 個地方，漏了 20 個。18 個補了測試，重跑都抓到；剩下 2 個是等價的（`docs/test-gaps.md`）。

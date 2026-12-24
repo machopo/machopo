@@ -216,7 +216,8 @@ pub fn gather_and_broadcast<H: ScriptHost>(
                         }
                     }
                     NativeResizeObserver::MediaControls => {
-                        cx.set_media_controls_width(target, values.content_box.inline);
+                        let [_, _, width, height] = values.content_rect;
+                        cx.set_media_controls_size(target, width, height);
                     }
                 }
             }

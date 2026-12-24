@@ -742,7 +742,8 @@ input[type=reset i]:disabled, button:disabled {
    and what is before and after the thumb is its track's backgrounds, whose
    sizes the DOM gives. After the ranges' own rules, which its two win over by
    the order. */
-audio::-webkit-media-controls {
+audio::-webkit-media-controls,
+video::-webkit-media-controls {
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -785,7 +786,10 @@ audio::-webkit-media-controls-panel {
 
 audio::-webkit-media-controls-play-button,
 audio::-webkit-media-controls-mute-button,
-audio::-internal-media-controls-overflow-button {
+audio::-internal-media-controls-overflow-button,
+video::-webkit-media-controls-play-button,
+video::-webkit-media-controls-mute-button,
+video::-internal-media-controls-overflow-button {
   appearance: none;
   flex: none;
   width: 32px;
@@ -800,7 +804,9 @@ audio::-internal-media-controls-overflow-button {
 }
 
 audio::-webkit-media-controls-play-button,
-audio::-internal-media-controls-overflow-button {
+audio::-internal-media-controls-overflow-button,
+video::-webkit-media-controls-play-button,
+video::-internal-media-controls-overflow-button {
   transition: background-color 0.25s;
 }
 
@@ -819,11 +825,13 @@ button[pseudo="-webkit-media-controls-mute-button"]:disabled {
 }
 
 /* Over the slider beside it, whose thumb is wider than that is at first */
-audio::-webkit-media-controls-mute-button {
+audio::-webkit-media-controls-mute-button,
+video::-webkit-media-controls-mute-button {
   position: relative;
 }
 
-audio::-internal-media-controls-icon {
+audio::-internal-media-controls-icon,
+video::-internal-media-controls-icon {
   display: block;
   width: 20px;
   height: 20px;
@@ -852,13 +860,15 @@ audio::-webkit-media-controls-current-time-display {
   margin-left: 5px;
 }
 
-audio::-webkit-media-controls-time-remaining-display {
+audio::-webkit-media-controls-time-remaining-display,
+video::-webkit-media-controls-time-remaining-display {
   margin-left: 4px;
 }
 
 /* The volume's slider isn't seen till the pointer has been on the button for
    a while, or one of them has the focus. */
-audio::-webkit-media-controls-volume-control-container {
+audio::-webkit-media-controls-volume-control-container,
+video::-webkit-media-controls-volume-control-container {
   display: flex;
   flex: none;
   justify-content: flex-end;
@@ -957,6 +967,216 @@ input[pseudo="-webkit-media-controls-timeline"]:enabled:focus::-webkit-slider-th
 input[pseudo="-webkit-media-controls-volume-slider"]:hover::-webkit-slider-thumb,
 input[pseudo="-webkit-media-controls-volume-slider"]:focus::-webkit-slider-thumb {
   opacity: 1;
+}
+
+/* A `<video>`'s are at the bottom of its pictures, which are darker there: the
+   buttons and the times in a row, and the timeline below them. In white, and
+   larger. What is not an `<audio>`'s is found by that row, and the timeline by
+   its class: a rule for what is after the row would have every change of an
+   element look at what is after that. */
+video::-webkit-media-controls {
+  position: relative;
+}
+
+/* There is nothing else to be seen. */
+div[pseudo="-webkit-media-controls"].use-default-poster {
+  background-color: #333;
+}
+
+video::-webkit-media-controls-enclosure,
+video::-webkit-media-controls-panel {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  justify-content: flex-end;
+  width: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+
+video::-webkit-media-controls-panel {
+  background-image: linear-gradient(
+    rgba(0, 0, 0, 0),
+    rgba(0, 0, 0, 0.05) 15.5%,
+    rgba(0, 0, 0, 0.175) 29%,
+    rgba(0, 0, 0, 0.35) 41%,
+    rgba(0, 0, 0, 0.55) 53%,
+    rgba(0, 0, 0, 0.74) 64.5%,
+    rgba(0, 0, 0, 0.9) 77.5%,
+    #000
+  );
+  background-position: bottom;
+  background-repeat: no-repeat;
+  background-size: 100% 112px;
+  user-select: none;
+}
+
+video::-internal-media-controls-button-panel {
+  display: flex;
+  flex: none;
+  align-items: center;
+  box-sizing: border-box;
+  height: 48px;
+  padding-left: 16px;
+  overflow: hidden;
+  color: #fff;
+}
+
+video::-internal-media-controls-button-spacer {
+  flex: 1;
+}
+
+/* What the pointer has light up is a circle in the middle of each. */
+div[pseudo="-internal-media-controls-button-panel"] > button,
+div[pseudo="-internal-media-controls-button-panel"] > div > button,
+div[pseudo="-internal-media-controls-button-panel"] > select {
+  box-sizing: border-box;
+  width: 48px;
+  height: 48px;
+  padding: 6px;
+  border-radius: 24px;
+  background-clip: content-box;
+}
+
+/* The room before it is for the time, when that comes first. */
+div[pseudo="-internal-media-controls-button-panel"] > button {
+  margin-left: -16px;
+}
+
+div[pseudo="-internal-media-controls-button-panel"] > button:enabled:hover,
+div[pseudo="-internal-media-controls-button-panel"] > button:enabled:focus,
+div[pseudo="-internal-media-controls-button-panel"] > select:enabled:hover,
+div[pseudo="-internal-media-controls-button-panel"] > select:enabled:focus {
+  background-color: rgba(32, 33, 36, 0.71);
+}
+
+div[pseudo="-internal-media-controls-button-panel"] > select:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+
+div[pseudo="-internal-media-controls-button-panel"] svg|svg {
+  fill: #fff;
+}
+
+/* Its menu's text is as dark as an `<audio>`'s. */
+div[pseudo="-internal-media-controls-button-panel"] > select {
+  background-image:
+    radial-gradient(circle at 24px 19px, #fff 1.4px, transparent 2px),
+    radial-gradient(circle at 24px 24px, #fff 1.4px, transparent 2px),
+    radial-gradient(circle at 24px 29px, #fff 1.4px, transparent 2px);
+  color: #000;
+}
+
+/* So is a pill, as high, that ends where the button's circle does nearly. */
+div[pseudo="-internal-media-controls-button-panel"] > div[pseudo="-webkit-media-controls-volume-control-container"] {
+  align-items: center;
+  box-sizing: border-box;
+  height: 48px;
+  padding: 6px 4px 6px 0;
+  border-radius: 18px 22px 22px 18px / 24px;
+  background-clip: content-box;
+}
+
+div[pseudo="-internal-media-controls-button-panel"] > div[pseudo="-webkit-media-controls-volume-control-container"] > button {
+  margin-right: -4px;
+}
+
+div[pseudo="-internal-media-controls-button-panel"] > div[pseudo="-webkit-media-controls-volume-control-container"]:hover,
+div[pseudo="-internal-media-controls-button-panel"] > div[pseudo="-webkit-media-controls-volume-control-container"]:focus-within {
+  background-color: rgba(32, 33, 36, 0.71);
+}
+
+input[pseudo="-webkit-media-controls-timeline"].over-video {
+  flex: none;
+  width: calc(100% - 32px);
+  padding: 0 16px 20px;
+}
+
+div[pseudo="-internal-media-controls-button-panel"] input::-webkit-slider-runnable-track,
+input[pseudo="-webkit-media-controls-timeline"].over-video::-webkit-slider-runnable-track {
+  background-color: rgba(255, 255, 255, 0.3);
+  background-image:
+    linear-gradient(#fff, #fff),
+    linear-gradient(rgba(255, 255, 255, 0.54), rgba(255, 255, 255, 0.54));
+  box-shadow: 0 2px 10px 0 rgba(0, 0, 0, 0.5);
+}
+
+div[pseudo="-internal-media-controls-button-panel"] input::-webkit-slider-thumb,
+input[pseudo="-webkit-media-controls-timeline"].over-video::-webkit-slider-thumb {
+  background-color: #fff;
+  box-shadow: none;
+}
+
+/* What turns while it waits, in the middle of what is above the timeline */
+video::-internal-media-controls-loading-panel {
+  position: absolute;
+  inset: 0 0 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+video::-internal-media-controls-loading-panel-spinner {
+  flex: none;
+  box-sizing: border-box;
+  width: 72px;
+  height: 72px;
+  border: 4px solid;
+  border-color: #fff #fff transparent transparent;
+  border-radius: 50%;
+  background-color: rgba(32, 33, 36, 0.71);
+  animation: -internal-media-controls-spin 1.5s linear infinite;
+}
+
+@keyframes -internal-media-controls-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Of one as wide as a large screen */
+.sizing-large > div > div[pseudo="-webkit-media-controls-panel"] {
+  background-size: 100% 222px;
+}
+
+.sizing-large div[pseudo="-internal-media-controls-button-panel"] {
+  height: 64px;
+  padding: 0 16px 0 32px;
+}
+
+.sizing-large div[pseudo="-internal-media-controls-button-panel"] > button,
+.sizing-large div[pseudo="-internal-media-controls-button-panel"] > div > button,
+.sizing-large div[pseudo="-internal-media-controls-button-panel"] > select {
+  width: 64px;
+  height: 64px;
+  padding: 10px;
+  border-radius: 32px;
+}
+
+.sizing-large div[pseudo="-internal-media-controls-button-panel"] svg|svg {
+  width: 32px;
+  height: 32px;
+}
+
+.sizing-large div[pseudo="-internal-media-controls-button-panel"] > select {
+  background-image:
+    radial-gradient(circle at 32px 24px, #fff 2.4px, transparent 3px),
+    radial-gradient(circle at 32px 32px, #fff 2.4px, transparent 3px),
+    radial-gradient(circle at 32px 40px, #fff 2.4px, transparent 3px);
+}
+
+.sizing-large div[pseudo="-internal-media-controls-button-panel"] > div[pseudo="-webkit-media-controls-volume-control-container"] {
+  height: 64px;
+  padding: 14px 4px 14px 0;
+  border-radius: 18px 22px 22px 18px / 32px;
+}
+
+.sizing-large input[pseudo="-webkit-media-controls-timeline"].over-video {
+  width: calc(100% - 64px);
+  padding: 0 32px 20px;
 }
 
 /* Replaced elements clip their content (Chrome's: with

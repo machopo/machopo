@@ -114,13 +114,19 @@ fn image_state(state: dom::ImageState) -> ImageState {
 }
 
 /// A replaced element: its box shows the image, canvas, video, frame or SVG,
-/// not its children.
+/// not its children (but for a video's controls, `has_controls`).
 pub(crate) fn is_replaced<'gc>(dom: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
     dom.is_img(element)
         || dom.is_canvas(element)
         || dom.is_video(element)
         || dom.is_iframe(element)
         || is_svg_root(dom, element)
+}
+
+/// Whether `element` is a video whose UA shadow tree has its controls: boxes
+/// over its pictures (Blink's `LayoutMedia` takes these children alone).
+fn has_controls<'gc>(dom: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
+    dom.is_video(element) && dom.user_agent_shadow_root(element).is_some()
 }
 
 /// Whether `element` is an outermost `<svg>`, a replaced element: one
@@ -1722,8 +1728,8 @@ impl BoxTree {
         {
             return;
         }
-        // A replaced element's children are not rendered; an `<svg>`'s are
-        // its content, taken whole again.
+        // A replaced element's children are not rendered, but a video's
+        // controls; an `<svg>`'s are its content, taken whole again.
         if let Some(replaced) = &self.boxes[index].replaced {
             if replaced.svg.is_some() {
                 let node = SvgElement {
@@ -1757,8 +1763,11 @@ impl BoxTree {
                 }
                 b.replaced = Some(replaced);
                 self.mark_needs_layout(index);
+                return;
             }
-            return;
+            if !has_controls(cx.dom.dom, element) {
+                return;
+            }
         }
         let old = std::mem::take(&mut self.boxes[index].children);
         self.forget_texts(index);
@@ -1771,11 +1780,17 @@ impl BoxTree {
             cx.in_line_clamp |= self.boxes[i].style.line_clamp().is_some();
             next = self.boxes[i].parent;
         }
-        let mut content = Vec::new();
-        self.collect(cx, element, &style, &mut content);
-        self.set_content(cx, index, content);
+        if self.boxes[index].replaced.is_some() {
+            self.set_controls(cx, element, index);
+        } else {
+            let mut content = Vec::new();
+            self.collect(cx, element, &style, &mut content);
+            self.set_content(cx, index, content);
+        }
         cx.in_line_clamp = in_line_clamp;
-        self.set_marker(cx, element, index);
+        if self.boxes[index].replaced.is_none() {
+            self.set_marker(cx, element, index);
+        }
         self.mark_needs_layout(index);
         let kept: HashSet<taffy::NodeId> = self.boxes[index].children.iter().copied().collect();
         for child in old {
@@ -1845,6 +1860,14 @@ impl BoxTree {
             layout_box.replaced = Some(replaced);
             let index = self.allocate(layout_box);
             self.elements.insert(id, index);
+            if has_controls(dom, element) {
+                let fresh = cx.fresh;
+                cx.fresh |= cx.rebuild.contains(&id);
+                let inside_inline = std::mem::take(&mut cx.inside_inline);
+                self.set_controls(cx, element, index);
+                cx.fresh = fresh;
+                cx.inside_inline = inside_inline;
+            }
             return Some(index.into());
         }
         self.note_svg_client(id, lookups);
@@ -1894,6 +1917,27 @@ impl BoxTree {
         cx.in_line_clamp = in_line_clamp;
         self.set_marker(cx, element, index);
         Some(index.into())
+    }
+
+    /// Video `element`'s box `index` holds the box of its controls, while they
+    /// are shown, whatever its own `display` is.
+    fn set_controls<'gc>(
+        &mut self,
+        cx: &mut BuildContext<'_, 'gc>,
+        element: NodeRef<'gc>,
+        index: usize,
+    ) {
+        let dom = cx.dom;
+        let mut children = Vec::new();
+        for child in dom.children(element) {
+            if let Some(id) = self.kept_or_built(cx, child) {
+                let controls = &mut self.boxes[usize::from(id)];
+                controls.role = BoxRole::MediaControls;
+                controls.parent = Some(index);
+                children.push(id);
+            }
+        }
+        self.boxes[index].children = children;
     }
 
     /// Appends `parent`'s content to `out`: block boxes for block children,

@@ -276,7 +276,7 @@ pub use media::{
     MediaPlayerEvent, MediaPreload, MediaReadyState, MediaSupport, PlayError, SettledPlays,
     TimeRanges,
 };
-pub use media_controls::MediaControl;
+pub use media_controls::{MediaControl, MediaMenuItem};
 pub use message::{
     ForwardedMessage, MessageChannel, MessageEventData, MessageEventInit, MessagePort,
     PostedMessage, SerializedMessage, StoredSerializedValue, TakenMessage,

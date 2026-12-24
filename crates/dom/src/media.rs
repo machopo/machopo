@@ -291,9 +291,9 @@ struct MediaState {
     volume: f64,
     /// Whether script muted it: none if the `muted` attribute tells.
     muted: Option<bool>,
-    /// How wide its content box is, which its controls have to fit in: as
-    /// wide as style has it by itself till it was laid out.
-    width: f64,
+    /// The width and height of its content box, which its controls have to fit
+    /// in: as style has them by itself till it was laid out.
+    size: (f64, f64),
 
     fired_loaded_data: bool,
     stalled: bool,
@@ -347,7 +347,7 @@ impl Default for MediaState {
             preserves_pitch: true,
             volume: 1.0,
             muted: None,
-            width: 300.0,
+            size: (300.0, 150.0),
             fired_loaded_data: false,
             stalled: false,
             progress_at: 0.0,
@@ -820,17 +820,19 @@ impl<'gc> Cx<'_, 'gc> {
                 .player
                 .as_ref()
                 .map_or_else(Vec::new, |player| player.buffered()),
+            has_sound: state.has_sound && state.ready != MediaReadyState::Nothing,
             volume: if muted { 0.0 } else { state.volume },
             playback_rate: state.playback_rate,
-            width: state.width,
+            width: state.size.0,
+            height: state.size.1,
         })
     }
 
-    /// `element`'s content box is `width` wide now: its controls show what
-    /// there is room for.
-    pub fn set_media_controls_width(&self, element: NodeRef<'gc>, width: f64) {
+    /// `element`'s content box is `width` by `height` now: its controls show
+    /// what there is room for.
+    pub fn set_media_controls_size(&self, element: NodeRef<'gc>, width: f64, height: f64) {
         self.with_media(element, |media| {
-            media.state.width = width;
+            media.state.size = (width, height);
             media.shows = true;
         });
     }
@@ -850,8 +852,12 @@ impl<'gc> Cx<'_, 'gc> {
         }
         match local {
             names::local::CONTROLS if present => self.shadow_tree_type_changed(element),
+            names::local::CONTROLS => self.sync_media_controls(element),
             names::local::CONTROLSLIST => self.sync_media_controls(element),
-            names::local::POSTER if self.is_video(element) => self.poster_changed(element),
+            names::local::POSTER if self.is_video(element) => {
+                self.poster_changed(element);
+                self.sync_media_controls(element);
+            }
             // Taking it away does nothing.
             names::local::SRC if present => self.with_media(element, |media| {
                 media.state.ignore_preload_none = false;

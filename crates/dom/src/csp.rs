@@ -1034,8 +1034,7 @@ impl<'gc> Cx<'_, 'gc> {
 
     fn in_user_agent_shadow_tree(&self, element: NodeRef<'gc>) -> bool {
         self.containing_shadow_root(element)
-            .and_then(|root| self.shadow_root_init(root))
-            .is_some_and(|init| init.mode == crate::ShadowRootMode::UserAgent)
+            .is_some_and(|root| self.is_user_agent_shadow_root(root))
     }
 
     /// `element`'s `style` attribute's declarations are refused or not.

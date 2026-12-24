@@ -303,6 +303,48 @@ fn an_audio_with_controls() {
     assert_eq!(at("wide", "/0/0"), (5.0, 11.0, 390.0, 54.0));
 }
 
+/// A `<video>`'s controls are laid out in it, as large as its content box, which they have
+/// no say in; neither its children nor its pseudo-elements are.
+#[test]
+fn a_video_with_controls() {
+    let r = lay_out(
+        "<style>.t::before { content: ''; display: block; height: 90px }</style>
+         <p>Text <video controls id=inline class=t style='padding: 3px 4px 5px 6px'>x</video></p>
+         <video controls id=block style='display: block; width: 200px; height: 100px;
+                                         box-sizing: border-box; border: 5px solid'></video>
+         <video controls id=grid style='display: grid; width: 200px; height: 30px'></video>
+         <div style='display: flex; width: 400px'>
+           <video controls id=item style='flex: 1; min-width: 0; height: 60px'></video>
+         </div>
+         <div style='display: flex'><video controls id=auto></video></div>
+         <video controls id=positioned style='position: absolute; width: 90px; height: 80px'></video>
+         <video controls id=float style='float: left; width: 90px; height: 80px'></video>
+         <video id=none></video>",
+    );
+    let at = |id: &str, part: &str| {
+        let (outer, inner) = (r[id], r[&format!("{id}{part}")]);
+        (
+            inner.x - outer.x,
+            inner.y - outer.y,
+            inner.width,
+            inner.height,
+        )
+    };
+    assert_size(&r, "inline", 310.0, 158.0);
+    assert_eq!(at("inline", "/0"), (6.0, 3.0, 300.0, 150.0));
+    assert!(!r.contains_key("inline/1"));
+    assert_eq!(at("block", "/0"), (5.0, 5.0, 190.0, 90.0));
+    // At its bottom, the row of buttons above the timeline.
+    assert_eq!(at("block", "/0/0/0/0"), (5.0, 23.0, 190.0, 48.0));
+    assert_eq!(at("block", "/0/0/0/1"), (5.0, 71.0, 190.0, 24.0));
+    assert_eq!(at("grid", "/0"), (0.0, 0.0, 200.0, 30.0));
+    assert_eq!(at("item", "/0"), (0.0, 0.0, 400.0, 60.0));
+    assert_eq!(at("auto", "/0"), (0.0, 0.0, 300.0, 150.0));
+    assert_eq!(at("positioned", "/0"), (0.0, 0.0, 90.0, 80.0));
+    assert_eq!(at("float", "/0"), (0.0, 0.0, 90.0, 80.0));
+    assert!(r.contains_key("none") && !r.contains_key("none/0"));
+}
+
 #[test]
 fn a_buttons_content_is_centered_in_it() {
     let r = lay_out(

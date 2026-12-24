@@ -1228,6 +1228,11 @@ pub enum BoxRole {
     /// "The HTML `body` element": the root is an HTML `html` element and
     /// this is its first `body` child.
     Body,
+    /// A video's controls, in its box over its pictures: a stacking context
+    /// painted there with them, whatever its style says, not among those of
+    /// the stacking context around. Nothing in it comes over what is over
+    /// the video.
+    MediaControls,
     Other,
 }
 
@@ -1308,12 +1313,14 @@ pub struct FragmentLink {
 /// [`BoxFragment::stacked_below`] for a box with `children` and
 /// `out_of_flow`: one of them, or of the out-of-flow boxes it places, is
 /// stacked or has a stacked box below it (a stacking context is stacked
-/// itself). Its out-of-flow children, which its stacking context finds
-/// where their parents place them, count here too: their parents are it
-/// or below it, so that changes nothing.
+/// itself, or keeps those to itself: a video's controls). Its out-of-flow
+/// children, which its stacking context finds where their parents place
+/// them, count here too: their parents are it or below it, so that changes
+/// nothing.
 pub(crate) fn stacked_below(children: &[FragmentLink], out_of_flow: &[OutOfFlowPlace]) -> bool {
     let leads = |fragment: &BoxFragment| {
-        !fragment.top_layer_box && (fragment.stacked || fragment.stacked_below)
+        !fragment.top_layer_box
+            && (fragment.stacked || !fragment.stacking_context && fragment.stacked_below)
     };
     children.iter().any(|child| leads(&child.fragment))
         || out_of_flow.iter().any(|place| leads(&place.fragment))

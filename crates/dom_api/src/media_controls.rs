@@ -1,4 +1,4 @@
-//! What the user does with the controls of an `<audio controls>` (`dom`'s
+//! What the user does with the controls of a media element (`dom`'s
 //! `media_controls` makes them and has them show what it is; Blink's
 //! `MediaControlsImpl` and its elements' default event handlers). They are a
 //! page's own controls, so that pressing a button, moving a slider and
@@ -7,7 +7,7 @@
 //! doesn't see.
 
 use dom::names::event;
-use dom::{Event, MediaControl, NodeRef, NodeRoot, TargetRef};
+use dom::{Event, MediaControl, MediaMenuItem, NodeRef, NodeRoot, TargetRef};
 use elise::Gc;
 
 use crate::ApiCx;
@@ -29,11 +29,15 @@ pub(crate) fn clicked<H: ScriptHost>(host: &mut H, button: &NodeRoot) -> bool {
             true
         }
         Some((element, MediaControl::Mute)) => {
-            cx.set_media_muted(element, !cx.media_muted(element));
+            toggle_sound(cx, element);
             true
         }
         _ => false,
     })
+}
+
+fn toggle_sound<'gc>(cx: &dom::Cx<'_, 'gc>, element: NodeRef<'gc>) {
+    cx.set_media_muted(element, !cx.media_muted(element));
 }
 
 /// The user changed `control`'s value, and its `input` has fired: a media
@@ -57,11 +61,13 @@ pub(crate) fn changed<H: ScriptHost>(host: &mut H, control: &NodeRoot) {
                     cx.set_media_muted(element, false);
                 }
             }
-            MediaControl::Speed => {
-                if let Some(rate) = cx.media_speed_chosen(node) {
-                    cx.set_media_playback_rate(element, rate);
-                }
-            }
+            MediaControl::Menu => match cx.media_menu_choice(node) {
+                Some(MediaMenuItem::Speed(rate)) => cx.set_media_playback_rate(element, rate),
+                // The speed is what is chosen again, as the controls show
+                // that there is a sound or none.
+                Some(MediaMenuItem::Mute) => toggle_sound(cx, element),
+                None => {}
+            },
             MediaControl::Play | MediaControl::Mute => {}
         }
     });

@@ -1092,6 +1092,49 @@ fn text(id: &str) -> (DisplayItemKind, String) {
     (DisplayItemKind::Text, id.into())
 }
 
+/// A video's controls paint in its place in the line phase, after its own
+/// background and before what comes after it.
+#[test]
+fn a_videos_controls_paint_where_the_video_does() {
+    let mut page = Page::with(
+        "<style>body { margin: 0; font: 20px/1 Ahem }</style>
+         <div id=first style='position: relative; z-index: -1; background-color: red'>A</div>
+         <video id=video controls style='background-color: blue'></video>
+         <div id=after style='display: inline-block; margin-left: -300px;
+                              background-color: green'>B</div>
+         <div id=last style='position: relative; background-color: red'>C</div>",
+        crate::page::ensure_shadow_trees,
+    );
+    let view = page.lay_out(VIEWPORT);
+    let ids = page.ids();
+    let pre = paint::pre_paint(&view, &Default::default(), 1.0);
+    let artifact = paint::paint(&view, &pre, layout::document_size(&view), &());
+    let mut order: Vec<&str> = artifact
+        .items
+        .iter()
+        .filter_map(|item| item.client)
+        .map(|client| {
+            ids.iter()
+                .find(|(_, id)| **id == client)
+                .map_or("controls", |(name, _)| name)
+        })
+        .collect();
+    order.dedup();
+    assert_eq!(order, ["first", "video", "controls", "after", "last"]);
+    // Their background isn't one of those below the pictures too.
+    let controls = page.dom.read(|cx| {
+        let video = crate::page::find(cx, page.document.get(cx.gc), "video");
+        cx.node_id(
+            cx.first_child(cx.user_agent_shadow_root(video).unwrap())
+                .unwrap(),
+        )
+    });
+    let backgrounds = artifact.items.iter().filter(|item| {
+        item.kind == DisplayItemKind::BoxDecorationBackground && item.client == Some(controls)
+    });
+    assert_eq!(backgrounds.count(), 1);
+}
+
 #[test]
 fn flex_items_paint_whole_with_the_lines() {
     let order = painted(

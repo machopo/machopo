@@ -791,3 +791,5 @@
 - `media` 的 `file_cache.rs` 的 `trim` 先看檔案夠不夠短，才把留著的算進全部檔案共用的上限：反過來看不出。太長的算進去之後，下一行就全部還回去。照現在的順序，別的檔案不會剛好在那一刻以為滿了。
 - `media` 的 `file_cache.rs` 的 `fill` 丟掉用不到的資料時，一次丟到那一塊的結尾：一次只丟一個 byte 也看不出，只是慢。
 - `dom` 的 `media.rs` 的 `MediaState` 一開始就說要顯示 `poster`（`show_poster`）：說不要也看不出。還沒有載入過時沒有畫面，本來就顯示 `poster`；開始載入時會再設一次。照 HTML 寫。
+- `layout` 的 `lib.rs` 只在真的排版時排影片裡的控制列（`compute_child_layout` 裡的 `lay_out_in_replaced`）：量大小時也排，看不出，只是每量一次多排一次。控制列不影響影片的大小。
+- `paint` 的 `lib.rs` 的 `border_ring` 把一條一條的邊框（`double`、`groove`）切成梯形時給裡面那一圈的圓角：不給也一樣，走到那裡的外圈沒有圓角，裡面也就沒有。

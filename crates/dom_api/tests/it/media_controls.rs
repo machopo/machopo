@@ -1,4 +1,4 @@
-//! What the user does with an `<audio>`'s controls, through the user's
+//! What the user does with a media element's controls, through the user's
 //! input (`EventHandler`): the buttons clicked, the timeline and the volume
 //! moved with the mouse, the speed chosen from its menu, the keys with the
 //! focus on a control and on the element itself; which of the events the
@@ -11,10 +11,10 @@ use dom_api::{EventHandler, KeyInput, MouseAction, MouseButton, MouseInput};
 use gfx::{NodeId, PointF, RectF};
 
 use crate::geometry::{block, block_box, fake, id};
-use crate::media::{Page as MediaPage, media_page};
+use crate::media::{Page as MediaPage, page_of};
 use crate::{Arg, Ret, get, method, with_host};
 
-/// `media_page`, whose `<audio>` has controls and a file 4 seconds long that
+/// `media_page`, whose element has controls and a file 4 seconds long that
 /// is all there; the input goes in at the document.
 struct Page {
     handler: EventHandler,
@@ -50,7 +50,11 @@ const INPUT_EVENTS: [&str; 13] = [
 ];
 
 fn controls_page() -> Page {
-    let mut media = media_page();
+    controls_page_of("audio")
+}
+
+fn controls_page_of(name: &'static str) -> Page {
+    let mut media = page_of(name);
     media.attribute("controls", "");
     media.attribute("src", "a.wav");
     media.update();
@@ -74,7 +78,7 @@ fn controls_page() -> Page {
     for control in [
         MediaControl::Play,
         MediaControl::Mute,
-        MediaControl::Speed,
+        MediaControl::Menu,
         MediaControl::Timeline,
         MediaControl::Volume,
     ] {
@@ -198,7 +202,7 @@ impl Page {
         log.drain(..)
             .filter(|call| INPUT_EVENTS.contains(&&*call.event_type))
             .map(|call| {
-                assert_eq!(call.event_target, "AUDIO");
+                assert!(matches!(&*call.event_target, "AUDIO" | "VIDEO"));
                 call.event_type
             })
             .collect()
@@ -271,6 +275,70 @@ fn the_page_sees_the_rest() {
     assert!(page.seen().is_empty());
 }
 
+/// Over a video the row of the buttons and the timeline are the controls': the page sees
+/// what is done above them.
+#[test]
+fn the_page_sees_what_is_above_a_videos_controls() {
+    let mut page = controls_page_of("video");
+    let play = page.id(MediaControl::Play);
+    let (row, panel) = page.media.dom.read(|cx| {
+        let row = cx.parent(cx.node_by_id(play).unwrap()).unwrap();
+        (cx.node_id(row), cx.node_id(cx.parent(row).unwrap()))
+    });
+    page.click(play);
+    assert!(!page.paused());
+    page.click(row);
+    let (track, _) = page.track(MediaControl::Timeline);
+    page.mouse(PRESS, track, 27.0);
+    page.mouse(RELEASE, track, 27.0);
+    assert_eq!(page.seen(), ["input"]);
+    page.click(panel);
+    let pressed = ["pointerdown", "mousedown", "pointerup", "mouseup", "click"];
+    assert_eq!(page.seen(), pressed);
+}
+
+/// A narrow video's menu has the button of the sound too: chosen from it, it is
+/// pressed, and the speed stays. The keys that go from one speed to the next don't come by.
+#[test]
+fn the_menu_of_a_narrow_video() {
+    let mut page = controls_page_of("video");
+    let menu = page.media.dom.mutate(|cx| {
+        let video = page.media.audio.get(cx.gc);
+        cx.set_media_controls_size(video, 140.0, 200.0);
+        let menu = cx.media_control_of(video, MediaControl::Menu).unwrap();
+        assert_eq!(cx.option_text(cx.list_of_options(menu)[0]), "Mute");
+        Rc::new(cx.root(menu))
+    });
+    let choose = |page: &mut Page, index: u32| {
+        page.focus(Some(MediaControl::Menu));
+        page.key(" ");
+        with_host(&page.media.dom, |host| {
+            let chosen = dom_api::PopupResult::Accepted {
+                index,
+                by_keyboard: false,
+            };
+            dom_api::popup_menu_closed(host, &menu, chosen);
+        });
+    };
+    choose(&mut page, 0);
+    assert_eq!(page.state(), (true, 0.0, 1.0, true, 1.0));
+    choose(&mut page, 0);
+    assert_eq!(page.state(), (true, 0.0, 1.0, false, 1.0));
+    // After the button and the line below it.
+    choose(&mut page, 2);
+    assert_eq!(page.state(), (true, 0.0, 1.0, false, 0.25));
+    for (key, rate) in [
+        ("ArrowUp", 0.25),
+        ("ArrowDown", 0.5),
+        ("Home", 0.25),
+        ("PageDown", 1.0),
+        ("PageUp", 0.25),
+    ] {
+        page.key(key);
+        assert_eq!(page.state(), (true, 0.0, 1.0, false, rate), "{key}");
+    }
+}
+
 #[test]
 fn the_timeline() {
     let mut page = controls_page();
@@ -336,7 +404,7 @@ fn the_volume() {
 #[test]
 fn the_speed() {
     let mut page = controls_page();
-    page.focus(Some(MediaControl::Speed));
+    page.focus(Some(MediaControl::Menu));
     page.key("ArrowDown");
     assert_eq!(page.state().4, 1.25);
     page.key("ArrowUp");
@@ -450,6 +518,30 @@ fn how_wide_it_is() {
     assert!(page.media.dom.1.resize_log.borrow().is_empty());
 }
 
+/// So does how high a video is.
+#[test]
+fn how_high_it_is() {
+    let page = controls_page_of("video");
+    let video = id(&page.media.dom, &page.media.audio);
+    let timeline_shown = |height: f32| {
+        fake(&page.media.dom, |fake| {
+            let size = block(0.0, 0.0, 300.0, height, [0.0; 4]);
+            fake.boxes.insert(video, size);
+        });
+        with_host(&page.media.dom, |host| {
+            dom_api::gather_and_broadcast(host, &page.media.window, 0)
+        });
+        page.media.dom.read(|cx| {
+            let video = page.media.audio.get(cx.gc);
+            let timeline = cx.media_control_of(video, MediaControl::Timeline).unwrap();
+            cx.attribute_value(timeline, "hidden").is_none()
+        })
+    };
+    assert!(timeline_shown(100.0));
+    assert!(!timeline_shown(60.0));
+    assert!(timeline_shown(72.0));
+}
+
 /// `blur()` takes the focus from its controls too.
 #[test]
 fn it_loses_the_focus() {
@@ -471,7 +563,12 @@ fn it_loses_the_focus() {
 /// It has the focus by itself, and a click on it in a label is its own.
 #[test]
 fn as_a_control_of_the_pages() {
-    let mut page = controls_page();
+    for name in ["audio", "video"] {
+        is_a_control_of_the_pages(controls_page_of(name));
+    }
+}
+
+fn is_a_control_of_the_pages(mut page: Page) {
     let audio = page.media.audio.clone();
     let tab_index =
         |page: &mut Page| match get(&mut page.media.dom, &audio, "HTMLElement", "tabIndex") {
@@ -489,10 +586,14 @@ fn as_a_control_of_the_pages() {
         cx.append_child(label, check_box).unwrap();
         cx.append_child(label, audio).unwrap();
         let play = cx.media_control_of(audio, MediaControl::Play).unwrap();
-        (
-            Rc::new(cx.root(check_box)),
-            cx.node_id(cx.parent(play).unwrap()),
-        )
+        // A video's buttons are in a row in it.
+        let panel = std::iter::successors(Some(play), |&node| cx.parent(node))
+            .find(|&node| {
+                cx.shadow_pseudo_id(node)
+                    .is_some_and(|id| &*id.to_str() == "-webkit-media-controls-panel")
+            })
+            .unwrap();
+        (Rc::new(cx.root(check_box)), cx.node_id(panel))
     });
     page.click(panel);
     let checked = |page: &Page| {

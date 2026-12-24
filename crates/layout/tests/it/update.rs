@@ -638,6 +638,94 @@ fn a_video_takes_the_size_of_its_pictures() {
     assert_eq!(size(&page, "v"), unknown);
 }
 
+/// What is in a video or a canvas isn't shown, as long as there are no controls either,
+/// and neither is a list item's marker.
+#[test]
+fn what_is_in_a_replaced_element_is_not_shown() {
+    let mut page = Page::without_shadow_trees(
+        "<style>video, canvas { display: list-item }</style>
+         <video id=video>a<p>b</p></video><canvas id=canvas>a<p>b</p></canvas>",
+    );
+    for id in ["video", "canvas"] {
+        let children = |page: &Page| fragments(&page.view(), page)[id].children.len();
+        assert_eq!(children(&page), 0, "{id}");
+        page.change(|cx, document| {
+            let p = element(cx, document, "p", &[]);
+            cx.append_child(find(cx, document, id), p).unwrap();
+        });
+        assert_eq!(children(&page), 0, "{id}");
+    }
+}
+
+/// A video whose box is made again has its controls' made too, not what is after it.
+#[test]
+fn a_video_with_controls_is_built_alone() {
+    let mut page = Page::new("<div><video controls id=v></video><p id=p>Text</p></div>");
+    set_style(&mut page, "v", "display: block");
+    let before = page.view();
+    set_style(&mut page, "v", "display: grid");
+    assert_eq!(kept(&page, &before), ["p"]);
+}
+
+/// What comes after a video in an inline element is in that too, not its controls.
+#[test]
+fn a_video_with_controls_in_an_inline_element() {
+    let page =
+        Page::new("<p><span><video controls id=v></video><canvas id=after></canvas></span></p>");
+    let all = fragments(&page.view(), &page);
+    assert!(all["v"].inside_inline && all["after"].inside_inline);
+    assert!(!all["v"].children[0].fragment.inside_inline);
+}
+
+/// The controls come and go in the box that a video has, and are laid out again as that
+/// is of another size.
+#[test]
+fn a_videos_controls_come_and_go() {
+    let mut page = Page::new(
+        "<style>video { object-fit: contain } #block { display: list-item }
+                #block::marker { content: 'x' }</style>
+         <p id=p>Text <video id=v src=a.mp4></video></p>
+         <video id=block style='width: 50%'></video>",
+    );
+    for id in ["v", "block"] {
+        let sizes = |page: &Page| {
+            let video = &fragments(&page.view(), page)[id];
+            let controls = video.children.first().map(|link| link.fragment.size);
+            (video.size, controls)
+        };
+        let (size, none) = sizes(&page);
+        assert_eq!(none, None);
+        let change = set(&mut page, id, "controls", "");
+        assert!(!change.full);
+        assert_eq!(sizes(&page), (size, Some(size)));
+        // They are hidden, not taken away.
+        page.change(|cx, document| {
+            cx.remove_attribute(find(cx, document, id), "controls");
+        });
+        assert_eq!(sizes(&page), (size, None));
+        set(&mut page, id, "controls", "");
+        assert_eq!(sizes(&page), (size, Some(size)));
+        set_style(&mut page, id, "width: 200px; height: 90px");
+        let size = SizeF::new(200.0, 90.0);
+        assert_eq!(sizes(&page), (size, Some(size)));
+        // A part that is built again is in the ones kept.
+        page.change(|cx, document| {
+            let root = cx
+                .user_agent_shadow_root(find(cx, document, id))
+                .expect("controls");
+            let controls = cx.first_child(root).expect("they are there");
+            cx.set_attribute(controls, "style", "display: block");
+        });
+        assert_eq!(sizes(&page), (size, Some(size)));
+    }
+    told_of_pictures(&mut page, gfx::Size::new(160, 80));
+    set_style(&mut page, "v", "");
+    let video = &fragments(&page.view(), &page)["v"];
+    let size = SizeF::new(160.0, 80.0);
+    assert_eq!(video.size, size);
+    assert_eq!(video.children[0].fragment.size, size);
+}
+
 /// A video that shows its poster is as large as that, and draws it; as large as the video
 /// till it is there, and if it never is. SVG images are, too.
 #[test]

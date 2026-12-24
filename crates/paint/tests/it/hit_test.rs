@@ -1739,3 +1739,32 @@ fn hit_testing_preserve_3d_depth_order_intersecting_and_flattening() {
     assert_eq!(nested_persp.at(25.0, 50.0), Some("outer_front"));
     assert_eq!(nested_persp.at(75.0, 50.0), Some("inner_front"));
 }
+
+/// A video's controls are hit over the video, under what comes after it, though
+/// that isn't positioned and they are; and where the video is.
+#[test]
+fn a_videos_controls_are_hit_where_the_video_is() {
+    let mut page = page::Page::with(
+        "<style>html, body { margin: 0; line-height: 0 }
+           video, .over { display: inline-block; width: 200px; height: 200px }
+           .over { margin-left: -200px }</style>
+         <body id=body><div><div id=under class=over style='margin-left: 0'></div>\
+         <video id=above class=over controls></video></div>
+         <div><video id=below controls></video><div id=over class=over></div></div>
+         <div style='width: 200px; height: 60px; overflow: hidden'>\
+         <video id=cut controls style='margin-top: -100px'></video></div>",
+        page::ensure_shadow_trees,
+    );
+    let page = Page {
+        view: page.lay_out(VIEWPORT),
+        ids: page.ids(),
+        layers: None,
+    };
+    // Its button that plays, no element of the page's.
+    assert_eq!(page.at(24.0, 152.0), Some("(no id)"));
+    assert_eq!(page.at(24.0, 352.0), Some("over"));
+    assert_eq!(page.at(24.0, 452.0), Some("(no id)"));
+    // Its timeline is clipped with it.
+    assert_eq!(page.at(100.0, 188.0), Some("(no id)"));
+    assert_eq!(page.at(100.0, 488.0), None);
+}
