@@ -1,11 +1,10 @@
 //! AAC, whose header may say of it only half of what it is.
 
 use std::f32::consts::TAU;
-use std::path::Path;
 
 use media::{AudioCodec, Error, Jumps};
 
-use crate::files::{Decoded, File, Seeking, data, decode};
+use crate::files::{self, Decoded, File, Seeking, data, decode};
 use crate::mp4::{Index, Mp4, counting, entry, esds, jumps};
 
 fn whole(bytes: Vec<u8>) -> Decoded {
@@ -74,28 +73,10 @@ fn any_moment_is_found() {
     }
 }
 
-/// `media_ffmpeg`'s clip `name`: what a decoder is told of it, its packets, and
-/// what they are decoded to, in two channels.
+/// `media_ffmpeg`'s clip `name`, and what it is decoded to, in two channels.
 pub(crate) fn packets(name: &str) -> (Vec<u8>, Vec<Vec<u8>>, Vec<f32>) {
-    let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../media_ffmpeg/tests/samples");
-    let read = |kind| std::fs::read(samples.join(name).with_extension(kind)).unwrap();
-    let all = read("packets");
-    let mut rest = &all[..];
-    let mut take = |len: usize| {
-        let (taken, after) = rest.split_at(len);
-        rest = after;
-        taken.to_vec()
-    };
-    let number = |four: Vec<u8>| u32::from_le_bytes(four.try_into().unwrap()) as usize;
-    let [_codec, rate, _channels, said, count] = [(); 5].map(|()| number(take(4)));
-    assert_eq!(rate, 48_000);
-    let said = take(said);
-    let packets = (0..count).map(|_| {
-        let len = number(take(4));
-        take(len)
-    });
-    let packets = packets.collect();
-    let decoded = read("s16")
+    let (said, packets) = files::clip(name);
+    let decoded = data(&format!("../../../media_ffmpeg/tests/samples/{name}.s16"))
         .chunks(2)
         .map(|two| f32::from(i16::from_le_bytes(two.try_into().unwrap())) / 32_768.0)
         .collect();

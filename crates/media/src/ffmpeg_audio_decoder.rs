@@ -8,7 +8,7 @@ use media_ffmpeg::{
 use crate::audio::{AudioBuffer, AudioCodec, AudioConfig, AudioDecoder, AudioPacket};
 use crate::{Error, opus};
 
-pub(crate) struct FfmpegDecoder {
+pub(crate) struct FfmpegAudioDecoder {
     decoder: Decoder,
     config: AudioConfig,
     /// How many frames of what it was sent the decoder has kept so far: they
@@ -37,7 +37,7 @@ fn open(config: &AudioConfig) -> Result<Decoder, Error> {
     Decoder::new(codec, &config.extra_data).map_err(|_| Error::NotSupported)
 }
 
-impl FfmpegDecoder {
+impl FfmpegAudioDecoder {
     pub(crate) fn new(config: &AudioConfig) -> Result<Self, Error> {
         Ok(Self {
             decoder: open(config)?,
@@ -114,7 +114,7 @@ impl AacForm {
     }
 }
 
-impl AudioDecoder for FfmpegDecoder {
+impl AudioDecoder for FfmpegAudioDecoder {
     fn send(&mut self, packet: &AudioPacket) -> Result<(), Error> {
         // It gives a frame for a packet, at once.
         let frame = self

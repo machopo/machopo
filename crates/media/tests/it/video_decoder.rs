@@ -1,0 +1,579 @@
+//! Decoders of pictures: the one in this process, and one that behaves as those
+//! of hardware do.
+
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::available_parallelism;
+use std::time::Duration;
+
+use gfx::Size;
+use media::{
+    Error, Packet, Received, Sent, Tracks, VideoCodec, VideoConfig, VideoDecoder,
+    VideoDecoderError, VideoDecoderFactory, VideoFrame, VideoPacket, VideoPixels, VideoRotation,
+    Wake,
+};
+use media_ffmpeg::VideoLimits;
+use protocol::viz::{YuvColorSpace, YuvMatrix, YuvRange};
+
+use crate::files::{clip, data};
+use crate::h264::Gray;
+use crate::hardware::{HELD, Hardware, Kind, ON_THE_WAY, Picture};
+use crate::mp4::jumps;
+
+/// What a thread waits for that has a decoder.
+#[derive(Default)]
+struct Bell {
+    rung: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Bell {
+    fn wake(self: &Arc<Self>) -> Wake {
+        let bell = self.clone();
+        Arc::new(move || {
+            *bell.rung.lock().unwrap() = true;
+            bell.changed.notify_all();
+        })
+    }
+
+    fn wait(&self) {
+        let rung = self.rung.lock().unwrap();
+        *self.changed.wait_while(rung, |rung| !*rung).unwrap() = false;
+    }
+}
+
+/// Whoever has a decoder, as a player does.
+struct User {
+    decoder: Box<dyn VideoDecoder>,
+    bell: Arc<Bell>,
+    /// The last pictures.
+    kept: VecDeque<VideoFrame>,
+}
+
+impl User {
+    fn of(make: impl FnOnce(Wake) -> Box<dyn VideoDecoder>) -> Self {
+        let bell = Arc::<Bell>::default();
+        Self {
+            decoder: make(bell.wake()),
+            bell,
+            kept: VecDeque::new(),
+        }
+    }
+
+    fn of_ffmpeg(config: &VideoConfig) -> Self {
+        Self::of(|_| media::video_decoder(config).unwrap())
+    }
+
+    fn of_hardware(hardware: &Hardware, config: &VideoConfig) -> Self {
+        Self::of(|wake| hardware.create(config, wake).unwrap())
+    }
+
+    /// Sends `packets`, and gets what pictures there are by then: when each is
+    /// shown, and what is in it.
+    fn send(&mut self, packets: &[VideoPacket]) -> Result<Vec<Seen>, VideoDecoderError> {
+        let mut seen = Vec::new();
+        for packet in packets {
+            loop {
+                let needs_one = self.receive(&mut seen)?;
+                match self.decoder.send(packet)? {
+                    Sent::Taken => break,
+                    Sent::Full => assert!(!needs_one, "it needs one, and doesn't take it"),
+                }
+                self.bell.wait();
+            }
+        }
+        Ok(seen)
+    }
+
+    /// The same, with those that come after the last.
+    fn send_all(&mut self, packets: &[VideoPacket]) -> Result<Vec<Seen>, VideoDecoderError> {
+        let mut seen = self.send(packets)?;
+        self.decoder.finish();
+        while !self.receive(&mut seen)? {
+            self.bell.wait();
+        }
+        Ok(seen)
+    }
+
+    /// Gets the pictures that there are, and whether there are no more without
+    /// another packet.
+    fn receive(&mut self, seen: &mut Vec<Seen>) -> Result<bool, VideoDecoderError> {
+        loop {
+            match self.decoder.receive()? {
+                Received::Picture(frame) => {
+                    seen.push((frame.time, content(&frame)));
+                    if self.kept.len() == self.decoder.most_held().min(4) - 1 {
+                        self.kept.pop_front();
+                    }
+                    self.kept.push_back(frame);
+                }
+                Received::NeedsPacket => return Ok(true),
+                Received::Working => return Ok(false),
+            }
+        }
+    }
+}
+
+type Seen = (Duration, Vec<u8>);
+
+/// What is in a picture: its planes, or what it was decoded from.
+fn content(frame: &VideoFrame) -> Vec<u8> {
+    match &frame.pixels {
+        VideoPixels::OnGpu(picture) => picture.downcast_ref::<Picture>().unwrap().data.to_vec(),
+        VideoPixels::InMemory(_) => {
+            let rows = frame.planes().unwrap().map(|plane| plane.rows());
+            rows.into_iter().flatten().flatten().copied().collect()
+        }
+    }
+}
+
+/// The pictures of a file: 24, twice, in the order that they are decoded in.
+fn pictures() -> (VideoConfig, Vec<VideoPacket>) {
+    let file = Arc::new(jumps(data("pictures.mp4")));
+    let mut demuxer = media::open(file, Tracks::SoundAndPictures).unwrap();
+    let mut packets = Vec::new();
+    while let Some(packet) = demuxer.next_packet().unwrap() {
+        if let Packet::Video(packet) = packet {
+            packets.push(packet);
+        }
+    }
+    (demuxer.video().unwrap().clone(), packets)
+}
+
+/// What each decoder is to make of all of them.
+fn expected(packets: &[VideoPacket]) -> [Vec<Seen>; 2] {
+    let (said, clip) = clip("h264");
+    let limits = VideoLimits {
+        max_side: 1_000,
+        max_pixels: 1_000_000,
+    };
+    let codec = media_ffmpeg::VideoCodec::H264;
+    let mut decoder = media_ffmpeg::VideoDecoder::new(codec, &said, limits, 1).unwrap();
+    let mut frames = Vec::new();
+    for packet in &clip {
+        decoder.send(packet, 0).unwrap();
+        frames.extend(decoder.receive().unwrap());
+    }
+    decoder.finish();
+    while let Some(frame) = decoder.receive().unwrap() {
+        frames.push(frame);
+    }
+    let bytes = |frame: &media_ffmpeg::VideoFrame| {
+        let rows = [frame.y(), frame.u(), frame.v()].map(|plane| plane.rows());
+        rows.into_iter().flatten().flatten().copied().collect()
+    };
+    let decoded: Vec<Vec<u8>> = frames.iter().map(bytes).collect();
+    assert_eq!(decoded.iter().collect::<HashSet<_>>().len(), 24);
+
+    let mut shown: Vec<_> = packets
+        .iter()
+        .map(|packet| (packet.time.unwrap(), packet.data.to_vec()))
+        .collect();
+    shown.sort();
+    let times = shown.iter().map(|(time, _)| *time);
+    let decoded = times.zip(decoded.into_iter().cycle()).collect();
+    [decoded, shown]
+}
+
+/// One of each, and what it makes of the pictures of the file.
+fn each(test: impl Fn(User, &[VideoPacket], &[Seen])) {
+    let (config, packets) = pictures();
+    let [decoded, shown] = expected(&packets);
+    test(User::of_ffmpeg(&config), &packets, &decoded);
+    let hardware = Hardware::new(Kind::Works);
+    test(User::of_hardware(&hardware, &config), &packets, &shown);
+    assert_eq!(hardware.held(), 0);
+}
+
+/// Not `assert_eq`: there are too many bytes to look at.
+#[track_caller]
+fn assert_same(found: &[Seen], expected: &[Seen]) {
+    let times = |seen: &[Seen]| -> Vec<_> { seen.iter().map(|(time, _)| *time).collect() };
+    assert_eq!(times(found), times(expected));
+    assert!(found == expected, "other pictures");
+}
+
+#[test]
+fn pictures_come_as_they_are_shown() {
+    each(|mut user, packets, expected| {
+        assert_same(&user.send_all(packets).unwrap(), expected);
+    });
+}
+
+/// But others are made from them.
+#[test]
+fn those_that_are_not_shown_do_not_come() {
+    each(|mut user, packets, expected| {
+        let mut packets = packets.to_vec();
+        let mut expected = expected.to_vec();
+        for at in [0, 1, 7, 24, 40, 47] {
+            let time = packets[at].time.take().unwrap();
+            expected.retain(|(shown, _)| *shown != time);
+        }
+        assert_eq!(expected.len(), 42);
+        assert_same(&user.send_all(&packets).unwrap(), &expected);
+    });
+}
+
+#[test]
+fn it_starts_anew_at_a_key() {
+    each(|mut user, packets, expected| {
+        // After the last packet, and with pictures left that nobody gets.
+        user.send_all(&packets[..24]).unwrap();
+        user.decoder.reset();
+        let some = user.send(&packets[..10]).unwrap();
+        assert!(some.len() < 10);
+        user.decoder.reset();
+        assert!(matches!(user.decoder.receive(), Ok(Received::NeedsPacket)));
+        assert_same(&user.send_all(&packets[24..]).unwrap(), &expected[24..]);
+        user.decoder.reset();
+        assert_same(&user.send_all(packets).unwrap(), expected);
+    });
+}
+
+/// Nobody has to ask for them in time.
+#[test]
+fn a_packet_that_is_not_taken_can_be_sent_again() {
+    each(|mut user, packets, expected| {
+        let mut seen = Vec::new();
+        let mut was_full = 0;
+        for packet in packets {
+            while user.decoder.send(packet).unwrap() == Sent::Full {
+                was_full += 1;
+                if !user.receive(&mut seen).unwrap() {
+                    user.bell.wait();
+                }
+            }
+        }
+        assert!(was_full > 0);
+        seen.extend(user.send_all(&[]).unwrap());
+        assert_same(&seen, expected);
+    });
+}
+
+/// The decoder is gone, and the picture on another thread.
+#[test]
+fn a_picture_may_be_kept() {
+    each(|mut user, packets, expected| {
+        user.send_all(packets).unwrap();
+        user.decoder.reset();
+        user.send(&packets[..10]).unwrap();
+        let User { decoder, kept, .. } = user;
+        drop(decoder);
+        let last = kept.back().map(|frame| (frame.time, content(frame)));
+        assert!(expected.contains(&last.unwrap()));
+        let was: Vec<_> = kept.iter().map(content).collect();
+        let kept = std::thread::spawn(move || kept.iter().map(content).collect::<Vec<_>>());
+        assert!(kept.join().unwrap() == was);
+    });
+}
+
+/// Each has a picture of its own to decode, and the first comes when all have
+/// one.
+#[test]
+fn larger_pictures_have_more_threads() {
+    let gray = Gray::new(64, 64);
+    let cpus = available_parallelism().unwrap().get();
+    for (size, threads) in [((320, 240), 2), ((1920, 1080), 3), ((3840, 2160), 12)] {
+        let mut decoder = media::video_decoder(&config(size, gray.record())).unwrap();
+        let mut sent = 0;
+        while matches!(decoder.receive(), Ok(Received::NeedsPacket)) {
+            let packet = packet(sent, gray.packet(sent % 2));
+            assert_eq!(decoder.send(&packet), Ok(Sent::Taken));
+            sent += 1;
+        }
+        assert_eq!(sent as usize, threads.min(cpus).max(2), "{size:?}");
+    }
+}
+
+/// Of a track that says no more than that it is of `size`.
+fn config(size: (u32, u32), said: Vec<u8>) -> VideoConfig {
+    VideoConfig {
+        codec: VideoCodec::H264,
+        size: Size::new(size.0, size.1),
+        pixel_aspect: None,
+        rotation: VideoRotation::None,
+        color_space: None,
+        extra_data: said.into(),
+    }
+}
+
+/// The one shown at the second `at`.
+fn packet(at: u32, data: Vec<u8>) -> VideoPacket {
+    VideoPacket {
+        data: data.into(),
+        time: Some(Duration::from_secs(at.into())),
+        duration: Duration::from_secs(1),
+        is_key: true,
+    }
+}
+
+/// What becomes of `packets`, each a picture of its own.
+fn decode(config: &VideoConfig, packets: &[VideoPacket]) -> Result<Vec<VideoFrame>, Error> {
+    let of_file = |error| match error {
+        VideoDecoderError::File(error) => error,
+        VideoDecoderError::Lost => panic!("lost"),
+    };
+    let mut decoder = media::video_decoder(config)?;
+    let mut frames = Vec::new();
+    let mut receive = |decoder: &mut Box<dyn VideoDecoder>| {
+        while let Received::Picture(frame) = decoder.receive().map_err(of_file)? {
+            frames.push(frame);
+        }
+        Ok(())
+    };
+    for packet in packets {
+        assert_eq!(decoder.send(packet).map_err(of_file)?, Sent::Taken);
+        receive(&mut decoder)?;
+    }
+    decoder.finish();
+    receive(&mut decoder)?;
+    Ok(frames)
+}
+
+#[test]
+fn a_picture_is_what_its_stream_says() {
+    let decoded = |gray: &Gray| {
+        let config = config(gray.size, gray.record());
+        let mut frames = decode(&config, &[packet(3, gray.packet(0))]).unwrap();
+        assert_eq!(frames.len(), 1);
+        frames.remove(0)
+    };
+    let plain = Gray::new(178, 146);
+    let frame = decoded(&plain);
+    assert_eq!(frame.time, Duration::from_secs(3));
+    assert_eq!(frame.size, Size::new(178, 146));
+    let planes = frame.planes().unwrap();
+    let sizes = planes.map(|plane| (plane.width(), plane.height()));
+    assert_eq!(sizes, [(178, 146), (89, 73), (89, 73)]);
+    assert!(content(&frame).iter().all(|byte| *byte == 128));
+
+    let natural = |aspect| {
+        let gray = Gray {
+            aspect,
+            ..plain.clone()
+        };
+        decoded(&gray).natural_size
+    };
+    assert_eq!(natural(None), Size::new(178, 146));
+    assert_eq!(natural(Some((2, 1))), Size::new(356, 146));
+    assert_eq!(natural(Some((1, 3))), Size::new(178, 438));
+    assert_eq!(natural(Some((0, 3))), Size::new(178, 146));
+
+    let (sd, hd) = (YuvMatrix::Bt601, YuvMatrix::Bt709);
+    let (limited, full) = (YuvRange::Limited, YuvRange::Full);
+    for (said, matrix, range) in [
+        (None, sd, limited),
+        (Some((false, None)), sd, limited),
+        (Some((true, None)), sd, full),
+        (Some((false, Some([1, 1, 1]))), hd, limited),
+        (Some((true, Some([1, 13, 1]))), hd, full),
+        (Some((true, Some([1, 13, 0]))), hd, limited),
+        // Of its matrix alone.
+        (Some((false, Some([2, 2, 1]))), hd, limited),
+        (Some((false, Some([1, 1, 6]))), sd, limited),
+        (Some((true, Some([1, 1, 2]))), sd, full),
+    ] {
+        let gray = Gray {
+            colors: said,
+            ..plain.clone()
+        };
+        let expected = YuvColorSpace { matrix, range };
+        assert_eq!(decoded(&gray).color_space, expected, "{said:?}");
+    }
+}
+
+/// Its track may have been put together from several.
+#[test]
+fn a_picture_may_be_of_another_size_than_the_last() {
+    let (one, other) = (Gray::new(178, 146), Gray::new(64, 200));
+    let packets = [
+        one.packet(0),
+        one.packet(1),
+        other.packet_after_others(0),
+        other.packet(1),
+        one.packet_after_others(0),
+    ];
+    let packets: Vec<_> = (0..)
+        .zip(packets)
+        .map(|(at, data)| packet(at, data))
+        .collect();
+    let frames = decode(&config(one.size, one.record()), &packets).unwrap();
+    let found: Vec<_> = frames
+        .iter()
+        .map(|frame| (frame.time.as_secs(), (frame.size.width, frame.size.height)))
+        .collect();
+    let (one, other) = (one.size, other.size);
+    assert_eq!(
+        found,
+        [(0, one), (1, one), (2, other), (3, other), (4, one)]
+    );
+}
+
+#[test]
+fn what_can_be_drawn_can_be_decoded() {
+    for (size, is) in [
+        ((4_096, 2_304), true),
+        ((2_304, 4_096), true),
+        ((8_192, 1_152), true),
+        ((1_152, 8_192), true),
+        // A row of these is longer in memory than those have pixels.
+        ((4_082, 2_310), true),
+        ((1_026, 8_192), true),
+        ((2, 2), true),
+        ((4_098, 2_304), false),
+        ((4_096, 2_306), false),
+        ((8_194, 16), false),
+        ((16, 8_194), false),
+        ((8_192, 8_192), false),
+    ] {
+        let gray = Gray::new(size.0, size.1);
+        // Though the file says that it is small.
+        let config = config((320, 240), gray.record());
+        let decoded = decode(&config, &[packet(0, gray.packet(0))]).map(|frames| {
+            let sizes = frames.iter().map(|frame| frame.size);
+            sizes.collect::<Vec<_>>()
+        });
+        let expected = if is {
+            Ok(vec![Size::new(size.0, size.1)])
+        } else {
+            Err(Error::NotSupported)
+        };
+        assert_eq!(decoded, expected, "{size:?}");
+    }
+}
+
+#[test]
+fn a_file_may_be_one_that_no_decoder_makes_anything_of() {
+    let error = |said, packets: Vec<Vec<u8>>| {
+        let packets: Vec<_> = (0..)
+            .zip(packets)
+            .map(|(at, data)| packet(at, data))
+            .collect();
+        decode(&config((320, 240), said), &packets).err()
+    };
+    let (said, packets) = clip("h264");
+    // One that is empty is as good as none.
+    let mut with_none = packets.clone();
+    with_none.insert(3, Vec::new());
+    assert_eq!(error(said.clone(), with_none), None);
+    // One that has no slice of a picture, and one that nothing is known of.
+    let broken = vec![b"\0\0\0\x02\x0c\xff".to_vec()];
+    assert_eq!(error(said, broken), Some(Error::Malformed));
+    assert_eq!(error(vec![1, 2, 3], packets), Some(Error::Malformed));
+    let (said, packets) = clip("h264_10bit");
+    assert_eq!(error(said, packets), Some(Error::NotSupported));
+}
+
+/// It is only told how it went.
+#[test]
+fn hardware_answers_later() {
+    let (config, packets) = pictures();
+    let hardware = Hardware::new(Kind::Waits);
+    let mut user = User::of_hardware(&hardware, &config);
+    let needs_one = |user: &mut User| match user.decoder.receive().unwrap() {
+        Received::Picture(_) => panic!("a picture"),
+        Received::NeedsPacket => true,
+        Received::Working => false,
+    };
+    assert!(needs_one(&mut user));
+    for packet in &packets[..ON_THE_WAY] {
+        assert_eq!(user.decoder.send(packet), Ok(Sent::Taken));
+        assert!(!needs_one(&mut user));
+    }
+    let fifth = &packets[ON_THE_WAY];
+    assert_eq!(user.decoder.send(fifth), Ok(Sent::Full));
+    hardware.go_on(1);
+    while user.decoder.send(fifth) == Ok(Sent::Full) {
+        user.bell.wait();
+    }
+    // The first is shown before all others, but it doesn't know that yet.
+    assert!(!needs_one(&mut user));
+
+    hardware.go_on(100);
+    let mut seen = Vec::new();
+    while !user.receive(&mut seen).unwrap() {
+        user.bell.wait();
+    }
+    assert_eq!(seen.len(), ON_THE_WAY + 1 - 2);
+    seen.extend(user.send_all(&packets[ON_THE_WAY + 1..]).unwrap());
+    let [_, expected] = expected(&packets);
+    assert_same(&seen, &expected);
+}
+
+/// Whoever kept more would wait for ever.
+#[test]
+fn hardware_has_only_so_many_pictures() {
+    let (config, packets) = pictures();
+    let hardware = Hardware::new(Kind::Works);
+    let mut user = User::of_hardware(&hardware, &config);
+    assert_eq!(user.decoder.most_held(), HELD);
+    let mut kept = Vec::new();
+    let mut packets = packets.iter();
+    let mut next = packets.next();
+    while kept.len() < HELD {
+        match user.decoder.receive().unwrap() {
+            Received::Picture(frame) => kept.push(frame),
+            _ if user.decoder.send(next.unwrap()) == Ok(Sent::Taken) => next = packets.next(),
+            _ => user.bell.wait(),
+        }
+    }
+    // It takes as many packets as it can, and decodes none of them.
+    while user.decoder.send(next.unwrap()) == Ok(Sent::Taken) {
+        next = packets.next();
+    }
+    assert!(matches!(user.decoder.receive(), Ok(Received::Working)));
+    assert_eq!(hardware.held(), HELD);
+    kept.pop();
+    let frame = loop {
+        match user.decoder.receive().unwrap() {
+            Received::Picture(frame) => break frame,
+            _ => user.bell.wait(),
+        }
+    };
+    assert!(kept.iter().all(|kept| kept.time < frame.time));
+}
+
+/// That is no fault of the file's: another goes on.
+#[test]
+fn hardware_can_be_lost_at_any_time() {
+    let (config, packets) = pictures();
+    let [expected, _] = expected(&packets);
+    for (decoded, given, key) in [
+        (0, 0, 0),
+        (20, 18, 0),
+        // It was sent the next key, and still has pictures from before that.
+        (25, 23, 0),
+        (27, 25, 24),
+    ] {
+        let hardware = Hardware::new(Kind::Waits);
+        let mut user = User::of_hardware(&hardware, &config);
+        hardware.go_on(decoded);
+        let mut seen = user.send(&packets[..decoded + ON_THE_WAY]).unwrap();
+        while seen.len() < given {
+            user.bell.wait();
+            user.receive(&mut seen).unwrap();
+        }
+        hardware.lose();
+        user.bell.wait();
+        let lost = Err(VideoDecoderError::Lost);
+        assert_eq!(user.receive(&mut seen), lost);
+        assert_eq!(user.decoder.send(&packets[0]).map(|_| true), lost);
+        assert_eq!(seen.len(), given);
+        // Those that came before are as good as ever.
+        assert!(user.kept.iter().all(|frame| !content(frame).is_empty()));
+
+        let mut other = User::of_ffmpeg(&config);
+        let mut rest = other.send_all(&packets[key..]).unwrap();
+        assert_eq!(Some(rest[0].0), packets[key].time);
+        rest.retain(|(time, _)| seen.last().is_none_or(|(last, _)| time > last));
+        assert_same(&rest, &expected[given..]);
+    }
+
+    // Just made, and there is none to begin with.
+    let broken = Hardware::new(Kind::Broken);
+    let mut user = User::of_hardware(&broken, &config);
+    assert_eq!(user.send(&packets), Err(VideoDecoderError::Lost));
+    let none = Hardware::new(Kind::Missing);
+    assert!(none.create(&config, Arc::new(|| ())).is_none());
+}

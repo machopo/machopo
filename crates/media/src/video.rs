@@ -57,13 +57,16 @@ pub struct VideoPacket {
 /// What the pictures of a track are that says so by H.273's number for `matrix`;
 /// none if that says nothing.
 pub(crate) fn color_space(matrix: u16, is_full_range: bool) -> Option<YuvColorSpace> {
-    let matrix = match matrix {
+    let (matrix, is_full_range) = match matrix {
+        // Red, green and blue, which some files say of pictures that are not
+        // (crbug.com/40682932). Those are most likely HD's, as Chromium has it.
+        0 => (YuvMatrix::Bt709, false),
         2 => return None,
         // FCC's, and those of PAL and NTSC, which are the same.
-        4..=6 => YuvMatrix::Bt601,
+        4..=6 => (YuvMatrix::Bt601, is_full_range),
         // Others have no such pictures, or few, of which these are the nearest
         // that can be drawn.
-        _ => YuvMatrix::Bt709,
+        _ => (YuvMatrix::Bt709, is_full_range),
     };
     let range = if is_full_range {
         YuvRange::Full
@@ -85,7 +88,6 @@ mod tests {
             (4, YuvMatrix::Bt601),
             (5, YuvMatrix::Bt601),
             (6, YuvMatrix::Bt601),
-            (0, YuvMatrix::Bt709),
             (7, YuvMatrix::Bt709),
             (9, YuvMatrix::Bt709),
             (u16::MAX, YuvMatrix::Bt709),
@@ -98,5 +100,10 @@ mod tests {
             assert_eq!(found, expected, "{matrix}");
         }
         assert_eq!(color_space(2, true), None);
+        let was_rgb = space(YuvMatrix::Bt709, YuvRange::Limited);
+        assert_eq!(
+            (color_space(0, false), color_space(0, true)),
+            (was_rgb, was_rgb)
+        );
     }
 }

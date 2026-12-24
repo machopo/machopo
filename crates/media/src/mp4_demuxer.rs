@@ -11,7 +11,7 @@ use protocol::audio::MAX_CHANNELS;
 use crate::audio::{AudioCodec, AudioConfig, AudioPacket, AudioTrack};
 use crate::bytes::Bytes;
 use crate::demuxer::{Demuxer, Packet, Sought, Tracks};
-use crate::ffmpeg_decoder::AacForm;
+use crate::ffmpeg_audio_decoder::AacForm;
 use crate::mp3_frame::FrameHeader;
 use crate::mp4_box::BoxHeader;
 use crate::mp4_samples::Sample;

@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | 1a `media`：拆 MP4 的影像；兩條軌的封包照檔案裡的順序拿 | ✅ | 2026-12-24 |
 | 1b `media`：下載先準備 10 秒；快取同時留著兩個位置附近的資料 | ✅ | 2026-12-24 |
-| 1c `media`：影像的解碼器用問的，給硬體解碼留的六件；FFmpeg 的 thread 數和色彩；行為像硬體的假解碼器。做完先 push，RFC 0265 那邊對一次 | | |
+| 1c `media`：影像的解碼器用問的，給硬體解碼留的六件；FFmpeg 的 thread 數和色彩；行為像硬體的假解碼器。做完先 push，RFC 0265 那邊對一次 | ✅ | 2026-12-24 |
 | 1d `media`：player 播影像：影像的 thread、對時、拖曳、`loop`、改速度、解不過來的時候 | | |
 | 1e `renderer`：把畫面交給 Viz；元素要知道的事件 | | |
 | 1f `HTMLVideoElement`：大小、`object-fit`、`Layer::Video`、`resize`、旋轉 | | |
@@ -22,7 +22,7 @@
 
 ## 驗收
 
-指令的簡寫：**拆**是 `cargo test -p media --test it mp4_pictures`，**下載**是 `cargo test -p media --test it download`，**單元**是 `cargo test -p media --lib`。
+指令的簡寫：**拆**是 `cargo test -p media --test it mp4_pictures`，**下載**是 `cargo test -p media --test it download`，**解**是 `cargo test -p media --test it video_decoder`，**單元**是 `cargo test -p media --lib`。
 
 | 步驟 | 項目 | 怎麼驗證 |
 | --- | --- | --- |
@@ -42,6 +42,13 @@
 | | 輪流讀兩個位置：附近的都留著，請求不跟著每一包換，每個部分也只下載一次 | 下載：`a_file_that_is_read_in_two_places`、`two_places_that_are_read_in_turns_come_once`、`what_is_kept_is_around_where_it_is_read`、`where_it_is_read_again_is_kept` |
 | | 檔案的結尾已經有了就不再下載，連線讓得出來 | 下載：`at_the_end_nothing_is_downloaded`、`it_ends_where_its_head_says` |
 | | 這台電腦裡的檔案：25 MiB 以下一個請求拿完，更長的只要後面那一段；`file:` 看得懂 `Range` | 下載：`a_short_file_takes_one_request`、`what_is_far_on_in_a_long_file_is_asked_for`；`cargo test -p net --test it parts_of_a_file` |
+| 1c | 畫面照顯示的順序出來，內容和時間對；沒有時間的不出來，但是別張照樣用得到它 | 解：`pictures_come_as_they_are_shown`、`those_that_are_not_shown_do_not_come` |
+| | 清空之後從 key frame 接，之前的不會跑出來 | 解：`it_starts_anew_at_a_key` |
+| | 沒收下的可以再交一次；畫面可以留著，解碼器先關掉也一樣 | 解：`a_packet_that_is_not_taken_can_be_sent_again`、`a_picture_may_be_kept` |
+| | 大小、像素的形狀、色彩照串流和檔案說的；中途換大小；畫得出來的大小都解，更大的是不支援 | 解：`a_picture_is_what_its_stream_says`、`a_picture_may_be_of_another_size_than_the_last`、`what_can_be_drawn_can_be_decoded`；單元：`video_frame` |
+| | FFmpeg 開幾條 thread 照畫面的大小 | 解：`larger_pictures_have_more_threads`；單元：`larger_pictures_are_decoded_by_more_threads` |
+| | 壞的檔案、不支援的檔案分得開 | 解：`a_file_may_be_one_that_no_decoder_makes_anything_of` |
+| | 給硬體解碼留的六件：由外面建、晚一點才回、收不下、隨時不行了、只在 GPU 上、最多給人拿著幾張 | 解：`hardware_answers_later`、`hardware_has_only_so_many_pictures`、`hardware_can_be_lost_at_any_time`；前三列的五個測試也在假的硬體解碼器上跑 |
 
 ## 做過的檢查
 
@@ -80,3 +87,10 @@
 - 模擬也找到一個錯：先下載的量不是 64 KiB 的整數倍時，剛下載的一塊馬上被丟掉、再要一次（一般的檔案一分鐘 10 到 12 個請求）。改成整塊整塊算。
 - **這台電腦裡的大檔案**：1.5 GB 的一段一段要，從頭讀到尾 0.25 到 0.31 秒（release，都在一個 process 裡）。
 - mutation test：弄壞 67 個地方（`media` 57 個、`net` 10 個），都抓到，其中 20 個是測試一直等不到（算抓到）。過程中補了 4 個測試，也因此簡化了一處，順便修好一個錯：檔案的結尾已經有了時，之前開的連線還留著。
+
+**1c**
+
+- `cargo test -p media -p media_ffmpeg`：`media` 53 個單元測試、310 個整合測試，`media_ffmpeg` 14 和 44 個，都過。
+- **解碼器的測試六個一起跑、共重複 360 次**，沒有失敗。第一次這樣跑時，硬體不行了換軟體接著解的那個測試 360 次失敗 15 次，少了上一組的最後一張：假的硬體已經收下後面的 key frame，前面的畫面還沒交出來，軟體的從那個 key frame 接就跳過了它。測試改成固定停在這種地方，也寫進 README 的「解碼」：RFC 0265 換軟體時會碰到同一件事。
+- **色彩和大小的規則對過 Chromium 的原始碼**，和原本寫的差兩點，照它改了：寫著 GBR 的 4:2:0 一律是 limited range；只說了用全部範圍的是 BT.601。
+- mutation test：弄壞 53 個地方，都抓到。第一輪漏了一個（FFmpeg 開幾條 thread 沒有照大小），補了測試。

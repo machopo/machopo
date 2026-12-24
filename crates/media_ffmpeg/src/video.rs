@@ -104,6 +104,10 @@ impl VideoDecoder {
     }
 }
 
+fn positive(number: c_int) -> Option<u32> {
+    u32::try_from(number).ok().filter(|number| *number > 0)
+}
+
 /// A decoded picture, 8 bits of 4:2:0. It may be kept for as long as it
 /// takes, on any thread, but its memory is the decoder's: one that is kept is
 /// one more the decoder allocates.
@@ -118,8 +122,7 @@ pub struct VideoFrame {
 impl VideoFrame {
     fn new(frame: RawFrame, max_side: u32) -> Result<Self, Error> {
         let fields = frame.fields();
-        let size = |side: c_int| u32::try_from(side).ok().filter(|side| *side > 0);
-        let (Some(width), Some(height)) = (size(fields.width), size(fields.height)) else {
+        let (Some(width), Some(height)) = (positive(fields.width), positive(fields.height)) else {
             return Err(Error::InvalidData);
         };
         if width > max_side || height > max_side {
@@ -156,6 +159,12 @@ impl VideoFrame {
 
     pub fn height(&self) -> u32 {
         self.height
+    }
+
+    /// How wide a pixel is, and how high, if the stream says so.
+    pub fn pixel_aspect(&self) -> Option<(u32, u32)> {
+        let ratio = self.frame.fields().sample_aspect_ratio;
+        positive(ratio.num).zip(positive(ratio.den))
     }
 
     /// Its packet's.
@@ -323,6 +332,19 @@ mod tests {
         assert_eq!(error(|frame| frame.height = 9), Some(Error::Unsupported));
         let format = error(|frame| frame.format = ffi::AVPixelFormat::AV_PIX_FMT_YUV420P + 1);
         assert_eq!(format, Some(Error::Unsupported));
+    }
+
+    #[test]
+    fn a_pixel_is_as_wide_and_high_as_is_said() {
+        let aspect = |num, den| {
+            let frame = small(|frame| frame.sample_aspect_ratio = ffi::AVRational { num, den });
+            frame.unwrap().pixel_aspect()
+        };
+        assert_eq!(aspect(16, 15), Some((16, 15)));
+        assert_eq!(aspect(1, i32::MAX), Some((1, i32::MAX as u32)));
+        for (num, den) in [(0, 1), (1, 0), (-1, 1), (1, i32::MIN), (-4, -3)] {
+            assert_eq!(aspect(num, den), None, "{num}:{den}");
+        }
     }
 
     #[test]

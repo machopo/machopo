@@ -9,6 +9,8 @@
 //!   file is.
 //! - [`AudioDecoder`]: turns packets into samples. [`audio_decoder`] makes the
 //!   one for a codec.
+//! - [`VideoDecoder`]: turns packets into pictures. [`video_decoder`] makes one
+//!   that does so in this process, a [`VideoDecoderFactory`] those of others.
 //! - [`AudioSink`]: where the sound goes, and what says when it is heard.
 //! - [`Player`]: plays a file: has it read and decoded ahead, gives its sink
 //!   what that asks for, and knows where it is.
@@ -39,7 +41,8 @@ mod decoded_audio;
 mod demuxer;
 mod download;
 mod ebml;
-mod ffmpeg_decoder;
+mod ffmpeg_audio_decoder;
+mod ffmpeg_video_decoder;
 mod fields;
 mod file_cache;
 mod h264;
@@ -61,6 +64,8 @@ mod symphonia_decoder;
 mod symphonia_demuxer;
 mod track_reader;
 mod video;
+mod video_decoder;
+mod video_frame;
 mod vorbis;
 mod webm_demuxer;
 mod webm_track;
@@ -74,7 +79,8 @@ use bytes::Bytes;
 pub use data_source::{DataSource, Jumps, ReadError};
 pub use demuxer::{Demuxer, Packet, Sought, Tracks};
 pub use download::{Download, DownloadClient, DownloadEvent, FileInfo, Ranges};
-use ffmpeg_decoder::FfmpegDecoder;
+use ffmpeg_audio_decoder::FfmpegAudioDecoder;
+use ffmpeg_video_decoder::FfmpegVideoDecoder;
 pub use file_cache::MAX_KEPT;
 pub use media_threads::{MAX_MEDIA_THREADS, MediaThreads};
 use mp4_demuxer::Mp4Demuxer;
@@ -85,6 +91,10 @@ use webm_demuxer::WebmDemuxer;
 
 pub use player::{Player, PlayerClient, PlayerEvent, Preload, Ready};
 pub use video::{VideoCodec, VideoConfig, VideoPacket, VideoRotation};
+pub use video_decoder::{
+    Received, Sent, VideoDecoder, VideoDecoderError, VideoDecoderFactory, Wake,
+};
+pub use video_frame::{DecodedInfo, VideoFrame, VideoPixels};
 
 /// Why a file can't be played, or no further.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,9 +130,14 @@ pub fn open(source: Arc<dyn DataSource>, tracks: Tracks) -> Result<Box<dyn Demux
 /// A decoder of tracks like `config`.
 pub fn audio_decoder(config: &AudioConfig) -> Result<Box<dyn AudioDecoder>, Error> {
     Ok(match config.codec {
-        AudioCodec::Aac | AudioCodec::Opus => Box::new(FfmpegDecoder::new(config)?),
+        AudioCodec::Aac | AudioCodec::Opus => Box::new(FfmpegAudioDecoder::new(config)?),
         _ => Box::new(or_malformed(|| SymphoniaDecoder::new(config))?),
     })
+}
+
+/// A decoder of tracks like `config`, in this process.
+pub fn video_decoder(config: &VideoConfig) -> Result<Box<dyn VideoDecoder>, Error> {
+    Ok(Box::new(FfmpegVideoDecoder::new(config)?))
 }
 
 /// Runs `call`, into code of others that reads what is in a file. One that is

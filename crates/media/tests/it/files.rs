@@ -17,6 +17,24 @@ pub(crate) fn data(name: &str) -> Vec<u8> {
     std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
 }
 
+/// `media_ffmpeg`'s clip `name`: what a decoder is told of it, and its packets.
+pub(crate) fn clip(name: &str) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let clip = data(&format!(
+        "../../../media_ffmpeg/tests/samples/{name}.packets"
+    ));
+    let mut rest = &clip[..];
+    let mut take = |len: usize| rest.split_off(..len).unwrap();
+    let number = |four: &[u8]| u32::from_le_bytes(four.try_into().unwrap()) as usize;
+    let head = take(20);
+    let said = take(number(&head[12..16])).to_vec();
+    let packet = |_| {
+        let len = number(take(4));
+        take(len).to_vec()
+    };
+    let packets = (0..number(&head[16..])).map(packet).collect();
+    (said, packets)
+}
+
 pub(crate) fn jumps_if(it_can: bool) -> Jumps {
     if it_can { Jumps::Yes } else { Jumps::No }
 }

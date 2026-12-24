@@ -10,7 +10,7 @@ use media::{
 };
 use protocol::viz::{YuvColorSpace, YuvMatrix, YuvRange};
 
-use crate::files::{File, Sound, data, open_sound};
+use crate::files::{File, Sound, clip, data, open_sound};
 use crate::mp4::{BLOCK, Index, Mp4, RATE, counting, entry, jumps, mp4_box, numbers, table};
 use crate::mp4_forms::{place, replaced};
 
@@ -1411,19 +1411,8 @@ fn samples_that_are_no_pictures() {
 /// Files of FFmpeg's, with the pictures that `media_ffmpeg`'s tests have, twice.
 #[test]
 fn files_of_ffmpeg() {
-    let clip = include_bytes!("../../../media_ffmpeg/tests/samples/h264.packets");
-    let mut clip = &clip[..];
-    let mut take = |len: usize| clip.split_off(..len).unwrap();
-    let number = |bytes: &[u8]| u32::from_le_bytes(bytes.try_into().unwrap()) as usize;
-    let head = take(20);
-    let record = take(number(&head[12..16]));
+    let (record, packets) = clip("h264");
     assert_eq!(record, RECORD);
-    let count = number(&head[16..]);
-    let packet = |_| {
-        let len = number(take(4));
-        take(len)
-    };
-    let packets: Vec<_> = (0..count).map(packet).collect();
     let shown = [
         0, 4, 2, 1, 3, 8, 6, 5, 7, 12, 10, 9, 11, 16, 14, 13, 15, 20, 18, 17, 19, 23, 21, 22,
     ];
@@ -1432,7 +1421,7 @@ fn files_of_ffmpeg() {
         .map(|at| {
             let number = at / 24 * 24 + shown[at % 24];
             VideoPacket {
-                data: packets[at % 24].into(),
+                data: packets[at % 24].clone().into(),
                 time: Some(micros(number)),
                 duration: micros(number + 1) - micros(number),
                 is_key: at % 24 == 0,
