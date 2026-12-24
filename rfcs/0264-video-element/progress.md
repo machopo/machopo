@@ -22,7 +22,7 @@
 | 2d 用真的 `<video>` 量 1080p 60 fps；Wayland 上照螢幕真正的更新時刻挑圖；整段的檢查 | ✅ | 2026-12-25 |
 | 3a `poster`：載入、顯示到第一次播、大小 | ✅ | 2026-12-25 |
 | 3b 控制列的樣子：兩排、漸層，太窄時收進「⋮」；等資料時轉圈 | ✅ | 2026-12-25 |
-| 3c 播放中 2.5 秒沒有動就藏起來，連同游標；點影片播放或暫停；鍵盤 | | |
+| 3c 播放中 2.5 秒沒有動就藏起來，連同游標；點影片播放或暫停；鍵盤 | ✅ | 2026-12-25 |
 | 3d 全螢幕：按鈕、點兩下、沒有 `controls` 時給控制列 | | |
 | 3e WPT、情境、`about:demo`、整段的檢查 | | |
 | 4 script 拿得到畫面 | | |
@@ -123,6 +123,10 @@
 | | 蓋住影片的也蓋住控制列，點得到的也是；裡面的疊放順序不影響外面 | `cargo test -p paint --test it videos_controls`；`python3 scripts/test.py wpt css/CSS2/normal-flow/video-controls-paint-order.html html/rendering/replaced-elements/embedded-content/` |
 | | 整個瀏覽器裡疊在畫面上，下緣有漸層 | `cargo test -p shell --test it a_videos_controls_are_over_its_picture` |
 | | 圓角、四邊不同顏色的框，顏色在圓弧上接起來 | `cargo test -p paint --test it the_sides_of_a_rounded_border`；`python3 scripts/test.py reftest backgrounds/r4-rounded-sides.html` |
+| 3c | 播放時 2.5 秒沒動就藏，離開影片馬上藏；指標在按鈕或進度條上、選單開著、有焦點框時不藏；暫停、跳到別處、重新載入時出來，`loop` 自己重來時不出來 | `cargo test -p dom --test it media_controls`：`a_videos_controls_hide_while_it_plays`、`a_videos_controls_hide_as_it_goes_on`、`what_brings_a_videos_controls_back`、`what_keeps_a_videos_controls`、`what_does_not_keep_a_videos_controls`、`a_video_that_loops_keeps_its_controls_hidden` |
+| | 不管指標動幾次都只有一個計時器；沒在播、沒有控制列、`<audio>` 都沒有 | 同上：`the_wait_of_a_videos_controls` |
+| | 真的指標來去、按鍵調滑桿時一樣；點影片馬上暫停，或等 300 ms 後播，點兩下和沒點一樣；頁面取消了就不算 | `cargo test -p dom_api --test it media_controls`：`the_pointer_over_a_video`、`a_key_on_a_videos_slider`、`a_click_on_a_video` |
+| | 1 秒淡出、0.25 秒回來；藏著時沒有游標 | `cargo test -p style --test it a_videos_controls_out_of_sight` |
 
 ## 做過的檢查
 
@@ -299,3 +303,14 @@
 - **UA stylesheet 不能用 `+` 和 `~`**：有一條的話，頁面上每次改 class 或屬性都要往後看一個元素，`style` 的兩個測試因此沒過。時間軸改用自己的 class 認。
 - **順便修的**：四邊顏色不同的圓角邊框，兩種顏色的交界在轉角裡面少了一塊（`paint` 的 `side_polygons`；轉圈的那個就是這樣畫的）。原本就有的錯，和控制列分開 commit，reftest 是 `backgrounds/r4-rounded-sides.html`。
 - mutation test：弄壞 94 個地方，漏了 20 個。18 個補了測試，重跑都抓到；剩下 2 個是等價的（`docs/test-gaps.md`）。
+
+**3c**
+
+2026-12-25，同一台。
+
+- `cargo test`：`dom` 562、`dom_api` 405、`style` 705、`style_resolver` 96，`shell` 的 `video_element` 7，全過；clippy、`cargo fmt --check` 和 `sanity.py` 的八項也是。
+- **和 Chrome 152 比**：同一頁、同樣的滑鼠動作開在兩邊，截圖和事件都比過：3 秒沒動時淡出，動了就回來，離開影片馬上淡出，停在按鈕那一排不藏，暫停時一直都在；點一下和點兩下影片收到的 `play`、`pause`、`click`、`dblclick` 也一樣。
+- **游標**：在整個瀏覽器裡用臨時的測試看過，最後一次動之後 2.55 秒沒有游標，再動就回來。
+- **找到的錯**（都有測試）：很短的影片設了 `loop` 時，每次重來都當成跳到別處，控制列永遠不藏；播到一半換檔案時，新的檔案停著，控制列卻還藏著。
+- **WPT**：`the-video-element/`、`media-elements/`、`the-audio-element/`、`css/CSS2/normal-flow/`、`html/rendering/replaced-elements/embedded-content/`、`the-label-element/`，271 個測試，沒有非預期的結果。
+- mutation test：弄壞 81 個地方，漏了 19 個。3 個是多餘的檢查，拿掉了；14 個補了測試，連同改過的地方重跑都抓到；剩下 2 個是等價的（`docs/test-gaps.md`）。

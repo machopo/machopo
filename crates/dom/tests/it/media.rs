@@ -913,6 +913,16 @@ fn a_muted_video_plays_while_it_is_seen() {
     assert_eq!(page.position(), 1.5);
 }
 
+/// Paused by a click on its pictures it stays so, seen or not.
+#[test]
+fn a_muted_video_the_user_paused() {
+    let (mut page, ..) = video_in_a_tab(MUTED_AUTOPLAY);
+    page.seen(true);
+    assert!(!page.paused());
+    page.on(|cx, element| cx.media_pictures_clicked(element));
+    assert!(page.paused() && !page.is_watched());
+}
+
 /// It waits to be seen whatever the user has done; not if everything may play, nor
 /// does what is heard, or has no pictures.
 #[test]

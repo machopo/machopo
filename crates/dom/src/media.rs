@@ -36,6 +36,11 @@ const TIME_UPDATE_INTERVAL: f64 = 250.0;
 const PROGRESS_INTERVAL: f64 = 350.0;
 /// How long nothing comes before `stalled`.
 const STALLED_AFTER: f64 = 3000.0;
+/// How long nothing moves over a `<video>` that plays before its controls hide,
+/// in milliseconds as these all are.
+const IDLE_TIME: f64 = 2500.0;
+/// A click on its pictures within that of another is its second one.
+const SECOND_CLICK_WITHIN: f64 = 300.0;
 
 /// `networkState`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -295,6 +300,13 @@ struct MediaState {
     /// in: as style has them by itself till it was laid out.
     size: (f64, f64),
 
+    /// The pointer is over it, or its controls.
+    is_pointed_at: bool,
+    /// Its controls over its pictures aren't to be seen, if it plays.
+    hides_controls: bool,
+    /// The user clicked on its pictures, which paused it.
+    is_paused_by_click: bool,
+
     fired_loaded_data: bool,
     stalled: bool,
     /// When some of the file last came, or its load began.
@@ -304,6 +316,11 @@ struct MediaState {
     /// Which of the timers counts: 0 for none.
     progress_timer: u64,
     update_timer: u64,
+    /// Its controls hide after it, unless they were `used_at` a time since.
+    idle_timer: u64,
+    used_at: f64,
+    /// A second click may come till then.
+    click_timer: u64,
     timers: u64,
 
     /// The promises of the `play()`s that wait.
@@ -348,12 +365,18 @@ impl Default for MediaState {
             volume: 1.0,
             muted: None,
             size: (300.0, 150.0),
+            is_pointed_at: false,
+            hides_controls: false,
+            is_paused_by_click: false,
             fired_loaded_data: false,
             stalled: false,
             progress_at: 0.0,
             updated_at: f64::NAN,
             progress_timer: 0,
             update_timer: 0,
+            idle_timer: 0,
+            used_at: 0.0,
+            click_timer: 0,
             timers: 0,
             plays: Vec::new(),
             tasks: VecDeque::new(),
@@ -825,7 +848,65 @@ impl<'gc> Cx<'_, 'gc> {
             playback_rate: state.playback_rate,
             width: state.size.0,
             height: state.size.1,
+            hides: state.hides_controls,
         })
+    }
+
+    /// The pointer came over the `<video>` `element` or its controls, or moved
+    /// there: they are to be seen, for a while.
+    pub fn media_pointed_at(&self, element: NodeRef<'gc>) {
+        self.with_media(element, |media| {
+            media.state.is_pointed_at = true;
+            media.set_hides_controls(false);
+            media.controls_used();
+        });
+    }
+
+    /// The pointer isn't over `element` any more: its controls hide at once.
+    pub fn media_pointer_left(&self, element: NodeRef<'gc>) {
+        self.with_media(element, |media| {
+            media.state.is_pointed_at = false;
+            media.hide_controls(true);
+        });
+    }
+
+    /// The user does something with `element`'s controls by other means.
+    pub fn media_controls_used(&self, element: NodeRef<'gc>) {
+        if self.is_video(element) {
+            self.with_media(element, |media| media.controls_used());
+        }
+    }
+
+    /// `element`, or one of its controls, has the focus now.
+    pub(crate) fn media_focused(&self, element: NodeRef<'gc>) {
+        if self.is_video(element) {
+            self.with_media(element, |media| {
+                media.set_hides_controls(false);
+                media.controls_used();
+            });
+        }
+    }
+
+    /// The user clicked on `element`'s pictures: it pauses at once, or plays if no
+    /// second click comes. After that it is as it was (Blink's
+    /// `MediaControlsImpl::HandleClickEvent`).
+    pub fn media_pictures_clicked(&self, element: NodeRef<'gc>) {
+        self.with_media(element, |media| {
+            let is_second = std::mem::take(&mut media.state.click_timer) != 0;
+            if is_second {
+                if std::mem::take(&mut media.state.is_paused_by_click) {
+                    media.play();
+                }
+                return;
+            }
+            if !media.state.paused {
+                media.stop_watching();
+                media.pause(PlayError::Pause);
+                media.state.is_paused_by_click = true;
+            }
+            media.state.click_timer =
+                media.start_timer(NativeAction::MediaClick, SECOND_CLICK_WITHIN, None);
+        });
     }
 
     /// `element`'s content box is `width` by `height` now: its controls show
@@ -1108,6 +1189,13 @@ impl<'gc> Cx<'_, 'gc> {
             NativeAction::MediaTimeUpdate if timer == media.state.update_timer => {
                 media.time_update_due(now);
             }
+            NativeAction::MediaIdle if timer == media.state.idle_timer => media.idle_due(now),
+            NativeAction::MediaClick if timer == media.state.click_timer => {
+                media.state.click_timer = 0;
+                if !std::mem::take(&mut media.state.is_paused_by_click) {
+                    media.play();
+                }
+            }
             _ => {}
         });
     }
@@ -1364,6 +1452,7 @@ impl<'gc> Media<'_, '_, 'gc> {
     /// (Blink's listen to them).
     fn fire(&mut self, event: NameId) {
         self.shows = true;
+        self.controls_hear(event);
         self.queue(MediaTask::Fire(event));
     }
 
@@ -2377,6 +2466,69 @@ impl<'gc> Media<'_, '_, 'gc> {
         self.state.updated_at = position;
     }
 
+    // --- Its controls, over its pictures ---------------------------------------------------
+
+    fn set_hides_controls(&mut self, hides: bool) {
+        self.shows |= self.state.hides_controls != hides;
+        self.state.hides_controls = hides;
+    }
+
+    /// They go out of sight, unless they have to be seen (Blink's
+    /// `ShouldHideMediaControls`): while it is paused or sent elsewhere, has no
+    /// pictures, or they are used. The pointer over the pictures, or the focus
+    /// there, keeps them too, but not for `long`.
+    fn hide_controls(&mut self, long: bool) {
+        let may_hide = !self.state.paused
+            && !self.state.seeking
+            && self.state.video.is_some()
+            && (long || !self.state.is_pointed_at)
+            && !self.cx.media_controls_in_use(self.element, long);
+        if may_hide {
+            self.set_hides_controls(true);
+        }
+    }
+
+    /// They hide once nothing has been done with them for a while, if it plays.
+    fn controls_used(&mut self) {
+        if self.state.paused || !self.cx.has_media_controls(self.element) {
+            return;
+        }
+        self.state.used_at = self.cx.now_since(self.window());
+        // One timer, however often the pointer moves: it goes on from there.
+        if self.state.idle_timer == 0 {
+            self.state.idle_timer = self.start_timer(NativeAction::MediaIdle, IDLE_TIME, None);
+        }
+    }
+
+    fn idle_due(&mut self, now: f64) {
+        let used_at = self.state.used_at;
+        if now < used_at + IDLE_TIME {
+            self.state.idle_timer =
+                self.start_timer(NativeAction::MediaIdle, IDLE_TIME, Some(used_at));
+        } else {
+            self.state.idle_timer = 0;
+            self.hide_controls(true);
+        }
+    }
+
+    /// `event` is to fire, which they go by (Blink's listen to them).
+    fn controls_hear(&mut self, event: NameId) {
+        if !self.cx.is_video(self.element) {
+            return;
+        }
+        let starts_again = self.state.sought == 0.0 && self.cx.has_loop(self.element);
+        match event {
+            names::event::SEEKING if starts_again => {}
+            names::event::PAUSE | names::event::SEEKING | names::event::EMPTIED => {
+                self.set_hides_controls(false);
+            }
+            // Also once it is where it was sent.
+            names::event::PLAYING => self.controls_used(),
+            names::event::TIMEUPDATE => self.hide_controls(false),
+            _ => {}
+        }
+    }
+
     // --- Timers ---------------------------------------------------------------------------
 
     /// A timer that does `action` in `delay` milliseconds, or that long
@@ -2406,6 +2558,7 @@ impl<'gc> Media<'_, '_, 'gc> {
     fn stop_timers(&mut self) {
         self.state.progress_timer = 0;
         self.state.update_timer = 0;
+        self.state.idle_timer = 0;
     }
 
     fn time_update_due(&mut self, now: f64) {

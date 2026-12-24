@@ -213,7 +213,7 @@ impl Page {
         events
     }
 
-    fn now(&self) -> f64 {
+    pub(crate) fn now(&self) -> f64 {
         self.dom
             .read(|cx| cx.now_since(Some(self.window.get(cx.gc))))
     }
@@ -225,9 +225,10 @@ impl Page {
     }
 
     pub(crate) fn all_there(&mut self) {
+        let is_video = self.dom.read(|cx| cx.is_video(self.audio.get(cx.gc)));
         self.tell(&MediaPlayerEvent::Metadata {
             duration: 4.0,
-            video: None,
+            video: is_video.then_some(gfx::Size::new(2, 2)),
             has_sound: true,
         });
         self.tell(&MediaPlayerEvent::Ready(MediaReadyState::EnoughData));

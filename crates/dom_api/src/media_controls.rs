@@ -70,6 +70,7 @@ pub(crate) fn changed<H: ScriptHost>(host: &mut H, control: &NodeRoot) {
             },
             MediaControl::Play | MediaControl::Mute => {}
         }
+        cx.media_controls_used(element);
     });
 }
 
@@ -119,6 +120,52 @@ pub(crate) fn keydown<H: ScriptHost>(host: &mut H, element: &NodeRoot, key: &str
         took |= crate::controls::keydown(host, &slider, key);
     }
     took
+}
+
+/// The pointer is over `now`, and was over `before`, each from the deepest: a
+/// video's controls hide as it leaves, and are there as it comes (Blink's
+/// `HandlePointerEvent`).
+pub(crate) fn pointer_went<H: ScriptHost>(host: &mut H, before: &[NodeRoot], now: &[NodeRoot]) {
+    host.mutate(|cx| {
+        let (before, now) = (video_in(cx, before), video_in(cx, now));
+        if let (Some(before), Some(now)) = (before, now)
+            && Gc::ptr_eq(before, now)
+        {
+            return;
+        }
+        if let Some(before) = before {
+            cx.media_pointer_left(before);
+        }
+        if let Some(now) = now {
+            cx.media_pointed_at(now);
+        }
+    });
+}
+
+/// The pointer moved over `over`.
+pub(crate) fn pointer_moved<H: ScriptHost>(host: &mut H, over: &[NodeRoot]) {
+    host.mutate(|cx| {
+        if let Some(video) = video_in(cx, over) {
+            cx.media_pointed_at(video);
+        }
+    });
+}
+
+fn video_in<'gc>(cx: &ApiCx<'_, 'gc>, chain: &[NodeRoot]) -> Option<NodeRef<'gc>> {
+    chain
+        .iter()
+        .map(|node| node.get(cx.gc))
+        .find(|&node| cx.is_video(node))
+}
+
+/// `target` was clicked, and nobody canceled that: a video's pictures play, or
+/// pause.
+pub(crate) fn pictures_clicked<H: ScriptHost>(host: &mut H, target: &NodeRoot) {
+    host.mutate(|cx| {
+        if let Some(video) = cx.video_below(target.get(cx.gc)) {
+            cx.media_pictures_clicked(video);
+        }
+    });
 }
 
 /// Whether `event`, about to leave a shadow tree after `path`, stays there: what the user does with a media element's controls is no

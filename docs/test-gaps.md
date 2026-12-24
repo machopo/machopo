@@ -792,4 +792,5 @@
 - `media` 的 `file_cache.rs` 的 `fill` 丟掉用不到的資料時，一次丟到那一塊的結尾：一次只丟一個 byte 也看不出，只是慢。
 - `dom` 的 `media.rs` 的 `MediaState` 一開始就說要顯示 `poster`（`show_poster`）：說不要也看不出。還沒有載入過時沒有畫面，本來就顯示 `poster`；開始載入時會再設一次。照 HTML 寫。
 - `layout` 的 `lib.rs` 只在真的排版時排影片裡的控制列（`compute_child_layout` 裡的 `lay_out_in_replaced`）：量大小時也排，看不出，只是每量一次多排一次。控制列不影響影片的大小。
+- `dom` 的 `media.rs` 的控制列什麼時候藏（`idle_due`、`set_hides_controls`）：剛好等滿 2.5 秒時再等一次，看不出，那個計時器馬上又到期；沒有變時也叫控制列更新，也看不出，只是指標每動一次多做一次。
 - `paint` 的 `lib.rs` 的 `border_ring` 把一條一條的邊框（`double`、`groove`）切成梯形時給裡面那一圈的圓角：不給也一樣，走到那裡的外圈沒有圓角，裡面也就沒有。

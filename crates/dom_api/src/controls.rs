@@ -322,6 +322,7 @@ pub(crate) fn click<H: ScriptHost>(host: &mut H, target: &NodeRoot) {
     if let Some(field) = field {
         clear_and_search(host, &field);
     }
+    crate::media_controls::pictures_clicked(host, target);
 }
 
 /// A native timer of `element`'s is due (`dom`'s `add_native_timer`),
@@ -335,7 +336,10 @@ pub fn run_native_timer<H: ScriptHost>(
 ) {
     match action {
         NativeAction::SpinRepeat => repeat(host, element, data, now),
-        NativeAction::MediaProgress | NativeAction::MediaTimeUpdate => {
+        NativeAction::MediaProgress
+        | NativeAction::MediaTimeUpdate
+        | NativeAction::MediaIdle
+        | NativeAction::MediaClick => {
             host.mutate(|cx| cx.media_timer_due(element.get(cx.gc), action, data, now));
         }
         NativeAction::OwnerLoad => crate::frame::owner_load_due(host, element, data),

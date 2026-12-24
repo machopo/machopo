@@ -7,8 +7,8 @@
 //! whose own parts' rules win over a page's controls'.
 
 use computed_style::{
-    ComputedStyle, Display, EffectiveAppearance, LengthPercentage, LengthPercentageOrAuto, Size,
-    WhiteSpaceCollapse,
+    ComputedStyle, CursorKeyword, Display, EffectiveAppearance, LengthPercentage,
+    LengthPercentageOrAuto, Size, Visibility, WhiteSpaceCollapse,
 };
 use dom::{MediaControl, ShadowRootInit, ShadowRootMode, SlotAssignmentMode};
 use gfx::Color;
@@ -360,4 +360,51 @@ fn a_videos_controls_have_their_own_look() {
     page.with("s", |cx, style| cx.remove(style));
     page.recalc();
     assert_eq!(found(&page, turns), [Some(1), None]);
+}
+
+/// While they aren't to be seen a `<video>`'s controls go slowly, and the cursor with them,
+/// and are there again at once.
+#[test]
+fn a_videos_controls_out_of_sight() {
+    let mut page = Page::new("<!doctype html><video id=a controls></video><video id=b controls>");
+    for id in ["a", "b"] {
+        page.with(id, |cx, video| {
+            cx.ensure_shadow_tree(video);
+            let controls = cx.first_child(cx.user_agent_shadow_root(video).unwrap());
+            let class = if id == "a" { "transparent" } else { "" };
+            cx.set_attribute(controls.unwrap(), "class", class);
+        });
+    }
+    page.recalc();
+    let look = |id: &str| {
+        page.dom.read(|cx| {
+            let video = crate::by_id(cx, page.document.get(cx.gc), id).unwrap();
+            let controls = cx.first_child(cx.user_agent_shadow_root(video).unwrap());
+            let style = |node| cx.computed_style(node, &page.token).expect("styled");
+            let around = style(cx.first_child(controls.unwrap()).unwrap());
+            (
+                style(controls.unwrap()).rare_inherited.cursor.keyword,
+                around.opacity,
+                around.visibility,
+                around.transitions.duration.to_vec(),
+                around.transitions.delay.to_vec(),
+            )
+        })
+    };
+    let hidden = (
+        CursorKeyword::None,
+        0.0,
+        Visibility::Hidden,
+        vec![1.0, 0.0],
+        vec![0.0, 1.0],
+    );
+    assert_eq!(look("a"), hidden);
+    let there = (
+        CursorKeyword::Auto,
+        1.0,
+        Visibility::Visible,
+        vec![0.25],
+        vec![0.0],
+    );
+    assert_eq!(look("b"), there);
 }

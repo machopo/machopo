@@ -297,6 +297,120 @@ fn the_page_sees_what_is_above_a_videos_controls() {
     assert_eq!(page.seen(), pressed);
 }
 
+impl Page {
+    /// The panel of the controls, and what the element is in.
+    fn around(&self) -> (NodeId, NodeId) {
+        self.media.dom.read(|cx| {
+            let video = self.media.audio.get(cx.gc);
+            let play = cx.media_control_of(video, MediaControl::Play).unwrap();
+            let panel = cx.parent(cx.parent(play).unwrap()).unwrap();
+            (cx.node_id(panel), cx.node_id(cx.parent(video).unwrap()))
+        })
+    }
+
+    /// Whether a video's controls are out of sight.
+    fn hidden(&self) -> bool {
+        self.media.dom.read(|cx| {
+            let video = self.media.audio.get(cx.gc);
+            let controls = cx.first_child(cx.user_agent_shadow_root(video).unwrap());
+            cx.attribute_value(controls.unwrap(), "class")
+                .is_some_and(|class| class.borrow().to_str().contains("transparent"))
+        })
+    }
+
+    /// What is due `ms` milliseconds later is.
+    fn wait(&mut self, ms: f64) {
+        self.media.dom.1.log.borrow_mut().clear();
+        let now = self.media.now();
+        self.media.run(now + ms);
+    }
+}
+
+/// The pointer that comes or moves brings the controls of one that plays, and they are
+/// gone as it leaves, or doesn't move for long.
+#[test]
+fn the_pointer_over_a_video() {
+    let mut page = controls_page_of("video");
+    let (panel, outside) = page.around();
+    let play = page.id(MediaControl::Play);
+    page.click(play);
+    page.mouse(MouseAction::Move, outside, 0.0);
+    assert!(page.hidden());
+    page.mouse(MouseAction::Move, panel, 2.0);
+    assert!(!page.hidden());
+    page.wait(2600.0);
+    assert!(page.hidden());
+    // Within it.
+    page.mouse(MouseAction::Move, panel, 3.0);
+    assert!(!page.hidden());
+    // The same, by what is laid out under it.
+    fake(&page.media.dom, |fake| fake.at = Some(outside));
+    let recompute = |page: &mut Page| {
+        let handler = &mut page.handler;
+        with_host(&page.media.dom, |host| {
+            handler.recompute_under_mouse(host, &page.document)
+        });
+    };
+    recompute(&mut page);
+    assert!(page.hidden());
+    fake(&page.media.dom, |fake| fake.at = Some(panel));
+    recompute(&mut page);
+    assert!(!page.hidden());
+    // That it is where it was is no move.
+    page.wait(2600.0);
+    recompute(&mut page);
+    assert!(page.hidden());
+    page.mouse(MouseAction::Move, panel, 2.0);
+    let handler = &mut page.handler;
+    with_host(&page.media.dom, |host| {
+        handler.mouse_leave(host, &page.document)
+    });
+    assert!(page.hidden(), "out of the window");
+}
+
+/// A key that moves a slider has them to be seen for as long again.
+#[test]
+fn a_key_on_a_videos_slider() {
+    let mut page = controls_page_of("video");
+    let (panel, _) = page.around();
+    let play = page.id(MediaControl::Play);
+    page.click(play);
+    // It has the focus by that, without a ring.
+    let (track, _) = page.track(MediaControl::Volume);
+    page.click(track);
+    page.mouse(MouseAction::Move, panel, 2.0);
+    let moved = page.media.now();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    page.key("ArrowRight");
+    page.seen();
+    page.media.run(moved + 2502.0);
+    assert!(!page.hidden());
+    page.wait(2600.0);
+    assert!(page.hidden());
+}
+
+/// One click on a video's pictures pauses at once; on one that is paused it is waited
+/// for a second. What the page cancels is none.
+#[test]
+fn a_click_on_a_video() {
+    let mut page = controls_page_of("video");
+    let (panel, _) = page.around();
+    page.click(panel);
+    page.wait(200.0);
+    assert!(page.paused());
+    page.wait(310.0);
+    assert!(!page.paused());
+    page.click(panel);
+    assert!(page.paused());
+    page.wait(310.0);
+    assert!(page.paused());
+    let cancel = crate::Action::Cancel;
+    page.media.dom.1.actions.borrow_mut().insert(9, cancel);
+    page.click(panel);
+    page.wait(310.0);
+    assert!(page.paused());
+}
+
 /// A narrow video's menu has the button of the sound too: chosen from it, it is
 /// pressed, and the speed stays. The keys that go from one speed to the next don't come by.
 #[test]

@@ -324,6 +324,10 @@ pub enum NativeAction {
     /// numbers.
     MediaProgress,
     MediaTimeUpdate,
+    /// Nothing moved over a `<video>` for long: its controls hide. And no
+    /// second click came after one on it (`Cx::media_timer_due` too).
+    MediaIdle,
+    MediaClick,
 }
 
 impl NativeAction {
@@ -336,6 +340,8 @@ impl NativeAction {
             Self::EventSourceReconnect => 4,
             Self::MediaProgress => 5,
             Self::MediaTimeUpdate => 6,
+            Self::MediaIdle => 7,
+            Self::MediaClick => 8,
         }
     }
 
@@ -347,6 +353,8 @@ impl NativeAction {
             3 => Self::XhrTimeout,
             5 => Self::MediaProgress,
             6 => Self::MediaTimeUpdate,
+            7 => Self::MediaIdle,
+            8 => Self::MediaClick,
             _ => Self::EventSourceReconnect,
         }
     }

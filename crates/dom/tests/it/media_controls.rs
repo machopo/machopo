@@ -6,6 +6,8 @@
 //! two rows, what turns while it waits, and the menu that has the buttons there
 //! is no room for.
 
+use std::time::{Duration, Instant};
+
 use dom::{
     Cx, MediaControl, MediaMenuItem, MediaPlayerEvent, MediaReadyState, NativeResizeObserver,
     NodeRef, QualName,
@@ -146,11 +148,7 @@ fn volume(page: &mut Page) -> (String, String) {
 
 /// The timer of `timeupdate` is due, whichever it is.
 fn time_goes_on(page: &mut Page) {
-    page.on(|cx, element| {
-        for timer in 1..10 {
-            cx.media_timer_due(element, dom::NativeAction::MediaTimeUpdate, timer, 0.0);
-        }
-    });
+    due(page, dom::NativeAction::MediaTimeUpdate, 0.0);
 }
 
 /// The speed that is chosen.
@@ -878,4 +876,445 @@ fn the_menu_of_a_narrow_audio() {
     assert_eq!(menu(&mut page), SPEEDS);
     page.on(|cx, element| cx.set_attribute(element, "controlslist", "noplaybackrate"));
     assert!(!parts(&mut page).contains("overflow"));
+}
+
+/// Whether its controls are out of sight.
+fn hidden(page: &mut Page) -> bool {
+    page.on(|cx, element| {
+        cx.attribute_value(part(cx, element, CONTROLS), "class")
+            .is_some_and(|class| {
+                let class = class.borrow();
+                class
+                    .to_str()
+                    .split(' ')
+                    .any(|class| class == "transparent")
+            })
+    })
+}
+
+fn now(page: &mut Page) -> f64 {
+    page.on(|cx, element| cx.now_since(cx.window_of(cx.document_of(element))))
+}
+
+/// The timers that do `action` and are due by `now` are, whichever it is.
+fn due(page: &mut Page, action: dom::NativeAction, now: f64) {
+    page.on(|cx, element| {
+        // One that starts again has a higher number.
+        for timer in (1..40).rev() {
+            cx.media_timer_due(element, action, timer, now);
+        }
+    });
+}
+
+/// A video that plays, whose controls were to be seen as long as that was new.
+fn playing_video() -> (Page, u64, std::rc::Rc<crate::media::Told>) {
+    let mut page = video(&[("src", "a.mp4")]);
+    let (player, told) = page.player();
+    known(&mut page, player, true);
+    page.ready(player, MediaReadyState::EnoughData);
+    // Its page has the focus.
+    page.on(|cx, element| {
+        let frame = cx.create_frame(Some(cx.create_page(None, true, false)));
+        cx.set_frame_document(frame, cx.document_of(element));
+        cx.toggle_media(element);
+    });
+    page.tasks();
+    assert!(!hidden(&mut page));
+    let later = now(&mut page) + 2500.0;
+    due(&mut page, dom::NativeAction::MediaIdle, later);
+    assert!(hidden(&mut page));
+    (page, player, told)
+}
+
+/// Nothing is done with them for 2.5 seconds: they go. They are there again as the
+/// pointer moves, for as long.
+#[test]
+fn a_videos_controls_hide_while_it_plays() {
+    let (mut page, _, told) = playing_video();
+    let before = now(&mut page);
+    page.on(|cx, element| cx.media_pointed_at(element));
+    assert!(!hidden(&mut page));
+    let after = now(&mut page);
+    due(&mut page, dom::NativeAction::MediaIdle, before + 2499.0);
+    assert!(!hidden(&mut page));
+    // It is as long since the last time.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    page.on(|cx, element| cx.media_pointed_at(element));
+    due(&mut page, dom::NativeAction::MediaIdle, after + 2500.0);
+    assert!(!hidden(&mut page));
+    // That it goes on playing doesn't hide them while the pointer is there.
+    told.position.set(1.0);
+    page.update();
+    time_goes_on(&mut page);
+    assert!(!hidden(&mut page));
+    let after = now(&mut page);
+    due(&mut page, dom::NativeAction::MediaIdle, after + 2500.0);
+    assert!(hidden(&mut page));
+    // It leaves: at once.
+    page.on(|cx, element| {
+        cx.media_pointed_at(element);
+        cx.media_pointer_left(element);
+    });
+    assert!(hidden(&mut page));
+}
+
+/// When the timers are due that `page` starts from now on.
+fn timers(page: &mut Page) -> std::rc::Rc<std::cell::RefCell<Vec<Instant>>> {
+    let timers = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let told = timers.clone();
+    page.dom
+        .set_task_waker(Box::new(move |_, at| told.borrow_mut().extend(at)));
+    timers
+}
+
+/// They wait once, however often something is done with them, from the last time on; and not
+/// for nothing.
+#[test]
+fn the_wait_of_a_videos_controls() {
+    let wait = Duration::from_millis(2500);
+    let pointed_at = |page: &mut Page| page.on(|cx, element| cx.media_pointed_at(element));
+    let (mut page, ..) = playing_video();
+    let started = timers(&mut page);
+    for _ in 0..3 {
+        pointed_at(&mut page);
+    }
+    assert_eq!(started.take().len(), 1);
+    std::thread::sleep(Duration::from_millis(5));
+    let (since, before) = (now(&mut page), Instant::now());
+    pointed_at(&mut page);
+    let after = Instant::now();
+    std::thread::sleep(Duration::from_millis(5));
+    due(&mut page, dom::NativeAction::MediaIdle, since + 2499.0);
+    let again = started.take();
+    let [at] = again[..] else {
+        panic!("{again:?}");
+    };
+    // The DOM's clock is a little coarser.
+    let about = Duration::from_millis(1);
+    assert!((before + wait - about..=after + wait + about).contains(&at));
+    // Another once that is over.
+    let later = now(&mut page) + 9000.0;
+    due(&mut page, dom::NativeAction::MediaIdle, later);
+    assert!(hidden(&mut page));
+    assert_eq!(started.take().len(), 0);
+    pointed_at(&mut page);
+    assert_eq!(started.take().len(), 1);
+    // Its file is loaded again, so that it is paused: what was waited for is nothing now.
+    page.on(|cx, element| cx.load_media(element));
+    started.take();
+    due(&mut page, dom::NativeAction::MediaIdle, 0.0);
+    pointed_at(&mut page);
+    assert_eq!(started.take().len(), 0);
+
+    let (mut page, ..) = playing_video();
+    page.on(|cx, element| cx.remove_attribute(element, "controls"));
+    let started = timers(&mut page);
+    pointed_at(&mut page);
+    assert_eq!(started.take().len(), 0, "without any");
+
+    let (mut page, player, _) = loaded(&[]);
+    let started = timers(&mut page);
+    page.on(|cx, element| cx.toggle_media(element));
+    assert_eq!(
+        started.take().len(),
+        1,
+        "for the time alone: an `<audio>`'s don't hide"
+    );
+    page.on(|cx, element| cx.set_media_current_time(element, 1.0));
+    page.ready(player, MediaReadyState::EnoughData);
+    assert_eq!(started.take().len(), 0);
+}
+
+/// The pointer that left while it was paused isn't there when it plays; the focus of what was
+/// clicked on doesn't keep them as the pointer leaves, nor does one elsewhere on the page.
+#[test]
+fn what_does_not_keep_a_videos_controls() {
+    let goes_on = |page: &mut Page, told: &crate::media::Told, time: f64| {
+        told.position.set(time);
+        page.update();
+        time_goes_on(page);
+    };
+    let (mut page, _, told) = playing_video();
+    page.on(|cx, element| {
+        cx.media_pointed_at(element);
+        cx.pause_media(element);
+        cx.media_pointer_left(element);
+        cx.toggle_media(element);
+    });
+    page.tasks();
+    assert!(!hidden(&mut page));
+    goes_on(&mut page, &told, 1.0);
+    assert!(hidden(&mut page));
+
+    let (mut page, ..) = playing_video();
+    page.on(|cx, element| {
+        cx.media_pointed_at(element);
+        let play = part(cx, element, PARTS[0]);
+        cx.set_focused_element(cx.document_of(element), Some(play), false);
+        cx.media_pointer_left(element);
+    });
+    assert!(hidden(&mut page));
+
+    let (mut page, player, told) = playing_video();
+    page.on(|cx, element| {
+        let document = cx.document_of(element);
+        let other = cx.create_element(document, dom::QualName::html("input"));
+        cx.insert(cx.parent(element).unwrap(), other, None);
+        cx.set_focused_element(document, Some(other), true);
+        cx.set_media_current_time(element, 3.0);
+    });
+    assert!(!hidden(&mut page));
+    page.on(|cx, element| cx.media_pointer_left(element));
+    page.ready(player, MediaReadyState::EnoughData);
+    goes_on(&mut page, &told, 3.5);
+    assert!(hidden(&mut page));
+}
+
+/// Loaded again it is paused, though nobody paused it.
+#[test]
+fn a_video_loaded_again_shows_its_controls() {
+    let (mut page, ..) = playing_video();
+    page.on(|cx, element| cx.load_media(element));
+    assert!(!hidden(&mut page));
+}
+
+/// One that has the focus shows the controls it is given.
+#[test]
+fn a_video_given_controls_with_the_focus() {
+    let (mut page, ..) = playing_video();
+    page.on(|cx, element| {
+        cx.remove_attribute(element, "controls");
+        cx.set_focused_element(cx.document_of(element), Some(element), false);
+        cx.set_attribute(element, "controls", "");
+    });
+    assert!(!hidden(&mut page));
+}
+
+/// Its page has it play, and nobody is there: they needn't wait.
+#[test]
+fn a_videos_controls_hide_as_it_goes_on() {
+    let mut page = video(&[("src", "a.mp4")]);
+    let (player, told) = page.player();
+    known(&mut page, player, true);
+    page.ready(player, MediaReadyState::EnoughData);
+    page.play(1).unwrap();
+    page.tasks();
+    time_goes_on(&mut page);
+    assert!(!hidden(&mut page));
+    told.position.set(0.25);
+    page.update();
+    time_goes_on(&mut page);
+    assert!(hidden(&mut page));
+}
+
+/// Paused, sent elsewhere or without any pictures, it shows them.
+#[test]
+fn what_brings_a_videos_controls_back() {
+    let (mut page, ..) = playing_video();
+    page.on(|cx, element| cx.pause_media(element));
+    assert!(!hidden(&mut page));
+    let later = now(&mut page) + 9000.0;
+    due(&mut page, dom::NativeAction::MediaIdle, later);
+    page.on(|cx, element| cx.media_pointer_left(element));
+    assert!(!hidden(&mut page), "paused");
+
+    let (mut page, player, _) = playing_video();
+    page.on(|cx, element| cx.set_media_current_time(element, 3.0));
+    assert!(!hidden(&mut page));
+    page.on(|cx, element| cx.media_pointer_left(element));
+    assert!(!hidden(&mut page), "on its way");
+    page.ready(player, MediaReadyState::EnoughData);
+    assert!(hidden(&mut page), "there");
+    // Its pointer still there, they wait again.
+    page.on(|cx, element| {
+        cx.media_pointed_at(element);
+        cx.set_media_current_time(element, 5.0);
+    });
+    let later = now(&mut page) + 9000.0;
+    due(&mut page, dom::NativeAction::MediaIdle, later);
+    page.ready(player, MediaReadyState::EnoughData);
+    assert!(!hidden(&mut page));
+    let later = now(&mut page) + 2500.0;
+    due(&mut page, dom::NativeAction::MediaIdle, later);
+    assert!(hidden(&mut page));
+
+    let mut page = video(&[("src", "a.mp4")]);
+    let (player, _) = page.player();
+    page.tell(
+        player,
+        MediaPlayerEvent::Metadata {
+            duration: 8.0,
+            video: None,
+            has_sound: true,
+        },
+    );
+    page.ready(player, MediaReadyState::EnoughData);
+    page.on(|cx, element| {
+        cx.toggle_media(element);
+        cx.media_pointer_left(element);
+    });
+    assert!(!hidden(&mut page), "without pictures");
+}
+
+/// Its `loop` has it start again by itself: no reason to show them.
+#[test]
+fn a_video_that_loops_keeps_its_controls_hidden() {
+    let (mut page, player, _) = playing_video();
+    page.on(|cx, element| cx.set_attribute(element, "loop", ""));
+    page.tell(player, MediaPlayerEvent::StartedAgain);
+    assert!(hidden(&mut page));
+    page.on(|cx, element| cx.media_pointed_at(element));
+    let moved = now(&mut page);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    page.tell(player, MediaPlayerEvent::StartedAgain);
+    due(&mut page, dom::NativeAction::MediaIdle, moved + 2500.0);
+    assert!(hidden(&mut page), "nobody did anything since");
+    // Though the pointer is there.
+    page.tell(player, MediaPlayerEvent::StartedAgain);
+    assert!(hidden(&mut page));
+}
+
+/// The user goes to the start, or elsewhere in one with `loop`: that shows them.
+#[test]
+fn a_video_sent_elsewhere_shows_its_controls() {
+    for (has_loop, to) in [(false, 0.0), (true, 3.0)] {
+        let (mut page, player, _) = playing_video();
+        page.on(|cx, element| {
+            if has_loop {
+                cx.set_attribute(element, "loop", "");
+            }
+            cx.media_pointed_at(element);
+        });
+        let later = now(&mut page) + 9000.0;
+        due(&mut page, dom::NativeAction::MediaIdle, later);
+        assert!(hidden(&mut page));
+        page.on(|cx, element| cx.set_media_current_time(element, to));
+        assert!(!hidden(&mut page), "{to}");
+        page.ready(player, MediaReadyState::EnoughData);
+        assert!(!hidden(&mut page), "{to}");
+    }
+}
+
+/// The pointer on one, an open menu and a focus that is shown keep them.
+#[test]
+fn what_keeps_a_videos_controls() {
+    let keeps = |with: &dyn for<'gc> Fn(&Cx<'_, 'gc>, NodeRef<'gc>, bool)| {
+        let (mut page, ..) = playing_video();
+        page.on(|cx, element| {
+            cx.media_pointed_at(element);
+            with(cx, element, true);
+        });
+        let mut later = now(&mut page) + 2500.0;
+        due(&mut page, dom::NativeAction::MediaIdle, later);
+        let kept = !hidden(&mut page);
+        page.on(|cx, element| with(cx, element, false));
+        if kept {
+            page.on(|cx, element| cx.media_pointed_at(element));
+            later = now(&mut page) + 2500.0;
+            due(&mut page, dom::NativeAction::MediaIdle, later);
+            assert!(hidden(&mut page));
+        }
+        kept
+    };
+    fn hover<'gc>(cx: &Cx<'_, 'gc>, element: NodeRef<'gc>, id: &str, on: bool) {
+        let over = on.then(|| part(cx, element, id));
+        cx.set_hover_element(cx.document_of(element), over);
+    }
+    fn focus<'gc>(cx: &Cx<'_, 'gc>, at: NodeRef<'gc>, on: bool, ring: bool) {
+        cx.set_focused_element(cx.document_of(at), on.then_some(at), ring);
+    }
+    assert!(keeps(&|cx, element, on| hover(cx, element, PARTS[0], on)));
+    assert!(keeps(&|cx, element, on| hover(cx, element, TIMELINE, on)));
+    assert!(!keeps(&|cx, element, on| hover(cx, element, PANEL, on)));
+    assert!(keeps(&|cx, element, on| {
+        let over = on.then(|| part(cx, element, PARTS[5]));
+        cx.set_active_element(cx.document_of(element), over);
+    }));
+    assert!(keeps(&|cx, element, on| {
+        cx.set_select_popup_open(part(cx, element, MENU), on);
+    }));
+    assert!(keeps(&|cx, element, on| {
+        focus(cx, part(cx, element, PARTS[0]), on, true);
+    }));
+    assert!(keeps(&|cx, element, on| {
+        focus(cx, element, on, true);
+    }));
+    // By a click.
+    assert!(!keeps(&|cx, element, on| {
+        focus(cx, element, on, false);
+    }));
+}
+
+/// The focus that comes shows them, wherever it is.
+#[test]
+fn the_focus_brings_a_videos_controls() {
+    let (mut page, _, told) = playing_video();
+    for (id, time) in [(None, 1.0), (Some(MUTE), 2.0)] {
+        page.on(|cx, element| {
+            let document = cx.document_of(element);
+            let at = id.map_or(element, |id| part(cx, element, id));
+            cx.set_focused_element(document, Some(at), false);
+        });
+        assert!(!hidden(&mut page));
+        told.position.set(time);
+        page.update();
+        time_goes_on(&mut page);
+        assert!(!hidden(&mut page), "it is there");
+        let later = now(&mut page) + 2500.0;
+        due(&mut page, dom::NativeAction::MediaIdle, later);
+        assert!(hidden(&mut page), "not shown");
+    }
+}
+
+/// A click on the pictures pauses at once, and plays once it is known to be the only one;
+/// two leave it as it was.
+#[test]
+fn a_click_on_the_pictures() {
+    let (mut page, _) = loaded_video(true);
+    let click = |page: &mut Page| page.on(|cx, element| cx.media_pictures_clicked(element));
+    let wait = |page: &mut Page| due(page, dom::NativeAction::MediaClick, 0.0);
+    let paused = |page: &mut Page| page.on(|cx, element| cx.media_paused(element));
+    click(&mut page);
+    assert!(paused(&mut page));
+    wait(&mut page);
+    assert!(!paused(&mut page));
+    wait(&mut page);
+    assert!(!paused(&mut page));
+    click(&mut page);
+    assert!(paused(&mut page));
+    wait(&mut page);
+    assert!(paused(&mut page));
+    // Two while it is paused, and two while it plays.
+    click(&mut page);
+    click(&mut page);
+    wait(&mut page);
+    assert!(paused(&mut page));
+    page.on(|cx, element| cx.toggle_media(element));
+    click(&mut page);
+    assert!(paused(&mut page));
+    click(&mut page);
+    assert!(!paused(&mut page));
+    wait(&mut page);
+    assert!(!paused(&mut page));
+}
+
+/// Where the pictures are to be clicked on: not where the buttons are.
+#[test]
+fn what_is_above_a_videos_pictures() {
+    let mut page = video(&[]);
+    page.on(|cx, element| {
+        let is_above = |id| {
+            cx.video_below(part(cx, element, id))
+                .is_some_and(|video| elise::Gc::ptr_eq(video, element))
+        };
+        for id in [CONTROLS, "-webkit-media-controls-enclosure", PANEL] {
+            assert!(is_above(id), "{id}");
+        }
+        for id in [ROW, TIMELINE, PARTS[0]] {
+            assert!(!is_above(id), "{id}");
+        }
+        assert!(cx.video_below(element).is_none());
+    });
+    let mut page = shown(&[]);
+    page.on(|cx, element| assert!(cx.video_below(part(cx, element, CONTROLS)).is_none()));
 }

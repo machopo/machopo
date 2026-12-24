@@ -1312,6 +1312,7 @@ impl FrameMouse {
                 None,
             );
         }
+        crate::media_controls::pointer_moved(host, &self.under_mouse);
         if !self.prevent_mouse_event
             && let Some(mouse_target) = still_under(&self.under_mouse, host, document, mouse_target)
             && fire_mouse(host, &mouse_target, event::MOUSEMOVE, &info, None)
@@ -1846,6 +1847,7 @@ impl FrameMouse {
             target,
             &event_info(input, screen_origin, 0, 0),
         );
+        crate::media_controls::pointer_went(host, &old, &self.under_mouse);
     }
 }
 

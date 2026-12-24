@@ -978,6 +978,23 @@ video::-webkit-media-controls {
   position: relative;
 }
 
+video::-webkit-media-controls-enclosure {
+  transition: opacity 0.25s;
+}
+
+/* Nothing was done with them for a while. They are hidden, not just transparent:
+   the focus doesn't go to what can't be seen, but to the `<video>`, which brings
+   them back. */
+div[pseudo="-webkit-media-controls"].transparent {
+  cursor: none;
+}
+
+.transparent > div[pseudo="-webkit-media-controls-enclosure"] {
+  visibility: hidden;
+  opacity: 0;
+  transition: opacity 1s, visibility 0s 1s;
+}
+
 /* There is nothing else to be seen. */
 div[pseudo="-webkit-media-controls"].use-default-poster {
   background-color: #333;

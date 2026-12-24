@@ -195,6 +195,9 @@ impl<'gc> Cx<'_, 'gc> {
             .get(self.gc)
             .is_some_and(|window| self.page_focused(window));
         self.move_focus_chain(old, element, matching, visible);
+        if let Some(media) = element.and_then(|element| self.media_controls_around(element)) {
+            self.media_focused(media);
+        }
     }
 
     /// `window`'s page took or lost the system's focus: the page knows,

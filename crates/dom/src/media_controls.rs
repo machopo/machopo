@@ -120,6 +120,8 @@ pub(crate) struct Shown {
     /// The size of the element's content box.
     pub(crate) width: f64,
     pub(crate) height: f64,
+    /// A `<video>`'s aren't to be seen for now.
+    pub(crate) hides: bool,
 }
 
 impl Shown {
@@ -274,6 +276,46 @@ impl<'gc> Cx<'_, 'gc> {
             MediaControl::Mute => parts.mute,
             MediaControl::Menu => parts.menu,
         })
+    }
+
+    /// The media element that `node` is, or whose controls it is one of.
+    pub(crate) fn media_controls_around(&self, node: NodeRef<'gc>) -> Option<NodeRef<'gc>> {
+        let element = if self.is_media(node) {
+            node
+        } else {
+            self.shadow_host(self.containing_shadow_root(node)?)?
+        };
+        self.is_media(element).then_some(element)
+    }
+
+    /// The `<video>` whose pictures are below `node`, the part of its controls
+    /// that has none of them there.
+    pub fn video_below(&self, node: NodeRef<'gc>) -> Option<NodeRef<'gc>> {
+        let id = self.shadow_pseudo_id(node)?;
+        if !matches!(&*id.to_str(), CONTROLS | ENCLOSURE | PANEL) {
+            return None;
+        }
+        self.media_controls_around(node)
+            .filter(|&element| self.is_video(element))
+    }
+
+    /// Whether `element`'s controls are used, so that they have to be seen: the
+    /// pointer is on one, the menu is open, or the focus is there; for `long`
+    /// only one that is shown (`:focus-visible`).
+    pub(crate) fn media_controls_in_use(&self, element: NodeRef<'gc>, long: bool) -> bool {
+        let Some(parts) = self.media_controls_parts(element) else {
+            return false;
+        };
+        // Or it left with one held.
+        let has_pointer = |part| self.is_hovered(part) || self.is_active(part);
+        let is_pointed_at = parts
+            .over_video
+            .is_some_and(|video| has_pointer(video.row) || has_pointer(video.timeline));
+        let has_focus = self
+            .focused_element(self.document_of(element))
+            .filter(|_| self.has_focus_within(element))
+            .is_some_and(|focused| !long || self.is_focus_visible(focused));
+        is_pointed_at || self.select_popup_open(parts.menu) || has_focus
     }
 
     /// Whether `node` is what an `<audio>`'s panel has on it, or the row of a
@@ -561,13 +603,16 @@ impl<'gc> Cx<'_, 'gc> {
         // Nothing else is there to be seen.
         let is_blank = shown.ready == MediaReadyState::Nothing && self.image_src(element).is_none();
         // Blink's names for them.
-        let class = match (is_large, is_blank) {
-            (false, false) => None,
-            (true, false) => Some("sizing-large"),
-            (false, true) => Some("use-default-poster"),
-            (true, true) => Some("sizing-large use-default-poster"),
-        };
-        self.set_attribute_if_changed(controls, "class", class);
+        let classes: Vec<&str> = [
+            (is_large, "sizing-large"),
+            (is_blank, "use-default-poster"),
+            (shown.hides, "transparent"),
+        ]
+        .into_iter()
+        .filter_map(|(is_so, class)| is_so.then_some(class))
+        .collect();
+        let class = (!classes.is_empty()).then(|| classes.join(" "));
+        self.set_attribute_if_changed(controls, "class", class.as_deref());
         for (part, is_hidden) in [
             (video.loading, !shown.waits()),
             (video.row, shown.height < sizes.button),
@@ -781,6 +826,7 @@ mod tests {
                 playback_rate: 1.0,
                 width: 300.0,
                 height: 54.0,
+                hides: false,
             })
         };
         assert_eq!(shown(0.0, false, &[]), "0% 100%, 0 100%");
