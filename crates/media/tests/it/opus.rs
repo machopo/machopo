@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use media::{AudioCodec, Error};
 
-use crate::files::{Decoded, File, Seeking, data, decode, jumps_if};
+use crate::files::{Decoded, File, Seeking, Sound, data, decode, jumps_if, open_sound};
 use crate::ogg;
 
 /// How many frames more its files have at the start than was encoded.
@@ -149,11 +149,11 @@ fn nothing_is_kept_through_a_seek() {
 /// The ones after it are where they were.
 #[test]
 fn a_packet_that_is_broken_is_left_out() {
-    let mut demuxer = media::open(Arc::new(File::new(data("narrow-opus.oga")))).unwrap();
-    let mut decoder = media::audio_decoder(&demuxer.audio().config).unwrap();
+    let mut demuxer = open_sound(Arc::new(File::new(data("narrow-opus.oga")))).unwrap();
+    let mut decoder = media::audio_decoder(&demuxer.sound().config).unwrap();
     let mut starts = Vec::new();
     for number in 0..10 {
-        let mut packet = demuxer.next_packet().unwrap().unwrap();
+        let mut packet = demuxer.next_sound().unwrap().unwrap();
         if number == 5 {
             // One that has no part.
             packet.data = [packet.data[0] | 3, 0].into();
@@ -174,9 +174,9 @@ fn a_packet_that_is_broken_is_left_out() {
 
 #[test]
 fn sound_of_another_form_than_was_said_is_an_error() {
-    let mut demuxer = media::open(Arc::new(File::new(data("stereo-opus.oga")))).unwrap();
-    let packet = demuxer.next_packet().unwrap().unwrap();
-    let config = demuxer.audio().config.clone();
+    let mut demuxer = open_sound(Arc::new(File::new(data("stereo-opus.oga")))).unwrap();
+    let packet = demuxer.next_sound().unwrap().unwrap();
+    let config = demuxer.sound().config.clone();
     let mut mono = config.clone();
     mono.channels = 1;
     let mut slow = config.clone();

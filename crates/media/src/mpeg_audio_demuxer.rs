@@ -10,8 +10,9 @@
 use std::ops::Range;
 
 use crate::adts::AdtsHeader;
-use crate::audio::{AudioCodec, AudioConfig, AudioTrack, Demuxer, Packet, Sought};
+use crate::audio::{AudioCodec, AudioConfig, AudioPacket, AudioTrack};
 use crate::bytes::Bytes;
+use crate::demuxer::{Demuxer, Packet, Sought};
 use crate::ffmpeg_decoder::AacForm;
 use crate::mp3_frame::{FrameHeader, Info, Place};
 use crate::{Error, Jumps, ReadError};
@@ -335,8 +336,8 @@ impl MpegAudioDemuxer {
 }
 
 impl Demuxer for MpegAudioDemuxer {
-    fn audio(&self) -> &AudioTrack {
-        &self.audio
+    fn audio(&self) -> Option<&AudioTrack> {
+        Some(&self.audio)
     }
 
     fn next_packet(&mut self) -> Result<Option<Packet>, Error> {
@@ -370,12 +371,12 @@ impl Demuxer for MpegAudioDemuxer {
             end.saturating_sub(self.padding.start).min(frames)
         };
         let short = |frames| u32::try_from(frames).unwrap_or(u32::MAX);
-        Ok(Some(Packet {
+        Ok(Some(Packet::Audio(AudioPacket {
             data,
             start: first.saturating_add(skip_start).saturating_sub(self.delay),
             skip_start: short(skip_start),
             skip_end: short(skip_end),
-        }))
+        })))
     }
 
     fn place(&self) -> Option<(u64, u64)> {

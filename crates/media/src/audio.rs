@@ -1,7 +1,7 @@
 //! A file's sound, between what takes the file apart and what decodes it.
 //!
-//! A moment is a frame: a sample of every channel, counted from the start of
-//! the track, at its sample rate.
+//! Its times are frames: a frame is a sample of every channel, counted from the
+//! start of the track, at its sample rate.
 
 use crate::Error;
 
@@ -65,7 +65,7 @@ pub struct AudioTrack {
 
 /// A piece of a track, as the file has it (Chromium's `media::DecoderBuffer`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Packet {
+pub struct AudioPacket {
     pub data: Box<[u8]>,
     /// The first frame of it that is played.
     pub start: u64,
@@ -85,42 +85,11 @@ pub struct AudioBuffer {
     pub samples: Vec<f32>,
 }
 
-/// How well a [`Demuxer`] found a moment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Sought {
-    Exactly,
-    /// It is about there: the file doesn't say where its moments are. What
-    /// follows has its times counted from there, and what is sought from now on
-    /// is found by them as long as it was gone through since.
-    About,
-}
-
-/// Takes a file apart (Chromium's `media::Demuxer`).
-pub trait Demuxer: Send {
-    /// The track that is played.
-    fn audio(&self) -> &AudioTrack;
-
-    /// The track's next packet; none at its end. A file that is cut short ends
-    /// where it is cut. After an error there is nothing more.
-    fn next_packet(&mut self) -> Result<Option<Packet>, Error>;
-
-    /// The next packet is one so far before frame `to` that a decoder that was
-    /// [reset](AudioDecoder::reset) has all from `to` on as it is. If the track
-    /// ends before that, there may be some of its end, or none.
-    fn seek(&mut self, to: u64) -> Result<Sought, Error>;
-
-    /// The next packet's first frame, and the byte of the file where it is; none
-    /// if a seek back to it needs the start of the file too.
-    fn place(&self) -> Option<(u64, u64)> {
-        None
-    }
-}
-
 /// Decodes a track (Chromium's `media::AudioDecoder`).
 pub trait AudioDecoder: Send {
     /// Takes the next packet. One that is broken gives no sound, and the next
     /// ones do again. After an error the decoder is of no use.
-    fn send(&mut self, packet: &Packet) -> Result<(), Error>;
+    fn send(&mut self, packet: &AudioPacket) -> Result<(), Error>;
 
     /// What there is of the packets so far, without the frames that aren't
     /// played: a buffer at a time, until there is none.

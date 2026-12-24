@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use media::{AudioCodec, Error, Sought};
 
-use crate::files::{File, Seeking, chunk, counting, decode, format, riff, s16};
+use crate::files::{File, Seeking, Sound, chunk, counting, decode, format, open_sound, riff, s16};
 
 /// A format as what has more than two channels is to have it, with which
 /// speakers they are for, and what the samples are.
@@ -232,8 +232,8 @@ fn any_moment_is_found() {
     tag.resize(tag.len() + (1 << 21), 0xff);
     let tagged = [tag.clone(), wav.clone()].concat();
     let unknown = [tag, of_unknown_length(wav.clone())].concat();
-    let opened = media::open(Arc::new(File::new(unknown))).unwrap();
-    assert_eq!(opened.audio().frames, Some(30_022));
+    let opened = open_sound(Arc::new(File::new(unknown))).unwrap();
+    assert_eq!(opened.sound().frames, Some(30_022));
     for (what, bytes, says_len) in [
         ("as it is", wav.clone(), true),
         ("after a tag", tagged, true),
@@ -252,7 +252,7 @@ fn any_moment_is_found() {
         }
         for after in [30_000, 1 << 40, u64::MAX] {
             assert_eq!(seeking.demuxer.seek(after), Ok(Sought::Exactly), "{what}");
-            let rest = std::iter::from_fn(|| seeking.demuxer.next_packet().unwrap());
+            let rest = std::iter::from_fn(|| seeking.demuxer.next_sound().unwrap());
             assert!(rest.count() <= 1, "{what}, {after}");
         }
         seeking.assert_found(what, 5_000, &all);
@@ -263,8 +263,8 @@ fn any_moment_is_found() {
 fn it_is_opened_without_a_look_at_its_end() {
     let wav = counting(44_100, 200_000);
     let source = Arc::new(File::new(wav));
-    let mut demuxer = media::open(Arc::clone(&source) as _).unwrap();
-    assert!(demuxer.next_packet().unwrap().is_some());
+    let mut demuxer = open_sound(Arc::clone(&source) as _).unwrap();
+    assert!(demuxer.next_sound().unwrap().is_some());
     let read = *source.read.lock().unwrap();
     assert!(read < 100_000, "{read}");
 }

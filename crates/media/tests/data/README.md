@@ -1,4 +1,4 @@
-# 測試用的聲音檔
+# 測試用的聲音和影片
 
 左邊 440 Hz、右邊 1,000 Hz 的純音，0.4 秒，用 `ffmpeg` 8 做的（`mono.mp3` 是混成一個聲道的）：
 
@@ -55,4 +55,10 @@ ffmpeg -filter_complex "$T" $A -b:a 128k stereo.m4a
 ffmpeg -filter_complex "$S" $A -b:a 384k surround.m4a
 ffmpeg -f lavfi -i "aevalsrc='0.7*sin(2*PI*(200+300*t)*t)':d=5:s=22050" $A -b:a 24k chirp.m4a
 ffmpeg -i chirp.m4a -c copy -bitexact -movflags +frag_keyframe+empty_moov+default_base_moof -frag_duration 1000000 chirp-fragments.m4a
+```
+
+有影像的是 `pictures.py` 做的（同一個 `ffmpeg`，只是裝起來，沒有重新編碼）：`crates/media_ffmpeg/tests/samples/h264.packets` 的 24 張（178×146，有 B-frame，第一張是 key frame）接兩次，一秒 24 張，和 `chirp.m4a` 開頭 2 秒的聲音。`pictures.mp4` 的目錄在最後，`pictures-fragments.mp4` 是分段的，一個 key frame 一段，最後有目錄（`mfra`）：
+
+```sh
+python3 crates/media/tests/data/pictures.py
 ```

@@ -10,14 +10,15 @@ use std::collections::VecDeque;
 use base::numerics::clamp_round;
 use protocol::audio::MAX_CHANNELS;
 
-use crate::audio::{AudioTrack, Demuxer, Packet, Sought};
+use crate::audio::{AudioPacket, AudioTrack};
 use crate::bytes::Bytes;
+use crate::demuxer::{Demuxer, Packet, Sought, Tracks};
 use crate::ebml::{Element, Number, elements, find, float, unsigned};
 use crate::fields::Fields;
 use crate::packet_times::{PacketTimes, scale};
 use crate::places::{Place, Places};
 use crate::vorbis::{Vorbis, laced};
-use crate::webm_track::{NANOSECONDS, Track};
+use crate::webm_track::{NANOSECONDS, Track, has_pictures};
 use crate::{Error, Jumps, ReadError, opus};
 
 const SEGMENT: u32 = 0x1853_8067;
@@ -64,8 +65,8 @@ pub(crate) struct WebmDemuxer {
 
 impl WebmDemuxer {
     /// Of the file that `bytes` has from `start` on.
-    pub(crate) fn open(bytes: Bytes, start: u64) -> Result<Self, Error> {
-        let (mut blocks, info) = Blocks::open(bytes, start)?;
+    pub(crate) fn open(bytes: Bytes, start: u64, tracks: Tracks) -> Result<Self, Error> {
+        let (mut blocks, info) = Blocks::open(bytes, start, tracks)?;
         let Track {
             config,
             delay,
@@ -147,8 +148,8 @@ impl WebmDemuxer {
 }
 
 impl Demuxer for WebmDemuxer {
-    fn audio(&self) -> &AudioTrack {
-        &self.audio
+    fn audio(&self) -> Option<&AudioTrack> {
+        Some(&self.audio)
     }
 
     fn next_packet(&mut self) -> Result<Option<Packet>, Error> {
@@ -184,12 +185,12 @@ impl Demuxer for WebmDemuxer {
             self.end = end.saturating_sub(self.start);
             let from = start.max(self.sound);
             let short = |frames| u32::try_from(frames).unwrap_or(u32::MAX);
-            return Ok(Some(Packet {
+            return Ok(Some(Packet::Audio(AudioPacket {
                 data,
                 start: from.saturating_sub(self.start),
                 skip_start: short(from.saturating_sub(start)),
                 skip_end: short(after),
-            }));
+            })));
         }
     }
 
@@ -251,7 +252,7 @@ struct Blocks {
 }
 
 impl Blocks {
-    fn open(mut bytes: Bytes, start: u64) -> Result<(Self, Info), Error> {
+    fn open(mut bytes: Bytes, start: u64, tracks: Tracks) -> Result<(Self, Info), Error> {
         // What says of what kind the file is, which can only be this one.
         let header = Element::at(&mut bytes, start).map_err(Error::Read)?;
         let end = header.and_then(|header| header.end);
@@ -272,7 +273,13 @@ impl Blocks {
                     tick = said.filter(|said| *said > 0).unwrap_or(tick);
                     duration = find(&info, DURATION).and_then(float);
                 }
-                TRACKS => track = Track::read(&element.read(&mut bytes)?),
+                TRACKS => {
+                    let entries = element.read(&mut bytes)?;
+                    if tracks == Tracks::SoundAndPictures && has_pictures(&entries) {
+                        return Err(Error::NotSupported);
+                    }
+                    track = Track::read(&entries);
+                }
                 SEEK_HEAD => {
                     let place = place_of_cues(&element.read(&mut bytes)?);
                     cues = place.map(|place| segment.saturating_add(place));

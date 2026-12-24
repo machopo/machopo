@@ -52,19 +52,22 @@ download.end(complete);                                    // 回應結束了：
 ## 只拆和解
 
 ```rust
-let mut demuxer = media::open(source)?;                    // 看內容認出是什麼檔案，讀到第一個聲音
-let track = demuxer.audio();                               // 格式，和有幾個 frame（檔案說的，或照長度猜的）
+let mut demuxer = media::open(source, Tracks::Sound)?;     // 看內容認出是什麼檔案，讀到第一個聲音
+let track = demuxer.audio()?;                              // 格式，和有幾個 frame（檔案說的，或照長度猜的）
 let mut decoder = media::audio_decoder(&track.config)?;
 while let Some(packet) = demuxer.next_packet()? {
+    let Packet::Audio(packet) = packet else { continue };
     decoder.send(&packet)?;
     while let Some(buffer) = decoder.receive()? {          // f32，每個聲道輪流；從第幾個 frame 開始
     }
 }
 ```
 
-- **拖曳**：`demuxer.seek(frame)` 之後叫 `decoder.reset()`，接著的 packet 從那個位置之前一點開始，前面多的由用的人丟掉（MP3 的解碼器要先吃一段才會對）。回 `Sought::About` 的是估的：接下來的時間從估的位置算起。
+- **要哪幾條軌**（`Tracks`）：`Sound` 只拿聲音，不管檔案裡還有什麼；`SoundAndPictures` 兩條都拿，影像解不了的檔案就是 `NotSupported`，不管它的聲音解不解得了（頁面可能有另一個來源）。兩條軌的 packet 混在一起出來，每一條各自照解碼的順序。
+- **拖曳**：`demuxer.seek(frame)` 之後叫 `decoder.reset()`，接著的 packet 從那個位置之前一點開始，前面多的由用的人丟掉（MP3 的解碼器要先吃一段才會對；影像從前面最近的 key frame 開始）。回 `Sought::About` 的是估的：接下來的時間從估的位置算起。
 - **都會等**：資料還沒來時 `DataSource::read` 停在那裡，所以每個檔案在自己的 thread 上跑。要它放手時叫 `DataSource::abort`。
-- **時間都是 frame**：從聲音的開頭數，照檔案的取樣率。編碼器在前後多補的那些不算，解碼器會拿掉。
+- **聲音的時間都是 frame**：從聲音的開頭數，照檔案的取樣率。編碼器在前後多補的那些不算，解碼器會拿掉。
+- **影像的時間是從檔案開頭起的微秒**（`VideoPacket::time`），解碼的順序和顯示的不一樣。沒有時間的不顯示，但是別張要用到它，照樣交給解碼器。`seek` 用的還是聲音的 frame；沒有聲音的檔案一個 frame 是一微秒（`Demuxer::rate`）。
 - **`Error`**：`Read` 是資料來不了（不要了，或斷線），`NotSupported` 是播不了的檔案，`Malformed` 是壞掉的。出錯之後那個 demuxer 或 decoder 就不能再用。
 
 ## player 怎麼運作
@@ -107,13 +110,16 @@ while let Some(packet) = demuxer.next_packet()? {
   - 不能的話順著讀，要的地方之前的只拆不解；要往回時從頭再讀。
   - 找不到時（檔案壞了、比它說的短、對照表是錯的）也改成順著讀，之後都是。對照表可以錯到讓它一直找下去，所以跳了 128 次就不找了。
   - Symphonia 有一個錯要繞過：FLAC 往回跳時可能把後面的當成假的丟掉，所以往回就重新打開檔案。升級它時看上游修了沒有。
-- **MP4 自己拆，分成四個檔案**：`mp4_box` 是一格一格的結構和欄位，`mp4_track` 是一條聲音怎麼編的、播哪幾段，`mp4_samples` 是每一包在哪裡，`mp4_demuxer` 照這些去讀。解析的函式只吃位元組，不管資料是怎麼來的；去檔案裡拿的只有 `mp4_demuxer`，和它用的 `BoxHeader::at`、`BoxHeader::read`。只取聲音要的部分，用第一條播得了的。
+- **MP4 自己拆，分成五個檔案**：`mp4_box` 是一格一格的結構和欄位，`mp4_track` 是一條軌怎麼編的、播哪幾段，`mp4_samples` 是每一包在哪裡，`mp4_walk` 是一條軌走到哪裡（分段的檔案邊走邊讀每一段的目錄），`mp4_demuxer` 把聲音和影像的兩條排成一條。`mp4_track` 和 `mp4_samples` 只吃位元組，不管資料是怎麼來的。只取聲音和影像要的部分，各用第一條播得了的。
+  - **兩條軌照檔案裡的順序拿**，一般的檔案從頭讀到尾一次。兩條的時間差超過 1 秒時先讀時間早的，這時才會跳（FFmpeg 的 `mov_find_next_sample`）；來源不能跳時一律照檔案的順序。
+  - **影像**：哪幾張是 key frame 看 `stss`，分段的看 `trun` 的旗標。edit list 沒有播到的那幾張照樣交出去，只是沒有時間；一段從一張的中間開始時，那一張從那一段的開頭就在。最後一張寫長度是 0 的也要顯示。像素的形狀先看 `pasp`，再看 `tkhd` 的大小；旋轉只認直角的。畫面的格式（4:2:0、8 位元）不用等解碼器說，`avcC` 裡就有（`h264`）。
   - **目錄留著檔案裡原本的位元組**，要用時才查：檔案謊報有多少個時不會多要記憶體。整個目錄最多 64 MiB。
   - **播哪幾段照 edit list（`elst`）**：編碼器在開頭多補的就是這樣丟掉的。有好幾段就一段接一段播，和 Chrome 一樣；開頭的空白是靜音。那些時間是照整個檔案的時鐘（常常是毫秒）寫的，所以離結尾不到一格的就是到結尾。沒有 edit list 時看 iTunes 寫的（`iTunSMPB`），再看 Opus 自己說的。
   - **AAC 和 MP3 的取樣率、聲道、一包幾個 frame 是解一包看出來的**（`AacForm`、`FrameHeader`）：檔案寫的可能只是 HE-AAC 的下半部，它的上半部有沒有、是不是兩個聲道，有時只有聲音自己知道。
   - **拖曳時多解前面 1 秒**，每種編碼都是：HE-AAC 的上半部怎麼還原，隔一陣子才說一次。
   - **分段的（fragmented）**：每一段有自己的目錄。走過的、和檔案的 `sidx` 說的位置都記著，跳的時候從最近的一個走過去。`sidx` 說的是影像從哪裡開始，聲音可能在前一段，所以跳過頭時退一段。
-  - **分段的檔案多長**：有說（`mehd`、`sidx`）就用它，沒有就用第一段的大小推，讀到底才準。
+  - **分段的檔案多長**：有說（`mehd`、`sidx`）就用它；再來是檔案最後的目錄（`mfra`），從它說的最後一段讀出結尾，它說的位置也記著，跳的時候用。都沒有就照開頭 2 秒的大小推，讀到底才準（影像的第一張比別張大很多，只看第一段會差到十倍）。來源不能跳時不看最後，也只用第一段推，不然要讀兩次。
+  - **`mfra` 說的是顯示的時間**，比解碼的晚。段裡有寫自己從什麼時候開始（`tfdt`）的才用它，不然跳過去之後全部的時間都會偏。
 - **WebM 自己拆，也分成四個檔案**：`ebml` 是一格一格的結構，`webm_track` 是一條聲音怎麼編的，`vorbis` 是每一包 Vorbis 多長，`webm_demuxer` 照這些去讀。
   - **一格接一格走過去，不管它在哪一層**：cluster 進去看，不要的照長度跳過。邊錄邊寫的檔案（Chrome 的 `MediaRecorder`）不說整個檔案和每個 cluster 多長，這樣走就不用分開處理。
   - **索引（`Cues`）要用時才讀**：它多半在檔案的最後，第一次跳到還不知道的地方才去拿。沒有的話，從走過的最近一個 cluster 走過去。
@@ -140,4 +146,4 @@ while let Some(packet) = demuxer.next_packet()? {
 
 ## 測試
 
-`cargo test -p media`。測試用的 MP3、FLAC、Ogg 和 `ffmpeg` 解出來的樣子在 `tests/data/`（怎麼做的見那裡的 README）；WAV（`wav.rs`）和 FLAC（`flac.rs`）由測試自己組，Ogg 的頁由測試拆開再組（`ogg.rs`）。`broken.rs` 把檔案剪短、改掉幾個位元組，確認不會 panic 也不會卡住，拖曳也是；也在每一次讀的時候打斷它，看之後跳到別的地方對不對。`mp3_frames.rs` 自己做出每一種版本、位元率、聲道的 frame，逐個 packet 和 Symphonia 從頭拆的比；`mp3_seek.rs` 看拖曳之後的聲音和從頭解的是不是一樣，估的差多少。`opus.rs` 是 Opus：開頭不播的有多少種、解碼器留著的。`mp4.rs`、`mp4_forms.rs`、`mp4_fragments.rs` 自己組 MP4（裡面多半是每個 sample 是自己編號的 FLAC）：目錄在前或在後、edit list、同一件事的各種寫法、分段的；`aac.rs` 是 AAC 的三種，用 `media_ffmpeg` 的樣本和 `tests/data/` 的 `.m4a`；`adts.rs` 是 `.aac`。`webm.rs` 把 Ogg 裡的那幾包裝進自己組的 WebM，解出來的要和 Ogg 的一樣：索引在前、在後、沒有，說不說長度，一個 block 有幾包，時間跳動的。`player.rs` 用測試自己的喇叭和檔案（`speaker.rs`）：檔案的每個 sample 是它的編號，所以看拿到的聲音就知道是從哪裡來的；什麼時候聽得到由測試說，不用真的等。`player_seek.rs` 是 player 的跳，`player_loop.rs` 是循環，`player_rate.rs` 是別的速度時什麼時候聽到哪裡（改出來的聲音好不好由 `audio_renderer_algorithm` 自己的測試量：純音的音調和雜音、換速度時有沒有跳、時間對不對）。`download.rs` 由測試當伺服器：給不給一段、什麼時候斷、從哪裡開始給都由它說；`a_file_that_is_read_anywhere` 用固定的亂數讀任何地方，看讀到的對不對、會不會等不到。
+`cargo test -p media`。測試用的 MP3、FLAC、Ogg 和 `ffmpeg` 解出來的樣子在 `tests/data/`（怎麼做的見那裡的 README）；WAV（`wav.rs`）和 FLAC（`flac.rs`）由測試自己組，Ogg 的頁由測試拆開再組（`ogg.rs`）。`broken.rs` 把檔案剪短、改掉幾個位元組，確認不會 panic 也不會卡住，拖曳也是；也在每一次讀的時候打斷它，看之後跳到別的地方對不對。`mp3_frames.rs` 自己做出每一種版本、位元率、聲道的 frame，逐個 packet 和 Symphonia 從頭拆的比；`mp3_seek.rs` 看拖曳之後的聲音和從頭解的是不是一樣，估的差多少。`opus.rs` 是 Opus：開頭不播的有多少種、解碼器留著的。`mp4.rs`、`mp4_forms.rs`、`mp4_fragments.rs` 自己組 MP4（裡面多半是每個 sample 是自己編號的 FLAC）：目錄在前或在後、edit list、同一件事的各種寫法、分段的；`mp4_pictures.rs` 是有影像的：兩條軌放得多開、一段幾張、哪幾張顯示多久、怎麼轉、多長、跳到哪裡，和 `ffmpeg` 做的 `pictures.mp4`；`aac.rs` 是 AAC 的三種，用 `media_ffmpeg` 的樣本和 `tests/data/` 的 `.m4a`；`adts.rs` 是 `.aac`。`webm.rs` 把 Ogg 裡的那幾包裝進自己組的 WebM，解出來的要和 Ogg 的一樣：索引在前、在後、沒有，說不說長度，一個 block 有幾包，時間跳動的。`player.rs` 用測試自己的喇叭和檔案（`speaker.rs`）：檔案的每個 sample 是它的編號，所以看拿到的聲音就知道是從哪裡來的；什麼時候聽得到由測試說，不用真的等。`player_seek.rs` 是 player 的跳，`player_loop.rs` 是循環，`player_rate.rs` 是別的速度時什麼時候聽到哪裡（改出來的聲音好不好由 `audio_renderer_algorithm` 自己的測試量：純音的音調和雜音、換速度時有沒有跳、時間對不對）。`download.rs` 由測試當伺服器：給不給一段、什麼時候斷、從哪裡開始給都由它說；`a_file_that_is_read_anywhere` 用固定的亂數讀任何地方，看讀到的對不對、會不會等不到。

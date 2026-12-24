@@ -5,11 +5,11 @@
 use std::io::Cursor;
 use std::sync::Arc;
 
-use media::{Demuxer, Packet};
+use media::{AudioPacket, Demuxer};
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::io::{MediaSourceStream, ReadOnlySource};
 
-use crate::files::{File, data};
+use crate::files::{File, Sound, data, open_sound};
 
 /// Xorshift: the same numbers each time.
 pub(crate) struct Random(pub(crate) u64);
@@ -178,15 +178,15 @@ fn kinds() -> impl Iterator<Item = Kind> {
 }
 
 fn open(file: File) -> Box<dyn Demuxer> {
-    media::open(Arc::new(file)).unwrap()
+    open_sound(Arc::new(file)).unwrap()
 }
 
-fn rest(demuxer: &mut dyn Demuxer) -> Vec<Packet> {
-    std::iter::from_fn(|| demuxer.next_packet().unwrap()).collect()
+fn rest(demuxer: &mut dyn Demuxer) -> Vec<AudioPacket> {
+    std::iter::from_fn(|| demuxer.next_sound().unwrap()).collect()
 }
 
 /// What Symphonia takes `file` apart to, and how long it says that is.
-fn theirs(file: Vec<u8>) -> (Vec<Packet>, Option<u64>) {
+fn theirs(file: Vec<u8>) -> (Vec<AudioPacket>, Option<u64>) {
     let source = ReadOnlySource::new(Cursor::new(file));
     let mut reader = symphonia::default::get_probe()
         .probe(
@@ -205,7 +205,7 @@ fn theirs(file: Vec<u8>) -> (Vec<Packet>, Option<u64>) {
             let has = if packet.data[1] & 8 == 0 { 576 } else { 1_152 };
             let skip_end = packet.trim_end.get().min(has);
             let start = packet.pts.get() + skip_start as i64;
-            Packet {
+            AudioPacket {
                 data: packet.data,
                 start: start.max(0) as u64,
                 skip_start: skip_start as u32,
@@ -223,12 +223,12 @@ fn assert_as_theirs(what: &str, file: Vec<u8>) -> Box<dyn Demuxer> {
     let packets = rest(&mut *demuxer);
     assert_eq!(packets.len(), expected.len(), "{what}");
     for (at, (ours, theirs)) in packets.iter().zip(&expected).enumerate() {
-        let times = |packet: &Packet| (packet.start, packet.skip_start, packet.skip_end);
+        let times = |packet: &AudioPacket| (packet.start, packet.skip_start, packet.skip_end);
         assert_eq!(times(ours), times(theirs), "{what}, packet {at}");
         assert!(ours.data == theirs.data, "{what}, packet {at}");
     }
     if frames.is_some() {
-        assert_eq!(demuxer.audio().frames, frames, "{what}");
+        assert_eq!(demuxer.sound().frames, frames, "{what}");
     }
     demuxer
 }
@@ -241,7 +241,7 @@ fn every_kind_is_taken_apart_as_symphonia_does() {
         let frames = kind.stream(&mut random, 56, rate);
         let file = frames.concat();
         let demuxer = assert_as_theirs(&format!("{kind:?}"), file.clone());
-        let config = &demuxer.audio().config;
+        let config = &demuxer.sound().config;
         assert_eq!(config.sample_rate as usize, kind.sample_rate());
         assert_eq!(config.channels, if kind.mono { 1 } else { 2 });
 
@@ -309,8 +309,9 @@ fn files_that_are_damaged_lose_no_more_than_symphonia_loses() {
         }
         let (theirs, _) = theirs(file.clone());
         let ours = rest(&mut *open(File::new(file)));
-        let whole = |packets: &[Packet]| {
-            let is_whole = |packet: &&Packet| frames.iter().any(|frame| **frame == *packet.data);
+        let whole = |packets: &[AudioPacket]| {
+            let is_whole =
+                |packet: &&AudioPacket| frames.iter().any(|frame| **frame == *packet.data);
             packets.iter().filter(is_whole).count()
         };
         assert!(whole(&ours) >= whole(&theirs), "round {round}, {kind:?}");

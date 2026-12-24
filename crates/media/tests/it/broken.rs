@@ -3,7 +3,7 @@ use std::sync::Arc;
 use media::mime::{CanPlay, can_play_type};
 use media::{DataSource, Error, Jumps, ReadError, Sought};
 
-use crate::files::{File, Seeking, counting, data, decode, jumps_if};
+use crate::files::{File, Seeking, Sound, counting, data, decode, jumps_if, open_sound};
 use crate::mp4::Index;
 use crate::webm::Cues;
 
@@ -83,10 +83,10 @@ fn a_panic_is_an_error() {
     let mut file = File::new(wav);
     file.in_order = false;
     let source = Arc::new(Panics(file));
-    let mut demuxer = media::open(Arc::clone(&source) as _).unwrap();
+    let mut demuxer = open_sound(Arc::clone(&source) as _).unwrap();
     let mut read = 0;
     let end = loop {
-        match demuxer.next_packet() {
+        match demuxer.next_sound() {
             Ok(Some(packet)) => read += packet.data.len(),
             end => break end,
         }
@@ -97,7 +97,7 @@ fn a_panic_is_an_error() {
     let starts = || *source.0.starts.lock().unwrap();
     let before = starts();
     assert_eq!(demuxer.seek(0), Ok(Sought::Exactly));
-    assert!(demuxer.next_packet().unwrap().is_some());
+    assert!(demuxer.next_sound().unwrap().is_some());
     assert_eq!(starts(), before + 1);
 }
 
@@ -147,11 +147,11 @@ fn what_was_interrupted_is_found_all_the_same() {
                 *file.interrupted_after.lock().unwrap() = Some(after);
                 let mut interrupted = false;
                 for _ in 0..5 {
-                    interrupted |= seeking.demuxer.next_packet().is_err();
+                    interrupted |= seeking.demuxer.next_sound().is_err();
                 }
                 interrupted = interrupted
                     || seeking.demuxer.seek(frames / 2).is_err()
-                    || seeking.demuxer.next_packet().is_err();
+                    || seeking.demuxer.next_sound().is_err();
                 *file.interrupted_after.lock().unwrap() = None;
                 let what = format!("{name}, {jumps}, after {after}");
                 for to in [frames * 2 / 3, frames / 4] {
@@ -208,9 +208,9 @@ fn wav() -> Vec<u8> {
 /// Of Vorbis, whose decoder has a file's word for how it is set up.
 #[test]
 fn a_panic_of_a_decoder_is_an_error() {
-    let mut demuxer = media::open(Arc::new(File::new(data("stereo.oga")))).unwrap();
-    let packet = demuxer.next_packet().unwrap().unwrap();
-    let mut config = demuxer.audio().config.clone();
+    let mut demuxer = open_sound(Arc::new(File::new(data("stereo.oga")))).unwrap();
+    let packet = demuxer.next_sound().unwrap().unwrap();
+    let mut config = demuxer.sound().config.clone();
     // Two points of a curve are at the same place, and Symphonia divides by the
     // distance between them.
     config.extra_data[3_393] ^= 0x40;
@@ -224,11 +224,11 @@ fn it_may_be_sent_elsewhere_any_number_of_times() {
     file.jumps = Jumps::Yes;
     file.in_order = false;
     let source = Arc::new(file);
-    let mut demuxer = media::open(Arc::clone(&source) as _).unwrap();
+    let mut demuxer = open_sound(Arc::clone(&source) as _).unwrap();
     let before = *source.starts.lock().unwrap();
     for to in (0..1_000).map(|at| at * 1_709 % 8_000) {
         assert_eq!(demuxer.seek(to), Ok(Sought::Exactly));
-        let packet = demuxer.next_packet().unwrap().unwrap();
+        let packet = demuxer.next_sound().unwrap().unwrap();
         assert!((packet.start..packet.start + 2_000).contains(&to));
     }
     // By no other way after a while.
@@ -238,13 +238,13 @@ fn it_may_be_sent_elsewhere_any_number_of_times() {
 /// How many samples a file is decoded to, whenever they are played.
 fn sounds(file: File) -> usize {
     let mut all = 0;
-    let Ok(mut demuxer) = media::open(Arc::new(file)) else {
+    let Ok(mut demuxer) = open_sound(Arc::new(file)) else {
         return all;
     };
-    let Ok(mut decoder) = media::audio_decoder(&demuxer.audio().config) else {
+    let Ok(mut decoder) = media::audio_decoder(&demuxer.sound().config) else {
         return all;
     };
-    while let Ok(Some(packet)) = demuxer.next_packet()
+    while let Ok(Some(packet)) = demuxer.next_sound()
         && decoder.send(&packet).is_ok()
     {
         while let Some(buffer) = decoder.receive().unwrap() {
@@ -309,10 +309,10 @@ fn one_that_is_damaged_does_no_harm() {
             (file.says_len, file.in_order) = (says_len, false);
             file.jumps = [Jumps::Yes, Jumps::Perhaps, Jumps::No][random(3)];
             file.come = random(file.bytes.len() + 1) as u64;
-            let Ok(mut demuxer) = media::open(Arc::new(file)) else {
+            let Ok(mut demuxer) = open_sound(Arc::new(file)) else {
                 continue;
             };
-            let Ok(mut decoder) = media::audio_decoder(&demuxer.audio().config) else {
+            let Ok(mut decoder) = media::audio_decoder(&demuxer.sound().config) else {
                 continue;
             };
             for _ in 0..4 {
@@ -322,7 +322,7 @@ fn one_that_is_damaged_does_no_harm() {
                 }
                 decoder.reset();
                 for _ in 0..5 {
-                    let Ok(Some(packet)) = demuxer.next_packet() else {
+                    let Ok(Some(packet)) = demuxer.next_sound() else {
                         break;
                     };
                     if decoder.send(&packet).is_err() {

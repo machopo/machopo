@@ -20,6 +20,7 @@ mod mp3_seek;
 mod mp4;
 mod mp4_forms;
 mod mp4_fragments;
+mod mp4_pictures;
 mod ogg;
 mod opus;
 mod player;

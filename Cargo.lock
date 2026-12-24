@@ -3315,6 +3315,7 @@ name = "media"
 version = "0.0.1"
 dependencies = [
  "base",
+ "gfx",
  "ipc",
  "media_base",
  "media_ffmpeg",

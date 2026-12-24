@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use media::{AudioCodec, Error, Jumps, Sought};
 
-use crate::files::{Decoded, File, Seeking, data, decode, jumps_if};
+use crate::files::{Decoded, File, Seeking, Sound, data, decode, jumps_if, open_sound};
 
 const FIRST: u8 = 2;
 const LAST: u8 = 4;
@@ -198,7 +198,7 @@ fn any_moment_is_found() {
             }
             for after in [FRAMES + 20_000, 1 << 40, u64::MAX] {
                 assert_eq!(seeking.demuxer.seek(after), Ok(Sought::Exactly), "{what}");
-                while let Some(packet) = seeking.demuxer.next_packet().unwrap() {
+                while let Some(packet) = seeking.demuxer.next_sound().unwrap() {
                     assert!(packet.start <= FRAMES, "{what}");
                 }
             }
@@ -221,7 +221,7 @@ fn one_that_was_cut_out_of_another_starts_at_0() {
         let mut file = jumps(bytes.clone());
         file.jumps = jumps_if(can_jump);
         let mut seeking = Seeking::new(file);
-        assert_eq!(seeking.demuxer.audio().frames, frames);
+        assert_eq!(seeking.demuxer.sound().frames, frames);
         for to in MOMENTS {
             seeking.assert_found("cut", to, &all);
         }
@@ -239,7 +239,7 @@ fn of_two_tracks_it_has_the_first() {
     let mut both = [&first[..], &second].concat();
     both.sort_by_key(|page| (page.end > 0, page.flags & FIRST == 0, page.number));
     let mut seeking = Seeking::new(jumps(file(&both)));
-    assert_eq!(seeking.demuxer.audio().config, all.track.config);
+    assert_eq!(seeking.demuxer.sound().config, all.track.config);
     for to in MOMENTS {
         seeking.assert_found("two", to, &all);
     }
@@ -262,8 +262,8 @@ fn of_files_in_a_row_it_has_the_first() {
         file.jumps = jumps_if(can_jump);
         let mut seeking = Seeking::new(file);
         for _ in 0..2 {
-            while seeking.demuxer.next_packet().unwrap().is_some() {}
-            assert_eq!(seeking.demuxer.next_packet(), Ok(None));
+            while seeking.demuxer.next_sound().unwrap().is_some() {}
+            assert_eq!(seeking.demuxer.next_sound(), Ok(None));
             for to in MOMENTS {
                 seeking.assert_found("in a row", to, &all);
             }
@@ -286,7 +286,7 @@ fn a_page_in_which_it_was_interrupted_is_played() {
         // In the second page, which is read for that.
         seeking.demuxer.seek(40_000).unwrap();
         *file.interrupted_after.lock().unwrap() = Some(interrupted);
-        let packet = seeking.demuxer.next_packet();
+        let packet = seeking.demuxer.next_sound();
         *file.interrupted_after.lock().unwrap() = None;
         seeking.assert_found(&format!("after {interrupted}"), 42_000, &all);
         if packet.is_ok() {
@@ -307,8 +307,8 @@ fn of_files_in_a_row_it_reads_no_more_than_the_first() {
     }
     let first = file(&pages).len() as u64;
     let source = Arc::new(File::new(file(&[pages, second].concat())));
-    let mut demuxer = media::open(Arc::clone(&source) as _).unwrap();
-    while demuxer.next_packet().unwrap().is_some() {}
+    let mut demuxer = open_sound(Arc::clone(&source) as _).unwrap();
+    while demuxer.next_sound().unwrap().is_some() {}
     let read = *source.read.lock().unwrap();
     assert!(
         (first..first + 128 * 1024).contains(&read),
@@ -357,11 +357,11 @@ fn what_it_has_may_be_nothing_that_is_played() {
 /// How many bytes are read for `to`, once all of the file was gone through.
 fn read_for(bytes: Vec<u8>, to: u64) -> u64 {
     let source = Arc::new(jumps(bytes));
-    let mut demuxer = media::open(Arc::clone(&source) as _).unwrap();
-    while demuxer.next_packet().unwrap().is_some() {}
+    let mut demuxer = open_sound(Arc::clone(&source) as _).unwrap();
+    while demuxer.next_sound().unwrap().is_some() {}
     let before = *source.read.lock().unwrap();
     demuxer.seek(to).unwrap();
-    let packet = demuxer.next_packet().unwrap().unwrap();
+    let packet = demuxer.next_sound().unwrap().unwrap();
     // Of the last second, all of it.
     let from = to.min(FRAMES - 22_050) - 20_000;
     assert!((from..=to).contains(&packet.start), "{}", packet.start);

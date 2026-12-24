@@ -36,11 +36,13 @@ mod audio_sink;
 mod bytes;
 mod data_source;
 mod decoded_audio;
+mod demuxer;
 mod download;
 mod ebml;
 mod ffmpeg_decoder;
 mod fields;
 mod file_cache;
+mod h264;
 mod id3;
 mod media_threads;
 pub mod mime;
@@ -49,6 +51,7 @@ mod mp4_box;
 mod mp4_demuxer;
 mod mp4_samples;
 mod mp4_track;
+mod mp4_walk;
 mod mpeg_audio_demuxer;
 mod opus;
 mod packet_times;
@@ -57,6 +60,7 @@ mod player;
 mod symphonia_decoder;
 mod symphonia_demuxer;
 mod track_reader;
+mod video;
 mod vorbis;
 mod webm_demuxer;
 mod webm_track;
@@ -64,12 +68,11 @@ mod webm_track;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
-pub use audio::{
-    AudioBuffer, AudioCodec, AudioConfig, AudioDecoder, AudioTrack, Demuxer, Packet, Sought,
-};
+pub use audio::{AudioBuffer, AudioCodec, AudioConfig, AudioDecoder, AudioPacket, AudioTrack};
 pub use audio_sink::{AudioEvent, AudioSink, AudioSinkFactory, AudioSource, Rendered};
 use bytes::Bytes;
 pub use data_source::{DataSource, Jumps, ReadError};
+pub use demuxer::{Demuxer, Packet, Sought, Tracks};
 pub use download::{Download, DownloadClient, DownloadEvent, FileInfo, Ranges};
 use ffmpeg_decoder::FfmpegDecoder;
 pub use file_cache::MAX_KEPT;
@@ -81,6 +84,7 @@ use symphonia_demuxer::{Format, SymphoniaDemuxer};
 use webm_demuxer::WebmDemuxer;
 
 pub use player::{Player, PlayerClient, PlayerEvent, Preload, Ready};
+pub use video::{VideoCodec, VideoConfig, VideoPacket, VideoRotation};
 
 /// Why a file can't be played, or no further.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,17 +97,17 @@ pub enum Error {
     Malformed,
 }
 
-/// Finds out what file `source` has, by what is in it, and reads as far as its
-/// first sound.
-pub fn open(source: Arc<dyn DataSource>) -> Result<Box<dyn Demuxer>, Error> {
+/// Finds out what file `source` has, by what is in it, and reads as far as the
+/// first of its `tracks`.
+pub fn open(source: Arc<dyn DataSource>, tracks: Tracks) -> Result<Box<dyn Demuxer>, Error> {
     let mut bytes = Bytes::new(source);
     let start = id3::skip(&mut bytes).map_err(Error::Read)?;
     let head = bytes.at(start, 8).map_err(Error::Read)?;
     if head.get(4..) == Some(b"ftyp") {
-        return Ok(Box::new(Mp4Demuxer::open(bytes, start)?));
+        return Ok(Box::new(Mp4Demuxer::open(bytes, start, tracks)?));
     }
     Ok(match head.get(..4).unwrap_or_default() {
-        b"\x1a\x45\xdf\xa3" => Box::new(WebmDemuxer::open(bytes, start)?),
+        b"\x1a\x45\xdf\xa3" => Box::new(WebmDemuxer::open(bytes, start, tracks)?),
         b"RIFF" => Box::new(SymphoniaDemuxer::open(bytes, start, Format::Wav)?),
         b"fLaC" => Box::new(SymphoniaDemuxer::open(bytes, start, Format::Flac)?),
         b"OggS" => Box::new(SymphoniaDemuxer::open(bytes, start, Format::Ogg)?),

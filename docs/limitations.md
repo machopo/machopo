@@ -245,7 +245,7 @@
 
 - `<audio>` 只播 MP3、WAV、FLAC、Ogg（裡面是 Vorbis、Opus 或 FLAC）、MP4（裡面是 AAC、MP3、Opus 或 FLAC）、WebM（裡面是 Opus 或 Vorbis）和 AAC（ADTS，`.aac`），其他的檔案當成載入失敗（`MEDIA_ERR_SRC_NOT_SUPPORTED`）。`<video>`、`<track>` 是沒有行為的 `HTMLElement`。
 - `<audio>` 的 MP4：
-  - 分段的（fragmented）檔案沒說多長、也沒有目錄（`sidx`）時，`duration` 先照第一段的大小猜，讀到最後才是準的（量過的差 0.6% 到 1.5%）；跳到還沒讀過的地方要一段一段走過去。Chromium 打開時就走過全部的分段，一開始就準。
+  - 分段的（fragmented）檔案沒說多長、也沒有目錄（開頭的 `sidx`，或最後面的 `mfra`）時，`duration` 先照開頭 2 秒的大小猜，讀到最後才是準的（量過的差 2% 到 18%，看開頭是不是和後面一樣大）；跳到還沒讀過的地方要一段一段走過去。伺服器給不了檔案的一段時不看最後面的目錄，只照第一段猜。Chromium 打開時就走過全部的分段，一開始就準。
   - 裡面有影像時，`duration` 是聲音的長度，不是整個檔案的。
   - 聲音的設定中途換了的（`stsd` 裡不只一種，用到第二種）播到那裡為止。
   - 加密的、QuickTime 自己的寫法（聲音的設定放在 `wave` 裡的 `.mov`）播不了。

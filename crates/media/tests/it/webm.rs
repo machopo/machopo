@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use media::{AudioCodec, Error, Jumps, PlayerEvent, ReadError, Sought};
+use media::{AudioCodec, Error, Jumps, PlayerEvent, ReadError, Sought, Tracks};
 
-use crate::files::{Decoded, File, Seeking, data, decode};
+use crate::files::{Decoded, File, Seeking, Sound, data, decode, open_sound};
 use crate::mp4::jumps;
 use crate::player::player;
 use crate::player_seek::Station;
@@ -89,8 +89,8 @@ pub(crate) struct Webm {
 /// each packet starts.
 pub(crate) fn of(name: &str) -> (Webm, Decoded) {
     let alone = decode(File::new(data(name))).unwrap();
-    let mut demuxer = media::open(Arc::new(File::new(data(name)))).unwrap();
-    let config = demuxer.audio().config.clone();
+    let mut demuxer = open_sound(Arc::new(File::new(data(name)))).unwrap();
+    let config = demuxer.sound().config.clone();
     let head = &config.extra_data;
     let rate = u64::from(config.sample_rate);
     let mut webm = Webm {
@@ -119,7 +119,7 @@ pub(crate) fn of(name: &str) -> (Webm, Decoded) {
     let unheard = webm.unheard();
     let mut at = 0;
     let (mut end, mut skipped) = (0, 0);
-    while let Some(packet) = demuxer.next_packet().unwrap() {
+    while let Some(packet) = demuxer.next_sound().unwrap() {
         let time = |frame: u64| frame * 1_000_000_000 / rate;
         // Those of Opus are all as long; and Ogg says when the others start.
         let start = if webm.codec == "A_OPUS" {
@@ -360,7 +360,7 @@ fn any_moment_is_found() {
                 }
                 for after in [len, 1 << 40, u64::MAX] {
                     assert_eq!(seeking.demuxer.seek(after), Ok(Sought::Exactly));
-                    while let Some(packet) = seeking.demuxer.next_packet().unwrap() {
+                    while let Some(packet) = seeking.demuxer.next_sound().unwrap() {
                         assert!(packet.start < len, "{what}");
                     }
                 }
@@ -379,14 +379,14 @@ fn a_moment_is_found_as_well_as_its_clock_can_say() {
         let rate = all.track.config.sample_rate as usize;
         // Its start exactly.
         Seeking::new(jumps(webm.file())).assert_found(name, 0, &all);
-        let mut demuxer = media::open(Arc::new(jumps(webm.file()))).unwrap();
+        let mut demuxer = open_sound(Arc::new(jumps(webm.file()))).unwrap();
         let mut decoder = media::audio_decoder(&all.track.config).unwrap();
         for to in [all.frames() / 2, all.frames() - 9_000, rate * 2] {
             demuxer.seek(to as u64).unwrap();
             decoder.reset();
             let mut found = Vec::new();
             while found.len() < 6_000 {
-                let packet = demuxer.next_packet().unwrap().unwrap();
+                let packet = demuxer.next_sound().unwrap().unwrap();
                 decoder.send(&packet).unwrap();
                 while let Some(buffer) = decoder.receive().unwrap() {
                     let before = (to as u64).saturating_sub(buffer.start) as usize;
@@ -422,7 +422,7 @@ fn what_an_index_says_is_not_looked_for() {
         assert!(before < 200_000, "{before}");
         // It needs no index for what it has come by.
         seeking.demuxer.seek(0).unwrap();
-        seeking.demuxer.next_packet().unwrap();
+        seeking.demuxer.next_sound().unwrap();
         assert!(read() < 2 * before + 200_000, "{}", read());
         let before = read();
         seeking.assert_found("far on", to, &all);
@@ -431,7 +431,7 @@ fn what_an_index_says_is_not_looked_for() {
         seeking.assert_found("back a little", to - 30_000, &all);
         let second = read() - before - first;
         seeking.demuxer.seek(0).unwrap();
-        seeking.demuxer.next_packet().unwrap();
+        seeking.demuxer.next_sound().unwrap();
         let before = read();
         seeking.assert_found("far on again", to, &all);
         let again = read() - before;
@@ -474,11 +474,11 @@ fn an_index_is_read_once() {
     (webm.cues, webm.in_cluster) = (Cues::Last, 90);
     webm.between = element(0xec, &[0; 100_000]);
     let source = Arc::new(jumps(webm.file()));
-    let mut demuxer = media::open(Arc::clone(&source) as _).unwrap();
+    let mut demuxer = open_sound(Arc::clone(&source) as _).unwrap();
     let mut read_for = |to| {
         let before = *source.read.lock().unwrap();
         demuxer.seek(to).unwrap();
-        demuxer.next_packet().unwrap().unwrap();
+        demuxer.next_sound().unwrap().unwrap();
         *source.read.lock().unwrap() - before
     };
     let [first, second] = [(); 2].map(|()| read_for(4_850 * 48));
@@ -502,10 +502,10 @@ fn an_index_that_isnt_there() {
 
     let mut file = jumps(bytes.clone());
     file.fails = Some((cues as u64 + 20, ReadError::Network));
-    let mut demuxer = media::open(Arc::new(file)).unwrap();
+    let mut demuxer = open_sound(Arc::new(file)).unwrap();
     // It isn't asked for what has shown already.
     for _ in 0..100 {
-        demuxer.next_packet().unwrap().unwrap();
+        demuxer.next_sound().unwrap().unwrap();
     }
     assert_eq!(demuxer.seek(72_000), Ok(Sought::Exactly));
     let failed = Err(Error::Read(ReadError::Network));
@@ -538,18 +538,18 @@ fn what_is_next_is_a_second_before() {
         (webm.lacing, webm.in_block, webm.in_cluster) = (Lacing::Ebml, 4, 1_000);
         webm.tick = 1_000_000;
         let rate = u64::from(all.track.config.sample_rate);
-        let mut fresh = media::open(Arc::new(jumps(webm.file()))).unwrap();
-        let start = fresh.next_packet().unwrap().unwrap();
+        let mut fresh = open_sound(Arc::new(jumps(webm.file()))).unwrap();
+        let start = fresh.next_sound().unwrap().unwrap();
         for to in [0, 5, rate * 2, rate * 3 + 77, rate * 5 / 2] {
             // One that has just begun with a block, and one in its middle; and
             // one that is just there.
             for before in [0, 1, 2, 60, 78, 79, 80, 81, 82, 90] {
-                let mut demuxer = media::open(Arc::new(jumps(webm.file()))).unwrap();
+                let mut demuxer = open_sound(Arc::new(jumps(webm.file()))).unwrap();
                 for _ in 0..before {
-                    demuxer.next_packet().unwrap();
+                    demuxer.next_sound().unwrap();
                 }
                 demuxer.seek(to).unwrap();
-                let Some(packet) = demuxer.next_packet().unwrap() else {
+                let Some(packet) = demuxer.next_sound().unwrap() else {
                     assert!(to >= all.frames() as u64, "{name}, {to}");
                     continue;
                 };
@@ -561,7 +561,7 @@ fn what_is_next_is_a_second_before() {
                 fresh.seek(to).unwrap();
                 assert_eq!(
                     Some(&packet),
-                    fresh.next_packet().unwrap().as_ref(),
+                    fresh.next_sound().unwrap().as_ref(),
                     "{what}"
                 );
                 // A block is of 80 ms at most.
@@ -582,9 +582,9 @@ fn it_says_where_its_cluster_is() {
     for name in ["chirp-opus.oga", "chirp.oga"] {
         let (webm, _) = of(name);
         let bytes = webm.file();
-        let mut demuxer = media::open(Arc::new(jumps(bytes.clone()))).unwrap();
+        let mut demuxer = open_sound(Arc::new(jumps(bytes.clone()))).unwrap();
         let mut places = Vec::new();
-        while let Some(packet) = demuxer.next_packet().unwrap() {
+        while let Some(packet) = demuxer.next_sound().unwrap() {
             let (frame, byte) = demuxer.place().unwrap();
             assert_eq!(bytes[byte as usize..][..4], named(CLUSTER));
             if places.last() != Some(&byte) {
@@ -612,8 +612,8 @@ fn how_long_it_is() {
         // Not if there is more to come.
         let mut file = File::new(webm.file());
         file.come = file.bytes.len() as u64 - 1;
-        let demuxer = media::open(Arc::new(file)).unwrap();
-        assert_eq!(demuxer.audio().frames, None, "{name}");
+        let demuxer = open_sound(Arc::new(file)).unwrap();
+        assert_eq!(demuxer.sound().frames, None, "{name}");
         // As it says, by its clock, and with what isn't played at its start.
         let rate = f64::from(alone.track.config.sample_rate);
         webm.duration = Some(5_000.0 / rate * 100_000.0);
@@ -621,13 +621,13 @@ fn how_long_it_is() {
         for come in [0, 1 << 30] {
             let mut file = File::new(webm.file());
             file.come = come;
-            let demuxer = media::open(Arc::new(file)).unwrap();
-            assert_eq!(demuxer.audio().frames, said, "{name}, {come}");
+            let demuxer = open_sound(Arc::new(file)).unwrap();
+            assert_eq!(demuxer.sound().frames, said, "{name}, {come}");
         }
         // Nothing is none.
         webm.duration = Some(0.0);
-        let demuxer = media::open(Arc::new(File::new(webm.file()))).unwrap();
-        assert_eq!(demuxer.audio().frames, None, "{name}");
+        let demuxer = open_sound(Arc::new(File::new(webm.file()))).unwrap();
+        assert_eq!(demuxer.sound().frames, None, "{name}");
     }
 }
 
@@ -725,9 +725,9 @@ fn a_block_may_have_several_packets() {
         data[0] = 0xfc;
     }
     let packets = |webm: &Webm| {
-        let mut demuxer = media::open(Arc::new(File::new(webm.file()))).unwrap();
+        let mut demuxer = open_sound(Arc::new(File::new(webm.file()))).unwrap();
         let mut packets = Vec::new();
-        while let Some(packet) = demuxer.next_packet().unwrap() {
+        while let Some(packet) = demuxer.next_sound().unwrap() {
             packets.push(packet);
         }
         packets
@@ -820,8 +820,8 @@ fn one_with_numbers_that_cant_be() {
     // A time as well.
     huge.between = element(0xe7, &vec![0; 2 << 20]);
     let source = Arc::new(jumps(huge.file()));
-    let mut demuxer = media::open(Arc::clone(&source) as _).unwrap();
-    while demuxer.next_packet().unwrap().is_some() {}
+    let mut demuxer = open_sound(Arc::clone(&source) as _).unwrap();
+    while demuxer.next_sound().unwrap().is_some() {}
     let read = *source.read.lock().unwrap();
     assert!(read < 1 << 20, "{read}");
 }
@@ -874,7 +874,7 @@ fn vorbis_from_its_middle_on() {
 
 /// Why `webm` isn't one that can be played.
 fn opened(webm: &Webm) -> Option<Error> {
-    media::open(Arc::new(File::new(webm.file()))).err()
+    open_sound(Arc::new(File::new(webm.file()))).err()
 }
 
 #[test]
@@ -908,6 +908,14 @@ fn of_several_tracks_the_first_that_can_be_played_is() {
     more.between = [block(1), block(4), block(5), element(0xec, &[0; 9])].concat();
     let decoded = decode(File::new(more.file())).unwrap();
     assert!(decoded.samples == alone.samples);
+    // Who wants to see it, too, may have another file with pictures that can be.
+    let to_see = |webm: &Webm| {
+        let file = Arc::new(File::new(webm.file()));
+        media::open(file, Tracks::SoundAndPictures)
+    };
+    assert_eq!(to_see(&more).err(), Some(Error::NotSupported));
+    let demuxer = to_see(&webm).unwrap();
+    assert!(demuxer.audio().is_some() && demuxer.video().is_none());
 
     // Without the last one there is none.
     let mut none = more.clone();
@@ -976,8 +984,8 @@ fn one_without_its_start_is_none() {
 
     // All that there is of it is whole.
     let packets = |len| {
-        let mut demuxer = media::open(Arc::new(jumps(bytes[..len].to_vec()))).unwrap();
-        std::iter::from_fn(move || demuxer.next_packet().unwrap())
+        let mut demuxer = open_sound(Arc::new(jumps(bytes[..len].to_vec()))).unwrap();
+        std::iter::from_fn(move || demuxer.next_sound().unwrap())
             .map(|packet| packet.data)
             .collect::<Vec<_>>()
     };
@@ -999,8 +1007,8 @@ fn broken_packets_are_looked_past() {
             change(data);
         }
         // Nothing isn't one.
-        let mut demuxer = media::open(Arc::new(File::new(broken.file()))).unwrap();
-        while let Some(packet) = demuxer.next_packet().unwrap() {
+        let mut demuxer = open_sound(Arc::new(File::new(broken.file()))).unwrap();
+        while let Some(packet) = demuxer.next_sound().unwrap() {
             assert!(!packet.data.is_empty());
         }
         let decoded = decode(File::new(broken.file())).unwrap();

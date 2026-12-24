@@ -6,7 +6,7 @@ use std::path::Path;
 use media::{AudioCodec, Error, Jumps};
 
 use crate::files::{Decoded, File, Seeking, data, decode};
-use crate::mp4::{Index, Mp4, entry, esds, jumps};
+use crate::mp4::{Index, Mp4, counting, entry, esds, jumps};
 
 fn whole(bytes: Vec<u8>) -> Decoded {
     let decoded = decode(File::new(bytes)).unwrap();
@@ -113,11 +113,7 @@ fn clip(name: &str, clock: u32, specific: Option<&[u8]>) -> (Mp4, Vec<f32>) {
         samples: samples.collect(),
         entry: entry(b"mp4a", &esds(0x40, specific.unwrap_or(&said), &[0], 4)),
         clock,
-        movie_clock: 1_000,
-        edits: Vec::new(),
-        wide: false,
-        chunks: vec![4],
-        more: Vec::new(),
+        ..counting(0)
     };
     (mp4, decoded)
 }

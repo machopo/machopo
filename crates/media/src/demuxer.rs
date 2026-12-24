@@ -1,0 +1,82 @@
+//! A file taken apart into the packets of its tracks.
+
+use std::time::Duration;
+
+use crate::Error;
+use crate::audio::{AudioPacket, AudioTrack};
+use crate::packet_times::MICROSECONDS;
+use crate::video::{VideoConfig, VideoPacket};
+
+/// Which of a file's tracks are played.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tracks {
+    /// The first sound that can be. Whatever else there is doesn't matter.
+    Sound,
+    /// The first pictures that can be, and the first sound that can be, or one
+    /// of them if there is no other. One that has pictures, but none that can
+    /// be played, isn't supported, whatever its sound is: a page may have
+    /// another file for that. (Firefox does so; Chromium plays the sound.)
+    SoundAndPictures,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Packet {
+    Audio(AudioPacket),
+    Video(VideoPacket),
+}
+
+/// How well a [`Demuxer`] found a moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sought {
+    Exactly,
+    /// It is about there: the file doesn't say where its moments are. What
+    /// follows has its times counted from there, and what is sought from now on
+    /// is found by them as long as it was gone through since.
+    About,
+}
+
+/// Takes a file apart (Chromium's `media::Demuxer`).
+///
+/// A moment is a frame of the sound; of a file that has none, a microsecond.
+/// Both tracks start at 0.
+pub trait Demuxer: Send {
+    /// The sound that is played; none if there is only something to be seen.
+    fn audio(&self) -> Option<&AudioTrack>;
+
+    /// What the pictures are that are played; none if there are none.
+    fn video(&self) -> Option<&VideoConfig> {
+        None
+    }
+
+    /// How long the file's pictures are, whether they are played or not, as far
+    /// as the file says or it can be guessed: it is as long as the longer of
+    /// them and its sound.
+    fn video_len(&self) -> Option<Duration> {
+        None
+    }
+
+    /// How many moments a second has.
+    fn rate(&self) -> u32 {
+        self.audio()
+            .map_or(MICROSECONDS, |audio| audio.config.sample_rate)
+    }
+
+    /// The next packet of any track; none at the end. They come in about the
+    /// order in which they are played, and each track's in the order in which
+    /// they are decoded. A file that is cut short ends where it is cut. After an
+    /// error there is nothing more.
+    fn next_packet(&mut self) -> Result<Option<Packet>, Error>;
+
+    /// Goes on from so far before moment `to` that decoders that were
+    /// [reset](crate::AudioDecoder::reset) have all from `to` on as it is. If a
+    /// track ends before that, there may be some of its end, or none; of
+    /// pictures there is the last one.
+    fn seek(&mut self, to: u64) -> Result<Sought, Error>;
+
+    /// A moment, and the byte of the file from which on is what all from that
+    /// moment on is decoded from: of the next packet, or of the last picture that
+    /// was made from no other. None if the start of the file is needed too.
+    fn place(&self) -> Option<(u64, u64)> {
+        None
+    }
+}

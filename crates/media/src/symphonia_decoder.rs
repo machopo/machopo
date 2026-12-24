@@ -8,7 +8,7 @@ use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::packet::PacketBuilder;
 use symphonia::core::units::{Duration, Timestamp};
 
-use crate::audio::{AudioBuffer, AudioCodec, AudioConfig, AudioDecoder, Packet};
+use crate::audio::{AudioBuffer, AudioCodec, AudioConfig, AudioDecoder, AudioPacket};
 use crate::{Error, or_malformed};
 
 /// Its names for them: of some it knows the files only.
@@ -66,7 +66,7 @@ impl SymphoniaDecoder {
 }
 
 impl SymphoniaDecoder {
-    fn decode(&mut self, packet: &Packet) -> Result<(), Error> {
+    fn decode(&mut self, packet: &AudioPacket) -> Result<(), Error> {
         // It needs the bytes alone: the frames that aren't played are left out
         // here, for every codec alike.
         let bytes = PacketBuilder::new()
@@ -107,7 +107,7 @@ impl SymphoniaDecoder {
 }
 
 impl AudioDecoder for SymphoniaDecoder {
-    fn send(&mut self, packet: &Packet) -> Result<(), Error> {
+    fn send(&mut self, packet: &AudioPacket) -> Result<(), Error> {
         or_malformed(|| self.decode(packet))
     }
 

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use media::{AudioCodec, Demuxer, Error, Jumps, Sought};
 
-use crate::files::{Decoded, File, Seeking, data, decode};
+use crate::files::{Decoded, File, Seeking, Sound, data, decode, open_sound};
 use crate::flac;
 
 /// A box of the kind `name`.
@@ -22,7 +22,7 @@ pub(crate) fn numbers(numbers: &[u32]) -> Vec<u8> {
 }
 
 /// One with a table: how many lines there are, and those.
-fn table(name: &[u8; 4], lines: usize, line: &[u32]) -> Vec<u8> {
+pub(crate) fn table(name: &[u8; 4], lines: usize, line: &[u32]) -> Vec<u8> {
     mp4_box(name, &[&numbers(&[0, lines as u32]), &numbers(line)])
 }
 
@@ -56,9 +56,13 @@ pub(crate) fn esds(kind: u8, specific: &[u8], flags: &[u8], len: usize) -> Vec<u
     mp4_box(b"esds", &[&[0; 4], &descriptor(3, stream)])
 }
 
-/// A file of one sound.
+/// A file of one sound, or a track that is one of several.
 #[derive(Clone)]
 pub(crate) struct Mp4 {
+    /// Which kind of track it is, and how it is shown: where its points go, and
+    /// how large it is.
+    pub(crate) kind: [u8; 4],
+    pub(crate) look: [u32; 11],
     pub(crate) entry: Vec<u8>,
     /// What each sample has, and how long it plays, in the track's ticks.
     pub(crate) samples: Vec<(Vec<u8>, u32)>,
@@ -96,6 +100,8 @@ pub(crate) fn counting(count: usize) -> Mp4 {
     let values: Vec<i16> = (0..count).map(|at| at as i16).collect();
     let samples = (0..).zip(values.chunks(BLOCK));
     Mp4 {
+        kind: *b"soun",
+        look: [0; 11],
         entry: entry(b"fLaC", &mp4_box(b"dfLa", &[&[0; 4], &info])),
         samples: samples
             .map(|(number, values)| (flac::frame(number, values), values.len() as u32))
@@ -156,16 +162,27 @@ impl Mp4 {
             .collect();
         let head = numbers(&[self.version(), self.edits.len() as u32]);
         let elst = mp4_box(b"elst", &[&head, &edits]);
-        let head = [numbers(&[self.version() | 7]), self.when(), numbers(&[id])].concat();
-        let mut parts = vec![mp4_box(b"tkhd", &[&head, &[0; 68]])];
+        let head = [
+            numbers(&[self.version() | 7]),
+            self.when(),
+            numbers(&[id, 0]),
+        ]
+        .concat();
+        let look = [vec![0; 16], numbers(&self.look)].concat();
+        let mut parts = vec![mp4_box(b"tkhd", &[&head, &self.time(0, false), &look])];
         if !self.edits.is_empty() {
             parts.push(mp4_box(b"edts", &[&elst]));
         }
         let mdhd = mp4_box(b"mdhd", &[&self.head(self.clock), &[0; 12]]);
-        let hdlr = mp4_box(b"hdlr", &[&[0; 8], b"soun", &[0; 13]]);
+        let hdlr = mp4_box(b"hdlr", &[&[0; 8], &self.kind, &[0; 13]]);
         let minf = mp4_box(b"minf", &[&mp4_box(b"stbl", &[&stsd, stbl])]);
         parts.push(mp4_box(b"mdia", &[&mdhd, &hdlr, &minf]));
         mp4_box(b"trak", &[&parts.concat()])
+    }
+
+    /// How long all of it is.
+    pub(crate) fn ticks(&self) -> u32 {
+        self.samples.iter().map(|(_, ticks)| ticks).sum()
     }
 
     pub(crate) fn movie(&self, parts: &[&[u8]]) -> Vec<u8> {
@@ -175,7 +192,7 @@ impl Mp4 {
 
     /// Where its samples are, if the first one is at `start`, with `between` bytes
     /// between two chunks.
-    fn index(&self, start: usize, between: usize) -> Vec<u8> {
+    pub(crate) fn index(&self, start: usize, between: usize) -> Vec<u8> {
         let mut times: Vec<u32> = Vec::new();
         for (_, ticks) in &self.samples {
             match &mut times[..] {
@@ -272,7 +289,7 @@ pub(crate) fn assert_counts(
 /// for the decoder: neither later nor much earlier.
 pub(crate) fn assert_near(demuxer: &mut dyn Demuxer, to: u64) {
     demuxer.seek(to).unwrap();
-    let packet = demuxer.next_packet().unwrap().unwrap();
+    let packet = demuxer.next_sound().unwrap().unwrap();
     let before = to - u64::from(RATE);
     assert_eq!(packet.start, before - before % BLOCK as u64, "{to}");
 }
@@ -325,7 +342,7 @@ fn any_moment_is_found() {
             }
             for after in [COUNT as u64 * 5, 1 << 40, u64::MAX] {
                 assert_eq!(seeking.demuxer.seek(after), Ok(Sought::Exactly));
-                while let Some(packet) = seeking.demuxer.next_packet().unwrap() {
+                while let Some(packet) = seeking.demuxer.next_sound().unwrap() {
                     assert!(packet.start < COUNT as u64 * 5, "{what}");
                 }
             }
@@ -437,7 +454,7 @@ fn nothing_is_heard_until_the_first_edit_starts() {
     seeking.assert_found("the sound", 9_000, &decoded);
     // From where there is none yet, the first there is comes next.
     seeking.demuxer.seek(100).unwrap();
-    let packet = seeking.demuxer.next_packet().unwrap().unwrap();
+    let packet = seeking.demuxer.next_sound().unwrap().unwrap();
     assert_eq!((packet.start, packet.skip_start), (8_820, 1_000));
 }
 
@@ -495,13 +512,13 @@ fn itunes_says_it_in_its_own_way() {
 /// packet as long as `ticks` says of when it starts.
 fn by_clock(clock: u32, ticks: impl Fn(u64) -> u64) -> (Vec<u8>, Decoded) {
     let alone = decode(File::new(data("no-xing.mp3"))).unwrap();
-    let mut demuxer = media::open(Arc::new(File::new(data("no-xing.mp3")))).unwrap();
+    let mut demuxer = open_sound(Arc::new(File::new(data("no-xing.mp3")))).unwrap();
     let mut mp4 = Mp4 {
         entry: entry(b".mp3", &[]),
         clock,
         ..counting(0)
     };
-    while let Some(packet) = demuxer.next_packet().unwrap() {
+    while let Some(packet) = demuxer.next_sound().unwrap() {
         let at = mp4.samples.len() as u64;
         let len = ticks(at + 1) - ticks(at);
         mp4.samples.push((packet.data.to_vec(), len as u32));
@@ -565,17 +582,16 @@ fn of_several_tracks_the_first_that_can_be_played_is() {
         let at = start.len() + movie(0).len() + 8;
         [start.clone(), movie(at), mp4_box(b"mdat", &[&data])].concat()
     };
-    let picture = |mut track: Vec<u8>| {
-        let at = track.windows(4).position(|part| part == b"soun").unwrap();
-        track[at..at + 4].copy_from_slice(b"vide");
-        track
+    let picture = Mp4 {
+        kind: *b"vide",
+        ..mp4.clone()
     };
     let locked = Mp4 {
         entry: entry(b"enca", &[]),
         ..mp4.clone()
     };
     let others = [
-        picture(mp4.track(1, &mp4.index(0, 0))),
+        picture.track(1, &mp4.index(0, 0)),
         locked.track(2, &mp4.index(0, 0)),
     ];
     let decoded = decode(File::new(whole(&others, &mp4))).unwrap();
@@ -601,22 +617,20 @@ fn of_several_tracks_the_first_that_can_be_played_is() {
 fn other_codecs_in_it_are_as_alone() {
     // In both, a packet is what a sample is.
     let sound = |name: &str| {
-        let mut demuxer = media::open(Arc::new(File::new(data(name)))).unwrap();
+        let mut demuxer = open_sound(Arc::new(File::new(data(name)))).unwrap();
         let mut samples = Vec::new();
-        while let Some(packet) = demuxer.next_packet().unwrap() {
+        while let Some(packet) = demuxer.next_sound().unwrap() {
             samples.push(packet.data.to_vec());
         }
-        (demuxer.audio().config.clone(), samples)
+        (demuxer.sound().config.clone(), samples)
     };
     let of = |entry, clock, ticks, samples: Vec<Vec<u8>>| Mp4 {
         entry,
         samples: samples.into_iter().map(|sample| (sample, ticks)).collect(),
         clock,
         movie_clock: clock,
-        edits: Vec::new(),
-        wide: false,
         chunks: vec![5],
-        more: Vec::new(),
+        ..counting(0)
     };
 
     for name in ["stereo-opus.oga", "surround-opus.oga"] {

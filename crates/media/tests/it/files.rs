@@ -5,7 +5,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use media::{AudioDecoder, AudioTrack, DataSource, Demuxer, Error, Jumps, ReadError, Sought};
+use media::{
+    AudioDecoder, AudioPacket, AudioTrack, DataSource, Demuxer, Error, Jumps, Packet, ReadError,
+    Sought, Tracks,
+};
 
 pub(crate) fn data(name: &str) -> Vec<u8> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -109,6 +112,29 @@ impl DataSource for File {
     fn abort(&self) {}
 }
 
+pub(crate) fn open_sound(file: Arc<dyn DataSource>) -> Result<Box<dyn Demuxer>, Error> {
+    media::open(file, Tracks::Sound)
+}
+
+/// What a file has that is opened for its sound alone.
+pub(crate) trait Sound {
+    fn sound(&self) -> &AudioTrack;
+    fn next_sound(&mut self) -> Result<Option<AudioPacket>, Error>;
+}
+
+impl<T: Demuxer + ?Sized> Sound for T {
+    fn sound(&self) -> &AudioTrack {
+        self.audio().unwrap()
+    }
+
+    fn next_sound(&mut self) -> Result<Option<AudioPacket>, Error> {
+        Ok(self.next_packet()?.map(|packet| match packet {
+            Packet::Audio(packet) => packet,
+            Packet::Video(packet) => panic!("a picture at {:?}", packet.time),
+        }))
+    }
+}
+
 pub(crate) struct Decoded {
     pub(crate) track: AudioTrack,
     /// The track, with silence where nothing was decoded.
@@ -127,8 +153,8 @@ impl Decoded {
 
 /// All there is in `file`.
 pub(crate) fn decode(file: File) -> Result<Decoded, Error> {
-    let mut demuxer = media::open(Arc::new(file))?;
-    let track = demuxer.audio().clone();
+    let mut demuxer = open_sound(Arc::new(file))?;
+    let track = demuxer.sound().clone();
     let channels = usize::from(track.config.channels);
     let mut decoder = media::audio_decoder(&track.config)?;
     let mut decoded = Decoded {
@@ -138,7 +164,7 @@ pub(crate) fn decode(file: File) -> Result<Decoded, Error> {
         end: Ok(()),
     };
     loop {
-        let packet = match demuxer.next_packet() {
+        let packet = match demuxer.next_sound() {
             Ok(Some(packet)) => packet,
             Ok(None) => break,
             Err(error) => {
@@ -179,8 +205,8 @@ impl Seeking {
     }
 
     pub(crate) fn of(file: Arc<File>) -> Self {
-        let demuxer = media::open(file).unwrap();
-        let decoder = media::audio_decoder(&demuxer.audio().config).unwrap();
+        let demuxer = open_sound(file).unwrap();
+        let decoder = media::audio_decoder(&demuxer.sound().config).unwrap();
         Self {
             demuxer,
             decoder,
@@ -197,7 +223,7 @@ impl Seeking {
         let channels = usize::from(all.track.config.channels);
         let mut next = to as usize;
         while next < (to as usize + 6_000).min(all.frames()) {
-            let packet = self.demuxer.next_packet().unwrap().expect(&what);
+            let packet = self.demuxer.next_sound().unwrap().expect(&what);
             self.decoder.send(&packet).unwrap();
             while let Some(buffer) = self.decoder.receive().unwrap() {
                 let start = buffer.start as usize;
@@ -218,7 +244,7 @@ impl Seeking {
             }
         }
         // Something that is left, for the next one to be without.
-        if let Some(packet) = self.demuxer.next_packet().unwrap() {
+        if let Some(packet) = self.demuxer.next_sound().unwrap() {
             self.decoder.send(&packet).unwrap();
         }
     }

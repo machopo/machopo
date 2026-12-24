@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use media::{AudioCodec, DataSource, Demuxer, Error, Jumps, ReadError, Sought};
 
-use crate::files::{Decoded, File, Seeking, data, decode, jumps_if};
+use crate::files::{Decoded, File, Seeking, Sound, data, decode, jumps_if, open_sound};
 
 /// How many samples a frame has.
 const BLOCK: usize = 4_096;
@@ -183,7 +183,7 @@ fn any_moment_is_found() {
         for after in [COUNT as u64 + 20_000, 1 << 40, u64::MAX] {
             assert_eq!(seeking.demuxer.seek(after), Ok(Sought::Exactly), "{what}");
             let mut rest = 0;
-            while let Some(packet) = seeking.demuxer.next_packet().unwrap() {
+            while let Some(packet) = seeking.demuxer.next_sound().unwrap() {
                 assert!(packet.start < COUNT as u64);
                 rest += 1;
             }
@@ -203,7 +203,7 @@ fn any_moment_of_a_short_one_is_found() {
         let mut seeking = Seeking::new(jumps(bytes));
         for to in [0, 4_999, 0, 0, 4_096, 1] {
             seeking.assert_found(what, to, &all);
-            while seeking.demuxer.next_packet().unwrap().is_some() {}
+            while seeking.demuxer.next_sound().unwrap().is_some() {}
         }
     }
 }
@@ -246,7 +246,7 @@ impl Long {
         let mut file = jumps(bytes);
         file.jumps = can_jump;
         let source = Arc::new(Later(file, AtomicBool::new(says_len)));
-        let demuxer = media::open(Arc::clone(&source) as _).unwrap();
+        let demuxer = open_sound(Arc::clone(&source) as _).unwrap();
         Self { demuxer, source }
     }
 
@@ -255,7 +255,7 @@ impl Long {
         let file = &self.source.0;
         (*file.read.lock().unwrap(), *file.starts.lock().unwrap()) = (0, 0);
         self.demuxer.seek(to).unwrap();
-        let packet = self.demuxer.next_packet().unwrap().unwrap();
+        let packet = self.demuxer.next_sound().unwrap().unwrap();
         assert!(packet.start <= to);
         (*file.read.lock().unwrap(), *file.starts.lock().unwrap())
     }
@@ -291,7 +291,7 @@ fn it_reads_little_for_a_moment_where_it_can_jump() {
     }
     // Nor what was as it read on.
     *long.source.0.interrupted_after.lock().unwrap() = Some(0);
-    while long.demuxer.next_packet().is_ok() {}
+    while long.demuxer.next_sound().is_ok() {}
     *long.source.0.interrupted_after.lock().unwrap() = None;
     let read = long.read_for(2_900_000);
     assert!(read.0 < little && read.1 == 0, "{read:?}");
@@ -331,10 +331,10 @@ fn it_goes_on_from_where_it_is_if_it_can_not_jump() {
     let mut file = jumps(bytes);
     file.jumps = Jumps::No;
     let source = Arc::new(file);
-    let mut demuxer = media::open(Arc::clone(&source) as _).unwrap();
+    let mut demuxer = open_sound(Arc::clone(&source) as _).unwrap();
     for to in (0..COUNT as u64).step_by(20_000) {
         demuxer.seek(to).unwrap();
-        let packet = demuxer.next_packet().unwrap().unwrap();
+        let packet = demuxer.next_sound().unwrap().unwrap();
         assert!(packet.start <= to);
     }
     // Only as it was opened again for the second, which is right after the
@@ -377,7 +377,7 @@ fn one_that_is_shorter_than_it_says_ends_there() {
         let mut seeking = Seeking::new(file);
         for to in [says, says - 1, COUNT as u64 + 100_000] {
             assert_eq!(seeking.demuxer.seek(to), Ok(Sought::Exactly));
-            assert_eq!(seeking.demuxer.next_packet().unwrap(), None, "{to}");
+            assert_eq!(seeking.demuxer.next_sound().unwrap(), None, "{to}");
             seeking.assert_found("after its end", 100_000, &all);
         }
     }

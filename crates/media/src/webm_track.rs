@@ -16,7 +16,8 @@ const CODEC_PRIVATE: u32 = 0x63a2;
 const CODEC_DELAY: u32 = 0x56aa;
 const CONTENT_ENCODINGS: u32 = 0x6d80;
 
-/// The type of one that is sound.
+/// The types of those that are pictures, and sound.
+const VIDEO: u64 = 1;
 const AUDIO: u64 = 2;
 
 /// A file's sound, as its `Tracks` has it.
@@ -30,6 +31,14 @@ pub(crate) struct Track {
     pub(crate) delay: Option<u64>,
     /// None if it is Opus.
     pub(crate) vorbis: Option<Vorbis>,
+}
+
+/// Whether there is something to be seen.
+pub(crate) fn has_pictures(tracks: &[u8]) -> bool {
+    elements(tracks)
+        .filter(|(id, _)| *id == TRACK_ENTRY)
+        .filter_map(|(_, entry)| unsigned(find(entry, TRACK_TYPE)?))
+        .any(|kind| kind == VIDEO)
 }
 
 impl Track {

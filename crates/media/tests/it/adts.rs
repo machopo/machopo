@@ -5,7 +5,7 @@ use std::sync::Arc;
 use media::{AudioCodec, Error, Jumps, Sought};
 
 use crate::aac::packets;
-use crate::files::{File, Seeking, data, decode};
+use crate::files::{File, Seeking, Sound, data, decode, open_sound};
 
 /// A frame of `packet`, for a decoder that is told `specific`; with a checksum,
 /// of which nobody asks whether it is right.
@@ -35,9 +35,9 @@ pub(crate) fn chirp() -> Vec<Vec<u8>> {
 
 /// The frames of `chirp.m4a`, whose first 1,024 are what its encoder needed.
 fn checked_chirp(checked: bool) -> Vec<Vec<u8>> {
-    let mut demuxer = media::open(Arc::new(File::new(data("chirp.m4a")))).unwrap();
-    let specific = demuxer.audio().config.extra_data.clone();
-    std::iter::from_fn(|| demuxer.next_packet().unwrap())
+    let mut demuxer = open_sound(Arc::new(File::new(data("chirp.m4a")))).unwrap();
+    let specific = demuxer.sound().config.extra_data.clone();
+    std::iter::from_fn(|| demuxer.next_sound().unwrap())
         .map(|packet| frame(&specific, &packet.data, checked))
         .collect()
 }
@@ -46,8 +46,8 @@ fn checked_chirp(checked: bool) -> Vec<Vec<u8>> {
 fn it_sounds_as_it_does_in_an_mp4() {
     let there = decode(File::new(data("chirp.m4a"))).unwrap();
     let packets = |bytes| {
-        let mut demuxer = media::open(Arc::new(File::new(bytes))).unwrap();
-        let packets = std::iter::from_fn(move || demuxer.next_packet().unwrap());
+        let mut demuxer = open_sound(Arc::new(File::new(bytes))).unwrap();
+        let packets = std::iter::from_fn(move || demuxer.next_sound().unwrap());
         packets.map(|packet| packet.data).collect::<Vec<_>>()
     };
     for checked in [false, true] {
@@ -171,9 +171,9 @@ fn frames_that_are_none() {
 fn a_moment_that_wasnt_read_is_about_there() {
     let mut file = File::new(chirp().concat());
     (file.jumps, file.in_order) = (Jumps::Yes, false);
-    let mut demuxer = media::open(Arc::new(file)).unwrap();
+    let mut demuxer = open_sound(Arc::new(file)).unwrap();
     assert_eq!(demuxer.seek(90_000), Ok(Sought::About));
-    let packet = demuxer.next_packet().unwrap().unwrap();
+    let packet = demuxer.next_sound().unwrap().unwrap();
     // A second before, for the decoder.
     assert_eq!(packet.start, 90_000 - 22_050);
 }

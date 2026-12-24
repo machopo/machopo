@@ -1,5 +1,7 @@
 //! When a file's packets start.
 
+use std::time::Duration;
+
 /// How far from what a file says a packet may start, in parts of a second. A
 /// file may say it by a clock that is slower than its sound; or it says when the
 /// sound came from a microphone: Chrome's recordings are off by 12 ms now and
@@ -45,6 +47,9 @@ impl PacketTimes {
     }
 }
 
+/// How many parts of a second are microseconds.
+pub(crate) const MICROSECONDS: u32 = 1_000_000;
+
 /// `time` by a clock of `from` ticks a second, by one of `to`, to the nearest.
 pub(crate) fn scale(time: u64, to: u32, from: u32) -> u64 {
     let half = u128::from(from / 2);
@@ -53,6 +58,25 @@ pub(crate) fn scale(time: u64, to: u32, from: u32) -> u64 {
         .saturating_add(half)
         .checked_div(u128::from(from));
     u64::try_from(scaled.unwrap_or(0)).unwrap_or(u64::MAX)
+}
+
+/// `time` by a clock of `from` ticks a second, in the whole microseconds that
+/// have passed by then.
+pub(crate) fn time_of(time: u64, from: u32) -> Duration {
+    let micros = u128::from(time)
+        .saturating_mul(u128::from(MICROSECONDS))
+        .checked_div(u128::from(from));
+    Duration::from_micros(u64::try_from(micros.unwrap_or(0)).unwrap_or(u64::MAX))
+}
+
+/// The last tick that a clock of `to` a second has while one of `from` a second
+/// is at `time`.
+pub(crate) fn last_while(time: u64, to: u32, from: u32) -> u64 {
+    let until = u128::from(time)
+        .saturating_add(1)
+        .saturating_mul(u128::from(to));
+    let last = until.saturating_sub(1).checked_div(u128::from(from));
+    u64::try_from(last.unwrap_or(0)).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
@@ -84,5 +108,37 @@ mod tests {
         assert_eq!(times.follow(541, None), 541);
         assert_eq!(times.start(541, Some(u64::MAX)), 541);
         assert_eq!(times.start(u64::MAX, Some(1)), u64::MAX);
+    }
+
+    #[test]
+    fn a_time_by_another_clock() {
+        // The nearest one, the later of two.
+        for (time, scaled) in [(0, 0), (1, 0), (2, 1), (3, 1), (4, 1), (5, 2), (6, 2)] {
+            assert_eq!(scale(time, 1, 3), scaled, "{time}");
+        }
+        assert_eq!(scale(1, 1, 2), 1);
+        assert_eq!(scale(u64::MAX, 3, 3), u64::MAX);
+        assert_eq!(scale(u64::MAX, 3, 1), u64::MAX);
+        // What has passed of it.
+        let micros = |time, from| time_of(time, from).as_micros();
+        assert_eq!(
+            (micros(1, 3), micros(2, 3), micros(3, 3)),
+            (333_333, 666_666, 1_000_000)
+        );
+        assert_eq!(micros(u64::MAX, 1), u128::from(u64::MAX));
+    }
+
+    /// One of 3 ticks a second, while one of 10 is at a time that lasts a tenth.
+    #[test]
+    fn the_last_tick_while_another_clock_is_at_a_time() {
+        for (time, tick) in [(0, 0), (2, 0), (3, 1), (5, 1), (6, 2), (9, 2), (10, 3)] {
+            assert_eq!(last_while(time, 3, 10), tick, "{time}");
+        }
+        // It starts as that ends, when it is as fast or faster by a whole number.
+        for time in [0, 1, 7] {
+            assert_eq!(last_while(time, 10, 10), time);
+            assert_eq!(last_while(time, 30, 10), time * 3 + 2);
+        }
+        assert_eq!(last_while(u64::MAX, 3, 1), u64::MAX);
     }
 }

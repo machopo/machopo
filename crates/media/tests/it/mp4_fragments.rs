@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use media::{Jumps, Sought};
 
-use crate::files::{File, Seeking, decode};
+use crate::files::{File, Seeking, Sound, decode, open_sound};
 use crate::mp4::{BLOCK, Mp4, RATE, assert_counts, assert_near, counting, jumps, mp4_box, numbers};
 
 /// What a file in fragments may have or not.
@@ -260,7 +260,7 @@ fn any_moment_is_found() {
                 }
                 for after in [COUNT as u64, 1 << 40, u64::MAX] {
                     assert_eq!(seeking.demuxer.seek(after), Ok(Sought::Exactly));
-                    while let Some(packet) = seeking.demuxer.next_packet().unwrap() {
+                    while let Some(packet) = seeking.demuxer.next_sound().unwrap() {
                         assert!(packet.start < COUNT as u64, "{what}");
                     }
                 }
@@ -281,7 +281,7 @@ fn how_long_it_is_may_be_a_guess() {
         let bytes = file(&mp4, before, kind);
         let mut file = jumps(bytes);
         file.says_len = says_len;
-        media::open(Arc::new(file)).unwrap().audio().frames
+        open_sound(Arc::new(file)).unwrap().sound().frames
     };
     for kind in kinds() {
         for before in [0, 14] {
@@ -313,8 +313,8 @@ fn how_long_it_is_may_be_said() {
         ..Kind::default()
     };
     let len = |bytes| {
-        let demuxer = media::open(Arc::new(File::new(bytes))).unwrap();
-        demuxer.audio().frames.unwrap()
+        let demuxer = open_sound(Arc::new(File::new(bytes))).unwrap();
+        demuxer.sound().frames.unwrap()
     };
     let said = (COUNT as f64 / f64::from(RATE) * 1_000.0).ceil();
     let frames = (said * f64::from(RATE) / 1_000.0).ceil() as u64;
@@ -347,10 +347,10 @@ fn how_long_it_is_may_be_said() {
 fn it_says_where_the_next_packet_is() {
     for kind in kinds() {
         let bytes = file(&counting(COUNT), 14, kind);
-        let mut demuxer = media::open(Arc::new(jumps(bytes.clone()))).unwrap();
+        let mut demuxer = open_sound(Arc::new(jumps(bytes.clone()))).unwrap();
         for at in 0..COUNT.div_ceil(BLOCK) {
             let (frame, byte) = demuxer.place().unwrap();
-            let packet = demuxer.next_packet().unwrap().unwrap();
+            let packet = demuxer.next_sound().unwrap().unwrap();
             assert_eq!((frame, packet.start), ((at * BLOCK) as u64, frame));
             let from = &bytes[byte as usize..];
             let len = packet.data.len();
@@ -385,8 +385,8 @@ fn samples_of_nothing_are_not_of_any_number() {
     let trun = mp4_box(b"trun", &[&numbers(&[0, 3 << 20])]);
     bytes.extend(mp4_box(b"moof", &[&mp4_box(b"traf", &[&tfhd, &trun])]));
     // A sound is needed to open it only where that doesn't say what it is.
-    let demuxer = media::open(Arc::new(jumps(bytes))).unwrap();
-    assert_eq!(demuxer.audio().frames, Some((BLOCK as u64) << 20));
+    let demuxer = open_sound(Arc::new(jumps(bytes))).unwrap();
+    assert_eq!(demuxer.sound().frames, Some((BLOCK as u64) << 20));
 }
 
 #[test]
@@ -462,7 +462,9 @@ fn an_index_leads_to_a_moment() {
         let source = Arc::new(jumps(bytes));
         let mut seeking = Seeking::of(Arc::clone(&source));
         let before = *source.read.lock().unwrap();
-        assert!(before < 100_000, "{before}");
+        // How long it is, it guesses by two seconds if nothing says it.
+        let opened_by = if kind.others { 400_000 } else { 100_000 };
+        assert!(before < opened_by, "{kind:?}: {before}");
         seeking.assert_found("far on", COUNT as u64 * 7, &all);
         let read = *source.read.lock().unwrap() - before;
         assert!(read < most.min(len / 2), "{kind:?}: {read} of {len}");

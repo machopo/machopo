@@ -11,8 +11,9 @@ use symphonia::core::formats::{FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::units::{TimeBase, Timestamp};
 
-use crate::audio::{AudioCodec, AudioConfig, AudioTrack, Demuxer, Packet, Sought};
+use crate::audio::{AudioCodec, AudioConfig, AudioPacket, AudioTrack};
 use crate::bytes::Bytes;
+use crate::demuxer::{Demuxer, Packet, Sought};
 use crate::symphonia_decoder::codec_of;
 use crate::{DataSource, Error, Jumps, ReadError, or_malformed};
 
@@ -178,12 +179,12 @@ impl Opened {
             if self.end < self.from {
                 continue;
             }
-            return Ok(Some(Packet {
+            return Ok(Some(Packet::Audio(AudioPacket {
                 data: packet.data,
                 start,
                 skip_start,
                 skip_end: frames(packet.trim_end),
-            }));
+            })));
         }
         Ok(None)
     }
@@ -242,8 +243,8 @@ fn is_searchable(format: Format, source: &dyn DataSource) -> bool {
 }
 
 impl Demuxer for SymphoniaDemuxer {
-    fn audio(&self) -> &AudioTrack {
-        &self.opened.audio
+    fn audio(&self) -> Option<&AudioTrack> {
+        Some(&self.opened.audio)
     }
 
     fn next_packet(&mut self) -> Result<Option<Packet>, Error> {

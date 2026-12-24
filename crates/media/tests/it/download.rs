@@ -12,6 +12,7 @@ use media::{
     ReadError,
 };
 
+use crate::files::{Sound, open_sound};
 use crate::{flac, mp3_frames};
 
 const KIB: u64 = 1024;
@@ -741,11 +742,11 @@ fn a_moment_in_a_file_that_has_no_parts_after_all() {
     );
     let mut server = page.respond(0, Ranges::Yes);
     server.try_write(file[..100_000].to_vec().into()).unwrap();
-    let mut demuxer = media::open(Arc::clone(&page.download) as _).unwrap();
+    let mut demuxer = open_sound(Arc::clone(&page.download) as _).unwrap();
     let packet = std::thread::scope(|scope| {
         let packet = scope.spawn(move || {
             demuxer.seek(4_000_000).unwrap();
-            demuxer.next_packet().unwrap().unwrap()
+            demuxer.next_sound().unwrap().unwrap()
         });
         assert!(page.asked() > MIB);
         // Not much more than is before it: what is after it isn't looked at.

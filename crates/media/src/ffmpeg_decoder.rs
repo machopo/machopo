@@ -5,7 +5,7 @@ use media_ffmpeg::{
     AudioCodec as Codec, AudioDecoder as Decoder, AudioFrame, Error as FfmpegError,
 };
 
-use crate::audio::{AudioBuffer, AudioCodec, AudioConfig, AudioDecoder, Packet};
+use crate::audio::{AudioBuffer, AudioCodec, AudioConfig, AudioDecoder, AudioPacket};
 use crate::{Error, opus};
 
 pub(crate) struct FfmpegDecoder {
@@ -48,7 +48,7 @@ impl FfmpegDecoder {
     }
 
     /// `frame`, which came for `packet`, without the frames that aren't played.
-    fn played(&mut self, frame: &AudioFrame, packet: &Packet) -> Result<(), Error> {
+    fn played(&mut self, frame: &AudioFrame, packet: &AudioPacket) -> Result<(), Error> {
         let count = usize::from(self.config.channels);
         if frame.channels() != count || frame.sample_rate() != self.config.sample_rate {
             return Err(Error::Malformed);
@@ -115,7 +115,7 @@ impl AacForm {
 }
 
 impl AudioDecoder for FfmpegDecoder {
-    fn send(&mut self, packet: &Packet) -> Result<(), Error> {
+    fn send(&mut self, packet: &AudioPacket) -> Result<(), Error> {
         // It gives a frame for a packet, at once.
         let frame = self
             .decoder

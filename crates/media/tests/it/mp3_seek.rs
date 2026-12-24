@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use media::{Demuxer, Jumps, ReadError, Sought};
 
-use crate::files::{Decoded, File, Seeking, data, decode};
+use crate::files::{Decoded, File, Seeking, Sound, data, decode, open_sound};
 use crate::mp3_frames::{CD, Kind, Random};
 
 /// One of which anything may be read at any time, `come` bytes of it at once.
@@ -16,7 +16,7 @@ fn file(bytes: Vec<u8>, come: usize) -> File {
 }
 
 fn open(file: File) -> Box<dyn Demuxer> {
-    media::open(Arc::new(file)).unwrap()
+    open_sound(Arc::new(file)).unwrap()
 }
 
 /// Files of more than a second, with sound: of all their frames, some of MPEG
@@ -46,7 +46,7 @@ fn it_says_where_the_next_packet_is() {
         let mut places = Vec::new();
         loop {
             let place = demuxer.place().unwrap();
-            let Some(packet) = demuxer.next_packet().unwrap() else {
+            let Some(packet) = demuxer.next_sound().unwrap() else {
                 break;
             };
             assert_eq!(place.0, packet.start, "{name}");
@@ -64,7 +64,7 @@ fn it_says_where_the_next_packet_is() {
 fn where_it_was_before_it_finds_exactly() {
     for (name, bytes, all) in sounds() {
         let mut seeking = Seeking::new(file(bytes, 0));
-        while seeking.demuxer.next_packet().unwrap().is_some() {}
+        while seeking.demuxer.next_sound().unwrap().is_some() {}
         let frames = all.frames() as u64;
         for to in (0..frames).step_by(7_919).chain([1, frames - 1]) {
             seeking.assert_found(name, to, &all);
@@ -99,7 +99,7 @@ fn it_goes_no_further_than_what_has_come() {
             let half = bytes.len() / 2 - less;
             let mut file = file(bytes.clone(), half);
             file.fails = Some((half as u64, ReadError::Network));
-            let mut demuxer = media::open(Arc::new(file)).unwrap();
+            let mut demuxer = open_sound(Arc::new(file)).unwrap();
             assert_eq!(
                 demuxer.seek(frames - 1),
                 Ok(Sought::About),
@@ -161,7 +161,7 @@ impl Made {
 
     /// The next packet's time, and when it is played in fact.
     fn next(&self, demuxer: &mut dyn Demuxer) -> (i64, i64) {
-        let packet = demuxer.next_packet().unwrap().unwrap();
+        let packet = demuxer.next_sound().unwrap().unwrap();
         let at = self.frames.iter().position(|frame| **frame == *packet.data);
         (packet.start as i64, self.start(at.unwrap()))
     }
@@ -172,7 +172,7 @@ impl Made {
         let mut most = 0;
         for at in 1..seeks {
             let source = Arc::new(file(self.bytes.clone(), 0));
-            let mut demuxer = media::open(Arc::clone(&source) as _).unwrap();
+            let mut demuxer = open_sound(Arc::clone(&source) as _).unwrap();
             let to = self.end() * at as u64 / seeks as u64;
             assert_eq!(demuxer.seek(to), Ok(Sought::About));
             let (told, true_start) = self.next(&mut *demuxer);
@@ -230,7 +230,7 @@ fn a_guess_goes_by_what_is_known_already() {
     let made = Made::new(CD, xing, frames);
     let mut demuxer = open(file(made.bytes.clone(), 0));
     for _ in 0..3_000 {
-        demuxer.next_packet().unwrap();
+        demuxer.next_sound().unwrap();
     }
     // What is left is of one bit rate.
     for part in [6, 8, 9] {
@@ -313,7 +313,7 @@ fn one_of_no_known_length_it_goes_through() {
     let mut source = file(made.bytes.clone(), 0);
     source.says_len = false;
     let mut demuxer = open(source);
-    assert_eq!(demuxer.audio().frames, None);
+    assert_eq!(demuxer.sound().frames, None);
     assert_eq!(demuxer.seek(made.end() / 2), Ok(Sought::Exactly));
     let (told, true_start) = made.next(&mut *demuxer);
     assert_eq!(told, true_start);
@@ -329,7 +329,7 @@ fn after_the_end_there_is_nothing() {
         for after in [45_000, u64::MAX / 2, u64::MAX] {
             let mut demuxer = open(file(made.bytes.clone(), come));
             demuxer.seek(after.saturating_add(made.end())).unwrap();
-            assert_eq!(demuxer.next_packet(), Ok(None), "{after}");
+            assert_eq!(demuxer.next_sound(), Ok(None), "{after}");
             assert_eq!(demuxer.seek(0), Ok(Sought::Exactly));
             assert_eq!(made.next(&mut *demuxer), (0, 0));
         }
@@ -358,15 +358,15 @@ fn what_is_after_the_end_it_says_is_played() {
     let made = Made::new(CD, xing, frames);
     let mut demuxer = open(File::new(made.bytes.clone()));
     let added = 576 + 529;
-    assert_eq!(demuxer.audio().frames, Some(100 * 1_152 - added - 576));
-    let packets: Vec<_> = std::iter::from_fn(|| demuxer.next_packet().unwrap()).collect();
+    assert_eq!(demuxer.sound().frames, Some(100 * 1_152 - added - 576));
+    let packets: Vec<_> = std::iter::from_fn(|| demuxer.next_sound().unwrap()).collect();
     let skipped: Vec<_> = packets.iter().map(|packet| packet.skip_end).collect();
     assert_eq!(skipped[98..], [0, 576, 0, 0, 0]);
     assert_eq!(packets[102].start, 102 * 1_152 - added);
 
     // The same once more.
     assert_eq!(demuxer.seek(0), Ok(Sought::Exactly));
-    let again: Vec<_> = std::iter::from_fn(|| demuxer.next_packet().unwrap()).collect();
+    let again: Vec<_> = std::iter::from_fn(|| demuxer.next_sound().unwrap()).collect();
     assert!(again == packets);
 }
 
@@ -377,8 +377,8 @@ fn a_short_one_is_as_long_as_the_frames_it_has_all_of() {
         let bytes = made.bytes[..made.bytes.len() - cut].to_vec();
         let count = if cut == 0 { 10 } else { 9 };
         let mut demuxer = open(File::new(bytes));
-        assert_eq!(demuxer.audio().frames, Some(count * 1_152), "{cut}");
-        let packets = std::iter::from_fn(|| demuxer.next_packet().unwrap());
+        assert_eq!(demuxer.sound().frames, Some(count * 1_152), "{cut}");
+        let packets = std::iter::from_fn(|| demuxer.next_sound().unwrap());
         assert_eq!(packets.count() as u64, count, "{cut}");
     }
 }
@@ -403,7 +403,7 @@ fn the_first_frame_is_near_the_start() {
     let frames = CD.stream(&mut Random(14), 20, |_| 9).concat();
     for (before, is_one) in [(60_000, true), (70_000, false)] {
         let bytes = [vec![0; before], frames.clone()].concat();
-        let opened = media::open(Arc::new(File::new(bytes)));
+        let opened = open_sound(Arc::new(File::new(bytes)));
         assert_eq!(opened.is_ok(), is_one, "{before}");
     }
 }
@@ -424,8 +424,8 @@ fn what_the_first_frame_says_and_what_only_looks_like_it() {
     let made = Made::new(checked, xing, frames);
     let mut demuxer = open(File::new(made.bytes.clone()));
     let added = 576 + 529;
-    assert_eq!(demuxer.audio().frames, Some(100 * 1_152 - added - 576));
-    let packets = std::iter::from_fn(|| demuxer.next_packet().unwrap());
+    assert_eq!(demuxer.sound().frames, Some(100 * 1_152 - added - 576));
+    let packets = std::iter::from_fn(|| demuxer.next_sound().unwrap());
     assert_eq!(packets.count(), 100);
 }
 
@@ -456,7 +456,7 @@ fn what_is_no_frame_is_passed_over() {
     for at in 0..120 {
         assert_eq!(made.next(&mut *demuxer), (made.start(at), made.start(at)));
     }
-    assert_eq!(demuxer.next_packet(), Ok(None));
+    assert_eq!(demuxer.next_sound(), Ok(None));
 }
 
 #[test]
@@ -465,7 +465,7 @@ fn a_count_of_none_is_no_count() {
     let mut xing = CD.xing(&frames, false, None);
     xing[44..48].fill(0);
     let made = Made::new(CD, xing, frames);
-    let told = open(File::new(made.bytes.clone())).audio().frames.unwrap();
+    let told = open(File::new(made.bytes.clone())).sound().frames.unwrap();
     assert!(told.abs_diff(made.end()) <= 1_152, "{told}");
 }
 
@@ -484,9 +484,9 @@ fn a_look_ahead_for_the_length_reads_the_file_in_order() {
         bytes,
     };
     let mut demuxer = open(File::new(made.bytes.clone()));
-    assert_eq!(demuxer.audio().frames, Some(made.end()));
+    assert_eq!(demuxer.sound().frames, Some(made.end()));
     for at in 0..15 {
         assert_eq!(made.next(&mut *demuxer).0, made.start(at));
     }
-    assert_eq!(demuxer.next_packet(), Ok(None));
+    assert_eq!(demuxer.next_sound(), Ok(None));
 }

@@ -14,11 +14,11 @@ use base::numerics::{clamp_ceil, clamp_floor};
 use ipc::TimeTicks;
 use protocol::audio::{AudioFormat, StopReason};
 
-use crate::audio::Sought;
 use crate::audio_clock::{AudioClock, AudioTimeline, duration_of, frames};
 use crate::audio_renderer_algorithm::AudioRendererAlgorithm;
 use crate::audio_sink::{AudioEvent, AudioSink, AudioSinkFactory, AudioSource, Rendered};
 use crate::decoded_audio::DecodedAudio;
+use crate::demuxer::{Sought, Tracks};
 use crate::file_cache::BLOCK;
 use crate::track_reader::{Read, Track, TrackReader};
 use crate::{DataSource, Error, MediaThreads};
@@ -778,11 +778,12 @@ impl Shared {
                 Next::Read => {}
                 Next::Measure => {
                     drop(state);
-                    let demuxer = crate::open(Arc::clone(&self.source));
+                    let demuxer = crate::open(Arc::clone(&self.source), Tracks::Sound);
                     state = self.lock();
                     // It may have been interrupted.
                     state.measured = !state.elsewhere;
-                    if let Some(frames) = demuxer.ok().and_then(|new| new.audio().frames) {
+                    let frames = demuxer.ok().and_then(|new| new.audio()?.frames);
+                    if let Some(frames) = frames {
                         self.has_frames(&mut state, frames);
                     }
                     continue;
@@ -859,9 +860,9 @@ impl Shared {
                     self.open_sink(state);
                 }
             }
-            Ok(Read::Sought(sought, track)) => {
+            Ok(Read::Sought(sought, frames)) => {
                 state.about = sought == Sought::About;
-                if let Some(frames) = track.frames {
+                if let Some(frames) = frames {
                     self.has_frames(state, frames);
                 }
             }

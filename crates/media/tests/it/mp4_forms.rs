@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use media::{AudioConfig, Error};
 
-use crate::files::{File, Seeking, data, decode};
+use crate::files::{File, Seeking, Sound, data, decode, open_sound};
 use crate::flac;
 use crate::mp4::{
     BLOCK, Index, Mp4, RATE, assert_counts, assert_near, counting, entry, esds, jumps, mp4_box,
@@ -16,24 +16,24 @@ const COUNT: usize = 60_500;
 /// What a file says its sound is, and each packet: from which frame on, how
 /// much of it isn't played, and what is in it.
 fn packets(file: File) -> (AudioConfig, Vec<(u64, u32, Vec<u8>)>) {
-    let mut demuxer = media::open(Arc::new(file)).unwrap();
+    let mut demuxer = open_sound(Arc::new(file)).unwrap();
     let mut packets = Vec::new();
-    while let Some(packet) = demuxer.next_packet().unwrap() {
+    while let Some(packet) = demuxer.next_sound().unwrap() {
         let left_out = packet.skip_start + packet.skip_end;
         packets.push((packet.start, left_out, packet.data.to_vec()));
     }
-    (demuxer.audio().config.clone(), packets)
+    (demuxer.sound().config.clone(), packets)
 }
 
 /// Where the box `name` is in `bytes`: the first one.
-fn place(bytes: &[u8], name: &[u8; 4]) -> std::ops::Range<usize> {
+pub(crate) fn place(bytes: &[u8], name: &[u8; 4]) -> std::ops::Range<usize> {
     let at = bytes.windows(4).position(|part| part == name).unwrap() - 4;
     let len = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
     at..at + len as usize
 }
 
 /// `stbl` with `other` for the box `name`.
-fn replaced(mut stbl: Vec<u8>, name: &[u8; 4], other: &[u8]) -> Vec<u8> {
+pub(crate) fn replaced(mut stbl: Vec<u8>, name: &[u8; 4], other: &[u8]) -> Vec<u8> {
     let place = place(&stbl, name);
     stbl.splice(place, other.iter().copied());
     stbl
@@ -130,11 +130,11 @@ fn samples_of_a_few_bytes() {
         let other = mp4_box(b"stz2", &[&head, &sizes]);
         let file = mp4.with_index(Index::First, 0, |stbl| replaced(stbl, b"stsz", &other));
         assert_eq!(packets(File::new(file.clone())).1, expected, "{bits}");
-        let mut demuxer = media::open(Arc::new(jumps(file))).unwrap();
+        let mut demuxer = open_sound(Arc::new(jumps(file))).unwrap();
         for to in [40_000, 30_500, 17_000] {
             demuxer.seek(to + u64::from(RATE)).unwrap();
             // Not one of those without anything.
-            let packet = demuxer.next_packet().unwrap().unwrap();
+            let packet = demuxer.next_sound().unwrap().unwrap();
             let at = (to / BLOCK as u64) as u8;
             assert_eq!((packet.start, packet.data[0]), (to / 1_000 * 1_000, at));
         }
@@ -210,7 +210,7 @@ fn an_edit_is_as_long_as_the_clock_can_say() {
 fn a_seek_is_not_far_from_there() {
     let mut mp4 = counting(COUNT * 5);
     mp4.chunks = vec![7, 7, 2];
-    let mut demuxer = media::open(Arc::new(jumps(mp4.file(Index::First, 0)))).unwrap();
+    let mut demuxer = open_sound(Arc::new(jumps(mp4.file(Index::First, 0)))).unwrap();
     for to in [250_000, 60_000, 299_999, 100_000, 99_999] {
         assert_near(&mut *demuxer, to);
     }
@@ -222,10 +222,10 @@ fn it_says_where_the_next_packet_is() {
     let mut mp4 = counting(COUNT);
     mp4.edits = vec![(1_000, 0), (300, 0)];
     let bytes = mp4.file(Index::First, 9);
-    let mut demuxer = media::open(Arc::new(jumps(bytes.clone()))).unwrap();
+    let mut demuxer = open_sound(Arc::new(jumps(bytes.clone()))).unwrap();
     let mut places = Vec::new();
     while let Some((frame, byte)) = demuxer.place() {
-        let Some(packet) = demuxer.next_packet().unwrap() else {
+        let Some(packet) = demuxer.next_sound().unwrap() else {
             break;
         };
         places.push(frame);
@@ -336,7 +336,7 @@ fn what_no_decoder_takes_is_none() {
     ] {
         let mut mp4 = mp4.clone();
         mp4.entry = entry;
-        let opened = media::open(Arc::new(File::new(mp4.file(Index::First, 0))));
+        let opened = open_sound(Arc::new(File::new(mp4.file(Index::First, 0))));
         let opened = opened.map(|_| ()).err();
         assert_eq!(opened, (!plays).then_some(Error::NotSupported), "{what}");
     }
@@ -344,7 +344,7 @@ fn what_no_decoder_takes_is_none() {
     let mut other = mp4.clone();
     let at = place(&other.entry, b"dfLa").start + 12;
     other.entry[at] = 4;
-    let result = media::open(Arc::new(File::new(other.file(Index::First, 0))));
+    let result = open_sound(Arc::new(File::new(other.file(Index::First, 0))));
     assert_eq!(result.map(|_| ()).err(), Some(Error::NotSupported));
 }
 
@@ -385,7 +385,7 @@ fn what_the_sound_is_a_later_packet_may_say() {
         broken[at..at + len].fill(0xff);
     }
     let mut seeking = Seeking::new(jumps(broken));
-    assert_eq!(seeking.demuxer.audio(), &all.track);
+    assert_eq!(seeking.demuxer.sound(), &all.track);
     seeking.apart = 0.001;
     seeking.assert_found("after them", 60_000, &all);
 }

@@ -3,40 +3,56 @@
 //! Such a file has an index. Either that is of all of the file, at its start or
 //! at its end; or the file comes in fragments, and each has its own.
 
+use std::collections::VecDeque;
+use std::time::Duration;
+
 use protocol::audio::MAX_CHANNELS;
 
-use crate::audio::{AudioCodec, AudioConfig, AudioTrack, Demuxer, Packet, Sought};
+use crate::audio::{AudioCodec, AudioConfig, AudioPacket, AudioTrack};
 use crate::bytes::Bytes;
+use crate::demuxer::{Demuxer, Packet, Sought, Tracks};
 use crate::ffmpeg_decoder::AacForm;
-use crate::fields::Fields;
 use crate::mp3_frame::FrameHeader;
 use crate::mp4_box::BoxHeader;
-use crate::mp4_samples::{Cursor, Defaults, Fragment, Sample, SampleTable};
-use crate::mp4_track::{Description, Edit, Track};
-use crate::packet_times::{PacketTimes, scale};
-use crate::places::{Place, Places};
+use crate::mp4_samples::Sample;
+use crate::mp4_track::{Description, Edit, Movie, Track};
+use crate::mp4_walk::{Mp4File, Step, Walk};
+use crate::packet_times::{MICROSECONDS, PacketTimes, last_while, scale, time_of};
+use crate::video::{VideoConfig, VideoPacket};
 use crate::{Error, ReadError, opus};
+
+/// How far apart in time what two tracks have next may be, in microseconds, for
+/// it to be read in the file's order, which is to go through the file once. If it
+/// is further, what is played first is, wherever it is. (So does FFmpeg's
+/// `mov_find_next_sample`.)
+const MOST_APART: u64 = 1_000_000;
 
 /// How many samples are looked at for what they are decoded to, if the first
 /// ones are broken.
 const LOOKED_AT: usize = 8;
 
+/// How many bytes of pictures may come before the first sound. It isn't looked
+/// for any further then.
+const MOST_BEFORE_SOUND: usize = 150 * 1024 * 1024;
+
 pub(crate) struct Mp4Demuxer {
-    samples: Samples,
-    audio: AudioTrack,
-    timescale: u32,
-    times: PacketTimes,
-    /// How many frames each packet has, if they all have as many and may be of
-    /// more than their time: what is after the sound is in the last one.
-    packet: Option<u32>,
-    edits: Vec<Edit>,
-    /// The one it is in.
-    edit: usize,
+    file: Mp4File,
+    sound: Option<Sound>,
+    pictures: Option<Pictures>,
+    video_len: Option<Duration>,
+    /// Pictures that came before the first sound, which was needed to know what
+    /// the sound is: they are next.
+    read: VecDeque<VideoPacket>,
+}
+
+enum Turn {
+    Sound,
+    Pictures,
 }
 
 impl Mp4Demuxer {
     /// Of the file that `bytes` has from `start` on.
-    pub(crate) fn open(mut bytes: Bytes, start: u64) -> Result<Self, Error> {
+    pub(crate) fn open(mut bytes: Bytes, start: u64, tracks: Tracks) -> Result<Self, Error> {
         let mut position = start;
         let moov = loop {
             let header = BoxHeader::at(&mut bytes, position)
@@ -47,67 +63,245 @@ impl Mp4Demuxer {
             }
             position = header.end.ok_or(Error::NotSupported)?;
         };
-        let track = Track::read(&moov.read(&mut bytes)?).ok_or(Error::NotSupported)?;
-        let start = track.edits.first().map_or(0, |edit| edit.media.start);
-        let after = track.table.len();
-        let mut samples = Samples {
-            bytes,
-            table: track.table,
-            cursor: Cursor::default(),
-            fragments: track.fragments.zip(moov.end).map(|(defaults, end)| {
-                let first = Place {
-                    tick: after,
-                    byte: end,
-                };
-                Fragments {
-                    track: track.id,
-                    timescale: track.timescale,
-                    defaults,
-                    start: first.byte,
-                    places: Places::new(first),
-                    next: first,
-                    fragment: Fragment::default(),
-                    from: end,
-                    at: 0,
-                    said: None,
-                }
-            }),
-        };
-        let form = Form::of(&track.description, &mut samples, start)?;
-        let mut demuxer = Self {
-            samples,
-            audio: AudioTrack {
-                config: AudioConfig {
-                    codec: track.description.codec,
-                    sample_rate: form.sample_rate,
-                    channels: form.channels,
-                    extra_data: track.description.extra_data,
-                },
-                frames: None,
-            },
-            timescale: track.timescale,
-            times: PacketTimes::new(form.sample_rate),
-            packet: form.packet,
-            edits: track.edits,
-            edit: 0,
-        };
-        if let Some(edit) = demuxer.edits.last() {
-            demuxer.audio.frames = match (edit.media.end, track.len) {
-                (u64::MAX, Some(len)) => Some(demuxer.frames(len)),
-                (u64::MAX, None) => {
-                    let end = demuxer.samples.guess_end().map_err(Error::Read)?;
-                    end.map(|end| demuxer.played_at(edit, demuxer.frames(end)))
-                }
-                (end, _) => Some(demuxer.played_at(edit, demuxer.frames(end))),
+        let boxes = moov.read(&mut bytes)?;
+        let movie = Movie::read(&boxes).ok_or(Error::NotSupported)?;
+
+        // Both are known to the file before it is read for either.
+        let mut file = Mp4File::new(bytes, moov.end);
+        let sound = movie.sound();
+        let sound = sound.map(|(track, description)| (Walk::new(track, &mut file), description));
+        let (mut pictures, mut video_len) = (None, None);
+        if let Some((track, config)) = movie.pictures() {
+            let clock = track.timescale;
+            let len = |track: &Track, end| {
+                let ticks = track.played(end, |ticks| ticks)?;
+                Some(time_of(ticks, clock))
             };
+            video_len = len(&track, None);
+            if tracks == Tracks::SoundAndPictures {
+                let config = config.ok_or(Error::NotSupported)?;
+                let mut walk = Walk::new(track, &mut file);
+                if video_len.is_none() {
+                    let end = walk.guess_end(&mut file).map_err(Error::Read)?;
+                    video_len = len(&walk.track, end);
+                }
+                walk.seek_key(0, 0, &mut file).map_err(Error::Read)?;
+                pictures = Some(Pictures {
+                    walk,
+                    config,
+                    key: None,
+                });
+            }
         }
-        demuxer.go_to(0, 0).map_err(Error::Read)?;
+        let mut demuxer = Self {
+            file,
+            sound: None,
+            pictures,
+            video_len,
+            read: VecDeque::new(),
+        };
+        if let Some((walk, description)) = sound {
+            demuxer.sound = demuxer.open_sound(walk, description)?;
+        }
+        if demuxer.sound.is_none() && demuxer.pictures.is_none() {
+            return Err(Error::NotSupported);
+        }
         Ok(demuxer)
     }
 
+    /// The sound that `walk` goes through; none if it isn't known what it is
+    /// decoded to.
+    fn open_sound(
+        &mut self,
+        mut walk: Walk,
+        description: Description,
+    ) -> Result<Option<Sound>, Error> {
+        // One guess is enough for a file.
+        let is_known = self.pictures.is_some() || walk.track.played(None, |ticks| ticks).is_some();
+        let end = if is_known {
+            None
+        } else {
+            walk.guess_end(&mut self.file).map_err(Error::Read)?
+        };
+        walk.seek(0, 0, &mut self.file).map_err(Error::Read)?;
+        let form = match description.form {
+            Some((sample_rate, channels)) => Some(Form {
+                sample_rate,
+                channels,
+                packet: None,
+            }),
+            None => self
+                .look_for_form(&mut walk, &description)
+                .map_err(Error::Read)?,
+        };
+        let is_one =
+            |form: &Form| form.sample_rate != 0 && (1..=MAX_CHANNELS).contains(&form.channels);
+        let Some(form) = form.filter(is_one) else {
+            return Ok(None);
+        };
+        let mut sound = Sound {
+            walk,
+            track: AudioTrack {
+                config: AudioConfig {
+                    codec: description.codec,
+                    sample_rate: form.sample_rate,
+                    channels: form.channels,
+                    extra_data: description.extra_data,
+                },
+                frames: None,
+            },
+            times: PacketTimes::new(form.sample_rate),
+            packet: form.packet,
+        };
+        let frames = |ticks| sound.frames(ticks);
+        sound.track.frames = sound.walk.track.played(end, frames);
+        Ok(Some(sound))
+    }
+
+    /// Reads on to the first sample of `sound` that says what it is decoded to.
+    fn look_for_form(
+        &mut self,
+        sound: &mut Walk,
+        description: &Description,
+    ) -> Result<Option<Form>, ReadError> {
+        let (mut looked_at, mut before) = (0, 0_usize);
+        while looked_at < LOOKED_AT && before <= MOST_BEFORE_SOUND {
+            match (self.turn(Some(sound)), &mut self.pictures) {
+                (Some(Turn::Pictures), Some(pictures)) => {
+                    if let Some(packet) = pictures.step(&mut self.file, Some(sound))? {
+                        before = before.saturating_add(packet.data.len());
+                        self.read.push_back(packet);
+                    }
+                }
+                _ => {
+                    let Some(sample) = sound.sample() else {
+                        if sound.read(&mut self.file)? {
+                            continue;
+                        }
+                        break;
+                    };
+                    let Some(data) = self.file.data(&sample)? else {
+                        break;
+                    };
+                    let form = Form::of(description, &data);
+                    if form.is_some() {
+                        return Ok(form);
+                    }
+                    // No decoder makes anything of it either.
+                    sound.next();
+                    looked_at = looked_at.saturating_add(1);
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Which goes on, `sound` or the pictures; none if there is no more.
+    fn turn(&self, sound: Option<&Walk>) -> Option<Turn> {
+        let pictures = self.pictures.as_ref().map(|pictures| &pictures.walk);
+        let sound = sound.and_then(Walk::ahead);
+        let pictures = pictures.and_then(Walk::ahead);
+        let is_sound = match (sound, pictures) {
+            (Some(sound), Some(pictures)) => {
+                let apart = sound.time.abs_diff(pictures.time);
+                if apart > MOST_APART && self.file.can_jump() {
+                    sound.time < pictures.time
+                } else {
+                    sound.byte < pictures.byte
+                }
+            }
+            (None, None) => return None,
+            (sound, _) => sound.is_some(),
+        };
+        Some(if is_sound {
+            Turn::Sound
+        } else {
+            Turn::Pictures
+        })
+    }
+}
+
+impl Demuxer for Mp4Demuxer {
+    fn audio(&self) -> Option<&AudioTrack> {
+        self.sound.as_ref().map(|sound| &sound.track)
+    }
+
+    fn video(&self) -> Option<&VideoConfig> {
+        self.pictures.as_ref().map(|pictures| &pictures.config)
+    }
+
+    fn video_len(&self) -> Option<Duration> {
+        self.video_len
+    }
+
+    fn next_packet(&mut self) -> Result<Option<Packet>, Error> {
+        if let Some(packet) = self.read.pop_front() {
+            return Ok(Some(Packet::Video(packet)));
+        }
+        loop {
+            let turn = self.turn(self.sound.as_ref().map(|sound| &sound.walk));
+            let packet = match (turn, &mut self.sound, &mut self.pictures) {
+                (Some(Turn::Sound), Some(sound), _) => {
+                    let packet = sound.step(&mut self.file).map_err(Error::Read)?;
+                    packet.map(Packet::Audio)
+                }
+                (Some(Turn::Pictures), sound, Some(pictures)) => {
+                    let sound = sound.as_ref().map(|sound| &sound.walk);
+                    let packet = pictures.step(&mut self.file, sound);
+                    packet.map_err(Error::Read)?.map(Packet::Video)
+                }
+                _ => return Ok(None),
+            };
+            if packet.is_some() {
+                return Ok(packet);
+            }
+        }
+    }
+
+    fn seek(&mut self, to: u64) -> Result<Sought, Error> {
+        let rate = self.rate();
+        self.read.clear();
+        if let Some(pictures) = &mut self.pictures {
+            let tick = last_while(to, pictures.walk.track.timescale, rate);
+            let (edit, since) = pictures.walk.edit_at(tick);
+            let sought = pictures.walk.seek_key(edit, since, &mut self.file);
+            sought.map_err(Error::Read)?;
+        }
+        if let Some(sound) = &mut self.sound {
+            let tick = scale(to, sound.walk.track.timescale, rate);
+            let (edit, since) = sound.walk.edit_at(tick);
+            let sought = sound.go_to(edit, since, &mut self.file);
+            sought.map_err(Error::Read)?;
+        }
+        Ok(Sought::Exactly)
+    }
+
+    fn place(&self) -> Option<(u64, u64)> {
+        if let Some(pictures) = &self.pictures {
+            let (time, byte) = pictures.key?;
+            return Some((scale(time, self.rate(), MICROSECONDS), byte));
+        }
+        let sound = self.sound.as_ref()?;
+        let place = sound.walk.place()?;
+        let edit = sound.walk.edit()?;
+        Some((sound.played_at(edit, sound.frames(place.tick)), place.byte))
+    }
+}
+
+struct Sound {
+    walk: Walk,
+    track: AudioTrack,
+    times: PacketTimes,
+    /// How many frames each packet has, if they all have as many and may be of
+    /// more than their time: what is after the sound is in the last one.
+    packet: Option<u32>,
+}
+
+impl Sound {
     /// How many frames so many ticks are.
     fn frames(&self, ticks: u64) -> u64 {
-        scale(ticks, self.audio.config.sample_rate, self.timescale)
+        let clock = self.walk.track.timescale;
+        scale(ticks, self.track.config.sample_rate, clock)
     }
 
     /// The track's frame that `frame` of the media is, if `edit` has it, or else
@@ -117,28 +311,10 @@ impl Mp4Demuxer {
         self.frames(edit.at).saturating_add(since)
     }
 
-    /// What is next is a second before `frames` after the start of `edit`. That
-    /// is more than any codec needs: the bytes of a frame of MP3 may be in those
-    /// before it, AAC has what its upper half is made of only now and then.
-    fn go_to(&mut self, edit: usize, frames: u64) -> Result<(), ReadError> {
-        self.edit = edit;
-        self.times.reset();
-        let Some(edit) = self.edits.get(edit) else {
-            return Ok(());
-        };
-        let rate = self.audio.config.sample_rate;
-        let tick = edit
-            .media
-            .start
-            .saturating_add(scale(frames, self.timescale, rate))
-            .saturating_sub(u64::from(self.timescale));
-        self.samples.seek(tick)
-    }
-
     /// How many frames `sample` is decoded to, which may be more than it plays
     /// for.
     fn len(&self, sample: Sample, data: &[u8]) -> Option<u64> {
-        if self.audio.config.codec == AudioCodec::Opus {
+        if self.track.config.codec == AudioCodec::Opus {
             return opus::frames(data).map(u64::from);
         }
         let end = sample.start.saturating_add(u64::from(sample.ticks));
@@ -146,71 +322,96 @@ impl Mp4Demuxer {
         Some(self.packet.map_or(said, u64::from))
     }
 
-    /// The one of `len` frames that starts at `start` of the media.
-    fn packet(&self, edit: &Edit, start: u64, len: Option<u64>, data: Box<[u8]>) -> Packet {
-        let before = self.frames(edit.media.start).saturating_sub(start);
-        let end = start.saturating_add(len.unwrap_or(0));
-        let after = end.saturating_sub(self.frames(edit.media.end));
-        let short = |frames| u32::try_from(frames).unwrap_or(u32::MAX);
-        Packet {
-            data,
-            start: self.played_at(edit, start),
-            skip_start: short(before),
-            skip_end: short(after),
+    /// See [`Walk::seek`].
+    fn go_to(&mut self, edit: usize, since: u64, file: &mut Mp4File) -> Result<(), ReadError> {
+        self.times.reset();
+        self.walk.seek(edit, since, file)
+    }
+
+    /// Goes on by a step, of which there may come a packet.
+    fn step(&mut self, file: &mut Mp4File) -> Result<Option<AudioPacket>, ReadError> {
+        let (sample, data) = match self.walk.step(file)? {
+            Step::Sample(sample, data) => (sample, data),
+            Step::Nothing => return Ok(None),
+            Step::EditEnds => {
+                self.go_to(self.walk.next_edit(), 0, file)?;
+                return Ok(None);
+            }
+        };
+        if data.is_empty() {
+            // It is known to be missing.
+            self.times.reset();
+            return Ok(None);
         }
+        let len = self.len(sample, &data);
+        let said = self.frames(sample.shown());
+        let start = self.times.start(said, len);
+        Ok(self.walk.edit().map(|edit| {
+            let before = self.frames(edit.media.start).saturating_sub(start);
+            let end = start.saturating_add(len.unwrap_or(0));
+            let after = end.saturating_sub(self.frames(edit.media.end));
+            let short = |frames| u32::try_from(frames).unwrap_or(u32::MAX);
+            AudioPacket {
+                data,
+                start: self.played_at(edit, start),
+                skip_start: short(before),
+                skip_end: short(after),
+            }
+        }))
     }
 }
 
-impl Demuxer for Mp4Demuxer {
-    fn audio(&self) -> &AudioTrack {
-        &self.audio
-    }
+struct Pictures {
+    walk: Walk,
+    config: VideoConfig,
+    /// Of the last one that was read that is made from no other: from when on, in
+    /// microseconds, all that is played is after which byte of the file.
+    key: Option<(u64, u64)>,
+}
 
-    fn next_packet(&mut self) -> Result<Option<Packet>, Error> {
-        loop {
-            let Some(edit) = self.edits.get(self.edit) else {
-                return Ok(None);
-            };
-            let sample = self.samples.next().map_err(Error::Read)?;
-            let Some(sample) = sample.filter(|sample| sample.start < edit.media.end) else {
-                self.go_to(self.edit.saturating_add(1), 0)
-                    .map_err(Error::Read)?;
-                continue;
-            };
-            let size = usize::try_from(sample.size).unwrap_or(usize::MAX);
-            let data = self.samples.bytes.at(sample.byte, size);
-            let data = data.map_err(Error::Read)?;
-            if data.len() < size {
+impl Pictures {
+    /// See [`Sound::step`]. `sound` is the sound that they go with.
+    fn step(
+        &mut self,
+        file: &mut Mp4File,
+        sound: Option<&Walk>,
+    ) -> Result<Option<VideoPacket>, ReadError> {
+        let (sample, data) = match self.walk.step(file)? {
+            Step::Sample(sample, data) => (sample, data),
+            Step::Nothing => return Ok(None),
+            Step::EditEnds => {
+                self.walk.seek_key(self.walk.next_edit(), 0, file)?;
                 return Ok(None);
             }
-            if data.is_empty() {
-                // It is known to be missing.
-                self.times.reset();
-                continue;
-            }
-            let data: Box<[u8]> = data.into();
-            let len = self.len(sample, &data);
-            let said = self.frames(sample.start);
-            let start = self.times.start(said, len);
-            return Ok(Some(self.packet(edit, start, len, data)));
+        };
+        let Some(edit) = self.walk.edit().filter(|_| !data.is_empty()) else {
+            return Ok(None);
+        };
+        let start = sample.shown();
+        let end = start.saturating_add(u64::from(sample.ticks));
+        let time = |tick: u64| {
+            let tick = tick.min(edit.media.end);
+            let since = tick.saturating_sub(edit.media.start);
+            time_of(edit.at.saturating_add(since), self.walk.track.timescale)
+        };
+        let (from, to) = (time(start), time(end));
+        // One that is there already as the edit starts is seen, too.
+        let is_shown =
+            start < edit.media.end && end.max(start.saturating_add(1)) > edit.media.start;
+        if sample.is_key {
+            // Sound that goes with it may have come before it, or be before it in
+            // the file and come later.
+            let shown = u64::try_from(from.as_micros()).unwrap_or(u64::MAX);
+            let sound = sound.and_then(|sound| Some((sound.ahead()?.time, sound.place()?.byte)));
+            let (next, byte) = sound.unwrap_or((shown, sample.from));
+            self.key = Some((shown.max(next), sample.from.min(byte)));
         }
-    }
-
-    fn seek(&mut self, to: u64) -> Result<Sought, Error> {
-        let after = self
-            .edits
-            .partition_point(|edit| self.frames(edit.at) <= to);
-        let edit = after.saturating_sub(1);
-        let at = self.edits.get(edit).map_or(0, |edit| self.frames(edit.at));
-        self.go_to(edit, to.saturating_sub(at))
-            .map_err(Error::Read)?;
-        Ok(Sought::Exactly)
-    }
-
-    fn place(&self) -> Option<(u64, u64)> {
-        let place = self.samples.place()?;
-        let edit = self.edits.get(self.edit)?;
-        Some((self.played_at(edit, self.frames(place.tick)), place.byte))
+        Ok(Some(VideoPacket {
+            data,
+            time: is_shown.then_some(from),
+            duration: to.saturating_sub(from),
+            is_key: sample.is_key,
+        }))
     }
 }
 
@@ -224,244 +425,21 @@ struct Form {
 }
 
 impl Form {
-    /// Of `samples`, those from `start` on if there is no other way to know.
-    fn of(description: &Description, samples: &mut Samples, start: u64) -> Result<Self, Error> {
-        let form = if let Some((sample_rate, channels)) = description.form {
-            Some(Self {
-                sample_rate,
-                channels,
-                packet: None,
-            })
-        } else {
-            samples.seek(start).map_err(Error::Read)?;
-            let mut form = None;
-            for _ in 0..LOOKED_AT {
-                let Some(sample) = samples.next().map_err(Error::Read)? else {
-                    break;
-                };
-                let size = usize::try_from(sample.size).unwrap_or(usize::MAX);
-                let data = samples.bytes.at(sample.byte, size).map_err(Error::Read)?;
-                form = if description.codec == AudioCodec::Aac {
-                    AacForm::of(&description.extra_data, data).map(|form| Self {
-                        sample_rate: form.sample_rate,
-                        channels: form.channels,
-                        packet: Some(form.frames),
-                    })
-                } else {
-                    FrameHeader::parse(data).map(|header| Self {
-                        sample_rate: header.sample_rate,
-                        channels: header.channels,
-                        packet: u32::try_from(header.frames()).ok(),
-                    })
-                };
-                if form.is_some() {
-                    break;
-                }
-            }
-            form
-        };
-        form.filter(|form| form.sample_rate != 0 && (1..=MAX_CHANNELS).contains(&form.channels))
-            .ok_or(Error::NotSupported)
-    }
-}
-
-/// A track's samples, in the file's index and in its fragments.
-struct Samples {
-    bytes: Bytes,
-    table: SampleTable,
-    cursor: Cursor,
-    fragments: Option<Fragments>,
-}
-
-struct Fragments {
-    track: u32,
-    timescale: u32,
-    defaults: Defaults,
-    /// Where all of the sound starts.
-    start: u64,
-    /// Where one starts, of those that were come by, and of others as the file
-    /// says, which may be off a little. The first one always.
-    places: Places,
-    /// What comes after `fragment`.
-    next: Place,
-    /// The one it is in, where that starts, and which of its samples is next.
-    fragment: Fragment,
-    from: u64,
-    at: usize,
-    /// The part of the file that the file itself says the length of.
-    said: Option<(Place, Place)>,
-}
-
-impl Samples {
-    /// The next one is the one that plays at `tick`; if there is none, about the
-    /// last.
-    fn seek(&mut self, tick: u64) -> Result<(), ReadError> {
-        self.cursor = self.table.find(tick);
-        let Some(fragments) = &mut self.fragments else {
-            return Ok(());
-        };
-        for back in 0..2 {
-            fragments.next = fragments.places.before(tick, back);
-            fragments.fragment = Fragment::default();
-            while tick >= fragments.next.tick && fragments.read(&mut self.bytes)? {}
-            let first = fragments.fragment.samples.first();
-            if first.is_none_or(|first| first.start <= tick) {
-                break;
-            }
-            // What the file says is where the picture starts: the sound that
-            // goes with it may be in the part before that.
-        }
-        let samples = &fragments.fragment.samples;
-        let after = samples.partition_point(|sample| sample.start <= tick);
-        fragments.at = after.saturating_sub(1);
-        Ok(())
-    }
-
-    fn next(&mut self) -> Result<Option<Sample>, ReadError> {
-        if let Some(sample) = self.table.next(&mut self.cursor) {
-            return Ok(Some(sample));
-        }
-        let Some(fragments) = &mut self.fragments else {
-            return Ok(None);
-        };
-        loop {
-            if let Some(sample) = fragments.fragment.samples.get(fragments.at) {
-                fragments.at = fragments.at.saturating_add(1);
-                return Ok(Some(*sample));
-            }
-            if !fragments.read(&mut self.bytes)? {
-                return Ok(None);
-            }
-        }
-    }
-
-    /// Where the next one is, or what has to be read for it first.
-    fn place(&self) -> Option<Place> {
-        if let Some(sample) = self.table.next(&mut self.cursor.clone()) {
-            return Some(Place {
-                tick: sample.start,
-                byte: sample.byte,
+    /// Of a sample that has `data`; none if that is broken.
+    fn of(description: &Description, data: &[u8]) -> Option<Self> {
+        if description.codec == AudioCodec::Aac {
+            let form = AacForm::of(&description.extra_data, data)?;
+            return Some(Self {
+                sample_rate: form.sample_rate,
+                channels: form.channels,
+                packet: Some(form.frames),
             });
         }
-        let fragments = self.fragments.as_ref()?;
-        let sample = fragments.fragment.samples.get(fragments.at);
-        Some(sample.map_or(fragments.next, |sample| Place {
-            tick: sample.start,
-            byte: fragments.from,
-        }))
-    }
-
-    /// When the last fragment ends, if all are like the first ones: a file that
-    /// is written as it is recorded doesn't say it.
-    fn guess_end(&mut self) -> Result<Option<u64>, ReadError> {
-        self.seek(self.table.len())?;
-        let Some((len, fragments)) = self.bytes.source().byte_len().zip(self.fragments.as_ref())
-        else {
-            return Ok(None);
-        };
-        let (from, to) = if let Some(said) = fragments.said {
-            said
-        } else {
-            let Some(first) = fragments.fragment.samples.first() else {
-                return Ok(Some(self.table.len()));
-            };
-            // What the samples are in comes after their index.
-            let data = BoxHeader::at(&mut self.bytes, fragments.next.byte)?;
-            let from = Place {
-                tick: if self.table.len() == 0 {
-                    first.start
-                } else {
-                    0
-                },
-                byte: fragments.start,
-            };
-            let to = Place {
-                tick: fragments.next.tick,
-                byte: data.and_then(|data| data.end).unwrap_or(len),
-            };
-            (from, to)
-        };
-        let ticks = to.tick.saturating_sub(from.tick);
-        let bytes = to.byte.saturating_sub(from.byte);
-        let all = len.saturating_sub(from.byte);
-        // Another index may be last, which is no sound.
-        if all.saturating_sub(bytes) <= all / 16 {
-            return Ok(Some(to.tick));
-        }
-        let ticks = u128::from(ticks)
-            .saturating_mul(u128::from(all))
-            .checked_div(u128::from(bytes))
-            .and_then(|ticks| u64::try_from(ticks).ok());
-        Ok(ticks.map(|ticks| from.tick.saturating_add(ticks)))
-    }
-}
-
-impl Fragments {
-    /// Goes on to the next one that has something of the track; there may be
-    /// none.
-    fn read(&mut self, bytes: &mut Bytes) -> Result<bool, ReadError> {
-        while let Some(header) = BoxHeader::at(bytes, self.next.byte)? {
-            let place = self.next;
-            let Some(end) = header.end else {
-                break;
-            };
-            let index = matches!(&header.kind, b"moof" | b"sidx");
-            let index = match index.then(|| header.read(bytes)) {
-                Some(Err(Error::Read(error))) => return Err(error),
-                Some(Err(_)) => break,
-                Some(Ok(index)) => index,
-                None => Vec::new(),
-            };
-            self.next.byte = end;
-            if &header.kind == b"sidx" {
-                self.places_said(&index, end);
-            }
-            if &header.kind != b"moof" {
-                continue;
-            }
-            let fragment =
-                Fragment::read(&index, place.byte, self.track, self.defaults, place.tick);
-            self.next.tick = fragment.end;
-            if let Some(first) = fragment.samples.first() {
-                self.places.know(Place {
-                    tick: first.start,
-                    byte: place.byte,
-                });
-                (self.fragment, self.from, self.at) = (fragment, place.byte, 0);
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// Takes the places that `sidx` has, which ends at `end`: how long the parts
-    /// are that come after it. Each may be one with such a box of its own.
-    fn places_said(&mut self, sidx: &[u8], end: u64) -> Option<()> {
-        let (version, _, mut fields) = Fields::versioned(sidx)?;
-        // For which track.
-        fields.u32()?;
-        let timescale = fields.u32()?;
-        let wide = version != 0;
-        let mut time = fields.number(wide)?;
-        let mut byte = end.saturating_add(fields.number(wide)?);
-        let count = fields.u32()? & 0xffff;
-        let place = |time, byte| Place {
-            tick: scale(time, self.timescale, timescale),
-            byte,
-        };
-        let from = place(time, byte);
-        let mut places = Vec::new();
-        for _ in 0..count {
-            places.push(place(time, byte));
-            byte = byte.saturating_add(u64::from(fields.u32()? & 0x7fff_ffff));
-            time = time.saturating_add(u64::from(fields.u32()?));
-            // Whether a decoder can start there: of sound it can.
-            fields.u32()?;
-        }
-        self.said.get_or_insert((from, place(time, byte)));
-        for place in places {
-            self.places.know(place);
-        }
-        Some(())
+        let header = FrameHeader::parse(data)?;
+        Some(Self {
+            sample_rate: header.sample_rate,
+            channels: header.channels,
+            packet: u32::try_from(header.frames()).ok(),
+        })
     }
 }

@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use protocol::audio::AudioFormat;
 
-use crate::audio::{AudioBuffer, AudioDecoder, Demuxer, Sought};
+use crate::audio::{AudioBuffer, AudioDecoder, AudioTrack};
+use crate::demuxer::{Demuxer, Packet, Sought, Tracks};
 use crate::{DataSource, Error};
 
 /// The most silence that is made up at once, in frames: what is missing may be
@@ -33,8 +34,9 @@ pub(crate) enum TrackReader {
 pub(crate) enum Read {
     /// What is in the file: the first of all.
     Track(Track),
-    /// It goes on from elsewhere, and what is known of the track by now.
-    Sought(Sought, Track),
+    /// It goes on from elsewhere, and so many frames the track has as far as is
+    /// known by now.
+    Sought(Sought, Option<u64>),
     /// The samples that follow.
     Samples(Vec<f32>),
     /// There are none. The track has so many frames, if that has shown.
@@ -50,8 +52,7 @@ pub(crate) struct Track {
 }
 
 impl Track {
-    fn of(demuxer: &dyn Demuxer) -> Self {
-        let track = demuxer.audio();
+    fn of(track: &AudioTrack) -> Self {
         Self {
             format: AudioFormat {
                 sample_rate: track.config.sample_rate,
@@ -90,10 +91,11 @@ impl TrackReader {
                             buffer
                         }
                         None => match demuxer.next_packet()? {
-                            Some(packet) => {
+                            Some(Packet::Audio(packet)) => {
                                 decoder.send(&packet)?;
                                 continue;
                             }
+                            Some(Packet::Video(_)) => continue,
                             None => return Ok(Read::End(end.filter(|_| *exact))),
                         },
                     },
@@ -143,7 +145,8 @@ impl TrackReader {
         decoder.reset();
         (*next, *end) = (None, None);
         *exact = sought == Sought::Exactly;
-        Ok(Read::Sought(sought, Track::of(&**demuxer)))
+        let frames = demuxer.audio().and_then(|track| track.frames);
+        Ok(Read::Sought(sought, frames))
     }
 }
 
@@ -155,14 +158,15 @@ fn samples(frames: u64, channels: usize) -> usize {
 }
 
 fn open(source: Arc<dyn DataSource>) -> Result<(Track, TrackReader), Error> {
-    let demuxer = crate::open(source)?;
-    let track = Track::of(&*demuxer);
+    let demuxer = crate::open(source, Tracks::Sound)?;
+    let audio = demuxer.audio().ok_or(Error::NotSupported)?;
+    let track = Track::of(audio);
     if !track.format.check() {
         return Err(Error::NotSupported);
     }
     let open = TrackReader::Open {
         channels: usize::from(track.format.channels),
-        decoder: crate::audio_decoder(&demuxer.audio().config)?,
+        decoder: crate::audio_decoder(&audio.config)?,
         demuxer,
         next: None,
         end: Some(0),
@@ -174,7 +178,7 @@ fn open(source: Arc<dyn DataSource>) -> Result<(Track, TrackReader), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::{AudioCodec, AudioConfig, AudioTrack, Packet};
+    use crate::audio::{AudioCodec, AudioConfig, AudioPacket};
 
     /// Buffers of one channel, whose samples are their frames' numbers: where
     /// each starts, and how many it has. A seek leaves out none; to an odd frame
@@ -182,16 +186,18 @@ mod tests {
     struct Buffers(std::vec::IntoIter<(u64, usize)>, AudioTrack);
 
     impl Demuxer for Buffers {
-        fn audio(&self) -> &AudioTrack {
-            &self.1
+        fn audio(&self) -> Option<&AudioTrack> {
+            Some(&self.1)
         }
 
         fn next_packet(&mut self) -> Result<Option<Packet>, Error> {
-            Ok(self.0.next().map(|(start, frames)| Packet {
-                data: vec![0; frames].into(),
-                start,
-                skip_start: 0,
-                skip_end: 0,
+            Ok(self.0.next().map(|(start, frames)| {
+                Packet::Audio(AudioPacket {
+                    data: vec![0; frames].into(),
+                    start,
+                    skip_start: 0,
+                    skip_end: 0,
+                })
             }))
         }
 
@@ -207,7 +213,7 @@ mod tests {
     struct Numbers(Option<AudioBuffer>);
 
     impl AudioDecoder for Numbers {
-        fn send(&mut self, packet: &Packet) -> Result<(), Error> {
+        fn send(&mut self, packet: &AudioPacket) -> Result<(), Error> {
             let samples = (packet.start..).take(packet.data.len());
             self.0 = Some(AudioBuffer {
                 start: packet.start,

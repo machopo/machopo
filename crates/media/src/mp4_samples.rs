@@ -1,7 +1,7 @@
 //! Where a track's samples are in an MP4 file, by its index (Chromium has
 //! FFmpeg's `mov.c`). A sample is what a decoder is sent at once.
 //!
-//! The index is as long as the file's sound. So it is kept as the file has it,
+//! The index is as long as what the track has. So it is kept as the file has it,
 //! 5 bytes or so for a sample, and looked up in: no number in it is taken for
 //! how much there is of something.
 
@@ -12,14 +12,36 @@ use crate::mp4_box::{boxes, find};
 /// file by which to tell that there can't be so many.
 const MOST_ALIKE: usize = 1 << 20;
 
+/// How many keys before a moment may be shown after it: a picture is shown so
+/// many others later than it is decoded, at most.
+const MOST_KEYS_LATE: u32 = 17;
+
+/// What of a sample's flags in a fragment says that it can't be decoded without
+/// others: that it isn't one to start with, and that it depends on others.
+const NEEDS_OTHERS: u32 = 0x101_0000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Sample {
-    /// Where in the file it is.
+    /// Where in the file it is, and from where on that has to be read to know so.
     pub(crate) byte: u64,
+    pub(crate) from: u64,
     pub(crate) size: u32,
-    /// How long it plays, and from when on, in ticks of the track's clock.
+    /// How long it plays, and from when on, in ticks of the track's clock: that
+    /// is when it is decoded.
     pub(crate) ticks: u32,
     pub(crate) start: u64,
+    /// How much later than that a picture is shown: what others are made from
+    /// is decoded before them, though it may be shown after them.
+    pub(crate) offset: i32,
+    /// A picture that is made from no other.
+    pub(crate) is_key: bool,
+}
+
+impl Sample {
+    /// When it is shown.
+    pub(crate) fn shown(&self) -> u64 {
+        self.start.saturating_add_signed(i64::from(self.offset))
+    }
 }
 
 /// Lines of `N` numbers each.
@@ -46,6 +68,20 @@ impl<const N: usize> Table<N> {
             *number = fields.u32()?;
         }
         Some(line)
+    }
+
+    fn lines(&self) -> impl Iterator<Item = [u32; N]> {
+        (0..).map_while(|line| self.get(line))
+    }
+}
+
+impl Table<1> {
+    /// The last number that is at most `most`, of those that get larger.
+    fn last_until(&self, most: u32) -> Option<u32> {
+        let (numbers, _) = self.0.as_chunks();
+        let after = numbers.partition_point(|number| u32::from_be_bytes(*number) <= most);
+        let [number] = self.get(after.checked_sub(1)?)?;
+        Some(number)
     }
 }
 
@@ -119,6 +155,12 @@ impl Sizes {
 pub(crate) struct SampleTable {
     /// `stts`: how many samples there are that play for how long each.
     times: Table<2>,
+    /// `ctts`: how many there are that are shown how much later than they are
+    /// decoded. Only pictures have it.
+    offsets: Table<2>,
+    /// `stss`: the pictures, counted from 1, that are made from no other. All
+    /// are if there is no such list.
+    keys: Option<Table<1>>,
     /// `stsc`: from which chunk on, counted from 1, each has how many samples,
     /// and which of the track's descriptions they are of. A chunk is samples
     /// that follow each other in the file.
@@ -134,9 +176,12 @@ pub(crate) struct SampleTable {
 pub(crate) struct Cursor {
     sample: u32,
     start: u64,
-    /// The line of `times`, and how many of its samples were before.
+    /// The line of `times`, and how many of its samples were before; and the same
+    /// of `offsets`.
     time: usize,
     of_time: u32,
+    offset: usize,
+    of_offset: u32,
     /// The line of `chunks`, the chunk, counted from 0, how many of its samples
     /// were before, and how many bytes.
     line: usize,
@@ -149,6 +194,8 @@ impl SampleTable {
     pub(crate) fn read(stbl: &[u8]) -> Option<Self> {
         Some(Self {
             times: Table::read(stbl, b"stts"),
+            offsets: Table::read(stbl, b"ctts"),
+            keys: find(stbl, &[b"stss"]).map(|_| Table::read(stbl, b"stss")),
             chunks: Table::read(stbl, b"stsc"),
             sizes: Sizes::read(stbl)?,
             places: Table::read(stbl, b"stco"),
@@ -164,11 +211,33 @@ impl SampleTable {
 
     /// When the last sample ends.
     pub(crate) fn len(&self) -> u64 {
-        (0..)
-            .map_while(|line| self.times.get(line))
-            .fold(0, |all, [count, ticks]| {
-                all.saturating_add(u64::from(count).saturating_mul(u64::from(ticks)))
-            })
+        self.times.lines().fold(0, |all, [count, ticks]| {
+            all.saturating_add(u64::from(count).saturating_mul(u64::from(ticks)))
+        })
+    }
+
+    /// When the last picture that is shown ends, and how much later than it is
+    /// decoded any is shown at least.
+    pub(crate) fn shown(&self) -> (u64, i32) {
+        let mut offsets = self.offsets.lines();
+        let (mut left, mut offset) = (0, 0);
+        let (mut start, mut end, mut least) = (0_u64, 0, None);
+        for [mut count, ticks] in self.times.lines() {
+            while count > 0 {
+                while left == 0 {
+                    [left, offset] = offsets.next().unwrap_or([u32::MAX, 0]);
+                }
+                // So many are alike. The last one of them is shown last.
+                let alike = count.min(left);
+                (count, left) = (count.saturating_sub(alike), left.saturating_sub(alike));
+                let ticks_of_all = u64::from(alike).saturating_mul(u64::from(ticks));
+                start = start.saturating_add(ticks_of_all);
+                let later = offset.cast_signed();
+                end = start.saturating_add_signed(i64::from(later)).max(end);
+                least = Some(least.map_or(later, |least: i32| least.min(later)));
+            }
+        }
+        (end, least.unwrap_or(0))
     }
 
     fn place(&self, chunk: u32) -> Option<u64> {
@@ -197,6 +266,16 @@ impl SampleTable {
             cursor.time = cursor.time.checked_add(1)?;
             cursor.of_time = 0;
         };
+        let offset = loop {
+            let Some([count, offset]) = self.offsets.get(cursor.offset) else {
+                break 0;
+            };
+            if cursor.of_offset < count {
+                break offset.cast_signed();
+            }
+            cursor.offset = cursor.offset.checked_add(1)?;
+            cursor.of_offset = 0;
+        };
         let size = self.sizes.get(cursor.sample)?;
         let place = loop {
             let place = self.place(cursor.chunk)?;
@@ -213,15 +292,20 @@ impl SampleTable {
                 return None;
             }
         };
+        let byte = place.saturating_add(cursor.bytes);
         let sample = Sample {
-            byte: place.saturating_add(cursor.bytes),
+            byte,
+            from: byte,
             size,
             ticks,
             start: cursor.start,
+            offset,
+            is_key: self.key_until(cursor.sample) == Some(cursor.sample),
         };
         cursor.sample = cursor.sample.checked_add(1)?;
         cursor.start = cursor.start.saturating_add(u64::from(ticks));
         cursor.of_time = cursor.of_time.saturating_add(1);
+        cursor.of_offset = cursor.of_offset.saturating_add(1);
         cursor.of_chunk = cursor.of_chunk.saturating_add(1);
         cursor.bytes = cursor.bytes.saturating_add(u64::from(size));
         Some(sample)
@@ -229,24 +313,75 @@ impl SampleTable {
 
     /// Where the sample is that plays at `tick`, or the end.
     pub(crate) fn find(&self, tick: u64) -> Cursor {
-        let mut cursor = Cursor::default();
-        while let Some([count, ticks]) = self.times.get(cursor.time) {
+        self.at(self.playing(tick))
+    }
+
+    /// Where the last picture is that is made from no other and shown at `tick`
+    /// or before; none if there is none.
+    pub(crate) fn find_key(&self, tick: u64) -> Option<Cursor> {
+        let last = self.playing(u64::MAX).checked_sub(1)?;
+        let mut sample = self.playing(tick).min(last);
+        for _ in 0..MOST_KEYS_LATE {
+            sample = self.key_until(sample)?;
+            let cursor = self.at(sample);
+            if self.next(&mut cursor.clone())?.shown() <= tick {
+                return Some(cursor);
+            }
+            sample = sample.checked_sub(1)?;
+        }
+        None
+    }
+
+    /// The last picture until `sample`, itself included, that is made from no
+    /// other.
+    fn key_until(&self, sample: u32) -> Option<u32> {
+        match &self.keys {
+            Some(keys) => keys.last_until(sample.saturating_add(1))?.checked_sub(1),
+            None => Some(sample),
+        }
+    }
+
+    /// Which sample plays at `tick`, counted from 0, or how many there are.
+    fn playing(&self, tick: u64) -> u32 {
+        let (mut sample, mut start) = (0_u32, 0_u64);
+        for [count, ticks] in self.times.lines() {
             let all = u64::from(count).saturating_mul(u64::from(ticks));
-            let end = cursor.start.saturating_add(all);
-            let left = tick.saturating_sub(cursor.start);
+            let end = start.saturating_add(all);
             if tick < end {
-                let before = left.checked_div(u64::from(ticks));
+                let before = tick.saturating_sub(start).checked_div(u64::from(ticks));
                 let before = before.and_then(|before| u32::try_from(before).ok());
-                cursor.of_time = before.unwrap_or(0);
-                cursor.sample = cursor.sample.saturating_add(cursor.of_time);
-                let before = u64::from(cursor.of_time).saturating_mul(u64::from(ticks));
-                cursor.start = cursor.start.saturating_add(before);
+                return sample.saturating_add(before.unwrap_or(0));
+            }
+            sample = sample.saturating_add(count);
+            start = end;
+        }
+        sample
+    }
+
+    /// Where `sample` is, counted from 0, or the end.
+    fn at(&self, sample: u32) -> Cursor {
+        let mut cursor = Cursor::default();
+        for [count, ticks] in self.times.lines() {
+            let before = sample.saturating_sub(cursor.sample).min(count);
+            let played = u64::from(before).saturating_mul(u64::from(ticks));
+            cursor.sample = cursor.sample.saturating_add(before);
+            cursor.start = cursor.start.saturating_add(played);
+            if before < count {
+                cursor.of_time = before;
                 break;
             }
-            cursor.sample = cursor.sample.saturating_add(count);
-            cursor.start = end;
             cursor.time = cursor.time.saturating_add(1);
         }
+
+        let mut left = cursor.sample;
+        for [count, _] in self.offsets.lines() {
+            if left < count {
+                break;
+            }
+            left = left.saturating_sub(count);
+            cursor.offset = cursor.offset.saturating_add(1);
+        }
+        cursor.of_offset = left;
 
         let mut left = cursor.sample;
         while let Some([_, count, _]) = self.chunks.get(cursor.line) {
@@ -273,6 +408,7 @@ pub(crate) struct Defaults {
     pub(crate) description: u32,
     ticks: u32,
     size: u32,
+    flags: u32,
 }
 
 impl Defaults {
@@ -288,6 +424,7 @@ impl Defaults {
                     description: fields.u32()?,
                     ticks: fields.u32()?,
                     size: fields.u32()?,
+                    flags: fields.u32()?,
                 })
             })
     }
@@ -318,6 +455,43 @@ impl Fragment {
         fragment
     }
 
+    /// When the samples of `track` start that `moof` is the index of, if there
+    /// are any and it says when.
+    pub(crate) fn start(moof: &[u8], track: u32) -> Option<u64> {
+        boxes(moof)
+            .filter(|(kind, _)| kind == b"traf")
+            .find_map(|(_, traf)| {
+                let (_, _, mut tfhd) = Fields::versioned(find(traf, &[b"tfhd"])?)?;
+                find(traf, &[b"trun"]).filter(|_| tfhd.u32() == Some(track))?;
+                Self::said_start(traf)
+            })
+    }
+
+    /// When the first sample of `traf` starts, if it says so.
+    fn said_start(traf: &[u8]) -> Option<u64> {
+        let (version, _, mut fields) = Fields::versioned(find(traf, &[b"tfdt"])?)?;
+        fields.number(version == 1)
+    }
+
+    /// How much later than it is decoded any is shown at least.
+    pub(crate) fn least_offset(&self) -> i32 {
+        let offsets = self.samples.iter().map(|sample| sample.offset);
+        offsets.min().unwrap_or(0)
+    }
+
+    /// When the last one that is shown ends.
+    pub(crate) fn shown_end(&self) -> u64 {
+        let end = |sample: &Sample| sample.shown().saturating_add(u64::from(sample.ticks));
+        self.samples.iter().map(end).max().unwrap_or(0)
+    }
+
+    /// Which is the last picture that is made from no other and shown at `tick`
+    /// or before.
+    pub(crate) fn key(&self, tick: u64) -> Option<usize> {
+        let is_one = |sample: &Sample| sample.is_key && sample.shown() <= tick;
+        self.samples.iter().rposition(is_one)
+    }
+
     /// None if something is wrong.
     fn add(&mut self, traf: &[u8], place: u64, track: u32, defaults: Defaults) -> Option<()> {
         let (_, flags, mut fields) = Fields::versioned(find(traf, &[b"tfhd"])?)?;
@@ -335,9 +509,9 @@ impl Fragment {
         }
         let ticks = number(0x8, defaults.ticks)?;
         let size = number(0x10, defaults.size)?;
-        if let Some(tfdt) = find(traf, &[b"tfdt"]) {
-            let (version, _, mut fields) = Fields::versioned(tfdt)?;
-            self.end = fields.number(version == 1)?;
+        let of_all = number(0x20, defaults.flags)?;
+        if find(traf, &[b"tfdt"]).is_some() {
+            self.end = Self::said_start(traf)?;
         }
 
         // Where it isn't said, one part follows the other.
@@ -349,7 +523,8 @@ impl Fragment {
             if flags & 0x1 != 0 {
                 byte = base.saturating_add_signed(i64::from(number(0x1, 0)?.cast_signed()));
             }
-            number(0x4, 0)?;
+            // The first one may be another kind of picture than the rest.
+            let mut of_next = number(0x4, of_all)?;
             let alike = flags & 0xf00 == 0;
             for _ in 0..count {
                 if alike && self.samples.len() >= MOST_ALIKE {
@@ -357,13 +532,17 @@ impl Fragment {
                 }
                 let ticks = number(0x100, ticks)?;
                 let size = number(0x200, size)?;
-                number(0x400, 0)?;
-                number(0x800, 0)?;
+                let flags = number(0x400, of_next)?;
+                let offset = number(0x800, 0)?.cast_signed();
+                of_next = of_all;
                 self.samples.push(Sample {
                     byte,
+                    from: place,
                     size,
                     ticks,
                     start: self.end,
+                    offset,
+                    is_key: flags & NEEDS_OTHERS == 0,
                 });
                 byte = byte.saturating_add(u64::from(size));
                 self.end = self.end.saturating_add(u64::from(ticks));
