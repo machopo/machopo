@@ -1,0 +1,230 @@
+# Breaks what the cache does with who asks for all of a file by a range, and
+# how an `<audio>` asks for its file, one way at a time.
+test = ["cargo", "test", "-q", "-p", "net", "--lib", "--test", "it", "http_cache"]
+timeout = 300
+
+[[mutant]]
+name = "no 206 is all of it"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+                all = self.head_of_all(&received);
+'''
+to = '''
+                all = self.head_of_all(&received).filter(|_| false);
+'''
+
+[[mutant]]
+name = "one that is all is dropped"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+received.response.status == 206 && all.is_none()'''
+to = '''
+received.response.status == 206'''
+
+[[mutant]]
+name = "a part nobody asked for is kept"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+            || received.response.status == 206 && all.is_none()
+'''
+to = '''
+            || received.response.status == 206 && all.is_none() && is_ranged
+'''
+
+[[mutant]]
+name = "one that may be cut short is all"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+response.body.wire_length() == Some(length) && self.is_asked'''
+to = '''
+response.body.wire_length().is_none_or(|it| it == length) && self.is_asked'''
+
+[[mutant]]
+name = "one of any length is all"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+response.body.wire_length() == Some(length) && self.is_asked'''
+to = '''
+response.body.wire_length().is_some() && self.is_asked'''
+
+[[mutant]]
+name = "all that nobody asked for is kept"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+response.body.wire_length() == Some(length) && self.is_asked(response, &part, length)'''
+to = '''
+response.body.wire_length() == Some(length) && part.end > 0'''
+
+[[mutant]]
+name = "a long one that can go on is kept as a 200"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+(is_all && !(length > LARGE_BODY && head.is_resumable())).then_some(head)'''
+to = '''
+(is_all && length > 0).then_some(head)'''
+
+[[mutant]]
+name = "no long one is"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+!(length > LARGE_BODY && head.is_resumable())'''
+to = '''
+length <= LARGE_BODY'''
+
+[[mutant]]
+name = "none that can go on is"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+!(length > LARGE_BODY && head.is_resumable())'''
+to = '''
+!head.is_resumable()'''
+
+[[mutant]]
+name = "it is kept with its Content-Range"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+        let head = self.head_of(received, whole_headers(&response.headers, length));
+        (is_all'''
+to = '''
+        let head = self.head_of(received, response.headers.clone());
+        (is_all'''
+
+[[mutant]]
+name = "any range is a part"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+            Some(length) => range.of(length) != Some(0..length),
+            None => range != ByteRange::From(0, None),'''
+to = '''
+            Some(length) => range.of(length) != Some(0..length) || length > 0,
+            None => range != ByteRange::From(0, None),'''
+
+[[mutant]]
+name = "no range is a part"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+            Some(length) => range.of(length) != Some(0..length),
+'''
+to = '''
+            Some(length) => range.of(length).is_some() && length == 0,
+'''
+
+[[mutant]]
+name = "any range of who knows how much is a part"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+            None => range != ByteRange::From(0, None),'''
+to = '''
+            None => range != ByteRange::Last(0),'''
+
+[[mutant]]
+name = "no range of who knows how much is a part"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+            None => range != ByteRange::From(0, None),'''
+to = '''
+            None => range == ByteRange::Last(0),'''
+
+[[mutant]]
+name = "what is added to one short one keeps nobody waiting"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+Recorder::more_of(slot, stored, 0..stored.length, is_for_part)'''
+to = '''
+Recorder::more_of(slot, stored, 0..stored.length, is_ranged)'''
+
+[[mutant]]
+name = "what is added for a part keeps the others waiting"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+Recorder::more_of(slot, stored, 0..stored.length, is_for_part)'''
+to = '''
+Recorder::more_of(slot, stored, 0..stored.length, false)'''
+
+[[mutant]]
+name = "a new one keeps nobody waiting"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+Recorder::new(slot, &head, length, is_for_part)'''
+to = '''
+Recorder::new(slot, &head, length, is_ranged)'''
+
+[[mutant]]
+name = "a new one for a part keeps the others waiting"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+Recorder::new(slot, &head, length, is_for_part)'''
+to = '''
+Recorder::new(slot, &head, length, false)'''
+
+[[mutant]]
+name = "the rest of any is waited for"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+let waits = entry.length <= LARGE_BODY && !self.is_for_part(Some(entry.length));'''
+to = '''
+let waits = !self.is_for_part(Some(entry.length));'''
+
+[[mutant]]
+name = "the rest for who wants a part is waited for"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+let waits = entry.length <= LARGE_BODY && !self.is_for_part(Some(entry.length));'''
+to = '''
+let waits = entry.length <= LARGE_BODY;'''
+
+[[mutant]]
+name = "the rest for who asks by a range is not"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+let waits = entry.length <= LARGE_BODY && !self.is_for_part(Some(entry.length));'''
+to = '''
+let waits = entry.length <= LARGE_BODY && !is_ranged;'''
+
+[[mutant]]
+name = "the rest is never waited for"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+let waits = entry.length <= LARGE_BODY && !self.is_for_part(Some(entry.length));'''
+to = '''
+let waits = entry.length == 0;'''
+
+[[mutant]]
+name = "the first request has no Range"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''
+let first = request.all_from(0);'''
+to = '''
+let first = request.request.clone();'''
+test = ["cargo", "test", "-q", "--workspace", "--test", "it", "audio_element"]
+
+[[mutant]]
+name = "a player's requests start late"
+file = "crates/renderer/src/render_thread/media_player.rs"
+from = '''
+let range = format!("bytes={from}-");
+        request.headers'''
+to = '''
+let range = format!("bytes={}-", from + 1);
+        request.headers'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "media_player"]
+
+[[mutant]]
+name = "each asks for all of it"
+file = "crates/renderer/src/render_thread/media_player.rs"
+from = '''
+let mut request = self.request.all_from(from);'''
+to = '''
+let mut request = self.request.all_from(from.min(0));'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "media_player"]
+
+[[mutant]]
+name = "a later request goes where the first went"
+file = "crates/renderer/src/render_thread/media_player.rs"
+from = '''
+        request.url = url;
+        Some(request)'''
+to = '''
+        let _ = url;
+        Some(request)'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "media_player"]

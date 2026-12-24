@@ -941,26 +941,198 @@ fn the_rest_of_a_long_one_isnt_waited_for() {
 #[test]
 fn the_rest_of_a_short_one_is_waited_for() {
     let file = version(1, 3 * MIB / 2);
+    for range in [None, Some("bytes=0-")] {
+        let network = network();
+        let server = server(&[("/file", file_route("\"v1\"", &file))]);
+        let (url, mut seen) = (server.url("/file"), 0);
+        let all = || range.map_or_else(|| image(&url), |range| part(&url, range));
+        get_part(&network, &url, &file, 0..MIB);
+        asked(&server, &mut seen);
+        let slow = file_route("\"v1\"", &file).with_pause_in_body(10, Duration::from_millis(300));
+        server.serve("/file", slow);
+        for body in at_once(&network, vec![all(), all()]) {
+            assert!(body == file);
+        }
+        // The second only asked whether it was still that.
+        let still = format!("{} ? \"v1\"", range.unwrap_or_default());
+        let still = still.trim();
+        assert_eq!(
+            asked(&server, &mut seen),
+            [still, "bytes=1048576-1572863 if \"v1\"", still]
+        );
+    }
+}
+
+/// A server that sends all of it again, though it is the same: it is added to
+/// what there is, and who comes meanwhile waits for it.
+#[test]
+fn all_of_a_short_one_that_comes_again_is_waited_for() {
+    let file = version(1, 3 * MIB / 2);
     let network = network();
-    let server = server(&[("/file", file_route("\"v1\"", &file))]);
+    let fresh = Route::ok("audio/mpeg", file.clone())
+        .with_header("Cache-Control", "max-age=60")
+        .with_header("ETag", "\"v1\"");
+    let server = server(&[("/file", fresh.clone().with_ranges())]);
     let (url, mut seen) = (server.url("/file"), 0);
     get_part(&network, &url, &file, 0..MIB);
     asked(&server, &mut seen);
-    let slow = file_route("\"v1\"", &file).with_pause_in_body(10, Duration::from_millis(300));
-    server.serve("/file", slow);
-    let first = Reading::start(&network, image(&url));
-    let (tx, rx) = unbounded();
-    crate::whole::fetch(&network, image(&url), move |result| {
-        let _ = tx.send(result);
-    });
-    assert!(first.finish().1 == file);
-    let second = rx.recv_timeout(Duration::from_secs(30)).unwrap();
-    assert!(second.unwrap().body.to_vec() == file);
-    // The second only asked whether it was still that.
-    assert_eq!(
-        asked(&server, &mut seen),
-        ["? \"v1\"", "bytes=1048576-1572863 if \"v1\"", "? \"v1\""]
+    server.serve(
+        "/file",
+        fresh.with_pause_in_body(10, Duration::from_millis(300)),
     );
+    let all = || part(&url, "bytes=0-");
+    for body in at_once(&network, vec![all(), all()]) {
+        assert!(body == file);
+    }
+    assert_eq!(asked(&server, &mut seen), ["bytes=0- ? \"v1\""]);
+}
+
+/// Of a short one that is partly there, whether the server sends the rest or
+/// all of it again.
+#[test]
+fn who_reads_a_part_of_a_short_one_keeps_nobody_waiting() {
+    let file = version(1, 3 * MIB / 2);
+    let route = file_route("\"v1\"", &file);
+    let whole = Route::ok("audio/mpeg", file.clone())
+        .with_header("Cache-Control", "no-cache")
+        .with_header("ETag", "\"v1\"");
+    for then in [route.clone(), whole] {
+        let network = network();
+        let server = server(&[("/file", route.clone())]);
+        let (url, mut seen) = (server.url("/file"), 0);
+        get_part(&network, &url, &file, 0..MIB);
+        server.serve("/file", then);
+        // More than its pipe takes, and not all of it.
+        let _reading = stalled(&network, part(&url, "bytes=1-"));
+        asked(&server, &mut seen);
+        assert!(body(&network, image(&url)) == file);
+        // One that had waited in vain would have gone past the cache.
+        assert_eq!(asked(&server, &mut seen)[0], "? \"v1\"");
+    }
+}
+
+/// The bodies that `requests` get, sent at once.
+fn at_once(network: &NetworkContext, requests: Vec<ResourceRequest>) -> Vec<Vec<u8>> {
+    let (tx, rx) = unbounded();
+    let count = requests.len();
+    for request in requests {
+        let tx = tx.clone();
+        crate::whole::fetch(network, request, move |result| {
+            let _ = tx.send(result);
+        });
+    }
+    let body = |_| {
+        let got = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        got.expect("it loads").body.to_vec()
+    };
+    (0..count).map(body).collect()
+}
+
+/// A short sound, as several media elements ask for it.
+#[test]
+fn a_short_file_is_loaded_once_by_who_asks_for_all_of_it_by_a_range() {
+    let file = version(1, 32 * KIB);
+    let fresh = |route: Route| route.with_header("Cache-Control", "max-age=1000000000");
+    let whole = fresh(Route::ok("audio/wav", file.clone()));
+    let parts = whole.clone().with_ranges();
+    for (name, route) in [
+        ("tagged", parts.clone().with_header("ETag", "\"v1\"")),
+        ("weakly", parts.clone().with_header("ETag", "W/\"v1\"")),
+        ("not", parts),
+        ("no ranges", whole.clone()),
+        ("nor how long", whole.close_delimited()),
+    ] {
+        on_both("short", |network| {
+            let slow = route
+                .clone()
+                .with_pause_in_body(10, Duration::from_millis(100));
+            let server = server(&[("/file", slow)]);
+            let url = server.url("/file");
+            let all = || part(&url, "bytes=0-");
+            for body in at_once(network, vec![all(), all(), image(&url), all()]) {
+                assert!(body == file, "{name}");
+            }
+            let last = file.len() - 1;
+            let says = format!("bytes 0-{last}/{}", file.len());
+            assert!(answered(network, all()) == (206, file.clone(), Some(says)));
+            let of_it = answered(network, part(&url, "bytes=5-9"));
+            assert_eq!(of_it.0, 206, "{name}");
+            assert!(of_it.1 == file[5..10], "{name}");
+            // It is no part of anything, as it is kept.
+            let response = load(network, image(&url));
+            assert_eq!(response.as_ref().unwrap().head.status, 200, "{name}");
+            assert_eq!(response_header(&response, "content-range"), None, "{name}");
+            assert_eq!(hits(&server, "/file"), 1, "{name}");
+        });
+    }
+}
+
+#[test]
+fn a_206_is_all_of_the_file_only_if_it_says_so_and_is() {
+    let text = b"0123456789";
+    let weak = |body: &[u8], says: &str| static_part("W/\"v1\"", body, says);
+    let all = "bytes 0-9/10";
+    for (name, range, route, is_kept) in [
+        ("from its start", "bytes=0-", weak(text, all), true),
+        ("up to its end", "bytes=0-9", weak(text, all), true),
+        ("or past it", "bytes=0-99", weak(text, all), true),
+        ("the last of it", "bytes=-10", weak(text, all), true),
+        ("less", "bytes=0-", weak(&text[..5], "bytes 0-4/10"), false),
+        (
+            "its end",
+            "bytes=5-",
+            weak(&text[5..], "bytes 5-9/10"),
+            false,
+        ),
+        ("not asked for", "bytes=5-", weak(text, all), false),
+        ("cut short", "bytes=0-", weak(&text[..5], all), false),
+        (
+            "who knows how much came",
+            "bytes=0-",
+            weak(&text[..5], all).close_delimited(),
+            false,
+        ),
+        (
+            "not to be stored",
+            "bytes=0-",
+            Route::new(206, text)
+                .with_header("Cache-Control", "no-store")
+                .with_header("Content-Range", all),
+            false,
+        ),
+    ] {
+        let network = network();
+        let server = server(&[("/file", route)]);
+        let url = server.url("/file");
+        let first = answered(&network, part(&url, range));
+        assert_eq!(first.0, 206, "{name}");
+        assert_eq!(has_any(&network, &url), is_kept, "{name}");
+        if is_kept {
+            assert_eq!(body(&network, image(&url)), text, "{name}");
+            assert_eq!(hits(&server, "/file"), 1, "{name}");
+        }
+    }
+}
+
+/// It is stored once all of it is there, and nobody waits for that.
+#[test]
+fn a_long_file_whose_rest_cant_be_had_is_kept_if_all_of_it_came() {
+    let file = version(1, 3 * MIB);
+    on_both("long-weak", |network| {
+        let route = Route::ok("audio/mpeg", file.clone())
+            .with_header("Cache-Control", "max-age=60")
+            .with_header("ETag", "W/\"v1\"")
+            .with_ranges();
+        let server = server(&[("/file", route)]);
+        let url = server.url("/file");
+        let mut first = Reading::start(network, part(&url, "bytes=0-"));
+        first.read_to(MIB);
+        assert!(body(network, part(&url, "bytes=0-")) == file);
+        assert_eq!(hits(&server, "/file"), 2);
+        assert!(first.finish().1 == file);
+        assert!(body(network, image(&url)) == file);
+        assert_eq!(hits(&server, "/file"), 2);
+    });
 }
 
 #[test]

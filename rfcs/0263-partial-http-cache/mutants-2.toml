@@ -1305,22 +1305,6 @@ to = '''
         {'''
 
 [[mutant]]
-name = "the rest of any is waited for"
-file = "crates/net/src/http_cache/transaction.rs"
-from = '''
-let slot = (!is_ranged && entry.length <= LARGE_BODY).then_some(slot);'''
-to = '''
-let slot = (!is_ranged || entry.length > 0).then_some(slot);'''
-
-[[mutant]]
-name = "the rest of none is waited for"
-file = "crates/net/src/http_cache/transaction.rs"
-from = '''
-let slot = (!is_ranged && entry.length <= LARGE_BODY).then_some(slot);'''
-to = '''
-let slot = (!is_ranged && entry.length == 0).then_some(slot);'''
-
-[[mutant]]
 name = "a download's rest is kept"
 file = "crates/net/src/http_cache/transaction.rs"
 from = '''

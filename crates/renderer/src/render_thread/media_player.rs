@@ -8,9 +8,10 @@
 //! ([`MediaEvent`]), as an element changes there alone; and it sends the
 //! requests.
 //!
-//! The first is for all of the file, without a `Range`, as the HTTP cache keeps
-//! no parts. What the download needs later is asked for with one, of the URL
-//! that the first was redirected to, and has to be of the same file.
+//! Each has a `Range`, the first `bytes=0-`: a server that has parts answers it
+//! with a `206`, and need not say in another way that it has them. What the
+//! download needs later is asked for of the URL that the first was redirected
+//! to, and has to be of the same file.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -92,12 +93,23 @@ impl Default for MediaPlayers {
 pub(super) struct MediaRequest {
     /// The first request's number, which is the player's then.
     pub(super) id: u64,
+    /// Without the `Range` that each has ([`all_from`](Self::all_from)).
     pub(super) request: ResourceRequest,
     pub(super) origin: dom_api::FetchOrigin,
     pub(super) local_root: LocalFrameToken,
     pub(super) to_browser: BrowserSender,
     pub(super) network_agent: Rc<super::network_agent::NetworkAgent>,
     pub(super) request_urls: RequestUrls,
+}
+
+impl MediaRequest {
+    /// What asks for all of the file from byte `from` on.
+    pub(super) fn all_from(&self, from: u64) -> ResourceRequest {
+        let mut request = self.request.clone();
+        let range = format!("bytes={from}-");
+        request.headers.push(("Range".to_owned(), range));
+        request
+    }
 }
 
 impl MediaPlayers {
@@ -362,12 +374,8 @@ impl ElementPlayer {
         let url = file.as_ref()?.url.clone();
         let from = started.as_ref()?.download.next_request()?;
         self.asked.set(from);
-        let mut request = self.request.request.clone();
+        let mut request = self.request.all_from(from);
         request.url = url;
-        if from > 0 {
-            let range = format!("bytes={from}-");
-            request.headers.push(("Range".to_owned(), range));
-        }
         Some(request)
     }
 
@@ -724,6 +732,7 @@ impl Part {
             _ if asked > 0 => Ranges::No,
             Some("bytes") => Ranges::Yes,
             Some("none") => Ranges::No,
+            // One that has them may answer a range that is all with a `200`.
             _ => Ranges::Unknown,
         };
         (200..300).contains(&head.status).then_some(Self {
@@ -1675,7 +1684,7 @@ mod tests {
         let producer = main.respond_with(1, head(&headers), file[..99].to_vec());
         drop(producer);
         main.players.of(1).unwrap().respond_end(false);
-        assert_eq!(main.asks_again(2), (HEAD_URL.to_owned(), vec![]));
+        assert_eq!(main.asks_again(2), (HEAD_URL.to_owned(), range(0)));
         let _file = main.respond_with(2, head(&headers), file).unwrap();
         main.until(&ready(MediaReadyState::EnoughData));
     }

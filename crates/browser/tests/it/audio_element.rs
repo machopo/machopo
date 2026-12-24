@@ -3,6 +3,7 @@
 //! server for, and what becomes of a file that isn't there or can't be played.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use browser::{AudioService, RendererLauncher};
 use net::test_server::{Gate, Route, TestServer};
@@ -125,7 +126,7 @@ a.addEventListener('ended', () => {
     });
 }
 
-/// What it asks for, and how: all of it, as it is.
+/// What it asks for, and how: all of it, as it is, and in parts if it has them.
 #[test]
 fn the_request_for_an_elements_file() {
     const PAGE: &str = r"<!DOCTYPE html><audio src=/a.wav></audio><script>
@@ -147,7 +148,7 @@ document.querySelector('audio').onloadedmetadata = () => document.title = '[]';
         ("sec-fetch-mode", Some("no-cors")),
         ("sec-fetch-site", Some("same-origin")),
         ("accept-encoding", Some("identity")),
-        ("range", None),
+        ("range", Some("bytes=0-")),
         ("referer", Some(&*server.url("/"))),
     ] {
         assert_eq!(asked[0].header(name), value, "{name}");
@@ -337,6 +338,11 @@ fn parts_asked_for(server: &TestServer, target: &str) -> Vec<(Option<String>, bo
         .collect()
 }
 
+/// What the first asks for.
+fn all() -> Option<String> {
+    Some("bytes=0-".to_owned())
+}
+
 /// More than fits between a server and a page that doesn't read it: the sockets
 /// of both ends may take 10 MiB and more. A server that has got rid of all of a
 /// file doesn't notice that it was given up.
@@ -381,7 +387,7 @@ fn what_is_far_on_in_a_file_is_asked_for() {
         assert_eq!(parts_asked_for(&server, "/moved.wav").len(), 1);
         assert!(other.wait_for_abandoned(name, TIMEOUT), "{name}");
         let asked = parts_asked_for(&other, name);
-        assert_eq!(asked[0], (None, true), "{name}");
+        assert_eq!(asked[0], (all(), true), "{name}");
         let range = asked[1].0.as_deref().unwrap();
         let from = range.strip_prefix("bytes=").unwrap().trim_end_matches('-');
         assert!(from.parse::<u32>().unwrap() > MUCH - (1 << 20), "{range}");
@@ -422,7 +428,7 @@ fn a_file_that_breaks_off_is_gone_on_with() {
         assert!(samples.contains(&heard.len()), "{}", heard.len());
         let asked = parts_asked_for(&server, "/a.wav");
         let rest = Some(format!("bytes={half}-"));
-        assert_eq!(asked, [(None, false), (rest, false)]);
+        assert_eq!(asked, [(all(), false), (rest, false)]);
         assert!(other.requests().is_empty(), "nobody asks there");
     }
 }
@@ -463,12 +469,38 @@ a.onerror = () => document.title = JSON.stringify([a.error.message]);
     assert!(server.wait_for_abandoned("/a.wav", TIMEOUT));
     let asked = parts_asked_for(&server, "/a.wav");
     assert_eq!(asked.len(), 2, "{asked:?}");
-    assert_eq!(asked[0], (None, true));
+    assert_eq!(asked[0], (all(), true));
     let range = asked[1].0.as_deref().unwrap();
     let from = range.strip_prefix("bytes=").unwrap().trim_end_matches('-');
     let from: f64 = from.parse().unwrap();
     assert!(from >= 2_097_152.0, "{range}");
     assert!((from - ahead).abs() < 100.0, "{range}, from {ahead} on");
+}
+
+/// Several elements of a page that have the same short sound load it once, and
+/// so does one that comes later, whatever the server says of its version.
+#[test]
+fn a_short_sound_is_loaded_once() {
+    const PAGE: &str = r"<!DOCTYPE html><script>
+const load = (then) => {
+  const a = new Audio('/a.wav');
+  a.oncanplaythrough = () => then(a);
+  a.onerror = () => document.title = JSON.stringify([a.error.message]);
+};
+let left = 5;
+for (let i = 0; i < 5; i++) load(() => {
+  if (--left === 0) load((a) => document.title = JSON.stringify([a.duration]));
+});
+</script>";
+    let sound = Route::ok("audio/wav", wav(RATE / 4))
+        .with_header("Cache-Control", "max-age=60")
+        .with_header("ETag", "W/\"v1\"")
+        .with_pause_in_body(100, Duration::from_millis(200));
+    for sound in [sound.clone().with_ranges(), sound] {
+        let server = server(&[("/", html(PAGE)), ("/a.wav", sound)]);
+        assert_eq!(title(&server), "[0.25]");
+        assert_eq!(parts_asked_for(&server, "/a.wav"), [(all(), false)]);
+    }
 }
 
 /// What a page had loaded of its file when it was left, the next one has

@@ -7823,20 +7823,18 @@ impl dom_api::LoadSink for RendererLoadSink {
         }
         request.stream_response = true;
         let request_id = self.scheduler.next_request_id();
-        let player = self.media_players.create(
-            load,
-            super::media_player::MediaRequest {
-                id: request_id,
-                request: request.clone(),
-                origin: origin.clone(),
-                local_root: self.local_root,
-                to_browser: self.to_browser.clone(),
-                network_agent: Rc::clone(&self.network_agent),
-                request_urls: self.request_urls.clone(),
-            },
-            &self.scheduler,
-        );
-        self.send(request_id, load.document, request, origin);
+        let request = super::media_player::MediaRequest {
+            id: request_id,
+            request,
+            origin: origin.clone(),
+            local_root: self.local_root,
+            to_browser: self.to_browser.clone(),
+            network_agent: Rc::clone(&self.network_agent),
+            request_urls: self.request_urls.clone(),
+        };
+        let first = request.all_from(0);
+        let player = self.media_players.create(load, request, &self.scheduler);
+        self.send(request_id, load.document, first, origin);
         Some(player)
     }
 

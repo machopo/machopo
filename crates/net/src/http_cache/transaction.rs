@@ -35,6 +35,11 @@
 //!   the resource has changed, that one is sent again as it was. Of what it
 //!   has nothing of, that goes out at once, and what comes is added to the
 //!   entry if it is of its version.
+//! - All of a short resource asked for by a range (a media element's
+//!   `bytes=0-`) is as good as asked for without one, and a `206` that is
+//!   all of it as a `200`: it is kept whatever its validators, as there is
+//!   no rest to be had, and waited for. Several elements that play a sound
+//!   at once load it once (Chromium's share what they have loaded).
 //! - A `HEAD` only uses a `GET`'s entry: a fresh one answers it without its
 //!   body; one validated with a `304` is updated, one answered with a
 //!   `200` dropped (that answer has no body to keep). It never makes one.
@@ -44,7 +49,7 @@
 //!   is validated first (Chromium uses it only for loads that ask).
 //! - While a load goes to the network for a key, a later one for the same
 //!   key waits until it is over, then looks again: what it stored, if it
-//!   could store it. Of a large body, or of what answers a `Range`, it
+//!   could store it. Of a large body, or of a part that was asked for, it
 //!   waits for the head alone, and each gets its own. One that waited too
 //!   long goes past the cache.
 
@@ -428,8 +433,15 @@ impl Transaction<'_> {
         validated: bool,
     ) -> RawResponse {
         let is_ranged = self.range.is_some();
+        // Of a `206` that is as good as a `200`.
+        let mut all = None;
         match received.response.status {
-            206 if is_ranged => return self.keep_part(slot, received, stored),
+            206 if is_ranged => {
+                all = self.head_of_all(&received);
+                if all.is_none() {
+                    return self.keep_part(slot, received, stored);
+                }
+            }
             // About the range alone. But the validators come first: a server
             // whose resource is still `stored` says `304`.
             416 if is_ranged => {
@@ -443,24 +455,49 @@ impl Transaction<'_> {
         }
         // Nor a part of the resource nobody asked for.
         if self.head
-            || received.response.status == 206
+            || received.response.status == 206 && all.is_none()
             || !headers::is_storable(&received.response.headers)
         {
             self.cache.remove(&self.key);
             return received.response;
         }
-        let head = self.head_of(&received, received.response.headers.clone());
+        let head =
+            all.unwrap_or_else(|| self.head_of(&received, received.response.headers.clone()));
         let length = received.response.body.wire_length();
+        let is_for_part = self.is_for_part(length);
         let more_of = stored.filter(|stored| self.is_more_of(stored, &head, length));
         let recorder = match more_of {
             Some(stored) => {
                 self.cache.update(&stored.using, head);
-                Recorder::more_of(slot, stored, 0..stored.length, is_ranged)
+                Recorder::more_of(slot, stored, 0..stored.length, is_for_part)
             }
-            None => Recorder::new(slot, &head, length, is_ranged),
+            None => Recorder::new(slot, &head, length, is_for_part),
         };
         received.response.body.record(recorder);
         received.response
+    }
+
+    /// The head that `received`, a `206`, is kept with as a `200` is, if it
+    /// is all of the resource. Not if that is long and can be gone on with:
+    /// what there is of it is of use before all of it is there.
+    fn head_of_all(&self, received: &Received) -> Option<StoredResponse> {
+        let response = &received.response;
+        let (part, length) =
+            parse_content_range(headers::first_value(&response.headers, "content-range")?)?;
+        // Its body says how long it is, or one cut short would pass for all.
+        let is_all =
+            response.body.wire_length() == Some(length) && self.is_asked(response, &part, length);
+        let head = self.head_of(received, whole_headers(&response.headers, length));
+        (is_all && !(length > LARGE_BODY && head.is_resumable())).then_some(head)
+    }
+
+    /// Whether only a part was asked for of a resource `length` bytes long,
+    /// if that is known: a range may be all of it.
+    fn is_for_part(&self, length: Option<u64>) -> bool {
+        self.range.is_some_and(|range| match length {
+            Some(length) => range.of(length) != Some(0..length),
+            None => range != ByteRange::From(0, None),
+        })
     }
 
     /// The part of the resource that `received` is, which was asked for,
@@ -576,7 +613,8 @@ impl Transaction<'_> {
         let head = answer_head(&entry);
         let is_ranged = self.range.is_some();
         // The loads after this one wait for it as for a new one.
-        let slot = (!is_ranged && entry.length <= LARGE_BODY).then_some(slot);
+        let waits = entry.length <= LARGE_BODY && !self.is_for_part(Some(entry.length));
+        let slot = waits.then_some(slot);
         // As a new one, too, a body too long isn't kept unless a part of it
         // was asked for: it is a download, not played.
         let size = entry.response.size().saturating_add(entry.length);

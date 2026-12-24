@@ -697,21 +697,21 @@ fn a_part_of_what_was_an_error_drops_the_error() {
 }
 
 #[test]
-fn a_small_answer_to_a_range_keeps_no_other_load_waiting() {
+fn a_small_answer_to_who_wants_a_part_keeps_no_other_load_waiting() {
     // More than its pipe takes, less than a large one.
     let file = bytes(MIB * 3 / 2);
-    let server = server(&[(
-        "/file",
-        Route::ok("audio/mpeg", file.clone()).with_header("Cache-Control", "max-age=60"),
-    )]);
-    let network = network();
-    let url = server.url("/file");
-    let _playing = stalled(&network, part(&url, "bytes=0-"));
-    // The second is kept: one that had waited in vain would have gone past
-    // the cache.
-    for _ in 0..2 {
-        assert!(body(&network, image(&url)) == file);
-        assert_eq!(hits(&server, "/file"), 2);
+    let route = Route::ok("audio/mpeg", file.clone()).with_header("Cache-Control", "max-age=60");
+    for route in [route.clone(), route.close_delimited()] {
+        let server = server(&[("/file", route)]);
+        let network = network();
+        let url = server.url("/file");
+        let _reading = stalled(&network, part(&url, "bytes=1-"));
+        // The second is kept: one that had waited in vain would have gone past
+        // the cache.
+        for _ in 0..2 {
+            assert!(body(&network, image(&url)) == file);
+            assert_eq!(hits(&server, "/file"), 2);
+        }
     }
 }
 
