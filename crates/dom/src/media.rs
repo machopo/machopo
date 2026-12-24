@@ -863,21 +863,14 @@ impl<'gc> Cx<'_, 'gc> {
                 self.with_media(parent, |media| media.source_added());
             }
         } else if let Some(data) = self.media_data(parent) {
-            let is = |member: &Member<Node>| {
-                member
-                    .get(self.gc)
-                    .is_some_and(|other| Gc::ptr_eq(other, node))
-            };
             // The pointer stays where it is.
-            if is(&data.before_pointer) {
+            let before = data.before_pointer.get(self.gc);
+            if before.is_some_and(|before| Gc::ptr_eq(before, node)) {
                 let previous = next.map_or_else(
                     || self.last_child(parent),
                     |next| self.previous_sibling(next),
                 );
                 data.before_pointer.set(self.gc, previous);
-            }
-            if is(&data.current_source) {
-                data.current_source.set(self.gc, None);
             }
         }
     }
@@ -1821,7 +1814,6 @@ impl<'gc> Media<'_, '_, 'gc> {
             self.data.current_source.set(self.cx.gc, None);
             self.update_playing();
         } else if self.state.source == Source::Element {
-            // A `<source>` taken away meanwhile isn't told.
             if let Some(source) = self.data.current_source.get(self.cx.gc) {
                 self.source_failed(source);
             }

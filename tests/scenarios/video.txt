@@ -1,0 +1,34 @@
+# about:demo's test card, a <video> that nobody hears: it plays by itself
+# where it is seen, before anyone acts on the page, and is paused elsewhere.
+# After a click it is where it is sent, with that second's picture, fills its
+# frame as it is told to, and goes to its end, with its sound too.
+navigate about:demo
+wait-loaded
+wait-text #video-note "Not played yet."
+scroll-to #video-film
+wait-text #video-size "160 × 120 pixels."
+wait-text #video-note "Playing."
+scroll-to h1
+wait-text #video-note "Paused."
+scroll-to #video-film
+wait-text #video-note "Playing."
+click #video-pause-btn
+wait-text #video-note "Paused."
+click #video-start-btn
+wait-text #video-time "0.0 of 3.0 s"
+capture first
+click #video-last-btn
+wait-text #video-time "2.0 of 3.0 s"
+expect-differs first #video-film
+capture contained
+click #video-fit
+capture menu-open
+key ArrowDown
+key Enter
+expect-differs contained #video-film
+screenshot covered
+click #video-loop
+click #video-sound
+click #video-play-btn
+wait-text #video-note "Ended."
+wait-text #video-time "3.0 of 3.0 s"

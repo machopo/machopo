@@ -138,6 +138,7 @@
 - renderer 是自己的 process 時，它同時開著的 data pipe（還沒讀完、還沒放掉的 body 與開啟中的 WebSocket 下行管線）的共用記憶體合計最多 256 MiB：一條 pipe 一塊 ring，長度是 pipe 的容量（載入 body 為 512 KiB，body 的長度知道而且比較短時是放得下它的大小、最小 64 KiB；每條開啟中的 WebSocket 下行管線為 256 KiB，255 條全開合計最多 63.75 MiB）；所以不知道長度（壓縮過的回應都是）或大的 body 同時最多約 512 條。超過的載入或連線失敗：子資源和同步 XHR 是網路錯誤，worker（dedicated 和 shared）的 script 是 `error`，讀 Browser 那一側的 blob 是 `NotReadableError`，導覽 commit `ERR_INSUFFICIENT_RESOURCES` 的錯誤頁，新的 `WebSocket` 關閉 TCP 並派發 `error` 與 `close(1006)`（不結束 renderer）。空著的 ring 每個 renderer 留 8 MiB，超過的放掉，下一陣載入多的時候重建。Chromium 每條 pipe 各建一塊共用記憶體、沒有合計的上限（建不出來時那個載入以 `ERR_INSUFFICIENT_RESOURCES` 失敗）；Firefox 的 body 在訊息裡，一段最多 128 KiB；WebKit 沒有查。
 - 一則訊息的大內容（序列化的資料、`ArrayBuffer`、`ImageBitmap` 的像素）合計超過 1 GiB 時，給別的 process 的 window 的 `postMessage` 和經過 `MessagePort` 送給別的 process 的，收的一方是 `messageerror`（Browser 收到超過的當成壞訊息）。一則裡 64 KiB 以下的這些和 `Blob` 的型別、檔名、帶在訊息裡的內容合計超過 64 MiB（例如 1,025 個將近 64 KiB 的 `ArrayBuffer`），或 `ArrayBuffer`、`ImageBitmap`、`OffscreenCanvas`、`MessagePort` 合計超過 65,536 個時也是（`MessagePort` 照帶；`MessagePort` 本身超過 65,536 個的，那些 port 關掉、不送）。Chromium 沒有這些上限。
 - `URL.createObjectURL()` 的 blob 在頁面的記憶體裡時，Browser 在登記網址時向 renderer 拉一次、放進 blob storage，算在那個 renderer 的 blob 預算（256 MiB，和它讓 Browser 留的其他 blob 合計）上：超過的網址讀不到（網路錯誤），renderer 照常。Chromium 也是先扣、扣得到才向 renderer 要，但上限是整個 profile 的 2 GiB，放不下的還能放到磁碟。拉完之前讀那個網址的載入等它；這段時間裡建立它的 renderer 結束時，在等的載入是網路錯誤（Chromium 的 blob 搬到一半來源沒了，讀的人也是 `ERR_BLOB_SOURCE_DIED_IN_TRANSIT`）。
+- 直接打開影片、聲音或圖片的網址（網址列、連結、`<iframe>`）時，檔案的內容當成文字顯示，是一堆亂碼；Chrome 會播、會顯示。放在 `<video>`、`<audio>`、`<img>` 裡的不受影響。SVG 可以直接打開。
 - 沒有 `Content-Type` 時，僅對未帶 `X-Content-Type-Options: nosniff` 的文件與 iframe 導覽分辨 markup 和純文字（帶 `nosniff` 時固定為 `text/plain`；非導覽請求不嗅探），不像 Chromium 那樣完整地 sniff。
 - header 的值裡有單獨的 CR（後面沒有 LF）時，整個回應當成錯誤（hyper 的 parser 拒絕；RFC 9112 讓收的一方拒絕或當成空白，Chrome 讀得下：WPT 的 `html/cross-origin-embedder-policy/header-parsing.https.html` 的 `\r` 那一項）。
 - DNS 失敗是從 hyper-util 的錯誤訊息辨認的（它沒有專用的錯誤型別）；升級 reqwest 時，`net` 的 `connection_failures` 測試會告訴我們它還對不對。
@@ -278,7 +279,7 @@
 - 有 `loop` 的 `<audio>` 在這些情形接回開頭時有空隙（跳回去，和 Chromium 的一樣）：檔案不到 10 ms、最後一段聲音已經送出去才設 `loop`、不知道總長度的檔案開頭已經丟掉（那時回到還留著的最前面；哪裡都不能跳的就播完）。
 - `<audio>` 暫停時跳到最後，`ended` 是 true，但是不發 `ended` 事件，和 Chrome 一樣（HTML 和 Firefox 會發）。
 - `<audio>` 的網址裡的 `#t=`（Media Fragments）沒有作用，從頭開始播。
-- `HTMLMediaElement` 沒有 `loading`（`loading=lazy` 的 `<audio>` 馬上載入）、`srcObject`、`textTracks`、`audioTracks`、`videoTracks`、`addTextTrack()`、`captureStream()`、`setSinkId()`、`mediaKeys`。
+- `HTMLMediaElement` 沒有 `loading`（`loading=lazy` 的 `<audio>` 馬上載入）、`srcObject`、`textTracks`、`audioTracks`、`videoTracks`、`addTextTrack()`、`captureStream()`、`setSinkId()`、`mediaKeys`；CSS 沒有 `:playing`、`:paused`、`:seeking`、`:buffering`、`:stalled`、`:muted`、`:volume-locked`。
 - `<audio controls>` 的控制列照 Chrome 152（300 × 54，太窄時藏掉的順序也是），不同的地方：
   - 「⋮」直接列出 8 種速度，沒有「下載」，所以 `controlsList` 只有 `noplaybackrate` 有作用；有了它、或長度是無限的（電台）時沒有「⋮」（Chrome 還有「下載」）。
   - 靜音的圖示是喇叭加一個叉（Chrome 是一條斜線）；時間的文字往左約半個 pixel；選單裡的「Normal」只有英文。

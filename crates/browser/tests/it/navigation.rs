@@ -637,20 +637,35 @@ pub(crate) fn tab_launched(
 
 /// A tab with a 200x200 viewport that Viz takes the frames of.
 pub(crate) fn tab_shown(
-    (mut web_contents, host_rx, viz_rx, mut begin_frames): (
+    tab: (
         TestTab,
         Receiver<ContentsEvent>,
         Receiver<VizMsg>,
         BeginFrameSource,
     ),
 ) -> (TestTab, Receiver<ContentsEvent>) {
+    tab_shown_to(tab, |_| {})
+}
+
+/// The same, with a Viz that gives `seen` all it is sent of frames and shared images,
+/// on its thread.
+pub(crate) fn tab_shown_to(
+    (mut web_contents, host_rx, viz_rx, mut begin_frames): (
+        TestTab,
+        Receiver<ContentsEvent>,
+        Receiver<VizMsg>,
+        BeginFrameSource,
+    ),
+    mut seen: impl FnMut(CompositorFrameSinkMsg) + Send + 'static,
+) -> (TestTab, Receiver<ContentsEvent>) {
     let initial_sink = web_contents.frame_sink_id();
+    let initial_client = web_contents.frame_sink_client();
     let viz_host = web_contents.viz_host.clone();
     web_contents.resize(gfx::Size::new(200, 200), 1.0);
     // Viz, minus the drawing: frames are dropped, and `BeginFrame`s go to the
     // renderer back to back, as headless sends them.
     std::thread::spawn(move || {
-        let mut clients = HashSet::from([initial_sink]);
+        let mut clients = HashMap::from([(initial_sink, initial_client)]);
         let mut frame_time = 0.0;
         loop {
             if begin_frames.wants_begin_frame() {
@@ -663,7 +678,7 @@ pub(crate) fn tab_shown(
                         local_surface_id,
                         frame,
                     } = &msg
-                        && clients.contains(&sink)
+                        && clients.contains_key(&sink)
                     {
                         viz_tells_the_browser(
                             &viz_host,
@@ -675,6 +690,17 @@ pub(crate) fn tab_shown(
                         );
                     }
                     begin_frames.did_receive(sink, &msg);
+                    let made = match &msg {
+                        CompositorFrameSinkMsg::CreateSharedImage { mailbox, .. } => Some(*mailbox),
+                        _ => None,
+                    };
+                    seen(msg);
+                    // The memory its pixels came in is the client's again.
+                    if let (Some(mailbox), Some(client)) = (made, clients.get(&sink)) {
+                        client.send(CompositorFrameSinkClientMsg::SharedImagePixelsReturned(
+                            mailbox,
+                        ));
+                    }
                 }
                 // A renderer launched again after one has gone.
                 Ok(VizMsg::InvalidateFrameSinkId(sink)) => {
@@ -682,13 +708,13 @@ pub(crate) fn tab_shown(
                     clients.remove(&sink);
                 }
                 Ok(VizMsg::RegisterFrameSinkId(sink, _, client)) => {
+                    clients.insert(sink, client.clone());
                     begin_frames.add_client(
                         sink,
                         Box::new(move |args| {
                             client.send(CompositorFrameSinkClientMsg::OnBeginFrame(args))
                         }),
                     );
-                    clients.insert(sink);
                 }
                 Ok(_) => {}
                 Err(_) => break,

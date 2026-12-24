@@ -62,3 +62,12 @@ ffmpeg -i chirp.m4a -c copy -bitexact -movflags +frag_keyframe+empty_moov+defaul
 ```sh
 python3 crates/media/tests/data/pictures.py
 ```
+
+`flash-and-beep.mp4` 用來看影音對不對得上：3 秒的黑畫面（64×48，一秒 25 張）和靜音，從 0.52 秒起每 0.68 秒有一張白的，同一刻開始 0.1 秒的 1,000 Hz，共 4 次：
+
+```sh
+FLASH="gte(T,0.5)*lt(mod(T-0.5,0.68),0.04)"; BEEP="gte(t,0.52)*lt(mod(t-0.52,0.68),0.1)"
+ffmpeg -f lavfi -i "color=black:s=64x48:r=25:d=3,format=yuv420p,geq=lum='16+219*$FLASH':cb=128:cr=128" \
+  -f lavfi -i "aevalsrc='0.6*sin(2*PI*1000*t)*$BEEP':s=48000:d=3" \
+  -c:v libopenh264 -b:v 100k -g 25 -c:a aac -b:a 64k -bitexact flash-and-beep.mp4
+```

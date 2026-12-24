@@ -2148,7 +2148,8 @@ fn a_source_before_the_pointer() {
     assert!(page.update().is_empty());
 }
 
-/// The pointer stays where it is as what is before it goes.
+/// The pointer stays where it is as what is before it goes, and that is told all the
+/// same.
 #[test]
 fn a_source_taken_away() {
     let mut page = page(&[]);
@@ -2162,10 +2163,9 @@ fn a_source_taken_away() {
         cx.remove(sources[1].get(cx.gc));
     });
     page.tell(player, failure(false, ""));
-    // Not told: it is no source of the element's any more.
     let loads = page.update();
     assert_eq!(loads[0].url, format!("{AT}two.wav"));
-    assert_eq!(page.tasks(), [""; 0]);
+    assert_eq!(page.tasks(), ["error at one.wav"]);
     let (player, _) = page.make(&loads[0]);
     // The last, with the pointer after it.
     page.on(|cx, _| {
@@ -2173,12 +2173,29 @@ fn a_source_taken_away() {
     });
     page.tell(player, failure(false, ""));
     assert!(page.update().is_empty());
-    assert_eq!(page.tasks(), [""; 0], "the first was tried");
+    assert_eq!(page.tasks(), ["error at two.wav"], "the first was tried");
     page.on(|cx, _| {
         cx.remove(sources[0].get(cx.gc));
     });
     add_sources(&mut page, &[&[("src", "three.wav")]]);
     assert_eq!(page.update()[0].url, format!("{AT}three.wav"));
+}
+
+/// What was tried before the one being loaded goes: the next is the one after it all
+/// the same.
+#[test]
+fn a_source_tried_before_taken_away() {
+    let mut page = page(&[]);
+    let sources = add_sources(
+        &mut page,
+        &[&[], &[("src", "one.wav")], &[("src", "two.wav")]],
+    );
+    let (player, _) = page.player();
+    page.on(|cx, _| {
+        cx.remove(sources[0].get(cx.gc));
+    });
+    page.tell(player, failure(false, ""));
+    assert_eq!(page.update()[0].url, format!("{AT}two.wav"));
 }
 
 /// `src` goes before the children, and what isn't a `<source>` is none.

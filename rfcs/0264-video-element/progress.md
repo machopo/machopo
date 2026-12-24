@@ -15,7 +15,7 @@
 | 1e `renderer`：把畫面交給 Viz；元素要知道的事件 | ✅ | 2026-12-24 |
 | 1f `HTMLVideoElement`：大小、`object-fit`、`Layer::Video`、`resize`、旋轉 | ✅ | 2026-12-24 |
 | 1g 請求的 destination `video`、換下一個 `<source>`、`canPlayType`、靜音的自動播放 | ✅ | 2026-12-24 |
-| 1h WPT、情境、`about:demo`、整段的檢查 | | |
+| 1h WPT、情境、`about:demo`、整段的檢查 | ✅ | 2026-12-24 |
 | 2 WebM，和省著用 | | |
 | 3 控制列、`poster`、全螢幕 | | |
 | 4 script 拿得到畫面 | | |
@@ -75,6 +75,10 @@
 | | `canPlayType()` 說播得了的都播得了；H.264 看 profile 和 level | 單元：`what_a_types_parameter_names`；`cargo test -p media --test it the_types_it_says_it_plays_it_plays`、`cargo test -p dom_api --test it can_play_type` |
 | | 使用者還沒碰過網頁時，靜音的 `<video>` 看得到才播、看不到就停、回來接著播；script 說過 `play()`、`pause()`、`load()` 就不再管 | 瀏覽器：`a_muted_video_plays_by_itself_where_it_is_seen`；`cargo test -p dom --test it muted_video`、`cargo test -p dom --test it what_waits_to_be_seen`、`cargo test -p dom_api --test it a_muted_video_plays_as_its_observer_sees_it` |
 | | 沒碰過網頁時取消靜音，先暫停才出聲，console 有一條警告 | `cargo test -p dom --test it a_muted_video_isnt_heard_before_the_user_acts` |
+| 1h | `about:demo` 的影片自己播、捲走就停、拖曳、換 `object-fit`、打開聲音、播到最後 | `python3 scripts/test.py scenarios video` |
+| | 事件、狀態、拖曳、換檔案、`canPlayType()`、大小、CSP 和 mixed content，照 WPT | `python3 scripts/test.py wpt html/semantics/embedded-content/media-elements/ html/semantics/embedded-content/the-video-element/ mixed-content/` |
+| | 影音對得上：檔案裡同一刻的閃光和嗶聲，畫面交給 Viz 的時間和音效裝置播出的時間一樣；網頁在 Browser 的 process 或自己的都一樣 | `cargo test -p browser --test it a_flash_is_seen_as_its_beep_is_heard` |
+| | 等著的 `<source>` 載入到一半被拿掉，照樣收到 `error` | `cargo test -p dom --test it a_source` |
 
 ## 做過的檢查
 
@@ -165,3 +169,16 @@
 - **自動播放和 Chromium 不同的兩處**：播完的捲回來時不再「播」一次（Chromium 會再發 `play`）；拿掉 `muted` 屬性也當成取消靜音，因為這裡的 player 照那個屬性決定出不出聲。取消靜音時先暫停才告訴 player 音量，不會漏出一點聲音。
 - 三種 observer（script 的、lazy 圖片的、自動播放的）的分別原本是一個 `bool`，改成建立時就定好的 `IntersectionObserverPurpose`。
 - mutation test：弄壞 84 個地方，第一輪漏了 15 個。4 個弄壞的是有沒有都一樣的條件，拿掉了；10 個補了測試，重跑都抓到；剩下 1 個是找元素的 observer 時不看是哪一種（只有圖片在等 lazy 的，所以現在找到的一定是對的），留著是因為 `<video>` 之後也會有 `loading=lazy`。
+
+**1h**
+
+- **WPT 納管多了 115 個檔案**：`media-elements/` 的 `loading-the-media-resource/`、`location-of-the-media-resource/`、`mime-types/`、`offsets-into-the-media-resource/`、`playing-the-media-resource/`、`seeking/` 整個目錄，`the-video-element/` 裡不等 `poster`、`loading=lazy`、控制列的，和散在 CSS、`editing`、CSP、`fetch` 裡有 `<video>` 的。原本因為沒有 `<video>` 預期失敗的，59 份 `.ini` 整份拿掉；`mixed-content` 的 12 個 `video-tag` 原本整個停用，現在全過。
+- **跑的範圍**：納管的檔案裡有 `<video>` 或 `<audio>` 的、媒體元素的請求檢查、`intersection-observer/`，共 430 個測試、2,473 項檢查，都和預期一樣（7 個停用）。版面相關的七個目錄在 1f 跑過。
+- **`media-elements/` 和 `the-video-element/` 納管的 134 個檔案，120 個整個過**。沒過的 14 個：六個要 `moveBefore()`，一個要 `MediaSource`，兩個要 WebM 的影像，兩個 Chrome 也沒過（`networkState_during_progress.html`、`currentSrc.html`），一個三家都沒過（`play-in-detached-document.html`），另外兩個是 `TextTrackCue` 和 `preservesPitch`，和影片無關。
+- **沒有納管的**：`video_initially_paused.html`（拿影片的一張和圖片比，三家都沒過），和要 `poster`、`<track>`、`loading=lazy`、`srcObject`、WebM 影像的。
+- **WPT 找到的一個錯**：`<source>` 的檔案載入到一半，元素被拿掉時，原本不告訴它失敗了。HTML 要告訴它，Chrome 和 Safari 也會（`resource-selection-candidate-moved.html` 等三個），已改。mutation test 弄壞 5 個地方，漏了一個，補了測試（`a_source_tried_before_taken_away`）後都抓到。
+- 兩項沒過的和這份 RFC 無關，在 `fcb60aee`（這個 branch 開始前的 `main`）上另外建一份跑過，一樣沒過：`intersection-observer/cross-origin-iframe.sub.html` 的 `First rAF`、`element-img.https.sub.html` 的 `HTTPS downgrade-upgrade`。
+- 情境整套 166 次都過，`video` 的截圖看過：測試畫面是第 2 秒的那一張，蓋滿它的框。
+- **影音對得上**：真的網頁播一個有閃光和嗶聲的檔案，記下畫面預定出現的時間，和音效裝置播出嗶聲的時間。4 次都差 0.04 毫秒，是嗶聲的第一個波還不夠大的那 2 個 sample；差 1 毫秒以上測試就失敗。比的是預定的時間，螢幕照那個時間換畫面另外有測試（RFC 0261）。喇叭自己晚多少不在裡面（已決定的事項第 1 條）。12 個 process 裡共重複 300 次都過；畫面早 5 毫秒、晚 5 毫秒、一交出去就顯示，三種弄壞的都抓到。
+- `test.py boundary`：84 個情境都和預期一樣；`--explore 20` 的 20 個新 seed 都過。
+- 整段：`cargo test --workspace` 10,018 個過（3 個 ignored）、`clippy`、`cargo fmt --check`、八個 `sanity.py`、`protocol_overview.py --check`、`test.py reftest video/` 都過。之後才加的影音對得上的測試，和 `browser` 的全部（888 個）再跑過一次。

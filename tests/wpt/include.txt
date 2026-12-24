@@ -1110,10 +1110,8 @@ fetch/cross-origin-resource-policy/
 # blocks a renderer's no-cors opaque response that is plainly HTML, XML or
 # JSON): `fetch/orb/` is the full ORB's, tentative, `fetch/corb/` its
 # predecessor's. Their results are Chrome's but where machopo lacks what
-# a test uses: `<video>` (the `.any.html` files' later subtests don't run
-# after the first one with it times out; the `.worker`
-# ones have the `fetch()` subtests alone), `<link rel=preload>`, and blob
-# URLs kept apart by origin (`script-html-via-cross-origin-blob-url`).
+# a test uses: `<link rel=preload>`, and blob URLs kept apart by origin
+# (`script-html-via-cross-origin-blob-url`).
 # `fetch()` gets an empty opaque response, not an error, as in Chrome.
 fetch/orb/
 fetch/corb/
@@ -1128,7 +1126,7 @@ fetch/security/
 
 # Fetch Metadata request headers (`Sec-Fetch-Site`, `-Mode`, `-Dest`, `-User`):
 # those files of `fetch/metadata/` that don't depend on `window.open`,
-# `document.open()`, SVG `<image>`, `<video>`/`<form>`/`@font-face`/
+# `document.open()`, SVG `<image>`, `<form>`/`@font-face`/
 # `<link rel=preload>`, or `css-images`'s upstream timeout bug. The `.any.js`
 # files' service worker variants error, and `Sec-Fetch-Storage-Access` isn't
 # implemented.
@@ -1142,6 +1140,8 @@ fetch/metadata/generated/fetch.https.sub.html
 fetch/metadata/generated/fetch.sub.html
 fetch/metadata/generated/element-audio.https.sub.html
 fetch/metadata/generated/element-audio.sub.html
+fetch/metadata/generated/element-video.https.sub.html
+fetch/metadata/generated/element-video.sub.html
 fetch/metadata/generated/element-iframe.https.sub.html
 fetch/metadata/generated/element-iframe.sub.html
 fetch/metadata/generated/element-img.https.sub.html
@@ -1247,21 +1247,52 @@ content-security-policy/reporting/
 content-security-policy/reporting-api/
 content-security-policy/sandbox/
 
-# `<audio>`: the files that test it, most of them along with `<video>`, which
-# does nothing here, so that those time out once the audio's part is done.
-# Not those that wait for what `<audio>` hasn't: `loading=lazy`, `srcObject`
-# and `MediaSource`.
+# `<audio>` and `<video>`: the files that test them, and those of other areas that
+# have a `<video>`. Not those that wait for what they haven't: `controls` of a
+# `<video>`, `poster`, `<track>`, `loading=lazy`, `srcObject` and `MediaSource`;
+# nor those of WebM's pictures alone. `video_initially_paused.html` compares a
+# picture with an image of it, which no browser draws alike.
 content-security-policy/media-src/media-src-7_2.html
 content-security-policy/media-src/media-src-7_2_2.sub.html
+content-security-policy/media-src/media-src-blocked-blob-url.html
+content-security-policy/media-src/media-src-blocked-data-url.html
+content-security-policy/media-src/media-src-blocked.sub.html
+css/CSS2/linebox/video-needs-layout-crash.html
+css/CSS2/normal-flow/video-paint-order.html
+css/css-break/table/repeated-section/special-elements-crash.html
+css/css-contain/content-visibility/content-visibility-video.html
+css/css-flexbox/fixedpos-video-in-abspos-quirk-crash.html
+css/css-flexbox/flexbox-basic-video-horiz-001.xhtml
+css/css-flexbox/flexbox-basic-video-vert-001.xhtml
+css/css-multicol/crashtests/nested-multicol-spanner-reframe.html
+css/css-multicol/crashtests/video-container-become-multicol.html
+css/css-overflow/overflow-video-hidden.html
+css/css-overflow/overflow-video.html
+css/css-pseudo/chrome-486467574.html
+css/css-sizing/aspect-ratio/replaced-element-003.html
+css/css-sizing/intrinsic-size-fallback-replaced.html
+css/css-sizing/intrinsic-size-fallback-video.html
+editing/crashtests/blur-from-rtl-editing-host-containing-big-video.html
+editing/crashtests/delete-at-start-of-first-li-in-ol-in-video.html
 editing/crashtests/deleteforward-from-before-meta-pre-line-container-containing-audio.html
+editing/crashtests/insertAdjacentElement-beforeBegin-first-br-in-video.html
+editing/crashtests/move-focused-editing-host-and-add-selection-range-to-another-editing-host-behind-dialog.html
+fetch/range/non-matching-range-response.html
+html/rendering/replaced-elements/attributes-for-embedded-content-and-images/video-aspect-ratio.html
+html/rendering/replaced-elements/attributes-for-embedded-content-and-images/video-default-object-height-constrained-by-max-width.html
+html/rendering/replaced-elements/attributes-for-embedded-content-and-images/video-default-object-width-constrained-by-max-height.html
+html/rendering/replaced-elements/attributes-for-embedded-content-and-images/video-inline-size-containment-no-crash.html
+html/rendering/replaced-elements/attributes-for-embedded-content-and-images/video-intrinsic-width-height.html
 html/rendering/replaced-elements/embedded-content-rendering-rules/audio-controls-001.html
 html/rendering/replaced-elements/embedded-content-rendering-rules/audio-controls-002.html
 html/rendering/replaced-elements/embedded-content-rendering-rules/audio-without-controls.html
 html/rendering/replaced-elements/embedded-content/audio-controls-intrinsic-size.html
-html/rendering/widgets/shadow-dom.html
+html/rendering/replaced-elements/embedded-content/video-stacking-hit-test.html
 html/semantics/embedded-content/media-elements/audio_loop_base.html
 html/semantics/embedded-content/media-elements/audio_loop_seek_to_eos.html
 html/semantics/embedded-content/media-elements/audio_volume_check.html
+html/semantics/embedded-content/media-elements/autoplay-allowed-by-permissions-policy-attribute.https.sub.html
+html/semantics/embedded-content/media-elements/autoplay-allowed-by-permissions-policy.https.sub.html
 html/semantics/embedded-content/media-elements/autoplay-supported-by-permissions-policy.html
 html/semantics/embedded-content/media-elements/controlsList.tentative.html
 html/semantics/embedded-content/media-elements/crashtests/no-blocking-loads-gc-crash.html
@@ -1293,14 +1324,19 @@ html/semantics/embedded-content/media-elements/event_timeupdate.html
 html/semantics/embedded-content/media-elements/event_timeupdate_noautoplay.html
 html/semantics/embedded-content/media-elements/event_volumechange.html
 html/semantics/embedded-content/media-elements/historical.html
-html/semantics/embedded-content/media-elements/loading-the-media-resource/autoplay-overrides-preload.html
-html/semantics/embedded-content/media-elements/location-of-the-media-resource/currentSrc.html
+html/semantics/embedded-content/media-elements/interfaces/HTMLElement/HTMLMediaElement/crossOrigin.html
+html/semantics/embedded-content/media-elements/loading-the-media-resource/
+html/semantics/embedded-content/media-elements/location-of-the-media-resource/
+html/semantics/embedded-content/media-elements/mime-types/
 html/semantics/embedded-content/media-elements/networkState_during_loadstart.html
 html/semantics/embedded-content/media-elements/networkState_during_progress.html
 html/semantics/embedded-content/media-elements/networkState_initial.html
 html/semantics/embedded-content/media-elements/no-autoplay-audio-history-back-does-not-play.html
+html/semantics/embedded-content/media-elements/offsets-into-the-media-resource/
 html/semantics/embedded-content/media-elements/paused_false_during_play.html
 html/semantics/embedded-content/media-elements/paused_true_during_pause.html
+html/semantics/embedded-content/media-elements/played-loop.html
+html/semantics/embedded-content/media-elements/playing-the-media-resource/
 html/semantics/embedded-content/media-elements/preload_reflects_none_autoplay.html
 html/semantics/embedded-content/media-elements/preserves-pitch.html
 html/semantics/embedded-content/media-elements/ready-states/autoplay.html
@@ -1310,8 +1346,11 @@ html/semantics/embedded-content/media-elements/readyState_during_loadeddata.html
 html/semantics/embedded-content/media-elements/readyState_during_loadedmetadata.html
 html/semantics/embedded-content/media-elements/readyState_during_playing.html
 html/semantics/embedded-content/media-elements/readyState_initial.html
+html/semantics/embedded-content/media-elements/seeking/
 html/semantics/embedded-content/media-elements/src_reflects_attribute_not_source_elements.html
 html/semantics/embedded-content/media-elements/user-interface/muted.html
+html/semantics/embedded-content/media-elements/video_loop_base.html
+html/semantics/embedded-content/media-elements/video_volume_check.html
 html/semantics/embedded-content/media-elements/volume_nonfinite.html
 html/semantics/embedded-content/media-elements/volumechange-ratechange-queue-task.html
 html/semantics/embedded-content/the-audio-element/audio-appendChild-to-inactive-document-crash.html
@@ -1320,7 +1359,20 @@ html/semantics/embedded-content/the-audio-element/audio-with-replaced-after-pseu
 html/semantics/embedded-content/the-audio-element/audio_001.htm
 html/semantics/embedded-content/the-audio-element/audio_002.htm
 html/semantics/embedded-content/the-audio-element/audio_constructor.html
+html/semantics/embedded-content/the-embed-element/embed-ignored-in-media-element.html
+html/semantics/embedded-content/the-embed-element/embed-represent-nothing-03.html
 html/semantics/embedded-content/the-object-element/object-ignored-in-media-element.html
+html/semantics/embedded-content/the-video-element/resize-during-playback.html
+html/semantics/embedded-content/the-video-element/video-import-to-inactive-document-crash.html
+html/semantics/embedded-content/the-video-element/video-tabindex.html
+html/semantics/embedded-content/the-video-element/video_content_image.htm
+html/semantics/embedded-content/the-video-element/video_content_text.htm
+html/semantics/embedded-content/the-video-element/video_crash_empty_src.html
+html/semantics/embedded-content/the-video-element/video_size_preserved_after_ended.html
+html/semantics/embedded-content/the-video-element/video_timeupdate_on_seek.html
+html/semantics/grouping-content/the-ol-element/grouping-ol.html
+infrastructure/assumptions/allowed-to-play.html
+touch-events/touch-action-document-crash.html
 # What a file is told by, whatever its `Content-Type` says.
 mimesniff/media/media-sniff.window.js
 
@@ -1335,7 +1387,7 @@ subresource-integrity/subresource-integrity.html
 # ancestor-chain OR blocking across frames and workers) and Upgrade Insecure
 # Requests (`upgrade-insecure-requests`, `UpgradeInsecureNavigationsSet`,
 # `Upgrade-Insecure-Requests: 1`). Tests exercising unimplemented elements or
-# APIs (`<video>`, `<object>`, `<link rel="prefetch">`, Worklets)
+# APIs (`<object>`, `<link rel="prefetch">`, Worklets)
 # carry minimal expectations or are disabled where they hang.
 mixed-content/
 upgrade-insecure-requests/
@@ -1359,7 +1411,7 @@ reporting/
 # `allow-top-navigation`, its history) and its new windows. Their results
 # are Chrome's but where machopo lacks what a test uses: cross-site `window.open`,
 # form submission, modals (`alert`), downloads and `XMLHttpRequest`,
-# `<video>`, PDF, `document.domain`, CSP's `sandbox`.
+# PDF, `document.domain`, CSP's `sandbox`.
 html/browsers/sandboxing/
 html/semantics/embedded-content/the-iframe-element/iframe_sandbox_allow_script.html
 html/semantics/embedded-content/the-iframe-element/iframe_sandbox_allow_top_navigation-1.html
@@ -4440,8 +4492,8 @@ css/css-transforms/webkit-transform-origin-x-supports-crash.html
 css/css-transforms/z-index-does-not-apply.html
 
 # `object-fit` and `object-position` (css/css-images): on `<img>` and
-# `<canvas>` (`<embed>`, `<object>` and `<video>` machopo hasn't), and their
-# parsing.
+# `<canvas>` (`<embed>` and `<object>` machopo hasn't, nor the `poster` that
+# those with a `<video>` use), and their parsing.
 css/css-images/object-fit-contain-png-001c.html
 css/css-images/object-fit-contain-png-001i.html
 css/css-images/object-fit-contain-png-002c.html
@@ -8073,7 +8125,7 @@ html/dom/elements/the-innertext-and-outertext-properties/
 # Fullscreen API (`Element.requestFullscreen()`, `Document.exitFullscreen()`,
 # `fullscreenEnabled`, `fullscreenElement`, `:fullscreen` / `::backdrop`,
 # OOPIF coordination). Out-of-scope timeout tests (Keyboard Lock, `<object>`,
-# empty `<video>`/`<frameset>` crashtests) are disabled in `metadata/`.
+# `<frameset>` crashtests) are disabled in `metadata/`.
 fullscreen/
 
 # Storage Access API (`Document.prototype.hasStorageAccess()` /
