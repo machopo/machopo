@@ -1335,7 +1335,7 @@ subresource-integrity/subresource-integrity.html
 # ancestor-chain OR blocking across frames and workers) and Upgrade Insecure
 # Requests (`upgrade-insecure-requests`, `UpgradeInsecureNavigationsSet`,
 # `Upgrade-Insecure-Requests: 1`). Tests exercising unimplemented elements or
-# APIs (`<audio>`, `<video>`, `<object>`, `<link rel="prefetch">`, Worklets)
+# APIs (`<video>`, `<object>`, `<link rel="prefetch">`, Worklets)
 # carry minimal expectations or are disabled where they hang.
 mixed-content/
 upgrade-insecure-requests/

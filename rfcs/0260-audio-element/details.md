@@ -4,11 +4,12 @@
 
 **這些事實怎麼來的**（2026-12-22）：
 
-- machopo 的現況是讀程式和 grep 出來的。
+- 做之前的 machopo 是讀程式和 grep 出來的。
 - Chromium、Firefox、WebKit 的是當天的 `main`，從原始碼讀的；`cpal` 是 v0.18.2 的原始碼；`cubeb` 是 0.39.0 的 `Cargo.toml`、build script 和 API。
-- 沒有編譯、沒有實際放過聲音。延遲、準不準、換裝置時的行為都要等原型。標【推論】的是從讀到的東西推出來的，標【照記憶】的沒有查。
+- 寫的時候還沒有編譯、沒有放過聲音。之後量的各自寫著日期和機器：「原型量到的」、「拖曳、下載和 `loop`：量三家」、「事件的順序」、「拆 MP4 和 WebM」。標【推論】的是從讀到的東西推出來的，標【照記憶】的沒有查。
+- Firefox 和 WebKit 的播放流程，除了各條決定寫到的，沒有讀。
 
-## machopo 的現況
+## 做之前的 machopo
 
 已經有、用得上的：
 
@@ -25,7 +26,7 @@
 | 惰性的背景 thread | `renderer` 的 `canvas_encoder.rs`、`font_decoder.rs`，結果用 `MainThreadTask` 排回 | `Media` thread |
 | 每個 renderer 的額度 | `browser` 的 `renderer_budget.rs` | stream 的數量和 PCM 的量 |
 
-缺的、要改的：
+那時缺的、要改的：
 
 - `audio`、`video` 只是認得的標籤名（`dom_api` 的 `html.rs`、`declare.rs`），interface 是 `HTMLElement`。
 - `protocol` 的 `RequestDestination` 沒有 `audio`、`video`。CSP 的 `media-src` 已經解析，沒有請求對應到它；`mixed_content.rs` 的可升級的一類只有圖片。
@@ -58,9 +59,62 @@
 - **PulseAudio 上 `Host` 只建一個**：每個是一條連線和一條 thread，丟掉之後不會關，而 server 給所有程式的連線有上限；每次要問預設的裝置就建一個，約一分鐘就會讓別的程式也連不上（原型碰到過）。
 - **PulseAudio 的連線會因為 process 被暫停而斷**（睡眠再醒來、`SIGSTOP`）：`cpal` 回報 `StreamInvalidated`，要連 `Host` 一起重建。這是 `pulseaudio` 的 reactor 遇到 `EINTR` 就結束。
 - **PulseAudio 上要用 `BufferSize::Fixed`**：`Default` 由 server 決定，PipeWire 是 2 秒（原型量過）。
-- **PulseAudio 的延遲是另一條 thread 輪詢來的**，兩次之間用推算的：準不準要在原型量。
-- **WASAPI 的程式有幾個 `.expect`**（例如 `QueryPerformanceCounter`）：失敗時 panic 在 `cpal` 的 thread 上。這個函式在 Windows XP 之後不會失敗【照記憶】；其他幾個原型時看過。
+- **PulseAudio 的延遲是另一條 thread 輪詢來的**，兩次之間用推算的：原型量過，用每次 callback 說的就準。
+- **WASAPI 的程式有幾個 `.expect`**（例如 `QueryPerformanceCounter`）：失敗時 panic 在 `cpal` 的 thread 上。這個函式在 Windows XP 之後不會失敗【照記憶】。
 - **ALSA 是必要的依賴**：只用 PulseAudio 也要編 `alsa-sys`，所以一定要 `libasound2-dev`。PulseAudio 的後端用 `pulseaudio` 0.3.2（MIT，用 Rust 寫的協定），依賴裡沒有 `libpulse`；它的 README 寫要 `libpulse-dev`，實際不需要（原型編過）。
+
+### 原型量到的
+
+2026-12-22 到 12-23，用兩個不合併的原型（`prototype/`、`pull-prototype/`，做完之後刪掉了，在 `36c800fe` 找得到，連同怎麼跑）。機器：MacBook Air（Apple Silicon，macOS 26.7.3，內建喇叭）；Framework Laptop 13（AMD Ryzen AI 300，Fedora 45，PipeWire 1.6.12，內建喇叭）；桌機 NUC13RNGi9（i9-13900K，Windows 11，2.4 GHz 無線耳機、DELL 螢幕、USB 麥克風 AT2020USB-X）。裝置都是 48 kHz。
+
+**`cpal` 能不能用**
+
+| | macOS | Linux | Windows |
+| --- | --- | --- | --- |
+| 開輸出會不會改到裝置 | 不會：取樣率、格式、buffer 播之前、播的時候、之後都一樣 | — | — |
+| 一次 callback 和說的延遲 | 512 個 frame，12.9 ms | 要自己指定：512 個 frame 是約 33 ms，不指定是 2,000 ms | 480 個 frame，約 32 ms，不用指定 |
+| 30 分鐘差多少（每 10 秒一聲，180 聲都錄到） | 0.06 ms | 0.03 ms | 0.01 和 −0.02 ms（兩個裝置） |
+| 實際比說的晚多少 | 12.16 ms；補上 `cpal` 沒算的 `stream latency`（11.58 ms）剩 0.6 ms | 2.28 ms | 看裝置，見下面 |
+| 換預設的裝置 | 自己接過去，斷 331 到 427 ms，回報 `DeviceChanged` | PipeWire 自己改接，callback 最長的間隔 26 到 79 ms，什麼都不回報 | 自己接過去，斷 25 到 67 ms，回報 `StreamInvalidated`；不重開的話說的延遲越換越多（32、60、90、1,933、1,967 ms），重開就對 |
+| 睡眠再醒來 | 1 秒內自己回來，什麼都不回報 | 回報 `StreamInvalidated`，要連 `Host` 一起重建 | 1 秒內自己回來，什麼都不回報 |
+| 和別的程式同時出聲 | 沒有另外試 | 兩邊都聽得到 | 沒有另外試 |
+
+- **Linux 和 Windows 的第一個 callback 說的延遲是 0**，開始播之後的第一個時間不能用。
+- **延遲要每次 callback 重新拿**：macOS 上換裝置時從 170.7 ms（AirPods）跳到 12.9 ms；Linux 上照整段的直線推算，同樣的 180 聲差到 9.94 ms。
+- **callback 裡不能拿鎖**：原型的主 thread 拿著鎖去問 Core Audio 預設的裝置，callback 等那把鎖，Core Audio 等 callback，約 2 秒就整個停住。
+- **睡著的時間**在 Windows 上算在 `Instant` 裡，在 macOS 上不算。
+- Linux 上只要 ALSA 的開發套件就編得過，執行檔只連結 `libasound`。
+
+**Windows 的喇叭實際晚多少**（2026-12-23，有線耳機貼著麥克風，每秒一聲）：
+
+| | DELL 螢幕的耳機孔（AMD 的驅動） | 電腦的耳機孔（Realtek USB Audio，Realtek 自己的驅動） |
+| --- | --- | --- |
+| 只看送去裝置的數位訊號（loopback） | 0.60 ms | 16.69 到 16.82 ms（重開四次） |
+| 耳機加麥克風 | 34.48 ms，中間九成 34.46 到 34.51（46 聲） | 61.24 ms，中間九成 61.19 到 61.29（61 聲） |
+| 對照，故意晚 30 ms | 64.48 ms | 91.17 ms |
+| 減掉麥克風的，**耳機孔晚多少** | **約 5 到 12 ms** | **約 32 到 39 ms** |
+
+- 麥克風自己晚約 22 到 30 ms：錄滑鼠按鍵的聲音，和系統收到按下的時間比，25 下在 20.5 到 22.5 ms；再加上滑鼠傳過來的時間，沒有量，當成 1 到 8 ms【推論】。
+- **Realtek 的超過 20 ms，不靠麥克風的數字也成立**：兩個耳機孔用同一副耳機、同一支麥克風，差 26.8 ms，而 DELL 的不會比說的早。多出來的裡面約 16 ms 在數位訊號就看得到，約 11 ms 在那之後。沒有換成 Windows 內建的驅動試過。
+- **系統沒有說**：兩個裝置的 `GetStreamLatency` 都回 0，播放的位置（`IAudioClock`）也沒有算進去。Chromium（`audio_low_latency_output_win.cc`）和 Firefox（`cubeb_wasapi.cpp`）都是「寫了多少」減「播放的位置」，沒有另外補，所以在這個裝置上也會晚這麼多【推論，沒有量】。
+- 內建的和無線的麥克風不能拿來量喇叭：MacBook Air 的比 AT2020 晚 30.1 ms，自己卻報 50 ms；無線耳機的約 97 ms。
+
+**Browser 要了，renderer 來不來得及答**（用 `ipc` 真的通道和兩個 process，不出聲、不解碼；忙的 thread 一半在複製記憶體；每次 20 秒，40 ms 一段是 500 段）。每一格是來不及的段數和最慢的：
+
+| 40 ms 一段 | 閒著 | 忙的 thread 和核心一樣多 | 核心的三倍 |
+| --- | --- | --- | --- |
+| Linux（24 條邏輯核心），共用現有的通道 | 2.5 ms 以內 | 0，18.0 ms | 5，55.7 ms |
+| Linux，第二條通道 | 2.5 ms 以內 | 0，7.4 ms | 0，17.1 ms |
+| macOS（10 個核心），只有聲音的通道 | 0，5.3 ms | 8 次都是 0，16.8 到 39.8 ms | 0，6.4 ms |
+| macOS，提高成即時的 | 沒有量 | 0，0.11 ms（3 次） | 沒有量 |
+| Windows（32 條邏輯核心），只有聲音的通道 | 0，1.1 ms | 0，19.3 ms（2 次） | 5 次裡 4 次來不及，130 到 251 段，最慢 162.4 ms |
+| Windows，提高成 `TIME_CRITICAL` | 0，3.2 ms | 0，1.2 ms（2 次） | 0，3.4 ms（5 次） |
+
+- **10 ms 一段**（Web Audio 會用的）：一般的優先權在三個平台上忙的時候都來不及。Linux 的第二條通道，72 條忙的 thread 時 2,000 段裡 47 段；nice −11 最慢 8.5 ms，即時的 0.8 ms，`SyncSocket` 那一種加即時的 0.6 ms。macOS 即時的 0.08 ms，Windows 提高之後最慢 5.5 ms。
+- **只提高聲音的 thread、讀通道的不提高，沒有用**：Linux 上共用通道時還是有 770 次來不及。
+- **Windows 上晚的是 Browser 要的那條 thread，不是 renderer 答得慢**：callback 前面那條 40 ms 的 ring 也擋不住，所以兩邊都要提高。
+- **macOS 剛好佔滿時最慢，更忙反而沒事**（10 ms 一段，4、6、11、12、16、20 條忙的 thread 時都來得及，10 條時來不及的最多）：比核心多時，一直在忙的 thread 會被系統降優先權【推論】。編譯程式預設就是一個核心一條。QoS `user-interactive` 沒有用。
+- `rtkit` 對次數有上限，20 秒內要太多次會回 `Access denied`。
 
 ### 和 `cubeb`、自己寫的比較
 
@@ -143,7 +197,7 @@ machopo 的（README 已決定的事項第 6 條）最像 Firefox：聲音專用
 
 - Chromium 選影片的畫面時，容許的誤差是半個畫面的時間，最少 16.7 ms、最多 125 ms；還不知道畫面多長時先用 15 ms，註解寫的根據是 ATSC IS/191（`video_renderer_algorithm.cc`）。24 fps 的半個畫面是 20.8 ms。
 - 聲音的時鐘的誤差會加在這上面，所以它自己要在這個量級以內。
-- **怎麼量**：原型每秒放一個短的「嗒」，同一台機器用麥克風錄回來，比「回報的出喇叭時間」和「錄到的時間」。量到的是輸出加輸入兩邊的誤差；兩邊少報延遲時會往同一個方向加，所以總和過了，輸出這一邊就過了。總和沒過時才要另外分開量：錄滑鼠按鍵的聲音，和系統收到按下的時間比，就是麥克風那一邊（Windows 這樣量的，`progress.md` 的 1c）。沒有麥克風的機器用線把輸出接回輸入。
+- **怎麼量**：原型每秒放一個短的「嗒」，同一台機器用麥克風錄回來，比「回報的出喇叭時間」和「錄到的時間」。量到的是輸出加輸入兩邊的誤差；兩邊少報延遲時會往同一個方向加，所以總和過了，輸出這一邊就過了。總和沒過時才要另外分開量：錄滑鼠按鍵的聲音，和系統收到按下的時間比，就是麥克風那一邊（Windows 這樣量的，「原型量到的」）。沒有麥克風的機器用線把輸出接回輸入。
 - **藍牙不算在條件裡**：它的延遲看耳機自己報多少，只記下來。
 
 ### 一段 PCM 要多少
@@ -194,6 +248,78 @@ server 沒寫 `Accept-Ranges` 時 `seekable` 也是全部，拖曳那次收到 `
 ### ORB
 
 `services/network/public/cpp/orb/`：每個 `URLLoaderFactory` 一個 `PerFactoryState`，是一組網址。回應的開頭看出是聲音或影像時把網址加進去；從中間開始的 `206`，網址在裡面才放行。這一組沒有上限；machopo 的放在 Browser，要有。
+
+## 拖曳、下載和 `loop`：量三家
+
+第 3 段的決定（已決定的事項第 20 到 28 條）之前量的。2026-12-23，Linux，HTTP/1.1，本機的 server。一頁 8 個 10 MB 的 MP3，過一陣子再向同一個 server 要一個小檔案，看它拿不拿得到、大檔案的請求什麼時候斷掉。
+
+| | machopo（`6c7d4545`） | Chromium | Firefox 162 |
+| --- | --- | --- | --- |
+| 沒按播放，預設的 `preload` | 到結束（5 秒）都拿不到 | 馬上取消，拿得到 | 馬上取消，拿得到 |
+| 沒按播放，`preload="auto"` | 到結束（5 秒）都拿不到 | 約 15 秒後取消 | 44 秒都沒有取消 |
+| 播 1.5 秒再暫停 | 到結束（5 秒）都拿不到 | 約 15 秒後取消 | 43 秒都沒有取消 |
+
+- 停著的連線，server 送出了 3.4 到 5.1 MiB，machopo 只收 2 MiB：其餘的在 socket 的 buffer 裡，取消時丟掉。
+- Firefox 要等它啟動完再放 `<audio>`：啟動後大約第一秒內的請求走舊的建立連線的方式，之後的走 Happy Eyeballs，兩種各算 6 條，混在一起時小檔案拿得到。
+
+`<audio>` 的網址先轉到第二個網站，拖到還沒下載的地方：
+
+| 第二個網站對拖曳的請求 | Chromium | Firefox 162 |
+| --- | --- | --- |
+| 照樣回 `206` | 直接向第二個網站要，跳過去了 | 同左 |
+| 轉到第三個網站 | `error`，沒有連到第三個 | 連到第三個之後 `error` |
+| 回 `403` | `error` | `error` |
+
+拖到 10 分鐘的 MP3 的 8 個位置（60 到 570 秒），聽到的和 `currentTime` 差幾秒。檔案的音高跟著時間升高，用 Web Audio 量音高：
+
+| | Chromium | Firefox 162 | 照比例算（計算的，200 個位置） | 照對照表算（計算的，200 個位置） |
+| --- | --- | --- | --- | --- |
+| 固定位元率 | 0.1 以內 | 0.7 以內 | 0.03 以內 | 沒有對照表 |
+| 變動位元率，內容平均 | 0.7 到 1.8 | 1.0 到 7.1（4 個位置沒錄到聲音，不算） | 最多 21，平均 8 | 最多 5.8，平均 1.6 |
+| 變動位元率，前半安靜、後半很吵 | 0.5 到 4.7 | 19 到 147 | 最多 153，平均 79 | 最多 5.4，平均 1.8 |
+
+同樣的變動位元率的檔案沒有 Xing 時，600 秒的 `duration`：前半安靜的 Chromium 1232 秒、Firefox 1202 秒；內容平均的 407 秒、397 秒。
+
+server 說得比較少時，600 秒的固定位元率的 MP3（沒有 Xing），播 1.5 秒後拖到 300 秒：
+
+| server | Chromium | Firefox 162 |
+| --- | --- | --- |
+| 支援 `Range`，沒寫 `Accept-Ranges` | 和有寫的一樣 | 同左 |
+| 不支援 `Range`，有長度 | `seekable` 是 0 到 0，跳回 0 秒 | `seekable` 是下載過的，停在下載到的最後 |
+| 沒有長度（chunked），下載得完 | `duration` 一直是 `Infinity`，`seekable` 是 0 到 `Infinity`，跳過去了 | 下載完之後 `duration` 變成 600，跳過去了 |
+| 沒有長度，照播放的速度送（直播） | `duration` 是 `Infinity`，`seekable` 是 0 到 `Infinity`，等了 4 秒沒有 `seeked` | `duration` 是 `Infinity`，`seekable` 是下載過的，停在下載到的最後 |
+
+`loop` 接回開頭時的空隙，2 秒的單音循環 5 次，用 Web Audio 量（WAV、MP3、FLAC 都一樣）：Chromium 5.6 到 8.5 ms，Firefox 162 沒有。兩家每次都有 `seeking`、`seeked`，沒有 `ended`。
+
+**伺服器等多久就斷**：Apache 2.4.72，預設的 `Timeout`（60 秒），20 MB 的檔案。讀 2 MiB 之後停 5 秒再讀，全部拿得到；停 90 秒，只拿到 5,051,390 個 byte，然後不聲不響地斷了。nginx 的 `send_timeout` 預設也是 60 秒。128 kbps 的檔案，2 MiB 的一半要播 65 秒。
+
+## 事件的順序
+
+2026-12-23，Linux，Chrome for Testing 152.0.7977.82 和 Firefox，headless，2 秒的 WAV。machopo 的拖曳照 Chrome 的，`loop` 的接縫照 Firefox 的（它也是無縫的），`dom` 的測試就是這兩張表。
+
+| 做什麼 | Chrome 發的事件 |
+| --- | --- |
+| 暫停時跳到 1 秒（或跳到現在的位置） | `seeking`、`timeupdate`、`seeked`、`canplay`、`canplaythrough` |
+| 暫停時跳到最後 | 一樣；`ended` 變成 true，但是不發 `ended` |
+| 接著 `play()` | `seeking`、`play`、`waiting`、`timeupdate`、`seeked`、`canplay`、`playing`、`canplaythrough`，從 0 開始 |
+| 播放中跳到 1 秒 | `seeking`、`waiting`、`timeupdate`、`seeked`、`canplay`、`playing`、`canplaythrough` |
+| 播放中連跳兩次 | `seeking`、`waiting`、`seeking`、`timeupdate`、`seeked`、`canplay`、`playing`、`canplaythrough` |
+| 播放中跳了馬上暫停 | `seeking`、`waiting`、`timeupdate`、`pause`、`timeupdate`、`seeked`、`canplay`、`canplaythrough` |
+| 播放中跳到最後 | `seeking`、`waiting`、`timeupdate`、`seeked`、`canplay`、`playing`、`canplaythrough`、`timeupdate`、`pause`、`ended` |
+| 檔案的資訊還沒來時設 | `durationchange`、`loadedmetadata`、`seeking`、`timeupdate`、`seeked`、`loadeddata`、`canplay`、`canplaythrough` |
+
+設完馬上讀：`currentTime` 是新的位置、`seeking` 是 true、`readyState` 是 1。Firefox 不同的地方：`readyState` 晚一點才降、暫停時跳到最後也發 `ended`、有 `fastSeek()`（Chrome 沒有）。
+
+| 做什麼 | Chrome（播完跳回去） | Firefox（無縫） |
+| --- | --- | --- |
+| 播到結尾 | `seeking`、`waiting`、`timeupdate`、`seeked`、`canplay`、`playing`、`canplaythrough`；`readyState` 降到 1 再回來 | `seeking`、`timeupdate`、`seeked`；`readyState` 一直是 4 |
+| 播放中跳到最後 | 跳的那一串，接著上面那一串 | 跳的那一串，接著上面的三個 |
+| 播到 1.8 秒才設 `loop` | 會循環 | 一樣 |
+| 播到 1.9 秒拿掉 `loop` | 到 2 秒時 `timeupdate`、`pause`、`ended` | 一樣 |
+| 暫停時跳到最後 | 停在那裡，`ended` 是 false；`play()` 從 0 開始 | 一樣 |
+| 播完之後才設 `loop` | `ended` 變成 false，還是暫停；`play()` 從 0 開始 | `ended` 還是 true |
+
+兩家在接縫之後 `played` 都是播過的每一段，到結尾和從 0 開始各一段。
 
 ## 拆 MP4 和 WebM
 
@@ -255,14 +381,7 @@ server 沒寫 `Accept-Ranges` 時 `seekable` 也是全部，拖曳那次收到 `
 - 45 個的 video 那一半這份做完時還是失敗，大部分會逾時：audio 的那一半過了之後一直等 video 的事件。
 - `track/` 有 153 個檔案，不在範圍內。
 - 第 2 段列進 `tests/wpt/include.txt` 的是這個目錄裡 audio 的部分至少過一項的 51 個。第 3 段加上 `loop` 的 `audio_loop_base.html` 和 `audio_loop_seek_to_eos.html`。第 4 段加上 `controlsList.tentative.html` 和 `preserves-pitch.html`，還有 `html/rendering/` 裡控制列的 4 個。沒有列的，和各要等什麼：`playbackRate.html`（全部是 `<video>`）；`user-interface/muted-playbackrate.tentative.html`（要最快和最慢時靜音，已決定的事項第 31 條照 Chrome，都有聲音）；`MediaSource`、`srcObject`（不在範圍內）；`moveBefore()`（machopo 沒有）；`the-audio-element/audio-loading-*.html` 的 `loading=lazy`（沒有做）。
-- 測試用的聲音檔大多是 `/media/` 的 MP3 和 Ogg 各一份，先問 `canPlayType('audio/ogg')`，不支援就用 MP3。`mimesniff/media/media-sniff.window.js` 有 FLAC、Ogg、MP4、WebM、MP3、WAV，MP4 和 WebM 還不過。
-
-## 沒確認的
-
-- `cpal` 在 macOS 和 Linux 上，預設裝置換掉、裝置不見、睡眠再醒來時各是什麼行為：原型。
-- `cpal` 三個平台回報的播放時間差多少：原型。
-- `media` 拆出來的時間戳夠不夠 V 和 S 用：和 V 一起看。
-- Firefox 和 WebKit 的播放流程沒有讀。
+- 測試用的聲音檔大多是 `/media/` 的 MP3 和 Ogg 各一份，先問 `canPlayType('audio/ogg')`，不支援就用 MP3。`mimesniff/media/media-sniff.window.js` 有 FLAC、Ogg、MP4、WebM、MP3、WAV，第 5 段做完之後全部會過。其他用 MP4 或 WebM 的都要 `<video>`。
 
 ## 參考資料
 
