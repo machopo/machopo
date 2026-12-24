@@ -8,12 +8,14 @@ use std::time::Duration;
 
 use crossbeam_channel::unbounded;
 use ipc::data_pipe;
-use net::test_server::{Gate, Route, TestServer};
+use net::test_server::{Gate, Route, TestServer, Unanswered};
 use net::{AtRedirects, LoadHandle, NetworkContext, NetworkContextParams, UrlLoaderClient};
 use protocol::network::{
     CompletionStatus, LoadFlags, LoadResult, NetErrorCode, RedirectInfo, RequestDestination,
     ResourceRequest, ResponseHead, TrustedParams,
 };
+
+mod parts;
 
 fn server(routes: &[(&str, Route)]) -> TestServer {
     TestServer::start(

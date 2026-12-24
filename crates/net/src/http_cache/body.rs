@@ -7,6 +7,7 @@
 
 use std::collections::VecDeque;
 use std::ops::Range;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use tokio::sync::oneshot;
@@ -45,28 +46,25 @@ impl<P: Into<VecDeque<Bytes>>> From<P> for StoredBody {
 }
 
 impl StoredBody {
-    /// The bytes `part` of the body of `reading`'s entry in `store`,
-    /// `first` the first of them.
-    pub(crate) fn on_disk(
-        store: SqlStore,
-        reading: Reading,
-        part: Range<u64>,
-        first: Bytes,
-    ) -> Self {
+    /// The bytes `part` of the body of the entry `reading` is of, in
+    /// `store`; `first` the first of them, empty if none is here yet.
+    pub(crate) fn on_disk(store: SqlStore, reading: Using, part: Range<u64>, first: Bytes) -> Self {
         let length = part.end.saturating_sub(part.start);
         let rest = part.start.saturating_add(length_of(&first))..part.end;
         if rest.is_empty() {
             // All of it, in one trip: nothing more to read.
-            drop(reading);
             return Self::from([first]);
         }
+        let coming = first
+            .is_empty()
+            .then(|| store.read(reading.id(), rest.clone()));
         Self {
             length,
             source: Source::Disk(DiskBody {
                 store,
                 reading: Some(reading),
-                first: Some(first),
-                coming: None,
+                first: Some(first).filter(|first| !first.is_empty()),
+                coming,
                 rest,
             }),
         }
@@ -75,6 +73,11 @@ impl StoredBody {
     /// How many bytes it has in all.
     pub(crate) fn length(&self) -> u64 {
         self.length
+    }
+
+    /// Whether all of it is here already: it can't fail.
+    pub(crate) fn is_here(&self) -> bool {
+        matches!(self.source, Source::Pieces(_))
     }
 
     /// The next piece, never an empty one; none once it is over.
@@ -102,7 +105,7 @@ impl StoredBody {
 struct DiskBody {
     store: SqlStore,
     /// Until the last piece is here.
-    reading: Option<Reading>,
+    reading: Option<Using>,
     /// The piece that came as the entry was opened, until it is given.
     first: Option<Bytes>,
     /// The piece asked for ahead.
@@ -119,7 +122,12 @@ impl DiskBody {
             let came = coming.await;
             self.coming = None;
             // The store's thread gone, or its rows; never an empty piece.
-            let piece = came.ok().flatten().ok_or(ReadFailure)?;
+            let Some(piece) = came.ok().flatten() else {
+                if let Some(reading) = self.reading.take() {
+                    reading.unreadable(self.rest.start);
+                }
+                return Err(ReadFailure);
+            };
             self.rest.start = self.rest.start.saturating_add(length_of(&piece));
             piece
         } else {
@@ -127,7 +135,7 @@ impl DiskBody {
         };
         match &self.reading {
             Some(reading) if !self.rest.is_empty() => {
-                self.coming = Some(self.store.read(reading.id, self.rest.clone()));
+                self.coming = Some(self.store.read(reading.id(), self.rest.clone()));
             }
             // All of it is here: its entry may go.
             _ => self.reading = None,
@@ -136,21 +144,65 @@ impl DiskBody {
     }
 }
 
-/// An entry on disk being read: its rows stay until this goes.
-pub(crate) struct Reading {
-    cache: HttpCache,
-    id: EntryId,
+/// What an entry is used for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Use {
+    /// Its body is read, or may be: its rows stay.
+    Read,
+    /// Pieces of its body are written.
+    Write,
 }
 
-impl Reading {
-    /// Of entry `id`, which the backend counted as read as it opened it.
-    pub(crate) fn new(cache: HttpCache, id: EntryId) -> Self {
-        Self { cache, id }
+/// An entry in use: which pieces of its body there are is known until this
+/// goes (Chromium's `ActiveEntry`). All that use one share that.
+pub(crate) struct Using {
+    cache: HttpCache,
+    /// Shared by those of one load, which has one for each run of its body
+    /// it reads or writes: a key is a URL and more, and may be long.
+    key: Arc<str>,
+    id: EntryId,
+    what: Use,
+}
+
+impl Using {
+    /// Of entry `id` of `key`, which the backend counted for `what` as it
+    /// gave it.
+    pub(crate) fn counted(cache: HttpCache, key: Arc<str>, id: EntryId, what: Use) -> Self {
+        Self {
+            cache,
+            key,
+            id,
+            what,
+        }
+    }
+
+    /// Another of the same entry, for `what`.
+    pub(crate) fn also(&self, what: Use) -> Self {
+        self.cache.use_entry(&self.key, self.id, what);
+        Self::counted(self.cache.clone(), self.key.clone(), self.id, what)
+    }
+
+    pub(crate) fn id(&self) -> EntryId {
+        self.id
+    }
+
+    pub(crate) fn key(&self) -> &str {
+        &self.key
+    }
+
+    pub(crate) fn cache(&self) -> &HttpCache {
+        &self.cache
+    }
+
+    /// The byte of its body at `at`, which was to be there, couldn't be
+    /// read.
+    fn unreadable(&self, at: u64) {
+        self.cache.unreadable(&self.key, self.id, at);
     }
 }
 
-impl Drop for Reading {
+impl Drop for Using {
     fn drop(&mut self) {
-        self.cache.read_over(self.id);
+        self.cache.use_over(&self.key, self.id, self.what);
     }
 }

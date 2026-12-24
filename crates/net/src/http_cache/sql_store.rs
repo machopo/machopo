@@ -2,19 +2,18 @@
 //! `net/disk_cache/sql/`'s `SqlPersistentStore`): one SQLite database, the
 //! profile's cache folder's `Cache`, on a thread of its own so the network
 //! service's never waits on the disk. A response is a row of `resources`,
-//! its head; its body is rows of `blobs`, pieces of at most
-//! [`WRITE_BUFFER`] written as they come. A row is complete once its body
-//! is all there: one that isn't (its load still going, or the browser gone
-//! before it ended) isn't read, and goes at the next start; so does one that
-//! was complete and no key has any more, kept for the body still read from it.
-//! A body is read a piece at a time, a `blobs` row or what is wanted of
-//! it; its first comes with the head, so a small one takes one trip.
+//! its head; what there is of its body is rows of `blobs`, pieces written
+//! as they come. A row is kept once it is its key's entry: one that isn't
+//! (its load still going, or the browser gone before it ended) isn't read,
+//! and goes at the next start; so does one no key has any more, left for the
+//! body still read from it. A body is read a piece at a time, a `blobs` row
+//! or what is wanted of it; its first comes with the head, so a small one
+//! takes one trip. Of one not all there, what is, is read the same way.
 //!
 //! Commits don't wait for the disk (`synchronous=OFF`): what was written
 //! survives machopo crashing, not the system. A database found damaged in
 //! use is razed, and the cache starts over empty (`RazeAndPoison`).
 
-use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -25,7 +24,7 @@ use sql::{Database, Synchronous};
 use tokio::sync::oneshot;
 
 use super::entry::{EntryId, StoredResponse};
-use super::length_of;
+use super::pieces::Pieces;
 use super::range::ByteRange;
 use super::vary::VaryData;
 use crate::cookies::Time;
@@ -35,22 +34,23 @@ use crate::database_thread::DatabaseThread;
 /// folder of its backend's files).
 const DATABASE: &str = "Cache";
 
-/// The most of an entry's body held before it is written, a `blobs` row
-/// each time (Chromium's `SqlDiskCacheMaxWriteBufferSizePerEntry`).
-pub(crate) const WRITE_BUFFER: usize = 512 * 1024;
+/// [`SCHEMA`]'s version: a database of another is started over (Chromium's
+/// is too), as what it has can be had again.
+const VERSION: u32 = 2;
 
-/// Each version of the schema, from the one before. A response's head is
-/// in columns of its own; its `Vary` is `NULL` for none, empty for one no
-/// request matches, else its values' SHA-256 (never the values: a
-/// `Vary: Cookie` would put the cookie on disk). Times are microseconds
-/// since the Unix epoch. A body's piece starts at `start`, its offset in
-/// the body.
-const MIGRATIONS: &[&str] = &["CREATE TABLE resources (
+/// A response's head is in columns of its own; its `Vary` is `NULL` for
+/// none, empty for one no request matches, else its values' SHA-256 (never
+/// the values: a `Vary: Cookie` would put the cookie on disk). Times are
+/// microseconds since the Unix epoch. `length` is how long all of its body
+/// is, `NULL` until that is known; `size` what the entry takes. A body's
+/// piece starts at `start`, its offset in the body.
+const SCHEMA: &str = "CREATE TABLE resources (
         res_id INTEGER PRIMARY KEY,
         cache_key TEXT NOT NULL,
-        complete INTEGER NOT NULL,
+        kept INTEGER NOT NULL,
         last_used INTEGER NOT NULL,
         size INTEGER NOT NULL,
+        length INTEGER,
         status INTEGER NOT NULL,
         status_text TEXT NOT NULL,
         protocol TEXT NOT NULL,
@@ -65,14 +65,14 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE resources (
         start INTEGER NOT NULL,
         blob BLOB NOT NULL,
         PRIMARY KEY (res_id, start)
-    ) WITHOUT ROWID;"];
+    ) WITHOUT ROWID;";
 
 /// The highest number a database's entries may have as it is opened, which
 /// leaves enough for those to come. This machopo gives none near it: one
 /// that has it is damaged.
 const MAX_ENTRY_ID: EntryId = i64::MAX / 2;
 
-/// A complete entry as the database has it, for the cache's index.
+/// A key's entry as the database has it, for the cache's index.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct IndexEntry {
     pub(crate) id: EntryId,
@@ -81,12 +81,14 @@ pub(crate) struct IndexEntry {
     pub(crate) last_used: Time,
 }
 
-/// A complete entry as it is opened: its head, how long its body is, the
-/// part of it that was asked for, if not all, and the first piece of that.
+/// An entry as it is opened: its head, how long all of its body is, what
+/// there is of it, the part of it that was asked for, if not all, and the
+/// first piece of that, empty if it isn't there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Opened {
     pub(crate) response: StoredResponse,
     pub(crate) length: u64,
+    pub(crate) pieces: Pieces<u64>,
     pub(crate) part: Option<Range<u64>>,
     pub(crate) first: Bytes,
 }
@@ -94,7 +96,7 @@ pub(crate) struct Opened {
 /// Entries that are no longer a key's.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Gone {
-    /// Those whose rows go, also what was written of one not complete.
+    /// Those whose rows go, also what was written of one not kept.
     pub(crate) deleted: Vec<EntryId>,
     /// Those whose rows stay until they are read, or the next start.
     pub(crate) doomed: Vec<EntryId>,
@@ -120,12 +122,17 @@ enum Op {
     Open(EntryId, Option<ByteRange>, oneshot::Sender<Option<Opened>>),
     /// The first piece there is of these bytes of the entry's body.
     Read(EntryId, Range<u64>, oneshot::Sender<Option<Bytes>>),
-    /// A new entry for the key, its head (its body to come): a row not yet
-    /// complete.
-    Begin(EntryId, String, Box<StoredResponse>),
-    Append(EntryId, Bytes),
-    /// The body is all there, and what the entry replaces goes.
-    Finish(EntryId, Time, Gone),
+    /// A new entry for the key, its head (its body to come), and how long
+    /// its body is, if that is known: a row not yet kept.
+    Begin(EntryId, String, Box<StoredResponse>, Option<u64>),
+    /// A piece of the entry's body, where it starts in it, and the size the
+    /// entry has with it.
+    Write(EntryId, u64, Bytes, u64),
+    /// The pieces that start there go, and the size without them.
+    Trim(EntryId, Vec<u64>, u64),
+    /// The entry is its key's, its body that long, last used then, and what
+    /// it replaces goes.
+    Keep(EntryId, u64, Time, Gone),
     /// The entry has a new head (a `304`'s), the size it makes, and was
     /// used then.
     UpdateHead(EntryId, Box<StoredResponse>, u64, Time),
@@ -172,15 +179,14 @@ impl Drop for SqlStoreThread {
     }
 }
 
-/// The complete entries read from the database, once they are.
+/// The entries read from the database, once they are.
 pub(crate) type Loaded = oneshot::Receiver<Vec<IndexEntry>>;
 
 impl SqlStore {
     /// Opens the `Cache` database of the cache folder `dir` on a thread of
-    /// its own, which deletes what wasn't complete and reads in the
-    /// complete entries; the store, the thread's handle, and those entries
-    /// once they are (none if the database can't be opened: then nothing
-    /// is kept). `on_razed` is called on the thread each time the
+    /// its own, which deletes what wasn't kept and reads in the entries that
+    /// were; the store, the thread's handle, and those entries once they are
+    /// (none if the database can't be opened: then nothing is kept). `on_razed` is called on the thread each time the
     /// database, found damaged, is razed: what the cache knew of it is
     /// gone.
     pub(crate) fn open(
@@ -220,20 +226,28 @@ impl SqlStore {
         answer
     }
 
-    /// Starts a new entry for `key`, `id`: `head` with the body
-    /// [`Self::append`] gives, complete at [`Self::finish`].
-    pub(crate) fn begin(&self, id: EntryId, key: &str, head: StoredResponse) {
-        self.send(Op::Begin(id, key.to_owned(), Box::new(head)));
+    /// Starts a new entry for `key`, `id`: `head` with the body, `length`
+    /// bytes if that is known, [`Self::write`] gives; its key's from
+    /// [`Self::keep`] on.
+    pub(crate) fn begin(&self, id: EntryId, key: &str, head: StoredResponse, length: Option<u64>) {
+        self.send(Op::Begin(id, key.to_owned(), Box::new(head), length));
     }
 
-    pub(crate) fn append(&self, id: EntryId, piece: Bytes) {
-        self.send(Op::Append(id, piece));
+    /// `piece` is the entry's body from `start` on, where it had none: it
+    /// takes `size` now.
+    pub(crate) fn write(&self, id: EntryId, start: u64, piece: Bytes, size: u64) {
+        self.send(Op::Write(id, start, piece, size));
     }
 
-    /// The body is all there: the entry, last used at `now`, is complete,
-    /// in place of `gone` (at once: never both, or neither).
-    pub(crate) fn finish(&self, id: EntryId, now: Time, gone: Gone) {
-        self.send(Op::Finish(id, now, gone));
+    /// The pieces that start at `starts` go: the entry takes `size` now.
+    pub(crate) fn trim(&self, id: EntryId, starts: Vec<u64>, size: u64) {
+        self.send(Op::Trim(id, starts, size));
+    }
+
+    /// The entry, its body `length` bytes in all, last used at `now`, is its
+    /// key's, in place of `gone` (at once: never both, or neither).
+    pub(crate) fn keep(&self, id: EntryId, length: u64, now: Time, gone: Gone) {
+        self.send(Op::Keep(id, length, now, gone));
     }
 
     /// The entry has `head`, which makes it `size`, and was used at `at`.
@@ -275,20 +289,9 @@ impl SqlStore {
     }
 }
 
-/// An entry being written: its body's pieces not written yet.
-struct Writing {
-    buffer: Vec<Bytes>,
-    buffered: usize,
-    /// Where the next piece written starts in the body.
-    written: u64,
-    size: u64,
-}
-
-/// The thread's: its database (none if it couldn't be opened) and the
-/// entries being written.
+/// The thread's: its database, none if it couldn't be opened.
 struct Store<'a> {
     database: Option<Database>,
-    writing: HashMap<EntryId, Writing>,
     on_razed: &'a dyn Fn(),
 }
 
@@ -306,7 +309,7 @@ fn run(
         })
         .and_then(|()| Database::open_with(Some(dir), DATABASE, Synchronous::Off))
         .and_then(|mut db| {
-            db.migrate(MIGRATIONS)?;
+            db.start_at(VERSION, SCHEMA)?;
             Ok(db)
         });
     let database = opened
@@ -314,11 +317,7 @@ fn run(
             tracing::warn!(%error, "couldn't open the HTTP cache's database: nothing is kept");
         })
         .ok();
-    let mut store = Store {
-        database,
-        writing: HashMap::new(),
-        on_razed,
-    };
+    let mut store = Store { database, on_razed };
     let entries = store.load().unwrap_or_default();
     // The cache may have gone already.
     let _ = loaded.send(entries);
@@ -344,14 +343,24 @@ impl Store<'_> {
                 let piece = self.with(|db| read_piece(db, id, &wanted)).flatten();
                 let _ = read.send(piece);
             }
-            Op::Begin(id, key, head) => self.begin(id, key, &head),
-            Op::Append(id, piece) => self.append(id, piece),
-            Op::Finish(id, now, gone) => self.finish(id, now, &gone),
+            Op::Begin(id, key, head, length) => self.begin(id, &key, &head, length),
+            Op::Write(id, start, piece, size) => self.write(id, start, &piece, size),
+            Op::Trim(id, starts, size) => {
+                self.with(|db| {
+                    let transaction = db.transaction()?;
+                    set_size(&transaction, id, size)?;
+                    for start in starts {
+                        transaction.execute(
+                            "DELETE FROM blobs WHERE res_id = ? AND start = ?",
+                            params![id, column(start)],
+                        )?;
+                    }
+                    transaction.commit()
+                });
+            }
+            Op::Keep(id, length, now, gone) => self.keep(id, length, now, &gone),
             Op::UpdateHead(id, head, size, at) => self.update_head(id, &head, size, at),
             Op::Remove(gone, done) => {
-                for id in &gone.deleted {
-                    self.writing.remove(id);
-                }
                 self.with(|db| {
                     let transaction = db.transaction()?;
                     remove(&transaction, &gone)?;
@@ -370,7 +379,6 @@ impl Store<'_> {
                 });
             }
             Op::Clear(doomed, done) => {
-                self.writing.clear();
                 self.with(|db| clear(db, doomed));
                 done();
             }
@@ -378,14 +386,13 @@ impl Store<'_> {
         }
     }
 
-    /// Deletes what wasn't complete (the browser gone before its load, or
-    /// what read a doomed one, ended), and reads the rest: the complete
-    /// entries.
+    /// Deletes what wasn't kept (the browser gone before its load, or what
+    /// read a doomed one, ended), and reads the rest: the keys' entries.
     fn load(&mut self) -> Option<Vec<IndexEntry>> {
         let entries = self.with(|db| {
             db.execute_batch(
-                "DELETE FROM blobs WHERE res_id IN (SELECT res_id FROM resources WHERE complete = 0);
-                 DELETE FROM resources WHERE complete = 0;",
+                "DELETE FROM blobs WHERE res_id IN (SELECT res_id FROM resources WHERE kept = 0);
+                 DELETE FROM resources WHERE kept = 0;",
             )?;
             let mut statement =
                 db.prepare("SELECT res_id, cache_key, size, last_used FROM resources")?;
@@ -407,19 +414,21 @@ impl Store<'_> {
         Some(entries)
     }
 
-    fn begin(&mut self, id: EntryId, key: String, head: &StoredResponse) {
+    fn begin(&mut self, id: EntryId, key: &str, head: &StoredResponse, length: Option<u64>) {
         let Some(headers) = encode_headers(&head.headers) else {
             return;
         };
         let vary = vary_column(head.vary.as_ref());
-        let begun = self.with(|db| {
+        self.with(|db| {
             db.execute(
-                "INSERT INTO resources (res_id, cache_key, complete, last_used, size, status,
+                "INSERT INTO resources (res_id, cache_key, kept, last_used, size, length, status,
                      status_text, protocol, headers, request_time, response_time, vary)
-                 VALUES (?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?)",
+                 VALUES (?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 params![
                     id,
                     key,
+                    column(head.size()),
+                    length.map(column),
                     head.status,
                     head.status_text,
                     head.protocol,
@@ -430,17 +439,6 @@ impl Store<'_> {
                 ],
             )
         });
-        if begun.is_some() {
-            self.writing.insert(
-                id,
-                Writing {
-                    buffer: Vec::new(),
-                    buffered: 0,
-                    written: 0,
-                    size: head.size(),
-                },
-            );
-        }
     }
 
     fn update_head(&mut self, id: EntryId, head: &StoredResponse, size: u64, at: Time) {
@@ -455,7 +453,7 @@ impl Store<'_> {
                  WHERE res_id = ?",
                 params![
                     at.unix_micros(),
-                    i64::try_from(size).unwrap_or(i64::MAX),
+                    column(size),
                     head.status,
                     head.status_text,
                     head.protocol,
@@ -469,64 +467,39 @@ impl Store<'_> {
         });
     }
 
-    fn append(&mut self, id: EntryId, piece: Bytes) {
-        let Some(writing) = self.writing.get_mut(&id) else {
-            // Cleared, or razed, since it began.
-            return;
-        };
-        writing.size = writing.size.saturating_add(length_of(&piece));
-        writing.buffered = writing.buffered.saturating_add(piece.len());
-        writing.buffer.push(piece);
-        if writing.buffered >= WRITE_BUFFER {
-            self.flush(id);
-        }
-    }
-
-    /// Writes what is held of entry `id`'s body as a piece; a write that
-    /// fails is abandoned.
-    fn flush(&mut self, id: EntryId) {
-        let Some(writing) = self.writing.get_mut(&id) else {
-            return;
-        };
-        if writing.buffer.is_empty() {
-            return;
-        }
-        let piece = std::mem::take(&mut writing.buffer).concat();
-        writing.buffered = 0;
-        let start = writing.written;
-        writing.written = start.saturating_add(u64::try_from(piece.len()).unwrap_or(u64::MAX));
+    /// Writes a piece of entry `id`'s body. One whose piece can't be written
+    /// goes: what is known of it says it is there.
+    fn write(&mut self, id: EntryId, start: u64, piece: &[u8], size: u64) {
         let written = self.with(|db| {
-            db.execute(
-                "INSERT INTO blobs (res_id, start, blob) VALUES (?, ?, ?)",
-                params![id, i64::try_from(start).unwrap_or(i64::MAX), piece],
-            )
-        });
-        if written.is_none() && self.writing.remove(&id).is_some() {
-            self.with(|db| delete_rows(db, id));
-        }
-    }
-
-    fn finish(&mut self, id: EntryId, now: Time, gone: &Gone) {
-        self.flush(id);
-        // None if it was abandoned: not complete, even if the rows that were
-        // to go are still there. What it was to replace goes all the same,
-        // as the cache no longer knows it.
-        let size = self
-            .writing
-            .remove(&id)
-            .map(|writing| i64::try_from(writing.size).unwrap_or(i64::MAX));
-        let finished = self.with(|db| {
             let transaction = db.transaction()?;
-            remove(&transaction, gone)?;
-            if let Some(size) = size {
+            // An entry that went meanwhile gets none, which nothing would
+            // ever delete.
+            if set_size(&transaction, id, size)? {
                 transaction.execute(
-                    "UPDATE resources SET complete = 1, size = ?, last_used = ? WHERE res_id = ?",
-                    params![size, now.unix_micros(), id],
+                    "INSERT INTO blobs (res_id, start, blob) VALUES (?, ?, ?)",
+                    params![id, column(start), piece],
                 )?;
             }
             transaction.commit()
         });
-        if finished.is_none() {
+        if written.is_none() {
+            self.with(|db| delete_rows(db, id));
+        }
+    }
+
+    fn keep(&mut self, id: EntryId, length: u64, now: Time, gone: &Gone) {
+        let kept = self.with(|db| {
+            let transaction = db.transaction()?;
+            // Even if the entry went meanwhile, what it was to replace does
+            // too, as the cache no longer knows it.
+            remove(&transaction, gone)?;
+            transaction.execute(
+                "UPDATE resources SET kept = 1, length = ?, last_used = ? WHERE res_id = ?",
+                params![column(length), now.unix_micros(), id],
+            )?;
+            transaction.commit()
+        });
+        if kept.is_none() {
             self.with(|db| delete_rows(db, id));
         }
     }
@@ -554,10 +527,9 @@ impl Store<'_> {
     }
 
     fn raze(&mut self) {
-        self.writing.clear();
         let razed = self.database.as_mut().map(|database| {
             database.raze()?;
-            database.migrate(MIGRATIONS)
+            database.start_at(VERSION, SCHEMA)
         });
         if let Some(Err(error)) = razed {
             tracing::warn!(%error, "couldn't start the HTTP cache's database over: nothing is kept");
@@ -575,16 +547,31 @@ fn vary_column(vary: Option<&VaryData>) -> Option<Vec<u8>> {
     })
 }
 
+/// A size or an offset as a column has it. None is past what one holds: they
+/// are of bytes that came, or checked as a response said them.
+fn column(bytes: u64) -> i64 {
+    i64::try_from(bytes).unwrap_or(i64::MAX)
+}
+
+/// Entry `id` takes `size`; whether there is one.
+fn set_size(db: &rusqlite::Connection, id: EntryId, size: u64) -> rusqlite::Result<bool> {
+    let set = db.execute(
+        "UPDATE resources SET size = ? WHERE res_id = ?",
+        params![column(size), id],
+    )?;
+    Ok(set > 0)
+}
+
 fn delete_rows(db: &rusqlite::Connection, id: EntryId) -> rusqlite::Result<usize> {
     db.execute("DELETE FROM blobs WHERE res_id = ?", [id])?;
     db.execute("DELETE FROM resources WHERE res_id = ?", [id])
 }
 
-/// The rows of `gone.deleted` go; those of `gone.doomed` are no complete
-/// entry's any more, so go at the next start if not before.
+/// The rows of `gone.deleted` go; those of `gone.doomed` are no key's entry's
+/// any more, so go at the next start if not before.
 fn remove(db: &rusqlite::Connection, gone: &Gone) -> rusqlite::Result<()> {
     for id in &gone.doomed {
-        db.execute("UPDATE resources SET complete = 0 WHERE res_id = ?", [id])?;
+        db.execute("UPDATE resources SET kept = 0 WHERE res_id = ?", [id])?;
     }
     for id in &gone.deleted {
         delete_rows(db, *id)?;
@@ -634,26 +621,17 @@ fn read_piece(
     }))
 }
 
-/// How long entry `id`'s body is: where its last piece ends.
-fn body_length(db: &rusqlite::Connection, id: EntryId) -> rusqlite::Result<Option<u64>> {
-    let last = db
-        .query_row(
-            "SELECT start, length(blob) FROM blobs WHERE res_id = ? ORDER BY start DESC LIMIT 1",
-            [id],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-        )
-        .optional()?;
-    Ok(match last {
-        None => Some(0),
-        Some((start, length)) => start
-            .checked_add(length)
-            .and_then(|end| u64::try_from(end).ok()),
-    })
+/// Where each piece of entry `id`'s body starts, and how long it is, in
+/// order. SQLite has a blob's length without reading it.
+fn rows_of(db: &rusqlite::Connection, id: EntryId) -> rusqlite::Result<Vec<(i64, i64)>> {
+    db.prepare_cached("SELECT start, length(blob) FROM blobs WHERE res_id = ? ORDER BY start")?
+        .query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect()
 }
 
-/// Entry `id`, the first piece of what `range` asks of its body with it;
-/// none if there is none, or its rows aren't ones this machopo could have
-/// written.
+/// Entry `id`, the first piece of what `range` asks of its body with it, if
+/// it is there; none if there is no such entry, or its rows aren't ones this
+/// machopo could have written, or some that ought to be there aren't.
 fn open_entry(
     db: &rusqlite::Connection,
     id: EntryId,
@@ -661,7 +639,8 @@ fn open_entry(
 ) -> rusqlite::Result<Option<Opened>> {
     let row = db
         .query_row(
-            "SELECT status, status_text, protocol, headers, request_time, response_time, vary
+            "SELECT status, status_text, protocol, headers, request_time, response_time, vary,
+                 length
              FROM resources WHERE res_id = ?",
             [id],
             |row| {
@@ -673,11 +652,13 @@ fn open_entry(
                     row.get::<_, i64>(4)?,
                     row.get::<_, i64>(5)?,
                     row.get::<_, Option<Vec<u8>>>(6)?,
+                    row.get::<_, Option<i64>>(7)?,
                 ))
             },
         )
         .optional()?;
-    let Some((status, status_text, protocol, headers, request, response, vary)) = row else {
+    let Some((status, status_text, protocol, headers, request, response, vary, length)) = row
+    else {
         return Ok(None);
     };
     let vary = match vary {
@@ -698,19 +679,22 @@ fn open_entry(
             vary: vary?,
         })
     })();
-    let (Some(response), Some(length)) = (response, body_length(db, id)?) else {
+    let length = length.and_then(|length| u64::try_from(length).ok());
+    let (Some(response), Some(length)) = (response, length) else {
+        return Ok(None);
+    };
+    let pieces = Pieces::from_rows(rows_of(db, id)?, length)
+        .filter(|pieces| pieces.has_all(&(0..length)) || response.is_resumable());
+    let Some(pieces) = pieces else {
         return Ok(None);
     };
     let part = response.part(range, length);
     let wanted = part.clone().unwrap_or(0..length);
-    let first = if wanted.is_empty() {
-        Some(Bytes::new())
-    } else {
-        read_piece(db, id, &wanted)?
-    };
-    Ok(first.map(|first| Opened {
+    let first = read_piece(db, id, &wanted)?.unwrap_or_default();
+    Ok(Some(Opened {
         response,
         length,
+        pieces,
         part,
         first,
     }))
@@ -768,6 +752,7 @@ pub(crate) fn rows(dir: &Path, table: &str) -> i64 {
 mod tests {
     use std::sync::{Arc, Mutex};
 
+    use super::super::length_of;
     use super::*;
 
     fn scratch(name: &str) -> base::ScopedTempDir {
@@ -814,11 +799,27 @@ mod tests {
         Some(body)
     }
 
-    /// An entry of `key`, `id`, whose body is `text`, complete.
+    /// A row of entry `id`'s body, from `start` on.
+    fn write_row(store: &SqlStore, id: EntryId, start: u64, row: impl Into<Bytes>) {
+        let row = row.into();
+        let size = head().size() + start + length_of(&row);
+        store.write(id, start, row, size);
+    }
+
+    /// An entry of `key`, `id`, whose body is `text`, all of it.
     fn write(store: &SqlStore, id: EntryId, key: &str, text: &'static [u8]) {
-        store.begin(id, key, head());
-        store.append(id, Bytes::from_static(text));
-        store.finish(id, Time::UNIX_EPOCH, Gone::default());
+        store.begin(id, key, head(), None);
+        if !text.is_empty() {
+            write_row(store, id, 0, text);
+        }
+        let length = text.len() as u64;
+        store.keep(id, length, Time::UNIX_EPOCH, Gone::default());
+    }
+
+    /// Those of `rows` that are where and as long as said, of `length`
+    /// bytes.
+    fn pieces(rows: &[(i64, i64)], length: u64) -> Pieces<u64> {
+        Pieces::from_rows(rows.iter().copied(), length).unwrap()
     }
 
     #[test]
@@ -827,10 +828,9 @@ mod tests {
         let dir = temp.path();
         let (store, thread, entries) = open(dir);
         assert_eq!(entries, []);
-        store.begin(1, "k", head());
-        store.append(1, Bytes::from_static(b"p {"));
-        store.append(1, Bytes::from_static(b"}"));
-        store.finish(1, Time::from_unix_micros(5_000), Gone::default());
+        store.begin(1, "k", head(), None);
+        write_row(&store, 1, 0, &b"p {}"[..]);
+        store.keep(1, 4, Time::from_unix_micros(5_000), Gone::default());
         let read_now = opened(&store, 1, None).unwrap();
         drop(thread);
         let (store, _thread, entries) = open(dir);
@@ -841,6 +841,7 @@ mod tests {
             Opened {
                 response: head(),
                 length: 4,
+                pieces: pieces(&[(0, 4)], 4),
                 part: None,
                 first: Bytes::from_static(b"p {}"),
             }
@@ -859,36 +860,19 @@ mod tests {
     }
 
     #[test]
-    fn a_body_is_written_in_pieces_as_it_comes() {
-        let temp = scratch("pieces");
-        let dir = temp.path();
-        let (store, thread, _) = open(dir);
-        store.begin(1, "k", head());
-        let piece = Bytes::from(vec![7u8; 200 * 1024]);
-        for _ in 0..6 {
-            store.append(1, piece.clone());
-        }
-        store.finish(1, Time::UNIX_EPOCH, Gone::default());
-        assert_eq!(body(&store, 1).unwrap(), [7u8; 1200 * 1024]);
-        drop(thread);
-        // 600 KiB, 600 KiB: a row each time 512 KiB or more is held.
-        assert_eq!(rows(dir, "blobs"), 2);
-    }
-
-    #[test]
     fn any_bytes_of_a_body_are_read_a_row_at_a_time() {
         let temp = scratch("rows");
         let (store, _thread, _) = open(temp.path());
-        store.begin(1, "k", head());
+        store.begin(1, "k", head(), None);
         // Two rows of a byte more than what is held at most, and one of 10.
-        let row = WRITE_BUFFER + 1;
+        let row = 512 * 1024 + 1;
         let whole: Vec<u8> = (0..2 * row + 10).map(|n| (n % 251) as u8).collect();
-        for part in whole.chunks(row) {
-            store.append(1, Bytes::copy_from_slice(part));
-        }
-        store.finish(1, Time::UNIX_EPOCH, Gone::default());
         let at = |n: usize| u64::try_from(n).unwrap();
+        for (n, part) in whole.chunks(row).enumerate() {
+            write_row(&store, 1, at(n * row), Bytes::copy_from_slice(part));
+        }
         let end = whole.len();
+        store.keep(1, at(end), Time::UNIX_EPOCH, Gone::default());
         for (from, to, read) in [
             (0, end, row),
             (row - 1, end, 1),
@@ -925,12 +909,12 @@ mod tests {
     }
 
     #[test]
-    fn what_isnt_complete_goes_at_the_next_start() {
-        let temp = scratch("incomplete");
+    fn what_isnt_kept_goes_at_the_next_start() {
+        let temp = scratch("not-kept");
         let dir = temp.path();
         let (store, thread, _) = open(dir);
-        store.begin(1, "k", head());
-        store.append(1, Bytes::from(vec![1u8; WRITE_BUFFER]));
+        store.begin(1, "k", head(), Some(9));
+        write_row(&store, 1, 0, &b"begun"[..]);
         // The browser goes before the load ends.
         drop(thread);
         assert_eq!(rows(dir, "resources"), 1);
@@ -943,58 +927,104 @@ mod tests {
     }
 
     #[test]
-    fn two_writes_of_a_key_dont_mix() {
-        let temp = scratch("two-writes");
+    fn an_entry_that_went_is_written_no_more() {
+        let temp = scratch("went");
         let dir = temp.path();
         let (store, thread, _) = open(dir);
-        store.begin(1, "k", head());
-        store.begin(2, "k", head());
-        // A row of each, and the rest of each held.
-        for (id, byte) in [(1, 1u8), (2, 2), (1, 1), (2, 2)] {
-            store.append(id, Bytes::from(vec![byte; WRITE_BUFFER]));
-        }
-        store.append(1, Bytes::from_static(b"x"));
-        store.append(2, Bytes::from_static(b"y"));
-        store.finish(2, Time::UNIX_EPOCH, Gone::default());
-        store.finish(1, Time::UNIX_EPOCH, Gone::default());
-        for (id, byte, last) in [(1, 1u8, b'x'), (2, 2, b'y')] {
-            let mut whole = vec![byte; 2 * WRITE_BUFFER];
-            whole.push(last);
-            assert!(body(&store, id).unwrap() == whole);
-        }
-        // One of two that goes takes nothing of the other's.
-        store.begin(3, "k", head());
-        store.begin(4, "k", head());
-        store.append(3, Bytes::from(vec![3u8; WRITE_BUFFER]));
-        store.append(4, Bytes::from_static(b"z"));
-        store.remove(Gone::deleted(3));
-        // What still comes of it is written nowhere.
-        store.append(3, Bytes::from(vec![3u8; WRITE_BUFFER]));
-        store.finish(3, Time::UNIX_EPOCH, Gone::default());
-        store.finish(4, Time::UNIX_EPOCH, Gone::default());
-        assert_eq!(body(&store, 3), None);
-        assert_eq!(body(&store, 4).unwrap(), b"z");
+        store.begin(1, "k", head(), None);
+        store.begin(2, "k", head(), None);
+        write_row(&store, 1, 0, &b"one"[..]);
+        write_row(&store, 2, 0, &b"two"[..]);
+        store.remove(Gone::deleted(1));
+        // What still comes of it is written nowhere, and takes nothing of
+        // the other's.
+        write_row(&store, 1, 3, &b"more"[..]);
+        store.trim(1, vec![0], 0);
+        store.keep(1, 7, Time::UNIX_EPOCH, Gone::default());
+        store.keep(2, 3, Time::UNIX_EPOCH, Gone::default());
+        assert_eq!(body(&store, 1), None);
+        assert_eq!(body(&store, 2).unwrap(), b"two");
         drop(thread);
-        assert_eq!(rows(dir, "resources"), 3);
-        assert_eq!(rows(dir, "blobs"), 7);
+        assert_eq!(rows(dir, "resources"), 1);
+        assert_eq!(rows(dir, "blobs"), 1);
     }
 
     #[test]
-    fn a_finished_write_replaces_the_last_entry() {
+    fn parts_of_a_body_are_kept_and_told() {
+        let temp = scratch("parts");
+        let dir = temp.path();
+        let (store, thread, _) = open(dir);
+        store.begin(1, "k", head(), Some(100));
+        store.keep(1, 100, Time::UNIX_EPOCH, Gone::default());
+        write_row(&store, 1, 40, &b"forty"[..]);
+        write_row(&store, 1, 10, &b"ten"[..]);
+        write_row(&store, 1, 13, &b"thirteen"[..]);
+        let at = |range| opened(&store, 1, range).unwrap();
+        let all = at(None);
+        assert_eq!(all.length, 100);
+        assert_eq!(all.pieces, pieces(&[(10, 3), (13, 8), (40, 5)], 100));
+        // Its first byte isn't there; another part's is.
+        assert_eq!(all.first, Bytes::new());
+        let part = at(Some(ByteRange::From(12, Some(50))));
+        assert_eq!(part.part, Some(12..51));
+        assert_eq!(part.first, Bytes::from_static(b"n"));
+        assert_eq!(at(Some(ByteRange::From(30, None))).first, Bytes::new());
+        // Those that go are there no more, and the size is what it is said
+        // to be.
+        store.trim(1, vec![40, 10], 77);
+        assert_eq!(at(None).pieces, pieces(&[(13, 8)], 100));
+        drop(thread);
+        let (store, _thread, entries) = open(dir);
+        assert_eq!(entries[0].size, 77);
+        let kept = opened(&store, 1, None).unwrap();
+        assert_eq!(kept.pieces, pieces(&[(13, 8)], 100));
+        assert_eq!(kept.length, 100);
+    }
+
+    #[test]
+    fn one_that_lacks_what_it_ought_to_have_isnt_opened() {
+        let temp = scratch("lacks");
+        let (store, _thread, _) = open(temp.path());
+        // The rest of the first can't be had, so it is to be whole.
+        let weak = StoredResponse {
+            headers: Vec::new(),
+            ..head()
+        };
+        for (id, response, length) in [
+            (1, weak.clone(), 5),
+            (2, weak, 3),
+            (3, head(), 5),
+            // Past its end.
+            (4, head(), 2),
+        ] {
+            store.begin(id, "k", response, None);
+            write_row(&store, id, 0, &b"abc"[..]);
+            // How long it is isn't known until it is kept.
+            assert_eq!(opened(&store, id, None), None);
+            store.keep(id, length, Time::UNIX_EPOCH, Gone::default());
+        }
+        assert_eq!(opened(&store, 1, None), None);
+        assert_eq!(opened(&store, 2, None).unwrap().length, 3);
+        assert_eq!(opened(&store, 3, None).unwrap().length, 5);
+        assert_eq!(opened(&store, 4, None), None);
+    }
+
+    #[test]
+    fn a_new_entry_replaces_the_last_as_it_is_kept() {
         let temp = scratch("replace");
         let dir = temp.path();
         let (store, thread, _) = open(dir);
         write(&store, 1, "k", b"old");
-        store.begin(2, "k", head());
-        store.append(2, Bytes::from_static(b"new"));
-        // The last one is read until this one is done.
+        store.begin(2, "k", head(), None);
+        write_row(&store, 2, 0, &b"new"[..]);
+        // The last one is read until this one is kept.
         assert_eq!(body(&store, 1).unwrap(), b"old");
-        store.finish(2, Time::UNIX_EPOCH, Gone::deleted(1));
+        store.keep(2, 3, Time::UNIX_EPOCH, Gone::deleted(1));
         assert_eq!(body(&store, 1), None);
         assert_eq!(body(&store, 2).unwrap(), b"new");
         // One abandoned meanwhile makes none, and what it was to replace
         // goes: the cache knows it no longer.
-        store.finish(3, Time::UNIX_EPOCH, Gone::deleted(2));
+        store.keep(3, 3, Time::UNIX_EPOCH, Gone::deleted(2));
         assert_eq!(body(&store, 2), None);
         drop(thread);
         assert_eq!(rows(dir, "resources"), 0);
@@ -1056,10 +1086,10 @@ mod tests {
             done.blocking_recv().unwrap();
         };
         // Those being written too, but not what is still read.
-        store.begin(4, "d", head());
+        store.begin(4, "d", head(), None);
         clear(vec![3]);
-        store.append(4, Bytes::from_static(b"x"));
-        store.finish(4, Time::UNIX_EPOCH, Gone::default());
+        write_row(&store, 4, 0, &b"x"[..]);
+        store.keep(4, 1, Time::UNIX_EPOCH, Gone::default());
         assert_eq!(body(&store, 2), None);
         assert_eq!(body(&store, 3).unwrap(), b"x");
         assert_eq!(body(&store, 4), None);
@@ -1109,8 +1139,8 @@ mod tests {
             (1, VaryData::new(&request, &response)),
             (2, Some(VaryData::Star)),
         ] {
-            store.begin(id, "k", StoredResponse { vary, ..head() });
-            store.finish(id, Time::UNIX_EPOCH, Gone::default());
+            store.begin(id, "k", StoredResponse { vary, ..head() }, None);
+            store.keep(id, 0, Time::UNIX_EPOCH, Gone::default());
         }
         let kept = |id| opened(&store, id, None).unwrap().response.vary;
         let values = kept(1).unwrap();
@@ -1129,9 +1159,9 @@ mod tests {
         let dir = temp.path();
         let (store, thread, _) = open(dir);
         for (id, key) in [(1, "a"), (2, "b")] {
-            store.begin(id, key, head());
-            store.append(id, Bytes::from(vec![1u8; 64 * 1024]));
-            store.finish(id, Time::UNIX_EPOCH, Gone::default());
+            store.begin(id, key, head(), None);
+            write_row(&store, id, 0, vec![1u8; 64 * 1024]);
+            store.keep(id, 64 * 1024, Time::UNIX_EPOCH, Gone::default());
         }
         drop(thread);
         // Its schema readable, its tables' pages not.
@@ -1158,15 +1188,41 @@ mod tests {
     }
 
     #[test]
-    fn a_database_it_cant_open_keeps_nothing() {
-        let temp = scratch("newer");
-        let dir = temp.path();
-        {
-            let mut db = Database::open(Some(dir), DATABASE).unwrap();
-            db.connection()
-                .pragma_update(None, "user_version", 99)
-                .unwrap();
+    fn one_of_another_version_starts_over() {
+        // The one before, its columns not these; and one of a machopo to
+        // come.
+        for (name, version) in [("older", 1), ("newer", 99)] {
+            let temp = scratch(name);
+            let dir = temp.path();
+            {
+                let mut db = Database::open(Some(dir), DATABASE).unwrap();
+                db.connection()
+                    .execute_batch(
+                        "CREATE TABLE resources (res_id INTEGER PRIMARY KEY, complete INTEGER);
+                         INSERT INTO resources VALUES (1, 1);",
+                    )
+                    .unwrap();
+                db.connection()
+                    .pragma_update(None, "user_version", version)
+                    .unwrap();
+            }
+            let (store, thread, entries) = open(dir);
+            assert_eq!(entries, [], "{name}");
+            write(&store, 2, "k", b"x");
+            assert_eq!(body(&store, 2).unwrap(), b"x", "{name}");
+            drop(thread);
+            // The next start is of the same.
+            let (_store, _thread, entries) = open(dir);
+            assert_eq!(entries.len(), 1, "{name}");
         }
+    }
+
+    #[test]
+    fn a_database_it_cant_open_keeps_nothing() {
+        let temp = scratch("cant-open");
+        let dir = temp.path();
+        // A folder where the file would be.
+        std::fs::create_dir_all(dir.join(DATABASE)).unwrap();
         let (store, _thread, entries) = open(dir);
         assert_eq!(entries, []);
         write(&store, 1, "k", b"x");

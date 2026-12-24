@@ -471,6 +471,48 @@ a.onerror = () => document.title = JSON.stringify([a.error.message]);
     assert!((from - ahead).abs() < 100.0, "{range}, from {ahead} on");
 }
 
+/// What a page had loaded of its file when it was left, the next one has
+/// without loading it again: the server is asked only whether it is still that
+/// file, and for what comes after.
+#[test]
+fn a_file_loaded_halfway_goes_on_in_the_next_page() {
+    let page = |then: &str| {
+        let script = r"<!DOCTYPE html><script>
+const a = new Audio('/a.wav');
+a.preload = 'auto';
+a.onsuspend = () => { a.onsuspend = null; THEN };
+a.onerror = () => document.title = JSON.stringify([a.error.message]);
+</script>";
+        html(script.replace("THEN", then))
+    };
+    // As much as one in memory may take, and not all of it at once.
+    let file = wav((5 << 20) / 2);
+    let sound = Route::ok("audio/wav", file)
+        .with_header("ETag", "\"v1\"")
+        .with_header("Cache-Control", "no-cache")
+        .revalidated()
+        .with_ranges();
+    let ahead = "document.title = JSON.stringify([a.duration, a.buffered.end(0) >= 100])";
+    let server = server(&[
+        ("/", page("location = '/next'")),
+        ("/next", page(ahead)),
+        ("/a.wav", sound),
+    ]);
+    assert_eq!(title(&server), "[327.68,true]");
+    let requests = server.requests().into_iter();
+    let asked: Vec<_> = requests.filter(|r| r.target == "/a.wav").collect();
+    assert_eq!(asked[0].header("if-none-match"), None);
+    assert_eq!(asked[1].header("if-none-match"), Some("\"v1\""));
+    // Two MiB are loaded ahead; less than a piece of what came may be lost.
+    for rest in &asked[2..] {
+        assert_eq!(rest.header("if-range"), Some("\"v1\""));
+        let range = rest.header("range").unwrap();
+        let from = range.strip_prefix("bytes=").unwrap();
+        let from: usize = from.split_once('-').unwrap().0.parse().unwrap();
+        assert!(from > (3 << 20) / 2, "{range}");
+    }
+}
+
 /// It is heard from there on, and what is far on is asked for at once: the page
 /// needn't wait for all that is before it.
 #[test]

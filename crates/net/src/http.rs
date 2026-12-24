@@ -22,6 +22,7 @@ use crate::content_encoding;
 use crate::host_mapping::{HostMapping, HostMappingRules};
 use crate::http_cache;
 use crate::http_cache::body::{ReadFailure, StoredBody};
+use crate::http_cache::partial::PartialBody;
 use crate::request_groups::{GroupKey, MAX_REQUESTS_PER_GROUP, RequestGroups, RequestSlot};
 
 /// Default idle read timeout applied to response headers and non-EventSource
@@ -380,17 +381,17 @@ impl HttpTransport {
             content_encoding::Decoder::new(headers_value(&headers, "content-encoding").as_deref());
         let wire_length = response.content_length();
         let body = HttpBody {
-            source: Some(Source::Wire {
+            source: Some(Source::Wire(Wire {
                 response,
                 _turn: slot,
-            }),
+                close_delimited,
+                read_timeout: body_read_timeout,
+            })),
             url: url.clone(),
-            close_delimited,
             decoder,
             wire_length,
             encoded_length: 0,
             recorder: None,
-            read_timeout: body_read_timeout,
         };
         let encoded_headers_length = head_length(&status_text, &headers);
         let (dns, connect) = connection_timing(connecting);
@@ -425,9 +426,6 @@ pub(crate) struct HttpBody {
     /// Until the body is over.
     source: Option<Source>,
     url: Url,
-    /// HTTP/1 with neither a length nor chunks: the body ends where the
-    /// connection does.
-    close_delimited: bool,
     decoder: content_encoding::Decoder,
     /// How many bytes it takes on the wire, before decoding, if that is
     /// known ahead (`Content-Length`, or a stored body's).
@@ -436,19 +434,54 @@ pub(crate) struct HttpBody {
     encoded_length: u64,
     /// What keeps the pieces as they come, for the HTTP cache.
     recorder: Option<http_cache::Recorder>,
+}
+
+enum Source {
+    Wire(Wire),
+    Stored(StoredBody),
+    /// Some of it stored, the rest from the wire.
+    Partial(Box<PartialBody>),
+}
+
+/// A body as the wire has it, not decoded.
+pub(crate) struct Wire {
+    response: reqwest::Response,
+    /// The turn of its group it holds: given back with the response, at the
+    /// body's end or as the body is dropped, as hyper gives its connection
+    /// back or closes it.
+    _turn: Option<RequestSlot>,
+    /// HTTP/1 with neither a length nor chunks: the body ends where the
+    /// connection does.
+    close_delimited: bool,
     /// Per-chunk idle read timeout (`None` for long-lived `EventSource` streams).
     read_timeout: Option<Duration>,
 }
 
-enum Source {
-    /// With the turn of its group it holds: given back with the
-    /// response, at the body's end or as the body is dropped, as hyper
-    /// gives its connection back or closes it.
-    Wire {
-        response: reqwest::Response,
-        _turn: Option<RequestSlot>,
-    },
-    Stored(StoredBody),
+impl Wire {
+    /// The next piece of `url`'s body; none once it is over.
+    pub(crate) async fn next(&mut self, url: &Url) -> Result<Option<Bytes>, NetError> {
+        let next = match self.read_timeout {
+            Some(limit) => match tokio::time::timeout(limit, self.response.chunk()).await {
+                Ok(result) => result,
+                Err(_) => {
+                    return Err(NetError::new(
+                        NetErrorCode::TimedOut,
+                        format!("{url}: timed out reading response body"),
+                    ));
+                }
+            },
+            None => self.response.chunk().await,
+        };
+        match next {
+            Ok(chunk) => Ok(chunk),
+            // Servers that end such a body by closing the connection
+            // without TLS's close_notify (Python's `ssl`, so wptserve)
+            // are common; Chromium takes the body as complete, and so
+            // do we. A body with a length still has to have all of it.
+            Err(e) if self.close_delimited && is_unexpected_eof(&e) => Ok(None),
+            Err(e) => Err(net_error(url, &e)),
+        }
+    }
 }
 
 impl HttpBody {
@@ -458,12 +491,32 @@ impl HttpBody {
         Self {
             source: Some(Source::Stored(body)),
             url,
-            close_delimited: false,
             decoder: content_encoding::Decoder::new(content_encoding),
             wire_length,
             encoded_length: 0,
             recorder: None,
-            read_timeout: None,
+        }
+    }
+
+    /// A body only some of which is stored: in no coding.
+    pub(crate) fn partial(url: Url, body: PartialBody) -> Self {
+        let wire_length = Some(body.length());
+        Self {
+            source: Some(Source::Partial(Box::new(body))),
+            url,
+            decoder: content_encoding::Decoder::new(None),
+            wire_length,
+            encoded_length: 0,
+            recorder: None,
+        }
+    }
+
+    /// The wire it comes on, to be read as it is; none if it is over, or
+    /// stored.
+    pub(crate) fn into_wire(self) -> Option<Wire> {
+        match self.source? {
+            Source::Wire(wire) => Some(wire),
+            Source::Stored(_) | Source::Partial(_) => None,
         }
     }
 
@@ -484,56 +537,33 @@ impl HttpBody {
     /// The next piece of the body, decoded; `None` once it is over.
     pub(crate) async fn next(&mut self) -> Result<Option<Bytes>, NetError> {
         while let Some(source) = &mut self.source {
-            let wire = matches!(source, Source::Wire { .. });
+            // Not all of it, if it fails: the recorder never finishes.
             let chunk = match source {
-                Source::Wire { response, .. } => {
-                    let next = match self.read_timeout {
-                        Some(limit) => match tokio::time::timeout(limit, response.chunk()).await {
-                            Ok(result) => result,
-                            Err(_) => {
-                                self.source = None;
-                                return Err(NetError::new(
-                                    NetErrorCode::TimedOut,
-                                    format!("{}: timed out reading response body", self.url),
-                                ));
-                            }
-                        },
-                        None => response.chunk().await,
-                    };
-                    match next {
-                        Ok(chunk) => chunk,
-                        // Servers that end such a body by closing the connection
-                        // without TLS's close_notify (Python's `ssl`, so wptserve)
-                        // are common; Chromium takes the body as complete, and so
-                        // do we. A body with a length still has to have all of it.
-                        Err(e) if self.close_delimited && is_unexpected_eof(&e) => None,
-                        // Not all of it: the recorder never finishes, and stores
-                        // nothing.
-                        Err(e) => {
-                            self.source = None;
-                            return Err(net_error(&self.url, &e));
-                        }
-                    }
-                }
-                Source::Stored(body) => match body.next().await {
-                    Ok(piece) => piece,
-                    Err(ReadFailure) => {
-                        self.source = None;
-                        return Err(NetError::new(
-                            NetErrorCode::Failed,
-                            format!("{}: the HTTP cache couldn't read the body on", self.url),
-                        ));
-                    }
-                },
-            };
-            let decoded = match chunk {
-                Some(chunk) => {
-                    // A stored body didn't come over the network.
-                    if wire {
+                Source::Wire(wire) => {
+                    let chunk = wire.next(&self.url).await;
+                    if let Ok(Some(chunk)) = &chunk {
                         self.encoded_length = self
                             .encoded_length
                             .saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
                     }
+                    chunk
+                }
+                // A stored body didn't come over the network.
+                Source::Stored(body) => body.next().await.map_err(|ReadFailure| {
+                    NetError::new(
+                        NetErrorCode::Failed,
+                        format!("{}: the HTTP cache couldn't read the body on", self.url),
+                    )
+                }),
+                Source::Partial(body) => {
+                    let chunk = body.next().await;
+                    self.encoded_length = body.received();
+                    chunk
+                }
+            };
+            let chunk = chunk.inspect_err(|_| self.source = None)?;
+            let decoded = match chunk {
+                Some(chunk) => {
                     if let Some(recorder) = &mut self.recorder {
                         recorder.push(&chunk);
                     }
@@ -1148,19 +1178,19 @@ mod tests {
             let groups = Arc::new(RequestGroups::default());
             let slot = groups.acquire(key.clone()).await;
             let mut body = HttpBody {
-                source: Some(Source::Wire {
+                source: Some(Source::Wire(Wire {
                     response: reqwest::Response::from(hyper::Response::new(reqwest::Body::wrap(
                         Silent,
                     ))),
                     _turn: Some(slot),
-                }),
+                    close_delimited: false,
+                    read_timeout: Some(Duration::from_millis(1)),
+                })),
                 url,
-                close_delimited: false,
                 decoder: content_encoding::Decoder::new(None),
                 wire_length: None,
                 encoded_length: 0,
                 recorder: None,
-                read_timeout: Some(Duration::from_millis(1)),
             };
             assert_eq!(groups.state(&key).holding, 1);
             let error = body.next().await.unwrap_err();

@@ -200,6 +200,25 @@ impl Database {
         Ok(())
     }
 
+    /// Makes `schema` its schema, at `version` (not 0): a new one's; one of
+    /// another version, older or newer, is started over first (Chromium's
+    /// `MetaTable::RazeIfIncompatible`). For what can be had again, a
+    /// cache's, so no version needs to know another.
+    pub fn start_at(&mut self, version: u32, schema: &str) -> Result<(), Error> {
+        let was = self.version()?;
+        if was == version {
+            return Ok(());
+        }
+        if was != 0 {
+            tracing::info!(was, version, "a database of another version: started over");
+            self.raze()?;
+        }
+        let transaction = self.connection.transaction()?;
+        transaction.execute_batch(schema)?;
+        transaction.pragma_update(None, "user_version", version)?;
+        Ok(transaction.commit()?)
+    }
+
     /// Its schema's version: 0 for a new one.
     pub fn version(&self) -> Result<u32, Error> {
         Ok(self

@@ -22,10 +22,19 @@
 //!   as a `206` (`PartialData`). Of one stored in a coding, whose bytes
 //!   aren't the resource's, it isn't: it goes out as it is. A range the
 //!   stored one can't satisfy gets all of it, as from a server without
-//!   ranges. What the network answers with a part isn't kept; if it is of
-//!   another version than what is stored, that goes. Another range (or of
-//!   another method, or with the caller's own validation) goes past the
-//!   cache.
+//!   ranges. Another range (or of another method, or with the caller's own
+//!   validation) goes past the cache.
+//! - Parts of a response are kept too, if the rest of the same version can
+//!   be had: what a load that stopped had got to, and the `206`s. One not
+//!   all there answers what it has all of as a whole one does. Of what it
+//!   has the start of, the server is asked first whether it is still the
+//!   version, as nothing of another can follow once some of it is given;
+//!   what is missing is asked for as the reading gets to it. Of what it has
+//!   only something later of, what comes before that is asked for at once.
+//!   In both the request that goes out isn't the one that was made, so if
+//!   the resource has changed, that one is sent again as it was. Of what it
+//!   has nothing of, that goes out at once, and what comes is added to the
+//!   entry if it is of its version.
 //! - A `HEAD` only uses a `GET`'s entry: a fresh one answers it without its
 //!   body; one validated with a `304` is updated, one answered with a
 //!   `200` dropped (that answer has no body to keep). It never makes one.
@@ -39,6 +48,7 @@
 //!   waits for the head alone, and each gets its own. One that waited too
 //!   long goes past the cache.
 
+use std::ops::Range;
 use std::time::Duration;
 
 use protocol::network::{LoadFlags, NetError, NetErrorCode, ResourceRequest};
@@ -48,10 +58,12 @@ use super::body::StoredBody;
 use super::entry::{Entry, StoredResponse};
 use super::headers::{self, Validation};
 use super::key::cache_key;
-use super::range::{ByteRange, content_range, resource_length};
+use super::partial::{Asking, PartialBody, asking_for, is_all_of, is_still, part_of};
+use super::pieces::Step;
+use super::range::{ByteRange, content_range, parse_content_range};
 use super::request_headers::{ExternalValidation, HeaderFlag, header_flag};
 use super::vary::{VaryData, request_header};
-use super::{HttpCache, Recorder, Slot};
+use super::{HttpCache, LARGE_BODY, Recorder, Slot};
 use crate::cookies::Time;
 use crate::http::{
     Accept, DEFAULT_READ_TIMEOUT, HttpBody, HttpTransport, OutgoingBody, RawResponse, headers_value,
@@ -110,12 +122,7 @@ pub(crate) async fn send(
         flags.disable_cache |= range.is_none();
         range
     });
-    let miss = || {
-        Err(NetError::new(
-            NetErrorCode::CacheMiss,
-            format!("{}: not in the HTTP cache", hop.url),
-        ))
-    };
+    let miss = || Err(miss(hop.url));
     let key = (!flags.disable_cache)
         .then(|| cache_key(request, hop.url, hop.credentials))
         .flatten();
@@ -165,143 +172,452 @@ pub(crate) async fn send(
             network(transport, &hop, hop.headers, asked, body_read_timeout).await
         };
     };
-    let stored = cache.get(&key, range).await;
-    if let Some(external) = external {
-        let validating = stored
-            .as_ref()
-            .map(|stored| &stored.response)
-            .is_some_and(|stored| stored.status == 200 && external.matches(&stored.headers));
-        if !validating {
-            return network(transport, &hop, hop.headers, asked, body_read_timeout).await;
-        }
-        let request_time = Time::now();
-        let response = network(transport, &hop, hop.headers, asked, body_read_timeout).await?;
-        let response_time = Time::now();
-        if response.status == 304 {
-            if let Some(stored) = stored {
-                update(
-                    cache,
-                    &key,
-                    stored,
-                    &response,
-                    &seen,
-                    request_time,
-                    response_time,
-                );
-            }
-            return Ok(response);
-        }
-        return Ok(keep(
-            slot,
-            response,
-            head,
-            &seen,
-            request_time,
-            response_time,
-        ));
-    }
-    let usable =
-        |stored: &Entry| !flags.bypass_cache && !(range.is_some() && stored.response.is_coded());
-    let stored = match stored {
-        Some(stored) if usable(&stored) => stored,
-        // Nothing, or from the cache only and not from it (nonsense, in
-        // Chromium's words): a miss either way.
-        _ if flags.only_from_cache => return miss(),
-        // Nothing to use: a `HEAD` makes no entry.
-        _ if head => return network(transport, &hop, hop.headers, asked, body_read_timeout).await,
-        stored => {
-            let request_time = Time::now();
-            let response = network(transport, &hop, hop.headers, asked, body_read_timeout).await?;
-            let response_time = Time::now();
-            if range.is_some() {
-                let stored = stored.as_ref();
-                return Ok(keep_for_range(
-                    slot,
-                    response,
-                    stored,
-                    false,
-                    &seen,
-                    request_time,
-                    response_time,
-                ));
-            }
-            return Ok(keep(
-                slot,
-                response,
-                false,
-                &seen,
-                request_time,
-                response_time,
-            ));
-        }
-    };
-    let kept = &stored.response;
-    let vary_mismatch = kept
-        .vary
-        .as_ref()
-        .is_some_and(|vary| !vary.matches(&seen, &kept.headers));
-    let validation = if vary_mismatch {
-        Validation::Synchronous
-    } else if flags.skip_cache_validation {
-        Validation::None
-    } else if flags.validate_cache {
-        Validation::Synchronous
-    } else {
-        headers::requires_validation(
-            kept.status,
-            &kept.headers,
-            kept.request_time,
-            kept.response_time,
-            Time::now(),
-        )
-    };
-    if validation == Validation::None {
-        return Ok(answer(stored, hop.url, head));
-    }
-    // From the cache only, but it has to be validated first.
-    if flags.only_from_cache {
-        return miss();
-    }
-    let validators =
-        headers::validation_headers(kept.status, kept.protocol, &kept.headers, vary_mismatch);
-    let mut sent = hop.headers.to_vec();
-    if let Some(validators) = &validators {
-        sent.extend(validators.iter().cloned());
-    }
-    let request_time = Time::now();
-    let response = network(transport, &hop, &sent, asked, body_read_timeout).await?;
-    let response_time = Time::now();
-    if validators.is_some() && response.status == 304 {
-        let updated = update(
-            cache,
-            &key,
-            stored,
-            &response,
-            &seen,
-            request_time,
-            response_time,
-        );
-        return Ok(answer(updated, hop.url, head));
-    }
-    if range.is_some() {
-        return Ok(keep_for_range(
-            slot,
-            response,
-            Some(&stored),
-            validators.is_some(),
-            &seen,
-            request_time,
-            response_time,
-        ));
-    }
-    Ok(keep(
-        slot,
-        response,
+    let transaction = Transaction {
+        cache,
+        transport,
+        hop,
+        asked,
+        flags,
+        body_read_timeout,
+        key,
         head,
-        &seen,
-        request_time,
-        response_time,
-    ))
+        range,
+        seen,
+    };
+    transaction.run(slot, external).await
+}
+
+/// `url` isn't in the cache, and may come from nowhere else.
+fn miss(url: &Url) -> NetError {
+    NetError::new(
+        NetErrorCode::CacheMiss,
+        format!("{url}: not in the HTTP cache"),
+    )
+}
+
+/// A `GET` or a `HEAD` that uses the cache.
+struct Transaction<'a> {
+    cache: &'a HttpCache,
+    transport: &'a HttpTransport,
+    hop: Hop<'a>,
+    /// The request's own flags, which send headers.
+    asked: LoadFlags,
+    /// Those and what its headers add: how it uses the cache.
+    flags: LoadFlags,
+    body_read_timeout: Option<Duration>,
+    key: String,
+    /// Whether it is a `HEAD`.
+    head: bool,
+    range: Option<ByteRange>,
+    /// Its headers as the cache sees them.
+    seen: Vec<(String, String)>,
+}
+
+/// What came from the network, and when it was asked for and came.
+struct Received {
+    response: RawResponse,
+    request_time: Time,
+    response_time: Time,
+}
+
+impl Transaction<'_> {
+    async fn run(
+        self,
+        slot: Slot,
+        external: Option<ExternalValidation>,
+    ) -> Result<RawResponse, NetError> {
+        let stored = self.cache.get(&self.key, self.range).await;
+        if let Some(external) = external {
+            return self.validate_for(external, slot, stored).await;
+        }
+        let mut stored = match stored {
+            Some(stored) if self.is_usable(&stored) => stored,
+            // Nothing, or from the cache only and not from it (nonsense, in
+            // Chromium's words): a miss either way.
+            _ if self.flags.only_from_cache => return Err(miss(self.hop.url)),
+            stored => return self.fetch(slot, stored.as_ref()).await,
+        };
+        let has_all = self.head || stored.has_all();
+        let kept = &stored.response;
+        let vary_differs = self.vary_differs(kept);
+        let validation = if vary_differs || !has_all {
+            Validation::Synchronous
+        } else if self.flags.skip_cache_validation {
+            Validation::None
+        } else if self.flags.validate_cache {
+            Validation::Synchronous
+        } else {
+            headers::requires_validation(
+                kept.status,
+                &kept.headers,
+                kept.request_time,
+                kept.response_time,
+                Time::now(),
+            )
+        };
+        if validation == Validation::None {
+            return Ok(self.answer(stored));
+        }
+        // From the cache only, but it has to be validated first.
+        if self.flags.only_from_cache {
+            return Err(miss(self.hop.url));
+        }
+        if !has_all && stored.body.length() == 0 {
+            let wanted = stored.wanted();
+            return match self.cache.step(&stored.using, &wanted) {
+                Step::Missing(missing) if missing != wanted && self.adds_to(&stored) => {
+                    self.fetch_first(slot, stored, missing).await
+                }
+                _ => self.fetch(slot, Some(&stored)).await,
+            };
+        }
+        let validators =
+            headers::validation_headers(kept.status, kept.protocol, &kept.headers, vary_differs);
+        let mut sent = self.hop.headers.to_vec();
+        if let Some(validators) = &validators {
+            sent.extend(validators.iter().cloned());
+        }
+        let received = self.send(&sent).await?;
+        if validators.is_none() || received.response.status != 304 {
+            return Ok(self.keep(slot, received, Some(&stored), validators.is_some()));
+        }
+        let goes_on = self.update(&mut stored, &received);
+        if has_all {
+            return Ok(self.answer(stored));
+        }
+        if goes_on {
+            return Ok(self.answer_partly(slot, stored, None));
+        }
+        // It hasn't changed, but the rest of it can no longer be had.
+        drop((stored, received));
+        self.fetch(slot, None).await
+    }
+
+    /// One with its caller's own validation, which is never answered from
+    /// the cache.
+    async fn validate_for(
+        &self,
+        external: ExternalValidation,
+        slot: Slot,
+        stored: Option<Entry>,
+    ) -> Result<RawResponse, NetError> {
+        let stored = stored.filter(|stored| {
+            stored.response.status == 200 && external.matches(&stored.response.headers)
+        });
+        let received = self.send(self.hop.headers).await?;
+        let Some(mut stored) = stored else {
+            return Ok(received.response);
+        };
+        if received.response.status == 304 {
+            self.update(&mut stored, &received);
+            return Ok(received.response);
+        }
+        Ok(self.keep(slot, received, Some(&stored), true))
+    }
+
+    /// Sends the request as it was made: `stored`, if there is one, has
+    /// nothing to answer it with, but may get what comes.
+    async fn fetch(&self, slot: Slot, stored: Option<&Entry>) -> Result<RawResponse, NetError> {
+        let received = self.send(self.hop.headers).await?;
+        // A `HEAD` makes no entry.
+        if self.head {
+            return Ok(received.response);
+        }
+        Ok(self.keep(slot, received, stored, false))
+    }
+
+    /// Asks for the bytes `missing` of `stored`, the first of what was asked
+    /// for: it has some of those after them.
+    async fn fetch_first(
+        &self,
+        slot: Slot,
+        mut stored: Entry,
+        missing: Range<u64>,
+    ) -> Result<RawResponse, NetError> {
+        let Some((_, validator)) = stored.response.strong_validator() else {
+            return self.fetch(slot, Some(&stored)).await;
+        };
+        let sent = asking_for(self.hop.headers, &missing, validator);
+        let received = self.send(&sent).await?;
+        let response = &received.response;
+        if let Some(part) = part_of(response, &stored.response, stored.length, &missing) {
+            self.update(&mut stored, &received);
+            return Ok(self.answer_partly(slot, stored, Some((received.response, part))));
+        }
+        let is_answer = match response.status {
+            206 | 304 | 416 => false,
+            // All of it, of another version if it isn't `stored`'s: who asked
+            // for a part would have got that.
+            200 => self.range.is_none() || is_all_of(response, &stored.response, stored.length),
+            _ => true,
+        };
+        if is_answer {
+            return Ok(self.keep(slot, received, Some(&stored), false));
+        }
+        // The resource changed. Nothing is given yet: the request again, as
+        // it was made.
+        self.cache.drop_entry(&stored.using);
+        drop((stored, received));
+        self.fetch(slot, None).await
+    }
+
+    async fn send(&self, headers: &[(String, String)]) -> Result<Received, NetError> {
+        let request_time = Time::now();
+        let response = network(
+            self.transport,
+            &self.hop,
+            headers,
+            self.asked,
+            self.body_read_timeout,
+        )
+        .await?;
+        Ok(Received {
+            response,
+            request_time,
+            response_time: Time::now(),
+        })
+    }
+
+    /// Whether `stored` may answer, once validated if it has to be.
+    fn is_usable(&self, stored: &Entry) -> bool {
+        // A range that what is known of the resource hasn't may be one it
+        // has by now: only a whole one answers that.
+        let has_range = self.range.is_none()
+            || !stored.response.is_coded() && (stored.is_whole || stored.part.is_some());
+        !self.flags.bypass_cache && has_range
+    }
+
+    /// Whether `stored` is of a request with other values of its `Vary`.
+    fn vary_differs(&self, stored: &StoredResponse) -> bool {
+        let vary = stored.vary.as_ref();
+        vary.is_some_and(|vary| !vary.matches(&self.seen, &stored.headers))
+    }
+
+    /// Whether what comes may be added to `stored`, if it is of its version.
+    /// Of a request with another `Vary` only if an `ETag` says so: a date
+    /// says nothing about which variant.
+    fn adds_to(&self, stored: &Entry) -> bool {
+        let validator = stored.response.strong_validator();
+        !self.flags.bypass_cache
+            && !stored.is_whole
+            && self.cache.is_keys(&stored.using)
+            && (!self.vary_differs(&stored.response)
+                || validator.is_some_and(|(name, _)| name == "etag"))
+    }
+
+    /// Whether the body `length` bytes long that comes with `new` may be
+    /// added to `stored`.
+    fn is_more_of(&self, stored: &Entry, new: &StoredResponse, length: Option<u64>) -> bool {
+        self.adds_to(stored)
+            && new.is_resumable()
+            && new.strong_validator() == stored.response.strong_validator()
+            && length == Some(stored.length)
+    }
+
+    /// `received` kept under the key as its body comes (or, a `HEAD`'s, in
+    /// place of nothing: the entry goes); in place of `stored`, or added to
+    /// it, if it is more of the same. `validated`: whether it was asked for
+    /// with `stored`'s validators. One that may not be stored drops what was
+    /// kept, and `slot` goes at once, letting the loads waiting for it go to
+    /// the network themselves.
+    fn keep(
+        &self,
+        slot: Slot,
+        mut received: Received,
+        stored: Option<&Entry>,
+        validated: bool,
+    ) -> RawResponse {
+        let is_ranged = self.range.is_some();
+        match received.response.status {
+            206 if is_ranged => return self.keep_part(slot, received, stored),
+            // About the range alone. But the validators come first: a server
+            // whose resource is still `stored` says `304`.
+            416 if is_ranged => {
+                if validated {
+                    self.cache.remove(&self.key);
+                }
+                return received.response;
+            }
+            304 if is_ranged => return received.response,
+            _ => {}
+        }
+        // Nor a part of the resource nobody asked for.
+        if self.head
+            || received.response.status == 206
+            || !headers::is_storable(&received.response.headers)
+        {
+            self.cache.remove(&self.key);
+            return received.response;
+        }
+        let head = self.head_of(&received, received.response.headers.clone());
+        let length = received.response.body.wire_length();
+        let more_of = stored.filter(|stored| self.is_more_of(stored, &head, length));
+        let recorder = match more_of {
+            Some(stored) => {
+                self.cache.update(&stored.using, head);
+                Recorder::more_of(slot, stored, 0..stored.length, is_ranged)
+            }
+            None => Recorder::new(slot, &head, length, is_ranged),
+        };
+        received.response.body.record(recorder);
+        received.response
+    }
+
+    /// The part of the resource that `received` is, which was asked for,
+    /// kept: added to `stored`, or in its place if that is no longer the
+    /// resource. If the rest can't be had, it isn't.
+    fn keep_part(&self, slot: Slot, mut received: Received, stored: Option<&Entry>) -> RawResponse {
+        let response = &received.response;
+        if !headers::is_storable(&response.headers) {
+            self.cache.remove(&self.key);
+            return received.response;
+        }
+        let part = headers::first_value(&response.headers, "content-range")
+            .and_then(parse_content_range)
+            .filter(|(part, length)| self.is_asked(response, part, *length));
+        // Not if it was evicted meanwhile: this may be the start of another.
+        let is_same =
+            |stored: &&Entry| is_part_of(response, stored) && self.cache.is_keys(&stored.using);
+        if let Some(stored) = stored.filter(is_same) {
+            if let Some((part, length)) = part
+                && let head = self.head_of(&received, whole_headers(&response.headers, length))
+                && self.is_more_of(stored, &head, Some(length))
+            {
+                let headers = headers::update(&stored.response.headers, &response.headers);
+                let head = StoredResponse {
+                    status_text: stored.response.status_text.clone(),
+                    ..self.head_of(&received, headers)
+                };
+                self.cache.update(&stored.using, head);
+                let recorder = Recorder::more_of(slot, stored, part, true);
+                received.response.body.record(recorder);
+            }
+            return received.response;
+        }
+        if let Some((part, length)) = part
+            && let head = self.head_of(&received, whole_headers(&response.headers, length))
+            && head.is_resumable()
+        {
+            let recorder = Recorder::part(slot, &head, part, length);
+            received.response.body.record(recorder);
+        } else if stored.is_some() {
+            self.cache.remove(&self.key);
+        }
+        received.response
+    }
+
+    /// Whether `part`, which `response` is of a resource of `length` bytes,
+    /// is what was asked for of it, or the start of that; and its body as
+    /// long, if that is known.
+    fn is_asked(&self, response: &RawResponse, part: &Range<u64>, length: u64) -> bool {
+        let size = part.end.saturating_sub(part.start);
+        let asked = self.range.and_then(|range| range.of(length));
+        asked.is_some_and(|asked| part.start == asked.start && part.end <= asked.end)
+            && response
+                .body
+                .wire_length()
+                .is_none_or(|length| length == size)
+    }
+
+    /// The head of the whole response that `received` is, or is of,
+    /// `headers` its headers, as it is kept.
+    fn head_of(&self, received: &Received, headers: Vec<(String, String)>) -> StoredResponse {
+        let response = &received.response;
+        let (status, status_text) = match response.status {
+            // Over HTTP/2 there is none.
+            206 if response.status_text.is_empty() => (200, String::new()),
+            206 => (200, "OK".to_owned()),
+            status => (status, response.status_text.clone()),
+        };
+        let headers = without_cookies(&headers);
+        StoredResponse {
+            status,
+            status_text,
+            protocol: response.protocol,
+            vary: VaryData::new(&self.seen, &headers),
+            headers,
+            request_time: received.request_time,
+            response_time: received.response_time,
+        }
+    }
+
+    /// [`update`] of `stored`.
+    fn update(&self, stored: &mut Entry, received: &Received) -> bool {
+        update(self.cache, &self.key, stored, received, &self.seen)
+    }
+
+    /// What `entry` answers with: it has all that was asked for.
+    fn answer(&self, entry: Entry) -> RawResponse {
+        let head = answer_head(&entry);
+        let body = if self.head {
+            HttpBody::stored(self.hop.url.clone(), StoredBody::from([]), None)
+        } else if entry.body.is_here()
+            || self.flags.only_from_cache
+            || !entry.response.is_resumable()
+        {
+            let coding = headers_value(&head.headers, "content-encoding");
+            HttpBody::stored(self.hop.url.clone(), entry.body, coding.as_deref())
+        } else {
+            // What goes from the cache before it is read is asked for.
+            let body = PartialBody::new(self.asking(), entry, false, None);
+            HttpBody::partial(self.hop.url.clone(), body)
+        };
+        from_cache(head, body)
+    }
+
+    /// What `entry` answers with, which has only some of what was asked for:
+    /// the start; or, with `first`, a part of it that came, what follows it.
+    fn answer_partly(
+        &self,
+        slot: Slot,
+        entry: Entry,
+        first: Option<(RawResponse, Range<u64>)>,
+    ) -> RawResponse {
+        let head = answer_head(&entry);
+        let is_ranged = self.range.is_some();
+        // The loads after this one wait for it as for a new one.
+        let slot = (!is_ranged && entry.length <= LARGE_BODY).then_some(slot);
+        // As a new one, too, a body too long isn't kept unless a part of it
+        // was asked for: it is a download, not played.
+        let size = entry.response.size().saturating_add(entry.length);
+        let keeps = is_ranged || size <= self.cache.max_entry_size();
+        let body = PartialBody::new(self.asking(), entry, keeps, slot);
+        let url = self.hop.url.clone();
+        let Some((response, part)) = first else {
+            return from_cache(head, HttpBody::partial(url, body));
+        };
+        let cookies = response.headers.iter().filter(|(name, _)| is_cookie(name));
+        let mut answer = RawResponse {
+            timing: response.timing,
+            remote_address: response.remote_address,
+            encoded_headers_length: response.encoded_headers_length,
+            from_cache: false,
+            ..from_cache(
+                head,
+                HttpBody::stored(url.clone(), StoredBody::from([]), None),
+            )
+        };
+        answer.headers.extend(cookies.cloned());
+        answer.body = HttpBody::partial(
+            url,
+            match response.body.into_wire() {
+                Some(wire) => body.starting_with(wire, part),
+                None => body,
+            },
+        );
+        answer
+    }
+
+    fn asking(&self) -> Asking {
+        Asking {
+            transport: self.transport.clone(),
+            url: self.hop.url.clone(),
+            accept: self.hop.accept,
+            headers: self.hop.headers.to_vec(),
+            flags: self.asked,
+            read_timeout: self.body_read_timeout,
+        }
+    }
 }
 
 /// `hop` over the network, with `headers`, and the headers its request's
@@ -310,7 +626,7 @@ pub(crate) async fn send(
 /// `Cache-Control: no-cache` when it bypasses the cache, `Cache-Control:
 /// max-age=0` when it validates; each unless the request has its own
 /// (Fetch's HTTP-network-or-cache fetch appends them only then).
-async fn network(
+pub(crate) async fn network(
     transport: &HttpTransport,
     hop: &Hop<'_>,
     headers: &[(String, String)],
@@ -359,70 +675,6 @@ async fn network(
         .await
 }
 
-/// `response`, from the network, kept under `slot`'s key as its body comes
-/// (or, a `HEAD`'s, in place of nothing: the entry goes). One that may not
-/// be stored drops what was kept, and `slot` goes at once, letting the
-/// loads waiting for it go to the network themselves.
-fn keep(
-    slot: Slot,
-    mut response: RawResponse,
-    head: bool,
-    seen: &[(String, String)],
-    request_time: Time,
-    response_time: Time,
-) -> RawResponse {
-    // Nor a part of the resource nobody asked for.
-    if head || response.status == 206 || !headers::is_storable(&response.headers) {
-        slot.cache.remove(&slot.key);
-        return response;
-    }
-    let stored = StoredResponse {
-        status: response.status,
-        status_text: response.status_text.clone(),
-        protocol: response.protocol,
-        headers: without_cookies(&response.headers),
-        request_time,
-        response_time,
-        vary: VaryData::new(seen, &response.headers),
-    };
-    let length = response.body.wire_length();
-    response.body.record(Recorder::new(slot, stored, length));
-    response
-}
-
-/// What the network answered a request for a part of the resource with,
-/// `stored` being what the cache has of it, which the request `validated`
-/// or not. A part isn't kept, nor what is about the range alone: `stored`
-/// stays, unless it is no longer the resource. Anything else is all there
-/// is (a server without ranges, an error), kept as ever; but who asked for
-/// a part may stop reading it (a player that has enough), so no other load
-/// waits for its body.
-fn keep_for_range(
-    mut slot: Slot,
-    response: RawResponse,
-    stored: Option<&Entry>,
-    validated: bool,
-    seen: &[(String, String)],
-    request_time: Time,
-    response_time: Time,
-) -> RawResponse {
-    let changed = match response.status {
-        206 => stored.is_some_and(|stored| !is_part_of(&response, stored)),
-        // The validators come first: a server whose resource is still
-        // `stored` says `304`.
-        416 => validated,
-        304 => false,
-        _ => {
-            slot.let_go();
-            return keep(slot, response, false, seen, request_time, response_time);
-        }
-    };
-    if changed {
-        slot.cache.remove(&slot.key);
-    }
-    response
-}
-
 /// Whether `response`, a `206`, is a part of the resource as `stored` has
 /// it, by their validators and what the `Content-Range` says of its length
 /// (`ValidatePartialResponse` and `PartialData::ResponseHeadersOK`). One
@@ -445,35 +697,41 @@ fn is_part_of(response: &RawResponse, stored: &Entry) -> bool {
         }
         (now, then) => now == then,
     };
-    let length = headers::first_value(&response.headers, "content-range").and_then(resource_length);
+    let part =
+        headers::first_value(&response.headers, "content-range").and_then(parse_content_range);
     stored.response.status == 200
         && same_version
-        && length.is_none_or(|length| length == stored.length)
+        && part.is_none_or(|(_, length)| length == stored.length)
 }
 
-/// The entry updated by a `304` to its validation
-/// (`DoUpdateCachedResponse`): its headers merged, its times the
-/// validation's, its `Vary` again; kept, unless it now says `no-store`.
+/// `stored`, `key`'s entry, which `received`, a `304` to its validation, or
+/// a part of it, updates (`DoUpdateCachedResponse`): its headers merged, its
+/// times the validation's, its `Vary` again; kept, unless it now says
+/// `no-store`, or it isn't all there and the rest of the same version can't
+/// be had. Whether it can.
 fn update(
     cache: &HttpCache,
     key: &str,
-    mut stored: Entry,
-    response: &RawResponse,
+    stored: &mut Entry,
+    received: &Received,
     seen: &[(String, String)],
-    request_time: Time,
-    response_time: Time,
-) -> Entry {
+) -> bool {
+    let new = &received.response.headers;
+    let was_still = is_still(&stored.response, new);
     let kept = &mut stored.response;
-    kept.headers = without_cookies(&headers::update(&kept.headers, &response.headers));
-    kept.request_time = request_time;
-    kept.response_time = response_time;
+    kept.headers = without_cookies(&headers::update(&kept.headers, new));
+    kept.request_time = received.request_time;
+    kept.response_time = received.response_time;
     kept.vary = VaryData::new(seen, &kept.headers);
-    if headers::is_storable(&kept.headers) {
-        cache.update(key, stored.id, kept.clone(), stored.length);
-    } else {
+    let goes_on = was_still && kept.is_resumable();
+    if !headers::is_storable(&kept.headers) {
         cache.remove(key);
+    } else if goes_on || stored.is_whole {
+        cache.update(&stored.using, kept.clone());
+    } else {
+        cache.drop_entry(&stored.using);
     }
-    stored
+    goes_on
 }
 
 /// `headers` without the cookies they set: the cache never sets one again
@@ -481,48 +739,53 @@ fn update(
 fn without_cookies(headers: &[(String, String)]) -> Vec<(String, String)> {
     headers
         .iter()
-        .filter(|(name, _)| {
-            !name.eq_ignore_ascii_case("set-cookie") && !name.eq_ignore_ascii_case("set-cookie2")
-        })
+        .filter(|(name, _)| !is_cookie(name))
         .cloned()
         .collect()
 }
 
-/// The response `entry` answers with, to `url`: a `206` if it was asked for
-/// a part; a `HEAD`'s without the body (over HTTP, only the server leaves a
-/// `HEAD`'s out).
-fn answer(entry: Entry, url: &Url, head: bool) -> RawResponse {
-    let mut stored = entry.response;
+fn is_cookie(name: &str) -> bool {
+    name.eq_ignore_ascii_case("set-cookie") || name.eq_ignore_ascii_case("set-cookie2")
+}
+
+/// The headers of the whole response, its body `length` bytes, that a `206`
+/// with `headers` is a part of.
+fn whole_headers(headers: &[(String, String)], length: u64) -> Vec<(String, String)> {
+    let mut headers = headers.to_vec();
+    headers.retain(|(name, _)| {
+        !name.eq_ignore_ascii_case("content-length") && !name.eq_ignore_ascii_case("content-range")
+    });
+    headers.push(("content-length".to_owned(), length.to_string()));
+    headers
+}
+
+/// The head `entry` answers with: a `206`'s if it was asked for a part.
+fn answer_head(entry: &Entry) -> StoredResponse {
+    let mut head = entry.response.clone();
     if let Some(part) = &entry.part {
         // `HttpResponseHeaders::UpdateWithNewRange`.
-        stored.status = 206;
-        stored.status_text = "Partial Content".to_owned();
-        stored.headers.retain(|(name, _)| {
-            !name.eq_ignore_ascii_case("content-length")
-                && !name.eq_ignore_ascii_case("content-range")
-        });
-        stored.headers.extend([
-            (
-                "content-range".to_owned(),
-                content_range(part, entry.length),
-            ),
-            ("content-length".to_owned(), entry.body.length().to_string()),
-        ]);
+        head.status = 206;
+        head.status_text = "Partial Content".to_owned();
+        let size = part.end.saturating_sub(part.start);
+        head.headers = whole_headers(&head.headers, size);
+        head.headers.push((
+            "content-range".to_owned(),
+            content_range(part, entry.length),
+        ));
     }
-    let content_encoding = headers_value(&stored.headers, "content-encoding");
-    let body = if head {
-        StoredBody::from([])
-    } else {
-        entry.body
-    };
+    head
+}
+
+/// The response with `head` and `body`, from the cache.
+fn from_cache(head: StoredResponse, body: HttpBody) -> RawResponse {
     RawResponse {
-        status: stored.status,
-        status_text: stored.status_text,
-        body: HttpBody::stored(url.clone(), body, content_encoding.as_deref()),
-        headers: stored.headers,
+        status: head.status,
+        status_text: head.status_text,
+        body,
+        headers: head.headers,
         timing: local_timing(ipc::TimeTicks::now()),
         remote_address: None,
-        protocol: stored.protocol,
+        protocol: head.protocol,
         encoded_headers_length: 0,
         from_cache: true,
     }
@@ -538,9 +801,10 @@ mod tests {
             .collect()
     }
 
-    fn not_modified(headers: &[(&str, &str)]) -> RawResponse {
+    /// A `304` with `headers`, asked for at the 100th second.
+    fn not_modified(headers: &[(&str, &str)]) -> Received {
         let url = Url::parse("http://a.test/").expect("a URL");
-        RawResponse {
+        let response = RawResponse {
             status: 304,
             status_text: String::new(),
             headers: lines(headers),
@@ -550,6 +814,11 @@ mod tests {
             protocol: "http/1.1",
             encoded_headers_length: 0,
             from_cache: false,
+        };
+        Received {
+            response,
+            request_time: Time::UNIX_EPOCH.saturating_add_seconds(100),
+            response_time: Time::UNIX_EPOCH.saturating_add_seconds(101),
         }
     }
 
@@ -570,7 +839,7 @@ mod tests {
 
     /// `key`'s entry, kept now with `stored`'s response.
     fn keep_stored(cache: &HttpCache, key: &str) -> Entry {
-        let mut recorder = Recorder::new(cache.begin(key).ok().unwrap(), stored(), None);
+        let mut recorder = Recorder::new(cache.begin(key).ok().unwrap(), &stored(), None, false);
         recorder.push(&bytes::Bytes::from_static(BODY));
         recorder.finish();
         get(cache, key).expect("it was kept")
@@ -595,26 +864,17 @@ mod tests {
     #[test]
     fn a_304_updates_the_headers_times_and_vary() {
         let cache = HttpCache::default();
-        let (asked, came) = (
-            Time::UNIX_EPOCH.saturating_add_seconds(100),
-            Time::UNIX_EPOCH.saturating_add_seconds(101),
-        );
         let seen = lines(&[("x-mode", "new")]);
-        let updated = update(
-            &cache,
-            "k",
-            keep_stored(&cache, "k"),
-            &not_modified(&[("cache-control", "max-age=60"), ("set-cookie", "a=1")]),
-            &seen,
-            asked,
-            came,
-        );
+        let mut updated = keep_stored(&cache, "k");
+        let received = not_modified(&[("cache-control", "max-age=60"), ("set-cookie", "a=1")]);
+        update(&cache, "k", &mut updated, &received, &seen);
         let head = updated.response.clone();
         assert_eq!(
             head.headers,
             lines(&[("vary", "x-mode"), ("cache-control", "max-age=60")])
         );
-        assert_eq!((head.request_time, head.response_time), (asked, came));
+        assert_eq!(head.request_time, received.request_time);
+        assert_eq!(head.response_time, received.response_time);
         assert_eq!(head.vary, Some(VaryData::Values("new\n".to_owned())));
         assert_eq!(body(updated), BODY);
         let kept = get(&cache, "k").expect("it stays");
@@ -625,18 +885,45 @@ mod tests {
     #[test]
     fn a_304_that_says_no_store_drops_it() {
         let cache = HttpCache::default();
-        let updated = update(
-            &cache,
-            "k",
-            keep_stored(&cache, "k"),
-            &not_modified(&[("cache-control", "no-store")]),
-            &[],
-            Time::UNIX_EPOCH,
-            Time::UNIX_EPOCH,
-        );
+        let mut updated = keep_stored(&cache, "k");
+        let received = not_modified(&[("cache-control", "no-store")]);
+        update(&cache, "k", &mut updated, &received, &[]);
         // It still answers this time.
         assert_eq!(body(updated), BODY);
         assert!(get(&cache, "k").is_none());
+    }
+
+    #[test]
+    fn a_304_that_leaves_the_rest_out_of_reach_drops_a_part_not_a_whole() {
+        for (says, goes_on) in [
+            (&[][..], true),
+            (&[("etag", "\"v1\"")], true),
+            // Another version than the one asked about.
+            (&[("etag", "\"v2\"")], false),
+            (&[("etag", "W/\"v1\"")], false),
+            (&[("accept-ranges", "none")], false),
+            (&[("vary", "Range")], false),
+        ] {
+            for length in [4, 9] {
+                let cache = HttpCache::default();
+                let strong = StoredResponse {
+                    headers: lines(&[("etag", "\"v1\"")]),
+                    vary: None,
+                    ..stored()
+                };
+                let slot = cache.begin("k").ok().unwrap();
+                let mut recorder = Recorder::part(slot, &strong, 0..4, length);
+                recorder.push(&bytes::Bytes::from_static(BODY));
+                recorder.finish();
+                let mut entry = get(&cache, "k").unwrap();
+                let received = not_modified(says);
+                let went_on = update(&cache, "k", &mut entry, &received, &[]);
+                assert_eq!(went_on, goes_on, "{says:?}");
+                drop(entry);
+                let stays = get(&cache, "k").is_some();
+                assert_eq!(stays, goes_on || length == 4, "{says:?} {length}");
+            }
+        }
     }
 
     #[test]

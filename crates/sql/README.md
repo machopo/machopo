@@ -24,12 +24,14 @@ db.connection().execute("INSERT INTO cookies ...", (...))?;
 
 `migrate` 照 `PRAGMA user_version` 跑還沒跑過的那幾個，每個一個 transaction、連同新的版本一起 commit（失敗的整個退回）。清單只能往後加，不能改已經有的。比清單新的版本（較新的 machopo 寫的）是 `Error::Newer`，不動它（Chromium 的 `sql::MetaTable` 還有「相容的版本」，讓舊版讀新版的資料庫；machopo 還不需要）。
 
+掉了也沒關係的資料（HTTP cache）用 `start_at(版本, schema)`：只有一份目前的 schema，檔案是別的版本（舊的或新的）時整個清掉、照它重建（Chromium 的 `MetaTable::RazeIfIncompatible`）。改了 schema 就把版本加一，不用寫怎麼轉換。一個資料庫只用其中一種。
+
 ## 壞掉的檔案
 
 不是資料庫、或 schema 讀不出來的檔案，移到旁邊（`名稱.corrupt`，蓋掉上一個）、建一個新的，log 裡有一筆警告（Chromium 的 `RazeAndPoison` 之後重新開始）。用的一方看到的是一個新的資料庫：存過的資料沒了。
 
-用到一半才發現壞掉的（查詢的錯誤 `is_corrupt`）由用的一方決定怎麼辦：`raze` 關掉它、刪掉檔案和 journal、照原本的設定建一個新的、空的（版本 0，用的一方再 `migrate`；Chromium 的 `Database::Raze`）。
+用到一半才發現壞掉的（查詢的錯誤 `is_corrupt`）由用的一方決定怎麼辦：`raze` 關掉它、刪掉檔案和 journal、照原本的設定建一個新的、空的（版本 0，用的一方再 `migrate` 或 `start_at`；Chromium 的 `Database::Raze`）。
 
 ## 測試
 
-`cargo test -p sql`：記憶體和資料夾、跨開關保留、設定（journal、locking、被鎖住時不等、`synchronous`）、schema 的版本（只跑新的、較新的拒絕、失敗的退回）、不是資料庫的檔案和 schema 壞掉的檔案、`raze`（資料夾裡和記憶體的，設定照舊）。
+`cargo test -p sql`：記憶體和資料夾、跨開關保留、設定（journal、locking、被鎖住時不等、`synchronous`）、schema 的版本（只跑新的、較新的拒絕、失敗的退回；`start_at` 的同版留著、別版清掉重來、失敗的退回）、不是資料庫的檔案和 schema 壞掉的檔案、`raze`（資料夾裡和記憶體的，設定照舊）。

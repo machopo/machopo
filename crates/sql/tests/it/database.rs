@@ -238,3 +238,44 @@ fn rusqlite_open_error(path: &std::path::Path) -> sql::rusqlite::Error {
         })
         .unwrap_err()
 }
+
+/// One that is started over at each version: the same version stays, any
+/// other, older or newer, goes with what was in it.
+#[test]
+fn a_schema_of_another_version_is_started_over() {
+    const FIRST: &str = "CREATE TABLE kv (k TEXT PRIMARY KEY);";
+    const OTHER: &str = "CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT);
+        CREATE TABLE more (n INTEGER);";
+    let dir = scratch("start-at");
+    let add = "INSERT INTO kv (k) VALUES ('a')";
+    for (version, schema, left) in [
+        (2, FIRST, 0),
+        (2, FIRST, 1),
+        // Newer than that, then older.
+        (5, OTHER, 0),
+        (5, OTHER, 1),
+        (2, FIRST, 0),
+    ] {
+        let mut db = Database::open(Some(&dir), "Cache").unwrap();
+        db.start_at(version, schema).unwrap();
+        assert_eq!(db.version().unwrap(), version);
+        assert_eq!(count(&mut db), left, "{version}");
+        let has_more = db.connection().prepare("SELECT n FROM more").is_ok();
+        assert_eq!(has_more, schema == OTHER);
+        if left == 0 {
+            db.connection().execute(add, []).unwrap();
+        }
+    }
+}
+
+/// A schema that fails halfway leaves none of it, nor its version.
+#[test]
+fn a_schema_that_fails_is_none() {
+    let mut db = Database::open(None, "Cache").unwrap();
+    let broken = "CREATE TABLE kv (k TEXT PRIMARY KEY); CREATE TABLE kv (k TEXT);";
+    assert!(db.start_at(1, broken).is_err());
+    assert_eq!(db.version().unwrap(), 0);
+    db.start_at(1, "CREATE TABLE kv (k TEXT PRIMARY KEY);")
+        .unwrap();
+    assert_eq!(count(&mut db), 0);
+}

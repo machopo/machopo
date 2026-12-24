@@ -1,0 +1,1410 @@
+# Breaks what the cache does with parts of a body, one way at a time.
+test = ["cargo", "test", "-q", "-p", "net", "--lib", "--test", "it", "http_cache"]
+timeout = 120
+
+[[mutant]]
+name = "bytes with a gap before them count as there"
+file = "crates/net/src/http_cache/pieces.rs"
+from = '''
+if *start > end {'''
+to = '''
+if *start > end.saturating_add(8) {'''
+
+[[mutant]]
+name = "a run of just a piece isn't worth it"
+file = "crates/net/src/http_cache/pieces.rs"
+from = '''
+run.end.saturating_sub(run.start) >= WRITE_BUFFER)'''
+to = '''
+run.end.saturating_sub(run.start) > WRITE_BUFFER)'''
+
+[[mutant]]
+name = "a few bytes that end what is wanted aren't worth it"
+file = "crates/net/src/http_cache/pieces.rs"
+from = '''
+(run.end == wanted.end || run.end'''
+to = '''
+(false || run.end'''
+
+[[mutant]]
+name = "a few bytes with more missing after them are worth it"
+file = "crates/net/src/http_cache/pieces.rs"
+from = '''
+            !run.is_empty()
+                && ('''
+to = '''
+            !run.is_empty() || !run.is_empty()
+                && ('''
+
+[[mutant]]
+name = "what is there after a gap is asked for too"
+file = "crates/net/src/http_cache/pieces.rs"
+from = '''
+return Step::Missing(wanted.start..run.start);'''
+to = '''
+return Step::Missing(wanted.clone());'''
+
+[[mutant]]
+name = "what is there is written again"
+file = "crates/net/src/http_cache/pieces.rs"
+from = '''
+        self.missing(start..end)
+            .into_iter()'''
+to = '''
+        vec![start..end]
+            .into_iter()'''
+
+[[mutant]]
+name = "the nearest go first"
+file = "crates/net/src/http_cache/pieces.rs"
+from = '''
+let farthest = if before >= after {'''
+to = '''
+let farthest = if before < after {'''
+
+[[mutant]]
+name = "any number of pieces"
+file = "crates/net/src/http_cache/pieces.rs"
+from = '''
+while self.size > most || self.by_start.len() > MAX_PIECES {'''
+to = '''
+while self.size > most {'''
+
+[[mutant]]
+name = "a piece dropped still counts"
+file = "crates/net/src/http_cache/pieces.rs"
+from = '''
+            self.size = self.size.saturating_sub(piece.length());
+            dropped.push(start);'''
+to = '''
+            self.size = self.size.saturating_sub(piece.length() / 2);
+            dropped.push(start);'''
+
+[[mutant]]
+name = "rows over one another are taken"
+file = "crates/net/src/http_cache/pieces.rs"
+from = '''
+if start < end || size == 0 {'''
+to = '''
+if size == 0 {'''
+
+[[mutant]]
+name = "empty rows are taken"
+file = "crates/net/src/http_cache/pieces.rs"
+from = '''
+if start < end || size == 0 {'''
+to = '''
+if start < end {'''
+
+[[mutant]]
+name = "rows past the end are taken"
+file = "crates/net/src/http_cache/pieces.rs"
+from = '''
+.filter(|end| *end <= length)?'''
+to = '''
+.filter(|_| length < u64::MAX)?'''
+
+[[mutant]]
+name = "a run starts at its piece's start"
+file = "crates/net/src/http_cache/pieces.rs"
+from = '''
+piece.slice(within(run.start)..within(run.end))'''
+to = '''
+piece.slice(0..within(run.end))'''
+
+[[mutant]]
+name = "a run ends at its piece's end"
+file = "crates/net/src/http_cache/pieces.rs"
+from = '''
+piece.slice(within(run.start)..within(run.end))'''
+to = '''
+piece.slice(within(run.start)..)'''
+
+[[mutant]]
+name = "a piece is written of an entry that went"
+file = "crates/net/src/http_cache/sql_store.rs"
+from = '''
+if set_size(&transaction, id, size)? {'''
+to = '''
+if set_size(&transaction, id, size)? || id > 0 {'''
+
+[[mutant]]
+name = "what is trimmed stays on disk"
+file = "crates/net/src/http_cache/sql_store.rs"
+from = '''
+"DELETE FROM blobs WHERE res_id = ? AND start = ?"'''
+to = '''
+"DELETE FROM blobs WHERE res_id = -1 - ? AND start = ?"'''
+
+[[mutant]]
+name = "a trimmed entry keeps its size on disk"
+file = "crates/net/src/http_cache/sql_store.rs"
+from = '''
+                    set_size(&transaction, id, size)?;
+                    for start in starts {'''
+to = '''
+                    for start in starts {'''
+
+[[mutant]]
+name = "how long a body is isn't kept"
+file = "crates/net/src/http_cache/sql_store.rs"
+from = '''
+UPDATE resources SET kept = 1, length = ?, last_used'''
+to = '''
+UPDATE resources SET kept = 1, length = 1 + ?, last_used'''
+
+[[mutant]]
+name = "one that lacks what can't be had is opened"
+file = "crates/net/src/http_cache/sql_store.rs"
+from = '''
+.filter(|pieces| pieces.has_all(&(0..length)) || response.is_resumable());'''
+to = '''
+.filter(|_| length < u64::MAX);'''
+
+[[mutant]]
+name = "one not all there isn't opened"
+file = "crates/net/src/http_cache/sql_store.rs"
+from = '''
+.filter(|pieces| pieces.has_all(&(0..length)) || response.is_resumable());'''
+to = '''
+.filter(|pieces| pieces.has_all(&(0..length)));'''
+
+[[mutant]]
+name = "the sizes of the pieces aren't those on disk"
+file = "crates/net/src/http_cache/sql_store.rs"
+from = '''
+SELECT start, length(blob) FROM blobs'''
+to = '''
+SELECT start, 1 FROM blobs'''
+
+[[mutant]]
+name = "one of a newer version stays"
+file = "crates/sql/src/lib.rs"
+from = '''
+if was == version {'''
+to = '''
+if was >= version {'''
+test = ["cargo", "test", "-q", "-p", "sql"]
+
+[[mutant]]
+name = "one of an older version stays"
+file = "crates/sql/src/lib.rs"
+from = '''
+if was == version {'''
+to = '''
+if was <= version && was != 0 {'''
+test = ["cargo", "test", "-q", "-p", "sql"]
+
+[[mutant]]
+name = "one of another version isn't razed"
+file = "crates/sql/src/lib.rs"
+from = '''
+        if was != 0 {
+            tracing::info!'''
+to = '''
+        if was == u32::MAX {
+            tracing::info!'''
+test = ["cargo", "test", "-q", "-p", "sql"]
+
+[[mutant]]
+name = "a schema started over has no version"
+file = "crates/sql/src/lib.rs"
+from = '''
+transaction.pragma_update(None, "user_version", version)?;'''
+to = '''
+transaction.pragma_update(None, "user_version", 0)?;'''
+test = ["cargo", "test", "-q", "-p", "sql"]
+
+[[mutant]]
+name = "a schema that fails leaves some of it"
+file = "crates/sql/src/lib.rs"
+from = '''
+        transaction.execute_batch(schema)?;'''
+to = '''
+        transaction.execute_batch("PRAGMA user_version = 9; COMMIT; BEGIN;")?;
+        transaction.execute_batch(schema)?;'''
+test = ["cargo", "test", "-q", "-p", "sql"]
+
+[[mutant]]
+name = "what the store says is newer than what is known"
+file = "crates/net/src/http_cache/disk.rs"
+from = '''
+active.known.get_or_insert_with(|| Known {'''
+to = '''
+active.known.insert(Known {'''
+
+[[mutant]]
+name = "a doomed one goes though it is read"
+file = "crates/net/src/http_cache/disk.rs"
+from = '''
+        if active.reading > 0 {
+            return;
+        }'''
+to = '''
+        if active.reading > usize::MAX - 1 {
+            return;
+        }'''
+
+[[mutant]]
+name = "one over for its reader is over for its writer"
+file = "crates/net/src/http_cache/disk.rs"
+from = '''
+let is_over = active.writing == 0;'''
+to = '''
+let is_over = active.writing < usize::MAX;'''
+
+[[mutant]]
+name = "one that nothing came of stays"
+file = "crates/net/src/http_cache/disk.rs"
+from = '''
+            && known.pieces.size() == 0
+'''
+to = '''
+            && known.pieces.size() == u64::MAX
+'''
+
+[[mutant]]
+name = "an empty body is nothing"
+file = "crates/net/src/http_cache/disk.rs"
+from = '''
+            && known.length != Some(0)
+'''
+to = '''
+            && known.length != Some(u64::MAX)
+'''
+
+[[mutant]]
+name = "what went meanwhile takes the entry with it"
+file = "crates/net/src/http_cache/disk.rs"
+from = '''
+            && known.pieces.has_all(&(at..at.saturating_add(1)))'''
+to = '''
+            && known.pieces.has_all(&(at..at))'''
+
+[[mutant]]
+name = "what can't be read is still said to be there"
+file = "crates/net/src/http_cache/disk.rs"
+from = '''
+            known.pieces = Pieces::default();
+            self.remove_entry(key, id);'''
+to = '''
+            self.remove_entry(key, id);'''
+
+[[mutant]]
+name = "an entry that can't be read stays"
+file = "crates/net/src/http_cache/disk.rs"
+from = '''
+            known.pieces = Pieces::default();
+            self.remove_entry(key, id);'''
+to = '''
+            known.pieces = Pieces::default();'''
+
+[[mutant]]
+name = "one that went is written on"
+file = "crates/net/src/http_cache/disk.rs"
+from = '''
+known.filter(|known| known.is_new || indexed.is_some())'''
+to = '''
+known.filter(|_| true)'''
+
+[[mutant]]
+name = "the head doesn't count in what an entry may take"
+file = "crates/net/src/http_cache/disk.rs"
+from = '''
+known.pieces.trim(&around, most.saturating_sub(known.head))'''
+to = '''
+known.pieces.trim(&around, most)'''
+
+[[mutant]]
+name = "an entry on disk grows without end"
+file = "crates/net/src/http_cache/disk.rs"
+from = '''
+known.pieces.trim(&around, most.saturating_sub(known.head))'''
+to = '''
+known.pieces.trim(&around, u64::MAX)'''
+
+[[mutant]]
+name = "it is trimmed around its start"
+file = "crates/net/src/http_cache/disk.rs"
+from = '''
+known.pieces.trim(&around, most.saturating_sub(known.head))'''
+to = '''
+known.pieces.trim(&(0..around.end.min(1)), most.saturating_sub(known.head))'''
+
+[[mutant]]
+name = "the store isn't told of what is trimmed"
+file = "crates/net/src/http_cache/disk.rs"
+from = '''
+        if !dropped.is_empty() {'''
+to = '''
+        if dropped.len() > 1_000_000 {'''
+
+[[mutant]]
+name = "what is added doesn't count"
+file = "crates/net/src/http_cache/disk.rs"
+from = '''
+            .saturating_sub(indexed.size)
+            .saturating_add(known.size());
+        indexed.size = known.size();'''
+to = '''
+            .saturating_sub(indexed.size)
+            .saturating_add(indexed.size);'''
+
+[[mutant]]
+name = "adding to one evicts none"
+file = "crates/net/src/http_cache/disk.rs"
+from = '''
+        indexed.size = known.size();
+        self.evict(now);'''
+to = '''
+        indexed.size = known.size();'''
+
+[[mutant]]
+name = "one kept is still a new one"
+file = "crates/net/src/http_cache/disk.rs"
+from = '''
+        known.is_new = false;
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "one kept isn't known to be as long"
+file = "crates/net/src/http_cache/disk.rs"
+from = '''
+        known.length = Some(length);
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "a new head's size isn't known"
+file = "crates/net/src/http_cache/disk.rs"
+from = '''
+        known.head = response.size();
+        let size = known.size();'''
+to = '''
+        let size = known.size().max(response.size());'''
+
+[[mutant]]
+name = "those in use go like the others"
+file = "crates/net/src/http_cache/disk.rs"
+from = '''
+let used = self.active.contains_key(&indexed.id);'''
+to = '''
+let used = self.active.contains_key(&-1);'''
+
+[[mutant]]
+name = "one goes though others use it"
+file = "crates/net/src/http_cache/memory.rs"
+from = '''
+if stored.users == 0 && stored.pieces.size() == 0'''
+to = '''
+if stored.pieces.size() == 0'''
+
+[[mutant]]
+name = "one in memory that nothing came of stays"
+file = "crates/net/src/http_cache/memory.rs"
+from = '''
+if stored.users == 0 && stored.pieces.size() == 0 && stored.length > 0 {'''
+to = '''
+if stored.users == usize::MAX {'''
+
+[[mutant]]
+name = "an empty body in memory is nothing"
+file = "crates/net/src/http_cache/memory.rs"
+from = '''
+&& stored.pieces.size() == 0 && stored.length > 0 {'''
+to = '''
+&& stored.pieces.size() == 0 {'''
+
+[[mutant]]
+name = "an entry in memory grows without end"
+file = "crates/net/src/http_cache/memory.rs"
+from = '''
+        stored.pieces.trim(&around, most);'''
+to = '''
+        stored.pieces.trim(&around, most.max(u64::MAX));'''
+
+[[mutant]]
+name = "one in memory is trimmed around its start"
+file = "crates/net/src/http_cache/memory.rs"
+from = '''
+        stored.pieces.trim(&around, most);'''
+to = '''
+        stored.pieces.trim(&(0..around.end.min(1)), most);'''
+
+[[mutant]]
+name = "the head in memory doesn't count"
+file = "crates/net/src/http_cache/memory.rs"
+from = '''
+let most = most.saturating_sub(stored.size_of_head(key));'''
+to = '''
+let most = most.saturating_sub(stored.size_of_head(key) / 1_000_000);'''
+
+[[mutant]]
+name = "what is added in memory doesn't count"
+file = "crates/net/src/http_cache/memory.rs"
+from = '''
+self.size = self.size.saturating_sub(before).saturating_add(after);'''
+to = '''
+self.size = self.size.saturating_sub(before).saturating_add(before.min(after));'''
+
+[[mutant]]
+name = "adding to one in memory evicts none"
+file = "crates/net/src/http_cache/memory.rs"
+from = '''
+saturating_add(after);
+        self.evict_if_needed();'''
+to = '''
+saturating_add(after);'''
+
+[[mutant]]
+name = "what wrote one doesn't use it"
+file = "crates/net/src/http_cache/memory.rs"
+from = '''
+                used: 0,
+                users: 1,'''
+to = '''
+                used: 0,
+                users: 0,'''
+
+[[mutant]]
+name = "opening one doesn't use it"
+file = "crates/net/src/http_cache/memory.rs"
+from = '''
+        stored.used = used;
+        stored.users = stored.users.saturating_add(1);'''
+to = '''
+        stored.used = used;'''
+
+[[mutant]]
+name = "the store isn't asked again for what it lacks"
+file = "crates/net/src/http_cache/body.rs"
+from = '''
+                if let Some(reading) = self.reading.take() {
+                    reading.unreadable(self.rest.start);
+                }'''
+to = '''
+                drop(self.reading.take());'''
+
+[[mutant]]
+name = "a body on disk is here"
+file = "crates/net/src/http_cache/body.rs"
+from = '''
+        matches!(self.source, Source::Pieces(_))'''
+to = '''
+        matches!(self.source, Source::Pieces(_) | Source::Disk(_))'''
+
+[[mutant]]
+name = "a writer counts as a reader"
+file = "crates/net/src/http_cache/body.rs"
+from = '''
+        self.cache.use_entry(&self.key, self.id, what);
+        Self::counted(self.cache.clone(), self.key.clone(), self.id, what)'''
+to = '''
+        let what = if what == Use::Write { Use::Read } else { what };
+        self.cache.use_entry(&self.key, self.id, what);
+        Self::counted(self.cache.clone(), self.key.clone(), self.id, what)'''
+
+[[mutant]]
+name = "a reader counts as a writer"
+file = "crates/net/src/http_cache/body.rs"
+from = '''
+        self.cache.use_entry(&self.key, self.id, what);
+        Self::counted(self.cache.clone(), self.key.clone(), self.id, what)'''
+to = '''
+        let what = if what == Use::Read { Use::Write } else { what };
+        self.cache.use_entry(&self.key, self.id, what);
+        Self::counted(self.cache.clone(), self.key.clone(), self.id, what)'''
+
+[[mutant]]
+name = "a piece is written once more than it came"
+file = "crates/net/src/http_cache/recorder.rs"
+from = '''
+        if self.held_length >= WRITE_BUFFER {'''
+to = '''
+        if self.held_length > WRITE_BUFFER {'''
+
+[[mutant]]
+name = "what comes past the end is written"
+file = "crates/net/src/http_cache/recorder.rs"
+from = '''
+            piece.truncate(usize::try_from(room).unwrap_or(usize::MAX));
+        }
+        self.held_length'''
+to = '''
+            piece.truncate(usize::try_from(room.max(u64::MAX)).unwrap_or(usize::MAX));
+        }
+        self.held_length'''
+
+[[mutant]]
+name = "the next piece goes where the last did"
+file = "crates/net/src/http_cache/recorder.rs"
+from = '''
+        self.start = self.start.saturating_add(self.held_length);
+        self.held = Vec::new();'''
+to = '''
+        self.held = Vec::new();'''
+
+[[mutant]]
+name = "what was written isn't known"
+file = "crates/net/src/http_cache/recorder.rs"
+from = '''
+        self.has_written = true;
+'''
+to = '''
+        self.has_written = self.start == 0;
+'''
+
+[[mutant]]
+name = "any response can go on"
+file = "crates/net/src/http_cache/recorder.rs"
+from = '''
+length.filter(|_| response.is_resumable());'''
+to = '''
+length.filter(|length| *length > 0);'''
+
+[[mutant]]
+name = "a part asked for is waited for"
+file = "crates/net/src/http_cache/recorder.rs"
+from = '''
+let is_long = is_ranged || length'''
+to = '''
+let is_long = length'''
+
+[[mutant]]
+name = "a declared length too big is written"
+file = "crates/net/src/http_cache/recorder.rs"
+from = '''
+        if size > slot.cache.max_entry_size() {
+            return Self::of_nothing(slot);'''
+to = '''
+        if size == u64::MAX {
+            return Self::of_nothing(slot);'''
+
+[[mutant]]
+name = "a long one is its key's only once over"
+file = "crates/net/src/http_cache/recorder.rs"
+from = '''
+resumable.filter(|_| is_long)'''
+to = '''
+resumable.filter(|_| false)'''
+
+[[mutant]]
+name = "a short one is its key's at once"
+file = "crates/net/src/http_cache/recorder.rs"
+from = '''
+resumable.filter(|_| is_long)'''
+to = '''
+resumable.filter(|_| true)'''
+
+[[mutant]]
+name = "a long one that can't go on holds its key"
+file = "crates/net/src/http_cache/recorder.rs"
+from = '''
+        if is_long {
+            recorder.let_go();'''
+to = '''
+        if is_long && resumable.is_some() {
+            recorder.let_go();'''
+
+[[mutant]]
+name = "a part holds its key"
+file = "crates/net/src/http_cache/recorder.rs"
+from = '''
+        slot.cache.keep(&entry, length);
+        slot.release();'''
+to = '''
+        slot.cache.keep(&entry, length);'''
+
+[[mutant]]
+name = "more of one holds its key"
+file = "crates/net/src/http_cache/recorder.rs"
+from = '''
+        if is_ranged || stored.length > LARGE_BODY {'''
+to = '''
+        if is_ranged && stored.length > LARGE_BODY && stored.length == 0 {'''
+
+[[mutant]]
+name = "more of a short one doesn't hold its key"
+file = "crates/net/src/http_cache/recorder.rs"
+from = '''
+        if is_ranged || stored.length > LARGE_BODY {'''
+to = '''
+        if is_ranged || stored.length > 0 {'''
+
+[[mutant]]
+name = "more of one too long is kept"
+file = "crates/net/src/http_cache/recorder.rs"
+from = '''
+let keeps = is_ranged || size <= slot.cache.max_entry_size();'''
+to = '''
+let keeps = is_ranged || size > 0;'''
+
+[[mutant]]
+name = "a part of one too long isn't kept"
+file = "crates/net/src/http_cache/recorder.rs"
+from = '''
+let keeps = is_ranged || size <= slot.cache.max_entry_size();'''
+to = '''
+let keeps = size <= slot.cache.max_entry_size();'''
+
+[[mutant]]
+name = "the last of a body isn't written"
+file = "crates/net/src/http_cache/recorder.rs"
+from = '''
+            writer.flush();
+            if let Some(new)'''
+to = '''
+            if let Some(new)'''
+
+[[mutant]]
+name = "one cut short isn't kept"
+file = "crates/net/src/http_cache/recorder.rs"
+from = '''
+match new.resumable.filter(|_| writer.has_written) {'''
+to = '''
+match new.resumable.filter(|_| false) {'''
+
+[[mutant]]
+name = "one cut short before a piece came is kept"
+file = "crates/net/src/http_cache/recorder.rs"
+from = '''
+match new.resumable.filter(|_| writer.has_written) {'''
+to = '''
+match new.resumable {'''
+
+[[mutant]]
+name = "a doomed load's entry is kept"
+file = "crates/net/src/http_cache/mod.rs"
+from = '''
+        if state.loads.remove(&id).is_none() {'''
+to = '''
+        if state.loads.remove(&id).is_none() && id < 0 {'''
+
+[[mutant]]
+name = "dropping one drops its key's"
+file = "crates/net/src/http_cache/mod.rs"
+from = '''
+if memory.pieces(key, id).is_some() => memory.remove(key)'''
+to = '''
+if id >= 0 => memory.remove(key)'''
+
+[[mutant]]
+name = "one of another status can go on"
+file = "crates/net/src/http_cache/entry.rs"
+from = '''
+        self.status == 200
+            && !self.is_coded()'''
+to = '''
+        self.status > 0
+            && !self.is_coded()'''
+
+[[mutant]]
+name = "one in a coding can go on"
+file = "crates/net/src/http_cache/entry.rs"
+from = '''
+            && !self.is_coded()
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "one without a validator can go on"
+file = "crates/net/src/http_cache/entry.rs"
+from = '''
+            && self.strong_validator().is_some()
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "one of a server without ranges can go on"
+file = "crates/net/src/http_cache/entry.rs"
+from = '''
+            && !has_value(&self.headers, "accept-ranges", "none")
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "one that varies by the range can go on"
+file = "crates/net/src/http_cache/entry.rs"
+from = '''
+            && !has_value(&self.headers, "vary", "range")
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "what is there of it is all of it"
+file = "crates/net/src/http_cache/entry.rs"
+from = '''
+self.body.length() == wanted.end.saturating_sub(wanted.start)'''
+to = '''
+self.body.length() <= wanted.end.saturating_sub(wanted.start)'''
+
+[[mutant]]
+name = "any protocol's validator is strong"
+file = "crates/net/src/http_cache/headers.rs"
+from = '''
+    if !at_least_http_1_1(protocol) {
+        return None;
+    }
+    if let Some(etag) = first_value(headers, "etag") {
+        return (!etag'''
+to = '''
+    if let Some(etag) = first_value(headers, "etag") {
+        return (!etag'''
+
+[[mutant]]
+name = "a weak tag is strong"
+file = "crates/net/src/http_cache/headers.rs"
+from = '''
+return (!etag.starts_with("W/")).then_some(("etag", etag));'''
+to = '''
+return (!etag.is_empty()).then_some(("etag", etag));'''
+
+[[mutant]]
+name = "a date of the same minute is strong"
+file = "crates/net/src/http_cache/headers.rs"
+from = '''
+(since >= STRONG_AFTER)'''
+to = '''
+(since >= 0)'''
+
+[[mutant]]
+name = "a date of just a minute ago isn't"
+file = "crates/net/src/http_cache/headers.rs"
+from = '''
+(since >= STRONG_AFTER)'''
+to = '''
+(since > STRONG_AFTER)'''
+
+[[mutant]]
+name = "a part to the end's end is one"
+file = "crates/net/src/http_cache/range.rs"
+from = '''
+let fits = first <= last && last < length &&'''
+to = '''
+let fits = first <= last && last <= length &&'''
+
+[[mutant]]
+name = "a part that ends before it starts is one"
+file = "crates/net/src/http_cache/range.rs"
+from = '''
+let fits = first <= last && last < length &&'''
+to = '''
+let fits = last < length &&'''
+
+[[mutant]]
+name = "a part of any unit is one"
+file = "crates/net/src/http_cache/range.rs"
+from = '''
+(unit.eq_ignore_ascii_case("bytes") && fits)'''
+to = '''
+(!unit.is_empty() && fits)'''
+
+[[mutant]]
+name = "the range asked for goes with the gap's"
+file = "crates/net/src/http_cache/partial.rs"
+from = '''
+.filter(|(name, _)| !name.eq_ignore_ascii_case("range"))'''
+to = '''
+.filter(|(name, _)| !name.is_empty())'''
+
+[[mutant]]
+name = "a gap is asked for past its end"
+file = "crates/net/src/http_cache/partial.rs"
+from = '''
+    let last = part.end.saturating_sub(1);
+    headers'''
+to = '''
+    let last = part.end;
+    headers'''
+
+[[mutant]]
+name = "a gap of any version is asked for"
+file = "crates/net/src/http_cache/partial.rs"
+from = '''
+            ("if-range".to_owned(), validator.to_owned()),'''
+to = '''
+            ("x-if-range".to_owned(), validator.to_owned()),'''
+
+[[mutant]]
+name = "a part of any version is taken"
+file = "crates/net/src/http_cache/partial.rs"
+from = '''
+is_coded(&response.headers) || !is_still(stored, &response.headers)'''
+to = '''
+is_coded(&response.headers)'''
+
+[[mutant]]
+name = "a part in a coding is taken"
+file = "crates/net/src/http_cache/partial.rs"
+from = '''
+response.status != 206 || is_coded(&response.headers) || !is_still'''
+to = '''
+response.status != 206 || !is_still'''
+
+[[mutant]]
+name = "a part of another length is taken"
+file = "crates/net/src/http_cache/partial.rs"
+from = '''
+    let is_that = whole == length
+        && part.start'''
+to = '''
+    let is_that = whole > 0
+        && part.start'''
+
+[[mutant]]
+name = "a part that starts elsewhere is taken"
+file = "crates/net/src/http_cache/partial.rs"
+from = '''
+        && part.start == asked.start
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "a part's body of another length is taken"
+file = "crates/net/src/http_cache/partial.rs"
+from = '''
+            .is_none_or(|length| length == size);
+    is_that.then'''
+to = '''
+            .is_none_or(|length| length <= size.max(length));
+    is_that.then'''
+
+[[mutant]]
+name = "more than was asked for is taken"
+file = "crates/net/src/http_cache/partial.rs"
+from = '''
+is_that.then(|| part.start..part.end.min(asked.end))'''
+to = '''
+is_that.then(|| part.start..part.end)'''
+
+[[mutant]]
+name = "one that says no version is another"
+file = "crates/net/src/http_cache/partial.rs"
+from = '''
+is_none_or(|now| now == value))
+}'''
+to = '''
+is_some_and(|now| now == value))
+}'''
+
+[[mutant]]
+name = "the rest isn't kept"
+file = "crates/net/src/http_cache/partial.rs"
+from = '''
+writer: self.keeps.then(writer),'''
+to = '''
+writer: (self.keeps && self.length == 0).then(writer),'''
+
+[[mutant]]
+name = "the rest is kept though it shouldn't be"
+file = "crates/net/src/http_cache/partial.rs"
+from = '''
+writer: self.keeps.then(writer),'''
+to = '''
+writer: (self.keeps || self.length > 0).then(writer),'''
+
+[[mutant]]
+name = "what is read isn't gone past"
+file = "crates/net/src/http_cache/partial.rs"
+from = '''
+                        self.left.start = self.left.start.saturating_add(length_of(&piece));
+                        return Ok(Some(piece));
+                    }
+                    // What'''
+to = '''
+                        self.left.start = self.left.start.saturating_add(length_of(&piece) / 2);
+                        return Ok(Some(piece));
+                    }
+                    // What'''
+
+[[mutant]]
+name = "a part that ends early ends the body"
+file = "crates/net/src/http_cache/partial.rs"
+from = '''
+return Err(self.failure("a part of the body ended early"));'''
+to = '''
+return Ok(None);'''
+
+[[mutant]]
+name = "what came isn't counted"
+file = "crates/net/src/http_cache/partial.rs"
+from = '''
+self.received = self.received.saturating_add(length_of(&piece));'''
+to = '''
+self.received = self.received.saturating_add(length_of(&piece) / 2);'''
+
+[[mutant]]
+name = "more than it said is given"
+file = "crates/net/src/http_cache/partial.rs"
+from = '''
+piece.truncate(usize::try_from(room).unwrap_or(usize::MAX));'''
+to = '''
+piece.truncate(usize::try_from(room.max(u64::MAX)).unwrap_or(usize::MAX));'''
+
+[[mutant]]
+name = "the last of a part isn't written"
+file = "crates/net/src/http_cache/partial.rs"
+from = '''
+                        if let Some(writer) = &mut part.writer {
+                            writer.flush();
+                        }
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "what was given is given again"
+file = "crates/net/src/http_cache/partial.rs"
+from = '''
+let given = self.left.start.saturating_sub(part.at);'''
+to = '''
+let given = part.at.saturating_sub(part.at);'''
+
+[[mutant]]
+name = "an error for a part drops the entry"
+file = "crates/net/src/http_cache/partial.rs"
+from = '''
+            status => {
+                return Err'''
+to = '''
+            status => {
+                self.using.cache().drop_entry(&self.using);
+                return Err'''
+
+[[mutant]]
+name = "a changed resource's entry stays"
+file = "crates/net/src/http_cache/partial.rs"
+from = '''
+            self.using.cache().drop_entry(&self.using);
+            return Err(self.failure("the resource changed'''
+to = '''
+            return Err(self.failure("the resource changed'''
+
+[[mutant]]
+name = "any whole answer is the same one"
+file = "crates/net/src/http_cache/partial.rs"
+from = '''
+200 if is_all_of(&response, &self.stored, self.length) => Some(0..self.left.end),'''
+to = '''
+200 if response.status == 200 => Some(0..self.left.end),'''
+
+[[mutant]]
+name = "no whole answer is the same one"
+file = "crates/net/src/http_cache/partial.rs"
+from = '''
+200 if is_all_of(&response, &self.stored, self.length) => Some(0..self.left.end),'''
+to = '''
+200 if self.length == 0 => Some(0..self.left.end),'''
+
+[[mutant]]
+name = "two that say no version are the same"
+file = "crates/net/src/http_cache/partial.rs"
+from = '''
+    validator.is_some()
+        && validator'''
+to = '''
+    validator'''
+
+[[mutant]]
+name = "a whole one of another version is the same"
+file = "crates/net/src/http_cache/partial.rs"
+from = '''
+        && validator == stored.strong_validator()
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "a whole one in a coding is the same"
+file = "crates/net/src/http_cache/partial.rs"
+from = '''
+        && !is_coded(&response.headers)
+        && response.body'''
+to = '''
+        && response.body'''
+
+[[mutant]]
+name = "a whole one of another length is the same"
+file = "crates/net/src/http_cache/partial.rs"
+from = '''
+        && response.body.wire_length() == Some(length)'''
+to = '''
+        && response.body.wire_length() <= Some(length.max(u64::MAX))'''
+
+[[mutant]]
+name = "one not all there answers while fresh"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+let validation = if vary_differs || !has_all {'''
+to = '''
+let validation = if vary_differs {'''
+
+[[mutant]]
+name = "a head needs all of it"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+let has_all = self.head || stored.has_all();'''
+to = '''
+let has_all = stored.has_all();'''
+
+[[mutant]]
+name = "what has nothing of it asks by its version"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+Step::Missing(missing) if missing != wanted && self.adds_to(&stored) => {'''
+to = '''
+Step::Missing(missing) if self.adds_to(&stored) => {'''
+
+[[mutant]]
+name = "a gap is asked for though it can't be added"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+Step::Missing(missing) if missing != wanted && self.adds_to(&stored) => {'''
+to = '''
+Step::Missing(missing) if missing != wanted => {'''
+
+[[mutant]]
+name = "a 304 for another goes on"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+        if goes_on {
+'''
+to = '''
+        if goes_on || !has_all {
+'''
+
+[[mutant]]
+name = "a 304 never goes on"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+        if goes_on {
+'''
+to = '''
+        if goes_on && has_all {
+'''
+
+[[mutant]]
+name = "the first part's head is the old one's"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+            self.update(&mut stored, &received);
+            return Ok(self.answer_partly('''
+to = '''
+            return Ok(self.answer_partly('''
+
+[[mutant]]
+name = "an odd answer is the answer"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+            206 | 304 | 416 => false,'''
+to = '''
+            206 | 304 | 416 => response.status == 416,'''
+
+[[mutant]]
+name = "a 304 is the answer"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+            206 | 304 | 416 => false,'''
+to = '''
+            206 | 304 | 416 => response.status == 304,'''
+
+[[mutant]]
+name = "another version's whole is the answer to a range"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+200 => self.range.is_none() || is_all_of'''
+to = '''
+200 => self.range.is_some() || self.range.is_none() || is_all_of'''
+
+[[mutant]]
+name = "the same version's whole isn't"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+200 => self.range.is_none() || is_all_of(response, &stored.response, stored.length),'''
+to = '''
+200 => self.range.is_none(),'''
+
+[[mutant]]
+name = "a new version's whole is asked for again"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+200 => self.range.is_none() || is_all_of(response, &stored.response, stored.length),'''
+to = '''
+200 => is_all_of(response, &stored.response, stored.length),'''
+
+[[mutant]]
+name = "what changed stays till another comes"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+        self.cache.drop_entry(&stored.using);
+        drop((stored, received));'''
+to = '''
+        drop((stored, received));'''
+
+[[mutant]]
+name = "a range it hasn't gets all of it"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+(stored.is_whole || stored.part.is_some())'''
+to = '''
+(stored.is_whole || stored.length > 0)'''
+
+[[mutant]]
+name = "a whole one hasn't a range past it"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+(stored.is_whole || stored.part.is_some())'''
+to = '''
+(stored.part.is_some())'''
+
+[[mutant]]
+name = "one to be had anew is added to"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+        !self.flags.bypass_cache
+            && !stored.is_whole'''
+to = '''
+        !stored.is_whole'''
+
+[[mutant]]
+name = "a whole one is added to"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+            && !stored.is_whole
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "one no longer its key's is added to"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+            && self.cache.is_keys(&stored.using)
+            && (!self.vary_differs'''
+to = '''
+            && (!self.vary_differs'''
+
+[[mutant]]
+name = "another vary's is added to by its date"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+validator.is_some_and(|(name, _)| name == "etag"))'''
+to = '''
+validator.is_some_and(|(name, _)| !name.is_empty()))'''
+
+[[mutant]]
+name = "another vary's is never added to"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+validator.is_some_and(|(name, _)| name == "etag"))'''
+to = '''
+validator.is_some_and(|(name, _)| name.is_empty()))'''
+
+[[mutant]]
+name = "one that can't go on is added"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+            && new.is_resumable()
+            && new.strong'''
+to = '''
+            && new.strong'''
+
+[[mutant]]
+name = "another version is added"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+            && new.strong_validator() == stored.response.strong_validator()
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "one of another length is added"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+            && length == Some(stored.length)
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "one that was evicted is written to"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+is_part_of(response, stored) && self.cache.is_keys(&stored.using)'''
+to = '''
+is_part_of(response, stored)'''
+
+[[mutant]]
+name = "a part that starts elsewhere is kept"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+asked.is_some_and(|asked| part.start == asked.start && part.end <= asked.end)'''
+to = '''
+asked.is_some_and(|asked| part.end <= asked.end)'''
+
+[[mutant]]
+name = "a part past what was asked for is kept"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+asked.is_some_and(|asked| part.start == asked.start && part.end <= asked.end)'''
+to = '''
+asked.is_some_and(|asked| part.start == asked.start)'''
+
+[[mutant]]
+name = "a part of another length is kept"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+                .is_none_or(|length| length == size)
+    }'''
+to = '''
+                .is_none_or(|length| length <= size)
+    }'''
+
+[[mutant]]
+name = "a part that can't go on is kept"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+            && head.is_resumable()
+        {'''
+to = '''
+        {'''
+
+[[mutant]]
+name = "one said to be a part is kept as one"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+            206 => (200, "OK".to_owned()),'''
+to = '''
+            206 => (206, "OK".to_owned()),'''
+
+[[mutant]]
+name = "one only from the cache goes to the network"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+            || self.flags.only_from_cache
+            || !entry'''
+to = '''
+            || !entry'''
+
+[[mutant]]
+name = "one that can't go on is had again"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+            || !entry.response.is_resumable()
+        {'''
+to = '''
+        {'''
+
+[[mutant]]
+name = "the rest of any is waited for"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+let slot = (!is_ranged && entry.length <= LARGE_BODY).then_some(slot);'''
+to = '''
+let slot = (!is_ranged || entry.length > 0).then_some(slot);'''
+
+[[mutant]]
+name = "the rest of none is waited for"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+let slot = (!is_ranged && entry.length <= LARGE_BODY).then_some(slot);'''
+to = '''
+let slot = (!is_ranged && entry.length == 0).then_some(slot);'''
+
+[[mutant]]
+name = "a download's rest is kept"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+let keeps = is_ranged || size <= self.cache.max_entry_size();'''
+to = '''
+let keeps = is_ranged || size > 0;'''
+
+[[mutant]]
+name = "the rest of a part of one too long isn't kept"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+let keeps = is_ranged || size <= self.cache.max_entry_size();'''
+to = '''
+let keeps = size <= self.cache.max_entry_size();'''
+
+[[mutant]]
+name = "the first part's cookies are lost"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+        answer.headers.extend(cookies.cloned());
+'''
+to = '''
+        answer.headers.extend(cookies.cloned().take(0));
+'''
+
+[[mutant]]
+name = "the first part came from the cache"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+            from_cache: false,
+            ..from_cache('''
+to = '''
+            from_cache: true,
+            ..from_cache('''
+
+[[mutant]]
+name = "a 304 that says another version goes on"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+let goes_on = was_still && kept.is_resumable();'''
+to = '''
+let goes_on = (was_still || !was_still) && kept.is_resumable();'''
+
+[[mutant]]
+name = "a 304 that says no more ranges goes on"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+let goes_on = was_still && kept.is_resumable();'''
+to = '''
+let goes_on = was_still;'''
+
+[[mutant]]
+name = "a part whose rest can't be had stays"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+    } else if goes_on || stored.is_whole {'''
+to = '''
+    } else if goes_on || stored.length > 0 {'''
+
+[[mutant]]
+name = "a whole one goes with a 304 for another"
+file = "crates/net/src/http_cache/transaction.rs"
+from = '''
+    } else if goes_on || stored.is_whole {'''
+to = '''
+    } else if goes_on {'''
+
+[[mutant]]
+name = "what came for a partial body isn't told"
+file = "crates/net/src/http.rs"
+from = '''
+                    self.encoded_length = body.received();
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "how long a partial body is isn't told"
+file = "crates/net/src/http.rs"
+from = '''
+        let wire_length = Some(body.length());
+        Self {
+            source: Some(Source::Partial'''
+to = '''
+        let wire_length = Some(body.length()).filter(|_| false);
+        Self {
+            source: Some(Source::Partial'''

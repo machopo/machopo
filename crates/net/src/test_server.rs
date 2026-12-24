@@ -99,8 +99,16 @@ pub struct Route {
     /// names (a server telling a new freshness, say).
     pub not_modified_headers: Vec<(String, String)>,
     /// Answers a request for one range of the body's bytes with that part of
-    /// it, a `206` ([`with_ranges`](Self::with_ranges)).
+    /// it, a `206` ([`with_ranges`](Self::with_ranges)); not if it has an
+    /// `If-Range` that is neither the route's `ETag` nor its
+    /// `Last-Modified`.
     pub ranges: bool,
+    /// Answers with the part whatever the `If-Range` says
+    /// ([`with_careless_ranges`](Self::with_careless_ranges)).
+    pub careless: bool,
+    /// Its `206`s don't say which version they are of
+    /// ([`with_silent_ranges`](Self::with_silent_ranges)).
+    pub silent: bool,
     /// What answers every request after the first: a page that moved
     /// meanwhile, say ([`then`](Self::then)). Shared by the route's clones.
     pub next: Option<(Arc<AtomicBool>, Box<Route>)>,
@@ -147,6 +155,8 @@ impl Route {
             revalidates: false,
             not_modified_headers: Vec::new(),
             ranges: false,
+            careless: false,
+            silent: false,
             next: None,
             gate: None,
             stray_on_reused_connection: Vec::new(),
@@ -220,11 +230,32 @@ impl Route {
         self.with_header("Accept-Ranges", "bytes")
     }
 
+    /// See [`careless`](Self::careless).
+    pub fn with_careless_ranges(mut self) -> Self {
+        self.careless = true;
+        self.with_ranges()
+    }
+
+    /// See [`silent`](Self::silent), and [`careless`](Self::careless).
+    pub fn with_silent_ranges(mut self) -> Self {
+        self.silent = true;
+        self.with_careless_ranges()
+    }
+
     /// What answers a request of `headers` (names lowercase) that asks for a
     /// part of the body, as [`ranges`](Self::ranges) says.
     fn part(&self, headers: &[(String, String)]) -> Option<Route> {
-        let (_, range) = headers.iter().find(|(name, _)| name == "range")?;
-        if !self.ranges {
+        let asked = |name: &str| headers.iter().find(|(n, _)| n == name).map(|(_, v)| v);
+        let range = asked("range")?;
+        let is_validator = |name: &str| {
+            name.eq_ignore_ascii_case("etag") || name.eq_ignore_ascii_case("last-modified")
+        };
+        let is_still = asked("if-range").is_none_or(|version| {
+            self.headers
+                .iter()
+                .any(|(name, value)| is_validator(name) && value == version)
+        });
+        if !self.ranges || !(is_still || self.careless) {
             return None;
         }
         let len = u64::try_from(self.body.len()).ok()?;
@@ -233,6 +264,9 @@ impl Route {
         let mut part = self.clone();
         part.status = 206;
         part.body = self.body.get(bytes)?.to_vec();
+        if self.silent {
+            part.headers.retain(|(name, _)| !is_validator(name));
+        }
         Some(part.with_header("Content-Range", &content_range(&of_it, len)))
     }
 
@@ -315,9 +349,12 @@ impl Request {
     }
 }
 
+/// What each path is answered with, which a test may change.
+type Routes = Arc<Mutex<HashMap<String, Route>>>;
+
 /// What a server answers with.
 struct Site {
-    routes: HashMap<String, Route>,
+    routes: Routes,
     /// Serves HTTPS with this, or HTTP without.
     tls: Option<Arc<rustls::ServerConfig>>,
     /// Over HTTP, a connection stays open for the next request after a
@@ -346,6 +383,7 @@ fn mark_abandoned(requests: &Mutex<Record>, index: usize) {
 pub struct TestServer {
     addr: SocketAddr,
     https: bool,
+    routes: Routes,
     requests: Arc<Mutex<Record>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -367,7 +405,7 @@ impl TestServer {
     /// method and a path (`OPTIONS /a`) to its response for that method.
     pub fn start(routes: HashMap<String, Route>) -> std::io::Result<Self> {
         Self::serve_site(Site {
-            routes,
+            routes: Arc::new(Mutex::new(routes)),
             tls: None,
             keep_alive: false,
         })
@@ -378,7 +416,7 @@ impl TestServer {
     /// the connection, so a client can reuse it.
     pub fn start_keep_alive(routes: HashMap<String, Route>) -> std::io::Result<Self> {
         Self::serve_site(Site {
-            routes,
+            routes: Arc::new(Mutex::new(routes)),
             tls: None,
             keep_alive: true,
         })
@@ -392,7 +430,7 @@ impl TestServer {
         private_key: &[u8],
     ) -> std::io::Result<Self> {
         Self::serve_site(Site {
-            routes,
+            routes: Arc::new(Mutex::new(routes)),
             tls: Some(Arc::new(tls_config(certificate_chain, private_key)?)),
             keep_alive: false,
         })
@@ -415,8 +453,9 @@ impl TestServer {
             h2: tokio_rustls::TlsAcceptor::from(Arc::new(h2)),
             http1: tokio_rustls::TlsAcceptor::from(Arc::new(http1)),
         };
+        let routes = Arc::new(Mutex::new(routes));
         let site = Arc::new(Site {
-            routes,
+            routes: routes.clone(),
             tls: None,
             keep_alive: true,
         });
@@ -448,6 +487,7 @@ impl TestServer {
         Ok(Self {
             addr,
             https: true,
+            routes,
             requests,
             stop,
             thread: Some(thread),
@@ -473,7 +513,8 @@ impl TestServer {
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let https = site.tls.is_some();
-        let routes = Arc::new(site);
+        let routes = site.routes.clone();
+        let site = Arc::new(site);
         let thread = {
             let requests = requests.clone();
             let stop = stop.clone();
@@ -487,15 +528,16 @@ impl TestServer {
                         }
                         let Ok(stream) = stream else { continue };
                         connection = connection.saturating_add(1);
-                        let routes = routes.clone();
+                        let site = site.clone();
                         let requests = requests.clone();
-                        std::thread::spawn(move || accept(stream, &routes, &requests, connection));
+                        std::thread::spawn(move || accept(stream, &site, &requests, connection));
                     }
                 })?
         };
         Ok(Self {
             addr,
             https,
+            routes,
             requests,
             stop,
             thread: Some(thread),
@@ -514,6 +556,11 @@ impl TestServer {
     pub fn url_for_host(&self, host: &str, path: &str) -> String {
         let scheme = if self.https { "https" } else { "http" };
         format!("{scheme}://{host}:{}{path}", self.addr.port())
+    }
+
+    /// Answers `path` with `route` from now on: the resource changed.
+    pub fn serve(&self, path: &str, route: Route) {
+        self.routes.lock().unwrap().insert(path.to_owned(), route);
     }
 
     /// Every request so far, in arrival order.
@@ -642,9 +689,10 @@ fn record(requests: &Mutex<Record>, request: Request) -> usize {
 
 /// The route for `method` and `path` (the method's first), or a 404.
 fn route_for(site: &Site, method: &str, path: &str) -> Route {
-    site.routes
+    let routes = site.routes.lock().unwrap();
+    routes
         .get(&format!("{method} {path}"))
-        .or_else(|| site.routes.get(path))
+        .or_else(|| routes.get(path))
         .map_or_else(
             || Route::new(404, "not found").with_header("Content-Type", "text/plain"),
             |route| route.answering().clone(),
@@ -851,10 +899,10 @@ fn resets_next(stream: &TcpStream, site: &Site) -> bool {
         let mut words = line.split_whitespace();
         let method = words.next().unwrap_or("GET");
         let path = words.next().unwrap_or("/").split('?').next().unwrap_or("/");
-        let route = site
-            .routes
+        let routes = site.routes.lock().unwrap();
+        let route = routes
             .get(&format!("{method} {path}"))
-            .or_else(|| site.routes.get(path));
+            .or_else(|| routes.get(path));
         return route.is_some_and(|route| route.unanswered == Unanswered::ResetOnReusedConnection);
     }
 }

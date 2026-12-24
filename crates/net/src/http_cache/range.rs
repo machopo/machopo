@@ -45,11 +45,22 @@ pub(crate) fn content_range(part: &Range<u64>, length: u64) -> String {
     format!("bytes {}-{last}/{length}", part.start)
 }
 
-/// How long the resource is that a `Content-Range` is of a part of, if it
-/// says.
-pub(crate) fn resource_length(content_range: &str) -> Option<u64> {
-    let (_, length) = content_range.rsplit_once('/')?;
-    length.trim_matches([' ', '\t']).parse().ok()
+/// Which bytes a `206`'s `Content-Range` says it has, and how long the
+/// resource is (`GetContentRangeFor206`); none if it doesn't say both, or
+/// they can't be, or are more than any file has.
+pub(crate) fn parse_content_range(value: &str) -> Option<(Range<u64>, u64)> {
+    let number = |digits: &str| -> Option<u64> {
+        let digits = digits.trim_matches([' ', '\t']);
+        // No sign, which `parse` would take.
+        let all_digits = digits.bytes().all(|b| b.is_ascii_digit());
+        all_digits.then(|| digits.parse().ok()).flatten()
+    };
+    let (unit, rest) = value.trim_matches([' ', '\t']).split_once([' ', '\t'])?;
+    let (part, length) = rest.split_once('/')?;
+    let (first, last) = part.split_once('-')?;
+    let (first, last, length) = (number(first)?, number(last)?, number(length)?);
+    let fits = first <= last && last < length && i64::try_from(length).is_ok();
+    (unit.eq_ignore_ascii_case("bytes") && fits).then(|| (first..last.saturating_add(1), length))
 }
 
 #[cfg(test)]
@@ -96,10 +107,32 @@ mod tests {
     fn a_content_range_and_what_it_says_of_the_whole() {
         assert_eq!(content_range(&(0..2), 10), "bytes 0-1/10");
         assert_eq!(content_range(&(9..10), 10), "bytes 9-9/10");
-        assert_eq!(resource_length("bytes 0-1/10"), Some(10));
-        assert_eq!(resource_length("bytes 0-1/ 10 "), Some(10));
-        for unknown in ["bytes 0-1/*", "bytes 0-1", "bytes 0-1/-1", ""] {
-            assert_eq!(resource_length(unknown), None, "{unknown}");
+        assert_eq!(parse_content_range("bytes 0-1/10"), Some((0..2, 10)));
+        assert_eq!(parse_content_range(" Bytes 9 - 9 / 10 "), Some((9..10, 10)));
+        let longest = i64::MAX;
+        assert_eq!(
+            parse_content_range(&format!("bytes 5-6/{longest}")),
+            Some((5..7, longest.unsigned_abs()))
+        );
+        for unknown in [
+            "",
+            "bytes",
+            "bytes 0-1",
+            "bytes 0-1/*",
+            "bytes */10",
+            "bytes 0-1/-1",
+            "bytes +0-1/10",
+            "bytes 0-1/",
+            "bytes -1/10",
+            "bytes=0-1/10",
+            "items 0-1/10",
+            "bytes 2-1/10",
+            "bytes 0-10/10",
+            "bytes 0-1/9223372036854775808",
+            "bytes 0-1/99999999999999999999",
+            "bytes 0-1, 3-4/10",
+        ] {
+            assert_eq!(parse_content_range(unknown), None, "{unknown}");
         }
     }
 }

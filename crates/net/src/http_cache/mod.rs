@@ -11,7 +11,11 @@
 //!   top-level frame's and the frame's sites (`GenerateCacheKey`);
 //! - [`range`]: the part of a resource a request asks for
 //!   (`HttpByteRange`);
+//! - [`pieces`]: which bytes of a body there are;
 //! - [`entry`] and [`body`]: a stored response, and its body as it is read;
+//! - [`partial`]: a body some of which is stored and the rest asked for as
+//!   it is read (`PartialData`);
+//! - [`recorder`]: what keeps a response as it comes (`HttpCache::Writers`);
 //! - [`memory`]: the entries in memory, bounded (`MemBackendImpl`): a
 //!   profile in memory's;
 //! - [`disk`] and [`sql_store`]: the entries in a SQLite database on a
@@ -29,13 +33,17 @@ pub(crate) mod entry;
 pub(crate) mod headers;
 pub(crate) mod key;
 pub(crate) mod memory;
+pub(crate) mod partial;
+pub(crate) mod pieces;
 pub(crate) mod range;
+pub(crate) mod recorder;
 pub(crate) mod request_headers;
 pub(crate) mod sql_store;
 pub(crate) mod transaction;
 pub(crate) mod vary;
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -45,17 +53,24 @@ use bytes::Bytes;
 use tokio::sync::{OnceCell, oneshot};
 
 use crate::cookies::Time;
-use body::{Reading, StoredBody};
+use body::{StoredBody, Use, Using};
 use disk::DiskBackend;
 use entry::{Entry, EntryId, StoredResponse};
 use memory::MemoryBackend;
+use pieces::Step;
 use range::ByteRange;
+pub(crate) use recorder::Recorder;
 use sql_store::{Loaded, SqlStore, SqlStoreThread};
 
 /// A body longer than this keeps no other load of its URL waiting: a
 /// player's connection stays open while it plays, and as long as it takes.
 /// The loads of one that isn't come to the server once.
 const LARGE_BODY: u64 = 2 * 1024 * 1024;
+
+/// The most of a body held before it is written to its entry (Chromium's
+/// `SqlDiskCacheMaxWriteBufferSizePerEntry`): what a load that stops
+/// loses, and so the least of a body that is kept without the rest.
+const WRITE_BUFFER: u64 = 512 * 1024;
 
 /// How long a load waits for another of its key, unless told: then it goes
 /// past the cache (`HttpCache::Transaction::DoAddToEntry`'s 20 seconds).
@@ -101,10 +116,10 @@ struct State {
     /// one transaction write at a time).
     held: HashMap<String, Vec<oneshot::Sender<()>>>,
     /// The loads going to the network, or with their bodies still coming,
-    /// by the entry each would write, and each one's key, whether or not
-    /// they still hold it. What one writes is kept only while it is here: a
-    /// clear takes it out, as does what makes its response an old one
-    /// (Chromium dooms the active entries too).
+    /// by the entry each would make, and each one's key, whether or not they
+    /// still hold it; until that entry is the key's. It is only if the load
+    /// is still here: a clear takes it out, as does what makes its response
+    /// an old one (Chromium dooms the active entries too).
     loads: HashMap<EntryId, String>,
     /// The next load's number, and its entry's: past those on disk.
     next_load: SequenceNumber<EntryId>,
@@ -126,6 +141,13 @@ impl State {
     fn doom_loads(&mut self, key: &str, before: Option<EntryId>) {
         self.loads
             .retain(|id, of| of != key || before.is_some_and(|before| *id >= before));
+    }
+
+    fn abandon(&mut self, id: EntryId) {
+        match &mut self.backend {
+            Backend::Memory(memory) => memory.abandon(id),
+            Backend::Disk(disk) => disk.abandon(id),
+        }
     }
 }
 
@@ -233,48 +255,110 @@ impl HttpCache {
         tokio::time::timeout(self.lock_timeout, begun).await.ok()
     }
 
-    /// `key`'s entry, now the most recently used, its body or the part of it
-    /// `range` asks for.
+    /// `key`'s entry, now the most recently used, and what there is of its
+    /// body, or of the part of it `range` asks for.
     pub(crate) async fn get(&self, key: &str, range: Option<ByteRange>) -> Option<Entry> {
-        let (id, opened, store) = match &mut self.state().backend {
-            Backend::Memory(memory) => return memory.get(key, range),
+        let using = |id| Using::counted(self.clone(), key.into(), id, Use::Read);
+        let (id, opening) = match &mut self.state().backend {
+            Backend::Memory(memory) => {
+                let opened = memory.open(key, range)?;
+                (opened.id, Err(opened))
+            }
             Backend::Disk(disk) => {
-                let (id, opened) = disk.open(key, range, Time::now())?;
-                (id, opened, disk.store())
+                let (id, opening) = disk.open(key, range, Time::now())?;
+                (id, Ok(opening))
             }
         };
-        let reading = Reading::new(self.clone(), id);
-        let Some(opened) = opened.await.ok().flatten() else {
-            // The store has none (its row gone, or unreadable).
-            if let Backend::Disk(disk) = &mut self.state().backend {
-                disk.remove_unreadable(key, id);
+        let using = using(id);
+        let (response, length, part, first) = match opening {
+            Err(opened) => (opened.response, opened.length, opened.part, Bytes::new()),
+            Ok(opening) => {
+                let opened = opening.await.ok().flatten();
+                if let Backend::Disk(disk) = &mut self.state().backend {
+                    match &opened {
+                        Some(opened) => disk.opened(id, opened),
+                        // The store has none: its row gone, or unreadable.
+                        None => disk.remove_entry(key, id),
+                    }
+                }
+                let opened = opened?;
+                (opened.response, opened.length, opened.part, opened.first)
             }
-            return None;
         };
-        let part = opened.part.clone().unwrap_or(0..opened.length);
+        let wanted = part.clone().unwrap_or(0..length);
+        let body = match self.step(&using, &wanted) {
+            Step::Stored(run) => self.body(&using, run, first),
+            Step::Missing(_) => StoredBody::from([]),
+        };
+        let is_whole = match &self.state().backend {
+            Backend::Memory(memory) => memory
+                .pieces(key, id)
+                .is_some_and(|pieces| pieces.has_all(&(0..length))),
+            Backend::Disk(disk) => disk.has_all(id, &(0..length)),
+        };
         Some(Entry {
-            id,
-            response: opened.response,
-            length: opened.length,
-            part: opened.part,
-            body: StoredBody::on_disk(store, reading, part, opened.first),
+            using,
+            response,
+            length,
+            is_whole,
+            part,
+            body,
         })
     }
 
-    /// A body of entry `id` isn't read any more.
-    fn read_over(&self, id: EntryId) {
-        if let Backend::Disk(disk) = &mut self.state().backend {
-            disk.read_over(id);
+    /// What comes next of the bytes `wanted` of `entry`'s body.
+    pub(crate) fn step(&self, entry: &Using, wanted: &Range<u64>) -> Step {
+        match &self.state().backend {
+            Backend::Memory(memory) => memory.step(entry.key(), entry.id(), wanted),
+            Backend::Disk(disk) => disk.step(entry.id(), wanted),
         }
     }
 
-    /// `key`'s entry has `response`'s head (a `304`'s), its body, `length`
-    /// bytes, as it was; not if it is another than `id` by now, which that
-    /// `304` wasn't for.
-    pub(crate) fn update(&self, key: &str, id: EntryId, response: StoredResponse, length: u64) {
+    /// The bytes `run` of `entry`'s body, all of them there; `first`, the
+    /// first of them, if they are here already.
+    pub(crate) fn body(&self, entry: &Using, run: Range<u64>, first: Bytes) -> StoredBody {
+        let store = match &self.state().backend {
+            Backend::Memory(memory) => return memory.body(entry.key(), entry.id(), &run),
+            Backend::Disk(disk) => disk.store(),
+        };
+        StoredBody::on_disk(store, entry.also(Use::Read), run, first)
+    }
+
+    /// Whether `entry` is still its key's.
+    pub(crate) fn is_keys(&self, entry: &Using) -> bool {
+        match &self.state().backend {
+            Backend::Memory(memory) => memory.pieces(entry.key(), entry.id()).is_some(),
+            Backend::Disk(disk) => disk.is_keys(entry.key(), entry.id()),
+        }
+    }
+
+    fn use_entry(&self, key: &str, id: EntryId, what: Use) {
+        match &mut self.state().backend {
+            Backend::Memory(memory) => memory.use_entry(key, id),
+            Backend::Disk(disk) => disk.use_entry(id, what),
+        }
+    }
+
+    fn use_over(&self, key: &str, id: EntryId, what: Use) {
+        match &mut self.state().backend {
+            Backend::Memory(memory) => memory.use_over(key, id),
+            Backend::Disk(disk) => disk.use_over(key, id, what),
+        }
+    }
+
+    fn unreadable(&self, key: &str, id: EntryId, at: u64) {
+        if let Backend::Disk(disk) = &mut self.state().backend {
+            disk.unreadable(key, id, at);
+        }
+    }
+
+    /// `entry` has `response`'s head (a `304`'s), its body as it was; not if
+    /// its key has another by now, which that `304` wasn't for.
+    pub(crate) fn update(&self, entry: &Using, response: StoredResponse) {
+        let (key, id) = (entry.key(), entry.id());
         match &mut self.state().backend {
             Backend::Memory(memory) => memory.update(key, id, response),
-            Backend::Disk(disk) => disk.update(key, id, response, length, Time::now()),
+            Backend::Disk(disk) => disk.update(key, id, response, Time::now()),
         }
     }
 
@@ -342,57 +426,58 @@ impl HttpCache {
         }
     }
 
-    /// Starts writing `head`, its body to come, as `key`'s entry `id`;
-    /// whether it is written as it comes (on disk), not kept whole until it
-    /// is all there.
-    fn begin_write(&self, id: EntryId, key: &str, head: &StoredResponse) -> bool {
-        match &self.state().backend {
-            Backend::Memory(_) => false,
-            Backend::Disk(disk) => {
-                disk.begin(id, key, head);
-                true
-            }
+    /// A new entry of `slot`'s key, `head`, its body, `length` bytes if that
+    /// is known, to come: the key's only once it is [kept](Self::keep).
+    fn begin_entry(&self, slot: &Slot, head: &StoredResponse, length: Option<u64>) -> Using {
+        match &mut self.state().backend {
+            Backend::Memory(memory) => memory.begin(slot.id, head.clone()),
+            Backend::Disk(disk) => disk.begin(slot.id, &slot.key, head, length),
+        }
+        Using::counted(self.clone(), slot.key.as_str().into(), slot.id, Use::Write)
+    }
+
+    /// `bytes` are `entry`'s body from `start` on. What of them is there
+    /// already stays, and nothing is written of an entry that is no longer
+    /// its key's.
+    fn write(&self, entry: &Using, start: u64, bytes: &Bytes) {
+        let (key, id) = (entry.key(), entry.id());
+        match &mut self.state().backend {
+            Backend::Memory(memory) => memory.write(key, id, start, bytes),
+            Backend::Disk(disk) => disk.write(key, id, start, bytes, Time::now()),
         }
     }
 
-    fn append(&self, id: EntryId, piece: Bytes) {
-        if let Backend::Disk(disk) = &self.state().backend {
-            disk.append(id, piece);
-        }
-    }
-
-    fn abandon(&self, id: EntryId) {
-        if let Backend::Disk(disk) = &self.state().backend {
-            disk.abandon(id);
-        }
-    }
-
-    /// Load `id`'s response is all there: kept as `key`'s (in memory,
-    /// `response` and `body`; on disk, what was written of it, `size`
-    /// bytes), unless it was doomed since it began. The loads before it
-    /// that are still writing have an older response.
-    fn finish_write(
-        &self,
-        id: EntryId,
-        key: &str,
-        response: StoredResponse,
-        body: Vec<Bytes>,
-        size: u64,
-    ) {
+    /// `entry`, a new one, is its key's, all of its body `length` bytes long;
+    /// unless its load was doomed since it began. The loads before it that
+    /// are still writing theirs have an older response.
+    fn keep(&self, entry: &Using, length: u64) {
+        let (key, id) = (entry.key(), entry.id());
         let mut state = self.state();
-        if !state.loads.contains_key(&id) {
-            if let Backend::Disk(disk) = &state.backend {
-                disk.abandon(id);
-            }
+        if state.loads.remove(&id).is_none() {
+            state.abandon(id);
             return;
         }
         state.doom_loads(key, Some(id));
         match &mut state.backend {
-            Backend::Memory(memory) => {
-                memory.put(key, id, response, body);
-            }
-            Backend::Disk(disk) => disk.finish(id, key, size, Time::now()),
+            Backend::Memory(memory) => memory.keep(key, id, length),
+            Backend::Disk(disk) => disk.keep(key, id, length, Time::now()),
         }
+    }
+
+    /// `entry` goes, if it is still its key's: the resource has another
+    /// version now.
+    pub(crate) fn drop_entry(&self, entry: &Using) {
+        let (key, id) = (entry.key(), entry.id());
+        match &mut self.state().backend {
+            Backend::Memory(memory) if memory.pieces(key, id).is_some() => memory.remove(key),
+            Backend::Memory(_) => {}
+            Backend::Disk(disk) => disk.remove_entry(key, id),
+        }
+    }
+
+    /// `entry`, a new one, won't be its key's: what was written of it goes.
+    fn abandon(&self, entry: &Using) {
+        self.state().abandon(entry.id());
     }
 
     /// The disk's entries, for tests.
@@ -417,30 +502,28 @@ pub(crate) struct Slot {
 }
 
 impl Slot {
-    /// Its response is a new one whose body may take long, being large, or
-    /// read by who asked for a part of it: the key's last one no longer
-    /// answers, and the loads after it don't wait for this one's body.
-    fn let_go(&mut self) {
-        if !self.holds {
-            return;
-        }
-        let mut state = self.cache.state();
-        match &mut state.backend {
+    /// The key's entry goes: this load's response is a newer one.
+    fn drop_stored(&self) {
+        match &mut self.cache.state().backend {
             Backend::Memory(memory) => memory.remove(&self.key),
             Backend::Disk(disk) => disk.remove(&self.key),
         }
-        self.holds = false;
-        release(&mut state, &self.key);
+    }
+
+    /// The loads after this one don't wait for its body, which may take long:
+    /// it is large, or read by who asked for a part of it.
+    fn release(&mut self) {
+        if self.holds {
+            self.holds = false;
+            release(&mut self.cache.state(), &self.key);
+        }
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut state = self.cache.state();
-        state.loads.remove(&self.id);
-        if self.holds {
-            release(&mut state, &self.key);
-        }
+        self.cache.state().loads.remove(&self.id);
+        self.release();
     }
 }
 
@@ -448,95 +531,6 @@ impl Drop for Slot {
 fn release(state: &mut State, key: &str) {
     for tell in state.held.remove(key).unwrap_or_default() {
         let _ = tell.send(());
-    }
-}
-
-/// What keeps a response's body as it comes from the wire, and stores the
-/// response once it is all there: in memory, its pieces kept until then;
-/// on disk, written as they come. Dropped before that (the load failed or
-/// was cancelled), nothing is stored (what was written goes). Either way,
-/// its slot goes then; it lets go before, of a body past [`LARGE_BODY`].
-pub(crate) struct Recorder {
-    slot: Slot,
-    /// Until it is kept.
-    response: Option<StoredResponse>,
-    /// In memory, the pieces so far.
-    body: Vec<Bytes>,
-    size: u64,
-    max_size: u64,
-    /// How much of the body came.
-    received: u64,
-    /// Written to disk as it comes.
-    on_disk: bool,
-}
-
-impl Recorder {
-    /// For `response` (its body still to come, `length` bytes if that is
-    /// known), under `slot`'s key.
-    pub(crate) fn new(mut slot: Slot, response: StoredResponse, length: Option<u64>) -> Self {
-        if length.is_some_and(|length| length > LARGE_BODY) {
-            slot.let_go();
-        }
-        let max_size = slot.cache.max_entry_size();
-        let size = response.size();
-        let on_disk = slot.cache.begin_write(slot.id, &slot.key, &response);
-        Self {
-            slot,
-            response: Some(response),
-            body: Vec::new(),
-            size,
-            max_size,
-            received: 0,
-            on_disk,
-        }
-    }
-
-    /// Keeps `piece`; past the most an entry may take, it keeps nothing
-    /// more, and stores nothing.
-    pub(crate) fn push(&mut self, piece: &Bytes) {
-        let length = length_of(piece);
-        self.received = self.received.saturating_add(length);
-        if self.received > LARGE_BODY {
-            self.slot.let_go();
-        }
-        if self.size > self.max_size {
-            return;
-        }
-        self.size = self.size.saturating_add(length);
-        if self.size > self.max_size {
-            self.give_up();
-        } else if self.on_disk {
-            self.slot.cache.append(self.slot.id, piece.clone());
-        } else {
-            self.body.push(piece.clone());
-        }
-    }
-
-    /// The body is all there: stores the response, if it isn't too big.
-    pub(crate) fn finish(mut self) {
-        if let Some(response) = self.response.take()
-            && self.size <= self.max_size
-        {
-            let body = std::mem::take(&mut self.body);
-            self.slot
-                .cache
-                .finish_write(self.slot.id, &self.slot.key, response, body, self.size);
-        }
-    }
-
-    /// What was written of it goes (on disk, at once, not once the load
-    /// is over).
-    fn give_up(&mut self) {
-        self.body = Vec::new();
-        if self.response.take().is_some() && self.on_disk {
-            self.slot.cache.abandon(self.slot.id);
-        }
-    }
-}
-
-impl Drop for Recorder {
-    fn drop(&mut self) {
-        self.give_up();
     }
 }
 
@@ -563,15 +557,24 @@ mod tests {
         (cache, thread)
     }
 
+    /// One that can't be gone on with: kept whole or not at all.
     fn head() -> StoredResponse {
         StoredResponse {
             status: 200,
             status_text: "OK".to_owned(),
             protocol: "http/1.1",
-            headers: vec![("etag".to_owned(), "\"v1\"".to_owned())],
+            headers: vec![("etag".to_owned(), "W/\"v1\"".to_owned())],
             request_time: Time::UNIX_EPOCH,
             response_time: Time::UNIX_EPOCH,
             vary: None,
+        }
+    }
+
+    /// One that can.
+    fn resumable() -> StoredResponse {
+        StoredResponse {
+            headers: vec![("etag".to_owned(), "\"v1\"".to_owned())],
+            ..head()
         }
     }
 
@@ -579,7 +582,7 @@ mod tests {
     /// it is all there.
     fn record(cache: &HttpCache, key: &str, pieces: &[Bytes], finish: bool) {
         let slot = cache.begin(key).ok().unwrap();
-        let mut recorder = Recorder::new(slot, head(), None);
+        let mut recorder = Recorder::new(slot, &head(), None, false);
         for piece in pieces {
             recorder.push(piece);
         }
@@ -655,7 +658,7 @@ mod tests {
         let dir = temp.path();
         let (cache, _thread) = on_disk(dir);
         let slot = cache.begin("k").ok().unwrap();
-        let mut recorder = Recorder::new(slot, head(), None);
+        let mut recorder = Recorder::new(slot, &head(), None, false);
         recorder.push(&Bytes::from_static(b"a"));
         let (done, cleared) = oneshot::channel();
         cache.clear(move || {
@@ -687,9 +690,6 @@ mod tests {
         assert_eq!(body_of(&cache, "ghost"), None);
         assert_eq!(cache.with_disk(|disk| disk.has("ghost")), Some(false));
         assert_eq!(cache.with_disk(|disk| disk.size()), Some(0));
-        // A 304 for none updates none.
-        cache.update("none", 7, head(), 0);
-        assert_eq!(cache.with_disk(|disk| disk.has("none")), Some(false));
     }
 
     #[test]
@@ -706,7 +706,8 @@ mod tests {
             ..head()
         };
         let big = block_on(cache.get("big", None)).unwrap();
-        cache.update("big", big.id, huge, big.length);
+        cache.update(&big.using, huge);
+        drop(big);
         assert_eq!(cache.with_disk(|disk| disk.size()), Some(0));
         drop((cache, thread));
         let (cache, _thread) = on_disk(dir);
@@ -748,7 +749,7 @@ mod tests {
     /// A recorder of a new load of `key`, its body `length` bytes long if
     /// that is known.
     fn recorder(cache: &HttpCache, key: &str, length: Option<u64>) -> Recorder {
-        Recorder::new(cache.begin(key).ok().unwrap(), head(), length)
+        Recorder::new(cache.begin(key).ok().unwrap(), &head(), length, false)
     }
 
     #[test]
@@ -892,7 +893,7 @@ mod tests {
 
     /// Bytes enough for `rows` rows on disk.
     fn rows_of_bytes(rows: usize) -> Vec<u8> {
-        bytes(rows * sql_store::WRITE_BUFFER)
+        bytes(rows * usize::try_from(WRITE_BUFFER).unwrap())
     }
 
     /// Keeps `body` as `key`'s, in pieces of 64 KiB.
@@ -1053,7 +1054,7 @@ mod tests {
                 status_text: "Old".to_owned(),
                 ..head()
             };
-            cache.update("k", old.id, head_of_old, old.length);
+            cache.update(&old.using, head_of_old);
             let now = block_on(cache.get("k", None)).unwrap();
             assert_eq!(now.response, head());
             // The one it is for, by contrast.
@@ -1061,7 +1062,7 @@ mod tests {
                 status_text: "New".to_owned(),
                 ..head()
             };
-            cache.update("k", now.id, new_head.clone(), now.length);
+            cache.update(&now.using, new_head.clone());
             assert_eq!(block_on(cache.get("k", None)).unwrap().response, new_head);
             assert_eq!(body_of(cache, "k").unwrap(), b"new one");
         });
@@ -1080,6 +1081,225 @@ mod tests {
         for (key, text) in [("a", b"a"), ("b", b"b"), ("c", b"c")] {
             assert_eq!(body_of(&cache, key).unwrap(), text);
         }
+    }
+
+    /// Which bytes of `key`'s body, `length` in all, there are: where each run
+    /// of them starts and ends.
+    fn runs(cache: &HttpCache, key: &str, length: u64) -> Vec<(u64, u64)> {
+        let entry = block_on(cache.get(key, None)).unwrap();
+        let mut left = 0..length;
+        let mut runs = Vec::new();
+        while !left.is_empty() {
+            match cache.step(&entry.using, &left) {
+                Step::Stored(run) => {
+                    left.start = run.end;
+                    runs.push((run.start, run.end));
+                }
+                Step::Missing(missing) => left.start = missing.end,
+            }
+        }
+        runs
+    }
+
+    const PIECE: u64 = WRITE_BUFFER;
+    /// More than [`LARGE_BODY`], and little enough for one in memory.
+    const LONG: u64 = 10 * PIECE;
+
+    /// A recorder of a new load of `key` that can be gone on with.
+    fn resumable_recorder(cache: &HttpCache, key: &str, length: u64, is_ranged: bool) -> Recorder {
+        let slot = cache.begin(key).ok().unwrap();
+        Recorder::new(slot, &resumable(), Some(length), is_ranged)
+    }
+
+    /// Pushes the bytes `part` of a body to `recorder`, in pieces of 64 KiB.
+    fn push(recorder: &mut Recorder, part: Range<u64>) {
+        let all = bytes(usize::try_from(part.end).unwrap());
+        for piece in all[usize::try_from(part.start).unwrap()..].chunks(64 * 1024) {
+            recorder.push(&Bytes::copy_from_slice(piece));
+        }
+    }
+
+    #[test]
+    fn a_long_one_that_can_go_on_is_its_keys_as_it_comes() {
+        on_both("as-it-comes", |cache| {
+            for (length, is_ranged) in [(LONG, false), (LARGE_BODY, true)] {
+                let mut recorder = resumable_recorder(cache, "k", length, is_ranged);
+                assert!(is_free(cache, "k"));
+                push(&mut recorder, 0..3 * PIECE - 1);
+                // What it holds yet isn't there.
+                let stored = (0, 2 * PIECE);
+                assert_eq!(runs(cache, "k", length), [stored]);
+                let entry = block_on(cache.get("k", None)).unwrap();
+                assert_eq!((entry.length, entry.is_whole), (length, false));
+                // Nor once the load stops: that is too little.
+                drop(recorder);
+                assert_eq!(runs(cache, "k", length), [stored]);
+            }
+            // One that isn't long is its key's once it is over.
+            let mut short = resumable_recorder(cache, "s", LARGE_BODY, false);
+            assert!(!is_free(cache, "s"));
+            push(&mut short, 0..PIECE);
+            assert!(block_on(cache.get("s", None)).is_none());
+            push(&mut short, PIECE..LARGE_BODY);
+            short.finish();
+            assert!(block_on(cache.get("s", None)).unwrap().is_whole);
+        });
+    }
+
+    #[test]
+    fn a_short_one_cut_short_is_kept_if_a_piece_of_it_came() {
+        on_both("short-cut", |cache| {
+            for (came, stored) in [(PIECE, Some((0, PIECE))), (PIECE - 1, None)] {
+                keep(cache, "k", b"old");
+                let mut recorder = resumable_recorder(cache, "k", 2 * PIECE, false);
+                push(&mut recorder, 0..came);
+                drop(recorder);
+                assert!(is_free(cache, "k"));
+                match stored {
+                    Some(stored) => assert_eq!(runs(cache, "k", 2 * PIECE), [stored]),
+                    None => assert_eq!(body_of(cache, "k").unwrap(), b"old"),
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_new_long_one_takes_the_place_of_the_last_even_if_little_came() {
+        on_both("little-came", |cache| {
+            keep(cache, "k", b"old");
+            let mut recorder = resumable_recorder(cache, "k", LONG, false);
+            push(&mut recorder, 0..10);
+            drop(recorder);
+            // It was a new response; and what came of it is no use.
+            assert!(block_on(cache.get("k", None)).is_none());
+            if let Some(size) = cache.with_disk(|disk| disk.size()) {
+                assert_eq!(size, 0);
+            }
+        });
+    }
+
+    #[test]
+    fn what_is_missing_is_added_until_it_is_whole() {
+        let temp = scratch("added");
+        let dir = temp.path();
+        let check = |cache: &HttpCache| {
+            let slot = cache.begin("k").ok().unwrap();
+            // Its end, with some past it that is none of it.
+            let mut end = Recorder::part(slot, &resumable(), 5 * PIECE..LONG, LONG);
+            push(&mut end, 5 * PIECE..LONG + 9);
+            end.finish();
+            assert_eq!(runs(cache, "k", LONG), [(5 * PIECE, LONG)]);
+            let entry = block_on(cache.get("k", None)).unwrap();
+            // Its start, up to where a second load of it stops, and a third
+            // that brings some of it again.
+            for part in [0..2 * PIECE + 5, PIECE..5 * PIECE] {
+                let slot = cache.begin("k").ok().unwrap();
+                let mut more = Recorder::more_of(slot, &entry, part.clone(), true);
+                assert!(is_free(cache, "k"));
+                push(&mut more, part);
+            }
+            assert_eq!(runs(cache, "k", LONG), [(0, LONG)]);
+        };
+        check(&HttpCache::default());
+        let (cache, thread) = on_disk(dir);
+        check(&cache);
+        let whole = bytes(usize::try_from(LONG).unwrap());
+        assert!(body_of(&cache, "k").unwrap() == whole);
+        drop((cache, thread));
+        // Nothing of it is there twice.
+        assert_eq!(sql_store::rows(dir, "blobs"), 10);
+        let (cache, _thread) = on_disk(dir);
+        assert!(block_on(cache.get("k", None)).unwrap().is_whole);
+        assert!(body_of(&cache, "k").unwrap() == whole);
+    }
+
+    #[test]
+    fn one_replaced_as_more_of_it_comes_is_gone_at_once() {
+        on_both("replaced-as-written", |cache| {
+            let mut recorder = resumable_recorder(cache, "k", LONG, false);
+            push(&mut recorder, 0..PIECE);
+            drop(recorder);
+            let old = block_on(cache.get("k", None)).unwrap();
+            let slot = cache.begin("k").ok().unwrap();
+            let mut more = Recorder::more_of(slot, &old, PIECE..LONG, false);
+            keep(cache, "k", b"new");
+            // Of the old one, which the key no longer has.
+            cache.drop_entry(&old.using);
+            assert_eq!(body_of(cache, "k").unwrap(), b"new");
+            let new = cache.with_disk(|disk| disk.size());
+            // It is written, but no longer read: its rows aren't needed.
+            drop(old);
+            push(&mut more, PIECE..3 * PIECE);
+            let left = cache.with_disk(|disk| disk.size());
+            assert_eq!(left, new.map(|size| size - resumable().size() - PIECE));
+            drop(more);
+            assert_eq!(cache.with_disk(|disk| disk.size()), left);
+            assert_eq!(body_of(cache, "k").unwrap(), b"new");
+        });
+    }
+
+    #[test]
+    fn a_part_of_one_too_long_is_kept_if_it_was_asked_for() {
+        let cache = HttpCache::default();
+        let most = cache.max_entry_size();
+        let length = 2 * most;
+        // Loaded whole it is a download.
+        let mut whole = resumable_recorder(&cache, "k", length, false);
+        push(&mut whole, 0..PIECE);
+        drop(whole);
+        assert!(block_on(cache.get("k", None)).is_none());
+        let slot = cache.begin("k").ok().unwrap();
+        let mut part = Recorder::part(slot, &resumable(), 0..length, length);
+        push(&mut part, 0..PIECE);
+        assert_eq!(runs(&cache, "k", length), [(0, PIECE)]);
+        // More of it, whole or asked for.
+        let entry = block_on(cache.get("k", None)).unwrap();
+        for (is_ranged, stored) in [(false, PIECE), (true, 2 * PIECE)] {
+            let slot = cache.begin("k").ok().unwrap();
+            let mut more = Recorder::more_of(slot, &entry, PIECE..length, is_ranged);
+            assert!(is_free(&cache, "k"));
+            push(&mut more, PIECE..2 * PIECE);
+            assert_eq!(runs(&cache, "k", length), [(0, stored)]);
+        }
+    }
+
+    #[test]
+    fn a_short_one_added_to_keeps_the_next_waiting() {
+        on_both("short-more", |cache| {
+            let mut recorder = resumable_recorder(cache, "k", 3 * PIECE, false);
+            push(&mut recorder, 0..PIECE);
+            drop(recorder);
+            let entry = block_on(cache.get("k", None)).unwrap();
+            let slot = cache.begin("k").ok().unwrap();
+            let mut more = Recorder::more_of(slot, &entry, PIECE..3 * PIECE, false);
+            push(&mut more, PIECE..2 * PIECE);
+            assert!(!is_free(cache, "k"));
+            push(&mut more, 2 * PIECE..3 * PIECE);
+            more.finish();
+            assert!(is_free(cache, "k"));
+            assert!(block_on(cache.get("k", None)).unwrap().is_whole);
+        });
+    }
+
+    #[test]
+    fn a_long_body_on_disk_is_held_a_piece_or_two_at_a_time() {
+        let temp = scratch("held");
+        let (cache, _thread) = on_disk(temp.path());
+        let length = 100 * 1024 * 1024;
+        let mut recorder = resumable_recorder(&cache, "k", length, false);
+        let piece = Bytes::from(bytes(1024 * 1024));
+        for _ in 0..100 {
+            recorder.push(&piece);
+        }
+        recorder.finish();
+        let mut body = block_on(cache.get("k", None)).unwrap().body;
+        let mut read = 0;
+        while let Some(piece) = block_on(body.next()).unwrap() {
+            // This one, and the next, which is as long, on its way.
+            assert!(piece.len() <= 1024 * 1024);
+            read += piece.len() as u64;
+        }
+        assert_eq!(read, length);
     }
 
     /// Numbers that look random, the same for the same seed.
@@ -1130,7 +1350,7 @@ mod tests {
                     }
                     let length = large.then_some(LARGE_BODY + 1);
                     writes.push(Write {
-                        recorder: Recorder::new(slot, head(), length),
+                        recorder: Recorder::new(slot, &head(), length, false),
                         key,
                         whole,
                         written: 0,
@@ -1282,8 +1502,8 @@ mod tests {
 
             let slot_a = cache.begin(key_a).ok().unwrap();
             let slot_b = cache.begin(key_b).ok().unwrap();
-            let mut rec_a = Recorder::new(slot_a, head(), None);
-            let mut rec_b = Recorder::new(slot_b, head(), None);
+            let mut rec_a = Recorder::new(slot_a, &head(), None, false);
+            let mut rec_b = Recorder::new(slot_b, &head(), None, false);
             rec_a.push(&Bytes::from_static(b"a1"));
             rec_b.push(&Bytes::from_static(b"b1"));
 

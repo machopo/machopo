@@ -390,6 +390,39 @@ pub(crate) fn validation_headers(
     Some(sent)
 }
 
+/// How long before its `Date` a `Last-Modified` has to be to say which
+/// version it is of: one of the same minute may be of two
+/// (`HttpUtil::HasStrongValidators`).
+const STRONG_AFTER: i64 = 60 * MICROS_PER_SECOND;
+
+/// The validator that says exactly which version of the resource the
+/// response has, byte for byte: only parts that have the same one may be
+/// put together (`HasStrongValidators`). Its `ETag`, which mustn't be weak;
+/// without one, its `Last-Modified`, if long enough before its `Date`.
+/// Chromium takes that beside a weak `ETag` too; but a server that says a
+/// version's bytes may differ is believed here, as in Firefox. Its header
+/// and value.
+pub(crate) fn strong_validator<'a>(
+    protocol: &str,
+    headers: &'a [(String, String)],
+) -> Option<(&'static str, &'a str)> {
+    if !at_least_http_1_1(protocol) {
+        return None;
+    }
+    if let Some(etag) = first_value(headers, "etag") {
+        return (!etag.starts_with("W/")).then_some(("etag", etag));
+    }
+    let since = date(headers)?.saturating_micros_since(last_modified(headers)?);
+    let value = first_value(headers, "last-modified")?;
+    (since >= STRONG_AFTER).then_some(("last-modified", value))
+}
+
+/// Whether the body is in a coding: its bytes aren't the resource's, which
+/// a `Range` counts.
+pub(crate) fn is_coded(headers: &[(String, String)]) -> bool {
+    first_value(headers, "content-encoding").is_some()
+}
+
 /// Whether a response of `protocol` (`http/1.1`, `h2`...) is HTTP/1.1 or
 /// later (`GetHttpVersion() >= HttpVersion(1, 1)`).
 fn at_least_http_1_1(protocol: &str) -> bool {
@@ -737,6 +770,39 @@ mod tests {
         assert_eq!(validation_headers(200, "http/1.0", &h, true), None);
         assert_eq!(validation_headers(404, "http/1.1", &h, false), None);
         assert_eq!(validation_headers(200, "http/1.1", &[], false), None);
+    }
+
+    #[test]
+    fn a_strong_validator_says_one_version() {
+        let of = |protocol, list: &[(&str, &str)]| {
+            strong_validator(protocol, &headers(list))
+                .map(|(name, value)| format!("{name}: {value}"))
+        };
+        let modified = ("last-modified", "Mon, 01 Jan 2024 00:00:00 GMT");
+        let minute_later = ("date", "Mon, 01 Jan 2024 00:01:00 GMT");
+        assert_eq!(of("h2", &[("etag", "\"v1\"")]).unwrap(), "etag: \"v1\"");
+        assert_eq!(of("http/1.1", &[("etag", "bare")]).unwrap(), "etag: bare");
+        assert_eq!(
+            of("h2", &[modified, minute_later]).unwrap(),
+            "last-modified: Mon, 01 Jan 2024 00:00:00 GMT"
+        );
+        // With both, the `ETag`; a weak one is believed over the date.
+        assert_eq!(
+            of("h2", &[modified, minute_later, ("etag", "\"v1\"")]).unwrap(),
+            "etag: \"v1\""
+        );
+        for (protocol, list) in [
+            ("h2", &[("etag", "W/\"v1\"")][..]),
+            ("h2", &[("etag", "W/\"v1\""), modified, minute_later]),
+            ("http/1.0", &[("etag", "\"v1\"")]),
+            ("http/1.0", &[modified, minute_later]),
+            ("h2", &[modified]),
+            ("h2", &[modified, ("date", "Mon, 01 Jan 2024 00:00:59 GMT")]),
+            ("h2", &[minute_later]),
+            ("h2", &[]),
+        ] {
+            assert_eq!(of(protocol, list), None, "{protocol} {list:?}");
+        }
     }
 
     #[test]
