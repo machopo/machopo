@@ -13,7 +13,7 @@
 | A：[RFC 0260](../0260-audio-element/README.md) | `<audio>` 和播放流程 | `HTMLMediaElement`、`HTMLAudioElement` 的狀態、方法、屬性、事件；抓資料（`Range`、`blob:`、`data:`、快取多少）；拆聲音檔；Symphonia 的格式；聲音輸出（Browser 的 thread、聲音自己的通道、`cpal`、假的裝置）；時鐘；拖曳、音量、速度；`controls` 的控制列；autoplay 的規則；CSP 的 `media-src`、Mixed Content、ORB 對媒體的請求。先 MP3、WAV，最後一段接上 F 的 AAC、Opus | L | —；最後一段要 F | `dom`、`dom_api`、`dom_js`、`renderer`、`protocol`、`browser`、`net`、新的媒體的 crate | M1 |
 | F：[RFC 0259](../0259-ffmpeg-decoders/README.md) | FFmpeg 的 fork 和它的 crate | fork、裁剪的設定、三個平台的 CI 和 release、安全更新怎麼跟；包 FFI 的 crate（`unsafe`、`soundness.md`、`sanity.py` 的清單）；H.264、VP9、AAC、Opus；和 `ffmpeg` 的輸出逐位元組比；壞資料的 fuzz；授權的檔案 | M | — | 新的 crate、`third_party.toml`、`scripts/`、CI | M1 |
 | L1：[RFC 0261](../0261-video-frames/README.md) | 影片的畫面進得了 Viz | shared image 收 YUV（4:2:0，8 bit）和一張影片大小的資料，上限和額度跟 tile 分開；YUV 的 quad、色彩（BT.601、BT.709、full 和 limited range）；頁面只留影片的位置，新的畫面由播放流程直接交給 Viz，不經過 main thread 和 compositor thread；截圖和 `CopyOutput` 照樣對 | S | — | `protocol`、`viz`、`compositor` | M2 |
-| V | `<video>` | `HTMLVideoElement`（`videoWidth`、`poster`、`object-fit`、`requestVideoFrameCallback`）；拆 MP4 再拆 WebM；解碼器的介面和軟體的實作；影音對時、丟畫面；全螢幕的控制列；`drawImage(video)`、`createImageBitmap(video)` | M | A、F、L1 | `dom`、`dom_api`、`dom_js`、`renderer`、`compositor`、`canvas`、媒體的 crate | M2 |
+| V：[RFC 0264](../0264-video-element/README.md) | `<video>` | `HTMLVideoElement`（`videoWidth`、`poster`、`object-fit`、`requestVideoFrameCallback`）；拆 MP4 再拆 WebM；解碼器的介面和軟體的實作；影音對時、丟畫面；全螢幕的控制列；`drawImage(video)`、`createImageBitmap(video)` | M | A、F、L1 | `dom`、`dom_api`、`dom_js`、`renderer`、`compositor`、`canvas`、媒體的 crate | M2 |
 | S | MSE | `MediaSource`、`SourceBuffer`、`SourceBufferList`、`MediaSource` 的 object URL；一段一段收的 MP4 和 WebM；照 coded frame 的規則插入、蓋掉、丟掉；`buffered`、記憶體的額度和 `QuotaExceededError`；換畫質（`changeType`、中途換設定） | M–L | V | `dom`、`dom_api`、`dom_js`、`renderer`、媒體的 crate | M3 |
 | K：[RFC 0262](../0262-gpu-process-without-renderer-handles/README.md) | GPU process 不拿 renderer 的 process handle | 共用記憶體改由 Browser 建，直接給 renderer 和 GPU process 各一份。被攻破的 GPU process 不能再直接接管 renderer，和 macOS、Linux 一樣；它仍然看得到、改得了畫面 | S | — | `ipc`（核心、`soundness.md`、fuzzer）、`browser`、`viz` | M4 |
 | H | 硬體解碼 | 三個平台的硬體解碼：Windows 的 Direct3D、macOS 的 VideoToolbox、Linux 的 VA-API 或 Vulkan Video；在哪個 process 和它的 sandbox；依序試、失敗時換軟體；解得動什麼回報給 `canPlayType` | L 以上；開始時再看要不要一個平台一份 | V；在 GPU process 解碼時要先有 K | `viz`、`viz_platform`、`shell`（sandbox）、`protocol`、媒體的 crate | M4 |
@@ -25,14 +25,7 @@
 - **A**：在 [RFC 0260](../0260-audio-element/README.md) 的「已決定的事項」。2026-12-24 做完，三個平台都過。留給 V 的：喇叭晚的怎麼補；影像的解碼器的介面；macOS 睡眠再醒來之後的十幾秒，聲音的時間會更正幾次（每次 5 ms），原因沒有查。
 - **F**：2026-12-22 做完，在 [RFC 0259](../0259-ffmpeg-decoders/README.md) 的「已決定的事項」。解出來的畫面直接寫進要交給 Viz 的共用記憶體，不在那份裡，見 V。
 - **L1**：在 [RFC 0261](../0261-video-frames/README.md) 的「已決定的事項」。2026-12-23 做完，三個平台都過。留給 V 的：沒寫明的色彩怎麼猜、BT.2020 怎麼辦、元素搬到別的文件時要不要接著播、解碼器直接解進共用記憶體；在 macOS 的視窗裡量 1080p 60 fps 會不會掉畫面（L1 用計時器當螢幕量時偶爾會，原因沒有找到，見它的 `progress.md` 的「量測」）。
-- **V**：
-  - 解出來的畫面能不能直接寫進要交給 Viz 的共用記憶體（FFmpeg 的 `get_buffer2`），省一次複製；解碼器還在用它當參考畫面時不能給人改。
-  - 拆 MP4 和 WebM 用 A 自己寫的那一份，補上影像要的（`stss`、`ctts`、影像的設定）；解析的函式只吃位元組，S 也用得到。
-  - 解碼器的介面：一次給一包或一批、同時幾張在路上、清空、中途換設定；要讓 H 不用改它。
-  - 對時的規則：晚了丟哪些、早了等多久；分頁在背景時不解碼影像。
-  - 開始之前：決定喇叭晚的要怎麼補。三個平台都量過了，看法在 [RFC 0260](../0260-audio-element/README.md) 的「之後的可能」。
-  - 旋轉（MP4 的 matrix）、非正方形的 pixel、中途換大小。
-  - 做好後量一次 HTTP cache 夠不夠：它已經存得了檔案的一部分（[RFC 0263](../0263-partial-http-cache/README.md)），但是一個檔案最多留 cache 的 1/8，Windows 上是 40 MiB，約 1 分鐘的 1080p。不夠的話，要不要給影音另外一份。
+- **V**：在 [RFC 0264](../0264-video-element/README.md) 的「已決定的事項」和「待決定」。開始之前要決定的那一件，喇叭晚的怎麼補，2026-12-24 定了：不補。
 - **S**：
   - 先列出 hls.js、dash.js、Shaka Player 和 YouTube 用到的 API；YouTube 能不能播在這一份實測。
   - 每個 `SourceBuffer` 的額度（Chromium 桌面版影像約 150 MB【照記憶，沒讀原始碼】），丟哪些。
@@ -60,7 +53,7 @@
 
 | 里程碑 | 做完之後 | 要的 RFC | 達成 |
 | --- | --- | --- | --- |
-| M1 | `<audio>` 播得出 MP3、WAV、FLAC、Vorbis、AAC、Opus，拖得了、有控制列；三個平台 | A、F | |
+| M1 | `<audio>` 播得出 MP3、WAV、FLAC、Vorbis、AAC、Opus，拖得了、有控制列；三個平台 | A、F | 2026-12-24 |
 | M2 | `<video>` 播得出 MP4（H.264）和 WebM（VP9），影音對得上；三個平台的行為一樣 | L1、V | |
 | M3 | MSE：常見的播放器動得了，串流網站的基本條件有了 | S | |
 | M4 | 硬體解碼是預設，不行時退回軟體；4K 播得順；解碼的畫面不複製就能合成 | K、H、L2 | |
