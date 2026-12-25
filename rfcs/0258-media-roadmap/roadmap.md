@@ -16,7 +16,7 @@
 | V：[RFC 0264](../0264-video-element/README.md) | `<video>` | `HTMLVideoElement`（`videoWidth`、`poster`、`object-fit`、`requestVideoFrameCallback`）；拆 MP4 再拆 WebM；解碼器的介面和軟體的實作；影音對時、丟畫面；全螢幕的控制列；`drawImage(video)`、`createImageBitmap(video)` | M | A、F、L1 | `dom`、`dom_api`、`dom_js`、`renderer`、`compositor`、`canvas`、媒體的 crate | M2 |
 | S：[RFC 0266](../0266-media-source/README.md) | MSE | `MediaSource`、`SourceBuffer`、`SourceBufferList`、`MediaSource` 的 object URL；一段一段收的 MP4 和 WebM；照 coded frame 的規則插入、蓋掉、丟掉；`buffered`、記憶體的額度和 `QuotaExceededError`；換畫質（`changeType`、中途換設定） | M–L | V | `dom`、`dom_api`、`dom_js`、`renderer`、媒體的 crate | M3 |
 | K：[RFC 0262](../0262-gpu-process-without-renderer-handles/README.md) | GPU process 不拿 renderer 的 process handle | 共用記憶體改由 Browser 建，直接給 renderer 和 GPU process 各一份。被攻破的 GPU process 不能再直接接管 renderer，和 macOS、Linux 一樣；它仍然看得到、改得了畫面 | S | — | `ipc`（核心、`soundness.md`、fuzzer）、`browser`、`viz` | M4 |
-| H：第一份是 [RFC 0265](../0265-hardware-decoding-windows/README.md) | 硬體解碼 | 一個平台一份，L2 跟著做。第一份是三個平台共用的部分（送壓縮資料的訊息、Viz 收得下已經在 GPU 上的畫面、失敗時換軟體）和 Windows 的 H.264；2026-12-25 做完了；之後是 Windows 的 VP9、macOS 的 VideoToolbox、Linux 的 VA-API 或 Vulkan Video | 第一份比開始前粗估的大一倍（約 13,000 行，一半以上是測試）；其他的開始時再估 | V（第一份的前兩段不用等）；K；Windows 的 VP9 等 S | `viz`、`viz_platform`、`shell`（sandbox）、`protocol`、媒體的 crate | M4 |
+| H：第一份是 [RFC 0265](../0265-hardware-decoding-windows/README.md) | 硬體解碼 | 一個平台一份，L2 跟著做。第一份是三個平台共用的部分（送壓縮資料的訊息、Viz 收得下已經在 GPU 上的畫面、失敗時換軟體）和 Windows 的 H.264；2026-12-25 做完了。macOS 的 H.264 和 VP9 是 [RFC 0267](../0267-hardware-decoding-macos/README.md)；之後是 Windows 的 VP9、Linux 的 VA-API 或 Vulkan Video | 第一份比開始前粗估的大一倍（約 13,000 行，一半以上是測試）；其他的開始時再估 | V（第一份的前兩段不用等）；K；Windows 的 VP9 等 S | `viz`、`viz_platform`、`shell`（sandbox）、`protocol`、媒體的 crate | M4 |
 | L2 | OS buffer 的 shared image | 併進 H 的每一份：shared image 多一種「背後是解碼器的畫面」，Viz 的 device 直接取樣它，不複製；NV12；同步。Windows 的做完了：解碼器和 Viz 用同一個 D3D12 的 device，所以不用 OS 的共用 handle。macOS 是 IOSurface，Linux 是 dmabuf。種類之後可以再加（GPU raster 的 tile、WebGPU 的輸出） | 算在 H 裡 | L1 | `viz`、`viz_platform`、`protocol` | M4 |
 | L3 | 多層的 OS layer | presenter 從一層擴成多層；Viz 決定哪些 quad 升成 OS 的 layer、不行時照常合成；截圖和 `CopyOutput` 照樣對；捲動和動畫時不抖 | M | H、L2 | `viz`、`viz_platform`、`browser`（Windows 和 Wayland 的那一半） | M5 |
 
@@ -30,8 +30,9 @@
 - **K**：在 [RFC 0262](../0262-gpu-process-without-renderer-handles/README.md) 的「已決定的事項」。2026-12-23 做完，三個平台都過。之後真的有專用的解碼 process 時（H 選了 GPU process），它和 renderer、GPU process 之間用同一種通道，一開始就不拿 renderer 的 handle。
 - **H**：
   - 在 GPU process，Windows 的 H.264 由 FFmpeg 解析、用 D3D12、和 Viz 共用 device（[RFC 0265](../0265-hardware-decoding-windows/README.md) 第 1 到 3 條），做完了。
-  - macOS 和 Linux 的開始之前，先驗證 RFC 0265 在那個平台上沒有弄壞東西，還沒有跑過：`cargo test --workspace` 和 `python3 scripts/test.py media_ffmpeg fuzz`（它換了 FFmpeg 的 release，也改了 Viz 畫影片的程式和 renderer 的通道什麼時候開始讀）。Linux 的每天的 CI 會跑，看結果就好；macOS 的要在 Mac 上跑。
-  - macOS 和 Linux：用哪個 API（Linux 是 VA-API 或 Vulkan Video，驅動支援 VP9 的情況要查；2026-12-24 問過一台 Fedora 45、Radeon 890M 的筆電，VA-API 有 VP9 和 AV1，沒有 H.264），FFmpeg 的硬體解碼能省多少平台的程式；進 sandbox 之前要先載入什麼（Chromium 先初始化 VA-API），GPU process 的 sandbox 裡做不做得到。
+  - Linux 的開始之前，先驗證 RFC 0265 在那個平台上沒有弄壞東西（macOS 的 2026-12-25 跑過，都過，見 [RFC 0267](../0267-hardware-decoding-macos/README.md) 的 `details.md`）：`cargo test --workspace` 和 `python3 scripts/test.py media_ffmpeg fuzz`（它換了 FFmpeg 的 release，也改了 Viz 畫影片的程式和 renderer 的通道什麼時候開始讀）。每天的 CI 會跑，看結果就好。
+  - macOS：直接呼叫 VideoToolbox，不經過 FFmpeg（RFC 0267 第 1 條）。
+  - Linux：用哪個 API（VA-API 或 Vulkan Video，驅動支援 VP9 的情況要查；2026-12-24 問過一台 Fedora 45、Radeon 890M 的筆電，VA-API 有 VP9 和 AV1，沒有 H.264），FFmpeg 的硬體解碼能省多少平台的程式；進 sandbox 之前要先載入什麼（Chromium 先初始化 VA-API），GPU process 的 sandbox 裡做不做得到。
 - **L2**（Windows 的在 RFC 0265，做完了；下面是 macOS、Linux 和 WebGPU 的）：
   - OS buffer 由誰配置（GPU process；Chromium 的 `SharedImage` 也是 GPU process 那一側擁有 backing），解碼器要的配置方式。
   - 合成的 device 怎麼取樣一張 OS buffer：同一個 device 建的直接用；別的 device 建的要用 wgpu-hal 匯入（Firefox 三個平台各一套，Windows 還要求同一張 adapter）。wgpu 30.0.1 的 NV12 在 DX12 和 Vulkan 有、Metal 沒有；wgpu-hal 的 Vulkan 匯入 dmabuf 只支援單一 plane。
