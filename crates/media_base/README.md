@@ -1,6 +1,6 @@
 # `media_base`
 
-影音裡，renderer 的播放流程（`media`）和別的 process 都要用的部分（對應 Chromium 的 `media/base/`）：Browser 的聲音輸出（`audio`）也要用的算法，和 GPU process 的解碼器（`viz`）也要讀的 H.264 的參數。只算數字、讀位元組：不認得檔案、stream 和裝置，只依賴 `gfx`（大小和範圍的型別）。不是兩邊都要用的不放這裡。
+影音裡，renderer 的播放流程（`media`）和別的 process 都要用的部分（對應 Chromium 的 `media/base/`）：Browser 的聲音輸出（`audio`）也要用的算法，和 GPU process 的解碼器（`viz`）也要讀的 H.264 的參數、VP9 每張的開頭。只算數字、讀位元組：不認得檔案、stream 和裝置，只依賴 `gfx`（大小和範圍的型別）。不是兩邊都要用的不放這裡。
 
 ## `SincKernel`
 
@@ -33,6 +33,21 @@ let record = sets.to_record(4)?;                           // 組一份新的 av
 - `reorder_depth` 是一張畫面最多要等幾張才輪到它顯示。影片沒寫時照 level 和大小算最多能留幾張（Chromium 的 `ComputeH264ReorderWindow`），所以只會多等，不會少等。
 - `Samples` 只讀到位元深度就停：檔案的參數被截斷時，`media` 還是看得出解不解得了。
 
+## `vp9`
+
+VP9 沒有另外的參數，每一張的開頭說自己是什麼（Chromium 的 `media::Vp9Parser`，只有開頭的一小段）。
+
+```rust
+for frame in frames(packet) {                              // 一包可能有好幾張，照解碼的順序；裝不下的是 None
+    let header = FrameHeader::read(frame?)?;               // profile、是不是 key、顯不顯示
+}
+let key = KeyFrame::read(frame)?;                          // key 才有：大小、色彩、範圍
+```
+
+- 和 `h264` 一樣，位元組可以是任何東西，讀不懂就是 `None`。
+- `KeyFrame` 只讀 profile 0 的。大小是解出來的，不管影片另外寫的顯示大小（`render_size`），和 FFmpeg 一樣。
+- 不是 key 的也可能換大小、換色彩（`is_intra_only`），`KeyFrame` 說的到那裡為止。
+
 ## 測試
 
-`cargo test -p media_base`。讀出來的和 FFmpeg 對同一批影片說的一樣，在 `cargo test -p media_ffmpeg --test it h264_parser::`。轉出來乾不乾淨由 `audio` 的 `resampler` 和 `media` 的 `audio_renderer_algorithm` 用純音量。
+`cargo test -p media_base`。讀出來的和 FFmpeg 對同一批影片說的一樣，在 `cargo test -p media_ffmpeg --test it h264_parser::` 和 `cargo test -p media_ffmpeg --test it vp9_parser::`。轉出來乾不乾淨由 `audio` 的 `resampler` 和 `media` 的 `audio_renderer_algorithm` 用純音量。

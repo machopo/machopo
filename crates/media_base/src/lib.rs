@@ -4,7 +4,7 @@
 //! decoded (`viz`). It knows of no file or device, and only counts.
 //!
 //! - [`SincKernel`]: sound between two of its frames.
-//! - [`h264`]: what H.264 says of itself, read by [`BitReader`].
+//! - [`h264`], [`vp9`]: what a video says of its pictures, read by [`BitReader`].
 
 #![warn(
     clippy::unwrap_used,
@@ -32,6 +32,7 @@
 mod bit_reader;
 pub mod h264;
 mod sinc_kernel;
+pub mod vp9;
 
 pub use bit_reader::BitReader;
 pub use sinc_kernel::SincKernel;

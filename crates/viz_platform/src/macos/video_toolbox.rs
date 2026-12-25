@@ -5,6 +5,7 @@
 //! ([`DecodedImage`](super::DecodedImage)).
 
 use std::ptr::NonNull;
+use std::sync::Once;
 use std::time::Duration;
 
 use block2::RcBlock;
@@ -18,6 +19,7 @@ use objc2_core_media::{
     CMBlockBuffer, CMFormatDescription, CMSampleBuffer, CMTime, CMVideoCodecType,
     CMVideoFormatDescriptionCreate, kCMBlockBufferAssureMemoryNowFlag,
     kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms, kCMVideoCodecType_H264,
+    kCMVideoCodecType_VP9,
 };
 use objc2_core_video::{
     CVImageBuffer, kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey,
@@ -26,6 +28,7 @@ use objc2_core_video::{
 };
 use objc2_video_toolbox::{
     VTDecodeFrameFlags, VTDecodeInfoFlags, VTDecompressionSession,
+    VTRegisterSupplementalVideoDecoderIfAvailable,
     kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder,
 };
 
@@ -59,25 +62,58 @@ unsafe fn made<T: Type>(
     Ok(unsafe { CFRetained::from_raw(made) })
 }
 
-/// What a decoder has to know of a stream before its first packet.
+/// How a stream is compressed.
+#[derive(Debug, Clone, Copy)]
+pub enum VideoCodec<'a> {
+    H264 {
+        /// MP4's `avcC`: the sets of parameters, and how long a length in the
+        /// packets is.
+        avcc: &'a [u8],
+    },
+    /// Of profile 0: 4:2:0 of 8 bits.
+    Vp9,
+}
+
+/// What a decoder has to know of a stream before its first packet. One of another
+/// size, or another range, takes another decoder.
 #[derive(Debug, Clone, Copy)]
 pub struct VideoFormat<'a> {
-    /// MP4's `avcC`: the sets of parameters, and how long a length in the
-    /// packets is.
-    pub avcc: &'a [u8],
+    pub codec: VideoCodec<'a>,
     /// Of all that is coded, what a picture's edges are cropped by too: told less,
-    /// the system crops, and does so in the wrong place.
+    /// the system crops, and does so in the wrong place. VP9 has nothing to crop.
     pub coded_size: Size,
     /// Whether black is 0 and white 255: the samples come as they are only if the
     /// system is asked for what they are.
     pub is_full_range: bool,
 }
 
+/// MP4's `vpcC`, which the system wants of every VP9, and a WebM has none of. All
+/// that it looks at is the range, by which it turns the samples into others if it
+/// isn't the one that they are asked for in. The level and the colors are as good
+/// as any.
+fn vpcc(is_full_range: bool) -> [u8; 12] {
+    // Its version and flags; the profile; level 5.1.
+    let [version, profile, level] = [1, 0, 51];
+    // 8 bits; 4:2:0, U and V where every other Y is; and the range.
+    let samples = 8 << 4 | 1 << 1 | u8::from(is_full_range);
+    // The primaries, transfer and matrix, by H.273's numbers: not said.
+    let colors = 2;
+    // And that nothing comes after.
+    [
+        version, 0, 0, 0, profile, level, samples, colors, colors, colors, 0, 0,
+    ]
+}
+
 impl VideoFormat<'_> {
     fn description(&self) -> Result<CFRetained<CMFormatDescription>, String> {
+        let vpcc = vpcc(self.is_full_range);
+        let (codec, atom, record): (CMVideoCodecType, _, _) = match self.codec {
+            VideoCodec::H264 { avcc } => (kCMVideoCodecType_H264, "avcC", avcc),
+            VideoCodec::Vp9 => (kCMVideoCodecType_VP9, "vpcC", &vpcc[..]),
+        };
         let atoms = CFDictionary::<CFString, CFType>::from_slices(
-            &[&*CFString::from_static_str("avcC")],
-            &[CFData::from_bytes(self.avcc).as_ref()],
+            &[&*CFString::from_static_str(atom)],
+            &[CFData::from_bytes(record).as_ref()],
         );
         // SAFETY: a constant of the framework's.
         let key = unsafe { kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms };
@@ -85,7 +121,6 @@ impl VideoFormat<'_> {
         let side = |side: u32| i32::try_from(side).map_err(|_| "too large a picture");
         let (width, height) = (side(self.coded_size.width)?, side(self.coded_size.height)?);
         let mut description = std::ptr::null();
-        let codec: CMVideoCodecType = kCMVideoCodecType_H264;
         // SAFETY: the dictionary is as the call wants it, strings for keys, and
         // what is written goes where there is a place for it.
         let returned = unsafe {
@@ -109,6 +144,16 @@ impl VideoFormat<'_> {
     }
 }
 
+/// Has the system's decoder of VP9 there for this process, if the machine has one:
+/// till a process asks for it, it is told that there is none.
+fn register_vp9() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: at any time, on any thread, of any codec.
+        unsafe { VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_VP9) };
+    });
+}
+
 /// Decodes one stream, on the GPU's decoder and on no other. What it is still at as
 /// it is dropped may never come.
 pub struct DecompressionSession {
@@ -121,6 +166,9 @@ impl DecompressionSession {
     /// hardware. The first of the process takes some 50 ms, the next ones 1.
     pub fn new(format: &VideoFormat<'_>) -> Result<Self, String> {
         autoreleasepool(|_| {
+            if matches!(format.codec, VideoCodec::Vp9) {
+                register_vp9();
+            }
             let description = format.description()?;
             // SAFETY: constants of the frameworks'.
             let (requires_hardware, pixel_format, io_surface, for_metal) = unsafe {
@@ -306,20 +354,25 @@ mod tests {
     /// Whether there is a decoder here or not.
     #[test]
     fn what_is_no_format_is_an_error() {
-        for (avcc, coded_size) in [
-            (&[][..], Size::new(640, 368)),
-            (&[1, 77, 0, 40, 0xff, 0xe0, 0], Size::new(640, 368)),
-            (&[1, 77, 0, 40, 0xff, 0xe0, 0], Size::new(0, 0)),
-            (&[1, 77, 0, 40, 0xff, 0xe0, 0], Size::new(u32::MAX, 368)),
+        let no_sets = VideoCodec::H264 {
+            avcc: &[1, 77, 0, 40, 0xff, 0xe0, 0],
+        };
+        for (codec, coded_size) in [
+            (VideoCodec::H264 { avcc: &[] }, Size::new(640, 368)),
+            (no_sets, Size::new(640, 368)),
+            (no_sets, Size::new(0, 0)),
+            (no_sets, Size::new(u32::MAX, 368)),
+            (VideoCodec::Vp9, Size::new(0, 0)),
+            (VideoCodec::Vp9, Size::new(640, u32::MAX)),
         ] {
             let made = DecompressionSession::new(&VideoFormat {
-                avcc,
+                codec,
                 coded_size,
                 is_full_range: false,
             });
             let error = made.err();
-            println!("{avcc:?}, {coded_size:?}: {error:?}");
-            assert!(error.is_some(), "{avcc:?}, {coded_size:?}");
+            println!("{codec:?}, {coded_size:?}: {error:?}");
+            assert!(error.is_some(), "{codec:?}, {coded_size:?}");
         }
     }
 }

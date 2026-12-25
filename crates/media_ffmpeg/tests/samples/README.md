@@ -22,6 +22,8 @@ Short clips, taken out of their container (the crate reads none), and what an
 | `h264_grays` | 640 by 360, which some GPUs' decoders take: each picture is of one gray (Y is 30, 38 and so on), and comes with its own packet. Tests of other crates play it too |
 | `h264_large` | Large enough for GPUs' decoders, and with what they are given: 636 by 362 are shown of 640 by 368, two pixels in and four down; each picture is of four slices, and made from up to four others, before and after it; the tenth packet is a key that three pictures after it still go back past |
 | `h264_full_range` | Large enough for GPUs' decoders too, but of another size than those: 502 by 374 are shown of 512 by 384, four pixels in and two down, each wider than it is high; black is 0 and white 255 |
+| `vp9_hidden` | 640 by 360: four of its packets have two pictures that aren't shown besides the one that is, and eight only show one that an earlier packet had; the packet in the middle has a key |
+| `vp9_full_range` | 501 by 363, both odd; black is 0 and white 255, and the colors are BT.601's; two of its packets have a picture that isn't shown |
 | `h264_10bit`, `vp9_444` | What the crate says it doesn't support |
 
 The first four, all made by us from generated pictures and tones, are the

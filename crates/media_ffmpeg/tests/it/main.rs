@@ -19,3 +19,4 @@ mod h264_parser;
 mod memory;
 mod release;
 mod use_of_it;
+mod vp9_parser;

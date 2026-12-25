@@ -72,6 +72,8 @@ mod video_toolbox_output_queue;
 #[cfg(target_os = "macos")]
 mod video_toolbox_video_decoder;
 mod viz_main;
+#[cfg(any(target_os = "macos", test))]
+mod vp9_stream;
 mod wgpu_renderer;
 
 pub use begin_frame_source::{BeginFrameClient, BeginFrameSource};

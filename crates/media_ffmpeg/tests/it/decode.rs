@@ -62,6 +62,16 @@ fn vp9_is_as_ffmpeg_decodes_it() {
     check_pictures("vp9", VideoCodec::Vp9, &clip!("vp9"), (177, 145));
 }
 
+/// Several of its frames are only there for others, or are shown long after they were
+/// decoded.
+#[test]
+fn vp9_that_hides_frames_is_as_ffmpeg_decodes_it() {
+    let clip = clip!("vp9_hidden");
+    check_pictures("vp9_hidden", VideoCodec::Vp9, &clip, (640, 360));
+    let clip = clip!("vp9_full_range");
+    check_pictures("vp9_full_range", VideoCodec::Vp9, &clip, (501, 363));
+}
+
 #[test]
 fn h264_is_decoded_interlaced() {
     check_pictures(

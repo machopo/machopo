@@ -10,9 +10,10 @@
 | --- | --- | --- |
 | 1 H.264 的解碼器：讀 SPS、呼叫 VideoToolbox、排順序、給 Viz 取樣 | ✅ | 2026-12-25 |
 | 2 接上 `<video>`：sandbox、期限、預設打開；在真的 machopo 上確認；量；文件 | ✅ | 2026-12-25 |
-| 3 VP9：訊息的格式、讀開頭、`vpcC` | | |
+| 3a VP9 的解碼器：讀開頭、`vpcC`、登記，和軟體解的比 | ✅ | 2026-12-25 |
+| 3b VP9 接上 `<video>`：等 RFC 0268 的第 1 段把訊息的格式改好、merge 之後做 | | |
 
-`machopo` 在 macOS 上播 H.264 的 `<video>` 預設用硬體解。VP9 還是軟體。
+`machopo` 在 macOS 上播 H.264 的 `<video>` 預設用硬體解。VP9 的解碼器做好了，還沒有接上，播的時候還是軟體。
 
 ## 驗收
 
@@ -32,6 +33,12 @@
 | | 一條 stream 中途換三次：大小一樣換 SPS、換大小又換範圍、再換回來 | 同上 |
 | | 前 7 張不顯示的照樣解；32 個同時解 | 同上 |
 | | 24 個封包輪流弄壞一個，每次都報錯，不會卡住 | 手動：`cargo test -p viz --lib what_is_no_h264_is_an_error -- --ignored` |
+| VP9 的開頭 | 是不是 key、顯不顯示、profile、大小、色彩、範圍；一包有好幾張；截斷的、亂的位元組不 panic | `cargo test -p media_base --lib vp9` |
+| | 三部樣本的每一張，大小、色彩、範圍和 FFmpeg 說的一樣，一包剛好顯示一張 | `cargo test -p media_ffmpeg --test it vp9_parser::` |
+| | `media` 改用共用的之後，收不收、顯不顯示沒有變 | `cargo test -p media --lib vp9` |
+| VP9 什麼時候重建、什麼不收 | 只有大小或範圍變了才重建，各自單獨變，key 不顯示時也是；別的 profile、太小、太大、讀不懂、沒有 key、intra-only、一包顯示兩張的都說不行 | `cargo test -p viz --lib vp9_stream` |
+| 真的硬體，VP9 | 兩部（有不顯示的和再放一次的；奇數寬高加 full range）從頭，一部從中間的 key；中途換大小又換範圍、再換回來；32 個同時解：每個像素、時間、大小、色彩都和軟體解的一樣 | 手動、一次一個：`cargo test -p viz --lib -- --ignored --test-threads 1 by_the_gpu` |
+| | 每一包輪流弄壞、不是 key 就換大小：在那一包報錯，之前的都對，不會卡住 | 手動：`cargo test -p viz --lib is_an_error -- --ignored --test-threads 1` |
 | 接上 `<video>` | 真的 `machopo`，解碼在 sandbox 裡的 GPU process：跳到 8 個位置，畫到 canvas 上的和視窗的都和軟體解的一樣，沒有悄悄換成軟體 | 手動：`cargo test -p shell --test it accelerated_video -- --ignored` |
 | | 預設打開，`--disable-accelerated-video-decode` 關掉 | `cargo test -p shell --test it a_gpu_may_decode_videos` |
 | sandbox | 看得到系統有哪些解碼器，看不到旁邊的 | `cargo test -p shell --test it gpu_sandbox_macos` |
@@ -118,3 +125,24 @@
 **mutation test**（`mutations-2.toml`）：6 條全部抓到。第一次漏了「讀回來時不問 device 在不在」：Metal 約 7 秒後自己取消等太久的工作，所以拿掉檢查也只是變慢。測試改成也看那時 GPU 是不是還停著。
 
 **沒有試的**：Windows 上重跑 `accelerated_video`（兩個平台共用）；影片在別的 app 也在用硬體解碼時。
+
+### 第 3 段：VP9 的解碼器（3a）
+
+**測試**（最後的程式；整個 workspace 的等 3b 做完再跑）
+
+| 跑了什麼 | 結果 |
+| --- | --- |
+| `cargo test -p media_base -p media -p media_ffmpeg -p viz_platform -p viz` | 932 個通過、0 個失敗、7 個照設計跳過 |
+| 跳過的 7 個（真的硬體）手動跑 | 都過 |
+| `cargo test -p shell -p browser --test it -- video`，和手動的 `accelerated_video` | 都過 |
+| `cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、`sanity.py` 的八項 | 都過 |
+| `viz` 拿掉只有 macOS 才編的部分再跑 clippy，像 Linux 那樣 | 過 |
+
+**mutation test**（`mutations-3.toml`）：32 條抓到 31 條。
+
+- 第一次漏了「不看 superframe 的記號」，補了測試。
+- 沒抓到的是等價的，寫在 `docs/test-gaps.md`：一律跟系統說 VP9 是 video range。`vpcC` 和要的輸出格式說的一樣時，系統不換算。
+
+**新的樣本**：`vp9_hidden`、`vp9_full_range`，都夠大、硬體會收，`make.py` 做的。不是 key 就換大小的沒有存檔：`ffmpeg` 做不出來，測試把 `vp9_hidden` 的一張改成矮 8 個像素，軟體解得了，硬體要報錯。
+
+**沒有試的**：intra-only 的畫面；沒有 VP9 硬體的 Mac；Windows 上 `by_the_gpu.rs` 改過之後能不能編（那裡的 VP9 由 RFC 0268 加）。

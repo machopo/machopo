@@ -12,3 +12,5 @@ h264_interlaced 6 55c2dab140c1d8f9
 h264_grays 24 10c45c0785736325
 h264_large 24 b16aa09c4019b26c
 h264_full_range 12 accc49d19e3a113d
+vp9_hidden 24 222d3389a24218eb
+vp9_full_range 12 184387b5260fcb58

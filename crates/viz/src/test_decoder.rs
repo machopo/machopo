@@ -371,6 +371,21 @@ pub(crate) fn full_range() -> Track {
     Track::read(Size::new(502, 374), file).expect("a whole file")
 }
 
+/// One of VP9, most of whose packets have pictures that aren't shown, or show one that
+/// an earlier one had. The packet in the middle has a key, too.
+#[cfg(test)]
+pub(crate) fn hidden() -> Track {
+    let file = include_bytes!("../../media_ffmpeg/tests/samples/vp9_hidden.packets");
+    Track::read(Size::new(640, 360), file).expect("a whole file")
+}
+
+/// One of VP9 whose sides are odd, and whose black is 0 and white 255.
+#[cfg(test)]
+pub(crate) fn odd() -> Track {
+    let file = include_bytes!("../../media_ffmpeg/tests/samples/vp9_full_range.packets");
+    Track::read(Size::new(501, 363), file).expect("a whole file")
+}
+
 /// What Y is all over the `n`th picture of [`grays`], if the first comes again
 /// after the last: from 16, which is black, to 235, white.
 pub fn nth_gray(n: usize) -> u8 {
@@ -418,8 +433,9 @@ impl Track {
 
 #[cfg(test)]
 impl Track {
-    /// All of `tracks`, which are of H.264, as one, as large as the largest: it starts
-    /// as the first of them and goes on as the others, as the first packet of each says.
+    /// All of `tracks`, which are of one codec, as one, as large as the largest: it
+    /// starts as the first of them and goes on as the others, as the first packet of each
+    /// says.
     pub(crate) fn joined(tracks: &[Self]) -> Self {
         use media_base::h264::ParameterSets;
         let mut size = Size::default();
@@ -427,6 +443,11 @@ impl Track {
         for track in tracks {
             size.width = size.width.max(track.size.width);
             size.height = size.height.max(track.size.height);
+            // A key of VP9 says all by itself.
+            if track.codec == VideoCodec::Vp9 {
+                packets.extend(&track.packets);
+                continue;
+            }
             let sets = ParameterSets::of_record(track.extra_data).unwrap();
             let mut first = Vec::new();
             for unit in sets.sps.iter().chain(&sets.pps) {
@@ -439,7 +460,7 @@ impl Track {
             packets.extend(&track.packets[1..]);
         }
         Self {
-            codec: VideoCodec::H264,
+            codec: tracks[0].codec,
             size,
             extra_data: tracks[0].extra_data,
             packets,

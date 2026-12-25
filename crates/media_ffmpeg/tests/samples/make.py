@@ -21,12 +21,16 @@ from pathlib import Path
 OUT = Path(__file__).resolve().parent
 MOVING = "testsrc2=size={size}:rate=30,format=yuv444p,noise=alls=12:allf=t"
 LARGE = "testsrc2=size={size}:rate=30"
+# What an encoder makes pictures for that it doesn't show, as others are made from them.
+ZOOM = "mandelbrot=size={size}:rate=30:end_scale=0.03:end_pts=60"
 GRAYS = "nullsrc=size={size}:rate=30,format=yuv420p,geq=lum='30+8*N':cb=128:cr=128"
 SOUND = (
     "aevalsrc=0.4*sin(2*PI*(200+900*t)*t)+0.05*random(0)|0.4*sin(2*PI*(3000-700*t)*t)+0.05*random(1)"
     ":s=48000:c=stereo"
 )
 X264 = ["-c:v", "libx264", "-preset", "slow", "-crf", "34", "-threads", "1", "-x264-params"]
+# It makes those only if it has seen all of them before.
+VP9_IN_TWO_PASSES = ["-c:v", "libvpx-vp9", "-deadline", "good", "-cpu-used", "2", "-crf", "60", "-b:v", "0", "-threads", "1", "-lag-in-frames", "12"]
 H264, VP9, AAC = 0, 1, 2
 VIDEOS = {
     # 96 by 64, of which 92 by 58 are shown.
@@ -40,6 +44,9 @@ VIDEOS = {
     "h264_large": (H264, LARGE, "640x368", 24, "yuv420p", [*X264, "crop-rect=2,4,2,2:ref=4:bframes=3:b-adapt=0:slices=4:keyint=12:scenecut=0:open-gop=1"]),
     # 512 by 384, of which 502 by 374 are shown.
     "h264_full_range": (H264, LARGE, "512x384", 12, "yuv420p", [*X264, "crop-rect=4,2,6,8:ref=3:bframes=2:b-adapt=0:sar=4/3:fullrange=on:colormatrix=smpte170m"]),
+    # A key every 12 pictures.
+    "vp9_hidden": (VP9, ZOOM, "640x360", 24, "yuv420p", [*VP9_IN_TWO_PASSES, "-auto-alt-ref", "6", "-g", "12"]),
+    "vp9_full_range": (VP9, ZOOM + ",scale=501:363:out_range=full:out_color_matrix=bt601", "502x364", 12, "yuv420p", [*VP9_IN_TWO_PASSES, "-auto-alt-ref", "1", "-color_range", "pc", "-colorspace", "smpte170m"]),
     "vp9_444": (VP9, MOVING, "64x64", 2, "yuv444p", ["-c:v", "libvpx-vp9", "-crf", "50", "-b:v", "0", "-threads", "1"]),
 }
 # `afconvert`'s name for each, and its bits per second.
@@ -82,7 +89,9 @@ def main() -> None:
         for name in [name for name in names if name not in SOUNDS]:
             codec, source, size, frames, pixels, encode = VIDEOS[name]
             source = source.format(size=size)
-            ffmpeg("-f", "lavfi", "-i", source, "-pix_fmt", pixels, "-frames:v", str(frames), *encode, "-map_metadata", "-1", str(clip))
+            twice = ["-passlogfile", str(Path(folder) / name), "-pass"]
+            for encode in [[*encode, *twice, number] for number in "12"] if "-auto-alt-ref" in encode else [encode]:
+                ffmpeg("-f", "lavfi", "-i", source, "-pix_fmt", pixels, "-frames:v", str(frames), *encode, "-map_metadata", "-1", str(clip))
             (OUT / f"{name}.packets").write_bytes(packets(clip, codec))
             # `unaligned`, or what is cropped at the left is rounded to what assembly likes.
             raw = ffmpeg("-flags", "unaligned", "-i", str(clip), "-fps_mode", "passthrough", "-f", "rawvideo", "-")

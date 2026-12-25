@@ -15,6 +15,8 @@ use protocol::video_decoder::{DecodedPictureInfo, MAX_PICTURES_HELD, VideoDecode
 
 use super::*;
 use crate::test_decoder::{PictureTextures, SoftwareDecoders, Track, full_range, grays, moving};
+#[cfg(target_os = "macos")]
+use crate::test_decoder::{hidden, odd};
 use crate::video_decoders::MOST_DECODERS;
 use crate::{CantDecode, Decoded, PictureDecoder, PictureDecoderFactory};
 
@@ -29,6 +31,10 @@ fn decoders() -> impl PictureDecoderFactory {
 /// The packet of [`moving`] that decoding may start at too: pictures shown
 /// before its own come after it, and are made from others of before it.
 const KEY_MIDWAY: usize = 9;
+
+/// That of [`hidden`], which none goes back past.
+#[cfg(target_os = "macos")]
+const VP9_KEY_MIDWAY: usize = 12;
 
 /// A picture as Viz draws it, and what its decoder says of it.
 struct Drawn {
@@ -152,8 +158,13 @@ fn assert_same(by_the_gpu: &[Drawn], by_the_cpu: &[Drawn]) {
 fn the_gpu_decodes_what_the_cpu_does() {
     let _gpu = gpu();
     let (grays, moving, full_range) = (grays(), moving(), full_range());
-    let from_the_start = [(&grays, 0), (&moving, 0), (&full_range, 0)];
-    for (track, from) in from_the_start.into_iter().chain([(&moving, KEY_MIDWAY)]) {
+    let mut tracks = vec![(&grays, 0), (&moving, 0), (&full_range, 0)];
+    tracks.push((&moving, KEY_MIDWAY));
+    #[cfg(target_os = "macos")]
+    let (hidden, odd) = (hidden(), odd());
+    #[cfg(target_os = "macos")]
+    tracks.extend([(&hidden, 0), (&odd, 0), (&hidden, VP9_KEY_MIDWAY)]);
+    for (track, from) in tracks {
         let times = &track.times();
         let decoders = decoders();
         let mut screen = Screen::new(track);
@@ -193,13 +204,18 @@ fn a_stream_goes_on_as_another() {
     let _gpu = gpu();
     // The second is decoded to as large pictures as the first, but shows more of them,
     // and shows them as they come.
-    let tracks = [moving(), grays(), full_range(), moving()];
-    let track = &Track::joined(&tracks);
+    goes_on(&[moving(), grays(), full_range(), moving()]);
+    #[cfg(target_os = "macos")]
+    goes_on(&[hidden(), odd(), hidden()]);
+}
+
+fn goes_on(tracks: &[Track]) {
+    let track = &Track::joined(tracks);
     let mut screen = Screen::new(track);
     // Each by itself: of one that doesn't say what its colors are, FFmpeg says what the
     // next one does, once it has read that.
     let (mut times, mut expected) = (Vec::new(), Vec::new());
-    for track in &tracks {
+    for track in tracks {
         let start = Duration::from_millis(times.len() as u64);
         let packets = 0..track.packets.len();
         times.extend(
@@ -256,7 +272,12 @@ fn what_is_shown_may_start_after_a_key() {
 #[ignore = "the GPU's driver decodes: by hand, one at a time"]
 fn as_many_decoders_as_there_may_be_decode_at_once() {
     let _gpu = gpu();
-    let track = &moving();
+    decode_at_once(&moving());
+    #[cfg(target_os = "macos")]
+    decode_at_once(&hidden());
+}
+
+fn decode_at_once(track: &Track) {
     let times = &track.times();
     let mut screen = Screen::new(track);
     let packets = 0..track.packets.len();

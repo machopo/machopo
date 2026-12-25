@@ -24,8 +24,8 @@ GPU process 直接呼叫 VideoToolbox，不經過 FFmpeg（「已決定的事項
 
 **不在範圍內**：
 
-- Windows 的 VP9：訊息這份會改好，解碼器另外做。Linux；10 bit、4:2:2、HEVC、AV1、HDR；影片直接交給作業系統當一層（路線圖的 L3）：和 RFC 0265 一樣。
-- Windows 的行為不變。共用的部分只多「哪一種格式」（第 3 段）。
+- Windows 的 VP9：[RFC 0268](../0268-vp9-hardware-decoding-windows/README.md) 做。Linux；10 bit、4:2:2、HEVC、AV1、HDR；影片直接交給作業系統當一層（路線圖的 L3）：和 RFC 0265 一樣。
+- Windows 的行為不變。訊息裡的「哪一種格式」由 RFC 0268 的第 1 段先改好、先 merge，這份的第 3 段直接用。
 
 解決的 `docs/limitations.md` 裡的限制：「`<video>` 只有 Windows 上的 H.264 會由顯示卡解碼」裡 macOS 的部分。
 
@@ -53,7 +53,7 @@ renderer            GPU process                          系統的解碼 process
 | 哪裡 | 對應的 Chromium | 放什麼 |
 | --- | --- | --- |
 | `media_base` 的 `h264`、`vp9` | `media::H264Parser`、`media::Vp9Parser` | 讀 SPS、VP9 每張的開頭。`media` 現在的那一部分搬過來共用 |
-| `protocol` | `video_decoder.mojom` | 建解碼器的訊息多「哪一種格式」；哪個平台的硬體解哪一種 |
+| `protocol` | `video_decoder.mojom` | 建解碼器的訊息多「哪一種格式」（RFC 0268 的第 1 段做） |
 | `viz_platform` 的 `macos` | `VideoToolboxDecompressionSession`、`IOSurfaceImageBacking` | 呼叫 VideoToolbox；IOSurface 變成 wgpu 的 texture。新的 `unsafe` 都在這裡 |
 | `viz` 的 `VideoToolboxDecoders` | `VideoToolboxVideoDecoder` | RFC 0265 的 `PictureDecoderFactory` 的 macOS 實作：排順序、丟不能解的、什麼時候說不行 |
 | `shell` 的 `gpu_sandbox` | `gpu.sb` | 多兩條 |
@@ -97,10 +97,11 @@ VideoToolbox 照解碼的順序給。解碼器自己排：
 比 H.264 少很多事：畫面照顯示的順序出來，不用排；沒有裁切；沒有 open GOP。要另外做的：
 
 - **先向系統登記**：VP9 的解碼器要呼叫 `VTRegisterSupplementalVideoDecoderIfAvailable` 才有，一個 process 一次。沒有硬體的 Mac 之後說不行，用軟體。
-- **`vpcC` 自己組**：VideoToolbox 要它，WebM 沒有。照第一個 key 開頭寫的 profile、範圍、色彩寫；裡面沒有大小，所以換大小時不用改。
-- **每個 key 的開頭都看大小和範圍**，和 H.264 的 SPS 一樣處理。不是 key 也能換大小（參考的畫面跟著縮放），那種沒有試過，報錯就換軟體。
-- 只收 profile 0（8 bit 的 4:2:0），`media` 本來就擋掉其他的。
-- **訊息多「哪一種格式」**。Windows 的解碼器還不收 VP9：renderer 照平台一開始就用軟體，不送出去再等它說不行。
+- **`vpcC` 自己組**：VideoToolbox 要它，WebM 沒有。裡面只有範圍那一位有差別：和輸出格式說的不一樣時，系統會換算數值，所以兩個都照 key 的開頭寫。level 和色彩寫什麼都一樣（`details.md` 的「VP9」），所以寫固定的，色彩寫「沒說」，由 Viz 照 key 說的換算。
+- **每個 key 的開頭都看大小和範圍**，變了就建新的 session，和 H.264 的 SPS 一樣處理。
+- **不是 key 就換大小的換軟體**：參考的畫面要跟著縮放，VideoToolbox 做不到，從那一張起報錯，不會默默解錯，所以不用先看。Windows 也換軟體（RFC 0268）。
+- **封包原樣送，不拆也不合併**：一包可能有好幾張，其中一張顯示，其他的只給別張參考。VideoToolbox 自己拆，一包給一張。不顯示的那幾張單獨一包時它也給一張，那一包沒有時間，所以不會交出去。
+- 這些用軟體：不是 profile 0（8 bit 的 4:2:0）的，`media` 本來就擋掉；讀不懂的；一包裡有兩張以上要顯示的（系統只給一張）；不是 key 卻不參考別張的（intra-only，它會重新說色彩是什麼，手邊的編碼器做不出來，沒有試過）。
 
 ### 畫面怎麼到 Viz
 
@@ -138,7 +139,7 @@ VideoToolbox 照解碼的順序給。解碼器自己排：
 
 1. **H.264 的解碼器**：讀 SPS、呼叫 VideoToolbox、排順序、給 Viz 取樣；真的硬體的測試和軟體解的一樣。
 2. **接上 `<video>`**：sandbox、期限、預設打開；拖曳、換軟體、`drawImage` 在真的 machopo 上確認；量；文件。
-3. **VP9**：訊息的格式、讀開頭、`vpcC`；MP4 和 WebM 的 VP9 都和軟體解的一樣。不用等 MSE：直接放 WebM 的 `<video>` 現在就播得了，MSE（[RFC 0266](../0266-media-source/README.md)）做好時 YouTube 的 VP9 就用得到。
+3. **VP9**：先做解碼器（讀開頭、`vpcC`、登記），和軟體解的一樣；RFC 0268 的第 1 段把訊息的格式改好之後，再接上 `<video>`，MP4 和 WebM 都要。不用等 MSE：直接放 WebM 的 `<video>` 現在就播得了，MSE（[RFC 0266](../0266-media-source/README.md)）做好時 YouTube 的 VP9 就用得到。
 
 約 2,500 行，一半是測試【粗估】。
 
@@ -170,7 +171,7 @@ VideoToolbox 照解碼的順序給。解碼器自己排：
    - 不選經過 FFmpeg：和 Windows 同一種接法，順序由它給。但是它解析一次、VideoToolbox 又解析一次；從 open GOP 的 key 開始時一張都解不出來；左邊和上面的裁切也是錯的。這兩件都要改 fork 才行。
 2. **範圍是 H.264 和 VP9，分三段**：H.264 的解碼器、接上 `<video>`、VP9。
    - 為什麼：VP9 在 M4 上試過，和軟體解的一樣，sandbox 不用多開，要多寫的不多。解碼器剛寫好時接著做最省事；MSE 一做好，YouTube 就用得到。
-   - 代價：這份多一段，還會改到三個平台共用的訊息。
+   - 代價：這份多一段，共用的訊息也要多「哪一種格式」（後來由 RFC 0268 先做，兩邊都用）。
    - 不選只做 H.264（先建議過，那時還沒有試 VP9）：比較快結束，之後可以和 Windows 的 VP9 一起做；但是中間 VP9 都用 CPU。
 3. **封包裡的參數換了大小時，重建解碼器**。
    - 為什麼：影片一直用硬體。兩種格式都試過，和軟體解的一樣；Windows 上 FFmpeg 也是這樣做。
@@ -191,6 +192,5 @@ VideoToolbox 照解碼的順序給。解碼器自己排：
 
 ## 之後的可能
 
-- Windows 的 VP9：`grempreg` 的 release 已經帶著，訊息在這份改好。
 - AV1：這台的 VideoToolbox 說有硬體；軟體的解碼器還沒有（RFC 0258 第 2 條）。
 - L3：解好的 IOSurface 直接當一層 `CALayer`，不經過 Viz 合成，全螢幕時最省電。

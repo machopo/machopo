@@ -1,0 +1,217 @@
+# Stage 3, what needs no message: VP9 is read (media_base), and decoded by the
+# hardware (viz_platform and viz). It needs a Mac whose hardware decodes VP9.
+test = ["cargo", "test", "-q", "-p", "media_base", "--lib", "vp9"]
+timeout = 180
+
+[[mutant]]
+name = "media_base: any packet has an index"
+file = "crates/media_base/src/vp9.rs"
+from = '''    if mark >> 5 != 0b110 {'''
+to = '''    if false {'''
+
+[[mutant]]
+name = "media_base: an index needn't start as it ends"
+file = "crates/media_base/src/vp9.rs"
+from = '''(*first == mark).then_some'''
+to = '''(*first == mark || true).then_some'''
+
+[[mutant]]
+name = "media_base: lengths have their highest byte first"
+file = "crates/media_base/src/vp9.rs"
+from = '''size.iter().rev();'''
+to = '''size.iter();'''
+
+[[mutant]]
+name = "media_base: one less in an index"
+file = "crates/media_base/src/vp9.rs"
+from = '''usize::from(mark & 7).saturating_add(1)'''
+to = '''usize::from(mark & 7).max(1)'''
+
+[[mutant]]
+name = "media_base: the profile's bits the other way round"
+file = "crates/media_base/src/vp9.rs"
+from = '''high << 1 | low;'''
+to = '''low << 1 | high;'''
+
+[[mutant]]
+name = "media_base: profile 3 says no more than the others"
+file = "crates/media_base/src/vp9.rs"
+from = '''        if profile == 3 {'''
+to = '''        if false {'''
+
+[[mutant]]
+name = "media_base: one that is shown again isn't shown"
+file = "crates/media_base/src/vp9.rs"
+from = '''                is_key: false,
+                is_shown: true,'''
+to = '''                is_key: false,
+                is_shown: false,'''
+
+[[mutant]]
+name = "media_base: a key is one made from others"
+file = "crates/media_base/src/vp9.rs"
+from = '''let is_key = !bits.flag()?;'''
+to = '''let is_key = bits.flag()?;'''
+
+[[mutant]]
+name = "media_base: one that is shown may say that it is made from no other"
+file = "crates/media_base/src/vp9.rs"
+from = '''!header.is_key && !header.is_shown && bits.flag()?'''
+to = '''!header.is_key && bits.flag()?'''
+
+[[mutant]]
+name = "media_base: a key may say so"
+file = "crates/media_base/src/vp9.rs"
+from = '''!header.is_key && !header.is_shown && bits.flag()?'''
+to = '''!header.is_shown && bits.flag()?'''
+
+[[mutant]]
+name = "media_base: whether errors are kept is taken for it"
+file = "crates/media_base/src/vp9.rs"
+from = '''        bits.flag()?;
+        // Of one that is shown, that isn't said.'''
+to = '''        // Of one that is shown, that isn't said.'''
+
+[[mutant]]
+name = "media_base: one that is no key is read as one"
+file = "crates/media_base/src/vp9.rs"
+from = '''!header.is_key || header.profile != 0'''
+to = '''header.profile != 0'''
+
+[[mutant]]
+name = "media_base: other profiles are read as the first"
+file = "crates/media_base/src/vp9.rs"
+from = '''!header.is_key || header.profile != 0'''
+to = '''!header.is_key'''
+
+[[mutant]]
+name = "media_base: what tells a key isn't looked at"
+file = "crates/media_base/src/vp9.rs"
+from = '''        if bits.bits(24)? != 0x49_83_42 {'''
+to = '''        if bits.bits(24)? == 0 {'''
+
+[[mutant]]
+name = "media_base: red, green and blue are read"
+file = "crates/media_base/src/vp9.rs"
+from = '''            7 => return None,
+'''
+to = ''''''
+
+[[mutant]]
+name = "media_base: BT.709 is BT.601"
+file = "crates/media_base/src/vp9.rs"
+from = '''            2 => 1,'''
+to = '''            2 => 6,'''
+
+[[mutant]]
+name = "media_base: a pixel less"
+file = "crates/media_base/src/vp9.rs"
+from = '''bits.bits(16)?.checked_add(1)'''
+to = '''bits.bits(16)?.checked_add(0)'''
+
+[[mutant]]
+name = "media: a packet is shown only if all of it is"
+file = "crates/media/src/vp9.rs"
+from = '''frames(packet).any('''
+to = '''frames(packet).all('''
+test = ["cargo", "test", "-q", "-p", "media", "--lib", "vp9"]
+
+[[mutant]]
+name = "media: what can't be read isn't shown"
+file = "crates/media/src/vp9.rs"
+from = '''FrameHeader::read(frame).is_none_or('''
+to = '''FrameHeader::read(frame).is_some_and('''
+test = ["cargo", "test", "-q", "-p", "media", "--lib", "vp9"]
+
+[[mutant]]
+name = "viz: samples of any kind"
+file = "crates/viz/src/vp9_stream.rs"
+from = '''            if header.profile != 0 {'''
+to = '''            if false {'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "vp9_stream"]
+
+[[mutant]]
+name = "viz: pictures of any size"
+file = "crates/viz/src/vp9_stream.rs"
+from = '''                if !is_for_gpu(key.size) {'''
+to = '''                if false {'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "vp9_stream"]
+
+[[mutant]]
+name = "viz: another size takes no other decoder"
+file = "crates/viz/src/vp9_stream.rs"
+from = '''(key.size, key.is_full_range);'''
+to = '''key.is_full_range;'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "vp9_stream"]
+
+[[mutant]]
+name = "viz: another range takes no other decoder"
+file = "crates/viz/src/vp9_stream.rs"
+from = '''(key.size, key.is_full_range);'''
+to = '''key.size;'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "vp9_stream"]
+
+[[mutant]]
+name = "viz: each key takes another decoder"
+file = "crates/viz/src/vp9_stream.rs"
+from = '''takes_another |= self.key.map(made_for) != Some(made_for(key));'''
+to = '''takes_another = self.key.map(made_for) != Some(made_for(key)) || true;'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "vp9_stream"]
+
+[[mutant]]
+name = "viz: the pictures stay as the first key says"
+file = "crates/viz/src/vp9_stream.rs"
+from = '''                self.key = Some(key);'''
+to = '''                self.key.get_or_insert(key);'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "vp9_stream"]
+
+[[mutant]]
+name = "viz: one made from no other needn't be a key"
+file = "crates/viz/src/vp9_stream.rs"
+from = '''            } else if is_intra_only(frame) {'''
+to = '''            } else if false && is_intra_only(frame) {'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "vp9_stream"]
+
+[[mutant]]
+name = "viz: several of a packet are shown"
+file = "crates/viz/src/vp9_stream.rs"
+from = '''        if shown > 1 {'''
+to = '''        if shown > 2 {'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "vp9_stream"]
+
+[[mutant]]
+name = "viz_platform: the system isn't asked for VP9"
+file = "crates/viz_platform/src/macos/video_toolbox.rs"
+from = '''            if matches!(format.codec, VideoCodec::Vp9) {'''
+to = '''            if false {'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "--include-ignored", "--test-threads", "1", "vp9", "by_the_gpu"]
+
+[[mutant]]
+name = "viz_platform: vpcC never says the full range"
+file = "crates/viz_platform/src/macos/video_toolbox.rs"
+from = '''8 << 4 | 1 << 1 | u8::from(is_full_range);'''
+to = '''8 << 4 | 1 << 1 | u8::from(is_full_range && false);'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "--include-ignored", "--test-threads", "1", "vp9", "by_the_gpu"]
+
+[[mutant]]
+name = "viz: VP9 goes on with the decoder it had"
+file = "crates/viz/src/video_toolbox_video_decoder.rs"
+from = '''                if takes_another {'''
+to = '''                if takes_another && self.session.is_none() {'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "--include-ignored", "--test-threads", "1", "vp9", "by_the_gpu"]
+
+[[mutant]]
+name = "viz: VP9 is never told to be of the full range"
+file = "crates/viz/src/video_toolbox_video_decoder.rs"
+from = '''                        is_full_range: key.is_full_range,
+                    })?));'''
+to = '''                        is_full_range: false,
+                    })?));'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "--include-ignored", "--test-threads", "1", "vp9", "by_the_gpu"]
+
+[[mutant]]
+name = "viz: VP9's colors aren't said"
+file = "crates/viz/src/video_toolbox_video_decoder.rs"
+from = '''                matrix: key.matrix,'''
+to = '''                matrix: 2,'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "--include-ignored", "--test-threads", "1", "vp9", "by_the_gpu"]

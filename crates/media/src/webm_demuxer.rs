@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use base::numerics::clamp_round;
+use media_base::vp9::FrameHeader;
 use protocol::audio::MAX_CHANNELS;
 
 use crate::audio::{AudioPacket, AudioTrack};
@@ -20,7 +21,7 @@ use crate::packet_times::{PacketTimes, last_while, scale, time_of};
 use crate::places::{Place, Places};
 use crate::video::{VideoConfig, VideoPacket};
 use crate::vorbis::{Vorbis, laced};
-use crate::vp9::FrameHeader;
+use crate::vp9;
 use crate::webm_track::{NANOSECONDS, PictureTrack, SoundTrack, has_pictures};
 use crate::{Error, Jumps, ReadError, opus};
 
@@ -115,7 +116,7 @@ impl WebmDemuxer {
     pub(crate) fn open(bytes: Bytes, start: u64, tracks: Tracks) -> Result<Self, Error> {
         let (mut blocks, info) = Blocks::open(bytes, start, tracks)?;
         let (first_sound, first_picture) = blocks.look_ahead().map_err(Error::Read)?;
-        if first_picture.is_some_and(|picture| !picture.is_supported()) {
+        if first_picture.is_some_and(|picture| !vp9::is_supported(picture.profile)) {
             return Err(Error::NotSupported);
         }
         let began = blocks.began.unwrap_or(0);
