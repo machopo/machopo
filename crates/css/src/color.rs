@@ -8,7 +8,7 @@ use base::numerics::{clamp_round, f32_from_f64};
 use computed_style::{
     ColorInterpolationMethod, ColorMix, ColorMixItem, ColorSpace, CssColor, ExtendedColor,
     HueInterpolationMethod, RelativeChannel, RelativeColor, StyleColor, UsedColorScheme,
-    fill_mix_weights, hsl_to_srgb, hwb_to_srgb, missing_bit, normalize_hue,
+    fill_mix_weights, hsl_to_srgb, hwb_to_srgb, missing_bit, normalize_hue, srgb_u8,
 };
 use cssparser::{Parser, Token, match_ignore_ascii_case};
 use gfx::Color;
@@ -543,7 +543,7 @@ impl SpecifiedColorFunction {
                         clamp_round(r),
                         clamp_round(g),
                         clamp_round(b),
-                        clamp_round(alpha * 255.0),
+                        srgb_u8(f32_from_f64(alpha)),
                     ))
                 } else {
                     StyleColor::from_css(CssColor::new(
@@ -949,7 +949,8 @@ fn srgb_f64_to_u8(rgb: [f64; 3], alpha: f64) -> Color {
             clamp_round(v.clamp(0.0, 1.0) * 255.0)
         }
     };
-    Color::rgba(chan(rgb[0]), chan(rgb[1]), chan(rgb[2]), chan(alpha))
+    let alpha = srgb_u8(f32_from_f64(alpha));
+    Color::rgba(chan(rgb[0]), chan(rgb[1]), chan(rgb[2]), alpha)
 }
 
 const fn percent_scales(space: ColorSpace) -> [f64; 3] {

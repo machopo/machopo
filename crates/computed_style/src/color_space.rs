@@ -274,6 +274,13 @@ pub struct CssColor {
 
 const _: () = assert!(std::mem::size_of::<CssColor>() == 20);
 
+/// One of the channels of an sRGB color, or its alpha, as a byte. Its product with
+/// 255 is an `f32`, as it is itself: an `f64`'s would tell that the `f32` nearest to
+/// 0.9 is a little less, and be rounded down where 0.9 of 255, 229.5, is rounded up.
+pub fn srgb_u8(value: f32) -> u8 {
+    clamp_round(value.clamp(0.0, 1.0) * 255.0)
+}
+
 impl CssColor {
     /// Builds a normalized [`CssColor`], zeroing missing components, converting
     /// `NaN` and `-0.0` to `0.0`, and clamping alpha to `[0.0, 1.0]`.
@@ -482,12 +489,7 @@ impl CssColor {
             if srgb.is_missing(i) {
                 return 0;
             }
-            let v = srgb.components[i];
-            if v.is_nan() {
-                0
-            } else {
-                clamp_round(f64::from(v.clamp(0.0, 1.0)) * 255.0)
-            }
+            srgb_u8(srgb.components[i])
         };
         Color::rgba(chan(0), chan(1), chan(2), chan(3))
     }
@@ -2277,6 +2279,9 @@ mod tests {
         assert!(srgb.components[0] > 1.0);
         assert!(srgb.components[1] < 0.0);
         assert_eq!(p3_red.to_srgb_u8(), Color::rgb(255, 0, 0));
+        // Halves go up, though the `f32`s nearest to these are a little less.
+        let halves = CssColor::new(ColorSpace::Srgb, [0.7, 0.9, 0.1, 0.9], 0);
+        assert_eq!(halves.to_srgb_u8(), Color::rgba(179, 230, 26, 230));
     }
 
     #[test]

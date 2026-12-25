@@ -56,7 +56,7 @@ pub use crate::color_space::{
     ExtendedColor, ExtendedCssColor, HueInterpolationMethod, MISSING_ALPHA, MISSING_C0, MISSING_C1,
     MISSING_C2, RelativeChannel, RelativeChannelExpr, RelativeColor, RelativeMathFn,
     RelativeRounding, StyleColor, fill_mix_weights, hsl_to_srgb, hwb_to_srgb, interpolate_hue,
-    missing_bit, normalize_hue,
+    missing_bit, normalize_hue, srgb_u8,
 };
 pub use crate::variables::{
     ComputedCustomValue, CustomTransformOp, StyleVariables, TransformFunctionKind,

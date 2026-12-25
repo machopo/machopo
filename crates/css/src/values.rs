@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use base::numerics::{clamp_floor, clamp_round};
-use computed_style::{LengthPercentage as ComputedLengthPercentage, StyleColor};
+use computed_style::{LengthPercentage as ComputedLengthPercentage, StyleColor, srgb_u8};
 use cssparser::{Parser, Token, match_ignore_ascii_case};
 
 use crate::calc::{Calc, Kind as CalcKind};
@@ -1808,7 +1808,7 @@ fn parse_simple_rgb_alpha(bytes: &[u8]) -> Option<u8> {
         });
     }
     let value = parse_simple_css_number(bytes)?;
-    Some(alpha(value))
+    Some(srgb_u8(value))
 }
 
 /// Parses legacy comma-separated `rgb(r, g, b[, a])` / `rgba(r, g, b[, a])`
@@ -1839,7 +1839,7 @@ pub fn parse_simple_color(text: &str) -> Option<SpecifiedColor> {
     let &first = bytes.first()?;
     if first == b'#' {
         let (r, g, b, a) = cssparser::color::parse_hash_color(&bytes[1..]).ok()?;
-        return Some(SpecifiedColor::Rgba(Color::rgba(r, g, b, alpha(a))));
+        return Some(SpecifiedColor::Rgba(Color::rgba(r, g, b, srgb_u8(a))));
     }
     if matches!(first, b'r' | b'R')
         && let Some(without_close) = bytes.strip_suffix(b")")
@@ -1895,7 +1895,7 @@ pub(crate) fn parse_color<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Spe
     match token {
         Token::Hash(ref hex) | Token::IDHash(ref hex) => {
             match cssparser::color::parse_hash_color(hex.as_bytes()) {
-                Ok((r, g, b, a)) => Ok(SpecifiedColor::Rgba(Color::rgba(r, g, b, alpha(a)))),
+                Ok((r, g, b, a)) => Ok(SpecifiedColor::Rgba(Color::rgba(r, g, b, srgb_u8(a)))),
                 Err(()) => invalid(),
             }
         }
@@ -1983,10 +1983,6 @@ pub fn parse_legacy_color(value: &str) -> Option<Color> {
         component(parts[1]),
         component(parts[2]),
     ))
-}
-
-fn alpha(a: f32) -> u8 {
-    clamp_round(a.clamp(0.0, 1.0) * 255.0)
 }
 
 /// Writes a number as Chrome does (`String::Number`, like C's `%g`): six
@@ -2244,6 +2240,15 @@ mod tests {
             color("rgb(0 0 255 / 50%)"),
             Some(Color::rgba(0, 0, 255, 128))
         );
+        for (css, a) in [
+            ("rgba(0, 0, 255, 0.7)", 179),
+            ("rgb(0 0 255 / 0.9)", 230),
+            ("rgb(0 0 255 / calc(0.9))", 230),
+            ("hsl(240 100% 50% / 0.7)", 179),
+            ("hwb(240 0% 0% / 90%)", 230),
+        ] {
+            assert_eq!(color(css), Some(Color::rgba(0, 0, 255, a)), "{css}");
+        }
         assert_eq!(color("rgb(300, -5, 0)"), Some(Color::rgb(255, 0, 0)));
         assert_eq!(color("hsl(0, 0%, 0%)"), Some(Color::rgb(0, 0, 0)));
         for css in [
@@ -2371,6 +2376,8 @@ mod tests {
             "rgba(10, 20, 30, 2.5)",
             "rgba(10, 20, 30)",
             "rgb(10, 20, 30, 0.75)",
+            "rgba(10, 20, 30, 0.7)",
+            "rgba(10, 20, 30, 0.9)",
             "black",
             "ReBeCcApUrPlE",
             "lightgoldenrodyellow",
