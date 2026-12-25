@@ -1,6 +1,7 @@
 //! What an MP4 file says of its tracks (Chromium has FFmpeg's `mov.c`).
 
 use std::ops::Range;
+use std::time::Duration;
 
 use gfx::{Size, VideoRotation};
 use protocol::viz::is_video_size;
@@ -9,6 +10,7 @@ use crate::audio::AudioCodec;
 use crate::fields::Fields;
 use crate::mp4_box::{boxes, find};
 use crate::mp4_samples::{Defaults, SampleTable};
+use crate::packet_times::time_of;
 use crate::video::{VideoCodec, VideoConfig, color_space};
 use crate::{h264, vp9};
 
@@ -24,6 +26,9 @@ pub(crate) struct Description {
     /// Its sample rate and its channels. None if only the sound itself says so:
     /// of AAC, what is said may be of its lower half alone.
     pub(crate) form: Option<(u32, u8)>,
+    /// The same, as it is said in the same place of every codec, by who may not know
+    /// better.
+    pub(crate) said: (u32, u8),
     /// How many ticks at the start are only what the encoder needed, if nothing
     /// else says it.
     delay: u16,
@@ -64,16 +69,66 @@ pub(crate) struct Movie<'a> {
     /// How many ticks a second has where something isn't said by a track's own
     /// clock.
     timescale: u32,
+    /// How long all of it is, if that is said: one that is made while it is played
+    /// doesn't know it.
+    len: Option<u64>,
+}
+
+/// See [`Movie::in_fragments`].
+#[derive(Default)]
+pub(crate) struct InFragments {
+    pub(crate) sound: Option<(Track, Description)>,
+    pub(crate) pictures: Option<(Track, VideoConfig)>,
 }
 
 impl<'a> Movie<'a> {
     pub(crate) fn read(moov: &'a [u8]) -> Option<Self> {
         let (version, _, mut mvhd) = Fields::versioned(find(moov, &[b"mvhd"])?)?;
         mvhd.take(if version == 1 { 16 } else { 8 })?;
+        let timescale = mvhd.u32()?;
+        let unknown = if version == 1 {
+            u64::MAX
+        } else {
+            u32::MAX.into()
+        };
+        let len = mvhd.number(version == 1);
         Some(Self {
             moov,
-            timescale: mvhd.u32()?,
+            timescale,
+            len: len.filter(|len| ![0, unknown].contains(len)),
         })
+    }
+
+    /// How long what comes in fragments is, if that is said.
+    fn fragments_len(&self) -> Option<u64> {
+        let mehd = find(self.moov, &[b"mvex", b"mehd"])?;
+        let (version, _, mut fields) = Fields::versioned(mehd)?;
+        fields.number(version == 1).filter(|len| *len != 0)
+    }
+
+    /// How long all of it is, if it says so.
+    pub(crate) fn duration(&self) -> Option<Duration> {
+        let len = self.fragments_len().or(self.len)?;
+        (self.timescale != 0).then(|| time_of(len, self.timescale))
+    }
+
+    /// The first sound and the first pictures, where all is in fragments; none if any
+    /// of either isn't, or can't be played.
+    pub(crate) fn in_fragments(&self) -> Option<InFragments> {
+        // Not a few say a number that there isn't.
+        let entry = |track: &Track, trak| track.entry(trak).or_else(|| entries(trak)?.next());
+        let mut both = InFragments::default();
+        for (trak, track) in self.tracks(b"soun") {
+            track.fragments?;
+            let description = Description::read(entry(&track, trak)?)?;
+            both.sound.get_or_insert((track, description));
+        }
+        for (trak, track) in self.tracks(b"vide") {
+            track.fragments?;
+            let config = pictures(trak, entry(&track, trak)?)?;
+            both.pictures.get_or_insert((track, config));
+        }
+        Some(both)
     }
 
     /// The first sound that can be played.
@@ -133,18 +188,16 @@ impl<'a> Movie<'a> {
         mdhd.take(if version == 1 { 16 } else { 8 })?;
         let timescale = mdhd.u32().filter(|timescale| *timescale != 0)?;
 
-        let table = SampleTable::read(find(trak, &[b"mdia", b"minf", b"stbl"])?)?;
         let mvex = find(self.moov, &[b"mvex"]);
         let fragments = mvex.and_then(|mvex| Defaults::read(mvex, id));
+        // One of which all is in those may have nothing that says where the rest is.
+        let table = SampleTable::read(find(trak, &[b"mdia", b"minf", b"stbl"])?);
+        let table = table.or_else(|| fragments.map(|_| SampleTable::default()))?;
         let clocks = Clocks {
             movie: self.timescale,
             timescale,
         };
-        let len = find(self.moov, &[b"mvex", b"mehd"]).and_then(|mehd| {
-            let (version, _, mut fields) = Fields::versioned(mehd)?;
-            let len = fields.number(version == 1).filter(|len| *len != 0)?;
-            Some(clocks.ticks(len))
-        });
+        let len = self.fragments_len().map(|len| clocks.ticks(len));
         let (end, least_offset) = if kind == b"vide" {
             table.shown()
         } else {
@@ -202,12 +255,28 @@ impl Track {
     fn entry<'a>(&self, trak: &'a [u8]) -> Option<([u8; 4], &'a [u8])> {
         let others = self.fragments.map(|defaults| defaults.description);
         let number = self.table.description().or(others)?;
-        let stsd = find(trak, &[b"mdia", b"minf", b"stbl", b"stsd"])?;
-        let (_, _, mut entries) = Fields::versioned(stsd)?;
-        entries.u32()?;
         let number = usize::try_from(number.checked_sub(1)?).ok()?;
-        boxes(entries.0).nth(number)
+        entries(trak)?.nth(number)
     }
+
+    /// How much later than its samples say they are played, if all that its edits do
+    /// is to say so: they are what its first one says of its start.
+    pub(crate) fn offset(&self) -> i64 {
+        let ticks = |ticks| i64::try_from(ticks).unwrap_or(i64::MAX);
+        let edit = self.edits.first();
+        edit.map_or(0, |edit| {
+            ticks(edit.at).saturating_sub(ticks(edit.media.start))
+        })
+    }
+}
+
+/// All that `trak` has to say of how samples are described, one of which goes for
+/// each.
+fn entries(trak: &[u8]) -> Option<impl Iterator<Item = ([u8; 4], &[u8])>> {
+    let stsd = find(trak, &[b"mdia", b"minf", b"stbl", b"stsd"])?;
+    let (_, _, mut entries) = Fields::versioned(stsd)?;
+    entries.u32()?;
+    Some(boxes(entries.0))
 }
 
 #[derive(Clone, Copy)]
@@ -378,6 +447,16 @@ impl Description {
         // What is the same for all sound: how many channels it has, and its
         // rate, which what follows says better.
         let inner = entry.get(28..)?;
+        let mut description = Self::of_codec(kind, inner)?;
+        let mut fields = Fields(entry.get(16..)?);
+        let channels = fields.u16()?;
+        fields.take(6)?;
+        let rate = fields.u32()? >> 16;
+        description.said = (rate, u8::try_from(channels).unwrap_or(0));
+        Some(description)
+    }
+
+    fn of_codec(kind: [u8; 4], inner: &[u8]) -> Option<Self> {
         match &kind {
             b"mp4a" => Self::mpeg(find(inner, &[b"esds"])?),
             b".mp3" => Some(Self::known_by_its_sound(AudioCodec::Mp3, &[])),
@@ -392,6 +471,7 @@ impl Description {
             codec,
             extra_data: extra_data.into(),
             form: None,
+            said: (0, 0),
             delay: 0,
         }
     }
@@ -448,6 +528,7 @@ impl Description {
             codec: AudioCodec::Opus,
             extra_data: header.into(),
             form: Some((48_000, channels)),
+            said: (0, 0),
             delay,
         })
     }
@@ -465,6 +546,7 @@ impl Description {
             codec: AudioCodec::Flac,
             extra_data: info.into(),
             form: Some((numbers >> 12, channels)),
+            said: (0, 0),
             delay: 0,
         })
     }

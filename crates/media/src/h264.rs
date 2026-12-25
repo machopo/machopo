@@ -99,6 +99,63 @@ pub(crate) fn is_referred_to(record: &[u8], packet: &[u8]) -> bool {
     true
 }
 
+/// Whether a decoder can start with `packet`, as that says itself; none if it has
+/// no picture. It is one before which all is forgotten, or from which on all is as
+/// it should be: some encoders have only such, so that the pictures that are shown
+/// just before it may be made from it.
+pub(crate) fn is_key(record: &[u8], packet: &[u8]) -> Option<bool> {
+    let mut recovers = false;
+    for unit in units(packet, length_bytes(record)) {
+        let (head, rest) = unit.split_first().unwrap_or((&0, &[]));
+        match head & 0x1f {
+            1 => return Some(recovers),
+            5 => return Some(true),
+            6 => recovers |= says_it_recovers(rest),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether one of `messages` (`sei_message`) is that all is as it should be from
+/// this picture on (`recovery_point`).
+fn says_it_recovers(messages: &[u8]) -> bool {
+    // After two 0s there is a 3 that isn't of them: so nothing in a unit looks like
+    // the start of one.
+    let mut zeros = 0_u8;
+    let mut bytes = messages.iter().copied().filter(|byte| {
+        let is_of_them = zeros < 2 || *byte != 3;
+        zeros = if *byte == 0 {
+            zeros.saturating_add(1)
+        } else {
+            0
+        };
+        is_of_them
+    });
+    while let (Some(kind), Some(len)) = (sei_number(&mut bytes), sei_number(&mut bytes)) {
+        if kind == 6 {
+            // How many pictures it takes until then: a 1 first is none.
+            return bytes.next().is_some_and(|byte| byte & 0x80 != 0);
+        }
+        if let Some(last) = len.checked_sub(1) {
+            bytes.nth(last);
+        }
+    }
+    false
+}
+
+/// One written as many 255s as go into it, and what is left.
+fn sei_number(bytes: &mut impl Iterator<Item = u8>) -> Option<usize> {
+    let mut number = 0_usize;
+    loop {
+        let byte = bytes.next()?;
+        number = number.saturating_add(byte.into());
+        if byte != u8::MAX {
+            return Some(number);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,5 +352,68 @@ mod tests {
         assert!(!is_referred_to(&[], &[0, 0, 0, 2, 0x01, 9]));
         let long = [&[0, 0, 1, 1, 0x61][..], &[9; 256]].concat();
         assert!(is_referred_to(&[], &long));
+    }
+
+    /// Units with lengths of 4 bytes.
+    fn packet(units: &[&[u8]]) -> Vec<u8> {
+        let unit = |unit: &&[u8]| [&(unit.len() as u32).to_be_bytes(), *unit].concat();
+        units.iter().flat_map(unit).collect()
+    }
+
+    #[test]
+    fn whether_a_decoder_can_start_with_a_picture_shows_in_it() {
+        let long = [&[0x06, 5, 0xff, 1][..], &[9; 256], &[6, 1, 0x80, 0x80]].concat();
+        for (units, is) in [
+            (&[&[0x65, 9][..]][..], Some(true)),
+            (&[&[0x41, 9]], Some(false)),
+            (&[&[0x01, 9]], Some(false)),
+            // What is before it doesn't matter, nor what is after its first slice.
+            (
+                &[&[0x09, 0x10], &[0x67, 100], &[0x68, 9], &[0x65, 9]],
+                Some(true),
+            ),
+            (&[&[0x67, 100], &[0x68, 9], &[0x41, 9]], Some(false)),
+            (&[&[0x41, 9], &[0x65, 9]], Some(false)),
+            (&[&[], &[0x65, 9]], Some(true)),
+            // It says that all is right from it on.
+            (&[&[0x06, 6, 1, 0xc4, 0x80], &[0x41, 9]], Some(true)),
+            (
+                &[&[0x06, 6, 1, 0x80, 0x80], &[0x06, 1, 1, 9], &[0x41, 9]],
+                Some(true),
+            ),
+            // From a later one on.
+            (&[&[0x06, 6, 1, 0x44, 0x80], &[0x41, 9]], Some(false)),
+            // Others are said before that, one with nothing, and a long one.
+            (
+                &[&[0x06, 1, 2, 9, 9, 2, 0, 6, 1, 0x84, 0x80], &[0x41, 9]],
+                Some(true),
+            ),
+            (&[&long, &[0x41, 9]], Some(true)),
+            // Of which one has 0s, and what is written between those.
+            (
+                &[&[0x06, 1, 3, 0, 0, 3, 1, 6, 1, 0x84, 0x80], &[0x41, 9]],
+                Some(true),
+            ),
+            (
+                &[&[0x06, 1, 4, 0, 3, 0, 3, 6, 1, 0x84, 0x80], &[0x41, 9]],
+                Some(true),
+            ),
+            // Another message, of another kind that has it in its number, or in it.
+            (&[&[0x06, 5, 1, 0x84, 0x80], &[0x41, 9]], Some(false)),
+            (&[&[0x06, 0xff, 6, 1, 0x84, 0x80], &[0x41, 9]], Some(false)),
+            (&[&[0x06, 5, 3, 6, 1, 0x84, 0x80], &[0x41, 9]], Some(false)),
+            // It breaks off.
+            (&[&[0x06], &[0x41, 9]], Some(false)),
+            (&[&[0x06, 6], &[0x41, 9]], Some(false)),
+            (&[&[0x06, 6, 1], &[0x41, 9]], Some(false)),
+            (&[&[0x06, 0xff, 0xff], &[0x41, 9]], Some(false)),
+            // There is no picture.
+            (&[&[0x06, 6, 1, 0x84, 0x80]], None),
+            (&[], None),
+        ] {
+            let record = [1, 100, 0, 12, 0xff];
+            assert_eq!(is_key(&record, &packet(units)), is, "{units:?}");
+        }
+        assert_eq!(is_key(&[1, 100, 0, 12, 0xfc], &[2, 0x65, 9]), Some(true));
     }
 }

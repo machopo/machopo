@@ -150,8 +150,14 @@ impl Sizes {
     }
 }
 
+impl Default for Sizes {
+    fn default() -> Self {
+        Self::Same { size: 0, count: 0 }
+    }
+}
+
 /// The index of a file that has one for all of it: `stbl`.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct SampleTable {
     /// `stts`: how many samples there are that play for how long each.
     times: Table<2>,
@@ -453,6 +459,22 @@ impl Fragment {
             }
         }
         fragment
+    }
+
+    /// The same, of what a page gives; none if anything is wrong. That may be from
+    /// anywhere. So it has to say when it starts, and where its samples are after
+    /// itself.
+    pub(crate) fn pushed(moof: &[u8], place: u64, track: u32, defaults: Defaults) -> Option<Self> {
+        let mut fragment = Self::default();
+        for (_, traf) in boxes(moof).filter(|(kind, _)| kind == b"traf") {
+            let (_, flags, _) = Fields::versioned(find(traf, &[b"tfhd"])?)?;
+            if flags & 0x1 != 0 {
+                return None;
+            }
+            find(traf, &[b"tfdt"])?;
+            fragment.add(traf, place, track, defaults)?;
+        }
+        Some(fragment)
     }
 
     /// When the samples of `track` start that `moof` is the index of, if there

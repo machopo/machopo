@@ -31,6 +31,7 @@
     )
 )]
 
+mod aac;
 mod adts;
 mod audio;
 mod audio_clock;
@@ -54,6 +55,11 @@ mod mp3_frame;
 mod mp4_box;
 mod mp4_demuxer;
 mod mp4_samples;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "what plays it comes with the next steps")
+)]
+mod mp4_stream_parser;
 mod mp4_track;
 mod mp4_walk;
 mod mpeg_audio_demuxer;
@@ -62,6 +68,7 @@ mod opus;
 mod packet_times;
 mod places;
 mod player;
+mod stream_parser;
 mod symphonia_decoder;
 mod symphonia_demuxer;
 mod track_reader;

@@ -1,10 +1,11 @@
 //! AAC, whose header may say of it only half of what it is.
 
 use std::f32::consts::TAU;
+use std::sync::Arc;
 
-use media::{AudioCodec, Error, Jumps};
+use media::{AudioCodec, AudioConfig, Error, Jumps};
 
-use crate::files::{self, Decoded, File, Seeking, data, decode};
+use crate::files::{self, Decoded, File, Seeking, Sound, data, decode, open_sound};
 use crate::mp4::{Index, Mp4, counting, entry, esds, jumps};
 
 fn whole(bytes: Vec<u8>) -> Decoded {
@@ -121,6 +122,36 @@ fn it_is_what_shows_as_it_is_decoded() {
         for (sample, was) in decoded.samples.iter().zip(&expected) {
             assert!((sample - was).abs() < 0.0001, "{what}: {sample} for {was}");
         }
+    }
+}
+
+/// There may be two channels made from one, which only shows as it is decoded. If
+/// there aren't, both are that one.
+#[test]
+fn one_channel_may_be_taken_for_two() {
+    for (name, frames) in [("chirp.m4a", 110_250), ("mono.mp3", 17_640)] {
+        let mut demuxer = open_sound(Arc::new(jumps(data(name)))).unwrap();
+        let config = demuxer.sound().config.clone();
+        assert_eq!(config.channels, 1);
+        let packets: Vec<_> = std::iter::from_fn(|| demuxer.next_sound().unwrap()).collect();
+        let decoded = |channels| {
+            let config = config.clone();
+            let mut decoder = media::audio_decoder(&AudioConfig { channels, ..config }).unwrap();
+            let (mut starts, mut samples) = (Vec::new(), Vec::new());
+            for packet in &packets {
+                decoder.send(packet)?;
+                while let Some(buffer) = decoder.receive()? {
+                    starts.push(buffer.start);
+                    samples.extend(buffer.samples);
+                }
+            }
+            Ok((starts, samples))
+        };
+        let (one, two) = (decoded(1).unwrap(), decoded(2).unwrap());
+        assert!(one.0 == two.0 && one.1.len() == frames, "{name}");
+        let twice = one.1.iter().flat_map(|sample| [sample; 2]);
+        assert!(two.1.iter().eq(twice), "{name}");
+        assert_eq!(decoded(3), Err(Error::Malformed), "{name}");
     }
 }
 

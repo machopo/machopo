@@ -82,7 +82,7 @@ machopo 的使用者看到的：串流網站播得了，換畫質時不中斷，
 1. `video.src` 是 `MediaSource` 的網址：不發請求，直接建 player，`MediaSource` 變成 `open`，發 `sourceopen`。CSP 的 `media-src blob:` 照樣檢查。
 2. `addSourceBuffer(type)`：播得了的才有，標準和 `canPlayType()` 是同一張表。
 3. `appendBuffer(data)`：當場檢查狀態、騰出空間、把資料複製走，然後回來；發 `updatestart`。
-4. 拆：設定（`moov`、`Tracks`）變成軌的設定，`moof` 加 `mdat`、`Cluster` 變成一張一張。切在哪個位元組都要接得下去。
+4. 拆：設定（`moov`、`Tracks`）變成軌的設定，`moof` 加 `mdat`、`Cluster` 變成一張一張。切在哪個位元組都要接得下去。H.264 能不能從這一張解起，看它自己說的（IDR、recovery point），不看檔案說的：有的檔案說每一張都是（Chromium、Firefox 也這樣）。
 5. 每一張照規範算出時間（`timestampOffset`、`mode`、append window），插進那條軌；時間重疊的舊資料拿掉，靠它解的也一起拿掉。
 6. 發 `update`、`updateend`。每個 `SourceBuffer` 都有設定之後，元素 `loadedmetadata`。
 7. player 的 `Media` thread 從軌裡拿，和檔案一樣解碼、對時、交給 Viz。拿到缺口就等，`readyState` 降下來，發 `waiting`。

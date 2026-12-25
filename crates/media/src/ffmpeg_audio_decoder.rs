@@ -50,7 +50,12 @@ impl FfmpegAudioDecoder {
     /// `frame`, which came for `packet`, without the frames that aren't played.
     fn played(&mut self, frame: &AudioFrame, packet: &AudioPacket) -> Result<(), Error> {
         let count = usize::from(self.config.channels);
-        if frame.channels() != count || frame.sample_rate() != self.config.sample_rate {
+        // Of AAC it may only be known that there are two if one has what they are made
+        // from. If it doesn't, both are that one.
+        let is_one_for_both = frame.channels() == 1 && count == 2;
+        if frame.channels() != count && !is_one_for_both
+            || frame.sample_rate() != self.config.sample_rate
+        {
             return Err(Error::Malformed);
         }
         let short = |frames: usize| u32::try_from(frames).unwrap_or(u32::MAX);
@@ -77,6 +82,7 @@ impl FfmpegAudioDecoder {
 
         let mut samples = Vec::with_capacity(played.len().saturating_mul(count));
         let channels: Vec<_> = (0..count)
+            .map(|channel| if is_one_for_both { 0 } else { channel })
             .filter_map(|channel| frame.samples(channel)?.get(played.clone()))
             .collect();
         for at in 0..played.len() {

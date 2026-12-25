@@ -17,10 +17,10 @@ pub(crate) struct BoxHeader {
 
 impl BoxHeader {
     /// The longest one.
-    const LEN: usize = 16;
+    pub(crate) const LEN: usize = 16;
 
     /// Of the box that starts at `position`, with `data`.
-    fn parse(data: &[u8], position: u64) -> Option<Self> {
+    pub(crate) fn parse(data: &[u8], position: u64) -> Option<Self> {
         let mut fields = Fields(data);
         let short = fields.u32()?;
         let kind = fields.array()?;

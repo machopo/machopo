@@ -84,11 +84,19 @@ impl SymphoniaDecoder {
         if decoded.is_empty() {
             return Ok(());
         }
-        if decoded.num_planes() != channels || decoded.spec().rate() != self.sample_rate {
+        // An MP4 file may say of MP3 that it has two channels, whatever it has: both
+        // are the one that there is, then.
+        let is_one_for_both = decoded.num_planes() == 1 && channels == 2;
+        if decoded.num_planes() != channels && !is_one_for_both
+            || decoded.spec().rate() != self.sample_rate
+        {
             return Err(Error::Malformed);
         }
         let mut samples = Vec::new();
         decoded.copy_to_vec_interleaved::<f32>(&mut samples);
+        if is_one_for_both {
+            samples = samples.into_iter().flat_map(|sample| [sample; 2]).collect();
+        }
         let skipped = |frames: u32| {
             usize::try_from(frames)
                 .unwrap_or(usize::MAX)
