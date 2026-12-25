@@ -414,26 +414,40 @@ fn document_boxes<'gc>(dom: Reader<'_, 'gc>, document: NodeRef<'gc>) -> Document
         .flatten()
         .filter_map(style)
         .any(|style| applies_any_containment(&style));
+    // The page around an element that fills the screen is under it: the user
+    // neither scrolls it nor sees its scrollbar. Whose `overflow` went to
+    // the viewport stays, so that the page is where it was afterwards
+    // (Gecko's `UpdateViewportScrollStylesOverride`; Blink's
+    // `:root:-webkit-full-screen-ancestor { overflow: hidden !important }`
+    // makes such a `<body>` a scroll container, back at its top).
+    let on_top = cx.fullscreen_element(document).map(|on_top| dom.id(on_top));
+    let fills_screen = |element: Option<NodeRef<'gc>>| {
+        on_top.is_some() && on_top == element.map(|element| dom.id(element))
+    };
+    let is_covered = on_top.is_some() && !fills_screen(root);
     let source = match root.and_then(style) {
         Some(style) if style.clips_overflow() || contained => root,
+        // It is a box of its own then, and scrolls what is in it.
+        _ if fills_screen(body) => root,
         _ => body,
     };
     DocumentBoxes {
         root: root.map(|root| dom.id(root)),
         body: body.map(|body| dom.id(body)),
         propagated: source.map(|source| dom.id(source)),
-        // `clip` on the viewport is `hidden` (css-overflow 3,
-        // "overflow viewport propagation").
-        viewport_overflow: source.and_then(style).map_or(
-            (Overflow::Visible, Overflow::Visible),
-            |style| {
+        viewport_overflow: match source.and_then(style) {
+            _ if is_covered => (Overflow::Hidden, Overflow::Hidden),
+            Some(style) => {
+                // `clip` on the viewport is `hidden` (css-overflow 3,
+                // "overflow viewport propagation").
                 let viewport = |axis| match axis {
                     Overflow::Clip => Overflow::Hidden,
                     axis => axis,
                 };
                 (viewport(style.overflow_x), viewport(style.overflow_y))
-            },
-        ),
+            }
+            None => (Overflow::Visible, Overflow::Visible),
+        },
         viewport_direction: root
             .and_then(style)
             .map_or(Default::default(), |style| style.rare_inherited.direction),

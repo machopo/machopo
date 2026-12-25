@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use computed_style::PseudoId;
+use computed_style::{Overflow, PseudoId};
 use dom::{Cx, NodeRef};
 use gfx::SizeF;
 use layout::{BoxFragment, BoxTreeUpdate};
@@ -923,6 +923,72 @@ fn what_the_whole_tree_depends_on_builds_everything() {
         let (html, b) = (find(cx, document, "html"), find(cx, document, "b"));
         cx.pre_insert(html, body, Some(b)).unwrap();
     })));
+}
+
+/// The page around what fills the screen isn't the user's to scroll; the page
+/// itself that does is.
+#[test]
+fn the_page_under_what_fills_the_screen_does_not_scroll() {
+    let mut page =
+        Page::new("<html id=html style='overflow-y: scroll'><body><p id=p>Text</p></body></html>");
+    let (scrolls, stays) = (
+        (Overflow::Auto, Overflow::Scroll),
+        (Overflow::Hidden, Overflow::Hidden),
+    );
+    assert_eq!(page.tree.viewport_overflow(), scrolls);
+    for (id, enters, overflow) in [
+        ("p", true, stays),
+        ("p", false, scrolls),
+        ("html", true, scrolls),
+        ("p", true, stays),
+        ("p", false, scrolls),
+        ("html", false, scrolls),
+    ] {
+        page.change(|cx, document| {
+            let element = find(cx, document, id);
+            if enters {
+                cx.enter_fullscreen_element(document, element);
+            } else {
+                cx.exit_fullscreen_element(document, element);
+            }
+        });
+        assert_eq!(page.tree.viewport_overflow(), overflow, "{id} {enters}");
+    }
+    page.change(|cx, document| {
+        cx.add_to_top_layer(document, find(cx, document, "p"));
+    });
+    assert_eq!(page.tree.viewport_overflow(), scrolls);
+}
+
+/// `<body>`'s `overflow` is the viewport's, also while something else fills
+/// the screen, but its own while it does that itself.
+#[test]
+fn a_body_that_fills_the_screen_scrolls_what_is_in_it() {
+    let mut page = Page::new(
+        "<body id=b style='overflow: auto'><p id=p style='height: 3000px'>Text</p></body>",
+    );
+    let scrolls = |page: &Page| {
+        fragments(&page.view(), page)["b"]
+            .style
+            .is_scroll_container()
+    };
+    assert!(!scrolls(&page));
+    for (id, enters, itself) in [
+        ("p", true, false),
+        ("p", false, false),
+        ("b", true, true),
+        ("b", false, false),
+    ] {
+        page.change(|cx, document| {
+            let element = find(cx, document, id);
+            if enters {
+                cx.enter_fullscreen_element(document, element);
+            } else {
+                cx.exit_fullscreen_element(document, element);
+            }
+        });
+        assert_eq!(scrolls(&page), itself, "{id} {enters}");
+    }
 }
 
 #[test]
