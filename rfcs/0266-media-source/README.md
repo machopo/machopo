@@ -1,7 +1,7 @@
 # RFC 0266：Media Source Extensions（MSE）
 
 - 開始日期：2026-12-25
-- 狀態：📝 草稿（已決定的事項第 1 條）
+- 狀態：📝 草稿（已決定的事項第 1 到 3 條）
 - 細節：`details.md`
 
 ## 摘要
@@ -151,15 +151,20 @@ machopo 的使用者看到的：串流網站播得了，換畫質時不中斷，
    - 不選連 worker 一起做（Chromium、Safari）：頁面忙的時候照樣能繼續餵，但是要處理跨 thread 的問題，Chromium 為它多寫了約 1,000 行，查過的播放器裡只有 YouTube 可能會用。之後要加時，拆資料的那一半可以直接用。
    - 不選只做 MP4：最快做完，但是 YouTube 的 VP9 是 WebM，只剩最高 1080p 的 H.264，之後還要再開一份。
 
+第 1 段（2026-12-25 確認）：
+
+2. **在 main thread 拆，一次一小塊**（約 1 MB，塊和塊之間讓頁面做別的事；Chromium 也是，一塊 128 KiB）。
+   - 為什麼：4K60 餵 5 秒，拆約 1 ms，最慢的核心約 3 ms，比 `appendBuffer()` 一定要在 main thread 做的那一次複製還便宜（`details.md` 的「拆一段要多久」）。`abort()`、`remove()`、讀 `buffered` 時拆到哪裡都是確定的，不多一條 thread。
+   - 不選另一條 thread（Firefox、macOS 和 iOS 的 Safari）：省不到一半，`abort()` 要先等那條 thread 停好，每次餵都要來回傳訊息；頁面忙的時候也不會比較快，`updateend` 還是要回 main thread 發。
+3. **每一張壓縮的資料各自一塊記憶體**，不共用整段的（Chromium 也是）：多的那次複製已經算在上面的時間裡，而且丟掉哪一張就馬上還哪一張的。
+
 ## 待決定
 
 每一段開始時只定那一段的。括號裡是 2026-12-25 的看法。
 
 第 1 段：
 
-- 在哪條 thread 拆：main thread 上一小塊一小塊（Chromium，一次 128 KiB），或在別的 thread（Firefox）。先量一段 4K 要多久再定。
 - player 怎麼同時接受檔案和推進來的（把檔案的事移到 `Demuxer` 的後面）。
-- 壓縮的資料怎麼放：每一張各自一塊，或整段共用一塊（共用，少一次複製；丟掉一部分時記憶體要等整段都不用才還）。
 
 第 2 段：
 
