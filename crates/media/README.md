@@ -221,7 +221,7 @@ decoder.finish();                                          // 沒有下一包了
 
 在 `mime`，和 Chromium 的 `media::MimeUtil` 一樣。H.264 的 `codecs` 寫著 profile、限制和 level（`avc1.640028`），由 `h264::can_play` 看：Chrome 解得了的裡面，10 bit、4:2:2、4:4:4 的這裡解不了，回答空字串。VP9 的寫著 profile、level 和位元數（`vp09.00.10.08`），由 `vp9::can_play` 看，只有 profile 0 播得了；`vp9` 這種舊的寫法只有 `video/webm` 認得。VP8 和 AV1 是空字串。加一種格式時，`Cargo.toml` 的 `symphonia` 的 feature、`AudioCodec`、這張表和測試一起改。
 
-`mime::can_be_pushed` 是一段一段給時的（`MediaSource.isTypeSupported()`）：一定要說 `codecs`，每一個都要播得了；現在只有 MP4。MP4 裡的 MP3 收，Chromium 不收：瀏覽器不收 `audio/mpeg` 時，hls.js 就是這樣包的。
+`mime::can_be_pushed` 是一段一段給時的（`MediaSource.isTypeSupported()`）：一定要說 `codecs`，每一個都要播得了；只有 MP4 和 WebM。MP4 裡的 MP3 收，Chromium 不收：瀏覽器不收 `audio/mpeg` 時，hls.js 就是這樣包的。
 
 ## 測試
 

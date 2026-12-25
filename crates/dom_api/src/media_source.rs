@@ -185,6 +185,32 @@ pub(crate) fn end_of_stream<'gc>(
     Ok(())
 }
 
+/// Though one of its buffers is `updating`: the standard doesn't ask any more.
+pub(crate) fn set_live_seekable_range<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, EventTargetImpl>,
+    start: f64,
+    end: f64,
+) -> Result<(), ApiError> {
+    check_open(cx, this)?;
+    if start < 0.0 || start > end {
+        return Err(ApiError::type_error(format!(
+            "The start value provided ({start}) is outside the range [0, {end}]."
+        )));
+    }
+    cx.set_live_seekable_range(this, Some((start, end)));
+    Ok(())
+}
+
+pub(crate) fn clear_live_seekable_range<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, EventTargetImpl>,
+) -> Result<(), ApiError> {
+    check_open(cx, this)?;
+    cx.set_live_seekable_range(this, None);
+    Ok(())
+}
+
 // --- SourceBufferList -------------------------------------------------------------------
 
 pub(crate) fn list_length<'gc>(

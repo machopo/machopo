@@ -38,6 +38,10 @@ impl MediaPlayerSource for Given {
         self.0.duration.set(duration);
         true
     }
+    fn set_live_seekable_range(&self, range: Option<(f64, f64)>) {
+        let (start, end) = range.unwrap_or_default();
+        self.0.duration.set(end - start);
+    }
     fn end_of_stream(&self) {
         self.0.is_over.set(true);
     }
@@ -269,8 +273,17 @@ fn members() {
     assert_eq!(page.run(0.0), UPDATED);
     method(&mut page, &buffer, "abort", &[]).unwrap();
 
+    let range = [Arg::Number(2.0), Arg::Number(3.0)];
+    method(&mut page, &source, "setLiveSeekableRange", &range).unwrap();
+    assert_eq!(number(&mut page, &source, "duration"), 1.0);
+    let range = [Arg::Number(2.0), Arg::Number(1.0)];
+    assert!(method(&mut page, &source, "setLiveSeekableRange", &range).is_err());
+    method(&mut page, &source, "clearLiveSeekableRange", &[]).unwrap();
+    assert_eq!(number(&mut page, &source, "duration"), 0.0);
+
     method(&mut page, &source, "endOfStream", &[]).unwrap();
     assert_eq!(string(&mut page, &source, "readyState"), "ended");
+    assert!(method(&mut page, &source, "clearLiveSeekableRange", &[]).is_err());
     assert_eq!(page.run(0.0), ["sourceended at #target"]);
     let gone = [Arg::Object(buffer.1.clone())];
     method(&mut page, &source, "removeSourceBuffer", &gone).unwrap();

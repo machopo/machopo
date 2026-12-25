@@ -4069,8 +4069,10 @@ crate::declare! {
         attribute onsourceclose: EventHandler, get = handlers::port_handler::<{ event_type::SOURCECLOSE }>, set = handlers::set_port_handler::<_, { event_type::SOURCECLOSE }>;
         attribute readyState: DomString, get = media_source::ready_state;
         method addSourceBuffer(r#type: DomString) -> SourceBuffer = media_source::add_source_buffer;
+        method clearLiveSeekableRange() = media_source::clear_live_seekable_range;
         method endOfStream(error?: OptionalString) = media_source::end_of_stream;
         method removeSourceBuffer(sourceBuffer: SourceBuffer) = media_source::remove_source_buffer;
+        method setLiveSeekableRange(start: f64, end: f64) = media_source::set_live_seekable_range;
         #[static_method]
         method isTypeSupported(r#type: DomString) -> bool = media_source::is_type_supported;
     }

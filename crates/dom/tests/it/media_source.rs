@@ -49,6 +49,7 @@ impl MediaPlayerSource for One {
     fn set_duration(&self, _: f64) -> bool {
         true
     }
+    fn set_live_seekable_range(&self, _: Option<(f64, f64)>) {}
     fn end_of_stream(&self) {}
     fn reopen(&self) {}
 }

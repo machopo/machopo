@@ -1505,9 +1505,14 @@ fn the_position_set_before_it_is_known_what_the_file_has() {
             cx.set_media_current_time(element, set);
             assert_eq!(cx.media_current_time(element), set);
             assert!(!cx.media_seeking(element));
-            assert!(cx.media_seekable(element).is_empty());
+            // Its player says that, as of what a page gives.
+            assert_eq!(cx.media_seekable(element), [(0.0, 4.0)]);
         });
-        log(&told);
+        let asked = log(&told);
+        assert!(
+            !asked.iter().any(|one| one.starts_with("seek")),
+            "{asked:?}"
+        );
         page.tell(
             player,
             MediaPlayerEvent::Metadata {

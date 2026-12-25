@@ -22,6 +22,7 @@ use crate::mp4_fragments::indexed;
 use crate::mp4_pictures::{KIND, Kind as Form, Movie};
 use crate::player::{long_ago, playing};
 use crate::player_video::{Cinema, Device, FRAMES, LONG, Parts, hardware, times};
+use crate::screen::Shown;
 use crate::speaker::{Call, Sinks, Speaker, client};
 use crate::video_decoder::{content, expected, expected_of_vp9, pictures};
 
@@ -247,6 +248,70 @@ fn it_goes_on_once_there_is_more() {
     cinema.told.until(Ready::Enough);
     cinema.catches_up(FRAMES * 36);
     plays_out(&mut cinema, FRAMES * 99);
+}
+
+/// A page gives it as it is made, by a clock that began long ago, and takes out what was
+/// played.
+#[test]
+fn it_goes_on_for_ever() {
+    const BEGAN: f64 = 1_798_243_200.0;
+    let (chunks, mut buffer, mut cinema) = cinema(99, 9);
+    assert!(chunks.set_duration(f64::INFINITY));
+    buffer.state.set_timestamp_offset(BEGAN);
+    let began = Duration::from_secs_f64(BEGAN);
+    let movie = cinema.times.iter().map(|time| began + *time);
+    let movie: Vec<_> = movie.collect();
+    // The next ones are ready, too: its decoder keeps up.
+    let sees = |cinema: &Cinema, picture: usize| {
+        let ready = movie.len().min(picture + 4) - picture;
+        let is_it = |shown: &[Shown]| shown[0].0.time == movie[picture] && shown.len() == ready;
+        cinema.screen.until(is_it);
+    };
+    buffer.give(0..2);
+    cinema.player.loaded();
+    cinema.told.until_known();
+    // It would wait where nothing is.
+    assert_eq!(cinema.player.seek(BEGAN), 1);
+    cinema.sought(1);
+    cinema.screen.until_seen(movie[0]);
+    cinema.player.play();
+    // In the middle a sink begins as if it was flushed.
+    cinema.is_from(1, 0);
+    // Seconds are only so exact: a picture may be due a little later than its first frame.
+    assert_eq!(gives(&mut cinema, 100), Rendered::All);
+    for at in 2..12 {
+        for picture in (at - 2) * 9..(at - 1) * 9 {
+            assert_eq!(gives(&mut cinema, FRAMES), Rendered::All);
+            cinema.is_heard();
+            sees(&cinema, picture + 1);
+        }
+        let now = cinema.player.position(TimeTicks::now());
+        let expected = BEGAN + ((at - 1) * 9) as f64 / 25.0;
+        assert!((now - expected).abs() < 0.01, "{now} {expected}");
+        buffer.state.remove(0.0, now - 0.4);
+        if at < 11 {
+            buffer.give(at..at + 1);
+        }
+        cinema.player.loaded();
+        let [(first, last)] = chunks.buffered()[..] else {
+            panic!("{:?}", chunks.buffered());
+        };
+        assert!(
+            first > now - 0.8 && last < now + 0.8,
+            "{first} {now} {last}"
+        );
+    }
+    assert_eq!(chunks.duration(), f64::INFINITY);
+    chunks.end_of_stream();
+    cinema.player.loaded();
+    for picture in 91..99 {
+        assert_eq!(gives(&mut cinema, FRAMES), Rendered::All);
+        cinema.is_heard();
+        sees(&cinema, picture);
+    }
+    assert_eq!(gives(&mut cinema, FRAMES), Rendered::Last);
+    assert_eq!(cinema.at(), FRAMES * 99);
+    assert_eq!(cinema.screen.seen(), movie);
 }
 
 /// The first fragment has the pictures 0, 1, 2 and 4: the next one is made from the last

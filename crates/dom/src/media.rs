@@ -93,7 +93,8 @@ pub trait MediaPlayer {
     fn seek(&self, to: f64);
     /// Where it is, in seconds.
     fn position(&self) -> f64;
-    /// Where it can be sent, in seconds: from and to; none if it can't.
+    /// Where it can be sent, in seconds: from and to; none if it can't, as while nothing is
+    /// known of what it plays.
     fn seekable(&self) -> Option<(f64, f64)>;
     /// Which parts are there, in seconds, in order.
     fn buffered(&self) -> Vec<(f64, f64)>;
@@ -1578,10 +1579,7 @@ impl MediaState {
     }
 
     fn seekable(&self) -> Option<TimeRange> {
-        let player = self.player.as_ref()?;
-        player
-            .seekable()
-            .filter(|_| self.ready != MediaReadyState::Nothing)
+        self.player.as_ref()?.seekable()
     }
 }
 
@@ -2444,6 +2442,9 @@ impl<'gc> Media<'_, '_, 'gc> {
     /// HTML's "seek", as far as it goes at once.
     fn seek(&mut self, time: f64) {
         self.set_show_poster(false);
+        if self.state.ready == MediaReadyState::Nothing {
+            return;
+        }
         let Some((from, to)) = self.state.seekable() else {
             self.state.seeking = false;
             return;

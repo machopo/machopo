@@ -757,6 +757,10 @@ impl FilePlayer {
     /// Up to its end, or, if nobody knows where that is, to where it has come.
     fn seekable(&self) -> Option<(f64, f64)> {
         let duration = self.duration.get();
+        if duration.is_nan() {
+            // The element hasn't been told of it yet.
+            return None;
+        }
         let started = self.playback.started.borrow();
         let (from, to) = started.as_ref()?.reach()?;
         Some((from, if duration.is_finite() { duration } else { to }))
@@ -1859,10 +1863,15 @@ pub(super) mod tests {
         // There is nothing yet that could be sent anywhere.
         handle.seek(1.0);
         let _file = main.respond_all(1, 4 * RATE);
+        let player = main.players.of(1).unwrap();
+        let reach = || player.playback.started.borrow().as_ref()?.reach();
+        while reach().is_none() {
+            std::thread::yield_now();
+        }
+        assert_eq!(handle.seekable(), None, "the element doesn't know yet");
         main.until(&ready(MediaReadyState::EnoughData));
         assert_eq!(handle.position(), 0.0);
         assert_eq!(handle.seekable(), Some((0.0, 4.0)));
-        let player = main.players.of(1).unwrap();
         let events = |seeks, event| player.events(MediaEvent::Player(seeks, event));
         let at = TimeTicks::now();
         player.events(MediaEvent::Loading(true));

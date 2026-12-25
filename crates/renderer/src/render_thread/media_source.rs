@@ -5,6 +5,7 @@
 //! It is taken apart where it is given, on the main thread; the player is told each time
 //! that something has changed ([`Player::loaded`]), and reads it on a thread of its own.
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -18,6 +19,8 @@ use super::media_player::{MediaEvent, Playback};
 pub(super) struct PagePlayer {
     pub(super) playback: Playback,
     chunks: ChunkDemuxer,
+    /// Where its page says that it can be sent, if it doesn't end.
+    live_seekable: Cell<Option<(f64, f64)>>,
 }
 
 impl PagePlayer {
@@ -25,6 +28,7 @@ impl PagePlayer {
         Self {
             playback,
             chunks: ChunkDemuxer::new(),
+            live_seekable: Cell::new(None),
         }
     }
 
@@ -80,14 +84,25 @@ impl PagePlayer {
         }
     }
 
-    /// All of it, though not all is there; of what has no end, up to where something is.
+    /// All of it, though not all is there; of what has no end, up to where something is, or
+    /// whatever of that and of what its page says is first and last. (Blink's
+    /// `MediaSource::Seekable`.)
     pub(super) fn seekable(&self) -> Option<(f64, f64)> {
         let duration = self.chunks.duration();
+        if duration.is_nan() {
+            return None;
+        }
         if duration.is_finite() {
             return Some((0.0, duration));
         }
-        let (_, end) = self.chunks.buffered().last().copied()?;
-        Some((0.0, end))
+        let buffered = self.chunks.buffered();
+        let there = buffered.first().zip(buffered.last());
+        let there = there.map(|((from, _), (_, to))| (*from, *to));
+        match (self.live_seekable.get(), there) {
+            (Some((start, end)), Some((from, to))) => Some((start.min(from), end.max(to))),
+            (Some(range), None) => Some(range),
+            (None, there) => there.map(|(_, to)| (0.0, to)),
+        }
     }
 
     pub(super) fn buffered(&self) -> Vec<(f64, f64)> {
@@ -118,6 +133,10 @@ impl dom::MediaPlayerSource for PageSource {
 
     fn set_duration(&self, duration: f64) -> bool {
         self.0.chunks.set_duration(duration)
+    }
+
+    fn set_live_seekable_range(&self, range: Option<(f64, f64)>) {
+        self.0.live_seekable.set(range);
     }
 
     fn end_of_stream(&self) {
@@ -329,11 +348,32 @@ mod tests {
         let (handle, _page) = main.page_player(1, false);
         let source = handle.source().unwrap();
         let mut buffer = source.add_buffer(TYPE.0, TYPE.1).unwrap();
+        source.set_live_seekable_range(Some((3.0, 4.0)));
+        assert_eq!(handle.seekable(), None, "it isn't known how long it is");
         assert!(source.set_duration(f64::INFINITY));
+        assert_eq!(handle.seekable(), Some((3.0, 4.0)));
+        source.set_live_seekable_range(None);
         assert_eq!(handle.seekable(), None, "there is nothing");
+        buffer.set_timestamp_offset(5.0);
         give(&mut *buffer, &file());
-        let end = end_of(&handle.buffered());
+        let [(from, end)] = handle.buffered()[..] else {
+            panic!("{:?}", handle.buffered());
+        };
+        assert!(from >= 5.0 && end > 6.9, "{from} {end}");
         assert_eq!(handle.seekable(), Some((0.0, end)));
+        for (range, all) in [
+            ((1.0, 2.0), (1.0, end)),
+            ((6.0, 6.5), (from, end)),
+            ((6.0, 9.0), (from, 9.0)),
+            ((0.0, 9.0), (0.0, 9.0)),
+        ] {
+            source.set_live_seekable_range(Some(range));
+            assert_eq!(handle.seekable(), Some(all), "{range:?}");
+        }
+        buffer.remove(5.5, 6.0);
+        assert!(handle.buffered().len() > 1);
+        source.set_live_seekable_range(Some((6.0, 6.5)));
+        assert_eq!(handle.seekable(), Some((from, end)));
         assert!(!source.set_duration(1.0), "there is more");
         assert!(source.set_duration(9.0));
         assert_eq!(handle.seekable(), Some((0.0, 9.0)));

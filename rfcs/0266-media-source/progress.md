@@ -18,7 +18,7 @@
 | 2b 播到一半換設定：影像、聲音 | ✅ | 2026-12-26 |
 | 2c `changeType()` | ✅ | 2026-12-26 |
 | 2d 推進來的 WebM | ✅ | 2026-12-26 |
-| 2e 直播：`setLiveSeekableRange()` | | |
+| 2e 直播：`setLiveSeekableRange()` | ✅ | 2026-12-26 |
 | 2f WPT、情境、整段的檢查 | | |
 | 3 真的播放器，三個平台的驗證 | | |
 
@@ -56,6 +56,8 @@
 | | 猜的長度不會蓋掉後面已經有的 | `cargo test -p media --lib a_guess_takes_nothing_out` |
 | | 播起來和檔案一樣：每一張、聲音的每一個 sample；Vorbis 在 block 說的時刻聽到；隨機的操作裡 MP4 和 WebM 用 `changeType()` 換來換去 | `cargo test -p media --test it chunks` |
 | | 哪些型別收 | `cargo test -p media --lib mime`；`python3 scripts/test.py wpt media-source` |
+| 2e | 長度無限時，`seekable` 是網頁說的範圍和現有資料合起來從最前到最後；什麼資料都還沒有時也有；換一個元素播還在 | `cargo test -p renderer --lib where_it_can_be_sent`；`cargo test -p dom_js --test it media_source`；`python3 scripts/test.py wpt media-source/mediasource-liveseekable.html` |
+| | 時間從 1970 年算起、播過的一直拿掉、長度無限：每一張和每一個 frame 都在 | `cargo test -p media --test it it_goes_on_for_ever` |
 
 ## 做過的檢查
 
@@ -148,3 +150,13 @@
 - WPT `media-source/` 多收四份，共 52 份、360 項，和預期一樣：`invalid-third-block.html`、`mediasource-config-change-webm-a-bitrate.html`（Vorbis）、`mediasource-changetype-play-implicit.html`、`-negative.html`。後兩份失敗的是不寫 `codecs` 的（Chrome 也是），和一個要兩種以上同一種格式的影像。原來標成失敗的 7 個現在過了。
 - 沒收的：其他六份 `config-change-webm-*` 要 VP8；`-play-without-codecs-parameter.html` 9 個裡 8 個是不寫 `codecs` 的；`last-frame-dimensions.html` 時過時不過（8 次過 1 次）：它的圖一張只有 2 微秒，播完的通知可能比最後一張換了尺寸的先到，Chrome 和 Safari 也不過，正常長度的影片碰不到。
 - mutation test 71 個。第一輪漏了三個（往回找同一條軌的上一張時找成第一張、時鐘的單位寫 0、取樣率寫 0），都補了測試，重跑都抓到。
+
+**2e**：
+
+- `cargo test`：`media` 單元 234 個、整合 414 個；`dom` 45、523；`dom_api` 90、320；`dom_js` 11、1,104；`renderer` 460，都過。clippy、`cargo fmt --check` 和八個 `sanity.py` 也過。
+- 三家都照規範，沒有要選的：範圍記在 `MediaSource` 上，關掉、換一個元素播都還在，只有 `clearLiveSeekableRange()` 會拿掉。
+- WPT 在什麼資料都還沒有（`readyState` 是 0）時就要看得到這個範圍，所以 `seekable` 不再先看 `readyState`，由 player 回答：播檔案的在知道長度之前是空的。那時候跳轉照規範只記下位置，原來是靠 `seekable` 是空的擋住，現在寫明。
+- WPT：`media-source/` 53 份、371 項（多了 `mediasource-liveseekable.html`，全過）；`html/semantics/embedded-content/media-elements` 126 份、619 項，都和預期一樣。
+- 直播的測試把時間從 1970 年算起（約 18 億秒），邊給邊拿掉播過的：99 張和每一個 frame 都在。這個測試在忙的機器上先是會停住，原因是測試等的那一張可能已經略過；改成等後面幾張也解好了再往下，同時跑 32 個、共 400 次都過。
+- 2c 的 `it_may_be_said_to_be_of_another_type` 在忙的機器上會少幾張圖：網頁蓋掉正在解碼的那一段時，還沒讀到、但是比讀過的早播的 B-frame 當成看過了。測試改成先給完再開始讀；這個行為記在 `docs/limitations.md`。
+- mutation test 22 個，都抓到。

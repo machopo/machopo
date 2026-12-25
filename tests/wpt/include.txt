@@ -1395,9 +1395,8 @@ media-playback-quality/
 video-rvfc/
 
 # Media Source Extensions, given MP4 or WebM: what it is opened, given, asked and
-# ended by, and that it plays. Not those of VP8, of `setLiveSeekableRange()`, of
-# `audioTracks` and the like, in workers, and those that hear it with an
-# `AudioContext`.
+# ended by, and that it plays. Not those of VP8, of `audioTracks` and the like, in
+# workers, and those that hear it with an `AudioContext`.
 media-source/SourceBuffer-appendWindowEnd-rounding.html
 media-source/SourceBuffer-short-frame-endOfStream.html
 media-source/URL-createObjectURL-null.html
@@ -1434,6 +1433,7 @@ media-source/mediasource-errors.html
 media-source/mediasource-getvideoplaybackquality.html
 media-source/mediasource-h264-play-starved.html
 media-source/mediasource-is-type-supported.html
+media-source/mediasource-liveseekable.html
 media-source/mediasource-multiple-attach.html
 media-source/mediasource-play-then-seek-back.html
 media-source/mediasource-play.html

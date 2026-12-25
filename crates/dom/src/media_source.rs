@@ -71,6 +71,9 @@ pub trait MediaPlayerSource {
     /// It has so many seconds, or as many as there are if that is more. Whether it has: not
     /// if there is something that starts later.
     fn set_duration(&self, duration: f64) -> bool;
+    /// Where it can be sent though nothing is there, of one that doesn't end: from when to
+    /// when. None is as it is to begin with.
+    fn set_live_seekable_range(&self, range: Option<(f64, f64)>);
     /// There is all of it, till it is reopened: it has as many seconds as there are.
     fn end_of_stream(&self);
     fn reopen(&self);
@@ -113,6 +116,8 @@ struct SourceState {
     ready_state: MediaSourceReadyState,
     /// While it isn't closed.
     host: Option<Box<dyn MediaPlayerSource>>,
+    /// Its "live seekable range", which it keeps whatever plays it.
+    live_seekable: Option<(f64, f64)>,
 }
 
 /// `MediaSource`.
@@ -346,6 +351,7 @@ impl<'gc> Cx<'_, 'gc> {
     /// Its element has a player, which reads what `host` has.
     pub(crate) fn open_media_source(&self, source: Target<'gc>, host: Box<dyn MediaPlayerSource>) {
         self.with_source(source, |state| {
+            host.set_live_seekable_range(state.live_seekable);
             state.ready_state = MediaSourceReadyState::Open;
             state.host = Some(host);
         });
@@ -357,7 +363,13 @@ impl<'gc> Cx<'_, 'gc> {
     pub(crate) fn close_media_source(&self, source: Target<'gc>) {
         let data = self.source_data(source);
         data.element.set(self.gc, None);
-        let before = self.with_source(source, std::mem::take);
+        let before = self.with_source(source, |state| {
+            let closed = SourceState {
+                live_seekable: state.live_seekable,
+                ..SourceState::default()
+            };
+            std::mem::replace(state, closed)
+        });
         if before.ready_state == MediaSourceReadyState::Closed {
             return;
         }
@@ -410,6 +422,16 @@ impl<'gc> Cx<'_, 'gc> {
             self.tell_source_duration(source, false);
         }
         is_set
+    }
+
+    /// `setLiveSeekableRange()` of one that is open; or, with none, `clearLiveSeekableRange()`.
+    pub fn set_live_seekable_range(&self, source: Target<'gc>, range: Option<(f64, f64)>) {
+        self.with_source(source, |state| {
+            state.live_seekable = range;
+            if let Some(host) = &state.host {
+                host.set_live_seekable_range(range);
+            }
+        });
     }
 
     /// Its element hears how long it is, if that isn't so already; if it `turned_out` to be

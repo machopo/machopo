@@ -143,6 +143,9 @@ impl MediaPlayerSource for Source {
         }
         !has_later
     }
+    fn set_live_seekable_range(&self, range: Option<(f64, f64)>) {
+        self.log(format!("live {range:?}"));
+    }
     fn end_of_stream(&self) {
         self.log("end".into());
         let host = &mut *self.0.borrow_mut();
@@ -1099,6 +1102,80 @@ fn how_long_it_is() {
     assert_eq!(asked(&host), ["duration 3", "duration 2", "seek 2"]);
     page.exec("mine.duration = Infinity;");
     check(&mut page, &[("media.duration", "Infinity")]);
+}
+
+/// Where it can be sent, of one that goes on for ever, is what the page says; and what is
+/// there, which its player knows.
+#[test]
+fn a_range_that_is_live() {
+    let (mut page, host) = open_page();
+    let not_open = "InvalidStateError: The MediaSource's readyState is not 'open'.";
+    check(
+        &mut page,
+        &[
+            (
+                "thrown(() => new MediaSource().setLiveSeekableRange(2, 1))",
+                not_open,
+            ),
+            (
+                "thrown(() => new MediaSource().clearLiveSeekableRange())",
+                not_open,
+            ),
+            (
+                "thrown(() => mine.setLiveSeekableRange(-1, 1))",
+                "TypeError: The start value provided (-1) is outside the range [0, 1].",
+            ),
+            (
+                "thrown(() => mine.setLiveSeekableRange(2, 1.5))",
+                "TypeError: The start value provided (2) is outside the range [0, 1.5].",
+            ),
+            ("mine.setLiveSeekableRange(0, Infinity)", "!TypeError"),
+            ("mine.setLiveSeekableRange(0)", "!TypeError"),
+        ],
+    );
+    assert_eq!(asked(&host), [""; 0]);
+    page.exec("mine.setLiveSeekableRange(0, 0); mine.setLiveSeekableRange(40, 42);");
+    assert_eq!(
+        asked(&host),
+        ["live Some((0.0, 0.0))", "live Some((40.0, 42.0))"]
+    );
+    // Whatever goes on.
+    page.exec(
+        "first.appendBuffer(bytes('i'));
+         mine.clearLiveSeekableRange();
+         mine.setLiveSeekableRange(1, 2);",
+    );
+    assert_eq!(asked(&host), ["live None", "live Some((1.0, 2.0))"]);
+    log(&mut page);
+    asked(&host);
+
+    // Another player hears of it, too.
+    page.exec("media.src = URL.createObjectURL(mine);");
+    log(&mut page);
+    let asked = asked(&host);
+    assert!(asked.contains(&"live Some((1.0, 2.0))".into()), "{asked:?}");
+    // Nor does its end change it.
+    page.exec("mine.endOfStream();");
+    check(
+        &mut page,
+        &[
+            ("thrown(() => mine.setLiveSeekableRange(1, 2))", not_open),
+            ("thrown(() => mine.clearLiveSeekableRange())", not_open),
+        ],
+    );
+}
+
+/// It is known before anything is there.
+#[test]
+fn where_it_can_be_sent_is_what_its_player_says() {
+    let (mut page, _host) = open_page();
+    check(
+        &mut page,
+        &[(
+            "[media.readyState, ranges(media.seekable)].join()",
+            "0,0-100",
+        )],
+    );
 }
 
 /// There is no more, till there is again.
