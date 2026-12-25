@@ -46,6 +46,7 @@ mod documents;
 mod dom_agent;
 mod log_agent;
 mod media_player;
+mod media_source;
 mod network_agent;
 mod overlay_agent;
 mod page_agent;
@@ -53,6 +54,7 @@ mod render_frame;
 mod webdriver;
 mod webdriver_commands;
 
+use media_player::ElementPlayer;
 pub(crate) use media_player::MediaEvent;
 
 /// The pipes a renderer is born with (Chromium hands these over as mojo
@@ -1671,31 +1673,41 @@ impl RenderThread {
 
     /// Tells an element what became of its player `player`, or of its file:
     /// nothing if it has no more to do with either.
-    fn tell_media_element(&mut self, player: u64, event: media_player::MediaEvent) {
+    fn tell_media_element(&mut self, player: u64, event: MediaEvent) {
         let Some(player) = self.thread.media_players.player(player) else {
             return;
         };
-        if matches!(event, media_player::MediaEvent::Wanted) {
-            match self.active_root(player.request.local_root) {
-                Some(mut active) => active.ask_for_more_media(&player),
-                // As with the requests that it had.
-                None => player.is_not_answered(),
+        let playback = player.playback();
+        let local_root = playback.local_root;
+        match (&player, event) {
+            (ElementPlayer::File(file), MediaEvent::Wanted) => {
+                match self.active_root(local_root) {
+                    Some(mut active) => active.ask_for_more_media(file),
+                    // As with the requests that it had.
+                    None => file.is_not_answered(),
+                }
+                return;
             }
-            return;
-        }
-        if matches!(event, media_player::MediaEvent::Stream(_))
-            && let Some(mut active) = self.active_root(player.request.local_root)
-        {
-            active.request_main_frame();
+            (ElementPlayer::Page(page), MediaEvent::Begins) => {
+                let mut active = self.active_root(local_root);
+                page.begin(active.as_mut().and_then(ActiveRoot::shared_images));
+                return;
+            }
+            (_, MediaEvent::Stream(_)) => {
+                if let Some(mut active) = self.active_root(local_root) {
+                    active.request_main_frame();
+                }
+            }
+            _ => {}
         }
         let Some(engine) = &mut self.engine else {
             return;
         };
         let events = player.events(event);
         engine.dom_mut().mutate(|cx| {
-            if let Some(element) = cx.node_by_id(player.element) {
+            if let Some(element) = cx.node_by_id(playback.element) {
                 for event in &events {
-                    cx.media_player_event(element, player.load, event);
+                    cx.media_player_event(element, playback.load, event);
                 }
             }
         });
@@ -4812,7 +4824,7 @@ impl ActiveRoot<'_> {
         let sent = dom.sent_request(request_id).or_else(|| {
             if let Some(player) = &player {
                 return Some(dom::SentRequest {
-                    document: player.document,
+                    document: player.playback.document,
                     destination: site::csp::RequestDestination::Media,
                     resource_kind: player.resource_kind(),
                     metadata: site::csp::FetchMetadata::default(),
@@ -7590,23 +7602,23 @@ mod tests {
             upgrade_if_insecure: false,
             preload: dom::MediaPreload::Auto,
             is_video: false,
+            of_source: false,
         };
         let active = thread.active_root(root).unwrap();
         let destination = protocol::network::RequestDestination::Audio;
         let request = media_player::MediaRequest {
-            id: 7,
             request: protocol::network::ResourceRequest::try_new(&load.url, destination).unwrap(),
             origin: dom_api::FetchOrigin::default(),
-            local_root: root,
             to_browser: active.root.to_browser.clone(),
             network_agent: active.root.network_agent.clone(),
             request_urls: active.thread.request_urls.clone(),
         };
         active.thread.request_urls.sent_by_sink(7, root, true);
-        let player = active
-            .thread
-            .media_players
-            .create(&load, request, &active.thread.scheduler);
+        let player =
+            active
+                .thread
+                .media_players
+                .create(&load, (7, root), request, &active.thread.scheduler);
         while thread.thread.scheduler.try_next(TaskQueues::ALL).is_some() {}
         player
     }
@@ -7668,6 +7680,46 @@ mod tests {
         assert!(is_asked_for(&mut thread, MediaEvent::Stream(stream)));
         destroy_root(&mut thread, root);
         shutdown_test_thread(thread);
+    }
+
+    /// What a page gives is played with the page's memory for pictures, if it is shown.
+    #[test]
+    fn a_player_of_what_a_page_gives_begins() {
+        for is_there in [true, false] {
+            let (mut thread, _from_renderer, _viz_rx) = make_test_thread();
+            let root = LocalFrameToken([0xD1; 16]);
+            create_committed_root(&mut thread, root, DevToolsFrameToken([0xD2; 16]), 1);
+            let node = dom::NodeId::from_raw(1);
+            let load = dom::MediaLoad {
+                element: node,
+                player: 1,
+                document: node,
+                url: "blob:https://a.test/1".to_owned(),
+                cors: None,
+                referrer_policy: dom::ReferrerPolicy::Default,
+                upgrade_if_insecure: false,
+                preload: dom::MediaPreload::Auto,
+                is_video: true,
+                of_source: true,
+            };
+            let scheduler = thread.thread.scheduler.clone();
+            let players = thread.thread.media_players.clone();
+            let _handle = players.create_of_page(&load, (7, root), &scheduler);
+            let Some(ElementPlayer::Page(page)) = players.player(7) else {
+                panic!("it is its page's");
+            };
+            if !is_there {
+                destroy_root(&mut thread, root);
+            }
+            while let Some(task) = scheduler.try_next(TaskQueues::ALL) {
+                assert!(thread.run_task(task));
+            }
+            assert!(page.playback.started.borrow().is_some());
+            if is_there {
+                destroy_root(&mut thread, root);
+            }
+            shutdown_test_thread(thread);
+        }
     }
 
     /// Of a response that isn't the file's (a 404's), no more is wanted once

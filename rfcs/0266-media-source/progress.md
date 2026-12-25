@@ -12,7 +12,7 @@
 | 1b `media`：推進來的 MP4，切在哪裡都接得下去 | ✅ | 2026-12-25 |
 | 1c `media`：一條軌的資料放在記憶體裡：插入、蓋掉、`remove()`、`buffered`、照規範算時間 | ✅ | 2026-12-25 |
 | 1d `media`：player 播推進來的：缺口、拖曳、`endOfStream()`、之後又有資料 | ✅ | 2026-12-25 |
-| 1e `MediaSource`、`SourceBuffer`、`SourceBufferList`、object URL、事件；接上元素 | | |
+| 1e `MediaSource`、`SourceBuffer`、`SourceBufferList`、object URL、事件；接上元素 | ✅ | 2026-12-25 |
 | 1f WPT、情境、`about:demo`、整段的檢查 | | |
 | 2 WebM、換畫質、額度、直播 | | |
 | 3 真的播放器，三個平台的驗證 | | |
@@ -33,6 +33,9 @@
 | | 每一個都說了自己有什麼才知道要播什麼；`duration`、`buffered`、`timestampOffset`、一次只拆 1 MB、出錯之後重來 | `cargo test -p media --lib chunk_demuxer` |
 | | 剛好在播完、睡著、讀到一半時給的不會漏掉 | `cargo test -p media --lib -- a_page_ it_waits_where what_a_page_gives what_comes_ it_reads_on` |
 | | `isTypeSupported()` 的答案 | `cargo test -p media --lib a_type_that_a_page_gives` |
+| 1e | 網頁看到的：屬性、方法、錯誤訊息、事件的順序；`abort()`、`remove()`、`endOfStream()`、`duration`；一次只拆一點，中間可以做別的 | `cargo test -p dom_js --test it media_source`；`cargo test -p dom_api --test it media_source` |
+| | 元素播 URL 代表的 `MediaSource`：撤銷了的、被別的元素拿走的、放掉的、文件或 frame 不在了的；沒有人拿著時什麼留著它 | `cargo test -p dom_js --test it media_source`；`cargo test -p dom --test it media_source` |
+| | 真的播得出來：開始之前或之後給的、等更多、播到底之後又有、可以跳到哪裡、每個 `SourceBuffer` 各自放在哪裡、錯誤 | `cargo test -p renderer --lib media_source` |
 
 ## 做過的檢查
 
@@ -67,3 +70,12 @@
   - 喇叭說播到底時，網頁已經給了更多、又說了新的結尾：當成播完，後面的不播。
   - player 在等資料時手上已經有一半以上，再來的就不讀了：沒有在播的話永遠說不出 `Ready::Enough`，`canplaythrough` 不來，`autoplay` 也不會開始。只有機器很忙時才碰得到，是 mutation test 同時跑好幾組時碰到的。
 - 同時也找到三個在忙的機器上不穩定的新測試，都是測試的問題（等 `Future`，但是可能直接就 `Enough`；解碼落後時沒人用到的圖本來就會略過；測試自己的收尾和斷言搶先後），改了之後同時跑 40 個、共 1,000 多次都過。
+
+**1e**：
+
+- `cargo test`：`media` 單元 196 個、整合 405 個；`dom` 45、523；`dom_api` 90、320；`dom_js` 11、1,101（一個 `bench` 略過）；`dom_wasm` 14、84；`renderer` 441，都過。`clippy` 和 `sanity.py` 都過。
+- `mode`、`timestampOffset`、`appendWindowStart`、`appendWindowEnd` 本來要到第 2 段網頁才看得到，1c 已經有了，這裡一起接上。
+- `endOfStream()` 時什麼都沒有的話，`duration` 是 0：照規範和 Firefox、WebKit；Chromium 留著原來的。
+- 一片裡的 frame 照解碼的時間先後放進去，不是照檔案裡的先後（Chromium 的 `MergeBufferQueues`）：`sequence` 的位置由最先放的那一張決定，照檔案的先後就會看檔案怎麼排。
+- 一個從來沒說自己有什麼的 `SourceBuffer` 被拿走時，player 原來會一直等它，不開始：寫 `renderer` 的測試時找到的。
+- mutation test 119 個。第一輪漏了 21 個：13 個補了測試；七個是多餘的程式，拿掉了，多數是「文件不在了就不發事件」的檢查：那時候它的 task 本來就不會跑；一個是 mutant 自己寫錯，等於沒改。重跑之後都抓到，另外又找到一個重複的呼叫，也拿掉了。

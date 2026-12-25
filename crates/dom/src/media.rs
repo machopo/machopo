@@ -25,10 +25,12 @@ use gfx::Size;
 use site::mixed_content::ResourceKind;
 
 use crate::media_controls::Shown;
+use crate::media_source::MediaPlayerSource;
 use crate::window::NativeAction;
 use crate::{
-    AnimationFrame, Cx, Dom, ExecutionContext, ImageState, IntersectionObserverPurpose, Microtasks,
-    NameId, Node, NodeId, NodeRef, ScriptCors, Window, names, sites,
+    AnimationFrame, Cx, Dom, EventTargetImpl, ExecutionContext, ImageState,
+    IntersectionObserverPurpose, Microtasks, NameId, Node, NodeId, NodeRef, ScriptCors, Window,
+    names, sites,
 };
 
 /// How often `timeupdate` fires while it plays, in milliseconds.
@@ -103,6 +105,11 @@ pub trait MediaPlayer {
     fn picture(&self) -> Option<VideoPicture>;
     /// How many pictures there were to be seen until now.
     fn quality(&self) -> PlaybackQuality;
+    /// What it reads that the page gives, if it was made for that
+    /// ([`MediaLoad::of_source`]): asked for once.
+    fn source(&self) -> Option<Box<dyn MediaPlayerSource>> {
+        None
+    }
 }
 
 /// How many pictures of a `<video>` there were to be seen.
@@ -188,6 +195,8 @@ pub struct MediaLoad {
     pub preload: MediaPreload,
     /// Its pictures are seen, too, if it has some.
     pub is_video: bool,
+    /// It is no file: the page gives it, to the player's [`source`](MediaPlayer::source).
+    pub of_source: bool,
 }
 
 /// What choosing among `<source>`s asks of whoever knows.
@@ -246,6 +255,8 @@ enum MediaTask {
     StopDelaying(NodeId),
     /// The step of a load with `preload="none"` after `suspend`.
     Deferred,
+    /// Its `MediaSource` says that it can't go on.
+    Failed(MediaFailure),
 }
 
 /// Where what is being loaded comes from.
@@ -444,6 +455,11 @@ pub struct MediaData {
     failed_sources: Member<HeapVector<Node>>,
     /// The document whose load event it delays.
     delaying: Member<Node>,
+    /// The `MediaSource` it plays, or is about to.
+    media_source: Member<EventTargetImpl>,
+    /// The one that `src` stood for as it was to be loaded, till script is done: it is
+    /// loaded though its URL was revoked meanwhile (as in Gecko, whose `src` keeps it).
+    selected_source: Member<EventTargetImpl>,
     /// Its place in its execution context's list.
     listed: Member<MediaRef>,
     /// The callbacks of `requestVideoFrameCallback()` that wait, and the last one's
@@ -667,6 +683,8 @@ impl<'gc> Cx<'_, 'gc> {
                 before_pointer: None,
                 failed_sources: None,
                 delaying: None,
+                media_source: None,
+                selected_source: None,
                 listed: None,
                 frame_requests: None,
                 last_frame_request: Cell::new(0),
@@ -1177,6 +1195,7 @@ impl<'gc> Cx<'_, 'gc> {
     pub(crate) fn abort_context_media(&self, context: Gc<'gc, ExecutionContext>) {
         let elements = self.context_media(context);
         context.media.set(self.gc, None);
+        context.media_source_urls.set(self.gc, None);
         for element in elements {
             self.with_media(element, |media| media.context_destroyed());
         }
@@ -1366,7 +1385,9 @@ impl<'gc> Cx<'_, 'gc> {
                     if self.has_loop(element) {
                         player.set_loop(true);
                     }
+                    let source = player.source();
                     media.state.player = Some(player);
+                    media.open_source(source);
                     if (media.state.playback_rate, media.state.preserves_pitch) != (1.0, true) {
                         media.speed_changed();
                     }
@@ -1416,6 +1437,39 @@ impl<'gc> Cx<'_, 'gc> {
                 MediaPlayerEvent::Ended => media.reached_end(),
                 MediaPlayerEvent::Failed(failure) => media.failed(failure),
             }
+        });
+    }
+
+    /// The `MediaSource` that `element` plays is `duration` seconds long now. If it
+    /// `turned_out` to be, by what was appended, `element` hears it with what there is
+    /// to play, if it hasn't heard that yet.
+    pub(crate) fn media_source_duration_changed(
+        &self,
+        element: NodeRef<'gc>,
+        duration: f64,
+        turned_out: bool,
+    ) {
+        self.with_media(element, |media| {
+            if !turned_out || media.state.ready != MediaReadyState::Nothing {
+                media.source_duration_changed(duration);
+            }
+        });
+    }
+
+    /// Something was appended to the `MediaSource` that `element` plays.
+    pub(crate) fn media_source_came(&self, element: NodeRef<'gc>) {
+        self.with_media(element, |media| {
+            if media.state.progress_timer == 0 {
+                media.start_progress_timer();
+            }
+        });
+    }
+
+    /// The `MediaSource` that `element` plays can't go on: it hears it in a task of its
+    /// own, as if it were its player that says so.
+    pub(crate) fn media_source_failed(&self, element: NodeRef<'gc>, failure: MediaFailure) {
+        self.with_media(element, |media| {
+            media.queue(MediaTask::Failed(failure));
         });
     }
 
@@ -1562,8 +1616,10 @@ impl<'gc> Media<'_, '_, 'gc> {
     /// What has a document's list keep the element: something of it is on
     /// its way, or it plays, or would if enough of the file were there.
     fn pending_activity(&self) -> bool {
+        // Nothing comes to a `MediaSource` by itself, though it is loading all the time.
+        let is_file = self.data.media_source.get(self.cx.gc).is_none();
         self.data.delaying.get(self.cx.gc).is_some()
-            || self.state.network == MediaNetworkState::Loading
+            || (self.state.network == MediaNetworkState::Loading && is_file)
             || self.state.seeking
             || (self.state.player.is_some() && self.would_play())
             || self.cx.awaits_picture(self.data, &self.state)
@@ -1713,6 +1769,10 @@ impl<'gc> Media<'_, '_, 'gc> {
                 }
                 None
             }
+            MediaTask::Failed(failure) => {
+                self.failed(&failure);
+                None
+            }
         }
     }
 
@@ -1723,7 +1783,10 @@ impl<'gc> Media<'_, '_, 'gc> {
             match task {
                 MediaTask::Settle(plays) => self.settle_now(plays),
                 MediaTask::StopDelaying(document) => self.stop_delaying(document),
-                MediaTask::Fire(_) | MediaTask::SourceFailed | MediaTask::Deferred => {}
+                MediaTask::Fire(_)
+                | MediaTask::SourceFailed
+                | MediaTask::Deferred
+                | MediaTask::Failed(..) => {}
             }
         }
         self.data.failed_sources.set(self.cx.gc, None);
@@ -1831,12 +1894,19 @@ impl<'gc> Media<'_, '_, 'gc> {
         self.state.sought = 0.0;
         self.state.duration = f64::NAN;
         self.set_delaying(true);
+        let src = self
+            .cx
+            .attribute_value_by_id(self.element, names::local::SRC);
+        let source = src.and_then(|src| self.source_at(&src.borrow().to_str()));
+        self.data.selected_source.set(self.cx.gc, source);
         self.step(SELECT);
         self.cx.element_asked_for_load(self.element, false);
     }
 
     /// The rest of it, once script is done.
     fn select_resource(&mut self, support: &MediaSupport<'_, 'gc>) {
+        let selected = self.data.selected_source.get(self.cx.gc);
+        self.data.selected_source.set(self.cx.gc, None);
         let attribute = self
             .cx
             .attribute_value_by_id(self.element, names::local::SRC);
@@ -1860,7 +1930,7 @@ impl<'gc> Media<'_, '_, 'gc> {
         let src = src.to_owned();
         let failure = match &*src.to_str() {
             "" => Some("Empty src attribute"),
-            src => self.load_url(src, None, support).err(),
+            src => self.load_url(src, selected, None, support).err(),
         };
         if let Some(message) = failure {
             self.failed(&MediaFailure {
@@ -1912,7 +1982,7 @@ impl<'gc> Media<'_, '_, 'gc> {
                 self.data.current_source.set(gc, Some(source));
                 let of_type = of_type.as_ref().map(|of_type| of_type.to_str());
                 if self
-                    .load_url(&src.to_str(), of_type.as_deref(), support)
+                    .load_url(&src.to_str(), None, of_type.as_deref(), support)
                     .is_ok()
                 {
                     return;
@@ -1930,15 +2000,18 @@ impl<'gc> Media<'_, '_, 'gc> {
     }
 
     /// HTML's "resource fetch algorithm", up to the request, for the file at
-    /// `url`, which its `<source>` says is of `of_type`; else why not.
+    /// `url`, or the `MediaSource` it stood for (`selected`) or stands for, which its
+    /// `<source>` says is of `of_type`; else why not.
     fn load_url(
         &mut self,
         url: &str,
+        selected: Option<Gc<'gc, EventTargetImpl>>,
         of_type: Option<&str>,
         support: &MediaSupport<'_, 'gc>,
     ) -> Result<(), &'static str> {
         const REFUSED: &str = "Media load rejected by URL safety check";
         let cx = self.cx;
+        let source = selected.or_else(|| self.source_at(url));
         let mut url = cx.resolve_url(self.document(), url).ok_or(REFUSED)?;
         // What it says of itself, if nothing else does.
         let data_type = (url.scheme() == "data").then(|| {
@@ -1984,16 +2057,70 @@ impl<'gc> Media<'_, '_, 'gc> {
         if !plays {
             return Err("Unable to load URL due to content type");
         }
+        if let Some(source) = source {
+            if !cx.attach_media_source(source, self.element) {
+                return Err("Unable to attach MediaSource");
+            }
+            self.data.media_source.set(cx.gc, Some(source));
+        }
         self.state.request = (prepared.url, prepared.upgrade_if_insecure);
         if !blob && self.preload().is_none() {
             self.loading_to_idle();
             self.state.deferred = Deferred::Putting;
             self.queue(MediaTask::Deferred);
         } else {
-            self.start_progress_timer();
+            // Of a `MediaSource` something comes only as it is appended.
+            if source.is_none() {
+                self.start_progress_timer();
+            }
             self.ask_for_player();
         }
         Ok(())
+    }
+
+    /// The `MediaSource` that `url` stands for in its document.
+    fn source_at(&self, url: &str) -> Option<Gc<'gc, EventTargetImpl>> {
+        let context = self.cx.window_context(self.window()?);
+        // Nearly no page has one.
+        context.media_source_urls.get(self.cx.gc)?;
+        let url = self.cx.resolve_url(self.document(), url)?;
+        self.cx.media_source_of_url(context, url.as_str())
+    }
+
+    /// Its `MediaSource` can be given what its player reads, if it plays one.
+    fn open_source(&mut self, host: Option<Box<dyn MediaPlayerSource>>) {
+        let source = self.data.media_source.get(self.cx.gc);
+        if let (Some(source), Some(host)) = (source, host) {
+            // Its page may wait for its own `load` before it gives anything.
+            self.set_delaying(false);
+            self.cx.open_media_source(source, host);
+        }
+    }
+
+    /// It has nothing to do with its `MediaSource` any more.
+    fn let_go_of_source(&mut self) {
+        let gc = self.cx.gc;
+        if let Some(source) = self.data.media_source.get(gc) {
+            self.data.media_source.set(gc, None);
+            self.cx.close_media_source(source);
+        }
+    }
+
+    /// See [`Cx::media_source_duration_changed`].
+    fn source_duration_changed(&mut self, duration: f64) {
+        if self.state.duration == duration {
+            return;
+        }
+        let is_past = self.current_time() > duration;
+        // There is more after what was the end.
+        if self.state.duration < duration {
+            self.state.at_end = false;
+        }
+        self.state.duration = duration;
+        self.fire(names::event::DURATIONCHANGE);
+        if is_past && self.state.ready != MediaReadyState::Nothing {
+            self.seek(duration);
+        }
     }
 
     /// The load put off begins.
@@ -2028,6 +2155,7 @@ impl<'gc> Media<'_, '_, 'gc> {
             upgrade_if_insecure,
             preload: self.preload().unwrap_or(MediaPreload::Metadata),
             is_video: cx.is_video(self.element),
+            of_source: self.data.media_source.get(cx.gc).is_some(),
         };
         let loads = &cx.changes.media.loads;
         let mut all = loads.take();
@@ -2062,6 +2190,7 @@ impl<'gc> Media<'_, '_, 'gc> {
     /// The player, or the one asked for, is wanted no more.
     fn drop_player(&mut self) {
         self.state.player = None;
+        self.let_go_of_source();
         self.state.told_picture = 0;
         self.set_video(None);
         self.set_has_picture(false);
@@ -2174,6 +2303,10 @@ impl<'gc> Media<'_, '_, 'gc> {
             }
         };
         if self.state.ready >= MediaReadyState::Metadata {
+            // Its player and its `MediaSource` may both say so.
+            if self.data.error.get(self.cx.gc).is_some() {
+                return;
+            }
             self.state.source = Source::None;
             self.set_position(self.state.player_position());
             self.state.seeking = false;
@@ -2761,6 +2894,14 @@ impl<'gc> Media<'_, '_, 'gc> {
     }
 
     fn progress_due(&mut self, now: f64) {
+        if self.data.media_source.get(self.cx.gc).is_some() {
+            // It was appended to: the timer starts again as it next is, so that nothing
+            // keeps an element that nobody has. That nothing comes is the page's doing:
+            // there is no `stalled`, as in Blink.
+            self.state.progress_timer = 0;
+            self.fire(names::event::PROGRESS);
+            return;
+        }
         self.state.progress_timer =
             self.start_timer(NativeAction::MediaProgress, PROGRESS_INTERVAL, Some(now));
         if self
@@ -2821,6 +2962,7 @@ impl<'gc> Media<'_, '_, 'gc> {
         self.unlist();
         self.stop_timers();
         self.drop_player();
+        self.data.selected_source.set(gc, None);
         self.state.tasks.clear();
         self.state.plays.clear();
         self.state.steps = 0;

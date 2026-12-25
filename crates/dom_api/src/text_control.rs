@@ -276,6 +276,17 @@ pub(crate) fn run_element_task<H: ScriptHost>(
             return false;
         };
         match (kind, element) {
+            (ElementTaskKind::Fire(event_type), _) if target.is_some() => {
+                if let Some(target) = target {
+                    let target = TargetRoot::EventTarget(target);
+                    fire_event(host, &target, event_type, false, false);
+                }
+            }
+            (ElementTaskKind::SourceBufferStep(step), _) => {
+                if let Some(buffer) = &target {
+                    host.mutate(|cx| cx.run_source_buffer_step(buffer.get(cx.gc), step));
+                }
+            }
             (ElementTaskKind::Fire(event_type), Some(element)) => {
                 // `selectionchange` bubbles at a text control, not at a
                 // document; the next change schedules another.

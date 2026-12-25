@@ -65,6 +65,7 @@ mod links;
 mod markup;
 mod media_elements;
 mod media_queries;
+mod media_source;
 mod messages;
 mod multi_local_root;
 mod mutation_observer;

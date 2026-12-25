@@ -14,6 +14,7 @@ use dom_api::{ApiError, FrameId, LocalFrame, MemberKind};
 use elise::Persistent;
 
 use crate::geometry::{fake, page};
+use crate::media_source::Given;
 use crate::{Arg, Ret, TestDom, This, call_on, get, method, set, with_host};
 
 /// What the sink was asked for, and what the players are.
@@ -56,6 +57,7 @@ impl dom_api::LoadSink for Sink {
             asked.position.clone(),
             asked.came.clone(),
             asked.picture.clone(),
+            load.of_source,
         );
         (!asked.refuses).then(|| Box::new(player) as Box<dyn MediaPlayer>)
     }
@@ -68,6 +70,8 @@ struct Player(
     Rc<Cell<f64>>,
     Rc<Cell<bool>>,
     Rc<RefCell<Option<VideoPicture>>>,
+    /// Whether it plays what the page gives.
+    bool,
 );
 
 impl MediaPlayer for Player {
@@ -98,6 +102,9 @@ impl MediaPlayer for Player {
     fn quality(&self) -> dom::PlaybackQuality {
         let total = self.2.borrow().as_ref().map_or(0, |one| one.number);
         dom::PlaybackQuality { total, dropped: 1 }
+    }
+    fn source(&self) -> Option<Box<dyn dom::MediaPlayerSource>> {
+        self.3.then(|| Box::<Given>::default() as Box<_>)
     }
 }
 

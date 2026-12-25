@@ -161,6 +161,9 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "VideoPlaybackQuality",
             "MediaError",
             "TimeRanges",
+            "MediaSource",
+            "SourceBuffer",
+            "SourceBufferList",
             "HTMLPictureElement",
             "HTMLSourceElement",
             "HTMLCanvasElement",
@@ -591,6 +594,9 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "MediaError"
                 | "TimeRanges"
                 | "VideoPlaybackQuality"
+                | "MediaSource"
+                | "SourceBuffer"
+                | "SourceBufferList"
         );
         assert_eq!(desc.node, node, "{}", desc.name);
         assert!(node || desc.kinds.is_empty(), "{}", desc.name);

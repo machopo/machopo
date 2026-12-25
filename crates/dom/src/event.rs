@@ -166,6 +166,11 @@ pub struct EventTargetImpl {
     pub(crate) event_source: Member<crate::EventSourceData>,
     /// A `BroadcastChannel`'s payload (`broadcast_channel`).
     pub(crate) broadcast_channel: Member<crate::BroadcastChannelData>,
+    /// A `MediaSource`'s, a `SourceBuffer`'s, and a `SourceBufferList`'s data
+    /// (`media_source`).
+    pub(crate) media_source: Member<crate::media_source::MediaSourceData>,
+    pub(crate) source_buffer: Member<crate::media_source::SourceBufferData>,
+    pub(crate) source_buffer_list: Member<crate::media_source::SourceBufferListData>,
     /// `new EventTarget()`'s: the execution context of the realm whose
     /// script made it, its relevant global's.
     context: Member<crate::ExecutionContext>,
@@ -2001,6 +2006,9 @@ impl<'gc> Cx<'_, 'gc> {
                 websocket: None,
                 event_source: None,
                 broadcast_channel: None,
+                media_source: None,
+                source_buffer: None,
+                source_buffer_list: None,
                 context: None,
                 wrapper: (),
             },

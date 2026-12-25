@@ -123,6 +123,7 @@ mod markup;
 mod media_controls;
 mod media_element;
 mod media_query_list;
+mod media_source;
 mod menu_list;
 mod message;
 pub mod module;

@@ -292,6 +292,13 @@
 - 有 `loop` 的 `<audio>` 在這些情形接回開頭時有空隙（跳回去，和 Chromium 的一樣）：檔案不到 10 ms、最後一段聲音已經送出去才設 `loop`、不知道總長度的檔案開頭已經丟掉（那時回到還留著的最前面；哪裡都不能跳的就播完）。
 - `<audio>` 暫停時跳到最後，`ended` 是 true，但是不發 `ended` 事件，和 Chrome 一樣（HTML 和 Firefox 會發）。
 - `<audio>` 的網址裡的 `#t=`（Media Fragments）沒有作用，從頭開始播。
+- `MediaSource`（網頁用 script 一段一段餵）：
+  - 只收 MP4（分段的；裡面是 H.264、VP9、AAC、MP3、Opus 或 FLAC）。WebM 不收，`isTypeSupported()` 回答 `false`；`audio/mpeg`、`audio/aac` 也不收（Chromium 收，Firefox 的正式版不收）。
+  - 播到一半換設定（影像的大小或編碼、聲音的取樣率或聲道數）是錯誤（`MEDIA_ERR_DECODE`），也沒有 `changeType()`：會換畫質的播放器播不了。
+  - 記憶體沒有上限：餵進來的一直留著，到網頁自己 `remove()` 或不播了為止，`appendBuffer()` 不會丟 `QuotaExceededError`。Chromium 滿了（影像 150 MiB、聲音 12 MiB）先丟播過的。
+  - 沒有 `setLiveSeekableRange()`、`clearLiveSeekableRange()`：長度是無限的時候，`seekable` 到現有資料的最後面為止。
+  - 只能在頁面上用，worker 裡沒有（`MediaSourceHandle`、`canConstructInDedicatedWorker`）；也沒有 `ManagedMediaSource`、`srcObject` 和 `SourceBuffer` 的 `audioTracks`、`videoTracks`、`textTracks`。
+  - 規範說 `loadedmetadata`、`loadeddata` 在那次 `appendBuffer()` 的 `updateend` 之前；這裡和 Chromium 一樣，由播放的 thread 說，多半在之後（Firefox 照規範）。
 - `HTMLMediaElement` 沒有 `loading`（`loading=lazy` 的 `<audio>` 馬上載入）、`srcObject`、`textTracks`、`audioTracks`、`videoTracks`、`addTextTrack()`、`captureStream()`、`setSinkId()`、`mediaKeys`；CSS 沒有 `:playing`、`:paused`、`:seeking`、`:buffering`、`:stalled`、`:muted`、`:volume-locked`。
 - `<audio controls>` 的控制列照 Chrome 152（300 × 54，太窄時藏掉的順序也是），不同的地方：
   - 「⋮」直接列出 8 種速度，沒有「下載」，所以 `controlsList` 只有 `noplaybackrate`（和 `<video>` 的 `nofullscreen`）有作用；有了它、或長度是無限的（電台）時沒有「⋮」（Chrome 還有「下載」）。
@@ -461,7 +468,7 @@
   - 用 `target=_blank` 等開到新分頁的 blob URL，要等 embedder 開好分頁才載入，那時可能已經撤銷了。
   - shared worker 撤銷別人登記的網址（例如它的文件的），撤銷還在往 UI thread 的路上時 Browser 剛好因為沒有 client 結束它：那個網址到 renderer 結束之前，導覽照樣載得到（子資源已經擋下）。UI thread 結束 worker 時就忘了它的 partition，晚到的撤銷找不到它。
   - blob 的 `Content-Type` 照 blob 的 type 送，不檢查是不是合法的 MIME type；`Range` 的單位不分大小寫。兩者都照 Chrome 152，WPT 要求的是空的 type 和分大小寫。
-- `URL` 和 `URLSearchParams`：沒有 `webkitURL` 這個舊名字；`URL.createObjectURL` 只收 `Blob`（沒有 `MediaSource`）。解析用 `url` crate（2.5.8）和它的 `idna`，和 URL Standard 不一致的地方不在 machopo 這邊修：WPT 的 URL 資料（2026-10-08）`urltestdata` 896 個裡 69 個不過（`file:` URL 的 host 和多個斜線、Windows 的磁碟代號 `|`、opaque path 結尾的空白沒有編碼成 `%20`、IPv4 形式的 host 裡的 `xn--` 標籤），setter 278 個裡 22 個，`toascii` 87 個裡 21 個，`IdnaTestV2` 2671 個裡 759 個（大多是 `xn--` 標籤解碼之後的檢查比規範嚴）。Lua 的 runtime 把 table 當成 record 時，順序是 Lua 的 `next` 的（Lua 的 table 沒有別的順序），JS 的物件和 wasm 的 `list<tuple<…>>` 照給的順序。
+- `URL` 和 `URLSearchParams`：沒有 `webkitURL` 這個舊名字。解析用 `url` crate（2.5.8）和它的 `idna`，和 URL Standard 不一致的地方不在 machopo 這邊修：WPT 的 URL 資料（2026-10-08）`urltestdata` 896 個裡 69 個不過（`file:` URL 的 host 和多個斜線、Windows 的磁碟代號 `|`、opaque path 結尾的空白沒有編碼成 `%20`、IPv4 形式的 host 裡的 `xn--` 標籤），setter 278 個裡 22 個，`toascii` 87 個裡 21 個，`IdnaTestV2` 2671 個裡 759 個（大多是 `xn--` 標籤解碼之後的檢查比規範嚴）。Lua 的 runtime 把 table 當成 record 時，順序是 Lua 的 `next` 的（Lua 的 table 沒有別的順序），JS 的物件和 wasm 的 `list<tuple<…>>` 照給的順序。
 - shadow DOM 有 shadow tree（`attachShadow()`、`shadowRoot`、`ShadowRoot` 的設定、markup 和 `getElementById`），裡面的節點和 host 一起算在 document 裡（`isConnected`、`getRootNode({ composed })`、執行 `<script>`、載入 `<iframe>`，`clonable` 的跟著 host 複製），事件經過 shadow root 到 host、retarget（`composed`、`composedPath()`、`relatedTarget`），`activeElement` 照 shadow tree retarget；還沒有的：
   - shadow tree 照 flat tree 算 style、排版、畫出來（host 的盒子裝它的 shadow tree，slot 的位置是分配到的節點或 fallback，沒有分配到 slot 的子節點沒有盒子（style 照樣算、從 host 繼承，`getComputedStyle` 讀得到，和 Chrome 一樣）；shadow tree 的 `<style>` 和 `adoptedStyleSheets` 只套用到那棵樹，分配到 slot 的節點從 slot 繼承；`:host`、`:host()`、`::slotted()`，不同樹的宣告照 css-scoping 的順序 cascade）。沒有 `::part()`、`exportparts`、`:host-context()`、`:has-slotted`。`:host()` 的參數裡的 `:host` 照樣成立（`:host(:host)` 符合 host；規範和 Chrome 不符合：比對參數時 host 不是 featureless 的）：比對是 `selectors` crate 的，不在 machopo 這邊繞過。shadow tree 裡的 `<link rel=stylesheet>` 照樣載入、只套用到那棵樹（Chrome 也是），但不擋住 render 和 parser 的 script（Blink 的 render-blocking 只算 document tree 的）。`elementFromPoint` 照 DOM 的規則 retarget（`document` 的回答 host，`ShadowRoot` 也有，回答它的樹裡的），文字回答它的 parent 元素；`elementsFromPoint` 只列出自己的盒子在那一點的元素，沒有盒子的 slot 不會因為它的 fallback 文字被列出（WPT 的 `DocumentOrShadowRoot-prototype-elementFromPoint.html` 有四項因此失敗）。
   - shadow tree 與 `<slot>` 內的元素已納入 Tab 循序焦點導覽（`delegatesFocus` 的 host 在 Tab 與 `<dialog>`／popover 開啟聚焦步驟中會跳過 host 並進入其 shadow tree），但一般 `host.focus()` 尚未自動委派焦點給 shadow tree 裡的元素。

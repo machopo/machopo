@@ -7,11 +7,11 @@
 //! change (URL Standard's "update steps"). And `createObjectURL`,
 //! `revokeObjectURL` (File API's): the host keeps the blob URLs.
 
-use dom::{Blob, DomString, Url as UrlObject, UrlSearchParams};
+use dom::{DomString, Url as UrlObject, UrlSearchParams};
 use elise::Gc;
 use url::{Url, form_urlencoded, quirks};
 
-use crate::typed::{OpFront, StringPairsInit};
+use crate::typed::{BlobOrMediaSourceParam, OpFront, StringPairsInit};
 use crate::{ApiCx, ApiError, DomStr};
 
 /// URL Standard's "API URL parser": `input` against `base`, if given; a
@@ -78,11 +78,12 @@ pub(crate) fn can_parse<'gc>(
 
 /// `URL.createObjectURL(obj)`: a new blob URL for the blob (File API's
 /// "generate a new blob URL": `blob:`, the current realm's origin, `/`, a
-/// new UUID), which the host registers for the realm's document.
+/// new UUID), which the host registers for the realm's document. One for a
+/// `MediaSource` only its document knows.
 pub(crate) fn create_object_url<'gc, O: OpFront>(
     op: &mut O,
     cx: &ApiCx<'_, 'gc>,
-    obj: Gc<'gc, Blob>,
+    obj: BlobOrMediaSourceParam<'gc>,
 ) -> Result<DomStr<'gc>, ApiError> {
     let context = op
         .current_context(cx)
@@ -91,7 +92,14 @@ pub(crate) fn create_object_url<'gc, O: OpFront>(
         .context_origin(context)
         .map_or_else(|| "null".to_owned(), |origin| origin.ascii_serialization());
     let url = format!("blob:{origin}/{}", crate::crypto::new_uuid());
-    cx.register_context_blob_url(context, url.clone(), cx.blob_data(obj).clone());
+    match obj {
+        BlobOrMediaSourceParam::Blob(blob) => {
+            cx.register_context_blob_url(context, url.clone(), cx.blob_data(blob).clone());
+        }
+        BlobOrMediaSourceParam::MediaSource(source) => {
+            cx.register_media_source_url(context, source, url.clone());
+        }
+    }
     Ok(DomStr::fresh(url))
 }
 
@@ -114,7 +122,10 @@ pub(crate) fn revoke_object_url<'gc, O: OpFront>(
     {
         return Ok(());
     }
-    cx.revoke_context_blob_url(context, parsed.into());
+    let url = String::from(parsed);
+    if !cx.revoke_media_source_url(context, &url) {
+        cx.revoke_context_blob_url(context, url);
+    }
     Ok(())
 }
 

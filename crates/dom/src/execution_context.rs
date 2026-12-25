@@ -89,6 +89,9 @@ pub struct ExecutionContext {
     /// Its media elements that have a player, or something to come of them
     /// (`media`): weak but for those.
     pub(crate) media: Member<HeapVector<crate::media::MediaRef>>,
+    /// What its `MediaSource`s' object URLs stand for (`media_source`), till they
+    /// are revoked.
+    pub(crate) media_source_urls: Member<HeapVector<crate::media_source::MediaSourceUrl>>,
     /// Lazily allocated IndexedDB factory and GC roots (`indexed_db`).
     pub(crate) indexed_db: Member<crate::IdbContextData>,
     /// The blob reads queued (`text()`, `arrayBuffer()`, `bytes()`), by
@@ -156,6 +159,7 @@ impl<'gc> Cx<'_, 'gc> {
                 broadcast_channels: None,
                 kept_broadcast_channels: None,
                 media: None,
+                media_source_urls: None,
                 indexed_db: None,
                 blob_reads: LocalExternal::new(Cell::new(Vec::new())),
                 csp_violations: LocalExternal::new(Cell::new(Vec::new())),

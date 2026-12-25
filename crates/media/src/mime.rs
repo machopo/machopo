@@ -121,7 +121,8 @@ pub fn can_play_type(essence: &str, codecs: &str) -> CanPlay {
 
 /// Whether a page can give files of the type `essence` (lowercase) with `codecs` as its
 /// `codecs` parameter piece by piece: `MediaSource.isTypeSupported()`. It has to say
-/// just what is in them.
+/// which codecs are in them, but it may not be sure that they can be played: some pages name
+/// a level that there isn't, which Chromium lets them.
 pub fn can_be_pushed(essence: &str, codecs: &str) -> bool {
     pushed(essence, codecs).is_some()
 }
@@ -164,8 +165,8 @@ fn is_one_of<T: PartialEq>(one: Option<T>, all: &[T]) -> bool {
 /// See [`can_be_pushed`].
 pub(crate) fn pushed(essence: &str, codecs: &str) -> Option<Pushed> {
     let is_one = matches!(essence, "audio/mp4" | "video/mp4");
-    // It isn't that sure of any without codecs.
-    if !is_one || can_play_type(essence, codecs) != CanPlay::Probably {
+    let is_said = !codecs.trim_ascii().is_empty();
+    if !is_one || !is_said || can_play_type(essence, codecs) == CanPlay::No {
         return None;
     }
     let mut pushed = Pushed {
@@ -175,6 +176,8 @@ pub(crate) fn pushed(essence: &str, codecs: &str) -> Option<Pushed> {
     };
     for codec in codecs.split(',').map(str::trim_ascii) {
         match codec {
+            // Of which kind, that doesn't say.
+            ANY_MPEG_4 | "avc1" | "avc3" => return None,
             "mp3" | "mp4a.69" | "mp4a.6B" => pushed.audio.push(AudioCodec::Mp3),
             "opus" | "Opus" => pushed.audio.push(AudioCodec::Opus),
             "flac" | "fLaC" => pushed.audio.push(AudioCodec::Flac),
@@ -330,7 +333,12 @@ mod tests {
             ("video/mp4", "mp4a.40.2", true),
             ("video/mp4", "Opus", true),
             ("video/mp4", "vp09.00.10.08", true),
+            // Of level 0.1, and of a profile that few make.
+            ("video/mp4", "avc1.4D4001", true),
+            ("video/mp4", "avc3.58001e", true),
             ("video/mp4", "avc1", false),
+            ("video/mp4", "avc3, mp4a.40.2", false),
+            ("video/mp4", "avc1.4d001e, mp4a.40", false),
             ("video/mp4", "vp8", false),
             ("video/mp4", "vorbis", false),
             // They play, but only as whole files.

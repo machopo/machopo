@@ -5,6 +5,7 @@
 //! All of it is behind one lock, which is held for no longer than it takes to put a
 //! frame where it belongs.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -19,7 +20,7 @@ use crate::mime::{self, Pushed};
 use crate::mp4_stream_parser::Mp4StreamParser;
 use crate::packet_times::{MICROSECONDS, PacketTimes, last_while, scale};
 use crate::source_buffer_stream::{Ahead, ReadFrame, SourceBufferStream};
-use crate::stream_parser::{InitSegment, Parsed, TrackKind};
+use crate::stream_parser::{CodedFrame, InitSegment, Parsed, TrackKind};
 use crate::track_reader::TrackReader;
 use crate::video::{VideoConfig, VideoPacket};
 
@@ -185,6 +186,10 @@ impl Chunks {
         }
     }
 
+    fn are_all_known(&self) -> bool {
+        self.buffers.iter().all(|buffer| buffer.init.is_some())
+    }
+
     /// Until when there is something of any track.
     fn end(&mut self) -> i64 {
         let streams = self.buffers.iter_mut().flat_map(Buffer::streams_mut);
@@ -212,7 +217,7 @@ impl Chunks {
             buffer.pictures = pictures.map(|_| SourceBufferStream::new(TrackKind::Pictures));
             buffer.init = Some(init);
         }
-        self.is_known = self.buffers.iter().all(|buffer| buffer.init.is_some());
+        self.is_known = self.are_all_known();
         Ok(())
     }
 }
@@ -285,25 +290,24 @@ impl ChunkDemuxer {
     }
 
     /// There is nothing more to come, until it [goes on](Self::reopen): it has as many
-    /// seconds as there are.
+    /// seconds as there are, though that be none (where Chromium leaves it as it was).
     pub fn end_of_stream(&self) {
         let mut chunks = self.lock();
         chunks.set_ended(true);
-        let end = chunks.end();
-        if end > 0 {
-            chunks.duration = seconds(end);
-        }
+        chunks.duration = seconds(chunks.end());
     }
 
     pub fn reopen(&self) {
         self.lock().set_ended(false);
     }
 
-    /// From when until when there is something of all of it, in order.
+    /// From when until when there is something of all of it, in order: of all that is
+    /// known, as a buffer may be there for long before anything comes for it.
     pub fn buffered(&self) -> Vec<(f64, f64)> {
         let chunks = &mut *self.lock();
         let is_ended = chunks.is_ended;
         let buffers = chunks.buffers.iter_mut();
+        let buffers = buffers.filter(|buffer| buffer.init.is_some());
         let ranges = buffers.map(|buffer| buffer.buffered(is_ended));
         in_seconds(intersection(ranges.collect(), is_ended))
     }
@@ -315,11 +319,16 @@ impl ChunkDemuxer {
         TrackReader::New(Box::new(move || chunks.demuxer(tracks)))
     }
 
-    /// The same, once it is known what there is: none before that.
+    /// The same, once it is known what there is: none before that, which is no use if
+    /// the page says that this was all.
     pub(crate) fn demuxer(&self, tracks: Tracks) -> Result<Option<Box<dyn Demuxer>>, Error> {
         let mut chunks = self.lock();
         if !chunks.is_known {
-            return Ok(None);
+            return if chunks.is_ended {
+                Err(Error::NotSupported)
+            } else {
+                Ok(None)
+            };
         }
         let (mut sound, mut pictures) = (None, None);
         for buffer in &chunks.buffers {
@@ -378,18 +387,39 @@ impl SourceBufferState {
     /// [`reset`](Self::reset).
     pub fn parse(&mut self) -> Result<bool, Error> {
         let mut left = SLICE;
-        while let Some(parsed) = self.parser.next()? {
-            let bytes = match &parsed {
-                Parsed::Frame(_, frame) => frame.data.len(),
-                Parsed::Init(_) | Parsed::SegmentEnd => 0,
+        let mut frames = Frames::default();
+        let read = loop {
+            let bytes = match self.parser.next() {
+                Ok(Some(Parsed::Frame(kind, frame))) => {
+                    let bytes = frame.data.len();
+                    frames.of(kind).push_back(frame);
+                    bytes
+                }
+                Ok(Some(parsed)) => {
+                    self.take_frames(&mut frames)?;
+                    self.take(parsed)?;
+                    0
+                }
+                Ok(None) => break Ok(false),
+                Err(error) => break Err(error),
             };
-            self.take(parsed)?;
             let Some(rest) = left.checked_sub(bytes.saturating_add(PER_FRAME)) else {
-                return Ok(true);
+                break Ok(true);
             };
             left = rest;
+        };
+        self.take_frames(&mut frames)?;
+        read
+    }
+
+    /// In the order in which they are decoded: a file may have all sound of a moment
+    /// after its pictures, or before, and what comes first of either says where in a
+    /// sequence all is.
+    fn take_frames(&mut self, frames: &mut Frames) -> Result<(), Error> {
+        while let Some((kind, frame)) = frames.pop() {
+            self.take(Parsed::Frame(kind, frame))?;
         }
-        Ok(false)
+        Ok(())
     }
 
     pub(crate) fn take(&mut self, parsed: Parsed) -> Result<(), Error> {
@@ -424,6 +454,13 @@ impl SourceBufferState {
     pub fn reset(&mut self) {
         self.parser.reset();
         self.processor.reset();
+    }
+
+    /// It is known what it has: MSE's "initialization segment" has come.
+    pub fn is_known(&self) -> bool {
+        let chunks = &mut *self.chunks.lock();
+        let buffer = chunks.buffer(self.id);
+        buffer.is_some_and(|buffer| buffer.init.is_some())
     }
 
     /// It is in the middle of what MSE calls a "media segment".
@@ -472,9 +509,39 @@ impl SourceBufferState {
 }
 
 impl Drop for SourceBufferState {
+    /// If it was the only one of which it wasn't known what it has, there is no more to
+    /// wait for.
     fn drop(&mut self) {
         let mut chunks = self.chunks.lock();
         chunks.buffers.retain(|buffer| buffer.id != self.id);
+        chunks.is_known |= !chunks.buffers.is_empty() && chunks.are_all_known();
+    }
+}
+
+/// What was parsed of each track and is still to be taken.
+#[derive(Default)]
+struct Frames {
+    sound: VecDeque<CodedFrame>,
+    pictures: VecDeque<CodedFrame>,
+}
+
+impl Frames {
+    fn of(&mut self, kind: TrackKind) -> &mut VecDeque<CodedFrame> {
+        match kind {
+            TrackKind::Sound => &mut self.sound,
+            TrackKind::Pictures => &mut self.pictures,
+        }
+    }
+
+    /// The one that is decoded first; of two at once the sound, as in Chromium.
+    fn pop(&mut self) -> Option<(TrackKind, CodedFrame)> {
+        let next = |frames: &VecDeque<CodedFrame>| frames.front().map(|frame| frame.dts);
+        let kind = match (next(&self.sound), next(&self.pictures)) {
+            (Some(sound), Some(pictures)) if pictures < sound => TrackKind::Pictures,
+            (Some(_), _) => TrackKind::Sound,
+            (None, _) => TrackKind::Pictures,
+        };
+        Some((kind, self.of(kind).pop_front()?))
     }
 }
 
@@ -614,7 +681,6 @@ pub(crate) mod tests {
     use super::*;
     use crate::audio::{AudioCodec, AudioConfig};
     use crate::data_source::{DataSource, Jumps, ReadError};
-    use crate::stream_parser::CodedFrame;
     use crate::track_reader::Read as Got;
     use crate::video::VideoCodec;
 
@@ -1110,12 +1176,12 @@ pub(crate) mod tests {
         assert_eq!(chunks.duration(), f64::INFINITY);
         chunks.end_of_stream();
         assert_eq!(chunks.duration(), 0.03);
-        // There is nothing to go by.
+        // Nor is there more than nothing.
         assert!(chunks.set_duration(9.0));
         buffer.remove(0.0, f64::INFINITY);
         assert_eq!(chunks.buffered(), []);
         chunks.end_of_stream();
-        assert_eq!(chunks.duration(), 9.0);
+        assert_eq!(chunks.duration(), 0.0);
 
         let chunks = ChunkDemuxer::new();
         let mut buffer = buffer_for(&chunks, audio().as_ref(), None);
@@ -1123,6 +1189,67 @@ pub(crate) mod tests {
         assert_eq!(chunks.duration(), 7.0);
         buffer.take(said(8)).unwrap();
         assert_eq!(chunks.duration(), 7.0);
+    }
+
+    /// One that never said what it has isn't waited for once it is gone.
+    #[test]
+    fn what_there_is_once_the_others_are_gone() {
+        let chunks = ChunkDemuxer::new();
+        let mut buffers = [(); 3].map(|()| Some(buffer_for(&chunks, audio().as_ref(), None)));
+        let is_known = || chunks.lock().is_known;
+        buffers[1] = None;
+        assert!(!is_known());
+        let known = buffers[0].as_mut().unwrap();
+        known.take(init(audio(), None)).unwrap();
+        assert!(!is_known());
+        buffers[2] = None;
+        assert!(is_known());
+        // It stays so, though nothing is left.
+        buffers[0] = None;
+        assert!(is_known());
+
+        let chunks = ChunkDemuxer::new();
+        drop(buffer_for(&chunks, audio().as_ref(), None));
+        assert!(!chunks.lock().is_known);
+    }
+
+    /// A page that says that this was all before there was anything.
+    #[test]
+    fn it_ends_before_it_is_known_what_there_is() {
+        let chunks = ChunkDemuxer::new();
+        let _buffer = buffer_for(&chunks, audio().as_ref(), None);
+        let demuxer = || {
+            chunks
+                .demuxer(Tracks::SoundAndPictures)
+                .map(|open| open.is_some())
+        };
+        assert_eq!(demuxer(), Ok(false));
+        chunks.end_of_stream();
+        assert_eq!(demuxer(), Err(Error::NotSupported));
+        chunks.reopen();
+        assert_eq!(demuxer(), Ok(false));
+    }
+
+    /// A buffer counts from when it is known what it has.
+    #[test]
+    fn what_there_is_of_those_that_are_known() {
+        let chunks = ChunkDemuxer::new();
+        let mut sound = buffer_for(&chunks, audio().as_ref(), None);
+        let mut pictures = buffer_for(&chunks, None, video().as_ref());
+        assert!(!sound.is_known());
+        assert_eq!(chunks.buffered(), []);
+        sound.take(init(audio(), None)).unwrap();
+        assert!(sound.is_known() && !pictures.is_known());
+        assert_eq!(chunks.buffered(), []);
+        give(&mut sound, SOUND, &[0, 10, 20]);
+        assert_eq!(chunks.buffered(), [(0.0, 0.03)]);
+        pictures.take(init(None, video())).unwrap();
+        assert_eq!(chunks.buffered(), []);
+        give(&mut pictures, PICTURES, &[0, 10]);
+        assert_eq!(chunks.buffered(), [(0.0, 0.02)]);
+        // One that is gone doesn't.
+        drop(pictures);
+        assert_eq!(chunks.buffered(), [(0.0, 0.03)]);
     }
 
     #[test]
@@ -1371,6 +1498,95 @@ pub(crate) mod tests {
         assert!(taken.next().is_none());
         assert!(counts.len() == 3 && counts[0] < 250, "{counts:?}");
         assert_eq!(buffer.parse(), Ok(false));
+    }
+
+    /// Of a file with all the pictures of a moment before its sound, or after it.
+    #[test]
+    fn frames_are_taken_in_the_order_in_which_they_are_decoded() {
+        let frame = |dts| CodedFrame {
+            data: Vec::new().into(),
+            pts: dts,
+            dts,
+            duration: 10,
+            skip_start: 0,
+            skip_end: 0,
+            is_key: true,
+        };
+        let mut frames = Frames::default();
+        for (kind, dts) in [
+            (PICTURES, 0),
+            (PICTURES, 10),
+            (PICTURES, 25),
+            (SOUND, 0),
+            (SOUND, 10),
+            (SOUND, 20),
+            (SOUND, 25),
+            // However it is in its own track.
+            (SOUND, 5),
+            (PICTURES, 40),
+        ] {
+            frames.of(kind).push_back(frame(dts));
+        }
+        let taken = std::iter::from_fn(|| frames.pop());
+        let taken: Vec<_> = taken.map(|(kind, frame)| (kind, frame.dts)).collect();
+        assert_eq!(
+            taken,
+            [
+                (SOUND, 0),
+                (PICTURES, 0),
+                (SOUND, 10),
+                (PICTURES, 10),
+                (SOUND, 20),
+                (SOUND, 25),
+                (SOUND, 5),
+                (PICTURES, 25),
+                (PICTURES, 40),
+            ]
+        );
+
+        // Its pictures are first in the file, and are played later than its sound.
+        let bytes = file("pictures-fragments.mp4");
+        let mut parser = Mp4StreamParser::new(false);
+        parser.push(bytes.clone());
+        let mut firsts = Vec::new();
+        while let Some(parsed) = parser.next().unwrap() {
+            if let Parsed::Frame(kind, frame) = parsed
+                && firsts.iter().all(|(other, _)| *other != kind)
+            {
+                firsts.push((kind, frame.pts));
+            }
+        }
+        let chunks = ChunkDemuxer::new();
+        let mut buffer = chunks.add("video/mp4", "avc1.64000c, mp4a.40.2").unwrap();
+        buffer.set_mode(AppendMode::Sequence);
+        buffer.push(bytes);
+        assert_eq!(buffer.parse(), Ok(false));
+        let first = firsts.iter().map(|(_, pts)| *pts).min();
+        assert_eq!(
+            first.map(|pts| -seconds(pts)),
+            Some(buffer.timestamp_offset()),
+            "{firsts:?}"
+        );
+    }
+
+    #[test]
+    fn what_came_before_what_is_broken_is_there() {
+        // The data of a fragment ends sooner than it says, so that something in it is
+        // taken for a box; and what has pictures, which it isn't for, comes next.
+        let whole = file("chirp-fragments.m4a");
+        let mut short = whole.clone();
+        let data = short.windows(4).position(|kind| kind == b"mdat").unwrap();
+        let len = &mut short[data - 4..data];
+        let half = u32::from_be_bytes((&*len).try_into().unwrap()) / 2;
+        len.copy_from_slice(&half.to_be_bytes());
+        let other = [whole, file("pictures-fragments.mp4")].concat();
+        for (bytes, error) in [(short, Error::Malformed), (other, Error::NotSupported)] {
+            let chunks = ChunkDemuxer::new();
+            let mut buffer = chunks.add("audio/mp4", "mp4a.40.2").unwrap();
+            buffer.push(bytes);
+            assert_eq!(buffer.parse(), Err(error));
+            assert_eq!(buffer.buffered().len(), 1);
+        }
     }
 
     #[test]

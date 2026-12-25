@@ -10910,6 +10910,15 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         ObjectRef::EventTarget(target) if cx.is_offscreen_canvas(target) => {
             const { crate::declare::interface_index("OffscreenCanvas") }
         }
+        ObjectRef::EventTarget(target) if cx.is_media_source(target) => {
+            const { crate::declare::interface_index("MediaSource") }
+        }
+        ObjectRef::EventTarget(target) if cx.is_source_buffer(target) => {
+            const { crate::declare::interface_index("SourceBuffer") }
+        }
+        ObjectRef::EventTarget(target) if cx.is_source_buffer_list(target) => {
+            const { crate::declare::interface_index("SourceBufferList") }
+        }
         ObjectRef::EventTarget(target) if cx.is_font_face_set(target) => {
             const { crate::declare::interface_index("FontFaceSet") }
         }
@@ -11561,6 +11570,67 @@ impl ArgType for CanvasImageSource {
             }
         }
         Err(canvas_image_source_error(index))
+    }
+}
+
+/// WebIDL's `(Blob or MediaSource)` (`URL.createObjectURL()`'s `obj`).
+pub struct BlobOrMediaSource;
+
+/// What a [`BlobOrMediaSource`] is as taken by the front end.
+pub enum BlobOrMediaSourceTaken<N> {
+    Blob(N),
+    EventTarget(N),
+}
+
+/// What a [`BlobOrMediaSource`] is in the operation.
+#[derive(Clone, Copy)]
+pub enum BlobOrMediaSourceParam<'gc> {
+    Blob(Gc<'gc, dom::Blob>),
+    MediaSource(Gc<'gc, dom::EventTargetImpl>),
+}
+
+fn blob_or_media_source_error(index: usize) -> ApiError {
+    ApiError::type_error(format!(
+        "parameter {} is not of type '(Blob or MediaSource)'.",
+        index.saturating_add(1)
+    ))
+}
+
+impl ArgType for BlobOrMediaSource {
+    const DESC: TypeDesc = TypeDesc::Union(&["Blob", "MediaSource"]);
+    type Taken<T: FrontTypes> = BlobOrMediaSourceTaken<T::Node>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = BlobOrMediaSourceParam<'gc>;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<BlobOrMediaSourceTaken<F::Node>> {
+        if let Some(blob) = front.object_if::<dom::Blob>(index) {
+            return Some(BlobOrMediaSourceTaken::Blob(blob));
+        }
+        if let Some(target) = front.object_if::<dom::EventTargetImpl>(index) {
+            return Some(BlobOrMediaSourceTaken::EventTarget(target));
+        }
+        front.throw(blob_or_media_source_error(index));
+        None
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        op: &mut O,
+        cx: &ApiCx<'_, 'gc>,
+        taken: &'a BlobOrMediaSourceTaken<O::Node>,
+        index: usize,
+    ) -> Result<BlobOrMediaSourceParam<'gc>, ApiError> {
+        match taken {
+            BlobOrMediaSourceTaken::Blob(blob) => {
+                let blob = op.object::<dom::Blob>(cx, blob);
+                Ok(BlobOrMediaSourceParam::Blob(blob))
+            }
+            BlobOrMediaSourceTaken::EventTarget(target) => {
+                let target = op.object::<dom::EventTargetImpl>(cx, target);
+                let source = cx.is_media_source(target).then_some(target);
+                source
+                    .map(BlobOrMediaSourceParam::MediaSource)
+                    .ok_or_else(|| blob_or_media_source_error(index))
+            }
+        }
     }
 }
 
@@ -13082,6 +13152,8 @@ marked_objects! {
     OffscreenCanvasObject: dom::EventTargetImpl, is_offscreen_canvas, "an OffscreenCanvas", EventTarget;
     /// A document's `FontFaceSet` (`document.fonts`).
     FontFaceSetObject: dom::EventTargetImpl, is_font_face_set, "a FontFaceSet", EventTarget;
+    MediaSourceObject: dom::EventTargetImpl, is_media_source, "a MediaSource", EventTarget;
+    SourceBufferListObject: dom::EventTargetImpl, is_source_buffer_list, "a SourceBufferList", EventTarget;
     /// `GeolocationPosition`'s and `GeolocationCoordinates`': none is made
     /// (machopo has no position), so the front end's check stops every call.
     NoPositionObject: dom::GeolocationPositionError, no_position, "a geolocation position", GeolocationPositionError;
@@ -13117,6 +13189,46 @@ fn is_offscreen_canvas<'gc>(cx: &ApiCx<'_, 'gc>, target: Gc<'gc, dom::EventTarge
 
 fn is_font_face_set<'gc>(cx: &ApiCx<'_, 'gc>, target: Gc<'gc, dom::EventTargetImpl>) -> bool {
     cx.is_font_face_set(target)
+}
+
+fn is_media_source<'gc>(cx: &ApiCx<'_, 'gc>, target: Gc<'gc, dom::EventTargetImpl>) -> bool {
+    cx.is_media_source(target)
+}
+
+fn is_source_buffer_list<'gc>(cx: &ApiCx<'_, 'gc>, target: Gc<'gc, dom::EventTargetImpl>) -> bool {
+    cx.is_source_buffer_list(target)
+}
+
+/// `SourceBuffer`'s objects. As an argument one is any event target: the member looks at
+/// which.
+pub struct SourceBufferObject;
+
+impl ObjectType for SourceBufferObject {
+    type Ref<'gc> = Gc<'gc, dom::EventTargetImpl>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        let buffer = op
+            .this_as::<dom::EventTargetImpl>(cx)
+            .expect("the front end's checks: `this` is an event target");
+        debug_assert!(
+            cx.is_source_buffer(buffer),
+            "the front end's checks: `this` is a SourceBuffer"
+        );
+        buffer
+    }
+
+    fn object<'gc>(buffer: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::EventTarget(buffer)
+    }
+
+    fn take_arg<F: Front>(front: &mut F, index: usize, interface: &str) -> Option<Option<F::Node>> {
+        front.object_arg::<dom::EventTargetImpl>(index, interface)
+    }
+
+    fn arg<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, taken: &O::Node) -> Self::Ref<'gc> {
+        op.object::<dom::EventTargetImpl>(cx, taken)
+    }
 }
 
 fn no_position<'gc>(_: &ApiCx<'_, 'gc>, _: Gc<'gc, dom::GeolocationPositionError>) -> bool {

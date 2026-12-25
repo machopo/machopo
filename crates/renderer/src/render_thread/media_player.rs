@@ -1,6 +1,7 @@
-//! The players of the page's media elements (Blink's `WebMediaPlayerImpl`): each has
-//! a [`Download`] of its file, a [`media::Player`] that plays that, and an
-//! element that is told what becomes of it.
+//! The players of the page's media elements (Blink's `WebMediaPlayerImpl`): each has a
+//! [`media::Player`], and an element that is told what becomes of it ([`Playback`]). One
+//! plays what its page gives it (`media_source`), any other a file ([`FilePlayer`]), of
+//! which it has a [`Download`].
 //!
 //! The file's bytes don't pass through the main thread: they are taken out of
 //! the response's pipe on the thread they arrive on, and read by the player on
@@ -39,6 +40,7 @@ use protocol::viz::VideoStreamId;
 use protocol::{BoundedUrl, LocalFrameToken};
 use site::mixed_content::ResourceKind;
 
+use super::media_source::PagePlayer;
 use crate::compositing::ShownVideo;
 use crate::loader::RequestUrls;
 use crate::task_queue::MainThreadScheduler;
@@ -66,6 +68,8 @@ pub(crate) enum MediaEvent {
     Rested(u32),
     /// There is no such file.
     NoFile,
+    /// It is to play what its page gives it.
+    Begins,
     /// Its pictures go to this stream from now on.
     Stream(VideoStreamId),
 }
@@ -99,9 +103,9 @@ struct Shared {
     // No borrow of these outlasts one operation of the map: an element may let
     // go of its player in any operation of the DOM's.
     /// By their numbers, till their elements have no more use for them.
-    players: RefCell<HashMap<u64, Rc<ElementPlayer>>>,
-    /// By the last request each has sent for its file.
-    by_request: RefCell<HashMap<u64, Rc<ElementPlayer>>>,
+    players: RefCell<HashMap<u64, ElementPlayer>>,
+    /// Those of files, by the last request each has sent for its.
+    by_request: RefCell<HashMap<u64, Rc<FilePlayer>>>,
     /// What is drawn now, while a frame is made.
     frame: Cell<Option<SeenAt>>,
 }
@@ -121,12 +125,9 @@ impl Default for MediaPlayers {
 
 /// What a player asks for its file with.
 pub(super) struct MediaRequest {
-    /// The first request's number, which is the player's then.
-    pub(super) id: u64,
     /// Without the `Range` that each has ([`all_from`](Self::all_from)).
     pub(super) request: ResourceRequest,
     pub(super) origin: dom_api::FetchOrigin,
-    pub(super) local_root: LocalFrameToken,
     pub(super) to_browser: BrowserSender,
     pub(super) network_agent: Rc<super::network_agent::NetworkAgent>,
     pub(super) request_urls: RequestUrls,
@@ -143,67 +144,102 @@ impl MediaRequest {
 }
 
 impl MediaPlayers {
-    /// The player for `load`, whose file `request` is about to ask for. Its
-    /// requests end as the element drops it.
+    /// The player for `load`, an element's of `local_root`, whose file `request` is about
+    /// to ask for as `id`: its number, too. Its requests end as the element drops it.
     pub(super) fn create(
         &self,
         load: &dom::MediaLoad,
+        (id, local_root): (u64, LocalFrameToken),
         request: MediaRequest,
         scheduler: &Arc<MainThreadScheduler>,
     ) -> Box<dyn dom::MediaPlayer> {
-        let id = request.id;
-        let player = Rc::new(ElementPlayer {
-            element: load.element,
-            load: load.player,
-            document: load.document,
-            threads: self.0.threads.clone(),
+        let player = Rc::new(FilePlayer {
+            playback: self.playback(load, (id, local_root), scheduler),
             budget: Arc::clone(&self.0.budget),
-            is_video: load.is_video,
-            stream: Cell::new(None),
-            rotation: Cell::new(None),
-            video_memory: Arc::clone(&self.0.video_memory),
-            scheduler: Arc::downgrade(scheduler),
             request,
             request_id: Cell::new(id),
             asked: Cell::new(0),
             file: RefCell::new(None),
+            download: RefCell::new(None),
             preload: Cell::new(preload(load.preload)),
-            volume: Cell::new(1.0),
-            speed: Cell::new((1.0, true)),
-            looping: Cell::new(false),
-            playing: Cell::new(false),
             played: Cell::new(false),
             rests: Cell::new(0),
-            seeks: Cell::new(0),
-            rounds: Cell::new(0),
-            started: RefCell::new(None),
-            picture: RefCell::new(None),
             head: RefCell::new(None),
-            opaque: Cell::new(false),
-            ready: Cell::new(None),
             duration: Cell::new(f64::NAN),
             downloading: Cell::new(true),
             told_downloading: Cell::new(true),
         });
-        for by in [&self.0.players, &self.0.by_request] {
-            by.borrow_mut().insert(id, Rc::clone(&player));
-        }
+        let mut by_request = self.0.by_request.borrow_mut();
+        by_request.insert(id, Rc::clone(&player));
+        drop(by_request);
+        self.handle(ElementPlayer::File(player))
+    }
+
+    /// The same, for a `load` that is of no file: its page gives it. It is begun in a
+    /// task ([`MediaEvent::Begins`]), as whoever asks for it has no pictures' memory at
+    /// hand; it may be given something before that.
+    pub(super) fn create_of_page(
+        &self,
+        load: &dom::MediaLoad,
+        (id, local_root): (u64, LocalFrameToken),
+        scheduler: &Arc<MainThreadScheduler>,
+    ) -> Box<dyn dom::MediaPlayer> {
+        let playback = self.playback(load, (id, local_root), scheduler);
+        playback.teller().tell(MediaEvent::Begins);
+        let player = Rc::new(PagePlayer::new(playback));
+        self.handle(ElementPlayer::Page(player))
+    }
+
+    fn handle(&self, player: ElementPlayer) -> Box<dyn dom::MediaPlayer> {
+        let mut players = self.0.players.borrow_mut();
+        players.insert(player.playback().id, player.clone());
+        drop(players);
         Box::new(Handle {
             player,
             players: self.clone(),
         })
     }
 
-    pub(super) fn player(&self, id: u64) -> Option<Rc<ElementPlayer>> {
+    fn playback(
+        &self,
+        load: &dom::MediaLoad,
+        (id, local_root): (u64, LocalFrameToken),
+        scheduler: &Arc<MainThreadScheduler>,
+    ) -> Playback {
+        Playback {
+            id,
+            element: load.element,
+            load: load.player,
+            document: load.document,
+            local_root,
+            threads: self.0.threads.clone(),
+            is_video: load.is_video,
+            stream: Cell::new(None),
+            rotation: Cell::new(None),
+            video_memory: Arc::clone(&self.0.video_memory),
+            scheduler: Arc::downgrade(scheduler),
+            volume: Cell::new(1.0),
+            speed: Cell::new((1.0, true)),
+            looping: Cell::new(false),
+            playing: Cell::new(false),
+            seeks: Cell::new(0),
+            rounds: Cell::new(0),
+            started: RefCell::new(None),
+            picture: RefCell::new(None),
+            opaque: Cell::new(false),
+            ready: Cell::new(None),
+        }
+    }
+
+    pub(super) fn player(&self, id: u64) -> Option<ElementPlayer> {
         self.0.players.borrow().get(&id).cloned()
     }
 
     /// What shows the pictures of the videos of `local_root`'s frames, by element.
     pub(super) fn videos(&self, local_root: LocalFrameToken) -> HashMap<NodeId, ShownVideo> {
         let players = self.0.players.borrow();
-        let its = players
-            .values()
-            .filter(|player| player.request.local_root == local_root);
+        let playbacks = players.values().map(ElementPlayer::playback);
+        let its = playbacks.filter(|player| player.local_root == local_root);
         its.filter_map(|player| {
             let shown = ShownVideo {
                 stream: player.stream.get()?,
@@ -225,12 +261,12 @@ impl MediaPlayers {
         self.0.frame.set(None);
         for player in self.0.players.borrow().values() {
             // Its decoder may have only so many.
-            player.picture.take();
+            player.playback().picture.take();
         }
     }
 
     /// The one whose file request `request_id` is for.
-    pub(super) fn of(&self, request_id: u64) -> Option<Rc<ElementPlayer>> {
+    pub(super) fn of(&self, request_id: u64) -> Option<Rc<FilePlayer>> {
         self.0.by_request.borrow().get(&request_id).cloned()
     }
 
@@ -238,7 +274,7 @@ impl MediaPlayers {
     /// that one, `request_id`; none if it isn't wanted any more.
     pub(super) fn ask_again(
         &self,
-        player: &Rc<ElementPlayer>,
+        player: &Rc<FilePlayer>,
         request_id: u64,
     ) -> Option<ResourceRequest> {
         player.cancel();
@@ -253,32 +289,63 @@ impl MediaPlayers {
 
 /// What an element has of its player.
 struct Handle {
-    player: Rc<ElementPlayer>,
+    player: ElementPlayer,
     players: MediaPlayers,
 }
 
 impl Drop for Handle {
     fn drop(&mut self) {
         let shared = &self.players.0;
-        shared.players.borrow_mut().remove(&self.player.request.id);
-        let request_id = self.player.request_id.get();
-        shared.by_request.borrow_mut().remove(&request_id);
+        let playback = self.player.playback();
+        shared.players.borrow_mut().remove(&playback.id);
         // Now, whoever has it for the moment.
-        let started = self.player.started.borrow_mut().take();
+        let started = playback.started.borrow_mut().take();
         drop(started);
-        self.player.cancel();
+        if let ElementPlayer::File(file) = &self.player {
+            let request_id = file.request_id.get();
+            shared.by_request.borrow_mut().remove(&request_id);
+            let download = file.download.borrow_mut().take();
+            drop(download);
+            file.cancel();
+        }
     }
 }
 
-/// An element's player. Before its file's response comes, it only keeps what
-/// it is to do.
-pub(super) struct ElementPlayer {
+/// An element's player.
+#[derive(Clone)]
+pub(super) enum ElementPlayer {
+    File(Rc<FilePlayer>),
+    Page(Rc<PagePlayer>),
+}
+
+impl ElementPlayer {
+    pub(super) fn playback(&self) -> &Playback {
+        match self {
+            Self::File(file) => &file.playback,
+            Self::Page(page) => &page.playback,
+        }
+    }
+
+    /// `event`, as the element is to be told of it.
+    pub(super) fn events(&self, event: MediaEvent) -> Vec<MediaPlayerEvent> {
+        match self {
+            Self::File(file) => file.events(event),
+            Self::Page(page) => page.events(event).into_iter().collect(),
+        }
+    }
+}
+
+/// What all players have, whatever they play. Before there is something to play, one only
+/// keeps what it is to do.
+pub(super) struct Playback {
+    /// Its number.
+    id: u64,
     pub(super) element: NodeId,
     /// Which of the element's loads it is of.
     pub(super) load: u64,
     pub(super) document: NodeId,
-    threads: MediaThreads,
-    budget: Arc<Budget>,
+    pub(super) local_root: LocalFrameToken,
+    pub(super) threads: MediaThreads,
     /// Its pictures are to be seen.
     is_video: bool,
     /// Where they go, and how they are turned, once known.
@@ -286,129 +353,52 @@ pub(super) struct ElementPlayer {
     rotation: Cell<Option<VideoRotation>>,
     video_memory: Arc<VideoMemory>,
     scheduler: Weak<MainThreadScheduler>,
-    pub(super) request: MediaRequest,
-    /// The last one sent, and from where on it asked for the file.
-    request_id: Cell<u64>,
-    asked: Cell<u64>,
-    /// Which file it is, once its first response has come.
-    file: RefCell<Option<File>>,
-    preload: Cell<Preload>,
     volume: Cell<f32>,
     /// How many times its speed, and whether its pitch is kept.
     speed: Cell<(f64, bool)>,
     looping: Cell<bool>,
     playing: Cell<bool>,
-    /// Now or before.
-    played: Cell<bool>,
-    /// How often there was enough of the file while it didn't play.
-    rests: Cell<u32>,
     /// How often it was sent elsewhere.
     seeks: Cell<u32>,
     /// How often it has started again since then, as it was told.
     rounds: Cell<u32>,
-    /// Once its response has come.
-    started: RefCell<Option<Started>>,
+    /// Once there is something to play.
+    pub(super) started: RefCell<Option<Player>>,
     /// What script had in the frame that is made.
     picture: RefCell<Option<VideoPicture>>,
-    /// Kept for DevTools.
-    head: RefCell<Option<Box<ResponseHead>>>,
-    /// The file is of another origin, and the page may know nothing of it.
+    /// It is of another origin, and the page may know nothing of it.
     opaque: Cell<bool>,
     /// How much there is, as the player last said.
     ready: Cell<Option<Ready>>,
-    duration: Cell<f64>,
-    /// Whether the file is being downloaded, and whether the element was told.
-    downloading: Cell<bool>,
-    told_downloading: Cell<bool>,
 }
 
-struct Started {
-    player: Player,
-    download: Arc<Download>,
-}
-
-impl ElementPlayer {
-    /// What its file is asked for by, if it hasn't changed since.
-    pub(super) fn url(&self) -> String {
-        let file = self.file.borrow();
-        let url = file.as_ref().map(|file| &file.url);
-        url.unwrap_or(&self.request.request.url).as_str().to_owned()
-    }
-
-    /// What its file is, for the page's console.
-    pub(super) fn resource_kind(&self) -> ResourceKind {
-        if self.is_video {
-            ResourceKind::Video
-        } else {
-            ResourceKind::Audio
+impl Playback {
+    fn teller(&self) -> Teller {
+        Teller {
+            scheduler: self.scheduler.clone(),
+            player: self.id,
         }
     }
 
-    /// Whether its last request may be redirected to `url`. The first may be led
-    /// anywhere; later ones ask for a part of what that one found, and the parts
-    /// of a file are to come from one origin.
-    pub(super) fn may_be_redirected_to(&self, url: &str) -> bool {
-        let file = self.file.borrow();
-        let Some(Ok(from)) = file.as_ref().map(|file| url::Url::parse(file.url.as_str())) else {
-            return true;
-        };
-        url::Url::parse(url).is_ok_and(|to| to.origin() == from.origin())
-    }
-
-    /// The head of its last request's response has come, and its body comes in
-    /// `pipe`. If it isn't its file's, it is given back. Its pictures are made by
-    /// `images`, those of the page's compositor.
-    pub(super) fn respond(
+    /// There is something to play: `new` makes what plays it, with its ways out for sound
+    /// and pictures. Those are made by `images`, those of the page's compositor.
+    pub(super) fn start(
         &self,
-        head: Box<ResponseHead>,
-        pipe: Consumer,
         images: Option<Arc<SharedImages>>,
-    ) -> Result<(), Box<ResponseHead>> {
-        // As one that comes from there directly may not be, once it was.
-        let opaque = head.tainting == ResponseTainting::Opaque;
-        self.opaque.set(self.opaque.get() || opaque);
-        let Some(part) = Part::of(&head, self.asked.get()) else {
-            return Err(head);
-        };
-        if let Some(started) = &*self.started.borrow() {
-            let same_len = match (part.len, started.download.byte_len()) {
-                (Some(len), Some(known)) => len == known,
-                _ => true,
-            };
-            let file = self.file.borrow();
-            if !same_len || !file.as_ref().is_some_and(|file| file.is_of(&head)) {
-                return Err(head);
-            }
-            started.download.respond(pipe, part.at, part.ranges);
-        } else if let Some(file) = File::of(&head) {
-            self.start(file, &part, pipe, images);
-        } else {
-            return Err(head);
-        }
-        if self.request.network_agent.enabled() {
-            *self.head.borrow_mut() = Some(head);
-        }
-        Ok(())
-    }
-
-    fn start(&self, file: File, part: &Part, pipe: Consumer, images: Option<Arc<SharedImages>>) {
+        new: impl FnOnce(
+            Arc<dyn AudioSinkFactory>,
+            Option<media::VideoOutput>,
+            Box<dyn PlayerClient>,
+        ) -> Player,
+    ) {
         let Some(scheduler) = self.scheduler.upgrade() else {
             return;
         };
-        let url = file.url.as_str();
-        let info = FileInfo {
-            len: part.len,
-            local: !["http:", "https:"].iter().any(|of| url.starts_with(of)),
-        };
-        *self.file.borrow_mut() = Some(file);
-        let teller = self.teller();
-        let download = Download::new(info, &self.budget, Box::new(teller.clone()));
-        download.respond(pipe, part.at, part.ranges);
         let sinks: Arc<dyn AudioSinkFactory> = match scheduler.audio_output() {
             Some(output) => Arc::new(output.clone()),
             None => Arc::new(NoOutput),
         };
-        let to_main = teller.clone();
+        let to_main = self.teller();
         let video = self.is_video.then(|| media::VideoOutput {
             sinks: Arc::new(VideoOutput {
                 images,
@@ -419,14 +409,7 @@ impl ElementPlayer {
                 .video_decoders()
                 .map(|decoders| Arc::new(decoders.clone()) as _),
         });
-        let player = Player::new(
-            Arc::clone(&download) as Arc<dyn DataSource>,
-            sinks,
-            video,
-            &self.threads,
-            self.preload.get(),
-            Box::new(teller),
-        );
+        let player = new(sinks, video, Box::new(self.teller()));
         player.set_volume(self.volume.get());
         let (rate, preserves_pitch) = self.speed.get();
         player.set_playback_rate(rate, preserves_pitch);
@@ -434,205 +417,62 @@ impl ElementPlayer {
         if self.playing.get() {
             player.play();
         }
-        *self.started.borrow_mut() = Some(Started { player, download });
+        *self.started.borrow_mut() = Some(player);
     }
 
-    /// What it wants is not to be had.
-    pub(super) fn is_not_answered(&self) {
-        // From where on is said to nobody.
-        self.next_request();
-        self.respond_end(false);
-    }
-
-    /// The response isn't its file's: there is none, if it was the first,
-    /// whatever the response has in it.
-    pub(super) fn refuse(&self) {
-        self.cancel();
-        self.respond_end(false);
-    }
-
-    /// The response's head, once, if DevTools are to be told how it ends.
-    pub(super) fn take_head(&self) -> Option<Box<ResponseHead>> {
-        self.head.borrow_mut().take()
-    }
-
-    /// No more of the response comes: it has, all of it, or it broke off, or
-    /// there never was one.
-    pub(super) fn respond_end(&self, complete: bool) {
-        match &*self.started.borrow() {
-            Some(started) => started.download.end(complete),
-            None => self.teller().tell(MediaEvent::NoFile),
-        }
-    }
-
-    /// What asks for the part of its file that is wanted now, if one is.
-    fn next_request(&self) -> Option<ResourceRequest> {
-        let (started, file) = (self.started.borrow(), self.file.borrow());
-        let url = file.as_ref()?.url.clone();
-        let from = started.as_ref()?.download.next_request()?;
-        self.asked.set(from);
-        let mut request = self.request.all_from(from);
-        request.url = url;
-        Some(request)
-    }
-
-    fn teller(&self) -> Teller {
-        Teller {
-            scheduler: self.scheduler.clone(),
-            player: self.request.id,
-        }
-    }
-
-    /// It doesn't play, or there is enough of its file for now: if both are so,
-    /// its connection is for others, soon.
-    ///
-    /// Not before it is known what enough is, though: that depends on how much of
-    /// the file a second has, which its player says before there is as much as it
-    /// loads for (as Chromium's `OnBufferingHaveEnough`).
-    fn rest(&self) {
-        if self.playing.get() || !self.has_what_it_loads_for() {
-            return;
-        }
-        let rests = self.rests.get().wrapping_add(1);
-        self.rests.set(rests);
-        if !self.played.get() {
-            self.let_go();
-        } else if let Some(scheduler) = self.scheduler.upgrade() {
-            let at = Instant::now().checked_add(KEEPS_CONNECTION);
-            scheduler.post_media_event(self.request.id, MediaEvent::Rested(rests), at);
-        }
-    }
-
-    fn let_go(&self) {
-        let started = self.started.borrow();
-        if started
-            .as_ref()
-            .is_some_and(|started| started.download.let_go())
-        {
-            self.cancel();
-        }
-    }
-
-    /// No more of what its last request brings is wanted.
-    fn cancel(&self) {
-        // Otherwise it is all there, or its local root is gone, and its requests
-        // with it.
-        let id = self.request_id.get();
-        if self.request.request_urls.owner(id).is_some() {
-            super::documents::cancel_request(
-                &self.request.to_browser,
-                &self.request.network_agent,
-                &self.request.request_urls,
-                id,
-                false,
-            );
-        }
-    }
-
-    /// `event`, as the element is to be told of it.
-    pub(super) fn events(&self, event: MediaEvent) -> Vec<MediaPlayerEvent> {
-        let mut events = Vec::new();
-        match event {
+    /// `event`, which its player said after it was sent elsewhere `seeks` times, as the
+    /// element is to be told of it, if it is.
+    pub(super) fn told(&self, seeks: u32, event: PlayerEvent) -> Option<MediaPlayerEvent> {
+        Some(match event {
             // Of where it was before.
-            MediaEvent::Player(
-                seeks,
-                PlayerEvent::Ready(_) | PlayerEvent::StartsAgain { .. } | PlayerEvent::Ended { .. },
-            ) if seeks != self.seeks.get() => {
-                return events;
+            PlayerEvent::Ready(_) | PlayerEvent::StartsAgain { .. } | PlayerEvent::Ended { .. }
+                if seeks != self.seeks.get() =>
+            {
+                return None;
             }
-            MediaEvent::Player(
-                _,
-                PlayerEvent::Metadata {
-                    duration,
-                    video,
-                    has_sound,
-                },
-            ) => {
-                // Of a file that may go on for ever, for all that is known.
-                let duration = duration.unwrap_or(f64::INFINITY);
-                self.duration.set(duration);
+            PlayerEvent::Metadata {
+                duration,
+                video,
+                has_sound,
+            } => {
                 self.ready.set(Some(Ready::Metadata));
                 self.rotation.set(video.map(|video| video.rotation));
-                let video = video.map(|video| video.size);
-                events.push(MediaPlayerEvent::Metadata {
-                    duration,
-                    video,
+                MediaPlayerEvent::Metadata {
+                    // Of a file that may go on for ever, for all that is known.
+                    duration: duration.unwrap_or(f64::INFINITY),
+                    video: video.map(|video| video.size),
                     has_sound,
-                });
+                }
             }
-            MediaEvent::Player(_, PlayerEvent::Resized(size)) => {
-                events.push(MediaPlayerEvent::Resized(size));
-            }
-            MediaEvent::Player(_, PlayerEvent::Duration(duration)) => {
-                self.duration.set(duration);
-                events.push(MediaPlayerEvent::Duration(duration));
-            }
-            MediaEvent::Player(_, PlayerEvent::Ready(ready)) => {
+            PlayerEvent::Resized(size) => MediaPlayerEvent::Resized(size),
+            PlayerEvent::Duration(duration) => MediaPlayerEvent::Duration(duration),
+            PlayerEvent::Ready(ready) => {
                 self.ready.set(Some(ready));
-                self.rest();
-                events.push(MediaPlayerEvent::Ready(match ready {
+                MediaPlayerEvent::Ready(match ready {
                     Ready::Metadata => MediaReadyState::Metadata,
                     Ready::Current => MediaReadyState::CurrentData,
                     Ready::Future => MediaReadyState::FutureData,
                     Ready::Enough => MediaReadyState::EnoughData,
-                }));
+                })
             }
             // If it wasn't paused before that, or ran out.
-            MediaEvent::Player(_, PlayerEvent::StartsAgain { .. }) => {
+            PlayerEvent::StartsAgain { .. } => {
                 let started = self.started.borrow();
                 let now = TimeTicks::now();
-                let rounds = started
-                    .as_ref()
-                    .map_or(0, |started| started.player.rounds(now));
-                if self.rounds.replace(rounds) != rounds {
-                    events.push(MediaPlayerEvent::StartedAgain);
+                let rounds = started.as_ref().map_or(0, |player| player.rounds(now));
+                if self.rounds.replace(rounds) == rounds {
+                    return None;
                 }
+                MediaPlayerEvent::StartedAgain
             }
-            MediaEvent::Player(_, PlayerEvent::Ended { .. }) => {
-                events.push(MediaPlayerEvent::Ended)
-            }
-            MediaEvent::Player(_, PlayerEvent::Error(error)) => {
-                events.push(MediaPlayerEvent::Failed(self.failure(error)));
-                // It stays where it is.
-                if let Some(started) = &*self.started.borrow() {
-                    started.download.abort();
-                }
-                self.cancel();
-            }
-            MediaEvent::NoFile => events.push(MediaPlayerEvent::Failed(MediaFailure {
-                network: false,
-                message: String::new(),
-                opaque: self.opaque.get(),
-            })),
-            MediaEvent::Loading(downloading) => {
-                self.downloading.set(downloading);
-                if !downloading {
-                    if let Some(started) = &*self.started.borrow() {
-                        started.player.loaded();
-                    }
-                    self.rest();
-                }
-            }
-            MediaEvent::Rested(rests) => {
-                if !self.playing.get() && rests == self.rests.get() {
-                    self.let_go();
-                }
-            }
-            // Whoever sends requests sees to it.
-            MediaEvent::Wanted => {}
-            // Its page shows it from its next frame on.
-            MediaEvent::Stream(stream) => self.stream.set(Some(stream)),
-        }
-        // That no more comes isn't told before what follows from all that has:
-        // an element whose file isn't loading may be collected, if nobody has
-        // it.
-        let told = self.told_downloading.get();
-        let downloading = self.downloading.get() || (told && !self.has_what_it_loads_for());
-        if downloading != told {
-            self.told_downloading.set(downloading);
-            events.push(MediaPlayerEvent::Loading(downloading));
-        }
-        events
+            PlayerEvent::Ended { .. } => MediaPlayerEvent::Ended,
+            PlayerEvent::Error(error) => MediaPlayerEvent::Failed(self.failure(error)),
+        })
+    }
+
+    /// Its pictures go to `stream` from now on: its page shows it from its next frame on.
+    pub(super) fn shown_by(&self, stream: VideoStreamId) {
+        self.stream.set(Some(stream));
     }
 
     /// Whether there is as much as is to be there before it plays.
@@ -663,73 +503,262 @@ impl ElementPlayer {
     }
 }
 
-impl dom::MediaPlayer for Handle {
-    fn play(&self) {
-        self.player.playing.set(true);
-        self.player.played.set(true);
-        if let Some(started) = &*self.player.started.borrow() {
-            started.player.play();
+/// The player of a file. There is something to play once its response has come.
+pub(super) struct FilePlayer {
+    pub(super) playback: Playback,
+    budget: Arc<Budget>,
+    pub(super) request: MediaRequest,
+    /// The last one sent, and from where on it asked for the file.
+    request_id: Cell<u64>,
+    asked: Cell<u64>,
+    /// Which file it is, once its first response has come, and what is there of it.
+    file: RefCell<Option<File>>,
+    download: RefCell<Option<Arc<Download>>>,
+    preload: Cell<Preload>,
+    /// It plays, or has before.
+    played: Cell<bool>,
+    /// How often there was enough of the file while it didn't play.
+    rests: Cell<u32>,
+    /// Kept for DevTools.
+    head: RefCell<Option<Box<ResponseHead>>>,
+    duration: Cell<f64>,
+    /// Whether the file is being downloaded, and whether the element was told.
+    downloading: Cell<bool>,
+    told_downloading: Cell<bool>,
+}
+
+impl FilePlayer {
+    /// What its file is asked for by, if it hasn't changed since.
+    pub(super) fn url(&self) -> String {
+        let file = self.file.borrow();
+        let url = file.as_ref().map(|file| &file.url);
+        url.unwrap_or(&self.request.request.url).as_str().to_owned()
+    }
+
+    /// What its file is, for the page's console.
+    pub(super) fn resource_kind(&self) -> ResourceKind {
+        if self.playback.is_video {
+            ResourceKind::Video
+        } else {
+            ResourceKind::Audio
         }
     }
 
-    fn pause(&self) {
-        self.player.playing.set(false);
-        if let Some(started) = &*self.player.started.borrow() {
-            started.player.pause();
-        }
-        self.player.rest();
+    /// Whether its last request may be redirected to `url`. The first may be led
+    /// anywhere; later ones ask for a part of what that one found, and the parts
+    /// of a file are to come from one origin.
+    pub(super) fn may_be_redirected_to(&self, url: &str) -> bool {
+        let file = self.file.borrow();
+        let Some(Ok(from)) = file.as_ref().map(|file| url::Url::parse(file.url.as_str())) else {
+            return true;
+        };
+        url::Url::parse(url).is_ok_and(|to| to.origin() == from.origin())
     }
 
-    fn set_volume(&self, volume: f64) {
-        let volume = base::numerics::f32_from_f64(volume);
-        self.player.volume.set(volume);
-        if let Some(started) = &*self.player.started.borrow() {
-            started.player.set_volume(volume);
+    /// The head of its last request's response has come, and its body comes in
+    /// `pipe`. If it isn't its file's, it is given back. Its pictures are made by
+    /// `images`, those of the page's compositor.
+    pub(super) fn respond(
+        &self,
+        head: Box<ResponseHead>,
+        pipe: Consumer,
+        images: Option<Arc<SharedImages>>,
+    ) -> Result<(), Box<ResponseHead>> {
+        // As one that comes from there directly may not be, once it was.
+        let opaque = head.tainting == ResponseTainting::Opaque;
+        let was_opaque = self.playback.opaque.get();
+        self.playback.opaque.set(was_opaque || opaque);
+        let Some(part) = Part::of(&head, self.asked.get()) else {
+            return Err(head);
+        };
+        let download = self.download.borrow().clone();
+        if let Some(download) = download {
+            let same_len = match (part.len, download.byte_len()) {
+                (Some(len), Some(known)) => len == known,
+                _ => true,
+            };
+            let file = self.file.borrow();
+            if !same_len || !file.as_ref().is_some_and(|file| file.is_of(&head)) {
+                return Err(head);
+            }
+            download.respond(pipe, part.at, part.ranges);
+        } else if let Some(file) = File::of(&head) {
+            self.start(file, &part, pipe, images);
+        } else {
+            return Err(head);
+        }
+        if self.request.network_agent.enabled() {
+            *self.head.borrow_mut() = Some(head);
+        }
+        Ok(())
+    }
+
+    fn start(&self, file: File, part: &Part, pipe: Consumer, images: Option<Arc<SharedImages>>) {
+        let url = file.url.as_str();
+        let info = FileInfo {
+            len: part.len,
+            local: !["http:", "https:"].iter().any(|of| url.starts_with(of)),
+        };
+        *self.file.borrow_mut() = Some(file);
+        let teller = self.playback.teller();
+        let download = Download::new(info, &self.budget, Box::new(teller));
+        download.respond(pipe, part.at, part.ranges);
+        *self.download.borrow_mut() = Some(Arc::clone(&download));
+        self.playback.start(images, |sinks, video, client| {
+            let threads = &self.playback.threads;
+            Player::new(download, sinks, video, threads, self.preload.get(), client)
+        });
+    }
+
+    /// What it wants is not to be had.
+    pub(super) fn is_not_answered(&self) {
+        // From where on is said to nobody.
+        self.next_request();
+        self.respond_end(false);
+    }
+
+    /// The response isn't its file's: there is none, if it was the first,
+    /// whatever the response has in it.
+    pub(super) fn refuse(&self) {
+        self.cancel();
+        self.respond_end(false);
+    }
+
+    /// The response's head, once, if DevTools are to be told how it ends.
+    pub(super) fn take_head(&self) -> Option<Box<ResponseHead>> {
+        self.head.borrow_mut().take()
+    }
+
+    /// No more of the response comes: it has, all of it, or it broke off, or
+    /// there never was one.
+    pub(super) fn respond_end(&self, complete: bool) {
+        match &*self.download.borrow() {
+            Some(download) => download.end(complete),
+            None => self.playback.teller().tell(MediaEvent::NoFile),
         }
     }
 
-    fn set_playback_rate(&self, rate: f64, preserves_pitch: bool) {
-        self.player.speed.set((rate, preserves_pitch));
-        if let Some(started) = &*self.player.started.borrow() {
-            started.player.set_playback_rate(rate, preserves_pitch);
+    /// What asks for the part of its file that is wanted now, if one is.
+    fn next_request(&self) -> Option<ResourceRequest> {
+        let (download, file) = (self.download.borrow(), self.file.borrow());
+        let url = file.as_ref()?.url.clone();
+        let from = download.as_ref()?.next_request()?;
+        self.asked.set(from);
+        let mut request = self.request.all_from(from);
+        request.url = url;
+        Some(request)
+    }
+
+    /// It doesn't play, or there is enough of its file for now: if both are so,
+    /// its connection is for others, soon.
+    ///
+    /// Not before it is known what enough is, though: that depends on how much of
+    /// the file a second has, which its player says before there is as much as it
+    /// loads for (as Chromium's `OnBufferingHaveEnough`).
+    fn rest(&self) {
+        let playback = &self.playback;
+        if playback.playing.get() || !playback.has_what_it_loads_for() {
+            return;
+        }
+        let rests = self.rests.get().wrapping_add(1);
+        self.rests.set(rests);
+        if !self.played.get() {
+            self.let_go();
+        } else if let Some(scheduler) = playback.scheduler.upgrade() {
+            let at = Instant::now().checked_add(KEEPS_CONNECTION);
+            scheduler.post_media_event(playback.id, MediaEvent::Rested(rests), at);
         }
     }
 
-    fn set_preload(&self, wanted: MediaPreload) {
-        self.player.preload.set(preload(wanted));
-        if let Some(started) = &*self.player.started.borrow() {
-            started.player.set_preload(preload(wanted));
+    fn let_go(&self) {
+        let download = self.download.borrow();
+        if download.as_ref().is_some_and(|download| download.let_go()) {
+            self.cancel();
         }
     }
 
-    fn set_loop(&self, looping: bool) {
-        self.player.looping.set(looping);
-        if let Some(started) = &*self.player.started.borrow() {
-            started.player.set_loop(looping);
+    /// No more of what its last request brings is wanted.
+    fn cancel(&self) {
+        // Otherwise it is all there, or its local root is gone, and its requests
+        // with it.
+        let id = self.request_id.get();
+        if self.request.request_urls.owner(id).is_some() {
+            super::documents::cancel_request(
+                &self.request.to_browser,
+                &self.request.network_agent,
+                &self.request.request_urls,
+                id,
+                false,
+            );
         }
     }
 
-    fn seek(&self, to: f64) {
-        if let Some(started) = &*self.player.started.borrow() {
-            self.player.seeks.set(started.player.seek(to));
-            self.player.rounds.set(0);
-            self.player.ready.set(Some(Ready::Metadata));
+    /// `event`, as the element is to be told of it.
+    fn events(&self, event: MediaEvent) -> Vec<MediaPlayerEvent> {
+        let mut events = Vec::new();
+        match event {
+            MediaEvent::Player(seeks, event) => {
+                let told = self.playback.told(seeks, event);
+                match told {
+                    Some(
+                        MediaPlayerEvent::Metadata { duration, .. }
+                        | MediaPlayerEvent::Duration(duration),
+                    ) => self.duration.set(duration),
+                    Some(MediaPlayerEvent::Ready(_)) => self.rest(),
+                    Some(MediaPlayerEvent::Failed(_)) => {
+                        // It stays where it is.
+                        if let Some(download) = &*self.download.borrow() {
+                            download.abort();
+                        }
+                        self.cancel();
+                    }
+                    _ => {}
+                }
+                events.extend(told);
+            }
+            MediaEvent::NoFile => events.push(MediaPlayerEvent::Failed(MediaFailure {
+                network: false,
+                message: String::new(),
+                opaque: self.playback.opaque.get(),
+            })),
+            MediaEvent::Loading(downloading) => {
+                self.downloading.set(downloading);
+                if !downloading {
+                    if let Some(player) = &*self.playback.started.borrow() {
+                        player.loaded();
+                    }
+                    self.rest();
+                }
+            }
+            MediaEvent::Rested(rests) => {
+                if !self.playback.playing.get() && rests == self.rests.get() {
+                    self.let_go();
+                }
+            }
+            // Whoever sends requests sees to it.
+            MediaEvent::Wanted => {}
+            MediaEvent::Stream(stream) => self.playback.shown_by(stream),
+            // It begins as its response comes.
+            MediaEvent::Begins => {}
         }
-    }
-
-    fn position(&self) -> f64 {
-        self.player
-            .started
-            .borrow()
-            .as_ref()
-            .map_or(0.0, |started| started.player.position(TimeTicks::now()))
+        // That no more comes isn't told before what follows from all that has:
+        // an element whose file isn't loading may be collected, if nobody has
+        // it.
+        let told = self.told_downloading.get();
+        let is_to_have_more = told && !self.playback.has_what_it_loads_for();
+        let downloading = self.downloading.get() || is_to_have_more;
+        if downloading != told {
+            self.told_downloading.set(downloading);
+            events.push(MediaPlayerEvent::Loading(downloading));
+        }
+        events
     }
 
     /// Up to its end, or, if nobody knows where that is, to where it has come.
     fn seekable(&self) -> Option<(f64, f64)> {
-        let duration = self.player.duration.get();
-        let started = self.player.started.borrow();
-        let (from, to) = started.as_ref()?.player.reach()?;
+        let duration = self.duration.get();
+        let started = self.playback.started.borrow();
+        let (from, to) = started.as_ref()?.reach()?;
         Some((from, if duration.is_finite() { duration } else { to }))
     }
 
@@ -737,9 +766,9 @@ impl dom::MediaPlayer for Handle {
     /// time (Chromium's `BufferedDataSourceHostImpl`). Of one whose length isn't
     /// known, what it can go back to.
     fn buffered(&self) -> Vec<(f64, f64)> {
-        let duration = self.player.duration.get();
-        let started = self.player.started.borrow();
-        let Some(Started { player, download }) = &*started else {
+        let duration = self.duration.get();
+        let (started, download) = (self.playback.started.borrow(), self.download.borrow());
+        let (Some(player), Some(download)) = (&*started, &*download) else {
             return Vec::new();
         };
         let Some(len) = download.byte_len() else {
@@ -754,36 +783,134 @@ impl dom::MediaPlayer for Handle {
             .map(|part| (time(part.start), time(part.end)))
             .collect()
     }
+}
 
+impl dom::MediaPlayer for Handle {
+    fn play(&self) {
+        let playback = self.player.playback();
+        playback.playing.set(true);
+        if let Some(player) = &*playback.started.borrow() {
+            player.play();
+        }
+        if let ElementPlayer::File(file) = &self.player {
+            file.played.set(true);
+        }
+    }
+
+    fn pause(&self) {
+        let playback = self.player.playback();
+        playback.playing.set(false);
+        if let Some(player) = &*playback.started.borrow() {
+            player.pause();
+        }
+        if let ElementPlayer::File(file) = &self.player {
+            file.rest();
+        }
+    }
+
+    fn set_volume(&self, volume: f64) {
+        let volume = base::numerics::f32_from_f64(volume);
+        let playback = self.player.playback();
+        playback.volume.set(volume);
+        if let Some(player) = &*playback.started.borrow() {
+            player.set_volume(volume);
+        }
+    }
+
+    fn set_playback_rate(&self, rate: f64, preserves_pitch: bool) {
+        let playback = self.player.playback();
+        playback.speed.set((rate, preserves_pitch));
+        if let Some(player) = &*playback.started.borrow() {
+            player.set_playback_rate(rate, preserves_pitch);
+        }
+    }
+
+    /// What a page gives is there whatever is wanted of it.
+    fn set_preload(&self, wanted: MediaPreload) {
+        if let ElementPlayer::File(file) = &self.player {
+            file.preload.set(preload(wanted));
+            if let Some(player) = &*file.playback.started.borrow() {
+                player.set_preload(preload(wanted));
+            }
+        }
+    }
+
+    fn set_loop(&self, looping: bool) {
+        let playback = self.player.playback();
+        playback.looping.set(looping);
+        if let Some(player) = &*playback.started.borrow() {
+            player.set_loop(looping);
+        }
+    }
+
+    fn seek(&self, to: f64) {
+        let playback = self.player.playback();
+        if let Some(player) = &*playback.started.borrow() {
+            playback.seeks.set(player.seek(to));
+            playback.rounds.set(0);
+            playback.ready.set(Some(Ready::Metadata));
+        }
+    }
+
+    fn position(&self) -> f64 {
+        let started = self.player.playback().started.borrow();
+        let player = started.as_ref();
+        player.map_or(0.0, |player| player.position(TimeTicks::now()))
+    }
+
+    fn seekable(&self) -> Option<(f64, f64)> {
+        match &self.player {
+            ElementPlayer::File(file) => file.seekable(),
+            ElementPlayer::Page(page) => page.seekable(),
+        }
+    }
+
+    fn buffered(&self) -> Vec<(f64, f64)> {
+        match &self.player {
+            ElementPlayer::File(file) => file.buffered(),
+            ElementPlayer::Page(page) => page.buffered(),
+        }
+    }
+
+    /// Of what its page gives it, the element knows without asking.
     fn take_progress(&self) -> bool {
-        self.player
-            .started
-            .borrow()
-            .as_ref()
-            .is_some_and(|started| started.download.take_progress())
+        let ElementPlayer::File(file) = &self.player else {
+            return false;
+        };
+        let download = file.download.borrow();
+        let download = download.as_ref();
+        download.is_some_and(|download| download.take_progress())
+    }
+
+    fn source(&self) -> Option<Box<dyn dom::MediaPlayerSource>> {
+        match &self.player {
+            ElementPlayer::File(_) => None,
+            ElementPlayer::Page(page) => Some(PagePlayer::source(page)),
+        }
     }
 
     fn quality(&self) -> PlaybackQuality {
-        let started = self.player.started.borrow();
-        let quality = started.as_ref().map(|started| started.player.quality());
+        let started = self.player.playback().started.borrow();
+        let quality = started.as_ref().map(|player| player.quality());
         let media::PlaybackQuality { total, dropped } = quality.unwrap_or_default();
         PlaybackQuality { total, dropped }
     }
 
     fn picture(&self) -> Option<VideoPicture> {
-        let mut kept = self.player.picture.borrow_mut();
+        let playback = self.player.playback();
+        let mut kept = playback.picture.borrow_mut();
         if let Some(picture) = &*kept {
             return Some(picture.clone());
         }
         let frame = self.players.0.frame.get();
         let SeenAt(now, instant) = SeenAt::after(Duration::ZERO);
         let SeenAt(at, seen_at) = frame.unwrap_or(SeenAt(now, instant));
-        let started = self.player.started.borrow();
-        let seen = started.as_ref()?.player.picture(at)?;
+        let started = playback.started.borrow();
+        let seen = started.as_ref()?.picture(at)?;
         let picture = VideoPicture {
             image: seen.frame.image(),
             size: seen.frame.shown_size(),
-            origin_clean: !self.player.opaque.get(),
+            origin_clean: !playback.opaque.get(),
             number: seen.frame.number,
             time: seen.time.as_secs_f64(),
             seen_from: seen.due.and_then(|due| {
@@ -966,7 +1093,7 @@ impl AudioSinkFactory for NoOutput {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::time::Duration;
 
     use gfx::Size;
@@ -1011,19 +1138,35 @@ mod tests {
         file
     }
 
+    fn load(preload: MediaPreload, is_video: bool, of_source: bool) -> dom::MediaLoad {
+        let node = dom::Dom::new().mutate(|cx| cx.node_id(cx.create_document(false)));
+        dom::MediaLoad {
+            element: node,
+            player: 1,
+            document: node,
+            url: URL.to_owned(),
+            cors: None,
+            referrer_policy: dom::ReferrerPolicy::Default,
+            upgrade_if_insecure: false,
+            preload,
+            is_video,
+            of_source,
+        }
+    }
+
     /// The main thread, for as much as a player has to do with it.
-    struct Main {
+    pub(in crate::render_thread) struct Main {
         receiver: RendererReceiver,
         to_browser: crossbeam_channel::Receiver<Routed<RendererHostMsg>>,
-        request: Box<dyn Fn(u64) -> MediaRequest>,
-        players: MediaPlayers,
+        request: Box<dyn Fn() -> MediaRequest>,
+        pub(in crate::render_thread) players: MediaPlayers,
         request_urls: RequestUrls,
         /// Those of the page's compositor.
-        images: Option<Arc<SharedImages>>,
+        pub(in crate::render_thread) images: Option<Arc<SharedImages>>,
     }
 
     impl Main {
-        fn new() -> Self {
+        pub(in crate::render_thread) fn new() -> Self {
             let (_, _, receiver) = crate::task_queue::channel();
             let (sender, to_browser) = crossbeam_channel::unbounded();
             let sender = BrowserSender::from(sender);
@@ -1038,11 +1181,9 @@ mod tests {
             Self {
                 receiver,
                 to_browser,
-                request: Box::new(move |id| MediaRequest {
-                    id,
+                request: Box::new(move || MediaRequest {
                     request: ResourceRequest::try_new(URL, RequestDestination::Audio).unwrap(),
                     origin: dom_api::FetchOrigin::default(),
-                    local_root: LocalFrameToken([1; 16]),
                     to_browser: sender.clone(),
                     network_agent: network_agent.clone(),
                     request_urls: urls.clone(),
@@ -1065,22 +1206,37 @@ mod tests {
             preload: MediaPreload,
             is_video: bool,
         ) -> Box<dyn dom::MediaPlayer> {
-            let node = dom::Dom::new().mutate(|cx| cx.node_id(cx.create_document(false)));
-            let load = dom::MediaLoad {
-                element: node,
-                player: 1,
-                document: node,
-                url: URL.to_owned(),
-                cors: None,
-                referrer_policy: dom::ReferrerPolicy::Default,
-                upgrade_if_insecure: false,
-                preload,
-                is_video,
-            };
-            self.request_urls
-                .sent_by_sink(id, LocalFrameToken([1; 16]), true);
+            let load = load(preload, is_video, false);
+            let local_root = LocalFrameToken([1; 16]);
+            self.request_urls.sent_by_sink(id, local_root, true);
+            let (request, scheduler) = ((self.request)(), &self.receiver.scheduler);
             self.players
-                .create(&load, (self.request)(id), &self.receiver.scheduler)
+                .create(&load, (id, local_root), request, scheduler)
+        }
+
+        /// The player of number `id` of what a page gives.
+        pub(in crate::render_thread) fn page_player(
+            &self,
+            id: u64,
+            is_video: bool,
+        ) -> (Box<dyn dom::MediaPlayer>, Rc<PagePlayer>) {
+            let load = load(MediaPreload::Metadata, is_video, true);
+            let of = (id, LocalFrameToken([1; 16]));
+            let handle = self
+                .players
+                .create_of_page(&load, of, &self.receiver.scheduler);
+            match self.players.player(id) {
+                Some(ElementPlayer::Page(page)) => (handle, page),
+                _ => panic!("no page's"),
+            }
+        }
+
+        /// The player of number `id`, which is a file's.
+        fn file(&self, id: u64) -> Rc<FilePlayer> {
+            match self.players.player(id) {
+                Some(ElementPlayer::File(file)) => file,
+                _ => panic!("no file's"),
+            }
         }
 
         /// `bytes` in answer to request `id`, of a file that is `len` long.
@@ -1112,8 +1268,7 @@ mod tests {
         /// `id`: its URL, and its headers.
         fn asks_again(&self, id: u64) -> (String, Vec<(String, String)>) {
             while self.next().0 != MediaEvent::Wanted {}
-            let player = self.players.player(1).unwrap();
-            let request = self.players.ask_again(&player, id).unwrap();
+            let request = self.players.ask_again(&self.file(1), id).unwrap();
             self.request_urls
                 .sent_by_sink(id, LocalFrameToken([1; 16]), true);
             (request.url.as_str().to_owned(), request.headers)
@@ -1127,7 +1282,7 @@ mod tests {
         }
 
         /// The next that is told of a player, and what its element is told.
-        fn next(&self) -> (MediaEvent, Vec<MediaPlayerEvent>) {
+        pub(in crate::render_thread) fn next(&self) -> (MediaEvent, Vec<MediaPlayerEvent>) {
             let task = self.receiver.scheduler.next(TaskQueues::ALL, None);
             let Some(MainThreadTask::Media { player, event }) = task else {
                 panic!("a task of another kind");
@@ -1137,7 +1292,10 @@ mod tests {
         }
 
         /// What the element is told until `last`, that too.
-        fn until(&self, last: &MediaPlayerEvent) -> Vec<MediaPlayerEvent> {
+        pub(in crate::render_thread) fn until(
+            &self,
+            last: &MediaPlayerEvent,
+        ) -> Vec<MediaPlayerEvent> {
             let mut all = Vec::new();
             while !all.contains(last) {
                 all.extend(self.next().1);
@@ -1252,7 +1410,7 @@ mod tests {
             // It is for whoever else draws it too.
             let picture = handle.picture().map(|picture| picture.size);
             assert_eq!(picture, size.filter(|_| has_screen), "{what}");
-            let local_root = main.players.of(1).unwrap().request.local_root;
+            let local_root = main.players.of(1).unwrap().playback.local_root;
             let shown = main.players.videos(local_root);
             assert!(main.players.videos(LocalFrameToken([9; 16])).is_empty());
             if !(is_video && has_screen) {
@@ -1267,7 +1425,7 @@ mod tests {
             let its = ShownVideo { stream, rotation };
             assert_eq!(
                 shown,
-                HashMap::from([(main.players.of(1).unwrap().element, its)])
+                HashMap::from([(main.players.of(1).unwrap().playback.element, its)])
             );
             // The first, before it plays.
             let shown = viz.hear(|msg| match msg {
@@ -1391,7 +1549,7 @@ mod tests {
         for id in [1, 2] {
             let player = main.players.of(id).unwrap();
             let memory = &main.players.0.video_memory;
-            assert!(Arc::ptr_eq(&player.video_memory, memory));
+            assert!(Arc::ptr_eq(&player.playback.video_memory, memory));
         }
     }
 
@@ -1548,7 +1706,7 @@ mod tests {
         let main = Main::new();
         let _handle = main.player(1, MediaPreload::Auto);
         let soon = Duration::from_millis(20);
-        let teller = main.players.of(1).unwrap().teller();
+        let teller = main.players.of(1).unwrap().playback.teller();
         // The other hasn't happened then.
         for (ends, expected) in [(false, vec![]), (true, vec![MediaPlayerEvent::Ended])] {
             let at = TimeTicks::now().checked_add(soon).unwrap();
@@ -1782,9 +1940,9 @@ mod tests {
             }
             // Of where it was before; and it hasn't since.
             handle.seek(0.0);
-            player.rounds.set(7);
+            player.playback.rounds.set(7);
             assert_eq!(starts(0), []);
-            assert_eq!(player.rounds.get(), 7);
+            assert_eq!(player.playback.rounds.get(), 7);
             handle.seek(0.0);
             assert_eq!(starts(2), []);
             handle.set_loop(false);
@@ -1923,10 +2081,10 @@ mod tests {
         let (_handle, producer) = with_enough(&main);
         let duration = f64::from(u32::try_from(3 * AHEAD / 2).unwrap()) / f64::from(RATE);
         main.until(&metadata_told(duration));
-        let player = main.players.player(1).unwrap();
+        let player = main.file(1);
         let has_come = || {
-            let started = player.started.borrow();
-            let parts = started.as_ref().unwrap().download.parts();
+            let download = player.download.borrow();
+            let parts = download.as_ref().unwrap().parts();
             parts.iter().any(|part| part.end >= AHEAD as u64)
         };
         while !has_come() {
@@ -1966,7 +2124,7 @@ mod tests {
         handle.play();
         let producer = long_file(&main);
         main.until(&MediaPlayerEvent::Loading(false));
-        let player = main.players.player(1).unwrap();
+        let player = main.file(1);
         let rested = |rests| assert_eq!(player.events(MediaEvent::Rested(rests)), []);
         rested(0);
         handle.pause();
@@ -2025,7 +2183,7 @@ mod tests {
         let duration = 10.0 / f64::from(RATE);
         main.until(&metadata_told(duration));
         // Nobody asks if it isn't wanted by the time.
-        let player = main.players.player(1).unwrap();
+        let player = main.file(1);
         assert!(main.players.ask_again(&player, 3).is_none());
     }
 
@@ -2083,7 +2241,7 @@ mod tests {
             if *taken {
                 // It is all of the file, not what is from there on.
                 let player = main.players.of(2).unwrap();
-                let download = Arc::clone(&player.started.borrow().as_ref().unwrap().download);
+                let download = player.download.borrow().clone().unwrap();
                 let mut read = [0; 8];
                 assert_eq!(download.read(99, &mut read), Ok(8));
                 assert_eq!(read, *there);
@@ -2143,8 +2301,8 @@ mod tests {
         main.players.of(1).unwrap().respond_end(false);
         main.asks_again(2);
         assert!(main.respond_with(2, part_head(404, &[]), vec![]).is_none());
-        let player = main.players.player(1).unwrap();
-        assert!(player.failure(Error::Malformed).opaque);
+        let player = main.file(1);
+        assert!(player.playback.failure(Error::Malformed).opaque);
     }
 
     #[test]

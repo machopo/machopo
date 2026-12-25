@@ -15,8 +15,8 @@ use crate::typed::{
     AbortReason, AbortSignalObject, AbortSignals, AllCollectionObject, AllowSharedBufferSource,
     AllowSharedUint8Array, AlwaysNull, AnimationEventObject, AnimationObject, AnimationOptions,
     AnimationPlaybackEventObject, Any, AnyArg, AnyOrNull, AnyOrUndefined, ArrayView,
-    AttributeQualifiedName, BitmapRendererOwner, BlobCallback, BlobParts, BodyMember,
-    BodyPromiseArrayBuffer, BodyPromiseBlob, BodyPromiseFormData, BodyPromiseJson,
+    AttributeQualifiedName, BitmapRendererOwner, BlobCallback, BlobOrMediaSource, BlobParts,
+    BodyMember, BodyPromiseArrayBuffer, BodyPromiseBlob, BodyPromiseFormData, BodyPromiseJson,
     BodyPromiseString, BodyPromiseUint8Array, BroadcastChannelObject, BroadcastMessage,
     BufferSource, ByteString, CanvasImageSource, CanvasStyleValue, ClipboardEventObject,
     CloneValue, Cloned, CloseEventObject, CoepReportBodyObject, CompositionEventObject,
@@ -43,13 +43,13 @@ use crate::typed::{
     InputEventObject, IntersectionObserverCallback, IntersectionObserverEntryInitArg,
     IntersectionObserverInitArg, IsNull, JsonData, KeyboardEventObject, Keyframes,
     LegacyNullToEmptyString, LongDefaultMinusOne, LongDefaultOne, MeasureStart,
-    MediaQueryListEventObject, MediaQueryListObject, MessageEventObject, MessageEventSource,
-    MessagePortObject, MessagePorts, MouseEventObject, MutationCallback, Names, NamespaceObject,
-    NavigationTimingObject, NetworkInformationObject, NewElement, NewFloat32Array, NewFloat64Array,
-    NewHtmlElement, NewImageData, NewNodeLikeThis, NewObject, NewUint8Array, NoObject,
-    NoPositionObject, NodesOrStrings, NullableBody, NullableElementOrLong, NullableImageBitmap,
-    NullableNumber, NullableU32, NullableXhrBody, NumberIfNumber, Numbers, ObservableArray,
-    OffscreenCanvasObject, OffscreenContextOptions, OffscreenRenderingContext,
+    MediaQueryListEventObject, MediaQueryListObject, MediaSourceObject, MessageEventObject,
+    MessageEventSource, MessagePortObject, MessagePorts, MouseEventObject, MutationCallback, Names,
+    NamespaceObject, NavigationTimingObject, NetworkInformationObject, NewElement, NewFloat32Array,
+    NewFloat64Array, NewHtmlElement, NewImageData, NewNodeLikeThis, NewObject, NewUint8Array,
+    NoObject, NoPositionObject, NodesOrStrings, NullableBody, NullableElementOrLong,
+    NullableImageBitmap, NullableNumber, NullableU32, NullableXhrBody, NumberIfNumber, Numbers,
+    ObservableArray, OffscreenCanvasObject, OffscreenContextOptions, OffscreenRenderingContext,
     OffscreenRenderingContextId, OptionOrOptGroup, OptionalClampedI64, OptionalClampedU16,
     OptionalInterface, OptionalNullableU32, OptionalPath2dOrString, OptionalString,
     OptionalTimingArg, OptionalUnrestrictedDouble, OptionsCollectionObject, PendingCryptoPromise,
@@ -65,12 +65,12 @@ use crate::typed::{
     RequestInfo, ResizeObserverCallback, Rest, RoundRectRadii, ScreenOrientationObject,
     SecurityPolicyViolationEventObject, Sequence, Serialized, ShadowRootListArg,
     SharedWorkerObject, SharedWorkerOptionsArg, ShowPopoverOptionsArg, SignalMember, SignalObject,
-    Slottables, StaticRangeInitArg, StaticRangeListArg, StorageAreaObject, StorageEventObject,
-    StringOrNumber, StringPairs, StringSequence, Strings, SubmitEventObject, SubmitterObject,
-    TargetObject, TestReportBodyObject, TextEventObject, TimelineArg, TimerHandler,
-    ToggleEventObject, TogglePopoverOptionsArg, ToggleSourceObject, TransitionEventObject,
-    U16Default302, UaBrands, UaDataValuesPromise, UaLowEntropyJson, UiEventObject,
-    Uint8ClampedArray, UnrestrictedDouble, VideoFrameRequestCallback, ViewObject,
+    Slottables, SourceBufferListObject, SourceBufferObject, StaticRangeInitArg, StaticRangeListArg,
+    StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs, StringSequence, Strings,
+    SubmitEventObject, SubmitterObject, TargetObject, TestReportBodyObject, TextEventObject,
+    TimelineArg, TimerHandler, ToggleEventObject, TogglePopoverOptionsArg, ToggleSourceObject,
+    TransitionEventObject, U16Default302, UaBrands, UaDataValuesPromise, UaLowEntropyJson,
+    UiEventObject, Uint8ClampedArray, UnrestrictedDouble, VideoFrameRequestCallback, ViewObject,
     VisualViewportObject, WakeLockSentinelObject, WebIdlFloat, WebSocketObject,
     WebSocketProtocolsArg, WebSocketSendData, WhatToShow, WheelEventObject, WindowProxy,
     WorkerObject, XhrEventTargetObject, XhrObject, XhrResponse, XhrUploadObject,
@@ -84,12 +84,12 @@ use crate::{
     eventsource, fetch, file_reader, focus, font_loading, form_data, forms, frame, frame_ops,
     fullscreen, geolocation, geometry, geometry_interfaces, handlers, headers, history, html,
     hyperlink, idle, image, indexed_db, inner_text, intersection_observer, location, markup,
-    media_element, media_query_list, menu_list, message, mutation_observer, navigator, node,
-    parent_node, performance, permissions_policy, popover, query, range, reflect, reporting,
-    request, resize_observer, response, screen, script, scroll, select, selection, shadow_root,
-    slot, storage, storage_access, svg, svg_geometry, table, text_control, text_encoding, timer,
-    token_list, traversal, ui_event, url, validity, wake_lock, websocket, window,
-    window_or_worker_global_scope, worker, xhr,
+    media_element, media_query_list, media_source, menu_list, message, mutation_observer,
+    navigator, node, parent_node, performance, permissions_policy, popover, query, range, reflect,
+    reporting, request, resize_observer, response, screen, script, scroll, select, selection,
+    shadow_root, slot, storage, storage_access, svg, svg_geometry, table, text_control,
+    text_encoding, timer, token_list, traversal, ui_event, url, validity, wake_lock, websocket,
+    window, window_or_worker_global_scope, worker, xhr,
 };
 
 crate::declare! {
@@ -2219,7 +2219,7 @@ crate::declare! {
         // File API's: the host keeps the blob URLs.
         #[static_method]
         #[front]
-        method createObjectURL(obj: Blob) -> DomString = url::create_object_url;
+        method createObjectURL(obj: BlobOrMediaSource) -> DomString = url::create_object_url;
         #[static_method]
         #[front]
         method revokeObjectURL(url: DomString) = url::revoke_object_url;
@@ -4053,6 +4053,58 @@ crate::declare! {
         attribute length: u32, get = media_element::ranges_length;
         method start(index: u32) -> f64 = media_element::range_start;
         method end(index: u32) -> f64 = media_element::range_end;
+    }
+
+    interface MediaSource : EventTarget [type = MediaSourceObject] {
+        #[front]
+        constructor() = media_source::construct;
+        attribute sourceBuffers: SourceBufferList, get = media_source::source_buffers;
+        attribute activeSourceBuffers: SourceBufferList, get = media_source::active_source_buffers;
+        attribute duration: UnrestrictedDouble, get = media_source::duration, set = media_source::set_duration;
+        #[front]
+        attribute onsourceopen: EventHandler, get = handlers::port_handler::<{ event_type::SOURCEOPEN }>, set = handlers::set_port_handler::<_, { event_type::SOURCEOPEN }>;
+        #[front]
+        attribute onsourceended: EventHandler, get = handlers::port_handler::<{ event_type::SOURCEENDED }>, set = handlers::set_port_handler::<_, { event_type::SOURCEENDED }>;
+        #[front]
+        attribute onsourceclose: EventHandler, get = handlers::port_handler::<{ event_type::SOURCECLOSE }>, set = handlers::set_port_handler::<_, { event_type::SOURCECLOSE }>;
+        attribute readyState: DomString, get = media_source::ready_state;
+        method addSourceBuffer(r#type: DomString) -> SourceBuffer = media_source::add_source_buffer;
+        method endOfStream(error?: OptionalString) = media_source::end_of_stream;
+        method removeSourceBuffer(sourceBuffer: SourceBuffer) = media_source::remove_source_buffer;
+        #[static_method]
+        method isTypeSupported(r#type: DomString) -> bool = media_source::is_type_supported;
+    }
+
+    interface SourceBuffer : EventTarget [type = SourceBufferObject] {
+        attribute mode: DomString, get = media_source::mode, set = media_source::set_mode;
+        attribute updating: bool, get = media_source::updating;
+        attribute buffered: TimeRanges, get = media_source::buffered;
+        attribute timestampOffset: f64, get = media_source::timestamp_offset, set = media_source::set_timestamp_offset;
+        attribute appendWindowStart: f64, get = media_source::append_window_start, set = media_source::set_append_window_start;
+        attribute appendWindowEnd: UnrestrictedDouble, get = media_source::append_window_end, set = media_source::set_append_window_end;
+        #[front]
+        attribute onupdatestart: EventHandler, get = handlers::port_handler::<{ event_type::UPDATESTART }>, set = handlers::set_port_handler::<_, { event_type::UPDATESTART }>;
+        #[front]
+        attribute onupdate: EventHandler, get = handlers::port_handler::<{ event_type::UPDATE }>, set = handlers::set_port_handler::<_, { event_type::UPDATE }>;
+        #[front]
+        attribute onupdateend: EventHandler, get = handlers::port_handler::<{ event_type::UPDATEEND }>, set = handlers::set_port_handler::<_, { event_type::UPDATEEND }>;
+        #[front]
+        attribute onerror: EventHandler, get = handlers::port_handler::<{ event_type::ERROR }>, set = handlers::set_port_handler::<_, { event_type::ERROR }>;
+        #[front]
+        attribute onabort: EventHandler, get = handlers::port_handler::<{ event_type::ABORT }>, set = handlers::set_port_handler::<_, { event_type::ABORT }>;
+        method abort() = media_source::abort;
+        method appendBuffer(data: BufferSource) = media_source::append_buffer;
+        method remove(start: f64, end: UnrestrictedDouble) = media_source::remove;
+    }
+
+    interface SourceBufferList : EventTarget [type = SourceBufferListObject] {
+        attribute length: u32, get = media_source::list_length;
+        #[front]
+        attribute onaddsourcebuffer: EventHandler, get = handlers::port_handler::<{ event_type::ADDSOURCEBUFFER }>, set = handlers::set_port_handler::<_, { event_type::ADDSOURCEBUFFER }>;
+        #[front]
+        attribute onremovesourcebuffer: EventHandler, get = handlers::port_handler::<{ event_type::REMOVESOURCEBUFFER }>, set = handlers::set_port_handler::<_, { event_type::REMOVESOURCEBUFFER }>;
+        #[indexed(getter)]
+        method indexedGetter(index: u32) -> Option<SourceBuffer> = media_source::list_item;
     }
 
     // `<picture>`: no members of its own.

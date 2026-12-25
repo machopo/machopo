@@ -8,12 +8,15 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use crate::media_source::Host;
 use dom::{
     Cx, Dom, DomWindow, DueMediaTask, ElementTaskKind, LayoutTreeFlags, MediaFailure, MediaLoad,
-    MediaNetworkState, MediaPlayer, MediaPlayerEvent, MediaPreload, MediaReadyState, MediaSupport,
-    NodeRef, NodeRoot, PlayError, QualName, RemoteWindowParent, SettledPlays, names,
+    MediaNetworkState, MediaPlayer, MediaPlayerEvent, MediaPlayerSource, MediaPreload,
+    MediaReadyState, MediaSupport, NodeRef, NodeRoot, PlayError, QualName, RemoteWindowParent,
+    SettledPlays, names,
 };
 use gfx::Size;
+
 use site::csp::{Delivery, Disposition, Policy, SelfSource};
 
 /// What a player was told, and what it says.
@@ -24,9 +27,12 @@ pub(crate) struct Told {
     /// Where it can be sent.
     seekable: Cell<Option<(f64, f64)>>,
     came: Cell<bool>,
+    /// Of what its page gives, if it plays that.
+    pub(crate) host: Host,
 }
 
-struct Player(Rc<Told>);
+/// It plays what its page gives, or a file.
+struct Player(Rc<Told>, bool);
 
 impl Player {
     fn told(&self, what: String) {
@@ -74,6 +80,9 @@ impl MediaPlayer for Player {
     }
     fn quality(&self) -> dom::PlaybackQuality {
         Default::default()
+    }
+    fn source(&self) -> Option<Box<dyn MediaPlayerSource>> {
+        self.1.then(|| self.0.host.source())
     }
 }
 
@@ -184,10 +193,10 @@ impl Page {
         self.make(&loads[0])
     }
 
-    fn make(&mut self, load: &MediaLoad) -> (u64, Rc<Told>) {
+    pub(crate) fn make(&mut self, load: &MediaLoad) -> (u64, Rc<Told>) {
         let told = Rc::<Told>::default();
         told.seekable.set(Some((0.0, 4.0)));
-        let player = Player(told.clone());
+        let player = Player(told.clone(), load.of_source);
         self.dom
             .mutate(|cx| cx.media_player_made(load, Some(Box::new(player))));
         (load.player, told)
@@ -224,7 +233,7 @@ impl Page {
         })
     }
 
-    fn delays_load(&self) -> bool {
+    pub(crate) fn delays_load(&self) -> bool {
         self.dom
             .read(|cx| cx.load_event_delayed(self.document.get(cx.gc)))
     }
@@ -542,6 +551,7 @@ fn src_from_its_attribute_to_the_end() {
             upgrade_if_insecure: false,
             preload: MediaPreload::Metadata,
             is_video: false,
+            of_source: false,
         }]
     );
     assert_eq!(
@@ -2854,7 +2864,7 @@ fn the_promises_that_wait() {
 
 /// Whether an element nothing holds is there after a collection, with
 /// what `before` does to it.
-fn stays(page: Page) -> bool {
+pub(crate) fn stays(page: Page) -> bool {
     // The document stays till the end (what is bound first goes last).
     let Page {
         mut dom,

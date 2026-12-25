@@ -96,6 +96,7 @@ mod lists;
 mod media;
 mod media_controls;
 mod media_query;
+mod media_source;
 mod message;
 mod message_pipe;
 mod mutation;
@@ -277,6 +278,10 @@ pub use media::{
     SettledPlays, TimeRanges, VideoPicture, VideoPlaybackQuality,
 };
 pub use media_controls::{MediaControl, MediaMenuItem};
+pub use media_source::{
+    AppendMode, EndOfStreamError, MediaPlayerSource, MediaPlayerSourceBuffer,
+    MediaSourceReadyState, ParseStatus,
+};
 pub use message::{
     ForwardedMessage, MessageChannel, MessageEventData, MessageEventInit, MessagePort,
     PostedMessage, SerializedMessage, StoredSerializedValue, TakenMessage,

@@ -177,15 +177,20 @@ pub(crate) const FULLSCREEN_EXIT: u8 = 30;
 pub(crate) const SECURITY_POLICY_VIOLATION: u8 = 31;
 pub(crate) const REPORTING_OBSERVER: u8 = 32;
 pub(crate) const MEDIA: u8 = 33;
+pub(crate) const SOURCE_BUFFER: u8 = 34;
 
 /// What an element task does (`Cx::take_element_task_numbered`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ElementTaskKind {
-    /// An event of the type fired at the element.
+    /// An event of the type fired at the element, or at the task's target if it
+    /// has one.
     Fire(NameId),
     Image(crate::ImageTaskAction),
     /// A media element's, of the number (`Cx::take_media_task`).
     Media(u64),
+    /// A step of what a `SourceBuffer` (the task's target) does, of the number
+    /// (`Cx::run_source_buffer_step`).
+    SourceBufferStep(u64),
     /// A canvas's `toBlob` callback called (`Cx::take_canvas_blob`), of the
     /// call the number names.
     CanvasBlob(u64),
@@ -788,6 +793,17 @@ impl<'gc> Cx<'_, 'gc> {
         );
     }
 
+    /// `event_type` fires at `target`, of no element, in a task of `context`'s.
+    pub(crate) fn queue_target_event(
+        &self,
+        context: Gc<'gc, crate::ExecutionContext>,
+        target: Gc<'gc, crate::EventTargetImpl>,
+        event_type: NameId,
+    ) {
+        let element = self.context_element(context);
+        self.push_task(context, element, Some(target), event_type, FIRE, 0);
+    }
+
     fn push_task(
         &self,
         context: Gc<'gc, crate::ExecutionContext>,
@@ -1006,6 +1022,7 @@ impl<'gc> Cx<'_, 'gc> {
                 ElementTaskKind::Image(crate::ImageTaskAction::Reject { promise: data })
             }
             MEDIA => ElementTaskKind::Media(data),
+            SOURCE_BUFFER => ElementTaskKind::SourceBufferStep(data),
             CANVAS_BLOB => ElementTaskKind::CanvasBlob(data),
             IMAGE_BITMAP => ElementTaskKind::ImageBitmap(data),
             SCRIPT => ElementTaskKind::Script,

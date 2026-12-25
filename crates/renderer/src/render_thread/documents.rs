@@ -13,7 +13,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use compositor::DocumentId;
+use compositor::{DocumentId, SharedImages};
 use dom::{Dom, NodeRoot};
 use dom_api::FrameLayout as _;
 use dom_api::document_loader::ParseOutcome;
@@ -5344,9 +5344,7 @@ impl ActiveRoot<'_> {
         body_pipe: ipc::data_pipe::Consumer,
     ) {
         if let Some(player) = self.thread.media_players.of(request_id) {
-            let widget = self.widget_opt();
-            let images = widget.map(|widget| widget.layer_tree_host.shared_images().clone());
-            if let Err(head) = player.respond(head, body_pipe, images) {
+            if let Err(head) = player.respond(head, body_pipe, self.shared_images()) {
                 let result = Ok(super::media_player::without_body(head, 0));
                 self.log_load(request_id, None, &result);
                 self.root.network_agent.did_finish(request_id, &result);
@@ -5503,13 +5501,19 @@ impl ActiveRoot<'_> {
         }
     }
 
+    /// What makes the pictures of the page's videos, if it is shown.
+    pub(super) fn shared_images(&mut self) -> Option<Arc<SharedImages>> {
+        let widget = self.widget_opt()?;
+        Some(Arc::clone(widget.layer_tree_host.shared_images()))
+    }
+
     /// Asks for the part of its file that `player` needs now, if it still does.
-    pub(super) fn ask_for_more_media(&mut self, player: &Rc<super::media_player::ElementPlayer>) {
+    pub(super) fn ask_for_more_media(&mut self, player: &Rc<super::media_player::FilePlayer>) {
         let request_id = self.thread.scheduler.next_request_id();
         if let Some(request) = self.thread.media_players.ask_again(player, request_id) {
             let origin = &player.request.origin;
             self.load_sink()
-                .send(request_id, player.document, request, origin);
+                .send(request_id, player.playback.document, request, origin);
         }
     }
 
@@ -5517,7 +5521,7 @@ impl ActiveRoot<'_> {
     /// its body took on the wire, or why it failed.
     pub(super) fn did_receive_media_end(
         &mut self,
-        player: &super::media_player::ElementPlayer,
+        player: &super::media_player::FilePlayer,
         request_id: u64,
         end: Result<u64, protocol::network::NetError>,
     ) {
@@ -7803,6 +7807,11 @@ impl dom_api::LoadSink for RendererLoadSink {
         request_origin: Option<&str>,
         origin: &dom_api::FetchOrigin,
     ) -> Option<Box<dyn dom::MediaPlayer>> {
+        if load.of_source {
+            let id = (self.scheduler.next_request_id(), self.local_root);
+            let players = &self.media_players;
+            return Some(players.create_of_page(load, id, &self.scheduler));
+        }
         // As an image's, a blob URL revoked before the element resolved it.
         let loader = origin.loader.map_or(0, |loader| loader.loader);
         if let Ok(parsed) = Url::parse(&load.url)
@@ -7833,16 +7842,17 @@ impl dom_api::LoadSink for RendererLoadSink {
         request.stream_response = true;
         let request_id = self.scheduler.next_request_id();
         let request = super::media_player::MediaRequest {
-            id: request_id,
             request,
             origin: origin.clone(),
-            local_root: self.local_root,
             to_browser: self.to_browser.clone(),
             network_agent: Rc::clone(&self.network_agent),
             request_urls: self.request_urls.clone(),
         };
         let first = request.all_from(0);
-        let player = self.media_players.create(load, request, &self.scheduler);
+        let id = (request_id, self.local_root);
+        let player = self
+            .media_players
+            .create(load, id, request, &self.scheduler);
         self.send(request_id, load.document, first, origin);
         Some(player)
     }
@@ -8741,6 +8751,7 @@ mod tests {
             upgrade_if_insecure: false,
             preload: dom::MediaPreload::Metadata,
             is_video: false,
+            of_source: false,
         };
         let from = Some("https://a.example");
         for (is_video, cors, mode, credentials) in [
@@ -8829,6 +8840,13 @@ mod tests {
         drop(player);
         browser_rx.try_iter().for_each(drop);
         origin.loader = loader;
+
+        // What its page gives it isn't asked for.
+        load.of_source = true;
+        let player = sink.create_media_player(FrameId(0), &load, None, &origin);
+        assert!(player.is_some_and(|player| player.source().is_some()));
+        assert!(browser_rx.try_recv().is_err());
+        load.of_source = false;
 
         // From nowhere; and a blob that has just been revoked.
         origin.upgrade_if_insecure = false;
