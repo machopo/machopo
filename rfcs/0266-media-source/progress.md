@@ -87,6 +87,8 @@
 - `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、`protocol_overview.py --check` 和八個 `sanity.py` 都過；情境 `media-source`、`audio`、`video`、`video-controls` 都過。
 - WPT：`media-source/` 裡不是 WebM、也不在 worker 裡的 53 份都試過，收了 42 份；沒收的是還沒做的（`changeType()` 和中途換設定、`setLiveSeekableRange()`、額度、`audioTracks` 那一類）和要用 `AudioContext` 聽的。五份有標成預期的失敗，理由在各自的 `.ini`；其中 `mediasource-append-buffer.html` 和 `mediasource-sequencemode-append-buffer.html` 和 Chromium 自己記的失敗一樣。
 - `mediasource-endofstream.html` 標成已知不穩定：測試在 `updateend` 之後隔一個 `setTimeout(0)` 才開始聽 `canplaythrough`，機器忙時播放的 thread 可能已經說過了。閒的機器上 25 次都過，忙的時候 20 次有一次。
-- WPT 的 `html/semantics/embedded-content/media-elements`、`FileAPI/url`、`url`、`html/dom/idlharness.https.html`（`createObjectURL()` 和介面表有改）：和預期一樣，跑 20 次都是。
+- WPT 的 `html/semantics/embedded-content/media-elements`、`FileAPI/url`、`url`（`createObjectURL()` 有改）：和預期一樣，跑 20 次都是。`html/dom/idlharness.https.html` 不在清單裡，沒有預期可以比；單獨看，影音元素的介面少的都是還沒做的（`srcObject`、`textTracks`、`audioTracks`、`videoTracks`、`loading` 那一類）。
 - 跑這幾組時 `FileAPI/url/url-format` 偶爾會讓 renderer 結束（20 次有 5 次），是 `ipc` 原本就有的錯，和 MSE 無關，另外一個 commit 修了：Browser 讀完 renderer 的一段資料時，先標成關掉、再送 `PipeClosed`，IO thread 剛好在這中間醒來就先把那塊共用記憶體收回，renderer 當成壞訊息而結束。TLA+ 的模型本來就有這個反例（`close_after_free`），是程式沒有照做。新的測試在修之前第一輪就失敗；同樣的壓力（同時 24 個瀏覽器，各做 40 次）修之前一輪有 19 個結束，修之後三輪都沒有。`cargo test -p ipc`、fuzz（五組各 3 分鐘）和 process 邊界的壓力測試裡相關的 7 個（整套沒有跑）都過，mutation test 5 個都抓到；協定和模型沒有改。
 - `sanity.py docs` 找 RFC 編號時不看很長的 base64：示範用的檔案裡碰巧有一個像階段代號的。
+- rebase 到有硬體解碼的 `main` 之後：位元的讀法改用 `media_base` 的 `BitReader`，自己的那一份拿掉；整個 workspace 的測試、clippy、八個 `sanity.py`、上面的 WPT 和情境都重跑過，都過。
+- 還沒確認過的：MSE 的 player 和檔案的用同一套解碼器，在 Windows 和 macOS 上會由硬體解；這台 Linux 上沒有硬體解碼，等第 3 段在那兩個平台上驗證。
