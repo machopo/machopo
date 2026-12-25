@@ -65,7 +65,7 @@ fn one_that_never_played() {
 fn one_that_is_paused() {
     let hardware = hardware(Kind::Waits);
     let mut cinema = Parts::of_movie(&Movie::new(99), &hardware).plays(times(99), RATE);
-    hardware.until_made();
+    hardware.until_made(1);
     hardware.go_on(1_000);
     cinema.told.until(Ready::Enough);
     cinema.player.play();
@@ -207,7 +207,7 @@ fn one_whose_pictures_are_late() {
     let since = Instant::now();
     let hardware = hardware(Kind::Waits);
     let mut cinema = Parts::of_movie(&Movie::new(99), &hardware).plays(times(99), RATE);
-    hardware.until_made();
+    hardware.until_made(1);
     // The first is there, and too few of the next.
     hardware.go_on(4);
     cinema.screen.until(|shown| !shown.is_empty());
@@ -293,6 +293,44 @@ fn one_that_is_seen_now_and_then() {
     cinema.plays_out();
     assert_eq!(cinema.screen.seen(), cinema.times);
     assert_eq!(hardware.made(), 1);
+}
+
+/// They aren't on the screen, but somebody asks for them now and then.
+#[test]
+fn one_whose_pictures_are_asked_for() {
+    let (mut cinema, hardware) = cinema(99);
+    let asks = |cinema: &Cinema, at| cinema.player.picture(at).unwrap().time;
+    cinema.player.play();
+    cinema.plays_to(FRAMES * 3);
+    cinema.screen.is_seen(false);
+    for _ in 0..2 {
+        std::thread::sleep(LEFT / 5 * 3);
+        asks(&cinema, TimeTicks::now());
+        assert_eq!(hardware.count(), 1);
+    }
+    let since = Instant::now();
+    cinema.plays_to(FRAMES * 20);
+    rests(&hardware, since);
+
+    // The last that was there, and then those that are due.
+    hears_to(&mut cinema, FRAMES * 40);
+    cinema.settles();
+    assert_eq!(hardware.made(), 1);
+    assert_eq!(asks(&cinema, cinema.is_heard()), LONG * 20);
+    // Though nothing else happens.
+    hardware.until_made(2);
+    cinema.sees(cinema.is_heard());
+    assert_eq!(asks(&cinema, cinema.is_heard()), LONG * 40);
+    assert_eq!(hardware.made(), 2);
+    let since = Instant::now();
+
+    // One that is paused stays as it is, whoever asks.
+    cinema.player.pause();
+    cinema.stops(StopReason::Paused);
+    rests(&hardware, since);
+    asks(&cinema, TimeTicks::now());
+    cinema.settles();
+    assert_eq!((hardware.made(), hardware.count()), (2, 0));
 }
 
 /// Paused, the decoder stays if it would take long to come back.
@@ -395,7 +433,7 @@ fn the_first_goes_first() {
     };
     let (slow, fast) = (hardware(Kind::Waits), hardware(Kind::Works));
     let first = of_movie(&slow);
-    slow.until_made();
+    slow.until_made(1);
     // Some are there, and there are to be more.
     slow.go_on(4);
     first.screen.until(|shown| !shown.is_empty());

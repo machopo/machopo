@@ -795,3 +795,5 @@
 - `dom` 的 `media.rs` 的控制列什麼時候藏（`idle_due`、`set_hides_controls`）：剛好等滿 2.5 秒時再等一次，看不出，那個計時器馬上又到期；沒有變時也叫控制列更新，也看不出，只是指標每動一次多做一次。
 - `dom` 的 `media.rs` 的 `media_fullscreen_changed` 先看是不是 `<video>`：不看也看不出，別的元素沒有控制列可以更新，只是進出全螢幕時多找一次。
 - `paint` 的 `lib.rs` 的 `border_ring` 把一條一條的邊框（`double`、`groove`）切成梯形時給裡面那一圈的圓角：不給也一樣，走到那裡的外圈沒有圓角，裡面也就沒有。
+- `media` 的 `player/video_renderer.rs` 的 `picture_at` 先比畫面的時間，再看它什麼時候該出現：時間剛好相等時算不算都一樣，那時該出現的時間也到了。
+- `media` 的 `player/video_renderer.rs` 的 `is_looked_at` 只在解碼器放掉過時說要叫醒影像的 thread：每次都叫也看不出，只是每拿一次畫面多看一次。

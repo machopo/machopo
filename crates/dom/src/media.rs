@@ -96,6 +96,20 @@ pub trait MediaPlayer {
     fn buffered(&self) -> Vec<(f64, f64)>;
     /// Whether any of the file came since this was last asked.
     fn take_progress(&self) -> bool;
+    /// The picture that is seen now, for whoever draws it elsewhere. None if there is
+    /// none, or if it isn't known yet which that is.
+    fn picture(&self) -> Option<VideoPicture>;
+}
+
+/// A picture of a `<video>`, as a canvas has it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoPicture {
+    /// Upright.
+    pub image: gfx::ImageData,
+    /// How large it is shown (`videoWidth` and `videoHeight`), whatever its pixels are.
+    pub size: Size,
+    /// The page may read it: a canvas that draws it stays origin-clean.
+    pub origin_clean: bool,
 }
 
 /// What happens to a player, of the load it was made for.
@@ -492,6 +506,16 @@ impl<'gc> Cx<'_, 'gc> {
 
     pub fn is_video(&self, element: NodeRef<'gc>) -> bool {
         self.is_html_named(element, names::local::VIDEO)
+    }
+
+    /// The picture of `element`, a `<video>`, that is drawn by whoever has it for an
+    /// image (HTML's "check the usability of the image argument"): none before there
+    /// is one, or while it is sent elsewhere, though that may still show the last.
+    pub fn video_picture(&self, element: NodeRef<'gc>) -> Option<VideoPicture> {
+        self.read_media(element, |state| {
+            let is_there = state.ready >= MediaReadyState::CurrentData;
+            state.player.as_ref().filter(|_| is_there)?.picture()
+        })
     }
 
     /// The poster of `element`, a `<video>`, while that is what it shows (Blink's

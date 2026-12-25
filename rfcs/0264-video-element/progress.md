@@ -25,8 +25,8 @@
 | 3c 播放中 2.5 秒沒有動就藏起來，連同游標；點影片播放或暫停；鍵盤 | ✅ | 2026-12-25 |
 | 3d 全螢幕：按鈕、點兩下、沒有 `controls` 時給控制列 | ✅ | 2026-12-25 |
 | 3e WPT、情境、`about:demo`、整段的檢查 | ✅ | 2026-12-25 |
-| 4a `media`：照時鐘的現在這一張；有人要拿時就算有人看；YUV 轉成 RGBA | | |
-| 4b `drawImage`、`createPattern`、`createImageBitmap`：在 canvas 的 thread 上轉、tainted | | |
+| 4a `media`：照時鐘的現在這一張；有人要拿時就算有人看；YUV 轉成 RGBA | ✅ | 2026-12-25 |
+| 4b `drawImage`、`createPattern`、`createImageBitmap`：在 canvas 的 thread 上轉、tainted | ✅ | 2026-12-25 |
 | 4c `requestVideoFrameCallback()`、`cancelVideoFrameCallback()` | | |
 | 4d `getVideoPlaybackQuality()` | | |
 | 4e WPT、情境、`about:demo`、量大量 `drawImage`、整段的檢查 | | |
@@ -137,6 +137,15 @@
 | | 太窄時先收時間，再收全螢幕，再收靜音，寬度和 Chrome 一樣 | `cargo test -p dom --lib media_controls`、`cargo test -p dom --test it media_controls`：`what_there_is_no_room_for_over_a_video` |
 | 3e | `about:demo` 的影片：點一下播放，播放中控制列和游標藏起來，點兩下進全螢幕、Escape 離開；沒有 `controls` 時在全螢幕裡一樣能暫停、用鍵盤走到按鈕離開；重新載入時顯示封面 | `python3 scripts/test.py scenarios video-controls`（真的視窗加 `--window`） |
 | | 有東西在全螢幕時，底下的頁面不能捲，也看不到它的捲軸；`<body>` 自己在全螢幕時捲得動 | `cargo test -p layout --test it fills_the_screen` |
+| 4a | 問的時候拿到照時鐘該出現的那一張，稍後的時間、改過速度、播完之後都對；還沒解好、沒有畫面的檔案是沒有 | 播：`whoever_asks_has_the_picture_that_is_due`、`what_is_due_after_a_change_of_speed`、`a_file_without_pictures_has_none_to_ask_for` |
+| | 有人在拿就一直解碼，不在螢幕上也是；放掉解碼器之後再問，馬上換一個接著解；暫停時不解 | 沒人看：`one_whose_pictures_are_asked_for` |
+| | 每個亮度、四種色彩的 RGB 和算出來的差不到一個 byte 的 0.6；四個方向都轉正，寬高是奇數、比一次做的還窄的也對 | 單元：`video_image` |
+| | 同一張問幾次都是同一張圖片，不同張不同；只在 GPU 上的沒有 | 解：`a_picture_in_memory_is_an_image` |
+| | 每張圖片的像素只做一次，沒有人拿著就丟掉 | `cargo test -p raster --lib generated_pixels_are_made_once`、`cargo test -p gfx --lib pixels_are_made_or_those_that_are_there` |
+| 4b | 整個瀏覽器裡：`drawImage`（整張、一部分、`willReadFrequently`）、`createPattern`、`createImageBitmap`，轉過的檔案也對 | `cargo test -p shell --test it a_canvas_draws_the_picture_of_a_video` |
+| | 還沒有畫面時 `drawImage` 不畫、`createPattern` 是 `null`、`createImageBitmap` 被拒絕，錯誤的字和 Chrome 一樣 | `cargo test -p dom_js --test it draw_a_video`、`an_image_bitmap_of_a_video_without_a_picture` |
+| | 別的網站的影片讓 canvas 變成 tainted；過了 CORS 的不會 | 同上：`draw_a_video_of_another_origin`；元素：`whether_a_page_may_read_a_picture` |
+| | 像素不是正方形的影片拉成顯示的大小；`ImageBitmap` 的像素是自己的，影片接著播也不變 | `cargo test -p dom_js --test it draw_a_video`、`cargo test -p renderer --lib canvas_encoder` |
 
 ## 做過的檢查
 
@@ -344,3 +353,12 @@
 - **整段**：`cargo test --workspace` 10,127 個過、1 個沒過（3 個 ignored），clippy、`cargo fmt --check`、八個 `sanity.py` 都過。WPT 跑 `fullscreen/`、`css-backgrounds/`、`the-select-element/`、`the-label-element/` 和所有納管的裡面用到 `<audio>` 或 `<video>` 的：1,021 個測試、8,233 項檢查，都和預期一樣（12 個停用）；reftest 170 個、情境 168 次都過。真視窗的 `video`、`video-controls`、`fullscreen` 過，截圖看過。改了捲動之後，`layout`、`paint`、`renderer`、`shell` 的測試、`fullscreen/`、`the-video-element/`、`css-overflow/`、`css-contain/`、`popovers/` 和這三份情境重跑過，沒有退步。
 - **沒過的那 1 個是 `net` 的測試自己的問題**，和影片無關：`the_response_ends_once_its_body_has_come` 從收到 header 算伺服器等了多久，但是伺服器送出 header 就開始等，client 忙的時候晚一點才讀到，量到的就不到 150 ms（這次差 4 微秒）。改成從送出請求算，單獨 commit；把結束的時刻弄壞還是抓得到，重跑 60 次都過。
 - 沒有跑 `test.py boundary`：這一段沒有動到 Browser 和 renderer 之間的東西。
+
+**4a、4b**
+
+2026-12-25，同一台。
+
+- `cargo test`：`media` 488 個、`dom`、`dom_api`、`layout` 1,641 個、`dom_js` 1,086 個、`gfx`、`raster`、`canvas`、`protocol`、`viz` 615 個、`renderer` 430 個、`shell` 裡和影片、canvas 有關的 37 個都過。
+- **轉一張要多久**（一條 thread，release）：720p 1.2 ms、1080p 2.7 ms，轉 90 度的 1080p 2.9 ms。
+- **跨瀏覽器的測試**：`createImageBitmap-flipY.html`、`createImageBitmap-drawImage.html` 裡的 `<video>` 那幾項，machopo 和 Chrome、Edge、Firefox 一樣沒過（255，要的是 247：沒有把 BT.601 的三原色換成 sRGB 的），只有 Safari 過（wpt.fyi 2026-12-25 的結果），不改。
+- mutation test：弄壞 68 個地方，第一次漏了 14 個。4 個是程式可以簡單一點（加法不會溢位，不用 `saturating_add`；四捨五入多加的一點拿掉），改了；8 個補了測試，和改過的地方一起重跑都抓到；剩下 2 個是等價的（`docs/test-gaps.md`）。

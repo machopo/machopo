@@ -27,8 +27,9 @@ pub mod svg;
 mod transform;
 mod video_rotation;
 
+use std::borrow::Cow;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use base::AtomicSequenceNumber;
 use base::numerics::{clamp_ceil, f32_from_f64, saturated_cast};
@@ -1439,25 +1440,61 @@ impl fmt::Debug for FontData {
 /// A canvas's snapshot is decoded pixels, which the thread drawing the
 /// canvas may fill in later (`pending`): what reads them waits for them
 /// first (`wait_ready`), as Chromium waits on a shared image's sync token.
+/// A video's picture makes them each time they are asked for (`generated`),
+/// and raster caches them as it does what it decodes.
 ///
 /// Not serializable, like [`FontData`]: a renderer process would need
 /// images sent across another way.
 #[derive(Clone)]
 pub struct ImageData {
-    /// The file's bytes, or the pixels of a decoded one. A pending
-    /// snapshot's can't be read before `wait_ready`.
-    pub bytes: Arc<dyn AsRef<[u8]> + Send + Sync>,
-    /// For decoded pixels (a canvas's snapshot: premultiplied RGBA8, rows
-    /// tightly packed), their size; `None` for an encoded file, which
-    /// raster decodes.
+    source: ImageSource,
+    /// For decoded pixels (a canvas's snapshot, a video's picture:
+    /// premultiplied RGBA8, rows tightly packed), their size; `None` for an
+    /// encoded file, which raster decodes.
     pub decoded: Option<Size>,
     pub id: u64,
     /// Zero-based animation frame index for encoded multi-frame images
     /// (always `0` for still images and decoded canvas snapshots; cc's
     /// `PaintImage::frame_index_`).
     pub frame_index: u32,
-    /// A pending snapshot's pixels, the same as `bytes`.
-    pending: Option<Arc<PendingPixels>>,
+}
+
+/// Where an image's file or pixels are.
+#[derive(Clone)]
+enum ImageSource {
+    /// The file's bytes, or decoded pixels.
+    Bytes(Arc<dyn AsRef<[u8]> + Send + Sync>),
+    Pending(Arc<PendingPixels>),
+    Generated(Arc<dyn ImageGenerator>),
+}
+
+/// Makes an image's pixels from what else they are kept as (cc's
+/// `PaintImageGenerator`).
+pub trait ImageGenerator: Send + Sync {
+    /// All of them, as [`ImageData::decoded`] has them; `None` without the
+    /// memory for them. That takes as long as it takes: raster asks, on its
+    /// own threads if it has some.
+    fn pixels(&self) -> Option<Vec<u8>>;
+}
+
+/// Whether anybody still has an image, for whoever caches what is made of it.
+pub struct WeakImageData(WeakSource);
+
+enum WeakSource {
+    Bytes(Weak<dyn AsRef<[u8]> + Send + Sync>),
+    Pending(Weak<PendingPixels>),
+    Generated(Weak<dyn ImageGenerator>),
+}
+
+impl WeakImageData {
+    pub fn is_gone(&self) -> bool {
+        let count = match &self.0 {
+            WeakSource::Bytes(bytes) => bytes.strong_count(),
+            WeakSource::Pending(pending) => pending.strong_count(),
+            WeakSource::Generated(generator) => generator.strong_count(),
+        };
+        count == 0
+    }
 }
 
 static IMAGE_IDS: AtomicSequenceNumber<u64> = AtomicSequenceNumber::<u64>::starting_at(1);
@@ -1466,25 +1503,29 @@ impl ImageData {
     /// An encoded file (PNG, JPEG, GIF...).
     pub fn new(bytes: impl Into<Arc<[u8]>>) -> Self {
         let bytes: Arc<[u8]> = bytes.into();
-        Self {
-            bytes: Arc::new(bytes),
-            decoded: None,
-            id: IMAGE_IDS.get_next(),
-            frame_index: 0,
-            pending: None,
-        }
+        Self::shared(bytes)
     }
 
     /// An encoded file whose bytes stay where they are, shared rather
     /// than copied (a response body).
     pub fn shared(bytes: impl AsRef<[u8]> + Send + Sync + 'static) -> Self {
+        Self::with_source(ImageSource::Bytes(Arc::new(bytes)), None, Self::next_id())
+    }
+
+    fn with_source(source: ImageSource, decoded: Option<Size>, id: u64) -> Self {
         Self {
-            bytes: Arc::new(bytes),
-            decoded: None,
-            id: IMAGE_IDS.get_next(),
+            source,
+            decoded,
+            id,
             frame_index: 0,
-            pending: None,
         }
+    }
+
+    /// An id for an image that is made more than once ([`generated`]).
+    ///
+    /// [`generated`]: Self::generated
+    pub fn next_id() -> u64 {
+        IMAGE_IDS.get_next()
     }
 
     /// Decoded pixels: `pixels` are `size`'s, premultiplied RGBA8, rows
@@ -1500,13 +1541,16 @@ impl ImageData {
             size.checked_byte_size(),
             "the pixels are the size's"
         );
-        Self {
-            bytes: Arc::new(pixels),
-            decoded: Some(size),
-            id: IMAGE_IDS.get_next(),
-            frame_index: 0,
-            pending: None,
-        }
+        let source = ImageSource::Bytes(Arc::new(pixels));
+        Self::with_source(source, Some(size), Self::next_id())
+    }
+
+    /// Decoded pixels of `size` that `generator` makes when they are asked
+    /// for. All images made of the same one have the same `id`, of
+    /// [`next_id`](Self::next_id), so that what raster keeps of it serves all
+    /// of them, for as long as anybody has the generator.
+    pub fn generated(size: Size, id: u64, generator: Arc<dyn ImageGenerator>) -> Self {
+        Self::with_source(ImageSource::Generated(generator), Some(size), id)
     }
 
     /// Decoded pixels of `size` that another thread fills in later, through
@@ -1514,13 +1558,8 @@ impl ImageData {
     /// shared image and the sync token it is ready at).
     pub fn pending(size: Size) -> (Self, PixelsFiller) {
         let pending = Arc::new(PendingPixels::default());
-        let image = Self {
-            bytes: pending.clone(),
-            decoded: Some(size),
-            id: IMAGE_IDS.get_next(),
-            frame_index: 0,
-            pending: Some(pending.clone()),
-        };
+        let source = ImageSource::Pending(Arc::clone(&pending));
+        let image = Self::with_source(source, Some(size), Self::next_id());
         let filler = PixelsFiller {
             pending,
             len: size.checked_byte_size(),
@@ -1543,9 +1582,9 @@ impl ImageData {
     /// thread drawing it had no memory for them, or is gone). Anything
     /// that reads a snapshot's pixels calls it first.
     pub fn wait_ready(&self) -> bool {
-        match &self.pending {
-            Some(pending) => pending.wait().is_some(),
-            None => true,
+        match &self.source {
+            ImageSource::Pending(pending) => pending.wait().is_some(),
+            ImageSource::Bytes(_) | ImageSource::Generated(_) => true,
         }
     }
 
@@ -1553,9 +1592,41 @@ impl ImageData {
     ///
     /// # Panics
     ///
-    /// If they are pending and `wait_ready` didn't say they came.
+    /// If they are pending and `wait_ready` didn't say they came, or if they
+    /// are nowhere, but made each time ([`pixels`](Self::pixels)).
     pub fn as_bytes(&self) -> &[u8] {
-        (*self.bytes).as_ref()
+        match &self.source {
+            ImageSource::Bytes(bytes) => (**bytes).as_ref(),
+            ImageSource::Pending(pending) => pending.as_slice(),
+            ImageSource::Generated(_) => panic!("generated pixels are made by `pixels`"),
+        }
+    }
+
+    /// The decoded pixels, waited for if they are pending, and made if they are
+    /// generated: `None` if they never come, or there is no memory for them, or
+    /// for a file.
+    pub fn pixels(&self) -> Option<Cow<'_, [u8]>> {
+        self.decoded?;
+        match &self.source {
+            ImageSource::Generated(generator) => generator.pixels().map(Cow::Owned),
+            _ => self.wait_ready().then(|| Cow::Borrowed(self.as_bytes())),
+        }
+    }
+
+    /// An encoded file's bytes, to keep them; `None` for decoded pixels.
+    pub fn file(&self) -> Option<&Arc<dyn AsRef<[u8]> + Send + Sync>> {
+        match &self.source {
+            ImageSource::Bytes(bytes) if self.decoded.is_none() => Some(bytes),
+            _ => None,
+        }
+    }
+
+    pub fn downgrade(&self) -> WeakImageData {
+        WeakImageData(match &self.source {
+            ImageSource::Bytes(bytes) => WeakSource::Bytes(Arc::downgrade(bytes)),
+            ImageSource::Pending(pending) => WeakSource::Pending(Arc::downgrade(pending)),
+            ImageSource::Generated(generator) => WeakSource::Generated(Arc::downgrade(generator)),
+        })
     }
 }
 
@@ -1572,7 +1643,7 @@ impl fmt::Debug for ImageData {
             .field("id", &self.id)
             .field("frame_index", &self.frame_index)
             .field("decoded", &self.decoded)
-            .field("pending", &self.pending.is_some())
+            .field("pending", &matches!(self.source, ImageSource::Pending(_)))
             .finish()
     }
 }
@@ -1619,8 +1690,8 @@ impl PendingPixels {
     }
 }
 
-impl AsRef<[u8]> for PendingPixels {
-    fn as_ref(&self) -> &[u8] {
+impl PendingPixels {
+    fn as_slice(&self) -> &[u8] {
         match self.pixels.get() {
             Some(Some(pixels)) => pixels.as_slice(),
             // Never came: nothing to read, which `wait_ready` said.
@@ -1748,6 +1819,62 @@ mod tests {
         filler.fill(Arc::new(vec![0; 4]));
     }
 
+    /// Generated pixels are made each time somebody asks for them, or can't be;
+    /// those that are there are the same as before; a file has none.
+    #[test]
+    fn pixels_are_made_or_those_that_are_there() {
+        struct Made(std::sync::Mutex<u8>, Option<Size>);
+        impl ImageGenerator for Made {
+            fn pixels(&self) -> Option<Vec<u8>> {
+                let mut times = self.0.lock().unwrap();
+                *times += 1;
+                Some(vec![*times; self.1?.checked_byte_size()?])
+            }
+        }
+        let size = Size::new(1, 1);
+        let generator = Arc::new(Made(0.into(), Some(size)));
+        let id = ImageData::next_id();
+        let image = ImageData::generated(size, id, generator.clone());
+        assert_eq!((image.decoded, image.id), (Some(size), id));
+        assert!(image.wait_ready() && image.file().is_none());
+        for times in 1..4 {
+            assert!(matches!(image.pixels(), Some(Cow::Owned(pixels)) if pixels == [times; 4]));
+        }
+        // It is there for as long as what makes it.
+        let weak = image.downgrade();
+        drop(image);
+        assert!(!weak.is_gone());
+        drop(generator);
+        assert!(weak.is_gone());
+        let never = ImageData::generated(size, id, Arc::new(Made(0.into(), None)));
+        assert!(never.pixels().is_none());
+
+        let decoded = ImageData::decoded(size, vec![5, 6, 7, 8]);
+        assert!(matches!(
+            decoded.pixels(),
+            Some(Cow::Borrowed([5, 6, 7, 8]))
+        ));
+        assert!(decoded.file().is_none());
+        let (pending, filler) = ImageData::pending(size);
+        filler.fill(Arc::new(vec![1, 2, 3, 4]));
+        assert!(matches!(
+            pending.pixels(),
+            Some(Cow::Borrowed([1, 2, 3, 4]))
+        ));
+        let (never, filler) = ImageData::pending(size);
+        drop(filler);
+        assert!(never.pixels().is_none());
+        for image in [decoded, pending] {
+            let weak = image.downgrade();
+            assert!(!weak.is_gone());
+            drop(image);
+            assert!(weak.is_gone());
+        }
+        let file = ImageData::new(&b"png"[..]);
+        assert!(file.pixels().is_none());
+        assert_eq!((**file.file().unwrap()).as_ref(), b"png");
+    }
+
     /// The area and the bytes of a size, and `None` where the bytes don't
     /// fit a `usize` (the area of two `u32`s always does on 64 bits).
     #[test]
@@ -1800,7 +1927,7 @@ mod tests {
         let frame1 = file.with_frame_index(1);
         assert_eq!(frame1.id, file.id);
         assert_eq!(frame1.frame_index, 1);
-        assert!(Arc::ptr_eq(&frame1.bytes, &file.bytes));
+        assert!(Arc::ptr_eq(frame1.file().unwrap(), file.file().unwrap()));
         assert_ne!(frame1, file);
         assert_eq!(frame1, file.with_frame_index(1));
     }

@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use base::budget::Budget;
 use compositor::{SharedImages, VideoMemory};
-use dom::{MediaFailure, MediaPlayerEvent, MediaPreload, MediaReadyState, NodeId};
+use dom::{MediaFailure, MediaPlayerEvent, MediaPreload, MediaReadyState, NodeId, VideoPicture};
 use ipc::TimeTicks;
 use ipc::data_pipe::Consumer;
 use media::{
@@ -717,6 +717,16 @@ impl dom::MediaPlayer for Handle {
             .as_ref()
             .is_some_and(|started| started.download.take_progress())
     }
+
+    fn picture(&self) -> Option<VideoPicture> {
+        let started = self.player.started.borrow();
+        let picture = started.as_ref()?.player.picture(TimeTicks::now())?;
+        Some(VideoPicture {
+            image: picture.image()?,
+            size: picture.shown_size(),
+            origin_clean: !self.player.opaque.get(),
+        })
+    }
 }
 
 fn preload(preload: MediaPreload) -> Preload {
@@ -1167,6 +1177,9 @@ mod tests {
             };
             let size = is_video.then_some(Size::new(178, 146));
             assert_eq!(told.iter().find_map(is_size), Some(size), "{what}");
+            // It is for whoever else draws it too.
+            let picture = handle.picture().map(|picture| picture.size);
+            assert_eq!(picture, size.filter(|_| has_screen), "{what}");
             let local_root = main.players.of(1).unwrap().request.local_root;
             let shown = main.players.videos(local_root);
             assert!(main.players.videos(LocalFrameToken([9; 16])).is_empty());
@@ -1200,6 +1213,30 @@ mod tests {
                 _ => None,
             });
             assert_eq!(closed, stream);
+        }
+    }
+
+    /// A canvas that draws a picture of an opaque file may not be read.
+    #[test]
+    fn whether_a_page_may_read_a_picture() {
+        for (tainting, origin_clean) in [
+            (ResponseTainting::Basic, true),
+            (ResponseTainting::Cors, true),
+            (ResponseTainting::Opaque, false),
+        ] {
+            let viz = Images::new();
+            let mut main = Main::new();
+            main.images = Some(Arc::clone(&viz.images));
+            let handle = main.player_of(1, MediaPreload::Auto, true);
+            assert_eq!(handle.picture(), None, "nothing came yet");
+            let bytes = file();
+            let mut head = head(&[("content-length", &bytes.len().to_string())]);
+            head.tainting = tainting;
+            drop(main.respond_with(1, head, bytes));
+            main.players.of(1).unwrap().respond_end(true);
+            main.until(&ready(MediaReadyState::EnoughData));
+            let picture = handle.picture().expect("the first");
+            assert_eq!(picture.origin_clean, origin_clean, "{tainting:?}");
         }
     }
 

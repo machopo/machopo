@@ -1010,6 +1010,126 @@ fn images_and_origin_clean() {
     assert_eq!(draw_images(&mut page).len(), 2);
 }
 
+/// A page whose `v` is a `<video>` that has `picture`, and is told of no more than
+/// `ready` of its file.
+fn page_with_video(picture: dom::VideoPicture, ready: dom::MediaReadyState) -> Page {
+    let mut page = Page::new();
+    let sink = crate::media_elements::Sink::default();
+    let size = picture.size;
+    *sink.1.borrow_mut() = Some(picture);
+    page.engine.set_load_sink(Box::new(sink.clone()));
+    page.run("var v = document.createElement('video'); v.src = 'a.mp4';");
+    page.engine.perform_microtask_checkpoint();
+    let load = sink.0.borrow().last().expect("a load").0.clone();
+    page.engine.dom_mut().mutate(|cx| {
+        let element = cx.node_by_id(load.element).expect("the element");
+        for event in [
+            dom::MediaPlayerEvent::Metadata {
+                duration: 4.0,
+                video: Some(size),
+                has_sound: true,
+            },
+            dom::MediaPlayerEvent::Ready(ready),
+        ] {
+            cx.media_player_event(element, load.player, &event);
+        }
+    });
+    page
+}
+
+/// A picture of 4 by 4 pixels that are twice as wide as they are high.
+fn wide_picture(origin_clean: bool) -> dom::VideoPicture {
+    dom::VideoPicture {
+        image: gfx::ImageData::decoded(gfx::Size::new(4, 4), vec![255; 64]),
+        size: gfx::Size::new(8, 4),
+        origin_clean,
+    }
+}
+
+/// A `<video>` as the source: its picture, as large as it is shown whatever its pixels
+/// are, once there is one for it.
+#[test]
+fn draw_a_video() {
+    use dom::MediaReadyState::{CurrentData, Metadata};
+    let source = "ctx.drawImage(v, 1, 2);
+         ctx.drawImage(v, 2, 1, 4, 2, 0, 0, 4, 2);
+         log.push(String(ctx.createPattern(v, 'no-repeat')),
+                  error(() => ctx.getImageData(0, 0, 1, 1)));";
+    let mut page = page_with_video(wide_picture(true), CurrentData);
+    page.run(source);
+    let rects: Vec<_> = draw_images(&mut page)
+        .into_iter()
+        .map(|(src, dst, _)| (src, dst))
+        .collect();
+    assert_eq!(
+        rects,
+        [
+            ([0.0, 0.0, 4.0, 4.0], [1.0, 2.0, 8.0, 4.0]),
+            ([1.0, 1.0, 2.0, 2.0], [0.0, 0.0, 4.0, 2.0]),
+        ]
+    );
+    assert_eq!(page.log(), "[object CanvasPattern] / no error");
+
+    // It may still have the picture from before it was sent elsewhere.
+    let mut page = page_with_video(wide_picture(true), Metadata);
+    page.run(source);
+    assert_eq!(draw_images(&mut page), []);
+    assert_eq!(page.log(), "null / no error");
+}
+
+/// One from another origin without CORS leaves the canvas not origin-clean.
+#[test]
+fn draw_a_video_of_another_origin() {
+    let ready = dom::MediaReadyState::EnoughData;
+    let mut page = page_with_video(wide_picture(false), ready);
+    with_drawing(&mut page);
+    page.run(
+        "ctx.drawImage(v, 0, 0);
+         log.push(error(() => ctx.getImageData(0, 0, 1, 1)));
+         var clean = document.createElement('canvas').getContext('2d');
+         clean.fillStyle = clean.createPattern(v, 'repeat');
+         log.push(error(() => clean.getImageData(0, 0, 1, 1)));
+         createImageBitmap(v);",
+    );
+    assert_eq!(page.log(), "SecurityError / SecurityError");
+    let jobs = page.sink.take_image_bitmap_jobs();
+    assert!(matches!(
+        &jobs[..],
+        [job] if matches!(
+            &job.source,
+            canvas::bitmap::ImageBitmapSourceData::Pixels {
+                size: (8, 4),
+                origin_clean: false,
+                ..
+            }
+        )
+    ));
+}
+
+/// `createImageBitmap()` of a `<video>` that has no picture yet, or no file at all.
+#[test]
+fn an_image_bitmap_of_a_video_without_a_picture() {
+    let ready = dom::MediaReadyState::Metadata;
+    let mut page = page_with_video(wide_picture(true), ready);
+    with_drawing(&mut page);
+    page.run(
+        "for (const video of [v, document.createElement('video')]) {
+           createImageBitmap(video).catch(e => log.push(e.name + ': ' + e.message));
+         }",
+    );
+    page.engine.perform_microtask_checkpoint();
+    assert!(page.sink.take_image_bitmap_jobs().is_empty());
+    let log = page.log();
+    assert!(
+        log.contains("InvalidStateError: ") && log.contains("The image source is not usable."),
+        "{log}"
+    );
+    assert!(
+        log.contains("The provided element has not retrieved data."),
+        "{log}"
+    );
+}
+
 /// `createPattern`: its repetition checked first (null the empty string),
 /// a `CanvasPattern` of a canvas as it is now; `fillStyle` and
 /// `strokeStyle` take it, kept with the state; `setTransform`'s

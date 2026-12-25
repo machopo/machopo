@@ -361,6 +361,70 @@ fn it_is_told_when_the_next_ones_are_seen() {
 }
 
 #[test]
+fn whoever_asks_has_the_picture_that_is_due() {
+    let hardware = hardware(Kind::Waits);
+    let mut cinema = Parts::of_movie(&Movie::new(27), &hardware).plays(times(27), RATE);
+    let asks = |cinema: &Cinema, at| Some(cinema.player.picture(at)?.time);
+    let now = TimeTicks::now;
+    hardware.until_made(1);
+    assert_eq!(asks(&cinema, now()), None);
+    hardware.go_on(1_000);
+    cinema.told.until(Ready::Enough);
+    assert_eq!(asks(&cinema, now()), Some(Duration::ZERO));
+
+    cinema.player.play();
+    cinema.plays_to(FRAMES * 5);
+    let at = cinema.is_heard();
+    cinema.sees(at);
+    // Also a little ahead, of which no sound was given yet.
+    for (after, expected) in [(0, 5), (39, 5), (41, 6), (79, 6), (121, 8), (999, 8)] {
+        let at = later(at, Duration::from_millis(after));
+        assert_eq!(asks(&cinema, at), Some(LONG * expected), "{after}");
+    }
+    // What was seen by then is over, whatever is asked for.
+    assert_eq!(asks(&cinema, now()), Some(LONG * 5));
+
+    // The one it is sent to isn't there yet.
+    cinema.player.pause();
+    cinema.stops(StopReason::Paused);
+    hardware.each_waits();
+    cinema.player.seek(0.8);
+    assert_eq!(asks(&cinema, now()), None);
+    hardware.go_on(1_000);
+    cinema.sought(1);
+    cinema.is_from(1, FRAMES * 20);
+    assert_eq!(asks(&cinema, now()), Some(LONG * 20));
+    cinema.player.play();
+    cinema.plays_out();
+    for at in [now(), far_off()] {
+        assert_eq!(asks(&cinema, at), Some(LONG * 26));
+    }
+}
+
+/// Nobody knows any more when those were due that were heard at another speed.
+#[test]
+fn what_is_due_after_a_change_of_speed() {
+    let mut cinema =
+        Parts::of_movie(&Movie::new(27), &hardware(Kind::Works)).plays(times(27), RATE);
+    cinema.player.play();
+    cinema.plays_to(FRAMES * 5);
+    cinema.give(FRAMES * 3 / 2);
+    cinema.player.set_playback_rate(2.0, true);
+    cinema.give(FRAMES);
+    let at = cinema.goes_on();
+    let position = cinema.player.position(at);
+    assert!((0.33..0.35).contains(&position), "{position}");
+    assert_eq!(cinema.player.picture(at).unwrap().time, LONG * 8);
+}
+
+#[test]
+fn a_file_without_pictures_has_none_to_ask_for() {
+    let cinema = Parts::of(data("cbr.mp3"), None).plays(Vec::new(), RATE);
+    cinema.told.until(Ready::Enough);
+    assert!(cinema.player.picture(TimeTicks::now()).is_none());
+}
+
+#[test]
 fn what_is_seen_is_what_the_file_has() {
     let [decoded, _] = expected(&pictures().1);
     for (name, decoded) in [
@@ -477,7 +541,7 @@ fn sent_elsewhere_it_waits_for_its_picture() {
     let hardware = hardware(Kind::Waits);
     let mut cinema = Parts::of_movie(&Movie::new(99), &hardware).plays(times(99), RATE);
     assert!(matches!(cinema.told.next(), PlayerEvent::Metadata { .. }));
-    hardware.until_made();
+    hardware.until_made(1);
     // It isn't ready for anything before there is one.
     assert!(cinema.told.has_none());
     // Two are kept back, as others may be seen before them.
@@ -532,7 +596,7 @@ fn sent_elsewhere_nothing_follows_from_before() {
 fn sound_does_not_wait_for_a_slow_decoder() {
     let hardware = hardware(Kind::Waits);
     let mut cinema = Parts::of_movie(&Movie::new(99), &hardware).plays(times(99), RATE);
-    hardware.until_made();
+    hardware.until_made(1);
     // It gets several at once, as it may work on them at the same time.
     hardware.until_full();
     hardware.go_on(6);
@@ -1297,7 +1361,7 @@ fn so_many_pictures_are_kept_at_most() {
     let cinema = parts.plays(times(27), RATE);
     // It would have two seconds of them before it plays.
     cinema.player.set_playback_rate(4.0, true);
-    hardware.until_made();
+    hardware.until_made(1);
     at_rest(&threads);
     cinema.player.set_playback_rate(1.0, true);
     hardware.go_on(100);
@@ -1531,7 +1595,7 @@ fn dropped_it_leaves_nothing() {
             let (source, file) = kept(movie.file(Index::First));
             parts.source = source;
             let cinema = parts.plays(times(99), RATE);
-            hardware.until_made();
+            hardware.until_made(1);
             if plays {
                 cinema.player.play();
             }

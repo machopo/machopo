@@ -13,15 +13,15 @@ use crate::{CanvasData, CanvasDrawingState, CanvasPatternData};
 
 /// What a canvas draws an image source as: the image, its size in the
 /// space it is drawn in (an `<img>`'s density-corrected natural size, a
-/// canvas's bitmap size), how many of its pixels make one unit of that,
-/// and whether a canvas that draws it stays origin-clean.
+/// `<video>`'s, a canvas's bitmap size), how many of its pixels make one unit
+/// of that, across and down (a video's needn't be square), and whether a canvas that draws it stays origin-clean.
 pub struct SourceImage {
     /// `None` for a canvas whose bitmap can't have pixels (Blink's
     /// `kInvalidSourceImageStatus`), or that there is no memory for: it
     /// draws nothing, and a pattern of it paints nothing.
     pub data: Option<gfx::ImageData>,
     pub size: (f64, f64),
-    pub density: f64,
+    pub density: (f64, f64),
     pub origin_clean: bool,
 }
 
@@ -70,7 +70,7 @@ pub fn canvas_source(
     SourceImage {
         data,
         size: (f64::from(size.0), f64::from(size.1)),
-        density: 1.0,
+        density: (1.0, 1.0),
         origin_clean,
     }
 }
@@ -80,7 +80,7 @@ pub fn invalid_canvas_source(size: (u32, u32)) -> SourceImage {
     SourceImage {
         data: None,
         size: (f64::from(size.0), f64::from(size.1)),
-        density: 1.0,
+        density: (1.0, 1.0),
         origin_clean: true,
     }
 }
@@ -149,18 +149,18 @@ pub fn draw_image_op(
     if src[2] <= 0.0 || src[3] <= 0.0 {
         return None;
     }
-    let rect = |[x, y, w, h]: [f64; 4], scale: f64| {
+    let rect = |[x, y, w, h]: [f64; 4], (across, down): (f64, f64)| {
         RectF::new(
-            clamp_f32(x * scale),
-            clamp_f32(y * scale),
-            clamp_f32(w * scale),
-            clamp_f32(h * scale),
+            clamp_f32(x * across),
+            clamp_f32(y * down),
+            clamp_f32(w * across),
+            clamp_f32(h * down),
         )
     };
     Some(PaintOp::DrawImage {
         image: data,
         src: Some(rect(src, image.density)),
-        dst: rect(dst, 1.0),
+        dst: rect(dst, (1.0, 1.0)),
         filter: state.image_filter(),
         flags: Some(PaintFlags::fill(with_global_alpha(
             Color::BLACK,

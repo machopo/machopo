@@ -291,6 +291,55 @@ fn a_picture_may_be_kept() {
 
 /// Each has a picture of its own to decode, and the first comes when all have
 /// one.
+/// The pixels are those that it is decoded to, turned upright.
+#[test]
+fn a_picture_in_memory_is_an_image() {
+    let (config, packets) = pictures();
+    let images = |rotation| {
+        let config = VideoConfig {
+            rotation,
+            ..config.clone()
+        };
+        let mut user = User::of_ffmpeg(&config);
+        user.send_all(&packets[..24]).unwrap();
+        let kept = user.kept.into_iter().map(Arc::new);
+        kept.map(|frame| {
+            let image = frame.image().unwrap();
+            // It is the same one for whoever asks.
+            assert_eq!(frame.image().unwrap().id, image.id);
+            image
+        })
+        .collect::<Vec<_>>()
+    };
+    let (upright, turned) = (images(VideoRotation::None), images(VideoRotation::Quarter));
+    assert!(upright.len() > 1 && upright.len() == turned.len());
+    let ids = upright.iter().chain(&turned).map(|image| image.id);
+    assert_eq!(ids.collect::<HashSet<_>>().len(), 2 * upright.len());
+    let (width, height) = (config.size.width as usize, config.size.height as usize);
+    for (upright, turned) in upright.iter().zip(&turned) {
+        assert_eq!(upright.decoded, Some(config.size));
+        let size = Size::new(config.size.height, config.size.width);
+        assert_eq!(turned.decoded, Some(size));
+        let (upright, turned) = (upright.pixels().unwrap(), turned.pixels().unwrap());
+        let (upright, turned) = (upright.as_chunks::<4>().0, turned.as_chunks::<4>().0);
+        assert_eq!(
+            (upright.len(), turned.len()),
+            (width * height, width * height)
+        );
+        for (at, pixel) in turned.iter().enumerate() {
+            let (x, y) = (at % height, at / height);
+            assert_eq!(*pixel, upright[(height - 1 - x) * width + y], "{x} {y}");
+        }
+    }
+
+    let hardware = Hardware::new(Kind::Works);
+    let mut user = User::of_hardware(&hardware, &config);
+    user.send_all(&packets[..24]).unwrap();
+    for frame in user.kept {
+        assert!(Arc::new(frame).image().is_none());
+    }
+}
+
 #[test]
 fn larger_pictures_have_more_threads() {
     let gray = Gray::new(64, 64);

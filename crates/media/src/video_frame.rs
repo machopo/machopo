@@ -4,7 +4,7 @@ use std::any::Any;
 use std::time::Duration;
 
 use base::numerics::clamp_round;
-use gfx::Size;
+use gfx::{ImageData, Size, VideoRotation};
 use media_ffmpeg::VideoPlane;
 use protocol::viz::{YuvColorSpace, YuvMatrix, YuvRange};
 
@@ -22,8 +22,12 @@ pub struct VideoFrame {
     /// How large it is shown if nothing else says so, before it is turned:
     /// another than `size` if its pixels aren't square.
     pub natural_size: Size,
+    /// How it is turned to be shown.
+    pub rotation: VideoRotation,
     pub color_space: YuvColorSpace,
     pub pixels: VideoPixels,
+    /// What it is known by as an image ([`image`](Self::image)).
+    pub(crate) image_id: u64,
 }
 
 /// Where a picture's pixels are.
@@ -68,11 +72,18 @@ impl VideoFrame {
             time,
             size: info.size,
             natural_size: natural_size(info.size),
+            rotation: config.rotation,
             color_space: color_space(info.matrix.into(), info.is_full_range)
                 .or(config.color_space)
                 .unwrap_or_else(|| guess(info.is_full_range, natural_size(config.size).height)),
             pixels,
+            image_id: ImageData::next_id(),
         }
+    }
+
+    /// How large it is shown, turned upright, if nothing else says so.
+    pub fn shown_size(&self) -> Size {
+        self.rotation.turned(self.natural_size)
     }
 
     /// Its brightness and its two colors, if it is in memory. They are to be
@@ -120,8 +131,6 @@ fn guess(is_full_range: bool, height: u32) -> YuvColorSpace {
 
 #[cfg(test)]
 mod tests {
-    use gfx::VideoRotation;
-
     use super::*;
     use crate::video::VideoCodec;
 

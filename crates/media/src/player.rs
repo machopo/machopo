@@ -28,6 +28,7 @@ use crate::file_cache::BLOCK;
 use crate::packet_times::{ticks_by, time_of};
 use crate::track_reader::{Read, Track, TrackReader};
 use crate::video::VideoInfo;
+use crate::video_frame::VideoFrame;
 use crate::video_sink::VideoOutput;
 use crate::{DataSource, Error, MediaThreads};
 
@@ -397,6 +398,26 @@ impl Player {
             None => position,
         };
         seconds(position, state.rate())
+    }
+}
+
+/// What somebody has of its pictures who isn't its sink.
+impl Player {
+    /// The one that is seen `at` that time, now or a little later, by the clock,
+    /// whatever the screen has made of that. None if it has none, or if it isn't
+    /// known yet which that is.
+    ///
+    /// Whoever asks is somebody who sees them: while it plays its decoder goes on,
+    /// even if they are nowhere on the screen. If that was let go of, as nobody had
+    /// asked for so long, this one is the last that anybody could see, and the next
+    /// ones are those that are due.
+    pub fn picture(&self, at: TimeTicks) -> Option<Arc<VideoFrame>> {
+        let mut state = self.0.lock();
+        let picture = state.picture_at(at);
+        if state.is_looked_at(TimeTicks::now()) {
+            self.0.see_to_pictures(&mut state);
+        }
+        picture
     }
 }
 

@@ -83,6 +83,9 @@ impl MediaPlayer for Player {
     fn take_progress(&self) -> bool {
         self.1.take()
     }
+    fn picture(&self) -> Option<dom::VideoPicture> {
+        None
+    }
 }
 
 pub(crate) struct Page {

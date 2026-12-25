@@ -149,12 +149,17 @@ impl Hardware {
         self.each(|state| state.may = state.may.map(|may| may + count));
     }
 
-    /// Waits until one was made.
-    pub(crate) fn until_made(&self) {
+    /// They wait again until they are told to go on.
+    pub(crate) fn each_waits(&self) {
+        self.each(|state| state.may = Some(0));
+    }
+
+    /// Waits until so many were made.
+    pub(crate) fn until_made(&self, count: usize) {
         let made = self.made.lock().unwrap();
         drop(
             self.changed
-                .wait_while(made, |made| made.is_empty())
+                .wait_while(made, |made| made.len() < count)
                 .unwrap(),
         );
     }

@@ -7,7 +7,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use gfx::{RectF, Size};
-use protocol::viz::{YuvColorSpace, YuvMatrix, YuvRange, chroma_size};
+use protocol::viz::{YuvColorSpace, chroma_size};
 
 /// The fragment shader of a video's quads: their vertices are those of
 /// every quad, and what they share with the rest
@@ -89,7 +89,7 @@ impl VideoUniform {
         let of_chroma = chroma_size(size);
         let scale = |side: u32, samples: u32| to_f32(f64::from(side) / (2.0 * f64::from(samples)));
         Some(Self {
-            to_rgb: to_rgb(color_space),
+            to_rgb: color_space.to_rgb().map(|row| row.map(to_f32)),
             luma: planes(size, 1.0),
             chroma: planes(of_chroma, 0.5),
             chroma_scale: [
@@ -129,35 +129,6 @@ fn to_f32(v: f64) -> f32 {
     base::numerics::f32_from_f64(v)
 }
 
-/// The rows that make R', G' and B' of Y', Cb and Cr as a texture gives
-/// them (a byte's 255 as 1), as ITU-T H.273 has them (`matrix_coefficients`
-/// 6 and 1, and `video_full_range_flag`; `gfx::ColorSpace::GetTransferMatrix`
-/// and `GetRangeAdjustMatrix`).
-fn to_rgb(color_space: YuvColorSpace) -> [[f32; 4]; 3] {
-    // How much of Y' is R' and B'; the rest is G'.
-    let (kr, kb) = match color_space.matrix {
-        YuvMatrix::Bt601 => (0.299, 0.114),
-        YuvMatrix::Bt709 => (0.2126, 0.0722),
-    };
-    let kg = 1.0 - kr - kb;
-    // Y' is 0 to 1, Cb and Cr -0.5 to 0.5: a sample times the one, and the
-    // other added.
-    let ((y, y0), (c, c0)) = match color_space.range {
-        YuvRange::Limited => (
-            (255.0 / 219.0, -16.0 / 219.0),
-            (255.0 / 224.0, -128.0 / 224.0),
-        ),
-        YuvRange::Full => ((1.0, 0.0), (1.0, -128.0 / 255.0)),
-    };
-    let row = |cb: f64, cr: f64| [y, cb * c, cr * c, y0 + (cb + cr) * c0].map(to_f32);
-    let (cb, cr) = (2.0 * (1.0 - kb), 2.0 * (1.0 - kr));
-    [
-        row(0.0, cr),
-        row(-cb * kb / kg, -cr * kr / kg),
-        row(cb, 0.0),
-    ]
-}
-
 /// A video's picture on the GPU: a texture for each plane, and what a quad
 /// samples them with.
 #[derive(Clone)]
@@ -170,82 +141,15 @@ pub(crate) struct UploadedVideo {
 
 #[cfg(test)]
 mod tests {
+    use protocol::viz::{YuvMatrix, YuvRange};
+
     use super::*;
 
     const WHOLE: RectF = RectF::new(0.0, 0.0, 1.0, 1.0);
-
-    fn space(matrix: YuvMatrix, range: YuvRange) -> YuvColorSpace {
-        YuvColorSpace { matrix, range }
-    }
-
-    /// The bytes of R'G'B' for those of Y'CbCr, as the shader works them
-    /// out.
-    fn rgb(color_space: YuvColorSpace, yuv: [u8; 3]) -> [i32; 3] {
-        let [y, u, v] = yuv.map(|v| f32::from(v) / 255.0);
-        to_rgb(color_space)
-            .map(|row| row[0] * y + row[1] * u + row[2] * v + row[3])
-            .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as i32)
-    }
-
-    /// The colors of each color space's samples, those of color bars: what
-    /// BT.601 and BT.709 have for them, to a byte.
-    #[test]
-    fn samples_stand_for_the_colors_their_color_space_has() {
-        use YuvMatrix::*;
-        use YuvRange::*;
-        for (color_space, bars) in [
-            (
-                space(Bt601, Limited),
-                [
-                    ([235, 128, 128], [255, 255, 255]),
-                    ([16, 128, 128], [0, 0, 0]),
-                    ([81, 90, 240], [255, 0, 0]),
-                    ([145, 54, 34], [0, 255, 0]),
-                    ([41, 240, 110], [0, 0, 255]),
-                ],
-            ),
-            (
-                space(Bt709, Limited),
-                [
-                    ([235, 128, 128], [255, 255, 255]),
-                    ([16, 128, 128], [0, 0, 0]),
-                    ([63, 102, 240], [255, 0, 0]),
-                    ([173, 42, 26], [0, 255, 0]),
-                    ([32, 240, 118], [0, 0, 255]),
-                ],
-            ),
-            (
-                space(Bt601, Full),
-                [
-                    ([255, 128, 128], [255, 255, 255]),
-                    ([0, 128, 128], [0, 0, 0]),
-                    ([76, 85, 255], [255, 0, 0]),
-                    ([150, 44, 21], [0, 255, 0]),
-                    ([29, 255, 107], [0, 0, 255]),
-                ],
-            ),
-            (
-                space(Bt709, Full),
-                [
-                    ([255, 128, 128], [255, 255, 255]),
-                    ([0, 128, 128], [0, 0, 0]),
-                    ([54, 99, 255], [255, 0, 0]),
-                    ([182, 30, 12], [0, 255, 0]),
-                    ([18, 255, 116], [0, 0, 255]),
-                ],
-            ),
-        ] {
-            for (yuv, expected) in bars {
-                let got = rgb(color_space, yuv);
-                // The samples are rounded to bytes, and U and V weigh up to
-                // 2.1 of one.
-                assert!(
-                    got.iter().zip(expected).all(|(g, e)| (g - e).abs() <= 2),
-                    "{color_space:?} {yuv:?}: {got:?}, not {expected:?}"
-                );
-            }
-        }
-    }
+    const HD: YuvColorSpace = YuvColorSpace {
+        matrix: YuvMatrix::Bt709,
+        range: YuvRange::Limited,
+    };
 
     fn close(got: [f32; 4], expected: [f64; 4]) -> bool {
         got.iter()
@@ -258,8 +162,7 @@ mod tests {
     /// of odd sides.
     #[test]
     fn a_quad_samples_the_part_of_the_picture_it_shows() {
-        let hd = space(YuvMatrix::Bt709, YuvRange::Limited);
-        let of = |size, uv| VideoUniform::new(size, hd, uv).unwrap();
+        let of = |size, uv| VideoUniform::new(size, HD, uv).unwrap();
         // 5 by 3 pixels: 3 by 2 samples of U and of V, which are 6 by 4
         // pixels wide.
         let whole = of(Size::new(5, 3), WHOLE);
@@ -318,7 +221,6 @@ mod tests {
 
     #[test]
     fn a_part_of_no_picture_has_none() {
-        let hd = space(YuvMatrix::Bt709, YuvRange::Limited);
         for uv in [
             RectF::new(f32::NAN, 0.0, 1.0, 1.0),
             RectF::new(0.0, f32::INFINITY, 1.0, 1.0),
@@ -326,12 +228,12 @@ mod tests {
             RectF::new(0.0, 0.0, 1.0, f32::NAN),
             RectF::new(f32::MAX, 0.0, f32::MAX, 1.0),
         ] {
-            assert_eq!(VideoUniform::new(Size::new(8, 4), hd, uv), None, "{uv:?}");
+            assert_eq!(VideoUniform::new(Size::new(8, 4), HD, uv), None, "{uv:?}");
         }
-        assert_eq!(VideoUniform::new(Size::new(0, 4), hd, WHOLE), None);
+        assert_eq!(VideoUniform::new(Size::new(0, 4), HD, WHOLE), None);
         // As far as numbers go: still places in the picture.
         let far = RectF::new(f32::MAX, f32::MIN, 1.0, 1.0);
-        let far = VideoUniform::new(Size::new(8, 4), hd, far).unwrap();
+        let far = VideoUniform::new(Size::new(8, 4), HD, far).unwrap();
         assert!(
             [far.luma, far.chroma]
                 .concat()

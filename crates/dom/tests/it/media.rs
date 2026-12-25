@@ -69,6 +69,9 @@ impl MediaPlayer for Player {
     fn take_progress(&self) -> bool {
         self.0.came.take()
     }
+    fn picture(&self) -> Option<dom::VideoPicture> {
+        None
+    }
 }
 
 impl Drop for Player {

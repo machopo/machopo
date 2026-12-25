@@ -72,6 +72,59 @@ fn a_page_shows_its_video() {
     assert_drawn(&frame, [0, 0, 0]);
 }
 
+/// Its picture as script copies it, of a video that is nowhere on the page: upright, as
+/// its page would show it.
+#[test]
+fn a_canvas_draws_the_picture_of_a_video() {
+    for (test, settings, draws) in [
+        ("canvas", "", "context.drawImage(video, 0, 0);"),
+        (
+            "canvas-read",
+            "willReadFrequently: true",
+            "context.drawImage(video, 0, 0);",
+        ),
+        (
+            "canvas-pattern",
+            "",
+            "context.fillStyle = context.createPattern(video, 'no-repeat');
+             context.fillRect(0, 0, 64, 96);",
+        ),
+        (
+            "canvas-bitmap",
+            "",
+            "context.drawImage(await createImageBitmap(video), 0, 0);",
+        ),
+        (
+            "canvas-parts",
+            "",
+            "context.drawImage(await createImageBitmap(video, 32, 0, 32, 96), 32, 0);
+             context.drawImage(video, 0, 0, 32, 96, 0, 0, 32, 96);",
+        ),
+    ] {
+        let frame = render(
+            test,
+            &format!(
+                "<style>canvas {{ display: block; margin-left: 20px }}</style>
+                 <canvas width=64 height=96></canvas>
+                 <script>
+                   const root = document.documentElement;
+                   root.className = 'reftest-wait';
+                   const canvas = document.querySelector('canvas');
+                   const context = canvas.getContext('2d', {{ {settings} }});
+                   const video = document.createElement('video');
+                   video.preload = 'auto';
+                   video.src = 'turned.mp4';
+                   video.onloadeddata = async () => {{
+                     {draws}
+                     requestAnimationFrame(() => root.className = '');
+                   }};
+                 </script>"
+            ),
+        );
+        assert_drawn(&frame, [128, 128, 128]);
+    }
+}
+
 /// Its poster is where its picture would be, though that is there, till it is sent
 /// somewhere: then the picture is.
 #[test]

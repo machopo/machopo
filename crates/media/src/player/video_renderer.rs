@@ -305,6 +305,35 @@ impl State {
         }
     }
 
+    /// Somebody has a look at the pictures at `now`, who may do so again: if they are
+    /// played, they are decoded for as long as if they had been on the screen until
+    /// now. Whether they weren't any more.
+    pub(super) fn is_looked_at(&mut self, now: TimeTicks) -> bool {
+        let is_played = self.playing && self.over.is_none();
+        let Some(video) = self.video.as_mut().filter(|_| is_played) else {
+            return false;
+        };
+        let has_rested = video.left_at.is_some() && video.rests_at(now).is_none();
+        if let Some(left_at) = &mut video.left_at {
+            *left_at = now;
+        }
+        has_rested
+    }
+
+    /// The picture that is seen `at` that time, if it is known.
+    pub(super) fn picture_at(&self, at: TimeTicks) -> Option<Arc<VideoFrame>> {
+        let time = self.seen_at(at);
+        let mut seen = self.video.as_ref()?.pictures.seen();
+        // What is due by now, or what the sink was told to show by then: for that
+        // the sound needn't have been given out yet.
+        let is_due = |one: &&Arc<VideoFrame>| {
+            one.time <= time || self.due_at(one.time).is_some_and(|due| due <= at)
+        };
+        let first = seen.next()?;
+        let last = seen.take_while(is_due).last();
+        Some(Arc::clone(last.unwrap_or(first)))
+    }
+
     /// Whether pictures are decoded at `now`: for somebody, or since it would take
     /// too long to go on without.
     pub(super) fn needs_decoder(&self, video: &Video, now: TimeTicks) -> bool {
@@ -530,9 +559,8 @@ impl Shared {
             return;
         };
         video.pictures.advance(time, is_running);
-        let rotation = video.pictures.config().rotation;
         let seen = video.pictures.seen().next();
-        let size = seen.map(|one| rotation.turned(one.natural_size));
+        let size = seen.map(|one| one.shown_size());
         if let Some(size) = size.filter(|size| *size != video.size) {
             video.size = size;
             self.tell(state, PlayerEvent::Resized(size));

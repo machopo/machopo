@@ -68,6 +68,7 @@ mod track_reader;
 mod video;
 mod video_decoder;
 mod video_frame;
+mod video_image;
 mod video_renderer_algorithm;
 mod video_sink;
 mod vorbis;

@@ -8,6 +8,7 @@
 //! here, never on the caller's thread. Finished results are posted back to the
 //! requesting thread (`MainThreadTask` or `WorkerTask`).
 
+use std::borrow::Cow;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
@@ -216,8 +217,17 @@ pub(crate) fn build_image_bitmap(
             premultiplied,
             origin_clean,
         } => {
-            if !data.wait_ready() {
-                return None;
+            let shown = gfx::Size::new(size.0, size.1);
+            let mut pixels = data.pixels()?;
+            // A video's may not be square, and are fewer then than it is shown with.
+            if let Some(own) = data.decoded.filter(|own| *own != shown) {
+                pixels = Cow::Owned(raster::resize_rgba8(
+                    pixels.into_owned(),
+                    own,
+                    shown,
+                    raster::ResizeFilter::Low,
+                    premultiplied,
+                )?);
             }
             if options.crop.is_none()
                 && options.resize_width.is_none()
@@ -226,20 +236,26 @@ pub(crate) fn build_image_bitmap(
                 && premultiplied == want_premultiplied
             {
                 if !canvas::is_valid_bitmap_size(size)
-                    || data.as_bytes().len() != canvas::pixels::pixel_bytes(size.0, size.1)?
+                    || pixels.len() != canvas::pixels::pixel_bytes(size.0, size.1)?
                 {
                     return None;
                 }
+                // Those that were made for this are its own.
+                let made = match pixels {
+                    Cow::Owned(pixels) => Some(pixels),
+                    Cow::Borrowed(_) => None,
+                };
+                let image = made.map_or(data, |made| gfx::ImageData::decoded(shown, made));
                 return Some(ImageBitmapData::new(
                     size,
-                    data,
+                    image,
                     want_premultiplied,
                     origin_clean,
                 ));
             }
             let (out_size, out) = crop_and_convert(
                 size,
-                Some(data.as_bytes()),
+                Some(&pixels),
                 [0; 4],
                 premultiplied,
                 options.crop,
@@ -334,5 +350,58 @@ pub(crate) fn encode_bitmap(bitmap: &ExportBitmap, encoding: ImageEncoding) -> O
             raster::encode_jpeg(pixels, size, bitmap.opaque, quality)
         }
         ImageEncoding::Webp => raster::encode_webp(pixels, size, bitmap.opaque),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gfx::{ImageData, Size};
+
+    use super::*;
+
+    /// Two pixels, black and white, that are made each time they are asked for.
+    struct Two(Mutex<u32>);
+
+    impl gfx::ImageGenerator for Two {
+        fn pixels(&self) -> Option<Vec<u8>> {
+            *self.0.lock().unwrap() += 1;
+            Some(vec![0, 0, 0, 255, 255, 255, 255, 255])
+        }
+    }
+
+    fn bitmap(size: (u32, u32), options: ImageBitmapOptions) -> (Vec<u8>, Arc<Two>, ImageData) {
+        let two = Arc::new(Two(Mutex::new(0)));
+        let made = Arc::clone(&two) as Arc<dyn gfx::ImageGenerator>;
+        let source = ImageBitmapSourceData::Pixels {
+            data: ImageData::generated(Size::new(2, 1), ImageData::next_id(), made),
+            size,
+            premultiplied: true,
+            origin_clean: true,
+        };
+        let image = build_image_bitmap(source, options).unwrap().image;
+        // One channel of each.
+        let pixels = image.pixels().unwrap().iter().step_by(4).copied().collect();
+        (pixels, two, image)
+    }
+
+    /// The bitmap has them as they are now, whatever becomes of what made them.
+    #[test]
+    fn a_bitmap_has_pixels_of_its_own() {
+        let (pixels, two, image) = bitmap((2, 1), ImageBitmapOptions::default());
+        assert_eq!(pixels, [0, 255]);
+        assert_eq!(image.pixels().unwrap().len(), 8);
+        assert_eq!(*two.0.lock().unwrap(), 1);
+    }
+
+    /// Those of a video are as many as it is shown with before a part is taken of them.
+    #[test]
+    fn pixels_that_arent_square_are_made_so() {
+        let (whole, ..) = bitmap((2, 3), ImageBitmapOptions::default());
+        assert_eq!(whole, [0, 255, 0, 255, 0, 255]);
+        let part = ImageBitmapOptions {
+            crop: Some([1, 1, 1, 2]),
+            ..Default::default()
+        };
+        assert_eq!(bitmap((2, 3), part).0, [255, 255]);
     }
 }

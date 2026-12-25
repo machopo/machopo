@@ -789,22 +789,37 @@ fn snapshot_bitmap_source<'gc, O: OpFront>(
                         "The image element has a width or height of 0.",
                     ));
                 }
-                if data.decoded.is_some() {
-                    Ok(ImageBitmapSourceData::Pixels {
+                Ok(match data.file() {
+                    None => ImageBitmapSourceData::Pixels {
                         data,
                         size: (size.width, size.height),
                         premultiplied: true,
                         origin_clean,
-                    })
-                } else {
-                    Ok(ImageBitmapSourceData::Encoded {
-                        bytes: data.bytes,
+                    },
+                    Some(bytes) => ImageBitmapSourceData::Encoded {
+                        bytes: Arc::clone(bytes),
                         frame_index: data.frame_index,
                         origin_clean,
-                    })
-                }
+                    },
+                })
             }
         },
+        ImageBitmapSourceParam::Node(node) if cx.is_video(node) => {
+            if cx.media_network_state(node) == dom::MediaNetworkState::Empty {
+                return Err(invalid_state(
+                    "The provided element has not retrieved data.",
+                ));
+            }
+            let picture = cx
+                .video_picture(node)
+                .ok_or_else(|| invalid_state("The image source is not usable."))?;
+            Ok(ImageBitmapSourceData::Pixels {
+                data: picture.image,
+                size: (picture.size.width, picture.size.height),
+                premultiplied: true,
+                origin_clean: picture.origin_clean,
+            })
+        }
         ImageBitmapSourceParam::Node(canvas) => {
             if let Some(PlaceholderFrame {
                 size,
@@ -2956,7 +2971,7 @@ fn bitmap_renderer_source<'gc>(
     if let Some(source) = cx.with_bitmap_renderer_bitmap(renderer, |bmp| SourceImage {
         data: bmp.premultiplied_for_draw(),
         size: (f64::from(bmp.size.0), f64::from(bmp.size.1)),
-        density: 1.0,
+        density: (1.0, 1.0),
         origin_clean: bmp.origin_clean,
     }) {
         return Ok(source);
@@ -2980,9 +2995,30 @@ fn bitmap_renderer_source<'gc>(
     Ok(SourceImage {
         data,
         size: (f64::from(fallback_size.0), f64::from(fallback_size.1)),
-        density: 1.0,
+        density: (1.0, 1.0),
         origin_clean: true,
     })
+}
+
+/// The picture that a `<video>` shows, as large as it is shown, whatever its
+/// pixels are.
+fn video_source(picture: dom::VideoPicture) -> SourceImage {
+    let dom::VideoPicture {
+        image,
+        size,
+        origin_clean,
+    } = picture;
+    let size = (f64::from(size.width), f64::from(size.height));
+    let pixels = image.decoded.unwrap_or_default();
+    SourceImage {
+        data: Some(image),
+        size,
+        density: (
+            f64::from(pixels.width) / size.0,
+            f64::from(pixels.height) / size.1,
+        ),
+        origin_clean,
+    }
 }
 
 fn source_image<'gc>(
@@ -2996,7 +3032,7 @@ fn source_image<'gc>(
                 .with_image_bitmap_data(bitmap, |bmp| SourceImage {
                     data: bmp.premultiplied_for_draw(),
                     size: (f64::from(bmp.size.0), f64::from(bmp.size.1)),
-                    density: 1.0,
+                    density: (1.0, 1.0),
                     origin_clean: bmp.origin_clean,
                 })
                 .map(Some)
@@ -3058,11 +3094,14 @@ fn source_image<'gc>(
                         f64::from(size.width) / density,
                         f64::from(size.height) / density,
                     ),
-                    density,
+                    density: (density, density),
                     origin_clean,
                 }))
             }
         };
+    }
+    if cx.is_video(source) {
+        return Ok(cx.video_picture(source).map(video_source));
     }
     if let Some(PlaceholderFrame {
         size,
@@ -3080,7 +3119,7 @@ fn source_image<'gc>(
             return Ok(Some(SourceImage {
                 data: Some(data),
                 size: (f64::from(frame_size.0), f64::from(frame_size.1)),
-                density: 1.0,
+                density: (1.0, 1.0),
                 origin_clean,
             }));
         }

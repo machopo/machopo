@@ -773,6 +773,44 @@ mod tests {
         assert_eq!(drawn(never), [255, 255, 255, 255], "the clear color");
     }
 
+    /// Pixels that are made for it (a video's picture) are made once, for all images
+    /// made of the same picture, as long as anybody has that.
+    #[test]
+    fn generated_pixels_are_made_once() {
+        struct Made(std::sync::Mutex<usize>);
+        impl gfx::ImageGenerator for Made {
+            fn pixels(&self) -> Option<Vec<u8>> {
+                *self.0.lock().unwrap() += 1;
+                Some(vec![0, 0, 255, 255])
+            }
+        }
+        let cache = RasterCache::default();
+        let drawn = |generator: &std::sync::Arc<Made>, id| {
+            let mut list = DisplayItemList::new();
+            list.push_op(PaintOp::DrawImage {
+                image: gfx::ImageData::generated(Size::new(1, 1), id, generator.clone()),
+                src: None,
+                dst: RectF::new(0.0, 0.0, 1.0, 1.0),
+                filter: compositor_paint::FilterQuality::None,
+                flags: None,
+            });
+            list.finalize();
+            playback(&list, &params(1.0, 1.0, 1.0), &cache).pixel(0, 0)
+        };
+        let new = || std::sync::Arc::new(Made(0.into()));
+        let (one, other) = (new(), new());
+        let ids = [gfx::ImageData::next_id(), gfx::ImageData::next_id()];
+        for _ in 0..3 {
+            assert_eq!(drawn(&one, ids[0]), [0, 0, 255, 255]);
+        }
+        assert_eq!(*one.0.lock().unwrap(), 1);
+        assert_eq!(cache.vello.image_count(), 1);
+        // It is let go of as another one comes.
+        drop(one);
+        assert_eq!(drawn(&other, ids[1]), [0, 0, 255, 255]);
+        assert_eq!(cache.vello.image_count(), 1);
+    }
+
     #[test]
     fn a_decoded_image_is_drawn_as_its_pixels_sampled_as_its_filter_says() {
         // Bilinear without mipmaps samples round the middle: red.

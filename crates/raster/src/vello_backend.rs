@@ -19,7 +19,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use base::numerics::{clamp_ceil, clamp_floor, clamp_round, f32_from_f64, saturated_cast};
 use compositor_paint::{
@@ -27,7 +27,9 @@ use compositor_paint::{
     GradientShaderKind, ImageFilter, LineCap, LineJoin, MAX_BLUR_SIGMA, PaintFlags, PaintOp,
     PaintShader, PaintStyle, ShaderImage, TileMode, TiledShader,
 };
-use gfx::{Color, FillRule, FontData, ImageData, PathElement, PointF, RRectF, RectF, Size};
+use gfx::{
+    Color, FillRule, FontData, ImageData, PathElement, PointF, RRectF, RectF, Size, WeakImageData,
+};
 use vello_cpu::filter_effects::{EdgeMode, Filter, FilterPrimitive};
 use vello_cpu::kurbo::{self, Affine, BezPath, Cap, Join, Point, Rect, Shape, Stroke};
 use vello_cpu::peniko::{
@@ -83,7 +85,7 @@ struct Tables {
     /// Each with whether it has bitmap glyphs.
     fonts: HashMap<(u64, u32), (peniko::FontData, bool)>,
     /// Decoded frames keyed by `(image_id, frame_index)`, each with a weak
-    /// handle on its encoded bytes. Filled once outside the lock and bounded
+    /// handle on what it is made of. Filled once outside the lock and bounded
     /// by `VelloCache::max_image_bytes`.
     images: HashMap<ImageKey, CacheEntry>,
     /// Total decoded pixel + mipmap bytes currently accounted for in `images`.
@@ -95,17 +97,16 @@ struct Tables {
 }
 
 type ImageKey = (u64, u32);
-type ImageBytes = Weak<dyn AsRef<[u8]> + Send + Sync>;
 type ImageSlot = Arc<Decoded>;
 
 struct CacheEntry {
-    bytes: ImageBytes,
+    image: WeakImageData,
     slot: ImageSlot,
     charged_bytes: usize,
 }
 
 struct AnimEntry {
-    bytes: ImageBytes,
+    image: WeakImageData,
     state: Arc<Mutex<AnimState>>,
     last_used: u64,
 }
@@ -507,7 +508,7 @@ impl VelloCache {
         self.decoded(data).map(|(_, image)| image)
     }
 
-    /// Removes cache entries whose source `ImageData.bytes` have been dropped,
+    /// Removes cache entries whose image nobody has any more,
     /// pushing evicted handles into `evicted_*` so they drop outside `tables`.
     fn reap_dead(
         tables: &mut Tables,
@@ -517,7 +518,7 @@ impl VelloCache {
         let dead_keys: Vec<ImageKey> = tables
             .images
             .iter()
-            .filter_map(|(&k, entry)| (entry.bytes.strong_count() == 0).then_some(k))
+            .filter_map(|(&k, entry)| entry.image.is_gone().then_some(k))
             .collect();
         for key in dead_keys {
             if let Some(entry) = tables.images.remove(&key) {
@@ -528,7 +529,7 @@ impl VelloCache {
         let dead_anims: Vec<u64> = tables
             .animations
             .iter()
-            .filter_map(|(&id, entry)| (entry.bytes.strong_count() == 0).then_some(id))
+            .filter_map(|(&id, entry)| entry.image.is_gone().then_some(id))
             .collect();
         for id in dead_anims {
             if let Some(entry) = tables.animations.remove(&id) {
@@ -615,7 +616,7 @@ impl VelloCache {
                 tables.animations.insert(
                     data.id,
                     AnimEntry {
-                        bytes: Arc::downgrade(&data.bytes),
+                        image: data.downgrade(),
                         state: state.clone(),
                         last_used: tick,
                     },
@@ -645,7 +646,7 @@ impl VelloCache {
                     tables.images.insert(
                         key,
                         CacheEntry {
-                            bytes: Arc::downgrade(&data.bytes),
+                            image: data.downgrade(),
                             slot: slot.clone(),
                             charged_bytes: 0,
                         },
@@ -664,7 +665,7 @@ impl VelloCache {
             .get_or_init(|| {
                 newly_allocated = true;
                 let (size, pixels) = match data.decoded {
-                    Some(size) => (size, data.as_bytes().to_vec()),
+                    Some(size) => (size, data.pixels()?.into_owned()),
                     None => {
                         #[cfg(test)]
                         #[expect(
@@ -678,7 +679,7 @@ impl VelloCache {
                             let anim = self.anim_state(data);
                             let mut guard =
                                 anim.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                            guard.decode_frame_premultiplied(&data.bytes, data.frame_index)?
+                            guard.decode_frame_premultiplied(data.file()?, data.frame_index)?
                         } else {
                             crate::image_decode::decode(data.as_bytes())?
                         };

@@ -11450,8 +11450,8 @@ impl RetType for CanvasStyleValue {
 }
 
 /// WebIDL's `CanvasImageSource` (`drawImage`'s, `createPattern`'s `image`), of
-/// the sources machopo has: an `<img>`, a `<canvas>`, an `OffscreenCanvas`, or
-/// an `ImageBitmap`; anything else is a `TypeError`.
+/// the sources machopo has: an `<img>`, a `<video>`, a `<canvas>`, an
+/// `OffscreenCanvas`, or an `ImageBitmap`; anything else is a `TypeError`.
 pub struct CanvasImageSource;
 
 /// What a [`CanvasImageSource`] is as taken by the front end.
@@ -11470,7 +11470,7 @@ pub enum CanvasImageSourceParam<'gc> {
 }
 
 const CANVAS_IMAGE_SOURCE: &str =
-    "(HTMLImageElement or HTMLCanvasElement or OffscreenCanvas or ImageBitmap)";
+    "(HTMLImageElement or HTMLVideoElement or HTMLCanvasElement or OffscreenCanvas or ImageBitmap)";
 
 fn canvas_image_source_error(index: usize) -> ApiError {
     ApiError::type_error(format!(
@@ -11482,6 +11482,7 @@ fn canvas_image_source_error(index: usize) -> ApiError {
 impl ArgType for CanvasImageSource {
     const DESC: TypeDesc = TypeDesc::Union(&[
         "HTMLImageElement",
+        "HTMLVideoElement",
         "HTMLCanvasElement",
         "OffscreenCanvas",
         "ImageBitmap",
@@ -11512,7 +11513,7 @@ impl ArgType for CanvasImageSource {
         match taken {
             CanvasImageSourceTaken::Node(node) => {
                 let node = op.node(cx, node);
-                if cx.is_img(node) || cx.is_canvas(node) {
+                if cx.is_img(node) || cx.is_video(node) || cx.is_canvas(node) {
                     return Ok(CanvasImageSourceParam::Node(node));
                 }
             }
@@ -11554,7 +11555,7 @@ pub enum ImageBitmapSourceParam<'gc> {
     ImageData(Gc<'gc, dom::ImageData>),
 }
 
-const IMAGE_BITMAP_SOURCE: &str = "(HTMLImageElement or HTMLCanvasElement or OffscreenCanvas or ImageBitmap or Blob or ImageData)";
+const IMAGE_BITMAP_SOURCE: &str = "(HTMLImageElement or HTMLVideoElement or HTMLCanvasElement or OffscreenCanvas or ImageBitmap or Blob or ImageData)";
 
 fn image_bitmap_source_error(index: usize) -> ApiError {
     ApiError::type_error(format!(
@@ -11566,6 +11567,7 @@ fn image_bitmap_source_error(index: usize) -> ApiError {
 impl ArgType for ImageBitmapSource {
     const DESC: TypeDesc = TypeDesc::Union(&[
         "HTMLImageElement",
+        "HTMLVideoElement",
         "HTMLCanvasElement",
         "OffscreenCanvas",
         "ImageBitmap",
@@ -11604,7 +11606,7 @@ impl ArgType for ImageBitmapSource {
         match taken {
             ImageBitmapSourceTaken::Node(node) => {
                 let node = op.node(cx, node);
-                if cx.is_img(node) || cx.is_canvas(node) {
+                if cx.is_img(node) || cx.is_video(node) || cx.is_canvas(node) {
                     return Ok(ImageBitmapSourceParam::Node(node));
                 }
             }

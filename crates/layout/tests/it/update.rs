@@ -568,6 +568,9 @@ impl dom::MediaPlayer for Still {
     fn take_progress(&self) -> bool {
         false
     }
+    fn picture(&self) -> Option<dom::VideoPicture> {
+        None
+    }
 }
 
 /// The page's `<video>` with a `src` is told that its pictures are of `size`.

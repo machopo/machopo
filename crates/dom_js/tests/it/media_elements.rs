@@ -6,15 +6,19 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use dom::{MediaLoad, MediaPlayerEvent, MediaPreload, MediaReadyState};
+use dom::{MediaLoad, MediaPlayerEvent, MediaPreload, MediaReadyState, VideoPicture};
 use dom_api::{FetchOrigin, FrameId, LoadSink, ScriptEngine};
 
 use crate::history::Page;
 
+/// What was loaded, and the picture that all have.
 #[derive(Default, Clone)]
-struct Sink(Rc<RefCell<Vec<(MediaLoad, FetchOrigin)>>>);
+pub(crate) struct Sink(
+    pub(crate) Rc<RefCell<Vec<(MediaLoad, FetchOrigin)>>>,
+    pub(crate) Rc<RefCell<Option<VideoPicture>>>,
+);
 
-struct Player;
+struct Player(Rc<RefCell<Option<VideoPicture>>>);
 
 impl dom::MediaPlayer for Player {
     fn play(&self) {}
@@ -36,6 +40,9 @@ impl dom::MediaPlayer for Player {
     fn take_progress(&self) -> bool {
         false
     }
+    fn picture(&self) -> Option<VideoPicture> {
+        self.0.borrow().clone()
+    }
 }
 
 impl LoadSink for Sink {
@@ -51,7 +58,7 @@ impl LoadSink for Sink {
         origin: &FetchOrigin,
     ) -> Option<Box<dyn dom::MediaPlayer>> {
         self.0.borrow_mut().push((load.clone(), origin.clone()));
-        Some(Box::new(Player))
+        Some(Box::new(Player(self.1.clone())))
     }
     fn register_blob_url(&self, _: FrameId, _: u64, _: &str, _: &dom::BlobData) {}
     fn revoke_blob_url(&self, _: u64, _: &str) {}

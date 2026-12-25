@@ -318,6 +318,37 @@ pub struct YuvColorSpace {
     pub range: YuvRange,
 }
 
+impl YuvColorSpace {
+    /// The rows that make R', G' and B' of Y', Cb, Cr and 1, all of them with a
+    /// byte's 255 as 1, as ITU-T H.273 has them (`matrix_coefficients` 6 and 1,
+    /// and `video_full_range_flag`; `gfx::ColorSpace::GetTransferMatrix` and
+    /// `GetRangeAdjustMatrix`).
+    pub fn to_rgb(self) -> [[f64; 4]; 3] {
+        // How much of Y' is R' and B'; the rest is G'.
+        let (kr, kb) = match self.matrix {
+            YuvMatrix::Bt601 => (0.299, 0.114),
+            YuvMatrix::Bt709 => (0.2126, 0.0722),
+        };
+        let kg = 1.0 - kr - kb;
+        // Y' is 0 to 1, Cb and Cr -0.5 to 0.5: a sample times the one, and the
+        // other added.
+        let ((y, y0), (c, c0)) = match self.range {
+            YuvRange::Limited => (
+                (255.0 / 219.0, -16.0 / 219.0),
+                (255.0 / 224.0, -128.0 / 224.0),
+            ),
+            YuvRange::Full => ((1.0, 0.0), (1.0, -128.0 / 255.0)),
+        };
+        let row = |cb: f64, cr: f64| [y, cb * c, cr * c, y0 + (cb + cr) * c0];
+        let (cb, cr) = (2.0 * (1.0 - kb), 2.0 * (1.0 - kr));
+        [
+            row(0.0, cr),
+            row(-cb * kb / kg, -cr * kr / kg),
+            row(cb, 0.0),
+        ]
+    }
+}
+
 /// How RGB was made into Y'CbCr (`gfx::ColorSpace::MatrixID`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
 pub enum YuvMatrix {
@@ -2991,6 +3022,79 @@ mod tests {
         matrix: YuvMatrix::Bt709,
         range: YuvRange::Limited,
     };
+
+    fn space(matrix: YuvMatrix, range: YuvRange) -> YuvColorSpace {
+        YuvColorSpace { matrix, range }
+    }
+
+    /// The bytes of R'G'B' for those of Y'CbCr.
+    fn rgb(color_space: YuvColorSpace, yuv: [u8; 3]) -> [i32; 3] {
+        let [y, u, v] = yuv.map(|v| f64::from(v) / 255.0);
+        color_space
+            .to_rgb()
+            .map(|row| row[0] * y + row[1] * u + row[2] * v + row[3])
+            .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as i32)
+    }
+
+    /// The colors of each color space's samples, those of color bars: what
+    /// BT.601 and BT.709 have for them, to a byte.
+    #[test]
+    fn samples_stand_for_the_colors_their_color_space_has() {
+        use YuvMatrix::*;
+        use YuvRange::*;
+        for (color_space, bars) in [
+            (
+                space(Bt601, Limited),
+                [
+                    ([235, 128, 128], [255, 255, 255]),
+                    ([16, 128, 128], [0, 0, 0]),
+                    ([81, 90, 240], [255, 0, 0]),
+                    ([145, 54, 34], [0, 255, 0]),
+                    ([41, 240, 110], [0, 0, 255]),
+                ],
+            ),
+            (
+                space(Bt709, Limited),
+                [
+                    ([235, 128, 128], [255, 255, 255]),
+                    ([16, 128, 128], [0, 0, 0]),
+                    ([63, 102, 240], [255, 0, 0]),
+                    ([173, 42, 26], [0, 255, 0]),
+                    ([32, 240, 118], [0, 0, 255]),
+                ],
+            ),
+            (
+                space(Bt601, Full),
+                [
+                    ([255, 128, 128], [255, 255, 255]),
+                    ([0, 128, 128], [0, 0, 0]),
+                    ([76, 85, 255], [255, 0, 0]),
+                    ([150, 44, 21], [0, 255, 0]),
+                    ([29, 255, 107], [0, 0, 255]),
+                ],
+            ),
+            (
+                space(Bt709, Full),
+                [
+                    ([255, 128, 128], [255, 255, 255]),
+                    ([0, 128, 128], [0, 0, 0]),
+                    ([54, 99, 255], [255, 0, 0]),
+                    ([182, 30, 12], [0, 255, 0]),
+                    ([18, 255, 116], [0, 0, 255]),
+                ],
+            ),
+        ] {
+            for (yuv, expected) in bars {
+                let got = rgb(color_space, yuv);
+                // The samples are rounded to bytes, and U and V weigh up to
+                // 2.1 of one.
+                assert!(
+                    got.iter().zip(expected).all(|(g, e)| (g - e).abs() <= 2),
+                    "{color_space:?} {yuv:?}: {got:?}, not {expected:?}"
+                );
+            }
+        }
+    }
 
     /// Planes at each (offset, stride).
     fn planes(y: (u32, u32), u: (u32, u32), v: (u32, u32)) -> I420Layout {
