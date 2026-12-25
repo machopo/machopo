@@ -299,6 +299,20 @@ canvas 的快照是沒有 mipmap 的雙線性，`<img>` 和背景有 mipmap；2D
 | WebRender | Compositing / rendering | 不用 | Servo/Firefox 的架構，會取代掉 cc 和 Viz |
 | Vello（compute shader 的那一個 crate） | GPU compute raster | 不用 | 整個場景一次 render，沒有 cc 那種以 tile 為單位的 raster 概念；用的是同一個 repo 裡 sparse strips 的 vello_cpu（上面） |
 
+### 影音在各平台用什麼
+
+| | Windows | macOS | Linux |
+| --- | --- | --- | --- |
+| 影像解碼：H.264、VP9 | FFmpeg，用 CPU | 同左 | 同左 |
+| 聲音解碼：AAC、Opus | FFmpeg | 同左 | 同左 |
+| 聲音解碼：MP3、FLAC、Vorbis、WAV | `symphonia` | 同左 | 同左 |
+| 拆檔案：MP4、WebM、MP3、`.aac` | `media` 自己的 | 同左 | 同左 |
+| 拆檔案：WAV、FLAC、Ogg | `symphonia` | 同左 | 同左 |
+| 聲音輸出，都經過 `cpal` | WASAPI | Core Audio | PulseAudio 的協定（PipeWire 也說它），沒有聲音伺服器時是 ALSA |
+| 硬體解碼 | 沒有 | 沒有 | 沒有 |
+
+解碼和拆檔案不用系統內建的（AVFoundation、Media Foundation、GStreamer），所以三個平台播得了的格式一樣。加格式、換解碼器、哪個平台接上硬體解碼時，這張表跟著改。為什麼選它們在上面的表；播不了哪些在 `docs/limitations.md` 的「影音」；哪種檔案由誰拆、由誰解的細節在 `crates/media/README.md` 的「拆和解怎麼運作」，各平台的聲音裝置要注意什麼在 `crates/audio/README.md` 的「裝置」。
+
 ## 和 Chromium 刻意不同的地方
 
 下表是刻意簡化的地方。每一項都保留了和 Chromium 相同的邊界，之後可以補上，不必重寫。
