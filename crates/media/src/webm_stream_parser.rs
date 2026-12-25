@@ -336,7 +336,7 @@ impl Blocks {
 
         let ticks = time.checked_add(since.into());
         let nanos = ticks.and_then(|ticks| ticks.checked_mul(tick));
-        let time = nanos.ok_or(Error::Malformed)?.div_euclid(1_000);
+        let time = nanos.ok_or(Error::Malformed)? / 1_000;
         let pts = time.saturating_sub(track.delay);
         // Those of the other track may be a little later than this one: FFmpeg goes by when
         // sound is played, not by what its block says. (Chromium takes no such file.)
@@ -770,6 +770,19 @@ mod tests {
         assert_eq!(
             told(&file),
             [seen(0, 0), seen(0, 40), guessed(40, 40), None]
+        );
+    }
+
+    /// Before 0 as after it: see `micros` of what a page says.
+    #[test]
+    fn times_are_cut() {
+        let thirds = element(INFO, &number(0x2a_d7b1, 333_333));
+        let tracks = element(TRACKS, &pictures(&[]));
+        let blocks = cluster(0, &[picture(-1), picture(1)]);
+        let at = |time, is_guess| Some((true, time, 666, is_guess));
+        assert_eq!(
+            told(&[thirds, tracks, blocks].concat()),
+            [at(-333, false), at(333, true), None]
         );
     }
 

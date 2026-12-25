@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use base::numerics::clamp_round;
+use base::numerics::saturated_cast;
 
 use crate::Error;
 use crate::audio::{AudioPacket, AudioTrack};
@@ -638,10 +638,16 @@ impl Frames {
     }
 }
 
-/// `time` in whole microseconds, to the nearest: the furthest there are, if it is
-/// further.
+/// `time` in whole microseconds, the rest of one cut off as it is from the times of a
+/// file: a picture that is a third of a second in is there for a page that says a third,
+/// and at 0 for one that takes a third away. What isn't a nanosecond from a whole one is
+/// that one, as most decimals are none that an `f64` can be. It is the furthest there
+/// are, if it is further.
 fn micros(time: f64) -> i64 {
-    clamp_round(time * f64::from(MICROSECONDS))
+    let exact = time * f64::from(MICROSECONDS);
+    let nearest = exact.round();
+    let is_whole = (exact - nearest).abs() < 0.001;
+    saturated_cast(if is_whole { nearest } else { exact.trunc() })
 }
 
 fn seconds(micros: i64) -> f64 {
@@ -1855,6 +1861,35 @@ pub(crate) mod tests {
         buffer.set_timestamp_offset(1.001);
         give(&mut buffer, SOUND, &[0]);
         assert_eq!(buffer.buffered()[2], (1.001, 1.011));
+    }
+
+    /// Its clock's times are seldom whole microseconds, nor are the page's seconds.
+    #[test]
+    fn a_picture_is_just_where_the_page_says() {
+        use crate::mp4_stream_parser::tests::{changed, place};
+
+        let bytes = file("pictures-fragments.mp4");
+        let first = &bytes[..place(&bytes, &[b"mdat"]).end];
+        for ticks in [0, 1, 500, 525, 4_096, 12_288, 1 << 40] {
+            let start = frames(ticks) / 12_288.0;
+            let tfdt = [&b"moof"[..], b"traf", b"tfdt"].map(|name| name.try_into().unwrap());
+            let bytes = changed(first, &tfdt, 12, &ticks.to_be_bytes());
+            let found = |offset, window| {
+                let chunks = ChunkDemuxer::new();
+                let codecs = "avc1.64000c, mp4a.40.2";
+                let mut buffer = chunks.add("video/mp4", codecs).unwrap();
+                buffer.set_timestamp_offset(offset);
+                buffer.set_append_window(window, f64::INFINITY);
+                buffer.push(bytes.clone());
+                assert_eq!(buffer.parse(), Ok(false));
+                let mut chunks = chunks.lock();
+                let pictures = chunks.buffers[0].pictures.as_mut().unwrap();
+                pictures.buffered().first().map(|range| range.0)
+            };
+            assert_eq!(found(-start, 0.0), Some(0), "{ticks}");
+            let is_from = ticks * 1_000_000 / 12_288;
+            assert_eq!(found(0.0, start), i64::try_from(is_from).ok(), "{ticks}");
+        }
     }
 
     #[test]

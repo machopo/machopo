@@ -172,3 +172,20 @@
 - 隨機的測試換一批 seed 再跑：player 的 3,000 個都過。和對照版比的 48,000 輪裡有 4 次對不上，錯的是對照版：跳過去之後正在讀的那組被截短、要去的時間由後來的另一組蓋住時，程式會接到那一組（1c 修的，有自己的測試），對照版還停在原地。對照版改了之後 600,000 輪都一樣。
 - `chunks` 的測試同時跑 6 份、共 60 次都過。
 - rebase 到有 VP9 硬體解碼（Windows）的 `main` 之後：整個 workspace 的測試、clippy、八個 `sanity.py`、`media-source` 和 `html/semantics/embedded-content/media-elements` 的 WPT（1,247 項）、四個情境都重跑過，都過。
+
+**第 3 段開始之前：拿真的播放器試**（2026-12-26，Linux，debug build，和同一台的 Chrome for Testing 152 對照）：
+
+- 用 `ffmpeg` 做 40 秒、三種畫質（1280 × 720、640 × 360、320 × 180）的串流，每一個都做：播放、換到最低和最高畫質、往後和往前跳、暫停、播完、重播。
+
+  | | hls.js 1.7.5 | dash.js 5.3.0 | Shaka Player 5.4.0 | video.js 8.24.1 |
+  | --- | --- | --- | --- | --- |
+  | HLS（TS、fMP4、聲音分開） | ✅ | | ✅ | ✅ |
+  | DASH（MP4、WebM、一個檔案、有索引的） | | ✅ | ✅ | ✅（沒有試 WebM 和一個檔案的） |
+  | 直播（TS、fMP4、DASH），38 秒 | ✅ | ✅ | ✅ | ✅ |
+  | 有字幕的 | 播得出來，沒有字幕 | **播不出來** | 播得出來，沒有字幕 | 播得出來 |
+
+- 網站：YouTube（一般的影片、直播）、hls.js、dash.js、Shaka Player、http-streaming 的示範頁、Vimeo 都播得出來。Vimeo 上加密的影片不行（EME 不在這份）。
+- 播不出來的只有兩個，都是因為沒有字幕的介面：dash.js 播有字幕的串流時要 `textTracks` 和 `addTextTrack()`；videojs.org 的播放器（video.js 10）要 `<track>` 的 `track`。塞一份只有介面、不畫字的進去，兩個都播得出來。
+- 找到一個錯，已經修好：網頁用 `timestampOffset` 把第一張移到 0 時，那一張可能算成 -1 微秒，被 append window 丟掉，整組就沒了（videojs.org 的開頭 4 秒）。檔案的時間是往下捨，網頁給的秒數是四捨五入，兩邊對不上；`appendWindowStart` 剛好是某一張的時間時也會丟掉那一張。現在網頁給的也往 0 捨，和 Chromium 一樣；離整數不到 1 奈秒的當成那個整數，因為大部分的小數 `f64` 都寫不準。Firefox 用分數算；WebKit 把 offset 換到那條軌的時鐘，留 1 微秒的餘裕。mutation test 8 個都抓到。
+- 修好之後：`media` 單元 236 個、整合 414 個，`renderer` 460 個，`media-source` 和 `html/semantics/embedded-content/media-elements` 的 WPT 1,247 項，clippy、`cargo fmt --check` 和八個 `sanity.py`，都過。
+- 路上找到、和這份無關的一個：hls.js 的示範頁用 canvas 畫 `rgba(0, 0, 255, 0.9)`，兩條解析顏色的路算出來的透明度差 1，debug build 會停在那裡。另外 commit。

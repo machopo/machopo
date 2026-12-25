@@ -261,10 +261,11 @@ impl FragmentedTrack {
         })
     }
 
-    /// The whole microseconds that have passed at `ticks`.
+    /// The whole microseconds that there are between 0 and `ticks`, before it as after it:
+    /// what a page says is cut like that, too, and is to go with this.
     fn time(&self, ticks: i128) -> i64 {
         let micros = ticks.saturating_mul(MICROSECONDS.into());
-        let micros = micros.checked_div_euclid(self.timescale.into());
+        let micros = micros.checked_div(self.timescale.into());
         i64::try_from(micros.unwrap_or(0)).unwrap_or(if ticks < 0 { i64::MIN } else { i64::MAX })
     }
 }
@@ -376,7 +377,7 @@ pub(crate) mod tests {
     }
 
     /// Where the box is that `path` leads to, which is the first of its kind.
-    fn place(file: &[u8], path: &[&[u8; 4]]) -> Range<usize> {
+    pub(crate) fn place(file: &[u8], path: &[&[u8; 4]]) -> Range<usize> {
         let (mut start, mut end) = (0, file.len());
         for (depth, name) in path.iter().enumerate() {
             start += if depth > 0 { 8 } else { 0 };
@@ -394,7 +395,7 @@ pub(crate) mod tests {
     }
 
     /// `file` with other bytes `at` bytes after the start of that box.
-    fn changed(file: &[u8], path: &[&[u8; 4]], at: usize, to: &[u8]) -> Vec<u8> {
+    pub(crate) fn changed(file: &[u8], path: &[&[u8; 4]], at: usize, to: &[u8]) -> Vec<u8> {
         let mut file = file.to_vec();
         let start = place(&file, path).start + at;
         file[start..start + to.len()].copy_from_slice(to);
@@ -464,7 +465,7 @@ pub(crate) mod tests {
                     }
                     Parsed::Frame(kind, frame) => (kind, frame),
                 };
-                let time = |at: i64, clock: i64| (at * 1_000_000).div_euclid(clock);
+                let time = |at: i64, clock: i64| at * 1_000_000 / clock;
                 match demuxer.next_packet().unwrap().unwrap() {
                     Packet::Audio(packet) => {
                         assert_eq!(kind, TrackKind::Sound);
@@ -927,7 +928,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn times_are_rounded_down() {
+    fn times_are_cut() {
         let mut parser = Mp4StreamParser::new(false);
         let file = file(BOTH);
         push(&mut parser, &file, usize::MAX);
@@ -935,7 +936,7 @@ pub(crate) mod tests {
         track.timescale = 3;
         let times = [-4, -3, -1, 0, 1, 2, 3].map(|ticks| track.time(ticks));
         let expected = [
-            -1_333_334, -1_000_000, -333_334, 0, 333_333, 666_666, 1_000_000,
+            -1_333_333, -1_000_000, -333_333, 0, 333_333, 666_666, 1_000_000,
         ];
         assert_eq!(times, expected);
         assert_eq!(track.time(i128::MAX), i64::MAX);
