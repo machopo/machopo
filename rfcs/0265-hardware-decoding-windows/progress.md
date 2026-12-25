@@ -157,9 +157,9 @@
 
 **沒有試的**
 
-- **macOS 和 Linux 上，這份的程式一次都沒有跑過**，只有上面的型別檢查。硬體解碼沒有編進那兩個平台；會影響它們的是新的 FFmpeg（軟體解碼）、Viz 畫影片的程式、renderer 的通道改成等 device 建好才讀。2026-12-25 決定不等它們就 merge，到各自的硬體解碼開始時先驗證（路線圖的 H 也記了）：
-  - Linux 的多半不用等：`main` 每次 push 和每天的 CI 跑 `cargo test --workspace`，每天再跑 `media_ffmpeg fuzz`。
-  - macOS 沒有 CI，要在 Mac 上跑 `cargo test --workspace`（連同 `media_ffmpeg` 和 `renderer_sandbox` 的）和 `python3 scripts/test.py media_ffmpeg fuzz`。
+- **merge 時，這份的程式在 macOS 和 Linux 上一次都沒有跑過**，只有上面的型別檢查。硬體解碼沒有編進那兩個平台；會影響它們的是新的 FFmpeg（軟體解碼）、Viz 畫影片的程式、renderer 的通道改成等 device 建好才讀。2026-12-25 決定不等它們就 merge，到各自的硬體解碼開始時先驗證（路線圖的 H 也記了）：
+  - Linux 的 `cargo test --workspace` 在 `6c74a999` 的 CI 上跑過了（2026-12-25，run 51764278907）：10,252 個通過，1 個失敗。失敗的是測試自己的錯：`a_picture_is_the_same_image_whenever_it_is_shown` 拿「現在減一小時」當起點，而那台機器開機還不到一小時，時鐘減不下去。改成減一秒，還沒有在 CI 上重跑。`media_ffmpeg fuzz` 等每天的 CI。
+  - macOS 的 2026-12-25 在 `6c74a999` 上跑過，`cargo test --workspace` 和 `media_ffmpeg fuzz` 都過（[RFC 0267](../0267-hardware-decoding-macos/README.md) 的 `details.md`）。
 - **NVIDIA 和 Intel 的顯示卡**：正式發布給一般人用之前各試一次（`README.md` 的第 15 條）。
 - 同時由顯示卡播好幾部真的 `<video>`，和播好幾個小時。同時很多個只試過解碼器（32 個）。
 - 沒有請人用眼睛看過顯示卡解的影片，只比過截圖和讀出來的像素。

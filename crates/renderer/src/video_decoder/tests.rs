@@ -908,11 +908,14 @@ fn a_picture_is_the_same_image_whenever_it_is_shown() {
     let (hear, _heard) = crossbeam_channel::unbounded();
     let mut sink = output.create(Arc::new(Source(hear))).unwrap();
     const HOUR: Duration = Duration::from_secs(3600);
-    let start = TimeTicks::now().checked_sub(HOUR).unwrap();
-    // The first at 0 has been seen for an hour, and the next, or one at 1, isn't for
-    // another.
+    // No longer ago than any computer has been on for: its clock may start then.
+    let start = TimeTicks::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap();
+    // The first at 0 has been seen for a second, and the next, or one at 1, isn't for
+    // an hour.
     let mut shows_from = |first: u32, pictures: &[Arc<VideoFrame>]| {
-        let at = |number| start.checked_add(2 * HOUR * number).unwrap();
+        let at = |number| start.checked_add(HOUR * number).unwrap();
         let shown: Vec<_> = (first..)
             .zip(pictures)
             .map(|(number, one)| (Arc::clone(one), at(number)))
