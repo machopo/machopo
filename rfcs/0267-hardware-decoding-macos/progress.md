@@ -136,4 +136,4 @@
 - Intel 的 Mac、有兩張顯示卡的 Mac、沒有 VP9 硬體的 Mac、舊的 macOS。
 - 別的 app 也在用硬體解碼的時候。
 - VP9 的 intra-only 畫面（手邊的編碼器做不出來）。
-- **Windows 上，這份改過的測試**：`by_the_gpu.rs`、`accelerated_video.rs` 兩個平台共用，改過之後在 Windows 上還沒有編過、跑過（VP9 的只在 macOS 上跑）；播 VP9 時先問一次 GPU process、再換軟體，也還沒有在那裡播過。RFC 0268 的第 2 段會用到這些。
+- Windows 上，這份改過的測試（`by_the_gpu.rs`、`accelerated_video.rs`）和播 VP9 時先問一次 GPU process、再換軟體：做完時沒有試，2026-12-25 到 2026-12-26 試了，都可以（RFC 0268 的 `progress.md`）。其中 `a_stream_goes_on_as_another` 在 Windows 上預期的要改，在那裡改了。
