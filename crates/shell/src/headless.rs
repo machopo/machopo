@@ -44,10 +44,6 @@ pub struct Frame {
     /// is asked for as each task ends), so a test of what was drawn before
     /// the load reads `first_pixels`.
     pub frames_drawn: usize,
-    /// Of them, those after the frame asked for once `DidFinishLoad` came
-    /// (the page's `load` and what came of it): what the page did once
-    /// loaded.
-    pub frames_drawn_after_load: usize,
     /// The first frame drawn, as `pixels` (empty if none was): what showed
     /// before anything else did; and how long after the navigation began.
     pub first_pixels: Vec<u8>,
@@ -574,10 +570,7 @@ fn drive_with_partition(
     // The newest frame drawn so far.
     let mut drawn_token = None;
     let mut frames_drawn = 0;
-    // Each frame drawn's token, the one that showed the page loaded, and
-    // the first frame read back as it is drawn.
-    let mut drawn_tokens = Vec::new();
-    let mut load_token = None;
+    // The first frame read back as it is drawn.
     let mut first_copy = None;
     let started = Instant::now();
     let mut first_drawn_after = None;
@@ -639,7 +632,6 @@ fn drive_with_partition(
                     &mut frames_drawn,
                     &mut first_copy,
                     &mut drawn_token,
-                    &mut drawn_tokens,
                     &mut first_drawn_after,
                     started,
                 );
@@ -661,7 +653,6 @@ fn drive_with_partition(
                 &mut frames_drawn,
                 &mut first_copy,
                 &mut drawn_token,
-                &mut drawn_tokens,
                 &mut first_drawn_after,
                 started,
             );
@@ -788,7 +779,6 @@ fn drive_with_partition(
                     &mut frames_drawn,
                     &mut first_copy,
                     &mut drawn_token,
-                    &mut drawn_tokens,
                     &mut first_drawn_after,
                     started,
                 );
@@ -861,7 +851,6 @@ fn drive_with_partition(
                     &mut frames_drawn,
                     &mut first_copy,
                     &mut drawn_token,
-                    &mut drawn_tokens,
                     &mut first_drawn_after,
                     started,
                 );
@@ -882,7 +871,6 @@ fn drive_with_partition(
                     &mut frames_drawn,
                     &mut first_copy,
                     &mut drawn_token,
-                    &mut drawn_tokens,
                     &mut first_drawn_after,
                     started,
                 );
@@ -905,9 +893,6 @@ fn drive_with_partition(
                     let Some(token) = frame_token else {
                         break Err("the renderer drew no frame for the loaded page".into());
                     };
-                    // The first frame that shows it loaded: the one asked for
-                    // as `reftest-wait` went isn't the load's.
-                    load_token.get_or_insert(token);
                     if !reftest_wait {
                         loaded = Some((navigation_id, token));
                     }
@@ -1106,16 +1091,12 @@ fn drive_with_partition(
     let first_pixels = first_copy
         .map(|copied| copied.pixels.into_big_buffer().into())
         .unwrap_or_default();
-    let frames_drawn_after_load = load_token.map_or(0, |load| {
-        drawn_tokens.iter().filter(|&&token| token > load).count()
-    });
     let frame = Frame {
         size,
         pixels,
         title,
         url,
         frames_drawn,
-        frames_drawn_after_load,
         first_pixels,
         first_drawn_after,
         failed_subresources,
@@ -1198,7 +1179,6 @@ fn apply_headless_activated<R: viz::DirectRenderer>(
     frames_drawn: &mut usize,
     first_copy: &mut Option<CopyOutputResult>,
     drawn_token: &mut Option<u64>,
-    drawn_tokens: &mut Vec<u64>,
     first_drawn_after: &mut Option<Duration>,
     started: Instant,
 ) {
@@ -1231,7 +1211,6 @@ fn apply_headless_activated<R: viz::DirectRenderer>(
         }
         if let Some(token) = root_activated_token {
             *drawn_token = Some(token);
-            drawn_tokens.push(token);
             first_drawn_after.get_or_insert_with(|| started.elapsed());
             // A count for tests: wrapping only miscounts.
             *frames_drawn = usize::wrapping_add(*frames_drawn, 1);
@@ -1538,7 +1517,6 @@ mod tests {
             })
         };
         let clients = HashMap::from([(root, client(root)), (child, client(child))]);
-        let mut drawn_tokens = Vec::new();
         let mut first_drawn_after = None;
         let started = Instant::now();
 
@@ -1562,7 +1540,6 @@ mod tests {
             &mut frames_drawn,
             &mut premature_copy,
             &mut drawn_token,
-            &mut drawn_tokens,
             &mut first_drawn_after,
             started,
         );
@@ -1586,7 +1563,6 @@ mod tests {
             &mut frames_drawn,
             &mut first_copy,
             &mut drawn_token,
-            &mut drawn_tokens,
             &mut first_drawn_after,
             started,
         );
@@ -1595,7 +1571,6 @@ mod tests {
             "first_copy must not have been queued before root activated"
         );
         assert_eq!(drawn_token, Some(10));
-        assert_eq!(drawn_tokens, vec![10]);
         assert_eq!(frames_drawn, 1);
         told.extend(heard(&host));
         assert_eq!(tokens_of(&told, root), vec![10]);
@@ -1621,7 +1596,6 @@ mod tests {
             &mut frames_drawn,
             &mut first_copy,
             &mut drawn_token,
-            &mut drawn_tokens,
             &mut first_drawn_after,
             started,
         );
@@ -1657,12 +1631,10 @@ mod tests {
             &mut frames_drawn,
             &mut first_copy,
             &mut drawn_token,
-            &mut drawn_tokens,
             &mut first_drawn_after,
             started,
         );
         assert_eq!(drawn_token, Some(11));
-        assert_eq!(drawn_tokens, vec![10, 11]);
         assert_eq!(frames_drawn, 2);
         told.extend(heard(&host));
         assert_eq!(tokens_of(&told, root), vec![10, 11]);

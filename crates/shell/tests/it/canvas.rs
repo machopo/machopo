@@ -302,9 +302,8 @@ fn drawn_the_same_by_both_headless_runs() {
     assert!(inked > 100, "i's text: {inked} pixels");
 }
 
-/// A timer's draw, which changes nothing else, is drawn in a frame of its
-/// own: once loaded, the draw's and the one that shows `reftest-wait`
-/// gone.
+/// A timer's draw, which changes nothing else, asks for a frame: the page is
+/// done once there was one after it, which it sees by the time of its animations.
 #[test]
 fn a_draw_asks_for_a_frame() {
     let url = site(
@@ -315,14 +314,20 @@ fn a_draw_asks_for_a_frame() {
 <canvas id=c width=10 height=10 style="display: block"></canvas>
 <script>
 const ctx = document.getElementById('c').getContext('2d');
-onload = () => {
-  setTimeout(() => ctx.fillRect(0, 0, 10, 10), 100);
-  setTimeout(() => document.documentElement.className = '', 600);
-};
+const frame = () => document.timeline.currentTime;
+// Those that it has as it loads are over by then.
+onload = () => setTimeout(() => {
+  ctx.fillRect(0, 0, 10, 10);
+  const before = frame();
+  const wait = () => {
+    if (frame() === before) setTimeout(wait, 10);
+    else document.documentElement.className = '';
+  };
+  wait();
+}, 300);
 </script>"#,
     );
     let frame = headless::render_after_input(&url, SIZE, 1.0, true, &[]).expect("drawn");
-    assert_eq!(frame.frames_drawn_after_load, 2);
     assert_eq!(&frame.pixels[..4], [0, 0, 0, 255]);
 }
 
