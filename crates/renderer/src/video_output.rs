@@ -422,7 +422,7 @@ pub(crate) mod tests {
             matrix: 2,
             is_full_range: false,
         };
-        let pixels = VideoPixels::OnGpu(Box::new(Nowhere));
+        let pixels = VideoPixels::OnGpu(Arc::new(Nowhere));
         let other = Arc::new(VideoFrame::new(&config, LONG, &info, pixels));
         let start = TimeTicks::now();
         let [first, last] = [0, 1].map(|at| Arc::clone(&pictures[at]));

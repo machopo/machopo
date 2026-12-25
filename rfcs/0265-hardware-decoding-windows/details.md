@@ -547,7 +547,7 @@ FFmpeg 的 D3D12 解碼自己等 fence 時也沒有期限，靠 Windows 叫醒�
 | | `drawImage(video)` 怎麼做 |
 | --- | --- |
 | Firefox | 同步的訊息向 GPU process 要那一張，放在共用記憶體裡回來（`PRemoteMediaManager.ipdl` 的 `Readback`、`ReadbackYCbCr`）；同一張的結果還有人用時不再要（`GPUVideoImage`） |
-| Chromium | 用 GPU 合成時，在顯示卡上畫成 canvas 用的圖片，不讀回來（`video_frame_image_util.cc`）；不是的時候畫到記憶體裡的 surface |
+| Chromium | 用 GPU 合成時，在顯示卡上畫成 canvas 用的圖片，不讀回來（`video_frame_image_util.cc`）；不是的時候畫到記憶體裡的 surface。兩種都是網頁一拿就做好（`HTMLVideoElement::GetSourceImageForCanvas`），不拿著解碼器的畫面 |
 | Ladybird | canvas 由合成的 process 畫，只告訴它畫哪一張（`canvas_draw_image.rs`） |
 | Safari | 沒有查到底 |
 
@@ -563,10 +563,10 @@ FFmpeg 的 D3D12 解碼自己等 fence 時也沒有期限，靠 Windows 叫醒�
 | 4K，每張隔 16 ms | 18.29、20.52 ms | 29.15、27.27 ms | 35.64、34.11 ms |
 
 - 比上面的表多出來的（1080p 約 3 ms、4K 約 13 ms）是傳回來：像素放在訊息裡，一次 64 KiB 經過 pipe，兩邊合起來複製五六次。
-- **為什麼放在訊息裡**：這條通道的共用記憶體只有 renderer 寫得進去，GPU process 只能讀，所以 GPU process 被攻破也動不了 renderer 的記憶體（「安全」）。反過來的那一種還沒有，現在也還沒有網頁用得到讀回來的畫面。Firefox 放在共用記憶體裡。
+- **為什麼放在訊息裡**：這條通道的共用記憶體只有 renderer 寫得進去，GPU process 只能讀，所以 GPU process 被攻破也動不了 renderer 的記憶體（「安全」）。反過來的那一種還沒有，為了每張省幾 ms 先不做（`README.md` 的「之後的可能」）。Firefox 放在共用記憶體裡。
 - **自己一條 thread、讀完就結束**：要等顯示卡，IO thread 和 Viz 都不能等；讀的時候少，不留著。
 - **不用 wgpu 的等**：`Device::poll` 等的時候拿著一把鎖，Viz 要顯示下一個 frame 也要它。改成每 200 µs 看一次好了沒。
-- **一個 renderer process 一次一張**：要的是它的 main thread，本來就在等。這樣 GPU process 替一個 renderer 拿著的，最多一張的像素。
+- **一個 renderer process 一次一張**：這樣 GPU process 替一個 renderer 拿著的，最多一張的像素。renderer 裡會要的不只 main thread：每個 canvas 有自己的 thread，影像的 thread 也會（`README.md` 的「和 RFC 0264 同時做」），所以在 renderer 這一側排隊。
 - **做成 image 之後也讀得到**：網頁要畫的通常就是正在顯示的那一張。所以 Viz 記著那個 image，它不在了才算沒有。
 
 ## 其他瀏覽器怎麼做

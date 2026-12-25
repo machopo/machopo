@@ -6,7 +6,7 @@
 //! ([`VideoRendererAlgorithm`]). The decoder and the sink are the thread's alone,
 //! and it doesn't hold that lock while it waits for them.
 
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use gfx::Size;
@@ -21,7 +21,8 @@ use crate::video_decoder::{
     Received, Sent, VideoDecoder, VideoDecoderError, VideoDecoderFactory, Wake,
 };
 use crate::video_frame::VideoFrame;
-use crate::video_renderer_algorithm::VideoRendererAlgorithm;
+use crate::video_image::GpuImage;
+use crate::video_renderer_algorithm::{MOST_READY, VideoRendererAlgorithm};
 use crate::video_sink::{VideoEvent, VideoOutput, VideoSink, VideoSource};
 
 /// A picture, and from when on it is seen.
@@ -62,6 +63,9 @@ struct Worker {
     /// What the sink was told last.
     told: Vec<Shown>,
     decoder: Option<Box<dyn VideoDecoder>>,
+    /// Of its pictures, and those of others before it, the ones that script may have, the
+    /// oldest first.
+    given: Vec<Weak<GpuImage>>,
     /// Those that are tried before the one of this process.
     decoders: Option<Arc<dyn VideoDecoderFactory>>,
     answer: Answer,
@@ -143,6 +147,7 @@ impl Video {
                 sink: None,
                 told: Vec::new(),
                 decoder: None,
+                given: Vec::new(),
                 decoders: output.decoders.clone(),
                 answer: Answer::None,
                 unsent: None,
@@ -222,14 +227,39 @@ impl Worker {
     }
 
     fn receive(&mut self) -> Result<Option<VideoFrame>, VideoDecoderError> {
+        self.make_room();
         let received = self.decoder.as_mut().map(|decoder| decoder.receive());
         match received.transpose().map_err(|error| self.failed(error))? {
-            Some(Received::Picture(frame)) => return Ok(Some(frame)),
+            Some(Received::Picture(frame)) => {
+                self.given
+                    .extend(frame.gpu_image.as_ref().map(Arc::downgrade));
+                return Ok(Some(frame));
+            }
             Some(Received::NeedsPacket) => self.answer = Answer::NeedsPacket,
             Some(Received::Working) => self.answer = Answer::Working,
             None => {}
         }
         Ok(None)
+    }
+
+    /// Sees to it that script leaves the decoder as many pictures as it takes to go
+    /// on: of those that only script has any more, and that weren't drawn yet, the
+    /// oldest are copied.
+    fn make_room(&mut self) {
+        let Some(decoder) = &self.decoder else {
+            return;
+        };
+        // Those that are ready, and one that the sink hasn't let go of yet.
+        let most = decoder.most_held().saturating_sub(MOST_READY + 1);
+        self.given
+            .retain(|image| image.upgrade().is_some_and(|image| !image.is_copied()));
+        let given = self.given.iter().filter_map(Weak::upgrade);
+        let kept: Vec<_> = given.filter(|image| image.is_last()).collect();
+        for image in kept.iter().take(kept.len().saturating_sub(most)) {
+            if image.copy().is_none() {
+                tracing::debug!("a picture that script has is lost");
+            }
+        }
     }
 
     fn send(&mut self, packet: Arc<VideoPacket>) -> Result<(), VideoDecoderError> {

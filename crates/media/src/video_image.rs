@@ -6,13 +6,13 @@
 //! sample of each color difference, which is taken for all four of them as it is
 //! (Chromium's `kFilterNone`).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use base::numerics::clamp_round;
 use gfx::{ImageData, ImageGenerator, Size, VideoRotation};
 use protocol::viz::{YuvColorSpace, chroma_size};
 
-use crate::video_frame::{VideoFrame, VideoPixels};
+use crate::video_frame::{PictureOnGpu, VideoFrame};
 
 /// How many pixels of a row are made at a time: loops of so many turns the compiler
 /// makes of what the processor does at once.
@@ -33,21 +33,71 @@ impl VideoFrame {
     /// that fails.
     pub fn image(self: &Arc<Self>) -> ImageData {
         let size = self.rotation.turned(self.size);
-        let generator = Arc::clone(self) as Arc<dyn ImageGenerator>;
+        let generator: Arc<dyn ImageGenerator> = match &self.gpu_image {
+            Some(image) => Arc::clone(image) as _,
+            None => Arc::clone(self) as _,
+        };
         ImageData::generated(size, self.image_id, generator)
     }
+}
 
-    /// The rows of its planes, wherever it is. Whatever needs a picture's pixels for
-    /// something else than the page has them from here.
-    fn rows(&self) -> Option<Planes<'_>> {
-        match &self.pixels {
-            VideoPixels::InMemory(_) => Some(self.planes()?.map(|plane| plane.rows().collect())),
-            // Several threads draw into canvases, and each keeps what it made of it.
-            VideoPixels::OnGpu(picture) => {
-                let copied = self.copied.get_or_init(|| picture.copy());
-                split(copied.as_ref()?, self.size)
-            }
+/// A picture on the GPU, for who draws it into something else than the page.
+///
+/// Script may keep that for as long as it likes, and draw it later or never (a
+/// canvas's pattern, or what was drawn into a canvas that nobody has seen yet), while
+/// a decoder has only so many pictures. So this has the picture no longer than until
+/// it is copied, which whoever has the decoder does if script has too many.
+pub(crate) struct GpuImage {
+    size: Size,
+    rotation: VideoRotation,
+    color_space: YuvColorSpace,
+    /// Till it is copied.
+    picture: Mutex<Option<Arc<dyn PictureOnGpu>>>,
+    /// What came of that: several threads draw into canvases, and each keeps what it
+    /// made of it.
+    copied: OnceLock<Option<Box<[u8]>>>,
+}
+
+impl GpuImage {
+    pub(crate) fn new(
+        picture: Arc<dyn PictureOnGpu>,
+        size: Size,
+        rotation: VideoRotation,
+        color_space: YuvColorSpace,
+    ) -> Self {
+        Self {
+            size,
+            rotation,
+            color_space,
+            picture: Mutex::new(Some(picture)),
+            copied: OnceLock::new(),
         }
+    }
+
+    fn picture(&self) -> MutexGuard<'_, Option<Arc<dyn PictureOnGpu>>> {
+        self.picture.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Its samples, copied from the GPU if they aren't yet.
+    pub(crate) fn copy(&self) -> Option<&[u8]> {
+        let copied = self.copied.get_or_init(|| {
+            // Nothing waits for the lock meanwhile.
+            let picture = self.picture().take()?;
+            picture.copy()
+        });
+        copied.as_deref()
+    }
+
+    pub(crate) fn is_copied(&self) -> bool {
+        self.picture().is_none()
+    }
+
+    /// Whether it is all that keeps the picture from its decoder.
+    pub(crate) fn is_last(&self) -> bool {
+        let picture = self.picture();
+        picture
+            .as_ref()
+            .is_some_and(|picture| Arc::strong_count(picture) == 1)
     }
 }
 
@@ -71,8 +121,17 @@ fn split(mut bytes: &[u8], size: Size) -> Option<Planes<'_>> {
 
 impl ImageGenerator for VideoFrame {
     fn pixels(&self) -> Option<Vec<u8>> {
+        let planes = self.planes()?.map(|plane| plane.rows().collect());
         let to_rgb = ToRgb::new(self.color_space);
-        upright(&self.rows()?, self.size, self.rotation, &to_rgb)
+        upright(&planes, self.size, self.rotation, &to_rgb)
+    }
+}
+
+impl ImageGenerator for GpuImage {
+    fn pixels(&self) -> Option<Vec<u8>> {
+        let planes = split(self.copy()?, self.size)?;
+        let to_rgb = ToRgb::new(self.color_space);
+        upright(&planes, self.size, self.rotation, &to_rgb)
     }
 }
 
@@ -256,14 +315,13 @@ fn byte(value: i16) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
     use std::time::Duration;
 
     use protocol::viz::{YuvMatrix, YuvRange};
 
     use super::*;
     use crate::video::{VideoCodec, VideoConfig};
-    use crate::video_frame::{DecodedInfo, PictureOnGpu};
+    use crate::video_frame::{DecodedInfo, VideoPixels};
 
     const HD: YuvColorSpace = YuvColorSpace {
         matrix: YuvMatrix::Bt709,
@@ -374,7 +432,8 @@ mod tests {
         }
     }
 
-    /// What is copied of a picture on the GPU, and how often.
+    /// What is copied of a picture on the GPU, and how often: whoever else has that
+    /// knows by it whether the picture is still there.
     struct OnGpu(Option<Box<[u8]>>, Arc<Mutex<u32>>);
 
     impl PictureOnGpu for OnGpu {
@@ -407,7 +466,7 @@ mod tests {
                 is_full_range: false,
             };
             let one = OnGpu(copied.map(Box::from), Arc::clone(&count));
-            let pixels = VideoPixels::OnGpu(Box::new(one));
+            let pixels = VideoPixels::OnGpu(Arc::new(one));
             let frame = VideoFrame::new(&config, Duration::ZERO, &info, pixels);
             (Arc::new(frame), count)
         };
@@ -425,6 +484,24 @@ mod tests {
             }
         });
         assert_eq!(*count.lock().unwrap(), 1);
+        assert_eq!(Arc::strong_count(&count), 2, "the player has it still");
+        drop(one);
+        assert_eq!(Arc::strong_count(&count), 1);
+        assert_eq!(image.pixels().unwrap().as_chunks().0, wanted);
+
+        // Nobody draws this one, but it is there to be drawn.
+        let (one, count) = frame(Some(&all));
+        let gpu_image = one.gpu_image.clone().unwrap();
+        assert!(!gpu_image.is_last() && !gpu_image.is_copied());
+        let image = one.image();
+        drop(one);
+        assert!(gpu_image.is_last() && !gpu_image.is_copied());
+        assert_eq!(gpu_image.copy(), Some(&all[..]));
+        assert!(!gpu_image.is_last() && gpu_image.is_copied());
+        assert_eq!(Arc::strong_count(&count), 1);
+        assert_eq!(image.pixels().unwrap().as_chunks().0, wanted);
+        assert_eq!(*count.lock().unwrap(), 1);
+
         // It can't be had, or is of another size.
         let more = [&all[..], &[0]].concat();
         for copied in [None, Some(&all[1..]), Some(&more[..])] {

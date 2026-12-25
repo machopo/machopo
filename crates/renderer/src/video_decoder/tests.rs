@@ -625,13 +625,22 @@ impl Process {
         })
     }
 
-    fn wait_for_a_read(&self, held: &HeldPicture) {
-        let id = held.id();
+    /// What comes next, which is waited for.
+    fn hears(&self) -> Vec<(u64, Heard)> {
         let started = Instant::now();
-        while self.heard() != [(id.decoder.0, Heard::Read(id.number))] {
-            assert!(started.elapsed() < TIMEOUT, "it asks");
+        loop {
+            let heard = self.heard();
+            if !heard.is_empty() {
+                return heard;
+            }
+            assert!(started.elapsed() < TIMEOUT, "it says something");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    fn wait_for_a_read(&self, held: &HeldPicture) {
+        let id = held.id();
+        assert_eq!(self.hears(), [(id.decoder.0, Heard::Read(id.number))]);
     }
 
     fn is_read(&self) -> bool {
@@ -664,7 +673,6 @@ fn a_picture_is_read_as_the_gpu_process_answers() {
         // Another GPU process's channel is over.
         process.decoders.gone(CHANNEL + 1);
         assert!(process.is_read());
-        assert_eq!(held[1].read(), None, "one at a time");
         answers(0, Some(&[1, 2, 3]));
     });
     assert_eq!(read, Some(vec![1, 2, 3]));
@@ -677,6 +685,42 @@ fn a_picture_is_read_as_the_gpu_process_answers() {
     *process.gpu.channel.lock().unwrap() = Some(CHANNEL + 1);
     assert_eq!(held[0].read(), None);
     assert!(!process.is_read());
+    assert_eq!(process.heard(), []);
+}
+
+/// Several canvases are drawn at once, each by a thread, and the GPU process reads one
+/// picture at a time: each has its own in the end.
+#[test]
+fn threads_take_turns_to_read() {
+    let process = Process::new();
+    let mut player = process.player();
+    let id = player.id;
+    let numbers = 0..4_u8;
+    let held: Vec<_> = numbers
+        .clone()
+        .map(|number| {
+            process.has_picture(id, 0, number.into());
+            player.takes(number.into())
+        })
+        .collect();
+    process.heard();
+    std::thread::scope(|scope| {
+        let reads: Vec<_> = held
+            .iter()
+            .map(|held| scope.spawn(|| held.read().map(Vec::from)))
+            .collect();
+        for _ in numbers.clone() {
+            let asked = process.hears();
+            let [(_, Heard::Read(number))] = asked[..] else {
+                panic!("one at a time: {asked:?}");
+            };
+            let samples = samples_of(id, number, Some(&[number as u8; 3]));
+            process.decoders.has_read(CHANNEL, samples);
+        }
+        for (read, number) in reads.into_iter().zip(numbers.clone()) {
+            assert_eq!(read.join().unwrap(), Some(vec![number; 3]));
+        }
+    });
     assert_eq!(process.heard(), []);
 }
 
@@ -791,6 +835,51 @@ fn a_video_is_played_by_it() {
     assert_eq!(decoder.receive().err(), Some(VideoDecoderError::Lost));
     drop(decoder);
     assert_eq!(process.heard(), [(id, Heard::Close)]);
+}
+
+/// Script draws a picture as its samples have it, which are read once; and then it is
+/// the decoder's again as soon as the player is done with it, whatever script keeps.
+#[test]
+fn script_has_its_pixels() {
+    let process = Process::new();
+    let (mut decoder, id) = process.plays();
+    process.has_picture(id, 0, 3);
+    let Ok(media::Received::Picture(picture)) = decoder.receive() else {
+        panic!("no picture");
+    };
+    let picture = Arc::new(picture);
+    let image = picture.image();
+    assert_eq!(process.heard(), [], "nobody draws it yet");
+    // Without color, and as bright as the sample says, since they have all of a byte.
+    let count = (SIZE.width * SIZE.height) as usize;
+    let samples: Vec<u8> = (0..count)
+        .map(|at| (at % 251) as u8)
+        .chain(std::iter::repeat_n(128, count / 2))
+        .collect();
+    let pixels = std::thread::scope(|scope| {
+        let drawn = scope.spawn(|| image.pixels().map(|pixels| pixels.into_owned()));
+        process.wait_for_a_read(&TrackPicture::of(&picture).unwrap().held);
+        let samples = samples_of(id, 3, Some(&samples));
+        process.decoders.has_read(CHANNEL, samples);
+        drawn.join().unwrap().expect("its pixels")
+    });
+    // Its first column from the bottom up is the first row.
+    let (width, height) = (SIZE.width as usize, SIZE.height as usize);
+    let (pixels, []) = pixels.as_chunks::<4>() else {
+        panic!("no whole pixels");
+    };
+    assert_eq!(pixels.len(), count);
+    for (at, pixel) in pixels.iter().enumerate() {
+        let (x, y) = (at / height, height - 1 - at % height);
+        let bright = samples[y * width + x];
+        assert_eq!(*pixel, [bright, bright, bright, 255], "{x} {y}");
+    }
+
+    assert_eq!(process.heard(), []);
+    drop(picture);
+    assert_eq!(process.heard(), [(id, Heard::Release(3))]);
+    assert!(image.pixels().is_some());
+    assert_eq!(process.heard(), []);
 }
 
 /// Viz can make one image of a picture, once. So it stays while the player has the

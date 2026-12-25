@@ -251,6 +251,7 @@
 - `drawImage()`、`createPattern()`、`createImageBitmap()` 拿 `<video>` 的畫面時：
   - 影片看不到、也超過 10 秒沒有人拿，解碼器就放掉了。之後第一次拿到的是停下來時的那一張，再拿才是新的（Chrome 也這樣）。
   - 在 CPU 上轉成 RGBA，畫在哪條 thread 就在哪條做，1080p 一張約 3 ms；Chrome 用 GPU 的 canvas 時在 GPU 上轉。同一張畫幾次只轉一次。
+  - 顯示卡解碼的影片，畫之前還要先從 GPU process 拿回來，1080p 一張約 3 到 5 ms、4K 約 7 到 20 ms。拿不回來時（GPU process 或顯示卡在那之前出錯）那一張是空的，網頁不會知道。
   - BT.601 的影片只換算成 RGB，不換成 sRGB 的三原色，顏色和照色彩管理的差一點（Chrome、Firefox 一樣，Safari 會換）。
 - `canPlayType()` 對 VP8、AV1，和 10 bit、4:2:2、4:4:4 的 H.264 和 VP9 回答空字串（播不了；Chrome 播得了）。
 - 分頁在背景時，靜音的 `<video>` 一律暫停，切回來再接著播；Chrome 只暫停從來沒有出過聲音的，播到一半才靜音的在背景照樣走。

@@ -17,7 +17,7 @@ use protocol::audio::StopReason;
 
 use crate::files::{Sound, data};
 use crate::h264::Gray;
-use crate::hardware::{Hardware, Kind};
+use crate::hardware::{HELD, Hardware, Kind, gray_of};
 use crate::mp3_frames::Random;
 use crate::mp4::{Index, RATE, counting, entry, mp4_box};
 use crate::mp4_forms::place;
@@ -1165,6 +1165,73 @@ fn there_may_be_no_screen_to_be_had() {
     at_rest(&threads);
     gate.opens();
     cinema.told.until(Ready::Enough);
+}
+
+/// What an image is all over, if it is that of the picture that is shown at `time`.
+fn is_that_of(image: &gfx::ImageData, time: Duration) -> bool {
+    let pixels = image.pixels().expect("it is copied");
+    let gray = (f64::from(gray_of(time)) - 16.0) * 255.0 / 219.0;
+    let is_gray = |pixel: &[u8; 4]| {
+        let is_near = |channel: &u8| (f64::from(*channel) - gray).abs() < 1.0;
+        pixel[..3].iter().all(is_near) && pixel[3] == 255
+    };
+    !pixels.is_empty() && pixels.as_chunks().0.iter().all(is_gray)
+}
+
+/// A decoder has only so many pictures, and script may keep more: they are copied, but
+/// no sooner than that is needed.
+#[test]
+fn script_may_keep_every_picture() {
+    let now = TimeTicks::now;
+    for most in [3, 27] {
+        let hardware = hardware(Kind::Works);
+        let mut cinema = Parts::of_movie(&Movie::new(27), &hardware).plays(times(27), RATE);
+        cinema.told.until(Ready::Enough);
+        cinema.player.play();
+        let mut kept = Vec::new();
+        for at in 0..most {
+            cinema.plays_to(FRAMES * at);
+            let picture = cinema.player.picture(now()).unwrap();
+            assert_eq!(picture.time, LONG * at as u32);
+            kept.push(picture.frame.image());
+        }
+        cinema.plays_out();
+        let copied = hardware.copied();
+        assert_eq!(copied, cinema.times[..copied.len()], "the oldest first");
+        assert!(if most == 3 {
+            copied.is_empty()
+        } else {
+            copied.len() >= 27 - HELD
+        });
+
+        for (image, time) in kept.iter().zip(&cinema.times) {
+            assert!(is_that_of(image, *time), "{time:?}");
+        }
+        assert_eq!(hardware.copied(), cinema.times[..kept.len()], "each once");
+        // Script has the images, and the decoder its pictures.
+        drop(cinema);
+        hardware.until_closed();
+        assert!(kept.iter().all(|image| image.pixels().is_some()));
+    }
+}
+
+/// As a page does that makes a row of small pictures of a video.
+#[test]
+fn script_may_keep_one_of_each_place_it_goes_to() {
+    let hardware = hardware(Kind::Works);
+    let cinema = Parts::of_movie(&Movie::new(27), &hardware).plays(times(27), RATE);
+    cinema.told.until(Ready::Enough);
+    let kept: Vec<_> = (1..=2 * HELD as u32)
+        .map(|at| {
+            let time = LONG * at;
+            cinema.player.seek(time.as_secs_f64());
+            cinema.sought(at);
+            let picture = cinema.player.picture(TimeTicks::now()).unwrap();
+            assert_eq!(picture.time, time);
+            (picture.frame.image(), time)
+        })
+        .collect();
+    assert!(kept.iter().all(|(image, time)| is_that_of(image, *time)));
 }
 
 /// Another decoder goes on, and none is missing, wherever that happens.

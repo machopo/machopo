@@ -1,7 +1,7 @@
 //! A decoded picture, and how it is shown by what its file and its stream say.
 
 use std::any::Any;
-use std::sync::OnceLock;
+use std::sync::Arc;
 use std::time::Duration;
 
 use base::numerics::clamp_round;
@@ -10,6 +10,7 @@ use media_ffmpeg::VideoPlane;
 use protocol::viz::{YuvColorSpace, YuvMatrix, YuvRange};
 
 use crate::video::{VideoConfig, color_space};
+use crate::video_image::GpuImage;
 
 /// A decoded picture (Chromium's `media::VideoFrame`). It may be kept for as long
 /// as it takes, on any thread, and after its decoder is gone. Dropped, it goes
@@ -34,8 +35,8 @@ pub struct VideoFrame {
     pub decoding: Duration,
     /// What it is known by as an image ([`image`](Self::image)).
     pub(crate) image_id: u64,
-    /// What [`PictureOnGpu::copy`] gave, once somebody needed it.
-    pub(crate) copied: OnceLock<Option<Box<[u8]>>>,
+    /// That image, if the picture is on the GPU.
+    pub(crate) gpu_image: Option<Arc<GpuImage>>,
 }
 
 /// Where a picture's pixels are.
@@ -43,7 +44,8 @@ pub enum VideoPixels {
     /// In memory.
     InMemory(media_ffmpeg::VideoFrame),
     /// On the GPU, and nowhere else.
-    OnGpu(Box<dyn PictureOnGpu>),
+    // The image has it too, for as long as it needs it.
+    OnGpu(Arc<dyn PictureOnGpu>),
 }
 
 /// What the decoder knows a picture by that is only on the GPU: what that is, only
@@ -54,8 +56,9 @@ pub trait PictureOnGpu: Any + Send + Sync {
     ///
     /// This takes as long as it takes. It is for what is drawn into a canvas, and
     /// called on the thread that draws that, which may be the main thread and waits
-    /// for it: nothing that has to happen first may be left to those. Each picture
-    /// is asked once at most, whatever comes of it.
+    /// for it, or on the one that has the decoder: nothing that has to happen first
+    /// may be left to those. Several may be asked at once, each by another thread.
+    /// Each picture is asked once at most, whatever comes of it.
     fn copy(&self) -> Option<Box<[u8]>>;
 }
 
@@ -93,19 +96,29 @@ impl VideoFrame {
         // `FFmpegVideoDecoder`, whose authors wonder why).
         let aspect = config.pixel_aspect.or(info.pixel_aspect);
         let natural_size = |size| aspect.map_or(size, |aspect| natural_size(size, aspect));
+        let color_space = color_space(info.matrix.into(), info.is_full_range)
+            .or(config.color_space)
+            .unwrap_or_else(|| guess(info.is_full_range, natural_size(config.size).height));
+        let gpu_image = match &pixels {
+            VideoPixels::InMemory(_) => None,
+            VideoPixels::OnGpu(picture) => Some(Arc::new(GpuImage::new(
+                Arc::clone(picture),
+                info.size,
+                config.rotation,
+                color_space,
+            ))),
+        };
         Self {
             time,
             size: info.size,
             natural_size: natural_size(info.size),
             rotation: config.rotation,
-            color_space: color_space(info.matrix.into(), info.is_full_range)
-                .or(config.color_space)
-                .unwrap_or_else(|| guess(info.is_full_range, natural_size(config.size).height)),
+            color_space,
             pixels,
             number: 0,
             decoding: Duration::ZERO,
             image_id: ImageData::next_id(),
-            copied: OnceLock::new(),
+            gpu_image,
         }
     }
 
@@ -173,7 +186,7 @@ mod tests {
             extra_data: Box::default(),
         };
         config(&mut track);
-        let pixels = VideoPixels::OnGpu(Box::new(Seventh(7)));
+        let pixels = VideoPixels::OnGpu(Arc::new(Seventh(7)));
         VideoFrame::new(&track, Duration::from_secs(1), &info, pixels)
     }
 

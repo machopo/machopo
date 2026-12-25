@@ -84,7 +84,7 @@ decoder.finish();                                          // 沒有下一包了
 - **影像的時間是從檔案開頭起的微秒**（`VideoPacket::time`），解碼的順序和顯示的不一樣。沒有時間的不顯示，但是別張要用到它，照樣交給解碼器。`seek` 用的還是聲音的 frame；沒有聲音的檔案一個 frame 是一微秒（`Demuxer::rate`）。
 - **影像的解碼器可能在別的地方做事**（顯示卡，在別的 process），所以和聲音的不同：問它的 thread 不會在裡面等，沒有答案時它說 `Working` 或 `Full`，有了就叫醒。那一種由外面給（`VideoDecoderFactory`，和 `AudioSinkFactory` 一樣），建的時候拿到叫醒的方法（`Wake`）：在哪條 thread、拿著什麼鎖都可以叫，多叫幾次也沒關係。
 - **影像的解碼器有兩種錯誤**（`VideoDecoderError`）：`File` 是檔案的錯，換誰解都一樣；`Lost` 是這個解碼器不行了，隨時可能，換一個接著解就好。不能從最後交給它的 key frame 接，它可能還欠那之前的畫面。
-- **一張畫面（`VideoFrame`）可以留著、交給別的 thread**，解碼器先關掉也沒關係，丟掉就是還給解碼器。`most_held` 是它最多讓人拿著幾張，拿滿了就不再給（FFmpeg 的沒有上限）。只在 GPU 上的（`VideoPixels::OnGpu`）`planes()` 是 `None`；`image()` 是給 canvas 的圖片，兩種都有，像素在畫到時才拿：GPU 上的由 `PictureOnGpu::copy` 抄回來，等得到為止，一張最多一次。像素只拿來複製或上傳，不拿來算位置：壞掉的串流，同一個位元組讀兩次可能不一樣。
+- **一張畫面（`VideoFrame`）可以留著、交給別的 thread**，解碼器先關掉也沒關係，丟掉就是還給解碼器。`most_held` 是它最多讓人拿著幾張，拿滿了就不再給（FFmpeg 的沒有上限）。只在 GPU 上的（`VideoPixels::OnGpu`）`planes()` 是 `None`；`image()` 是給 canvas 的圖片，兩種都有，像素在畫到時才拿：GPU 上的由 `PictureOnGpu::copy` 抄回來，等得到為止，一張最多一次；抄完那張圖片就不再拿著 GPU 上的畫面。網頁留著很多張都沒畫時（圖案，或畫在還沒有人看到的 canvas 上），影像的 thread 先抄最舊的，只留 `most_held` 減掉播放要用的 5 張那麼多：不然解碼器沒有畫面可用，影片會停住。像素只拿來複製或上傳，不拿來算位置：壞掉的串流，同一個位元組讀兩次可能不一樣。
 - **`Error`**：`Read` 是資料來不了（不要了，或斷線），`NotSupported` 是播不了的檔案，`Malformed` 是壞掉的。出錯之後那個 demuxer 或 decoder 就不能再用。
 
 ## player 怎麼運作

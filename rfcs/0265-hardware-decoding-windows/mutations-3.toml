@@ -153,14 +153,6 @@ to = '''        let made = if let Some(picture) = TrackPicture::of(picture).filt
 # ---- A picture brought back from the GPU
 
 [[mutant]]
-name = "a picture that was read is read again"
-file = "crates/renderer/src/video_decoder.rs"
-from = '''
-        if let Some(samples) = self.samples.get() {'''
-to = '''
-        if let Some(samples) = self.samples.get().filter(|_| false) {'''
-
-[[mutant]]
 name = "the answer for another picture is taken"
 file = "crates/renderer/src/video_decoder.rs"
 from = '''
@@ -217,22 +209,6 @@ from = '''
         answer.recv_timeout(limit).ok().flatten()'''
 to = '''
         let _ = limit; answer.recv().ok().flatten()'''
-
-[[mutant]]
-name = "U is taken for V"
-file = "crates/renderer/src/video_decoder.rs"
-from = '''
-    let planes = [plane(picture.size)?, plane(chroma)?, plane(chroma)?];'''
-to = '''
-    let mut planes = [plane(picture.size)?, plane(chroma)?, plane(chroma)?]; planes.swap(1, 2);'''
-
-[[mutant]]
-name = "samples of a larger picture are taken"
-file = "crates/renderer/src/video_decoder.rs"
-from = '''
-    rest.is_empty().then_some(planes)'''
-to = '''
-    Some(planes)'''
 
 [[mutant]]
 name = "the samples go to no one"
@@ -420,3 +396,90 @@ from = '''
 to = '''
     + MAX_VIDEOS_WAITING_FOR_RENDERER * (HEADER_LEN + ToClient::MAX_WIRE_LEN);'''
 test = ["cargo", "test", "-q", "-p", "protocol", "--lib", "--", "frame_sink_channel"]
+
+[[mutant]]
+name = "what was copied keeps its picture"
+file = "crates/media/src/video_image.rs"
+from = '''
+let picture = self.picture().take()?;'''
+to = '''
+let picture = self.picture().clone()?;'''
+test = ["cargo", "test", "-q", "-p", "media", "--", "script", "video_image", "player_video"]
+
+[[mutant]]
+name = "a picture that the player has is copied for script"
+file = "crates/media/src/video_image.rs"
+from = '''
+Arc::strong_count(picture) == 1'''
+to = '''
+Arc::strong_count(picture) >= 1'''
+test = ["cargo", "test", "-q", "-p", "media", "--", "script", "video_image", "player_video"]
+
+[[mutant]]
+name = "script's pictures are never copied for the decoder"
+file = "crates/media/src/player/video_renderer.rs"
+from = '''
+
+        self.make_room();'''
+to = '''
+
+'''
+test = ["cargo", "test", "-q", "-p", "media", "--", "script", "video_image", "player_video"]
+
+[[mutant]]
+name = "script's pictures are never copied for the decoder, all the way"
+file = "crates/media/src/player/video_renderer.rs"
+from = '''
+
+        self.make_room();'''
+to = '''
+
+'''
+test = ["cargo", "test", "-q", "-p", "browser", "-p", "shell", "--test", "it", "--", "script_keeps_the_pictures"]
+
+[[mutant]]
+name = "script's pictures are copied at once"
+file = "crates/media/src/player/video_renderer.rs"
+from = '''
+saturating_sub(MOST_READY + 1)'''
+to = '''
+saturating_sub(MOST_READY + 4)'''
+test = ["cargo", "test", "-q", "-p", "media", "--", "script", "video_image", "player_video"]
+
+[[mutant]]
+name = "script may have all of a decoder's pictures"
+file = "crates/media/src/player/video_renderer.rs"
+from = '''
+saturating_sub(MOST_READY + 1)'''
+to = '''
+saturating_sub(0)'''
+test = ["cargo", "test", "-q", "-p", "media", "--", "script", "video_image", "player_video"]
+
+[[mutant]]
+name = "the newest of script's pictures are copied"
+file = "crates/media/src/player/video_renderer.rs"
+from = '''
+for image in kept.iter().take('''
+to = '''
+for image in kept.iter().rev().take('''
+test = ["cargo", "test", "-q", "-p", "media", "--", "script", "video_image", "player_video"]
+
+[[mutant]]
+name = "another thread that reads has nothing"
+file = "crates/renderer/src/video_decoder.rs"
+from = '''
+
+        let _turn = self.reads.lock().unwrap_or_else(PoisonError::into_inner);'''
+to = '''
+
+'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "--", "video_"]
+
+[[mutant]]
+name = "a picture on the GPU has no pixels for script"
+file = "crates/renderer/src/video_decoder.rs"
+from = '''
+Some(Vec::from(samples).into_boxed_slice())'''
+to = '''
+Some(Vec::from(samples).into_boxed_slice()).filter(|_| false)'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "--", "video_"]

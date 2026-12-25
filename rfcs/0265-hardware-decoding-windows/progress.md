@@ -19,7 +19,7 @@
 | 3b `<video>` 先試 GPU process 的解碼器，不行就換軟體的 | ✅ | 2026-12-25 |
 | 3c 向 GPU process 要一張回來，給 `drawImage` 這些用（`README.md` 的第 14 條） | ✅ | 2026-12-25 |
 | 3d 在顯示卡上播真的 `<video>`、量 | ✅ | 2026-12-25 |
-| 3e RFC 0264 的第 4 段進 `main` 後 rebase，由它的 `PictureOnGpu::copy` 去要那一張；文件和收尾的檢查 | | |
+| 3e RFC 0264 的第 4 段進 `main` 後 rebase，由它的 `PictureOnGpu::copy` 去要那一張；網頁留著很多張時影片不停住 | ✅ | 2026-12-25 |
 
 ## 驗收
 
@@ -75,9 +75,12 @@
 | 讀一張回來 | 每個樣本都對：畫面在 texture 裡的什麼位置、長寬是奇數、已經做成 image 的 | `cargo test -p viz --lib decoded` |
 | | 只讀得到自己的；一次一張，多的是壞訊息；讀的時候解碼器照樣解，那一張讀完才還；IO thread 不等 | `cargo test -p viz --lib video_decoders` |
 | | 畫面不在了、device 沒了、renderer 走了：都有回答或什麼都不留，GPU process 不結束 | 同上 |
-| | renderer 等到有回答；GPU process 沒了馬上知道，沒有回答最多等 10 秒，之後不再要；同一張只讀一次；大小說不通的不用 | `cargo test -p renderer --lib video_decoder` |
+| | renderer 等到有回答；GPU process 沒了馬上知道，沒有回答最多等 10 秒，之後不再要；好幾條 thread 同時要時排隊，每條都拿得到 | `cargo test -p renderer --lib video_decoder` |
 | | 真的兩個 process：做 image 之前和之後都讀，每個樣本都對 | `cargo test -p browser --test it video_decoder::` |
 | | 和其他隨機的事一起做（三部影片、三個 thread） | `cargo test -p shell --test it video_decoders::` |
+| script 畫影片 | 同一張只抄一次，大小說不通的不用；抄完那張圖片就不再拿著 GPU 上的畫面，畫面馬上還給解碼器 | `cargo test -p media --lib video_image`、`cargo test -p renderer --lib script_has_its_pixels` |
+| | 網頁每一張都留著，或拖到 16 個地方各留一張：影片照播，先抄最舊的，每張的像素都對；只留 3 張時一張都不先抄 | `cargo test -p media --test it script_may_keep` |
+| | 真的兩個 process：拖到 20 個地方，`drawImage`、`createPattern`、`willReadFrequently`、`createImageBitmap` 都是 GPU process 解的那一張 | `cargo test -p browser --test it script_keeps_the_pictures` |
 | 在顯示卡上 | `machopo` 自己播：畫面和 CPU 解的一樣，張數一樣，CPU 比較低；GPU process 沒了換軟體接著播 | 手動：`python3 scripts/bench.py video --window --files 影片.mp4`，和加上 `--on-cpu` 的比 |
 | 被攻破的一邊 | 兩個 fuzzer 也說讀一張的訊息 | `cargo test -p browser --test it fuzz`、`python3 scripts/test.py browser fuzz` |
 
@@ -304,3 +307,36 @@
 - **headless 停住的比較多**：最久 33.7 ms，沒有少掉畫面。視窗裡一次都沒有。headless 沒有螢幕的更新可以對，看起來是這個原因，沒有再查。
 - **播到一半結束 GPU process**（視窗裡，1080p，一次）：停了 0.25 秒，新的 GPU process 起來，renderer 改用軟體接著播到最後；之後的畫面和從頭就用 CPU 解的一樣。Browser 記得它走的時候在解碼，新的那個不解。
 - 看 trace 時看到、和這份無關的：GPU process 重開之後，Viz 回給 renderer 的訊息（畫面出現了、該畫下一張了）改成經過 Browser，不走直接的通道，因為每個 sink 重新登記時 renderer 的新通道還沒到（`viz` 的 `viz_main.rs`）。`main` 上就是這樣，多一次轉送，沒有改。
+
+### 3e：`drawImage` 向 GPU process 要那一張
+
+2026-12-25，同一台電腦：整份 rebase 到 `main` 的 `5684c6cc`（RFC 0264 四段都在裡面）；檢查做完之後又 rebase 到 `6184d841`，中間只有文件，程式沒有變。這張表裡的解碼器都是假的，沒有用到顯示卡的解碼；用到的在最後。
+
+| 跑了什麼 | 結果 |
+| --- | --- |
+| `cargo test --workspace` 的每個執行檔，三個同時（兩個 proc macro 的 crate 和 doc test 另外用 cargo 跑） | 10,206 個都過、7 個照設計跳過；另外的 38 個通過 |
+| `browser` 的 `script_keeps_the_pictures_…`，六個同時、各 5 次 | 30 次都過 |
+| mutation test：新的 9 條（在 `mutations-3.toml` 最後），和 renderer 這一側原本的 20 條 | 29 條都抓到，其中 4 條是測試卡到時限 |
+| `cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` | 都過 |
+| macOS arm64 和 Linux x86-64 的型別，在 Windows 上查的（`protocol`、`compositor`、`viz_platform`、`viz`、`media`，連測試） | 都過 |
+| `python3 scripts/test.py scenarios --window` | 126 個都過；pipe 和視窗像素的檢查都過 |
+| `python3 scripts/test.py wpt`，影片和 canvas 的六個目錄（`media-elements/`、`the-video-element/`、`video-rvfc`、`media-playback-quality`、`html/canvas/element/video`、`html/canvas/element/manual/imagebitmap`） | 161 個測試、618 個 subtest：第一次有一個和預期不一樣（下面），之後兩次都和預期一樣 |
+| `python3 scripts/test.py boundary`，再 `--explore 20` | 84 個都和預期一樣；20 個新的 seed 都過 |
+
+- fuzz 沒有再跑：GPU process 那一側和訊息都沒有改。
+- **從 `mutations-3.toml` 拿掉 3 條**：它們弄壞的程式（renderer 自己記著讀回來的那一張、分成三個 plane）沒有了，現在由 `media` 做，有 `video_image` 的測試。
+- **WPT 的 `resize-during-playback.html` 有一次沒過**：影片播完了才發中途的 `resize`。那一次旁邊有別的在編譯，又有二十幾個 GPU process 同時在結束，驅動停了約 2 秒，而影片只有 1.96 秒。【推論】影像的 thread 要等 Viz 空出一塊共用記憶體才交得出下一張（`compositor` 的 `SharedImages::create_video`），等的時候不會說大小變了；沒有聲音的影片時間照走，`ended` 就先到。只讓 CPU 滿載重現不了（3 次都過）。`main` 上就是這樣，和這一步無關，沒有改。
+
+**在顯示卡上**：`perf` profile 的 `machopo`，視窗裡，影片是 3d 的那兩部（900 張），從本機的 HTTP server 給。顯示卡解和 CPU 解各一次，一次播一部；每次之後看 Windows 的事件，沒有顯示卡的錯誤。
+
+| 影片 | 誰解 | 停在 4 個時間，畫到 canvas 再讀出來 | 拖到 30 個地方、各留一張圖案，最後才畫 | 邊播邊把每張畫到 canvas：畫到幾張 |
+| --- | --- | --- | --- | ---: |
+| 1080p60 | 顯示卡 | 和 CPU 解的每個像素一樣 | 30 張都不同，合起來的雜湊和 CPU 解的一樣；1.57 秒 | 891 |
+| 1080p60 | CPU | | 1.13 秒 | 898 |
+| 4K60 | 顯示卡 | 和 CPU 解的每個像素一樣 | 同上；3.72 秒 | 357 |
+| 4K60 | CPU | | 2.34 秒 | 302 |
+
+- **讀一張回來**（trace 裡的 `GpuVideoDecoders::Read`）：邊播邊畫時在 canvas 的 thread 上，1080p 中位數 3.2 ms、90% 3.5 ms、最多 28 ms（894 次）；4K 是 7.4、8.2、36 ms（360 次）。比單獨量的（1080p 5 到 6 ms、4K 15 到 21 ms）快，原因沒有查。
+- **網頁的 main thread 不等**：播的時候 `drawImage` 一次最多 0.1 ms，等的是 canvas 自己的 thread。
+- **留著 30 張圖案時**，影像的 thread 先抄了 26 張，影片沒有停住：30 張減掉可以留著的 3 張和正在顯示的 1 張。
+- 4K 兩種解法都畫不滿 900 張：canvas 在 CPU 上畫，3840 × 2160 的來不及。

@@ -87,7 +87,7 @@ impl GpuPicture {
             image: OnceLock::new(),
             held: Arc::new(held),
         };
-        VideoFrame::new(config, time, &info, VideoPixels::OnGpu(Box::new(picture)))
+        VideoFrame::new(config, time, &info, VideoPixels::OnGpu(Arc::new(picture)))
     }
 }
 
@@ -123,6 +123,9 @@ struct InProcess {
     look_every: Duration,
     // Nothing is done while it is held, and no decoder's state is locked.
     state: Mutex<ProcessState>,
+    /// Held by the thread that reads a picture, till it has it: the GPU process reads
+    /// one at a time.
+    reads: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -166,6 +169,7 @@ impl GpuVideoDecoders {
             channel: Box::new(channel),
             look_every,
             state: Mutex::default(),
+            reads: Mutex::default(),
         }))
     }
 
@@ -273,9 +277,11 @@ impl InProcess {
     /// The samples of `picture`, at the other end of channel `channel`, once they
     /// are here ([`HeldPicture::read`]).
     fn read(&self, channel: u64, picture: DecodedPictureId) -> Option<Bytes> {
+        let _turn = self.reads.lock().unwrap_or_else(PoisonError::into_inner);
         let (samples, answer) = bounded(1);
         {
             let mut state = self.state();
+            // Whoever asked for that has given up.
             if state.reading.is_some() {
                 return None;
             }
@@ -517,7 +523,7 @@ impl HeldPicture {
     /// for after that till it has answered.
     ///
     /// Waits, for a few milliseconds if all is well, and for whatever the GPU was
-    /// given before.
+    /// given before, and the other threads that read one.
     pub fn read(&self) -> Option<Bytes> {
         self.decoder.all.read(self.decoder.channel, self.id())
     }

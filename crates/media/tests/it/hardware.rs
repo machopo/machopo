@@ -8,6 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use gfx::Size;
 use media::{
     DecodedInfo, PictureOnGpu, Received, Sent, VideoConfig, VideoDecoder, VideoDecoderError,
     VideoDecoderFactory, VideoFrame, VideoPacket, VideoPixels, Wake,
@@ -60,6 +61,8 @@ struct State {
     may: Option<usize>,
     /// When those are shown that it decoded.
     decoded: Vec<Duration>,
+    /// And those that were copied.
+    copied: Vec<Duration>,
     /// How often it was reset.
     resets: usize,
     is_finished: bool,
@@ -70,6 +73,7 @@ struct State {
 /// A picture, for those who know what it is: what it was decoded from.
 pub(crate) struct Picture {
     pub(crate) data: Box<[u8]>,
+    time: Duration,
     shared: Arc<Shared>,
 }
 
@@ -169,6 +173,13 @@ impl Hardware {
         let made = self.made.lock().unwrap();
         let decoded = made.iter().map(|shared| shared.lock().decoded.clone());
         decoded.collect::<Vec<_>>().concat()
+    }
+
+    /// When those are shown whose pixels were copied, one after another.
+    pub(crate) fn copied(&self) -> Vec<Duration> {
+        let made = self.made.lock().unwrap();
+        let copied = made.iter().map(|shared| shared.lock().copied.clone());
+        copied.collect::<Vec<_>>().concat()
     }
 
     /// Waits until the last one has got as many packets as it takes at a time.
@@ -293,7 +304,7 @@ impl VideoDecoder for Decoder {
                 is_full_range: false,
             };
             let shared = self.shared.clone();
-            let pixels = VideoPixels::OnGpu(Box::new(Picture { data, shared }));
+            let pixels = VideoPixels::OnGpu(Arc::new(Picture { data, time, shared }));
             let frame = VideoFrame::new(config, time, &info, pixels);
             return Ok(Received::Picture(frame));
         }
@@ -331,11 +342,21 @@ impl Drop for Decoder {
     }
 }
 
-/// What it was decoded from isn't its pixels.
+/// What it was decoded from isn't its pixels: those are all of one gray ([`gray_of`]).
 impl PictureOnGpu for Picture {
     fn copy(&self) -> Option<Box<[u8]>> {
-        None
+        self.shared.change(|state| state.copied.push(self.time));
+        let Size { width, height } = self.shared.config.size;
+        let colors = 2 * width.div_ceil(2) * height.div_ceil(2);
+        let mut samples = vec![gray_of(self.time); (width * height) as usize];
+        samples.resize(samples.len() + colors as usize, 128);
+        Some(samples.into())
     }
+}
+
+/// How bright the picture is that is shown at `time`, from 16, which is black, on.
+pub(crate) fn gray_of(time: Duration) -> u8 {
+    16 + (time.as_millis() / 10 % 200) as u8
 }
 
 impl Drop for Picture {

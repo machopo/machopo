@@ -429,10 +429,43 @@ impl Drawn {
     }
 }
 
+/// Goes from each of the first 20 pictures to the next, and keeps something made of
+/// each, more than a decoder has pictures: a canvas that isn't on the page, or a pattern.
+/// Its title says in the end what colors those are, and an image made of the last.
+const KEPT: &str = r"<!DOCTYPE html>
+<style>body { margin: 0 } video { width: 200px }</style>
+<video src=/grays></video><script>
+const v = document.querySelector('video');
+const context = settings => document.createElement('canvas').getContext('2d', settings);
+v.onloadeddata = async () => {
+  const kept = [];
+  for (let at = 0; at < 20; at++) {
+    v.currentTime = (at + 0.5) / 24;
+    await new Promise(done => v.onseeked = done);
+    const canvas = context({ willReadFrequently: at % 4 == 3 });
+    if (at % 2) canvas.fillStyle = canvas.createPattern(v, 'repeat');
+    else canvas.drawImage(v, 0, 0);
+    kept.push(canvas);
+  }
+  const image = context();
+  image.drawImage(await createImageBitmap(v), 0, 0);
+  const colors = kept.map((canvas, at) => {
+    if (at % 2) canvas.fillRect(0, 0, 100, 100);
+    return canvas;
+  }).concat(image).map(canvas => canvas.getImageData(50, 50, 1, 1).data.join());
+  document.title = `${colors.length} of ${[...new Set(colors)].join(' ')}`;
+};
+</script>";
+
 fn grays() -> net::test_server::TestServer {
+    grays_on(GRAYS)
+}
+
+/// The video, and a page that has it.
+fn grays_on(page: &'static str) -> net::test_server::TestServer {
     let file = include_bytes!("../../../media/tests/data/grays.mp4");
     server(&[
-        ("/", Route::ok("text/html", GRAYS)),
+        ("/", Route::ok("text/html", page)),
         ("/grays", Route::ok("video/mp4", file)),
     ])
 }
@@ -465,6 +498,19 @@ fn a_video_outlives_the_gpu_process_that_decodes_it() {
         title == "ended" && is_gray(23, pixel)
     });
     assert!(!drawn.tab.is_crashed());
+    drawn.tab.shutdown();
+}
+
+/// Script has the pictures that only the GPU process has, and may keep as many as it
+/// likes: the video goes on, and all of them are there when they are drawn.
+#[test]
+fn script_keeps_the_pictures_that_the_gpu_process_decodes() {
+    let server = grays_on(KEPT);
+    let mut drawn = Drawn::new("viz that sees white");
+    drawn.tab.navigate(server.url("/"));
+    drawn.until("all are drawn", |title, _| title.contains(" of "));
+    assert_eq!(drawn.title, "21 of 255,255,255,255");
+    assert_eq!(drawn.decodes.first(), Some(&true));
     drawn.tab.shutdown();
 }
 

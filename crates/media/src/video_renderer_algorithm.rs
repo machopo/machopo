@@ -573,7 +573,7 @@ mod tests {
             matrix: 2,
             is_full_range: false,
         };
-        let pixels = VideoPixels::OnGpu(Box::new(Nowhere));
+        let pixels = VideoPixels::OnGpu(Arc::new(Nowhere));
         VideoFrame::new(&config(), at(number), &info, pixels)
     }
 
