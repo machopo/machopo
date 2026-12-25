@@ -18,11 +18,14 @@ pub(crate) enum TrackKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CodedFrame {
     pub(crate) data: Box<[u8]>,
-    /// When it is played, and when it is decoded.
+    /// When what is played of it is, and when it is decoded.
     pub(crate) pts: i64,
     pub(crate) dts: i64,
-    /// How long it is played: at least 0.
+    /// How long that is: at least 0.
     pub(crate) duration: i64,
+    /// Of sound: how long what isn't played is, at its start and at its end.
+    pub(crate) skip_start: i64,
+    pub(crate) skip_end: i64,
     /// A decoder can start with it.
     pub(crate) is_key: bool,
 }

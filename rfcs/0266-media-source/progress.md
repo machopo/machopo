@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | 1a `media`：player 不直接認得檔案的位元組；資料還沒有時收工，有了再被叫回來 | ✅ | 2026-12-25 |
 | 1b `media`：推進來的 MP4，切在哪裡都接得下去 | ✅ | 2026-12-25 |
-| 1c `media`：一條軌的資料放在記憶體裡：插入、蓋掉、`remove()`、`buffered`、照規範算時間 | | |
+| 1c `media`：一條軌的資料放在記憶體裡：插入、蓋掉、`remove()`、`buffered`、照規範算時間 | ✅ | 2026-12-25 |
 | 1d `media`：player 播推進來的：缺口、拖曳、`endOfStream()`、之後又有資料 | | |
 | 1e `MediaSource`、`SourceBuffer`、`SourceBufferList`、object URL、事件；接上元素 | | |
 | 1f WPT、情境、`about:demo`、整段的檢查 | | |
@@ -26,6 +26,8 @@
 | 1b | 分段的 MP4 切成 1、2、7、100、1,000 個位元組或整份給，結果都一樣，也和開檔案的一樣；一張到齊了就出來，不要的不留著 | `cargo test -p media --lib mp4_stream_parser`；`cargo test -p media --lib stream_parser` |
 | | 不是 MP4、不支援的、寫錯的當場說；任意弄壞的不會 panic | `cargo test -p media --lib -- what_is_not_as_it_should_be what_is_broken` |
 | | 還沒有聲音就知道取樣率和聲道數（AAC 的 SBR、PS，MP3）；H.264 從哪一張解得起 | `cargo test -p media --lib -- aac mp3_is whether_a_decoder_can_start`；`cargo test -p media --test it one_channel` |
+| 1c | 時間照 `timestampOffset`、`sequence`、append window 算；缺口之後要從 key 開始；聲音剪在 window 的邊上，剪掉的那一點留給解碼器 | `cargo test -p media --lib frame_processor` |
+| | 新的蓋掉舊的、`remove()`、靠它解的一起拿掉；正在讀的被換掉時從新的 key 重新拿，播過的標成不顯示；隨機的操作和一個簡單的對照版一樣 | `cargo test -p media --lib source_buffer_stream` |
 
 ## 做過的檢查
 
@@ -41,3 +43,11 @@
 - `cargo test -p media`：單元 133 個、整合 397 個都過；`clippy` 和 `sanity.py` 都過。整合測試有一個在 1b 的 commit 裡是失敗的（`a_decoder_of_something_else_says_so`：它要一聲道的 MP3 說成兩聲道時是錯誤，這正是 1b 改掉的；改了之後沒有再跑整套），下一個 commit 才改用三聲道。
 - mutation test 79 個都抓到。第一輪漏了 10 個：三個是把不要的位元組白留著，五個是測試檔案裡沒有的情況（跨過兩個盒子的樣本、空的樣本、聲音說自己不是 key、先空一段的 edit list、說自己在檔案哪裡的 fragment），都補了測試；兩個的測試在另一個 binary，那一輪沒有跑到。
 - Chromium 的 MSE 不收 MP4 裡的 MP3，這裡收：沒有 `audio/mpeg` 時 hls.js 就是這樣包的。
+
+**1c**：
+
+- `cargo test -p media`：單元 160 個、整合 397 個都過；`clippy`（`media`、`renderer`）和 `sanity.py` 都過。
+- 和對照版比的隨機測試（300 輪，每輪 60 個操作）找到一個規範沒管到的情況：新的 key 落在舊的一組中間時，舊的那組裡先解、但更晚才播的會留下來，兩組的時間交錯。照 Chromium，舊的那組從新的起點之後全部截斷。
+- mutation test 111 個都抓到（一個是卡住到時限）。第一輪漏了 18 個：多數補了測試；四個是照現在的排法到不了的分支，拿掉了；一個是真的漏洞：拖曳之後正在讀的那組被截短，會卡在那裡，不去看後來蓋住目標時間的那組。
+- `sequence` 和 append window 本來排在第 2 段，和 `segments` 是同一個演算法，一起寫了；第 2 段剩下網頁看得到的部分和 WPT。
+- 量測：聲音滿 12 MiB（14 分鐘、4 萬張）時，插入一張 0.5 µs、讀一張 0.15 µs；`buffered` 全部算一次 0.8 ms，所以算好留著，有變才重算。

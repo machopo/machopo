@@ -47,6 +47,11 @@ mod ffmpeg_audio_decoder;
 mod ffmpeg_video_decoder;
 mod fields;
 mod file_cache;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "what plays it comes with the next steps")
+)]
+mod frame_processor;
 mod h264;
 mod id3;
 mod media_threads;
@@ -68,6 +73,11 @@ mod opus;
 mod packet_times;
 mod places;
 mod player;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "what plays it comes with the next steps")
+)]
+mod source_buffer_stream;
 mod stream_parser;
 mod symphonia_decoder;
 mod symphonia_demuxer;

@@ -243,6 +243,8 @@ impl Fragmented {
             pts,
             dts: track.time(dts),
             duration: end.saturating_sub(pts),
+            skip_start: 0,
+            skip_end: 0,
             is_key,
         })
     }
@@ -474,6 +476,8 @@ mod tests {
                             pts: at(sounds - early),
                             dts: at(sounds),
                             duration: at(sounds - early + 1) - at(sounds - early),
+                            skip_start: 0,
+                            skip_end: 0,
                             is_key: true,
                         };
                         assert!(frame == expected, "{name}, sound {sounds}");
@@ -486,6 +490,8 @@ mod tests {
                             pts: packet.time.unwrap().as_micros() as i64,
                             dts: time(pictures, 24),
                             duration: packet.duration.as_micros() as i64,
+                            skip_start: 0,
+                            skip_end: 0,
                             is_key: packet.is_key,
                         };
                         assert!(frame == expected, "{name}, picture {pictures}");
