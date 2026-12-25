@@ -26,7 +26,7 @@
 mod direct;
 
 use std::fs::File;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use base::AtomicSequenceNumber;
@@ -44,9 +44,7 @@ use crate::core::getter::part;
 use crate::core::pipe::{Incoming, Outgoing, ReadReport};
 use crate::core::region::{Given, Memory, Pool, Rings, Table, class_len};
 pub use crate::core::region::{LargeRegions, Limits};
-use crate::data_pipe::{
-    self, Consumer, Read, ReadObserver, RingEnded, RingProducer, TryWriteError,
-};
+use crate::data_pipe::{self, Consumer, Read, ReadObserver, RingProducer, TryWriteError};
 use crate::getter::{Getter, Pull, ReadError};
 use crate::relay_bytes::{Pended, Pender};
 use crate::shared_buffer::{self, Mapped, Owner, Relayed, Writer};
@@ -1449,8 +1447,8 @@ struct Reporter<P: Platform> {
     inner: Arc<Inner<P>>,
     pipe: u32,
     report: ReadReport,
-    /// A pull's, whose ring is this end's.
-    pulled: bool,
+    /// A pull's, whose ring is this end's: what it has [`Pulled::told`] by.
+    pulled: Option<Arc<AtomicBool>>,
 }
 
 impl<P: Platform> ReadObserver for Reporter<P> {
@@ -1474,10 +1472,10 @@ impl<P: Platform> Drop for Reporter<P> {
         let _ = self
             .inner
             .control(&Control::PipeClosed { pipe: self.pipe }, Vec::new());
-        // Nothing reads a pull's ring now (the consumer said so before
-        // this goes): the IO thread lets it go, if the peer ended the
-        // pipe. After the close, so the peer hears of that first.
-        if self.pulled {
+        // Nothing reads a pull's ring now: the IO thread lets it go, if
+        // the peer ended the pipe.
+        if let Some(told) = &self.pulled {
+            told.store(true, Ordering::Release);
             self.inner.sender.wake();
         }
     }
@@ -1489,10 +1487,22 @@ impl<P: Platform> Drop for Reporter<P> {
 struct Piped {
     producer: RingProducer,
     ring: u32,
-    /// A pull's: how many more bytes the peer may write of what was
-    /// asked. A peer that writes past them isn't ours: whoever reads a
-    /// pull reads no more than it asked, however long the peer goes on.
-    left: Option<u64>,
+    pulled: Option<Pulled>,
+}
+
+/// What is kept for a pull, whose ring is this end's, besides.
+struct Pulled {
+    /// How many more bytes the peer may write of what was asked. A peer
+    /// that writes past them isn't ours: whoever reads a pull reads no more
+    /// than it asked, however long the peer goes on.
+    left: u64,
+    /// Whether its reader let it go and the peer was told: the peer takes
+    /// the ring for the pull's until then, so it isn't named again before.
+    /// That the reader has gone isn't enough, as it goes first, on whatever
+    /// thread it is.
+    // Counted, as the reader and the IO thread each let go of it when they
+    // are done, in either order.
+    told: Arc<AtomicBool>,
 }
 
 /// A message for the layer above, on the IO thread.
@@ -1782,9 +1792,9 @@ fn host_gone<P: Platform>(joined: &[(u32, Weak<Coming<P>>)]) {
 struct Reading {
     /// Where their bytes go.
     incoming: Incoming<Piped>,
-    /// The rings of pulls the peer ended whose readers may still read:
-    /// free again once they are gone too.
-    draining: Vec<(u32, RingEnded)>,
+    /// The rings of pulls the peer ended whose readers may still read, and
+    /// [`Pulled::told`]: free again once it is so.
+    draining: Vec<(u32, Arc<AtomicBool>)>,
 }
 
 /// A lane the peer writes in, at the end that makes its regions.
@@ -2258,8 +2268,8 @@ impl<P: Platform> Endpoint<P> {
             return;
         }
         let mut out = None;
-        reading.draining.retain(|(ring, ended)| {
-            if !ended.is_closed() {
+        reading.draining.retain(|(ring, told)| {
+            if !told.load(Ordering::Acquire) {
                 return true;
             }
             let out = out.get_or_insert_with(|| inner.out());
@@ -2805,14 +2815,14 @@ fn control<P: Platform>(
                 Piped {
                     producer,
                     ring,
-                    left: None,
+                    pulled: None,
                 },
             )?;
             consumer.observe(Box::new(Reporter {
                 inner: inner.clone(),
                 pipe,
                 report: ReadReport::new(capacity),
-                pulled: false,
+                pulled: None,
             }));
             arrived.push((pipe, consumer));
             Ok(())
@@ -2823,8 +2833,9 @@ fn control<P: Platform>(
             let Some(piped) = incoming.get(pipe)? else {
                 return Ok(());
             };
-            if let Some(left) = &mut piped.left {
-                *left = left
+            if let Some(pulled) = &mut piped.pulled {
+                pulled.left = pulled
+                    .left
                     .checked_sub(u64::from(count))
                     .ok_or(BadMessage::PipeOverrun { pipe })?;
             }
@@ -2855,9 +2866,13 @@ fn control<P: Platform>(
             // peer writes no more there now. Given back at the end of the
             // turn if nothing does (`drain_pulls`).
             if inner.config.may_attach
-                && let Some(Piped { producer, ring, .. }) = ended
+                && let Some(Piped {
+                    ring,
+                    pulled: Some(Pulled { told, .. }),
+                    ..
+                }) = ended
             {
-                reading.draining.push((ring, producer.end()));
+                reading.draining.push((ring, told));
             }
             Ok(())
         }
@@ -3046,12 +3061,16 @@ impl<P: Platform> Pull for Inner<P> {
         }
         out.next_pull = after;
         let (producer, mut consumer) = data_pipe::ring(memory);
+        let told = Arc::new(AtomicBool::new(false));
         out.pulls.push((
             pipe,
             Piped {
                 producer,
                 ring,
-                left: Some(len),
+                pulled: Some(Pulled {
+                    left: len,
+                    told: told.clone(),
+                }),
             },
         ));
         drop(guard);
@@ -3059,7 +3078,7 @@ impl<P: Platform> Pull for Inner<P> {
             inner: self,
             pipe,
             report: ReadReport::new(capacity),
-            pulled: true,
+            pulled: Some(told),
         }));
         consumer.set_expected_len(len);
         Ok(consumer)

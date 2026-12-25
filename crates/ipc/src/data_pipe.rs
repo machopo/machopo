@@ -378,27 +378,6 @@ impl RingProducer {
     pub(crate) fn is_closed(&self) -> bool {
         self.ring.lock().consumer_closed
     }
-
-    /// The peer wrote all it will: the consumer reads what is left, then
-    /// [`Read::Done`]. What is kept tells when the consumer is gone too,
-    /// after which nothing reads the ring.
-    pub(crate) fn end(self) -> RingEnded {
-        let ring = self.ring.clone();
-        drop(self);
-        RingEnded { ring }
-    }
-}
-
-/// A ring whose producer ended, while its consumer may still read.
-pub(crate) struct RingEnded {
-    ring: Arc<Ring>,
-}
-
-impl RingEnded {
-    /// The consumer is gone: nothing reads the ring.
-    pub(crate) fn is_closed(&self) -> bool {
-        self.ring.lock().consumer_closed
-    }
 }
 
 impl Drop for RingProducer {

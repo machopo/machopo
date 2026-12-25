@@ -310,6 +310,36 @@ fn a_reader_that_goes_stops_the_pull_and_its_ring_is_the_next_pulls() {
     assert_eq!((host.gone, child.gone), (None, None));
 }
 
+/// A pull's ring is free once its reader went and the child ended the pull. The host's IO
+/// thread may look just as the reader goes, on another thread: the child has heard of the
+/// close by the time it hears of the ring again.
+#[test]
+fn a_ring_is_let_go_after_the_child_heard_that_its_reader_went() {
+    let mut config = config(true);
+    // Each ring is let go as soon as it is free.
+    config.pulled_ring_spare = 0;
+    let (host, child) = local::pair(None);
+    let mut host = End::new(host, config);
+    let mut child = End::new(child, self::config(false));
+    let getter = upload(&mut host, &mut child, pattern(64, 2));
+    std::thread::scope(|scope| {
+        let (readers, gone) = std::sync::mpsc::channel::<Consumer>();
+        scope.spawn(move || gone.into_iter().for_each(drop));
+        // Few under Miri, which takes a while for each.
+        for _ in 0..if cfg!(miri) { 5 } else { 500 } {
+            let reader = getter.read(0, getter.len()).unwrap();
+            settle(&mut host, &mut child);
+            readers.send(reader).unwrap();
+            while host.link.pulled_rings() != (0, 0) {
+                host.woken.store(true, Ordering::SeqCst);
+                host.turn();
+            }
+            settle(&mut host, &mut child);
+            assert_eq!((host.gone, child.gone), (None, None));
+        }
+    });
+}
+
 #[test]
 fn pulls_at_once_each_have_a_ring_up_to_the_limit_and_free_ones_are_kept_up_to_the_spare() {
     let (mut host, mut child) = ends();
