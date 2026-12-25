@@ -1155,6 +1155,7 @@ mod tests {
         /// The frame that is to be read next.
         fn next(&self) -> Option<u64> {
             let ranges = self.ranges();
+            let mut after = None;
             if let Some((last, _)) = self.read.last()
                 && let Some((_, group, _)) = self.frames.iter().find(|(one, ..)| one == last)
             {
@@ -1165,7 +1166,11 @@ mod tests {
                 }
                 let range = ranges.iter().find(|range| range.contains(group)).unwrap();
                 let at = range.iter().position(|one| one == group).unwrap();
-                return range.get(at + 1).copied();
+                if let Some(next) = range.get(at + 1) {
+                    return Some(*next);
+                }
+                // Where it was sent may be in another range by now.
+                after = Some(self.key(*group));
             }
             let time = self.read.iter().map(|(_, pts)| *pts).max();
             let time = self.time.max(time.unwrap_or(0));
@@ -1176,7 +1181,10 @@ mod tests {
             };
             let (_, range) = ranges.iter().enumerate().find(is_there)?;
             let before = range.iter().rev().find(|group| self.key(**group) <= time);
-            Some(*before.unwrap_or(&range[0]))
+            let next = *before.unwrap_or(&range[0]);
+            after
+                .is_none_or(|after| self.key(next) > after)
+                .then_some(next)
         }
     }
 
