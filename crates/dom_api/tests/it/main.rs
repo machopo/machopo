@@ -1849,6 +1849,7 @@ pub fn erase(object: ObjectRef<'_>) -> elise::Gc<'_, elise::Erased> {
         ObjectRef::PermissionsPolicy(policy) => policy.erase(),
         ObjectRef::MediaError(error) => error.erase(),
         ObjectRef::TimeRanges(ranges) => ranges.erase(),
+        ObjectRef::VideoPlaybackQuality(quality) => quality.erase(),
         ObjectRef::CssStyleDeclaration(declaration) => declaration.erase(),
         ObjectRef::MutationObserver(observer) => observer.erase(),
         ObjectRef::MutationRecord(record) => record.erase(),

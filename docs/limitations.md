@@ -246,7 +246,8 @@
 
 - `<audio>` 只播 MP3、WAV、FLAC、Ogg（裡面是 Vorbis、Opus 或 FLAC）、MP4（裡面是 AAC、MP3、Opus 或 FLAC）、WebM（裡面是 Opus 或 Vorbis）和 AAC（ADTS，`.aac`），其他的檔案當成載入失敗（`MEDIA_ERR_SRC_NOT_SUPPORTED`）。`<track>` 是沒有行為的 `HTMLElement`。
 - `<video>` 的影像只播 MP4 裡的 H.264 和 VP9，和 WebM 裡的 VP9，都要是 8 bit、4:2:0 的（VP8、AV1、HEVC 播不了），最大 4096 × 2304 個像素、一邊最多 8192；影像播不了的檔案整個當成載入失敗，不會只播聲音。只有聲音的檔案和 `<audio>` 播一樣的那些。下面 `<audio>` 的限制，`<video>` 也有。
-- `<video>` 沒有子母畫面和 `getVideoPlaybackQuality()`。
+- `<video>` 沒有子母畫面。
+- `getVideoPlaybackQuality()` 的 `corruptedVideoFrames`（已經不建議用的）一直是 0。
 - `drawImage()`、`createPattern()`、`createImageBitmap()` 拿 `<video>` 的畫面時：
   - 影片看不到、也超過 10 秒沒有人拿，解碼器就放掉了。之後第一次拿到的是停下來時的那一張，再拿才是新的（Chrome 也這樣）。
   - 在 CPU 上轉成 RGBA，畫在哪條 thread 就在哪條做，1080p 一張約 3 ms；Chrome 用 GPU 的 canvas 時在 GPU 上轉。同一張畫幾次只轉一次。

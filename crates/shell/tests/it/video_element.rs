@@ -316,3 +316,31 @@ fn script_is_told_of_the_pictures_of_a_video() {
     let told = headless::run_testharness(&page, Duration::from_secs(30), Default::default());
     assert_eq!(told.unwrap(), "true,true,4,true,true");
 }
+
+/// There are more of them than the screen has frames, and Viz says which it has shown.
+#[test]
+fn how_many_pictures_nobody_has_seen() {
+    let video = Path::new(env!("CARGO_MANIFEST_DIR")).join("../media/tests/data/pictures.mp4");
+    let video = net::file_url(&video.canonicalize().unwrap()).unwrap();
+    let page = page(
+        "quality",
+        &format!(
+            "<video muted></video>
+             <script>
+               const video = document.querySelector('video');
+               video.onended = () => {{
+                 const {{ totalVideoFrames: total, droppedVideoFrames: dropped }} =
+                   video.getVideoPlaybackQuality();
+                 testRunner.reportHarnessResults(
+                   total <= 48 && 0 < dropped && dropped < total ? 'right' : `${{dropped}} of ${{total}}`);
+               }};
+               video.src = '{video}';
+               // 96 a second.
+               video.playbackRate = 4;
+               video.play();
+             </script>"
+        ),
+    );
+    let quality = headless::run_testharness(&page, Duration::from_secs(30), Default::default());
+    assert_eq!(quality.unwrap(), "right");
+}

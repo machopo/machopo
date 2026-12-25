@@ -101,6 +101,16 @@ pub trait MediaPlayer {
     /// made, the one that is seen as that is, the same for all who ask. None if there
     /// is none, or if it isn't known yet which that is.
     fn picture(&self) -> Option<VideoPicture>;
+    /// How many pictures there were to be seen until now.
+    fn quality(&self) -> PlaybackQuality;
+}
+
+/// How many pictures of a `<video>` there were to be seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PlaybackQuality {
+    pub total: u32,
+    /// Those of them that nobody has seen.
+    pub dropped: u32,
 }
 
 /// A picture of a `<video>`, as script has it.
@@ -473,6 +483,14 @@ type TimeRange = (f64, f64);
 #[derive(GcObject)]
 pub struct TimeRanges {
     ranges: External<Box<[TimeRange]>>,
+    wrapper: JsEdge,
+}
+
+/// `VideoPlaybackQuality`, as it was when asked for.
+#[derive(GcObject)]
+pub struct VideoPlaybackQuality {
+    created: Cell<f64>,
+    quality: External<PlaybackQuality>,
     wrapper: JsEdge,
 }
 
@@ -1431,6 +1449,40 @@ impl<'gc> Cx<'_, 'gc> {
 
     pub(crate) fn time_ranges_wrapper_edge(&self, ranges: Gc<'gc, TimeRanges>) -> &'gc JsEdge {
         &ranges.into_ref().wrapper
+    }
+
+    /// `getVideoPlaybackQuality()` of `element`, a `<video>`, `created` milliseconds after
+    /// its window's time origin.
+    pub fn new_playback_quality(
+        &self,
+        element: NodeRef<'gc>,
+        created: f64,
+    ) -> Gc<'gc, VideoPlaybackQuality> {
+        let quality = self.read_media(element, |state| Some(state.player.as_ref()?.quality()));
+        self.gc.alloc_in(
+            &sites::OTHER,
+            VideoPlaybackQualityInit {
+                created: Cell::new(created),
+                quality: External::new(quality.unwrap_or_default()),
+                wrapper: (),
+            },
+        )
+    }
+
+    /// When it was created, and what it is.
+    pub fn playback_quality(
+        &self,
+        quality: Gc<'gc, VideoPlaybackQuality>,
+    ) -> (f64, PlaybackQuality) {
+        let quality = quality.into_ref();
+        (quality.created.get(), *quality.quality.get())
+    }
+
+    pub(crate) fn playback_quality_wrapper_edge(
+        &self,
+        quality: Gc<'gc, VideoPlaybackQuality>,
+    ) -> &'gc JsEdge {
+        &quality.into_ref().wrapper
     }
 }
 

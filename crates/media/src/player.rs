@@ -425,6 +425,14 @@ impl Player {
         }
         picture
     }
+
+    /// How many pictures there were until now, and how many of them the screen has left
+    /// out while it showed them.
+    pub fn quality(&self) -> crate::PlaybackQuality {
+        let state = self.0.lock();
+        let video = state.video.as_ref();
+        video.map_or_else(Default::default, |video| video.pictures.quality())
+    }
 }
 
 /// What a player has for somebody who asks for its picture.

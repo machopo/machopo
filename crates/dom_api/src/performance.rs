@@ -41,7 +41,7 @@ pub(crate) fn worker_performance<'gc>(
 
 /// HR-Time's "current high resolution time" of `context`: the time since
 /// its time origin, coarsened.
-fn context_now<'gc>(cx: &ApiCx<'_, 'gc>, context: Gc<'gc, ExecutionContext>) -> f64 {
+pub(crate) fn context_now<'gc>(cx: &ApiCx<'_, 'gc>, context: Gc<'gc, ExecutionContext>) -> f64 {
     crate::time_clamper::coarsen_in(cx, context, cx.now_in(Some(context)))
 }
 

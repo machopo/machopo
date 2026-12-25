@@ -571,6 +571,9 @@ impl dom::MediaPlayer for Still {
     fn picture(&self) -> Option<dom::VideoPicture> {
         None
     }
+    fn quality(&self) -> dom::PlaybackQuality {
+        Default::default()
+    }
 }
 
 /// The page's `<video>` with a `src` is told that its pictures are of `size`.

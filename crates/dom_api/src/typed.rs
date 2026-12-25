@@ -8357,6 +8357,20 @@ impl ObjectType for dom::TimeRanges {
     }
 }
 
+impl ObjectType for dom::VideoPlaybackQuality {
+    type Ref<'gc> = Gc<'gc, dom::VideoPlaybackQuality>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::VideoPlaybackQuality>(cx)
+            .expect("the front end's checks: `this` is a VideoPlaybackQuality")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::VideoPlaybackQuality(object)
+    }
+}
+
 impl ObjectType for dom::CssStyleDeclaration {
     type Ref<'gc> = Gc<'gc, dom::CssStyleDeclaration>;
 
@@ -11053,6 +11067,9 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         }
         ObjectRef::MediaError(_) => const { crate::declare::interface_index("MediaError") },
         ObjectRef::TimeRanges(_) => const { crate::declare::interface_index("TimeRanges") },
+        ObjectRef::VideoPlaybackQuality(_) => {
+            const { crate::declare::interface_index("VideoPlaybackQuality") }
+        }
         ObjectRef::NamedNodeMap(_) => const { crate::declare::interface_index("NamedNodeMap") },
         ObjectRef::DomParser(_) => const { crate::declare::interface_index("DOMParser") },
         ObjectRef::XmlSerializer(_) => const { crate::declare::interface_index("XMLSerializer") },

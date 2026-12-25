@@ -24,7 +24,7 @@ player.pause();                                            // 丟掉 player 就�
 | --- | --- | --- |
 | `DataSource` | 給檔案裡任何位置的位元組，還沒來就等；`available` 說從一個位置起不用等的到哪裡；`can_jump` 說能不能直接讀別的地方，不用先等前面的全部（`Jumps`：能、不能、試了才知道）；`kept_from` 說不知道多長的檔案開頭丟到哪裡了；`set_byte_rate` 是 player 告訴它播一秒平均要讀多少（在播、或 `Preload::Auto` 時才說）；`interrupt` 讓等著的人先放手，去做別的；`abort` 是不要了 | `Download`（下面） |
 | `AudioSinkFactory`、`AudioSink` | 出聲音：播、暫停、清掉、音量 | `renderer` 的 `AudioOutput`、`AudioStream` |
-| `VideoSinkFactory`、`VideoSink`（`VideoOutput`） | 出畫面：`show` 說現在是哪一張、接下來各在什麼時間，每次都換掉之前說的全部；空的是留在現在這一張。它說畫面不見了（`VideoEvent::Lost`）時會重說一次。在不在螢幕上由它說（`VideoEvent::Visible`），沒說過就是不在 | `renderer` 的 `VideoOutput`、`Pictures` |
+| `VideoSinkFactory`、`VideoSink`（`VideoOutput`） | 出畫面：`show` 說現在是哪一張、接下來各在什麼時間，每次都換掉之前說的全部；空的是留在現在這一張。它說畫面不見了（`VideoEvent::Lost`）時會重說一次。在不在螢幕上由它說（`VideoEvent::Visible`），沒說過就是不在；哪一張上了螢幕也是（`VideoEvent::Shown`） | `renderer` 的 `VideoOutput`、`Pictures` |
 | `VideoDecoderFactory`（也在 `VideoOutput` 裡，可以沒有） | 先試的解碼器，例如顯示卡的；建不出來、中途不行了就用這個 process 裡的 | 還只有測試的（`tests/it/hardware.rs`） |
 | `PlayerClient` | 聽 player 說發生了什麼：長度、`Ready`（`readyState` 的後四級）、播完、錯誤。每件事都帶著那之前 `seek` 過幾次：和元素自己數的不一樣，就是跳之前的事 | 元素的那一邊。呼叫時 player 的鎖還拿著，所以不能回頭呼叫 player，排一個 task 就好 |
 
@@ -120,6 +120,7 @@ decoder.finish();                                          // 沒有下一包了
 - **一張畫面從它的時間起就是現在這一張**，到下一張的時間為止。第一張晚一點才開始的，之前也顯示它。
 - **每一張有自己的號碼**（`VideoFrame::number`，從 1 起、跟著解出來的順序）：同一個時刻的兩張只有後面的會出現，算一張。循環時畫面的時間一直往上加，在檔案的什麼時間要問 `Player::picture`（`SeenPicture::time`）：下一輪的第一張還沒來時，現在這一張算在它自己那一輪。
 - **`Ready::Current` 以上要等現在這一張解好**，開始走之前還要接下來 200 ms 內的。走了之後聲音不等影像：來不及的照樣顯示，除非更新的一張也到時間了；該顯示的還沒解好時，沒有別張用到的先不解（`is_skipping`），排回 2 張為止；後面的 key frame 時間到了還沒追上，就清空解碼器從它接。
+- **有幾張沒有人看到**（`Player::quality`）：sink 說哪一張上了螢幕（`VideoEvent::Shown`，照號碼），兩次之間跳過的就是；解碼器太慢而不解的也算。跳了、停止循環、不在螢幕上的時候，前後兩張不相連，中間的不算漏。
 - **能走到哪裡**看兩條軌裡讀得比較少的那一條（`State::there`）：影像還沒讀到的地方，聲音先不交給輸出。只有讀完的那一條不算。
 - **兩條軌的封包由 `TrackReader` 一起讀**：兩條都有 2 秒了才停。影像的放進佇列；聲音已經夠了、影像還不夠時，讀到的聲音先留著不解。一共最多 150 MiB，超過就當檔案到這裡為止（Chromium 也是）。
 - **跳了之後，那裡的那一張解好之前，原本的畫面留著**。解碼器要由它的 thread 清空，在那之前它給的都不要；中間沒有別張用到的不解。

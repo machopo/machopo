@@ -216,6 +216,11 @@ impl Screen {
         self.tell(VideoEvent::Visible(is_seen));
     }
 
+    /// It has shown the one with this number.
+    pub(crate) fn has_shown(&self, number: u32) {
+        self.tell(VideoEvent::Shown(number));
+    }
+
     fn tell(&self, event: VideoEvent) {
         let source = self.state.lock().unwrap().source.clone();
         source.unwrap().event(event);

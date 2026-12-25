@@ -102,6 +102,7 @@ pub use video_decoder::{
     Received, Sent, VideoDecoder, VideoDecoderError, VideoDecoderFactory, Wake,
 };
 pub use video_frame::{DecodedInfo, VideoFrame, VideoPixels};
+pub use video_renderer_algorithm::PlaybackQuality;
 pub use video_sink::{VideoEvent, VideoOutput, VideoSink, VideoSinkFactory, VideoSource};
 
 /// Why a file can't be played, or no further.

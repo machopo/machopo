@@ -21,7 +21,10 @@ use std::time::{Duration, Instant};
 
 use base::budget::Budget;
 use compositor::{SharedImages, VideoMemory};
-use dom::{MediaFailure, MediaPlayerEvent, MediaPreload, MediaReadyState, NodeId, VideoPicture};
+use dom::{
+    MediaFailure, MediaPlayerEvent, MediaPreload, MediaReadyState, NodeId, PlaybackQuality,
+    VideoPicture,
+};
 use ipc::TimeTicks;
 use ipc::data_pipe::Consumer;
 use media::{
@@ -753,6 +756,13 @@ impl dom::MediaPlayer for Handle {
             .is_some_and(|started| started.download.take_progress())
     }
 
+    fn quality(&self) -> PlaybackQuality {
+        let started = self.player.started.borrow();
+        let quality = started.as_ref().map(|started| started.player.quality());
+        let media::PlaybackQuality { total, dropped } = quality.unwrap_or_default();
+        PlaybackQuality { total, dropped }
+    }
+
     fn picture(&self) -> Option<VideoPicture> {
         let mut kept = self.player.picture.borrow_mut();
         if let Some(picture) = &*kept {
@@ -1302,11 +1312,14 @@ mod tests {
         let mut main = Main::new();
         main.images = Some(Arc::clone(&viz.images));
         let handle = main.player_of(1, MediaPreload::Auto, true);
+        assert_eq!(handle.quality(), PlaybackQuality::default());
         let bytes = file();
         let len = bytes.len();
         drop(main.respond(1, bytes, Some(len)));
         main.players.of(1).unwrap().respond_end(true);
         main.until(&ready(MediaReadyState::EnoughData));
+        let [total, dropped] = [1, 0];
+        assert_eq!(handle.quality(), PlaybackQuality { total, dropped });
         let asks = || handle.picture().expect("one");
         let first = asks();
         assert_eq!((first.number, first.time, first.seen_from), (1, 0.0, None));

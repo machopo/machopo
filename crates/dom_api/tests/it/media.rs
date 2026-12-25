@@ -95,6 +95,10 @@ impl MediaPlayer for Player {
     fn picture(&self) -> Option<VideoPicture> {
         self.2.borrow().clone()
     }
+    fn quality(&self) -> dom::PlaybackQuality {
+        let total = self.2.borrow().as_ref().map_or(0, |one| one.number);
+        dom::PlaybackQuality { total, dropped: 1 }
+    }
 }
 
 pub(crate) struct Page {
@@ -843,7 +847,8 @@ fn an_error_through_its_members() {
 }
 
 /// `requestVideoFrameCallback()` and its canceling: a frame of the host's calls those
-/// that are left, each once and with a checkpoint after it.
+/// that are left, each once and with a checkpoint after it. And
+/// `getVideoPlaybackQuality()`.
 #[test]
 fn a_videos_callbacks() {
     let mut page = page_of("video");
@@ -869,6 +874,21 @@ fn a_videos_callbacks() {
     let handle = [Arg::Number(2.0)];
     let name = "cancelVideoFrameCallback";
     method(&mut page.dom, &page.audio, interface, name, &handle).unwrap();
+
+    let name = "getVideoPlaybackQuality";
+    let Ok(Ret::Object(quality)) = method(&mut page.dom, &page.audio, interface, name, &[]) else {
+        panic!("{name}() is an object");
+    };
+    let quality = Rc::new(quality);
+    for (name, count) in [
+        ("totalVideoFrames", 7),
+        ("droppedVideoFrames", 1),
+        ("corruptedVideoFrames", 0),
+    ] {
+        let interface = "VideoPlaybackQuality";
+        let member = object_member(&mut page.dom, &quality, interface, name, None);
+        assert!(matches!(member, Ok(Ret::U32(is)) if is == count), "{name}");
+    }
 
     let global = dom::GlobalRoot::Window(page.window.clone());
     let checkpoints = page.dom.1.checkpoints.get();

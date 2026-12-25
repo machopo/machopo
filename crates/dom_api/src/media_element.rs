@@ -8,7 +8,7 @@
 use css::media::MediaQueryList;
 use dom::{
     DueMediaTask, MediaError, MediaSupport, NodeRef, NodeRoot, PlayError, SettledPlays, TargetRoot,
-    TimeRanges, names,
+    TimeRanges, VideoPlaybackQuality, names,
 };
 use elise::Gc;
 use media::mime::{CanPlay, can_play_type as can_play};
@@ -389,6 +389,51 @@ pub(crate) fn set_muted<'gc>(
 ) -> Result<(), ApiError> {
     cx.set_media_muted(this, muted);
     Ok(())
+}
+
+// --- VideoPlaybackQuality ---------------------------------------------------------
+
+/// `getVideoPlaybackQuality()`.
+pub(crate) fn playback_quality<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: NodeRef<'gc>,
+) -> Result<Gc<'gc, VideoPlaybackQuality>, ApiError> {
+    // There is no time where there is no window.
+    let context = cx
+        .window_of(cx.document_of(this))
+        .map(|window| cx.window_context(window));
+    let created = context.map_or(0.0, |context| crate::performance::context_now(cx, context));
+    Ok(cx.new_playback_quality(this, created))
+}
+
+pub(crate) fn quality_created<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, VideoPlaybackQuality>,
+) -> Result<f64, ApiError> {
+    Ok(cx.playback_quality(this).0)
+}
+
+pub(crate) fn total_video_frames<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, VideoPlaybackQuality>,
+) -> Result<u32, ApiError> {
+    Ok(cx.playback_quality(this).1.total)
+}
+
+pub(crate) fn dropped_video_frames<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, VideoPlaybackQuality>,
+) -> Result<u32, ApiError> {
+    Ok(cx.playback_quality(this).1.dropped)
+}
+
+/// `corruptedVideoFrames`: a decoder doesn't say so of its pictures, and the attribute is
+/// deprecated.
+pub(crate) fn corrupted_video_frames<'gc>(
+    _: &ApiCx<'_, 'gc>,
+    _: Gc<'gc, VideoPlaybackQuality>,
+) -> Result<u32, ApiError> {
+    Ok(0)
 }
 
 // --- MediaError -------------------------------------------------------------------

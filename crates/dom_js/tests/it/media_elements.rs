@@ -45,6 +45,11 @@ impl dom::MediaPlayer for Player {
     fn picture(&self) -> Option<VideoPicture> {
         self.0.borrow().clone()
     }
+    fn quality(&self) -> dom::PlaybackQuality {
+        let total = self.0.borrow().as_ref().map_or(0, |one| one.number);
+        let dropped = total / 3;
+        dom::PlaybackQuality { total, dropped }
+    }
 }
 
 impl LoadSink for Sink {
@@ -603,4 +608,36 @@ fn callbacks_come_before_animation_frames() {
     }
     let log = "page's video,frame's video,page,frame";
     assert_eq!(frame(&mut page), (true, log.to_owned()));
+}
+
+#[test]
+fn how_many_pictures_there_were() {
+    let (mut page, sink) = page();
+    page.exec(
+        "while (performance.now() < 1);
+         var v = document.createElement('video');
+         var before = performance.now();
+         var first = v.getVideoPlaybackQuality();
+         var after = performance.now();
+         function counts(q) {
+           return [q.totalVideoFrames, q.droppedVideoFrames, q.corruptedVideoFrames];
+         }",
+    );
+    assert_eq!(
+        page.value("[first, before <= first.creationTime, first.creationTime <= after]"),
+        "[object VideoPlaybackQuality],true,true"
+    );
+    assert_eq!(page.value("counts(first)"), "0,0,0", "there is no file yet");
+    page.exec("v.src = 'a.mp4'");
+    page.engine.perform_microtask_checkpoint();
+    *sink.1.borrow_mut() = picture(7, None);
+    assert_eq!(page.value("counts(v.getVideoPlaybackQuality())"), "7,2,0");
+    assert_eq!(page.value("counts(first)"), "0,0,0", "as it was then");
+    assert_eq!(
+        page.value(
+            "document.implementation.createHTMLDocument('').createElement('video')
+               .getVideoPlaybackQuality().creationTime"
+        ),
+        "0"
+    );
 }

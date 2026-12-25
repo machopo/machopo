@@ -3,13 +3,14 @@
 //! pictures are copied once. Neither the main thread nor the page's compositor has a
 //! part in that: a video goes on whatever they do.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use compositor::{ClientSharedImage, SharedImages, VideoMemory, VideoStream};
 use ipc::TimeTicks;
 use media::{VideoEvent, VideoFrame, VideoSink, VideoSinkFactory, VideoSource};
-use protocol::viz::VideoStreamId;
+use protocol::viz::{MAX_VIDEO_FRAMES, Mailbox, VideoStreamId};
 
 /// The way to the screen for the pictures of one player.
 pub(crate) struct VideoOutput {
@@ -27,6 +28,8 @@ impl VideoSinkFactory for VideoOutput {
         let images = Arc::clone(self.images.as_ref()?);
         let are_lost = Arc::new(AtomicBool::new(false));
         let lost = Arc::clone(&are_lost);
+        let made_last = Arc::<Numbers>::default();
+        let numbers = Arc::clone(&made_last);
         let stream = images.open_video(move |event| match event {
             compositor::VideoEvent::ContextLost => {
                 // Before the player tells it pictures again, which it does at once.
@@ -36,8 +39,11 @@ impl VideoSinkFactory for VideoOutput {
             compositor::VideoEvent::Visible(is_visible) => {
                 source.event(VideoEvent::Visible(is_visible));
             }
-            // The player goes by the clock.
-            compositor::VideoEvent::Shown { .. } => {}
+            compositor::VideoEvent::Shown { image, .. } => {
+                if let Some(number) = numbers.of(image) {
+                    source.event(VideoEvent::Shown(number));
+                }
+            }
         })?;
         (self.on_open)(stream.id());
         Some(Box::new(Pictures {
@@ -45,6 +51,7 @@ impl VideoSinkFactory for VideoOutput {
             images,
             memory: Arc::clone(&self.memory),
             made: Vec::new(),
+            made_last,
             are_lost,
         }))
     }
@@ -56,8 +63,31 @@ struct Pictures {
     memory: Arc<VideoMemory>,
     /// Those it was told last, and the image that each was copied into.
     made: Vec<(Arc<VideoFrame>, ClientSharedImage)>,
+    /// More of them, as Viz may still say of one that it was seen.
+    made_last: Arc<Numbers>,
     /// The GPU has none of these any more. Set by whatever thread hears of it.
     are_lost: Arc<AtomicBool>,
+}
+
+/// The images that were made last, and the numbers of the pictures they have.
+#[derive(Default)]
+struct Numbers(Mutex<VecDeque<(Mailbox, u32)>>);
+
+impl Numbers {
+    fn made(&self, image: Mailbox, number: u32) {
+        let mut numbers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // Viz isn't further behind than what it may be told at once.
+        if numbers.len() >= MAX_VIDEO_FRAMES {
+            numbers.pop_front();
+        }
+        numbers.push_back((image, number));
+    }
+
+    fn of(&self, image: Mailbox) -> Option<u32> {
+        let numbers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (_, number) = numbers.iter().find(|(made, _)| *made == image)?;
+        Some(*number)
+    }
 }
 
 impl Pictures {
@@ -95,6 +125,7 @@ impl VideoSink for Pictures {
                     let Some(image) = self.image(picture) else {
                         break;
                     };
+                    self.made_last.made(image.mailbox(), picture.number);
                     self.made.push((Arc::clone(picture), image.clone()));
                     image
                 }
@@ -123,7 +154,7 @@ pub(crate) mod tests {
     use protocol::renderer::CompositorMsg;
     use protocol::viz::{
         BeginFrameArgs, CompositorFrameSinkMsg, I420Layout, LocalSurfaceId, MAX_VIDEO_STREAMS,
-        Mailbox, SharedImageFormat,
+        Mailbox, SharedImageFormat, ShownVideoFrame, VideoFramesShown,
     };
 
     use super::*;
@@ -446,6 +477,35 @@ pub(crate) mod tests {
                 .unwrap();
             assert_eq!(heard.recv_timeout(LONG), Ok(VideoEvent::Lost));
         }
+    }
+
+    #[test]
+    fn it_hears_which_are_on_the_screen() {
+        let mut viz = Images::new();
+        let (mut sink, stream, heard) = open(&viz.images).unwrap();
+        let (_, pictures) = pictures(MAX_VIDEO_FRAMES + 1);
+        for (picture, number) in pictures.into_iter().zip(1..) {
+            let mut picture = Arc::into_inner(picture).unwrap();
+            picture.number = number;
+            sink.show(&[(Arc::new(picture), TimeTicks::now())]);
+        }
+        viz.told();
+        let shown = |at: usize| {
+            let image = viz.made[at];
+            let frames = protocol::BoundedVec::try_new(vec![ShownVideoFrame { stream, image }]);
+            viz.images.video_frames_shown(&VideoFramesShown {
+                frames: frames.unwrap(),
+                at: TimeTicks::now(),
+            });
+            heard.try_iter().collect::<Vec<_>>()
+        };
+        assert_eq!(
+            shown(MAX_VIDEO_FRAMES),
+            [VideoEvent::Shown(MAX_VIDEO_FRAMES as u32 + 1)]
+        );
+        // Viz may say so of one that it isn't told of any more, unless that is long ago.
+        assert_eq!(shown(1), [VideoEvent::Shown(2)]);
+        assert_eq!(shown(0), []);
     }
 
     #[test]

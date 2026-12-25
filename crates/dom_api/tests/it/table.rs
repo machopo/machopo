@@ -158,6 +158,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "HTMLMediaElement",
             "HTMLAudioElement",
             "HTMLVideoElement",
+            "VideoPlaybackQuality",
             "MediaError",
             "TimeRanges",
             "HTMLPictureElement",
@@ -589,6 +590,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "PermissionsPolicy"
                 | "MediaError"
                 | "TimeRanges"
+                | "VideoPlaybackQuality"
         );
         assert_eq!(desc.node, node, "{}", desc.name);
         assert!(node || desc.kinds.is_empty(), "{}", desc.name);

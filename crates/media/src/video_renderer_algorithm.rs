@@ -28,6 +28,15 @@ const CAUGHT_UP: usize = 2;
 /// aren't told anything.
 const MOST_BEHIND: usize = 300;
 
+/// How many pictures there were to be seen (HTML's `VideoPlaybackQuality`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PlaybackQuality {
+    pub total: u32,
+    /// Those of them that nobody has seen, as they came too late, or the screen did
+    /// something else.
+    pub dropped: u32,
+}
+
 pub(crate) struct VideoRendererAlgorithm {
     config: VideoConfig,
     /// What was read and the decoder hasn't got yet, in the order in which it gets
@@ -58,6 +67,14 @@ pub(crate) struct VideoRendererAlgorithm {
     ready: VecDeque<Arc<VideoFrame>>,
     /// The number of the last one.
     last_number: u32,
+    /// That of the last one that was on the screen.
+    shown: u32,
+    /// The next one there follows that one, or those between them are missing.
+    is_followed: bool,
+    /// How many of those that came out nobody has seen, though they were to be.
+    dropped: u32,
+    /// How many didn't, as the decoder was too slow.
+    skipped: u32,
     /// How many there may be.
     most_ready: usize,
     /// The first of them is the one that is seen. Until that is known, after it was
@@ -96,6 +113,10 @@ impl VideoRendererAlgorithm {
             part: 0,
             ready: VecDeque::new(),
             last_number: 0,
+            shown: 0,
+            is_followed: false,
+            dropped: 0,
+            skipped: 0,
             most_ready: MOST_READY,
             is_found: false,
             began: Duration::ZERO,
@@ -126,6 +147,7 @@ impl VideoRendererAlgorithm {
         self.ready.clear();
         self.is_found = false;
         self.began = Duration::ZERO;
+        self.none_follows();
     }
 
     /// What the decoder has, and is to get, is of no use.
@@ -162,6 +184,7 @@ impl VideoRendererAlgorithm {
         let ready = ready.count().saturating_add(1);
         self.ready.truncate(ready);
         self.read_to = None;
+        self.none_follows();
     }
 
     /// `packet` was read, which follows the last one.
@@ -241,6 +264,9 @@ impl VideoRendererAlgorithm {
         if let Some(start) = self.packets.iter().rposition(is_start) {
             if start > 0 {
                 let packets = self.packets.split_off(start);
+                let last = self.ready_to();
+                let is_missed = |at: &Duration| last.is_none_or(|last| *at > last);
+                self.skip(self.to_come().filter(is_missed).count());
                 self.forget_packets();
                 self.bytes = packets.iter().map(|packet| packet.data.len()).sum();
                 self.packets = packets;
@@ -341,6 +367,7 @@ impl VideoRendererAlgorithm {
             if self.can_do_without(&packet, time) {
                 self.bytes = self.bytes.saturating_sub(packet.data.len());
                 self.left_out = self.left_out.saturating_add(1);
+                self.skip(usize::from(packet.time.is_some()));
                 continue;
             }
             self.in_decoder.extend(packet.time.map(|time| Owed {
@@ -410,6 +437,45 @@ impl VideoRendererAlgorithm {
         }
         frame.number = self.last_number;
         self.ready.push_back(Arc::new(frame));
+    }
+
+    /// The one with this `number` is on the screen, or was.
+    pub(crate) fn was_shown(&mut self, number: u32) {
+        let Some(missed) = number
+            .checked_sub(self.shown)
+            .and_then(|to| to.checked_sub(1))
+        else {
+            return;
+        };
+        if self.is_followed {
+            self.dropped = self.dropped.saturating_add(missed);
+        }
+        (self.shown, self.is_followed) = (number, true);
+    }
+
+    /// Those that came until now aren't missing if they are never on the screen: it is
+    /// sent elsewhere, or nobody looks.
+    pub(crate) fn none_follows(&mut self) {
+        (self.shown, self.is_followed) = (self.last_number, false);
+    }
+
+    /// The decoder gets `count` pictures too few for all to be seen.
+    fn skip(&mut self, count: usize) {
+        // Those on its way to where it was sent are nobody's to see.
+        if self.is_followed && !self.is_on_the_way() {
+            let count = u32::try_from(count).unwrap_or(u32::MAX);
+            self.skipped = self.skipped.saturating_add(count);
+        }
+    }
+
+    pub(crate) fn quality(&self) -> PlaybackQuality {
+        let seen = usize::from(self.is_found);
+        let to_come = u32::try_from(self.ready.len().saturating_sub(seen)).unwrap_or(u32::MAX);
+        let came = self.last_number.saturating_sub(to_come);
+        PlaybackQuality {
+            total: came.saturating_add(self.skipped),
+            dropped: self.dropped.saturating_add(self.skipped),
+        }
     }
 
     /// The decoder has none left.
@@ -599,6 +665,131 @@ mod tests {
         pictures.advance(at(0), true);
         let numbers: Vec<_> = pictures.seen().map(|one| one.number).collect();
         assert_eq!(numbers, [1, 2, 3]);
+    }
+
+    fn quality(pictures: &VideoRendererAlgorithm) -> (u32, u32) {
+        let PlaybackQuality { total, dropped } = pictures.quality();
+        (total, dropped)
+    }
+
+    #[test]
+    fn those_the_screen_leaves_out_are_missing() {
+        let mut pictures = groups(1);
+        sent(&mut pictures, 9, at(0));
+        assert_eq!(quality(&pictures), (0, 0));
+        come(&mut pictures, 0..4);
+        assert_eq!(quality(&pictures), (0, 0), "it isn't known yet");
+        pictures.advance(at(0), true);
+        assert_eq!(quality(&pictures), (1, 0));
+        // What was seen of them before it isn't known.
+        pictures.was_shown(2);
+        pictures.advance(at(3), true);
+        assert_eq!(quality(&pictures), (4, 0), "as long as it says nothing");
+        pictures.was_shown(4);
+        assert_eq!(quality(&pictures), (4, 1));
+        for before in [4, 3, 1] {
+            pictures.was_shown(before);
+        }
+        come(&mut pictures, 4..9);
+        pictures.advance(at(7), true);
+        pictures.was_shown(5);
+        assert_eq!(quality(&pictures), (8, 1));
+
+        // Nobody looks at the next ones, or it isn't known who does.
+        pictures.none_follows();
+        pictures.was_shown(8);
+        pictures.was_shown(9);
+        assert_eq!(quality(&pictures), (8, 1));
+    }
+
+    #[test]
+    fn those_before_it_was_sent_elsewhere_are_not_missing() {
+        let elsewhere: [fn(&mut VideoRendererAlgorithm); 2] = [
+            VideoRendererAlgorithm::restart,
+            // It doesn't go round any more, and then it does.
+            |pictures| pictures.forget_from(at(2)),
+        ];
+        for sent_elsewhere in elsewhere {
+            let mut pictures = groups(1);
+            sent(&mut pictures, 9, at(0));
+            come(&mut pictures, 0..4);
+            pictures.advance(at(0), true);
+            pictures.was_shown(1);
+            sent_elsewhere(&mut pictures);
+            // It had been told of this one before, and says so later.
+            pictures.was_shown(2);
+            come(&mut pictures, 9..12);
+            pictures.advance(at(9), true);
+            pictures.was_shown(5);
+            assert_eq!(quality(&pictures).1, 0);
+            pictures.was_shown(7);
+            assert_eq!(quality(&pictures).1, 1);
+        }
+    }
+
+    #[test]
+    fn those_a_slow_decoder_does_not_get_are_missing() {
+        // It is late from the sixth on, and gets no more that no other is made from.
+        let late = |is_seen: bool| {
+            let mut pictures = groups(3);
+            assert_eq!(sent(&mut pictures, 6, at(0)), [0, 4, 2, 1, 3, 8]);
+            come(&mut pictures, 0..5);
+            pictures.advance(at(0), true);
+            if is_seen {
+                pictures.was_shown(1);
+            }
+            pictures.advance(at(5), true);
+            assert_eq!(quality(&pictures), (5, 0));
+            assert_eq!(sent(&mut pictures, 2, at(6)), [6, 9]);
+            pictures
+        };
+        let mut pictures = late(true);
+        assert_eq!(quality(&pictures), (7, 2));
+        // One without a time is no picture.
+        pictures.push(VideoPacket {
+            time: None,
+            ..packet(LAST, 0)
+        });
+        let _ = sent(&mut pictures, 99, at(6));
+        assert_eq!(quality(&pictures), (15, 10));
+        assert_eq!(quality(&late(false)), (5, 0), "nobody has missed them");
+
+        // It goes on with a key, and never comes to those before it.
+        for (is_seen, missing) in [(true, 7), (false, 0)] {
+            let mut pictures = groups(3);
+            sent(&mut pictures, 4, at(0));
+            come(&mut pictures, [0, 1]);
+            pictures.advance(at(1), true);
+            if is_seen {
+                pictures.was_shown(2);
+            }
+            pictures.advance(at(9), true);
+            assert_eq!(quality(&pictures), (2 + missing, missing));
+        }
+    }
+
+    #[test]
+    fn those_that_were_there_before_the_decoder_was_lost_are_not_missing() {
+        let lost = || {
+            let mut pictures = groups(2);
+            sent(&mut pictures, 9, at(0));
+            come(&mut pictures, 0..8);
+            pictures.advance(at(0), true);
+            pictures.advance(at(8), true);
+            pictures.was_shown(8);
+            assert_eq!(quality(&pictures), (8, 0));
+            pictures.lost();
+            pictures
+        };
+        // The next one does without some of them.
+        let mut pictures = lost();
+        pictures.set_decoder(4, true, at(8));
+        assert_eq!(sent(&mut pictures, 5, at(8)), [0, 4, 2, 8, 6]);
+        assert_eq!(quality(&pictures), (8, 0));
+        // Or it begins with the next key: there is one that nobody has seen.
+        let mut pictures = lost();
+        pictures.advance(at(9), true);
+        assert_eq!(quality(&pictures), (9, 1));
     }
 
     #[test]

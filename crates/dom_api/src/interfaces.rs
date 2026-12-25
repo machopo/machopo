@@ -4030,6 +4030,14 @@ crate::declare! {
         method requestVideoFrameCallback(callback: VideoFrameRequestCallback) -> u32 =
             animation_frame::request_video_frame_callback;
         method cancelVideoFrameCallback(handle: u32) = animation_frame::cancel_video_frame_callback;
+        method getVideoPlaybackQuality() -> VideoPlaybackQuality = media_element::playback_quality;
+    }
+
+    interface VideoPlaybackQuality [type = dom::VideoPlaybackQuality] {
+        attribute creationTime: f64, get = media_element::quality_created;
+        attribute droppedVideoFrames: u32, get = media_element::dropped_video_frames;
+        attribute totalVideoFrames: u32, get = media_element::total_video_frames;
+        attribute corruptedVideoFrames: u32, get = media_element::corrupted_video_frames;
     }
 
     interface MediaError [type = dom::MediaError] {

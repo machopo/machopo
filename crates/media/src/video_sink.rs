@@ -57,4 +57,7 @@ pub enum VideoEvent {
     /// Whether anybody sees them now: they are on the screen, or not. They aren't
     /// till it says so.
     Visible(bool),
+    /// The one with this [`number`](VideoFrame::number) is on the screen. If it says so
+    /// of a later one first, nobody has seen it.
+    Shown(u32),
 }

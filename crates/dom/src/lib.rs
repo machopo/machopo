@@ -273,8 +273,8 @@ pub use lists::{
 };
 pub use media::{
     DueMediaTask, MediaError, MediaFailure, MediaLoad, MediaNetworkState, MediaPlayer,
-    MediaPlayerEvent, MediaPreload, MediaReadyState, MediaSupport, PlayError, SettledPlays,
-    TimeRanges, VideoPicture,
+    MediaPlayerEvent, MediaPreload, MediaReadyState, MediaSupport, PlayError, PlaybackQuality,
+    SettledPlays, TimeRanges, VideoPicture, VideoPlaybackQuality,
 };
 pub use media_controls::{MediaControl, MediaMenuItem};
 pub use message::{

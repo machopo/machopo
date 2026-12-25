@@ -427,10 +427,36 @@ fn what_is_due_after_a_change_of_speed() {
 }
 
 #[test]
+fn how_many_there_were_and_nobody_has_seen() {
+    let mut cinema = Cinema::of(27);
+    let quality = |cinema: &Cinema| {
+        let media::PlaybackQuality { total, dropped } = cinema.player.quality();
+        (total, dropped)
+    };
+    assert_eq!(quality(&cinema), (1, 0));
+    cinema.screen.has_shown(1);
+    cinema.player.play();
+    cinema.plays_to(FRAMES * 4);
+    cinema.screen.has_shown(3);
+    assert_eq!(quality(&cinema), (5, 1));
+
+    // Nobody looks, and then somebody does.
+    cinema.screen.is_seen(false);
+    cinema.plays_to(FRAMES * 8);
+    cinema.screen.is_seen(true);
+    cinema.plays_to(FRAMES * 15);
+    cinema.screen.has_shown(14);
+    assert_eq!(quality(&cinema), (16, 1));
+    cinema.screen.has_shown(16);
+    assert_eq!(quality(&cinema), (16, 2));
+}
+
+#[test]
 fn a_file_without_pictures_has_none_to_ask_for() {
     let cinema = Parts::of(data("cbr.mp3"), None).plays(Vec::new(), RATE);
     cinema.told.until(Ready::Enough);
     assert!(cinema.player.picture(TimeTicks::now()).is_none());
+    assert_eq!(cinema.player.quality(), Default::default());
 }
 
 #[test]

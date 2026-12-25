@@ -28,7 +28,7 @@
 | 4a `media`：照時鐘的現在這一張；有人要拿時就算有人看；YUV 轉成 RGBA | ✅ | 2026-12-25 |
 | 4b `drawImage`、`createPattern`、`createImageBitmap`：在 canvas 的 thread 上轉、tainted | ✅ | 2026-12-25 |
 | 4c `requestVideoFrameCallback()`、`cancelVideoFrameCallback()` | ✅ | 2026-12-25 |
-| 4d `getVideoPlaybackQuality()` | | |
+| 4d `getVideoPlaybackQuality()` | ✅ | 2026-12-25 |
 | 4e WPT、情境、`about:demo`、量大量 `drawImage`、整段的檢查 | | |
 
 ## 驗收
@@ -152,6 +152,10 @@
 | | 做一個 frame 時不管問幾次都是同一張，是那個 frame 到螢幕上時該出現的 | 元素：`a_frame_has_one_picture` |
 | | 循環時的時間是在檔案裡的；同一個時刻的兩張只算一張 | 播：`pictures_go_round_with_the_sound`、`the_last_of_a_round_is_seen_in_that`；單元：`each_has_the_next_number` |
 | | 有 callback 在等的影片沒有人拿著也不會被 GC | DOM：`what_keeps_an_element_no_one_holds` |
+| 4d | 整個瀏覽器裡：張數比螢幕更新的次數多時，沒有人看到的有算到 | `cargo test -p shell --test it how_many_pictures_nobody_has_seen` |
+| | 兩次回報之間跳過的算漏；跳了、停止循環、不在螢幕上時的不算；解碼器太慢而不解的算，趕路時不解的不算 | 單元：`those_the_screen_leaves_out_are_missing`、`those_before_it_was_sent_elsewhere_are_not_missing`、`those_a_slow_decoder_does_not_get_are_missing`、`those_that_were_there_before_the_decoder_was_lost_are_not_missing`；播：`how_many_there_were_and_nobody_has_seen` |
+| | Viz 說的圖片換回第幾張 | 交：`it_hears_which_are_on_the_screen` |
+| | 給的是當時的張數，之後不變；還沒有檔案時是 0；沒有 window 的文件的時間是 0 | `cargo test -p dom_js --test it how_many_pictures_there_were` |
 
 ## 做過的檢查
 
@@ -378,3 +382,13 @@
 - **新的測試在很忙的機器上重複跑**（多開 30 個一直算的 process）：`shell` 和 `renderer` 的各 10 次都過。`shell` 的第一版會失敗，是測試的寫法不對：它用的跑法在頁面還沒說好時最多等 600 個 frame，而影片等下一張時，不接螢幕的瀏覽器不到 1 毫秒就做一個空的 frame。改成頁面自己回報結果的跑法，沒有這個上限。
 - mutation test：弄壞 52 個地方，第一次漏了 7 個。6 個補了測試（循環的最後一張、同一個時刻的兩張、做完 frame 之後、已經出現的那一張從什麼時候起、只有聲音的檔案、frame 的間隔），都抓到；剩下 1 個是弄壞的方式沒有意義，換成「取消一個就不叫後面的」，也抓到。沒有等價的。
 - **順便修了一個不穩定的測試**：`shell` 的 `transitions_and_animations` 在機器忙時會失敗，和影片無關。動畫從載入時開始、只有 50 毫秒，transition 晚兩個 frame 才開始，忙的時候動畫先結束，順序就反了。現在兩個從同一個 frame 開始。
+
+**4d**
+
+2026-12-25，同一台。
+
+- `cargo test`：`media` 495 個、`dom`、`dom_api`、`layout` 1,567 個、`dom_js` 1,079 個、`renderer` 432 個、`dom_wasm` 98 個、`shell` 裡和影片、canvas、動畫有關的 65 個都過。
+- **WPT**：`media-playback-quality/idlharness.window.js` 18 項都過。
+- **一個 48 張的檔案用 16 倍速播**（每秒 384 張，螢幕每秒 60 次）：說有 48 張，沒有人看到 32 到 35 張；原速時 48 張都看到，0 張漏。
+- 新的 `shell` 測試在很忙的機器上重複 15 次都過。
+- mutation test：弄壞 33 個地方，第一次漏了 2 個，都補了測試，抓到。沒有等價的。

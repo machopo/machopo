@@ -72,6 +72,9 @@ impl MediaPlayer for Player {
     fn picture(&self) -> Option<dom::VideoPicture> {
         None
     }
+    fn quality(&self) -> dom::PlaybackQuality {
+        Default::default()
+    }
 }
 
 impl Drop for Player {

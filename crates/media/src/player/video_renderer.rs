@@ -725,7 +725,14 @@ impl VideoSource for Source {
             VideoEvent::Visible(is_visible) => {
                 if let Some(video) = &mut state.video {
                     video.is_on_screen = is_visible;
+                    video.pictures.none_follows();
                 }
+            }
+            VideoEvent::Shown(number) => {
+                if let Some(video) = &mut state.video {
+                    video.pictures.was_shown(number);
+                }
+                return;
             }
         }
         self.0.see_to_pictures(&mut state);
