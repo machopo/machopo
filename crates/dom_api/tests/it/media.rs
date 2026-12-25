@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use dom::{
     MediaFailure, MediaLoad, MediaPlayer, MediaPlayerEvent, MediaPreload, MediaReadyState,
-    NodeRoot, ObjectRoot, QualName,
+    NodeRoot, ObjectRoot, QualName, VideoPicture,
 };
 use dom_api::{ApiError, FrameId, LocalFrame, MemberKind};
 use elise::Persistent;
@@ -23,6 +23,7 @@ struct Asked {
     refuses: bool,
     position: Rc<Cell<f64>>,
     came: Rc<Cell<bool>>,
+    picture: Rc<RefCell<Option<VideoPicture>>>,
 }
 
 struct Sink(Rc<RefCell<Asked>>);
@@ -51,7 +52,11 @@ impl dom_api::LoadSink for Sink {
             request_origin.map(str::to_owned),
             origin.clone(),
         ));
-        let player = Player(asked.position.clone(), asked.came.clone());
+        let player = Player(
+            asked.position.clone(),
+            asked.came.clone(),
+            asked.picture.clone(),
+        );
         (!asked.refuses).then(|| Box::new(player) as Box<dyn MediaPlayer>)
     }
     fn register_blob_url(&self, _: FrameId, _: u64, _: &str, _: &dom::BlobData) {}
@@ -59,7 +64,11 @@ impl dom_api::LoadSink for Sink {
     fn frame_gone(&self, _: FrameId) {}
 }
 
-struct Player(Rc<Cell<f64>>, Rc<Cell<bool>>);
+struct Player(
+    Rc<Cell<f64>>,
+    Rc<Cell<bool>>,
+    Rc<RefCell<Option<VideoPicture>>>,
+);
 
 impl MediaPlayer for Player {
     fn play(&self) {}
@@ -83,8 +92,8 @@ impl MediaPlayer for Player {
     fn take_progress(&self) -> bool {
         self.1.take()
     }
-    fn picture(&self) -> Option<dom::VideoPicture> {
-        None
+    fn picture(&self) -> Option<VideoPicture> {
+        self.2.borrow().clone()
     }
 }
 
@@ -831,4 +840,44 @@ fn an_error_through_its_members() {
     let mut read = |name| object_member(&mut page.dom, &error, "MediaError", name, None).unwrap();
     assert!(matches!(read("code"), Ret::U32(4)));
     assert_eq!(read("message").string().to_string(), "DEMUXER_ERROR");
+}
+
+/// `requestVideoFrameCallback()` and its canceling: a frame of the host's calls those
+/// that are left, each once and with a checkpoint after it.
+#[test]
+fn a_videos_callbacks() {
+    let mut page = page_of("video");
+    page.attribute("src", "a.mp4");
+    page.update();
+    page.all_there();
+    page.asked.borrow().picture.replace(Some(VideoPicture {
+        image: gfx::ImageData::decoded(gfx::Size::new(2, 2), vec![0; 16]),
+        size: gfx::Size::new(2, 2),
+        origin_clean: false,
+        number: 7,
+        time: 0.25,
+        seen_from: None,
+        decoding: std::time::Duration::ZERO,
+    }));
+    let interface = "HTMLVideoElement";
+    for callback in 1..=3 {
+        let name = "requestVideoFrameCallback";
+        let asked = [Arg::Callback(callback)];
+        let handle = method(&mut page.dom, &page.audio, interface, name, &asked);
+        assert!(matches!(handle, Ok(Ret::U32(handle)) if u64::from(handle) == callback));
+    }
+    let handle = [Arg::Number(2.0)];
+    let name = "cancelVideoFrameCallback";
+    method(&mut page.dom, &page.audio, interface, name, &handle).unwrap();
+
+    let global = dom::GlobalRoot::Window(page.window.clone());
+    let checkpoints = page.dom.1.checkpoints.get();
+    for expected in [&["1 at Number(0.25)", "3 at Number(0.25)"][..], &[]] {
+        with_host(&page.dom, |host| {
+            dom_api::run_video_frame_callbacks(host, &global, std::time::Instant::now());
+        });
+        let called: Vec<String> = page.dom.1.frame_hooks.borrow_mut().drain(..).collect();
+        assert_eq!(called, expected);
+    }
+    assert_eq!(page.dom.1.checkpoints.get(), checkpoints + 2);
 }

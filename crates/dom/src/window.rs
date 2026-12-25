@@ -1969,12 +1969,20 @@ impl<'gc> Cx<'_, 'gc> {
         &self,
         context: Gc<'gc, crate::ExecutionContext>,
     ) -> Gc<'gc, AnimationFrame> {
-        let handle = context
-            .last_animation_frame
+        self.add_frame(&context.animation_frames, &context.last_animation_frame)
+    }
+
+    /// A new callback in `frames`, its handle one more than the `last` one's.
+    pub(crate) fn add_frame(
+        &self,
+        list: &Member<HeapVector<AnimationFrame>>,
+        last: &Cell<u32>,
+    ) -> Gc<'gc, AnimationFrame> {
+        let handle = last
             .get()
             .checked_add(1)
-            .expect("fewer than 2^32 animation frame callbacks a context");
-        context.last_animation_frame.set(handle);
+            .expect("fewer than 2^32 callbacks of a context's or a video's");
+        last.set(handle);
         let frame = self.gc.alloc_in(
             &sites::OTHER,
             AnimationFrameInit {
@@ -1982,11 +1990,11 @@ impl<'gc> Cx<'_, 'gc> {
                 callback: (),
             },
         );
-        let frames = match context.animation_frames.get(self.gc) {
+        let frames = match list.get(self.gc) {
             Some(frames) => frames,
             None => {
                 let frames = HeapVector::new(self.gc, 1);
-                context.animation_frames.set(self.gc, Some(frames));
+                list.set(self.gc, Some(frames));
                 frames
             }
         };
@@ -2008,15 +2016,17 @@ impl<'gc> Cx<'_, 'gc> {
     /// requested: what a frame runs (HTML's "getting the keys" of the map:
     /// one requested meanwhile waits for the next frame).
     pub fn animation_frame_handles(&self, context: Gc<'gc, crate::ExecutionContext>) -> Vec<u32> {
-        context
-            .animation_frames
-            .get(self.gc)
-            .map_or_else(Vec::new, |frames| {
-                (0..frames.len())
-                    .filter_map(|index| frames.get(self.gc, index))
-                    .map(|frame| frame.handle.get())
-                    .collect()
-            })
+        self.frame_handles(&context.animation_frames)
+    }
+
+    /// The handles of the callbacks in `list`, in order.
+    pub(crate) fn frame_handles(&self, list: &Member<HeapVector<AnimationFrame>>) -> Vec<u32> {
+        list.get(self.gc).map_or_else(Vec::new, |frames| {
+            (0..frames.len())
+                .filter_map(|index| frames.get(self.gc, index))
+                .map(|frame| frame.handle.get())
+                .collect()
+        })
     }
 
     /// Whether `context` has an animation frame callback: what asks for a
@@ -2035,7 +2045,16 @@ impl<'gc> Cx<'_, 'gc> {
         context: Gc<'gc, crate::ExecutionContext>,
         handle: u32,
     ) -> Option<Gc<'gc, AnimationFrame>> {
-        let frames = context.animation_frames.get(self.gc)?;
+        self.take_frame(&context.animation_frames, handle)
+    }
+
+    /// The callback `handle` taken out of `list`, if it has it.
+    pub(crate) fn take_frame(
+        &self,
+        list: &Member<HeapVector<AnimationFrame>>,
+        handle: u32,
+    ) -> Option<Gc<'gc, AnimationFrame>> {
+        let frames = list.get(self.gc)?;
         let index = (0..frames.len()).find(|&index| {
             frames
                 .get(self.gc, index)

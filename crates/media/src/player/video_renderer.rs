@@ -15,6 +15,7 @@ use ipc::TimeTicks;
 use super::{PlayerEvent, Preload, Shared, State};
 use crate::Error;
 use crate::audio_clock::{duration_of, frames};
+use crate::packet_times::time_of;
 use crate::video::{VideoConfig, VideoInfo, VideoPacket};
 use crate::video_decoder::{
     Received, Sent, VideoDecoder, VideoDecoderError, VideoDecoderFactory, Wake,
@@ -284,7 +285,7 @@ impl State {
     }
 
     /// When a picture is seen that is of `time`, if that is known.
-    fn due_at(&self, time: Duration) -> Option<TimeTicks> {
+    pub(super) fn due_at(&self, time: Duration) -> Option<TimeTicks> {
         let position = self.frames_by(time);
         // From there on it may have to wait for the file.
         if position >= frames(self.there()) {
@@ -332,6 +333,18 @@ impl State {
         let first = seen.next()?;
         let last = seen.take_while(is_due).last();
         Some(Arc::clone(last.unwrap_or(first)))
+    }
+
+    /// When a picture is seen in its file that is of `time`.
+    pub(super) fn in_file(&self, time: Duration) -> Duration {
+        // The last of a round is seen until the first of the next is there.
+        let rounds = [self.round_before, self.round].into_iter();
+        let starts = rounds.chain(self.turns.iter().copied());
+        let start = starts
+            .map(|start| time_of(start, self.rate()))
+            .take_while(|start| *start <= time)
+            .last();
+        time.saturating_sub(start.unwrap_or_default())
     }
 
     /// Whether pictures are decoded at `now`: for somebody, or since it would take

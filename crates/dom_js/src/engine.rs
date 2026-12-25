@@ -1941,7 +1941,10 @@ impl ScriptEngine for V8Engine {
         dom.read(|cx| {
             frames.iter().any(|frame| {
                 cx.window_of(frame.document.get(cx.gc))
-                    .is_some_and(|window| cx.has_animation_frames(cx.window_context(window)))
+                    .map(|window| cx.window_context(window))
+                    .is_some_and(|context| {
+                        cx.has_animation_frames(context) || cx.awaits_video_frames(context)
+                    })
             })
         })
     }
@@ -1986,11 +1989,17 @@ impl ScriptEngine for V8Engine {
     }
 
     fn local_root_run_animation_frames(&mut self, root: FrameId, frame_time: Instant) {
-        for (_, context, _) in self.frames_with_contexts_in(root) {
-            self.in_context(&context, |scope| {
-                let context = scope.get_current_context();
-                crate::window::run_animation_frames(scope, context, frame_time);
-            });
+        // Those of all documents' videos come first.
+        for run in [
+            crate::window::run_video_frames,
+            crate::window::run_animation_frames,
+        ] {
+            for (_, context, _) in self.frames_with_contexts_in(root) {
+                self.in_context(&context, |scope| {
+                    let context = scope.get_current_context();
+                    run(scope, context, frame_time);
+                });
+            }
         }
         self.notify_rejected_promises();
     }

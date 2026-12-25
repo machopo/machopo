@@ -2950,6 +2950,29 @@ fn what_keeps_an_element_no_one_holds() {
     failed.update();
     assert!(!stays(failed));
 
+    // It has a picture that a callback wasn't told of, and then none.
+    for is_told in [false, true] {
+        let mut waits = page(&[("src", "a.mp4")]);
+        let (player, _) = waits.player();
+        waits.tell(
+            player,
+            MediaPlayerEvent::Metadata {
+                duration: 4.0,
+                video: Some(Size::new(2, 2)),
+                has_sound: true,
+            },
+        );
+        waits.tell(player, MediaPlayerEvent::Ready(MediaReadyState::EnoughData));
+        waits.tell(player, MediaPlayerEvent::Loading(false));
+        waits.on(|cx, element| _ = cx.add_video_frame_request(element));
+        waits.tasks();
+        waits.update();
+        if is_told {
+            waits.on(|cx, element| assert!(cx.next_video_frame(element).is_none()));
+        }
+        assert_eq!(stays(waits), !is_told);
+    }
+
     // What it has to tell.
     let (mut telling, ..) = there(false);
     telling.on(|cx, element| cx.set_media_volume(element, 0.5));

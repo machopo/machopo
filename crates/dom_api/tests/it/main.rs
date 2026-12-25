@@ -1694,6 +1694,23 @@ impl dom_api::ScriptHost for TestHost<'_, '_> {
         }
     }
 
+    fn call_video_frame(
+        &mut self,
+        request: &elise::Persistent<dom::AnimationFrame>,
+        _: f64,
+        metadata: Vec<(&'static str, dom_api::typed::DictValue)>,
+    ) {
+        let callback = self.read(|cx| {
+            let edge = cx.animation_frame_callback_edge(request.get(cx.gc));
+            edge.embedder_word(cx.gc)
+        });
+        let media_time = metadata.iter().find(|(name, _)| *name == "mediaTime");
+        let hooks = &self.0.listeners.frame_hooks;
+        hooks
+            .borrow_mut()
+            .push(format!("{callback} at {:?}", media_time.unwrap().1));
+    }
+
     /// An animation frame callback of number 100 or more requests one of
     /// that number less 100; 200 or more cancels the handle of that number
     /// less 200.

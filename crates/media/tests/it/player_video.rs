@@ -367,10 +367,15 @@ fn whoever_asks_has_the_picture_that_is_due() {
     let asks = |cinema: &Cinema, at| Some(cinema.player.picture(at)?.time);
     let now = TimeTicks::now;
     hardware.until_made(1);
+    hardware.until_full();
     assert_eq!(asks(&cinema, now()), None);
+    let decoding = Duration::from_millis(20);
+    std::thread::sleep(decoding);
     hardware.go_on(1_000);
     cinema.told.until(Ready::Enough);
-    assert_eq!(asks(&cinema, now()), Some(Duration::ZERO));
+    let first = cinema.player.picture(now()).unwrap();
+    assert_eq!((first.time, first.due), (Duration::ZERO, None));
+    assert!(first.frame.decoding >= decoding);
 
     cinema.player.play();
     cinema.plays_to(FRAMES * 5);
@@ -381,6 +386,10 @@ fn whoever_asks_has_the_picture_that_is_due() {
         let at = later(at, Duration::from_millis(after));
         assert_eq!(asks(&cinema, at), Some(LONG * expected), "{after}");
     }
+    // Of what was heard until now, the last frame came out a frame ago.
+    let next = cinema.player.picture(later(at, LONG)).unwrap();
+    let due = next.due.unwrap().saturating_since(at);
+    assert!(due.abs_diff(LONG) < Duration::from_millis(1), "{due:?}");
     // What was seen by then is over, whatever is asked for.
     assert_eq!(asks(&cinema, now()), Some(LONG * 5));
 
@@ -643,11 +652,35 @@ fn pictures_go_round_with_the_sound() {
         cinema.plays_to((time.as_secs_f64() * f64::from(cinema.rate)).ceil() as u64);
         let seen = cinema.screen.until_seen(time);
         assert!(content(&seen) == decoded[at % 48].1, "{at}");
+        let asked = cinema.player.picture(TimeTicks::now()).unwrap();
+        assert_eq!(asked.frame.number as usize, at + 1);
+        // To a microsecond, as the start of a round isn't one.
+        let after = asked.time.abs_diff(once[at % 48]);
+        assert!(after <= Duration::from_micros(1), "{at}: {:?}", asked.time);
         // None has begun before some of it is heard.
         let rounds = at.saturating_sub(1) / 48;
         assert_eq!(cinema.player.rounds(TimeTicks::now()), rounds as u32);
     }
     assert_eq!(cinema.screen.seen(), cinema.times[..144]);
+}
+
+/// And until the first of the next one is there, though its sound is heard.
+#[test]
+fn the_last_of_a_round_is_seen_in_that() {
+    let hardware = hardware(Kind::Waits);
+    let mut cinema = Parts::of_movie(&Movie::new(27), &hardware).plays(times(81), RATE);
+    hardware.until_made(1);
+    cinema.player.set_loop(true);
+    // Two of the second round wait for the first of the third, which waits, too.
+    hardware.go_on(55);
+    cinema.told.until(Ready::Enough);
+    cinema.player.play();
+    cinema.plays_to(FRAMES * 50);
+    cinema.give(FRAMES * 10);
+    let at = cinema.is_heard();
+    cinema.screen.until_told(LONG * 53, &[]);
+    let seen = cinema.player.picture(at).unwrap();
+    assert_eq!((seen.frame.time, seen.time), (LONG * 53, LONG * 26));
 }
 
 /// They are of the next round, as long as there is one.

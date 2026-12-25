@@ -70,10 +70,10 @@ use crate::typed::{
     TargetObject, TestReportBodyObject, TextEventObject, TimelineArg, TimerHandler,
     ToggleEventObject, TogglePopoverOptionsArg, ToggleSourceObject, TransitionEventObject,
     U16Default302, UaBrands, UaDataValuesPromise, UaLowEntropyJson, UiEventObject,
-    Uint8ClampedArray, UnrestrictedDouble, ViewObject, VisualViewportObject,
-    WakeLockSentinelObject, WebIdlFloat, WebSocketObject, WebSocketProtocolsArg, WebSocketSendData,
-    WhatToShow, WheelEventObject, WindowProxy, WorkerObject, XhrEventTargetObject, XhrObject,
-    XhrResponse, XhrUploadObject,
+    Uint8ClampedArray, UnrestrictedDouble, VideoFrameRequestCallback, ViewObject,
+    VisualViewportObject, WakeLockSentinelObject, WebIdlFloat, WebSocketObject,
+    WebSocketProtocolsArg, WebSocketSendData, WhatToShow, WheelEventObject, WindowProxy,
+    WorkerObject, XhrEventTargetObject, XhrObject, XhrResponse, XhrUploadObject,
 };
 use crate::window::NavigationUrl;
 use crate::{
@@ -4026,6 +4026,10 @@ crate::declare! {
         attribute poster: DomString, get = reflect::url::<{ local::POSTER }>, set = reflect::set_string::<{ local::POSTER }>;
         #[ce_reactions]
         attribute playsInline: bool, get = reflect::boolean::<{ local::PLAYSINLINE }>, set = reflect::set_boolean::<{ local::PLAYSINLINE }>;
+        #[front]
+        method requestVideoFrameCallback(callback: VideoFrameRequestCallback) -> u32 =
+            animation_frame::request_video_frame_callback;
+        method cancelVideoFrameCallback(handle: u32) = animation_frame::cancel_video_frame_callback;
     }
 
     interface MediaError [type = dom::MediaError] {

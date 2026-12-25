@@ -3007,6 +3007,7 @@ fn video_source(picture: dom::VideoPicture) -> SourceImage {
         image,
         size,
         origin_clean,
+        ..
     } = picture;
     let size = (f64::from(size.width), f64::from(size.height));
     let pixels = image.decoded.unwrap_or_default();

@@ -4914,6 +4914,10 @@ impl ActiveRoot<'_> {
     fn begin_main_frame(&mut self, args: BeginFrameArgs) {
         let _span = trace_event::trace_event!("ProxyMain::BeginMainFrame");
         self.root.last_main_frame = self.thread.clock.now();
+        let interval = Duration::try_from_secs_f64(args.interval_ms / 1000.0);
+        self.thread
+            .media_players
+            .make_frame(interval.unwrap_or_default());
         self.root.resize_loop_error = false;
         {
             let _span = trace_event::trace_event!("WebFrameWidgetImpl::BeginMainFrame");
@@ -4963,6 +4967,7 @@ impl ActiveRoot<'_> {
         {
             lr.end_rendering_update();
         }
+        self.thread.media_players.frame_made();
     }
 
     fn update_rendering(&mut self) {

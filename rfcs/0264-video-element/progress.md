@@ -27,7 +27,7 @@
 | 3e WPT、情境、`about:demo`、整段的檢查 | ✅ | 2026-12-25 |
 | 4a `media`：照時鐘的現在這一張；有人要拿時就算有人看；YUV 轉成 RGBA | ✅ | 2026-12-25 |
 | 4b `drawImage`、`createPattern`、`createImageBitmap`：在 canvas 的 thread 上轉、tainted | ✅ | 2026-12-25 |
-| 4c `requestVideoFrameCallback()`、`cancelVideoFrameCallback()` | | |
+| 4c `requestVideoFrameCallback()`、`cancelVideoFrameCallback()` | ✅ | 2026-12-25 |
 | 4d `getVideoPlaybackQuality()` | | |
 | 4e WPT、情境、`about:demo`、量大量 `drawImage`、整段的檢查 | | |
 
@@ -146,6 +146,12 @@
 | | 還沒有畫面時 `drawImage` 不畫、`createPattern` 是 `null`、`createImageBitmap` 被拒絕，錯誤的字和 Chrome 一樣 | `cargo test -p dom_js --test it draw_a_video`、`an_image_bitmap_of_a_video_without_a_picture` |
 | | 別的網站的影片讓 canvas 變成 tainted；過了 CORS 的不會 | 同上：`draw_a_video_of_another_origin`；元素：`whether_a_page_may_read_a_picture` |
 | | 像素不是正方形的影片拉成顯示的大小；`ImageBitmap` 的像素是自己的，影片接著播也不變 | `cargo test -p dom_js --test it draw_a_video`、`cargo test -p renderer --lib canvas_encoder` |
+| 4c | 整個瀏覽器裡：不在頁面上的影片，播的時候每張說一次，最後一張也說到；callback 裡和同一次更新的 `requestAnimationFrame()` 裡畫的是同一張 | `cargo test -p shell --test it script_is_told_of_the_pictures_of_a_video` |
+| | 說的每一項（時間、大小、第幾張、解了多久）、每張只說一次、換檔案後接著等、沒有新的一張時不要 frame、只有聲音的檔案不要 | `cargo test -p dom_js --test it media_elements`：`a_callback_is_told_of_each_picture`、`when_a_picture_is_seen` |
+| | 先後（在 `requestAnimationFrame()` 前面）、取消、丟例外、callback 裡再要的等下一次 | 同上：`what_callbacks_do`、`callbacks_come_before_animation_frames`；`cargo test -p dom_api --test it a_videos_callbacks` |
+| | 做一個 frame 時不管問幾次都是同一張，是那個 frame 到螢幕上時該出現的 | 元素：`a_frame_has_one_picture` |
+| | 循環時的時間是在檔案裡的；同一個時刻的兩張只算一張 | 播：`pictures_go_round_with_the_sound`、`the_last_of_a_round_is_seen_in_that`；單元：`each_has_the_next_number` |
+| | 有 callback 在等的影片沒有人拿著也不會被 GC | DOM：`what_keeps_an_element_no_one_holds` |
 
 ## 做過的檢查
 
@@ -362,3 +368,13 @@
 - **轉一張要多久**（一條 thread，release）：720p 1.2 ms、1080p 2.7 ms，轉 90 度的 1080p 2.9 ms。
 - **跨瀏覽器的測試**：`createImageBitmap-flipY.html`、`createImageBitmap-drawImage.html` 裡的 `<video>` 那幾項，machopo 和 Chrome、Edge、Firefox 一樣沒過（255，要的是 247：沒有把 BT.601 的三原色換成 sRGB 的），只有 Safari 過（wpt.fyi 2026-12-25 的結果），不改。
 - mutation test：弄壞 68 個地方，第一次漏了 14 個。4 個是程式可以簡單一點（加法不會溢位，不用 `saturating_add`；四捨五入多加的一點拿掉），改了；8 個補了測試，和改過的地方一起重跑都抓到；剩下 2 個是等價的（`docs/test-gaps.md`）。
+
+**4c**
+
+2026-12-25，同一台。
+
+- `cargo test`：`media` 490 個、`dom`、`dom_api`、`layout` 1,567 個、`dom_js` 1,078 個、`renderer` 431 個、`shell` 裡和影片、canvas、動畫有關的 64 個都過。
+- **WPT**：`video-rvfc` 的 `idlharness.window.js`、`request-video-frame-callback.html`、`-dom`、`-parallel`、`-repeating` 五個檔案、30 項都過。
+- **新的測試在很忙的機器上重複跑**（多開 30 個一直算的 process）：`shell` 和 `renderer` 的各 10 次都過。`shell` 的第一版會失敗，是測試的寫法不對：它用的跑法在頁面還沒說好時最多等 600 個 frame，而影片等下一張時，不接螢幕的瀏覽器不到 1 毫秒就做一個空的 frame。改成頁面自己回報結果的跑法，沒有這個上限。
+- mutation test：弄壞 52 個地方，第一次漏了 7 個。6 個補了測試（循環的最後一張、同一個時刻的兩張、做完 frame 之後、已經出現的那一張從什麼時候起、只有聲音的檔案、frame 的間隔），都抓到；剩下 1 個是弄壞的方式沒有意義，換成「取消一個就不叫後面的」，也抓到。沒有等價的。
+- **順便修了一個不穩定的測試**：`shell` 的 `transitions_and_animations` 在機器忙時會失敗，和影片無關。動畫從載入時開始、只有 50 毫秒，transition 晚兩個 frame 才開始，忙的時候動畫先結束，順序就反了。現在兩個從同一個 frame 開始。

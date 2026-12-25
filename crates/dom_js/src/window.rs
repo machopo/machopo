@@ -389,6 +389,24 @@ pub fn report_resize_loop_error(
     state::report(&mut scope);
 }
 
+/// "Run the video frame request callbacks" of the videos of the window that is
+/// `context`'s global, at `frame_time`.
+pub fn run_video_frames(
+    scope: &mut v8::PinScope<'_, '_>,
+    context: v8::Local<'_, v8::Context>,
+    frame_time: std::time::Instant,
+) {
+    let Some(mut scope) = state::scope(scope) else {
+        return;
+    };
+    let Some(window) = window_of(&mut scope, context) else {
+        return;
+    };
+    let global = dom::GlobalRoot::Window(window);
+    dom_api::run_video_frame_callbacks(&mut Host { scope: &mut scope }, &global, frame_time);
+    state::report(&mut scope);
+}
+
 /// HTML's "run the animation frame callbacks" of the window that is
 /// `context`'s global, at `frame_time`.
 pub fn run_animation_frames(

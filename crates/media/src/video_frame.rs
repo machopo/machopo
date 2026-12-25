@@ -26,6 +26,11 @@ pub struct VideoFrame {
     pub rotation: VideoRotation,
     pub color_space: YuvColorSpace,
     pub pixels: VideoPixels,
+    /// How many of its player's there were to be seen until it came, it too: 0 for one
+    /// that none has.
+    pub number: u32,
+    /// How long the decoder had it: from when it got the packet until it came, too.
+    pub decoding: Duration,
     /// What it is known by as an image ([`image`](Self::image)).
     pub(crate) image_id: u64,
 }
@@ -77,6 +82,8 @@ impl VideoFrame {
                 .or(config.color_space)
                 .unwrap_or_else(|| guess(info.is_full_range, natural_size(config.size).height)),
             pixels,
+            number: 0,
+            decoding: Duration::ZERO,
             image_id: ImageData::next_id(),
         }
     }

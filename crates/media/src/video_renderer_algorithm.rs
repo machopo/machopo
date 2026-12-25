@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::track_reader::MOST_KEPT;
 use crate::video::{VideoConfig, VideoPacket};
@@ -56,6 +56,8 @@ pub(crate) struct VideoRendererAlgorithm {
     part: u32,
     /// Those that came out of it, as they are seen one after another.
     ready: VecDeque<Arc<VideoFrame>>,
+    /// The number of the last one.
+    last_number: u32,
     /// How many there may be.
     most_ready: usize,
     /// The first of them is the one that is seen. Until that is known, after it was
@@ -76,6 +78,7 @@ struct Owed {
     part: u32,
     time: Duration,
     is_wanted: bool,
+    since: Instant,
 }
 
 impl VideoRendererAlgorithm {
@@ -92,6 +95,7 @@ impl VideoRendererAlgorithm {
             in_decoder: Vec::new(),
             part: 0,
             ready: VecDeque::new(),
+            last_number: 0,
             most_ready: MOST_READY,
             is_found: false,
             began: Duration::ZERO,
@@ -343,6 +347,7 @@ impl VideoRendererAlgorithm {
                 part: self.part,
                 time,
                 is_wanted: true,
+                since: Instant::now(),
             }));
             self.keeps_sent |= packet.is_key;
             if self.keeps_sent {
@@ -379,7 +384,7 @@ impl VideoRendererAlgorithm {
     }
 
     /// `frame` came out of the decoder.
-    pub(crate) fn came(&mut self, frame: VideoFrame) {
+    pub(crate) fn came(&mut self, mut frame: VideoFrame) {
         let time = frame.time;
         if let Some(place) = self.in_decoder.iter().position(|one| one.time == time) {
             let came = self.in_decoder.remove(place);
@@ -389,6 +394,7 @@ impl VideoRendererAlgorithm {
             if !came.is_wanted {
                 return;
             }
+            frame.decoding = came.since.elapsed();
         }
         // The one that is seen stays till the decoder has come to where it is.
         let is_passed = |at: Duration| at > time && at <= self.began;
@@ -400,8 +406,9 @@ impl VideoRendererAlgorithm {
             Some(last) if last > time => return,
             // Of two for the same moment the later one is seen; or it is that again.
             Some(last) if last == time => drop(self.ready.pop_back()),
-            _ => {}
+            _ => self.last_number = self.last_number.saturating_add(1),
         }
+        frame.number = self.last_number;
         self.ready.push_back(Arc::new(frame));
     }
 
@@ -581,6 +588,17 @@ mod tests {
         pictures.advance(at(5), true);
         assert_eq!(seen(&pictures), [5, 6, 7, 8]);
         assert_eq!(pictures.ready_to(), Some(at(8)));
+    }
+
+    #[test]
+    fn each_has_the_next_number() {
+        let mut pictures = groups(1);
+        sent(&mut pictures, 9, at(0));
+        // Of two for the same moment only one is seen.
+        come(&mut pictures, [0, 1, 1, 2]);
+        pictures.advance(at(0), true);
+        let numbers: Vec<_> = pictures.seen().map(|one| one.number).collect();
+        assert_eq!(numbers, [1, 2, 3]);
     }
 
     #[test]

@@ -16,6 +16,7 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use elise::{
     External, Gc, GcObject, HeapVector, JsEdge, LocalExternal, Member, Persistent, WeakMember,
@@ -26,8 +27,8 @@ use site::mixed_content::ResourceKind;
 use crate::media_controls::Shown;
 use crate::window::NativeAction;
 use crate::{
-    Cx, Dom, ExecutionContext, ImageState, IntersectionObserverPurpose, Microtasks, NameId, Node,
-    NodeId, NodeRef, ScriptCors, Window, names, sites,
+    AnimationFrame, Cx, Dom, ExecutionContext, ImageState, IntersectionObserverPurpose, Microtasks,
+    NameId, Node, NodeId, NodeRef, ScriptCors, Window, names, sites,
 };
 
 /// How often `timeupdate` fires while it plays, in milliseconds.
@@ -96,12 +97,13 @@ pub trait MediaPlayer {
     fn buffered(&self) -> Vec<(f64, f64)>;
     /// Whether any of the file came since this was last asked.
     fn take_progress(&self) -> bool;
-    /// The picture that is seen now, for whoever draws it elsewhere. None if there is
-    /// none, or if it isn't known yet which that is.
+    /// The picture that is seen now, for whoever draws it elsewhere; while a frame is
+    /// made, the one that is seen as that is, the same for all who ask. None if there
+    /// is none, or if it isn't known yet which that is.
     fn picture(&self) -> Option<VideoPicture>;
 }
 
-/// A picture of a `<video>`, as a canvas has it.
+/// A picture of a `<video>`, as script has it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VideoPicture {
     /// Upright.
@@ -110,6 +112,14 @@ pub struct VideoPicture {
     pub size: Size,
     /// The page may read it: a canvas that draws it stays origin-clean.
     pub origin_clean: bool,
+    /// How many of its player's there were until it, it too.
+    pub number: u32,
+    /// When it is seen in its file, in seconds.
+    pub time: f64,
+    /// When it is first seen on the screen, or was; if that is known.
+    pub seen_from: Option<Instant>,
+    /// How long it took to decode.
+    pub decoding: Duration,
 }
 
 /// What happens to a player, of the load it was made for.
@@ -342,6 +352,11 @@ struct MediaState {
     tasks: VecDeque<(u64, MediaTask)>,
     last_task: u64,
     steps: u8,
+    /// The number of the picture of which its `requestVideoFrameCallback()`s were told
+    /// last: 0 for none of its player's.
+    told_picture: u32,
+    /// There may be another one by now, though it doesn't play.
+    may_have_changed: bool,
     /// The number of its last load, and its player once made.
     load: u64,
     player: Option<Box<dyn MediaPlayer>>,
@@ -396,6 +411,8 @@ impl Default for MediaState {
             tasks: VecDeque::new(),
             last_task: 0,
             steps: 0,
+            told_picture: 0,
+            may_have_changed: false,
             load: 0,
             player: None,
         }
@@ -419,6 +436,10 @@ pub struct MediaData {
     delaying: Member<Node>,
     /// Its place in its execution context's list.
     listed: Member<MediaRef>,
+    /// The callbacks of `requestVideoFrameCallback()` that wait, and the last one's
+    /// handle.
+    frame_requests: Member<HeapVector<AnimationFrame>>,
+    last_frame_request: Cell<u32>,
 }
 
 /// A media element in its execution context's list, which its end looks
@@ -518,6 +539,74 @@ impl<'gc> Cx<'_, 'gc> {
         })
     }
 
+    /// `requestVideoFrameCallback()`: a new callback of `element`'s, a `<video>`, which is
+    /// the engine's to set.
+    pub fn add_video_frame_request(&self, element: NodeRef<'gc>) -> Gc<'gc, AnimationFrame> {
+        self.with_media(element, |media| {
+            // It may be told of the picture that there is by now.
+            media.state.may_have_changed = true;
+            let data = media.data.into_ref();
+            self.add_frame(&data.frame_requests, &data.last_frame_request)
+        })
+    }
+
+    /// `element`'s callback `handle` taken out, if it has it.
+    pub fn take_video_frame_request(
+        &self,
+        element: NodeRef<'gc>,
+        handle: u32,
+    ) -> Option<Gc<'gc, AnimationFrame>> {
+        let data = self.media_data(element)?.into_ref();
+        self.with_media(element, |_| self.take_frame(&data.frame_requests, handle))
+    }
+
+    /// Whether a frame may have another picture for a `requestVideoFrameCallback()` of
+    /// `context`'s videos.
+    pub fn awaits_video_frames(&self, context: Gc<'gc, ExecutionContext>) -> bool {
+        !self.videos_that_await(context).is_empty()
+    }
+
+    /// Those videos.
+    pub fn videos_that_await(&self, context: Gc<'gc, ExecutionContext>) -> Vec<NodeRef<'gc>> {
+        let Some(list) = context.media.get(self.gc) else {
+            return Vec::new();
+        };
+        let entries = (0..list.len()).filter_map(|index| list.get(self.gc, index));
+        entries
+            .filter_map(|entry| entry.element.get(self.gc))
+            .filter(|element| {
+                let data = self.media_data(*element);
+                data.is_some_and(|data| {
+                    self.read_media(*element, |state| self.awaits_picture(data, state))
+                })
+            })
+            .collect()
+    }
+
+    /// Whether the `requestVideoFrameCallback()`s of a video may have another picture in
+    /// the next frame that is made. While it plays, each frame asks for it, as
+    /// `requestAnimationFrame()` does: one that is told of a picture once that is there
+    /// is late for the frame that shows it (Blink has that, and asks in each frame when
+    /// a video has nearly as many pictures as the screen).
+    fn awaits_picture(&self, data: Gc<'gc, MediaData>, state: &MediaState) -> bool {
+        let requests = data.into_ref().frame_requests.get(self.gc);
+        state.may_have_picture() && requests.is_some_and(|requests| !requests.is_empty())
+    }
+
+    /// The picture of `element`'s, a `<video>`, that its callbacks weren't told of, and
+    /// their handles in the order in which they are called: from now on they were.
+    pub fn next_video_frame(&self, element: NodeRef<'gc>) -> Option<(VideoPicture, Vec<u32>)> {
+        let picture = self.video_picture(element);
+        self.with_media(element, |media| {
+            media.state.may_have_changed = false;
+            let told = &mut media.state.told_picture;
+            let picture = picture.filter(|picture| picture.number != *told)?;
+            *told = picture.number;
+            let data = media.data.into_ref();
+            Some((picture, self.frame_handles(&data.frame_requests)))
+        })
+    }
+
     /// The poster of `element`, a `<video>`, while that is what it shows (Blink's
     /// `LayoutVideo::GetDisplayMode`), even if it is still to come: none
     /// without one, or if it can't be had, as HTML has it (Blink shows
@@ -561,6 +650,8 @@ impl<'gc> Cx<'_, 'gc> {
                 failed_sources: None,
                 delaying: None,
                 listed: None,
+                frame_requests: None,
+                last_frame_request: Cell::new(0),
             },
         );
         data.media.set(self.gc, Some(media));
@@ -1344,6 +1435,13 @@ impl<'gc> Cx<'_, 'gc> {
 }
 
 impl MediaState {
+    /// Whether its picture may be another one than script was told of last.
+    fn may_have_picture(&self) -> bool {
+        let goes_on = self.playing && self.ready > MediaReadyState::CurrentData;
+        let has_one = self.ready >= MediaReadyState::CurrentData && self.video.is_some();
+        has_one && (goes_on || self.may_have_changed)
+    }
+
     /// Whether a poster would be shown, not the file's pictures.
     fn shows_poster(&self) -> bool {
         self.show_poster || !self.has_picture
@@ -1416,6 +1514,7 @@ impl<'gc> Media<'_, '_, 'gc> {
             || self.state.network == MediaNetworkState::Loading
             || self.state.seeking
             || (self.state.player.is_some() && self.would_play())
+            || self.cx.awaits_picture(self.data, &self.state)
     }
 
     /// Its place in its document's list, as it is now.
@@ -1911,6 +2010,7 @@ impl<'gc> Media<'_, '_, 'gc> {
     /// The player, or the one asked for, is wanted no more.
     fn drop_player(&mut self) {
         self.state.player = None;
+        self.state.told_picture = 0;
         self.set_video(None);
         self.set_has_picture(false);
         self.state.playing = false;
@@ -2103,6 +2203,7 @@ impl<'gc> Media<'_, '_, 'gc> {
         if ready >= CurrentData && self.state.video.is_some() {
             self.set_has_picture(true);
         }
+        self.state.may_have_changed = true;
         let sought = self.state.seeking && ready >= CurrentData;
         if sought {
             self.finish_seek();
@@ -2389,6 +2490,7 @@ impl<'gc> Media<'_, '_, 'gc> {
             self.start_update_timer(None);
         } else {
             self.state.update_timer = 0;
+            self.state.may_have_changed = true;
         }
     }
 

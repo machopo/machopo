@@ -1,10 +1,12 @@
 //! `HTMLAudioElement` and `HTMLVideoElement` from script: `Audio()`, the interfaces and their
 //! constants, the members reflected, what it loads asked of the load sink
 //! once script is done, `play()`'s promise settled in a task or by `load()`
-//! before it returns, and its events' order beside the microtasks'.
+//! before it returns, and its events' order beside the microtasks'; and the callbacks
+//! of `requestVideoFrameCallback()`.
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use dom::{MediaLoad, MediaPlayerEvent, MediaPreload, MediaReadyState, VideoPicture};
 use dom_api::{FetchOrigin, FrameId, LoadSink, ScriptEngine};
@@ -378,4 +380,227 @@ fn however_it_is_made() {
         loaded("document.body.prepend(document.body.lastChild);"),
         [""; 0]
     );
+}
+
+// --- requestVideoFrameCallback() ------------------------------------------------------
+
+/// The `number`th picture, of 6 by 4 pixels that are twice as wide as they are high.
+fn picture(number: u32, seen_from: Option<Instant>) -> Option<VideoPicture> {
+    Some(VideoPicture {
+        image: gfx::ImageData::decoded(gfx::Size::new(6, 4), vec![255; 96]),
+        size: gfx::Size::new(12, 4),
+        origin_clean: true,
+        number,
+        time: f64::from(number) / 8.0,
+        seen_from,
+        decoding: Duration::from_micros(12_345),
+    })
+}
+
+/// The `at`th player asked for told of `events`.
+fn tell(page: &mut Page, sink: &Sink, at: usize, events: &[MediaPlayerEvent]) {
+    let load = sink.0.borrow()[at].0.clone();
+    page.engine.dom_mut().mutate(|cx| {
+        let element = cx.node_by_id(load.element).expect("the element");
+        for event in events {
+            cx.media_player_event(element, load.player, event);
+        }
+    });
+}
+
+const METADATA: MediaPlayerEvent = MediaPlayerEvent::Metadata {
+    duration: 4.0,
+    video: Some(gfx::Size::new(12, 4)),
+    has_sound: true,
+};
+
+/// Whether a frame was wanted, and what the callbacks logged that ran in it.
+fn frame(page: &mut Page) -> (bool, String) {
+    let wanted = page.engine.has_animation_frames();
+    page.engine.run_animation_frames(Instant::now());
+    (wanted, page.value("log.splice(0).join()"))
+}
+
+#[test]
+fn a_callback_is_told_of_each_picture() {
+    use MediaReadyState::{CurrentData, EnoughData};
+    let (mut page, sink) = page();
+    page.exec(
+        "var v = document.createElement('video');
+         v.src = 'a.mp4';
+         var last;
+         function ask(name) {
+           return v.requestVideoFrameCallback((...told) => {
+             last = told;
+             log.push(name + told[1].presentedFrames);
+           });
+         }",
+    );
+    let nothing = |wanted: bool| (wanted, String::new());
+    let told = |what: &str| (true, what.to_owned());
+    assert_eq!(page.value("ask('a')"), "1");
+    page.engine.perform_microtask_checkpoint();
+    assert_eq!(frame(&mut page), nothing(false), "there is no file yet");
+    *sink.1.borrow_mut() = picture(1, None);
+    tell(&mut page, &sink, 0, &[METADATA]);
+    assert_eq!(frame(&mut page), nothing(false), "nor a picture");
+    let ready = MediaPlayerEvent::Ready;
+    tell(&mut page, &sink, 0, &[ready(CurrentData)]);
+    assert_eq!(frame(&mut page), told("a1"));
+    assert_eq!(
+        page.value("[last[0] == last[1].presentationTime, delete last[1].presentationTime]"),
+        "true,true"
+    );
+    assert_eq!(
+        page.value("[last[0] == last[1].expectedDisplayTime, delete last[1].expectedDisplayTime]"),
+        "true,true"
+    );
+    assert_eq!(
+        page.value("JSON.stringify(last[1])"),
+        r#"{"height":4,"mediaTime":0.125,"presentedFrames":1,"processingDuration":0.0123,"width":6}"#
+    );
+
+    // It is told of one once, and nobody asks again before there may be another one.
+    page.exec("ask('b')");
+    assert_eq!(frame(&mut page), nothing(true));
+    *sink.1.borrow_mut() = picture(2, None);
+    assert_eq!(frame(&mut page), nothing(false));
+    tell(&mut page, &sink, 0, &[ready(EnoughData)]);
+    assert_eq!(frame(&mut page), told("b2"));
+    assert_eq!(frame(&mut page), nothing(false), "none waits");
+
+    // As it plays there may be at any time.
+    page.exec("ask('c'); v.play()");
+    for _ in 0..3 {
+        assert_eq!(frame(&mut page), nothing(true));
+    }
+    *sink.1.borrow_mut() = picture(3, None);
+    assert_eq!(frame(&mut page), told("c3"));
+    assert_eq!(frame(&mut page), nothing(false));
+    // But not where its file isn't there.
+    page.exec("ask('d')");
+    tell(&mut page, &sink, 0, &[ready(CurrentData)]);
+    assert_eq!(frame(&mut page), nothing(true));
+    assert_eq!(frame(&mut page), nothing(false));
+    tell(&mut page, &sink, 0, &[ready(EnoughData)]);
+    assert_eq!(frame(&mut page), nothing(true));
+    // Or once it is paused, which may be after another one was seen.
+    page.exec("v.pause()");
+    *sink.1.borrow_mut() = picture(4, None);
+    assert_eq!(frame(&mut page), told("d4"));
+    page.exec("ask('e'); ask('f')");
+    assert_eq!(frame(&mut page), nothing(true));
+    assert_eq!(frame(&mut page), nothing(false));
+
+    // Those that wait do so for the next file too, whose pictures are others.
+    page.exec("v.src = 'b.mp4'");
+    page.engine.perform_microtask_checkpoint();
+    assert_eq!(frame(&mut page), nothing(false));
+    tell(&mut page, &sink, 1, &[METADATA, ready(EnoughData)]);
+    assert_eq!(frame(&mut page), told("e4,f4"));
+
+    // One that has only sound has none, and may play for long.
+    page.exec("ask('g'); v.src = 'c.mp3'; v.play()");
+    page.engine.perform_microtask_checkpoint();
+    let sound = MediaPlayerEvent::Metadata {
+        duration: 4.0,
+        video: None,
+        has_sound: true,
+    };
+    *sink.1.borrow_mut() = None;
+    tell(&mut page, &sink, 2, &[sound, ready(EnoughData)]);
+    assert_eq!(page.value("v.paused"), "false");
+    assert_eq!(frame(&mut page), nothing(false));
+}
+
+/// One that is seen by now was given to the screen before: the times go up from picture
+/// to picture then too.
+#[test]
+fn when_a_picture_is_seen() {
+    let (mut page, sink) = page();
+    page.exec("var v = document.createElement('video'); v.src = 'a.mp4'; v.play()");
+    page.engine.perform_microtask_checkpoint();
+    let ready = MediaPlayerEvent::Ready(MediaReadyState::EnoughData);
+    tell(&mut page, &sink, 0, &[METADATA, ready]);
+    let start = Instant::now();
+    let after = |millis| start + Duration::from_millis(millis);
+    for (number, seen_from, expected) in [
+        (1, 500, "-500,-500"),
+        (2, 1_000, "0,0"),
+        (3, 1_500, "500,0"),
+    ] {
+        page.exec(
+            "v.requestVideoFrameCallback((now, metadata) => {
+               for (const time of [metadata.expectedDisplayTime, metadata.presentationTime]) {
+                 log.push(Math.round((time - now) / 10) * 10 || 0);
+               }
+             });",
+        );
+        *sink.1.borrow_mut() = picture(number, Some(after(seen_from)));
+        page.engine.run_animation_frames(after(1_000));
+        assert_eq!(page.value("log.splice(0).join()"), expected, "{number}");
+    }
+}
+
+/// What callbacks ask for waits for the next picture, and what they cancel isn't
+/// called; what they throw is told, and the others go on.
+#[test]
+fn what_callbacks_do() {
+    let (mut page, sink) = page();
+    page.exec(
+        "var v = document.createElement('video');
+         v.src = 'a.mp4';
+         onerror = message => { log.push(message); return true };
+         var time, ids = [
+           v.requestVideoFrameCallback(now => {
+             time = now;
+             log.push('first');
+             v.cancelVideoFrameCallback(2);
+             ids.push(v.requestVideoFrameCallback(() => log.push('later')));
+             Promise.resolve().then(() => log.push('microtask'));
+           }),
+           v.requestVideoFrameCallback(() => log.push('canceled')),
+           v.requestVideoFrameCallback(() => { throw new Error('thrown') }),
+           v.requestVideoFrameCallback(function () {
+             'use strict';
+             log.push(String(this));
+           }),
+           document.createElement('video').requestVideoFrameCallback(() => {}),
+         ];
+         requestAnimationFrame(now => log.push(now === time));",
+    );
+    page.engine.perform_microtask_checkpoint();
+    let ready = MediaPlayerEvent::Ready(MediaReadyState::EnoughData);
+    *sink.1.borrow_mut() = picture(1, None);
+    tell(&mut page, &sink, 0, &[METADATA, ready]);
+    let first = "first,microtask,Uncaught Error: thrown,undefined,true";
+    assert_eq!(frame(&mut page), (true, first.to_owned()));
+    assert_eq!(page.value("ids.join()"), "1,2,3,4,1,5");
+    page.exec("v.play()");
+    *sink.1.borrow_mut() = picture(2, None);
+    assert_eq!(frame(&mut page), (true, "later".to_owned()));
+    assert_eq!(page.value("v.requestVideoFrameCallback(1)"), "!TypeError");
+}
+
+/// The videos of all documents come before the animation frames of any.
+#[test]
+fn callbacks_come_before_animation_frames() {
+    let (mut page, sink) = page();
+    page.exec(
+        "var frame = document.body.appendChild(document.createElement('iframe'));
+         for (const [name, w] of [['page', window], ['frame', frame.contentWindow]]) {
+           const video = w.document.createElement('video');
+           video.src = 'https://example.test/a.mp4';
+           video.requestVideoFrameCallback(() => log.push(`${name}'s video`));
+           w.requestAnimationFrame(() => log.push(name));
+         }",
+    );
+    page.engine.perform_microtask_checkpoint();
+    *sink.1.borrow_mut() = picture(1, None);
+    let ready = MediaPlayerEvent::Ready(MediaReadyState::EnoughData);
+    for at in 0..2 {
+        tell(&mut page, &sink, at, &[METADATA, ready.clone()]);
+    }
+    let log = "page's video,frame's video,page,frame";
+    assert_eq!(frame(&mut page), (true, log.to_owned()));
 }

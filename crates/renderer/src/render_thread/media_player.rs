@@ -67,6 +67,20 @@ pub(crate) enum MediaEvent {
     Stream(VideoStreamId),
 }
 
+/// When something will be on the screen, by either clock.
+#[derive(Clone, Copy)]
+struct SeenAt(TimeTicks, Instant);
+
+impl SeenAt {
+    fn after(interval: Duration) -> Self {
+        let (ticks, instant) = (TimeTicks::now(), Instant::now());
+        Self(
+            ticks.checked_add(interval).unwrap_or(ticks),
+            instant.checked_add(interval).unwrap_or(instant),
+        )
+    }
+}
+
 /// The renderer's players.
 // Shared (`Rc`) by the render thread, which gives them their responses, and the
 // local roots' load sinks, which make them.
@@ -85,6 +99,8 @@ struct Shared {
     players: RefCell<HashMap<u64, Rc<ElementPlayer>>>,
     /// By the last request each has sent for its file.
     by_request: RefCell<HashMap<u64, Rc<ElementPlayer>>>,
+    /// What is drawn now, while a frame is made.
+    frame: Cell<Option<SeenAt>>,
 }
 
 impl Default for MediaPlayers {
@@ -95,6 +111,7 @@ impl Default for MediaPlayers {
             video_memory: VideoMemory::new(),
             players: RefCell::default(),
             by_request: RefCell::default(),
+            frame: Cell::new(None),
         }))
     }
 }
@@ -157,6 +174,7 @@ impl MediaPlayers {
             seeks: Cell::new(0),
             rounds: Cell::new(0),
             started: RefCell::new(None),
+            picture: RefCell::new(None),
             head: RefCell::new(None),
             opaque: Cell::new(false),
             ready: Cell::new(None),
@@ -191,6 +209,21 @@ impl MediaPlayers {
             Some((player.element, shown))
         })
         .collect()
+    }
+
+    /// A frame is made from now on, which will be on the screen in `interval`: until
+    /// [`frame_made`](Self::frame_made) script has the pictures that are seen then,
+    /// each time the same.
+    pub(super) fn make_frame(&self, interval: Duration) {
+        self.0.frame.set(Some(SeenAt::after(interval)));
+    }
+
+    pub(super) fn frame_made(&self) {
+        self.0.frame.set(None);
+        for player in self.0.players.borrow().values() {
+            // Its decoder may have only so many.
+            player.picture.take();
+        }
     }
 
     /// The one whose file request `request_id` is for.
@@ -272,6 +305,8 @@ pub(super) struct ElementPlayer {
     rounds: Cell<u32>,
     /// Once its response has come.
     started: RefCell<Option<Started>>,
+    /// What script had in the frame that is made.
+    picture: RefCell<Option<VideoPicture>>,
     /// Kept for DevTools.
     head: RefCell<Option<Box<ResponseHead>>>,
     /// The file is of another origin, and the page may know nothing of it.
@@ -719,13 +754,33 @@ impl dom::MediaPlayer for Handle {
     }
 
     fn picture(&self) -> Option<VideoPicture> {
+        let mut kept = self.player.picture.borrow_mut();
+        if let Some(picture) = &*kept {
+            return Some(picture.clone());
+        }
+        let frame = self.players.0.frame.get();
+        let SeenAt(now, instant) = SeenAt::after(Duration::ZERO);
+        let SeenAt(at, seen_at) = frame.unwrap_or(SeenAt(now, instant));
         let started = self.player.started.borrow();
-        let picture = started.as_ref()?.player.picture(TimeTicks::now())?;
-        Some(VideoPicture {
-            image: picture.image()?,
-            size: picture.shown_size(),
+        let seen = started.as_ref()?.player.picture(at)?;
+        let picture = VideoPicture {
+            image: seen.frame.image()?,
+            size: seen.frame.shown_size(),
             origin_clean: !self.player.opaque.get(),
-        })
+            number: seen.frame.number,
+            time: seen.time.as_secs_f64(),
+            seen_from: seen.due.and_then(|due| {
+                if due > now {
+                    return Some(seen_at);
+                }
+                instant.checked_sub(now.saturating_since(due))
+            }),
+            decoding: seen.frame.decoding,
+        };
+        if frame.is_some() {
+            *kept = Some(picture.clone());
+        }
+        Some(picture)
     }
 }
 
@@ -1238,6 +1293,75 @@ mod tests {
             let picture = handle.picture().expect("the first");
             assert_eq!(picture.origin_clean, origin_clean, "{tainting:?}");
         }
+    }
+
+    /// While a frame is made, all who ask have the picture that is seen with it.
+    #[test]
+    fn a_frame_has_one_picture() {
+        let viz = Images::new();
+        let mut main = Main::new();
+        main.images = Some(Arc::clone(&viz.images));
+        let handle = main.player_of(1, MediaPreload::Auto, true);
+        let bytes = file();
+        let len = bytes.len();
+        drop(main.respond(1, bytes, Some(len)));
+        main.players.of(1).unwrap().respond_end(true);
+        main.until(&ready(MediaReadyState::EnoughData));
+        let asks = || handle.picture().expect("one");
+        let first = asks();
+        assert_eq!((first.number, first.time, first.seen_from), (1, 0.0, None));
+
+        handle.set_loop(true);
+        handle.play();
+        let give_up = Instant::now() + Duration::from_secs(60);
+        let until = |is_it: &dyn Fn(&VideoPicture) -> bool| {
+            loop {
+                let picture = asks();
+                if is_it(&picture) {
+                    break picture;
+                }
+                assert!(Instant::now() < give_up, "{picture:?}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let now = until(&|picture| picture.number >= 4);
+        assert!(now.time > 0.0 && now.decoding > Duration::ZERO);
+        // It is seen from the same moment on, whenever that is asked.
+        until(&|first| {
+            std::thread::sleep(Duration::from_millis(10));
+            let again = asks();
+            let [first_from, from] = [first, &again].map(|one| one.seen_from.expect("known"));
+            let apart = from.max(first_from) - from.min(first_from);
+            from < Instant::now()
+                && again.number == first.number
+                && apart < Duration::from_millis(5)
+        });
+
+        // Three pictures long.
+        let interval = Duration::from_millis(125);
+        let (before, after, picture) = loop {
+            let now = asks();
+            let before = Instant::now();
+            main.players.make_frame(interval);
+            let after = Instant::now();
+            let picture = asks();
+            // Unless this thread had to wait, or the decoder.
+            let is_late = Instant::now() >= before + interval / 4;
+            if !is_late && picture.number >= now.number + 2 {
+                break (before, after, picture);
+            }
+            main.players.frame_made();
+            assert!(Instant::now() < give_up, "{picture:?}");
+        };
+        let seen_from = picture.seen_from.expect("it is known");
+        assert!((before + interval..=after + interval).contains(&seen_from));
+        // Until others are long there.
+        std::thread::sleep(2 * interval);
+        assert_eq!(asks(), picture);
+        main.players.frame_made();
+        // From then on it is the one of now, each time.
+        let next = until(&|one| one.number > picture.number);
+        until(&|one| one.number > next.number);
     }
 
     #[test]

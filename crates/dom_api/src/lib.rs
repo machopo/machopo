@@ -177,7 +177,7 @@ mod xhr;
 /// `auto` resolved.
 pub use ::computed_style::CursorKeyword;
 pub use animation::{notice_steps, settle_animation_notices, settle_started_animations};
-pub use animation_frame::run_animation_frame_callbacks;
+pub use animation_frame::{run_animation_frame_callbacks, run_video_frame_callbacks};
 pub use animations::{AnimationsUpdate, update_animations};
 pub use blob::{
     BlobPullResult, BlobReadEvent, BlobReadKind, PendingRemoteBlobRead, RemoteBlobConsumer,

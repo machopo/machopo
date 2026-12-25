@@ -3506,6 +3506,18 @@ pub trait ScriptHost {
         unreachable!("a host running animation frames calls their callbacks")
     }
 
+    /// Calls a `<video>`'s callback `request` with `time` and a new object of
+    /// `metadata` (a `VideoFrameCallbackMetadata`), as an animation frame's.
+    fn call_video_frame(
+        &mut self,
+        request: &Persistent<dom::AnimationFrame>,
+        time: f64,
+        metadata: Vec<(&'static str, DictValue)>,
+    ) {
+        let _ = (request, time, metadata);
+        unreachable!("a host running video frame callbacks calls them")
+    }
+
     /// Calls `timer`'s callback (HTML's timer task: its arguments the
     /// timer's, `this` its window, `window`), reporting what it throws; no
     /// microtask checkpoint after (the caller's, once the timer's nesting
@@ -5354,6 +5366,8 @@ callback_functions! {
     IdleRequestCallback;
     /// Geolocation's success callback: a function, as above.
     PositionCallback;
+    /// `requestVideoFrameCallback()`'s: a function, as above.
+    VideoFrameRequestCallback;
 }
 
 /// Geolocation's `PositionErrorCallback?`, a member's second callback: a

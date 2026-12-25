@@ -1043,6 +1043,10 @@ fn wide_picture(origin_clean: bool) -> dom::VideoPicture {
         image: gfx::ImageData::decoded(gfx::Size::new(4, 4), vec![255; 64]),
         size: gfx::Size::new(8, 4),
         origin_clean,
+        number: 1,
+        time: 0.0,
+        seen_from: None,
+        decoding: std::time::Duration::ZERO,
     }
 }
 

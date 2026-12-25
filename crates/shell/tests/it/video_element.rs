@@ -4,6 +4,7 @@
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::path::Path;
+use std::time::Duration;
 
 use shell::headless::{self, Frame};
 
@@ -12,9 +13,14 @@ const SIZE: gfx::Size = gfx::Size::new(200, 100);
 /// Four colors, held sideways: 64 by 96 as it is shown.
 const TURNED: &str = "../../tests/reftests/video/resources/quadrants-turned.mp4";
 
-/// `body` on a page of `test`'s, as it is once loaded. The file is beside it as
-/// `turned.mp4`, and as `unknown.mp4` with pictures that nobody has heard of.
+/// `body` on a page of `test`'s, as it is once loaded.
 fn render(test: &str, body: &str) -> Frame {
+    headless::render(&page(test, body), SIZE, 1.0, true).expect("drawn")
+}
+
+/// Where the page is. The file is beside it as `turned.mp4`, and as `unknown.mp4` with
+/// pictures that nobody has heard of.
+fn page(test: &str, body: &str) -> String {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("shell-video-element")
         .join(test);
@@ -32,8 +38,7 @@ fn render(test: &str, body: &str) -> Frame {
          {body}"
     );
     std::fs::write(&page, html).unwrap();
-    let url = net::file_url(&page).expect("an absolute path");
-    headless::render(&url, SIZE, 1.0, true).expect("drawn")
+    net::file_url(&page).expect("an absolute path")
 }
 
 /// Checks that the picture is at (20, 0), beside `around`.
@@ -256,4 +261,58 @@ fn a_videos_controls_are_over_its_picture() {
     // The button that plays: a white triangle, 24px from the left and 48 from
     // the bottom.
     assert!(near(at(100 + 24, 90 - 48), [255; 3]), "{:?}", at(124, 42));
+}
+
+/// Nothing else has the page make a frame: the video isn't even in it.
+#[test]
+fn script_is_told_of_the_pictures_of_a_video() {
+    let video = Path::new(env!("CARGO_MANIFEST_DIR")).join("../media/tests/data/pictures.mp4");
+    let video = std::fs::read(video).unwrap();
+    let page = page(
+        "callbacks",
+        &format!(
+            "<canvas width=178 height=146></canvas>
+             <script>
+               const canvas = document.querySelector('canvas');
+               const context = canvas.getContext('2d', {{ willReadFrequently: true }});
+               const video = document.createElement('video');
+               const pixels = () => {{
+                 context.drawImage(video, 0, 0);
+                 return context.getImageData(0, 0, 178, 146).data.join();
+               }};
+               const told = [];
+               let same = true;
+               video.requestVideoFrameCallback(function each(now, metadata) {{
+                 told.push({{ now, ...metadata }});
+                 const seen = pixels();
+                 // Another one is due by the time that the frame is made; every other
+                 // time, for the next one to be told before it is due.
+                 while (told.length % 2 && performance.now() < now + 60);
+                 requestAnimationFrame(() => same &&= pixels() === seen);
+                 video.requestVideoFrameCallback(each);
+               }});
+               video.onended = function done() {{
+                 const last = told.at(-1).mediaTime;
+                 if (last < 1.95) return setTimeout(done);
+                 const rises = name => told.every((one, at) => !at || told[at - 1][name] < one[name]);
+                 const names = ['mediaTime', 'presentedFrames', 'presentationTime', 'expectedDisplayTime'];
+                 testRunner.reportHarnessResults([
+                   same,
+                   told.length > 2 && told.length < 49,
+                   names.filter(rises).length,
+                   told.every(one => one.width === 178 && one.height === 146),
+                   told.some(one => one.now < one.expectedDisplayTime),
+                 ].join());
+               }};
+               video.muted = true;
+               // A file of the page's own, whose pictures it may read.
+               video.src = URL.createObjectURL(new Blob([new Uint8Array({video:?})]));
+               video.play();
+             </script>"
+        ),
+    );
+    // Its frames aren't counted: they are made as fast as they can be, one after
+    // another, while a picture is waited for.
+    let told = headless::run_testharness(&page, Duration::from_secs(30), Default::default());
+    assert_eq!(told.unwrap(), "true,true,4,true,true");
 }

@@ -143,6 +143,7 @@ impl Player {
             measured: false,
             looping: false,
             round: 0,
+            round_before: 0,
             turns: VecDeque::new(),
             rounds: 0,
             working: false,
@@ -280,7 +281,7 @@ impl Player {
         if let Some(video) = &mut state.video {
             video.restart();
         }
-        (state.round, state.rounds) = (0, 0);
+        (state.round, state.round_before, state.rounds) = (0, 0, 0);
         state.turns.clear();
         state.end = None;
         state.over = None;
@@ -411,14 +412,29 @@ impl Player {
     /// even if they are nowhere on the screen. If that was let go of, as nobody had
     /// asked for so long, this one is the last that anybody could see, and the next
     /// ones are those that are due.
-    pub fn picture(&self, at: TimeTicks) -> Option<Arc<VideoFrame>> {
+    pub fn picture(&self, at: TimeTicks) -> Option<SeenPicture> {
         let mut state = self.0.lock();
-        let picture = state.picture_at(at);
-        if state.is_looked_at(TimeTicks::now()) {
+        let now = TimeTicks::now();
+        let picture = state.picture_at(at).map(|frame| SeenPicture {
+            time: state.in_file(frame.time),
+            due: state.due_at(frame.time),
+            frame,
+        });
+        if state.is_looked_at(now) {
             self.0.see_to_pictures(&mut state);
         }
         picture
     }
+}
+
+/// What a player has for somebody who asks for its picture.
+pub struct SeenPicture {
+    pub frame: Arc<VideoFrame>,
+    /// When it is seen in its file, in whichever round it is.
+    pub time: Duration,
+    /// When it is, or was, first seen by the clock, if that is known: one that was
+    /// there before it played was at no such time.
+    pub due: Option<TimeTicks>,
 }
 
 impl Drop for Player {
@@ -468,8 +484,9 @@ struct State {
     measured: bool,
     /// It is to go on from its start at its end.
     looping: bool,
-    /// The moment with which the round began that is heard.
+    /// The moment with which the round began that is heard, and the one before it.
     round: u64,
+    round_before: u64,
     /// And those after it, as far as they are decoded.
     turns: VecDeque<u64>,
     /// How many there have been.
@@ -631,7 +648,7 @@ impl State {
         }
         // Only once some of the next round is heard: that may be long in coming.
         while let Some(turn) = self.turns.pop_front_if(|turn| frames(*turn) < self.heard) {
-            self.round = turn;
+            (self.round_before, self.round) = (self.round, turn);
             self.rounds = self.rounds.wrapping_add(1);
         }
         self.heard

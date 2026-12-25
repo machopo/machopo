@@ -2272,14 +2272,8 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         &mut self,
         members: Vec<(&'static str, dom_api::typed::DictValue)>,
     ) {
-        let scope = self.scope.scope();
-        let object = v8::Object::new(scope);
-        for (name, value) in members {
-            let key = templates::string(scope, name);
-            let value = dict_value(scope, value);
-            object.create_data_property(scope, key.into(), value);
-        }
-        self.rv().set(object.into());
+        let object = dictionary(self.scope.scope(), members);
+        self.rv().set(object);
     }
 
     pub(crate) fn finish_records(
@@ -2822,16 +2816,22 @@ fn dict_value<'s>(
         dom_api::typed::DictValue::String(value) => templates::string(scope, &value).into(),
         dom_api::typed::DictValue::Number(value) => v8::Number::new(scope, value).into(),
         dom_api::typed::DictValue::Null => v8::null(scope).into(),
-        dom_api::typed::DictValue::Object(members) => {
-            let obj = v8::Object::new(scope);
-            for (name, member_value) in members {
-                let key = templates::string(scope, name);
-                let val = dict_value(scope, member_value);
-                obj.create_data_property(scope, key.into(), val);
-            }
-            obj.into()
-        }
+        dom_api::typed::DictValue::Object(members) => dictionary(scope, members),
     }
+}
+
+/// A new object with `members`, a dictionary's.
+pub(crate) fn dictionary<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    members: Vec<(&'static str, dom_api::typed::DictValue)>,
+) -> v8::Local<'s, v8::Value> {
+    let object = v8::Object::new(scope);
+    for (name, value) in members {
+        let key = templates::string(scope, name);
+        let value = dict_value(scope, value);
+        object.create_data_property(scope, key.into(), value);
+    }
+    object.into()
 }
 
 /// The value an `ApiError` rejects a promise with, made in `scope`.

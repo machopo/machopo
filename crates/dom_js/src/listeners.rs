@@ -12,7 +12,7 @@ use dom::{ErrorInfo, ObjectRef, ObjectRoot, Timer, Window};
 use dom_api::{ApiCx, Reported, ScriptHost};
 use elise::Persistent;
 
-use crate::front::wrapper_of;
+use crate::front::{dictionary, wrapper_of};
 use crate::state::{self, Scope};
 use crate::templates::string;
 
@@ -543,7 +543,20 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         frame: &Persistent<dom::AnimationFrame>,
         time: f64,
     ) {
-        run_callback(self.scope, |scope| call_animation_frame(scope, frame, time));
+        run_callback(self.scope, |scope| {
+            call_animation_frame(scope, frame, time, None)
+        });
+    }
+
+    fn call_video_frame(
+        &mut self,
+        request: &Persistent<dom::AnimationFrame>,
+        time: f64,
+        metadata: Vec<(&'static str, dom_api::typed::DictValue)>,
+    ) {
+        run_callback(self.scope, |scope| {
+            call_animation_frame(scope, request, time, Some(metadata))
+        });
     }
 
     fn run_classic_script(
@@ -1693,13 +1706,14 @@ fn call_handler<'s>(
     threw
 }
 
-/// An animation frame callback called with the frame's time, `this`
-/// undefined (WebIDL's "invoke a callback function"); what it throws
-/// reported in its realm.
+/// An animation frame callback called with the frame's time, or a video's with
+/// what its picture is too, `this` undefined (WebIDL's "invoke a callback
+/// function"); what it throws reported in its realm.
 fn call_animation_frame(
     scope: &mut Scope<'_, '_, '_>,
     frame: &Persistent<dom::AnimationFrame>,
     time: f64,
+    metadata: Option<Vec<(&'static str, dom_api::typed::DictValue)>>,
 ) {
     let callback = {
         let (state, mut no_gc) = scope.state();
@@ -1716,10 +1730,11 @@ fn call_animation_frame(
     };
     in_realm_of(scope, function.into(), |scope| {
         let scope = scope.scope();
-        let time = v8::Number::new(scope, time);
+        let mut arguments = vec![v8::Number::new(scope, time).into()];
+        arguments.extend(metadata.map(|members| dictionary(scope, members)));
         let this = v8::undefined(scope);
         v8::tc_scope!(let scope, scope);
-        if function.call(scope, this.into(), &[time.into()]).is_none() {
+        if function.call(scope, this.into(), &arguments).is_none() {
             report_caught(scope, ReportAt::RealmOf(function.into()));
         }
     });
