@@ -38,7 +38,7 @@
 | 拆在哪裡 | main thread（在 worker 裡就是 worker 的），一個 task 最多 128 KiB | demuxer 的 `TaskQueue`，不在 main thread | 平台決定；macOS、iOS 在自己的 `WorkQueue`（`SourceBufferPrivateAVFObjC` 的 `m_appendQueue`），不在 main thread |
 | 怎麼拆 | 自己的 `StreamParser`，推的 | `ContainerParser` 找段落的邊界，再用一般的 demuxer 讀那一段 | 平台的 parser，推的 |
 | 放在哪裡 | `SourceBufferStream`：一段一段的 `SourceBufferRange`，每段照 GOP 索引 | `TrackBuffersManager`：一段一個陣列 | `TrackBuffer` 的 `SampleMap` |
-| 額度 | 每條軌：影像 150 MiB、聲音 12 MiB；低階的機器 30、2 | 每個 `SourceBuffer`：有影像的 150 MiB、只有聲音的 20 MiB | 每個 `SourceBuffer` 304 MB（註解寫的），只有聲音的是它的一成 |
+| 額度 | 每條軌：影像 150 MiB、聲音 12 MiB；低階的機器 30、2 | 每個 `SourceBuffer`：有影像的 150 MiB、只有聲音的 20 MiB | 每個 `SourceBuffer` 約 304 MB（設定的說明寫的；平台可以自己訂），只有聲音的是它的一成 |
 | 滿了丟哪些 | 剛餵的和現在之間的、播過的（照 GOP），再從最後面往回 | 播過的，再丟後面的；算是在別的 thread 做，這一次可能先失敗 | 播過的，再丟後面的，一次一段時間 |
 | 聲音中途換設定 | 用 `AudioBufferConverter` 轉成輸出的格式 | 沒有查 | 交給系統【推論】 |
 | `SourceBuffer.audioTracks` 等 | 在開關後面 | 沒有 | 有 |
