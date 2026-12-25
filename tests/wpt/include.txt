@@ -1394,6 +1394,53 @@ mimesniff/media/media-sniff.window.js
 media-playback-quality/
 video-rvfc/
 
+# Media Source Extensions, given MP4: what it is opened, given, asked and ended
+# by, and that it plays. Not those of WebM only, of another size or codec midway
+# (`changeType()`), of `setLiveSeekableRange()`, of the quota, of `audioTracks`
+# and the like, in workers, and those that hear it with an `AudioContext`.
+media-source/SourceBuffer-appendWindowEnd-rounding.html
+media-source/SourceBuffer-short-frame-endOfStream.html
+media-source/URL-createObjectURL-null.html
+media-source/URL-createObjectURL-revoke.html
+media-source/URL-createObjectURL.html
+media-source/mediasource-addsourcebuffer.html
+media-source/mediasource-append-buffer.html
+media-source/mediasource-appendbuffer-sharedarraybuffer.window.js
+media-source/mediasource-appendwindow.html
+media-source/mediasource-attach-stops-delaying-load-event.html
+media-source/mediasource-buffered-seek.html
+media-source/mediasource-buffered.html
+media-source/mediasource-closed.html
+media-source/mediasource-config-change-mp4-a-bitrate.html
+media-source/mediasource-config-change-mp4-av-audio-bitrate.html
+media-source/mediasource-config-change-mp4-av-video-bitrate.html
+media-source/mediasource-config-change-mp4-v-bitrate.html
+media-source/mediasource-detach.html
+media-source/mediasource-duration-boundaryconditions.html
+media-source/mediasource-duration.html
+media-source/mediasource-endofstream-invaliderror.html
+media-source/mediasource-endofstream.html
+media-source/mediasource-errors.html
+media-source/mediasource-getvideoplaybackquality.html
+media-source/mediasource-h264-play-starved.html
+media-source/mediasource-is-type-supported.html
+media-source/mediasource-multiple-attach.html
+media-source/mediasource-play-then-seek-back.html
+media-source/mediasource-play.html
+media-source/mediasource-preload.html
+media-source/mediasource-redundant-seek.html
+media-source/mediasource-remove.html
+media-source/mediasource-removesourcebuffer.html
+media-source/mediasource-replay.html
+media-source/mediasource-seek-beyond-duration.html
+media-source/mediasource-seek-during-pending-seek.html
+media-source/mediasource-seekable.html
+media-source/mediasource-sequencemode-append-buffer.html
+media-source/mediasource-sourcebuffer-mode.html
+media-source/mediasource-sourcebufferlist.html
+media-source/mediasource-timestamp-offset.html
+media-source/waiting-for-audio.html
+
 # Subresource Integrity (W3C SRI): SHA-256 / SHA-384 / SHA-512 verification
 # for classic `<script>` and `<link rel="stylesheet">` (including alternate
 # stylesheets enabled via `link.disabled = false`). Signature-based SRI

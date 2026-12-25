@@ -1829,6 +1829,8 @@ def rfc_citations() -> list[str]:
         for number, line in enumerate(text.splitlines(), 1):
             if rel.startswith(WPT_METADATA) and line.lstrip().startswith("["):
                 continue
+            # What a file in base64 happens to spell is no citation.
+            line = re.sub(r"[A-Za-z0-9+/]{200,}", "", line)
             for m in RFC_CITATION.finditer(line):
                 token = m.group(0).rstrip(".")
                 if rel in RFC_POINTERS_ALLOWED and token in RFC_POINTERS:

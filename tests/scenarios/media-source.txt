@@ -1,0 +1,39 @@
+# about:demo's test card given to its <video> piece by piece, by a script: it plays
+# what there is, waits where nothing is yet and goes on by itself once there is, plays
+# what came out of order once it is sent there, and is over where the page said that
+# this was all, not before; and more may come after that.
+navigate about:demo
+wait-loaded
+scroll-to #source-film
+wait-text #source-there "There is nothing of it; it is open."
+click #source-play-btn
+click #source-next-btn
+wait-text #source-there "There is 0.0 to 1.0 s of it; it is open."
+wait-text #source-time "1.0 of nobody knows."
+wait-text #source-note "Waiting for more."
+capture first
+click #source-next-btn
+wait-text #source-there "There is 0.0 to 2.0 s of it; it is open."
+wait-text #source-time "2.0 of nobody knows."
+wait-text #source-note "Waiting for more."
+expect-differs first #source-film
+click #source-next-btn
+click #source-all-btn
+wait-text #source-note "Ended."
+wait-text #source-time "3.0 of 3.0 s."
+wait-text #source-there "There is 0.0 to 3.0 s of it; it is ended."
+screenshot ended
+click #source-new-btn
+wait-text #source-there "There is nothing of it; it is open."
+click #source-third-btn
+wait-text #source-there "There is 2.0 to 3.0 s of it; it is open."
+click #source-play-btn
+click #source-seek-btn
+wait-text #source-note "Waiting for more."
+wait-text #source-time "3.0 of nobody knows."
+click #source-next-btn
+wait-text #source-there "There is 0.0 to 1.0 s and 2.0 to 3.0 s of it; it is open."
+click #source-remove-btn
+wait-text #source-there "There is 2.0 to 3.0 s of it; it is open."
+click #source-all-btn
+wait-text #source-note "Ended."

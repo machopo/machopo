@@ -13,7 +13,7 @@
 | 1c `media`：一條軌的資料放在記憶體裡：插入、蓋掉、`remove()`、`buffered`、照規範算時間 | ✅ | 2026-12-25 |
 | 1d `media`：player 播推進來的：缺口、拖曳、`endOfStream()`、之後又有資料 | ✅ | 2026-12-25 |
 | 1e `MediaSource`、`SourceBuffer`、`SourceBufferList`、object URL、事件；接上元素 | ✅ | 2026-12-25 |
-| 1f WPT、情境、`about:demo`、整段的檢查 | | |
+| 1f WPT、情境、`about:demo`、整段的檢查 | ✅ | 2026-12-25 |
 | 2 WebM、換畫質、額度、直播 | | |
 | 3 真的播放器，三個平台的驗證 | | |
 
@@ -36,6 +36,8 @@
 | 1e | 網頁看到的：屬性、方法、錯誤訊息、事件的順序；`abort()`、`remove()`、`endOfStream()`、`duration`；一次只拆一點，中間可以做別的 | `cargo test -p dom_js --test it media_source`；`cargo test -p dom_api --test it media_source` |
 | | 元素播 URL 代表的 `MediaSource`：撤銷了的、被別的元素拿走的、放掉的、文件或 frame 不在了的；沒有人拿著時什麼留著它 | `cargo test -p dom_js --test it media_source`；`cargo test -p dom --test it media_source` |
 | | 真的播得出來：開始之前或之後給的、等更多、播到底之後又有、可以跳到哪裡、每個 `SourceBuffer` 各自放在哪裡、錯誤 | `cargo test -p renderer --lib media_source` |
+| 1f | WPT 的 42 份（只給 MP4 的；清單在 `tests/wpt/include.txt`） | `python3 scripts/test.py wpt media-source` |
+| | 視窗裡看得到的：一段一段給、等著、自己接著播、先給後面的、拿走一段、說播完了 | `python3 scripts/test.py scenarios media-source`；`about:demo` 的「Piece by piece」 |
 
 ## 做過的檢查
 
@@ -79,3 +81,12 @@
 - 一片裡的 frame 照解碼的時間先後放進去，不是照檔案裡的先後（Chromium 的 `MergeBufferQueues`）：`sequence` 的位置由最先放的那一張決定，照檔案的先後就會看檔案怎麼排。
 - 一個從來沒說自己有什麼的 `SourceBuffer` 被拿走時，player 原來會一直等它，不開始：寫 `renderer` 的測試時找到的。
 - mutation test 119 個。第一輪漏了 21 個：13 個補了測試；七個是多餘的程式，拿掉了，多數是「文件不在了就不發事件」的檢查：那時候它的 task 本來就不會跑；一個是 mutant 自己寫錯，等於沒改。重跑之後都抓到，另外又找到一個重複的呼叫，也拿掉了。
+
+**1f**（第 1 段整段的檢查）：
+
+- `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、`protocol_overview.py --check` 和八個 `sanity.py` 都過；情境 `media-source`、`audio`、`video`、`video-controls` 都過。
+- WPT：`media-source/` 裡不是 WebM、也不在 worker 裡的 53 份都試過，收了 42 份；沒收的是還沒做的（`changeType()` 和中途換設定、`setLiveSeekableRange()`、額度、`audioTracks` 那一類）和要用 `AudioContext` 聽的。五份有標成預期的失敗，理由在各自的 `.ini`；其中 `mediasource-append-buffer.html` 和 `mediasource-sequencemode-append-buffer.html` 和 Chromium 自己記的失敗一樣。
+- `mediasource-endofstream.html` 標成已知不穩定：測試在 `updateend` 之後隔一個 `setTimeout(0)` 才開始聽 `canplaythrough`，機器忙時播放的 thread 可能已經說過了。閒的機器上 25 次都過，忙的時候 20 次有一次。
+- WPT 的 `html/semantics/embedded-content/media-elements`、`FileAPI/url`、`url`、`html/dom/idlharness.https.html`（`createObjectURL()` 和介面表有改）：和預期一樣，跑 20 次都是。
+- 跑這幾組時 `FileAPI/url/url-format` 偶爾會讓 renderer 結束（20 次有 5 次），是 `ipc` 原本就有的錯，和 MSE 無關，另外一個 commit 修了：Browser 讀完 renderer 的一段資料時，先標成關掉、再送 `PipeClosed`，IO thread 剛好在這中間醒來就先把那塊共用記憶體收回，renderer 當成壞訊息而結束。TLA+ 的模型本來就有這個反例（`close_after_free`），是程式沒有照做。新的測試在修之前第一輪就失敗；同樣的壓力（同時 24 個瀏覽器，各做 40 次）修之前一輪有 19 個結束，修之後三輪都沒有。`cargo test -p ipc`、fuzz（五組各 3 分鐘）和 process 邊界的壓力測試裡相關的 7 個（整套沒有跑）都過，mutation test 5 個都抓到；協定和模型沒有改。
+- `sanity.py docs` 找 RFC 編號時不看很長的 base64：示範用的檔案裡碰巧有一個像階段代號的。
