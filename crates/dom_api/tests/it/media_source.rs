@@ -92,7 +92,7 @@ impl MediaPlayerSourceBuffer for Buffer {
 }
 
 /// An object, and the interface whose members it has.
-type Object = (&'static str, Rc<ObjectRoot>);
+pub(crate) type Object = (&'static str, Rc<ObjectRoot>);
 
 fn call(
     page: &mut Page,
@@ -112,15 +112,15 @@ fn call(
     .0
 }
 
-fn get(page: &mut Page, on: &Object, name: &str) -> Ret {
+pub(crate) fn get(page: &mut Page, on: &Object, name: &str) -> Ret {
     call(page, on, name, MemberKind::Getter, &[]).unwrap()
 }
 
-fn string(page: &mut Page, on: &Object, name: &str) -> String {
+pub(crate) fn string(page: &mut Page, on: &Object, name: &str) -> String {
     get(page, on, name).string().to_string()
 }
 
-fn number(page: &mut Page, on: &Object, name: &str) -> f64 {
+pub(crate) fn number(page: &mut Page, on: &Object, name: &str) -> f64 {
     match get(page, on, name) {
         Ret::F64(number) => number,
         Ret::U32(number) => f64::from(number),
@@ -128,15 +128,20 @@ fn number(page: &mut Page, on: &Object, name: &str) -> f64 {
     }
 }
 
-fn set(page: &mut Page, on: &Object, name: &str, value: Arg) {
+pub(crate) fn set(page: &mut Page, on: &Object, name: &str, value: Arg) {
     call(page, on, name, MemberKind::Setter, &[value]).unwrap();
 }
 
-fn method(page: &mut Page, on: &Object, name: &str, args: &[Arg]) -> Result<Ret, ApiError> {
+pub(crate) fn method(
+    page: &mut Page,
+    on: &Object,
+    name: &str,
+    args: &[Arg],
+) -> Result<Ret, ApiError> {
     call(page, on, name, MemberKind::Method, args)
 }
 
-fn object(interface: &'static str, ret: Ret) -> Object {
+pub(crate) fn object(interface: &'static str, ret: Ret) -> Object {
     match ret {
         Ret::Object(object) => (interface, Rc::new(object)),
         other => panic!("{other:?}"),
@@ -190,7 +195,7 @@ fn open_page() -> (Page, Object, Object) {
     (page, source, buffer)
 }
 
-fn listen(page: &mut Page, target: &Object, event: &'static str) {
+pub(crate) fn listen(page: &mut Page, target: &Object, event: &'static str) {
     let target = ("EventTarget", target.1.clone());
     let listener = [Arg::Str(event), Arg::Callback(1), Arg::Undefined];
     method(page, &target, "addEventListener", &listener).unwrap();

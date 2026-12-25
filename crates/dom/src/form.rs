@@ -139,8 +139,8 @@ pub(crate) const STYLE_ATTRIBUTES_BLOCKED_SEEN: u32 = 1 << 22;
 /// `inserted_connected` skips `form` attribute bloom checks.
 pub(crate) const FORM_ATTR_SEEN: u32 = 1 << 23;
 /// An `<audio>` was made: what is inserted into and removed from one is
-/// looked at for `<source>`s, and what is taken out of a document for media
-/// elements (`media`).
+/// looked at for `<source>`s and `<track>`s, and what is taken out of a
+/// document for media elements (`media`).
 pub(crate) const MEDIA_SEEN: u32 = 1 << 24;
 
 /// Bits in `FormState::seen` that require walking inserted/removed subtrees
@@ -1227,6 +1227,9 @@ impl<'gc> Cx<'_, 'gc> {
             self.image_attribute_changed(element, local, old, new);
             self.script_attribute_changed(element, local, present);
             self.link_rel_changed(element, local);
+            if local == names::local::SRC {
+                self.track_source_changed(element, old, new);
+            }
         } else if kind == CONTROL_ATTRIBUTE {
             // An `<audio>`, by its name (`form_element_made`).
             self.media_attribute_changed(element, local, present);

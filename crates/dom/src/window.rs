@@ -178,6 +178,7 @@ pub(crate) const SECURITY_POLICY_VIOLATION: u8 = 31;
 pub(crate) const REPORTING_OBSERVER: u8 = 32;
 pub(crate) const MEDIA: u8 = 33;
 pub(crate) const SOURCE_BUFFER: u8 = 34;
+const TEXT_TRACK: u8 = 35;
 
 /// What an element task does (`Cx::take_element_task_numbered`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,6 +192,9 @@ pub enum ElementTaskKind {
     /// A step of what a `SourceBuffer` (the task's target) does, of the number
     /// (`Cx::run_source_buffer_step`).
     SourceBufferStep(u64),
+    /// A media element's or a `<track>`'s, with the event of the type, if any, of the
+    /// text track that is the task's target, if any (`Cx::take_text_track_task`).
+    TextTrack(NameId),
     /// A canvas's `toBlob` callback called (`Cx::take_canvas_blob`), of the
     /// call the number names.
     CanvasBlob(u64),
@@ -752,6 +756,18 @@ impl<'gc> Cx<'_, 'gc> {
         self.push_task(context, Some(element), None, event_type, action, data)
     }
 
+    /// A task of `element`'s for `Cx::take_text_track_task`.
+    pub(crate) fn push_text_track_task(
+        &self,
+        window: Gc<'gc, Window>,
+        element: NodeRef<'gc>,
+        track: Option<Gc<'gc, crate::EventTargetImpl>>,
+        event_type: NameId,
+    ) {
+        let context = self.window_context(window);
+        self.push_task(context, Some(element), track, event_type, TEXT_TRACK, 0);
+    }
+
     /// The element a task or UA timer of no element's is of in `context`:
     /// its window's document; none for a worker's global (Blink's tasks of
     /// an `ExecutionContext`'s task runner, no document needed).
@@ -1023,6 +1039,7 @@ impl<'gc> Cx<'_, 'gc> {
             }
             MEDIA => ElementTaskKind::Media(data),
             SOURCE_BUFFER => ElementTaskKind::SourceBufferStep(data),
+            TEXT_TRACK => ElementTaskKind::TextTrack(task.event_type.get()),
             CANVAS_BLOB => ElementTaskKind::CanvasBlob(data),
             IMAGE_BITMAP => ElementTaskKind::ImageBitmap(data),
             SCRIPT => ElementTaskKind::Script,

@@ -287,6 +287,9 @@ pub(crate) fn run_element_task<H: ScriptHost>(
                     host.mutate(|cx| cx.run_source_buffer_step(buffer.get(cx.gc), step));
                 }
             }
+            (ElementTaskKind::TextTrack(event), Some(element)) => {
+                crate::text_track::run_text_track_task(host, &element, target.as_ref(), event);
+            }
             (ElementTaskKind::Fire(event_type), Some(element)) => {
                 // `selectionchange` bubbles at a text control, not at a
                 // document; the next change schedules another.
@@ -449,6 +452,7 @@ pub(crate) fn run_element_task<H: ScriptHost>(
                 ElementTaskKind::Fire(_)
                 | ElementTaskKind::Image(_)
                 | ElementTaskKind::Media(_)
+                | ElementTaskKind::TextTrack(_)
                 | ElementTaskKind::Script
                 | ElementTaskKind::HashChange(..)
                 | ElementTaskKind::Storage(_)

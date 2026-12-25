@@ -68,7 +68,8 @@ use crate::typed::{
     Slottables, SourceBufferListObject, SourceBufferObject, StaticRangeInitArg, StaticRangeListArg,
     StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs, StringSequence, Strings,
     SubmitEventObject, SubmitterObject, TargetObject, TestReportBodyObject, TextEventObject,
-    TimelineArg, TimerHandler, ToggleEventObject, TogglePopoverOptionsArg, ToggleSourceObject,
+    TextTrackListObject, TextTrackObject, TimelineArg, TimerHandler, ToggleEventObject,
+    TogglePopoverOptionsArg, ToggleSourceObject, TrackEventObject, TrackObject,
     TransitionEventObject, U16Default302, UaBrands, UaDataValuesPromise, UaLowEntropyJson,
     UiEventObject, Uint8ClampedArray, UnrestrictedDouble, VideoFrameRequestCallback, ViewObject,
     VisualViewportObject, WakeLockSentinelObject, WebIdlFloat, WebSocketObject,
@@ -88,8 +89,8 @@ use crate::{
     navigator, node, parent_node, performance, permissions_policy, popover, query, range, reflect,
     reporting, request, resize_observer, response, screen, script, scroll, select, selection,
     shadow_root, slot, storage, storage_access, svg, svg_geometry, table, text_control,
-    text_encoding, timer, token_list, traversal, ui_event, url, validity, wake_lock, websocket,
-    window, window_or_worker_global_scope, worker, xhr,
+    text_encoding, text_track, timer, token_list, traversal, ui_event, url, validity, wake_lock,
+    websocket, window, window_or_worker_global_scope, worker, xhr,
 };
 
 crate::declare! {
@@ -4007,6 +4008,8 @@ crate::declare! {
         attribute muted: bool, get = media_element::muted, set = media_element::set_muted;
         #[ce_reactions]
         attribute defaultMuted: bool, get = reflect::boolean::<{ local::MUTED }>, set = reflect::set_boolean::<{ local::MUTED }>;
+        attribute textTracks: TextTrackList, get = text_track::text_tracks;
+        method addTextTrack(kind: DomString, label?: OptionalString, language?: OptionalString) -> TextTrack = text_track::add_text_track;
     }
 
     interface HTMLAudioElement : HTMLMediaElement [element html audio] {
@@ -4108,6 +4111,72 @@ crate::declare! {
         attribute onremovesourcebuffer: EventHandler, get = handlers::port_handler::<{ event_type::REMOVESOURCEBUFFER }>, set = handlers::set_port_handler::<_, { event_type::REMOVESOURCEBUFFER }>;
         #[indexed(getter)]
         method indexedGetter(index: u32) -> Option<SourceBuffer> = media_source::list_item;
+    }
+
+    interface HTMLTrackElement : HTMLElement [element html track] {
+        const NONE: u32 = 0;
+        const LOADING: u32 = 1;
+        const LOADED: u32 = 2;
+        const ERROR: u32 = 3;
+        #[ce_reactions]
+        attribute kind: DomString, get = text_track::element_kind, set = reflect::set_string::<{ local::KIND }>;
+        #[ce_reactions]
+        attribute src: DomString, get = reflect::url::<{ local::SRC }>, set = reflect::set_string::<{ local::SRC }>;
+        #[ce_reactions]
+        attribute srclang: DomString, get = reflect::string::<{ local::SRCLANG }>, set = reflect::set_string::<{ local::SRCLANG }>;
+        #[ce_reactions]
+        attribute label: DomString, get = reflect::string::<{ local::LABEL }>, set = reflect::set_string::<{ local::LABEL }>;
+        #[ce_reactions]
+        attribute default: bool, get = reflect::boolean::<{ local::DEFAULT }>, set = reflect::set_boolean::<{ local::DEFAULT }>;
+        attribute readyState: u16, get = text_track::ready_state;
+        attribute track: TextTrack, get = text_track::element_track;
+    }
+
+    interface TextTrack : EventTarget [type = TextTrackObject] {
+        attribute kind: DomString, get = text_track::kind;
+        attribute label: DomString, get = text_track::label;
+        attribute language: DomString, get = text_track::language;
+        attribute id: DomString, get = text_track::id;
+        attribute inBandMetadataTrackDispatchType: DomString, get = text_track::dispatch_type;
+        attribute mode: DomString, get = text_track::mode, set = text_track::set_mode;
+        attribute cues: Option<TextTrackCueList>, get = text_track::cues;
+        attribute activeCues: Option<TextTrackCueList>, get = text_track::active_cues;
+        #[front]
+        attribute oncuechange: EventHandler, get = handlers::port_handler::<{ event_type::CUECHANGE }>, set = handlers::set_port_handler::<_, { event_type::CUECHANGE }>;
+    }
+
+    // Its cues would be `TextTrackCue`s, which are event targets: there is none.
+    interface TextTrackCueList [type = dom::TextTrackCueList] {
+        attribute length: u32, get = text_track::cues_length;
+        method getCueById(id: DomString) -> Option<EventTarget> = text_track::cue_by_id;
+        #[indexed(getter)]
+        method indexedGetter(index: u32) -> Option<EventTarget> = text_track::cue_at;
+    }
+
+    interface TextTrackList : EventTarget [type = TextTrackListObject] {
+        attribute length: u32, get = text_track::list_length;
+        #[front]
+        attribute onchange: EventHandler, get = handlers::port_handler::<{ event_type::CHANGE }>, set = handlers::set_port_handler::<_, { event_type::CHANGE }>;
+        #[front]
+        attribute onaddtrack: EventHandler, get = handlers::port_handler::<{ event_type::ADDTRACK }>, set = handlers::set_port_handler::<_, { event_type::ADDTRACK }>;
+        #[front]
+        attribute onremovetrack: EventHandler, get = handlers::port_handler::<{ event_type::REMOVETRACK }>, set = handlers::set_port_handler::<_, { event_type::REMOVETRACK }>;
+        method getTrackById(id: DomString) -> Option<TextTrack> = text_track::track_by_id;
+        #[indexed(getter)]
+        method indexedGetter(index: u32) -> Option<TextTrack> = text_track::list_item;
+    }
+
+    dictionary TrackEventInit {
+        bubbles: bool = false,
+        cancelable: bool = false,
+        composed: bool = false,
+        track: Option<TrackObject<T::Node>> = None,
+    }
+
+    interface TrackEvent : Event [type = TrackEventObject] {
+        #[front]
+        constructor(r#type: DomString, eventInitDict?: TrackEventInit) = text_track::construct_track_event;
+        attribute track: Option<TextTrack>, get = text_track::event_track;
     }
 
     // `<picture>`: no members of its own.

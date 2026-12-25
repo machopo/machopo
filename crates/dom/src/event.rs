@@ -171,6 +171,9 @@ pub struct EventTargetImpl {
     pub(crate) media_source: Member<crate::media_source::MediaSourceData>,
     pub(crate) source_buffer: Member<crate::media_source::SourceBufferData>,
     pub(crate) source_buffer_list: Member<crate::media_source::SourceBufferListData>,
+    /// A `TextTrack`'s and a `TextTrackList`'s data (`text_track`).
+    pub(crate) text_track: Member<crate::text_track::TextTrackData>,
+    pub(crate) text_track_list: Member<crate::text_track::TextTrackListData>,
     /// `new EventTarget()`'s: the execution context of the realm whose
     /// script made it, its relevant global's.
     context: Member<crate::ExecutionContext>,
@@ -386,6 +389,7 @@ pub enum ObjectRef<'gc> {
     PermissionsPolicy(Gc<'gc, crate::PermissionsPolicy>),
     MediaError(Gc<'gc, crate::MediaError>),
     TimeRanges(Gc<'gc, crate::TimeRanges>),
+    TextTrackCueList(Gc<'gc, crate::TextTrackCueList>),
     VideoPlaybackQuality(Gc<'gc, crate::VideoPlaybackQuality>),
     NamedNodeMap(Gc<'gc, crate::NamedNodeMap>),
     DomParser(Gc<'gc, crate::DomParser>),
@@ -495,6 +499,7 @@ impl<'gc> ObjectRef<'gc> {
             Self::PermissionsPolicy(object) => object.erase(),
             Self::MediaError(object) => object.erase(),
             Self::TimeRanges(object) => object.erase(),
+            Self::TextTrackCueList(object) => object.erase(),
             Self::VideoPlaybackQuality(object) => object.erase(),
             Self::NamedNodeMap(object) => object.erase(),
             Self::DomParser(object) => object.erase(),
@@ -1169,6 +1174,12 @@ impl<'gc> From<Gc<'gc, crate::VideoPlaybackQuality>> for ObjectRef<'gc> {
     }
 }
 
+impl<'gc> From<Gc<'gc, crate::TextTrackCueList>> for ObjectRef<'gc> {
+    fn from(cues: Gc<'gc, crate::TextTrackCueList>) -> Self {
+        Self::TextTrackCueList(cues)
+    }
+}
+
 impl<'gc> From<Gc<'gc, crate::TimeRanges>> for ObjectRef<'gc> {
     fn from(ranges: Gc<'gc, crate::TimeRanges>) -> Self {
         Self::TimeRanges(ranges)
@@ -1225,6 +1236,7 @@ pub enum ObjectRoot {
     PermissionsPolicy(Persistent<crate::PermissionsPolicy>),
     MediaError(Persistent<crate::MediaError>),
     TimeRanges(Persistent<crate::TimeRanges>),
+    TextTrackCueList(Persistent<crate::TextTrackCueList>),
     VideoPlaybackQuality(Persistent<crate::VideoPlaybackQuality>),
     NamedNodeMap(Persistent<crate::NamedNodeMap>),
     DomParser(Persistent<crate::DomParser>),
@@ -1337,6 +1349,7 @@ impl ObjectRoot {
             Self::PermissionsPolicy(root) => ObjectRef::PermissionsPolicy(root.get(cx)),
             Self::MediaError(root) => ObjectRef::MediaError(root.get(cx)),
             Self::TimeRanges(root) => ObjectRef::TimeRanges(root.get(cx)),
+            Self::TextTrackCueList(root) => ObjectRef::TextTrackCueList(root.get(cx)),
             Self::VideoPlaybackQuality(root) => ObjectRef::VideoPlaybackQuality(root.get(cx)),
             Self::NamedNodeMap(root) => ObjectRef::NamedNodeMap(root.get(cx)),
             Self::DomParser(root) => ObjectRef::DomParser(root.get(cx)),
@@ -2009,6 +2022,8 @@ impl<'gc> Cx<'_, 'gc> {
                 media_source: None,
                 source_buffer: None,
                 source_buffer_list: None,
+                text_track: None,
+                text_track_list: None,
                 context: None,
                 wrapper: (),
             },
@@ -2792,6 +2807,7 @@ impl<'gc> Cx<'_, 'gc> {
             ObjectRef::PermissionsPolicy(policy) => self.permissions_policy_wrapper_edge(policy),
             ObjectRef::MediaError(error) => self.media_error_wrapper_edge(error),
             ObjectRef::TimeRanges(ranges) => self.time_ranges_wrapper_edge(ranges),
+            ObjectRef::TextTrackCueList(cues) => self.cue_list_wrapper_edge(cues),
             ObjectRef::VideoPlaybackQuality(quality) => self.playback_quality_wrapper_edge(quality),
             ObjectRef::NamedNodeMap(map) => self.attribute_map_wrapper_edge(map),
             ObjectRef::DomParser(parser) => self.dom_parser_wrapper_edge(parser),
@@ -2981,6 +2997,9 @@ impl<'gc> Cx<'_, 'gc> {
             }
             ObjectRef::TimeRanges(ranges) => {
                 ObjectRoot::TimeRanges(Persistent::new(self.gc, ranges))
+            }
+            ObjectRef::TextTrackCueList(cues) => {
+                ObjectRoot::TextTrackCueList(Persistent::new(self.gc, cues))
             }
             ObjectRef::NamedNodeMap(map) => ObjectRoot::NamedNodeMap(Persistent::new(self.gc, map)),
             ObjectRef::DomParser(parser) => ObjectRoot::DomParser(Persistent::new(self.gc, parser)),

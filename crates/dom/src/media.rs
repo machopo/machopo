@@ -461,6 +461,8 @@ pub struct MediaData {
     /// The one that `src` stood for as it was to be loaded, till script is done: it is
     /// loaded though its URL was revoked meanwhile (as in Gecko, whose `src` keeps it).
     selected_source: Member<EventTargetImpl>,
+    /// `textTracks`, from its first use (`text_track`).
+    pub(crate) text_tracks: Member<EventTargetImpl>,
     /// Its place in its execution context's list.
     listed: Member<MediaRef>,
     /// The callbacks of `requestVideoFrameCallback()` that wait, and the last one's
@@ -666,11 +668,11 @@ impl<'gc> Cx<'_, 'gc> {
         wanted.set(wanted.get() | microtask);
     }
 
-    fn media_data(&self, element: NodeRef<'gc>) -> Option<Gc<'gc, MediaData>> {
+    pub(crate) fn media_data(&self, element: NodeRef<'gc>) -> Option<Gc<'gc, MediaData>> {
         self.existing_element_data(element)?.media.get(self.gc)
     }
 
-    fn media_data_or_new(&self, element: NodeRef<'gc>) -> Gc<'gc, MediaData> {
+    pub(crate) fn media_data_or_new(&self, element: NodeRef<'gc>) -> Gc<'gc, MediaData> {
         let data = self.element_data(element);
         if let Some(media) = data.media.get(self.gc) {
             return media;
@@ -686,6 +688,7 @@ impl<'gc> Cx<'_, 'gc> {
                 delaying: None,
                 media_source: None,
                 selected_source: None,
+                text_tracks: None,
                 listed: None,
                 frame_requests: None,
                 last_frame_request: Cell::new(0),
@@ -1136,7 +1139,7 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// `node` came into (`inserted`) or left `parent`'s children, before
-    /// `next`: a media element's `<source>`s.
+    /// `next`: a media element's `<source>`s and `<track>`s.
     pub(crate) fn media_children_changed(
         &self,
         parent: NodeRef<'gc>,
@@ -1146,6 +1149,9 @@ impl<'gc> Cx<'_, 'gc> {
     ) {
         if !self.is_media(parent) {
             return;
+        }
+        if self.is_track_element(node) {
+            self.track_element_moved(parent, node, inserted);
         }
         if inserted {
             if self.is_html_named(node, names::local::SOURCE) {
@@ -1176,10 +1182,16 @@ impl<'gc> Cx<'_, 'gc> {
     /// player is the old document's, though, so it loads what it had again
     /// and goes on, as in Blink (`HTMLMediaElement::AttachToNewFrame`).
     pub(crate) fn media_adopted(&self, element: NodeRef<'gc>) {
-        if !self.is_media(element) || self.media_data(element).is_none() {
+        if self.is_track_element(element) {
+            self.track_adopted(element);
+        }
+        if !self.is_media(element) {
             return;
         }
-        self.with_media(element, |media| media.adopted());
+        self.track_list_adopted(element);
+        if self.media_data(element).is_some() {
+            self.with_media(element, |media| media.adopted());
+        }
     }
 
     /// The media elements of `context`, but for those that never did anything.

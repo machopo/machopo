@@ -4306,6 +4306,7 @@ pub(crate) fn wrap_new_object<'gc, 's, N: WrapsNew<'s>>(
         ObjectRef::PermissionsPolicy(policy) => no_gc.wrap(cx.gc, wrapper, policy),
         ObjectRef::MediaError(error) => no_gc.wrap(cx.gc, wrapper, error),
         ObjectRef::TimeRanges(ranges) => no_gc.wrap(cx.gc, wrapper, ranges),
+        ObjectRef::TextTrackCueList(cues) => no_gc.wrap(cx.gc, wrapper, cues),
         ObjectRef::VideoPlaybackQuality(quality) => no_gc.wrap(cx.gc, wrapper, quality),
         ObjectRef::NamedNodeMap(map) => no_gc.wrap(cx.gc, wrapper, map),
         ObjectRef::DomParser(parser) => no_gc.wrap(cx.gc, wrapper, parser),

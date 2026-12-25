@@ -136,6 +136,8 @@
 - `MediaSource`、`SourceBuffer`、`SourceBufferList`（`media_source.rs`，Blink 的 `modules/mediasource`）：都是 event target，資料在它的欄位上（和 message port 的一樣）。這裡是狀態、哪個 task 做什麼、發哪些事件；拆資料、排時間的是 host 的 `MediaPlayerSource`、`MediaPlayerSourceBuffer`（Blink 的 `WebMediaSource`、`WebSourceBuffer`），player 建好時從它的 `MediaPlayer::source()` 拿一次。`createObjectURL` 的網址在 `ExecutionContext` 的一張表上，元素載入時查（`media_source_of_url`，不看 fragment）；`src` 設好、微任務還沒跑就撤銷的網址照樣打得開，因為選來源的那一刻先記住是哪一個（和 Gecko 一樣）。一個 `MediaSource` 同時只給一個元素播。
   - `appendBuffer()`、`remove()` 之後的事是一步一個 task（`ElementTaskKind::SourceBufferStep`，`run_source_buffer_step`），步驟有編號：`abort()`、拿掉、關掉之後，還沒跑的那一步什麼都不做。
   - 有 `MediaSource` 的元素不因為「載入中」留著（資料不會自己來，和 Blink 一樣），排著的 task 會留住它們；餵了資料之後 350 ms 發一次 `progress`，沒有 `stalled`。
+- 字幕的軌（`text_track.rs`，Blink 的 `core/html/track`）：`TextTrack` 和 `TextTrackList` 是 event target，資料在它的欄位上。`<track>` 的軌的種類、名稱、語言、`id` 都當場讀它的屬性，清單是媒體元素當場的 `<track>` 子節點加上 script 加的：都不另外記一份。裡面沒有任何字幕：`<track>` 的檔案當成「格式不支援」，不發請求，排一個 task 說失敗。
+  - 要發的事件和「自動選哪一條」都是一個 task（`ElementTaskKind::TextTrack`，`take_text_track_task`），不隨 `load()` 取消。文件沒有 window 時排不了：該說的記在軌和清單上，元素換到有 window 的文件時再排（`track_adopted`、`track_list_adopted`）。
   - `buffered` 沒有變時每次是同一個 `TimeRanges`。
 - Blob 的讀取（`blob.rs`）：`queue_blob_read` 把 `BlobRead`（`text()` 的字串、`arrayBuffer()`、`bytes()` 的 bytes）記在 window（off-heap），排一個 element task（`ElementTaskKind::BlobRead`，promise 的編號），`take_blob_read` 在 task 裡拿出來。
 - 瀏覽器的 user agent 和 webdriver 的旗標是 DOM 的（`Dom::set_agent`、`Cx::user_agent`、`webdriver`，host 給的），每個 frame 的 `navigator` 都回答它，剛建的 iframe 的 `about:blank` 也是。

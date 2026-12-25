@@ -20,7 +20,9 @@
 | 2d 推進來的 WebM | ✅ | 2026-12-26 |
 | 2e 直播：`setLiveSeekableRange()` | ✅ | 2026-12-26 |
 | 2f WPT、情境、`about:demo`、整段的檢查 | ✅ | 2026-12-26 |
-| 3 真的播放器，三個平台的驗證 | | |
+| 3a 拿真的播放器和網站試，找出擋住它們的 | ✅ | 2026-12-26 |
+| 3b 字幕的軌的介面 | ✅ | 2026-12-26 |
+| 3c 剩下的：真的播放器要不要放進 repo、整段的檢查、三個平台的驗證 | | |
 
 ## 驗收
 
@@ -60,6 +62,11 @@
 | | 時間從 1970 年算起、播過的一直拿掉、長度無限：每一張和每一個 frame 都在 | `cargo test -p media --test it it_goes_on_for_ever` |
 | 2f | WPT 的 56 份（清單在 `tests/wpt/include.txt`） | `python3 scripts/test.py wpt media-source` |
 | | 視窗裡看得到的：播到一半換成小的、另一種格式的，不停頓，再換回來 | `python3 scripts/test.py scenarios media-source`；`about:demo` 的「Piece by piece」 |
+| 3a | hls.js、dash.js、Shaka Player、video.js 播 HLS、DASH 和直播；YouTube 和各播放器的示範頁 | 手動（下面的「3a」） |
+| | 網頁用 `timestampOffset` 移到 0 的那一張就在 0，剛好在 append window 邊上的不會丟 | `cargo test -p media --lib -- a_picture_is_just_where_the_page_says times_are_cut` |
+| 3b | `<track>`、`addTextTrack()`、清單的順序、模式、事件；要用到的檔案說失敗，不發請求；自動選哪一條 | `cargo test -p dom_js --test it text_tracks`；`cargo test -p dom_api --test it text_track` |
+| | WPT 的 `interfaces/` 和 `track/` 裡不用讀 WebVTT、不用 `VTTCue` 的 | `python3 scripts/test.py wpt html/semantics/embedded-content/media-elements html/dom/reflection-embedded.html` |
+| | 有字幕的串流播得出來 | 手動（下面的「3b」） |
 
 ## 做過的檢查
 
@@ -173,7 +180,7 @@
 - `chunks` 的測試同時跑 6 份、共 60 次都過。
 - rebase 到有 VP9 硬體解碼（Windows）的 `main` 之後：整個 workspace 的測試、clippy、八個 `sanity.py`、`media-source` 和 `html/semantics/embedded-content/media-elements` 的 WPT（1,247 項）、四個情境都重跑過，都過。
 
-**第 3 段開始之前：拿真的播放器試**（2026-12-26，Linux，debug build，和同一台的 Chrome for Testing 152 對照）：
+**3a**（2026-12-26，Linux，debug build，和同一台的 Chrome for Testing 152 對照）：
 
 - 用 `ffmpeg` 做 40 秒、三種畫質（1280 × 720、640 × 360、320 × 180）的串流，每一個都做：播放、換到最低和最高畫質、往後和往前跳、暫停、播完、重播。
 
@@ -185,7 +192,15 @@
   | 有字幕的 | 播得出來，沒有字幕 | **播不出來** | 播得出來，沒有字幕 | 播得出來 |
 
 - 網站：YouTube（一般的影片、直播）、hls.js、dash.js、Shaka Player、http-streaming 的示範頁、Vimeo 都播得出來。Vimeo 上加密的影片不行（EME 不在這份）。
-- 播不出來的只有兩個，都是因為沒有字幕的介面：dash.js 播有字幕的串流時要 `textTracks` 和 `addTextTrack()`；videojs.org 的播放器（video.js 10）要 `<track>` 的 `track`。塞一份只有介面、不畫字的進去，兩個都播得出來。
+- 播不出來的只有兩個，都是因為沒有字幕的介面：dash.js 播有字幕的串流時要 `textTracks` 和 `addTextTrack()`；videojs.org 的播放器（video.js 10）要 `<track>` 的 `track`。塞一份只有介面、不畫字的進去，兩個都播得出來（3b 做的就是它）。
 - 找到一個錯，已經修好：網頁用 `timestampOffset` 把第一張移到 0 時，那一張可能算成 -1 微秒，被 append window 丟掉，整組就沒了（videojs.org 的開頭 4 秒）。檔案的時間是往下捨，網頁給的秒數是四捨五入，兩邊對不上；`appendWindowStart` 剛好是某一張的時間時也會丟掉那一張。現在網頁給的也往 0 捨，和 Chromium 一樣；離整數不到 1 奈秒的當成那個整數，因為大部分的小數 `f64` 都寫不準。Firefox 用分數算；WebKit 把 offset 換到那條軌的時鐘，留 1 微秒的餘裕。mutation test 8 個都抓到。
 - 修好之後：`media` 單元 236 個、整合 414 個，`renderer` 460 個，`media-source` 和 `html/semantics/embedded-content/media-elements` 的 WPT 1,247 項，clippy、`cargo fmt --check` 和八個 `sanity.py`，都過。
 - 路上找到、和這份無關的一個：hls.js 的示範頁用 canvas 畫 `rgba(0, 0, 255, 0.9)`，兩條解析顏色的路算出來的透明度差 1，debug build 會停在那裡。另外 commit。
+
+**3b**：
+
+- 真的播放器（Linux，debug build，不再塞替代的介面）：hls.js、dash.js、Shaka Player、video.js 8 播有字幕的 HLS 和 DASH 共 7 種，3a 做過的事都再做一次，都過，之前播不出來的 dash.js 也是。videojs.org 的首頁和 dash.js 的示範頁和同一台的 Chrome 152 一樣：同樣的長度、同樣多的資料、播到同樣的地方。
+- html5ever 對一般的結束標籤不呼叫 `TreeSink::pop`，所以 parser 不知道 `</video>` 到了。原來打算在那裡當場選軌（Chromium 的做法），改成一律用 task 選（README 第 7 條）：結果一樣，parser 不用改。
+- WPT：`html/semantics/embedded-content/media-elements` 的 `interfaces/` 和 `track/` 175 份都試過，收了 43 份。剩下的都要讀 WebVTT 或 `VTTCue`；另外 4 份雖然過，但是只因為什麼都沒做，沒有收（`cors/009.html`、`track-css-cue-pseudo-class.html`、畫字幕的兩份 reftest）。`html/dom/reflection-embedded.html` 多過 254 項。
+- mutation test 53 個。第一輪漏了六個，都是測試不夠：說失敗、說 `change` 各有兩道防重複，拿掉一道只差在先後；`<div>` 裡的 `<track>`；沒有人碰過 `textTracks` 的元素換文件；改 `src` 以外的屬性；`TrackEvent` 的三個旗標分開給。補了測試，都抓到。
+- `cargo test`：`dom` 45、523；`dom_api` 90、321；`dom_js` 11、1,119；`dom_wasm` 14、84；`renderer` 460，都過。clippy、`cargo fmt --check` 和八個 `sanity.py` 也過。

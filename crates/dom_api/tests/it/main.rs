@@ -46,6 +46,7 @@ mod scripts;
 mod scroll;
 mod shadow;
 mod table;
+mod text_track;
 mod timer;
 mod token_list;
 mod validity;
@@ -1908,6 +1909,7 @@ pub fn erase(object: ObjectRef<'_>) -> elise::Gc<'_, elise::Erased> {
         ObjectRef::Screen(screen) => screen.erase(),
         ObjectRef::BarProp(bar_prop) => bar_prop.erase(),
         ObjectRef::DataTransfer(dt) => dt.erase(),
+        ObjectRef::TextTrackCueList(cues) => cues.erase(),
     }
 }
 

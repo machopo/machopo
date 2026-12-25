@@ -1,7 +1,7 @@
 # RFC 0266：Media Source Extensions（MSE）
 
 - 開始日期：2026-12-25
-- 狀態：🚧 已排程：2026-12-25（第 1、2 段做完了，第 3 段的決定還沒確認；進度在 `progress.md`）
+- 狀態：🚧 已排程：2026-12-25（第 1、2 段做完了，第 3 段在做；進度在 `progress.md`）
 - 細節：`details.md`
 
 ## 摘要
@@ -32,7 +32,7 @@
 - **`ManagedMediaSource`**：只有 Safari 有，為了 iPhone 省電。
 - **`audio/mpeg`、`audio/aac`、`video/mp2t` 直接餵**：hls.js 沒有它們時會改包成 MP4。Firefox 的正式版也沒有前兩個。
 - VP8、AV1、HEVC、10 bit（RFC 0258 第 2 條）；EME（DRM）。
-- `SourceBuffer` 的 `audioTracks`、`videoTracks`、`textTracks`（Chromium 在開關後面，Firefox 沒有）；字幕（`<track>`、`textTracks`）自己一份。
+- `SourceBuffer` 的 `audioTracks`、`videoTracks`、`textTracks`（Chromium 在開關後面，Firefox 沒有）；完整的字幕自己一份，這裡只有軌的介面（「已決定的事項」第 7 條）。
 - `srcObject`；`appendEncodedChunks()`（WebCodecs 的）；`navigator.mediaCapabilities`（四個播放器沒有它都能退回 `isTypeSupported()`，或自己補）。
 - wasm script 用這些 API（`dom_wasm` 的 WIT 不加）。
 
@@ -73,8 +73,8 @@ machopo 的使用者看到的：串流網站播得了，換畫質時不中斷，
 | crate | 對應的 Chromium | 放什麼 |
 | --- | --- | --- |
 | `media` | `ChunkDemuxer`、`SourceBufferState`、`FrameProcessor`、`SourceBufferStream`、`MP4StreamParser`、`WebMStreamParser` | 接著拆推進來的位元組；規範的 coded frame processing、removal、eviction；給播放流程的 `Demuxer` |
-| `dom` | `modules/mediasource` | `MediaSource`、`SourceBuffer`、`SourceBufferList` 的狀態和事件；object URL 對到 `MediaSource` 的表 |
-| `dom_api`、`dom_js` | `*.idl` | 宣告；`HTMLMediaElement` 不變 |
+| `dom` | `modules/mediasource`、`core/html/track` | `MediaSource`、`SourceBuffer`、`SourceBufferList` 的狀態和事件；object URL 對到 `MediaSource` 的表；字幕的軌（不含字幕） |
+| `dom_api`、`dom_js` | `*.idl` | 宣告；`HTMLMediaElement` 只多 `textTracks` 和 `addTextTrack()` |
 | `renderer` | `WebMediaSourceImpl` | 把 `MediaSource` 和元素的 player 接起來，不發請求 |
 
 ### 一段資料從頭到尾
@@ -178,6 +178,16 @@ machopo 的使用者看到的：串流網站播得了，換畫質時不中斷，
 
 三家都一樣、照做的：分頁在背景、影片暫停時不提早丟。Chromium 和 Firefox 都是：換設定時先讓舊的解碼器解完。
 
+第 3 段（2026-12-26 確認）：
+
+7. **字幕只做軌的介面，不畫字，也不提供 `VTTCue`**：`textTracks`、`addTextTrack()`、`TextTrack`、`TextTrackList`、`TextTrackCueList`（一直是空的）、`TrackEvent`、`HTMLTrackElement`。完整的字幕（WebVTT、排版、選單）之後自己一份 RFC，從這裡往上加。
+   - 為什麼：拿真的播放器試，擋住播放的只有這些介面：dash.js 播有字幕的串流、videojs.org 的播放器沒有它們就播不出來（`progress.md`）。軌、模式、事件、`default` 怎麼選都照規範，不是假的。
+   - `VTTCue` 和 `TextTrackCue` 都不提供，`TextTrack` 也沒有 `addCue()`、`removeCue()`：播放器靠它們判斷瀏覽器能不能顯示字幕。Shaka 沒有 `VTTCue` 就自己關掉字幕；hls.js 只看到其中一個就會去用，然後出錯。
+   - `<track>` 的檔案當成「格式不支援」：照規範是 `error` 事件和 `readyState` 3，不發請求。網頁馬上知道不行，不會一直等。
+   - 自動選哪一條照三家：每條軌只選一次（Firefox 是每個元素一次），`chapters` 的也是 `showing`（規範是 `hidden`）。一律在 task 裡選（Firefox 也是）；規範和 Chromium 在 parser 做完 `<video>` 時當場選，差別是緊接在 `</video>` 後面的 script 看到的還是 `disabled`。結果一樣：沒有使用者的偏好時，一律是樹的順序的第一條 `default`。
+   - 不選在這一份做完整的字幕（Chromium、Firefox、WebKit、Servo 都有）：Chromium 光這一塊約 35 萬位元組，相關的 WPT 四百多份，會把這一份拖很久。
+   - 不選不處理：上面兩個繼續播不出來。
+
 ## 待決定
 
 每一段開始時只定那一段的。括號裡是 2026-12-25 的看法。
@@ -185,10 +195,9 @@ machopo 的使用者看到的：串流網站播得了，換畫質時不中斷，
 第 3 段：
 
 - 真的播放器要不要放進 repo 當情境，放哪幾個（hls.js 一個，其他的手動）。
-- 有字幕的串流：dash.js 會呼叫 `addTextTrack()`，擋住播放才處理。
 
 ## 之後的可能
 
 - Windows 的 VP9 硬體解碼（RFC 0265 說等這一份）。
-- worker 裡的 `MediaSource`；`navigator.mediaCapabilities`；字幕。
+- worker 裡的 `MediaSource`；`navigator.mediaCapabilities`；完整的字幕。
 - `ManagedMediaSource`：規範已經收了，Chromium 或 Firefox 也做的時候再看。

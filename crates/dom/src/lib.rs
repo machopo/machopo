@@ -129,6 +129,7 @@ mod svg_use;
 mod task_tokens;
 mod tasks;
 mod text_control;
+mod text_track;
 pub mod time_clamper;
 mod top_layer;
 pub use top_layer::{
@@ -337,6 +338,7 @@ pub use tasks::{TaskQueue, TaskWaker};
 pub use text_control::{
     CompositionState, SelectionDirection, SelectionMode, TextArea, TextSelection, UndoEditKind,
 };
+pub use text_track::{DueTextTrackTask, TextTrackCueList, TextTrackKind, TextTrackMode};
 pub use traversal::{NodeIterator, Traversal, TraversalRoot, TreeWalker};
 pub use tree::DOCUMENT_POSITION_FOLLOWING;
 pub use ui_event::{

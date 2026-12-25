@@ -164,6 +164,11 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "MediaSource",
             "SourceBuffer",
             "SourceBufferList",
+            "HTMLTrackElement",
+            "TextTrack",
+            "TextTrackCueList",
+            "TextTrackList",
+            "TrackEvent",
             "HTMLPictureElement",
             "HTMLSourceElement",
             "HTMLCanvasElement",
@@ -597,6 +602,10 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "MediaSource"
                 | "SourceBuffer"
                 | "SourceBufferList"
+                | "TextTrack"
+                | "TextTrackCueList"
+                | "TextTrackList"
+                | "TrackEvent"
         );
         assert_eq!(desc.node, node, "{}", desc.name);
         assert!(node || desc.kinds.is_empty(), "{}", desc.name);

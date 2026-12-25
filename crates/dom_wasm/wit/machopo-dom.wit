@@ -61,6 +61,7 @@ interface dom {
   type html-media-element = node;
   type html-audio-element = node;
   type html-video-element = node;
+  type html-track-element = node;
   type html-picture-element = node;
   type html-source-element = node;
   type html-canvas-element = node;

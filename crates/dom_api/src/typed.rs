@@ -2685,6 +2685,21 @@ impl<F: DictFront> DictHandle<F> for Option<SubmitterObject<F::Node>> {
     }
 }
 
+/// A dictionary's `track` (`TrackEventInit`': a track, null by default): any event target's
+/// wrapper, checked to be a `TextTrack` inside the constructor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrackObject<N>(pub N);
+
+impl<F: DictFront> DictHandle<F> for Option<TrackObject<F::Node>> {
+    fn read(front: &mut F, dict: &F::Dict, member: MemberName) -> Option<Option<Self>> {
+        Some(Some(
+            front
+                .dict_nullable_object::<dom::EventTargetImpl>(dict, member, "TextTrack")?
+                .map(TrackObject),
+        ))
+    }
+}
+
 /// A dictionary's `source` (`ToggleEventInit`: `Element?`, null by default),
 /// validated as a `dom::Node` wrapper here and narrowed to `NodeKind::Element`
 /// inside `construct_toggle_event`.
@@ -7622,6 +7637,29 @@ impl ObjectType for SubmitEventObject {
     }
 }
 
+/// `TrackEvent`'s objects: events with its data.
+pub struct TrackEventObject;
+
+impl ObjectType for TrackEventObject {
+    type Ref<'gc> = Gc<'gc, dom::Event>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        let event = op
+            .this_as::<dom::Event>(cx)
+            .expect("the front end's checks: `this` is an event");
+        debug_assert!(
+            cx.track_event_data(event).is_some(),
+            "the front end's checks: `this` is a TrackEvent"
+        );
+        event
+    }
+
+    fn object<'gc>(event: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::Event(event)
+    }
+}
+
 /// `StorageEvent`'s objects: events with its data.
 pub struct StorageEventObject;
 
@@ -8354,6 +8392,20 @@ impl ObjectType for dom::TimeRanges {
 
     fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
         ObjectRef::TimeRanges(object)
+    }
+}
+
+impl ObjectType for dom::TextTrackCueList {
+    type Ref<'gc> = Gc<'gc, dom::TextTrackCueList>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::TextTrackCueList>(cx)
+            .expect("the front end's checks: `this` is a TextTrackCueList")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::TextTrackCueList(object)
     }
 }
 
@@ -10839,6 +10891,8 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
                 const { crate::declare::interface_index("ToggleEvent") }
             } else if cx.submit_event_data(event).is_some() {
                 const { crate::declare::interface_index("SubmitEvent") }
+            } else if cx.track_event_data(event).is_some() {
+                const { crate::declare::interface_index("TrackEvent") }
             } else if cx.idb_version_change_event_data(event).is_some() {
                 const { crate::declare::interface_index("IDBVersionChangeEvent") }
             } else if cx.progress_event_data(event).is_some() {
@@ -10918,6 +10972,12 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         }
         ObjectRef::EventTarget(target) if cx.is_source_buffer_list(target) => {
             const { crate::declare::interface_index("SourceBufferList") }
+        }
+        ObjectRef::EventTarget(target) if cx.is_text_track(target) => {
+            const { crate::declare::interface_index("TextTrack") }
+        }
+        ObjectRef::EventTarget(target) if cx.is_text_track_list(target) => {
+            const { crate::declare::interface_index("TextTrackList") }
         }
         ObjectRef::EventTarget(target) if cx.is_font_face_set(target) => {
             const { crate::declare::interface_index("FontFaceSet") }
@@ -11076,6 +11136,9 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         }
         ObjectRef::MediaError(_) => const { crate::declare::interface_index("MediaError") },
         ObjectRef::TimeRanges(_) => const { crate::declare::interface_index("TimeRanges") },
+        ObjectRef::TextTrackCueList(_) => {
+            const { crate::declare::interface_index("TextTrackCueList") }
+        }
         ObjectRef::VideoPlaybackQuality(_) => {
             const { crate::declare::interface_index("VideoPlaybackQuality") }
         }
@@ -13154,6 +13217,8 @@ marked_objects! {
     FontFaceSetObject: dom::EventTargetImpl, is_font_face_set, "a FontFaceSet", EventTarget;
     MediaSourceObject: dom::EventTargetImpl, is_media_source, "a MediaSource", EventTarget;
     SourceBufferListObject: dom::EventTargetImpl, is_source_buffer_list, "a SourceBufferList", EventTarget;
+    TextTrackObject: dom::EventTargetImpl, is_text_track, "a TextTrack", EventTarget;
+    TextTrackListObject: dom::EventTargetImpl, is_text_track_list, "a TextTrackList", EventTarget;
     /// `GeolocationPosition`'s and `GeolocationCoordinates`': none is made
     /// (machopo has no position), so the front end's check stops every call.
     NoPositionObject: dom::GeolocationPositionError, no_position, "a geolocation position", GeolocationPositionError;
@@ -13193,6 +13258,14 @@ fn is_font_face_set<'gc>(cx: &ApiCx<'_, 'gc>, target: Gc<'gc, dom::EventTargetIm
 
 fn is_media_source<'gc>(cx: &ApiCx<'_, 'gc>, target: Gc<'gc, dom::EventTargetImpl>) -> bool {
     cx.is_media_source(target)
+}
+
+fn is_text_track<'gc>(cx: &ApiCx<'_, 'gc>, target: Gc<'gc, dom::EventTargetImpl>) -> bool {
+    cx.is_text_track(target)
+}
+
+fn is_text_track_list<'gc>(cx: &ApiCx<'_, 'gc>, target: Gc<'gc, dom::EventTargetImpl>) -> bool {
+    cx.is_text_track_list(target)
 }
 
 fn is_source_buffer_list<'gc>(cx: &ApiCx<'_, 'gc>, target: Gc<'gc, dom::EventTargetImpl>) -> bool {

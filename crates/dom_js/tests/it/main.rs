@@ -108,6 +108,7 @@ mod svg_geometry;
 mod tasks;
 mod termination;
 mod text_controls;
+mod text_tracks;
 mod timers;
 mod ui_events;
 mod urls;
