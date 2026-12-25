@@ -459,3 +459,15 @@
     | 影片在頁面的最後 | 353 → 600 px | 504 → 504 px | 504 → 504 px |
 
   - 新的測試：`dom_js` 的 `a_viewport_is_scrolled_back_once_it_has_its_size_again`、`shell` 的 `the_page_is_where_it_was_once_the_window_is_back`（整個瀏覽器，視窗在離開之後才縮回來），改之前都沒過。弄壞 10 個地方都抓到。改了之後 `cargo test --workspace` 10,164 個過、0 個失敗、3 個跳過；WPT 的 `fullscreen/`、`the-video-element/` 116 個測試、255 項檢查，都和預期一樣（5 個停用）；clippy、`cargo fmt --check`、八個 `sanity.py` 都過。
+
+**Windows**
+
+2026-12-25，`43537b4b`，Windows 11（i9-13900K、RX 7900 XTX，螢幕 3840 × 2160、59.94 Hz）。影片由 CPU 解碼。
+
+- **`cargo test --workspace`**：第一次 10,148 個過、1 個失敗、4 個照設計跳過。失敗的是 `shell` 的 `how_many_pictures_nobody_has_seen`，改了測試（下面）之後 10,149 個都過。
+- **WPT** 跑 `video-rvfc/`、`media-playback-quality/`、`the-video-element/`、`media-elements/`：150 個測試、567 項檢查，都和預期一樣（3 個停用）。
+- **真視窗的情境**：`video`、`video-controls`、`fullscreen` 過，截圖看過。
+- **真的視窗裡看和聽 `about:demo` 的影片**（使用者）：數字和音同時、拖曳、改速度、循環、WebM、控制列和游標一起消失、點兩下進出全螢幕之後影片留在原位、捲走和切分頁再回來接著播、抄到 canvas 上的左右相反，都正常。
+- **離開全螢幕之後影片留在原位**，另外用數字確認：真的視窗，`about:demo`，在影片上點兩下進去、再點兩下離開，兩次都是離頁面頂端 267 → 267 px。
+- **`bench.py video --files … --window`**：上面 macOS 的那種影片，20 秒（1,200 張），`perf` profile，12 次。沒有人看到的中位數是 2 張，11 次是 1 到 3 張，1 次 7 張。螢幕每秒更新 59.94 次，影片每秒 60 張，20 秒本來就會少 1 到 2 張。7 張的那次在第 3 到 4 秒之間停了三下，最久 51 ms；之後 6 次沒有再出現，原因沒有查（量的時候瀏覽器和 Discord 開著）。
+- **改了一個不穩定的測試**，程式沒有錯：`how_many_pictures_nobody_has_seen` 用 4 倍速播 2 秒的影片，半秒就播完。沒有人看到的張數，是 Viz 說畫了的兩張之間少掉的；機器很忙、半秒裡只畫了一張時就是 0。16 份同時跑，64 次有 1 次。改成還是 0 時再播一次，最多 20 次；16 份和 32 份同時跑，384 次都過，弄壞兩種算法也都抓到。
