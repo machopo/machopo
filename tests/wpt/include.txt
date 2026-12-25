@@ -1391,6 +1391,8 @@ infrastructure/assumptions/allowed-to-play.html
 touch-events/touch-action-document-crash.html
 # What a file is told by, whatever its `Content-Type` says.
 mimesniff/media/media-sniff.window.js
+media-playback-quality/
+video-rvfc/
 
 # Subresource Integrity (W3C SRI): SHA-256 / SHA-384 / SHA-512 verification
 # for classic `<script>` and `<link rel="stylesheet">` (including alternate
@@ -2902,7 +2904,7 @@ fetch/range/blob.any.js
 # Canvas 2D: the context and its state, transforms, rects, paths, line
 # styles, text, styles, images, compositing, shadows, pixel manipulation
 # and the canvas element, its serialization and origin-clean (not layers,
-# filters, the color types and spaces, the HDR headroom or video).
+# filters, the color types and spaces or the HDR headroom).
 html/canvas/element/2d.conformance.requirements.basics.html
 html/canvas/element/2d.conformance.requirements.delete.html
 html/canvas/element/2d.conformance.requirements.drawings.html
@@ -2924,6 +2926,7 @@ html/canvas/element/shadows/
 html/canvas/element/text/
 html/canvas/element/the-canvas-state/
 html/canvas/element/transformations/
+html/canvas/element/video/
 html/semantics/embedded-content/the-canvas-element/
 
 # OffscreenCanvas 2D: the context, host sizing, conformance, rects, shadows,
@@ -2947,9 +2950,10 @@ html/canvas/offscreen/manual/the-offscreen-canvas/offscreencanvas.transfercontro
 html/canvas/offscreen/manual/the-offscreen-canvas/offscreencanvas.transferrable.html
 
 # `createImageBitmap()` and `ImageBitmapRenderingContext` (whole): the manual
-# `imagebitmap` files that run without `XMLHttpRequest`, `<video>`, SVG `<img>`,
+# `imagebitmap` files that run without `XMLHttpRequest`, SVG `<img>`,
 # or WebGL (and omitting async reftests missing `reftest-wait`).
 html/canvas/element/manual/imagebitmap/canvas-ImageBitmap-close.html
+html/canvas/element/manual/imagebitmap/canvas-createImageBitmap-video-resize.html
 html/canvas/element/manual/imagebitmap/createImageBitmap-blob-invalidtype.html
 html/canvas/element/manual/imagebitmap/createImageBitmap-bounds.html
 html/canvas/element/manual/imagebitmap/createImageBitmap-drawImage-closed.html

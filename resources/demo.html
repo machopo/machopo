@@ -1962,6 +1962,10 @@
          pictures plays or pauses it, two fill the screen with it, and there it has controls even
          without that attribute. Till it plays there is a picture in its place
          (<code>poster</code>).</p>
+      <p>A script can have its pictures too: it is told of each as the page is about to be drawn with
+         it (<code>requestVideoFrameCallback()</code>), and copies it onto a canvas, here the other
+         way round (<code>drawImage()</code>). <code>getVideoPlaybackQuality()</code> says how many
+         there were, and how many of them came too late or too fast for anyone to see.</p>
       <video id="video-film" controls autoplay loop muted playsinline
              poster="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='320' height='160'><rect width='320' height='160' fill='%23174ea6'/><circle cx='160' cy='80' r='48' fill='%23fbbc04'/></svg>"
              style="width: 320px; height: 160px; background: #202124; display: block"></video>
@@ -1989,10 +1993,14 @@
         <button id="video-load-btn" type="button">Load it again</button>
         <button id="video-fill-btn" type="button">Fill the screen</button>
         <label><input id="video-controls" type="checkbox" checked> Controls</label>
+        <label><input id="video-copy" type="checkbox"> Copy its pictures</label>
       </p>
       <p><span id="video-note">Not played yet.</span> <span id="video-time"></span>
          <span id="video-size"></span> <span id="video-hidden"></span>
          <span id="video-fills"></span></p>
+      <canvas id="video-canvas" width="160" height="120"
+              style="background: #202124; display: block"></canvas>
+      <p><span id="video-copied">Nothing copied yet.</span> <span id="video-quality"></span></p>
     </div>
     <script>
       (() => {
@@ -2019,6 +2027,23 @@
         film.addEventListener("resize", () => {
           document.getElementById("video-size").textContent =
             `${film.videoWidth} × ${film.videoHeight} pixels.`;
+        });
+        const canvas = document.getElementById("video-canvas");
+        const context = canvas.getContext("2d");
+        let asked = 0;
+        const copy = (now, picture) => {
+          asked = film.requestVideoFrameCallback(copy);
+          context.setTransform(-1, 0, 0, 1, canvas.width, 0);
+          context.drawImage(film, 0, 0, canvas.width, canvas.height);
+          document.getElementById("video-copied").textContent =
+            `Copied the one of ${picture.mediaTime.toFixed(1)} s.`;
+          const quality = film.getVideoPlaybackQuality();
+          document.getElementById("video-quality").textContent =
+            `Nobody has seen ${quality.droppedVideoFrames} of ${quality.totalVideoFrames}.`;
+        };
+        on("video-copy", "change", (event) => {
+          if (event.target.checked) asked = film.requestVideoFrameCallback(copy);
+          else film.cancelVideoFrameCallback(asked);
         });
         const say = () => {
           document.getElementById("video-note").textContent =

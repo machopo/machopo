@@ -29,7 +29,7 @@
 | 4b `drawImage`、`createPattern`、`createImageBitmap`：在 canvas 的 thread 上轉、tainted | ✅ | 2026-12-25 |
 | 4c `requestVideoFrameCallback()`、`cancelVideoFrameCallback()` | ✅ | 2026-12-25 |
 | 4d `getVideoPlaybackQuality()` | ✅ | 2026-12-25 |
-| 4e WPT、情境、`about:demo`、量大量 `drawImage`、整段的檢查 | | |
+| 4e WPT、情境、`about:demo`、量大量 `drawImage`、整段的檢查 | ✅ | 2026-12-25 |
 
 ## 驗收
 
@@ -156,6 +156,10 @@
 | | 兩次回報之間跳過的算漏；跳了、停止循環、不在螢幕上時的不算；解碼器太慢而不解的算，趕路時不解的不算 | 單元：`those_the_screen_leaves_out_are_missing`、`those_before_it_was_sent_elsewhere_are_not_missing`、`those_a_slow_decoder_does_not_get_are_missing`、`those_that_were_there_before_the_decoder_was_lost_are_not_missing`；播：`how_many_there_were_and_nobody_has_seen` |
 | | Viz 說的圖片換回第幾張 | 交：`it_hears_which_are_on_the_screen` |
 | | 給的是當時的張數，之後不變；還沒有檔案時是 0；沒有 window 的文件的時間是 0 | `cargo test -p dom_js --test it how_many_pictures_there_were` |
+| 4e | `about:demo` 的影片把每一張左右相反抄到 canvas 上，說是第幾秒的、有幾張沒有人看到 | `python3 scripts/test.py scenarios video` |
+| | 納管的 WPT：`video-rvfc/`、`media-playback-quality/`、`html/canvas/element/video/`、`canvas-createImageBitmap-video-resize.html` | `python3 scripts/test.py wpt video-rvfc media-playback-quality html/canvas/element/video` |
+| | 只在 GPU 上的畫面，像素只從一個地方拿，幾條 thread 同時要也只要一次，拿不到的不再要 | 單元：`one_on_the_gpu_is_copied_once` |
+| | 沒播過的檔案，播放器說了一秒多大之後才讓出連線：不會先放掉又馬上再要 | 元素：`a_connection_is_kept_till_it_is_known_what_enough_is`、`a_connection_is_kept_till_as_much_has_come_as_is_downloaded_ahead`；`cargo test -p browser --test it a_long_file_is_asked_for_again` |
 
 ## 做過的檢查
 
@@ -392,3 +396,34 @@
 - **一個 48 張的檔案用 16 倍速播**（每秒 384 張，螢幕每秒 60 次）：說有 48 張，沒有人看到 32 到 35 張；原速時 48 張都看到，0 張漏。
 - 新的 `shell` 測試在很忙的機器上重複 15 次都過。
 - mutation test：弄壞 33 個地方，第一次漏了 2 個，都補了測試，抓到。沒有等價的。
+
+**4e**
+
+2026-12-25，同一台。
+
+- **每一張都抄到 canvas 上**：1080p 60 fps 的 H.264，不接螢幕，播 4 秒（240 張），在 `requestVideoFrameCallback()` 裡抄，和 Chrome 152（用 GPU）比。CPU 是所有 process 的，100% 是一個 CPU。影片自己都是 240 張全到，只有 Chrome 同時播三部時 720 張漏 67 張。
+
+  | 網頁做的 | machopo 漏掉的 callback | CPU | Chrome 漏掉的 callback | CPU |
+  | --- | ---: | ---: | ---: | ---: |
+  | 只播 | — | 29% | — | 44% |
+  | 整張抄到 1920×1080 | 0 | 78% | 12 | 55% |
+  | 縮成 640×360 | 0 | 57% | 16 | 56% |
+  | 切成 100 塊各抄一次 | 1 | 88% | 31 | 69% |
+  | 抄到 8 個 640×360 | 0 | 100% | 0 | 58% |
+  | 先 `createImageBitmap()` 再畫 | 0 | 88% | 2 | 56% |
+  | 三部影片各縮成 640×360 | 0 | 178% | 160 | 123% |
+  | 在 `requestAnimationFrame()` 裡抄整張 | 0 | 79% | 0 | 55% |
+  | 縮成 640×360 再讀回像素 | 0 | 59% | 0 | 91% |
+  | 整張讀回像素（下一項改之前） | 120 | 93% | | |
+  | 整張讀回像素（改之後） | 0 | 86% | 43 | 115% |
+
+  machopo 的 canvas 用 CPU 畫，所以抄整張比 Chrome 多用一點 CPU，但是跟得上，script 一次只等 0.01 到 0.04 毫秒（Chrome 0.3 到 1.2 毫秒）。
+- **量到的一個慢的地方，已改**：`getImageData()` 每個像素各自查一次位置、用浮點數除一次 alpha，1080p 要 12 毫秒，所以每張都整張讀回來的網頁只有一半的張數。改成一列一列抄，不透明的不算，其他的用整數除（四捨五入的結果一樣）：連同前面的抄從 18 毫秒變成 5.4 毫秒，每張都跟得上。單獨 commit；弄壞 12 個地方，漏了 1 個，補了測試，抓到。
+- **WPT**：`video-rvfc/` 有 3 個檔案停用（要 WebXR 或 WebRTC）。`canvas-createImageBitmap-video-resize.html` 沒過：`resizeQuality: "low"` 縮小時平均的像素比 `drawImage()` 多，原因寫在 `.ini` 裡。沒有收的：`pattern-from-video-cross-origin-taint` 的影片是 VP8；`createImageBitmap-*` 裡用到 `<video>` 的幾個等 `SVGImageElement` 等到逾時（影片的那幾項見上面 4a、4b）；`wide-gamut-canvas/` 的要 Display P3 和 10 bit。
+- **長音檔多要一次的問題，已改**：RFC 0264 把先下載的量從 2 MiB 改成 10 秒之後，`browser` 的 `a_long_file_is_asked_for_again_as_it_is_played` 偶爾沒過（機器忙時 15 次有 4 次）。有兩個原因。一是真的多要了一次：前 2 MiB 到齊時播放器還沒說一秒多大，就把連線讓出去，之後才知道要 10 秒份；現在和 Chromium 一樣，等播放器說夠了才讓。二是測試的假設不成立了：10 秒份之後只剩 6 MiB，全塞得進 socket 的緩衝區，伺服器不會發現對方不要了；檔案改長。單獨 commit；很忙的機器上重複 20 次都過。弄壞 5 個地方，漏了 2 個：1 個是多餘的檢查，拿掉了，1 個補了測試，抓到。
+- **硬體解的畫面給 script 的接點**（RFC 0265 的第 3 段接上）：弄壞 8 個地方都抓到。
+- **兩個不穩定的測試**，都和影片無關，原因是機器忙：
+  - `shell` 的 `a_draw_asks_for_a_frame` 數載入後畫了幾次，要求畫圖的計時器晚於載入那一次的更新。改成等畫完之後的那一次更新，不再數；把 canvas 要求更新的地方弄壞抓得到，很忙的機器上重複 20 次都過。單獨 commit。
+  - WPT 的 `toBlob-cross-realm-callback-report-exception.html` 只給 25 毫秒（它自己寫著會不穩定），編 PNG 在別的 thread 上，忙的時候來不及。標成 known intermittent，原因寫在 `.ini` 裡。
+- **整段**：`cargo test --workspace`、clippy、`cargo fmt --check`、八個 `sanity.py` 都過。WPT 跑納管的 canvas、`<audio>`、`<video>`、`video-rvfc/`、`media-playback-quality/`、`imagebitmap-renderingcontext/`、`animation-frames/`、`update-rendering/`：1,724 個測試、4,181 項檢查，都和預期一樣（4 個停用）；reftest 的 `canvas`、`video`、`images` 23 個、情境 168 次都過。真視窗的 `video`、`video-controls` 過，截圖看過。
+- 沒有跑 `test.py boundary`：這一段沒有動到 Browser 和 renderer 之間的東西。

@@ -2,8 +2,8 @@
 # where it is seen, before anyone acts on the page, and is paused elsewhere,
 # and while another tab is shown.
 # After a click it is where it is sent, with that second's picture, fills its
-# frame as it is told to, and goes to its end, with its sound too. So does the
-# same as WebM.
+# frame as it is told to, and goes to its end, with its sound too. A script is told
+# of each new picture, and copies it onto a canvas. All of it with WebM as well.
 navigate about:demo
 wait-loaded
 wait-text #video-note "Not played yet."
@@ -35,11 +35,20 @@ key ArrowDown
 key Enter
 expect-differs contained #video-film
 screenshot covered
+click #video-copy
+click #video-start-btn
+wait-text #video-copied "Copied the one of 0.0 s."
+capture first-copied
+click #video-last-btn
+wait-text #video-copied "Copied the one of 2.0 s."
+expect-differs first-copied #video-canvas
+screenshot copied
 click #video-loop
 click #video-sound
 click #video-play-btn
 wait-text #video-note "Ended."
 wait-text #video-time "3.0 of 3.0 s"
+wait-text #video-copied "Copied the one of 2.9 s."
 click #video-file
 key ArrowDown
 key Enter
