@@ -159,8 +159,9 @@ fn a_decoder_of_something_else_says_so() {
     demuxer.next_sound().unwrap().unwrap();
     let packet = demuxer.next_sound().unwrap().unwrap();
     for config in [
+        // Two are taken for the one that there is.
         AudioConfig {
-            channels: 2,
+            channels: 3,
             ..config.clone()
         },
         AudioConfig {

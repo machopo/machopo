@@ -38,6 +38,6 @@
 
 **1b**：
 
-- `cargo test -p media`：單元 133 個、整合 397 個都過；`clippy` 和 `sanity.py` 都過。
+- `cargo test -p media`：單元 133 個、整合 397 個都過；`clippy` 和 `sanity.py` 都過。整合測試有一個在 1b 的 commit 裡是失敗的（`a_decoder_of_something_else_says_so`：它要一聲道的 MP3 說成兩聲道時是錯誤，這正是 1b 改掉的；改了之後沒有再跑整套），下一個 commit 才改用三聲道。
 - mutation test 79 個都抓到。第一輪漏了 10 個：三個是把不要的位元組白留著，五個是測試檔案裡沒有的情況（跨過兩個盒子的樣本、空的樣本、聲音說自己不是 key、先空一段的 edit list、說自己在檔案哪裡的 fragment），都補了測試；兩個的測試在另一個 binary，那一輪沒有跑到。
 - Chromium 的 MSE 不收 MP4 裡的 MP3，這裡收：沒有 `audio/mpeg` 時 hls.js 就是這樣包的。
