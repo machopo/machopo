@@ -309,7 +309,7 @@
 - 視窗裡漏的：開頭最多 1 張，其他是 GNOME 自己跳過一次更新、沒有通知我們的時候（用 `WAYLAND_DEBUG` 的紀錄對過 6 次，漏的張數等於跳過的次數加 1 或 2）。
 - **量的時候找到一個錯，已改**：我們把 GNOME 通知「可以畫了」的時刻當成螢幕更新的時刻，但是通知在更新之後 1 到 16 毫秒來，每次不一樣。圖片的時間剛好落在邊上時，會有的停兩次更新、有的看不到：同樣的檔案，有幾次一次漏 24 到 30 張。現在用 `wp_presentation` 回報的更新時刻，20 秒只差 0.04 毫秒；Chromium 也用它校正。第一版把「比收到的時候還晚一點點」的回報當成別的時鐘丟掉，所以只好了一半，也已改（驅動說的是第一行開始掃描的時刻，會比通知晚不到 1 毫秒）。
 - 一張圖實際出現在螢幕上，比 Viz 算的固定晚一次更新（GNOME 在下一次合成才拿我們畫的）；不另外算，和 Chromium 一樣。
-- **Windows 和 macOS 最後量的時候要看的**：兩邊的每一拍還是用收到的時刻。`bench.py video --files … --window` 漏得多時，macOS 可以改用 display link 自己說的時刻（`timestamp`）。
+- **Windows 和 macOS 最後量的時候要看的**：兩邊的每一拍還是用收到的時刻。`bench.py video --files … --window` 漏得多時，macOS 可以改用 display link 自己說的時刻（`timestamp`）。macOS 量過，一張都沒有漏（下面的「macOS」）。
 - mutation test：弄壞 22 個地方，漏了 1 個（等網頁一起畫的期限從哪個時刻算），測試裡兩個時刻剛好一樣，改了之後抓到。
 - **整段**：`cargo test --workspace` 10,074 個過（3 個 ignored）、clippy、`cargo fmt --check`、八個 `sanity.py`、`protocol_overview.py --check` 都過。WPT 跑 `media-elements/`、`the-video-element/`、CSP 的 `media-src/`、`mixed-content` 裡有影片的、`screen-wake-lock/` 和三個版面的：165 個測試、593 項檢查，都和預期一樣（5 個停用）。真視窗的情境 `video` 過，截圖看過。
 - 沒有跑 `test.py boundary`：這一段沒有動到 Browser 和 renderer 之間的東西（只有 Browser 送給 GPU process 的那一拍多一個時刻）。
@@ -427,3 +427,35 @@
   - WPT 的 `toBlob-cross-realm-callback-report-exception.html` 只給 25 毫秒（它自己寫著會不穩定），編 PNG 在別的 thread 上，忙的時候來不及。標成 known intermittent，原因寫在 `.ini` 裡。
 - **整段**：`cargo test --workspace`、clippy、`cargo fmt --check`、八個 `sanity.py` 都過。WPT 跑納管的 canvas、`<audio>`、`<video>`、`video-rvfc/`、`media-playback-quality/`、`imagebitmap-renderingcontext/`、`animation-frames/`、`update-rendering/`：1,724 個測試、4,181 項檢查，都和預期一樣（4 個停用）；reftest 的 `canvas`、`video`、`images` 23 個、情境 168 次都過。真視窗的 `video`、`video-controls` 過，截圖看過。
 - 沒有跑 `test.py boundary`：這一段沒有動到 Browser 和 renderer 之間的東西。
+
+**macOS**
+
+2026-12-25，`658e3a99`，MacBook Air（M4，macOS 26.7.3，內建的 60 Hz 螢幕，接電源）。
+
+- **`cargo test --workspace`**：10,162 個過、0 個失敗、3 個照設計跳過。
+- **WPT** 跑 `video-rvfc/`、`media-playback-quality/`、`the-video-element/`、`media-elements/`：150 個測試、567 項檢查，都和預期一樣（3 個停用）。
+- **`bench.py video --files … --window`**：H.264 1080p 60 fps，`ffmpeg` 的 `testsrc2` 加 `sine`，`perf` profile。20 秒的（1,200 張）5 次、6 秒的（360 張）10 次，沒有人看到的都是 0 張，也沒有一張停得比該停的久一半以上。多跑 6 秒的是為了讓每次從螢幕更新的不同時刻開始。所以每一拍還是用收到的時刻，不改用 display link 的 `timestamp`；RFC 0261 用計時器量時偶爾頓一下的，這 15 次沒有出現。
+- **`cpal` 漏算的延遲**（`kAudioStreamPropertyLatency`，設成輸出裝置時問系統的，48 kHz）。不 fork `cpal`。這是系統說的，沒有用麥克風量實際晚多少。
+
+  | 輸出 | `cpal` 說的（buffer、safety offset、裝置的延遲） | 漏算的 |
+  | --- | ---: | ---: |
+  | 內建喇叭 | 12.9 ms | 11.6 ms |
+  | HDMI（DELL G3223Q） | 19.2 ms | 0 |
+  | AirPods Pro | 170.7 ms | 0 |
+
+- **播到一半換輸出裝置，延遲跟著換**：直接讀 `cpal` 給 callback 的時間，內建喇叭 → AirPods → 內建喇叭 → AirPods，每次都在約 0.2 秒內從 12.9 變成 170.7 ms 或反過來。macOS 上是 `cpal` 自己跟著系統換，machopo 不重開輸出。
+- **真的視窗裡看和聽 `about:demo` 的影片**（使用者）：數字和音同時、拖曳、改速度、循環、WebM、控制列和游標一起消失、點兩下進出全螢幕、捲走和切分頁再回來接著播、抄到 canvas 上的左右相反，都正常；除了下面寫的，離開全螢幕之後頁面會捲走。數字和音在內建喇叭、HDMI 和 AirPods Pro 上都聽起來同時，HDMI 和 AirPods 是播到一半換過去的。
+- **真視窗的情境**：`video`、`video-controls`、`fullscreen` 過，截圖看過。`video-controls` 第一次沒過，找到下一項的錯，改了之後過。
+- **真視窗找到的一個錯，已改**：影片離開全螢幕之後，頁面捲到別的地方，影片不在視窗裡。是 Fullscreen API 本來就有的錯，和 `<video>` 無關，不開視窗時進出全螢幕不改視窗的大小，所以看不到。
+  - **原因**：離開時馬上還原進去之前的捲動位置（`dom_api` 的 `restore_scroll_if_exited`），那時視窗還是全螢幕的寬度，文字換行比較少、頁面比較短，同一個數字是別的地方；捲得到就當成還原好了，視窗縮回來時不會再還原一次。只有捲不到的時候才會等。
+  - **改法**：進全螢幕時連視窗的大小一起記，離開後等視窗回到那個大小才還原。
+  - **和 Chrome 152 比**，影片離視窗頂端多遠，進去之前 → 離開之後。Chrome 離開時不還原，只靠 scroll anchoring：
+
+    | 頁面 | Chrome | machopo 改之前 | 改之後 |
+    | --- | ---: | ---: | ---: |
+    | `about:demo` | 192 → 192 px | 267 → −617 px | 267 → 267 px |
+    | 影片在中間 | 192 → 192 px | 267 → −213 px | 267 → 267 px |
+    | 影片在中間，`overflow-anchor: none` | 192 → 192 px | 267 → 267 px | 267 → 267 px |
+    | 影片在頁面的最後 | 353 → 600 px | 504 → 504 px | 504 → 504 px |
+
+  - 新的測試：`dom_js` 的 `a_viewport_is_scrolled_back_once_it_has_its_size_again`、`shell` 的 `the_page_is_where_it_was_once_the_window_is_back`（整個瀏覽器，視窗在離開之後才縮回來），改之前都沒過。弄壞 10 個地方都抓到。改了之後 `cargo test --workspace` 10,164 個過、0 個失敗、3 個跳過；WPT 的 `fullscreen/`、`the-video-element/` 116 個測試、255 項檢查，都和預期一樣（5 個停用）；clippy、`cargo fmt --check`、八個 `sanity.py` 都過。

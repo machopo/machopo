@@ -280,7 +280,7 @@
 - `<audio>` 的檔案下載到一半斷線時馬上再要一次，那一次一個位元組都沒來（例如網路斷了）就是錯誤（`MEDIA_ERR_NETWORK`）。Chromium 隔一段時間再試，到大約 29 秒才放棄。
 - `<audio>` 的檔案載入到一半，頁面才用 `<meta>` 加上不准它的 CSP 時，剩下的照樣去要。
 - `preload` 是 `metadata`（預設）的 `<audio>` 有了第一段聲音就說 `HAVE_ENOUGH_DATA`（等 `canplay` 才播的頁面才會播，Chromium 也這樣做）：網路很慢時，`play()` 之後要等一下才有聲音，這段時間沒有 `waiting` 事件。
-- 聲音實際從喇叭出來的時間比 machopo 以為的晚一點，`currentTime` 因此早這麼多。量過的：Linux 的內建喇叭約 2 ms；macOS 的內建喇叭約 12 ms（系統另外說了這一段，`cpal` 沒有算進去；Chrome 和 Firefox 有加）；Windows 的耳機孔看驅動，一個 5 到 12 ms、一個（Realtek）32 到 39 ms（系統沒有說，Chrome 和 Firefox 也沒有補）。藍牙和 HDMI 漏了多少沒有量過。沒有補，因為聲音要晚到約 125 ms 一般人才注意得到。
+- 聲音實際從喇叭出來的時間比 machopo 以為的晚一點，`currentTime` 因此早這麼多。量過的：Linux 的內建喇叭約 2 ms；macOS 的內建喇叭約 12 ms（系統另外說了這一段，`cpal` 沒有算進去；Chrome 和 Firefox 有加）；Windows 的耳機孔看驅動，一個 5 到 12 ms、一個（Realtek）32 到 39 ms（系統沒有說，Chrome 和 Firefox 也沒有補）。macOS 上的 AirPods Pro 和一台 HDMI 螢幕沒有漏（系統說的延遲 `cpal` 都有算），其他的藍牙和 HDMI 裝置沒有量過。沒有補，因為聲音要晚到約 125 ms 一般人才注意得到。
 - DevTools 的 `Network.getResponseBody` 拿不到 `<audio>` 的檔案：邊下載邊播，沒有留下整份。
 - `<audio>` 跳到 MP3 或 AAC（`.aac`）還沒讀過的地方時，位置是照檔案開頭的對照表或位元組的比例估的：變動位元率的可能差幾秒，沒有對照表的更多（讀過的地方是準的，往回跳聽到的是同一個聲音）。`fastSeek()` 和設 `currentTime` 一樣，沒有比較快也沒有比較不準。
 - 不知道總長度的 `<audio>`（伺服器和檔案都沒說，例如電台）超過 25 MiB、開頭已經丟掉之後，只有 MP3、AAC（`.aac`）、MP4 和 WebM 能往回跳到還留著的部分；FLAC、Ogg 和 WAV 哪裡都不能跳，`seekable` 是空的。

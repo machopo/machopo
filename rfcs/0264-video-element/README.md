@@ -243,7 +243,7 @@ machopo 的使用者看到的：有 `controls` 的影片下面有一條控制列
    - 為什麼：聲音晚的時候不容易發現，廣播的建議是晚 45 ms 以內，一般人要晚到約 125 ms 才注意到（`details.md` 的「聲音晚多少看得出來」）；量到的都在裡面。
    - 不選在 macOS 上向系統問漏掉的那一段（Chromium 和 Firefox 的做法）：`cpal` 0.18.2 和它的 `master` 都沒有算，要 fork 它，或在不能有 `unsafe` 的 `audio` 裡自己呼叫系統，換到的只是看不出來的 12 ms。RFC 0260 的「之後的可能」原本打算這樣補，查了之後改掉。
    - 不選在 Windows 上寫死一個數字：系統沒有說晚多少，在別的裝置上就會補過頭。Chromium 和 Firefox 在 Windows 上也沒有補。
-   - 之後要補很容易：這個延遲只從 `crates/audio/src/cpal_device.rs` 的一個地方進來，播放流程和 `<video>` 不用改。這份最後在 macOS 上驗證時順便量 AirPods 和 HDMI，漏得多就做。
+   - 之後要補很容易：這個延遲只從 `crates/audio/src/cpal_device.rs` 的一個地方進來，播放流程和 `<video>` 不用改。最後在 macOS 上驗證時問了系統（2026-12-25）：AirPods Pro 和 HDMI 的螢幕都沒有漏，所以不做。
 2. **範圍和分四段照這份寫的**：目標和「不在範圍內」在「動機」，四段在「分階段」：MP4 播得出來；WebM 和省著用；控制列、`poster`、全螢幕；script 拿得到畫面。每一段各自能 merge，其他的設計仍然是看法，每一段開始時定。
    - 為什麼：做完時一般網頁的影片都能用，而且每一段都有網頁看得到的差別。
    - 不選只做前兩段：最快到 S（MSE），但是 `<video controls>` 沒有按鈕可以按，之後還要再開一份。
