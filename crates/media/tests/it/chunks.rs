@@ -550,7 +550,9 @@ fn what_is_decoded_again_is_as_it_was() {
 /// What follows is of another type, though that is the same: it starts anew.
 #[test]
 fn it_may_be_said_to_be_of_another_type() {
-    let (chunks, mut buffer, mut cinema) = cinema(27, 9);
+    // Nothing reads it meanwhile: some of what is replaced as it is read isn't seen.
+    let chunks = ChunkDemuxer::new();
+    let mut buffer = Buffer::of_movie(&chunks, &Movie::new(27), 9);
     buffer.give(0..1);
     let len = buffer.fragments[1].len();
     let part = buffer.fragments[1][..len - 9].to_vec();
@@ -565,7 +567,7 @@ fn it_may_be_said_to_be_of_another_type() {
     buffer.init();
     buffer.give(1..3);
     chunks.end_of_stream();
-    cinema.player.loaded();
+    let mut cinema = cinema_of(&chunks, 27, &hardware(Kind::Works));
     cinema.told.until(Ready::Enough);
     cinema.player.play();
     plays_out(&mut cinema, FRAMES * 27);

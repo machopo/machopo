@@ -297,6 +297,7 @@
   - 收 MP4（分段的；裡面是 H.264、VP9、AAC、MP3、Opus 或 FLAC）和 WebM（裡面是 VP9、Opus 或 Vorbis）。WebM 的 VP8 和 AV1 不收，`isTypeSupported()` 回答 `false`；`audio/mpeg`、`audio/aac` 也不收（Chromium 收，Firefox 的正式版不收）。
   - WebM 一個 block 裡放好幾張的（lacing）是錯誤，和 Chromium 一樣；開檔案時播得了。
   - `addSourceBuffer()` 和 `changeType()` 要寫 `codecs`；播到一半換編碼（例如 H.264 換成 VP9）要先叫 `changeType()`，不然是錯誤（換大小、位元率、取樣率、聲道數不用）。都和 Chromium 一樣，Firefox 和 Safari 收。
+  - 網頁蓋掉正在解碼的那一段時，可能少顯示幾張：從新的 key frame 重解，比已經讀過的還早顯示、但是還沒讀到的 B-frame 也當成看過了。畫面停在前一張一下，聲音不受影響（Chromium 留著舊的到下一張 key frame，不會少）。
   - 沒有 `setLiveSeekableRange()`、`clearLiveSeekableRange()`：長度是無限的時候，`seekable` 到現有資料的最後面為止。
   - 只能在頁面上用，worker 裡沒有（`MediaSourceHandle`、`canConstructInDedicatedWorker`）；也沒有 `ManagedMediaSource`、`srcObject` 和 `SourceBuffer` 的 `audioTracks`、`videoTracks`、`textTracks`。
   - 規範說 `loadedmetadata`、`loadeddata` 在那次 `appendBuffer()` 的 `updateend` 之前；這裡和 Chromium 一樣，由播放的 thread 說，多半在之後（Firefox 照規範）。
