@@ -1,7 +1,8 @@
 # about:demo's test card given to its <video> piece by piece, by a script: it plays
 # what there is, waits where nothing is yet and goes on by itself once there is, plays
 # what came out of order once it is sent there, and is over where the page said that
-# this was all, not before; and more may come after that.
+# this was all, not before; and more may come after that. A second in another format and
+# of another size is played like the others.
 navigate about:demo
 wait-loaded
 scroll-to #source-film
@@ -37,3 +38,21 @@ click #source-remove-btn
 wait-text #source-there "There is 2.0 to 3.0 s of it; it is open."
 click #source-all-btn
 wait-text #source-note "Ended."
+click #source-new-btn
+wait-text #source-there "There is nothing of it; it is open."
+click #source-next-btn
+click #source-play-btn
+wait-text #source-time "1.0 of nobody knows."
+wait-text #source-note "Waiting for more."
+wait-text #source-size "Its pictures are 160 × 120."
+click #source-small-btn
+wait-text #source-there "There is 0.0 to 2.0 s of it; it is open."
+wait-text #source-time "2.0 of nobody knows."
+wait-text #source-note "Waiting for more."
+wait-text #source-size "Its pictures are 40 × 30."
+screenshot small
+click #source-next-btn
+click #source-all-btn
+wait-text #source-note "Ended."
+wait-text #source-there "There is 0.0 to 3.0 s of it; it is ended."
+wait-text #source-size "Its pictures are 160 × 120."

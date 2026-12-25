@@ -1402,7 +1402,10 @@ media-source/SourceBuffer-short-frame-endOfStream.html
 media-source/URL-createObjectURL-null.html
 media-source/URL-createObjectURL-revoke.html
 media-source/URL-createObjectURL.html
+media-source/idlharness.any.js
 media-source/invalid-third-block.html
+media-source/mediasource-activesourcebuffers.html
+media-source/mediasource-addsourcebuffer-mode.html
 media-source/mediasource-addsourcebuffer.html
 media-source/mediasource-append-buffer.html
 media-source/mediasource-appendbuffer-quota-exceeded.html

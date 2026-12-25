@@ -19,7 +19,7 @@
 | 2c `changeType()` | ✅ | 2026-12-26 |
 | 2d 推進來的 WebM | ✅ | 2026-12-26 |
 | 2e 直播：`setLiveSeekableRange()` | ✅ | 2026-12-26 |
-| 2f WPT、情境、整段的檢查 | | |
+| 2f WPT、情境、`about:demo`、整段的檢查 | ✅ | 2026-12-26 |
 | 3 真的播放器，三個平台的驗證 | | |
 
 ## 驗收
@@ -58,6 +58,8 @@
 | | 哪些型別收 | `cargo test -p media --lib mime`；`python3 scripts/test.py wpt media-source` |
 | 2e | 長度無限時，`seekable` 是網頁說的範圍和現有資料合起來從最前到最後；什麼資料都還沒有時也有；換一個元素播還在 | `cargo test -p renderer --lib where_it_can_be_sent`；`cargo test -p dom_js --test it media_source`；`python3 scripts/test.py wpt media-source/mediasource-liveseekable.html` |
 | | 時間從 1970 年算起、播過的一直拿掉、長度無限：每一張和每一個 frame 都在 | `cargo test -p media --test it it_goes_on_for_ever` |
+| 2f | WPT 的 56 份（清單在 `tests/wpt/include.txt`） | `python3 scripts/test.py wpt media-source` |
+| | 視窗裡看得到的：播到一半換成小的、另一種格式的，不停頓，再換回來 | `python3 scripts/test.py scenarios media-source`；`about:demo` 的「Piece by piece」 |
 
 ## 做過的檢查
 
@@ -160,3 +162,13 @@
 - 直播的測試把時間從 1970 年算起（約 18 億秒），邊給邊拿掉播過的：99 張和每一個 frame 都在。這個測試在忙的機器上先是會停住，原因是測試等的那一張可能已經略過；改成等後面幾張也解好了再往下，同時跑 32 個、共 400 次都過。
 - 2c 的 `it_may_be_said_to_be_of_another_type` 在忙的機器上會少幾張圖：網頁蓋掉正在解碼的那一段時，還沒讀到、但是比讀過的早播的 B-frame 當成看過了。測試改成先給完再開始讀；這個行為記在 `docs/limitations.md`。
 - mutation test 22 個，都抓到。
+
+**2f**（第 2 段整段的檢查）：
+
+- `cargo test --workspace`（10,479 個）、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、`protocol_overview.py --check` 和八個 `sanity.py` 都過；情境 `media-source`、`audio`、`video`、`video-controls` 都過，`media-source` 同時跑 8 個、共 32 次也都過。
+- WPT：多收 `idlharness.any.js`、`mediasource-activesourcebuffers.html`（8 個過 6 個，和 Chrome 一樣）、`mediasource-addsourcebuffer-mode.html`（2 個過 1 個，和 Firefox 一樣），現在 56 份、628 項，和預期一樣；失敗的理由在各自的 `.ini`。
+- 頁面上的還沒收的 18 份：要 VP8 的 7 份（`config-change-webm-*` 六份、`mediasource-invalid-codec.html`）；只試 VP8 和不寫 `codecs` 的 MP4 的 4 份（`SourceBuffer-abort*.html`）；不寫 `codecs` 的 `-play-without-codecs-parameter.html`；要 `AudioContext` 的 2 份；要 `audio/aac` 或 `audio/mpeg`、`audioTracks` 那一類、IAMF 的各 1 份；時過時不過的 `last-frame-dimensions.html`。
+- `about:demo` 的小檔案是同一張測試卡縮成 40 × 30、VP9 和 Opus，每一秒一個 cluster，從 key 開始。
+- 隨機的測試換一批 seed 再跑：player 的 3,000 個都過。和對照版比的 48,000 輪裡有 4 次對不上，錯的是對照版：跳過去之後正在讀的那組被截短、要去的時間由後來的另一組蓋住時，程式會接到那一組（1c 修的，有自己的測試），對照版還停在原地。對照版改了之後 600,000 輪都一樣。
+- `chunks` 的測試同時跑 6 份、共 60 次都過。
+- rebase 到有 VP9 硬體解碼（Windows）的 `main` 之後：整個 workspace 的測試、clippy、八個 `sanity.py`、`media-source` 和 `html/semantics/embedded-content/media-elements` 的 WPT（1,247 項）、四個情境都重跑過，都過。
