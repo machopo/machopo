@@ -353,6 +353,15 @@ pub fn moving() -> Track {
     Track::read(Size::new(636, 362), file).expect("a whole file")
 }
 
+/// One whose black is 0 and white 255, each pixel of which is wider than it is high,
+/// and whose pictures are made from others of before and after them: 502 by 374 of
+/// the 512 by 384 that are decoded, from four pixels in and two down.
+#[cfg(test)]
+pub(crate) fn full_range() -> Track {
+    let file = include_bytes!("../../media_ffmpeg/tests/samples/h264_full_range.packets");
+    Track::read(Size::new(502, 374), file).expect("a whole file")
+}
+
 /// What Y is all over the `n`th picture of [`grays`], if the first comes again
 /// after the last: from 16, which is black, to 235, white.
 pub fn nth_gray(n: usize) -> u8 {
@@ -370,7 +379,7 @@ impl Track {
     /// As `media_ffmpeg`'s samples are laid out: numbers of 4 bytes for the
     /// codec, two that are a sound's, the length of the extra data and how many
     /// packets there are; the extra data; and each packet after its length.
-    fn read(size: Size, mut file: &'static [u8]) -> Option<Self> {
+    pub(crate) fn read(size: Size, mut file: &'static [u8]) -> Option<Self> {
         let mut take = |len: usize| file.split_off(..len);
         let mut number = || {
             let bytes = take(4)?.first_chunk()?;
@@ -389,5 +398,60 @@ impl Track {
             extra_data,
             packets,
         })
+    }
+}
+
+#[cfg(test)]
+impl Track {
+    /// All of `tracks` as one, as large as the largest: it starts as the first of them
+    /// and goes on as the others, as the first packet of each says.
+    pub(crate) fn joined(tracks: &[Self]) -> Self {
+        use media_base::h264::ParameterSets;
+        let mut size = Size::default();
+        let mut packets = Vec::new();
+        for track in tracks {
+            size.width = size.width.max(track.size.width);
+            size.height = size.height.max(track.size.height);
+            let sets = ParameterSets::of_record(track.extra_data).unwrap();
+            let mut first = Vec::new();
+            for unit in sets.sps.iter().chain(&sets.pps) {
+                first.extend((unit.len() as u32).to_be_bytes());
+                first.extend(*unit);
+            }
+            first.extend(track.packets[0]);
+            // There as long as the files that the others are in.
+            packets.push(&*first.leak());
+            packets.extend(&track.packets[1..]);
+        }
+        Self {
+            size,
+            extra_data: tracks[0].extra_data,
+            packets,
+        }
+    }
+
+    /// When the picture of each packet is shown, as a file says: a millisecond after
+    /// the one before. The CPU's decoder finds the order in the packets.
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(crate) fn times(&self) -> Vec<Option<Duration>> {
+        let limits = VideoLimits {
+            max_side: MAX_TEXTURE_SIZE,
+            max_pixels: MAX_VIDEO_PIXELS,
+        };
+        let mut decoder = VideoDecoder::new(VideoCodec::H264, self.extra_data, limits, 1).unwrap();
+        let mut times = vec![None; self.packets.len()];
+        let mut shown = (0..).map(Duration::from_millis);
+        let mut take = |decoder: &mut VideoDecoder| {
+            while let Some(frame) = decoder.receive().unwrap() {
+                times[frame.timestamp() as usize] = shown.next();
+            }
+        };
+        for (at, packet) in self.packets.iter().enumerate() {
+            decoder.send(packet, at as i64).unwrap();
+            take(&mut decoder);
+        }
+        decoder.finish();
+        take(&mut decoder);
+        times
     }
 }

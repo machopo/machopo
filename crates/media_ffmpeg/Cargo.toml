@@ -35,6 +35,8 @@ tar.workspace = true
 [dev-dependencies]
 base.workspace = true
 flate2.workspace = true
+# What is read without FFmpeg is held to it.
+media_base.workspace = true
 sha2.workspace = true
 tar.workspace = true
 

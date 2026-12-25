@@ -1,8 +1,10 @@
-//! What both the renderer's playback (`media`) and the browser's sound output
-//! (`audio`) work samples out with (Chromium's `media/base/`). It knows of no
-//! file, stream or device, and only counts.
+//! What more than one process works media out with (Chromium's `media/base/` and
+//! `media/parsers/`): the renderer, which plays it (`media`), the browser, which
+//! has the sound heard (`audio`), and the GPU process, which has the pictures
+//! decoded (`viz`). It knows of no file or device, and only counts.
 //!
 //! - [`SincKernel`]: sound between two of its frames.
+//! - [`h264`]: what H.264 says of itself, read by [`BitReader`].
 
 #![warn(
     clippy::unwrap_used,
@@ -27,6 +29,9 @@
     )
 )]
 
+mod bit_reader;
+pub mod h264;
 mod sinc_kernel;
 
+pub use bit_reader::BitReader;
 pub use sinc_kernel::SincKernel;

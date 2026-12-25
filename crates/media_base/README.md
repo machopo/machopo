@@ -1,6 +1,6 @@
 # `media_base`
 
-聲音的算法裡，renderer 的播放流程（`media`）和 Browser 的聲音輸出（`audio`）都要用的部分（對應 Chromium 的 `media/base/`）。只算數字：不認得檔案、stream 和裝置，不依賴別的 crate。不是兩邊都要用的不放這裡。
+影音裡，renderer 的播放流程（`media`）和別的 process 都要用的部分（對應 Chromium 的 `media/base/`）：Browser 的聲音輸出（`audio`）也要用的算法，和 GPU process 的解碼器（`viz`）也要讀的 H.264 的參數。只算數字、讀位元組：不認得檔案、stream 和裝置，只依賴 `gfx`（大小和範圍的型別）。不是兩邊都要用的不放這裡。
 
 ## `SincKernel`
 
@@ -18,6 +18,21 @@ let frame = kernel.convolve(0.25, window);                 // 前一個 frame �
 
 `audio` 用它轉取樣率（`resampler`），`media` 用它改播放的速度又不管音調時（`audio_renderer_algorithm`）。
 
+## `h264` 和 `BitReader`
+
+影片說自己的畫面是什麼樣子，不解碼就讀得到（Chromium 的 `media::H264Parser`，只有 SPS 的部分）。
+
+```rust
+let sets = ParameterSets::of_record(avcc)?;                // MP4 的 avcC 裡的，或封包裡的（of_packet）
+let sps = Sps::read(sets.sps.first()?)?;                   // 大小、裁切、色彩、要等幾張
+let record = sets.to_record(4)?;                           // 組一份新的 avcC
+```
+
+- **位元組是網頁給的，可以是任何東西**：讀不懂、截斷了、數字大得不合理都是 `None`，不 panic，也不照裡面寫的數字配記憶體。
+- `coded_size` 是整張編碼的大小，`visible_rect` 是其中看得到的。
+- `reorder_depth` 是一張畫面最多要等幾張才輪到它顯示。影片沒寫時照 level 和大小算最多能留幾張（Chromium 的 `ComputeH264ReorderWindow`），所以只會多等，不會少等。
+- `Samples` 只讀到位元深度就停：檔案的參數被截斷時，`media` 還是看得出解不解得了。
+
 ## 測試
 
-`cargo test -p media_base`。轉出來乾不乾淨由 `audio` 的 `resampler` 和 `media` 的 `audio_renderer_algorithm` 用純音量。
+`cargo test -p media_base`。讀出來的和 FFmpeg 對同一批影片說的一樣，在 `cargo test -p media_ffmpeg --test it h264_parser::`。轉出來乾不乾淨由 `audio` 的 `resampler` 和 `media` 的 `audio_renderer_algorithm` 用純音量。

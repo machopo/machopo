@@ -5,7 +5,7 @@
 use super::*;
 use crate::{DecodedPlanes, DecodingDevice, TellClient};
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod by_the_gpu;
 
 /// The textures a decoder left a picture in.
@@ -17,6 +17,13 @@ pub(super) enum Textures {
     },
     #[cfg(windows)]
     Together(wgpu::Texture),
+    /// As `Apart`, but of the memory that the system decodes to, which the image
+    /// has.
+    #[cfg(target_os = "macos")]
+    OfImage {
+        planes: [wgpu::Texture; 2],
+        _image: viz_platform::macos::DecodedImage,
+    },
 }
 
 impl Textures {
@@ -39,6 +46,16 @@ impl Textures {
             let together = Self::Together(nv12_texture(device, &resource).unwrap());
             return vec![apart, together];
         }
+        #[cfg(target_os = "macos")]
+        if y.size == Size::new(u.size.width * 2, u.size.height * 2) {
+            use viz_platform::macos::test_decoder::decoded_image;
+            let image = decoded_image(y.size, &y.samples, &uv).unwrap();
+            let of_image = Self::OfImage {
+                planes: image.textures(device.device()).unwrap(),
+                _image: image,
+            };
+            return vec![apart, of_image];
+        }
         vec![apart]
     }
 
@@ -47,6 +64,10 @@ impl Textures {
             Self::Apart { y, uv } => DecodedPlanes::Apart { y, uv },
             #[cfg(windows)]
             Self::Together(texture) => DecodedPlanes::Together(texture),
+            #[cfg(target_os = "macos")]
+            Self::OfImage {
+                planes: [y, uv], ..
+            } => DecodedPlanes::Apart { y, uv },
         }
     }
 }

@@ -802,3 +802,5 @@
 - `paint` 的 `lib.rs` 的 `border_ring` 把一條一條的邊框（`double`、`groove`）切成梯形時給裡面那一圈的圓角：不給也一樣，走到那裡的外圈沒有圓角，裡面也就沒有。
 - `media` 的 `player/video_renderer.rs` 的 `picture_at` 先比畫面的時間，再看它什麼時候該出現：時間剛好相等時算不算都一樣，那時該出現的時間也到了。
 - `media` 的 `player/video_renderer.rs` 的 `is_looked_at` 只在解碼器放掉過時說要叫醒影像的 thread：每次都叫也看不出，只是每拿一次畫面多看一次。
+- `viz` 的 `video_toolbox_video_decoder.rs` 裡，還沒解完的畫面拿著它的 session：先放掉也看不出，macOS 26 關掉 session 時會等手上的解完。留著是因為 Apple 的文件沒有這樣寫。
+- `viz_platform` 的 `video_toolbox.rs` 先看系統說的號碼，再看有沒有畫面：不看號碼也看不出，報錯的那幾張系統都沒有給畫面，照樣是錯。

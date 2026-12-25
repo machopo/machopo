@@ -154,7 +154,10 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
     "alloc",
     "bitflags",
     "CFCGTypes",
+    "CFData",
     "CFDate",
+    "CFDictionary",
+    "CFNumber",
     "CFRunLoop",
     "CFString",
     "objc2",
@@ -202,6 +205,53 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "objc2-core-foundation",
     "objc2-quartz-core",
 ] }
+# What decodes video on macOS, and its pictures as textures of Metal's
+# (`viz_platform`). The bindings of the first three are of the same set as
+# those above; the others are in the tree already, through `wgpu-hal`.
+objc2-video-toolbox = { version = "0.3", default-features = false, features = [
+    "std",
+    "VTDecompressionProperties",
+    "VTDecompressionSession",
+    "VTErrors",
+    "block2",
+    "objc2",
+    "objc2-core-media",
+    "objc2-core-video",
+] }
+objc2-core-media = { version = "0.3", default-features = false, features = [
+    "std",
+    "CMBlockBuffer",
+    "CMFormatDescription",
+    "CMSampleBuffer",
+    "CMTime",
+    "objc2",
+] }
+objc2-core-video = { version = "0.3", default-features = false, features = [
+    "std",
+    "CVBase",
+    "CVBuffer",
+    "CVImageBuffer",
+    "CVPixelBuffer",
+    "CVPixelBufferIOSurface",
+    "CVReturn",
+    "objc2",
+    "objc2-io-surface",
+] }
+objc2-io-surface = { version = "0.3", default-features = false, features = [
+    "std",
+    "IOSurfaceRef",
+    "objc2",
+    "objc2-core-foundation",
+] }
+objc2-metal = { version = "0.3", default-features = false, features = [
+    "std",
+    "MTLDevice",
+    "MTLPixelFormat",
+    "MTLResource",
+    "MTLTexture",
+    "objc2-io-surface",
+] }
+block2 = "0.6"
 # Timing the connections reqwest opens (`net`'s connector layer; in the
 # tree already, through reqwest).
 tower-layer = "0.3"

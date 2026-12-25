@@ -44,7 +44,7 @@ MacBook Air（M4，24 GB，macOS 26.7.3）。沒有別的 Mac 可以試。
 | 10 bit、4:2:2 | 收下，轉成 8 bit，數值不同 |
 | 弄壞的資料 | `-12909`，到下一個 IDR 為止都是 |
 
-IOSurface 的兩個 plane 直接當 Metal texture 讀出來，和原本的記憶體一樣。還沒有經過 wgpu。
+IOSurface 的兩個 plane 直接當 Metal texture 讀出來，和原本的記憶體一樣；經過 wgpu 由 Viz 畫出來也對（第 1 段的測試）。
 
 ### 從 open GOP 的 key 開始
 
@@ -70,7 +70,7 @@ IOSurface 的兩個 plane 直接當 Metal texture 讀出來，和原本的記憶
 
 | | 數字 |
 | --- | --- |
-| 第一個 session | 46 到 80 ms；之後約 1 ms |
+| 第一個 session | 46 到 80 ms；之後 1 到 3 ms。系統會看執行檔所在的資料夾，裡面有十幾萬個檔案時（`target/debug/deps`）是 0.7 秒 |
 | 1080p 一張，一次一張 | 約 2.1 ms |
 | 1080p 一張，同時兩張／四張 | 約 0.9 ms／0.5 ms |
 | CPU，1080p 一張，軟體 | 約 11.4 ms |

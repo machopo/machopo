@@ -38,6 +38,8 @@ VIDEOS = {
     # 640 by 368, of which 636 by 362 are shown. A key every 12 pictures, the first alone
     # one that nothing after it goes back past.
     "h264_large": (H264, LARGE, "640x368", 24, "yuv420p", [*X264, "crop-rect=2,4,2,2:ref=4:bframes=3:b-adapt=0:slices=4:keyint=12:scenecut=0:open-gop=1"]),
+    # 512 by 384, of which 502 by 374 are shown.
+    "h264_full_range": (H264, LARGE, "512x384", 12, "yuv420p", [*X264, "crop-rect=4,2,6,8:ref=3:bframes=2:b-adapt=0:sar=4/3:fullrange=on:colormatrix=smpte170m"]),
     "vp9_444": (VP9, MOVING, "64x64", 2, "yuv444p", ["-c:v", "libvpx-vp9", "-crf", "50", "-b:v", "0", "-threads", "1"]),
 }
 # `afconvert`'s name for each, and its bits per second.

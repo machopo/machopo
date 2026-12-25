@@ -20,7 +20,9 @@ bytes.workspace = true
 gfx.workspace = true
 # The GPU process's channel to the browser.
 ipc.workspace = true
-# What parses videos' packets for the GPU to decode them.
+# What videos say of their pictures, and what parses their packets for the GPU to
+# decode them.
+media_base.workspace = true
 media_ffmpeg.workspace = true
 protocol.workspace = true
 # What the GPU process's IO thread writes to its channels.

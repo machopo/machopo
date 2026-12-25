@@ -5,7 +5,10 @@
 //! `CFRunLoop` thread).
 
 pub mod ca;
+mod io_surface;
 pub mod remote_layer;
+pub mod test_decoder;
+mod video_toolbox;
 pub mod vsync;
 
 use std::ffi::c_void;
@@ -29,7 +32,9 @@ use crate::presenter::{
 };
 
 pub use ca::{MacOSCoreAnimationPresenter, create_ca_presenter, visual_top_left_gravity};
+pub use io_surface::DecodedImage;
 pub use remote_layer::{RemoteLayerHost, RemoteLayerPresenter, remote_layer_api_supported};
+pub use video_toolbox::{DecompressionSession, UnfinishedImage, VideoFormat};
 pub use vsync::{MacOSVSyncSource, create_macos_vsync_source, preferred_frame_rate_range_values};
 
 /// The user's cache directory as Darwin keeps it (`confstr`'s

@@ -14,6 +14,7 @@ mod clip;
 mod decode;
 mod decoder_fuzz;
 mod h264_fields;
+mod h264_parser;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod memory;
 mod release;

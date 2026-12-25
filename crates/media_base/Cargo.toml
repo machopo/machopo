@@ -1,6 +1,6 @@
 [package]
 name = "media_base"
-description = "What both the renderer's playback and the browser's sound output work samples out with (Chromium's media/base)."
+description = "What more than one process works media out with (Chromium's media/base and media/parsers)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,3 +13,6 @@ doctest = false
 
 [lints]
 workspace = true
+
+[dependencies]
+gfx.workspace = true

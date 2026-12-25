@@ -55,6 +55,8 @@ mod filters;
 pub mod gpu_context;
 pub mod gpu_driver_bug_list;
 mod gpu_watchdog;
+#[cfg(any(target_os = "macos", test))]
+mod h264_stream;
 pub mod hit_test;
 mod picture_reader;
 mod rounded_corner;
@@ -65,6 +67,10 @@ mod thread;
 mod video;
 mod video_decoders;
 mod video_streams;
+#[cfg(any(target_os = "macos", test))]
+mod video_toolbox_output_queue;
+#[cfg(target_os = "macos")]
+mod video_toolbox_video_decoder;
 mod viz_main;
 mod wgpu_renderer;
 
@@ -93,6 +99,8 @@ pub use video_decoders::{
     CantDecode, ClientVideoDecoders, Decoded, PastRoom, PictureDecoder, PictureDecoderFactory,
     UnfinishedPicture, VideoDecoders,
 };
+#[cfg(target_os = "macos")]
+pub use video_toolbox_video_decoder::VideoToolboxDecoders;
 pub use viz_main::{
     BeforeDevice, BesideViz, EnterSandbox, GpuExit, GpuSandbox, MadeDevice, RendererChannels,
     run_gpu_process, serve_gpu_channel,

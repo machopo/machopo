@@ -1,12 +1,11 @@
 //! What H.264 says of itself before anything of it is decoded (Chromium's
 //! `media::H264Parser`).
 
+use media_base::BitReader;
+use media_base::h264::{Samples, UnitKind, length_bytes, units};
+
 use crate::fields::Fields;
 use crate::mime::CanPlay;
-
-/// The profiles that say of what kind their samples are. In the others there is
-/// only one: 4:2:0 of 8 bits.
-const SAYS_ITS_SAMPLES: [u8; 13] = [100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135];
 
 /// Whether pictures with this `AVCDecoderConfigurationRecord`, which is what
 /// MP4 has for the decoder, are such as are decoded: 4:2:0 of 8 bits. One that
@@ -32,18 +31,12 @@ fn says_so(record: &[u8]) -> Option<bool> {
     let profile = set.u8()?;
     // Which limits it keeps.
     set.u16()?;
-    if !SAYS_ITS_SAMPLES.contains(&profile) {
-        return Some(true);
-    }
-    let mut bits = Bits { data: set.0, at: 0 };
-    // Its number.
-    bits.number()?;
-    // 0 is of no colors, which are decoded to gray ones.
-    if bits.number()? > 1 {
-        return Some(false);
-    }
-    // How many bits more than 8 the brightness has, and the colors.
-    Some(bits.number()? == 0 && bits.number()? == 0)
+    // Its number is first.
+    let mut bits = BitReader::new(set.0);
+    bits.unsigned()?;
+    let samples = Samples::read(profile, &mut bits)?;
+    // Those without colors are decoded to gray ones.
+    Some(samples.chroma_format <= 1 && samples.more_bits == [0, 0])
 }
 
 /// Whether H.264 that a type's `codecs` parameter calls `codec` can be played
@@ -93,54 +86,17 @@ pub(crate) fn can_play(codec: &str) -> CanPlay {
 /// (`nal_ref_idc`): it has to be decoded then, whether it is seen or not. How
 /// long the lengths in it are, `record` has.
 pub(crate) fn is_referred_to(record: &[u8], packet: &[u8]) -> bool {
-    let len = record.get(4).map_or(3, |byte| byte & 3).saturating_add(1);
-    let mut fields = Fields(packet);
-    let mut unit = || {
-        let len = fields.take(len.into())?;
-        let len = len
-            .iter()
-            .fold(0_usize, |len, byte| len << 8 | usize::from(*byte));
-        fields.take(len)
-    };
-    while let Some(unit) = unit() {
+    for unit in units(packet, length_bytes(record)) {
         let head = unit.first().copied().unwrap_or(0);
-        match head & 0x1f {
-            1 | 5 => return head & 0x60 != 0,
+        match UnitKind::of(unit) {
+            UnitKind::Slice => return head & 0x60 != 0,
             // How others that follow are coded.
-            7 | 8 => return true,
-            _ => {}
+            UnitKind::Sps | UnitKind::Pps => return true,
+            UnitKind::Other => {}
         }
     }
     // Nothing says so.
     true
-}
-
-struct Bits<'a> {
-    data: &'a [u8],
-    at: usize,
-}
-
-impl Bits<'_> {
-    fn next(&mut self) -> Option<bool> {
-        let byte = self.data.get(self.at / 8)?;
-        let bit = byte << (self.at % 8) & 0x80;
-        self.at = self.at.saturating_add(1);
-        Some(bit != 0)
-    }
-
-    /// One written as short as it is small (`ue(v)`): as many bits after the
-    /// first 1 as there are 0s before it.
-    fn number(&mut self) -> Option<u32> {
-        let mut zeros = 0_u32;
-        while !self.next()? {
-            zeros = zeros.saturating_add(1);
-        }
-        let mut number = 1_u32;
-        for _ in 0..zeros {
-            number = number.checked_mul(2)? | u32::from(self.next()?);
-        }
-        number.checked_sub(1)
-    }
 }
 
 #[cfg(test)]
@@ -257,7 +213,7 @@ mod tests {
             ("1 010 1 011", false),
         ] {
             let bits = bits.replace(' ', "");
-            for profile in SAYS_ITS_SAMPLES {
+            for profile in [100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135] {
                 assert_eq!(
                     is_supported(&record(profile, &bits)),
                     is,

@@ -90,6 +90,12 @@ fn h264_in_slices_with_pictures_from_others_is_as_ffmpeg_decodes_it() {
     check_pictures("h264_large", VideoCodec::H264, &clip, (636, 362));
 }
 
+#[test]
+fn h264_whose_black_is_0_is_as_ffmpeg_decodes_it() {
+    let clip = clip!("h264_full_range");
+    check_pictures("h264_full_range", VideoCodec::H264, &clip, (502, 374));
+}
+
 /// Of one gray each: whoever sees any of a picture knows which it is.
 #[test]
 fn h264_grays_are_as_they_were_made() {

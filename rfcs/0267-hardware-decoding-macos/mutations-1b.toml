@@ -1,0 +1,261 @@
+# Stage 1: the decoder (viz_platform and viz). Some need a Mac whose hardware
+# decodes H.264: they are run one after the other, those that are ignored too.
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "--include-ignored", "--test-threads", "1", "h264_stream", "video_toolbox", "by_the_gpu"]
+timeout = 120
+
+[[mutant]]
+name = "queue: the last decoded is the first shown of one time"
+file = "crates/viz/src/video_toolbox_output_queue.rs"
+from = '''|(other, _)| *other <= time)'''
+to = '''|(other, _)| *other < time)'''
+
+[[mutant]]
+name = "queue: one more waits"
+file = "crates/viz/src/video_toolbox_output_queue.rs"
+from = '''        while self.waiting.len() > depth {'''
+to = '''        while self.waiting.len() > depth + 1 {'''
+
+[[mutant]]
+name = "queue: one less waits"
+file = "crates/viz/src/video_toolbox_output_queue.rs"
+from = '''        while self.waiting.len() > depth {'''
+to = '''        while self.waiting.len() >= depth.max(1) {'''
+
+[[mutant]]
+name = "queue: one at a time is let go"
+file = "crates/viz/src/video_toolbox_output_queue.rs"
+from = '''        while self.waiting.len() > depth {'''
+to = '''        if self.waiting.len() > depth {'''
+
+[[mutant]]
+name = "queue: the last ones wait for ever"
+file = "crates/viz/src/video_toolbox_output_queue.rs"
+from = '''        self.ready.append(&mut self.waiting);'''
+to = ''''''
+
+[[mutant]]
+name = "queue: back in time"
+file = "crates/viz/src/video_toolbox_output_queue.rs"
+from = '''        if time < self.last {'''
+to = '''        if time < Duration::ZERO {'''
+
+[[mutant]]
+name = "queue: the last isn't kept"
+file = "crates/viz/src/video_toolbox_output_queue.rs"
+from = '''        self.last = time;'''
+to = ''''''
+
+[[mutant]]
+name = "stream: sets may differ"
+file = "crates/viz/src/h264_stream.rs"
+from = '''said.is_some_and(|said| said != sps)'''
+to = '''said.is_some_and(|said: Sps| said.coded_size.width == 0)'''
+
+[[mutant]]
+name = "stream: any samples"
+file = "crates/viz/src/h264_stream.rs"
+from = '''    if !sps.is_8_bit_420 {'''
+to = '''    if !sps.is_8_bit_420 && sps.has_fields {'''
+
+[[mutant]]
+name = "stream: fields"
+file = "crates/viz/src/h264_stream.rs"
+from = '''    if sps.has_fields {'''
+to = '''    if sps.has_fields && sps.reorder_depth > 16 {'''
+
+[[mutant]]
+name = "stream: any size that is coded"
+file = "crates/viz/src/h264_stream.rs"
+from = '''!is_for_gpu(sps.coded_size) || !is_for_gpu(visible_size)'''
+to = '''!is_for_gpu(visible_size)'''
+
+[[mutant]]
+name = "stream: any size that is seen"
+file = "crates/viz/src/h264_stream.rs"
+from = '''!is_for_gpu(sps.coded_size) || !is_for_gpu(visible_size)'''
+to = '''!is_for_gpu(sps.coded_size) || visible_size.width == 0'''
+
+[[mutant]]
+name = "stream: another size is as the one before"
+file = "crates/viz/src/h264_stream.rs"
+from = '''            let made_for = |sps: Sps| (sps.coded_size, sps.is_full_range);'''
+to = '''            let made_for = |sps: Sps| (sps.coded_size.width == 0, sps.is_full_range);'''
+
+[[mutant]]
+name = "stream: another range is as the one before"
+file = "crates/viz/src/h264_stream.rs"
+from = '''            let made_for = |sps: Sps| (sps.coded_size, sps.is_full_range);'''
+to = '''            let made_for = |sps: Sps| (sps.coded_size, sps.coded_size);'''
+
+[[mutant]]
+name = "stream: any change makes another decoder"
+file = "crates/viz/src/h264_stream.rs"
+from = '''            let made_for = |sps: Sps| (sps.coded_size, sps.is_full_range);'''
+to = '''            let made_for = |sps: Sps| sps;'''
+
+[[mutant]]
+name = "stream: what a packet says isn't kept"
+file = "crates/viz/src/h264_stream.rs"
+from = '''            self.sps = Some(sps);'''
+to = '''            self.sps = self.sps.or(Some(sps));'''
+
+[[mutant]]
+name = "stream: a decoder for each packet"
+file = "crates/viz/src/h264_stream.rs"
+from = '''            record: self.record.take(),'''
+to = '''            record: self.record.clone(),'''
+
+[[mutant]]
+name = "stream: a set without the other"
+file = "crates/viz/src/h264_stream.rs"
+from = '''                if self.record.is_none() {'''
+to = '''                if self.length_bytes == 0 {'''
+
+[[mutant]]
+name = "stream: all is decoded from a key on"
+file = "crates/viz/src/h264_stream.rs"
+from = '''        if self.is_before_start(time) {'''
+to = '''        if self.is_before_start(time) && packet.is_empty() {'''
+
+[[mutant]]
+name = "stream: those that aren't shown are needed at once"
+file = "crates/viz/src/h264_stream.rs"
+from = '''            (Start::At(_), None) => true,'''
+to = '''            (Start::At(_), None) => false,'''
+
+[[mutant]]
+name = "stream: those that aren't shown never are"
+file = "crates/viz/src/h264_stream.rs"
+from = '''            (Start::Past(_), _) => false,'''
+to = '''            (Start::Past(_), time) => time.is_none(),'''
+
+[[mutant]]
+name = "stream: once past the key, all are needed"
+file = "crates/viz/src/h264_stream.rs"
+from = '''            (Start::At(key) | Start::Past(key), Some(time)) if time < key => true,'''
+to = '''            (Start::At(key), Some(time)) if time < key => true,'''
+
+[[mutant]]
+name = "stream: a key that isn't shown is where it starts"
+file = "crates/viz/src/h264_stream.rs"
+from = '''                self.start = Start::Past(Duration::ZERO);'''
+to = '''                self.start = Start::At(Duration::ZERO);'''
+
+[[mutant]]
+name = "decoder: the last ones aren't given"
+file = "crates/viz/src/video_toolbox_video_decoder.rs"
+from = '''        self.pictures.finish();
+        Ok(())'''
+to = '''        Ok(())'''
+
+[[mutant]]
+name = "decoder: those that aren't shown are"
+file = "crates/viz/src/video_toolbox_video_decoder.rs"
+from = '''        if let Some(time) = time {'''
+to = '''        if let Some(time) = time.or(Some(Duration::ZERO)) {'''
+
+[[mutant]]
+name = "decoder: none waits for another"
+file = "crates/viz/src/video_toolbox_video_decoder.rs"
+from = '''picture, sps.reorder_depth);'''
+to = '''picture, 0);'''
+
+[[mutant]]
+name = "decoder: all that is coded is seen"
+file = "crates/viz/src/video_toolbox_video_decoder.rs"
+from = '''            .picture(planes, sps.visible_rect, image)'''
+to = '''            .picture(planes, gfx::Rect::new(0, 0, sps.visible_rect.width, sps.visible_rect.height), image)'''
+
+[[mutant]]
+name = "decoder: black is always 16"
+file = "crates/viz/src/video_toolbox_video_decoder.rs"
+from = '''                is_full_range: sps.is_full_range,
+            })?));'''
+to = '''                is_full_range: false,
+            })?));'''
+
+[[mutant]]
+name = "decoder: the picture's memory is let go of at once"
+file = "crates/viz/src/video_toolbox_video_decoder.rs"
+from = '''            .picture(planes, sps.visible_rect, image)'''
+to = '''            .picture(planes, sps.visible_rect, drop(image))'''
+
+[[mutant]]
+name = "decoder: the old session is gone before its pictures are there"
+file = "crates/viz/src/video_toolbox_video_decoder.rs"
+from = '''        let image = image.wait(NEVER)?;'''
+to = '''        drop(_session); let image = image.wait(NEVER)?;'''
+
+[[mutant]]
+name = "decoder: what a pixel's sides are isn't said"
+file = "crates/viz/src/video_toolbox_video_decoder.rs"
+from = '''pixel_aspect: sps.pixel_aspect,'''
+to = '''pixel_aspect: None,'''
+
+[[mutant]]
+name = "decoder: the matrix isn't said"
+file = "crates/viz/src/video_toolbox_video_decoder.rs"
+from = '''matrix: sps.matrix,'''
+to = '''matrix: 2,'''
+
+[[mutant]]
+name = "session: full range isn't asked for"
+file = "crates/viz_platform/src/macos/video_toolbox.rs"
+from = '''            let samples = if format.is_full_range {'''
+to = '''            let samples = if format.is_full_range && format.avcc.is_empty() {'''
+
+[[mutant]]
+name = "session: a failed decode is a picture"
+file = "crates/viz_platform/src/macos/video_toolbox.rs"
+from = '''let decoded = check(status, "decoding").and_then('''
+to = '''let decoded = check(0, "decoding").and_then('''
+
+[[mutant]]
+name = "session: a status is never wrong"
+file = "crates/viz_platform/src/macos/video_toolbox.rs"
+from = '''    if status == 0 {'''
+to = '''    if status <= 0 {'''
+test = ["cargo", "test", "-q", "-p", "viz_platform", "--lib", "macos::video_toolbox"]
+
+[[mutant]]
+name = "wait: no answer is for ever"
+file = "crates/viz_platform/src/macos/video_toolbox.rs"
+from = '''        match self.0.recv_timeout(limit) {'''
+to = '''        match self.0.recv_timeout(limit.saturating_mul(1_000_000)) {'''
+test = ["cargo", "test", "-q", "-p", "viz_platform", "--lib", "macos::video_toolbox"]
+
+[[mutant]]
+name = "texture: any samples"
+file = "crates/viz_platform/src/macos/io_surface.rs"
+from = '''            if !has_both {'''
+to = '''            if !has_both && CVPixelBufferGetIOSurface(Some(image)).is_none() {'''
+test = ["cargo", "test", "-q", "-p", "viz_platform", "--lib", "macos::io_surface"]
+
+[[mutant]]
+name = "texture: any side"
+file = "crates/viz_platform/src/macos/io_surface.rs"
+from = '''(1..=device.limits().max_texture_dimension_2d).contains(side)'''
+to = '''*side > 0'''
+test = ["cargo", "test", "-q", "-p", "viz_platform", "--lib", "macos::io_surface"]
+
+[[mutant]]
+name = "texture: one row less at most"
+file = "crates/viz_platform/src/macos/io_surface.rs"
+from = '''(1..=device.limits().max_texture_dimension_2d).contains(side)'''
+to = '''(1..device.limits().max_texture_dimension_2d).contains(side)'''
+test = ["cargo", "test", "-q", "-p", "viz_platform", "--lib", "macos::io_surface"]
+
+[[mutant]]
+name = "texture: U and V are V and U"
+file = "crates/viz_platform/src/macos/io_surface.rs"
+from = '''MTLPixelFormat::RG8Unorm, 2)?'''
+to = '''MTLPixelFormat::RG8Snorm, 2)?'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "decoded"]
+
+[[mutant]]
+name = "texture: the plane of Y for both"
+file = "crates/viz_platform/src/macos/io_surface.rs"
+from = '''(&descriptor, &surface, plane)'''
+to = '''(&descriptor, &surface, 0)'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "decoded"]
+

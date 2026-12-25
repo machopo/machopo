@@ -21,6 +21,7 @@ Short clips, taken out of their container (the crate reads none), and what an
 | `h264_interlaced` | The even and the odd rows coded apart where that is shorter (MBAFF), each picture in two slices, and CAVLC in place of the others' CABAC |
 | `h264_grays` | 640 by 360, which some GPUs' decoders take: each picture is of one gray (Y is 30, 38 and so on), and comes with its own packet. Tests of other crates play it too |
 | `h264_large` | Large enough for GPUs' decoders, and with what they are given: 636 by 362 are shown of 640 by 368, two pixels in and four down; each picture is of four slices, and made from up to four others, before and after it; the tenth packet is a key that three pictures after it still go back past |
+| `h264_full_range` | Large enough for GPUs' decoders too, but of another size than those: 502 by 374 are shown of 512 by 384, four pixels in and two down, each wider than it is high; black is 0 and white 255 |
 | `h264_10bit`, `vp9_444` | What the crate says it doesn't support |
 
 The first four, all made by us from generated pictures and tones, are the
