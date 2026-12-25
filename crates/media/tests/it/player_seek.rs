@@ -12,6 +12,7 @@ use media::{
 use protocol::audio::StopReason;
 
 use crate::files::{File, counting, data, decode, jumps_if};
+use crate::flac;
 use crate::mp3_frames::{CD, Random};
 use crate::mp4;
 use crate::player::{
@@ -756,6 +757,20 @@ fn how_long_it_is_shows_once_all_of_it_is_there() {
         until_sought(&told, 1, Ready::Enough);
         assert_eq!(player.position(TimeTicks::now()), duration * 0.75);
     }
+}
+
+/// FLAC may not say it, and how long its bytes are says nothing. Nobody looks for it
+/// again and again.
+#[test]
+fn how_long_it_is_may_not_show_though_all_of_it_is_there() {
+    let threads = MediaThreads::new(1);
+    let station = Station::new(flac::counting(20_000, 0, None));
+    let (player, _speaker, told) = player_of(station.clone(), &threads, Preload::Metadata);
+    told.until(Ready::Enough);
+    station.is_over();
+    player.loaded();
+    at_rest(&threads);
+    assert_eq!(told.rest(), []);
 }
 
 /// Of one that is played nobody needs to say so.

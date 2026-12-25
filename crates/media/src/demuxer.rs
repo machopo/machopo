@@ -80,6 +80,12 @@ pub trait Demuxer: Send {
     /// error there is nothing more.
     fn next_packet(&mut self) -> Result<Option<Packet>, Error>;
 
+    /// Whether that there was no packet isn't the end: a page has yet to give what
+    /// follows, or never does. What a file has is waited for.
+    fn is_waiting(&self) -> bool {
+        false
+    }
+
     /// Goes on from so far before moment `to` that decoders that were
     /// [reset](crate::AudioDecoder::reset) have all from `to` on as it is. If a
     /// track ends before that, there may be some of its end, or none; of

@@ -3,16 +3,15 @@
 //! `AudioDiscardHelper`), and the packets of its pictures.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::time::Duration;
 
 use protocol::audio::AudioFormat;
 
+use crate::Error;
 use crate::audio::{AudioBuffer, AudioDecoder, AudioPacket};
-use crate::demuxer::{Demuxer, Packet, Sought, Tracks};
+use crate::demuxer::{Demuxer, Packet, Sought};
 use crate::packet_times::{most_off, ticks_by, ticks_until};
 use crate::video::{VideoConfig, VideoPacket};
-use crate::{DataSource, Error};
 
 /// The most silence that is made up at once, in frames: what is missing may be
 /// long.
@@ -23,10 +22,13 @@ const SILENCE: u64 = 4_096;
 /// Chromium.
 pub(crate) const MOST_KEPT: usize = 150 * 1024 * 1024;
 
+/// Takes a file apart, once it is known what it is: none before that.
+pub(crate) type Opener = Box<dyn FnMut() -> Result<Option<Box<dyn Demuxer>>, Error> + Send>;
+
 /// Reads a file as far as it is asked to. All that waits for the file is here.
 pub(crate) enum TrackReader {
     /// Nothing has been read.
-    New(Arc<dyn DataSource>, Tracks),
+    New(Opener),
     Open(Box<Open>),
 }
 
@@ -72,6 +74,9 @@ pub(crate) enum Read {
     Silence(u64),
     /// The next packet of its pictures.
     Picture(VideoPacket),
+    /// There is no more yet, nor anything left of the sound, though nobody wanted
+    /// it: see [`Demuxer::is_waiting`].
+    NotYet,
     /// There is no more. The track has so many frames, if that has shown.
     End(Option<u64>),
 }
@@ -95,8 +100,11 @@ impl TrackReader {
     /// next packet if nobody `wants_sound`. After an error there is nothing more.
     pub(crate) fn read(&mut self, from: u64, wants_sound: bool) -> Result<Read, Error> {
         match self {
-            Self::New(source, tracks) => {
-                let open = Open::of(Arc::clone(source), *tracks)?;
+            Self::New(open) => {
+                let Some(demuxer) = open()? else {
+                    return Ok(Read::NotYet);
+                };
+                let open = Open::of(demuxer)?;
                 let read = Read::Track(open.track(), open.demuxer.video().cloned());
                 *self = Self::Open(Box::new(open));
                 Ok(read)
@@ -165,9 +173,8 @@ impl Sound {
 }
 
 impl Open {
-    /// The file that `source` has, before anything of its `tracks` is read.
-    fn of(source: Arc<dyn DataSource>, tracks: Tracks) -> Result<Self, Error> {
-        let demuxer = crate::open(source, tracks)?;
+    /// What `demuxer` takes apart, before anything of it is read.
+    fn of(demuxer: Box<dyn Demuxer>) -> Result<Self, Error> {
         let sound = match Sound::of(&*demuxer) {
             Ok(sound) => Some(sound),
             // They are played without it.
@@ -245,6 +252,10 @@ impl Open {
                         self.pictures_end = self.pictures_end.max(time.saturating_add(shown));
                     }
                     return Ok(Read::Picture(packet));
+                }
+                None if self.demuxer.is_waiting() => {
+                    // Nobody comes back for what is kept until there is more.
+                    return Ok(self.read_sound(from)?.unwrap_or(Read::NotYet));
                 }
                 None => self.is_over = true,
             }
@@ -453,7 +464,9 @@ mod tests {
             Read::Samples(samples) => Ok(samples),
             Read::Silence(frames) => Ok(vec![0.0; frames as usize]),
             Read::End(end) => Err(end),
-            Read::Track(..) | Read::Sought(..) | Read::Picture(_) => panic!("not read"),
+            Read::Track(..) | Read::Sought(..) | Read::Picture(_) | Read::NotYet => {
+                panic!("not read")
+            }
         }
     }
 
@@ -635,6 +648,7 @@ mod tests {
         Samples(u64, u64),
         Silence(u64),
         Picture(u64),
+        NotYet,
         End(Option<u64>),
     }
 
@@ -650,6 +664,7 @@ mod tests {
                 let time = packet.time.unwrap();
                 Got::Picture((time.as_millis() / 40) as u64)
             }
+            Read::NotYet => Got::NotYet,
             Read::End(end) => Got::End(end),
             Read::Track(..) | Read::Sought(..) => panic!("not read"),
         }
@@ -859,6 +874,108 @@ mod tests {
         demuxer.shown = Duration::ZERO;
         let end = all(demuxer).pop();
         assert_eq!(end, Some(Got::End(Some(SHOWN + 1))));
+    }
+
+    /// What a page gives, one piece after the other: each is there once it was found
+    /// that there was nothing left of the one before.
+    struct Pieces {
+        left: VecDeque<Both>,
+        is_waiting: bool,
+    }
+
+    impl Demuxer for Pieces {
+        fn audio(&self) -> Option<&AudioTrack> {
+            self.left[0].audio()
+        }
+
+        fn video(&self) -> Option<&VideoConfig> {
+            self.left[0].video()
+        }
+
+        fn next_packet(&mut self) -> Result<Option<Packet>, Error> {
+            let packet = self.left[0].next_packet()?;
+            self.is_waiting = packet.is_none() && self.left.len() > 1;
+            if self.is_waiting {
+                self.left.pop_front();
+            }
+            Ok(packet)
+        }
+
+        fn is_waiting(&self) -> bool {
+            self.is_waiting
+        }
+
+        fn seek(&mut self, _: u64) -> Result<Sought, Error> {
+            Ok(Sought::Exactly)
+        }
+    }
+
+    fn pieces<const N: usize>(pieces: [&[Of]; N]) -> TrackReader {
+        let pieces = Pieces {
+            left: pieces.map(|piece| both(piece.iter().copied())).into(),
+            is_waiting: false,
+        };
+        reader_of(pieces, Some(numbers()))
+    }
+
+    #[test]
+    fn what_is_not_there_yet_is_not_the_end() {
+        let mut reader = pieces([
+            &[Heard(0), Picture(0)],
+            &[],
+            &[Picture(1), Heard(1)],
+            &[Heard(2)],
+        ]);
+        let mut from = 0;
+        let mut all = Vec::new();
+        while !matches!(all.last(), Some(Got::End(_))) {
+            let one = got(&mut reader, from, true);
+            if let Got::Samples(_, frames) = one {
+                from += frames;
+            }
+            all.push(one);
+        }
+        let expected = [
+            Got::Samples(0, SHOWN),
+            Got::Picture(0),
+            Got::NotYet,
+            Got::NotYet,
+            Got::Picture(1),
+            Got::Samples(SHOWN, SHOWN),
+            Got::NotYet,
+            Got::Samples(2 * SHOWN, SHOWN),
+            Got::End(Some(3 * SHOWN)),
+        ];
+        assert_eq!(all, expected);
+    }
+
+    #[test]
+    fn before_it_waits_all_the_sound_there_is_was_wanted() {
+        let mut reader = pieces([&[Heard(0), Heard(1), Picture(0)], &[], &[], &[Heard(2)]]);
+        assert_eq!(got(&mut reader, 0, false), Got::Silence(0));
+        assert_eq!(got(&mut reader, 0, false), Got::Silence(0));
+        assert_eq!(got(&mut reader, 0, false), Got::Picture(0));
+        assert_eq!(got(&mut reader, 0, false), Got::Samples(0, SHOWN));
+        assert_eq!(got(&mut reader, SHOWN, false), Got::Samples(SHOWN, SHOWN));
+        assert_eq!(got(&mut reader, 2 * SHOWN, false), Got::NotYet);
+        assert_eq!(got(&mut reader, 2 * SHOWN, false), Got::Silence(0));
+        let samples = Got::Samples(2 * SHOWN, SHOWN);
+        assert_eq!(got(&mut reader, 2 * SHOWN, true), samples);
+    }
+
+    #[test]
+    fn what_it_is_may_not_be_known_yet() {
+        let mut asked = 0;
+        let mut reader = TrackReader::New(Box::new(move || {
+            asked += 1;
+            let mut pictures = both([Picture(0)]);
+            pictures.sound = None;
+            Ok((asked > 2).then(|| Box::new(pictures) as Box<dyn Demuxer>))
+        }));
+        assert_eq!(got(&mut reader, 0, true), Got::NotYet);
+        assert_eq!(got(&mut reader, 0, true), Got::NotYet);
+        assert!(matches!(reader.read(0, true), Ok(Read::Track(_, Some(_)))));
+        assert_eq!(got(&mut reader, 0, true), Got::Picture(0));
     }
 
     #[test]
