@@ -353,6 +353,12 @@ pub(crate) fn append_buffer<'gc>(
             "The HTMLMediaElement.error attribute is not null.",
         ));
     }
+    if !cx.prepare_append(this, data.len()) {
+        return Err(error(
+            ExceptionName::QuotaExceeded,
+            "The SourceBuffer is full, and cannot free space to append additional buffers.",
+        ));
+    }
     cx.append_to_source_buffer(this, data);
     Ok(())
 }

@@ -92,6 +92,9 @@ pub trait MediaPlayerSourceBuffer {
     /// It is in the middle of a "media segment".
     fn is_in_segment(&self) -> bool;
     fn remove(&mut self, from: f64, to: f64);
+    /// Takes out what there has to be room for `bytes` more, but nothing that is needed to
+    /// play on from `now` (MSE's "coded frame eviction"). Whether there is room.
+    fn make_room(&mut self, bytes: usize, now: f64) -> bool;
     /// Which parts are there, in order.
     fn buffered(&self) -> Vec<(f64, f64)>;
     fn set_mode(&mut self, mode: AppendMode);
@@ -640,6 +643,21 @@ impl<'gc> Cx<'_, 'gc> {
                 host.set_append_window(start, end);
             }
         });
+    }
+
+    /// What there is to do before `bytes` can be appended to one that isn't updating (the
+    /// end of MSE's "prepare append"). Whether there is room for them.
+    pub fn prepare_append(&self, buffer: Target<'gc>, bytes: usize) -> bool {
+        let Some(source) = self.source_of_buffer(buffer) else {
+            return true;
+        };
+        self.reopen_if_ended(source);
+        let element = self.source_data(source).element.get(self.gc);
+        let now = element.map_or(0.0, |element| self.media_current_time(element));
+        self.with_buffer(buffer, |state| {
+            let host = state.host.as_mut();
+            host.is_none_or(|host| host.make_room(bytes, now))
+        })
     }
 
     /// Whether its element can't play any more, so that nothing can be appended.

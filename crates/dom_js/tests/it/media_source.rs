@@ -28,6 +28,8 @@ struct Host {
     /// So many it takes.
     room: usize,
     buffers: Vec<Vec<f64>>,
+    /// How many letters may come at once, if not any number.
+    most: Option<usize>,
 }
 
 type Shared = Rc<RefCell<Host>>;
@@ -224,6 +226,13 @@ impl MediaPlayerSourceBuffer for Buffer {
         self.log(format!("remove {from} {to}"));
         let there = &mut self.host.borrow_mut().buffers[self.index];
         there.retain(|at| !(from..to).contains(at));
+    }
+    fn make_room(&mut self, bytes: usize, now: f64) -> bool {
+        let Some(most) = self.host.borrow().most else {
+            return true;
+        };
+        self.log(format!("room for {bytes} at {now}"));
+        bytes <= most
     }
     fn buffered(&self) -> Vec<(f64, f64)> {
         let there = &self.host.borrow().buffers[self.index];
@@ -649,6 +658,45 @@ fn what_is_appended_is_taken_apart_in_tasks() {
         ],
     );
     assert_eq!(log(&mut page), "");
+}
+
+/// Before anything is appended.
+#[test]
+fn a_buffer_that_is_full() {
+    let (mut page, host) = open_page();
+    host.borrow_mut().most = Some(3);
+    page.exec("first.appendBuffer(bytes('i01'));");
+    tell(&mut page, &host, &[metadata(4.0)]);
+    log(&mut page);
+    page.exec("mine.endOfStream(); media.currentTime = 1.5;");
+    log(&mut page);
+    assert_eq!(asked(&host)[0], "0: room for 3 at 0");
+    page.exec(
+        "var full;
+         try { first.appendBuffer(bytes('2345')); } catch (e) { full = e; }",
+    );
+    check(
+        &mut page,
+        &[
+            (
+                "String(full)",
+                "QuotaExceededError: The SourceBuffer is full, and cannot free space to append additional buffers.",
+            ),
+            (
+                "[full.constructor === QuotaExceededError, full.quota, full.requested].join()",
+                "true,,",
+            ),
+            ("[first.updating, mine.readyState].join()", "false,open"),
+        ],
+    );
+    assert_eq!(asked(&host), ["reopen", "0: room for 4 at 1.5"]);
+    assert_eq!(log(&mut page), "source sourceopen");
+    page.exec("first.appendBuffer(bytes('2'));");
+    assert_eq!(
+        log(&mut page),
+        "first updatestart,media durationchange,first update,first updateend"
+    );
+    assert_eq!(asked(&host), ["0: room for 1 at 1.5", "0: 2"]);
 }
 
 const REMOVED: &str =

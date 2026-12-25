@@ -2,7 +2,7 @@
 //! buffer"; Chromium's `media::SourceBufferStream`).
 
 use std::collections::BTreeMap;
-use std::ops::Bound;
+use std::ops::{Bound, RangeBounds};
 
 use crate::stream_parser::{CodedFrame, TrackKind};
 
@@ -110,6 +110,18 @@ pub(crate) struct ReadFrame {
 }
 
 impl Group {
+    /// How much memory it takes: of sound, what is there besides the data may be more
+    /// than that.
+    fn bytes(&self) -> usize {
+        let data = self.frames.iter().map(|frame| frame.data.len());
+        let frames = self
+            .frames
+            .capacity()
+            .saturating_mul(size_of::<CodedFrame>());
+        let group = size_of::<(i64, Self)>().saturating_add(frames);
+        data.fold(group, usize::saturating_add)
+    }
+
     fn push(&mut self, frame: CodedFrame) {
         self.from = self.from.min(frame.pts);
         self.last = self.last.max(frame.pts);
@@ -185,7 +197,8 @@ impl SourceBufferStream {
         };
         self.before_key = self.before_key.max(key.saturating_sub(frame.pts));
         let group = self.groups.entry(key).or_insert_with(|| Group {
-            frames: Vec::new(),
+            // Of sound there is no other.
+            frames: Vec::with_capacity(1),
             from,
             last: frame.pts,
             end: frame.pts,
@@ -241,6 +254,92 @@ impl SourceBufferStream {
             }
         }
         last_appended
+    }
+
+    pub(crate) fn kind(&self) -> TrackKind {
+        self.kind
+    }
+
+    /// How much memory it takes.
+    pub(crate) fn bytes(&self) -> usize {
+        let groups = self.groups.values().map(Group::bytes);
+        groups.fold(0, usize::saturating_add)
+    }
+
+    /// Sees to it that there are no more than `most` bytes with `more` that come, while
+    /// what is played at `now` is heard or seen: groups that aren't needed for that are
+    /// taken out, as many as it takes. Whether that was enough. (Chromium's
+    /// `SourceBufferStream::GarbageCollectIfNeeded`.)
+    pub(crate) fn make_room(&mut self, more: usize, most: usize, now: i64) -> bool {
+        if more > most {
+            return false;
+        }
+        let all = self.bytes().saturating_add(more);
+        let mut over = all.saturating_sub(most);
+        if over == 0 {
+            return true;
+        }
+        self.ranges = None;
+        for key in self.least_needed(now) {
+            if over == 0 {
+                break;
+            }
+            if let Some(group) = self.groups.remove(&key) {
+                over = over.saturating_sub(group.bytes());
+            }
+        }
+        over == 0
+    }
+
+    /// The groups that `now` can be played without, and what was read, and what follows
+    /// the last that was appended; those first that are the least likely to be needed.
+    fn least_needed(&self, now: i64) -> Vec<i64> {
+        fn keys(
+            groups: &BTreeMap<i64, Group>,
+            range: impl RangeBounds<i64>,
+        ) -> impl DoubleEndedIterator<Item = i64> {
+            groups.range(range).map(|(key, _)| *key)
+        }
+        let groups = &self.groups;
+        let next = self.next().map(|next| next.key);
+        let read = self.cursor.at.map(|(key, _)| key);
+        let Some((read, next)) = read.or(next).zip(next.or(read)) else {
+            // It waits for what isn't there: nothing that is can be played on from.
+            let all = keys(groups, ..now).chain(keys(groups, now..).rev());
+            return all.filter(|key| Some(*key) != self.appended).collect();
+        };
+        let played = keys(groups, ..=now).next_back().unwrap_or(read);
+        // Where it was sent may be just before one that nothing leads to.
+        let sent = keys(groups, self.cursor.time..).next().unwrap_or(next);
+        let (first, last) = (played.min(read), played.max(next).max(sent));
+        let appended = self.appended.unwrap_or(first);
+        let mut all = Vec::new();
+        let mut from = first;
+        if appended < first {
+            // The page is about to go back to there: it is yet to say so. What comes next
+            // is likely to replace what is after that.
+            let between = (Bound::Excluded(appended), Bound::Excluded(first));
+            all.extend(keys(groups, between));
+            from = self.start_of(appended);
+        }
+        all.extend(keys(groups, ..from));
+        all.extend(keys(groups, after_only(last.max(appended))).rev());
+        all
+    }
+
+    /// Where that starts which group `key` goes on.
+    fn start_of(&self, key: i64) -> i64 {
+        let mut groups = self.groups.range(..=key).rev();
+        let Some(mut first) = groups.next() else {
+            return key;
+        };
+        for before in groups {
+            if !self.follows(before.1, first.1) {
+                break;
+            }
+            first = before;
+        }
+        *first.0
     }
 
     /// Sound that is there ends at `time`, if it would go on after it.
@@ -682,6 +781,98 @@ mod tests {
         }
     }
 
+    /// Six groups of two pictures each, 20 ms apart, of which so many pictures were read
+    /// from `at` on; `appended` was the last to come.
+    fn six(at: i64, count: usize, appended: i64) -> SourceBufferStream {
+        let mut stream = SourceBufferStream::new(TrackKind::Pictures);
+        for key in (0..120).step_by(20).filter(|key| *key != appended) {
+            append(&mut stream, &[key, key + 10]);
+        }
+        append(&mut stream, &[appended, appended + 10]);
+        stream.seek(at * MS, 0);
+        assert_eq!(read(&mut stream, count).len(), count);
+        stream
+    }
+
+    fn keys(stream: &SourceBufferStream) -> Vec<i64> {
+        stream.groups.keys().map(|key| key / MS).collect()
+    }
+
+    #[test]
+    fn what_is_least_needed_goes_first() {
+        for (at, count, appended, now, gone) in [
+            // What was played, and no more of what is to come than was appended.
+            (40, 2, 100, 50, &[0, 20][..]),
+            (0, 8, 100, 45, &[0, 20]),
+            (40, 1, 60, 40, &[0, 20, 100, 80]),
+            (0, 0, 40, 0, &[100, 80, 60]),
+            (35, 0, 0, 20, &[100, 80, 60]),
+            // It plays from its start again.
+            (0, 2, 60, 110, &[]),
+            // It is at the end of what there is.
+            (100, 2, 100, 120, &[0, 20, 40, 60, 80]),
+            // The page goes on before that.
+            (60, 1, 20, 60, &[40, 100, 80]),
+            (100, 2, 0, 110, &[20, 40, 60, 80]),
+            (40, 1, 20, 40, &[100, 80, 60]),
+            // Nothing is there of what it waits for.
+            (500, 0, 100, 500, &[0, 20, 40, 60, 80]),
+            (500, 0, 60, 60, &[0, 20, 40, 100, 80]),
+        ] {
+            let case = format!("{at} {count} {appended} {now}");
+            let all = keys(&six(at, count, appended));
+            for groups in 0..=gone.len() + 1 {
+                let mut stream = six(at, count, appended);
+                let next = stream.peek().cloned();
+                let one = stream.bytes() / 6;
+                let is_room = stream.make_room(7, stream.bytes() + 7 - groups * one, now * MS);
+                assert_eq!(is_room, groups <= gone.len(), "{case}");
+                let gone = &gone[..groups.min(gone.len())];
+                let left: Vec<_> = all.iter().filter(|key| !gone.contains(key)).collect();
+                assert_eq!(keys(&stream).iter().collect::<Vec<_>>(), left, "{case}");
+                assert_eq!(stream.peek().cloned(), next, "{case}");
+                let start = stream.buffered().first().map(|range| range.0 / MS);
+                assert_eq!(start.as_ref(), left.first().copied(), "{case}");
+            }
+        }
+        // Only what goes with what was appended before that stays, too.
+        let mut stream = six(100, 1, 60);
+        stream.remove(20 * MS, 40 * MS);
+        append(&mut stream, &[60, 70]);
+        assert!(!stream.make_room(0, 1, 100 * MS));
+        assert_eq!(keys(&stream), [40, 60, 100]);
+    }
+
+    #[test]
+    fn what_has_no_room_at_all_changes_nothing() {
+        let mut stream = six(100, 1, 100);
+        let all = stream.bytes();
+        assert!(!stream.make_room(all + 1, all, 100 * MS));
+        assert_eq!(keys(&stream).len(), 6);
+        // One byte too many is a group.
+        assert!(stream.make_room(1, all, 100 * MS));
+        assert_eq!(keys(&stream).len(), 5);
+        assert!(SourceBufferStream::new(TrackKind::Sound).make_room(9, 9, 0));
+    }
+
+    /// Of sound there may be less of that than of anything else.
+    #[test]
+    fn it_takes_as_much_memory_as_it_has_data_and_a_bit() {
+        for (kind, most) in [(TrackKind::Sound, 160), (TrackKind::Pictures, 200)] {
+            let mut stream = SourceBufferStream::new(kind);
+            assert_eq!(stream.bytes(), 0);
+            for at in 0..100 {
+                let mut frame = frame(at * 10 * MS, 10 * MS, at == 0 || kind == TrackKind::Sound);
+                frame.data = vec![1; 1_000].into();
+                stream.append(frame, (at > 0).then_some(at * 10 * MS));
+            }
+            let more = stream.bytes() / 100 - 1_000;
+            assert!((72..most).contains(&more), "{kind:?}: {more}");
+            assert_eq!(stream.remove(0, i64::MAX), Some(990 * MS));
+            assert_eq!(stream.bytes(), 0);
+        }
+    }
+
     /// By the same rules, but one frame after the other, of all there are.
     #[derive(Default)]
     struct Model {
@@ -832,7 +1023,7 @@ mod tests {
             let mut model = Model::default();
             let mut is_changed = false;
             for _ in 0..60 {
-                match random(8) {
+                match random(9) {
                     0..3 => {
                         let mut end = None;
                         let mut start = random(60) * 10 * MS + random(3);
@@ -874,6 +1065,20 @@ mod tests {
                         model.read.clear();
                         stream.seek(model.time, 0);
                         is_changed = false;
+                    }
+                    5 => {
+                        let most = stream.bytes() * random(100) as usize / 100;
+                        let (next, last) = (model.next(), model.appended);
+                        let now = random(700) * MS;
+                        let is_room = stream.make_room(0, most, now);
+                        assert_eq!(is_room, stream.bytes() <= most);
+                        let groups = model.frames.iter().map(|(_, group, _)| *group);
+                        let is_gone = |group: &u64| !stream.groups.contains_key(&model.key(*group));
+                        let gone: Vec<_> = groups.filter(is_gone).collect();
+                        model.frames.retain(|(_, group, _)| !gone.contains(group));
+                        assert!(last.is_none_or(|last| !gone.contains(&last)));
+                        // It is played on.
+                        assert!(next.is_none() || model.next() == next);
                     }
                     _ => {
                         for _ in 0..random(30) {

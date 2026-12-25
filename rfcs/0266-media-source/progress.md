@@ -14,7 +14,7 @@
 | 1d `media`：player 播推進來的：缺口、拖曳、`endOfStream()`、之後又有資料 | ✅ | 2026-12-25 |
 | 1e `MediaSource`、`SourceBuffer`、`SourceBufferList`、object URL、事件；接上元素 | ✅ | 2026-12-25 |
 | 1f WPT、情境、`about:demo`、整段的檢查 | ✅ | 2026-12-25 |
-| 2a 記憶體的上限：滿了先丟哪些，`QuotaExceededError` | | |
+| 2a 記憶體的上限：滿了先丟哪些，`QuotaExceededError` | ✅ | 2026-12-26 |
 | 2b 播到一半換設定：影像、聲音 | | |
 | 2c `changeType()` | | |
 | 2d 推進來的 WebM | | |
@@ -43,6 +43,9 @@
 | | 真的播得出來：開始之前或之後給的、等更多、播到底之後又有、可以跳到哪裡、每個 `SourceBuffer` 各自放在哪裡、錯誤 | `cargo test -p renderer --lib media_source` |
 | 1f | WPT 的 42 份（只給 MP4 的；清單在 `tests/wpt/include.txt`） | `python3 scripts/test.py wpt media-source` |
 | | 視窗裡看得到的：一段一段給、等著、自己接著播、先給後面的、拿走一段、說播完了 | `python3 scripts/test.py scenarios media-source`；`about:demo` 的「Piece by piece」 |
+| 2a | 滿了先丟播過的，再從最後面丟；正在讀的、要跳去的、最後給的不丟；丟完讀到的和沒丟一樣；大小算到每一張的那些資料 | `cargo test -p media --lib source_buffer_stream` |
+| | 影像 150 MiB、聲音 12 MiB；兩條軌照各自現有的分；沒有人讀的軌也有上限 | `cargo test -p media --lib chunk_demuxer` |
+| | 滿了丟 `QuotaExceededError`，不發事件、不變成 `updating` | `cargo test -p dom_js --test it a_buffer_that_is_full`；`python3 scripts/test.py wpt media-source/mediasource-appendbuffer-quota-exceeded.html` |
 
 ## 做過的檢查
 
@@ -97,3 +100,11 @@
 - `sanity.py docs` 找 RFC 編號時不看很長的 base64：示範用的檔案裡碰巧有一個像階段代號的。
 - rebase 到有硬體解碼的 `main` 之後：位元的讀法改用 `media_base` 的 `BitReader`，自己的那一份拿掉；整個 workspace 的測試、clippy、八個 `sanity.py`、上面的 WPT 和情境都重跑過，都過。
 - 還沒確認過的：MSE 的 player 和檔案的用同一套解碼器，在 Windows 和 macOS 上會由硬體解；這台 Linux 上沒有硬體解碼，等第 3 段在那兩個平台上驗證。
+
+**2a**：
+
+- 丟的順序照 Chromium 的 `SourceBufferStream::GarbageCollectIfNeeded`。和 1c 的對照版一起跑的隨機測試多了「騰出空間」這個操作：丟完之後，下一張要讀的還是同一張，最後給的那一組還在。它找到一個錯：跳到一組的 key 前面一點點、那裡還沒有人讀時，剛好要用的那一組會被丟掉。
+- 沒有人讀的軌（例如 `<audio>` 播有影像的）照元素現在的時間丟，不然上限到了就再也餵不進去。
+- 量測：聲音滿 12 MiB（4 萬張）時，算一次大小 0.2 到 1 ms，一次 `appendBuffer()` 算一次，所以不另外留著計數。
+- mutation test 45 個。第一輪漏了三個：兩個補了測試（只有一條軌太多、兩個 `SourceBuffer` 都有聲音時沒在播的那一個），一個是多餘的條件，拿掉了。重跑之後都抓到。
+- `cargo test -p media`、`dom`、`dom_api`、`dom_js`、`renderer`、它們的 clippy 和八個 `sanity.py` 都過；WPT `media-source/` 的 43 份和預期一樣。

@@ -95,6 +95,15 @@ pub enum AddError {
     TooMany,
 }
 
+impl Played {
+    fn of(&self, kind: TrackKind) -> Option<u64> {
+        match kind {
+            TrackKind::Sound => self.sound,
+            TrackKind::Pictures => self.pictures,
+        }
+    }
+}
+
 impl Buffer {
     fn stream(&mut self, kind: TrackKind) -> Option<&mut SourceBufferStream> {
         match kind {
@@ -161,11 +170,8 @@ impl Chunks {
 
     /// What is played of that; none if there is none, or it is gone.
     fn played(&mut self, kind: TrackKind) -> Option<&mut SourceBufferStream> {
-        let id = match kind {
-            TrackKind::Sound => self.played.sound,
-            TrackKind::Pictures => self.played.pictures,
-        };
-        self.buffer(id?)?.stream(kind)
+        let id = self.played.of(kind)?;
+        self.buffer(id)?.stream(kind)
     }
 
     fn ahead(&mut self, kind: TrackKind) -> Ahead {
@@ -478,6 +484,38 @@ impl SourceBufferState {
         }
     }
 
+    /// Sees to it that there is room for `bytes` more, while what is played at `now` is
+    /// heard and seen: what was played goes, and what is played last. Whether there is:
+    /// not if the page has to take out more itself.
+    pub fn make_room(&mut self, bytes: usize, now: f64) -> bool {
+        let now = micros(now);
+        let chunks = &mut *self.chunks.lock();
+        let kinds = [TrackKind::Sound, TrackKind::Pictures];
+        let played = kinds.map(|kind| (kind, chunks.played.of(kind)));
+        let Some(buffer) = chunks.buffer(self.id) else {
+            return true;
+        };
+        let there: Vec<_> = buffer.streams().map(SourceBufferStream::bytes).collect();
+        let all: u128 = there.iter().map(|there| *there as u128).sum();
+        let mut is_room = true;
+        for (there, stream) in there.into_iter().zip(buffer.streams_mut()) {
+            // As much of it is taken to be of each track as of what there is. If there is
+            // nothing, all that comes at once has room: a page may give a whole file.
+            let part = (bytes as u128).saturating_mul(there as u128);
+            let Some(more) = part.checked_div(all) else {
+                break;
+            };
+            let more = usize::try_from(more).unwrap_or(usize::MAX);
+            let kind = stream.kind();
+            if !played.contains(&(kind, Some(self.id))) {
+                // Nobody reads it, but it may be played later.
+                stream.seek(now, 0);
+            }
+            is_room &= stream.make_room(more, most_of(kind), now);
+        }
+        is_room
+    }
+
     /// From when until when there is something of each of its tracks, in order.
     pub fn buffered(&self) -> Vec<(f64, f64)> {
         let chunks = &mut *self.chunks.lock();
@@ -515,6 +553,17 @@ impl Drop for SourceBufferState {
         let mut chunks = self.chunks.lock();
         chunks.buffers.retain(|buffer| buffer.id != self.id);
         chunks.is_known |= !chunks.buffers.is_empty() && chunks.are_all_known();
+    }
+}
+
+/// How many bytes there may be of a track (Chromium's
+/// `GetDemuxerStreamAudioMemoryLimit` and `GetDemuxerStreamVideoMemoryLimit`): five
+/// minutes of sound at 320 kbit/s, and of pictures at 4 Mbit/s. A page that wants to have
+/// half a minute of what is to come has it of 4K at 40 Mbit/s.
+fn most_of(kind: TrackKind) -> usize {
+    match kind {
+        TrackKind::Sound => 12 << 20,
+        TrackKind::Pictures => 150 << 20,
     }
 }
 
@@ -961,6 +1010,112 @@ pub(crate) mod tests {
         assert!(!demuxer.is_waiting());
         chunks.reopen();
         assert!(demuxer.is_waiting());
+    }
+
+    /// So many megabytes a frame, each 10 ms.
+    fn give_large(buffer: &mut SourceBufferState, kind: TrackKind, sizes: &[usize]) {
+        for (at, size) in (0..).zip(sizes) {
+            let frame = CodedFrame {
+                data: vec![0; size << 20].into(),
+                pts: at * 10_000,
+                dts: at * 10_000,
+                duration: 10_000,
+                skip_start: 0,
+                skip_end: 0,
+                is_key: true,
+            };
+            buffer.take(Parsed::Frame(kind, frame)).unwrap();
+        }
+    }
+
+    #[test]
+    fn there_is_only_so_much_of_each() {
+        const MIB: usize = 1 << 20;
+        let chunks = ChunkDemuxer::new();
+        let [mut sound, mut pictures] = two(&chunks);
+        // However much comes first has room.
+        assert!(sound.make_room(usize::MAX, 0.0));
+        give_large(&mut sound, SOUND, &[1; 11]);
+        give_large(&mut pictures, PICTURES, &[15; 9]);
+        for (buffer, len) in [(&mut sound, 1), (&mut pictures, 15)] {
+            // Less than a frame is left for what goes with them.
+            assert!(buffer.make_room(len * MIB - 9_000, 0.05));
+            assert_eq!(buffer.buffered().first().unwrap().0, 0.0);
+            assert!(buffer.make_room(len * MIB, 0.05));
+            assert_eq!(buffer.buffered().first().unwrap().0, 0.01);
+            assert!(!buffer.make_room(1_000 * MIB, 0.05));
+            assert_eq!(buffer.buffered().first().unwrap().0, 0.01);
+        }
+        // Gone is what isn't there any more.
+        chunks.lock().buffers.clear();
+        assert!(sound.make_room(usize::MAX, 0.0));
+    }
+
+    /// What is read isn't taken away, wherever that is, and of what isn't it doesn't
+    /// matter that it never was.
+    #[test]
+    fn there_is_room_while_it_is_played() {
+        const MIB: usize = 1 << 20;
+        let chunks = ChunkDemuxer::new();
+        let mut both = buffer_of(&chunks, audio(), video());
+        give_large(&mut both, SOUND, &[1; 11]);
+        give_large(&mut both, PICTURES, &[13; 11]);
+        let mut demuxer = chunks.demuxer(Tracks::Sound).unwrap().unwrap();
+        for at in 0..3 {
+            let read = demuxer.next_packet().unwrap();
+            assert!(matches!(read, Some(Packet::Audio(packet)) if packet.start == at * 80));
+        }
+        assert!(both.make_room(30 * MIB, 0.08));
+        let mut starts = Vec::new();
+        for stream in chunks.lock().buffers[0].streams_mut() {
+            starts.push((stream.kind(), stream.buffered()[0].0 / 10_000));
+        }
+        assert_eq!(starts, [(SOUND, 2), (PICTURES, 2)]);
+        assert_eq!(rest(&mut *demuxer), of(SOUND, (30..110).step_by(10)));
+
+        // Another one has sound, too, that nobody hears.
+        let chunks = ChunkDemuxer::new();
+        let [mut heard, mut other] = [0, 1].map(|_| buffer_for(&chunks, audio().as_ref(), None));
+        for buffer in [&mut heard, &mut other] {
+            buffer.take(init(audio(), None)).unwrap();
+            give_large(buffer, SOUND, &[1; 11]);
+        }
+        let _demuxer = chunks.demuxer(Tracks::Sound).unwrap().unwrap();
+        assert!(!heard.make_room(3 * MIB, 0.08));
+        assert!(other.make_room(3 * MIB, 0.08));
+    }
+
+    /// As much of what comes as there is by now.
+    #[test]
+    fn what_comes_may_be_of_both() {
+        const MIB: usize = 1 << 20;
+        let chunks = ChunkDemuxer::new();
+        let mut both = buffer_of(&chunks, audio(), video());
+        give_large(&mut both, SOUND, &[1; 5]);
+        give_large(&mut both, PICTURES, &[10; 10]);
+        let starts = |chunks: &ChunkDemuxer| {
+            let mut chunks = chunks.lock();
+            let streams = chunks.buffers[0].streams_mut();
+            let starts = streams.map(|stream| stream.buffered()[0].0 / 10_000);
+            starts.collect::<Vec<_>>()
+        };
+        assert!(both.make_room(52 * MIB, 0.04));
+        assert_eq!(starts(&chunks), [0, 0]);
+        // 5 and 100, of which another one goes.
+        assert!(both.make_room(62 * MIB, 0.04));
+        assert_eq!(starts(&chunks), [0, 1]);
+        // Of the sound, too: 5 and 90, of which 14 and 257 come, which is too much.
+        assert!(!both.make_room(271 * MIB, 0.04));
+        assert_eq!(starts(&chunks), [0, 1]);
+        assert!(!both.make_room(160 * MIB, 0.04));
+        assert_eq!(starts(&chunks), [2, 1]);
+
+        // It is too much of the sound alone.
+        let chunks = ChunkDemuxer::new();
+        let mut both = buffer_of(&chunks, audio(), video());
+        give_large(&mut both, SOUND, &[1; 5]);
+        give_large(&mut both, PICTURES, &[1; 5]);
+        assert!(!both.make_room(30 * MIB, 0.04));
     }
 
     /// Or a page that gives a minute of one would have it all decoded.

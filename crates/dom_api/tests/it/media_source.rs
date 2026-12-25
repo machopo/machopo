@@ -66,6 +66,9 @@ impl MediaPlayerSourceBuffer for Buffer {
     fn remove(&mut self, _: f64, _: f64) {
         self.0.0.seconds.borrow_mut().clear();
     }
+    fn make_room(&mut self, _: usize, _: f64) -> bool {
+        true
+    }
     fn buffered(&self) -> Vec<(f64, f64)> {
         let seconds = self.0.0.seconds.borrow();
         let seconds = seconds.iter().map(|at| f64::from(*at));

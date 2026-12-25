@@ -178,6 +178,10 @@ impl dom::MediaPlayerSourceBuffer for PageBuffer {
         self.state.remove(from, to);
     }
 
+    fn make_room(&mut self, bytes: usize, now: f64) -> bool {
+        self.state.make_room(bytes, now)
+    }
+
     fn buffered(&self) -> Vec<(f64, f64)> {
         self.state.buffered()
     }
@@ -283,6 +287,7 @@ mod tests {
             let there = end_of(&handle.buffered());
             assert!(there > 0.5 && there < 1.9, "{there}");
             assert_eq!(handle.buffered(), buffer.buffered());
+            assert!(buffer.make_room(1, 0.0) && !buffer.make_room(usize::MAX, 0.0));
             let picture = handle.picture().expect("the first");
             assert!(picture.origin_clean);
             assert!(!handle.take_progress(), "the element knows");

@@ -1396,7 +1396,7 @@ video-rvfc/
 
 # Media Source Extensions, given MP4: what it is opened, given, asked and ended
 # by, and that it plays. Not those of WebM only, of another size or codec midway
-# (`changeType()`), of `setLiveSeekableRange()`, of the quota, of `audioTracks`
+# (`changeType()`), of `setLiveSeekableRange()`, of `audioTracks`
 # and the like, in workers, and those that hear it with an `AudioContext`.
 media-source/SourceBuffer-appendWindowEnd-rounding.html
 media-source/SourceBuffer-short-frame-endOfStream.html
@@ -1405,6 +1405,7 @@ media-source/URL-createObjectURL-revoke.html
 media-source/URL-createObjectURL.html
 media-source/mediasource-addsourcebuffer.html
 media-source/mediasource-append-buffer.html
+media-source/mediasource-appendbuffer-quota-exceeded.html
 media-source/mediasource-appendbuffer-sharedarraybuffer.window.js
 media-source/mediasource-appendwindow.html
 media-source/mediasource-attach-stops-delaying-load-event.html
