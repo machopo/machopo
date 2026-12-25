@@ -5,7 +5,7 @@
 **這些事實怎麼來的**（2026-12-25）：
 
 - Chromium、Firefox、FFmpeg 是當天抓 `main`（FFmpeg 是 `master`）的原始碼讀的，沒有開起來實測。WebKit 只看了怎麼建格式和 session。
-- 「實測紀錄」是一個小的 Objective-C 原型量的，不是 machopo，沒有放進 repo。
+- 「實測紀錄」是開始前用一個小的 Objective-C 原型量的，不是 machopo，沒有放進 repo。做好之後在 machopo 裡量的在 `progress.md`。
 - 標【推論】的是從讀到的東西推出來的，標【粗估】的沒有根據可以算。
 
 ## RFC 0265 在 macOS 上
@@ -119,8 +119,8 @@ FFmpeg 的軟體解碼器自己（`ffmpeg -f null`，最多的時候，1 條和 
 
 ### 沒有試到的
 
-- 經過 wgpu 的 texture。
-- 32 個在同一個 process 裡同時解。
+原型沒有試、後來在 machopo 裡試過的（經過 wgpu 的 texture、32 個在同一個 process 裡同時解）在 `progress.md`。還沒有試的：
+
 - Intel 的 Mac、有兩張顯示卡的 Mac、舊的 macOS；沒有 VP9 硬體的 Mac。
 
 ## 選項的比較

@@ -1,8 +1,8 @@
 # RFC 0267：硬體解碼，macOS 的 H.264 和 VP9
 
 - 開始日期：2026-12-25
-- 狀態：🚧 已排程：2026-12-25
-- 細節：`details.md`；進度：`progress.md`
+- 狀態：✅ 已完成：2026-12-25
+- 細節：`details.md`；進度和驗收：`progress.md`
 
 ## 摘要
 
@@ -12,7 +12,7 @@ GPU process 直接呼叫 VideoToolbox，不經過 FFmpeg（「已決定的事項
 
 ## 動機
 
-- **macOS 上只有軟體解碼**。試的那部 1080p 60 fps，一張要約 11.4 ms 的 CPU；同一部由 VideoToolbox 解，所有 process 加起來約 0.4 ms；VP9 是約 3.2 ms 對 0.7 ms（`details.md` 的「要多久」）。做好後在 `<video>` 裡量 1080p 的 CPU 耗電，H.264 從約 1,830 mW 降到 22 mW，VP9 從約 930 mW 降到 20 mW（`progress.md`）。這台是筆電，差的就是電池和溫度。
+- **macOS 上原本只有軟體解碼**。試的那部 1080p 60 fps，一張要約 11.4 ms 的 CPU；同一部由 VideoToolbox 解，所有 process 加起來約 0.4 ms；VP9 是約 3.2 ms 對 0.7 ms（`details.md` 的「要多久」）。做好後在 `<video>` 裡量 1080p 的 CPU 耗電，H.264 從約 1,830 mW 降到 22 mW，VP9 從約 930 mW 降到 20 mW（`progress.md`）。這台是筆電，差的就是電池和溫度。
 - 像素也不用再經過 CPU、共用記憶體和上傳。
 
 目標：
@@ -25,9 +25,9 @@ GPU process 直接呼叫 VideoToolbox，不經過 FFmpeg（「已決定的事項
 **不在範圍內**：
 
 - Windows 的 VP9：[RFC 0268](../0268-vp9-hardware-decoding-windows/README.md) 做。Linux；10 bit、4:2:2、HEVC、AV1、HDR；影片直接交給作業系統當一層（路線圖的 L3）：和 RFC 0265 一樣。
-- Windows 的行為不變。訊息裡的「哪一種格式」由 RFC 0268 的第 1 段先改好、先 merge，這份的第 3 段直接用。
+- Windows 照舊只有 H.264 由顯示卡解。建解碼器的訊息說得出「哪一種格式」是 RFC 0268 的第 1 段做的，這份直接用。renderer 不看是哪個系統，兩種格式都先問 GPU process：Windows 的還不會 VP9 時說不行，換軟體，只多問一次。
 
-解決的 `docs/limitations.md` 裡的限制：「`<video>` 只有 Windows 上的 H.264 會由顯示卡解碼」裡 macOS 的部分。
+解決的 `docs/limitations.md` 裡的限制：「`<video>` 只有 Windows 上的 H.264 會由顯示卡解碼」裡 macOS 的部分。還有的限制（只在一台 M4 上解過、順序照檔案的時間、系統的 process 沒了時停約 9 秒）也寫在那裡。
 
 ## 設計概要
 
@@ -52,11 +52,10 @@ renderer            GPU process                          系統的解碼 process
 
 | 哪裡 | 對應的 Chromium | 放什麼 |
 | --- | --- | --- |
-| `media_base` 的 `h264`、`vp9` | `media::H264Parser`、`media::Vp9Parser` | 讀 SPS、VP9 每張的開頭。`media` 現在的那一部分搬過來共用 |
-| `protocol` | `video_decoder.mojom` | 建解碼器的訊息多「哪一種格式」（RFC 0268 的第 1 段做） |
+| `media_base` 的 `h264`、`vp9` | `media::H264Parser`、`media::Vp9Parser` | 讀 SPS、VP9 每張的開頭。原本在 `media` 的那一部分搬過來共用 |
 | `viz_platform` 的 `macos` | `VideoToolboxDecompressionSession`、`IOSurfaceImageBacking` | 呼叫 VideoToolbox；IOSurface 變成 wgpu 的 texture。新的 `unsafe` 都在這裡 |
-| `viz` 的 `VideoToolboxDecoders` | `VideoToolboxVideoDecoder` | RFC 0265 的 `PictureDecoderFactory` 的 macOS 實作：排順序、丟不能解的、什麼時候說不行 |
-| `shell` 的 `gpu_sandbox` | `gpu.sb` | 多兩條 |
+| `viz` 的 `VideoToolboxDecoders` | `VideoToolboxVideoDecoder` | RFC 0265 的 `PictureDecoderFactory` 的 macOS 實作。哪些不送、什麼時候重建、什麼時候說不行在 `h264_stream` 和 `vp9_stream`，排順序在 `video_toolbox_output_queue`：這三個不碰 VideoToolbox，每個平台都編、都測 |
+| `shell` 的 `gpu_sandbox` | `gpu.sb` | 多兩條（「安全」） |
 
 新的依賴是 `objc2-video-toolbox`、`objc2-core-media`、`objc2-core-video`，和 workspace 現有的 `objc2` 系列同一組；`objc2-metal`、`objc2-io-surface` 本來就在 `Cargo.lock` 裡。FFmpeg 的 fork 不動。
 
@@ -88,7 +87,7 @@ VideoToolbox 照解碼的順序給。解碼器自己排：
 封包裡可能帶著新的 SPS 和 PPS。每一包都看有沒有：
 
 - 大小和範圍不變（最常見的是把同樣的再寫一次）：照樣解，VideoToolbox 自己會換；裁切、色彩和「要等幾張」跟著新的。
-- 編碼的大小或範圍變了：大小變了，舊的 session 從那一張起全部報錯；範圍變了，輸出格式就選錯了【推論】。所以送進去之前先看，變了就重建（第 3 條）：手上還沒交的照原本的順序接著交，照新的大小和範圍建一個新的 session，H.264 用那一包裡的 SPS 和 PPS 組一份新的 `avcC`。舊的 session 留到它的畫面都解完（每一張還沒解完的都拿著它），不用停下來等。新的大小照樣要過下限和上限，不行就換軟體。
+- 編碼的大小或範圍變了：大小變了，舊的 session 從那一張起全部報錯；範圍變了，輸出格式就選錯了。所以送進去之前先看，變了就重建（第 3 條）：手上還沒交的照原本的順序接著交，照新的大小和範圍建一個新的 session，H.264 用那一包裡的 SPS 和 PPS 組一份新的 `avcC`。舊的 session 留到它的畫面都解完（每一張還沒解完的都拿著它），不用停下來等。新的大小照樣要過下限和上限，不行就換軟體。
 
 `<video>` 自己知道的換設定（檔案的另一段有另一份 `avcC`）不走這裡：播放流程解完舊的，再建新的解碼器（RFC 0264）。
 
@@ -127,21 +126,20 @@ VideoToolbox 照解碼的順序給。解碼器自己排：
 
 ### 測試
 
-- **不用硬體的**，CI 上跑：SPS 和 VP9 開頭的讀法（和 FFmpeg 對同一批樣本說的比，亂的位元組不 panic）；排順序、丟掉 leading、換參數的規則，做成不碰 VideoToolbox 的一段。
-- **真的硬體**，自己指定才跑：RFC 0265 的兩個測試改成兩個平台共用（和軟體解的逐像素比；32 個同時解）。加上四邊都裁的、full range、中途換參數和換大小的，和 VP9 的。32 個同時解之前先算記憶體。
-- **sandbox**：`gpu_sandbox_macos` 加一項，看得到系統有哪些解碼器、看不到旁邊的。真的 profile 裡解不解得出畫面，由真的 `machopo` 播一部 `<video>` 看（`accelerated_video`，自己指定才跑）。
-- `docs/test-gaps.md` 裡寫著「其他平台有硬體解碼時補」的兩項，這份補 macOS 的。
-- **量**：真的 `<video>` 的 CPU，硬體和軟體比。`bench.py video` 在 macOS 上還不量 CPU，另外量。
+- **不用硬體的**，CI 上跑：SPS 和 VP9 開頭的讀法（和 FFmpeg 對同一批樣本說的比，亂的位元組不 panic）；排順序、丟掉 leading、換參數的規則。
+- **真的硬體**，自己指定才跑：RFC 0265 的兩個測試改成兩個平台共用（和軟體解的逐像素比；32 個同時解），加上四邊都裁的、full range、中途換參數和換大小的，和 VP9 的；macOS 的另外輪流弄壞每一個封包。跑 32 個之前先算記憶體。
+- **sandbox**：`gpu_sandbox_macos` 加一項，看得到系統有哪些解碼器、看不到旁邊的。真的 profile 裡解不解得出畫面，由真的 `machopo` 播兩種格式的 `<video>` 看（`accelerated_video`，自己指定才跑）。
+- **量**：真的 `<video>` 的 CPU，硬體和軟體比。`bench.py video` 在 macOS 上不量 CPU，用臨時的腳本量的（`progress.md`）。
 
 ### 分階段
 
-同一個 branch。前兩段做完就能先 merge，VP9 不拖到 H.264：
+同一個 branch，前兩段先 merge：
 
-1. **H.264 的解碼器**：讀 SPS、呼叫 VideoToolbox、排順序、給 Viz 取樣；真的硬體的測試和軟體解的一樣。
-2. **接上 `<video>`**：sandbox、期限、預設打開；拖曳、換軟體、`drawImage` 在真的 machopo 上確認；量；文件。
-3. **VP9**：先做解碼器（讀開頭、`vpcC`、登記），和軟體解的一樣；RFC 0268 的第 1 段把訊息的格式改好之後，再接上 `<video>`，MP4 和 WebM 都要。不用等 MSE：直接放 WebM 的 `<video>` 現在就播得了，MSE（[RFC 0266](../0266-media-source/README.md)）做好時 YouTube 的 VP9 就用得到。
+1. **H.264 的解碼器**：讀 SPS、呼叫 VideoToolbox、排順序、給 Viz 取樣。
+2. **接上 `<video>`**：sandbox、期限、預設打開；在真的 `machopo` 上確認；量。
+3. **VP9**：先做解碼器，RFC 0268 的第 1 段把訊息改好之後再接上 `<video>`，MP4 和 WebM 都有。沒有等 MSE：直接放 WebM 的 `<video>` 就用得到，MSE（[RFC 0266](../0266-media-source/README.md)）做好時 YouTube 的 VP9 也會用到。
 
-約 2,500 行，一半是測試【粗估】。
+寫了約 4,300 行，包括測試；開始前粗估 2,500 行。讀 SPS 的比想的多。
 
 ## 缺點
 
@@ -171,7 +169,7 @@ VideoToolbox 照解碼的順序給。解碼器自己排：
    - 不選經過 FFmpeg：和 Windows 同一種接法，順序由它給。但是它解析一次、VideoToolbox 又解析一次；從 open GOP 的 key 開始時一張都解不出來；左邊和上面的裁切也是錯的。這兩件都要改 fork 才行。
 2. **範圍是 H.264 和 VP9，分三段**：H.264 的解碼器、接上 `<video>`、VP9。
    - 為什麼：VP9 在 M4 上試過，和軟體解的一樣，sandbox 不用多開，要多寫的不多。解碼器剛寫好時接著做最省事；MSE 一做好，YouTube 就用得到。
-   - 代價：這份多一段，共用的訊息也要多「哪一種格式」（後來由 RFC 0268 先做，兩邊都用）。
+   - 代價：這份多一段，共用的訊息也要多「哪一種格式」（由 RFC 0268 先做，兩邊都用）。
    - 不選只做 H.264（先建議過，那時還沒有試 VP9）：比較快結束，之後可以和 Windows 的 VP9 一起做；但是中間 VP9 都用 CPU。
 3. **封包裡的參數換了大小時，重建解碼器**。
    - 為什麼：影片一直用硬體。兩種格式都試過，和軟體解的一樣；Windows 上 FFmpeg 也是這樣做。
