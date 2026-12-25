@@ -453,8 +453,9 @@ a.onerror = () => document.title = JSON.stringify([a.error.message]);
 </script>";
     // Of four channels, at a rate as high as that: 1.5 MiB are a second.
     const FRAMES: u32 = 192_000;
-    let mut file = wav(FRAMES * 4 * 14);
-    assert!(file.len() > MUCH as usize);
+    let mut file = wav(FRAMES * 4 * 24);
+    // Ten seconds are downloaded ahead.
+    assert!(file.len() > (FRAMES * 8 * 10 + MUCH) as usize);
     file[22] = 4;
     file[24..28].copy_from_slice(&FRAMES.to_le_bytes());
     file[28..32].copy_from_slice(&(FRAMES * 8).to_le_bytes());
@@ -464,7 +465,7 @@ a.onerror = () => document.title = JSON.stringify([a.error.message]);
         ("/a.wav", Route::ok("audio/wav", file).with_ranges()),
     ]);
     let title = title(&server);
-    let ahead = title.strip_prefix("[14,").unwrap().trim_end_matches(']');
+    let ahead = title.strip_prefix("[24,").unwrap().trim_end_matches(']');
     let ahead = ahead.parse::<f64>().unwrap() * f64::from(FRAMES * 8);
     assert!(server.wait_for_abandoned("/a.wav", TIMEOUT));
     let asked = parts_asked_for(&server, "/a.wav");
@@ -473,7 +474,7 @@ a.onerror = () => document.title = JSON.stringify([a.error.message]);
     let range = asked[1].0.as_deref().unwrap();
     let from = range.strip_prefix("bytes=").unwrap().trim_end_matches('-');
     let from: f64 = from.parse().unwrap();
-    assert!(from >= 2_097_152.0, "{range}");
+    assert!(from >= f64::from(FRAMES * 8 * 10), "{range}");
     assert!((from - ahead).abs() < 100.0, "{range}, from {ahead} on");
 }
 

@@ -483,8 +483,12 @@ impl ElementPlayer {
 
     /// It doesn't play, or there is enough of its file for now: if both are so,
     /// its connection is for others, soon.
+    ///
+    /// Not before it is known what enough is, though: that depends on how much of
+    /// the file a second has, which its player says before there is as much as it
+    /// loads for (as Chromium's `OnBufferingHaveEnough`).
     fn rest(&self) {
-        if self.playing.get() {
+        if self.playing.get() || !self.has_what_it_loads_for() {
             return;
         }
         let rests = self.rests.get().wrapping_add(1);
@@ -563,6 +567,7 @@ impl ElementPlayer {
             }
             MediaEvent::Player(_, PlayerEvent::Ready(ready)) => {
                 self.ready.set(Some(ready));
+                self.rest();
                 events.push(MediaPlayerEvent::Ready(match ready {
                     Ready::Metadata => MediaReadyState::Metadata,
                     Ready::Current => MediaReadyState::CurrentData,
@@ -1897,7 +1902,7 @@ mod tests {
     fn a_file_that_nobody_plays_yet_keeps_no_connection() {
         let main = Main::new();
         let (handle, producer) = with_enough(&main);
-        while main.next().0 != MediaEvent::Loading(false) {}
+        main.until(&MediaPlayerEvent::Loading(false));
         assert!(producer.is_closed());
         assert_eq!(main.cancelled(), [1]);
         assert!(main.request_urls.owner(1).is_none());
@@ -1908,6 +1913,49 @@ mod tests {
         }
     }
 
+    /// What came first may be there before its player knows how much of it a
+    /// second has.
+    #[test]
+    fn a_connection_is_kept_till_it_is_known_what_enough_is() {
+        let main = Main::new();
+        let (_handle, producer) = with_enough(&main);
+        let duration = f64::from(u32::try_from(3 * AHEAD / 2).unwrap()) / f64::from(RATE);
+        main.until(&metadata_told(duration));
+        let player = main.players.player(1).unwrap();
+        let has_come = || {
+            let started = player.started.borrow();
+            let parts = started.as_ref().unwrap().download.parts();
+            parts.iter().any(|part| part.end >= AHEAD as u64)
+        };
+        while !has_come() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(player.events(MediaEvent::Loading(false)), []);
+        assert!(!producer.is_closed());
+        assert!(main.cancelled().is_empty());
+        main.until(&ready(MediaReadyState::EnoughData));
+        assert!(producer.is_closed());
+        assert_eq!(main.cancelled(), [1]);
+    }
+
+    /// Nor does what is enough to play it end it.
+    #[test]
+    fn a_connection_is_kept_till_as_much_has_come_as_is_downloaded_ahead() {
+        let main = Main::new();
+        let _handle = main.player(1, MediaPreload::Metadata);
+        let mut file = wav(u32::try_from(3 * AHEAD / 2).unwrap());
+        let len = file.len().to_string();
+        let rest = file.split_off(AHEAD / 2);
+        let headers = [("content-length", &*len), ("accept-ranges", "bytes")];
+        let mut producer = main.respond_with(1, head(&headers), file).unwrap();
+        main.until(&ready(MediaReadyState::EnoughData));
+        assert!(!producer.is_closed());
+        producer.try_write(rest.into()).unwrap();
+        main.until(&MediaPlayerEvent::Loading(false));
+        assert!(producer.is_closed());
+        assert_eq!(main.cancelled(), [1]);
+    }
+
     /// One that plays keeps it, and one that is paused, for a while.
     #[test]
     fn a_file_that_was_played_keeps_its_connection_for_a_while() {
@@ -1915,7 +1963,7 @@ mod tests {
         let handle = main.player(1, MediaPreload::Metadata);
         handle.play();
         let producer = long_file(&main);
-        while main.next().0 != MediaEvent::Loading(false) {}
+        main.until(&MediaPlayerEvent::Loading(false));
         let player = main.players.player(1).unwrap();
         let rested = |rests| assert_eq!(player.events(MediaEvent::Rested(rests)), []);
         rested(0);
