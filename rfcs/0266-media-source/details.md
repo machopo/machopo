@@ -40,7 +40,7 @@
 | 放在哪裡 | `SourceBufferStream`：一段一段的 `SourceBufferRange`，每段照 GOP 索引 | `TrackBuffersManager`：一段一個陣列 | `TrackBuffer` 的 `SampleMap` |
 | 額度 | 每條軌：影像 150 MiB、聲音 12 MiB；低階的機器 30、2 | 每個 `SourceBuffer`：有影像的 150 MiB、只有聲音的 20 MiB | 每個 `SourceBuffer` 約 304 MB（設定的說明寫的；平台可以自己訂），只有聲音的是它的一成 |
 | 滿了丟哪些 | 剛餵的和現在之間的、播過的（照 GOP），再從最後面往回 | 播過的，再丟後面的；算是在別的 thread 做，這一次可能先失敗 | 播過的，再丟後面的，一次一段時間 |
-| 聲音中途換設定 | 用 `AudioBufferConverter` 轉成輸出的格式 | 沒有查 | 交給系統【推論】 |
+| 聲音中途換設定 | 用 `AudioBufferConverter` 轉成喇叭的取樣率、影片和喇叭之中較多的聲道；ChromeOS、Android、Fuchsia 用第一段的取樣率（至少 44.1 kHz） | `AudioConverter` 轉成第一段的聲道和取樣率（低於 44.1 kHz 時用裝置偏好的） | 交給系統的元件【推論】 |
 | `SourceBuffer.audioTracks` 等 | 在開關後面 | 沒有 | 有 |
 | `changeType()` | 有 | 有 | 有，GStreamer 的預設關掉 |
 
@@ -73,6 +73,19 @@ Chromium 的大小（`.cc` 的行數）：`chunk_demuxer` 1,689、`source_buffer
 
 - 花多久看有幾張，不看多大：一張 1 到 2 µs，慢的核心 5 µs，其中包含把那一張複製成自己的一塊。
 - 播放器一次餵 2 到 10 秒：4K60 餵 5 秒，拆約 1 ms，慢的核心約 3 ms。
+
+## 聲音轉兩次
+
+2026-12-25 用 `media_base` 的 `SincKernel` 量的（純音量，兩秒，取中間一半）。「轉兩次」是 48 → 44.1 → 48 kHz：第一段是 44.1 kHz、後來換成 48 kHz、喇叭是 48 kHz 時會遇到。
+
+| 音高 | 轉一次（44.1 → 48）的音量 | 轉兩次的音量 | 轉兩次多出來的雜訊，和聲音比 |
+| --- | --- | --- | --- |
+| 100 Hz 到 18 kHz | 0.00 dB | 0.00 dB | −133 到 −104 dB |
+| 19 kHz | −0.17 dB | −0.32 dB | −102 dB |
+| 20 kHz | −2.5 dB | −5.0 dB | −100 dB |
+| 21 kHz | −11.7 dB | −23.7 dB | −86 dB |
+
+轉一次一秒的聲音約 1.1 ms（Ryzen AI 9 HX 370，release）。
 
 ## WPT
 

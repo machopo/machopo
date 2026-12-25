@@ -14,7 +14,12 @@
 | 1d `media`：player 播推進來的：缺口、拖曳、`endOfStream()`、之後又有資料 | ✅ | 2026-12-25 |
 | 1e `MediaSource`、`SourceBuffer`、`SourceBufferList`、object URL、事件；接上元素 | ✅ | 2026-12-25 |
 | 1f WPT、情境、`about:demo`、整段的檢查 | ✅ | 2026-12-25 |
-| 2 WebM、換畫質、額度、直播 | | |
+| 2a 記憶體的上限：滿了先丟哪些，`QuotaExceededError` | | |
+| 2b 播到一半換設定：影像、聲音 | | |
+| 2c `changeType()` | | |
+| 2d 推進來的 WebM | | |
+| 2e 直播：`setLiveSeekableRange()` | | |
+| 2f WPT、情境、整段的檢查 | | |
 | 3 真的播放器，三個平台的驗證 | | |
 
 ## 驗收
