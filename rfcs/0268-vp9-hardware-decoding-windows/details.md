@@ -56,7 +56,7 @@ D3D12 本身做得到：每一張參考可以帶自己的 decoder heap（`D3D12_
   - 我們的 `get_format` 自己做這件事（Ladybird 這樣做，用的是公開的 API，不改 FFmpeg）：要的函式和型別（`avcodec_get_hw_frames_parameters`、`av_hwframe_ctx_init`、`AVHWFramesContext`）不在現在的 release 產生的綁定裡；還要多幾處 `unsafe`。
 - **改了之後解得對**：2026-12-25 在 RX 7900 XTX（驅動 32.0.32031.5009）上，用本機編的 fork 解 854×480、853×480、854×481、853×481 各 48 張（有不顯示的畫面，也有再放一次的），每個像素都和軟體解的一樣；texture 的寬高是湊成偶數的，看得見的範圍是原本的大小。
 - 發一次 release 在 fork 的 CI 上要 4 到 13 分鐘（前四次），再換掉 `grempreg.txt` 裡每個平台的 hash。macOS 的硬體解碼不經過 FFmpeg（RFC 0267），不會為它發，所以沒有別的 release 可以搭。
-- **發到哪裡**：`machopo-v9.1-3` 的 tag 2026-12-25 推了，Windows 和 Linux 的都編好；macOS 的兩次都在 GitHub 排了 15 分鐘沒有分到機器，等它編好 release 才會出現。
+- **發到哪裡**：`machopo-v9.1-3`，2026-12-25 發布；四個平台都編好了，macOS 的到第三次才分到機器。
 
 ## Chromium 為 VP9 關掉的
 

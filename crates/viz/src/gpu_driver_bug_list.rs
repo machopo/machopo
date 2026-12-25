@@ -6,16 +6,20 @@
 //! that its `disable_d3d11_video_decoder` is for: they are here too, as the same
 //! parts of a driver decode for both.
 
+use protocol::video_decoder::VideoCodec;
+
 use crate::video_decoders::MOST_DECODERS;
 
 const AMD: u32 = 0x1002;
 const NVIDIA: u32 = 0x10de;
 const INTEL: u32 = 0x8086;
 
-/// How many decoders there may be at once on `gpu`: none if they are known to
-/// give wrong pictures, or to crash.
-pub fn most_decoders(gpu: &wgpu::AdapterInfo) -> usize {
-    let goes_wrong = match (gpu.vendor, gpu.device, driver_version(&gpu.driver)) {
+/// How many decoders there may be at once on `gpu`, of any codec, for there to be
+/// another of `codec`: none if those are known to give wrong pictures, to crash, or
+/// to be too slow to play.
+pub fn most_decoders(gpu: &wgpu::AdapterInfo, codec: VideoCodec) -> usize {
+    let driver = driver_version(&gpu.driver);
+    let goes_wrong = match (gpu.vendor, gpu.device, driver) {
         // Chromium's 328: NVIDIA's drivers before their 451.48, which Windows has
         // for 27.21.14.5148.
         (NVIDIA, _, Some([_, _, third, fourth])) => (third % 10, fourth) < (4, 5148),
@@ -29,13 +33,36 @@ pub fn most_decoders(gpu: &wgpu::AdapterInfo) -> usize {
         (INTEL, 0x7d00..=0x7dff | 0xb600..=0xb6ff, _) => true,
         _ => false,
     };
-    if goes_wrong {
+    let goes_wrong_with_it = match codec {
+        VideoCodec::H264 => false,
+        VideoCodec::Vp9 => goes_wrong_with_vp9(gpu.vendor, gpu.device, driver),
+    };
+    if goes_wrong || goes_wrong_with_it {
         0
     } else if gpu.vendor == INTEL && is_older_than_xe(&gpu.name) {
         // Its driver crashes when two queues decode, and each decoder has one.
         1
     } else {
         MOST_DECODERS
+    }
+}
+
+/// Whether those of VP9 alone are, by Chromium's `disable_accelerated_vp9_decode`.
+/// AMD's that are too old for VP9 aren't here: their driver says that it has no
+/// decoder for it.
+fn goes_wrong_with_vp9(vendor: u32, device: u32, driver: Option<[u16; 4]>) -> bool {
+    match (vendor, device, driver) {
+        // Its 225: Broadwell, Skylake and Cherry Trail do a part of the work on the
+        // CPU, or where they draw, and are too slow.
+        (INTEL, 0x1600..=0x16ff | 0x1900..=0x19ff | 0x2200..=0x22ff, _) => true,
+        // Its 397: it crashes.
+        (INTEL, 0x591b, Some([26, 20, 100, 6998])) => true,
+        // Its 226, some videos hang, and 406, it doesn't take what it is given.
+        (INTEL, _, Some(version)) => {
+            version < [21, 20, 16, 4542]
+                || ([23, 20, 16, 4974]..=[23, 20, 16, 5044]).contains(&version)
+        }
+        _ => false,
     }
 }
 
@@ -59,6 +86,75 @@ fn driver_version(driver: &str) -> Option<[u16; 4]> {
 mod tests {
     use super::*;
 
+    fn gpu(name: &str, vendor: u32, device: u32, driver: &str) -> wgpu::AdapterInfo {
+        let mut gpu = wgpu::AdapterInfo::new(wgpu::DeviceType::Other, wgpu::Backend::Dx12);
+        gpu.name = name.into();
+        gpu.vendor = vendor;
+        gpu.device = device;
+        gpu.driver = driver.into();
+        gpu
+    }
+
+    /// Some of Intel's GPUs and drivers decode H.264, and go wrong with VP9.
+    #[test]
+    fn some_gpus_go_wrong_with_vp9_alone() {
+        const KABY_LAKE: (&str, u32) = ("Intel(R) HD Graphics 630", 0x591b);
+        const XE: (&str, u32) = ("Intel(R) Iris(R) Xe Graphics", 0x9a49);
+        const GOOD: &str = "31.0.101.2130";
+        for ((name, device), driver, most) in [
+            // By their generation, whatever their driver is.
+            (("Intel(R) HD Graphics 5500", 0x1616), GOOD, 0),
+            (("Intel(R) HD Graphics", 0x1600), "0.0.0.0", 0),
+            (("Intel(R) HD Graphics", 0x16ff), GOOD, 0),
+            (("Intel(R) HD Graphics 530", 0x1912), GOOD, 0),
+            (("Intel(R) HD Graphics", 0x1900), GOOD, 0),
+            (("Intel(R) HD Graphics", 0x19ff), GOOD, 0),
+            (("Intel(R) HD Graphics 400", 0x22b1), GOOD, 0),
+            (("Intel(R) HD Graphics", 0x2200), GOOD, 0),
+            (("Intel(R) HD Graphics", 0x22ff), GOOD, 0),
+            // Those next to them.
+            (("Intel(R) HD Graphics", 0x15ff), GOOD, 1),
+            (("Intel(R) HD Graphics", 0x1700), GOOD, 1),
+            (("Intel(R) HD Graphics", 0x18ff), GOOD, 1),
+            (("Intel(R) HD Graphics", 0x1a00), GOOD, 1),
+            (("Intel(R) HD Graphics", 0x21ff), GOOD, 1),
+            (("Intel(R) HD Graphics", 0x2300), GOOD, 1),
+            (KABY_LAKE, GOOD, 1),
+            // By their driver.
+            (KABY_LAKE, "20.19.15.5171", 0),
+            (KABY_LAKE, "21.20.16.4541", 0),
+            (KABY_LAKE, "21.20.16.4542", 1),
+            (KABY_LAKE, "23.20.16.4973", 1),
+            (KABY_LAKE, "23.20.16.4974", 0),
+            (KABY_LAKE, "23.20.16.5018", 0),
+            (KABY_LAKE, "23.20.16.5044", 0),
+            (KABY_LAKE, "23.20.16.5045", 1),
+            (KABY_LAKE, "0.0.0.0", 1),
+            // By both.
+            (KABY_LAKE, "26.20.100.6997", 1),
+            (KABY_LAKE, "26.20.100.6998", 0),
+            (KABY_LAKE, "26.20.100.6999", 1),
+            (("Intel(R) HD Graphics 630", 0x5912), "26.20.100.6998", 1),
+            (XE, GOOD, MOST_DECODERS),
+        ] {
+            let gpu = gpu(name, INTEL, device, driver);
+            let mosts = [VideoCodec::Vp9, VideoCodec::H264].map(|codec| most_decoders(&gpu, codec));
+            let of_h264 = if device == XE.1 { MOST_DECODERS } else { 1 };
+            assert_eq!(mosts, [most, of_h264], "{name}, {device:#x}, {driver}");
+        }
+        // Another's numbers mean other GPUs and drivers.
+        for (vendor, device, driver) in [
+            (AMD, 0x1616, "15.200.1062.1004"),
+            (AMD, 0x591b, "26.20.100.6998"),
+            (NVIDIA, 0x1912, "31.0.15.4900"),
+        ] {
+            let gpu = gpu("", vendor, device, driver);
+            let most = most_decoders(&gpu, VideoCodec::Vp9);
+            assert_eq!(most, MOST_DECODERS, "{vendor:#x}, {device:#x}, {driver}");
+        }
+    }
+
+    /// Those that go wrong with H.264 do with VP9 as well.
     #[test]
     fn gpus_that_go_wrong_decode_few_videos_or_none() {
         const ANY: usize = MOST_DECODERS;
@@ -238,12 +334,11 @@ mod tests {
             ("NVIDIA GeForce GTX 1080", 0x10de, 0x1b80, "0.0.0.0", ANY),
             ("NVIDIA GeForce GTX 1080", 0x10de, 0x1b80, "NVIDIA", ANY),
         ] {
-            let mut gpu = wgpu::AdapterInfo::new(wgpu::DeviceType::Other, wgpu::Backend::Dx12);
-            gpu.name = name.into();
-            gpu.vendor = vendor;
-            gpu.device = device;
-            gpu.driver = driver.into();
-            assert_eq!(most_decoders(&gpu), most, "{name}, {device:#x}, {driver}");
+            let gpu = gpu(name, vendor, device, driver);
+            let of_h264 = most_decoders(&gpu, VideoCodec::H264);
+            assert_eq!(of_h264, most, "{name}, {device:#x}, {driver}");
+            let of_vp9 = most_decoders(&gpu, VideoCodec::Vp9);
+            assert!(of_vp9 <= most, "{name}, {device:#x}, {driver}");
         }
     }
 }

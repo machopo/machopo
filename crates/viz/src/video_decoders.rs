@@ -21,8 +21,8 @@ use ipc::LiveTicks;
 use protocol::BoundedBigBuffer;
 use protocol::video_decoder::{
     DecodedPictureInfo, FromVideoDecoder, MAX_BYTES_ON_THE_WAY, MAX_PACKETS_ON_THE_WAY,
-    MAX_PICTURES_HELD, PictureSamples, ToVideoDecoder, VideoDecoderClientMsg, VideoDecoderConfig,
-    VideoDecoderMsg, is_for_gpu,
+    MAX_PICTURES_HELD, PictureSamples, ToVideoDecoder, VideoCodec, VideoDecoderClientMsg,
+    VideoDecoderConfig, VideoDecoderMsg, is_for_gpu,
 };
 use protocol::viz::{ChildProcessId, DecodedPictureId, VideoDecoderId};
 
@@ -107,14 +107,16 @@ pub(crate) fn time_of(timestamp: i64) -> Option<Duration> {
 /// Makes what decodes on the GPU (Chromium's
 /// `media::GpuMojoMediaClient::CreateVideoDecoder`).
 pub trait PictureDecoderFactory: Send + Sync {
-    /// How many there may be at once on `gpu`: as many as anywhere, but for a
-    /// driver that is known to go wrong (`gpu_driver_bug_list`).
-    fn most(&self, _gpu: &wgpu::AdapterInfo) -> usize {
+    /// How many there may be at once on `gpu`, of any codec, for there to be
+    /// another of `_codec`: as many as anywhere, but for a driver that is known to go
+    /// wrong (`gpu_driver_bug_list`).
+    fn most(&self, _gpu: &wgpu::AdapterInfo, _codec: VideoCodec) -> usize {
         MOST_DECODERS
     }
 
-    /// One for a track like `config`, whose pictures are left on `device`. On
-    /// the thread that is to decode by it.
+    /// One for a track like `config`, whose pictures are left on `device`, or why
+    /// there is none, as for a codec that they aren't for. On the thread that is
+    /// to decode by it.
     fn create(
         &self,
         device: DecodingDevice,
@@ -176,14 +178,14 @@ impl VideoDecoders {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A place for one more decoder, of pictures of `size`, or why there is
-    /// none.
-    fn admit(self: &Arc<Self>, size: Size) -> Result<Slot, &'static str> {
+    /// A place for one more decoder, of `codec` and pictures of `size`, or why
+    /// there is none.
+    fn admit(self: &Arc<Self>, codec: VideoCodec, size: Size) -> Result<Slot, &'static str> {
         if !is_for_gpu(size) {
             return Err("its pictures are too small, or too large");
         }
         let gpu = self.images.gpu().ok_or("there is no GPU")?;
-        let most = self.factory.most(&gpu.adapter.get_info());
+        let most = self.factory.most(&gpu.adapter.get_info(), codec);
         if most == 0 {
             return Err("the GPU's driver is known to go wrong");
         }
@@ -443,7 +445,7 @@ impl ClientVideoDecoders {
         config: VideoDecoderConfig,
     ) -> Result<Arc<Decoder>, &'static str> {
         let all = self.all.as_ref().ok_or("no video is, in this process")?;
-        let slot = all.admit(config.size)?;
+        let slot = all.admit(config.codec, config.size)?;
         let decoder = Arc::new(Decoder::default());
         all.images.decodes(&decoder);
         let (process, tell) = (self.process, Arc::clone(&self.tell));

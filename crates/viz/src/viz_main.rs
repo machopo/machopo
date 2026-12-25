@@ -1062,7 +1062,7 @@ mod tests {
     use ipc::local::{self, Local};
     use protocol::frame_sink_channel::TO_RENDERER_QUEUE_LIMIT;
     use protocol::video_decoder::{
-        FromVideoDecoder, VideoDecoderClientMsg, VideoDecoderConfig, VideoDecoderMsg,
+        FromVideoDecoder, VideoCodec, VideoDecoderClientMsg, VideoDecoderConfig, VideoDecoderMsg,
     };
     use protocol::viz::{
         BeginFrameArgs, CompositorFrame, CompositorFrameSinkClientMsg, CompositorFrameSinkMsg,
@@ -1645,6 +1645,7 @@ mod tests {
         let msg = ToVideoDecoder {
             decoder: VideoDecoderId(decoder),
             msg: VideoDecoderMsg::Create(VideoDecoderConfig {
+                codec: VideoCodec::H264,
                 extra_data: Default::default(),
                 size: gfx::Size::new(640, height),
             }),

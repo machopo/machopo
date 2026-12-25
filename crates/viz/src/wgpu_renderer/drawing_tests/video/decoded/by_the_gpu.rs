@@ -58,6 +58,7 @@ impl Screen {
 
     fn decoder(&self, of: &dyn PictureDecoderFactory, track: &Track) -> Box<dyn PictureDecoder> {
         let config = VideoDecoderConfig {
+            codec: track.codec,
             extra_data: BoundedBigBuffer::try_copy_from_slice(track.extra_data).unwrap(),
             size: track.size,
         };
@@ -262,6 +263,7 @@ fn as_many_decoders_as_there_may_be_decode_at_once() {
     let expected = by_the_cpu(&mut screen, track, packets.clone());
     let device = device(&screen.display);
     let config = VideoDecoderConfig {
+        codec: track.codec,
         extra_data: BoundedBigBuffer::try_copy_from_slice(track.extra_data).unwrap(),
         size: track.size,
     };

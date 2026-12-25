@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use gfx::Size;
 use media_base::h264::Sps;
-use protocol::video_decoder::{DecodedPictureInfo, VideoDecoderConfig};
+use protocol::video_decoder::{DecodedPictureInfo, VideoCodec, VideoDecoderConfig};
 use viz_platform::macos::{DecompressionSession, UnfinishedImage, VideoFormat};
 
 use crate::decoded_pictures::{DecodedPlanes, DecodingDevice};
@@ -33,6 +33,10 @@ impl PictureDecoderFactory for VideoToolboxDecoders {
         device: DecodingDevice,
         config: &VideoDecoderConfig,
     ) -> Result<Box<dyn PictureDecoder>, CantDecode> {
+        match config.codec {
+            VideoCodec::H264 => {}
+            VideoCodec::Vp9 => return Err("VideoToolbox isn't given VP9".into()),
+        }
         Ok(Box::new(Decoder {
             stream: H264Stream::new(&config.extra_data)?,
             session: None,
@@ -143,9 +147,26 @@ mod tests {
 
     fn config(track: &Track) -> VideoDecoderConfig {
         VideoDecoderConfig {
+            codec: track.codec,
             extra_data: BoundedBigBuffer::try_copy_from_slice(track.extra_data).unwrap(),
             size: track.size,
         }
+    }
+
+    /// VideoToolbox is given no VP9, whatever a renderer says.
+    #[test]
+    fn there_are_no_decoders_of_vp9() {
+        let _gpu = gpu();
+        let config = VideoDecoderConfig {
+            codec: VideoCodec::Vp9,
+            ..config(&moving())
+        };
+        let images = GpuSharedImages::new();
+        let _renderer = WgpuRenderer::offscreen(config.size, Arc::clone(&images)).unwrap();
+        let device = images.decoding_device().unwrap();
+        let made = VideoToolboxDecoders.create(device, &config);
+        let why = made.err().expect("none").to_string();
+        assert_eq!(why, "VideoToolbox isn't given VP9");
     }
 
     /// Its client is told at once, and goes on by itself.

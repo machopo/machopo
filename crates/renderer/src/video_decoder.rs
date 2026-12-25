@@ -23,16 +23,14 @@ use compositor::{ClientSharedImage, NoVideoImage, SharedImages, VideoMemory};
 use crossbeam_channel::{Sender, bounded};
 use gfx::Size;
 use ipc::endpoint::Platform;
-use media::{
-    DecodedInfo, PictureOnGpu, VideoCodec, VideoConfig, VideoFrame, VideoPacket, VideoPixels,
-};
+use media::{DecodedInfo, PictureOnGpu, VideoConfig, VideoFrame, VideoPacket, VideoPixels};
 pub use media::{Sent, Wake};
 use protocol::BoundedBigBuffer;
 use protocol::control_channel::SendError;
 use protocol::frame_sink_channel::VizChannel;
 use protocol::video_decoder::{
     DecodedPictureInfo, FromVideoDecoder, MAX_BYTES_ON_THE_WAY, MAX_PACKET_BYTES,
-    MAX_PACKETS_ON_THE_WAY, MAX_PICTURES_HELD, PictureSamples, ToVideoDecoder,
+    MAX_PACKETS_ON_THE_WAY, MAX_PICTURES_HELD, PictureSamples, ToVideoDecoder, VideoCodec,
     VideoDecoderClientMsg, VideoDecoderConfig, VideoDecoderMsg, is_for_gpu,
 };
 use protocol::viz::{DecodedPictureId, VideoDecoderId, YuvColorSpace};
@@ -173,11 +171,17 @@ impl GpuVideoDecoders {
         }))
     }
 
-    /// One for a track of H.264, of pictures of `size`, for which the file has
+    /// One for a track of `codec`, of pictures of `size`, for which the file has
     /// `extra_data` before the first packet, if there is one to try. Whether it
     /// can do it turns out later: it is [`Lost`] then. `wake` is called
     /// whenever it has another answer than before.
-    pub fn create(&self, size: Size, extra_data: &[u8], wake: Wake) -> Option<GpuVideoDecoder> {
+    pub fn create(
+        &self,
+        codec: VideoCodec,
+        size: Size,
+        extra_data: &[u8],
+        wake: Wake,
+    ) -> Option<GpuVideoDecoder> {
         let Self(all) = self;
         if !is_for_gpu(size) {
             return None;
@@ -197,7 +201,11 @@ impl GpuVideoDecoders {
             state.decoders.insert(id, Arc::clone(&decoder));
             GpuVideoDecoder(decoder)
         };
-        let config = VideoDecoderConfig { extra_data, size };
+        let config = VideoDecoderConfig {
+            codec,
+            extra_data,
+            size,
+        };
         decoder.0.tell(VideoDecoderMsg::Create(config));
         let is_over = decoder.0.state().is_over;
         (!is_over).then_some(decoder)
@@ -453,11 +461,12 @@ impl Drop for GpuVideoDecoder {
 
 impl media::VideoDecoderFactory for GpuVideoDecoders {
     fn create(&self, config: &VideoConfig, wake: Wake) -> Option<Box<dyn media::VideoDecoder>> {
-        match config.codec {
-            VideoCodec::H264 => {}
-            VideoCodec::Vp9 => return None,
-        }
-        let decoder = Self::create(self, config.size, &config.extra_data, wake)?;
+        let codec = match config.codec {
+            media::VideoCodec::H264 => VideoCodec::H264,
+            // No system's decoders are for it yet: to ask would only take time.
+            media::VideoCodec::Vp9 => return None,
+        };
+        let decoder = Self::create(self, codec, config.size, &config.extra_data, wake)?;
         let config = config.clone();
         Some(Box::new(TrackDecoder { decoder, config }))
     }

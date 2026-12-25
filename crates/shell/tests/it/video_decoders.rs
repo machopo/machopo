@@ -13,7 +13,7 @@ use gfx::{Rect, Size};
 use protocol::control_channel::SendError;
 use protocol::video_decoder::{
     DecodedPictureInfo, FromVideoDecoder, MAX_PICTURES_HELD, PictureSamples, ToVideoDecoder,
-    VideoDecoderConfig,
+    VideoCodec, VideoDecoderConfig,
 };
 use protocol::viz::ChildProcessId;
 use renderer::video_decoder::{
@@ -107,15 +107,20 @@ impl Decoders {
         }
     }
 
-    /// One for a video of pictures of `size`, which `extra_data` comes before,
-    /// and what is told whenever it has another answer.
-    pub(crate) fn create(&self, size: Size, extra_data: &[u8]) -> (GpuVideoDecoder, Receiver<()>) {
+    /// One for a video of `codec`, of pictures of `size`, which `extra_data` comes
+    /// before, and what is told whenever it has another answer.
+    pub(crate) fn create(
+        &self,
+        codec: VideoCodec,
+        size: Size,
+        extra_data: &[u8],
+    ) -> (GpuVideoDecoder, Receiver<()>) {
         let (wake, woken) = unbounded();
         let wake: Wake = Arc::new(move || {
             // Who plays it may have gone.
             let _ = wake.send(());
         });
-        let decoder = self.of_renderer.create(size, extra_data, wake);
+        let decoder = self.of_renderer.create(codec, size, extra_data, wake);
         (decoder.expect("one to try"), woken)
     }
 }
@@ -261,7 +266,7 @@ struct Video {
 
 impl Video {
     fn new(decoders: &Decoders) -> Self {
-        let (decoder, woken) = decoders.create(Size::new(640, 360), &[]);
+        let (decoder, woken) = decoders.create(VideoCodec::H264, Size::new(640, 360), &[]);
         Self {
             decoder,
             woken,

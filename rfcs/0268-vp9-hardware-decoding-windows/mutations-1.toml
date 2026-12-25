@@ -1,0 +1,170 @@
+# Stage 1: the message says of which codec, and the list of drivers is asked for it.
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "gpu_driver_bug_list::", "d3d12_video_decoder::", "video_decoders::", "test_decoder::"]
+timeout = 180
+
+[[mutant]]
+name = "list: H.264 goes wrong where VP9 does"
+file = "crates/viz/src/gpu_driver_bug_list.rs"
+from = '''        VideoCodec::H264 => false,'''
+to = '''        VideoCodec::H264 => goes_wrong_with_vp9(gpu.vendor, gpu.device, driver),'''
+
+[[mutant]]
+name = "list: VP9 never goes wrong alone"
+file = "crates/viz/src/gpu_driver_bug_list.rs"
+from = '''        VideoCodec::Vp9 => goes_wrong_with_vp9(gpu.vendor, gpu.device, driver),'''
+to = '''        VideoCodec::Vp9 => false && goes_wrong_with_vp9(gpu.vendor, gpu.device, driver),'''
+
+[[mutant]]
+name = "list: VP9 goes wrong only alone"
+file = "crates/viz/src/gpu_driver_bug_list.rs"
+from = '''    if goes_wrong || goes_wrong_with_it {'''
+to = '''    if (goes_wrong && codec == VideoCodec::H264) || goes_wrong_with_it {'''
+
+[[mutant]]
+name = "list: Broadwell ends early"
+file = "crates/viz/src/gpu_driver_bug_list.rs"
+from = '''0x1600..=0x16ff'''
+to = '''0x1600..0x16ff'''
+
+[[mutant]]
+name = "list: Broadwell begins late"
+file = "crates/viz/src/gpu_driver_bug_list.rs"
+from = '''0x1600..=0x16ff'''
+to = '''0x1601..=0x16ff'''
+
+[[mutant]]
+name = "list: Broadwell goes on"
+file = "crates/viz/src/gpu_driver_bug_list.rs"
+from = '''0x1600..=0x16ff'''
+to = '''0x15ff..=0x1700'''
+
+[[mutant]]
+name = "list: Skylake ends early"
+file = "crates/viz/src/gpu_driver_bug_list.rs"
+from = '''0x1900..=0x19ff'''
+to = '''0x1901..0x19ff'''
+
+[[mutant]]
+name = "list: Skylake goes on"
+file = "crates/viz/src/gpu_driver_bug_list.rs"
+from = '''0x1900..=0x19ff'''
+to = '''0x18ff..=0x1a00'''
+
+[[mutant]]
+name = "list: Cherry Trail ends early"
+file = "crates/viz/src/gpu_driver_bug_list.rs"
+from = '''0x2200..=0x22ff'''
+to = '''0x2201..0x22ff'''
+
+[[mutant]]
+name = "list: Cherry Trail goes on"
+file = "crates/viz/src/gpu_driver_bug_list.rs"
+from = '''0x2200..=0x22ff'''
+to = '''0x21ff..=0x2300'''
+
+[[mutant]]
+name = "list: 0x591b with any driver"
+file = "crates/viz/src/gpu_driver_bug_list.rs"
+from = '''        (INTEL, 0x591b, Some([26, 20, 100, 6998])) => true,'''
+to = '''        (INTEL, 0x591b, Some([26, ..])) => true,'''
+
+[[mutant]]
+name = "list: any device with that driver"
+file = "crates/viz/src/gpu_driver_bug_list.rs"
+from = '''        (INTEL, 0x591b, Some([26, 20, 100, 6998])) => true,'''
+to = '''        (INTEL, _, Some([26, 20, 100, 6998])) => true,'''
+
+[[mutant]]
+name = "list: 0x591b doesn't crash"
+file = "crates/viz/src/gpu_driver_bug_list.rs"
+from = '''        (INTEL, 0x591b, Some([26, 20, 100, 6998])) => true,'''
+to = '''        (INTEL, 0x591b, Some([26, 20, 100, 6998])) => false,'''
+
+[[mutant]]
+name = "list: the first that doesn't hang does"
+file = "crates/viz/src/gpu_driver_bug_list.rs"
+from = '''            version < [21, 20, 16, 4542]'''
+to = '''            version <= [21, 20, 16, 4542]'''
+
+[[mutant]]
+name = "list: the last that hangs doesn't"
+file = "crates/viz/src/gpu_driver_bug_list.rs"
+from = '''            version < [21, 20, 16, 4542]'''
+to = '''            version < [21, 20, 16, 4541]'''
+
+[[mutant]]
+name = "list: the last that refuses doesn't"
+file = "crates/viz/src/gpu_driver_bug_list.rs"
+from = '''[23, 20, 16, 4974]..=[23, 20, 16, 5044]'''
+to = '''[23, 20, 16, 4974]..[23, 20, 16, 5044]'''
+
+[[mutant]]
+name = "list: the first that refuses doesn't"
+file = "crates/viz/src/gpu_driver_bug_list.rs"
+from = '''[23, 20, 16, 4974]..=[23, 20, 16, 5044]'''
+to = '''[23, 20, 16, 4975]..=[23, 20, 16, 5044]'''
+
+[[mutant]]
+name = "list: those around refuse"
+file = "crates/viz/src/gpu_driver_bug_list.rs"
+from = '''[23, 20, 16, 4974]..=[23, 20, 16, 5044]'''
+to = '''[23, 20, 16, 4973]..=[23, 20, 16, 5045]'''
+
+[[mutant]]
+name = "list: any vendor's driver hangs"
+file = "crates/viz/src/gpu_driver_bug_list.rs"
+from = '''        (INTEL, _, Some(version)) => {'''
+to = '''        (_, _, Some(version)) => {'''
+
+[[mutant]]
+name = "list: any vendor's is Broadwell"
+file = "crates/viz/src/gpu_driver_bug_list.rs"
+from = '''        (INTEL, 0x1600..='''
+to = '''        (_, 0x1600..='''
+
+[[mutant]]
+name = "d3d12: the list is asked for H.264"
+file = "crates/viz/src/d3d12_video_decoder.rs"
+from = '''        gpu_driver_bug_list::most_decoders(gpu, codec)'''
+to = '''        gpu_driver_bug_list::most_decoders(gpu, [codec, VideoCodec::H264][1])'''
+
+[[mutant]]
+name = "d3d12: there are decoders of VP9"
+file = "crates/viz/src/d3d12_video_decoder.rs"
+from = '''            VideoCodec::Vp9 => return Err("the GPU isn't given VP9".into()),'''
+to = '''            VideoCodec::Vp9 => media_ffmpeg::VideoCodec::Vp9,'''
+
+[[mutant]]
+name = "decoders: a place is one of H.264's"
+file = "crates/viz/src/video_decoders.rs"
+from = '''        let slot = all.admit(config.codec, config.size)?;'''
+to = '''        let slot = all.admit(VideoCodec::H264, config.size)?;'''
+
+[[mutant]]
+name = "test decoder: VP9 is decoded as H.264"
+file = "crates/viz/src/test_decoder.rs"
+from = '''        VideoCodec::Vp9 => media_ffmpeg::VideoCodec::Vp9,'''
+to = '''        VideoCodec::Vp9 => media_ffmpeg::VideoCodec::H264,'''
+
+[[mutant]]
+name = "renderer: every decoder is of H.264"
+file = "crates/renderer/src/video_decoder.rs"
+from = '''        let config = VideoDecoderConfig {
+            codec,'''
+to = '''        let config = VideoDecoderConfig {
+            codec: [codec, VideoCodec::H264][1],'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "--", "video_decoder::"]
+
+[[mutant]]
+name = "renderer: a <video> of H.264 is of VP9"
+file = "crates/renderer/src/video_decoder.rs"
+from = '''            media::VideoCodec::H264 => VideoCodec::H264,'''
+to = '''            media::VideoCodec::H264 => VideoCodec::Vp9,'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "--", "video_decoder::"]
+
+[[mutant]]
+name = "renderer: a <video> of VP9 is tried"
+file = "crates/renderer/src/video_decoder.rs"
+from = '''            media::VideoCodec::Vp9 => return None,'''
+to = '''            media::VideoCodec::Vp9 => VideoCodec::Vp9,'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "--", "video_decoder::"]

@@ -45,7 +45,7 @@ use protocol::frame_sink_channel::{self, TILE_REGION_LEN, VizChannel, to_gpu, to
 use protocol::gpu_channel::ToClient;
 use protocol::video_decoder::{
     DecodedPictureInfo, FromVideoDecoder, MAX_PACKETS_ON_THE_WAY, PictureSamples, ToVideoDecoder,
-    VideoDecoderClientMsg, VideoDecoderMsg,
+    VideoCodec, VideoDecoderClientMsg, VideoDecoderMsg,
 };
 use protocol::viz::{
     CompositorFrameSinkMsg, DecodedPictureId, FrameSinkId, Mailbox, SharedImageFormat, ToSink,
@@ -597,7 +597,8 @@ impl Renderer {
     }
 
     /// The renderer begins a video, or goes on with one, as `bytes` say: what
-    /// it does, with which, and with what.
+    /// it does, with which, and with what. What it does says of a video that begins
+    /// which format it is of.
     fn plays(&mut self, bytes: &[u8]) {
         let [does, which, rest @ ..] = bytes else {
             return;
@@ -609,7 +610,13 @@ impl Renderer {
             let wake = Arc::new(move || {
                 wake.send(()).ok();
             });
-            let decoder = self.video_decoders.create(PICTURE_INFO.size, rest, wake);
+            let codec = match does % 2 {
+                0 => VideoCodec::H264,
+                _ => VideoCodec::Vp9,
+            };
+            let decoder = self
+                .video_decoders
+                .create(codec, PICTURE_INFO.size, rest, wake);
             assert_eq!(decoder.is_some(), self.gpu.is_some());
             if let (Some(decoder), Some(gpu)) = (decoder, &mut self.gpu) {
                 gpu.hear_decoders();

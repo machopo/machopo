@@ -1,7 +1,7 @@
 # RFC 0268：Windows 的 VP9 硬體解碼
 
 - 開始日期：2026-12-25
-- 狀態：👍 已接受
+- 狀態：🚧 已排程：2026-12-25
 - 細節：`details.md`
 
 ## 摘要
@@ -50,13 +50,13 @@
 | --- | --- | --- |
 | `protocol` 的 `VideoDecoderConfig` | `avcC` 和大小 | 多一個格式：H.264 或 VP9。VP9 沒有 `extra_data` |
 | `renderer` 的 `GpuVideoDecoders` | VP9 一律不試 | 把格式放進 `Create` |
-| `viz` 的 `PictureDecoderFactory` | 照顯示卡回答能有幾個解碼器 | 照顯示卡和格式回答；這種格式會出錯的是 0 個 |
+| `viz` 的 `PictureDecoderFactory` | 照顯示卡回答能有幾個解碼器 | 照顯示卡和格式回答；這種格式會出錯的是 0 個。數的是全部格式的解碼器：舊的 Intel 兩個一起解會當掉，不管各是哪一種格式 |
 | `viz` 的 `D3d12VideoDecoders` | 寫死 H.264 | 照 `Create` 說的 |
 | `viz` 的 `gpu_driver_bug_list` | H.264 的 | 加 VP9 的（「擋哪些顯示卡和驅動」） |
 | `media_ffmpeg` 的 `D3d12VideoDecoder` | 換大小、奇數的大小都交給 FFmpeg | 換大小的 VP9 先擋下來，並且說得出是因為換了大小（「中途換大小」）；奇數的由 fork 加大（「奇數的寬高」） |
 | `viz` 的 `video_decoders` | 出錯就說 `Lost` | 因為換了大小時，建新的解碼器再送一次 |
 
-格式是 `protocol` 自己的 enum。一個平台的解碼器不會的格式，工廠回答不行，renderer 就用軟體，和現在「大小不行」走同一條路；所以多一種格式時，其他平台不用跟著改。
+格式是 `protocol` 自己的 enum。一個平台的解碼器不會的格式，工廠回答不行，renderer 就用軟體，和現在「大小不行」走同一條路；所以多一種格式時，其他平台只要說不收。
 
 ### 中途換大小
 
@@ -113,7 +113,7 @@ GPU process 裡讀網頁資料的 C 多約 2,800 行：VP9 的檔頭、機率表
 
 branch 是 `0268`。程式約 200 行，測試約 400 行【粗估】。
 
-1. **訊息說得出格式**：`Create` 帶格式；工廠和擋驅動的清單照格式回答。VP9 還是由 renderer 自己解，看得到的行為不變。這一段做完先 merge，RFC 0267 的第 3 段（macOS 的 VP9）接著用。
+1. **訊息說得出格式**：`Create` 帶格式；工廠和擋驅動的清單照格式回答。VP9 還是由 renderer 自己解，看得到的行為不變；被攻破的 renderer 送來的，`D3d12VideoDecoders` 也不收，到第 2 段擋得下換大小為止：在那之前，驅動會拿到大小對不上的參考畫面（「中途換大小」）。macOS 的 `VideoToolboxDecoders` 一樣先說不收，到 RFC 0267 的第 3 段。這一段做完先 merge，RFC 0267 的第 3 段（macOS 的 VP9）接著用。
 2. **接上 VP9**：fork 的 release（奇數的寬高）；中途換大小；renderer 開始送；測試的樣本；在顯示卡上比像素、量 CPU；收尾。
 
 ## 缺點

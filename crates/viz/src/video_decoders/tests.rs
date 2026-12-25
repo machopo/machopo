@@ -85,6 +85,8 @@ struct FakeDriver {
     goes_on: Receiver<()>,
     /// How many decoders it is good for at once.
     most: Arc<AtomicUsize>,
+    /// And if the next is of VP9.
+    most_with_vp9: Arc<AtomicUsize>,
     all: Arc<OnceLock<Weak<VideoDecoders>>>,
 }
 
@@ -106,8 +108,12 @@ const NONE_FOR_IT: &[u8] = &[1];
 const LOSES_THE_DEVICE: &[u8] = &[2];
 
 impl PictureDecoderFactory for FakeDriver {
-    fn most(&self, _: &wgpu::AdapterInfo) -> usize {
-        self.most.load(Ordering::SeqCst)
+    fn most(&self, _: &wgpu::AdapterInfo, codec: VideoCodec) -> usize {
+        let most = match codec {
+            VideoCodec::H264 => &self.most,
+            VideoCodec::Vp9 => &self.most_with_vp9,
+        };
+        most.load(Ordering::SeqCst)
     }
 
     fn create(
@@ -312,6 +318,8 @@ struct Process {
     goes_on: Sender<()>,
     /// How many decoders its driver is good for.
     most: Arc<AtomicUsize>,
+    /// And if the next is of VP9.
+    most_with_vp9: Arc<AtomicUsize>,
     // The device is the process's, and one of these tests loses it.
     _gpu: MutexGuard<'static, ()>,
 }
@@ -332,7 +340,7 @@ impl Process {
         let (waiting, waits) = bounded(PLENTY);
         let (go_on, goes_on) = bounded(PLENTY);
         let pictures = Arc::default();
-        let most = Arc::new(AtomicUsize::new(MOST_DECODERS));
+        let [most, most_with_vp9] = [(); 2].map(|()| Arc::new(AtomicUsize::new(MOST_DECODERS)));
         let of = Arc::new(OnceLock::new());
         let driver = FakeDriver {
             did: says.clone(),
@@ -340,6 +348,7 @@ impl Process {
             waits: waiting,
             goes_on,
             most: Arc::clone(&most),
+            most_with_vp9: Arc::clone(&most_with_vp9),
             all: Arc::clone(&of),
         };
         let mut all = VideoDecoders::new(Arc::clone(&images), Box::new(driver), move |decodes| {
@@ -356,6 +365,7 @@ impl Process {
             waits,
             goes_on: go_on,
             most,
+            most_with_vp9,
             _gpu: gpu,
         }
     }
@@ -495,7 +505,11 @@ impl Client {
 
     fn create_as(&mut self, decoder: u64, size: Size, extra_data: &[u8]) -> Result<(), PastRoom> {
         let extra_data = BoundedBigBuffer::try_copy_from_slice(extra_data).unwrap();
-        let config = VideoDecoderConfig { extra_data, size };
+        let config = VideoDecoderConfig {
+            codec: VideoCodec::H264,
+            extra_data,
+            size,
+        };
         self.send(decoder, VideoDecoderMsg::Create(config))
     }
 
@@ -505,7 +519,16 @@ impl Client {
 
     /// Whether there is a decoder of that number now, as there may be.
     fn creates(&mut self, decoder: u64) -> bool {
-        self.create(decoder);
+        self.creates_one_of(VideoCodec::H264, decoder)
+    }
+
+    fn creates_one_of(&mut self, codec: VideoCodec, decoder: u64) -> bool {
+        let config = VideoDecoderConfig {
+            codec,
+            extra_data: BoundedBigBuffer::default(),
+            size: SIZE,
+        };
+        self.tell(decoder, VideoDecoderMsg::Create(config));
         // It says that it can't before `received` returns.
         self.told.try_recv().is_err()
     }
@@ -1248,6 +1271,28 @@ fn a_driver_is_given_no_more_decoders_than_it_is_good_for() {
     client.tell(1, VideoDecoderMsg::Close);
     process.wait_until("it lets go", |process| process.decoders() == 0);
     assert!(client.creates(2));
+    drop(client);
+    process.wait_until_all_is_over();
+}
+
+/// It may be good for fewer if the next is of one codec and not of another: those that
+/// it has count, whichever they are of.
+#[test]
+fn a_driver_may_go_wrong_with_one_codec_alone() {
+    let process = Process::new();
+    let mut client = process.client(RENDERER);
+    process.most.store(2, Ordering::SeqCst);
+    process.most_with_vp9.store(0, Ordering::SeqCst);
+    assert!(!client.creates_one_of(VideoCodec::Vp9, 1));
+    assert!(client.creates(1));
+    process.most_with_vp9.store(1, Ordering::SeqCst);
+    assert!(!client.creates_one_of(VideoCodec::Vp9, 2));
+    assert!(client.creates(2));
+    drop(client);
+    process.wait_until_all_is_over();
+
+    let mut client = process.client(OTHER);
+    assert!(client.creates_one_of(VideoCodec::Vp9, 1));
     drop(client);
     process.wait_until_all_is_over();
 }

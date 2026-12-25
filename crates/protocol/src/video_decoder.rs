@@ -55,11 +55,23 @@ pub fn is_for_gpu(size: Size) -> bool {
     size.width >= MIN_SIZE.width && size.height >= MIN_SIZE.height && is_video_size(size)
 }
 
+/// What a track is compressed as (Chromium's `media.mojom.VideoCodec`, of which
+/// these are the ones that a GPU may decode here). Which of them a system's
+/// decoders are for, only the GPU process says: it has none for the others
+/// ([`VideoDecoderClientMsg::Lost`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub enum VideoCodec {
+    H264,
+    Vp9,
+}
+
 /// What a decoder has to know of a track before its first packet (Chromium's
 /// `media.mojom.VideoDecoderConfig`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct VideoDecoderConfig {
-    /// What the file has for the decoder: MP4's `avcC`, for H.264.
+    pub codec: VideoCodec,
+    /// What the file has for the decoder: MP4's `avcC`, for H.264. Nothing for
+    /// VP9, whose packets say all.
     pub extra_data: BoundedBigBuffer<MAX_EXTRA_DATA_BYTES>,
     /// Of a picture, in pixels, as the file says: those that are decoded may
     /// turn out to be of another.

@@ -22,7 +22,9 @@ use gfx::{Color, PointF, RectF, Size, SizeF};
 use ipc::TimeTicks;
 use protocol::LocalFrameToken;
 use protocol::renderer::CompositorMsg;
-use protocol::video_decoder::{DecodedPictureInfo, MAX_PICTURES_HELD, VideoDecoderConfig};
+use protocol::video_decoder::{
+    DecodedPictureInfo, MAX_PICTURES_HELD, VideoCodec, VideoDecoderConfig,
+};
 use protocol::viz::{
     ChildProcessId, CompositorFrameSinkSender, CopyOutputRequestId, DisplayMsg, FrameSinkClient,
     FrameSinkId, LocalSurfaceId, Mailbox, SharedImageLimits, VizHostMsg, VizInit, VizMsg,
@@ -393,7 +395,7 @@ struct GpuVideo {
 impl GpuVideo {
     /// `track`, which one of `decoders` begins to decode.
     fn new(decoders: &Decoders, track: Track) -> Self {
-        let (decoder, woken) = decoders.create(track.size, track.extra_data);
+        let (decoder, woken) = decoders.create(track.codec, track.size, track.extra_data);
         Self {
             decoder,
             track,
@@ -817,6 +819,7 @@ fn bench_video() {
     if measured.on_gpu {
         let decoders = decoders.insert(Decoders::new(&images, AllGray));
         let track = Track {
+            codec: VideoCodec::H264,
             size,
             extra_data: &[],
             packets: vec![&[0]],

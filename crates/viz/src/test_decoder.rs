@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use gfx::{Rect, Size};
-use media_ffmpeg::{VideoCodec, VideoDecoder, VideoFrame, VideoLimits};
-use protocol::video_decoder::{DecodedPictureInfo, VideoDecoderConfig};
+use media_ffmpeg::{VideoDecoder, VideoFrame, VideoLimits};
+use protocol::video_decoder::{DecodedPictureInfo, VideoCodec, VideoDecoderConfig};
 use protocol::viz::{MAX_TEXTURE_SIZE, MAX_VIDEO_PIXELS, chroma_size};
 
 use crate::decoded_pictures::{DecodedPicture, DecodedPlanes, DecodingDevice};
@@ -211,7 +211,14 @@ fn together(device: &DecodingDevice, size: Size) -> Result<Textures, CantDecode>
     })
 }
 
-/// Makes decoders of H.264 that work on the CPU.
+fn ffmpeg_codec(codec: VideoCodec) -> media_ffmpeg::VideoCodec {
+    match codec {
+        VideoCodec::H264 => media_ffmpeg::VideoCodec::H264,
+        VideoCodec::Vp9 => media_ffmpeg::VideoCodec::Vp9,
+    }
+}
+
+/// Makes decoders that work on the CPU.
 #[derive(Clone)]
 pub struct SoftwareDecoders {
     textures: PictureTextures,
@@ -244,7 +251,8 @@ impl PictureDecoderFactory for SoftwareDecoders {
             max_side: MAX_TEXTURE_SIZE,
             max_pixels: MAX_VIDEO_PIXELS,
         };
-        let decoder = VideoDecoder::new(VideoCodec::H264, &config.extra_data, limits, 1)?;
+        let codec = ffmpeg_codec(config.codec);
+        let decoder = VideoDecoder::new(codec, &config.extra_data, limits, 1)?;
         Ok(Box::new(SoftwareDecoder {
             decoder,
             device,
@@ -321,8 +329,9 @@ fn samples_of(frame: &VideoFrame, coded_size: Size) -> Option<(Vec<u8>, Vec<u8>)
     Some((y, uv))
 }
 
-/// A track of H.264, out of its file.
+/// A track, out of its file.
 pub struct Track {
+    pub codec: VideoCodec,
     pub size: Size,
     /// What the file has for the decoder.
     pub extra_data: &'static [u8],
@@ -385,7 +394,12 @@ impl Track {
             let bytes = take(4)?.first_chunk()?;
             usize::try_from(u32::from_le_bytes(*bytes)).ok()
         };
-        let [_codec, _rate, _channels] = [number()?, number()?, number()?];
+        let codec = match number()? {
+            0 => VideoCodec::H264,
+            1 => VideoCodec::Vp9,
+            _ => return None,
+        };
+        let [_rate, _channels] = [number()?, number()?];
         let [extra_data, packets] = [number()?, number()?];
         let extra_data = take(extra_data)?;
         let packet = |_| {
@@ -394,6 +408,7 @@ impl Track {
         };
         let packets = (0..packets).map(packet).collect::<Option<_>>()?;
         Some(Self {
+            codec,
             size,
             extra_data,
             packets,
@@ -403,8 +418,8 @@ impl Track {
 
 #[cfg(test)]
 impl Track {
-    /// All of `tracks` as one, as large as the largest: it starts as the first of them
-    /// and goes on as the others, as the first packet of each says.
+    /// All of `tracks`, which are of H.264, as one, as large as the largest: it starts
+    /// as the first of them and goes on as the others, as the first packet of each says.
     pub(crate) fn joined(tracks: &[Self]) -> Self {
         use media_base::h264::ParameterSets;
         let mut size = Size::default();
@@ -424,6 +439,7 @@ impl Track {
             packets.extend(&track.packets[1..]);
         }
         Self {
+            codec: VideoCodec::H264,
             size,
             extra_data: tracks[0].extra_data,
             packets,
@@ -438,7 +454,8 @@ impl Track {
             max_side: MAX_TEXTURE_SIZE,
             max_pixels: MAX_VIDEO_PIXELS,
         };
-        let mut decoder = VideoDecoder::new(VideoCodec::H264, self.extra_data, limits, 1).unwrap();
+        let codec = ffmpeg_codec(self.codec);
+        let mut decoder = VideoDecoder::new(codec, self.extra_data, limits, 1).unwrap();
         let mut times = vec![None; self.packets.len()];
         let mut shown = (0..).map(Duration::from_millis);
         let mut take = |decoder: &mut VideoDecoder| {
@@ -453,5 +470,46 @@ impl Track {
         decoder.finish();
         take(&mut decoder);
         times
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wgpu_renderer::drawing_tests::gpu;
+    use crate::{GpuSharedImages, WgpuRenderer};
+
+    /// Each track is decoded as what its file says that it is.
+    #[test]
+    fn tracks_of_either_codec_are_decoded() {
+        let _gpu = gpu();
+        let images = GpuSharedImages::new();
+        let _renderer = WgpuRenderer::offscreen(Size::new(4, 4), Arc::clone(&images)).unwrap();
+        let vp9 = include_bytes!("../../media_ffmpeg/tests/samples/vp9.packets");
+        let vp9 = Track::read(Size::new(177, 145), vp9).unwrap();
+        assert_eq!(
+            [vp9.codec, grays().codec],
+            [VideoCodec::Vp9, VideoCodec::H264]
+        );
+        for track in [vp9, grays()] {
+            let config = VideoDecoderConfig {
+                codec: track.codec,
+                extra_data: protocol::BoundedBigBuffer::try_copy_from_slice(track.extra_data)
+                    .unwrap(),
+                size: track.size,
+            };
+            let decoders = SoftwareDecoders::new(PictureTextures::Apart);
+            let device = images.decoding_device().unwrap();
+            let mut decoder = decoders.create(device, &config).unwrap();
+            let mut pictures = 0;
+            for packet in &track.packets {
+                decoder.send(packet, Some(Duration::ZERO)).unwrap();
+                while let Some(picture) = decoder.receive().unwrap() {
+                    assert_eq!(picture.wait().unwrap().info.size, track.size);
+                    pictures += 1;
+                }
+            }
+            assert_eq!(pictures, 24);
+        }
     }
 }

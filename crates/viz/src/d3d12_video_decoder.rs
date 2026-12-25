@@ -6,8 +6,8 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use gfx::{Rect, Size};
-use media_ffmpeg::{D3d12VideoDecoder, UnfinishedVideoFrame, VideoCodec, VideoLimits};
-use protocol::video_decoder::{DecodedPictureInfo, VideoDecoderConfig, is_for_gpu};
+use media_ffmpeg::{D3d12VideoDecoder, UnfinishedVideoFrame, VideoLimits};
+use protocol::video_decoder::{DecodedPictureInfo, VideoCodec, VideoDecoderConfig, is_for_gpu};
 use protocol::viz::{MAX_TEXTURE_SIZE, MAX_VIDEO_PIXELS};
 use viz_platform::windows::{d3d12_device, nv12_texture};
 
@@ -29,8 +29,8 @@ pub struct D3d12VideoDecoders {
 }
 
 impl PictureDecoderFactory for D3d12VideoDecoders {
-    fn most(&self, gpu: &wgpu::AdapterInfo) -> usize {
-        gpu_driver_bug_list::most_decoders(gpu)
+    fn most(&self, gpu: &wgpu::AdapterInfo, codec: VideoCodec) -> usize {
+        gpu_driver_bug_list::most_decoders(gpu, codec)
     }
 
     fn create(
@@ -38,6 +38,13 @@ impl PictureDecoderFactory for D3d12VideoDecoders {
         device: DecodingDevice,
         config: &VideoDecoderConfig,
     ) -> Result<Box<dyn PictureDecoder>, CantDecode> {
+        let codec = match config.codec {
+            VideoCodec::H264 => media_ffmpeg::VideoCodec::H264,
+            // A picture of VP9 may be made from ones of another size. FFmpeg has
+            // the driver make it from what they aren't, and says nothing: the
+            // driver is given none before that is kept from it.
+            VideoCodec::Vp9 => return Err("the GPU isn't given VP9".into()),
+        };
         // What would draw none of its pictures.
         if !device
             .device()
@@ -53,7 +60,7 @@ impl PictureDecoderFactory for D3d12VideoDecoders {
         let raw_device = d3d12_device(device.device())?;
         let making = self.making.lock().unwrap_or_else(PoisonError::into_inner);
         let decoder = D3d12VideoDecoder::new(
-            VideoCodec::H264,
+            codec,
             &config.extra_data,
             &raw_device,
             limits,
@@ -139,6 +146,34 @@ mod tests {
     use crate::wgpu_renderer::drawing_tests::gpu;
     use crate::{GpuSharedImages, WgpuRenderer};
 
+    /// A driver that goes wrong with one codec alone is known to: Broadwell's, here.
+    #[test]
+    fn a_driver_is_asked_for_what_it_is_good_at() {
+        let mut gpu = wgpu::AdapterInfo::new(wgpu::DeviceType::Other, wgpu::Backend::Dx12);
+        (gpu.vendor, gpu.device) = (0x8086, 0x1616);
+        let decoders = D3d12VideoDecoders::default();
+        assert_eq!(decoders.most(&gpu, VideoCodec::Vp9), 0);
+        assert_eq!(decoders.most(&gpu, VideoCodec::H264), MOST_DECODERS);
+    }
+
+    /// The GPU is given no VP9, whatever a renderer says.
+    #[test]
+    fn there_are_no_decoders_of_vp9() {
+        let _gpu = gpu();
+        let size = Size::new(640, 360);
+        let images = GpuSharedImages::new();
+        let _renderer = WgpuRenderer::offscreen(size, Arc::clone(&images)).unwrap();
+        let config = VideoDecoderConfig {
+            codec: VideoCodec::Vp9,
+            extra_data: BoundedBigBuffer::default(),
+            size,
+        };
+        let device = images.decoding_device().unwrap();
+        let made = D3d12VideoDecoders::default().create(device, &config);
+        let why = made.err().expect("none").to_string();
+        assert_eq!(why, "the GPU isn't given VP9");
+    }
+
     /// Videos that begin at the same moment are all decoded by the GPU, or none
     /// is, where it decodes none. Nothing is decoded here.
     #[test]
@@ -149,6 +184,7 @@ mod tests {
         let _renderer = WgpuRenderer::offscreen(size, Arc::clone(&images)).unwrap();
         let device = images.decoding_device().unwrap();
         let config = VideoDecoderConfig {
+            codec: VideoCodec::H264,
             extra_data: BoundedBigBuffer::try_copy_from_slice(&[]).unwrap(),
             size,
         };

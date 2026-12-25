@@ -18,7 +18,7 @@ use ipc::platform::{Channel, Child};
 use protocol::BoundedVec;
 use protocol::control_channel::{config, to_renderer};
 use protocol::frame_sink_channel::{FromBrowser, VizChannel};
-use protocol::video_decoder::DecodedPictureInfo;
+use protocol::video_decoder::{DecodedPictureInfo, VideoCodec};
 use protocol::viz::{
     ChildProcessId, CompositorFrameSinkMsg, CompositorFrameSinkSender, FrameSinkClient,
     LocalSurfaceId, Mailbox, Material, SinkGrant, VideoFrame, VideoStreamId, VizHostMsg, VizMsg,
@@ -179,7 +179,7 @@ pub(crate) fn measures() -> ! {
     ] {
         let (wakes, woken) = unbounded();
         let wake = Arc::new(move || wakes.send(()).unwrap_or_default());
-        let decoder = video_decoders.create(size, &[], wake);
+        let decoder = video_decoders.create(VideoCodec::H264, size, &[], wake);
         let mut decoder = decoder.expect("one to try");
         for every in [Duration::ZERO, Duration::from_millis(16)] {
             let mut took: Vec<Duration> = (0..TIMES)
@@ -244,7 +244,8 @@ impl Player {
         let wake = move || {
             wakes.send(()).ok();
         };
-        let decoder = video_decoders.create(track.size, track.extra_data, Arc::new(wake));
+        let wake = Arc::new(wake);
+        let decoder = video_decoders.create(track.codec, track.size, track.extra_data, wake);
         Self {
             decoder: decoder.expect("one to try"),
             track,
