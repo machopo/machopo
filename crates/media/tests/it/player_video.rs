@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 use gfx::Size;
 use ipc::TimeTicks;
 use media::{
-    AudioEvent, DataSource, Error, Jumps, MediaThreads, Player, PlayerEvent, Preload, ReadError,
-    Ready, Received, Rendered, Sent, Tracks, VideoConfig, VideoDecoder, VideoDecoderError,
-    VideoDecoderFactory, VideoInfo, VideoPacket, VideoPixels, VideoRotation, Wake,
+    AudioEvent, ChunkDemuxer, DataSource, Error, Jumps, MediaThreads, Player, PlayerEvent, Preload,
+    ReadError, Ready, Received, Rendered, Sent, Tracks, VideoConfig, VideoDecoder,
+    VideoDecoderError, VideoDecoderFactory, VideoInfo, VideoPacket, VideoPixels, VideoRotation,
+    Wake,
 };
 use protocol::audio::StopReason;
 
@@ -61,7 +62,7 @@ pub(crate) struct Parts {
 }
 
 impl Parts {
-    fn of(bytes: Vec<u8>, decoders: Decoders) -> Self {
+    pub(crate) fn of(bytes: Vec<u8>, decoders: Decoders) -> Self {
         Self {
             source: Slow::whole(bytes),
             decoders,
@@ -76,16 +77,25 @@ impl Parts {
     }
 
     pub(crate) fn plays(self, times: Vec<Duration>, rate: u32) -> Cinema {
+        self.plays_from(None, times, rate)
+    }
+
+    /// The same, of what a page gives, if there are such `chunks`.
+    pub(crate) fn plays_from(
+        self,
+        chunks: Option<ChunkDemuxer>,
+        times: Vec<Duration>,
+        rate: u32,
+    ) -> Cinema {
         let speaker = Speaker::new();
         let (client, told) = client();
-        let player = Player::new(
-            self.source,
-            Arc::new(Sinks(speaker.clone())),
-            Some(self.screen.output(self.decoders)),
-            &self.threads,
-            self.preload,
-            client,
-        );
+        let sinks = Arc::new(Sinks(speaker.clone()));
+        let video = Some(self.screen.output(self.decoders));
+        let (threads, preload) = (&self.threads, self.preload);
+        let player = match chunks {
+            None => Player::new(self.source, sinks, video, threads, preload, client),
+            Some(chunks) => Player::of_chunks(chunks, sinks, video, threads, client),
+        };
         Cinema {
             player,
             speaker,
@@ -1748,8 +1758,8 @@ fn dropped_it_leaves_nothing() {
 
 /// What the sound's process does of itself, with the last sink that was made.
 #[derive(Default)]
-struct Device {
-    is_open: bool,
+pub(crate) struct Device {
+    pub(crate) is_open: bool,
     flushes: u32,
     given: u64,
     is_to_pause: bool,
@@ -1777,10 +1787,11 @@ impl Device {
     }
 
     /// Plays on for so many frames, if it can.
-    fn play(&mut self, speaker: &Speaker, frames: u32) {
+    /// Returns what that is.
+    pub(crate) fn play(&mut self, speaker: &Speaker, frames: u32) -> Vec<i32> {
         self.hear(speaker);
         if !self.is_open {
-            return;
+            return Vec::new();
         }
         let (rendered, samples) = speaker.ask(self.flushes, frames);
         self.given += samples.len() as u64;
@@ -1798,6 +1809,7 @@ impl Device {
         if let Some(reason) = reason {
             speaker.tell(stopped(self.flushes, self.given, reason));
         }
+        samples
     }
 }
 
@@ -1829,7 +1841,7 @@ fn it_comes_through_anything() {
                 10 if device.is_open => speaker.tell(AudioEvent::NoRoom),
                 11 if device.is_open => speaker.tell(AudioEvent::Room),
                 12 => std::thread::sleep(Duration::from_micros(random.below(3_000) as u64)),
-                _ => device.play(speaker, random.below(20_000) as u32),
+                _ => drop(device.play(speaker, random.below(20_000) as u32)),
             }
         }
 

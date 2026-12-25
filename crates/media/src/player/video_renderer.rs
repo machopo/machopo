@@ -525,7 +525,7 @@ impl Shared {
                 }
                 Step::Reset => {
                     if let Some(video) = &mut state.video {
-                        video.pictures.was_reset();
+                        video.pictures.resets_decoder();
                     }
                     drop(state);
                     worker.reset();

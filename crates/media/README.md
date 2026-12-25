@@ -11,7 +11,7 @@ player.play();
 player.position(TimeTicks::now());                         // 秒，照喇叭實際放出來的
 player.seek(12.5);                                         // 從那裡接著播
 player.reach();                                            // 從哪裡到哪裡可以跳，和讀到哪裡
-player.loaded();                                           // 檔案可能全部來了：不知道多長的，再看一次
+player.loaded();                                           // 又來了一些：檔案可能全部來了，不知道多長的再看一次；網頁給的就接著讀
 player.set_loop(true);                                     // 到了結尾接著播開頭，中間沒有空隙
 player.set_playback_rate(1.5, true);                       // 從現在起快一半，音調不變
 player.picture(TimeTicks::now());                          // 現在這一張、它在檔案的什麼時間、照時鐘什麼時候出現：給 script
@@ -52,6 +52,35 @@ download.end(complete);                                    // 回應結束了：
 - **斷掉了就從那裡再要**，每次至少要多來一個位元組，不然就是 `ReadError::Network`。不知道檔案多長的不能再要。
 - **留著的**（`file_cache`）：25 MiB 以下的整個留著，合計最多 `MAX_KEPT`；更長的、或合計滿了之後才來的，留每個位置前後各這麼多（和先下載的一樣多），離得最遠的先丟。一塊 64 KiB，每塊從頭開始留。
 - **`client` 在鎖裡面被叫**，不能回頭呼叫 `Download`，排一個 task 就好。
+
+## 播網頁一段一段給的：`ChunkDemuxer`
+
+```rust
+let chunks = ChunkDemuxer::new();                          // 一個 `MediaSource` 一份，clone 出來的是同一個
+let player = Player::of_chunks(chunks.clone(), sinks, video, &threads, client);
+let mut buffer = chunks.add("video/mp4", "avc1.4d401e, mp4a.40.2")?; // 一個 `SourceBuffer`；丟掉就是拿走它的軌
+buffer.push(data);                                         // 只是交進去，切在哪裡都可以
+while buffer.parse()? {                                    // 一次拆約 1 MB（不到 1 ms），還有就回 `true`
+    player.loaded();                                       // 每拆完一次都要說
+}
+buffer.remove(0.0, 10.0);                                  // 秒
+chunks.end_of_stream();                                    // 沒有了：player 播到底就結束
+player.loaded();
+chunks.reopen();                                           // 又有了；接著給，再說一次 `loaded`
+```
+
+網頁那一邊（`MediaSource`、事件、`readyState`）不在這裡，這裡是資料：拆開（`mp4_stream_parser`）、算時間（`frame_processor`）、一條軌一份地排好（`source_buffer_stream`），`TrackReader` 像讀檔案一樣讀它。
+
+- **player 不等它**：讀檔案時 `DataSource::read` 停在那裡等，這裡是「還沒有」（`Read::NotYet`），`Media` thread 就收掉，不佔著。所以有新的東西、說結束了、又打開了、少了一個 `SourceBufferState`，都要叫 `player.loaded()`，不叫就不會接著播。
+- **一把鎖**：頁面的 thread 放進去一張、player 拿走一包，各拿著它幾微秒；拆位元組時不拿著。
+- **每一個都說了自己有什麼（init segment）之後才知道要播什麼**，那之後不能再加（`AddError::TooMany`）。聲音和影像各用第一個有的。有什麼要和 `add` 時的 `codecs` 說的一樣；之後再來的 init segment 要和第一個一樣，不一樣的是錯誤。
+- **中間有缺口時停在那裡**，不補靜音（跟在後面不到兩張遠的不算缺口），有了再接著播。兩條軌裡有一條還缺，另一條也只播到那裡。
+- **拿走了一個 `SourceBufferState`**，剩下的那一條照播：沒有聲音的補靜音，沒有影像的留在最後一張。
+- **播到底之後**又打開（`reopen`）、後面又有了，就從底接著播，不用重新開始；還沒播到底時也一樣。
+- **跳到還沒有的地方**可以，等那裡有了才說 `Ready`。
+- **player 不說多長**（`PlayerEvent::Duration`，`Metadata` 裡也是 `None`）：那是網頁決定的（`ChunkDemuxer::set_duration`）。循環時也不自己接回開頭（網頁可能把開頭拿掉了），照樣說 `Ended`，由用的人跳回去。
+- **蓋掉正在播的**：從新的那些的下一張 key frame 接，之前播過的只解不顯示。
+- **出錯之後**先 `reset()` 才能再給；那之前拆好的留著。
 
 ## 只拆和解
 
@@ -187,6 +216,8 @@ decoder.finish();                                          // 沒有下一包了
 
 在 `mime`，和 Chromium 的 `media::MimeUtil` 一樣。H.264 的 `codecs` 寫著 profile、限制和 level（`avc1.640028`），由 `h264::can_play` 看：Chrome 解得了的裡面，10 bit、4:2:2、4:4:4 的這裡解不了，回答空字串。VP9 的寫著 profile、level 和位元數（`vp09.00.10.08`），由 `vp9::can_play` 看，只有 profile 0 播得了；`vp9` 這種舊的寫法只有 `video/webm` 認得。VP8 和 AV1 是空字串。加一種格式時，`Cargo.toml` 的 `symphonia` 的 feature、`AudioCodec`、這張表和測試一起改。
 
+`mime::can_be_pushed` 是一段一段給時的（`MediaSource.isTypeSupported()`）：一定要說 `codecs`，每一個都要播得了；現在只有 MP4。MP4 裡的 MP3 收，Chromium 不收：瀏覽器不收 `audio/mpeg` 時，hls.js 就是這樣包的。
+
 ## 測試
 
-`cargo test -p media`。測試用的 MP3、FLAC、Ogg 和 `ffmpeg` 解出來的樣子在 `tests/data/`（怎麼做的見那裡的 README）；WAV（`wav.rs`）和 FLAC（`flac.rs`）由測試自己組，Ogg 的頁由測試拆開再組（`ogg.rs`）。`broken.rs` 把檔案剪短、改掉幾個位元組，確認不會 panic 也不會卡住，拖曳也是；也在每一次讀的時候打斷它，看之後跳到別的地方對不對。`mp3_frames.rs` 自己做出每一種版本、位元率、聲道的 frame，逐個 packet 和 Symphonia 從頭拆的比；`mp3_seek.rs` 看拖曳之後的聲音和從頭解的是不是一樣，估的差多少。`opus.rs` 是 Opus：開頭不播的有多少種、解碼器留著的。`mp4.rs`、`mp4_forms.rs`、`mp4_fragments.rs` 自己組 MP4（裡面多半是每個 sample 是自己編號的 FLAC）：目錄在前或在後、edit list、同一件事的各種寫法、分段的；`mp4_pictures.rs` 是有影像的：兩條軌放得多開、一段幾張、哪幾張顯示多久、怎麼轉、多長、跳到哪裡，和 `ffmpeg` 做的 `pictures.mp4`；`webm_pictures.rs` 是 WebM 的，自己組；`broken_pictures.rs` 把兩種有影像的檔案剪短、改掉、讀到一半打斷；`aac.rs` 是 AAC 的三種，用 `media_ffmpeg` 的樣本和 `tests/data/` 的 `.m4a`；`adts.rs` 是 `.aac`。`webm.rs` 把 Ogg 裡的那幾包裝進自己組的 WebM，解出來的要和 Ogg 的一樣：索引在前、在後、沒有，說不說長度，一個 block 有幾包，時間跳動的。`video_decoder.rs` 是影像的解碼器：畫面的內容、順序、時間、大小和色彩，清空，中途換大小，壞掉的。前五個測試也跑在一個行為像硬體的假解碼器上（`hardware.rs`：自己的 thread、晚一點才回、在路上的包和給人拿著的畫面都有上限、隨時可能不行了）；灰色的 H.264 由測試自己寫（`h264.rs`），大小、像素的形狀和色彩隨它說。`player.rs` 用測試自己的喇叭和檔案（`speaker.rs`）：檔案的每個 sample 是它的編號，所以看拿到的聲音就知道是從哪裡來的；什麼時候聽得到由測試說，不用真的等。`player_video.rs` 是有影像的 player：測試的螢幕（`screen.rs`）照被告訴的時間換畫面，看每一刻看到的是不是那時聽到的那一張；檔案和喇叭由測試做，解碼器是 FFmpeg 或假的硬體；最後一個測試用固定的亂數做各種動作、弄丟解碼器和螢幕，看之後還對不對、有沒有東西沒放掉。`player_seek.rs` 是 player 的跳，`player_loop.rs` 是循環，`player_rate.rs` 是別的速度時什麼時候聽到哪裡（改出來的聲音好不好由 `audio_renderer_algorithm` 自己的測試量：純音的音調和雜音、換速度時有沒有跳、時間對不對）。`download.rs` 由測試當伺服器：給不給一段、什麼時候斷、從哪裡開始給都由它說；`a_file_that_is_read_anywhere` 用固定的亂數讀任何地方，看讀到的對不對、會不會等不到。
+`cargo test -p media`。測試用的 MP3、FLAC、Ogg 和 `ffmpeg` 解出來的樣子在 `tests/data/`（怎麼做的見那裡的 README）；WAV（`wav.rs`）和 FLAC（`flac.rs`）由測試自己組，Ogg 的頁由測試拆開再組（`ogg.rs`）。`broken.rs` 把檔案剪短、改掉幾個位元組，確認不會 panic 也不會卡住，拖曳也是；也在每一次讀的時候打斷它，看之後跳到別的地方對不對。`mp3_frames.rs` 自己做出每一種版本、位元率、聲道的 frame，逐個 packet 和 Symphonia 從頭拆的比；`mp3_seek.rs` 看拖曳之後的聲音和從頭解的是不是一樣，估的差多少。`opus.rs` 是 Opus：開頭不播的有多少種、解碼器留著的。`mp4.rs`、`mp4_forms.rs`、`mp4_fragments.rs` 自己組 MP4（裡面多半是每個 sample 是自己編號的 FLAC）：目錄在前或在後、edit list、同一件事的各種寫法、分段的；`mp4_pictures.rs` 是有影像的：兩條軌放得多開、一段幾張、哪幾張顯示多久、怎麼轉、多長、跳到哪裡，和 `ffmpeg` 做的 `pictures.mp4`；`webm_pictures.rs` 是 WebM 的，自己組；`broken_pictures.rs` 把兩種有影像的檔案剪短、改掉、讀到一半打斷；`aac.rs` 是 AAC 的三種，用 `media_ffmpeg` 的樣本和 `tests/data/` 的 `.m4a`；`adts.rs` 是 `.aac`。`webm.rs` 把 Ogg 裡的那幾包裝進自己組的 WebM，解出來的要和 Ogg 的一樣：索引在前、在後、沒有，說不說長度，一個 block 有幾包，時間跳動的。`video_decoder.rs` 是影像的解碼器：畫面的內容、順序、時間、大小和色彩，清空，中途換大小，壞掉的。前五個測試也跑在一個行為像硬體的假解碼器上（`hardware.rs`：自己的 thread、晚一點才回、在路上的包和給人拿著的畫面都有上限、隨時可能不行了）；灰色的 H.264 由測試自己寫（`h264.rs`），大小、像素的形狀和色彩隨它說。`player.rs` 用測試自己的喇叭和檔案（`speaker.rs`）：檔案的每個 sample 是它的編號，所以看拿到的聲音就知道是從哪裡來的；什麼時候聽得到由測試說，不用真的等。`player_video.rs` 是有影像的 player：測試的螢幕（`screen.rs`）照被告訴的時間換畫面，看每一刻看到的是不是那時聽到的那一張；檔案和喇叭由測試做，解碼器是 FFmpeg 或假的硬體；最後一個測試用固定的亂數做各種動作、弄丟解碼器和螢幕，看之後還對不對、有沒有東西沒放掉。`player_seek.rs` 是 player 的跳，`player_loop.rs` 是循環，`player_rate.rs` 是別的速度時什麼時候聽到哪裡（改出來的聲音好不好由 `audio_renderer_algorithm` 自己的測試量：純音的音調和雜音、換速度時有沒有跳、時間對不對）。`chunks.rs` 是播網頁一段一段給的：缺口、拿走一個、結束了又打開、跳到還沒有的地方；最後一個測試用固定的亂數做網頁會做的各種事，看聽到的每一個 frame 對不對、會不會卡住。`download.rs` 由測試當伺服器：給不給一段、什麼時候斷、從哪裡開始給都由它說；`a_file_that_is_read_anywhere` 用固定的亂數讀任何地方，看讀到的對不對、會不會等不到。

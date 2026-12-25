@@ -355,8 +355,13 @@ impl VideoRendererAlgorithm {
         self.needs_reset
     }
 
-    /// The decoder was reset.
-    pub(crate) fn was_reset(&mut self) {
+    /// The decoder is reset: it starts with a key.
+    pub(crate) fn resets_decoder(&mut self) {
+        let next = self.packets.front();
+        if !self.needs_reset && next.is_some_and(|next| !next.is_key) {
+            // It was told that there are no more, but there are, which need what it had.
+            self.lost();
+        }
         self.needs_reset = false;
     }
 
@@ -976,7 +981,7 @@ mod tests {
         pictures.advance(at(9), true);
         assert!(pictures.needs_reset());
         assert_eq!(seen(&pictures), [1]);
-        pictures.was_reset();
+        pictures.resets_decoder();
         assert!(!pictures.needs_reset());
         // It is late.
         assert_eq!(sent(&mut pictures, 3, at(9)), [9, 13, 11]);
@@ -989,10 +994,45 @@ mod tests {
         pictures.advance(at(20), false);
         assert_eq!(sent(&mut pictures, 2, at(20)), [18, 22]);
         // It is at that one already.
-        pictures.was_reset();
+        pictures.resets_decoder();
         pictures.advance(at(26), false);
         assert!(!pictures.needs_reset());
         assert_eq!(sent(&mut pictures, 2, at(26)), [20, 26]);
+    }
+
+    /// A page may give more after it has said that there is none: the decoder was told so,
+    /// and starts anew.
+    #[test]
+    fn after_the_last_one_there_may_be_others_that_need_it() {
+        let mut pictures = groups(1);
+        sent(&mut pictures, 9, at(0));
+        come(&mut pictures, 0..9);
+        pictures.drained();
+        pictures.advance(at(8), true);
+        assert_eq!(seen(&pictures), [8]);
+        for (kind, number) in [(LAST, 9), (NEEDED, 10)] {
+            pictures.push(packet(kind, number));
+        }
+        pictures.resets_decoder();
+        assert!(!pictures.needs_reset());
+        // The one that no other is made from isn't seen again.
+        let all = [0, 4, 2, 1, 3, 8, 6, 5, 7, 9, 10];
+        assert_eq!(sent(&mut pictures, 99, at(8)), all);
+        come(&mut pictures, 0..11);
+        assert_eq!(seen(&pictures), [8, 9, 10]);
+
+        // One that needs none of them is all it gets.
+        pictures.drained();
+        for (kind, number) in [(KEY, 11), (NEEDED, 12)] {
+            pictures.push(packet(kind, number));
+        }
+        pictures.resets_decoder();
+        assert_eq!(sent(&mut pictures, 99, at(10)), [11, 12]);
+        // Nor is there anything to go back to if there is no other.
+        come(&mut pictures, [11, 12]);
+        pictures.drained();
+        pictures.resets_decoder();
+        assert!(sent(&mut pictures, 99, at(12)).is_empty());
     }
 
     /// Those that are seen before where it was sent, if no other is made from them.
@@ -1385,7 +1425,7 @@ mod tests {
         assert_eq!(seen(&pictures), [10, 11, 12]);
         pictures.gpu_was_lost();
         assert!(!pictures.is_found() && pictures.needs_reset());
-        pictures.was_reset();
+        pictures.resets_decoder();
         assert_eq!(sent(&mut pictures, 4, at(10)), [9, 13, 11, 10]);
         come(&mut pictures, [9, 10]);
         pictures.advance(at(10), false);

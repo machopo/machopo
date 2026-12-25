@@ -39,6 +39,10 @@ pub(crate) struct SourceBufferStream {
     apart: i64,
     /// How long before the first one of its group a frame is played at most.
     before_key: i64,
+    /// How much later than it is decoded any frame is played at least.
+    least_offset: i64,
+    /// Nothing more is to come after the last there is.
+    is_ended: bool,
     /// See [`buffered`](Self::buffered); none if something has changed since: a page
     /// asks far more often than it appends.
     ranges: Option<Vec<(i64, i64)>>,
@@ -71,6 +75,8 @@ struct Cursor {
     preroll: i64,
     /// When the last is played of what was read since it was sent somewhere.
     read_to: Option<i64>,
+    /// Until when that is played; or where it was sent, if that is later.
+    end: i64,
     /// What isn't later than this was read before what it was in was replaced.
     seen_to: Option<i64>,
 }
@@ -81,6 +87,17 @@ struct Next {
     key: i64,
     read: usize,
     seen_to: Option<i64>,
+}
+
+/// What there is of a track after what was read of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ahead {
+    /// Something, none of which is played before that.
+    From(i64),
+    /// Nothing yet: what was read is played until then.
+    NotYet(i64),
+    /// Nothing, nor is there to be any.
+    Over,
 }
 
 /// What comes next of a track.
@@ -123,6 +140,8 @@ impl SourceBufferStream {
             last_dts: None,
             apart: LEAST_APART,
             before_key: 0,
+            least_offset: i64::MAX,
+            is_ended: false,
             ranges: None,
             cursor: Cursor::default(),
         }
@@ -138,6 +157,8 @@ impl SourceBufferStream {
         let since = last_dts.filter(|_| end.is_some()).unwrap_or(frame.dts);
         let since = frame.dts.saturating_sub(since);
         self.apart = self.apart.max(frame.duration).max(since);
+        let offset = frame.pts.saturating_sub(frame.dts);
+        self.least_offset = self.least_offset.min(offset);
 
         // What is between them was to be replaced, too.
         let from = end.map_or(frame.pts, |end| end.min(frame.pts));
@@ -287,6 +308,7 @@ impl SourceBufferStream {
         self.cursor = Cursor {
             time,
             preroll,
+            end: time,
             ..Cursor::default()
         };
     }
@@ -299,23 +321,39 @@ impl SourceBufferStream {
         cursor.at = Some((next.key, next.read.saturating_add(1)));
         cursor.time = cursor.time.max(frame.pts);
         cursor.read_to = cursor.read_to.max(Some(frame.pts));
+        cursor.end = cursor.end.max(shown_end(&frame));
         cursor.seen_to = next.seen_to;
         let is_seen = next.seen_to.is_some_and(|to| frame.pts <= to);
         Some(ReadFrame { frame, is_seen })
     }
 
-    /// The one that [`read`](Self::read) is about to give.
-    pub(crate) fn peek(&self) -> Option<&CodedFrame> {
-        let next = self.next()?;
-        self.groups.get(&next.key)?.frames.get(next.read)
+    /// Whether nothing more is to come after the last there is: that goes on for ever
+    /// then.
+    pub(crate) fn set_ended(&mut self, is_ended: bool) {
+        self.is_ended = is_ended;
     }
 
-    /// Whether there is something after what isn't there.
-    pub(crate) fn has_later(&self) -> bool {
-        self.groups
-            .range(after_only(self.cursor.time))
-            .next()
-            .is_some()
+    /// What there is after what was read.
+    pub(crate) fn ahead(&self) -> Ahead {
+        if let Some(frame) = self.peek() {
+            return Ahead::From(match self.kind {
+                TrackKind::Sound => frame.pts,
+                // One that is decoded later may be shown before it.
+                TrackKind::Pictures => frame.dts.saturating_add(self.least_offset),
+            });
+        }
+        let later = after_only(self.cursor.time);
+        if self.is_ended && self.groups.range(later).next().is_none() {
+            Ahead::Over
+        } else {
+            Ahead::NotYet(self.cursor.end)
+        }
+    }
+
+    /// The one that [`read`](Self::read) is about to give.
+    fn peek(&self) -> Option<&CodedFrame> {
+        let next = self.next()?;
+        self.groups.get(&next.key)?.frames.get(next.read)
     }
 
     fn next(&self) -> Option<Next> {
@@ -352,9 +390,12 @@ impl SourceBufferStream {
             return (self.is_soon(time, group) || *key < LATEST_START).then_some(*key);
         };
         if time >= group.end {
-            let (next, next_group) = next?;
-            if !self.follows(group, next_group) {
-                return self.is_soon(time, next_group).then_some(*next);
+            match next {
+                Some((next, next_group)) if !self.follows(group, next_group) => {
+                    return self.is_soon(time, next_group).then_some(*next);
+                }
+                None if !self.is_ended => return None,
+                _ => {}
             }
         }
         let from = time.saturating_sub(self.cursor.preroll);
@@ -426,7 +467,7 @@ mod tests {
         let mut stream = SourceBufferStream::new(TrackKind::Pictures);
         append(&mut stream, &[0, 10, 20, 30, -40, 50, 60, 70, -200, 210]);
         assert_eq!(read(&mut stream, ALL), [0, 10, 20, 30, 40, 50, 60, 70]);
-        assert!(stream.has_later());
+        assert_eq!(stream.ahead(), Ahead::NotYet(80 * MS));
         for (to, all) in [
             (39, &[0, 10, 20, 30, 40, 50, 60, 70][..]),
             (40, &[40, 50, 60, 70]),
@@ -439,8 +480,65 @@ mod tests {
         ] {
             stream.seek(to * MS, 0);
             assert_eq!(read(&mut stream, ALL), all, "{to}");
-            assert_eq!(stream.has_later(), to < 180, "{to}");
+            // There is no more of it until the end of what was read, or where it was
+            // sent.
+            let end = all.last().map_or(to, |last| last + 10);
+            assert_eq!(stream.ahead(), Ahead::NotYet(end * MS), "{to}");
         }
+    }
+
+    #[test]
+    fn at_the_end_there_is_the_last_there_is() {
+        let mut stream = SourceBufferStream::new(TrackKind::Pictures);
+        stream.set_ended(true);
+        assert_eq!(stream.ahead(), Ahead::Over);
+        append(&mut stream, &[0, 10, -20, 30, -200, 210]);
+        for (to, all) in [
+            (39, &[20, 30][..]),
+            (40, &[]),
+            (179, &[]),
+            (180, &[200, 210]),
+            (220, &[200, 210]),
+            (9_000, &[200, 210]),
+        ] {
+            stream.seek(to * MS, 0);
+            assert_eq!(read(&mut stream, ALL), all, "{to}");
+            // What is after a gap is still to come.
+            let end = all.last().map_or(to, |last| last + 10) * MS;
+            let ahead = match to {
+                0..180 => Ahead::NotYet(end),
+                _ => Ahead::Over,
+            };
+            assert_eq!(stream.ahead(), ahead, "{to}");
+        }
+        // It wasn't the end.
+        stream.set_ended(false);
+        assert_eq!(stream.ahead(), Ahead::NotYet(9_000 * MS));
+        stream.seek(220 * MS, 0);
+        assert_eq!(stream.ahead(), Ahead::NotYet(220 * MS));
+        stream.append(frame(220 * MS, 10 * MS, false), Some(220 * MS));
+        assert_eq!(read(&mut stream, ALL), [200, 210, 220]);
+        assert_eq!(stream.ahead(), Ahead::NotYet(230 * MS));
+    }
+
+    #[test]
+    fn what_is_next_may_be_shown_after_what_follows() {
+        let mut stream = SourceBufferStream::new(TrackKind::Pictures);
+        // They are decoded from 0 on, 10 ms apart.
+        append(&mut stream, &[0, 30, 10, 20, 40]);
+        let mut ahead = Vec::new();
+        while let Ahead::From(time) = stream.ahead() {
+            ahead.push(time / MS);
+            stream.read();
+        }
+        assert_eq!(ahead, [-10, 0, 10, 20, 30]);
+        assert_eq!(stream.ahead(), Ahead::NotYet(50 * MS));
+        // Sound is in its order.
+        let mut stream = SourceBufferStream::new(TrackKind::Sound);
+        let mut late = frame(20 * MS, 10 * MS, true);
+        late.dts = 25 * MS;
+        stream.append(late, None);
+        assert_eq!(stream.ahead(), Ahead::From(20 * MS));
     }
 
     #[test]
@@ -500,7 +598,7 @@ mod tests {
         assert_eq!(read(&mut stream, 1), [40]);
         assert_eq!(stream.remove(0, 40 * MS), None);
         assert_eq!(stream.remove(50 * MS, 60 * MS), Some(50 * MS));
-        assert_eq!((stream.last(), stream.has_later()), (Some(40 * MS), false));
+        assert_eq!(stream.last(), Some(40 * MS));
         assert!(read(&mut stream, ALL).is_empty());
         // What needs what is gone is, too.
         stream.append(frame(50 * MS, 10 * MS, false), None);
@@ -529,7 +627,7 @@ mod tests {
         // Too short, and nothing is after it.
         stream.append(frame(61 * MS, MS, true), None);
         assert!(read(&mut stream, ALL).is_empty());
-        assert!(!stream.has_later());
+        assert_eq!(stream.ahead(), Ahead::NotYet(65 * MS));
         append(&mut stream, &[-61, 71]);
         assert_eq!(read(&mut stream, ALL), [61, 71]);
     }

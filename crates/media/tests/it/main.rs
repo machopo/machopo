@@ -12,6 +12,7 @@ mod aac;
 mod adts;
 mod broken;
 mod broken_pictures;
+mod chunks;
 mod download;
 mod files;
 mod flac;

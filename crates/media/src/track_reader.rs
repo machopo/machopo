@@ -227,6 +227,8 @@ impl Open {
     }
 
     fn read(&mut self, from: u64, wants_sound: bool) -> Result<Read, Error> {
+        // There may be more since. And what a page gave is in memory anyway: it isn't cut.
+        self.is_over = self.is_over && !self.demuxer.is_waiting();
         loop {
             if wants_sound && let Some(read) = self.read_sound(from)? {
                 return Ok(read);

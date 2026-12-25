@@ -11,7 +11,7 @@
 | 1a `media`：player 不直接認得檔案的位元組；資料還沒有時收工，有了再被叫回來 | ✅ | 2026-12-25 |
 | 1b `media`：推進來的 MP4，切在哪裡都接得下去 | ✅ | 2026-12-25 |
 | 1c `media`：一條軌的資料放在記憶體裡：插入、蓋掉、`remove()`、`buffered`、照規範算時間 | ✅ | 2026-12-25 |
-| 1d `media`：player 播推進來的：缺口、拖曳、`endOfStream()`、之後又有資料 | | |
+| 1d `media`：player 播推進來的：缺口、拖曳、`endOfStream()`、之後又有資料 | ✅ | 2026-12-25 |
 | 1e `MediaSource`、`SourceBuffer`、`SourceBufferList`、object URL、事件；接上元素 | | |
 | 1f WPT、情境、`about:demo`、整段的檢查 | | |
 | 2 WebM、換畫質、額度、直播 | | |
@@ -28,6 +28,11 @@
 | | 還沒有聲音就知道取樣率和聲道數（AAC 的 SBR、PS，MP3）；H.264 從哪一張解得起 | `cargo test -p media --lib -- aac mp3_is whether_a_decoder_can_start`；`cargo test -p media --test it one_channel` |
 | 1c | 時間照 `timestampOffset`、`sequence`、append window 算；缺口之後要從 key 開始；聲音剪在 window 的邊上，剪掉的那一點留給解碼器 | `cargo test -p media --lib frame_processor` |
 | | 新的蓋掉舊的、`remove()`、靠它解的一起拿掉；正在讀的被換掉時從新的 key 重新拿，播過的標成不顯示；隨機的操作和一個簡單的對照版一樣 | `cargo test -p media --lib source_buffer_stream` |
+| 1d | 一段一段給的和播整個檔案一樣；缺口停住、有了自己接著播；播到底之後又有、快到底時又有，都接得下去；跳到還沒有的地方；拿走一個 `SourceBuffer` | `cargo test -p media --test it chunks` |
+| | 網頁會做的各種事隨機做一輪（80 個 seed）：聽到的每一個 frame 都對，不會卡住 | `cargo test -p media --test it it_comes_through_all_that_a_page_does` |
+| | 每一個都說了自己有什麼才知道要播什麼；`duration`、`buffered`、`timestampOffset`、一次只拆 1 MB、出錯之後重來 | `cargo test -p media --lib chunk_demuxer` |
+| | 剛好在播完、睡著、讀到一半時給的不會漏掉 | `cargo test -p media --lib -- a_page_ it_waits_where what_a_page_gives what_comes_ it_reads_on` |
+| | `isTypeSupported()` 的答案 | `cargo test -p media --lib a_type_that_a_page_gives` |
 
 ## 做過的檢查
 
@@ -51,3 +56,14 @@
 - mutation test 111 個都抓到（一個是卡住到時限）。第一輪漏了 18 個：多數補了測試；四個是照現在的排法到不了的分支，拿掉了；一個是真的漏洞：拖曳之後正在讀的那組被截短，會卡在那裡，不去看後來蓋住目標時間的那組。
 - `sequence` 和 append window 本來排在第 2 段，和 `segments` 是同一個演算法，一起寫了；第 2 段剩下網頁看得到的部分和 WPT。
 - 量測：聲音滿 12 MiB（14 分鐘、4 萬張）時，插入一張 0.5 µs、讀一張 0.15 µs；`buffered` 全部算一次 0.8 ms，所以算好留著，有變才重算。
+
+**1d**：
+
+- `cargo test -p media`：單元 191 個、整合 405 個都過；`clippy`（`media`、`renderer`）和 `sanity.py` 都過。
+- 隨機的測試另外跑了 3,400 個新的 seed，都過。
+- mutation test 133 個（卡住到時限的也算抓到）。第一輪漏了 16 個：12 個補了測試（其中一個是播檔案的測試本來就守著，那一輪沒跑到）；四個是多餘的程式，拿掉了。其他的都抓到。
+- 測試找到三個錯：
+  - 一個 `SourceBuffer` 說了兩次自己有什麼、中間另一個被拿走時，player 一直不開始。
+  - 喇叭說播到底時，網頁已經給了更多、又說了新的結尾：當成播完，後面的不播。
+  - player 在等資料時手上已經有一半以上，再來的就不讀了：沒有在播的話永遠說不出 `Ready::Enough`，`canplaythrough` 不來，`autoplay` 也不會開始。只有機器很忙時才碰得到，是 mutation test 同時跑好幾組時碰到的。
+- 同時也找到三個在忙的機器上不穩定的新測試，都是測試的問題（等 `Future`，但是可能直接就 `Enough`；解碼落後時沒人用到的圖本來就會略過；測試自己的收尾和斷言搶先後），改了之後同時跑 40 個、共 1,000 多次都過。

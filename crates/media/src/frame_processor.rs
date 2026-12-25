@@ -15,7 +15,7 @@ const MOST_OFF: i64 = 1_000;
 
 /// Who says when what is appended is played: `SourceBuffer.mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AppendMode {
+pub enum AppendMode {
     /// Its own times do.
     Segments,
     /// It goes after what was appended before it.

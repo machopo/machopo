@@ -14,7 +14,6 @@ use crate::track_reader::TrackReader;
 
 pub(super) struct File {
     source: Arc<dyn DataSource>,
-    tracks: Tracks,
     /// Moments, and the bytes of the file where they are: a block of it apart, for
     /// as long as they are there. For one whose length isn't known.
     places: VecDeque<(u64, u64)>,
@@ -23,10 +22,9 @@ pub(super) struct File {
 }
 
 impl File {
-    pub(super) fn new(source: Arc<dyn DataSource>, tracks: Tracks) -> Self {
+    pub(super) fn new(source: Arc<dyn DataSource>) -> Self {
         Self {
             source,
-            tracks,
             places: VecDeque::new(),
             measured: false,
         }
@@ -36,9 +34,9 @@ impl File {
         &self.source
     }
 
-    /// Reads it from its start.
-    pub(super) fn reader(&self) -> TrackReader {
-        let (source, tracks) = (Arc::clone(&self.source), self.tracks);
+    /// Reads `tracks` of it from its start.
+    pub(super) fn reader(&self, tracks: Tracks) -> TrackReader {
+        let source = Arc::clone(&self.source);
         TrackReader::New(Box::new(move || {
             crate::open(Arc::clone(&source), tracks).map(Some)
         }))
@@ -132,7 +130,7 @@ mod tests {
     #[test]
     fn a_few_places_are_known() {
         let source = Arc::new(Endless::default());
-        let mut file = File::new(Arc::clone(&source) as _, Tracks::Sound);
+        let mut file = File::new(Arc::clone(&source) as _);
         // A hundred packets in each block, of which there are four at a time.
         let packet = BLOCK / 100;
         for number in 0..10_000 {

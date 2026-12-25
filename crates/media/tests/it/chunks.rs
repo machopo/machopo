@@ -1,0 +1,636 @@
+//! A player of what a page gives piece by piece, with a speaker, a screen and decoders
+//! that do what the test says.
+
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ipc::TimeTicks;
+use media::{
+    AudioEvent, ChunkDemuxer, MediaThreads, Player, PlayerEvent, Ready, Rendered,
+    SourceBufferState, VideoPixels,
+};
+use protocol::audio::StopReason;
+
+use crate::files::data;
+use crate::hardware::{Hardware, Kind};
+use crate::mp3_frames::Random;
+use crate::mp4::{RATE, counting};
+use crate::mp4_fragments::indexed;
+use crate::mp4_pictures::{KIND, Kind as Form, Movie};
+use crate::player::{long_ago, playing};
+use crate::player_video::{Cinema, Device, FRAMES, LONG, Parts, hardware, times};
+use crate::speaker::{Call, Sinks, Speaker, client};
+use crate::video_decoder::{content, expected, pictures};
+
+/// One of a page's `SourceBuffer`s, and what there is to give it.
+struct Buffer {
+    state: SourceBufferState,
+    /// What says what the others are of, and those.
+    init: Vec<u8>,
+    fragments: Vec<Vec<u8>>,
+}
+
+impl Buffer {
+    /// For a `file` in fragments.
+    fn of(chunks: &ChunkDemuxer, (essence, codecs): (&str, &str), file: &[u8]) -> Self {
+        let is_start = |at: &usize| file[*at..].starts_with(b"moof");
+        let mut starts: Vec<_> = (4..file.len()).filter(is_start).map(|at| at - 4).collect();
+        starts.push(file.len());
+        let parts = starts.windows(2);
+        Self {
+            state: chunks.add(essence, codecs).unwrap(),
+            init: file[..starts[0]].to_vec(),
+            fragments: parts.map(|part| file[part[0]..part[1]].to_vec()).collect(),
+        }
+    }
+
+    /// The first one that has both.
+    fn of_movie(chunks: &ChunkDemuxer, movie: &Movie, count: usize) -> Self {
+        let file = movie.fragments(Form { count, ..KIND });
+        let mut buffer = Self::of(chunks, ("video/mp4", "avc1.64000c, flac"), &file);
+        buffer.init();
+        buffer
+    }
+
+    fn push(&mut self, data: Vec<u8>) {
+        self.state.push(data);
+        while self.state.parse().unwrap() {}
+    }
+
+    fn init(&mut self) {
+        self.push(self.init.clone());
+    }
+
+    fn give(&mut self, fragments: Range<usize>) {
+        for at in fragments {
+            self.push(self.fragments[at].clone());
+        }
+    }
+
+    fn give_all(&mut self) {
+        self.give(0..self.fragments.len());
+    }
+}
+
+/// A movie of `count` pictures, `each` of them in a fragment, and what plays it.
+fn cinema(count: usize, each: usize) -> (ChunkDemuxer, Buffer, Cinema) {
+    let chunks = ChunkDemuxer::new();
+    let buffer = Buffer::of_movie(&chunks, &Movie::new(count), each);
+    let cinema = cinema_of(&chunks, count, &hardware(Kind::Works));
+    (chunks, buffer, cinema)
+}
+
+fn cinema_of(chunks: &ChunkDemuxer, count: usize, hardware: &Arc<Hardware>) -> Cinema {
+    let parts = Parts::of(Vec::new(), Some(hardware.clone()));
+    parts.plays_from(Some(chunks.clone()), times(count), RATE)
+}
+
+/// The sound of a movie from frame `from` on, as a speaker has it.
+fn assert_sound(samples: &[i32], from: u64) {
+    let expected = (from..).map(|frame| i32::from(frame as i16));
+    assert!(
+        samples.iter().copied().eq(expected.take(samples.len())),
+        "{from}"
+    );
+}
+
+/// It gives what the movie has next, `count` frames of it or up to its end.
+fn gives(cinema: &mut Cinema, count: u64) -> Rendered {
+    let from = cinema.at();
+    let (rendered, samples) = cinema.give(count);
+    assert_sound(&samples, from);
+    rendered
+}
+
+/// It plays to its end, each picture being seen in its turn, and the sound with them.
+fn plays_out(cinema: &mut Cinema, end: u64) {
+    while gives(cinema, FRAMES) != Rendered::Last {
+        cinema.sees(cinema.is_heard());
+    }
+    assert_eq!(cinema.at(), end);
+    cinema.is_heard();
+    cinema.stops(StopReason::Ended);
+    cinema.told.until_ended();
+    cinema.screen.until_told(*cinema.times.last().unwrap(), &[]);
+}
+
+#[test]
+fn what_a_page_gives_is_played_as_a_file_is() {
+    for (is_apart, each) in [(false, 9), (false, 1), (false, 27), (true, 9), (true, 4)] {
+        let chunks = ChunkDemuxer::new();
+        let movie = Movie::new(27);
+        let mut buffers = Vec::new();
+        if is_apart {
+            let alone = Movie {
+                sound: counting(0),
+                ..movie
+            };
+            let file = alone.fragments(Form {
+                count: each,
+                ..KIND
+            });
+            buffers.push(Buffer::of(&chunks, ("video/mp4", "avc1.64000c"), &file));
+            let sound = indexed(27 * FRAMES as usize);
+            buffers.push(Buffer::of(&chunks, ("audio/mp4", "flac"), &sound));
+            for buffer in &mut buffers {
+                buffer.init();
+            }
+        } else {
+            buffers.push(Buffer::of_movie(&chunks, &movie, each));
+        }
+        let mut cinema = cinema_of(&chunks, 27, &hardware(Kind::Works));
+        // How long it is is for the page to know.
+        assert!(matches!(
+            cinema.told.next(),
+            PlayerEvent::Metadata {
+                duration: None,
+                video: Some(_),
+                has_sound: true
+            }
+        ));
+        for buffer in &mut buffers {
+            buffer.give_all();
+            cinema.player.loaded();
+        }
+        chunks.end_of_stream();
+        cinema.player.loaded();
+        cinema.told.until(Ready::Enough);
+        cinema.sees_one();
+        cinema.player.play();
+        plays_out(&mut cinema, FRAMES * 27);
+        assert_eq!(cinema.screen.seen(), cinema.times);
+        assert_eq!(cinema.player.position(TimeTicks::now()), 27.0 / 25.0);
+        assert_eq!(chunks.duration(), 27.0 / 25.0);
+    }
+}
+
+/// It has been played as far as it goes, as its speaker says.
+fn starves(cinema: &mut Cinema, frames: u64) {
+    while cinema.at() + FRAMES <= frames {
+        assert_eq!(gives(cinema, FRAMES), Rendered::All);
+        cinema.is_heard();
+    }
+    cinema.settles();
+    let asked = cinema.speaker.ask(0, FRAMES as u32);
+    assert_eq!(asked, (Rendered::NotYet, Vec::new()));
+    cinema.stops(StopReason::Starved);
+    cinema.told.until(Ready::Current);
+}
+
+/// Where nothing is yet it stops, and goes on by itself.
+#[test]
+fn it_goes_on_once_there_is_more() {
+    let (chunks, mut buffer, mut cinema) = cinema(99, 9);
+    buffer.give(0..2);
+    cinema.player.loaded();
+    cinema.told.until(Ready::Enough);
+    cinema.player.play();
+    // All of the sound until the last picture ends.
+    starves(&mut cinema, 32_000);
+    assert_eq!(cinema.at(), FRAMES * 18);
+    assert_eq!(cinema.player.position(TimeTicks::now()), 0.72);
+
+    // It doesn't, if what comes is later.
+    buffer.give(3..11);
+    chunks.end_of_stream();
+    cinema.player.loaded();
+    cinema.settles();
+    assert!(cinema.told.has_none());
+    assert_eq!(cinema.speaker.ask(0, FRAMES as u32).0, Rendered::NotYet);
+    chunks.reopen();
+    buffer.give(2..3);
+    chunks.end_of_stream();
+    cinema.player.loaded();
+    cinema.told.until(Ready::Enough);
+    cinema.catches_up(FRAMES * 36);
+    plays_out(&mut cinema, FRAMES * 99);
+}
+
+/// The first fragment has the pictures 0, 1, 2 and 4: the next one is made from the last
+/// two of those, which its decoder doesn't have any more.
+#[test]
+fn it_goes_on_after_the_end() {
+    #[derive(Debug, PartialEq)]
+    enum When {
+        /// It is only known that there is an end.
+        Known,
+        /// The speaker has been told so, but hasn't come to it.
+        Asked,
+        /// It has.
+        Over,
+    }
+    // The last picture ends then: the sound before that.
+    const END: u64 = FRAMES * 5;
+    const CAUGHT_UP: u64 = 27;
+    for when in [When::Known, When::Asked, When::Over] {
+        let (chunks, mut buffer, mut cinema) = cinema(99, 4);
+        buffer.give(0..1);
+        chunks.end_of_stream();
+        cinema.player.loaded();
+        cinema.told.until(Ready::Enough);
+        assert_eq!(chunks.duration(), 0.2);
+        cinema.player.play();
+        if when != When::Known {
+            assert_eq!(gives(&mut cinema, 8_000), Rendered::All);
+            let (rendered, silence) = cinema.give(FRAMES);
+            assert_eq!((rendered, silence), (Rendered::Last, vec![0; 820]));
+            cinema.is_heard();
+            cinema.screen.until_seen(LONG * 4);
+        }
+        if when == When::Over {
+            cinema.stops(StopReason::Ended);
+            cinema.told.until_ended();
+            assert_eq!(cinema.player.position(TimeTicks::now()), 0.2);
+        }
+
+        chunks.reopen();
+        buffer.give(1..25);
+        cinema.player.loaded();
+        chunks.end_of_stream();
+        cinema.player.loaded();
+        if when == When::Asked {
+            cinema.stops(StopReason::Ended);
+        }
+        if when != When::Known {
+            // It has another one for what follows, which fades in.
+            cinema.is_from(1, END);
+            cinema.speaker.wait_for(Call::Play);
+            assert_eq!(gives(&mut cinema, FRAMES), Rendered::All);
+        } else {
+            assert_eq!(gives(&mut cinema, 8_000), Rendered::All);
+            // What was thought to be silence was decoded as that.
+            assert_eq!(cinema.give(820), (Rendered::All, vec![0; 820]));
+        }
+        cinema.catches_up(FRAMES * CAUGHT_UP);
+        plays_out(&mut cinema, FRAMES * 99);
+        // None is missing of what follows, though the first may have come too late.
+        let seen = cinema.screen.seen();
+        assert!(
+            seen.ends_with(&cinema.times[CAUGHT_UP as usize..]),
+            "{when:?}"
+        );
+        assert!(seen.is_sorted(), "{when:?}");
+    }
+}
+
+/// It is known by then where the next end is, which isn't the one that it was told of.
+#[test]
+fn it_may_have_another_end_by_the_time_it_is_there() {
+    let (chunks, mut buffer, mut cinema) = cinema(99, 4);
+    buffer.give(0..1);
+    chunks.end_of_stream();
+    cinema.player.loaded();
+    cinema.told.until(Ready::Enough);
+    cinema.player.play();
+    assert_eq!(gives(&mut cinema, 8_000), Rendered::All);
+    assert_eq!(cinema.give(FRAMES), (Rendered::Last, vec![0; 820]));
+    // Nothing is new yet.
+    chunks.reopen();
+    chunks.end_of_stream();
+    cinema.player.loaded();
+    cinema.settles();
+    assert!(cinema.told.has_none());
+    // Up to the ninth picture, without the eighth.
+    chunks.reopen();
+    buffer.give(1..2);
+    chunks.end_of_stream();
+    cinema.player.loaded();
+    cinema.settles();
+    cinema.stops(StopReason::Ended);
+    cinema.is_from(1, FRAMES * 5);
+    cinema.speaker.wait_for(Call::Play);
+    assert_eq!(gives(&mut cinema, 15_000 - FRAMES * 5), Rendered::All);
+    assert_eq!(cinema.give(FRAMES), (Rendered::Last, vec![0; 876]));
+    assert!(!cinema.told.has_ended());
+    cinema.is_heard();
+    cinema.stops(StopReason::Ended);
+    cinema.told.until_ended();
+    cinema.screen.until_seen(LONG * 8);
+    assert_eq!(cinema.player.position(TimeTicks::now()), 0.36);
+}
+
+/// The speaker was told what the last of it is, and says that it has come to that as there
+/// may be more, or is.
+#[test]
+fn it_may_go_on_as_its_speaker_comes_to_the_end() {
+    let chunks = ChunkDemuxer::new();
+    // Ten blocks of it in each fragment.
+    let sound = indexed(40_000);
+    let mut buffer = Buffer::of(&chunks, ("audio/mp4", "flac"), &sound);
+    buffer.init();
+    let speaker = Speaker::new();
+    let (client, told) = client();
+    let sinks = Arc::new(Sinks(speaker.clone()));
+    let player = Player::of_chunks(chunks.clone(), sinks, None, &MediaThreads::new(1), client);
+    let ends_at = |frame| {
+        let position = player.position(TimeTicks::now());
+        assert_eq!(position, f64::from(frame) / f64::from(RATE));
+    };
+    let gives = |flushes, from: u64| {
+        let samples = loop {
+            speaker.calls();
+            match speaker.ask(flushes, 9_000) {
+                (Rendered::NotYet, _) => speaker.wait_for(Call::Ready),
+                (Rendered::All, samples) => break samples,
+                (Rendered::Last, _) => panic!("{from}"),
+            }
+        };
+        assert_sound(&samples, from);
+        let (rendered, samples) = speaker.ask(flushes, 2_000);
+        assert_eq!((rendered, samples.len()), (Rendered::Last, 1_000));
+        assert_sound(&samples, from + 9_000);
+        speaker.tell(playing(flushes, 0, long_ago()));
+    };
+    // Nobody has asked where it is since it began.
+    let ends = |flushes| {
+        speaker.tell(AudioEvent::Stopped {
+            flushes,
+            frame: 10_000,
+            at: TimeTicks::now(),
+            reason: StopReason::Ended,
+        });
+    };
+
+    buffer.give(0..1);
+    chunks.end_of_stream();
+    player.loaded();
+    told.until(Ready::Enough);
+    player.play();
+    speaker.wait_for_source();
+    gives(0, 0);
+    // Nothing is there yet.
+    chunks.reopen();
+    player.loaded();
+    assert!(told.has_none());
+    ends(0);
+    ends_at(10_000);
+    let current = PlayerEvent::Ready(Ready::Current);
+    assert_eq!(told.rest(), [current]);
+
+    buffer.give(1..2);
+    chunks.end_of_stream();
+    player.loaded();
+    told.until(Ready::Enough);
+    gives(1, 10_000);
+    // All of what follows is there, and is read by then, most likely.
+    chunks.reopen();
+    buffer.give(2..3);
+    chunks.end_of_stream();
+    player.loaded();
+    std::thread::sleep(Duration::from_millis(30));
+    ends(1);
+    ends_at(20_000);
+    gives(1, 20_000);
+
+    // It has come to it before there may be more.
+    ends(1);
+    told.until_ended();
+    chunks.reopen();
+    player.loaded();
+    ends_at(30_000);
+    assert_eq!(told.rest(), [current]);
+}
+
+/// What is seen stays until there is something where it was sent.
+#[test]
+fn it_waits_where_it_was_sent_until_something_is_there() {
+    let (chunks, mut buffer, mut cinema) = cinema(99, 9);
+    buffer.give(0..1);
+    cinema.player.loaded();
+    cinema.sees_one();
+    for (seeks, plays) in [(1, false), (3, true)] {
+        if plays {
+            cinema.player.play();
+        }
+        cinema.player.seek(2.0);
+        cinema.settles();
+        cinema.screen.until_told(Duration::ZERO, &[]);
+        buffer.give(4..5);
+        cinema.player.loaded();
+        cinema.settles();
+        cinema.screen.until_told(Duration::ZERO, &[]);
+        // There is one picture before it that it is made from, and two that follow
+        // until the next one that is made from no other.
+        buffer.give(5..11);
+        cinema.player.loaded();
+        cinema.sought(seeks);
+        // The sink that it had where it was is flushed.
+        cinema.is_from(plays.into(), FRAMES * 50);
+        if !plays {
+            cinema.sees_one();
+            cinema.player.seek(0.0);
+            cinema.screen.until_told(Duration::ZERO, &[]);
+            buffer.state.remove(1.0, f64::INFINITY);
+        }
+    }
+    assert_eq!(gives(&mut cinema, FRAMES), Rendered::All);
+    cinema.sees(cinema.is_heard());
+    chunks.end_of_stream();
+    cinema.player.loaded();
+    plays_out(&mut cinema, FRAMES * 99);
+}
+
+/// The page takes the `SourceBuffer` away that has the sound, or the pictures.
+#[test]
+fn one_of_them_may_be_gone() {
+    for is_sound in [true, false] {
+        let chunks = ChunkDemuxer::new();
+        let alone = Movie {
+            sound: counting(0),
+            ..Movie::new(99)
+        };
+        let file = alone.fragments(KIND);
+        let mut pictures = Buffer::of(&chunks, ("video/mp4", "avc1.64000c"), &file);
+        let file = indexed(99 * FRAMES as usize);
+        let mut sound = Buffer::of(&chunks, ("audio/mp4", "flac"), &file);
+        for buffer in [&mut pictures, &mut sound] {
+            buffer.init();
+            buffer.give(0..1);
+        }
+        let mut cinema = cinema_of(&chunks, 99, &hardware(Kind::Works));
+        cinema.sees_one();
+        cinema.player.play();
+        if is_sound {
+            // Ten blocks of it.
+            pictures.give(1..11);
+            cinema.player.loaded();
+            starves(&mut cinema, 10_000);
+            drop(sound);
+        } else {
+            // Nor is there any after the ninth picture ends.
+            sound.give_all();
+            cinema.player.loaded();
+            starves(&mut cinema, 16_000);
+            drop(pictures);
+        }
+        cinema.player.loaded();
+        cinema.told.until(Ready::Future);
+        chunks.end_of_stream();
+        cinema.player.loaded();
+        if is_sound {
+            assert_eq!(gives(&mut cinema, 10_000 - 5 * FRAMES), Rendered::All);
+            assert_eq!(cinema.give(5_000), (Rendered::All, vec![0; 5_000]));
+            cinema.catches_up(FRAMES * 27);
+            cinema.plays_out();
+        } else {
+            while gives(&mut cinema, FRAMES) != Rendered::Last {
+                cinema.is_heard();
+            }
+        }
+        assert_eq!(cinema.at(), FRAMES * 99);
+    }
+}
+
+/// What a page does with a player until `seconds`, and with what that plays, in any
+/// order. Returns how often it was sent somewhere.
+fn does_anything(
+    random: &mut Random,
+    chunks: &ChunkDemuxer,
+    buffer: &mut Buffer,
+    cinema: &Cinema,
+    (device, seconds): (&mut Device, usize),
+) -> u32 {
+    let (player, speaker) = (&cinema.player, &cinema.speaker);
+    let mut seeks = 0;
+    for _ in 0..random.below(80) {
+        match random.below(18) {
+            0 | 1 => player.play(),
+            2 => player.pause(),
+            3 | 4 => seeks = player.seek(random.below(seconds * 105) as f64 / 100.0),
+            5 => player.set_loop(random.below(2) == 0),
+            6 => player.set_playback_rate(random.below(40) as f64 / 10.0 + 0.1, true),
+            7 if cinema.screen.is_open() => cinema.screen.lose(),
+            8 if device.is_open => speaker.tell(AudioEvent::NoRoom),
+            9 if device.is_open => speaker.tell(AudioEvent::Room),
+            10 => std::thread::sleep(Duration::from_micros(random.below(3_000) as u64)),
+            11 => {
+                chunks.end_of_stream();
+                player.loaded();
+            }
+            12 => {
+                let from = random.below(seconds * 100) as f64 / 100.0;
+                let len = random.below(seconds * 50) as f64 / 100.0;
+                chunks.reopen();
+                buffer.state.remove(from, from + len);
+                player.loaded();
+            }
+            13 => {
+                // It is cut off in the middle.
+                let one = &buffer.fragments[random.below(buffer.fragments.len())];
+                let part = one[..random.below(one.len())].to_vec();
+                chunks.reopen();
+                buffer.push(part);
+                buffer.state.reset();
+                player.loaded();
+            }
+            14 | 15 => {
+                let from = random.below(buffer.fragments.len());
+                let to = buffer.fragments.len().min(from + 1 + random.below(8));
+                chunks.reopen();
+                buffer.give(from..to);
+                player.loaded();
+            }
+            _ => drop(device.play(speaker, random.below(20_000) as u32)),
+        }
+    }
+    seeks
+}
+
+/// Whatever the page does, and in which order: in the end it is what it gave last.
+#[test]
+fn it_comes_through_all_that_a_page_does() {
+    const COUNT: usize = 99;
+    let movie = Movie::new(COUNT);
+    let files = [1, 4, 9, 27].map(|each| {
+        movie.fragments(Form {
+            count: each,
+            ..KIND
+        })
+    });
+    let packets = movie.pictures.packets();
+    // Its pictures are none that a decoder in earnest would take: that is only for the
+    // others.
+    let decoded = expected(&pictures().1);
+    let file = data("pictures-fragments.mp4");
+    for seed in 0..80 {
+        let mut random = Random((seed + 1) * 0x9e37_79b9);
+        let chunks = ChunkDemuxer::new();
+        let hardware = hardware(Kind::Works);
+        let is_real = seed % 2 == 0;
+        let (count, rate, mut buffer) = if is_real {
+            let both = ("video/mp4", "avc1.64000c, mp4a.40.2");
+            (48, 24, Buffer::of(&chunks, both, &file))
+        } else {
+            let both = ("video/mp4", "avc1.64000c, flac");
+            let file = &files[random.below(4)];
+            (COUNT, 25, Buffer::of(&chunks, both, file))
+        };
+        let cinema = cinema_of(&chunks, COUNT, &hardware);
+        let (player, speaker) = (&cinema.player, &cinema.speaker);
+        buffer.init();
+        player.loaded();
+        let mut device = Device::default();
+        let mut seeks = 0;
+        for _ in 0..2 {
+            let device = (&mut device, count / rate + 1);
+            let sent = does_anything(&mut random, &chunks, &mut buffer, &cinema, device);
+            seeks = seeks.max(sent);
+            if is_real && random.below(2) == 0 {
+                hardware.lose();
+            }
+        }
+
+        // It is sent to one of the pictures.
+        chunks.reopen();
+        // Or its first pictures may be thought to go on after what it gave last.
+        buffer.state.reset();
+        buffer.give_all();
+        chunks.end_of_stream();
+        player.loaded();
+        cinema.told.until_known();
+        player.pause();
+        let at = random.below(count);
+        let to = at as f64 / rate as f64;
+        assert_eq!(player.seek(to), seeks + 1, "{seed}");
+        cinema.sought(seeks + 1);
+        let time = |at: usize| {
+            if is_real {
+                decoded[0][at].0
+            } else {
+                LONG * at as u32
+            }
+        };
+        let seen = cinema.screen.until_seen(time(at));
+        let is_in_memory = matches!(seen.pixels, VideoPixels::InMemory(_));
+        let is_it = if is_real {
+            content(&seen) == decoded[usize::from(!is_in_memory)][at].1
+        } else {
+            let mut packets = packets.iter();
+            let packet = packets.find(|packet| packet.time == Some(seen.time));
+            content(&seen) == packet.unwrap().data[..]
+        };
+        assert!(is_it, "{seed}");
+        drop(seen);
+        assert_eq!(player.position(TimeTicks::now()), to, "{seed}");
+
+        // And plays from there to its end.
+        player.set_loop(false);
+        player.set_playback_rate(1.0, false);
+        // What was asked for before it was sent there is over.
+        device.play(speaker, 0);
+        player.play();
+        let mut heard = Vec::new();
+        while !cinema.told.has_ended() {
+            heard.extend(device.play(speaker, 4_000));
+        }
+        cinema.screen.until_seen(time(count - 1));
+        if !is_real {
+            // The frame that is played then: which one that is may be off by one, as
+            // the moment is rounded.
+            let from = (to * f64::from(RATE)) as u64;
+            assert_sound(&heard, from);
+            assert_eq!(heard.len() as u64, COUNT as u64 * FRAMES - from, "{seed}");
+        }
+    }
+}

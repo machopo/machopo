@@ -1,6 +1,8 @@
 //! Which types of files can be played, for `canPlayType()` and a `<source>`'s
 //! `type` (Chromium's `media::MimeUtil`).
 
+use crate::audio::AudioCodec;
+use crate::stream_parser::InitSegment;
 use crate::video::VideoCodec;
 use crate::{h264, vp9};
 
@@ -117,9 +119,82 @@ pub fn can_play_type(essence: &str, codecs: &str) -> CanPlay {
     each.min().unwrap_or(CanPlay::No)
 }
 
+/// Whether a page can give files of the type `essence` (lowercase) with `codecs` as its
+/// `codecs` parameter piece by piece: `MediaSource.isTypeSupported()`. It has to say
+/// just what is in them.
+pub fn can_be_pushed(essence: &str, codecs: &str) -> bool {
+    pushed(essence, codecs).is_some()
+}
+
+/// What a page says that it is going to give.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Pushed {
+    audio: Vec<AudioCodec>,
+    video: Vec<VideoCodec>,
+    /// AAC that has an upper half, though the file may not say so.
+    pub(crate) has_sbr: bool,
+}
+
+impl Pushed {
+    #[cfg(test)]
+    pub(crate) fn with(
+        audio: Option<&crate::AudioConfig>,
+        video: Option<&crate::VideoConfig>,
+    ) -> Self {
+        Self {
+            audio: audio.iter().map(|config| config.codec).collect(),
+            video: video.iter().map(|config| config.codec).collect(),
+            has_sbr: false,
+        }
+    }
+
+    /// Whether `init` has that: something of each kind, and nothing else.
+    pub(crate) fn is_of(&self, init: &InitSegment) -> bool {
+        let audio = init.audio.as_ref().map(|config| config.codec);
+        let video = init.video.as_ref().map(|config| config.codec);
+        is_one_of(audio, &self.audio) && is_one_of(video, &self.video)
+    }
+}
+
+/// None is, if there are none.
+fn is_one_of<T: PartialEq>(one: Option<T>, all: &[T]) -> bool {
+    one.map_or(all.is_empty(), |one| all.contains(&one))
+}
+
+/// See [`can_be_pushed`].
+pub(crate) fn pushed(essence: &str, codecs: &str) -> Option<Pushed> {
+    let is_one = matches!(essence, "audio/mp4" | "video/mp4");
+    // It isn't that sure of any without codecs.
+    if !is_one || can_play_type(essence, codecs) != CanPlay::Probably {
+        return None;
+    }
+    let mut pushed = Pushed {
+        audio: Vec::new(),
+        video: Vec::new(),
+        has_sbr: false,
+    };
+    for codec in codecs.split(',').map(str::trim_ascii) {
+        match codec {
+            "mp3" | "mp4a.69" | "mp4a.6B" => pushed.audio.push(AudioCodec::Mp3),
+            "opus" | "Opus" => pushed.audio.push(AudioCodec::Opus),
+            "flac" | "fLaC" => pushed.audio.push(AudioCodec::Flac),
+            _ if codec.starts_with("mp4a.") => {
+                pushed.audio.push(AudioCodec::Aac);
+                let has_sbr = matches!(codec, "mp4a.40.5" | "mp4a.40.05" | "mp4a.40.29");
+                pushed.has_sbr |= has_sbr;
+            }
+            _ if codec.starts_with("vp09.") => pushed.video.push(VideoCodec::Vp9),
+            _ => pushed.video.push(VideoCodec::H264),
+        }
+    }
+    Some(pushed)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{CanPlay, can_play_type};
+    use super::{CanPlay, can_be_pushed, can_play_type, pushed};
+    use crate::audio::AudioCodec;
+    use crate::video::VideoCodec;
 
     #[test]
     fn a_type_without_codecs() {
@@ -228,6 +303,72 @@ mod tests {
                 expected,
                 "{essence}; codecs={codecs:?}"
             );
+        }
+    }
+
+    /// As in `mediasource-is-type-supported.html` of web-platform-tests.
+    #[test]
+    fn a_type_that_a_page_gives_piece_by_piece() {
+        for (essence, codecs, expected) in [
+            ("", "", false),
+            ("audio/mp4", "", false),
+            ("audio/mp4", " ", false),
+            ("video/mp4", "", false),
+            ("audio/mp4", "bogus", false),
+            ("audio/mp4", "mp4a.40.2", true),
+            ("audio/mp4", "mp4a.40.5", true),
+            ("audio/mp4", "mp4a.67", true),
+            ("audio/mp4", "mp4a", false),
+            ("audio/mp4", "mp4a.40", false),
+            ("audio/mp4", "mp4a.40.", false),
+            ("audio/mp4", "mp4a.67.3", false),
+            ("audio/mp4", "avc1.4d001e", false),
+            ("video/mp4", "avc1.4d001e", true),
+            ("video/mp4", "avc1.42001e", true),
+            ("video/mp4", "avc1.42001e,mp4a.40.2", true),
+            ("video/mp4", " mp4a.40.5 , avc1.4d001e ", true),
+            ("video/mp4", "mp4a.40.2", true),
+            ("video/mp4", "Opus", true),
+            ("video/mp4", "vp09.00.10.08", true),
+            ("video/mp4", "avc1", false),
+            ("video/mp4", "vp8", false),
+            ("video/mp4", "vorbis", false),
+            // They play, but only as whole files.
+            ("video/x-m4v", "avc1.4d001e", false),
+            ("audio/x-m4a", "mp4a.40.2", false),
+            ("audio/mpeg", "mp3", false),
+            ("audio/wav", "1", false),
+            ("video/webm", "vp09.00.10.08", false),
+        ] {
+            let what = format!("{essence}, {codecs}");
+            assert_eq!(can_be_pushed(essence, codecs), expected, "{what}");
+        }
+    }
+
+    #[test]
+    fn what_a_page_says_that_it_gives() {
+        use AudioCodec::{Aac, Flac, Mp3, Opus};
+        use VideoCodec::{H264, Vp9};
+        let of = |codecs| {
+            let pushed = pushed("video/mp4", codecs).unwrap();
+            (pushed.audio, pushed.video, pushed.has_sbr)
+        };
+        for (codecs, audio, video, has_sbr) in [
+            ("mp4a.40.2", vec![Aac], vec![], false),
+            ("mp4a.67", vec![Aac], vec![], false),
+            ("mp4a.40.5", vec![Aac], vec![], true),
+            ("mp4a.40.05", vec![Aac], vec![], true),
+            ("mp4a.40.29", vec![Aac], vec![], true),
+            ("mp4a.40.5, mp4a.40.2", vec![Aac, Aac], vec![], true),
+            ("mp3", vec![Mp3], vec![], false),
+            ("mp4a.69", vec![Mp3], vec![], false),
+            ("mp4a.6B", vec![Mp3], vec![], false),
+            ("opus, Opus", vec![Opus, Opus], vec![], false),
+            ("flac,fLaC", vec![Flac, Flac], vec![], false),
+            ("avc3.42001e, flac", vec![Flac], vec![H264], false),
+            ("vp09.00.10.08, avc1.42001e", vec![], vec![Vp9, H264], false),
+        ] {
+            assert_eq!(of(codecs), (audio, video, has_sbr), "{codecs}");
         }
     }
 }

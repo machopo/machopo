@@ -15,6 +15,8 @@
 //! - [`VideoSink`]: where the pictures go, which are told ahead when each is seen.
 //! - [`Player`]: plays a file: has it read and decoded ahead, gives its sinks
 //!   what they need, and knows where it is.
+//! - [`ChunkDemuxer`]: what a player plays instead of a file, if a page gives it
+//!   piece by piece.
 //! - [`mime`]: which types can be played, for `canPlayType()`.
 //!
 //! Reading blocks: a source waits for bytes that haven't come. So a player does
@@ -38,6 +40,7 @@ mod audio_clock;
 mod audio_renderer_algorithm;
 mod audio_sink;
 mod bytes;
+mod chunk_demuxer;
 mod data_source;
 mod decoded_audio;
 mod demuxer;
@@ -47,10 +50,6 @@ mod ffmpeg_audio_decoder;
 mod ffmpeg_video_decoder;
 mod fields;
 mod file_cache;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "what plays it comes with the next steps")
-)]
 mod frame_processor;
 mod h264;
 mod id3;
@@ -60,10 +59,6 @@ mod mp3_frame;
 mod mp4_box;
 mod mp4_demuxer;
 mod mp4_samples;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "what plays it comes with the next steps")
-)]
 mod mp4_stream_parser;
 mod mp4_track;
 mod mp4_walk;
@@ -73,10 +68,6 @@ mod opus;
 mod packet_times;
 mod places;
 mod player;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "what plays it comes with the next steps")
-)]
 mod source_buffer_stream;
 mod stream_parser;
 mod symphonia_decoder;
@@ -99,12 +90,14 @@ use std::sync::Arc;
 pub use audio::{AudioBuffer, AudioCodec, AudioConfig, AudioDecoder, AudioPacket, AudioTrack};
 pub use audio_sink::{AudioEvent, AudioSink, AudioSinkFactory, AudioSource, Rendered};
 use bytes::Bytes;
+pub use chunk_demuxer::{AddError, ChunkDemuxer, SourceBufferState};
 pub use data_source::{DataSource, Jumps, ReadError};
 pub use demuxer::{Demuxer, Packet, Sought, Tracks};
 pub use download::{Download, DownloadClient, DownloadEvent, FileInfo, Ranges};
 use ffmpeg_audio_decoder::FfmpegAudioDecoder;
 use ffmpeg_video_decoder::FfmpegVideoDecoder;
 pub use file_cache::MAX_KEPT;
+pub use frame_processor::AppendMode;
 pub use media_threads::{MAX_MEDIA_THREADS, MediaThreads};
 use mp4_demuxer::Mp4Demuxer;
 use mpeg_audio_demuxer::MpegAudioDemuxer;

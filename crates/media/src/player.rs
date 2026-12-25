@@ -29,7 +29,7 @@ use crate::track_reader::{Read, Track, TrackReader};
 use crate::video::VideoInfo;
 use crate::video_frame::VideoFrame;
 use crate::video_sink::VideoOutput;
-use crate::{DataSource, Error, MediaThreads};
+use crate::{ChunkDemuxer, DataSource, Error, MediaThreads};
 
 mod file;
 mod video_renderer;
@@ -132,35 +132,40 @@ impl Player {
         preload: Preload,
         client: Box<dyn PlayerClient>,
     ) -> Self {
-        let tracks = match &video {
-            Some(_) => Tracks::SoundAndPictures,
-            None => Tracks::Sound,
-        };
-        let file = File::new(source, tracks);
-        Self::of(
-            file.reader(),
-            Some(file),
-            sinks,
-            video,
-            threads,
-            preload,
-            client,
-        )
+        let origin = Origin::File(File::new(source));
+        Self::of(origin, sinks, video, threads, preload, client)
     }
 
-    /// Of what `reader` reads: all that there is of it, unless that is a `file`.
+    /// The same, of what a page gives piece by piece. That is in memory already, so there
+    /// is nothing to be saved by reading less of it before it plays. Whoever has it given
+    /// more, or its end, calls [`loaded`](Self::loaded).
+    pub fn of_chunks(
+        chunks: ChunkDemuxer,
+        sinks: Arc<dyn AudioSinkFactory>,
+        video: Option<VideoOutput>,
+        threads: &MediaThreads,
+        client: Box<dyn PlayerClient>,
+    ) -> Self {
+        let origin = Origin::Page(chunks);
+        Self::of(origin, sinks, video, threads, Preload::Auto, client)
+    }
+
     fn of(
-        reader: TrackReader,
-        file: Option<File>,
+        origin: Origin,
         sinks: Arc<dyn AudioSinkFactory>,
         video: Option<VideoOutput>,
         threads: &MediaThreads,
         preload: Preload,
         client: Box<dyn PlayerClient>,
     ) -> Self {
+        let tracks = match &video {
+            Some(_) => Tracks::SoundAndPictures,
+            None => Tracks::Sound,
+        };
         let state = State {
-            reader: Some(reader),
-            file,
+            reader: Some(origin.reader(tracks)),
+            origin,
+            tracks,
             came: 0,
             lacked: None,
             seeks: 0,
@@ -337,15 +342,20 @@ impl Player {
     }
 
     /// More has come of what it plays. Of a file that nobody knew the length of,
-    /// that may be all, and it may show then how long it is.
+    /// that may be all, and it may show then how long it is. Or a page says that there
+    /// is no more, or that there is after all: it goes on from its end then.
     pub fn loaded(&self) {
         let mut state = self.0.lock();
         let lacked = state.is_dry();
         state.came = state.came.wrapping_add(1);
-        if state.is_to_measure() {
+        if state.is_reopened() {
+            self.0.go_on(&mut state);
+        } else if state.is_to_measure() {
             self.0.wake(&mut state);
         } else if lacked {
-            self.0.start(&mut state);
+            // Though more than half of enough may be there: if it doesn't play nothing
+            // else has it read on, and it would never say that there is enough.
+            self.0.wake(&mut state);
             self.0.sought.notify_all();
         }
     }
@@ -476,7 +486,7 @@ impl Drop for Player {
         // What it has for a source is this player.
         state.sink = None;
         self.0.close_pictures(&mut state);
-        if let Some(file) = &state.file {
+        if let Some(file) = state.origin.file() {
             file.source().abort();
         }
         drop(state);
@@ -500,14 +510,45 @@ pub(crate) struct Shared {
     signal: Arc<Signal>,
 }
 
+/// What a player plays.
+enum Origin {
+    File(File),
+    /// What a page puts together, piece by piece: it is all there, or isn't there yet.
+    Page(ChunkDemuxer),
+}
+
+impl Origin {
+    /// Reads `tracks` of it from its start.
+    fn reader(&self, tracks: Tracks) -> TrackReader {
+        match self {
+            Self::File(file) => file.reader(tracks),
+            Self::Page(chunks) => chunks.reader(tracks),
+        }
+    }
+
+    fn file(&self) -> Option<&File> {
+        match self {
+            Self::File(file) => Some(file),
+            Self::Page(_) => None,
+        }
+    }
+
+    fn file_mut(&mut self) -> Option<&mut File> {
+        match self {
+            Self::File(file) => Some(file),
+            Self::Page(_) => None,
+        }
+    }
+}
+
 /// A moment is a frame of the track. One that starts again counts on: they are
 /// those of its first round since it was last sent elsewhere, and then those of
 /// the next.
 struct State {
     /// None while the `Media` thread has it.
     reader: Option<TrackReader>,
-    /// None if a page puts together what it plays, piece by piece.
-    file: Option<File>,
+    origin: Origin,
+    tracks: Tracks,
     /// How many times more has come.
     came: u32,
     /// How many times it had when there was no more to be read, though that isn't
@@ -649,7 +690,8 @@ impl State {
     fn set_file_rate(&self) {
         let is_to_play = self.playing || self.preload == Preload::Auto;
         let track = self.track.filter(|_| is_to_play);
-        if let (Some(file), Some(count)) = (&self.file, track.and_then(|track| track.frames)) {
+        let count = track.and_then(|track| track.frames);
+        if let (Some(file), Some(count)) = (self.origin.file(), count) {
             let speed = self.algorithm.playback_rate().max(1.0);
             file.set_rate(count, f64::from(self.rate()) * speed);
         }
@@ -710,7 +752,7 @@ impl State {
     /// The first frame that it can go back to, if there is one.
     fn back_to(&self) -> Option<u64> {
         let margin = self.frames_in(Duration::from_secs(2));
-        let file = self.file.as_ref();
+        let file = self.origin.file();
         file.map_or(Some(0), |file| file.back_to(margin, self.reach))
     }
 
@@ -718,7 +760,7 @@ impl State {
     fn go_elsewhere(&mut self) {
         self.elsewhere = true;
         self.lacked = None;
-        if let Some(file) = &self.file {
+        if let Some(file) = self.origin.file() {
             // It may wait for what was to come next.
             file.source().interrupt(true);
         }
@@ -753,12 +795,29 @@ impl State {
         self.silent = true;
     }
 
+    /// Whether its end isn't that any more, as a page gives more after it.
+    fn is_reopened(&self) -> bool {
+        let is_waiting = match &self.origin {
+            Origin::File(_) => false,
+            Origin::Page(chunks) => chunks.is_waiting(),
+        };
+        is_waiting && self.end.is_some()
+    }
+
+    /// Whether there is more after what its sink has got, or may be, though that was
+    /// told otherwise: a page has given it since.
+    fn goes_on(&self) -> bool {
+        let given = self.algorithm.position();
+        let is_all = self.end.is_some_and(|end| given >= frames(end));
+        self.origin.file().is_none() && !is_all
+    }
+
     /// Whether how long it is can be told now, and couldn't as it was opened.
     fn is_to_measure(&self) -> bool {
         let unknown = self.track.is_some_and(|track| track.frames.is_none());
         // Where it is sent goes first: nothing else can be read till then.
         let may = unknown && !self.elsewhere;
-        may && self.file.as_ref().is_some_and(File::is_to_measure)
+        may && self.origin.file().is_some_and(File::is_to_measure)
     }
 
     /// Whether more is to be read, for there to be `enough`.
@@ -903,6 +962,24 @@ impl Shared {
         self.see_to_pictures(state);
     }
 
+    /// Its end isn't that any more: it goes on from there, once there is more.
+    fn go_on(self: &Arc<Self>, state: &mut State) {
+        let Some(end) = state.end.take() else {
+            return;
+        };
+        if state.over.take().is_some() {
+            state.heard = frames(end);
+            state.close_sink(end);
+            if state.playing {
+                self.open_sink(state);
+            }
+            self.starve(state);
+        }
+        self.start(state);
+        // Its thread may sleep until all is over.
+        self.sought.notify_all();
+    }
+
     /// [`State::position`]; and tells of one that nobody hears that it has
     /// started again.
     fn position(&self, state: &mut State, now: TimeTicks) -> f64 {
@@ -972,16 +1049,16 @@ impl Shared {
             let wants_sound = match self.next(&mut state) {
                 Next::Read { wants_sound } => wants_sound,
                 Next::Measure => {
-                    let again = state.file.as_ref().map(File::reader);
+                    let mut again = state.origin.reader(state.tracks);
                     drop(state);
-                    let read = again.map(|mut again| again.read(0, true));
+                    let read = again.read(0, true);
                     state = self.lock();
                     // It may have been interrupted.
                     let measured = !state.elsewhere;
-                    if let Some(file) = &mut state.file {
+                    if let Some(file) = state.origin.file_mut() {
                         file.measured = measured;
                     }
-                    if let Some(Ok(Read::Track(track, _))) = read
+                    if let Ok(Read::Track(track, _)) = read
                         && let Some(frames) = track.frames
                     {
                         self.has_frames(&mut state, frames);
@@ -1004,7 +1081,7 @@ impl Shared {
             };
             let from = state.next_frame();
             let elsewhere = std::mem::take(&mut state.elsewhere);
-            if let Some(file) = state.file.as_ref().filter(|_| elsewhere) {
+            if let Some(file) = state.origin.file().filter(|_| elsewhere) {
                 file.source().interrupt(false);
             }
             state.set_file_rate();
@@ -1028,7 +1105,7 @@ impl Shared {
                 state.lacked = Some(came);
             }
             self.took(&mut state, read, video_to);
-            if let Some((file, place)) = state.file.as_mut().zip(place) {
+            if let Some((file, place)) = state.origin.file_mut().zip(place) {
                 file.is_at(place);
             }
             let video = state.video.as_ref();
@@ -1119,8 +1196,10 @@ impl Shared {
             }
             Ok(Read::End(shown)) => {
                 let end = state.decoded.end();
-                let known = state.track.and_then(|track| track.frames);
-                self.has_frames(state, shown.or(known).unwrap_or(end));
+                if state.origin.file().is_some() {
+                    let known = state.track.and_then(|track| track.frames);
+                    self.has_frames(state, shown.or(known).unwrap_or(end));
+                }
                 self.is_decoded_to(state, end);
             }
             Ok(Read::NotYet) => {}
@@ -1153,7 +1232,8 @@ impl Shared {
     fn is_decoded_to(&self, state: &mut State, end: u64) {
         let is_there = frames(end) <= self.position(state, TimeTicks::now());
         let is_short = state.next_frame() < state.frames_for(SHORTEST_ROUND);
-        let is_gone = state.back_to() != Some(0);
+        // A page may have taken out any of it.
+        let is_gone = state.origin.file().is_none() || state.back_to() != Some(0);
         if !state.looping || is_there || is_short || is_gone {
             state.end = Some(end);
             return;
@@ -1288,6 +1368,15 @@ impl AudioSource for Source {
                         clock.until = Some(frame);
                     }
                     match reason {
+                        StopReason::Ended if state.goes_on() => {
+                            // Its sink was told so before there was more.
+                            let from = clamp_floor(state.algorithm.position());
+                            state.heard = self.player.position(&mut state, at);
+                            state.close_sink(from);
+                            self.player.open_sink(&mut state);
+                            self.player.starve(&mut state);
+                            self.player.settle(&mut state);
+                        }
                         StopReason::Ended => self.player.end(&mut state, at),
                         StopReason::Starved => self.player.starve(&mut state),
                         // And it plays again.
@@ -1329,9 +1418,10 @@ impl AudioSource for Source {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::audio::{AudioCodec, AudioConfig, AudioPacket, AudioTrack};
+    use crate::audio::{AudioCodec, AudioConfig, AudioTrack};
     use crate::demuxer::{Demuxer, Packet};
-    use crate::{Jumps, ReadError};
+    use crate::stream_parser::{CodedFrame, Parsed, TrackKind};
+    use crate::{Jumps, ReadError, SourceBufferState, chunk_demuxer};
 
     /// A file of one channel at 8 kHz, that has so many frames.
     struct Silence(u32);
@@ -1442,65 +1532,84 @@ pub(crate) mod tests {
     }
 
     /// Sound that a page gives bit by bit, of one channel at 8 kHz.
-    #[derive(Clone, Default)]
-    struct Given(Arc<Mutex<Bits>>);
-
-    #[derive(Default)]
-    struct Bits {
-        /// How many frames there are, of those that nobody has read, after so many.
-        left: u64,
-        read: u64,
-        is_all: bool,
-        /// Happens as somebody has found that there is no more.
-        meanwhile: Option<Box<dyn FnOnce() + Send>>,
+    struct Given {
+        chunks: ChunkDemuxer,
+        buffer: SourceBufferState,
+        /// How many frames there are, with those that are left out.
+        frames: u64,
+        /// What comes next doesn't go on after what there is.
+        is_first: bool,
     }
 
     impl Given {
-        fn lock(&self) -> MutexGuard<'_, Bits> {
-            self.0.lock().unwrap()
+        fn of(chunks: ChunkDemuxer) -> Self {
+            let config = AudioConfig {
+                codec: AudioCodec::PcmU8,
+                sample_rate: 8_000,
+                channels: 1,
+                extra_data: Box::default(),
+            };
+            Self {
+                buffer: chunk_demuxer::tests::buffer_of(&chunks, Some(config), None),
+                chunks,
+                frames: 0,
+                is_first: false,
+            }
         }
 
-        fn give(&self, frames: u64) {
-            self.lock().left += frames;
+        /// `frames` more, in pieces of 80.
+        fn give(&mut self, frames: u64) {
+            if std::mem::take(&mut self.is_first) {
+                self.buffer.reset();
+            }
+            for _ in 0..frames / 80 {
+                let time = i64::try_from(self.frames * 125).unwrap();
+                let frame = CodedFrame {
+                    data: vec![0; 80].into(),
+                    pts: time,
+                    dts: time,
+                    duration: 10_000,
+                    skip_start: 0,
+                    skip_end: 0,
+                    is_key: true,
+                };
+                let frame = Parsed::Frame(TrackKind::Sound, frame);
+                self.buffer.take(frame).unwrap();
+                self.frames += 80;
+            }
+        }
+
+        /// The next `frames` are never given.
+        fn leave_out(&mut self, frames: u64) {
+            self.frames += frames;
+            self.is_first = true;
         }
     }
 
-    struct GivenDemuxer(Given, AudioTrack);
+    /// Something happens as somebody has found that there is no more.
+    struct Meanwhile(Box<dyn Demuxer>, Option<Box<dyn FnOnce() + Send>>);
 
-    impl Demuxer for GivenDemuxer {
+    impl Demuxer for Meanwhile {
         fn audio(&self) -> Option<&AudioTrack> {
-            Some(&self.1)
+            self.0.audio()
         }
 
         fn next_packet(&mut self) -> Result<Option<Packet>, Error> {
-            let mut bits = self.0.lock();
-            if bits.left == 0 {
-                let meanwhile = bits.meanwhile.take();
-                drop(bits);
-                if let Some(meanwhile) = meanwhile {
-                    meanwhile();
-                }
-                return Ok(None);
+            let packet = self.0.next_packet()?;
+            if packet.is_none()
+                && let Some(meanwhile) = self.1.take()
+            {
+                meanwhile();
             }
-            let start = bits.read;
-            bits.read += 80;
-            bits.left -= 80;
-            Ok(Some(Packet::Audio(AudioPacket {
-                data: vec![0; 80].into(),
-                start,
-                skip_start: 0,
-                skip_end: 0,
-            })))
+            Ok(packet)
         }
 
         fn is_waiting(&self) -> bool {
-            !self.0.lock().is_all
+            self.0.is_waiting()
         }
 
         fn seek(&mut self, to: u64) -> Result<Sought, Error> {
-            let mut bits = self.0.lock();
-            (bits.left, bits.read) = (0, to);
-            Ok(Sought::Exactly)
+            self.0.seek(to)
         }
     }
 
@@ -1520,31 +1629,14 @@ pub(crate) mod tests {
     }
 
     /// A player that nobody hears, with no thread but the test's, of what a page
-    /// gives. What it is isn't known before there is some.
+    /// gives.
     fn given() -> (Player, Given, Told) {
-        let (given, told) = (Given::default(), Told::default());
-        let track = AudioTrack {
-            config: AudioConfig {
-                codec: AudioCodec::PcmU8,
-                sample_rate: 8_000,
-                channels: 1,
-                extra_data: Box::default(),
-            },
-            frames: None,
-        };
-        let bits = given.clone();
-        let reader = TrackReader::New(Box::new(move || {
-            let demuxer = GivenDemuxer(bits.clone(), track.clone());
-            let is_known = bits.lock().left > 0;
-            Ok(is_known.then(|| Box::new(demuxer) as Box<dyn Demuxer>))
-        }));
-        let player = Player::of(
-            reader,
-            None,
+        let (given, told) = (Given::of(ChunkDemuxer::new()), Told::default());
+        let player = Player::of_chunks(
+            given.chunks.clone(),
             Arc::new(NoSinks),
             None,
             &MediaThreads::new(0),
-            Preload::Auto,
             Box::new(told.clone()),
         );
         (player, given, told)
@@ -1569,10 +1661,12 @@ pub(crate) mod tests {
 
     #[test]
     fn what_a_page_gives_later_is_not_waited_for() {
-        let (player, given, told) = given();
+        let (player, mut given, told) = given();
         // No thread is kept, nor taken for nothing.
         assert!(works_now(&player));
+        assert_eq!(told.take(), [METADATA]);
         player.play();
+        assert!(works_now(&player));
         assert!(!works_now(&player));
         assert_eq!(told.take(), []);
 
@@ -1583,8 +1677,7 @@ pub(crate) mod tests {
         assert_eq!(player.position(TimeTicks::now()), 0.3);
         let current = PlayerEvent::Ready(Ready::Current);
         let future = PlayerEvent::Ready(Ready::Future);
-        assert_eq!(told.take(), [METADATA, current, future, current]);
-        player.set_preload(Preload::Auto);
+        assert_eq!(told.take(), [current, future, current]);
         player.loaded();
         assert!(works_now(&player));
         assert_eq!(told.take(), []);
@@ -1595,26 +1688,179 @@ pub(crate) mod tests {
         assert!(works_now(&player));
         assert_eq!(player.position(TimeTicks::now()), 0.3);
         assert_eq!(told.take(), []);
-        given.lock().is_all = true;
+        given.chunks.end_of_stream();
         player.loaded();
         assert!(works_now(&player));
         assert_eq!(player.position(TimeTicks::now()), 0.4);
-        let told = told.take();
+        // How long it is is the page's to say.
         let ready = PlayerEvent::Ready(Ready::Enough);
-        assert_eq!(told[..2], [PlayerEvent::Duration(0.4), ready]);
-        assert!(matches!(told[2..], [PlayerEvent::Ended { .. }]));
+        let told = told.take();
+        assert!(matches!(told[..], [first, PlayerEvent::Ended { .. }] if first == ready));
+    }
+
+    /// It doesn't play, so nothing but what comes has it read on.
+    #[test]
+    fn it_reads_on_though_there_is_half_of_enough() {
+        let (player, mut given, told) = given();
+        given.give(2_400);
+        player.loaded();
+        assert!(works_now(&player));
+        let future = PlayerEvent::Ready(Ready::Future);
+        assert_eq!(told.take().last(), Some(&future));
+        given.give(1_600);
+        player.loaded();
+        assert!(works_now(&player));
+        assert_eq!(told.take(), [PlayerEvent::Ready(Ready::Enough)]);
+        // It wants no more.
+        given.give(800);
+        player.loaded();
+        assert!(!works_now(&player));
+    }
+
+    #[test]
+    fn what_it_is_is_not_known_before_the_page_says_so() {
+        let chunks = ChunkDemuxer::new();
+        let told = Told::default();
+        let threads = MediaThreads::new(0);
+        let client = Box::new(told.clone());
+        let player = Player::of_chunks(chunks.clone(), Arc::new(NoSinks), None, &threads, client);
+        assert!(works_now(&player));
+        // It isn't asked again for nothing.
+        player.set_preload(Preload::Auto);
+        player.play();
+        assert!(!works_now(&player));
+        assert_eq!(told.take(), []);
+        let mut given = Given::of(chunks);
+        given.give(80);
+        player.loaded();
+        assert!(works_now(&player));
+        assert_eq!(told.take(), [METADATA, PlayerEvent::Ready(Ready::Current)]);
+    }
+
+    #[test]
+    fn a_page_goes_on_after_the_end() {
+        let (player, mut given, told) = given();
+        let ended = |told: &Told| {
+            let is_end = |event: &PlayerEvent| matches!(event, PlayerEvent::Ended { .. });
+            told.take().iter().filter(|event| is_end(event)).count()
+        };
+        given.give(800);
+        given.chunks.end_of_stream();
+        player.play();
+        assert!(works_now(&player));
+        assert_eq!(ended(&told), 1);
+        // That it is told of nothing new changes nothing.
+        player.loaded();
+        assert!(!works_now(&player));
+        assert_eq!((player.position(TimeTicks::now()), ended(&told)), (0.1, 0));
+
+        // It waits there, as it would if it had never been the end.
+        given.chunks.reopen();
+        player.loaded();
+        assert!(works_now(&player));
+        assert_eq!(player.position(TimeTicks::now()), 0.1);
+        assert_eq!(told.take(), [PlayerEvent::Ready(Ready::Current)]);
+        given.give(2_400);
+        player.loaded();
+        assert!(works_now(&player));
+        assert_eq!(player.position(TimeTicks::now()), 0.4);
+
+        // And if the page has it paused by then.
+        given.chunks.end_of_stream();
+        player.loaded();
+        assert!(works_now(&player));
+        assert_eq!(ended(&told), 1);
+        player.pause();
+        given.chunks.reopen();
+        player.loaded();
+        assert!(works_now(&player));
+        assert_eq!(told.take(), [PlayerEvent::Ready(Ready::Current)]);
+        given.give(2_400);
+        player.loaded();
+        assert!(works_now(&player));
+        assert_eq!(player.position(TimeTicks::now()), 0.4);
+        player.play();
+        given.chunks.end_of_stream();
+        player.loaded();
+        assert!(works_now(&player));
+        assert_eq!((player.position(TimeTicks::now()), ended(&told)), (0.7, 1));
+    }
+
+    /// Only its end isn't there any more, and it isn't there yet.
+    #[test]
+    fn a_page_goes_on_before_the_end_is_heard() {
+        let (player, mut given, told) = given();
+        given.give(1_600);
+        given.chunks.end_of_stream();
+        assert!(works_now(&player));
+        assert_eq!(player.0.lock().end, Some(1_600));
+        assert!(told.take().ends_with(&[PlayerEvent::Ready(Ready::Enough)]));
+        given.chunks.reopen();
+        given.give(80);
+        player.loaded();
+        assert!(works_now(&player));
+        let state = player.0.lock();
+        assert_eq!((state.end, state.decoded.end()), (None, 1_680));
+        assert_eq!(told.take(), []);
+    }
+
+    /// The page seeks: it may have taken out what is there first.
+    #[test]
+    fn what_a_page_gives_does_not_go_on_from_its_start_by_itself() {
+        let (player, mut given, _) = given();
+        given.give(1_600);
+        given.chunks.end_of_stream();
+        player.set_loop(true);
+        assert!(works_now(&player));
+        assert_eq!(player.0.lock().end, Some(1_600));
+        player.set_loop(true);
+        assert_eq!(player.0.lock().end, Some(1_600));
+    }
+
+    /// Silence is made only of what is missing for less than a frame or two.
+    #[test]
+    fn it_waits_where_something_is_missing() {
+        let (player, mut given, told) = given();
+        given.give(2_400);
+        given.leave_out(1_600);
+        given.give(2_400);
+        player.play();
+        assert!(works_now(&player));
+        assert_eq!(player.position(TimeTicks::now()), 0.3);
+        // It doesn't help that there is no more after that.
+        given.chunks.end_of_stream();
+        player.loaded();
+        assert!(works_now(&player));
+        assert_eq!(player.position(TimeTicks::now()), 0.3);
+        assert!(told.take().ends_with(&[PlayerEvent::Ready(Ready::Current)]));
+        given.chunks.reopen();
+        (given.frames, given.is_first) = (2_400, true);
+        given.give(1_600);
+        given.chunks.end_of_stream();
+        player.loaded();
+        assert!(works_now(&player));
+        assert_eq!(player.position(TimeTicks::now()), 0.8);
+        assert!(matches!(told.take()[..], [.., PlayerEvent::Ended { .. }]));
     }
 
     #[test]
     fn what_comes_as_it_is_found_missing_is_there() {
-        let (player, given, _) = given();
+        let (player, mut given, _) = given();
         given.give(80);
-        let player = Arc::new(player);
-        let (later, more) = (Arc::clone(&player), given.clone());
-        given.lock().meanwhile = Some(Box::new(move || {
-            more.give(160);
-            later.loaded();
-        }));
+        let chunks = given.chunks.clone();
+        let (player, given) = (Arc::new(player), Arc::new(Mutex::new(given)));
+        let mut meanwhile = Some({
+            let (player, given) = (Arc::clone(&player), Arc::clone(&given));
+            Box::new(move || {
+                given.lock().unwrap().give(160);
+                player.loaded();
+            }) as Box<dyn FnOnce() + Send>
+        });
+        player.0.lock().reader = Some(TrackReader::New(Box::new(move || {
+            let demuxer = chunks.demuxer(Tracks::Sound)?;
+            let meanwhile = meanwhile.take();
+            Ok(demuxer.map(|demuxer| Box::new(Meanwhile(demuxer, meanwhile)) as _))
+        })));
         assert!(works_now(&player));
         assert_eq!(player.0.lock().decoded.end(), 240);
         assert!(player.0.lock().is_dry());
@@ -1622,13 +1868,14 @@ pub(crate) mod tests {
 
     #[test]
     fn where_it_is_sent_there_may_be_more() {
-        let (player, given, _) = given();
+        let (player, mut given, _) = given();
         given.give(80);
         assert!(works_now(&player));
         assert!(!works_now(&player));
         player.seek(1.0);
         assert!(works_now(&player));
         assert!(!works_now(&player));
+        given.leave_out(7_920);
         given.give(80);
         player.loaded();
         assert!(works_now(&player));
@@ -1639,7 +1886,7 @@ pub(crate) mod tests {
 
     #[test]
     fn what_is_not_there_yet_is_looked_for_when_the_rest_is_over() {
-        let (player, given, _) = given();
+        let (player, mut given, _) = given();
         given.give(2_400);
         player.play();
         let sleeps = works(&player, &mut reader_of(&player));
@@ -1650,12 +1897,12 @@ pub(crate) mod tests {
     /// Its time goes on while its thread does nothing but watch it.
     #[test]
     fn what_comes_while_there_is_some_is_read_then() {
-        let (player, given, _) = given();
+        let (player, mut given, _) = given();
         // A bit less than is read ahead.
         given.give(15_200);
         player.play();
         std::thread::scope(|scope| {
-            scope.spawn(|| works_now(&player));
+            scope.spawn(|| Arc::clone(&player.0).work());
             while !player.0.lock().is_dry() {
                 std::thread::yield_now();
             }
@@ -1667,6 +1914,30 @@ pub(crate) mod tests {
             // It wasn't left to when all that was there is over.
             assert!(player.position(TimeTicks::now()) < 1.9);
             // It has nothing to watch then.
+            player.pause();
+            player.seek(0.0);
+        });
+    }
+
+    /// Nor what comes after it was said that nothing does.
+    #[test]
+    fn what_comes_after_the_end_is_read_while_there_is_some() {
+        let (player, mut given, _) = given();
+        given.give(15_200);
+        given.chunks.end_of_stream();
+        player.play();
+        std::thread::scope(|scope| {
+            scope.spawn(|| Arc::clone(&player.0).work());
+            while player.0.lock().end.is_none() {
+                std::thread::yield_now();
+            }
+            given.chunks.reopen();
+            given.give(800);
+            player.loaded();
+            while player.0.lock().decoded.end() < 16_000 {
+                std::thread::yield_now();
+            }
+            assert!(player.position(TimeTicks::now()) < 1.9);
             player.pause();
             player.seek(0.0);
         });
