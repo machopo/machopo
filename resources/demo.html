@@ -1957,7 +1957,13 @@
          After a click on one of these it does what that says, wherever it is. Its pictures go with
          its sound, take no work of the page's, and fill the frame around them as
          <code>object-fit</code> says.</p>
-      <video id="video-film" autoplay loop muted playsinline
+      <p>Its own controls (<code>controls</code>) are over the pictures while they are used: they go
+         once nothing has moved there for 2.5 seconds, and the pointer with them. A click on the
+         pictures plays or pauses it, two fill the screen with it, and there it has controls even
+         without that attribute. Till it plays there is a picture in its place
+         (<code>poster</code>).</p>
+      <video id="video-film" controls autoplay loop muted playsinline
+             poster="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='320' height='160'><rect width='320' height='160' fill='%23174ea6'/><circle cx='160' cy='80' r='48' fill='%23fbbc04'/></svg>"
              style="width: 320px; height: 160px; background: #202124; display: block"></video>
       <p>
         <button id="video-play-btn" type="button">Play</button>
@@ -1979,8 +1985,14 @@
             <option>none</option>
           </select></label>
       </p>
+      <p>
+        <button id="video-load-btn" type="button">Load it again</button>
+        <button id="video-fill-btn" type="button">Fill the screen</button>
+        <label><input id="video-controls" type="checkbox" checked> Controls</label>
+      </p>
       <p><span id="video-note">Not played yet.</span> <span id="video-time"></span>
-         <span id="video-size"></span> <span id="video-hidden"></span></p>
+         <span id="video-size"></span> <span id="video-hidden"></span>
+         <span id="video-fills"></span></p>
     </div>
     <script>
       (() => {
@@ -1991,6 +2003,16 @@
         on("video-pause-btn", "click", () => film.pause());
         on("video-start-btn", "click", () => (film.currentTime = 0));
         on("video-last-btn", "click", () => (film.currentTime = 2));
+        on("video-load-btn", "click", () => {
+          film.autoplay = false;
+          film.load();
+        });
+        on("video-fill-btn", "click", () => film.requestFullscreen());
+        on("video-controls", "change", (event) => (film.controls = event.target.checked));
+        film.addEventListener("fullscreenchange", () => {
+          document.getElementById("video-fills").textContent =
+            document.fullscreenElement === film ? "It fills the screen." : "It is on the page again.";
+        });
         on("video-sound", "change", (event) => (film.muted = !event.target.checked));
         on("video-loop", "change", (event) => (film.loop = event.target.checked));
         on("video-fit", "change", (event) => (film.style.objectFit = event.target.value));
@@ -2006,6 +2028,10 @@
         };
         for (const type of ["playing", "timeupdate", "seeked", "pause", "ended"])
           film.addEventListener(type, say);
+        film.addEventListener("loadstart", () => {
+          document.getElementById("video-note").textContent = "Not played yet.";
+          document.getElementById("video-time").textContent = "";
+        });
         film.addEventListener("pause", () => {
           if (document.hidden)
             document.getElementById("video-hidden").textContent =

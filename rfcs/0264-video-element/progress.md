@@ -24,7 +24,7 @@
 | 3b 控制列的樣子：兩排、漸層，太窄時收進「⋮」；等資料時轉圈 | ✅ | 2026-12-25 |
 | 3c 播放中 2.5 秒沒有動就藏起來，連同游標；點影片播放或暫停；鍵盤 | ✅ | 2026-12-25 |
 | 3d 全螢幕：按鈕、點兩下、沒有 `controls` 時給控制列 | ✅ | 2026-12-25 |
-| 3e WPT、情境、`about:demo`、整段的檢查 | | |
+| 3e WPT、情境、`about:demo`、整段的檢查 | ✅ | 2026-12-25 |
 | 4 script 拿得到畫面 | | |
 
 ## 驗收
@@ -131,6 +131,8 @@
 | | 沒有畫面、外面的頁面不准、`controlslist=nofullscreen` 時不能按；已經在全螢幕時一定能離開 | `cargo test -p dom --test it media_controls`：`what_a_video_fills_the_screen_with` |
 | | 沒有 `controls` 的影片在全螢幕時有控制列，也會藏，離開或拿掉就沒有；`<audio>` 不會 | 同上：`a_video_that_fills_the_screen_has_controls`、`the_controls_of_a_video_that_fills_the_screen_hide`；`dom_api`：`a_video_without_controls_that_fills_the_screen` |
 | | 太窄時先收時間，再收全螢幕，再收靜音，寬度和 Chrome 一樣 | `cargo test -p dom --lib media_controls`、`cargo test -p dom --test it media_controls`：`what_there_is_no_room_for_over_a_video` |
+| 3e | `about:demo` 的影片：點一下播放，播放中控制列和游標藏起來，點兩下進全螢幕、Escape 離開；沒有 `controls` 時在全螢幕裡一樣能暫停、用鍵盤走到按鈕離開；重新載入時顯示封面 | `python3 scripts/test.py scenarios video-controls`（真的視窗加 `--window`） |
+| | 有東西在全螢幕時，底下的頁面不能捲，也看不到它的捲軸；`<body>` 自己在全螢幕時捲得動 | `cargo test -p layout --test it fills_the_screen` |
 
 ## 做過的檢查
 
@@ -328,3 +330,13 @@
 - **時間估得寬了 1 px**：比 26 種寬度時發現，`0:00` 在 Chrome 估成 27 px，這裡是 28 px，所以剛好在那 1 px 的寬度藏得比 Chrome 早（`<audio>` 也是）。照 Chromium 的數字改了（冒號 3 px，斜線和空格一共 9 px），`<video>` 的 26 種和 Chrome 都一樣。窄於 118 px 的 `<audio>` 還是不同：Chrome 第一次排的時候把還沒顯示的按鈕當成 48 px，所以先收靜音。
 - **WPT**：`fullscreen/`、`css/selectors/` 和 3c 那幾個目錄，485 個測試，沒有退步。
 - mutation test：弄壞 70 個地方，漏了 12 個。1 個是多餘的檢查，拿掉了；10 個補了測試，重跑都抓到；剩下 1 個是等價的（`docs/test-gaps.md`）。
+
+**3e**
+
+2026-12-25，同一台。
+
+- **真視窗找到的一個錯，已改**：影片在全螢幕時，頁面的捲軸還會出現在它上面，滾輪也還會捲底下的頁面。Chrome、Firefox、Safari 都不讓 viewport 在這時候捲（根元素自己進全螢幕的除外），現在一樣（`layout` 的 `document_boxes`，照 Firefox 的做法）。順便修了 `<body>` 自己進全螢幕時捲不動：它的 `overflow` 那時留給自己。和 Chrome 152 開同三頁比過，滾輪、script 的捲動都一樣；一個地方比 Chrome 好：`overflow` 寫在 `<body>` 上的頁面，影片進全螢幕再離開，Chrome 會跳回最上面，這裡留在原處。單獨 commit；弄壞 4 個地方都抓到。
+- **WPT**：沒有新的可以收。用到 `controls`、`poster`、全螢幕而還沒納管的 49 個檔案試了一遍：沒過的是還沒做的功能（`<track>`、`loading=lazy`、`<embed>`、`:buffering`、`focusgroup`、Paint Timing……），會過的 8 個只是剛好（測的是 `loading=lazy`、`<track>` 或別的東西）。
+- **整段**：`cargo test --workspace` 10,127 個過、1 個沒過（3 個 ignored），clippy、`cargo fmt --check`、八個 `sanity.py` 都過。WPT 跑 `fullscreen/`、`css-backgrounds/`、`the-select-element/`、`the-label-element/` 和所有納管的裡面用到 `<audio>` 或 `<video>` 的：1,021 個測試、8,233 項檢查，都和預期一樣（12 個停用）；reftest 170 個、情境 168 次都過。真視窗的 `video`、`video-controls`、`fullscreen` 過，截圖看過。改了捲動之後，`layout`、`paint`、`renderer`、`shell` 的測試、`fullscreen/`、`the-video-element/`、`css-overflow/`、`css-contain/`、`popovers/` 和這三份情境重跑過，沒有退步。
+- **沒過的那 1 個是 `net` 的測試自己的問題**，和影片無關：`the_response_ends_once_its_body_has_come` 從收到 header 算伺服器等了多久，但是伺服器送出 header 就開始等，client 忙的時候晚一點才讀到，量到的就不到 150 ms（這次差 4 微秒）。改成從送出請求算，單獨 commit；把結束的時刻弄壞還是抓得到，重跑 60 次都過。
+- 沒有跑 `test.py boundary`：這一段沒有動到 Browser 和 renderer 之間的東西。

@@ -1,0 +1,50 @@
+# about:demo's test card, a <video> with controls of its own: a click on its
+# pictures plays it, and while it plays the controls go once nothing moves
+# there, and the pointer with them. Two clicks fill the screen with it, and
+# Escape leaves that. It has controls there also without its `controls`: a
+# click pauses it, and the button to leave is reached by keys. Loaded again it
+# shows its poster.
+#
+# Two clicks within 300 ms are a double click, whatever is waited for between
+# them: here each of them comes after something that takes longer. The time
+# changes four times a second, so the controls have faded out after some.
+window size=800x600
+navigate about:demo
+wait-loaded
+scroll-to #video-film
+wait-text #video-note "Playing."
+click #video-pause-btn
+wait-text #video-note "Paused."
+click #video-film
+wait-text #video-note "Playing."
+wait-cursor none
+wait-change #video-time
+wait-change #video-time
+wait-change #video-time
+wait-change #video-time
+wait-change #video-time
+wait-change #video-time
+screenshot hidden
+dblclick #video-film
+wait-text #video-fills "It fills the screen."
+wait-text #video-note "Playing."
+key Escape
+wait-text #video-fills "It is on the page again."
+click #video-controls
+click #video-fill-btn
+wait-text #video-fills "It fills the screen."
+click #video-film
+wait-text #video-note "Paused."
+wait-cursor default
+key Tab
+key Tab
+key Tab
+key Tab
+screenshot fills-the-screen
+key Enter
+wait-text #video-fills "It is on the page again."
+capture last-picture
+click #video-load-btn
+wait-text #video-note "Not played yet."
+expect-differs last-picture #video-film
+screenshot poster

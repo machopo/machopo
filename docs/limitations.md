@@ -286,7 +286,7 @@
 - `HTMLMediaElement` 沒有 `loading`（`loading=lazy` 的 `<audio>` 馬上載入）、`srcObject`、`textTracks`、`audioTracks`、`videoTracks`、`addTextTrack()`、`captureStream()`、`setSinkId()`、`mediaKeys`；CSS 沒有 `:playing`、`:paused`、`:seeking`、`:buffering`、`:stalled`、`:muted`、`:volume-locked`。
 - `<audio controls>` 的控制列照 Chrome 152（300 × 54，太窄時藏掉的順序也是），不同的地方：
   - 「⋮」直接列出 8 種速度，沒有「下載」，所以 `controlsList` 只有 `noplaybackrate`（和 `<video>` 的 `nofullscreen`）有作用；有了它、或長度是無限的（電台）時沒有「⋮」（Chrome 還有「下載」）。
-  - 窄於 118 px 時先收起來的是「⋮」，不是靜音。
+  - 窄於 118 px 的 `<audio>` 先收起來的是「⋮」，不是靜音。
   - 靜音的圖示是喇叭加一個叉（Chrome 是一條斜線）；時間的文字往左約半個 pixel；選單裡的「Normal」只有英文。
   - 焦點在 `<audio>` 本身時的方向鍵、Home、End、Space 在頁面的 listener 之後才做，頁面能用 `preventDefault()` 擋掉（Chrome 在那之前就做了）。
   - 進度條上「載入好的」那一段只到播放位置後面約 10 秒份（最少 2 MiB）：machopo 只先下載那麼多。
