@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Makes the files with pictures: `h264.packets` and `vp9.packets`, which `media_ffmpeg` has for its tests, each twice,
-and the sound of `chirp.m4a` or of `chirp-opus.oga`; and `h264_grays.packets` and `h264_large.packets`, once, with none.
+and the sound of `chirp.m4a` or of `chirp-opus.oga`; and `h264_grays.packets`, `h264_large.packets` and
+`vp9_hidden.packets`, once, with none.
 
     python3 crates/media/tests/data/pictures.py
 
@@ -49,13 +50,16 @@ def h264(name: str) -> bytes:
     return stream
 
 
-def main() -> None:
-    _, frames = clip("vp9")
-    # A file of nothing but them (IVF), of 177 by 145, 24 a second.
-    ivf = struct.pack("<4s2H4s2H4I", b"DKIF", 0, 32, b"VP90", 177, 145, 24, 1, len(frames), 0)
+def vp9(name: str, width: int, height: int) -> bytes:
+    """The clip `name` as a file of nothing but it (IVF), 24 a second."""
+    _, frames = clip(name)
+    stream = struct.pack("<4s2H4s2H4I", b"DKIF", 0, 32, b"VP90", width, height, 24, 1, len(frames), 0)
     for time, frame in enumerate(frames):
-        ivf += struct.pack("<IQ", len(frame), time) + frame
+        stream += struct.pack("<IQ", len(frame), time) + frame
+    return stream
 
+
+def main() -> None:
     shown = "+".join(f"{time}*eq(N,{at})" for at, time in enumerate(SHOWN))
     times = f"setts=pts='({shown})/(24*TB)':dts='(N-2)/(24*TB)':duration='1/(24*TB)'"
     in_order = "setts=pts='N/(24*TB)':dts='N/(24*TB)':duration='1/(24*TB)'"
@@ -67,8 +71,10 @@ def main() -> None:
         grays.write_bytes(h264("h264_grays"))
         large = Path(directory, "large.h264")
         large.write_bytes(h264("h264_large"))
-        vp9 = Path(directory, "one.ivf")
-        vp9.write_bytes(ivf)
+        small = Path(directory, "one.ivf")
+        small.write_bytes(vp9("vp9", 177, 145))
+        hidden = Path(directory, "hidden.ivf")
+        hidden.write_bytes(vp9("vp9_hidden", 640, 360))
         for arguments in [
             # What says how all of them are decoded is in the file's index.
             ["-framerate", "24", "-i", raw, *copy, "-bsf:v", f"{times},filter_units=remove_types=7|8"]
@@ -76,11 +82,12 @@ def main() -> None:
             ["-stream_loop", "1", "-i", once, "-i", OUT / "chirp.m4a", "-t", "2", *copy, OUT / "pictures.mp4"],
             ["-i", OUT / "pictures.mp4", *copy, "-movflags", "+frag_keyframe+delay_moov+default_base_moof"]
             + [OUT / "pictures-fragments.mp4"],
-            ["-stream_loop", "1", "-i", vp9, "-i", OUT / "chirp-opus.oga", "-t", "2", *copy, OUT / "pictures.webm"],
+            ["-stream_loop", "1", "-i", small, "-i", OUT / "chirp-opus.oga", "-t", "2", *copy, OUT / "pictures.webm"],
             ["-framerate", "24", "-i", grays, *copy, "-bsf:v", f"{in_order},filter_units=remove_types=7|8"]
             + ["-video_track_timescale", "12288", OUT / "grays.mp4"],
             ["-framerate", "24", "-i", large, *copy, "-bsf:v", f"{times},filter_units=remove_types=7|8"]
             + ["-video_track_timescale", "12288", OUT / "moving.mp4"],
+            ["-i", hidden, *copy, OUT / "moving.webm"],
         ]:
             subprocess.run(["ffmpeg", "-hide_banner", "-v", "error", "-y", *arguments], check=True)
 

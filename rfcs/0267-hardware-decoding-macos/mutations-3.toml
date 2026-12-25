@@ -215,3 +215,18 @@ file = "crates/viz/src/video_toolbox_video_decoder.rs"
 from = '''                matrix: key.matrix,'''
 to = '''                matrix: 2,'''
 test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "--include-ignored", "--test-threads", "1", "vp9", "by_the_gpu"]
+
+# As `<video>` uses it.
+[[mutant]]
+name = "renderer: the GPU process isn't asked for VP9"
+file = "crates/renderer/src/video_decoder.rs"
+from = '''            media::VideoCodec::Vp9 => VideoCodec::Vp9,'''
+to = '''            media::VideoCodec::Vp9 => return None,'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "video_decoder"]
+
+[[mutant]]
+name = "renderer: VP9 is said to be H.264"
+file = "crates/renderer/src/video_decoder.rs"
+from = '''            media::VideoCodec::Vp9 => VideoCodec::Vp9,'''
+to = '''            media::VideoCodec::Vp9 => VideoCodec::H264,'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "video_decoder"]

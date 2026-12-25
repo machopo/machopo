@@ -11,9 +11,9 @@
 | 1 H.264 的解碼器：讀 SPS、呼叫 VideoToolbox、排順序、給 Viz 取樣 | ✅ | 2026-12-25 |
 | 2 接上 `<video>`：sandbox、期限、預設打開；在真的 machopo 上確認；量；文件 | ✅ | 2026-12-25 |
 | 3a VP9 的解碼器：讀開頭、`vpcC`、登記，和軟體解的比 | ✅ | 2026-12-25 |
-| 3b VP9 接上 `<video>`：等 RFC 0268 的第 1 段把訊息的格式改好、merge 之後做 | | |
+| 3b VP9 接上 `<video>`，MP4 和 WebM 都有；在真的 machopo 上確認；量；文件 | ✅ | 2026-12-25 |
 
-`machopo` 在 macOS 上播 H.264 的 `<video>` 預設用硬體解。VP9 的解碼器做好了，還沒有接上，播的時候還是軟體。
+`machopo` 在 macOS 上播 H.264 和 VP9 的 `<video>` 預設用硬體解。三段都做完了，還沒有收尾。
 
 ## 驗收
 
@@ -39,7 +39,8 @@
 | VP9 什麼時候重建、什麼不收 | 只有大小或範圍變了才重建，各自單獨變，key 不顯示時也是；別的 profile、太小、太大、讀不懂、沒有 key、intra-only、一包顯示兩張的都說不行 | `cargo test -p viz --lib vp9_stream` |
 | 真的硬體，VP9 | 兩部（有不顯示的和再放一次的；奇數寬高加 full range）從頭，一部從中間的 key；中途換大小又換範圍、再換回來；32 個同時解：每個像素、時間、大小、色彩都和軟體解的一樣 | 手動、一次一個：`cargo test -p viz --lib -- --ignored --test-threads 1 by_the_gpu` |
 | | 每一包輪流弄壞、不是 key 就換大小：在那一包報錯，之前的都對，不會卡住 | 手動：`cargo test -p viz --lib is_an_error -- --ignored --test-threads 1` |
-| 接上 `<video>` | 真的 `machopo`，解碼在 sandbox 裡的 GPU process：跳到 8 個位置，畫到 canvas 上的和視窗的都和軟體解的一樣，沒有悄悄換成軟體 | 手動：`cargo test -p shell --test it accelerated_video -- --ignored` |
+| 接上 `<video>` | 真的 `machopo`，解碼在 sandbox 裡的 GPU process，H.264 用 MP4、VP9 用 WebM：跳到 8 個位置，畫到 canvas 上的和視窗的都和軟體解的一樣，沒有悄悄換成軟體 | 手動：`cargo test -p shell --test it accelerated_video -- --ignored` |
+| | 兩種格式都向 GPU process 要，說的格式是對的 | `cargo test -p renderer --lib video_decoder` |
 | | 預設打開，`--disable-accelerated-video-decode` 關掉 | `cargo test -p shell --test it a_gpu_may_decode_videos` |
 | sandbox | 看得到系統有哪些解碼器，看不到旁邊的 | `cargo test -p shell --test it gpu_sandbox_macos` |
 | GPU 還在用時 | 還沒讀完的畫面不還給解碼器；讀回來的途中 device 沒了，不會一直等 | `cargo test -p viz --lib -- a_decoder_has_its_textures a_lost_device_isnt_waited_for` |
@@ -128,7 +129,7 @@
 
 ### 第 3 段：VP9 的解碼器（3a）
 
-**測試**（最後的程式；整個 workspace 的等 3b 做完再跑）
+**測試**（3a 最後的程式）
 
 | 跑了什麼 | 結果 |
 | --- | --- |
@@ -146,3 +147,48 @@
 **新的樣本**：`vp9_hidden`、`vp9_full_range`，都夠大、硬體會收，`make.py` 做的。不是 key 就換大小的沒有存檔：`ffmpeg` 做不出來，測試把 `vp9_hidden` 的一張改成矮 8 個像素，軟體解得了，硬體要報錯。
 
 **沒有試的**：intra-only 的畫面；沒有 VP9 硬體的 Mac；Windows 上 `by_the_gpu.rs` 改過之後能不能編（那裡的 VP9 由 RFC 0268 加）。
+
+### 第 3 段：VP9 接上 `<video>`（3b）
+
+先 rebase 到有 RFC 0268 第 1 段的 `main`：建解碼器的訊息和測試用的解碼器都用那一份的，這份自己加的拿掉。
+
+**測試**（最後的程式）
+
+| 跑了什麼 | 結果 |
+| --- | --- |
+| `cargo test --workspace` | 10,293 個通過、0 個失敗、12 個照設計跳過 |
+| 跳過的裡面，真的硬體的 8 個手動跑 | 都過 |
+| `cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、`sanity.py` 的八項 | 都過 |
+| `viz` 拿掉只有 macOS 才編的部分再跑 clippy，像 Linux 那樣 | 過 |
+
+**在真的 `machopo` 上確認**（硬體和 `--disable-accelerated-video-decode` 各開一次，沒有視窗）
+
+| 做了什麼 | 結果 |
+| --- | --- |
+| 10 個檔案各跳 8 個位置，畫到 canvas 上比：有不顯示的和再放一次的、full range、奇數寬高（MP4 和 WebM 都試），1080p（MP4），不顯示的那幾張單獨一包（WebM，兩部） | 每個像素都一樣，都沒有換軟體 |
+| 在 key 換大小，變小和變大各一部（WebM） | 每個像素都一樣，沒有換軟體；從頭播到最後，張數對，一張都沒掉 |
+| 真的視窗，三部各停在三個位置 | 視窗的內容一樣，都沒有換軟體 |
+| 人看真的視窗：1080p 60 fps、每秒閃一次白方塊同時嗶一聲的，拖曳、全螢幕、拉視窗大小；另一部在 key 換大小 | 順，聲音對得上，沒有黑掉、閃或停；紀錄裡沒有換軟體 |
+| 不是 key 就換大小，三部 | 從那一張換軟體，每個像素都一樣；從頭播到最後，張數對，一張都沒掉 |
+| 播到一半把替它解碼的系統 process 結束掉 | 畫面停 9 秒，換軟體，接著播 |
+
+**播放時的 CPU**（`perf` profile，60 fps，算法和第 2 段一樣；視窗的 10 秒、用電池，沒有視窗的 12 秒、插電）
+
+| 影片 | 怎麼解 | 一張的指令數 | CPU 的耗電 | 一個核心的 |
+| --- | --- | ---: | ---: | ---: |
+| 1080p，視窗 | 硬體 | 5.3 M | 20 mW | 27% |
+| | 軟體 | 52.7 M | 928 mW | 49% |
+| 4K，視窗 | 硬體 | 7.1 M | 24 mW | 31% |
+| | 軟體 | 111.7 M | 2,921 mW | 79% |
+| 1080p，沒有視窗 | 硬體 | 3.6 M | 13 mW | 15% |
+| | 軟體 | 50.9 M | 1,111 mW | 42% |
+| 4K，沒有視窗 | 硬體 | 5.6 M | 26 mW | 18% |
+| | 軟體 | 109.0 M | 2,900 mW | 70% |
+
+視窗的都沒有掉張。
+
+**看過、沒有問題的**：量沒有視窗的時候，硬體的每次都掉一張。掉的地方是把影片接成兩遍的接縫，那裡的時間比前一張該有的早 1 ms。H.264 用同樣的時間也掉，沒有接縫的檔案不掉。影片和螢幕一樣是 60 fps，量到硬體播的時候每一張該出現的時刻離螢幕更新不到 1 ms，軟體的約 4 ms：早 1 ms 時前者會跨過去、後者不會【推論】。
+
+**mutation test**（`mutations-3.toml` 加了 renderer 的 2 條，全部重跑）：34 條抓到 33 條，沒抓到的是 3a 說的那條等價的。
+
+**沒有試的**：Windows 上播 VP9 時先問一次、再換軟體。

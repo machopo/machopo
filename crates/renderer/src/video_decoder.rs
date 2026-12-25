@@ -463,8 +463,7 @@ impl media::VideoDecoderFactory for GpuVideoDecoders {
     fn create(&self, config: &VideoConfig, wake: Wake) -> Option<Box<dyn media::VideoDecoder>> {
         let codec = match config.codec {
             media::VideoCodec::H264 => VideoCodec::H264,
-            // No system's decoders are for it yet: to ask would only take time.
-            media::VideoCodec::Vp9 => return None,
+            media::VideoCodec::Vp9 => VideoCodec::Vp9,
         };
         let decoder = Self::create(self, codec, config.size, &config.extra_data, wake)?;
         let config = config.clone();

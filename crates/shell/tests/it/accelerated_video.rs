@@ -12,7 +12,7 @@ use crate::automation_pipe::{Browser, GPU_PROCESS, script, server};
 
 /// The video goes to one place after another, and a canvas has what is there each time.
 /// Each is of another picture, and is found by starting at another key, or going on from
-/// the one before: the second key is one that pictures after it go back past.
+/// the one before: H.264's second key is one that pictures after it go back past.
 const VISITS: &str = "
     const video = document.querySelector('video');
     const canvas = document.createElement('canvas');
@@ -37,18 +37,26 @@ const VISITS: &str = "
 #[test]
 #[ignore = "the GPU's driver decodes: run by hand"]
 fn a_video_looks_the_same_whatever_decodes_it() {
+    looks_the_same("moving.mp4", "video/mp4");
+    // Of VP9, which other systems' decoders aren't for yet.
+    if cfg!(target_os = "macos") {
+        looks_the_same("moving.webm", "video/webm");
+    }
+}
+
+fn looks_the_same(file: &str, mime: &str) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let video = std::fs::read(dir.join("../media/tests/data/moving.mp4")).unwrap();
+    let video = std::fs::read(dir.join("../media/tests/data").join(file)).unwrap();
     let page = "<!DOCTYPE html><style>body { margin: 0 }</style>
-        <video preload=auto src=moving.mp4></video>";
+        <video preload=auto src=video></video>";
     let server = server(&[
         ("/", Route::ok("text/html", page)),
-        ("/moving.mp4", Route::ok("video/mp4", video)),
+        ("/video", Route::ok(mime, video)),
     ]);
     let of_the_gpu_process = "a video isn't decoded by the GPU process";
     let [by_gpu, by_cpu] = [true, false].map(|by_gpu| {
         let log = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("shell-accelerated-video-{by_gpu}.log"));
+            .join(format!("shell-accelerated-{file}-{by_gpu}.log"));
         let mut command = Command::new(env!("CARGO_BIN_EXE_machopo"));
         command
             .args(["--remote-debugging-pipe", "--headless", GPU_PROCESS])
@@ -64,8 +72,8 @@ fn a_video_looks_the_same_whatever_decodes_it() {
         assert!(browser.end().success());
         let said = std::fs::read_to_string(&log).unwrap();
         // The renderer asks for one, and says so if it has to do without.
-        assert_eq!(said.contains(of_the_gpu_process), !by_gpu, "{said}");
-        assert!(!said.contains("can't go on"), "{said}");
+        assert_eq!(said.contains(of_the_gpu_process), !by_gpu, "{file}: {said}");
+        assert!(!said.contains("can't go on"), "{file}: {said}");
         (seen, window)
     });
     let Value::Array(seen) = &by_gpu.0 else {
@@ -74,7 +82,7 @@ fn a_video_looks_the_same_whatever_decodes_it() {
     let mut different = seen.clone();
     different.sort_by_key(Value::to_string);
     different.dedup();
-    assert_eq!(different.len(), 8, "one for each place");
-    assert_eq!(by_gpu.0, by_cpu.0);
-    assert!(by_gpu.1 == by_cpu.1, "the window");
+    assert_eq!(different.len(), 8, "{file}: one for each place");
+    assert_eq!(by_gpu.0, by_cpu.0, "{file}");
+    assert!(by_gpu.1 == by_cpu.1, "{file}: the window");
 }

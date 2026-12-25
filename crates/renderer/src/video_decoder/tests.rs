@@ -789,9 +789,14 @@ impl Process {
 fn a_video_is_played_by_it() {
     let process = Process::new();
     let factory: &dyn VideoDecoderFactory = &process.decoders;
+    // Whether there is one for it here, only the GPU process knows.
     let vp9 = factory.create(&track(media::VideoCodec::Vp9), Arc::new(|| ()));
-    assert!(vp9.is_none(), "none decodes that yet");
-    assert_eq!(process.heard(), []);
+    drop(vp9.expect("one to try"));
+    let created = Heard::Create(VideoCodec::Vp9, SIZE, b"avcC".to_vec());
+    assert_eq!(
+        process.heard(),
+        [created, Heard::Close].map(|heard| (0, heard))
+    );
 
     let (mut decoder, id) = process.plays();
     assert_eq!(decoder.most_held(), MAX_PICTURES_HELD);

@@ -12,7 +12,7 @@ GPU process 直接呼叫 VideoToolbox，不經過 FFmpeg（「已決定的事項
 
 ## 動機
 
-- **macOS 上只有軟體解碼**。試的那部 1080p 60 fps，一張要約 11.4 ms 的 CPU；同一部由 VideoToolbox 解，所有 process 加起來約 0.4 ms；VP9 是約 3.2 ms 對 0.7 ms（`details.md` 的「要多久」）。做好後在 `<video>` 裡量，1080p 的 CPU 耗電從約 1,830 mW 降到 22 mW（`progress.md`）。這台是筆電，差的就是電池和溫度。
+- **macOS 上只有軟體解碼**。試的那部 1080p 60 fps，一張要約 11.4 ms 的 CPU；同一部由 VideoToolbox 解，所有 process 加起來約 0.4 ms；VP9 是約 3.2 ms 對 0.7 ms（`details.md` 的「要多久」）。做好後在 `<video>` 裡量 1080p 的 CPU 耗電，H.264 從約 1,830 mW 降到 22 mW，VP9 從約 930 mW 降到 20 mW（`progress.md`）。這台是筆電，差的就是電池和溫度。
 - 像素也不用再經過 CPU、共用記憶體和上傳。
 
 目標：
