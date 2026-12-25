@@ -25,7 +25,11 @@
 | 3c 播放中 2.5 秒沒有動就藏起來，連同游標；點影片播放或暫停；鍵盤 | ✅ | 2026-12-25 |
 | 3d 全螢幕：按鈕、點兩下、沒有 `controls` 時給控制列 | ✅ | 2026-12-25 |
 | 3e WPT、情境、`about:demo`、整段的檢查 | ✅ | 2026-12-25 |
-| 4 script 拿得到畫面 | | |
+| 4a `media`：照時鐘的現在這一張；有人要拿時就算有人看；YUV 轉成 RGBA | | |
+| 4b `drawImage`、`createPattern`、`createImageBitmap`：在 canvas 的 thread 上轉、tainted | | |
+| 4c `requestVideoFrameCallback()`、`cancelVideoFrameCallback()` | | |
+| 4d `getVideoPlaybackQuality()` | | |
+| 4e WPT、情境、`about:demo`、量大量 `drawImage`、整段的檢查 | | |
 
 ## 驗收
 

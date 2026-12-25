@@ -1,7 +1,7 @@
 # RFC 0264：`<video>`
 
 - 開始日期：2026-12-24
-- 狀態：🚧 已排程：2026-12-24（已決定的事項第 1 到 19 條，第 1 到 3 段做完了，第 4 段的在定）
+- 狀態：🚧 已排程：2026-12-24（已決定的事項第 1 到 20 條，第 1 到 3 段做完了，第 4 段的都定了）
 - 進度：`progress.md`
 - 細節：`details.md`
 
@@ -177,7 +177,7 @@ machopo 的使用者看到的：有 `controls` 的影片下面有一條控制列
 
 ### script 拿畫面
 
-- `drawImage(video)` 畫的是照時鐘現在該出現的那一張，不問 Viz（已決定的事項第 19 條）；不在頁面上、沒有人看的影片也是。軟體解的，player 本來就要留著它的像素（GPU process 重開時要重新交），要的時候才在 CPU 上換成 RGBA。硬體解的沒有像素，怎麼拿由 RFC 0265 的第 3 段定。
+- `drawImage(video)` 畫的是照時鐘現在該出現的那一張，不問 Viz（已決定的事項第 19 條）；不在頁面上、沒有人看的影片也是。軟體解的，player 本來就要留著它的像素（GPU process 重開時要重新交），要的時候才在 CPU 上換成 RGBA（已決定的事項第 20 條）。硬體解的沒有像素，怎麼拿由 RFC 0265 的第 3 段定。
 - 別的網站的影片（沒有過 CORS）讓 canvas 變成 tainted，規則和圖片一樣。
 - `requestVideoFrameCallback()` 也照時鐘：每次更新畫面時挑這次更新會出現的那一張，和上次說的不同就叫，在 `requestAnimationFrame` 的前面。那次更新裡的 `drawImage` 拿同一張。
 - `getVideoPlaybackQuality()` 的「沒有出現的張數」照 Viz 的回報算。
@@ -340,14 +340,15 @@ machopo 的使用者看到的：有 `controls` 的影片下面有一條控制列
    - 代價：Viz 偶爾沒趕上時，說的那一張可能沒有真的出現在螢幕上。沒有出現的張數另外照 Viz 的回報算。
    - 不選都照 Viz 的回報（最接近 Chromium，它拿最後交給 compositor 的那一張）：說的一定在螢幕上出現過，但是回報來了才畫，canvas 至少晚一次更新；不在頁面上的影片 Viz 不會回報，還是要另外做一套。Chromium 的那一套先給舊的一張，再去更新。
    - 不選 `drawImage()` 照時鐘、`requestVideoFrameCallback()` 照 Viz（這份原本寫的）：callback 說是第 N 張，畫出來的有時是第 N+1 張。
+20. **抄給 canvas 的那一張在 CPU 上轉成 RGBA，在 canvas 自己的繪圖 thread 上，畫到時才轉，同一張只轉一次**（第 4 段，2026-12-25；Chromium 的 canvas 用 CPU 畫時也是畫到才轉、留著最近一張）。平常播影片不經過這裡，照舊在 GPU 上轉。
+   - 為什麼：machopo 的 canvas 整個在 CPU 上畫。用安全的 Rust 寫的原型在一條 thread 上轉一張 1080p 是 2.1 毫秒，4K 8.4 毫秒；canvas 自己把一張 1080p 畫上去要 3.9 毫秒，轉換不是最花時間的部分。script 不用等它。
+   - 代價：`willReadFrequently` 或馬上讀像素的 canvas，script 還是要等。
+   - 不選呼叫 `drawImage()` 時在 main thread 上轉（Firefox 的 CPU 路徑）：最簡單，但是每張新畫面讓 script 停 2 毫秒，4K 停 8 毫秒。
+   - 不選在 GPU 上轉（Chromium 的 canvas 在 GPU 上時）：轉完要把 1080p 的 8 MB 讀回來，還要等 GPU。canvas 改成在 GPU 上畫的那一天再一起換。
 
 ## 待決定
 
-每一段開始時只定那一段的。括號裡是 2026-12-24 的看法。
-
-第 4 段：
-
-- 大量用 `drawImage` 的頁面要不要在 GPU 上轉（先在 CPU，量過再說）。
+沒有了：四段的都定了。
 
 ## 之後的可能
 
