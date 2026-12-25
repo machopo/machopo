@@ -4,13 +4,13 @@
 
 **這些事實怎麼來的**（2026-12-24）：
 
-- machopo 的現況是讀程式和 grep 出來的（`e16d1463`）。
+- 做之前的 machopo 是讀程式和 grep 出來的（`e16d1463`）。
 - 三家瀏覽器是當天從原始碼讀的：Chromium 的 `main`（`ca2a7079`，後來補讀的檔案是 `c6618abc`）、Firefox 的 `ea99c8e5`、WebKit 的 `5462582d1e`。沒有開起來實測。標【推論】的是從讀到的東西推出來的。
-- 還沒有寫任何程式，也沒有播過影片。解碼和複製的速度是之前的 RFC 量的，各自寫著出處。
+- 開始做之前只看程式，沒有播過影片；之後補上的量測各自寫著日期。做完之後量的在 `progress.md`。
 - Chrome 的控制列是第 3 段開始時讀的（2026-12-25），外觀是開 Chrome 152 一張一張比的。
 - 還沒讀的：macOS 上的 WebKit 把播放交給系統（AVFoundation），原始碼看不到。
 
-## machopo 的現況
+## 做之前的 machopo
 
 已經有、用得上的：
 
@@ -82,7 +82,7 @@
 | Firefox | 元素看不到（捲出去、分頁在背景）超過 10 秒 | 不解影像，聲音照播；回來時影像自己 seek 一次 | 不能 seek 的、畫進過 canvas 的、不在文件裡的、前景時有等著的 `requestVideoFrameCallback()` 的 |
 | WebKit | GStreamer 的 port：靜音而且不在 viewport 裡 | 整個 pipeline 暫停，回來再接 | — |
 
-封包從最後一個 key frame 起留著，三家瀏覽器都沒有這樣做，ExoPlayer 是：沒有地方顯示時不建解碼器，`MediaCodecRenderer.render`（2026-12-24 的 `main`）每次只叫 `skipSource`，把封包丟到現在的位置之前的最後一個 key frame 為止（`SampleQueue.getSkipCount`）。代價是記憶體：key frame 隔 10 秒、8 Mbps 的影片最多留 10 MB；好處是回來不用重新讀檔案。回來要從 key frame 解到現在，照下面的速度（1080p H.264 開 3 條，每秒 491 張），250 張約 0.5 秒【推論】，做的時候要量。
+封包從最後一個 key frame 起留著，三家瀏覽器都沒有這樣做，ExoPlayer 是：沒有地方顯示時不建解碼器，`MediaCodecRenderer.render`（2026-12-24 的 `main`）每次只叫 `skipSource`，把封包丟到現在的位置之前的最後一個 key frame 為止（`SampleQueue.getSkipCount`）。代價是記憶體：key frame 隔 10 秒、8 Mbps 的影片最多留 10 MB；好處是回來不用重新讀檔案。回來要從 key frame 解到現在，照下面的速度（1080p H.264 開 3 條，每秒 491 張），250 張約 0.5 秒【推論】；做的時候量到的在下面的「同時很多部」。
 
 Chromium 只關 key frame 隔得近的（整部短於 5.5 秒，或平均間隔短於 5.5 秒），其他的在背景照樣解：重新讀檔案也要從 key frame 解起，隔得久的一樣要趕很久。
 
@@ -239,12 +239,12 @@ VP9 的對話是「丟封包」最差的情況：沒有封包可以丟，嘴型�
 
 - ATSC 的數字是從 TV Technology 的文章和 Wikipedia 讀到的，沒有讀原文。
 - 大家對聲音晚比較寬容：遠的東西本來就是先看到、後聽到。喇叭漏算的都是讓聲音變晚。
-- 我們自己量到的（`../0260-audio-element/details.md` 的「原型量到的」）最多 39 ms。藍牙的耳機自己會說延遲，machopo 照它說的算；它和 HDMI 還漏了多少沒有量過。
+- 我們自己量到的（`../0260-audio-element/details.md` 的「原型量到的」）最多 39 ms。藍牙的耳機自己會說延遲，machopo 照它說的算；AirPods Pro 和一台 HDMI 螢幕在 macOS 上沒有漏（`progress.md` 的「影音對得上」）。
 - Chromium 在 macOS 上加了裝置和 stream 的延遲（`core_audio_util_mac.cc` 的 `GetHardwareLatency`），Firefox 也是（`cubeb-coreaudio-rs` 的 `get_fixed_latency`）；在 Windows 上兩家都沒有補。WebKit 交給系統的播放器，沒有讀。
 
 ## 沒選的做法
 
-`README.md` 的「理由和其他做法」的完整版。都是 2026-12-24 的看法，在各段開始時確認。
+`README.md` 的「理由和其他做法」的完整版。
 
 ### 兩條軌各讀各的
 

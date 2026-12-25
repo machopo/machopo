@@ -1,22 +1,21 @@
 # RFC 0264：`<video>`
 
 - 開始日期：2026-12-24
-- 狀態：🚧 已排程：2026-12-24（已決定的事項第 1 到 20 條，四段都做完了，macOS 和 Windows 上都檢查過；剩下離開全螢幕的修正 `293af5d9` 要在 Linux 的真視窗上再跑一次）
-- 進度：`progress.md`
-- 細節：`details.md`
+- 狀態：✅ 已完成：2026-12-25
+- 細節：`details.md`；進度和驗收：`progress.md`
 
 ## 摘要
 
 [RFC 0258](../0258-media-roadmap/README.md) 路線圖的 V。網頁的 `<video>` 播得出 MP4（H.264）和 WebM（VP9），影音對得上，三個平台一樣。播放、拖曳、速度、事件和 `<audio>`（[RFC 0260](../0260-audio-element/README.md)）是同一套，這份加上畫面：大小和 `object-fit`、`poster`、控制列、全螢幕，和 script 拿得到畫面的 `drawImage`、`requestVideoFrameCallback`。
 
-`media` 從同一個檔案拆出聲音和影像；影像在自己的一條 thread 上用 FFmpeg（[RFC 0259](../0259-ffmpeg-decoders/README.md)）解，照聲音的時鐘算出每一張該出現的時間，直接交給 Viz（[RFC 0261](../0261-video-frames/README.md)）。做完就到了路線圖的 M2；MSE（S）和硬體解碼（H）接在它後面。
+`media` 從同一個檔案拆出聲音和影像；影像在自己的一條 thread 上用 FFmpeg（[RFC 0259](../0259-ffmpeg-decoders/README.md)）解，照聲音的時鐘算出每一張該出現的時間，直接交給 Viz（[RFC 0261](../0261-video-frames/README.md)）。這是路線圖的 M2；MSE（S）和硬體解碼（H）接在它後面。
 
 ## 動機
 
-現況（`details.md` 的「machopo 的現況」）：
+做之前（`details.md` 的「做之前的 machopo」）：
 
 - `<video>` 是沒有行為的 `HTMLElement`：不佔位置，裡面的替代內容照樣顯示，方法和屬性都沒有。
-- 要用的都做好了，只是沒有接起來：播放流程和時鐘只認得聲音，影像的解碼器只有自己的測試在用，Viz 收得下影片的畫面，但是只有測試和量測的程式在交。
+- 要用的都有了，只是沒有接起來：播放流程和時鐘只認得聲音，影像的解碼器只有自己的測試在用，Viz 收得下影片的畫面，但是只有測試和量測的程式在交。
 
 目標：
 
@@ -40,11 +39,13 @@
 - WebCodecs，和把影片畫進 WebGL、WebGPU：machopo 還沒有它們。
 - wasm script 用這些 API（`dom_wasm` 的 WIT 不加）。
 
-要解決的 `docs/limitations.md` 裡的限制：
+解決的 `docs/limitations.md` 裡的限制：
 
 - 「影音」：「`<video>`、`<track>` 是沒有行為的 `HTMLElement`」拿掉 `<video>`；`<audio>` 的 MP4「裡面有影像時，`duration` 是聲音的長度」。
 - 「machopo 沒有行為的 HTML 元素」：拿掉 `<video>`。
 - `<canvas>`：圖片和圖案的來源沒有 `<video>`。
+
+`<video>` 自己還有的限制寫在那裡的「影音」。
 
 ## 設計概要
 
@@ -73,30 +74,31 @@ machopo 的使用者看到的：有 `controls` 的影片下面有一條控制列
 之後改這部分程式的人看到的：
 
 - 一個元素還是一個 player。一個檔案最多一條聲音、一條影像；時間只有一個，是聲音的時鐘。沒有聲音的檔案當成一直是靜音，走同一個時鐘。
-- 影像多兩個介面：**解碼器**（一包壓縮的資料進去，一張畫面出來；現在是 FFmpeg，之後是硬體）和**畫面往哪裡去**（接下來是哪幾張、各在什麼時間；現在是 Viz，測試用假的）。`media` 因此照樣不依賴 `compositor` 和 `renderer`，不用頁面就測得到。
+- 影像多兩個介面：**解碼器**（一包壓縮的資料進去，一張畫面出來；這份只有 FFmpeg 的，硬體的照同一個介面接）和**畫面往哪裡去**（接下來是哪幾張、各在什麼時間；真的是 Viz，測試用假的）。`media` 因此照樣不依賴 `compositor` 和 `renderer`，不用頁面就測得到。
 
 ## 詳細設計
 
-型別的名字是暫定的。沒有寫進「已決定的事項」的都是 2026-12-24 的看法，每一段開始時確認（「待決定」）。三家瀏覽器怎麼做在 `details.md` 的「三家怎麼做」。
+為什麼這樣選在「已決定的事項」，三家瀏覽器怎麼做在 `details.md` 的「三家怎麼做」。
 
 ### 什麼在哪裡
 
 | crate | 對應的 Chromium | 放什麼 |
 | --- | --- | --- |
-| `media` | `media/filters`、`media/renderers` | MP4 和 WebM 的影像；影像的解碼器介面和 FFmpeg 的實作；解好的排隊、照時鐘給時間、丟掉來不及的 |
+| `media` | `media/filters`、`media/renderers` | MP4 和 WebM 的影像；影像的解碼器介面和 FFmpeg 的實作；解好的排隊、照時鐘給時間、丟掉來不及的；轉成 RGBA 給 canvas |
 | `dom`、`dom_api`、`dom_js` | `core/html/media`、`modules/video_rvfc`、`modules/media_controls` | `HTMLVideoElement`；靜音的自動播放；`resize`；`requestVideoFrameCallback()`；控制列 |
-| `style_resolver`、`layout`、`paint` | `html.css`、`layout_video.cc`、`video_painter.cc` | 元素的大小、`object-fit`、`poster`；影片在頁面上的位置 |
+| `style`、`style_resolver`、`layout`、`paint` | `html.css`、`layout_video.cc`、`video_painter.cc` | 元素的大小、`object-fit`、`poster`、控制列的樣子；影片在頁面上的位置 |
 | `renderer` | `WebMediaPlayerImpl`、`VideoFrameCompositor` | 元素和 player 的接線；把 `media` 的畫面交給 `compositor` 的 `VideoStream`；有沒有人在看 |
-| `compositor` | `cc::VideoLayer` | 只加旋轉；`protocol` 和 `viz` 不用改 |
-| `canvas` | `modules/canvas` | 圖片的來源多一種：影片現在這一張 |
+| `compositor` | `cc::VideoLayer` | 只加旋轉；`viz` 畫影片的方式不用改 |
+| `gfx`、`raster`、`canvas` | `cc::PaintImageGenerator`、`modules/canvas` | 圖片的來源多一種：影片現在這一張，畫到時才做像素，只做一次 |
+| `viz_platform`、`viz`、`browser` | `ui/ozone` 的 Wayland、`components/viz` | Wayland 的每一拍帶著螢幕真正的更新時刻 |
 | `site`、`net`、`protocol` | — | 請求的 destination 多一種：`video` |
 
-不加新的 crate 和外部依賴，不加 `unsafe`。renderer 的 thread：
+不加新的 crate。`unsafe` 多一處：`media_ffmpeg` 在 Linux 上用 `mallopt` 固定 glibc 的門檻，放掉的畫面才會還給系統（已決定的事項第 14 條）。renderer 的 thread：
 
 | Thread | 什麼時候有 | 做什麼 |
 | --- | --- | --- |
 | `Media`（已經有） | 一個在載入或播放的元素一條 | 讀資料、拆檔案、解聲音；影像只拆不解 |
-| `VideoDecoder`（新） | 一個在解影像的元素一條 | 推動影像：解、複製進共用記憶體、告訴 Viz 接下來是哪幾張；硬體解碼時（H）改成送封包、收畫面 |
+| `VideoDecoder`（新） | 一個在解影像的元素一條 | 推動影像：解、複製進共用記憶體、告訴 Viz 接下來是哪幾張；硬體解碼時（H）是送封包、收畫面 |
 | FFmpeg 的 | 解碼器自己開 | 同時解好幾張，或一張的好幾塊 |
 
 ### 一個檔案從頭到尾
@@ -126,10 +128,10 @@ machopo 的使用者看到的：有 `controls` 的影片下面有一條控制列
 ### 解碼
 
 - **介面是用問的**（已決定的事項第 4 條）：交一包（帶顯示的時間）、問有沒有畫面、說沒有了、清空。`media_ffmpeg` 的 `VideoDecoder` 本來就是這四個。問的回答有三種：有一張、還要一包、還在做（做好了叫醒那條 thread；只有硬體會這樣回）。
-- **一張畫面帶著**時間、大小、顯示時多大、色彩，和像素在哪裡：現在是記憶體裡的三個 plane，H 多一種只在 GPU 上的。後面那一種沒有 CPU 的像素：交給 Viz 的地方要能碰到「沒有」，script 要的時候從 GPU 抄（`PictureOnGpu::copy`）。
+- **一張畫面帶著**時間、大小、顯示時多大、色彩，和像素在哪裡：記憶體裡的三個 plane，或只在 GPU 上（硬體解的）。後面那一種沒有 CPU 的像素：交給 Viz 的地方要能碰到「沒有」，script 要的時候從 GPU 抄（`PictureOnGpu::copy`）。
 - **怎麼顯示的規則只寫在一個地方**（`VideoFrame::new`）：解碼器只說串流寫了什麼（大小、像素的形狀、矩陣、範圍），多大、什麼色彩由它決定，軟體和硬體解的看起來才會一樣。
 - **給硬體解碼留的**（已決定的事項第 10 條）：建解碼器的方法由外面交給 player；交一包可以回「現在收不下」；「這個解碼器不行了」和「檔案壞了」是兩種錯誤；解碼器說得出最多給人拿著幾張。
-- **換一個解碼器接著解時，不能從最後交給舊的那個 key frame 開始**：舊的可能已經收下它，前面的畫面還沒交出來，那幾張就不見了（寫 1c 的測試時碰到）。從最後一個時間已經到了的 key frame 開始就不會。
+- **換一個解碼器接著解時，不能從最後交給舊的那個 key frame 開始**：舊的可能已經收下它，前面的畫面還沒交出來，那幾張就不見了（寫測試時碰到）。從最後一個時間已經到了的 key frame 開始就不會。
 - **FFmpeg 開幾條 thread 照畫面的大小**（Chromium 對 H.264 的算法：1080p 開 3 條、4K 開 12 條、更小的 2 條，不超過 CPU 的數量）。不看同時有幾部（已決定的事項第 14 條）。
 - **解好再複製一次到共用記憶體**（已決定的事項第 7 條），用 RFC 0261 做好的 3 塊輪流。
 - **中途換設定**：寫在串流裡的（畫面的大小、編碼的參數）解碼器自己處理，不用換一個。MP4 的目錄裡有第二種設定的（`stsd` 不只一種）播到換的地方為止，和 `<audio>` 一樣；Chromium 也沒有處理（它的 demuxer 不看 FFmpeg 給的新設定）。S 換畫質時才要建新的解碼器，到時做。
@@ -137,13 +139,13 @@ machopo 的使用者看到的：有 `controls` 的影片下面有一條控制列
 
 ### 對時
 
-- 一張畫面的時間從聲音的時鐘換算：這張在檔案裡的位置對應到送出去的第幾個 frame、那個 frame 什麼時候出喇叭。`audio_clock.rs` 現在就算得出來，改速度、接回開頭也包含在內。
-- **聲音比影像短、中間缺一段、晚一點才開始的，都補靜音，時鐘從頭到尾是同一個**。原本寫的是聲音沒有了就換成系統的時鐘；換的那一刻兩個時鐘差的要補，拖曳、`loop`、改速度又要各做一次，補靜音就都不用。
-- 整個檔案都沒有聲音時不開輸出，照系統的時鐘走，用 player 現在「沒有輸出」時的那一條路。
+- 一張畫面的時間從聲音的時鐘換算：這張在檔案裡的位置對應到送出去的第幾個 frame、那個 frame 什麼時候出喇叭。`audio_clock.rs` 算得出來，改速度、接回開頭也包含在內。
+- **聲音比影像短、中間缺一段、晚一點才開始的，都補靜音，時鐘從頭到尾是同一個**。不在聲音沒有了時換成系統的時鐘：換的那一刻兩個時鐘差的要補，拖曳、`loop`、改速度又要各做一次，補靜音就都不用。
+- 整個檔案都沒有聲音時不開輸出，照系統的時鐘走，用 player「沒有輸出」時的那一條路。
 - **player 手上的狀態和解碼器、Viz 分開**：有哪幾張、現在是哪一張在 player 的鎖後面，解碼器和往 Viz 的那一頭只有影像的 thread 碰，等它們時不拿著鎖。解碼器卡住時，聲音、頁面、關掉元素都不受影響。
 - **兩邊都夠了才開始走**：聲音有 200 ms，影像有第一張（後面 200 ms 內還有的也要解好）。開始走之後，時間就不等影像了（「來不及的時候」）。
 - 告訴 Viz 的每次都是全部：現在這一張和後面排著的，換掉之前說的。時間還算不出來的（聲音還沒讀到那裡）先不說。
-- 還沒播就先顯示第一張（`readyState` 要到 `HAVE_CURRENT_DATA` 就要有它），所以 GPU process 第一次畫影片要做的準備（可能超過一個 frame，RFC 0261 的 `progress.md`）多半在播之前就做完了。原本打算等 Viz 說第一張真的出現了才開始播；不做：1080p 60 fps 開頭最多漏一張（1/60 秒），看不出來。
+- 還沒播就先顯示第一張（`readyState` 要到 `HAVE_CURRENT_DATA` 就要有它），GPU process 第一次畫影片要做的準備（可能超過一個 frame，RFC 0261 的 `progress.md`）因此多半在播之前就做完了。所以不等 Viz 說第一張真的出現了才開始播：1080p 60 fps 開頭最多漏一張（1/60 秒），看不出來。
 - 拖到哪裡就準確地停在哪一張：從前面的 key frame 解起，中間的不顯示。
 
 ### 來不及的時候
@@ -170,14 +172,14 @@ machopo 的使用者看到的：有 `controls` 的影片下面有一條控制列
 - **`HTMLVideoElement`**：`width`、`height`、`videoWidth`、`videoHeight`、`poster`、`playsInline`、`getVideoPlaybackQuality()`、`requestVideoFrameCallback()`、`cancelVideoFrameCallback()`；`resize` 事件。其他的都在 `HTMLMediaElement`，已經有。
 - **大小**：replaced 元素，和 `<img>`、`<iframe>` 走同一條路。`videoWidth`、`videoHeight` 是旋轉和像素的形狀都算進去之後的；中途換大小時發 `resize`、重新 layout。
 - **畫面**：`paint` 只留一個位置，合成時變成 `Layer::Video`，和別的 process 的 `<iframe>` 同一種做法。layer 的範圍就是 `object-fit` 算出來的位置，超出元素的部分由元素自己的 clip 切掉（Chromium 的 `VideoPainter`），所以 `VideoLayer` 不用另外帶畫面在哪裡。換一張畫面不經過 style、layout、paint。
-- **旋轉**（手機拍的 MP4）：`VideoLayer` 多一個欄位，compositor 把 quad 的矩陣轉過去（Chromium 的 `VideoLayerImpl::AppendQuads`），像素不動。原本打算 Viz 畫的時候轉；那樣 `protocol` 要多帶一個值，Viz 也多一種畫法，而 quad 本來就帶著矩陣。
-- **色彩**先聽串流的，再聽檔案的；像素的形狀反過來（Chromium 都是這個順序）。兩邊都沒寫時，高度不到 720 當成 BT.601，其他的 BT.709（Chromium 和 Firefox 都是）；只說了用全部的範圍，是 JPEG 的（BT.601）；寫著 GBR 的 4:2:0 當成 BT.709 的 limited range，不管它說什麼範圍。8 bit 的 BT.2020 很少見，Viz 只有前面兩種，先當成 BT.709 畫，寫成限制。
+- **旋轉**（手機拍的 MP4）：`VideoLayer` 多一個欄位，compositor 把 quad 的矩陣轉過去（Chromium 的 `VideoLayerImpl::AppendQuads`），像素不動。不在 Viz 畫的時候轉：那樣 `protocol` 要多帶一個值，Viz 也多一種畫法，而 quad 本來就帶著矩陣。
+- **色彩**先聽串流的，再聽檔案的；像素的形狀反過來（Chromium 都是這個順序）。兩邊都沒寫時，高度不到 720 當成 BT.601，其他的 BT.709（Chromium 和 Firefox 都是）；只說了用全部的範圍，是 JPEG 的（BT.601）；寫著 GBR 的 4:2:0 當成 BT.709 的 limited range，不管它說什麼範圍。8 bit 的 BT.2020 很少見，Viz 只有前面兩種，當成 BT.709 畫（`docs/limitations.md`）。
 - **自動播放**照 Chromium（已決定的事項第 9 條）：靜音的 `<video>` 不用使用者碰過網頁；靠 `autoplay` 屬性開始的，看得到才播、捲出去就停；沒碰過網頁時 script 取消靜音，影片會暫停。看不看得到用引擎自己的 `IntersectionObserver`，和 `loading=lazy` 的圖片一樣。
 - 搬到別的文件時從頭載入，和 `<audio>` 現在一樣（Chromium 也是）。
 
 ### script 拿畫面
 
-- `drawImage(video)` 畫的是照時鐘現在該出現的那一張，不問 Viz（已決定的事項第 19 條）；不在頁面上、沒有人看的影片也是。軟體解的，player 本來就要留著它的像素（GPU process 重開時要重新交），要的時候才在 CPU 上換成 RGBA（已決定的事項第 20 條）。硬體解的沒有像素，畫到時向 GPU process 要那一張（已決定的事項第 20 條），由 RFC 0265 的第 3 段接上。
+- `drawImage(video)` 畫的是照時鐘現在該出現的那一張，不問 Viz（已決定的事項第 19 條）；不在頁面上、沒有人看的影片也是。軟體解的，player 本來就要留著它的像素（GPU process 重開時要重新交），要的時候才在 CPU 上換成 RGBA（已決定的事項第 20 條）。硬體解的沒有像素，畫到時向 GPU process 要那一張（同一條），接點是 `PictureOnGpu`，RFC 0265 的第 3 段接上。
 - 別的網站的影片（沒有過 CORS）讓 canvas 變成 tainted，規則和圖片一樣。
 - `requestVideoFrameCallback()` 也照時鐘：每次更新畫面時挑這次更新會出現的那一張，和上次說的不同就叫，在 `requestAnimationFrame` 的前面。那次更新裡的 `drawImage` 拿同一張。
 - `getVideoPlaybackQuality()` 的「沒有出現的張數」照 Viz 的回報算。
@@ -186,8 +188,8 @@ machopo 的使用者看到的：有 `controls` 的影片下面有一條控制列
 
 - 請求的檢查和 `<audio>` 走同一段程式：CSP 的 `media-src`、Mixed Content、CORP、COEP、ORB。只有 `Sec-Fetch-Dest` 不同。
 - 解碼在 renderer 的 sandbox 裡（RFC 0258 第 5 條）；壞的封包是 `MEDIA_ERR_DECODE`，不讓 renderer 結束。
-- 上限：畫面的大小、佇列的位元組、thread 的總數；GPU 記憶體和影片的數量 RFC 0261 已經有。
-- renderer 送給別的 process 的東西，新的只有 destination。
+- 上限：畫面的大小、佇列的位元組、thread 的總數；GPU 記憶體和影片的數量用 RFC 0261 的。
+- renderer 送給別的 process 的東西，新的只有 destination。Browser 送給 GPU process 的每一拍多一個時刻。
 
 ### 測試
 
@@ -195,28 +197,29 @@ machopo 的使用者看到的：有 `controls` 的影片下面有一條控制列
 - **對時**：假的輸出、手動走的時鐘、解得很慢的假解碼器，看交出去的每一張和它的時間：正常、斷音、改速度、拖曳、`loop`、落後時跳到哪裡。不等真的時間。
 - **整條路**：同一個時間點有閃光和嗶聲的檔案，比 Viz 說那一張出現的時間和假的音效裝置收到嗶聲的時間。`browser` 的整合測試，多 process 的也跑。
 - **WPT**：`html/semantics/embedded-content/the-video-element`、`media-elements` 裡用 `<video>` 的、`video-rvfc`、`media-playback-quality`、`css/css-images` 的 `object-fit`，和 CSP、Mixed Content、`fetch` 裡相關的（`details.md` 的「WPT」）。
-- **順不順**：`bench.py video` 加上播真的 `<video>`，1080p 60 fps 在三個平台的真視窗裡不掉畫面。它現在用的假播放器（`crates/shell/tests/it/videos.rs`）留著：RFC 0265 的前兩段靠它交畫面。
-- **手動**：真的看一部有人說話的影片，三個平台各一次。
-- 情境和 `about:demo`：控制列、全螢幕、捲出去再回來。
+- **順不順**：`bench.py video --files … --window` 播真的 `<video>`，1080p 60 fps 在三個平台的真視窗裡看掉幾張。假的播放流程（`crates/shell/tests/it/videos.rs`）留著：RFC 0265 的前兩段靠它交畫面。
+- **手動**：`about:demo` 的影片每一秒換一個數字和一個音，聽起來要同時。
+- 情境和 `about:demo`：控制列、全螢幕、捲出去再回來、抄到 canvas 上。
 
 ### 分階段
 
-每一段可以各自 merge，做完都有網頁看得到的差別。Windows 和 macOS 的驗證留到最後一起做。
+每一段各自 merge，做完都有網頁看得到的差別。Windows 和 macOS 的驗證在最後一起做。
 
-1. **MP4 播得出來**：兩條軌、影像的解碼器和它的 thread、對時、拖曳、`loop`；`HTMLVideoElement`、大小、`object-fit`、`Layer::Video`；請求的 destination；靜音的自動播放。這一段最大，做的時候再切成小步，`media` 裡不用頁面的部分先做。
+1. **MP4 播得出來**：兩條軌、影像的解碼器和它的 thread、對時、拖曳、`loop`；`HTMLVideoElement`、大小、`object-fit`、`Layer::Video`；請求的 destination；靜音的自動播放。這一段最大，`media` 裡不用頁面的部分先做。
 2. **WebM，和省著用**：VP9；沒有人看時不解碼、同時很多部；量 1080p 60 fps。
 3. **控制列、`poster`、全螢幕**。
 4. **script 拿得到畫面**：`drawImage`、`createPattern`、`createImageBitmap`、`requestVideoFrameCallback()`、`getVideoPlaybackQuality()`。
 
-全部做完之後在 Windows 和 macOS 上要看的：影音對得上、1080p 60 fps 順不順（macOS 上 RFC 0261 用計時器當螢幕量時偶爾頓一下，原因沒有找到）；macOS 上再量 AirPods 和 HDMI 漏算多少（已決定的事項第 1 條）。
+結果在 `progress.md`。
 
 ## 缺點
 
 - **只有軟體解碼**：比 Chrome 耗電，4K 在一般的筆電上多半不順，要等 H。
 - **每個在播的影片多一條 thread**，再加上 FFmpeg 的 2 到 12 條。
 - **每一張在 CPU 上複製兩次**：解碼器到共用記憶體、共用記憶體到 GPU 的上傳區。
-- **player 變複雜**：現在整個建立在「有一條聲音」上，要改成時間和聲音分開、最多兩條軌。動到的是 `<audio>` 正在用的程式。
+- **player 變複雜**：原本整個建立在「有一條聲音」上，現在時間和聲音分開、最多兩條軌，`<audio>` 用的也是它。
 - **聲音會比畫面晚一點**：看裝置，2 到 39 ms（已決定的事項第 1 條）。
+- **抄整張到 canvas 比 Chrome 多用 CPU**：machopo 的 canvas 用 CPU 畫（1080p 60 fps 是 78% 對 55%）。
 - 旋轉是為了手機拍的影片，在 compositor 多出來的一個矩陣。
 
 ## 理由和其他做法
@@ -229,7 +232,7 @@ machopo 的使用者看到的：有 `controls` 的影片下面有一條控制列
 - **直接解進共用記憶體**（Firefox）：省一次複製，要改共用記憶體的分法，加 `unsafe`。
 - **畫面晚了就兩個一起停**（Chromium）：每一張都看得到，但是聲音會斷。
 - **畫面晚了就等下一個還沒到的 key frame**（Firefox）：聲音不斷，接上之後對得準，但是畫面會停住好幾秒。
-- **不做**：M2、S、H、L3 都等它；網頁上的影片現在一部都播不了。
+- **不做**：M2、S、H、L3 都等它；網頁上的影片一部都播不了。
 
 ## 先例
 
@@ -244,7 +247,7 @@ machopo 的使用者看到的：有 `controls` 的影片下面有一條控制列
    - 不選在 macOS 上向系統問漏掉的那一段（Chromium 和 Firefox 的做法）：`cpal` 0.18.2 和它的 `master` 都沒有算，要 fork 它，或在不能有 `unsafe` 的 `audio` 裡自己呼叫系統，換到的只是看不出來的 12 ms。RFC 0260 的「之後的可能」原本打算這樣補，查了之後改掉。
    - 不選在 Windows 上寫死一個數字：系統沒有說晚多少，在別的裝置上就會補過頭。Chromium 和 Firefox 在 Windows 上也沒有補。
    - 之後要補很容易：這個延遲只從 `crates/audio/src/cpal_device.rs` 的一個地方進來，播放流程和 `<video>` 不用改。最後在 macOS 上驗證時問了系統（2026-12-25）：AirPods Pro 和 HDMI 的螢幕都沒有漏，所以不做。
-2. **範圍和分四段照這份寫的**：目標和「不在範圍內」在「動機」，四段在「分階段」：MP4 播得出來；WebM 和省著用；控制列、`poster`、全螢幕；script 拿得到畫面。每一段各自能 merge，其他的設計仍然是看法，每一段開始時定。
+2. **範圍和分四段照這份寫的**：目標和「不在範圍內」在「動機」，四段在「分階段」：MP4 播得出來；WebM 和省著用；控制列、`poster`、全螢幕；script 拿得到畫面。每一段各自能 merge，其他的設計在每一段開始時定（第 3 條起）。
    - 為什麼：做完時一般網頁的影片都能用，而且每一段都有網頁看得到的差別。
    - 不選只做前兩段：最快到 S（MSE），但是 `<video controls>` 沒有按鈕可以按，之後還要再開一份。
    - 不選連字幕、子母畫面、看影片時不讓螢幕變暗一起做（三家都有）：工作多很多，S 和 H 跟著延後；它們不影響影片播不播得出來，之後可以各自做。
@@ -349,13 +352,14 @@ machopo 的使用者看到的：有 `controls` 的影片下面有一條控制列
 
 ## 待決定
 
-沒有了：四段的都定了。
+無。
 
 ## 之後的可能
 
-- 路線圖的 S（MSE）、H（硬體解碼）、L2、L3。
+- 路線圖的 S（MSE）、H（硬體解碼，第一份是 RFC 0265）、L2、L3。
 - `<track>` 和字幕（WebVTT）：自己一份 RFC。
 - 子母畫面；看影片時不讓螢幕變暗，連同 `navigator.wakeLock` 一起做成真的。
 - `loading=lazy`、`#t=`：和 `<audio>` 一起做。
 - 解碼器直接解進共用記憶體：等 S 或 H 要改共用記憶體的分法時再看。
 - 喇叭晚的補償（已決定的事項第 1 條）。
+- canvas 改成在 GPU 上畫時，影片的那一張也改在 GPU 上轉（第 20 條）。
