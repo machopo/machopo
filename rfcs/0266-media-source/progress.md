@@ -204,3 +204,7 @@
 - WPT：`html/semantics/embedded-content/media-elements` 的 `interfaces/` 和 `track/` 175 份都試過，收了 43 份。剩下的都要讀 WebVTT 或 `VTTCue`；另外 4 份雖然過，但是只因為什麼都沒做，沒有收（`cors/009.html`、`track-css-cue-pseudo-class.html`、畫字幕的兩份 reftest）。`html/dom/reflection-embedded.html` 多過 254 項。
 - mutation test 53 個。第一輪漏了六個，都是測試不夠：說失敗、說 `change` 各有兩道防重複，拿掉一道只差在先後；`<div>` 裡的 `<track>`；沒有人碰過 `textTracks` 的元素換文件；改 `src` 以外的屬性；`TrackEvent` 的三個旗標分開給。補了測試，都抓到。
 - `cargo test`：`dom` 45、523；`dom_api` 90、321；`dom_js` 11、1,119；`dom_wasm` 14、84；`renderer` 460，都過。clippy、`cargo fmt --check` 和八個 `sanity.py` 也過。
+
+**3c**：
+
+- 3a 時 YouTube 有一次 main thread 停了約 4 秒，是 debug build。用 release build 開同一部影片三次，最長各停 0.76、0.88、1.29 秒，都在開頁面的前 4 秒，同一台的 Chrome 152 是 0.34 到 0.36 秒；影片在 1.2 到 1.4 秒開始播（Chrome 0.9 到 1.3 秒），284 張一張都沒掉。`MACHOPO_TRACE` 裡停最久的幾個 task 是網頁自己的 script，和它一邊改 DOM 一邊讀 layout（一個 task 裡重算 style 318 次，共 0.33 秒），不是 `MediaSource`，不在這份處理。
