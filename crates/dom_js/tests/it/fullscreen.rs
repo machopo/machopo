@@ -6,7 +6,7 @@
 //! same-element no-op, concurrent `exitFullscreen()`, disconnect/move/adopt,
 //! Shadow DOM retargeting, composed event shape, and viewport scroll restore.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use dom::NodeId;
@@ -802,6 +802,7 @@ fn allowfullscreen_emits_frame_policy_change_without_duplicating_explicit_allow(
 
 struct ScrollCaptureLayout {
     document: NodeId,
+    viewport_size: Rc<Cell<SizeF>>,
     viewport_scroll: Rc<RefCell<PointF>>,
     scroll_calls: Rc<RefCell<Vec<(NodeId, NodeId, PointF)>>>,
 }
@@ -823,7 +824,7 @@ impl FrameLayout for ScrollCaptureLayout {
 
     fn viewport(&self) -> Viewport {
         Viewport {
-            size: SizeF::new(800.0, 600.0),
+            size: self.viewport_size.get(),
             device_scale_factor: 1.0,
             scroll: *self.viewport_scroll.borrow(),
             content_size: SizeF::new(800.0, 2400.0),
@@ -870,6 +871,7 @@ fn viewport_scroll_saved_on_first_enter_and_restored_on_final_exit() {
     let scroll_calls = Rc::new(RefCell::new(Vec::new()));
     page.engine.set_layout(Box::new(ScrollCaptureLayout {
         document: doc_id,
+        viewport_size: Rc::new(Cell::new(SizeF::new(800.0, 600.0))),
         viewport_scroll: viewport_scroll.clone(),
         scroll_calls: scroll_calls.clone(),
     }));
@@ -922,6 +924,56 @@ fn viewport_scroll_saved_on_first_enter_and_restored_on_final_exit() {
     let calls = scroll_calls.borrow();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0], (doc_id, doc_id, PointF::new(5.0, 310.0)));
+}
+
+/// The window comes back to its size after the element has left fullscreen:
+/// till then the page is laid out for the screen, where the offset it had is
+/// another place, even one that can be scrolled to.
+#[test]
+fn a_viewport_is_scrolled_back_once_it_has_its_size_again() {
+    let mut page = Page::new("https://a.test/");
+    let doc_id = page.engine.documents_in_tree_order()[0];
+    let top = page.engine.top_frame();
+    let normal = SizeF::new(800.0, 600.0);
+    let viewport_size = Rc::new(Cell::new(normal));
+    let viewport_scroll = Rc::new(RefCell::new(PointF::new(0.0, 420.0)));
+    let scroll_calls = Rc::new(RefCell::new(Vec::new()));
+    page.engine.set_layout(Box::new(ScrollCaptureLayout {
+        document: doc_id,
+        viewport_size: viewport_size.clone(),
+        viewport_scroll: viewport_scroll.clone(),
+        scroll_calls: scroll_calls.clone(),
+    }));
+    let resize = |page: &mut Page, size: SizeF| {
+        viewport_size.set(size);
+        page.engine.react_to_environment_changes(top);
+    };
+    page.eval("globalThis.a = document.body.appendChild(document.createElement('div')); 0");
+
+    activate(&mut page);
+    page.eval("a.requestFullscreen(); 0");
+    run_tasks(&mut page);
+    resize(&mut page, SizeF::new(1400.0, 900.0));
+    // Scroll anchoring's, as the lines got longer.
+    *viewport_scroll.borrow_mut() = PointF::new(0.0, 300.0);
+
+    page.eval("document.exitFullscreen(); 0");
+    run_tasks(&mut page);
+    // The browser's own controls come back before the window does, and a
+    // window can come back in steps.
+    for (width, height) in [(1400.0, 850.0), (800.0, 850.0), (1400.0, 600.0)] {
+        resize(&mut page, SizeF::new(width, height));
+        assert_eq!(*scroll_calls.borrow(), [], "{width}x{height}");
+    }
+
+    resize(&mut page, normal);
+    let back = (doc_id, doc_id, PointF::new(0.0, 420.0));
+    assert_eq!(*scroll_calls.borrow(), [back]);
+
+    // Once: the user may have scrolled since.
+    resize(&mut page, SizeF::new(700.0, 600.0));
+    resize(&mut page, normal);
+    assert_eq!(*scroll_calls.borrow(), [back]);
 }
 
 #[test]

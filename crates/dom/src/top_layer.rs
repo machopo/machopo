@@ -8,6 +8,7 @@
 use std::cell::{Cell, RefCell};
 
 use elise::{Gc, GcObject, HeapVector, LocalExternal, Member};
+use gfx::{PointF, SizeF};
 
 use crate::style::AttributeChanges;
 use crate::{Cx, DomString, Event, Node, NodeId, NodeKind, NodeRef, names, sites};
@@ -25,6 +26,16 @@ pub enum ToggleState {
 pub enum FullscreenEventKind {
     Change,
     Error,
+}
+
+/// A document's viewport before its first fullscreen element entered.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FullscreenScrollRestore {
+    /// How far it was scrolled, CSS px.
+    pub scroll: PointF,
+    /// Its size, CSS px: laid out at another, the page has something else at
+    /// `scroll`.
+    pub size: SizeF,
 }
 
 /// One queued entry in `DocumentData::pending_fullscreen_events`.
@@ -1181,34 +1192,25 @@ impl<'gc> Cx<'_, 'gc> {
         true
     }
 
-    /// Saved viewport scroll offset before entering fullscreen in `document`.
-    pub fn saved_fullscreen_scroll(&self, document: NodeRef<'gc>) -> Option<(f32, f32)> {
-        let data = self.document_data(document)?;
-        let x = data.fullscreen_scroll_restore_x.get()?;
-        Some((x, data.fullscreen_scroll_restore_y.get()))
+    /// `document`'s viewport before it entered fullscreen, while it is still
+    /// to be scrolled back to.
+    pub fn saved_fullscreen_scroll(
+        &self,
+        document: NodeRef<'gc>,
+    ) -> Option<FullscreenScrollRestore> {
+        let cell = &*self.document_data(document)?.fullscreen_scroll_restore;
+        cell.get()
     }
 
-    /// Records or clears the saved viewport scroll offset for `document`.
-    pub fn set_saved_fullscreen_scroll(&self, document: NodeRef<'gc>, pos: Option<(f32, f32)>) {
-        let data = self.ensure_document_data(document);
-        match pos {
-            Some((x, y)) => {
-                data.fullscreen_scroll_restore_x.set(Some(x));
-                data.fullscreen_scroll_restore_y.set(y);
-            }
-            None => {
-                data.fullscreen_scroll_restore_x.set(None);
-                data.fullscreen_scroll_restore_y.set(0.0);
-            }
-        }
-    }
-
-    /// Takes and clears the saved viewport scroll offset for `document`.
-    pub fn take_saved_fullscreen_scroll(&self, document: NodeRef<'gc>) -> Option<(f32, f32)> {
-        let data = self.document_data(document)?;
-        let x = data.fullscreen_scroll_restore_x.take()?;
-        let y = data.fullscreen_scroll_restore_y.replace(0.0);
-        Some((x, y))
+    /// Records or clears `document`'s viewport before it entered fullscreen.
+    pub fn set_saved_fullscreen_scroll(
+        &self,
+        document: NodeRef<'gc>,
+        saved: Option<FullscreenScrollRestore>,
+    ) {
+        self.ensure_document_data(document)
+            .fullscreen_scroll_restore
+            .set(saved);
     }
 
     /// Appends a pending fullscreen event to `document`'s queue.
@@ -2456,9 +2458,13 @@ mod tests {
 
             // Saved scroll offset round-trips cleanly.
             assert_eq!(cx.saved_fullscreen_scroll(doc), None);
-            cx.set_saved_fullscreen_scroll(doc, Some((12.5, 340.0)));
-            assert_eq!(cx.saved_fullscreen_scroll(doc), Some((12.5, 340.0)));
-            assert_eq!(cx.take_saved_fullscreen_scroll(doc), Some((12.5, 340.0)));
+            let saved = super::FullscreenScrollRestore {
+                scroll: gfx::PointF::new(12.5, 340.0),
+                size: gfx::SizeF::new(800.0, 600.0),
+            };
+            cx.set_saved_fullscreen_scroll(doc, Some(saved));
+            assert_eq!(cx.saved_fullscreen_scroll(doc), Some(saved));
+            cx.set_saved_fullscreen_scroll(doc, None);
             assert_eq!(cx.saved_fullscreen_scroll(doc), None);
 
             // Pending fullscreen events drain in FIFO order.

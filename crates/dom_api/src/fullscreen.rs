@@ -6,7 +6,6 @@
 
 use dom::{EventFlags, FullscreenEventKind, NodeId, NodeRef, NodeRoot, TargetRoot, Window, names};
 use elise::{Gc, Persistent};
-use gfx::PointF;
 use protocol::renderer::FullscreenEnterTarget;
 use site::PermissionsPolicyFeature;
 
@@ -552,9 +551,13 @@ fn apply_fullscreen_enter_inner<H: ScriptHost>(
             return Err(el_id);
         }
         if cx.fullscreen_element(doc).is_none()
-            && let Some(scroll) = cx.with_layout(doc, |layout| layout.viewport().scroll)
+            && let Some(viewport) = cx.with_layout(doc, |layout| layout.viewport())
         {
-            cx.set_saved_fullscreen_scroll(doc, Some((scroll.x, scroll.y)));
+            let saved = dom::FullscreenScrollRestore {
+                scroll: viewport.scroll,
+                size: viewport.size,
+            };
+            cx.set_saved_fullscreen_scroll(doc, Some(saved));
         }
         let _ = cx.enter_fullscreen_element_with_role(doc, el, is_ancestor);
         cx.push_pending_fullscreen_event(doc, FullscreenEventKind::Change, el_id);
@@ -651,28 +654,34 @@ pub(crate) fn handle_fullscreen_element_removed<H: ScriptHost>(
     }
 }
 
+/// Scrolls `doc`'s viewport back to where it was before it entered
+/// fullscreen, once it has left it and has the size it had then. The window
+/// is often still as large as the screen as the element leaves: laid out for
+/// that, the page has something else at the same offset. Till the window is
+/// back, and if it comes back at another size, scroll anchoring keeps what is
+/// seen in its place, which is all Blink does; this is for what that can't,
+/// such as the end of a page that is too short on the screen to be scrolled
+/// as far.
 fn restore_scroll_if_exited<'gc>(cx: &ApiCx<'_, 'gc>, doc: NodeRef<'gc>) {
     if cx.fullscreen_element(doc).is_none()
-        && let Some((x, y)) = cx.saved_fullscreen_scroll(doc)
+        && let Some(saved) = cx.saved_fullscreen_scroll(doc)
     {
         let doc_id = cx.node_id(doc);
-        // Flush layout at the current viewport size before clamping the
-        // restored scroll offset, and retain the target offset until a
-        // subsequent OS un-fullscreen viewport resize lets it fit.
-        let _ = cx.with_layout(doc, |_| ());
-        let reached = cx.lend_layout(doc, |layout| {
-            layout.scroll_to(doc_id, doc_id, PointF::new(x, y));
-            let after = layout.viewport().scroll;
-            (after.x - x).abs() <= 1.0 && (after.y - y).abs() <= 1.0
+        let waits = cx.with_layout(doc, |layout| {
+            let waits = layout.viewport().size != saved.size;
+            if !waits {
+                layout.scroll_to(doc_id, doc_id, saved.scroll);
+            }
+            waits
         });
-        if reached != Some(false) {
+        if waits != Some(true) {
             cx.set_saved_fullscreen_scroll(doc, None);
         }
     }
 }
 
-/// Completes a deferred fullscreen scroll restoration once the viewport has
-/// resized back from OS fullscreen (Blink's `FullscreenController::UpdateSize`).
+/// `doc`'s viewport has another size: it may be the one it had before
+/// fullscreen (`restore_scroll_if_exited`).
 pub(crate) fn restore_scroll_after_viewport_resize<'gc>(cx: &ApiCx<'_, 'gc>, doc: NodeRef<'gc>) {
     restore_scroll_if_exited(cx, doc);
 }

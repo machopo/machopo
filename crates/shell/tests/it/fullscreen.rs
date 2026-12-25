@@ -1270,3 +1270,66 @@ sync();
 
     h.shutdown();
 }
+
+/// What was clicked to fill the screen is where it was in the window once
+/// that is back, as in Chrome: the text before it takes fewer lines on the
+/// wide screen, and the window comes back to its size only after the element
+/// has left fullscreen.
+#[test]
+fn the_page_is_where_it_was_once_the_window_is_back() {
+    // With so much after it that the page on the screen can be scrolled as
+    // far too, where something else is, and with nothing, where it can't.
+    for paragraphs_after in [90, 0] {
+        let text = "<p>Words that go on to another line in a narrow window, and to fewer on a \
+                    wide screen, so that what comes after them is higher up there.</p>";
+        let html = format!(
+            r#"<!DOCTYPE html>
+<style>#target {{ height: 100px; background: #174ea6; }}</style>
+{before}<div id="target"></div>{after}
+<script>
+const target = document.getElementById('target');
+target.scrollIntoView({{ block: 'center' }});
+target.addEventListener('click', () => target.requestFullscreen());
+(function sync() {{
+  const title = JSON.stringify({{
+    fs: document.fullscreenElement !== null,
+    w: innerWidth,
+    h: innerHeight,
+    top: Math.round(target.getBoundingClientRect().top),
+    y: Math.round(scrollY),
+  }});
+  if (document.title !== title) document.title = title;
+  requestAnimationFrame(sync);
+}})();
+</script>"#,
+            before = text.repeat(30),
+            after = text.repeat(paragraphs_after),
+        );
+        let srv = server(&[("/", Route::ok("text/html", html))]);
+        let mut h = FullscreenHarness::start(in_process(), Size::new(800, 600));
+        let state = |h: &FullscreenHarness| {
+            serde_json::from_str::<serde_json::Value>(h.view.web_contents().title())
+                .unwrap_or_default()
+        };
+        h.view.navigate(&srv.url("/"));
+        h.wait_for(|h| state(h)["w"] == 800 && state(h)["y"] != 0);
+        h.sync_visual_state();
+        let before = state(&h);
+
+        let top = before["top"].as_f64().expect("the target's top") as f32;
+        h.click_tab(100.0, top + 50.0);
+        h.wait_for(|h| state(h)["fs"] == true);
+        h.view.resize(Size::new(1400, 900), 1.0);
+        h.wait_for(|h| state(h)["w"] == 1400 && state(h)["h"] == 900);
+
+        let escape = KeyInput::press(Key::Named(NamedKey::Escape), None);
+        h.view.key(&escape);
+        h.view.key(&escape.release());
+        h.wait_for(|h| state(h)["fs"] == false && state(h)["h"] != 900);
+        h.view.resize(Size::new(800, 600), 1.0);
+        h.wait_for(|h| state(h)["w"] == 800);
+        h.sync_visual_state();
+        assert_eq!(state(&h), before, "{paragraphs_after} paragraphs after it");
+        h.shutdown();
+    }
+}

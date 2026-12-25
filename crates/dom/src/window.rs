@@ -2484,8 +2484,7 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
         close_watchers: LocalExternal::new(
             RefCell::new(crate::top_layer::CloseWatcherStack::new()),
         ),
-        fullscreen_scroll_restore_x: Cell::new(None),
-        fullscreen_scroll_restore_y: Cell::new(0.0),
+        fullscreen_scroll_restore: LocalExternal::new(Cell::new(None)),
         pending_fullscreen_events: LocalExternal::new(RefCell::new(Vec::new())),
         pending_fullscreen_promises: LocalExternal::new(RefCell::new(Vec::new())),
         dom_undo: None,
