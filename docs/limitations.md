@@ -295,7 +295,7 @@
 - `<audio>` 的網址裡的 `#t=`（Media Fragments）沒有作用，從頭開始播。
 - `MediaSource`（網頁用 script 一段一段餵）：
   - 只收 MP4（分段的；裡面是 H.264、VP9、AAC、MP3、Opus 或 FLAC）。WebM 不收，`isTypeSupported()` 回答 `false`；`audio/mpeg`、`audio/aac` 也不收（Chromium 收，Firefox 的正式版不收）。
-  - 播到一半換設定（影像的大小或編碼、聲音的取樣率或聲道數）是錯誤（`MEDIA_ERR_DECODE`），也沒有 `changeType()`：會換畫質的播放器播不了。
+  - 沒有 `changeType()`：播到一半可以換大小、位元率、取樣率和聲道數，不能換編碼（例如 H.264 換成 VP9、AAC 換成 Opus）。
   - 沒有 `setLiveSeekableRange()`、`clearLiveSeekableRange()`：長度是無限的時候，`seekable` 到現有資料的最後面為止。
   - 只能在頁面上用，worker 裡沒有（`MediaSourceHandle`、`canConstructInDedicatedWorker`）；也沒有 `ManagedMediaSource`、`srcObject` 和 `SourceBuffer` 的 `audioTracks`、`videoTracks`、`textTracks`。
   - 規範說 `loadedmetadata`、`loadeddata` 在那次 `appendBuffer()` 的 `updateend` 之前；這裡和 Chromium 一樣，由播放的 thread 說，多半在之後（Firefox 照規範）。

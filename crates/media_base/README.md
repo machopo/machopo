@@ -1,6 +1,6 @@
 # `media_base`
 
-影音裡，renderer 的播放流程（`media`）和別的 process 都要用的部分（對應 Chromium 的 `media/base/`）：Browser 的聲音輸出（`audio`）也要用的算法，和 GPU process 的解碼器（`viz`）也要讀的 H.264 的參數、VP9 每張的開頭。只算數字、讀位元組：不認得檔案、stream 和裝置，只依賴 `gfx`（大小和範圍的型別）。不是兩邊都要用的不放這裡。
+影音裡，renderer 的播放流程（`media`）和別的 process 都要用的部分（對應 Chromium 的 `media/base/`）：Browser 的聲音輸出（`audio`）也要用的混音和轉取樣率，和 GPU process 的解碼器（`viz`）也要讀的 H.264 的參數、VP9 每張的開頭。只算數字、讀位元組：不認得檔案、stream 和裝置，只依賴 `gfx`（大小和範圍的型別）。不是兩邊都要用的不放這裡。
 
 ## `SincKernel`
 
@@ -16,7 +16,22 @@ let frame = kernel.convolve(0.25, window);                 // 前一個 frame �
 - 每個 frame 有幾個聲道由型別決定（`[f32; N]`），一次算完。
 - `along` 可以是 1（剛好在下一個 frame）：從 `f64` 轉成 `f32` 時會進位到那裡。
 
-`audio` 用它轉取樣率（`resampler`），`media` 用它改播放的速度又不管音調時（`audio_renderer_algorithm`）。
+`Resampler` 用它轉取樣率，`media` 用它改播放的速度又不管音調時（`audio_renderer_algorithm`）。
+
+## `to_stereo` 和 `Resampler`
+
+任何聲道數、任何取樣率的聲音變成左右兩個聲道、另一個取樣率（Chromium 的 `ChannelMixer` 和 `SincResampler`）。`audio` 用在每一條 stream，`media` 用在播到一半會換格式的聲音。
+
+```rust
+let frames = to_stereo(&samples, 6, |sample: f32| sample); // 1 到 8 個聲道，照 WAVE 的順序；比重照 ChannelMixingMatrix
+let mut resampler = Resampler::new(22_050, 48_000, Some(kernel)); // 一樣快的不用 kernel
+resampler.push(frames);                                    // 一段一段給，結果和一次給完一樣
+while let Some(frame) = resampler.next_frame() {}                // 最後 32 個 frame 要等後面的來
+resampler.finish();                                        // 後面沒有了：補靜音，把剩下的拿出來
+```
+
+- 位置用整數記，播多久都不會漂。
+- `to_stereo` 不管數字合不合理：`audio` 先把不是數字的當 0、離譜地大的夾住。
 
 ## `h264` 和 `BitReader`
 
@@ -50,4 +65,4 @@ let key = KeyFrame::read(frame)?;                          // key 才有：大�
 
 ## 測試
 
-`cargo test -p media_base`。讀出來的和 FFmpeg 對同一批影片說的一樣，在 `cargo test -p media_ffmpeg --test it h264_parser::` 和 `cargo test -p media_ffmpeg --test it vp9_parser::`。轉出來乾不乾淨由 `audio` 的 `resampler` 和 `media` 的 `audio_renderer_algorithm` 用純音量。
+`cargo test -p media_base`。讀出來的和 FFmpeg 對同一批影片說的一樣，在 `cargo test -p media_ffmpeg --test it h264_parser::` 和 `cargo test -p media_ffmpeg --test it vp9_parser::`。轉出來乾不乾淨由 `resampler` 和 `media` 的 `audio_renderer_algorithm` 用純音量。

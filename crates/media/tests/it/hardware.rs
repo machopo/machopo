@@ -4,6 +4,7 @@
 //! of them. And they may be gone from one moment to the next.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -27,6 +28,8 @@ pub(crate) struct Hardware {
     /// Those that were made.
     made: Mutex<Vec<Arc<Shared>>>,
     changed: Condvar,
+    /// How many there were at once.
+    most: AtomicUsize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +141,7 @@ impl Hardware {
             kind,
             made: Mutex::default(),
             changed: Condvar::new(),
+            most: AtomicUsize::new(0),
         }
     }
 
@@ -173,6 +177,14 @@ impl Hardware {
         let made = self.made.lock().unwrap();
         let decoded = made.iter().map(|shared| shared.lock().decoded.clone());
         decoded.collect::<Vec<_>>().concat()
+    }
+
+    /// The same, of each of them, and how large its pictures are.
+    pub(crate) fn decoded_by_each(&self) -> Vec<(Size, Vec<Duration>)> {
+        let made = self.made.lock().unwrap();
+        let each = made.iter();
+        each.map(|shared| (shared.config.size, shared.lock().decoded.clone()))
+            .collect()
     }
 
     /// When those are shown whose pixels were copied, one after another.
@@ -221,6 +233,11 @@ impl Hardware {
         self.made.lock().unwrap().len()
     }
 
+    /// How many there were at once.
+    pub(crate) fn most(&self) -> usize {
+        self.most.load(Ordering::Relaxed)
+    }
+
     /// How many there are.
     pub(crate) fn count(&self) -> usize {
         let made = self.made.lock().unwrap();
@@ -262,6 +279,7 @@ impl VideoDecoderFactory for Hardware {
             wake,
         });
         self.made.lock().unwrap().push(shared.clone());
+        self.most.fetch_max(self.count(), Ordering::Relaxed);
         self.changed.notify_all();
         let its = shared.clone();
         let thread = Some(std::thread::spawn(move || its.work()));

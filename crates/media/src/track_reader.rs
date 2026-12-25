@@ -8,7 +8,8 @@ use std::time::Duration;
 use protocol::audio::AudioFormat;
 
 use crate::Error;
-use crate::audio::{AudioBuffer, AudioDecoder, AudioPacket};
+use crate::audio::{AudioBuffer, AudioConfig, AudioDecoder, AudioPacket};
+use crate::audio_converter::AudioConverter;
 use crate::demuxer::{Demuxer, Packet, Sought};
 use crate::packet_times::{most_off, ticks_by, ticks_until};
 use crate::video::{VideoConfig, VideoPacket};
@@ -38,7 +39,7 @@ pub(crate) struct Open {
     sound: Option<Sound>,
     /// Sound that was come by on the way to a picture, before anybody wanted it,
     /// and how many bytes it has.
-    packets: VecDeque<AudioPacket>,
+    packets: VecDeque<Kept>,
     kept: usize,
     /// Comes after silence that is still to be made up.
     next: Option<AudioBuffer>,
@@ -54,10 +55,21 @@ pub(crate) struct Open {
     is_over: bool,
 }
 
+/// What waits for its decoder.
+enum Kept {
+    Packet(AudioPacket),
+    /// What the packets that follow are of.
+    Config(AudioConfig),
+}
+
 /// How the sound is played.
 struct Sound {
     format: AudioFormat,
+    /// What the decoder decodes.
+    config: AudioConfig,
     decoder: Box<dyn AudioDecoder>,
+    /// Makes that of it, if what comes may change: a file has it as it is.
+    converter: Option<AudioConverter>,
 }
 
 pub(crate) enum Read {
@@ -74,6 +86,8 @@ pub(crate) enum Read {
     Silence(u64),
     /// The next packet of its pictures.
     Picture(VideoPacket),
+    /// What those that follow are of, which may be what they were.
+    Pictures(VideoConfig),
     /// There is no more yet, nor anything left of the sound, though nobody wanted
     /// it: see [`Demuxer::is_waiting`].
     NotYet,
@@ -144,7 +158,7 @@ impl TrackReader {
         };
         let sought = open.demuxer.seek(to)?;
         if let Some(sound) = &mut open.sound {
-            sound.decoder.reset();
+            sound.reset();
         }
         open.packets.clear();
         (open.kept, open.next, open.end) = (0, None, None);
@@ -160,16 +174,71 @@ impl TrackReader {
 impl Sound {
     fn of(demuxer: &dyn Demuxer) -> Result<Self, Error> {
         let config = &demuxer.audio().ok_or(Error::NotSupported)?.config;
-        let format = AudioFormat {
-            sample_rate: config.sample_rate,
-            channels: config.channels,
-        };
-        if !format.check() {
-            return Err(Error::NotSupported);
-        }
-        let decoder = crate::audio_decoder(config)?;
-        Ok(Self { format, decoder })
+        let own = format_of(config)?;
+        let rate = demuxer.played_at();
+        Ok(Self {
+            format: rate.map_or(own, |sample_rate| AudioFormat {
+                sample_rate,
+                channels: 2,
+            }),
+            config: config.clone(),
+            decoder: crate::audio_decoder(config)?,
+            converter: rate.map(|rate| AudioConverter::new(own, rate)),
+        })
     }
+
+    /// What it is sent from now on is of `config`. All that its decoder had to give was
+    /// received.
+    fn change(&mut self, config: AudioConfig) -> Result<(), Error> {
+        if config == self.config {
+            return Ok(());
+        }
+        let own = format_of(&config)?;
+        self.decoder = crate::audio_decoder(&config)?;
+        self.config = config;
+        if let Some(converter) = &mut self.converter {
+            converter.set_input(own);
+        }
+        Ok(())
+    }
+
+    /// See [`AudioDecoder::receive`].
+    fn receive(&mut self) -> Result<Option<AudioBuffer>, Error> {
+        let Some(converter) = &mut self.converter else {
+            return self.decoder.receive();
+        };
+        loop {
+            if let Some(buffer) = converter.receive() {
+                return Ok(Some(buffer));
+            }
+            let Some(buffer) = self.decoder.receive()? else {
+                return Ok(None);
+            };
+            converter.send(&buffer);
+        }
+    }
+
+    /// Nothing follows what it was sent: whether there is more to receive.
+    fn finish(&mut self) -> bool {
+        let converter = self.converter.as_mut();
+        converter.is_some_and(AudioConverter::finish)
+    }
+
+    fn reset(&mut self) {
+        self.decoder.reset();
+        if let Some(converter) = &mut self.converter {
+            converter.reset();
+        }
+    }
+}
+
+/// What sound of `config` is decoded to, if that can be played.
+fn format_of(config: &AudioConfig) -> Result<AudioFormat, Error> {
+    let format = AudioFormat {
+        sample_rate: config.sample_rate,
+        channels: config.channels,
+    };
+    format.check().then_some(format).ok_or(Error::NotSupported)
 }
 
 impl Open {
@@ -241,12 +310,16 @@ impl Open {
             match packet {
                 Some(Packet::Audio(packet)) if self.sound.is_some() => {
                     self.kept = self.kept.saturating_add(packet.data.len());
-                    self.packets.push_back(packet);
+                    self.packets.push_back(Kept::Packet(packet));
                     if self.kept > MOST_KEPT {
                         self.cut();
                     }
                 }
-                Some(Packet::Audio(_)) => {}
+                Some(Packet::AudioConfig(config)) if self.sound.is_some() => {
+                    self.packets.push_back(Kept::Config(config));
+                }
+                Some(Packet::Audio(_) | Packet::AudioConfig(_)) => {}
+                Some(Packet::VideoConfig(config)) => return Ok(Read::Pictures(config)),
                 Some(Packet::Video(packet)) => {
                     if let Some(time) = packet.time {
                         // One of no length is seen, too.
@@ -259,7 +332,12 @@ impl Open {
                     // Nobody comes back for what is kept until there is more.
                     return Ok(self.read_sound(from)?.unwrap_or(Read::NotYet));
                 }
-                None => self.is_over = true,
+                None if !self.is_over => {
+                    self.is_over = true;
+                    // Its last sound may have waited for that.
+                    continue;
+                }
+                None => {}
             }
             if !wants_sound {
                 return Ok(Read::Silence(0));
@@ -278,13 +356,13 @@ impl Open {
     /// What there is of the sound without reading on in the file.
     fn read_sound(&mut self, from: u64) -> Result<Option<Read>, Error> {
         let channels = self.channels();
-        let Some(Sound { decoder, .. }) = &mut self.sound else {
+        let Some(sound) = &mut self.sound else {
             return Ok(self.is_silent(from));
         };
         loop {
             let buffer = match self.next.take() {
                 Some(buffer) => buffer,
-                None => match decoder.receive()? {
+                None => match sound.receive()? {
                     Some(buffer) => {
                         let frames = buffer.samples.len().checked_div(channels);
                         let last = buffer.start.saturating_add(frames.unwrap_or(0) as u64);
@@ -292,11 +370,17 @@ impl Open {
                         buffer
                     }
                     None => match self.packets.pop_front() {
-                        Some(packet) => {
+                        Some(Kept::Packet(packet)) => {
                             self.kept = self.kept.saturating_sub(packet.data.len());
-                            decoder.send(&packet)?;
+                            sound.decoder.send(&packet)?;
                             continue;
                         }
+                        Some(Kept::Config(config)) => {
+                            sound.change(config)?;
+                            continue;
+                        }
+                        // A page may still give more of it, which is only not known yet.
+                        None if self.demuxer.audio_to().is_none() && sound.finish() => continue,
                         None => return Ok(self.is_silent(from)),
                     },
                 },
@@ -447,7 +531,9 @@ mod tests {
                 sample_rate: RATE,
                 channels: 1,
             },
+            config: sound().config,
             decoder: Box::new(Numbers(None)),
+            converter: None,
         }
     }
 
@@ -466,9 +552,11 @@ mod tests {
             Read::Samples(samples) => Ok(samples),
             Read::Silence(frames) => Ok(vec![0.0; frames as usize]),
             Read::End(end) => Err(end),
-            Read::Track(..) | Read::Sought(..) | Read::Picture(_) | Read::NotYet => {
-                panic!("not read")
-            }
+            Read::Track(..)
+            | Read::Sought(..)
+            | Read::Picture(_)
+            | Read::Pictures(_)
+            | Read::NotYet => panic!("not read"),
         }
     }
 
@@ -573,6 +661,7 @@ mod tests {
         /// How long each of them is seen.
         shown: Duration,
         len: Option<Duration>,
+        played_at: Option<u32>,
     }
 
     impl Demuxer for Both {
@@ -586,6 +675,10 @@ mod tests {
 
         fn video_len(&self) -> Option<Duration> {
             self.len
+        }
+
+        fn played_at(&self) -> Option<u32> {
+            self.played_at
         }
 
         fn audio_to(&self) -> Option<u64> {
@@ -640,6 +733,7 @@ mod tests {
             },
             shown: at(1),
             len: None,
+            played_at: None,
         }
     }
 
@@ -668,7 +762,7 @@ mod tests {
             }
             Read::NotYet => Got::NotYet,
             Read::End(end) => Got::End(end),
-            Read::Track(..) | Read::Sought(..) => panic!("not read"),
+            Read::Track(..) | Read::Sought(..) | Read::Pictures(_) => panic!("not read"),
         }
     }
 
@@ -1054,5 +1148,207 @@ mod tests {
                 (left, MOST_KEPT / 4 * left)
             );
         }
+    }
+
+    /// Sound whose samples are all as loud, of so many frames a second and channels, that
+    /// starts at a tenth of a second: a packet of a tenth, and one of nothing after it.
+    /// That of two channels is coded otherwise.
+    fn loud(rate: u32, channels: u8, tenth: u64) -> [Packet; 3] {
+        let (codec, sample) = match channels {
+            2 => (AudioCodec::PcmS16, 0x4000_i16.to_le_bytes().to_vec()),
+            _ => (AudioCodec::PcmF32, 0.5_f32.to_le_bytes().to_vec()),
+        };
+        let config = AudioConfig {
+            codec,
+            sample_rate: rate,
+            channels,
+            extra_data: Box::default(),
+        };
+        let tenths = |count: u64| count * u64::from(rate) / 10;
+        let packet = |start, frames: u64| {
+            let samples = frames as usize * usize::from(channels);
+            Packet::Audio(AudioPacket {
+                data: sample.repeat(samples).into(),
+                start,
+                skip_start: 0,
+                skip_end: 0,
+            })
+        };
+        [
+            Packet::AudioConfig(config),
+            packet(tenths(tenth), tenths(1)),
+            packet(tenths(tenth + 1), 0),
+        ]
+    }
+
+    /// What a page gives.
+    struct Page {
+        track: AudioTrack,
+        packets: VecDeque<Packet>,
+        all: VecDeque<Packet>,
+    }
+
+    impl Page {
+        fn of(packets: impl IntoIterator<Item = Packet>) -> Self {
+            let packets: VecDeque<_> = packets.into_iter().collect();
+            let Some(Packet::AudioConfig(config)) = packets.front() else {
+                panic!("of what?")
+            };
+            let config = config.clone();
+            let track = AudioTrack {
+                config,
+                frames: None,
+            };
+            let all = packets.clone();
+            Self {
+                track,
+                packets,
+                all,
+            }
+        }
+    }
+
+    /// A page that has given those.
+    fn page(of: impl IntoIterator<Item = [Packet; 3]>) -> Box<Open> {
+        Box::new(Open::of(Box::new(Page::of(of.into_iter().flatten()))).unwrap())
+    }
+
+    impl Demuxer for Page {
+        fn audio(&self) -> Option<&AudioTrack> {
+            Some(&self.track)
+        }
+
+        fn played_at(&self) -> Option<u32> {
+            Some(48_000)
+        }
+
+        fn next_packet(&mut self) -> Result<Option<Packet>, Error> {
+            Ok(self.packets.pop_front())
+        }
+
+        fn seek(&mut self, to: u64) -> Result<Sought, Error> {
+            // The next tenth.
+            self.packets = self.all.clone();
+            while let Some(packet) = self.packets.front() {
+                if let Packet::AudioConfig(config) = packet
+                    && let Some(Packet::Audio(next)) = self.packets.get(1)
+                    && next.start * 48_000 >= to * u64::from(config.sample_rate)
+                {
+                    break;
+                }
+                self.packets.pop_front();
+            }
+            Ok(Sought::Exactly)
+        }
+    }
+
+    /// What there is from the start to its end.
+    fn all_sound(reader: &mut TrackReader) -> Vec<f32> {
+        let mut all = Vec::new();
+        loop {
+            let from = all.len() as u64 / 2;
+            match next(reader, from) {
+                Ok(samples) => all.extend(samples),
+                Err(end) => {
+                    assert_eq!(end, Some(from));
+                    return all;
+                }
+            }
+        }
+    }
+
+    /// However it is coded, and whatever its decoder had still to give.
+    #[test]
+    fn sound_that_changes_goes_on_where_the_other_ended() {
+        let of = [
+            loud(44_100, 1, 0),
+            loud(22_050, 6, 1),
+            loud(48_000, 2, 2),
+            loud(48_000, 1, 3),
+            loud(44_100, 1, 4),
+        ];
+        let mut reader = TrackReader::Open(page(of.clone()));
+        let TrackReader::Open(open) = &reader else {
+            panic!("not open")
+        };
+        let format = open.track().format.unwrap();
+        assert_eq!((format.sample_rate, format.channels), (48_000, 2));
+        let all = all_sound(&mut reader);
+        assert_eq!(all.len(), 9_600 * 5);
+        // As six channels it is louder: each side has its own, the middle ones and one
+        // from behind.
+        let six = 0.5 * (1.0 + 3.0 * std::f32::consts::FRAC_1_SQRT_2);
+        for (tenth, loud) in [0.5, six, 0.5, 0.5, 0.5].into_iter().enumerate() {
+            let middle = &all[tenth * 9_600 + 400..][..8_800];
+            assert!(middle.iter().all(|one| (one - loud).abs() < 0.001));
+        }
+        // What was as it is played is that to the last frame.
+        assert!(all[9_600 * 2..9_600 * 4].iter().all(|one| *one == 0.5));
+
+        // It is the same if all of it was read before anyone wanted it.
+        let count = of.as_flattened().len();
+        let mut reader = TrackReader::Open(page(of));
+        for _ in 0..count {
+            let read = reader.read(0, false).unwrap();
+            assert!(matches!(read, Read::Silence(0)));
+        }
+        assert!(all_sound(&mut reader) == all);
+
+        // Sent elsewhere, it has nothing of what it was at.
+        let of = [loud(22_050, 1, 0), loud(44_100, 2, 1), loud(48_000, 1, 2)];
+        let mut reader = TrackReader::Open(page(of));
+        assert!(next(&mut reader, 0).unwrap().len() < 9_600);
+        reader.seek(9_600).unwrap();
+        assert_eq!(next(&mut reader, 9_600), Ok(vec![0.5; 9_600]));
+        assert_eq!(next(&mut reader, 14_400), Err(Some(14_400)));
+        reader.seek(0).unwrap();
+        let first = next(&mut reader, 0).unwrap();
+        reader.seek(0).unwrap();
+        assert_eq!(next(&mut reader, 0), Ok(first));
+    }
+
+    /// Nothing of a config that no decoder takes is played, nor is it left out.
+    #[test]
+    fn sound_may_change_to_what_cannot_be_played() {
+        let of = [loud(48_000, 1, 0), loud(48_000, 9, 1)];
+        let mut reader = TrackReader::Open(page(of));
+        assert_eq!(next(&mut reader, 0), Ok(vec![0.5; 9_600]));
+        assert_eq!(reader.read(4_800, true).err(), Some(Error::NotSupported));
+    }
+
+    /// Of sound at another rate, a bit waits for what follows: nothing does, though there
+    /// are pictures.
+    #[test]
+    fn the_last_of_the_sound_is_heard_before_the_silence() {
+        let mut demuxer = both([Heard(0), Picture(0), Picture(1), Picture(2)]);
+        demuxer.played_at = Some(48_000);
+        let own = format_of(&sound().config).unwrap();
+        let mut sound = numbers();
+        sound.format = AudioFormat {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        sound.converter = Some(AudioConverter::new(own, 48_000));
+        let mut reader = reader_of(demuxer, Some(sound));
+        let (mut from, mut silence, mut pictures) = (0, 0, 0);
+        loop {
+            match reader.read(from, true).unwrap() {
+                Read::Samples(samples) => {
+                    assert_eq!(silence, 0);
+                    from += samples.len() as u64 / 2;
+                }
+                Read::Silence(frames) => {
+                    silence += frames;
+                    from += frames;
+                }
+                Read::Picture(_) => pictures += 1,
+                Read::End(end) => {
+                    assert_eq!(end, Some(48 * 120));
+                    break;
+                }
+                _ => panic!("not read"),
+            }
+        }
+        assert_eq!((from, silence, pictures), (48 * 120, 48 * 80, 3));
     }
 }

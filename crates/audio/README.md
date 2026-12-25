@@ -22,8 +22,8 @@ drop(client);                                  // renderer 不在了，它的聲
 
 - **要了才給**：一條 stream 在播時，這裡最多有兩段（一段 40 ms，`protocol::audio::PIECE`）：在播的和下一段，連同要了還沒來的一起算。在播的那一段一用完就要下一段，所以 renderer 有約 40 ms 可以答。
 - **一次混 10 ms**，先混好約 40 ms 放在裝置那裡（`device::AHEAD`）：混音的 thread 晚這麼多才聽得出來。裝置要很多時（剛開好、這條 thread 晚了），混 20 ms 就先停 2 ms，讓 renderer 有時間答：一條 stream 手上可能只剩一段。
-- **進來時就混成左右兩個聲道**（`channel_mixer`，比重照 Chromium 的 `ChannelMixingMatrix`），之後都只算兩個。不是數字的當 0，離譜地大的夾到 ±16，所以後面算出來的一定是數字。
-- **轉取樣率**（`resampler`，比重是 `media_base` 的 `SincKernel`）：加窗的 sinc，往上轉 64 個 frame，往下轉照比例變寬。位置用整數記，播多久都不會漂。最後 32 個 frame 要等後面的來才放得出來，檔案的結尾補靜音。
+- **進來時就混成左右兩個聲道**（`media_base` 的 `to_stereo`，比重照 Chromium 的 `ChannelMixingMatrix`），之後都只算兩個。不是數字的當 0，離譜地大的夾到 ±16，所以後面算出來的一定是數字。
+- **轉取樣率**（`media_base` 的 `Resampler`）：加窗的 sinc，往上轉 64 個 frame，往下轉照比例變寬。位置用整數記，播多久都不會漂。最後 32 個 frame 要等後面的來才放得出來，檔案的結尾補靜音。
 - **斷掉或從中間開始的地方都用 5 ms 淡出淡入**，不會有「啪」的一聲：暫停、拖曳、關掉、renderer 不在了、來不及。新開的 stream 不淡入：短的音效可能一開頭就是它的全部。
 - **暫停、拖曳、音量馬上算數**：只有已經交給裝置的那約 40 ms 改不了。
 - **來不及時**：剩 5 ms 還沒有下一段就開始淡出，這時來了就再轉大聲；沒來就停下、說 `Starved`，等有滿滿一段才再出聲。位置不前進，晚到的照用。
@@ -57,8 +57,6 @@ drop(client);                                  // renderer 不在了，它的聲
 | `output_device` | `AudioOutputDevice`：混音的 thread、什麼時候醒來、開和停裝置 |
 | `mixer` | 全部的 stream、名額、加總 |
 | `output_stream` | 一條 stream 的狀態：要、答、播、暫停、拖曳、淡入淡出、告訴 renderer 的事 |
-| `channel_mixer` | 1 到 8 個聲道混成左右兩個 |
-| `resampler` | 轉取樣率 |
 | `device` | `AudioManager`、`AudioDevice`，沒有人聽得到的那一種 |
 | `cpal_device` | 系統的裝置：開、什麼時候算壞了、跟著預設的裝置換（Windows）、寫成裝置的格式 |
 | `ring` | 混好的放在這裡等 callback 拿；下一個 frame 什麼時候出喇叭 |
@@ -69,7 +67,7 @@ drop(client);                                  // renderer 不在了，它的聲
 cargo test -p audio
 ```
 
-混音的測試（`output_device` 的 `tests`）用假的裝置和手動往前走的時鐘，只有兩個測試用真的 thread 和時間（它們只等事情發生，不看多久）。轉取樣率的用純音量：該有的強度、旁邊有沒有多出來的。
+混音的測試（`output_device` 的 `tests`）用假的裝置和手動往前走的時鐘，只有兩個測試用真的 thread 和時間（它們只等事情發生，不看多久）。轉取樣率的測試在 `media_base`。
 
 真的裝置只能手動試，換 `cpal` 的版本時每個平台都要：
 

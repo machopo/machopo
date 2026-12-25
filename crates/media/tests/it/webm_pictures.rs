@@ -601,6 +601,7 @@ fn it_says_from_when_on_there_may_be_more() {
                 match packet {
                     Packet::Audio(packet) => sound = sound.min(packet.start),
                     Packet::Video(packet) => picture = picture.min(packet.time.unwrap()),
+                    Packet::AudioConfig(_) | Packet::VideoConfig(_) => panic!("a file has none"),
                 }
                 assert!(audio_to.unwrap() <= sound, "{what}: {audio_to:?}, {sound}");
                 assert!(video_to.unwrap() <= picture, "{what}: {video_to:?}");

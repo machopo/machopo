@@ -1194,6 +1194,11 @@ impl Shared {
                     video.push(packet);
                 }
             }
+            Ok(Read::Pictures(config)) => {
+                if let Some(video) = &mut state.video {
+                    video.pictures.set_config(config);
+                }
+            }
             Ok(Read::End(shown)) => {
                 let end = state.decoded.end();
                 if state.origin.file().is_some() {
@@ -1531,7 +1536,7 @@ pub(crate) mod tests {
         assert_eq!(sleeps, duration_of(left, 8_000));
     }
 
-    /// Sound that a page gives bit by bit, of one channel at 8 kHz.
+    /// Sound that a page gives bit by bit, of one channel at 48 kHz.
     struct Given {
         chunks: ChunkDemuxer,
         buffer: SourceBufferState,
@@ -1545,7 +1550,7 @@ pub(crate) mod tests {
         fn of(chunks: ChunkDemuxer) -> Self {
             let config = AudioConfig {
                 codec: AudioCodec::PcmU8,
-                sample_rate: 8_000,
+                sample_rate: 48_000,
                 channels: 1,
                 extra_data: Box::default(),
             };
@@ -1557,15 +1562,15 @@ pub(crate) mod tests {
             }
         }
 
-        /// `frames` more, in pieces of 80.
+        /// `frames` more, in pieces of 480.
         fn give(&mut self, frames: u64) {
             if std::mem::take(&mut self.is_first) {
                 self.buffer.reset();
             }
-            for _ in 0..frames / 80 {
-                let time = i64::try_from(self.frames * 125).unwrap();
+            for _ in 0..frames / 480 {
+                let time = i64::try_from(self.frames * 125 / 6).unwrap();
                 let frame = CodedFrame {
-                    data: vec![0; 80].into(),
+                    data: vec![0x80; 480].into(),
                     pts: time,
                     dts: time,
                     duration: 10_000,
@@ -1575,7 +1580,7 @@ pub(crate) mod tests {
                 };
                 let frame = Parsed::Frame(TrackKind::Sound, frame);
                 self.buffer.take(frame).unwrap();
-                self.frames += 80;
+                self.frames += 480;
             }
         }
 
@@ -1592,6 +1597,10 @@ pub(crate) mod tests {
     impl Demuxer for Meanwhile {
         fn audio(&self) -> Option<&AudioTrack> {
             self.0.audio()
+        }
+
+        fn played_at(&self) -> Option<u32> {
+            self.0.played_at()
         }
 
         fn next_packet(&mut self) -> Result<Option<Packet>, Error> {
@@ -1670,7 +1679,7 @@ pub(crate) mod tests {
         assert!(!works_now(&player));
         assert_eq!(told.take(), []);
 
-        given.give(2_400);
+        given.give(14_400);
         player.loaded();
         assert!(works_now(&player));
         // It has played for as long as that is.
@@ -1683,7 +1692,7 @@ pub(crate) mod tests {
         assert_eq!(told.take(), []);
 
         // With less than it takes to start it is there, but waits.
-        given.give(800);
+        given.give(4_800);
         player.loaded();
         assert!(works_now(&player));
         assert_eq!(player.position(TimeTicks::now()), 0.3);
@@ -1702,17 +1711,17 @@ pub(crate) mod tests {
     #[test]
     fn it_reads_on_though_there_is_half_of_enough() {
         let (player, mut given, told) = given();
-        given.give(2_400);
+        given.give(14_400);
         player.loaded();
         assert!(works_now(&player));
         let future = PlayerEvent::Ready(Ready::Future);
         assert_eq!(told.take().last(), Some(&future));
-        given.give(1_600);
+        given.give(9_600);
         player.loaded();
         assert!(works_now(&player));
         assert_eq!(told.take(), [PlayerEvent::Ready(Ready::Enough)]);
         // It wants no more.
-        given.give(800);
+        given.give(4_800);
         player.loaded();
         assert!(!works_now(&player));
     }
@@ -1731,7 +1740,7 @@ pub(crate) mod tests {
         assert!(!works_now(&player));
         assert_eq!(told.take(), []);
         let mut given = Given::of(chunks);
-        given.give(80);
+        given.give(480);
         player.loaded();
         assert!(works_now(&player));
         assert_eq!(told.take(), [METADATA, PlayerEvent::Ready(Ready::Current)]);
@@ -1744,7 +1753,7 @@ pub(crate) mod tests {
             let is_end = |event: &PlayerEvent| matches!(event, PlayerEvent::Ended { .. });
             told.take().iter().filter(|event| is_end(event)).count()
         };
-        given.give(800);
+        given.give(4_800);
         given.chunks.end_of_stream();
         player.play();
         assert!(works_now(&player));
@@ -1760,7 +1769,7 @@ pub(crate) mod tests {
         assert!(works_now(&player));
         assert_eq!(player.position(TimeTicks::now()), 0.1);
         assert_eq!(told.take(), [PlayerEvent::Ready(Ready::Current)]);
-        given.give(2_400);
+        given.give(14_400);
         player.loaded();
         assert!(works_now(&player));
         assert_eq!(player.position(TimeTicks::now()), 0.4);
@@ -1775,7 +1784,7 @@ pub(crate) mod tests {
         player.loaded();
         assert!(works_now(&player));
         assert_eq!(told.take(), [PlayerEvent::Ready(Ready::Current)]);
-        given.give(2_400);
+        given.give(14_400);
         player.loaded();
         assert!(works_now(&player));
         assert_eq!(player.position(TimeTicks::now()), 0.4);
@@ -1790,17 +1799,17 @@ pub(crate) mod tests {
     #[test]
     fn a_page_goes_on_before_the_end_is_heard() {
         let (player, mut given, told) = given();
-        given.give(1_600);
+        given.give(9_600);
         given.chunks.end_of_stream();
         assert!(works_now(&player));
-        assert_eq!(player.0.lock().end, Some(1_600));
+        assert_eq!(player.0.lock().end, Some(9_600));
         assert!(told.take().ends_with(&[PlayerEvent::Ready(Ready::Enough)]));
         given.chunks.reopen();
-        given.give(80);
+        given.give(480);
         player.loaded();
         assert!(works_now(&player));
         let state = player.0.lock();
-        assert_eq!((state.end, state.decoded.end()), (None, 1_680));
+        assert_eq!((state.end, state.decoded.end()), (None, 10_080));
         assert_eq!(told.take(), []);
     }
 
@@ -1808,22 +1817,22 @@ pub(crate) mod tests {
     #[test]
     fn what_a_page_gives_does_not_go_on_from_its_start_by_itself() {
         let (player, mut given, _) = given();
-        given.give(1_600);
+        given.give(9_600);
         given.chunks.end_of_stream();
         player.set_loop(true);
         assert!(works_now(&player));
-        assert_eq!(player.0.lock().end, Some(1_600));
+        assert_eq!(player.0.lock().end, Some(9_600));
         player.set_loop(true);
-        assert_eq!(player.0.lock().end, Some(1_600));
+        assert_eq!(player.0.lock().end, Some(9_600));
     }
 
     /// Silence is made only of what is missing for less than a frame or two.
     #[test]
     fn it_waits_where_something_is_missing() {
         let (player, mut given, told) = given();
-        given.give(2_400);
-        given.leave_out(1_600);
-        given.give(2_400);
+        given.give(14_400);
+        given.leave_out(9_600);
+        given.give(14_400);
         player.play();
         assert!(works_now(&player));
         assert_eq!(player.position(TimeTicks::now()), 0.3);
@@ -1834,8 +1843,8 @@ pub(crate) mod tests {
         assert_eq!(player.position(TimeTicks::now()), 0.3);
         assert!(told.take().ends_with(&[PlayerEvent::Ready(Ready::Current)]));
         given.chunks.reopen();
-        (given.frames, given.is_first) = (2_400, true);
-        given.give(1_600);
+        (given.frames, given.is_first) = (14_400, true);
+        given.give(9_600);
         given.chunks.end_of_stream();
         player.loaded();
         assert!(works_now(&player));
@@ -1846,13 +1855,13 @@ pub(crate) mod tests {
     #[test]
     fn what_comes_as_it_is_found_missing_is_there() {
         let (player, mut given, _) = given();
-        given.give(80);
+        given.give(480);
         let chunks = given.chunks.clone();
         let (player, given) = (Arc::new(player), Arc::new(Mutex::new(given)));
         let mut meanwhile = Some({
             let (player, given) = (Arc::clone(&player), Arc::clone(&given));
             Box::new(move || {
-                given.lock().unwrap().give(160);
+                given.lock().unwrap().give(960);
                 player.loaded();
             }) as Box<dyn FnOnce() + Send>
         });
@@ -1862,24 +1871,24 @@ pub(crate) mod tests {
             Ok(demuxer.map(|demuxer| Box::new(Meanwhile(demuxer, meanwhile)) as _))
         })));
         assert!(works_now(&player));
-        assert_eq!(player.0.lock().decoded.end(), 240);
+        assert_eq!(player.0.lock().decoded.end(), 1_440);
         assert!(player.0.lock().is_dry());
     }
 
     #[test]
     fn where_it_is_sent_there_may_be_more() {
         let (player, mut given, _) = given();
-        given.give(80);
+        given.give(480);
         assert!(works_now(&player));
         assert!(!works_now(&player));
         player.seek(1.0);
         assert!(works_now(&player));
         assert!(!works_now(&player));
-        given.leave_out(7_920);
-        given.give(80);
+        given.leave_out(47_520);
+        given.give(480);
         player.loaded();
         assert!(works_now(&player));
-        assert_eq!(player.0.lock().decoded.end(), 8_080);
+        assert_eq!(player.0.lock().decoded.end(), 48_480);
         // That can be anywhere.
         assert_eq!(player.reach(), Some((0.0, 1.01)));
     }
@@ -1887,11 +1896,11 @@ pub(crate) mod tests {
     #[test]
     fn what_is_not_there_yet_is_looked_for_when_the_rest_is_over() {
         let (player, mut given, _) = given();
-        given.give(2_400);
+        given.give(14_400);
         player.play();
         let sleeps = works(&player, &mut reader_of(&player));
-        let left = 2_400.0 - player.0.lock().heard;
-        assert_eq!(sleeps, duration_of(left, 8_000));
+        let left = 14_400.0 - player.0.lock().heard;
+        assert_eq!(sleeps, duration_of(left, 48_000));
     }
 
     /// Its time goes on while its thread does nothing but watch it.
@@ -1899,16 +1908,16 @@ pub(crate) mod tests {
     fn what_comes_while_there_is_some_is_read_then() {
         let (player, mut given, _) = given();
         // A bit less than is read ahead.
-        given.give(15_200);
+        given.give(91_200);
         player.play();
         std::thread::scope(|scope| {
             scope.spawn(|| Arc::clone(&player.0).work());
             while !player.0.lock().is_dry() {
                 std::thread::yield_now();
             }
-            given.give(800);
+            given.give(4_800);
             player.loaded();
-            while player.0.lock().decoded.end() < 16_000 {
+            while player.0.lock().decoded.end() < 96_000 {
                 std::thread::yield_now();
             }
             // It wasn't left to when all that was there is over.
@@ -1923,7 +1932,7 @@ pub(crate) mod tests {
     #[test]
     fn what_comes_after_the_end_is_read_while_there_is_some() {
         let (player, mut given, _) = given();
-        given.give(15_200);
+        given.give(91_200);
         given.chunks.end_of_stream();
         player.play();
         std::thread::scope(|scope| {
@@ -1932,9 +1941,9 @@ pub(crate) mod tests {
                 std::thread::yield_now();
             }
             given.chunks.reopen();
-            given.give(800);
+            given.give(4_800);
             player.loaded();
-            while player.0.lock().decoded.end() < 16_000 {
+            while player.0.lock().decoded.end() < 96_000 {
                 std::thread::yield_now();
             }
             assert!(player.position(TimeTicks::now()) < 1.9);

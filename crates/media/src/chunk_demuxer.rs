@@ -59,8 +59,8 @@ struct Chunks {
 /// What is there of one `SourceBuffer`.
 struct Buffer {
     id: u64,
-    /// None if it isn't known what it has.
-    init: Option<InitSegment>,
+    /// What it has, or had by turns: each once. None if it isn't known yet.
+    inits: Vec<InitSegment>,
     sound: Option<SourceBufferStream>,
     pictures: Option<SourceBufferStream>,
 }
@@ -105,6 +105,10 @@ impl Played {
 }
 
 impl Buffer {
+    fn is_known(&self) -> bool {
+        !self.inits.is_empty()
+    }
+
     fn stream(&mut self, kind: TrackKind) -> Option<&mut SourceBufferStream> {
         match kind {
             TrackKind::Sound => self.sound.as_mut(),
@@ -193,7 +197,7 @@ impl Chunks {
     }
 
     fn are_all_known(&self) -> bool {
-        self.buffers.iter().all(|buffer| buffer.init.is_some())
+        self.buffers.iter().all(Buffer::is_known)
     }
 
     /// Until when there is something of any track.
@@ -204,27 +208,30 @@ impl Chunks {
     }
 
     /// Buffer `id` turns out to have what `init` says.
-    fn know(&mut self, id: u64, init: InitSegment) -> Result<(), Error> {
+    fn know(&mut self, id: u64, init: InitSegment) {
         if self.duration.is_nan() {
             let duration = init.duration;
             self.duration = duration.map_or(f64::INFINITY, |duration| duration.as_secs_f64());
         }
         let Some(buffer) = self.buffer(id) else {
-            return Ok(());
+            return;
         };
-        if let Some(before) = &buffer.init {
-            if before.audio != init.audio || before.video != init.video {
-                return Err(Error::NotSupported);
-            }
-        } else {
+        if !buffer.is_known() {
             let sound = init.audio.as_ref();
             buffer.sound = sound.map(|_| SourceBufferStream::new(TrackKind::Sound));
             let pictures = init.video.as_ref();
             buffer.pictures = pictures.map(|_| SourceBufferStream::new(TrackKind::Pictures));
-            buffer.init = Some(init);
+        }
+        let is_that = |one: &InitSegment| (&one.audio, &one.video) == (&init.audio, &init.video);
+        let known = buffer.inits.iter().position(is_that);
+        let at = known.unwrap_or(buffer.inits.len());
+        if known.is_none() {
+            buffer.inits.push(init);
+        }
+        for stream in buffer.streams_mut() {
+            stream.set_init(at);
         }
         self.is_known = self.are_all_known();
-        Ok(())
     }
 }
 
@@ -262,7 +269,7 @@ impl ChunkDemuxer {
         let id = chunks.added;
         chunks.buffers.push(Buffer {
             id,
-            init: None,
+            inits: Vec::new(),
             sound: None,
             pictures: None,
         });
@@ -313,7 +320,7 @@ impl ChunkDemuxer {
         let chunks = &mut *self.lock();
         let is_ended = chunks.is_ended;
         let buffers = chunks.buffers.iter_mut();
-        let buffers = buffers.filter(|buffer| buffer.init.is_some());
+        let buffers = buffers.filter(|buffer| buffer.is_known());
         let ranges = buffers.map(|buffer| buffer.buffered(is_ended));
         in_seconds(intersection(ranges.collect(), is_ended))
     }
@@ -338,7 +345,7 @@ impl ChunkDemuxer {
         }
         let (mut sound, mut pictures) = (None, None);
         for buffer in &chunks.buffers {
-            let Some(init) = &buffer.init else {
+            let Some(init) = buffer.inits.first() else {
                 continue;
             };
             let audio = init
@@ -363,13 +370,15 @@ impl ChunkDemuxer {
             config,
             frames: None,
         });
+        let own_rate = audio.as_ref().map(|audio| audio.config.sample_rate);
         let mut reader = ChunkReader {
             chunks: self.clone(),
+            played_at: own_rate.map(played_at),
             audio,
             video,
-            times: PacketTimes::new(MICROSECONDS),
+            is_told: IsTold::default(),
+            times: PacketTimes::new(own_rate.unwrap_or(MICROSECONDS)),
         };
-        reader.times = PacketTimes::new(reader.rate());
         reader.seek(0)?;
         Ok(Some(Box::new(reader)))
     }
@@ -436,7 +445,8 @@ impl SourceBufferState {
                     return Err(Error::NotSupported);
                 }
                 self.processor.need_keys();
-                chunks.know(self.id, init)
+                chunks.know(self.id, init);
+                Ok(())
             }
             Parsed::Frame(kind, frame) => {
                 let buffer = chunks.buffer(self.id);
@@ -466,7 +476,7 @@ impl SourceBufferState {
     pub fn is_known(&self) -> bool {
         let chunks = &mut *self.chunks.lock();
         let buffer = chunks.buffer(self.id);
-        buffer.is_some_and(|buffer| buffer.init.is_some())
+        buffer.is_some_and(|buffer| buffer.is_known())
     }
 
     /// It is in the middle of what MSE calls a "media segment".
@@ -612,18 +622,65 @@ fn in_seconds(ranges: Vec<(i64, i64)>) -> Vec<(f64, f64)> {
         .collect()
 }
 
+/// At which rate sound is played that is of `rate` at first, whatever comes later: a
+/// page may begin with something small, which shouldn't have the rest sound like it. (So
+/// does Chromium, where it leaves the rest to the system.)
+fn played_at(rate: u32) -> u32 {
+    if rate < 44_100 { 48_000 } else { rate }
+}
+
 /// Where a player reads it.
 struct ChunkReader {
     chunks: ChunkDemuxer,
+    /// What the packets are of that were read last: the first there are, if none was.
     audio: Option<AudioTrack>,
     video: Option<VideoConfig>,
+    is_told: IsTold,
+    played_at: Option<u32>,
     times: PacketTimes,
 }
 
+/// Of which it was said what the packets are of, since it was last sent elsewhere.
+#[derive(Default)]
+struct IsTold {
+    sound: bool,
+    pictures: bool,
+}
+
 impl ChunkReader {
+    /// What the next packet of `kind` is of, if that is still to be said.
+    fn change(&mut self, chunks: &mut Chunks, kind: TrackKind) -> Option<Packet> {
+        let id = chunks.played.of(kind)?;
+        let buffer = chunks.buffer(id)?;
+        let at = buffer.stream(kind)?.next_init()?;
+        let init = buffer.inits.get(at)?;
+        match kind {
+            TrackKind::Sound => {
+                let (config, track) = (init.audio.as_ref()?, self.audio.as_mut()?);
+                let is_told = std::mem::replace(&mut self.is_told.sound, true);
+                if is_told && track.config == *config {
+                    return None;
+                }
+                self.times.set_rate(config.sample_rate);
+                track.config = config.clone();
+                Some(Packet::AudioConfig(config.clone()))
+            }
+            TrackKind::Pictures => {
+                let (config, video) = (init.video.as_ref()?, self.video.as_mut()?);
+                let is_told = std::mem::replace(&mut self.is_told.pictures, true);
+                if is_told && video == config {
+                    return None;
+                }
+                *video = config.clone();
+                Some(Packet::VideoConfig(config.clone()))
+            }
+        }
+    }
+
     fn sound(&mut self, read: ReadFrame) -> AudioPacket {
         let ReadFrame { frame, is_seen } = read;
-        let rate = self.rate();
+        let audio = self.audio.as_ref();
+        let rate = audio.map_or(MICROSECONDS, |audio| audio.config.sample_rate);
         let count = |time: i64| scale(u64::try_from(time).unwrap_or(0), rate, MICROSECONDS);
         let skipped = frame.skip_start.saturating_add(frame.skip_end);
         let (before, after) = (count(frame.skip_start), count(frame.skip_end));
@@ -661,6 +718,10 @@ impl Demuxer for ChunkReader {
         self.audio.as_ref()
     }
 
+    fn played_at(&self) -> Option<u32> {
+        self.played_at
+    }
+
     fn video(&self) -> Option<&VideoConfig> {
         self.video.as_ref()
     }
@@ -687,7 +748,8 @@ impl Demuxer for ChunkReader {
     /// What is played first is next. While something is missing of one track, there is
     /// no more of the other than goes with what there was.
     fn next_packet(&mut self) -> Result<Option<Packet>, Error> {
-        let mut chunks = self.chunks.lock();
+        let chunks = self.chunks.clone();
+        let mut chunks = chunks.lock();
         let sound = chunks.ahead(TrackKind::Sound);
         let kind = match (sound, chunks.ahead(TrackKind::Pictures)) {
             (Ahead::From(sound), Ahead::From(pictures)) if sound <= pictures => TrackKind::Sound,
@@ -697,6 +759,9 @@ impl Demuxer for ChunkReader {
             (Ahead::NotYet(end), Ahead::From(pictures)) if pictures < end => TrackKind::Pictures,
             _ => return Ok(None),
         };
+        if let Some(change) = self.change(&mut chunks, kind) {
+            return Ok(Some(change));
+        }
         let read = chunks.played(kind).and_then(SourceBufferStream::read);
         drop(chunks);
         Ok(read.map(|read| match kind {
@@ -711,6 +776,8 @@ impl Demuxer for ChunkReader {
 
     fn seek(&mut self, to: u64) -> Result<Sought, Error> {
         self.times.reset();
+        // What was said since may be lost on the way, as what was read is.
+        self.is_told = IsTold::default();
         let time = last_while(to, MICROSECONDS, self.rate());
         let time = i64::try_from(time).unwrap_or(i64::MAX);
         let mut chunks = self.chunks.lock();
@@ -763,7 +830,10 @@ pub(crate) mod tests {
         })
     }
 
-    const RATE: u32 = 8_000;
+    /// So that its sound is played as it is, but for its one channel.
+    const RATE: u32 = 48_000;
+    /// How many frames a millisecond has.
+    const MS: u64 = 48;
 
     fn audio() -> Option<AudioConfig> {
         Some(AudioConfig {
@@ -833,16 +903,23 @@ pub(crate) mod tests {
     /// A frame of a track, and when it is played, in milliseconds; none if it isn't.
     type Read = (TrackKind, Option<u64>);
 
+    /// The next one that isn't only said to be of something.
+    fn packet(demuxer: &mut dyn Demuxer) -> Option<Packet> {
+        let mut packets = std::iter::from_fn(|| demuxer.next_packet().unwrap());
+        packets.find(|one| matches!(one, Packet::Audio(_) | Packet::Video(_)))
+    }
+
     /// All there is by now.
     fn rest(demuxer: &mut dyn Demuxer) -> Vec<Read> {
-        let packets = std::iter::from_fn(|| demuxer.next_packet().unwrap());
+        let packets = std::iter::from_fn(|| packet(demuxer));
         packets
             .map(|packet| match packet {
-                Packet::Audio(packet) => (SOUND, Some(packet.start / 8)),
+                Packet::Audio(packet) => (SOUND, Some(packet.start / MS)),
                 Packet::Video(packet) => {
                     let time = packet.time.map(|time| time.as_millis() as u64);
                     (PICTURES, time)
                 }
+                Packet::AudioConfig(_) | Packet::VideoConfig(_) => unreachable!(),
             })
             .collect()
     }
@@ -943,27 +1020,6 @@ pub(crate) mod tests {
         // From the next key on.
         give(&mut buffer, PICTURES, &[-30, 40]);
         assert_eq!(chunks.lock().end(), 50_000);
-        for (audio, video) in [
-            (
-                audio().map(|audio| AudioConfig {
-                    sample_rate: 16_000,
-                    ..audio
-                }),
-                video(),
-            ),
-            (
-                audio(),
-                video().map(|video| VideoConfig {
-                    size: Size::new(32, 16),
-                    ..video
-                }),
-            ),
-        ] {
-            let taken = buffer.take(init(audio, video));
-            assert_eq!(taken, Err(Error::NotSupported));
-        }
-        // What there was is still there.
-        assert_eq!(chunks.lock().end(), 50_000);
         // The next ones need one that a decoder can start with, whatever it was.
         buffer.take(init(audio(), video())).unwrap();
         let more = CodedFrame {
@@ -977,6 +1033,227 @@ pub(crate) mod tests {
         };
         buffer.take(Parsed::Frame(PICTURES, more)).unwrap();
         assert_eq!(chunks.lock().end(), 50_000);
+    }
+
+    /// Pictures so wide, and sound of so many frames a second.
+    fn init_of(width: u32, rate: u32) -> Parsed {
+        let sound = audio().map(|audio| AudioConfig {
+            sample_rate: rate,
+            ..audio
+        });
+        let pictures = video().map(|video| VideoConfig {
+            size: Size::new(width, 16),
+            ..video
+        });
+        init(sound, pictures)
+    }
+
+    /// What there is by now: each frame's time, or how wide the pictures are that follow,
+    /// or of which rate the sound is.
+    fn all(demuxer: &mut dyn Demuxer) -> Vec<(TrackKind, Result<u64, u32>)> {
+        let packets = std::iter::from_fn(|| demuxer.next_packet().unwrap());
+        packets
+            .map(|packet| match packet {
+                Packet::Audio(packet) => (SOUND, Ok(packet.start)),
+                Packet::Video(packet) => (
+                    PICTURES,
+                    Ok(packet.time.map_or(0, |time| time.as_millis() as u64)),
+                ),
+                Packet::AudioConfig(config) => (SOUND, Err(config.sample_rate)),
+                Packet::VideoConfig(config) => (PICTURES, Err(config.size.width)),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn what_changes_is_told_before_it_comes() {
+        let chunks = ChunkDemuxer::new();
+        let mut buffer = buffer_of(&chunks, audio(), video());
+        give(&mut buffer, PICTURES, &[0, 10]);
+        give(&mut buffer, SOUND, &[0, 10]);
+        // The sound is of another rate; the pictures are as they were.
+        buffer.take(init_of(16, 8_000)).unwrap();
+        give(&mut buffer, PICTURES, &[20, 30]);
+        give(&mut buffer, SOUND, &[20, 30]);
+        // Nor is that anything new, if it was so before.
+        buffer.take(init_of(32, 8_000)).unwrap();
+        buffer.take(init(audio(), video())).unwrap();
+        buffer.take(init_of(32, 8_000)).unwrap();
+        give(&mut buffer, PICTURES, &[40]);
+        give(&mut buffer, SOUND, &[40]);
+        assert_eq!(chunks.lock().buffers[0].inits.len(), 3);
+        let mut demuxer = open(&chunks);
+        let sound = |time| (SOUND, Ok(time));
+        let picture = |time| (PICTURES, Ok(time));
+        let expected = [
+            // It may have been told so before, and lost it.
+            (SOUND, Err(RATE)),
+            sound(0),
+            (PICTURES, Err(16)),
+            picture(0),
+            sound(480),
+            picture(10),
+            (SOUND, Err(8_000)),
+            // By its own rate.
+            sound(160),
+            picture(20),
+            sound(240),
+            picture(30),
+            sound(320),
+            (PICTURES, Err(32)),
+            picture(40),
+        ];
+        assert_eq!(all(&mut *demuxer), expected);
+        // By the rate it is played at.
+        assert_eq!((demuxer.rate(), demuxer.audio_to()), (RATE, Some(50 * MS)));
+
+        // What was told may be lost, if it is sent elsewhere.
+        demuxer.seek(40 * MS).unwrap();
+        let found = all(&mut *demuxer);
+        assert_eq!(found[..2], [(SOUND, Err(RATE)), sound(0)]);
+        let expected = [(PICTURES, Err(32)), picture(40)];
+        assert_eq!(found[found.len() - 2..], expected);
+        demuxer.seek(140 * MS).unwrap();
+        assert_eq!(all(&mut *demuxer), []);
+        give(&mut buffer, PICTURES, &[140]);
+        give(&mut buffer, SOUND, &[140]);
+        let expected = [
+            (SOUND, Err(8_000)),
+            sound(1_120),
+            (PICTURES, Err(32)),
+            picture(140),
+        ];
+        assert_eq!(all(&mut *demuxer), expected);
+    }
+
+    /// It has two channels at the rate of what came first, though more came before anyone
+    /// played it.
+    #[test]
+    fn it_is_played_at_the_rate_of_the_first() {
+        for (first, then, played_at) in [(44_100, 96_000, 44_100), (22_050, 44_100, 48_000)] {
+            let chunks = ChunkDemuxer::new();
+            let mut buffer = buffer_for(&chunks, audio().as_ref(), video().as_ref());
+            buffer.take(init_of(16, first)).unwrap();
+            buffer.take(init_of(16, then)).unwrap();
+            assert_eq!(open(&chunks).rate(), played_at);
+        }
+    }
+
+    /// It may be a bit late, as what is of another file is.
+    #[test]
+    fn sound_that_changes_goes_on_after_what_was() {
+        let chunks = ChunkDemuxer::new();
+        let mut buffer = buffer_of(&chunks, audio(), None);
+        give(&mut buffer, SOUND, &[0, 10]);
+        buffer
+            .take(init(
+                audio().map(|audio| AudioConfig {
+                    sample_rate: 8_000,
+                    ..audio
+                }),
+                None,
+            ))
+            .unwrap();
+        give(&mut buffer, SOUND, &[21, 31]);
+        let mut demuxer = open(&chunks);
+        let sound = |time| (SOUND, Ok(time));
+        let is = |rate| (SOUND, Err(rate));
+        let expected = [
+            is(RATE),
+            sound(0),
+            sound(480),
+            is(8_000),
+            sound(160),
+            sound(240),
+        ];
+        assert_eq!(all(&mut *demuxer), expected);
+        // What was read is given again for the decoder, and what takes its place is where it
+        // is, however near that is to what is before it.
+        give(&mut buffer, SOUND, &[11, 21, 31]);
+        let expected = [
+            is(RATE),
+            sound(0),
+            sound(480),
+            is(8_000),
+            sound(88),
+            sound(168),
+            sound(248),
+        ];
+        assert_eq!(all(&mut *demuxer), expected);
+    }
+
+    /// The last of it isn't thought to be followed by silence, as long as more may come.
+    #[test]
+    fn sound_that_waits_for_more_is_whole() {
+        let chunks = ChunkDemuxer::new();
+        let low = AudioConfig {
+            sample_rate: 8_000,
+            ..audio().unwrap()
+        };
+        let mut buffer = buffer_of(&chunks, Some(low), None);
+        let mut give = |times: std::ops::Range<i64>| {
+            for at in times {
+                let frame = CodedFrame {
+                    // Halfway up.
+                    data: vec![0xc0; 80].into(),
+                    pts: at * 10_000,
+                    dts: at * 10_000,
+                    duration: 10_000,
+                    skip_start: 0,
+                    skip_end: 0,
+                    is_key: true,
+                };
+                buffer.take(Parsed::Frame(SOUND, frame)).unwrap();
+            }
+        };
+        give(0..5);
+        let mut reader = chunks.reader(Tracks::Sound);
+        let (mut all, mut waited) = (Vec::new(), 0);
+        loop {
+            match reader.read(all.len() as u64 / 2, true).unwrap() {
+                Got::Track(..) => {}
+                Got::Samples(samples) => all.extend(samples),
+                Got::NotYet => {
+                    waited += 1;
+                    give(waited * 5..waited * 5 + 5);
+                    if waited == 3 {
+                        chunks.end_of_stream();
+                    }
+                }
+                Got::End(_) => break,
+                _ => panic!("there is only sound"),
+            }
+        }
+        assert_eq!((waited, all.len()), (3, 9_600 * 2));
+        let middle = &all[400..all.len() - 400];
+        assert!(middle.iter().all(|one| (one - 0.5_f32).abs() < 0.001));
+    }
+
+    /// Better pictures than those that are there already, which a page may have over them.
+    #[test]
+    fn what_takes_the_place_of_others_is_of_its_own() {
+        let chunks = ChunkDemuxer::new();
+        let mut buffer = buffer_of(&chunks, None, video());
+        give(&mut buffer, PICTURES, &[0, 10, -20, 30, -40, 50]);
+        let mut demuxer = open(&chunks);
+        let wide = video().map(|video| VideoConfig {
+            size: Size::new(32, 16),
+            ..video
+        });
+        buffer.take(init(None, wide)).unwrap();
+        give(&mut buffer, PICTURES, &[20, 30]);
+        let expected = [
+            (PICTURES, Err(16)),
+            (PICTURES, Ok(0)),
+            (PICTURES, Ok(10)),
+            (PICTURES, Err(32)),
+            (PICTURES, Ok(20)),
+            (PICTURES, Ok(30)),
+            (PICTURES, Err(16)),
+            (PICTURES, Ok(40)),
+            (PICTURES, Ok(50)),
+        ];
+        assert_eq!(all(&mut *demuxer), expected);
     }
 
     #[test]
@@ -1002,7 +1279,7 @@ pub(crate) mod tests {
         ];
         assert_eq!(read, expected.map(|(kind, time)| (kind, Some(time))));
         // It isn't said that it is over.
-        assert_eq!(demuxer.audio_to(), Some(400));
+        assert_eq!(demuxer.audio_to(), Some(50 * MS));
         assert_eq!(demuxer.video_to(), Some(Duration::from_millis(60)));
         assert!(demuxer.is_waiting());
         chunks.end_of_stream();
@@ -1062,8 +1339,8 @@ pub(crate) mod tests {
         give_large(&mut both, PICTURES, &[13; 11]);
         let mut demuxer = chunks.demuxer(Tracks::Sound).unwrap().unwrap();
         for at in 0..3 {
-            let read = demuxer.next_packet().unwrap();
-            assert!(matches!(read, Some(Packet::Audio(packet)) if packet.start == at * 80));
+            let read = packet(&mut *demuxer);
+            assert!(matches!(read, Some(Packet::Audio(packet)) if packet.start == at * 10 * MS));
         }
         assert!(both.make_room(30 * MIB, 0.08));
         let mut starts = Vec::new();
@@ -1136,11 +1413,11 @@ pub(crate) mod tests {
             assert_eq!(read, expected);
             // There is more of it, though it isn't read.
             let ahead = [demuxer.audio_to(), demuxer.video_to().map(frames_of)];
-            assert_eq!(ahead, [Some(240); 2]);
+            assert_eq!(ahead, [Some(30 * MS); 2]);
             assert!(demuxer.is_waiting());
 
             // It is sent where the other isn't.
-            demuxer.seek(320).unwrap();
+            demuxer.seek(40 * MS).unwrap();
             assert_eq!(rest(&mut *demuxer), of(one, [0, 10, 20, 30, 40]));
             demuxer.seek(0).unwrap();
             rest(&mut *demuxer);
@@ -1152,7 +1429,7 @@ pub(crate) mod tests {
     }
 
     fn frames_of(time: Duration) -> u64 {
-        time.as_millis() as u64 * 8
+        time.as_millis() as u64 * MS
     }
 
     #[test]
@@ -1207,10 +1484,10 @@ pub(crate) mod tests {
             is_key: false,
         };
         buffer.take(Parsed::Frame(PICTURES, frame)).unwrap();
-        let hidden = demuxer.next_packet().unwrap();
+        let hidden = packet(&mut *demuxer);
         let hidden = hidden.map(|packet| match packet {
             Packet::Video(packet) => (packet.time, packet.duration, packet.is_key),
-            Packet::Audio(_) => panic!(),
+            _ => panic!(),
         });
         assert_eq!(hidden, Some((None, Duration::from_millis(10), false)));
     }
@@ -1232,7 +1509,7 @@ pub(crate) mod tests {
             };
             Parsed::Frame(SOUND, frame)
         };
-        // 100 frames, and a bit late; and 40 of 100, after 20 more, that are played.
+        // 600 frames, and a bit late; and 240 of 600, after 120 more, that are played.
         buffer.take(sound(0, 12_500, 0, 0)).unwrap();
         buffer.take(sound(12_600, 12_500, 0, 0)).unwrap();
         buffer.take(sound(25_000, 5_000, 2_500, 5_000)).unwrap();
@@ -1240,16 +1517,16 @@ pub(crate) mod tests {
         buffer.take(sound(530_000, 12_500, 0, 0)).unwrap();
         let mut demuxer = open(&chunks);
         let mut read = Vec::new();
-        for to in [0, 530 * 8] {
+        for to in [0, 530 * MS] {
             demuxer.seek(to).unwrap();
-            while let Some(packet) = demuxer.next_packet().unwrap() {
+            while let Some(packet) = packet(&mut *demuxer) {
                 let Packet::Audio(packet) = packet else {
                     panic!()
                 };
                 read.push((packet.start, packet.skip_start, packet.skip_end));
             }
         }
-        let expected = [(0, 0, 0), (100, 0, 0), (200, 20, 40), (4_240, 0, 0)];
+        let expected = [(0, 0, 0), (600, 0, 0), (1_200, 120, 240), (25_440, 0, 0)];
         assert_eq!(read, expected);
 
         // What comes again is where it is, not after what was read.
@@ -1265,7 +1542,7 @@ pub(crate) mod tests {
         // What is longer may have more missing, and goes on nevertheless.
         buffer.take(sound(500_000, 100_000, 0, 0)).unwrap();
         buffer.take(sound(670_000, 100_000, 0, 0)).unwrap();
-        demuxer.seek(8 * 500).unwrap();
+        demuxer.seek(500 * MS).unwrap();
         assert_eq!(rest(&mut *demuxer), of(SOUND, [500, 670]));
     }
 
@@ -1284,9 +1561,9 @@ pub(crate) mod tests {
         // The last frame before a picture is still of the one before that.
         for (to, sound, picture) in [
             (0, 0, 0),
-            (12_000, 500, 1_500),
-            (11_999, 490, 1_000),
-            (4_000, 0, 500),
+            (1_500 * MS, 500, 1_500),
+            (1_500 * MS - 1, 490, 1_000),
+            (500 * MS, 0, 500),
         ] {
             assert_eq!(demuxer.seek(to), Ok(Sought::Exactly));
             let read = rest(&mut *demuxer);
@@ -1529,7 +1806,7 @@ pub(crate) mod tests {
 
     /// What each has for its decoder, and when that is played.
     fn packets(demuxer: &mut dyn Demuxer) -> [Vec<Packet>; 2] {
-        let all = std::iter::from_fn(|| demuxer.next_packet().unwrap());
+        let all = std::iter::from_fn(|| packet(demuxer));
         let (mut sounds, pictures): (Vec<_>, _) =
             all.partition(|packet| matches!(packet, Packet::Audio(_)));
         for packet in &mut sounds {
@@ -1545,9 +1822,9 @@ pub(crate) mod tests {
     #[test]
     fn it_is_played_as_the_file_is() {
         const BOTH: (&str, &str) = ("video/mp4", "avc1.64000c, mp4a.40.2");
-        for (name, (essence, codecs), rate) in [
-            ("pictures-fragments.mp4", BOTH, 22_050),
-            ("chirp-fragments.m4a", ("audio/mp4", "mp4a.40.2"), 22_050),
+        for (name, (essence, codecs)) in [
+            ("pictures-fragments.mp4", BOTH),
+            ("chirp-fragments.m4a", ("audio/mp4", "mp4a.40.2")),
         ] {
             let bytes = file(name);
             let source = Arc::new(Whole(bytes.clone()));
@@ -1563,13 +1840,13 @@ pub(crate) mod tests {
             assert!(was_in_segment && !buffer.is_in_segment());
             chunks.end_of_stream();
             let mut demuxer = open(&chunks);
-            assert_eq!(demuxer.rate(), rate);
+            assert_eq!((whole.rate(), demuxer.rate()), (22_050, 48_000));
             let expected = packets(&mut *whole);
             assert!(!expected[0].is_empty());
             assert!(packets(&mut *demuxer) == expected, "{name}");
             for to in [30_000, 0, 22_050, 22_049] {
                 whole.seek(to).unwrap();
-                demuxer.seek(to).unwrap();
+                demuxer.seek(scale(to, 48_000, 22_050)).unwrap();
                 let (found, expected) = (packets(&mut *demuxer), packets(&mut *whole));
                 assert!(found[1] == expected[1], "{name}, {to}");
                 // One may give a bit more of it before.
@@ -1586,7 +1863,7 @@ pub(crate) mod tests {
     /// Only its type says so of some.
     #[test]
     fn its_sound_may_have_an_upper_half() {
-        for (codec, rate) in [("mp4a.40.2", 22_050), ("mp4a.40.5", 44_100)] {
+        for (codec, rate) in [("mp4a.40.2", 48_000), ("mp4a.40.5", 44_100)] {
             let chunks = ChunkDemuxer::new();
             let mut buffer = chunks.add("audio/mp4", codec).unwrap();
             buffer.push(file("chirp-fragments.m4a"));

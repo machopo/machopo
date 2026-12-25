@@ -30,6 +30,8 @@ pub(crate) struct Speaker {
     calls: Mutex<Vec<Call>>,
     /// Each sink's source, whether or not it is closed.
     sources: Mutex<Vec<Arc<dyn AudioSource>>>,
+    /// What has one channel is heard on both sides: whoever asks has it once.
+    pub(crate) has_both: AtomicBool,
     /// There are none to be had.
     pub(crate) none: AtomicBool,
     /// Nobody hears what plays.
@@ -55,6 +57,7 @@ impl AudioSinkFactory for Sinks {
         if self.0.none.load(Ordering::Relaxed) {
             return None;
         }
+        assert!(format.channels == 2 || !self.0.has_both.load(Ordering::Relaxed));
         self.0.sources.lock().unwrap().push(source);
         self.0.call(Call::Create(format));
         Some(Arc::new(Sink {
@@ -101,6 +104,7 @@ impl Speaker {
         Arc::new(Self {
             calls: Mutex::default(),
             sources: Mutex::default(),
+            has_both: AtomicBool::new(false),
             none: AtomicBool::new(false),
             dead: AtomicBool::new(false),
             called: Condvar::new(),
@@ -141,6 +145,10 @@ impl Speaker {
         let source = self.sources.lock().unwrap().last().unwrap().clone();
         let mut samples = Vec::new();
         let rendered = source.render(flushes, frames, &mut samples);
+        if self.has_both.load(Ordering::Relaxed) {
+            assert!(samples.chunks(2).all(|frame| frame[0] == frame[1]));
+            samples = samples.into_iter().step_by(2).collect();
+        }
         let samples = samples.iter().map(|sample| (sample * 32_768.0) as i32);
         (rendered, samples.collect())
     }

@@ -1395,7 +1395,7 @@ media-playback-quality/
 video-rvfc/
 
 # Media Source Extensions, given MP4: what it is opened, given, asked and ended
-# by, and that it plays. Not those of WebM only, of another size or codec midway
+# by, and that it plays. Not those of WebM only, of another codec midway
 # (`changeType()`), of `setLiveSeekableRange()`, of `audioTracks`
 # and the like, in workers, and those that hear it with an `AudioContext`.
 media-source/SourceBuffer-appendWindowEnd-rounding.html
@@ -1414,8 +1414,11 @@ media-source/mediasource-buffered.html
 media-source/mediasource-closed.html
 media-source/mediasource-config-change-mp4-a-bitrate.html
 media-source/mediasource-config-change-mp4-av-audio-bitrate.html
+media-source/mediasource-config-change-mp4-av-framesize.html
 media-source/mediasource-config-change-mp4-av-video-bitrate.html
 media-source/mediasource-config-change-mp4-v-bitrate.html
+media-source/mediasource-config-change-mp4-v-framerate.html
+media-source/mediasource-config-change-mp4-v-framesize.html
 media-source/mediasource-detach.html
 media-source/mediasource-duration-boundaryconditions.html
 media-source/mediasource-duration.html

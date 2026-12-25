@@ -3,8 +3,10 @@
 
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use gfx::Size;
 use ipc::TimeTicks;
 use media::{
     AudioEvent, ChunkDemuxer, MediaThreads, Player, PlayerEvent, Ready, Rendered,
@@ -29,19 +31,30 @@ struct Buffer {
     /// What says what the others are of, and those.
     init: Vec<u8>,
     fragments: Vec<Vec<u8>>,
+    /// The same of another file, if there is one, that a page may go on with.
+    other: Option<(Vec<u8>, Vec<Vec<u8>>)>,
+}
+
+/// What a `file` in fragments starts with, and those.
+fn parts(file: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let is_start = |at: &usize| file[*at..].starts_with(b"moof");
+    let mut starts: Vec<_> = (4..file.len()).filter(is_start).map(|at| at - 4).collect();
+    starts.push(file.len());
+    let fragments = starts
+        .windows(2)
+        .map(|part| file[part[0]..part[1]].to_vec());
+    (file[..starts[0]].to_vec(), fragments.collect())
 }
 
 impl Buffer {
     /// For a `file` in fragments.
     fn of(chunks: &ChunkDemuxer, (essence, codecs): (&str, &str), file: &[u8]) -> Self {
-        let is_start = |at: &usize| file[*at..].starts_with(b"moof");
-        let mut starts: Vec<_> = (4..file.len()).filter(is_start).map(|at| at - 4).collect();
-        starts.push(file.len());
-        let parts = starts.windows(2);
+        let (init, fragments) = parts(file);
         Self {
             state: chunks.add(essence, codecs).unwrap(),
-            init: file[..starts[0]].to_vec(),
-            fragments: parts.map(|part| file[part[0]..part[1]].to_vec()).collect(),
+            init,
+            fragments,
+            other: None,
         }
     }
 
@@ -60,6 +73,15 @@ impl Buffer {
 
     fn init(&mut self) {
         self.push(self.init.clone());
+    }
+
+    /// It goes on with the other file, which it says; if there is one.
+    fn changes(&mut self) {
+        if let Some((init, fragments)) = &mut self.other {
+            std::mem::swap(init, &mut self.init);
+            std::mem::swap(fragments, &mut self.fragments);
+            self.init();
+        }
     }
 
     fn give(&mut self, fragments: Range<usize>) {
@@ -320,6 +342,7 @@ fn it_may_go_on_as_its_speaker_comes_to_the_end() {
     let mut buffer = Buffer::of(&chunks, ("audio/mp4", "flac"), &sound);
     buffer.init();
     let speaker = Speaker::new();
+    speaker.has_both.store(true, Ordering::Relaxed);
     let (client, told) = client();
     let sinks = Arc::new(Sinks(speaker.clone()));
     let player = Player::of_chunks(chunks.clone(), sinks, None, &MediaThreads::new(1), client);
@@ -390,6 +413,139 @@ fn it_may_go_on_as_its_speaker_comes_to_the_end() {
     player.loaded();
     ends_at(30_000);
     assert_eq!(told.rest(), [current]);
+}
+
+/// How large the others are, where some are 320 by 240.
+const LARGE: (u32, u32) = (640, 480);
+
+/// `count` pictures and a player for them, eighteen of each size by turns, up to those
+/// that are to change `until` last.
+fn changing(
+    count: usize,
+    until: usize,
+    hardware: &Arc<Hardware>,
+) -> (ChunkDemuxer, Buffer, Cinema) {
+    let movie = Movie::new(count);
+    let chunks = ChunkDemuxer::new();
+    let mut buffer = Buffer::of_movie(&chunks, &movie, 9);
+    let other = movie.said_otherwise(LARGE).fragments(KIND);
+    buffer.other = Some(parts(&other));
+    let cinema = cinema_of(&chunks, count, hardware);
+    for at in 0..until / 9 {
+        if at > 0 && at % 2 == 0 {
+            buffer.changes();
+        }
+        buffer.give(at..at + 1);
+    }
+    cinema.player.loaded();
+    cinema.told.until(Ready::Enough);
+    (chunks, buffer, cinema)
+}
+
+/// How large each is that is among `pictures`, and when those are seen: by turns.
+fn sizes(times: &[Duration], pictures: Range<usize>) -> Vec<(Size, Vec<Duration>)> {
+    let size = |at: usize| match at / 18 % 2 {
+        0 => Size::new(320, 240),
+        _ => Size::new(LARGE.0, LARGE.1),
+    };
+    let pictures: Vec<_> = pictures.collect();
+    let alike = pictures.chunk_by(|one, next| size(*one) == size(*next));
+    alike
+        .map(|alike| (size(alike[0]), alike.iter().map(|at| times[*at]).collect()))
+        .collect()
+}
+
+/// Whichever pictures were decoded by each, as they are seen.
+fn decoded(hardware: &Hardware) -> Vec<(Size, Vec<Duration>)> {
+    let mut decoded = hardware.decoded_by_each();
+    decoded.iter_mut().for_each(|(_, times)| times.sort());
+    decoded
+}
+
+/// Another decoder has those of another size, once the one before has given all it had;
+/// none is missing, nor any of the sound, which has another one, too.
+#[test]
+fn it_may_change_midway() {
+    let hardware = hardware(Kind::Works);
+    let (chunks, _buffer, mut cinema) = changing(99, 99, &hardware);
+    chunks.end_of_stream();
+    cinema.player.loaded();
+    cinema.player.play();
+    let mut resized = Vec::new();
+    loop {
+        let from = cinema.at() / FRAMES;
+        let rendered = gives(&mut cinema, FRAMES);
+        if rendered == Rendered::Last {
+            break;
+        }
+        cinema.sees(cinema.is_heard());
+        for event in cinema.told.rest() {
+            if let PlayerEvent::Resized(size) = event {
+                resized.push((from + 1, size));
+            }
+        }
+    }
+    assert_eq!(cinema.screen.seen(), cinema.times);
+    let expected = sizes(&cinema.times, 0..99);
+    assert_eq!(decoded(&hardware), expected);
+    assert_eq!(expected.len(), 6);
+    let expected = (1..)
+        .map(|at| at * 18)
+        .zip(expected[1..].iter().map(|(size, _)| *size));
+    assert!(resized.into_iter().eq(expected));
+    assert_eq!((cinema.player.quality().dropped, hardware.most()), (0, 1));
+}
+
+/// The pictures that are lost are of both sizes: it is known of each what it is.
+#[test]
+fn what_is_decoded_again_is_as_it_was() {
+    let hardware = hardware(Kind::Works);
+    let (_chunks, _buffer, mut cinema) = changing(99, 99, &hardware);
+    cinema.player.play();
+    cinema.plays_to(FRAMES * 17);
+    // Those that follow the last one are there, of the other size.
+    assert_eq!(hardware.made(), 2);
+    cinema.screen.lose();
+    cinema.catches_up(FRAMES * 30);
+    let again = &decoded(&hardware)[2..];
+    let expected = sizes(&cinema.times, 9..36);
+    assert_eq!(again.len(), 2);
+    for ((size, times), (is_of, all)) in again.iter().zip(&expected) {
+        // From the last that was due and is made from no other; those that are late by
+        // then may be left out.
+        assert_eq!((size, times[0]), (is_of, all[0]));
+        assert!(times.iter().all(|time| all.contains(time)));
+    }
+    // And if it is sent back, and on.
+    for (at, to) in [(1, 20_u32), (2, 80), (3, 40), (4, 3)] {
+        cinema.player.seek(f64::from(to) / 25.0);
+        cinema.sought(at);
+        let to = FRAMES * u64::from(to);
+        cinema.is_from(at, to);
+        cinema.plays_to(to + FRAMES * 5);
+    }
+}
+
+/// Nothing of the next size is there yet but what says so.
+#[test]
+fn what_changes_may_not_be_there_yet() {
+    let hardware = hardware(Kind::Works);
+    let (chunks, mut buffer, mut cinema) = changing(36, 18, &hardware);
+    buffer.changes();
+    cinema.player.loaded();
+    cinema.player.play();
+    starves(&mut cinema, 32_000);
+    assert_eq!(hardware.made(), 1);
+    buffer.give(2..4);
+    chunks.end_of_stream();
+    cinema.player.loaded();
+    cinema.told.until(Ready::Enough);
+    cinema.catches_up(FRAMES * 21);
+    plays_out(&mut cinema, FRAMES * 36);
+    let (decoded, expected) = (decoded(&hardware), sizes(&cinema.times, 0..36));
+    assert_eq!((decoded.len(), &decoded[1]), (2, &expected[1]));
+    // As nobody waited for each, some may have been too late.
+    assert_eq!(decoded[0].0, expected[0].0);
 }
 
 /// What is seen stays until there is something where it was sent.
@@ -525,9 +681,12 @@ fn does_anything(
                 player.loaded();
             }
             14 | 15 => {
+                chunks.reopen();
+                if random.below(3) == 0 {
+                    buffer.changes();
+                }
                 let from = random.below(buffer.fragments.len());
                 let to = buffer.fragments.len().min(from + 1 + random.below(8));
-                chunks.reopen();
                 buffer.give(from..to);
                 player.loaded();
             }
@@ -542,10 +701,12 @@ fn does_anything(
 fn it_comes_through_all_that_a_page_does() {
     const COUNT: usize = 99;
     let movie = Movie::new(COUNT);
-    let files = [1, 4, 9, 27].map(|each| {
-        movie.fragments(Form {
-            count: each,
-            ..KIND
+    let files = [movie.clone(), movie.said_otherwise(LARGE)].map(|movie| {
+        [1, 4, 9, 27].map(|each| {
+            movie.fragments(Form {
+                count: each,
+                ..KIND
+            })
         })
     });
     let packets = movie.pictures.packets();
@@ -563,8 +724,9 @@ fn it_comes_through_all_that_a_page_does() {
             (48, 24, Buffer::of(&chunks, both, &file))
         } else {
             let both = ("video/mp4", "avc1.64000c, flac");
-            let file = &files[random.below(4)];
-            (COUNT, 25, Buffer::of(&chunks, both, file))
+            let mut buffer = Buffer::of(&chunks, both, &files[0][random.below(4)]);
+            buffer.other = Some(parts(&files[1][random.below(4)]));
+            (COUNT, 25, buffer)
         };
         let cinema = cinema_of(&chunks, COUNT, &hardware);
         let (player, speaker) = (&cinema.player, &cinema.speaker);

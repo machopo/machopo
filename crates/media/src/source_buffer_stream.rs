@@ -33,6 +33,8 @@ pub(crate) struct SourceBufferStream {
     /// The group that the last frame went to: one that isn't a key goes there. None
     /// if any of it is gone since.
     appended: Option<i64>,
+    /// What those are of that are to come: see [`set_init`](Self::set_init).
+    init: usize,
     last_dts: Option<i64>,
     /// The most that there was from one frame to the next: see
     /// [`follows`](Self::follows).
@@ -55,8 +57,11 @@ pub(crate) struct SourceBufferStream {
 struct Group {
     /// There is one at least.
     frames: Vec<CodedFrame>,
-    /// From when on nothing is missing before the first one: what is played before
-    /// that may come after it, or be yet to come.
+    init: usize,
+    /// From when on nothing was missing before the first one as it was put there.
+    start: i64,
+    /// That, or when the first of them is played if that is before: what is played
+    /// before the first one may come after it, or be yet to come.
     from: i64,
     /// When the last of them is played, and until when.
     last: i64,
@@ -132,7 +137,7 @@ impl Group {
     fn truncate(&mut self, len: usize) {
         self.frames.truncate(len);
         let times = || self.frames.iter().map(|frame| frame.pts);
-        self.from = times().min().unwrap_or(0);
+        self.from = times().fold(self.start, i64::min);
         self.last = times().max().unwrap_or(0);
         self.end = self.frames.iter().map(shown_end).max().unwrap_or(0);
     }
@@ -149,6 +154,7 @@ impl SourceBufferStream {
             kind,
             groups: BTreeMap::new(),
             appended: None,
+            init: 0,
             last_dts: None,
             apart: LEAST_APART,
             before_key: 0,
@@ -157,6 +163,18 @@ impl SourceBufferStream {
             ranges: None,
             cursor: Cursor::default(),
         }
+    }
+
+    /// What is appended from now on is of another kind, or another one again: `init` is a
+    /// number for it. The first of that is a key.
+    pub(crate) fn set_init(&mut self, init: usize) {
+        self.init = init;
+    }
+
+    /// Of which kind the next one is that is read.
+    pub(crate) fn next_init(&self) -> Option<usize> {
+        let next = self.next()?;
+        self.groups.get(&next.key).map(|group| group.init)
     }
 
     /// Puts `frame` where it belongs, in place of what was there. It is decoded
@@ -175,12 +193,22 @@ impl SourceBufferStream {
         // What is between them was to be replaced, too.
         let from = end.map_or(frame.pts, |end| end.min(frame.pts));
         let to = shown_end(&frame);
+        let mut start = from;
         let key = if frame.is_key {
             // The one before it takes no time, so it isn't replaced: it is there
             // for the decoder.
-            let goes_with =
-                self.appended == Some(frame.pts) && end == Some(frame.pts) && frame.duration > 0;
+            let goes_with = self.appended == Some(frame.pts)
+                && end == Some(frame.pts)
+                && frame.duration > 0
+                && self
+                    .groups
+                    .get(&frame.pts)
+                    .is_some_and(|group| group.init == self.init);
+            let goes_on = end.is_none() && self.is_there_until(frame.pts);
             self.take_out(from, to, goes_with.then_some(frame.pts));
+            if goes_on && let Some((_, before)) = self.groups.range(..frame.pts).next_back() {
+                start = start.min(before.last.saturating_add(1));
+            }
             if !goes_with && end.is_none() && self.kind == TrackKind::Sound {
                 self.cut_short(frame.pts);
             }
@@ -199,7 +227,9 @@ impl SourceBufferStream {
         let group = self.groups.entry(key).or_insert_with(|| Group {
             // Of sound there is no other.
             frames: Vec::with_capacity(1),
-            from,
+            init: self.init,
+            start,
+            from: start,
             last: frame.pts,
             end: frame.pts,
         });
@@ -212,9 +242,15 @@ impl SourceBufferStream {
     pub(crate) fn remove(&mut self, from: i64, to: i64) -> Option<i64> {
         self.ranges = None;
         // Whatever isn't after a key that stays goes, too.
-        let key = self.groups.range(to..).next();
-        let to = key.map_or(to, |(key, _)| *key);
-        self.take_out(from, to, None)
+        let Some((&key, _)) = self.groups.range(to..).next() else {
+            return self.take_out(from, to, None);
+        };
+        let last_appended = self.take_out(from, key, None);
+        if let Some(group) = self.groups.get_mut(&key) {
+            group.start = key;
+            group.truncate(group.frames.len());
+        }
+        last_appended
     }
 
     /// The same, but nothing of the group `but`; and those that are played later stay
@@ -361,6 +397,19 @@ impl SourceBufferStream {
         }
     }
 
+    /// Whether what there is before `time` goes on until then. What is put there then goes
+    /// on after it, even if it takes out some that are played before `time`: they were
+    /// decoded after one that it replaces. (Chromium's
+    /// `SourceBufferRange::FindHighestBufferedTimestampAtOrBefore`.)
+    fn is_there_until(&self, time: i64) -> bool {
+        let before = self.groups.range(..time).next_back();
+        let after = self.groups.range(time..).next();
+        before.is_some_and(|(_, before)| {
+            self.is_near(before.last, time)
+                || after.is_some_and(|(_, after)| self.follows(before, after))
+        })
+    }
+
     /// Whether nothing is taken to be missing between `group` and the `next` one.
     fn follows(&self, group: &Group, next: &Group) -> bool {
         self.is_soon(group.last, next)
@@ -369,7 +418,11 @@ impl SourceBufferStream {
     /// Whether `next` is taken for what comes after a frame that is played at `time`:
     /// a file may be wrong about how long one is.
     fn is_soon(&self, time: i64, next: &Group) -> bool {
-        next.from.saturating_sub(time) <= self.apart.saturating_mul(2)
+        self.is_near(time, next.from)
+    }
+
+    fn is_near(&self, time: i64, from: i64) -> bool {
+        from.saturating_sub(time) <= self.apart.saturating_mul(2)
     }
 
     /// From when until when there is something, in order.
@@ -584,6 +637,60 @@ mod tests {
             let end = all.last().map_or(to, |last| last + 10);
             assert_eq!(stream.ahead(), Ahead::NotYet(end * MS), "{to}");
         }
+    }
+
+    /// What is put there from the middle on takes out some that are played before it:
+    /// they were decoded after one that it replaces. They aren't missing for that.
+    #[test]
+    fn it_goes_on_with_what_is_put_over_the_middle() {
+        let mut stream = SourceBufferStream::new(TrackKind::Pictures);
+        let old = [0, 40, 10, 20, 30, -50, 90, 60, 70, 80, -100, 110];
+        append(&mut stream, &old);
+        append(&mut stream, &[85, 95, 105, 115, 125]);
+        assert_eq!(stream.buffered(), [(0, 135 * MS)]);
+        let now = [0, 40, 10, 20, 30, 50, 85, 95, 105, 115, 125];
+        stream.seek(0, 0);
+        assert_eq!(read(&mut stream, ALL), now);
+        // Where nothing is, is what is before.
+        stream.seek(70 * MS, 0);
+        assert_eq!(read(&mut stream, ALL), now[5..]);
+
+        // It still does if that is replaced itself, by one or from the middle on.
+        append(&mut stream, &[85, 125, 95, 105, 115]);
+        assert_eq!(stream.buffered(), [(0, 135 * MS)]);
+        append(&mut stream, &[120, 130]);
+        assert_eq!(stream.buffered(), [(0, 140 * MS)]);
+        stream.seek(0, 0);
+        let now = [0, 40, 10, 20, 30, 50, 85, 120, 130];
+        assert_eq!(read(&mut stream, ALL), now);
+
+        // What a page takes out is missing, and what is far from all was before.
+        assert_eq!(stream.remove(60 * MS, 61 * MS), None);
+        assert_eq!(stream.buffered(), [(0, 60 * MS), (85 * MS, 140 * MS)]);
+        append(&mut stream, &[161, 171]);
+        let last = (161 * MS, 181 * MS);
+        assert_eq!(stream.buffered(), [(0, 60 * MS), (85 * MS, 140 * MS), last]);
+    }
+
+    /// One of no length and one after it are together, if they are of the same.
+    #[test]
+    fn it_is_known_of_what_each_is() {
+        let mut stream = SourceBufferStream::new(TrackKind::Pictures);
+        assert_eq!(stream.next_init(), None);
+        append(&mut stream, &[0, 10]);
+        stream.set_init(1);
+        append(&mut stream, &[20]);
+        stream.append(frame(30 * MS, 0, true), Some(30 * MS));
+        stream.append(frame(30 * MS, 10 * MS, true), Some(30 * MS));
+        stream.append(frame(40 * MS, 0, true), Some(40 * MS));
+        stream.set_init(0);
+        stream.append(frame(40 * MS, 10 * MS, true), Some(40 * MS));
+        stream.seek(0, 0);
+        let mut all = Vec::new();
+        while let Some(init) = stream.next_init() {
+            all.push((init, read(&mut stream, 1)[0]));
+        }
+        assert_eq!(all, [(0, 0), (0, 10), (1, 20), (1, 30), (1, 30), (0, 40)]);
     }
 
     #[test]
@@ -878,8 +985,8 @@ mod tests {
     struct Model {
         /// Each with a number, and its group's.
         frames: Vec<(u64, u64, CodedFrame)>,
-        /// From when on nothing is missing before a group.
-        from: std::collections::HashMap<u64, i64>,
+        /// From when on nothing was missing before a group as it was put there.
+        start: std::collections::HashMap<u64, i64>,
         appended: Option<u64>,
         apart: i64,
         last_dts: i64,
@@ -907,10 +1014,36 @@ mod tests {
                     number += 1;
                     *of != group || number <= at
                 });
-                let left = self.group(group).iter().map(|(_, frame)| frame.pts).min();
-                self.from.insert(group, left.unwrap_or(0));
             }
             last
+        }
+
+        fn remove(&mut self, from: i64, to: i64) -> Option<i64> {
+            let mut later = self.ranges().concat();
+            later.retain(|group| self.key(*group) >= to);
+            let next = later.first().map(|group| (*group, self.key(*group)));
+            if let Some((group, key)) = next {
+                self.start.insert(group, key);
+            }
+            self.take_out(from, next.map_or(i64::MAX, |(_, key)| key), None)
+        }
+
+        fn from(&self, group: u64) -> i64 {
+            let of_it = self.group(group);
+            let first = of_it.iter().map(|(_, frame)| frame.pts).min().unwrap();
+            first.min(self.start[&group])
+        }
+
+        /// When the last is played that is before `time` in what goes on until then.
+        fn there_until(&self, time: i64) -> Option<u64> {
+            let ranges = self.ranges();
+            let range = ranges.iter().find(|range| {
+                let last = range.iter().flat_map(|group| self.group(*group));
+                let last = last.map(|(_, frame)| frame.pts).max().unwrap();
+                self.key(range[0]) < time && time <= last + 2 * self.apart
+            })?;
+            let before = range.iter().rev().find(|group| self.key(**group) < time);
+            before.copied()
         }
 
         fn append(&mut self, number: u64, frame: CodedFrame, end: Option<i64>) {
@@ -920,9 +1053,15 @@ mod tests {
             let from = end.map_or(frame.pts, |end| end.min(frame.pts));
             let to = frame.pts + frame.duration;
             let group = if frame.is_key {
+                let before = self.there_until(frame.pts).filter(|_| end.is_none());
                 self.take_out(from, to, None);
                 self.appended = Some(number);
-                self.from.insert(number, from);
+                let last = before.and_then(|before| {
+                    let of_it = self.group(before);
+                    of_it.iter().map(|(_, frame)| frame.pts).max()
+                });
+                self.start
+                    .insert(number, last.map_or(from, |last| from.min(last + 1)));
                 number
             } else {
                 let Some(group) = self.appended else {
@@ -930,8 +1069,6 @@ mod tests {
                 };
                 let key = self.group(group)[0].1.pts;
                 self.take_out(from.max(key), to, Some(group));
-                let from = self.from.get_mut(&group).unwrap();
-                *from = frame.pts.min(*from);
                 group
             };
             self.frames.push((number, group, frame));
@@ -953,7 +1090,7 @@ mod tests {
                 let is_soon = |range: &&mut Vec<u64>| {
                     let before = self.group(*range.last().unwrap());
                     let last = before.iter().map(|(_, frame)| frame.pts).max().unwrap();
-                    self.from[&group] - last <= 2 * self.apart
+                    self.from(group) - last <= 2 * self.apart
                 };
                 match ranges.last_mut().filter(is_soon) {
                     Some(range) => range.push(group),
@@ -1001,7 +1138,7 @@ mod tests {
             let time = self.time.max(time.unwrap_or(0));
             let is_there = |(at, range): &(usize, &Vec<u64>)| {
                 let is_late = *at == 0 && self.key(range[0]) < LATEST_START;
-                let first = self.from[&range[0]].min(self.key(range[0]));
+                let first = self.from(range[0]);
                 time < self.end(range) && (is_late || first - time <= 2 * self.apart)
             };
             let (_, range) = ranges.iter().enumerate().find(is_there)?;
@@ -1053,10 +1190,7 @@ mod tests {
                     3 => {
                         let from = random(700) * MS;
                         let to = from + (1 + random(150)) * MS;
-                        let keys = model.frames.iter().filter(|(_, _, frame)| frame.is_key);
-                        let keys = keys.map(|(_, _, frame)| frame.pts);
-                        let next = keys.filter(|key| *key >= to).min();
-                        let last = model.take_out(from, next.unwrap_or(i64::MAX), None);
+                        let last = model.remove(from, to);
                         assert_eq!(stream.remove(from, to), last);
                         is_changed = true;
                     }

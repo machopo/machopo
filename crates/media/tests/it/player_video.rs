@@ -88,6 +88,8 @@ impl Parts {
         rate: u32,
     ) -> Cinema {
         let speaker = Speaker::new();
+        let of_page = chunks.is_some();
+        speaker.has_both.store(of_page, Ordering::Relaxed);
         let (client, told) = client();
         let sinks = Arc::new(Sinks(speaker.clone()));
         let video = Some(self.screen.output(self.decoders));

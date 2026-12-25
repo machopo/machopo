@@ -15,7 +15,7 @@
 | 1e `MediaSource`、`SourceBuffer`、`SourceBufferList`、object URL、事件；接上元素 | ✅ | 2026-12-25 |
 | 1f WPT、情境、`about:demo`、整段的檢查 | ✅ | 2026-12-25 |
 | 2a 記憶體的上限：滿了先丟哪些，`QuotaExceededError` | ✅ | 2026-12-26 |
-| 2b 播到一半換設定：影像、聲音 | | |
+| 2b 播到一半換設定：影像、聲音 | ✅ | 2026-12-26 |
 | 2c `changeType()` | | |
 | 2d 推進來的 WebM | | |
 | 2e 直播：`setLiveSeekableRange()` | | |
@@ -46,6 +46,10 @@
 | 2a | 滿了先丟播過的，再從最後面丟；正在讀的、要跳去的、最後給的不丟；丟完讀到的和沒丟一樣；大小算到每一張的那些資料 | `cargo test -p media --lib source_buffer_stream` |
 | | 影像 150 MiB、聲音 12 MiB；兩條軌照各自現有的分；沒有人讀的軌也有上限 | `cargo test -p media --lib chunk_demuxer` |
 | | 滿了丟 `QuotaExceededError`，不發事件、不變成 `updating` | `cargo test -p dom_js --test it a_buffer_that_is_full`；`python3 scripts/test.py wpt media-source/mediasource-appendbuffer-quota-exceeded.html` |
+| 2b | 讀的時候先說換成什麼，拖曳之後再說一次；蓋掉一部分的，每一段都照自己的設定，蓋的地方不算缺；換過去的從前一段的結尾接，不管那邊的時鐘 | `cargo test -p media --lib -- chunk_demuxer source_buffer_stream packet_times` |
+| | 聲音一律兩個聲道、一個取樣率：在該在的時刻、不管一次給多少；換的地方一個 frame 都不缺，最後一點也聽得到 | `cargo test -p media --lib -- audio_converter track_reader` |
+| | 影像換大小、聲音換設定，播起來一張不缺、一個 frame 不差，也說了新的大小；一次只有一個解碼器；畫面弄丟了重解、跳回去都照各自的設定；隨機的操作裡也換 | `cargo test -p media --test it chunks` |
+| | 真的 H.264 和 AAC 中途換大小、張數、位元率 | `python3 scripts/test.py wpt media-source` |
 
 ## 做過的檢查
 
@@ -108,3 +112,15 @@
 - 量測：聲音滿 12 MiB（4 萬張）時，算一次大小 0.2 到 1 ms，一次 `appendBuffer()` 算一次，所以不另外留著計數。
 - mutation test 45 個。第一輪漏了三個：兩個補了測試（只有一條軌太多、兩個 `SourceBuffer` 都有聲音時沒在播的那一個），一個是多餘的條件，拿掉了。重跑之後都抓到。
 - `cargo test -p media`、`dom`、`dom_api`、`dom_js`、`renderer`、它們的 clippy 和八個 `sanity.py` 都過；WPT `media-source/` 的 43 份和預期一樣。
+
+**2b**：
+
+- `cargo test -p media`：單元 217 個、整合 410 個都過；`audio` 42、`media_base` 30、`renderer` 460 也過。clippy、`cargo fmt --check`、八個 `sanity.py` 和情境 `media-source`、`audio`、`video`、`video-controls` 都過。
+- WPT `media-source/` 收了 `mediasource-config-change-mp4-` 剩下的三份，共 46 份，和預期一樣。
+- `mediasource-config-change-mp4-v-framerate.html` 找到一個錯：新的一段從舊的一組中間開始時，舊的那組裡解碼順序在後、播的時間卻比較早的幾張 B-frame 也得丟掉，留下 0.1 秒的洞；原來當成缺資料，播到那裡就一直等。照 Chromium（`SourceBufferRange::FindHighestBufferedTimestampAtOrBefore`），被新的一段自己蓋掉的不算缺，上一張多顯示一下；網頁自己 `remove()` 的才算。
+- 測試另外找到的：
+  - 聲音先播完、影像還有時，轉換取樣率留著的最後 32 個 frame 在安靜之後才出來。
+  - 解碼落後、略過來不及的圖時，會略過到另一種設定的那邊去。
+  - 播過的聲音被換掉、再讀一次時，和前面差不到 1/20 秒的會被當成接著的；忙的機器上才碰得到。
+- 隨機的測試也中途換設定：player 的另外跑了 600 個新的 seed，和對照版比的跑了 12,000 輪；`chunks` 的測試同時跑四份、共 32 次，都過。
+- mutation test 93 個。第一輪漏了 11 個：八個補了測試；一個由整合測試守著，那一輪沒有跑到；兩個是等價的（同樣的設定再說一次時不重開解碼器，只是省事；另一個只換了先後，結果一樣）。重跑之後，除了那兩個都抓到。

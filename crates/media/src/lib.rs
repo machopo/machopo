@@ -37,6 +37,7 @@ mod aac;
 mod adts;
 mod audio;
 mod audio_clock;
+mod audio_converter;
 mod audio_renderer_algorithm;
 mod audio_sink;
 mod bytes;

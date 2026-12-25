@@ -4,6 +4,7 @@
 //! decoded (`viz`). It knows of no file or device, and only counts.
 //!
 //! - [`SincKernel`]: sound between two of its frames.
+//! - [`Resampler`], [`to_stereo`]: sound at another rate, and as left and right.
 //! - [`h264`], [`vp9`]: what a video says of its pictures, read by [`BitReader`].
 
 #![warn(
@@ -30,9 +31,16 @@
 )]
 
 mod bit_reader;
+mod channel_mixer;
 pub mod h264;
+mod resampler;
 mod sinc_kernel;
 pub mod vp9;
 
 pub use bit_reader::BitReader;
+pub use channel_mixer::to_stereo;
+pub use resampler::Resampler;
 pub use sinc_kernel::SincKernel;
+
+/// The samples of a moment: left, right.
+pub type StereoFrame = [f32; 2];

@@ -1,19 +1,16 @@
-//! A stream's sound at one rate as sound at another (Chromium's
-//! `media::SincResampler`).
+//! Sound at one rate as sound at another (Chromium's `media::SincResampler`).
 
 use std::sync::Arc;
 
-use media_base::SincKernel;
+use crate::{SincKernel, StereoFrame};
 
-use crate::StereoFrame;
-
-/// A stream's sound, from its rate to the output's.
+/// Sound that comes piece by piece, from its rate to the output's.
 #[derive(Debug)]
-pub(crate) struct Resampler {
+pub struct Resampler {
     input_rate: u32,
     output_rate: u32,
     /// None when the rates are the same: the frames go through as they are.
-    /// The streams at a rate share theirs, which is the bulk of what one
+    /// Those from the same rate share theirs, which is the bulk of what one
     /// takes.
     kernel: Option<Arc<SincKernel>>,
     /// What came and is still needed: `window` is the next frame's, which
@@ -32,7 +29,7 @@ pub(crate) struct Resampler {
 impl Resampler {
     /// `kernel` is the one for the two rates, neither of which is 0, unless
     /// they are the same.
-    pub(crate) fn new(input_rate: u32, output_rate: u32, kernel: Option<Arc<SincKernel>>) -> Self {
+    pub fn new(input_rate: u32, output_rate: u32, kernel: Option<Arc<SincKernel>>) -> Self {
         let mut resampler = Self {
             input_rate,
             output_rate,
@@ -46,7 +43,7 @@ impl Resampler {
         resampler
     }
 
-    pub(crate) fn kernel(&self) -> Option<&Arc<SincKernel>> {
+    pub fn kernel(&self) -> Option<&Arc<SincKernel>> {
         self.kernel.as_ref()
     }
 
@@ -55,7 +52,7 @@ impl Resampler {
     }
 
     /// Drops what came: what comes next is the beginning of something else.
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.input.clear();
         // Silence before it, so that the first frame is in the middle of the
         // first window.
@@ -68,7 +65,7 @@ impl Resampler {
 
     /// What is still to be passed goes on at another rate; `kernel` is as in
     /// `new`. What was finished is to be again.
-    pub(crate) fn set_output(&mut self, output_rate: u32, kernel: Option<Arc<SincKernel>>) {
+    pub fn set_output(&mut self, output_rate: u32, kernel: Option<Arc<SincKernel>>) {
         let middle = (self.taps() / 2).saturating_sub(1);
         let first = self.window.saturating_add(middle);
         let left = self.input.iter().skip(first).take(self.ahead);
@@ -79,7 +76,7 @@ impl Resampler {
         self.push(left.into_iter());
     }
 
-    pub(crate) fn push(&mut self, frames: impl Iterator<Item = StereoFrame>) {
+    pub fn push(&mut self, frames: impl Iterator<Item = StereoFrame>) {
         self.input.drain(..self.window.min(self.input.len()));
         self.window = 0;
         let before = self.input.len();
@@ -90,24 +87,24 @@ impl Resampler {
 
     /// Nothing comes after what came: silence does, so that the last frame
     /// gets to the middle of a window.
-    pub(crate) fn finish(&mut self) {
+    pub fn finish(&mut self) {
         let after = self.input.len().saturating_add(self.taps() / 2);
         self.input.resize(after, [0.0; 2]);
     }
 
     /// How many frames that came are still to be passed.
-    pub(crate) fn ahead(&self) -> usize {
+    pub fn ahead(&self) -> usize {
         self.ahead
     }
 
     /// How many of those can be passed before more comes: the last ones wait
     /// for the frames after them.
-    pub(crate) fn passable(&self) -> usize {
+    pub fn passable(&self) -> usize {
         self.ahead.saturating_sub(self.taps() / 2)
     }
 
     /// How many frames of output there are in what came.
-    pub(crate) fn available(&self) -> usize {
+    pub fn available(&self) -> usize {
         let left = self.input.len().saturating_sub(self.window);
         let Some(windows) = left.saturating_add(1).checked_sub(self.taps()) else {
             return 0;
@@ -121,7 +118,7 @@ impl Resampler {
     }
 
     /// The next frame of output, if what it is made of has come.
-    pub(crate) fn next(&mut self) -> Option<StereoFrame> {
+    pub fn next_frame(&mut self) -> Option<StereoFrame> {
         let end = self.window.checked_add(self.taps())?;
         let window = self.input.get(self.window..end)?;
         let frame = match &self.kernel {
@@ -170,7 +167,7 @@ mod tests {
     }
 
     fn all(resampler: &mut Resampler) -> Vec<StereoFrame> {
-        std::iter::from_fn(|| resampler.next()).collect()
+        std::iter::from_fn(|| resampler.next_frame()).collect()
     }
 
     /// The strength of `frequency`, a multiple of 10 Hz, in the left of
@@ -300,7 +297,7 @@ mod tests {
         let slope = |n: usize| [n as f32 / 10_000.0, 0.0];
         resampler.push((0..2_000).map(slope));
         for _ in 0..480 {
-            resampler.next().unwrap();
+            resampler.next_frame().unwrap();
         }
         assert_eq!(resampler.ahead(), 2_000 - 441);
         let kernel = |rate| Some(Arc::new(SincKernel::new(44_100, rate)));
@@ -316,7 +313,7 @@ mod tests {
             assert!(resampler.kernel().map_or(rate == 44_100, is_for));
             // The silence before it is in the first ones.
             for n in 0..200 {
-                let frame = resampler.next().unwrap();
+                let frame = resampler.next_frame().unwrap();
                 let at = first as f32 + n as f32 * 44_100.0 / rate as f32;
                 if n > 100 {
                     assert!((frame[0] - at / 10_000.0).abs() < 1e-4, "{rate}: {n}");
@@ -348,7 +345,7 @@ mod tests {
         let mut cleared = resampler(44_100, 48_000);
         cleared.push(tone(44_100, 5_000.0, 700).into_iter());
         for _ in 0..123 {
-            cleared.next().unwrap();
+            cleared.next_frame().unwrap();
         }
         cleared.clear();
         assert_eq!([cleared.ahead(), cleared.available()], [0, 0]);

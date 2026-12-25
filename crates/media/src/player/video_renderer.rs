@@ -22,7 +22,7 @@ use crate::video_decoder::{
 };
 use crate::video_frame::VideoFrame;
 use crate::video_image::GpuImage;
-use crate::video_renderer_algorithm::{MOST_READY, VideoRendererAlgorithm};
+use crate::video_renderer_algorithm::{Coded, MOST_READY, VideoRendererAlgorithm};
 use crate::video_sink::{VideoEvent, VideoOutput, VideoSink, VideoSource};
 
 /// A picture, and from when on it is seen.
@@ -63,6 +63,8 @@ struct Worker {
     /// What the sink was told last.
     told: Vec<Shown>,
     decoder: Option<Box<dyn VideoDecoder>>,
+    /// What that one decodes.
+    config: Option<Arc<VideoConfig>>,
     /// Of its pictures, and those of others before it, the ones that script may have, the
     /// oldest first.
     given: Vec<Weak<GpuImage>>,
@@ -70,7 +72,7 @@ struct Worker {
     decoders: Option<Arc<dyn VideoDecoderFactory>>,
     answer: Answer,
     /// What the decoder didn't take.
-    unsent: Option<Arc<VideoPacket>>,
+    unsent: Option<Arc<Coded>>,
     /// The decoder takes no packet before it is reset.
     is_finished: bool,
 }
@@ -147,6 +149,7 @@ impl Video {
                 sink: None,
                 told: Vec::new(),
                 decoder: None,
+                config: None,
                 given: Vec::new(),
                 decoders: output.decoders.clone(),
                 answer: Answer::None,
@@ -194,20 +197,22 @@ impl Worker {
     /// whether it may be lost.
     fn open_decoder(
         &mut self,
-        config: &VideoConfig,
+        config: Arc<VideoConfig>,
         signal: &Arc<Signal>,
     ) -> Result<(usize, bool), Error> {
+        // There may be only so many at a time.
+        self.decoder = None;
         let signal = Arc::clone(signal);
         let wake: Wake = Arc::new(move || signal.ring());
         let decoders = self.decoders.as_ref();
-        let theirs = decoders.and_then(|decoders| decoders.create(config, wake));
+        let theirs = decoders.and_then(|decoders| decoders.create(&config, wake));
         let may_be_lost = theirs.is_some();
         let decoder = match theirs {
             Some(decoder) => decoder,
-            None => crate::video_decoder(config)?,
+            None => crate::video_decoder(&config)?,
         };
         let most_held = decoder.most_held();
-        self.decoder = Some(decoder);
+        (self.decoder, self.config) = (Some(decoder), Some(config));
         self.forget();
         Ok((most_held, may_be_lost))
     }
@@ -262,7 +267,7 @@ impl Worker {
         }
     }
 
-    fn send(&mut self, packet: Arc<VideoPacket>) -> Result<(), VideoDecoderError> {
+    fn send(&mut self, packet: Arc<Coded>) -> Result<(), VideoDecoderError> {
         let sent = self.decoder.as_mut().map(|decoder| decoder.send(&packet));
         match sent.transpose().map_err(|error| self.failed(error))? {
             Some(Sent::Taken) => self.answer = Answer::None,
@@ -498,9 +503,9 @@ impl Shared {
                 }
                 Step::OpenDecoder => {
                     let config = state.video.as_ref();
-                    let config = config.map(|video| video.pictures.config().clone());
+                    let config = config.map(|video| Arc::clone(video.pictures.config()));
                     drop(state);
-                    let opened = config.map(|config| worker.open_decoder(&config, &self.signal));
+                    let opened = config.map(|config| worker.open_decoder(config, &self.signal));
                     let mut state = self.lock();
                     let time = state.seen_at(TimeTicks::now());
                     match (opened, &mut state.video) {
@@ -678,16 +683,23 @@ fn next_step(state: &State, worker: &Worker, now: TimeTicks) -> Step {
     let wants_more = pictures.wants_more(state.is_to_play());
     let mut needs_packet = false;
     if wants_more {
-        let has_packet = worker.unsent.is_some() || pictures.has_packets();
+        // What it didn't take is of what it decodes.
+        let has_own = worker.unsent.is_some();
+        let is_of_another = !has_own && worker.config.as_ref() != Some(pictures.config());
+        let has_packet = has_own || (pictures.has_packets() && !is_of_another);
         match worker.answer {
             _ if worker.decoder.is_none() => return Step::OpenDecoder,
+            // This one has given all that it had, and is of no more use.
+            _ if is_of_another && pictures.is_drained() => return Step::OpenDecoder,
             Answer::None => return Step::Receive,
             // It has given all that it had.
             Answer::NeedsPacket if has_packet && worker.is_finished => return Step::Reset,
             Answer::NeedsPacket | Answer::Working if has_packet && !worker.is_finished => {
                 return Step::Send;
             }
-            Answer::NeedsPacket if pictures.read_to().is_some() => needs_packet = true,
+            Answer::NeedsPacket if !is_of_another && pictures.read_to().is_some() => {
+                needs_packet = true;
+            }
             Answer::NeedsPacket if !worker.is_finished => return Step::Finish,
             _ => {}
         }

@@ -153,6 +153,7 @@ impl<T: Demuxer + ?Sized> Sound for T {
         Ok(self.next_packet()?.map(|packet| match packet {
             Packet::Audio(packet) => packet,
             Packet::Video(packet) => panic!("a picture at {:?}", packet.time),
+            Packet::AudioConfig(_) | Packet::VideoConfig(_) => panic!("a file has none"),
         }))
     }
 }

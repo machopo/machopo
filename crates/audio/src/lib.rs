@@ -31,24 +31,20 @@
     )
 )]
 
-mod channel_mixer;
 mod cpal_device;
 mod device;
 mod mixer;
 mod output_device;
 mod output_stream;
-mod resampler;
 mod ring;
 
 pub use cpal_device::CpalAudioManager;
 pub use device::{AudioDevice, AudioManager, FakeAudioManager};
+/// Whatever channels a stream has, it is mixed to these two as it comes in, and the rest
+/// is done for them.
+pub use media_base::StereoFrame;
 pub use mixer::{BadAudioRequest, MAX_PLAYING_OF_CLIENT};
 pub use output_device::{AudioClient, AudioOutputDevice};
-
-/// The samples of a moment: left, right. What a stream has more or fewer
-/// channels than is mixed to these as it comes in, so the rest is done for
-/// two of them, whatever the stream has.
-pub type StereoFrame = [f32; 2];
 
 /// A renderer process, as the browser numbers them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

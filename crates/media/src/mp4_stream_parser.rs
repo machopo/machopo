@@ -497,6 +497,7 @@ mod tests {
                         assert!(frame == expected, "{name}, picture {pictures}");
                         pictures += 1;
                     }
+                    Packet::AudioConfig(_) | Packet::VideoConfig(_) => panic!("a file has none"),
                 }
             }
             assert!(demuxer.next_packet().unwrap().is_none(), "{name}");

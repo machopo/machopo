@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use crate::Error;
-use crate::audio::{AudioPacket, AudioTrack};
+use crate::audio::{AudioConfig, AudioPacket, AudioTrack};
 use crate::packet_times::MICROSECONDS;
 use crate::video::{VideoConfig, VideoPacket};
 
@@ -23,6 +23,10 @@ pub enum Tracks {
 pub enum Packet {
     Audio(AudioPacket),
     Video(VideoPacket),
+    /// The packets of the sound, or of the pictures, that follow are of that, which may
+    /// be what those before were of. Files don't have this.
+    AudioConfig(AudioConfig),
+    VideoConfig(VideoConfig),
 }
 
 /// How well a [`Demuxer`] found a moment.
@@ -37,13 +41,20 @@ pub enum Sought {
 
 /// Takes a file apart (Chromium's `media::Demuxer`).
 ///
-/// A moment is a frame of the sound; of a file that has none, a microsecond.
-/// Both tracks start at 0.
+/// A moment is a frame of the sound, as it is played; of a file that has none, a
+/// microsecond. Both tracks start at 0.
 pub trait Demuxer: Send {
-    /// The sound that is played; none if there is only something to be seen.
+    /// The sound that is played, as its first packet has it; none if there is only
+    /// something to be seen.
     fn audio(&self) -> Option<&AudioTrack>;
 
-    /// What the pictures are that are played; none if there are none.
+    /// What all of it is played as, if it may [change](Packet::AudioConfig) midway: at
+    /// that rate, and as left and right. The packets' frames are still their own.
+    fn played_at(&self) -> Option<u32> {
+        None
+    }
+
+    /// What the first pictures are that are played; none if there are none.
     fn video(&self) -> Option<&VideoConfig> {
         None
     }
@@ -70,8 +81,8 @@ pub trait Demuxer: Send {
 
     /// How many moments a second has.
     fn rate(&self) -> u32 {
-        self.audio()
-            .map_or(MICROSECONDS, |audio| audio.config.sample_rate)
+        let own = || self.audio().map(|audio| audio.config.sample_rate);
+        self.played_at().or_else(own).unwrap_or(MICROSECONDS)
     }
 
     /// The next packet of any track; none at the end. They come in about the

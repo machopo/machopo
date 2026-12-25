@@ -13,7 +13,7 @@ const MOST_OFF: u32 = 20;
 /// there is something else between them.
 #[derive(Debug)]
 pub(crate) struct PacketTimes {
-    most_off: u64,
+    sample_rate: u32,
     /// Where the last one ends; none if that isn't known.
     end: Option<u64>,
 }
@@ -21,15 +21,23 @@ pub(crate) struct PacketTimes {
 impl PacketTimes {
     pub(crate) fn new(sample_rate: u32) -> Self {
         Self {
-            most_off: most_off(sample_rate),
+            sample_rate,
             end: None,
         }
+    }
+
+    /// The packets that follow have so many frames a second, and are where those are by
+    /// that.
+    pub(crate) fn set_rate(&mut self, sample_rate: u32) {
+        let from = std::mem::replace(&mut self.sample_rate, sample_rate);
+        self.end = self.end.map(|end| scale(end, sample_rate, from));
     }
 
     /// The first frame of the next packet, which has `frames` of them, if that
     /// is known; the file says it is `said`.
     pub(crate) fn start(&mut self, said: u64, frames: Option<u64>) -> u64 {
-        self.end = self.end.filter(|end| end.abs_diff(said) <= self.most_off);
+        let most_off = most_off(self.sample_rate);
+        self.end = self.end.filter(|end| end.abs_diff(said) <= most_off);
         self.follow(said, frames)
     }
 
@@ -129,6 +137,22 @@ mod tests {
         assert_eq!(times.follow(541, None), 541);
         assert_eq!(times.start(541, Some(u64::MAX)), 541);
         assert_eq!(times.start(u64::MAX, Some(1)), u64::MAX);
+    }
+
+    #[test]
+    fn what_changes_goes_on_after_the_last_one() {
+        let mut times = PacketTimes::new(1_000);
+        times.set_rate(2_000);
+        assert_eq!(times.start(900, Some(100)), 900);
+        // It is at 1,000 by 2,000 a second, and so at 1,500.
+        times.set_rate(3_000);
+        assert_eq!(times.start(1_650, Some(0)), 1_500);
+        times.set_rate(1_000);
+        assert_eq!(times.start(551, Some(0)), 551);
+        // Nothing is known after what is given again.
+        times.reset();
+        times.set_rate(2_000);
+        assert_eq!(times.start(1_100, None), 1_100);
     }
 
     #[test]

@@ -163,6 +163,20 @@ impl Movie {
         }
     }
 
+    /// The same, but its pictures are said to be of another size, and its sound to come
+    /// in larger blocks than it does.
+    pub(crate) fn said_otherwise(&self, size: (u32, u32)) -> Self {
+        let mut other = self.clone();
+        let mp4 = &mut other.pictures.mp4;
+        mp4.look = look([1, 0, 0, 1], size);
+        mp4.entry = picture_entry(b"avc1", size, &mp4_box(b"avcC", &[RECORD]));
+        let entry = &mut other.sound.entry;
+        let at = entry.windows(4).position(|four| four == b"dfLa").unwrap();
+        // After its head, the least size and what is after that say the most.
+        entry[at + 14] = 0xff;
+        other
+    }
+
     /// The samples in the order in which the file has them: whether each is a
     /// picture, and which of its track.
     pub(crate) fn order(&self) -> Vec<(bool, usize)> {
@@ -260,6 +274,7 @@ pub(crate) fn apart(packets: Vec<Packet>) -> (Vec<AudioPacket>, Vec<VideoPacket>
         match packet {
             Packet::Audio(packet) => sounds.push(packet),
             Packet::Video(packet) => pictures.push(packet),
+            Packet::AudioConfig(_) | Packet::VideoConfig(_) => panic!("a file has none"),
         }
     }
     (sounds, pictures)
@@ -351,6 +366,7 @@ fn tracks_that_are_far_apart_take_turns() {
                     assert!(is_all || picture <= sound + RATE, "{later}, {delay}");
                     decoded += 1;
                 }
+                Packet::AudioConfig(_) | Packet::VideoConfig(_) => panic!("a file has none"),
             }
         }
         assert!(apart(packets) == both, "{later}, {delay}");
@@ -439,6 +455,7 @@ fn it_says_from_when_on_there_may_be_more() {
             match packet {
                 Packet::Audio(_) => sounds += 1,
                 Packet::Video(_) => pictures += 1,
+                Packet::AudioConfig(_) | Packet::VideoConfig(_) => panic!("a file has none"),
             }
         }
     }
@@ -484,6 +501,7 @@ fn it_says_from_when_on_there_may_be_more() {
                 match packet {
                     Packet::Audio(packet) => sound = sound.min(packet.start),
                     Packet::Video(packet) => picture = picture.min(packet.time.unwrap()),
+                    Packet::AudioConfig(_) | Packet::VideoConfig(_) => panic!("a file has none"),
                 }
                 assert!(sound_to.unwrap_or(u64::MAX) <= sound, "{what}");
                 assert!(picture_to.unwrap_or(Duration::MAX) <= picture, "{what}");
@@ -778,6 +796,7 @@ fn assert_found(what: &str, demuxer: &mut dyn Demuxer, movie: &Movie, to: usize)
                 assert_same(&what, std::slice::from_ref(&packet), expected);
                 pictures += 1;
             }
+            Packet::AudioConfig(_) | Packet::VideoConfig(_) => panic!("a file has none"),
         }
     }
 }
@@ -1299,6 +1318,7 @@ fn it_says_from_where_on_it_can_be_decoded() {
                     expected = Some((from.0, from.1 as u64));
                 }
                 Packet::Video(_) => {}
+                Packet::AudioConfig(_) | Packet::VideoConfig(_) => panic!("a file has none"),
             }
             assert_eq!(demuxer.place(), expected);
         }

@@ -1,17 +1,9 @@
-//! A renderer's samples, of as many channels as the stream has, as left and
-//! right (Chromium's `media::ChannelMixer`, with the weights of its
-//! `ChannelMixingMatrix`).
+//! Sound of any number of channels as left and right (Chromium's
+//! `media::ChannelMixer`, with the weights of its `ChannelMixingMatrix`).
 
 use std::f32::consts::FRAC_1_SQRT_2;
 
-use protocol::audio::SAMPLE_BYTES;
-
 use crate::StereoFrame;
-
-/// The loudest a sample may be, 1 being full volume. A decoder goes a little
-/// past 1, which a volume below full brings back; what is far past it is no
-/// sound, and would take the sums it is in to infinity.
-const LOUDEST: f32 = 16.0;
 
 const LEFT: StereoFrame = [1.0, 0.0];
 const RIGHT: StereoFrame = [0.0, 1.0];
@@ -22,7 +14,7 @@ const BESIDE_RIGHT: StereoFrame = [0.0, FRAC_1_SQRT_2];
 const MIDDLE: StereoFrame = [FRAC_1_SQRT_2, FRAC_1_SQRT_2];
 
 /// How much of each channel goes to the left and to the right, the channels
-/// in the order of [`protocol::audio::AudioFormat`].
+/// in the order WAVE and FLAC have them.
 fn weights(channels: u8) -> &'static [StereoFrame] {
     match channels {
         // One channel is all there is: both sides have it as it is.
@@ -54,25 +46,18 @@ fn weights(channels: u8) -> &'static [StereoFrame] {
     }
 }
 
-/// A sample as it came: a number, and no louder than any sound is, so that
-/// whatever is made of it is a number too.
-fn sample(bytes: [u8; SAMPLE_BYTES]) -> f32 {
-    let sample = f32::from_le_bytes(bytes);
-    if sample.is_finite() {
-        sample.clamp(-LOUDEST, LOUDEST)
-    } else {
-        0.0
-    }
-}
-
-/// The frames of `samples`, which has `channels` a frame.
-pub(crate) fn to_stereo(samples: &[u8], channels: u8) -> impl Iterator<Item = StereoFrame> + '_ {
-    let (samples, _) = samples.as_chunks::<SAMPLE_BYTES>();
+/// The frames of `samples`, which has `channels` a frame: 1 to 8, in the order WAVE
+/// and FLAC have them. `sample` says what each is, 1 being full volume.
+pub fn to_stereo<'a, Sample: Copy>(
+    samples: &'a [Sample],
+    channels: u8,
+    sample: impl Fn(Sample) -> f32 + 'a,
+) -> impl Iterator<Item = StereoFrame> + 'a {
     let weights = weights(channels);
     samples.chunks_exact(weights.len()).map(move |frame| {
         let mut sum = [0.0; 2];
-        for (&bytes, [left, right]) in frame.iter().zip(weights) {
-            let sample = sample(bytes);
+        for (&one, [left, right]) in frame.iter().zip(weights) {
+            let sample = sample(one);
             sum = [sum[0] + sample * left, sum[1] + sample * right];
         }
         sum
@@ -84,8 +69,7 @@ mod tests {
     use super::*;
 
     fn mixed(samples: &[f32], channels: u8) -> Vec<StereoFrame> {
-        let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-        to_stereo(&bytes, channels).collect()
+        to_stereo(samples, channels, |sample| sample).collect()
     }
 
     /// What each channel alone comes to, at full volume: `L` and `R` in
@@ -124,14 +108,5 @@ mod tests {
                 [0.3 - 0.2 * half, 0.1 - 0.2 * half]
             ]
         );
-    }
-
-    #[test]
-    fn what_is_no_sound_is_made_one() {
-        assert_eq!(
-            mixed(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.5], 2),
-            [[0.0, 0.0], [0.0, 1.5]]
-        );
-        assert_eq!(mixed(&[f32::MAX, f32::MIN], 2), [[LOUDEST, -LOUDEST]]);
     }
 }

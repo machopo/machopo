@@ -6,6 +6,7 @@
 //! A time is since the start of the track's first round.
 
 use std::collections::VecDeque;
+use std::ops::Deref;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -37,14 +38,29 @@ pub struct PlaybackQuality {
     pub dropped: u32,
 }
 
+/// A packet, and what a decoder has to know for it.
+pub(crate) struct Coded {
+    packet: VideoPacket,
+    config: Arc<VideoConfig>,
+}
+
+impl Deref for Coded {
+    type Target = VideoPacket;
+
+    fn deref(&self) -> &VideoPacket {
+        &self.packet
+    }
+}
+
 pub(crate) struct VideoRendererAlgorithm {
-    config: VideoConfig,
+    /// Of what was read last.
+    config: Arc<VideoConfig>,
     /// What was read and the decoder hasn't got yet, in the order in which it gets
     /// it.
-    packets: VecDeque<Arc<VideoPacket>>,
+    packets: VecDeque<Arc<Coded>>,
     /// What it has got since the last key that is due: another decoder may have to
     /// go on from there.
-    sent: VecDeque<Arc<VideoPacket>>,
+    sent: VecDeque<Arc<Coded>>,
     /// Whether that is all of it. It isn't if it was too much, until there is
     /// another key.
     keeps_sent: bool,
@@ -101,7 +117,7 @@ struct Owed {
 impl VideoRendererAlgorithm {
     pub(crate) fn new(config: VideoConfig) -> Self {
         Self {
-            config,
+            config: Arc::new(config),
             packets: VecDeque::new(),
             sent: VecDeque::new(),
             keeps_sent: true,
@@ -125,8 +141,17 @@ impl VideoRendererAlgorithm {
         }
     }
 
-    pub(crate) fn config(&self) -> &VideoConfig {
-        &self.config
+    /// What the decoder has to know for what it gets next.
+    pub(crate) fn config(&self) -> &Arc<VideoConfig> {
+        let next = self.packets.front();
+        next.map_or(&self.config, |next| &next.config)
+    }
+
+    /// What is read from now on is of that, the first of which is a key.
+    pub(crate) fn set_config(&mut self, config: VideoConfig) {
+        if *self.config != config {
+            self.config = Arc::new(config);
+        }
     }
 
     /// There is another decoder from now on, when it is `time`. Others may have so
@@ -164,7 +189,7 @@ impl VideoRendererAlgorithm {
 
     /// Nothing from `time` on is wanted any more, but what is before that is.
     pub(crate) fn forget_from(&mut self, time: Duration) {
-        let is_after = |packet: &Arc<VideoPacket>| packet.time.is_some_and(|at| at >= time);
+        let is_after = |packet: &Arc<Coded>| packet.time.is_some_and(|at| at >= time);
         for packets in [&mut self.sent, &mut self.packets] {
             let from = packets.iter().position(is_after).unwrap_or(packets.len());
             for packet in packets.drain(from..) {
@@ -195,7 +220,8 @@ impl VideoRendererAlgorithm {
             self.forget_sent(self.sent.len());
             self.keeps_sent = false;
         }
-        self.packets.push_back(Arc::new(packet));
+        let config = Arc::clone(&self.config);
+        self.packets.push_back(Arc::new(Coded { packet, config }));
     }
 
     /// The first `count` that were sent aren't kept any more.
@@ -258,9 +284,8 @@ impl VideoRendererAlgorithm {
     pub(crate) fn forget_passed(&mut self, time: Duration) {
         // What the decoder gets before a key is seen before it: that is too late
         // once the key is due.
-        let is_start = |packet: &Arc<VideoPacket>| {
-            packet.is_key && packet.time.is_some_and(|start| start <= time)
-        };
+        let is_start =
+            |packet: &Arc<Coded>| packet.is_key && packet.time.is_some_and(|start| start <= time);
         if let Some(start) = self.packets.iter().rposition(is_start) {
             if start > 0 {
                 let packets = self.packets.split_off(start);
@@ -365,10 +390,12 @@ impl VideoRendererAlgorithm {
         self.needs_reset = false;
     }
 
-    /// What the decoder gets next, which takes it for sure; if there is any. It is
-    /// `time` by now.
-    pub(crate) fn next_packet(&mut self, time: Duration) -> Option<Arc<VideoPacket>> {
-        while let Some(packet) = self.packets.pop_front() {
+    /// What the decoder gets next, which takes it for sure; if there is any of what
+    /// it decodes, which is [`Self::config`]. It is `time` by now.
+    pub(crate) fn next_packet(&mut self, time: Duration) -> Option<Arc<Coded>> {
+        let config = Arc::clone(self.config());
+        let is_its = |next: &mut Arc<Coded>| Arc::ptr_eq(&next.config, &config);
+        while let Some(packet) = self.packets.pop_front_if(is_its) {
             if self.can_do_without(&packet, time) {
                 self.bytes = self.bytes.saturating_sub(packet.data.len());
                 self.left_out = self.left_out.saturating_add(1);
@@ -394,7 +421,7 @@ impl VideoRendererAlgorithm {
 
     /// Whether nobody misses the picture of `packet`: no other is made from it, and
     /// it would be seen too late, or on the way to where it was sent.
-    fn can_do_without(&self, packet: &VideoPacket, time: Duration) -> bool {
+    fn can_do_without(&self, packet: &Coded, time: Duration) -> bool {
         let is_passed = || {
             packet.time.is_none_or(|start| {
                 let is_later = |at: Duration| at > start && at <= time;
@@ -406,7 +433,7 @@ impl VideoRendererAlgorithm {
         } else {
             self.is_skipping
         };
-        is_missed && !self.config.is_referred_to(packet)
+        is_missed && !packet.config.is_referred_to(packet)
     }
 
     /// Whether the decoder hasn't come yet to where it was sent, or to where it was
@@ -481,6 +508,11 @@ impl VideoRendererAlgorithm {
             total: came.saturating_add(self.skipped),
             dropped: self.dropped.saturating_add(self.skipped),
         }
+    }
+
+    /// Whether it has none that is still to come out of it.
+    pub(crate) fn is_drained(&self) -> bool {
+        self.in_decoder.is_empty()
     }
 
     /// The decoder has none left.

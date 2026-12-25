@@ -6,13 +6,11 @@ use std::time::Duration;
 
 use base::budget::{Budget, Charge};
 use ipc::TimeTicks;
-use media_base::SincKernel;
-use protocol::audio::{AudioClientEvent, AudioFormat, AudioStreamId, StopReason};
+use media_base::{Resampler, SincKernel, to_stereo};
+use protocol::audio::{AudioClientEvent, AudioFormat, AudioStreamId, SAMPLE_BYTES, StopReason};
 
 use crate::StereoFrame;
-use crate::channel_mixer::to_stereo;
 use crate::mixer::BadAudioRequest;
-use crate::resampler::Resampler;
 
 /// How long sound that breaks off, or begins in the middle of something,
 /// takes to go or to come: a jump would be heard as a click.
@@ -25,6 +23,22 @@ const PIECES: u32 = 2;
 /// How far off the time a frame comes out may be from what the renderer was
 /// told, before it is told again.
 const DRIFT: Duration = Duration::from_millis(5);
+
+/// The loudest a sample may be, 1 being full volume. A decoder goes a little
+/// past 1, which a volume below full brings back; what is far past it is no
+/// sound, and would take the sums it is in to infinity.
+const LOUDEST: f32 = 16.0;
+
+/// A sample as it came: a number, and no louder than any sound is, so that
+/// whatever is made of it is a number too.
+fn sample(bytes: [u8; SAMPLE_BYTES]) -> f32 {
+    let sample = f32::from_le_bytes(bytes);
+    if sample.is_finite() {
+        sample.clamp(-LOUDEST, LOUDEST)
+    } else {
+        0.0
+    }
+}
 
 /// How long `frames` take at `rate`.
 pub(crate) fn duration_of(frames: u64, rate: u32) -> Duration {
@@ -252,8 +266,7 @@ impl OutputStream {
         if self.last || piece != self.next_piece.wrapping_sub(self.asked) {
             return Err(BadAudioRequest::DataNotAskedFor);
         }
-        let frame_bytes =
-            usize::from(self.format.channels).saturating_mul(protocol::audio::SAMPLE_BYTES);
+        let frame_bytes = usize::from(self.format.channels).saturating_mul(SAMPLE_BYTES);
         let whole = samples.len().is_multiple_of(frame_bytes);
         let frames = samples.len().checked_div(frame_bytes).unwrap_or(0);
         let asked = self.format.piece_frames() as usize;
@@ -261,8 +274,9 @@ impl OutputStream {
             return Err(BadAudioRequest::DataLength);
         }
         self.asked = left;
+        let (samples, _) = samples.as_chunks();
         self.resampler
-            .push(to_stereo(samples, self.format.channels));
+            .push(to_stereo(samples, self.format.channels, sample));
         self.came = self.came.saturating_add(frames as u64);
         if last {
             self.last = true;
@@ -323,7 +337,7 @@ impl OutputStream {
         let fade = frames_in(FADE, self.output_rate);
         let mut played = 0u64;
         for (left, mixed) in (0..=available).rev().zip(mixed) {
-            let Some(frame) = self.resampler.next() else {
+            let Some(frame) = self.resampler.next_frame() else {
                 self.stop(at, played, tell);
                 return;
             };
@@ -361,7 +375,7 @@ impl OutputStream {
         self.told.take()?;
         let mut frames = 0;
         for mixed in tail.first(frames_in(FADE, self.output_rate)) {
-            let Some(frame) = self.resampler.next() else {
+            let Some(frame) = self.resampler.next_frame() else {
                 break;
             };
             let volume = self.fade.toward(0.0) * self.volume.toward(self.level);
@@ -433,6 +447,25 @@ impl Tail {
         for (mixed, frame) in mixed.iter_mut().zip(self.0.drain(..frames)) {
             mixed[0] += frame[0];
             mixed[1] += frame[1];
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_no_sound_is_made_one() {
+        for (came, is) in [
+            (f32::NAN, 0.0),
+            (f32::INFINITY, 0.0),
+            (f32::NEG_INFINITY, 0.0),
+            (1.5, 1.5),
+            (f32::MAX, LOUDEST),
+            (f32::MIN, -LOUDEST),
+        ] {
+            assert_eq!(sample(came.to_le_bytes()), is);
         }
     }
 }
