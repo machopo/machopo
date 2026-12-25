@@ -1,0 +1,179 @@
+# RFC 0266：Media Source Extensions（MSE）
+
+- 開始日期：2026-12-25
+- 狀態：📝 草稿（已決定的事項第 1 條）
+- 細節：`details.md`
+
+## 摘要
+
+[RFC 0258](../0258-media-roadmap/README.md) 路線圖的 S。網頁用 JS 一段一段把影片餵給 `<video>`、`<audio>`（`MediaSource`、`SourceBuffer`），YouTube 和 hls.js、dash.js、Shaka Player 這類播放器都靠它。做完就到了路線圖的 M3。
+
+播放、對時、解碼、控制列都用 `<video>`（[RFC 0264](../0264-video-element/README.md)）現有的，這份只換資料的來源：推進來的 MP4 和 WebM 拆成一張一張，照規範的規則插入、蓋掉、丟掉，放在記憶體裡，播放流程從那裡拿。全部在 renderer 裡，不加新的 process 通道、外部依賴或 `unsafe`。
+
+## 動機
+
+現況：
+
+- 沒有 `MediaSource`，`URL.createObjectURL()` 只收 `Blob`。hls.js 的 `Hls.isSupported()` 是 `false`，串流網站會說瀏覽器不支援。
+- 拆 MP4（連同分段的）和 WebM 的程式有了，但是它們自己去讀檔案，還沒來就停下來等。JS 推進來的資料方向相反，要從斷掉的地方接下去。
+
+目標：
+
+1. 網頁用 `MediaSource`、`SourceBuffer` 播得了 MP4（H.264、VP9，配 AAC、MP3、Opus、FLAC）和 WebM（VP9，配 Opus、Vorbis）；三個平台一樣。聲音和影像可以分開餵，也可以在同一個 `SourceBuffer`。
+2. 播到一半換畫質：大小、位元率、編碼、聲音的取樣率或聲道數變了，接著播。
+3. 直播：長度是無限的、`setLiveSeekableRange()`、邊播邊丟掉舊的。
+4. 資料還沒到就停下來等，補上之後自己接著播；拖到還沒有的地方也一樣。
+5. 記憶體有上限：滿了先丟播過的，還是不夠才是 `QuotaExceededError`。
+6. hls.js、dash.js、Shaka Player、video.js 都實際播得了；YouTube 實測，播不了的話知道原因。
+
+**不在範圍內**：
+
+- **在 worker 裡用 `MediaSource`**（`MediaSourceHandle`、`canConstructInDedicatedWorker`）：Chromium 和 Safari 有，Firefox 沒有，網站因此都有不用它的路（YouTube 先問 `canConstructInDedicatedWorker`；hls.js、dash.js、Shaka 不用它）。
+- **`ManagedMediaSource`**：只有 Safari 有，為了 iPhone 省電。
+- **`audio/mpeg`、`audio/aac`、`video/mp2t` 直接餵**：hls.js 沒有它們時會改包成 MP4。Firefox 的正式版也沒有前兩個。
+- VP8、AV1、HEVC、10 bit（RFC 0258 第 2 條）；EME（DRM）。
+- `SourceBuffer` 的 `audioTracks`、`videoTracks`、`textTracks`（Chromium 在開關後面，Firefox 沒有）；字幕（`<track>`、`textTracks`）自己一份。
+- `srcObject`；`appendEncodedChunks()`（WebCodecs 的）；`navigator.mediaCapabilities`（四個播放器沒有它都能退回 `isTypeSupported()`，或自己補）。
+- wasm script 用這些 API（`dom_wasm` 的 WIT 不加）。
+
+要解決的 `docs/limitations.md` 裡的限制：
+
+- 「`URL` 和 `URLSearchParams`」：「`URL.createObjectURL` 只收 `Blob`（沒有 `MediaSource`）」。
+
+## 設計概要
+
+網頁的作者看到的，和別的瀏覽器一樣：
+
+```js
+const source = new MediaSource();
+video.src = URL.createObjectURL(source);
+source.addEventListener("sourceopen", async () => {
+  const buffer = source.addSourceBuffer('video/mp4; codecs="avc1.64001f, mp4a.40.2"');
+  for (const url of segments) {
+    buffer.appendBuffer(await (await fetch(url)).arrayBuffer());
+    await new Promise(done => buffer.addEventListener("updateend", done, { once: true }));
+  }
+  source.endOfStream();
+});
+```
+
+machopo 的使用者看到的：串流網站播得了，換畫質時不中斷，長的直播不會把記憶體吃光。
+
+之後改這部分程式的人看到的：
+
+- 播放流程還是只認得 `Demuxer`（給我下一包、跳到這裡）。多一個實作，背後不是檔案，是幾條已經拆好、放在記憶體裡的軌。
+- 拆檔案的函式照舊只吃位元組；多的是「這次給到哪裡、下次從哪裡接」。
+
+## 詳細設計
+
+型別的名字是暫定的。沒有寫進「已決定的事項」的都是 2026-12-25 的看法，每一段開始時確認（「待決定」）。三家瀏覽器怎麼做在 `details.md`。
+
+### 什麼在哪裡
+
+| crate | 對應的 Chromium | 放什麼 |
+| --- | --- | --- |
+| `media` | `ChunkDemuxer`、`SourceBufferState`、`FrameProcessor`、`SourceBufferStream`、`MP4StreamParser`、`WebMStreamParser` | 接著拆推進來的位元組；規範的 coded frame processing、removal、eviction；給播放流程的 `Demuxer` |
+| `dom` | `modules/mediasource` | `MediaSource`、`SourceBuffer`、`SourceBufferList` 的狀態和事件；object URL 對到 `MediaSource` 的表 |
+| `dom_api`、`dom_js` | `*.idl` | 宣告；`HTMLMediaElement` 不變 |
+| `renderer` | `WebMediaSourceImpl` | 把 `MediaSource` 和元素的 player 接起來，不發請求 |
+
+### 一段資料從頭到尾
+
+1. `video.src` 是 `MediaSource` 的網址：不發請求，直接建 player，`MediaSource` 變成 `open`，發 `sourceopen`。CSP 的 `media-src blob:` 照樣檢查。
+2. `addSourceBuffer(type)`：播得了的才有，標準和 `canPlayType()` 是同一張表。
+3. `appendBuffer(data)`：當場檢查狀態、騰出空間、把資料複製走，然後回來；發 `updatestart`。
+4. 拆：設定（`moov`、`Tracks`）變成軌的設定，`moof` 加 `mdat`、`Cluster` 變成一張一張。切在哪個位元組都要接得下去。
+5. 每一張照規範算出時間（`timestampOffset`、`mode`、append window），插進那條軌；時間重疊的舊資料拿掉，靠它解的也一起拿掉。
+6. 發 `update`、`updateend`。每個 `SourceBuffer` 都有設定之後，元素 `loadedmetadata`。
+7. player 的 `Media` thread 從軌裡拿，和檔案一樣解碼、對時、交給 Viz。拿到缺口就等，`readyState` 降下來，發 `waiting`。
+8. `endOfStream()` 之後，走到最後才是播完。
+
+### 播放流程要改的
+
+- **player 不直接認得檔案的位元組**。現在它問 `DataSource` 四件事：讓等的人放手、檔案多長、讀到哪裡、一秒要多少位元組。後三件只對檔案有意義，移到檔案的那一邊。
+- **沒有資料不等於播完，也不等於安靜**。檔案裡聲音斷了一段是無聲；MSE 裡是還沒來，要停下來等（三家都是）。
+- **長度會變**，也可能是無限的。
+- **中途換設定**：影像的已經有了（RFC 0264：舊的解完，再建新的解碼器）。聲音的 player 以第一種取樣率當時間的單位，之後不一樣的轉成第一種（Chromium 轉成輸出裝置的）。
+- 兩條軌各自有自己的位置，不會像檔案那樣互相拖累；給 player 的順序照時間先後排。
+
+### 記憶體
+
+- 每條軌一個上限，看法是照 Chromium：影像 150 MiB、聲音 12 MiB。1080p 8 Mbps 的影像約 2.5 分鐘，4K 20 Mbps 約 1 分鐘。
+- `appendBuffer()` 要超過時先丟：播過的（留著現在這一組畫面，從 key frame 起算），再從最後面往回丟。還是不夠就 `QuotaExceededError`；hls.js、dash.js、Shaka 收到都會自己再丟一些、重試。
+- 一個 renderer 裡所有 `MediaSource` 要不要再有一個總上限，第 2 段定。
+
+### 安全和邊界
+
+- 推進來的都是不可信的：設定、`moof`、`Cluster` 的大小、一張的大小、軌的數量都有上限；壞的是 `MEDIA_ERR_DECODE`，不 panic。
+- 什麼都不過 process：Browser 和 GPU process 不知道 `MediaSource`。它的網址只在自己的文件裡有效，不登記到 Browser。
+
+### 測試
+
+- **`media`**：同一份資料整份給、切成每個位元組給、隨機切，結果都一樣；和現有的 `Demuxer` 拆同一個檔案比。coded frame 的規則每一條一個測試：重疊、缺口、`sequence`、append window、`remove`、丟哪些。隨機的操作順序，和一個簡單但慢的對照版比結果。
+- **播放**：假的輸出和手動的時鐘，看斷料、補上、拖到還沒有的地方、換大小、換取樣率。
+- **WPT**：`media-source/` 的 74 個檔案（worker 的 6 個除外），用 MP4 和 WebM 的版本。
+- **真的播放器**：固定版本的 hls.js、dash.js、Shaka Player、video.js 播 `ffmpeg` 做的 HLS 和 DASH。要不要放進 repo 成為情境，第 3 段定。
+- **手動**：YouTube、各播放器的示範頁，三個平台各一次。
+
+### 分階段
+
+每一段可以各自 merge。Windows 和 macOS 的驗證留到最後一起做。
+
+1. **MP4 播得出來**：`MediaSource`、`SourceBuffer`、`SourceBufferList`、object URL、事件；推進來的 MP4；插入、蓋掉、`remove()`、`abort()`、`buffered`、`duration`、`endOfStream()`；斷料、補上、拖曳。這一段最大，`media` 裡不用頁面的部分先做。
+2. **真的在串流時要的**：WebM；換畫質（`changeType()`、中途換設定）；額度和丟掉舊的；直播；`sequence` 和 append window。
+3. **真的播放器**：hls.js、dash.js、Shaka Player、video.js、YouTube 實測，把擋住它們的補上；三個平台的驗證。
+
+## 缺點
+
+- **規則又多又細**：Chromium 這一塊（不算 Blink 的介面）約 9,400 行。大部分是邊界情況，錯了的樣子是「某個網站偶爾卡住」。
+- **拆檔案有兩條路**：自己去讀的和推進來的。讀設定和索引的函式共用，走檔案的那一層是兩份。
+- **player 又多一種來源**：動到的是 `<audio>`、`<video>` 正在用的程式。
+- **記憶體**：一部影片最多多 162 MiB。
+- **還是軟體解碼**：YouTube 的 4K 在一般的筆電上播不順，要等 H。
+
+## 理由和其他做法
+
+完整的比較在 `details.md` 的「沒選的做法」。
+
+- **用現有的 `Demuxer` 讀一個會變長的假檔案**（Firefox 接近這樣）：不用寫新的拆檔案的程式；但是「這一段拆完了沒有」「中途 `abort()`」「換一份設定」都不是檔案的概念，每一樣都要繞。
+- **不做**：串流網站都播不了，M3 停在這裡。
+
+## 先例
+
+`details.md` 的「三家怎麼做」。大致照 Chromium：自己的推進來的解析器、軌放在記憶體、播放流程看到的介面不變、額度。
+
+## 已決定的事項
+
+2026-12-25 確認：
+
+1. **範圍和分三段照這份寫的**：只有頁面上的 `MediaSource`，收 MP4 和 WebM；目標和「不在範圍內」在「動機」，三段在「分階段」。其他的設計仍然是看法，每一段開始時定。
+   - 為什麼：hls.js、dash.js、Shaka Player、video.js 用到的都在裡面，YouTube 也有不用 worker 的路（`details.md` 的「播放器用到的 API」）。Firefox 就是這個範圍。
+   - 不選連 worker 一起做（Chromium、Safari）：頁面忙的時候照樣能繼續餵，但是要處理跨 thread 的問題，Chromium 為它多寫了約 1,000 行，查過的播放器裡只有 YouTube 可能會用。之後要加時，拆資料的那一半可以直接用。
+   - 不選只做 MP4：最快做完，但是 YouTube 的 VP9 是 WebM，只剩最高 1080p 的 H.264，之後還要再開一份。
+
+## 待決定
+
+每一段開始時只定那一段的。括號裡是 2026-12-25 的看法。
+
+第 1 段：
+
+- 在哪條 thread 拆：main thread 上一小塊一小塊（Chromium，一次 128 KiB），或在別的 thread（Firefox）。先量一段 4K 要多久再定。
+- player 怎麼同時接受檔案和推進來的（把檔案的事移到 `Demuxer` 的後面）。
+- 壓縮的資料怎麼放：每一張各自一塊，或整段共用一塊（共用，少一次複製；丟掉一部分時記憶體要等整段都不用才還）。
+
+第 2 段：
+
+- 額度的數字和要不要有總上限；丟的順序。
+- 聲音中途換取樣率、聲道數時轉成什麼（第一種）。
+- 分頁在背景、或影片沒在播時要不要提早丟（不要，三家的桌面版也沒有特別做【Safari 沒有查】）。
+
+第 3 段：
+
+- 真的播放器要不要放進 repo 當情境，放哪幾個（hls.js 一個，其他的手動）。
+- 有字幕的串流：dash.js 會呼叫 `addTextTrack()`，擋住播放才處理。
+
+## 之後的可能
+
+- Windows 的 VP9 硬體解碼（RFC 0265 說等這一份）。
+- worker 裡的 `MediaSource`；`navigator.mediaCapabilities`；字幕。
+- `ManagedMediaSource`：規範已經收了，Chromium 或 Firefox 也做的時候再看。

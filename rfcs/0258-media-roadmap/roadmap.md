@@ -14,7 +14,7 @@
 | F：[RFC 0259](../0259-ffmpeg-decoders/README.md) | FFmpeg 的 fork 和它的 crate | fork、裁剪的設定、三個平台的 CI 和 release、安全更新怎麼跟；包 FFI 的 crate（`unsafe`、`soundness.md`、`sanity.py` 的清單）；H.264、VP9、AAC、Opus；和 `ffmpeg` 的輸出逐位元組比；壞資料的 fuzz；授權的檔案 | M | — | 新的 crate、`third_party.toml`、`scripts/`、CI | M1 |
 | L1：[RFC 0261](../0261-video-frames/README.md) | 影片的畫面進得了 Viz | shared image 收 YUV（4:2:0，8 bit）和一張影片大小的資料，上限和額度跟 tile 分開；YUV 的 quad、色彩（BT.601、BT.709、full 和 limited range）；頁面只留影片的位置，新的畫面由播放流程直接交給 Viz，不經過 main thread 和 compositor thread；截圖和 `CopyOutput` 照樣對 | S | — | `protocol`、`viz`、`compositor` | M2 |
 | V：[RFC 0264](../0264-video-element/README.md) | `<video>` | `HTMLVideoElement`（`videoWidth`、`poster`、`object-fit`、`requestVideoFrameCallback`）；拆 MP4 再拆 WebM；解碼器的介面和軟體的實作；影音對時、丟畫面；全螢幕的控制列；`drawImage(video)`、`createImageBitmap(video)` | M | A、F、L1 | `dom`、`dom_api`、`dom_js`、`renderer`、`compositor`、`canvas`、媒體的 crate | M2 |
-| S | MSE | `MediaSource`、`SourceBuffer`、`SourceBufferList`、`MediaSource` 的 object URL；一段一段收的 MP4 和 WebM；照 coded frame 的規則插入、蓋掉、丟掉；`buffered`、記憶體的額度和 `QuotaExceededError`；換畫質（`changeType`、中途換設定） | M–L | V | `dom`、`dom_api`、`dom_js`、`renderer`、媒體的 crate | M3 |
+| S：[RFC 0266](../0266-media-source/README.md) | MSE | `MediaSource`、`SourceBuffer`、`SourceBufferList`、`MediaSource` 的 object URL；一段一段收的 MP4 和 WebM；照 coded frame 的規則插入、蓋掉、丟掉；`buffered`、記憶體的額度和 `QuotaExceededError`；換畫質（`changeType`、中途換設定） | M–L | V | `dom`、`dom_api`、`dom_js`、`renderer`、媒體的 crate | M3 |
 | K：[RFC 0262](../0262-gpu-process-without-renderer-handles/README.md) | GPU process 不拿 renderer 的 process handle | 共用記憶體改由 Browser 建，直接給 renderer 和 GPU process 各一份。被攻破的 GPU process 不能再直接接管 renderer，和 macOS、Linux 一樣；它仍然看得到、改得了畫面 | S | — | `ipc`（核心、`soundness.md`、fuzzer）、`browser`、`viz` | M4 |
 | H：第一份是 [RFC 0265](../0265-hardware-decoding-windows/README.md) | 硬體解碼 | 一個平台一份，L2 跟著做。第一份是三個平台共用的部分（送壓縮資料的訊息、Viz 收得下已經在 GPU 上的畫面、失敗時換軟體）和 Windows 的 H.264；之後是 Windows 的 VP9、macOS 的 VideoToolbox、Linux 的 VA-API 或 Vulkan Video | 第一份和 L1 差不多；其他的開始時再估 | V（第一份的前兩段不用等）；K；Windows 的 VP9 等 S | `viz`、`viz_platform`、`shell`（sandbox）、`protocol`、媒體的 crate | M4 |
 | L2 | OS buffer 的 shared image | 併進 H 的每一份：shared image 多一種「背後是 OS 的 buffer」（dmabuf、IOSurface、DXGI 的共用 handle），合成的 device 能取樣它；NV12；同步；種類之後可以再加（GPU raster 的 tile、WebGPU 的輸出） | 算在 H 裡 | L1 | `viz`、`viz_platform`、`protocol` | M4 |
@@ -26,11 +26,7 @@
 - **F**：2026-12-22 做完，在 [RFC 0259](../0259-ffmpeg-decoders/README.md) 的「已決定的事項」。解出來的畫面直接寫進要交給 Viz 的共用記憶體，不在那份裡，見 V。
 - **L1**：在 [RFC 0261](../0261-video-frames/README.md) 的「已決定的事項」。2026-12-23 做完，三個平台都過。留給 V 的：沒寫明的色彩怎麼猜、BT.2020 怎麼辦、元素搬到別的文件時要不要接著播、解碼器直接解進共用記憶體；在 macOS 的視窗裡量 1080p 60 fps 會不會掉畫面（L1 用計時器當螢幕量時偶爾會，原因沒有找到，見它的 `progress.md` 的「量測」）。
 - **V**：在 [RFC 0264](../0264-video-element/README.md) 的「已決定的事項」。2026-12-25 做完，三個平台都過。喇叭晚的不補。留給 H 的：解碼器的介面和 `PictureOnGpu`（硬體解的畫面給 script 時怎麼拿像素）；留給 S 的：中途換設定時建新的解碼器。
-- **S**：
-  - 先列出 hls.js、dash.js、Shaka Player 和 YouTube 用到的 API；YouTube 能不能播在這一份實測。
-  - 每個 `SourceBuffer` 的額度（Chromium 桌面版影像約 150 MB【照記憶，沒讀原始碼】），丟哪些。
-  - `MediaSource` 在 worker 裡做不做。
-  - VP8 加 Vorbis 的 WebM：WPT 的 `media-source` 的 WebM 多半是這個，也都有 MP4 的版本。
+- **S**：在 [RFC 0266](../0266-media-source/README.md) 的「待決定」。播放器用到的 API 和三家的額度在它的 `details.md`。
 - **K**：在 [RFC 0262](../0262-gpu-process-without-renderer-handles/README.md) 的「已決定的事項」。2026-12-23 做完，三個平台都過。之後真的有專用的解碼 process 時（H 選了 GPU process），它和 renderer、GPU process 之間用同一種通道，一開始就不拿 renderer 的 handle。
 - **H**：
   - 在 GPU process，Windows 的 H.264 由 FFmpeg 解析、用 D3D11（[RFC 0265](../0265-hardware-decoding-windows/README.md) 第 1 到 3 條）。其他的每一段開始時定，在它的「待決定」。
