@@ -169,6 +169,10 @@ pub enum BadMessageReason {
     /// process keeps for it: the GPU process, which ends the channel,
     /// tells.
     NotReadingViz,
+    /// It sent one of its videos' decoders in the GPU process more than that
+    /// has room for, or a packet after the last, or it made two of one number:
+    /// the GPU process, which has them, tells.
+    VideoDecoder,
     /// The channel for its sound asked for twice.
     SecondAudioChannel,
     /// What it asked of its sound makes no sense, or it sent sound that it
@@ -273,6 +277,7 @@ impl BadMessageReason {
             FrameSinkBadMessage::SharedImagesPastLimit => Self::SharedImagesPastLimit,
             FrameSinkBadMessage::Channel => Self::FrameSinkChannel,
             FrameSinkBadMessage::NotReading => Self::NotReadingViz,
+            FrameSinkBadMessage::VideoDecoder => Self::VideoDecoder,
         }
     }
 
@@ -454,6 +459,10 @@ impl BadMessageReason {
                 check: "the renderer's IO thread reads its channel to the GPU process as it does its channel to the browser, whatever its other threads do, and posts each message on; TO_RENDERER_QUEUE_LIMIT holds 65536 BeginFrames, eighteen minutes of one sink's at 60 Hz, and ten seconds of the longest that name its videos",
                 test: "crates/viz/src/viz_main.rs; crates/protocol/src/frame_sink_channel.rs",
             },
+            Self::VideoDecoder => BadMessageGuard::SenderChecked {
+                check: "renderer::video_decoder makes each decoder under a number of its own, counts the packets on their way to it, and their bytes, till it is told that they are taken, and takes none from the player after the last till a reset",
+                test: "crates/renderer/src/video_decoder/tests.rs; crates/viz/src/video_decoders/tests.rs",
+            },
             Self::SecondAudioChannel => BadMessageGuard::SenderChecked {
                 check: "renderer::audio_output::AudioOutput has the way to ask by only until it asked",
                 test: "crates/renderer/src/audio_output.rs; crates/browser/tests/it/audio_output.rs",
@@ -578,6 +587,7 @@ impl BadMessageReason {
             Self::SharedImagesPastLimit => "SharedImagesPastLimit",
             Self::FrameSinkChannel => "FrameSinkChannel",
             Self::NotReadingViz => "NotReadingViz",
+            Self::VideoDecoder => "VideoDecoder",
             Self::SecondAudioChannel => "SecondAudioChannel",
             Self::AudioRequest(_) => "AudioRequest",
             Self::NotReadingAudio => "NotReadingAudio",
@@ -653,6 +663,7 @@ mod tests {
         BadMessageReason::SharedImagesPastLimit,
         BadMessageReason::FrameSinkChannel,
         BadMessageReason::NotReadingViz,
+        BadMessageReason::VideoDecoder,
         BadMessageReason::SecondAudioChannel,
         BadMessageReason::AudioRequest(audio::BadAudioRequest::NoStream),
         BadMessageReason::NotReadingAudio,

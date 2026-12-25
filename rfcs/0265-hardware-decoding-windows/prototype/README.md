@@ -17,6 +17,7 @@
   - `ff.rs`：FFmpeg 的軟體解碼、D3D11VA、D3D12VA。`mf.rs`：Media Foundation。`share.rs`：D3D11 的 device、複製、兩個 device 共用的 texture 和 fence。
   - `caps.rs`：驅動說它解得了什麼。`stats.rs`：CPU、記憶體、載入了哪些 DLL。`clip.rs`：讀封包、算雜湊。
   - `bin/multi/`：第二個程式 `multi`，好幾個解碼器同時。每個一條 thread、共用一個 FFmpeg 的 device、在 CPU 上等一張做完、和軟體解的逐張比。`../details.md` 的「重開機之後，兩種各試一輪」是它跑的。
+  - `bin/sizes.rs`：第三個程式 `sizes`，問驅動各種大小的解碼器要多少顯示卡記憶體。只問，不建解碼器、不解碼，隨時可以跑。
 - `guard.py`：一次只讓一個跑，跑完看 Windows 的錯誤報告，再用現成的 `ffmpeg` 核對影片引擎還好；有一次不對，之後就什麼都不跑。
 - `packets.py`：把影片檔拆成 `hwprobe` 讀的封包（用 `ffprobe` 和 `ffmpeg`）。
 - `grempreg.patch`：對 fork `grempreg` 的 `3ac2f082e0` 的 patch，多編 D3D11VA 和 D3D12VA。

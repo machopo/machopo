@@ -112,9 +112,9 @@ WASMTIME_DEPENDENCIES = {"wasmtime", "wasmtime-wasi"}
 # a decision of its own, with why, where the crate's design is recorded.
 UI_DEPENDENCIES = {"base", "gfx", "compositor_paint", "text", "taffy"}
 # `media_ffmpeg` only decodes: it knows no container, page or screen, and its
-# `unsafe` is read without the rest of machopo. (`libc` is for what it tells
-# the platform's `malloc`.)
-MEDIA_FFMPEG_DEPENDENCIES = {"base", "libc"}
+# `unsafe` is read without the rest of machopo. `windows` is for the device that it
+# has the GPU decode on, `libc` for what it tells the platform's `malloc`.
+MEDIA_FFMPEG_DEPENDENCIES = {"base", "libc", "windows"}
 # `viz_platform` isolates OS presentation and display VSync FFI behind
 # `raw-window-handle` so `viz`/`shell`/`browser` stay safe and `viz_platform`
 # never couples to `winit` or higher browser/renderer layers.
@@ -404,6 +404,7 @@ STATICS_ALLOWED = {
     ("crates/renderer/src/worker_thread.rs", "ENGINE_GONE"):
         "a unit test's flag, set as its worker's engine goes (its module is the tests')",
     ("crates/bindings/src/unified_heap.rs", "RECEIVER_UNWRAPS"): "tests' counters (thread-local)",
+    ("crates/media_ffmpeg/src/d3d12.rs", "WARP"): "the unit tests' turns with the CPU's device, which a process has one of",
     ("crates/renderer/src/frame_view.rs", "NEXT_DOCUMENT_ID"):
         "the renderer's next document id (thread-local: each renderer's thread its own)",
     ("crates/bindings/src/isolate_state.rs", "INFO_SCOPES"): "tests' counters (thread-local)",
@@ -1154,6 +1155,8 @@ PROTOCOL_ROOT_MESSAGE_ENUMS = (
     ("crates/protocol/src/viz.rs", "VizHostMsg", "Viz -> Browser"),
     ("crates/protocol/src/gpu_channel.rs", "ToGpu", "Browser -> GPU process"),
     ("crates/protocol/src/frame_sink_channel.rs", "FromBrowser", "Browser -> Renderer (Viz's way)"),
+    ("crates/protocol/src/video_decoder.rs", "VideoDecoderMsg", "Renderer -> GPU process (video)"),
+    ("crates/protocol/src/video_decoder.rs", "VideoDecoderClientMsg", "GPU process -> Renderer (video)"),
     ("crates/protocol/src/indexed_db.rs", "IdbHostRequest", "Renderer -> Browser (IndexedDB)"),
     ("crates/protocol/src/indexed_db.rs", "IdbClientEvent", "Browser -> Renderer (IndexedDB)"),
     ("crates/protocol/src/audio.rs", "AudioHostRequest", "Renderer -> Browser (audio)"),

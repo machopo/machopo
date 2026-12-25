@@ -3337,6 +3337,7 @@ dependencies = [
  "libc",
  "sha2",
  "tar",
+ "windows",
 ]
 
 [[package]]
@@ -5508,6 +5509,7 @@ dependencies = [
  "percent-encoding",
  "png",
  "protocol",
+ "renderer",
  "rustix 1.1.5",
  "serde_json",
  "sunaba",
@@ -6783,6 +6785,7 @@ dependencies = [
  "crossbeam-channel",
  "gfx",
  "ipc",
+ "media_ffmpeg",
  "pollster",
  "protocol",
  "raster",

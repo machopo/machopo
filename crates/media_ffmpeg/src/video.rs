@@ -19,6 +19,15 @@ pub enum VideoCodec {
     Vp9,
 }
 
+impl VideoCodec {
+    pub(crate) fn id(self) -> ffi::AVCodecID::Type {
+        match self {
+            Self::H264 => ffi::AVCodecID::AV_CODEC_ID_H264,
+            Self::Vp9 => ffi::AVCodecID::AV_CODEC_ID_VP9,
+        }
+    }
+}
+
 /// How large a picture may be: a stream says its size, and memory for several
 /// pictures of it is allocated before any is decoded.
 #[derive(Clone, Copy, Debug)]
@@ -28,6 +37,16 @@ pub struct VideoLimits {
     /// Of a whole picture, its width rounded up to 64 pixels. Checked before
     /// memory is allocated for one.
     pub max_pixels: u32,
+}
+
+impl VideoLimits {
+    /// Whether the pictures are larger that `context`'s stream says it has.
+    pub(crate) fn are_passed_by(&self, context: &Context) -> bool {
+        let (width, height) = context.picture_size();
+        let (width, height) = (width.unsigned_abs(), height.unsigned_abs());
+        let pixels = u64::from(width.next_multiple_of(64)).saturating_mul(height.into());
+        width.max(height) > self.max_side || pixels > u64::from(self.max_pixels)
+    }
 }
 
 /// More threads than this gain nothing, and each holds a picture more.
@@ -48,11 +67,7 @@ impl VideoDecoder {
         threads: u32,
     ) -> Result<Self, Error> {
         memory::give_large_blocks_back();
-        let codec = match codec {
-            VideoCodec::H264 => ffi::AVCodecID::AV_CODEC_ID_H264,
-            VideoCodec::Vp9 => ffi::AVCodecID::AV_CODEC_ID_VP9,
-        };
-        let context = Context::new(codec, extradata, |context| {
+        let context = Context::new(codec.id(), extradata, |context| {
             context.thread_count = threads.clamp(1, MAX_THREADS).cast_signed();
             context.max_pixels = limits.max_pixels.into();
         })?;
@@ -82,12 +97,7 @@ impl VideoDecoder {
     /// `error`, or that the pictures are over the limits: H.264's decoder
     /// only says such data is broken.
     fn refused(&self, error: Error) -> Error {
-        let (width, height) = self.context.picture_size();
-        let (width, height) = (width.unsigned_abs(), height.unsigned_abs());
-        let pixels = u64::from(width.next_multiple_of(64)).saturating_mul(height.into());
-        let large =
-            width.max(height) > self.limits.max_side || pixels > u64::from(self.limits.max_pixels);
-        if error == Error::InvalidData && large {
+        if error == Error::InvalidData && self.limits.are_passed_by(&self.context) {
             Error::Unsupported
         } else {
             error
@@ -106,7 +116,7 @@ impl VideoDecoder {
     }
 }
 
-fn positive(number: c_int) -> Option<u32> {
+pub(crate) fn positive(number: c_int) -> Option<u32> {
     u32::try_from(number).ok().filter(|number| *number > 0)
 }
 
@@ -165,8 +175,7 @@ impl VideoFrame {
 
     /// How wide a pixel is, and how high, if the stream says so.
     pub fn pixel_aspect(&self) -> Option<(u32, u32)> {
-        let ratio = self.frame.fields().sample_aspect_ratio;
-        positive(ratio.num).zip(positive(ratio.den))
+        pixel_aspect_of(self.frame.fields())
     }
 
     /// Its packet's.
@@ -195,14 +204,14 @@ impl VideoFrame {
 
     /// What the stream says its colors are.
     pub fn color_space(&self) -> ColorSpace {
-        let fields = self.frame.fields();
-        ColorSpace {
-            primaries: saturated_cast(fields.color_primaries),
-            transfer: saturated_cast(fields.color_trc),
-            matrix: saturated_cast(fields.colorspace),
-            full_range: fields.color_range == ffi::AVColorRange::AVCOL_RANGE_JPEG,
-        }
+        ColorSpace::of(self.frame.fields())
     }
+}
+
+/// How wide a pixel is of a picture, and how high, if its stream says so.
+pub(crate) fn pixel_aspect_of(fields: &ffi::AVFrame) -> Option<(u32, u32)> {
+    let ratio = fields.sample_aspect_ratio;
+    positive(ratio.num).zip(positive(ratio.den))
 }
 
 /// A plane of a picture: a byte for each pixel, or for each two by two of
@@ -245,6 +254,17 @@ pub struct ColorSpace {
     pub matrix: u8,
     /// Whether black is 0 and white 255, not 16 and 235.
     pub full_range: bool,
+}
+
+impl ColorSpace {
+    pub(crate) fn of(fields: &ffi::AVFrame) -> Self {
+        Self {
+            primaries: saturated_cast(fields.color_primaries),
+            transfer: saturated_cast(fields.color_trc),
+            matrix: saturated_cast(fields.colorspace),
+            full_range: fields.color_range == ffi::AVColorRange::AVCOL_RANGE_JPEG,
+        }
+    }
 }
 
 #[cfg(test)]

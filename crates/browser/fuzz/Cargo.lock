@@ -2526,6 +2526,7 @@ name = "media"
 version = "0.0.1"
 dependencies = [
  "base",
+ "gfx",
  "ipc",
  "media_base",
  "media_ffmpeg",
@@ -2544,8 +2545,10 @@ version = "0.0.1"
 dependencies = [
  "base",
  "flate2",
+ "libc",
  "sha2",
  "tar",
+ "windows",
 ]
 
 [[package]]
@@ -5213,6 +5216,7 @@ dependencies = [
  "crossbeam-channel",
  "gfx",
  "ipc",
+ "media_ffmpeg",
  "pollster",
  "protocol",
  "rustix",

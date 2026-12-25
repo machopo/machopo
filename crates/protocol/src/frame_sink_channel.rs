@@ -3,6 +3,8 @@
 //! each sink there; here one channel for the process, as between any two
 //! processes): its local roots' messages to their sinks go straight to the
 //! GPU process, and what Viz tells their clients comes back the same way.
+//! What the renderer has the GPU process decode goes by it too, and what the
+//! decoders there say ([`crate::video_decoder`]).
 //! The browser makes it (`Link::direct_channel`) as the renderer starts,
 //! and the regions the renderer draws its tiles into: the renderer has each
 //! to write, and the GPU process only to read. Neither of the two sends the
@@ -49,8 +51,10 @@ use ipc::platform::Channel;
 use serde::{Deserialize, Serialize};
 
 use crate::MaxWireLen;
+use crate::bounded::const_max;
 use crate::control_channel::{ChannelLink, SendError, send_over, to_browser, told};
 use crate::gpu_channel::ToClient;
+use crate::video_decoder::{FromVideoDecoder, ToVideoDecoder};
 use crate::viz::{
     BeginFrameArgs, FrameSinkId, MAX_SHARED_IMAGE_BYTES, MAX_VIDEO_IMAGE_BYTES, ToSink,
 };
@@ -64,8 +68,11 @@ pub mod to_gpu {
     /// renderer sent its sinks: its local roots gone up to that epoch
     /// send nothing more, and their sinks are let go.
     pub const ACK_RETIRED: u32 = 1;
+    /// [`crate::video_decoder::ToVideoDecoder`]: what the renderer has one of
+    /// its decoders there do.
+    pub const VIDEO_DECODER: u32 = 2;
     /// How many there are.
-    pub const COUNT: u32 = 2;
+    pub const COUNT: u32 = 3;
 }
 
 /// The destinations at a renderer's end: what the GPU process's messages
@@ -77,8 +84,10 @@ pub mod to_renderer {
     /// numbered [`crate::viz::SinkGrant`]s) the GPU process has given Viz,
     /// before whatever the renderer sends after it reads this.
     pub const GRANTED: u32 = 1;
+    /// [`crate::video_decoder::FromVideoDecoder`]: what a decoder there says.
+    pub const VIDEO_DECODER: u32 = 2;
     /// How many there are.
-    pub const COUNT: u32 = 2;
+    pub const COUNT: u32 = 3;
 }
 
 /// The most bytes of shared memory a renderer's tiles are drawn into for
@@ -126,9 +135,11 @@ const _: () = assert!(
 const MAX_WAITING_FOR_RENDERER: usize = 1 << 16;
 
 /// As long as the GPU process's messages to a renderer are, but those that
-/// name its videos: a `BeginFrame`, the longest of the rest.
-const TO_RENDERER_LEN: usize =
-    FrameSinkId::MAX_WIRE_LEN + u32::MAX_WIRE_LEN + BeginFrameArgs::MAX_WIRE_LEN;
+/// name its videos: a `BeginFrame`, or that there is a decoded picture.
+const TO_RENDERER_LEN: usize = const_max(
+    FrameSinkId::MAX_WIRE_LEN + u32::MAX_WIRE_LEN + BeginFrameArgs::MAX_WIRE_LEN,
+    FromVideoDecoder::MAX_WIRE_LEN,
+);
 
 /// The most of those that name its videos, a frame's each, that wait beside
 /// the rest were each to name as many as there may be: ten seconds of them
@@ -341,6 +352,29 @@ impl<P: Platform> VizChannel<P> {
 
     fn send(&self, msg: Waiting) -> Result<(), SendError> {
         self.state().send(msg)
+    }
+
+    /// The number of the channel if it is open: there is a GPU process at its
+    /// other end, which may have decoders for this one.
+    pub fn open_channel(&self) -> Option<u64> {
+        let state = self.state();
+        matches!(state.way, Way::Open(_)).then_some(state.channel)
+    }
+
+    /// Sends a decoder of this process's, in the GPU process at the other end
+    /// of channel `channel`, what it is to do. That goes at once: nothing that
+    /// waits here has to come before it. Fails once that channel is over: its
+    /// decoders went with it.
+    pub fn send_video_decoder(&self, channel: u64, msg: &ToVideoDecoder) -> Result<(), SendError> {
+        let link = {
+            let state = self.state();
+            match &state.way {
+                Way::Open(link) if state.channel == channel => link.clone(),
+                _ => return Err(SendError::Gone),
+            }
+        };
+        // Not while the lock is held: a packet may be megabytes to copy.
+        told::<ToVideoDecoder>(link.send(to_gpu::VIDEO_DECODER, msg), to_gpu::VIDEO_DECODER)
     }
 
     /// A region of the channel's to draw `len` bytes of pixels in, for a
@@ -572,7 +606,8 @@ mod tests {
     use ipc::local::{self, Local};
 
     use super::*;
-    use crate::viz::{CompositorFrameSinkMsg, FrameSinkId};
+    use crate::video_decoder::VideoDecoderMsg;
+    use crate::viz::{CompositorFrameSinkMsg, FrameSinkId, VideoDecoderId};
 
     /// Longer than anything here takes on a machine as busy as it gets.
     pub(super) const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -587,6 +622,7 @@ mod tests {
     enum Read {
         Sink(bool),
         AckRetired(u64),
+        VideoDecoder(VideoDecoderId),
     }
 
     struct GpuEnd(mpsc::Sender<Read>);
@@ -599,6 +635,9 @@ mod tests {
                     _ => return Err(BadMessage::Rejected),
                 },
                 to_gpu::ACK_RETIRED => Read::AckRetired(message.decode()?),
+                to_gpu::VIDEO_DECODER => {
+                    Read::VideoDecoder(message.decode::<ToVideoDecoder>()?.decoder)
+                }
                 _ => return Err(BadMessage::Rejected),
             };
             drop(self.0.send(read));
@@ -751,6 +790,45 @@ mod tests {
         assert_eq!(next(&read), Read::AckRetired(1));
         assert_eq!(next(&read), Read::Sink(false));
         assert_eq!(next(&read), Read::AckRetired(2));
+    }
+
+    #[test]
+    fn a_decoder_belongs_to_the_channel_that_it_was_made_by() {
+        let (viz, link, read, _browser) = channel();
+        let to = |channel, decoder| {
+            let msg = ToVideoDecoder {
+                decoder: VideoDecoderId(decoder),
+                msg: VideoDecoderMsg::Finish,
+            };
+            viz.send_video_decoder(channel, &msg)
+        };
+        assert_eq!(viz.open_channel(), None);
+        assert_eq!(to(0, 1), Err(SendError::Gone), "none has come");
+        let first = viz.connect(link, 0);
+        assert_eq!(viz.open_channel(), Some(first));
+        // Grants are the sinks' to wait for.
+        viz.grants_up_to(1);
+        viz.send_sink(sink(true)).unwrap();
+        to(first, 2).unwrap();
+        assert_eq!(viz.waiting(), 1);
+        viz.granted(first, 1);
+        assert_eq!(next(&read), Read::VideoDecoder(VideoDecoderId(2)));
+        assert_eq!(next(&read), Read::Sink(true));
+        // The decoders went with the GPU process.
+        viz.gone(first);
+        assert_eq!(viz.open_channel(), None);
+        assert_eq!(to(first, 3), Err(SendError::Gone));
+        let (link, read_again, _browser_again) = ends();
+        let second = viz.connect(link, 0);
+        assert_eq!(viz.open_channel(), Some(second));
+        assert_eq!(to(first, 4), Err(SendError::Gone));
+        to(second, 5).unwrap();
+        assert_eq!(next(&read_again), Read::VideoDecoder(VideoDecoderId(5)));
+        // The browser's process decodes nothing by a driver.
+        let (link, _read, _browser) = browser_ends();
+        viz.via_browser(link);
+        assert_eq!(viz.open_channel(), None);
+        assert_eq!(to(second, 6), Err(SendError::Gone));
     }
 
     /// What stands in for the browser's end of the renderer's channel to

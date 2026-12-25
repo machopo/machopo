@@ -1,0 +1,590 @@
+//! The decoders that this renderer process has in the GPU process for its
+//! videos (Chromium's `media::MojoVideoDecoder`, and the
+//! `GpuVideoAcceleratorFactories` that makes them): whoever plays a video sends
+//! one the packets, still compressed, and asks it for the pictures. Those stay
+//! on the GPU, for Viz to draw, and are known here by their names there.
+//!
+//! One can end at any time: no hardware may take such a video after all, a
+//! driver may fail, or never come back from a call, or the GPU process may go.
+//! It is [`Lost`] then, and whoever plays the video decodes it by itself.
+//!
+//! What the decoders say comes on the renderer's IO thread, whatever its other
+//! threads do. None of this waits for the GPU process: whoever asks is told what
+//! there is, and woken once there is more.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use base::SequenceNumber;
+use gfx::Size;
+use ipc::endpoint::Platform;
+use protocol::BoundedBigBuffer;
+use protocol::control_channel::SendError;
+use protocol::frame_sink_channel::VizChannel;
+use protocol::video_decoder::{
+    DecodedPictureInfo, FromVideoDecoder, MAX_BYTES_ON_THE_WAY, MAX_PACKET_BYTES,
+    MAX_PACKETS_ON_THE_WAY, MAX_PICTURES_HELD, ToVideoDecoder, VideoDecoderClientMsg,
+    VideoDecoderConfig, VideoDecoderMsg, is_for_gpu,
+};
+use protocol::viz::{DecodedPictureId, VideoDecoderId};
+
+/// How often it is seen to that the decoders answer.
+const LOOK_EVERY: Duration = Duration::from_secs(1);
+
+/// How many times in a row one may be found not to have answered: ten seconds.
+/// Windows takes a GPU that hangs away from everyone after about two and a
+/// half, and then the decoder says that it is lost. So this is for a driver that
+/// never comes back from a call, and to be sure: whatever the computer has to do
+/// besides, a picture doesn't take as long.
+///
+/// They are counted, not timed: while the computer sleeps, or the process is
+/// stopped, no one looks, and what came meanwhile is read before the next time.
+const MOST_SILENT_LOOKS: u32 = 10;
+
+/// Has whoever asks a decoder ask it again, soon. It only makes a note of that,
+/// so that it can be called on any thread, and too often does no harm.
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+/// What became of a packet.
+#[must_use = "it may have to be sent again"]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sent {
+    Taken,
+    /// It wasn't taken, and is to be sent again once the decoder wakes who asks:
+    /// there is no room for it yet, or, after a
+    /// [`finish`](GpuVideoDecoder::finish), none till a
+    /// [`reset`](GpuVideoDecoder::reset). One that
+    /// [needs a packet](Received::NeedsPacket) takes it.
+    Full,
+}
+
+/// What a decoder answers who asks for a picture.
+pub enum Received {
+    Picture(GpuPicture),
+    /// There is none without another packet.
+    NeedsPacket,
+    /// There may soon be one without another packet, though it may take more of
+    /// them.
+    Working,
+}
+
+/// A decoder gives no more pictures, though that may say nothing of the video:
+/// another decoder may take over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lost;
+
+/// A picture on the GPU.
+pub struct GpuPicture {
+    /// When it is shown, as its packet said.
+    pub time: Duration,
+    pub info: DecodedPictureInfo,
+    pub held: HeldPicture,
+}
+
+/// The way to the decoders: a renderer process's to Viz ([`VizChannel`]), or a
+/// test's.
+pub trait DecoderChannel: Send + Sync {
+    /// The number of the channel that is open, if there is one.
+    fn open_channel(&self) -> Option<u64>;
+    /// Sends `msg` by channel `channel`: fails once that is over, though another
+    /// may have come.
+    fn send(&self, channel: u64, msg: &ToVideoDecoder) -> Result<(), SendError>;
+}
+
+impl<P: Platform> DecoderChannel for VizChannel<P> {
+    fn open_channel(&self) -> Option<u64> {
+        VizChannel::open_channel(self)
+    }
+
+    fn send(&self, channel: u64, msg: &ToVideoDecoder) -> Result<(), SendError> {
+        self.send_video_decoder(channel, msg)
+    }
+}
+
+/// The decoders of the process: it makes them, and tells each what is said to
+/// it.
+// Shared by those that play videos, the pictures that are out, the IO thread,
+// and the thread that sees to it that the decoders answer.
+#[derive(Clone)]
+pub struct GpuVideoDecoders(Arc<InProcess>);
+
+struct InProcess {
+    channel: Box<dyn DecoderChannel>,
+    look_every: Duration,
+    // Nothing is done while it is held, and no decoder's state is locked.
+    state: Mutex<ProcessState>,
+}
+
+#[derive(Default)]
+struct ProcessState {
+    // Never used again: a picture's decoder may be long gone.
+    numbers: SequenceNumber<u64>,
+    /// Those that someone has.
+    decoders: HashMap<VideoDecoderId, Arc<Decoder>>,
+    watch: Watch,
+}
+
+/// Whether a thread sees to it that the decoders answer. It ends by itself, so
+/// that none wakes the computer for videos that are paused.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Watch {
+    #[default]
+    None,
+    /// One does, and no decoder has had to answer since it last looked.
+    Idle,
+    Needed,
+}
+
+impl GpuVideoDecoders {
+    pub fn new(channel: impl DecoderChannel + 'static) -> Self {
+        Self::looking_every(LOOK_EVERY, channel)
+    }
+
+    fn looking_every(look_every: Duration, channel: impl DecoderChannel + 'static) -> Self {
+        Self(Arc::new(InProcess {
+            channel: Box::new(channel),
+            look_every,
+            state: Mutex::default(),
+        }))
+    }
+
+    /// One for a track of H.264, of pictures of `size`, for which the file has
+    /// `extra_data` before the first packet, if there is one to try. Whether it
+    /// can do it turns out later: it is [`Lost`] then. `wake` is called
+    /// whenever it has another answer than before.
+    pub fn create(&self, size: Size, extra_data: &[u8], wake: Wake) -> Option<GpuVideoDecoder> {
+        let Self(all) = self;
+        if !is_for_gpu(size) {
+            return None;
+        }
+        let extra_data = BoundedBigBuffer::try_copy_from_slice(extra_data).ok()?;
+        let channel = all.channel.open_channel()?;
+        let decoder = {
+            let mut state = all.state();
+            let id = VideoDecoderId(state.numbers.get_next());
+            let decoder = Arc::new(Decoder {
+                id,
+                channel,
+                all: Arc::clone(all),
+                wake,
+                state: Mutex::default(),
+            });
+            state.decoders.insert(id, Arc::clone(&decoder));
+            GpuVideoDecoder(decoder)
+        };
+        let config = VideoDecoderConfig { extra_data, size };
+        decoder.0.tell(VideoDecoderMsg::Create(config));
+        let is_over = decoder.0.state().is_over;
+        (!is_over).then_some(decoder)
+    }
+
+    /// What the GPU process at the other end of channel `channel` says of a
+    /// decoder.
+    pub fn received(&self, channel: u64, msg: FromVideoDecoder) {
+        let Self(all) = self;
+        let FromVideoDecoder { decoder: id, msg } = msg;
+        let decoder = all.state().decoders.get(&id).cloned();
+        match (decoder, msg) {
+            (Some(decoder), msg) => decoder.received(msg),
+            // No one has it any more, which it had yet to hear.
+            (None, VideoDecoderClientMsg::Picture { picture, .. }) => {
+                all.release(channel, id, picture);
+            }
+            (None, _) => {}
+        }
+    }
+
+    /// Channel `channel` is over, and the decoders at its other end with it.
+    pub fn gone(&self, channel: u64) {
+        for decoder in self.0.decoders() {
+            if decoder.channel == channel {
+                decoder.gone();
+            }
+        }
+    }
+}
+
+impl InProcess {
+    fn state(&self) -> MutexGuard<'_, ProcessState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn decoders(&self) -> Vec<Arc<Decoder>> {
+        self.state().decoders.values().cloned().collect()
+    }
+
+    /// The decoder `id`, at the other end of channel `channel`, has the texture
+    /// of `picture` again once Viz draws it no more.
+    fn release(&self, channel: u64, id: VideoDecoderId, picture: u64) {
+        let msg = ToVideoDecoder {
+            decoder: id,
+            msg: VideoDecoderMsg::Release { picture },
+        };
+        if let Err(error) = self.channel.send(channel, &msg) {
+            tracing::trace!(?error, "a picture outlived the GPU process that it is in");
+        }
+    }
+
+    /// It is a decoder's turn to answer, from now on: it is seen to that it
+    /// does.
+    fn watch(self: &Arc<Self>) {
+        let before = std::mem::replace(&mut self.state().watch, Watch::Needed);
+        if before != Watch::None {
+            return;
+        }
+        let all = Arc::clone(self);
+        let watch = move || {
+            while all.look() {
+                std::thread::sleep(all.look_every);
+            }
+        };
+        let thread = std::thread::Builder::new().name("DecoderWatch".into());
+        if let Err(error) = thread.spawn(watch) {
+            tracing::warn!(%error, "no one sees to it that the videos' decoders answer");
+            self.state().watch = Watch::None;
+        }
+    }
+
+    /// Looks at each decoder once. False once none had to answer since the last
+    /// time.
+    fn look(&self) -> bool {
+        {
+            let mut state = self.state();
+            if state.watch == Watch::Idle {
+                state.watch = Watch::None;
+                return false;
+            }
+            state.watch = Watch::Idle;
+        }
+        for decoder in self.decoders() {
+            if decoder.look() {
+                self.state().watch = Watch::Needed;
+            }
+        }
+        true
+    }
+}
+
+/// A video's decoder, of the one that plays it, who sends it the packets, and
+/// asks it for pictures until it has none.
+///
+/// Its pictures may be kept for as long as it takes, on any thread, and after it
+/// is dropped; but while [`MAX_PICTURES_HELD`] of them are, it gives no other.
+pub struct GpuVideoDecoder(Arc<Decoder>);
+
+impl GpuVideoDecoder {
+    /// Takes the next packet, in the order that they are decoded in, whose
+    /// picture is shown at `time`, if at all. The first is a key.
+    pub fn send(&mut self, packet: &[u8], time: Option<Duration>) -> Result<Sent, Lost> {
+        let Self(decoder) = self;
+        {
+            let state = decoder.state();
+            if state.is_over {
+                return Err(Lost);
+            }
+            // There is never room for one that is too long.
+            if packet.len() <= MAX_PACKET_BYTES && !state.has_room_for(packet.len()) {
+                return Ok(Sent::Full);
+            }
+        }
+        match BoundedBigBuffer::try_copy_from_slice(packet) {
+            Ok(data) => {
+                decoder.change(|state| state.on_the_way.push_back(packet.len()));
+                decoder.tell(VideoDecoderMsg::Decode { time, data });
+            }
+            Err(error) => {
+                tracing::info!(decoder = ?decoder.id, %error, "a packet isn't for the GPU process");
+                decoder.lose();
+            }
+        }
+        if decoder.state().is_over {
+            return Err(Lost);
+        }
+        Ok(Sent::Taken)
+    }
+
+    /// The next picture, in the order that they are shown in. There is none of a
+    /// packet that has no time.
+    pub fn receive(&mut self) -> Result<Received, Lost> {
+        let Self(decoder) = self;
+        let mut state = decoder.state();
+        if let Some(Told {
+            picture,
+            time,
+            info,
+        }) = state.told.pop_front()
+        {
+            let held = HeldPicture {
+                decoder: Arc::clone(decoder),
+                number: picture,
+            };
+            return Ok(Received::Picture(GpuPicture { time, info, held }));
+        }
+        if state.is_over {
+            return Err(Lost);
+        }
+        Ok(if state.is_at_work() {
+            Received::Working
+        } else {
+            Received::NeedsPacket
+        })
+    }
+
+    /// There are no more packets: it gives the pictures that it has left, and
+    /// says [`NeedsPacket`](Received::NeedsPacket) after the last. It takes no
+    /// packet until a [`reset`](Self::reset).
+    pub fn finish(&mut self) {
+        let Self(decoder) = self;
+        if decoder.state().end == End::NotYet {
+            decoder.change(|state| state.end = End::Said);
+            decoder.tell(VideoDecoderMsg::Finish);
+        }
+    }
+
+    /// What it was sent is forgotten: the next packet is from elsewhere, and a
+    /// key.
+    pub fn reset(&mut self) {
+        let Self(decoder) = self;
+        let told = decoder.change(|state| {
+            // One a seek: never near the end of a `u64`.
+            state.epoch = state.epoch.saturating_add(1);
+            state.end = End::NotYet;
+            state.take_told()
+        });
+        decoder.tell(VideoDecoderMsg::Reset);
+        decoder.release_all(told);
+    }
+}
+
+impl Drop for GpuVideoDecoder {
+    fn drop(&mut self) {
+        let Self(decoder) = self;
+        decoder.all.state().decoders.remove(&decoder.id);
+        let told = decoder.change(|state| {
+            state.is_over = true;
+            state.take_told()
+        });
+        decoder.tell(VideoDecoderMsg::Close);
+        decoder.release_all(told);
+    }
+}
+
+/// What the picture of a decoder is its client's by: dropped, it is the
+/// decoder's again. If it is made an image, that is once Viz is told that the
+/// image has gone (`SharedImages::create_decoded` holds this till then).
+pub struct HeldPicture {
+    decoder: Arc<Decoder>,
+    number: u64,
+}
+
+impl HeldPicture {
+    /// What it is to be made an image by.
+    pub fn id(&self) -> DecodedPictureId {
+        DecodedPictureId {
+            decoder: self.decoder.id,
+            number: self.number,
+        }
+    }
+}
+
+impl Drop for HeldPicture {
+    fn drop(&mut self) {
+        let Self { decoder, number } = self;
+        decoder.change(|state| state.held = state.held.saturating_sub(1));
+        decoder.all.release(decoder.channel, decoder.id, *number);
+    }
+}
+
+/// A decoder in the GPU process, as the threads here know it.
+struct Decoder {
+    id: VideoDecoderId,
+    /// The channel by which it is told and heard.
+    channel: u64,
+    all: Arc<InProcess>,
+    wake: Wake,
+    // Nothing is done while it is held.
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    /// How long each packet is that it hasn't said it is done with, the oldest
+    /// first.
+    on_the_way: VecDeque<usize>,
+    /// How many times it was reset.
+    epoch: u64,
+    end: End,
+    /// The pictures that it told of which weren't asked for yet.
+    told: VecDeque<Told>,
+    /// How many of its pictures it doesn't have back: those, and the ones that
+    /// were given to who asked.
+    held: usize,
+    /// It can't go on, or no one has it any more.
+    is_over: bool,
+    /// How many times in a row it was found not to have answered.
+    silent_looks: u32,
+}
+
+/// Whether more packets come before the next reset.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum End {
+    #[default]
+    NotYet,
+    /// None do, and it may have pictures left.
+    Said,
+    /// It has none left.
+    Reached,
+}
+
+struct Told {
+    picture: u64,
+    time: Duration,
+    info: DecodedPictureInfo,
+}
+
+impl State {
+    fn has_room_for(&self, len: usize) -> bool {
+        let bytes = self
+            .on_the_way
+            .iter()
+            .fold(len, |bytes, len| bytes.saturating_add(*len));
+        self.end == End::NotYet
+            && self.on_the_way.len() < MAX_PACKETS_ON_THE_WAY
+            && bytes <= MAX_BYTES_ON_THE_WAY
+    }
+
+    /// Whether there may be more to come from it without another packet.
+    fn is_at_work(&self) -> bool {
+        !self.on_the_way.is_empty() || self.end == End::Said
+    }
+
+    /// Whether it is its turn: nothing here keeps it from saying something.
+    fn has_to_answer(&self) -> bool {
+        self.is_at_work() && self.held < MAX_PICTURES_HELD && !self.is_over
+    }
+
+    fn take_told(&mut self) -> VecDeque<Told> {
+        self.held = self.held.saturating_sub(self.told.len());
+        std::mem::take(&mut self.told)
+    }
+}
+
+impl Decoder {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Does `change`, after which it may be its turn, which is counted from
+    /// then.
+    fn change<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
+        let mut state = self.state();
+        let had_to_answer = state.has_to_answer();
+        let changed = change(&mut state);
+        let is_its_turn = !had_to_answer && state.has_to_answer();
+        if is_its_turn {
+            state.silent_looks = 0;
+        }
+        drop(state);
+        if is_its_turn {
+            self.all.watch();
+        }
+        changed
+    }
+
+    /// Sends it `msg`: it is lost if the GPU process has gone.
+    fn tell(&self, msg: VideoDecoderMsg) {
+        let msg = ToVideoDecoder {
+            decoder: self.id,
+            msg,
+        };
+        if let Err(error) = self.all.channel.send(self.channel, &msg) {
+            tracing::debug!(decoder = ?self.id, ?error, "a video's decoder went with its process");
+            self.lose();
+        }
+    }
+
+    /// It is of no use any more, but for the pictures that it told of.
+    fn lose(&self) {
+        self.change(|state| state.is_over = true);
+    }
+
+    fn release_all(&self, told: VecDeque<Told>) {
+        for Told { picture, .. } in told {
+            self.all.release(self.channel, self.id, picture);
+        }
+    }
+
+    fn received(&self, msg: VideoDecoderClientMsg) {
+        let of_no_use = self.change(|state| {
+            state.silent_looks = 0;
+            match msg {
+                VideoDecoderClientMsg::Taken { packets } => {
+                    let packets = usize::try_from(packets).unwrap_or(usize::MAX);
+                    let taken = packets.min(state.on_the_way.len());
+                    state.on_the_way.drain(..taken);
+                }
+                VideoDecoderClientMsg::Picture {
+                    epoch,
+                    picture,
+                    time,
+                    info,
+                } => {
+                    if state.is_over || epoch != state.epoch {
+                        return Some(picture);
+                    }
+                    state.held = state.held.saturating_add(1);
+                    state.told.push_back(Told {
+                        picture,
+                        time,
+                        info,
+                    });
+                }
+                VideoDecoderClientMsg::Finished { epoch } => {
+                    if epoch == state.epoch && state.end == End::Said {
+                        state.end = End::Reached;
+                    }
+                }
+                VideoDecoderClientMsg::Lost => {
+                    tracing::info!(decoder = ?self.id, "a video isn't decoded by the GPU process");
+                    state.is_over = true;
+                }
+            }
+            None
+        });
+        if let Some(picture) = of_no_use {
+            self.all.release(self.channel, self.id, picture);
+        }
+        (self.wake)();
+    }
+
+    /// The GPU process has gone, and its pictures with it.
+    fn gone(&self) {
+        self.change(|state| {
+            state.is_over = true;
+            state.take_told();
+        });
+        (self.wake)();
+    }
+
+    /// Sees whether it has to answer. It isn't waited for any more if it had to
+    /// each time for too long.
+    fn look(&self) -> bool {
+        let mut state = self.state();
+        if !state.has_to_answer() {
+            return false;
+        }
+        state.silent_looks = state.silent_looks.saturating_add(1);
+        if state.silent_looks <= MOST_SILENT_LOOKS {
+            return true;
+        }
+        state.is_over = true;
+        drop(state);
+        tracing::warn!(decoder = ?self.id, "a video's decoder in the GPU process doesn't answer");
+        (self.wake)();
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -9,9 +9,11 @@ with this computer's GPU, for a display of 60 refreshes a second: `shell`'s
 ignored test `videos::bench_video`, of the `perf` profile, all in one
 process, once for each case. The page is still or scrolls; nothing
 stops, or its main thread or its compositor thread does for three seconds.
-Of a video named `gpu` (`1080p60gpu`) the pictures are in textures of the
-player's, as a decoder on the GPU leaves them, four ahead, and nothing is
-copied: they come to be shown the same way, so nothing stops for them.
+The pictures of a video named `gpu` (`1080p60gpu`) come as a decoder on the
+GPU gives them: the player sends packets to one on Viz's side, which leaves
+the pictures in textures there, four ahead, and nothing is copied. Each is
+the same gray whatever is in the packet, so what it takes to decode isn't
+measured. They come to be shown the same way, so nothing stops for them.
 
 The report (`target/bench/video/video.md`, and `video.json`) has the
 pictures nobody saw, those a refresh or more late, and the CPU time of the

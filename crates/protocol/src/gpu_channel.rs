@@ -121,6 +121,10 @@ pub struct GpuInit {
     /// browser has (macOS's display link is the window's view's).
     /// Otherwise Viz ticks itself, at 60 Hz.
     pub forwarded_vsync: bool,
+    /// Whether the renderers may have its GPU decode their videos
+    /// ([`crate::video_decoder`]; Chromium's `GpuPreferences`'
+    /// `disable_accelerated_video_decode`, the other way round).
+    pub decodes_videos: bool,
 }
 
 /// Browser -> GPU process ([`to_gpu::VSYNC`]): the browser's display

@@ -12,9 +12,11 @@
 | `CompositorMsg` | Browser/Viz -> Compositor | 5 | 2 | 1 |
 | `RendererHostMsg` | Renderer -> Browser | 101 | 67 | 18 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 8 | 4 | 0 |
-| `VizHostMsg` | Viz -> Browser | 9 | 4 | 0 |
+| `VizHostMsg` | Viz -> Browser | 10 | 4 | 0 |
 | `ToGpu` | Browser -> GPU process | 8 | 2 | 0 |
 | `FromBrowser` | Browser -> Renderer (Viz's way) | 3 | 1 | 0 |
+| `VideoDecoderMsg` | Renderer -> GPU process (video) | 6 | 2 | 0 |
+| `VideoDecoderClientMsg` | GPU process -> Renderer (video) | 4 | 0 | 0 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 11 | 8 | 0 |
 | `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 11 | 0 |
 | `AudioHostRequest` | Renderer -> Browser (audio) | 7 | 3 | 0 |
@@ -270,6 +272,7 @@
 | `GpuInfo` | `bounded(5KiB)` | — | none | gpu-process |
 | `CaLayerParams` | `fixed` | — | — | — |
 | `NeedsVSync` | `fixed` | — | — | — |
+| `DecodesVideos` | `fixed` | — | — | — |
 
 ## `ToGpu`（Browser -> GPU process）
 
@@ -295,6 +298,30 @@
 | `Channel` | `fixed` | — | — | browser->renderer |
 | `GrantsUpTo` | `fixed` | — | — | — |
 | `ViaBrowser` | `fixed` | — | — | — |
+
+## `VideoDecoderMsg`（Renderer -> GPU process (video)）
+
+定義於 `crates/protocol/src/video_decoder.rs`。
+
+| 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
+| --- | --- | --- | --- | --- |
+| `Create` | `bounded(64KiB)` | none | video-decoder | none |
+| `Decode` | `bounded(16MiB)` | VideoDecoderClientMsg::Taken | video-decoder | none |
+| `Finish` | `fixed` | — | — | — |
+| `Reset` | `fixed` | — | — | — |
+| `Release` | `fixed` | — | — | — |
+| `Close` | `fixed` | — | — | — |
+
+## `VideoDecoderClientMsg`（GPU process -> Renderer (video)）
+
+定義於 `crates/protocol/src/video_decoder.rs`。
+
+| 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
+| --- | --- | --- | --- | --- |
+| `Taken` | `fixed` | — | — | — |
+| `Picture` | `fixed` | — | — | — |
+| `Finished` | `fixed` | — | — | — |
+| `Lost` | `fixed` | — | — | — |
 
 ## `IdbHostRequest`（Renderer -> Browser (IndexedDB)）
 

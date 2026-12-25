@@ -22,6 +22,7 @@
 //! compositor's names them. One its decoder has put on the GPU already goes
 //! by its name there, with no pixels ([`SharedImages::create_decoded`]).
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -269,11 +270,17 @@ impl SharedImages {
     /// alone. Nothing is copied: the decoder has its textures again once the
     /// image is let go and drawn no more. Their bytes are its to count; the
     /// image is one of `memory`'s all the same, as it is one of Viz's.
+    ///
+    /// `held` is what the picture is the video's by, and gives it back to the
+    /// decoder as it is dropped: once Viz is told that the image is let go.
+    /// Before that, the decoder might hear of it first, by a way of its own, and
+    /// have the picture again while Viz has yet to make the image.
     pub fn create_decoded(
         self: &Arc<Self>,
         memory: &Arc<VideoMemory>,
         picture: DecodedPictureId,
         color_space: YuvColorSpace,
+        held: impl Send + Sync + 'static,
     ) -> Result<ClientSharedImage, NoVideoImage> {
         let charge = memory.take(0).ok_or(NoVideoImage::NoMemory)?;
         let mailbox = Mailbox(self.mailboxes.get_next());
@@ -282,7 +289,7 @@ impl SharedImages {
             picture,
             color_space,
         });
-        Ok(self.made(mailbox, Some(charge)))
+        Ok(self.made(mailbox, Some(charge), Some(Box::new(held))))
     }
 
     fn create_in(
@@ -317,15 +324,21 @@ impl SharedImages {
             format,
             pixels,
         });
-        self.made(mailbox, charge)
+        self.made(mailbox, charge, None)
     }
 
     /// The image Viz was told of as `mailbox`.
-    fn made(self: &Arc<Self>, mailbox: Mailbox, charge: Option<VideoCharge>) -> ClientSharedImage {
+    fn made(
+        self: &Arc<Self>,
+        mailbox: Mailbox,
+        charge: Option<VideoCharge>,
+        held: Option<Box<dyn Any + Send + Sync>>,
+    ) -> ClientSharedImage {
         ClientSharedImage(Arc::new(Owned {
             mailbox,
             images: self.clone(),
             _charge: charge,
+            _held: held,
         }))
     }
 
@@ -353,9 +366,12 @@ pub struct ClientSharedImage(Arc<Owned>);
 struct Owned {
     mailbox: Mailbox,
     images: Arc<SharedImages>,
-    /// Given back after Viz is told (`Drop::drop` comes before the fields):
-    /// what takes its place comes to Viz after it has gone.
+    // Both are given back after Viz is told (`Drop::drop` comes before the
+    // fields).
+    /// What takes its place comes to Viz after it has gone.
     _charge: Option<VideoCharge>,
+    /// What a decoder's picture is held by.
+    _held: Option<Box<dyn Any + Send + Sync>>,
 }
 
 /// Why a video's picture isn't a shared image.
@@ -785,7 +801,8 @@ mod tests {
 
     /// A picture a decoder left on the GPU goes to Viz by its name there,
     /// with no pixels and no buffer for any, as an image numbered among the
-    /// rest; it is one of so many of the process's videos', of no bytes.
+    /// rest; it is one of so many of the process's videos', of no bytes. What
+    /// it is held by goes last: once Viz is told that the image is gone.
     #[test]
     fn a_decoders_picture_goes_by_its_name() {
         use protocol::viz::VideoDecoderId;
@@ -799,10 +816,22 @@ mod tests {
             let used = memory.used();
             (used.bytes, used.images)
         };
+        /// Notes how much Viz has been told as it is dropped.
+        struct Held(Sent, Arc<Mutex<Option<usize>>>);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                let told = self.0.lock().unwrap().len();
+                *self.1.lock().unwrap() = Some(told);
+            }
+        }
+        let told_as_it_went = Arc::new(Mutex::new(None));
+        let held = || Held(sent.clone(), told_as_it_went.clone());
+
         let copied = video(&images, &memory, FIVE_BY_THREE, ROWS).unwrap();
         assert_eq!(used(), (27, 1), "all the bytes there are");
         sent.lock().unwrap().clear();
-        let made = images.create_decoded(&memory, picture(9), HD).unwrap();
+        let made = images.create_decoded(&memory, picture(9), HD, held());
+        let made = made.unwrap();
         assert_ne!(made.mailbox(), copied.mailbox());
         assert!(matches!(
             sent.lock().unwrap()[..],
@@ -810,15 +839,19 @@ mod tests {
                 if mailbox == made.mailbox() && named == picture(9)
         ));
         assert_eq!(used(), (27, 2));
-        let none = images.create_decoded(&memory, picture(10), HD).err();
-        assert_eq!(none, Some(NoVideoImage::NoMemory));
+        assert_eq!(*told_as_it_went.lock().unwrap(), None, "held still");
+        let none = images.create_decoded(&memory, picture(10), HD, held());
+        assert_eq!(none.err(), Some(NoVideoImage::NoMemory));
         assert_eq!(sent.lock().unwrap().len(), 1, "nothing said of it");
+        assert_eq!(told_as_it_went.lock().unwrap().take(), Some(1));
 
         let mailbox = made.mailbox();
         let shown = made.clone();
         drop(made);
         assert_eq!(sent.lock().unwrap().len(), 1, "held still");
+        assert_eq!(*told_as_it_went.lock().unwrap(), None);
         drop(shown);
+        assert_eq!(*told_as_it_went.lock().unwrap(), Some(2));
         assert!(matches!(
             sent.lock().unwrap()[..],
             [_, CompositorFrameSinkMsg::DestroySharedImage { mailbox: gone }] if gone == mailbox

@@ -25,6 +25,8 @@
 
 mod audio;
 mod context;
+#[cfg(windows)]
+mod d3d12;
 mod error;
 mod ffi;
 mod frame;
@@ -32,5 +34,7 @@ mod memory;
 mod video;
 
 pub use audio::{AudioCodec, AudioDecoder, AudioFrame};
+#[cfg(windows)]
+pub use d3d12::{D3d12VideoDecoder, D3d12VideoFrame, IsForGpu, UnfinishedVideoFrame, VisibleRect};
 pub use error::Error;
 pub use video::{ColorSpace, VideoCodec, VideoDecoder, VideoFrame, VideoLimits, VideoPlane};

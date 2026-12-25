@@ -906,7 +906,11 @@ impl GpuSharedImages {
     }
 
     fn set_gpu(&self, gpu: Option<Arc<GpuContext>>) {
+        let is_lost = gpu.is_none();
         *self.gpu.write().unwrap_or_else(|e| e.into_inner()) = gpu;
+        if is_lost {
+            self.decoded.lose_device();
+        }
     }
 
     pub(crate) fn gpu(&self) -> Option<Arc<GpuContext>> {
@@ -3784,7 +3788,7 @@ mod shader_tests {
 }
 
 #[cfg(test)]
-mod drawing_tests {
+pub(crate) mod drawing_tests {
     //! Drawing on the process's adapter: a GPU where there is one, the CPU
     //! adapter with `MACHOPO_GPU_ADAPTER=cpu`. A pixel that blends or samples
     //! between texels may be 1 off from another adapter's (each rounds its
@@ -3800,7 +3804,7 @@ mod drawing_tests {
 
     mod video;
 
-    const SINK: FrameSinkId = FrameSinkId {
+    pub(crate) const SINK: FrameSinkId = FrameSinkId {
         client_id: 1,
         sink_id: 1,
     };
@@ -3809,11 +3813,11 @@ mod drawing_tests {
     /// draw with.
     static GPU: Mutex<()> = Mutex::new(());
 
-    fn gpu() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn gpu() -> std::sync::MutexGuard<'static, ()> {
         GPU.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn frame(size: Size, sqs: SharedQuadState, quads: Vec<DrawQuad>) -> CompositorFrame {
+    pub(crate) fn frame(size: Size, sqs: SharedQuadState, quads: Vec<DrawQuad>) -> CompositorFrame {
         let area = RectF::new(0.0, 0.0, size.width as f32, size.height as f32);
         CompositorFrame {
             metadata: CompositorFrameMetadata {
@@ -3908,7 +3912,7 @@ mod drawing_tests {
     }
 
     /// Draws what `display` has and reads it back.
-    fn draw(display: &mut Display<WgpuRenderer>) -> CopyOutputResult {
+    pub(crate) fn draw(display: &mut Display<WgpuRenderer>) -> CopyOutputResult {
         display.request_copy_of_output(CopyOutputRequestId(1));
         assert!(display.draw_and_swap());
         let mut answers = display.take_copy_results();

@@ -376,6 +376,16 @@ fn an_inputs_steps_are_taken() {
             ..Outcome::default()
         }
     );
+    // And whether its GPU decodes videos, which is only kept.
+    let decodes =
+        [true, false, false].map(|on| (to_browser::HOST, encoded(&VizHostMsg::DecodesVideos(on))));
+    assert_eq!(
+        run(&sends(&decodes)),
+        Outcome {
+            taken: 3,
+            ..Outcome::default()
+        }
+    );
     // Bytes that are no message: refused, which ends the GPU process, and
     // Viz with it; what it sends after is no one's.
     let outcome = run(&sends(&[

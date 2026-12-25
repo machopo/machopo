@@ -1241,7 +1241,8 @@ mod tests {
                     | VizHostMsg::GpuFailed(_)
                     | VizHostMsg::GpuInfo(_)
                     | VizHostMsg::CaLayerParams(_)
-                    | VizHostMsg::NeedsVSync(_) => hearing.others.lock().unwrap().clone(),
+                    | VizHostMsg::NeedsVSync(_)
+                    | VizHostMsg::DecodesVideos(_) => hearing.others.lock().unwrap().clone(),
                 };
                 if let Some(listener) = listener {
                     listener(msg);

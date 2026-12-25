@@ -20,9 +20,11 @@ use protocol::frame_sink_channel::{self, FromBrowser, VizChannel};
 use protocol::gpu_channel::ToClient;
 use protocol::message_name::Named;
 use protocol::renderer::{CompositorMsg, RendererMsg, Routed};
+use protocol::video_decoder::FromVideoDecoder;
 use protocol::viz::CompositorFrameSinkSender;
 use serde::{Deserialize, Serialize};
 
+use crate::video_decoder::GpuVideoDecoders;
 use crate::{
     RendererEndpoints, RendererFlags, RendererSender, ScriptEngineFactory, SystemFontSource,
     spawn_renderer_main_thread,
@@ -83,6 +85,7 @@ struct ChildHandler {
     /// The way to Viz in a GPU process, for its channel when it comes and
     /// what the browser says it lets the renderer do.
     viz: VizChannel<Channel>,
+    video_decoders: GpuVideoDecoders,
     /// The channel to the browser, which the way to Viz takes once no GPU
     /// process runs.
     link: control_channel::ChannelLink,
@@ -131,6 +134,7 @@ impl Handler<Channel> for ChildHandler {
                         end,
                         grants,
                         &self.viz,
+                        &self.video_decoders,
                         self.to_compositor.clone(),
                     )
                     .ok_or(BadMessage::Rejected)?;
@@ -188,16 +192,17 @@ impl Handler<Channel> for ChildHandler {
 
 /// Serves the renderer's end of its channel to the GPU process, `end`, on
 /// `io`, its IO thread, from now on: `viz` sends by it, the browser having
-/// told the GPU process `grants` of the process's, and what Viz tells the
-/// renderer's sinks goes to `to_compositor`. The channel's number
-/// ([`VizChannel::connect`]). `None` when `end` isn't one this process was
-/// given. On a platform of their own, a test or a fuzzer is the browser,
-/// the GPU process and the compositor thread around it.
+/// told the GPU process `grants` of the process's, what Viz tells the
+/// renderer's sinks goes to `to_compositor`, and what its decoders there say to
+/// `video_decoders`. The channel's number ([`VizChannel::connect`]). `None` when
+/// `end` isn't one this process was given. On a platform of their own, a test or
+/// a fuzzer is the browser, the GPU process and the compositor thread around it.
 pub fn serve_viz_channel<P: Platform>(
     io: &LoopHandle<P>,
     end: DirectEnd<P>,
     grants: u64,
     viz: &VizChannel<P>,
+    video_decoders: &GpuVideoDecoders,
     to_compositor: CompositorSender,
 ) -> Option<u64> {
     let (link, endpoint) = end.into_endpoint(frame_sink_channel::config(false))?;
@@ -206,6 +211,7 @@ pub fn serve_viz_channel<P: Platform>(
         endpoint,
         FromGpu {
             viz: viz.clone(),
+            video_decoders: video_decoders.clone(),
             channel,
             to_compositor,
         },
@@ -216,9 +222,11 @@ pub fn serve_viz_channel<P: Platform>(
 /// The IO thread's side of the channel to the GPU process: what Viz tells
 /// a sink's client goes to the compositor thread, which finds the local
 /// root whose sink it is, and the GPU process saying how many of the
-/// browser's grants Viz has lets what waits for them go.
+/// browser's grants Viz has lets what waits for them go. What a decoder says
+/// is noted, for whoever plays its video.
 struct FromGpu<P: Platform> {
     viz: VizChannel<P>,
+    video_decoders: GpuVideoDecoders,
     /// Which of the process's channels to Viz it is.
     channel: u64,
     to_compositor: CompositorSender,
@@ -238,6 +246,10 @@ impl<P: Platform> Handler<P> for FromGpu<P> {
             frame_sink_channel::to_renderer::GRANTED => {
                 self.viz.granted(self.channel, message.decode::<u64>()?);
             }
+            frame_sink_channel::to_renderer::VIDEO_DECODER => {
+                self.video_decoders
+                    .received(self.channel, message.decode::<FromVideoDecoder>()?);
+            }
             _ => return Err(BadMessage::Rejected),
         }
         Ok(())
@@ -252,6 +264,8 @@ impl<P: Platform> Handler<P> for FromGpu<P> {
             "the channel to the GPU process is over"
         );
         self.viz.gone(self.channel);
+        // Now that no other is made there.
+        self.video_decoders.gone(self.channel);
     }
 }
 
@@ -322,6 +336,7 @@ pub fn run_child_process(channel: Channel, script_engine: ScriptEngineFactory) -
     crate::render_thread::install_audio_output(&scheduler, BrowserSender::over(link.clone()));
     let (init, first) = mpsc::channel();
     let viz = VizChannel::new();
+    let video_decoders = GpuVideoDecoders::new(viz.clone());
     io_handle.serve(
         endpoint,
         ChildHandler {
@@ -330,6 +345,7 @@ pub fn run_child_process(channel: Channel, script_engine: ScriptEngineFactory) -
             to_compositor,
             io: io_handle.clone(),
             viz: viz.clone(),
+            video_decoders,
             link: link.clone(),
         },
     );

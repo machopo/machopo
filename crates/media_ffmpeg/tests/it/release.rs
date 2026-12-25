@@ -133,7 +133,7 @@ fn unpacked_in_place_of_what_was_there() {
     let folder = temp.path().join("grempreg");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("old"), "").unwrap();
-    prebuilt::unpack(&archive("pthread\nm\natomic\n"), &folder).unwrap();
+    prebuilt::unpack(&archive("pthread\nm\n"), &folder).unwrap();
     assert!(!folder.join("old").exists());
     assert_eq!(
         prebuilt::system_libraries(&folder).unwrap(),

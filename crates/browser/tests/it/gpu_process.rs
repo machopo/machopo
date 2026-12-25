@@ -16,7 +16,7 @@ use gfx::{Color, RectF, Size};
 use ipc::endpoint::{self, Handler, IoLoop, Received};
 use ipc::platform::Channel;
 use protocol::BoundedVec;
-use protocol::gpu_channel::{self, GpuOutput, to_browser};
+use protocol::gpu_channel::{self, GpuInit, GpuOutput, to_browser, to_gpu};
 use protocol::viz::{
     AggregatedHitTestRegion, ChildProcessId, CompositorFrame, CompositorFrameMetadata,
     CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, CompositorFrameSinkSender,
@@ -26,6 +26,8 @@ use protocol::viz::{
     SharedQuadState, ShownVideoFrame, TransferableResource, VideoDecoderId, VideoFrame,
     VideoStreamId, VizHostMsg, VizInit, VizMsg, YuvColorSpace, YuvMatrix, YuvRange,
 };
+
+use viz::test_decoder::{PictureTextures, SoftwareDecoders};
 
 use crate::navigation::TIMEOUT;
 
@@ -61,11 +63,19 @@ fn child() {
         // seconds on macOS, more as the folder grows, past any timeout in
         // the end. The watchdog is tried in machopo's own GPU process.
         Some("viz") => {
-            let exit =
-                viz::run_gpu_process(channel, viz::Watchdog::Off, viz::GpuSandbox::BeforeViz);
+            let sandbox = viz::GpuSandbox::BeforeViz;
+            let exit = viz::run_gpu_process(channel, viz::Watchdog::Off, sandbox, None);
             if let Some(ended) = std::env::var_os(ENDED) {
                 std::fs::write(ended, format!("{exit:?}")).expect("how it ended, written");
             }
+            std::process::exit(if exit == viz::GpuExit::Ended { 0 } else { 3 });
+        }
+        // Viz, and in the place of the GPU's decoders some that are always there.
+        Some("viz that decodes") => {
+            let textures = PictureTextures::ALL.last().expect("this system's");
+            let decoders = Box::new(SoftwareDecoders::new(*textures));
+            let sandbox = viz::GpuSandbox::BeforeViz;
+            let exit = viz::run_gpu_process(channel, viz::Watchdog::Off, sandbox, Some(decoders));
             std::process::exit(if exit == viz::GpuExit::Ended { 0 } else { 3 });
         }
         // Viz, which its sandbox says isn't to draw with the device made.
@@ -74,7 +84,7 @@ fn child() {
                 Box::new(|_| Err("not with this device".to_owned()))
             });
             let sandbox = viz::GpuSandbox::OnceDeviceMade(before);
-            let exit = viz::run_gpu_process(channel, viz::Watchdog::Off, sandbox);
+            let exit = viz::run_gpu_process(channel, viz::Watchdog::Off, sandbox, None);
             std::process::exit(if exit == viz::GpuExit::Ended { 0 } else { 3 });
         }
         // Not Viz: what no Viz sends, and then it stays.
@@ -98,6 +108,22 @@ fn child() {
             let longer = vec![region; MAX_AGGREGATED_HIT_TEST_REGIONS + 1];
             let _ = link.send(to_browser::HOST, &UncheckedHitTest::List(longer));
         }),
+        // Says that it decodes a video if it may, and goes; stays otherwise.
+        Some("decodes") => {
+            let (told, may_decode) = unbounded();
+            let link = serve(channel, HearsWhetherItDecodes(told));
+            let decodes = may_decode.recv().expect("told how to start");
+            for msg in [
+                VizHostMsg::GpuInfo(Default::default()),
+                VizHostMsg::DecodesVideos(decodes),
+            ] {
+                link.send(to_browser::HOST, &msg).expect("the browser");
+            }
+            if decodes {
+                std::process::exit(1);
+            }
+            stay()
+        }
         // Gone as soon as it is told how to start. Not before: on Unix the
         // browser may then find it gone as it tells it, and has started no
         // GPU process at all.
@@ -144,6 +170,25 @@ struct Goes;
 impl Handler<Channel> for Goes {
     fn message(&mut self, _: Received<'_, Channel>) -> Result<(), ipc::core::frame::BadMessage> {
         std::process::exit(0);
+    }
+    fn gone(&mut self, _: ipc::core::channel::Gone) {}
+}
+
+/// Tells whether the first message says that it may decode videos.
+struct HearsWhetherItDecodes(Sender<bool>);
+
+impl Handler<Channel> for HearsWhetherItDecodes {
+    fn message(
+        &mut self,
+        mut message: Received<'_, Channel>,
+    ) -> Result<(), ipc::core::frame::BadMessage> {
+        if message.destination() == to_gpu::INIT {
+            let init = message.decode::<GpuInit>()?;
+            self.0
+                .send(init.decodes_videos)
+                .expect("the process waits for it");
+        }
+        Ok(())
     }
     fn gone(&mut self, _: ipc::core::channel::Gone) {}
 }
@@ -201,10 +246,11 @@ fn launching_ticked(
         vsync,
         fall_back: None,
         presentation: None,
+        decodes_videos: true,
     }
 }
 
-const ROOT: FrameSinkId = FrameSinkId {
+pub(crate) const ROOT: FrameSinkId = FrameSinkId {
     client_id: 0,
     sink_id: 1,
 };
@@ -254,6 +300,7 @@ pub(crate) fn launched_falling_back_to(
             })
         })),
         presentation: None,
+        decodes_videos: true,
     })
 }
 
@@ -290,13 +337,25 @@ pub(crate) fn next<T>(
 
 /// The next frame Viz draws, read back through `host`.
 fn copy(host: &mut GpuHost, from_viz: &Receiver<VizHostMsg>) -> Option<CopyOutputResult> {
+    copy_hearing(host, from_viz, drop)
+}
+
+/// [`copy`], what Viz tells the browser before that `hear`'s.
+pub(crate) fn copy_hearing(
+    host: &mut GpuHost,
+    from_viz: &Receiver<VizHostMsg>,
+    mut hear: impl FnMut(VizHostMsg),
+) -> Option<CopyOutputResult> {
     let (answer, answered) = unbounded();
     host.request_copy_of_output(move |copy| drop(answer.send(copy)));
     let event = next(from_viz, |msg| match msg {
         VizHostMsg::CopyOutputResult(request, copy) => {
             Some(GpuHostEvent::CopyOutputResult(request, copy))
         }
-        _ => None,
+        other => {
+            hear(other);
+            None
+        }
     });
     assert_eq!(host.on_event(event), GpuHostOutcome::Nothing);
     answered.try_recv().expect("the copy is answered")
@@ -304,7 +363,7 @@ fn copy(host: &mut GpuHost, from_viz: &Receiver<VizHostMsg>) -> Option<CopyOutpu
 
 /// A frame of `size`, a quad over all of it of `material`, which uses
 /// `resources`.
-fn frame(
+pub(crate) fn frame(
     frame_token: u64,
     size: Size,
     material: Material,
@@ -906,6 +965,36 @@ fn a_gpu_process_is_ticked_by_the_browsers_display() {
     host.shutdown();
     assert!(seen.gone.load(Ordering::SeqCst), "the display stopped");
     assert!(!forward(tick), "the GPU process has gone");
+}
+
+/// A GPU process hears whether its GPU may decode videos: not if the browser
+/// was told that none may, nor once one has gone as its did.
+#[test]
+fn a_gpu_process_is_told_whether_it_may_decode_videos() {
+    let said = |from_viz: &Receiver<VizHostMsg>| {
+        next(from_viz, |msg| match msg {
+            VizHostMsg::DecodesVideos(on) => Some(on),
+            _ => None,
+        })
+    };
+    let (mut host, from_viz) = launched("decodes", Size::new(1, 1));
+    assert!(said(&from_viz));
+    let _ = host.on_event(GpuHostEvent::GpuInfo(Default::default()));
+    let _ = host.on_event(GpuHostEvent::DecodesVideos(true));
+    let failed = next(&from_viz, |msg| match msg {
+        VizHostMsg::GpuFailed(error) => Some(error.into_inner()),
+        _ => None,
+    });
+    let outcome = host.on_event(GpuHostEvent::GpuFailed(failed));
+    assert_eq!(outcome, GpuHostOutcome::StartedAgain);
+    assert!(!said(&from_viz));
+
+    let mut launcher = launching("decodes", Size::new(1, 1), None);
+    if let GpuLauncher::Process { decodes_videos, .. } = &mut launcher {
+        *decodes_videos = false;
+    }
+    let (_host, from_viz) = launched_by(launcher);
+    assert!(!said(&from_viz));
 }
 
 /// A display whose ticks can't be forwarded (a timer's, which Viz polls)

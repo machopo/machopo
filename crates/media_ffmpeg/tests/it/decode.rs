@@ -1,6 +1,6 @@
 //! What each decoder gives is what `ffmpeg` gives.
 
-use media_ffmpeg::{AudioCodec, AudioDecoder, VideoCodec, VideoDecoder};
+use media_ffmpeg::{AudioCodec, AudioDecoder, VideoCodec, VideoDecoder, VideoPlane};
 
 use crate::clip::{Clip, LIMITS, bytes, clip, pictures, sounds};
 
@@ -81,6 +81,31 @@ fn h264_is_cropped_to_the_pixel() {
         &clip!("h264_cropped"),
         (92, 58),
     );
+}
+
+/// What a GPU's decoder is held against is itself right.
+#[test]
+fn h264_in_slices_with_pictures_from_others_is_as_ffmpeg_decodes_it() {
+    let clip = clip!("h264_large");
+    check_pictures("h264_large", VideoCodec::H264, &clip, (636, 362));
+}
+
+/// Of one gray each: whoever sees any of a picture knows which it is.
+#[test]
+fn h264_grays_are_as_they_were_made() {
+    let clip = clip!("h264_grays");
+    check_pictures("h264_grays", VideoCodec::H264, &clip, (640, 360));
+    let mut decoder = VideoDecoder::new(VideoCodec::H264, &clip.extradata, LIMITS, 1).unwrap();
+    for (packet, gray) in clip.packets.iter().zip((30..).step_by(8)) {
+        decoder.send(packet, 0).unwrap();
+        let frame = decoder.receive().unwrap().expect("one for each packet");
+        let is = |plane: VideoPlane<'_>, sample| plane.rows().flatten().all(|at| *at == sample);
+        assert!(is(frame.y(), gray), "{gray}");
+        assert!(is(frame.u(), 128) && is(frame.v(), 128), "{gray}");
+        let colors = frame.color_space();
+        assert_eq!((colors.matrix, colors.full_range), (1, false));
+        assert_eq!(frame.pixel_aspect(), Some((1, 1)));
+    }
 }
 
 /// A sound's samples, a channel's after the other's for each moment, are

@@ -143,6 +143,21 @@
 
 都要求 `REFERENCE_ONLY_ALLOCATIONS_REQUIRED`：畫面和參考要分開放。
 
+### 一個解碼器要多少顯示卡記憶體
+
+2026-12-24 問驅動的（原型的 `sizes`，沒有解碼）：texture 用 `GetResourceAllocationInfo`，工作記憶體（decoder heap）用 `D3D12_FEATURE_VIDEO_DECODER_HEAP_SIZE`。
+
+| | 一張畫面 | 一張參考 | 工作記憶體，照 17 張參考 | 照影片要的張數 |
+| --- | --- | --- | --- | --- |
+| 1920 × 1088 | 3.75 MiB | 3.19 MiB | 26.9 MiB | 9.0 MiB（5 張） |
+| 2560 × 1440 | 5.62 MiB | 5.44 MiB | 47.5 MiB | 23.7 MiB（8 張） |
+| 3840 × 2160 | 12.94 MiB | 12.00 MiB | 106.8 MiB | 41.5 MiB（6 張） |
+| 4096 × 4096 | 24.00 MiB | 24.00 MiB | 216.0 MiB | 216.0 MiB（17 張） |
+
+- **FFmpeg 對 H.264 一律照 17 張配**工作記憶體（`d3d12va_h264.c` 的 `max_num_ref`），影片只參考 1 張也一樣。在 fork 裡改成照影片的 SPS，一部 4K 可以省 65 MiB、1080p 省 18 MiB；沒有試。
+- **最多要多少**＝工作記憶體＋（參考的張數＋1）張參考＋（參考的張數＋等著照順序出來的＋正在解的 2 張＋renderer 拿著的 8 張）張畫面。照影片的 level 最多可以參考幾張、等著出來的 2 張算：1080p（4 張）103 MiB、1440p（7 張）198 MiB、4K（5 張）399 MiB。平常播用得比較少，量到的是 73 MiB（1080p）和 196 MiB（4K，那部只參考 1 張），對得上。
+- **故意做得最大的**（4096 × 4096、參考 16 張；FFmpeg 不看 level，照收）：約 1.2 GiB 一部。
+
 ### 顯示卡當掉的經過
 
 2026-12-24 13:43 起，Windows 的錯誤報告記了七次 `LiveKernelEvent` 141（顯示卡的一個引擎逾時）：13:43、13:46、13:47、13:48、13:49、14:01、14:02。之前 14 天一次都沒有。
@@ -157,7 +172,7 @@
 
 看得出來的：
 
-- 影片引擎壞了之後不會自己好，而且**D3D11 不會說錯，只是給全 0 的畫面**。所以要有自我檢查。
+- 影片引擎壞了之後不會自己好，而且**D3D11 不會說錯，只是給全 0 的畫面**。D3D12 會：一解 device 就沒了。
 - 第 4 步的「D3D11 同時很多個沒事」不算數：那時引擎已經壞了。
 - **不是「好幾個程式同時用 D3D12」的錯，至少不是單獨的原因**：重開機之後照第 2、3 步再做一遍，還加倍，完全沒有事（下一節）。
 - 剩下的懷疑是第 1 步（Media Foundation 的 D3D12，第一次當掉就是它，那時引擎還是好的）和 16 × 16 的影片（第 2 步是第一次跑它）。兩種我們都不會用，沒有再試。是驅動的問題還是用法的問題也不知道。
@@ -186,7 +201,7 @@
 
 ### 沒有試到的
 
-- NVIDIA 和 Intel 的顯示卡。
+- NVIDIA 和 Intel 的顯示卡。開發機的 CPU（i9-13900K）自己有一個 Intel 的內顯（UHD 770），現在 Windows 看不到它，多半是 BIOS 關著【推論】；打開的話就有一張舊的 Intel 可以試。
 - 播好幾個小時。
 - Viz 自己畫得很重時真的解碼（量過的只有複製，「兩個 device 之間等一張要多久」）。
 - 影片引擎已經壞了的電腦上，開硬體解碼會怎樣。下午那次 FFmpeg 的 D3D12 是 device 沒了（`0x887A0006`），D3D11 是給全 0 的畫面、不說錯。
@@ -258,7 +273,7 @@
 - 兩條路都會跑到的：SEI 的資料放掉之後才寫（`f435ce22e1`）、SEI 的一個欄位沒初始化就用（`e22a1ed712`）、參考清單的尾端留著舊的指標（`1886c3269d`）。
 - 只有 D3D12VA 的，都是 2026 年：封包比固定大小的 buffer 大時會寫到外面，先是加了檢查（`19e81f9260`），之後改成照實際大小配（`9997fd0606`）；參考用的 texture 越用越少、最後解不下去（`bcd2c69e08`）；照編碼的大小配，不是照顯示的（`2e92077e22`）。12 月 21 日還有一個 device 少放掉一次的（`6c3b7c053c`），fork 沒有：所有解碼器共用一個 FFmpeg 的 device 的話，只差一次。
 
-解析的部分和 renderer 裡的軟體解碼是同一份程式，它的 fuzzer 也跑得到；跑不到的是 D3D12VA 的部分。那一段 2023-12 才有（D3D11VA 是 2015-05，`d8039ef8d2`），沒有瀏覽器在用。
+解析的部分和 renderer 裡的軟體解碼是同一份程式，它的 fuzzer 也跑得到；跑不到的是 D3D12VA 的部分。那一段 2023-12 才有（D3D11VA 是 2015-05，`d8039ef8d2`），瀏覽器裡只有 Ladybird 在用，只解 VP9 和 AV1（2026-12-05 起；H.264 它交給 Media Foundation）。
 
 Chromium 自己的規則（`rule-of-2.md`）把 GPU process 算成高權限，不該在裡面用不安全的語言解析網頁的資料；它的 H.264 解析器還是 C++，同一個資料夾裡的 JPEG 解析器已經換成 Rust。
 
@@ -286,15 +301,15 @@ Chromium 自己的規則（`rule-of-2.md`）把 GPU process 算成高權限，�
 | 要多寫的 | 沒有 | 降權之前建好、兩個 device 都開得了的 texture | 再加上 texture 的池子和複製 |
 | 在這台上 | 重開機之後試的都過 | 沒有試過解碼 | 重開機之後試的都過 |
 | 比較舊的顯示卡 | 驅動沒有 D3D12 的解碼時只能用軟體【推論：多半是舊的內顯，沒有查到清單】 | 同左，還要驅動支援獨立的 device | 多半有 |
-| 別人的回報 | FFmpeg 的在 AMD Vega 8 上開不起來，NVIDIA GTX 950 和 Intel UHD 750 可以（trac 的 10759，2024-01）。NVIDIA RTX 5080 上，一個 process 建第 51 個解碼的 command queue，整個 device 就沒了（NVIDIA 的論壇，2026-11）；FFmpeg 每個解碼器建一個，我們的上限是 8 個，碰不到 | 同左 | 沒有特別找 |
-| 誰在用 | Chromium 有，2026-12 還在改寫，`kD3D12VideoDecoder` 預設關著，註解說還沒處理這張卡要求的 `REFERENCE_ONLY_ALLOCATIONS_REQUIRED`；它的 D3D12 影片編碼已經預設打開（`kD3D12VideoEncodeAccelerator`）；Firefox 沒有 | 沒有看到 | Chromium 和 Firefox 都是，和合成同一個 device |
+| 別人的回報 | 「別人碰過的驅動問題」 | 同左 | 沒有特別找 |
+| 誰在用 | Chromium 有，2026-12 還在改寫，`kD3D12VideoDecoder` 預設關著，註解說還沒處理這張卡要求的 `REFERENCE_ONLY_ALLOCATIONS_REQUIRED`；它的 D3D12 影片編碼已經預設打開（`kD3D12VideoEncodeAccelerator`）；Firefox 沒有；Ladybird 2026-12-05 起預設用 | 沒有看到 | Chromium 和 Firefox 都是，和合成同一個 device |
 | 之後的 L3 | 沒查做不做得到 | 同左 | Chromium 把影片直接交給作業系統當一層時，swap chain 用的是 D3D11 的 device（`swap_chain_presenter.cc`） |
 
 選了 D3D12、Viz 的 device（2026-12-24）。同一天先選的是 D3D11，說好兩種都好好試過之後，D3D12 穩就改用它，又當掉才維持。當時不選 D3D12 的三個理由，現在是這樣：
 
 - **在這台上讓影片引擎當過**：重開機之後照樣做一遍沒有事，不是它單獨的錯（「顯示卡當掉的經過」）。
 - **解碼弄壞 device 時 Viz 也沒了**：還成立，但是一次執行最多發生一次。
-- **沒有瀏覽器預設用它解碼，所以各家的驅動被測得少**：還成立，而且我們沒有 NVIDIA 和 Intel 的機器，只能靠自我檢查和換軟體擋。
+- **沒有瀏覽器預設用它解碼，所以各家的驅動被測得少**：漏算了 Ladybird，它 2026-12-05 起預設用。但是才三個星期，就碰到兩個驅動的問題（「別人碰過的驅動問題」），所以「被測得少」還成立；我們又沒有 NVIDIA 和 Intel 的機器，只能靠清單和換軟體擋。
 
 自己的 D3D11 device 的代價每一件都不大（上表的啟動、記憶體、複製、排隊），但是都是一直要付的。獨立的 D3D12 device 只換到一件事，就是解碼弄壞 device 時 Viz 照樣畫；每次啟動都慢 33 ms 來換一次執行最多發生一次的事，不划算。
 
@@ -326,7 +341,7 @@ FFmpeg 把一張交出來時，顯示卡可能還在解它，Viz 要等它做完
 | 某一張很慢（弄壞的影片一張最多 243 ms） | 只有那部影片頓一下 | 來不及時整個視窗跟著頓，Viz 畫的是別的東西也一樣（故意讓一張晚 500 ms 試過，「兩個 device 之間等一張要多久」） |
 | 解碼卡住 | 頁面照樣畫，到 Windows 判定逾時、收走 device 為止（約 2 秒） | 整個視窗停到那時候 |
 | 即時的影像（視訊通話） | 每張都晚解碼的時間 | 沒有這個代價 |
-| thread | 等的時候那條 thread 不能做別的，所以一個解碼器一條比較好 | 一條就夠 |
+| thread | 等的時候那條 thread 不能做別的，所以一個解碼器一條（第 7 項） | 一條就夠 |
 | 要寫的 | 少：Viz 只會拿到做好的畫面 | 每張畫面帶著 fence 經過 shared image 到 Viz，只有 Windows 這樣；`viz_platform` 多一處 `unsafe` |
 
 其他瀏覽器（2026-12-24 讀的）：
@@ -350,7 +365,30 @@ FFmpeg 把一張交出來時，顯示卡可能還在解它，Viz 要等它做完
 另外兩種做法：
 
 - **畫面先交出去，Viz 畫之前看一眼 fence，還沒好就畫上一張**：解碼的 thread 不用等，但是要另外有人在它好了的時候叫醒 Viz（暫停時換一張，之後沒有下一個 frame）。多一條路，省下的只有那條 thread 的等待，先不做。
-- **等的時候先把下一張交給顯示卡**，也能少等，而且不影響介面。第 2 段連解碼一起量了再定。
+- **等的時候先把下一張交給顯示卡**，也能少等，而且不影響介面。先照一次一張寫（2026-12-24），真的解碼器接上之後量了，選了它，最多 2 張同時在解（2026-12-25，`README.md` 的第 12 條）：
+  - 別人：Chromium 的 D3D12 解碼器最多 4 張同時在做（`GetMaxDecodeRequests()`），GStreamer 4 張（`ASYNC_DEPTH`），Ladybird 2 張（`MAX_FRAMES_DECODING`；和我們一樣在 CPU 上等，最接近）。Firefox 在 Windows 上交了就往下做，不等。macOS 上三家都用 VideoToolbox 的非同步（`kVTDecodeFrame_EnableAsynchronousDecompression`），也是先交下一張。只有 Firefox 在 Linux 上用 VA-API 時每張都等完（`vaSyncSurface`）。
+  - 照播放的速度沒有差：有 B-frame 的影片，FFmpeg 晚一兩張才交出來，那時早就解完，不用等；沒有 B-frame 的 4K 60 fps，一張等 8.5 ms，來得及。
+  - 拖曳之後追進度時，只有**沒有 B-frame 的影片**會慢；有 B-frame 的沒有差別，因為 FFmpeg 晚一兩張才交出來，等的時候後面的早就交給顯示卡了：
+
+    | 影片（60 fps） | 一次一張 | 先交 1 張 | 先交 3 張 | 追 10 秒（600 張）差多少 |
+    | --- | ---: | ---: | ---: | ---: |
+    | 1080p，有 B-frame，300 張 | 309 ms | 310 ms | 311 ms | 沒有差 |
+    | 1080p，沒有，300 張 | 427 ms | 307 ms | 309 ms | 0.24 秒（0.86 → 0.61） |
+    | 4K，有 B-frame，180 張 | 469 ms | 468 ms | 467 ms | 沒有差 |
+    | 4K，沒有，180 張 | 640 ms | 457 ms | 457 ms | 0.61 秒（2.13 → 1.52） |
+
+    先交 1 張就到顯示卡的極限，3 張沒有更快。
+  - 怎麼量的：RX 7900 XTX，在 repo 的暫存副本裡加一個開關，走和 GPU process 裡一樣的解碼 thread，最多 4 包在路上，畫面一到就還；不含 process 之間的訊息。一部影片從建解碼器到最後一張，三種輪流，第一輪不算，再跑 5 輪取中位數。影片是 `testsrc2` 加雜訊，兩部是原型的，另外兩部只改 `-bf`（4K 有 B-frame 的用 `veryfast`）。副本沒有留。
+  - 做好之後再量一次（同一天，同樣的影片和量法，程式是做好的那一份，只多一個改張數的開關）：
+
+    | 影片（60 fps） | 一次一張 | 兩張同時（現在的） | 追 10 秒（600 張）差多少 |
+    | --- | ---: | ---: | ---: |
+    | 1080p，有 B-frame，300 張 | 311 ms | 306 ms | 沒有差 |
+    | 1080p，沒有，300 張 | 412 ms | 306 ms | 0.21 秒（0.82 → 0.61） |
+    | 4K，有 B-frame，180 張 | 468 ms | 467 ms | 沒有差 |
+    | 4K，沒有，180 張 | 535 ms | 456 ms | 0.26 秒（1.78 → 1.52） |
+
+    兩張同時的和上面量的一樣，都到了極限。4K 省下的比上面少，因為這次一次一張的比較快（535 ms，上面是 640 ms），為什麼沒有查。
 
 ### 5. 畫面的號碼誰配
 
@@ -360,15 +398,121 @@ FFmpeg 把一張交出來時，顯示卡可能還在解它，Viz 要等它做完
 
 ### 6. 自我檢查
 
-| | 第一次用之前，解一小段已知的影片 | 每部影片的第一張，軟體也解一次來比 | 不檢查 |
+解一小段已知的影片，和正確的像素比：
+
+| | 每次執行，第一次要用硬體時 | 換了驅動或更新過才做，結果記下來 | 不檢查（選的） | 每部影片的第一張，軟體也解一次來比 |
+| --- | --- | --- | --- | --- |
+| 抓得到 | 引擎壞了、驅動整個不行、顏色不對 | 同左 | 抓不到，使用者自己看到 | 再加上「只有這個大小不行」 |
+| 代價 | 第一部影片多約 40 ms【推論】 | 平常沒有 | 沒有 | 每部多解一張、讀回一張：4K 約 60 ms；軟體解像素的程式要進 GPU process，或把畫面傳回 renderer |
+| 壞處 | 影片引擎本來就壞的電腦上，每次執行所有分頁都會重畫一次 | 一次沒過，就算重開機已經好了，也要等下次更新才再試；要寫存檔和過期的規則 | 只能靠清單，而 D3D12 的沒有現成的 | 拖曳之後才壞的還是抓不到 |
+| 誰 | 沒有看到 | Firefox | Chromium（靠清單）、Ladybird（Windows 上連清單都沒有） | 沒有看到 |
+
+選了不檢查（2026-12-24），先建議過的是第一個。下面是當時查到的，之後要加的時候用得上。
+
+- **解錯而不說錯，真的會發生**：
+  - Intel Arc 140T（「別人碰過的驅動問題」）：和我們一樣是 FFmpeg 的 D3D12VA、直接取樣，亮度對、顏色全壞，沒有錯誤。Ladybird 用一段 160 × 120 的純藍色影片就看得出來。
+  - Firefox 自己的統計（2026-12-24 的，過去 14 天、抽 1%）：389,808 次檢查裡，影片的畫面不對 2,179 次（0.56%），途中當掉 1,034 次（0.27%），超過時間 8,946 次（2.3%）。不全是解碼的錯：它看的是畫到視窗裡的顏色，沒有硬體解碼的機器也算在內。另外有 22.7% 是影片以外的那一塊先不對，沒有看到影片。
+  - 我們自己的：引擎壞掉之後，D3D11 每一張都是 0（「顯示卡當掉的經過」）。
+- **要走真的影片那條路**：解碼、由 Viz 取樣、讀回來，每個像素都比。Ladybird 那個只看有沒有錯誤、或只看亮度都抓不到。檢查用的影片至少 128 × 128（NVIDIA）。
+- **抓不到的**：只有某些大小才壞、拖曳之後才壞、解到後面才壞。
+- **Firefox 怎麼做**：螢幕外的視窗播一段 132 × 132 的影片，看四個角的顏色，每個 channel 差 64 以內就算對，最多 20 秒。不對或途中當掉就記下來，不再用硬體解碼；超過時間的不算。
+- **不問驅動每一張解得好不好**（`D3D12_QUERY_DATA_VIDEO_DECODE_STATISTICS`）：文件說它講的是資料有沒有問題，不是驅動自己有沒有解對。Chromium、FFmpeg、GStreamer 的 D3D12 解碼器都沒有用。
+
+影片引擎已經壞掉的電腦上，D3D12 是一解 device 就沒了（`0x887A0006`），Viz 的也是：不管檢不檢查，第一次解都會碰到：所有分頁重畫一次，之後這次執行不再用硬體。所以不檢查也不會漏掉這一種，漏掉的是驅動自己解錯的。
+
+### 7. 解碼的 thread 怎麼分
+
+| | 一個解碼器一條（選的） | 全部共用一條 |
+| --- | --- | --- |
+| 一部解得慢或卡住 | 只有那部停 | 全部的影片都停 |
+| 幾部一起播 | 互不等待。原型這樣試過 8 部同時，像素都對 | 輪流等。照單獨播一部時量到的，4K 一張要等 8.5 ms，兩部 4K 60 fps 一秒就要等 1,020 ms，排不下【推論：沒有真的這樣跑；忙的時候顯示卡會升速，一張會快一些】 |
+| 對驅動 | 同時交好幾部給它 | 一次只解一部，最保守 |
+| 代價 | 一條 thread 約 170 KiB（2026-12-24 量的：閒著、stack 用過 128 KiB），和一部 1080p 的 84 MiB 比可以不計 | 一條 |
+
+選了一個解碼器一條（2026-12-24）。其他瀏覽器（同一天讀的）：
+
+| | 解碼用哪條 thread |
+| --- | --- |
+| Chromium，Windows | GPU process 的主 thread，和其他 GPU 的工作同一條；另開一條的 `kDedicatedMediaServiceThread` 在 Windows 上預設關著 |
+| Chromium，macOS | 所有解碼器共用一條（同一個開關，預設打開） |
+| Chromium，Linux 的 VA-API | 一個解碼器一條（`VideoDecoderPipeline` 的 `GetDecoderTaskRunner`，`DEDICATED`） |
+| Firefox | 每個解碼器各自排隊（`TaskQueue`），全部共用最多 4 條（`MediaPDecoder`） |
+| Safari | 送出去的共用一條（`WebCoreDecompressionSession` 的 `queueSingleton`），真的解碼在 VideoToolbox 自己的 thread 上 |
+
+Chromium 在 Windows 上能和別的工作共用，是因為它把一張交給顯示卡就走；我們的 thread 會等（第 4 項）。
+
+### 8. 上限
+
+| | 只限個數（選的） | 每個 renderer 一個記憶體額度，開的時候照最多會用的先扣 | 一樣的額度，用到才扣 |
 | --- | --- | --- | --- |
-| 抓得到 | 引擎壞了、驅動整個不行 | 再加上「這個大小不行」 | — |
-| 代價 | 第一部影片多約 40 ms【推論】 | 每部多解一張、讀回一張：4K 約 60 ms | 畫面可能全黑，machopo 不知道 |
-| 誰 | Firefox（更新過或換了驅動才做，記在設定裡；螢幕外的視窗播一段 132 × 132 的影片，看四個角的顏色，最多 20 秒；失敗或途中當掉就記下來，不再用硬體解碼） | — | Chromium，靠一份驅動的清單 |
+| 什麼時候退回軟體 | 已經有 32 個，或顯示卡真的建不出 texture | 額度不夠時，就算顯示卡還很空。1 GiB 放得下兩部 4K | 同左，但是播到一半才發現，頓 0.2 到 0.6 秒，可能是早就在播的那部 |
+| 惡意的網頁 | 可以塞滿顯示卡：8 部最大的約 10 GiB，32 部約 38 GiB | 一個 renderer 最多 1 GiB，但是分頁的 tile 一樣塞得滿 | 同左 |
+| 要寫的 | 一個計數 | 照 SPS 算張數、問驅動大小、扣和還，另外和 shared image 的總數合起來看 | 替 FFmpeg 配 texture，一張一張算 |
+| 誰 | Chromium（`MojoVideoDecoderService`，128 個）、Firefox（8 個） | 沒有看到 | 沒有看到 |
 
-看法是第一個，每個 GPU process 第一次用時做一次，不記到下次：不用決定記在哪裡、什麼時候過期。
+選了只限個數（2026-12-24）。先建議過第二個，理由是「解碼和 Viz 共用 device，塞滿會影響所有分頁」，重看之後不成立：兩家在 Windows 上預設也共用；而且現在所有 shared image 合起來的上限是電腦記憶體的一半（開發機是 31.8 GiB），本來就可以比顯示卡的（24 GiB）多。
 
-它擋得到的是「驅動給錯的畫面，不說錯」。影片引擎已經壞掉的電腦上，D3D12 是一解 device 就沒了（`0x887A0006`），Viz 的也是：檢查本身就會讓所有分頁重畫一次，之後這次執行不再用硬體。
+- **記憶體不夠時會怎樣**：微軟的文件說，process 超過系統給的預算時會不時被停住，或建東西失敗。之後真的碰到的話，可以先問系統還剩多少（`QueryVideoMemoryInfo`），快滿了才不開。
+- **Chromium 的 128 個**的註解：同時太多可能讓系統不穩；2026-02 的統計，99% 的使用者在所有平台上不超過 24 個，需要的話可以再降。Firefox 的 8 個的註解：很吃顯示卡的資源。兩家超過時都換下一個解碼器，也就是軟體。
+- **所有解碼器共用一兩個 command queue** 的話（GStreamer 的做法），NVIDIA 的 51 個就碰不到，個數還可以再放寬；要在 fork 裡讓 FFmpeg 用外面給的 queue。Chromium 的 D3D12 解碼器也有一個 TODO 說要共用。
+
+### 9. 多久算卡住
+
+| | GPU process 不數，等 Windows；renderer 數 10 秒（選的） | GPU process 數 1 秒，renderer 數 2 秒（草稿的） | 都不數，只靠 Windows 和 watchdog |
+| --- | --- | --- | --- |
+| 顯示卡卡住時，影片停多久 | 約 3 秒【推論】：Windows 收走 device，GPU process 換新，影片換軟體 | 1 秒換軟體；接著 Windows 照樣收走 device，所有分頁重畫 | 同第一個 |
+| 卡在驅動的呼叫裡，或 Windows 的時限被調長了 | 10 秒 | 1 到 2 秒 | 30 到 60 秒，接著所有分頁重畫 |
+| 誤判時 | 只有那部影片改用軟體 | 這次執行所有影片都不用硬體 | 不會誤判 |
+| 要寫的 | renderer 一個計時；GPU process 記下每條 thread 從什麼時候開始等 | 兩邊各一個計時 | 解碼的 thread 也給 watchdog 看 |
+| 誰 | Ladybird 也是由要畫面的那一邊數 10 秒，到了結束解碼的 process | 沒有看到 | Chromium；Firefox 差不多 |
+
+選了第一個（2026-12-24）。
+
+- **Windows 自己會數**（微軟的文件）：顯示卡的一件工作做太久，Windows 先叫它讓開，2 秒讓不開就收走 device，所有的 fence 都會被叫醒。所以在等的 thread 一定會回來，除非卡在驅動的呼叫裡。影片引擎逾時的話只重設那個引擎，但是那個 process 不能再用顯示卡。
+- 我們碰過的那次（「顯示卡當掉的經過」的第 1 步）停了 2,944 ms，平常約 460 ms，所以 Windows 前後約 2.5 秒。這台電腦用的是預設的時限。
+- **時限可以調長**（`TdrDelay`）：Adobe 的 Substance 3D Painter 的說明就叫使用者改成 60 秒。所以不能只靠 Windows。
+- **GPU process 自己數容易誤判**：它數的含排隊，Windows 的不含。原型量過（2026-12-24）：D3D12，8 部同時全速解，一張最久等 88 ms；資料弄壞的是 243 ms。部數更多、顯示卡更慢時就可能碰到 1 秒【推論】。早 1 秒發現也沒有用，Windows 接著照樣收走 device。
+- **renderer 數的是「輪到解碼器做事，而它沒有做」**：有包在路上，手上又不到 8 張。暫停的影片拿著 8 張時，解碼本來就停著，不算。收到這個解碼器的任何回答就重新數。
+  - 怎麼數：整個 renderer 一條 thread，每秒看一次每個輪到它做事的解碼器，連續第 11 次看到它還沒有回答才算，所以是 10 到 11 秒。沒有解碼器輪到做事時，那條 thread 自己結束：暫停的影片不會一直叫醒電腦。
+  - 數的是看了幾次，不是時鐘：電腦睡著、process 被停住時沒有人在看，中途到的回答在下一次看之前也已經讀了。原本打算看不算睡眠的時鐘（`LiveTicks`），時間到了再看通道裡有沒有還沒讀的，但是 `ipc` 的 IO thread 沒有計時，也問不出還有沒有沒讀的。
+- **為什麼是 10 秒**：Ladybird 的數字，是 Windows 的約 2.5 秒的四倍，一般的卡住由 Windows 先發現。先建議過 5 秒，理由是 Ladybird 到了要結束整個 process，我們只換一部影片；10 秒更不容易誤判，只有 Windows 沒發現的時候多停 5 秒。
+- **renderer 放棄之後**，那個解碼器還卡著，算在 32 個裡。有 thread 超過 5 秒沒有回來時，GPU process 不收新的，之後的影片直接用軟體，不用每部都先等 10 秒。它比 renderer 的 10 秒短，所以 renderer 放棄時一定已經成立；誤判的話，只是新的影片用軟體。不為了它結束 GPU process：換新的也不會再用硬體，只多重畫一次。Viz 也一起卡住的話，原本的 watchdog 會結束它。
+
+其他瀏覽器在 Windows 上（2026-12-24 讀的）：
+
+| | 解碼卡住時 |
+| --- | --- |
+| Chromium | 解碼沒有自己的計時。它在 GPU process 的主 thread 上叫驅動，一件工作超過 30 秒，watchdog 就結束 GPU process。D3D12 的解碼器在 CPU 上等 fence，沒有期限 |
+| Firefox | 解碼沒有自己的計時。等一張 texture 的鎖最多 2 秒，等解碼和合成之間的鎖最多 10 到 20 秒。主 process 等 GPU process 回答，10 秒沒有就結束它（有的等到 20 秒） |
+| Ladybird | 10 秒沒有進展就結束解碼的 process |
+
+FFmpeg 的 D3D12 解碼自己等 fence 時也沒有期限，靠 Windows 叫醒。
+
+### 10. 擋哪些顯示卡和驅動
+
+不自我檢查（第 6 項），所以「解出來是錯的，沒有錯誤」只有這張清單擋得到。會說錯、會當掉的，另外有換軟體接著。根據在「Chromium 擋掉的驅動」和「別人碰過的驅動問題」。
+
+| | 已知會壞的先用軟體（選的） | 同左，但是 Meteor Lake 和 Arrow Lake 多複製一次，照樣用硬體 | 只照 Chromium 的五條 | 只在試過的卡（AMD）上用 |
+| --- | --- | --- | --- | --- |
+| Meteor Lake、Arrow Lake 的內顯 | 軟體 | 硬體，每張先在顯示卡上複製到普通的 texture | 硬體，顏色會壞 | 軟體 |
+| 舊的 Intel 內顯（名字有 HD，含 UHD） | 同時只有一個解碼器用硬體，其他的用軟體 | 同左 | 都用硬體；第一次同時解兩部時當掉，所有分頁重畫，之後這次執行都用軟體 | 軟體 |
+| Chromium 的五條 | 軟體 | 軟體 | 軟體 | 軟體 |
+| 其他的 NVIDIA、Intel | 硬體 | 硬體 | 硬體 | 軟體 |
+| 其他的 AMD | 硬體 | 硬體 | 硬體 | 硬體 |
+| 要寫的 | 一張表；解碼器個數的上限看顯示卡 | 再加一條複製的路：每張多一個 texture、多等一次，`viz_platform` 多幾處 `unsafe` | 一張表 | 一個判斷 |
+| 測得到嗎 | 表對不對，用假的顯示卡資料測得到 | 複製對不對在 AMD 上測得到；有沒有真的修好，沒有機器可以看 | 同第一個 | 測得到 |
+| 誰 | 沒有完全一樣的。GStreamer 在舊的 Intel 上是所有解碼器共用一個 queue | Veyra 的那個回報：H.264 和 HEVC 複製之後都對 | Chromium（它預設是 D3D11）；Ladybird 連這五條都沒有 | 沒有看到 |
+
+選了第一個（2026-12-24）。
+
+- **Meteor Lake 和 Arrow Lake 一定要處理**：我們要做的就是「直接取樣 FFmpeg 解出來的 texture」，兩個不相干的程式在 Arc 140T（Arrow Lake）上這樣做，顏色都壞了，H.264 也是。Meteor Lake 沒有人回報過 D3D12 的，是照 Chromium 的 450、467 和 Firefox 的 1933755 推的：它們都把這兩代放在一起【推論】。
+- **改回 D3D11 也躲不掉**：第 3 項的 D3D11 是解完複製到共用的 NV12、給 Viz 的 D3D12 開，而 Chromium 的 467 說的就是這兩代這樣做畫面會花。所以不影響第 3 項的選擇。
+- **為什麼不多複製一次**：這兩代的電腦用得到硬體，最合「有硬體就用硬體」。但是沒有機器可以看有沒有修好，沒修好的話使用者看到的是壞掉的顏色，比用軟體差。之後有人能試時再加。那時先試不用複製的：Ladybird 那台上，Media Foundation 配的 texture 直接取樣是對的，所以差別可能在怎麼配。FFmpeg 平常配的沒有帶 resource flag；我們會請它配成可以同時存取的（「真的解碼器要接上的」），也許這樣就好【推論】。
+- **舊的 Intel 只讓一個用硬體**：上限本來就要數（第 8 項），這裡只是把 32 換成 1。前一個的 command queue 真的放掉了，才算空出來。讓所有解碼器共用一個 queue 可以不用限，但是要改 fork。
+- **怎麼認**：wgpu 就給廠商、裝置、名字和驅動版本（`AdapterInfo`）。Meteor Lake 和 Arrow Lake 照 Chromium 的裝置編號（`0x7D` 和 `0xB6` 開頭）；舊的 Intel 只看名字：有「HD」的，或有「Iris」、沒有「Xe」的。這樣也會算到比較新的桌上型內顯，例如 UHD 770，寧可多擋。
+  - GStreamer 的條件是內顯，加上 feature level 12_0 以下或名字有「HD」；它要的是第 11 代以前的（函式就叫 `is_intel_gen11_or_older`）。不照抄：wgpu 沒有給 feature level；而第 9 到 11 代叫 Iris 的（例如 Iris Plus）是 12_1，它也漏掉了【推論】。
+  - 驅動的版本是 `AdapterInfo` 的 `driver`，Windows 的四段數字。NVIDIA 自己的版本是後兩段的最後五位：27.21.14.5148 是 451.48。Windows 沒有說版本時不擋。
+- **清單上沒有的照樣不知道**：能靠的是 `--disable-accelerated-video-decode`，和有人回報之後加一條。
 
 ## 其他瀏覽器怎麼做
 
@@ -381,21 +525,28 @@ Windows 上的：
 | API | D3D11；D3D12 有，預設關 | D3D11 | D3D12 |
 | device | 和 ANGLE、Skia 同一個 D3D11 device，所以不用複製 | 預設和 WebRender 同一個 D3D11 device；擋掉時每個解碼器自己一個，用共用的 texture 和 fence | 和 Viz 同一個 D3D12 device |
 | 誰等一張做完 | GPU | GPU | CPU（第 4 點） |
+| 解碼的 thread | GPU process 的主 thread | 全部共用最多 4 條 | 一個解碼器一條（第 7 點） |
 | 複製 | 盡量不複製；不行時 `CopyingTexture2DWrapper` | 盡量不複製；合成那邊拿著太多張時改成複製 | 不複製 |
 | 解碼器的 texture 幾張 | 影片說的 DPB 加 6 | Media Foundation 自己配；不複製時請它在參考的張數之外多配 11 張 | 用到才建 |
 | 在路上的包 | 4 | 沒查 | 4 |
-| 同時幾個 | 128 | 8（`media.wmf.dxva.max-videos`） | 8 |
+| 同時幾個 | 128 | 8（`media.wmf.dxva.max-videos`） | 32（第 8 點） |
 | 太小的 | 高度 360 以下軟體優先；硬體最小 64 × 64（註解說太低） | 小於 132 × 132 用軟體 | 高度 360 以下用軟體 |
 | 選擇的順序 | 硬體 → libvpx → dav1d → FFmpeg，第一個開得起來的 | 硬體，不行換下一個 | 硬體 → FFmpeg |
 | 第一張之前出錯 | 換下一個解碼器，留著的包重播（`DecoderStream`） | 關掉硬體、重建 | 換軟體 |
 | 之後出錯 | 顯示卡的 device 沒了：整個播放重新開始（`ScheduleRestart`）；其他的是錯誤 | GPU process 當掉：重建，連續最多 2 次 | 換軟體，從留著的 key frame 接 |
-| 擋壞的驅動 | 清單 | 清單加自我檢查 | 清單加自我檢查 |
+| 擋壞的驅動 | 清單 | 清單加自我檢查 | 清單（第 6、10 點） |
 
 兩家在別的平台上：
 
 - macOS：都用 VideoToolbox。Firefox 在 RDD process，畫面是 IOSurface，自己照時間排順序。Chromium 在 GPU process。
 - Linux：Chromium 在 GPU process，用 VA-API【照記憶】。Firefox 在 RDD process，依序試 Vulkan、VA-API、V4L2。
 - ChromeOS：Chromium 放在 utility process，`media/media_options.gni` 的註解說是為了穩定和安全（`enable_oop_video_decoder`，只有 ChromeOS 打開）。
+
+Ladybird 在 Windows 上（2026-12-24 讀的，2026-12-05 起預設打開）：
+
+- 用 D3D12，合成也是。H.264、HEVC 由 Media Foundation 解析，VP9、AV1 由 FFmpeg。
+- 解碼在專用的 process，texture 用共用的 handle 交給合成的 process。在 CPU 上等一張做完才交出去；最多兩張同時在顯示卡上，外面最多拿著 8 張。
+- 10 秒沒有進展就當成卡住，結束那個 process。丟掉一個就加一，每 45 秒減一，到 3 就先用軟體。沒有自我檢查，也沒有擋 D3D12 的清單。
 
 Chromium 的訊息（`video_decoder.mojom`），`README.md` 的那張表照著它：`Construct`、`Initialize(config) => (status, max_decode_requests, …)`、`Decode(buffer) => (status)`（結尾也是一包，等於「把剩下的交出來」）、`Reset() => ()`；client 收 `OnVideoFrameDecoded(frame, can_read_without_stalling, release_token?)`。還畫面的 `VideoFrameHandleReleaser` 和解碼器分開，所以解碼器關掉之後畫面還能用。
 
@@ -415,7 +566,41 @@ Chromium 的訊息（`video_decoder.mojom`），`README.md` 的那張表照著�
 
 `gpu/config/software_rendering_list.json` 的 `accelerated_video_decode` 還有八條，都是 2009 到 2013 年左右的驅動（NVIDIA、Intel、AMD），加上 AMD 可切換顯示卡的獨立那一張。那些驅動多半給不出 machopo 要的 D3D12【推論】。
 
-這兩份都沒有提 D3D12 的解碼，只有五條關掉 D3D12 的編碼（`disable_d3d12_video_encoder`）。
+沒有哪一條關掉 D3D12 的解碼，只有五條關掉 D3D12 的編碼（`disable_d3d12_video_encoder`）。
+
+另外有三條和解碼有關，不是關掉，是換個做法：
+
+| 條目 | 哪一家 | 說什麼 | Chromium 怎麼避開 |
+| --- | --- | --- | --- |
+| 450 | Intel 的 Meteor Lake、Arrow Lake，驅動 32.0.101.6079 到 32.0.101.6971 | 解到 texture array 裡，畫面會花 | 一張一個 texture |
+| 467 | Intel 的 Meteor Lake、Arrow Lake，不看驅動 | NV12 從 D3D11 給 D3D12，畫面會花 | 不這樣給 |
+| 510 | Intel 全部 | D3D12 的驅動在 unmap 送影片資料的 buffer 時有問題（沒有公開是什麼） | buffer 一直 map 著，放掉之前把開頭 16 byte 清成 0；它的 D3D12 解碼器和編碼器都這樣（`0853b2872831`，2026-11-17，Intel 的人送的） |
+
+Firefox 在 Windows 上關掉硬體解碼的（`GfxInfo.cpp`），從它們的 bug 看都是 2015 到 2019 年的事：AMD 驅動 15.200 到 16.300、Intel 9.17.10、NVIDIA 8800 GTS 的一版、Qualcomm 25.18.10440 以前。另外在 Intel 第 12 代、Meteor Lake、Arrow Lake 和獨立的 Arc（Alchemist）上，不讓解碼和合成用同一個 device（`FEATURE_REUSE_DECODER_DEVICE`），理由是越播越慢，或畫面會壞（Bugzilla 的 1896823、1933755、2086938）。都是 D3D11 的。
+
+### 別人碰過的驅動問題
+
+用 D3D12 或 FFmpeg 的硬體解碼時碰到的，到 2026-12-24。除了 AMD 的，我們都沒有卡可以試。
+
+| 哪一家 | 什麼事 | 誰碰到的 | 我們 |
+| --- | --- | --- | --- |
+| NVIDIA | 驅動說小的畫面可以，但是一照它建 decoder heap，連問要多少記憶體都算，device 就沒了。VP9、AV1 是小於 128，HEVC 小於 144，H.264 要更小 | Ladybird，2026-12-17（`664e8b7453`） | 寬 128、高 360 以上才用 |
+| NVIDIA | 一個 process 建到第 51 個解碼的 command queue，device 就沒了（RTX 5080）；AMD 的建 200 個沒事 | NVIDIA 的論壇，2026-11 | FFmpeg 每個解碼器建一個，最多 32 個。放掉的算不算在內，摘要沒有說 |
+| NVIDIA | 換大小時重用解碼器和 command list 會當掉 | GStreamer，2025-05（`4d87ffb8f3`） | FFmpeg 換大小時整個重建，碰不到 |
+| Intel，HD 和 UHD 系列 | 同時有好幾個解碼的 command queue 會當掉。GStreamer 讓所有解碼器共用一個，一次只解一個；別的機器也只用兩個 | GStreamer，2024-06（`a2df44da7d`），現在還在 | 同時只讓一個解碼器用硬體（第 10 項） |
+| Intel，全部 | 驅動在 unmap 送影片資料的 buffer 時有問題（上面的 510） | Chromium，2026-11 | FFmpeg 每張都 map 和 unmap 一次，沒有處理。照 Chromium 的做，要在 fork 裡改十幾行【推論】 |
+| Intel | 反覆建和丟解碼器，驅動會漏記憶體 | GStreamer，2026-09（`751c504966`） | 沒有處理：瀏覽器結束就還了【推論】。清空時重建解碼器（下面的 AMD）會讓它漏得快一點 |
+| Intel Arc 140T（Arrow Lake，裝置 `0x7D51`） | 直接取樣 FFmpeg 的 D3D12VA 解出來的 texture，亮度對，顏色是一條一條的綠色和洋紅色，沒有錯誤；H.264、HEVC、VP9、AV1 都會。解碼本身是對的：同一張讀回來沒有錯，先在顯示卡上複製到普通的 texture 再取樣也沒有錯（24 張，每個 byte 都一樣）。Ladybird 那台直接取樣 Media Foundation 解的也是對的 | Veyra 的 598（2026-12-07，驅動 32.0.101.8831，H.264 和 HEVC）；Ladybird 的 18444（2026-12-14，驅動 32.0.101.9175，VP9 和 AV1）。都還沒修 | 我們就是直接取樣，一定會碰到，所以先用軟體（第 10 項） |
+| AMD | 拖曳之後畫面壞掉（open GOP 的 H.264）。FFmpeg 2025-12-05 起清空時不再重建硬體的解碼器（`d3953237d1`），我們的 fork 也是 | mpv 的 17136、FFmpeg 的 21290，還沒修 | 清空時整個重建 |
+| AMD Vega 8 | D3D12 的解碼器開不起來；NVIDIA GTX 950、Intel UHD 750 可以 | FFmpeg trac 的 10759，2024-01 | 用軟體 |
+| AMD RX 7800 XT，驅動 32.0.32031.5009（開發機也是這一版） | 同時解兩個 AV1 時，其中一個一直重複放過的那幾張，沒有錯誤；D3D11 也一樣。H.264、VP9 兩個同時是對的 | yt-browser 的 626，2026-12-22 | 這次沒有 AV1，之後做的時候要看 |
+| 同上 | 用 COPY 的 queue 把 NV12 複製到另一張 texture，寬不是 256 的倍數時（1920 就是）約一半的顏色是錯的，沒有錯誤；DIRECT 的 queue 是對的 | yt-browser 的 611，2026-12-21 | 不複製。之後要複製時用 DIRECT 的 |
+| 都一樣 | 一張超過 32 個 slice 的 H.264，FFmpeg 的硬體解碼不收 | moonlight-qt-deps 的 84，2026-11 | FFmpeg 說錯，換軟體 |
+
+反過來，有人比過是對的（FFmpeg 的 D3D12VA 解 H.264）：
+
+- NVIDIA GTX 1650 和 Intel UHD 630 各 27 張、AMD 214 張，和軟體解的每個 byte 都一樣（moonlight-qt-deps 的 84）；NVIDIA RTX 3080 Ti 的最後一張和 Media Foundation 解的一樣（plugcam 的 71）。
+- 這些都是讀回來比的，讀回來對不表示直接取樣也對（上面的 Arc 140T）。直接取樣的，Veyra 在 NVIDIA 上就是這樣用，沒有查到顏色壞掉的回報。
 
 ## machopo 已經有、用得上的
 
@@ -431,26 +616,63 @@ Chromium 的訊息（`video_decoder.mojom`），`README.md` 的那張表照著�
 | 卡住就結束 GPU process（Windows 30 秒） | `viz` 的 `gpu_watchdog.rs`，只看 `VizCompositorThread` 和 `CrGpuMain` |
 | 不用 `<video>` 也能餵 Viz | `crates/shell/tests/it/videos.rs`、`scripts/bench.py video` |
 
-## 第 1 段留給第 2 段的
+## 真的解碼器要接上的
 
-第 1 段（2026-12-24）做的是 Viz 那一側，解碼器用假的代替。第 2 段要接上的：
+第 1 段和第 2 段的 2a 到 2c（2026-12-24）用假的解碼器做完了 Viz、訊息和 renderer 那一側（假的用 FFmpeg 在 CPU 上解，畫面放在和 D3D12 的解碼器一樣的 texture 裡）。換成真的（FFmpeg 的 D3D12VA）時要接上這些，2026-12-25 都接上了（2d）：
 
-- **解碼器和 Viz 要拿到同一個 `GpuSharedImages`**：解碼器跟它要 device（`decoding_device`）、把解好的畫面放進去（`add_decoded_picture`）。現在 GPU process 的每一種輸出（`viz_main.rs`）各自在裡面建一個，要改成在外面建好，兩邊都給。
-- **解碼器關掉時，把它放進去、renderer 還沒拿的畫面拿掉**：現在只有被拿走、或被同號的換掉時才會不見。要多一個方法；renderer 的 process 結束時也用它。
-- **device 沒了的時候解碼器要自己放手**：`DecodingDevice` 留著 device，解碼器不放，舊的 device 就一直在。sandbox 裡的 GPU process 這時整個結束，不用管；沒有 sandbox 的（開發時用）才會碰到。
-- **給 FFmpeg 的是 D3D12 原本的 device**：`viz_platform` 裡有一個拿得出來的函式（`d3d12_device`），現在只給自己用。
+- **換大小時再看一次**：FFmpeg 讀到新的 SPS、問要用什麼格式的時候，新的大小照 `is_for_gpu` 和顯示卡說的再看一次，不行就說錯（`README.md` 的「什麼時候用硬體」）。
+- **能有幾個**：工廠的 `most` 回 `gpu_driver_bug_list::most_decoders` 說的；沒有 `TEXTURE_FORMAT_NV12` 的顯示卡沒有硬體解碼。
+- **給 FFmpeg 的是 D3D12 原本的 device**：從 `viz_platform` 的 `d3d12_device` 拿。FFmpeg 9.1 拿了不還：它只放掉自己建的 device，別人給的每次都多留一個參考。上游 2026-12-21 修了（`6c3b7c053c`），在 `machopo-v9.1-2` 裡。
+- **texture 標成可以同時存取**（`D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS`，經過 `AVD3D12VADeviceContext` 的 `resource_flags`）：Viz 正在畫的那一張，解碼器可能同時拿它當下一張的參考。兩條 queue 同時讀同一張 texture、又各自換它的狀態，D3D12 規定要有這個旗標。原型看不出來：這張 AMD 的卡要求參考和畫面分開放，兩邊碰不到同一張，標不標結果都一樣；不要求的卡就會碰到。Chromium（`d3d12_video_decoder_backend.cc`）和 GStreamer（`gstd3d12decoder.cpp`）的解碼器都標。
+- **Tier 1 的顯示卡用軟體**：它要求參考都放在同一個 texture array 裡，FFmpeg 沒有做，建解碼器時就說錯，和「格式不行」走同一條路。
 - **texture 的大小是解碼的大小，比畫面大**（1920 × 1080 的是 1920 × 1088）：`DecodingDevice::picture` 收「畫面在哪裡」，左上角不在 (0, 0) 也可以。FFmpeg 只說要裁掉多少（`crop_left`、`crop_top`……），由用的人算。
 - **還畫面是在 `CrGpuMain` 上叫 `held` 的 drop**（誰先發現顯示卡讀完了就是誰，Viz 是 Browser 的 thread 時可能是別的視窗的 `CrGpuMain`），而且可能正要畫下一個 frame：裡面只能做很快的事，例如放進 channel 告訴解碼的 thread，不能等。
+- **一次只建一個解碼器**：device 裡解碼的那一半（`ID3D12VideoDevice`）第一次有人要時才建，建的時候別的 thread 也來要，會說沒有（`E_NOINTERFACE`）。2026-12-25 在開發機上，32 條 thread 同時要，沒有鎖時跑 10 次都有人要不到（細看的 5 次都只有 1 條要得到）；一頁有兩部影片同時開始，其中一部就會無故用 CPU 解。所以建解碼器時拿一把鎖，32 條都要得到。是 Windows 還是驅動這樣，沒有查。
+
+### fork 的 `machopo-v9.1-2`
+
+2026-12-25 確認內容（`README.md` 的第 11 條）、試編、發 release（fork 的 `6f19a8a8cc`）。三個平台和 fuzzer 用的那一份，四種格式的樣本都和 `ffmpeg` 解的一樣。發之前先用內容完全一樣的暫存副本，在開發機的顯示卡上解過（`progress.md` 的「2d 的草稿在顯示卡上試」）。
+
+| 放什麼 | 為什麼 | 不放的話 |
+| --- | --- | --- |
+| H.264 和 VP9 的 D3D12VA，只有 Windows；綁定多了 `AVHWDeviceContext` 那幾個型別和函式 | 第 2 條、第 4 條 | 沒有硬體解碼 |
+| 上游的 `622fa044e3`、`c8e73da218`、`6c3b7c053c` | 壞掉的 H.264 讓硬體解碼的那條路**用到已經放掉的記憶體**；讀到 null；device 的參考不還 | 網頁的影片可以在 GPU process 裡弄壞記憶體 |
+| 上游的另外 14 條（下表） | 我們編進去的解碼器的越界、卡死 | 現在的 `<audio>` 和之後軟體解的 `<video>` 都碰得到，在 renderer 的 sandbox 裡 |
+| 我們自己的：送影片資料的 buffer 一直 map 著（`d3d12va_decode.c`，三十幾行） | Chromium 的 510：Intel 的驅動在 unmap 時有問題，它對所有 Intel 都這樣避開 | Intel 上可能出事，不知道會怎樣。**放了也沒有 Intel 的機器可以確認** |
+| `link.txt` 不列 `atomic`，綁定加 `AV_CODEC_FLAG_UNALIGNED` | `crates/media_ffmpeg/README.md` 記著的兩件 | 照舊自己補 |
+
+上游的 14 條，都是 9.1 出了（2026-11-19）之後在 `master` 上修的。`release/9.1` 到 2026-12-24 一條都沒有，所以等 9.1.1 也不一定有；`ci.py ffmpeg --check` 只看出了的版本，不會說。
+
+| 哪裡 | commit | 修什麼 |
+| --- | --- | --- |
+| AAC（`<audio>` 已經在用） | `32436feb17` | x86 的組合語言**越界寫入** |
+| | `2ae0be4642`、`e7d776b16d`、`4ed0aaec95` | 越界讀取（最後一條上游說不是安全問題） |
+| | `15e2ce76b4`、`38e3ad8a39` | 一小段資料解好幾分鐘 |
+| | `88fde4b874` | xHE-AAC 的立體聲有很大的爆音 |
+| Opus（`<audio>` 已經在用） | `9897ff07bb` | 越界讀取 |
+| H.264（軟體解碼） | `a08f7b803e`、`dd3c3e3f61` | 好幾條執行緒時互相等，永遠不動；單獨的一半（field）和一條執行緒時不一樣 |
+| VP9（軟體解碼） | `3a943f7135`、`35acaadc37`、`b30365ce8a`、`a6b0efc094` | 記憶體不夠時的**越界寫入**和 null |
+
+不拿的：
+
+- `921877e766` 和修它的 `bd3471a190`、`04b291b801`：擋「同一塊畫面重複解很多次」（會很慢，不會越界）。前後修了三次，最後兩條是 2026-12-23 的，等它穩定。
+- `adf4e8ed2c`：清空之後換 SPS 時的順序；我們清空時重建解碼器。
+- `5352a97abf`：只有開 `AV_CODEC_FLAG2_CHUNKS` 才碰得到，我們不開。
+- 其他的是最佳化，或我們沒有編的格式。
 
 ## 參考資料
 
 讀的原始碼：
 
-- Chromium：`media/base/video_decoder.h`、`media/renderers/video_renderer_impl.cc`；`media/gpu/windows/` 的 `d3d_video_decoder.{h,cc}`、`d3d11_video_decoder_wrapper`、`d3d12_video_decoder_backend.cc`、`d3d_texture_wrapper.cc`、`d3d11_copying_texture_wrapper.cc`、`d3d_h264_accelerator.cc`、`supported_profile_helpers.cc`、`d3d12_video_decoder_wrapper.cc`、`d3d_picture_buffer.cc`；`media/gpu/vaapi/` 的 `vaapi_wrapper.cc`、`vaapi_video_decoder.cc`；`media/gpu/mac/video_toolbox_decompression_session.cc`；`media/gpu/h264_decoder.{h,cc}`、`h264_dpb.cc`；`media/parsers/h264_parser.cc`；`media/mojo/mojom/video_decoder.mojom`；`media/mojo/services/mojo_video_decoder_service.cc`、`media/mojo/clients/mojo_video_decoder.cc`；`media/filters/decoder_stream.cc`、`decoder_selector.cc`；`media/renderers/default_decoder_factory.cc`；`third_party/blink/renderer/platform/media/web_media_player_impl.cc`；`content/gpu/gpu_main.cc`、`gpu/ipc/service/gpu_init.cc`；`gpu/config/gpu_driver_bug_list.json`、`software_rendering_list.json`；`media/base/media_switches.cc`；`ui/gfx/win/d3d_shared_fence.cc`、`gpu/command_buffer/service/shared_image/d3d_image_backing.cc`、`gpu/command_buffer/service/dawn_context_provider.cc`；`media/media_options.gni`；`media/parsers/jpeg_parser.cc`；安全的規則 `rule-of-2.md`；`ui/gl/swap_chain_presenter.cc`；刪掉 Media Foundation 解碼器的 `51f418c2a3`、第一個 D3D11 解碼器的審查（codereview.chromium.org 的 2534313004）。
-- Firefox：`dom/media/platforms/wmf/WMFVideoMFTManager.cpp`、`DXVA2Manager.cpp`；`gfx/thebes/DeviceManagerDx.cpp`；`gfx/layers/d3d11/FenceD3D11.cpp`、`gfx/webrender_bindings/RenderD3D11TextureHost.cpp`；`dom/media/platforms/ffmpeg/FFmpegVideoDecoder.cpp`、`dom/media/platforms/apple/AppleVTDecoder.cpp`；`dom/media/MediaFormatReader.cpp`；`toolkit/components/gfx/SanityTest.sys.mjs`、`SanityTestChecks.sys.mjs`；`media/ffvpx/config_override.h`、`d3d11va-separate-textures.patch`；`modules/libpref/init/StaticPrefList.yaml`；Bugzilla 的 1893427（為什麼換掉 Media Foundation）、1764200（找不到 VP9 的元件）；commit `3a31026d2e`、`0403c7748d`、`2c155106b0`。
+- Chromium：`media/base/video_decoder.h`、`media/renderers/video_renderer_impl.cc`；`media/gpu/windows/` 的 `d3d_video_decoder.{h,cc}`、`d3d11_video_decoder_wrapper`、`d3d12_video_decoder_backend.cc`、`d3d_texture_wrapper.cc`、`d3d11_copying_texture_wrapper.cc`、`d3d_h264_accelerator.cc`、`supported_profile_helpers.cc`、`d3d12_video_decoder_wrapper.cc`、`d3d_picture_buffer.cc`；`media/gpu/vaapi/` 的 `vaapi_wrapper.cc`、`vaapi_video_decoder.cc`；`media/gpu/mac/video_toolbox_decompression_session.cc`；`media/gpu/h264_decoder.{h,cc}`、`h264_dpb.cc`；`media/parsers/h264_parser.cc`；`media/mojo/mojom/video_decoder.mojom`；`media/mojo/services/mojo_video_decoder_service.cc`、`media/mojo/clients/mojo_video_decoder.cc`；`media/filters/decoder_stream.cc`、`decoder_selector.cc`；`media/renderers/default_decoder_factory.cc`；`third_party/blink/renderer/platform/media/web_media_player_impl.cc`；`content/gpu/gpu_main.cc`、`content/gpu/gpu_service_factory.cc`、`gpu/ipc/service/gpu_init.cc`；`media/mojo/services/` 的 `gpu_mojo_media_client_{win,mac,linux}.cc`、`media/gpu/chromeos/video_decoder_pipeline.cc`；`gpu/config/gpu_driver_bug_list.json`、`software_rendering_list.json`、`gpu_util.cc`（Intel 的裝置編號）；`media/gpu/windows/d3d12_helpers.{h,cc}` 和 commit `0853b2872831`；`media/base/media_switches.cc`；`ui/gfx/win/d3d_shared_fence.cc`、`gpu/command_buffer/service/shared_image/d3d_image_backing.cc`、`gpu/command_buffer/service/dawn_context_provider.cc`；`media/media_options.gni`；`media/parsers/jpeg_parser.cc`；安全的規則 `rule-of-2.md`；`ui/gl/swap_chain_presenter.cc`；刪掉 Media Foundation 解碼器的 `51f418c2a3`、第一個 D3D11 解碼器的審查（codereview.chromium.org 的 2534313004）。
+- Firefox：`dom/media/platforms/wmf/WMFVideoMFTManager.cpp`、`DXVA2Manager.cpp`；`gfx/thebes/DeviceManagerDx.cpp`；`gfx/layers/d3d11/FenceD3D11.cpp`、`gfx/webrender_bindings/RenderD3D11TextureHost.cpp`；`dom/media/platforms/ffmpeg/FFmpegVideoDecoder.cpp`、`dom/media/platforms/apple/AppleVTDecoder.cpp`；`dom/media/MediaFormatReader.cpp`、`dom/media/ipc/RemoteMediaManagerParent.cpp`、`dom/media/VideoUtils.cpp`；`toolkit/components/gfx/SanityTest.sys.mjs`、`SanityTestChecks.sys.mjs`；`media/ffvpx/config_override.h`、`d3d11va-separate-textures.patch`；`modules/libpref/init/StaticPrefList.yaml`；`widget/windows/GfxInfo.cpp`；Bugzilla 的 1893427（為什麼換掉 Media Foundation）、1764200（找不到 VP9 的元件）、1896823、1933755、2086938（Intel 上不共用 device）；commit `3a31026d2e`、`0403c7748d`、`2c155106b0`。
 - WebKit 的 `WebCoreDecompressionSession.mm`；macOS SDK 的 `VTDecompressionSession.h`（「callback invoked when frame decompression is complete」）。
 - FFmpeg 9.1：`libavcodec/decode.c`、`dxva2.c`、`dxva2_h264.c`、`h264dec.c`、`h264_slice.c`、`h264_refs.c`、`h264_picture.c`、`libavutil/hwcontext_d3d11va.c`、`hwcontext_d3d12va.c`。
 - FFmpeg 的 D3D12 解碼器的歷史：`libavcodec/d3d12va_decode.c`、`d3d12va_h264.c`、`libavutil/hwcontext_d3d12va.c` 的 commit（到 2026-12-24）。
-- D3D12 解碼的回報：FFmpeg trac 的 [10759](https://trac.ffmpeg.org/ticket/10759)、[NVIDIA 的論壇](https://forums.developer.nvidia.com/t/d3d12-creating-the-51st-video-decode-command-queue-in-a-process-removes-the-device-dxgi-error-driver-internal-error/390288)。
+- Ladybird（`master`，2026-12-24）：`Libraries/LibMediaCodecs/` 的 `FFmpeg/FFmpegD3D12VAVideoDecoder.cpp`、`Direct3D12/D3D12VideoDevice.cpp`；`Libraries/LibWebView/` 的 `PlatformFeatureDecisions.cpp`、`HelperProcess.cpp`；`Services/MediaServer/Rust/src/remote_video_decoder.rs`；`Libraries/LibMedia/Rust/src/limits.rs`；commit `12ca237fa8`、`fb092d8545`、`256e1bdba1`。
+- Firefox 的自我檢查的統計：它的[圖形資料網頁](https://firefoxgraphics.github.io/telemetry/)用的 `sanity-test-statistics.json`（2026-12-24 的）。
+- D3D12 解碼的回報：Veyra 的 [598](https://github.com/Likely7/Veyra-NRVideo/issues/598)（和它的 `src/pipeline/EnhanceGraph.cpp`）；yt-browser 的 [611](https://github.com/Tkg-tamagohan/yt-browser/issues/611)、[626](https://github.com/Tkg-tamagohan/yt-browser/issues/626)；[plugcam 的 71](https://github.com/Qwinty/plugcam/issues/71)；Ladybird 的 [18444](https://github.com/LadybirdBrowser/ladybird/issues/18444) 和 [`664e8b7453`](https://github.com/LadybirdBrowser/ladybird/commit/664e8b7453a8)；mpv 的 [17136](https://github.com/mpv-player/mpv/issues/17136)、FFmpeg 的 [21290](https://code.ffmpeg.org/FFmpeg/FFmpeg/issues/21290)；[moonlight-qt-deps 的 84](https://github.com/moonlight-stream/moonlight-qt-deps/pull/84)；GStreamer 的 [`4d87ffb8f3`](https://github.com/GStreamer/gstreamer/commit/4d87ffb8f3da)、[`751c504966`](https://github.com/GStreamer/gstreamer/commit/751c504966e5)；FFmpeg trac 的 [10759](https://trac.ffmpeg.org/ticket/10759)、[NVIDIA 的論壇](https://forums.developer.nvidia.com/t/d3d12-creating-the-51st-video-decode-command-queue-in-a-process-removes-the-device-dxgi-error-driver-internal-error/390288)（只看得到搜尋的摘要）；GStreamer 的 [`a2df44da7d`](https://github.com/GStreamer/gstreamer/commit/a2df44da7d88c55e1c3dec9b0291b027646ec22b) 和現在的 `gstd3d12device.cpp`。
+- 顯示卡記憶體不夠時會怎樣：微軟的 [Residency](https://learn.microsoft.com/windows/win32/direct3d12/residency)（超過系統給的預算，process 會不時被停住，或建東西失敗）。
+- 卡住：微軟的 [TDR](https://learn.microsoft.com/windows-hardware/drivers/display/timeout-detection-and-recovery)、[它的設定](https://learn.microsoft.com/windows-hardware/drivers/display/tdr-registry-keys)和 [`RemoveDevice`](https://learn.microsoft.com/windows/win32/api/d3d12/nf-d3d12-id3d12device5-removedevice)（device 沒了時所有的 fence 都會被叫醒）；Adobe 的 [Substance 3D Painter 的說明](https://experienceleague.adobe.com/en/docs/substance-3d-painter/using/technical-support/technical-issues/gpu-issues/gpu-drivers-crash-with-long-computations-tdr-crash)；Chromium 的 `gpu/ipc/common/gpu_watchdog_timeout.h`、`media/gpu/windows/d3d12_fence.cc`；Firefox 的 `gfx/layers/d3d11/TextureD3D11.cpp`、`gfx/layers/ipc/CompositorManagerChild.cpp`。
 - `cros-codecs`（`a050c6cd`）：`Cargo.toml`、`src/lib.rs`、`src/codec/h264/`、`src/decoder/stateless/h264.rs`。
 - wgpu-hal 30.0.1 的 `dx12`；wgpu 的 `CHANGELOG.md`（0.19 拿掉 D3D11 的後端）；微軟的 `D3D11On12`（`src/VideoDecode.cpp`）、`D3D12TranslationLayer`，和 `DirectX-Specs` 的 `d3d/IndependentDevices.md`。

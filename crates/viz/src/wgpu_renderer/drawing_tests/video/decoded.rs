@@ -5,6 +5,9 @@
 use super::*;
 use crate::{DecodedPlanes, DecodingDevice, TellClient};
 
+#[cfg(windows)]
+mod by_the_gpu;
+
 /// The textures a decoder left a picture in.
 #[derive(Debug)]
 pub(super) enum Textures {

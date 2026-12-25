@@ -10,12 +10,21 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 use windows::core::{IUnknown, Interface as _};
 
-/// The Direct3D 12 device that `device` is.
-pub(super) fn d3d12_device(device: &wgpu::Device) -> Result<ID3D12Device, String> {
+/// The Direct3D 12 device that `device` is, for a decoder to be made on: a
+/// reference of its own.
+pub fn d3d12_device(device: &wgpu::Device) -> Result<ID3D12Device, String> {
     // SAFETY: nothing is destroyed through it: all that is taken is a
     // reference of its own to the device.
     let hal = unsafe { device.as_hal::<Dx12>() }.ok_or("not a Direct3D 12 device")?;
     Ok(hal.raw_device().clone())
+}
+
+/// Whether the Direct3D 12 device that `device` is has been removed, as Windows
+/// does when its driver fails: nothing more comes of it. wgpu hears of that only
+/// from a call that fails for it, which not all do.
+pub fn is_device_removed(device: &wgpu::Device) -> bool {
+    // SAFETY: it only says how the device is, at any time, on any thread.
+    d3d12_device(device).is_ok_and(|device| unsafe { device.GetDeviceRemovedReason() }.is_err())
 }
 
 /// How large the picture of NV12 is that a texture made as `desc` has, if it

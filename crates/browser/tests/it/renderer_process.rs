@@ -151,6 +151,7 @@ fn child() {
         Some("a renderer that plays") => crate::audio_output::plays(),
         Some("sound nobody asked for") => crate::audio_output::sends_what_nobody_asked_for(),
         Some("a second channel for its sound") => crate::audio_output::asks_twice(),
+        Some("a renderer that plays a video") => crate::video_decoder::plays(),
         Some("an unknown frame sink") => {
             let msg = frame_sink_msg("a frame that can be right");
             rogue(|link| {
@@ -424,7 +425,7 @@ fn launching_in(role: &'static str, sandbox: Option<ipc::platform::Sandbox>) -> 
 }
 
 /// This test binary, to be started again as what `role` says ([`child`]).
-fn process_as(role: &'static str) -> browser::ChildProcess {
+pub(crate) fn process_as(role: &'static str) -> browser::ChildProcess {
     let mut command = Command::new(std::env::current_exe().expect("the test's own path"));
     command
         .args([

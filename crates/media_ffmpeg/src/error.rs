@@ -19,6 +19,8 @@ pub enum Error {
     /// `finish` was called. After a `flush`, packets are taken again.
     Finished,
     OutOfMemory,
+    /// The GPU's device is gone, which its driver failed on.
+    DeviceLost,
 }
 
 impl Error {
@@ -43,6 +45,7 @@ impl fmt::Display for Error {
             Self::FramesWaiting => "frames are waiting to be received",
             Self::Finished => "the decoder was told the stream ended",
             Self::OutOfMemory => "out of memory",
+            Self::DeviceLost => "the GPU device was lost",
         })
     }
 }

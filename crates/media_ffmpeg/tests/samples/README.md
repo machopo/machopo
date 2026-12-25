@@ -19,6 +19,8 @@ Short clips, taken out of their container (the crate reads none), and what an
 | `h264_cropped` | 96 by 64, of which 92 by 58 are shown, two pixels in from the left |
 | `h264_colors` | The full range, and primaries, transfer and matrix that differ from each other |
 | `h264_interlaced` | The even and the odd rows coded apart where that is shorter (MBAFF), each picture in two slices, and CAVLC in place of the others' CABAC |
+| `h264_grays` | 640 by 360, which some GPUs' decoders take: each picture is of one gray (Y is 30, 38 and so on), and comes with its own packet. Tests of other crates play it too |
+| `h264_large` | Large enough for GPUs' decoders, and with what they are given: 636 by 362 are shown of 640 by 368, two pixels in and four down; each picture is of four slices, and made from up to four others, before and after it; the tenth packet is a key that three pictures after it still go back past |
 | `h264_10bit`, `vp9_444` | What the crate says it doesn't support |
 
 The first four, all made by us from generated pictures and tones, are the
@@ -26,9 +28,9 @@ FFmpeg fork's (`machopo/make_samples.py` in github.com/machopo/grempreg, whose
 CI decodes them with each build). `make.py` made the others the same way:
 
 ```sh
-python3 crates/media_ffmpeg/tests/samples/make.py
+python3 crates/media_ffmpeg/tests/samples/make.py h264_grays
 ```
 
-It needs macOS (for HE-AAC's encoder, `afconvert`) and an `ffmpeg` with
-libx264 and libvpx-vp9. Encoders of another version write other bytes, so run
-it to add a clip, not to check these.
+It needs an `ffmpeg` with libx264 and libvpx-vp9, and macOS for `he_aac` and
+`he_aac_v2` (its `afconvert` encodes them). Encoders of another version write
+other bytes, so run it to add a clip, not to check these.

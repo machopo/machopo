@@ -9,9 +9,10 @@
 //! processes at the other ends of theirs, and Viz, which checks what the
 //! IO thread posts it by what the browser let each process do
 //! (`viz::SinkGrants`), as Viz's thread does, and draws nothing (what Viz
-//! does with what it takes isn't what is fuzzed here). The first renderer
-//! is the one taken over; the second only has sinks, which the first
-//! names.
+//! does with what it takes isn't what is fuzzed here). There is no GPU
+//! either, so a decoder is lost as it is made (what one does with its packets
+//! isn't fuzzed here). The first renderer is the one taken over; the second
+//! only has sinks, which the first names.
 //!
 //! An input is steps, each settled before the next (what it sent has
 //! reached Viz): the browser grants the first renderer something (made as
@@ -20,15 +21,15 @@
 //! sink (as the browser does: the renderer is told first), grants that
 //! sink, gives the second a sink, or lets go of the first; the first sends
 //! its sinks what it likes (made as its type says, naming what it was told
-//! most of the time), an acknowledgement, or bytes as they come, to
-//! whichever destination.
+//! most of the time), or its videos' decoders, an acknowledgement, or bytes as
+//! they come, to whichever destination.
 //!
 //! What it looks for: a panic, which would end the GPU process and every
 //! tab's drawing with it; a message of the first renderer's that Viz takes
 //! as a sink's it was never given, or a report that names any process but
-//! the first; and a message for a sink it was told of, sent before the
+//! the first; a message for a sink it was told of, sent before the
 //! grant reached Viz (not waiting for the GPU process to say it has it),
-//! that isn't reported.
+//! that isn't reported; and a decoder that it isn't told is lost.
 
 use std::collections::{HashSet, VecDeque};
 use std::thread::JoinHandle;
@@ -41,6 +42,9 @@ use ipc::endpoint::{self, Handler, IoLoop, Link, LoopHandle, Received};
 use ipc::local::{self, Local};
 use protocol::frame_sink_channel::{self, to_renderer};
 use protocol::gpu_channel::{self, RendererChannel, ToGpu, to_browser, to_gpu};
+use protocol::video_decoder::{
+    FromVideoDecoder, ToVideoDecoder, VideoDecoderClientMsg, VideoDecoderConfig, VideoDecoderMsg,
+};
 use protocol::viz::{
     ChildProcessId, FrameSinkBadMessage, FrameSinkId, SinkGrant, ToSink, VizHostMsg, VizMsg,
 };
@@ -71,6 +75,8 @@ pub struct Outcome {
     pub refused: Vec<FrameSinkBadMessage>,
     /// How many grants the first renderer heard Viz had.
     pub granted: u64,
+    /// How many decoders it heard it had lost.
+    pub lost_decoders: usize,
 }
 
 /// `bytes` as they are, with nothing around them: a tuple of bytes is
@@ -115,19 +121,49 @@ impl Handler<Local> for Browser {
 }
 
 /// A renderer's end of its channel to the GPU process: it reads what it
-/// is told, and the counts of the grants Viz has go to the harness.
-struct Renderer(Sender<u64>);
+/// is told, and the counts of the grants Viz has go to the harness, and what
+/// its decoders say.
+struct Renderer {
+    granted: Sender<u64>,
+    decoders: Sender<FromVideoDecoder>,
+}
+
+/// Where what a [`Renderer`] is told comes.
+struct RendererHeard {
+    granted: Receiver<u64>,
+    decoders: Receiver<FromVideoDecoder>,
+}
 
 impl Handler<Local> for Renderer {
     fn message(&mut self, mut message: Received<'_, Local>) -> Result<(), BadMessage> {
-        if message.destination() == to_renderer::GRANTED {
-            let granted = message.decode::<u64>()?;
-            self.0.send(granted).expect("the harness hears it");
+        match message.destination() {
+            to_renderer::GRANTED => {
+                let granted = message.decode::<u64>()?;
+                self.granted.send(granted).expect("the harness hears it");
+            }
+            to_renderer::VIDEO_DECODER => {
+                let told = message.decode::<FromVideoDecoder>()?;
+                self.decoders.send(told).expect("the harness hears it");
+            }
+            _ => {}
         }
         Ok(())
     }
 
     fn gone(&mut self, _: Gone) {}
+}
+
+/// Asked for no decoder: there is no GPU.
+struct NoDriver;
+
+impl viz::PictureDecoderFactory for NoDriver {
+    fn create(
+        &self,
+        _: viz::DecodingDevice,
+        _: &VideoDecoderConfig,
+    ) -> Result<Box<dyn viz::PictureDecoder>, viz::CantDecode> {
+        panic!("a decoder on no GPU")
+    }
 }
 
 /// The GPU process's IO thread, and what is around it.
@@ -144,10 +180,10 @@ struct Gpu {
     /// The first renderer's end of its channel; none once the GPU process
     /// ended it.
     taken_over: Option<Link<Local>>,
-    /// What it heard of the grants Viz has.
-    heard_granted: Receiver<u64>,
+    /// What it heard.
+    heard: RendererHeard,
     /// The other's end, which sends nothing, and what it heard.
-    _other: (Link<Local>, Receiver<u64>),
+    _other: (Link<Local>, RendererHeard),
     /// What the browser gave the renderers, which the first names.
     given: Given,
     /// The sinks the browser told the first of and hasn't granted Viz yet,
@@ -177,7 +213,15 @@ impl Gpu {
             endpoint::endpoint(browser_end, gpu_channel::config(true));
         let (gpu, gpu_endpoint) = endpoint::endpoint(gpu_end, gpu_channel::config(false));
         let (to_viz, viz) = unbounded();
-        viz::serve_gpu_channel(&handle, gpu_endpoint, gpu, None, to_viz, None, None).open();
+        let images = viz::GpuSharedImages::new();
+        let decoders = viz::VideoDecoders::new(images, Box::new(NoDriver), |_| {
+            panic!("something is decoded on no GPU")
+        });
+        let beside = viz::BesideViz {
+            video_decoders: Some(decoders),
+            ..viz::BesideViz::default()
+        };
+        viz::serve_gpu_channel(&handle, gpu_endpoint, gpu, to_viz, beside).open();
         let (told, told_browser) = unbounded();
         handle.serve(browser_endpoint, Browser(told));
         let connect = |process| {
@@ -199,11 +243,16 @@ impl Gpu {
                 .given(ends.writer)
                 .and_then(|end| end.into_endpoint(frame_sink_channel::config(false)))
                 .expect("the renderer is given its end");
-            let (heard, granted) = unbounded();
-            handle.serve(endpoint, Renderer(heard));
-            (link, granted)
+            let (granted, heard_granted) = unbounded();
+            let (decoders, heard_decoders) = unbounded();
+            handle.serve(endpoint, Renderer { granted, decoders });
+            let heard = RendererHeard {
+                granted: heard_granted,
+                decoders: heard_decoders,
+            };
+            (link, heard)
         };
-        let (taken_over, heard_granted) = connect(TAKEN_OVER);
+        let (taken_over, heard) = connect(TAKEN_OVER);
         let other = connect(OTHER);
         Self {
             io: handle,
@@ -213,7 +262,7 @@ impl Gpu {
             viz,
             grants: SinkGrants::default(),
             taken_over: Some(taken_over),
-            heard_granted,
+            heard,
             _other: other,
             given: Given::default(),
             told: VecDeque::new(),
@@ -313,6 +362,11 @@ impl Gpu {
         if link.send(destination, msg).is_err() {
             return false;
         }
+        // Viz is posted nothing of a decoder's: what comes after it is, of
+        // nothing that was ever retired, unless the channel ended before.
+        if destination == frame_sink_channel::to_gpu::VIDEO_DECODER {
+            let _ = link.send(frame_sink_channel::to_gpu::ACK_RETIRED, &0_u64);
+        }
         match self.next_for_viz() {
             VizMsg::Grant(process, SinkGrant::ChannelGone) => {
                 assert_eq!(process, TAKEN_OVER, "another's channel ended");
@@ -335,6 +389,29 @@ impl Gpu {
         true
     }
 
+    /// The first has a decoder of its do `msg`: one that it makes is lost at
+    /// once, and of any other nothing is said.
+    fn send_decoder(&mut self, msg: &ToVideoDecoder) {
+        let sent = self.send(frame_sink_channel::to_gpu::VIDEO_DECODER, msg);
+        assert!(
+            !sent || self.taken_over.is_some(),
+            "a decoder that is lost can't have too much to do: {msg:?}"
+        );
+        if sent && matches!(msg.msg, VideoDecoderMsg::Create(_)) {
+            // It may be told of others first, which bytes as they come made.
+            loop {
+                let told = self.heard.decoders.recv_timeout(WAIT);
+                let FromVideoDecoder { decoder, msg: told } =
+                    told.expect("the renderer is told of its decoder");
+                assert_eq!(told, VideoDecoderClientMsg::Lost);
+                self.outcome.lost_decoders += 1;
+                if decoder == msg.decoder {
+                    break;
+                }
+            }
+        }
+    }
+
     /// The end of an input: the first heard each grant Viz had, in order,
     /// as long as its channel was there.
     fn end(mut self) -> Outcome {
@@ -342,13 +419,14 @@ impl Gpu {
         if self.taken_over.is_some() {
             while u64::try_from(heard.len()).expect("a small number") < self.numbered {
                 heard.push(
-                    self.heard_granted
+                    self.heard
+                        .granted
                         .recv_timeout(WAIT)
                         .expect("the renderer is told each grant Viz has"),
                 );
             }
         }
-        heard.extend(self.heard_granted.try_iter());
+        heard.extend(self.heard.granted.try_iter());
         let counted: Vec<u64> = (1..=self.numbered).take(heard.len()).collect();
         assert_eq!(heard, counted, "the counts of the grants Viz has");
         self.outcome.granted = u64::try_from(heard.len()).expect("a small number");
@@ -377,7 +455,7 @@ pub fn run(data: &[u8]) -> Outcome {
         let len = usize::from(u16::from_le_bytes([*low, *high])).min(after.len());
         let (bytes, after) = after.split_at(len);
         rest = after;
-        match op % 10 {
+        match op % 11 {
             // A grant, made: of the first's sinks, or naming what either
             // was given, as the browser grants a renderer (never another's
             // sink to own or embed into, never the ends of its grants,
@@ -462,9 +540,19 @@ pub fn run(data: &[u8]) -> Outcome {
                 gpu.send(destination, &Raw(payload));
             }
             // The browser lets go of the first.
-            _ => {
+            9 => {
                 if !gpu.let_go {
                     gpu.grant(TAKEN_OVER, SinkGrant::HostGone);
+                }
+            }
+            // The first has one of its decoders do what it likes, made.
+            _ => {
+                let context = Context {
+                    given: &gpu.given,
+                    page: None,
+                };
+                if let Some(msg) = generate::<ToVideoDecoder>(bytes, &context) {
+                    gpu.send_decoder(&msg);
                 }
             }
         }
@@ -561,6 +649,15 @@ fn an_inputs_steps_are_taken() {
             "{bytes:?}"
         );
     }
+    // One of a decoder's: refused, not taken for another destination's.
+    let input = step(8, &[2, 0xff, 0xff, 0xff]);
+    assert_eq!(
+        run(&input),
+        Outcome {
+            refused: vec![FrameSinkBadMessage::Channel],
+            ..Outcome::default()
+        }
+    );
     // An acknowledgement, and the browser letting go: nothing taken.
     let mut input = step(8, &[&[1][..], &encoded(&5_u64)].concat());
     input.extend(step(9, &[]));
@@ -583,6 +680,21 @@ fn made_messages_name_what_the_renderer_was_given() {
         taken += run(&input).taken;
     }
     assert!(taken > 0, "{taken}");
+}
+
+#[test]
+fn made_messages_have_decoders_made() {
+    let mut lost = 0;
+    for seed in 0..50 {
+        let mut input = Vec::new();
+        for n in 0..8 {
+            input.extend(step(10, &crate::message_generator::bytes(seed * 8 + n, 64)));
+        }
+        let outcome = run(&input);
+        assert!(outcome.refused.is_empty(), "{outcome:?}");
+        lost += outcome.lost_decoders;
+    }
+    assert!(lost > 0, "{lost}");
 }
 
 #[test]

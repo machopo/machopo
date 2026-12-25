@@ -45,24 +45,31 @@
 
 mod begin_frame_source;
 mod bsp_tree;
+#[cfg(windows)]
+mod d3d12_video_decoder;
 mod decoded_pictures;
 mod display;
 mod display_scheduler;
 mod draw_polygon;
 mod filters;
 pub mod gpu_context;
+pub mod gpu_driver_bug_list;
 mod gpu_watchdog;
 pub mod hit_test;
 mod rounded_corner;
 mod sink_auth;
 pub mod surface_aggregator;
+pub mod test_decoder;
 mod thread;
 mod video;
+mod video_decoders;
 mod video_streams;
 mod viz_main;
 mod wgpu_renderer;
 
 pub use begin_frame_source::{BeginFrameClient, BeginFrameSource};
+#[cfg(windows)]
+pub use d3d12_video_decoder::D3d12VideoDecoders;
 pub use decoded_pictures::{DecodedPicture, DecodedPlanes, DecodingDevice};
 pub use display::{
     CopyFailure, DirectRenderer, Display, HitTestObserver, Pixels, SharedImageFailure, TellClient,
@@ -81,9 +88,13 @@ pub use thread::{
     FrameSinkManagerClient, VizThreadsWatched, spawn_viz_compositor_thread,
     spawn_viz_compositor_thread_watched, spawn_viz_compositor_thread_with_vsync,
 };
+pub use video_decoders::{
+    CantDecode, ClientVideoDecoders, Decoded, PastRoom, PictureDecoder, PictureDecoderFactory,
+    UnfinishedPicture, VideoDecoders,
+};
 pub use viz_main::{
-    BeforeDevice, EnterSandbox, GpuExit, GpuSandbox, MadeDevice, RendererChannels, run_gpu_process,
-    serve_gpu_channel,
+    BeforeDevice, BesideViz, EnterSandbox, GpuExit, GpuSandbox, MadeDevice, RendererChannels,
+    run_gpu_process, serve_gpu_channel,
 };
 pub use wgpu_renderer::{GpuSharedImages, MakeSurface, WgpuRenderer};
 // What drives `VizCompositorThread`'s `BeginFrame`s, for whoever starts it.

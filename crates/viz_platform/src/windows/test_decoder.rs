@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
     D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
     D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue,
-    ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
+    ID3D12Device, ID3D12Device5, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 use windows::core::Interface as _;
@@ -247,6 +247,18 @@ impl TestDecoder {
                 .SetEventOnCompletion(self.written, HANDLE::default())
         }
     }
+}
+
+/// Has `device` removed, as Windows does when its driver fails
+/// ([`is_device_removed`](super::is_device_removed)): only in this process.
+pub fn remove_device(device: &wgpu::Device) -> Result<(), String> {
+    let device = d3d12_device(device)?
+        .cast::<ID3D12Device5>()
+        .map_err(|err| err.to_string())?;
+    // SAFETY: it may be called at any time, on any thread: what is made of the
+    // device stays there, and fails.
+    unsafe { device.RemoveDevice() };
+    Ok(())
 }
 
 /// Holds a queue of wgpu's: nothing submitted to it from now on is done till

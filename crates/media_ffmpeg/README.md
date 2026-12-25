@@ -1,6 +1,6 @@
 # media_ffmpeg
 
-FFmpeg 的 H.264、VP9、AAC、Opus 解碼器，包成 safe 的 API（Chromium 的 `//media/ffmpeg`，和它的 `FFmpegVideoDecoder`、`FFmpegAudioDecoder` 對封包做的事）。它只解碼：壓縮的封包進來，畫面或聲音出去；不認得檔案格式（MP4、WebM）、網頁和畫面怎麼顯示，只依賴 `base`，Linux 上另外有 `libc`（`sanity.py deps` 檢查）。
+FFmpeg 的 H.264、VP9、AAC、Opus 解碼器，包成 safe 的 API（Chromium 的 `//media/ffmpeg`，和它的 `FFmpegVideoDecoder`、`FFmpegAudioDecoder` 對封包做的事）。它只解碼：壓縮的封包進來，畫面或聲音出去；不認得檔案格式（MP4、WebM）、網頁和畫面怎麼顯示，只依賴 `base`，Windows 上另外有 `windows`，Linux 上有 `libc`（`sanity.py deps` 檢查）。
 
 FFmpeg 是 C，所以這個 crate 可以寫 `unsafe`，論證在 `soundness.md`。
 
@@ -31,6 +31,16 @@ decoder.finish(); // 之後 receive 到 None：解碼器還留著的
 - 畫面和聲音可以留著、交給別的 thread，解碼器先關掉也沒關係。留著的畫面是解碼器的記憶體，多留一張就多配置一張。
 - **解碼器關掉、畫面都放掉之後，記憶體還給系統**。Linux 的 glibc 平常會自己留著大部分，所以開影像的解碼器時改它的設定（`src/memory.rs`）：整個 process 裡用 `malloc` 的，128 KiB 以上的都直接向系統要。
 
+### 顯示卡解（Windows）
+
+`D3d12VideoDecoder` 的用法一樣（`send` 一次、`receive` 到 `None`、`finish`），解析照舊是 FFmpeg，像素由顯示卡的驅動解（Direct3D 12），在 GPU process 裡用。不一樣的：
+
+- **建的時候給它 `ID3D12Device`**，畫面就留在那個 device 上：`D3d12VideoFrame` 拿得到 texture（NV12）和畫面在裡面的哪裡（`visible_rect`：texture 是解碼的大小，比畫面大）。拿著它的時候解碼器不會再寫那張 texture，丟掉就是還回去。
+- **顯示卡解不了的不會改用 CPU 解**，一律說錯：沒有影片解碼器、不是 8 bit 的 4:2:0、大小不行。`is_for_gpu` 由用的人給，每次串流說出大小時都會問，還沒碰到驅動。
+- **`receive` 不等顯示卡**：給的是 `UnfinishedVideoFrame`，顯示卡可能還在解。它的 `wait` 才等到做完、給 `D3d12VideoFrame`，所以不要在還有別的事的 thread 上叫。等之前可以先送下一包，顯示卡中間就不會停下來。不要的可以不等、直接丟掉。device 沒了是 `DeviceLost`。
+- **沒有 `flush`**：拖曳時丟掉、重建。FFmpeg 的 `flush` 不重建顯示卡的解碼器，有的驅動之後會解錯。
+- **壞的資料是錯**（`AV_EF_EXPLODE`）：CPU 解時 FFmpeg 會把缺的補起來再交，這裡不要驅動看到壞的。
+
 ## FFmpeg 從哪裡來
 
 `build.rs` 從我們的 fork（https://github.com/machopo/grempreg）的 release 下載編好的靜態函式庫和同一份標頭檔產生的綁定，放在 cargo 的資料夾（`~/.cargo/.grempreg/`），每次解開之前比對 `grempreg.txt` 的 SHA-256；不符、下載失敗、沒有這個平台都停下來，不換成別的版本。要有系統的 `curl`。
@@ -40,12 +50,6 @@ decoder.finish(); // 之後 receive 到 None：解碼器還留著的
 fuzzer（`--cfg fuzzing`）在 Linux 上連結同一個 release 的另一份（`-fuzz`）：帶 AddressSanitizer 和「走到哪裡」的標記，沒有組合語言。其他平台沒有這一份，fuzzer 連結平常的，建置時有警告。
 
 換一個 release：`python3 scripts/ci.py ffmpeg <tag>` 下載它、算雜湊、改寫 `grempreg.txt`；整個步驟見 `docs/README.md` 的「升級 FFmpeg」。FFmpeg 出了新的修正版時，每天的 CI 會失敗（`ci.py ffmpeg --check`）。
-
-fork 發下一個 release 時一起改的：
-
-- `link.txt` 不列 `atomic`：Linux 上 `configure` 找得到就列，但是沒有東西用到它。之後拿掉 `build/prebuilt.rs` 略過它的那一段。
-- `bindings.h` 加 `AV_CODEC_FLAG_UNALIGNED`（帶轉型的巨集，`bindgen` 不產生）。之後拿掉 `src/ffi.rs` 自己寫的。
-- 看新版有沒有 `a08f7b803e`：H.264 開多條執行緒時可能卡死的修正，9.1 沒有。我們的 fuzzer 沒有遇到過，也沒有特地試過。
 
 ## 測試
 
@@ -60,6 +64,8 @@ fork 發下一個 release 時一起改的：
 | `bad_data.rs` | 固定的幾百組改壞的封包 |
 | `decoder_fuzz.rs` | fuzzer 對解碼器做的事，和它自己的測試；重放 `fuzz/regressions/` |
 | `release.rs` | 下載和驗證（`build/prebuilt.rs`），用本機的資料夾代替 GitHub |
+
+顯示卡解的部分，單元測試（`src/d3d12.rs`）只到驅動之前：用 CPU 的 device（WARP），它不會解碼。真的解出來和 CPU 解的比，在 `viz` 的 `drawing_tests::video::decoded::by_the_gpu`，要自己指定才跑（`docs/testing.md` 的「測試的種類」）。
 
 FFmpeg 不會給、但是要擋住的畫面（行寬太短或是負的、超出記憶體、對不齊）用手做的 `AVFrame` 測，在 `src/` 各檔案的單元測試。樣本怎麼來的見 `tests/samples/README.md`。renderer 的 sandbox 裡真的解一段在 `shell` 的 `renderer_sandbox*` 測試。
 

@@ -79,6 +79,7 @@ pub mod request;
 pub mod retirement;
 pub mod sandbox;
 pub mod unverified;
+pub mod video_decoder;
 pub mod viz;
 pub mod webdriver;
 pub mod websocket;

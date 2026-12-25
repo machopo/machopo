@@ -6,14 +6,17 @@
 
 ## 步驟
 
-第 2、3 段開始時再切成小步。
+第 3 段開始時再切成小步。
 
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1a Viz 取樣 NV12：device 多開 `TEXTURE_FORMAT_NV12`，換成 RGB 的算法和三個 plane 的共用 | ✅ | 2026-12-24 |
 | 1b 把 D3D12 的 NV12 texture 包成 wgpu 的；Viz 讀完才還 | ✅ | 2026-12-24 |
 | 1c 新的訊息 `CreateDecodedImage` 和張數的上限；假播放器交已經在 GPU 上的畫面（和真的播放流程一樣先排 4 張） | ✅ | 2026-12-24 |
-| 2 解碼器放進 GPU process | | |
+| 2a GPU process 裡的解碼器：一個一條 thread、訊息、代、上限、壞訊息、卡住、device 沒了；解碼的是假的 | ✅ | 2026-12-24 |
+| 2b renderer 那一側：送封包、拿畫面、數 10 秒；GPU process 在解碼時結束過就不再解；假播放器改成送封包 | ✅ | 2026-12-24 |
+| 2c 擋驅動的清單、`--disable-accelerated-video-decode` | ✅ | 2026-12-24 |
+| 2d 真的解碼器：`grempreg` 帶 D3D12VA 的 release、`media_ffmpeg` 的硬體解碼器；最多兩張同時在解（`README.md` 的第 12 條）。macOS 和 Linux 上還沒有驗證新的 FFmpeg | ✅ | 2026-12-25 |
 | 3 接上 `<video>` | | |
 
 ## 驗收
@@ -34,6 +37,27 @@
 | 播放流程 | 只有 8 張 texture 的解碼器，17 張畫面每張都看得到、顏色對；放掉之後 8 張都還回來 | `cargo test -p shell --test it videos::` |
 | | compositor thread 停住、main thread 在等時照樣播到最後一張；GPU 沒了之後換一個解碼器接著看得到 | 同上 |
 | | 1080p 60 fps 和 4K 30 fps 不掉 frame | `python3 scripts/bench.py video` |
+
+### 第 2 段：解碼器放進 GPU process
+
+2a 到 2c 的解碼器是假的：FFmpeg 在 CPU 上解 H.264，把畫面寫進和 D3D12 的解碼器一樣的 texture（`viz` 的 `test_decoder`），其他都是真的。測上限和出錯時換成更假的，照封包裡寫的做（交幾張、等著不回來、失敗、弄掉 device）。
+
+| 領域 | 項目 | 怎麼驗證 |
+| --- | --- | --- |
+| 一整條路 | renderer 和 GPU process 各是自己的 process：renderer 送 H.264 的封包，Viz 畫出解好的那一張，顏色對；GPU process 沒了，renderer 的解碼器就是 `Lost` | `cargo test -p browser --test it video_decoder::` |
+| 播放流程 | 假播放器送封包、照時鐘顯示：30 張每張都看得到、顏色對，解碼器最多只多拿 8 張；放掉之後全部還回來 | `cargo test -p shell --test it videos::` |
+| | main thread 和 compositor thread 停住時照樣播；GPU 沒了之後，已經說過的畫面先給完再說不行，換成記憶體裡的接著看得到 | 同上 |
+| 什麼順序都對 | 三部影片同時各做 3,000 件隨機的事（送、拿、拖曳、結束、放掉畫面、丟掉解碼器、會失敗的封包）：每張畫面剛好來一次、剛好還一次、順序對，最後什麼都不剩 | `cargo test -p shell --test it video_decoders::` |
+| GPU process 那一側 | 時間跟著封包；滿 8 張時等；清空之後什麼舊的都不來；沒有了之後交出留著的；不行了只說一次；Browser 知道有沒有在解 | `cargo test -p viz --lib video_decoders` |
+| | 等一張時下一張已經交給顯示卡，不會有第三張；沒有下一包就馬上等；一包的畫面都給了才說它做完了；清空、關掉時還在解的丟掉，出錯時之前的照樣給 | 同上，和 `cargo test -p media_ffmpeg --lib d3d12::` |
+| | 32 個、清單說的 1 個和 0 個；驅動 5 秒沒回來時不收新的；device 沒了、renderer 走了，什麼都不留；驅動弄掉 device 之後不再解 | 同上 |
+| | 超過 4 包或 16 MiB、沒有了之後又送、同一個編號：告訴 Browser，結束那個 renderer | 同上，和 `cargo test -p viz --lib viz_main` |
+| | renderer 的通道在 device 建好、進了 sandbox 之後才讀；Browser 說不解就不解 | `cargo test -p viz --lib viz_main` |
+| renderer 那一側 | 放不下就晚一點送；每張都還；拖曳前的不給；GPU process 換過之後，舊的解碼器和畫面都不算數；說不通的回答不會讓它卡住 | `cargo test -p renderer --lib video_decoder` |
+| | 連續 10 次沒有回答才算不行，手上滿 8 張時不數；沒有人要看時，看的那條 thread 自己結束 | 同上 |
+| 出過事 | GPU process 在解碼時結束過一次，這次執行之後的都不解；解完才結束的不算 | `cargo test -p browser --lib gpu_host`、`cargo test -p browser --test it gpu_process::` |
+| 清單和開關 | 33 種顯示卡和驅動；`--disable-accelerated-video-decode` 傳得到 GPU process | `cargo test -p viz --lib gpu_driver`、`cargo test -p shell --lib decode_videos`、`cargo test -p shell --bin machopo` |
+| 被攻破的一邊 | 第四個 fuzzer 的 renderer、第五個的 GPU process 也說解碼器的訊息；第五個還看每張畫面剛好還一次 | `python3 scripts/test.py browser fuzz` |
 
 ## 做過的檢查
 
@@ -86,3 +110,134 @@
 | 哪些 texture 收（`viz` 的 `decoded_pictures.rs`、`viz_platform` 的 `nv12.rs`） | 18 | 4 條：好幾層的、有較小的 mip 的、不是 2D 的、一個像素好幾個取樣的 |
 | 什麼時候還、換了 device 的不畫（`viz` 的 `wgpu_renderer.rs`、`gpu_context.rs`、`decoded_pictures.rs`、`thread.rs`，和擋住 queue 的工具） | 13 | 1 條：在鎖裡還 |
 | 誰的、額度、告訴誰（`viz` 的 `decoded_pictures.rs`、`display.rs`、`thread.rs`，`compositor` 的 `shared_image.rs`） | 12 | |
+
+### 第 2 段（2a 到 2c）
+
+**測試**
+
+| 跑了什麼 | 結果 |
+| --- | --- |
+| `cargo test --workspace` 的每個執行檔，三個同時（兩個 proc macro 的 crate 另外用 cargo 跑） | 9,895 個通過、0 個失敗、4 個照設計跳過 |
+| `cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` | 都過 |
+| macOS arm64 和 Linux x86-64 的型別，在 Windows 上查的（`cargo clippy --target`；`protocol`、`compositor`、`viz_platform`、`viz`，連測試） | 都過；`renderer`、`browser`、`shell` 要那個平台的編譯器，沒有查 |
+| 和順序有關的測試重複跑：`viz` 的 `video_decoders`、`renderer` 的 `video_decoder`、`browser` 的端到端各 40 次；`shell` 的 `videos::` 16 次、換成 WARP 再跑；`video_decoders::` 換 960 組 seed | 都過 |
+| `python3 scripts/test.py browser fuzz --side-by-side`（五個，各 5 分鐘） | 沒有失敗：`renderer_message` 70,110 次、`compromised_renderer` 25,431 次、`gpu_message` 113,220 次、`renderer_to_gpu` 119,952 次、`gpu_to_renderer` 85,726 次（最後兩個也說解碼器的訊息） |
+| `python3 scripts/test.py media_ffmpeg fuzz --side-by-side`（四個，各 5 分鐘） | 沒有失敗：`h264` 115,050 次、`vp9` 240,739 次、`aac` 52,529 次、`opus` 124,380 次；留下的輸入再用 machopo 連結的那一份跑一次，也都過。Windows 上的 FFmpeg 沒有帶檢查，只看得到當掉 |
+| `python3 scripts/test.py boundary`、再 `--explore 20` | 84 個情境都符合預期；20 個新的 seed 都過 |
+| `python3 scripts/test.py scenarios --window` | 124 個都過，另外 1 個（`caret`）照設計跳過；pipe 和視窗像素的檢查都過 |
+
+沒有跑過的：macOS 和 Linux 上的測試；NVIDIA 和 Intel 的顯示卡。在顯示卡上真的解的，在下面的「2d 的草稿在顯示卡上試」。
+
+**量測**（`python3 scripts/bench.py video --runs 3`，做法和第 1 段的一樣；「在 GPU 上」這一種現在是送封包給 GPU process 那一側的解碼器，再一張一張拿回來，不含解碼：不管封包是什麼都交同一張灰的）
+
+| 影片 | 頁面 | 畫面 | 沒人看到 | 晚了 | CPU：複製進 GPU（排 10 張） | CPU：在 GPU 上（排 4 張） |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1080p 60 fps | 不動 | 300 | 0 (0) | 0 (0) | 14.4% | 6.6% |
+| 1080p 60 fps | 捲 | 300 | 0 (0) | 0 (0) | 9.1% | 3.1% |
+| 4K 30 fps | 不動 | 150 | 0 (0) | 0 (0) | 17.8% | 4.7% |
+| 4K 30 fps | 捲 | 150 | 0 (0) | 0 (0) | 15.3% | 2.8% |
+
+- 多了來回的訊息和一條解碼的 thread，CPU 和第 1 段的比沒有多：差的都在三次之間的差以內（在 GPU 上的那幾種，三次之間最多差 6 個百分點）。
+- 真的解碼器連起來要多少，等接上 `<video>` 再量；只有解碼的在 `details.md` 的「4. 誰等一張做完」。
+
+**找到、改掉的**
+
+- **renderer 的第一部影片可能以為沒有顯示卡**：macOS、`--no-sandbox` 和測試裡，GPU process 在 device 建好之前就開始讀 renderer 的通道，早到的 `Create` 找不到 device 就說不行。改成每個平台都等 device 建好才讀（`README.md` 的「訊息和上限」）。
+- 測試的替身有五個沒有上限的 channel，`sanity.py boundary` 找到的，改成有上限的。
+- 測試自己的錯：隨機順序的測試一開始會失敗，三處都是測試想的和規則不一樣，程式沒有錯。`Lost` 之前說過的畫面會先給完；會失敗的封包之後再說「沒有了」，不會交出留到最後的畫面；拖曳之前失敗過，和拖曳之後又送了會失敗的，要分開記。
+
+**不穩定的測試**
+
+- `shell` 的 `automation_pipe::discovery_tells_of_the_tabs` 在早一次的整個 workspace 裡失敗過一次（`killed` 和 `crashed` 對不上），單獨跑 30 次都過，這次整個 workspace 也過。和這份無關：Windows 上 CPU 滿載時，等分頁結束的 200 ms 不夠，之前的幾份 RFC 也記過。
+
+**mutation test**
+
+121 條（`mutations-2.toml`）。第一次跑抓到 119 條，漏了 2 條，補了測試之後也抓到了。抓到的裡面有 4 條是測試卡到時限（180 秒）：解碼器或它的 client 走了卻留著東西，測試在等它們結束。
+
+| 弄壞的 | 條數 | 漏了、之後補了測試的 |
+| --- | ---: | --- |
+| 誰能有解碼器、Browser 知不知道有沒有在解（`viz` 的 `video_decoders.rs`、`decoded_pictures.rs`） | 15 | |
+| client 能送多少、清空、結束（同上） | 17 | 1 條：清空了一次、解碼的 thread 還在忙，又清空一次時，中間丟掉的包要等下一包才說 |
+| 畫面是誰的、解碼器怎麼走（同上，和 `wgpu_renderer.rs`） | 18 | 1 條：已經關掉的解碼器失敗了，還說它不行了，而那個編號可能已經是下一個的 |
+| 每次叫驅動都有人看著（同上） | 5 | |
+| 擋驅動的清單（`viz` 的 `gpu_driver_bug_list.rs`） | 13 | |
+| GPU process 的通道（`viz` 的 `viz_main.rs`） | 4 | |
+| renderer 那一側（`renderer` 的 `video_decoder.rs`） | 39 | |
+| 多小的不解、訊息交給誰、誰先還（`protocol`、`compositor`、`renderer` 的 `child_process.rs`） | 5 | |
+| Browser 記得出過事、開關（`browser` 的 `gpu_host.rs`、`viz` 的 `viz_main.rs`、`shell` 的 `lib.rs`） | 5 | |
+
+### 2d 的草稿在顯示卡上試
+
+2026-12-25，同一台電腦，在 repo 和 fork 的暫存副本上，發 release 之前先試。兩個測試平常不跑（`#[ignore]`），一次跑一個；每次跑完看 Windows 的錯誤報告，從頭到尾沒有新的。
+
+| 試什麼 | 結果 |
+| --- | --- |
+| 一個解碼器，和 CPU 解的比：`h264_grays`；640 × 368 的 `h264_large`（四個 slice、B-frame、裁切）從頭，和從第 10 包的 key frame 開始（像拖曳之後）。一張一張畫，和留著 8 張再畫 | 每張由 Viz 畫出來的每個 byte 都一樣，時間、大小、色彩也是；跑了 3 次 |
+| 32 個解碼器同時解 `h264_large`，各自一條 thread | 第一次有 7 個、第二次有 31 個建不起來，剩下的都解完；改好之後 32 個都解完，每個的最後一張和 CPU 的一樣 |
+
+- **找到的**：好幾個解碼器同時建時，有的會說沒有硬體解碼（`details.md` 的「真的解碼器要接上的」）。草稿已經改成一次建一個，並加了一個平常就會跑、不解碼的測試：拿掉鎖時 10 次都失敗，有鎖時 10 次都過。
+- 草稿的 mutation test：17 條都抓到（`media_ffmpeg` 的 `d3d12.rs` 16 條，其中 1 條是卡到時限；一次建一個的 1 條）。只有顯示卡解的時候才看得出來的（交給 FFmpeg 的設定，例如 texture 可以同時存取）沒有放進去。
+- fork 的試編（[51628659858](https://github.com/machopo/grempreg/actions/runs/51628659858)）：Windows、macOS、Linux、fuzzer 用的四份都過。Linux 的 `link.txt` 不再有 `atomic`。同一天發了 `machopo-v9.1-2`（[51666701957](https://github.com/machopo/grempreg/actions/runs/51666701957)），四份也都過。
+- 沒有試的：GPU process 的 sandbox 裡（原型試過）、比 640 × 368 大的、`<video>` 的整條路。
+
+### 2d：換到 `machopo-v9.1-2`，接上真的解碼器
+
+2026-12-25，同一台電腦。程式和上一節在顯示卡上試過的草稿一樣，FFmpeg 換成發出來的 release。
+
+| 跑了什麼 | 結果 |
+| --- | --- |
+| `cargo test --workspace` 的每個執行檔，三個同時（兩個 proc macro 的 crate 和 doc test 另外用 cargo 跑） | 9,902 個通過（比 2a 到 2c 時多 7 個，都是真的解碼器的）、0 個失敗、6 個照設計跳過（2 個是要在顯示卡上解的）；doc test 8 個通過 |
+| `cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` | 都過。clippy 第一次停在 `rustc` 自己當掉（編第三方的 `thiserror-impl` 時），重跑就過；Windows 從 11 月底起記過 4 次，和這份無關 |
+| macOS arm64 和 Linux x86-64 的型別，在 Windows 上查的（`cargo clippy --target`；`media_ffmpeg`、`protocol`、`compositor`、`viz_platform`、`viz`，連測試） | 都過 |
+| `python3 scripts/test.py media_ffmpeg fuzz --side-by-side`（四個，各 5 分鐘） | 沒有失敗：`h264` 110,208 次、`vp9` 297,126 次、`aac` 57,365 次、`opus` 128,597 次；留下的輸入再跑一次也都過 |
+| `python3 scripts/test.py browser fuzz --side-by-side`（五個，各 1 分鐘：Browser 和訊息沒有改，看它編得起來） | 沒有失敗：`renderer_message` 8,635 次、`compromised_renderer` 3,775 次、`gpu_message` 19,804 次、`renderer_to_gpu` 17,734 次、`gpu_to_renderer` 14,519 次 |
+| `python3 scripts/test.py scenarios --window` | 124 個都過，另外 1 個（`caret`）照設計跳過；pipe 和視窗像素的檢查都過 |
+
+- **安全論證**（`crates/media_ffmpeg/soundness.md` 的「升級時」）：對著兩個 release 的差別看過。用到的標頭檔、`libavutil/buffer.c`、`get_buffer.c`、`pthread_frame.c` 一行都沒改；`h264_slice.c` 多告訴別的 thread 做到哪裡，「已經交出去、不能再畫」的判斷沒變，已知的例外還在；VP9 沒有多出重用畫面的地方。
+- 沒有再跑 `boundary`：2d 沒有動 Browser 和 renderer 之間的東西。
+- **在顯示卡上**（RX 7900 XTX，驅動 32.0.32031.5009，一次跑一個）：上一節的兩個測試用這個 release 各跑一次，都過：一個解碼器從頭和從中間解，每張和 CPU 解的一樣（0.73 秒）；32 個同時解，每個的最後一張也一樣（0.75 秒）。另外量了「先交下一張」，1080p 和 4K 各兩部，全速解了 84 次，張數都對，沒有比像素（`details.md` 的「4. 誰等一張做完」）。每次跑完看 Windows 的事件，沒有顯示卡的錯誤。
+- 還沒有的：macOS 和 Linux 上跑 `docs/README.md` 的「升級 FFmpeg」第 4 步。
+
+### 2d：最多兩張同時在解
+
+2026-12-25，同一台電腦（`README.md` 的第 12 條）。動到的是解碼的 thread（`viz` 的 `video_decoders.rs`）和 `media_ffmpeg` 的 `d3d12.rs`：`receive` 不等，`wait` 才等。訊息沒有改。
+
+| 跑了什麼 | 結果 |
+| --- | --- |
+| `cargo test --workspace` 的每個執行檔，三個同時（兩個 proc macro 的 crate 和 doc test 另外用 cargo 跑） | 9,875 個通過、1 個失敗（下面的 `browser` 那個，單獨跑都過）、6 個照設計跳過；另外的 38 個通過 |
+| `viz` 的 `video_decoders`，12 份同時、重複跑 | 132 次都過 |
+| mutation test（`mutations-2.toml`，共 151 條；這次改到的 `video_decoders.rs` 和 `d3d12.rs` 重跑，連同新加的 13 條） | 66 條都抓到，其中 9 條是測試卡到時限 |
+| `cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` | 都過 |
+| macOS arm64 和 Linux x86-64 的型別，在 Windows 上查的（同上一節） | 都過 |
+| `python3 scripts/test.py scenarios --window` | 124 個都過；pipe 和視窗像素的檢查都過 |
+| `python3 scripts/test.py media_ffmpeg fuzz --side-by-side`（四個，各 5 分鐘） | 沒有失敗：`h264` 86,796 次、`vp9` 244,231 次、`aac` 41,934 次、`opus` 112,954 次；留下的輸入再跑一次也都過 |
+| `python3 scripts/test.py browser fuzz --side-by-side`（五個，各 1 分鐘） | 沒有失敗：`renderer_message` 6,571 次、`compromised_renderer` 3,141 次、`gpu_message` 17,271 次、`renderer_to_gpu` 18,574 次、`gpu_to_renderer` 7,288 次 |
+
+- **在顯示卡上**（RX 7900 XTX，驅動 32.0.32031.5009，一次跑一個）：兩個測試改成和 thread 一樣，留一張沒等的、先送下一包，各跑一次都過：每張和 CPU 解的一樣（1.31 秒）；32 個同時解，每個的最後一張也一樣（1.31 秒）。全速解 48 次，張數都對，沒有比像素；沒有 B-frame 的影片，兩張同時比一次一張快 15%（4K）到 26%（1080p）（`details.md` 的「4. 誰等一張做完」）。每次跑完看 Windows 的事件，沒有顯示卡的錯誤。
+- **`viz` 的 `a_driver_that_loses_the_device_is_given_nothing_more` 時過時不過**：好幾個執行檔同時跑時，2 次沒過。它把 device 弄掉，最後看新的建不建得在顯示卡上，而舊的還有人拿著時建不出來。找到三個原因，都在測試裡，都改了：
+  - `viz_main` 的兩個測試結束時沒有叫替身的 IO thread 停，那條 thread 一直拿著解碼器和 device（2a 就有；正式的 GPU process 結束時會停）。輪到它們先跑，後面就不行。改了之後，每個測試開始時 device 都只剩自己的一份參考。
+  - 解碼的 thread 說結束了，過一下才放掉手上的最後一份。改成等到拿得到顯示卡。
+  - 建不在顯示卡上時退到 CPU 的，而那一個之後一直是這個 process 的，後面的測試都變慢。改成再試之前先放掉。
+  - 改完 12 份同時跑 132 次都過（同名的執行檔超過 10 個時 AMD 的驅動也會不給，`docs/limitations.md` 的「Viz、GPU 和記憶體」，現在等得到）。
+- **`media_ffmpeg` 的 `a_device_that_decodes_no_video_is_an_error` 約 5% 沒過**（2d 就有）：它數 device 的參考，而同一個 process 裡 CPU 的 device 只有一個，別的測試同時在用。改成輪流用，400 次都過。
+- **`browser` 的 `viz_in_a_gpu_process_draws_a_clients_frames` 只在 `shell`、`dom_js` 同時跑時沒過**，那樣跑每次都是：它要 GPU process 在 2 秒內結束。量了一次 3.4 秒，其中我們的部分 0.6 ms，其餘是 Windows 和驅動在收那個 process；`shell` 跑完之後同一個測試是 62 ms，單獨跑 59 ms。那個測試沒有解碼器，也不是這次的程式，沒有改；一次跑一個執行檔（`cargo test`）碰不到。
+- 一連跑好幾輪整個 `shell` 和 `browser` 時，要網路的測試會等不到而失敗：剛關掉的連線兩分鐘內還佔著 port，Windows 只有 16,384 個，一輪就用完（量到 16,722 條）。隔幾分鐘再跑就好，和程式無關。
+
+### rebase 到有 `<video>` 的 `main`
+
+2026-12-25，同一台電腦：前兩段 rebase 到 `main` 的 `fa79724f`（RFC 0264 的第 1 到 3 段）。程式的衝突都是兩邊各加了一行，沒有衝突但編不過的一處：軟體的解碼器（`media` 的 `ffmpeg_video_decoder`）要認得 `media_ffmpeg` 新的錯誤 `DeviceLost`。
+
+| 跑了什麼 | 結果 |
+| --- | --- |
+| `cargo test --workspace` 的每個執行檔，三個同時（兩個 proc macro 的 crate 和 doc test 另外用 cargo 跑） | 10,144 個通過、3 個失敗（下面）、6 個照設計跳過；另外的 38 個通過 |
+| `cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` | 都過 |
+| macOS arm64 和 Linux x86-64 的型別，在 Windows 上查的（這次多查 `media`） | 都過 |
+| `python3 scripts/test.py scenarios --window` | 126 個都過；pipe 和視窗像素的檢查都過 |
+
+顯示卡上的兩個測試和 fuzz 沒有再跑：rebase 沒有動到這份的解碼的程式和訊息。
+
+失敗的 3 個都和這份的程式無關，沒有改：
+
+- `browser` 的 `viz_in_a_gpu_process_draws_a_clients_frames`：和上一節的一樣。單獨跑 20 次都過，`browser` 整套單獨跑也過。
+- `browser` 的 `a_long_file_is_asked_for_again_as_it_is_played`：只要有別的測試同時跑就會時過時不過（只和上一個一起跑，30 次有 2 次；`browser` 整套單獨跑的那一次也沒過），完全單獨跑 20 次都過。它要播放器剛好向伺服器要 2 次；RFC 0264 的 1b 之後先下載的是 10 秒，這個檔案第 2 次很快就下載到，播放器播了約半秒就要第 3 次，關掉瀏覽器比那慢時就多一次。
+- `shell` 的 `a_session_with_a_hung_page_ends_in_time`：要在 4 秒內結束，三個執行檔同時跑時花了 4.45 秒；單獨跑 6 次都過。

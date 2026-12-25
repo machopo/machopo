@@ -1759,6 +1759,10 @@ pub enum VizHostMsg {
     /// and stops the display's VSync so; with nothing to forward, it does
     /// nothing.
     NeedsVSync(bool),
+    /// Whether a GPU process has its GPU decode videos: said before it has a
+    /// driver do any of that, and once the last of its decoders is gone. If the
+    /// process ends in between, that may be why.
+    DecodesVideos(bool),
 }
 
 /// The number of a Core Animation context (macOS's `CAContextID`,
@@ -1790,6 +1794,10 @@ pub enum FrameSinkBadMessage {
     /// GPU process keeps for it waits
     /// (`crate::frame_sink_channel::TO_RENDERER_QUEUE_LIMIT`).
     NotReading,
+    /// It sent one of its videos' decoders more than that has room for, or a
+    /// packet after the last, or it made two of one number
+    /// ([`crate::video_decoder::VideoDecoderMsg`]).
+    VideoDecoder,
 }
 
 /// `viz::CopyOutputResult`: the output as drawn, in physical pixels.

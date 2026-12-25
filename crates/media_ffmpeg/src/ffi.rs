@@ -8,11 +8,6 @@ mod bindings {
 
 pub use bindings::*;
 
-/// `AV_CODEC_FLAG_UNALIGNED`, a part of FFmpeg's ABI that the release's
-/// bindings leave out: a picture is cropped where the stream says, not at the
-/// nearest place whose address is aligned.
-pub const AV_CODEC_FLAG_UNALIGNED: std::ffi::c_int = 1;
-
 #[cfg(test)]
 mod tests {
     use std::ffi::CStr;

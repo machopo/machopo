@@ -108,6 +108,8 @@ base.workspace = true
 # (only test builds have the feature).
 mimalloc = { workspace = true, features = ["extended"] }
 driver.workspace = true
+# A renderer's decoders of videos, for the tests that have Viz decode one.
+renderer.workspace = true
 # The system's fonts as the browser has them, for the test that counts what
 # a renderer asks of them.
 text.workspace = true

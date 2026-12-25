@@ -1,6 +1,7 @@
 //! A video whose player hands its pictures to Viz as they are decoded, with
 //! their times, on a page whose main and compositor threads may be busy: it
-//! goes on without them.
+//! goes on without them. They are in memory, or a decoder of Viz's process has
+//! left them on the GPU, which the player sent the packets to.
 
 use std::collections::VecDeque;
 use std::process::Command;
@@ -17,19 +18,25 @@ use compositor::{
 };
 use compositor_paint::{DisplayItemList, PaintFlags, PaintOp};
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use gfx::{Color, PointF, Rect, RectF, Size, SizeF};
+use gfx::{Color, PointF, RectF, Size, SizeF};
 use ipc::TimeTicks;
 use protocol::LocalFrameToken;
 use protocol::renderer::CompositorMsg;
+use protocol::video_decoder::{DecodedPictureInfo, MAX_PICTURES_HELD, VideoDecoderConfig};
 use protocol::viz::{
-    ChildProcessId, CompositorFrameSinkSender, CopyOutputRequestId, DecodedPictureId, DisplayMsg,
-    FrameSinkClient, FrameSinkId, LocalSurfaceId, Mailbox, SharedImageLimits, VideoDecoderId,
-    VizHostMsg, VizInit, VizMsg, YuvColorSpace, YuvMatrix, YuvRange, chroma_size,
+    ChildProcessId, CompositorFrameSinkSender, CopyOutputRequestId, DisplayMsg, FrameSinkClient,
+    FrameSinkId, LocalSurfaceId, Mailbox, SharedImageLimits, VizHostMsg, VizInit, VizMsg,
+    YuvColorSpace, YuvMatrix, YuvRange, chroma_size,
 };
+use renderer::video_decoder::{GpuPicture, GpuVideoDecoder, Lost, Received, Sent};
+use viz::test_decoder::{PictureTextures, SoftwareDecoders, TexturePool, Track, grays, nth_gray};
 use viz::{
-    AggregatedFrame, DecodedPlanes, DecodingDevice, DirectRenderer, GpuSharedImages, Pixels,
-    VSyncSource, VSyncTick, WgpuRenderer,
+    AggregatedFrame, CantDecode, Decoded, DecodingDevice, DirectRenderer, GpuSharedImages,
+    PictureDecoder, PictureDecoderFactory, Pixels, UnfinishedPicture, VSyncSource, VSyncTick,
+    WgpuRenderer,
 };
+
+use crate::video_decoders::{Decoders, wait_until};
 
 /// How long what should come soon is waited for: much longer than it takes.
 const LONG: Duration = Duration::from_secs(60);
@@ -373,187 +380,44 @@ const COLOR_SPACE: YuvColorSpace = YuvColorSpace {
     range: YuvRange::Limited,
 };
 
-/// A texture of a decoder's, or two, with a picture in it.
-struct Textures {
-    planes: Vec<wgpu::Texture>,
-    /// The gray the picture is of.
-    gray: Option<u8>,
-    /// Puts one of another gray there.
-    write: Box<dyn FnMut(u8) + Send>,
+/// A video that is decoded in Viz's process.
+struct GpuVideo {
+    decoder: GpuVideoDecoder,
+    /// After its last packet the first comes again.
+    track: Track,
+    /// How many were sent.
+    sent: usize,
+    woken: Receiver<()>,
 }
 
-type MakeTextures = fn(&DecodingDevice, Size) -> Textures;
-
-/// How decoders have theirs: this system's the last way.
-const WAYS: &[MakeTextures] = &[
-    textures_apart,
-    #[cfg(windows)]
-    texture_together,
-];
-
-/// Y in one, U and V in the other.
-fn textures_apart(device: &DecodingDevice, size: Size) -> Textures {
-    let (device, queue) = (device.device().clone(), device.queue().clone());
-    let texture = |size: Size, format| {
-        device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d {
-                width: size.width,
-                height: size.height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        })
-    };
-    let planes = vec![
-        texture(size, wgpu::TextureFormat::R8Unorm),
-        texture(chroma_size(size), wgpu::TextureFormat::Rg8Unorm),
-    ];
-    let into = planes.clone();
-    let write = move |gray| {
-        for (texture, (sample, bytes)) in into.iter().zip([(gray, 1), (128, 2)]) {
-            let row = texture.width() * bytes;
-            let layout = wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(row),
-                rows_per_image: None,
-            };
-            let samples = vec![sample; (row * texture.height()) as usize];
-            queue.write_texture(texture.as_image_copy(), &samples, layout, texture.size());
-        }
-        queue.submit([]);
-        // There before anyone hears of it, as a decoder's is.
-        let written = wgpu::PollType::wait_indefinitely();
-        device.poll(written).unwrap();
-    };
-    Textures {
-        planes,
-        gray: None,
-        write: Box::new(write),
-    }
-}
-
-/// All in one of NV12.
-#[cfg(windows)]
-fn texture_together(device: &DecodingDevice, size: Size) -> Textures {
-    use viz_platform::windows::{nv12_texture, test_decoder::TestDecoder};
-    let mut decoder = TestDecoder::new(device.device()).unwrap();
-    let resource = decoder.texture(size).unwrap();
-    let texture = nv12_texture(device.device(), &resource).unwrap();
-    let samples = size.width as usize * size.height as usize;
-    let write = move |gray| {
-        let (y, uv) = (vec![gray; samples], vec![128; samples / 2]);
-        decoder.write(&resource, &y, &uv).unwrap();
-    };
-    Textures {
-        planes: vec![texture],
-        gray: None,
-        write: Box::new(write),
-    }
-}
-
-/// Stands in for a decoder on the GPU: it leaves its pictures, each of one
-/// gray, in a few textures of its own, and puts the next in one where Viz
-/// has let go of what was there.
-struct Decoder {
-    images: Arc<GpuSharedImages>,
-    device: DecodingDevice,
-    size: Size,
-    textures: Vec<Textures>,
-    /// Which of `textures` it may write.
-    free: Receiver<usize>,
-    give_back: Sender<usize>,
-    /// What each picture is of, by how many came before it.
-    gray: fn(u64) -> u8,
-    decoded: u64,
-}
-
-/// What Viz lets go of once it has drawn a picture for the last time.
-struct Held {
-    texture: usize,
-    give_back: Sender<usize>,
-}
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        // The decoder may have gone.
-        let _ = self.give_back.send(self.texture);
-    }
-}
-
-impl Decoder {
-    const TEXTURES: usize = 8;
-
-    /// Of pictures of `size`, on the device Viz draws with once it has one,
-    /// as it puts them there `way`.
-    fn new(
-        images: &Arc<GpuSharedImages>,
-        way: MakeTextures,
-        size: Size,
-        gray: fn(u64) -> u8,
-    ) -> Self {
-        let started = Instant::now();
-        let device = loop {
-            if let Some(device) = images.decoding_device() {
-                break device;
-            }
-            assert!(started.elapsed() < LONG);
-            std::thread::sleep(Duration::from_millis(1));
-        };
-        // Decoders' are of whole blocks, the picture at their top left.
-        let coded = Size::new(
-            size.width.next_multiple_of(16),
-            size.height.next_multiple_of(16),
-        );
-        let textures = (0..Self::TEXTURES).map(|_| way(&device, coded)).collect();
-        let (give_back, free) = unbounded();
-        for texture in 0..Self::TEXTURES {
-            give_back.send(texture).unwrap();
-        }
+impl GpuVideo {
+    /// `track`, which one of `decoders` begins to decode.
+    fn new(decoders: &Decoders, track: Track) -> Self {
+        let (decoder, woken) = decoders.create(track.size, track.extra_data);
         Self {
-            images: images.clone(),
-            device,
-            size,
-            textures,
-            free,
-            give_back,
-            gray,
-            decoded: 0,
+            decoder,
+            track,
+            sent: 0,
+            woken,
         }
     }
 
-    /// The next picture, once there is a texture for it.
-    fn decode(&mut self) -> DecodedPictureId {
-        let texture = self.free.recv_timeout(LONG).expect("Viz lets go of one");
-        let gray = (self.gray)(self.decoded);
-        let textures = &mut self.textures[texture];
-        if textures.gray != Some(gray) {
-            (textures.write)(gray);
-            textures.gray = Some(gray);
+    /// The next picture, once there is one.
+    fn next(&mut self) -> Result<GpuPicture, Lost> {
+        loop {
+            if let Received::Picture(picture) = self.decoder.receive()? {
+                return Ok(picture);
+            }
+            let packets = &self.track.packets;
+            while self
+                .decoder
+                .send(packets[self.sent % packets.len()], Some(Duration::ZERO))?
+                == Sent::Taken
+            {
+                self.sent += 1;
+            }
+            self.woken.recv_timeout(LONG).expect("it answers");
         }
-        let planes = match &textures.planes[..] {
-            [y, uv] => DecodedPlanes::Apart { y, uv },
-            all => DecodedPlanes::Together(&all[0]),
-        };
-        let held = Held {
-            texture,
-            give_back: self.give_back.clone(),
-        };
-        let visible = Rect::new(0, 0, self.size.width, self.size.height);
-        let picture = self.device.picture(planes, visible, held);
-        let id = DecodedPictureId {
-            decoder: VideoDecoderId(1),
-            number: self.decoded,
-        };
-        self.decoded += 1;
-        self.images
-            .add_decoded_picture(ChildProcessId::BROWSER, id, picture.expect("a picture"));
-        id
     }
 }
 
@@ -563,15 +427,16 @@ struct Played {
     shown: Vec<(usize, TimeTicks)>,
 }
 
-/// A video's player, whose decoder gives it pictures of one color.
+/// A video's player.
 struct Player {
     images: Arc<SharedImages>,
     stream: VideoStream,
     events: Receiver<VideoEvent>,
     memory: Arc<VideoMemory>,
     size: Size,
-    /// One on the GPU, if its pictures aren't copied there.
-    decoder: Option<Decoder>,
+    /// What gives it its pictures on the GPU. The others are of one gray, in
+    /// memory.
+    decoder: Option<GpuVideo>,
 }
 
 impl Player {
@@ -597,10 +462,11 @@ impl Player {
 
     fn picture(&mut self) -> ClientSharedImage {
         if let Some(decoder) = &mut self.decoder {
-            let picture = decoder.decode();
+            let GpuPicture { held, .. } = decoder.next().expect("its decoder goes on");
+            let id = held.id();
             let image = self
                 .images
-                .create_decoded(&self.memory, picture, COLOR_SPACE);
+                .create_decoded(&self.memory, id, COLOR_SPACE, held);
             return image.expect("room for as few as these");
         }
         let row = vec![128_u8; self.size.width as usize];
@@ -701,65 +567,74 @@ fn plays_on_while_nothing_else_does(page: &Page, mut player: Player, pictures: u
     drop(go_on);
 }
 
-/// A page drawn by the GPU, with a video whose decoder leaves its pictures
-/// there `way`, each lighter than the one before.
-fn page_with_decoder(way: MakeTextures) -> (Page, Player, Arc<GpuSharedImages>) {
+/// A page drawn by the GPU, with a video that `factory`'s decoders decode there,
+/// each picture lighter than the one before.
+fn page_with_decoder(factory: SoftwareDecoders) -> (Page, Player, Decoders) {
     let images = GpuSharedImages::new();
     let of_viz = images.clone();
     let mut page = Page::new(move || WgpuRenderer::offscreen(VIEWPORT, of_viz));
-    let mut player = Player::on(&mut page, SMALL);
+    let track = grays();
+    let mut player = Player::on(&mut page, track.size);
     page.run_till_it_is_drawn();
-    player.decoder = Some(Decoder::new(&images, way, SMALL, nth_gray));
-    (page, player, images)
+    let decoders = Decoders::new(&images, factory);
+    player.decoder = Some(GpuVideo::new(&decoders, track));
+    (page, player, decoders)
 }
 
-fn nth_gray(n: u64) -> u8 {
-    (30 + 8 * (n % 24)) as u8
+/// Those whose pictures are as this system's decoders leave them.
+fn software_decoders() -> SoftwareDecoders {
+    SoftwareDecoders::new(*PictureTextures::ALL.last().unwrap())
 }
 
-/// The video on `page` shows the picture that `before` came before.
-fn assert_shows(page: &Page, before: usize) {
+/// The video on `page` is of `gray`, black being 16 and white 235.
+fn assert_is_gray(page: &Page, gray: u8) {
     let shown = page.color_of_video();
-    let gray = (f32::from(nth_gray(before as u64)) - 16.0) * 255.0 / 219.0;
-    let near = |channel: &u8| (f32::from(*channel) - gray).abs() < 3.0;
-    assert!(shown[..3].iter().all(near), "{before}: {shown:?}, {gray}");
+    let expected = (f32::from(gray) - 16.0) * 255.0 / 219.0;
+    let near = |channel: &u8| (f32::from(*channel) - expected).abs() < 3.0;
+    assert!(shown[..3].iter().all(near), "{gray}: {shown:?}, {expected}");
 }
 
-/// A decoder on the GPU has all its pictures shown with its few textures,
-/// each picture as it is while it is shown: a texture is the decoder's again
-/// once another picture is shown, the last of them too, though nothing more
-/// is drawn.
+/// A decoder on the GPU has all its pictures shown with a few textures, each
+/// picture as it is while it is shown: the textures are the decoder's again once
+/// another picture is shown, the last picture's too, though nothing more is
+/// drawn.
 #[test]
 fn a_decoders_few_textures_show_all_its_pictures() {
-    for &way in WAYS {
-        let (page, mut player, _) = page_with_decoder(way);
-        for n in 0..Decoder::TEXTURES * 2 + 1 {
+    for &textures in PictureTextures::ALL {
+        let factory = SoftwareDecoders::new(textures);
+        let (page, mut player, _decoders) = page_with_decoder(factory.clone());
+        let mut last = 0;
+        for n in 0..30 {
             player.show_one();
-            assert_shows(&page, n);
+            last = nth_gray(n);
+            assert_is_gray(&page, last);
+            // Those that the player has, or is about to, the one before, and
+            // the next.
+            let out = factory.pictures_out();
+            assert!(out <= MAX_PICTURES_HELD + 2, "{textures:?}, {n}: {out}");
         }
-        let decoder = player.decoder.take().unwrap();
-        let free = || decoder.free.recv_timeout(LONG).expect("one more");
-        let mut others: Vec<_> = (1..Decoder::TEXTURES).map(|_| free()).collect();
-        assert!(decoder.free.is_empty(), "the one it shows");
+        player.decoder = None;
+        let out = |count| move || factory.pictures_out() == count;
+        wait_until("only the one it shows is out", out.clone()(1));
+        assert_is_gray(&page, last);
         drop(player);
-        others.push(free());
-        others.sort_unstable();
-        assert!(others.into_iter().eq(0..Decoder::TEXTURES));
+        wait_until("it has all its pictures back", out(0));
     }
 }
 
 /// So does a video whose decoder is on the GPU.
 #[test]
 fn a_video_decoded_on_the_gpu_plays_on_while_the_page_does_nothing() {
-    let (page, player, _) = page_with_decoder(WAYS[WAYS.len() - 1]);
+    let (page, player, _decoders) = page_with_decoder(software_decoders());
     plays_on_while_nothing_else_does(&page, player, 20);
 }
 
 /// Set in the process a test runs in by itself.
 const ALONE: &str = "MACHOPO_TEST_VIDEO_ALONE";
 
-/// The GPU lost with a decoder's textures on it, the video is seen again
-/// with another decoder's, on the one there is then.
+/// The GPU lost with a decoder's textures on it, the decoder is lost too, and
+/// there is no other, as what it decoded may be why. The video is seen again as
+/// its player decodes it by itself.
 #[test]
 fn a_video_decoded_on_the_gpu_is_seen_again_once_it_is_lost() {
     // All that is drawn in a process is on one device: lost here, other
@@ -777,15 +652,17 @@ fn a_video_decoded_on_the_gpu_is_seen_again_once_it_is_lost() {
         assert!(passed, "{stdout}{stderr}");
         return;
     }
-    let way = WAYS[WAYS.len() - 1];
-    let (page, mut player, images) = page_with_decoder(way);
+    let (page, mut player, decoders) = page_with_decoder(software_decoders());
     player.show_one();
     page.lose_the_gpu();
     player.hear(|event| *event == VideoEvent::ContextLost);
-    player.decoder = Some(Decoder::new(&images, way, SMALL, nth_gray));
+    // What it had told of went with the GPU.
+    let mut lost = player.decoder.take().unwrap();
+    let left = std::iter::from_fn(|| lost.next().ok()).count();
+    assert!(left <= MAX_PICTURES_HELD, "{left}");
+    assert!(GpuVideo::new(&decoders, grays()).next().is_err(), "another");
     player.show_one();
-    player.show_one();
-    assert_shows(&page, 1);
+    assert_is_gray(&page, 128);
 }
 
 /// The GPU lost with what was on it, a paused video's player hears of it,
@@ -867,6 +744,59 @@ impl Measured {
     }
 }
 
+/// Makes a picture of the same gray of any packet, and writes each texture once:
+/// what a decoder's own work costs the CPU isn't what is measured.
+struct AllGray;
+
+impl PictureDecoderFactory for AllGray {
+    fn create(
+        &self,
+        device: DecodingDevice,
+        config: &VideoDecoderConfig,
+    ) -> Result<Box<dyn PictureDecoder>, CantDecode> {
+        let textures = *PictureTextures::ALL.last().unwrap();
+        Ok(Box::new(Gray {
+            textures: TexturePool::new(device, textures, config.size),
+            size: config.size,
+            next: None,
+        }))
+    }
+}
+
+struct Gray {
+    textures: TexturePool,
+    size: Size,
+    /// The time of the picture that it has yet to give.
+    next: Option<Option<Duration>>,
+}
+
+impl PictureDecoder for Gray {
+    fn send(&mut self, _: &[u8], time: Option<Duration>) -> Result<(), CantDecode> {
+        self.next = Some(time);
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), CantDecode> {
+        Ok(())
+    }
+
+    fn receive(&mut self) -> Result<Option<Box<dyn UnfinishedPicture>>, CantDecode> {
+        let Some(time) = self.next.take() else {
+            return Ok(None);
+        };
+        Ok(Some(Box::new(Decoded {
+            picture: self.textures.gray(128)?,
+            time,
+            info: DecodedPictureInfo {
+                size: self.size,
+                pixel_aspect: None,
+                matrix: 1,
+                is_full_range: false,
+            },
+        })))
+    }
+}
+
 /// Five seconds of what `MACHOPO_BENCH_VIDEO` names, drawn by this
 /// computer's GPU for a display of 60 refreshes a second: how many of its
 /// pictures no one sees, and how many a refresh or more late. It says
@@ -883,11 +813,15 @@ fn bench_video() {
     let size = measured.video.map_or(SMALL, |video| video.size);
     let mut player = Player::on(&mut page, size);
     page.run_till_it_is_drawn();
+    let mut decoders = None;
     if measured.on_gpu {
-        // All of one gray, each texture is written once: what a decoder's
-        // costs the CPU isn't what is measured.
-        let way = WAYS[WAYS.len() - 1];
-        player.decoder = Some(Decoder::new(&images, way, size, |_| 128));
+        let decoders = decoders.insert(Decoders::new(&images, AllGray));
+        let track = Track {
+            size,
+            extra_data: &[],
+            packets: vec![&[0]],
+        };
+        player.decoder = Some(GpuVideo::new(decoders, track));
     }
     // A video is seen before it plays: the GPU has drawn one by then.
     player.show_one();

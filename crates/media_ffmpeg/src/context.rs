@@ -43,7 +43,9 @@ impl Context {
         // reads the container knows how many (Opus's header says, AAC's
         // doesn't), and leaves out some of its own after a seek.
         fields.flags2 |= ffi::AV_CODEC_FLAG2_SKIP_MANUAL.cast_signed();
-        fields.flags |= ffi::AV_CODEC_FLAG_UNALIGNED;
+        // A picture is cropped where the stream says, not at the nearest place
+        // whose address is aligned.
+        fields.flags |= ffi::AV_CODEC_FLAG_UNALIGNED.cast_signed();
         set_up(fields);
         this.set_extradata(extradata)?;
         // SAFETY: allocated for this codec, not opened yet, with no options.

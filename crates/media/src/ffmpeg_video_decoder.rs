@@ -78,14 +78,15 @@ fn threads(size: Size, cpus: u32) -> u32 {
         .clamp(2, 16)
 }
 
-/// What `error` says of the file.
+/// What `error` says of the file. (No device is lost where the CPU decodes.)
 fn of_file(error: FfmpegError) -> Error {
     match error {
         FfmpegError::Unsupported => Error::NotSupported,
         FfmpegError::InvalidData
         | FfmpegError::FramesWaiting
         | FfmpegError::Finished
-        | FfmpegError::OutOfMemory => Error::Malformed,
+        | FfmpegError::OutOfMemory
+        | FfmpegError::DeviceLost => Error::Malformed,
     }
 }
 

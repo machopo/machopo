@@ -1978,10 +1978,12 @@ def cmd_browser(args: argparse.Namespace) -> int:
     Viz, or bytes as they come (`gpu_message_fuzz.rs`); against the GPU
     process's side of a renderer's channel there, a renderer taken over
     whose messages are made, naming what the browser granted it, or bytes
-    as they come, in between the grants (`renderer_to_gpu_fuzz.rs`);
+    as they come, in between the grants (`renderer_to_gpu_fuzz.rs`; its
+    videos are told that there is no GPU to decode them);
     against a renderer's side of the same channel, a GPU process taken over
     whose messages are made, or bytes as they come, in between what the
-    renderer draws (`gpu_to_renderer_fuzz.rs`).
+    renderer draws and the videos it has decoded there
+    (`gpu_to_renderer_fuzz.rs`).
     Nothing they do reaches the network (the page is a server's in the
     process). On a failure it prints where the input is: put it in
     crates/browser/fuzz/regressions/ (the second's in its

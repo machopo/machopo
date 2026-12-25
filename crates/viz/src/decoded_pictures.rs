@@ -12,7 +12,7 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use gfx::{Rect, Size};
 use protocol::viz::{ChildProcessId, DecodedPictureId, YuvColorSpace, chroma_size, is_video_size};
@@ -20,6 +20,7 @@ use protocol::viz::{ChildProcessId, DecodedPictureId, YuvColorSpace, chroma_size
 use crate::display::SharedImageHandle;
 use crate::gpu_context::GpuContext;
 use crate::video::{PictureArea, PlaneConfig, VideoPicture};
+use crate::video_decoders::Decoder;
 use crate::wgpu_renderer::{GpuSharedImages, VideoImageBacking, VideoTextures};
 
 /// The planes a GPU's decoder leaves a picture in: Y, and U and V side by
@@ -108,6 +109,16 @@ impl DecodingDevice {
         &self.0.queue
     }
 
+    /// Whether the device is lost, though Viz may have yet to find that it is.
+    pub(crate) fn is_lost(&self) -> bool {
+        let Self(gpu) = self;
+        #[cfg(windows)]
+        if viz_platform::windows::is_device_removed(&gpu.device) {
+            return true;
+        }
+        gpu.is_lost()
+    }
+
     /// The picture at `visible_rect` of `planes`, textures of this device's
     /// whose samples are all there: nothing the GPU has yet to do writes
     /// them. Nothing may till `held` is dropped, which it is once the
@@ -137,6 +148,7 @@ impl DecodingDevice {
             bind_group,
             area,
             held: Box::new(held),
+            _held_till_image: None,
         })
     }
 }
@@ -149,9 +161,27 @@ pub struct DecodedPicture {
     bind_group: wgpu::BindGroup,
     area: PictureArea,
     held: Box<dyn Any + Send + Sync>,
+    _held_till_image: Option<Box<dyn Any + Send + Sync>>,
 }
 
 impl DecodedPicture {
+    /// Holds `held` for as long as it does what it was made with, and drops it
+    /// after that.
+    pub(crate) fn and_held(self, held: impl Send + Sync + 'static) -> Self {
+        Self {
+            held: Box::new((self.held, held)),
+            ..self
+        }
+    }
+
+    /// Holds `held` till an image is made of it, or none ever is.
+    pub(crate) fn and_held_till_image(self, held: impl Send + Sync + 'static) -> Self {
+        Self {
+            _held_till_image: Some(Box::new(held)),
+            ..self
+        }
+    }
+
     /// As a shared image, its samples standing for what `color_space` says.
     fn into_image(self, color_space: YuvColorSpace) -> SharedImageHandle {
         Arc::new(VideoImageBacking {
@@ -170,11 +200,39 @@ impl DecodedPicture {
     }
 }
 
+type Pictures = HashMap<(ChildProcessId, DecodedPictureId), DecodedPicture>;
+
 /// The pictures decoders left that no client has made an image of yet, by
-/// whose the decoder is.
+/// whose the decoder is, and the decoders.
 #[derive(Default)]
 pub(crate) struct DecodedPictures {
-    pictures: Mutex<HashMap<(ChildProcessId, DecodedPictureId), DecodedPicture>>,
+    pictures: Mutex<Pictures>,
+    /// Those that may have something on the device, and some that are gone.
+    decoders: Mutex<Vec<Weak<Decoder>>>,
+}
+
+impl DecodedPictures {
+    // Whatever a decoder does as a picture is given back is not done while
+    // this is held.
+    fn pictures(&self) -> MutexGuard<'_, Pictures> {
+        self.pictures.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn decoders(&self) -> MutexGuard<'_, Vec<Weak<Decoder>>> {
+        self.decoders.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Has every decoder let go of the device, which is lost or no longer
+    /// Viz's, and what they left there go with it: while something holds it,
+    /// some systems make no other.
+    pub(crate) fn lose_device(&self) {
+        let decoders = std::mem::take(&mut *self.decoders());
+        for decoder in decoders.iter().filter_map(Weak::upgrade) {
+            decoder.lose_device();
+        }
+        let pictures = std::mem::take(&mut *self.pictures());
+        drop(pictures);
+    }
 }
 
 impl GpuSharedImages {
@@ -186,21 +244,40 @@ impl GpuSharedImages {
 
     /// `picture`, which a decoder of `process`'s left as `id`, for the
     /// process to make a shared image of. Before it hears that there is one.
+    /// The one that was there as `id`, if any, is returned: it goes back to its
+    /// decoder as it is dropped.
     pub fn add_decoded_picture(
         &self,
         process: ChildProcessId,
         id: DecodedPictureId,
         picture: DecodedPicture,
-    ) {
-        let mut pictures = self
+    ) -> Option<DecodedPicture> {
+        self.decoded.pictures().insert((process, id), picture)
+    }
+
+    /// `process` is done with the picture that a decoder of its left as `id`:
+    /// it goes back to the decoder, unless an image was made of it, which then
+    /// gives it back as it goes.
+    pub(crate) fn release_decoded_picture(&self, process: ChildProcessId, id: DecodedPictureId) {
+        let picture = self.decoded.pictures().remove(&(process, id));
+        drop(picture);
+    }
+
+    /// As [`Self::release_decoded_picture`], for all of `process`'s: it is gone.
+    pub(crate) fn release_decoded_pictures_of(&self, process: ChildProcessId) {
+        let pictures: Vec<_> = self
             .decoded
-            .pictures
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let before = pictures.insert((process, id), picture);
-        // Whatever its decoder does as it is given back, not in the lock.
+            .pictures()
+            .extract_if(|(of, _), _| *of == process)
+            .collect();
         drop(pictures);
-        drop(before);
+    }
+
+    /// `decoder` may leave something on the device from now on.
+    pub(crate) fn decodes(&self, decoder: &Arc<Decoder>) {
+        let mut decoders = self.decoded.decoders();
+        decoders.retain(|decoder| decoder.strong_count() > 0);
+        decoders.push(Arc::downgrade(decoder));
     }
 
     /// The picture a decoder of `process`'s left as `id`, as a shared image
@@ -211,12 +288,7 @@ impl GpuSharedImages {
         id: DecodedPictureId,
         color_space: YuvColorSpace,
     ) -> Option<SharedImageHandle> {
-        let mut pictures = self
-            .decoded
-            .pictures
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let picture = pictures.remove(&(process, id))?;
+        let picture = self.decoded.pictures().remove(&(process, id))?;
         Some(picture.into_image(color_space))
     }
 }

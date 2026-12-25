@@ -129,11 +129,5 @@ pub fn system_libraries(folder: &Path) -> Result<Vec<String>, String> {
     let list = folder.join("link.txt");
     let list =
         std::fs::read_to_string(&list).map_err(|error| format!("{}: {error}", list.display()))?;
-    Ok(list
-        .split_whitespace()
-        // `configure` lists it on Linux whenever it finds it; nothing built
-        // uses it, and not every Linux that builds machopo has it.
-        .filter(|library| *library != "atomic")
-        .map(str::to_owned)
-        .collect())
+    Ok(list.split_whitespace().map(str::to_owned).collect())
 }

@@ -47,6 +47,8 @@ pub mod trace;
 pub mod url_fixup;
 pub mod windowless;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 /// The renderer's script engines (its `ScriptEngineFactory`): V8, and
 /// wasmtime for a document that declares its scripts wasm; V8 for a
 /// dedicated worker's.
@@ -136,10 +138,31 @@ pub fn gpu_main(start: GpuStart) -> u8 {
         );
         return NO_CHANNEL_EXIT;
     };
-    match viz::run_gpu_process(channel, start.watchdog, start.sandbox) {
+    match viz::run_gpu_process(channel, start.watchdog, start.sandbox, picture_decoders()) {
         viz::GpuExit::Ended => 0,
         viz::GpuExit::NotStarted => 3,
     }
+}
+
+/// What decodes the renderers' videos on this system's GPUs, where anything here
+/// does.
+fn picture_decoders() -> Option<Box<dyn viz::PictureDecoderFactory>> {
+    #[cfg(windows)]
+    return Some(Box::new(viz::D3d12VideoDecoders::default()));
+    #[cfg(not(windows))]
+    None
+}
+
+/// Only the CPU decodes videos, as Chromium's switch.
+pub const DISABLE_ACCELERATED_VIDEO_DECODE_SWITCH: &str = "--disable-accelerated-video-decode";
+
+/// Whether the browser's switches said so ([`disable_accelerated_video_decode`]).
+static ONLY_THE_CPU_DECODES_VIDEOS: AtomicBool = AtomicBool::new(false);
+
+/// The browser's switches say [`DISABLE_ACCELERATED_VIDEO_DECODE_SWITCH`]: the
+/// GPU processes it starts are told.
+pub fn disable_accelerated_video_decode() {
+    ONLY_THE_CPU_DECODES_VIDEOS.store(true, Ordering::Relaxed);
 }
 
 /// Viz as a GPU process of its own, `executable` started again as one
@@ -149,7 +172,8 @@ pub fn gpu_main(start: GpuStart) -> u8 {
 /// buffers it draws the window into shown by `presentation` where the
 /// browser shows them. It is started in its sandbox, or enters it (unless
 /// the browser was told `--no-sandbox`), has the watchdog the browser's
-/// switches say, and only the listed part of the browser's environment.
+/// switches say, may decode videos on its GPU unless they say not, and has
+/// only the listed part of the browser's environment.
 /// Once none can run, Viz is what `fall_back` makes, if there is one.
 pub fn gpu_process_launcher(
     executable: std::path::PathBuf,
@@ -189,6 +213,7 @@ pub fn gpu_process_launcher(
         vsync,
         fall_back,
         presentation,
+        decodes_videos: !ONLY_THE_CPU_DECODES_VIDEOS.load(Ordering::Relaxed),
     }
 }
 
@@ -297,4 +322,25 @@ pub fn to_url(arg: &str) -> String {
         .or_else(|_| std::env::current_dir().map(|dir| dir.join(path)))
         .unwrap_or_else(|_| path.to_owned());
     browser::loader::file_url(&absolute).unwrap_or_else(|| arg.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_gpu_processes_may_decode_videos_unless_the_browser_is_told_otherwise() {
+        let may_decode = || {
+            let output = protocol::gpu_channel::GpuOutput::Offscreen(gfx::Size::new(1, 1));
+            match gpu_process_launcher("machopo".into(), output, None, None, None) {
+                browser::GpuLauncher::Process { decodes_videos, .. } => decodes_videos,
+                _ => panic!("a GPU process's"),
+            }
+        };
+        assert!(may_decode());
+        disable_accelerated_video_decode();
+        assert!(!may_decode());
+        // For the other tests in this process.
+        ONLY_THE_CPU_DECODES_VIDEOS.store(false, Ordering::Relaxed);
+    }
 }

@@ -379,6 +379,9 @@ pub fn viz_host_event(msg: VizHostMsg) -> Option<(Option<TabId>, ContentsEvent)>
         VizHostMsg::NeedsVSync(on) => {
             Some((None, ContentsEvent::Gpu(GpuHostEvent::NeedsVSync(on))))
         }
+        VizHostMsg::DecodesVideos(on) => {
+            Some((None, ContentsEvent::Gpu(GpuHostEvent::DecodesVideos(on))))
+        }
     }
 }
 
@@ -18062,6 +18065,10 @@ mod tests {
                 FrameSinkBadMessage::NotReading,
                 BadMessageReason::NotReadingViz,
             ),
+            (
+                FrameSinkBadMessage::VideoDecoder,
+                BadMessageReason::VideoDecoder,
+            ),
         ] {
             assert!(
                 matches!(
@@ -18105,6 +18112,10 @@ mod tests {
             assert!(matches!(
                 viz_host_event(VizHostMsg::NeedsVSync(on)),
                 Some((None, ContentsEvent::Gpu(GpuHostEvent::NeedsVSync(o)))) if o == on
+            ));
+            assert!(matches!(
+                viz_host_event(VizHostMsg::DecodesVideos(on)),
+                Some((None, ContentsEvent::Gpu(GpuHostEvent::DecodesVideos(o)))) if o == on
             ));
         }
         let browsers = FrameSinkId {

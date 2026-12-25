@@ -22,6 +22,10 @@ base.workspace = true
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 libc.workspace = true
 
+# The device that the GPU decodes on.
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+
 [build-dependencies]
 flate2.workspace = true
 sha2.workspace = true
@@ -33,3 +37,7 @@ base.workspace = true
 flate2.workspace = true
 sha2.workspace = true
 tar.workspace = true
+
+# A device of the CPU's, for the tests.
+[target.'cfg(windows)'.dev-dependencies]
+windows = { workspace = true, features = ["Win32_Graphics_Direct3D"] }

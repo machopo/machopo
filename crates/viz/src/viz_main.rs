@@ -30,6 +30,7 @@ use protocol::gpu_channel::{
     to_browser, to_gpu,
 };
 use protocol::message_name::Named;
+use protocol::video_decoder::ToVideoDecoder;
 #[cfg(target_os = "macos")]
 use protocol::viz::CaContextId;
 use protocol::viz::{
@@ -40,6 +41,7 @@ use serde::Serialize;
 
 use crate::gpu_watchdog::{GpuWatchdog, Watchdog, WatchedThread};
 use crate::thread::{FrameSinkManagerClient, VizThreadsWatched};
+use crate::video_decoders::{ClientVideoDecoders, PastRoom, PictureDecoderFactory, VideoDecoders};
 use crate::{GpuSharedImages, SoftwareVSyncSource, VSyncSource, VSyncTick, WgpuRenderer};
 
 /// How many of the browser's display's ticks wait for Viz: as many as the
@@ -56,15 +58,14 @@ pub type OnBufferReleased = Box<dyn Fn(u32) -> bool + Send>;
 /// in it says (Chromium's `GpuSandboxHelper`, which `GpuInit` has start
 /// the sandbox).
 pub enum GpuSandbox {
-    /// Before Viz runs (first thing in the process), or not at all: the
-    /// renderers' channels are read as they come.
+    /// Before Viz runs (first thing in the process), or not at all.
     BeforeViz,
     /// On `CrGpuMain`, once it has made Viz's device and its window's
     /// presenter, before Viz draws: what loading the driver does that the
     /// sandbox wouldn't let it (open its files and devices, start its
     /// threads) is done by then. The renderers' channels are held unread
-    /// until it has entered, so every byte a renderer sends is read in the
-    /// sandbox.
+    /// until it has entered, not just till the device is made, so every byte
+    /// a renderer sends is read in the sandbox.
     OnceDeviceMade(BeforeDevice),
 }
 
@@ -102,6 +103,9 @@ pub enum GpuExit {
 /// says Viz starts with, then each message to Viz, and the renderers'
 /// channels.
 struct GpuChannel<P: Platform> {
+    /// What decodes the renderers' videos on the GPU: none if nothing does
+    /// here, or once the browser says that nothing is to.
+    video_decoders: Option<Arc<VideoDecoders>>,
     /// Where the first message goes, kept after it came: let go of as the
     /// channel is over, it tells whoever waits there that the browser has
     /// gone.
@@ -168,6 +172,9 @@ impl<P: Platform> Handler<P> for GpuChannel<P> {
                 }
                 let init = self.init.as_ref().ok_or(BadMessage::Rejected)?;
                 let first = message.decode::<GpuInit>()?;
+                if !first.decodes_videos {
+                    self.video_decoders = None;
+                }
                 if init.send(first).is_err() {
                     tracing::debug!("the GPU process ended before Viz started");
                 }
@@ -267,12 +274,23 @@ impl<P: Platform> GpuChannel<P> {
         };
         // Viz can tell it what it tells its sinks from now on; what it
         // sends is read once the process may read it.
+        let to_decoders_client = link.clone();
+        let video_decoders =
+            ClientVideoDecoders::new(process, self.video_decoders.clone(), move |msg| {
+                send_on(
+                    &to_decoders_client,
+                    frame_sink_channel::to_renderer::VIDEO_DECODER,
+                    &msg,
+                    "what a renderer's decoder says after its channel",
+                );
+            });
         self.renderer_channels.serve(
             endpoint,
             FromRenderer {
                 process,
                 viz,
                 browser: self.link.clone(),
+                video_decoders,
                 refused: None,
             },
         );
@@ -366,6 +384,8 @@ struct FromRenderer<P: Platform> {
     viz: Sender<VizMsg>,
     /// The channel to the browser, to tell it what the process got wrong.
     browser: Link<P>,
+    /// Those that the process has here, which go with the channel.
+    video_decoders: ClientVideoDecoders,
     /// What the message the channel was ended for got wrong, if it was
     /// read.
     refused: Option<FrameSinkBadMessage>,
@@ -388,6 +408,14 @@ impl<P: Platform> Handler<P> for FromRenderer<P> {
             }
             frame_sink_channel::to_gpu::ACK_RETIRED => {
                 VizMsg::RetiredAckFrom(self.process, message.decode::<u64>()?)
+            }
+            // Past Viz, whose threads have no part in it.
+            frame_sink_channel::to_gpu::VIDEO_DECODER => {
+                let msg = message.decode::<ToVideoDecoder>()?;
+                return self.video_decoders.received(msg).map_err(|PastRoom| {
+                    self.refused = Some(FrameSinkBadMessage::VideoDecoder);
+                    BadMessage::Rejected
+                });
             }
             _ => return Err(BadMessage::Rejected),
         };
@@ -427,13 +455,27 @@ impl<P: Platform> Handler<P> for FromRenderer<P> {
     }
 }
 
+/// Where what comes by the GPU process's channel to the browser goes that
+/// isn't for Viz's queue: each none where there is no such thing.
+#[derive(Default)]
+pub struct BesideViz {
+    /// The first message, which says how Viz starts. Let go of as the channel
+    /// is over.
+    pub init: Option<Sender<GpuInit>>,
+    /// The browser's display's ticks.
+    pub vsync: Option<Sender<VSyncTick>>,
+    /// The window's buffers that the browser gives back.
+    pub released: Option<OnBufferReleased>,
+    /// What the renderers have decoded here, unless the first message says that
+    /// nothing is to be.
+    pub video_decoders: Option<Arc<VideoDecoders>>,
+}
+
 /// Serves the GPU process's end of its channel to the browser (`link`'s,
 /// read by `endpoint`) on `io`, the process's IO thread, as
-/// [`run_gpu_process`] does: the first message goes to `init`, if it is
-/// given (which is let go of as the channel is over), and what is for Viz
-/// to `viz`, Viz's queue, a renderer process's
-/// checked can be right as it is read; the window's buffers the browser
-/// gives back to `released`. The renderers' channels the browser gives it
+/// [`run_gpu_process`] does: what is for Viz goes to `viz`, Viz's queue, a
+/// renderer process's checked can be right as it is read, and the rest as
+/// `beside` says. The renderers' channels the browser gives it
 /// are held unread until what this returns is opened. On a platform of
 /// their own, a test or a fuzzer is the browser, the renderers and Viz
 /// around it.
@@ -441,11 +483,15 @@ pub fn serve_gpu_channel<P: Platform>(
     io: &LoopHandle<P>,
     endpoint: Endpoint<P>,
     link: Link<P>,
-    init: Option<Sender<GpuInit>>,
     viz: Sender<VizMsg>,
-    vsync: Option<Sender<VSyncTick>>,
-    released: Option<OnBufferReleased>,
+    beside: BesideViz,
 ) -> RendererChannels<P> {
+    let BesideViz {
+        init,
+        vsync,
+        released,
+        video_decoders,
+    } = beside;
     let held = Arc::new(HeldChannels {
         io: io.clone(),
         channels: Mutex::new(Some(Vec::new())),
@@ -461,6 +507,7 @@ pub fn serve_gpu_channel<P: Platform>(
             renderers: HashMap::new(),
             vsync,
             released,
+            video_decoders,
         },
     );
     RendererChannels(held)
@@ -469,7 +516,8 @@ pub fn serve_gpu_channel<P: Platform>(
 /// The renderers' channels the GPU process's IO thread is given, held
 /// unread until [`open`](Self::open)ed, then each read as it comes: what a
 /// renderer sends is read only once the process is as it will be while
-/// it reads it, in its sandbox, where it enters one late
+/// it reads it, with its device, without which a video's decoder would be
+/// refused, and in its sandbox, where it enters one late
 /// ([`GpuSandbox::OnceDeviceMade`]).
 pub struct RendererChannels<P: Platform>(Arc<HeldChannels<P>>);
 
@@ -502,19 +550,20 @@ impl<P: Platform> RendererChannels<P> {
 /// What `CrGpuMain` does before it makes Viz's device and the window's
 /// presenter, and what that returns, called there once they are made and
 /// before Viz draws, as `sandbox` says: enters the sandbox, if it is to
-/// then, and only then has the renderers' channels read (at once, if it
-/// isn't). Whether a lost device may be made again in this process: not in
-/// a sandbox entered so late, where the driver can no longer read what it
-/// makes one with.
+/// then, and has the renderers' channels read. Whether a lost device may be
+/// made again in this process: not in a sandbox entered so late, where the
+/// driver can no longer read what it makes one with.
 fn around_device<P: Platform>(
     sandbox: GpuSandbox,
     renderer_channels: RendererChannels<P>,
 ) -> Box<dyn FnOnce() -> OnceDeviceMade + Send> {
     match sandbox {
-        GpuSandbox::BeforeViz => {
-            renderer_channels.open();
-            Box::new(|| Box::new(|_| Ok(true)))
-        }
+        GpuSandbox::BeforeViz => Box::new(move || {
+            Box::new(move |_| {
+                renderer_channels.open();
+                Ok(true)
+            })
+        }),
         GpuSandbox::OnceDeviceMade(before) => Box::new(move || {
             let enter = before();
             Box::new(move |made| {
@@ -574,6 +623,8 @@ fn tick_here(tick: gpu_channel::VSyncTick, now: Instant, now_ticks: ipc::TimeTic
 /// A browser's window, as the GPU process draws it (`GpuOutput::Window`).
 #[expect(dead_code, reason = "what another platform's windows need")]
 struct WindowOutput {
+    /// What is put on Viz's device.
+    images: Arc<GpuSharedImages>,
     size: gfx::Size,
     scale: f32,
     background: gfx::Color,
@@ -614,7 +665,7 @@ fn window_renderer(window: WindowOutput) -> Result<WgpuRenderer, String> {
     (window.host)(VizHostMsg::CaLayerParams(CaContextId(
         presenter.context_id(),
     )));
-    WgpuRenderer::with_presenter(Box::new(presenter), GpuSharedImages::new())
+    WgpuRenderer::with_presenter(Box::new(presenter), window.images)
 }
 
 /// What Viz draws a browser's Wayland window with in the GPU process
@@ -640,7 +691,7 @@ fn window_renderer(window: WindowOutput) -> Result<WgpuRenderer, String> {
         send,
         releases,
     );
-    WgpuRenderer::with_presenter(Box::new(presenter), GpuSharedImages::new())
+    WgpuRenderer::with_presenter(Box::new(presenter), window.images)
 }
 
 /// The message that tells the browser of a buffer of the window's.
@@ -702,7 +753,7 @@ fn window_renderer(window: WindowOutput) -> Result<WgpuRenderer, String> {
         window.display_ticks,
         Some(window.first_frame),
     )?;
-    WgpuRenderer::with_presenter(Box::new(presenter), GpuSharedImages::new())
+    WgpuRenderer::with_presenter(Box::new(presenter), window.images)
 }
 
 /// Elsewhere a window's output stays in the browser's process: a browser
@@ -755,7 +806,9 @@ fn viz_over_or_browser_gone<T>(viz: JoinHandle<()>, browser: &Receiver<T>) -> Ov
 /// Runs Viz in this process until its channel is over: `channel` is the
 /// process's end of the channel to its browser
 /// (`ipc::platform::inherited`), Viz's threads watched as `watchdog`
-/// says, the sandbox entered as `sandbox` says. Returns on the thread it
+/// says, the sandbox entered as `sandbox` says. What `picture_decoders`
+/// makes, if anything, decodes the renderers' videos, unless the browser says
+/// that nothing is to. Returns on the thread it
 /// was called on, once Viz's threads are over, or its browser has gone,
 /// whichever is first, and the IO thread is over. Viz isn't waited for
 /// once the browser has gone: nothing it draws is seen, and it may be
@@ -763,7 +816,12 @@ fn viz_over_or_browser_gone<T>(viz: JoinHandle<()>, browser: &Receiver<T>) -> Ov
 /// longer than the browser waits for the process to end (Chromium's GPU
 /// process ends at once as its channel to the browser errs,
 /// `VizMainImpl::ExitProcess`). The process, ending, takes it with it.
-pub fn run_gpu_process(channel: Channel, watchdog: Watchdog, sandbox: GpuSandbox) -> GpuExit {
+pub fn run_gpu_process(
+    channel: Channel,
+    watchdog: Watchdog,
+    sandbox: GpuSandbox,
+    picture_decoders: Option<Box<dyn PictureDecoderFactory>>,
+) -> GpuExit {
     let (link, endpoint) = endpoint::endpoint(channel, gpu_channel::config(false));
     let Some((io, io_handle)) = IoLoop::new() else {
         return GpuExit::NotStarted;
@@ -783,14 +841,30 @@ pub fn run_gpu_process(channel: Channel, watchdog: Watchdog, sandbox: GpuSandbox
     let released: Option<OnBufferReleased> = Some(Box::new(move |id| releaser.released(id)));
     #[cfg(not(target_os = "linux"))]
     let released = None;
+    // What the decoders leave is on the device that Viz draws with.
+    let images = GpuSharedImages::new();
+    let video_decoders = picture_decoders.map(|factory| {
+        let to_browser = link.clone();
+        VideoDecoders::new(Arc::clone(&images), factory, move |decodes| {
+            send_on(
+                &to_browser,
+                to_browser::HOST,
+                &VizHostMsg::DecodesVideos(decodes),
+                "whether videos are decoded after the channel",
+            );
+        })
+    });
     let renderer_channels = serve_gpu_channel(
         &io_handle,
         endpoint,
         link.clone(),
-        Some(init),
         to_viz,
-        Some(ticks),
-        released,
+        BesideViz {
+            init: Some(init),
+            vsync: Some(ticks),
+            released,
+            video_decoders,
+        },
     );
     let before_device = around_device(sandbox, renderer_channels);
     let make_renderer = move |make: Box<dyn FnOnce() -> Result<WgpuRenderer, String> + Send>| {
@@ -848,6 +922,8 @@ pub fn run_gpu_process(channel: Channel, watchdog: Watchdog, sandbox: GpuSandbox
             output,
             surfaces,
             forwarded_vsync,
+            // The IO thread heeded it, before it read any renderer's channel.
+            decodes_videos: _,
         }) => {
             let host_link = link.clone();
             let host: FrameSinkManagerClient = Arc::new(move |msg: VizHostMsg| {
@@ -879,11 +955,7 @@ pub fn run_gpu_process(channel: Channel, watchdog: Watchdog, sandbox: GpuSandbox
                     host,
                     vsync,
                     watched,
-                    move || {
-                        make_renderer(Box::new(move || {
-                            WgpuRenderer::offscreen(size, GpuSharedImages::new())
-                        }))
-                    },
+                    move || make_renderer(Box::new(move || WgpuRenderer::offscreen(size, images))),
                 ),
                 GpuOutput::Window {
                     size,
@@ -922,6 +994,7 @@ pub fn run_gpu_process(channel: Channel, watchdog: Watchdog, sandbox: GpuSandbox
                         })
                     };
                     let window = WindowOutput {
+                        images,
                         size,
                         scale,
                         background,
@@ -976,12 +1049,17 @@ mod tests {
     use ipc::core::frame::HEADER_LEN;
     use ipc::local::{self, Local};
     use protocol::frame_sink_channel::TO_RENDERER_QUEUE_LIMIT;
+    use protocol::video_decoder::{
+        FromVideoDecoder, VideoDecoderClientMsg, VideoDecoderConfig, VideoDecoderMsg,
+    };
     use protocol::viz::{
         BeginFrameArgs, CompositorFrame, CompositorFrameSinkClientMsg, CompositorFrameSinkMsg,
-        InvalidFrameSinkMsg, LocalSurfaceId,
+        InvalidFrameSinkMsg, LocalSurfaceId, VideoDecoderId,
     };
 
     use super::*;
+    use crate::video_decoders::tests::NoDriver;
+    use crate::wgpu_renderer::drawing_tests;
 
     /// Longer than anything here takes on a machine as busy as it gets.
     const TIMEOUT: Duration = Duration::from_secs(30);
@@ -1000,6 +1078,7 @@ mod tests {
         Host(VizHostMsg),
         Client(ToClient),
         Granted(u64),
+        VideoDecoder(FromVideoDecoder),
     }
 
     struct Hears {
@@ -1016,6 +1095,9 @@ mod tests {
                 }
                 (true, frame_sink_channel::to_renderer::GRANTED) => {
                     Heard::Granted(message.decode()?)
+                }
+                (true, frame_sink_channel::to_renderer::VIDEO_DECODER) => {
+                    Heard::VideoDecoder(message.decode()?)
                 }
                 _ => return Err(BadMessage::Rejected),
             };
@@ -1036,43 +1118,28 @@ mod tests {
         io: LoopHandle<Local>,
     }
 
+    /// As the process ends its own: the thread would keep what it serves, and
+    /// with a renderer's decoders the device, which another test loses.
+    impl Drop for Gpu {
+        fn drop(&mut self) {
+            self.io.stop();
+        }
+    }
+
     impl Gpu {
         fn new() -> Self {
-            Self::ticked(None)
+            Self::serving(BesideViz::default())
         }
 
-        /// One that the browser's display's ticks go to `vsync` from.
-        fn ticked(vsync: Option<Sender<VSyncTick>>) -> Self {
-            Self::serving(vsync, None)
-        }
-
-        /// One whose window's buffers the browser gives back go to
-        /// `released`.
-        fn releasing(released: OnBufferReleased) -> Self {
-            Self::serving(None, Some(released))
-        }
-
-        fn serving(vsync: Option<Sender<VSyncTick>>, released: Option<OnBufferReleased>) -> Self {
-            let (gpu, renderer_channels) = Self::holding(vsync, released);
+        fn serving(beside: BesideViz) -> Self {
+            let (gpu, renderer_channels) = Self::holding(beside);
             renderer_channels.open();
             gpu
         }
 
         /// One whose renderers' channels are held unread until what comes
         /// with it is opened.
-        fn holding(
-            vsync: Option<Sender<VSyncTick>>,
-            released: Option<OnBufferReleased>,
-        ) -> (Self, RendererChannels<Local>) {
-            Self::starting(None, vsync, released)
-        }
-
-        /// [`Gpu::holding`], the browser's first message going to `init`.
-        fn starting(
-            init: Option<Sender<GpuInit>>,
-            vsync: Option<Sender<VSyncTick>>,
-            released: Option<OnBufferReleased>,
-        ) -> (Self, RendererChannels<Local>) {
+        fn holding(beside: BesideViz) -> (Self, RendererChannels<Local>) {
             let (io, handle) = IoLoop::<Local>::new().unwrap();
             std::thread::spawn(move || io.run());
             let (browser_end, gpu_end) = local::pair(None);
@@ -1081,8 +1148,7 @@ mod tests {
             let (link, gpu_endpoint) = endpoint::endpoint(gpu_end, gpu_channel::config(false));
             let (to_viz, viz) = unbounded();
             let (told, heard) = unbounded();
-            let renderer_channels =
-                serve_gpu_channel(&handle, gpu_endpoint, link, init, to_viz, vsync, released);
+            let renderer_channels = serve_gpu_channel(&handle, gpu_endpoint, link, to_viz, beside);
             handle.serve(
                 browser_endpoint,
                 Hears {
@@ -1171,6 +1237,20 @@ mod tests {
         heard.recv_timeout(TIMEOUT).expect("heard in time")
     }
 
+    /// A browser's first message, that `decodes_videos` or doesn't.
+    fn init_that(decodes_videos: bool) -> GpuInit {
+        GpuInit {
+            viz: protocol::viz::VizInit {
+                root_frame_sink: SINK,
+                shared_image_limits: protocol::viz::SharedImageLimits::default(),
+            },
+            output: GpuOutput::Offscreen(gfx::Size::new(8, 8)),
+            surfaces: None,
+            forwarded_vsync: false,
+            decodes_videos,
+        }
+    }
+
     fn begin_frame(sequence: u64) -> CompositorFrameSinkClientMsg {
         CompositorFrameSinkClientMsg::OnBeginFrame(BeginFrameArgs {
             sequence,
@@ -1186,17 +1266,12 @@ mod tests {
     #[test]
     fn the_first_message_comes_once_and_then_the_browsers_going() {
         let (init, first) = unbounded();
-        let (gpu, renderer_channels) = Gpu::starting(Some(init), None, None);
+        let (gpu, renderer_channels) = Gpu::holding(BesideViz {
+            init: Some(init),
+            ..BesideViz::default()
+        });
         renderer_channels.open();
-        let gpu_init = GpuInit {
-            viz: protocol::viz::VizInit {
-                root_frame_sink: SINK,
-                shared_image_limits: protocol::viz::SharedImageLimits::default(),
-            },
-            output: GpuOutput::Offscreen(gfx::Size::new(8, 8)),
-            surfaces: None,
-            forwarded_vsync: false,
-        };
+        let gpu_init = init_that(true);
         gpu.browser.send(to_gpu::INIT, &gpu_init).unwrap();
         let came = first.recv_timeout(TIMEOUT).unwrap();
         assert_eq!(
@@ -1294,7 +1369,7 @@ mod tests {
     /// the channels are opened. One given after is read as it comes.
     #[test]
     fn a_renderers_channel_is_read_only_once_the_channels_are_opened() {
-        let (gpu, renderer_channels) = Gpu::holding(None, None);
+        let (gpu, renderer_channels) = Gpu::holding(BesideViz::default());
         let (renderer, heard) = gpu.renderer(PROCESS, true, None);
         let to_sink = ToSink {
             frame_sink_id: SINK,
@@ -1336,12 +1411,12 @@ mod tests {
         assert_eq!(renderer_channels.held(), 0);
     }
 
-    /// A GPU process that enters its sandbox once its device is made reads
-    /// no renderer's channel till it has entered, and makes no lost device
-    /// again; one in its sandbox before Viz runs (or in none) reads them at
-    /// once, and makes its device again.
+    /// A GPU process reads no renderer's channel till its device is made. One
+    /// that enters its sandbox then reads none till it has entered, and makes
+    /// no lost device again; one in its sandbox before Viz runs (or in none)
+    /// does.
     #[test]
-    fn a_renderers_channel_is_read_once_the_gpu_process_is_in_its_sandbox() {
+    fn a_renderers_channel_is_read_once_there_is_a_device_and_the_sandbox() {
         let to_sink = ToSink {
             frame_sink_id: SINK,
             msg: CompositorFrameSinkMsg::SetNeedsBeginFrame(true),
@@ -1369,13 +1444,15 @@ mod tests {
         };
         const MADE: MadeDevice = MadeDevice { no_gpu: true };
 
-        let (gpu, renderer_channels) = Gpu::holding(None, None);
+        let (gpu, renderer_channels) = Gpu::holding(BesideViz::default());
         let _renderer = held(&gpu, &renderer_channels);
-        let before_device = around_device(GpuSandbox::BeforeViz, renderer_channels);
+        let seen = RendererChannels(Arc::clone(&renderer_channels.0));
+        let once_made = around_device(GpuSandbox::BeforeViz, renderer_channels)();
+        assert_eq!(seen.held(), 1, "read before the device");
+        assert_eq!(once_made(&MADE), Ok(true));
         read(&gpu);
-        assert_eq!(before_device()(&MADE), Ok(true));
 
-        let (gpu, renderer_channels) = Gpu::holding(None, None);
+        let (gpu, renderer_channels) = Gpu::holding(BesideViz::default());
         let _renderer = held(&gpu, &renderer_channels);
         let seen = RendererChannels(Arc::clone(&renderer_channels.0));
         let (did, done) = unbounded();
@@ -1398,7 +1475,7 @@ mod tests {
         read(&gpu);
 
         // One that isn't to draw with the device made reads none.
-        let (gpu, renderer_channels) = Gpu::holding(None, None);
+        let (gpu, renderer_channels) = Gpu::holding(BesideViz::default());
         let _renderer = held(&gpu, &renderer_channels);
         let seen = RendererChannels(Arc::clone(&renderer_channels.0));
         let before = Box::new(|| -> EnterSandbox { Box::new(|_| Err("not this one".into())) });
@@ -1495,7 +1572,7 @@ mod tests {
             },
         };
         type Send = fn(&Link<Local>, &ToSink);
-        let cases: [(Send, FrameSinkBadMessage); 3] = [
+        let cases: [(Send, FrameSinkBadMessage); 4] = [
             (
                 |link, _| {
                     link.send(frame_sink_channel::to_gpu::FRAME_SINK, "no sink's message")
@@ -1506,6 +1583,13 @@ mod tests {
             (
                 |link, _| {
                     link.send(frame_sink_channel::to_gpu::ACK_RETIRED, "no epoch")
+                        .unwrap();
+                },
+                FrameSinkBadMessage::Channel,
+            ),
+            (
+                |link, _| {
+                    link.send(frame_sink_channel::to_gpu::VIDEO_DECODER, "no decoder's")
                         .unwrap();
                 },
                 FrameSinkBadMessage::Channel,
@@ -1530,6 +1614,119 @@ mod tests {
                 next(&gpu.heard),
                 Heard::Host(VizHostMsg::BadMessage(PROCESS, bad))
             );
+        }
+    }
+
+    /// The decoders of a process whose Viz draws on a device, for as long as
+    /// what comes with them is kept, and other tests kept from it.
+    fn video_decoders() -> (Arc<VideoDecoders>, impl Sized) {
+        let alone = drawing_tests::gpu();
+        let images = GpuSharedImages::new();
+        let size = gfx::Size::new(4, 4);
+        let renderer = WgpuRenderer::offscreen(size, Arc::clone(&images)).unwrap();
+        let decoders = VideoDecoders::new(images, Box::new(NoDriver), |_| {});
+        (decoders, (renderer, alone))
+    }
+
+    /// Has a renderer's decoder made, for pictures of `height` pixels.
+    fn create_decoder(renderer: &Link<Local>, decoder: u64, height: u32) {
+        let msg = ToVideoDecoder {
+            decoder: VideoDecoderId(decoder),
+            msg: VideoDecoderMsg::Create(VideoDecoderConfig {
+                extra_data: Default::default(),
+                size: gfx::Size::new(640, height),
+            }),
+        };
+        renderer
+            .send(frame_sink_channel::to_gpu::VIDEO_DECODER, &msg)
+            .unwrap();
+    }
+
+    fn lost(decoder: u64) -> Heard {
+        Heard::VideoDecoder(FromVideoDecoder {
+            decoder: VideoDecoderId(decoder),
+            msg: VideoDecoderClientMsg::Lost,
+        })
+    }
+
+    /// A renderer's decoders hear it, and tell it what they say, by its channel,
+    /// and go with that. One that sends a decoder what it can't is told on, as
+    /// for anything else that it gets wrong.
+    #[test]
+    fn a_renderers_decoders_are_its_channels() {
+        let (decoders, _device) = video_decoders();
+        let gpu = Gpu::serving(BesideViz {
+            video_decoders: Some(Arc::clone(&decoders)),
+            ..BesideViz::default()
+        });
+        // Whoever has a decoder has the process's, as its thread does.
+        let none_is_left = || {
+            let deadline = Instant::now() + TIMEOUT;
+            while Arc::strong_count(&decoders) > 2 {
+                assert!(Instant::now() < deadline, "a decoder is left");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let (renderer, heard) = gpu.renderer(PROCESS, true, None);
+        // Too small a picture for a GPU, then one that is not.
+        create_decoder(&renderer, 1, 240);
+        assert_eq!(next(&heard), lost(1));
+        create_decoder(&renderer, 2, 360);
+        renderer.close();
+        assert!(matches!(
+            gpu.next_for_viz(),
+            VizMsg::Grant(PROCESS, SinkGrant::ChannelGone)
+        ));
+        none_is_left();
+        assert!(heard.try_recv().is_err());
+        assert!(gpu.heard.try_recv().is_err(), "it did nothing wrong");
+
+        // Two of one number.
+        let (renderer, _heard) = gpu.renderer(PROCESS, true, None);
+        create_decoder(&renderer, 1, 360);
+        create_decoder(&renderer, 1, 360);
+        assert!(matches!(
+            gpu.next_for_viz(),
+            VizMsg::Grant(PROCESS, SinkGrant::ChannelGone)
+        ));
+        assert_eq!(
+            next(&gpu.heard),
+            Heard::Host(VizHostMsg::BadMessage(
+                PROCESS,
+                FrameSinkBadMessage::VideoDecoder
+            ))
+        );
+        none_is_left();
+    }
+
+    /// No video is decoded in a GPU process that the browser says is not to,
+    /// nor where there is nothing to decode by.
+    #[test]
+    fn the_browser_says_whether_videos_are_decoded() {
+        let (decoders, _device) = video_decoders();
+        for (video_decoders, decodes_videos) in [
+            (Some(&decoders), true),
+            (Some(&decoders), false),
+            (None, true),
+        ] {
+            let (init, _first) = unbounded();
+            let gpu = Gpu::serving(BesideViz {
+                init: Some(init),
+                video_decoders: video_decoders.cloned(),
+                ..BesideViz::default()
+            });
+            // The first message comes before any renderer's channel.
+            gpu.browser
+                .send(to_gpu::INIT, &init_that(decodes_videos))
+                .unwrap();
+            let (renderer, heard) = gpu.renderer(PROCESS, true, None);
+            create_decoder(&renderer, 1, 360);
+            // The next is lost wherever it is.
+            create_decoder(&renderer, 2, 240);
+            if video_decoders.is_none() || !decodes_videos {
+                assert_eq!(next(&heard), lost(1));
+            }
+            assert_eq!(next(&heard), lost(2));
         }
     }
 
@@ -1575,7 +1772,10 @@ mod tests {
     #[test]
     fn the_browsers_display_ticks_go_to_vizs_vsync() {
         let (ticks, ticked) = crossbeam_channel::bounded(1);
-        let gpu = Gpu::ticked(Some(ticks));
+        let gpu = Gpu::serving(BesideViz {
+            vsync: Some(ticks),
+            ..BesideViz::default()
+        });
         let tick = |micros| gpu_channel::VSyncTick {
             at: ipc::TimeTicks::now(),
             refresh: ipc::TimeTicks::now(),
@@ -1609,10 +1809,14 @@ mod tests {
     #[test]
     fn a_buffer_given_back_goes_to_the_presenter_and_may_redraw() {
         let (heard, released) = unbounded();
-        let gpu = Gpu::releasing(Box::new(move |id| {
+        let released_buffer: OnBufferReleased = Box::new(move |id| {
             heard.send(id).unwrap();
             id == 2
-        }));
+        });
+        let gpu = Gpu::serving(BesideViz {
+            released: Some(released_buffer),
+            ..BesideViz::default()
+        });
         gpu.browser
             .send(to_gpu::PRESENTATION, &BufferReleased(BufferId(1)))
             .unwrap();

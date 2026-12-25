@@ -26,6 +26,10 @@ use protocol::renderer::{
     MAX_CLIPBOARD_INLINE_BYTES, MAX_CLIPBOARD_TOTAL_BYTES, OpenedStorageArea, RendererHostMsg,
     RendererMsg, Routed, TextInputState,
 };
+use protocol::video_decoder::{
+    DecodedPictureInfo, FromVideoDecoder, MAX_EXTRA_DATA_BYTES, MAX_PACKET_BYTES, ToVideoDecoder,
+    VideoDecoderClientMsg, VideoDecoderConfig, VideoDecoderMsg,
+};
 use protocol::viz::{
     AggregatedHitTestRegion, AggregatedHitTestRegions, BeginFrameArgs,
     CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, CopyOutputRequestId, CopyOutputResult,
@@ -38,8 +42,8 @@ use protocol::viz::{
 use protocol::webdriver::WebDriverCommand;
 use protocol::websocket::{WebSocketClientEvent, WebSocketHostRequest};
 use protocol::{
-    BoundedVec, DevToolsFrameToken, FrameToken, LocalFrameToken, MaxWireLen, PageToken,
-    RemoteFrameToken,
+    BigBuffer, BoundedBigBuffer, BoundedVec, DevToolsFrameToken, FrameToken, LocalFrameToken,
+    MaxWireLen, PageToken, RemoteFrameToken,
 };
 
 /// A message that may go to another process.
@@ -78,6 +82,9 @@ fn the_messages_across_the_boundary_can_be_serialized() {
     crosses_wire::<CompositorFrameSinkMsg>();
     // Viz -> the client, by the client's end.
     crosses_wire::<CompositorFrameSinkClientMsg>();
+    // Renderer <-> its videos' decoders in the GPU process.
+    crosses_wire::<ToVideoDecoder>();
+    crosses_wire::<FromVideoDecoder>();
     // Viz -> browser.
     crosses_wire::<VizHostMsg>();
     crosses_wire::<CopyOutputRequestId>();
@@ -92,6 +99,79 @@ fn the_messages_across_the_boundary_can_be_serialized() {
     // In-process browser <-> Viz queue (holds the clients' ends, which are
     // `#[serde(skip)]`).
     crosses::<VizMsg>();
+}
+
+/// What a renderer sends a decoder of its in the GPU process, and what that
+/// says, come as they were sent; a packet that is too long doesn't.
+#[test]
+fn what_a_videos_decoder_is_sent_and_says_round_trips() {
+    let decoder = VideoDecoderId(5);
+    let size = gfx::Size::new(1920, 1080);
+    let packet = |time, data: &[u8]| VideoDecoderMsg::Decode {
+        time,
+        data: BoundedBigBuffer::try_copy_from_slice(data).unwrap(),
+    };
+    let at = std::time::Duration::from_micros(41_708);
+    let config = VideoDecoderConfig {
+        extra_data: BoundedBigBuffer::try_copy_from_slice(&[1, 0x64]).unwrap(),
+        size,
+    };
+    for msg in [
+        VideoDecoderMsg::Create(config),
+        packet(Some(at), &[0, 0, 0, 1, 0x65]),
+        packet(None, &[]),
+        VideoDecoderMsg::Finish,
+        VideoDecoderMsg::Reset,
+        VideoDecoderMsg::Release { picture: 6 },
+        VideoDecoderMsg::Close,
+    ] {
+        let sent = ToVideoDecoder { decoder, msg };
+        // Nothing compares them but what they say of themselves.
+        assert_eq!(format!("{:?}", round_trip(&sent)), format!("{sent:?}"));
+    }
+    let info = DecodedPictureInfo {
+        size,
+        pixel_aspect: Some((4, 3)),
+        matrix: 1,
+        is_full_range: true,
+    };
+    for msg in [
+        VideoDecoderClientMsg::Taken { packets: 3 },
+        VideoDecoderClientMsg::Picture {
+            epoch: 2,
+            picture: 6,
+            time: at,
+            info,
+        },
+        VideoDecoderClientMsg::Finished { epoch: 2 },
+        VideoDecoderClientMsg::Lost,
+    ] {
+        let said = FromVideoDecoder { decoder, msg };
+        assert_eq!(round_trip(&said), said);
+    }
+
+    /// `VideoDecoderMsg` as it is on the wire, without its limits.
+    #[derive(Serialize)]
+    enum Unchecked {
+        Create {
+            extra_data: BigBuffer,
+            size: gfx::Size,
+        },
+        Decode {
+            time: Option<std::time::Duration>,
+            data: BigBuffer,
+        },
+    }
+    let taken = |msg: &Unchecked| {
+        let wire = encode(&(decoder, msg));
+        decode::<ToVideoDecoder>(&wire).is_ok()
+    };
+    for (extra, is_taken) in [(0, true), (1, false)] {
+        let extra_data = vec![0; MAX_EXTRA_DATA_BYTES + extra].into();
+        assert_eq!(taken(&Unchecked::Create { extra_data, size }), is_taken);
+        let data = vec![0; MAX_PACKET_BYTES + extra].into();
+        assert_eq!(taken(&Unchecked::Decode { time: None, data }), is_taken);
+    }
 }
 
 /// `value`, encoded as a message is and decoded again.
@@ -156,6 +236,11 @@ fn what_viz_tells_the_client_and_the_browser_round_trips() {
             protocol::viz::ChildProcessId(4),
             protocol::viz::FrameSinkBadMessage::SharedImagesPastLimit,
         ),
+        VizHostMsg::BadMessage(
+            protocol::viz::ChildProcessId(4),
+            protocol::viz::FrameSinkBadMessage::VideoDecoder,
+        ),
+        VizHostMsg::DecodesVideos(true),
         VizHostMsg::CopyOutputResult(
             CopyOutputRequestId(7),
             CopyOutputResult::new(gfx::Size::new(2, 1), vec![1, 2, 3, 4, 5, 6, 7, 8]),

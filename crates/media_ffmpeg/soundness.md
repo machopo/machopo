@@ -6,7 +6,7 @@
 
 **用這個 crate 的 safe 程式，不管怎麼用、不管封包裡是什麼，都不會造成 undefined behavior，只要 FFmpeg 守住下面「相信 FFmpeg 的」那幾條。** 已知有一條它沒有完全守住：A3 的 H.264，見「已知的例外」。
 
-FFmpeg 自己的記憶體錯誤（解析壞資料時越界）不在這個保證裡，也沒有辦法在這一層擋：解碼在 renderer 裡做，靠 renderer 的 sandbox 關住。
+FFmpeg 自己的記憶體錯誤（解析壞資料時越界）不在這個保證裡，也沒有辦法在這一層擋：解碼在 renderer 裡做，靠 renderer 的 sandbox 關住。顯示卡解的（`d3d12.rs`）在 GPU process 裡做，解析也是 FFmpeg，靠 GPU process 的 sandbox；驅動的錯誤也一樣不在保證裡。
 
 封包、extradata 和 FFmpeg 從它們讀出來的每一個數字（大小、行寬、sample 數）都當成不可信的。
 
@@ -23,12 +23,16 @@ FFmpeg 自己的記憶體錯誤（解析壞資料時越界）不在這個保證�
 | A5 | 讀壓縮資料時，最多讀到結尾之後 `AV_INPUT_BUFFER_PADDING_SIZE`（64）個位元組 | `libavcodec/packet.h`、`defs.h` 的說明 |
 | A6 | 一個 `AVCodecContext` 可以在不同的 thread 之間換手，只要不同時用；它自己開的 thread 由它自己同步，不在呼叫之外寫使用者的那個 `AVCodecContext` | `libavcodec/pthread_frame.c` |
 | A7 | `av_log_set_level` 是 atomic 的寫入 | `libavutil/log.c` |
+| A8 | `av_hwdevice_ctx_init` 之後，`AVHWDeviceContext` 拿著我們給的 device 的一個參考，成功或失敗都由它放掉（只放一次） | `libavutil/hwcontext_d3d12va.c` 的 `d3d12va_device_uninit`、`hwcontext.c` |
+| A9 | 格式是 `AV_PIX_FMT_D3D12` 的 frame，`data[0]` 指到一個 `AVD3D12VAFrame`，和它的 texture、fence 都由 `buf[0]` 拿著；交出去之後 `texture`、`sync_ctx` 的欄位不再改 | `libavutil/hwcontext_d3d12va.c`、`libavcodec/d3d12va_decode.c` |
+| A10 | `get_format` 只在呼叫 `avcodec_send_packet`、`avcodec_receive_frame` 的 thread 上、在呼叫之中被叫（`thread_count` 是 1）；給的清單以 `AV_PIX_FMT_NONE` 結尾 | `libavcodec/decode.c` 的 `ff_get_format` |
+| A11 | 還在解的畫面隨時可以放掉：重用它的 texture 之前，FFmpeg 先等它的 fence；解碼器關掉、換大小或重建時，先等自己的 queue 做完，才放掉 texture 和 command list | `libavcodec/d3d12va_decode.c` 的 `ff_d3d12va_common_end_frame`、`ff_d3d12va_decode_uninit` |
 
 ## 我們守的
 
 | | 不變式 | 怎麼守 |
 | --- | --- | --- |
-| I1 | 函式庫和綁定是同一次編的 | 在同一個壓縮檔裡，SHA-256 相符才解開；測試比對 `avcodec_version()` 和綁定的版本號。`AV_CODEC_FLAG_UNALIGNED` 是自己寫的（綁定沒有它），值是 FFmpeg 公開的 ABI |
+| I1 | 函式庫和綁定是同一次編的 | 在同一個壓縮檔裡，SHA-256 相符才解開；測試比對 `avcodec_version()` 和綁定的版本號 |
 | I2 | 給 FFmpeg 的壓縮資料後面有 64 個零 | 封包用 `av_new_packet`、extradata 用 `av_mallocz` 配置，複製進去；不把呼叫者的 slice 交給 FFmpeg |
 | I3 | 交出去的每一列、每一段都完全在這個 frame 拿著的同一個 buffer 裡 | `RawFrame::rows` 是產生 `Rows` 的唯一地方，用 checked 的運算檢查（`within`）；行寬是負的、比一列短、溢位都拒絕。聲音另外檢查 `f32` 的對齊 |
 | I4 | 看大小、格式、聲道數用的是這一張自己的 | `VideoFrame::new`、`AudioFrame::new` 每次從 `AVFrame` 讀，不看解碼器的、不看上一張的；讀完之後 `AVFrame` 不再變（沒有給出 `&mut`） |
@@ -52,6 +56,10 @@ FFmpeg 自己的記憶體錯誤（解析壞資料時越界）不在這個保證�
 | `video.rs` | `VideoPlane::row` | 借用 `VideoFrame`（I5） |
 | `memory.rs` | `give_large_blocks_back` 的 `mallopt` | 只有 Linux 的 glibc。man page 說它不是 thread-safe；它在 lock 裡改 glibc 自己的兩個數字（`mp_.mmap_threshold`、`mp_.no_dyn_threshold`），而 `free` 本來就在任何 thread、不加 lock 改第一個、讀第二個（2.44 的 `malloc/malloc.c`）。兩個數字只決定下一塊記憶體從哪裡來，碰巧同時改到時最多是這次的設定沒有用，下一次開解碼器會再設 |
 | `audio.rs` | `AudioFrame` 的 `Send`、`Sync`、`samples` | I3、I5、A2 到 A4；任何 bit 都是合法的 `f32` |
+| `d3d12.rs` | `DeviceContext` 的 `of`、`into_raw`、`drop` | 配置之後檢查 null；型別照我們要的種類（`AV_HWDEVICE_TYPE_D3D12VA`）；init 之前沒有別人拿著它，可以改欄位；device 的參考照 A8。參考交給 codec 的 context 之後由它放掉，沒交的由 `Drop` 放 |
+| `d3d12.rs` | `get_format` | A10；`opaque` 是 `new` 在 FFmpeg 拿到 context 之前放的 `IsForGpu`，之後沒有人改，所以轉回同一個型別的函式指標 |
+| `d3d12.rs` | `UnfinishedVideoFrame::new` | 格式先檢查，再照 A9 讀；null 都拒絕；texture 和 fence 各拿自己的參考，之後和 frame 無關。texture 要等 `wait` 等到 fence 之後才拿得到（`D3d12VideoFrame`）；沒等就丟掉的照 A11 |
+| `d3d12.rs` | `wait_for` | `SetEventOnCompletion` 不給 event，就是等到為止；兩個呼叫都可以在任何 thread 上叫 |
 
 ## 已知的例外
 
@@ -73,4 +81,4 @@ A3 有一種情況不成立：H.264 的畫面交出去之後又被寫。這是 F
 2. `AVFrame`、`AVPacket`、`AVCodecContext` 我們用到的欄位的說明有沒有改。
 3. 新的 `unsafe` 或改了論證：更新這份的表。
 
-測試守不住、要人看的：A2、A3 和 A6 的同步（工具看不到 C 那一側的 data race）。
+測試守不住、要人看的：A2、A3 和 A6 的同步（工具看不到 C 那一側的 data race）；A9 到 A11（CI 上沒有會解碼的顯示卡）。

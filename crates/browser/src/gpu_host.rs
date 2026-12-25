@@ -54,13 +54,15 @@ pub enum GpuLauncher {
     /// lately, or none starts) are followed by Viz as it makes, for good;
     /// without, by Viz failing. `presentation` shows the buffers the GPU
     /// process draws the window into, where the window's compositor is
-    /// told of them by the browser (Wayland's).
+    /// told of them by the browser (Wayland's). With `decodes_videos` its GPU
+    /// may decode the pages' videos, till a GPU process has gone as its did.
     Process {
         start: Box<dyn Fn() -> ChildProcess + Send>,
         output: GpuOutput,
         vsync: Option<Box<dyn viz::VSyncSource>>,
         fall_back: Option<GpuFallBack>,
         presentation: Option<Arc<dyn GpuPresentation>>,
+        decodes_videos: bool,
     },
     /// A GPU process with nothing at the other end, for tests and fuzzing:
     /// what the browser sends Viz goes to `sent`, for the caller to read
@@ -160,6 +162,9 @@ pub enum GpuHostEvent {
     /// Whether Viz in a GPU process wants the display's ticks the host
     /// forwards it: the display's VSync is started or stopped so.
     NeedsVSync(bool),
+    /// Whether a GPU process has its GPU decode videos: if it goes as it does,
+    /// none after it has.
+    DecodesVideos(bool),
 }
 
 /// What the embedder is to do after Viz told the browser something of no
@@ -240,6 +245,8 @@ struct StartAgain {
     fall_back: Option<GpuFallBack>,
     /// What shows the window's buffers.
     presentation: Option<Arc<dyn GpuPresentation>>,
+    /// Whether its GPU may decode videos: not once one has gone as its did.
+    decodes_videos: bool,
 }
 
 /// The Viz a host started.
@@ -278,6 +285,8 @@ pub struct GpuHost {
     next_copy_request: SequenceNumber<u64>,
     gpu_info: Option<GpuInfo>,
     ca_layer_params: Option<CaContextId>,
+    /// Whether the GPU process running last said that its GPU decodes videos.
+    decodes_videos: bool,
     /// The display whose ticks go to the GPU process, till Viz is shut
     /// down.
     vsync: Option<Box<dyn viz::VSyncSource>>,
@@ -299,6 +308,7 @@ impl GpuHost {
             next_copy_request: SequenceNumber::starting_at(1),
             gpu_info: None,
             ca_layer_params: None,
+            decodes_videos: false,
             vsync: None,
             presentation: None,
         }
@@ -326,6 +336,7 @@ impl GpuHost {
                 vsync,
                 fall_back,
                 presentation,
+                decodes_videos,
             } => match start_gpu_process(
                 &*start,
                 init,
@@ -333,6 +344,7 @@ impl GpuHost {
                 client.clone(),
                 vsync,
                 presentation.as_ref(),
+                decodes_videos,
             ) {
                 Ok(GpuProcessStarted {
                     viz,
@@ -347,6 +359,7 @@ impl GpuHost {
                         crashes: RecentCrashes::default(),
                         fall_back,
                         presentation,
+                        decodes_videos,
                     };
                     (viz, running, vsync, Some(again))
                 }
@@ -392,6 +405,7 @@ impl GpuHost {
                     crashes: RecentCrashes::default(),
                     fall_back,
                     presentation,
+                    decodes_videos: false,
                 };
                 (
                     VizSender::from(sent),
@@ -567,6 +581,7 @@ impl GpuHost {
                     vsync.set_active(on);
                 }
             }
+            GpuHostEvent::DecodesVideos(on) => self.decodes_videos = on,
         }
         GpuHostOutcome::Nothing
     }
@@ -592,6 +607,14 @@ impl GpuHost {
         self.ca_layer_params = None;
         if let Some(vsync) = &mut self.vsync {
             vsync.set_active(false);
+        }
+        // That may be what it has gone for, and would again: some drivers take
+        // the window, or the whole session, with them after a few times.
+        if std::mem::take(&mut self.decodes_videos)
+            && let Some(again) = &mut self.again
+        {
+            tracing::warn!("a GPU process has gone as it decoded a video: none does any more");
+            again.decodes_videos = false;
         }
         let ran = std::mem::take(&mut self.ran);
         let again = match &mut self.again {
@@ -680,6 +703,7 @@ impl GpuHost {
             output: again.output.clone(),
             surfaces,
             forwarded_vsync: self.vsync.is_some(),
+            decodes_videos: again.decodes_videos,
         };
         let (child, link) = started.init(
             &gpu_init,
@@ -809,7 +833,8 @@ struct GpuProcessStarted {
 
 /// Starts a GPU process as `start` says, told `init` and to draw into
 /// `output`, what its Viz tells the browser going to `client`, its ticks
-/// `vsync`'s if they can go there.
+/// `vsync`'s if they can go there. Its GPU decodes videos if `decodes_videos`
+/// says that it may.
 fn start_gpu_process(
     start: &dyn Fn() -> ChildProcess,
     init: VizInit,
@@ -817,6 +842,7 @@ fn start_gpu_process(
     client: viz::FrameSinkManagerClient,
     vsync: Option<Box<dyn viz::VSyncSource>>,
     presentation: Option<&Arc<dyn GpuPresentation>>,
+    decodes_videos: bool,
 ) -> std::io::Result<GpuProcessStarted> {
     let io = io_thread()?;
     let (started, presentation, surfaces) =
@@ -835,6 +861,7 @@ fn start_gpu_process(
         output,
         surfaces,
         forwarded_vsync: vsync.is_some(),
+        decodes_videos,
     };
     let (child, link) = started.init(
         &gpu_init,
@@ -1619,6 +1646,7 @@ mod tests {
                 vsync: None,
                 fall_back,
                 presentation,
+                decodes_videos: false,
             };
         let client = || -> viz::FrameSinkManagerClient { std::sync::Arc::new(drop) };
         let shown = Arc::new(Shown::default());
@@ -1731,6 +1759,33 @@ mod tests {
             );
             assert!(matches!(told.try_recv(), Ok(VizHostMsg::GpuInfo(_))));
         }
+    }
+
+    /// One that goes as its GPU decodes a video may have gone for that: no
+    /// GPU process after it is let decode any, also if the next goes for
+    /// something else. One that has gone after it was done with them all
+    /// went for something else.
+    #[test]
+    fn no_video_is_decoded_after_a_gpu_process_went_as_it_did() {
+        let (mut host, told, _viz) = launched_detached();
+        host.again.as_mut().unwrap().decodes_videos = true;
+        let ran = |host: &mut GpuHost, decodes: &[bool]| {
+            let _ = host.on_event(GpuHostEvent::GpuInfo(GpuInfo::default()));
+            for on in decodes {
+                let event = GpuHostEvent::DecodesVideos(*on);
+                assert_eq!(host.on_event(event), GpuHostOutcome::Nothing);
+            }
+        };
+        for (decodes, may_still) in [(&[true, false][..], true), (&[true, false, true], false)] {
+            ran(&mut host, decodes);
+            assert_eq!(gone(&mut host, &told), GpuHostOutcome::StartedAgain);
+            assert_eq!(host.again.as_ref().unwrap().decodes_videos, may_still);
+        }
+        // As long as machopo runs: the crashes of late are forgiven, this isn't.
+        host.again.as_mut().unwrap().crashes = RecentCrashes::default();
+        ran(&mut host, &[]);
+        assert_eq!(gone(&mut host, &told), GpuHostOutcome::StartedAgain);
+        assert!(!host.again.as_ref().unwrap().decodes_videos);
     }
 
     /// One that goes before it said what it draws with would fail again:
