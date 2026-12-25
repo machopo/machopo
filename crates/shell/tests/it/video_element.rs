@@ -328,11 +328,20 @@ fn how_many_pictures_nobody_has_seen() {
             "<video muted></video>
              <script>
                const video = document.querySelector('video');
+               let times = 0;
                video.onended = () => {{
                  const {{ totalVideoFrames: total, droppedVideoFrames: dropped }} =
                    video.getVideoPlaybackQuality();
+                 times += 1;
+                 // It is over in half a second. Where that is one frame of a busy
+                 // machine's, there is nothing between two that were shown.
+                 if (dropped == 0 && times < 20) {{
+                   video.play();
+                   return;
+                 }}
                  testRunner.reportHarnessResults(
-                   total <= 48 && 0 < dropped && dropped < total ? 'right' : `${{dropped}} of ${{total}}`);
+                   total <= 48 * times && 0 < dropped && dropped < total
+                     ? 'right' : `${{dropped}} of ${{total}} in ${{times}}`);
                }};
                video.src = '{video}';
                // 96 a second.
