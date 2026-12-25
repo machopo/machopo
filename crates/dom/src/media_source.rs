@@ -87,6 +87,9 @@ pub trait MediaPlayerSourceBuffer {
     fn parse(&mut self) -> ParseStatus;
     /// What was pushed and isn't there yet never is.
     fn reset(&mut self);
+    /// The same; and what is pushed from now on is of the type `essence` with `codecs`, as
+    /// for [`add_buffer`](MediaPlayerSource::add_buffer).
+    fn change_type(&mut self, essence: &str, codecs: &str);
     /// It is known what it has (MSE's "first initialization segment received flag").
     fn is_known(&self) -> bool;
     /// It is in the middle of a "media segment".
@@ -787,6 +790,20 @@ impl<'gc> Cx<'_, 'gc> {
             }
         });
         self.set_source_buffer_append_window(buffer, 0.0, f64::INFINITY);
+    }
+
+    /// `changeType()` of one that isn't updating, for files that can be played, of the type
+    /// `essence` with `codecs`.
+    pub fn change_source_buffer_type(&self, buffer: Target<'gc>, essence: &str, codecs: &str) {
+        if let Some(source) = self.source_of_buffer(buffer) {
+            self.reopen_if_ended(source);
+        }
+        // `mode` stays: of none of them the frames come without their times.
+        self.with_buffer(buffer, |state| {
+            if let Some(host) = &mut state.host {
+                host.change_type(essence, codecs);
+            }
+        });
     }
 
     /// What goes on in it doesn't any more: script hears that nothing more is appended,

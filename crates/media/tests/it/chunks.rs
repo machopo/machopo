@@ -526,6 +526,32 @@ fn what_is_decoded_again_is_as_it_was() {
     }
 }
 
+/// What follows is of another type, though that is the same: it starts anew.
+#[test]
+fn it_may_be_said_to_be_of_another_type() {
+    let (chunks, mut buffer, mut cinema) = cinema(27, 9);
+    buffer.give(0..1);
+    let len = buffer.fragments[1].len();
+    let part = buffer.fragments[1][..len - 9].to_vec();
+    buffer.push(part);
+    assert!(buffer.state.is_in_segment());
+    let types = ("video/mp4", "avc1.64000c, flac");
+    assert!(buffer.state.change_type(types.0, types.1));
+    assert!(!buffer.state.is_in_segment());
+    // It has to say again what it has.
+    buffer.state.push(buffer.fragments[1].clone());
+    assert!(buffer.state.parse().is_err());
+    buffer.state.reset();
+    buffer.init();
+    buffer.give(1..3);
+    chunks.end_of_stream();
+    cinema.player.loaded();
+    cinema.told.until(Ready::Enough);
+    cinema.player.play();
+    plays_out(&mut cinema, FRAMES * 27);
+    assert_eq!(cinema.screen.seen(), cinema.times);
+}
+
 /// Nothing of the next size is there yet but what says so.
 #[test]
 fn what_changes_may_not_be_there_yet() {

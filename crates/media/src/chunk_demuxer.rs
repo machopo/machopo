@@ -109,6 +109,14 @@ impl Buffer {
         !self.inits.is_empty()
     }
 
+    /// Whether it may go on with `init`: that has the same tracks as it had till now,
+    /// whatever they are of.
+    fn has_tracks_of(&self, init: &InitSegment) -> bool {
+        let tracks = |init: &InitSegment| (init.audio.is_some(), init.video.is_some());
+        let first = self.inits.first();
+        first.is_none_or(|first| tracks(first) == tracks(init))
+    }
+
     fn stream(&mut self, kind: TrackKind) -> Option<&mut SourceBufferStream> {
         match kind {
             TrackKind::Sound => self.sound.as_mut(),
@@ -441,7 +449,9 @@ impl SourceBufferState {
         let chunks = &mut *self.chunks.lock();
         match parsed {
             Parsed::Init(init) => {
-                if !self.pushed.is_of(&init) {
+                let buffer = chunks.buffer(self.id);
+                let goes_on = buffer.is_none_or(|buffer| buffer.has_tracks_of(&init));
+                if !goes_on || !self.pushed.is_of(&init) {
                     return Err(Error::NotSupported);
                 }
                 self.processor.need_keys();
@@ -470,6 +480,20 @@ impl SourceBufferState {
     pub fn reset(&mut self) {
         self.parser.reset();
         self.processor.reset();
+    }
+
+    /// What follows is of another type, as it would be of [another buffer](ChunkDemuxer::add):
+    /// it starts anew, with what says what it is of. That has to have the same tracks
+    /// as before, but they may be of other codecs. Not if nothing of that type can be
+    /// played: whether it can.
+    pub fn change_type(&mut self, essence: &str, codecs: &str) -> bool {
+        let Some(pushed) = mime::pushed(essence, codecs) else {
+            return false;
+        };
+        self.reset();
+        self.parser = Mp4StreamParser::new(pushed.has_sbr);
+        self.pushed = pushed;
+        true
     }
 
     /// It is known what it has: MSE's "initialization segment" has come.
@@ -1009,6 +1033,66 @@ pub(crate) mod tests {
             buffer.take(init(says.0, says.1)).unwrap();
             assert!(chunks.demuxer(Tracks::SoundAndPictures).unwrap().is_some());
         }
+    }
+
+    /// But that may change, if it says so: not which tracks it has, though.
+    #[test]
+    fn it_may_be_of_another_type() {
+        let opus = || {
+            let codec = AudioCodec::Opus;
+            audio().map(|config| AudioConfig { codec, ..config })
+        };
+        let chunks = ChunkDemuxer::new();
+        let mut buffer = chunks.add("video/mp4", "flac, avc1.42001e").unwrap();
+        buffer.take(init(flac(), h264())).unwrap();
+        give(&mut buffer, PICTURES, &[0, 10]);
+        give(&mut buffer, SOUND, &[0, 10]);
+        assert!(!buffer.change_type("video/mp4", ""));
+        assert!(!buffer.change_type("video/mp4", "vp8"));
+        // It is what it was.
+        let wrong = Err(Error::NotSupported);
+        assert_eq!(buffer.take(init(opus(), video())), wrong);
+        buffer.take(init(flac(), h264())).unwrap();
+
+        assert!(buffer.change_type("video/mp4", "vp09.00.10.08, opus"));
+        assert_eq!(buffer.take(init(flac(), h264())), wrong);
+        assert_eq!(buffer.take(init(opus(), None)), wrong);
+        buffer.take(init(opus(), video())).unwrap();
+        // Of less, it is known by now that it isn't.
+        for (codecs, audio, video) in [("vp09.00.10.08", None, video()), ("opus", opus(), None)] {
+            assert!(buffer.change_type("video/mp4", codecs));
+            assert_eq!(buffer.take(init(audio, video)), wrong, "{codecs}");
+        }
+        give(&mut buffer, PICTURES, &[20]);
+        give(&mut buffer, SOUND, &[20]);
+        let mut demuxer = open(&chunks);
+        let packets = std::iter::from_fn(|| demuxer.next_packet().unwrap());
+        let (mut sound, mut pictures) = (Vec::new(), Vec::new());
+        for packet in packets {
+            match packet {
+                Packet::AudioConfig(config) => sound.push(Some(config)),
+                Packet::VideoConfig(config) => pictures.push(Some(config)),
+                Packet::Audio(_) => sound.push(None),
+                Packet::Video(_) => pictures.push(None),
+            }
+        }
+        assert_eq!(sound, [flac(), None, None, opus(), None]);
+        assert_eq!(pictures, [h264(), None, None, video(), None]);
+    }
+
+    /// What is of the other type doesn't go on after what came last, however near it is:
+    /// nothing of what is between them was to be replaced.
+    #[test]
+    fn what_is_of_another_type_starts_anew() {
+        let chunks = ChunkDemuxer::new();
+        let mut buffer = chunks.add("audio/mp4", "flac").unwrap();
+        buffer.take(init(flac(), None)).unwrap();
+        give(&mut buffer, SOUND, &[0, 10, 20, 30, 40]);
+        give(&mut buffer, SOUND, &[0, 10]);
+        assert!(buffer.change_type("audio/mp4", "flac"));
+        buffer.take(init(flac(), None)).unwrap();
+        give(&mut buffer, SOUND, &[30]);
+        assert_eq!(rest(&mut *open(&chunks)), of(SOUND, [0, 10, 20, 30, 40]));
     }
 
     #[test]
@@ -1866,6 +1950,13 @@ pub(crate) mod tests {
         for (codec, rate) in [("mp4a.40.2", 48_000), ("mp4a.40.5", 44_100)] {
             let chunks = ChunkDemuxer::new();
             let mut buffer = chunks.add("audio/mp4", codec).unwrap();
+            buffer.push(file("chirp-fragments.m4a"));
+            assert_eq!(buffer.parse(), Ok(false));
+            assert_eq!(open(&chunks).rate(), rate);
+            // The one that it is changed to does, too.
+            let chunks = ChunkDemuxer::new();
+            let mut buffer = chunks.add("audio/mp4", "opus").unwrap();
+            assert!(buffer.change_type("audio/mp4", codec));
             buffer.push(file("chirp-fragments.m4a"));
             assert_eq!(buffer.parse(), Ok(false));
             assert_eq!(open(&chunks).rate(), rate);

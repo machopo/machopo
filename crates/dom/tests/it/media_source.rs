@@ -59,6 +59,7 @@ impl MediaPlayerSourceBuffer for One {
         ParseStatus::Done
     }
     fn reset(&mut self) {}
+    fn change_type(&mut self, _: &str, _: &str) {}
     fn is_known(&self) -> bool {
         true
     }

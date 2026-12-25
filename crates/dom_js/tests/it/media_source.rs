@@ -216,6 +216,10 @@ impl MediaPlayerSourceBuffer for Buffer {
         self.text.clear();
         self.is_in_segment = false;
     }
+    fn change_type(&mut self, essence: &str, codecs: &str) {
+        self.log(format!("now {essence} {codecs}"));
+        self.is_in_segment = false;
+    }
     fn is_known(&self) -> bool {
         self.is_known
     }
@@ -829,6 +833,62 @@ fn a_buffer_that_is_aborted() {
             "InvalidStateError: The parent media source's readyState is not 'open'.",
         )],
     );
+}
+
+/// What is given next is of another type; where it goes stays as it was set.
+#[test]
+fn a_buffer_of_another_type() {
+    let (mut page, host) = open_page();
+    let change = |of_type: &str| format!("thrown(() => first.changeType({of_type}))");
+    let other = "'VIDEO/MP4; codecs=\"vp09.00.10.08, opus\"'";
+    page.exec(
+        "first.mode = 'sequence'; first.timestampOffset = 1; first.appendWindowEnd = 9;
+         first.appendBuffer(bytes('i['));",
+    );
+    // While it is updating; and that there is none is said first.
+    check(
+        &mut page,
+        &[
+            (&change("''"), "TypeError: The type provided is empty"),
+            (&change("'no'"), BUSY),
+            (&change(other), BUSY),
+        ],
+    );
+    log(&mut page);
+    asked(&host);
+    page.exec("mine.endOfStream();");
+    log(&mut page);
+    asked(&host);
+    // Of one that can't be played nothing changes.
+    for of_type in ["null", "'video/mp4'", "'video/mp4; codecs=\"vp8\"'"] {
+        let said = of_type.trim_matches('\'');
+        let expected = format!(
+            "NotSupportedError: Changing to the type provided ('{said}') is not supported."
+        );
+        check(&mut page, &[(&change(of_type), &expected)]);
+    }
+    check(&mut page, &[("mine.readyState", "ended")]);
+    assert_eq!(asked(&host), Vec::<String>::new());
+
+    check(
+        &mut page,
+        &[(&change(other), "nothing"), ("mine.readyState", "open")],
+    );
+    assert_eq!(
+        asked(&host),
+        ["reopen", "0: now video/mp4 vp09.00.10.08, opus"]
+    );
+    assert_eq!(log(&mut page), "source sourceopen");
+    let kept = "[first.mode, first.timestampOffset, first.appendWindowEnd].join()";
+    check(&mut page, &[(kept, "sequence,1,9")]);
+    // It isn't in the middle of anything.
+    page.exec("first.mode = 'segments'; first.appendBuffer(bytes('i2'));");
+    assert_eq!(
+        log(&mut page),
+        "first updatestart,first update,first updateend"
+    );
+    page.exec("mine.removeSourceBuffer(first);");
+    check(&mut page, &[(&change(other), REMOVED)]);
 }
 
 #[test]

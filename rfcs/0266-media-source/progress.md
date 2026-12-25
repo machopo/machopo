@@ -16,7 +16,7 @@
 | 1f WPT、情境、`about:demo`、整段的檢查 | ✅ | 2026-12-25 |
 | 2a 記憶體的上限：滿了先丟哪些，`QuotaExceededError` | ✅ | 2026-12-26 |
 | 2b 播到一半換設定：影像、聲音 | ✅ | 2026-12-26 |
-| 2c `changeType()` | | |
+| 2c `changeType()` | ✅ | 2026-12-26 |
 | 2d 推進來的 WebM | | |
 | 2e 直播：`setLiveSeekableRange()` | | |
 | 2f WPT、情境、整段的檢查 | | |
@@ -50,6 +50,8 @@
 | | 聲音一律兩個聲道、一個取樣率：在該在的時刻、不管一次給多少；換的地方一個 frame 都不缺，最後一點也聽得到 | `cargo test -p media --lib -- audio_converter track_reader` |
 | | 影像換大小、聲音換設定，播起來一張不缺、一個 frame 不差，也說了新的大小；一次只有一個解碼器；畫面弄丟了重解、跳回去都照各自的設定；隨機的操作裡也換 | `cargo test -p media --test it chunks` |
 | | 真的 H.264 和 AAC 中途換大小、張數、位元率 | `python3 scripts/test.py wpt media-source` |
+| 2c | 換了型別就從頭拆，要先說自己有什麼；軌的種類不能變，編碼可以；不能播的型別什麼都不變 | `cargo test -p media --lib of_another_type`；`cargo test -p media --test it of_another_type` |
+| | 丟的錯和順序；結束了的又打開；`mode`、`timestampOffset`、append window 留著 | `cargo test -p dom_js --test it a_buffer_of_another_type`；`python3 scripts/test.py wpt media-source/mediasource-changetype.html media-source/mediasource-changetype-play.html` |
 
 ## 做過的檢查
 
@@ -124,3 +126,10 @@
   - 播過的聲音被換掉、再讀一次時，和前面差不到 1/20 秒的會被當成接著的；忙的機器上才碰得到。
 - 隨機的測試也中途換設定：player 的另外跑了 600 個新的 seed，和對照版比的跑了 12,000 輪；`chunks` 的測試同時跑四份、共 32 次，都過。
 - mutation test 93 個。第一輪漏了 11 個：八個補了測試；一個由整合測試守著，那一輪沒有跑到；兩個是等價的（同樣的設定再說一次時不重開解碼器，只是省事；另一個只換了先後，結果一樣）。重跑之後，除了那兩個都抓到。
+
+**2c**：
+
+- `cargo test`：`media` 單元 219 個、整合 411 個；`dom` 45、523；`dom_api` 90、320；`dom_js` 11、1,102；`renderer` 460，都過。clippy、`cargo fmt --check` 和八個 `sanity.py` 也過。
+- WPT：五份 `mediasource-changetype*.html` 都試過，收了兩份，`media-source/` 共 48 份，和預期一樣。`mediasource-changetype.html` 有一個失敗：要 `audio/aac` 或 `audio/mpeg`，Firefox 也沒過。`-play.html` 有一個要兩種以上的型別，等 2d 的 WebM；另外三份考的型別和順序看支援哪些而定，也等 2d 再看要不要收。
+- 不寫 `codecs` 和不叫 `changeType()` 就換編碼都是錯誤，照 Chromium；Firefox 和 Safari 收（wpt.fyi 2026-12-25 的結果：`-play-without-codecs-parameter.html` Chrome 過 2 個、它們全過）。
+- mutation test 16 個。第一輪漏了一個（換型別時沒有從頭來過），補了測試，也替 `renderer` 那一層加了一個；都抓到。

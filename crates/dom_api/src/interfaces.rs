@@ -4094,6 +4094,7 @@ crate::declare! {
         attribute onabort: EventHandler, get = handlers::port_handler::<{ event_type::ABORT }>, set = handlers::set_port_handler::<_, { event_type::ABORT }>;
         method abort() = media_source::abort;
         method appendBuffer(data: BufferSource) = media_source::append_buffer;
+        method changeType(r#type: DomString) = media_source::change_type;
         method remove(start: f64, end: UnrestrictedDouble) = media_source::remove;
     }
 

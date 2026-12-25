@@ -166,6 +166,11 @@ impl dom::MediaPlayerSourceBuffer for PageBuffer {
         self.state.reset();
     }
 
+    fn change_type(&mut self, essence: &str, codecs: &str) {
+        let can_be = self.state.change_type(essence, codecs);
+        debug_assert!(can_be, "whether it can be played was asked before");
+    }
+
     fn is_known(&self) -> bool {
         self.state.is_known()
     }
@@ -395,6 +400,12 @@ mod tests {
             let end = end_of(&both.buffered());
             assert!((1.9..2.1).contains(&end), "{end}");
         }
+        both.change_type("audio/mp4", "mp4a.40.2");
+        both.push(file.clone());
+        assert_eq!(both.parse(), ParseStatus::Failed, "it has pictures");
+        both.change_type(TYPE.0, TYPE.1);
+        both.push(file);
+        assert_ne!(both.parse(), ParseStatus::Failed);
     }
 
     #[test]

@@ -57,6 +57,9 @@ impl MediaPlayerSourceBuffer for Buffer {
         ParseStatus::Done
     }
     fn reset(&mut self) {}
+    fn change_type(&mut self, essence: &str, _: &str) {
+        self.0.0.duration.set(essence.len() as f64);
+    }
     fn is_known(&self) -> bool {
         !self.0.0.seconds.borrow().is_empty()
     }
@@ -240,6 +243,12 @@ fn members() {
         set(&mut page, &buffer, name, Arg::Number(new));
         assert_eq!(number(&mut page, &buffer, name), new, "{name}");
     }
+
+    let opus = [Arg::Str("audio/mp4; codecs=\"opus\"")];
+    method(&mut page, &buffer, "changeType", &opus).unwrap();
+    assert_eq!(number(&mut page, &source, "duration"), 9.0);
+    set(&mut page, &source, "duration", Arg::Number(8.0));
+    assert!(method(&mut page, &buffer, "changeType", &[Arg::Str("")]).is_err());
 
     append(&mut page, &buffer, &[1, 5]);
     assert!(matches!(

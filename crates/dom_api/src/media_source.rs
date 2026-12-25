@@ -363,6 +363,25 @@ pub(crate) fn append_buffer<'gc>(
     Ok(())
 }
 
+pub(crate) fn change_type<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, EventTargetImpl>,
+    of_type: &str,
+) -> Result<(), ApiError> {
+    if of_type.is_empty() {
+        return Err(ApiError::type_error("The type provided is empty"));
+    }
+    check_idle(cx, this)?;
+    let Some((essence, codecs)) = supported(of_type) else {
+        return Err(error(
+            ExceptionName::NotSupported,
+            format!("Changing to the type provided ('{of_type}') is not supported."),
+        ));
+    };
+    cx.change_source_buffer_type(this, &essence, &codecs);
+    Ok(())
+}
+
 pub(crate) fn abort<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, EventTargetImpl>,
