@@ -1111,8 +1111,8 @@ fn main() -> ExitCode {
         shell::renderer_sandbox::disable();
     }
     shell::gpu_watchdog::set(args.gpu_watchdog);
-    if args.disable_accelerated_video_decode {
-        shell::disable_accelerated_video_decode();
+    if !args.disable_accelerated_video_decode {
+        shell::accelerate_video_decode();
     }
     if args.allow_third_party_modules {
         shell::renderer_sandbox::allow_third_party_modules();

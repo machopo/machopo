@@ -19,7 +19,10 @@ fn driver() -> SocketAddr {
 /// say where Viz runs.
 fn driver_with(args: &[&str]) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut binary_args = vec!["--test-fonts".to_owned()];
+    let mut binary_args = vec![
+        "--test-fonts".to_owned(),
+        shell::DISABLE_ACCELERATED_VIDEO_DECODE_SWITCH.to_owned(),
+    ];
     binary_args
         .extend(crate::automation_pipe::gpu_process_unless_said(true, args).map(str::to_owned));
     binary_args.extend(args.iter().map(|arg| (*arg).to_owned()));

@@ -415,7 +415,9 @@ impl ElementPlayer {
                 memory: Arc::clone(&self.video_memory),
                 on_open: Box::new(move |stream| to_main.tell(MediaEvent::Stream(stream))),
             }),
-            decoders: None,
+            decoders: scheduler
+                .video_decoders()
+                .map(|decoders| Arc::new(decoders.clone()) as _),
         });
         let player = Player::new(
             Arc::clone(&download) as Arc<dyn DataSource>,

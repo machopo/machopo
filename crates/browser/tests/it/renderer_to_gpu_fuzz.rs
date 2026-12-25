@@ -43,10 +43,12 @@ use ipc::local::{self, Local};
 use protocol::frame_sink_channel::{self, to_renderer};
 use protocol::gpu_channel::{self, RendererChannel, ToGpu, to_browser, to_gpu};
 use protocol::video_decoder::{
-    FromVideoDecoder, ToVideoDecoder, VideoDecoderClientMsg, VideoDecoderConfig, VideoDecoderMsg,
+    FromVideoDecoder, PictureSamples, ToVideoDecoder, VideoDecoderClientMsg, VideoDecoderConfig,
+    VideoDecoderMsg,
 };
 use protocol::viz::{
-    ChildProcessId, FrameSinkBadMessage, FrameSinkId, SinkGrant, ToSink, VizHostMsg, VizMsg,
+    ChildProcessId, DecodedPictureId, FrameSinkBadMessage, FrameSinkId, SinkGrant, ToSink,
+    VizHostMsg, VizMsg,
 };
 use serde::Serialize;
 use serde::ser::SerializeTuple;
@@ -77,6 +79,8 @@ pub struct Outcome {
     pub granted: u64,
     /// How many decoders it heard it had lost.
     pub lost_decoders: usize,
+    /// How many times it was told that a picture isn't there to read.
+    pub not_read: usize,
 }
 
 /// `bytes` as they are, with nothing around them: a tuple of bytes is
@@ -126,12 +130,14 @@ impl Handler<Local> for Browser {
 struct Renderer {
     granted: Sender<u64>,
     decoders: Sender<FromVideoDecoder>,
+    samples: Sender<PictureSamples>,
 }
 
 /// Where what a [`Renderer`] is told comes.
 struct RendererHeard {
     granted: Receiver<u64>,
     decoders: Receiver<FromVideoDecoder>,
+    samples: Receiver<PictureSamples>,
 }
 
 impl Handler<Local> for Renderer {
@@ -144,6 +150,10 @@ impl Handler<Local> for Renderer {
             to_renderer::VIDEO_DECODER => {
                 let told = message.decode::<FromVideoDecoder>()?;
                 self.decoders.send(told).expect("the harness hears it");
+            }
+            to_renderer::PICTURE_SAMPLES => {
+                let samples = message.decode::<PictureSamples>()?;
+                self.samples.send(samples).expect("the harness hears it");
             }
             _ => {}
         }
@@ -245,10 +255,17 @@ impl Gpu {
                 .expect("the renderer is given its end");
             let (granted, heard_granted) = unbounded();
             let (decoders, heard_decoders) = unbounded();
-            handle.serve(endpoint, Renderer { granted, decoders });
+            let (samples, heard_samples) = unbounded();
+            let renderer = Renderer {
+                granted,
+                decoders,
+                samples,
+            };
+            handle.serve(endpoint, renderer);
             let heard = RendererHeard {
                 granted: heard_granted,
                 decoders: heard_decoders,
+                samples: heard_samples,
             };
             (link, heard)
         };
@@ -390,7 +407,8 @@ impl Gpu {
     }
 
     /// The first has a decoder of its do `msg`: one that it makes is lost at
-    /// once, and of any other nothing is said.
+    /// once, a picture that it asks for isn't there, and of any other nothing is
+    /// said.
     fn send_decoder(&mut self, msg: &ToVideoDecoder) {
         let sent = self.send(frame_sink_channel::to_gpu::VIDEO_DECODER, msg);
         assert!(
@@ -406,6 +424,24 @@ impl Gpu {
                 assert_eq!(told, VideoDecoderClientMsg::Lost);
                 self.outcome.lost_decoders += 1;
                 if decoder == msg.decoder {
+                    break;
+                }
+            }
+        }
+        if let VideoDecoderMsg::Read { picture } = msg.msg
+            && sent
+        {
+            let read = DecodedPictureId {
+                decoder: msg.decoder,
+                number: picture,
+            };
+            loop {
+                let answer = self.heard.samples.recv_timeout(WAIT);
+                let PictureSamples { picture, samples } =
+                    answer.expect("the renderer is told of the picture");
+                assert_eq!(samples, None);
+                self.outcome.not_read += 1;
+                if picture == read {
                     break;
                 }
             }
@@ -684,7 +720,7 @@ fn made_messages_name_what_the_renderer_was_given() {
 
 #[test]
 fn made_messages_have_decoders_made() {
-    let mut lost = 0;
+    let [mut lost, mut not_read] = [0; 2];
     for seed in 0..50 {
         let mut input = Vec::new();
         for n in 0..8 {
@@ -693,8 +729,9 @@ fn made_messages_have_decoders_made() {
         let outcome = run(&input);
         assert!(outcome.refused.is_empty(), "{outcome:?}");
         lost += outcome.lost_decoders;
+        not_read += outcome.not_read;
     }
-    assert!(lost > 0, "{lost}");
+    assert!(lost > 0 && not_read > 0, "{lost}, {not_read}");
 }
 
 #[test]

@@ -171,7 +171,7 @@ class ResultTests(unittest.TestCase):
         got = {"body": json.dumps({"values": values}).encode(), "cpu": [2.5, 4.0]}
         # 1.5 s over 300 frames.
         self.assertEqual(ipc.result(got, 300), {"values": values, "cpu": 5.0})
-        # Not read (not Linux, or no mark came), or not a marked case: no CPU time.
+        # Not read (on macOS, or no mark came), or not a marked case: no CPU time.
         for cpu, frames in (([None, None], 300), ([2.5, None], 300), ([2.5, 4.0], None)):
             self.assertEqual(ipc.result({**got, "cpu": cpu}, frames), {"values": values}, (cpu, frames))
         self.assertEqual(ipc.result({"body": got["body"]}, 300), {"values": values})
@@ -195,7 +195,7 @@ class ResultTests(unittest.TestCase):
 
 
 class CpuTests(unittest.TestCase):
-    """The CPU time of a browser's processes, from Linux's `/proc`."""
+    """The CPU time of a browser's processes."""
 
     @staticmethod
     def stat(pid: int, name: str, parent: int, utime: int, stime: int) -> str:
@@ -219,16 +219,19 @@ class CpuTests(unittest.TestCase):
         # One whose stat is cut short isn't counted, nor are those under it.
         self.assertEqual(common.linux_tree_cpu({**stats, 11: "11 (Renderer) S 10"}, 10, 100), 1.5)
 
-    @unittest.skipUnless(sys.platform.startswith("linux"), "read from Linux's /proc only")
-    def test_this_process(self):
+    @unittest.skipIf(sys.platform == "darwin", "not read on macOS")
+    def test_this_process_and_its_child(self):
         import os
-        import time
+        import subprocess
+        work = "import time\nwhile time.process_time() < 0.3: pass\nprint(flush=True)\ninput()"
         before = common.process_tree_cpu(os.getpid())
-        deadline = time.process_time() + 0.05
-        while time.process_time() < deadline:
-            pass
-        after = common.process_tree_cpu(os.getpid())
-        self.assertGreater(after, before)
+        with subprocess.Popen([sys.executable, "-c", work], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+            child.stdout.readline()
+            after = common.process_tree_cpu(os.getpid())
+            its = common.process_tree_cpu(child.pid)
+            child.communicate(b"\n")
+        self.assertGreaterEqual(its, 0.2)
+        self.assertGreaterEqual(after - before, 0.2)
 
 
 class ReportTests(unittest.TestCase):
@@ -268,7 +271,7 @@ class ReportTests(unittest.TestCase):
         by_case = {
             "canvas-one-to-one": {"machopo": [{"values": [16.7], "cpu": 8.0}, {"values": [16.7], "cpu": 8.0}],
                                   "Chrome": [{"values": [16.7], "cpu": 4.0}]},
-            # A run without it (not Linux): no row.
+            # A run without it (on macOS): no row.
             "canvases-shown-small": {"machopo": [{"values": [40.0], "cpu": 60.0}],
                                      "Chrome": [{"values": [30.0]}]},
         }
@@ -362,8 +365,11 @@ class RunTests(unittest.TestCase):
             got = runs[side][0]
             self.assertEqual(len(got.get("values", [])), 2, (case, side, got))
             # The canvas cases' CPU time a frame, where it is read.
-            if case in ipc.MARKED and sys.platform.startswith("linux"):
-                self.assertGreater(got.get("cpu", 0), 0, (case, side, got))
+            if case in ipc.MARKED and sys.platform != "darwin":
+                # Windows counts it in 64ths of a second, as each comes: so few
+                # frames can be between two.
+                least = 0 if sys.platform == "win32" else 1e-9
+                self.assertGreaterEqual(got.get("cpu", -1), least, (case, side, got))
             else:
                 self.assertNotIn("cpu", got, (case, side))
 

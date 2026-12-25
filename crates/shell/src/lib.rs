@@ -156,13 +156,16 @@ fn picture_decoders() -> Option<Box<dyn viz::PictureDecoderFactory>> {
 /// Only the CPU decodes videos, as Chromium's switch.
 pub const DISABLE_ACCELERATED_VIDEO_DECODE_SWITCH: &str = "--disable-accelerated-video-decode";
 
-/// Whether the browser's switches said so ([`disable_accelerated_video_decode`]).
-static ONLY_THE_CPU_DECODES_VIDEOS: AtomicBool = AtomicBool::new(false);
+/// Whether GPUs may decode videos ([`accelerate_video_decode`]).
+static GPUS_DECODE_VIDEOS: AtomicBool = AtomicBool::new(false);
 
-/// The browser's switches say [`DISABLE_ACCELERATED_VIDEO_DECODE_SWITCH`]: the
-/// GPU processes it starts are told.
-pub fn disable_accelerated_video_decode() {
-    ONLY_THE_CPU_DECODES_VIDEOS.store(true, Ordering::Relaxed);
+/// The GPU processes that are started from now on may have their GPU decode
+/// videos: said by machopo, unless it is run with
+/// [`DISABLE_ACCELERATED_VIDEO_DECODE_SWITCH`]. A browser in a test's process
+/// doesn't: tests play many videos at once, and what a driver makes of that may
+/// take the computer's other programs down with it.
+pub fn accelerate_video_decode() {
+    GPUS_DECODE_VIDEOS.store(true, Ordering::Relaxed);
 }
 
 /// Viz as a GPU process of its own, `executable` started again as one
@@ -172,8 +175,9 @@ pub fn disable_accelerated_video_decode() {
 /// buffers it draws the window into shown by `presentation` where the
 /// browser shows them. It is started in its sandbox, or enters it (unless
 /// the browser was told `--no-sandbox`), has the watchdog the browser's
-/// switches say, may decode videos on its GPU unless they say not, and has
-/// only the listed part of the browser's environment.
+/// switches say, may decode videos on its GPU if [they
+/// may](accelerate_video_decode), and has only the listed part of the
+/// browser's environment.
 /// Once none can run, Viz is what `fall_back` makes, if there is one.
 pub fn gpu_process_launcher(
     executable: std::path::PathBuf,
@@ -213,7 +217,7 @@ pub fn gpu_process_launcher(
         vsync,
         fall_back,
         presentation,
-        decodes_videos: !ONLY_THE_CPU_DECODES_VIDEOS.load(Ordering::Relaxed),
+        decodes_videos: GPUS_DECODE_VIDEOS.load(Ordering::Relaxed),
     }
 }
 
@@ -329,7 +333,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_gpu_processes_may_decode_videos_unless_the_browser_is_told_otherwise() {
+    fn the_gpu_processes_may_decode_videos_once_that_is_said() {
         let may_decode = || {
             let output = protocol::gpu_channel::GpuOutput::Offscreen(gfx::Size::new(1, 1));
             match gpu_process_launcher("machopo".into(), output, None, None, None) {
@@ -337,10 +341,10 @@ mod tests {
                 _ => panic!("a GPU process's"),
             }
         };
-        assert!(may_decode());
-        disable_accelerated_video_decode();
         assert!(!may_decode());
+        accelerate_video_decode();
+        assert!(may_decode());
         // For the other tests in this process.
-        ONLY_THE_CPU_DECODES_VIDEOS.store(false, Ordering::Relaxed);
+        GPUS_DECODE_VIDEOS.store(false, Ordering::Relaxed);
     }
 }

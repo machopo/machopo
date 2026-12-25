@@ -12,7 +12,8 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use gfx::{Rect, Size};
 use protocol::control_channel::SendError;
 use protocol::video_decoder::{
-    DecodedPictureInfo, MAX_PICTURES_HELD, ToVideoDecoder, VideoDecoderConfig,
+    DecodedPictureInfo, FromVideoDecoder, MAX_PICTURES_HELD, PictureSamples, ToVideoDecoder,
+    VideoDecoderConfig,
 };
 use protocol::viz::ChildProcessId;
 use renderer::video_decoder::{
@@ -43,6 +44,12 @@ pub(crate) struct Decoders {
     threads: Vec<JoinHandle<()>>,
 }
 
+/// What Viz's process says to the renderer.
+enum ToRenderer {
+    Said(FromVideoDecoder),
+    Read(PictureSamples),
+}
+
 /// The renderer's channel to Viz's process. `None` is its end.
 struct ToViz(Sender<Option<ToVideoDecoder>>);
 
@@ -69,10 +76,15 @@ impl Decoders {
         let (to_viz, from_renderer) = unbounded::<Option<ToVideoDecoder>>();
         let (to_renderer, from_viz) = unbounded();
         let process = ChildProcessId::BROWSER;
-        let mut of_client = ClientVideoDecoders::new(process, Some(of_viz), move |msg| {
-            // The renderer may have gone.
-            let _ = to_renderer.send(msg);
-        });
+        // The renderer may have gone.
+        let say = move |msg| drop(to_renderer.send(msg));
+        let (tell, give) = (say.clone(), say);
+        let mut of_client = ClientVideoDecoders::new(
+            process,
+            Some(of_viz),
+            move |msg| tell(ToRenderer::Said(msg)),
+            move |samples| give(ToRenderer::Read(samples)),
+        );
         let of_renderer = GpuVideoDecoders::new(ToViz(to_viz.clone()));
         let its_own = of_renderer.clone();
         let viz_reads = std::thread::spawn(move || {
@@ -82,7 +94,10 @@ impl Decoders {
         });
         let renderer_reads = std::thread::spawn(move || {
             for msg in from_viz {
-                its_own.received(1, msg);
+                match msg {
+                    ToRenderer::Said(msg) => its_own.received(1, msg),
+                    ToRenderer::Read(samples) => its_own.has_read(1, samples),
+                }
             }
         });
         Self {
@@ -331,10 +346,10 @@ impl Video {
 }
 
 /// Has a few videos do so many things, which `seed` picks: how many pictures
-/// they gave, and how many of them were lost.
-fn play(decoders: &Decoders, seed: u64, things: u64) -> [usize; 2] {
+/// they gave, how many of the videos were lost, and how many pictures were read.
+fn play(decoders: &Decoders, seed: u64, things: u64) -> [usize; 3] {
     let mut random = Random(seed);
-    let [mut given, mut lost] = [0; 2];
+    let [mut given, mut lost, mut read] = [0; 3];
     let mut videos: Vec<_> = (0..3).map(|_| Video::new(decoders)).collect();
     // Of videos that are over. A few, as a decoder counts till its client has
     // none of its pictures.
@@ -359,7 +374,17 @@ fn play(decoders: &Decoders, seed: u64, things: u64) -> [usize; 2] {
                 given += usize::from(asked == Ok(true));
                 asked.is_err()
             }
-            75..92 => {
+            // None if another of the renderer's threads is at one.
+            75..80 => {
+                let held = video.pictures.len().max(1) as u64;
+                let picture = video.pictures.get(random.below(held) as usize);
+                if let Some(samples) = picture.and_then(HeldPicture::read) {
+                    assert_eq!(samples.len(), 16 * 16 * 3 / 2);
+                    read += 1;
+                }
+                false
+            }
+            80..92 => {
                 let held = video.pictures.len() as u64;
                 if held > 0 {
                     drop(video.pictures.swap_remove(random.below(held) as usize));
@@ -404,13 +429,14 @@ fn play(decoders: &Decoders, seed: u64, things: u64) -> [usize; 2] {
             }
         }
     }
-    [given, lost]
+    [given, lost, read]
 }
 
 /// Whatever a renderer has its decoders do, and however their threads take
 /// turns, each gives the pictures of its packets, each once, in turn, and none
 /// of before a reset; it has room again for others, and all its pictures back;
-/// and neither end waits for ever, or is sent what it doesn't take.
+/// a picture is read, one at a time; and neither end waits for ever, or is sent
+/// what it doesn't take.
 #[test]
 fn whatever_a_renderer_does_each_picture_comes_once_and_goes_back() {
     let images = GpuSharedImages::new();
@@ -423,8 +449,12 @@ fn whatever_a_renderer_does_each_picture_comes_once_and_goes_back() {
         let players = [1, 2, 3].map(|seed| scope.spawn(move || play(seed)));
         players.map(|player| player.join().unwrap())
     });
-    let [given, lost] = [0, 1].map(|n| came.iter().map(|came| came[n]).sum::<usize>());
-    assert!(given > 500 && lost > 0, "{given}, {lost}");
+    let [given, lost, read] = [0, 1, 2].map(|n| came.iter().map(|came| came[n]).sum::<usize>());
+    // How many are read is the others' doing too: one is at a time.
+    assert!(
+        given > 500 && lost > 0 && read > 0,
+        "{given}, {lost}, {read}"
+    );
     drop(decoders);
     wait_until("they have all their pictures back", || {
         Arc::weak_count(&driver.out) == 0

@@ -8,12 +8,13 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use browser::GpuHost;
 use compositor::CompositorSender;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use gfx::{RectF, Size};
 use ipc::core::frame::BadMessage;
-use ipc::endpoint::{self, Handler, IoLoop, LoopHandle, Received};
-use ipc::platform::Channel;
+use ipc::endpoint::{self, Handler, IoLoop, Link, LoopHandle, Received};
+use ipc::platform::{Channel, Child};
 use protocol::BoundedVec;
 use protocol::control_channel::{config, to_renderer};
 use protocol::frame_sink_channel::{FromBrowser, VizChannel};
@@ -24,7 +25,7 @@ use protocol::viz::{
     YuvColorSpace, YuvMatrix, YuvRange,
 };
 use renderer::video_decoder::{
-    GpuPicture, GpuVideoDecoder, GpuVideoDecoders, Lost, Received as Answer, Sent,
+    GpuPicture, GpuVideoDecoder, GpuVideoDecoders, HeldPicture, Lost, Received as Answer, Sent,
 };
 use viz::test_decoder::{Track, grays, nth_gray};
 
@@ -69,14 +70,21 @@ impl Handler<Channel> for FromTest {
     }
 }
 
-/// The renderer's process, which plays [`grays`].
-pub(crate) fn plays() -> ! {
+/// The renderer's process, as its videos are decoded: its channel to the GPU
+/// process, its decoders there, and what the test has it do, which comes once it has
+/// that channel. All as long as the last is there.
+fn connected() -> (
+    VizChannel<Channel>,
+    GpuVideoDecoders,
+    Receiver<u64>,
+    impl Sized,
+) {
     let channel = ipc::platform::inherited().expect("its end of the channel");
-    let (_link, endpoint) = endpoint::endpoint(channel, config(false));
+    let (link, endpoint) = endpoint::endpoint(channel, config(false));
     let (io, io_handle) = IoLoop::new().expect("a way to wait");
     let viz = VizChannel::new();
     let video_decoders = GpuVideoDecoders::new(viz.clone());
-    let (to_compositor, _from_viz) = compositor::channel();
+    let (to_compositor, from_viz) = compositor::channel();
     let (show, to_show) = unbounded();
     let from_test = FromTest {
         io: io_handle.clone(),
@@ -87,8 +95,12 @@ pub(crate) fn plays() -> ! {
     };
     io_handle.serve(endpoint, from_test);
     std::thread::spawn(move || io.run());
+    (viz, video_decoders, to_show, (link, from_viz))
+}
 
-    // The channel to the GPU process has come before this.
+/// The renderer's process, which plays [`grays`].
+pub(crate) fn plays() -> ! {
+    let (viz, video_decoders, to_show, _held) = connected();
     let mut n = to_show.recv_timeout(TIMEOUT).expect("the first to show");
     let mut player = Player::new(&video_decoders);
     let sink = CompositorFrameSinkSender::direct(viz).for_sink(ROOT);
@@ -114,6 +126,12 @@ pub(crate) fn plays() -> ! {
             is_full_range: false,
         };
         assert_eq!(info, expected);
+        // Once Viz has an image of it, or before that, as the last is: the GPU
+        // process goes when that is seen.
+        let is_read_later = n % 2 == 0 && left > 1;
+        if !is_read_later {
+            assert_reads(&held, info.size, nth_gray(n as usize));
+        }
         send(CompositorFrameSinkMsg::CreateDecodedImage {
             mailbox: Mailbox(n),
             picture: held.id(),
@@ -130,6 +148,9 @@ pub(crate) fn plays() -> ! {
             stream,
             frames: BoundedVec::try_new(vec![frame]).expect("room for one"),
         });
+        if is_read_later {
+            assert_reads(&held, info.size, nth_gray(n as usize));
+        }
         // Its decoder may have the one before again, once Viz hears that its
         // image is gone.
         if let Some((mailbox, held)) = shown.replace((Mailbox(n), held)) {
@@ -143,6 +164,67 @@ pub(crate) fn plays() -> ! {
     }
     let lost = player.next().is_err();
     std::process::exit(if lost { ITS_DECODER_IS_LOST } else { 9 });
+}
+
+/// The renderer's process, which reads pictures as large as videos have, and says
+/// how long that takes.
+pub(crate) fn measures() -> ! {
+    const TIMES: usize = 120;
+    let (_viz, video_decoders, to_start, _held) = connected();
+    to_start.recv_timeout(TIMEOUT).expect("it is to start");
+    let ms = |time: Duration| time.as_secs_f64() * 1000.0;
+    for (name, size) in [
+        ("1080p", Size::new(1920, 1080)),
+        ("4K", Size::new(3840, 2160)),
+    ] {
+        let (wakes, woken) = unbounded();
+        let wake = Arc::new(move || wakes.send(()).unwrap_or_default());
+        let decoder = video_decoders.create(size, &[], wake);
+        let mut decoder = decoder.expect("one to try");
+        for every in [Duration::ZERO, Duration::from_millis(16)] {
+            let mut took: Vec<Duration> = (0..TIMES)
+                .map(|_| {
+                    std::thread::sleep(every);
+                    let sent = decoder.send(&[0], Some(Duration::ZERO));
+                    assert_eq!(sent, Ok(Sent::Taken));
+                    let picture = loop {
+                        match decoder.receive() {
+                            Ok(Answer::Picture(picture)) => break picture,
+                            Ok(_) => woken.recv_timeout(TIMEOUT).expect("it answers"),
+                            Err(Lost) => panic!("its decoder is lost"),
+                        }
+                    };
+                    let started = Instant::now();
+                    let samples = picture.held.read();
+                    let took = started.elapsed();
+                    assert_are(&samples.expect("the GPU process answers"), size, 235);
+                    took
+                })
+                .collect();
+            took.sort_unstable();
+            println!(
+                "{name}, one every {} ms: {:.2} ms, nine of ten within {:.2} ms, {:.2} ms at most",
+                every.as_millis(),
+                ms(took[TIMES / 2]),
+                ms(took[TIMES * 9 / 10]),
+                ms(took[TIMES - 1]),
+            );
+        }
+    }
+    std::process::exit(0);
+}
+
+/// `held`, of `size`, is read as `gray` all over.
+fn assert_reads(held: &HeldPicture, size: Size, gray: u8) {
+    assert_are(&held.read().expect("the GPU process answers"), size, gray);
+}
+
+/// `samples` are those of a picture of `size` that is `gray` all over.
+fn assert_are(samples: &[u8], size: Size, gray: u8) {
+    let (y, uv) = samples.split_at((size.width * size.height) as usize);
+    assert_eq!(uv.len(), y.len() / 2);
+    let are = |samples: &[u8], gray: u8| samples.iter().all(|one| one.abs_diff(gray) <= 1);
+    assert!(are(y, gray) && are(uv, 128), "{gray}: {:?}", &y[..4]);
 }
 
 /// Who plays a video in the renderer.
@@ -202,35 +284,91 @@ impl Handler<Channel> for Browser {
     }
 }
 
-/// Each of a video's pictures is drawn as the renderer shows it, and the browser
-/// hears when something is decoded: from before the first picture till after the
-/// last. The renderer hears that its decoder has gone with the GPU process.
+/// A GPU process of `gpu`'s role, and a renderer process of `role`'s that has a
+/// channel to it.
+struct Processes {
+    host: GpuHost,
+    from_viz: Receiver<VizHostMsg>,
+    renderer: Child,
+    link: Link<Channel>,
+    io_handle: LoopHandle<Channel>,
+    io: std::thread::JoinHandle<()>,
+}
+
+impl Processes {
+    fn new(gpu: &'static str, role: &'static str) -> Self {
+        let (host, from_viz) = launched(gpu, OUTPUT);
+        let mut started = process_as(role);
+        let (renderer, channel) =
+            ipc::platform::spawn(&mut started.command).expect("the renderer starts");
+        let (io, io_handle) = IoLoop::new().expect("a way to wait");
+        let (link, endpoint) = endpoint::endpoint(channel, config(true));
+        io_handle.serve(endpoint, Browser);
+        let io = std::thread::spawn(move || io.run());
+
+        // What the renderer draws into is all there is to see.
+        let process = ChildProcessId(7);
+        let viz = host.viz().clone();
+        let client = FrameSinkClient::new(|_| ());
+        viz.send(VizMsg::RegisterFrameSinkId(ROOT, process, client))
+            .unwrap();
+        let to_viz = viz.connect_renderer(process, &link).expect("a channel");
+        to_viz.give(0).unwrap();
+        viz.send(VizMsg::Grant(process, SinkGrant::Own(ROOT)))
+            .unwrap();
+        link.send(to_renderer::VIZ, &FromBrowser::GrantsUpTo(1))
+            .unwrap();
+        Self {
+            host,
+            from_viz,
+            renderer,
+            link,
+            io_handle,
+            io,
+        }
+    }
+
+    /// What the renderer exits with.
+    fn end(mut self) -> Option<i32> {
+        let status = self.renderer.wait().expect("it ends by itself");
+        self.host.shutdown();
+        self.link.close();
+        self.io_handle.stop();
+        self.io.join().unwrap();
+        status.code()
+    }
+}
+
+/// How long a renderer process waits for the samples of a picture that is on the
+/// GPU, as a script that draws a video to a canvas does.
+/// `cargo test -p browser --profile perf --test it -- --ignored --nocapture
+/// how_long_a_picture_takes_to_read`.
+#[test]
+#[ignore = "a measurement, run by hand"]
+fn how_long_a_picture_takes_to_read() {
+    let processes = Processes::new(
+        "viz that sees white",
+        "a renderer that reads large pictures",
+    );
+    processes.link.send(to_renderer::MAIN, &0_u64).unwrap();
+    assert_eq!(processes.end(), Some(0));
+}
+
+/// Each of a video's pictures is drawn as the renderer shows it, and comes back to
+/// the renderer as it asks for it; and the browser hears when something is decoded:
+/// from before the first picture till after the last. The renderer hears that its
+/// decoder has gone with the GPU process.
 #[test]
 fn a_renderers_video_is_decoded_in_the_gpu_process() {
-    let (mut host, from_viz) = launched("viz that decodes", OUTPUT);
-    let mut started = process_as("a renderer that plays a video");
-    let (mut renderer, channel) =
-        ipc::platform::spawn(&mut started.command).expect("the renderer starts");
-    let (io, io_handle) = IoLoop::new().expect("a way to wait");
-    let (link, endpoint) = endpoint::endpoint(channel, config(true));
-    io_handle.serve(endpoint, Browser);
-    let io = std::thread::spawn(move || io.run());
-
-    // What the renderer draws into is all there is to see.
-    let process = ChildProcessId(7);
-    let viz = host.viz().clone();
-    let client = FrameSinkClient::new(|_| ());
-    viz.send(VizMsg::RegisterFrameSinkId(ROOT, process, client))
-        .unwrap();
-    let to_viz = viz.connect_renderer(process, &link).expect("a channel");
-    to_viz.give(0).unwrap();
-    viz.send(VizMsg::Grant(process, SinkGrant::Own(ROOT)))
-        .unwrap();
-    link.send(to_renderer::VIZ, &FromBrowser::GrantsUpTo(1))
-        .unwrap();
-
+    let mut processes = Processes::new("viz that decodes", "a renderer that plays a video");
     let mut decodes = Vec::new();
     for n in 0..grays().packets.len() {
+        let Processes {
+            link,
+            host,
+            from_viz,
+            ..
+        } = &mut processes;
         link.send(to_renderer::MAIN, &(n as u64)).unwrap();
         let gray = (f32::from(nth_gray(n)) - 16.0) * 255.0 / 219.0;
         let is_gray = |pixel: &[u8]| {
@@ -239,7 +377,7 @@ fn a_renderers_video_is_decoded_in_the_gpu_process() {
         };
         let deadline = Instant::now() + TIMEOUT;
         loop {
-            let copy = copy_hearing(&mut host, &from_viz, |msg| {
+            let copy = copy_hearing(host, from_viz, |msg| {
                 if let VizHostMsg::DecodesVideos(on) = msg {
                     decodes.push(on);
                 }
@@ -259,13 +397,9 @@ fn a_renderers_video_is_decoded_in_the_gpu_process() {
     }
     if decodes.len() == 1 {
         let stops = |msg| matches!(msg, VizHostMsg::DecodesVideos(false)).then_some(());
-        next(&from_viz, stops);
+        next(&processes.from_viz, stops);
     }
 
-    host.shutdown();
-    let status = renderer.wait().expect("it ends by itself");
-    assert_eq!(status.code(), Some(ITS_DECODER_IS_LOST));
-    link.close();
-    io_handle.stop();
-    io.join().unwrap();
+    processes.host.shutdown();
+    assert_eq!(processes.end(), Some(ITS_DECODER_IS_LOST));
 }

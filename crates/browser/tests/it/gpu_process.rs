@@ -78,6 +78,13 @@ fn child() {
             let exit = viz::run_gpu_process(channel, viz::Watchdog::Off, sandbox, Some(decoders));
             std::process::exit(if exit == viz::GpuExit::Ended { 0 } else { 3 });
         }
+        // Viz, and decoders that see nothing but white.
+        Some("viz that sees white") => {
+            let decoders = Box::new(crate::video_element::White);
+            let sandbox = viz::GpuSandbox::BeforeViz;
+            let exit = viz::run_gpu_process(channel, viz::Watchdog::Off, sandbox, Some(decoders));
+            std::process::exit(if exit == viz::GpuExit::Ended { 0 } else { 3 });
+        }
         // Viz, which its sandbox says isn't to draw with the device made.
         Some("viz that isn't to draw") => {
             let before = Box::new(|| -> viz::EnterSandbox {

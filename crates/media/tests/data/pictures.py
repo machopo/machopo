@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Makes the files with pictures: `h264.packets` and `vp9.packets`, which `media_ffmpeg` has for its tests, each twice,
-and the sound of `chirp.m4a` or of `chirp-opus.oga`.
+and the sound of `chirp.m4a` or of `chirp-opus.oga`; and `h264_grays.packets`, once, with none.
 
     python3 crates/media/tests/data/pictures.py
 
@@ -38,14 +38,18 @@ def clip(name: str) -> tuple[bytes, list[bytes]]:
     return record, units(data, count, "<I")[0]
 
 
-def main() -> None:
-    record, packets = clip("h264")
+def h264(name: str) -> bytes:
+    """The clip `name` as a file of nothing but it."""
+    record, packets = clip(name)
     sequence, rest = units(record[6:], 1, ">H")
     picture, _ = units(rest[1:], 1, ">H")
     stream = b"".join(START + unit for unit in sequence + picture)
     for packet in packets:
         stream += b"".join(START + unit for unit in units(packet, len(packet), ">I")[0])
+    return stream
 
+
+def main() -> None:
     _, frames = clip("vp9")
     # A file of nothing but them (IVF), of 177 by 145, 24 a second.
     ivf = struct.pack("<4s2H4s2H4I", b"DKIF", 0, 32, b"VP90", 177, 145, 24, 1, len(frames), 0)
@@ -54,10 +58,13 @@ def main() -> None:
 
     shown = "+".join(f"{time}*eq(N,{at})" for at, time in enumerate(SHOWN))
     times = f"setts=pts='({shown})/(24*TB)':dts='(N-2)/(24*TB)':duration='1/(24*TB)'"
+    in_order = "setts=pts='N/(24*TB)':dts='N/(24*TB)':duration='1/(24*TB)'"
     copy = ["-c", "copy", "-bitexact"]
     with tempfile.TemporaryDirectory() as directory:
         raw, once = Path(directory, "one.h264"), Path(directory, "one.mp4")
-        raw.write_bytes(stream)
+        raw.write_bytes(h264("h264"))
+        grays = Path(directory, "grays.h264")
+        grays.write_bytes(h264("h264_grays"))
         vp9 = Path(directory, "one.ivf")
         vp9.write_bytes(ivf)
         for arguments in [
@@ -68,6 +75,8 @@ def main() -> None:
             ["-i", OUT / "pictures.mp4", *copy, "-movflags", "+frag_keyframe+delay_moov+default_base_moof"]
             + [OUT / "pictures-fragments.mp4"],
             ["-stream_loop", "1", "-i", vp9, "-i", OUT / "chirp-opus.oga", "-t", "2", *copy, OUT / "pictures.webm"],
+            ["-framerate", "24", "-i", grays, *copy, "-bsf:v", f"{in_order},filter_units=remove_types=7|8"]
+            + ["-video_track_timescale", "12288", OUT / "grays.mp4"],
         ]:
             subprocess.run(["ffmpeg", "-hide_banner", "-v", "error", "-y", *arguments], check=True)
 

@@ -56,6 +56,7 @@ pub mod gpu_context;
 pub mod gpu_driver_bug_list;
 mod gpu_watchdog;
 pub mod hit_test;
+mod picture_reader;
 mod rounded_corner;
 mod sink_auth;
 pub mod surface_aggregator;

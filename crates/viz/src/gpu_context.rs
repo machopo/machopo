@@ -22,6 +22,7 @@ use protocol::viz::{BlendMode, I420Layout, MAX_TEXTURE_SIZE, chroma_size};
 use viz_platform::DeviceNeeds;
 
 use crate::display::{PixelBytes, Pixels};
+use crate::picture_reader::PlanePipelines;
 use crate::video::{UploadedVideo, VIDEO_WGSL};
 use crate::wgpu_renderer::{QUAD_WGSL, QuadShader, SHADER, UploadedResource, Vertex};
 
@@ -182,6 +183,8 @@ pub(crate) struct GpuContext {
     /// A video's quads' fragment shader and layout, made when one is first
     /// drawn: few pages have any.
     video_shader: OnceLock<(wgpu::ShaderModule, wgpu::PipelineLayout)>,
+    /// What a decoded picture is read back by, made when one first is.
+    plane_pipelines: OnceLock<PlanePipelines>,
     /// The quads' pipeline for each output format drawn to.
     pipelines: Mutex<HashMap<PipelineKey, wgpu::RenderPipeline>>,
     /// 1x1 opaque white, used for solid color quads.
@@ -257,6 +260,12 @@ pub(crate) fn report(
     pool: &std::sync::Weak<TexturePool>,
 ) -> GpuError {
     match error {
+        // What is made on a lost device is invalid from the start, whatever was
+        // checked before: another thread may have found that it is lost since.
+        wgpu::Error::Validation { .. } if lost.load(Ordering::Acquire) => {
+            tracing::debug!(%error, what, "viz: done with a lost device: dropped");
+            GpuError::Validation
+        }
         wgpu::Error::Validation { .. } => {
             tracing::error!(%error, what, "viz: wgpu's validation error: dropped");
             assert!(
@@ -768,6 +777,7 @@ impl GpuContext {
             shader,
             pipeline_layout,
             video_shader: OnceLock::new(),
+            plane_pipelines: OnceLock::new(),
             pipelines: Mutex::default(),
             white,
             submit_lock: Arc::new(Mutex::new(())),
@@ -816,8 +826,9 @@ impl GpuContext {
     /// Loses the device as a driver reset would (`about:gpulost`): every
     /// renderer on it makes a new one at its next draw.
     pub(crate) fn lose(&self) {
-        self.device.destroy();
+        // Before it is, for whoever is at something on another thread.
         self.lost.store(true, Ordering::Release);
+        self.device.destroy();
     }
 
     /// The pipeline of the quads drawn by `shader`, for drawing to
@@ -896,6 +907,11 @@ impl GpuContext {
                     })
             })
             .clone()
+    }
+
+    pub(crate) fn plane_pipelines(&self) -> &PlanePipelines {
+        self.plane_pipelines
+            .get_or_init(|| PlanePipelines::new(&self.device, &self.video_layout))
     }
 
     fn make_video_shader(&self) -> (wgpu::ShaderModule, wgpu::PipelineLayout) {

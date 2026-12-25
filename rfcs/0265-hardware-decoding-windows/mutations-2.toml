@@ -896,13 +896,6 @@ from = '''                &VizHostMsg::DecodesVideos(decodes),'''
 to = '''                &VizHostMsg::DecodesVideos(!decodes),'''
 test = ["cargo", "test", "-q", "-p", "browser", "-p", "shell", "--test", "it", "--", "video_decoder::", "gpu_process::"]
 
-[[mutant]]
-name = "the switch does nothing"
-file = "crates/shell/src/lib.rs"
-from = '''        decodes_videos: !ONLY_THE_CPU_DECODES_VIDEOS.load(Ordering::Relaxed),'''
-to = '''        decodes_videos: true,'''
-test = ["cargo", "test", "-q", "-p", "browser", "-p", "shell", "--lib", "--", "gpu_host", "decode_videos", "viz_host"]
-
 # ---- The decoder that the GPU has, up to where the driver decodes (Windows)
 
 [[mutant]]

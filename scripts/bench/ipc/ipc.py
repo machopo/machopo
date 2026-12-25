@@ -66,7 +66,7 @@ Each case runs in a new browser (`machopo --remote-debugging-pipe
 runs it `WARMUP` times untimed, then `ITERATIONS` times, each timed with
 `performance.now()`, and posts the values. A case in `MARKED` posts once
 more, before the first timed iteration: the browser's processes' CPU time
-then and at its report (`common.process_tree_cpu`; Linux only) gives its
+then and at its report (`common.process_tree_cpu`; not on macOS) gives its
 CPU time a frame. Each browser runs every case
 `--runs` times, taking turns. The results go to `target/bench/ipc/ipc.md`
 (and `ipc.json`): each case's values in all of a browser's runs, their

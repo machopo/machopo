@@ -20,7 +20,7 @@ use std::time::Duration;
 use gfx::Size;
 use serde::{Deserialize, Serialize};
 
-use crate::viz::{VideoDecoderId, is_video_size};
+use crate::viz::{DecodedPictureId, MAX_VIDEO_IMAGE_BYTES, VideoDecoderId, is_video_size};
 use crate::{BoundedBigBuffer, MaxWireLen};
 
 /// The most bytes that a packet has: one picture, compressed. Many times what
@@ -76,7 +76,7 @@ pub struct ToVideoDecoder {
 }
 
 /// What a client has its decoder do, each in its turn. Of a decoder that there
-/// isn't, all but `Create` and `Release` do nothing: it may just have gone.
+/// isn't, all but `Create`, `Release` and `Read` do nothing: it may just have gone.
 #[derive(Debug, Clone, Serialize, Deserialize, MaxWireLen)]
 #[wire_len(check_message_limit)]
 pub enum VideoDecoderMsg {
@@ -110,6 +110,11 @@ pub enum VideoDecoderMsg {
     /// once Viz draws it no more. Said once of each picture that it was told of,
     /// even if the decoder is gone.
     Release { picture: u64 },
+    /// Its client wants the samples of that picture in memory, as a script draws it
+    /// on a canvas: they come as [`PictureSamples`], and till then it asks for no
+    /// others, of whichever of its decoders.
+    /// @boundary size=fixed; reply=PictureSamples; retain=none; auth=none
+    Read { picture: u64 },
     /// It decodes nothing more, and says nothing more once it hears so. The
     /// pictures that its client was told of are still the client's.
     Close,
@@ -151,6 +156,18 @@ pub enum VideoDecoderClientMsg {
     /// It can't go on, or not even start. It says nothing more; the pictures
     /// that its client was told of are still the client's.
     Lost,
+}
+
+/// The GPU process -> a renderer process
+/// ([`to_renderer::PICTURE_SAMPLES`](crate::frame_sink_channel::to_renderer::PICTURE_SAMPLES)):
+/// what it asked for with a [`VideoDecoderMsg::Read`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct PictureSamples {
+    pub picture: DecodedPictureId,
+    /// Those of Y, then those of U, and those of V, a byte each: each plane's rows
+    /// from the top, with nothing between them. None if the picture isn't there, or
+    /// went with the GPU.
+    pub samples: Option<BoundedBigBuffer<MAX_VIDEO_IMAGE_BYTES>>,
 }
 
 /// What a stream says of one of its pictures.

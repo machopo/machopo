@@ -20,7 +20,7 @@ use protocol::frame_sink_channel::{self, FromBrowser, VizChannel};
 use protocol::gpu_channel::ToClient;
 use protocol::message_name::Named;
 use protocol::renderer::{CompositorMsg, RendererMsg, Routed};
-use protocol::video_decoder::FromVideoDecoder;
+use protocol::video_decoder::{FromVideoDecoder, PictureSamples};
 use protocol::viz::CompositorFrameSinkSender;
 use serde::{Deserialize, Serialize};
 
@@ -250,6 +250,10 @@ impl<P: Platform> Handler<P> for FromGpu<P> {
                 self.video_decoders
                     .received(self.channel, message.decode::<FromVideoDecoder>()?);
             }
+            frame_sink_channel::to_renderer::PICTURE_SAMPLES => {
+                self.video_decoders
+                    .has_read(self.channel, message.decode::<PictureSamples>()?);
+            }
             _ => return Err(BadMessage::Rejected),
         }
         Ok(())
@@ -337,6 +341,7 @@ pub fn run_child_process(channel: Channel, script_engine: ScriptEngineFactory) -
     let (init, first) = mpsc::channel();
     let viz = VizChannel::new();
     let video_decoders = GpuVideoDecoders::new(viz.clone());
+    scheduler.set_video_decoders(video_decoders.clone());
     io_handle.serve(
         endpoint,
         ChildHandler {

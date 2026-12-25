@@ -39,15 +39,17 @@ use ipc::core::channel::Gone;
 use ipc::core::frame::BadMessage;
 use ipc::endpoint::{self, Handler, IoLoop, Link, LoopHandle, Received};
 use ipc::local::{self, Local};
+use protocol::BoundedBigBuffer;
 use protocol::control_channel::{self, SendError};
 use protocol::frame_sink_channel::{self, TILE_REGION_LEN, VizChannel, to_gpu, to_renderer};
 use protocol::gpu_channel::ToClient;
 use protocol::video_decoder::{
-    DecodedPictureInfo, FromVideoDecoder, MAX_PACKETS_ON_THE_WAY, ToVideoDecoder,
+    DecodedPictureInfo, FromVideoDecoder, MAX_PACKETS_ON_THE_WAY, PictureSamples, ToVideoDecoder,
     VideoDecoderClientMsg, VideoDecoderMsg,
 };
 use protocol::viz::{
-    CompositorFrameSinkMsg, FrameSinkId, Mailbox, SharedImageFormat, ToSink, VideoDecoderId,
+    CompositorFrameSinkMsg, DecodedPictureId, FrameSinkId, Mailbox, SharedImageFormat, ToSink,
+    VideoDecoderId,
 };
 use renderer::video_decoder::{
     GpuVideoDecoder, GpuVideoDecoders, HeldPicture, Lost, Received as Answer, Sent,
@@ -92,6 +94,8 @@ pub struct Outcome {
     pub sent: usize,
     /// How many pictures the renderer's decoders gave it.
     pub pictures: usize,
+    /// How many of them it read.
+    pub read: usize,
 }
 
 /// `bytes` as they are, with nothing around them: a tuple of bytes is
@@ -233,6 +237,7 @@ impl Gpu {
                     let held = held.filter(|held| **held > 0);
                     *held.expect("a picture that the renderer was told of") -= 1;
                 }
+                VideoDecoderMsg::Read { .. } => panic!("who reads a picture waits for it"),
                 VideoDecoderMsg::Close => {}
             }
         }
@@ -480,6 +485,9 @@ impl Renderer {
                 }
                 of_decoder.is_some()
             }
+            to_renderer::PICTURE_SAMPLES => {
+                codec::decode::<PictureSamples>(&payload, &mut NoRegions).is_ok()
+            }
             _ => false,
         };
         // Its own end refuses one too long.
@@ -621,7 +629,7 @@ impl Renderer {
             }
             return;
         };
-        match does % 8 {
+        match does % 9 {
             0..=2 => {
                 // Told in the end if it isn't taken, or is lost.
                 let _ = video.decoder.send(rest, Some(Duration::ZERO));
@@ -640,11 +648,69 @@ impl Renderer {
                 self.shown.extend(pictures);
             }
             6 => drop(self.shown.pop()),
-            _ => drop(self.videos.remove(which)),
+            7 => drop(self.videos.remove(which)),
+            _ => self.reads(rest),
         }
         if let Some(gpu) = &mut self.gpu {
             gpu.hear_decoders();
         }
+    }
+
+    /// The renderer reads the last of the pictures that it shows, and has what the
+    /// GPU process says of that one: what it says before is made from `bytes`.
+    fn reads(&mut self, bytes: &[u8]) {
+        let (Some(held), Some(gpu)) = (self.shown.last(), &self.gpu) else {
+            return;
+        };
+        let context = Context {
+            given: &self.given,
+            page: None,
+        };
+        let answers = |id: DecodedPictureId| {
+            let samples = BoundedBigBuffer::try_copy_from_slice(bytes);
+            let its_own = PictureSamples {
+                picture: id,
+                samples: samples.ok(),
+            };
+            let made = generate::<PictureSamples>(bytes, &context);
+            let first = made.into_iter().chain([its_own.clone()]);
+            let first = first.inspect(|answer| {
+                let sent = gpu.link.send(to_renderer::PICTURE_SAMPLES, answer);
+                sent.expect("the channel is open");
+            });
+            let to_all: Vec<_> = first.collect();
+            let to_it = to_all.into_iter().find(|answer| answer.picture == id);
+            to_it.expect("the last is").samples
+        };
+        let (read, answer) = std::thread::scope(|scope| {
+            let read = scope.spawn(|| held.read());
+            loop {
+                // Nothing is asked of a GPU process that has gone.
+                let is_over = read.is_finished();
+                let asked = self.to_decoders_soon();
+                if let Some(ToVideoDecoder { decoder, msg }) = asked {
+                    let VideoDecoderMsg::Read { picture: number } = msg else {
+                        panic!("{msg:?} as nothing is played");
+                    };
+                    let id = DecodedPictureId { decoder, number };
+                    assert_eq!(id, held.id());
+                    let answer = answers(id);
+                    break (read.join().expect("it doesn't panic"), answer);
+                }
+                if is_over {
+                    break (read.join().expect("it doesn't panic"), None);
+                }
+            }
+        });
+        let answer = answer.map(BoundedBigBuffer::into_bytes);
+        assert_eq!(read, answer);
+        self.outcome.read += usize::from(read.is_some());
+    }
+
+    /// What its decoders are told, if anything is soon.
+    fn to_decoders_soon(&self) -> Option<ToVideoDecoder> {
+        let gpu = self.gpu.as_ref()?;
+        gpu.to_decoders.recv_timeout(Duration::from_millis(1)).ok()
     }
 
     /// The end of an input: the renderer draws by the channel it has, or by
@@ -769,6 +835,7 @@ fn an_inputs_steps_are_taken() {
         ended,
         sent,
         pictures: 0,
+        read: 0,
     };
     assert_eq!(run(&[]), Outcome::default());
     // What Viz tells a sink's client, and how many grants it has.
@@ -886,6 +953,48 @@ fn a_video_is_played_whatever_its_decoder_says() {
     // They go with their GPU process.
     let input = [&begins, &sends, &picture_of_first, &asks, &another, &sends];
     assert_eq!(run_all(&input), (1, 1));
+}
+
+/// A picture is read as the GPU process that has it says, whatever that says before;
+/// and one whose GPU process has gone isn't.
+#[test]
+fn a_picture_is_read_whatever_else_is_said() {
+    let plays = |does: u8| step(9, &[does, 0, 1]);
+    let info = PICTURE_INFO;
+    let picture = VideoDecoderClientMsg::Picture {
+        epoch: 0,
+        picture: 5,
+        time: Duration::ZERO,
+        info,
+    };
+    let picture = encoded(&FromVideoDecoder {
+        decoder: VideoDecoderId(0),
+        msg: picture,
+    });
+    let picture = step(3, &[&[2][..], &picture].concat());
+    let (begins, asks) = (plays(0), plays(5));
+    let shows = [&begins[..], &begins, &picture, &asks].concat();
+    let reads = |seed| {
+        let bytes = crate::message_generator::bytes(seed, 64);
+        step(9, &[&[8, 0][..], &bytes].concat())
+    };
+    let many: Vec<u8> = (0..20).flat_map(reads).collect();
+    // What no one asked for is taken, and what isn't one ends the channel.
+    let unasked = encoded(&PictureSamples {
+        picture: DecodedPictureId {
+            decoder: VideoDecoderId(0),
+            number: 5,
+        },
+        samples: None,
+    });
+    let unasked = step(3, &[&[3][..], &unasked].concat());
+    let outcome = run(&[&shows[..], &unasked, &many].concat());
+    assert_eq!((outcome.taken, outcome.ended, outcome.read), (2, 0, 20));
+    let another = step(7, &[0]);
+    let outcome = run(&[&shows[..], &another, &many].concat());
+    assert_eq!((outcome.ended, outcome.read), (0, 0));
+    let outcome = run(&[&shows[..], &step(3, &[3, 7]), &many].concat());
+    assert_eq!((outcome.ended, outcome.read), (1, 0));
 }
 
 #[test]

@@ -416,6 +416,35 @@ impl Process {
         });
     }
 
+    /// Its device was removed, as Windows does when a driver fails. Another is made
+    /// for the next test once nothing holds this one: a decoder's thread is over a
+    /// little before all that it had is gone. The driver may have none to give for a
+    /// moment too, as many processes ask for theirs.
+    #[cfg(windows)]
+    fn end_with_its_device(self) {
+        let found_no_gpu = self.display.renderer().found_no_gpu();
+        let Self {
+            mut display,
+            images,
+            all,
+            _gpu,
+            ..
+        } = self;
+        display.shutdown();
+        drop((display, images, all));
+        let started = Instant::now();
+        loop {
+            let mut next =
+                WgpuRenderer::offscreen(Size::new(4, 4), GpuSharedImages::new()).unwrap();
+            if found_no_gpu || !next.found_no_gpu() {
+                break;
+            }
+            assert!(started.elapsed() < TIMEOUT, "the GPU is there again");
+            // The CPU's would be the process's from now on.
+            next.shutdown();
+        }
+    }
+
     /// Nothing is left of any decoder.
     fn wait_until_all_is_over(&self) {
         self.wait_until("their threads end", |process| process.decoders() == 0);
@@ -431,16 +460,30 @@ impl Process {
 struct Client {
     decoders: ClientVideoDecoders,
     told: Receiver<FromVideoDecoder>,
+    /// The samples that it asked for, and whether it was still to be given them as it
+    /// was: it couldn't have asked for more then.
+    given: Receiver<(PictureSamples, bool)>,
 }
 
 impl Client {
     fn new(process: ChildProcessId, all: Option<Arc<VideoDecoders>>) -> Self {
         let (tell, told) = bounded(PLENTY);
-        let decoders = ClientVideoDecoders::new(process, all, move |msg| {
-            // Whoever isn't there to hear has gone.
-            drop(tell.send(msg));
-        });
-        Self { decoders, told }
+        let (give, given) = bounded(PLENTY);
+        // Whoever isn't there to hear has gone.
+        let tell = move |msg| drop(tell.send(msg));
+        let is_reading = Arc::new(OnceLock::<Arc<AtomicBool>>::new());
+        let of_it = Arc::clone(&is_reading);
+        let give = move |samples| {
+            let is_reading = of_it.get().unwrap().load(Ordering::SeqCst);
+            drop(give.send((samples, is_reading)));
+        };
+        let decoders = ClientVideoDecoders::new(process, all, tell, give);
+        is_reading.set(Arc::clone(&decoders.is_reading)).unwrap();
+        Self {
+            decoders,
+            told,
+            given,
+        }
     }
 
     fn send(&mut self, decoder: u64, msg: VideoDecoderMsg) -> Result<(), PastRoom> {
@@ -494,6 +537,21 @@ impl Client {
 
     fn release(&mut self, decoder: u64, picture: u64) {
         self.tell(decoder, VideoDecoderMsg::Release { picture });
+    }
+
+    /// The samples that it is given as it asks for those of a picture.
+    fn read(&mut self, decoder: u64, picture: u64) -> Option<Vec<u8>> {
+        self.tell(decoder, VideoDecoderMsg::Read { picture });
+        self.is_given(decoder, picture)
+    }
+
+    /// What it asked for before.
+    fn is_given(&self, decoder: u64, picture: u64) -> Option<Vec<u8>> {
+        let (given, is_reading) = self.given.recv_timeout(TIMEOUT).unwrap();
+        assert!(!is_reading, "it may ask for the next");
+        let of = (given.picture.decoder.0, given.picture.number);
+        assert_eq!(of, (decoder, picture));
+        given.samples.map(|samples| samples.to_vec())
     }
 
     fn next(&self) -> (u64, VideoDecoderClientMsg) {
@@ -719,6 +777,117 @@ fn a_picture_may_come_too_late() {
     drop(client);
     process.let_it_go_on();
     process.wait_until_all_is_over();
+}
+
+/// As many samples as a [`FakePicture`] has, which nothing was written to.
+const ITS_SAMPLES: [u8; 8 * 6 + 2 * (4 * 3)] = [0; _];
+
+/// A client is given the samples of a picture whenever it asks, till it says that it
+/// is done with it: with an image made of it, and with its decoder gone too. For one
+/// that isn't there, or isn't its own, it is told so.
+#[test]
+fn a_client_is_given_the_samples_that_it_asks_for() {
+    let process = Process::new();
+    let mut client = process.client(RENDERER);
+    let mut other = process.client(OTHER);
+    client.create(1);
+    client.decode(1, 0, Does::Gives, 2);
+    client.assert_told(1, &[picture(0, 0), picture(1, 0), taken(1)]);
+    let its = Some(ITS_SAMPLES.to_vec());
+    assert_eq!(client.read(1, 0), its);
+    let image = process.image(RENDERER, 1, 1).unwrap();
+    assert_eq!(client.read(1, 1), its);
+    assert_eq!(other.read(1, 0), None);
+    assert_eq!(client.read(2, 0), None);
+    assert_eq!(client.read(1, 2), None);
+    client.tell(1, VideoDecoderMsg::Close);
+    process.wait_until("it lets go", |process| process.all.state().decoding == 0);
+    assert_eq!(client.read(1, 0), its);
+    for picture in [0, 1] {
+        client.release(1, picture);
+        assert_eq!(client.read(1, picture), None);
+    }
+    drop(image);
+    drop(client);
+    process.wait_until_all_is_over();
+    // Nor is there one where nothing is decoded.
+    let mut client = Client::new(RENDERER, None);
+    assert_eq!(client.read(1, 0), None);
+}
+
+/// A client waits for one picture before it asks for the next, though nothing else
+/// waits for that: its decoders go on, and other clients are answered. What it is done
+/// with meanwhile its decoder has back once that is read.
+#[test]
+fn one_picture_is_read_at_a_time() {
+    let process = Process::new();
+    let mut client = process.client(RENDERER);
+    let mut other = process.client(OTHER);
+    client.create(1);
+    client.decode(1, 0, Does::Gives, 2);
+    client.assert_told(1, &[picture(0, 0), picture(1, 0), taken(1)]);
+    let gpu = process.images.gpu().unwrap();
+    // The GPU is given nothing till this is over.
+    let submitting = gpu.submit_lock.lock().unwrap();
+    client.tell(1, VideoDecoderMsg::Read { picture: 0 });
+    let again = client.send(1, VideoDecoderMsg::Read { picture: 1 });
+    assert_eq!(again, Err(PastRoom));
+    assert_eq!(other.read(1, 0), None);
+    client.release(1, 0);
+    client.decode(1, 40, Does::Gives, 1);
+    client.assert_told(1, &[picture(2, 40), taken(1)]);
+    assert!(client.given.is_empty());
+    assert_eq!(process.pictures(), 3);
+    drop(submitting);
+    let its = Some(ITS_SAMPLES.to_vec());
+    assert_eq!(client.is_given(1, 0), its);
+    process.wait_until("it is back", |process| process.pictures() == 2);
+    assert_eq!(client.read(1, 1), its);
+
+    // One that is gone is given nothing, and leaves nothing.
+    let submitting = gpu.submit_lock.lock().unwrap();
+    client.tell(1, VideoDecoderMsg::Read { picture: 1 });
+    drop(client);
+    assert_eq!(process.pictures(), 1);
+    drop(submitting);
+    drop(gpu);
+    process.wait_until("it is back", |process| process.pictures() == 0);
+    process.wait_until_all_is_over();
+}
+
+/// Nor does a client wait for ever for a picture that went with the device, or have
+/// whatever the GPU had of it by then.
+#[cfg(windows)]
+#[test]
+fn a_picture_that_goes_as_it_is_read_is_said_to_be_gone() {
+    use viz_platform::windows::test_decoder::{HeldQueue, remove_device};
+
+    for the_gpu_has_it in [false, true] {
+        let process = Process::new();
+        let mut client = process.client(RENDERER);
+        client.create(1);
+        client.decode(1, 0, Does::Gives, 1);
+        client.assert_told(1, &[picture(0, 0), taken(1)]);
+        let gpu = process.images.gpu().unwrap();
+        if the_gpu_has_it {
+            let held = HeldQueue::new(&gpu.queue).unwrap();
+            client.tell(1, VideoDecoderMsg::Read { picture: 0 });
+            // Long enough, as a rule. It is none in any case.
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(client.given.is_empty());
+            remove_device(&gpu.device).unwrap();
+            drop(held);
+        } else {
+            let _submitting = gpu.submit_lock.lock().unwrap();
+            client.tell(1, VideoDecoderMsg::Read { picture: 0 });
+            remove_device(&gpu.device).unwrap();
+        }
+        drop(gpu);
+        assert_eq!(client.is_given(1, 0), None, "{the_gpu_has_it}");
+        drop(client);
+        process.wait_until("its thread ends", |process| process.decoders() == 0);
+        process.end_with_its_device();
+    }
 }
 
 /// Has the decoder 1 find all of `packets` there as it next looks for one.
@@ -1191,8 +1360,7 @@ fn a_lost_device_takes_the_decoders_with_it() {
 #[test]
 fn a_driver_that_loses_the_device_is_given_nothing_more() {
     for as_it_decodes in [true, false] {
-        let mut process = Process::new();
-        let found_no_gpu = process.display.renderer().found_no_gpu();
+        let process = Process::new();
         let mut client = process.client(RENDERER);
         let track = if as_it_decodes { &[] } else { LOSES_THE_DEVICE };
         assert_eq!(client.create_as(1, SIZE, track), Ok(()));
@@ -1208,30 +1376,7 @@ fn a_driver_that_loses_the_device_is_given_nothing_more() {
         let did = process.did();
         assert_eq!(did.first(), Some(&Did::Said(true)));
         assert!(!did.contains(&Did::Said(false)));
-
-        // Another is made for the next test once nothing holds this one: a
-        // decoder's thread is over a little before all that it had is gone. The
-        // driver may have none to give for a moment too, as many processes ask
-        // for theirs.
-        process.display.shutdown();
-        let Process {
-            display,
-            images,
-            all,
-            _gpu,
-            ..
-        } = process;
-        drop((client, display, images, all));
-        let started = Instant::now();
-        loop {
-            let mut next =
-                WgpuRenderer::offscreen(Size::new(4, 4), GpuSharedImages::new()).unwrap();
-            if found_no_gpu || !next.found_no_gpu() {
-                break;
-            }
-            assert!(started.elapsed() < TIMEOUT, "the GPU is there again");
-            // The CPU's would be the process's from now on.
-            next.shutdown();
-        }
+        drop(client);
+        process.end_with_its_device();
     }
 }

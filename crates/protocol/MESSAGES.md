@@ -15,7 +15,7 @@
 | `VizHostMsg` | Viz -> Browser | 10 | 4 | 0 |
 | `ToGpu` | Browser -> GPU process | 8 | 2 | 0 |
 | `FromBrowser` | Browser -> Renderer (Viz's way) | 3 | 1 | 0 |
-| `VideoDecoderMsg` | Renderer -> GPU process (video) | 6 | 2 | 0 |
+| `VideoDecoderMsg` | Renderer -> GPU process (video) | 7 | 3 | 0 |
 | `VideoDecoderClientMsg` | GPU process -> Renderer (video) | 4 | 0 | 0 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 11 | 8 | 0 |
 | `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 11 | 0 |
@@ -310,6 +310,7 @@
 | `Finish` | `fixed` | — | — | — |
 | `Reset` | `fixed` | — | — | — |
 | `Release` | `fixed` | — | — | — |
+| `Read` | `fixed` | PictureSamples | none | none |
 | `Close` | `fixed` | — | — | — |
 
 ## `VideoDecoderClientMsg`（GPU process -> Renderer (video)）

@@ -54,7 +54,7 @@ use crate::MaxWireLen;
 use crate::bounded::const_max;
 use crate::control_channel::{ChannelLink, SendError, send_over, to_browser, told};
 use crate::gpu_channel::ToClient;
-use crate::video_decoder::{FromVideoDecoder, ToVideoDecoder};
+use crate::video_decoder::{FromVideoDecoder, PictureSamples, ToVideoDecoder};
 use crate::viz::{
     BeginFrameArgs, FrameSinkId, MAX_SHARED_IMAGE_BYTES, MAX_VIDEO_IMAGE_BYTES, ToSink,
 };
@@ -86,8 +86,11 @@ pub mod to_renderer {
     pub const GRANTED: u32 = 1;
     /// [`crate::video_decoder::FromVideoDecoder`]: what a decoder there says.
     pub const VIDEO_DECODER: u32 = 2;
+    /// [`crate::video_decoder::PictureSamples`]: a picture of a decoder's there, which
+    /// the renderer asked for.
+    pub const PICTURE_SAMPLES: u32 = 3;
     /// How many there are.
-    pub const COUNT: u32 = 3;
+    pub const COUNT: u32 = 4;
 }
 
 /// The most bytes of shared memory a renderer's tiles are drawn into for
@@ -147,16 +150,17 @@ const TO_RENDERER_LEN: usize = const_max(
 const MAX_VIDEOS_WAITING_FOR_RENDERER: usize = 600;
 
 /// The most bytes that wait at the GPU process's end for a renderer: its
-/// messages are small, and a renderer that doesn't read them isn't the GPU
-/// process's to keep them for, as a channel's ends do by default
-/// ([`MAX_QUEUED_BYTES`]).
+/// messages are small, but for a picture's samples, which a renderer has one of on
+/// the way; and a renderer that doesn't read them isn't the GPU process's to keep
+/// them for, as a channel's ends do by default ([`MAX_QUEUED_BYTES`]).
 pub const TO_RENDERER_QUEUE_LIMIT: usize = MAX_WAITING_FOR_RENDERER
     * (HEADER_LEN + TO_RENDERER_LEN)
-    + MAX_VIDEOS_WAITING_FOR_RENDERER * (HEADER_LEN + ToClient::MAX_WIRE_LEN);
+    + MAX_VIDEOS_WAITING_FOR_RENDERER * (HEADER_LEN + ToClient::MAX_WIRE_LEN)
+    + (HEADER_LEN + PictureSamples::MAX_WIRE_LEN);
 
 /// How the GPU process's end of a renderer's channel is made (`gpu`), and
 /// the renderer's, which writes the regions; what the GPU process sends a
-/// renderer is small, and goes in the message.
+/// renderer goes in the message.
 pub const fn config(gpu: bool) -> DirectConfig {
     DirectConfig {
         destinations: if gpu {
@@ -964,7 +968,9 @@ mod tests {
         assert!(longest > 100 * begin_frame, "{longest}, {begin_frame}");
         let limit = config(true).queue_limit;
         let ten_seconds = 10 * 60 * longest;
-        assert!(limit >= MAX_WAITING_FOR_RENDERER * begin_frame + ten_seconds);
+        // The samples of a picture as large as any, which it asked for.
+        let samples = HEADER_LEN + MAX_VIDEO_IMAGE_BYTES;
+        assert!(limit >= MAX_WAITING_FOR_RENDERER * begin_frame + ten_seconds + samples);
     }
 
     /// The regions a renderer's tiles are drawn into and those its videos'

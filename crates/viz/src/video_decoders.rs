@@ -10,6 +10,7 @@
 //! thread, which reads what the renderers send, never waits for any of them.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -17,10 +18,11 @@ use base::SequenceNumber;
 use bytes::Bytes;
 use gfx::Size;
 use ipc::LiveTicks;
+use protocol::BoundedBigBuffer;
 use protocol::video_decoder::{
     DecodedPictureInfo, FromVideoDecoder, MAX_BYTES_ON_THE_WAY, MAX_PACKETS_ON_THE_WAY,
-    MAX_PICTURES_HELD, ToVideoDecoder, VideoDecoderClientMsg, VideoDecoderConfig, VideoDecoderMsg,
-    is_for_gpu,
+    MAX_PICTURES_HELD, PictureSamples, ToVideoDecoder, VideoDecoderClientMsg, VideoDecoderConfig,
+    VideoDecoderMsg, is_for_gpu,
 };
 use protocol::viz::{ChildProcessId, DecodedPictureId, VideoDecoderId};
 
@@ -276,6 +278,9 @@ impl Drop for Decoding {
 /// How a client is told what its decoders say.
 type Tell = Arc<dyn Fn(FromVideoDecoder) + Send + Sync>;
 
+/// How it is given the samples that it asks for.
+type Give = Arc<dyn Fn(PictureSamples) + Send + Sync>;
+
 /// A client had one of its decoders do what it can't have, as it knows itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PastRoom;
@@ -288,21 +293,55 @@ pub struct ClientVideoDecoders {
     /// None if no videos are decoded in this process.
     all: Option<Arc<VideoDecoders>>,
     tell: Tell,
+    give: Give,
+    /// It has yet to be given what it asked for.
+    is_reading: Arc<AtomicBool>,
     /// Those that can go on, and some that can't any more.
     decoders: HashMap<VideoDecoderId, Arc<Decoder>>,
 }
 
+/// A client's picture is read, and the client given its samples, if any, as this is
+/// dropped: whatever comes of it, it doesn't wait for ever.
+struct Reading {
+    picture: DecodedPictureId,
+    samples: Option<Vec<u8>>,
+    give: Give,
+    is_reading: Arc<AtomicBool>,
+}
+
+impl Reading {
+    fn done(mut self, samples: Option<Vec<u8>>) {
+        self.samples = samples;
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        let samples = self.samples.take();
+        // Before it hears, as it may ask for the next at once.
+        self.is_reading.store(false, Ordering::Release);
+        (self.give)(PictureSamples {
+            picture: self.picture,
+            samples: samples.and_then(|samples| BoundedBigBuffer::try_new(samples).ok()),
+        });
+    }
+}
+
 impl ClientVideoDecoders {
-    /// Of `process`, which `tell` tells what they say.
+    /// Of `process`, which `tell` tells what they say, and `give` gives the samples
+    /// of their pictures that it asks for.
     pub fn new(
         process: ChildProcessId,
         all: Option<Arc<VideoDecoders>>,
         tell: impl Fn(FromVideoDecoder) + Send + Sync + 'static,
+        give: impl Fn(PictureSamples) + Send + Sync + 'static,
     ) -> Self {
         Self {
             process,
             all,
             tell: Arc::new(tell),
+            give: Arc::new(give),
+            is_reading: Arc::default(),
             decoders: HashMap::new(),
         }
     }
@@ -320,6 +359,12 @@ impl ClientVideoDecoders {
                     };
                     all.images.release_decoded_picture(self.process, id);
                 }
+            }
+            VideoDecoderMsg::Read { picture } => {
+                return self.read(DecodedPictureId {
+                    decoder: id,
+                    number: picture,
+                });
             }
             VideoDecoderMsg::Decode { time, data } => {
                 if let Some(decoder) = self.decoders.get(&id) {
@@ -341,6 +386,31 @@ impl ClientVideoDecoders {
                 if let Some(decoder) = self.decoders.remove(&id) {
                     decoder.end();
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Has the samples of the picture `id` read for the client, on a thread of its
+    /// own, as that waits for the GPU.
+    fn read(&self, id: DecodedPictureId) -> Result<(), PastRoom> {
+        if self.is_reading.swap(true, Ordering::AcqRel) {
+            return Err(PastRoom);
+        }
+        let reading = Reading {
+            picture: id,
+            samples: None,
+            give: Arc::clone(&self.give),
+            is_reading: Arc::clone(&self.is_reading),
+        };
+        let images = self.all.as_ref().map(|all| &all.images);
+        if let Some(picture) =
+            images.and_then(|images| images.decoded_picture_to_read(self.process, id))
+        {
+            let thread = std::thread::Builder::new().name("VideoReadback".into());
+            let spawned = thread.spawn(move || reading.done(picture.read()));
+            if let Err(error) = spawned {
+                tracing::warn!(%error, "viz: no thread to read a video's picture");
             }
         }
         Ok(())

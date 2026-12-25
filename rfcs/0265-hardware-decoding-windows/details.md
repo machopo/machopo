@@ -131,6 +131,22 @@
 - **Viz 自己畫得很重時，複製要排在它後面**：Viz 每個 frame 用 GPU 8 ms 時，一張要等 6.6 到 8.3 ms（中位數），最多 16 ms；用 14 ms 時是 10 到 11 ms，最多也是 16 ms。複製和 Viz 的畫圖用同一個引擎，所以誰等都一樣【推論】。影片提早解好 4 張，60 fps 時是 67 ms，夠用。把解碼的 device 的 GPU 優先權調到最高（`SetGPUThreadPriority(7)`）沒有差別。
 - 全速複製，一次只有一張在路上：GPU 閒著時一秒 8,000 張以上；Viz 每個 frame 用 14 ms 時，4K 剩 480 張，同時兩張在路上是 686 張。
 
+### 多小的不用硬體
+
+2026-12-25 在開發機上量軟體解小影片的 CPU（`testsrc2` 加雜訊，30 fps，High，B-frame，400 kbps 到 6 Mbps；scoop 的 FFmpeg，兩條 thread，只在快的核心上，各跑 5 次取中位數，每次 3,000 張）。交給 Viz 要複製一次，用第 1 段量的 1080p 照像素算；硬體的用上面 D3D12 的 1080p 和 4K，它幾乎和大小無關，小的沒有量【推論】。
+
+| 高度 | 軟體解一張 | 加上複製 | 硬體一張 |
+| --- | --- | --- | --- |
+| 240 | 0.26 ms（0.24 到 0.32） | 約 0.3 ms | 約 0.6 ms |
+| 360 | 0.47 ms（0.44 到 0.55） | 約 0.6 ms | 約 0.6 ms |
+| 480 | 0.88 ms（0.84 到 1.00） | 約 1.1 ms | 約 0.6 ms |
+| 720 | 1.65 ms（1.55 到 1.91） | 約 2.2 ms | 約 0.6 ms |
+| 1080 | 3.17 ms（3.14 到 3.76） | — | 0.61 ms |
+
+- 1080p 的比「照播放的速度」那張表的 2.2 ms 多：影片不一樣，這裡只拿來比大小。
+- Chromium 的桌面版寫的是 720，2024-09-20 改成每個平台都是 360（`07147aba6a`）；2025-03-29 才對一般的影片檔打開（`a808cad79e`），MSE 的不看高度：它的數據說一般的影片檔第一張比較快出來、比較少停下來等資料，MSE 的沒有比較好。
+- Firefox 的 132 × 132 是它檢查顯示卡用的影片的大小（`WMFVideoMFTManager.cpp`）；Ladybird 的 128 × 128 是因為 NVIDIA 的驅動（下面的「別人碰過的驅動問題」）。
+
 ### 驅動說支援什麼
 
 問 `D3D12_FEATURE_VIDEO_DECODE_SUPPORT`，一種格式 21 個大小約 0.05 ms：
@@ -513,6 +529,45 @@ FFmpeg 的 D3D12 解碼自己等 fence 時也沒有期限，靠 Windows 叫醒�
   - GStreamer 的條件是內顯，加上 feature level 12_0 以下或名字有「HD」；它要的是第 11 代以前的（函式就叫 `is_intel_gen11_or_older`）。不照抄：wgpu 沒有給 feature level；而第 9 到 11 代叫 Iris 的（例如 Iris Plus）是 12_1，它也漏掉了【推論】。
   - 驅動的版本是 `AdapterInfo` 的 `driver`，Windows 的四段數字。NVIDIA 自己的版本是後兩段的最後五位：27.21.14.5148 是 451.48。Windows 沒有說版本時不擋。
 - **清單上沒有的照樣不知道**：能靠的是 `--disable-accelerated-video-decode`，和有人回報之後加一條。
+
+### script 要一張畫面
+
+2026-12-25 在開發機上量的（RX 7900 XTX，wgpu 的 D3D12，和 Viz 一樣的 device）：一張 NV12 的 texture 分兩個 plane 畫到普通的 texture，複製到 CPU 讀得到的 buffer，等顯示卡做完，再複製出來。texture 是從記憶體填的，沒有解碼；讀回來每個 byte 都對。各 120 次，跑兩輪：
+
+| | 中位數 | 90% | 最多 |
+| --- | --- | --- | --- |
+| 1080p，一張接一張 | 1.31、1.30 ms | 1.55、2.97 ms | 2.90、12.41 ms |
+| 1080p，每張隔 16 ms | 2.86、2.41 ms | 3.75、3.87 ms | 4.86、4.73 ms |
+| 4K，一張接一張 | 3.70、3.68 ms | 4.26、4.61 ms | 10.31、8.25 ms |
+| 4K，每張隔 16 ms | 4.98、4.98 ms | 7.46、8.17 ms | 9.16、11.64 ms |
+
+- 不含傳回 renderer 的（下面），也不含換成 RGBA 的（軟體解的一樣要換）。
+- 畫一次再讀，不直接複製解碼器的 texture：用 COPY 的 queue 複製 NV12，這張 AMD 的卡會錯（「別人碰過的驅動問題」），而且畫一次就把要裁掉的邊也去掉了。
+
+| | `drawImage(video)` 怎麼做 |
+| --- | --- |
+| Firefox | 同步的訊息向 GPU process 要那一張，放在共用記憶體裡回來（`PRemoteMediaManager.ipdl` 的 `Readback`、`ReadbackYCbCr`）；同一張的結果還有人用時不再要（`GPUVideoImage`） |
+| Chromium | 用 GPU 合成時，在顯示卡上畫成 canvas 用的圖片，不讀回來（`video_frame_image_util.cc`）；不是的時候畫到記憶體裡的 surface |
+| Ladybird | canvas 由合成的 process 畫，只告訴它畫哪一張（`canvas_draw_image.rs`） |
+| Safari | 沒有查到底 |
+
+三家都不會因為 `drawImage` 就改用軟體解。
+
+做好之後，在 renderer 和 GPU process 各是自己的 process 時量的（同一台電腦，`perf` profile，`browser` 的 `how_long_a_picture_takes_to_read`）：從 renderer 要，到每個 byte 都在它的記憶體裡。畫面不是解出來的。各 120 次，跑兩輪：
+
+| | 中位數 | 90% | 最多 |
+| --- | --- | --- | --- |
+| 1080p，一張接一張 | 6.36、4.83 ms | 8.46、8.70 ms | 48.88、21.85 ms |
+| 1080p，每張隔 16 ms | 6.16、5.52 ms | 9.13、10.25 ms | 13.55、18.16 ms |
+| 4K，一張接一張 | 15.42、18.16 ms | 24.76、25.15 ms | 28.82、31.48 ms |
+| 4K，每張隔 16 ms | 18.29、20.52 ms | 29.15、27.27 ms | 35.64、34.11 ms |
+
+- 比上面的表多出來的（1080p 約 3 ms、4K 約 13 ms）是傳回來：像素放在訊息裡，一次 64 KiB 經過 pipe，兩邊合起來複製五六次。
+- **為什麼放在訊息裡**：這條通道的共用記憶體只有 renderer 寫得進去，GPU process 只能讀，所以 GPU process 被攻破也動不了 renderer 的記憶體（「安全」）。反過來的那一種還沒有，現在也還沒有網頁用得到讀回來的畫面。Firefox 放在共用記憶體裡。
+- **自己一條 thread、讀完就結束**：要等顯示卡，IO thread 和 Viz 都不能等；讀的時候少，不留著。
+- **不用 wgpu 的等**：`Device::poll` 等的時候拿著一把鎖，Viz 要顯示下一個 frame 也要它。改成每 200 µs 看一次好了沒。
+- **一個 renderer process 一次一張**：要的是它的 main thread，本來就在等。這樣 GPU process 替一個 renderer 拿著的，最多一張的像素。
+- **做成 image 之後也讀得到**：網頁要畫的通常就是正在顯示的那一張。所以 Viz 記著那個 image，它不在了才算沒有。
 
 ## 其他瀏覽器怎麼做
 

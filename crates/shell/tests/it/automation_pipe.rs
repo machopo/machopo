@@ -152,6 +152,8 @@ impl Browser {
             .map(|_| "--single-process");
         command
             .arg("--remote-debugging-pipe")
+            // What the GPU makes of a video isn't tested with others going on.
+            .arg(shell::DISABLE_ACCELERATED_VIDEO_DECODE_SWITCH)
             .args(test_fonts.then_some("--test-fonts"))
             .args(headless.then_some("--headless"))
             .args(single_process)
@@ -1705,6 +1707,33 @@ fn told_nothing_viz_runs_where_the_platform_has_it() {
     };
     assert_eq!(types, by_default, "{info}");
     assert!(browser.end().success());
+}
+
+/// A GPU may decode videos unless machopo is told that none does, as all that the tests
+/// start are.
+#[test]
+fn a_gpu_may_decode_videos_unless_machopo_is_told_otherwise() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    for (name, args) in [
+        ("may", &[][..]),
+        ("doesnt", &[shell::DISABLE_ACCELERATED_VIDEO_DECODE_SWITCH]),
+    ] {
+        let log = dir.join(format!("shell-gpu-{name}-decode-videos.log"));
+        let mut command = Process::new(env!("CARGO_BIN_EXE_machopo"));
+        command
+            .args(["--remote-debugging-pipe", "--headless", GPU_PROCESS])
+            .args(args)
+            .env("RUST_LOG", "viz=debug")
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap());
+        let mut browser = Browser::started(&mut command);
+        // What it is told first it has heeded by then.
+        browser.capture();
+        assert!(browser.end().success());
+        let said = std::fs::read_to_string(&log).unwrap();
+        let does_not = said.contains("no videos are decoded here, as the browser says");
+        assert_eq!(does_not, name == "doesnt", "{said}");
+    }
 }
 
 /// With Viz in a GPU process, that process is told after the browser's,

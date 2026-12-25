@@ -170,8 +170,9 @@ pub enum BadMessageReason {
     /// tells.
     NotReadingViz,
     /// It sent one of its videos' decoders in the GPU process more than that
-    /// has room for, or a packet after the last, or it made two of one number:
-    /// the GPU process, which has them, tells.
+    /// has room for, or a packet after the last, or it made two of one number, or
+    /// asked for a picture's samples before it had those of the last: the GPU
+    /// process, which has them, tells.
     VideoDecoder,
     /// The channel for its sound asked for twice.
     SecondAudioChannel,
@@ -460,7 +461,7 @@ impl BadMessageReason {
                 test: "crates/viz/src/viz_main.rs; crates/protocol/src/frame_sink_channel.rs",
             },
             Self::VideoDecoder => BadMessageGuard::SenderChecked {
-                check: "renderer::video_decoder makes each decoder under a number of its own, counts the packets on their way to it, and their bytes, till it is told that they are taken, and takes none from the player after the last till a reset",
+                check: "renderer::video_decoder makes each decoder under a number of its own, counts the packets on their way to it, and their bytes, till it is told that they are taken, takes none from the player after the last till a reset, and reads no picture while the GPU process has yet to answer for another",
                 test: "crates/renderer/src/video_decoder/tests.rs; crates/viz/src/video_decoders/tests.rs",
             },
             Self::SecondAudioChannel => BadMessageGuard::SenderChecked {

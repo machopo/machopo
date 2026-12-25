@@ -3,7 +3,14 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use gfx::VideoRotation;
+use ipc::TimeTicks;
+use media::{VideoDecoder, VideoDecoderError, VideoDecoderFactory, VideoSinkFactory};
+use protocol::viz::{CompositorFrameSinkMsg, Mailbox, YuvMatrix, YuvRange};
+
 use super::*;
+use crate::video_output::VideoOutput;
+use crate::video_output::tests::{Images, Source};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const SIZE: Size = Size::new(640, 360);
@@ -14,7 +21,7 @@ const INFO: DecodedPictureInfo = DecodedPictureInfo {
     size: SIZE,
     pixel_aspect: Some((4, 3)),
     matrix: 1,
-    is_full_range: false,
+    is_full_range: true,
 };
 
 /// What a decoder was told.
@@ -26,6 +33,7 @@ enum Heard {
     Finish,
     Reset,
     Release(u64),
+    Read(u64),
     Close,
 }
 
@@ -54,6 +62,7 @@ impl DecoderChannel for Gpu {
             VideoDecoderMsg::Finish => Heard::Finish,
             VideoDecoderMsg::Reset => Heard::Reset,
             VideoDecoderMsg::Release { picture } => Heard::Release(*picture),
+            VideoDecoderMsg::Read { picture } => Heard::Read(*picture),
             VideoDecoderMsg::Close => Heard::Close,
         };
         self.heard.lock().unwrap().push((msg.decoder.0, heard));
@@ -68,9 +77,10 @@ struct Process {
 }
 
 impl Process {
-    /// No one sees to it that its decoders answer but the test.
+    /// No one sees to it that its decoders answer but the test, and whoever reads a
+    /// picture waits for longer than that goes on.
     fn new() -> Self {
-        let process = Self::looking_every(LOOK_EVERY);
+        let process = Self::looking_every(TIMEOUT);
         process.decoders.0.state().watch = Watch::Needed;
         process
     }
@@ -590,4 +600,290 @@ fn no_one_looks_when_there_is_nothing_to_see() {
         drop(player);
         process.heard();
     }
+}
+
+/// The samples that the GPU process sends of a picture.
+fn samples_of(id: u64, number: u64, samples: Option<&[u8]>) -> PictureSamples {
+    PictureSamples {
+        picture: DecodedPictureId {
+            decoder: VideoDecoderId(id),
+            number,
+        },
+        samples: samples.map(|samples| BoundedBigBuffer::try_copy_from_slice(samples).unwrap()),
+    }
+}
+
+impl Process {
+    /// What `held` is read as, if once it asks the GPU process does as
+    /// `answers` says.
+    fn reads(&self, held: &HeldPicture, answers: impl FnOnce()) -> Option<Vec<u8>> {
+        std::thread::scope(|scope| {
+            let read = scope.spawn(|| held.read());
+            self.wait_for_a_read(held);
+            answers();
+            read.join().unwrap().map(Vec::from)
+        })
+    }
+
+    fn wait_for_a_read(&self, held: &HeldPicture) {
+        let id = held.id();
+        let started = Instant::now();
+        while self.heard() != [(id.decoder.0, Heard::Read(id.number))] {
+            assert!(started.elapsed() < TIMEOUT, "it asks");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn is_read(&self) -> bool {
+        self.decoders.0.state().reading.is_some()
+    }
+}
+
+/// Who reads a picture waits for the GPU process to answer for that one, or to be
+/// gone.
+#[test]
+fn a_picture_is_read_as_the_gpu_process_answers() {
+    let process = Process::new();
+    let mut player = process.player();
+    let id = player.id;
+    process.has_picture(id, 0, 0);
+    process.has_picture(id, 0, 1);
+    let held = [player.takes(0), player.takes(1)];
+    let answers = |number, samples: Option<&[u8]>| {
+        let samples = samples_of(id, number, samples);
+        process.decoders.has_read(CHANNEL, samples);
+    };
+    // None asked for this yet, or ever will.
+    answers(0, Some(&[9]));
+    let read = process.reads(&held[0], || {
+        answers(1, Some(&[8]));
+        let of_another = samples_of(id + 1, 0, Some(&[7]));
+        process.decoders.has_read(CHANNEL, of_another);
+        let of_a_later_process = samples_of(id, 0, Some(&[6]));
+        process.decoders.has_read(CHANNEL + 1, of_a_later_process);
+        // Another GPU process's channel is over.
+        process.decoders.gone(CHANNEL + 1);
+        assert!(process.is_read());
+        assert_eq!(held[1].read(), None, "one at a time");
+        answers(0, Some(&[1, 2, 3]));
+    });
+    assert_eq!(read, Some(vec![1, 2, 3]));
+    assert_eq!(process.reads(&held[1], || answers(1, None)), None);
+    assert_eq!(process.heard(), []);
+
+    let read = process.reads(&held[1], || process.decoders.gone(CHANNEL));
+    assert_eq!(read, None);
+    assert!(!process.is_read());
+    *process.gpu.channel.lock().unwrap() = Some(CHANNEL + 1);
+    assert_eq!(held[0].read(), None);
+    assert!(!process.is_read());
+    assert_eq!(process.heard(), []);
+}
+
+/// A GPU process that doesn't answer is waited for once: nothing more is asked of it
+/// till it does.
+#[test]
+fn a_gpu_process_that_doesnt_answer_is_not_asked_again() {
+    let look_every = Duration::from_millis(1);
+    let process = Process::looking_every(look_every);
+    let mut player = process.player();
+    let id = player.id;
+    process.has_picture(id, 0, 0);
+    let held = player.takes(0);
+    let started = Instant::now();
+    assert_eq!(held.read(), None);
+    assert!(started.elapsed() >= look_every * MOST_SILENT_LOOKS);
+    assert_eq!(process.heard(), [(id, Heard::Read(0))]);
+    assert_eq!(held.read(), None);
+    assert_eq!(process.heard(), []);
+    let answers = || {
+        let samples = samples_of(id, 0, Some(&[5]));
+        process.decoders.has_read(CHANNEL, samples);
+    };
+    // Too late for whom it is for.
+    answers();
+    assert!(!process.is_read());
+    assert_eq!(held.read(), None);
+    assert_eq!(process.heard(), [(id, Heard::Read(0))]);
+}
+
+/// A track that is for a GPU, whose file says nothing of its colors.
+fn track(codec: VideoCodec) -> VideoConfig {
+    VideoConfig {
+        codec,
+        size: SIZE,
+        pixel_aspect: None,
+        rotation: VideoRotation::Quarter,
+        color_space: None,
+        extra_data: b"avcC".as_slice().into(),
+    }
+}
+
+impl Process {
+    /// What plays a `<video>`'s track, and the number of the decoder it has.
+    fn plays(&self) -> (Box<dyn VideoDecoder>, u64) {
+        let factory: &dyn VideoDecoderFactory = &self.decoders;
+        let decoder = factory.create(&track(VideoCodec::H264), Arc::new(|| ()));
+        let decoder = decoder.expect("one to try");
+        let created = Heard::Create(SIZE, b"avcC".to_vec());
+        let heard = self.heard();
+        let [(id, first)] = &heard[..] else {
+            panic!("{heard:?}");
+        };
+        assert_eq!(*first, created);
+        (decoder, *id)
+    }
+}
+
+/// What a `<video>`'s player has is the same decoder, and pictures that say what they
+/// are, as those do that are decoded in its own process.
+#[test]
+fn a_video_is_played_by_it() {
+    let process = Process::new();
+    let factory: &dyn VideoDecoderFactory = &process.decoders;
+    let vp9 = factory.create(&track(VideoCodec::Vp9), Arc::new(|| ()));
+    assert!(vp9.is_none(), "none decodes that yet");
+    assert_eq!(process.heard(), []);
+
+    let (mut decoder, id) = process.plays();
+    assert_eq!(decoder.most_held(), MAX_PICTURES_HELD);
+    let packet = |time| VideoPacket {
+        data: [7; 5].as_slice().into(),
+        time,
+        duration: Duration::from_millis(40),
+        is_key: true,
+    };
+    let time = Some(Duration::from_secs(3));
+    assert!(matches!(
+        decoder.receive(),
+        Ok(media::Received::NeedsPacket)
+    ));
+    assert_eq!(decoder.send(&packet(time)), Ok(Sent::Taken));
+    assert_eq!(decoder.send(&packet(None)), Ok(Sent::Taken));
+    let sent = [time, None].map(|time| (id, Heard::Decode(time, 5)));
+    assert_eq!(process.heard(), sent);
+    assert!(matches!(decoder.receive(), Ok(media::Received::Working)));
+    process.has_picture(id, 0, 3);
+    let Ok(media::Received::Picture(picture)) = decoder.receive() else {
+        panic!("no picture");
+    };
+    assert_eq!(picture.time, Duration::from_secs(3));
+    assert_eq!(picture.size, SIZE);
+    // As the stream says: its pixels are wider than high, and its colors HD's, in all
+    // of a byte.
+    assert_eq!(picture.natural_size, Size::new(853, 360));
+    let colors = YuvColorSpace {
+        matrix: YuvMatrix::Bt709,
+        range: YuvRange::Full,
+    };
+    assert_eq!(picture.color_space, colors);
+    assert!(picture.planes().is_none());
+    assert_eq!(process.heard(), []);
+    drop(picture);
+    assert_eq!(process.heard(), [(id, Heard::Release(3))]);
+
+    decoder.finish();
+    decoder.reset();
+    let heard = [Heard::Finish, Heard::Reset];
+    assert_eq!(process.heard(), heard.map(|heard| (id, heard)));
+    process.says(id, VideoDecoderClientMsg::Lost);
+    assert_eq!(decoder.send(&packet(None)), Err(VideoDecoderError::Lost));
+    assert_eq!(decoder.receive().err(), Some(VideoDecoderError::Lost));
+    drop(decoder);
+    assert_eq!(process.heard(), [(id, Heard::Close)]);
+}
+
+/// Viz can make one image of a picture, once. So it stays while the player has the
+/// picture, which may be one of the next, then not, as the video is paused, and then
+/// again; and then it goes, and the decoder has the picture again: not while Viz may
+/// still show it, though the player is done with it.
+#[test]
+fn a_picture_is_the_same_image_whenever_it_is_shown() {
+    let process = Process::new();
+    let (mut decoder, id) = process.plays();
+    let mut pictures: Vec<_> = (0..3)
+        .map(|number| {
+            process.has_picture(id, 0, number);
+            match decoder.receive() {
+                Ok(media::Received::Picture(picture)) => Arc::new(picture),
+                _ => panic!("no picture"),
+            }
+        })
+        .collect();
+    let viz = Images::new();
+    let output = VideoOutput {
+        images: Some(Arc::clone(&viz.images)),
+        memory: VideoMemory::new(),
+        on_open: Box::new(|_| ()),
+    };
+    let (hear, _heard) = crossbeam_channel::unbounded();
+    let mut sink = output.create(Arc::new(Source(hear))).unwrap();
+    const HOUR: Duration = Duration::from_secs(3600);
+    let start = TimeTicks::now().checked_sub(HOUR).unwrap();
+    // The first at 0 has been seen for an hour, and the next, or one at 1, isn't for
+    // another.
+    let mut shows_from = |first: u32, pictures: &[Arc<VideoFrame>]| {
+        let at = |number| start.checked_add(2 * HOUR * number).unwrap();
+        let shown: Vec<_> = (first..)
+            .zip(pictures)
+            .map(|(number, one)| (Arc::clone(one), at(number)))
+            .collect();
+        sink.show(&shown);
+        drop(shown);
+        viz.sent.try_iter().collect::<Vec<_>>()
+    };
+
+    let told = shows_from(0, &pictures);
+    let made: Vec<Mailbox> = (0..)
+        .zip(&told[..3])
+        .map(|(number, msg)| match msg {
+            CompositorFrameSinkMsg::CreateDecodedImage {
+                mailbox, picture, ..
+            } => {
+                assert_eq!((picture.decoder.0, picture.number), (id, number));
+                *mailbox
+            }
+            msg => panic!("{msg:?}"),
+        })
+        .collect();
+    let assert_shows = |told: &[CompositorFrameSinkMsg], images: &[Mailbox]| {
+        let [CompositorFrameSinkMsg::SetVideoFrames { frames, .. }] = told else {
+            panic!("{told:?}");
+        };
+        let shown: Vec<_> = frames.iter().map(|frame| frame.image).collect();
+        assert_eq!(shown, images);
+    };
+    assert_shows(&told[3..], &made);
+    assert_shows(&shows_from(0, &pictures[..1]), &made[..1]);
+    assert_shows(&shows_from(0, &pictures), &made);
+
+    assert_shows(&shows_from(0, &pictures[..1]), &made[..1]);
+    assert_eq!(process.heard(), []);
+    let gone = |told: &[CompositorFrameSinkMsg]| {
+        let gone = told.iter().filter_map(|msg| match msg {
+            CompositorFrameSinkMsg::DestroySharedImage { mailbox } => Some(*mailbox),
+            _ => None,
+        });
+        gone.collect::<Vec<_>>()
+    };
+    pictures.pop();
+    assert_eq!(process.heard(), [(id, Heard::Release(2))]);
+    let told: Vec<_> = viz.sent.try_iter().collect();
+    assert_eq!(gone(&told), made[2..]);
+    // The first is on the screen till the time of the next comes, and the sink has
+    // nothing more to say of it.
+    pictures.remove(0);
+    assert_shows(&shows_from(1, &pictures), &made[1..2]);
+    assert_eq!(process.heard(), []);
+    let told = shows_from(0, &pictures);
+    assert_shows(&told[..1], &made[1..2]);
+    assert_eq!(gone(&told), made[..1]);
+    assert_eq!(process.heard(), [(id, Heard::Release(0))]);
+    // The last stays till the way to the screen ends.
+    pictures.clear();
+    assert_eq!(process.heard(), []);
+    drop(sink);
+    let told: Vec<_> = viz.sent.try_iter().collect();
+    assert_eq!(gone(&told), made[1..2]);
+    assert_eq!(process.heard(), [(id, Heard::Release(1))]);
 }

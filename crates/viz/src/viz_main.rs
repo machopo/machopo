@@ -173,6 +173,7 @@ impl<P: Platform> Handler<P> for GpuChannel<P> {
                 let init = self.init.as_ref().ok_or(BadMessage::Rejected)?;
                 let first = message.decode::<GpuInit>()?;
                 if !first.decodes_videos {
+                    tracing::debug!("no videos are decoded here, as the browser says");
                     self.video_decoders = None;
                 }
                 if init.send(first).is_err() {
@@ -274,16 +275,27 @@ impl<P: Platform> GpuChannel<P> {
         };
         // Viz can tell it what it tells its sinks from now on; what it
         // sends is read once the process may read it.
-        let to_decoders_client = link.clone();
-        let video_decoders =
-            ClientVideoDecoders::new(process, self.video_decoders.clone(), move |msg| {
+        let (to_decoders_client, to_reader) = (link.clone(), link.clone());
+        let video_decoders = ClientVideoDecoders::new(
+            process,
+            self.video_decoders.clone(),
+            move |msg| {
                 send_on(
                     &to_decoders_client,
                     frame_sink_channel::to_renderer::VIDEO_DECODER,
                     &msg,
                     "what a renderer's decoder says after its channel",
                 );
-            });
+            },
+            move |samples| {
+                send_on(
+                    &to_reader,
+                    frame_sink_channel::to_renderer::PICTURE_SAMPLES,
+                    &samples,
+                    "a picture that a renderer reads after its channel",
+                );
+            },
+        );
         self.renderer_channels.serve(
             endpoint,
             FromRenderer {

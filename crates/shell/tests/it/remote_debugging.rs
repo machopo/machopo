@@ -52,6 +52,7 @@ impl Machopo {
                 "--headless",
                 "--test-fonts",
                 "--remote-debugging-port=0",
+                shell::DISABLE_ACCELERATED_VIDEO_DECODE_SWITCH,
             ])
             .args(gpu_process_unless_said(true, args))
             .args(args)

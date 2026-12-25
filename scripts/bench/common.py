@@ -1377,10 +1377,11 @@ def ended(browser: str, process: subprocess.Popen, timeout: float) -> str:
 
 def process_tree_cpu(root: int) -> float | None:
     """The CPU time, s (user and system), of process `root` and every
-    process under it, as Linux's `/proc` tells it; `None` elsewhere (no
-    other platform's is read yet). A process that has ended isn't counted:
-    between two of these, only the processes alive at both are compared
-    fully."""
+    process under it, as Linux's `/proc` or Windows tells it; `None` on macOS
+    (not read yet). A process that has ended isn't counted: between two of
+    these, only the processes alive at both are compared fully."""
+    if sys.platform == "win32":
+        return tree_cpu(*windows_processes(), root)
     if not sys.platform.startswith("linux"):
         return None
     stats = {}
@@ -1406,6 +1407,57 @@ def linux_tree_cpu(stats: dict[int, str], root: int, ticks: int) -> float:
             continue
         parents[pid] = int(fields[1])
         used[pid] = int(fields[11]) + int(fields[12])
+    return tree_cpu(parents, used, root) / ticks
+
+
+def windows_processes() -> tuple[dict[int, int], dict[int, float]]:
+    """Each process's parent, and the CPU time, s, of those that may be asked:
+    this user's are. A process whose parent has ended has none, though another
+    may have the parent's id by now."""
+    from ctypes import wintypes
+
+    class Entry(ctypes.Structure):
+        """`PROCESSENTRY32W`."""
+        _fields_ = [("size", wintypes.DWORD), ("usage", wintypes.DWORD), ("pid", wintypes.DWORD),
+                    ("heap", ctypes.c_size_t), ("module", wintypes.DWORD), ("threads", wintypes.DWORD),
+                    ("parent", wintypes.DWORD), ("priority", wintypes.LONG), ("flags", wintypes.DWORD),
+                    ("name", wintypes.WCHAR * 260)]
+
+    snap_process, query_limited_information = 0x2, 0x1000
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.restype = kernel32.OpenProcess.restype = ctypes.c_void_p
+    for function in (kernel32.Process32FirstW, kernel32.Process32NextW):
+        function.argtypes = [ctypes.c_void_p, ctypes.POINTER(Entry)]
+    kernel32.GetProcessTimes.argtypes = [ctypes.c_void_p, *[ctypes.POINTER(ctypes.c_uint64)] * 4]
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    snapshot = kernel32.CreateToolhelp32Snapshot(snap_process, 0)
+    if snapshot == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    parents, used, started = {}, {}, {}
+    entry = Entry(size=ctypes.sizeof(Entry))
+    more = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+    while more:
+        parents[entry.pid] = entry.parent
+        more = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+    kernel32.CloseHandle(snapshot)
+    for pid in parents:
+        process = kernel32.OpenProcess(query_limited_information, False, pid)
+        if not process:
+            continue
+        times = [ctypes.c_uint64() for _ in range(4)]
+        if kernel32.GetProcessTimes(process, *map(ctypes.byref, times)):
+            start, _, kernel, user = (time.value for time in times)
+            started[pid], used[pid] = start, (kernel + user) / 1e7
+        kernel32.CloseHandle(process)
+    for pid, parent in list(parents.items()):
+        if started.get(parent, 0) > started.get(pid, sys.maxsize):
+            del parents[pid]
+    return parents, used
+
+
+def tree_cpu(parents: dict[int, int], used: dict[int, float], root: int) -> float:
+    """What `root` and the processes under it `used` together, by each
+    process's parent."""
     children = collections.defaultdict(list)
     for pid, parent in parents.items():
         children[parent].append(pid)
@@ -1417,7 +1469,7 @@ def linux_tree_cpu(stats: dict[int, str], root: int, ticks: int) -> float:
         seen.add(pid)
         total += used.get(pid, 0)
         todo.extend(children.get(pid, ()))
-    return total / ticks
+    return total
 
 
 def peak_memory(pid: int) -> int | None:

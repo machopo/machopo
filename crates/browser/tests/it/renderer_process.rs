@@ -152,6 +152,7 @@ fn child() {
         Some("sound nobody asked for") => crate::audio_output::sends_what_nobody_asked_for(),
         Some("a second channel for its sound") => crate::audio_output::asks_twice(),
         Some("a renderer that plays a video") => crate::video_decoder::plays(),
+        Some("a renderer that reads large pictures") => crate::video_decoder::measures(),
         Some("an unknown frame sink") => {
             let msg = frame_sink_msg("a frame that can be right");
             rogue(|link| {

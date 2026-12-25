@@ -1,0 +1,422 @@
+# Mutants of what a `<video>` has of the GPU's decoders (`test.py mutate`): gone
+# once the RFC is done.
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "--", "video"]
+timeout = 180
+
+# ---- Who decodes videos on a GPU
+
+[[mutant]]
+name = "every browser's GPU decodes videos"
+file = "crates/shell/src/lib.rs"
+from = '''        decodes_videos: GPUS_DECODE_VIDEOS.load(Ordering::Relaxed),'''
+to = '''        decodes_videos: true,'''
+test = ["cargo", "test", "-q", "-p", "browser", "-p", "shell", "--lib", "--", "gpu_host", "decode_videos", "viz_host"]
+
+[[mutant]]
+name = "no browser's GPU decodes videos"
+file = "crates/shell/src/lib.rs"
+from = '''        decodes_videos: GPUS_DECODE_VIDEOS.load(Ordering::Relaxed),'''
+to = '''        decodes_videos: false,'''
+test = ["cargo", "test", "-q", "-p", "browser", "-p", "shell", "--lib", "--", "gpu_host", "decode_videos", "viz_host"]
+
+[[mutant]]
+name = "machopo's GPU decodes no videos"
+file = "crates/shell/src/main.rs"
+from = '''    if !args.disable_accelerated_video_decode {'''
+to = '''    if false {'''
+test = ["cargo", "test", "-q", "-p", "browser", "-p", "shell", "--test", "it", "--", "a_gpu_may_decode"]
+
+[[mutant]]
+name = "machopo's GPU decodes videos though it is told not to"
+file = "crates/shell/src/main.rs"
+from = '''    if !args.disable_accelerated_video_decode {'''
+to = '''    if true {'''
+test = ["cargo", "test", "-q", "-p", "browser", "-p", "shell", "--test", "it", "--", "a_gpu_may_decode"]
+
+# ---- What a player has of them
+
+[[mutant]]
+name = "a player isn't given them"
+file = "crates/renderer/src/render_thread/media_player.rs"
+from = '''            decoders: scheduler
+                .video_decoders()
+                .map(|decoders| Arc::new(decoders.clone()) as _),'''
+to = '''            decoders: None,'''
+test = ["cargo", "test", "-q", "-p", "browser", "-p", "shell", "--test", "it", "--", "video_element::"]
+
+[[mutant]]
+name = "the renderer has none"
+file = "crates/renderer/src/child_process.rs"
+from = '''    scheduler.set_video_decoders(video_decoders.clone());
+'''
+to = ''
+test = ["cargo", "test", "-q", "-p", "browser", "-p", "shell", "--test", "it", "--", "video_element::"]
+
+[[mutant]]
+name = "VP9 is sent to a decoder of H.264"
+file = "crates/renderer/src/video_decoder.rs"
+from = '''            VideoCodec::Vp9 => return None,'''
+to = '''            VideoCodec::Vp9 => {}'''
+
+[[mutant]]
+name = "a decoder isn't told how the track's pictures are coded"
+file = "crates/renderer/src/video_decoder.rs"
+from = '''        let decoder = Self::create(self, config.size, &config.extra_data, wake)?;'''
+to = '''        let decoder = Self::create(self, config.size, &[], wake)?;'''
+
+[[mutant]]
+name = "a decoder that needs a packet says that it works"
+file = "crates/renderer/src/video_decoder.rs"
+from = '''            Received::NeedsPacket => media::Received::NeedsPacket,'''
+to = '''            Received::NeedsPacket => media::Received::Working,'''
+
+[[mutant]]
+name = "a decoder that is lost is said to be the file's fault"
+file = "crates/renderer/src/video_decoder.rs"
+from = '''    fn from(Lost: Lost) -> Self {
+        Self::Lost
+    }'''
+to = '''    fn from(Lost: Lost) -> Self {
+        Self::File(media::Error::Malformed)
+    }'''
+
+[[mutant]]
+name = "a decoder isn't told that nothing comes any more"
+file = "crates/renderer/src/video_decoder.rs"
+from = '''    fn finish(&mut self) {
+        self.decoder.finish();
+    }'''
+to = '''    fn finish(&mut self) {}'''
+
+[[mutant]]
+name = "a decoder goes on with what was before a seek"
+file = "crates/renderer/src/video_decoder.rs"
+from = '''    fn reset(&mut self) {
+        self.decoder.reset();
+    }'''
+to = '''    fn reset(&mut self) {}'''
+
+[[mutant]]
+name = "a decoder of the GPU's gives any number of pictures"
+file = "crates/renderer/src/video_decoder.rs"
+from = '''    fn most_held(&self) -> usize {
+        MAX_PICTURES_HELD
+    }'''
+to = '''    fn most_held(&self) -> usize {
+        usize::MAX
+    }'''
+
+# ---- Its pictures
+
+[[mutant]]
+name = "a picture's pixels are said to be square"
+file = "crates/renderer/src/video_decoder.rs"
+from = '''            pixel_aspect: info.pixel_aspect,
+            matrix: info.matrix,'''
+to = '''            pixel_aspect: Default::default(),
+            matrix: info.matrix,'''
+
+[[mutant]]
+name = "a picture is never of full range"
+file = "crates/renderer/src/video_decoder.rs"
+from = '''            is_full_range: info.is_full_range,
+        };
+        let picture = TrackPicture {'''
+to = '''            is_full_range: false,
+        };
+        let picture = TrackPicture {'''
+
+[[mutant]]
+name = "a picture is made another image each time it is shown"
+file = "crates/renderer/src/video_decoder.rs"
+from = '''        if let Some(image) = self.image.get() {'''
+to = '''        if let Some(image) = self.image.get().filter(|_| false) {'''
+
+[[mutant]]
+name = "a picture's image isn't kept"
+file = "crates/renderer/src/video_decoder.rs"
+from = '''        Ok(self.image.get_or_init(|| image).clone())'''
+to = '''        Ok(image)'''
+
+[[mutant]]
+name = "a picture is the decoder's again while its image is there"
+file = "crates/renderer/src/video_decoder.rs"
+from = '''        let image = images.create_decoded(memory, held.id(), color_space, held)?;'''
+to = '''        let image = images.create_decoded(memory, held.id(), color_space, ())?;'''
+
+[[mutant]]
+name = "a picture on the GPU is looked for in memory"
+file = "crates/renderer/src/video_output.rs"
+from = '''        let made = if let Some(picture) = TrackPicture::of(picture) {'''
+to = '''        let made = if let Some(picture) = TrackPicture::of(picture).filter(|_| false) {'''
+
+# ---- A picture brought back from the GPU
+
+[[mutant]]
+name = "a picture that was read is read again"
+file = "crates/renderer/src/video_decoder.rs"
+from = '''
+        if let Some(samples) = self.samples.get() {'''
+to = '''
+        if let Some(samples) = self.samples.get().filter(|_| false) {'''
+
+[[mutant]]
+name = "the answer for another picture is taken"
+file = "crates/renderer/src/video_decoder.rs"
+from = '''
+(reading.channel, reading.picture) == (channel, picture);'''
+to = '''
+{ let _ = picture; reading.channel == channel };'''
+
+[[mutant]]
+name = "the answer of another GPU process is taken"
+file = "crates/renderer/src/video_decoder.rs"
+from = '''
+(reading.channel, reading.picture) == (channel, picture);'''
+to = '''
+{ let _ = channel; reading.picture == picture };'''
+
+[[mutant]]
+name = "a picture is asked for while another is on its way"
+file = "crates/renderer/src/video_decoder.rs"
+from = '''
+            if state.reading.is_some() {'''
+to = '''
+            if false {'''
+
+[[mutant]]
+name = "whoever reads doesn't hear that the GPU process is gone"
+file = "crates/renderer/src/video_decoder.rs"
+from = '''
+        // Whoever waits for it hears.
+        drop(reading);'''
+to = '''
+        std::mem::forget(reading);'''
+
+[[mutant]]
+name = "whoever reads hears that another GPU process is gone"
+file = "crates/renderer/src/video_decoder.rs"
+from = '''
+            .take_if(|reading| reading.channel == channel);'''
+to = '''
+            .take_if(|_| true);'''
+
+[[mutant]]
+name = "nothing is read after what couldn't be asked for"
+file = "crates/renderer/src/video_decoder.rs"
+from = '''
+            self.state().reading = None;
+            return None;'''
+to = '''
+            return None;'''
+
+[[mutant]]
+name = "a picture is waited for without end"
+file = "crates/renderer/src/video_decoder.rs"
+from = '''
+        answer.recv_timeout(limit).ok().flatten()'''
+to = '''
+        let _ = limit; answer.recv().ok().flatten()'''
+
+[[mutant]]
+name = "U is taken for V"
+file = "crates/renderer/src/video_decoder.rs"
+from = '''
+    let planes = [plane(picture.size)?, plane(chroma)?, plane(chroma)?];'''
+to = '''
+    let mut planes = [plane(picture.size)?, plane(chroma)?, plane(chroma)?]; planes.swap(1, 2);'''
+
+[[mutant]]
+name = "samples of a larger picture are taken"
+file = "crates/renderer/src/video_decoder.rs"
+from = '''
+    rest.is_empty().then_some(planes)'''
+to = '''
+    Some(planes)'''
+
+[[mutant]]
+name = "the samples go to no one"
+file = "crates/renderer/src/child_process.rs"
+from = '''
+                self.video_decoders
+                    .has_read(self.channel, message.decode::<PictureSamples>()?);'''
+to = '''
+                message.decode::<PictureSamples>()?;'''
+test = ["cargo", "test", "-q", "-p", "browser", "-p", "shell", "--test", "it", "--", "video_decoder", "gpu_to_renderer_fuzz", "renderer_to_gpu_fuzz"]
+
+[[mutant]]
+name = "what is around a picture is read"
+file = "crates/viz/src/picture_reader.rs"
+from = '''
+        let corner = [x, y, x.div_euclid(2), y.div_euclid(2)];'''
+to = '''
+        let corner = [x & 0, y & 0, 0, 0];'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "video", "decoded", "picture"]
+
+[[mutant]]
+name = "U and V start where Y does"
+file = "crates/viz/src/picture_reader.rs"
+from = '''
+        let corner = [x, y, x.div_euclid(2), y.div_euclid(2)];'''
+to = '''
+        let corner = [x, y, x, y];'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "video", "decoded", "picture"]
+
+[[mutant]]
+name = "V is read as U is"
+file = "crates/viz/src/picture_reader.rs"
+from = '''
+corner.zw, 0).g;'''
+to = '''
+corner.zw, 0).r;'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "video", "decoded", "picture"]
+
+[[mutant]]
+name = "the rows of Y are read with what is between them"
+file = "crates/viz/src/picture_reader.rs"
+from = '''
+row.get(..width)?'''
+to = '''
+row'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "video", "decoded", "picture"]
+
+[[mutant]]
+name = "a picture's planes overlap"
+file = "crates/viz/src/picture_reader.rs"
+from = '''
+        end = offset.checked_add(bytes)?;'''
+to = '''
+        end = offset.checked_add(bytes / 2)?;'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "video", "decoded", "picture"]
+
+[[mutant]]
+name = "a picture is its decoder's again as it is read"
+file = "crates/viz/src/decoded_pictures.rs"
+from = '''
+                _held: Arc::clone(&picture.held) as _,'''
+to = '''
+                _held: Arc::new(()),'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "video", "decoded", "picture"]
+
+[[mutant]]
+name = "a picture isn't read once it is an image"
+file = "crates/viz/src/decoded_pictures.rs"
+from = '''
+                let image = image.upgrade()?;'''
+to = '''
+                let image = image.upgrade().filter(|_| false)?;'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "video", "decoded", "picture"]
+
+[[mutant]]
+name = "an image is its decoder's again as it is read"
+file = "crates/viz/src/decoded_pictures.rs"
+from = '''
+                    _held: image,'''
+to = '''
+                    _held: { drop(image); Arc::new(()) },'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "video", "decoded", "picture"]
+
+[[mutant]]
+name = "an image that is gone is known of for ever"
+file = "crates/viz/src/decoded_pictures.rs"
+from = '''
+        pictures.retain(|_, kept| !kept.is_gone());
+'''
+to = '''
+'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "video", "decoded", "picture"]
+
+[[mutant]]
+name = "a renderer reads another's pictures"
+file = "crates/viz/src/decoded_pictures.rs"
+from = '''
+        self.decoded.pictures().get(&(process, id))?.to_read()'''
+to = '''
+        let _ = process; self.decoded.pictures().iter().find(|(key, _)| key.1 == id)?.1.to_read()'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "video", "decoded", "picture"]
+
+[[mutant]]
+name = "a picture that is asked for as an image twice isn't read any more"
+file = "crates/viz/src/decoded_pictures.rs"
+from = '''
+                    *kept = image;
+                    return None;'''
+to = '''
+                    drop(image);
+                    return None;'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "video", "decoded", "picture"]
+
+[[mutant]]
+name = "any number of pictures are read at a time"
+file = "crates/viz/src/video_decoders.rs"
+from = '''
+        if self.is_reading.swap(true, Ordering::AcqRel) {'''
+to = '''
+        if self.is_reading.swap(true, Ordering::AcqRel) && false {'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "video", "decoded", "picture"]
+
+[[mutant]]
+name = "one picture is read, and no other after it"
+file = "crates/viz/src/video_decoders.rs"
+from = '''
+        self.is_reading.store(false, Ordering::Release);
+'''
+to = '''
+'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "video", "decoded", "picture"]
+
+[[mutant]]
+name = "a renderer hears of a picture before it may ask for the next"
+file = "crates/viz/src/video_decoders.rs"
+from = '''
+        // Before it hears, as it may ask for the next at once.
+        self.is_reading.store(false, Ordering::Release);
+        (self.give)(PictureSamples {
+            picture: self.picture,
+            samples: samples.and_then(|samples| BoundedBigBuffer::try_new(samples).ok()),
+        });'''
+to = '''
+        (self.give)(PictureSamples {
+            picture: self.picture,
+            samples: samples.and_then(|samples| BoundedBigBuffer::try_new(samples).ok()),
+        });
+        self.is_reading.store(false, Ordering::Release);'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "video", "decoded", "picture"]
+
+[[mutant]]
+name = "the IO thread waits for the GPU"
+file = "crates/viz/src/video_decoders.rs"
+from = '''
+            let spawned = thread.spawn(move || reading.done(picture.read()));'''
+to = '''
+            reading.done(picture.read());
+            let spawned = thread.spawn(|| ());'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "video", "decoded", "picture"]
+
+[[mutant]]
+name = "a device that is lost as it is read ends the process"
+file = "crates/viz/src/gpu_context.rs"
+from = '''
+        wgpu::Error::Validation { .. } if lost.load(Ordering::Acquire) => {'''
+to = '''
+        wgpu::Error::Validation { .. } if false => {'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "video", "decoded", "picture"]
+
+[[mutant]]
+name = "the samples are said to be something else"
+file = "crates/viz/src/viz_main.rs"
+from = '''
+                    frame_sink_channel::to_renderer::PICTURE_SAMPLES,'''
+to = '''
+                    frame_sink_channel::to_renderer::VIDEO_DECODER,'''
+test = ["cargo", "test", "-q", "-p", "browser", "-p", "shell", "--test", "it", "--", "video_decoder", "gpu_to_renderer_fuzz", "renderer_to_gpu_fuzz"]
+
+[[mutant]]
+name = "a renderer that has a picture coming is said not to read"
+file = "crates/protocol/src/frame_sink_channel.rs"
+from = '''
+    + MAX_VIDEOS_WAITING_FOR_RENDERER * (HEADER_LEN + ToClient::MAX_WIRE_LEN)
+    + (HEADER_LEN + PictureSamples::MAX_WIRE_LEN);'''
+to = '''
+    + MAX_VIDEOS_WAITING_FOR_RENDERER * (HEADER_LEN + ToClient::MAX_WIRE_LEN);'''
+test = ["cargo", "test", "-q", "-p", "protocol", "--lib", "--", "frame_sink_channel"]

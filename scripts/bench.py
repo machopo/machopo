@@ -129,6 +129,7 @@ def main() -> int:
     video.add_argument("--files", nargs="+", metavar="FILE", help="play these instead, each from its start to its end")
     video.add_argument("--rate", type=float, default=60, help="how many pictures a second --files have (default 60)")
     video.add_argument("--window", action="store_true", help="play --files in a real window, not headless")
+    video.add_argument("--on-cpu", action="store_true", help="have no GPU decode --files")
     video.add_argument("--cases", help="only these (comma-separated): VIDEO-PAGE-STOPS, a video of 1080p60 or 4k30, a "
                        "page still or scrolls, what stops nothing, main or compositor (1080p60-scrolls-main); a video "
                        "of 1080p60gpu or 4k30gpu, whose pictures are on the GPU already, while nothing stops")

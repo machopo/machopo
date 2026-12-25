@@ -123,6 +123,11 @@ impl PictureArea {
         }
     }
 
+    /// Which of the samples of Y are the picture's.
+    pub(crate) const fn visible_rect(self) -> Rect {
+        self.visible_rect
+    }
+
     /// `visible_rect` of planes of `coded_size`; `None` if it isn't a part
     /// of them.
     pub(crate) fn within(coded_size: Size, visible_rect: Rect) -> Option<Self> {

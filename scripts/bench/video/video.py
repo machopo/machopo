@@ -26,7 +26,8 @@ their end, in machopo as it is run otherwise (`--window`: in a real window, on
 the screen as it is): what is decoded, whose time its sound tells. Its trace
 says when Viz drew another picture. The report (`files.md`, `files.json`) has
 the pictures nobody saw, how often one stood longer than its time and the
-longest of those, and the CPU time of all machopo's processes (on Linux).
+longest of those, and the CPU time of all machopo's processes (not on macOS).
+With `--on-cpu` no GPU decodes them.
 
 Standard library only.
 """
@@ -179,13 +180,14 @@ def of_file(times: list[int], start: int, rate: float) -> dict:
     return {"seen": len(times) + 1, "unseen": max(0, unseen), "stood": stood}
 
 
-def play_file(binary: Path, file: Path, rate: float, window: bool) -> dict:
+def play_file(binary: Path, file: Path, rate: float, window: bool, on_cpu: bool) -> dict:
     """`file` played once by a machopo of its own."""
     page, trace = RESULTS / "file.html", RESULTS / "file.pftrace"
     page.write_text(PAGE % html.escape(file.as_uri()), encoding="utf-8", newline="\n")
     for old in [trace, *common.child_traces(trace)]:
         old.unlink(missing_ok=True)
-    arguments = [str(binary), "--remote-debugging-pipe", *([] if window else ["--headless"])]
+    arguments = [str(binary), "--remote-debugging-pipe", *([] if window else ["--headless"]),
+                 *(["--disable-accelerated-video-decode"] if on_cpu else [])]
     with (RESULTS / "file.log").open("w", encoding="utf-8", newline="\n") as log:
         process, to_browser, from_browser = common.start_with_pipe(
             arguments, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
@@ -221,11 +223,12 @@ def play_file(binary: Path, file: Path, rate: float, window: bool) -> dict:
     return {**of_file(max(traces, key=len, default=[]), start, rate), "cpu": cpu}
 
 
-def files_report(runs: dict[str, list[dict]], window: bool) -> str:
+def files_report(runs: dict[str, list[dict]], window: bool, on_cpu: bool) -> str:
     lines = [
         f"# Files in a `<video>` ({date.today().isoformat()})",
         "",
-        f"machopo {'in a real window' if window else 'headless'}; the median of the runs, and the most of any in "
+        f"machopo {'in a real window' if window else 'headless'}, decoding on "
+        f"{'the CPU' if on_cpu else 'the GPU what it can'}; the median of the runs, and the most of any in "
         "brackets. Stood: how often a picture was seen half as long again as it should, and the longest. CPU: of one "
         "CPU, all of machopo's processes.",
         "",
@@ -252,10 +255,10 @@ def play_files(args) -> int:
     runs: dict[str, list[dict]] = {file.name: [] for file in files}
     for n in range(args.runs):
         for file in files:
-            runs[file.name].append(play_file(binary, file, args.rate, args.window))
+            runs[file.name].append(play_file(binary, file, args.rate, args.window, args.on_cpu))
             print(f"{n + 1}/{args.runs} {file.name}: {runs[file.name][-1]}", flush=True)
     (RESULTS / "files.json").write_text(json.dumps(runs, indent=2), encoding="utf-8", newline="\n")
-    text = files_report(runs, args.window)
+    text = files_report(runs, args.window, args.on_cpu)
     (RESULTS / "files.md").write_text(text, encoding="utf-8", newline="\n")
     print(text)
     return 0

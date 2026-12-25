@@ -78,9 +78,11 @@ class Video(unittest.TestCase):
     def test_every_file_is_in_the_report(self):
         run = {"seen": 10, "unseen": 0, "stood": [], "cpu": None}
         worst = {"seen": 7, "unseen": 3, "stood": [(0.2, 200.0), (0.6, 160.0)], "cpu": 0.5}
-        text = video.files_report({"a.mp4": [run, worst, run], "b.webm": [run]}, True)
+        text = video.files_report({"a.mp4": [run, worst, run], "b.webm": [run]}, True, False)
         self.assertIn("| a.mp4 | 3 | 10 | 0 (3) | 0 (2) | 200 ms | 50% |\n", text)
         self.assertIn("| b.webm | 1 | 10 | 0 (0) | 0 (0) | — | — |\n", text)
+        self.assertIn("in a real window, decoding on the GPU what it can;", text)
+        self.assertIn("headless, decoding on the CPU;", video.files_report({"b.webm": [run]}, False, True))
 
 
 if __name__ == "__main__":

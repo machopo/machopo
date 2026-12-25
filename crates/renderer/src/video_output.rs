@@ -1,7 +1,8 @@
 //! Where the pictures of the page's videos go (Blink's `VideoFrameCompositor`):
 //! each player has a stream of its own to Viz ([`VideoStream`]), into which its
-//! pictures are copied once. Neither the main thread nor the page's compositor has a
-//! part in that: a video goes on whatever they do.
+//! pictures are copied once, but for those that Viz's process decoded, which are
+//! there. Neither the main thread nor the page's compositor has a part in that: a
+//! video goes on whatever they do.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,6 +12,8 @@ use compositor::{ClientSharedImage, SharedImages, VideoMemory, VideoStream};
 use ipc::TimeTicks;
 use media::{VideoEvent, VideoFrame, VideoSink, VideoSinkFactory, VideoSource};
 use protocol::viz::{MAX_VIDEO_FRAMES, Mailbox, VideoStreamId};
+
+use crate::video_decoder::TrackPicture;
 
 /// The way to the screen for the pictures of one player.
 pub(crate) struct VideoOutput {
@@ -61,7 +64,7 @@ struct Pictures {
     stream: VideoStream,
     images: Arc<SharedImages>,
     memory: Arc<VideoMemory>,
-    /// Those it was told last, and the image that each was copied into.
+    /// Those it was told last, and the image that was made of each.
     made: Vec<(Arc<VideoFrame>, ClientSharedImage)>,
     /// More of them, as Viz may still say of one that it was seen.
     made_last: Arc<Numbers>,
@@ -92,11 +95,14 @@ impl Numbers {
 
 impl Pictures {
     fn image(&self, picture: &VideoFrame) -> Option<ClientSharedImage> {
-        let planes = picture.planes()?.map(|plane| plane.rows());
+        let (images, memory) = (&self.images, &self.memory);
         let (size, color_space) = (picture.size, picture.color_space);
-        let made = self
-            .images
-            .create_video(&self.memory, size, color_space, planes);
+        let made = if let Some(picture) = TrackPicture::of(picture) {
+            picture.image(images, memory, color_space)
+        } else {
+            let planes = picture.planes()?.map(|plane| plane.rows());
+            images.create_video(memory, size, color_space, planes)
+        };
         made.inspect_err(|error| tracing::debug!(?error, "a video's picture can't be shown"))
             .ok()
     }
@@ -265,7 +271,7 @@ pub(crate) mod tests {
     }
 
     /// The first pictures of the file, and what it says of them all.
-    fn pictures(count: usize) -> (VideoConfig, Vec<Arc<VideoFrame>>) {
+    pub(crate) fn pictures(count: usize) -> (VideoConfig, Vec<Arc<VideoFrame>>) {
         let mut demuxer = media::open(Arc::new(Bytes(file())), Tracks::SoundAndPictures).unwrap();
         let config = demuxer.video().unwrap().clone();
         let mut decoder = media::video_decoder(&config).unwrap();
@@ -284,7 +290,8 @@ pub(crate) mod tests {
         (config, pictures)
     }
 
-    struct Source(Sender<VideoEvent>);
+    /// What a sink says of its pictures.
+    pub(crate) struct Source(pub(crate) Sender<VideoEvent>);
 
     impl VideoSource for Source {
         fn event(&self, event: VideoEvent) {

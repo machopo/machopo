@@ -849,8 +849,18 @@ pub(crate) enum VideoTextures {
     Decoded {
         /// The device they are on.
         gpu: Weak<GpuContext>,
-        held: Option<Box<dyn std::any::Any + Send + Sync>>,
+        held: Option<Arc<dyn std::any::Any + Send + Sync>>,
     },
+}
+
+impl VideoImageBacking {
+    /// The device that its decoder left it on: none if it had none.
+    pub(crate) fn gpu(&self) -> Weak<GpuContext> {
+        match &self.textures {
+            VideoTextures::Uploaded { .. } => Weak::new(),
+            VideoTextures::Decoded { gpu, .. } => gpu.clone(),
+        }
+    }
 }
 
 impl Drop for VideoImageBacking {

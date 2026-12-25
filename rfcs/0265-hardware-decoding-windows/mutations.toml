@@ -130,22 +130,32 @@ to = '''gpu.video_bind_group([&y, &y, &uv])'''
 [[mutant]]
 name = "a picture whosever its decoder is"
 file = "crates/viz/src/decoded_pictures.rs"
-from = '''        let picture = pictures.remove(&(process, id))?;'''
-to = '''        let _ = process; let key = *pictures.keys().find(|key| key.1 == id)?; let picture = pictures.remove(&key)?;'''
+from = '''            let kept = pictures.get_mut(&(process, id))?;'''
+to = '''            let _ = process; let key = *pictures.keys().find(|key| key.1 == id)?; let kept = pictures.get_mut(&key)?;'''
 
 [[mutant]]
 name = "what a picture stands for not as its client says"
 file = "crates/viz/src/decoded_pictures.rs"
-from = '''        Some(picture.into_image(color_space))'''
-to = '''        Some(picture.into_image(YuvColorSpace { matrix: protocol::viz::YuvMatrix::Bt709, ..color_space }))'''
+from = '''picture.into_image(color_space);'''
+to = '''picture.into_image(YuvColorSpace { matrix: protocol::viz::YuvMatrix::Bt709, ..color_space });'''
 
 [[mutant]]
 name = "a picture given back in the lock"
 file = "crates/viz/src/decoded_pictures.rs"
-from = '''        drop(pictures);
-        drop(before);'''
-to = '''        drop(before);
+from = '''        let picture = self.decoded.pictures().remove(&(process, id));
+        drop(picture);'''
+to = '''        drop(self.decoded.pictures().remove(&(process, id)));'''
+
+[[mutant]]
+name = "a process's pictures given back in the lock"
+file = "crates/viz/src/decoded_pictures.rs"
+from = '''        let pictures: Vec<_> = self
+            .decoded
+            .pictures()
+            .extract_if(|(of, _), _| *of == process)
+            .collect();
         drop(pictures);'''
+to = '''        self.decoded.pictures().retain(|(of, _), _| *of != process);'''
 
 [[mutant]]
 name = "a picture of any device drawn"
@@ -293,8 +303,8 @@ to = '''        let charge = memory.take(1).ok_or(NoVideoImage::NoMemory)?;'''
 name = "the client's image isn't one of its videos'"
 test = ["cargo", "test", "-q", "-p", "compositor", "--", "shared_image"]
 file = "crates/compositor/src/shared_image.rs"
-from = '''        Ok(self.made(mailbox, Some(charge)))'''
-to = '''        drop(charge); Ok(self.made(mailbox, None))'''
+from = '''        Ok(self.made(mailbox, Some(charge), Some(Box::new(held))))'''
+to = '''        drop(charge); Ok(self.made(mailbox, None, Some(Box::new(held))))'''
 
 [[mutant]]
 name = "the client asks for a picture it has no room for"

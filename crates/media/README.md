@@ -25,7 +25,7 @@ player.pause();                                            // 丟掉 player 就�
 | `DataSource` | 給檔案裡任何位置的位元組，還沒來就等；`available` 說從一個位置起不用等的到哪裡；`can_jump` 說能不能直接讀別的地方，不用先等前面的全部（`Jumps`：能、不能、試了才知道）；`kept_from` 說不知道多長的檔案開頭丟到哪裡了；`set_byte_rate` 是 player 告訴它播一秒平均要讀多少（在播、或 `Preload::Auto` 時才說）；`interrupt` 讓等著的人先放手，去做別的；`abort` 是不要了 | `Download`（下面） |
 | `AudioSinkFactory`、`AudioSink` | 出聲音：播、暫停、清掉、音量 | `renderer` 的 `AudioOutput`、`AudioStream` |
 | `VideoSinkFactory`、`VideoSink`（`VideoOutput`） | 出畫面：`show` 說現在是哪一張、接下來各在什麼時間，每次都換掉之前說的全部；空的是留在現在這一張。它說畫面不見了（`VideoEvent::Lost`）時會重說一次。在不在螢幕上由它說（`VideoEvent::Visible`），沒說過就是不在；哪一張上了螢幕也是（`VideoEvent::Shown`） | `renderer` 的 `VideoOutput`、`Pictures` |
-| `VideoDecoderFactory`（也在 `VideoOutput` 裡，可以沒有） | 先試的解碼器，例如顯示卡的；建不出來、中途不行了就用這個 process 裡的 | 還只有測試的（`tests/it/hardware.rs`） |
+| `VideoDecoderFactory`（也在 `VideoOutput` 裡，可以沒有） | 先試的解碼器，例如顯示卡的；建不出來、中途不行了就用這個 process 裡的 | `renderer` 的 `GpuVideoDecoders`（GPU process 裡的）；測試的是 `tests/it/hardware.rs` |
 | `PlayerClient` | 聽 player 說發生了什麼：長度、`Ready`（`readyState` 的後四級）、播完、錯誤。每件事都帶著那之前 `seek` 過幾次：和元素自己數的不一樣，就是跳之前的事 | 元素的那一邊。呼叫時 player 的鎖還拿著，所以不能回頭呼叫 player，排一個 task 就好 |
 
 聲音是輸出來要的：`AudioSink` 向 `AudioSource`（player 自己）要接下來幾個 frame，沒有就先回 `NotYet`，有了再用 `ready` 叫它。

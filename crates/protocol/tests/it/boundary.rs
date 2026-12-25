@@ -27,8 +27,8 @@ use protocol::renderer::{
     RendererMsg, Routed, TextInputState,
 };
 use protocol::video_decoder::{
-    DecodedPictureInfo, FromVideoDecoder, MAX_EXTRA_DATA_BYTES, MAX_PACKET_BYTES, ToVideoDecoder,
-    VideoDecoderClientMsg, VideoDecoderConfig, VideoDecoderMsg,
+    DecodedPictureInfo, FromVideoDecoder, MAX_EXTRA_DATA_BYTES, MAX_PACKET_BYTES, PictureSamples,
+    ToVideoDecoder, VideoDecoderClientMsg, VideoDecoderConfig, VideoDecoderMsg,
 };
 use protocol::viz::{
     AggregatedHitTestRegion, AggregatedHitTestRegions, BeginFrameArgs,
@@ -85,6 +85,7 @@ fn the_messages_across_the_boundary_can_be_serialized() {
     // Renderer <-> its videos' decoders in the GPU process.
     crosses_wire::<ToVideoDecoder>();
     crosses_wire::<FromVideoDecoder>();
+    crosses_wire::<PictureSamples>();
     // Viz -> browser.
     crosses_wire::<VizHostMsg>();
     crosses_wire::<CopyOutputRequestId>();
@@ -102,7 +103,8 @@ fn the_messages_across_the_boundary_can_be_serialized() {
 }
 
 /// What a renderer sends a decoder of its in the GPU process, and what that
-/// says, come as they were sent; a packet that is too long doesn't.
+/// says, come as they were sent; a packet that is too long doesn't, nor do more
+/// samples than any picture has.
 #[test]
 fn what_a_videos_decoder_is_sent_and_says_round_trips() {
     let decoder = VideoDecoderId(5);
@@ -123,6 +125,7 @@ fn what_a_videos_decoder_is_sent_and_says_round_trips() {
         VideoDecoderMsg::Finish,
         VideoDecoderMsg::Reset,
         VideoDecoderMsg::Release { picture: 6 },
+        VideoDecoderMsg::Read { picture: 6 },
         VideoDecoderMsg::Close,
     ] {
         let sent = ToVideoDecoder { decoder, msg };
@@ -148,6 +151,17 @@ fn what_a_videos_decoder_is_sent_and_says_round_trips() {
     ] {
         let said = FromVideoDecoder { decoder, msg };
         assert_eq!(round_trip(&said), said);
+    }
+    let picture = DecodedPictureId { decoder, number: 6 };
+    for samples in [None, Some(vec![16; 6])] {
+        let samples = samples.map(|samples| BoundedBigBuffer::try_new(samples).unwrap());
+        let said = PictureSamples { picture, samples };
+        assert_eq!(round_trip(&said), said);
+    }
+    for (extra, is_taken) in [(0, true), (1, false)] {
+        let samples = BigBuffer::from(vec![0; MAX_VIDEO_IMAGE_BYTES + extra]);
+        let wire = encode(&(picture, Some(samples)));
+        assert_eq!(decode::<PictureSamples>(&wire).is_ok(), is_taken);
     }
 
     /// `VideoDecoderMsg` as it is on the wire, without its limits.

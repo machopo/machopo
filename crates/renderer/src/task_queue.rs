@@ -31,6 +31,7 @@ use protocol::{DedicatedWorkerToken, LocalFrameToken, SharedWorkerToken, WorkerT
 
 use crate::body_collector::{Answer, BodyCollector, LoadId};
 use crate::relay_collector::RelayCollector;
+use crate::video_decoder::GpuVideoDecoders;
 
 /// One task for the renderer main thread.
 pub(crate) enum MainThreadTask {
@@ -391,6 +392,9 @@ pub struct MainThreadScheduler {
     /// What the renderer has played: set once, as it starts. The channel for
     /// it goes to it as it arrives, as the ports' messages do to theirs.
     audio: OnceLock<crate::AudioOutput>,
+    /// What decodes its videos in the GPU process: set once, as it starts. What
+    /// they say goes to them from the IO thread.
+    video_decoders: OnceLock<GpuVideoDecoders>,
     /// The workers' threads, by token, while they run: what the browser
     /// answers one (its script, its loads) goes there, not through the main
     /// thread (Chromium gives each worker its own pipes to the browser, bound
@@ -1221,6 +1225,18 @@ impl MainThreadScheduler {
 
     pub(crate) fn audio_output(&self) -> Option<&crate::AudioOutput> {
         self.audio.get()
+    }
+
+    pub(crate) fn set_video_decoders(&self, decoders: GpuVideoDecoders) {
+        if self.video_decoders.set(decoders).is_err() {
+            tracing::warn!("the scheduler has the videos' decoders already");
+        }
+    }
+
+    /// Those that the renderer has in the GPU process: none where that isn't its
+    /// own process's to reach.
+    pub(crate) fn video_decoders(&self) -> Option<&GpuVideoDecoders> {
+        self.video_decoders.get()
     }
 
     /// The renderer ends: nothing that is the scheduler's keeps the way to

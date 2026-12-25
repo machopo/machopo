@@ -1,18 +1,37 @@
 //! A page's `<video>`, from its file on a server to the device and to Viz: what is seen
-//! and what is heard come together.
+//! and what is heard come together, and the pictures are seen whoever decodes them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use audio::{AudioDevice, AudioManager, StereoFrame};
-use browser::{AudioService, RendererLauncher};
+use browser::{
+    AudioService, ContentsEvent, GpuHost, GpuHostEvent, GpuHostOutcome, RenderProcessHosts,
+    RendererLauncher, WebContents,
+};
+use crossbeam_channel::{Receiver, unbounded};
+use gfx::{Color, Size};
 use ipc::TimeTicks;
 use net::test_server::Route;
-use protocol::viz::{CompositorFrameSinkMsg, SharedImageFormat};
+use protocol::gpu_channel::GpuDebug;
+use protocol::renderer::RendererHostMsg;
+use protocol::video_decoder::{DecodedPictureInfo, VideoDecoderConfig};
+use protocol::viz::{
+    ChildProcessId, CompositorFrameSinkMsg, CompositorFrameSinkSender, FrameSinkClient,
+    LocalSurfaceId, Material, SharedImageFormat, SurfaceRange, VizHostMsg, VizMsg,
+};
+use viz::test_decoder::{PictureTextures, TexturePool, nth_gray};
+use viz::{
+    CantDecode, Decoded, DecodingDevice, PictureDecoder, PictureDecoderFactory, UnfinishedPicture,
+};
 
 use crate::dom_storage::titles_until;
-use crate::navigation::{SCRIPT_ENGINES, in_memory, server, tab_shown_to, tab_with_renderer_flags};
+use crate::gpu_process::{ROOT, copy_hearing, frame, launched, next};
+use crate::navigation::{
+    SCRIPT_ENGINES, TIMEOUT, TestTab, in_memory, next_tab_id, renderer_message, server,
+    tab_shown_to, tab_with_renderer_flags,
+};
 use crate::renderer_process::launching;
 
 /// 3 s of black and silence, but for a white picture and the beginning of a beep each
@@ -186,4 +205,280 @@ v.play();
             });
         }
     });
+}
+
+/// Decoders that see white in whatever they are sent, one picture for each packet:
+/// what is seen tells whether they decoded it.
+pub(crate) struct White;
+
+struct WhiteDecoder {
+    pictures: TexturePool,
+    size: Size,
+    /// The times of those that it was sent and wasn't asked for yet.
+    next: VecDeque<Option<Duration>>,
+}
+
+impl PictureDecoderFactory for White {
+    fn create(
+        &self,
+        device: DecodingDevice,
+        config: &VideoDecoderConfig,
+    ) -> Result<Box<dyn PictureDecoder>, CantDecode> {
+        let textures = PictureTextures::ALL.last().expect("this system's");
+        Ok(Box::new(WhiteDecoder {
+            pictures: TexturePool::new(device, *textures, config.size),
+            size: config.size,
+            next: VecDeque::new(),
+        }))
+    }
+}
+
+impl PictureDecoder for WhiteDecoder {
+    fn send(&mut self, _: &[u8], time: Option<Duration>) -> Result<(), CantDecode> {
+        self.next.push_back(time);
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), CantDecode> {
+        Ok(())
+    }
+
+    fn receive(&mut self) -> Result<Option<Box<dyn UnfinishedPicture>>, CantDecode> {
+        let Some(time) = self.next.pop_front() else {
+            return Ok(None);
+        };
+        Ok(Some(Box::new(Decoded {
+            picture: self.pictures.gray(235)?,
+            time,
+            info: DecodedPictureInfo {
+                size: self.size,
+                pixel_aspect: None,
+                matrix: 1,
+                is_full_range: false,
+            },
+        })))
+    }
+}
+
+/// How large the tab is, which its video fills.
+const TAB: Size = Size::new(200, 100);
+
+/// Plays a second of 24 pictures, each of another gray ([`nth_gray`]), none of them
+/// white. It waits at some time, which its title says, until the tab goes back.
+const GRAYS: &str = r"<!DOCTYPE html>
+<style>body { margin: 0; background: blue } video { width: 200px }</style>
+<video src=/grays></video><script>
+const v = document.querySelector('video');
+v.onended = () => document.title = 'ended';
+onpopstate = () => v.play();
+function look() {
+  if (v.currentTime < 0.25) return requestAnimationFrame(look);
+  v.pause();
+  history.pushState(null, '');
+  document.title = v.currentTime;
+}
+v.play();
+look();
+</script>";
+
+/// What the `n`th of them is on the screen, or the last.
+fn is_gray(n: usize, pixel: [u8; 3]) -> bool {
+    let gray = (f32::from(nth_gray(n.min(23))) - 16.0) * 255.0 / 219.0;
+    pixel.iter().all(|one| (f32::from(*one) - gray).abs() < 2.5)
+}
+
+/// A tab with a renderer process, drawn in a GPU process, and what the test's browser
+/// has of both.
+struct Drawn {
+    gpu: GpuHost,
+    from_viz: Receiver<VizHostMsg>,
+    tab: TestTab,
+    from_tab: Receiver<ContentsEvent>,
+    /// The tab's surface that the browser's frame shows.
+    shows: Option<SurfaceRange>,
+    title: String,
+    /// Whether the GPU process said that it decodes something, and then that it
+    /// doesn't, and so on.
+    decodes: Vec<bool>,
+}
+
+impl Drawn {
+    /// The GPU process is what `role` says.
+    fn new(role: &'static str) -> Self {
+        let (gpu, from_viz) = launched(role, TAB);
+        let (tell, from_tab) = unbounded();
+        let tell = Arc::new(tell);
+        let viz_host = Arc::downgrade(&tell);
+        let mut hosts = RenderProcessHosts::new();
+        let mut contents = WebContents::new(
+            next_tab_id(),
+            &mut hosts,
+            browser::RendererFlags {
+                autoplay_without_gesture: true,
+                ..crate::window_open::flags(false)
+            },
+            launching("a renderer"),
+            gpu.viz().clone(),
+            in_memory(),
+            Box::new(move |_, event| drop(tell.send(event))),
+        )
+        .expect("the renderer starts");
+        contents.resize(TAB, 1.0);
+        let tab = TestTab {
+            contents,
+            hosts,
+            viz_host,
+        };
+        let drawn = Self {
+            gpu,
+            from_viz,
+            tab,
+            from_tab,
+            shows: None,
+            title: String::new(),
+            decodes: Vec::new(),
+        };
+        drawn.register();
+        drawn
+    }
+
+    /// Tells the GPU process of the browser's own frames, which show the tab's.
+    fn register(&self) {
+        let client = FrameSinkClient::new(|_| ());
+        for msg in [
+            VizMsg::RegisterFrameSinkId(ROOT, ChildProcessId::BROWSER, client),
+            VizMsg::RegisterFrameSinkHierarchy {
+                parent: ROOT,
+                child: self.tab.contents.frame_sink_id(),
+            },
+        ] {
+            self.gpu.viz().send(msg).unwrap();
+        }
+    }
+
+    fn hears(&mut self, event: ContentsEvent) {
+        if let ContentsEvent::Gpu(event) = event {
+            if let GpuHostEvent::DecodesVideos(on) = event {
+                self.decodes.push(on);
+            }
+            assert_eq!(self.gpu.on_event(event), GpuHostOutcome::Nothing);
+            return;
+        }
+        if let Some(msg) = renderer_message(&mut self.tab, event) {
+            self.tab.on_renderer_message(&msg);
+            if let RendererHostMsg::UpdateTitle(title) = msg {
+                self.title = title.into_inner();
+            }
+        }
+    }
+
+    /// Goes on until `is_it` says so of the title and of what is in the middle of the
+    /// tab.
+    fn until(&mut self, what: &str, is_it: impl Fn(&str, [u8; 3]) -> bool) {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            while let Ok(event) = self.from_tab.try_recv() {
+                self.hears(event);
+            }
+            let surface_range = self.tab.contents.surface_range();
+            if self.shows.replace(surface_range) != Some(surface_range) {
+                let tab = Material::Surface {
+                    surface_range,
+                    default_background_color: Color::BLACK,
+                };
+                let sink = CompositorFrameSinkSender::new(ROOT, self.gpu.viz().clone());
+                sink.send(CompositorFrameSinkMsg::SubmitCompositorFrame {
+                    local_surface_id: LocalSurfaceId::default(),
+                    frame: frame(1, TAB, tab, Vec::new()),
+                })
+                .unwrap();
+            }
+            let mut told = Vec::new();
+            let copy = copy_hearing(&mut self.gpu, &self.from_viz, |msg| told.push(msg));
+            for msg in told {
+                if let Some((_, event)) = browser::viz_host_event(msg) {
+                    self.hears(event);
+                }
+            }
+            let pixels = copy.expect("a copy").pixels;
+            let middle = (TAB.width * (TAB.height / 2) + TAB.width / 2) as usize * 4;
+            let pixel = [0, 1, 2].map(|channel| pixels[middle + channel]);
+            if is_it(&self.title, pixel) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{what}: {pixel:?}, {:?}",
+                self.title
+            );
+        }
+    }
+
+    fn gpu_process_crashes(&mut self) {
+        self.gpu.viz().debug_gpu_process(GpuDebug::Crash).unwrap();
+        let failed = next(&self.from_viz, |msg| match msg {
+            VizHostMsg::GpuFailed(error) => Some(error.into_inner()),
+            _ => None,
+        });
+        let outcome = self.gpu.on_event(GpuHostEvent::GpuFailed(failed));
+        assert_eq!(outcome, GpuHostOutcome::StartedAgain);
+        self.register();
+        self.tab.contents.gpu_process_started_again();
+        self.tab.hosts.gpu_process_started_again();
+        self.shows = None;
+    }
+}
+
+fn grays() -> net::test_server::TestServer {
+    let file = include_bytes!("../../../media/tests/data/grays.mp4");
+    server(&[
+        ("/", Route::ok("text/html", GRAYS)),
+        ("/grays", Route::ok("video/mp4", file)),
+    ])
+}
+
+/// A video that is for the GPU is decoded in the GPU process. Once that is gone, the
+/// renderer does it by itself: the picture that is seen comes again, though the video is
+/// paused, and it goes on from there to its end.
+#[test]
+fn a_video_outlives_the_gpu_process_that_decodes_it() {
+    const WHITE: [u8; 3] = [255; 3];
+    let server = grays();
+    let mut drawn = Drawn::new("viz that sees white");
+    drawn.tab.navigate(server.url("/"));
+    drawn.until("the GPU process decodes it", |_, pixel| pixel == WHITE);
+    assert_eq!(drawn.decodes.first(), Some(&true));
+    drawn.until("it waits", |title, pixel| {
+        assert_eq!(pixel, WHITE);
+        title.parse::<f64>().is_ok()
+    });
+    let is_at = drawn.title.parse::<f64>().unwrap();
+
+    drawn.gpu_process_crashes();
+    let nth = (is_at * 24.0) as usize;
+    drawn.until("the renderer decodes it", |_, pixel| {
+        // Which it is when one follows the other isn't what this is about.
+        (nth - 1..=nth + 1).any(|n| is_gray(n, pixel))
+    });
+    assert!(drawn.tab.go_back());
+    drawn.until("its end", |title, pixel| {
+        title == "ended" && is_gray(23, pixel)
+    });
+    assert!(!drawn.tab.is_crashed());
+    drawn.tab.shutdown();
+}
+
+/// Where no GPU decodes videos, or not this one, the renderer does.
+#[test]
+fn a_video_is_seen_without_a_gpu_that_decodes_it() {
+    let server = grays();
+    let mut drawn = Drawn::new("viz");
+    drawn.tab.navigate(server.url("/"));
+    drawn.until("it waits", |title, _| title.parse::<f64>().is_ok());
+    assert!(drawn.tab.go_back());
+    drawn.until("its end", |title, pixel| {
+        title == "ended" && is_gray(23, pixel)
+    });
+    assert!(drawn.decodes.is_empty(), "{:?}", drawn.decodes);
+    drawn.tab.shutdown();
 }

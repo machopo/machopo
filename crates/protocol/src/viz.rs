@@ -1795,7 +1795,8 @@ pub enum FrameSinkBadMessage {
     /// (`crate::frame_sink_channel::TO_RENDERER_QUEUE_LIMIT`).
     NotReading,
     /// It sent one of its videos' decoders more than that has room for, or a
-    /// packet after the last, or it made two of one number
+    /// packet after the last, or it made two of one number, or asked for a
+    /// picture's samples before it had those of the last
     /// ([`crate::video_decoder::VideoDecoderMsg`]).
     VideoDecoder,
 }

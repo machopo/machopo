@@ -614,12 +614,137 @@ fn a_decoders_picture_is_one_image_of_its_own_process() {
     // One left where one is: as if that had never been.
     add(&display, ChildProcessId(2), picture_id(1), 4);
     assert_eq!(given_back.take(), [1]);
-    // Its decoder may look at the others as it has it again.
+    // Its decoder may look at the others as it has it again, whyever that is.
     let images = display.renderer().shared_images.clone();
-    let looks = Looks(images.clone());
-    let picture = device(&display).picture(textures.planes(), whole, looks);
-    images.add_decoded_picture(ours, picture_id(5), picture.unwrap());
+    let looks = || {
+        let looks = Looks(images.clone());
+        let picture = device(&display).picture(textures.planes(), whole, looks);
+        images.add_decoded_picture(ours, picture_id(5), picture.unwrap());
+    };
+    looks();
     add(&display, ours, picture_id(5), 5);
+    looks();
+    images.release_decoded_picture(ours, picture_id(5));
+    looks();
+    images.release_decoded_pictures_of(ours);
+}
+
+/// What is read back of a picture is what is at its place in its decoder's textures,
+/// sample for sample, whichever kind those are, and as long as its process isn't done
+/// with it: whether an image was made of it by then or not. No other process reads
+/// it, and its decoder doesn't have it back as it is read.
+#[test]
+fn a_decoders_picture_is_read_back_sample_for_sample() {
+    let _gpu = gpu();
+    let mut display = display(Size::new(8, 8));
+    let ours = ChildProcessId::BROWSER;
+    // Rows that are longer than what the GPU copies them at a multiple of.
+    let coded = Picture::varied(Size::new(600, 24), HD, 0);
+    let given_back = GivenBack::default();
+    let mut number = 0;
+    for visible in [
+        Rect::new(0, 0, 600, 24),
+        Rect::new(4, 2, 256, 20),
+        Rect::new(34, 6, 511, 17),
+        Rect::new(598, 22, 1, 1),
+    ] {
+        let Cropped { planes, .. } = Cropped::new(&coded, visible);
+        let expected = planes.map(|plane| plane.samples).concat();
+        for textures in &Textures::each(&device(&display), &coded) {
+            for makes_image in [false, true] {
+                number += 1;
+                let id = picture_id(u64::from(number));
+                let held = given_back.held(number);
+                let mailbox = Mailbox(id.number);
+                let images = display.renderer().shared_images.clone();
+                if makes_image {
+                    create_decoded(&mut display, mailbox, (textures, visible), HD, held);
+                    let again = images.take_decoded_picture(ours, id, HD);
+                    assert!(again.is_none(), "there is one");
+                } else {
+                    let picture = device(&display).picture(textures.planes(), visible, held);
+                    images.add_decoded_picture(ours, id, picture.unwrap());
+                }
+                let to_read = || images.decoded_picture_to_read(ours, id);
+                for _ in 0..2 {
+                    let samples = to_read().unwrap().read();
+                    assert!(samples.as_ref() == Some(&expected), "{visible:?}");
+                }
+                let others = ChildProcessId(2);
+                assert!(images.decoded_picture_to_read(others, id).is_none());
+                let last = to_read().unwrap();
+                images.release_decoded_picture(ours, id);
+                assert!(to_read().is_none(), "its process is done with it");
+                if makes_image {
+                    display.destroy_shared_image(SINK, mailbox);
+                    assert!(!display.renderer().still_reads());
+                }
+                assert_eq!(given_back.take(), NONE, "it is to be read yet");
+                assert!(last.read() == Some(expected.clone()), "{visible:?}");
+                let started = std::time::Instant::now();
+                while display.renderer().still_reads() {
+                    assert!(started.elapsed().as_secs() < 30);
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                assert_eq!(given_back.take(), [number]);
+            }
+        }
+    }
+}
+
+/// Nothing is read of a picture on a device that is lost, by whoever began to before
+/// that.
+#[test]
+fn a_picture_of_a_lost_device_is_not_read() {
+    let _gpu = gpu();
+    let size = Size::new(8, 8);
+    let mut display = display(size);
+    let whole = Rect::new(0, 0, 8, 8);
+    let page = || frame(size, SharedQuadState::default(), Vec::new());
+    for keeps_the_device in [false, true] {
+        let images = display.renderer().shared_images.clone();
+        let textures = &Textures::each(&device(&display), &Picture::solid(size, HD, [90; 3]))[0];
+        create_decoded(&mut display, Mailbox(1), (textures, whole), HD, ());
+        let picture = device(&display).picture(textures.planes(), whole, ());
+        let ours = ChildProcessId::BROWSER;
+        images.add_decoded_picture(ours, picture_id(2), picture.unwrap());
+        let to_read = [1, 2].map(|number| {
+            let picture = images.decoded_picture_to_read(ours, picture_id(number));
+            picture.unwrap()
+        });
+        let kept = keeps_the_device.then(|| device(&display));
+        display.lose_context();
+        for picture in to_read {
+            assert!(picture.read().is_none(), "{keeps_the_device}");
+        }
+        drop(kept);
+        display.destroy_shared_image(SINK, Mailbox(1));
+        submit(&mut display, page());
+        draw(&mut display);
+    }
+}
+
+/// A client that never says that it is done with its pictures has none kept for that
+/// once their images are gone, nor anything known of them for long.
+#[test]
+fn a_picture_whose_image_is_gone_is_forgotten() {
+    let _gpu = gpu();
+    let size = Size::new(8, 8);
+    let mut display = display(size);
+    let whole = Rect::new(0, 0, 8, 8);
+    let textures = &Textures::each(&device(&display), &Picture::solid(size, HD, [90; 3]))[0];
+    let images = display.renderer().shared_images.clone();
+    for number in 1..=5 {
+        create_decoded(&mut display, Mailbox(number), (textures, whole), HD, ());
+        // The one of before, and this.
+        assert_eq!(images.decoded_picture_count(), number.min(2) as usize);
+        if number > 1 {
+            let before = picture_id(number - 1);
+            display.destroy_shared_image(SINK, Mailbox(number - 1));
+            let ours = ChildProcessId::BROWSER;
+            assert!(images.decoded_picture_to_read(ours, before).is_none());
+        }
+    }
 }
 
 /// Looks for a picture of its decoder's as that has its textures again.
