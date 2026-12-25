@@ -12,7 +12,7 @@ GPU process 直接呼叫 VideoToolbox，不經過 FFmpeg（「已決定的事項
 
 ## 動機
 
-- **macOS 上只有軟體解碼**。試的那部 1080p 60 fps，一張要約 11.4 ms 的 CPU，也就是一個核心的約 68%；同一部由 VideoToolbox 解，所有 process 加起來約 0.4 ms，約 2%；VP9 是約 3.2 ms 對 0.7 ms（`details.md` 的「要多久」）。這台是筆電，差的就是電池和溫度。
+- **macOS 上只有軟體解碼**。試的那部 1080p 60 fps，一張要約 11.4 ms 的 CPU；同一部由 VideoToolbox 解，所有 process 加起來約 0.4 ms；VP9 是約 3.2 ms 對 0.7 ms（`details.md` 的「要多久」）。做好後在 `<video>` 裡量，1080p 的 CPU 耗電從約 1,830 mW 降到 22 mW（`progress.md`）。這台是筆電，差的就是電池和溫度。
 - 像素也不用再經過 CPU、共用記憶體和上傳。
 
 目標：
@@ -115,7 +115,7 @@ VideoToolbox 照解碼的順序給。解碼器自己排：
 | 什麼事 | 怎麼知道 |
 | --- | --- |
 | 資料壞了 | callback 說錯。之後到下一個 IDR 都會錯，所以第一個錯就說不行 |
-| 系統的解碼 process 沒了 | 呼叫停約 8 秒後說錯，或那一張永遠不回來。renderer 數 10 秒就換軟體；**解碼的 thread 自己也只等 10 秒**，不然它一直佔著，之後的影片都不能用硬體 |
+| 系統的解碼 process 沒了 | 呼叫停約 8 秒後說錯，或那一張永遠不回來。在 `<video>` 裡畫面停約 9 秒。renderer 數 10 秒就換軟體；**解碼的 thread 自己也只等 10 秒**，不然它一直佔著，之後的影片都不能用硬體 |
 | 解碼弄壞 Viz 的 device | 不會：解碼不經過它 |
 
 ### 安全
@@ -128,7 +128,7 @@ VideoToolbox 照解碼的順序給。解碼器自己排：
 
 - **不用硬體的**，CI 上跑：SPS 和 VP9 開頭的讀法（和 FFmpeg 對同一批樣本說的比，亂的位元組不 panic）；排順序、丟掉 leading、換參數的規則，做成不碰 VideoToolbox 的一段。
 - **真的硬體**，自己指定才跑：RFC 0265 的兩個測試改成兩個平台共用（和軟體解的逐像素比；32 個同時解）。加上四邊都裁的、full range、中途換參數和換大小的，和 VP9 的。32 個同時解之前先算記憶體。
-- **sandbox**：`gpu_sandbox_macos` 加一項，在真的 profile 裡解得出畫面。
+- **sandbox**：`gpu_sandbox_macos` 加一項，看得到系統有哪些解碼器、看不到旁邊的。真的 profile 裡解不解得出畫面，由真的 `machopo` 播一部 `<video>` 看（`accelerated_video`，自己指定才跑）。
 - `docs/test-gaps.md` 裡寫著「其他平台有硬體解碼時補」的兩項，這份補 macOS 的。
 - **量**：真的 `<video>` 的 CPU，硬體和軟體比。`bench.py video` 在 macOS 上還不量 CPU，另外量。
 
@@ -144,7 +144,7 @@ VideoToolbox 照解碼的順序給。解碼器自己排：
 
 ## 缺點
 
-- **排順序和讀 SPS 是自己寫的**，和 FFmpeg 的不是同一份：讀錯時順序會不對。靠和軟體解的比對守著。VP9 沒有這個問題。
+- **排順序和讀 SPS 是自己寫的**，和 FFmpeg 的不是同一份：讀錯時順序會不對，檔案的時間和影片寫的順序不一致時也是。前者靠和軟體解的比對守著。VP9 沒有這個問題。
 - **看不到 VideoToolbox 裡面**：錯誤只有一個號碼，行為跟著 macOS 的版本變。只有一台 M4、macOS 26.7.3 可以試，Intel 的 Mac 沒有試過。
 - **CI 測不到真的解碼**，和 Windows 一樣。
 - 畫面的記憶體算在系統的解碼 process 上，看 machopo 自己的用量看不到；故意做得很大的影片可以用掉很多（第 4 條）。

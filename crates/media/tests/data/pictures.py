@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Makes the files with pictures: `h264.packets` and `vp9.packets`, which `media_ffmpeg` has for its tests, each twice,
-and the sound of `chirp.m4a` or of `chirp-opus.oga`; and `h264_grays.packets`, once, with none.
+and the sound of `chirp.m4a` or of `chirp-opus.oga`; and `h264_grays.packets` and `h264_large.packets`, once, with none.
 
     python3 crates/media/tests/data/pictures.py
 
@@ -14,7 +14,7 @@ from pathlib import Path
 
 OUT = Path(__file__).resolve().parent
 SAMPLES = OUT.parents[2] / "media_ffmpeg/tests/samples"
-# As the 24th of which second each is shown, in the order in which they are decoded.
+# As the 24th of which second each is shown, in the order in which they are decoded, but for those of the grays.
 SHOWN = [0, 4, 2, 1, 3, 8, 6, 5, 7, 12, 10, 9, 11, 16, 14, 13, 15, 20, 18, 17, 19, 23, 21, 22]
 START = b"\0\0\0\1"
 
@@ -65,6 +65,8 @@ def main() -> None:
         raw.write_bytes(h264("h264"))
         grays = Path(directory, "grays.h264")
         grays.write_bytes(h264("h264_grays"))
+        large = Path(directory, "large.h264")
+        large.write_bytes(h264("h264_large"))
         vp9 = Path(directory, "one.ivf")
         vp9.write_bytes(ivf)
         for arguments in [
@@ -77,6 +79,8 @@ def main() -> None:
             ["-stream_loop", "1", "-i", vp9, "-i", OUT / "chirp-opus.oga", "-t", "2", *copy, OUT / "pictures.webm"],
             ["-framerate", "24", "-i", grays, *copy, "-bsf:v", f"{in_order},filter_units=remove_types=7|8"]
             + ["-video_track_timescale", "12288", OUT / "grays.mp4"],
+            ["-framerate", "24", "-i", large, *copy, "-bsf:v", f"{times},filter_units=remove_types=7|8"]
+            + ["-video_track_timescale", "12288", OUT / "moving.mp4"],
         ]:
             subprocess.run(["ffmpeg", "-hide_banner", "-v", "error", "-y", *arguments], check=True)
 

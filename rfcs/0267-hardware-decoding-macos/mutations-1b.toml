@@ -258,4 +258,3 @@ file = "crates/viz_platform/src/macos/io_surface.rs"
 from = '''(&descriptor, &surface, plane)'''
 to = '''(&descriptor, &surface, 0)'''
 test = ["cargo", "test", "-q", "-p", "viz", "--lib", "decoded"]
-

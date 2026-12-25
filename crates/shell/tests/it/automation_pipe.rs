@@ -170,7 +170,7 @@ impl Browser {
 
     /// `command`, a machopo with `--remote-debugging-pipe`, started and
     /// driven through its pipe.
-    fn started(command: &mut Process) -> Self {
+    pub(crate) fn started(command: &mut Process) -> Self {
         let (child, input, output) = start_machopo(command);
         let input = Some(input);
         let (tx, messages) = unbounded();

@@ -416,11 +416,11 @@ impl Process {
         });
     }
 
-    /// Its device was removed, as Windows does when a driver fails. Another is made
+    /// Its device was lost, as Windows has it removed when a driver fails. Another is made
     /// for the next test once nothing holds this one: a decoder's thread is over a
     /// little before all that it had is gone. The driver may have none to give for a
     /// moment too, as many processes ask for theirs.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn end_with_its_device(self) {
         let found_no_gpu = self.display.renderer().found_no_gpu();
         let Self {
@@ -888,6 +888,35 @@ fn a_picture_that_goes_as_it_is_read_is_said_to_be_gone() {
         process.wait_until("its thread ends", |process| process.decoders() == 0);
         process.end_with_its_device();
     }
+}
+
+/// Nor for the GPU, once it is known that the device is lost: here it doesn't come to
+/// what it was given.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_lost_device_isnt_waited_for_as_a_picture_is_read() {
+    use viz_platform::macos::test_decoder::HeldQueue;
+
+    let process = Process::new();
+    let mut client = process.client(RENDERER);
+    client.create(1);
+    client.decode(1, 0, Does::Gives, 1);
+    client.assert_told(1, &[picture(0, 0), taken(1)]);
+    let gpu = process.images.gpu().unwrap();
+    let held = HeldQueue::new(&gpu.queue).unwrap();
+    client.tell(1, VideoDecoderMsg::Read { picture: 0 });
+    // Long enough, as a rule. It is none in any case.
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(client.given.is_empty());
+    gpu.lose();
+    drop(gpu);
+    assert_eq!(client.is_given(1, 0), None);
+    // As it would be too once the system has given up what the GPU was given.
+    assert!(held.is_held());
+    drop(held);
+    drop(client);
+    process.wait_until("its thread ends", |process| process.decoders() == 0);
+    process.end_with_its_device();
 }
 
 /// Has the decoder 1 find all of `packets` there as it next looks for one.

@@ -1,0 +1,44 @@
+# Stage 2: `<video>` is decoded so (shell and viz). It needs a Mac whose hardware
+# decodes H.264: the test of a whole machopo is run too.
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "--include-ignored", "accelerated_video", "a_gpu_process_sees_which_video_decoders"]
+timeout = 180
+
+[[mutant]]
+name = "sandbox: no service that decodes"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''(allow mach-lookup (xpc-service-name "com.apple.coremedia.videodecoder"))
+'''
+to = ''''''
+
+[[mutant]]
+name = "sandbox: which decoders there are isn't seen"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''(allow file-read* (subpath "/System/Library/Video/Plug-Ins"))
+'''
+to = ''''''
+
+[[mutant]]
+name = "sandbox: more than the decoders is seen"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''(subpath "/System/Library/Video/Plug-Ins")'''
+to = '''(subpath "/System/Library/Video")'''
+
+[[mutant]]
+name = "shell: nothing decodes on macOS"
+file = "crates/shell/src/lib.rs"
+from = '''    return Some(Box::new(viz::VideoToolboxDecoders));'''
+to = '''    return None;'''
+
+[[mutant]]
+name = "viz: a picture is given back though the GPU has yet to read it"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''                    gpu.drop_once_read(held);'''
+to = '''                    drop((gpu, held));'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "a_decoder_has_its_textures"]
+
+[[mutant]]
+name = "viz: a picture of a lost device is waited for"
+file = "crates/viz/src/picture_reader.rs"
+from = '''if device.is_lost() || device.device()'''
+to = '''if device.device()'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "a_lost_device_isnt_waited_for"]

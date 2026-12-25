@@ -149,7 +149,9 @@ pub fn gpu_main(start: GpuStart) -> u8 {
 fn picture_decoders() -> Option<Box<dyn viz::PictureDecoderFactory>> {
     #[cfg(windows)]
     return Some(Box::new(viz::D3d12VideoDecoders::default()));
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    return Some(Box::new(viz::VideoToolboxDecoders));
+    #[cfg(not(any(windows, target_os = "macos")))]
     None
 }
 

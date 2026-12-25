@@ -1,10 +1,13 @@
 //! What stands in for the system's decoder in tests, those of the crates above
 //! too: a picture with the samples it is given, in memory of the kind that the
-//! system's decoder leaves its own in. The product never asks for one.
+//! system's decoder leaves its own in; and what keeps the GPU from being done. The
+//! product never asks for any of it.
 
 use std::ptr::NonNull;
 
 use gfx::Size;
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
 use objc2_core_foundation::{CFDictionary, CFRetained, CFString, CFType};
 use objc2_core_video::{
     CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
@@ -12,6 +15,10 @@ use objc2_core_video::{
     CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey,
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
 };
+use objc2_metal::{
+    MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue, MTLDevice, MTLSharedEvent,
+};
+use wgpu::hal::api::Metal;
 
 use super::DecodedImage;
 
@@ -80,4 +87,37 @@ pub(super) fn of_kind(kind: u32, size: Size) -> Result<DecodedImage, String> {
     let image = image.ok_or_else(|| format!("CVPixelBufferCreate: {made}"))?;
     // SAFETY: the call made one, whose reference is ours (`Create`).
     Ok(DecodedImage::new(unsafe { CFRetained::from_raw(image) }))
+}
+
+/// Holds a queue of wgpu's: nothing submitted to it from now on is done till
+/// this is dropped, or the system has had enough of it, which takes seconds.
+pub struct HeldQueue {
+    event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    /// They wait for it.
+    commands: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+}
+
+impl HeldQueue {
+    pub fn new(queue: &wgpu::Queue) -> Result<Self, String> {
+        // SAFETY: nothing is destroyed through it.
+        let queue = unsafe { queue.as_hal::<Metal>() }.ok_or("not a queue of Metal's")?;
+        let event = queue.as_raw().device().newSharedEvent();
+        let event = event.ok_or("no event")?;
+        let commands = queue.as_raw().commandBuffer().ok_or("no command buffer")?;
+        commands.encodeWaitForEvent_value(ProtocolObject::from_ref(&*event), 1);
+        commands.commit();
+        Ok(Self { event, commands })
+    }
+
+    /// Whether it still is.
+    pub fn is_held(&self) -> bool {
+        self.commands.status() < MTLCommandBufferStatus::Completed
+    }
+}
+
+impl Drop for HeldQueue {
+    fn drop(&mut self) {
+        self.event.setSignaledValue(1);
+        self.commands.waitUntilCompleted();
+    }
 }

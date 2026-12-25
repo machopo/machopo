@@ -712,9 +712,9 @@ pub mod macos {
     /// The GPU process's profile (Chromium's `sandbox/policy/mac`:
     /// `common.sb` and `gpu.sb`). Nothing is allowed but what is named
     /// here: what the GPU process was seen to do on an Apple GPU, drawing
-    /// for a window and without one, where Chromium's GPU process is
-    /// allowed it too (written as Chromium writes it); and what Chromium
-    /// allows other Macs' GPUs, which this one has none of. What it was
+    /// for a window and without one, and decoding videos, where Chromium's
+    /// GPU process is allowed it too (written as Chromium writes it); and
+    /// what Chromium allows other Macs' GPUs, which this one has none of. What it was
     /// seen to try that Chromium doesn't allow it is refused, and it
     /// draws without: the boot's arguments (`kern.bootargs`) and whether
     /// the machine is shutting down, the analytics and privacy services,
@@ -743,6 +743,12 @@ pub mod macos {
 
 ; Metal compiles a shader that isn't in its cache in a service of its own.
 (allow mach-lookup (xpc-service-name "com.apple.MTLCompilerService"))
+
+; What decodes videos: VideoToolbox has a service of its own parse them and
+; ask the hardware, and looks in the process that asks for which decoders
+; there are.
+(allow mach-lookup (xpc-service-name "com.apple.coremedia.videodecoder"))
+(allow file-read* (subpath "/System/Library/Video/Plug-Ins"))
 
 ; The user's record (CoreFoundation finds the home directory by it), the
 ; user's directories made where they are missing, and Launch Services,

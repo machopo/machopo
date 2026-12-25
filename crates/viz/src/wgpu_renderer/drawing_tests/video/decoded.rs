@@ -415,8 +415,11 @@ fn a_decoder_has_its_textures_again_once_the_gpu_has_read_them() {
         assert_within(0, px(&draw(&mut display), 4, 4), white, "gone");
 
         // One the GPU has yet to draw.
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
+            #[cfg(target_os = "macos")]
+            use viz_platform::macos::test_decoder::HeldQueue;
+            #[cfg(windows)]
             use viz_platform::windows::test_decoder::HeldQueue;
             let (number, mailbox) = create(&mut display);
             show(&mut display, STREAM, Some(mailbox));

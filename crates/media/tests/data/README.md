@@ -57,7 +57,7 @@ ffmpeg -f lavfi -i "aevalsrc='0.7*sin(2*PI*(200+300*t)*t)':d=5:s=22050" $A -b:a 
 ffmpeg -i chirp.m4a -c copy -bitexact -movflags +frag_keyframe+empty_moov+default_base_moof -frag_duration 1000000 chirp-fragments.m4a
 ```
 
-有影像的是 `pictures.py` 做的（同一個 `ffmpeg`，只是裝起來，沒有重新編碼）。MP4 的：`crates/media_ffmpeg/tests/samples/h264.packets` 的 24 張（178×146，有 B-frame，第一張是 key frame）接兩次，一秒 24 張，和 `chirp.m4a` 開頭 2 秒的聲音。`pictures.mp4` 的目錄在最後，`pictures-fragments.mp4` 是分段的，一個 key frame 一段，最後有目錄（`mfra`）。`pictures.webm` 是 `vp9.packets` 的 24 張（177×145，第一張是 key frame）接兩次，和 `chirp-opus.oga` 開頭 2 秒的聲音。`grays.mp4` 是 `h264_grays.packets` 的 24 張（640×360，夠大，顯示卡會解；每張整張同一個灰，一張比一張亮），一秒，沒有聲音：
+有影像的是 `pictures.py` 做的（同一個 `ffmpeg`，只是裝起來，沒有重新編碼）。MP4 的：`crates/media_ffmpeg/tests/samples/h264.packets` 的 24 張（178×146，有 B-frame，第一張是 key frame）接兩次，一秒 24 張，和 `chirp.m4a` 開頭 2 秒的聲音。`pictures.mp4` 的目錄在最後，`pictures-fragments.mp4` 是分段的，一個 key frame 一段，最後有目錄（`mfra`）。`pictures.webm` 是 `vp9.packets` 的 24 張（177×145，第一張是 key frame）接兩次，和 `chirp-opus.oga` 開頭 2 秒的聲音。`grays.mp4` 是 `h264_grays.packets` 的 24 張（640×360，夠大，顯示卡會解；每張整張同一個灰，一張比一張亮），一秒，沒有聲音。`moving.mp4` 是 `h264_large.packets` 的 24 張（640×368 裡的 636×362，也夠大；有 B-frame，第 10 包是 key，跟著它的三張參考更早的畫面），一秒，沒有聲音：
 
 ```sh
 python3 crates/media/tests/data/pictures.py

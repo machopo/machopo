@@ -174,6 +174,16 @@ fn a_gpu_process_reads_the_global_preferences_and_no_file_of_the_users() {
     }
 }
 
+/// VideoToolbox finds out in the GPU process which decoders the system has, and has them
+/// decode elsewhere: nothing else that is beside them is read.
+#[test]
+fn a_gpu_process_sees_which_video_decoders_there_are() {
+    let plug_ins = "/System/Library/Video/Plug-Ins";
+    assert!(matches!(probe(&["list", plug_ins]), Outcome::Ok(count) if count > 0));
+    assert_eq!(probe(&["list", "/System/Library/Video"]), REFUSED);
+    assert_eq!(probe(&["list", "/System/Library/Audio/Plug-Ins"]), REFUSED);
+}
+
 /// Metal's shader cache is the one place the GPU process writes, and
 /// there only files of the names Metal gives them: not another file in
 /// one of its directories, nor one beside them.

@@ -245,7 +245,10 @@ objc2-io-surface = { version = "0.3", default-features = false, features = [
 ] }
 objc2-metal = { version = "0.3", default-features = false, features = [
     "std",
+    "MTLCommandBuffer",
+    "MTLCommandQueue",
     "MTLDevice",
+    "MTLEvent",
     "MTLPixelFormat",
     "MTLResource",
     "MTLTexture",

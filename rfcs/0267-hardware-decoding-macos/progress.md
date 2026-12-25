@@ -9,10 +9,10 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1 H.264 的解碼器：讀 SPS、呼叫 VideoToolbox、排順序、給 Viz 取樣 | ✅ | 2026-12-25 |
-| 2 接上 `<video>`：sandbox、期限、預設打開；在真的 machopo 上確認；量；文件 | | |
+| 2 接上 `<video>`：sandbox、期限、預設打開；在真的 machopo 上確認；量；文件 | ✅ | 2026-12-25 |
 | 3 VP9：訊息的格式、讀開頭、`vpcC` | | |
 
-第 1 段做完時還沒有接上 `<video>`：`machopo` 在 macOS 上照樣用軟體解。
+`machopo` 在 macOS 上播 H.264 的 `<video>` 預設用硬體解。VP9 還是軟體。
 
 ## 驗收
 
@@ -32,6 +32,10 @@
 | | 一條 stream 中途換三次：大小一樣換 SPS、換大小又換範圍、再換回來 | 同上 |
 | | 前 7 張不顯示的照樣解；32 個同時解 | 同上 |
 | | 24 個封包輪流弄壞一個，每次都報錯，不會卡住 | 手動：`cargo test -p viz --lib what_is_no_h264_is_an_error -- --ignored` |
+| 接上 `<video>` | 真的 `machopo`，解碼在 sandbox 裡的 GPU process：跳到 8 個位置，畫到 canvas 上的和視窗的都和軟體解的一樣，沒有悄悄換成軟體 | 手動：`cargo test -p shell --test it accelerated_video -- --ignored` |
+| | 預設打開，`--disable-accelerated-video-decode` 關掉 | `cargo test -p shell --test it a_gpu_may_decode_videos` |
+| sandbox | 看得到系統有哪些解碼器，看不到旁邊的 | `cargo test -p shell --test it gpu_sandbox_macos` |
+| GPU 還在用時 | 還沒讀完的畫面不還給解碼器；讀回來的途中 device 沒了，不會一直等 | `cargo test -p viz --lib -- a_decoder_has_its_textures a_lost_device_isnt_waited_for` |
 
 ## 做過的檢查
 
@@ -66,3 +70,51 @@
 - 沒抓到的 2 條是等價的，寫在 `docs/test-gaps.md`：沒解完的畫面拿著 session；先看錯誤的號碼再看有沒有畫面。
 
 **沒有試的**：Windows 上重跑改成共用的那幾個測試（`by_the_gpu.rs` 現在兩個平台共用，封包的時間改成照顯示的順序，多了兩個測試）；Intel 的 Mac、兩張顯示卡的 Mac。
+
+### 第 2 段
+
+**測試**（最後的程式）
+
+| 跑了什麼 | 結果 |
+| --- | --- |
+| `cargo test --workspace` | 10,279 個通過、0 個失敗、10 個照設計跳過 |
+| 跳過的裡面，真的硬體的 6 個手動跑 | 都過 |
+| `cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、`sanity.py` 的八項 | 都過 |
+| `viz` 拿掉只有 macOS 才編的部分再跑 clippy，像 Linux 那樣 | 過 |
+
+**在真的 `machopo` 上確認**（硬體和 `--disable-accelerated-video-decode` 各開一次）
+
+| 做了什麼 | 結果 |
+| --- | --- |
+| 10 部 `is_for_gpu` 的影片各跳 8 個位置，畫到 canvas 上比：四邊都裁、full range、open GOP、SPS 和 PPS 在封包裡、一張好幾個 slice、寬 608、1080p | 每個像素都一樣 |
+| 交錯的 | 解碼器說不行，換軟體，畫面一樣 |
+| 中途從 1280 × 720 換成 640 × 480、再換成 full range、再換回來 | 硬體的每一段都對；軟體的有幾張錯（下面） |
+| 真的視窗，兩部各停在三個位置 | 視窗的內容一樣 |
+| 播到一半把替它解碼的系統 process 結束掉 | 畫面停 9 秒，換軟體，播到最後；`machopo` 沒有東西結束 |
+
+**播放時的 CPU**（`perf` profile，插電，60 fps，視窗 10 秒、沒有視窗 12 秒，系統的 `proc_pid_rusage`；包括系統的解碼 process，不包括 WindowServer）
+
+| 影片 | 怎麼解 | 一張的指令數 | CPU 的耗電 | 一個核心的 |
+| --- | --- | ---: | ---: | ---: |
+| 1080p，視窗 | 硬體 | 5.3 M | 22 mW | 24% |
+| | 軟體 | 76.7 M | 1,830 mW | 57% |
+| 4K，視窗 | 硬體 | 6.9 M | 22 mW | 27% |
+| | 軟體 | 115.8 M | 2,303 mW | 79% |
+| 1080p，沒有視窗 | 硬體 | 3.7 M | 15 mW | 18% |
+| | 軟體 | 75.3 M | 2,138 mW | 49% |
+| 4K，沒有視窗 | 硬體 | 5.4 M | 21 mW | 21% |
+| | 軟體 | 115.1 M | 2,626 mW | 60% |
+
+- 「一個核心的」不能直接比：硬體解時 CPU 沒事做，跑在約 1.2 GHz，軟體解時約 3.5 GHz 以上。指令數和耗電才看得出差多少。
+- 耗電只算 CPU 的，不算解碼的硬體和 GPU。
+- 掉的張數：視窗的都是 0。沒有視窗的 4K 硬體有一次掉 4 張，重跑三次都是 0。
+
+**找到的問題**
+
+- **檔案的時間和影片自己寫的順序不一致時，硬體解的會前後顛倒**：試的那一部是把有 B-frame 的 `.h264` 直接裝進 MP4，每一包的時間就是解碼的順序。軟體照影片寫的排，是對的。這是第 1 條決定時就知道的代價（順序靠檔案的時間），寫進 `docs/limitations.md`。
+- **軟體解碼的顏色**（不是這份造成的，沒有改）：影片中途從 full range 換到沒寫範圍的一段，再往回跳，FFmpeg 會把前面沒寫的也當成 full range，顏色偏淡。
+- 新的測試把整個 process 共用的 device 弄丟，結束時沒有換掉，下一個測試有時畫在壞掉的 device 上。改成照旁邊的測試收尾，重複 100 次都過。
+
+**mutation test**（`mutations-2.toml`）：6 條全部抓到。第一次漏了「讀回來時不問 device 在不在」：Metal 約 7 秒後自己取消等太久的工作，所以拿掉檢查也只是變慢。測試改成也看那時 GPU 是不是還停著。
+
+**沒有試的**：Windows 上重跑 `accelerated_video`（兩個平台共用）；影片在別的 app 也在用硬體解碼時。
