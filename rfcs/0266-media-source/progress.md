@@ -22,7 +22,8 @@
 | 2f WPT、情境、`about:demo`、整段的檢查 | ✅ | 2026-12-26 |
 | 3a 拿真的播放器和網站試，找出擋住它們的 | ✅ | 2026-12-26 |
 | 3b 字幕的軌的介面 | ✅ | 2026-12-26 |
-| 3c 剩下的：真的播放器要不要放進 repo、整段的檢查、三個平台的驗證 | | |
+| 3c 一個指令跑真的播放器 | ✅ | 2026-12-26 |
+| 3d 剩下的：沒寫色彩的影片、整段的檢查、三個平台的驗證 | | |
 
 ## 驗收
 
@@ -66,7 +67,9 @@
 | | 網頁用 `timestampOffset` 移到 0 的那一張就在 0，剛好在 append window 邊上的不會丟 | `cargo test -p media --lib -- a_picture_is_just_where_the_page_says times_are_cut` |
 | 3b | `<track>`、`addTextTrack()`、清單的順序、模式、事件；要用到的檔案說失敗，不發請求；自動選哪一條 | `cargo test -p dom_js --test it text_tracks`；`cargo test -p dom_api --test it text_track` |
 | | WPT 的 `interfaces/` 和 `track/` 裡不用讀 WebVTT、不用 `VTTCue` 的 | `python3 scripts/test.py wpt html/semantics/embedded-content/media-elements html/dom/reflection-embedded.html` |
-| | 有字幕的串流播得出來 | 手動（下面的「3b」） |
+| | 有字幕的串流播得出來 | `python3 scripts/test.py players subtitles dash-mp4` |
+| 3c | 四個播放器播 HLS、DASH 和直播，21 種 | `python3 scripts/test.py players` |
+| | 那個工具自己的 | `python3 scripts/players/players_test.py` |
 
 ## 做過的檢查
 
@@ -208,3 +211,7 @@
 **3c**：
 
 - 3a 時 YouTube 有一次 main thread 停了約 4 秒，是 debug build。用 release build 開同一部影片三次，最長各停 0.76、0.88、1.29 秒，都在開頁面的前 4 秒，同一台的 Chrome 152 是 0.34 到 0.36 秒；影片在 1.2 到 1.4 秒開始播（Chrome 0.9 到 1.3 秒），284 張一張都沒掉。`MACHOPO_TRACE` 裡停最久的幾個 task 是網頁自己的 script，和它一邊改 DOM 一邊讀 layout（一個 task 裡重算 style 318 次，共 0.33 秒），不是 `MediaSource`，不在這份處理。
+- `test.py players`（Linux，debug build）：21 種在 machopo 和 Chrome for Testing 152 上都過，machopo 連跑四輪都過，一輪約 40 秒（12 個同時）。
+- 它抓得到：拿掉 `addTextTrack()`，只有 dash.js 播有字幕的失敗，就是 3b 之前的樣子；不理 `timestampOffset`，三個直播都失敗。工具自己的 mutation test 33 個都抓到。
+- 寫的時候在 Chrome 上先失敗、是檢查寫錯的兩個：hls.js 的直播 `duration` 不是無限大；video.js 換畫質時不丟已經下載的，要等播到後面才看得到，所以把它往前存的減到 4 秒。
+- 對照截圖時看到：影片沒寫色彩、高度不到 720 時，顏色和 Chrome 不同（純綠和偏暗的綠）。Chromium 自己去讀的檔案才照高度猜，MSE 的 MP4 和 WebM 沒寫時一律 BT.709（`mp4_stream_parser.cc`、`webm_video_client.cc`）；Firefox 兩種都照高度猜（`DefaultColorSpace`）；WebKit 不填，交給系統。還沒決定（README 的「待決定」）。

@@ -112,7 +112,7 @@ machopo 的使用者看到的：串流網站播得了，換畫質時不中斷，
 - **`media`**：同一份資料整份給、切成每個位元組給、隨機切，結果都一樣；和現有的 `Demuxer` 拆同一個檔案比。coded frame 的規則每一條一個測試：重疊、缺口、`sequence`、append window、`remove`、丟哪些。隨機的操作順序，和一個簡單但慢的對照版比結果。
 - **播放**：假的輸出和手動的時鐘，看斷料、補上、拖到還沒有的地方、換大小、換取樣率。
 - **WPT**：`media-source/` 的 74 個檔案（worker 的 6 個除外），用 MP4 和 WebM 的版本。
-- **真的播放器**：固定版本的 hls.js、dash.js、Shaka Player、video.js 播 `ffmpeg` 做的 HLS 和 DASH。要不要放進 repo 成為情境，第 3 段定。
+- **真的播放器**：固定版本的 hls.js、dash.js、Shaka Player、video.js 播 `ffmpeg` 做的 HLS 和 DASH，手動跑的一個指令（「已決定的事項」第 8 條）。
 - **手動**：YouTube、各播放器的示範頁，三個平台各一次。
 
 ### 分階段
@@ -187,6 +187,11 @@ machopo 的使用者看到的：串流網站播得了，換畫質時不中斷，
    - 自動選哪一條照三家：每條軌只選一次（Firefox 是每個元素一次），`chapters` 的也是 `showing`（規範是 `hidden`）。一律在 task 裡選（Firefox 也是）；規範和 Chromium 在 parser 做完 `<video>` 時當場選，差別是緊接在 `</video>` 後面的 script 看到的還是 `disabled`。結果一樣：沒有使用者的偏好時，一律是樹的順序的第一條 `default`。
    - 不選在這一份做完整的字幕（Chromium、Firefox、WebKit、Servo 都有）：Chromium 光這一塊約 35 萬位元組，相關的 WPT 四百多份，會把這一份拖很久。
    - 不選不處理：上面兩個繼續播不出來。
+8. **真的播放器不放進 repo，寫成一個手動跑的指令**：`python3 scripts/test.py players` 下載固定版本的四個播放器（核對 SHA-256），用 `ffmpeg` 做影片，自動播放、換畫質、跳、播完；`--browser chrome` 在 Chrome 上跑同樣的當參考。
+   - 為什麼：播放器的版本是固定的，只有我們改到播放的程式才會壞，那時再跑就夠了。四個都測得到，repo 和 CI 都不變大；Windows 和 macOS 最後驗證時也跑同一個指令。
+   - 不選只把 hls.js 放進 repo、每天在 CI 跑：3a 找到的三個問題出在 dash.js 和 videojs.org，hls.js 一個都沒碰到。
+   - 不選四個都放進 repo：約 3 MB 別人的程式，要管授權和更新，CI 變慢。
+   - 不選都不做：下次改到這裡時要重新寫一遍。
 
 ## 待決定
 
@@ -194,7 +199,7 @@ machopo 的使用者看到的：串流網站播得了，換畫質時不中斷，
 
 第 3 段：
 
-- 真的播放器要不要放進 repo 當情境，放哪幾個（hls.js 一個，其他的手動）。
+- 影片沒寫色彩時怎麼猜：現在和檔案一樣看高度，不到 720 當成 BT.601；Chromium 在 MSE 一律當成 BT.709。
 
 ## 之後的可能
 

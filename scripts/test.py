@@ -33,6 +33,8 @@
     python scripts/test.py boundary [SCENARIO ...] [--browser chrome] [--explore N]
                                        # what pages do to the browser through their renderers:
                                        # tests/boundary/'s scenarios against what each is expected to end with
+    python scripts/test.py players [CASE ...] [--browser chrome]
+                                       # hls.js, dash.js, Shaka Player and video.js over HLS and DASH
 
 `matrix` and `fuzz` link the debug V8 (V8's `DCHECK`s), in a target directory
 of their own; `scenarios --window` needs a display and a GPU. `scenarios` is a
@@ -2103,6 +2105,33 @@ def cmd_boundary(args: argparse.Namespace) -> int:
     return boundary.main(args.scenarios, args.browser, not args.no_build, args.explore)
 
 
+def cmd_players(args: argparse.Namespace) -> int:
+    """Real players over real streams: hls.js, dash.js, Shaka Player and
+    video.js, each playing HLS or DASH in a machopo of its own. Each stream is
+    started, shown in its smallest and its largest pictures, sought in, paused,
+    played to its end and again; a live one is played on, from its oldest and
+    from its edge. A line says how each case went.
+
+    The players are downloaded the first time, of fixed versions
+    (`scripts/players/players.py`), and `ffmpeg` makes the streams, so it must
+    be in PATH, with H.264, AAC, VP9 (libvpx) and Opus (libopus) encoders. Both
+    are kept in target/players/, with what each case said, its last picture and
+    the browser's output.
+
+    Not in CI: run it after a change to Media Source Extensions, to `<video>`'s
+    playback or to its decoders. With `--browser chrome`, Chrome for Testing
+    (the version `bench.py` pins) runs them as a reference. The CPU decodes, as
+    in every test: a GPU's driver that fails may leave the computer without
+    video until it starts again. With `--gpu-decode` the GPU may, one case at a
+    time, and each line says whether machopo's did.
+
+    Non-zero if a case fails."""
+    sys.path.insert(0, str(ROOT / "scripts" / "players"))
+    import players
+
+    return players.main(args.cases, args.browser, args.profile, not args.no_build, args.jobs, args.gpu_decode)
+
+
 def cmd_cdp(args: argparse.Namespace) -> int:
     """Sends the same DevTools commands to machopo and to Chrome for Testing
     (the version `bench.py` pins, downloaded the first time), on the same
@@ -2446,6 +2475,20 @@ def main() -> int:
                           help="run N new seeds of the random actions instead, each expected to pass or to fail "
                                "as the suite's seeds are expected to")
     gpu_process_argument(boundary)
+
+    players = command("players", cmd_players, "hls.js, dash.js, Shaka Player and video.js over HLS and DASH")
+    players.add_argument("cases", nargs="*", metavar="CASE",
+                         help="run only the cases whose names contain one of these (default: all)")
+    players.add_argument("--browser", choices=["machopo", "chrome"], default="machopo",
+                         help="the browser to run them in (default: machopo; chrome is a reference)")
+    players.add_argument("--profile", default="dev", metavar="NAME",
+                         help="the cargo profile to build machopo with (default: dev)")
+    players.add_argument("--no-build", action="store_true",
+                         help="run the machopo already in the profile's target directory, without cargo")
+    players.add_argument("--jobs", type=int, metavar="N",
+                         help="cases at a time (default: one for every two CPUs, and one with --gpu-decode)")
+    players.add_argument("--gpu-decode", action="store_true",
+                         help="let the GPU decode, and say of each case whether machopo's did")
 
     cdp = command("cdp", cmd_cdp, "machopo's answers to DevTools' domains against Chrome's")
     cdp.add_argument("cases", nargs="*", metavar="CASE", help="run only these cases (default: all)")

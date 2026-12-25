@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>A player</title>
+<!-- One player over one stream (`?player=hls&stream=hls-ts/master.m3u8`), driven by players.py through what is on `window`. -->
+<style>
+  body { margin: 0; background: #fff; }
+  #box, video { width: 640px; height: 360px; }
+</style>
+<div id="box"><video id="video" muted playsinline></video></div>
+<script>
+const query = new URLSearchParams(location.search);
+const stream = query.get('stream');
+let video = document.getElementById('video');
+
+// What happened, for whoever reads why a case failed.
+const log = [];
+const say = (...what) => log.push([(performance.now() / 1000).toFixed(2), ...what].join(' '));
+const why = error => String(error && (error.stack || error.message) || error);
+addEventListener('error', event => say('error', event.message, `${event.filename}:${event.lineno}`));
+addEventListener('unhandledrejection', event => say('unhandledrejection', why(event.reason)));
+for (const level of ['error', 'warn']) {
+  const real = console[level];
+  console[level] = (...what) => { say(`console.${level}`, ...what.map(why)); real.apply(console, what); };
+}
+const watch = () => {
+  for (const type of ['loadedmetadata', 'canplay', 'canplaythrough', 'playing', 'waiting', 'stalled', 'seeking', 'seeked',
+                      'pause', 'ended', 'emptied', 'durationchange', 'resize', 'error'])
+    video.addEventListener(type, () =>
+      say(type, video.currentTime.toFixed(2), type === 'error' ? `${video.error.code} ${video.error.message}` : ''));
+};
+
+const script = src => new Promise((resolve, reject) => {
+  const element = document.createElement('script');
+  element.src = `lib/${src}`;
+  element.onload = resolve;
+  element.onerror = () => reject(new Error(`no ${src}`));
+  document.head.append(element);
+});
+const sheet = href => {
+  const element = document.createElement('link');
+  element.rel = 'stylesheet';
+  element.href = `lib/${href}`;
+  document.head.append(element);
+};
+
+// Each sets itself up to play `stream`, and says how it is told which of the
+// stream's pictures to show, by their width, in place of choosing by itself.
+const players = {
+  async hls() {
+    await script('hls.min.js');
+    const hls = new Hls();
+    hls.on(Hls.Events.ERROR, (_, data) => say('hls.js', data.type, data.details, data.fatal ? 'fatal' : '', why(data.error)));
+    hls.on(Hls.Events.MANIFEST_PARSED, () => video.play());
+    hls.loadSource(stream);
+    hls.attachMedia(video);
+    return width => { hls.currentLevel = hls.levels.findIndex(level => level.width === width); };
+  },
+  async dash() {
+    await script('dash.all.min.js');
+    const dash = dashjs.MediaPlayer().create();
+    dash.on('error', event => say('dash.js', event.error.code, event.error.message));
+    dash.initialize(video, stream, true);
+    return width => {
+      dash.updateSettings({ streaming: { abr: { autoSwitchBitrate: { video: false } } } });
+      const all = dash.getRepresentationsByType('video');
+      dash.setRepresentationForTypeByIndex('video', all.findIndex(one => one.width === width), true);
+    };
+  },
+  async shaka(ui) {
+    if (ui) sheet('controls.css');
+    await script(ui ? 'shaka-player.ui.js' : 'shaka-player.compiled.js');
+    shaka.polyfill.installAll();
+    if (!shaka.Player.isBrowserSupported()) throw new Error('Shaka Player says the browser is not supported');
+    const player = new shaka.Player();
+    player.addEventListener('error', event => say('Shaka Player', event.detail.code, JSON.stringify(event.detail.data)));
+    await player.attach(video);
+    if (ui) new shaka.ui.Overlay(player, document.getElementById('box'), video);
+    await player.load(stream);
+    video.play();
+    return width => {
+      player.configure({ abr: { enabled: false } });
+      player.selectVariantTrack(player.getVariantTracks().find(track => track.width === width), true);
+    };
+  },
+  'shaka-ui': () => players.shaka(true),
+  async videojs() {
+    sheet('video-js.min.css');
+    await script('video.min.js');
+    // It shows other pictures only past what it has already, up to 30 s of
+    // these: with so little, they come in time.
+    videojs.Vhs.GOAL_BUFFER_LENGTH = 4;
+    video.className = 'video-js';
+    video.controls = true;
+    const player = videojs(video, { html5: { vhs: { overrideNative: true } } });
+    player.on('error', () => say('video.js', player.error().code, player.error().message));
+    await new Promise(resolve => player.ready(resolve));
+    // It may have put another element there.
+    video = player.el().querySelector('video');
+    const type = stream.endsWith('.mpd') ? 'application/dash+xml' : 'application/x-mpegURL';
+    player.src({ src: new URL(stream, location).href, type });
+    player.play();
+    return width => player.tech(true).vhs.representations().forEach(one => one.enabled(one.width === width));
+  },
+};
+
+const ranges = all => Array.from({ length: all.length }, (_, i) => `${all.start(i).toFixed(2)}-${all.end(i).toFixed(2)}`).join(' ');
+
+// What the element says of itself.
+window.state = () => ({
+  time: +video.currentTime.toFixed(2), duration: String(video.duration), readyState: video.readyState,
+  paused: video.paused, seeking: video.seeking, ended: video.ended, size: `${video.videoWidth}x${video.videoHeight}`,
+  buffered: ranges(video.buffered), seekable: ranges(video.seekable), error: video.error && video.error.message,
+  dropped: video.getVideoPlaybackQuality().droppedVideoFrames,
+});
+
+// Whether what it shows is a picture of the stream's: they are of many
+// colors, and one that didn't decode is of one.
+window.pictured = () => {
+  const canvas = new OffscreenCanvas(64, 36);
+  const context = canvas.getContext('2d');
+  context.drawImage(video, 0, 0, 64, 36);
+  const { data } = context.getImageData(0, 0, 64, 36);
+  const colors = new Set();
+  for (let i = 0; i < data.length; i += 4) colors.add((data[i] >> 5) << 6 | (data[i + 1] >> 5) << 3 | data[i + 2] >> 5);
+  return colors.size > 16;
+};
+
+watch();
+players[query.get('player')]().then(choose => { window.choose = choose; }, error => say('setup', why(error)));
+</script>

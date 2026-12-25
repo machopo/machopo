@@ -678,19 +678,21 @@ class MachopoPipe(CdpPipe):
     """`machopo --remote-debugging-pipe --headless`, through its pipe (as
     Chrome's: `start_with_pipe`); an `--against` version from before that,
     `machopo --automation-pipe`, through its standard input and output
-    (`WITH_STDIO_PIPE`). Run by `wrapper` (a sampler), if any, which passes
-    the pipe through. Its standard output and error go to `log`."""
+    (`WITH_STDIO_PIPE`). Run with `arguments`, more of machopo's, and by
+    `wrapper` (a sampler), if any, which passes the pipe through. Its
+    standard output and error go to `log`."""
 
     name = "machopo"
 
-    def __init__(self, binary: Path, log, env: dict | None = None, wrapper: list[str] | None = None) -> None:
+    def __init__(self, binary: Path, log, env: dict | None = None, wrapper: list[str] | None = None,
+                 arguments: tuple[str, ...] = ()) -> None:
         env = {**os.environ, **(env or {})}
         sampled = sampled_switches(binary) if wrapper else []
         if binary in WITH_STDIO_PIPE:
             with browser_affinity():
                 process = subprocess.Popen(
                     on_browser_cpus([*(wrapper or []), str(binary), "--automation-pipe", *machopo_switches(binary),
-                                     *sampled]),
+                                     *sampled, *arguments]),
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=log,
@@ -700,7 +702,7 @@ class MachopoPipe(CdpPipe):
             return
         process, to_browser, from_browser = start_with_pipe(
             [*(wrapper or []), str(binary), "--remote-debugging-pipe", "--headless", *machopo_switches(binary),
-             *sampled],
+             *sampled, *arguments],
             stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=log,
