@@ -254,6 +254,7 @@ mod tests {
                     skip_start: 0,
                     skip_end: 0,
                     is_key: frame.ends_with('K') || kind == TrackKind::Sound,
+                    is_len_guessed: false,
                 }
             })
             .collect()

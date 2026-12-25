@@ -11,7 +11,7 @@ use crate::mp4_box::BoxHeader;
 use crate::mp4_samples::{Defaults, Fragment, Sample};
 use crate::mp4_track::{Description, InFragments, Movie, Track};
 use crate::packet_times::MICROSECONDS;
-use crate::stream_parser::{ByteQueue, CodedFrame, InitSegment, Parsed, TrackKind};
+use crate::stream_parser::{ByteQueue, CodedFrame, InitSegment, Parsed, StreamParser, TrackKind};
 use crate::video::{VideoCodec, VideoConfig};
 use crate::{Error, aac, h264};
 
@@ -66,27 +66,55 @@ impl Mp4StreamParser {
         }
     }
 
-    pub(crate) fn push(&mut self, data: Vec<u8>) {
+    /// The box at `next_box`, and where it ends; none until enough of it has come.
+    fn header(&self) -> Result<Option<(BoxHeader, u64)>, Error> {
+        let data = self.pushed.rest(self.next_box);
+        let mut fields = Fields(data);
+        let (Some(len), Some(kind)) = (fields.u32(), fields.array()) else {
+            return Ok(None);
+        };
+        if !OF_ITS_OWN.contains(&&kind) {
+            return Err(Error::Malformed);
+        }
+        let header = BoxHeader::parse(data, self.next_box);
+        if header.is_none() && len == 1 && data.len() < BoxHeader::LEN {
+            return Ok(None);
+        }
+        // One that goes on to the end of the file has none here.
+        let header = header.and_then(|header| Some((header, header.end?)));
+        header.map(Some).ok_or(Error::Malformed)
+    }
+
+    /// Goes over the boxes until `next_box` is at `place` or after it; not if they
+    /// haven't come that far.
+    fn walk_to(&mut self, place: u64) -> Result<bool, Error> {
+        while self.next_box < place {
+            let Some((_, end)) = self.header()? else {
+                return Ok(false);
+            };
+            self.next_box = end;
+        }
+        Ok(true)
+    }
+}
+
+impl StreamParser for Mp4StreamParser {
+    fn push(&mut self, data: Vec<u8>) {
         self.pushed.push(data);
     }
 
-    /// What was pushed and didn't come out is forgotten, but for what the tracks
-    /// are: what is pushed next starts with a box.
-    pub(crate) fn reset(&mut self) {
+    fn reset(&mut self) {
         self.pushed = ByteQueue::default();
         self.next_box = 0;
         self.samples = Vec::new().into_iter();
         self.in_segment = false;
     }
 
-    /// It is in the middle of what MSE calls a "media segment".
-    pub(crate) fn is_in_segment(&self) -> bool {
+    fn is_in_segment(&self) -> bool {
         self.in_segment
     }
 
-    /// The next of what was pushed; none until there is more. After an error there
-    /// is nothing more.
-    pub(crate) fn next(&mut self) -> Result<Option<Parsed>, Error> {
+    fn next(&mut self) -> Result<Option<Parsed>, Error> {
         loop {
             if let Some((kind, sample)) = self.samples.as_slice().first().copied() {
                 let end = sample.byte.saturating_add(sample.size.into());
@@ -137,37 +165,6 @@ impl Mp4StreamParser {
             self.next_box = end;
             self.pushed.skip_to(end);
         }
-    }
-
-    /// The box at `next_box`, and where it ends; none until enough of it has come.
-    fn header(&self) -> Result<Option<(BoxHeader, u64)>, Error> {
-        let data = self.pushed.rest(self.next_box);
-        let mut fields = Fields(data);
-        let (Some(len), Some(kind)) = (fields.u32(), fields.array()) else {
-            return Ok(None);
-        };
-        if !OF_ITS_OWN.contains(&&kind) {
-            return Err(Error::Malformed);
-        }
-        let header = BoxHeader::parse(data, self.next_box);
-        if header.is_none() && len == 1 && data.len() < BoxHeader::LEN {
-            return Ok(None);
-        }
-        // One that goes on to the end of the file has none here.
-        let header = header.and_then(|header| Some((header, header.end?)));
-        header.map(Some).ok_or(Error::Malformed)
-    }
-
-    /// Goes over the boxes until `next_box` is at `place` or after it; not if they
-    /// haven't come that far.
-    fn walk_to(&mut self, place: u64) -> Result<bool, Error> {
-        while self.next_box < place {
-            let Some((_, end)) = self.header()? else {
-                return Ok(false);
-            };
-            self.next_box = end;
-        }
-        Ok(true)
     }
 }
 
@@ -246,6 +243,7 @@ impl Fragmented {
             skip_start: 0,
             skip_end: 0,
             is_key,
+            is_len_guessed: false,
         })
     }
 }
@@ -290,7 +288,7 @@ fn audio_config(description: &Description, has_sbr: bool) -> Option<AudioConfig>
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::ops::Range;
     use std::path::Path;
     use std::sync::Arc;
@@ -302,12 +300,12 @@ mod tests {
     const BOTH: &str = "pictures-fragments.mp4";
     const SOUND: &str = "chirp-fragments.m4a";
 
-    fn file(name: &str) -> Vec<u8> {
+    pub(crate) fn file(name: &str) -> Vec<u8> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
         std::fs::read(path.join(name)).unwrap()
     }
 
-    struct Whole(Vec<u8>);
+    pub(crate) struct Whole(pub(crate) Vec<u8>);
 
     impl DataSource for Whole {
         fn read(&self, position: u64, buffer: &mut [u8]) -> Result<usize, ReadError> {
@@ -336,8 +334,8 @@ mod tests {
 
     /// What `parser` makes of `data`, pushed so many bytes at a time: each with how
     /// many were there by then, and what is wrong if anything is.
-    fn push(
-        parser: &mut Mp4StreamParser,
+    pub(crate) fn push(
+        parser: &mut dyn StreamParser,
         data: &[u8],
         piece: usize,
     ) -> (Vec<(Parsed, usize)>, Option<Error>) {
@@ -357,7 +355,7 @@ mod tests {
     }
 
     /// As many bytes as end in the middle of anything, and all at once.
-    const PIECES: [usize; 6] = [1, 2, 7, 100, 1_000, usize::MAX];
+    pub(crate) const PIECES: [usize; 6] = [1, 2, 7, 100, 1_000, usize::MAX];
 
     /// The same, without how many there were, which it doesn't matter for.
     fn parsed(data: &[u8]) -> (Vec<Parsed>, Option<Error>) {
@@ -479,6 +477,7 @@ mod tests {
                             skip_start: 0,
                             skip_end: 0,
                             is_key: true,
+                            is_len_guessed: false,
                         };
                         assert!(frame == expected, "{name}, sound {sounds}");
                         sounds += 1;
@@ -493,6 +492,7 @@ mod tests {
                             skip_start: 0,
                             skip_end: 0,
                             is_key: packet.is_key,
+                            is_len_guessed: false,
                         };
                         assert!(frame == expected, "{name}, picture {pictures}");
                         pictures += 1;

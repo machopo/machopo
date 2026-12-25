@@ -8,40 +8,36 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use base::numerics::clamp_round;
 use media_base::vp9::FrameHeader;
-use protocol::audio::MAX_CHANNELS;
 
 use crate::audio::{AudioPacket, AudioTrack};
 use crate::bytes::Bytes;
 use crate::demuxer::{Demuxer, Packet, Sought, Tracks};
-use crate::ebml::{Element, Number, elements, find, float, unsigned};
+use crate::ebml::{Element, Number, elements, find, unsigned};
 use crate::fields::Fields;
 use crate::packet_times::{PacketTimes, last_while, scale, time_of};
 use crate::places::{Place, Places};
 use crate::video::{VideoConfig, VideoPacket};
 use crate::vorbis::{Vorbis, laced};
 use crate::vp9;
-use crate::webm_track::{NANOSECONDS, PictureTrack, SoundTrack, has_pictures};
+use crate::webm_track::{NANOSECONDS, PictureTrack, SegmentInfo, SoundTrack, has_pictures};
 use crate::{Error, Jumps, ReadError, opus};
 
-const SEGMENT: u32 = 0x1853_8067;
-const SEEK_HEAD: u32 = 0x114d_9b74;
+pub(crate) const SEGMENT: u32 = 0x1853_8067;
+pub(crate) const SEEK_HEAD: u32 = 0x114d_9b74;
 const SEEK: u32 = 0x4dbb;
 const SEEK_ID: u32 = 0x53ab;
 const SEEK_POSITION: u32 = 0x53ac;
-const INFO: u32 = 0x1549_a966;
-const TIMESTAMP_SCALE: u32 = 0x2a_d7b1;
-const DURATION: u32 = 0x4489;
-const TRACKS: u32 = 0x1654_ae6b;
-const CLUSTER: u32 = 0x1f43_b675;
-const TIMESTAMP: u32 = 0xe7;
-const SIMPLE_BLOCK: u32 = 0xa3;
-const BLOCK_GROUP: u32 = 0xa0;
-const BLOCK: u32 = 0xa1;
-const BLOCK_DURATION: u32 = 0x9b;
-const DISCARD_PADDING: u32 = 0x75a2;
-const CUES: u32 = 0x1c53_bb6b;
+pub(crate) const INFO: u32 = 0x1549_a966;
+pub(crate) const TRACKS: u32 = 0x1654_ae6b;
+pub(crate) const CLUSTER: u32 = 0x1f43_b675;
+pub(crate) const TIMESTAMP: u32 = 0xe7;
+pub(crate) const SIMPLE_BLOCK: u32 = 0xa3;
+pub(crate) const BLOCK_GROUP: u32 = 0xa0;
+pub(crate) const BLOCK: u32 = 0xa1;
+pub(crate) const BLOCK_DURATION: u32 = 0x9b;
+pub(crate) const DISCARD_PADDING: u32 = 0x75a2;
+pub(crate) const CUES: u32 = 0x1c53_bb6b;
 const CUE_POINT: u32 = 0xbb;
 const CUE_TIME: u32 = 0xb3;
 const CUE_TRACK_POSITIONS: u32 = 0xb7;
@@ -506,18 +502,13 @@ impl Blocks {
         let segment = segment.ok_or(Error::NotSupported)?.body;
 
         let (mut sound, mut pictures) = (None, None);
-        let (mut duration, mut tick) = (None, 1_000_000);
+        let mut info = SegmentInfo::read(&[]);
         let (mut cues, mut index) = (None, Vec::new());
         let mut position = segment;
         while let Some(element) = Element::at(&mut bytes, position).map_err(Error::Read)? {
             match element.id {
                 CLUSTER => break,
-                INFO => {
-                    let info = element.read(&mut bytes)?;
-                    let said = find(&info, TIMESTAMP_SCALE).and_then(unsigned);
-                    tick = said.filter(|said| *said > 0).unwrap_or(tick);
-                    duration = find(&info, DURATION).and_then(float);
-                }
+                INFO => info = SegmentInfo::read(&element.read(&mut bytes)?),
                 TRACKS => {
                     let entries = element.read(&mut bytes)?;
                     if tracks == Tracks::SoundAndPictures && has_pictures(&entries) {
@@ -526,11 +517,7 @@ impl Blocks {
                             return Err(Error::NotSupported);
                         }
                     }
-                    let is_one = |track: &SoundTrack| {
-                        let config = &track.config;
-                        config.sample_rate != 0 && (1..=MAX_CHANNELS).contains(&config.channels)
-                    };
-                    sound = SoundTrack::read(&entries).filter(is_one);
+                    sound = SoundTrack::read(&entries);
                 }
                 SEEK_HEAD => {
                     let place = place_of_cues(&element.read(&mut bytes)?);
@@ -553,7 +540,7 @@ impl Blocks {
             bytes,
             sound: sound.as_ref().map(|track| track.number),
             pictures: pictures.as_ref().map(|track| track.number),
-            tick,
+            tick: info.tick,
             segment,
             cues,
             places: Places::new(first),
@@ -567,14 +554,10 @@ impl Blocks {
             key_from: Some(0),
         };
         blocks.index(&index);
-        let duration = duration
-            .map(|duration| duration * tick as f64)
-            .filter(|duration| *duration > 0.0)
-            .map(clamp_round);
         let info = Info {
             sound,
             pictures,
-            duration,
+            duration: info.duration,
         };
         Ok((blocks, info))
     }
@@ -773,7 +756,7 @@ impl Blocks {
 
     /// Takes the block of a group, which may say more of it.
     fn group(&mut self, group: Element) -> Result<(), ReadError> {
-        let (mut block, mut duration, mut discarded) = (None, None, 0);
+        let (mut block, mut duration, mut left_out) = (None, None, 0);
         let mut position = group.body;
         while group.end.is_some_and(|end| position < end) {
             let Some(element) = Element::at(&mut self.bytes, position)? else {
@@ -788,17 +771,12 @@ impl Blocks {
                     let ticks = unsigned(&self.number(element)?);
                     duration = ticks.map(|ticks| ticks.saturating_mul(self.tick));
                 }
-                DISCARD_PADDING => {
-                    let data = self.number(element)?;
-                    // Below 0 it would be of the start.
-                    let below = data.first().is_some_and(|byte| byte & 0x80 != 0);
-                    discarded = unsigned(&data).filter(|_| !below).unwrap_or(0);
-                }
+                DISCARD_PADDING => left_out = discarded(&self.number(element)?),
                 _ => {}
             }
             position = end;
         }
-        block.map_or(Ok(()), |block| self.block(block, duration, discarded))
+        block.map_or(Ok(()), |block| self.block(block, duration, left_out))
     }
 
     /// Takes the packets that `block` has, if they are of a track that is played.
@@ -865,6 +843,13 @@ impl Blocks {
         }
         Ok(())
     }
+}
+
+/// How many nanoseconds of the end of a block aren't played, by its `DiscardPadding`.
+pub(crate) fn discarded(padding: &[u8]) -> u64 {
+    // Below 0 it would be of the start.
+    let below = padding.first().is_some_and(|byte| byte & 0x80 != 0);
+    unsigned(padding).filter(|_| !below).unwrap_or(0)
 }
 
 /// Where the `Cues` are, by a `SeekHead`.

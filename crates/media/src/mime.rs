@@ -134,6 +134,8 @@ pub(crate) struct Pushed {
     video: Vec<VideoCodec>,
     /// AAC that has an upper half, though the file may not say so.
     pub(crate) has_sbr: bool,
+    /// It comes in WebM, not in MP4.
+    pub(crate) is_webm: bool,
 }
 
 impl Pushed {
@@ -146,6 +148,7 @@ impl Pushed {
             audio: audio.iter().map(|config| config.codec).collect(),
             video: video.iter().map(|config| config.codec).collect(),
             has_sbr: false,
+            is_webm: false,
         }
     }
 
@@ -164,7 +167,8 @@ fn is_one_of<T: PartialEq>(one: Option<T>, all: &[T]) -> bool {
 
 /// See [`can_be_pushed`].
 pub(crate) fn pushed(essence: &str, codecs: &str) -> Option<Pushed> {
-    let is_one = matches!(essence, "audio/mp4" | "video/mp4");
+    let is_webm = matches!(essence, "audio/webm" | "video/webm");
+    let is_one = is_webm || matches!(essence, "audio/mp4" | "video/mp4");
     let is_said = !codecs.trim_ascii().is_empty();
     if !is_one || !is_said || can_play_type(essence, codecs) == CanPlay::No {
         return None;
@@ -173,6 +177,7 @@ pub(crate) fn pushed(essence: &str, codecs: &str) -> Option<Pushed> {
         audio: Vec::new(),
         video: Vec::new(),
         has_sbr: false,
+        is_webm,
     };
     for codec in codecs.split(',').map(str::trim_ascii) {
         match codec {
@@ -181,6 +186,8 @@ pub(crate) fn pushed(essence: &str, codecs: &str) -> Option<Pushed> {
             "mp3" | "mp4a.69" | "mp4a.6B" => pushed.audio.push(AudioCodec::Mp3),
             "opus" | "Opus" => pushed.audio.push(AudioCodec::Opus),
             "flac" | "fLaC" => pushed.audio.push(AudioCodec::Flac),
+            "vorbis" => pushed.audio.push(AudioCodec::Vorbis),
+            "vp9" | "vp9.0" => pushed.video.push(VideoCodec::Vp9),
             _ if codec.starts_with("mp4a.") => {
                 pushed.audio.push(AudioCodec::Aac);
                 let has_sbr = matches!(codec, "mp4a.40.5" | "mp4a.40.05" | "mp4a.40.29");
@@ -346,7 +353,16 @@ mod tests {
             ("audio/x-m4a", "mp4a.40.2", false),
             ("audio/mpeg", "mp3", false),
             ("audio/wav", "1", false),
-            ("video/webm", "vp09.00.10.08", false),
+            ("video/webm", "vp09.00.10.08", true),
+            ("video/webm", "vp9, opus", true),
+            ("video/webm", "vorbis", true),
+            ("audio/webm", "opus", true),
+            ("audio/webm", "vp9", false),
+            ("audio/webm", "", false),
+            ("video/webm", "", false),
+            ("video/webm", "vp8, vorbis", false),
+            ("video/webm", "avc1.4d001e", false),
+            ("video/x-matroska", "vp9", false),
         ] {
             let what = format!("{essence}, {codecs}");
             assert_eq!(can_be_pushed(essence, codecs), expected, "{what}");
@@ -355,10 +371,11 @@ mod tests {
 
     #[test]
     fn what_a_page_says_that_it_gives() {
-        use AudioCodec::{Aac, Flac, Mp3, Opus};
+        use AudioCodec::{Aac, Flac, Mp3, Opus, Vorbis};
         use VideoCodec::{H264, Vp9};
-        let of = |codecs| {
-            let pushed = pushed("video/mp4", codecs).unwrap();
+        let of = |essence, codecs| {
+            let pushed = pushed(essence, codecs).unwrap();
+            assert_eq!(pushed.is_webm, essence.ends_with("webm"), "{essence}");
             (pushed.audio, pushed.video, pushed.has_sbr)
         };
         for (codecs, audio, video, has_sbr) in [
@@ -376,7 +393,17 @@ mod tests {
             ("avc3.42001e, flac", vec![Flac], vec![H264], false),
             ("vp09.00.10.08, avc1.42001e", vec![], vec![Vp9, H264], false),
         ] {
-            assert_eq!(of(codecs), (audio, video, has_sbr), "{codecs}");
+            let found = of("video/mp4", codecs);
+            assert_eq!(found, (audio, video, has_sbr), "{codecs}");
         }
+        for (codecs, audio, video) in [
+            ("vp9,opus", vec![Opus], vec![Vp9]),
+            ("vorbis, vp9.0", vec![Vorbis], vec![Vp9]),
+            ("vp09.00.10.08", vec![], vec![Vp9]),
+        ] {
+            assert_eq!(of("video/webm", codecs), (audio, video, false), "{codecs}");
+        }
+        assert_eq!(of("audio/webm", "opus"), (vec![Opus], vec![], false));
+        assert_eq!(of("audio/mp4", "opus"), (vec![Opus], vec![], false));
     }
 }

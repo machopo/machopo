@@ -69,7 +69,7 @@ player.loaded();
 chunks.reopen();                                           // 又有了；接著給，再說一次 `loaded`
 ```
 
-網頁那一邊（`MediaSource`、事件、`readyState`）不在這裡，這裡是資料：拆開（`mp4_stream_parser`）、算時間（`frame_processor`）、一條軌一份地排好（`source_buffer_stream`），`TrackReader` 像讀檔案一樣讀它。
+網頁那一邊（`MediaSource`、事件、`readyState`）不在這裡，這裡是資料：拆開（`StreamParser`：`mp4_stream_parser`、`webm_stream_parser`）、算時間（`frame_processor`）、一條軌一份地排好（`source_buffer_stream`），`TrackReader` 像讀檔案一樣讀它。
 
 - **player 不等它**：讀檔案時 `DataSource::read` 停在那裡等，這裡是「還沒有」（`Read::NotYet`），`Media` thread 就收掉，不佔著。所以有新的東西、說結束了、又打開了、少了一個 `SourceBufferState`，都要叫 `player.loaded()`，不叫就不會接著播。
 - **一把鎖**：頁面的 thread 放進去一張、player 拿走一包，各拿著它幾微秒；拆位元組時不拿著。
@@ -83,6 +83,8 @@ chunks.reopen();                                           // 又有了；接著
 - **player 不說多長**（`PlayerEvent::Duration`，`Metadata` 裡也是 `None`）：那是網頁決定的（`ChunkDemuxer::set_duration`）。循環時也不自己接回開頭（網頁可能把開頭拿掉了），照樣說 `Ended`，由用的人跳回去。
 - **蓋掉正在播的**：從新的那些的下一張 key frame 接，之前播過的只解不顯示。
 - **出錯之後**先 `reset()` 才能再給；那之前拆好的留著。
+- **WebM 的一張多長**，block 不一定說：Opus、Vorbis 看封包，其他的看 `BlockDuration`、軌的 `DefaultDuration`，再不然等同一條軌的下一張來了才知道，所以那一張會晚一點出來。一個 cluster 的最後一張用猜的（`CodedFrame::is_len_guessed`，照之前最長的一張），寧可太長也不要有缺口；因為是猜的，不會蓋掉後面已經有的。
+- **WebM 的時間只要求同一條軌的不往回走**：FFmpeg 做的檔案裡，聲音和影像之間會差 1 ms（Chromium 不收這種，Firefox 收）。
 - **記憶體有上限**：一條軌的影像 150 MiB、聲音 12 MiB（和 Chromium 的桌面版一樣），每一張的時間、大小那些資料也算在裡面。給之前先 `make_room(多少, 現在播到哪裡)`：不夠就先丟播過的，再從最後面往前丟；播放位置到讀到的地方，還有最後給的那一組不丟。這樣還不夠就回答 `false`，網頁要自己 `remove()`。一份都還沒有時，一次給多少都收。一組只有整組丟（少了 key，後面的解不開）。
 
 ## 只拆和解
@@ -191,7 +193,7 @@ decoder.finish();                                          // 沒有下一包了
   - **分段的（fragmented）**：每一段有自己的目錄。走過的、和檔案的 `sidx` 說的位置都記著，跳的時候從最近的一個走過去。`sidx` 說的是影像從哪裡開始，聲音可能在前一段，所以跳過頭時退一段。
   - **分段的檔案多長**：有說（`mehd`、`sidx`）就用它；再來是檔案最後的目錄（`mfra`），從它說的最後一段讀出結尾，它說的位置也記著，跳的時候用。都沒有就照開頭 2 秒的大小推，讀到底才準（影像的第一張比別張大很多，只看第一段會差到十倍）。來源不能跳時不看最後，也只用第一段推，不然要讀兩次。
   - **`mfra` 說的是顯示的時間**，比解碼的晚。段裡有寫自己從什麼時候開始（`tfdt`）的才用它，不然跳過去之後全部的時間都會偏。
-- **WebM 自己拆，分成五個檔案**：`ebml` 是一格一格的結構，`webm_track` 是一條軌怎麼編的，`vorbis` 是每一包 Vorbis 多長，`vp9` 是哪一種 VP9 播得了、一包裡有沒有要顯示的（開頭由 `media_base` 的 `vp9` 讀），`webm_demuxer` 照這些去讀。聲音和影像各用第一條播得了的。
+- **WebM 自己拆，分成六個檔案**：`ebml` 是一格一格的結構，`webm_track` 是一條軌怎麼編的，`vorbis` 是每一包 Vorbis 多長，`vp9` 是哪一種 VP9 播得了、一包裡有沒有要顯示的（開頭由 `media_base` 的 `vp9` 讀），`webm_demuxer` 照這些去讀檔案，`webm_stream_parser` 拆網頁推進來的。聲音和影像各用第一條播得了的。
   - **一格接一格走過去，不管它在哪一層**：cluster 進去看，不要的照長度跳過。邊錄邊寫的檔案（Chrome 的 `MediaRecorder`）不說整個檔案和每個 cluster 多長，這樣走就不用分開處理。
   - **索引（`Cues`）要用時才讀**：它多半在檔案的最後，第一次跳到還不知道的地方才去拿。沒有的話、或要去的地方離走過的不到 1 秒時，從走過的最近一個 cluster 走過去。有影像時，只有聲音的索引不算：它不知道 key frame 在哪裡。
   - **哪幾張是 key frame 看 VP9 自己的開頭**，不看檔案的旗標：有的檔案每一張都說是，或都說不是（FFmpeg 也是看開頭）。是不是 8 位元的 4:2:0 也只有那裡說得準，所以打開時先看第一張。

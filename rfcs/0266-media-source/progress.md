@@ -17,7 +17,7 @@
 | 2a 記憶體的上限：滿了先丟哪些，`QuotaExceededError` | ✅ | 2026-12-26 |
 | 2b 播到一半換設定：影像、聲音 | ✅ | 2026-12-26 |
 | 2c `changeType()` | ✅ | 2026-12-26 |
-| 2d 推進來的 WebM | | |
+| 2d 推進來的 WebM | ✅ | 2026-12-26 |
 | 2e 直播：`setLiveSeekableRange()` | | |
 | 2f WPT、情境、整段的檢查 | | |
 | 3 真的播放器，三個平台的驗證 | | |
@@ -52,6 +52,10 @@
 | | 真的 H.264 和 AAC 中途換大小、張數、位元率 | `python3 scripts/test.py wpt media-source` |
 | 2c | 換了型別就從頭拆，要先說自己有什麼；軌的種類不能變，編碼可以；不能播的型別什麼都不變 | `cargo test -p media --lib of_another_type`；`cargo test -p media --test it of_another_type` |
 | | 丟的錯和順序；結束了的又打開；`mode`、`timestampOffset`、append window 留著 | `cargo test -p dom_js --test it a_buffer_of_another_type`；`python3 scripts/test.py wpt media-source/mediasource-changetype.html media-source/mediasource-changetype-play.html` |
+| 2d | 切成 1、2、7、100、1,000 個位元組或整份給，結果都一樣，也和開檔案的一樣；每一張多長從哪裡知道、不知道時怎麼猜；cluster 沒寫多長的；寫錯的和不支援的當場說，任意弄壞的不會 panic | `cargo test -p media --lib webm_stream_parser` |
+| | 猜的長度不會蓋掉後面已經有的 | `cargo test -p media --lib a_guess_takes_nothing_out` |
+| | 播起來和檔案一樣：每一張、聲音的每一個 sample；Vorbis 在 block 說的時刻聽到；隨機的操作裡 MP4 和 WebM 用 `changeType()` 換來換去 | `cargo test -p media --test it chunks` |
+| | 哪些型別收 | `cargo test -p media --lib mime`；`python3 scripts/test.py wpt media-source` |
 
 ## 做過的檢查
 
@@ -133,3 +137,14 @@
 - WPT：五份 `mediasource-changetype*.html` 都試過，收了兩份，`media-source/` 共 48 份，和預期一樣。`mediasource-changetype.html` 有一個失敗：要 `audio/aac` 或 `audio/mpeg`，Firefox 也沒過。`-play.html` 有一個要兩種以上的型別，等 2d 的 WebM；另外三份考的型別和順序看支援哪些而定，也等 2d 再看要不要收。
 - 不寫 `codecs` 和不叫 `changeType()` 就換編碼都是錯誤，照 Chromium；Firefox 和 Safari 收（wpt.fyi 2026-12-25 的結果：`-play-without-codecs-parameter.html` Chrome 過 2 個、它們全過）。
 - mutation test 16 個。第一輪漏了一個（換型別時沒有從頭來過），補了測試，也替 `renderer` 那一層加了一個；都抓到。
+
+**2d**：
+
+- `cargo test`：`media` 單元 234 個、整合 413 個；`dom` 45、523；`dom_api` 90、320；`dom_js` 11、1,102；`renderer` 460，都過。clippy、`cargo fmt --check` 和八個 `sanity.py` 也過。
+- 對照三家讀到的（`WebMClusterParser`、`WebMDemuxer.cpp` 和 `ContainerParser.cpp`、`SourceBufferParserWebM.cpp`）：
+  - Opus 開頭編碼器要的那一段（`CodecDelay`）：WebKit 把時間往前移，Chromium 和 Firefox 解出來之後剪掉，聽到的一樣。這裡往前移，和開檔案的一樣，0 之前的由 append window 剪掉。
+  - 不知道多長的一張：Chromium 用猜的（cluster 裡最長的，都不知道時聲音 23 ms、影像 63 ms），也標成是猜的，不蓋掉後面的。這裡照做。
+  - Chromium 要求一個 cluster 裡所有軌的時間都不往回走，Firefox 不要求。FFmpeg 做的檔案就不照（例如聲音在 1,961 ms 之後是影像的 1,960 ms），所以這裡只看同一條軌的。
+- WPT `media-source/` 多收四份，共 52 份、360 項，和預期一樣：`invalid-third-block.html`、`mediasource-config-change-webm-a-bitrate.html`（Vorbis）、`mediasource-changetype-play-implicit.html`、`-negative.html`。後兩份失敗的是不寫 `codecs` 的（Chrome 也是），和一個要兩種以上同一種格式的影像。原來標成失敗的 7 個現在過了。
+- 沒收的：其他六份 `config-change-webm-*` 要 VP8；`-play-without-codecs-parameter.html` 9 個裡 8 個是不寫 `codecs` 的；`last-frame-dimensions.html` 時過時不過（8 次過 1 次）：它的圖一張只有 2 微秒，播完的通知可能比最後一張換了尺寸的先到，Chrome 和 Safari 也不過，正常長度的影片碰不到。
+- mutation test 71 個。第一輪漏了三個（往回找同一條軌的上一張時找成第一張、時鐘的單位寫 0、取樣率寫 0），都補了測試，重跑都抓到。

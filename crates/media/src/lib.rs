@@ -83,6 +83,7 @@ mod video_sink;
 mod vorbis;
 mod vp9;
 mod webm_demuxer;
+mod webm_stream_parser;
 mod webm_track;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};

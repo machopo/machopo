@@ -45,10 +45,11 @@ pub(crate) struct Element {
 
 impl Element {
     /// The longest one.
-    const LEN: usize = 12;
+    pub(crate) const LEN: usize = 12;
 
-    /// Of the element that starts at `position`, with `data`.
-    fn parse(data: &[u8], position: u64) -> Option<Self> {
+    /// Of the element that starts at `position`, with `data`; none if that is none, or
+    /// not enough of it.
+    pub(crate) fn parse(data: &[u8], position: u64) -> Option<Self> {
         let mut fields = Fields(data);
         let id = match data.first()?.leading_zeros() {
             0 => u32::from(fields.u8()?),

@@ -477,7 +477,7 @@ fn what_is_seen_is_what_the_file_has() {
     for (name, decoded) in [
         ("pictures.mp4", &decoded),
         ("pictures-fragments.mp4", &decoded),
-        ("pictures.webm", &expected_of_vp9()),
+        ("pictures.webm", &expected_of_vp9()[0]),
     ] {
         // Each one by itself, there and back, from the moment on in which it starts.
         let cinema = Cinema::of_file(name, None, decoded);

@@ -1,11 +1,13 @@
 //! What a WebM file says of its sound and its pictures (Chromium has FFmpeg's
 //! `matroskadec.c`).
 
+use base::numerics::clamp_round;
 use gfx::{Size, VideoRotation};
+use protocol::audio::MAX_CHANNELS;
 use protocol::viz::is_video_size;
 
 use crate::audio::{AudioCodec, AudioConfig};
-use crate::ebml::{elements, find, unsigned};
+use crate::ebml::{elements, find, float, unsigned};
 use crate::packet_times::scale;
 use crate::video::{VideoCodec, VideoConfig, color_space};
 use crate::vorbis::Vorbis;
@@ -13,6 +15,8 @@ use crate::vorbis::Vorbis;
 /// How many parts of a second its times are in.
 pub(crate) const NANOSECONDS: u32 = 1_000_000_000;
 
+const TIMESTAMP_SCALE: u32 = 0x2a_d7b1;
+const DURATION: u32 = 0x4489;
 const TRACK_ENTRY: u32 = 0xae;
 const TRACK_NUMBER: u32 = 0xd7;
 const TRACK_TYPE: u32 = 0x83;
@@ -34,6 +38,29 @@ const RANGE: u32 = 0x55b9;
 /// The types of those that are pictures, and sound.
 const VIDEO: u64 = 1;
 const AUDIO: u64 = 2;
+
+/// What a file says of all its tracks.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SegmentInfo {
+    /// How many nanoseconds a tick of its clock is: not 0.
+    pub(crate) tick: u64,
+    /// When it ends, in nanoseconds, if that is said.
+    pub(crate) duration: Option<u64>,
+}
+
+impl SegmentInfo {
+    /// Of `info`, which is all of its `Info`.
+    pub(crate) fn read(info: &[u8]) -> Self {
+        let tick = find(info, TIMESTAMP_SCALE).and_then(unsigned);
+        let tick = tick.filter(|tick| *tick > 0).unwrap_or(1_000_000);
+        let duration = find(info, DURATION).and_then(float);
+        let duration = duration.map(|duration| duration * tick as f64);
+        Self {
+            tick,
+            duration: duration.filter(|duration| *duration > 0.0).map(clamp_round),
+        }
+    }
+}
 
 /// A file's sound, as its `Tracks` has it.
 #[derive(Debug)]
@@ -72,6 +99,18 @@ fn number_of(entry: &[u8]) -> Option<u64> {
         return None;
     }
     unsigned(find(entry, TRACK_NUMBER)?)
+}
+
+/// The numbers of all the tracks there are, whatever they are.
+pub(crate) fn numbers(tracks: &[u8]) -> impl Iterator<Item = u64> {
+    elements(tracks)
+        .filter(|(id, _)| *id == TRACK_ENTRY)
+        .filter_map(|(_, entry)| find(entry, TRACK_NUMBER).and_then(unsigned))
+}
+
+/// Whether there is something to be heard.
+pub(crate) fn has_sound(tracks: &[u8]) -> bool {
+    entries(tracks, AUDIO).next().is_some()
 }
 
 /// Whether there is something to be seen.
@@ -174,6 +213,11 @@ impl SoundTrack {
         if let Some(delay) = find(entry, CODEC_DELAY).and_then(unsigned) {
             track.delay = Some(scale(delay, track.config.sample_rate, NANOSECONDS));
         }
-        Some(track)
+        let AudioConfig {
+            sample_rate,
+            channels,
+            ..
+        } = track.config;
+        (sample_rate != 0 && (1..=MAX_CHANNELS).contains(&channels)).then_some(track)
     }
 }

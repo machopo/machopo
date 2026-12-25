@@ -1394,8 +1394,8 @@ mimesniff/media/media-sniff.window.js
 media-playback-quality/
 video-rvfc/
 
-# Media Source Extensions, given MP4: what it is opened, given, asked and ended
-# by, and that it plays. Not those of WebM only, of `setLiveSeekableRange()`, of
+# Media Source Extensions, given MP4 or WebM: what it is opened, given, asked and
+# ended by, and that it plays. Not those of VP8, of `setLiveSeekableRange()`, of
 # `audioTracks` and the like, in workers, and those that hear it with an
 # `AudioContext`.
 media-source/SourceBuffer-appendWindowEnd-rounding.html
@@ -1403,6 +1403,7 @@ media-source/SourceBuffer-short-frame-endOfStream.html
 media-source/URL-createObjectURL-null.html
 media-source/URL-createObjectURL-revoke.html
 media-source/URL-createObjectURL.html
+media-source/invalid-third-block.html
 media-source/mediasource-addsourcebuffer.html
 media-source/mediasource-append-buffer.html
 media-source/mediasource-appendbuffer-quota-exceeded.html
@@ -1411,6 +1412,8 @@ media-source/mediasource-appendwindow.html
 media-source/mediasource-attach-stops-delaying-load-event.html
 media-source/mediasource-buffered-seek.html
 media-source/mediasource-buffered.html
+media-source/mediasource-changetype-play-implicit.html
+media-source/mediasource-changetype-play-negative.html
 media-source/mediasource-changetype-play.html
 media-source/mediasource-changetype.html
 media-source/mediasource-closed.html
@@ -1421,6 +1424,7 @@ media-source/mediasource-config-change-mp4-av-video-bitrate.html
 media-source/mediasource-config-change-mp4-v-bitrate.html
 media-source/mediasource-config-change-mp4-v-framerate.html
 media-source/mediasource-config-change-mp4-v-framesize.html
+media-source/mediasource-config-change-webm-a-bitrate.html
 media-source/mediasource-detach.html
 media-source/mediasource-duration-boundaryconditions.html
 media-source/mediasource-duration.html

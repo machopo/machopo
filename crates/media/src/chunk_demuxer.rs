@@ -20,9 +20,10 @@ use crate::mime::{self, Pushed};
 use crate::mp4_stream_parser::Mp4StreamParser;
 use crate::packet_times::{MICROSECONDS, PacketTimes, last_while, scale};
 use crate::source_buffer_stream::{Ahead, ReadFrame, SourceBufferStream};
-use crate::stream_parser::{CodedFrame, InitSegment, Parsed, TrackKind};
+use crate::stream_parser::{CodedFrame, InitSegment, Parsed, StreamParser, TrackKind};
 use crate::track_reader::TrackReader;
 use crate::video::{VideoConfig, VideoPacket};
+use crate::webm_stream_parser::WebmStreamParser;
 
 /// How many bytes are taken apart at once, which is less than a millisecond's work:
 /// a page's thread does it.
@@ -80,7 +81,7 @@ pub struct SourceBufferState {
     chunks: ChunkDemuxer,
     id: u64,
     pushed: Pushed,
-    parser: Mp4StreamParser,
+    parser: Box<dyn StreamParser>,
     processor: FrameProcessor,
     /// As the page set it, whatever became of it in microseconds.
     timestamp_offset: f64,
@@ -284,7 +285,7 @@ impl ChunkDemuxer {
         Ok(SourceBufferState {
             chunks: self.clone(),
             id,
-            parser: Mp4StreamParser::new(pushed.has_sbr),
+            parser: parser_of(&pushed),
             pushed,
             processor: FrameProcessor::new(),
             timestamp_offset: 0.0,
@@ -491,7 +492,7 @@ impl SourceBufferState {
             return false;
         };
         self.reset();
-        self.parser = Mp4StreamParser::new(pushed.has_sbr);
+        self.parser = parser_of(&pushed);
         self.pushed = pushed;
         true
     }
@@ -598,6 +599,15 @@ fn most_of(kind: TrackKind) -> usize {
     match kind {
         TrackKind::Sound => 12 << 20,
         TrackKind::Pictures => 150 << 20,
+    }
+}
+
+/// What takes apart what a page is to give (Chromium's `media::StreamParserFactory`).
+fn parser_of(pushed: &Pushed) -> Box<dyn StreamParser> {
+    if pushed.is_webm {
+        Box::new(WebmStreamParser::new())
+    } else {
+        Box::new(Mp4StreamParser::new(pushed.has_sbr))
     }
 }
 
@@ -919,6 +929,7 @@ pub(crate) mod tests {
                 skip_start: 0,
                 skip_end: 0,
                 is_key: at == 0 || *time < 0 || kind == SOUND,
+                is_len_guessed: false,
             };
             buffer.take(Parsed::Frame(kind, frame)).unwrap();
         }
@@ -1114,6 +1125,7 @@ pub(crate) mod tests {
             skip_start: 0,
             skip_end: 0,
             is_key: false,
+            is_len_guessed: false,
         };
         buffer.take(Parsed::Frame(PICTURES, more)).unwrap();
         assert_eq!(chunks.lock().end(), 50_000);
@@ -1286,6 +1298,7 @@ pub(crate) mod tests {
                     skip_start: 0,
                     skip_end: 0,
                     is_key: true,
+                    is_len_guessed: false,
                 };
                 buffer.take(Parsed::Frame(SOUND, frame)).unwrap();
             }
@@ -1384,6 +1397,7 @@ pub(crate) mod tests {
                 skip_start: 0,
                 skip_end: 0,
                 is_key: true,
+                is_len_guessed: false,
             };
             buffer.take(Parsed::Frame(kind, frame)).unwrap();
         }
@@ -1566,6 +1580,7 @@ pub(crate) mod tests {
             skip_start: 0,
             skip_end: 0,
             is_key: false,
+            is_len_guessed: false,
         };
         buffer.take(Parsed::Frame(PICTURES, frame)).unwrap();
         let hidden = packet(&mut *demuxer);
@@ -1590,6 +1605,7 @@ pub(crate) mod tests {
                 skip_start,
                 skip_end,
                 is_key: true,
+                is_len_guessed: false,
             };
             Parsed::Frame(SOUND, frame)
         };
@@ -2034,6 +2050,7 @@ pub(crate) mod tests {
             skip_start: 0,
             skip_end: 0,
             is_key: true,
+            is_len_guessed: false,
         };
         let mut frames = Frames::default();
         for (kind, dts) in [

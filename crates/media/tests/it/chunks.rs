@@ -14,7 +14,7 @@ use media::{
 };
 use protocol::audio::StopReason;
 
-use crate::files::data;
+use crate::files::{File, data, decode};
 use crate::hardware::{Hardware, Kind};
 use crate::mp3_frames::Random;
 use crate::mp4::{RATE, counting};
@@ -23,7 +23,7 @@ use crate::mp4_pictures::{KIND, Kind as Form, Movie};
 use crate::player::{long_ago, playing};
 use crate::player_video::{Cinema, Device, FRAMES, LONG, Parts, hardware, times};
 use crate::speaker::{Call, Sinks, Speaker, client};
-use crate::video_decoder::{content, expected, pictures};
+use crate::video_decoder::{content, expected, expected_of_vp9, pictures};
 
 /// One of a page's `SourceBuffer`s, and what there is to give it.
 struct Buffer {
@@ -31,14 +31,29 @@ struct Buffer {
     /// What says what the others are of, and those.
     init: Vec<u8>,
     fragments: Vec<Vec<u8>>,
+    /// Of which type they are.
+    types: Types,
     /// The same of another file, if there is one, that a page may go on with.
-    other: Option<(Vec<u8>, Vec<Vec<u8>>)>,
+    other: Option<(Types, Vec<u8>, Vec<Vec<u8>>)>,
 }
 
-/// What a `file` in fragments starts with, and those.
+/// What a page says of a file: its type, and its `codecs`.
+type Types = (&'static str, &'static str);
+
+const OF_MOVIE: Types = ("video/mp4", "avc1.64000c, flac");
+const OF_MP4: Types = ("video/mp4", "avc1.64000c, mp4a.40.2");
+const OF_WEBM: Types = ("video/webm", "vp9, opus");
+
+/// What a `file` in fragments starts with, and those; or its clusters, if it is WebM.
 fn parts(file: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
-    let is_start = |at: &usize| file[*at..].starts_with(b"moof");
-    let mut starts: Vec<_> = (4..file.len()).filter(is_start).map(|at| at - 4).collect();
+    let (name, before) = if file.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        (&[0x1f, 0x43, 0xb6, 0x75], 0)
+    } else {
+        (b"moof", 4)
+    };
+    let is_start = |at: &usize| file[*at..].starts_with(name);
+    let starts = (before..file.len()).filter(is_start);
+    let mut starts: Vec<_> = starts.map(|at| at - before).collect();
     starts.push(file.len());
     let fragments = starts
         .windows(2)
@@ -48,12 +63,13 @@ fn parts(file: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
 
 impl Buffer {
     /// For a `file` in fragments.
-    fn of(chunks: &ChunkDemuxer, (essence, codecs): (&str, &str), file: &[u8]) -> Self {
+    fn of(chunks: &ChunkDemuxer, types: Types, file: &[u8]) -> Self {
         let (init, fragments) = parts(file);
         Self {
-            state: chunks.add(essence, codecs).unwrap(),
+            state: chunks.add(types.0, types.1).unwrap(),
             init,
             fragments,
+            types,
             other: None,
         }
     }
@@ -61,7 +77,7 @@ impl Buffer {
     /// The first one that has both.
     fn of_movie(chunks: &ChunkDemuxer, movie: &Movie, count: usize) -> Self {
         let file = movie.fragments(Form { count, ..KIND });
-        let mut buffer = Self::of(chunks, ("video/mp4", "avc1.64000c, flac"), &file);
+        let mut buffer = Self::of(chunks, OF_MOVIE, &file);
         buffer.init();
         buffer
     }
@@ -77,7 +93,11 @@ impl Buffer {
 
     /// It goes on with the other file, which it says; if there is one.
     fn changes(&mut self) {
-        if let Some((init, fragments)) = &mut self.other {
+        if let Some((types, init, fragments)) = &mut self.other {
+            if *types != self.types {
+                std::mem::swap(types, &mut self.types);
+                assert!(self.state.change_type(self.types.0, self.types.1));
+            }
             std::mem::swap(init, &mut self.init);
             std::mem::swap(fragments, &mut self.fragments);
             self.init();
@@ -429,7 +449,8 @@ fn changing(
     let chunks = ChunkDemuxer::new();
     let mut buffer = Buffer::of_movie(&chunks, &movie, 9);
     let other = movie.said_otherwise(LARGE).fragments(KIND);
-    buffer.other = Some(parts(&other));
+    let (init, fragments) = parts(&other);
+    buffer.other = Some((OF_MOVIE, init, fragments));
     let cinema = cinema_of(&chunks, count, hardware);
     for at in 0..until / 9 {
         if at > 0 && at % 2 == 0 {
@@ -535,8 +556,7 @@ fn it_may_be_said_to_be_of_another_type() {
     let part = buffer.fragments[1][..len - 9].to_vec();
     buffer.push(part);
     assert!(buffer.state.is_in_segment());
-    let types = ("video/mp4", "avc1.64000c, flac");
-    assert!(buffer.state.change_type(types.0, types.1));
+    assert!(buffer.state.change_type(OF_MOVIE.0, OF_MOVIE.1));
     assert!(!buffer.state.is_in_segment());
     // It has to say again what it has.
     buffer.state.push(buffer.fragments[1].clone());
@@ -722,6 +742,77 @@ fn does_anything(
     seeks
 }
 
+/// All that is there to be heard, and the pictures that are seen with it.
+fn heard_of(chunks: &ChunkDemuxer, times: Vec<Duration>, count: u64) -> (Vec<i32>, Cinema) {
+    let mut cinema = Parts::of(Vec::new(), None).plays_from(Some(chunks.clone()), times, 48_000);
+    chunks.end_of_stream();
+    cinema.player.loaded();
+    cinema.told.until(Ready::Enough);
+    cinema.player.play();
+    let mut heard = Vec::new();
+    loop {
+        let (rendered, samples) = cinema.give(count);
+        heard.extend(samples);
+        if rendered == Rendered::Last {
+            return (heard, cinema);
+        }
+        let at = cinema.is_heard();
+        if !cinema.times.is_empty() {
+            cinema.sees(at);
+        }
+    }
+}
+
+/// Each picture, and each frame of the sound, just when the file has it.
+#[test]
+fn webm_is_played_as_the_file_is() {
+    let file = data("pictures.webm");
+    let [decoded, _] = expected_of_vp9();
+    let chunks = ChunkDemuxer::new();
+    let mut buffer = Buffer::of(&chunks, OF_WEBM, &file);
+    buffer.init();
+    assert_eq!(buffer.fragments.len(), 2);
+    buffer.give_all();
+    let times: Vec<_> = decoded.iter().map(|(time, _)| *time).collect();
+    let (heard, cinema) = heard_of(&chunks, times, 1_000);
+    let sound = decode(File::new(file)).unwrap();
+    let expected = sound.samples.iter();
+    let expected = expected.map(|sample| (sample * 32_768.0) as i32);
+    assert_eq!(heard.len(), sound.samples.len());
+    let is_off = |(at, (was, found)): &(usize, (i32, &i32))| (was - **found).abs() > 1 && *at > 0;
+    assert_eq!(expected.zip(&heard).enumerate().find(is_off), None);
+    cinema.screen.until_told(*cinema.times.last().unwrap(), &[]);
+    assert_eq!(cinema.screen.seen(), cinema.times);
+}
+
+/// Its first packet gives nothing, so it starts with the second one: after 12 ms, which
+/// are 265 frames of it.
+#[test]
+fn vorbis_is_heard_when_its_blocks_say() {
+    let (mut webm, _) = crate::webm::of("chirp.oga");
+    webm.tick = 1_000_000;
+    assert_eq!((webm.packets[1].1 + 500_000) / 1_000_000, 12);
+    let chunks = ChunkDemuxer::new();
+    let mut buffer = Buffer::of(&chunks, ("audio/webm", "vorbis"), &webm.file());
+    buffer.init();
+    buffer.give_all();
+    let (heard, _cinema) = heard_of(&chunks, Vec::new(), 4_000);
+    let len = heard.len() as f64 / 48_000.0;
+    assert!((4.99..5.1).contains(&len), "{len}");
+    let sound = |frame: usize| {
+        let time = frame as f64 / 48_000.0 - 265.0 / 22_050.0;
+        let phase = std::f64::consts::TAU * (200.0 + 300.0 * time) * time;
+        0.7 * phase.sin()
+    };
+    // From one second on, and in each tenth of one.
+    for (at, part) in heard[..4 * 48_000].chunks(4_800).enumerate().skip(1) {
+        let frames = (at * 4_800..).zip(part);
+        let off = frames.map(|(frame, found)| (sound(frame) - f64::from(*found) / 32_768.0).abs());
+        let off = off.sum::<f64>() / 4_800.0;
+        assert!(off < 0.05, "{at}: {off}");
+    }
+}
+
 /// Whatever the page does, and in which order: in the end it is what it gave last.
 #[test]
 fn it_comes_through_all_that_a_page_does() {
@@ -738,20 +829,28 @@ fn it_comes_through_all_that_a_page_does() {
     let packets = movie.pictures.packets();
     // Its pictures are none that a decoder in earnest would take: that is only for the
     // others.
-    let decoded = expected(&pictures().1);
-    let file = data("pictures-fragments.mp4");
+    let decoded = [expected(&pictures().1), expected_of_vp9()];
+    let real = [
+        (OF_MP4, "pictures-fragments.mp4"),
+        (OF_WEBM, "pictures.webm"),
+    ];
+    let real = real.map(|(types, name)| (types, data(name)));
     for seed in 0..80 {
         let mut random = Random((seed + 1) * 0x9e37_79b9);
         let chunks = ChunkDemuxer::new();
         let hardware = hardware(Kind::Works);
         let is_real = seed % 2 == 0;
         let (count, rate, mut buffer) = if is_real {
-            let both = ("video/mp4", "avc1.64000c, mp4a.40.2");
-            (48, 24, Buffer::of(&chunks, both, &file))
+            let first = random.below(2);
+            let [(types, file), (others, other)] = [&real[first], &real[1 - first]];
+            let mut buffer = Buffer::of(&chunks, *types, file);
+            let (init, fragments) = parts(other);
+            buffer.other = Some((*others, init, fragments));
+            (48, 24, buffer)
         } else {
-            let both = ("video/mp4", "avc1.64000c, flac");
-            let mut buffer = Buffer::of(&chunks, both, &files[0][random.below(4)]);
-            buffer.other = Some(parts(&files[1][random.below(4)]));
+            let mut buffer = Buffer::of(&chunks, OF_MOVIE, &files[0][random.below(4)]);
+            let (init, fragments) = parts(&files[1][random.below(4)]);
+            buffer.other = Some((OF_MOVIE, init, fragments));
             (COUNT, 25, buffer)
         };
         let cinema = cinema_of(&chunks, COUNT, &hardware);
@@ -778,8 +877,13 @@ fn it_comes_through_all_that_a_page_does() {
         player.loaded();
         cinema.told.until_known();
         player.pause();
+        let decoded = &decoded[usize::from(buffer.types == OF_WEBM)];
         let at = random.below(count);
-        let to = at as f64 / rate as f64;
+        let mut to = at as f64 / rate as f64;
+        if is_real {
+            // One file says it a little too early, the other to the millisecond.
+            to = to.max(decoded[0][at].0.as_secs_f64());
+        }
         assert_eq!(player.seek(to), seeks + 1, "{seed}");
         cinema.sought(seeks + 1);
         let time = |at: usize| {

@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use crate::Error;
 use crate::audio::AudioConfig;
 use crate::video::VideoConfig;
 
@@ -28,6 +29,8 @@ pub(crate) struct CodedFrame {
     pub(crate) skip_end: i64,
     /// A decoder can start with it.
     pub(crate) is_key: bool,
+    /// Nothing says how long it is: what is there after it isn't to go for it.
+    pub(crate) is_len_guessed: bool,
 }
 
 /// What the frames that follow are of: MSE's "initialization segment". It has
@@ -46,6 +49,22 @@ pub(crate) enum Parsed {
     Frame(TrackKind, CodedFrame),
     /// There is no more of what MSE calls a "media segment".
     SegmentEnd,
+}
+
+/// Of files of one type.
+pub(crate) trait StreamParser: Send {
+    fn push(&mut self, data: Vec<u8>);
+
+    /// What was pushed and didn't come out is forgotten, but for what the tracks are: what
+    /// is pushed next starts with something that isn't in anything else.
+    fn reset(&mut self);
+
+    /// It is in the middle of what MSE calls a "media segment".
+    fn is_in_segment(&self) -> bool;
+
+    /// The next of what was pushed; none until there is more. After an error there is
+    /// nothing more.
+    fn next(&mut self) -> Result<Option<Parsed>, Error>;
 }
 
 /// What was pushed and is still to be read (Chromium's `media::OffsetByteQueue`).

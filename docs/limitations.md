@@ -294,7 +294,8 @@
 - `<audio>` 暫停時跳到最後，`ended` 是 true，但是不發 `ended` 事件，和 Chrome 一樣（HTML 和 Firefox 會發）。
 - `<audio>` 的網址裡的 `#t=`（Media Fragments）沒有作用，從頭開始播。
 - `MediaSource`（網頁用 script 一段一段餵）：
-  - 只收 MP4（分段的；裡面是 H.264、VP9、AAC、MP3、Opus 或 FLAC）。WebM 不收，`isTypeSupported()` 回答 `false`；`audio/mpeg`、`audio/aac` 也不收（Chromium 收，Firefox 的正式版不收）。
+  - 收 MP4（分段的；裡面是 H.264、VP9、AAC、MP3、Opus 或 FLAC）和 WebM（裡面是 VP9、Opus 或 Vorbis）。WebM 的 VP8 和 AV1 不收，`isTypeSupported()` 回答 `false`；`audio/mpeg`、`audio/aac` 也不收（Chromium 收，Firefox 的正式版不收）。
+  - WebM 一個 block 裡放好幾張的（lacing）是錯誤，和 Chromium 一樣；開檔案時播得了。
   - `addSourceBuffer()` 和 `changeType()` 要寫 `codecs`；播到一半換編碼（例如 H.264 換成 VP9）要先叫 `changeType()`，不然是錯誤（換大小、位元率、取樣率、聲道數不用）。都和 Chromium 一樣，Firefox 和 Safari 收。
   - 沒有 `setLiveSeekableRange()`、`clearLiveSeekableRange()`：長度是無限的時候，`seekable` 到現有資料的最後面為止。
   - 只能在頁面上用，worker 裡沒有（`MediaSourceHandle`、`canConstructInDedicatedWorker`）；也沒有 `ManagedMediaSource`、`srcObject` 和 `SourceBuffer` 的 `audioTracks`、`videoTracks`、`textTracks`。

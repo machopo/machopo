@@ -149,11 +149,10 @@ pub(crate) fn expected(packets: &[VideoPacket]) -> [Vec<Seen>; 2] {
     expected_of("h264", media_ffmpeg::VideoCodec::H264, packets)
 }
 
-/// What there is to be seen in the file that has them as VP9.
-pub(crate) fn expected_of_vp9() -> Vec<Seen> {
+/// The same, of the file that has them as VP9.
+pub(crate) fn expected_of_vp9() -> [Vec<Seen>; 2] {
     let (_, packets) = pictures_of("pictures.webm");
-    let [decoded, _] = expected_of("vp9", media_ffmpeg::VideoCodec::Vp9, &packets);
-    decoded
+    expected_of("vp9", media_ffmpeg::VideoCodec::Vp9, &packets)
 }
 
 /// `packets` are those of the clip `name`, twice.
@@ -200,7 +199,7 @@ fn each(test: impl Fn(User, &[VideoPacket], &[Seen])) {
     let [decoded, shown] = expected(&packets);
     test(User::of_ffmpeg(&config), &packets, &decoded);
     let (vp9, of_vp9) = pictures_of("pictures.webm");
-    test(User::of_ffmpeg(&vp9), &of_vp9, &expected_of_vp9());
+    test(User::of_ffmpeg(&vp9), &of_vp9, &expected_of_vp9()[0]);
     let hardware = Hardware::new(Kind::Works);
     test(User::of_hardware(&hardware, &config), &packets, &shown);
     assert_eq!(hardware.held(), 0);

@@ -192,7 +192,11 @@ impl SourceBufferStream {
 
         // What is between them was to be replaced, too.
         let from = end.map_or(frame.pts, |end| end.min(frame.pts));
-        let to = shown_end(&frame);
+        let to = if frame.is_len_guessed {
+            frame.pts.saturating_add(1)
+        } else {
+            shown_end(&frame)
+        };
         let mut start = from;
         let key = if frame.is_key {
             // The one before it takes no time, so it isn't replaced: it is there
@@ -581,6 +585,7 @@ mod tests {
             skip_start: 0,
             skip_end: 0,
             is_key,
+            is_len_guessed: false,
         }
     }
 
@@ -670,6 +675,34 @@ mod tests {
         append(&mut stream, &[161, 171]);
         let last = (161 * MS, 181 * MS);
         assert_eq!(stream.buffered(), [(0, 60 * MS), (85 * MS, 140 * MS), last]);
+    }
+
+    /// It may be thought to be longer than it is; but what a page takes out is all of what it
+    /// says.
+    #[test]
+    fn a_guess_takes_nothing_out() {
+        for (is_len_guessed, all) in [(true, &[0, 10, 20, 30][..]), (false, &[0, 10])] {
+            let mut stream = SourceBufferStream::new(TrackKind::Pictures);
+            append(&mut stream, &[0, 10, -20, 30]);
+            stream.append(frame(0, 10 * MS, true), None);
+            let last = CodedFrame {
+                is_len_guessed,
+                ..frame(10 * MS, 11 * MS, false)
+            };
+            stream.append(last, Some(10 * MS));
+            stream.seek(0, 0);
+            assert_eq!(read(&mut stream, ALL), all, "{is_len_guessed}");
+        }
+        // What was there when it is played goes.
+        let mut stream = SourceBufferStream::new(TrackKind::Pictures);
+        append(&mut stream, &[0, -10, 20]);
+        let one = CodedFrame {
+            is_len_guessed: true,
+            ..frame(10 * MS, 5 * MS, true)
+        };
+        stream.append(one, None);
+        stream.seek(0, 0);
+        assert_eq!(read(&mut stream, ALL), [0, 10]);
     }
 
     /// One of no length and one after it are together, if they are of the same.

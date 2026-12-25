@@ -1577,6 +1577,7 @@ pub(crate) mod tests {
                     skip_start: 0,
                     skip_end: 0,
                     is_key: true,
+                    is_len_guessed: false,
                 };
                 let frame = Parsed::Frame(TrackKind::Sound, frame);
                 self.buffer.take(frame).unwrap();
