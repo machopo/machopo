@@ -531,7 +531,7 @@ mod tests {
 
     use super::*;
     use crate::video::VideoCodec;
-    use crate::video_frame::DecodedInfo;
+    use crate::video_frame::{DecodedInfo, PictureOnGpu};
 
     /// What the first slice of a picture starts with: one that is made from no other,
     /// one that others are made from, and one that nobody else needs.
@@ -558,6 +558,14 @@ mod tests {
         }
     }
 
+    struct Nowhere;
+
+    impl PictureOnGpu for Nowhere {
+        fn copy(&self) -> Option<Box<[u8]>> {
+            None
+        }
+    }
+
     fn frame(number: u32) -> VideoFrame {
         let info = DecodedInfo {
             size: Size::new(320, 240),
@@ -565,7 +573,7 @@ mod tests {
             matrix: 2,
             is_full_range: false,
         };
-        let pixels = VideoPixels::OnGpu(Box::new(()));
+        let pixels = VideoPixels::OnGpu(Box::new(Nowhere));
         VideoFrame::new(&config(), at(number), &info, pixels)
     }
 

@@ -1,6 +1,7 @@
 //! A decoded picture, and how it is shown by what its file and its stream say.
 
 use std::any::Any;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use base::numerics::clamp_round;
@@ -33,16 +34,35 @@ pub struct VideoFrame {
     pub decoding: Duration,
     /// What it is known by as an image ([`image`](Self::image)).
     pub(crate) image_id: u64,
+    /// What [`PictureOnGpu::copy`] gave, once somebody needed it.
+    pub(crate) copied: OnceLock<Option<Box<[u8]>>>,
 }
 
 /// Where a picture's pixels are.
 pub enum VideoPixels {
     /// In memory.
     InMemory(media_ffmpeg::VideoFrame),
-    /// On the GPU, and nowhere else. This is what the decoder knows it by, which
-    /// only those know who made that decoder, and which gives it back as it is
-    /// dropped.
-    OnGpu(Box<dyn Any + Send + Sync>),
+    /// On the GPU, and nowhere else.
+    OnGpu(Box<dyn PictureOnGpu>),
+}
+
+/// What the decoder knows a picture by that is only on the GPU: what that is, only
+/// those know who made that decoder. It gives the picture back as it is dropped.
+pub trait PictureOnGpu: Any + Send + Sync {
+    /// Its pixels, copied from there: the rows of Y, then those of U and of V,
+    /// nothing between them. `None` if they can't be had, or not any more.
+    ///
+    /// This takes as long as it takes. It is for what is drawn into a canvas, and
+    /// called on the thread that draws that, which may be the main thread and waits
+    /// for it: nothing that has to happen first may be left to those. Each picture
+    /// is asked once at most, whatever comes of it.
+    fn copy(&self) -> Option<Box<[u8]>>;
+}
+
+impl dyn PictureOnGpu {
+    pub fn downcast_ref<T: PictureOnGpu>(&self) -> Option<&T> {
+        (self as &dyn Any).downcast_ref()
+    }
 }
 
 /// What a stream says of one of its pictures, which is known once that is
@@ -85,6 +105,7 @@ impl VideoFrame {
             number: 0,
             decoding: Duration::ZERO,
             image_id: ImageData::next_id(),
+            copied: OnceLock::new(),
         }
     }
 
@@ -93,7 +114,7 @@ impl VideoFrame {
         self.rotation.turned(self.natural_size)
     }
 
-    /// Its brightness and its two colors, if it is in memory. They are to be
+    /// Its brightness and its two colors, if it was decoded into memory. They are to be
     /// copied, and taken for nothing else than colors: those of a broken stream
     /// may be others when they are read again.
     pub fn planes(&self) -> Option<[VideoPlane<'_>; 3]> {
@@ -152,8 +173,17 @@ mod tests {
             extra_data: Box::default(),
         };
         config(&mut track);
-        let pixels = VideoPixels::OnGpu(Box::new(7));
+        let pixels = VideoPixels::OnGpu(Box::new(Seventh(7)));
         VideoFrame::new(&track, Duration::from_secs(1), &info, pixels)
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Seventh(u32);
+
+    impl PictureOnGpu for Seventh {
+        fn copy(&self) -> Option<Box<[u8]>> {
+            None
+        }
     }
 
     const INFO: DecodedInfo = DecodedInfo {
@@ -245,6 +275,6 @@ mod tests {
         let VideoPixels::OnGpu(pixels) = frame.pixels else {
             panic!("in memory");
         };
-        assert_eq!(pixels.downcast_ref(), Some(&7));
+        assert_eq!(pixels.downcast_ref(), Some(&Seventh(7)));
     }
 }

@@ -10,9 +10,9 @@ use std::sync::Arc;
 
 use base::numerics::clamp_round;
 use gfx::{ImageData, ImageGenerator, Size, VideoRotation};
-use protocol::viz::YuvColorSpace;
+use protocol::viz::{YuvColorSpace, chroma_size};
 
-use crate::video_frame::VideoFrame;
+use crate::video_frame::{VideoFrame, VideoPixels};
 
 /// How many pixels of a row are made at a time: loops of so many turns the compiler
 /// makes of what the processor does at once.
@@ -25,24 +25,54 @@ type Planes<'a> = [Vec<&'a [u8]>; 3];
 
 impl VideoFrame {
     /// The picture, turned upright, with its pixels as they are: how large it is
-    /// shown is for whoever draws it to see to. None if it isn't in memory.
+    /// shown is for whoever draws it to see to.
     ///
     /// Its pixels are made as they are needed. Raster keeps them for as long as
     /// anybody has the picture, so that they are made once, however often this is
-    /// called.
-    pub fn image(self: &Arc<Self>) -> Option<ImageData> {
-        self.planes()?;
+    /// called. If it is on the GPU they are copied from there then: it has none if
+    /// that fails.
+    pub fn image(self: &Arc<Self>) -> ImageData {
         let size = self.rotation.turned(self.size);
         let generator = Arc::clone(self) as Arc<dyn ImageGenerator>;
-        Some(ImageData::generated(size, self.image_id, generator))
+        ImageData::generated(size, self.image_id, generator)
     }
+
+    /// The rows of its planes, wherever it is. Whatever needs a picture's pixels for
+    /// something else than the page has them from here.
+    fn rows(&self) -> Option<Planes<'_>> {
+        match &self.pixels {
+            VideoPixels::InMemory(_) => Some(self.planes()?.map(|plane| plane.rows().collect())),
+            // Several threads draw into canvases, and each keeps what it made of it.
+            VideoPixels::OnGpu(picture) => {
+                let copied = self.copied.get_or_init(|| picture.copy());
+                split(copied.as_ref()?, self.size)
+            }
+        }
+    }
+}
+
+/// The rows of the planes of a picture of `size`, which `bytes` are one after the
+/// other: `None` if they aren't as many.
+fn split(mut bytes: &[u8], size: Size) -> Option<Planes<'_>> {
+    if size.is_empty() {
+        return None;
+    }
+    let mut planes = Planes::default();
+    let colors = chroma_size(size);
+    for (plane, size) in planes.iter_mut().zip([size, colors, colors]) {
+        let width = usize::try_from(size.width).ok()?;
+        let len = width.checked_mul(usize::try_from(size.height).ok()?)?;
+        let (rows, rest) = bytes.split_at_checked(len)?;
+        *plane = rows.chunks_exact(width).collect();
+        bytes = rest;
+    }
+    bytes.is_empty().then_some(planes)
 }
 
 impl ImageGenerator for VideoFrame {
     fn pixels(&self) -> Option<Vec<u8>> {
-        let planes = self.planes()?.map(|plane| plane.rows().collect());
         let to_rgb = ToRgb::new(self.color_space);
-        upright(&planes, self.size, self.rotation, &to_rgb)
+        upright(&self.rows()?, self.size, self.rotation, &to_rgb)
     }
 }
 
@@ -226,9 +256,14 @@ fn byte(value: i16) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
     use protocol::viz::{YuvMatrix, YuvRange};
 
     use super::*;
+    use crate::video::{VideoCodec, VideoConfig};
+    use crate::video_frame::{DecodedInfo, PictureOnGpu};
 
     const HD: YuvColorSpace = YuvColorSpace {
         matrix: YuvMatrix::Bt709,
@@ -337,6 +372,68 @@ mod tests {
             is(VideoRotation::Half, width, &|x, y| (right - x, bottom - y));
             is(VideoRotation::ThreeQuarters, height, &|x, y| (right - y, x));
         }
+    }
+
+    /// What is copied of a picture on the GPU, and how often.
+    struct OnGpu(Option<Box<[u8]>>, Arc<Mutex<u32>>);
+
+    impl PictureOnGpu for OnGpu {
+        fn copy(&self) -> Option<Box<[u8]>> {
+            *self.1.lock().unwrap() += 1;
+            // So long that the others come meanwhile.
+            std::thread::sleep(Duration::from_millis(20));
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn one_on_the_gpu_is_copied_once() {
+        let picture = Picture::new(35, 5, |plane, x, y| (30 + x * 5 + y * 3 + plane * 40) as u8);
+        let all = picture.planes.concat().concat();
+        let frame = |copied: Option<&[u8]>| {
+            let count = Arc::new(Mutex::new(0));
+            let config = VideoConfig {
+                codec: VideoCodec::H264,
+                size: picture.size,
+                pixel_aspect: None,
+                rotation: VideoRotation::Quarter,
+                color_space: Some(HD),
+                extra_data: Box::default(),
+            };
+            let info = DecodedInfo {
+                size: picture.size,
+                pixel_aspect: None,
+                matrix: 2,
+                is_full_range: false,
+            };
+            let one = OnGpu(copied.map(Box::from), Arc::clone(&count));
+            let pixels = VideoPixels::OnGpu(Box::new(one));
+            let frame = VideoFrame::new(&config, Duration::ZERO, &info, pixels);
+            (Arc::new(frame), count)
+        };
+        let (one, count) = frame(Some(&all));
+        let image = one.image();
+        assert_eq!(image.decoded, Some(Size::new(5, 35)));
+        assert_eq!(*count.lock().unwrap(), 0, "nobody draws it yet");
+        let wanted = picture.pixels(HD, VideoRotation::Quarter);
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    let pixels = one.image().pixels().unwrap().into_owned();
+                    assert_eq!(pixels.as_chunks().0, wanted);
+                });
+            }
+        });
+        assert_eq!(*count.lock().unwrap(), 1);
+        // It can't be had, or is of another size.
+        let more = [&all[..], &[0]].concat();
+        for copied in [None, Some(&all[1..]), Some(&more[..])] {
+            let (one, count) = frame(copied);
+            assert!(one.image().pixels().is_none());
+            assert!(one.image().pixels().is_none());
+            assert_eq!(*count.lock().unwrap(), 1);
+        }
+        assert!(split(&[], Size::new(0, 5)).is_none());
     }
 
     #[test]

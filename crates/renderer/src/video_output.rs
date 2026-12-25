@@ -147,8 +147,8 @@ pub(crate) mod tests {
     use crossbeam_channel::{Receiver, Sender, unbounded};
     use gfx::Size;
     use media::{
-        DataSource, DecodedInfo, Jumps, Packet, ReadError, Received, Sent, Tracks, VideoConfig,
-        VideoPixels,
+        DataSource, DecodedInfo, Jumps, Packet, PictureOnGpu, ReadError, Received, Sent, Tracks,
+        VideoConfig, VideoPixels,
     };
     use protocol::LocalFrameToken;
     use protocol::renderer::CompositorMsg;
@@ -396,6 +396,14 @@ pub(crate) mod tests {
     }
 
     /// Those after it would be seen in its place.
+    struct Nowhere;
+
+    impl PictureOnGpu for Nowhere {
+        fn copy(&self) -> Option<Box<[u8]>> {
+            None
+        }
+    }
+
     #[test]
     fn one_that_is_only_on_the_gpu_ends_what_is_shown() {
         let mut viz = Images::new();
@@ -407,7 +415,7 @@ pub(crate) mod tests {
             matrix: 2,
             is_full_range: false,
         };
-        let pixels = VideoPixels::OnGpu(Box::new(()));
+        let pixels = VideoPixels::OnGpu(Box::new(Nowhere));
         let other = Arc::new(VideoFrame::new(&config, LONG, &info, pixels));
         let start = TimeTicks::now();
         let [first, last] = [0, 1].map(|at| Arc::clone(&pictures[at]));

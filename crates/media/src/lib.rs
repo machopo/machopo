@@ -101,7 +101,7 @@ pub use video::{VideoCodec, VideoConfig, VideoInfo, VideoPacket};
 pub use video_decoder::{
     Received, Sent, VideoDecoder, VideoDecoderError, VideoDecoderFactory, Wake,
 };
-pub use video_frame::{DecodedInfo, VideoFrame, VideoPixels};
+pub use video_frame::{DecodedInfo, PictureOnGpu, VideoFrame, VideoPixels};
 pub use video_renderer_algorithm::PlaybackQuality;
 pub use video_sink::{VideoEvent, VideoOutput, VideoSink, VideoSinkFactory, VideoSource};
 

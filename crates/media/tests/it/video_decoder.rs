@@ -304,9 +304,9 @@ fn a_picture_in_memory_is_an_image() {
         user.send_all(&packets[..24]).unwrap();
         let kept = user.kept.into_iter().map(Arc::new);
         kept.map(|frame| {
-            let image = frame.image().unwrap();
+            let image = frame.image();
             // It is the same one for whoever asks.
-            assert_eq!(frame.image().unwrap().id, image.id);
+            assert_eq!(frame.image().id, image.id);
             image
         })
         .collect::<Vec<_>>()
@@ -330,13 +330,6 @@ fn a_picture_in_memory_is_an_image() {
             let (x, y) = (at % height, at / height);
             assert_eq!(*pixel, upright[(height - 1 - x) * width + y], "{x} {y}");
         }
-    }
-
-    let hardware = Hardware::new(Kind::Works);
-    let mut user = User::of_hardware(&hardware, &config);
-    user.send_all(&packets[..24]).unwrap();
-    for frame in user.kept {
-        assert!(Arc::new(frame).image().is_none());
     }
 }
 

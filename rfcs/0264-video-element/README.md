@@ -126,7 +126,7 @@ machopo 的使用者看到的：有 `controls` 的影片下面有一條控制列
 ### 解碼
 
 - **介面是用問的**（已決定的事項第 4 條）：交一包（帶顯示的時間）、問有沒有畫面、說沒有了、清空。`media_ffmpeg` 的 `VideoDecoder` 本來就是這四個。問的回答有三種：有一張、還要一包、還在做（做好了叫醒那條 thread；只有硬體會這樣回）。
-- **一張畫面帶著**時間、大小、顯示時多大、色彩，和像素在哪裡：現在是記憶體裡的三個 plane，H 多一種只在 GPU 上的。後面那一種沒有 CPU 的像素，用到像素的地方都要能碰到「沒有」。
+- **一張畫面帶著**時間、大小、顯示時多大、色彩，和像素在哪裡：現在是記憶體裡的三個 plane，H 多一種只在 GPU 上的。後面那一種沒有 CPU 的像素：交給 Viz 的地方要能碰到「沒有」，script 要的時候從 GPU 抄（`PictureOnGpu::copy`）。
 - **怎麼顯示的規則只寫在一個地方**（`VideoFrame::new`）：解碼器只說串流寫了什麼（大小、像素的形狀、矩陣、範圍），多大、什麼色彩由它決定，軟體和硬體解的看起來才會一樣。
 - **給硬體解碼留的**（已決定的事項第 10 條）：建解碼器的方法由外面交給 player；交一包可以回「現在收不下」；「這個解碼器不行了」和「檔案壞了」是兩種錯誤；解碼器說得出最多給人拿著幾張。
 - **換一個解碼器接著解時，不能從最後交給舊的那個 key frame 開始**：舊的可能已經收下它，前面的畫面還沒交出來，那幾張就不見了（寫 1c 的測試時碰到）。從最後一個時間已經到了的 key frame 開始就不會。
@@ -177,7 +177,7 @@ machopo 的使用者看到的：有 `controls` 的影片下面有一條控制列
 
 ### script 拿畫面
 
-- `drawImage(video)` 畫的是照時鐘現在該出現的那一張，不問 Viz（已決定的事項第 19 條）；不在頁面上、沒有人看的影片也是。軟體解的，player 本來就要留著它的像素（GPU process 重開時要重新交），要的時候才在 CPU 上換成 RGBA（已決定的事項第 20 條）。硬體解的沒有像素，怎麼拿由 RFC 0265 的第 3 段定。
+- `drawImage(video)` 畫的是照時鐘現在該出現的那一張，不問 Viz（已決定的事項第 19 條）；不在頁面上、沒有人看的影片也是。軟體解的，player 本來就要留著它的像素（GPU process 重開時要重新交），要的時候才在 CPU 上換成 RGBA（已決定的事項第 20 條）。硬體解的沒有像素，畫到時向 GPU process 要那一張（已決定的事項第 20 條），由 RFC 0265 的第 3 段接上。
 - 別的網站的影片（沒有過 CORS）讓 canvas 變成 tainted，規則和圖片一樣。
 - `requestVideoFrameCallback()` 也照時鐘：每次更新畫面時挑這次更新會出現的那一張，和上次說的不同就叫，在 `requestAnimationFrame` 的前面。那次更新裡的 `drawImage` 拿同一張。
 - `getVideoPlaybackQuality()` 的「沒有出現的張數」照 Viz 的回報算。
@@ -343,6 +343,7 @@ machopo 的使用者看到的：有 `controls` 的影片下面有一條控制列
 20. **抄給 canvas 的那一張在 CPU 上轉成 RGBA，在 canvas 自己的繪圖 thread 上，畫到時才轉，同一張只轉一次**（第 4 段，2026-12-25；Chromium 的 canvas 用 CPU 畫時也是畫到才轉、留著最近一張）。平常播影片不經過這裡，照舊在 GPU 上轉。
    - 為什麼：machopo 的 canvas 整個在 CPU 上畫。用安全的 Rust 寫的原型在一條 thread 上轉一張 1080p 是 2.1 毫秒，4K 8.4 毫秒；canvas 自己把一張 1080p 畫上去要 3.9 毫秒，轉換不是最花時間的部分。script 不用等它。
    - 代價：`willReadFrequently` 或馬上讀像素的 canvas，script 還是要等。
+   - 只在 GPU 上的畫面（硬體解的）也在那時才拿像素：`drawImage`、`createPattern`、`createImageBitmap` 都從 `VideoFrame::image()` 來，像素只在它裡面的一處拿，等得到為止（1080p 約 3 毫秒），一張最多要一次，結果記在那一張上。不記的話，canvas 的 thread、main thread 和 `createImageBitmap` 會各要一次。拿回來的是 YUV，之後和軟體解的走同一段轉換，顏色才會一樣。
    - 不選呼叫 `drawImage()` 時在 main thread 上轉（Firefox 的 CPU 路徑）：最簡單，但是每張新畫面讓 script 停 2 毫秒，4K 停 8 毫秒。
    - 不選在 GPU 上轉（Chromium 的 canvas 在 GPU 上時）：轉完要把 1080p 的 8 MB 讀回來，還要等 GPU。canvas 改成在 GPU 上畫的那一天再一起換。
 

@@ -779,7 +779,7 @@ impl dom::MediaPlayer for Handle {
         let started = self.player.started.borrow();
         let seen = started.as_ref()?.player.picture(at)?;
         let picture = VideoPicture {
-            image: seen.frame.image()?,
+            image: seen.frame.image(),
             size: seen.frame.shown_size(),
             origin_clean: !self.player.opaque.get(),
             number: seen.frame.number,

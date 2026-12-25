@@ -9,8 +9,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use media::{
-    DecodedInfo, Received, Sent, VideoConfig, VideoDecoder, VideoDecoderError, VideoDecoderFactory,
-    VideoFrame, VideoPacket, VideoPixels, Wake,
+    DecodedInfo, PictureOnGpu, Received, Sent, VideoConfig, VideoDecoder, VideoDecoderError,
+    VideoDecoderFactory, VideoFrame, VideoPacket, VideoPixels, Wake,
 };
 
 /// How many packets are on their way to one at the most.
@@ -328,6 +328,13 @@ impl Drop for Decoder {
     fn drop(&mut self) {
         self.shared.change(|state| state.is_closed = true);
         self.thread.take().unwrap().join().unwrap();
+    }
+}
+
+/// What it was decoded from isn't its pixels.
+impl PictureOnGpu for Picture {
+    fn copy(&self) -> Option<Box<[u8]>> {
+        None
     }
 }
 
