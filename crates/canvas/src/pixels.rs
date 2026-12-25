@@ -3,9 +3,10 @@
 //! `PutByteArray`): the steps on the data, apart from the DOM that finds
 //! it, has its recording drawn first and makes the `ImageData`.
 
-use base::numerics::{clamp_round, saturated_cast};
+use base::numerics::saturated_cast;
 use compositor_paint::PaintOp;
 
+use crate::bitmap::convert_alpha_in_place;
 use crate::context::begin_recording;
 use crate::{CanvasData, CanvasSettings};
 
@@ -49,11 +50,17 @@ pub fn premultiply([r, g, b, a]: [u8; 4]) -> [u8; 4] {
 
 /// A premultiplied pixel's color as it is, the channels rounded to the
 /// nearest byte (Skia's conversion to unpremultiplied).
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "c <= 255 and 0 < a <= 255: c * 255 + a / 2 <= 65152"
+)]
 pub fn unpremultiply([r, g, b, a]: [u8; 4]) -> [u8; 4] {
-    if a == 0 {
-        return [0, 0, 0, 0];
-    }
-    let channel = |c: u8| clamp_round::<u8>(f32::from(c) * 255.0 / f32::from(a));
+    let alpha = match a {
+        0 => return [0, 0, 0, 0],
+        255 => return [r, g, b, a],
+        _ => u32::from(a),
+    };
+    let channel = |c: u8| saturated_cast((u32::from(c) * 255 + alpha / 2) / alpha);
     [channel(r), channel(g), channel(b), a]
 }
 
@@ -92,9 +99,25 @@ pub fn read_rect(
     if !data.has_valid_size() || width == 0 {
         return;
     }
+    // The columns of `out` that are in the bitmap, and where the first is in it.
     let (bw, bh) = (i64::from(data.size.0), i64::from(data.size.1));
-    let w = i64::from(width);
-    for (row, line) in (0_i64..).zip(out.chunks_exact_mut(width as usize * 4)) {
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "an i32 (and its negation) and u32s, in i64"
+    )]
+    let (from, to) = ((-x).max(0), (bw - x).min(i64::from(width)));
+    if from >= to {
+        return;
+    }
+    #[expect(
+        clippy::arithmetic_side_effects,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "0 <= from < to <= width, a u32, and 0 <= x + from < bw"
+    )]
+    let (columns, left) = (from as usize * 4..to as usize * 4, (x + from) as usize * 4);
+    let rows = out.chunks_exact_mut(width as usize * 4);
+    for (row, line) in (0_i64..).zip(rows) {
         #[expect(
             clippy::arithmetic_side_effects,
             reason = "an i32 plus less than a u32, in i64"
@@ -103,31 +126,20 @@ pub fn read_rect(
         if !(0..bh).contains(&by) {
             continue;
         }
-        for (column, pixel) in (0..w).zip(line.as_chunks_mut::<4>().0) {
-            #[expect(
-                clippy::arithmetic_side_effects,
-                reason = "an i32 plus less than a u32, in i64"
-            )]
-            let bx = x + column;
-            if !(0..bw).contains(&bx) {
-                continue;
-            }
-            let premultiplied = match pixels {
-                Some(pixels) => {
-                    #[expect(
-                        clippy::arithmetic_side_effects,
-                        clippy::cast_possible_truncation,
-                        clippy::cast_sign_loss,
-                        reason = "0 <= bx < bw and 0 <= by < bh: a pixel of the bitmap"
-                    )]
-                    let i = ((by * bw + bx) * 4) as usize;
-                    let source = &pixels[i..][..4];
-                    [source[0], source[1], source[2], source[3]]
-                }
-                None => background,
-            };
-            pixel.copy_from_slice(&unpremultiply(premultiplied));
-        }
+        let line = &mut line[columns.clone()];
+        let Some(pixels) = pixels else {
+            line.as_chunks_mut().0.fill(unpremultiply(background));
+            continue;
+        };
+        #[expect(
+            clippy::arithmetic_side_effects,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "0 <= by < bh: a row of the bitmap"
+        )]
+        let start = by as usize * bw as usize * 4 + left;
+        line.copy_from_slice(&pixels[start..][..line.len()]);
+        convert_alpha_in_place(line, true, false);
     }
 }
 
@@ -346,6 +358,52 @@ mod tests {
         assert_eq!(unpremultiply([10, 20, 30, 255]), [10, 20, 30, 255]);
         // 1 of 3 is 85.
         assert_eq!(unpremultiply([1, 0, 0, 3]), [85, 0, 0, 3]);
+        for a in 1..=255 {
+            for c in 0..=255 {
+                let exact = f64::from(c) * 255.0 / f64::from(a);
+                let is = unpremultiply([c, 0, c, a]);
+                let [is, wanted] = [f64::from(is[0]), exact.round().min(255.0)];
+                assert!((is - wanted).abs() < 0.1, "{c} of {a}: {is}, not {wanted}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_rect_is_read_as_far_as_it_is_in_the_bitmap() {
+        // 3×2, each pixel another; the second row half as opaque.
+        let data = CanvasData::new((3, 2));
+        let pixels: Vec<u8> = [[1, 0, 0, 255], [2, 0, 0, 255], [3, 0, 0, 255]]
+            .into_iter()
+            .chain([[4, 0, 0, 128], [5, 0, 0, 128], [0, 0, 0, 0]])
+            .flatten()
+            .collect();
+        let read = |at, width, height, pixels: Option<&[u8]>| {
+            let mut out = zeroed_pixels(width, height).unwrap();
+            read_rect(&data, pixels, [0, 0, 0, 255], at, width, &mut out);
+            out.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&[r, _, _, a]| (r, a))
+                .collect::<Vec<_>>()
+        };
+        let all = Some(&pixels[..]);
+        let rows = [(1, 255), (2, 255), (3, 255), (8, 128), (10, 128), (0, 0)];
+        assert_eq!(read((0, 0), 3, 2, all), rows);
+        assert_eq!(read((1, 1), 1, 1, all), rows[4..5]);
+        // One more on each side.
+        let none = (0, 0);
+        let mut around = vec![none; 20];
+        around[6..9].copy_from_slice(&rows[..3]);
+        around[11..14].copy_from_slice(&rows[3..]);
+        assert_eq!(read((-1, -1), 5, 4, all), around);
+        // Past one side or another.
+        for at in [(3, 0), (4, 0), (-2, 0), (-3, 0), (0, 2), (0, -1)] {
+            assert_eq!(read(at, 2, 1, all), [none; 2], "{at:?}");
+        }
+        assert_eq!(read((i64::from(i32::MAX), 0), 2, 1, all), [none; 2]);
+        // Nothing is drawn yet.
+        let black = (0, 255);
+        assert_eq!(read((2, 1), 2, 1, None), [black, none]);
     }
 
     #[test]
