@@ -1,24 +1,24 @@
 # RFC 0265：硬體解碼，共用的部分和 Windows 的 H.264
 
 - 開始日期：2026-12-24
-- 狀態：🚧 已排程：2026-12-24
-- 細節：`details.md`；進度：`progress.md`
+- 狀態：✅ 已完成：2026-12-25
+- 細節：`details.md`；進度和驗收：`progress.md`
 
 ## 摘要
 
 [RFC 0258](../0258-media-roadmap/README.md) 路線圖的 H 和 L2 的第一份。`<video>`（[RFC 0264](../0264-video-element/README.md)）的 H.264 交給顯示卡解：renderer 拆好檔案，把壓縮的封包直接送給 GPU process，解好的畫面留在 GPU 上，Viz 直接拿來合成。CPU 不解碼也不搬像素，4K 才播得順，也省電。顯示卡做不到的時候（格式、機器、壞了）照舊由 renderer 的 FFmpeg 解。
 
-這份做三個平台共用的部分（訊息和上限、Viz 收得下已經在 GPU 上的畫面、壞了怎麼換成軟體）和 Windows 的 H.264。Windows 的 VP9、macOS、Linux 各自再開一份，沒做到之前照舊軟體解碼。
+這份做三個平台共用的部分（訊息和上限、Viz 收得下已經在 GPU 上的畫面、壞了怎麼換成軟體）和 Windows 的 H.264。Windows 的 VP9、macOS、Linux 各自再開一份，在那之前照舊軟體解碼。
 
-解碼器在 GPU process，H.264 由 FFmpeg 解析，像素由顯示卡經過 Direct3D 12 解，用的就是 Viz 的 device；解好的畫面不複製，Viz 直接取樣（「已決定的事項」）。原型在和 machopo 的 GPU process 一樣的 sandbox 裡逐張比過約 11 萬張，都和軟體解的相同；只試過一張 AMD 的顯示卡。
+解碼器在 GPU process，H.264 由 FFmpeg 解析，像素由顯示卡經過 Direct3D 12 解，用的就是 Viz 的 device；解好的畫面不複製，Viz 直接取樣（「已決定的事項」）。停在幾個時間和軟體解的比，每個像素都一樣；CPU 在 1080p 60 fps 從 39% 降到 18%，4K 60 fps 從 75% 降到 19%（`progress.md`）。只試過一張 AMD 的顯示卡。
 
 ## 動機
 
-現況（數字是開發機 i9-13900K、RX 7900 XTX 上的，`details.md` 的「要多久」）：
+做之前（數字是開發機 i9-13900K、RX 7900 XTX 上的，只算解碼，`details.md` 的「要多久」）：
 
 - **只有軟體解碼**：1080p 60 fps 約佔一個 CPU 的 13%，4K 60 fps 約 23%（試的那部 4K 比真的影片好解）。解好的像素還要複製進共用記憶體、再上傳到 GPU（RFC 0261 量的，連同合成：1080p 60 fps 14%，4K 30 fps 21%）。一般的筆電慢好幾倍：4K 播不順，1080p 耗電。
 - **同樣的影片由顯示卡解**，1080p 和 4K 都只剩約 4%，像素不經過 CPU。
-- Viz 只收得下從 CPU 上傳的畫面；網頁的影片資料沒有路可以到 GPU process。
+- Viz 只收得下從 CPU 上傳的畫面，網頁的影片資料也沒有路可以到 GPU process。
 
 目標：
 
@@ -31,13 +31,13 @@
 
 **不在範圍內**：
 
-- Windows 的 VP9：用它的主要是 YouTube，先要有 MSE（路線圖的 S）。解析也是 FFmpeg，元件這次就編進 release，到時候加上去不大。
+- Windows 的 VP9：用它的主要是 YouTube，先要有 MSE（路線圖的 S）。解析也是 FFmpeg，元件已經編進 release，到時候加上去不大。
 - macOS（VideoToolbox）、Linux（VA-API 或 Vulkan Video）：各自一份。
 - 10 bit、4:2:2、HEVC、AV1、HDR（RFC 0258 第 2 條）。
 - 影片直接交給作業系統當一層（路線圖的 L3）。
 - WebCodecs、`navigator.mediaCapabilities`（告訴網頁解得順不順）：machopo 還沒有它們。`canPlayType()` 不變：軟體解得了的就是支援的。
 
-要解決的 `docs/limitations.md` 裡的限制：「`<video>` 都由 CPU 解碼」。這份做完時改成「Windows 的 H.264 以外只有軟體解碼」。
+解決的 `docs/limitations.md` 裡的限制：「`<video>` 都由 CPU 解碼」。還剩下的寫在那裡的「影音」：Windows 的 H.264 以外只有軟體解碼。
 
 ## 設計概要
 
@@ -61,7 +61,7 @@ renderer                                      GPU process
 
 ## 詳細設計
 
-型別的名字是暫定的。確認過的在「已決定的事項」，這一節其他的都是 2026-12-24 的看法（「待決定」）。每個選擇的比較在 `details.md` 的「選項的比較」，其他瀏覽器在「其他瀏覽器怎麼做」。
+為什麼這樣選在「已決定的事項」；每個選擇的比較在 `details.md` 的「選項的比較」，其他瀏覽器在它的「其他瀏覽器怎麼做」。
 
 ### 什麼在哪裡
 
@@ -76,7 +76,7 @@ renderer                                      GPU process
 | `viz_platform` | `D3DImageBacking` | 把 D3D12 的 texture 包成 wgpu 的；從 wgpu 拿出 D3D12 的 device 給解碼器 |
 | `media_ffmpeg` | `media/ffmpeg` | FFmpeg 的 D3D12VA：給它 device，拿回 texture |
 | `shell` | `gpu_main.cc` | 開關 |
-| fork `grempreg` | `third_party/ffmpeg` | 多編 H.264 和 VP9 的 D3D12VA（VP9 先不用），發一個新的 release |
+| fork `grempreg` | `third_party/ffmpeg` | 多編 H.264 和 VP9 的 D3D12VA（VP9 的還沒有用到）；release `machopo-v9.1-2` |
 
 不加新的 crate、process 和外部依賴；`viz` 多依賴 `media_ffmpeg`，`media_ffmpeg` 在 Windows 上多依賴 workspace 已經有的 `windows`。新的 `unsafe` 在 `viz_platform` 和 `media_ffmpeg`。
 
@@ -97,7 +97,7 @@ renderer                                      GPU process
   - 一包的畫面都給了，才說那一包做完了（`Taken`）：renderer 靠這個知道還有沒有畫面要來、是不是輪到解碼器回答。
   - Viz 的 GPU 讀完一張（`on_submitted_work_done`），才還給解碼器。wgpu 只有在下一次 submit 或有人問的時候才看 GPU 做完了沒，而暫停的影片之後可能什麼都不畫：不看的話，最後那幾張永遠還不回去，解碼器就拿不到 texture。所以還有東西等著還的時候，Viz 的 GPU thread（`CrGpuMain`）沒事做就每 20 ms 看一次，還完就停。解碼器自己不用知道。
 - renderer 用一則新的訊息 `CreateDecodedImage` 把「第 17 張」變成自己的一張 shared image，連同色彩（沒寫明時怎麼猜是 RFC 0264 的規則，和軟體解的一樣）。之後的顯示、銷毀、回報，走 RFC 0261 已經有的路。
-  - 原本打算加在 `CreateSharedImage` 裡。但是那一則帶著大小、格式和像素，IO thread 照它們檢查；解碼器的畫面三樣都沒有，放在一起的話每個欄位都要說「這時候沒有」。
+  - 不加在 `CreateSharedImage` 裡：那一則帶著大小、格式和像素，IO thread 照它們檢查；解碼器的畫面三樣都沒有，放在一起的話每個欄位都要說「這時候沒有」。
   - 說的那一張不在（解碼器剛好沒了、已經拿過、是別的 renderer 的）不是壞訊息：做不出 image，那部影片照舊顯示原來的那一張。
 - Viz 取樣 NV12 時是兩個 view：Y 一個，U 和 V 交錯在另一個。換成 RGB 的算法和現在三個 plane 的共用。wgpu 的 device 要多開 `TEXTURE_FORMAT_NV12`；顯示卡沒有的話就不提供硬體解碼。
 
@@ -115,12 +115,12 @@ renderer 和 GPU process 的直接通道（[RFC 0262](../0262-gpu-process-withou
 | `Read`：第幾張的像素讀回來給我（第 14 條） | `PictureSamples`：那一張的 Y、U、V，或說沒有 |
 | `Close`：丟掉這個解碼器 | |
 
-- **「代」分清空之前和之後的**：清空時還在路上的畫面，renderer 收到就還回去。renderer 說的不帶代（原本打算每一包都帶）：同一條通道照順序到，GPU process 數清空了幾次就知道。
-- **沒有「建好了」**（原本有）：RFC 0264 的播放流程建了就直接送包，不等回答；驅動也要等第一包到了才去碰，還沒播的影片不佔它。建不起來和解到一半壞了，是同一個 `Lost`。
+- **「代」分清空之前和之後的**：清空時還在路上的畫面，renderer 收到就還回去。renderer 說的不用帶代：同一條通道照順序到，GPU process 數清空了幾次就知道。
+- **沒有「建好了」**：RFC 0264 的播放流程建了就直接送包，不等回答；驅動也要等第一包到了才去碰，還沒播的影片不佔它。建不起來和解到一半壞了，是同一個 `Lost`。
 - **`Taken` 在一包解完、它的畫面都交出去之後才說**，清空時丟掉的也算。renderer 拿滿 8 張時，解碼器要等空出一張才問得出這一包還有沒有下一張，`Taken` 和 `Finished` 跟著等。那時不缺畫面，第 9 條的 10 秒也不數。
 - **畫面是 renderer 的，每一張剛好還一次**：收到的每一則 `Picture`，不要它了、或用它做的 image 丟掉之後，說一次 `Release`，解碼器還在不在都一樣（Chromium 還畫面的也和解碼器分開）。做成過 image 的，GPU process 收到 `Release` 時不用做什麼：那張 image 銷毀、Viz 的 GPU 讀完，就會還給解碼器。
 - **`Read` 一定有回答，一次一張**：那張已經還了、device 沒了，都回答沒有。做成 image 之後也讀得到。像素放在訊息裡（為什麼在 `details.md` 的「script 要一張畫面」）。
-- **renderer 的通道等 Viz 的 device 建好才讀**，每個平台都是。以前只有 Linux 和 Windows 這樣（device 建好才進 sandbox），macOS 和 `--no-sandbox` 一開始就讀：第一則 `Create` 可能比 device 早到，那部影片就以為沒有顯示卡。Viz 沒有 device 本來就畫不了，所以沒有多等什麼。
+- **renderer 的通道等 Viz 的 device 建好才讀**，每個平台都是。一開始就讀的話（原本 macOS 和 `--no-sandbox` 是），第一則 `Create` 可能比 device 早到，那部影片就以為沒有顯示卡。Viz 沒有 device 本來就畫不了，所以沒有多等什麼。
 
 | 什麼 | 上限 | 超過時 |
 | --- | --- | --- |
@@ -169,7 +169,7 @@ renderer 和 GPU process 的直接通道（[RFC 0262](../0262-gpu-process-withou
 
 ### 安全
 
-GPU process 有每個分頁的畫面。現在網頁進不去：它收的是 renderer 排好的 frame 和像素。硬體解碼之後，網頁給的壓縮資料會進去，由 FFmpeg 解析、由驅動解碼。
+GPU process 有每個分頁的畫面。沒有硬體解碼時，它收的是 renderer 排好的 frame 和像素；有了之後，網頁給的壓縮資料會進去，由 FFmpeg 解析、由驅動解碼。
 
 - 它的 sandbox 和 renderer 一樣緊，只多 win32k（RFC 0250 第 94 條），手上也沒有 renderer 的 handle（RFC 0262）。攻破它的人看得到、改得了所有分頁的畫面；拿不到檔案、網路和別的 process 的記憶體。
 - **FFmpeg 的解析部分是 RFC 0258 那條線的例外**（第 2 條）：那份原本說 FFmpeg 只在 renderer 的 sandbox 裡跑。當時擔心的兩件事在這裡不成立：GPU process 已經沒有 renderer 的 handle，硬體解碼也不會跟著 Viz 退回 Browser 的 process。剩下的風險是上一點說的。
@@ -177,35 +177,24 @@ GPU process 有每個分頁的畫面。現在網頁進不去：它收的是 rend
 - Chromium 和 Firefox 在 Windows 上也是在 GPU process 裡用 C++ 或 C 解析。
 - 惡意的網頁可以開很多很大的影片，把顯示卡的記憶體塞滿，所有分頁一起頓（第 7 條）。拿不到別人的東西，關掉那個分頁就好；兩家也沒有擋。
 
-### 和 RFC 0264 同時做
+### 接上播放流程
 
-兩份只在**解碼器的介面**碰在一起。它由 RFC 0264 的第 1 段定，這份到第 3 段才照它接上硬體的那一種；前兩段只動 GPU process 和它的訊息，`<video>` 用不到。
+解碼器的介面是 RFC 0264 定的（它的第 10 條），硬體的是第二種實作。那份先留好了這份要的六件：
 
-介面寫好了（RFC 0264 的 1c，branch `0264` 的 `b8e4d118`），2026-12-24 對過，這份要的六件都有：
-
-| 這份要的 | 介面裡的 |
+| 要什麼 | 介面裡的 |
 | --- | --- |
 | 建解碼器的方法由外面交給播放流程：硬體的那一種在 `renderer`，`media` 建不出來 | `VideoDecoderFactory`；建的時候拿到叫醒影像的 thread 的方法（`Wake`） |
 | 拿不到畫面時分得出「還要更多包」和「正在做」 | `Received::NeedsPacket`、`Received::Working` |
 | 交一包時可以說「現在收不下，等一下再交」：在路上最多 4 包 | `Sent::Full` |
 | 隨時可以說「這個解碼器不行了」，剛建好時也可以；和「檔案壞了」分開 | `VideoDecoderError` 的 `Lost` 和 `File` |
-| 一張畫面可以已經在 GPU 上，丟掉就是還回去 | `VideoPixels::OnGpu`，裡面放什麼由這份定 |
+| 一張畫面可以已經在 GPU 上，丟掉就是還回去 | `VideoPixels::OnGpu` |
 | 解碼器說得出最多給人拿著幾張，播放流程不等比它多的 | `most_held()`，硬體的回 8 |
 
-RFC 0264 的第 4 段（`17349029`，2026-12-25 對過）又多一件：script 要一張只在 GPU 上的畫面時，它叫 `PictureOnGpu::copy`，等得到為止，一張最多一次；要的是 Y、U、V 一列接一列、中間沒有東西，和這份讀回來的一樣（第 14 條）。接上時改了兩件事：
-
-- **同時要的排隊**。原本以為只有 main thread 會要，第二個來的馬上回答沒有；但是每個 canvas 有自己的 thread，影像的 thread 也會要，而且一張只要一次、沒有就一直沒有。GPU process 那一側照舊一次一張。
-- **網頁留著很多張時影片不停住**。解碼器最多借出 8 張，網頁可以一直留著：`createPattern`，或是畫在還沒放上頁面的 canvas（一格一格拖曳、做一列縮圖的網頁），畫到時才抄。沒有處理的話第 8 張之後就等不到新的。現在抄完就不再拿著 GPU 上的那一張；只剩網頁拿著、還沒抄的超過 3 張時（8 張減掉播放流程的 4 張和 sink 還沒放手的 1 張），影像的 thread 先抄最舊的。
-   - 為什麼：平常每張都很快畫掉，不會走到這裡，也就不多花時間。網頁的 main thread 不用等。
-   - 代價：網頁真的一直留著時，影像的 thread 每張多花一次讀回來的時間，4K 60 fps 會掉畫面。
-   - 不選網頁一拿就抄（Chromium 的 `createPattern` 是，它在顯示卡上抄）：最簡單，但是每次 `drawImage` 都讓 main thread 等 5 ms。
-   - 不選多借幾張：網頁可以留得更多，問題還在，每張 4K 又要約 13 MB 的顯示卡記憶體。
-
-照那份的設計，這份要跟著做的：
+硬體的要和軟體的一樣的：
 
 - **串流寫了什麼，照原樣回給 renderer**：大小、像素的形狀、矩陣的號碼、範圍（`DecodedInfo`）。顯示多大、什麼色彩由 `VideoFrame::new` 一個地方決定，軟體和硬體解的看起來才會一樣。
 - **封包可以沒有時間**：不顯示，但是別張要用到它，所以照樣解，不交畫面。空的封包收下就好，不給 FFmpeg（對它來說那是結束）。
-- **換軟體時從最後一個時間已經到了的 key frame 接**，不是最後送出去的那個：硬體的可能收下了它，前面的畫面還沒交出來，那幾張就不見了（那份寫測試時碰到的）。
+- **換軟體時從最後一個時間已經到了的 key frame 接**，不是最後送出去的那個：硬體的可能收下了它，前面的畫面還沒交出來，那幾張就不見了。那個 key frame 起的封包播放流程本來就留著，沒有人看時放掉解碼器也靠它。
 - **封包照檔案裡的樣子給解碼器**：每個 NAL 前面是長度，不是 Annex B 的 start code；`avcC` 在建的時候另外給。FFmpeg 本來就這樣收，交給驅動之前自己換成 start code。換軟體時接著餵同一種封包，不用轉。
 - **畫面的大小可能中途換，只寫在封包裡的 SPS，沒有另外的通知**。WPT 的 `400x300-red-resize-200x150-green.mp4` 就是：`avcC` 只有 400 × 300 的，第 60 張前面帶著 200 × 150 的 SPS。所以 renderer 不會先知道，第一個知道的是 GPU process 裡的 FFmpeg：
   - 每一張畫面自己說大小。
@@ -213,31 +202,35 @@ RFC 0264 的第 4 段（`17349029`，2026-12-25 對過）又多一件：script �
   - 舊的大小的畫面可能還沒顯示完，兩種大小的 texture 會同時存在一下子。
 - **播放流程固定先排 4 張**。加上正在顯示的、剛換下來還沒還回來的各一張，最多 6 張，上限 8 張夠。不夠時也只是解碼停下來等，不會錯。
 
-從最後一個時間已經到了的 key frame 起的封包留著，兩份都要（那份的第 2 段給沒有人看的影片，這份的第 3 段換軟體時接上）：先做到的做。
+### script 要一張畫面
 
-兩份都會改的，後 merge 的那一份 rebase 時處理：
+`drawImage` 這些要一張只在 GPU 上的畫面時，`media` 叫 `PictureOnGpu::copy`，renderer 向 GPU process 要那一張（第 14 條），等得到為止，一張最多一次。
 
-- `viz` 畫影片的 shader 和 `protocol` 的 `viz.rs`：那份加旋轉，這份加 NV12。
-- 假播放器（`crates/shell/tests/it/videos.rs`）和 `bench.py video`：這份的前兩段靠它交畫面，那份留著它，另外加播真的 `<video>`。
-- `crates/protocol/MESSAGES.md` 是產生的，重跑一次就好。
+- **同時要的排隊**：每個 canvas 有自己的 thread，影像的 thread 也會要，不只 main thread。不能讓第二個來的馬上拿到「沒有」：一張只要一次，沒有就一直沒有。GPU process 那一側一次一張。
+- **網頁留著很多張時影片不停住**。解碼器最多借出 8 張，網頁可以一直留著：`createPattern`，或是畫在還沒放上頁面的 canvas（一格一格拖曳、做一列縮圖的網頁），畫到時才抄。不處理的話第 8 張之後就等不到新的。所以抄完就不再拿著 GPU 上的那一張；只剩網頁拿著、還沒抄的超過 3 張時（8 張減掉播放流程的 4 張和 sink 還沒放手的 1 張），影像的 thread 先抄最舊的。
+  - 為什麼：平常每張都很快畫掉，不會走到這裡，也就不多花時間。網頁的 main thread 不用等。
+  - 代價：網頁真的一直留著時，影像的 thread 每張多花一次讀回來的時間，4K 60 fps 會掉畫面。
+  - 不選網頁一拿就抄（Chromium 的 `createPattern` 是，它在顯示卡上抄）：最簡單，但是每次 `drawImage` 都讓 main thread 等 5 ms。
+  - 不選多借幾張：網頁可以留得更多，問題還在，每張 4K 又要約 13 MB 的顯示卡記憶體。
 
 ### 測試
 
-- **不用顯示卡的**：同一個介面後面放一個假的硬體解碼器，用 FFmpeg 的軟體解，把畫面放進 Y、UV 兩張 texture。測訊息的順序、代、上限、壞訊息、每一種失敗和換軟體、畫面活多久。CI 上跑。
-- **真的顯示卡**：開發機上另外指定才跑，一次一個：和軟體解的逐像素比；sandbox 裡也比。**不放進 `cargo test --workspace`**：原型讓這台的影片引擎當掉過，要重新開機才好（`details.md` 的「顯示卡當掉的經過」）。
-- **量**：`bench.py video` 加上硬體的（CPU、掉幾張、第一張多快、記憶體）；啟動到第一個 frame 有沒有變慢。
-- **手動**：真的看一部 4K 60 fps 的影片；看的時候讓 GPU process 當掉（`about:gpucrash`）。
-- 測不到的寫進 `docs/test-gaps.md`：NVIDIA 和 Intel 的驅動；FFmpeg 走 D3D12VA 的那一段沒有 fuzz（它的 fuzzer 在 Linux 上，只跑軟體解碼）。
+做過的檢查和結果在 `progress.md`。
+
+- **不用顯示卡的**：同一個介面後面放一個假的硬體解碼器，用 FFmpeg 的軟體解，把畫面放進和 D3D12 的解碼器一樣的 texture。測訊息的順序、代、上限、壞訊息、每一種失敗和換軟體、畫面活多久。CI 上跑。
+- **真的顯示卡**：另外指定才跑，一次一個，和軟體解的逐像素比。**不放進 `cargo test --workspace`**：原型讓這台的影片引擎當掉過，要重新開機才好（`details.md` 的「顯示卡當掉的經過」）。同樣的理由，其他的自動測試都不用顯示卡解碼（第 15 條）。
+- **量**：`python3 scripts/bench.py video --files 影片.mp4` 播真的 `<video>`，加上 `--on-cpu` 的是軟體解的。
+- 測不到的在 `docs/test-gaps.md`：`machopo` 自己用顯示卡播的整條路、NVIDIA 和 Intel 的驅動；FFmpeg 走 D3D12VA 的那一段沒有 fuzz（它的 fuzzer 在 Linux 上，只跑軟體解碼）。
 
 ### 分階段
 
-每一段可以各自 merge。前兩段不用等 RFC 0264；第 3 段等它的第 1 段（「和 RFC 0264 同時做」）。
+三段在同一個 branch 上做，最後一起 merge。前兩段和 RFC 0264 同時做，`<video>` 用不到；第 3 段接在它後面。
 
-1. **Viz 收得下已經在 GPU 上的畫面**：取樣 NV12；把 D3D12 的 texture 包成 wgpu 的，用完才還；新的訊息 `CreateDecodedImage` 和張數的上限（解碼器的記憶體不限，第 7 條）。畫面先用顯示卡自己畫的圖，不解碼，由 RFC 0261 留下的假播放器交。
-2. **解碼器放進 GPU process**：`grempreg` 帶 D3D12VA 的 release；`media_ffmpeg` 的硬體解碼器；解碼的 thread、訊息、上限、卡住、擋驅動的清單；假的解碼器。同一個假播放器改成送壓縮的封包。
+1. **Viz 收得下已經在 GPU 上的畫面**：取樣 NV12；把 D3D12 的 texture 包成 wgpu 的，用完才還；新的訊息 `CreateDecodedImage` 和張數的上限。
+2. **解碼器放進 GPU process**：`grempreg` 帶 D3D12VA 的 release；`media_ffmpeg` 的硬體解碼器；解碼的 thread、訊息、上限、卡住、擋驅動的清單；假的解碼器。
 3. **接上 `<video>`**：先試硬體、換軟體、拖曳、沒有人看時放掉、GPU process 重開、`drawImage`；量；預設打開。
 
-粗估 5 個 commit、6,000 行左右（一半是測試），比 RFC 0261 小一點。
+`crates` 多了約 13,000 行，一半以上是測試；開始前粗估的是 6,000。
 
 ## 缺點
 
@@ -285,8 +278,8 @@ RFC 0264 的第 4 段（`17349029`，2026-12-25 對過）又多一件：script �
    - 不選 D3D11：同一天先選了它，說好兩種都試過之後，D3D12 穩就改。Chromium 和 Firefox 都預設用它，被測得最多。但是 Viz 是 D3D12，它要有自己的 device：每次啟動慢 42 ms、主記憶體多 30 MiB，不管有沒有影片；每張還要在 GPU 上複製一次。
    - 不選另外建一個獨立的 D3D12 device：解碼弄壞它時 Viz 照樣畫，但是每次啟動慢 33 ms、主記憶體多 26 MiB，換到的事一次執行最多發生一次。
 4. **範圍和分三段照這份寫的**：三個平台共用的部分和 Windows 的 H.264；不做的在「不在範圍內」，三段在「分階段」。
-   - 為什麼：做完時 Windows 上的 MP4 就預設用硬體解碼；每一段都能各自 merge，前兩段和 RFC 0264 同時做。
-   - VP9 的 D3D12VA 這次就編進 `grempreg` 的 release，之後不用為了它再發一次。先不用：建解碼器的訊息只收 H.264。D3D11VA 不編，用不到。
+   - 為什麼：做完時 Windows 上的 MP4 就預設用硬體解碼；前兩段可以和 RFC 0264 同時做。
+   - VP9 的 D3D12VA 一起編進 `grempreg` 的 release，之後不用為了它再發一次。還沒有用到：建解碼器的訊息只收 H.264。D3D11VA 不編，用不到。
    - 不選連 VP9 一起做：要多等 RFC 0264 的第 2 段（WebM）；用 VP9 的主要是 YouTube，先要有 MSE，現在做看不太到差別。
 5. **解碼的 thread 在 CPU 上等一張解完，才告訴 renderer 有這一張**（比較在 `details.md` 的「誰等一張做完」）。等的時候顯示卡先解下一張（第 12 條）。
    - 為什麼：某一張解得慢或卡住時，只有那部影片受影響，整個視窗照樣畫；Viz 只會拿到做好的畫面，要寫的最少；macOS 的 VideoToolbox 本來就是解完才給，三個平台的「有這一張」是同一個意思。
@@ -334,7 +327,7 @@ RFC 0264 的第 4 段（`17349029`，2026-12-25 對過）又多一件：script �
    - 不選 720（Chromium 的桌面版到 2024 年 9 月寫的）：480p 用硬體就已經省將近一半。
 14. **`drawImage` 向 GPU process 要那一張回來，影片照樣用硬體**（第 3 段，2026-12-25；量到的和別人怎麼做在 `details.md` 的「script 要一張畫面」）。script 等它回來；同一張只讀一次。`createPattern`、`createImageBitmap` 也一樣。
    - 為什麼：只截一張縮圖的網頁，不會讓整部影片從此都用軟體。Firefox 也這樣做。
-   - 代價：多一種訊息，GPU process 多一段「畫出來、讀回來」。script 每張要等：開發機上連傳回 renderer 一起，1080p 約 5 到 6 ms，4K 約 15 到 20 ms；邊播真的影片邊要時比較快，約 3 ms 和 7 ms（`progress.md` 的「3e：`drawImage` 向 GPU process 要那一張」）（決定時只量了 GPU process 裡的那一段，1080p 1.3 到 2.9 ms、4K 3.7 到 5 ms）。顯示卡卡住時最多跟著等 10 秒（第 9 條），之後那部影片換軟體。
+   - 代價：多一種訊息，GPU process 多一段「畫出來、讀回來」。script 每張要等：開發機上連傳回 renderer 一起，1080p 約 5 到 6 ms，4K 約 15 到 20 ms；邊播真的影片邊要時比較快，約 3 ms 和 7 ms。決定時只量了 GPU process 裡的那一段，1080p 1.3 到 2.9 ms、4K 3.7 到 5 ms。顯示卡卡住時最多跟著等 10 秒（第 9 條），之後那部影片換軟體。
    - 不選那部影片改用軟體解：幾乎不用寫，但是第一次要從前一個 key frame 解起（隔 10 秒的，1080p 約 0.2 秒、4K 約 0.6 秒），之後 CPU 也回到 13% 和 23%。
    - 不選直接在顯示卡上畫到 canvas（Chromium、Ladybird）：我們的 canvas 在 renderer 裡用 CPU 畫，要先把它搬到顯示卡上。
 15. **第 3 段做完就預設打開，清單沒擋的顯示卡都用**（第 3 段，2026-12-25）。先在開發機的 AMD 上試過。兩個條件：
@@ -347,12 +340,12 @@ RFC 0264 的第 4 段（`17349029`，2026-12-25 對過）又多一件：script �
 
 ## 待決定
 
-沒有了。實作時再發現的，在那一步開始前決定。
+無。
 
 ## 之後的可能
 
 - Windows 的 VP9：同一條路，元件已經在 release 裡（第 4 條）；原型試過，像素相同。等 MSE。
-- macOS（VideoToolbox）和 Linux（VA-API 或 Vulkan Video）：共用的部分不用改。
+- macOS（VideoToolbox）和 Linux（VA-API 或 Vulkan Video）：共用的部分不用改。開始時先驗證這份在那個平台上沒有弄壞東西（`progress.md` 的「沒有試的」）。
 - 解析換成 Rust 的。
 - 自我檢查（第 8 條）：有人碰到解錯又不說錯的驅動時再看。
 - 讀回來的那一張（第 14 條）放在共用記憶體裡，不放在訊息裡：1080p 可以少約 3 ms、4K 少約 13 ms【推論】。要多一種 GPU process 寫、renderer 讀的共用記憶體（現在只有反過來的）。有網頁每一張都畫到 canvas 上、慢到看得出來時再做（`details.md` 的「script 要一張畫面」）。

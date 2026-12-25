@@ -4,9 +4,9 @@
 
 **這些事實怎麼來的**（2026-12-24）：
 
-- machopo 的現況是讀程式得到的（`eba556b7`）。
+- 做之前的 machopo 是讀程式得到的（`eba556b7`）。
 - Chromium 和 Firefox 是當天從原始碼讀的（Chromium 的 `main` 約 `668d4c04`，Firefox 約 `a98a0a57`），沒有開起來實測。
-- 「實測紀錄」是一個原型量的，不是 machopo：程式和怎麼跑在 `prototype/`。
+- 「實測紀錄」是一個原型量的，不是 machopo（標明的除外）：程式和怎麼跑在這個資料夾的 `prototype`，做完時刪掉了，在 `afd0c50a` 和它之前的歷史裡。
 - 標【推論】的是從讀到的東西推出來的，標【照記憶】的沒有查，標【粗估】的沒有根據可以算。
 
 ## 實測紀錄
@@ -133,7 +133,7 @@
 
 ### 多小的不用硬體
 
-2026-12-25 在開發機上量軟體解小影片的 CPU（`testsrc2` 加雜訊，30 fps，High，B-frame，400 kbps 到 6 Mbps；scoop 的 FFmpeg，兩條 thread，只在快的核心上，各跑 5 次取中位數，每次 3,000 張）。交給 Viz 要複製一次，用第 1 段量的 1080p 照像素算；硬體的用上面 D3D12 的 1080p 和 4K，它幾乎和大小無關，小的沒有量【推論】。
+2026-12-25 在開發機上量軟體解小影片的 CPU（`testsrc2` 加雜訊，30 fps，High，B-frame，400 kbps 到 6 Mbps；scoop 的 FFmpeg，兩條 thread，只在快的核心上，各跑 5 次取中位數，每次 3,000 張）。交給 Viz 要複製一次，用 `bench.py video` 量的 1080p 照像素算；硬體的用上面 D3D12 的 1080p 和 4K，它幾乎和大小無關，小的沒有量【推論】。
 
 | 高度 | 軟體解一張 | 加上複製 | 硬體一張 |
 | --- | --- | --- | --- |
@@ -380,7 +380,7 @@ FFmpeg 把一張交出來時，顯示卡可能還在解它，Viz 要等它做完
 
 另外兩種做法：
 
-- **畫面先交出去，Viz 畫之前看一眼 fence，還沒好就畫上一張**：解碼的 thread 不用等，但是要另外有人在它好了的時候叫醒 Viz（暫停時換一張，之後沒有下一個 frame）。多一條路，省下的只有那條 thread 的等待，先不做。
+- **畫面先交出去，Viz 畫之前看一眼 fence，還沒好就畫上一張**：解碼的 thread 不用等，但是要另外有人在它好了的時候叫醒 Viz（暫停時換一張，之後沒有下一個 frame）。多一條路，省下的只有那條 thread 的等待，沒有選。
 - **等的時候先把下一張交給顯示卡**，也能少等，而且不影響介面。先照一次一張寫（2026-12-24），真的解碼器接上之後量了，選了它，最多 2 張同時在解（2026-12-25，`README.md` 的第 12 條）：
   - 別人：Chromium 的 D3D12 解碼器最多 4 張同時在做（`GetMaxDecodeRequests()`），GStreamer 4 張（`ASYNC_DEPTH`），Ladybird 2 張（`MAX_FRAMES_DECODING`；和我們一樣在 CPU 上等，最接近）。Firefox 在 Windows 上交了就往下做，不等。macOS 上三家都用 VideoToolbox 的非同步（`kVTDecodeFrame_EnableAsynchronousDecompression`），也是先交下一張。只有 Firefox 在 Linux 上用 VA-API 時每張都等完（`vaSyncSurface`）。
   - 照播放的速度沒有差：有 B-frame 的影片，FFmpeg 晚一兩張才交出來，那時早就解完，不用等；沒有 B-frame 的 4K 60 fps，一張等 8.5 ms，來得及。
@@ -397,7 +397,7 @@ FFmpeg 把一張交出來時，顯示卡可能還在解它，Viz 要等它做完
   - 怎麼量的：RX 7900 XTX，在 repo 的暫存副本裡加一個開關，走和 GPU process 裡一樣的解碼 thread，最多 4 包在路上，畫面一到就還；不含 process 之間的訊息。一部影片從建解碼器到最後一張，三種輪流，第一輪不算，再跑 5 輪取中位數。影片是 `testsrc2` 加雜訊，兩部是原型的，另外兩部只改 `-bf`（4K 有 B-frame 的用 `veryfast`）。副本沒有留。
   - 做好之後再量一次（同一天，同樣的影片和量法，程式是做好的那一份，只多一個改張數的開關）：
 
-    | 影片（60 fps） | 一次一張 | 兩張同時（現在的） | 追 10 秒（600 張）差多少 |
+    | 影片（60 fps） | 一次一張 | 兩張同時（選的） | 追 10 秒（600 張）差多少 |
     | --- | ---: | ---: | ---: |
     | 1080p，有 B-frame，300 張 | 311 ms | 306 ms | 沒有差 |
     | 1080p，沒有，300 張 | 412 ms | 306 ms | 0.21 秒（0.82 → 0.61） |
@@ -408,7 +408,7 @@ FFmpeg 把一張交出來時，顯示卡可能還在解它，Viz 要等它做完
 
 ### 5. 畫面的號碼誰配
 
-- **解碼器自己數「第幾張」，renderer 要用時再配 shared image 的號碼**（看法）：shared image 的號碼照舊只有 renderer 會配，建立、銷毀、額度的規則都不變；不要的那幾張不佔號碼。多一則很短的訊息，軟體解碼時本來就有這一則。
+- **解碼器自己數「第幾張」，renderer 要用時再配 shared image 的號碼**（選的）：shared image 的號碼照舊只有 renderer 會配，建立、銷毀、額度的規則都不變；不要的那幾張不佔號碼。多一則很短的訊息，軟體解碼時本來就有這一則。
 - renderer 先給一串號碼，解碼器照順序用：少一則訊息，但是一包不一定剛好一張畫面，順序也不同，沒用到的號碼要記著還回去。
 - GPU process 配（Chromium 的畫面帶著它自己的 mailbox）：shared image 的號碼變成兩邊都會配，要分開範圍。
 
@@ -523,7 +523,7 @@ FFmpeg 的 D3D12 解碼自己等 fence 時也沒有期限，靠 Windows 叫醒�
 
 - **Meteor Lake 和 Arrow Lake 一定要處理**：我們要做的就是「直接取樣 FFmpeg 解出來的 texture」，兩個不相干的程式在 Arc 140T（Arrow Lake）上這樣做，顏色都壞了，H.264 也是。Meteor Lake 沒有人回報過 D3D12 的，是照 Chromium 的 450、467 和 Firefox 的 1933755 推的：它們都把這兩代放在一起【推論】。
 - **改回 D3D11 也躲不掉**：第 3 項的 D3D11 是解完複製到共用的 NV12、給 Viz 的 D3D12 開，而 Chromium 的 467 說的就是這兩代這樣做畫面會花。所以不影響第 3 項的選擇。
-- **為什麼不多複製一次**：這兩代的電腦用得到硬體，最合「有硬體就用硬體」。但是沒有機器可以看有沒有修好，沒修好的話使用者看到的是壞掉的顏色，比用軟體差。之後有人能試時再加。那時先試不用複製的：Ladybird 那台上，Media Foundation 配的 texture 直接取樣是對的，所以差別可能在怎麼配。FFmpeg 平常配的沒有帶 resource flag；我們會請它配成可以同時存取的（「真的解碼器要接上的」），也許這樣就好【推論】。
+- **為什麼不多複製一次**：這兩代的電腦用得到硬體，最合「有硬體就用硬體」。但是沒有機器可以看有沒有修好，沒修好的話使用者看到的是壞掉的顏色，比用軟體差。之後有人能試時再加。那時先試不用複製的：Ladybird 那台上，Media Foundation 配的 texture 直接取樣是對的，所以差別可能在怎麼配。FFmpeg 平常配的沒有帶 resource flag；我們請它配成可以同時存取的（「接 FFmpeg 的 D3D12VA 要顧到的」），也許這樣就好【推論】。
 - **舊的 Intel 只讓一個用硬體**：上限本來就要數（第 8 項），這裡只是把 32 換成 1。前一個的 command queue 真的放掉了，才算空出來。讓所有解碼器共用一個 queue 可以不用限，但是要改 fork。
 - **怎麼認**：wgpu 就給廠商、裝置、名字和驅動版本（`AdapterInfo`）。Meteor Lake 和 Arrow Lake 照 Chromium 的裝置編號（`0x7D` 和 `0xB6` 開頭）；舊的 Intel 只看名字：有「HD」的，或有「Iris」、沒有「Xe」的。這樣也會算到比較新的桌上型內顯，例如 UHD 770，寧可多擋。
   - GStreamer 的條件是內顯，加上 feature level 12_0 以下或名字有「HD」；它要的是第 11 代以前的（函式就叫 `is_intel_gen11_or_older`）。不照抄：wgpu 沒有給 feature level；而第 9 到 11 代叫 Iris 的（例如 Iris Plus）是 12_1，它也漏掉了【推論】。
@@ -566,7 +566,7 @@ FFmpeg 的 D3D12 解碼自己等 fence 時也沒有期限，靠 Windows 叫醒�
 - **為什麼放在訊息裡**：這條通道的共用記憶體只有 renderer 寫得進去，GPU process 只能讀，所以 GPU process 被攻破也動不了 renderer 的記憶體（「安全」）。反過來的那一種還沒有，為了每張省幾 ms 先不做（`README.md` 的「之後的可能」）。Firefox 放在共用記憶體裡。
 - **自己一條 thread、讀完就結束**：要等顯示卡，IO thread 和 Viz 都不能等；讀的時候少，不留著。
 - **不用 wgpu 的等**：`Device::poll` 等的時候拿著一把鎖，Viz 要顯示下一個 frame 也要它。改成每 200 µs 看一次好了沒。
-- **一個 renderer process 一次一張**：這樣 GPU process 替一個 renderer 拿著的，最多一張的像素。renderer 裡會要的不只 main thread：每個 canvas 有自己的 thread，影像的 thread 也會（`README.md` 的「和 RFC 0264 同時做」），所以在 renderer 這一側排隊。
+- **一個 renderer process 一次一張**：這樣 GPU process 替一個 renderer 拿著的，最多一張的像素。renderer 裡會要的不只 main thread：每個 canvas 有自己的 thread，影像的 thread 也會（`README.md` 的「script 要一張畫面」），所以在 renderer 這一側排隊。
 - **做成 image 之後也讀得到**：網頁要畫的通常就是正在顯示的那一張。所以 Viz 記著那個 image，它不在了才算沒有。
 
 ## 其他瀏覽器怎麼做
@@ -657,7 +657,7 @@ Firefox 在 Windows 上關掉硬體解碼的（`GfxInfo.cpp`），從它們的 b
 - NVIDIA GTX 1650 和 Intel UHD 630 各 27 張、AMD 214 張，和軟體解的每個 byte 都一樣（moonlight-qt-deps 的 84）；NVIDIA RTX 3080 Ti 的最後一張和 Media Foundation 解的一樣（plugcam 的 71）。
 - 這些都是讀回來比的，讀回來對不表示直接取樣也對（上面的 Arc 140T）。直接取樣的，Veyra 在 NVIDIA 上就是這樣用，沒有查到顏色壞掉的回報。
 
-## machopo 已經有、用得上的
+## 用到的、原本就有的
 
 | 什麼 | 在哪裡 |
 | --- | --- |
@@ -671,9 +671,9 @@ Firefox 在 Windows 上關掉硬體解碼的（`GfxInfo.cpp`），從它們的 b
 | 卡住就結束 GPU process（Windows 30 秒） | `viz` 的 `gpu_watchdog.rs`，只看 `VizCompositorThread` 和 `CrGpuMain` |
 | 不用 `<video>` 也能餵 Viz | `crates/shell/tests/it/videos.rs`、`scripts/bench.py video` |
 
-## 真的解碼器要接上的
+## 接 FFmpeg 的 D3D12VA 要顧到的
 
-第 1 段和第 2 段的 2a 到 2c（2026-12-24）用假的解碼器做完了 Viz、訊息和 renderer 那一側（假的用 FFmpeg 在 CPU 上解，畫面放在和 D3D12 的解碼器一樣的 texture 裡）。換成真的（FFmpeg 的 D3D12VA）時要接上這些，2026-12-25 都接上了（2d）：
+Viz、訊息和 renderer 那一側是先用假的解碼器做的。換成真的時要顧到這些，都做了：
 
 - **換大小時再看一次**：FFmpeg 讀到新的 SPS、問要用什麼格式的時候，新的大小照 `is_for_gpu` 和顯示卡說的再看一次，不行就說錯（`README.md` 的「什麼時候用硬體」）。
 - **能有幾個**：工廠的 `most` 回 `gpu_driver_bug_list::most_decoders` 說的；沒有 `TEXTURE_FORMAT_NV12` 的顯示卡沒有硬體解碼。
@@ -686,13 +686,13 @@ Firefox 在 Windows 上關掉硬體解碼的（`GfxInfo.cpp`），從它們的 b
 
 ### fork 的 `machopo-v9.1-2`
 
-2026-12-25 確認內容（`README.md` 的第 11 條）、試編、發 release（fork 的 `6f19a8a8cc`）。三個平台和 fuzzer 用的那一份，四種格式的樣本都和 `ffmpeg` 解的一樣。發之前先用內容完全一樣的暫存副本，在開發機的顯示卡上解過（`progress.md` 的「2d 的草稿在顯示卡上試」）。
+2026-12-25 確認內容（`README.md` 的第 11 條）、試編、發 release（fork 的 `6f19a8a8cc`）。三個平台和 fuzzer 用的那一份，四種格式的樣本都和 `ffmpeg` 解的一樣。發之前先用內容完全一樣的暫存副本，在開發機的顯示卡上解過。
 
 | 放什麼 | 為什麼 | 不放的話 |
 | --- | --- | --- |
 | H.264 和 VP9 的 D3D12VA，只有 Windows；綁定多了 `AVHWDeviceContext` 那幾個型別和函式 | 第 2 條、第 4 條 | 沒有硬體解碼 |
 | 上游的 `622fa044e3`、`c8e73da218`、`6c3b7c053c` | 壞掉的 H.264 讓硬體解碼的那條路**用到已經放掉的記憶體**；讀到 null；device 的參考不還 | 網頁的影片可以在 GPU process 裡弄壞記憶體 |
-| 上游的另外 14 條（下表） | 我們編進去的解碼器的越界、卡死 | 現在的 `<audio>` 和之後軟體解的 `<video>` 都碰得到，在 renderer 的 sandbox 裡 |
+| 上游的另外 14 條（下表） | 我們編進去的解碼器的越界、卡死 | `<audio>` 和軟體解的 `<video>` 都碰得到，在 renderer 的 sandbox 裡 |
 | 我們自己的：送影片資料的 buffer 一直 map 著（`d3d12va_decode.c`，三十幾行） | Chromium 的 510：Intel 的驅動在 unmap 時有問題，它對所有 Intel 都這樣避開 | Intel 上可能出事，不知道會怎樣。**放了也沒有 Intel 的機器可以確認** |
 | `link.txt` 不列 `atomic`，綁定加 `AV_CODEC_FLAG_UNALIGNED` | `crates/media_ffmpeg/README.md` 記著的兩件 | 照舊自己補 |
 
