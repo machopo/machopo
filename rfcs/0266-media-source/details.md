@@ -35,7 +35,7 @@
 | 哪裡有 `MediaSource` | 頁面、dedicated worker | 頁面 | 頁面、dedicated worker |
 | `ManagedMediaSource` | 沒有 | 沒有 | 有 |
 | 收的容器 | WebM、MP4、`audio/mpeg`、`audio/aac`；`video/mp2t` 看怎麼編的 | WebM、MP4；`audio/mpeg`、`audio/aac` 只有 nightly | WebM、MP4 等，看平台 |
-| 拆在哪裡 | main thread（在 worker 裡就是 worker 的），一個 task 最多 128 KiB | demuxer 的 `TaskQueue`，不在 main thread | `SourceBufferPrivate` 的 `WorkQueue`，預設是 main，平台可以給別的 |
+| 拆在哪裡 | main thread（在 worker 裡就是 worker 的），一個 task 最多 128 KiB | demuxer 的 `TaskQueue`，不在 main thread | 平台決定；macOS、iOS 在自己的 `WorkQueue`（`SourceBufferPrivateAVFObjC` 的 `m_appendQueue`），不在 main thread |
 | 怎麼拆 | 自己的 `StreamParser`，推的 | `ContainerParser` 找段落的邊界，再用一般的 demuxer 讀那一段 | 平台的 parser，推的 |
 | 放在哪裡 | `SourceBufferStream`：一段一段的 `SourceBufferRange`，每段照 GOP 索引 | `TrackBuffersManager`：一段一個陣列 | `TrackBuffer` 的 `SampleMap` |
 | 額度 | 每條軌：影像 150 MiB、聲音 12 MiB；低階的機器 30、2 | 每個 `SourceBuffer`：有影像的 150 MiB、只有聲音的 20 MiB | 每個 `SourceBuffer` 304 MB（註解寫的），只有聲音的是它的一成 |
@@ -59,6 +59,20 @@ Chromium 的大小（`.cc` 的行數）：`chunk_demuxer` 1,689、`source_buffer
 | `isTypeSupported()` | `mime.rs`，拿掉 `audio/mpeg` 這些不收的容器 |
 | 播放、對時、解碼 | `Player`。它用 `DataSource` 的地方：`interrupt`、`abort`（MSE 也要）；`byte_len`、`kept_from`、`available`、`set_byte_rate`（只對檔案有意義） |
 | 影像換設定 | RFC 0264：另外建一個解碼器 |
+
+## 拆一段要多久
+
+2026-12-25 量的，Ryzen AI 9 HX 370，release。檔案整個在記憶體裡，用現有的 `Demuxer` 拆，每一張複製成自己的一塊、照時間放進 `BTreeMap`；跑 15 次取中間的。「複製」是 `appendBuffer()` 回來之前一定要做的那一次（之後 script 可能會改那塊資料），寫進沒有用過的記憶體。慢的那一列綁在這台最慢的核心上。
+
+| 影片 | 大小 | 複製 | 拆 |
+| --- | --- | --- | --- |
+| 1080p60 H.264，20 秒，分段的 MP4 | 12.6 MB | 約 3 ms | 4.4 ms |
+| 4K60 H.264，16 秒，分段的 MP4 | 22.7 MB | 5.5 ms | 3.5 ms |
+| 同上，最慢的核心 | 22.7 MB | 6.9 ms | 9.3 ms |
+| 1080p60 VP9，20 秒，WebM | 16.0 MB | 約 4 ms | 2.3 ms |
+
+- 花多久看有幾張，不看多大：一張 1 到 2 µs，慢的核心 5 µs，其中包含把那一張複製成自己的一塊。
+- 播放器一次餵 2 到 10 秒：4K60 餵 5 秒，拆約 1 ms，慢的核心約 3 ms。
 
 ## WPT
 
