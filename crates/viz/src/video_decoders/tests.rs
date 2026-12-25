@@ -54,6 +54,11 @@ enum Does {
     FailsAfterOne,
     /// It fails as it is told that no more packets come.
     FailsAtTheEnd,
+    /// It is of another size than the packets before: it gives them if there was none,
+    /// and else says so.
+    IsOfAnotherSize,
+    /// It is said to be of another size, even if there was no packet before.
+    IsOfNoSize,
     /// The device is gone, as Windows has it when a driver fails, and the call
     /// fails.
     #[cfg(windows)]
@@ -140,6 +145,7 @@ impl PictureDecoderFactory for FakeDriver {
             waits_to_go: false,
             fails: false,
             fails_at_the_end: false,
+            has_a_size: false,
         }))
     }
 }
@@ -169,6 +175,8 @@ struct Fake {
     waits_to_go: bool,
     fails: bool,
     fails_at_the_end: bool,
+    /// It was sent something before.
+    has_a_size: bool,
 }
 
 impl FakeDriver {
@@ -210,6 +218,10 @@ impl PictureDecoder for Fake {
         let is = |does: Does| packet[0] == does as u8;
         if is(Does::Fails) {
             return Err("the driver fails".into());
+        }
+        let had_a_size = std::mem::replace(&mut self.has_a_size, true);
+        if is(Does::IsOfNoSize) || is(Does::IsOfAnotherSize) && had_a_size {
+            return Err(SizeChanged.into());
         }
         #[cfg(windows)]
         if is(Does::LosesTheDevice) {
@@ -1062,6 +1074,79 @@ fn what_the_gpu_was_at_as_the_decoder_fails_still_comes() {
     client.assert_told(1, &[LOST]);
     process.wait_until_all_is_over();
     client.assert_told_nothing();
+}
+
+/// Where the pictures become of another size, those of before come first, and
+/// another decoder goes on from there: its client hears nothing of it.
+#[test]
+fn another_decoder_goes_on_at_another_size() {
+    let process = Process::new();
+    let mut client = process.client(RENDERER);
+    client.create(1);
+    let packets = [
+        (Does::TakesLong, 1),
+        (Does::IsOfAnotherSize, 1),
+        (Does::Gives, 1),
+    ];
+    decode_together(&process, &mut client, &packets);
+    process.wait_for_a_call_that_waits();
+    client.assert_told_nothing();
+    let mut did = vec![Did::Said(true), Did::Made];
+    did.extend([Did::Sent; 3]);
+    assert_eq!(process.did(), did);
+    process.let_it_go_on();
+    client.assert_told(1, &[picture(0, 40), taken(1), picture(1, 80), taken(1)]);
+    client.assert_told(1, &[picture(2, 120), taken(1)]);
+    // The first is gone before the next is there: they aren't two at once.
+    let mut did = vec![Did::Dropped, Did::Said(false), Did::Said(true), Did::Made];
+    did.extend([Did::Sent; 2]);
+    assert_eq!(process.did(), did);
+    drop(client);
+    process.wait_until_all_is_over();
+}
+
+/// Only one other is made for a packet: if that can't take it either, whatever it
+/// says, the client decodes it, after the pictures of before. And none is for one
+/// that fails.
+#[test]
+fn a_packet_is_sent_to_two_decoders_at_most() {
+    let process = Process::new();
+    let mut client = process.client(RENDERER);
+    let made = |did: Vec<Did>| did.iter().filter(|did| **did == Did::Made).count();
+    for (does, count) in [(Does::IsOfNoSize, 2), (Does::Fails, 1)] {
+        client.create(1);
+        decode_together(&process, &mut client, &[(Does::Gives, 1), (does, 1)]);
+        client.assert_told(1, &[picture(0, 40), taken(1), LOST]);
+        client.release(1, 0);
+        process.wait_until_all_is_over();
+        client.assert_told_nothing();
+        assert_eq!(made(process.did()), count);
+    }
+}
+
+/// A client that has no use any more for the packet that is of another size has no
+/// decoder made for it.
+#[test]
+fn no_other_decoder_is_made_for_what_is_forgotten() {
+    let process = Process::new();
+    let mut client = process.client(RENDERER);
+    client.create(1);
+    let packets = [(Does::TakesLong, 1), (Does::IsOfAnotherSize, 1)];
+    decode_together(&process, &mut client, &packets);
+    process.wait_for_a_call_that_waits();
+    process.did();
+    client.tell(1, VideoDecoderMsg::Reset);
+    process.let_it_go_on();
+    client.assert_taken(1, 2);
+    process.wait_until("it is let go of", |process| !process.did.is_empty());
+    client.decode(1, 200, Does::Gives, 1);
+    // The one that came too late had a number.
+    client.assert_told(1, &[picture_in(1, 1, 200), taken(1)]);
+    let mut did = vec![Did::Dropped, Did::Said(false), Did::Said(true), Did::Made];
+    did.push(Did::Sent);
+    assert_eq!(process.did(), did);
+    drop(client);
+    process.wait_until_all_is_over();
 }
 
 /// Told that no more packets come, a decoder gives the pictures it kept, says

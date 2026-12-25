@@ -124,6 +124,13 @@ impl Context {
         (context.width, context.height)
     }
 
+    /// What is in the field that is for its user, which FFmpeg only keeps.
+    #[cfg(windows)]
+    pub fn opaque(&self) -> *mut std::ffi::c_void {
+        // SAFETY: as for `picture_size`.
+        unsafe { self.0.as_ref() }.opaque
+    }
+
     /// Forgets the packets sent, and a `finish`.
     pub fn flush(&mut self) {
         // SAFETY: an open decoder. Frames given out keep their data.

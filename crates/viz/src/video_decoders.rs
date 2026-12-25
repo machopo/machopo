@@ -50,6 +50,20 @@ const STUCK: Duration = Duration::from_secs(5);
 /// decodes by itself.
 pub type CantDecode = Box<dyn std::error::Error + Send + Sync>;
 
+/// Why a decoder doesn't take a packet that another may: the pictures are of
+/// another size from there on, and it only knows how to go on from those of its own
+/// (Chromium's `AcceleratedVideoDecoder::kConfigChange`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SizeChanged;
+
+impl std::fmt::Display for SizeChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the pictures are of another size from here on")
+    }
+}
+
+impl std::error::Error for SizeChanged {}
+
 /// What decodes on the GPU (Chromium's `media::VideoDecoder`, as
 /// `MojoVideoDecoderService` has one), asked by the one thread that it is made
 /// on. After an error it is of no use.
@@ -58,7 +72,8 @@ pub type CantDecode = Box<dyn std::error::Error + Send + Sync>;
 /// wrong when one goes on after that.
 pub trait PictureDecoder {
     /// Takes the next packet, which isn't empty, after it was asked for all the
-    /// pictures of the one before.
+    /// pictures of the one before. If it fails with [`SizeChanged`], another is made
+    /// in its place, and sent the packet again.
     fn send(&mut self, packet: &[u8], time: Option<Duration>) -> Result<(), CantDecode>;
 
     /// There are no more packets: it gives the pictures that it has left.
@@ -89,6 +104,14 @@ pub struct Decoded {
     /// Its packet's: none if it isn't shown.
     pub time: Option<Duration>,
     pub info: DecodedPictureInfo,
+}
+
+/// `codec` as FFmpeg's decoders are asked for it, by the GPU or not.
+pub(crate) fn ffmpeg_codec(codec: VideoCodec) -> media_ffmpeg::VideoCodec {
+    match codec {
+        VideoCodec::H264 => media_ffmpeg::VideoCodec::H264,
+        VideoCodec::Vp9 => media_ffmpeg::VideoCodec::Vp9,
+    }
 }
 
 /// `time` for what gives the pictures back with a number: its microseconds, or
@@ -830,6 +853,28 @@ impl DecoderThread {
         if packet.data.is_empty() {
             return Ok(());
         }
+        if let Err(error) = self.send_to_decoder(&packet, epoch) {
+            if !error.is::<SizeChanged>() {
+                return Err(error);
+            }
+            // As after a reset, but that the client has yet to have those of before.
+            self.give_all(epoch)?;
+            self.forget();
+            if !self.decoder.state().has_use_for(epoch) {
+                return Ok(());
+            }
+            // One that isn't made from those needs nothing else. The others fail
+            // now: their client decodes them by itself. So does a new one that says
+            // the same, or this would never end.
+            self.send_to_decoder(&packet, epoch)?;
+        }
+        // It may be megabytes, and the pictures may have to wait.
+        drop(packet);
+        self.take_pictures(epoch)
+    }
+
+    /// Gives it to what decodes, which is made for it if there is none.
+    fn send_to_decoder(&mut self, packet: &Packet, epoch: u64) -> Result<(), CantDecode> {
         let made = match &mut self.made {
             Some(made) => made,
             None => {
@@ -851,10 +896,7 @@ impl DecoderThread {
         self.slot.call(|| {
             let _span = trace_event::trace_event!("VideoDecoder::Decode");
             made.decoder.send(&packet.data, packet.time)
-        })?;
-        // It may be megabytes, and the pictures may have to wait.
-        drop(packet);
-        self.take_pictures(epoch)
+        })
     }
 
     /// Takes the pictures that there are without another packet, and gives the

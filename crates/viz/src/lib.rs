@@ -99,7 +99,7 @@ pub use thread::{
 };
 pub use video_decoders::{
     CantDecode, ClientVideoDecoders, Decoded, PastRoom, PictureDecoder, PictureDecoderFactory,
-    UnfinishedPicture, VideoDecoders,
+    SizeChanged, UnfinishedPicture, VideoDecoders,
 };
 #[cfg(target_os = "macos")]
 pub use video_toolbox_video_decoder::VideoToolboxDecoders;

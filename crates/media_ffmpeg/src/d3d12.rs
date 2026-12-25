@@ -22,6 +22,10 @@ use crate::video::{ColorSpace, VideoCodec, VideoLimits, pixel_aspect_of, positiv
 /// has heard of it.
 pub type IsForGpu = fn(width: u32, height: u32) -> bool;
 
+/// What `opaque` of the context is, for [`get_format`]: none, which is null, once
+/// the size of the pictures changed and FFmpeg isn't to decode any more.
+type Asked = Option<IsForGpu>;
+
 pub struct D3d12VideoDecoder {
     context: Context,
     limits: VideoLimits,
@@ -60,7 +64,13 @@ impl D3d12VideoDecoder {
 
     /// Gives the decoder a packet: one picture, as the container has it.
     /// `timestamp` comes back with the picture, in whatever unit it is.
+    ///
+    /// With VP9 it fails with [`Error::SizeChanged`] once the pictures are of
+    /// another size, before the driver has heard of it, and takes no more after
+    /// that. Another decoder that is sent the same packet goes on, if that is
+    /// made from no picture before it.
     pub fn send(&mut self, packet: &[u8], timestamp: i64) -> Result<(), Error> {
+        self.check_size()?;
         self.context
             .send(packet, timestamp)
             .map_err(|error| self.refused(error))
@@ -71,6 +81,7 @@ impl D3d12VideoDecoder {
     /// when it takes one to give a picture. After a `send`, until it gives
     /// `None`.
     pub fn receive(&mut self) -> Result<Option<UnfinishedVideoFrame>, Error> {
+        self.check_size()?;
         let frame = self
             .context
             .receive()
@@ -81,12 +92,28 @@ impl D3d12VideoDecoder {
     /// Says there are no more packets: `receive` gives the pictures the
     /// decoder still holds.
     pub fn finish(&mut self) {
-        self.context.finish();
+        // It would go on with what is left of the last packet.
+        if self.check_size().is_ok() {
+            self.context.finish();
+        }
+    }
+
+    /// That FFmpeg may be asked for something. Once the size changed it has
+    /// let go of the driver's decoder, and still takes the pictures for the
+    /// driver's.
+    fn check_size(&self) -> Result<(), Error> {
+        if self.context.opaque().is_null() {
+            return Err(Error::SizeChanged);
+        }
+        Ok(())
     }
 
     /// `error`, or that the pictures aren't for the GPU: FFmpeg only says that
     /// it got none.
     fn refused(&self, error: Error) -> Error {
+        if let Err(changed) = self.check_size() {
+            return changed;
+        }
         let (width, height) = self.context.picture_size();
         let size = positive(width).zip(positive(height));
         let is_for_gpu = size.is_none_or(|(width, height)| (self.is_for_gpu)(width, height));
@@ -144,6 +171,13 @@ impl Drop for DeviceContext {
 
 /// Has the driver decode, or no one: FFmpeg would do it by itself if it were
 /// let.
+///
+/// It asks again when the size changes. A picture of VP9 may then be made from
+/// ones of the size before: FFmpeg makes another decoder of the driver's, which
+/// doesn't know those, and has it make the picture from the texture that it is
+/// writing to, without a word (`ff_d3d12va_get_surface_index`). So the driver is
+/// given no VP9 of a second size. H.264 changes its size only where nothing before
+/// is needed.
 unsafe extern "C" fn get_format(
     context: *mut ffi::AVCodecContext,
     offered: *const ffi::AVPixelFormat::Type,
@@ -153,16 +187,20 @@ unsafe extern "C" fn get_format(
     };
     // SAFETY: FFmpeg calls it on the thread that has it decode, with the
     // decoder's context, which it leaves alone meanwhile. `opaque` is what
-    // `D3d12VideoDecoder::new` had put there before FFmpeg had the context.
-    let (width, height, by_the_cpu, is_for_gpu) = unsafe {
-        let is_for_gpu = std::mem::transmute::<*mut c_void, IsForGpu>((*context).opaque);
-        let context = &*context;
-        (
-            context.width,
-            context.height,
-            context.sw_pix_fmt,
-            is_for_gpu,
-        )
+    // `D3d12VideoDecoder::new` had put there before FFmpeg had the context, or the
+    // null that is written here, which is none.
+    let (width, height, by_the_cpu, asked) = unsafe {
+        let context = &mut *context;
+        // What it answered before stays there.
+        let is_again = context.pix_fmt == AV_PIX_FMT_D3D12;
+        if is_again && context.codec_id == VideoCodec::Vp9.id() {
+            context.opaque = std::ptr::null_mut();
+        }
+        let asked = std::mem::transmute::<*mut c_void, Asked>(context.opaque);
+        (context.width, context.height, context.sw_pix_fmt, asked)
+    };
+    let Some(is_for_gpu) = asked else {
+        return AV_PIX_FMT_NONE;
     };
     let mut offered = offered;
     let is_offered = loop {
@@ -343,15 +381,33 @@ mod tests {
     /// What FFmpeg is told to decode to, of `offered`, pictures of `size`: the
     /// last is what it has them in if it decodes them itself.
     fn picked(offered: &[ffi::AVPixelFormat::Type], size: (c_int, c_int)) -> c_int {
+        picked_in_turn(VideoCodec::H264, offered, &[size])[0]
+    }
+
+    /// The same of `codec`, as the size of its pictures becomes each of `sizes`.
+    fn picked_in_turn(
+        codec: VideoCodec,
+        offered: &[ffi::AVPixelFormat::Type],
+        sizes: &[(c_int, c_int)],
+    ) -> Vec<c_int> {
         let by_the_cpu = offered.last().copied().unwrap_or(AV_PIX_FMT_NONE);
         let offered = [offered, &[AV_PIX_FMT_NONE]].concat();
         // SAFETY: a context of our own, never opened, freed once.
         unsafe {
             let mut context = ffi::avcodec_alloc_context3(ptr::null());
-            ((*context).width, (*context).height) = size;
+            (*context).codec_id = codec.id();
             (*context).sw_pix_fmt = by_the_cpu;
             (*context).opaque = is_wide as IsForGpu as *mut c_void;
-            let picked = get_format(context, offered.as_ptr());
+            let pick = |size: &(c_int, c_int)| {
+                ((*context).width, (*context).height) = *size;
+                let picked = get_format(context, offered.as_ptr());
+                // As FFmpeg does, if it is told one.
+                if picked != AV_PIX_FMT_NONE {
+                    (*context).pix_fmt = picked;
+                }
+                picked
+            };
+            let picked = sizes.iter().map(pick).collect();
             ffi::avcodec_free_context(&mut context);
             picked
         }
@@ -376,6 +432,105 @@ mod tests {
         for size in [(0, 0), (640, 0), (640, -1), (c_int::MIN, 1)] {
             assert_eq!(picked(&offered, size), AV_PIX_FMT_NONE, "{size:?}");
         }
+    }
+
+    /// The driver hears of one size of VP9, which may be odd, and of nothing after
+    /// another, not even of the first again. Of H.264 it hears of any.
+    #[test]
+    fn the_driver_is_given_one_size_of_vp9() {
+        let offered = [AV_PIX_FMT_D3D12, AV_PIX_FMT_YUV420P];
+        let sizes = [(853, 481), (640, 360), (853, 481)];
+        let of_vp9 = [AV_PIX_FMT_D3D12, AV_PIX_FMT_NONE, AV_PIX_FMT_NONE];
+        assert_eq!(picked_in_turn(VideoCodec::Vp9, &offered, &sizes), of_vp9);
+        let of_h264 = [AV_PIX_FMT_D3D12; 3];
+        assert_eq!(picked_in_turn(VideoCodec::H264, &offered, &sizes), of_h264);
+        // One that wasn't for the GPU doesn't count: the driver had none of it.
+        let sizes = [(360, 640), (640, 360)];
+        let of_vp9 = [AV_PIX_FMT_NONE, AV_PIX_FMT_D3D12];
+        assert_eq!(picked_in_turn(VideoCodec::Vp9, &offered, &sizes), of_vp9);
+    }
+
+    /// The packets of a file that `tests/samples` has.
+    fn packets(mut file: &'static [u8]) -> Vec<&'static [u8]> {
+        let mut take = |len: usize| file.split_off(..len).unwrap();
+        let mut number = || u32::from_le_bytes(take(4).try_into().unwrap()) as usize;
+        let [_codec, _rate, _channels] = [number(), number(), number()];
+        let (extradata, count) = (number(), number());
+        take(extradata);
+        let packet = |_| {
+            let len = u32::from_le_bytes(take(4).try_into().unwrap());
+            take(len as usize)
+        };
+        (0..count).map(packet).collect()
+    }
+
+    /// Has FFmpeg decode by itself where the driver would, and takes that for the
+    /// driver when it asks again.
+    unsafe extern "C" fn as_if_by_the_driver(
+        context: *mut ffi::AVCodecContext,
+        offered: *const ffi::AVPixelFormat::Type,
+    ) -> ffi::AVPixelFormat::Type {
+        // SAFETY: what FFmpeg gives `get_format`.
+        unsafe {
+            if (*context).pix_fmt == AV_PIX_FMT_NONE {
+                return (*context).sw_pix_fmt;
+            }
+            (*context).pix_fmt = AV_PIX_FMT_D3D12;
+            get_format(context, offered)
+        }
+    }
+
+    /// It says so at the packet that has the other size, which another decoder
+    /// goes on from if it needs none before it, and is of no use after that.
+    #[test]
+    fn a_decoder_of_vp9_ends_at_another_size() {
+        let limits = VideoLimits {
+            max_side: 8192,
+            max_pixels: 8192 * 4352,
+        };
+        let decoder = || D3d12VideoDecoder {
+            context: Context::new(VideoCodec::Vp9.id(), &[], |context| {
+                context.get_format = Some(as_if_by_the_driver);
+                context.opaque = is_wide as IsForGpu as *mut c_void;
+                context.thread_count = 1;
+            })
+            .unwrap(),
+            limits,
+            is_for_gpu: is_wide,
+        };
+        // That it is of the CPU's is all that is wrong with one.
+        let gives_one = |decoder: &mut D3d12VideoDecoder| {
+            assert_eq!(decoder.receive().err(), Some(Error::Unsupported));
+            assert!(decoder.receive().unwrap().is_none());
+        };
+        let small = packets(include_bytes!("../tests/samples/vp9_444.packets"));
+        let large = packets(include_bytes!("../tests/samples/vp9.packets"));
+
+        // Has the first of the pictures kept shown again, which says no size.
+        let again: &[u8] = &[0b1010_1000];
+
+        let mut first = decoder();
+        first.is_for_gpu = |_, _| true;
+        for packet in small.iter().chain([&again]) {
+            assert_eq!(first.send(packet, 0), Ok(()));
+            gives_one(&mut first);
+        }
+        for packet in [large[0], again, large[1], small[0]] {
+            assert_eq!(first.send(packet, 0), Err(Error::SizeChanged));
+            assert_eq!(first.receive().err(), Some(Error::SizeChanged));
+        }
+        first.finish();
+        assert_eq!(first.receive().err(), Some(Error::SizeChanged));
+        // FFmpeg wasn't told that.
+        assert_ne!(first.context.send(large[0], 0), Err(Error::Finished));
+
+        let mut second = decoder();
+        for packet in &large[..2] {
+            assert_eq!(second.send(packet, 0), Ok(()));
+            gives_one(&mut second);
+        }
+        // From where it needs those before it there is no going on.
+        assert_eq!(decoder().send(large[1], 0), Err(Error::InvalidData));
     }
 
     /// What FFmpeg gives as a picture that the driver decodes: `texture`, once

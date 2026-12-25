@@ -14,11 +14,13 @@ use protocol::BoundedBigBuffer;
 use protocol::video_decoder::{DecodedPictureInfo, MAX_PICTURES_HELD, VideoDecoderConfig};
 
 use super::*;
-use crate::test_decoder::{PictureTextures, SoftwareDecoders, Track, full_range, grays, moving};
-#[cfg(target_os = "macos")]
-use crate::test_decoder::{hidden, odd};
+use crate::test_decoder::{
+    PictureTextures, SoftwareDecoders, Track, full_range, grays, hidden, moving, odd,
+};
 use crate::video_decoders::MOST_DECODERS;
-use crate::{CantDecode, Decoded, PictureDecoder, PictureDecoderFactory};
+use crate::{
+    CantDecode, Decoded, PictureDecoder, PictureDecoderFactory, SizeChanged, UnfinishedPicture,
+};
 
 /// What makes this system's decoders.
 fn decoders() -> impl PictureDecoderFactory {
@@ -33,8 +35,20 @@ fn decoders() -> impl PictureDecoderFactory {
 const KEY_MIDWAY: usize = 9;
 
 /// That of [`hidden`], which none goes back past.
-#[cfg(target_os = "macos")]
 const VP9_KEY_MIDWAY: usize = 12;
+
+/// Makes the decoders of a track.
+struct Maker<'a> {
+    of: &'a dyn PictureDecoderFactory,
+    device: DecodingDevice,
+    config: VideoDecoderConfig,
+}
+
+impl Maker<'_> {
+    fn decoder(&self) -> Result<Box<dyn PictureDecoder>, CantDecode> {
+        self.of.create(self.device.clone(), &self.config)
+    }
+}
 
 /// A picture as Viz draws it, and what its decoder says of it.
 struct Drawn {
@@ -62,13 +76,16 @@ impl Screen {
         }
     }
 
-    fn decoder(&self, of: &dyn PictureDecoderFactory, track: &Track) -> Box<dyn PictureDecoder> {
-        let config = VideoDecoderConfig {
-            codec: track.codec,
-            extra_data: BoundedBigBuffer::try_copy_from_slice(track.extra_data).unwrap(),
-            size: track.size,
-        };
-        of.create(device(&self.display), &config).unwrap()
+    fn maker<'a>(&self, of: &'a dyn PictureDecoderFactory, track: &Track) -> Maker<'a> {
+        Maker {
+            of,
+            device: device(&self.display),
+            config: VideoDecoderConfig {
+                codec: track.codec,
+                extra_data: BoundedBigBuffer::try_copy_from_slice(track.extra_data).unwrap(),
+                size: track.size,
+            },
+        }
     }
 
     fn draw(&mut self, decoded: Decoded) -> Drawn {
@@ -98,16 +115,26 @@ impl Screen {
 
 /// Gives `decoder` those of `track`'s packets, whose pictures are shown at `times`,
 /// each as the GPU may still be at the picture of the one before, and `takes` each
-/// picture as it comes.
+/// picture as it comes. Where they are of another size, one that `maker` makes may go on
+/// in its place, as in the thread that a decoder has.
 fn decode(
-    decoder: &mut dyn PictureDecoder,
+    (maker, decoder): (&Maker<'_>, &mut Box<dyn PictureDecoder>),
     (track, times): (&Track, &[Option<Duration>]),
     packets: Range<usize>,
     mut takes: impl FnMut(Decoded),
 ) -> Result<(), CantDecode> {
-    let mut unfinished = VecDeque::new();
+    let mut unfinished = VecDeque::<Box<dyn UnfinishedPicture>>::new();
     for at in packets {
-        decoder.send(track.packets[at], times[at])?;
+        if let Err(error) = decoder.send(track.packets[at], times[at]) {
+            if !error.is::<SizeChanged>() {
+                return Err(error);
+            }
+            for picture in unfinished.drain(..) {
+                takes(picture.wait()?);
+            }
+            *decoder = maker.decoder()?;
+            decoder.send(track.packets[at], times[at])?;
+        }
         while let Some(picture) = decoder.receive()? {
             unfinished.push_back(picture);
         }
@@ -129,10 +156,12 @@ fn decode(
 fn by_the_cpu(screen: &mut Screen, track: &Track, packets: Range<usize>) -> Vec<Drawn> {
     let textures = PictureTextures::ALL.last().unwrap();
     let decoders = SoftwareDecoders::new(*textures);
-    let mut decoder = screen.decoder(&decoders, track);
+    let maker = &screen.maker(&decoders, track);
+    let mut decoder = maker.decoder().unwrap();
     let mut drawn = Vec::new();
     let times = &track.times();
-    decode(&mut *decoder, (track, times), packets, |decoded| {
+    let decoder = (maker, &mut decoder);
+    decode(decoder, (track, times), packets, |decoded| {
         drawn.push(screen.draw(decoded));
     })
     .unwrap();
@@ -160,9 +189,7 @@ fn the_gpu_decodes_what_the_cpu_does() {
     let (grays, moving, full_range) = (grays(), moving(), full_range());
     let mut tracks = vec![(&grays, 0), (&moving, 0), (&full_range, 0)];
     tracks.push((&moving, KEY_MIDWAY));
-    #[cfg(target_os = "macos")]
     let (hidden, odd) = (hidden(), odd());
-    #[cfg(target_os = "macos")]
     tracks.extend([(&hidden, 0), (&odd, 0), (&hidden, VP9_KEY_MIDWAY)]);
     for (track, from) in tracks {
         let times = &track.times();
@@ -172,17 +199,20 @@ fn the_gpu_decodes_what_the_cpu_does() {
         let expected = by_the_cpu(&mut screen, track, packets.clone());
         assert!(expected.len() >= packets.len() - 3, "{}", expected.len());
 
-        let mut decoder = screen.decoder(&decoders, track);
+        let maker = &screen.maker(&decoders, track);
+        let mut decoder = maker.decoder().unwrap();
         let mut drawn = Vec::new();
-        decode(&mut *decoder, (track, times), packets.clone(), |decoded| {
+        let by = (maker, &mut decoder);
+        decode(by, (track, times), packets.clone(), |decoded| {
             drawn.push(screen.draw(decoded));
         })
         .unwrap();
         assert_same(&drawn, &expected);
 
-        let mut decoder = screen.decoder(&decoders, track);
+        let mut decoder = maker.decoder().unwrap();
         let (mut kept, mut drawn) = (VecDeque::new(), Vec::new());
-        decode(&mut *decoder, (track, times), packets, |decoded| {
+        let by = (maker, &mut decoder);
+        decode(by, (track, times), packets, |decoded| {
             kept.push_back(decoded);
             if kept.len() == MAX_PICTURES_HELD {
                 drawn.push(screen.draw(kept.pop_front().unwrap()));
@@ -205,17 +235,22 @@ fn a_stream_goes_on_as_another() {
     // The second is decoded to as large pictures as the first, but shows more of them,
     // and shows them as they come.
     goes_on(&[moving(), grays(), full_range(), moving()]);
-    #[cfg(target_os = "macos")]
     goes_on(&[hidden(), odd(), hidden()]);
 }
 
 fn goes_on(tracks: &[Track]) {
     let track = &Track::joined(tracks);
     let mut screen = Screen::new(track);
-    // Each by itself: of one that doesn't say what its colors are, FFmpeg says what the
-    // next one does, once it has read that.
+    // Of one that doesn't say what its colors are, FFmpeg says what the one before did,
+    // or the next one, once it has read that. So each is decoded by itself, but where
+    // FFmpeg reads the packets for the GPU too, and says the same.
+    let parts = if cfg!(windows) {
+        std::slice::from_ref(track)
+    } else {
+        tracks
+    };
     let (mut times, mut expected) = (Vec::new(), Vec::new());
-    for track in tracks {
+    for track in parts {
         let start = Duration::from_millis(times.len() as u64);
         let packets = 0..track.packets.len();
         times.extend(
@@ -231,9 +266,58 @@ fn goes_on(tracks: &[Track]) {
     }
     let packets = 0..track.packets.len();
     assert_eq!(expected.len(), packets.len());
-    let mut decoder = screen.decoder(&decoders(), track);
+    let decoders = decoders();
+    let maker = &screen.maker(&decoders, track);
+    let mut decoder = maker.decoder().unwrap();
     let mut drawn = Vec::new();
-    decode(&mut *decoder, (track, &times), packets, |decoded| {
+    let by = (maker, &mut decoder);
+    decode(by, (track, &times), packets, |decoded| {
+        drawn.push(screen.draw(decoded));
+    })
+    .unwrap();
+    assert_same(&drawn, &expected);
+}
+
+/// A picture of VP9 may be made from ones of another size, which the CPU can, but not
+/// FFmpeg by Direct3D: it is an error, and not another picture instead. The driver has
+/// heard of none of it, and goes on with what it can.
+#[cfg(windows)]
+#[test]
+#[ignore = "the GPU's driver decodes: by hand, one at a time"]
+fn another_size_without_a_key_is_an_error() {
+    let _gpu = gpu();
+    let whole = hidden();
+    let mut third = whole.packets[2].to_vec();
+    crate::test_decoder::lower(&mut third);
+    // There as long as the file that the others are in.
+    let packets = vec![whole.packets[0], whole.packets[1], &*third.leak()];
+    let track = &Track {
+        packets,
+        ..hidden()
+    };
+    let (times, decoders) = (&track.times(), decoders());
+    let mut screen = Screen::new(track);
+    let mut expected = by_the_cpu(&mut screen, track, 0..3);
+    let last = expected.pop().unwrap();
+    assert_eq!(last.info.size, Size::new(640, 352));
+
+    let maker = &screen.maker(&decoders, track);
+    let mut decoder = maker.decoder().unwrap();
+    let mut drawn = Vec::new();
+    let by = (maker, &mut decoder);
+    let decoded = decode(by, (track, times), 0..3, |decoded| {
+        drawn.push(screen.draw(decoded));
+    });
+    let error = decoded.expect_err("nothing to make it from");
+    assert!(!error.is::<SizeChanged>(), "{error}");
+    assert_same(&drawn, &expected);
+
+    let (packets, times) = (0..whole.packets.len(), &whole.times());
+    let expected = by_the_cpu(&mut screen, &whole, packets.clone());
+    let mut decoder = maker.decoder().unwrap();
+    let mut drawn = Vec::new();
+    let by = (maker, &mut decoder);
+    decode(by, (&whole, times), packets, |decoded| {
         drawn.push(screen.draw(decoded));
     })
     .unwrap();
@@ -255,9 +339,12 @@ fn what_is_shown_may_start_after_a_key() {
     assert_eq!(expected.len(), packets.len() - 7);
     let times = track.times().into_iter();
     let times: Vec<_> = times.map(|time| time.filter(is_shown)).collect();
-    let mut decoder = screen.decoder(&decoders(), track);
+    let decoders = decoders();
+    let maker = &screen.maker(&decoders, track);
+    let mut decoder = maker.decoder().unwrap();
     let mut drawn = Vec::new();
-    decode(&mut *decoder, (track, &times), packets, |decoded| {
+    let by = (maker, &mut decoder);
+    decode(by, (track, &times), packets, |decoded| {
         // It may come all the same.
         if decoded.time.is_some() {
             drawn.push(screen.draw(decoded));
@@ -273,7 +360,6 @@ fn what_is_shown_may_start_after_a_key() {
 fn as_many_decoders_as_there_may_be_decode_at_once() {
     let _gpu = gpu();
     decode_at_once(&moving());
-    #[cfg(target_os = "macos")]
     decode_at_once(&hidden());
 }
 
@@ -282,13 +368,8 @@ fn decode_at_once(track: &Track) {
     let mut screen = Screen::new(track);
     let packets = 0..track.packets.len();
     let expected = by_the_cpu(&mut screen, track, packets.clone());
-    let device = device(&screen.display);
-    let config = VideoDecoderConfig {
-        codec: track.codec,
-        extra_data: BoundedBigBuffer::try_copy_from_slice(track.extra_data).unwrap(),
-        size: track.size,
-    };
     let decoders = decoders();
+    let maker = &screen.maker(&decoders, track);
     // None begins before all are there, or goes before all are done, whatever
     // becomes of the others.
     let all_there = std::sync::Barrier::new(MOST_DECODERS);
@@ -296,11 +377,12 @@ fn decode_at_once(track: &Track) {
         let threads: Vec<_> = (0..MOST_DECODERS)
             .map(|_| {
                 scope.spawn(|| {
-                    let mut made = decoders.create(device.clone(), &config);
+                    let mut made = maker.decoder();
                     let (mut count, mut last) = (0, None);
                     all_there.wait();
                     let decoded = made.as_mut().map(|decoder| {
-                        decode(&mut **decoder, (track, times), packets.clone(), |decoded| {
+                        let by = (maker, decoder);
+                        decode(by, (track, times), packets.clone(), |decoded| {
                             count += 1;
                             last = Some(decoded);
                         })

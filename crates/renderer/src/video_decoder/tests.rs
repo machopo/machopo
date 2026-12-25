@@ -431,6 +431,20 @@ fn decoders_go_with_their_gpu_process() {
     assert!(!third.was_woken());
     assert_eq!(third.send(), Ok(Sent::Taken));
     process.heard();
+    // What the next one says of them is of no decoder that it has.
+    let picture = VideoDecoderClientMsg::Picture {
+        epoch: 0,
+        picture: 2,
+        time: Duration::ZERO,
+        info: INFO,
+    };
+    let says = FromVideoDecoder {
+        decoder: VideoDecoderId(first.id),
+        msg: picture,
+    };
+    process.decoders.received(CHANNEL + 1, says);
+    assert_eq!(process.heard(), [(first.id, Heard::Release(2))]);
+    assert!(!first.was_woken());
     drop((shown, first, second));
     assert_eq!(process.heard(), [], "of no use to the next");
 

@@ -6,7 +6,7 @@
 
 - 驗收和視窗模式的手動確認只在 macOS（Apple Silicon）上做過。自動測試在開發機和每天的 CI 上跑（`docs/testing.md` 的「CI」）。真視窗的情境（`test.py scenarios --window`）在 Windows 11 和 macOS 上跑過（macOS 從 2026-10-07 起，Metal 的 surface 讀得回畫面）。Linux（Fedora 44、Wayland、AMD 的 Mesa）2026-10-08 第一次跑，修掉兩個視窗那一層的 bug 和三份情境的假設之後全部通過。真視窗的情境用情境自己的縮放（`window scale=`，預設 1；`machopo --scale`），不用螢幕的：螢幕的縮放是小數時（GNOME 的 133%），情境給的點和大小換成實際的像素時取整數，回來就差一點。Wayland 的 compositor 在第一次 configure 時會把視窗改回建立時的大小，蓋掉在那之前要的大小（情境的 `window size=`）：視窗在要了大小之後一秒內被改成別的，就再要一次。真視窗用系統的字型和螢幕給的大小，所以情境不能假設視窗的高度（放不下時 `click` 會把頁面捲走），測試頁也要留夠文字的行高（溢出到捲動框上會讓 compositor 把滾輪交給主執行緒），也不能量會跟著字型的 ascent 變的位置（一行字的 box 可能高出它的容器）。macOS 的視窗不會比螢幕高，`window size=` 超過螢幕的高度時開出來的比較矮。2026-11-25 在 Fedora 45（Wayland、133%、AMD 的 Mesa）上 74 份兩輪都通過。從原始碼編 V8 在 macOS、Linux（Fedora 44，2026-10-16，用 Perfetto 編）和 Windows 11（2026-10-22，只有 release：rustc 在 Windows 上連結不了 debug 的 V8）上跑過；fork 的 CI 在三個平台上都編過。
 - V8 的 prebuilt 只有 rusty_v8 fork 的 CI 編的平台：Windows x86-64（只有 release）、macOS arm64、Linux x86-64。其他平台要先 `python3 scripts/ci.py fork rusty_v8` 拉下完整的 fork（幾 GB），用 `python3 scripts/ci.py v8` 自己編，再設 `RUSTY_V8_ARCHIVE`。
-- FFmpeg 的 prebuilt（`media_ffmpeg`）也只有這三個平台。其他平台要用 https://github.com/machopo/grempreg 的 `machopo/build.py` 自己編，再設 `GREMPREG_DIR`。現在連結的 `machopo-v9.1-2`，machopo 的測試只在 Windows 11 和每天的 CI（Linux）上跑，macOS 上還沒有跑過（fork 的 CI 在三個平台上都解過樣本）；下次在 macOS 上時跑 `cargo test --workspace` 和 `python3 scripts/test.py media_ffmpeg fuzz`。
+- FFmpeg 的 prebuilt（`media_ffmpeg`）也只有這三個平台。其他平台要用 https://github.com/machopo/grempreg 的 `machopo/build.py` 自己編，再設 `GREMPREG_DIR`。現在連結的 `machopo-v9.1-3`，machopo 的測試只在 Windows 11 和每天的 CI（Linux）上跑，macOS 上還沒有跑過（fork 的 CI 在三個平台上都解過樣本）；下次在 macOS 上時跑 `cargo test --workspace` 和 `python3 scripts/test.py media_ffmpeg fuzz`。
 - H.264 的畫面拆成兩半（單數行和雙數行）分開送、前面又連續少了幾個一半時，`media_ffmpeg` 交出去的畫面可能有一半之後變成新的內容：FFmpeg 的 bug，等上游修（`crates/media_ffmpeg/soundness.md` 的「已知的例外」；修好了測試會失敗）。
 - 下載的 V8 沒有雜湊驗證：rusty_v8 的 `RUSTY_V8_ARCHIVE_SHA256` 只能釘一個檔案。
 - `python3 scripts/ci.py guests`（編 repo 裡的 wasm guest）現在編的 DOM 的 guest（WASI 0.3，`wasm32-wasip3`）在 macOS（Apple Silicon，2026-11-10）和 Linux（x86_64，2026-12-04）上跑過，repo 裡的 `.wasm` 是 macOS 上編的，Linux 上編出來的和它們逐 byte 相同；Windows 上沒有跑過（WASI 0.2 時的在 Linux 上編過，更早的其他 guest 在 macOS 和 Windows 11 上也跑過）。更早的 Rust 的 guest 在不同平台上編出的 `.wasm` 不逐 byte 相同：它們 帶著 std 和 crate 的原始碼路徑（panic 的訊息用），Windows 上是 `\` 分隔。
@@ -262,10 +262,11 @@
   - 色彩是 BT.2020 的 8 bit 影片照 BT.709 畫，顏色比較淡。
   - MP4 照檔案寫的方向轉四個方向，鏡像的（少見）沒有左右翻過來。WebM 寫的旋轉（`Projection`）和裁切（`PixelCrop`）不看。
   - WebM 裡透明的影片（alpha）當成不透明的畫。
+  - 同一部 H.264 中途換了設定、其中一段沒寫色彩時（少見），那一段的顏色照前一段的，最後幾張可能照後一段的。FFmpeg 這樣補；macOS 的硬體解碼不會。
   - 拖曳時，從之後的畫面才解得出來的 key frame（open GOP）只有檔案標了（`rap ` 的 sample group）才認得，沒標的到了那裡可能先有幾張是壞的。
-- `<video>` 只有 Windows 上的 H.264、macOS 上的 H.264 和 VP9 會由硬體解碼（寬 128、高 360 以上），其他的都由 CPU。
+- `<video>` 只有 Windows 和 macOS 上會由硬體解碼（H.264 和 VP9，寬 128、高 360 以上），其他的都由 CPU。VP9 不是在 key frame 換大小的（少見），從那裡起也由 CPU 解；Chrome 照樣用硬體，但是到下一個 key frame 之前不顯示。
   - Windows 的只在一張 AMD 的顯示卡（RX 7900 XTX）上解過，NVIDIA 和 Intel 的沒有試過；解錯了、驅動卻不說的，看不出來。
-  - macOS 的只在一台 M4 上解過，Intel 的 Mac、有兩張顯示卡的 Mac 沒有試過。H.264 的順序照檔案寫的時間，不照影片自己寫的順序（軟體解碼和 Chrome 照後者）：兩個不一致時會前後顛倒，例如把有 B-frame 的 `.h264` 直接裝進 MP4、沒有算時間的。系統負責解碼的 process 突然沒了時，畫面停約 9 秒才換成軟體，之後照常。VP9 不是在 key frame 換大小的，從那裡起由 CPU 解。
+  - macOS 的只在一台 M4 上解過，Intel 的 Mac、有兩張顯示卡的 Mac 沒有試過。H.264 的順序照檔案寫的時間，不照影片自己寫的順序（軟體解碼和 Chrome 照後者）：兩個不一致時會前後顛倒，例如把有 B-frame 的 `.h264` 直接裝進 MP4、沒有算時間的。系統負責解碼的 process 突然沒了時，畫面停約 9 秒才換成軟體，之後照常。
 - `<audio>` 的 MP4：
   - 分段的（fragmented）檔案沒說多長、也沒有目錄（開頭的 `sidx`，或最後面的 `mfra`）時，`duration` 先照開頭 2 秒的大小猜，讀到最後才是準的（量過的差 2% 到 18%，看開頭是不是和後面一樣大；有影像的差得更多，量到 30 秒的猜成 63 秒）；跳到還沒讀過的地方要一段一段走過去。伺服器給不了檔案的一段時不看最後面的目錄，只照第一段猜。Chromium 打開時就走過全部的分段，一開始就準。
   - 裡面有影像時，`duration` 是聲音的長度，不是整個檔案的。

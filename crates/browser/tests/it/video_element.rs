@@ -1,7 +1,7 @@
 //! A page's `<video>`, from its file on a server to the device and to Viz: what is seen
 //! and what is heard come together, and the pictures are seen whoever decodes them.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,12 +16,12 @@ use ipc::TimeTicks;
 use net::test_server::Route;
 use protocol::gpu_channel::GpuDebug;
 use protocol::renderer::RendererHostMsg;
-use protocol::video_decoder::{DecodedPictureInfo, VideoDecoderConfig};
+use protocol::video_decoder::{DecodedPictureInfo, VideoCodec, VideoDecoderConfig};
 use protocol::viz::{
     ChildProcessId, CompositorFrameSinkMsg, CompositorFrameSinkSender, FrameSinkClient,
     LocalSurfaceId, Material, SharedImageFormat, SurfaceRange, VizHostMsg, VizMsg,
 };
-use viz::test_decoder::{PictureTextures, TexturePool, nth_gray};
+use viz::test_decoder::{PictureTextures, SoftwareDecoders, TexturePool, nth_gray};
 use viz::{
     CantDecode, Decoded, DecodingDevice, PictureDecoder, PictureDecoderFactory, UnfinishedPicture,
 };
@@ -257,6 +257,23 @@ impl PictureDecoder for WhiteDecoder {
                 is_full_range: false,
             },
         })))
+    }
+}
+
+/// What decodes videos of H.264, and turns down the others.
+pub(crate) struct H264Alone;
+
+impl PictureDecoderFactory for H264Alone {
+    fn create(
+        &self,
+        device: DecodingDevice,
+        config: &VideoDecoderConfig,
+    ) -> Result<Box<dyn PictureDecoder>, CantDecode> {
+        if config.codec != VideoCodec::H264 {
+            return Err("not of this codec".into());
+        }
+        let textures = PictureTextures::ALL.last().expect("this system's");
+        SoftwareDecoders::new(*textures).create(device, config)
     }
 }
 
@@ -512,6 +529,78 @@ fn script_keeps_the_pictures_that_the_gpu_process_decodes() {
     assert_eq!(drawn.title, "21 of 255,255,255,255");
     assert_eq!(drawn.decodes.first(), Some(&true));
     drawn.tab.shutdown();
+}
+
+/// Goes to half of the places in the video that its address names, and to the others
+/// once the tab goes back, on either side of a key midway. Its title says what a canvas
+/// has at each.
+const PLACES: &str = r"<!DOCTYPE html>
+<video preload=auto></video><script>
+const v = document.querySelector('video');
+const canvas = document.createElement('canvas');
+const context = canvas.getContext('2d', { willReadFrequently: true });
+const seen = [];
+async function visit(pictures) {
+  for (const n of pictures) {
+    v.currentTime = (n + 0.5) / 24;
+    await new Promise(done => v.onseeked = done);
+    context.drawImage(v, 0, 0);
+    const { data } = context.getImageData(0, 0, canvas.width, canvas.height);
+    const digest = await crypto.subtle.digest('SHA-256', data);
+    seen.push(new Uint32Array(digest)[0]);
+  }
+  document.title = seen.join();
+}
+v.onloadedmetadata = async () => {
+  [canvas.width, canvas.height] = [v.videoWidth, v.videoHeight];
+  history.pushState(null, '');
+  await visit([0, 12, 3, 13]);
+};
+onpopstate = () => visit([9, 23, 1, 17]);
+v.src = location.search.slice(1);
+</script>";
+
+/// Of either codec, the GPU process is sent the video, and what comes back is what the
+/// renderer makes of it by itself: as it does once the GPU process is gone, and from the
+/// start if that has no decoder of the codec.
+#[test]
+fn a_video_looks_the_same_whichever_process_decodes_it() {
+    let mp4 = include_bytes!("../../../media/tests/data/moving.mp4");
+    let webm = include_bytes!("../../../media/tests/data/moving.webm");
+    let server = server(&[
+        ("/", Route::ok("text/html", PLACES)),
+        ("/h264", Route::ok("video/mp4", mp4)),
+        ("/vp9", Route::ok("video/webm", webm)),
+    ]);
+    for path in ["/h264", "/vp9"] {
+        let seen = |role: &'static str| {
+            let mut drawn = Drawn::new(role);
+            drawn.tab.navigate(server.url(&format!("/?{path}")));
+            let count = |title: &str| title.split(',').count();
+            drawn.until("half of them", |title, _| count(title) == 4);
+            match (role, path) {
+                ("viz", _) => assert!(drawn.decodes.is_empty(), "{path}"),
+                // Asked once, and not again for the other places.
+                ("viz that decodes H.264", "/vp9") => {
+                    assert_eq!(drawn.decodes, [true, false]);
+                }
+                _ => {
+                    assert_eq!(drawn.decodes.last(), Some(&true), "{path}");
+                    drawn.gpu_process_crashes();
+                }
+            }
+            assert!(drawn.tab.go_back());
+            drawn.until("all of them", |title, _| count(title) == 8);
+            drawn.tab.shutdown();
+            drawn.title
+        };
+        let by_the_renderer = seen("viz");
+        let different: BTreeSet<_> = by_the_renderer.split(',').collect();
+        assert_eq!(different.len(), 8, "{path}: {by_the_renderer}");
+        for role in ["viz that decodes", "viz that decodes H.264"] {
+            assert_eq!(seen(role), by_the_renderer, "{path}, {role}");
+        }
+    }
 }
 
 /// Where no GPU decodes videos, or not this one, the renderer does.

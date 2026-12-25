@@ -47,7 +47,7 @@ FFmpeg 自己的記憶體錯誤（解析壞資料時越界）不在這個保證�
 | `context.rs` | `unsafe impl Send for Context` | A6、I6 |
 | `context.rs` | `Context::new`、`set_extradata`、`drop` | 配置之後檢查 null；開之前沒有別人拿著它，可以改欄位（A7 是關掉 log）；extradata 照 I2，由 context 放掉；`drop` 之後不再用（I7） |
 | `context.rs` | `send`、`finish`、`receive`、`flush` | 開好的解碼器（I7），`&mut self`（I6）；封包照 I2；`receive` 給的是自己剛配置、空的 `AVFrame` |
-| `context.rs` | `picture_size` | 只在兩次呼叫之間讀自己的 struct（A6） |
+| `context.rs` | `picture_size`、`opaque` | 只在兩次呼叫之間讀自己的 struct（A6） |
 | `context.rs` | `Packet` 的 `of`、`drop` | 自己的 `AVPacket`，每一包一個；只複製 `av_new_packet` 配置的長度 |
 | `frame.rs` | `RawFrame` 的 `new`、`fields`、`drop` | 自己的 `AVFrame`；只有 `receive` 經過 `as_ptr` 寫它，在交出去之前 |
 | `frame.rs` | `RawFrame` 的 `Send`、`Sync` | A2、A3；`&RawFrame` 只讀 |
@@ -57,7 +57,7 @@ FFmpeg 自己的記憶體錯誤（解析壞資料時越界）不在這個保證�
 | `memory.rs` | `give_large_blocks_back` 的 `mallopt` | 只有 Linux 的 glibc。man page 說它不是 thread-safe；它在 lock 裡改 glibc 自己的兩個數字（`mp_.mmap_threshold`、`mp_.no_dyn_threshold`），而 `free` 本來就在任何 thread、不加 lock 改第一個、讀第二個（2.44 的 `malloc/malloc.c`）。兩個數字只決定下一塊記憶體從哪裡來，碰巧同時改到時最多是這次的設定沒有用，下一次開解碼器會再設 |
 | `audio.rs` | `AudioFrame` 的 `Send`、`Sync`、`samples` | I3、I5、A2 到 A4；任何 bit 都是合法的 `f32` |
 | `d3d12.rs` | `DeviceContext` 的 `of`、`into_raw`、`drop` | 配置之後檢查 null；型別照我們要的種類（`AV_HWDEVICE_TYPE_D3D12VA`）；init 之前沒有別人拿著它，可以改欄位；device 的參考照 A8。參考交給 codec 的 context 之後由它放掉，沒交的由 `Drop` 放 |
-| `d3d12.rs` | `get_format` | A10；`opaque` 是 `new` 在 FFmpeg 拿到 context 之前放的 `IsForGpu`，之後沒有人改，所以轉回同一個型別的函式指標 |
+| `d3d12.rs` | `get_format` | A10，所以那時沒有別人在讀寫 context；`opaque` 是 `new` 在 FFmpeg 拿到 context 之前放的 `IsForGpu`，之後只有 `get_format` 自己改，改成 null（VP9 換了大小）。所以轉回 `Option<IsForGpu>`：null 就是 `None`，不是 null 的是同一個型別的函式指標。FFmpeg 只保留這個欄位，不讀也不寫 |
 | `d3d12.rs` | `UnfinishedVideoFrame::new` | 格式先檢查，再照 A9 讀；null 都拒絕；texture 和 fence 各拿自己的參考，之後和 frame 無關。texture 要等 `wait` 等到 fence 之後才拿得到（`D3d12VideoFrame`）；沒等就丟掉的照 A11 |
 | `d3d12.rs` | `wait_for` | `SetEventOnCompletion` 不給 event，就是等到為止；兩個呼叫都可以在任何 thread 上叫 |
 

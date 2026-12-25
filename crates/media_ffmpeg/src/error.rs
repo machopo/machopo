@@ -21,6 +21,9 @@ pub enum Error {
     OutOfMemory,
     /// The GPU's device is gone, which its driver failed on.
     DeviceLost,
+    /// The pictures are of another size from the packet on, which this decoder
+    /// can't go on with. Another may, from that packet.
+    SizeChanged,
 }
 
 impl Error {
@@ -46,6 +49,7 @@ impl fmt::Display for Error {
             Self::Finished => "the decoder was told the stream ended",
             Self::OutOfMemory => "out of memory",
             Self::DeviceLost => "the GPU device was lost",
+            Self::SizeChanged => "the pictures are of another size from here on",
         })
     }
 }

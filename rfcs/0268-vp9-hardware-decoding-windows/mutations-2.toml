@@ -1,0 +1,186 @@
+# Stage 2: a size that changes midway, and the codecs that the driver is given.
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "d3d12_video_decoder::", "video_decoders::"]
+timeout = 180
+
+[[mutant]]
+name = "asked again: VP9 of another size goes on"
+file = "crates/media_ffmpeg/src/d3d12.rs"
+from = '''if is_again && context.codec_id == VideoCodec::Vp9.id() {'''
+to = '''if false && is_again && context.codec_id == VideoCodec::Vp9.id() {'''
+test = ["cargo", "test", "-q", "-p", "media_ffmpeg", "--lib", "--", "d3d12::"]
+
+[[mutant]]
+name = "asked again: H.264 ends too"
+file = "crates/media_ffmpeg/src/d3d12.rs"
+from = '''if is_again && context.codec_id == VideoCodec::Vp9.id() {'''
+to = '''if is_again {'''
+test = ["cargo", "test", "-q", "-p", "media_ffmpeg", "--lib", "--", "d3d12::"]
+
+[[mutant]]
+name = "asked again: H.264 ends in its place"
+file = "crates/media_ffmpeg/src/d3d12.rs"
+from = '''context.codec_id == VideoCodec::Vp9.id()'''
+to = '''context.codec_id != VideoCodec::Vp9.id()'''
+test = ["cargo", "test", "-q", "-p", "media_ffmpeg", "--lib", "--", "d3d12::"]
+
+[[mutant]]
+name = "asked again: VP9 ends at its first size"
+file = "crates/media_ffmpeg/src/d3d12.rs"
+from = '''let is_again = context.pix_fmt == AV_PIX_FMT_D3D12;'''
+to = '''let is_again = context.pix_fmt == AV_PIX_FMT_D3D12 || true;'''
+test = ["cargo", "test", "-q", "-p", "media_ffmpeg", "--lib", "--", "d3d12::"]
+
+[[mutant]]
+name = "send: goes on after another size"
+file = "crates/media_ffmpeg/src/d3d12.rs"
+from = '''        self.check_size()?;
+        self.context
+            .send('''
+to = '''        self.context
+            .send('''
+test = ["cargo", "test", "-q", "-p", "media_ffmpeg", "--lib", "--", "d3d12::"]
+
+[[mutant]]
+name = "receive: goes on after another size"
+file = "crates/media_ffmpeg/src/d3d12.rs"
+from = '''        self.check_size()?;
+        let frame'''
+to = '''        let frame'''
+test = ["cargo", "test", "-q", "-p", "media_ffmpeg", "--lib", "--", "d3d12::"]
+
+[[mutant]]
+name = "finish: goes on after another size"
+file = "crates/media_ffmpeg/src/d3d12.rs"
+from = '''if self.check_size().is_ok() {'''
+to = '''if true || self.check_size().is_ok() {'''
+test = ["cargo", "test", "-q", "-p", "media_ffmpeg", "--lib", "--", "d3d12::"]
+
+[[mutant]]
+name = "refused: another size is any error"
+file = "crates/media_ffmpeg/src/d3d12.rs"
+from = '''if let Err(changed) = self.check_size() {'''
+to = '''if let Err(changed) = self.check_size().or(Ok::<(), Error>(())) {'''
+test = ["cargo", "test", "-q", "-p", "media_ffmpeg", "--lib", "--", "d3d12::"]
+
+[[mutant]]
+name = "check_size: never changed"
+file = "crates/media_ffmpeg/src/d3d12.rs"
+from = '''if self.context.opaque().is_null() {'''
+to = '''if false && self.context.opaque().is_null() {'''
+test = ["cargo", "test", "-q", "-p", "media_ffmpeg", "--lib", "--", "d3d12::"]
+
+[[mutant]]
+name = "why_not_sent: another size is as any"
+file = "crates/viz/src/d3d12_video_decoder.rs"
+from = '''media_ffmpeg::Error::SizeChanged => SizeChanged.into(),'''
+to = '''media_ffmpeg::Error::SizeChanged => error.into(),'''
+
+[[mutant]]
+name = "why_not_sent: anything is another size"
+file = "crates/viz/src/d3d12_video_decoder.rs"
+from = '''_ => error.into(),'''
+to = '''_ => SizeChanged.into(),'''
+
+[[mutant]]
+name = "create: VP9 is turned down"
+file = "crates/viz/src/d3d12_video_decoder.rs"
+from = '''        // What would draw none of its pictures.
+'''
+to = '''        if config.codec == VideoCodec::Vp9 {
+            return Err("none".into());
+        }
+'''
+
+[[mutant]]
+name = "ffmpeg_codec: VP9 is read as H.264"
+file = "crates/viz/src/video_decoders.rs"
+from = '''VideoCodec::Vp9 => media_ffmpeg::VideoCodec::Vp9,'''
+to = '''VideoCodec::Vp9 => media_ffmpeg::VideoCodec::H264,'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "test_decoder::"]
+
+[[mutant]]
+name = "ffmpeg_codec: H.264 is read as VP9"
+file = "crates/viz/src/video_decoders.rs"
+from = '''VideoCodec::H264 => media_ffmpeg::VideoCodec::H264,'''
+to = '''VideoCodec::H264 => media_ffmpeg::VideoCodec::Vp9,'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "test_decoder::"]
+
+[[mutant]]
+name = "another size: lost"
+file = "crates/viz/src/video_decoders.rs"
+from = '''if !error.is::<SizeChanged>() {'''
+to = '''if true || !error.is::<SizeChanged>() {'''
+
+[[mutant]]
+name = "another size: whatever fails"
+file = "crates/viz/src/video_decoders.rs"
+from = '''if !error.is::<SizeChanged>() {'''
+to = '''if false && !error.is::<SizeChanged>() {'''
+
+[[mutant]]
+name = "another size: the pictures of before are dropped"
+file = "crates/viz/src/video_decoders.rs"
+from = '''            self.give_all(epoch)?;
+            self.forget();
+            if'''
+to = '''            self.forget();
+            if'''
+
+[[mutant]]
+name = "another size: the same decoder again"
+file = "crates/viz/src/video_decoders.rs"
+from = '''            self.give_all(epoch)?;
+            self.forget();
+            if'''
+to = '''            self.give_all(epoch)?;
+            if'''
+
+[[mutant]]
+name = "another size: for no one"
+file = "crates/viz/src/video_decoders.rs"
+from = '''            if !self.decoder.state().has_use_for(epoch) {'''
+to = '''            if false && !self.decoder.state().has_use_for(epoch) {'''
+
+[[mutant]]
+name = "another size: the packet is left out"
+file = "crates/viz/src/video_decoders.rs"
+from = '''            self.send_to_decoder(&packet, epoch)?;
+'''
+to = '''            drop(self.made.take());
+'''
+
+[[mutant]]
+name = "another size: a third"
+file = "crates/viz/src/video_decoders.rs"
+from = '''            self.send_to_decoder(&packet, epoch)?;
+'''
+to = '''            if self.send_to_decoder(&packet, epoch).is_err() {
+                self.forget();
+                self.send_to_decoder(&packet, epoch)?;
+            }
+'''
+
+# The whole way, from a page to the GPU process.
+
+[[mutant]]
+name = "renderer: a <video> of VP9 isn't tried"
+file = "crates/renderer/src/video_decoder.rs"
+from = '''            media::VideoCodec::Vp9 => VideoCodec::Vp9,'''
+to = '''            media::VideoCodec::Vp9 => return None,'''
+test = ["cargo", "test", "-q", "--workspace", "--test", "it", "--", "a_video_looks_the_same_whichever"]
+timeout = 900
+
+[[mutant]]
+name = "renderer: a <video> of VP9 is of H.264"
+file = "crates/renderer/src/video_decoder.rs"
+from = '''            media::VideoCodec::Vp9 => VideoCodec::Vp9,'''
+to = '''            media::VideoCodec::Vp9 => VideoCodec::H264,'''
+test = ["cargo", "test", "-q", "--workspace", "--test", "it", "--", "a_video_looks_the_same_whichever"]
+timeout = 900
+
+[[mutant]]
+name = "the renderer: a decoder hears the next GPU process"
+file = "crates/renderer/src/video_decoder.rs"
+from = '''.filter(is_its).cloned();'''
+to = '''.filter(|decoder| is_its(decoder) || true).cloned();'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "--", "video_decoder::"]

@@ -37,6 +37,7 @@ decoder.finish(); // 之後 receive 到 None：解碼器還留著的
 
 - **建的時候給它 `ID3D12Device`**，畫面就留在那個 device 上：`D3d12VideoFrame` 拿得到 texture（NV12）和畫面在裡面的哪裡（`visible_rect`：texture 是解碼的大小，比畫面大）。拿著它的時候解碼器不會再寫那張 texture，丟掉就是還回去。
 - **顯示卡解不了的不會改用 CPU 解**，一律說錯：沒有影片解碼器、不是 8 bit 的 4:2:0、大小不行。`is_for_gpu` 由用的人給，每次串流說出大小時都會問，還沒碰到驅動。
+- **VP9 中途換了大小就不能再用**：換大小的那一包，`send` 說 `Error::SizeChanged`，驅動沒有聽到新的大小。之前給的畫面照樣等得到。再建一個、同一包再送一次就接得下去，只要那一包不用前面的畫面（key frame）；要用到的是 `InvalidData`。VP9 換大小之後可以拿之前大小的畫面來畫，FFmpeg 換大小時重建的驅動解碼器卻不認得它們，不會說錯，畫出來是壞的。H.264 只在不用前面畫面的地方換，FFmpeg 自己接得下去。
 - **`receive` 不等顯示卡**：給的是 `UnfinishedVideoFrame`，顯示卡可能還在解。它的 `wait` 才等到做完、給 `D3d12VideoFrame`，所以不要在還有別的事的 thread 上叫。等之前可以先送下一包，顯示卡中間就不會停下來。不要的可以不等、直接丟掉。device 沒了是 `DeviceLost`。
 - **沒有 `flush`**：拖曳時丟掉、重建。FFmpeg 的 `flush` 不重建顯示卡的解碼器，有的驅動之後會解錯。
 - **壞的資料是錯**（`AV_EF_EXPLODE`）：CPU 解時 FFmpeg 會把缺的補起來再交，這裡不要驅動看到壞的。

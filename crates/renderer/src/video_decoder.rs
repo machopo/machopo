@@ -216,7 +216,10 @@ impl GpuVideoDecoders {
     pub fn received(&self, channel: u64, msg: FromVideoDecoder) {
         let Self(all) = self;
         let FromVideoDecoder { decoder: id, msg } = msg;
-        let decoder = all.state().decoders.get(&id).cloned();
+        // A decoder's pictures go back by its own channel: one that went with the
+        // last GPU process is none of the next one's, whatever that says.
+        let is_its = |decoder: &&Arc<Decoder>| decoder.channel == channel;
+        let decoder = all.state().decoders.get(&id).filter(is_its).cloned();
         match (decoder, msg) {
             (Some(decoder), msg) => decoder.received(msg),
             // No one has it any more, which it had yet to hear.

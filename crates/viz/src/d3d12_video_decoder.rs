@@ -14,11 +14,11 @@ use viz_platform::windows::{d3d12_device, nv12_texture};
 use crate::decoded_pictures::{DecodedPlanes, DecodingDevice};
 use crate::gpu_driver_bug_list;
 use crate::video_decoders::{
-    CantDecode, Decoded, PictureDecoder, PictureDecoderFactory, UnfinishedPicture, time_of,
-    timestamp_of,
+    CantDecode, Decoded, PictureDecoder, PictureDecoderFactory, SizeChanged, UnfinishedPicture,
+    ffmpeg_codec, time_of, timestamp_of,
 };
 
-/// Makes the decoders of H.264 that the GPU's driver has.
+/// Makes the decoders of H.264 and VP9 that the GPU's driver has.
 #[derive(Debug, Default)]
 pub struct D3d12VideoDecoders {
     /// Held as one is made. A device makes the half of it that decodes when it
@@ -38,13 +38,6 @@ impl PictureDecoderFactory for D3d12VideoDecoders {
         device: DecodingDevice,
         config: &VideoDecoderConfig,
     ) -> Result<Box<dyn PictureDecoder>, CantDecode> {
-        let codec = match config.codec {
-            VideoCodec::H264 => media_ffmpeg::VideoCodec::H264,
-            // A picture of VP9 may be made from ones of another size. FFmpeg has
-            // the driver make it from what they aren't, and says nothing: the
-            // driver is given none before that is kept from it.
-            VideoCodec::Vp9 => return Err("the GPU isn't given VP9".into()),
-        };
         // What would draw none of its pictures.
         if !device
             .device()
@@ -60,7 +53,7 @@ impl PictureDecoderFactory for D3d12VideoDecoders {
         let raw_device = d3d12_device(device.device())?;
         let making = self.making.lock().unwrap_or_else(PoisonError::into_inner);
         let decoder = D3d12VideoDecoder::new(
-            codec,
+            ffmpeg_codec(config.codec),
             &config.extra_data,
             &raw_device,
             limits,
@@ -79,7 +72,8 @@ struct Decoder {
 
 impl PictureDecoder for Decoder {
     fn send(&mut self, packet: &[u8], time: Option<Duration>) -> Result<(), CantDecode> {
-        Ok(self.decoder.send(packet, timestamp_of(time))?)
+        let sent = self.decoder.send(packet, timestamp_of(time));
+        sent.map_err(why_not_sent)
     }
 
     fn finish(&mut self) -> Result<(), CantDecode> {
@@ -93,6 +87,15 @@ impl PictureDecoder for Decoder {
         };
         let device = self.device.clone();
         Ok(Some(Box::new(Unfinished { frame, device })))
+    }
+}
+
+/// `error`, which a packet came to, as whoever may make another decoder for it
+/// knows it.
+fn why_not_sent(error: media_ffmpeg::Error) -> CantDecode {
+    match error {
+        media_ffmpeg::Error::SizeChanged => SizeChanged.into(),
+        _ => error.into(),
     }
 }
 
@@ -156,26 +159,19 @@ mod tests {
         assert_eq!(decoders.most(&gpu, VideoCodec::H264), MOST_DECODERS);
     }
 
-    /// The GPU is given no VP9, whatever a renderer says.
+    /// Another decoder is made at another size, and for nothing else.
     #[test]
-    fn there_are_no_decoders_of_vp9() {
-        let _gpu = gpu();
-        let size = Size::new(640, 360);
-        let images = GpuSharedImages::new();
-        let _renderer = WgpuRenderer::offscreen(size, Arc::clone(&images)).unwrap();
-        let config = VideoDecoderConfig {
-            codec: VideoCodec::Vp9,
-            extra_data: BoundedBigBuffer::default(),
-            size,
-        };
-        let device = images.decoding_device().unwrap();
-        let made = D3d12VideoDecoders::default().create(device, &config);
-        let why = made.err().expect("none").to_string();
-        assert_eq!(why, "the GPU isn't given VP9");
+    fn another_size_is_told_from_what_fails() {
+        use media_ffmpeg::Error;
+        assert!(why_not_sent(Error::SizeChanged).is::<SizeChanged>());
+        for error in [Error::Unsupported, Error::InvalidData, Error::DeviceLost] {
+            let why = why_not_sent(error);
+            assert_eq!(why.downcast_ref::<Error>(), Some(&error));
+        }
     }
 
-    /// Videos that begin at the same moment are all decoded by the GPU, or none
-    /// is, where it decodes none. Nothing is decoded here.
+    /// Videos that begin at the same moment, of either codec, are all decoded by
+    /// the GPU, or none is, where it decodes none. Nothing is decoded here.
     #[test]
     fn decoders_are_made_at_once() {
         let _gpu = gpu();
@@ -183,20 +179,23 @@ mod tests {
         let images = GpuSharedImages::new();
         let _renderer = WgpuRenderer::offscreen(size, Arc::clone(&images)).unwrap();
         let device = images.decoding_device().unwrap();
-        let config = VideoDecoderConfig {
-            codec: VideoCodec::H264,
-            extra_data: BoundedBigBuffer::try_copy_from_slice(&[]).unwrap(),
-            size,
-        };
         let decoders = D3d12VideoDecoders::default();
         let all_there = Barrier::new(MOST_DECODERS);
         let made: Vec<bool> = std::thread::scope(|scope| {
-            let make = || {
-                let device = device.clone();
-                all_there.wait();
-                decoders.create(device, &config).is_ok()
+            let make = |codec| {
+                let config = VideoDecoderConfig {
+                    codec,
+                    extra_data: BoundedBigBuffer::default(),
+                    size,
+                };
+                let (device, decoders, all_there) = (device.clone(), &decoders, &all_there);
+                scope.spawn(move || {
+                    all_there.wait();
+                    decoders.create(device, &config).is_ok()
+                })
             };
-            let threads: Vec<_> = (0..MOST_DECODERS).map(|_| scope.spawn(make)).collect();
+            let codecs = [VideoCodec::H264, VideoCodec::Vp9].into_iter().cycle();
+            let threads: Vec<_> = codecs.take(MOST_DECODERS).map(make).collect();
             let joined = threads.into_iter().map(|thread| thread.join().unwrap());
             joined.collect()
         });

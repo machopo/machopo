@@ -960,6 +960,9 @@ fn a_video_is_played_whatever_its_decoder_says() {
     // They go with their GPU process.
     let input = [&begins, &sends, &picture_of_first, &asks, &another, &sends];
     assert_eq!(run_all(&input), (1, 1));
+    // The next one says that it has one of theirs: it has that back.
+    let input = [&begins, &another, &picture_of_first, &asks];
+    assert_eq!(run_all(&input), (1, 0));
 }
 
 /// A picture is read as the GPU process that has it says, whatever that says before;

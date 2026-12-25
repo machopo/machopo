@@ -78,6 +78,13 @@ fn child() {
             let exit = viz::run_gpu_process(channel, viz::Watchdog::Off, sandbox, Some(decoders));
             std::process::exit(if exit == viz::GpuExit::Ended { 0 } else { 3 });
         }
+        // The same, but for one codec alone.
+        Some("viz that decodes H.264") => {
+            let decoders = Box::new(crate::video_element::H264Alone);
+            let sandbox = viz::GpuSandbox::BeforeViz;
+            let exit = viz::run_gpu_process(channel, viz::Watchdog::Off, sandbox, Some(decoders));
+            std::process::exit(if exit == viz::GpuExit::Ended { 0 } else { 3 });
+        }
         // Viz, and decoders that see nothing but white.
         Some("viz that sees white") => {
             let decoders = Box::new(crate::video_element::White);

@@ -13,8 +13,8 @@ use protocol::viz::{MAX_TEXTURE_SIZE, MAX_VIDEO_PIXELS, chroma_size};
 
 use crate::decoded_pictures::{DecodedPicture, DecodedPlanes, DecodingDevice};
 use crate::video_decoders::{
-    CantDecode, Decoded, PictureDecoder, PictureDecoderFactory, UnfinishedPicture, time_of,
-    timestamp_of,
+    CantDecode, Decoded, PictureDecoder, PictureDecoderFactory, UnfinishedPicture, ffmpeg_codec,
+    time_of, timestamp_of,
 };
 
 /// What a decoder leaves a picture in.
@@ -211,13 +211,6 @@ fn together(device: &DecodingDevice, size: Size) -> Result<Textures, CantDecode>
     })
 }
 
-fn ffmpeg_codec(codec: VideoCodec) -> media_ffmpeg::VideoCodec {
-    match codec {
-        VideoCodec::H264 => media_ffmpeg::VideoCodec::H264,
-        VideoCodec::Vp9 => media_ffmpeg::VideoCodec::Vp9,
-    }
-}
-
 /// Makes decoders that work on the CPU.
 #[derive(Clone)]
 pub struct SoftwareDecoders {
@@ -377,6 +370,33 @@ pub(crate) fn full_range() -> Track {
 pub(crate) fn hidden() -> Track {
     let file = include_bytes!("../../media_ffmpeg/tests/samples/vp9_hidden.packets");
     Track::read(Size::new(640, 360), file).expect("a whole file")
+}
+
+/// The third packet of [`hidden`], as if its picture were 8 lower than those that it
+/// is made from, which are reduced for it.
+#[cfg(all(test, any(windows, target_os = "macos")))]
+pub(crate) fn lower(packet: &mut Vec<u8>) {
+    // How long its header is, which ends in 7 bits that say nothing; and where it says
+    // that it is as large as the first that it is made from (`found_ref`).
+    const HEADER: usize = 11;
+    const IS_AS_LARGE: usize = 30;
+    let bits: Vec<_> = packet[..HEADER]
+        .iter()
+        .flat_map(|byte| (0..8).rev().map(move |at| byte >> at & 1))
+        .collect();
+    assert_eq!(bits[IS_AS_LARGE], 1);
+    // Not as any of the three, but so.
+    let is_as_none = [0; 3];
+    let number = |number: u32| (0..16).rev().map(move |at| (number >> at & 1) as u8);
+    let mut lower = bits[..IS_AS_LARGE].to_vec();
+    lower.extend(is_as_none);
+    lower.extend(number(640 - 1).chain(number(352 - 1)));
+    lower.extend(&bits[IS_AS_LARGE + 1..]);
+    let (bytes, _) = lower.as_chunks::<8>();
+    let bytes = bytes
+        .iter()
+        .map(|bits| bits.iter().fold(0, |byte, bit| byte << 1 | bit));
+    packet.splice(..HEADER, bytes);
 }
 
 /// One of VP9 whose sides are odd, and whose black is 0 and white 255.

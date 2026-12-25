@@ -211,7 +211,7 @@ mod tests {
     use protocol::BoundedBigBuffer;
 
     use super::*;
-    use crate::test_decoder::{PictureTextures, SoftwareDecoders, Track, hidden, moving};
+    use crate::test_decoder::{PictureTextures, SoftwareDecoders, Track, hidden, lower, moving};
     use crate::wgpu_renderer::drawing_tests::gpu;
     use crate::{GpuSharedImages, WgpuRenderer};
 
@@ -299,32 +299,6 @@ mod tests {
                 assert!(decoded.is_err(), "{at}");
             }
         }
-    }
-
-    /// The third packet of [`hidden`], as if its picture were 8 lower than those that it
-    /// is made from, which are reduced for it.
-    fn lower(packet: &mut Vec<u8>) {
-        // How long its header is, which ends in 7 bits that say nothing; and where it says
-        // that it is as large as the first that it is made from (`found_ref`).
-        const HEADER: usize = 11;
-        const IS_AS_LARGE: usize = 30;
-        let bits: Vec<_> = packet[..HEADER]
-            .iter()
-            .flat_map(|byte| (0..8).rev().map(move |at| byte >> at & 1))
-            .collect();
-        assert_eq!(bits[IS_AS_LARGE], 1);
-        // Not as any of the three, but so.
-        let is_as_none = [0; 3];
-        let number = |number: u32| (0..16).rev().map(move |at| (number >> at & 1) as u8);
-        let mut lower = bits[..IS_AS_LARGE].to_vec();
-        lower.extend(is_as_none);
-        lower.extend(number(640 - 1).chain(number(352 - 1)));
-        lower.extend(&bits[IS_AS_LARGE + 1..]);
-        let (bytes, _) = lower.as_chunks::<8>();
-        let bytes = bytes
-            .iter()
-            .map(|bits| bits.iter().fold(0, |byte, bit| byte << 1 | bit));
-        packet.splice(..HEADER, bytes);
     }
 
     /// The system can't do that, and doesn't show something else instead.

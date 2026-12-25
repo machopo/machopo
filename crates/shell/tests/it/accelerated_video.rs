@@ -38,10 +38,7 @@ const VISITS: &str = "
 #[ignore = "the GPU's driver decodes: run by hand"]
 fn a_video_looks_the_same_whatever_decodes_it() {
     looks_the_same("moving.mp4", "video/mp4");
-    // Of VP9, which other systems' decoders aren't for yet.
-    if cfg!(target_os = "macos") {
-        looks_the_same("moving.webm", "video/webm");
-    }
+    looks_the_same("moving.webm", "video/webm");
 }
 
 fn looks_the_same(file: &str, mime: &str) {
