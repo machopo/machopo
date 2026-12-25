@@ -616,7 +616,7 @@ fn transitions_and_animations() {
             "index.html",
             "<!DOCTYPE html><style>#t { width: 10px; transition: width 200ms linear }\
              @keyframes grow { from { height: 0 } to { height: 10px } }\
-             #a { animation: grow 50ms }</style><div id=t></div><div id=a></div><script>\
+             .grow { animation: grow 50ms }</style><div id=t></div><div id=a></div><script>\
              const log = [], t = document.getElementById('t'), a = document.getElementById('a');\
              let partway;\
              for (const type of ['transitionrun', 'transitionstart', 'transitionend', 'animationstart', 'animationend'])\
@@ -625,13 +625,14 @@ fn transitions_and_animations() {
                  if (e.type === 'transitionstart') requestAnimationFrame(() => requestAnimationFrame(() => {\
                    const w = parseFloat(getComputedStyle(t).width); partway = w > 10 && w < 110; }));\
                  if (e.type === 'transitionend') testRunner.reportHarnessResults(log.join() + '|' + partway); });\
-             requestAnimationFrame(() => requestAnimationFrame(() => { t.style.width = '110px'; }));\
+             requestAnimationFrame(() => requestAnimationFrame(() => { t.style.width = '110px'; a.className = 'grow'; }));\
              </script>",
         )],
     );
+    // Both begin with one frame, however long the next ones take.
     assert_eq!(
         run(&url),
-        "animationstart true true grow 0 a,transitionrun true true width 0 t,transitionstart true true width 0 t,\
+        "transitionrun true true width 0 t,transitionstart true true width 0 t,animationstart true true grow 0 a,\
          animationend true true grow 0.05 a,transitionend true true width 0.2 t|true"
     );
 }
