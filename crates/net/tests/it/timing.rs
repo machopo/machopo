@@ -155,11 +155,10 @@ fn the_response_ends_once_its_body_has_come() {
     let timing = timing_of(&response);
     assert_eq!(&response.body[..], b"body");
     assert_in_order(&timing, before, TimeTicks::now());
+    // From the request, not from the head: the server's wait may have begun a
+    // while before the head was read.
     assert!(
-        timing
-            .response_end
-            .saturating_since(timing.receive_headers_end)
-            >= wait,
+        timing.response_end.saturating_since(timing.request_start) >= wait,
         "{timing:?}"
     );
 }
