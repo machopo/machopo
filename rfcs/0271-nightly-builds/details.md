@@ -1,0 +1,155 @@
+# RFC 0271 的細節：每天編好的 machopo 和下載頁
+
+這份是 `README.md` 的補充，放支撐它的細節。`README.md` 裡的結論和決定以那邊為準，這裡不重複。沒有讀到直接證據、也沒有試過的標【推論】。網頁上的資料都是 2026-12-26 讀的。
+
+## 現況
+
+2026-12-26，`946beb0c`：
+
+- CI（`ci.yml`、`nightly.yml`）都只在 `ubuntu-24.04` 上。`grempreg` 和 rusty_v8 的 fork 的 CI 已經在三個平台上編東西，但編的不是 machopo。
+- 主 repo 的 Actions cache 用了 10.5 GB，上限是 10 GB，滿了會先丟最久沒用的。
+- `nightly.yml` 的 cron 是 02:37 UTC，2026-12-16 到 12-26 的 11 次實際在 08:31 到 13:43 開始；4 次失敗（12-18、12-19、12-22、12-26）。
+- `machopo.org` 是 Astro 的靜態網站，用 GitHub Pages。它自己的 Releases 有一個滾動的 `latest`，放 WPT 的明細，每天由量測的那台機器更新。
+- `machopo` 沒有 `--version`、圖示、`Info.plist`，也沒有設 `windows_subsystem`。`Browser.getVersion` 的 `revision` 是空字串。
+
+## 大小
+
+2026-12-26，macOS arm64，本機當天編的 `perf` build 的 `machopo`：
+
+| | 大小 | gzip -9 | xz -6 |
+| --- | --- | --- | --- |
+| 原樣 | 171.1 MB | | |
+| 去掉除錯資訊（`strip -S`） | 159.9 MB | 54.9 MB | |
+| 符號也去掉（`strip`） | 126.3 MB | 51.0 MB | 34.0 MB |
+
+machopo 的原始碼（`git archive`，gzip）是 24.3 MB，每個 Release 都要附。Windows 和 Linux 沒有量。GitHub 的限制是每個檔案 2 GiB、每個 Release 1000 個檔案，總大小和流量沒有上限，所以舊的不用清。
+
+## hardened runtime
+
+Notarization 要求 hardened runtime【推論：Apple 的文件頁沒有讀到內容】，它預設不准產生可執行的記憶體，V8 和 wasmtime 都要。2026-12-26 在 macOS 26.7.3、M4 上，把同一個 `perf` build 用 ad-hoc 簽章（`codesign -s - -o runtime`）配不同的 entitlement，headless、預設的 sandbox，各開一頁 JS 和一頁 wasm 腳本（`tests/scenarios/pages/wasm-hello.html`）：
+
+| entitlement | JS（V8） | wasm 腳本（wasmtime） |
+| --- | --- | --- |
+| 沒有開 hardened runtime | 正常 | 正常 |
+| 開了，什麼都不給 | 當掉：V8 配置不到放程式碼的記憶體 | 當掉：`CODESIGNING`、`Invalid Page` |
+| `allow-jit` | 正常 | 當掉：同上 |
+| `allow-jit` 和 `allow-unsigned-executable-memory` | 正常 | 正常 |
+
+- wasmtime 沒有用 `MAP_JIT` 配置程式碼的記憶體【推論，從只給 `allow-jit` 不夠來看】。第 4 段要選：給第二個 entitlement（簡單，但是整個執行檔都放寬，Browser 也是），或讓我們的 wasmtime 的 fork 用 `MAP_JIT`。
+- renderer 和 GPU process 是同一個執行檔再開一次，所以 entitlement 是共用的。Chromium 是分成好幾個 helper app，各給各的。
+- **試跑時踩到的**：第一次的腳本對 wasm 腳本那一頁只看有沒有截到圖，四種都「成功」。看 log 才發現 renderer 被 signal 9 結束，截到的是「This page crashed」。
+- 沒有試：真的 Developer ID、notarization、硬體解碼、`.app` 裡面。
+
+## 沒有簽章時會怎樣
+
+- **macOS**：Apple Silicon 的執行檔一定要有簽章，連結器會自動加 ad-hoc 的。macOS 15 起，按住 Control 點「打開」不能再略過 Gatekeeper，要到「系統設定 → 隱私權與安全性」放行。`.app` 整包也要重新 ad-hoc 簽過，不然可能說「已損毀」、連放行的按鈕都沒有【推論】。
+- **Keychain**：`os_crypt` 的主金鑰在 Keychain 裡，系統照程式的簽章決定誰能讀。ad-hoc 的沒有開發者的身分，只認得那一個檔案，所以每次更新後多半會再問一次【推論】。第 2 段用兩個不同的 build、自己的 `--user-data-dir` 和另外的登入帳號確認，不要用平常的 profile。
+- **Windows**：SmartScreen 會警告沒有簽章、下載的人又不多的程式【推論】。renderer 只載入 Microsoft 簽章的 DLL（`docs/limitations.md`），一起附的 C runtime 是 Microsoft 簽的，應該沒事【推論】，第 2 段要試。
+
+## 檔案放哪裡
+
+| | 舊版 | 換成新版 | 額外的權限 | 固定的網址 | 其他 |
+| --- | --- | --- | --- | --- | --- |
+| **獨立的 repo，每天一個 Release**（選的） | 都在 | 整份一次 | 要能寫另一個 repo | `releases/latest/download/` | 主 repo 不受影響 |
+| 主 repo 的滾動 `nightly` tag | 沒有 | 一個一個檔案覆蓋 | 不用 | `releases/download/nightly/` | tag 每天移動，不能開 immutable releases |
+| 主 repo 每天一個 prerelease | 都在 | 整份一次 | 不用 | 沒有：`latest` 不算 prerelease，頁面一定要讀 API | 主 repo 每天多一個 tag，訂閱 Release 的人每天收到通知；之後的正式版被淹沒 |
+| S3 或 R2 | 自己管 | 自己做 | 雲端的帳號和鑰匙 | 自己的網域 | 要付費；Servo 用這個，也同時發 Release |
+
+`latest` 是「最新的、不是 draft 也不是 prerelease 的」，照 `created_at` 排。`created_at` 不是發佈的時間：`grempreg` 的 `machopo-v9.1-4` 是 05:26:01，發佈是 05:34:46。Servo 發佈時也明確指定 `make_latest`。
+
+頁面不能直接讀 Release 裡的檔案（例如一份 `nightly.json`）：下載的網址沒有允許跨網域的 header（試過 `grempreg` 的 `SHA256SUMS`）。API 有（`Access-Control-Allow-Origin: *`），而且每個檔案有 `digest`（`sha256:…`）和 `size`，所以日期、commit、雜湊都從 API 拿，commit 寫在 Release 的名稱裡。
+
+## 怎麼寫另一個 repo
+
+workflow 的 `GITHUB_TOKEN` 只能寫自己的 repo。
+
+| | 優點 | 缺點 |
+| --- | --- | --- |
+| **GitHub App**（2026-12-26 的看法） | GitHub 對長期使用的建議；每次換到的 token 一小時就過期；不綁在某個人身上 | 要建一個 App，保管它的私鑰 |
+| fine-grained PAT | 設定最快 | 綁在建的人身上；有期限的話到期那天會停（最長 366 天，也可以不設） |
+| workflow 放在 `nightly-builds` | 不用任何鑰匙；cache 也有自己的 10 GB | 打包的改動和程式不在同一個 commit；公開的 repo 60 天沒有活動，排程會被停掉（發 Release 算不算活動，沒有查到） |
+
+不管哪一種：build 的 job 拿不到鑰匙，publish 不執行 repo 裡的程式，用到的 action 釘在 commit（`grempreg` 的做法）。
+
+## runner
+
+公開的 repo 免費，不限時數：
+
+| | CPU | 記憶體 |
+| --- | --- | --- |
+| `macos-15`、`macos-26`（arm64） | 3（M1） | 7 GB |
+| `windows-2025` | 4 | 16 GB |
+| `ubuntu-24.04` | 4 | 16 GB |
+
+一個 job 最多 6 小時。macOS 的 7 GB 不夠時可以試的，依序：連結時少幾條 thread、`codegen-units` 調高、那個平台不用 LTO。最後一種會讓它和 Speedometer 量的不是同一種 build。
+
+branch 上試的時候，`workflow_dispatch` 要那個檔案已經在 `main` 上才按得到，所以第 1 段先加上 `push` 到 `0271` 的觸發，merge 前拿掉。
+
+## Servo 的做法
+
+`release-github.yml`，每天 22:15 UTC：
+
+1. 用日期當 tag，在 `servo/servo-nightly-builds` 建 draft。
+2. 叫各平台平常用的 workflow，用 `production` profile 編。
+3. 每個平台把檔案和 `.sha256` 傳到 Release 和 S3；S3 上有一份帶時間的，一份固定路徑的。
+4. 用 `attest-build-provenance` 證明檔案的來源。
+5. 都成功才發佈成 latest；有失敗的改成 prerelease。
+
+另外：macOS 的 dmg 做好之後跑一次簡單的測試；沒有找到簽章的步驟，下載頁寫「not currently signed」和放行的方法；沒有清掉舊版的步驟；下載頁的連結寫死在一個 JSON 裡，不顯示日期。
+
+## 授權
+
+依賴的授權（`cargo metadata`，連同只有建置和測試用的）：絕大多數是 MIT、Apache-2.0、BSD、ISC、Zlib、Unicode 之類的。要多做事的：
+
+- **MPL 2.0，16 個**：`cssparser`、`cssparser-macros`、`selectors`、`dtoa-short`、`webdriver`、`audio_thread_priority` 和 Symphonia 的 10 個。要告訴人原始碼在哪裡。
+- **可以選的**：`ittapi`、`ittapi-sys`（GPL-2.0 或 BSD-3-Clause）選 BSD；`r-efi` 選 MIT 或 Apache。
+- **不在 `cargo metadata` 裡的**：V8 和它帶的函式庫、FFmpeg、SQLite、mimalloc、aws-lc 裡的 C。第 2 段要一個一個確認有收到。
+
+產生授權全文的工具：2026-12-26 的看法是 `cargo-about`，第 2 段開始時定。
+
+**LGPL 2.1 第 6 條**：靜態連結時，6(a) 要附上函式庫的完整原始碼，和用它的程式（原始碼或 object 都可以），讓人改了函式庫能重新連結；6(d) 說如果是讓人從某個地方下載，就在同一個地方提供這些。還要有明顯的說明和授權全文。FFmpeg 自己的建議是動態連結，那是 6(b)，比較省事但不是唯一的；我們不選，因為 Windows 的 renderer 只載入 Microsoft 簽章的 DLL。
+
+## H.264 和 AAC
+
+不是法律意見。Via LA 網頁上的（原本 MPEG LA 的專利池）：
+
+| | 每一份的費用 | 免費的額度 |
+| --- | --- | --- |
+| H.264（AVC） | 10 萬到 500 萬份 0.20 美元，以上 0.10 美元 | 每年前 10 萬份 |
+| AAC | 前 50 萬份 0.98 美元，之後遞減；另外有一次的 15,000 美元（小公司 1,000） | 沒有看到 |
+
+免費發佈的開源程式算不算、要不要先簽約，網頁上都沒有寫。
+
+| 選項 | 播得了什麼 | 要做什麼 |
+| --- | --- | --- |
+| **都不帶**（選的） | VP9、Opus、MP3、FLAC、Vorbis、WAV；YouTube 可以，大部分的 MP4 和 HLS 不行 | `grempreg` 多編一份只有 VP9 和 Opus 的；machopo 一個 Cargo feature |
+| H.264 用系統的，AAC 只帶 LC | macOS 上再加上大部分的 MP4；Windows 和 Linux 上只多了聲音 | 上面的，加上在 fork 裡關掉 HE-AAC；macOS 的小影片也交給系統。Windows 和 Linux 的 H.264 要自己寫解析（Chromium 的 `H264Decoder`） |
+| 都帶 | 全部 | 不用改；風險最大 |
+
+**硬體解碼不能代替軟體的**（2026-12-26 對過程式）：
+
+- 只有畫面有硬體解碼，AAC 一律由 FFmpeg 在 CPU 上解。
+- macOS 的 H.264 直接交給 VideoToolbox，不經過 FFmpeg。
+- Windows 和 Linux 的由 FFmpeg 的 H.264 解碼器解析，再叫顯示卡的驅動解像素（`crates/media_ffmpeg/src/hardware.rs`）。FFmpeg 不帶 H.264，這兩個平台的硬體解碼也就沒有了。
+- 小於 128×360 的影片、顯示卡不支援或出錯時，現在都退回軟體解；Linux 上還有驅動不會 H.264 的（`docs/limitations.md`）。
+- Firefox 的 H.264 和 AAC 靠作業系統的解碼器，自己不帶。
+
+**AAC-LC 的專利沒有定論**：Fedora 的 `fdk-aac-free` 只留 LC、拿掉 HE-AAC，Red Hat 的法務看過之後收了；Wikipedia 說 LC 在美國的專利已經過期。但是 Red Hat 的分析沒有公開，FFmpeg 的開發者質疑過。FFmpeg 的 `aac` 解碼器連 HE-AAC 都有，要只帶 LC 得改 fork。
+
+其他：
+
+- 只關掉 machopo 的開關不夠：FFmpeg 的解碼器都在一張表裡，照樣會連結進執行檔【推論】，所以要另外編一份。
+- **`grempreg` 的 release 本身就是公開的、編好的 H.264 和 AAC**，自己編 machopo 的人都從那裡下載。第 2 條只管 machopo 的下載檔，沒有改變這件事。
+- Chromium 預設 `proprietary_codecs = false`、`ffmpeg_branding = "Chromium"`，不帶 H.264 和 AAC。Cisco 的 OpenH264 是另一種做法：由 Cisco 編好、付授權費，程式執行時才下載；只有 H.264。
+
+## 換回舊版
+
+nightly 和自己編的 machopo 用同一個 profile 的資料夾。新的版本升級過資料庫之後，舊的版本打開它會得到 `Newer` 的錯誤（`sql` 的 `migrate`；cache 的則是整份重來）。所以找哪一天壞的時候要用 `--user-data-dir` 給它自己的資料夾，下載頁和 `nightly-builds` 的 README 都要寫。
+
+## 參考資料
+
+- Servo：https://servo.org/download/ 、https://github.com/servo/servo/blob/main/.github/workflows/release-github.yml 、https://github.com/servo/servo/blob/main/etc/ci/upload_nightly.py 、https://github.com/servo/servo-nightly-builds
+- GitHub：[Release 的限制](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases)、[latest 的連結](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases)、[Releases 的 API](https://docs.github.com/en/rest/releases/releases)、[runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)、[token 的種類](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)
+- Apple：[macOS 15 的 Gatekeeper](https://developer.apple.com/news/?id=saqachfa)、[Developer Program](https://developer.apple.com/programs/)
+- 授權：LGPL 2.1 的全文在 `grempreg` 的 release 裡（`COPYING.LGPLv2.1`）、[FFmpeg 的說明](https://ffmpeg.org/legal.html)、[AVC](https://www.via-la.com/licensing-2/avc-h-264/)、[AAC](https://www.via-la.com/licensing-2/aac/)、[Chromium 的影音格式](https://www.chromium.org/audio-video/)、[OpenH264](https://www.openh264.org/)、[Firefox 的影音格式](https://support.mozilla.org/en-US/kb/audio-and-video-firefox)、[fdk-aac-free](https://packages.fedoraproject.org/pkgs/fdk-aac-free/fdk-aac-free/)、[Fraunhofer FDK AAC](https://en.wikipedia.org/wiki/Fraunhofer_FDK_AAC)、[FFmpeg 的質疑](https://ffmpeg.org/pipermail/ffmpeg-devel/2020-February/257322.html)
+- [Chromium 的 snapshot](https://www.chromium.org/getting-involved/download-chromium/)
