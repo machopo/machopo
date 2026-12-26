@@ -43,6 +43,9 @@ const sheet = href => {
   document.head.append(element);
 };
 
+// Whether it was played to its end.
+let over = () => video.ended;
+
 // Each sets itself up to play `stream`, and says how it is told which of the
 // stream's pictures to show, by their width, in place of choosing by itself.
 const players = {
@@ -60,6 +63,11 @@ const players = {
     const dash = dashjs.MediaPlayer().create();
     dash.on('error', event => say('dash.js', event.error.code, event.error.message));
     dash.initialize(video, stream, true);
+    // Every 200 ms it looks whether it is where the manifest says the end is. If
+    // that is while the last of the sound is heard, which is up to 10 ms longer,
+    // it stops by itself, half a second back (`seekDurationBackoff`), in Chrome too.
+    // Until it is there it takes no seek of the page's.
+    over = () => video.ended || (video.paused && !video.seeking && video.currentTime >= video.duration - 0.6);
     return width => {
       dash.updateSettings({ streaming: { abr: { autoSwitchBitrate: { video: false } } } });
       const all = dash.getRepresentationsByType('video');

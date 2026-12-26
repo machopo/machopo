@@ -414,7 +414,8 @@ class Tab:
                 if self.pipe.process.poll() is not None:
                     raise
                 met = False
-            if met or time.monotonic() > start + seconds:
+            # `>=`: the clock may not have moved yet (15 ms a step on Windows).
+            if met or time.monotonic() >= start + seconds:
                 break
             time.sleep(0.05)
         if not met:
@@ -443,7 +444,7 @@ def watch(tab: Tab, widths: tuple[int, int]) -> None:
     tab.until("stands while it is paused", "video.paused && video.currentTime === pausedAt", 0)
     tab.do("video.play()")
     tab.do(f"video.currentTime = {SECONDS - 4}")
-    tab.until("ends", "video.ended")
+    tab.until("ends", "over()")
     tab.do("video.currentTime = 0")
     tab.do("video.play()")
     tab.until("again from its start", "!video.ended && video.currentTime > 1 && video.currentTime < 10 && pictured()")

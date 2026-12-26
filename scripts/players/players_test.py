@@ -123,8 +123,8 @@ class Serving(unittest.TestCase):
         self.root = folder(self) / "root"
         stream = self.root / "streams" / "hls-ts"
         stream.mkdir(parents=True)
-        (stream / "master.m3u8").write_text("#EXTM3U\n0.m3u8\n")
-        (stream / "0.m3u8").write_text(Live.VOD)
+        players.write(stream / "master.m3u8", "#EXTM3U\n0.m3u8\n")
+        players.write(stream / "0.m3u8", Live.VOD)
         (stream / "0-000.ts").write_bytes(b"0123456789")
         (self.root.parent / "outside.ts").touch()
         self.server = players.Server(self.root)
