@@ -32,7 +32,7 @@
   - 在 GPU process，Windows 的 H.264 由 FFmpeg 解析、用 D3D12、和 Viz 共用 device（[RFC 0265](../0265-hardware-decoding-windows/README.md) 第 1 到 3 條），做完了。
   - Windows 的 VP9：在 [RFC 0268](../0268-vp9-hardware-decoding-windows/README.md) 的「已決定的事項」，做完了。建解碼器的訊息說得出是哪一種格式，Linux 直接用。
   - macOS：直接呼叫 VideoToolbox，不經過 FFmpeg（RFC 0267 第 1 條），H.264 和 VP9 都做完了。
-  - Linux：[RFC 0270](../0270-hardware-decoding-linux/README.md)，FFmpeg 解析、VA-API 解像素，H.264 和 VP9 一起做，做完了。它也改到三個平台共用的程式和 Windows 的解碼器，還沒有在 Windows 和 macOS 上跑過（它的 `progress.md` 的「沒有試的」）。
+  - Linux：[RFC 0270](../0270-hardware-decoding-linux/README.md)，FFmpeg 解析、VA-API 解像素，H.264 和 VP9 一起做，做完了。有 B-frame 的 4K 60 fps H.264 還會掉畫面，原因知道、還沒有修（它的「缺點」）。它也改到三個平台共用的程式和 Windows 的解碼器，還沒有在 Windows 和 macOS 上跑過（它的 `progress.md` 的「沒有試的」）。
 - **L2**（Windows 的在 RFC 0265、macOS 的在 RFC 0267、Linux 的在 RFC 0270，都做完了；下面是開始前記的，WebGPU 還用得到）：
   - OS buffer 由誰配置（GPU process；Chromium 的 `SharedImage` 也是 GPU process 那一側擁有 backing），解碼器要的配置方式。
   - 合成的 device 怎麼取樣一張 OS buffer：同一個 device 建的直接用；別的 device 建的要用 wgpu-hal 匯入（Firefox 三個平台各一套，Windows 還要求同一張 adapter）。wgpu 30.0.1 的 NV12 在 DX12 和 Vulkan 有、Metal 沒有；wgpu-hal 的 Vulkan 匯入 dmabuf 只支援單一 plane。

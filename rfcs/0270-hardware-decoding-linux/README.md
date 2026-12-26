@@ -79,7 +79,7 @@ renderer ── 一包壓縮的資料 ─► GPU process，解碼的 thread：
 ### 畫面怎麼到 Viz
 
 - VA 的 surface 拿得出 dmabuf，Y 和 UV 各是一層。各匯入成一張 texture（`R8Unorm`、`Rg8Unorm`），就是 Viz 為 macOS 做的那一種（`DecodedPlanes::Apart`）。wgpu-hal 的匯入只支援單一 plane，剛好夠用。
-- **每一張都重新匯入**，不記住哪個 surface 對哪張 texture。原本打算一個 surface 只匯入一次，量過之後不值得：匯入一張 40 到 75 µs（`details.md` 的「實測紀錄」），60 fps 時不到一個核心的 0.5%。重新匯入時第一次用的 barrier 自然會丟掉顯示卡 cache 裡舊的內容，不用另外處理。
+- **每一張都重新匯入**，不記住哪個 surface 對哪張 texture。原本打算一個 surface 只匯入一次，量過之後不值得：匯入一張 40 到 75 µs（`details.md` 的「實測紀錄」），60 fps 時不到一個核心的 0.5%。重新匯入時第一次用的 barrier 自然會丟掉顯示卡 cache 裡舊的內容，不用另外處理。那時只量了匯入，沒有量拿掉：拿掉時要等還沒做完的解碼，有 B-frame 的 4K 60 fps H.264 因此掉畫面（「缺點」），要改成留著（「之後的可能」）。
 - 一個 plane 要剛好是一層、一塊。Intel 的驅動可能多附一份壓縮的資訊，Vulkan 沒有驅動讀得懂，這種不收（`details.md` 的「Intel 的畫面」）。
 - 解碼的 thread 在 CPU 上等一張做完，才說有這一張。先問驅動（`vaSyncSurface`），再問核心那塊 dmabuf 還有沒有人在寫：26.3 以前的 Mesa 在中途換大小時會忘掉還在解的畫面（`details.md` 的「Mesa 關掉解碼器時忘掉還在解的畫面」）；Viz 讀完才還給解碼器。和 RFC 0265 第 5 條一樣。
 - VA-API 用自己的 context，不是 Viz 的 Vulkan device：解碼弄壞它時，Viz 的可能沒事【推論】。還是照 RFC 0265 的規則，看到 device 沒了就整個重開。
@@ -116,7 +116,7 @@ renderer ── 一包壓縮的資料 ─► GPU process，解碼的 thread：
 - **發行版不一樣，結果就不一樣**：同一張顯示卡，有的解得了 H.264，有的不行。
 - **只有一張 AMD 的內顯可以試**。Intel 的靠兩家的清單和換軟體。
 - **又發一次 fork 的 release**，三個平台都要換。
-- **有 B-frame 的 4K 60 fps H.264 在試過的內顯上會掉畫面**：驅動的省電造成的（`details.md` 的「有 B-frame 的 4K 60 fps H.264」）。
+- **有 B-frame 的 4K 60 fps H.264 會掉畫面**，在視窗裡掉 8% 到 18%，同一台的 Chrome 幾乎不掉。原因是每張畫面都重新匯入、用完就拿掉（`details.md` 的「有 B-frame 的 4K 60 fps H.264」）。
 
 ## 理由和其他做法
 
@@ -126,7 +126,7 @@ renderer ── 一包壓縮的資料 ─► GPU process，解碼的 thread：
 - **用 Rust 解析**，自己寫或用 ChromeOS 的 `cros-codecs`：見第 2 條。
 - **GStreamer**：又大又要看電腦裝了什麼，底下一樣是 VA-API。
 - **不做**：Linux 上 4K 一直靠 CPU，L3 開始不了。
-- **把先解好的張數加多**，蓋過上面掉的畫面：只有那一種影片需要，每多一張 4K 多佔 12 MB。
+- **把先解好的張數加多**，蓋過上面掉的畫面：沒有碰到原因，每多一張 4K 多佔 12 MB。
 
 ## 先例
 
@@ -163,6 +163,7 @@ renderer ── 一包壓縮的資料 ─► GPU process，解碼的 thread：
 
 ## 之後的可能
 
+- **一個 surface 只匯入一次，留到解碼器關掉**：修好上面掉的畫面，實驗裡 600 張只掉 0 到 1 張。要另外處理顯示卡 cache 裡舊的內容。怎麼做還沒有定。
 - **Vulkan 解碼**：NVIDIA 用得到；Intel 的驅動預設打開之後，可以整個換過去，少載入一套驅動。要有一台 NVIDIA 的電腦可以試。
 - L3 的 Wayland 部分：dmabuf 直接當成影片自己的 subsurface。
 - 10 bit 的 VP9、AV1：這台的驅動都有。

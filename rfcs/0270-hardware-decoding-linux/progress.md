@@ -54,7 +54,7 @@
 - **sandbox 什麼都沒有多開**。`strace` 看到被擋下的種類，和另一個載入了驅動、但是沒有解碼的 GPU process 完全一樣：`clone3`（glibc 會改用 `clone`）、改 thread 的優先順序、Mesa 的 shader 快取、一種 `DRM_IOCTL_AMDGPU_CTX`。
 - Vulkan 的 validation layer（連同 synchronization）沒有說匯入和繪製有錯。
 - **現成的播放器**：`python3 scripts/test.py players --gpu-decode`，21 種都過，20 種由顯示卡解；`videojs-live` 播的是 320×180，本來就由 CPU 解。
-- **在視窗裡**，使用者看的：H.264 和 VP9，各有 1080p 60 fps 和 4K 60 fps。播放、拖進度條、暫停再播、全螢幕、拉視窗大小、兩部一起播，都沒有問題。
+- **在視窗裡**，使用者看的：H.264 和 VP9，各有 1080p 60 fps 和 4K 60 fps。播放、拖進度條、暫停再播、全螢幕、拉視窗大小、兩部一起播，都沒有問題。其中 H.264 的 4K 後來量到會掉畫面（「找到的問題」），那時沒有看出來。
 
 **mutation test**：79 條。
 
@@ -82,7 +82,7 @@
 | H.264 4K 60 fps，沒有 B-frame，10 秒 | 8% | 沒有量 |
 | H.264 4K 60 fps，有 B-frame，16 秒 | 9%，少看到 8 到 36 張 | 79%，少看到 4 張 |
 
-其他的每一張都看到。最後一列的原因在 `details.md` 的「有 B-frame 的 4K 60 fps H.264」。
+其他的每一張都看到。在視窗裡，最後一列少看到 138 到 174 張（共 976 張）；VP9 4K 1 張，H.264 1080p 2 張。原因在 `details.md` 的「有 B-frame 的 4K 60 fps H.264」。
 
 **啟動**（`perf`，headless，`about:blank`，有打開和沒打開輪流各 24 次；GPU process 畫第一張的中位數）
 
@@ -95,7 +95,9 @@
 
 ## 找到的問題
 
-都不是這份 RFC 的，各自 commit：
+**這份 RFC 的，還沒有修**：有 B-frame 的 4K 60 fps H.264 會掉畫面，在視窗裡 8% 到 18%。原因找到了（`details.md` 的「有 B-frame 的 4K 60 fps H.264」），使用者 2026-12-26 決定先收尾，修正另外做。
+
+不是這份 RFC 的，各自 commit：
 
 - `media_ffmpeg` 的 `large_blocks_are_the_systems_again` 不穩定：它看大塊的記憶體是不是向系統要的，但是 glibc 會先用同一個 heap 裡別的測試留下的空位。和別的一起跑時 60 次失敗 7 次，只用一條 thread 時 47 次。改成在自己的 process 裡跑，兩種各 60 次都過；拿掉實作時抓得到。
 - Linux 上開著 `MACHOPO_TRACE` 時，GPU process 結束前要 `fdatasync` 它的 trace，sandbox 沒有放行，所以是被核心結束的。加進清單；拿掉時測試抓得到。
