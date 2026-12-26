@@ -26,7 +26,7 @@
 - **F**：2026-12-22 做完，在 [RFC 0259](../0259-ffmpeg-decoders/README.md) 的「已決定的事項」。解出來的畫面直接寫進要交給 Viz 的共用記憶體，不在那份裡，見 V。
 - **L1**：在 [RFC 0261](../0261-video-frames/README.md) 的「已決定的事項」。2026-12-23 做完，三個平台都過。留給 V 的：沒寫明的色彩怎麼猜、BT.2020 怎麼辦、元素搬到別的文件時要不要接著播、解碼器直接解進共用記憶體；在 macOS 的視窗裡量 1080p 60 fps 會不會掉畫面（L1 用計時器當螢幕量時偶爾會，原因沒有找到，見它的 `progress.md` 的「量測」）。
 - **V**：在 [RFC 0264](../0264-video-element/README.md) 的「已決定的事項」。2026-12-25 做完，三個平台都過。喇叭晚的不補。留給 H 的：解碼器的介面和 `PictureOnGpu`（硬體解的畫面給 script 時怎麼拿像素）；留給 S 的：中途換設定時建新的解碼器。
-- **S**：在 [RFC 0266](../0266-media-source/README.md) 的「待決定」。播放器用到的 API 和三家的額度在它的 `details.md`。
+- **S**：在 [RFC 0266](../0266-media-source/README.md) 的「已決定的事項」。2026-12-26 做完，三個平台都過。播放器用到的 API 和三家的額度在它的 `details.md`。留給之後的：完整的字幕自己一份 RFC（現在只有軌的介面）。
 - **K**：在 [RFC 0262](../0262-gpu-process-without-renderer-handles/README.md) 的「已決定的事項」。2026-12-23 做完，三個平台都過。之後真的有專用的解碼 process 時（H 選了 GPU process），它和 renderer、GPU process 之間用同一種通道，一開始就不拿 renderer 的 handle。
 - **H**：
   - 在 GPU process，Windows 的 H.264 由 FFmpeg 解析、用 D3D12、和 Viz 共用 device（[RFC 0265](../0265-hardware-decoding-windows/README.md) 第 1 到 3 條），做完了。
@@ -50,7 +50,7 @@
 | --- | --- | --- | --- |
 | M1 | `<audio>` 播得出 MP3、WAV、FLAC、Vorbis、AAC、Opus，拖得了、有控制列；三個平台 | A、F | 2026-12-24 |
 | M2 | `<video>` 播得出 MP4（H.264）和 WebM（VP9），影音對得上；三個平台的行為一樣 | L1、V | 2026-12-25 |
-| M3 | MSE：常見的播放器動得了，串流網站的基本條件有了 | S | |
+| M3 | MSE：常見的播放器動得了，串流網站的基本條件有了 | S | 2026-12-26 |
 | M4 | 硬體解碼是預設，不行時退回軟體；4K 播得順；解碼的畫面不複製就能合成 | K、H、L2 | macOS：2026-12-25；Windows：2026-12-26（H.264 是 2026-12-25）；Linux 還沒有 |
 | M5 | 影片直接交給作業系統當 layer，不行時照常合成 | L3 | |
 

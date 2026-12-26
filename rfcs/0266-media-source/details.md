@@ -1,5 +1,7 @@
 # RFC 0266 的細節
 
+這份是 `README.md` 的補充，放支撐它的細節；做完之後量的和試的在 `progress.md`。
+
 查的是 2026-12-25 的原始碼：Chromium `73ff6cb7`、Firefox `5ddebe99`、WebKit `68717c46`；規範是 W3C 的 Editor's Draft（2026-11-09）。標【推論】的沒有讀到直接的證據。
 
 ## 播放器用到的 API
@@ -48,9 +50,9 @@
 
 Chromium 的大小（`.cc` 的行數）：`chunk_demuxer` 1,689、`source_buffer_state` 951、`source_buffer_stream` 2,072、`source_buffer_range` 995、`frame_processor` 1,216、`mp4_stream_parser` 1,371、WebM 的兩個 1,140，合計約 9,400；Blink 的 `media_source` 和 `source_buffer` 約 3,900，為了 worker 另外的 `cross_thread_media_source_attachment` 1,068。
 
-## 現在的程式哪些能用
+## 做之前的程式哪些能用
 
-| 要的 | 現在有的 |
+| 要的 | 那時候有的 |
 | --- | --- |
 | MP4 的設定 | `mp4_track.rs` 的 `Movie`、`Track`，只吃位元組：直接用 |
 | 一段的索引 | `mp4_samples.rs` 的 `Fragment::read`，只吃位元組：直接用 |
@@ -89,7 +91,7 @@ Chromium 的大小（`.cc` 的行數）：`chunk_demuxer` 1,689、`source_buffer
 
 ## WPT
 
-`media-source/` 有 74 個測試檔案，另外 `dedicated-worker/` 6 個。共用的 `mediasource-util.js` 先試 MP4（H.264 加 AAC），再試 WebM（VP8 加 Vorbis），所以沒有 VP8 也跑得了。過不了的：`mediasource-config-change-webm-*` 有影像的 6 個只有 VP8 的版本，`mediasource-iamf-playback.html` 是 IAMF，`mediasource-avtracks.html` 要 `audioTracks`；MP4 的 config-change 有一樣的 7 個，照樣守得住換設定。其他的加進清單時再看。
+`media-source/` 有 74 個測試檔案，另外 `dedicated-worker/` 6 個。共用的 `mediasource-util.js` 先試 MP4（H.264 加 AAC），再試 WebM（VP8 加 Vorbis），所以沒有 VP8 也跑得了。過不了的：`mediasource-config-change-webm-*` 有影像的 6 個只有 VP8 的版本，`mediasource-iamf-playback.html` 是 IAMF，`mediasource-avtracks.html` 要 `audioTracks`；MP4 的 config-change 有一樣的 7 個，照樣守得住換設定。做完時收了哪些、沒收的為什麼，在 `progress.md` 的「WPT」。
 
 ## 沒選的做法
 
