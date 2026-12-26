@@ -103,6 +103,21 @@ X 的上傳說明建議 H.264 High 加 AAC-LC，並且寫明不收 HE-AAC。沒�
 
 Windows 的 Media Foundation 在 GPU process 的 sandbox 裡解 H.264，RFC 0265 試過，要在降權之前先開過。AAC 的和 renderer 的 sandbox 都還沒有試。
 
+## VideoToolbox 的軟體解碼器
+
+`prototype/macos/vt.m`，M4，2026-12-26。VideoToolbox 除了硬體，也有自己的軟體解碼器，不碰顯示卡。套上 GPU process 的 sandbox 設定，和 `ffmpeg` 解的逐 byte 比：
+
+| 影片 | 結果 |
+| --- | --- |
+| `pictures.mp4`（178 × 146，High，有 B-frame） | 48 張相同 |
+| `grays.mp4`（640 × 360） | 24 張相同 |
+| `flash-and-beep.mp4`（64 × 48，Constrained Baseline） | 75 張相同 |
+| `moving.mp4`（636 × 362，左邊和上面有裁切） | 內容偏了 (2, 4)：和硬體的一樣是系統裁錯位置，產品的程式已經避開（RFC 0267）；第一張偏回來之後，抽樣比的點都相同 |
+| 1080p、4K，各 120 張（沒有 sandbox） | 相同；解完各約 0.8 秒、1.3 秒 |
+
+- 建一個約 34 到 53 ms。畫面一樣是 IOSurface，後面的路不用改。
+- 沒有試：壞掉的封包、中途換大小、好幾部同時解、`<video>` 裡的耗電。
+
 ## Media Foundation：不解 H.264，為什麼解 AAC
 
 RFC 0265 第 2 條不選它解析 H.264。當時的理由放到 AAC 上：
