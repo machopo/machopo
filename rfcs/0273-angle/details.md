@@ -140,6 +140,19 @@ ANGLE 的 repo 替每一版 Chromium 開一條 `chromium/<號碼>` 的分支（c
 - **lavapipe**：ANGLE 自己不給它記號（`vk_renderer.cpp` 的 `!isLavapipe`），改成畫完在 CPU 上等，它唯一的一種排法是對的。別的驅動沒有這個記號時也走這條退路，所以 CI 測得到退路，測不到有記號的那條。
 - 沒有試：在 GPU process 的 sandbox 裡；macOS；Windows。
 
+**Viz 要等網頁的圖畫完嗎**（2026-12-27，這台，wgpu 30.0.1 和 ANGLE 在兩條 thread 上，1080p）：網頁一張接一張地畫很重的圖，最多兩張還沒畫完；Viz 每秒 60 次畫自己很小的一筆，量從送出到 GPU 做完（中位數）。每格 3 秒：
+
+| 網頁畫一張要 | 網頁沒在畫 | Viz 完全不碰網頁的圖 | Viz 讓 GPU 等記號（第 9 條） | Viz 只拿已經畫完的 |
+| --- | --- | --- | --- | --- |
+| 約 8 ms | 1.1 ms | 9.0 | 6.7，圖的年紀 17 | 4.0，圖的年紀 20 |
+| 約 55 ms | 1.0 | 63 | 63，圖的年紀 71 | 35，圖的年紀 104 |
+| 約 330 ms | 1.2 | 360 | 362，圖的年紀 366 | 192，圖的年紀 574 |
+
+- **等不等都一樣久**：GPU 一次做一件，Viz 就算一張網頁的圖都不用，也要排在它後面。所以「畫完了才換上」救不了視窗，只讓圖變舊；照第 9 條讓 GPU 等。
+- 把 ANGLE 的 queue 設成低優先權（`EGL_IMG_context_priority`）可以讓 Viz 排到前面，但是不能打斷正在做的那一件。沒有試。
+
+**圖怎麼還給 ANGLE**：Viz 讀完最後一次、GPU 也做完了，才還（和硬體解碼的畫面同一種做法，`GpuContext::drop_once_read`）。所以這個方向不用記號，也和有沒有 sync_file 無關。
+
 ## 現在的 context
 
 三家怎麼保證指令送到對的 context（2026-12-27，各自的 `main`）：
@@ -209,7 +222,7 @@ ANGLE 的 repo 替每一版 Chromium 開一條 `chromium/<號碼>` 的分支（c
 - **只有「打開」要在 sandbox 之前**：用 GPU process 真正的 policy（從 `gpu_sandbox.rs` 抄出來的）試過，進去之後 context、shader、dmabuf 的來回、sync_file 都對。
 - 和 Viz 的 device 同時開（兩條 thread）：兩個都好要 48 到 55 ms，一個接一個約 57 ms，省不了多少。
 - 比之前單獨量的（31 到 47 ms、約 14 MiB）記憶體少，因為驅動 Viz 已經載入過了。
-- 24 條 thread 是第一次編 shader 時才有的，可以用 ANGLE 的 `postWorkerTask` 改成交給我們的 thread，第 2 段再看。
+- 24 條 thread 是第一次編 shader 時才有的。可以用 ANGLE 的 `postWorkerTask` 改成交給我們的 thread，但是 GPU process 裡沒有別的工作要用一群 thread，換了只是自己再養一群，所以留著 ANGLE 的。
 
 ## 哪些驅動不用
 

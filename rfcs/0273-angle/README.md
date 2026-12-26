@@ -127,11 +127,13 @@ ANGLE 有自己的 device，和 Viz 的（wgpu）不是同一個，所以圖要�
 
 12. **先拿起一個 context 才畫得了，拿著的時候借走 `Display`**（`Display::make_current` 給一個 `Current<'_>`，OpenGL 的函式都在它上面）。OpenGL 的指令畫到「這條 thread 現在的 context」，一個 GPU process 替好幾個網頁畫，弄錯就是把一個網頁的圖畫到另一個網頁上。這樣寫，忘了換、同時拿兩個都編譯不過，切換失敗（GPU 重置）也只在一個地方處理。Chromium 也是一批指令切換一次，但靠寫的人記得。不選每個函式自己檢查（Firefox、WebKit）：兩百多個函式都要記得檢查，漏一個沒有東西會說；速度沒有差別（檢查不到 1 ns）。代價：指令要一批一批處理，`Current` 不能長期存著。函式和 OpenGL 一對一、物件用整數編號、陣列連同大小交給 ANGLE 檢查，三家都這樣，照做。量的在 `details.md` 的「現在的 context」。
 
+2026-12-27 確認（第 3 段）：
+
+13. **WebGL 在 GPU process 裡自己一條 thread，所有網頁共用**（Firefox、WebKit 也是）。驅動在第一次畫的時候才編譯 shader，那條 thread 就卡住：這台上小的 32 ms，故意寫重的 9 秒。和畫視窗的分開，網頁在編 shader 時視窗照樣捲動、播影片。不選和 Viz 畫視窗的同一條（Chromium）：整個視窗跟著停，要另外寫排程器決定先做誰的，而且一個呼叫卡住時還是沒辦法。不選每個 canvas 一條：沒有查到誰這樣做，好處只多了網頁之間不互相等，但要推翻第 12 條。代價：多一條沒事時睡著的 thread，畫好的圖要交給另一條，卡死的偵測也要看它；一個網頁編得久，別的網頁的 WebGL 要等。GPU 是同一顆，網頁畫得太重時視窗還是會慢。量的在 `details.md` 的「WebGL 在哪條 thread 上」。
+
 ## 待決定
 
-第 3 段（Linux）：
-
-1. WebGL 在哪條 thread 上跑：自己一條，或和 Viz 畫視窗的同一條（`CrGpuMain`）。查到的和量的在 `details.md` 的「WebGL 在哪條 thread 上」。
+無。
 
 ## 之後的可能
 
