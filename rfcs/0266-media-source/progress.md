@@ -24,7 +24,8 @@
 | 3b 字幕的軌的介面 | ✅ | 2026-12-26 |
 | 3c 一個指令跑真的播放器 | ✅ | 2026-12-26 |
 | 3d 沒寫色彩的影片 | ✅ | 2026-12-26 |
-| 3e 整段的檢查、三個平台的驗證 | | |
+| 3e 整段的檢查 | ✅ | 2026-12-26 |
+| 3f Windows 和 macOS 的驗證 | | |
 
 ## 驗收
 
@@ -234,3 +235,15 @@
 - 所以 3c 寫的「Chromium 的 WebM 沒寫時一律 BT.709」只對沒有色彩標記（`Colour`）的成立。`ffmpeg` 做的有標記，裡面只有範圍、沒有矩陣：Chromium 看到標記就照它的，等於沒說，最後照 Skia 的預設，是 BT.601。
 - `cargo test`：`media` 單元 236 個、整合 414 個，`renderer` 460 個，都過；這兩個的 clippy 也過。`test.py players` 21 種都過。
 - mutation test 8 個都抓到。
+
+**3e**（第 3 段整段的檢查，Linux）：
+
+- `cargo test --workspace` 10,501 個都過（4 個手動跑的略過：三個量測、一個讀 WPT 的字型）；`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、`protocol_overview.py --check` 和八個 `sanity.py` 都過。
+- WPT 的 `media-source`、`html/semantics/embedded-content/media-elements`、`html/semantics/interfaces.html`、`html/dom/reflection-embedded.html`、`dom/nodes/Node-cloneNode.html`：229 份、11,416 項，都和預期一樣。
+- 情境 `media-source`、`audio`、`video`、`video-controls` 都過；`test.py players` 21 種都過。
+
+**3f** 要在 Windows 和 macOS 上做的（`ffmpeg` 要在 `PATH` 裡）：
+
+- `python3 scripts/test.py players`，再加 `--gpu-decode` 跑一次：都要過，加了的那次每一行寫的是不是 `(GPU)`。
+- `python3 scripts/test.py wpt media-source`。
+- 開視窗：`about:demo` 的「Piece by piece」，和 YouTube 的一部影片。看播到一半換畫質時停不停、顏色跳不跳，影音對不對得上。
