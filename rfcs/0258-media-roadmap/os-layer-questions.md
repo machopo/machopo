@@ -5,10 +5,10 @@ L3 是把影片自己當一層交給作業系統，Viz 不用每張都和網頁�
 | 平台 | 做不做得到 | 省多少 | 狀態 |
 | --- | --- | --- | --- |
 | Windows | 做得到，要多一個 D3D11 的 device | 1 到 3 W，和雜訊差不多（桌機） | 做完，2026-12-26 |
-| macOS | 沒有試 | 沒有量 | **要做** |
+| macOS | 做得到 | 全螢幕而且影片後面全黑：約 0.35 W，一成（筆電）；視窗裡約 0.1 W | 做完，2026-12-26 |
 | Linux（Wayland） | GNOME 上只有全螢幕可以，而且影片底下只能是純黑 | 全螢幕時顯示卡不用再畫（原本約 18%）；整台省多少量不出來 | 做完，2026-12-26；KDE 沒有試 |
 
-這份給接手的人（還剩 macOS）：先讀「三台都一樣的做法」，再做自己平台的那一節，把結果填回來。
+三個平台都做完了，看法在最後的「量完之後」。要在別的機器上重做時：先讀「三台都一樣的做法」，再看那個平台的那一節。
 
 ## 三台都一樣的做法
 
@@ -54,21 +54,70 @@ L3 是把影片自己當一層交給作業系統，Viz 不用每張都和網頁�
 
 **做的時候注意**
 
-- 影片用 `CVPixelBufferCreate` 建 `420v`，要求背後是 IOSurface、Metal 能讀，色彩的 attachment 標 BT.709。
+- 影片用 `CVPixelBufferCreate` 建 `420v`，要求背後是 IOSurface、Metal 能讀。色彩的 attachment 不能照影片標 BT.709，轉換函式要標 sRGB（下面的「結果」）。
 - 每張換不同的 IOSurface；同一塊改了內容再設一次，Core Animation 看不出來有變【照記憶】。
 - 改 layer 包在 `CATransaction` 裡，關掉隱式動畫，最後 `flush()`。
 
-**怎麼量**（參數照記憶寫的，先看 `man powermetrics`）
+**怎麼量**：`measure.py` 讀的都不用密碼。
 
-- CPU 和 GPU 的耗電：`sudo powermetrics --samplers cpu_power,gpu_power -i 1000 -n 8`。要輸入密碼，請使用者自己在終端機跑。
-- WindowServer 花了多少 GPU 的時間：同一個指令加 `--show-process-gpu`。這是「系統有沒有再合成一次」的線索。
-- 整台的耗電：用電池時從 `ioreg -rn AppleSmartBattery` 的電流和電壓算，不用密碼。
+- 晶片各部分的耗電：IOReport 的「Energy Model」，有 GPU、CPU、記憶體和顯示引擎。`powermetrics` 只印得出前兩個；同時跑 `sudo powermetrics --samplers cpu_power,gpu_power` 核對過，GPU 差不到 2%。
+- 每個 process 用 GPU 的時間：`ioreg -r -c AGXDeviceUserClient -l` 的 `accumulatedGPUTime`。**WindowServer 是 0，就是螢幕硬體直接顯示；不是 0，就是系統又合成了一次。**
+- 整台的耗電：SMC 的 `PSTR`，每秒更新一次。電池的電流和電壓約一分鐘才更新一次，太慢。
 
-**結果**（還沒量）
+**結果**（2026-12-26，`prototype/macos/`）：MacBook Air（M4），macOS 26.7.3，內建螢幕 60 Hz，解析度設成「看起來像 1470 × 956」（系統畫 2940 × 1912，再縮到 2560 × 1664）。
 
-| 情況 | 畫法 | GPU（mW） | CPU（mW） | WindowServer 的 GPU 時間 | 整台（W） |
-| --- | --- | ---: | ---: | ---: | ---: |
-| | | | | | |
+第 1 題：**一樣，但是標記要照 Chromium。** 和 `composited` 的截圖比 648 個點：
+
+| 影片的標記 | 最多差 | 平均差 |
+| --- | ---: | ---: |
+| 原色和矩陣 BT.709、轉換函式 sRGB，`IOSurfaceColorSpace` 標 sRGB | 3 | 0.7 |
+| 三個都標 BT.709 | 18 | 13.8，整片偏亮 |
+| 不標 | 25 | 9.5 |
+
+- 差到 3 的只有 2 個點。截圖會轉成 Display P3，兩邊各多一次取整，所以沒有要求到 2 以內。
+- Chromium 也是把 BT.709 的轉換函式換成 sRGB（`ui/gfx/mac/color_space_util.mm`，同一天讀的）。解碼器給的畫面多半照影片標 BT.709【推論】，交出去之前要改。
+- wgpu 沒有設 `CAMetalLayer` 的 `colorspace`；設成 sRGB 截圖完全一樣，所以現在的內容就是被當成 sRGB。
+- `CALayer` 和 `AVSampleBufferDisplayLayer` 的顏色一樣，全螢幕時也一樣。截圖是系統另外合成的，看不到螢幕硬體直接顯示時的樣子，所以另外用眼睛比過（2026-12-26）：`L3FREEZE=1 bench compare full 2160 60 20`，同一張圖用 `black` 和 `avlayer` 每 2 秒互換（量過，WindowServer 的 GPU 時間跟著在 7% 和 0% 之間換），**看不出差別**。
+
+第 2 題（用電池，亮度 50%；每種三輪，每次 8 秒；整台的括號裡是最小到最大）：
+
+| 情況 | 畫法 | GPU（mW） | CPU（mW） | 記憶體＋顯示引擎（mW） | WindowServer 的 GPU 時間 | 整台（W） |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 視窗，1080p 60 fps | `still` | 2 | 30 | 109 | 0.1% | 3.34（3.26–3.41） |
+| | `composited` | 102 | 40 | 362 | 6.4% | 3.76（3.69–3.82） |
+| | `layer` | 46 | 58 | 332 | 7.6% | 3.70（3.50–3.87） |
+| | `avpage` | 0 | 30 | 374 | 0% | 3.64（3.59–3.68） |
+| 全螢幕，4K 60 fps | `still` | 0 | 13 | 77 | 0% | 3.18（3.16–3.22） |
+| | `composited` | 60 | 37 | 327 | 0% | 3.52（3.48–3.56） |
+| | `layer` | 109 | 54 | 444 | 12.0% | 3.71（3.61–3.85） |
+| | `avpage` | 108 | 34 | 420 | 11.7% | 3.69（3.58–3.87） |
+| | `black` | 66 | 42 | 338 | 8.7% | 3.52（3.48–3.57） |
+| | `avlayer` | 0 | 27 | 306 | 0% | 3.18（3.14–3.25） |
+| 視窗，1080p 30 fps | `still` | 1 | 21 | 95 | 0.1% | 3.61（3.51–3.72） |
+| | `composited` | 51 | 38 | 328 | 4.2% | 3.84（3.72–4.03） |
+| | `layer` | 23 | 37 | 305 | 4.0% | 3.86（3.66–4.10） |
+| | `avpage` | 0 | 38 | 354 | 0% | 3.71（3.67–3.79） |
+
+`black` 是 `layer`、`avlayer` 是 `AVSampleBufferDisplayLayer`，兩種背後都全黑；`avpage` 是 `AVSampleBufferDisplayLayer` 放在網頁上面。視窗 60 fps 的 `still` 只算兩輪：第一輪時別的程式還在畫。
+
+- **全螢幕、背後全黑，用 `AVSampleBufferDisplayLayer`：省約 0.35 W，一成**，降到和沒有播影片時差不多。後來 `still`、`composited`、`avlayer` 又跑了六輪，結果一樣；九輪逐輪相減都是省的，0.18 到 0.45 W。
+  - 晶片的計數器只看得到其中約 0.08 W，其他的省在哪裡不知道。不像是螢幕變暗換來的：系統回報的背光沒有變，用眼睛看也沒有差別。
+- **全螢幕而影片後面還有網頁時，自己一層反而多用約 0.2 W。** 現在的畫法整個螢幕只有一層，已經由螢幕硬體直接顯示；多一層，系統就要用 GPU 合成。影片是 1080p 時也一樣（各量一次）。
+- **直接設 `contents` 的 `CALayer`，系統每次都用 GPU 合成**，視窗、全螢幕、背後全黑都是。所以全螢幕時省不到。
+- **視窗裡省約 0.1 W（整台的 3%）**：60 fps 時 `avpage` 和 `composited` 比，八輪裡有七輪省，平均 0.11 W，晶片的計數器也是約 0.1 W。30 fps 時計數器只少約 0.03 W，整台的看不出來。
+- `avpage` 和 `layer` 比，GPU 少 46 mW，但是顯示引擎和記憶體多了 42 mW，幾乎抵銷。所以 Chromium 的註解在視窗裡是對的：用 `AVSampleBufferDisplayLayer` 不省電。
+- Chromium 的全螢幕省電模式（`kFullscreenLowPowerBackdropMac`）條件也是影片上面沒有東西、後面全黑，但是預設關著（`ca_renderer_layer_tree.mm`，同一天讀的）。原因沒有查到。
+
+第 3 題：**可以。** 上面的數字都是掛在遠端的 `CAContext` 裡量的：一個根 layer 底下放網頁的 `CAMetalLayer` 和影片那一層，用 `CALayerHost` 顯示。直接掛在視窗自己的樹裡，顏色和 GPU 的時間都一樣。
+
+**沒有試的**：影片上面有控制列的時候；真的解碼器給的畫面；真的 Viz（這裡只畫兩個方塊，真的多半更花 GPU）；移動或捲動中的影片（`AVSampleBufferDisplayLayer` 不跟著 `CATransaction` 更新）；其他解析度設定、ProMotion 和外接螢幕；Intel 的 Mac。
+
+**重跑**（在 `prototype/macos/`）
+
+```sh
+cargo build --release
+caffeinate -di python3 measure.py target/release/bench full 2160 60 3 8 still composited layer black avlayer avpage
+```
 
 ## Linux（Wayland）
 
@@ -197,12 +246,17 @@ target/release/sandbox.exe sandbox before
 
 ## 量完之後
 
-把結果填進上面的表和最前面的狀態，程式放進 `prototype/macos/`、`prototype/linux/`。不要自己 commit，先給使用者看。
-
-要不要做 L3、先做哪個平台，由使用者看數字決定。目前的看法：
+要不要做 L3、先做哪個平台，由使用者看數字決定。量之前的看法：
 
 | 量到的 | 建議 |
 | --- | --- |
 | macOS 省得明顯（重複量都看得出來） | 寫 L3 的 RFC，macOS 先做，Windows 照上面的路 |
 | macOS 也落在雜訊裡 | L3 往後放，等要做 HDR 或 DRM 的影片時再做 |
 | GNOME 只有全螢幕有用 | Wayland 排最後：它最難做，Browser 要檢查多個 plane 的 dmabuf，出錯會斷掉整條連線 |
+
+三個平台量完，使用者決定（2026-12-26）：**寫 L3 的 RFC，只做全螢幕的影片，macOS 先做。** 理由：
+
+- **值得做的只有一種情況：全螢幕、影片後面全黑、上面沒有東西。** macOS 省約一成；GNOME 也只有這時候能交給螢幕硬體，但省多少量不出來。
+- **視窗裡的先不做**：macOS 約 0.1 W，GNOME 做不到，Windows 落在雜訊裡。
+- 所以要做的話，L3 可以縮小成「全螢幕的影片」，macOS 先做，用 `AVSampleBufferDisplayLayer`；其他情況照現在的合成。Viz 要知道影片後面整片是黑的、上面沒有控制列，條件不成立就換回來。
+- 控制列出現和消失時會在兩種畫法之間切換。同一張圖互換看不出來，影片在動的時候會不會跳一張，要先試。
