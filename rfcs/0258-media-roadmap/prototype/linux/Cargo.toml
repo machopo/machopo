@@ -1,0 +1,20 @@
+# PROTOTYPE (not merged): see ../../os-layer-questions.md.
+[workspace]
+
+[package]
+name = "os-layer-linux"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "bench"
+path = "src/bench.rs"
+
+[dependencies]
+glow = "0.17"
+khronos-egl = { version = "6", features = ["dynamic"] }
+libc = "0.2"
+libloading = "0.8"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
