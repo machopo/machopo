@@ -288,6 +288,15 @@ impl<'a, 'gc, Id: Copy + Eq + std::hash::Hash> MatchContext<'a, 'gc, Id> {
     fn is_nested(&self) -> bool {
         self.nesting_level > 0
     }
+
+    /// Whether what is matched isn't a `:has()`'s argument. What one depends
+    /// on is left on no element (its states, its siblings' changes): the DOM
+    /// looks at each change for it (`dom::HasArguments`), and finds the
+    /// elements with the `:has()` by the flags of the search alone.
+    #[inline(always)]
+    fn outside_has(&self) -> bool {
+        self.relative_anchor.is_none()
+    }
 }
 
 /// Interned string entry stored in [`BytecodeStore::strings`]: carries both the
@@ -651,6 +660,24 @@ impl BytecodeStore {
         self.commit_ops(&draft, skip_key)
     }
 
+    /// How many of the ops of `range`, a relative selector, are for the
+    /// search to match. An element a lone compound (`~ .a`) is asked of is
+    /// where its combinator says from the anchor, as the search came from
+    /// there: going back over a long list to see to it takes as long as the
+    /// search.
+    fn len_searched(&self, range: &CompiledRange) -> u16 {
+        let start = range.start as usize;
+        let ops = &self.ops[start..start.saturating_add(usize::from(range.len))];
+        match ops {
+            [compound @ .., combinator, Op::RelativeAnchor]
+                if combinator.is_combinator() && !compound.iter().any(|op| op.is_combinator()) =>
+            {
+                range.len.saturating_sub(2)
+            }
+            _ => range.len,
+        }
+    }
+
     fn commit_ops(&mut self, draft: &[Op], skip_key: SkipKey) -> Option<CompiledRange> {
         let start = u32::try_from(self.ops.len()).ok()?;
         let len = u16::try_from(draft.len()).ok()?;
@@ -954,7 +981,7 @@ impl BytecodeStore {
                     compiled.push(CompiledRelative {
                         hint: rel.match_hint,
                         op_start: range.start,
-                        op_len: range.len,
+                        op_len: self.len_searched(&range),
                     });
                 }
                 let rel_start = u32::try_from(self.has_relatives.len())
@@ -1591,7 +1618,7 @@ fn match_compound<E: MatchElement, S: MatchSink<E>>(
                 {
                     return None;
                 }
-                if S::NEEDS_STATE_DEPS && state_bits != 0 {
+                if S::NEEDS_STATE_DEPS && state_bits != 0 && ctx.outside_has() {
                     sink.record_state_dep(element, state_bits);
                 }
                 let matched = if ctx.has_forced_pseudo_classes
@@ -1611,7 +1638,7 @@ fn match_compound<E: MatchElement, S: MatchSink<E>>(
                 }
             }
             Op::Dir { rtl, valid } => {
-                if S::NEEDS_STATE_DEPS {
+                if S::NEEDS_STATE_DEPS && ctx.outside_has() {
                     sink.record_state_dep(element, AttributeChanges::DIRECTIONALITY);
                 }
                 if !valid || !element.matches_dir(rtl) {
@@ -1624,7 +1651,7 @@ fn match_compound<E: MatchElement, S: MatchSink<E>>(
                 }
             }
             Op::Empty => {
-                if S::NEEDS_FLAGS {
+                if S::NEEDS_FLAGS && ctx.outside_has() {
                     sink.apply_selector_flags(element, ElementSelectorFlags::HAS_EMPTY_SELECTOR);
                 }
                 if !element.is_empty() {
@@ -1736,7 +1763,7 @@ fn match_compound<E: MatchElement, S: MatchSink<E>>(
                 }
             }
             Op::MarkLaterSiblings => {
-                if S::NEEDS_FLAGS && !ctx.featureless {
+                if S::NEEDS_FLAGS && !ctx.featureless && ctx.outside_has() {
                     sink.apply_selector_flags(
                         element,
                         ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS,
@@ -1844,7 +1871,7 @@ fn match_nth_inner<E: MatchElement, S: MatchSink<E>>(
     let is_from_end = ty.is_from_end();
     let is_edge = nth_data.is_simple_edge() && !has_selectors;
 
-    if S::NEEDS_FLAGS {
+    if S::NEEDS_FLAGS && ctx.outside_has() {
         let mut flags = if is_edge {
             ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR
         } else if is_from_end {
@@ -2209,5 +2236,37 @@ mod tests {
         assert_eq!(std::mem::size_of::<Op>(), 12);
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<BytecodeStore>();
+    }
+
+    /// The way back to the anchor isn't walked where the search came by it.
+    #[test]
+    fn a_lone_compound_in_has_isnt_led_back_to_its_anchor() {
+        let searched = |selector: &str| {
+            let list = css::selector::parse_selector_list(selector).unwrap();
+            let mut store = BytecodeStore::default();
+            store
+                .compile_selector(&list.slice()[0], 0, false, BucketKeyHint::None, &mut |_| 0)
+                .unwrap();
+            let [relative] = store.has_relatives[..] else {
+                panic!("one relative selector");
+            };
+            let start = relative.op_start as usize;
+            let ops = &store.ops[start..start + usize::from(relative.op_len)];
+            ops.iter()
+                .any(|op| op.is_combinator() || *op == Op::RelativeAnchor)
+        };
+        for lone in [
+            "~ .a",
+            "+ .a.b",
+            "> .a",
+            ".a",
+            ":is(.a .b)",
+            "~ :not(.a ~ .b)",
+        ] {
+            assert!(!searched(&format!("p:has({lone})")), "{lone}");
+        }
+        for more in ["~ .a .b", "~ .a ~ .b", "> .a > .b", ".a .b", "+ .a + .b"] {
+            assert!(searched(&format!("p:has({more})")), "{more}");
+        }
     }
 }

@@ -1197,10 +1197,10 @@ impl StyleEngine {
         {
             return;
         }
-        // What is below an element decides what `:has()` matches of it: the
-        // DOM looked at each change for what the arguments ask
-        // (`dom::HasArguments`), and marked the tree of one that counts to
-        // be styled again whole.
+        // What is below an element, or after it, decides what its `:has()`
+        // matches: the DOM looked at each change for what the arguments ask
+        // (`dom::HasArguments`), and noted those that count of the elements
+        // whose `:has()` looked there (`dom::AttributeChanges::HAS`).
         let has_has_selector = [
             Some(&self.ua.features),
             self.author.as_ref().map(|author| &author.features),
@@ -1306,6 +1306,7 @@ impl StyleEngine {
             ],
             bloom,
             match_caches,
+            verify_caches: MatchCaches::default(),
             scope_frame,
             fallback_caches: None,
             initial,
@@ -1865,6 +1866,7 @@ impl StyleEngine {
             ],
             bloom,
             match_caches,
+            verify_caches: MatchCaches::default(),
             scope_frame,
             fallback_caches: None,
             initial,
@@ -2121,6 +2123,7 @@ impl StyleEngine {
             ],
             bloom,
             match_caches: MatchCaches::default(),
+            verify_caches: MatchCaches::default(),
             scope_frame: ScopeFrame::default(),
             fallback_caches: None,
             initial,
@@ -2396,6 +2399,7 @@ impl StyleEngine {
             ],
             bloom,
             match_caches: MatchCaches::default(),
+            verify_caches: MatchCaches::default(),
             scope_frame: ScopeFrame::default(),
             fallback_caches: None,
             initial,
@@ -3669,6 +3673,8 @@ struct Walk<'s, 'a, 'gc> {
     matched_rules: [Vec<Block<'s>>; 6],
     bloom: StyleBloom,
     match_caches: MatchCaches<usize>,
+    /// The debug build's checks' (`verify`).
+    verify_caches: MatchCaches<usize>,
     scope_frame: ScopeFrame<usize>,
     /// Lazily allocated `selectors` caches used only in linear testing mode or
     /// if a selector overflows bytecode compilation.
@@ -6112,7 +6118,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             // The states matching looked at of it alone: a rule's state of
             // an ancestor or a sibling that isn't this one's (a list box's
             // focus, not a menu list's) styles nothing else again.
-            let looked_at = changes.states & self.cx.state_dependencies(element);
+            let looked_at = changes.states & self.states_looked_at(element);
             let masked;
             let changes = if looked_at == changes.states {
                 changes
@@ -6216,7 +6222,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 !changes.attributes.is_empty()
                     || !changes.classes.is_empty()
                     || !changes.ids.is_empty()
-                    || changes.states & self.cx.state_dependencies(element) != 0
+                    || changes.states & self.states_looked_at(element) != 0
             });
         let own = subtree
             || down.mode == Mode::Element
@@ -6301,6 +6307,12 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             verify_below,
             verify_later,
         }
+    }
+
+    /// The states matching looked at of `element`; its `:has()`s, which the
+    /// DOM notes of one that matching looked at alone.
+    fn states_looked_at(&self, element: NodeRef<'gc>) -> u32 {
+        self.cx.state_dependencies(element) | dom::AttributeChanges::HAS
     }
 
     /// Marks to be styled again the later siblings of `element` (one
@@ -6509,6 +6521,11 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         let saved_record = self.record_container_cache;
         let saved_self_c = self.pseudo_self_container.take();
         self.record_container_cache = false;
+        // Nor what matching leaves on the elements it looks at, which other
+        // builds' don't have from here; so what it caches is apart too.
+        let saved_flags = std::mem::replace(&mut self.selector_flags, NeedsSelectorFlags::No);
+        std::mem::swap(&mut self.match_caches, &mut self.verify_caches);
+        let saved_fallback_caches = self.fallback_caches.take();
         self.pseudo_self_container = self.containers.get(&id).map(|state| state.to_active(id));
         let inline = self.cx.inline_style(element);
         let presentation = hints::declarations(
@@ -6531,6 +6548,9 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         );
         self.record_container_cache = saved_record;
         self.pseudo_self_container = saved_self_c;
+        self.selector_flags = saved_flags;
+        std::mem::swap(&mut self.match_caches, &mut self.verify_caches);
+        self.fallback_caches = saved_fallback_caches;
         // One with animations: its cascade's is the base its animations'
         // values went on.
         let base = self.cx.style_change_animations(element, None, |slot, _| {

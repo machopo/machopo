@@ -4,7 +4,9 @@
 //! each name by itself: here with what else its compound names).
 
 use css::selector::{AttrSelectorOperator, CssString, Impl, PseudoClass};
-use dom::{AttributeChanges, HasArguments, HasAttribute, HasCompound, HasPlace, HasValue, names};
+use dom::{
+    AttributeChanges, HasArguments, HasAround, HasAttribute, HasCompound, HasPlace, HasValue, names,
+};
 use selectors::attr::ParsedAttrSelectorOperation;
 use selectors::parser::{Combinator, Component, RelativeSelector, Selector};
 
@@ -19,18 +21,9 @@ pub(crate) fn add_selector(
     host: &mut HasArguments,
     selector: &Selector<Impl>,
 ) {
-    let is_host = selector
-        .iter_raw_match_order()
-        .any(|component| matches!(component, Component::Host(_)));
     for component in selector.iter_raw_match_order() {
         match component {
-            Component::Has(list) => {
-                add_list(own, host, list);
-                // `:host:has(...)` looks at the host's light children.
-                if is_host {
-                    in_hosts_tree(host, |host, outer| add_list(host, outer, list));
-                }
-            }
+            Component::Has(list) => add_list(own, host, list),
             Component::Negation(list) | Component::Is(list) | Component::Where(list) => {
                 for selector in list.slice() {
                     add_selector(own, host, selector);
@@ -59,25 +52,38 @@ fn in_hosts_tree(host: &mut HasArguments, add: impl FnOnce(&mut HasArguments, &m
 
 fn add_list(own: &mut HasArguments, host: &mut HasArguments, list: &[RelativeSelector<Impl>]) {
     for relative in list {
-        add_argument(own, host, &relative.selector, &HasCompound::default(), true);
+        let outer = HasCompound::default();
+        add_argument(own, host, &relative.selector, &outer, true, false);
+    }
+}
+
+/// What an element that `around` says something of alone must have:
+/// nothing.
+fn any(around: HasAround) -> HasCompound {
+    HasCompound {
+        around,
+        ..HasCompound::default()
     }
 }
 
 /// Adds each compound of `selector`, an argument or a selector nested in
-/// one, whose rightmost compound's element also has what `outer` asks for
-/// (what `selector` is nested in). `matches`: it matches as its rightmost
-/// compound's element comes and goes (not one in `:not()`, whose outer
-/// compound says so).
+/// one (`nested`), whose rightmost compound's element also has what `outer`
+/// asks for (what `selector` is nested in). `matches`: it matches as its
+/// rightmost compound's element comes and goes (not one in `:not()`, whose
+/// outer compound says so).
 fn add_argument(
     own: &mut HasArguments,
     host: &mut HasArguments,
     selector: &Selector<Impl>,
     outer: &HasCompound,
     matches: bool,
+    nested: bool,
 ) {
     let mut compound: Vec<&Component<Impl>> = Vec::new();
     let mut rightmost = true;
-    let other = HasCompound::default();
+    // An argument is below the element with the `:has()`, or after it; what
+    // is left in a selector nested in it may be above, or before.
+    let mut other = HasCompound::default();
     let mut add = |compound: &mut Vec<&Component<Impl>>, left: Option<Combinator>| {
         let (outer, matches) = if rightmost {
             (outer, matches)
@@ -91,18 +97,26 @@ fn add_argument(
                 own.add_place(HasPlace::Next, &asked(compound, outer));
             }
             // The host is no element of the tree's: it comes with it.
-            if compound
-                .iter()
-                .any(|component| matches!(component, Component::Host(_)))
-            {
-                in_hosts_tree(host, |host, above| {
-                    add_compound(host, above, compound, &HasCompound::default(), false)
-                });
-            } else {
-                add_compound(own, host, compound, outer, matches);
+            let of_host = compound.iter().find_map(|component| match component {
+                Component::Host(inner) => Some(inner),
+                _ => None,
+            });
+            match of_host {
+                Some(Some(inner)) => in_hosts_tree(host, |host, above| {
+                    add_argument(host, above, inner, &any(HasAround::Above), false, true);
+                }),
+                Some(None) => {}
+                None => add_compound(own, host, compound, outer, matches),
             }
         }
         compound.clear();
+        if nested {
+            // (What is above a sibling is above the element too.)
+            other.around = match left {
+                Some(Combinator::NextSibling | Combinator::LaterSibling) => HasAround::Beside,
+                _ => HasAround::Above,
+            };
+        }
     };
     for component in selector.iter_raw_match_order() {
         match component {
@@ -202,9 +216,10 @@ fn add_compound(
                 for name in pseudo_class_attributes(class) {
                     arguments.add_attribute(*name, &asked);
                 }
-                // An ancestor's decides it too, whatever that has (the DOM
+                // An ancestor's decides it too, whatever that has: all below
+                // that one is styled again for it in any case. (The DOM
                 // tells of each element whose directionality an ancestor's
-                // `dir` changes: a state).
+                // `dir` changes: a state.)
                 let inherited = match class {
                     PseudoClass::Lang(_) => names::local::LANG,
                     PseudoClass::ReadOnly | PseudoClass::ReadWrite => names::local::CONTENTEDITABLE,
@@ -228,10 +243,11 @@ fn add_compound(
                 }
             }
             // A sibling that matches the list counts: it needn't have what
-            // the element has.
+            // the element has, nor be one the search came by.
             Component::NthOf(data) => {
                 for selector in data.selectors() {
-                    add_argument(arguments, host, selector, &HasCompound::default(), true);
+                    let outer = any(HasAround::Beside);
+                    add_argument(arguments, host, selector, &outer, true, true);
                 }
             }
             Component::Is(selectors) | Component::Where(selectors) => {
@@ -242,20 +258,18 @@ fn add_compound(
                         selector,
                         &asked,
                         matches && list == Some(index),
+                        true,
                     );
                 }
             }
             Component::Negation(selectors) => {
                 for selector in selectors.slice() {
-                    add_argument(arguments, host, selector, &asked, false);
+                    add_argument(arguments, host, selector, &asked, false, true);
                 }
             }
             // Nested, it matches nothing but where a selector is matched
             // without its bytecode.
             Component::Has(list) => add_list(arguments, host, list),
-            Component::Host(Some(inner)) => {
-                add_argument(arguments, host, inner, &HasCompound::default(), false);
-            }
             _ => {}
         }
     }

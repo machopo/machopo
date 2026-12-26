@@ -326,6 +326,9 @@ impl AttributeChanges {
     pub const POPOVER_OPEN: u32 = 1 << 20;
     /// `:fullscreen`: an element entered or left fullscreen top-layer state.
     pub const FULLSCREEN: u32 = 1 << 21;
+    /// `:has()`: something one of the element's own looked at changed (for
+    /// Blink, a change of `kPseudoHas`).
+    pub const HAS: u32 = 1 << 22;
     /// The user action pseudo-classes': none is an element's as it comes
     /// into a tree.
     pub const USER_ACTION: u32 =
@@ -424,7 +427,8 @@ pub struct StyleNames {
     /// What the arguments of the `:has()`s that look at the document's own
     /// tree ask of elements, those of its shadow trees' too
     /// (`:host(:has(...))`). The names above aren't theirs: a change that
-    /// counts for one isn't noted, but has its tree styled again.
+    /// counts for one isn't noted of its element, but of those whose
+    /// `:has()` looked at it.
     pub has: HasArguments,
     /// The same of those that look at its shadow trees, whichever's sheet
     /// they are in.
@@ -1639,10 +1643,7 @@ impl<'gc> Cx<'_, 'gc> {
         if sheets {
             self.style_children_changed(parent);
         }
-        let has = self.has_arguments_at(parent);
-        let mut has_changed = has.is_some_and(|(arguments, _)| {
-            self.place_counts_for_has(arguments, parent, node, previous, next)
-        });
+        let mut has = self.begin_has_insert(parent, node, previous);
         // From the first input or textarea on, those connected now get
         // their UA shadow trees before the next style update.
         let controls = self.has_seen(crate::form::CONTROLS_SEEN);
@@ -1678,11 +1679,8 @@ impl<'gc> Cx<'_, 'gc> {
             |at, in_shadow, in_root_tree| {
                 self.set_flags(at, CONNECTED);
                 // A shadow tree below comes whole: styled with its host.
-                if in_root_tree
-                    && !has_changed
-                    && let Some((arguments, _)) = has
-                {
-                    has_changed = self.node_counts_for_has(arguments, at, false);
+                if in_root_tree && let Some(has) = &mut has {
+                    has.visit(self, at);
                 }
                 if top_layer
                     && self.kind(at) == NodeKind::Element
@@ -1736,8 +1734,8 @@ impl<'gc> Cx<'_, 'gc> {
                 }
             },
         );
-        if has_changed && let Some((_, root)) = has {
-            self.set_needs_style_recalc(root);
+        if let Some(has) = has {
+            has.finish(self, previous, next);
         }
         self.set_flags(
             node,
@@ -1819,10 +1817,7 @@ impl<'gc> Cx<'_, 'gc> {
         if sheets {
             self.style_children_changed(parent);
         }
-        let has = self.has_arguments_at(parent);
-        let mut has_changed = has.is_some_and(|(arguments, _)| {
-            self.place_counts_for_has(arguments, parent, node, previous, next)
-        });
+        let mut has = self.begin_has_remove(parent, node, next);
         // The `:hover` or `:active` chain goes through it: the states move
         // to `parent` (below).
         let node_flags = node.flags.get();
@@ -1841,11 +1836,8 @@ impl<'gc> Cx<'_, 'gc> {
             node,
             |at, in_shadow, in_root_tree| {
                 // Before its states are taken off, just below.
-                if in_root_tree
-                    && !has_changed
-                    && let Some((arguments, _)) = has
-                {
-                    has_changed = self.node_counts_for_has(arguments, at, true);
+                if in_root_tree && let Some(has) = &mut has {
+                    has.visit(self, at);
                 }
                 if top_layer {
                     self.top_layer_node_removed(self.document_of(parent), at);
@@ -1895,8 +1887,8 @@ impl<'gc> Cx<'_, 'gc> {
                 self.fallback_style_recalc_root(document);
             }
         }
-        if has_changed && let Some((_, root)) = has {
-            self.set_needs_style_recalc(root);
+        if let Some(has) = has {
+            has.finish(self, previous, next);
         }
         let flagged = self.flagged_for(parent);
         let layout = LayoutTreeFlags::CHILDREN_CHANGED.0 << LAYOUT_SHIFT;
@@ -2559,7 +2551,11 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// What `note` notes of `element`'s change kept for the style phase,
     /// and it marked.
-    fn note_for_style(&self, element: NodeRef<'gc>, note: impl FnOnce(&mut AttributeChanges)) {
+    pub(crate) fn note_for_style(
+        &self,
+        element: NodeRef<'gc>,
+        note: impl FnOnce(&mut AttributeChanges),
+    ) {
         let data = self.element_data(element);
         let mut changes = data.changes.get().take().unwrap_or_default();
         note(&mut changes);
@@ -2600,17 +2596,7 @@ impl<'gc> Cx<'_, 'gc> {
         };
         if emptiness_changed {
             self.mark_style(parent, StyleFlags::EMPTY_CHANGED);
-            if let Some((arguments, root)) = self.has_arguments_at(parent)
-                && self.place_counts_for_has(
-                    arguments,
-                    parent,
-                    node,
-                    self.previous_sibling(node),
-                    self.next_sibling(node),
-                )
-            {
-                self.set_needs_style_recalc(root);
-            }
+            self.has_emptiness_changed(parent, node);
         }
         if self.owns_style_sheets(parent) {
             self.style_children_changed(parent);

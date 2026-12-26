@@ -809,3 +809,4 @@
 - `viz` 的 `video_toolbox_video_decoder.rs` 裡，還沒解完的畫面拿著它的 session：先放掉也看不出，macOS 26 關掉 session 時會等手上的解完。留著是因為 Apple 的文件沒有這樣寫。
 - `viz` 的 `video_toolbox_video_decoder.rs` 告訴系統 VP9 的範圍是 full 還是 video：一律說 video 也看不出，`vpcC` 和要的輸出格式說的一樣時系統就不換算（只有其中一個錯才看得出，有測試）。照實說，是因為 Apple 的文件沒有這樣寫。
 - `viz_platform` 的 `video_toolbox.rs` 先看系統說的號碼，再看有沒有畫面：不看號碼也看不出，報錯的那幾張系統都沒有給畫面，照樣是錯。
+- `dom` 的 `has_arguments.rs` 的 `has_arguments_in_tree_of` 在 shadow tree 裡改東西時，看 host 是不是已經要整棵重算，是就不問 `:has()`：改成看文件的根也看不出，只是剛加進來的元件在自己的 shadow tree 裡每加一個節點都多問一次。

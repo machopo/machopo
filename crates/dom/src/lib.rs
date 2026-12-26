@@ -367,7 +367,7 @@ pub use xhr::{XhrData, XhrReadyState, XhrResponseType, XhrState, XhrUploadData};
 
 pub use elise::LocalToken;
 pub use gfx::{NodeId, NodeIdHashMap, NodeIdHashSet};
-pub use has_arguments::{HasArguments, HasAttribute, HasCompound, HasPlace, HasValue};
+pub use has_arguments::{HasArguments, HasAround, HasAttribute, HasCompound, HasPlace, HasValue};
 pub use names::{NameId, QualifiedName};
 pub use probe::{DomChange, ForcedPseudoClasses};
 pub use string::{DomString, find_value, intern_value};

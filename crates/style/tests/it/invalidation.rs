@@ -1616,15 +1616,15 @@ fn text_that_changes_empty_styles_its_parent_again() {
     assert_eq!(restyled, ["e"]);
 }
 
-/// `:has()` looks down from an element: a change its argument asks of may
-/// change what matches anywhere.
+/// `:has()` looks down from an element: a change its argument asks of
+/// styles that one again.
 #[test]
-fn has_styles_everything_again() {
+fn has_styles_the_element_that_has_it_again() {
     let html = "<!DOCTYPE html><style>div:has(.deep) { width: 10px }</style>
         <div id=outer><p id=middle><span id=deep></span></p></div><p id=other></p>";
     let mut page = Page::new(html);
     let restyled = change_class(&mut page, "deep", "deep");
-    assert_eq!(restyled, ["deep", "middle", "other", "outer"]);
+    assert_eq!(restyled, ["outer"]);
 }
 
 /// A `<style>` whose text changed: its old rules went and its new ones

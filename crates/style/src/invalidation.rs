@@ -140,7 +140,8 @@ impl Default for SiblingReach {
 
 impl SiblingReach {
     /// `selector`'s: siblings or a position nested in a list are taken as
-    /// any number.
+    /// any number. Not a `:has()`'s, which are the DOM's to look at
+    /// (`dom::HasPlace`).
     pub(crate) fn of(selector: &Selector<Impl>) -> Self {
         fn nested_siblings<'s>(mut selectors: impl Iterator<Item = &'s Selector<Impl>>) -> bool {
             selectors.any(|selector| SiblingReach::of(selector) != SiblingReach::default())
@@ -166,7 +167,6 @@ impl SiblingReach {
                                 matches!(c, Component::Nth(_) | Component::NthOf(_))
                             }))
                 }
-                Component::Has(list) => nested_siblings(list.iter().map(|r| &r.selector)),
                 Component::Host(Some(inner)) | Component::Slotted(inner) => {
                     nested_siblings(std::iter::once(inner))
                 }
@@ -383,13 +383,16 @@ impl AncestorFeatures {
                 self.states |= pseudo_class_state(class);
                 self.attributes.extend(pseudo_class_attributes(class));
             }
+            Component::Has(_) => self.states |= AttributeChanges::HAS,
             component => self.add_nested(component, true),
         }
     }
 
     /// What `component`'s nested selectors use of other elements, or all
-    /// they use if `component` is of others itself. Not `:has()`'s: the DOM
-    /// has its tree styled again (`crate::has_arguments`).
+    /// they use if `component` is of others itself. Not `:has()`'s
+    /// arguments': the DOM finds the elements whose `:has()` they are of
+    /// (`crate::has_arguments`), and notes it as a state of theirs
+    /// (`AttributeChanges::HAS`).
     fn add_nested(&mut self, component: &Component<Impl>, others: bool) {
         match component {
             Component::Is(list) | Component::Where(list) | Component::Negation(list) => {
@@ -566,6 +569,12 @@ impl SiblingInvalidations {
                 } else if attributes.is_empty() {
                     // What the sets don't say: the fallback's.
                     return false;
+                }
+            }
+            Component::Has(_) => {
+                let entry = (AttributeChanges::HAS, set.clone());
+                if !self.states.contains(&entry) {
+                    self.states.push(entry);
                 }
             }
             Component::Empty => push(&mut self.empty, set),

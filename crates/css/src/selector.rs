@@ -15,9 +15,11 @@ use cssparser::{CowRcStr, Parser, ParserInput, SourceLocation, ToCss};
 use precomputed_hash::PrecomputedHash;
 
 use selectors::SelectorImpl;
-/// How an attribute selector compares a value: for `dom`, which looks at
-/// what `:has()`s ask for as it changes.
+/// How an attribute selector compares a value, and what matching leaves on
+/// the elements it looked at: for `dom`, which looks at what `:has()`s ask
+/// for as it changes.
 pub use selectors::attr::{AttrSelectorOperator, CaseSensitivity};
+pub use selectors::matching::ElementSelectorFlags;
 use selectors::parser::{Component, ParseRelative, SelectorList, SelectorParseErrorKind};
 
 #[derive(Debug, Clone)]

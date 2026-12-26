@@ -97,7 +97,7 @@
 
 ### 重新找一次要多久
 
-第 1 段做完的 `perf` build，量來決定要不要 bloom filter（README 的第 4 條）。第 2 段還沒有做，所以是估計：對每個外面的 selector 對得上的元素，用 `element.matches()` 量它的每一條 `:has()`。「一次改動」是挑一個元素，把它上面所有這樣的元素的時間加起來，也就是第 2 段要重新比對的；每個元素都算過，取中位數和最大的。不含比對之後重算 style 的時間，也不含包在 `:is()`、`:where()`、`:not()` 裡的（四個網站查過，沒有掛在 `<body>` 或 `<html>` 上的）。
+第 1 段做完的 `perf` build，量來決定要不要 bloom filter（README 的第 4 條）。那時第 2 段還沒有做，所以是估計：對每個外面的 selector 對得上的元素，用 `element.matches()` 量它的每一條 `:has()`。「一次改動」是挑一個元素，把它上面所有這樣的元素的時間加起來，也就是第 2 段要重新比對的；每個元素都算過，取中位數和最大的。不含比對之後重算 style 的時間，也不含包在 `:is()`、`:where()`、`:not()` 裡的（四個網站查過，沒有掛在 `<body>` 或 `<html>` 上的）。
 
 | | 一次改動，中位數 | 最多 | 最大的那個元素 |
 | --- | --- | --- | --- |
@@ -128,7 +128,7 @@
 | 1,000 | 6.8 ms | 12 ms | 6.3 ms | 3.1 ms |
 | 5,000 | 159 ms | 278 ms | 134 ms | 50 ms |
 
-我們的一次改動比第一次算還慢，原因沒有查，第 2 段要看。
+我們的一次改動比第一次算還慢，是因為找到之後又從找到的那個走回起點，等於走兩趟。第 2 段改掉了，那一段實際量到的在 `progress.md` 的「速度」。
 
 ### YouTube 載入
 
@@ -229,7 +229,7 @@ Stylo 的 `style/invalidation/element/relative_selector.rs`。
 | `dom` 的 `style.rs`：`attribute_changed`、`state_changed`、`data_changed`、`inserted_connected`、`removed_connected` | 記改了什麼 | 加上過濾和往上找；抄旗標 |
 | `dom::AttributeChanges` | 狀態的 bit | 多一個「`:has()` 的結果可能變了」 |
 | `style` 的 `invalidation.rs`：`AncestorFeatures`、`SiblingInvalidations` | 把括號裡的名稱當成祖先的 | `:has()` 當成一種狀態；括號裡的不算 |
-| `style` 的 `matcher.rs`：`match_has` | 記旗標 | 也記「看過 `:has()` 的狀態」，不然 `state_dependencies` 會把它濾掉 |
+| `style` 的 `matcher.rs`：`match_has` | 記旗標 | 有 `:has()` 的元素記「看過 `HAS` 這個狀態」，不然 `state_dependencies` 會把它濾掉；括號裡比對時，不在被看過的元素上留狀態和位置的旗標 |
 | `dom` 的 `form_state.rs`、`validity.rs` | 看 `everything` | 只看狀態 |
 | debug build 的檢查 | 有 `:has()` 時沒有東西可查 | 沒重算的元素全部重新算一次來比 |
 

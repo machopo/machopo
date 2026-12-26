@@ -1,21 +1,26 @@
 //! `:has()` and the changes that count for it: one its arguments ask
 //! nothing of styles what it would with no `:has()`; one they ask of, on an
-//! element with the other names its compound asks for, styles the whole tree
-//! again. Each change's outcome is what a new engine gives (`Page::change`).
+//! element with the other names its compound asks for, styles the elements
+//! whose `:has()` looked at it, and what their rules say of others. Each
+//! change's outcome is what a new engine gives (`Page::change`).
 
 use dom::{Cx, NodeRef, QualName};
 
 use crate::{Page, attach_shadow, find, focus, open_init};
 
 /// `#card` with `#item` in it (a span, `#text` and `#end` its children), an
-/// empty `#gap` after it, `#next` and `#last`; `#other`, apart from them,
-/// stands for the rest of the document: styled again only with everything.
-const BODY: &str = "<main><ul id=other></ul></main><section><div id=card class=card><span id=item class=item><b id=text>t</b><i id=end></i></span></div>\
+/// empty `#gap` after it, `#next` and `#last`, all in `#section`; `#other`,
+/// apart from them, stands for the rest of the document.
+const BODY: &str = "<main><ul id=other></ul></main><section id=section><div id=card class=card><span id=item class=item><b id=text>t</b><i id=end></i></span></div>\
     <p id=gap></p><p id=next class=next></p><p id=last></p></section>";
 
 fn page(argument: &str) -> Page {
+    page_with(&format!(":is(section, div, p):has({argument})"))
+}
+
+fn page_with(selector: &str) -> Page {
     Page::new(&format!(
-        "<!DOCTYPE html><style>:is(div, p):has({argument}) {{ width: 10px }}</style>{BODY}"
+        "<!DOCTYPE html><style>{selector} {{ width: 10px }}</style>{BODY}"
     ))
 }
 
@@ -27,16 +32,23 @@ fn new<'gc>(cx: &Cx<'_, 'gc>, near: NodeRef<'gc>, name: &str, class: &str) -> No
     element
 }
 
+/// Whether an element that has `page`'s `:has()` is among those styled
+/// again, `restyled`.
+fn anchor_in(restyled: &[String]) -> bool {
+    assert!(!restyled.contains(&"other".to_owned()), "{restyled:?}");
+    ["section", "card", "gap", "next", "last"]
+        .iter()
+        .any(|id| restyled.iter().any(|restyled| restyled == id))
+}
+
 /// Whether `change`, of the element `#id` of a page with a `:has(argument)`,
-/// styled everything again.
+/// styled an element that has it again.
 fn counts(
     argument: &str,
     id: &str,
     change: impl for<'gc> FnOnce(&Cx<'_, 'gc>, NodeRef<'gc>),
 ) -> bool {
-    page(argument)
-        .change_at(id, change)
-        .contains(&"other".to_owned())
+    anchor_in(&page(argument).change_at(id, change))
 }
 
 fn attribute_counts(argument: &str, id: &str, name: &str, value: &str) -> bool {
@@ -145,13 +157,12 @@ fn a_name_an_argument_asks_for_counts() {
     ));
     let mut page = page("[title]");
     let mut change = |value: Option<&'static str>| {
-        page.change_at("item", |cx, item| match value {
+        anchor_in(&page.change_at("item", |cx, item| match value {
             Some(value) => cx.set_attribute(item, "title", value),
             None => {
                 cx.remove_attribute(item, "title");
             }
-        })
-        .contains(&"other".to_owned())
+        }))
     };
     assert!(change(Some("t")));
     assert!(change(None), "the attribute itself went");
@@ -225,6 +236,16 @@ fn an_element_that_comes_or_goes_counts_by_its_names() {
     assert!(!come(":is(u, s):not(.on)", "em", "on"));
     assert!(!come(":hover", "u", ""), "none is in it as it comes");
     assert!(!come(":is(:focus, :active)", "u", ""));
+    assert!(
+        come("u:not(:checked)", "u", ""),
+        "other states it may be in"
+    );
+    assert!(counts(":checked", "item", |cx, item| {
+        let new = new(cx, item, "input", "");
+        cx.set_attribute(new, "type", "checkbox");
+        cx.set_attribute(new, "checked", "");
+        cx.append_child(item, new).unwrap();
+    }));
     // What is in it.
     assert!(counts(".on", "item", |cx, item| {
         let outer = new(cx, item, "u", "");
@@ -305,24 +326,23 @@ fn what_comes_beside_an_element_counts_for_its_place() {
     assert!(go("b:last-child", "end"));
 }
 
-/// Past some siblings, all is taken to count: each one appended would look
+/// Past some siblings, all are taken to count: each one appended would look
 /// at all before it.
 #[test]
 fn a_place_among_many_siblings_counts() {
     let append = |siblings: usize| {
         let mut page = Page::new(&format!(
             "<!DOCTYPE html><style>div:has(b:nth-last-child(2)) {{ width: 1px }}</style>\
-             <div id=list>{}</div><p id=other></p>",
-            "<i></i>".repeat(siblings)
+             <div id=out><section id=list><i id=first></i>{}</section></div><p id=other></p>",
+            "<i></i>".repeat(siblings - 1)
         ));
         page.change_at("list", |cx, list| {
             let new = new(cx, list, "u", "");
             cx.append_child(list, new).unwrap();
         })
-        .contains(&"other".to_owned())
     };
-    assert!(!append(32));
-    assert!(append(33));
+    assert_eq!(append(32), Vec::<String>::new());
+    assert_eq!(append(33), ["first", "list", "out"]);
 }
 
 #[test]
@@ -340,19 +360,14 @@ fn text_counts_for_an_empty_parent_only() {
     assert!(!text("span:empty", "item"), "it had children");
     assert!(!text("i", "end"));
     let mut page = page("b:empty");
-    assert!(
-        !page
-            .change_at("text", |cx, b| {
-                let text = cx.create_text(cx.document_of(b), "t");
-                cx.insert(cx.parent(b).unwrap(), text, Some(b));
-            })
-            .contains(&"other".to_owned())
-    );
+    assert!(!anchor_in(&page.change_at("text", |cx, b| {
+        let text = cx.create_text(cx.document_of(b), "t");
+        cx.insert(cx.parent(b).unwrap(), text, Some(b));
+    })));
     let mut set = |data: &'static str| {
-        page.change_at("text", |cx, b| {
+        anchor_in(&page.change_at("text", |cx, b| {
             cx.set_data(cx.first_child(b).unwrap(), data)
-        })
-        .contains(&"other".to_owned())
+        }))
     };
     assert!(!set("other"));
     assert!(set(""));
@@ -379,20 +394,20 @@ fn a_state_an_argument_asks_for_counts() {
     assert!(hover("b:hover", "text"));
     assert!(!hover("i:hover", "text"));
     assert!(!hover(":active", "text"));
+    assert!(!hover("b:active, i:hover", "text"));
     let mut page = page("b:hover");
     page.change_at("text", |cx, b| {
         cx.set_hover_element(cx.document_of(b), Some(b))
     });
     assert!(
-        page.change_at("text", |cx, b| cx.remove(b))
-            .contains(&"other".to_owned()),
+        anchor_in(&page.change_at("text", |cx, b| cx.remove(b))),
         "one that goes in it"
     );
     drop(page);
     let mut page = self::page(":focus-within");
     let document = page.document.clone();
     let mut change = |id: &'static str, remove: bool| {
-        page.change(|cx, _| {
+        anchor_in(&page.change(|cx, _| {
             let document = document.get(cx.gc);
             let element = find(cx, document, id).unwrap();
             if remove {
@@ -400,8 +415,7 @@ fn a_state_an_argument_asks_for_counts() {
             } else {
                 focus(cx, document, Some(element), true, false);
             }
-        })
-        .contains(&"other".to_owned())
+        }))
     };
     assert!(change("text", false));
     assert!(!change("end", true), "one that isn't in it");
@@ -413,23 +427,18 @@ fn a_state_an_argument_asks_for_counts() {
 /// fieldset's `:invalid` as a control in it changes.
 #[test]
 fn a_state_worked_out_when_asked_for_counts() {
-    let body = "<main><ul id=other></ul></main><form><input type=radio name=r id=a>\
-        <input type=radio name=r id=b></form>\
-        <fieldset id=f><input id=i required></fieldset>";
-    let mut page = Page::new(&format!(
-        "<!DOCTYPE html><style>form:has(#b:indeterminate) {{ width: 1px }}\
-         body:has(#f:invalid) {{ height: 1px }}</style>{body}"
-    ));
-    assert!(
-        page.change_at("a", |cx, a| cx.set_checked(a, true))
-            .contains(&"other".to_owned())
+    let mut page = Page::new(
+        "<!DOCTYPE html><style>form:has(#b:indeterminate) { width: 1px }\
+         div:has(#f:invalid) { height: 1px }</style>\
+         <form id=form><input type=radio name=r id=a><input type=radio name=r id=b></form>\
+         <div id=div><fieldset id=f><input id=i required></fieldset></div>",
     );
-    assert!(
-        page.change_at("i", |cx, i| {
-            cx.remove_attribute(i, "required");
-        })
-        .contains(&"other".to_owned())
-    );
+    let restyled = page.change_at("a", |cx, a| cx.set_checked(a, true));
+    assert!(restyled.contains(&"form".to_owned()), "{restyled:?}");
+    let restyled = page.change_at("i", |cx, i| {
+        cx.remove_attribute(i, "required");
+    });
+    assert!(restyled.contains(&"div".to_owned()), "{restyled:?}");
 }
 
 /// What decides it is an ancestor's attribute.
@@ -443,7 +452,9 @@ fn an_ancestors_attribute_counts() {
         "contenteditable",
         "true"
     ));
-    assert!(!attribute_counts("b", "card", "lang", "fr"));
+    // Its own subtree is, whatever the rules.
+    let restyled = page("b").change_at("card", |cx, card| cx.set_attribute(card, "lang", "fr"));
+    assert_eq!(restyled, ["card", "end", "item", "text"]);
 }
 
 /// An element to be styled whole anyway (it just came) is asked of too:
@@ -459,27 +470,283 @@ fn a_change_of_an_element_that_just_came_counts() {
     assert!(restyled.contains(&"card".to_owned()), "{restyled:?}");
 }
 
-/// Wherever the `:has()` is in the selector, or in a `@scope`.
+/// Wherever the `:has()` is in the selector, or in a `@scope`: it styles
+/// again what a class of the element in its place would.
 #[test]
 fn a_has_anywhere_in_a_selector_counts() {
-    for css in [
-        "div:has(.on) ~ p { width: 1px }",
-        "div:has(.on) ~ p b { width: 1px }",
-        "p:not(:has(.on) ~ p) { width: 1px }",
-        "p:nth-child(2 of :has(.on), p) { width: 1px }",
-        "@scope (div:has(.on)) { b { width: 1px } }",
-        "@scope (body) to (div:has(.on)) { b { width: 1px } }",
-    ] {
+    let restyled = |css: &str, place: &str, id: &str| {
+        let css = css.replace("HERE", place);
         let mut page = Page::new(&format!("<!DOCTYPE html><style>{css}</style>{BODY}"));
-        for class in ["on", "off"] {
-            let restyled =
-                page.change_at("item", |cx, item| cx.set_attribute(item, "class", class));
-            assert!(
-                restyled.contains(&"other".to_owned()),
-                "{css}: {restyled:?}"
-            );
-        }
+        ["on", "off"].map(|class| {
+            page.change_at(id, |cx, element| cx.set_attribute(element, "class", class))
+        })
+    };
+    for css in [
+        "divHERE { width: 1px }",
+        "divHERE::before { content: 'c' }",
+        "divHERE b { width: 1px }",
+        "divHERE + p { width: 1px }",
+        "divHERE ~ .next { width: 1px }",
+        "p:is(divHERE + *) { width: 1px }",
+        "i:is(divHERE *) { width: 1px }",
+        "p:not(HERE ~ p) { width: 1px }",
+        "p:nth-child(2 of HERE, p) { width: 1px }",
+        "div:nth-last-child(1 of HERE) { width: 1px }",
+        "@scope (divHERE) { b { width: 1px } }",
+        "@scope (divHERE) { :scope { width: 1px } }",
+        "@scope (section) to (divHERE) { b { width: 1px } }",
+    ] {
+        let has = restyled(css, ":has(.on)", "item");
+        assert!(has[0].contains(&"card".to_owned()), "{css}: {has:?}");
+        assert_eq!(has, restyled(css, ".on", "card"), "{css}");
     }
+    // No `b` is in a `p`: none was looked at for its `:has()`.
+    let css = "divHERE ~ p b { width: 1px }";
+    assert_eq!(
+        restyled(css, ":has(.on)", "item"),
+        [const { Vec::<String>::new() }; 2]
+    );
+}
+
+/// Only an element whose `:has()` looked at what changed is styled again:
+/// not one beside it with the same rule, nor any for what none looked at.
+#[test]
+fn an_element_whose_has_didnt_look_isnt_styled_again() {
+    let html = "<!DOCTYPE html><style>div:has(.on) { width: 1px } p:has(+ .next) { width: 1px }</style>\
+        <div id=out><div id=a><i id=in-a></i></div><div id=b><i id=in-b></i></div></div>\
+        <section><p id=one></p><p id=two></p><p id=three></p><ul><li id=li></li></ul></section>";
+    let mut page = Page::new(html);
+    let mut set = |id: &str, class: &'static str| {
+        page.change_at(id, |cx, element| cx.set_attribute(element, "class", class))
+    };
+    assert_eq!(set("in-a", "on"), ["a", "out"]);
+    assert_eq!(set("in-b", "on"), ["b", "out"]);
+    assert_eq!(set("in-a", ""), ["a", "out"]);
+    assert_eq!(set("li", "on"), Vec::<String>::new());
+    // Of the siblings, those before it.
+    assert_eq!(set("three", "next"), ["one", "two"]);
+    assert_eq!(set("one", "next"), Vec::<String>::new());
+    drop(page);
+    // One after what the search found: none looked at it, or one above it
+    // alone.
+    let last = |selector: &str, class: &str| {
+        page_with(selector).change_at("last", |cx, last| cx.set_attribute(last, "class", class))
+    };
+    assert_eq!(last("div:has(~ .next)", "next"), Vec::<String>::new());
+    assert_eq!(
+        last("div:has(~ .next), section:has(.on)", "on"),
+        ["section"]
+    );
+    // One that looked below itself, not after; and one that looked at the
+    // parent, not below it.
+    let html = "<!DOCTYPE html><style>div:has(.on) { width: 1px } p:has(+ .on) { width: 1px }\
+        main:has(> section) { width: 1px }</style>\
+        <main id=main><section id=section><div id=div><i></i></div><p id=one></p><p id=two></p></section></main>";
+    let two = Page::new(html).change_at("two", |cx, two| cx.set_attribute(two, "class", "on"));
+    assert_eq!(two, ["one"]);
+}
+
+/// What comes where a `:has()` looks, and counts for nothing yet, is known
+/// to be there as it changes.
+#[test]
+fn what_came_where_a_has_looks_counts_as_it_changes() {
+    // `argument`, where `#new` comes (into `parent`, before `before`), and
+    // what then changes to match: it, or `#in` below it.
+    let restyled = |argument: &str, parent: &str, before: Option<&str>, on: &str| {
+        let mut page = page(argument);
+        // Not `Page::change`, whose new engine leaves on them what it looks
+        // at anew.
+        page.with_document(|cx, document| {
+            let parent = find(cx, document, parent).unwrap();
+            let above = new(cx, parent, "u", "");
+            cx.set_attribute(above, "id", "new");
+            let middle = new(cx, parent, "u", "");
+            let below = new(cx, parent, "u", "");
+            cx.set_attribute(below, "id", "in");
+            cx.append_child(middle, below).unwrap();
+            cx.append_child(above, middle).unwrap();
+            let before = before.map(|id| find(cx, document, id).unwrap());
+            cx.insert(parent, above, before);
+        });
+        page.recalc();
+        page.change_at(on, |cx, element| cx.set_attribute(element, "class", "on"))
+    };
+    for on in ["new", "in"] {
+        assert_eq!(restyled(".on", "item", None, on), ["card", "section"]);
+        assert_eq!(restyled(".on", "gap", None, on), ["gap", "section"]);
+        assert_eq!(restyled(".on", "other", None, on), Vec::<String>::new());
+    }
+    // After the last of those looked at, or between them.
+    for before in [None, Some("next")] {
+        let anchors: &[&str] = match before {
+            None => &["card", "gap", "last", "next"],
+            Some(_) => &["card", "gap"],
+        };
+        assert_eq!(
+            restyled("~ .on", "section", before, "in"),
+            Vec::<String>::new()
+        );
+        assert_eq!(restyled("~ .on", "section", before, "new"), anchors);
+        // Below it, for one that matches from then on.
+        let below = "~ .on .on";
+        assert_eq!(
+            restyled(below, "section", before, "in"),
+            Vec::<String>::new()
+        );
+        assert_eq!(restyled(below, "section", before, "new"), anchors);
+    }
+}
+
+/// An element that goes from between one with a `:has()` and what matches
+/// it, which none looked at until then.
+#[test]
+fn what_a_removal_brings_beside_an_element_counts() {
+    let mut page = page("+ .next");
+    assert_eq!(page.change_at("gap", |cx, gap| cx.remove(gap)), ["card"]);
+    drop(page);
+    // One that matches nothing yet. (Not `Page::change` first, as above.)
+    let mut page = page_with("div:has(+ .on)");
+    page.with("gap", |cx, gap| cx.remove(gap));
+    page.recalc();
+    assert_eq!(
+        page.change_at("next", |cx, next| cx.set_attribute(next, "class", "on")),
+        ["card"]
+    );
+    drop(page);
+    // In front of the element itself: the place of what it looks at.
+    let mut page = page_with("p:has(+ p:nth-child(4))");
+    assert_eq!(
+        page.change_at("card", |cx, card| cx.remove(card)),
+        ["gap", "next"]
+    );
+}
+
+/// A list nested in an argument may ask of what is above the element with
+/// the `:has()`, or beside it: what is below or beside what changed is
+/// styled again, and what looked at it.
+#[test]
+fn what_a_nested_list_asks_of_may_be_elsewhere() {
+    let class = |selector: &str, id: &str| {
+        page_with(selector).change_at(id, |cx, element| cx.set_attribute(element, "class", "on"))
+    };
+    let below_section = [
+        "card", "end", "gap", "item", "last", "next", "section", "text",
+    ];
+    // Above it, and it itself.
+    assert_eq!(class("div:has(:is(.on b))", "section"), below_section);
+    assert_eq!(
+        class("div:has(:is(.on b))", "card"),
+        ["card", "end", "item", "text"]
+    );
+    assert_eq!(
+        class("div:has(:is(.on b))", "gap"),
+        ["gap"],
+        "nothing is below it"
+    );
+    assert_eq!(class("div:has(:not(.on b))", "section"), below_section);
+    // With an argument that asks the same of what is looked at.
+    assert_eq!(class("div:has(.on, :is(.on b))", "section"), below_section);
+    // Beside one above it.
+    assert_eq!(class("p:has(+ :is(.on ~ p))", "card"), below_section);
+    assert_eq!(class("p:has(+ :is(.on + p + p))", "gap"), below_section);
+    // One the search stopped before: `#next` was the last but one of the
+    // list, and found.
+    assert_eq!(
+        class("div:has(+ p:nth-last-child(1 of .on, #gap))", "last"),
+        below_section
+    );
+    // The same of one that comes, or goes.
+    let mut page = page_with("div:has(+ p:nth-last-child(1 of .on, #gap))");
+    let width = |page: &mut Page| page.style("card").box_data.width.clone();
+    assert_eq!(width(&mut page), computed_style::Size::Px(10.0));
+    let restyled = page.change_at("section", |cx, section| {
+        let new = new(cx, section, "u", "on");
+        cx.set_attribute(new, "id", "new");
+        cx.append_child(section, new).unwrap();
+    });
+    assert!(restyled.contains(&"card".to_owned()), "{restyled:?}");
+    assert_eq!(width(&mut page), computed_style::Size::Auto);
+    let restyled = page.change_at("new", |cx, new| cx.remove(new));
+    assert!(restyled.contains(&"card".to_owned()), "{restyled:?}");
+    drop(page);
+    // Asked by its local name alone, and after one none looked at.
+    let mut page = Page::new(
+        "<!DOCTYPE html><style>div:has(+ p:nth-last-child(1 of p, b)) { width: 1px }</style>\
+         <section id=section><div id=div></div><p></p><i></i></section>",
+    );
+    let restyled = page.change_at("section", |cx, section| {
+        cx.append_child(section, new(cx, section, "b", "")).unwrap();
+    });
+    assert!(restyled.contains(&"div".to_owned()), "{restyled:?}");
+    drop(page);
+    // With no list, an argument's are all where the search goes.
+    assert_eq!(class("div:has(.on b)", "section"), Vec::<String>::new());
+    assert_eq!(class("div:has(.on b)", "item"), ["card"]);
+}
+
+/// The element with the `:has()` changed too, and is styled again with all
+/// below it for that: what the `:has()` says of its siblings still counts.
+#[test]
+fn a_has_of_an_element_already_to_be_styled_again_counts() {
+    let mut page = page_with("div:has(.on) + p");
+    let restyled = page.change(|cx, document| {
+        cx.set_needs_style_recalc(find(cx, document, "card").unwrap());
+        let item = find(cx, document, "item").unwrap();
+        cx.set_attribute(item, "class", "on");
+    });
+    assert_eq!(restyled, ["card", "end", "gap", "item", "text"]);
+}
+
+/// What an argument asks of an element says nothing of how that one is
+/// styled, nor its siblings: only the element with the `:has()` is.
+#[test]
+fn an_element_an_argument_asks_of_isnt_styled_again() {
+    let hover = page_with("div:has(b:hover)").change_at("text", |cx, b| {
+        cx.set_hover_element(cx.document_of(b), Some(b));
+    });
+    assert_eq!(hover, ["card"]);
+    let empty = page_with("div:has(b:empty)").change_at("text", |cx, b| {
+        cx.set_data(cx.first_child(b).unwrap(), "");
+    });
+    assert_eq!(empty, ["card"]);
+    // The first and the last, had they been asked their place themselves.
+    let edge = page_with("div:has(~ p:last-child)").change_at("last", |cx, last| cx.remove(last));
+    assert_eq!(edge, ["card"]);
+    // Those after it, had they been asked what is before them. (`u ~ u`
+    // makes it all of them.)
+    for selector in ["div:has(~ p + .next)", "div:has(~ p:nth-child(3))"] {
+        let after =
+            page_with(&format!("u ~ u, {selector}")).change_at("next", |cx, next| cx.remove(next));
+        assert_eq!(after, ["card"], "{selector}");
+    }
+}
+
+/// Sheets that come and go with their `:has()`s: what the new one looks at
+/// counts from then on.
+#[test]
+fn a_sheet_that_comes_has_its_has_looked_at() {
+    let mut page = Page::new(&format!("<!DOCTYPE html><style id=sheet></style>{BODY}"));
+    let mut change = |css: Option<&'static str>, class: &'static str| {
+        page.change(|cx, document| match css {
+            Some(css) => {
+                let sheet = find(cx, document, "sheet").unwrap();
+                cx.insert(sheet, cx.create_text(document, css), None);
+            }
+            None => {
+                let item = find(cx, document, "item").unwrap();
+                cx.set_attribute(item, "class", class);
+            }
+        })
+    };
+    assert_eq!(change(None, "on"), Vec::<String>::new());
+    assert_eq!(change(None, ""), Vec::<String>::new());
+    assert!(change(Some("div:has(.on) { width: 1px }"), "").contains(&"card".to_owned()));
+    assert_eq!(change(None, "on"), ["card"]);
+    assert!(
+        change(Some("p:has(~ .z), section:has(.z) { width: 2px }"), "")
+            .contains(&"section".to_owned())
+    );
+    assert_eq!(change(None, "z"), ["card", "section"]);
 }
 
 /// A `:has()` with `:window-inactive` in it is the page's focus' too.
@@ -517,25 +784,21 @@ mod shadow {
         page.change_at(id, |cx, element| cx.set_attribute(element, "class", class))
     }
 
-    /// Its own tree's changes style its host's subtree; the document's
-    /// don't count for it.
+    /// Its own tree's changes count for it, the document's don't.
     #[test]
     fn a_shadow_trees_has_is_its_own_trees() {
         let mut page = page("", "div:has(.on) { width: 1px }");
-        assert_eq!(
-            set_class(&mut page, "deep", "on"),
-            ["deep", "host", "inner", "light", "sheet"]
-        );
+        assert_eq!(set_class(&mut page, "deep", "on"), ["inner"]);
         assert_eq!(set_class(&mut page, "light", "on"), Vec::<String>::new());
         assert_eq!(set_class(&mut page, "other", "on"), Vec::<String>::new());
-        assert_eq!(set_class(&mut page, "deep", "off").len(), 5);
+        assert_eq!(set_class(&mut page, "deep", "off"), ["inner"]);
     }
 
     #[test]
     fn a_documents_has_isnt_a_shadow_trees() {
         let mut page = page("<style>div:has(.on) { width: 1px }</style>", "");
         assert_eq!(set_class(&mut page, "deep", "on"), Vec::<String>::new());
-        assert!(set_class(&mut page, "light", "on").contains(&"other".to_owned()));
+        assert_eq!(set_class(&mut page, "light", "on"), ["host", "out"]);
     }
 
     /// `:host(:has())` and `::slotted(:has())` look at the host's tree.
@@ -544,7 +807,6 @@ mod shadow {
         for css in [
             ":host(:has(.on)) { width: 1px }",
             ":host(:has(.on)) b { width: 1px }",
-            ":host:has(.on) { width: 1px }",
         ] {
             let mut page = page("", css);
             assert!(
@@ -596,13 +858,26 @@ mod shadow {
                 "{argument}"
             );
         }
-        // Not of one that comes: a host comes with its tree.
-        let mut page = page("", "div:has(:is(:host(.on) b)) { width: 1px }");
-        let restyled = page.change_at("inner", |cx, inner| {
-            let new = new(cx, inner, "u", "on");
-            cx.append_child(inner, new).unwrap();
+        // Of its state, or its id, alone.
+        let mut page = page("", "div:has(:is(:host(:hover) b)) { width: 1px }");
+        let restyled = page.change_at("host", |cx, host| {
+            cx.set_hover_element(cx.document_of(host), Some(host));
         });
-        assert!(!restyled.contains(&"inner".to_owned()), "{restyled:?}");
+        assert!(restyled.contains(&"inner".to_owned()), "{restyled:?}");
+        drop(page);
+        let mut page = self::page("", "div:has(:is(:host(#on) b)) { width: 1px }");
+        let restyled = page.change_at("host", |cx, host| cx.set_attribute(host, "id", "on"));
+        assert!(restyled.contains(&"inner".to_owned()), "{restyled:?}");
+        drop(page);
+        // Not of one that comes: a host comes with its tree.
+        for argument in [":is(:host(.on) b)", ":is(:host b)"] {
+            let mut page = self::page("", &format!("div:has({argument}) {{ width: 1px }}"));
+            let restyled = page.change_at("inner", |cx, inner| {
+                let new = new(cx, inner, "u", "on");
+                cx.append_child(inner, new).unwrap();
+            });
+            assert!(!restyled.contains(&"inner".to_owned()), "{restyled:?}");
+        }
     }
 
     /// Once the sheet with it went, none counts.
@@ -628,7 +903,7 @@ mod shadow {
                 }
                 cx.append_child(out, host).unwrap();
             })
-            .contains(&"other".to_owned())
+            .contains(&"out".to_owned())
         };
         assert!(!come("on"));
         assert!(come("off"), "its light tree is");
@@ -636,11 +911,13 @@ mod shadow {
 }
 
 /// Changes at random of a page whose rules have `:has()`s made at random:
-/// after each, the styles are what a new engine gives. A change that was
-/// to count and didn't shows here.
+/// after each, the styles are what a new engine gives (the debug build's
+/// check of what wasn't styled again, for most, as a new engine leaves on
+/// the elements what this one may have missed). A change that was to count
+/// and didn't, or whose way back to a `:has()` was lost, shows here.
 #[test]
 fn any_change_styles_what_a_new_engine_does() {
-    for seed in 0..600 {
+    for seed in 0..1200 {
         Random::new(seed).run(30);
     }
 }
@@ -714,8 +991,9 @@ impl Random {
                     compound += &format!(":is({one}, {two})");
                 }
                 2 if depth > 0 => {
-                    let of = self.compound(depth - 1);
-                    compound += &format!(":nth-child(2 of {of})");
+                    let of = self.complex(depth - 1);
+                    let nth = self.pick(&["nth-child(2", "nth-last-child(2", "nth-last-child(1"]);
+                    compound += &format!(":{nth} of {of})");
                 }
                 3 => compound += self.pick(&[":hover", ":focus", ":focus-within", ":active"]),
                 4 => {
@@ -768,21 +1046,25 @@ impl Random {
                     "*" => format!(":has({lead}{argument})"),
                     tag => format!("{tag}:has({lead}{argument})"),
                 };
-                let selector = match self.below(8) {
+                let property = ["width", "height", "margin-left"][rule];
+                let block = format!("{{ {property}: {}px; content: 'c' }}", rule + 1);
+                let selector = match self.below(16) {
                     0 => format!("{has} i"),
                     1 => format!("{has} + *"),
                     2 => format!("{has} ~ div b"),
                     3 => format!("div:not({has})"),
                     4 => format!("b:nth-child(1 of {has})"),
                     5 => format!("{has}::before"),
-                    6 if self.shadow => format!(":host({has}) b"),
+                    6 => format!("div:nth-last-child(1 of {has})"),
+                    7 => format!(":is({has} *, i)"),
+                    8 => format!("div:not({has} ~ *)"),
+                    9 => format!("{has} > * + i"),
+                    10 => return format!("@scope ({has}) {{ b {block} :scope {block} }}\n"),
+                    11 => return format!("@scope (div) to ({has}) {{ b {block} }}\n"),
+                    12 if self.shadow => format!(":host({has}) b"),
                     _ => has,
                 };
-                let property = ["width", "height", "margin-left"][rule];
-                format!(
-                    "{selector} {{ {property}: {}px; content: 'c' }}\n",
-                    rule + 1
-                )
+                format!("{selector} {block}\n")
             })
             .collect()
     }
@@ -901,9 +1183,9 @@ impl Random {
     }
 
     fn run(&mut self, changes: usize) {
-        let css = self.css();
+        let mut css = self.css();
         // In the document, or in a shadow tree.
-        let content = format!("<style>{css}</style><div id=root></div>");
+        let content = format!("<style id=sheet>{css}</style><div id=root></div>");
         let mut page = if self.shadow {
             Page::with_shadows(
                 "<!DOCTYPE html><div id=host><div id=light></div></div>",
@@ -914,11 +1196,23 @@ impl Random {
         };
         for change in 0..changes {
             println!("seed {} change {change}:\n{css}", self.seed);
-            page.change(|cx, document| {
+            page.with_document(|cx, document| {
                 for _ in 0..=self.below(2) {
                     self.change(cx, document);
                 }
+                // Other rules, among the changes of elements.
+                if self.below(12) == 0 {
+                    css = self.css();
+                    let sheet = find(cx, document, "sheet").unwrap();
+                    cx.set_data(cx.first_child(sheet).unwrap(), &css);
+                    self.change(cx, document);
+                }
             });
+            page.recalc();
+            if self.below(10) == 0 {
+                page.check();
+            }
         }
+        page.check();
     }
 }
