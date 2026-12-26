@@ -2,7 +2,8 @@
 //! selector asks its changed name of an ancestor, its subtree when one
 //! does, its children when what they inherit changed, its siblings when a
 //! selector matches by position (`+`, `~`, `:first-child`), its parent's
-//! `:empty`, everything with `:has()` or a new root font size; and that
+//! `:empty`, everything with a new root font size or a change that counts
+//! for a `:has()` (`has`: which do); and that
 //! what comes out is what styling everything again with a new engine gives
 //! (`Page::change`).
 
@@ -1615,8 +1616,8 @@ fn text_that_changes_empty_styles_its_parent_again() {
     assert_eq!(restyled, ["e"]);
 }
 
-/// `:has()` looks down from an element: a change anywhere may change what
-/// matches anywhere.
+/// `:has()` looks down from an element: a change its argument asks of may
+/// change what matches anywhere.
 #[test]
 fn has_styles_everything_again() {
     let html = "<!DOCTYPE html><style>div:has(.deep) { width: 10px }</style>

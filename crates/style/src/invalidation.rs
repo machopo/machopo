@@ -87,14 +87,14 @@ pub(crate) fn pseudo_class_attributes(class: &PseudoClass) -> &'static [NameId] 
 
 /// A name as written and ASCII lowercase, interned: an attribute's or an
 /// element's name is compared by its number, whichever way it is written.
-fn both(name: &str) -> [NameId; 2] {
+pub(crate) fn both(name: &str) -> [NameId; 2] {
     [
         names::intern(name),
         names::intern(&name.to_ascii_lowercase()),
     ]
 }
 
-fn lower(name: &str) -> NameId {
+pub(crate) fn lower(name: &str) -> NameId {
     names::intern(&name.to_ascii_lowercase())
 }
 
@@ -388,17 +388,13 @@ impl AncestorFeatures {
     }
 
     /// What `component`'s nested selectors use of other elements, or all
-    /// they use if `component` is of others itself.
+    /// they use if `component` is of others itself. Not `:has()`'s: the DOM
+    /// has its tree styled again (`crate::has_arguments`).
     fn add_nested(&mut self, component: &Component<Impl>, others: bool) {
         match component {
             Component::Is(list) | Component::Where(list) | Component::Negation(list) => {
                 for selector in list.slice() {
                     self.add_selector(selector, others);
-                }
-            }
-            Component::Has(list) => {
-                for relative in list.iter() {
-                    self.add_selector(&relative.selector, true);
                 }
             }
             Component::NthOf(data) => {

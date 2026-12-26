@@ -604,6 +604,37 @@ fn below_threshold_single_thread_pool_and_has_selector_stay_single_threaded() {
         vec![(":has() single-thread fallback", snapshot_step(page))]
     });
 
+    // 2b. A shadow tree's `:has()` keeps the document's so only while its
+    // sheet is there, its media matching.
+    {
+        let light: String = (0..32).map(|i| format!("<b id='b{i}'>x</b>")).collect();
+        let mut page = Page::with_shadows(
+            &format!("<!doctype html><div id=host></div><div id=w>{light}</div>"),
+            &[(
+                "host",
+                "<style id=sheet>@media (max-width: 500px) { p:has(b) { color: blue } }</style><p></p>",
+            )],
+        );
+        page.engine.set_pool(Some(Arc::new(StylePool::new(4))));
+        page.engine.set_parallel_threshold_for_testing(4);
+        let walks = |page: &mut Page, width: f32| {
+            page.engine.set_viewport(SizeF::new(width, 100.0), 1.0);
+            // What inherits, below `#w`.
+            page.with("w", |cx, w| cx.set_attribute(w, "style", "color: red"));
+            page.recalc();
+            let before = page.engine.parallel_walks_for_testing();
+            page.with("w", |cx, w| cx.set_attribute(w, "style", "color: blue"));
+            page.recalc();
+            page.engine.parallel_walks_for_testing() - before
+        };
+        assert!(walks(&mut page, 800.0) > 0);
+        assert_eq!(walks(&mut page, 400.0), 0);
+        assert!(walks(&mut page, 800.0) > 0, "its media don't match");
+        assert_eq!(walks(&mut page, 400.0), 0);
+        page.with("sheet", |cx, sheet| cx.remove(sheet));
+        assert!(walks(&mut page, 400.0) > 0, "it is gone");
+    }
+
     // 3. `StylePool::new(1)` never spawns threads or runs parallel path.
     {
         let mut one = Page::parsed(&has_html.replace(":has(span)", ""));

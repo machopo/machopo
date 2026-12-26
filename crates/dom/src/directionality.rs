@@ -201,10 +201,15 @@ impl<'gc> Cx<'_, 'gc> {
                 new &= !crate::style::PRESENTATION_VALID;
             }
             element.more.set(new);
-            if restyle && (old ^ new) & RTL != 0 {
-                self.state_changed(element, crate::AttributeChanges::DIRECTIONALITY);
-                if self.is_dir_auto(element) && self.is_connected(element) {
-                    self.set_needs_style_recalc(element);
+            if (old ^ new) & RTL != 0 {
+                if restyle {
+                    self.state_changed(element, crate::AttributeChanges::DIRECTIONALITY);
+                    if self.is_dir_auto(element) && self.is_connected(element) {
+                        self.set_needs_style_recalc(element);
+                    }
+                } else if self.is_connected(element) {
+                    // What is above has nothing of the attribute's.
+                    self.has_states_changed(element, crate::AttributeChanges::DIRECTIONALITY);
                 }
             }
             let shadow = self.shadow_root(element);

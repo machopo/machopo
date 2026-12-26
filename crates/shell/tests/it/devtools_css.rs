@@ -1761,9 +1761,9 @@ fn forced_pseudo_classes_go() {
     }
 }
 
-/// What a forced pseudo-class changes is restyled where no `:has()` makes
-/// every change restyle the document: a rule that came while it was forced
-/// (its state looked at all the same), `:required`'s, an ancestor's
+/// What a forced pseudo-class changes is restyled where no `:has()` that
+/// asks for it has the document styled again: a rule that came while it was
+/// forced (its state looked at all the same), `:required`'s, an ancestor's
 /// `:focus-within` above the parent, as the focus is forced and as the
 /// element forced it leaves the tree. `:visited` doesn't match restyled.
 #[test]

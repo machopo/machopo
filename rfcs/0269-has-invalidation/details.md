@@ -93,7 +93,42 @@
 - C 要多做的：`dom` 不依賴 `style`，改的當下沒有 matcher 可以用。要嘛像 Firefox 記住改之前的屬性值，重算時再比，拿掉的節點另外處理；要嘛讓 `dom` 每次改動都呼叫 `style`。B 只比名稱，可以當成一份資料交給 `dom`。
 - B 比較不容易漏：名稱不齊的 compound 一定不符合，改之前和之後都是。C 要是把改之前的樣子記錯，就會漏。
 - 只靠往上找擋不掉名稱對到太多的：YouTube 的播放器裡，80% 的元素上面有這樣的元素。
-- Stack Overflow 整頁都在一個 `:has()` 的元素底下，每一批都要重新找一次整份文件。「待決定」第 4 條的 bloom filter 看的就是這種。
+- Stack Overflow 整頁都在一個 `:has()` 的元素底下，每一批都要重新找一次整份文件（要多久見下一節）。
+
+### 重新找一次要多久
+
+第 1 段做完的 `perf` build，量來決定要不要 bloom filter（README 的第 4 條）。第 2 段還沒有做，所以是估計：對每個外面的 selector 對得上的元素，用 `element.matches()` 量它的每一條 `:has()`。「一次改動」是挑一個元素，把它上面所有這樣的元素的時間加起來，也就是第 2 段要重新比對的；每個元素都算過，取中位數和最大的。不含比對之後重算 style 的時間，也不含包在 `:is()`、`:where()`、`:not()` 裡的（四個網站查過，沒有掛在 `<body>` 或 `<html>` 上的）。
+
+| | 一次改動，中位數 | 最多 | 最大的那個元素 |
+| --- | --- | --- | --- |
+| YouTube 的影片頁 | 424 µs | 462 µs | `<html>`，底下 4,466 個元素，1 條，61 µs |
+| The Verge | 62.5 µs | 62.6 µs | `<body>`，5,034 個，1 條，62.5 µs |
+| Stack Overflow | 37.5 µs | 37.7 µs | `<html>`，3,309 個，1 條，37.5 µs |
+| GitHub | 23.4 µs | 25.1 µs | `<body>`，2,307 個，1 條，23.4 µs |
+| apple.com | 0 | 2.8 µs | 一個 `<ul>`，27 個，7 條，2.8 µs |
+| MDN | 0 | 0.1 µs | 一個 `<div>`，86 個，1 條，2.4 µs |
+
+- 底下有幾千個元素時，走過一個約 10 到 14 ns。
+- YouTube 有一條沒有寫外面的元素（`:has(> [role="dialog"]…) [dialog]`），所以每個祖先都要比對一次。
+- Wikipedia 沒有元素用得到它的 `:has()`；web.dev 的樣式表讀不到，沒有量到。
+
+自己做的頁面，22,002 個元素，`<body>` 上掛 N 條，切換一個 class 讓第一條的結果改變，中位數：
+
+| `<body>` 上的 `:has()` | 現在（整份重算） | 第 2 段估計（只算重新找） | Chrome |
+| --- | --- | --- | --- |
+| 1 條 | 15.7 ms | 0.3 ms | 0.2 ms |
+| 10 條，其他的名稱都不存在 | 17.1 ms | 2.5 ms | 0.2 ms |
+| 50 條，其他的名稱都不存在 | 28.9 ms | 13 ms | 0.3 ms |
+| 50 條，其他的名稱存在但不符合 | 31 ms | 沒有估 | 11.9 ms |
+
+很長的清單，`li:has(~ .on)`，切換最後一個的 `on`。兩邊都是清單長度的平方，bloom filter 幫不上忙：
+
+| 幾個 `<li>` | 第一次算 | 一次改動 | Chrome 第一次算 | Chrome 一次改動 |
+| --- | --- | --- | --- | --- |
+| 1,000 | 6.8 ms | 12 ms | 6.3 ms | 3.1 ms |
+| 5,000 | 159 ms | 278 ms | 134 ms | 50 ms |
+
+我們的一次改動比第一次算還慢，原因沒有查，第 2 段要看。
 
 ### YouTube 載入
 
@@ -108,7 +143,8 @@
 `css/selectors/` 底下檔名有 `has` 的 99 份（reference 不算），debug build，用 `test.py wpt --all` 跑：83 份全過。沒過的 16 份：
 
 - 從名字看是沒有做的功能【推論】：`class-prefix-selector-has-invalidation.tentative.html`、`class-prefix-selector-has-matching.tentative.html`，`invalidation/` 的 `heading-pseudo-class-in-has` 三份、`host-context-pseudo-class-in-has.html`、`host-has-shadow-tree-element-at-*` 兩份、`media-loading-pseudo-classes-in-has.sub.html`、`media-pseudo-classes-in-has.html`、`state-in-has.html`。
-- 要看原因的：`invalidation/` 的 `open-pseudo-class-in-has.html`（9 項差 1）、`user-action-pseudo-classes-in-has.html`、`link-pseudo-class-in-has.html`（SVG 的連結）、`lang-pseudo-class-in-has-xhtml.xhtml`、`has-complexity.html`（逾時；它加十幾萬個元素，測的就是 `:has()` 的 invalidation 不能是平方）。
+- 查過原因的（都在 `invalidation/`）：`open-pseudo-class-in-has.html` 是 `<details>` 沒有 `open` 這個 IDL 屬性；`user-action-pseudo-classes-in-has.html` 是有焦點的元素拿掉之後，按 Tab 沒有從那裡接下去，和 `:has()` 無關；`link-pseudo-class-in-has.html` 是 SVG 的連結；`lang-pseudo-class-in-has-xhtml.xhtml` 是 `xml:lang`【推論】。
+- `invalidation/` 的 `has-complexity.html` 逾時；它加十幾萬個元素，測的就是 `:has()` 的 invalidation 不能是平方。同樣的步驟在 `perf` build 上是線性的，25,000 個元素全部約 0.12 秒，顏色都對；8,000 個時 41 ms，Chrome 85 ms。逾時應該是 debug build 的檢查慢【推論】。
 
 ## 三種做法
 
@@ -161,7 +197,8 @@
 - **重算誰**：subject 位置的只重算自己；不在的，用 `:has` 當 key 去查 invalidation set。原始碼註明還沒有過濾掉別條 `:has()` 的元素。
 - **節點進出**：先看父元素、前一個兄弟有沒有旗標，沒有就不管。有的話把旗標抄到新的整棵子樹，同時看裡面有沒有元素用到收集的名稱。父元素的子節點受 `+` 影響時，一律算有關。拿掉所有子節點時不看，一律往上找。
 - **括號裡的 `:is()`、`:where()`、`:not()` 有複雜的 selector 時**：另外抽出 invalidation set。
-- 一個元素要比對好幾條 `:has()` 時，用 bloom filter 先擋掉子樹裡沒有的名稱。
+- 一個元素要比對好幾條 `:has()` 時，用 bloom filter 先擋掉子樹裡沒有的名稱（`check_pseudo_has_fast_reject_filter.cc`）：4,096 bit，放標籤名稱、id、class、屬性名稱。第一條照常找，第二條才建；元素上另外記「有好幾條」，之後重算時第一條就建。祖先有建好的就拿來用。
+- 比對的結果在上下的元素之間共用（`check_pseudo_has_cache_scope.cc`）：找到時，上面的祖先都記成符合；找完都沒有時，記住整塊看過了。我們只記同一個元素、同一條的結果。
 
 ### Firefox
 
@@ -170,6 +207,7 @@ Stylo 的 `style/invalidation/element/relative_selector.rs`。
 - 每條 `:has()` 是一種「relative dependency」，從 class、id、屬性、狀態找得到。屬性和狀態改了時，用 snapshot 比對改之前和之後，compound 的結果不同才往下做。
 - 往上走分六種：父元素、所有祖先、前一個兄弟、前面所有兄弟、祖先的前一個兄弟、祖先前面的所有兄弟。每一步看元素的方向旗標，沒有就停。我們的 matcher 記的就是同一組旗標（`selectors` crate 的 `ElementSelectorFlags`）。
 - 走到有 `:has()` 的元素時，再用一般的 invalidation 處理外面的 selector。
+- 也有 bloom filter（`selectors` crate 的 `relative_selector/filter.rs`）：同一個元素查第二次才建。
 - 節點進出另外一條路，連「拿掉之後，兩邊的兄弟變成相鄰」都分開處理。
 
 ### WebKit
@@ -179,6 +217,7 @@ Stylo 的 `style/invalidation/element/relative_selector.rs`。
 - 不記方向旗標。照規則是 `:has(> .a)`、`:has(.a)`、`:has(+ .a)`、`:has(~ .a)` 哪一種，決定往上看父元素、所有祖先還是兄弟，每個都和規則比對過才重算。
 - 節點進出之前和之後各比對一次。旁邊的兄弟已經符合同一條時，多一個、少一個不會改變結果，直接跳過。一次加很多一樣的元素時差很多。
 - 不在 subject 位置時，會先找最外面的有關元素，再走它底下；有幾種寫法退回走整份文件。
+- 也有 bloom filter（`style/HasSelectorFilter.cpp`），另外記了 `:hover`。什麼時候建沒有直接讀到。
 
 ## 要改的地方
 

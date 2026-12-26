@@ -22,6 +22,7 @@ mod explain;
 mod fonts;
 mod form_controls;
 mod form_states;
+mod has;
 mod hints;
 mod interpolation;
 mod invalidation;

@@ -376,9 +376,7 @@ impl<'gc> Cx<'_, 'gc> {
         }
         match self.style_names(element) {
             Some(names) => {
-                names.everything
-                    || names.states & (AttributeChanges::VALIDITY | AttributeChanges::USER_VALIDITY)
-                        != 0
+                names.uses_state(AttributeChanges::VALIDITY | AttributeChanges::USER_VALIDITY)
             }
             None => true,
         }

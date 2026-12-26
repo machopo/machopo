@@ -27,6 +27,8 @@ use selectors::attr::NamespaceConstraint;
 use selectors::matching::QuirksMode as SelectorsQuirksMode;
 use selectors::parser::{AncestorHashes, Combinator, Component, Selector};
 
+use crate::has_arguments;
+use crate::invalidation::nests;
 use crate::matcher::{BucketKeyHint, BytecodeStore, SkipKey};
 use crate::scope::CompiledScope;
 
@@ -480,6 +482,10 @@ pub(crate) struct RuleIndex {
     /// The names its selectors use of an element, anywhere in them (what
     /// the DOM notes changes of: `dom::StyleNames`).
     pub(crate) names: dom::StyleNames,
+    /// What the arguments of its `:has()`s ask of the elements of its
+    /// sheet's own tree, and of its host's (`:host(:has(...))`).
+    pub(crate) has: dom::HasArguments,
+    pub(crate) host_has: dom::HasArguments,
 }
 
 /// What the selectors of an index ask of elements other than the one they
@@ -499,8 +505,8 @@ pub(crate) struct Features {
     /// The user action states (`dom::AttributeChanges::HOVER`,
     /// `ACTIVE`) a selector asks of another element.
     states: u32,
-    /// `:has()`: what is below an element decides what it matches; a
-    /// change anywhere styles the document again.
+    /// `:has()`: what is below an element decides what it matches, or
+    /// what is after it.
     pub(crate) has: bool,
     /// `+` or `~`: a sibling's change may change what its later siblings
     /// match.
@@ -646,7 +652,14 @@ impl Features {
                         self.add_with_depth(selector, true, descended, in_scope_prelude);
                     }
                 }
-                Component::Has(_) => self.has = true,
+                // What it asks of other elements is the DOM's to look at
+                // (`has_arguments`), but for this.
+                Component::Has(_) | Component::Host(Some(_)) | Component::Slotted(_) => {
+                    self.has |= nests(component, |c| matches!(c, Component::Has(_)));
+                    self.window_inactive |= nests(component, |c| {
+                        matches!(c, Component::NonTSPseudoClass(PseudoClass::WindowInactive))
+                    });
+                }
                 _ => {}
             }
         }
@@ -657,8 +670,7 @@ impl Features {
     /// the invalidation sets (the debug build's, to check them).
     #[cfg(debug_assertions)]
     pub(crate) fn touched_by(&self, changes: &dom::AttributeChanges) -> bool {
-        self.has
-            || changes.states & self.states != 0
+        changes.states & self.states != 0
             || changes
                 .attributes
                 .iter()
@@ -676,7 +688,8 @@ impl Features {
 
 /// Adds the names `selector` uses of an element, anywhere in it (in a
 /// nested list too): its classes, ids, attributes and states, the
-/// attributes the pseudo-classes it has read; `:has()`, every one.
+/// attributes the pseudo-classes it has read. Not a `:has()`'s argument's
+/// (`has_arguments`).
 fn add_names(names: &mut dom::StyleNames, selector: &Selector<Impl>) {
     let both = |name: &str| {
         [
@@ -718,7 +731,6 @@ fn add_names(names: &mut dom::StyleNames, selector: &Selector<Impl>) {
                 }
             }
             Component::Host(Some(inner)) | Component::Slotted(inner) => add_names(names, inner),
-            Component::Has(_) => names.everything = true,
             _ => {}
         }
     }
@@ -871,6 +883,8 @@ impl RuleIndex {
             features: Features::default(),
             sets: crate::invalidation::FeatureSets::default(),
             names: dom::StyleNames::default(),
+            has: dom::HasArguments::default(),
+            host_has: dom::HasArguments::default(),
         };
         let mut scope_host_eligible: Vec<bool> = Vec::new();
         let mut scope_targets: Vec<crate::invalidation::InvalidationFeatures> = Vec::new();
@@ -961,6 +975,7 @@ impl RuleIndex {
                 }
                 index.sets.add_selector(selector);
                 add_names(&mut index.names, selector);
+                has_arguments::add_selector(&mut index.has, &mut index.host_has, selector);
                 if is_scoped {
                     record_scope_subject_targets(
                         &index.set,
@@ -1104,6 +1119,7 @@ impl RuleIndex {
                         }
                         index.sets.add_scope_selector(sel, targets);
                         add_names(&mut index.names, sel);
+                        has_arguments::add_selector(&mut index.has, &mut index.host_has, sel);
                     }
                 }
             }

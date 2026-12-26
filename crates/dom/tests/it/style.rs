@@ -12,21 +12,26 @@ use dom::{
     StyleFlags as S, StyleNames, names,
 };
 
-/// A document with `<html><body>` connected, every flag cleared: styled,
-/// by rules that read every change (`StyleNames::everything`).
+/// The names of rules that read the changes these tests make.
+fn style_names() -> StyleNames {
+    StyleNames {
+        attributes: ["class", "id", "title", "style"]
+            .into_iter()
+            .map(names::intern)
+            .collect(),
+        states: u32::MAX,
+        ..StyleNames::default()
+    }
+}
+
+/// A document with `<html><body>` connected, every flag cleared: styled.
 fn page<'gc>(cx: &Cx<'_, 'gc>) -> (NodeRef<'gc>, NodeRef<'gc>, NodeRef<'gc>) {
     let document = cx.create_document(true);
     let html = cx.create_element(document, QualName::html("html"));
     let body = cx.create_element(document, QualName::html("body"));
     cx.append_child(document, html).unwrap();
     cx.append_child(html, body).unwrap();
-    cx.set_style_names(
-        document,
-        StyleNames {
-            everything: true,
-            ..StyleNames::default()
-        },
-    );
+    cx.set_style_names(document, style_names());
     clear(cx, document);
     (document, html, body)
 }
@@ -188,7 +193,7 @@ fn only_what_style_reads_is_noted() {
             classes: [names::intern("a")].into_iter().collect(),
             ids: ["up".into()].into_iter().collect(),
             states: AttributeChanges::HOVER,
-            everything: false,
+            ..StyleNames::default()
         };
         cx.set_style_names(document, names);
         #[cfg(debug_assertions)]
@@ -1063,13 +1068,7 @@ fn node_more_animation_and_explicit_inheritance_flags() {
 
         // `clear_style_flags` clears pending `AttributeChanges` when `ATTRIBUTES_CHANGED` is set
         // and is a safe no-op when already clean.
-        cx.set_style_names(
-            document,
-            dom::StyleNames {
-                everything: true,
-                ..Default::default()
-            },
-        );
+        cx.set_style_names(document, style_names());
         cx.set_attribute(other, "class", "a");
         assert!(cx.style_flags(other).contains(S::ATTRIBUTES_CHANGED));
         cx.clear_style_flags(other);

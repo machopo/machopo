@@ -65,6 +65,7 @@
 
 mod bloom;
 mod container;
+mod has_arguments;
 mod hints;
 mod invalidation;
 mod matcher;
@@ -1196,9 +1197,10 @@ impl StyleEngine {
         {
             return;
         }
-        // What is below an element decides what `:has()` matches of it: a
-        // change anywhere styles everything again (Blink's `:has()`
-        // invalidation is finer).
+        // What is below an element decides what `:has()` matches of it: the
+        // DOM looked at each change for what the arguments ask
+        // (`dom::HasArguments`), and marked the tree of one that counts to
+        // be styled again whole.
         let has_has_selector = [
             Some(&self.ua.features),
             self.author.as_ref().map(|author| &author.features),
@@ -1207,7 +1209,6 @@ impl StyleEngine {
         .into_iter()
         .flatten()
         .any(|features| features.has);
-        force |= has_has_selector;
         let has_fallback_selectors = self.ua.has_fallback_selectors
             || self.author.as_ref().is_some_and(|author| {
                 author
@@ -1481,6 +1482,9 @@ impl StyleEngine {
         {
             let restyled: rustc_hash::FxHashSet<gfx::NodeId> =
                 walk.restyled.iter().copied().collect();
+            if has_has_selector && !force {
+                check_not_restyled(&mut walk, document, &restyled, initial, token);
+            }
             let quirks = if walk.quirks {
                 SelectorsQuirksMode::Quirks
             } else {
@@ -2767,7 +2771,8 @@ impl StyleEngine {
     /// Gives the DOM the names style reads of `document`'s elements: those
     /// the UA's and the author's selectors use, the attributes the hints
     /// are of, `style`, `lang` and `dir` (what the ancestors' decide below
-    /// them), `<body>`'s `link` and `alink`, and what `attr()` has read.
+    /// them), `<body>`'s `link` and `alink`, and what `attr()` has read;
+    /// and what the arguments of `:has()` ask.
     fn give_names<'gc>(&mut self, cx: &Cx<'_, 'gc>, document: NodeRef<'gc>) {
         self.names_stale = false;
         let mut given = self.ua.names.clone();
@@ -2781,7 +2786,18 @@ impl StyleEngine {
             given.classes.extend(names.classes.iter().copied());
             given.ids.extend(names.ids.iter().cloned());
             given.states |= names.states;
-            given.everything |= names.everything;
+        }
+        // Whose tree each sheet's `:has()`s look at: the UA's rules match
+        // in every one, and a host may be in another's shadow tree.
+        given.has.extend(&self.ua.has);
+        given.shadow_has.extend(&self.ua.has);
+        for entry in self.author.iter().flat_map(|author| &author.indexes) {
+            given.has.extend(&entry.index.has);
+        }
+        for index in self.shadow.all_indexes() {
+            given.shadow_has.extend(&index.has);
+            given.has.extend(&index.host_has);
+            given.shadow_has.extend(&index.host_has);
         }
         given.attributes.extend(hints::attribute_names());
         given
@@ -3166,6 +3182,86 @@ fn check_passed_over<'gc>(
         for _ in &ancestors {
             walk.bloom.pop();
         }
+    }
+}
+
+/// The debug build's check of a document whose sheets have a `:has()`: each
+/// element the walk didn't style again (it is not in `restyled`) cascades as
+/// its style is. A change the DOM didn't count (`dom::HasArguments`) is in no
+/// other check: nothing was marked.
+#[cfg(debug_assertions)]
+fn check_not_restyled<'gc>(
+    walk: &mut Walk<'_, '_, 'gc>,
+    document: NodeRef<'gc>,
+    restyled: &rustc_hash::FxHashSet<gfx::NodeId>,
+    initial: &Arc<ComputedStyle>,
+    token: &mut LocalToken,
+) {
+    /// An element whose flat tree children are being checked, in the bloom
+    /// filter with its ancestors.
+    struct Frame<'gc> {
+        element: Option<gfx::NodeId>,
+        children: std::vec::IntoIter<NodeRef<'gc>>,
+        style: Arc<ComputedStyle>,
+        layout: Arc<ComputedStyle>,
+        /// The containers its ancestors are.
+        containers: usize,
+    }
+    let cx = walk.cx;
+    let children = |node| cx.flat_tree_children(node).collect::<Vec<_>>().into_iter();
+    let mut stack = vec![Frame {
+        element: None,
+        children: children(document),
+        style: initial.clone(),
+        layout: initial.clone(),
+        containers: walk.active_containers.len(),
+    }];
+    while let Some(frame) = stack.last_mut() {
+        let Some(child) = frame.children.next() else {
+            let frame = stack.pop().expect("the last");
+            if frame.element.is_some() {
+                walk.bloom.pop();
+                walk.active_containers.truncate(frame.containers);
+            }
+            continue;
+        };
+        let Some(style) = cx.computed_style(child, token).cloned() else {
+            continue;
+        };
+        let id = cx.node_id(child);
+        if !restyled.contains(&id) {
+            let parents = Parents {
+                element: frame.element,
+                style: &frame.style,
+                layout: &frame.layout,
+                rendered: true,
+                moved: false,
+                changed: false,
+            };
+            walk.verify(child, parents, &style, token);
+        }
+        // What is below one whose size isn't known yet is styled later.
+        let container = walk.containers.get(&id);
+        if container.is_some_and(container::ContainerState::is_pending) {
+            continue;
+        }
+        let containers = walk.active_containers.len();
+        if let Some(state) = container {
+            walk.active_containers.push(state.to_active(id));
+        }
+        walk.bloom.push(cx, child);
+        let layout = if style.display == Display::Contents {
+            frame.layout.clone()
+        } else {
+            style.clone()
+        };
+        stack.push(Frame {
+            element: Some(id),
+            children: children(child),
+            style,
+            layout,
+            containers,
+        });
     }
 }
 

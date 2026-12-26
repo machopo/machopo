@@ -254,6 +254,7 @@ impl ShadowScopes {
                 layers,
             },
         );
+        let mut let_go = false;
         for key in gone {
             let used = self.scopes.values().any(|scope| {
                 scope
@@ -262,8 +263,11 @@ impl ShadowScopes {
                     .any(|sheet| Arc::as_ptr(&sheet.contents).addr() == key)
             });
             if !used {
-                self.indexes.remove(&key);
+                let_go |= self.indexes.remove(&key).is_some();
             }
+        }
+        if let_go {
+            self.collect_features();
         }
         if self.scopes.len() >= self.prune_at {
             self.prune(cx);
@@ -288,8 +292,12 @@ impl ShadowScopes {
         let mut set = RuleSet::default();
         set.add_rules(contents.rules(), environment, 0);
         let index = PinnedRuleIndex::new(set, serial);
-        self.features.add_flags(&index.features);
-        self.indexes.insert(key, (contents.clone(), index.clone()));
+        let entry = (contents.clone(), index.clone());
+        if self.indexes.insert(key, entry).is_some() {
+            self.collect_features();
+        } else {
+            self.features.add_flags(&index.features);
+        }
         index
     }
 
@@ -309,10 +317,15 @@ impl ShadowScopes {
             })
             .collect();
         self.indexes.retain(|key, _| used.contains(key));
+        self.collect_features();
+        self.prune_at = self.scopes.len().saturating_mul(2).max(16);
+    }
+
+    /// `features`, of the indexes there are now.
+    fn collect_features(&mut self) {
         self.features = Features::default();
         for (_, index) in self.indexes.values() {
             self.features.add_flags(&index.features);
         }
-        self.prune_at = self.scopes.len().saturating_mul(2).max(16);
     }
 }

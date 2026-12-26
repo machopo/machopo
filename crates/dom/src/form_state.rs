@@ -196,7 +196,7 @@ impl<'gc> Cx<'_, 'gc> {
     /// looked for.
     pub(crate) fn style_uses_state(&self, element: NodeRef<'gc>, state: u32) -> bool {
         self.style_names(element)
-            .is_some_and(|names| names.everything || names.states & state != 0)
+            .is_some_and(|names| names.uses_state(state))
     }
 
     /// A radio button of `node`'s tree changed its checkedness, group or

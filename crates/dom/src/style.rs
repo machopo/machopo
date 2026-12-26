@@ -27,6 +27,7 @@ use css::CssPropertyValueSet;
 use elise::{External, Gc, GcObject, HeapVector, LocalToken, Member, TokenCell};
 use gfx::NodeId;
 
+use crate::has_arguments::{HasArguments, changed_classes, lowercase};
 use crate::{
     CssStyleDeclaration, Cx, DomStringMap, DomTokenList, NameId, Node, NodeKind, NodeRareData,
     NodeRef, QualifiedName, SlotData, names, sites,
@@ -325,6 +326,10 @@ impl AttributeChanges {
     pub const POPOVER_OPEN: u32 = 1 << 20;
     /// `:fullscreen`: an element entered or left fullscreen top-layer state.
     pub const FULLSCREEN: u32 = 1 << 21;
+    /// The user action pseudo-classes': none is an element's as it comes
+    /// into a tree.
+    pub const USER_ACTION: u32 =
+        Self::HOVER | Self::ACTIVE | Self::FOCUS | Self::FOCUS_WITHIN | Self::FOCUS_VISIBLE;
     /// The states a form control's native look shows (`ControlState`'s:
     /// hovered, pressed and focused as itself, checked, indeterminate,
     /// disabled as its control).
@@ -416,44 +421,39 @@ pub struct StyleNames {
     pub ids: rustc_hash::FxHashSet<Box<str>>,
     /// `AttributeChanges`' state bits.
     pub states: u32,
-    /// Every change counts (`:has()`: what is below an element decides
-    /// what it matches).
-    pub everything: bool,
+    /// What the arguments of the `:has()`s that look at the document's own
+    /// tree ask of elements, those of its shadow trees' too
+    /// (`:host(:has(...))`). The names above aren't theirs: a change that
+    /// counts for one isn't noted, but has its tree styled again.
+    pub has: HasArguments,
+    /// The same of those that look at its shadow trees, whichever's sheet
+    /// they are in.
+    pub shadow_has: HasArguments,
 }
 
 impl StyleNames {
     /// Whether attribute `name`'s change from `old` to `new` is one style
     /// reads: its name, a class that came or went, an old or new id.
     fn uses(&self, name: QualifiedName, old: Option<&str>, new: Option<&str>) -> bool {
-        if self.everything || self.attributes.contains(&name.local()) {
+        if self.attributes.contains(&name.local()) {
             return true;
         }
-        let lower = |value: &str| -> Box<str> {
-            if value.bytes().any(|byte| byte.is_ascii_uppercase()) {
-                value.to_ascii_lowercase().into()
-            } else {
-                value.into()
-            }
-        };
-        if name.is(names::NONE, names::CLASS) && !self.classes.is_empty() {
-            fn tokens(value: Option<&str>) -> impl Iterator<Item = &str> {
-                value.into_iter().flat_map(str::split_ascii_whitespace)
-            }
-            let changed = |from: Option<&str>, to: Option<&str>| {
-                tokens(from).any(|class| {
-                    !tokens(to).any(|other| other == class)
-                        && names::find(&lower(class))
-                            .is_some_and(|class| self.classes.contains(&class))
-                })
-            };
-            return changed(old, new) || changed(new, old);
+        if name.is(names::NONE, names::CLASS) {
+            return !self.classes.is_empty()
+                && changed_classes(old, new).any(|class| self.classes.contains(&class));
         }
         name.is(names::NONE, names::ID)
             && old != new
             && [old, new]
                 .into_iter()
                 .flatten()
-                .any(|id| self.ids.contains(&lower(id)))
+                .any(|id| self.ids.contains(&*lowercase(id)))
+    }
+
+    /// Whether some rule asks for one of `states` (`AttributeChanges`'
+    /// bits) of an element, in a `:has()` too.
+    pub(crate) fn uses_state(&self, states: u32) -> bool {
+        (self.states | self.has.states() | self.shadow_has.states()) & states != 0
     }
 }
 
@@ -1325,7 +1325,11 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// The nearest element before `node` among its siblings, `forward`
     /// false; after it, true.
-    fn element_sibling(&self, node: Option<NodeRef<'gc>>, forward: bool) -> Option<NodeRef<'gc>> {
+    pub(crate) fn element_sibling(
+        &self,
+        node: Option<NodeRef<'gc>>,
+        forward: bool,
+    ) -> Option<NodeRef<'gc>> {
         let mut at = node;
         while let Some(sibling) = at {
             if self.kind(sibling) == NodeKind::Element {
@@ -1635,6 +1639,10 @@ impl<'gc> Cx<'_, 'gc> {
         if sheets {
             self.style_children_changed(parent);
         }
+        let has = self.has_arguments_at(parent);
+        let mut has_changed = has.is_some_and(|(arguments, _)| {
+            self.place_counts_for_has(arguments, parent, node, previous, next)
+        });
         // From the first input or textarea on, those connected now get
         // their UA shadow trees before the next style update.
         let controls = self.has_seen(crate::form::CONTROLS_SEEN);
@@ -1669,6 +1677,13 @@ impl<'gc> Cx<'_, 'gc> {
             node,
             |at, in_shadow, in_root_tree| {
                 self.set_flags(at, CONNECTED);
+                // A shadow tree below comes whole: styled with its host.
+                if in_root_tree
+                    && !has_changed
+                    && let Some((arguments, _)) = has
+                {
+                    has_changed = self.node_counts_for_has(arguments, at, false);
+                }
                 if top_layer
                     && self.kind(at) == NodeKind::Element
                     && self.qualified_name(at) == Some(HTML_DIALOG)
@@ -1721,6 +1736,9 @@ impl<'gc> Cx<'_, 'gc> {
                 }
             },
         );
+        if has_changed && let Some((_, root)) = has {
+            self.set_needs_style_recalc(root);
+        }
         self.set_flags(
             node,
             (StyleFlags::NEEDS_STYLE_RECALC.0 << STYLE_SHIFT)
@@ -1801,6 +1819,10 @@ impl<'gc> Cx<'_, 'gc> {
         if sheets {
             self.style_children_changed(parent);
         }
+        let has = self.has_arguments_at(parent);
+        let mut has_changed = has.is_some_and(|(arguments, _)| {
+            self.place_counts_for_has(arguments, parent, node, previous, next)
+        });
         // The `:hover` or `:active` chain goes through it: the states move
         // to `parent` (below).
         let node_flags = node.flags.get();
@@ -1818,6 +1840,13 @@ impl<'gc> Cx<'_, 'gc> {
         self.for_each_shadow_including_inclusive_descendant_with_tree(
             node,
             |at, in_shadow, in_root_tree| {
+                // Before its states are taken off, just below.
+                if in_root_tree
+                    && !has_changed
+                    && let Some((arguments, _)) = has
+                {
+                    has_changed = self.node_counts_for_has(arguments, at, true);
+                }
                 if top_layer {
                     self.top_layer_node_removed(self.document_of(parent), at);
                 }
@@ -1865,6 +1894,9 @@ impl<'gc> Cx<'_, 'gc> {
                 // `CHILD_NEEDS_STYLE_RECALC`, so fall back to `document`.
                 self.fallback_style_recalc_root(document);
             }
+        }
+        if has_changed && let Some((_, root)) = has {
+            self.set_needs_style_recalc(root);
         }
         let flagged = self.flagged_for(parent);
         let layout = LayoutTreeFlags::CHILDREN_CHANGED.0 << LAYOUT_SHIFT;
@@ -2384,6 +2416,8 @@ impl<'gc> Cx<'_, 'gc> {
         if self.is_box_attribute(element, name) {
             self.set_needs_reattach(element);
         }
+        // Whether or not it is to be styled whole: what is above it isn't.
+        self.has_attribute_changed(element, name, old, new);
         if self
             .style_flags(element)
             .contains(StyleFlags::NEEDS_STYLE_RECALC)
@@ -2405,6 +2439,9 @@ impl<'gc> Cx<'_, 'gc> {
     /// The names style reads of `document`'s elements, from now on: style's,
     /// as its sheets change.
     pub fn set_style_names(&self, document: NodeRef<'gc>, names: StyleNames) {
+        if !names.has.is_empty() || !names.shadow_has.is_empty() {
+            self.see(crate::form::HAS_ARGUMENTS_SEEN);
+        }
         let data = self.ensure_document_data(document);
         let names = self.gc.alloc_in(
             &sites::OTHER,
@@ -2486,6 +2523,7 @@ impl<'gc> Cx<'_, 'gc> {
         if state & AttributeChanges::LOOK != 0 {
             self.control_look_changed(element);
         }
+        self.has_states_changed(element, state);
         if self
             .style_flags(element)
             .contains(StyleFlags::NEEDS_STYLE_RECALC)
@@ -2493,7 +2531,7 @@ impl<'gc> Cx<'_, 'gc> {
             return;
         }
         match self.style_names(element) {
-            Some(names) if names.everything || names.states & state != 0 => {
+            Some(names) if names.states & state != 0 => {
                 self.note_for_style(element, |changes| changes.states |= state);
             }
             Some(_) => {
@@ -2562,6 +2600,17 @@ impl<'gc> Cx<'_, 'gc> {
         };
         if emptiness_changed {
             self.mark_style(parent, StyleFlags::EMPTY_CHANGED);
+            if let Some((arguments, root)) = self.has_arguments_at(parent)
+                && self.place_counts_for_has(
+                    arguments,
+                    parent,
+                    node,
+                    self.previous_sibling(node),
+                    self.next_sibling(node),
+                )
+            {
+                self.set_needs_style_recalc(root);
+            }
         }
         if self.owns_style_sheets(parent) {
             self.style_children_changed(parent);

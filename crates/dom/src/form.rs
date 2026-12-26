@@ -142,6 +142,9 @@ pub(crate) const FORM_ATTR_SEEN: u32 = 1 << 23;
 /// looked at for `<source>`s and `<track>`s, and what is taken out of a
 /// document for media elements (`media`).
 pub(crate) const MEDIA_SEEN: u32 = 1 << 24;
+/// A document's style has a `:has()`: what is inserted, removed and changed
+/// is looked at for what its argument asks (`has_arguments`).
+pub(crate) const HAS_ARGUMENTS_SEEN: u32 = 1 << 25;
 
 /// Bits in `FormState::seen` that require walking inserted/removed subtrees
 /// for form ownership, fieldset disabled state, datalist ancestry, radio
