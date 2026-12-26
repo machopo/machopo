@@ -98,10 +98,67 @@ X 的上傳說明建議 H.264 High 加 AAC-LC，並且寫明不收 HE-AAC。沒�
 | | 先建一個 | 多放行兩樣 |
 | --- | --- | --- |
 | 沒有聲音的分頁 | 每個 renderer 啟動時多約 5 ms | 沒有代價 |
-| sandbox | 不變 | renderer 多一個找得到的系統服務，多一個能讀的資料夾 |
+| sandbox | 設定不變，但是先連上的系統服務不會斷，見下一節 | renderer 多一個找得到的系統服務，多一個能讀的資料夾 |
 | macOS 更新之後 | 靠它把東西都留在 process 裡，沒有文件保證 | 靠這兩樣就夠，也沒有文件保證 |
 
 Windows 的 Media Foundation 在 GPU process 的 sandbox 裡解 H.264，RFC 0265 試過，要在降權之前先開過。AAC 的和 renderer 的 sandbox 都還沒有試。
+
+### 先建的那一個會留下連線
+
+2026-12-27 開始寫之前查到的，M4、macOS 26。sandbox 只擋「找」服務，進去之前就連上的照樣能用：
+
+- 現在的 renderer 進 sandbox 時只連著 `com.apple.logd` 和 `com.apple.system.notification_center`（`sandbox_init` 自己連的）。
+- 先建一個 `AudioConverter`，會多連 `com.apple.cfprefsd.daemon`、`com.apple.cfprefsd.agent` 和 `com.apple.audio.AudioComponentRegistrar`，丟掉它也不會斷。在 sandbox 裡 registrar 照樣回答；沒有先建的就問不到（`prototype/macos/kept.c`）。
+
+不留連線的辦法有兩個，都試過：
+
+| | 直接呼叫解碼器 | 名單由 Browser 傳進來 |
+| --- | --- | --- |
+| 做法 | 進 sandbox 之前只 `dlopen` 系統的 `AudioCodecs.component`；之後用它自己的介面（`AudioCodec.h`、`AudioComponentPlugInInterface`，都公開），不經過 `AudioConverter` | Browser 用 `AudioComponentFetchServerRegistrations` 問 registrar，renderer 用 `AudioComponentApplyServerRegistrations` 收，再用 `AudioConverter`。沒有找到別人這樣做的：在 WebKit 的 `GPUProcessCocoa.mm`（全部）、`WebProcessCocoa.mm` 和 `WebProcessPoolCocoa.mm`（只看了前半）裡找這兩個名字，都沒有 |
+| 多連的服務 | 沒有 | 沒有 |
+| sandbox 的設定 | 不變 | 多放行讀 `/System/Library/Components` |
+| 要多久 | 載入約 0.8 ms；函式的名字從系統的 `Info.plist` 查的話約 5 ms | 名單約 30 KB、問一次約 9 ms；renderer 收下約 3.5 ms |
+| 靠什麼沒有保證的 | 三個函式的名字（系統的 `Info.plist` 有列） | 兩個私有函式 |
+| 記憶體安全 | 要自己守：見下面 | `AudioConverter` 守著 |
+
+直接呼叫解碼器（`prototype/macos/codec.c`）：LC、HE-AAC 兩版在 renderer 的 sandbox 設定裡解出來的，和 `AudioConverter` 的一樣。用 `AudioComponentRegister` 登記給 `AudioConverter` 用不行：登記時還是要連 registrar。
+
+**它不看給它的空間多大**：檔案的設定說 6 個聲道、我們說 2 個時，它照 6 個寫，寫到空間外面。每次都給 8 個聲道、2,048 個 frame 的空間（64 KB），弄壞的封包和設定約 140 萬個都沒有寫出去，在 Guard Malloc 底下約 50 萬個也沒有當掉（`prototype/macos/codec_fuzz.c`）。`AudioConverter` 同樣的輸入沒有寫出去過。真的寫時，設定不直接用檔案的，由讀懂的欄位重新組一份。
+
+### 解出來的和 FFmpeg 的差在哪裡
+
+用 `crates/media_ffmpeg/tests/samples` 的三段，兩種呼叫方式都一樣：
+
+- HE-AAC 兩版最多差 0.000031。LC 那一段最多差 0.042，因為它有用亂數代替的雜音，每次解都不同。
+- **HE-AAC 的第一個封包少 962 個 frame**（1,086 個，不是 2,048 個）：系統把解碼器自己的延遲去掉，FFmpeg 留著，值幾乎是 0。要和現在對齊，就在開頭和跳過去之後補回來。
+- 壞掉、空的、切斷的封包沒有聲音，下一個照樣解。
+- 壞掉的封包可能解出不是數字的值（NaN、無限大），要換成 0。
+- **檔案沒說自己是 HE-AAC 時**，`AudioConverter` 只解下半部，直接呼叫的解碼器也不會說。要自己看，見下一節。
+
+### 從封包看出是不是 HE-AAC
+
+2026-12-27，M4、macOS 26。`.aac` 檔案的標頭說不出自己是 HE-AAC，MP4 的有時也只說下半部，現在的 FFmpeg 是解了才知道。
+
+- **系統的 `AudioFileStream` 不能用**：給它一個加上 ADTS 標頭的封包就說得出是哪一種，但是它也要連 `com.apple.audio.AudioComponentRegistrar`。不留連線的 renderer 裡連不到，什麼都說不出來。原型沒看出來，是 `a_sound_is_decoded_in_the_sandbox` 抓到的。
+- **解碼器自己不說**：標頭檔裡 249 個四個字母的代號都當成屬性問過，送 LC 的封包和送 HE-AAC 的之後，回答一樣（只差兩個，看起來是指標）。
+- **所以從封包本身看**：做出上半部的資料放在 LC 的解碼器會跳過的一種元素裡，但是要把前面的聲音都解開才知道它從哪裡開始。改成找每個長得像的地方，弄掉它，用 LC 再解一次，聲音沒變就是。
+
+「弄掉」怎麼做，用 245 個自己編的檔案（FFmpeg 和 `afconvert`；靜音、很小聲、突然開始的、雜音、單音；1、2、4、6 個聲道）的 10,120 個封包量的。粗體的是選的，也沒有漏看：
+
+| 做法 | 至少一個封包看錯的檔案 |
+| --- | --- |
+| 拿掉，差 0.00001 以內算一樣，只聽一段 | 66 |
+| 拿掉，每個 bit 都一樣，只聽一段 | 42 |
+| 拿掉，再把內容換掉，只聽一段 | 23 |
+| 只把內容換掉（一到三種），聽兩段 | 65、42、30 |
+| 拿掉，差 0.000001 以內，聽兩段 | 5 |
+| 拿掉，每個 bit 都一樣，聽兩段 | 0 |
+| **拿掉，再把內容換掉，差 0.000001 以內，聽兩段** | **0** |
+
+「聽兩段」是把同一個封包送兩次：一個封包的後半要到下一個才聽得到。選最後一種，不選「每個 bit 都一樣」：同樣的封包解兩次，最後一位的捨入會跟著呼叫時堆疊的位置變，剛好一樣不能當成條件。
+
+加上 5.1 的 HE-AAC 和 WPT 的檔案，305 個檔案、19,351 個封包裡只看錯 1 個（WPT 的 `movie_300.mp4` 中間，剛好像），只看第一個封包的話沒有看錯。看錯時 LC 的由 HE-AAC 的解碼器解，聲音一樣，只是取樣率是兩倍。每個檔案多花 1 到 3 ms。
+
 
 ## VideoToolbox 的軟體解碼器
 

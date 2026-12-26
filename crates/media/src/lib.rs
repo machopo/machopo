@@ -68,6 +68,8 @@ mod ogg;
 mod opus;
 mod packet_times;
 mod places;
+#[cfg(target_os = "macos")]
+mod platform_audio_decoder;
 mod player;
 mod source_buffer_stream;
 mod stream_parser;
@@ -103,6 +105,8 @@ pub use frame_processor::AppendMode;
 pub use media_threads::{MAX_MEDIA_THREADS, MediaThreads};
 use mp4_demuxer::Mp4Demuxer;
 use mpeg_audio_demuxer::MpegAudioDemuxer;
+#[cfg(target_os = "macos")]
+use platform_audio_decoder::PlatformAudioDecoder;
 use symphonia_decoder::SymphoniaDecoder;
 use symphonia_demuxer::{Format, SymphoniaDemuxer};
 use webm_demuxer::WebmDemuxer;
@@ -156,7 +160,11 @@ pub fn open(source: Arc<dyn DataSource>, tracks: Tracks) -> Result<Box<dyn Demux
 /// A decoder of tracks like `config`.
 pub fn audio_decoder(config: &AudioConfig) -> Result<Box<dyn AudioDecoder>, Error> {
     Ok(match config.codec {
-        AudioCodec::Aac | AudioCodec::Opus => Box::new(FfmpegAudioDecoder::new(config)?),
+        #[cfg(target_os = "macos")]
+        AudioCodec::Aac => Box::new(PlatformAudioDecoder::new(config)?),
+        #[cfg(not(target_os = "macos"))]
+        AudioCodec::Aac => Box::new(FfmpegAudioDecoder::new(config)?),
+        AudioCodec::Opus => Box::new(FfmpegAudioDecoder::new(config)?),
         _ => Box::new(or_malformed(|| SymphoniaDecoder::new(config))?),
     })
 }

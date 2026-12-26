@@ -159,6 +159,8 @@
 | `media` 的影像 thread 自己到時間起來時（`player/video_renderer.rs` 的 `work_on_pictures`）記著它在跑 | 沒記時，只有它正在關解碼器的那一刻又有人要看，之後的通知才會漏掉；測試做不出這個先後 | 審查 | 假的硬體解碼器能停在關閉的途中時（`player_video.rs` 的 `Gate` 有一半）補一個 |
 | `media_ffmpeg` 改 glibc 的設定時（`crates/media_ffmpeg/src/memory.rs` 的 `mallopt`），別的 thread 正在 `malloc`、`free` | man page 說它不是 thread-safe；glibc 沒有 ThreadSanitizer 的標記，碰巧同時發生時也看不出來 | `crates/media_ffmpeg/soundness.md` 寫著讀過 glibc 的哪裡：`free` 本來就在任何 thread 不加 lock 改同樣的數字 | 換到別的 libc（例如 musl），或 glibc 改寫 `malloc` 時重看 |
 | FFmpeg 的解碼器的四個 fuzzer（`python3 scripts/test.py media_ffmpeg fuzz`） | 每天的 CI 只跑 20 分鐘，一種格式一個 process；帶檢查的 FFmpeg 沒有組合語言，組合語言裡的越界只在剛好當掉時看得到；同一個 struct 裡面的越界、讀到封包後面 64 個零裡面的，AddressSanitizer 看不到；data race 看不到 | 語料每天留下來接著用；找到的輸入全部再用平常的那一份跑一次；上游自己的 fuzz（OSS-Fuzz）也在找同樣的東西；renderer 的 sandbox 關住剩下的 | 有新的功能（交錯、多個 slice 這類）沒有走到時加一個用到它的樣本 |
+| `media_platform` 相信系統的 AAC 解碼器的部分裡，開失敗時自己放掉記憶體、可以換 thread（`crates/media_platform/soundness.md` 的 A2、A3） | 系統的程式沒有原始碼，也沒有 AddressSanitizer 和 ThreadSanitizer 的標記 | 開失敗時不再碰它，猜錯只是漏一塊記憶體；換 thread 的測試跑過 8 條 | 系統換大版本時照 `soundness.md` 的「換了系統版本時」重看 |
+| macOS 26 以外的版本上有沒有同樣的 AAC 解碼器（`crates/media_platform/src/macos/library.rs` 的三個名字） | 只有一台 Mac，CI 沒有 macOS | 找不到時是播不了，不是當掉；在那個版本上跑 `cargo test -p media_platform` 就看得出來 | 有別的版本的 Mac 時跑一次 |
 | FFmpeg 有沒有我們還沒有的修正（每天的 CI 的 `ffmpeg-release`） | 只看出了的修正版：已經在 `release/9.1` 分支上、還沒出版的看不到，只在 `master` 上、還沒有拿進那個分支的也看不到（2026-12-24 看過一次，有 17 條在我們編進去的部分，幾條是越界和 use-after-free，都拿進 `machopo-v9.1-2` 了）；也不說那一版修的東西在不在我們編進去的部分；這個系列不再出修正版時沒有東西會說 | 失敗時印出兩版之間的 commit 的網址；新的系列每天都印在 log 裡 | 看到 FFmpeg 公布的漏洞碰到這四個解碼器、修正還沒出版時，照 fork 的 `README.machopo.md` 只拿那一個；fork 每次發 release 之前，看一遍 `master` 在那個系列之後改過這些檔案的 commit |
 | 網頁讀過緩衝區結尾時看不到別人的資料（`gl_angle` 的 `EGL_CONTEXT_OPENGL_ROBUST_ACCESS_EXT`），在每一種顯示卡上 | Linux 和 Windows 上是驅動守的，測試只看得到跑測試的那一個；CI 上是 lavapipe | `crates/gl_angle/soundness.md` 的 A10；`a_draw_beyond_the_buffers_end_sees_nothing_of_anothers`，在 AMD（Linux 的 Mesa、Windows）和 lavapipe 上過 | 換到沒試過的顯示卡時跑一次 `cargo test -p gl_angle` |
 | `gl_angle` 的 `dmabuf.rs`（Linux）：匯入之後毀掉 EGLImage；記號建好了、驅動卻不給檔案時在 CPU 上等；ANGLE 會認錯的 modifier（第 31 個位元是 1）不列出來 | 忘了毀掉只是多留著一塊顯示記憶體；這台的 RADV 和 lavapipe 都不會有後兩種 | 審查；給那種 modifier 時拒絕有單元測試 | 在 AMD Vega 上跑一次 `cargo test -p gl_angle` |
@@ -454,6 +456,11 @@
 ## 等價、不用處理的 mutation
 
 弄壞之後行為完全一樣，記在這裡免得重複追查。
+
+**系統的 AAC 解碼器回報的錯（`media_platform` 的 `macos/decoder.rs` 的 `send`）**
+
+- 不看 `ProduceOutputPackets` 的回傳值時看不出：出錯時它不寫 `status`，留著的 0 一樣當成壞封包，只是多重設一次，而它出錯時本來就會重設自己。
+- 要的 frame 數說少了也看不出：它不看，照那一種的長度給。
 
 **聲音的通道的 renderer 那一端說 Browser 可以附 handle（`protocol` 的 `audio.rs` 的 `config` 的 `peer_may_attach`）**
 

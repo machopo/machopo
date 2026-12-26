@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use media::{
-    AudioDecoder, AudioPacket, AudioTrack, DataSource, Demuxer, Error, Jumps, Packet, ReadError,
-    Sought, Tracks,
+    AudioCodec, AudioDecoder, AudioPacket, AudioTrack, DataSource, Demuxer, Error, Jumps, Packet,
+    ReadError, Sought, Tracks,
 };
 
 pub(crate) fn data(name: &str) -> Vec<u8> {
@@ -174,6 +174,16 @@ impl Decoded {
     }
 }
 
+/// How far a sample of AAC may be from what the same packets were decoded to before:
+/// some decoders round the last bit by where they happen to be in memory.
+const ROUNDED: f32 = 1e-5;
+
+/// Whether two sounds of AAC are the same, as far as its decoder is with itself.
+pub(crate) fn is_same_aac(one: &[f32], other: &[f32]) -> bool {
+    let mut both = one.iter().zip(other);
+    one.len() == other.len() && both.all(|(one, other)| (one - other).abs() <= ROUNDED)
+}
+
 /// All there is in `file`.
 pub(crate) fn decode(file: File) -> Result<Decoded, Error> {
     let mut demuxer = open_sound(Arc::new(file))?;
@@ -229,11 +239,16 @@ impl Seeking {
 
     pub(crate) fn of(file: Arc<File>) -> Self {
         let demuxer = open_sound(file).unwrap();
-        let decoder = media::audio_decoder(&demuxer.sound().config).unwrap();
+        let config = &demuxer.sound().config;
+        let decoder = media::audio_decoder(config).unwrap();
+        let apart = match config.codec {
+            AudioCodec::Aac => ROUNDED,
+            _ => 0.0,
+        };
         Self {
             demuxer,
             decoder,
-            apart: 0.0,
+            apart,
         }
     }
 

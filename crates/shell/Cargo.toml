@@ -96,6 +96,8 @@ libc.workspace = true
 # The renderer process's sandbox: its profile is text, and the tests name
 # the error a refusal is.
 [target.'cfg(target_os = "macos")'.dependencies]
+# The decoder of AAC that a renderer loads before it enters.
+media_platform.workspace = true
 sunaba.workspace = true
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent"] }
 

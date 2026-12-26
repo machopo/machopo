@@ -24,3 +24,7 @@ media_ffmpeg.workspace = true
 protocol.workspace = true
 symphonia.workspace = true
 tracing.workspace = true
+
+# The system's decoder of AAC.
+[target.'cfg(target_os = "macos")'.dependencies]
+media_platform.workspace = true

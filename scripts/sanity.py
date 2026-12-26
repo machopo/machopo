@@ -36,14 +36,16 @@ ROOT = Path(__file__).resolve().parent.parent
 # Where `#![allow(unsafe_code)]` may appear. The workspace denies
 # `unsafe_code`; only `bindings` (V8 FFI), `ipc` (shared memory mapped
 # into two processes, and the Windows FFI), `viz_platform` (platform
-# window compositing and display VSync FFI), `media_ffmpeg` (FFmpeg) and
-# `gl_angle` (ANGLE) opt back in, at their crate roots, plus their integration tests. The DOM's GC heap is elise's and the
-# process's sandbox sunaba's (crates.io releases), under their own rules.
+# window compositing and display VSync FFI), `media_ffmpeg` (FFmpeg),
+# `media_platform` (the system's decoders) and `gl_angle` (ANGLE) opt back in, at
+# their crate roots, plus their integration tests. The DOM's GC heap is elise's and
+# the process's sandbox sunaba's (crates.io releases), under their own rules.
 UNSAFE_ALLOWED = [
     "crates/bindings/src/lib.rs",
     "crates/ipc/src/lib.rs",
     "crates/viz_platform/src/lib.rs",
     "crates/media_ffmpeg/src/lib.rs",
+    "crates/media_platform/src/lib.rs",
     "crates/gl_angle/src/lib.rs",
     "crates/bindings/tests/",
     "crates/ipc/tests/",
@@ -55,8 +57,8 @@ ALLOW_UNSAFE = re.compile(r"#!?\[\s*(?:allow|expect)\s*\([^\]]*\bunsafe_code\b",
 
 
 def cmd_unsafe(args: argparse.Namespace) -> int:
-    """`unsafe` stays in `bindings`, `ipc`, `viz_platform`, `media_ffmpeg` and `gl_angle`: the workspace denies it, every
-    crate inherits the workspace lints, and only the allowed files opt out.
+    """`unsafe` stays in `bindings`, `ipc`, `viz_platform`, `media_ffmpeg`,
+    `media_platform` and `gl_angle`: the workspace denies it, every crate inherits the workspace lints, and only the allowed files opt out.
     The files that may allow `unsafe_code` are `UNSAFE_ALLOWED` in this
     script: those crates' roots and their integration tests."""
     problems = []
@@ -80,13 +82,13 @@ def cmd_unsafe(args: argparse.Namespace) -> int:
         for match in ALLOW_UNSAFE.finditer(text):
             if not any(rel == a or (a.endswith("/") and rel.startswith(a)) for a in UNSAFE_ALLOWED):
                 line = text.count("\n", 0, match.start()) + 1
-                problems.append(f"{rel}:{line}: allows unsafe_code outside bindings / ipc / viz_platform / media_ffmpeg / gl_angle")
+                problems.append(f"{rel}:{line}: allows unsafe_code outside bindings / ipc / viz_platform / media_ffmpeg / media_platform / gl_angle")
 
     for problem in problems:
         print(problem)
     if problems:
         return 1
-    print("unsafe is confined to bindings, ipc, viz_platform, media_ffmpeg and gl_angle")
+    print("unsafe is confined to bindings, ipc, viz_platform, media_ffmpeg, media_platform and gl_angle")
     return 0
 
 
@@ -117,6 +119,9 @@ UI_DEPENDENCIES = {"base", "gfx", "compositor_paint", "text", "taffy"}
 # `unsafe` is read without the rest of machopo. `windows` is for the device that it
 # has the GPU decode on, `libc` for what it tells the platform's `malloc`.
 MEDIA_FFMPEG_DEPENDENCIES = {"base", "libc", "windows"}
+# So does `media_platform`, with the system's decoders: what it depends on are the
+# system's interfaces.
+MEDIA_PLATFORM_DEPENDENCIES = {"libc", "objc2-audio-toolbox", "objc2-core-audio-types"}
 # `gl_angle` only draws, and nothing but ANGLE is behind its `unsafe`. These have the types
 # of a texture and an event of Metal's, or of Direct3D 11's, which others make and it hands
 # to ANGLE.
@@ -125,6 +130,7 @@ GL_ANGLE_DEPENDENCIES = {"objc2", "objc2-metal", "windows"}
 ONLY_DEPENDENCIES = {
     "ui": UI_DEPENDENCIES,
     "media_ffmpeg": MEDIA_FFMPEG_DEPENDENCIES,
+    "media_platform": MEDIA_PLATFORM_DEPENDENCIES,
     "gl_angle": GL_ANGLE_DEPENDENCIES,
 }
 # `viz_platform` isolates OS presentation and display VSync FFI behind
@@ -183,7 +189,8 @@ def cmd_deps(args: argparse.Namespace) -> int:
     The crates that pick an engine may depend on `dom_js`
     (`ENGINE_PICKERS` in this script). `ui` depends only on
     `UI_DEPENDENCIES`, `media_ffmpeg` on `MEDIA_FFMPEG_DEPENDENCIES`,
-    `gl_angle` on `GL_ANGLE_DEPENDENCIES`. `ipc`'s core names nothing that makes a system
+    `media_platform` on `MEDIA_PLATFORM_DEPENDENCIES`, `gl_angle` on
+    `GL_ANGLE_DEPENDENCIES`. `ipc`'s core names nothing that makes a system
     call or tells platforms apart (`IPC_CORE_FORBIDDEN`)."""
     problems = []
     for manifest in sorted((ROOT / "crates").glob("*/Cargo.toml")):
@@ -212,7 +219,7 @@ def cmd_deps(args: argparse.Namespace) -> int:
         print(problem)
     if problems:
         return 1
-    print("V8 is confined to bindings, dom_js and gc_bench; dom_js has one front end; ui, media_ffmpeg and gl_angle depend on no browser crate; ipc's core makes no system call")
+    print("V8 is confined to bindings, dom_js and gc_bench; dom_js has one front end; ui, media_ffmpeg, media_platform and gl_angle depend on no browser crate; ipc's core makes no system call")
     return 0
 
 
@@ -291,7 +298,7 @@ def cmd_spans(args: argparse.Namespace) -> int:
 RENDERER_SIDE = {
     "gfx", "text", "renderer", "compositor", "compositor_paint", "raster", "paint", "layout", "style_resolver", "style", "css",
     "html", "computed_style", "bindings",
-    "dom", "dom_api", "dom_api_macros", "dom_js", "media", "media_ffmpeg",
+    "dom", "dom_api", "dom_api_macros", "dom_js", "media", "media_ffmpeg", "media_platform",
     "webcrypto",
     "dom_wasm",
 }
@@ -418,6 +425,9 @@ STATICS_ALLOWED = {
         "a unit test's flag, set as its worker's engine goes (its module is the tests')",
     ("crates/bindings/src/unified_heap.rs", "RECEIVER_UNWRAPS"): "tests' counters (thread-local)",
     ("crates/media_ffmpeg/src/d3d12.rs", "WARP"): "the unit tests' turns with the CPU's device, which a process has one of",
+    ("crates/media_platform/src/macos/library.rs", "LIBRARY"):
+        "where the system's decoders of AAC are, looked up once: the same in every process, and each renderer process "
+        "looks before it is in its sandbox",
     ("crates/media_ffmpeg/src/libva.rs", "LIBVA"):
         "where the system's libva has its functions, looked up once: the same in every process, and only the GPU "
         "process looks",

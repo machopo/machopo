@@ -8,10 +8,10 @@ use std::time::Duration;
 
 use protocol::audio::MAX_CHANNELS;
 
+use crate::aac::AacForm;
 use crate::audio::{AudioCodec, AudioConfig, AudioPacket, AudioTrack};
 use crate::bytes::Bytes;
 use crate::demuxer::{Demuxer, Packet, Sought, Tracks};
-use crate::ffmpeg_audio_decoder::AacForm;
 use crate::mp3_frame::FrameHeader;
 use crate::mp4_box::BoxHeader;
 use crate::mp4_samples::Sample;

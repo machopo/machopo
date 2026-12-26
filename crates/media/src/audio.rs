@@ -3,6 +3,8 @@
 //! Its times are frames: a frame is a sample of every channel, counted from the
 //! start of the track, at its sample rate.
 
+use std::ops::Range;
+
 use crate::Error;
 
 /// How a track's sound is coded.
@@ -73,6 +75,20 @@ pub struct AudioPacket {
     /// the encoder needed: they aren't played.
     pub skip_start: u32,
     pub skip_end: u32,
+}
+
+impl AudioPacket {
+    /// Which are played of the `len` samples, of `channels` channels, that it was
+    /// decoded to.
+    pub(crate) fn played(&self, len: usize, channels: usize) -> Range<usize> {
+        let samples = |frames: u32| {
+            usize::try_from(frames)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(channels)
+        };
+        let end = len.saturating_sub(samples(self.skip_end));
+        samples(self.skip_start).min(end)..end
+    }
 }
 
 /// Decoded frames that follow each other.

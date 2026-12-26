@@ -1,8 +1,8 @@
 # RFC 0274：H.264 和 AAC 用系統的解碼器
 
 - 開始日期：2026-12-26
-- 狀態：👍 已接受：2026-12-26
-- 細節：`details.md`
+- 狀態：🚧 已排程：2026-12-27（已接受：2026-12-26）
+- 細節：`details.md`；進度：`progress.md`
 
 ## 摘要
 
@@ -60,7 +60,7 @@ RFC 0271 的下載檔可以直接用這一種，不用另外做一個開關。
 
 | | 用什麼 | 播得了 |
 | --- | --- | --- |
-| macOS | AudioToolbox 的 `AudioConverter` | LC、HE-AAC（兩版）、5.1 |
+| macOS | 系統的 `AudioCodecs.component`（AudioToolbox 的解碼器） | LC、HE-AAC（兩版）、5.1 |
 | Windows | Media Foundation 的 AAC 解碼器 | LC、HE-AAC（兩版）、5.1（Microsoft 的文件，還沒試） |
 | Linux | Symphonia 的 `aac` | LC 的單聲道和雙聲道；HE-AAC 看檔案怎麼寫，只有下半部的聲音或不收；5.1 不行 |
 
@@ -70,10 +70,7 @@ RFC 0271 的下載檔可以直接用這一種，不用另外做一個開關。
 
 **Symphonia 夠好**：和 FFmpeg 解同樣的 LC 檔案，差別比聲音小 130 dB 以上，聽不出來；速度也差不多，約是播放的 1,600 倍（`details.md` 的「Symphonia 和 FFmpeg 的 AAC」）。
 
-**AudioToolbox 在我們的 sandbox 裡**：直接用會失敗，renderer 和 GPU process 都是。兩個辦法都試過，都行，選了第一個（「已決定的事項」第 4 條；`details.md` 的「AudioToolbox 在 sandbox 裡」）：
-
-- 進 sandbox 之前先建一個再丟掉（一個 LC 的就夠用在每一種），每個 process 啟動時多約 5 ms。
-- sandbox 多放行兩樣：讀 `/System/Library/Components`，和找 `com.apple.audio.AudioComponentRegistrar`。
+**AudioToolbox 在我們的 sandbox 裡**：直接用會失敗，renderer 和 GPU process 都是。所以進 sandbox 之前只載入系統的解碼器，之後直接呼叫它，不經過 `AudioConverter`。什麼服務都不連，sandbox 的設定不變。試過的別的做法在 `details.md` 的「AudioToolbox 在 sandbox 裡」，為什麼不選在「已決定的事項」第 4 條。
 
 ### 安全
 
@@ -140,9 +137,12 @@ RFC 0258 當時不選「只用系統的硬體解碼，不要軟體」，理由�
    - 代價：Windows 和 Linux 的 `grempreg` 到做完那一段為止都還有完整的 H.264 和 AAC；RFC 0271 要等到三段都做完。
    - 同一天早先選的是「Linux 上顯示卡解不了 H.264 時先說播不了，Vulkan 解碼之後另外開一份 RFC」。改掉的理由：那是照 FFmpeg 只留解析想的，後來查到只留解析也有專利的疑慮；而且那樣的話，同一台 Fedora 上 Firefox 播得了、machopo 播不了。
 
-4. **系統的解碼器在 renderer 裡解 AAC，進 sandbox 之前先準備好**，三個平台同一種做法：macOS 先建一個 AudioToolbox 的解碼器再丟掉；Windows 先載入 Media Foundation 並開一次；Linux 選了系統的 FFmpeg 的話就先載入它，Symphonia 不用準備。
+4. **系統的解碼器在 renderer 裡解 AAC，進 sandbox 之前先準備好**，三個平台同一種做法：macOS 先載入系統的解碼器（下面）；Windows 先載入 Media Foundation 並開一次；Linux 選了系統的 FFmpeg 的話就先載入它，Symphonia 不用準備。
    - 為什麼：renderer 直接處理網頁的內容，sandbox 不該為了聲音放寬；三個平台只有一個步驟，各自實作。GPU process 在 Linux 上載入顯示卡解碼的驅動，本來就是這樣做的。
-   - 代價：每個 renderer 啟動都要付，沒有聲音的分頁也一樣，macOS 約 5 ms。「先建一個，之後就能用」沒有 Apple 的文件保證，所以要有一個在 sandbox 裡真的解 AAC 的測試。
+   - 代價：每個 renderer 啟動都要付，沒有聲音的分頁也一樣，macOS 約 0.8 ms。「先載入，之後就能用」沒有 Apple 的文件保證，所以要有一個在 sandbox 裡真的解 AAC 的測試。
+   - **macOS 上直接呼叫解碼器，不經過 `AudioConverter`**（2026-12-27）：進 sandbox 之前只載入系統的 `AudioCodecs.component`，之後用它自己的介面（`AudioCodec.h`）。sandbox 的設定不變，什麼服務都不連，也最快。代價是沒有找到別的瀏覽器這樣做，要給多大的空間、設定可不可信要自己守，函式的名字也可能跟著 macOS 改（`details.md` 的「先建的那一個會留下連線」）。
+   - 不選原本選的，先建一個 `AudioConverter` 再丟掉：它連上的三個系統服務進了 sandbox 還在，等於放寬了；選的時候不知道。
+   - 不選由 Browser 傳解碼器的名單給 `AudioConverter`：也不留連線，但是要兩個私有函式，sandbox 要多放行讀一個資料夾，啟動時要多傳一份資料。
    - 不選放寬 sandbox：沒有聲音時不用付代價，但是每個平台要放寬的不同，等於維護三份例外。Firefox 放行同一個服務，但它是在專門解碼的 process 裡；Safari 處理網頁的 process 明確擋掉它。
    - 不選 GPU process（Chrome 的 xHE-AAC）：要多一組 IPC；Symphonia 沒有理由搬過去，聲音就有兩條路；解碼器當掉時所有分頁都要重畫。
    - 不選專門解碼的 process（Firefox、Ladybird）：只看架構的話最乾淨，但是三個平台都要多做一種 process 的啟動、sandbox 和重開，RFC 0265 也因此沒有選。解碼器都在同一個介面後面，之後要搬不會擋住。Windows 的在 renderer 的 sandbox 裡用不了，或 Linux 上每個 renderer 載入系統的 FFmpeg 太貴時，再重新考慮。

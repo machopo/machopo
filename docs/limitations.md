@@ -246,6 +246,10 @@
 ## 影音
 
 - `<audio>` 只播 MP3、WAV、FLAC、Ogg（裡面是 Vorbis、Opus 或 FLAC）、MP4（裡面是 AAC、MP3、Opus 或 FLAC）、WebM（裡面是 Opus 或 Vorbis）和 AAC（ADTS，`.aac`），其他的檔案當成載入失敗（`MEDIA_ERR_SRC_NOT_SUPPORTED`）。
+- macOS 上的 AAC 由系統的解碼器解，和其他平台不一樣的：
+  - 播不了 Main、SSR、LTP，一個封包 960 個 frame 的，和 7,350 Hz 的。網路上的 AAC 幾乎都是 LC 和 HE-AAC，不受影響。
+  - 3 個和 5 個聲道的 HE-AAC 只有下半部的頻率，聲音比較悶。
+  - 系統沒有 `library.rs` 裡那三個名字的解碼器時，AAC 都播不了。只在 macOS 26 上試過。
 - 沒有字幕，只有字幕的軌（`<track>`、`textTracks`、`addTextTrack()`、軌的模式和事件，`default` 的會自己選）：
   - 讀不了 WebVTT：要用到 `<track>` 的檔案時不發請求，直接是 `error` 事件和 `readyState` 3。`cues`、`activeCues` 一直是空的，`cuechange` 不會發。
   - 沒有 `VTTCue`、`TextTrackCue`、`VTTRegion`、`addCue()`、`removeCue()`：播放器靠它們判斷瀏覽器能不能顯示字幕，沒有時字幕關掉、影片照播（hls.js、Shaka Player）。CSS 沒有 `::cue`。

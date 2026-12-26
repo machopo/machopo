@@ -20,40 +20,91 @@ const PS: u32 = 29;
 /// The highest rate that is doubled to.
 const MOST_DOUBLED: u32 = 48_000;
 
+/// What a packet of AAC is decoded to. Its header may say of it only what a
+/// decoder of the first kind of AAC makes of it, at half the rate or in one
+/// channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AacForm {
+    pub(crate) sample_rate: u32,
+    pub(crate) channels: u8,
+    /// How many frames.
+    pub(crate) frames: u32,
+}
+
+/// What a config says.
+#[cfg_attr(
+    not(target_os = "macos"),
+    expect(
+        dead_code,
+        reason = "FFmpeg reads the config itself, so only macOS asks all of it"
+    )
+)]
+pub(crate) struct SpecificConfig {
+    /// Main, low complexity, scalable sample rate or long-term prediction: 1 to 4.
+    pub(crate) kind: u32,
+    /// The sample rate of the lower half.
+    pub(crate) lower: u32,
+    /// That of all of it, if it says that there is more.
+    pub(crate) whole: Option<u32>,
+    pub(crate) has_ps: bool,
+    /// By its number, 1 to 7.
+    pub(crate) arrangement: u8,
+    /// How many there are without PS.
+    pub(crate) channels: u8,
+    /// Its frames are of 960 samples, not of 1,024.
+    pub(crate) has_short_frames: bool,
+}
+
+impl SpecificConfig {
+    /// None if it is of a kind that nobody has.
+    pub(crate) fn parse(config: &[u8]) -> Option<Self> {
+        let mut bits = BitReader::new(config);
+        let mut kind = bits.bits(5)?;
+        let lower = rate(&mut bits)?;
+        let arrangement = bits.bits(4)?;
+        let mut has_ps = kind == PS;
+        let mut whole = None;
+        if matches!(kind, SBR | PS) {
+            whole = Some(rate(&mut bits)?);
+            kind = bits.bits(5)?;
+        }
+        if !matches!(kind, 1..=4) {
+            return None;
+        }
+        let has_short_frames = bits.flag().unwrap_or(false);
+        if whole.is_none()
+            && let Some((rate, is_ps)) = said_after(&mut bits)
+        {
+            (whole, has_ps) = (Some(rate), is_ps);
+        }
+        let index = usize::try_from(arrangement).ok()?.checked_sub(1)?;
+        Some(Self {
+            kind,
+            lower,
+            whole,
+            has_ps,
+            arrangement: u8::try_from(arrangement).ok()?,
+            channels: *CHANNELS.get(index)?,
+            has_short_frames,
+        })
+    }
+}
+
 /// The sample rate and the channels of what sound with this `config` is decoded
 /// to; none if it is of a kind that nobody has. A `config` may be only of the lower
 /// half, with nothing that says so but the type that the page has for it:
 /// `has_sbr`.
 pub(crate) fn form(config: &[u8], has_sbr: bool) -> Option<(u32, u8)> {
-    let mut bits = BitReader::new(config);
-    let mut kind = bits.bits(5)?;
-    let lower = rate(&mut bits)?;
-    let arrangement = bits.bits(4)?;
-    let mut has_ps = kind == PS;
-    let mut whole = None;
-    if matches!(kind, SBR | PS) {
-        whole = Some(rate(&mut bits)?);
-        kind = bits.bits(5)?;
-    }
-    // Main, low complexity, scalable sample rate and long-term prediction.
-    if !matches!(kind, 1..=4) {
-        return None;
-    }
-    if whole.is_none()
-        && let Some((rate, is_ps)) = said_after(&mut bits)
-    {
-        (whole, has_ps) = (Some(rate), is_ps);
-    }
-    let rate = match whole {
+    let config = SpecificConfig::parse(config)?;
+    let rate = match config.whole {
         Some(rate) => rate,
-        None if has_sbr => lower.saturating_mul(2).min(MOST_DOUBLED),
-        None => lower,
+        None if has_sbr => config.lower.saturating_mul(2).min(MOST_DOUBLED),
+        None => config.lower,
     };
-    let index = usize::try_from(arrangement).ok()?.checked_sub(1)?;
-    let channels = match CHANNELS.get(index)? {
+    let channels = match config.channels {
         // If they aren't made from it after all, both are that one.
-        1 if has_ps || has_sbr => 2,
-        channels => *channels,
+        1 if config.has_ps || has_sbr => 2,
+        channels => channels,
     };
     (rate != 0).then_some((rate, channels))
 }
@@ -68,8 +119,7 @@ fn rate(bits: &mut BitReader<'_>) -> Option<u32> {
 /// The rate with the upper half, and whether there are two channels made from one,
 /// where that is said so that who doesn't know of it reads over it.
 fn said_after(bits: &mut BitReader<'_>) -> Option<(u32, bool)> {
-    // How long a frame is, and whether it goes by another codec's.
-    bits.flag()?;
+    // Whether it goes by another codec's.
     if bits.flag()? {
         bits.bits(14)?;
     }
@@ -83,14 +133,13 @@ fn said_after(bits: &mut BitReader<'_>) -> Option<(u32, bool)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::Path;
 
-    use super::form;
-    use crate::ffmpeg_audio_decoder::AacForm;
+    use super::{AacForm, form};
 
     /// The bits of `text`, and 0s until a byte is full.
-    fn config(text: &str) -> Vec<u8> {
+    pub(crate) fn config(text: &str) -> Vec<u8> {
         let bits: Vec<u8> = text.bytes().filter(|bit| *bit != b' ').collect();
         let byte = |bits: &[u8]| {
             let bit = |(at, bit): (usize, &u8)| u8::from(*bit == b'1') << (7 - at);

@@ -1,0 +1,16 @@
+//! `media_platform`'s integration tests, one binary, as every crate's: a new
+//! test file joins it (a module here) instead of being a binary of its own.
+
+#![cfg(target_os = "macos")]
+#![allow(
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    reason = "tests"
+)]
+
+mod bad_data;
+mod channels;
+mod clip;
+mod decode;
