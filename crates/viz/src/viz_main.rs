@@ -41,7 +41,9 @@ use serde::Serialize;
 
 use crate::gpu_watchdog::{GpuWatchdog, Watchdog, WatchedThread};
 use crate::thread::{FrameSinkManagerClient, VizThreadsWatched};
-use crate::video_decoders::{ClientVideoDecoders, PastRoom, PictureDecoderFactory, VideoDecoders};
+use crate::video_decoders::{
+    AllVideoDecoders, ClientVideoDecoders, PastRoom, PictureDecoderFactories,
+};
 #[cfg(target_os = "linux")]
 use crate::webgl::WebGl;
 use crate::{GpuSharedImages, SoftwareVSyncSource, VSyncSource, VSyncTick, WgpuRenderer};
@@ -106,9 +108,9 @@ pub enum GpuExit {
 /// says Viz starts with, then each message to Viz, and the renderers'
 /// channels.
 struct GpuChannel<P: Platform> {
-    /// What decodes the renderers' videos on the GPU: none if nothing does
-    /// here, or once the browser says that nothing is to.
-    video_decoders: Option<Arc<VideoDecoders>>,
+    /// What decodes the renderers' videos: not by the hardware once the browser
+    /// says that nothing is to be.
+    video_decoders: AllVideoDecoders,
     /// Where the first message goes, kept after it came: let go of as the
     /// channel is over, it tells whoever waits there that the browser has
     /// gone.
@@ -176,8 +178,8 @@ impl<P: Platform> Handler<P> for GpuChannel<P> {
                 let init = self.init.as_ref().ok_or(BadMessage::Rejected)?;
                 let first = message.decode::<GpuInit>()?;
                 if !first.preferences.decodes_videos {
-                    tracing::debug!("no videos are decoded here, as the browser says");
-                    self.video_decoders = None;
+                    tracing::debug!("the GPU decodes no videos, as the browser says");
+                    self.video_decoders.hardware = None;
                 }
                 if init.send(first).is_err() {
                     tracing::debug!("the GPU process ended before Viz started");
@@ -481,9 +483,9 @@ pub struct BesideViz {
     pub vsync: Option<Sender<VSyncTick>>,
     /// The window's buffers that the browser gives back.
     pub released: Option<OnBufferReleased>,
-    /// What the renderers have decoded here, unless the first message says that
-    /// nothing is to be.
-    pub video_decoders: Option<Arc<VideoDecoders>>,
+    /// What decodes the renderers' videos here: not by the hardware if the first
+    /// message says that nothing is to be.
+    pub video_decoders: AllVideoDecoders,
 }
 
 /// Serves the GPU process's end of its channel to the browser (`link`'s,
@@ -822,8 +824,8 @@ fn viz_over_or_browser_gone<T>(viz: JoinHandle<()>, browser: &Receiver<T>) -> Ov
 /// process's end of the channel to its browser
 /// (`ipc::platform::inherited`), Viz's threads watched as `watchdog`
 /// says, the sandbox entered as `sandbox` says. What `picture_decoders`
-/// makes, if anything, decodes the renderers' videos, unless the browser says
-/// that nothing is to. Returns on the thread it
+/// make, if anything, decodes the renderers' videos: not the hardware if the
+/// browser says that it isn't to. Returns on the thread it
 /// was called on, once Viz's threads are over, or its browser has gone,
 /// whichever is first, and the IO thread is over. Viz isn't waited for
 /// once the browser has gone: nothing it draws is seen, and it may be
@@ -835,7 +837,7 @@ pub fn run_gpu_process(
     channel: Channel,
     watchdog: Watchdog,
     sandbox: GpuSandbox,
-    picture_decoders: Option<Box<dyn PictureDecoderFactory>>,
+    picture_decoders: PictureDecoderFactories,
 ) -> GpuExit {
     let (link, endpoint) = endpoint::endpoint(channel, gpu_channel::config(false));
     let Some((io, io_handle)) = IoLoop::new() else {
@@ -858,16 +860,14 @@ pub fn run_gpu_process(
     let released = None;
     // What the decoders leave is on the device that Viz draws with.
     let images = GpuSharedImages::new();
-    let all_video_decoders = picture_decoders.map(|factory| {
-        let to_browser = link.clone();
-        VideoDecoders::new(Arc::clone(&images), factory, move |decodes| {
-            send_on(
-                &to_browser,
-                to_browser::HOST,
-                &VizHostMsg::DecodesVideos(decodes),
-                "whether videos are decoded after the channel",
-            );
-        })
+    let to_browser = link.clone();
+    let all_video_decoders = AllVideoDecoders::new(&images, picture_decoders, move |decodes| {
+        send_on(
+            &to_browser,
+            to_browser::HOST,
+            &VizHostMsg::DecodesVideos(decodes),
+            "whether videos are decoded after the channel",
+        );
     });
     let renderer_channels = serve_gpu_channel(
         &io_handle,
@@ -947,7 +947,10 @@ pub fn run_gpu_process(
             // The IO thread heeded them, too, before it read any renderer's channel.
             preferences,
         }) => {
-            let video_decoders = all_video_decoders.filter(|_| preferences.decodes_videos);
+            // The others have no driver.
+            let video_decoders = all_video_decoders
+                .hardware
+                .filter(|_| preferences.decodes_videos);
             #[cfg(target_os = "linux")]
             let webgl = Arc::clone(&webgl);
             type Make = Box<dyn FnOnce() -> Result<WgpuRenderer, String> + Send>;
@@ -1092,7 +1095,8 @@ mod tests {
     use ipc::local::{self, Local};
     use protocol::frame_sink_channel::TO_RENDERER_QUEUE_LIMIT;
     use protocol::video_decoder::{
-        FromVideoDecoder, VideoCodec, VideoDecoderClientMsg, VideoDecoderConfig, VideoDecoderMsg,
+        DecodedBy, FromVideoDecoder, VideoCodec, VideoDecoderClientMsg, VideoDecoderConfig,
+        VideoDecoderMsg,
     };
     use protocol::viz::{
         BeginFrameArgs, CompositorFrame, CompositorFrameSinkClientMsg, CompositorFrameSinkMsg,
@@ -1664,20 +1668,29 @@ mod tests {
 
     /// The decoders of a process whose Viz draws on a device, for as long as
     /// what comes with them is kept, and other tests kept from it.
-    fn video_decoders() -> (Arc<VideoDecoders>, impl Sized) {
+    fn video_decoders() -> (AllVideoDecoders, impl Sized) {
         let alone = drawing_tests::gpu();
         let images = GpuSharedImages::new();
         let size = gfx::Size::new(4, 4);
         let renderer = WgpuRenderer::offscreen(size, Arc::clone(&images)).unwrap();
-        let decoders = VideoDecoders::new(images, Box::new(NoDriver), |_| {});
+        let factories = PictureDecoderFactories {
+            hardware: Some(Box::new(NoDriver)),
+            software: Some(Box::new(NoDriver)),
+        };
+        let decoders = AllVideoDecoders::new(&images, factories, |_| {});
         (decoders, (renderer, alone))
     }
 
     /// Has a renderer's decoder made, for pictures of `height` pixels.
     fn create_decoder(renderer: &Link<Local>, decoder: u64, height: u32) {
+        create_decoder_by(DecodedBy::Hardware, renderer, decoder, height);
+    }
+
+    fn create_decoder_by(by: DecodedBy, renderer: &Link<Local>, decoder: u64, height: u32) {
         let msg = ToVideoDecoder {
             decoder: VideoDecoderId(decoder),
             msg: VideoDecoderMsg::Create(VideoDecoderConfig {
+                by,
                 codec: VideoCodec::H264,
                 extra_data: Default::default(),
                 size: gfx::Size::new(640, height),
@@ -1702,10 +1715,11 @@ mod tests {
     fn a_renderers_decoders_are_its_channels() {
         let (decoders, _device) = video_decoders();
         let gpu = Gpu::serving(BesideViz {
-            video_decoders: Some(Arc::clone(&decoders)),
+            video_decoders: decoders.clone(),
             ..BesideViz::default()
         });
         // Whoever has a decoder has the process's, as its thread does.
+        let decoders = decoders.hardware.unwrap();
         let none_is_left = || {
             let deadline = Instant::now() + TIMEOUT;
             while Arc::strong_count(&decoders) > 2 {
@@ -1715,7 +1729,7 @@ mod tests {
         };
         let (renderer, heard) = gpu.renderer(PROCESS, true, None);
         // Too small a picture for a GPU, then one that is not.
-        create_decoder(&renderer, 1, 240);
+        create_decoder(&renderer, 1, 48);
         assert_eq!(next(&heard), lost(1));
         create_decoder(&renderer, 2, 360);
         renderer.close();
@@ -1746,19 +1760,18 @@ mod tests {
     }
 
     /// No video is decoded in a GPU process that the browser says is not to,
-    /// nor where there is nothing to decode by.
+    /// nor where there is nothing to decode by. What needs none of the GPU's hardware is.
     #[test]
     fn the_browser_says_whether_videos_are_decoded() {
         let (decoders, _device) = video_decoders();
-        for (video_decoders, decodes_videos) in [
-            (Some(&decoders), true),
-            (Some(&decoders), false),
-            (None, true),
-        ] {
+        let none = AllVideoDecoders::default();
+        for (video_decoders, decodes_videos) in
+            [(&decoders, true), (&decoders, false), (&none, true)]
+        {
             let (init, _first) = unbounded();
             let gpu = Gpu::serving(BesideViz {
                 init: Some(init),
-                video_decoders: video_decoders.cloned(),
+                video_decoders: video_decoders.clone(),
                 ..BesideViz::default()
             });
             // The first message comes before any renderer's channel.
@@ -1768,11 +1781,18 @@ mod tests {
             let (renderer, heard) = gpu.renderer(PROCESS, true, None);
             create_decoder(&renderer, 1, 360);
             // The next is lost wherever it is.
-            create_decoder(&renderer, 2, 240);
-            if video_decoders.is_none() || !decodes_videos {
+            create_decoder(&renderer, 2, 48);
+            create_decoder_by(DecodedBy::Software, &renderer, 3, 48);
+            create_decoder(&renderer, 4, 48);
+            let is_none = video_decoders.hardware.is_none();
+            if is_none || !decodes_videos {
                 assert_eq!(next(&heard), lost(1));
             }
             assert_eq!(next(&heard), lost(2));
+            if is_none {
+                assert_eq!(next(&heard), lost(3));
+            }
+            assert_eq!(next(&heard), lost(4));
         }
     }
 

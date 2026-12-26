@@ -27,8 +27,9 @@ use protocol::renderer::{
     RendererMsg, Routed, TextInputState,
 };
 use protocol::video_decoder::{
-    DecodedPictureInfo, FromVideoDecoder, MAX_EXTRA_DATA_BYTES, MAX_PACKET_BYTES, PictureSamples,
-    ToVideoDecoder, VideoCodec, VideoDecoderClientMsg, VideoDecoderConfig, VideoDecoderMsg,
+    DecodedBy, DecodedPictureInfo, FromVideoDecoder, MAX_EXTRA_DATA_BYTES, MAX_PACKET_BYTES,
+    PictureSamples, ToVideoDecoder, VideoCodec, VideoDecoderClientMsg, VideoDecoderConfig,
+    VideoDecoderMsg,
 };
 use protocol::viz::{
     AggregatedHitTestRegion, AggregatedHitTestRegions, BeginFrameArgs,
@@ -114,14 +115,15 @@ fn what_a_videos_decoder_is_sent_and_says_round_trips() {
         data: BoundedBigBuffer::try_copy_from_slice(data).unwrap(),
     };
     let at = std::time::Duration::from_micros(41_708);
-    let config = |codec, extra_data: &[u8]| VideoDecoderConfig {
+    let config = |by, codec, extra_data: &[u8]| VideoDecoderConfig {
+        by,
         codec,
         extra_data: BoundedBigBuffer::try_copy_from_slice(extra_data).unwrap(),
         size,
     };
     for msg in [
-        VideoDecoderMsg::Create(config(VideoCodec::H264, &[1, 0x64])),
-        VideoDecoderMsg::Create(config(VideoCodec::Vp9, &[])),
+        VideoDecoderMsg::Create(config(DecodedBy::Software, VideoCodec::H264, &[1, 0x64])),
+        VideoDecoderMsg::Create(config(DecodedBy::Hardware, VideoCodec::Vp9, &[])),
         packet(Some(at), &[0, 0, 0, 1, 0x65]),
         packet(None, &[]),
         VideoDecoderMsg::Finish,
@@ -170,7 +172,8 @@ fn what_a_videos_decoder_is_sent_and_says_round_trips() {
     #[derive(Serialize)]
     enum Unchecked {
         Create {
-            /// Which one, of those that there are.
+            /// Which ones, of those that there are.
+            by: u32,
             codec: u32,
             extra_data: BigBuffer,
             size: gfx::Size,
@@ -184,16 +187,18 @@ fn what_a_videos_decoder_is_sent_and_says_round_trips() {
         let wire = encode(&(decoder, msg));
         decode::<ToVideoDecoder>(&wire).is_ok()
     };
-    let create = |codec, len| Unchecked::Create {
+    let create = |by, codec, len| Unchecked::Create {
+        by,
         codec,
         extra_data: vec![0; len].into(),
         size,
     };
-    for (codec, is_taken) in [(0, true), (1, true), (2, false)] {
-        assert_eq!(taken(&create(codec, 0)), is_taken, "{codec}");
+    for (which, is_taken) in [(0, true), (1, true), (2, false)] {
+        assert_eq!(taken(&create(which, 0, 0)), is_taken, "{which}");
+        assert_eq!(taken(&create(0, which, 0)), is_taken, "{which}");
     }
     for (extra, is_taken) in [(0, true), (1, false)] {
-        assert_eq!(taken(&create(0, MAX_EXTRA_DATA_BYTES + extra)), is_taken);
+        assert_eq!(taken(&create(0, 0, MAX_EXTRA_DATA_BYTES + extra)), is_taken);
         let data = vec![0; MAX_PACKET_BYTES + extra].into();
         assert_eq!(taken(&Unchecked::Decode { time: None, data }), is_taken);
     }

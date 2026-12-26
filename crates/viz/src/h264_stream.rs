@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use media_base::h264::{ParameterSets, Sps, length_bytes};
-use protocol::video_decoder::is_for_gpu;
+use protocol::video_decoder::{DecodedBy, VideoCodec};
 
 use gfx::Size;
 
@@ -13,6 +13,7 @@ use crate::video_decoders::CantDecode;
 
 /// A stream, up to the packet that is next.
 pub(crate) struct H264Stream {
+    by: DecodedBy,
     /// How many bytes each unit's length has.
     length_bytes: usize,
     /// What the last sets of parameters say. None if there were none yet.
@@ -46,8 +47,8 @@ pub(crate) enum Step {
     },
 }
 
-/// What all of `sets` say, if a GPU is to decode that. None if there are none.
-fn read(sets: &ParameterSets<'_>) -> Result<Option<Sps>, CantDecode> {
+/// What all of `sets` say, if that is to be decoded `by` it. None if there are none.
+fn read(sets: &ParameterSets<'_>, by: DecodedBy) -> Result<Option<Sps>, CantDecode> {
     let mut said = None;
     for set in &sets.sps {
         let sps = Sps::read(set).ok_or("a set of parameters that can't be read")?;
@@ -62,24 +63,27 @@ fn read(sets: &ParameterSets<'_>) -> Result<Option<Sps>, CantDecode> {
     if !sps.is_8_bit_420 {
         return Err("samples that aren't 4:2:0 of 8 bits".into());
     }
-    if sps.has_fields {
+    // What the hardware makes of them wasn't tried.
+    if sps.has_fields && by == DecodedBy::Hardware {
         return Err("pictures that may be of two fields".into());
     }
     let visible_size = Size::new(sps.visible_rect.width, sps.visible_rect.height);
-    if !is_for_gpu(sps.coded_size) || !is_for_gpu(visible_size) {
+    let is_for_it = |size| by.is_for(VideoCodec::H264, size);
+    if !is_for_it(sps.coded_size) || !is_for_it(visible_size) {
         return Err("its pictures are too small, or too large".into());
     }
     Ok(Some(sps))
 }
 
 impl H264Stream {
-    /// One whose file has `record`, MP4's `avcC`.
-    pub(crate) fn new(record: &[u8]) -> Result<Self, CantDecode> {
+    /// One whose file has `record`, MP4's `avcC`, and that is decoded `by` it.
+    pub(crate) fn new(record: &[u8], by: DecodedBy) -> Result<Self, CantDecode> {
         let sets = ParameterSets::of_record(record).ok_or("a record that can't be read")?;
         let length_bytes = length_bytes(record);
         Ok(Self {
+            by,
             length_bytes,
-            sps: read(&sets)?,
+            sps: read(&sets, by)?,
             // As it was read, and nothing else that it may have.
             record: sets.to_record(length_bytes),
             start: Start::Next,
@@ -97,7 +101,7 @@ impl H264Stream {
             return Ok(Step::Skip);
         }
         let sets = ParameterSets::of_packet(packet, self.length_bytes);
-        if let Some(sps) = read(&sets)? {
+        if let Some(sps) = read(&sets, self.by)? {
             // What a decoder is made for. It takes the rest from the packet by itself.
             let made_for = |sps: Sps| (sps.coded_size, sps.is_full_range);
             if self.sps.map(made_for) != Some(made_for(sps)) {
@@ -143,6 +147,8 @@ impl H264Stream {
 
 #[cfg(test)]
 mod tests {
+    use protocol::video_decoder::DecodedBy::{Hardware, Software};
+
     use super::*;
     use crate::test_decoder::{Track, full_range, grays, moving};
 
@@ -152,7 +158,7 @@ mod tests {
     }
 
     fn stream(track: &Track) -> H264Stream {
-        H264Stream::new(track.extra_data).unwrap()
+        H264Stream::new(track.extra_data, Hardware).unwrap()
     }
 
     /// What of packets that are shown at `times` is decoded, by their places.
@@ -231,23 +237,24 @@ mod tests {
         let mut empty = track.extra_data[..5].to_vec();
         empty.extend([0xe0, 0]);
         let joined = Track::joined(&[moving()]);
-        let mut stream = H264Stream::new(&empty).unwrap();
+        let mut stream = H264Stream::new(&empty, Hardware).unwrap();
         let Step::Decode { record, .. } = stream.next(joined.packets[0], at(0)).unwrap() else {
             panic!("skipped");
         };
         let sets = ParameterSets::of_record(track.extra_data);
         assert_eq!(ParameterSets::of_record(&record.unwrap()), sets);
         // Without any there is nothing to go by.
-        let mut stream = H264Stream::new(&empty).unwrap();
+        let mut stream = H264Stream::new(&empty, Hardware).unwrap();
         assert!(stream.next(track.packets[0], at(0)).is_err());
     }
 
     #[test]
     fn what_no_gpu_is_to_decode_is_an_error() {
-        let error = |record: &[u8]| {
-            let made = H264Stream::new(record).err();
+        let error_of = |record: &[u8], by| {
+            let made = H264Stream::new(record, by).err();
             made.map(|error| error.to_string())
         };
+        let error = |record: &[u8]| error_of(record, Hardware);
         macro_rules! record {
             ($name:literal) => {{
                 let file = include_bytes!(concat!(
@@ -261,10 +268,13 @@ mod tests {
         assert_eq!(error(record!("h264_large")), None);
         let expected = Some("samples that aren't 4:2:0 of 8 bits".to_owned());
         assert_eq!(error(record!("h264_10bit")), expected);
+        assert_eq!(error_of(record!("h264_10bit"), Software), expected);
         let expected = Some("pictures that may be of two fields".to_owned());
         assert_eq!(error(record!("h264_interlaced")), expected);
+        assert_eq!(error_of(record!("h264_interlaced"), Software), None);
         let expected = Some("its pictures are too small, or too large".to_owned());
-        assert_eq!(error(record!("h264_colors")), expected);
+        assert_eq!(error(record!("h264_cropped")), expected);
+        assert_eq!(error_of(record!("h264_cropped"), Software), None);
         let expected = Some("a record that can't be read".to_owned());
         assert_eq!(error(&[]), expected);
 
@@ -326,17 +336,24 @@ mod tests {
     /// of the GPU's memory.
     #[test]
     fn both_sizes_are_to_be_for_a_gpu() {
+        // Where this program has a decoder of its own for those.
+        let small = !cfg!(target_os = "macos");
         for (coded, cropped, is) in [
             ((640, 368), (0, 8), true),
-            ((640, 368), (0, 10), false),
-            ((640, 352), (0, 0), false),
+            ((640, 368), (0, 10), !small),
+            ((640, 352), (0, 0), !small),
+            ((640, 80), (0, 18), false),
+            ((640, 48), (0, 0), false),
             ((8192, 368), (0, 0), true),
             ((8208, 368), (0, 0), false),
             ((8208, 368), (16, 0), false),
             ((640, 8208), (0, 16), false),
         ] {
-            let made = H264Stream::new(&record(coded, cropped, false));
+            let made = H264Stream::new(&record(coded, cropped, false), Hardware);
             assert_eq!(made.is_ok(), is, "{coded:?} without {cropped:?}");
+            let made = H264Stream::new(&record(coded, cropped, false), Software);
+            let is_drawn = coded.0 <= 8192 && coded.1 <= 8192;
+            assert_eq!(made.is_ok(), is_drawn, "{coded:?} without {cropped:?}");
         }
     }
 
@@ -351,7 +368,7 @@ mod tests {
             (record((656, 368), (0, 8), false), true),
             (record((640, 384), (0, 24), false), true),
         ] {
-            let mut stream = H264Stream::new(&first).unwrap();
+            let mut stream = H264Stream::new(&first, Hardware).unwrap();
             stream.next(&[], at(0)).unwrap();
             let sets = ParameterSets::of_record(&then).unwrap();
             let mut packet = Vec::new();
@@ -380,5 +397,23 @@ mod tests {
         let sets = ParameterSets::of_record(full_range.extra_data).unwrap();
         let packet = after_its_length(sets.sps[0]);
         assert!(stream.next(&packet, at(1)).is_err());
+    }
+
+    /// As the record may.
+    #[test]
+    fn a_packet_may_say_what_only_the_systems_software_is_to_decode() {
+        let first = record((640, 368), (0, 8), false);
+        let small = record((32, 32), (0, 0), false);
+        let sets = ParameterSets::of_record(&small).unwrap();
+        let mut packet = Vec::new();
+        for unit in [sets.sps[0], sets.pps[0]] {
+            packet.extend((unit.len() as u32).to_be_bytes());
+            packet.extend(unit);
+        }
+        for (by, is_taken) in [(Hardware, false), (Software, true)] {
+            let mut stream = H264Stream::new(&first, by).unwrap();
+            stream.next(&[], at(0)).unwrap();
+            assert_eq!(stream.next(&packet, at(1)).is_ok(), is_taken, "{by:?}");
+        }
     }
 }

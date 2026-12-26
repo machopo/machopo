@@ -547,12 +547,25 @@ fn grays_on(page: &'static str) -> net::test_server::TestServer {
 /// paused, and it goes on from there to its end.
 #[test]
 fn a_video_outlives_the_gpu_process_that_decodes_it() {
+    outlives("viz that sees white", Some(true));
+}
+
+/// Where the hardware doesn't, the system's software does, in the same place. The
+/// browser hears nothing of it: no driver has a part in it.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_video_outlives_the_gpu_process_whose_software_decodes_it() {
+    outlives("viz whose software sees white", None);
+}
+
+/// What the browser hears first of what `role` decodes is `said`.
+fn outlives(role: &'static str, said: Option<bool>) {
     const WHITE: [u8; 3] = [255; 3];
     let server = grays();
-    let mut drawn = Drawn::new("viz that sees white");
+    let mut drawn = Drawn::new(role);
     drawn.tab.navigate(server.url("/"));
     drawn.until("the GPU process decodes it", |_, pixel| pixel == WHITE);
-    assert_eq!(drawn.decodes.first(), Some(&true));
+    assert_eq!(drawn.decodes.first().copied(), said);
     drawn.until("it waits", |title, pixel| {
         assert_eq!(pixel, WHITE);
         title.parse::<f64>().is_ok()
@@ -635,6 +648,10 @@ fn a_video_looks_the_same_whichever_process_decodes_it() {
             drawn.until("half of them", |title, _| count(title) == 4);
             match (role, path) {
                 ("viz", _) => assert!(drawn.decodes.is_empty(), "{path}"),
+                ("viz with the system's software", _) => {
+                    assert!(drawn.decodes.is_empty(), "{path}");
+                    drawn.gpu_process_crashes();
+                }
                 // Asked once, and not again for the other places.
                 ("viz that decodes H.264", "/vp9") => {
                     assert_eq!(drawn.decodes, [true, false]);
@@ -652,7 +669,11 @@ fn a_video_looks_the_same_whichever_process_decodes_it() {
         let by_the_renderer = seen("viz");
         let different: BTreeSet<_> = by_the_renderer.split(',').collect();
         assert_eq!(different.len(), 8, "{path}: {by_the_renderer}");
-        for role in ["viz that decodes", "viz that decodes H.264"] {
+        let mut roles = vec!["viz that decodes", "viz that decodes H.264"];
+        if cfg!(target_os = "macos") {
+            roles.push("viz with the system's software");
+        }
+        for role in roles {
             assert_eq!(seen(role), by_the_renderer, "{path}, {role}");
         }
     }

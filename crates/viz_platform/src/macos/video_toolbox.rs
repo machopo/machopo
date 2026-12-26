@@ -18,6 +18,7 @@ use objc2_core_foundation::{
 use objc2_core_media::{
     CMBlockBuffer, CMFormatDescription, CMSampleBuffer, CMTime, CMVideoCodecType,
     CMVideoFormatDescriptionCreate, kCMBlockBufferAssureMemoryNowFlag,
+    kCMFormatDescriptionExtension_FullRangeVideo,
     kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms, kCMVideoCodecType_H264,
     kCMVideoCodecType_VP9,
 };
@@ -29,6 +30,7 @@ use objc2_core_video::{
 use objc2_video_toolbox::{
     VTDecodeFrameFlags, VTDecodeInfoFlags, VTDecompressionSession,
     VTRegisterSupplementalVideoDecoderIfAvailable,
+    kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
     kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder,
 };
 
@@ -115,9 +117,20 @@ impl VideoFormat<'_> {
             &[&*CFString::from_static_str(atom)],
             &[CFData::from_bytes(record).as_ref()],
         );
-        // SAFETY: a constant of the framework's.
-        let key = unsafe { kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms };
-        let extensions = CFDictionary::<CFString, CFType>::from_slices(&[key], &[atoms.as_ref()]);
+        // SAFETY: constants of the framework's.
+        let (atoms_key, range_key) = unsafe {
+            (
+                kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms,
+                kCMFormatDescriptionExtension_FullRangeVideo,
+            )
+        };
+        // The system's software doesn't look for the range in the sets of parameters:
+        // it takes the samples for others, and turns them into those asked for.
+        let is_full_range = CFBoolean::new(self.is_full_range);
+        let extensions = CFDictionary::<CFString, CFType>::from_slices(
+            &[atoms_key, range_key],
+            &[atoms.as_ref(), is_full_range.as_ref()],
+        );
         let side = |side: u32| i32::try_from(side).map_err(|_| "too large a picture");
         let (width, height) = (side(self.coded_size.width)?, side(self.coded_size.height)?);
         let mut description = std::ptr::null();
@@ -154,36 +167,47 @@ fn register_vp9() {
     });
 }
 
-/// Decodes one stream, on the GPU's decoder and on no other. What it is still at as
-/// it is dropped may never come.
+/// Which of the system's decoders decodes a stream: left to itself, the system takes
+/// either, and doesn't say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecoderKind {
+    /// The GPU's, and no other.
+    Hardware,
+    /// The one that the CPU runs, and never the GPU's.
+    Software,
+}
+
+/// Decodes one stream. What it is still at as it is dropped may never come.
 pub struct DecompressionSession {
     session: CFRetained<VTDecompressionSession>,
     format: CFRetained<CMFormatDescription>,
 }
 
 impl DecompressionSession {
-    /// One for a stream like `format`, if there is a decoder for it in the
-    /// hardware. The first of the process takes some 50 ms, the next ones 1.
-    pub fn new(format: &VideoFormat<'_>) -> Result<Self, String> {
+    /// One for a stream like `format`, if there is a decoder of that `kind` for it.
+    /// The first of the process takes some 50 ms, the next ones 1.
+    pub fn new(format: &VideoFormat<'_>, kind: DecoderKind) -> Result<Self, String> {
         autoreleasepool(|_| {
             if matches!(format.codec, VideoCodec::Vp9) {
                 register_vp9();
             }
             let description = format.description()?;
             // SAFETY: constants of the frameworks'.
-            let (requires_hardware, pixel_format, io_surface, for_metal) = unsafe {
+            let (requires_hardware, enables_hardware, pixel_format, io_surface, for_metal) = unsafe {
                 (
                     kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder,
+                    kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
                     kCVPixelBufferPixelFormatTypeKey,
                     kCVPixelBufferIOSurfacePropertiesKey,
                     kCVPixelBufferMetalCompatibilityKey,
                 )
             };
             let yes = CFBoolean::new(true);
-            let decoder = CFDictionary::<CFString, CFType>::from_slices(
-                &[requires_hardware],
-                &[yes.as_ref()],
-            );
+            let (key, value) = match kind {
+                DecoderKind::Hardware => (requires_hardware, yes),
+                DecoderKind::Software => (enables_hardware, CFBoolean::new(false)),
+            };
+            let decoder = CFDictionary::<CFString, CFType>::from_slices(&[key], &[value.as_ref()]);
             let samples = if format.is_full_range {
                 kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
             } else {
@@ -328,8 +352,48 @@ impl UnfinishedImage {
 
 #[cfg(test)]
 mod tests {
+    use objc2_video_toolbox::{
+        VTSessionCopyProperty, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+    };
+
     use super::*;
     use crate::macos::test_decoder::decoded_image;
+
+    /// Tests decode by it wherever they run, and no driver is to have a part in that.
+    #[test]
+    fn the_systems_software_uses_no_hardware() {
+        // Its codec, two numbers of a sound's, how long the extra data is, and how many
+        // packets there are.
+        let file = include_bytes!("../../../media_ffmpeg/tests/samples/h264_grays.packets");
+        let len = u32::from_le_bytes(*file[12..].first_chunk().unwrap()) as usize;
+        let format = VideoFormat {
+            codec: VideoCodec::H264 {
+                avcc: &file[20..20 + len],
+            },
+            coded_size: Size::new(640, 368),
+            is_full_range: false,
+        };
+        let session = DecompressionSession::new(&format, DecoderKind::Software).unwrap();
+        let mut value: *mut CFType = std::ptr::null_mut();
+        // SAFETY: a session, and one of its properties, whose value goes where there is
+        // a place for it.
+        let returned = unsafe {
+            VTSessionCopyProperty(
+                session.session.as_ref(),
+                kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+                None,
+                (&raw mut value).cast(),
+            )
+        };
+        // SAFETY: it is ours if there is one (`Copy`).
+        let value = unsafe { made(returned, value, "VTSessionCopyProperty") };
+        // One that has nothing to do with hardware may not know what is asked.
+        let uses_hardware = value.is_ok_and(|value| {
+            let value = value.downcast_ref::<CFBoolean>();
+            value.is_none_or(CFBoolean::as_bool)
+        });
+        assert!(!uses_hardware);
+    }
 
     #[test]
     fn a_picture_that_never_comes_is_an_error() {
@@ -365,14 +429,25 @@ mod tests {
             (VideoCodec::Vp9, Size::new(0, 0)),
             (VideoCodec::Vp9, Size::new(640, u32::MAX)),
         ] {
-            let made = DecompressionSession::new(&VideoFormat {
+            let format = VideoFormat {
                 codec,
                 coded_size,
                 is_full_range: false,
-            });
-            let error = made.err();
-            println!("{codec:?}, {coded_size:?}: {error:?}");
-            assert!(error.is_some(), "{codec:?}, {coded_size:?}");
+            };
+            for kind in [DecoderKind::Hardware, DecoderKind::Software] {
+                let what = format!("{codec:?}, {coded_size:?}, {kind:?}");
+                let made = DecompressionSession::new(&format, kind);
+                // The system's software has no look at the sets before a packet comes.
+                let decoded = match made {
+                    Ok(session) if kind == DecoderKind::Software => {
+                        session.decode(&[0, 0, 0, 1, 0x65])
+                    }
+                    made => made.map(|_| panic!("{what}")),
+                };
+                let decoded = decoded.and_then(|image| image.wait(Duration::from_secs(30)));
+                println!("{what}: {:?}", decoded.as_ref().err());
+                assert!(decoded.is_err(), "{what}");
+            }
         }
     }
 }

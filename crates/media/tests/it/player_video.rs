@@ -55,7 +55,8 @@ pub(crate) type Decoders = Option<Arc<dyn VideoDecoderFactory>>;
 /// What it is made of.
 pub(crate) struct Parts {
     pub(crate) source: Arc<dyn DataSource>,
-    pub(crate) decoders: Decoders,
+    /// What it tries, in this order.
+    pub(crate) decoders: Vec<Arc<dyn VideoDecoderFactory>>,
     pub(crate) preload: Preload,
     pub(crate) threads: MediaThreads,
     pub(crate) screen: Arc<Screen>,
@@ -65,7 +66,7 @@ impl Parts {
     pub(crate) fn of(bytes: Vec<u8>, decoders: Decoders) -> Self {
         Self {
             source: Slow::whole(bytes),
-            decoders,
+            decoders: decoders.into_iter().collect(),
             preload: Preload::Auto,
             threads: MediaThreads::new(4),
             screen: Screen::new(),
@@ -140,9 +141,20 @@ impl Cinema {
     /// One of the file that has pictures in earnest, as `decoded`, which are 24 a
     /// second.
     fn of_file(name: &str, decoders: Decoders, decoded: &[Seen]) -> Self {
+        Self::of_file_by(name, decoders.into_iter().collect(), decoded)
+    }
+
+    /// The same, where each of `decoders` is tried in turn.
+    fn of_file_by(
+        name: &str,
+        decoders: Vec<Arc<dyn VideoDecoderFactory>>,
+        decoded: &[Seen],
+    ) -> Self {
         let file = media::open(Slow::whole(data(name)), Tracks::Sound).unwrap();
         let times = decoded.iter().map(|(time, _)| *time).collect();
-        let cinema = Parts::of(data(name), decoders).plays(times, file.rate());
+        let mut parts = Parts::of(data(name), None);
+        parts.decoders = decoders;
+        let cinema = parts.plays(times, file.rate());
         cinema.told.until(Ready::Enough);
         cinema
     }
@@ -1274,6 +1286,65 @@ fn a_decoder_may_be_lost_at_any_moment() {
         let is_fine = |event: &PlayerEvent| matches!(event, PlayerEvent::Ready(_));
         assert!(told.iter().all(is_fine), "{told:?}");
     }
+}
+
+/// Each that there is goes on where the one before it was lost, and then this process:
+/// none is tried twice, or before it has to be, and no picture is missing.
+#[test]
+fn whoever_is_next_goes_on() {
+    let [decoded, sent] = expected(&pictures().1);
+    let [missing, first, second] = [Kind::Missing, Kind::Works, Kind::Works].map(hardware);
+    let mut cinema = Cinema::of_file_by(
+        "pictures.mp4",
+        vec![missing.clone(), first.clone(), second.clone()],
+        &decoded,
+    );
+    let made = || [&missing, &first, &second].map(|hardware| hardware.made());
+    assert_eq!(made(), [0, 1, 0]);
+    cinema.player.play();
+    for (at, (time, _)) in decoded.iter().enumerate() {
+        match at {
+            10 => first.lose(),
+            30 => second.lose(),
+            _ => {}
+        }
+        cinema.plays_to((time.as_secs_f64() * f64::from(cinema.rate)).ceil() as u64);
+        let seen = cinema.screen.until_seen(*time);
+        let is_in_memory = matches!(seen.pixels, VideoPixels::InMemory(_));
+        assert!(at >= 30 || !is_in_memory, "{at}");
+        assert!(at < 34 || is_in_memory, "{at}");
+        let expected = if is_in_memory { &decoded } else { &sent };
+        assert!(content(&seen) == expected[at].1, "{at}");
+        // Some were ready by then.
+        if (14..30).contains(&at) {
+            assert_eq!(made(), [0, 1, 1], "{at}");
+            assert_eq!(first.count(), 0, "{at}");
+        }
+    }
+    assert_eq!(cinema.screen.seen(), cinema.times);
+    // Whoever plays it again asks no other.
+    cinema.plays_out();
+    cinema.player.seek(0.0);
+    cinema.sought(1);
+    assert_eq!(made(), [0, 1, 1]);
+}
+
+/// One that turns out not to be for it is as good as none.
+#[test]
+fn whoever_is_next_does_it_all() {
+    let [decoded, sent] = expected(&pictures().1);
+    let [broken, works, unused] = [Kind::Broken, Kind::Works, Kind::Works].map(hardware);
+    let mut cinema = Cinema::of_file_by(
+        "pictures.mp4",
+        vec![broken.clone(), works.clone(), unused.clone()],
+        &decoded,
+    );
+    cinema.player.play();
+    cinema.plays_out();
+    assert_eq!(cinema.screen.seen(), cinema.times);
+    let last = cinema.screen.until_seen(sent[47].0);
+    assert!(content(&last) == sent[47].1);
+    assert_eq!([broken.made(), works.made(), unused.made()], [1, 1, 0]);
 }
 
 #[test]

@@ -9,7 +9,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1a macOS 的 AAC：`media_platform`，接進 `media` 和 renderer 的 sandbox | ✅ | 2026-12-27 |
-| 1b macOS 的 H.264：小影片也交給 VideoToolbox，硬體不行時用它的軟體解碼器 | | |
+| 1b macOS 的 H.264：小影片也交給 VideoToolbox，硬體不行時用它的軟體解碼器 | ✅ | 2026-12-27 |
 | 1c `canPlayType()` 照 GPU process 說的回答 | | |
 | 1d macOS 的 `grempreg` 拿掉 H.264 和 AAC | | |
 | 2 Windows | | |
@@ -27,6 +27,14 @@
 | | 解碼器只寫它該寫的那麼多 | 同上，`nothing_is_written_but_what_was_said` |
 | | MP4、`.aac` 裡的 AAC 播得了，拖曳、開頭和結尾要丟掉的都和以前一樣 | `cargo test -p media` |
 | | 在 renderer 的 sandbox 裡解得了，sandbox 的設定沒有改 | `cargo test -p shell --test it a_sound_is_decoded_in_the_sandbox` |
+| macOS 的 H.264，不用硬體 | 每一張和 FFmpeg 解的逐 byte 相同：從頭、從中間的 key frame、留著 8 張、中途換大小和範圍、前幾張不顯示、32 部同時解；小的、裁切的、交錯的也是 | `cargo test -p viz --lib by_the_systems_software` |
+| | 改壞的封包都有回答，不卡住 | `cargo test -p viz --lib video_toolbox_video_decoder` |
+| | 真的沒有用到硬體 | `cargo test -p viz_platform the_systems_software_uses_no_hardware` |
+| | 和硬體的分開算：名額、卡住、顯示卡出過錯、Browser 說不要用顯示卡 | `cargo test -p viz --lib video_decoders`、`viz_main` |
+| | player 照順序試，換的時候一張不少 | `cargo test -p media --test it whoever_is_next` |
+| | 網頁上看到的和 renderer 自己解的一樣，GPU process 沒了之後接著播 | `cargo test -p browser --test it video_element` |
+| | 在 GPU process 的 sandbox 裡解得了 | `cargo test -p shell --test it the_systems_software_decodes_a_video` |
+| macOS 的 H.264，用硬體 | 64 × 64 起的，和以前收的，都和 FFmpeg 解的一樣 | 手動，要顯示卡：`docs/testing.md` 的「測試的種類」裡顯示卡的解碼器那一列 |
 
 ## 做過的檢查
 
@@ -69,3 +77,57 @@
 
 - macOS 26 以外的版本，和 Intel 的 Mac。
 - 在視窗裡用耳朵聽。
+
+### 1b：macOS 的 H.264
+
+2026-12-27，macOS 26、M4。
+
+**測試**（最後的程式）
+
+| 跑了什麼 | 結果 |
+| --- | --- |
+| `cargo test`，改到的七個 crate（`protocol`、`viz_platform`、`viz`、`media`、`renderer`、`browser`、`shell`） | 3,895 個過，10 個是要手動跑的。第一次有 1 個失敗：`protocol` 查上限的測試自己畫了一份訊息，少了新的 `by`；補上，並加查 `by` 不在範圍內時不收，重跑過 |
+| `python3 scripts/test.py players`（不用顯示卡，所以 H.264 是系統用 CPU 解的） | 21 個都過 |
+| `ASAN_OPTIONS=symbolize=0 python3 scripts/test.py browser fuzz --minutes 1 --side-by-side`，從空的語料開始 | 五個都沒有失敗，各跑 1.4 萬到 14.6 萬次 |
+| 其他平台的規則：把 `macos` 的執行期判斷暫時關掉，跑 `protocol`、`renderer`、`viz` 和影片有關的 | 都過。沒有在 Linux 和 Windows 上編過 |
+| `cargo clippy`（七個 crate，連測試）、`cargo fmt --check`、`sanity.py` 的八項 | 都過 |
+
+**在顯示卡上跑的**（手動，一次一個）
+
+| 跑了什麼 | 結果 |
+| --- | --- |
+| `viz` 的 `by_the_gpu`：和 FFmpeg 解的逐點比，換成另一部接著解，從 key 之後才開始顯示 | 3 個都過。裡面有全範圍的，所以格式的描述多說範圍之後硬體照樣對 |
+| 同一個檔案的 `the_gpu_decodes_small_pictures`（新的）：178 × 146，和下限的 64 × 64 | 過 |
+| `viz` 的 `video_toolbox_video_decoder`：壞掉的封包、VP9 不是 key 就換大小 | 3 個都過 |
+| `shell` 的 `a_video_looks_the_same_whatever_decodes_it`：真的 `machopo`，GPU process 在 sandbox 裡 | 過。第一次視窗的比對失敗，是測試的錯：兩次各開一個伺服器，網址列的 port 不同；改成共用一個 |
+| `python3 scripts/test.py players --gpu-decode` | 21 個都過，影片都是顯示卡解的 |
+
+**mutation test**：35 條，最後都抓到（一條是一直重試、卡住）。
+
+| 在哪裡 | 幾條 | 沒抓到的 |
+| --- | --- | --- |
+| `protocol`：誰收多大的 | 6 | |
+| `viz`：兩種解碼器分開算、格式的描述、丟掉太晚的 | 20 | 第一次 2 條沒抓到：一條是那次沒有跑到 `h264_stream` 的測試，加跑就抓到；另一條（中途的參數照硬體的規則看）補了一個測試 |
+| `renderer`、`media`：依序試 | 8 | |
+| `shell`：真的 `machopo` 有沒有接上 | 1 | |
+
+沒有跑「軟體的改成用硬體」這種：跑起來會用顯示卡解碼。
+
+**找到的問題**
+
+- **全範圍的 H.264 整張的值都錯**：系統的軟體解碼器不看影片自己寫的範圍，要在格式的描述裡說（`details.md` 的「VideoToolbox 的軟體解碼器」）。是 `it_decodes_what_this_programs_does` 抓到的。
+
+**沒有試的**
+
+- 硬體的 32 部同時解（`by_the_gpu` 的 `as_many_decoders_as_there_may_be_decode_at_once`）：以前 32 部同時解用光過記憶體。這次沒有改到那一段；系統的軟體解碼器的同一個測試平常就跑。
+- 兩個 field 分開編的交錯影片（PAFF）。
+- `<video>` 裡的耗電；macOS 26 以外的版本，和 Intel 的 Mac。
+
+### 留給 1d 的
+
+拿掉 renderer 裡的 FFmpeg 之後才會碰到的，現在都由它接手：
+
+- GPU process 沒了、新的還沒來時，兩種都建不起來：要等新的來了再試，而且不能一直重試。
+- Viz 退回 Browser 的 process 時，那裡沒有任何解碼器。
+- 播不了的：裁切後任一邊小於 16 的（試試拿掉參數裡的裁切再交給系統）；一份檔案有幾組不同的參數，或參數讀不懂；兩種加起來超過 64 部。
+- `media` 等 crate 在 Mac 上的 H.264 測試，要改用 VideoToolbox 的軟體解碼器。

@@ -146,17 +146,26 @@ pub fn gpu_main(start: GpuStart) -> u8 {
     }
 }
 
-/// What decodes the renderers' videos on this system's GPUs, where anything here
-/// does.
-fn picture_decoders() -> Option<Box<dyn viz::PictureDecoderFactory>> {
+/// What decodes the renderers' videos on this system: on its GPUs, where anything here
+/// does, and otherwise, where it has a decoder of its own for that.
+fn picture_decoders() -> viz::PictureDecoderFactories {
     #[cfg(windows)]
-    return Some(Box::new(viz::D3d12VideoDecoders::default()));
+    return viz::PictureDecoderFactories {
+        hardware: Some(Box::new(viz::D3d12VideoDecoders::default())),
+        software: None,
+    };
     #[cfg(target_os = "macos")]
-    return Some(Box::new(viz::VideoToolboxDecoders));
+    return viz::PictureDecoderFactories {
+        hardware: Some(Box::new(viz::VideoToolboxDecoders)),
+        software: Some(Box::new(viz::VideoToolboxDecoders)),
+    };
     #[cfg(target_os = "linux")]
-    return Some(Box::new(viz::VaapiVideoDecoders::default()));
+    return viz::PictureDecoderFactories {
+        hardware: Some(Box::new(viz::VaapiVideoDecoders::default())),
+        software: None,
+    };
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-    None
+    viz::PictureDecoderFactories::default()
 }
 
 /// Only the CPU decodes videos, as Chromium's switch.

@@ -6,8 +6,9 @@
 //!
 //! One can end at any time: no hardware may take such a video after all, a
 //! driver may fail, or never come back from a call, or the GPU process may go.
-//! It is [`Lost`] then, and whoever plays the video decodes it by itself: a
-//! `<video>`'s player, which has these as a [`media::VideoDecoderFactory`].
+//! It is [`Lost`] then, and whoever plays the video has another go on: a
+//! `<video>`'s player tries [what there is](GpuVideoDecoders::factories), and then
+//! decodes it by itself.
 //!
 //! What the decoders say comes on the renderer's IO thread, whatever its other
 //! threads do. None of this waits for the GPU process: whoever asks is told what
@@ -29,9 +30,9 @@ use protocol::BoundedBigBuffer;
 use protocol::control_channel::SendError;
 use protocol::frame_sink_channel::VizChannel;
 use protocol::video_decoder::{
-    DecodedPictureInfo, FromVideoDecoder, MAX_BYTES_ON_THE_WAY, MAX_PACKET_BYTES,
+    DecodedBy, DecodedPictureInfo, FromVideoDecoder, MAX_BYTES_ON_THE_WAY, MAX_PACKET_BYTES,
     MAX_PACKETS_ON_THE_WAY, MAX_PICTURES_HELD, PictureSamples, ToVideoDecoder, VideoCodec,
-    VideoDecoderClientMsg, VideoDecoderConfig, VideoDecoderMsg, is_for_gpu,
+    VideoDecoderClientMsg, VideoDecoderConfig, VideoDecoderMsg,
 };
 use protocol::viz::{DecodedPictureId, VideoDecoderId, YuvColorSpace};
 
@@ -171,19 +172,33 @@ impl GpuVideoDecoders {
         }))
     }
 
+    /// What makes the decoders of a `<video>`'s tracks, in the order that they are to
+    /// be tried in: the hardware's, and the system's software where that is used.
+    pub fn factories(&self) -> Vec<Arc<dyn media::VideoDecoderFactory>> {
+        let that_decode = |by| -> Arc<dyn media::VideoDecoderFactory> {
+            let decoders = self.clone();
+            Arc::new(TrackDecoders { decoders, by })
+        };
+        [DecodedBy::Hardware, DecodedBy::Software]
+            .map(that_decode)
+            .into()
+    }
+
     /// One for a track of `codec`, of pictures of `size`, for which the file has
-    /// `extra_data` before the first packet, if there is one to try. Whether it
-    /// can do it turns out later: it is [`Lost`] then. `wake` is called
+    /// `extra_data` before the first packet, that decodes `by` that, if there is one to
+    /// try. Whether it can do it turns out later: it is [`Lost`] then. `wake` is called
     /// whenever it has another answer than before.
     pub fn create(
         &self,
+        by: DecodedBy,
         codec: VideoCodec,
         size: Size,
         extra_data: &[u8],
         wake: Wake,
     ) -> Option<GpuVideoDecoder> {
         let Self(all) = self;
-        if !is_for_gpu(size) {
+        let there_is_one = by == DecodedBy::Hardware || codec.has_systems_software();
+        if !there_is_one || !by.is_for(codec, size) {
             return None;
         }
         let extra_data = BoundedBigBuffer::try_copy_from_slice(extra_data).ok()?;
@@ -202,6 +217,7 @@ impl GpuVideoDecoders {
             GpuVideoDecoder(decoder)
         };
         let config = VideoDecoderConfig {
+            by,
             codec,
             extra_data,
             size,
@@ -462,13 +478,20 @@ impl Drop for GpuVideoDecoder {
     }
 }
 
-impl media::VideoDecoderFactory for GpuVideoDecoders {
+/// Makes the decoders of `<video>`s' tracks that decode by one thing.
+struct TrackDecoders {
+    decoders: GpuVideoDecoders,
+    by: DecodedBy,
+}
+
+impl media::VideoDecoderFactory for TrackDecoders {
     fn create(&self, config: &VideoConfig, wake: Wake) -> Option<Box<dyn media::VideoDecoder>> {
         let codec = match config.codec {
             media::VideoCodec::H264 => VideoCodec::H264,
             media::VideoCodec::Vp9 => VideoCodec::Vp9,
         };
-        let decoder = Self::create(self, codec, config.size, &config.extra_data, wake)?;
+        let Self { decoders, by } = self;
+        let decoder = decoders.create(*by, codec, config.size, &config.extra_data, wake)?;
         let config = config.clone();
         Some(Box::new(TrackDecoder { decoder, config }))
     }

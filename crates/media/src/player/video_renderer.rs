@@ -68,8 +68,10 @@ struct Worker {
     /// Of its pictures, and those of others before it, the ones that script may have, the
     /// oldest first.
     given: Vec<Weak<GpuImage>>,
-    /// Those that are tried before the one of this process.
-    decoders: Option<Arc<dyn VideoDecoderFactory>>,
+    /// What is tried before the one of this process, in this order.
+    decoders: Vec<Arc<dyn VideoDecoderFactory>>,
+    /// Which of them the decoder is of, if it is of any.
+    made_by: Option<usize>,
     answer: Answer,
     /// What the decoder didn't take.
     unsent: Option<Arc<Coded>>,
@@ -152,6 +154,7 @@ impl Video {
                 config: None,
                 given: Vec::new(),
                 decoders: output.decoders.clone(),
+                made_by: None,
                 answer: Answer::None,
                 unsent: None,
                 is_finished: false,
@@ -204,11 +207,15 @@ impl Worker {
         self.decoder = None;
         let signal = Arc::clone(signal);
         let wake: Wake = Arc::new(move || signal.ring());
-        let decoders = self.decoders.as_ref();
-        let theirs = decoders.and_then(|decoders| decoders.create(&config, wake));
-        let may_be_lost = theirs.is_some();
-        let decoder = match theirs {
-            Some(decoder) => decoder,
+        let mut theirs = self.decoders.iter().enumerate();
+        let made = theirs.find_map(|(at, factory)| {
+            let decoder = factory.create(&config, Arc::clone(&wake))?;
+            Some((at, decoder))
+        });
+        self.made_by = made.as_ref().map(|(at, _)| *at);
+        let may_be_lost = made.is_some();
+        let decoder = match made {
+            Some((_, decoder)) => decoder,
             None => crate::video_decoder(&config)?,
         };
         let most_held = decoder.most_held();
@@ -291,9 +298,12 @@ impl Worker {
     /// The decoder is of no use any more.
     fn failed(&mut self, error: VideoDecoderError) -> VideoDecoderError {
         self.decoder = None;
-        if error == VideoDecoderError::Lost {
-            // Another one of them would be too, most likely.
-            self.decoders = None;
+        if error == VideoDecoderError::Lost
+            && let Some(at) = self.made_by.take()
+        {
+            // Another one of the same would be too, most likely; and those before it
+            // had none.
+            self.decoders.drain(..=at);
         }
         error
     }

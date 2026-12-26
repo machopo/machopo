@@ -2537,6 +2537,7 @@ dependencies = [
  "ipc",
  "media_base",
  "media_ffmpeg",
+ "media_platform",
  "protocol",
  "symphonia",
  "tracing",
@@ -2557,6 +2558,15 @@ dependencies = [
  "libc",
  "prebuilt",
  "windows",
+]
+
+[[package]]
+name = "media_platform"
+version = "0.0.1"
+dependencies = [
+ "libc",
+ "objc2-audio-toolbox",
+ "objc2-core-audio-types",
 ]
 
 [[package]]

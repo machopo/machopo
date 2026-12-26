@@ -10,23 +10,24 @@ use std::time::Duration;
 use gfx::{Rect, Size};
 use media_base::h264::Sps;
 use media_base::vp9::KeyFrame;
-use protocol::video_decoder::{DecodedPictureInfo, VideoCodec, VideoDecoderConfig};
-use viz_platform::macos::{self, DecompressionSession, UnfinishedImage, VideoFormat};
+use protocol::video_decoder::{DecodedBy, DecodedPictureInfo, VideoCodec, VideoDecoderConfig};
+use viz_platform::macos::{self, DecoderKind, DecompressionSession, UnfinishedImage, VideoFormat};
 
 use crate::decoded_pictures::{DecodedPlanes, DecodingDevice};
 use crate::h264_stream::{H264Stream, Step};
 use crate::video_decoders::{
     CantDecode, Decoded, PictureDecoder, PictureDecoderFactory, UnfinishedPicture,
 };
-use crate::video_toolbox_output_queue::OutputQueue;
+use crate::video_toolbox_output_queue::{Late, OutputQueue};
 use crate::vp9_stream::Vp9Stream;
 
 /// A picture that isn't there after so long never will be: the process that
 /// decodes has gone. The client waits as long for one.
 const NEVER: Duration = Duration::from_secs(10);
 
-/// Makes the decoders that the system has in hardware.
-#[derive(Debug, Default)]
+/// Makes the decoders that the system has: those in hardware, or those that the CPU
+/// runs, which are of H.264. Both are asked for in the same way, and leave the same.
+#[derive(Debug)]
 pub struct VideoToolboxDecoders;
 
 impl PictureDecoderFactory for VideoToolboxDecoders {
@@ -35,14 +36,23 @@ impl PictureDecoderFactory for VideoToolboxDecoders {
         device: DecodingDevice,
         config: &VideoDecoderConfig,
     ) -> Result<Box<dyn PictureDecoder>, CantDecode> {
+        let by = config.by;
         let stream = match config.codec {
-            VideoCodec::H264 => Stream::H264(H264Stream::new(&config.extra_data)?),
+            VideoCodec::H264 => Stream::H264(H264Stream::new(&config.extra_data, by)?),
+            VideoCodec::Vp9 if by == DecodedBy::Software => {
+                return Err("a codec that the system has no software for".into());
+            }
             VideoCodec::Vp9 => Stream::Vp9(Vp9Stream::default()),
+        };
+        let (kind, late) = match by {
+            DecodedBy::Hardware => (DecoderKind::Hardware, Late::Fails),
+            DecodedBy::Software => (DecoderKind::Software, Late::IsLeftOut),
         };
         Ok(Box::new(Decoder {
             stream,
+            kind,
             session: None,
-            pictures: OutputQueue::default(),
+            pictures: OutputQueue::new(late),
             device,
         }))
     }
@@ -92,6 +102,7 @@ impl From<KeyFrame> for Look {
 
 struct Decoder {
     stream: Stream,
+    kind: DecoderKind,
     /// None before the first packet. The pictures that it is still at have it too: as
     /// the stream goes on in another size, another takes its place before they are there.
     /// The system doesn't say what becomes of them if theirs is gone (macOS 26 waits for
@@ -115,22 +126,26 @@ impl Decoder {
                     return Ok(None);
                 };
                 if let Some(record) = record {
-                    self.session = Some(Rc::new(DecompressionSession::new(&VideoFormat {
+                    let format = VideoFormat {
                         codec: macos::VideoCodec::H264 { avcc: &record },
                         coded_size: sps.coded_size,
                         is_full_range: sps.is_full_range,
-                    })?));
+                    };
+                    let session = DecompressionSession::new(&format, self.kind)?;
+                    self.session = Some(Rc::new(session));
                 }
                 Ok(Some((sps.into(), sps.reorder_depth)))
             }
             Stream::Vp9(stream) => {
                 let (key, takes_another) = stream.next(packet)?;
                 if takes_another {
-                    self.session = Some(Rc::new(DecompressionSession::new(&VideoFormat {
+                    let format = VideoFormat {
                         codec: macos::VideoCodec::Vp9,
                         coded_size: key.size,
                         is_full_range: key.is_full_range,
-                    })?));
+                    };
+                    let session = DecompressionSession::new(&format, self.kind)?;
+                    self.session = Some(Rc::new(session));
                 }
                 // They are decoded as they are shown.
                 Ok(Some((key.into(), 0)))
@@ -211,12 +226,15 @@ mod tests {
     use protocol::BoundedBigBuffer;
 
     use super::*;
-    use crate::test_decoder::{PictureTextures, SoftwareDecoders, Track, hidden, lower, moving};
+    use crate::test_decoder::{
+        PictureTextures, SoftwareDecoders, Track, grays, hidden, lower, moving,
+    };
     use crate::wgpu_renderer::drawing_tests::gpu;
     use crate::{GpuSharedImages, WgpuRenderer};
 
-    fn config(track: &Track) -> VideoDecoderConfig {
+    fn config(by: DecodedBy, track: &Track) -> VideoDecoderConfig {
         VideoDecoderConfig {
+            by,
             codec: track.codec,
             extra_data: BoundedBigBuffer::try_copy_from_slice(track.extra_data).unwrap(),
             size: track.size,
@@ -226,15 +244,16 @@ mod tests {
     /// Which packet is another than the track's, and what makes it so.
     type Change<'a> = (usize, &'a dyn Fn(&mut Vec<u8>));
 
-    /// Decodes `track`, the packet at `changed` as `change` makes it: how many pictures
-    /// there are till something fails, if it does.
+    /// Decodes `track` `by` that, the packet at `changed` as `change` makes it: how many
+    /// pictures there are till something fails, if it does.
     fn decode(
         device: &DecodingDevice,
+        by: DecodedBy,
         track: &Track,
         (changed, change): Change<'_>,
     ) -> (usize, Result<(), CantDecode>) {
         let mut decoder = VideoToolboxDecoders
-            .create(device.clone(), &config(track))
+            .create(device.clone(), &config(by, track))
             .unwrap();
         let started = Instant::now();
         let mut pictures = 0;
@@ -266,6 +285,15 @@ mod tests {
     #[test]
     #[ignore = "the GPU decodes: by hand"]
     fn what_is_no_h264_is_an_error() {
+        breaks_each_packet(DecodedBy::Hardware);
+    }
+
+    #[test]
+    fn what_is_no_h264_is_an_error_without_the_hardware() {
+        breaks_each_packet(DecodedBy::Software);
+    }
+
+    fn breaks_each_packet(by: DecodedBy) {
         let _gpu = gpu();
         let track = moving();
         let images = GpuSharedImages::new();
@@ -275,9 +303,88 @@ mod tests {
         let break_it = |packet: &mut Vec<u8>| packet[5..].fill(0xa5);
         for broken in 0..track.packets.len() {
             let change = (broken, &break_it as _);
-            let (_, decoded) = decode(&device, &track, change);
+            let (_, decoded) = decode(&device, by, &track, change);
             assert!(decoded.is_err(), "{broken}");
         }
+    }
+
+    /// A file may say that a picture is shown before one that was already: that one is
+    /// missing then, as no other decoder is there to do better.
+    #[test]
+    fn a_picture_that_comes_too_late_is_left_out() {
+        let _gpu = gpu();
+        // Of which none is shown before one that came earlier, as it says.
+        let track = grays();
+        let images = GpuSharedImages::new();
+        let _renderer = WgpuRenderer::offscreen(track.size, Arc::clone(&images)).unwrap();
+        let device = images.decoding_device().unwrap();
+        let config = config(DecodedBy::Software, &track);
+        let mut decoder = VideoToolboxDecoders.create(device, &config).unwrap();
+        let mut shown = Vec::new();
+        for (packet, time) in track.packets.iter().zip([0, 2, 1, 3]) {
+            decoder
+                .send(packet, Some(Duration::from_millis(time)))
+                .unwrap();
+            while let Some(picture) = decoder.receive().unwrap() {
+                shown.push(picture.wait().unwrap().time.unwrap().as_millis());
+            }
+        }
+        decoder.finish().unwrap();
+        while let Some(picture) = decoder.receive().unwrap() {
+            shown.push(picture.wait().unwrap().time.unwrap().as_millis());
+        }
+        assert_eq!(shown, [0, 2, 3]);
+    }
+
+    /// Whatever a packet has, each is answered, and in time: a picture, or an error.
+    #[test]
+    fn a_packet_may_have_anything() {
+        let _gpu = gpu();
+        let track = moving();
+        let images = GpuSharedImages::new();
+        let _renderer = WgpuRenderer::offscreen(track.size, Arc::clone(&images)).unwrap();
+        let device = images.decoding_device().unwrap();
+        // The same each time (Knuth's `MMIX`).
+        let mut last = 1_u64;
+        let mut random = move |below: usize| {
+            last = last
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (last >> 33) as usize % below
+        };
+        let mut fine = 0;
+        for round in 0..100 {
+            let at = random(track.packets.len());
+            let len = track.packets[at].len();
+            let changes: Vec<_> = (0..1 + random(8))
+                .map(|_| (random(len), random(256) as u8))
+                .collect();
+            let cut = (round % 4 == 0).then(|| 1 + random(len));
+            let change = |packet: &mut Vec<u8>| {
+                for (at, byte) in &changes {
+                    packet[*at] = *byte;
+                }
+                packet.truncate(cut.unwrap_or(len));
+            };
+            let (pictures, decoded) = decode(&device, DecodedBy::Software, &track, (at, &change));
+            assert!(pictures <= track.packets.len());
+            fine += usize::from(decoded.is_ok());
+        }
+        // Else nothing was tried: some do no harm, and most do.
+        assert!((1..99).contains(&fine), "{fine}");
+    }
+
+    /// There is one of H.264 alone.
+    #[test]
+    fn the_system_has_no_software_for_vp9() {
+        let _gpu = gpu();
+        let track = hidden();
+        let images = GpuSharedImages::new();
+        let _renderer = WgpuRenderer::offscreen(track.size, Arc::clone(&images)).unwrap();
+        let device = images.decoding_device().unwrap();
+        let by = DecodedBy::Software;
+        let made = VideoToolboxDecoders.create(device, &config(by, &track));
+        assert!(made.is_err());
     }
 
     /// All but the packets that only show what an earlier one had, which have nothing to
@@ -294,7 +401,8 @@ mod tests {
         let break_it = |packet: &mut Vec<u8>| packet[10..].fill(0xa5);
         for (at, packet) in track.packets.iter().enumerate() {
             if packet.len() > 1 {
-                let (pictures, decoded) = decode(&device, &track, (at, &break_it));
+                let by = DecodedBy::Hardware;
+                let (pictures, decoded) = decode(&device, by, &track, (at, &break_it));
                 assert_eq!(pictures, at);
                 assert!(decoded.is_err(), "{at}");
             }
@@ -312,7 +420,7 @@ mod tests {
         let device = images.decoding_device().unwrap();
         // The CPU can.
         let mut decoder = SoftwareDecoders::new(PictureTextures::Apart)
-            .create(device.clone(), &config(&track))
+            .create(device.clone(), &config(DecodedBy::Software, &track))
             .unwrap();
         for (at, packet) in track.packets[..3].iter().enumerate() {
             let mut packet = packet.to_vec();
@@ -324,7 +432,7 @@ mod tests {
             let height = if at == 2 { 352 } else { 360 };
             assert_eq!(picture.info.size, Size::new(640, height));
         }
-        let (pictures, decoded) = decode(&device, &track, (2, &lower));
+        let (pictures, decoded) = decode(&device, DecodedBy::Hardware, &track, (2, &lower));
         assert_eq!(pictures, 2);
         assert!(decoded.is_err());
     }

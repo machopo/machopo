@@ -12,8 +12,8 @@ use crate::video_frame::VideoFrame;
 #[derive(Clone)]
 pub struct VideoOutput {
     pub sinks: Arc<dyn VideoSinkFactory>,
-    /// Those that are tried before the one of this process.
-    pub decoders: Option<Arc<dyn VideoDecoderFactory>>,
+    /// What is tried before the decoder of this process, in this order.
+    pub decoders: Vec<Arc<dyn VideoDecoderFactory>>,
 }
 
 /// Makes the sinks that pictures go to.

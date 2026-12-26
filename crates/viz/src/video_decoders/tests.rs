@@ -1,6 +1,7 @@
 //! The decoders with one in the driver's place that does what its packets say,
 //! and leaves real textures on the process's device.
 
+use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{OnceLock, Weak};
 use std::time::Instant;
@@ -338,10 +339,9 @@ const INFO: DecodedPictureInfo = DecodedPictureInfo {
     is_full_range: false,
 };
 
-/// The GPU process, as far as its decoders know.
-struct Process {
-    display: Display<WgpuRenderer>,
-    images: Arc<GpuSharedImages>,
+/// Decoders, and what a test knows of what stands in for their driver.
+struct Fakes {
+    by: DecodedBy,
     all: Arc<VideoDecoders>,
     did: Receiver<Did>,
     pictures: Arc<()>,
@@ -353,22 +353,11 @@ struct Process {
     most_with_vp9: Arc<AtomicUsize>,
     /// And whether it is to be opened first.
     is_to_open: Arc<AtomicBool>,
-    // The device is the process's, and one of these tests loses it.
-    _gpu: MutexGuard<'static, ()>,
 }
 
-impl Process {
-    fn new() -> Self {
-        Self::stuck_after(STUCK)
-    }
-
-    /// One that takes a driver for stuck after so long.
-    fn stuck_after(stuck: Duration) -> Self {
-        let gpu = gpu();
-        let images = GpuSharedImages::new();
-        let renderer = WgpuRenderer::offscreen(Size::new(4, 4), Arc::clone(&images)).unwrap();
-        let mut display = Display::new(renderer, SINK);
-        display.add_frame_sink(SINK, ChildProcessId::BROWSER);
+impl Fakes {
+    /// Those that decode `by` that, and take the driver for stuck after so long.
+    fn new(images: &Arc<GpuSharedImages>, by: DecodedBy, stuck: Duration) -> Self {
         let (says, did) = bounded(PLENTY);
         let (waiting, waits) = bounded(PLENTY);
         let (go_on, goes_on) = bounded(PLENTY);
@@ -386,14 +375,14 @@ impl Process {
             is_to_open: Arc::clone(&is_to_open),
             all: Arc::clone(&of),
         };
-        let mut all = VideoDecoders::new(Arc::clone(&images), Box::new(driver), move |decodes| {
-            says.send(Did::Said(decodes)).unwrap();
-        });
+        let mut all =
+            VideoDecoders::new(Arc::clone(images), by, Box::new(driver), move |decodes| {
+                says.send(Did::Said(decodes)).unwrap();
+            });
         Arc::get_mut(&mut all).unwrap().stuck = stuck;
         of.set(Arc::downgrade(&all)).unwrap();
         Self {
-            display,
-            images,
+            by,
             all,
             did,
             pictures,
@@ -402,12 +391,73 @@ impl Process {
             most,
             most_with_vp9,
             is_to_open,
+        }
+    }
+
+    fn did(&self) -> Vec<Did> {
+        self.did.try_iter().collect()
+    }
+
+    /// How many pictures' textures the driver has yet to have back.
+    fn pictures(&self) -> usize {
+        Arc::weak_count(&self.pictures)
+    }
+
+    fn decoders(&self) -> usize {
+        self.all.state().decoders
+    }
+}
+
+/// The GPU process, as far as its decoders know.
+struct Process {
+    display: Display<WgpuRenderer>,
+    images: Arc<GpuSharedImages>,
+    fakes: Fakes,
+    // The device is the process's, and one of these tests loses it.
+    _gpu: MutexGuard<'static, ()>,
+}
+
+impl Deref for Process {
+    type Target = Fakes;
+
+    fn deref(&self) -> &Fakes {
+        &self.fakes
+    }
+}
+
+impl Process {
+    fn new() -> Self {
+        Self::that_decodes(DecodedBy::Hardware, STUCK)
+    }
+
+    /// One that takes a driver for stuck after so long.
+    fn stuck_after(stuck: Duration) -> Self {
+        Self::that_decodes(DecodedBy::Hardware, stuck)
+    }
+
+    fn that_decodes(by: DecodedBy, stuck: Duration) -> Self {
+        let gpu = gpu();
+        let images = GpuSharedImages::new();
+        let renderer = WgpuRenderer::offscreen(Size::new(4, 4), Arc::clone(&images)).unwrap();
+        let mut display = Display::new(renderer, SINK);
+        display.add_frame_sink(SINK, ChildProcessId::BROWSER);
+        Self {
+            display,
+            fakes: Fakes::new(&images, by, stuck),
+            images,
             _gpu: gpu,
         }
     }
 
     fn client(&self, process: ChildProcessId) -> Client {
-        Client::new(process, Some(Arc::clone(&self.all)))
+        let all = Some(Arc::clone(&self.all));
+        let (hardware, software) = match self.by {
+            DecodedBy::Hardware => (all, None),
+            DecodedBy::Software => (None, all),
+        };
+        let mut client = Client::new(process, AllVideoDecoders { hardware, software });
+        client.by = self.by;
+        client
     }
 
     /// Makes an image of a picture that a decoder of `process`'s left, as Viz
@@ -432,19 +482,6 @@ impl Process {
 
     fn let_it_go_on(&self) {
         self.goes_on.send(()).unwrap();
-    }
-
-    fn did(&self) -> Vec<Did> {
-        self.did.try_iter().collect()
-    }
-
-    /// How many pictures' textures the driver has yet to have back.
-    fn pictures(&self) -> usize {
-        Arc::weak_count(&self.pictures)
-    }
-
-    fn decoders(&self) -> usize {
-        self.all.state().decoders
     }
 
     fn wait_until(&self, what: &str, is_so: impl Fn(&Self) -> bool) {
@@ -472,12 +509,11 @@ impl Process {
         let Self {
             mut display,
             images,
-            all,
+            fakes,
             _gpu,
-            ..
         } = self;
         display.shutdown();
-        drop((display, images, all));
+        drop((display, images, fakes));
         let started = Instant::now();
         loop {
             let mut next =
@@ -505,6 +541,8 @@ impl Process {
 /// A renderer process, as its decoders know it.
 struct Client {
     decoders: ClientVideoDecoders,
+    /// What those that it makes from now on decode by.
+    by: DecodedBy,
     told: Receiver<FromVideoDecoder>,
     /// The samples that it asked for, and whether it was still to be given them as it
     /// was: it couldn't have asked for more then.
@@ -512,7 +550,7 @@ struct Client {
 }
 
 impl Client {
-    fn new(process: ChildProcessId, all: Option<Arc<VideoDecoders>>) -> Self {
+    fn new(process: ChildProcessId, all: AllVideoDecoders) -> Self {
         let (tell, told) = bounded(PLENTY);
         let (give, given) = bounded(PLENTY);
         // Whoever isn't there to hear has gone.
@@ -527,6 +565,7 @@ impl Client {
         is_reading.set(Arc::clone(&decoders.is_reading)).unwrap();
         Self {
             decoders,
+            by: DecodedBy::Hardware,
             told,
             given,
         }
@@ -542,6 +581,7 @@ impl Client {
     fn create_as(&mut self, decoder: u64, size: Size, extra_data: &[u8]) -> Result<(), PastRoom> {
         let extra_data = BoundedBigBuffer::try_copy_from_slice(extra_data).unwrap();
         let config = VideoDecoderConfig {
+            by: self.by,
             codec: VideoCodec::H264,
             extra_data,
             size,
@@ -560,6 +600,7 @@ impl Client {
 
     fn creates_one_of(&mut self, codec: VideoCodec, decoder: u64) -> bool {
         let config = VideoDecoderConfig {
+            by: self.by,
             codec,
             extra_data: BoundedBigBuffer::default(),
             size: SIZE,
@@ -881,7 +922,7 @@ fn a_client_is_given_the_samples_that_it_asks_for() {
     drop(client);
     process.wait_until_all_is_over();
     // Nor is there one where nothing is decoded.
-    let mut client = Client::new(RENDERER, None);
+    let mut client = Client::new(RENDERER, AllVideoDecoders::default());
     assert_eq!(client.read(1, 0), None);
 }
 
@@ -1338,14 +1379,23 @@ fn opening_the_driver_is_said_to_be_decoding() {
 fn some_videos_are_not_decoded_here() {
     let process = Process::new();
     let mut client = process.client(RENDERER);
-    client.create_as(1, Size::new(640, 359), &[]).unwrap();
+    client.create_as(1, Size::new(640, 48), &[]).unwrap();
     client.assert_told(1, &[LOST]);
     assert!(client.creates(1));
-    let no_gpu = VideoDecoders::new(GpuSharedImages::new(), Box::new(NoDriver), |decodes| {
-        panic!("told that something is decoded, or not: {decodes}");
-    });
+    let no_gpu = VideoDecoders::new(
+        GpuSharedImages::new(),
+        DecodedBy::Hardware,
+        Box::new(NoDriver),
+        |decodes| {
+            panic!("told that something is decoded, or not: {decodes}");
+        },
+    );
     no_gpu.open_driver();
-    for all in [None, Some(no_gpu)] {
+    for hardware in [None, Some(no_gpu)] {
+        let all = AllVideoDecoders {
+            hardware,
+            software: None,
+        };
         let mut without = Client::new(RENDERER, all);
         without.create(2);
         without.assert_told(2, &[LOST]);
@@ -1390,6 +1440,74 @@ fn there_are_only_so_many_decoders() {
     drop(image);
     drop(client);
     process.wait_until("all is over", |process| process.decoders() == 0);
+}
+
+/// Those that use no hardware are others, whatever becomes of its driver: there may be as
+/// many of them, for pictures of any size, and nothing is said of what they do.
+#[test]
+fn what_needs_no_hardware_is_decoded_beside_it() {
+    let process = Process::stuck_after(Duration::ZERO);
+    let software = Fakes::new(&process.images, DecodedBy::Software, STUCK);
+    let all = AllVideoDecoders {
+        hardware: Some(Arc::clone(&process.all)),
+        software: Some(Arc::clone(&software.all)),
+    };
+    let mut client = Client::new(RENDERER, all.clone());
+    client.create(1);
+    client.decode(1, 0, Does::Waits, 1);
+    process.wait_for_a_call_that_waits();
+    assert!(!client.creates(2), "the driver is stuck");
+    client.by = DecodedBy::Software;
+    let most = 2 + MOST_DECODERS as u64;
+    for id in 2..most {
+        client.create_as(id, Size::new(16, 16), &[]).unwrap();
+    }
+    client.assert_told_nothing();
+    assert!(!client.creates(most));
+    client.decode(2, 0, Does::Gives, 1);
+    client.assert_told(2, &[picture(0, 0), taken(1)]);
+    assert_eq!(software.did(), [Did::Made, Did::Sent]);
+    assert!(process.image(RENDERER, 2, 0).is_some());
+    process.let_it_go_on();
+    client.assert_told(1, &[picture(0, 0), taken(1)]);
+    assert_eq!(process.did(), [Did::Said(true), Did::Made, Did::Sent]);
+
+    // The browser may say that the hardware isn't to be used.
+    let mut without = Client::new(
+        OTHER,
+        AllVideoDecoders {
+            hardware: None,
+            ..all
+        },
+    );
+    without.create(1);
+    without.assert_told(1, &[LOST]);
+    without.by = DecodedBy::Software;
+    client.tell(3, VideoDecoderMsg::Close);
+    process.wait_until("there is a place", |_| software.decoders() < MOST_DECODERS);
+    for release in [false, true] {
+        without.create(1);
+        without.decode(1, 0, Does::Gives, 1);
+        without.assert_told(1, &[picture(0, 0), taken(1)]);
+        // What it has goes with it, or as it is given back.
+        if release {
+            without.release(1, 0);
+            assert!(process.image(OTHER, 1, 0).is_none());
+        } else {
+            without.tell(1, VideoDecoderMsg::Close);
+            assert!(process.image(OTHER, 1, 0).is_some());
+        }
+        process.wait_until("there is a place", |_| {
+            release || software.decoders() < MOST_DECODERS
+        });
+    }
+    without.decode(1, 0, Does::Gives, 1);
+    without.assert_told(1, &[picture(1, 0), taken(1)]);
+    drop((client, without));
+    process.wait_until_all_is_over();
+    process.wait_until("so are the others", |_| software.decoders() == 0);
+    assert_eq!(software.pictures(), 0);
+    assert!(!software.did().iter().any(|did| matches!(did, Did::Said(_))));
 }
 
 /// Nor more than the GPU's driver is known to be good for: that may be none.
@@ -1516,8 +1634,11 @@ fn a_client_that_is_gone_leaves_nothing() {
 /// may be why, and nothing more is.
 #[test]
 fn a_lost_device_takes_the_decoders_with_it() {
-    for decodes in [false, true] {
-        let mut process = Process::new();
+    use DecodedBy::{Hardware, Software};
+    for (by, decodes) in [(Hardware, false), (Hardware, true), (Software, true)] {
+        let mut process = Process::that_decodes(by, STUCK);
+        // What was decoded without the driver has nothing to do with it.
+        let may_be_why = decodes && by == Hardware;
         let mut client = process.client(RENDERER);
         client.create(1);
         client.create(2);
@@ -1548,12 +1669,13 @@ fn a_lost_device_takes_the_decoders_with_it() {
         let did = process.did();
         let said = did.iter().filter(|did| matches!(did, Did::Said(_)));
         let said: Vec<_> = said.collect();
-        if decodes {
+        if may_be_why {
             assert_eq!(said, [&Did::Said(true)], "the last that the browser hears");
         } else {
-            assert_eq!(did, []);
+            assert_eq!(said, [&Did::Said(true); 0]);
         }
-        assert_ne!(client.creates(3), decodes);
+        assert_eq!(did.is_empty(), !decodes);
+        assert_ne!(client.creates(3), may_be_why);
         drop(client);
         process.wait_until_all_is_over();
         assert_eq!(process.did(), []);

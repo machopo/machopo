@@ -104,8 +104,8 @@ pub use thread::{
 #[cfg(target_os = "linux")]
 pub use vaapi_video_decoder::VaapiVideoDecoders;
 pub use video_decoders::{
-    CantDecode, ClientVideoDecoders, Decoded, PastRoom, PictureDecoder, PictureDecoderFactory,
-    SizeChanged, UnfinishedPicture, VideoDecoders,
+    AllVideoDecoders, CantDecode, ClientVideoDecoders, Decoded, PastRoom, PictureDecoder,
+    PictureDecoderFactories, PictureDecoderFactory, SizeChanged, UnfinishedPicture, VideoDecoders,
 };
 #[cfg(target_os = "macos")]
 pub use video_toolbox_video_decoder::VideoToolboxDecoders;
