@@ -28,6 +28,9 @@ pub struct VideoConfig {
     pub rotation: VideoRotation,
     /// If it is said, by the file rather than in the pictures.
     pub color_space: Option<YuvColorSpace>,
+    /// Whether a page gives them piece by piece, not a file: they may go on in
+    /// another size.
+    pub is_pushed: bool,
     /// What the file has for the decoder before the first packet, in the form
     /// that the codec has.
     pub extra_data: Box<[u8]>,
@@ -154,6 +157,7 @@ mod tests {
                 pixel_aspect,
                 rotation,
                 color_space: None,
+                is_pushed: false,
                 extra_data: Box::default(),
             });
             assert_eq!(info.rotation, rotation);
@@ -181,6 +185,7 @@ mod tests {
             pixel_aspect: None,
             rotation: VideoRotation::None,
             color_space: None,
+            is_pushed: false,
             extra_data: Box::default(),
         };
         for (head, is_shown) in [(0x86, true), (0x84, false)] {

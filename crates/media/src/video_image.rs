@@ -457,6 +457,7 @@ mod tests {
                 pixel_aspect: None,
                 rotation: VideoRotation::Quarter,
                 color_space: Some(HD),
+                is_pushed: false,
                 extra_data: Box::default(),
             };
             let info = DecodedInfo {

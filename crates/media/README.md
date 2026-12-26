@@ -170,7 +170,7 @@ decoder.finish();                                          // 沒有下一包了
 - **`Demuxer` 和 `AudioDecoder` 是自己的介面**：解碼的是 Symphonia（`symphonia_decoder`），AAC 和 Opus 是 FFmpeg（`ffmpeg_audio_decoder`）；拆檔案的 WAV、FLAC、Ogg 是 Symphonia（`symphonia_demuxer`），MP3 和 `.aac`（`mpeg_audio_demuxer`、`mp3_frame`、`adts`）、MP4（`mp4_demuxer`）和 WebM（`webm_demuxer`）是自己的。同一種檔案可以換解碼器，也可以換拆檔案的。
 - **認檔案看開頭 8 個位元組**：認不得的當成 MP3 或 `.aac`，在前 64 KiB 找得到連續兩個同一種的 frame 才算（和 FFmpeg 一樣），找不到就是播不了的檔案。
 - **影像的由 FFmpeg 解**（`ffmpeg_video_decoder`），開幾條 thread 照畫面的大小（Chromium 對 H.264 的算法，VP9 也用它）。每條各拿到一包之後才會有第一張。
-- **畫面怎麼顯示只在 `VideoFrame::new` 決定**：解碼器說的是串流寫了什麼，顯示時多大、什麼色彩由它算，誰解的看起來才會一樣。像素的形狀先聽檔案的，色彩先聽串流的（Chromium 的順序）；色彩都沒說時照高度猜，不到 720 是 BT.601，其他的是 BT.709。
+- **畫面怎麼顯示只在 `VideoFrame::new` 決定**：解碼器說的是串流寫了什麼，顯示時多大、什麼色彩由它算，誰解的看起來才會一樣。像素的形狀先聽檔案的，色彩先聽串流的（Chromium 的順序）；色彩都沒說時，開檔案的照高度猜，不到 720 是 BT.601，其他的是 BT.709；網頁一段一段給的一律是 BT.709（`VideoConfig::is_pushed`），中途換大小時顏色才不會跳。
 - **一張畫面也是一張圖片**（`VideoFrame::image`，`video_image`）：轉正的 RGBA，raster 第一次畫到時才轉，留到沒有人拿著那張為止，所以同一張不管畫幾次、問幾次都只轉一次。像素不是正方形的不在這裡拉開，由畫的人照 `shown_size` 縮放。一次做 16 個像素，用 `i16` 的整數，1080p 一張約 3 ms。
 - **FFmpeg 的聲音解碼器跳了之後重開一個**（約 0.1 ms）：它自己的 `flush` 會留著 HE-AAC 的一點聲音，回到檔案開頭時聽得到（最大到 0.5，43 ms）。跳到別的地方有多解的那 1 秒蓋過去。
 - **MP3 自己拆是為了拖曳**：檔案裡沒有寫時間，Symphonia 只會照比例跳，或從頭讀過去。

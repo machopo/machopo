@@ -437,6 +437,7 @@ fn pictures(trak: &[u8], (kind, entry): ([u8; 4], &[u8])) -> Option<VideoConfig>
         pixel_aspect: pasp.filter(is_ratio).or(by_track.filter(is_ratio)),
         rotation,
         color_space: colors.or(by_codec),
+        is_pushed: false,
         extra_data: extra_data.into(),
     })
 }

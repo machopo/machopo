@@ -161,6 +161,7 @@ impl PictureTrack {
                 pixel_aspect: aspect().filter(|_| is_known && shown != size),
                 rotation: VideoRotation::None,
                 color_space: colors,
+                is_pushed: false,
                 // Its pictures say all that is needed.
                 extra_data: Box::default(),
             },

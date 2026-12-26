@@ -891,6 +891,7 @@ pub(crate) mod tests {
             pixel_aspect: None,
             rotation: VideoRotation::None,
             color_space: None,
+            is_pushed: true,
             extra_data: Box::default(),
         })
     }

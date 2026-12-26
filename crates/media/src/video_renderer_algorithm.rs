@@ -621,6 +621,7 @@ mod tests {
             pixel_aspect: None,
             rotation: VideoRotation::None,
             color_space: None,
+            is_pushed: false,
             // Lengths are of 4 bytes.
             extra_data: [1, 100, 0, 12, 0xff].into(),
         }

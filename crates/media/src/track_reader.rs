@@ -729,6 +729,7 @@ mod tests {
                 pixel_aspect: None,
                 rotation: VideoRotation::None,
                 color_space: None,
+                is_pushed: false,
                 extra_data: Box::default(),
             },
             shown: at(1),

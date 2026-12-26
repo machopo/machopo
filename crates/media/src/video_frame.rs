@@ -98,7 +98,10 @@ impl VideoFrame {
         let natural_size = |size| aspect.map_or(size, |aspect| natural_size(size, aspect));
         let color_space = color_space(info.matrix.into(), info.is_full_range)
             .or(config.color_space)
-            .unwrap_or_else(|| guess(info.is_full_range, natural_size(config.size).height));
+            .unwrap_or_else(|| {
+                let height = natural_size(config.size).height;
+                guess(info.is_full_range, config.is_pushed, height)
+            });
         let gpu_image = match &pixels {
             VideoPixels::InMemory(_) => None,
             VideoPixels::OnGpu(picture) => Some(Arc::new(GpuImage::new(
@@ -161,11 +164,15 @@ pub(crate) fn natural_size(size: Size, (width, height): (u32, u32)) -> Size {
 /// What the colors most likely are of a video that is `height` high, if neither
 /// its file nor its stream says: JPEG's if it has the full range, or else those
 /// of SD or of HD (as Chromium has it).
-fn guess(is_full_range: bool, height: u32) -> YuvColorSpace {
-    let (matrix, range) = match (is_full_range, height) {
-        (true, _) => (YuvMatrix::Bt601, YuvRange::Full),
-        (false, ..720) => (YuvMatrix::Bt601, YuvRange::Limited),
-        (false, _) => (YuvMatrix::Bt709, YuvRange::Limited),
+///
+/// Those that a page pushes are HD's however high they are. A small one is most likely
+/// made from a large one, and the colors aren't to change where the page goes
+/// over from one to the other.
+fn guess(is_full_range: bool, is_pushed: bool, height: u32) -> YuvColorSpace {
+    let (matrix, range) = match (is_full_range, is_pushed, height) {
+        (true, ..) => (YuvMatrix::Bt601, YuvRange::Full),
+        (false, false, ..720) => (YuvMatrix::Bt601, YuvRange::Limited),
+        (false, ..) => (YuvMatrix::Bt709, YuvRange::Limited),
     };
     YuvColorSpace { matrix, range }
 }
@@ -183,6 +190,7 @@ mod tests {
             pixel_aspect: None,
             rotation: VideoRotation::Quarter,
             color_space: None,
+            is_pushed: false,
             extra_data: Box::default(),
         };
         config(&mut track);
@@ -278,6 +286,28 @@ mod tests {
         assert_eq!(by_size((1280, 719), None), space(sd, limited));
         assert_eq!(by_size((1280, 719), Some((9, 10))), space(hd, limited));
         assert_eq!(by_size((1280, 719), Some((10, 9))), space(sd, limited));
+
+        // One that a page pushes looks the same in all sizes, but is what is said, too.
+        let pushed = |height, matrix, is_full_range, file| {
+            let info = DecodedInfo {
+                matrix,
+                is_full_range,
+                ..INFO
+            };
+            let track = |config: &mut VideoConfig| {
+                config.size = Size::new(320, height);
+                config.color_space = file;
+                config.is_pushed = true;
+            };
+            frame(track, info).color_space
+        };
+        for height in [180, 719, 720] {
+            assert_eq!(pushed(height, 2, false, None), space(hd, limited));
+            assert_eq!(pushed(height, 2, true, None), space(sd, full));
+            assert_eq!(pushed(height, 6, false, None), space(sd, limited));
+            let file = Some(space(sd, limited));
+            assert_eq!(pushed(height, 2, false, file), space(sd, limited));
+        }
     }
 
     #[test]

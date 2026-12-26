@@ -12,6 +12,7 @@ use crate::ebml::{Element, Number, elements, unsigned};
 use crate::fields::Fields;
 use crate::packet_times::{MICROSECONDS, most_off, scale, time_of};
 use crate::stream_parser::{ByteQueue, CodedFrame, InitSegment, Parsed, StreamParser, TrackKind};
+use crate::video::VideoConfig;
 use crate::vorbis::Vorbis;
 use crate::webm_demuxer::{
     BLOCK, BLOCK_DURATION, BLOCK_GROUP, CLUSTER, CUES, DISCARD_PADDING, INFO, SEEK_HEAD, SEGMENT,
@@ -421,7 +422,10 @@ impl Tracks {
         }
         let init = InitSegment {
             audio: sound.as_ref().map(|track| track.config.clone()),
-            video: pictures.as_ref().map(|track| track.config.clone()),
+            video: pictures.as_ref().map(|track| VideoConfig {
+                is_pushed: true,
+                ..track.config.clone()
+            }),
             duration: info.duration.map(|end| time_of(end, NANOSECONDS)),
         };
         let tracks = Self {
@@ -673,7 +677,11 @@ mod tests {
             };
             let audio = demuxer.audio().map(|audio| &audio.config);
             assert_eq!(init.audio.as_ref(), audio, "{name}");
-            assert_eq!(init.video.as_ref(), demuxer.video(), "{name}");
+            let video = demuxer.video().map(|video| VideoConfig {
+                is_pushed: true,
+                ..video.clone()
+            });
+            assert_eq!(init.video, video, "{name}");
             let len = demuxer.video_len().unwrap();
             assert!(
                 init.duration.unwrap().abs_diff(len).as_millis() < 10,

@@ -180,7 +180,10 @@ impl Fragmented {
         });
         let init = InitSegment {
             audio: audio.transpose()?,
-            video: pictures.as_ref().map(|(_, config)| config.clone()),
+            video: pictures.as_ref().map(|(_, config)| VideoConfig {
+                is_pushed: true,
+                ..config.clone()
+            }),
             duration: movie.duration(),
         };
         if init.audio.is_none() && init.video.is_none() {
@@ -452,7 +455,11 @@ pub(crate) mod tests {
             };
             let audio = &demuxer.audio().unwrap().config;
             assert_eq!(init.audio.as_ref(), Some(audio), "{name}");
-            assert_eq!(init.video.as_ref(), demuxer.video(), "{name}");
+            let video = demuxer.video().map(|video| VideoConfig {
+                is_pushed: true,
+                ..video.clone()
+            });
+            assert_eq!(init.video, video, "{name}");
             assert_eq!(init.duration, None, "{name}");
 
             let (mut sounds, mut pictures, mut segments) = (0, 0, 0);

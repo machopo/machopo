@@ -356,6 +356,7 @@ fn config(size: (u32, u32), said: Vec<u8>) -> VideoConfig {
         pixel_aspect: None,
         rotation: VideoRotation::None,
         color_space: None,
+        is_pushed: false,
         extra_data: said.into(),
     }
 }

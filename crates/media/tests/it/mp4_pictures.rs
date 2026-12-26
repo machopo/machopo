@@ -1342,6 +1342,7 @@ fn it_says_how_its_pictures_are_shown() {
         pixel_aspect: None,
         rotation: VideoRotation::None,
         color_space: None,
+        is_pushed: false,
         extra_data: RECORD.into(),
     };
     assert_eq!(config(|_| ()), plain);
@@ -1440,6 +1441,7 @@ fn they_may_be_vp9() {
         pixel_aspect: None,
         rotation: VideoRotation::None,
         color_space: None,
+        is_pushed: false,
         extra_data: [].into(),
     };
     let (sd, hd) = (YuvMatrix::Bt601, YuvMatrix::Bt709);

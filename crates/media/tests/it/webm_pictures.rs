@@ -853,6 +853,7 @@ fn it_says_how_its_pictures_are_shown() {
         pixel_aspect: None,
         rotation: VideoRotation::None,
         color_space: None,
+        is_pushed: false,
         extra_data: [].into(),
     };
     let size = (320, 240);

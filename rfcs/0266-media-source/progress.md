@@ -23,7 +23,8 @@
 | 3a 拿真的播放器和網站試，找出擋住它們的 | ✅ | 2026-12-26 |
 | 3b 字幕的軌的介面 | ✅ | 2026-12-26 |
 | 3c 一個指令跑真的播放器 | ✅ | 2026-12-26 |
-| 3d 剩下的：沒寫色彩的影片、整段的檢查、三個平台的驗證 | | |
+| 3d 沒寫色彩的影片 | ✅ | 2026-12-26 |
+| 3e 整段的檢查、三個平台的驗證 | | |
 
 ## 驗收
 
@@ -70,6 +71,7 @@
 | | 有字幕的串流播得出來 | `python3 scripts/test.py players subtitles dash-mp4` |
 | 3c | 四個播放器播 HLS、DASH 和直播，21 種 | `python3 scripts/test.py players` |
 | | 那個工具自己的 | `python3 scripts/players/players_test.py` |
+| 3d | 推進來的影片沒寫色彩時，多高都是 BT.709；寫了的照它；開檔案的照舊看高度 | `cargo test -p media --lib -- its_colors_are_what_is_said it_is_what_the_file_is` |
 
 ## 做過的檢查
 
@@ -214,4 +216,21 @@
 - `test.py players`（Linux，debug build）：21 種在 machopo 和 Chrome for Testing 152 上都過，machopo 連跑四輪都過，一輪約 40 秒（12 個同時）。
 - 它抓得到：拿掉 `addTextTrack()`，只有 dash.js 播有字幕的失敗，就是 3b 之前的樣子；不理 `timestampOffset`，三個直播都失敗。工具自己的 mutation test 33 個都抓到。
 - 寫的時候在 Chrome 上先失敗、是檢查寫錯的兩個：hls.js 的直播 `duration` 不是無限大；video.js 換畫質時不丟已經下載的，要等播到後面才看得到，所以把它往前存的減到 4 秒。
-- 對照截圖時看到：影片沒寫色彩、高度不到 720 時，顏色和 Chrome 不同（純綠和偏暗的綠）。Chromium 自己去讀的檔案才照高度猜，MSE 的 MP4 和 WebM 沒寫時一律 BT.709（`mp4_stream_parser.cc`、`webm_video_client.cc`）；Firefox 兩種都照高度猜（`DefaultColorSpace`）；WebKit 不填，交給系統。還沒決定（README 的「待決定」）。
+- 對照截圖時看到：影片沒寫色彩、高度不到 720 時，顏色和 Chrome 不同（純綠和偏暗的綠）。Chromium 自己去讀的檔案才照高度猜，MSE 的 MP4 和 WebM 沒寫時一律 BT.709（`mp4_stream_parser.cc`、`webm_video_client.cc`）；Firefox 兩種都照高度猜（`DefaultColorSpace`）；WebKit 不填，交給系統。3d 決定。
+
+**3d**：
+
+- 同一部影片（綠色、沒寫色彩）在 Chrome for Testing 152 和 machopo（Linux，debug build，CPU 解碼）裡畫到 canvas，讀綠色那一格的 G：216 是照 BT.709 換算的，255 是 BT.601。
+
+  | | Chrome，MSE | Chrome，檔案 | machopo，MSE | machopo，檔案 |
+  | --- | --- | --- | --- | --- |
+  | MP4，320×180 | 216 | 255 | 216（原來是 255） | 255 |
+  | MP4，1280×720 | 216 | 216 | 216 | 216 |
+  | WebM，640×360 | 255 | 255 | 216 | 255 |
+  | WebM，1280×720 | 255 | 255 | 216 | 216 |
+  | WebM 拿掉色彩標記，640×360 | 216 | 255 | 216 | 255 |
+  | WebM 拿掉色彩標記，1280×720 | 216 | 255 | 216 | 216 |
+
+- 所以 3c 寫的「Chromium 的 WebM 沒寫時一律 BT.709」只對沒有色彩標記（`Colour`）的成立。`ffmpeg` 做的有標記，裡面只有範圍、沒有矩陣：Chromium 看到標記就照它的，等於沒說，最後照 Skia 的預設，是 BT.601。
+- `cargo test`：`media` 單元 236 個、整合 414 個，`renderer` 460 個，都過；這兩個的 clippy 也過。`test.py players` 21 種都過。
+- mutation test 8 個都抓到。

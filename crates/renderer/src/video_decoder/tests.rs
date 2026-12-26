@@ -777,6 +777,7 @@ fn track(codec: media::VideoCodec) -> VideoConfig {
         pixel_aspect: None,
         rotation: VideoRotation::Quarter,
         color_space: None,
+        is_pushed: false,
         extra_data: b"avcC".as_slice().into(),
     }
 }
