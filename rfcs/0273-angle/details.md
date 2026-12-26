@@ -160,6 +160,29 @@ ANGLE 的 repo 替每一版 Chromium 開一條 `chromium/<號碼>` 的分支（c
 
 所以檢查不貴，真的換才貴：換一次相當於幾十次小的繪圖。
 
+## WebGL 在哪條 thread 上
+
+`Display` 不能換 thread（「已決定的事項」第 12 條），所以在哪條 thread 打開 ANGLE，所有網頁的 WebGL 就在哪條上跑。
+
+**一個呼叫會把 thread 卡住多久**（2026-12-27，這台，`gl_angle` 的 release，1080p，三種大小的 ray marching shader，每次都是驅動沒看過的，各 3 次；`target/` 裡的小程式，沒有留）：
+
+| shader | `glCompileShader` 到問完連結好了沒 | 第一次畫：呼叫回來 | 第二次畫：呼叫回來 | 第二次畫：GPU 畫完 |
+| --- | --- | --- | --- | --- |
+| 1 KB | 1.5 到 2.1 ms | 32 到 39 ms | 0.03 ms | 7 到 8 ms |
+| 2 KB | 1.4 到 2.0 ms | 156 到 187 ms | 0.03 ms | 51 到 53 ms |
+| 3 KB | 1.9 到 2.6 ms | 527 到 541 ms | 0.03 ms | 276 到 278 ms |
+| 7 KB（只量呼叫） | 3.3 到 6.2 ms | 8.7 到 9.0 秒 | | |
+
+- 卡住的是驅動編譯 shader：第一次畫的時候才編，而且在叫它的那條 thread 上。lavapipe 也是（同樣三種，32 到 445 ms）。
+- 這幾支故意寫得重（一個迴圈套一個迴圈），一般網頁的多半輕得多；但是網頁要寫多重都可以。
+- GPU 是同一顆：網頁畫得太重，視窗照樣會慢，和在哪條 thread 上無關。
+
+**三家**（2026-12-27，各自的 `main`）：
+
+- **Chromium**：在 `CrGpuMain`，Viz 畫視窗也在這條。一個排程器（`gpu/command_buffer/service/scheduler.cc`）決定先做誰的，只在兩個指令之間讓（`CommandBufferStub` 問 `ShouldYield`），一個指令卡住時沒有辦法。
+- **Firefox**：自己一條（`CanvasRenderer`，`gfx/ipc/CanvasRenderThread.cpp`），所有網頁共用，堆疊 4 MB（ANGLE 編某些 shader 時用得很深）。Linux 上 nouveau 和舊的 NVIDIA 驅動例外：它們的 GL 不能在兩條 thread 上用，退回畫視窗的那條。
+- **WebKit**：自己一條（`RemoteGraphicsContextGL work queue`），所有網頁共用。
+
 ## 什麼時候打開 ANGLE
 
 - **macOS**：GPU process 一開始就在 sandbox 裡，打開驅動要的東西都在它准許的清單上，所以第一次有網頁用 WebGL 時才開，沒用到的人不付代價【推論，要在 Mac 上確認 ANGLE 要的也在清單上】。

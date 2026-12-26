@@ -129,7 +129,9 @@ ANGLE 有自己的 device，和 Viz 的（wgpu）不是同一個，所以圖要�
 
 ## 待決定
 
-沒有。每一段開始前再列那一段要決定的事。
+第 3 段（Linux）：
+
+1. WebGL 在哪條 thread 上跑：自己一條，或和 Viz 畫視窗的同一條（`CrGpuMain`）。查到的和量的在 `details.md` 的「WebGL 在哪條 thread 上」。
 
 ## 之後的可能
 
