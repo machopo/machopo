@@ -276,6 +276,40 @@ fn required_optional_read_write_read_only() {
     );
 }
 
+/// What an element's attribute decides of it for its descendants too
+/// (`:read-write`, `:lang()`, `:dir()`) is asked of it by its siblings.
+#[test]
+fn an_inherited_states_attribute_styles_the_siblings_after_it() {
+    for (asked, name, value) in [
+        (":read-write", "contenteditable", "true"),
+        (":not(:read-only)", "contenteditable", "true"),
+        (":lang(fr)", "lang", "fr"),
+        (":dir(rtl)", "dir", "rtl"),
+    ] {
+        for after in ["+ p", "~ i", "+ p b", "~ i u"] {
+            println!("{asked} {after}");
+            let mut page = Page::new(&format!(
+                "<!doctype html><style>div{asked} {after} {{ width: 1px }}</style>\
+                 <div id=d></div><p id=p><b id=b></b></p><i id=i><u id=u></u></i>"
+            ));
+            // The debug build's check walks down to what it checks.
+            page.engine.set_verify_for_testing(false);
+            page.recalc();
+            for wide in [true, false] {
+                page.change_at("d", |cx, d| {
+                    if wide {
+                        cx.set_attribute(d, name, value);
+                    } else {
+                        cx.remove_attribute(d, name);
+                    }
+                });
+                let style = page.style(&after[after.len() - 1..]);
+                assert_eq!(style.box_data.width == computed_style::Size::Px(1.0), wide);
+            }
+        }
+    }
+}
+
 /// An element that is editable or an editing host matches `:read-write`
 /// (an `<input>` or `<textarea>` by its own state only); an ancestor's
 /// `contenteditable` changing styles what is below it again.

@@ -3103,7 +3103,7 @@ fn style_single_node<'s>(
     if wm == WorkMode::LocalOnly && (below_mode != Mode::Clean || animated_children) {
         match below_mode {
             Mode::Subtree => out_flags |= OUT_DELEGATE_CHILDREN_SUBTREE,
-            Mode::Element => out_flags |= OUT_DELEGATE_CHILDREN_ELEMENT,
+            Mode::Element | Mode::Place => out_flags |= OUT_DELEGATE_CHILDREN_ELEMENT,
             Mode::Clean => out_flags |= OUT_DELEGATE_CHILDREN_ANIMATED,
         }
     }

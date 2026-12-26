@@ -371,6 +371,8 @@ fn complex_selectors_combinators_nth_lang_dir_quirks_and_ancestor_siblings() {
     html.push_str("</section></main>");
 
     compare_single_vs_parallel(&html, 8, |page, is_parallel| {
+        // Its check of what is below those that moved is made on one thread.
+        page.engine.set_verify_for_testing(false);
         page.recalc();
         if is_parallel {
             assert!(page.engine.parallel_walks_for_testing() >= 1);

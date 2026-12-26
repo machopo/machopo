@@ -138,6 +138,25 @@
 
 50 條規則，不重複的 selector 53 個。33 個的 `:has()` 在 subject 位置，20 個不在。括號裡用到的：class、標籤名稱、id、屬性（`style`、`hidden`、`aria-hidden`、`role`、`visibility`）、`:hover`、`:active`、`:focus-visible`、`:focus-within`。有子元素（`>`）和下一個兄弟（`+`）的。
 
+### 位置寫在前面的規則
+
+2026-12-26，每個網站載入 5 秒後讀它的樣式表（shadow tree 的也算），數 selector：
+
+| | selector | 上面問到位置（`:first-child` 這類） | 上面有 `+`、`~` | 不重複的 | 其中 subject 沒有名稱的 |
+| --- | --- | --- | --- | --- | --- |
+| GitHub 的 repo 首頁 | 20,621 | 127 | 71 | 184 | 15 |
+| apple.com | 6,520 | 93 | 123 | 163 | 0 |
+| Stack Overflow | 15,933 | 34 | 14 | 39 | 0 |
+| YouTube 的影片頁 | 32,171 | 22 | 13 | 33 | 5 |
+| The Verge | 4,245 | 20 | 20 | 38 | 1 |
+| Wikipedia 的條目 | 3,334 | 7 | 22 | 29 | 0 |
+| `www.bbc.com` | 1,139 | 7 | 0 | 6 | 0 |
+| MDN 的 `:has` | 1,463 | 6 | 0 | 6 | 4 |
+| web.dev | 38 | 0 | 0 | 0 | 0 |
+
+- 有「上面有 `+`、`~`」的六個，改之前位置變了就整棵重算，所以問題被蓋住。BBC 和 MDN 沒有，會留著舊的樣子。
+- 例子：BBC 的 `.NFunO:first-of-type hr`，YouTube 的 `.iv-promo-txt p:first-child span`，MDN 的 `.bc-table tr:not(:first-of-type) .bc-feature`。
+
 ### WPT
 
 `css/selectors/` 底下檔名有 `has` 的 99 份（reference 不算），debug build，用 `test.py wpt --all` 跑：83 份全過。沒過的 16 份：
@@ -199,6 +218,12 @@
 - **括號裡的 `:is()`、`:where()`、`:not()` 有複雜的 selector 時**：另外抽出 invalidation set。
 - 一個元素要比對好幾條 `:has()` 時，用 bloom filter 先擋掉子樹裡沒有的名稱（`check_pseudo_has_fast_reject_filter.cc`）：4,096 bit，放標籤名稱、id、class、屬性名稱。第一條照常找，第二條才建；元素上另外記「有好幾條」，之後重算時第一條就建。祖先有建好的就拿來用。
 - 比對的結果在上下的元素之間共用（`check_pseudo_has_cache_scope.cc`）：找到時，上面的祖先都記成符合；找完都沒有時，記住整塊看過了。我們只記同一個元素、同一條的結果。
+
+位置（`core/dom/container_node.cc` 的 `CheckForSiblingStyleChanges`，`core/css/style_engine.cc` 的 `ScheduleNthPseudoInvalidations`）：
+
+- `:first-child`、`:last-child`、`:only-child`：把新的第一個（最後一個）當成「這個 pseudo-class 的狀態變了」，和 `:hover` 變了走同一條路，底下照 descendant invalidation set 找。
+- `:nth-*`、`:*-of-type`：所有的規則合成一份 `NthSiblingInvalidationSet`，掛在父元素上，對每個子元素用，底下找裡面任何一條規則的 subject。
+- `+`、`~`：照進出的元素自己的 class、id、屬性找 sibling invalidation set，不看位置。
 
 ### Firefox
 

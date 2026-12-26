@@ -4,7 +4,9 @@
 //! feature an ancestor's compound uses, the features of the descendants to
 //! style again (a descendant set); for each one a compound left of a
 //! sibling combinator uses, which later siblings, how far, and what below
-//! them (a sibling set). They are applied in the style walk itself, not in
+//! them (a sibling set); and for a change of an element's place among its
+//! siblings, which some rule asks of an ancestor, what to style again below
+//! it (a set by place). They are applied in the style walk itself, not in
 //! a pass of their own, and not kept on elements: the element whose
 //! attributes changed looks its changes up as the walk reaches it, and
 //! hands the sets down to its children and on to its later siblings
@@ -59,8 +61,8 @@ pub(crate) fn pseudo_class_state(class: &PseudoClass) -> u32 {
 /// input's `type` decides which apply).
 pub(crate) fn pseudo_class_attributes(class: &PseudoClass) -> &'static [NameId] {
     use names::local::{
-        CHECKED, DIR, DISABLED, HREF, LANG, MULTIPLE, NAME, OPEN, PLACEHOLDER, READONLY, REQUIRED,
-        SELECTED, SIZE, TYPE, VALUE,
+        CHECKED, CONTENTEDITABLE, DIR, DISABLED, HREF, LANG, MULTIPLE, NAME, OPEN, PLACEHOLDER,
+        READONLY, REQUIRED, SELECTED, SIZE, TYPE, VALUE,
     };
     match class {
         PseudoClass::Link | PseudoClass::AnyLink | PseudoClass::Visited => &[HREF],
@@ -75,9 +77,10 @@ pub(crate) fn pseudo_class_attributes(class: &PseudoClass) -> &'static [NameId] 
         PseudoClass::Indeterminate => &[TYPE, VALUE, NAME],
         PseudoClass::Disabled | PseudoClass::Enabled => &[DISABLED],
         PseudoClass::Required | PseudoClass::Optional => &[REQUIRED, TYPE],
-        // An editable element's `contenteditable` restyles its subtree
-        // whatever the rules (`for_descendants`).
-        PseudoClass::ReadOnly | PseudoClass::ReadWrite => &[READONLY, DISABLED, TYPE],
+        // An ancestor's `contenteditable` too (`for_descendants`).
+        PseudoClass::ReadOnly | PseudoClass::ReadWrite => {
+            &[READONLY, DISABLED, TYPE, CONTENTEDITABLE]
+        }
         PseudoClass::PlaceholderShown => &[PLACEHOLDER, VALUE, TYPE],
         // An option's `selected`.
         PseudoClass::Default => &[CHECKED, SELECTED, TYPE],
@@ -197,6 +200,14 @@ pub(crate) struct InvalidationFeatures {
 }
 
 impl InvalidationFeatures {
+    /// What finds every element.
+    pub(crate) fn every() -> Self {
+        Self {
+            any: true,
+            ..Self::default()
+        }
+    }
+
     /// What finds what `compound` (its components, any order) matches.
     pub(crate) fn of(compound: &[&Component<Impl>]) -> Self {
         let mut features = Self::default();
@@ -623,6 +634,154 @@ impl SiblingInvalidations {
     }
 }
 
+/// Whether what `component` matches depends on its element's place among its
+/// siblings, or on its children coming and going (`:empty`: a host or a slot
+/// has elements below it all the same, `:host(:empty) a`).
+fn asks_place(component: &Component<Impl>) -> bool {
+    // Those of the run of siblings its subject ends.
+    let any = |selector: &Selector<Impl>| {
+        for component in selector.iter_raw_match_order() {
+            match component {
+                Component::Combinator(Combinator::PseudoElement) => {}
+                Component::Combinator(combinator) => return combinator.is_sibling(),
+                component if asks_place(component) => return true,
+                _ => {}
+            }
+        }
+        false
+    };
+    match component {
+        Component::Nth(_) | Component::NthOf(_) | Component::Empty => true,
+        Component::Is(list) | Component::Where(list) | Component::Negation(list) => {
+            list.slice().iter().any(any)
+        }
+        Component::Host(Some(inner)) => any(inner),
+        _ => false,
+    }
+}
+
+/// What to style again below an element whose place among its siblings
+/// changed, for the rules that ask an ancestor its place (`li:first-child
+/// a`, `.a + .b .c`): by a feature the rule says that ancestor has, the
+/// features to find below it. Blink's sets for `:first-child` and
+/// `:last-child`, and its `NthSiblingInvalidationSet`, which is one for all
+/// the rules, whichever element they ask of.
+#[derive(Debug, Default)]
+struct PlaceInvalidations {
+    classes: FxHashMap<NameId, InvalidationFeatures>,
+    ids: FxHashMap<String, InvalidationFeatures>,
+    attributes: FxHashMap<NameId, InvalidationFeatures>,
+    names: FxHashMap<NameId, InvalidationFeatures>,
+    /// For an ancestor the rule says no feature of.
+    any: InvalidationFeatures,
+}
+
+impl PlaceInvalidations {
+    /// Adds what `selector` asks its place of among the elements above the
+    /// one it matches, `below` being what finds its subject: of the last
+    /// one of each run of siblings, if a place in the run decides it.
+    fn add_above(&mut self, selector: &Selector<Impl>, below: &InvalidationFeatures) {
+        // The run's last compound, once past the subject's run.
+        let mut compound = Vec::new();
+        let (mut above, mut last, mut asked) = (false, true, false);
+        for component in selector.iter_raw_match_order() {
+            match component {
+                Component::Combinator(Combinator::PseudoElement) => {}
+                Component::Combinator(combinator) if combinator.is_sibling() => {
+                    asked = true;
+                    last = false;
+                }
+                Component::Combinator(_) => {
+                    if above && asked {
+                        self.add(&compound, below);
+                    }
+                    compound.clear();
+                    (above, last, asked) = (true, true, false);
+                }
+                component => {
+                    if last {
+                        compound.push(component);
+                    }
+                    asked |= asks_place(component);
+                    self.add_nested(component, below);
+                }
+            }
+        }
+        if above && asked {
+            self.add(&compound, below);
+        }
+    }
+
+    /// The same of the lists nested in `component`.
+    fn add_nested(&mut self, component: &Component<Impl>, below: &InvalidationFeatures) {
+        let mut add = |selectors: &[Selector<Impl>]| {
+            for selector in selectors {
+                self.add_above(selector, below);
+            }
+        };
+        match component {
+            Component::Is(list) | Component::Where(list) | Component::Negation(list) => {
+                add(list.slice());
+            }
+            Component::NthOf(data) => add(data.selectors()),
+            _ => {}
+        }
+    }
+
+    /// Adds `below` for the elements `compound` matches.
+    fn add(&mut self, compound: &[&Component<Impl>], below: &InvalidationFeatures) {
+        let Some(at) = InvalidationFeatures::of_compound(compound) else {
+            self.any.add(below);
+            return;
+        };
+        for id in at.ids {
+            self.ids.entry(id).or_default().add(below);
+        }
+        for (sets, features) in [
+            (&mut self.classes, at.classes),
+            (&mut self.attributes, at.attributes),
+            (&mut self.names, at.names),
+        ] {
+            for feature in features {
+                sets.entry(feature).or_default().add(below);
+            }
+        }
+    }
+
+    /// Adds to `below` what `element`'s new place styles again below it.
+    fn find<'gc>(&self, cx: &Cx<'_, 'gc>, element: NodeRef<'gc>, below: &mut InvalidationFeatures) {
+        below.add(&self.any);
+        if !self.ids.is_empty()
+            && let Some(id) = cx.attribute_value_by_id(element, names::ID)
+            && let Some(set) = self.ids.get(&id.borrow().to_str().to_ascii_lowercase())
+        {
+            below.add(set);
+        }
+        if !self.classes.is_empty() {
+            for class in cx.class_names(element).iter() {
+                if let Some(set) = self.classes.get(&class.lower) {
+                    below.add(set);
+                }
+            }
+        }
+        if !self.attributes.is_empty() {
+            for name in (0..cx.attribute_count(element))
+                .filter_map(|index| cx.attribute_name_at(element, index))
+            {
+                if let Some(set) = self.attributes.get(&name.local()) {
+                    below.add(set);
+                }
+            }
+        }
+        if !self.names.is_empty()
+            && let Some(name) = cx.element_name(element)
+            && let Some(set) = self.names.get(&name.local)
+        {
+            below.add(set);
+        }
+    }
+}
+
 /// An index's invalidation sets: what its rules use of elements other than
 /// the ones they match.
 #[derive(Debug, Default)]
@@ -636,6 +795,7 @@ pub(crate) struct FeatureSets {
     #[cfg(debug_assertions)]
     pub(crate) all_ancestors: AncestorFeatures,
     siblings: SiblingInvalidations,
+    places: PlaceInvalidations,
     /// What rules use of an element's siblings that the sets don't say
     /// (`:nth-child(2 of .a)`, `:is(.a, .b) ~ .c`): a change of one styles
     /// its later siblings again.
@@ -644,6 +804,9 @@ pub(crate) struct FeatureSets {
     /// list uses (`:nth-last-child(1 of .a)`): a change of one styles its
     /// earlier siblings again too.
     earlier_fallback: AncestorFeatures,
+    /// One such list asks `:empty`: an element's children coming or going
+    /// styles its earlier siblings again too.
+    earlier_empty: bool,
     /// The same as `sibling_fallback` and `siblings` take, for the debug
     /// build's check (every later sibling, before the sets).
     #[cfg(debug_assertions)]
@@ -701,6 +864,8 @@ impl FeatureSets {
             matches!(component, Component::PseudoElement(p) if p.id().is_none() && *p != PseudoElement::Selection)
         });
         if !plain {
+            self.places
+                .add_above(selector, &InvalidationFeatures::every());
             self.any.add_selector(selector, false);
             #[cfg(debug_assertions)]
             self.all_ancestors.add_selector(selector, false);
@@ -712,11 +877,9 @@ impl FeatureSets {
         let subject = InvalidationFeatures::of(&compounds[0]);
         // What a change of an ancestor's feature styles again below it:
         // the elements with the subject's features, or all.
-        let below =
-            InvalidationFeatures::of_compound(&compounds[0]).unwrap_or(InvalidationFeatures {
-                any: true,
-                ..InvalidationFeatures::default()
-            });
+        let below = InvalidationFeatures::of_compound(&compounds[0])
+            .unwrap_or_else(InvalidationFeatures::every);
+        self.places.add_above(selector, &below);
         let mut ancestors = AncestorFeatures::default();
         for (index, compound) in compounds.iter().enumerate() {
             // Positions counted among siblings that match a list, or
@@ -740,12 +903,10 @@ impl FeatureSets {
                         && data.nth_data().ty.is_from_end()
                     {
                         self.earlier_fallback.add_nested(component, true);
+                        self.earlier_empty |= nests(component, |c| matches!(c, Component::Empty));
                     }
                     if nests(component, |c| matches!(c, Component::Empty)) {
-                        let every = InvalidationFeatures {
-                            any: true,
-                            ..InvalidationFeatures::default()
-                        };
+                        let every = InvalidationFeatures::every();
                         let set = SiblingInvalidation {
                             reach: None,
                             siblings: every.clone(),
@@ -850,7 +1011,15 @@ impl FeatureSets {
             .iter()
             .flatten()
             .any(|component| matches!(component, Component::Host(_) | Component::Slotted(_)));
+        // Its own place decides what is in the scope.
+        let asked = combinators.first().is_some_and(Combinator::is_sibling)
+            || compounds[0].iter().any(|component| asks_place(component));
         if !plain {
+            let every = InvalidationFeatures::every();
+            self.places.add_above(selector, &every);
+            if asked {
+                self.places.add(&compounds[0], &every);
+            }
             self.any.add_selector(selector, true);
             #[cfg(debug_assertions)]
             self.all_ancestors.add_selector(selector, true);
@@ -868,6 +1037,11 @@ impl FeatureSets {
                 Some(root_feats) => left_targets.add(&root_feats),
                 None => left_targets.any = true,
             }
+        }
+
+        self.places.add_above(selector, &left_targets);
+        if asked {
+            self.places.add(&compounds[0], targets);
         }
 
         let mut self_ancestors = AncestorFeatures::default();
@@ -893,12 +1067,10 @@ impl FeatureSets {
                         && data.nth_data().ty.is_from_end()
                     {
                         self.earlier_fallback.add_nested(component, true);
+                        self.earlier_empty |= nests(component, |c| matches!(c, Component::Empty));
                     }
                     if nests(component, |c| matches!(c, Component::Empty)) {
-                        let every = InvalidationFeatures {
-                            any: true,
-                            ..InvalidationFeatures::default()
-                        };
+                        let every = InvalidationFeatures::every();
                         let set = SiblingInvalidation {
                             reach: None,
                             siblings: every.clone(),
@@ -972,8 +1144,21 @@ impl FeatureSets {
         out.earlier |= self.earlier_fallback.uses(changes);
     }
 
-    /// The sibling sets for an element whose children changed (`:empty`).
+    /// Adds to `below` what `element`'s new place among its siblings styles
+    /// again below it.
+    pub(crate) fn place_changed<'gc>(
+        &self,
+        cx: &Cx<'_, 'gc>,
+        element: NodeRef<'gc>,
+        below: &mut InvalidationFeatures,
+    ) {
+        self.places.find(cx, element, below);
+    }
+
+    /// What an element whose children changed (`:empty`) styles again of
+    /// its siblings.
     pub(crate) fn empty_changed<'s>(&'s self, out: &mut Invalidated<'s>) {
         out.siblings.extend(&self.siblings.empty);
+        out.earlier |= self.earlier_empty;
     }
 }

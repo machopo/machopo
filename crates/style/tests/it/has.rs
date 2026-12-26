@@ -457,6 +457,56 @@ fn an_ancestors_attribute_counts() {
     assert_eq!(restyled, ["card", "end", "item", "text"]);
 }
 
+/// The element with the `:has()` may be the one whose attribute decides it:
+/// what is after it is styled again too, not only its subtree.
+#[test]
+fn an_attribute_of_the_element_with_the_has_counts_after_it() {
+    for (asked, name, value) in [
+        (":lang(fr)", "lang", "fr"),
+        (":dir(rtl)", "dir", "rtl"),
+        (":read-write", "contenteditable", "true"),
+        (":disabled", "disabled", ""),
+    ] {
+        for after in ["+ p", "~ p", "+ p b", "~ i"] {
+            println!("{asked} {after}");
+            let mut page = Page::new(&format!(
+                "<!DOCTYPE html><style>fieldset:has({asked}) {after} {{ width: 1px }}</style>\
+                 <div><fieldset id=f><button><u></u></button></fieldset>\
+                 <p id=p><b id=b></b></p><i id=i></i></div>",
+            ));
+            page.recalc();
+            let subject = &after[after.len() - 1..];
+            for wide in [true, false] {
+                page.change_at("f", |cx, f| match wide {
+                    true => cx.set_attribute(f, name, value),
+                    false => {
+                        cx.remove_attribute(f, name);
+                    }
+                });
+                let style = page.style(subject);
+                assert_eq!(style.box_data.width == computed_style::Size::Px(1.0), wide);
+            }
+        }
+    }
+    // Or a sibling of one it looked at, which it didn't.
+    for (asked, name, value) in [
+        (":lang(fr)", "lang", "fr"),
+        (":read-write", "contenteditable", "true"),
+    ] {
+        let mut page = Page::new(&format!(
+            "<!DOCTYPE html><style>div:has(+ p:nth-last-child(1 of {asked})) {{ width: 1px }}\
+             </style><main><div id=d></div><p id=p {name}={value}></p><p id=q></p></main>",
+        ));
+        page.recalc();
+        assert_eq!(
+            page.style("d").box_data.width,
+            computed_style::Size::Px(1.0)
+        );
+        page.change_at("q", |cx, q| cx.set_attribute(q, name, value));
+        assert_eq!(page.style("d").box_data.width, computed_style::Size::Auto);
+    }
+}
+
 /// An element to be styled whole anyway (it just came) is asked of too:
 /// what is above it isn't.
 #[test]
@@ -922,9 +972,11 @@ fn any_change_styles_what_a_new_engine_does() {
     }
 }
 
-struct Random {
+pub(crate) struct Random {
     /// The rules are a shadow tree's.
     shadow: bool,
+    /// The rules are of places, not `:has()` (`place`'s).
+    places: bool,
     state: u64,
     /// Numbers the elements made.
     made: u32,
@@ -941,6 +993,15 @@ impl Random {
             made: 0,
             seed,
             shadow: seed.is_multiple_of(4),
+            places: false,
+        }
+    }
+
+    /// One whose rules ask an ancestor its place among its siblings.
+    pub(crate) fn of_places(seed: u64) -> Self {
+        Self {
+            places: true,
+            ..Self::new(seed)
         }
     }
 
@@ -1005,22 +1066,24 @@ impl Random {
                         ":read-write",
                     ])
                 }
-                _ => {
-                    compound += self.pick(&[
-                        ":first-child",
-                        ":last-child",
-                        ":only-child",
-                        ":nth-child(2)",
-                        ":nth-last-child(2)",
-                        ":first-of-type",
-                        ":last-of-type",
-                        ":only-of-type",
-                        ":empty",
-                    ])
-                }
+                _ => compound += self.place(),
             }
         }
         compound
+    }
+
+    fn place(&mut self) -> &'static str {
+        self.pick(&[
+            ":first-child",
+            ":last-child",
+            ":only-child",
+            ":nth-child(2)",
+            ":nth-last-child(2)",
+            ":first-of-type",
+            ":last-of-type",
+            ":only-of-type",
+            ":empty",
+        ])
     }
 
     fn complex(&mut self, depth: usize) -> String {
@@ -1032,7 +1095,42 @@ impl Random {
         complex
     }
 
+    /// Rules that ask an ancestor its place, or a sibling of it.
+    fn css_of_places(&mut self) -> String {
+        (0..=self.below(2))
+            .map(|rule| {
+                let mut above = self.compound(1);
+                if self.below(2) == 0 {
+                    above += self.place();
+                } else {
+                    above += self.pick(&[" + ", " ~ "]);
+                    above += &self.compound(1);
+                }
+                let below = self.pick(&[" ", " ", " > ", " > * ", " + * "]);
+                let selector = format!("{above}{below}{}", self.complex(1));
+                let property = ["width", "height", "margin-left"][rule];
+                let block = format!("{{ {property}: {}px; content: 'c' }}", rule + 1);
+                let selector = match self.below(12) {
+                    0 => return format!("@scope ({above}) {{ b {block} :scope {block} }}\n"),
+                    1 => return format!("@scope ({selector}) {{ b {block} }}\n"),
+                    2 => return format!("@scope (div) to ({selector}) {{ b {block} }}\n"),
+                    3 => format!("div:is({selector}, .x)"),
+                    4 => format!(":not({selector}) b"),
+                    5 => format!("b:nth-child(1 of {selector})"),
+                    6 => format!("div:nth-child(2 of {above}) i"),
+                    7 => format!("{selector}::before"),
+                    8 if self.shadow => format!(":host({above}) b"),
+                    _ => selector,
+                };
+                format!("{selector} {block}\n")
+            })
+            .collect()
+    }
+
     fn css(&mut self) -> String {
+        if self.places {
+            return self.css_of_places();
+        }
         (0..=self.below(2))
             .map(|rule| {
                 let lead = self.pick(&["", "", "> ", "+ ", "~ "]);
@@ -1048,7 +1146,7 @@ impl Random {
                 };
                 let property = ["width", "height", "margin-left"][rule];
                 let block = format!("{{ {property}: {}px; content: 'c' }}", rule + 1);
-                let selector = match self.below(16) {
+                let selector = match self.below(20) {
                     0 => format!("{has} i"),
                     1 => format!("{has} + *"),
                     2 => format!("{has} ~ div b"),
@@ -1061,7 +1159,10 @@ impl Random {
                     9 => format!("{has} > * + i"),
                     10 => return format!("@scope ({has}) {{ b {block} :scope {block} }}\n"),
                     11 => return format!("@scope (div) to ({has}) {{ b {block} }}\n"),
-                    12 if self.shadow => format!(":host({has}) b"),
+                    12 => format!("{has}:first-child b"),
+                    13 => format!("{has}:nth-last-child(2) > i"),
+                    14 => format!("b:nth-child(1 of {has}) *"),
+                    15 | 16 if self.shadow => format!(":host({has}) b"),
                     _ => has,
                 };
                 format!("{selector} {block}\n")
@@ -1182,7 +1283,7 @@ impl Random {
         }
     }
 
-    fn run(&mut self, changes: usize) {
+    pub(crate) fn run(&mut self, changes: usize) {
         let mut css = self.css();
         // In the document, or in a shadow tree.
         let content = format!("<style id=sheet>{css}</style><div id=root></div>");
@@ -1194,6 +1295,10 @@ impl Random {
         } else {
             Page::new(&format!("<!DOCTYPE html>{content}"))
         };
+        // For some without the debug build's check, which has the walk go
+        // where it may not have.
+        page.engine
+            .set_verify_for_testing(!self.seed.is_multiple_of(3));
         for change in 0..changes {
             println!("seed {} change {change}:\n{css}", self.seed);
             page.with_document(|cx, document| {

@@ -513,9 +513,6 @@ pub(crate) struct Features {
     pub(crate) sibling: bool,
     /// `~`: every later sibling's, not only the next.
     pub(crate) later_siblings: bool,
-    /// A sibling combinator left of a descendant or child one (`.a + .b
-    /// .c`): what matches below the later siblings too.
-    pub(crate) sibling_then_descendant: bool,
     /// Any positional pseudo-class (`:first-child`, `:last-child`, `:only-child`,
     /// `:nth-child`, `:nth-last-child`, `:*-of-type`, `of S`) or sibling
     /// combinator left of a descendant or child combinator (so parallel
@@ -543,7 +540,6 @@ impl Features {
         self.has |= other.has;
         self.sibling |= other.sibling;
         self.later_siblings |= other.later_siblings;
-        self.sibling_then_descendant |= other.sibling_then_descendant;
         self.ancestor_positional |= other.ancestor_positional;
         self.ancestor_sibling_or_type |= other.ancestor_sibling_or_type;
         self.window_inactive |= other.window_inactive;
@@ -585,7 +581,6 @@ impl Features {
                         Combinator::NextSibling | Combinator::LaterSibling => {
                             self.sibling = true;
                             self.later_siblings |= *combinator == Combinator::LaterSibling;
-                            self.sibling_then_descendant |= descended;
                             if descended {
                                 self.ancestor_positional = true;
                                 self.ancestor_sibling_or_type = true;
@@ -625,9 +620,6 @@ impl Features {
                         .extend(crate::invalidation::pseudo_class_attributes(class));
                 }
                 Component::Nth(data) if descended => {
-                    if in_scope_prelude {
-                        self.sibling_then_descendant = true;
-                    }
                     self.ancestor_positional = true;
                     if data.ty.is_of_type() {
                         self.ancestor_sibling_or_type = true;
@@ -642,7 +634,6 @@ impl Features {
                     if in_scope_prelude {
                         self.sibling = true;
                         self.later_siblings = true;
-                        self.sibling_then_descendant = true;
                     }
                     if descended {
                         self.ancestor_positional = true;

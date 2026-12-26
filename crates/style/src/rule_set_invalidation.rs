@@ -21,6 +21,12 @@
 //! The rules that changed are those of the sheets that came and went, less
 //! those both had (the same `Arc`): Blink's `CompareActiveStyleSheets`,
 //! with `RuleSetDiff`.
+//!
+//! Its elements are found as they are now, though, and a rule that went
+//! matched them as they were: what changed of the document in the same
+//! update is asked of the indexes that went as well (`gone`). Blink has no
+//! such case: it invalidates for a change of an element as it is made, by
+//! the rules there are then.
 
 use std::sync::Arc;
 
@@ -32,7 +38,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use selectors::SelectorList;
 use selectors::parser::{Combinator, Component, Selector};
 
+use crate::ScopedIndex;
 use crate::invalidation::{InvalidationFeatures, SiblingInvalidation, nests};
+use crate::rule_index::PinnedRuleIndex;
 use crate::scope::ImplicitScopeRoot;
 
 /// What a change of the document's sheets styles again.
@@ -116,7 +124,7 @@ impl FeatureLookup {
 /// styles again, those whose subtrees it does, and those whose later
 /// siblings it does (Blink's self, descendant and sibling invalidation
 /// sets of the changed rule sets' features).
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct RuleSetInvalidation {
     /// A `:host` rule changed: the host is styled again.
     pub(crate) host: bool,
@@ -129,6 +137,8 @@ pub(crate) struct RuleSetInvalidation {
     own: FeatureLookup,
     subtree: FeatureLookup,
     siblings: Vec<(FeatureLookup, SiblingInvalidation)>,
+    /// The indexes the rules that went were in, for this update.
+    pub(crate) gone: Vec<PinnedRuleIndex>,
     /// The changed rules' selectors, for the debug build to check that an
     /// element none of the sets found matches none of them.
     #[cfg(debug_assertions)]
@@ -153,6 +163,16 @@ impl RuleSetInvalidation {
             all: true,
             ..Self::default()
         }
+    }
+
+    /// With those of the indexes `old` that aren't in `new`.
+    pub(crate) fn with_gone(mut self, old: &[ScopedIndex], new: &[ScopedIndex]) -> Self {
+        self.gone = old
+            .iter()
+            .filter(|old| !new.iter().any(|new| new.index.ptr_eq(&old.index)))
+            .map(|old| old.index.clone())
+            .collect();
+        self
     }
 
     /// What finds what `rules` (those added and those removed) match:

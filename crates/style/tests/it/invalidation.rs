@@ -601,8 +601,8 @@ mod sibling_sets {
     /// the earlier ones too for a position counted from the end (marked
     /// for the walk after the first); not their children,
     /// which a sibling's new style takes down if it changes what they
-    /// inherit (and a descendant combinator right of the sibling one is
-    /// the sets' `sibling_then_descendant`).
+    /// inherit (and a rule for what is below the siblings, its set by
+    /// place: `place`'s).
     #[test]
     fn what_the_sets_dont_say_styles_the_siblings_after_or_all() {
         let mut page = list(":is(.x, .y) ~ p { width: 1px }");
@@ -1570,7 +1570,7 @@ fn an_inserted_element_is_styled_and_nothing_else() {
 
 /// With a selector on the shape of the tree, what matches the siblings of
 /// what came, went or changed may change: those siblings are styled again,
-/// as what matching found they depend on says (the first and last for
+/// as what matching found they depend on says (those next to the change for
 /// `:first-child`, the next for `+`), not the parent.
 #[test]
 fn structural_selectors_style_the_siblings_again() {
@@ -1586,7 +1586,7 @@ fn structural_selectors_style_the_siblings_again() {
             Some(at(cx, document, "one")),
         );
     });
-    assert_eq!(restyled, ["one", "two", "zero"], "not #other");
+    assert_eq!(restyled, ["one", "zero"], "not #two or #other");
     // A class on one, which `.x + li` looks at from its next sibling (by
     // its sibling invalidation set); an attribute moves no child, so
     // `:first-child` takes none.
@@ -3027,9 +3027,11 @@ mod siblings {
     }
 
     #[test]
-    fn last_child_styles_the_first_and_the_last_around_the_change() {
+    fn an_edges_place_styles_those_next_to_the_change() {
         let mut page = page("p:last-child { width: 1px }");
-        assert_eq!(insert_before(&mut page, None), ["a", "d", "new"]);
+        assert_eq!(insert_before(&mut page, None), ["d", "new"]);
+        assert_eq!(remove(&mut page, "new"), ["d"]);
+        assert_eq!(remove(&mut page, "a"), ["b"]);
     }
 
     /// Text between them (whitespace in the markup): the elements around
@@ -3040,7 +3042,7 @@ mod siblings {
             "<!DOCTYPE html><style>p:last-child { width: 1px }</style>\
              <div id=list> <p id=a></p> <p id=b></p> </div>",
         );
-        assert_eq!(insert_before(&mut page, None), ["a", "b", "new"]);
+        assert_eq!(insert_before(&mut page, None), ["b", "new"]);
         assert_eq!(
             page.styles()["b"].box_data.width,
             computed_style::Size::Auto
@@ -3697,7 +3699,7 @@ fn every_sets_selectors_count_for_what_changes_style() {
             Some(at(cx, document, "one")),
         );
     });
-    assert_eq!(restyled, ["one", "two", "zero"]);
+    assert_eq!(restyled, ["one", "zero"]);
     assert_eq!(
         page.styles()["one"].box_data.width,
         computed_style::Size::Auto

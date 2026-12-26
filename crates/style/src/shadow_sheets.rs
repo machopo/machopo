@@ -229,6 +229,10 @@ impl ShadowScopes {
             }
             Some(_) => None,
         };
+        let change = change.map(|change| {
+            let old = old.as_ref().map_or(&[][..], |old| &old.indexes[..]);
+            change.with_gone(old, &indexes)
+        });
         // The contents this root had and has no more: their indexes let go
         // of if no other root has them (an edited `<style>`'s old text).
         let gone: Vec<usize> = old_sheets

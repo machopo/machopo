@@ -1476,7 +1476,7 @@ impl StyleEngine {
             document,
             passed_over,
             initial,
-            !matches!(change, SheetsChange::Unchanged),
+            !matches!(change, SheetsChange::Unchanged) || shadow_collected,
             token,
         );
         #[cfg(debug_assertions)]
@@ -2922,7 +2922,12 @@ impl StyleEngine {
         } else {
             match &old {
                 Some(old) if !old.media_changed(&environment) => {
-                    sheets_change(&old.sheets, &sheets, &environment)
+                    match sheets_change(&old.sheets, &sheets, &environment) {
+                        SheetsChange::Rules(rules) => {
+                            SheetsChange::Rules(rules.with_gone(&old.indexes, &indexes))
+                        }
+                        change => change,
+                    }
                 }
                 _ => SheetsChange::Everything,
             }
@@ -3483,11 +3488,14 @@ struct Invalidation<'s> {
 
 /// What a walk styles again of an element, whatever its own flags:
 /// nothing, it alone (what it inherits changed, or a sibling's change may
-/// change what matches it), or it and its subtree.
+/// change what matches it), it and what the rules that ask an ancestor its
+/// place find below it (its place among its siblings changed: the
+/// invalidation walk's alone), or it and its subtree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Mode {
     Clean,
     Element,
+    Place,
     Subtree,
 }
 
@@ -4052,18 +4060,12 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
     ) -> InvalidateFrame<'s, 'b, 'gc> {
         let cx = self.cx;
         if !cx.is_shadow_host(parent) && !cx.is_slot(parent) {
-            let chosen_mode = if chosen.is_some() {
-                self.sibling_mode()
-            } else {
-                Mode::Element
-            };
             InvalidateFrame {
                 mode,
                 below,
                 verify,
                 look,
                 chosen,
-                chosen_mode,
                 siblings: Siblings::default(),
                 children: InvalidateChildren::Direct {
                     next: cx.first_child(parent),
@@ -4101,11 +4103,6 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 cx.clear_style_flags(root);
                 chosen
             });
-        let chosen_mode = if chosen.is_some() || root_chosen.is_some() {
-            self.sibling_mode()
-        } else {
-            Mode::Element
-        };
         let children: Vec<(NodeRef<'gc>, bool)> = cx
             .flat_tree_children(parent)
             .map(|node| (node, false))
@@ -4117,7 +4114,6 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             verify,
             look,
             chosen,
-            chosen_mode,
             siblings: Siblings::default(),
             children: InvalidateChildren::Flat {
                 children,
@@ -4182,7 +4178,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                                 .as_ref()
                                 .is_some_and(|chosen| chosen.contains(&cx.node_id(node)))
                             {
-                                frame.mode.max(frame.chosen_mode)
+                                frame.mode.max(Mode::Place)
                             } else {
                                 frame.mode
                             };
@@ -4224,7 +4220,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                                         .is_none_or(|chosen| chosen.contains(&cx.node_id(node)))
                                 });
                             let mode = if chosen || by_root {
-                                frame.mode.max(frame.chosen_mode)
+                                frame.mode.max(Mode::Place)
                             } else {
                                 frame.mode
                             };
@@ -4347,7 +4343,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         let below_mode = if subtree {
             Mode::Subtree
         } else if invalidation.structural && chosen.is_none() {
-            self.sibling_mode()
+            Mode::Place
         } else if own
             && self.cx.is_slot(element)
             && self
@@ -4597,7 +4593,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         if visited.later
             || (visited.positional && self.features().any(|features| features.later_siblings))
         {
-            siblings.later = siblings.later.max(self.sibling_mode());
+            siblings.later = siblings.later.max(Mode::Place);
         }
         if !visited.siblings.is_empty() {
             siblings
@@ -5454,7 +5450,10 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
 
     /// The indexes whose rules `element` matches or may hand a change of on:
     /// the UA's, its tree scope's (the document's, or its shadow tree's
-    /// sheets'), and, a host, its shadow tree's (`:host`).
+    /// sheets'), and, a host, its shadow tree's (`:host`); with those of
+    /// its tree scope's whose rules went in this update, which matched
+    /// before it (a `:host` rule that goes finds what it matched by what is
+    /// below the host, or styles the whole tree again).
     fn element_indexes(
         &self,
         element: NodeRef<'gc>,
@@ -5465,12 +5464,15 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 .get(cx.node_id(root))
                 .map_or(&[][..], |scope| &scope.indexes[..])
         };
-        let own = match cx.containing_shadow_root(element) {
-            None => self.author,
-            Some(root) => scope(root),
+        let (own, change) = match cx.containing_shadow_root(element) {
+            None => (self.author, self.rules),
+            Some(root) => (scope(root), self.shadow_changes.get(&cx.node_id(root))),
         };
         let hosted = cx.shadow_root(element).map_or(&[][..], scope);
-        std::iter::once(self.ua).chain(own.iter().chain(hosted).map(|entry| &*entry.index))
+        let gone = change.map_or(&[][..], |change| &change.gone[..]);
+        std::iter::once(self.ua)
+            .chain(own.iter().chain(hosted).map(|entry| &*entry.index))
+            .chain(gone.iter().map(|index| &**index))
     }
 
     /// Every index the walk's rules are in (the debug build's checks).
@@ -5481,22 +5483,9 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             .chain(self.shadow.all_indexes())
     }
 
-    /// What a sibling's change styles again of an element: its subtree too
-    /// if a sibling combinator is left of a descendant one.
-    fn sibling_mode(&self) -> Mode {
-        if self
-            .features()
-            .any(|features| features.sibling_then_descendant)
-        {
-            Mode::Subtree
-        } else {
-            Mode::Element
-        }
-    }
-
     /// What the UA's, the document's and the shadow trees' selectors ask
     /// of siblings and of what is below an element (the shadow trees', all
-    /// of theirs together).
+    /// of theirs together), and those did that went in this update.
     fn features(&self) -> impl Iterator<Item = &'s rule_index::Features> + use<'s, 'a, 'gc> {
         [
             Some(&self.ua.features),
@@ -5505,6 +5494,13 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         ]
         .into_iter()
         .flatten()
+        .chain(
+            self.rules
+                .into_iter()
+                .chain(self.shadow_changes.values())
+                .flat_map(|change| &change.gone)
+                .map(|index| &index.features),
+        )
     }
 
     /// Pass 2 (pure restyle) visit of `element` and its subtree: consumes
@@ -6177,42 +6173,31 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         }
         let selector_flags =
             ElementSelectorFlags::from_bits_truncate(self.cx.selector_flags(element).into());
-        let parent_flags =
-            self.cx
-                .parent(element)
-                .map_or(ElementSelectorFlags::empty(), |parent| {
-                    ElementSelectorFlags::from_bits_truncate(self.cx.selector_flags(parent).into())
-                });
-        // Its position among its siblings changed: what matches it by
-        // position (a sibling combinator, `:nth-child()`, `:first-child`).
         let moved = flags.contains(StyleFlags::FOLLOWS_CHANGE)
             || flags.contains(StyleFlags::PRECEDES_CHANGE);
-        let by_position = moved
-            && (self.features().any(|features| features.sibling)
-                || parent_flags.intersects(ElementSelectorFlags::all().for_parent()));
         let new = flags.contains(StyleFlags::NEEDS_STYLE_RECALC);
         // A table's cells take what changed as their hints.
         let hinted = changes
             .as_deref()
             .is_some_and(|changes| hints::for_descendants(self.cx, element, changes));
-        let subtree = down.mode == Mode::Subtree
-            || new
-            || invalidated.subtree
-            || found.subtree
-            || hinted
-            || (by_position && self.sibling_mode() == Mode::Subtree);
+        let subtree =
+            down.mode == Mode::Subtree || new || invalidated.subtree || found.subtree || hinted;
         // Its children changed (or a child text toggled empty/non-empty): its `:empty`.
         let empty = (flags.contains(StyleFlags::CHILDREN_CHANGED)
             || flags.contains(StyleFlags::EMPTY_CHANGED))
             && selector_flags.contains(ElementSelectorFlags::HAS_EMPTY_SELECTOR);
-        // One whose position changed: an element's or shadow root's
-        // children's change chooses it or not (`children_to_restyle`); a
-        // document's child (nothing decides for them), by the flag.
-        let by_position = by_position
-            && self
-                .cx
-                .parent(element)
-                .is_none_or(|parent| self.cx.kind(parent) == NodeKind::Document);
+        // Its place among its siblings changed, as its parent's change has it
+        // (`children_to_restyle`), or it is empty now, or no more. The
+        // document's one element is always the first and the last.
+        let placed = down.mode == Mode::Place
+            || (empty && (self.cx.is_shadow_host(element) || self.cx.is_slot(element)));
+        if placed && !subtree {
+            for index in self.element_indexes(element) {
+                index
+                    .sets
+                    .place_changed(self.cx, element, &mut invalidated.below);
+            }
+        }
         // An attribute, class or id that changed is one some rule reads
         // (the DOM notes no other); a state, one matching looked at of it
         // (`Cx::state_dependencies`): a focus a rule asks of `input`s
@@ -6226,8 +6211,8 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             });
         let own = subtree
             || down.mode == Mode::Element
+            || placed
             || noted
-            || by_position
             || empty
             || found.own
             || down
@@ -6267,6 +6252,14 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             ),
             _ => (false, false),
         };
+        #[cfg(debug_assertions)]
+        let verify_below = verify_below
+            || (self.verify
+                && (moved || placed)
+                && !subtree
+                && self
+                    .element_indexes(element)
+                    .any(|index| index.features.ancestor_positional));
         #[cfg(not(debug_assertions))]
         let (verify_below, mut verify_later) = (false, false);
         // Its children came or went: what matches them by position, if a
@@ -6401,12 +6394,9 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 }
             }
         }
+        // What becomes the first or the last, or stops being it, is next to
+        // what came or went.
         if flags.intersects(Flags::HAS_EDGE_CHILD_SELECTOR) {
-            let mut elements = children
-                .iter()
-                .filter(|&&child| cx.kind(child) == NodeKind::Element);
-            restyle.extend(elements.next().map(|&child| cx.node_id(child)));
-            restyle.extend(elements.next_back().map(|&child| cx.node_id(child)));
             restyle.extend(
                 children
                     .iter()
@@ -9043,7 +9033,6 @@ struct InvalidateFrame<'s, 'a, 'gc> {
     verify: bool,
     look: bool,
     chosen: Option<NodeIdHashSet>,
-    chosen_mode: Mode,
     siblings: Siblings<'s>,
     children: InvalidateChildren<'gc>,
 }

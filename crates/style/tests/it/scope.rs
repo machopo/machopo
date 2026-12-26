@@ -740,8 +740,8 @@ fn scope_fine_grained_invalidation_descendant_sibling_has_nth_and_rule_set() {
     drop(sib_page);
 
     // 2b. Standalone `:nth-child(2n of .mark)` in `<scope-start>` with NO `+`
-    //     or `~` combinators: requires `sibling_then_descendant = true` on
-    //     ancestor `Component::NthOf` so descendant `.deep` restyles.
+    //     or `~` combinators: what the scope says below each `.mark` counted
+    //     again.
     let mut nth_page = Page::new(
         r#"<!DOCTYPE html>
         <style>
@@ -848,10 +848,9 @@ fn scope_fine_grained_invalidation_descendant_sibling_has_nth_and_rule_set() {
     assert!(!restyled.contains(&"skip-form".to_owned()), "{restyled:?}");
     drop(part_page);
 
-    // 6. Positional `@scope (:nth-child(2n))` still invalidates descendants
-    //    when siblings are inserted, while ordinary non-`@scope` descended
-    //    `:first-child` rules do NOT promote unrelated sibling mutations to
-    //    whole-subtree restyles.
+    // 6. Positional `@scope (:nth-child(2n))` invalidates descendants when
+    //    siblings are inserted, while another rule's ancestor asked for its
+    //    place (`li:first-child a`) has no `<span>` styled again.
     let mut scope_nth_page = Page::new(
         r#"<!DOCTYPE html>
         <style>@scope (.row:nth-child(2n)) { .deep { z-index: 25; } }</style>
@@ -896,7 +895,7 @@ fn scope_fine_grained_invalidation_descendant_sibling_has_nth_and_rule_set() {
     assert!(restyled.contains(&"item1".to_owned()), "{restyled:?}");
     assert!(
         !restyled.contains(&"keep-child".to_owned()),
-        "non-@scope descended :first-child must not upgrade sibling invalidation to Mode::Subtree: {restyled:?}"
+        "`li:first-child a` is for no <span>: {restyled:?}"
     );
 }
 

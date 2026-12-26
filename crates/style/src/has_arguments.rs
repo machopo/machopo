@@ -216,16 +216,16 @@ fn add_compound(
                 for name in pseudo_class_attributes(class) {
                     arguments.add_attribute(*name, &asked);
                 }
-                // An ancestor's decides it too, whatever that has: all below
-                // that one is styled again for it in any case. (The DOM
-                // tells of each element whose directionality an ancestor's
-                // `dir` changes: a state.)
+                // An ancestor's decides it too, whatever that has, and that
+                // may be the element with the `:has()`. (The DOM tells of
+                // each element whose directionality an ancestor's `dir`
+                // changes: a state.)
                 let inherited = match class {
                     PseudoClass::Lang(_) => names::local::LANG,
                     PseudoClass::ReadOnly | PseudoClass::ReadWrite => names::local::CONTENTEDITABLE,
                     _ => continue,
                 };
-                arguments.add_attribute(inherited, &HasCompound::default());
+                arguments.add_attribute(inherited, &any(HasAround::Above));
             }
             Component::Empty => arguments.add_place(HasPlace::Parent, &asked),
             Component::Nth(data) => {
