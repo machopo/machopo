@@ -1,0 +1,122 @@
+# machopo for people to download, built from `main` for each platform it runs
+# on. For now it is only built and tried, and what was built kept as the run's
+# artifacts: how long that takes a runner, whether its memory is enough, and
+# what the executable needs of the system it runs on.
+#
+# Not nightly.yml, whose suites say whether `main` is right: a failure here
+# says that it doesn't build, or doesn't run at all, on some platform.
+name: Nightly release
+
+on:
+  push:
+    # Before it is on `main`, only a push can start it.
+    branches: ["0271"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    strategy:
+      # One platform that fails says nothing of the others.
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-15
+          - target: x86_64-pc-windows-msvc
+            os: windows-2025
+          # The oldest there is: what links against its glibc runs on any
+          # newer.
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 350
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      # No build cache: the repository's 10 GB hold those of ci.yml and
+      # nightly.yml, which this one's would push out.
+      - uses: ./.github/actions/setup
+        with:
+          gpu: "true"
+          third-party: "false"
+      # `perf`, as Speedometer measures machopo: ThinLTO and one codegen unit
+      # a crate, whose last steps take the most memory. `time` says how much
+      # the largest process had (Windows has none).
+      - name: Build
+        run: |
+          case "$RUNNER_OS" in
+            macOS) measure=(/usr/bin/time -l) ;;
+            Linux) sudo apt-get install -y -q --no-install-recommends time; measure=(/usr/bin/time -v) ;;
+            *) measure=() ;;
+          esac
+          "${measure[@]}" cargo build --locked --profile perf -p shell --bin machopo --timings
+      - name: Memory and disk after the build
+        if: ${{ !cancelled() }}
+        run: |
+          df -h .
+          case "$RUNNER_OS" in
+            macOS) sysctl hw.memsize vm.swapusage ;;
+            Linux) free -h ;;
+            Windows) powershell -Command "Get-CimInstance Win32_PageFileUsage | Format-List Name, AllocatedBaseSize, PeakUsage" ;;
+          esac
+      - name: Size
+        run: |
+          binary=target/perf/machopo
+          if [ "$RUNNER_OS" = Windows ]; then binary+=.exe; fi
+          ls -l "$binary"
+          cp "$binary" "$RUNNER_TEMP/stripped"
+          # Windows' debug info is in a file of its own.
+          case "$RUNNER_OS" in
+            macOS) strip -S "$RUNNER_TEMP/stripped" ;;
+            Linux) strip --strip-debug "$RUNNER_TEMP/stripped" ;;
+          esac
+          ls -l "$RUNNER_TEMP/stripped"
+          echo "gzip -9: $(gzip -9 -c "$RUNNER_TEMP/stripped" | wc -c)"
+      - name: What it needs of the system (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          otool -L target/perf/machopo
+          otool -l target/perf/machopo | grep -A4 LC_BUILD_VERSION
+      - name: What it needs of the system (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          objdump -p target/perf/machopo | grep NEEDED
+          echo "the newest of glibc's versions it asks for:"
+          objdump -T target/perf/machopo | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1
+      - name: What it needs of the system (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -Last 1
+          & $dumpbin /nologo /dependents target\perf\machopo.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Try it
+        run: |
+          python=$([ "$RUNNER_OS" = Windows ] && echo python || echo python3)
+          binary=target/perf/machopo
+          if [ "$RUNNER_OS" = Windows ]; then binary+=.exe; fi
+          "$python" scripts/dist.py smoke "$binary"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: machopo-${{ matrix.target }}
+          path: |
+            target/perf/machopo
+            target/perf/machopo.exe
+            target/cargo-timings/
+          if-no-files-found: warn
+          retention-days: 7

@@ -1,7 +1,7 @@
 # What every job does before it builds machopo: the system libraries the
 # build needs, the pinned toolchain, ../third_party at the commits machopo
-# pins, and the build cache. Only for the Linux runners for now (the
-# packages are Ubuntu's).
+# pins, and the build cache. The system libraries are Ubuntu's packages;
+# macOS's and Windows' runners have what the build needs.
 name: Set up machopo's build
 description: System libraries, toolchain, ../third_party and the cargo cache for one job
 
@@ -20,7 +20,7 @@ inputs:
   gpu:
     description: >-
       Install Mesa's lavapipe too, the CPU adapter wgpu draws with on a
-      runner (which has no GPU)
+      Linux runner (which has no GPU)
     default: "false"
   third-party:
     description: >-
@@ -37,11 +37,15 @@ runs:
     # `alsa-sys` (`audio`), the same. FFmpeg's libavcodec is what decodes H.264 and AAC,
     # found as machopo runs.
     - name: Install system libraries
+      if: runner.os == 'Linux'
       shell: bash
       env:
         GPU: ${{ inputs.gpu }}
       run: |
-        packages=(libfontconfig1-dev libasound2-dev libavcodec60)
+        packages=(libfontconfig1-dev libasound2-dev)
+        # 22.04's libavcodec is older than any that machopo opens.
+        . /etc/os-release
+        if [ "$VERSION_ID" != 22.04 ]; then packages+=(libavcodec60); fi
         if [ "$GPU" = true ]; then
           packages+=(libvulkan1 mesa-vulkan-drivers)
         fi
@@ -50,7 +54,7 @@ runs:
     # What lavapipe makes a dmabuf by: without it, it shares no image's memory with
     # another driver, as WebGL's pictures are. It is the kvm group's alone, which the
     # runner isn't in.
-    - if: inputs.gpu == 'true'
+    - if: runner.os == 'Linux' && inputs.gpu == 'true'
       shell: bash
       run: sudo chmod a+rw /dev/udmabuf
     # The toolchain rust-toolchain.toml pins, with its components.

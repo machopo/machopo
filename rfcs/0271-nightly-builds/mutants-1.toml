@@ -1,0 +1,99 @@
+# Stage 1: `scripts/dist.py smoke`.
+test = ["python3", "scripts/dist_test.py"]
+timeout = 20
+
+[[mutant]]
+name = "what JS answers isn't looked at"
+file = "scripts/dist.py"
+from = '''    if answer != ANSWER:'''
+to = '''    if answer is None:'''
+
+[[mutant]]
+name = "any screenshot will do"
+file = "scripts/dist.py"
+from = '''        return set(first_row(base64.b64decode(shot))) == {COLOR}'''
+to = '''        return bool(first_row(base64.b64decode(shot)))'''
+
+[[mutant]]
+name = "one pixel of the color will do"
+file = "scripts/dist.py"
+from = '''        return set(first_row(base64.b64decode(shot))) == {COLOR}'''
+to = '''        return COLOR not in first_row(base64.b64decode(shot))[:0] and True'''
+
+[[mutant]]
+name = "the wasm script's text isn't looked at"
+file = "scripts/dist.py"
+from = '''          lambda: WASM_TEXT in json.dumps('''
+to = '''          lambda: "" in json.dumps('''
+
+[[mutant]]
+name = "crashes aren't asked for"
+file = "scripts/dist.py"
+from = '''    pipe.call("Target.setDiscoverTargets", {"discover": True})'''
+to = '''    pass'''
+
+[[mutant]]
+name = "a crash is only noticed after the wait"
+file = "scripts/dist.py"
+from = '''    while True:
+        no_crash(pipe)
+        if holds():'''
+to = '''    while True:
+        if holds():'''
+
+[[mutant]]
+name = "a crash at the end isn't looked for"
+file = "scripts/dist.py"
+from = '''    no_crash(pipe)
+    return done'''
+to = '''    return done'''
+
+[[mutant]]
+name = "a GPU process that ended is let pass"
+file = "scripts/dist.py"
+from = '''    if now != gpu:'''
+to = '''    if False:'''
+
+[[mutant]]
+name = "another GPU process is taken for the same"
+file = "scripts/dist.py"
+from = '''    if now != gpu:'''
+to = '''    if (now is None) != (gpu is None):'''
+
+[[mutant]]
+name = "a browser that ended is taken for one with nothing to tell"
+file = "scripts/dist.py"
+from = '''        if event is None:
+            raise RuntimeError("machopo has ended")'''
+to = '''        if event is None:
+            return'''
+
+[[mutant]]
+name = "Sub is taken for Up"
+file = "scripts/dist.py"
+from = '''{1: left, 3: left // 2, 4: left}'''
+to = '''{3: left // 2, 4: left}'''
+
+[[mutant]]
+name = "Average is the whole of what is to the left"
+file = "scripts/dist.py"
+from = '''3: left // 2'''
+to = '''3: left'''
+
+[[mutant]]
+name = "Paeth is taken for Up"
+file = "scripts/dist.py"
+from = ''', 4: left}'''
+to = '''}'''
+
+[[mutant]]
+name = "only the last IDAT is read"
+file = "scripts/dist.py"
+from = '''            data += body'''
+to = '''            data = body'''
+
+[[mutant]]
+name = "16 bits a channel are taken for 8"
+file = "scripts/dist.py"
+from = '''    if depth != 8 or color'''
+to = '''    if color'''
