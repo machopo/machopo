@@ -56,6 +56,14 @@ ANGLE 沒有發佈編好的檔案，官方只支援用 GN 和 Chromium 的一套
 - **畫出來是對的**：下面「實測」的 dmabuf 測試 8 種都過。
 - 沒有試：macOS、Windows。靜態函式庫在下面「和 V8 撞名」。
 
+**fork 的腳本**（`machopo/build.py`，2026-12-26 在 `chromium/8195` 的 `afee95e898` 上寫的）和「試編 A」不同的地方：
+
+- **來源用 git 的 submodule**：ANGLE 的 `DEPS` 裡是 git repo 的，`.gitmodules` 都有，所以直接 `git submodule update --depth 1`，只要其中 16 個。`gn` 和 `ninja` 照 `DEPS` 寫的版本從 Chromium 的套件伺服器下載，clang 用它的 `update.py`。
+- **從自己的一份 `machopo/BUILD.gn` 開始**（`gn` 的 `--root-target`）：把需要的全部放進一個靜態函式庫（`complete_static_lib`），所以 ANGLE 的檔案一個都不用改。
+- **Linux 用 Chromium 的 Debian sysroot**：能在多舊的系統上跑，和 CI 的 runner 是哪一版無關，不必找舊的 Ubuntu。
+- **留下不改名的只有標頭檔宣告的那 819 個**：EGL、OpenGL ES 3.2 和它們的擴充。OpenGL ES 1 的 WebGL 用不到，也加前綴。
+- **授權**：從每個 `.o` 編譯時讀的檔案找出用到了哪些專案，把它們的授權合成一份；找不到授權就停。
+
 ## 和 V8 撞名
 
 `librusty_v8` 的靜態函式庫裡有約 4,000 個 `absl::` 和約 20,000 個 `std::__Cr::` 的符號（`nm -C --defined-only`，數的是有這些名字的行）。ANGLE 用 GN 編的是同樣的名字，版本不一定一樣。直接連結在一起，同名的實體函式會讓連結失敗；同名的 inline 函式和 template，linker 會不說一聲就挑其中一份，另一邊的程式就用到大小不對的型別【推論】。

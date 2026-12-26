@@ -1,8 +1,8 @@
 # RFC 0273：ANGLE，和它畫的圖怎麼給 Viz
 
 - 開始日期：2026-12-26
-- 狀態：👍 已接受：2026-12-26
-- 細節：`details.md`
+- 狀態：🚧 已排程：2026-12-26
+- 細節：`details.md`；進度：`progress.md`
 
 ## 摘要
 
@@ -116,7 +116,7 @@ ANGLE 有自己的 device，和 Viz 的（wgpu）不是同一個，所以圖要�
 3. **Linux 上 ANGLE 用 Vulkan 的後端**。Viz 用的就是 Vulkan，所以是同一個驅動，sandbox 不用替另一套驅動開檔案；共用畫面在這台上試過是對的；CI 沒有顯示卡，lavapipe 開得起來。Chromium 在 Linux 上不用它的理由（它畫網頁內容用 GL，和 ANGLE 的 Vulkan 後端不能配在一起）在我們這裡不成立。不選系統的 GL（Chromium、WebKit）：多一套驅動。不選兩個都做：兩條路都要測和維護；之後真的需要再加，WebGL 那一層不用改，因為 ANGLE 對上一直是 OpenGL ES。代價：沒有 Vulkan 的電腦沒有 WebGL；打開它比 GL 多約 20 ms 和 6 MiB；Linux 桌面上沒有人預設這樣用，驅動的問題比較少前例。
 4. **自己的 fork，用 ANGLE 原本的建置系統（GN）編**，和 FFmpeg 的 fork 同一種做法：開一個 repo，CI 編好三個平台放上 release，machopo 編譯時下載並驗證雜湊。升級是換分支重編；在 Linux 上試編過，不改原始碼、約 45 秒（`details.md` 的「試編 A」）。不選換成別的建置系統（Firefox、WebKit）：好處是能和整個瀏覽器一起編，我們只在 CI 編一次，用不到；代價是每次升級都要重新產生檔案清單，而且桌面 Linux 的 Vulkan 要自己補（WebKit 的清單沒有 Vulkan，Firefox 的只給 Android）。不選拿別人編好的（Electron 附的）：有哪些後端、多久更新由別人決定。不選 `mozangle`：只有 D3D11 和 shader 的翻譯器。代價：多維護一個 repo 和它的 CI。
 5. **fork 是 `machopo/mangle`**，在組織裡、用自己的名字，和 `machopo/grempreg` 一樣，不會和官方的搞混。裡面是完整的 ANGLE（從 GitHub 上官方的鏡像開始），加上 `machopo/` 底下我們的設定和腳本，和一個發 release 的 workflow；描述寫明它是 ANGLE 的 fork，函式庫照舊叫 `libEGL`、`libGLESv2`。不選 `machopo/angle`：容易被當成官方的。
-6. **靜態連結，`egl*`、`gl*` 以外的名字全部加前綴**。V8 和 ANGLE 各帶一份 libc++、abseil 和 zlib，不改名連結不起來；加了前綴之後同名的是 0 個，兩邊在同一支程式裡都跑對（`details.md` 的「和 V8 撞名」）。改名是 fork 的 CI 的一步，machopo 拿到的已經改好。不選動態函式庫（Firefox、WebKit 的 macOS）：Windows 的 GPU process 不准載入不是微軟簽章的 DLL，要替它放寬；打包、測試、開發時也都要找得到那兩個檔案。不選兩邊共用一份 libc++ 和 abseil（Chromium）：V8 和 ANGLE 每次升級就要一起換。代價：執行檔多約 6 MB，沒有用到的 process 每個多約 0.3 MiB。整個 ANGLE 改名只在 Linux 上試過，Windows 和 macOS 在第 1 段試。
+6. **靜態連結，EGL 和 OpenGL ES 的函式以外的名字全部加前綴**。V8 和 ANGLE 各帶一份 libc++、abseil 和 zlib，不改名連結不起來；加了前綴之後同名的是 0 個，兩邊在同一支程式裡都跑對（`details.md` 的「和 V8 撞名」）。改名是 fork 的 CI 的一步，machopo 拿到的已經改好。不選動態函式庫（Firefox、WebKit 的 macOS）：Windows 的 GPU process 不准載入不是微軟簽章的 DLL，要替它放寬；打包、測試、開發時也都要找得到那兩個檔案。不選兩邊共用一份 libc++ 和 abseil（Chromium）：V8 和 ANGLE 每次升級就要一起換。代價：執行檔多約 6 MB，沒有用到的 process 每個多約 0.3 MiB。整個 ANGLE 改名只在 Linux 上試過，Windows 和 macOS 在第 1 段試。
 7. **跟 Chrome 的 Extended Stable 的分支，每個月取一次修正**，從 160（`chromium/8195`）開始，約每 8 週換到下一條。每天的 CI 比對：用的版本落後超過一個月就失敗，和 `ffmpeg-release` 同一種做法；不設成一有新的就失敗，因為幾乎每週都有。已經有人在利用的漏洞不等一個月。不選 Stable（Chrome）：2 到 3 週就換一次分支，每次幾百個改動都要在三個平台重新確認，而同一段時間拿到的修正沒有比較多（`details.md` 的「分支」）。不選 Beta（Firefox）和 `main`（WebKit）：還沒經過大量使用者，`main` 也沒有只含修正的分支。代價：新功能和加速最多晚約兩個月。
 8. **新的 crate `gl_angle`，只包 ANGLE**，是第五個可以寫 `unsafe` 的，和 `media_ffmpeg` 同一種做法：安全論證只談 ANGLE，每次升級要重看的範圍清楚。把共用的記憶體變成 Viz 的 texture 照舊在 `viz_platform`（影片的畫面已經在那裡做），兩個 crate 互不依賴，由 `viz` 接起來。不選放進 `viz_platform`：它的 `unsafe` 已經是最多的，視窗和 OpenGL 是兩件事。做到第 2 段時改 `CLAUDE.md`、`sanity.py` 的清單和 `docs/architecture.md`。
 9. **ANGLE 和 Viz 各有自己的 device，圖放在兩邊都打得開的記憶體裡**，由 `viz_platform` 配、ANGLE 匯入，另外交一個「畫好了」的記號；驅動沒有這種記號時，畫完在 CPU 上等。在這台上用 machopo 的 wgpu 試過是對的，1080p 每個 frame 交接 0.04 ms（`details.md` 的「畫好的圖怎麼給 Viz」）。不選兩邊用同一個 device（Chromium 在兩邊的 API 一樣時）：Windows 上一個是 D3D11、一個是 D3D12，要繞路；macOS 幾乎沒有差別；Linux 上省約 3 MiB 和開啟的 22 到 45 ms，但是網頁的程式把 device 弄壞時 Viz 跟著壞，每次送指令也都要鎖。不選讀回 CPU 再上傳：每個 frame 複製兩次。這是 `gl_angle` 和 `viz_platform` 裡面的事，之後要替 Linux 改也不影響 WebGL 那一層。
