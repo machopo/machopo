@@ -25,7 +25,7 @@
 | 3c 一個指令跑真的播放器 | ✅ | 2026-12-26 |
 | 3d 沒寫色彩的影片 | ✅ | 2026-12-26 |
 | 3e 整段的檢查 | ✅ | 2026-12-26 |
-| 3f Windows 和 macOS 的驗證 | | |
+| 3f Windows 和 macOS 的驗證 | macOS 做完了，Windows 還沒 | |
 
 ## 驗收
 
@@ -247,3 +247,22 @@
 - `python3 scripts/test.py players`，再加 `--gpu-decode` 跑一次：都要過，加了的那次每一行寫的是不是 `(GPU)`。
 - `python3 scripts/test.py wpt media-source`。
 - 開視窗：`about:demo` 的「Piece by piece」，和 YouTube 的一部影片。看播到一半換畫質時停不停、顏色跳不跳，影音對不對得上。
+
+**3f，macOS 的**（2026-12-26，macOS 26.7.3，Apple M4，`5c1a7f76`，`ffmpeg` 9.0.2 的 `libx264`；沒有修東西，程式沒有改）：
+
+- `cargo test --workspace` 10,502 個都過，12 個照設計跳過。跳過的裡面，用硬體解碼的 8 個另外一次一個跑，都過。情境 `media-source`、`audio`、`video`、`video-controls` 也都過。
+- `test.py players`：21 種都過。加 `--gpu-decode` 也都過，20 種寫 `(GPU)`，沒有掉畫面；`videojs-live` 是 `(CPU)`：直播的那一項不選畫質，video.js 自己一直停在 320 × 180，比由硬體解的下限（高 360）小，本來就由 CPU 解。
+- `test.py wpt media-source`：57 份、628 項都和預期一樣。
+- 換畫質時停不停（`perf`，沒有視窗，本機的串流，每秒 30 張）：hls.js 的 MP4、dash.js 的 WebM、Shaka Player 的 MP4，640 × 360 和 1280 × 720 之間各換三、四次，兩張之間最久 56 毫秒（一張該停 33 毫秒），由硬體或 CPU 解都是，一張都沒掉。
+- 顏色：
+  - 本機的串流，同一個時刻三種大小（WebM 兩種）畫到 canvas，硬體和 CPU 解的每個值都一樣；不同大小之間大片單色的地方差 0，只有邊緣不同。這些串流沒寫色彩，所以 3d 的規則由硬體解時也對。
+  - YouTube 的一部影片，同一個時刻從 360p 到 2160p 五種畫質，畫面平均的綠色是 104.2 到 104.9。
+- YouTube（`perf`，沒有視窗，aqz-KE-bpKQ）：給的是 VP9，由硬體解，換了五種畫質一張都沒掉。手動換畫質時停 0.2 到 0.7 秒，同一台的 Chrome for Testing 是 0.05 到 0.2 秒（給它的是 AV1）；由 CPU 解也一樣久。YouTube 這時先丟掉已經有的，再要新的；多出來的時間在要之前：它自己的 script 佔著 main thread 約 150 毫秒，Chrome 約 10 毫秒。資料來了之後，拆開、解碼到畫出第一張是 25 到 65 毫秒。和 3c 查到的一樣，不是 `MediaSource`。
+- 跑測試時碰到、和這份無關的兩個：
+  - `style_resolver` 的 `merge_hot_from_promotes_reused_entries_and_skips_one_shots` 單獨跑也有約一成失敗（600 次有 67 次）：快取用規則的記憶體位址決定放哪一格，兩條別的規則剛好在同一格時，測試要留的那一筆被擠掉。2026-12-06 就在了，是測試的問題，還沒修。
+  - `shell` 的 `a_signal_ends_machopo_as_closing_it_does` 放在 shell 的背景工作（`&`）裡跑一定失敗：shell 讓背景工作忽略 SIGINT，machopo 繼承了就照設計不理它。在前景跑都過。
+- 真的視窗（`perf`）：
+  - 情境 `media-source` 過。示範頁的影片是 160 × 120，由 CPU 解。
+  - YouTube 的同一部，換了五種畫質，停 0.2 到 0.4 秒；每種畫質的平均顏色和沒有視窗時一樣，由硬體解。
+  - 播不到約 5 秒就換畫質會從頭播，是 YouTube 自己的：它不跳回原來的位置。Chrome 也一樣，兩邊收到的事件順序相同；播了 6 秒、14 秒再換，兩邊都接在原來的地方。
+  - 使用者在自己開的視窗裡看過、聽過示範頁和 YouTube 的同一部：都正常。
