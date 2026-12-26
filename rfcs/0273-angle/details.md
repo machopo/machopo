@@ -1,0 +1,167 @@
+# RFC 0273 的細節
+
+2026-12-26 查的原始碼都是當天的主線：Chromium、ANGLE、WebKit、Firefox。標【推論】的是從讀到的東西推出來的，標【照記憶】的沒有查。
+
+## 三家怎麼用 ANGLE
+
+| | Windows | macOS | Linux |
+| --- | --- | --- | --- |
+| Chromium | ANGLE，D3D11 | ANGLE，Metal | ANGLE，系統的 GL（ANGLE 的 Vulkan 後端預設關著） |
+| Firefox | ANGLE，D3D11 | ANGLE，Metal | 系統的 GL，ANGLE 只翻譯 shader |
+| WebKit | ANGLE，D3D11 | ANGLE，Metal | ANGLE，系統的 GL |
+
+- Chromium：`ui/gl/init/gl_display_initializer.cc` 的 `GetEGLInitDisplays`、`ui/gl/gl_switches.cc` 的 `kDefaultANGLEVulkan`。
+- Firefox：`StaticPrefList.yaml` 的 `webgl.disable-angle` 在 Windows 和 macOS 是 `false`、其他是 `true`；`webgl.angle.try-d3d11` 只在 Windows 是 `true`；Metal 的在 `GLLibraryEGL::CreateDisplayForMetalDevice`；shader 在 `WebGLShaderValidator.cpp`。
+- WebKit：`Source/ThirdParty/ANGLE/CMakeLists.txt` 有 `D3D.cmake`、`GL.cmake`、`Metal.cmake`，沒有 Vulkan 的；`GraphicsContextGLCocoa.mm` 選 Metal。
+- ANGLE 沒有 D3D12 的後端（它的 `README.md`）。有把 D3D11 疊在 D3D12 的 device 上的擴充（`EGL_ANGLE_platform_angle_d3d11on12`），Chromium 要用開關才會選到。
+
+**誰檢查參數**：WebKit 建 context 時打開 `EGL_CONTEXT_WEBGL_COMPATIBILITY_ANGLE` 和 `EGL_ROBUST_RESOURCE_INITIALIZATION_ANGLE`（`GraphicsContextGLANGLE.cpp`）；Chromium 的 passthrough decoder 建 context 時要求 `GL_ANGLE_webgl_compatibility`，沒有就失敗（`gles2_cmd_decoder_passthrough.cc`）。
+
+## Linux 的後端：Vulkan 或系統的 GL
+
+| | Vulkan | 系統的 GL |
+| --- | --- | --- |
+| 驅動 | 就是 Viz 用的那一個，已經載入 | 另外一套（例如 Mesa 的 radeonsi），進 sandbox 之前要先打開 |
+| 畫進 dmabuf | 這台上 8 種格式都對 | 沒有測出結論（下面「實測」） |
+| 打開要多久、多少記憶體（單獨量，這台，Steam 的那一份） | 40 到 47 ms、約 14 MiB（自己編的 31 ms） | 18 到 24 ms、約 8 MiB |
+| 沒有顯示卡時 | lavapipe，CI 已經在用 | Mesa 的 llvmpipe【推論】 |
+| 支援到 | OpenGL ES 3.2（有認證） | 看驅動 |
+| 沒有 Vulkan 的電腦 | 沒有 WebGL（Viz 在那裡用 wgpu 的 GL） | 有 |
+| 誰這樣做 | Linux 桌面上沒有人預設；Chromium 有開關，Android 上會用 | Chromium、WebKit（都經過 ANGLE）；Firefox 直接用 |
+
+**為什麼 Chromium 在 Linux 上不用 Vulkan**：它的註解說，它把 ANGLE 的 share group 的鎖關掉了，ANGLE 的 Vulkan 後端因此不能跨 thread，而它畫網頁內容的 Skia 用的是 GL，所以兩個不配在一起（`IsDefaultANGLEVulkan`）。這個理由在我們這裡不成立：Viz 本來就是 Vulkan，網頁內容是 CPU 畫的。它另外要求驅動是 Vulkan 1.3 以上，說更舊的不可靠。
+
+## ANGLE 從哪裡來、用什麼編
+
+ANGLE 沒有發佈編好的檔案，官方只支援用 GN 和 Chromium 的一套工具（`depot_tools`）編。
+
+| | A. 自己的 fork，用 GN | B. 自己的 fork，換成別的建置系統 | C. 拿別人編好的 | D. `mozangle` |
+| --- | --- | --- | --- | --- |
+| 怎麼做 | 照官方的編法，只抓要的相依 | 從 GN 產生檔案清單，轉成 CMake 或別的 | 從 Electron 的 release 拿出 `libEGL`、`libGLESv2` | Servo 用的 crate，用 `cc` 編 |
+| 三個平台、Linux 的 Vulkan | 都有 | WebKit 的清單沒有 Vulkan，Firefox 的只給 Android，桌面的 Linux 要自己補 | 有哪些後端由別人決定 | 只有 D3D11 和 shader 的翻譯器 |
+| 升級 | 換分支、重編 | 換分支、重新產生清單、修對不上的 | 等別人 | 等別人 |
+| 裁剪、找錯用的版本 | 可以 | 可以 | 不行 | 不行 |
+| 誰這樣做 | Chromium | Firefox（`update-angle.py` 產生 `moz.build`）、WebKit（`gni-to-cmake.py` 產生 CMake） | 沒有查到瀏覽器這樣做 | Servo |
+
+- Firefox 和 WebKit 換掉 GN，是因為 ANGLE 要和整個瀏覽器一起編。我們只在 CI 編好放上 release，沒有這個理由。
+- 升級的頻率：WebKit 在 2026-11-07 到 12-18 之間換了六次，約一週一次；Firefox 跟著 Chromium 的 beta，設定成至少隔 6 天自動開一次更新。
+- WebKit 對 ANGLE 的修改（`changes.diff`）碰到 351 個檔案；Firefox 另外放在 `patches/`。
+
+**試編 A**（2026-12-26，這台，Linux，`chromium/8154` 的 `a7c669049d`，只開 Vulkan 後端，不改原始碼）：
+
+- **不用 `depot_tools`**：它會先下載一整套 Google 內部的工具。寫一支小程式讀 ANGLE 的 `DEPS`，只抓要的 repo，約一分鐘；加上 ANGLE 本身共約 1.7 GB，其中一半以上用不到，還能再少。V8 的 fork 也是這樣直接用 `gn` 和 `ninja`。
+- `gn` 和 clang 要用 `DEPS` 和 `tools/clang/scripts/update.py` 指定的版本，V8 的 fork 帶的太舊，`gn` 不認得新的設定。
+- **編 681 步，約 45 秒**（24 條 thread；CPU 時間約 13 分鐘，4 核的 runner 估約 4 分鐘【推論】）。
+- **大小**：`libGLESv2.so` 5.8 MB、`libEGL.so` 0.3 MB（strip 之後），前者壓縮後 2.2 MB。只需要系統的 libc、libm、libgcc；Vulkan 的 loader 執行時才載入。這台編出來的要 glibc 2.43，CI 要在舊的 Ubuntu 上編。
+- **畫出來是對的**：下面「實測」的 dmabuf 測試 8 種都過。
+- 沒有試：macOS、Windows。靜態函式庫在下面「和 V8 撞名」。
+
+## 和 V8 撞名
+
+`librusty_v8` 的靜態函式庫裡有約 4,000 個 `absl::` 和約 20,000 個 `std::__Cr::` 的符號（`nm -C --defined-only`，數的是有這些名字的行）。ANGLE 用 GN 編的是同樣的名字，版本不一定一樣。直接連結在一起，同名的實體函式會讓連結失敗；同名的 inline 函式和 template，linker 會不說一聲就挑其中一份，另一邊的程式就用到大小不對的型別【推論】。
+
+**在這台上試過的**（2026-12-26，Linux，「試編 A」的同一份，加上 `use_thin_lto = false`，否則物件檔是 LLVM 的中間格式）：
+
+- **只換 namespace 不夠**：libc++ 的改成 `__Mg`、abseil 的改成 `mangle` 之後，還有 620 個和 V8 同名（`operator new`、`std::runtime_error`、`__cxxabiv1`、zlib 的 `Cr_z_*`、llvm-libc），連結失敗。
+- **把 `egl*`、`gl*` 以外的名字全部加前綴**（`llvm-objcopy --redefine-syms`，22,202 個，0.1 秒）：和 V8 同名的剩 0 個。`llvm-objcopy` 對 Windows 和 macOS 的物件檔也做得到（用一小段 C++ 試過，還沒有用整個 ANGLE 試）。
+- **連結進同一支 Rust 程式，兩邊都跑對**：V8 跑 JavaScript 三次（配置物件、`Intl`、正規表示式），ANGLE 在另一條 thread 和主 thread 各畫一次、讀回來的像素對。
+- **靜態連結的代價**：執行檔 +6.1 MB；沒有用到 ANGLE 的 process 每個多 0.33 MiB 改過的記憶體（連結時要填位址的表）。
+- `angle_use_custom_libvulkan` 要關掉：預設只在自己旁邊找 `libvulkan`，關掉才用系統的。
+
+**別人怎麼做**：
+
+- Chromium：靜態（`ui/gl/features.gni` 的 `use_static_angle` 預設打開），它整個 repo 只有一份 abseil。
+- WebKit：macOS 是動態函式庫（`libANGLE-shared`），其他平台是靜態。
+- Firefox：動態，和主程式放在一起（`GLLibraryEGL.cpp` 載入 `libEGL.dll`、`libEGL.dylib`）。
+
+**Windows 的限制**：我們的 GPU process 只准載入微軟簽章的 DLL（`gpu_sandbox.rs` 的 `policy`，和 renderer 一樣）。自己編的 `libGLESv2.dll` 沒有這個簽章，會被擋下；要載入就得對 GPU process 放寬這一條。
+
+## 分支
+
+ANGLE 的 repo 替每一版 Chromium 開一條 `chromium/<號碼>` 的分支（chromiumdash 的 `angle_branch`）。最近五版開分支的日子：157 是 2026-10-12、158 是 10-26、159 是 11-09、160 是 11-30、161 是 12-14，相隔兩到三週。2026-12-26 的正式版是 159（`chromium/8154`）。
+
+分支開出來之後還會收到從 `main` 挑過來的修正，直到那一版的 Chrome 不再支援（2026-12-26 查 chromiumdash 和 ANGLE 的 log）：
+
+| | 現在的分支 | 多久換分支 | 10-20 到 12-17 之間換過幾次 ANGLE | 誰跟它 |
+| --- | --- | --- | --- | --- |
+| Extended Stable | 156（`chromium/8078`），從 2026-10-20 用到現在；下一條是 160（`chromium/8195`），2027-01-05 正式發佈 | 約 8 週（這次遇到年底，11 週） | 9 次，都在同一條分支上 | Chrome 給公司用的版本 |
+| Stable | 159（`chromium/8154`） | 2 到 3 週 | 8 次，經過 4 條分支 | Chrome |
+| Beta | 161（`chromium/8219`） | 2 到 3 週 | 沒有數 | Firefox |
+| `main` | — | 沒有分支 | — | WebKit（約每週取一次，晚 4 到 17 天） |
+
+- 換分支帶進來的改動多：156 到 159 之間 455 個 commit。同一條分支上只有挑過來的修正，標題以 `[M156]` 這樣開頭。
+- 挑過來的不少是 `Vulkan:`、`D3D11:`、`Metal:` 後端的錯。
+
+## 畫好的圖怎麼給 Viz
+
+| | A. 各自的 device，共用記憶體 | B. 兩邊用同一個 device | C. 讀回 CPU 再上傳 |
+| --- | --- | --- | --- |
+| 三個平台 | 都行 | Windows 不能直接用：ANGLE 是 D3D11、沒有 D3D12 的後端，Viz 是 D3D12，wgpu 沒有 D3D11 的後端（繞過去的辦法在下面）；macOS 的 `MTLDevice` 本來就是同一張卡同一個，差別不大；所以只有 Linux 得到好處 | 都行 |
+| 多花的 | 多一個 device（這台約 3 MiB、22 到 45 ms，下面「什麼時候打開 ANGLE」），每個 frame 交一次記號 | 不用 | 每個 frame 複製兩次 |
+| 麻煩的地方 | 圖的格式和排法要兩邊都收 | device 要由 ANGLE 開、擴充要兩邊都夠；ANGLE 和 wgpu 送指令給同一個 queue，每次都要鎖（`eglLockVulkanQueueANGLE`）；一邊把 device 弄壞，另一邊跟著壞 | 慢 |
+| 誰這樣做 | Firefox（`gfx/gl/SharedSurface*`：dmabuf 和 D3D11 都有 fence）、WebKit（macOS：IOSurface 和 `MTLSharedEvent`）、Chromium 兩邊的 API 不同時 | Chromium 兩邊的 API 一樣時：Windows 都是 D3D11（`QueryD3D11DeviceObjectFromANGLE`），Vulkan 打開時（`InitializeFromANGLE`） | 沒有人平常這樣做 |
+
+**B 在 Windows 上繞過去的兩種辦法**：(1) D3D11On12：微軟的轉接層，讓 D3D11 的程式跑在 D3D12 的 device 上；ANGLE 有這個選項（`EGL_ANGLE_platform_angle_d3d11on12`），Chromium 只當成手動的開關，不是預設。多一層轉換。(2) 兩邊都改用 Vulkan：ANGLE 和 wgpu 在 Windows 上都有，但是 Viz 的視窗呈現和硬體解碼都是照 D3D12 做的，要重做。
+
+**誰配置那塊圖**：Firefox（`CreateDMABufSurface`、`CreateTexture2D`）和 Chromium（shared image 的 factory）都是瀏覽器自己配、ANGLE 匯入，不是 ANGLE 配。
+
+**在這台上試過 A**（2026-12-26，自己編的 ANGLE 靜態連結，和 machopo 同一版的 wgpu 30.0.1；wgpu 的 device 配 dmabuf，ANGLE 匯入、畫，wgpu 的 shader 讀）：
+
+- **8 種排法都對**，包括有壓縮的（2 到 3 個 plane）；同一塊圖來回畫三次、每次換顏色，1024×512 沒有錯的像素。兩個方向都用 sync_file 等。
+- **不用在 CPU 上等**：1080p 故意畫得慢（約 8 ms），wgpu 送出讀取時 ANGLE 都還在畫（12 次都是），結果都對。
+- **每個 frame 的 CPU 時間**（1080p，300 個 frame 平均）：ANGLE 畫和給記號 0.02 ms，wgpu 匯入記號、等、送出 0.04 ms。
+- **不等也是對的**（12 次都對）：這張卡把兩邊的工作照順序排。所以「故意畫得慢」的測試在這張卡上抓不到忘了等，要用別的方法查。
+- **lavapipe**：ANGLE 自己不給它記號（`vk_renderer.cpp` 的 `!isLavapipe`），改成畫完在 CPU 上等，它唯一的一種排法是對的。別的驅動沒有這個記號時也走這條退路，所以 CI 測得到退路，測不到有記號的那條。
+- 沒有試：在 GPU process 的 sandbox 裡；macOS；Windows。
+
+## 什麼時候打開 ANGLE
+
+- **macOS**：GPU process 一開始就在 sandbox 裡，打開驅動要的東西都在它准許的清單上，所以第一次有網頁用 WebGL 時才開，沒用到的人不付代價【推論，要在 Mac 上確認 ANGLE 要的也在清單上】。
+- **Linux、Windows**：GPU process 開好 Viz 的 device 才進 sandbox，之後打不開檔案、載不了驅動。
+
+| | A. 啟動時就打開 | B. 第一次用到時換一個 GPU process | C. WebGL 自己一個 process |
+| --- | --- | --- | --- |
+| 沒用到的人 | 每次啟動多 20 到 45 ms、3 MiB、3 條 thread | 不付 | 不付 |
+| 用到的人 | 不用等 | 第一次時整個 GPU process 換掉：畫面白一下（只換 process 時約 10 ms，RFC 0250 量的，不含 ANGLE）、正在硬體解碼的影片要重來、每個分頁的圖重新上傳 | 第一次時多等一個 process 啟動；一直多一個 process 的記憶體 |
+| WebGL 弄壞 GPU process 時 | Viz 跟著重開 | 同左 | Viz 不受影響 |
+| 要做的 | 最少 | Browser 要記得這次要開、不算在「當掉幾次」裡 | 新的 process 種類、它的 sandbox、圖要跨 process 交給 Viz |
+| 誰這樣做 | Chromium（所有畫面都靠它） | 沒有查到 | 沒有查到 |
+
+**為什麼 Linux 和 Windows 上不能等到用到才開**：進了 sandbox 之後才打開，試過是失敗的（這台，`Display::initialize` 的 Vulkan error -9：找不到驅動）。打開時 Vulkan 的 loader 和驅動要讀上百個檔案（`icd.d`、驅動的 `.so`、`drirc.d`、`/sys`），再打開 `/dev/dri/renderD*`；sandbox 一進去就不能放寬。要能晚開，只有把那些路徑留著准許，或另外放一個 process 替它開檔案（Chromium 在 Linux 上有這種 broker，但是它的 GL 還是在 sandbox 之前就初始化）：兩種都讓被攻破的 GPU process 多摸得到東西，後一種還多一個機制，省的是 30 ms 和 3 MiB。
+
+量的（2026-12-26，這台，自己編的 ANGLE 和 wgpu 30.0.1 在同一個 process，Viz 的 device 先開好）：
+
+| | 時間 | `Private_Dirty` | thread |
+| --- | --- | --- | --- |
+| 打開（`eglInitialize`） | 22 到 45 ms（12 次，多半 28 到 31） | 3 MiB | +3 |
+| 第一個 context | 0.3 ms | 1.2 MiB | 0 |
+| 第一次編 shader 和連結 | 1 ms | 1.5 MiB | +24（ANGLE 的 thread pool，照 CPU 的數目） |
+
+- **只有「打開」要在 sandbox 之前**：用 GPU process 真正的 policy（從 `gpu_sandbox.rs` 抄出來的）試過，進去之後 context、shader、dmabuf 的來回、sync_file 都對。
+- 和 Viz 的 device 同時開（兩條 thread）：兩個都好要 48 到 55 ms，一個接一個約 57 ms，省不了多少。
+- 比之前單獨量的（31 到 47 ms、約 14 MiB）記憶體少，因為驅動 Viz 已經載入過了。
+- 24 條 thread 是第一次編 shader 時才有的，可以用 ANGLE 的 `postWorkerTask` 改成交給我們的 thread，第 2 段再看。
+
+## 哪些驅動不用
+
+- **ANGLE 的 Vulkan 後端自己的最低要求是 Vulkan 1.1**（`libANGLE/renderer/vulkan`）。Chromium 用它時要求 1.3，而且驅動要說得出自己是誰（`driverId`），註解寫著比 1.3 舊的「rarely reliable enough」（`gl_switches.cc` 的 `ANGLEVulkanMeetsMinRequirements`）。它在桌面 Linux 上沒有別的 Vulkan 黑名單（Android 的很長）。
+- **已知有問題的**：Chromium 的 `software_rendering_list.json` 照顯示卡和驅動的版本關掉 WebGL。Windows 的多半是 2010 年前後的驅動。Linux 的是照 OpenGL 的驅動寫的，對 Vulkan 沒有用。
+- **沒有顯示卡時**：Chromium 在 Linux 上預設沒有 WebGL，要 `--enable-unsafe-swiftshader` 才有（在 GPU process 裡把網頁的 shader 編成 CPU 的程式，它說不安全）；Windows 上預設用 WARP（`kAllowD3D11WarpFallback`）。Firefox 每個平台預設都沒有（`webgl.forbid-software`），理由是讓網頁改用 2D canvas 比較好。
+- machopo 已經有一份這樣的清單，給硬體解碼用（`viz` 的 `gpu_driver_bug_list`）。
+
+## 實測
+
+2026-12-26，Framework 筆電（Radeon 890M，Mesa 的 RADV，Fedora 45）。用兩份 ANGLE 各跑一次，結果一樣：Steam 帶的（2.1.23105，`5d4df51d1d7d`），和自己編的（上面「試編 A」）；程式是 Python 呼叫 EGL、GL 和 GBM，沒有放進 repo，第 3 階段的測試會做同樣的事。
+
+- **打得開**：Vulkan 後端、沒有視窗（surfaceless）、WebGL 模式的 ES 3 的 context。要的擴充都有：`EGL_EXT_image_dma_buf_import_modifiers`、`EGL_ANDROID_native_fence_sync`、`GL_ANGLE_webgl_compatibility`、`GL_ANGLE_robust_client_memory`。
+- **畫進 dmabuf，另一份驅動讀**：GBM 配一塊 256×128 的 RGBA，ANGLE 用 Vulkan 畫兩個顏色、給出一個 sync_file，Mesa 的 GL 等它、讀回來。驅動支援的 8 種排法（modifier，包括壓縮的）全部 32,768 個像素都對。讀的那一份是 Mesa 的 GL；Viz 的 wgpu 讀的結果在「畫好的圖怎麼給 Viz」。
+- **GL 後端的同一個測試不算數**：8 種只有第一種過。測試在同一條 thread 上輪流用 ANGLE 和 Mesa 的 GL，而 ANGLE 的 GL 後端底下也是 Mesa 的 GL，它記著的「現在是哪個 context」因此不對【推論】。
+- **lavapipe**：兩份都開得起來，但是沒有 `EGL_ANDROID_native_fence_sync`；畫圖的結果在「畫好的圖怎麼給 Viz」。
+- **WebGL 模式裡擴充要先要**：`GL_OES_EGL_image` 沒有先用 `glRequestExtensionANGLE` 要，匯入時是 `GL_INVALID_OPERATION`。
+
+## 份量
+
+- WebGL 1 有約 140 個函式，2 再加約 130 個，另外約 40 個擴充。Servo 的 WebGL 1 有 162 個 method，126 個不超過 15 行。
+- WebKit 把指令送到 GPU process 的兩端，約 3,300 行由腳本（`Tools/Scripts/generate-gpup-webgl`）產生，手寫的約 1,300 行。
+
+這些是第二份的事，記在這裡是因為它們是分成兩份的理由。

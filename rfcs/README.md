@@ -349,3 +349,4 @@ rfcs/
 | 0270 | [硬體解碼，Linux 的 H.264 和 VP9](0270-hardware-decoding-linux/README.md) | ✅ 已完成：2026-12-26（RFC 0258 路線圖的 H 和 L2 的最後一份：Linux 上 `<video>` 的 H.264 和 VP9 預設由顯示卡解；FFmpeg 解析、VA-API 解像素，畫面是 dmabuf，Viz 不複製；libva 執行時才載入，沒有裝或驅動不會時由 CPU 解；1080p 60 fps 的 CPU 從 42% 降到 9%，畫面和軟體解的一樣；NVIDIA 和 25.0.5 之前的 Mesa 不用；只在一張 AMD 的內顯上解過；改到共用的部分在 Windows 上補跑過，macOS 上還沒有；確認決定第 1 到 4 條） |
 | 0271 | [每天編好的 machopo 和下載頁](0271-nightly-builds/README.md) | 📝 草稿（每天把 `main` 編成 macOS、Windows、Linux 的下載檔，在獨立的 repo 發以日期命名的 Release，machopo.org 的下載頁固定指到最新的；不帶 H.264 和 AAC；簽章還沒決定） |
 | 0272 | [全螢幕的影片自己一層，macOS](0272-fullscreen-video-layer/README.md) | ⏸️ 延後：2026-12-26（RFC 0258 路線圖的 L3：macOS 上全螢幕播影片、後面全黑、上面沒有東西時，解好的畫面直接交給系統，由螢幕硬體顯示。值得做的只有這一種情況，省約一成的電，換的時候還可能會閃；不做不會少功能。要做 HDR 或 DRM 的影片、有人回報全螢幕很耗電，或在 Windows 的筆電上量到省電時再考慮） |
+| 0273 | [ANGLE，和它畫的圖怎麼給 Viz](0273-angle/README.md) | 👍 已接受：2026-12-26（WebGL 的第一份：編出三個平台的 ANGLE、包成安全的 crate，GPU process 用它畫圖，不複製就給 Viz；網頁用的 WebGL 1 和 2 在第二份；確認決定第 1 到 11 條） |
