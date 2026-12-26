@@ -8,7 +8,7 @@ L3 是把影片自己當一層交給作業系統，Viz 不用每張都和網頁�
 | macOS | 做得到 | 全螢幕而且影片後面全黑：約 0.35 W，一成（筆電）；視窗裡約 0.1 W | 做完，2026-12-26 |
 | Linux（Wayland） | GNOME 上只有全螢幕可以，而且影片底下只能是純黑 | 全螢幕時顯示卡不用再畫（原本約 18%）；整台省多少量不出來 | 做完，2026-12-26；KDE 沒有試 |
 
-三個平台都做完了，看法在最後的「量完之後」。要在別的機器上重做時：先讀「三台都一樣的做法」，再看那個平台的那一節。
+三個平台都做完了，L3 延後，理由在最後的「量完之後」。要在別的機器上重做時：先讀「三台都一樣的做法」，再看那個平台的那一節。
 
 ## 三台都一樣的做法
 
@@ -106,7 +106,7 @@ L3 是把影片自己當一層交給作業系統，Viz 不用每張都和網頁�
 - **直接設 `contents` 的 `CALayer`，系統每次都用 GPU 合成**，視窗、全螢幕、背後全黑都是。所以全螢幕時省不到。
 - **視窗裡省約 0.1 W（整台的 3%）**：60 fps 時 `avpage` 和 `composited` 比，八輪裡有七輪省，平均 0.11 W，晶片的計數器也是約 0.1 W。30 fps 時計數器只少約 0.03 W，整台的看不出來。
 - `avpage` 和 `layer` 比，GPU 少 46 mW，但是顯示引擎和記憶體多了 42 mW，幾乎抵銷。所以 Chromium 的註解在視窗裡是對的：用 `AVSampleBufferDisplayLayer` 不省電。
-- Chromium 的全螢幕省電模式（`kFullscreenLowPowerBackdropMac`）條件也是影片上面沒有東西、後面全黑，但是預設關著（`ca_renderer_layer_tree.mm`，同一天讀的）。原因沒有查到。
+- Chromium 的全螢幕省電模式（`kFullscreenLowPowerBackdropMac`）條件也是影片上面沒有東西、後面全黑，但是預設關著（`ca_renderer_layer_tree.mm`，同一天讀的）：2023-06-05 關掉，commit `f593ba5d9c` 寫的理由是換成 `CALayer` 不是同時生效，看得到閃一下（crbug 1441762；我們沒有看過）。Firefox 在 Apple Silicon 上一直開著，全螢幕時不換。
 
 第 3 題：**可以。** 上面的數字都是掛在遠端的 `CAContext` 裡量的：一個根 layer 底下放網頁的 `CAMetalLayer` 和影片那一層，用 `CALayerHost` 顯示。直接掛在視窗自己的樹裡，顏色和 GPU 的時間都一樣。
 
@@ -166,6 +166,17 @@ caffeinate -di python3 measure.py target/release/bench full 2160 60 3 8 still co
 - **通知在畫面上時，GNOME 全部自己合成。** 這個計數也可能卡住：這台原本一張都不交，連最單純的全螢幕視窗也是，記錄寫 `unredirect inhibited`，把計數歸零之後才正常。測之前用 `prototype/linux/` 的 `bench composited full 1080 60 3` 確認有 `zero-copy`。
 
 第 2 題：**現在還沒有，差在圖片的 modifier。** 全螢幕時 GNOME 想直接交出去，但 machopo 用的 modifier（`0x2000000104abb04`）螢幕讀不了；machopo 自己開全螢幕也是這樣。照 GNOME 在全螢幕時給那個 surface 的 dmabuf feedback 重做圖片（`0x200000010467b04`）就是 100%。這樣省掉的是 GNOME 的那一次，不需要 L3，所有全螢幕的網頁都有用。
+
+兩個 modifier 都是壓縮過的（AMD 的 DCC），差在壓縮的說明資料：原本的只有顯示卡讀得懂，換過的多一份給螢幕硬體讀。別的顯示卡會不會也這樣，2026-12-26 讀 Mesa 和核心的程式查的，**沒有在上面試過**：
+
+| 顯示卡 | 驅動優先挑的，螢幕讀得了嗎 |
+| --- | --- |
+| AMD，Vega 到 RX 7000、Ryzen AI 300（GFX9 到 GFX11.5） | 讀不了：Mesa 把畫起來最快的排在最前面（`ac_surface.c` 的 `ac_get_supported_modifiers`），核心的清單裡沒有那一種（`amdgpu_dm_plane.c`） |
+| AMD，RX 9000（GFX12） | 讀得了 |
+| Intel，第 9 代之後 | 多半讀得了：Mesa 分數最高的（`isl_drm.c`）都在核心同一代的清單裡（`intel_fb.c`） |
+| NVIDIA | 沒有查 |
+
+KWin 和 wlroots 也會給 surface 直接上螢幕用的清單（讀的，沒有試）。其他瀏覽器：Chromium 只讀一次預設的，Firefox 只在 Nightly 照 surface 的換，WebKit（WPE）會換。
 
 第 3 題（拔掉電源線，亮度固定；視窗 60 fps 和全螢幕四輪、30 fps 三輪，每次 10 秒；括號裡是最小到最大）：
 
@@ -254,9 +265,10 @@ target/release/sandbox.exe sandbox before
 | macOS 也落在雜訊裡 | L3 往後放，等要做 HDR 或 DRM 的影片時再做 |
 | GNOME 只有全螢幕有用 | Wayland 排最後：它最難做，Browser 要檢查多個 plane 的 dmabuf，出錯會斷掉整條連線 |
 
-三個平台量完，使用者決定（2026-12-26）：**寫 L3 的 RFC，只做全螢幕的影片，macOS 先做。** 理由：
+三個平台量完，使用者先決定縮小成全螢幕的影片、macOS 先做，寫了 [RFC 0272](../0272-fullscreen-video-layer/README.md) 的草稿；看過草稿後，**同一天決定整個 L3 延後**（2026-12-26；`README.md` 已決定的事項第 10 條）。量到的是：
 
 - **值得做的只有一種情況：全螢幕、影片後面全黑、上面沒有東西。** macOS 省約一成；GNOME 也只有這時候能交給螢幕硬體，但省多少量不出來。
 - **視窗裡的先不做**：macOS 約 0.1 W，GNOME 做不到，Windows 落在雜訊裡。
 - 所以要做的話，L3 可以縮小成「全螢幕的影片」，macOS 先做，用 `AVSampleBufferDisplayLayer`；其他情況照現在的合成。Viz 要知道影片後面整片是黑的、上面沒有控制列，條件不成立就換回來。
-- 控制列出現和消失時會在兩種畫法之間切換。同一張圖互換看不出來，影片在動的時候會不會跳一張，要先試。
+- 控制列出現和消失時會在兩種畫法之間切換。同一張圖互換看不出來，影片在動的時候會不會閃或跳一張，沒有試；怎麼試寫在 RFC 0272 的 `details.md`。
+- **Linux 不做**：影片自己一層和全螢幕時換 modifier 都先不做，理由和什麼時候再考慮在 `README.md` 已決定的事項第 9 條和「之後的可能」。

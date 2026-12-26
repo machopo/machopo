@@ -2,7 +2,7 @@
 
 這份放「影音要切成哪些 RFC、順序、相依和規模」。為什麼這樣切、路線圖層級的選項在 `README.md`；量測、三家的做法和沒選的做法在 `details.md`，這裡不重複。
 
-**狀態**：里程碑的內容和順序 2026-12-22 確認（`README.md` 的已決定的事項第 7、8 條）。切成哪幾份和規模是 2026-12-22 的看法，每一份開始時重估；H 和 L2 2026-12-24 重新切過：一個平台一份（Windows 的 H.264 和 VP9 分開），每一份帶自己的 L2。
+**狀態**：里程碑的內容和順序 2026-12-22 確認（`README.md` 的已決定的事項第 7、8 條）。切成哪幾份和規模是 2026-12-22 的看法，每一份開始時重估；H 和 L2 2026-12-24 重新切過：一個平台一份（Windows 的 H.264 和 VP9 分開），每一份帶自己的 L2。2026-12-26 M1 到 M4 達成，L3 延後（第 10 條），這份收尾。
 
 ## 要開的 RFC
 
@@ -18,7 +18,7 @@
 | K：[RFC 0262](../0262-gpu-process-without-renderer-handles/README.md) | GPU process 不拿 renderer 的 process handle | 共用記憶體改由 Browser 建，直接給 renderer 和 GPU process 各一份。被攻破的 GPU process 不能再直接接管 renderer，和 macOS、Linux 一樣；它仍然看得到、改得了畫面 | S | — | `ipc`（核心、`soundness.md`、fuzzer）、`browser`、`viz` | M4 |
 | H：第一份是 [RFC 0265](../0265-hardware-decoding-windows/README.md) | 硬體解碼 | 一個平台一份，L2 跟著做。第一份是三個平台共用的部分（送壓縮資料的訊息、Viz 收得下已經在 GPU 上的畫面、失敗時換軟體）和 Windows 的 H.264；2026-12-25 做完了。macOS 的 H.264 和 VP9 是 [RFC 0267](../0267-hardware-decoding-macos/README.md)，同一天做完；Windows 的 VP9 是 [RFC 0268](../0268-vp9-hardware-decoding-windows/README.md)，2026-12-26 做完；Linux 的 H.264 和 VP9 是 [RFC 0270](../0270-hardware-decoding-linux/README.md)，同一天做完，三個平台都有了 | 第一份比開始前粗估的大一倍（約 13,000 行，一半以上是測試） | V（第一份的前兩段不用等）；K。Windows 的 VP9 原本排在 S 之後，因為用它的主要是 YouTube；技術上不用等，2026-12-25 改成同時做 | `viz`、`viz_platform`、`shell`（sandbox）、`protocol`、媒體的 crate | M4 |
 | L2 | OS buffer 的 shared image | 併進 H 的每一份：shared image 多一種「背後是解碼器的畫面」，Viz 的 device 直接取樣它，不複製；NV12；同步。Windows 的做完了：解碼器和 Viz 用同一個 D3D12 的 device，所以不用 OS 的共用 handle。macOS 的是 IOSurface，Linux 的是 dmabuf，都做完了。種類之後可以再加（GPU raster 的 tile、WebGPU 的輸出） | 算在 H 裡 | L1 | `viz`、`viz_platform`、`protocol` | M4 |
-| L3 | 多層的 OS layer | presenter 從一層擴成多層；Viz 決定哪些 quad 升成 OS 的 layer、不行時照常合成；截圖和 `CopyOutput` 照樣對；捲動和動畫時不抖 | M | H、L2 | `viz`、`viz_platform`、`browser`（Windows 和 Wayland 的那一半） | M5 |
+| L3：延後，[RFC 0272](../0272-fullscreen-video-layer/README.md) | 多層的 OS layer（沒有做） | presenter 從一層擴成多層；Viz 決定哪些 quad 升成 OS 的 layer、不行時照常合成；截圖和 `CopyOutput` 照樣對；捲動和動畫時不抖 | M | H、L2 | `viz`、`viz_platform`、`browser`（Windows 和 Wayland 的那一半） | M5 |
 
 ### 每一份開始時要定的（先記下來）
 
@@ -38,10 +38,10 @@
   - 合成的 device 怎麼取樣一張 OS buffer：同一個 device 建的直接用；別的 device 建的要用 wgpu-hal 匯入（Firefox 三個平台各一套，Windows 還要求同一張 adapter）。wgpu 30.0.1 的 NV12 在 DX12 和 Vulkan 有、Metal 沒有；wgpu-hal 的 Vulkan 匯入 dmabuf 只支援單一 plane。
   - 影片送進來的同時 WebGPU 的輸出也要用得上：格式、用途的旗標、fence 的種類。
 - **L3**：
-  - 先量省多少電，再決定要不要寫 RFC：三個平台各做一個原型，問題、做法和結果在 `os-layer-questions.md`（2026-12-26 量完：只做全螢幕的影片，macOS 先做）。
+  - 先量省多少電，再決定要不要寫 RFC：三個平台各做一個原型，問題、做法和結果在 `os-layer-questions.md`（2026-12-26 量完，延後；草稿 [RFC 0272](../0272-fullscreen-video-layer/README.md) 只做 macOS 上全螢幕的影片。下面是做多層時要顧到的）。
   - 升成 OS layer 的條件（Firefox 的 WebRender：最多 4 個、只能是平移和縮放、不能有濾鏡和混合、overlay 上面不能有遮罩；Chromium 是每個平台一個 overlay processor 逐個策略試；`details.md` 的「多層的 OS layer 在三個平台上」）。先做影片在最上面的（overlay），控制列蓋在上面的（underlay）之後。
   - Windows：樹在 Browser（RFC 0250 第 89 到 92 條），每一層一個 composition surface 的 handle；會動的第二層差一個 frame，最近移動過的影片不升（Chromium 也不升）。
-  - Wayland：每一層一個 subsurface，Browser 要檢查 NV12 這種多個 plane 的 dmabuf（說不通的會讓 compositor 斷掉整條連線）；和 RFC 0250 的「全螢幕時照每個 surface 的 dmabuf feedback 換 modifier」一起看。
+  - Wayland：先不做，全螢幕時換 modifier 也先不做（`README.md` 已決定的事項第 9 條；什麼時候再考慮在它的「之後的可能」）。要做時：每一層一個 subsurface，Browser 要檢查 NV12 這種多個 plane 的 dmabuf（說不通的會讓 compositor 斷掉整條連線）；先換 modifier。
   - 多層之後截圖、`captureWindow`、reftest 怎麼拿到合成後的像素（RFC 0156 當時不選多層的理由之一；Chromium 最近有截圖的要求時停用 overlay）。
 
 ## 里程碑
@@ -52,7 +52,7 @@
 | M2 | `<video>` 播得出 MP4（H.264）和 WebM（VP9），影音對得上；三個平台的行為一樣 | L1、V | 2026-12-25 |
 | M3 | MSE：常見的播放器動得了，串流網站的基本條件有了 | S | 2026-12-26 |
 | M4 | 硬體解碼是預設，不行時退回軟體；4K 播得順；解碼的畫面不複製就能合成 | K、H、L2 | 2026-12-26（macOS：2026-12-25；Windows 的 H.264：2026-12-25） |
-| M5 | 影片直接交給作業系統當 layer，不行時照常合成 | L3 | |
+| M5 | 影片直接交給作業系統當 layer，不行時照常合成 | L3 | 沒有做，延後（`README.md` 第 10 條） |
 
 ## 相依和可以同時做的
 
@@ -77,4 +77,3 @@ K ─────────────┘
 - **M2 之後**：只有軟體解碼，4K 多半播不順、比較耗電；沒有 MSE，串流網站播不了；沒有 VP8、AV1、HEVC、DRM、HDR；影片和其他內容在同一層。
 - **M3 之後**：沒有 DRM，付費的串流網站照樣播不了。
 - **M4 之後**：thread 模式（`--in-process-gpu`、GPU process 退回之後）只有軟體解碼；影片還是由 Viz 合成。
-- **M5 之後**：在捲動或動畫中的、有濾鏡或遮罩的、正在截圖的影片照樣由 Viz 合成；`--in-process-gpu` 有沒有多層，L3 定。

@@ -262,6 +262,7 @@
 - 使用者還沒碰過網頁時的靜音 `<video>` 照 Chromium（寫 `autoplay` 的看得到才播，script 取消靜音就暫停），兩個地方不同：播完的捲回來時不再發一次 `play`；script 沒有設過 `muted` 時，拿掉 `muted` 屬性也算取消靜音，會暫停（這裡拿掉屬性就聽得到聲音，Chrome 不會）。
 - 往回拖到已經丟掉的地方要重新下載。HTTP cache 一個檔案最多用八分之一（硬碟空間夠大時，Windows 上 40 MiB，約 1 分鐘的 1080p；macOS、Linux 160 MiB，約 4.5 分鐘），影音沒有另外一份（Firefox 有 500 MB 的）。25 MiB 以內的檔案播放器多半整份留著，不用下載。
 - 暫停或看不到超過 10 秒的 `<video>`，再播或再看到時要從最後一個 key frame 趕上來，之前停在舊的那一張：多半 0.1 到 0.5 秒，最多約 0.9 秒（4K、差 300 張）。key frame 隔得更遠的影片看不到時照樣解碼，一樣耗電。
+- `<video>` 一律由 Viz 和網頁畫成一張再交給系統，不自己當一層。畫面是對的，差在耗電：全螢幕播 4K 60 fps 時，在一台 MacBook Air（M4）上約多用 0.35 W，整台的一成（用小程式量的）。macOS 上省得到的做法，Firefox 在 Apple Silicon 上有，Chrome 也有但是預設關著。在視窗裡，和 Windows、Linux 上，差得很少或量不出來。
 - `<video>` 的畫面：
   - 色彩是 BT.2020 的 8 bit 影片照 BT.709 畫，顏色比較淡。
   - MP4 照檔案寫的方向轉四個方向，鏡像的（少見）沒有左右翻過來。WebM 寫的旋轉（`Projection`）和裁切（`PixelCrop`）不看。
@@ -415,6 +416,7 @@
   - compositor 不收 GPU process 給的 buffer（driver import 不了那個 modifier 或大小；Browser 先查了 compositor 會查的，查不到 driver 的）時是 Wayland 的協定錯誤，整條連線斷掉、machopo 結束，log 記 compositor 說的原因和 `--in-process-gpu`。GPU process 用的 GPU 不是 compositor 合成用的那張時只用 LINEAR，一行對齊 256 bytes（AMD 的 driver 要的；llvmpipe 沒對齊時 compositor 不收），driver 不給明定的對齊時用它自己選的，compositor 可能不收。
   - GPU process 拿回 compositor 放掉的 buffer 時，等的是 dmabuf 上 compositor 讀它的 fence：compositor 的 driver 沒放（不做 implicit sync）時，GPU process 可能畫在它還在讀的上面。只在 AMD 的 Mesa、GNOME 上試過。
   - frame 畫完放不上 dmabuf 時（ioctl 失敗），之後每個 frame 都在 GPU process 的 `CrGpuMain` 等 GPU 畫完才交給 Browser（記一行 error）。
+  - buffer 的 modifier 只照 compositor 預設的清單挑，不照每個 surface 的 dmabuf feedback 換：挑到螢幕硬體讀不了的那種時，全螢幕的內容 compositor 每個 frame 還要再合成一次，不能直接送上螢幕（畫面是對的，多用一點 GPU）。在 AMD 的內顯（Radeon 890M）、GNOME 上量到的。
 - 截圖（Viz 讀回的輸出）最多是一則訊息裝得下的（`protocol::viz::MAX_COPY_OUTPUT_BYTES`，約 128 MiB，8192×4096 實體像素）：更大的輸出沒有截圖（Viz 不讀回，automation 回錯誤），Viz 是 thread 時也一樣，兩種跑法才沒有差別。automation 設的大小每邊夾到 8192，所以 8192×8192 的截不到。Chromium 的截圖照輸出的大小放進共用記憶體，沒有這個上限。
 - `--single-process` 的 renderer（Browser 的 process 裡的 thread）送給 Viz 的 frame 在 release build 裡沒有人檢查：Viz 畫它畫得下去的部分（renderer 是自己的 process 時，說不通的是它的壞訊息，它被結束）。那是 machopo 自己的 compositor 的 bug，debug build 送出前檢查、assert。
 - compositor 在 commit 時就放掉 active tree 裡 pending tree 沒接手的 tile（raster 是同步的，commit、raster、activate 在同一個呼叫裡，active tree 不會再被畫）：改成非同步的 raster（GPU raster 在 Viz 那一側時多半會）時，active tree 在 pending tree raster 的期間照樣要畫，要拿掉這一步，tile 的記憶體改成兩棵樹一起分（cc 的 `TileManager`），否則改視窗大小時一個分頁會用到預算的兩倍。
