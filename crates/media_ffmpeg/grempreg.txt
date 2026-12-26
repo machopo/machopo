@@ -1,8 +1,8 @@
 # The release of github.com/machopo/grempreg (our FFmpeg) that `build.rs`
 # downloads, and the SHA-256 of each file, as its SHA256SUMS has them. A
 # release's files never change: another build is another tag.
-tag machopo-v9.1-3
-248cfb031f9b180201ae7997f25d4cc29d362d3348e76e00656fe4077ca2bee6  grempreg-x86_64-pc-windows-msvc.tar.gz
-91cae25cd7ea4509c0d73586bcd721af419bf810fd1063b5f8b5eaea9e9597fe  grempreg-aarch64-apple-darwin.tar.gz
-03bc439b34b5fce59e4b78b1c2b74a31656975a5639ba24e506c5eb16a6c6f94  grempreg-x86_64-unknown-linux-gnu.tar.gz
-1e7c1c331b1e23ac17592d71cd126ca4085edd1f6b8eb61130d0970abf53d4c0  grempreg-x86_64-unknown-linux-gnu-fuzz.tar.gz
+tag machopo-v9.1-4
+fbee5f573bfdf6da55c97b8cedf64319fc07bd4921faa564176f9556b7f2c34e  grempreg-x86_64-pc-windows-msvc.tar.gz
+a16d4b0b5ae624d221c2c8958b96c44cc317004e0b8bf68b6ed6757b8fde8fb0  grempreg-aarch64-apple-darwin.tar.gz
+7d6224c762fab96d206a63db1986deb836aa9bcde88df41a14e4f76001687a56  grempreg-x86_64-unknown-linux-gnu.tar.gz
+9434740f89aa05ac3a4556a58df485103cd545caaa1f7f628471a5e64ff9f99d  grempreg-x86_64-unknown-linux-gnu-fuzz.tar.gz

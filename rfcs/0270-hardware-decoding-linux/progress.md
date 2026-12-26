@@ -8,7 +8,7 @@
 
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
-| 1a `grempreg` 編進 VA-API，發 release | 🚧 在本機編好、試過，還沒 push | |
+| 1a `grempreg` 編進 VA-API，發 release（`machopo-v9.1-4`） | ✅ | 2026-12-26 |
 | 1b 執行時載入 libva；`media_ffmpeg` 的解碼器 | ✅ | 2026-12-26 |
 | 1c `viz_platform` 匯入 dmabuf | ✅ | 2026-12-26 |
 | 1d `viz` 的解碼器，VP9：和 CPU 解的逐像素比，在真的 sandbox 裡試 | ✅ | 2026-12-26 |
@@ -31,7 +31,7 @@
 
 ### 1b 到 1d，2026-12-26
 
-Fedora 45，Ryzen AI 9 HX 370，Radeon 890M，Mesa 26.3.2。這台的驅動有 VP9，沒有 H.264（發行版拿掉的）。FFmpeg 用本機編的 `grempreg`（`GREMPREG_DIR`）：發 release 之前，branch 在 Linux 上要這樣才編得過。
+Fedora 45，Ryzen AI 9 HX 370，Radeon 890M，Mesa 26.3.2。這台的驅動有 VP9，沒有 H.264（發行版拿掉的）。FFmpeg 用本機編的 `grempreg`（`GREMPREG_DIR`），release 發了之後再跑過一次（下面的 1a）。
 
 **開始前**：`main` 的 CI 在 `eee6d6fd` 過了，裡面有 RFC 0265、0267、0268。每天的 CI 最近一次（2026-12-25）還沒有它們，要看下一次的。
 
@@ -51,4 +51,19 @@ Fedora 45，Ryzen AI 9 HX 370，Radeon 890M，Mesa 26.3.2。這台的驅動有 V
 | `viz_platform`：找顯示卡、問驅動、匯入 | 12 | 抓到 10 條。「多於一個 plane 的排法」第一次漏掉，補了測試。剩下 2 條在 `docs/test-gaps.md` |
 | `viz`：用顯示卡跑的 | 12 | 抓到 10 條。「大小沒有問」第一次漏掉，補了測試。剩下 2 條是裁切和最後幾張，VP9 都用不到，等 1e 有 H.264 時再跑 |
 
-**fuzz**：帶檢查的 FFmpeg 也編得進 VA-API。`python3 scripts/test.py media_ffmpeg fuzz --minutes 1 --side-by-side` 四個都沒有失敗。最後用 machopo 連結的 FFmpeg 重放的那一步要等 release。
+**fuzz**：帶檢查的 FFmpeg 也編得進 VA-API。`python3 scripts/test.py media_ffmpeg fuzz --minutes 1 --side-by-side` 四個都沒有失敗。
+
+### 1a，2026-12-26
+
+`grempreg` 只多了編譯設定、綁定和說明，FFmpeg 的原始碼和 `machopo-v9.1-3` 一樣，所以 `soundness.md` 的「相信 FFmpeg 的」不用重看。先手動跑一次它的 CI，三個平台都過了才打 tag。編的時候用 Ubuntu 22.04 的 libva 2.14，舊的系統也有它的每個函式。
+
+換成 `machopo-v9.1-4` 之後，在同一台電腦上：
+
+| 跑了什麼 | 結果 |
+| --- | --- |
+| `cargo test -p media_ffmpeg -p viz_platform -p viz` | 都過：31、51、61、315 個 |
+| `cargo test -p viz --lib -- --ignored --test-threads 1 by_the_gpu`，用顯示卡，VP9 | 六個都過 |
+| `cargo test -p shell --test it renderer_sandbox` | 21 個都過 |
+| `python3 scripts/test.py media_ffmpeg fuzz --minutes 1 --side-by-side`，連同用 machopo 連結的 FFmpeg 重放 | 沒有失敗 |
+
+Windows 和 macOS 上，等整份做完再一起跑。

@@ -57,10 +57,12 @@ Linux 的電腦用哪一家的 GPU（linux-hardware.org，2026-11，自願上傳
 | 擋什麼 | 誰 | 為什麼 |
 | --- | --- | --- |
 | NVIDIA 全部 | Chromium、Firefox、Ladybird | 官方的驅動沒有 VA-API，別人做的不穩 |
-| Mesa 25.0.5 之前（`radeonsi` 這一類） | Chromium | 一張的 slice 超過上限時處理得不對，算安全問題 |
+| Mesa 25.0.5 之前（`radeonsi` 這一類） | Chromium | 一張的 slice 超過上限時寫過陣列的結尾，算安全問題（下面） |
 | AMD 上 Mesa 24.2 之前 | Firefox、Ladybird | 解出來會錯（bug 1837140） |
 | Mesa 21.0 之前 | Firefox、Ladybird | 太舊 |
 | `r600` | Firefox | 畫面有雜塊（bug 1824307） |
+
+**25.0.5 修了什麼**（比過 25.0.4 和 25.0.5 的 `frontends/va/picture_h264.c`、`picture_vp9.c`）：驅動把每個 slice 的位置和長度記在固定大小的陣列裡，之前只有 `assert` 擋著，發行版編的沒有 `assert`。一張 H.264 要幾個 slice 由影片決定，FFmpeg 的 `vaapi_decode.c` 有幾個就送幾個，不數。所以碰到太多 slice 的影片，舊的驅動會在 GPU process 裡寫過陣列的結尾，內容也有一部分由影片決定。25.0.5 起多的不收。
 
 ## Intel 的畫面
 
