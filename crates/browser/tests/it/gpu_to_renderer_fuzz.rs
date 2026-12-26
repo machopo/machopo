@@ -506,6 +506,10 @@ impl Renderer {
                     let woken = video.woken.try_recv();
                     woken.expect("whoever plays the video hears of it");
                 }
+            } else if destination == to_renderer::PICTURE_SAMPLES {
+                // It is read before a step asks for the same picture, or it would be
+                // taken for the answer to that.
+                gpu.hear_decoders();
             }
             self.hears_what_may_go();
             return;
