@@ -10,7 +10,7 @@
 
 FFmpeg 解析，顯示卡經過 VA-API 解像素（「已決定的事項」第 1、2 條）。
 
-畫面和軟體解的一樣，每個像素都是；1080p 60 fps 的 CPU，H.264 從 42% 降到 9%，VP9 從 44% 降到 9%（`progress.md`）。只試過一張 AMD 的內顯；這份也改到 Windows 和 macOS 用的程式，沒有在那兩個平台上跑過（`progress.md` 的「沒有試的」）。
+畫面和軟體解的一樣，每個像素都是；1080p 60 fps 的 CPU，H.264 從 42% 降到 9%，VP9 從 44% 降到 9%（`progress.md`）。只試過一張 AMD 的內顯；這份也改到 Windows 和 macOS 用的程式，Windows 上補跑過，macOS 上還沒有（`progress.md` 的「沒有試的」）。
 
 ## 動機
 

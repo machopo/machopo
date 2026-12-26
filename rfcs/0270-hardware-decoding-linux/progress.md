@@ -3,7 +3,7 @@
 <!-- 設計理由寫在 README.md，支撐決定的查證和量測寫在 details.md，目前仍然成立的限制寫在 docs/limitations.md。 -->
 
 開始日期：2026-12-26
-完成日期：2026-12-26（Fedora 45，Radeon 890M；別的顯示卡、Windows 和 macOS 沒有跑過，見「沒有試的」）
+完成日期：2026-12-26（Fedora 45，Radeon 890M；Windows 同一天補跑過，見「在 Windows 上補跑」；別的顯示卡和 macOS 沒有跑過，見「沒有試的」）
 
 ## 步驟
 
@@ -123,13 +123,22 @@
 - 用顯示卡跑的 `by_the_gpu` 8 個（多的一個是 `a_surface_is_imported_once`）和 `accelerated_video` 都過；`python3 scripts/test.py players --gpu-decode` 21 個都過。
 - mutation test 25 條，有 3 條一開始漏掉：2 條補緊了測試；「不叫 GPU 丟掉 cache」在試過的驅動上看不出來，在 `docs/test-gaps.md`。
 
+## 在 Windows 上補跑
+
+2026-12-26，`accadd02`，Windows 11，RX 7900 XTX，都過，沒有要修的：
+
+- `cargo test --workspace`：10,549 個都過，12 個略過。
+- 用顯示卡解碼的，一次一個：`by_the_gpu` 6 個（連同新的 `what_the_stream_says_is_too_small_is_refused`）和 `accelerated_video`。
+- `python3 scripts/test.py players --gpu-decode`：21 種都過，20 種由顯示卡解；`videojs-live` 播的是 320×180，由 CPU 解，和 Linux 上一樣。
+- 開始之前、`machopo` 的測試之後和每一組播放器之後，都用 `ffmpeg` 比過 CPU 和 `d3d11va` 解出來的，H.264 和 VP9 都一樣；事件記錄裡沒有新的顯示卡錯誤。
+
 ## 沒有試的
 
-- **Windows 和 macOS**：使用者 2026-12-26 決定不等這兩個平台的驗證，直接收尾。CI 也只在 Linux 上跑。改到它們的有：
+- **macOS**：使用者 2026-12-26 決定不等 Windows 和 macOS 的驗證，直接收尾；Windows 後來補跑了。CI 只在 Linux 上跑。改到這兩個平台的有：
   - FFmpeg 換成 `machopo-v9.1-4`（三個平台；原始碼沒有變，只多了 Linux 的編譯設定，fork 的 CI 三個平台都過）。
   - Windows 的解碼器裡和 Linux 一樣的部分搬出來共用（`media_ffmpeg` 的 `d3d12.rs` 到 `hardware.rs`；測試 NV12 的部分到 `viz_platform` 的 `test_planes.rs`）。
   - 進 sandbox 之前打開驅動的那一步（`video_decoders.rs`、`viz_main.rs`）：那兩個平台沒有要打開的，什麼都不做。
   - GPU process 在打開驅動時就沒了，下一個不解碼（`browser` 的 `gpu_host.rs`）。
 
-  要補跑時，下面的都應該過：`cargo test --workspace`；`cargo test -p viz --lib -- --ignored --test-threads 1 by_the_gpu`（Windows 比之前多一個 `what_the_stream_says_is_too_small_is_refused`）；`cargo test -p shell --test it accelerated_video -- --ignored`；`python3 scripts/test.py players --gpu-decode`。
+  要補跑時，下面的都應該過：`cargo test --workspace`；`cargo test -p viz --lib -- --ignored --test-threads 1 by_the_gpu`（只有 Windows 和 Linux 有）；`cargo test -p shell --test it accelerated_video -- --ignored`；`python3 scripts/test.py players --gpu-decode`。
 - **Intel 的顯示卡，和別張 AMD 的**：沒有電腦。靠其他瀏覽器的清單和換軟體。

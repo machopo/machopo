@@ -183,5 +183,5 @@ Chromium 寫的原因是從 `AVSampleBufferDisplayLayer` 換成 `CALayer` 不是
 
 ## 之後的可能
 
-- Windows：同樣的判斷，影片放進自己的 swap chain（L3 的原型試過，做得到）。要先有省電的證據。
+- Windows：同樣的判斷，影片放進自己的 swap chain（L3 的原型試過，做得到）。要先有省電的證據。不要走 D3D11On12 複製 NV12 的那條路：顏色是錯的，而且 2026-12-26 這台桌機上兩次顯示卡逾時（`LiveKernelEvent` 141，20:25 和 20:43）都緊接在跑它之後。是不是它造成的沒有查；之後硬體解碼是好的，不用重開機。
 - 影片上面有東西時也自己一層；HDR；DRM。
