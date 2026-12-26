@@ -167,7 +167,7 @@ decoder.finish();                                          // 沒有下一包了
 
 ## 拆和解怎麼運作
 
-- **`Demuxer` 和 `AudioDecoder` 是自己的介面**：解碼的是 Symphonia（`symphonia_decoder`），AAC 和 Opus 是 FFmpeg（`ffmpeg_audio_decoder`）；拆檔案的 WAV、FLAC、Ogg 是 Symphonia（`symphonia_demuxer`），MP3 和 `.aac`（`mpeg_audio_demuxer`、`mp3_frame`、`adts`）、MP4（`mp4_demuxer`）和 WebM（`webm_demuxer`）是自己的。同一種檔案可以換解碼器，也可以換拆檔案的。
+- **`Demuxer` 和 `AudioDecoder` 是自己的介面**：解碼的是 Symphonia（`symphonia_decoder`），AAC 和 Opus 是 FFmpeg（`ffmpeg_audio_decoder`），macOS 的 AAC 是系統的（`platform_audio_decoder`）；拆檔案的 WAV、FLAC、Ogg 是 Symphonia（`symphonia_demuxer`），MP3 和 `.aac`（`mpeg_audio_demuxer`、`mp3_frame`、`adts`）、MP4（`mp4_demuxer`）和 WebM（`webm_demuxer`）是自己的。同一種檔案可以換解碼器，也可以換拆檔案的。
 - **認檔案看開頭 8 個位元組**：認不得的當成 MP3 或 `.aac`，在前 64 KiB 找得到連續兩個同一種的 frame 才算（和 FFmpeg 一樣），找不到就是播不了的檔案。
 - **影像的由 FFmpeg 解**（`ffmpeg_video_decoder`），開幾條 thread 照畫面的大小（Chromium 對 H.264 的算法，VP9 也用它）。每條各拿到一包之後才會有第一張。
 - **畫面怎麼顯示只在 `VideoFrame::new` 決定**：解碼器說的是串流寫了什麼，顯示時多大、什麼色彩由它算，誰解的看起來才會一樣。像素的形狀先聽檔案的，色彩先聽串流的（Chromium 的順序）；色彩都沒說時，開檔案的照高度猜，不到 720 是 BT.601，其他的是 BT.709；網頁一段一段給的一律是 BT.709（`VideoConfig::is_pushed`），中途換大小時顏色才不會跳。
@@ -189,6 +189,7 @@ decoder.finish();                                          // 沒有下一包了
   - **目錄留著檔案裡原本的位元組**，要用時才查：檔案謊報有多少個時不會多要記憶體。整個目錄最多 64 MiB。
   - **播哪幾段照 edit list（`elst`）**：編碼器在開頭多補的就是這樣丟掉的。有好幾段就一段接一段播，和 Chrome 一樣；開頭的空白是靜音。那些時間是照整個檔案的時鐘（常常是毫秒）寫的，所以離結尾不到一格的就是到結尾。沒有 edit list 時看 iTunes 寫的（`iTunSMPB`），再看 Opus 自己說的。
   - **AAC 和 MP3 的取樣率、聲道、一包幾個 frame 是解一包看出來的**（`AacForm`、`FrameHeader`）：檔案寫的可能只是 HE-AAC 的下半部，它的上半部有沒有、是不是兩個聲道，有時只有聲音自己知道。
+  - **系統的 AAC 解碼器不會自己發現**（macOS）：檔案的設定先讀懂（`SpecificConfig`），重新組一份給它，它就照那個解；所以是哪一種要在打開檔案時看第一個封包決定（`media_platform` 的 `of_packet`）。
   - **拖曳時多解前面 1 秒**，每種編碼都是：HE-AAC 的上半部怎麼還原，隔一陣子才說一次。
   - **分段的（fragmented）**：每一段有自己的目錄。走過的、和檔案的 `sidx` 說的位置都記著，跳的時候從最近的一個走過去。`sidx` 說的是影像從哪裡開始，聲音可能在前一段，所以跳過頭時退一段。
   - **分段的檔案多長**：有說（`mehd`、`sidx`）就用它；再來是檔案最後的目錄（`mfra`），從它說的最後一段讀出結尾，它說的位置也記著，跳的時候用。都沒有就照開頭 2 秒的大小推，讀到底才準（影像的第一張比別張大很多，只看第一段會差到十倍）。來源不能跳時不看最後，也只用第一段推，不然要讀兩次。

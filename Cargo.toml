@@ -26,6 +26,7 @@ viz_platform = { path = "crates/viz_platform" }
 media_ffmpeg = { path = "crates/media_ffmpeg" }
 gl_angle = { path = "crates/gl_angle" }
 prebuilt = { path = "crates/prebuilt" }
+media_platform = { path = "crates/media_platform" }
 bindings = { path = "crates/bindings" }
 ipc = { path = "crates/ipc" }
 site = { path = "crates/site" }
@@ -246,6 +247,20 @@ objc2-io-surface = { version = "0.3", default-features = false, features = [
     "objc2",
     "objc2-core-foundation",
 ] }
+# The decoders of sound that the system has (`media_platform`): in the tree
+# already, through `cpal`.
+objc2-audio-toolbox = { version = "0.3", default-features = false, features = [
+    "std",
+    "AudioCodec",
+    "AudioComponent",
+    "bitflags",
+    "objc2-core-audio-types",
+] }
+objc2-core-audio-types = { version = "0.3", default-features = false, features = [
+    "std",
+    "CoreAudioBaseTypes",
+    "bitflags",
+] }
 objc2-metal = { version = "0.3", default-features = false, features = [
     "std",
     "MTLCommandBuffer",
@@ -455,8 +470,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ipc_loom)", "cfg(ipc_shutt
 unsafe_op_in_unsafe_fn = "deny"
 # `unsafe` is confined to `bindings` (V8 FFI), `ipc` (the channels' shared
 # memory), `viz_platform` (OS window presentation and display VSync FFI),
-# `media_ffmpeg` (FFmpeg's decoders) and `gl_angle` (ANGLE), which opt back in
-# at their crate roots.
+# `media_ffmpeg` (FFmpeg's decoders), `media_platform` (the system's) and
+# `gl_angle` (ANGLE), which opt back in at their crate roots.
 # Everything else builds on their safe APIs, and on elise's (the GC's) and
 # sunaba's (the sandbox's).
 unsafe_code = "deny"

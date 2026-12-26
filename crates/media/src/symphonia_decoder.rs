@@ -97,13 +97,9 @@ impl SymphoniaDecoder {
         if is_one_for_both {
             samples = samples.into_iter().flat_map(|sample| [sample; 2]).collect();
         }
-        let skipped = |frames: u32| {
-            usize::try_from(frames)
-                .unwrap_or(usize::MAX)
-                .saturating_mul(channels)
-        };
-        samples.truncate(samples.len().saturating_sub(skipped(packet.skip_end)));
-        samples.drain(..skipped(packet.skip_start).min(samples.len()));
+        let played = packet.played(samples.len(), channels);
+        samples.truncate(played.end);
+        samples.drain(..played.start);
         if !samples.is_empty() {
             self.decoded = Some(AudioBuffer {
                 start: packet.start,

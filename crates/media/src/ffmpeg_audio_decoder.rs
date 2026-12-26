@@ -5,6 +5,8 @@ use media_ffmpeg::{
     AudioCodec as Codec, AudioDecoder as Decoder, AudioFrame, Error as FfmpegError,
 };
 
+#[cfg(not(target_os = "macos"))]
+use crate::aac::AacForm;
 use crate::audio::{AudioBuffer, AudioCodec, AudioConfig, AudioDecoder, AudioPacket};
 use crate::{Error, opus};
 
@@ -95,17 +97,7 @@ impl FfmpegAudioDecoder {
     }
 }
 
-/// What a packet of AAC is decoded to. Its header may say of it only what a
-/// decoder of the first kind of AAC makes of it, at half the rate or in one
-/// channel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct AacForm {
-    pub(crate) sample_rate: u32,
-    pub(crate) channels: u8,
-    /// How many frames.
-    pub(crate) frames: u32,
-}
-
+#[cfg(not(target_os = "macos"))]
 impl AacForm {
     /// Of `packet`, of a track with `extra_data`; none if it is broken.
     pub(crate) fn of(extra_data: &[u8], packet: &[u8]) -> Option<Self> {

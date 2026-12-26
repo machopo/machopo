@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use media::{AudioConfig, Error};
 
-use crate::files::{File, Seeking, Sound, data, decode, open_sound};
+use crate::files::{File, Seeking, Sound, data, decode, is_same_aac, open_sound};
 use crate::flac;
 use crate::mp4::{
     BLOCK, Index, Mp4, RATE, assert_counts, assert_near, counting, entry, esds, jumps, mp4_box,
@@ -275,7 +275,7 @@ fn mpeg_says_it_in_several_ways() {
     ] {
         let decoded = decode(File::new(mp4(esds).file(Index::First, 0))).unwrap();
         assert_eq!(decoded.track.frames, alone.track.frames, "{what}");
-        assert!(decoded.samples == alone.samples, "{what}");
+        assert!(is_same_aac(&decoded.samples, &alone.samples), "{what}");
     }
     let vorbis = mp4(esds(0xdd, specific, &[0], 4)).file(Index::First, 0);
     let result = decode(File::new(vorbis));

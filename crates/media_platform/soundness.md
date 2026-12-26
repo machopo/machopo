@@ -1,0 +1,59 @@
+# `media_platform` 的 soundness
+
+這份文件說明 `media_platform` 為什麼是 safe 的：要保證什麼、相信系統什麼、每一處 `unsafe` 靠什麼成立，以及系統換版本時要重看什麼。API 見 `README.md`。
+
+## 要保證的
+
+**用這個 crate 的 safe 程式，不管怎麼用、不管封包裡是什麼，都不會造成 undefined behavior，只要系統守住下面「相信系統的」那幾條。**
+
+系統的解碼器自己的記憶體錯誤（解析壞資料時越界）不在這個保證裡，也沒有辦法在這一層擋：解碼在 renderer 裡做，靠 renderer 的 sandbox 關住。
+
+封包和 `AacFormat` 裡的每一個數字都當成不可信的。
+
+## 相信系統的（macOS）
+
+系統的版本不是我們決定的，也沒有原始碼，所以列的是介面的說明寫的，和量到的。量的都在 macOS 26（M4）上。
+
+| | 假設 | 為什麼相信 |
+| --- | --- | --- |
+| A1 | `AudioCodecs.component` 裡 `library.rs` 那三個名字的函式，型別是 `AudioComponentFactoryFunction`；它們給的 instance 開頭是 `AudioComponentPlugInInterface`；`Lookup` 給的函式，型別是 `AudioCodec.h` 對那個 selector 寫的 | 同一個 bundle 的 `Info.plist` 把它們列為 `factoryFunction`，系統照同一個型別叫它們；`AudioComponent.h`、`AudioCodec.h` 是公開的，第三方的解碼器也照它們寫 |
+| A2 | `Open` 失敗的 instance 自己放掉記憶體；`Close` 放掉開好的，之後不能再碰 | Apple 給寫元件的人的 AudioUnitSDK 這樣做（`ComponentBase.cpp` 的 `AP_Open` 失敗時 `delete`，`AP_Close` 解構之後 `free`）；系統的解碼器是不是同一份程式不知道。所以 `Open` 失敗時這裡不再碰它：猜錯的話是漏掉一塊記憶體，不是放掉兩次 |
+| A3 | 一個 instance 可以在不同的 thread 之間換手，只要不同時用；不同的 instance 可以同時用 | Core Audio 的每一個使用者都這樣用（`AudioConverter` 不限定 thread）；`they_are_used_on_any_thread` 跑過 |
+| A4 | `Initialize` 只在呼叫中讀兩個 `AudioStreamBasicDescription` 和 cookie，不超過給的長度 | `AudioCodec.h` |
+| A5 | `AppendInputData` 在呼叫中把封包複製走，只讀不寫，不超過說的長度 | `AudioCodec.h` 說它把資料放進解碼器自己的 input buffer、參數是 const pointer；在 Guard Malloc 底下約 50 萬個改壞的封包沒有讀過頭 |
+| A6 | `ProduceOutputPackets` 最多寫「那一種的一個封包有幾個 frame（1,024 或 2,048）× cookie 說的聲道數」個 `float`。**它不看我們說空間有多大，也不看我們要幾個 frame** | 量的：兩個都說小了照樣寫那麼多。所以永遠給最多會用到的（下面 I1）。約 140 萬個改壞的封包，沒有寫到那以外；單元測試 `nothing_is_written_but_what_was_said` 每次都看 |
+
+## 我們守的
+
+| | 不變式 | 怎麼守 |
+| --- | --- | --- |
+| I1 | 解碼的空間一定夠：2,048 個 frame × 8 個聲道的 `f32` | `room` 是固定長度的陣列，不隨設定變；`AacFormat::frames` 最多 2,048，`channels` 最多 8，都是 `match` 出來的，不是檔案的數字 |
+| I2 | cookie 說的聲道數就是我們以為的 | 只有 `cookie` 組它，由 `AacFormat` 來；沒有檔案的 bytes 會到系統那裡，除了封包 |
+| I3 | 讀的都寫過 | `room` 一開始全是 0，任何 bit 都是合法的 `f32`；系統說的 frame 數超過該有的就當成壞封包 |
+| I4 | 沒有開好、設定好的解碼器不會拿去解碼，也不會漏放 | `Codec::open` 開好才包成 `Codec`；`Initialize` 失敗時由 `Codec` 的 `Drop` 放掉；`AacDecoder` 只在全部成功之後才有 |
+| I5 | 同一個解碼器不會同時用 | `Codec` 是 `Send`、不是 `Sync`，每個呼叫系統的方法都要 `&mut self` |
+| I6 | 函式指標一直有效 | `dlopen` 之後從不 `dlclose` |
+
+## 每一處 `unsafe`
+
+| 檔案 | 在哪裡 | 為什麼成立 |
+| --- | --- | --- |
+| `library.rs` | `Library::open` 的 `dlopen`、`dlsym` | 路徑和名字是字串常數；載入的是系統的檔案，只有系統改得動（在唯讀的系統磁區）；null 的 handle 不拿去 `dlsym` |
+| `library.rs` | `transmute` 成 `Factory` | A1；null 先檢查 |
+| `decoder.rs` | `unsafe impl Send for Codec` | A3、I5 |
+| `decoder.rs` | `Codec::open` | A1、A2；null 先檢查。`Open` 的第二個參數是登記過的 instance，這裡沒有，給 null：AudioUnitSDK 的只把它存起來；三種都開得成、解得對 |
+| `decoder.rs` | `Codec::method`、`AacDecoder::new` 的 `transmute` | A1；selector 是標頭檔的常數。都是 `Option` 包著的函式指標，null 就是 `None` |
+| `decoder.rs` | `Codec::drop` | A2、I4：只有開好的，只叫一次 |
+| `decoder.rs` | `initialize` | A4 |
+| `decoder.rs` | `append` | A5。介面要的是 `*mut`，給的是 `&[u8]` 的指標：說明說只讀 |
+| `decoder.rs` | `produce` | A6、I1、I3；`&mut self.room` 只有我們有 |
+| `decoder.rs` | `reset` | 設定好的解碼器（I4） |
+
+## 換了系統版本時
+
+新的大版本出來時，在上面跑 `cargo test -p media_platform` 和 `cargo test -p shell --test it renderer_sandbox`：
+
+- `the_decoders_are_there` 失敗：檔案搬了或函式換名字了。看 `/System/Library/Components/AudioCodecs.component/Contents/Info.plist` 裡 `adec` 的 `factoryFunction`。
+- `nothing_is_written_but_what_was_said` 失敗：A6 不成立，不能再用這個做法。
+
+測試守不住、要人看的：A2、A3（工具看不到系統那一側）。

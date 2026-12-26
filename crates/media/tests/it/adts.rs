@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use media::{AudioCodec, Error, Jumps, Sought};
 
-use crate::aac::packets;
-use crate::files::{File, Seeking, Sound, data, decode, open_sound};
+use crate::aac::{most_off, packets};
+use crate::files::{File, Seeking, Sound, data, decode, is_same_aac, open_sound};
 
 /// A frame of `packet`, for a decoder that is told `specific`; with a checksum,
 /// of which nobody asks whether it is right.
@@ -70,7 +70,7 @@ fn it_sounds_as_it_does_in_an_mp4() {
             assert!(packets(bytes.clone()) == packets(data("chirp.m4a")));
             // It says nothing of what isn't to be played.
             let played = &decoded.samples[1_024..][..there.samples.len()];
-            assert!(played == there.samples);
+            assert!(is_same_aac(played, &there.samples));
             assert!(decoded.frames().is_multiple_of(1_024));
         }
     }
@@ -95,10 +95,8 @@ fn it_is_all_of_what_is_in_it() {
             "{name}"
         );
         let mut both = decoded.samples.iter().zip(&samples);
-        assert!(
-            both.all(|(found, was)| (found - was).abs() < 1e-4),
-            "{name}"
-        );
+        let off = most_off(name);
+        assert!(both.all(|(found, was)| (found - was).abs() < off), "{name}");
 
         let mut seeking = Seeking::new(File::new(
             packets
@@ -106,6 +104,7 @@ fn it_is_all_of_what_is_in_it() {
                 .flat_map(|packet| frame(&specific, packet, false))
                 .collect(),
         ));
+        seeking.apart = off;
         for to in [5_000, 0, 3_000] {
             seeking.assert_found(name, to, &decoded);
         }

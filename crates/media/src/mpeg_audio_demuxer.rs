@@ -9,11 +9,11 @@
 
 use std::ops::Range;
 
+use crate::aac::AacForm;
 use crate::adts::AdtsHeader;
 use crate::audio::{AudioCodec, AudioConfig, AudioPacket, AudioTrack};
 use crate::bytes::Bytes;
 use crate::demuxer::{Demuxer, Packet, Sought};
-use crate::ffmpeg_audio_decoder::AacForm;
 use crate::mp3_frame::{FrameHeader, Info, Place};
 use crate::{Error, Jumps, ReadError};
 
