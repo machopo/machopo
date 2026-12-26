@@ -4,6 +4,7 @@
 - 狀態：👍 已接受：2026-12-22（已決定的事項第 1 到 8 條）
 - 路線圖：`roadmap.md`
 - 細節：`details.md`
+- L3 開始前要用原型回答的問題：`os-layer-questions.md`
 
 承接 [RFC 0245](../0245-gpu-process-roadmap/README.md) 路線圖的 L（OS buffer 的 shared image、多層的 OS layer、overlay）：它的用處要等影片播得出來才看得到，所以搬到這裡，和影片一起排（第 8 條）。
 

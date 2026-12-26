@@ -38,6 +38,7 @@
   - 合成的 device 怎麼取樣一張 OS buffer：同一個 device 建的直接用；別的 device 建的要用 wgpu-hal 匯入（Firefox 三個平台各一套，Windows 還要求同一張 adapter）。wgpu 30.0.1 的 NV12 在 DX12 和 Vulkan 有、Metal 沒有；wgpu-hal 的 Vulkan 匯入 dmabuf 只支援單一 plane。
   - 影片送進來的同時 WebGPU 的輸出也要用得上：格式、用途的旗標、fence 的種類。
 - **L3**：
+  - 先量省多少電，再決定要不要寫 RFC：三個平台各做一個原型，問題、做法和 Windows 的結果在 `os-layer-questions.md`（2026-12-26）。
   - 升成 OS layer 的條件（Firefox 的 WebRender：最多 4 個、只能是平移和縮放、不能有濾鏡和混合、overlay 上面不能有遮罩；Chromium 是每個平台一個 overlay processor 逐個策略試；`details.md` 的「多層的 OS layer 在三個平台上」）。先做影片在最上面的（overlay），控制列蓋在上面的（underlay）之後。
   - Windows：樹在 Browser（RFC 0250 第 89 到 92 條），每一層一個 composition surface 的 handle；會動的第二層差一個 frame，最近移動過的影片不升（Chromium 也不升）。
   - Wayland：每一層一個 subsurface，Browser 要檢查 NV12 這種多個 plane 的 dmabuf（說不通的會讓 compositor 斷掉整條連線）；和 RFC 0250 的「全螢幕時照每個 surface 的 dmabuf feedback 換 modifier」一起看。
