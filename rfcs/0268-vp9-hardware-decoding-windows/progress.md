@@ -43,6 +43,7 @@ renderer 開始送 VP9、VP9 的兩部樣本和 `Track` 是 RFC 0267 的第 3 �
 | macOS arm64 和 Linux x86-64 的型別，在 Windows 上查的（`cargo clippy --target`；`viz`，連測試；第 1 段也查了 `protocol`） | 都過。`renderer`、`browser`、`shell` 要那個平台的編譯器，沒有查 |
 | `python3 scripts/test.py boundary`，再 `--explore 20`（第 1 段；第 2 段沒有動到它看的東西） | 84 個情境和 20 個新的 seed 都和預期一樣 |
 | `python3 scripts/test.py browser fuzz --side-by-side`，五個各 5 分鐘，兩段各一次 | 第 1 段沒有失敗。第 2 段 `gpu_to_renderer` 找到一個問題（「找到的問題」），修好之後那一個再跑 10 分鐘，204,291 次沒有失敗；另外四個沒有失敗，31,027 到 147,383 次 |
+| macOS（26.7.3，M4，2026-12-26，`5c1a7f76`） | 都過，沒有要改的。`cargo test --workspace` 10,502 個通過、12 個照設計跳過；手動跑的：`viz` 用顯示卡解碼的 7 個（`by_the_gpu` 4 個、`is_an_error` 3 個）、`shell` 的 `accelerated_video`（H.264 和 VP9）；`test.py media_ffmpeg fuzz` 連結 `machopo-v9.1-3`，四個各 5 分鐘：h264 607,928 次、vp9 495,032 次、aac 311,984 次、opus 1,023,116 次，沒有失敗 |
 | `python3 scripts/test.py media_ffmpeg fuzz --minutes 5 --side-by-side`，連結 `machopo-v9.1-3` | 沒有失敗：h264 150,261 次、vp9 447,705 次、aac 70,315 次、opus 210,250 次。Windows 上的 FFmpeg 不帶檢查，只看得到當掉 |
 | 走完整條路的測試，單獨跑 20 次 | 都過 |
 
@@ -88,5 +89,4 @@ renderer 開始送 VP9、VP9 的兩部樣本和 `Track` 是 RFC 0267 的第 3 �
 
 - NVIDIA 和 Intel 的顯示卡：正式發布前各試一次（RFC 0265 第 15 條）。
 - 顯示卡解碼時弄壞每一個封包（macOS 的有試）：驅動可能因此出錯，整台電腦的影片要重開機才會好。
-- **macOS 上，這份改過的測試**：`by_the_gpu.rs`、`accelerated_video.rs`、`video_toolbox_video_decoder.rs`（做壞封包的函式搬到 `test_decoder`）和 `browser` 的 `a_video_looks_the_same_whichever_process_decodes_it`，只查過 `viz` 的型別，還沒有在那裡跑過。`machopo-v9.1-3` 在 macOS 上也只有 fork 的 CI 解過樣本。
 - 看的人：視窗裡只量了出現的張數和停住的次數，沒有請人看順不順。
