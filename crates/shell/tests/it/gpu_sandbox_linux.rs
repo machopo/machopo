@@ -416,6 +416,11 @@ fn a_gpu_processs_calls_are_allowed_for_the_arguments_it_uses() {
         Outcome::Errno(libc::EBADF)
     );
     assert_eq!(syscall(libc::SYS_fallocate, &[-1, 0, 0, 4096]), SIGSYS);
+    // What is open written to the disk, as a trace is when it ends.
+    assert_eq!(
+        syscall(libc::SYS_fdatasync, &[-1]),
+        Outcome::Errno(libc::EBADF)
+    );
     // A signal to itself: `abort`.
     assert_eq!(probe(&["abort"]), Outcome::Signal(libc::SIGABRT));
 }

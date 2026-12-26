@@ -532,6 +532,8 @@ pub mod linux {
             libc::SYS_lseek,
             libc::SYS_fstat,
             libc::SYS_fstatfs,
+            // Its trace's file, as the trace ends.
+            libc::SYS_fdatasync,
             libc::SYS_sendmsg,
             libc::SYS_recvmsg,
             libc::SYS_shutdown,
