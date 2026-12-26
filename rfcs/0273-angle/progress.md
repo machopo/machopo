@@ -124,7 +124,7 @@
   - 記號沒有交給 Viz；換手的兩個方向弄反（3b 留下的 2 個）：這張卡上看不出來，靠審查。
   - 紅藍對調（3b 留下的）：畫出來的一樣，因為 Viz 照自己說的格式讀；Vulkan 的 validation layer 會說。
 - **Vulkan 的 validation layer**（1.4.363，連同 synchronization，`viz` 和 `viz_platform` 的這些測試）。wgpu 會接走它的訊息，要設 `VK_KHRONOS_VALIDATION_DEBUG_ACTION=VK_DBG_LAYER_ACTION_LOG_MSG` 才看得到。說了這些，都不影響畫面：
-  - 我們的：配 linear 的圖時 `VkSubresourceLayout::size` 要填 0，填了實際的大小（`viz_platform` 的 `create_linear_image`，Wayland 視窗的 buffer 也用它，`main` 上也是）。Mesa 不看它。還沒有改。
+  - 我們的：配 linear 的圖時 `VkSubresourceLayout::size` 要填 0，填了實際的大小（`viz_platform` 的 `create_linear_image`；Wayland 視窗的 buffer 在畫的和 compositor 用的不是同一張顯示卡時也用它）。Mesa 不看它；不收的驅動會退回自己的排法，一行就不一定對齊 256 bytes。2026-12-27 改成 0（`linear_layout`，有單元測試，放回原本的值會失敗）：同一批測試在兩種驅動上都不再有這條訊息，視窗的測試在顯示卡和 lavapipe 上都過。
   - ANGLE 的：在 Linux 上把圖交給別的驅動時用了 `VK_QUEUE_FAMILY_FOREIGN_EXT`，但只有在 Android 上才打開 `VK_EXT_queue_family_foreign`；要了 `VK_KHR_incremental_present`，沒有要它相依的 `VK_KHR_swapchain`。
   - wgpu 的 shader（naga）的一種寫法；測試裡故意做得慢的工作沒有同步、沒有收拾。
 

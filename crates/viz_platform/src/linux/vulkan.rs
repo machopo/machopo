@@ -428,14 +428,7 @@ unsafe fn create_linear_image(
     size: Size,
     kind: &ImageKind,
 ) -> Result<vk::Image, String> {
-    let pitch = linear_pitch(size.width);
-    let layout = [vk::SubresourceLayout {
-        offset: 0,
-        size: pitch.saturating_mul(u64::from(size.height)),
-        row_pitch: pitch,
-        array_pitch: 0,
-        depth_pitch: 0,
-    }];
+    let layout = [linear_layout(size.width)];
     let mut external = vk::ExternalMemoryImageCreateInfo::default()
         .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
     let mut explicit = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
@@ -444,6 +437,19 @@ unsafe fn create_linear_image(
     let info = image_info(size, kind, &mut external).push_next(&mut explicit);
     // SAFETY: the caller's.
     unsafe { vulkan.raw.create_image(&info, None) }.map_err(|e| format!("vkCreateImage: {e}"))
+}
+
+/// How a driver is asked to lay out a linear buffer of rows of `width` pixels: `size` is
+/// not to be said, but 0, as the driver has it from the image's
+/// (VUID-VkImageDrmFormatModifierExplicitCreateInfoEXT-size-02267).
+fn linear_layout(width: u32) -> vk::SubresourceLayout {
+    vk::SubresourceLayout {
+        offset: 0,
+        size: 0,
+        row_pitch: linear_pitch(width),
+        array_pitch: 0,
+        depth_pitch: 0,
+    }
 }
 
 /// The bytes between a linear buffer's rows, `width` pixels of 4 bytes:
@@ -815,5 +821,13 @@ mod tests {
         assert_eq!(linear_pitch(1), 256);
         assert_eq!(linear_pitch(64), 256);
         assert_eq!(linear_pitch(65), 512);
+    }
+
+    /// Mesa's drivers take another `size` than 0 too, so only this says that it isn't.
+    #[test]
+    fn a_linear_layout_says_how_far_apart_its_rows_are_and_no_size() {
+        let layout = linear_layout(65);
+        assert_eq!((layout.row_pitch, layout.size, layout.offset), (512, 0, 0));
+        assert_eq!((layout.array_pitch, layout.depth_pitch), (0, 0));
     }
 }
