@@ -674,6 +674,41 @@ fn autoplay_begins_once_there_is_enough() {
     assert!(page.on(|cx, element| cx.media_paused(element)));
 }
 
+/// Sent back after its end it stays there, till it is loaded again.
+#[test]
+fn autoplay_not_again_after_the_end() {
+    let mut page = page(&[("autoplay", ""), ("src", "a.wav")]);
+    let (player, _) = page.player();
+    page.all_there(player, 4.0);
+    assert!(!page.paused());
+    ends_and_is_sent_back(&mut page, player);
+    assert!(page.paused());
+    assert_eq!(
+        page.tasks(),
+        [
+            "seeking",
+            "timeupdate",
+            "seeked",
+            "canplay",
+            "canplaythrough"
+        ]
+    );
+
+    page.on(|cx, element| cx.load_media(element));
+    let (player, _) = page.player();
+    page.all_there(player, 4.0);
+    assert!(!page.paused());
+}
+
+/// What plays reaches its end, and script sends it to its start.
+fn ends_and_is_sent_back(page: &mut Page, player: u64) {
+    page.tell(player, MediaPlayerEvent::Ended);
+    assert!(page.paused());
+    page.tasks();
+    page.on(|cx, element| cx.set_media_current_time(element, 0.0));
+    page.ready(player, MediaReadyState::EnoughData);
+}
+
 /// Script that said what is to be has the last word.
 #[test]
 fn autoplay_not_after_pause() {
@@ -927,6 +962,27 @@ fn a_muted_video_plays_while_it_is_seen() {
     assert_eq!(page.tasks(), ["play", "playing"]);
     assert_eq!(log(&told), ["play"]);
     assert_eq!(page.position(), 1.5);
+}
+
+/// Sent back after its end it plays once it is seen anew, or as it can be heard by then
+/// (both as in Blink).
+#[test]
+fn a_muted_video_that_ended() {
+    let (mut page, _, player, _) = video_in_a_tab(MUTED_AUTOPLAY);
+    page.seen(true);
+    ends_and_is_sent_back(&mut page, player);
+    assert!(page.paused() && page.is_watched());
+    page.seen(false);
+    page.seen(true);
+    assert!(!page.paused());
+
+    let (mut page, frame, player, _) = video_in_a_tab(MUTED_AUTOPLAY);
+    page.seen(true);
+    page.acted(frame, true);
+    page.on(|cx, element| cx.set_media_muted(element, false));
+    assert!(!page.paused());
+    ends_and_is_sent_back(&mut page, player);
+    assert!(!page.paused());
 }
 
 /// Paused by a click on its pictures it stays so, seen or not.

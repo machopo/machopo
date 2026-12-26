@@ -2423,6 +2423,10 @@ impl<'gc> Media<'_, '_, 'gc> {
                     self.autoplay_when_seen();
                 } else {
                     self.autoplay();
+                    // Once only, as in Blink: HTML would have it play again when script
+                    // sends it back after its end. One that is watched plays each time
+                    // it is seen.
+                    self.state.can_autoplay = false;
                 }
             }
         }
