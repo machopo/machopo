@@ -4,6 +4,8 @@
 //! page's shaders in the call that first draws by them, which may take it seconds: the
 //! window goes on meanwhile.
 
+mod pictures;
+
 use std::sync::{Arc, OnceLock};
 
 use crossbeam_channel::{Receiver, Sender, bounded};
@@ -15,6 +17,8 @@ use crate::gpu_context::GpuContext;
 use crate::gpu_driver_bug_list::draws_webgl;
 use crate::gpu_watchdog::WatchedThread;
 use crate::wgpu_renderer::GpuSharedImages;
+
+pub use pictures::{Picture, Pictures};
 
 /// The thread's name.
 pub(crate) const THREAD: &str = "WebGL";
@@ -151,6 +155,8 @@ fn run(mut display: Display, to_do: &Receiver<Task>, task: &crate::gpu_watchdog:
 
 #[cfg(test)]
 mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    use std::process::Command;
     use std::time::{Duration, Instant};
 
     use viz_platform::DeviceNeeds;
@@ -159,11 +165,47 @@ mod tests {
     use crate::wgpu_renderer::{WgpuRenderer, drawing_tests};
 
     /// Longer than anything here takes on a machine as busy as it gets.
-    const TIMEOUT: Duration = Duration::from_secs(30);
+    pub(super) const TIMEOUT: Duration = Duration::from_secs(30);
 
-    /// All of it in one test, as a process has one ANGLE.
+    /// What `task` gives, done on the thread that has ANGLE: these tests' one, as a
+    /// process has one. For who holds `drawing_tests::gpu`.
+    pub(super) fn with_angle<R: Send + 'static>(
+        task: impl FnOnce(&mut Display) -> R + Send + 'static,
+    ) -> R {
+        // Not all of `WebGl`, which would hold on to Viz's device.
+        static ANGLE: OnceLock<Sender<Task>> = OnceLock::new();
+        let angle = ANGLE.get_or_init(|| {
+            let images = GpuSharedImages::new();
+            let size = gfx::Size::new(1, 1);
+            let _renderer = WgpuRenderer::offscreen(size, Arc::clone(&images)).unwrap();
+            let webgl = WebGl::new(images, WatchedThread::default(), |_| {});
+            webgl.open(WebGlDrivers::Any);
+            webgl.tasks.get().unwrap().clone()
+        });
+        let (done, was_done) = bounded(1);
+        // The thread goes on for the other tests, whatever this one finds.
+        let task: Task = Box::new(move |display| {
+            let given = catch_unwind(AssertUnwindSafe(|| task(display)));
+            done.send(given).unwrap();
+        });
+        assert!(angle.send(task).is_ok());
+        let given = was_done.recv().unwrap();
+        given.unwrap_or_else(|panic| resume_unwind(panic))
+    }
+
+    /// All of it in one test, in a process of its own: a process has one ANGLE.
     #[test]
     fn tasks_are_done_in_turn_on_the_thread_that_has_angle() {
+        const INSIDE: &str = "VIZ_TEST_ALONE";
+        if std::env::var_os(INSIDE).is_none() {
+            let name = "webgl::tests::tasks_are_done_in_turn_on_the_thread_that_has_angle";
+            let mut alone = Command::new(std::env::current_exe().unwrap());
+            alone
+                .args(["--exact", "--nocapture", name])
+                .env(INSIDE, "1");
+            assert!(alone.status().unwrap().success());
+            return;
+        }
         let _gpu = drawing_tests::gpu();
         let images = GpuSharedImages::new();
         let (say, said) = crossbeam_channel::unbounded();

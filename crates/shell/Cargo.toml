@@ -102,6 +102,10 @@ windows-registry = "0.6"
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 libc.workspace = true
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# What a page would draw by, for the test that draws in the GPU process's sandbox.
+gl_angle.workspace = true
+
 [dev-dependencies]
 base.workspace = true
 # Its statistics, for the test that machopo's Rust allocations are mimalloc's

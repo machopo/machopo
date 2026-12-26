@@ -804,9 +804,32 @@ pub(crate) struct UploadedResource {
 struct SharedImageBacking {
     generation: u64,
     uploaded: UploadedResource,
-    /// Where the texture goes when the shared image is let go: its
-    /// device's pool, while there is that device.
-    pool: Weak<crate::gpu_context::TexturePool>,
+    whose: TextureOwner,
+}
+
+/// Who has a shared image's texture again when the image is let go.
+enum TextureOwner {
+    /// Its device's pool, while there is that device.
+    Pool(Weak<crate::gpu_context::TexturePool>),
+    /// Another that draws to it, which has it again as this is dropped.
+    #[cfg(target_os = "linux")]
+    Another(#[expect(dead_code, reason = "it is dropped")] Box<dyn std::any::Any + Send + Sync>),
+}
+
+/// The texture of `drawn_by`, on the device of `generation`, as a shared image: another
+/// drew it, and may again once `shown` is dropped, which it is as the image is let go. What
+/// was drawn from the image by then may be on its way to the screen yet.
+#[cfg(target_os = "linux")]
+pub(crate) fn shared_image_of_another(
+    generation: u64,
+    drawn_by: UploadedResource,
+    shown: impl Send + Sync + 'static,
+) -> SharedImageHandle {
+    Arc::new(SharedImageBacking {
+        generation,
+        uploaded: drawn_by,
+        whose: TextureOwner::Another(Box::new(shown)),
+    })
 }
 
 /// The last of a shared image is gone: its client's (a tile rastered
@@ -818,8 +841,14 @@ struct SharedImageBacking {
 /// follows, and the queue keeps their order.
 impl Drop for SharedImageBacking {
     fn drop(&mut self) {
-        if let Some(pool) = self.pool.upgrade() {
-            pool.put(self.uploaded.clone());
+        match &self.whose {
+            TextureOwner::Pool(pool) => {
+                if let Some(pool) = pool.upgrade() {
+                    pool.put(self.uploaded.clone());
+                }
+            }
+            #[cfg(target_os = "linux")]
+            TextureOwner::Another(_) => {}
         }
     }
 }
@@ -969,7 +998,7 @@ impl GpuSharedImages {
                 let backing = SharedImageBacking {
                     generation,
                     uploaded,
-                    pool,
+                    whose: TextureOwner::Pool(pool),
                 };
                 (Arc::new(backing), error)
             }
@@ -5326,7 +5355,7 @@ pub(crate) mod drawing_tests {
         let destroyed = SharedImageBacking {
             generation: renderer.context.generation,
             uploaded: renderer.context.upload(size, &[255; 16][..]),
-            pool: Weak::new(),
+            whose: TextureOwner::Pool(Weak::new()),
         };
         destroyed.uploaded.texture.destroy();
         let destroyed: SharedImageHandle = Arc::new(destroyed);

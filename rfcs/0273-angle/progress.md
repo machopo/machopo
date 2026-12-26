@@ -13,7 +13,7 @@
 | 3a. `gl_angle`：畫進別人配的 dmabuf，給「畫好了」的記號，指定顯示卡 | ✅ | 2026-12-27 |
 | 3b. `viz_platform`：配兩邊都用的圖，Viz 等記號、還回去 | ✅ | 2026-12-27 |
 | 3c. WebGL 的 thread，GPU process 啟動時打開 ANGLE | ✅ | 2026-12-27 |
-| 3d. Viz 不複製就畫，在 sandbox 裡 | | |
+| 3d. Viz 不複製就畫，在 sandbox 裡 | ✅ | 2026-12-27 |
 | 3e. 啟動的代價，文件，整段的檢查 | | |
 | 4. macOS | | |
 | 5. Windows | | |
@@ -96,3 +96,17 @@
   - 不先問 Viz 的 device 共用得了圖嗎：這台的兩個驅動都可以，靠審查。
 - WebGL 的 thread 卡住時 watchdog 會發現：要有東西卡住它才測得到，第二份再測。
 - **不穩定的測試，原因還沒找到**：`browser` 的 `audio_element::what_an_element_plays_is_heard_to_its_end` 失敗過一次，聽到 11,105 個 sample（下限 11,500，少約 8 ms），當時同時跑著 7 個 cargo。之後沒有重現：單獨 121 次、另外 48 個空轉的程式佔著 CPU 時 99 次、整套 4 次。這一步沒有動到聲音。
+
+### 3d（2026-12-27，Linux，Radeon 890M）
+
+- **ANGLE 畫、Viz 不複製就顯示**，每個像素都對：RADV 的 8 種排法、lavapipe 的 1 種；來回 12 次，畫一張時另一張照樣顯示。重複跑 836 次沒有失敗。
+- **在真的 sandbox 裡也對**（`shell` 的 `webgl_is_drawn_and_shown_in_the_sandbox`）：兩邊的驅動先打開，進 sandbox 之後才建 context、編 shader、配記憶體、畫。
+- **新的圖是透明的**：改成 `gl_angle` 匯入時就清（`create_texture_in`），不是叫匯入的人記得清。不清的話，網頁什麼都沒畫時，Viz 顯示的是那塊記憶體原本的內容，兩種驅動上都看得到。
+- **GPU 換掉時**，還在 Viz 手上的圖回不來，ANGLE 那邊的 texture 由下一次要圖時刪掉。
+- **弄壞程式**：19 個，抓到 15 個，包括 3a 留下的 2 個（沒有要 `GL_OES_EGL_image`、沒有記號時沒有等）。其餘 4 個，原因在 `docs/test-gaps.md`：
+  - 記號沒有交給 Viz；換手的兩個方向弄反（3b 留下的 2 個）：這張卡上看不出來，靠審查。
+  - 紅藍對調（3b 留下的）：畫出來的一樣，因為 Viz 照自己說的格式讀；Vulkan 的 validation layer 會說。
+- **Vulkan 的 validation layer**（1.4.363，連同 synchronization，`viz` 和 `viz_platform` 的這些測試）。wgpu 會接走它的訊息，要設 `VK_KHRONOS_VALIDATION_DEBUG_ACTION=VK_DBG_LAYER_ACTION_LOG_MSG` 才看得到。說了這些，都不影響畫面：
+  - 我們的：配 linear 的圖時 `VkSubresourceLayout::size` 要填 0，填了實際的大小（`viz_platform` 的 `create_linear_image`，Wayland 視窗的 buffer 也用它，`main` 上也是）。Mesa 不看它。還沒有改。
+  - ANGLE 的：在 Linux 上把圖交給別的驅動時用了 `VK_QUEUE_FAMILY_FOREIGN_EXT`，但只有在 Android 上才打開 `VK_EXT_queue_family_foreign`；要了 `VK_KHR_incremental_present`，沒有要它相依的 `VK_KHR_swapchain`。
+  - wgpu 的 shader（naga）的一種寫法；測試裡故意做得慢的工作沒有同步、沒有收拾。

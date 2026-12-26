@@ -1002,6 +1002,11 @@ impl GpuContext {
     pub(crate) fn upload<'a>(&self, size: Size, pixels: impl Into<Pixels<'a>>) -> UploadedResource {
         let texture = texture(&self.device, size, wgpu::TextureFormat::Rgba8Unorm);
         self.stage([PlaneCopy::packed(&texture, size)], pixels.into());
+        self.sampled(size, texture)
+    }
+
+    /// `texture`, of `size`, to draw.
+    pub(crate) fn sampled(&self, size: Size, texture: wgpu::Texture) -> UploadedResource {
         resource(
             &self.device,
             &self.bind_group_layout,
@@ -1033,13 +1038,7 @@ impl GpuContext {
                 | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        resource(
-            &self.device,
-            &self.bind_group_layout,
-            &self.sampler,
-            size,
-            texture,
-        )
+        self.sampled(size, texture)
     }
 
     /// `pixels` over what `resource`, of their size, had.

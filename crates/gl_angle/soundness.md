@@ -31,6 +31,7 @@ ANGLE 和驅動自己的記憶體錯誤（編譯惡意的 shader 時越界）不
 | A10 | 讀過緩衝區結尾的，ANGLE 或驅動擋住：要了 `EGL_CONTEXT_OPENGL_ROBUST_ACCESS_EXT`，驅動做得到（Vulkan 的 `robustBufferAccess`，D3D11 一直是）就交給它，每個緩衝區照自己的大小綁，不做的（Metal）由 ANGLE 在畫之前算 | `Context.cpp` 的 `mBufferAccessValidationEnabled`、`renderer/vulkan/vk_helpers.cpp` 的 `mBufferWithUserSize`。Chromium 和 Firefox 也這樣要。測試 `a_draw_beyond_the_buffers_end_sees_nothing_of_anothers` 只看得到跑測試的那個驅動 |
 | A11 | `eglCreateImage` 給的 dmabuf，ANGLE 自己複製一份 file descriptor，不關掉給它的；`glEGLImageTargetTexture2DOES` 之後 texture 自己留著那塊記憶體，EGLImage 可以馬上毀掉（只有 Linux） | `libANGLE/renderer/vulkan/linux/DmaBufImageSiblingVkLinux.cpp` 的 `F_DUPFD_CLOEXEC`、`libANGLE/Image.cpp` 的 `ImageSibling::setTargetImage` |
 | A12 | 清單裡 UUID 的位址，只在 `eglGetPlatformDisplay` 之中讀，讀 16 個位元組，留下的是複製的（只有 Linux） | `libANGLE/Display.cpp` 的 `EGLAttribToVulkanUUID`、`Display::setAttributes` |
+| A13 | `glClearTexImageEXT` 對 EGLImage 的 texture 當場就清，不等到有人畫它：接著的記號包括清空（只有 Linux） | `libANGLE/renderer/vulkan/TextureVk.cpp` 的 `updateMustBeFlushed`。`viz` 的測試 `a_new_picture_is_transparent_whatever_its_memory_had` |
 
 ## 我們守的
 
@@ -41,7 +42,7 @@ ANGLE 和驅動自己的記憶體錯誤（編譯惡意的 shader 時越界）不
 | I3 | display 一直是開著的 | 開了就不關：沒有 `eglTerminate`。所以 `Context` 裡的 display 一直有效 |
 | I4 | 收數字的函式沒有收位址 | `of_numbers!` 的參數都經過 `number`，只收 `u32`、`i32`、`f32` |
 | I5 | 說的長度不比 slice 長，也不是負的 | 從 `len()` 用 `try_from` 轉，放不下時變小（`i32::MAX`、0）。`glShaderSource` 的長度是負的時候會去找 NUL |
-| I6 | 每個 context 都照 WebGL 的規則、關掉程式自己的陣列、沒寫過的記憶體清成 0。**`Dmabuf` 的記憶體例外**：ANGLE 不清它，裡面可能是別人留下的，誰匯入誰清 | 只有 `Context::new` 建 context，屬性是固定的一份（`attributes`） |
+| I6 | 每個 context 都照 WebGL 的規則、關掉程式自己的陣列、沒寫過的記憶體清成 0。`Dmabuf` 的記憶體 ANGLE 不會自己清，裡面可能是別人留下的，匯入時清（A13） | 只有 `Context::new` 建 context，屬性是固定的一份（`attributes`）；匯入只有 `create_texture_in` 一個地方，清完才把 texture 交出去 |
 | I7 | `Dmabuf` 的像素那一塊每一列都在記憶體裡，其他塊的開頭也在；modifier 是 ANGLE 不會看成另一個的 | `Dmabuf::attributes` 先查，不對就不告訴 ANGLE |
 
 ## 每一處 `unsafe`
@@ -50,7 +51,8 @@ ANGLE 和驅動自己的記憶體錯誤（編譯惡意的 shader 時越界）不
 | --- | --- | --- |
 | `display.rs` | `Display::open_once` | 屬性的清單以 `EGL_NONE` 結尾，活到呼叫完；指定顯示卡時裡面有 UUID 的位址，它是 `gpu` 裡的 16 個位元組，也活到呼叫完（A12）；null 的 display 不往下用 |
 | `dmabuf.rs` | `query_modifiers` | I3；陣列有 `room` 個的空間，ANGLE 最多寫那麼多 |
-| `dmabuf.rs` | `image_target_texture_2d` | I2、I3、I7，A11；清單以 `EGL_NONE` 結尾，活到呼叫完；file descriptor 被 `Dmabuf` 借著 |
+| `dmabuf.rs` | `create_texture_in` | I2、I3、I7，A11、A13；清單以 `EGL_NONE` 結尾，活到呼叫完；file descriptor 被 `Dmabuf` 借著；清的時候給的位址是 null，沒有東西要讀 |
+| `dmabuf.rs` | `bound_texture` | I2，A2：說只放得下一個 |
 | `dmabuf.rs` | `flush_with_fence` | I2、I3；sync 是剛建的，用完就毀掉；給的 file descriptor 是新的，歸呼叫者 |
 | `error.rs` | `Error::last` | 不收東西，給一個數字 |
 | `context.rs` | `Context::new`、`make_current` | I3；清單以 `EGL_NONE` 結尾；null 的 context 不包成 `Context` |

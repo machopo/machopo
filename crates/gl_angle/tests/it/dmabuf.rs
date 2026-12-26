@@ -34,10 +34,7 @@ fn a_file_that_is_no_dmabuf() {
                 stride: 256,
             }],
         };
-        let mut refused = |picture| {
-            gl.image_target_texture_2d(gl::GL_TEXTURE_2D, &picture)
-                .unwrap_err()
-        };
+        let mut refused = |picture| gl.create_texture_in(&picture).unwrap_err();
         // ANGLE's driver finds that out.
         assert!(matches!(refused(picture), Error::Egl(_)));
         // Nor does it know such a layout.

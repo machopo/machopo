@@ -138,7 +138,7 @@ ANGLE 的 repo 替每一版 Chromium 開一條 `chromium/<號碼>` 的分支（c
 - **每個 frame 的 CPU 時間**（1080p，300 個 frame 平均）：ANGLE 畫和給記號 0.02 ms，wgpu 匯入記號、等、送出 0.04 ms。
 - **不等也是對的**（12 次都對）：這張卡把兩邊的工作照順序排。所以「故意畫得慢」的測試在這張卡上抓不到忘了等，要用別的方法查。
 - **lavapipe**：ANGLE 自己不給它記號（`vk_renderer.cpp` 的 `!isLavapipe`），改成畫完在 CPU 上等，它唯一的一種排法是對的。別的驅動沒有這個記號時也走這條退路，所以 CI 測得到退路，測不到有記號的那條。
-- 沒有試：在 GPU process 的 sandbox 裡；macOS；Windows。
+- 當時沒有試：在 GPU process 的 sandbox 裡（`progress.md` 的 3d 試過，可以）；macOS；Windows。
 
 **Viz 要等網頁的圖畫完嗎**（2026-12-27，這台，wgpu 30.0.1 和 ANGLE 在兩條 thread 上，1080p）：網頁一張接一張地畫很重的圖，最多兩張還沒畫完；Viz 每秒 60 次畫自己很小的一筆，量從送出到 GPU 做完（中位數）。每格 3 秒：
 
@@ -154,6 +154,11 @@ ANGLE 的 repo 替每一版 Chromium 開一條 `chromium/<號碼>` 的分支（c
 **圖怎麼還給 ANGLE**：Viz 讀完最後一次、GPU 也做完了，才還（和硬體解碼的畫面同一種做法，`GpuContext::drop_once_read`）。所以這個方向不用記號，也和有沒有 sync_file 無關。
 
 **誰把新的圖清成透明**：匯入的那一邊，用 ANGLE 清，在 WebGL 的 thread 上。新配的記憶體裡可能是別人留下的，ANGLE 的「沒畫過的是 0」不管匯入的圖（`DmaBufImageSiblingVkLinux` 沒有它的初始化）。不由 Viz 配的時候清：ANGLE 第一次用時當它的內容是未定的（`VK_IMAGE_LAYOUT_UNDEFINED`），有壓縮的排法可能把清好的丟掉。
+
+- 用的是 `glClearTexImageEXT`（`GL_EXT_clear_texture`）：不用 framebuffer，也不管現在的 clear color、mask、scissor。
+- **當場就清，不等到有人畫**：ANGLE 平常把清空記著、第一次用到時才做，記號不會讓它做；但是 EGLImage 的 texture 一律馬上做（`TextureVk::updateMustBeFlushed`）。所以網頁什麼都沒畫就交出去的，也是透明的。升級 ANGLE 時有測試看著（`viz` 的 `a_new_picture_is_transparent_whatever_its_memory_had`：拿掉清空，兩種驅動上都看得到前一張的內容）。
+
+**圖是上下顛倒的**：OpenGL 的第 0 列在下面，它在記憶體裡是第一列，對 Viz 是最上面。WebGL 的圖要由畫它的 quad 翻過來（第二份 RFC）；多畫一次來翻要多一次複製。
 
 **有些排法 ANGLE 會認錯**：modifier 是 64 位元，EGL 分成兩個 32 位元的數字給，ANGLE 拼回來時把下半當成有正負號的（`DmaBufImageSiblingVkLinux.cpp` 的 `GetModifier`），所以第 31 個位元是 1 的會變成另一個。這台的 8 種都沒有；AMD 的 Vega 有些壓縮的是。`gl_angle` 不列出這種，也不收，就用別種排法。
 

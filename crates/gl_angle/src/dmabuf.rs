@@ -164,8 +164,8 @@ fn attribute(number: i32) -> ffi::EGLAttrib {
 impl Display {
     /// The ways to lay out a [`Dmabuf`]'s pixels that ANGLE's driver knows: none if it
     /// draws to no such memory. Some may be only for looking at, which
-    /// [`image_target_texture_2d`](Current::image_target_texture_2d) or
-    /// `check_framebuffer_status` says.
+    /// [`create_texture_in`](Current::create_texture_in) or `check_framebuffer_status`
+    /// says.
     pub fn dmabuf_modifiers(&self) -> Vec<u64> {
         let mut modifiers = Vec::new();
         // SAFETY: with room for none, ANGLE writes only how many there are.
@@ -203,15 +203,13 @@ impl Display {
 }
 
 impl Current<'_> {
-    /// Has the texture bound to `target` be the picture in `dmabuf`, with what is in
-    /// it. It holds on to the memory.
-    pub fn image_target_texture_2d(
-        &mut self,
-        target: u32,
-        dmabuf: &Dmabuf<'_>,
-    ) -> Result<(), Error> {
+    /// A new texture, whose pixels are in `dmabuf`. They are transparent, whatever was
+    /// there: another program's, maybe. It holds on to the memory. The texture that is
+    /// bound stays so.
+    pub fn create_texture_in(&mut self, dmabuf: &Dmabuf<'_>) -> Result<u32, Error> {
         let attributes = dmabuf.attributes()?;
         self.request_extension(c"GL_OES_EGL_image");
+        self.request_extension(c"GL_EXT_clear_texture");
         // SAFETY: it takes nothing. The context is current, and so its display is the
         // thread's.
         let display = unsafe { ffi::eglGetCurrentDisplay() };
@@ -230,20 +228,41 @@ impl Current<'_> {
         if image.is_null() {
             return Err(Error::last());
         }
+        let bound = self.bound_texture();
+        let texture = self.create_texture();
+        self.bind_texture(ffi::GL_TEXTURE_2D, texture);
         // SAFETY: the context is current, and the image was made just now. The texture
-        // keeps what is in it when the image's own name goes.
+        // keeps what is in it when the image's own name goes. With no address there are no
+        // pixels to read: it is cleared to 0.
         unsafe {
-            ffi::glEGLImageTargetTexture2DOES(target, image);
+            ffi::glEGLImageTargetTexture2DOES(ffi::GL_TEXTURE_2D, image);
             ffi::eglDestroyImage(display, image);
+            ffi::glClearTexImageEXT(texture, 0, ffi::GL_RGBA, ffi::GL_UNSIGNED_BYTE, null());
         }
-        Ok(())
+        self.bind_texture(ffi::GL_TEXTURE_2D, bound);
+        Ok(texture)
+    }
+
+    /// What is bound to `GL_TEXTURE_2D`.
+    fn bound_texture(&mut self) -> u32 {
+        let mut bound = 0;
+        // SAFETY: the context is current. ANGLE writes one number, to `bound`.
+        unsafe {
+            ffi::glGetIntegervRobustANGLE(
+                ffi::GL_TEXTURE_BINDING_2D,
+                1,
+                null_mut(),
+                &raw mut bound,
+            );
+        }
+        bound.cast_unsigned()
     }
 
     /// Has the GPU begin with what was asked for, as [`flush`](Self::flush), and gives
     /// what says when it is done: a sync_file. Without one, it is done already: this
     /// waited for it, where the driver gives none (Mesa's on the CPU).
     pub fn flush_with_fence(&mut self) -> Option<OwnedFd> {
-        // SAFETY: as in `image_target_texture_2d`; it is made with no attributes, of
+        // SAFETY: as in `create_texture_in`; it is made with no attributes, of
         // what was asked of the context so far.
         let (display, sync) = unsafe {
             let display = ffi::eglGetCurrentDisplay();
