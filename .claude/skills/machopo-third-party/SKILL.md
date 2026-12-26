@@ -38,6 +38,11 @@ description: >-
 - 不是 Cargo 的依賴：`media_ffmpeg` 的 `build.rs` 下載它的 release，tag 和雜湊在 `crates/media_ffmpeg/grempreg.txt`，只用 `python3 scripts/ci.py ffmpeg <tag>` 改。`ci.py fork` 不管它，要改時自己 clone，編好的用 `GREMPREG_DIR` 指過去。
 - 每天的 CI 的 `ffmpeg-release` 失敗就是 FFmpeg 出了新的修正版：照 `docs/README.md` 的「升級 FFmpeg」做。
 
+## `mangle`（ANGLE）
+
+- 和 `grempreg` 同一種做法：`gl_angle` 的 `build.rs` 下載它的 release，tag 和雜湊在 `crates/gl_angle/mangle.txt`，只用 `python3 scripts/ci.py angle <tag>` 改；要改時自己 clone，編好的用 `MANGLE_DIR` 指過去。
+- 每天的 CI 的 `angle-release` 失敗就是連結的 ANGLE 落後超過一個月：照 `docs/README.md` 的「升級 ANGLE」做。
+
 ## `elise` 與 `sunaba`（machopo 獨立專案）
 
 兩者都不是 fork，machopo（以及 `wasmtime` fork 對 `elise`）一律用它們在 crates.io 的 release（由 `Cargo.lock` 釘住，不在 `third_party.toml`）。**發布由人做**。

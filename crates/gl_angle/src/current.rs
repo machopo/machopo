@@ -1,0 +1,288 @@
+//! OpenGL ES' functions, for the context that is the thread's.
+
+use std::ffi::{CStr, c_char, c_void};
+use std::marker::PhantomData;
+use std::ptr::{null, null_mut, without_provenance};
+
+use crate::context::Context;
+use crate::display::Display;
+use crate::ffi;
+
+/// The context that the thread draws with. Its functions are OpenGL ES' own, one
+/// for one, by their names and with their numbers ([`gl`](crate::gl)).
+///
+/// Anything may be asked for in any order: what makes no sense does nothing,
+/// and [`get_error`](Self::get_error) tells of it. The numbers of textures,
+/// buffers and the like are only this context's, and one that isn't there is
+/// such an error, too.
+pub struct Current<'a> {
+    /// Borrowed, so that no other context is made the thread's meanwhile.
+    _display: PhantomData<&'a mut Display>,
+    _context: PhantomData<&'a mut Context>,
+}
+
+/// What OpenGL takes as it is: no address is among them.
+trait Number {}
+impl Number for u32 {}
+impl Number for i32 {}
+impl Number for f32 {}
+
+fn number<T: Number>(number: T) -> T {
+    number
+}
+
+/// The functions that take numbers, and give one or nothing.
+macro_rules! of_numbers {
+    ($($(#[$doc:meta])* $name:ident($($argument:ident: $type:ty),*) $(-> $given:ty)? = $gl:ident;)*) => {$(
+        $(#[$doc])*
+        pub fn $name(&mut self, $($argument: $type),*) $(-> $given)? {
+            // SAFETY: the context is current. All that is given is numbers, which
+            // ANGLE checks.
+            unsafe { ffi::$gl($(number($argument)),*) }
+        }
+    )*};
+}
+
+/// The functions that make one thing, or have one go, of those that OpenGL ES
+/// makes several of at a time.
+macro_rules! one_at_a_time {
+    ($($create:ident = $gen:ident, $delete:ident = $gl:ident;)*) => {$(
+        /// Its number, never 0 unless the context is lost.
+        pub fn $create(&mut self) -> u32 {
+            let mut name = 0;
+            // SAFETY: the context is current. ANGLE writes one number, to `name`.
+            unsafe { ffi::$gen(1, &raw mut name) };
+            name
+        }
+
+        pub fn $delete(&mut self, name: u32) {
+            // SAFETY: the context is current. ANGLE reads one number, `name`.
+            unsafe { ffi::$gl(1, &raw const name) }
+        }
+    )*};
+}
+
+impl<'a> Current<'a> {
+    /// `context` is the thread's current one.
+    pub(crate) fn new(_display: &'a mut Display, _context: &'a mut Context) -> Self {
+        Self {
+            _display: PhantomData,
+            _context: PhantomData,
+        }
+    }
+
+    of_numbers! {
+        attach_shader(program: u32, shader: u32) = glAttachShader;
+        bind_buffer(target: u32, buffer: u32) = glBindBuffer;
+        bind_framebuffer(target: u32, framebuffer: u32) = glBindFramebuffer;
+        bind_texture(target: u32, texture: u32) = glBindTexture;
+        check_framebuffer_status(target: u32) -> u32 = glCheckFramebufferStatus;
+        clear(mask: u32) = glClear;
+        clear_color(red: f32, green: f32, blue: f32, alpha: f32) = glClearColor;
+        compile_shader(shader: u32) = glCompileShader;
+        create_program() -> u32 = glCreateProgram;
+        create_shader(kind: u32) -> u32 = glCreateShader;
+        delete_program(program: u32) = glDeleteProgram;
+        delete_shader(shader: u32) = glDeleteShader;
+        draw_arrays(mode: u32, first: i32, count: i32) = glDrawArrays;
+        enable_vertex_attrib_array(index: u32) = glEnableVertexAttribArray;
+        /// Has the GPU do all that was asked for, and waits until it has.
+        finish() = glFinish;
+        /// Has the GPU begin with what was asked for.
+        flush() = glFlush;
+        framebuffer_texture_2d(target: u32, attachment: u32, texture_target: u32, texture: u32, level: i32) = glFramebufferTexture2D;
+        /// One of the errors since the last time, or `GL_NO_ERROR`.
+        get_error() -> u32 = glGetError;
+        /// Whether the GPU was reset, and by whom: then the context is lost, and
+        /// this isn't `GL_NO_ERROR`.
+        get_graphics_reset_status() -> u32 = glGetGraphicsResetStatusEXT;
+        link_program(program: u32) = glLinkProgram;
+        use_program(program: u32) = glUseProgram;
+        viewport(x: i32, y: i32, width: i32, height: i32) = glViewport;
+    }
+
+    one_at_a_time! {
+        create_buffer = glGenBuffers, delete_buffer = glDeleteBuffers;
+        create_framebuffer = glGenFramebuffers, delete_framebuffer = glDeleteFramebuffers;
+        create_texture = glGenTextures, delete_texture = glDeleteTextures;
+    }
+
+    /// Makes `target`'s buffer as long as `data`, and copies it there.
+    pub fn buffer_data(&mut self, target: u32, data: &[u8], usage: u32) {
+        // A slice is never longer.
+        let size = ffi::GLsizeiptr::try_from(data.len()).unwrap_or(0);
+        // SAFETY: the context is current. ANGLE copies the `size` bytes of `data`
+        // during the call.
+        unsafe { ffi::glBufferData(target, size, data.as_ptr().cast(), usage) }
+    }
+
+    /// The program's number that `name` says, or 0.
+    pub fn get_program_parameter(&mut self, program: u32, name: u32) -> i32 {
+        let mut value = 0;
+        // SAFETY: the context is current. ANGLE writes one number at most, to
+        // `value`: with room for fewer than `name` has, it is an error.
+        unsafe {
+            ffi::glGetProgramivRobustANGLE(program, name, 1, null_mut(), &raw mut value);
+        }
+        value
+    }
+
+    /// What linking the program said.
+    pub fn get_program_info_log(&mut self, program: u32) -> String {
+        let length = self.get_program_parameter(program, ffi::GL_INFO_LOG_LENGTH);
+        log(length, |size, text| {
+            // SAFETY: the context is current, and `text` has room for `size`.
+            unsafe { ffi::glGetProgramInfoLog(program, size, null_mut(), text) }
+        })
+    }
+
+    /// The shader's number that `name` says, or 0.
+    pub fn get_shader_parameter(&mut self, shader: u32, name: u32) -> i32 {
+        let mut value = 0;
+        // SAFETY: as in `get_program_parameter`.
+        unsafe {
+            ffi::glGetShaderivRobustANGLE(shader, name, 1, null_mut(), &raw mut value);
+        }
+        value
+    }
+
+    /// What compiling the shader said.
+    pub fn get_shader_info_log(&mut self, shader: u32) -> String {
+        let length = self.get_shader_parameter(shader, ffi::GL_INFO_LOG_LENGTH);
+        log(length, |size, text| {
+            // SAFETY: the context is current, and `text` has room for `size`.
+            unsafe { ffi::glGetShaderInfoLog(shader, size, null_mut(), text) }
+        })
+    }
+
+    /// Copies what was drawn to `pixels`, the lowest row first. It is an error if
+    /// they don't fit. No buffer is to be bound to `GL_PIXEL_PACK_BUFFER`.
+    #[expect(clippy::too_many_arguments, reason = "OpenGL's own")]
+    pub fn read_pixels(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        kind: u32,
+        pixels: &mut [u8],
+    ) {
+        // More room than that is no use to it.
+        let size = i32::try_from(pixels.len()).unwrap_or(i32::MAX);
+        // SAFETY: the context is current. ANGLE writes at most `size` bytes, to
+        // `pixels`; with such a buffer it takes the address for a distance into
+        // it, and writes nothing beyond its end.
+        unsafe {
+            ffi::glReadPixelsRobustANGLE(
+                x,
+                y,
+                width,
+                height,
+                format,
+                kind,
+                size,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                pixels.as_mut_ptr().cast(),
+            );
+        }
+    }
+
+    /// The GPU and its driver, as ANGLE calls them.
+    pub fn renderer(&mut self) -> String {
+        // SAFETY: the context is current. It gives null, or a string that ends
+        // with a NUL and stays as long as the context.
+        let text = unsafe {
+            let text = ffi::glGetString(ffi::GL_RENDERER).cast::<c_char>();
+            (!text.is_null()).then(|| CStr::from_ptr(text))
+        };
+        text.unwrap_or_default().to_string_lossy().into_owned()
+    }
+
+    /// Gives the shader its source, of which what is beyond 2 GiB isn't taken.
+    pub fn shader_source(&mut self, shader: u32, source: &str) {
+        let length = i32::try_from(source.len()).unwrap_or(i32::MAX);
+        let text = source.as_ptr().cast::<c_char>();
+        // SAFETY: the context is current. ANGLE copies the `length` bytes of
+        // the one string during the call. Were the length negative, it would look
+        // for a NUL.
+        unsafe { ffi::glShaderSource(shader, 1, &raw const text, &raw const length) }
+    }
+
+    /// Makes the texture's `level` that large. With `pixels` it is filled from
+    /// them, which is an error if they are too few; without, with zeros.
+    #[expect(clippy::too_many_arguments, reason = "OpenGL's own")]
+    pub fn tex_image_2d(
+        &mut self,
+        target: u32,
+        level: i32,
+        internal_format: i32,
+        width: i32,
+        height: i32,
+        border: i32,
+        format: u32,
+        kind: u32,
+        pixels: Option<&[u8]>,
+    ) {
+        let size = pixels.map_or(0, |pixels| i32::try_from(pixels.len()).unwrap_or(i32::MAX));
+        let from: *const c_void = pixels.map_or(null(), |pixels| pixels.as_ptr().cast());
+        // SAFETY: the context is current. ANGLE reads at most `size` bytes of
+        // `pixels`, during the call. With a buffer bound to
+        // `GL_PIXEL_UNPACK_BUFFER` it takes the address for a distance into it,
+        // and reads there what is before its end.
+        unsafe {
+            ffi::glTexImage2DRobustANGLE(
+                target,
+                level,
+                internal_format,
+                width,
+                height,
+                border,
+                format,
+                kind,
+                size,
+                from,
+            );
+        }
+    }
+
+    /// Has the vertex shader's input `index` read from the buffer bound to
+    /// `GL_ARRAY_BUFFER`, from `offset` on.
+    pub fn vertex_attrib_pointer(
+        &mut self,
+        index: u32,
+        size: i32,
+        kind: u32,
+        normalized: bool,
+        stride: i32,
+        offset: usize,
+    ) {
+        // SAFETY: the context is current. The address is only a distance into the
+        // buffer: arrays elsewhere are turned off for every context, and with
+        // no buffer bound one that isn't 0 is an error. A draw that would read
+        // beyond the buffer's end is one, too.
+        unsafe {
+            ffi::glVertexAttribPointer(
+                index,
+                size,
+                kind,
+                normalized.into(),
+                stride,
+                without_provenance(offset),
+            );
+        }
+    }
+}
+
+/// The text of `length` bytes, its NUL included, that `get` writes to where
+/// there is room for so many.
+fn log(length: i32, get: impl FnOnce(i32, *mut c_char)) -> String {
+    let mut text = vec![0u8; usize::try_from(length).unwrap_or(0)];
+    get(length.max(0), text.as_mut_ptr().cast());
+    CStr::from_bytes_until_nul(&text)
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}

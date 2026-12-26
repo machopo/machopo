@@ -1,0 +1,7 @@
+# The release of github.com/machopo/mangle (our ANGLE) that `build.rs`
+# downloads, and the SHA-256 of each file, as its SHA256SUMS has them. A
+# release's files never change: another build is another tag.
+tag machopo-v8195-1
+f0a7347ec97ef4a985020cb7cc7daa33fa2a0d725472ac3253422d1422af479c  mangle-aarch64-apple-darwin.tar.gz
+3f03a4bcff6532dae4035b9d31e9bf77ca80a5a417455e2a23894ea2e790db42  mangle-x86_64-pc-windows-msvc.tar.gz
+3e585657656f3840ea413b5726e4bfb57eccf6732e9e187919f4974ae54d49d7  mangle-x86_64-unknown-linux-gnu.tar.gz

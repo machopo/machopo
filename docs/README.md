@@ -22,6 +22,7 @@
 | `crates/ipc/soundness.md` | `ipc` 的安全論證：要保證的性質、信任誰、對 kernel 的假設（每個平台）、不變式、每一處 `unsafe`、修改時要審查什麼 | API 和各部分怎麼運作（在它的 README） |
 | `crates/viz_platform/soundness.md` | `viz_platform` 的安全論證：平台視窗 handle 生命週期、OS 合成器／VSync FFI 邊界、不變式與修改審查清單 | API 和各部分怎麼運作（在它的 README） |
 | `crates/media_ffmpeg/soundness.md` | `media_ffmpeg` 的安全論證：相信 FFmpeg 什麼、我們守什麼、每一處 `unsafe`、升級 FFmpeg 時要重看的 | API 和用法（在它的 README） |
+| `crates/gl_angle/soundness.md` | `gl_angle` 的安全論證：相信 ANGLE 什麼、我們守什麼、每一處 `unsafe`、加函式和升級 ANGLE 時要重看的 | API 和用法（在它的 README） |
 | `../third_party/*/README.machopo.md` | 放在 machopo 旁邊、各自是 git repo 的第三方專案裡，上游的 fork（`machopo` 分支；`../third_party/wpt` 是上游本身、不改，沒有這個檔，見 `tests/wpt/README.md`）：上游和分支的起點、為什麼 fork、本地的修改（`machopo` 分支上的 commit；taffy 和 vello 的另外標明上游的狀態，每個也是 machopo 的 `patches/<名稱>/` 底下的 patch）、怎麼更新。用英文 | 設計理由（寫在對應的 RFC） |
 | repo 根目錄的 `README.md` | 入口，英文：這是什麼、從哪幾份文件讀起、怎麼 build 和跑、常用的測試指令、依賴和 fork 從哪來、怎麼改、哪些部分用哪一種授權（條文在 `LICENSE-MIT`、`LICENSE-APACHE`） | 設計、細節（寫在各自的文件） |
 | repo 根目錄的 `CLAUDE.md`、`AGENTS.md` | 給 AI 助手的常駐核心約定（先讀導覽、怎麼做決定、不要做的事、程式碼紅線）；`AGENTS.md` 直接引入 `CLAUDE.md` 供支援它的工具共用，不另存副本。在 repo 裡，`sanity.py docs` 也檢查它 | 設計、進度、特定任務的長篇操作手冊（寫在 `.claude/skills/` 或它指向的文件裡） |
@@ -102,6 +103,11 @@ RFC 的「分階段」裡的一步（或再細分的一段）做完時。那份 
   2. 在 machopo 跑 `python3 scripts/ci.py ffmpeg <tag>`：下載整個 release、算雜湊、改寫 `crates/media_ffmpeg/grempreg.txt`，不手改。
   3. 照 `crates/media_ffmpeg/soundness.md` 的「升級時」重看假設，連同它寫的版本；換了系列（9.1 → 9.2）時 `docs/architecture.md` 的版本也改。
   4. 跑 `cargo test -p media_ffmpeg`、`cargo test -p shell --test it renderer_sandbox` 和 `python3 scripts/test.py media_ffmpeg fuzz`，三個平台都要過。
+- **升級 ANGLE**（`gl_angle` 連結的，我們的 fork `mangle` 編好的 release）：跟著 Chrome 的 Extended Stable 的分支，每個月取一次修正，約每 8 週換一條分支。連結的那一版落後超過一個月時，每天的 CI 的 `angle-release` 會失敗，到換過去為止（自己查：`python3 scripts/ci.py angle --check`，沒落後那麼久的也會列出來）。已經有人在利用的漏洞不等一個月。
+  1. 在 fork 照它的 `README.machopo.md` 的步驟把 `machopo` 分支移過去、推 `machopo-v<分支的號碼>-<n>` 的 tag，等它的 CI 做好 release。
+  2. 在 machopo 跑 `python3 scripts/ci.py angle <tag>`，改寫 `crates/gl_angle/mangle.txt`，不手改。
+  3. 照 `crates/gl_angle/soundness.md` 的「升級時」重看假設，連同它寫的分支；換了分支時 `docs/architecture.md` 的也改。
+  4. 跑 `cargo test -p gl_angle`，三個平台都要過。
 - **改 elise 或 sunaba**（DOM 的 GC、process 的 sandbox 的機制；machopo 用它們在 crates.io 的 release，`Cargo.lock` 釘住）：在它們的 repo（https://github.com/wusyong/elise、https://github.com/wusyong/sunaba）改，push、等它的 CI 通過。發布之前要在 machopo 裡試，在 machopo 上一層的 `.cargo/config.toml` 用 `[patch.crates-io]` 指向旁邊的 checkout，路徑從那一層算（elise 是兩個：`elise = { path = "third_party/elise/crates/elise" }` 和 `elise-derive = { path = "third_party/elise/crates/elise-derive" }`；sunaba 是 `sunaba = { path = "third_party/sunaba" }`）；它作用到那一層的每個 machopo 的 checkout 和 wasmtime 的 fork，`Cargo.lock` 跟著變，不 commit。發一版：相容的改動升第三位（0.1.0 → 0.1.1），不相容的升第二位（0.1 → 0.2，workspace 的 `Cargo.toml` 一起改；elise 的連同 wasmtime 的 fork 裡 wasmtime 這個 crate 的 Cargo.toml，fork 多一個 commit、照上面更新 fork 的那一條換 `rev`）；elise 先發 `elise-derive` 再發 `elise`，版本一樣。然後拿掉 patch、`cargo update -p <名稱>`，`Cargo.lock` 和用到新版的 machopo 的改動在同一次改動裡 commit。machopo 只 commit 發布了的版本，CI 照 `Cargo.lock` 拿。發布由人做。
 - **換 WPT 的 commit、加跑 WPT 的測試**：照 `tests/wpt/README.md` 的「Updating」做（commit 在 `third_party.toml`），並更新那裡的 commit 和數字。
 - **新增或拿掉 crate、thread，改了 crate 之間的分工**：更新 `docs/architecture.md`。

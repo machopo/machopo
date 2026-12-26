@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The tools around the build: V8, the projects in ../third_party, FFmpeg,
-and the wasm guests.
+ANGLE, and the wasm guests.
 
     python scripts/ci.py v8        # build V8 (debug and release) from our rusty_v8 fork, to work on the fork
     python scripts/ci.py third-party  # sync ../third_party (WPT, Speedometer) to the commits machopo pins
@@ -12,6 +12,8 @@ and the wasm guests.
                                       # check that patches/<name>/ on upstream_rev gives the commit Cargo.toml pins
     python scripts/ci.py ffmpeg TAG   # link that release of our FFmpeg (grempreg): download it, and write its hashes down
     python scripts/ci.py ffmpeg --check
+    python scripts/ci.py angle TAG    # the same for our ANGLE (mangle)
+    python scripts/ci.py angle --check
                                       # fail if FFmpeg has a point release newer than the one machopo links
     python scripts/ci.py guests    # rebuild the wasm guests (C) with wasi-sdk and wit-bindgen
 
@@ -32,6 +34,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import http.client
+import json
 import os
 import random
 import re
@@ -47,7 +50,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, TypeVar
 
 ROOT = Path(__file__).resolve().parent.parent
 # Vendored and forked upstream code lives next to the repo, in
@@ -873,16 +876,20 @@ def cmd_fork(args: argparse.Namespace) -> int:
     return 0
 
 
-# --- ffmpeg -----------------------------------------------------------------
+# --- prebuilt libraries -----------------------------------------------------
 
-# The release of our FFmpeg that `media_ffmpeg` links, and the SHA-256 of
-# each of its files: its build script reads it.
-GREMPREG = ROOT / "crates" / "media_ffmpeg" / "grempreg.txt"
-GREMPREG_RELEASES = "https://github.com/machopo/grempreg/releases/download"
-# FFmpeg's mirror of its own, the upstream the fork is rebased on.
-FFMPEG = "https://github.com/FFmpeg/FFmpeg.git"
+# Where the releases of our forks are that a crate links the libraries of. Which
+# one it links, and the SHA-256 of each of its files, is in `<fork>.txt` next
+# to the crate's build script, which reads it.
+OUR_FORKS = "https://github.com/machopo"
 
 T = TypeVar("T")
+
+
+def wait_to_retry(delay: float) -> None:
+    """What the tests replace: not `time.sleep`, by which `subprocess` waits for
+    a program too."""
+    time.sleep(delay)
 
 
 def tried(what: str, get: Callable[[], T]) -> T:
@@ -900,7 +907,7 @@ def tried(what: str, get: Callable[[], T]) -> T:
         if attempt < ARCHIVE_ATTEMPTS:
             delay = archive_retry_delay(attempt)
             print(f"{what}: try {attempt} of {ARCHIVE_ATTEMPTS} failed ({failure}); again in {delay:.1f}s", flush=True)
-            time.sleep(delay)
+            wait_to_retry(delay)
     raise SystemExit(f"{what}: failed {ARCHIVE_ATTEMPTS} times: {failure}")
 
 
@@ -911,6 +918,56 @@ def downloaded(url: str) -> bytes:
 
     return tried(url, get)
 
+
+def linked_release(pins: Path) -> str:
+    match = re.search(r"^tag (\S+)$", pins.read_text(encoding="utf-8"), re.MULTILINE)
+    if match is None:
+        raise SystemExit(f"{pins} names no tag")
+    return match[1]
+
+
+def release_files(fork: str, tag: str) -> dict[str, str]:
+    """The files of `fork`'s release `tag`, each with its SHA-256: of what was
+    downloaded, which must be what the release's own list says."""
+    release = f"{OUR_FORKS}/{fork}/releases/download/{tag}"
+    listed: dict[str, str] = {}
+    for line in downloaded(f"{release}/SHA256SUMS").decode().splitlines():
+        match = re.fullmatch(rf"([0-9a-f]{{64}}) [ *]({fork}-[\w.-]+\.tar\.gz)", line)
+        if match is None:
+            raise SystemExit(f"{tag}'s SHA256SUMS: what is `{line}`?")
+        listed[match[2]] = match[1]
+    with ThreadPoolExecutor() as pool:
+        files = pool.map(lambda name: downloaded(f"{release}/{name}"), listed)
+        found = {name: hashlib.sha256(data).hexdigest() for name, data in zip(listed, files, strict=True)}
+    for name, digest in found.items():
+        if digest != listed[name]:
+            raise SystemExit(f"{tag}'s {name} isn't what its SHA256SUMS says: {digest}, not {listed[name]}")
+    return found
+
+
+def link_release(pins: Path, tag: str) -> int:
+    """Has the crate that `pins` is of link its fork's release `tag`."""
+    old = linked_release(pins)
+    found = release_files(pins.stem, tag)
+    lines = pins.read_text(encoding="utf-8").splitlines()
+    comments = [line for line in lines if line.startswith("#")]
+    before = [line.split()[1] for line in lines if line and not line.startswith(("#", "tag "))]
+    # A platform would stop building, which only its own build would tell.
+    if missing := [name for name in before if name not in found]:
+        raise SystemExit(f"{tag} lacks {', '.join(missing)}, which {old} has")
+    # In the order they were, so that the diff is the hashes.
+    names = before + [name for name in found if name not in before]
+    text = "\n".join([*comments, f"tag {tag}", *(f"{found[name]}  {name}" for name in names)]) + "\n"
+    pins.write_text(text, encoding="utf-8", newline="\n")
+    print(f"{pins.parent.name} links {tag} now, and {old} before")
+    return 0
+
+
+# --- ffmpeg -----------------------------------------------------------------
+
+GREMPREG = ROOT / "crates" / "media_ffmpeg" / "grempreg.txt"
+# FFmpeg's mirror of its own, the upstream the fork is rebased on.
+FFMPEG = "https://github.com/FFmpeg/FFmpeg.git"
 
 Version = tuple[int, int, int]
 
@@ -936,13 +993,6 @@ def grempreg_version(tag: str) -> Version:
     return version
 
 
-def linked_grempreg() -> str:
-    match = re.search(r"^tag (\S+)$", GREMPREG.read_text(encoding="utf-8"), re.MULTILINE)
-    if match is None:
-        raise SystemExit(f"{GREMPREG} names no tag")
-    return match[1]
-
-
 def ffmpeg_releases() -> set[Version]:
     def get() -> str:
         out = subprocess.run(
@@ -965,7 +1015,7 @@ def check_ffmpeg() -> int:
     """Whether FFmpeg fixed something since the release machopo links: a
     point release of the same series fails. A later series is only told of:
     it brings features, and the older one still gets the fixes."""
-    linked = grempreg_version(linked_grempreg())
+    linked = grempreg_version(linked_release(GREMPREG))
     releases = ffmpeg_releases()
     # Else a list that came back short would pass for nothing new.
     if linked not in releases:
@@ -986,42 +1036,114 @@ def check_ffmpeg() -> int:
     return 1
 
 
-def grempreg_files(tag: str) -> dict[str, str]:
-    """The files of our release `tag`, each with its SHA-256: of what was
-    downloaded, which must be what the release's own list says."""
-    listed: dict[str, str] = {}
-    for line in downloaded(f"{GREMPREG_RELEASES}/{tag}/SHA256SUMS").decode().splitlines():
-        match = re.fullmatch(r"([0-9a-f]{64}) [ *](grempreg-[\w.-]+\.tar\.gz)", line)
-        if match is None:
-            raise SystemExit(f"{tag}'s SHA256SUMS: what is `{line}`?")
-        listed[match[2]] = match[1]
-    with ThreadPoolExecutor() as pool:
-        files = pool.map(lambda name: downloaded(f"{GREMPREG_RELEASES}/{tag}/{name}"), listed)
-        found = {name: hashlib.sha256(data).hexdigest() for name, data in zip(listed, files, strict=True)}
-    for name, digest in found.items():
-        if digest != listed[name]:
-            raise SystemExit(f"{tag}'s {name} isn't what its SHA256SUMS says: {digest}, not {listed[name]}")
-    return found
-
-
 def cmd_ffmpeg(args: argparse.Namespace) -> int:
     if args.check:
         return check_ffmpeg()
-    old = linked_grempreg()
     grempreg_version(args.tag)
-    found = grempreg_files(args.tag)
-    lines = GREMPREG.read_text(encoding="utf-8").splitlines()
-    comments = [line for line in lines if line.startswith("#")]
-    before = [line.split()[1] for line in lines if line and not line.startswith(("#", "tag "))]
-    # A platform would stop building, which only its own build would tell.
-    if missing := [name for name in before if name not in found]:
-        raise SystemExit(f"{args.tag} lacks {', '.join(missing)}, which {old} has")
-    # In the order they were, so that the diff is the hashes.
-    names = before + [name for name in found if name not in before]
-    text = "\n".join([*comments, f"tag {args.tag}", *(f"{found[name]}  {name}" for name in names)]) + "\n"
-    GREMPREG.write_text(text, encoding="utf-8", newline="\n")
-    print(f"media_ffmpeg links {args.tag} now, and {old} before")
-    return 0
+    return link_release(GREMPREG, args.tag)
+
+
+# --- angle ------------------------------------------------------------------
+
+MANGLE = ROOT / "crates" / "gl_angle" / "mangle.txt"
+# ANGLE's mirror of its own, the upstream the fork is rebased on.
+ANGLE = "https://github.com/google/angle.git"
+# Which version of Chrome is out, and on which branch of ANGLE's each is.
+CHROMIUM_DASH = "https://chromiumdash.appspot.com"
+# How long a fix of ANGLE's may wait. There is one nearly every week, and each
+# is another release of ours to try on three platforms.
+ANGLE_DAYS = 31
+
+
+def mangle_branch(tag: str) -> int:
+    """The number of ANGLE's branch that our release `tag` is of:
+    `machopo-v8195-1` is of `chromium/8195`."""
+    match = re.fullmatch(r"machopo-v(\d+)-\d+", tag)
+    if match is None:
+        raise SystemExit(f"{tag} isn't a release of mangle: they are machopo-v<ANGLE's branch>-<n>")
+    return int(match[1])
+
+
+def angle_fixes(tag: str, branch: int) -> list[tuple[float, str]]:
+    """What ANGLE's `branch` has got since our release `tag`: when each went in,
+    and its title, the oldest first."""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as scratch:
+
+        def git(*command: str) -> str:
+            out = subprocess.run(
+                ["git", *command],
+                cwd=scratch,
+                capture_output=True,
+                encoding="utf-8",
+                timeout=300,
+                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            )
+            if out.returncode != 0:
+                raise OSError(out.stderr.strip())
+            return out.stdout
+
+        def fetch(url: str, ref: str, name: str) -> None:
+            # The commits alone, without a file: some seconds.
+            command = ["fetch", "--quiet", "--no-tags", "--filter=tree:0", url, f"{ref}:refs/heads/{name}"]
+            tried(f"{url} {ref}", lambda: git(*command))
+
+        git("init", "--quiet", "--bare")
+        fetch(ANGLE, f"refs/heads/chromium/{branch}", "theirs")
+        fetch(f"{OUR_FORKS}/mangle", f"refs/tags/{tag}", "ours")
+        log = git("log", "--reverse", "--topo-order", "--format=%ct %s", "ours..theirs")
+    fixes = [line.split(" ", 1) for line in log.splitlines()]
+    return [(float(when), title) for when, title in fixes]
+
+
+def chromium_dash(question: str) -> list[dict[str, Any]]:
+    return json.loads(downloaded(f"{CHROMIUM_DASH}/{question}"))
+
+
+def extended_stable() -> tuple[int, int, float]:
+    """Chrome's Extended Stable: its version, the branch of ANGLE's it is on, and
+    since when that version is out."""
+    releases = chromium_dash("fetch_releases?channel=Extended&platform=Windows&num=100&offset=0")
+    milestone = max(release["milestone"] for release in releases)
+    since = min(release["time"] for release in releases if release["milestone"] == milestone)
+    [details] = chromium_dash(f"fetch_milestones?mstone={milestone}")
+    return milestone, int(details["angle_branch"]), since / 1000
+
+
+def days_ago(when: float) -> int:
+    return int((time.time() - when) // 86400)
+
+
+def check_angle() -> int:
+    """Whether the ANGLE that machopo links is over `ANGLE_DAYS` behind: a fix on
+    its branch, or the branch that Chrome's Extended Stable went on to, is that
+    old. Later than that is only told of."""
+    tag = linked_release(MANGLE)
+    branch = mangle_branch(tag)
+    # Since when each thing that ours lacks was there.
+    lacks: list[float] = []
+    if fixes := angle_fixes(tag, branch):
+        lacks.append(min(when for when, _ in fixes))
+        print(f"chromium/{branch} has what {tag} lacks, the oldest from {days_ago(lacks[-1])} days ago:")
+        print("\n".join(f"  {title}" for _, title in fixes))
+    milestone, theirs, since = extended_stable()
+    if theirs > branch:
+        lacks.append(since)
+        print(f"Chrome's Extended Stable is {milestone}, on chromium/{theirs}, since {days_ago(since)} days ago")
+    if all(days_ago(when) <= ANGLE_DAYS for when in lacks):
+        print(f"{tag}, which machopo links, is no more than {ANGLE_DAYS} days behind")
+        return 0
+    print(
+        f"{tag}, which machopo links, is over {ANGLE_DAYS} days behind.\n"
+        'To move: "Updating ANGLE" in mangle\'s README.machopo.md, then `ci.py angle` with its new release.'
+    )
+    return 1
+
+
+def cmd_angle(args: argparse.Namespace) -> int:
+    if args.check:
+        return check_angle()
+    mangle_branch(args.tag)
+    return link_release(MANGLE, args.tag)
 
 
 # --- guests -------------------------------------------------------------------
@@ -1189,6 +1311,18 @@ def main() -> int:
         help="fail if FFmpeg has a point release newer than the one machopo links (asks GitHub)",
     )
     ffmpeg.set_defaults(func=cmd_ffmpeg)
+    angle = sub.add_parser(
+        "angle",
+        help="link another release of our ANGLE, or --check that the linked one isn't too old",
+    )
+    which = angle.add_mutually_exclusive_group(required=True)
+    which.add_argument("tag", nargs="?", help="the release of github.com/machopo/mangle, as machopo-v8195-1")
+    which.add_argument(
+        "--check",
+        action="store_true",
+        help=f"fail if ANGLE has a fix, or Chrome's Extended Stable a later branch, over {ANGLE_DAYS} days old (asks GitHub and chromiumdash)",
+    )
+    angle.set_defaults(func=cmd_angle)
     guests = sub.add_parser("guests", help="rebuild dom_wasm's test guests (C) with wasi-sdk and wit-bindgen")
     guests.set_defaults(func=cmd_guests)
 

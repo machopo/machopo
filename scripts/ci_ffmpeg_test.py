@@ -38,14 +38,14 @@ class Ffmpeg(unittest.TestCase):
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
         self.pins = self.root / "grempreg.txt"
-        self.releases = self.root / "releases"
+        self.releases = self.root / "forks" / "grempreg" / "releases" / "download"
         self.upstream = self.root / "ffmpeg"
         self.sleeps: list[float] = []
         for patch in (
             mock.patch.object(ci, "GREMPREG", self.pins),
-            mock.patch.object(ci, "GREMPREG_RELEASES", self.releases.as_uri()),
+            mock.patch.object(ci, "OUR_FORKS", (self.root / "forks").as_uri()),
             mock.patch.object(ci, "FFMPEG", str(self.upstream)),
-            mock.patch.object(ci.time, "sleep", self.sleeps.append),
+            mock.patch.object(ci, "wait_to_retry", self.sleeps.append),
         ):
             patch.start()
             self.addCleanup(patch.stop)

@@ -1,38 +1,52 @@
-//! A release of our FFmpeg: which file of it a target links, downloaded and
-//! checked. `build.rs` includes this, and the tests do.
+//! A release of a fork of ours: which file of it a target links, downloaded
+//! and checked.
 
 use std::path::Path;
 use std::process::Command;
 
 use sha2::{Digest, Sha256};
 
-/// `grempreg.txt`.
+/// What `<fork>.txt` says.
 pub struct Release {
+    fork: String,
     tag: String,
     /// Each file's SHA-256, in hex, and its name.
     files: Vec<(String, String)>,
 }
 
 impl Release {
-    pub fn parse(text: &str) -> Result<Self, String> {
+    pub fn parse(fork: &str, list: &str) -> Result<Self, String> {
         let (mut tag, mut files) = (None, Vec::new());
-        for line in text.lines().filter(|line| !line.starts_with('#')) {
+        for line in list.lines().filter(|line| !line.starts_with('#')) {
             match line.split_whitespace().collect::<Vec<_>>()[..] {
                 [] => {}
                 ["tag", name] => tag = Some(name.to_owned()),
                 [hash, name] if hash.len() == 64 => files.push((hash.to_owned(), name.to_owned())),
-                _ => return Err(format!("grempreg.txt: what is `{line}`?")),
+                _ => return Err(format!("{fork}.txt: what is `{line}`?")),
             }
         }
-        let tag = tag.ok_or("grempreg.txt names no tag")?;
-        Ok(Self { tag, files })
+        let tag = tag.ok_or_else(|| format!("{fork}.txt names no tag"))?;
+        Ok(Self {
+            fork: fork.to_owned(),
+            tag,
+            files,
+        })
+    }
+
+    pub fn fork(&self) -> &str {
+        &self.fork
+    }
+
+    /// Where the fork's releases are.
+    pub fn url(&self) -> String {
+        format!("https://github.com/machopo/{}/releases/download", self.fork)
     }
 
     /// The build `target` links: for a fuzzer the one with the checks and the
     /// coverage in it (`-fuzz`), where there is one.
     pub fn build(&self, target: &str, fuzzing: bool) -> String {
         let checked = format!("{target}-fuzz");
-        let is_there = |(_, name): &(_, String)| *name == file_name(&checked);
+        let is_there = |(_, name): &(_, String)| *name == self.file_name(&checked);
         if fuzzing && self.files.iter().any(is_there) {
             checked
         } else {
@@ -41,14 +55,16 @@ impl Release {
     }
 
     /// The archive of `target` (or what `build` says for it), whose hash is
-    /// the one in `grempreg.txt`: `cache`'s, or else downloaded from
+    /// the one in `<fork>.txt`: `cache`'s, or else downloaded from
     /// `releases` and kept there.
     pub fn archive(&self, target: &str, releases: &str, cache: &Path) -> Result<Vec<u8>, String> {
-        let wanted = file_name(target);
+        let wanted = self.file_name(target);
         let Some((hash, name)) = self.files.iter().find(|(_, name)| *name == wanted) else {
             return Err(format!(
-                "there is no FFmpeg built for {target}. Build one with grempreg's machopo/build.py \
-                 (github.com/machopo/grempreg) and set GREMPREG_DIR to the folder it leaves"
+                "there is none built for {target}. Build one with machopo/build.py of \
+                 github.com/machopo/{} and set {}_DIR to the folder it leaves",
+                self.fork,
+                self.fork.to_uppercase()
             ));
         };
         let folder = cache.join(&self.tag);
@@ -72,10 +88,10 @@ impl Release {
         let _ = std::fs::remove_file(&partial);
         archive
     }
-}
 
-fn file_name(build: &str) -> String {
-    format!("grempreg-{build}.tar.gz")
+    fn file_name(&self, build: &str) -> String {
+        format!("{}-{build}.tar.gz", self.fork)
+    }
 }
 
 fn download(url: &str, to: &Path, hash: &str) -> Result<Vec<u8>, String> {
@@ -100,7 +116,7 @@ fn download(url: &str, to: &Path, hash: &str) -> Result<Vec<u8>, String> {
     let found = sha256(&archive);
     if found != hash {
         return Err(format!(
-            "{url} isn't the file grempreg.txt names: its SHA-256 is {found}, not {hash}"
+            "{url} isn't the file that was listed: its SHA-256 is {found}, not {hash}"
         ));
     }
     Ok(archive)
@@ -124,7 +140,7 @@ pub fn unpack(archive: &[u8], folder: &Path) -> Result<(), String> {
         .map_err(|error| format!("{}: {error}", folder.display()))
 }
 
-/// The system's libraries the build in `folder` links (`link.txt`).
+/// The system's libraries that the build in `folder` links (`link.txt`).
 pub fn system_libraries(folder: &Path) -> Result<Vec<String>, String> {
     let list = folder.join("link.txt");
     let list =

@@ -67,7 +67,8 @@ x86-64; elsewhere, build it with `ci.py v8`, below),
 the commits `Cargo.toml` pins (rusty_v8's is one its CI makes without
 V8's sources). FFmpeg's decoders come prebuilt too, for the same three
 platforms, from [our fork's](https://github.com/machopo/grempreg) releases,
-through the system's `curl` (`crates/media_ffmpeg/README.md`). The tests and benchmarks also read WPT, Speedometer and
+through the system's `curl` (`crates/prebuilt/README.md`), and so does
+[ANGLE](https://github.com/machopo/mangle). The tests and benchmarks also read WPT, Speedometer and
 Blink's perf tests, which `ci.py third-party` checks out in
 `../third_party/` at the commits `third_party.toml` pins (`test.py` runs
 it first). To change a fork, `ci.py fork` checks it out there and builds

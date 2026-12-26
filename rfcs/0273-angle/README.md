@@ -33,12 +33,12 @@ WebGL 分成兩份 RFC，這是第一份：把 ANGLE（Google 的 OpenGL ES 實�
 第二份看到的大致是這樣（名稱還會變）：
 
 ```rust
-let angle = Angle::open(&viz_device)?;          // GPU process 啟動時，進 sandbox 之前
-let mut context = angle.context(WebGl::Two)?;   // 每個 canvas 一個
-let buffer = context.drawing_buffer(size)?;     // Viz 也讀得到的一塊圖
-context.make_current()?;
+let mut angle = Display::open()?; // GPU process 啟動時，進 sandbox 之前
+let mut context = angle.create_context(WebGl::Two)?; // 每個 canvas 一個
+let buffer = /* Viz 也讀得到的一塊圖，viz_platform 配的 */;
+let mut gl = angle.make_current(&mut context)?; // 拿著它才畫得了
 // …… GL 的呼叫，畫進 buffer
-let picture = buffer.present()?;                // 給 Viz 的 texture，和「畫好了」的記號
+let picture = buffer.present()?; // 給 Viz 的 texture，和「畫好了」的記號
 ```
 
 Viz 把它當成一張 shared image，和影片解好的畫面一樣，不知道是誰畫的。

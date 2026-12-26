@@ -2547,10 +2547,8 @@ name = "media_ffmpeg"
 version = "0.0.1"
 dependencies = [
  "base",
- "flate2",
  "libc",
- "sha2",
- "tar",
+ "prebuilt",
  "windows",
 ]
 
@@ -3387,6 +3385,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85eae3c4ed2f50dcfe72643da4befc30deadb458a9b590d720cde2f2b1e97da9"
 dependencies = [
  "zerocopy",
+]
+
+[[package]]
+name = "prebuilt"
+version = "0.0.1"
+dependencies = [
+ "flate2",
+ "sha2",
+ "tar",
 ]
 
 [[package]]

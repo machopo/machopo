@@ -1,0 +1,51 @@
+# gl_angle
+
+ANGLE 的 OpenGL ES，照 WebGL 的規則，包成 safe 的 API（Chromium 的 `//ui/gl` 給 `GLES2DecoderPassthroughImpl` 用的那一層）。它只在記憶體裡的圖上畫，不認得網頁、process 和螢幕，執行時不依賴別的 crate（`sanity.py deps` 檢查）。現在還沒有人用它：WebGL 還沒做。
+
+ANGLE 是 C++，所以這個 crate 可以寫 `unsafe`，論證在 `soundness.md`。
+
+## 用法
+
+```rust
+let mut display = Display::open()?; // 一個 process 一次
+let mut context = display.create_context(WebGl::Two)?; // 一個 <canvas> 一個
+let mut gl = display.make_current(&mut context)?;
+gl.clear_color(1.0, 0.0, 0.0, 1.0);
+gl.clear(gl::GL_COLOR_BUFFER_BIT);
+```
+
+- **`Display::open` 一個 process 只開一次、不關**，第二次是 `Error::AlreadyOpen`。它找驅動、讀檔案，所以 Linux 和 Windows 上要在進 sandbox 之前叫；失敗的話可以再試。`Display`、`Context`、`Current` 都只能留在開它的 thread 上。
+- **先拿起一個 context 才畫得了**：OpenGL 的函式沒有說是給哪個 context 的，一律是「這條 thread 現在的」。所以它們都在 `Current` 上，拿著它的時候借走 `Display` 和那個 `Context`：同時拿兩個、丟掉正在用的，都編譯不過。
+- **換 context 很貴**（一次抵得上幾十次小的繪圖）：同一個的指令一次做完再換。
+- **函式和 OpenGL ES 一對一**，名字、數字都照它的（`gl` 裡是常數），物件是整數。沒有道理的參數不做事，由 `get_error` 說，不會 panic。編號只在自己的 context 裡有用。
+- **讀過緩衝區的結尾**：讀到的是 0 或同一個緩衝區裡別的數字，不會是別人的，或者整個不畫、說錯（看驅動，WebGL 兩種都准）。
+- **沒畫過的記憶體是 0**，不是別的網頁留下的。
+- **GPU 重置之後**，`make_current` 是 `Error::ContextLost`，或 `get_graphics_reset_status` 不是 0；之前的 context 都不能再用。
+
+## 加一個函式
+
+在 `src/current.rs`：
+
+- **只收數字的**加進 `of_numbers!`，一行。位址過不了編譯（`Number` 只有 `u32`、`i32`、`f32`）。
+- **一次一個的 `glGen*`、`glDelete*`** 加進 `one_at_a_time!`。
+- **收記憶體的**自己寫：長度從 slice 來、放不下時往小的轉，有 `RobustANGLE` 版的用那一版，它連同大小檢查。寫之前看 `soundness.md` 的「加函式時」。
+- 用到的常數加進 `src/gl.rs`。
+
+## ANGLE 從哪裡來
+
+`build.rs` 從我們的 fork（https://github.com/machopo/mangle）的 release 下載編好的靜態函式庫和綁定，照 `mangle.txt` 的 SHA-256 驗證；怎麼下載、`MANGLE_DIR` 怎麼用，見 `crates/prebuilt/README.md`。一個平台一種後端：Linux 是 Vulkan，macOS 是 Metal，Windows 是 Direct3D 11。
+
+換一個 release：`python3 scripts/ci.py angle <tag>`；整個步驟見 `docs/README.md` 的「升級 ANGLE」。落後超過一個月時，每天的 CI 會失敗（`ci.py angle --check`）。
+
+## 測試
+
+`cargo test -p gl_angle`。用這台電腦的驅動畫；Linux 上用 `VK_DRIVER_FILES` 指定別的，例如 lavapipe（`/usr/share/vulkan/icd.d/lvp_icd.x86_64.json`），CI 上就是它。ANGLE 一個 process 只開一次，所以整合測試輪流在同一條 thread 上跑（`tests/it/angle.rs` 的 `with_angle`）。
+
+| 檔案 | 測什麼 |
+| --- | --- |
+| `draw.rs` | 三角形的每個像素、texture 的內容、沒畫過的是 0、shader 寫錯時說得出來 |
+| `contexts.rs` | 交錯著畫、一個關掉、拿別人的編號：都不影響別的 context |
+| `refused.rs` | 太短的 slice、程式自己的位址、沒有的編號、讀過緩衝區的結尾、WebGL 沒有的 |
+| `open.rs` | 只開一次；沒有驅動時是錯誤，不當掉（只有 Linux） |
+
+「同時拿兩個 context」這類編譯不過的，在 `src/lib.rs` 的文件測試。

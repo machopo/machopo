@@ -7,9 +7,9 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1a. fork 的腳本，Linux 編得出來 | ✅ | 2026-12-26 |
-| 1b. fork 的 CI，三個平台都編得出來、畫得對，和 V8 沒有同名 | | |
-| 1c. 第一個 release | | |
-| 2. crate | | |
+| 1b. fork 的 CI，三個平台都編得出來、畫得對，和 V8 沒有同名 | ✅ | 2026-12-27 |
+| 1c. 第一個 release | ✅ | 2026-12-27 |
+| 2. crate | ✅ | 2026-12-27 |
 | 3. Linux | | |
 | 4. macOS | | |
 | 5. Windows | | |
@@ -21,6 +21,9 @@
 | 從一份全新的 clone 編得出來，不用裝 `depot_tools` | fork 的 `python machopo/build.py` |
 | 編好的函式庫連結進 Rust 的程式，在兩條 thread 上各畫一個三角形，每個像素都對；WebGL 的規則是開著的（拿程式的記憶體當頂點會被拒絕） | 同一支腳本最後跑的 `machopo/smoke.rs` |
 | EGL、OpenGL ES 的函式以外，沒有一個名字沒加前綴 | 同一支腳本，有漏的就停 |
+| 從 release 下載、驗證、連結，在畫面外畫得出三角形 | `cargo test -p gl_angle`，不設 `MANGLE_DIR` |
+| 同時拿兩個 context、丟掉正在用的、拿到別的 thread：編譯不過 | `cargo test -p gl_angle` 的文件測試 |
+| 每天的 CI 說得出 ANGLE 舊了 | `python3 scripts/ci_angle_test.py`；對真的伺服器跑 `python3 scripts/ci.py angle --check` |
 
 ## 做過的檢查
 
@@ -40,3 +43,20 @@
   - 「WebGL 模式拒絕程式的記憶體」這項測試，之前會過是碰巧：傳進去的位址沒有對齊，被另一條規則擋下。改用對齊的位址，並關掉 `EGL_CONTEXT_CLIENT_ARRAYS_ENABLED_ANGLE`；兩個設定各自拿掉都會失敗。
   - Windows 上改名漏了寫在連結器指示裡的名字，連結時少一個函式（`details.md` 的「和 V8 撞名」）。現在指示裡出現沒列進來的名字，腳本就停；從清單各拿掉一個，都抓得到。
 - **排不到機器**：GitHub 的 macOS runner 這天三次等滿 15 分鐘被取消，只重跑那一個就好，其他平台編好的會留著。
+
+### 1c（2026-12-27）
+
+- `machopo-v8195-1`：三個平台的壓縮檔 6.06 MB（Linux）、4.10 MB（macOS）、8.03 MB（Windows），連同 `SHA256SUMS`。fork 的 `machopo` 分支在 ANGLE 的 `afee95e898` 上只有一個 commit。
+
+### 2（2026-12-27，Linux，Radeon 890M）
+
+- **下載和驗證搬成自己的 crate（`prebuilt`）**：和 `media_ffmpeg` 的是同一段，兩份一樣的程式遲早只改到一份。`media_ffmpeg` 改用它，測試跟著搬。`ci.py` 的 `ffmpeg` 和 `angle` 也共用換 release 的那一段。
+- **`gl_angle`**：單元測試 2 個、整合測試 18 個、編譯不過的 5 個，從 release 下載的那一份在 RADV 和 lavapipe 上都過。`prebuilt` 6 個、`media_ffmpeg` 77 個照樣過。
+- **讀過緩衝區結尾的畫圖不是錯誤**：原本的測試以為 ANGLE 會拒絕。開了 robust access、驅動也做得到時，ANGLE 交給驅動，讀到 0 或同一個緩衝區裡的數字，WebGL 准這樣，Chromium 和 Firefox 也是。測試改成看不看得到別的 context 放的數字。
+- **弄壞程式**：
+  - `gl_angle` 和 `prebuilt` 的 44 個都抓到：context 的每一個屬性、放掉 context 的兩步、交給 ANGLE 的每一個長度、三個型別不能換 thread、雜湊的兩次比對。第一輪是 46 個，漏了四個：兩個是 EGL 說失敗時沒有人看（補了測試）；一個是「只要那一版、不要更新的」這個屬性，開不開都一樣，因為 WebGL 模式本來就不換版本，拿掉了；一個是改法本身沒有改變行為（只換了參數的名字），不算。
+  - `ci.py angle` 的 16 個都抓到。
+- **不穩定的測試，找到原因修好了**：`ci_angle_test.py` 在機器忙的時候失敗（12 個同時跑，約七成）。它把 `time.sleep` 換掉來數重試了幾次，而 `subprocess` 有時限地等 `git` 結束時也用同一個 `time.sleep`，被一起數進去。`ci_ffmpeg_test.py` 有同樣的寫法。改成 `ci.py` 重試前的等待有自己的名字，測試只換那一個；兩份在同樣的情況下各 160 輪都過。
+- **`ci.py angle --check` 對真的伺服器**：4.6 秒，沒有落後。
+- **整個 workspace**：`cargo test --workspace` 10,605 個過、13 個平常不跑；clippy 和 `cargo fmt --check` 過。
+- **還沒在 Windows 和 macOS 上跑過 `gl_angle` 的測試**：和第 4、5 段一起。

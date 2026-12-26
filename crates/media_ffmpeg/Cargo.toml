@@ -27,18 +27,12 @@ libc.workspace = true
 windows.workspace = true
 
 [build-dependencies]
-flate2.workspace = true
-sha2.workspace = true
-tar.workspace = true
+prebuilt.workspace = true
 
-# What `build.rs` does is tested too (`build/prebuilt.rs`).
 [dev-dependencies]
 base.workspace = true
-flate2.workspace = true
 # What is read without FFmpeg is held to it.
 media_base.workspace = true
-sha2.workspace = true
-tar.workspace = true
 
 # A device of the CPU's, for the tests.
 [target.'cfg(windows)'.dev-dependencies]

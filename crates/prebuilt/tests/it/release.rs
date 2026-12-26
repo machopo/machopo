@@ -1,17 +1,15 @@
-//! What `build.rs` does to get the libraries: from a folder here in place of
+//! How a build script gets the libraries: from a folder here in place of
 //! GitHub, whose files `curl` reads the same way.
 
 use std::path::Path;
 
 use base::ScopedTempDir;
+use prebuilt::Release;
 use sha2::{Digest, Sha256};
 
-#[path = "../../build/prebuilt.rs"]
-mod prebuilt;
-use prebuilt::Release;
-
+const FORK: &str = "ourlib";
 const TARGET: &str = "sparc-sun-solaris";
-const NAME: &str = "grempreg-sparc-sun-solaris.tar.gz";
+const NAME: &str = "ourlib-sparc-sun-solaris.tar.gz";
 
 fn archive(text: &str) -> Vec<u8> {
     let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
@@ -35,7 +33,7 @@ struct Site {
 
 /// A place to download `archive` from.
 fn site(archive: &[u8]) -> Site {
-    let temp = ScopedTempDir::new("media-ffmpeg-prebuilt").unwrap();
+    let temp = ScopedTempDir::new("prebuilt-site").unwrap();
     let file = temp.path().join("site/a-tag").join(NAME);
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(&file, archive).unwrap();
@@ -59,7 +57,7 @@ fn release(archive: &[u8]) -> Release {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    Release::parse(&format!("# A comment.\ntag a-tag\n{hash}  {NAME}\n")).unwrap()
+    Release::parse(FORK, &format!("# A comment.\ntag a-tag\n{hash}  {NAME}\n")).unwrap()
 }
 
 fn kept(site: &Site) -> Vec<String> {
@@ -102,7 +100,7 @@ fn a_platform_with_no_build_stops_it() {
         .err()
         .unwrap();
     assert!(
-        error.contains("wasm32-wasip1") && error.contains("GREMPREG_DIR"),
+        error.contains("wasm32-wasip1") && error.contains("OURLIB_DIR"),
         "{error}"
     );
 }
@@ -110,10 +108,14 @@ fn a_platform_with_no_build_stops_it() {
 #[test]
 fn a_fuzzer_links_the_build_with_checks() {
     let list = format!(
-        "tag one\n{0}  grempreg-a.tar.gz\n{0}  grempreg-a-fuzz.tar.gz\n{0}  grempreg-b.tar.gz\n",
+        "tag one\n{0}  ourlib-a.tar.gz\n{0}  ourlib-a-fuzz.tar.gz\n{0}  ourlib-b.tar.gz\n",
         "0".repeat(64)
     );
-    let release = Release::parse(&list).unwrap();
+    let release = Release::parse(FORK, &list).unwrap();
+    assert_eq!(
+        release.url(),
+        "https://github.com/machopo/ourlib/releases/download"
+    );
     assert_eq!(release.build("a", true), "a-fuzz");
     assert_eq!(release.build("a", false), "a");
     // Not every target has one.
@@ -123,14 +125,14 @@ fn a_fuzzer_links_the_build_with_checks() {
 #[test]
 fn a_list_that_makes_no_sense_stops_it() {
     for list in ["", "abc  a.tar.gz\n", "tag one\nwhat is this\n"] {
-        assert!(Release::parse(list).is_err(), "{list:?}");
+        assert!(Release::parse(FORK, list).is_err(), "{list:?}");
     }
 }
 
 #[test]
 fn unpacked_in_place_of_what_was_there() {
-    let temp = ScopedTempDir::new("media-ffmpeg-unpack").unwrap();
-    let folder = temp.path().join("grempreg");
+    let temp = ScopedTempDir::new("prebuilt-unpack").unwrap();
+    let folder = temp.path().join("ourlib");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("old"), "").unwrap();
     prebuilt::unpack(&archive("pthread\nm\n"), &folder).unwrap();

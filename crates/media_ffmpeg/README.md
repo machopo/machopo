@@ -54,9 +54,7 @@ decoder.finish(); // 之後 receive 到 None：解碼器還留著的
 
 ## FFmpeg 從哪裡來
 
-`build.rs` 從我們的 fork（https://github.com/machopo/grempreg）的 release 下載編好的靜態函式庫和同一份標頭檔產生的綁定，放在 cargo 的資料夾（`~/.cargo/.grempreg/`），每次解開之前比對 `grempreg.txt` 的 SHA-256；不符、下載失敗、沒有這個平台都停下來，不換成別的版本。要有系統的 `curl`。
-
-`GREMPREG_DIR` 指到 fork 的 `machopo/build.py` 留下的資料夾時用那一份，不下載也不驗證：改 fork 的時候，或在沒有編好的平台上用。
+`build.rs` 從我們的 fork（https://github.com/machopo/grempreg）的 release 下載編好的靜態函式庫和同一份標頭檔產生的綁定，照 `grempreg.txt` 的 SHA-256 驗證；怎麼下載、`GREMPREG_DIR` 怎麼用，見 `crates/prebuilt/README.md`。
 
 fuzzer（`--cfg fuzzing`）在 Linux 上連結同一個 release 的另一份（`-fuzz`）：帶 AddressSanitizer 和「走到哪裡」的標記，沒有組合語言。其他平台沒有這一份，fuzzer 連結平常的，建置時有警告。
 
@@ -74,7 +72,6 @@ fuzzer（`--cfg fuzzing`）在 Linux 上連結同一個 release 的另一份（`
 | `h264_fields.rs` | 自己寫出來的 H.264 小串流，單數行和雙數行分開送、少了一半、中途換大小：交出去的畫面不會再變，除了 FFmpeg 的一個已知的 bug（`soundness.md` 的「已知的例外」） |
 | `bad_data.rs` | 固定的幾百組改壞的封包 |
 | `decoder_fuzz.rs` | fuzzer 對解碼器做的事，和它自己的測試；重放 `fuzz/regressions/` |
-| `release.rs` | 下載和驗證（`build/prebuilt.rs`），用本機的資料夾代替 GitHub |
 
 顯示卡解的部分，單元測試（`src/hardware.rs`、`src/d3d12.rs`、`src/libva.rs`、`src/vaapi.rs`）只到驅動之前：Windows 用 CPU 的 device（WARP），它不會解碼；Linux 上有驅動時打開它、建解碼器再放掉，不送封包。真的解出來和 CPU 解的比，在 `viz` 的 `drawing_tests::video::decoded::by_the_gpu`，要自己指定才跑（`docs/testing.md` 的「測試的種類」）。
 
