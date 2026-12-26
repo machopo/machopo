@@ -1,0 +1,7 @@
+[package]
+name = "aac-compare"
+version = "0.0.0"
+edition = "2024"
+[workspace]
+[dependencies]
+symphonia = { git = "https://github.com/pdeljanov/Symphonia", rev = "a0fded45fa47152393f544ce1a65fa56c9b3a46a", default-features = false, features = ["aac", "isomp4"] }
