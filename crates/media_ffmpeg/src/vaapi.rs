@@ -3,7 +3,10 @@
 //! `VaapiVideoDecoder`).
 
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
+use std::ptr::NonNull;
 use std::sync::Arc;
+
+use base::SequenceNumber;
 
 use crate::error::Error;
 use crate::ffi::{self, VADRMPRIMESurfaceDescriptor, VAStatus, VASurfaceID};
@@ -15,6 +18,7 @@ use crate::video::{ColorSpace, VideoCodec, VideoLimits, pixel_aspect_of};
 pub struct VaapiVideoDecoder {
     decoder: HardwareDecoder,
     display: Arc<VaDisplay>,
+    pools: SurfacePools,
 }
 
 impl VaapiVideoDecoder {
@@ -35,6 +39,7 @@ impl VaapiVideoDecoder {
         Ok(Self {
             decoder: HardwareDecoder::new(codec, extradata, device, limits, is_for_gpu)?,
             display: Arc::clone(display),
+            pools: SurfacePools::default(),
         })
     }
 
@@ -54,9 +59,11 @@ impl VaapiVideoDecoder {
     /// when it takes one to give a picture. After a `send`, until it gives
     /// `None`.
     pub fn receive(&mut self) -> Result<Option<UnfinishedVideoFrame>, Error> {
-        let frame = self.decoder.receive()?;
-        let unfinished = |frame| UnfinishedVideoFrame::new(frame, Arc::clone(&self.display));
-        frame.map(unfinished).transpose()
+        let Some(frame) = self.decoder.receive()? else {
+            return Ok(None);
+        };
+        let pool = self.pools.number_of(&frame)?;
+        UnfinishedVideoFrame::new(frame, pool, Arc::clone(&self.display)).map(Some)
     }
 
     /// Says there are no more packets: `receive` gives the pictures the
@@ -85,16 +92,80 @@ unsafe extern "C" fn let_go(context: *mut ffi::AVHWDeviceContext) {
     drop(unsafe { Arc::from_raw((*context).user_opaque.cast::<VaDisplay>()) });
 }
 
+/// Which of a decoder's surfaces a picture is in. As long as it says the same, that is
+/// the same memory of the GPU's, laid out the same: a decoder has a few, and decodes to
+/// one again once the picture in it is dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SurfaceId {
+    /// Another once the decoder makes others in place of all that it had, as it may where
+    /// the stream says something else of its pictures: none of those before is decoded
+    /// to again.
+    pub pool: u64,
+    /// The driver's number, which another surface may have in another pool.
+    pub surface: u32,
+}
+
+/// Numbers the pools that a decoder's surfaces are of, as it comes to each.
+#[derive(Default)]
+struct SurfacePools {
+    /// The last, and its number. It isn't freed as long as this has a part in it, so no
+    /// other can be where it is.
+    last: Option<(FramesContext, u64)>,
+    numbers: SequenceNumber<u64>,
+}
+
+impl SurfacePools {
+    fn number_of(&mut self, frame: &RawFrame) -> Result<u64, Error> {
+        let pool = FramesContext::of(frame)?;
+        match &self.last {
+            Some((last, number)) if last.at() == pool.at() => Ok(*number),
+            _ => {
+                let number = self.numbers.get_next();
+                self.last = Some((pool, number));
+                Ok(number)
+            }
+        }
+    }
+}
+
+/// A part in an `AVHWFramesContext`: what FFmpeg has of a pool of surfaces, which are
+/// destroyed as it is freed.
+struct FramesContext(NonNull<ffi::AVBufferRef>);
+
+impl FramesContext {
+    /// That of the surface that `frame` is in.
+    fn of(frame: &RawFrame) -> Result<Self, Error> {
+        let context = NonNull::new(frame.fields().hw_frames_ctx).ok_or(Error::Unsupported)?;
+        // SAFETY: a reference that the frame holds; null is checked.
+        let context = unsafe { ffi::av_buffer_ref(context.as_ptr()) };
+        NonNull::new(context).map(Self).ok_or(Error::OutOfMemory)
+    }
+
+    /// Where it is, which all the references to it say.
+    fn at(&self) -> *mut u8 {
+        // SAFETY: a reference of ours, which nothing writes to.
+        unsafe { self.0.as_ref() }.data
+    }
+}
+
+impl Drop for FramesContext {
+    fn drop(&mut self) {
+        let mut context = self.0.as_ptr();
+        // SAFETY: a reference of ours, not used after this.
+        unsafe { ffi::av_buffer_unref(&mut context) };
+    }
+}
+
 /// A picture that the GPU was given to decode, and may still be at. It may be
 /// dropped as it is: the driver has the memory of a surface till the GPU is done.
 pub struct UnfinishedVideoFrame {
     frame: VaapiVideoFrame,
-    surface: VASurfaceID,
+    surface: SurfaceId,
     display: Arc<VaDisplay>,
 }
 
 impl UnfinishedVideoFrame {
-    fn new(frame: RawFrame, display: Arc<VaDisplay>) -> Result<Self, Error> {
+    fn new(frame: RawFrame, pool: u64, display: Arc<VaDisplay>) -> Result<Self, Error> {
         let fields = frame.fields();
         if fields.format != ON_THE_GPU {
             return Err(Error::Unsupported);
@@ -106,16 +177,22 @@ impl UnfinishedVideoFrame {
         let surface = VASurfaceID::try_from(surface.addr()).map_err(|_| Error::InvalidData)?;
         Ok(Self {
             frame: VaapiVideoFrame { frame, visible },
-            surface,
+            surface: SurfaceId { pool, surface },
             display,
         })
+    }
+
+    /// Where the picture is, for what was made of that memory to be used again.
+    pub fn surface(&self) -> SurfaceId {
+        self.surface
     }
 
     /// The picture, once the GPU has decoded it, which this thread waits for, and
     /// the memory that it is in.
     pub fn wait(self) -> Result<(VaapiVideoFrame, Nv12Memory), Error> {
+        let surface: VASurfaceID = self.surface.surface;
         // SAFETY: a surface of this display's, which the frame holds.
-        check(unsafe { ffi::vaSyncSurface(self.display.as_ptr(), self.surface) })?;
+        check(unsafe { ffi::vaSyncSurface(self.display.as_ptr(), surface) })?;
         // SAFETY: it is numbers, all of which may be 0.
         let mut memory: VADRMPRIMESurfaceDescriptor = unsafe { std::mem::zeroed() };
         // SAFETY: as above; `memory` is what a surface's is described in for this kind,
@@ -123,7 +200,7 @@ impl UnfinishedVideoFrame {
         check(unsafe {
             ffi::vaExportSurfaceHandle(
                 self.display.as_ptr(),
-                self.surface,
+                surface,
                 ffi::VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
                 ffi::VA_EXPORT_SURFACE_READ_ONLY | ffi::VA_EXPORT_SURFACE_SEPARATE_LAYERS,
                 (&raw mut memory).cast(),
@@ -287,6 +364,7 @@ impl Nv12Memory {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::io::{PipeReader, Read as _, Write as _};
     use std::os::fd::IntoRawFd as _;
     use std::ptr;
@@ -437,9 +515,13 @@ mod tests {
                     frame.data[3] = ptr::without_provenance_mut(7);
                     set(frame);
                 });
-                UnfinishedVideoFrame::new(frame, Arc::clone(&display))
+                UnfinishedVideoFrame::new(frame, 3, Arc::clone(&display))
             };
-            assert_eq!(unfinished(|_| {}).unwrap().surface, 7);
+            let surface = SurfaceId {
+                pool: 3,
+                surface: 7,
+            };
+            assert_eq!(unfinished(|_| {}).unwrap().surface(), surface);
             for (set, why) in [
                 (
                     (|frame| frame.format = AV_PIX_FMT_NV12) as fn(&mut ffi::AVFrame),
@@ -455,6 +537,42 @@ mod tests {
             }
             assert_eq!(Arc::strong_count(&display), 1);
         }
+    }
+
+    /// Pictures of one pool have one number, and those of another another, though FFmpeg
+    /// frees each once the next is there, and has others in its place.
+    #[test]
+    fn each_pool_has_its_number() {
+        // Any buffer does for a pool.
+        let of_another = || {
+            made(1, |frame, _| {
+                frame.hw_frames_ctx = std::mem::replace(&mut frame.buf[1], ptr::null_mut());
+            })
+        };
+        let of_the_same = |frame: &RawFrame| {
+            made(1, |other, _| {
+                // SAFETY: the frame holds it.
+                other.hw_frames_ctx = unsafe { ffi::av_buffer_ref(frame.fields().hw_frames_ctx) };
+            })
+        };
+        let mut pools = SurfacePools::default();
+        let mut places = HashSet::new();
+        for number in 0..100 {
+            let frame = of_another();
+            places.insert(FramesContext::of(&frame).unwrap().at());
+            assert_eq!(pools.number_of(&frame), Ok(number));
+            let other = of_the_same(&frame);
+            drop(frame);
+            assert_eq!(pools.number_of(&other), Ok(number));
+        }
+        assert!(places.len() < 100, "none was freed");
+        let (one, other) = (of_another(), of_another());
+        assert_eq!(pools.number_of(&one), Ok(100));
+        assert_eq!(pools.number_of(&other), Ok(101));
+        // The first of them isn't known any more: it may be another by now.
+        assert_eq!(pools.number_of(&one), Ok(102));
+        let of_none = made(1, |_, _| {});
+        assert_eq!(pools.number_of(&of_none), Err(Error::Unsupported));
     }
 
     /// As the end of a pipe is ready to read, a dmabuf is once what writes to it is done.

@@ -27,7 +27,7 @@ pub use dmabuf_host::{
     DmabufHost, WaylandDmabufWindow, WaylandLack, create_wayland_dmabuf_window,
     wayland_window_supported,
 };
-pub use nv12::{PlaneMemory, open_render_node, plane_texture};
+pub use nv12::{ImportedPlane, PlaneMemory, open_render_node};
 pub use vsync::WaylandVSyncSource;
 pub use wayland::{
     WaylandSubsurfacePresenter, WaylandWindow, WaylandWindowExtent, create_wayland_window,

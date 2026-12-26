@@ -2,14 +2,19 @@
 //! `media::VaapiVideoDecoder`): each picture is in memory of the GPU's that Viz draws
 //! as it is.
 
+use std::cell::OnceCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use gfx::{Rect, Size};
-use media_ffmpeg::{Dmabuf, UnfinishedVideoFrame, VaDisplay, VaapiVideoDecoder, VideoLimits};
+use media_ffmpeg::{
+    Dmabuf, Nv12Memory, SurfaceId, UnfinishedVideoFrame, VaDisplay, VaapiVideoDecoder, VideoLimits,
+};
 use protocol::video_decoder::{DecodedPictureInfo, VideoCodec, VideoDecoderConfig, is_for_gpu};
 use protocol::viz::{MAX_TEXTURE_SIZE, MAX_VIDEO_PIXELS, chroma_size};
-use viz_platform::linux::{DmabufPlane, PlaneMemory, open_render_node, plane_texture};
+use viz_platform::linux::{DmabufPlane, ImportedPlane, PlaneMemory, open_render_node};
 
 use crate::decoded_pictures::{DecodedPlanes, DecodingDevice};
 use crate::gpu_driver_bug_list::{has_no_good_vaapi_driver, vaapi_driver_goes_wrong};
@@ -98,13 +103,18 @@ impl PictureDecoderFactory for VaapiVideoDecoders {
             // Of another size than the file says, the stream may say later.
             |width, height| is_for_gpu(Size::new(width, height)),
         )?;
-        Ok(Box::new(Decoder { decoder, device }))
+        Ok(Box::new(Decoder {
+            decoder,
+            device,
+            surfaces: OfSurfaces::default(),
+        }))
     }
 }
 
 struct Decoder {
     decoder: VaapiVideoDecoder,
     device: DecodingDevice,
+    surfaces: OfSurfaces<Planes>,
 }
 
 impl PictureDecoder for Decoder {
@@ -122,21 +132,65 @@ impl PictureDecoder for Decoder {
         let Some(frame) = self.decoder.receive()? else {
             return Ok(None);
         };
-        let device = self.device.clone();
-        Ok(Some(Box::new(Unfinished { frame, device })))
+        Ok(Some(Box::new(Unfinished {
+            planes: self.surfaces.of(frame.surface()),
+            frame,
+            device: self.device.clone(),
+        })))
     }
 }
 
-struct Unfinished {
-    frame: UnfinishedVideoFrame,
-    device: DecodingDevice,
+/// What there is one of for each surface that a decoder decodes to, made as the first
+/// picture in it is waited for. Chromium has as much of each frame of its decoders'
+/// (`MailboxVideoFrameConverter::shared_images_`).
+struct OfSurfaces<T> {
+    /// The pool that they are of. What is of another before it is let go of, with its
+    /// memory: its surfaces aren't decoded to again, and their numbers are others' now.
+    pool: Option<u64>,
+    /// Shared with the pictures that aren't waited for yet, on the same thread: those
+    /// may outlive the decoder, and the pool.
+    made: HashMap<u32, Rc<OnceCell<T>>>,
 }
 
-impl UnfinishedPicture for Unfinished {
-    fn wait(self: Box<Self>) -> Result<Decoded, CantDecode> {
-        let Self { frame, device } = *self;
-        let (frame, memory) = frame.wait()?;
-        let texture = |format, size, plane: Dmabuf| {
+impl<T> Default for OfSurfaces<T> {
+    fn default() -> Self {
+        Self {
+            pool: None,
+            made: HashMap::new(),
+        }
+    }
+}
+
+impl<T> OfSurfaces<T> {
+    fn of(&mut self, SurfaceId { pool, surface }: SurfaceId) -> Rc<OnceCell<T>> {
+        if self.pool.replace(pool) != Some(pool) {
+            self.made.clear();
+        }
+        Rc::clone(self.made.entry(surface).or_default())
+    }
+}
+
+/// `OnceCell::get_or_try_init`, which isn't stable yet.
+fn get_or_try_init<T>(
+    cell: &OnceCell<T>,
+    make: impl FnOnce() -> Result<T, CantDecode>,
+) -> Result<&T, CantDecode> {
+    if let Some(made) = cell.get() {
+        return Ok(made);
+    }
+    let made = make()?;
+    Ok(cell.get_or_init(|| made))
+}
+
+/// The planes of a surface.
+struct Planes {
+    y: ImportedPlane,
+    uv: ImportedPlane,
+}
+
+impl Planes {
+    fn import(device: &wgpu::Device, memory: Nv12Memory) -> Result<Self, CantDecode> {
+        let plane = |format, size, plane: Dmabuf| {
             let memory = PlaneMemory {
                 dmabuf: plane.fd,
                 modifier: plane.modifier,
@@ -145,12 +199,32 @@ impl UnfinishedPicture for Unfinished {
                     stride: plane.stride,
                 },
             };
-            plane_texture(device.device(), format, size, memory)
+            ImportedPlane::new(device, format, size, memory)
         };
-        let coded_size = Size::new(memory.width, memory.height);
-        let y = texture(wgpu::TextureFormat::R8Unorm, coded_size, memory.y)?;
-        let halved = chroma_size(coded_size);
-        let uv = texture(wgpu::TextureFormat::Rg8Unorm, halved, memory.uv)?;
+        let size = Size::new(memory.width, memory.height);
+        Ok(Self {
+            y: plane(wgpu::TextureFormat::R8Unorm, size, memory.y)?,
+            uv: plane(wgpu::TextureFormat::Rg8Unorm, chroma_size(size), memory.uv)?,
+        })
+    }
+}
+
+struct Unfinished {
+    frame: UnfinishedVideoFrame,
+    planes: Rc<OnceCell<Planes>>,
+    device: DecodingDevice,
+}
+
+impl UnfinishedPicture for Unfinished {
+    fn wait(self: Box<Self>) -> Result<Decoded, CantDecode> {
+        let Self {
+            frame,
+            planes,
+            device,
+        } = *self;
+        let (frame, memory) = frame.wait()?;
+        let planes = get_or_try_init(&planes, || Planes::import(device.device(), memory))?;
+        let (y, uv) = (planes.y.texture()?, planes.uv.texture()?);
         let visible = frame.visible_rect();
         let colors = frame.color_space();
         let info = DecodedPictureInfo {
@@ -183,6 +257,29 @@ impl UnfinishedPicture for Unfinished {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is made of a surface is there for each picture in it, till the decoder goes on
+    /// in another pool: what has the same number there is another surface.
+    #[test]
+    fn what_is_of_a_surface_is_made_once() {
+        let mut surfaces = OfSurfaces::default();
+        let id = |pool, surface| SurfaceId { pool, surface };
+        let first = surfaces.of(id(0, 7));
+        // Two pictures may be waited for in turn before either is.
+        assert!(Rc::ptr_eq(&first, &surfaces.of(id(0, 7))));
+        assert!(get_or_try_init(&first, || Err("not yet".into())).is_err());
+        assert_eq!(get_or_try_init(&first, || Ok("made")).unwrap(), &"made");
+        assert_eq!(get_or_try_init(&first, || panic!()).unwrap(), &"made");
+        assert_eq!(surfaces.of(id(0, 8)).get(), None);
+        assert_eq!(surfaces.of(id(0, 7)).get(), Some(&"made"));
+
+        let there = Rc::downgrade(&first);
+        assert_eq!(surfaces.of(id(1, 8)).get(), None);
+        assert_eq!(first.get(), Some(&"made"), "a picture still has it");
+        drop(first);
+        assert_eq!(there.strong_count(), 0, "the last of its pool");
+        assert_eq!(surfaces.of(id(1, 7)).get(), None);
+    }
 
     /// One that isn't on the PCI bus, such as a CPU that draws, or that wgpu doesn't
     /// know the place of: no other's driver is taken for its.

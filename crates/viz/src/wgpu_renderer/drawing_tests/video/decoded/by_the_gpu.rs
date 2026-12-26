@@ -268,6 +268,36 @@ fn the_gpu_decodes_what_the_cpu_does() {
     }
 }
 
+/// Viz has each surface that the driver decodes to once, for as long as the decoder is
+/// there, and no longer: to import it for each picture is to let go of it as often, which
+/// holds up all that is drawn.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "the GPU's driver decodes: by hand, one at a time"]
+fn a_surface_is_imported_once() {
+    let _gpu = gpu();
+    let instance = crate::gpu_context::instance();
+    let textures = || instance.generate_report().unwrap().hub_report().textures;
+    let textures = || textures().num_kept_from_user;
+    for track in &[moving(), hidden()] {
+        if !has_decoder_of(track) {
+            continue;
+        }
+        let (times, decoders, screen) = (&track.times(), decoders(), Screen::new(track));
+        let maker = &screen.maker(&decoders, track);
+        let mut decoder = maker.decoder().unwrap();
+        let before = textures();
+        let (packets, mut pictures) = (0..track.packets.len(), 0);
+        let by = (maker, &mut decoder);
+        decode(by, (track, times), packets, |_| pictures += 1).unwrap();
+        // Two planes each.
+        let surfaces = (textures() - before) / 2;
+        assert!((1..pictures).contains(&surfaces), "{surfaces}, {pictures}");
+        drop(decoder);
+        assert_eq!(textures(), before);
+    }
+}
+
 /// The pictures may be of another size from a key on, and of another kind: all of
 /// those before are still shown, and in the order that they would be.
 #[test]

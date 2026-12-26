@@ -27,6 +27,7 @@ FFmpeg 自己的記憶體錯誤（解析壞資料時越界）不在這個保證�
 | A8a | VA-API 的 `AVHWDeviceContext`：最後一個參考放掉時叫一次 `free`，在最後一次用 display 之後，init 失敗也一樣；別人給的 display 它自己不 `vaTerminate`；`user_opaque` 只留著，不讀也不寫 | `libavutil/hwcontext.c` 的 `hwdevice_ctx_free`、`hwcontext_vaapi.c` 的 `vaapi_device_init`、`vaapi_device_uninit` |
 | A9 | 格式是 `AV_PIX_FMT_D3D12` 的 frame，`data[0]` 指到一個 `AVD3D12VAFrame`，和它的 texture、fence 都由 `buf[0]` 拿著；交出去之後 `texture`、`sync_ctx` 的欄位不再改 | `libavutil/hwcontext_d3d12va.c`、`libavcodec/d3d12va_decode.c` |
 | A9a | 格式是 `AV_PIX_FMT_VAAPI` 的 frame，`data[3]` 是 surface 的編號（不是位址）；`buf[0]` 拿著它，全部放掉之前 FFmpeg 不拿它解別的，也不銷毀；`hw_frames_ctx` 拿著它的 device（A8a），所以 frame 還在時 display 一定在 | `libavutil/hwcontext_vaapi.c` 的 `vaapi_get_buffer`、`vaapi_buffer_free`、`hwcontext.c` 的 `av_hwframe_get_buffer` |
+| A9b | VA-API 的 frame，`hw_frames_ctx` 是它那一批 surface 的 `AVHWFramesContext` 的參考；同一批的參考 `data` 都一樣，全部放掉之前不會釋放，所以拿著一個參考時別的不會在同一個位址；那一批的 surface 到它釋放時才銷毀 | `libavutil/hwcontext.c` 的 `av_hwframe_get_buffer`、`hwframe_ctx_free`，`hwcontext_vaapi.c` 的 `vaapi_buffer_free`，`buffer.c` 的 `av_buffer_ref` |
 | A10 | `get_format` 只在呼叫 `avcodec_send_packet`、`avcodec_receive_frame` 的 thread 上、在呼叫之中被叫（`thread_count` 是 1）；給的清單以 `AV_PIX_FMT_NONE` 結尾 | `libavcodec/decode.c` 的 `ff_get_format` |
 | A11 | 還在解的畫面隨時可以放掉：重用它的 texture 之前，FFmpeg 先等它的 fence；解碼器關掉、換大小或重建時，先等自己的 queue 做完，才放掉 texture 和 command list | `libavcodec/d3d12va_decode.c` 的 `ff_d3d12va_common_end_frame`、`ff_d3d12va_decode_uninit` |
 
@@ -41,6 +42,7 @@ FFmpeg 自己的記憶體錯誤（解析壞資料時越界）不在這個保證�
 | V3 | 說自己是 `Mesa Gallium driver`、`Intel iHD driver` 的驅動，好幾條 thread 可以同時叫它，同一個 display 上也行；libva 自己在開好之後不改 display | `va/va.h` 的「Multithreading Guide」要求每個驅動都這樣，但不是每個都做到：Chromium 的 `IsThreadSafeDriver` 只對這兩個不加鎖。Mesa 的 `src/gallium/frontends/va/surface.c` 改驅動共用的東西時都拿驅動的鎖 |
 | V4 | 成功的 `vaExportSurfaceHandle` 給的描述符是我們的，之後由我們關；描述符還在，那塊記憶體就在，surface 先銷毀也一樣 | `va/va_drmcommon.h` 的說明；記憶體由核心的 dma-buf 計數 |
 | V5 | 還在解的 surface 可以拿去解下一張，或在它的 context 銷毀之後銷毀：驅動自己排先後，記憶體留到顯示卡做完 | FFmpeg 一直這樣用（`libavcodec/vaapi_decode.c` 重用、銷毀之前都不等）；先銷毀 context 是 `va/va.h` 的「Contexts and Surfaces」要的，FFmpeg 也守著 |
+| V6 | 一個 surface 從建立到銷毀都是同一塊記憶體、同一種排法，所以 `SurfaceId` 一樣時，之前匯出的 dmabuf 就是它。不成立時畫出來的是別張畫面，不影響記憶體安全 | GStreamer 的 `gstvaallocator.c` 一個 surface 只匯出一次、之後一直用那個描述符，不分驅動；Mesa 的 `vlVaGetSurfaceBuffer` 只在還沒有時配置 |
 
 ## 我們守的
 
@@ -80,6 +82,7 @@ FFmpeg 自己的記憶體錯誤（解析壞資料時越界）不在這個保證�
 | `libva.rs` | `VaDisplay::open`、`has_decoder_of`、`drop` | 描述符在 display 之後才關（欄位的順序，V2）；null 的 display 不往下用；驅動給的字串檢查 null，在 display 還在時複製；清單先配置驅動說的最多幾個，才讓它寫；`vaTerminate` 只在最後一個 `Arc` 放掉時叫一次，沒有驅動的也一樣 |
 | `libva.rs` | `VaDisplay` 的 `Send`、`Sync` | V2、V3：`open` 只交出已知可以的驅動 |
 | `vaapi.rs` | `device_context`、`let_go` | A8a：context 自己拿一份 `Arc<VaDisplay>`（`Arc::into_raw`），`free` 時放掉（`Arc::from_raw`），剛好一次。所以 FFmpeg 還會用到 display 時它一定在 |
+| `vaapi.rs` | `FramesContext::of`、`at`、`drop` | A9b：null 先檢查；從 frame 拿著的參考另外拿一份自己的，`Drop` 時放掉，剛好一次。`at` 只讀自己那份的 `data`，拿來比是不是同一批，不讀它指到的東西 |
 | `vaapi.rs` | `UnfinishedVideoFrame::new`、`wait` | 格式先檢查，再照 A9a 讀編號，`VASurfaceID` 放不下的拒絕；叫 libva 時 frame 和 display 都在手上。沒等就丟掉的照 V5 |
 | `vaapi.rs` | `wait_for_writers` | `poll` 一個自己的 `pollfd`，描述符借用著，呼叫完才還 |
 | `vaapi.rs` | `Nv12Memory::of` | `unsafe fn`：呼叫的人保證描述符是剛匯出的（V4）。驅動說的每個數字都檢查過才用：幾塊記憶體、哪一塊、幾層。每個描述符馬上包成 `OwnedFd`，不要的也會關 |

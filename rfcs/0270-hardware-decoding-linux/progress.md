@@ -80,9 +80,9 @@
 | VP9 1080p 60 fps，20 秒 | 9% | 44% |
 | VP9 4K 60 fps，10 秒 | 10% | 104% |
 | H.264 4K 60 fps，沒有 B-frame，10 秒 | 8% | 沒有量 |
-| H.264 4K 60 fps，有 B-frame，16 秒 | 9%，少看到 8 到 36 張 | 79%，少看到 4 張 |
+| H.264 4K 60 fps，有 B-frame，16 秒 | 9%，少看到 4 到 32 張 | 79% |
 
-其他的每一張都看到。在視窗裡，最後一列少看到 138 到 174 張（共 976 張）；VP9 4K 1 張，H.264 1080p 2 張。原因在 `details.md` 的「有 B-frame 的 4K 60 fps H.264」。
+其他的每一張都看到。在視窗裡，最後一列少看到 134 到 170 張（共 976 張）；VP9 4K 1 張，H.264 1080p 2 張。原因在 `details.md` 的「有 B-frame 的 4K 60 fps H.264」。
 
 **啟動**（`perf`，headless，`about:blank`，有打開和沒打開輪流各 24 次；GPU process 畫第一張的中位數）
 
@@ -95,12 +95,33 @@
 
 ## 找到的問題
 
-**這份 RFC 的，還沒有修**：有 B-frame 的 4K 60 fps H.264 會掉畫面，在視窗裡 8% 到 18%。原因找到了（`details.md` 的「有 B-frame 的 4K 60 fps H.264」），使用者 2026-12-26 決定先收尾，修正另外做。
+**這份 RFC 的**：有 B-frame 的 4K 60 fps H.264 會掉畫面，在視窗裡 8% 到 17%。原因找到了（`details.md` 的「有 B-frame 的 4K 60 fps H.264」），使用者 2026-12-26 決定先收尾，修正另外做（「merge 之後修的」）。
 
 不是這份 RFC 的，各自 commit：
 
 - `media_ffmpeg` 的 `large_blocks_are_the_systems_again` 不穩定：它看大塊的記憶體是不是向系統要的，但是 glibc 會先用同一個 heap 裡別的測試留下的空位。和別的一起跑時 60 次失敗 7 次，只用一條 thread 時 47 次。改成在自己的 process 裡跑，兩種各 60 次都過；拿掉實作時抓得到。
 - Linux 上開著 `MACHOPO_TRACE` 時，GPU process 結束前要 `fdatasync` 它的 trace，sandbox 沒有放行，所以是被核心結束的。加進清單；拿掉時測試抓得到。
+
+## merge 之後修的
+
+**有 B-frame 的 4K 60 fps H.264 掉畫面**（2026-12-26，在自己的 branch 上；`viz`、`viz_platform`、`media_ffmpeg` 裡只有 Linux 的部分）：一個 surface 的兩個 plane 只匯入一次，留到解碼器換一批 surface 或關掉。每張畫面在同一個 image 上另外包一張 texture，第一次用的 barrier 照舊。認 surface 用「哪一批」加「編號」：只看編號時，H.264 中途換大小之後編號會重複，畫出來的是舊的那一塊（`a_stream_goes_on_as_another` 抓得到）。
+
+沒有人看到的張數，`perf`，在視窗裡：
+
+| 影片 | 修之前 | 修之後 |
+| --- | ---: | ---: |
+| H.264 4K 60 fps，每兩張參考的之間 2 張 B-frame，600 張 | 50 到 88 | 1、1 |
+| H.264 4K 60 fps，另一部有 B-frame 的，976 張 | 134 到 170 | 播 9 次，1 到 6，中位數 1 |
+| H.264 4K 60 fps，沒有 B-frame，600 張 | 6 到 11 | 0 |
+| VP9 4K 60 fps，600 張 | 1 | 0 |
+| H.264 1080p 60 fps，1208 張 | 2 | 0 |
+
+- headless：第一部兩次都是 0，976 張的那一部五次是 0、0、0、1、3。
+- 976 張的那一部剩下的：在視窗裡另外看了 5 次，停太久的有 10 處，5 處是連著兩三張各解了 50 到 60 ms（先解好的最多 4 張，只夠 67 ms），3 處是剛開始播的第一張，2 處沒有看出原因。Chromium 也是從 4 張開始，但是不夠用時一次加一張，最多到 8 張。沒有跟著做：多半只掉 1 張，和 Chrome 差不多，而它要改三個平台共用的程式，4K 的一張又是 12 MB。
+- 記憶體沒有變多：播第一部時，GPU process 的顯示卡記憶體（`fdinfo` 的 `drm-total-vram`，兩個用戶端加起來）從 412 MiB 變成 399 MiB，Pss 都是 147 MiB。
+- `cargo test --workspace` 10,533 個都過，13 個略過。`shell` 的和其他的同時跑時有 8 個失敗（都和影片無關，機器太忙），單獨整套重跑都過。
+- 用顯示卡跑的 `by_the_gpu` 8 個（多的一個是 `a_surface_is_imported_once`）和 `accelerated_video` 都過；`python3 scripts/test.py players --gpu-decode` 21 個都過。
+- mutation test 25 條，有 3 條一開始漏掉：2 條補緊了測試；「不叫 GPU 丟掉 cache」在試過的驅動上看不出來，在 `docs/test-gaps.md`。
 
 ## 沒有試的
 

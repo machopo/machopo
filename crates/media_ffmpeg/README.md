@@ -45,7 +45,7 @@ decoder.finish(); // 之後 receive 到 None：解碼器還留著的
 兩個平台不同的：
 
 - **Windows**：建的時候給它 `ID3D12Device`，畫面就在那個 device 的 texture（NV12）裡。device 沒了是 `DeviceLost`。
-- **Linux**：建的時候給它 `VaDisplay`，一張顯示卡一個，所有解碼器共用。`VaDisplay::open` 收那張顯示卡的 `/dev/dri/renderD*`；它載入 libva 和驅動，要讀檔案，所以要在進 sandbox 之前叫，之後就不再開檔案。`wait` 另外給 `Nv12Memory`：Y 和 UV 各在哪一塊 dmabuf 的哪裡、怎麼排的。拿它做成 texture 是 `viz_platform` 的事。
+- **Linux**：建的時候給它 `VaDisplay`，一張顯示卡一個，所有解碼器共用。`VaDisplay::open` 收那張顯示卡的 `/dev/dri/renderD*`；它載入 libva 和驅動，要讀檔案，所以要在進 sandbox 之前叫，之後就不再開檔案。`wait` 另外給 `Nv12Memory`：Y 和 UV 各在哪一塊 dmabuf 的哪裡、怎麼排的。拿它做成 texture 是 `viz_platform` 的事。解碼器輪流解進幾個 surface，`UnfinishedVideoFrame::surface` 說是哪一個：`SurfaceId` 一樣就是同一塊記憶體，匯入過的可以再用。`pool` 換了，表示解碼器整批換掉（H.264 中途換大小時），之前匯入的都可以放掉；只看 `surface` 不夠，編號會重複。
   - **系統沒有 libva 照樣能用這個 crate**：執行時才載入（`src/libva.rs`），沒有就是 `CantOpen::NoLibrary`。FFmpeg 自己也叫 libva 的函式，靜態連結時要有人定義，同一個檔案裡的轉接就是。FFmpeg 換版本後多叫了哪一個，連結時會說少了它，加進那張表。
   - **驅動會什麼看發行版**（`VaDisplay::decodes`）：有的因為專利拿掉了 H.264。
   - **不知道能不能從好幾條 thread 叫的驅動不用**（`CantOpen::NotForThreads`）：現在收 Mesa 的和 Intel 的 `iHD`。
