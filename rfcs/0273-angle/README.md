@@ -30,18 +30,21 @@ WebGL 分成兩份 RFC，這是第一份：把 ANGLE（Google 的 OpenGL ES 實�
 
 ## 設計概要
 
-第二份看到的大致是這樣（名稱還會變）：
+第二份看到的是這樣（`viz` 的 `WebGl` 和 `WebGlPictures`，現在只有 Linux）：
 
 ```rust
-let mut angle = Display::open()?; // GPU process 啟動時，進 sandbox 之前
-let mut context = angle.create_context(WebGl::Two)?; // 每個 canvas 一個
-let buffer = /* Viz 也讀得到的一塊圖，viz_platform 配的 */;
-let mut gl = angle.make_current(&mut context)?; // 拿著它才畫得了
-// …… GL 的呼叫，畫進 buffer
-let picture = buffer.present()?; // 給 Viz 的 texture，和「畫好了」的記號
+webgl.open(drivers); // GPU process 啟動時，進 sandbox 之前
+webgl.post(|display| { // 在 WebGL 的 thread 上做
+    let pictures = WebGlPictures::new(display, images); // 每個 canvas 一份，和它的 context 一起
+    let mut context = display.create_context(WebGl::Two)?;
+    let mut gl = display.make_current(&mut context)?; // 拿著它才畫得了
+    let picture = pictures.next(&mut gl, size)?; // 一個 texture，記憶體 Viz 也讀得到
+    // …… GL 的呼叫，畫進 picture.texture()
+    let image = pictures.show(&mut gl, picture)?; // 給 Viz 的 shared image，連同「畫好了」的記號
+});
 ```
 
-Viz 把它當成一張 shared image，和影片解好的畫面一樣，不知道是誰畫的。
+Viz 把它當成一張 shared image，和影片解好的畫面一樣，不知道是誰畫的。放掉之後，等 GPU 讀完最後一次，`next` 才會再給出同一張。
 
 ## 詳細設計
 
@@ -93,7 +96,7 @@ ANGLE 有自己的 device，和 Viz 的（wgpu）不是同一個，所以圖要�
 - **又一個大的 C++ 專案要跟**：比 FFmpeg 更大，它沒有版本號；每個月取一次修正、約每 8 週換一條分支（「已決定的事項」第 7 條）。處理的是網頁給的 shader，安全更新要跟緊。
 - **C++ 的記憶體錯誤只關得住、擋不住**：靠 GPU process 的 sandbox，它比 renderer 的鬆。
 - **下載和執行檔變大**：Linux 上只有 Vulkan 後端的是 6 MB，壓縮後約 2.3 MB（`details.md` 的「試編 A」）。
-- **GPU process 裡多一個 device**：這台上，Viz 的開好之後再開它是 22 到 45 ms、3 MiB。
+- **GPU process 裡多一個 device**：這台上，打開它讓第一個畫面晚約 40 ms，GPU process 多 1 MiB（`progress.md` 的 3e）。第二份做完之前預設不開，沒有這個代價。
 
 ## 理由和其他做法
 

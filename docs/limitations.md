@@ -418,6 +418,10 @@
   - GPU process 拿回 compositor 放掉的 buffer 時，等的是 dmabuf 上 compositor 讀它的 fence：compositor 的 driver 沒放（不做 implicit sync）時，GPU process 可能畫在它還在讀的上面。只在 AMD 的 Mesa、GNOME 上試過。
   - frame 畫完放不上 dmabuf 時（ioctl 失敗），之後每個 frame 都在 GPU process 的 `CrGpuMain` 等 GPU 畫完才交給 Browser（記一行 error）。
   - buffer 的 modifier 只照 compositor 預設的清單挑，不照每個 surface 的 dmabuf feedback 換：挑到螢幕硬體讀不了的那種時，全螢幕的內容 compositor 每個 frame 還要再合成一次，不能直接送上螢幕（畫面是對的，多用一點 GPU）。在 AMD 的內顯（Radeon 890M）、GNOME 上量到的。
+- WebGL 的底層只有 Linux 的 GPU process 有（ANGLE 畫、Viz 不複製就顯示），網頁上還沒有：
+  - 只在 AMD 的 Mesa 和 lavapipe 上跑過。驅動要 Vulkan 1.3 以上、說得出自己是誰（`driverId`），和 Chromium 用 ANGLE 的 Vulkan 後端時一樣；沒有顯示卡的電腦沒有 WebGL。
+  - 打開它的驅動時 GPU process 不見了，那一次的 machopo 之後都沒有 WebGL，要重開 machopo 才會再試。
+  - ANGLE 自己的錯誤直接印在 stderr（release 也是），不經過 machopo 的 log，也不照 `RUST_LOG`。
 - 截圖（Viz 讀回的輸出）最多是一則訊息裝得下的（`protocol::viz::MAX_COPY_OUTPUT_BYTES`，約 128 MiB，8192×4096 實體像素）：更大的輸出沒有截圖（Viz 不讀回，automation 回錯誤），Viz 是 thread 時也一樣，兩種跑法才沒有差別。automation 設的大小每邊夾到 8192，所以 8192×8192 的截不到。Chromium 的截圖照輸出的大小放進共用記憶體，沒有這個上限。
 - `--single-process` 的 renderer（Browser 的 process 裡的 thread）送給 Viz 的 frame 在 release build 裡沒有人檢查：Viz 畫它畫得下去的部分（renderer 是自己的 process 時，說不通的是它的壞訊息，它被結束）。那是 machopo 自己的 compositor 的 bug，debug build 送出前檢查、assert。
 - compositor 在 commit 時就放掉 active tree 裡 pending tree 沒接手的 tile（raster 是同步的，commit、raster、activate 在同一個呼叫裡，active tree 不會再被畫）：改成非同步的 raster（GPU raster 在 Viz 那一側時多半會）時，active tree 在 pending tree raster 的期間照樣要畫，要拿掉這一步，tile 的記憶體改成兩棵樹一起分（cc 的 `TileManager`），否則改視窗大小時一個分頁會用到預算的兩倍。

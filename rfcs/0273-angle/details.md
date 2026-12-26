@@ -231,6 +231,7 @@ ANGLE 的 repo 替每一版 Chromium 開一條 `chromium/<號碼>` 的分支（c
 - **只有「打開」要在 sandbox 之前**：用 GPU process 真正的 policy（從 `gpu_sandbox.rs` 抄出來的）試過，進去之後 context、shader、dmabuf 的來回、sync_file 都對。
 - 和 Viz 的 device 同時開（兩條 thread）：兩個都好要 48 到 55 ms，一個接一個約 57 ms，省不了多少。
 - 比之前單獨量的（31 到 47 ms、約 14 MiB）記憶體少，因為驅動 Viz 已經載入過了。
+- **做好之後在 machopo 裡量**（`progress.md` 的 3e）：第一個畫面晚約 40 ms，GPU process 多 1 MiB。
 - 24 條 thread 是第一次編 shader 時才有的。可以用 ANGLE 的 `postWorkerTask` 改成交給我們的 thread，但是 GPU process 裡沒有別的工作要用一群 thread，換了只是自己再養一群，所以留著 ANGLE 的。
 
 ## 哪些驅動不用

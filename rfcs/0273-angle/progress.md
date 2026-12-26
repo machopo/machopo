@@ -14,7 +14,7 @@
 | 3b. `viz_platform`：配兩邊都用的圖，Viz 等記號、還回去 | ✅ | 2026-12-27 |
 | 3c. WebGL 的 thread，GPU process 啟動時打開 ANGLE | ✅ | 2026-12-27 |
 | 3d. Viz 不複製就畫，在 sandbox 裡 | ✅ | 2026-12-27 |
-| 3e. 啟動的代價，文件，整段的檢查 | | |
+| 3e. 啟動的代價，文件，整段的檢查 | ✅ | 2026-12-27 |
 | 4. macOS | | |
 | 5. Windows | | |
 
@@ -27,7 +27,24 @@
 | EGL、OpenGL ES 的函式以外，沒有一個名字沒加前綴 | 同一支腳本，有漏的就停 |
 | 從 release 下載、驗證、連結，在畫面外畫得出三角形 | `cargo test -p gl_angle`，不設 `MANGLE_DIR` |
 | 同時拿兩個 context、丟掉正在用的、拿到別的 thread：編譯不過 | `cargo test -p gl_angle` 的文件測試 |
+| ANGLE 畫的，Viz 不複製就顯示，每個像素都對（Linux，每種排法） | `cargo test -p viz webgl`；CI 走的那條（lavapipe）加 `MACHOPO_GPU_ADAPTER=cpu` |
+| 在 GPU process 的 sandbox 裡建 context、編 shader、畫、顯示（Linux） | `cargo test -p shell --test it webgl::` |
+| 打開驅動時當掉的，下一個 GPU process 不開（Linux） | `cargo test -p browser --lib gpu_host::` |
 | 每天的 CI 說得出 ANGLE 舊了 | `python3 scripts/ci_angle_test.py`；對真的伺服器跑 `python3 scripts/ci.py angle --check` |
+
+## 之後的段落開始時要知道的
+
+第 4、5 段（在那兩台機器上做；第一件事都是 `cargo test -p gl_angle`，那裡還沒跑過）：
+
+- `viz` 只在 Linux 上依賴 `gl_angle`，`--webgl` 在別的平台上什麼都不做。`webgl.rs` 裡照平台分的是選哪張顯示卡（`gpu_for_angle`），`webgl/pictures.rs` 裡是記憶體和記號（`SharedTextures`）；thread、排隊、圖的來回照用。
+- **macOS**：第一次用到才打開，要先確認 ANGLE 打開 Metal 要的都在 GPU process 的 sandbox 准許的清單上。
+- **Windows**：打開驅動的 thread 要有 process 一開始的 token；現在只有 `CrGpuMain` 有，WebGL 的 thread 沒有。
+
+第二份 RFC：
+
+- GPU 重置之後 ANGLE 的 context 全部失效，`Display` 在 sandbox 裡又開不回來，所以要結束 GPU process、換一個新的（Chromium 也是）。
+- 圖是上下顛倒的，由畫它的 quad 翻過來（`details.md` 的「畫好的圖怎麼給 Viz」）。
+- `--webgl` 的預設改成 `gpu`；測 WebGL 的 thread 卡住時 watchdog 會發現。
 
 ## 做過的檢查
 
@@ -110,3 +127,19 @@
   - 我們的：配 linear 的圖時 `VkSubresourceLayout::size` 要填 0，填了實際的大小（`viz_platform` 的 `create_linear_image`，Wayland 視窗的 buffer 也用它，`main` 上也是）。Mesa 不看它。還沒有改。
   - ANGLE 的：在 Linux 上把圖交給別的驅動時用了 `VK_QUEUE_FAMILY_FOREIGN_EXT`，但只有在 Android 上才打開 `VK_EXT_queue_family_foreign`；要了 `VK_KHR_incremental_present`，沒有要它相依的 `VK_KHR_swapchain`。
   - wgpu 的 shader（naga）的一種寫法；測試裡故意做得慢的工作沒有同步、沒有收拾。
+
+### 3e（2026-12-27，Linux，Radeon 890M）
+
+**啟動的代價**：release、headless、自己的 GPU process，從執行到截到第一個畫面；三種輪流跑，各 12 次，寫中位數（最小到最大）。記憶體是 GPU process 的。
+
+| | 時間 | `Private_Dirty` | Pss | thread |
+| --- | --- | --- | --- | --- |
+| 這份 RFC 之前（`87538cdb`） | 107 ms（97 到 116） | 40.4 MiB | 99.7 MiB | 18 |
+| 現在，預設（`--webgl=off`） | 104 ms（99 到 111） | 40.7 MiB | 100.6 MiB | 18 或 19 |
+| 現在，`--webgl=gpu` | 144 ms（136 到 156） | 41.7 MiB | 103.1 MiB | 23 |
+
+- **沒有打開它的人**：時間分不出差別，多的 0.3 MiB 和執行檔裡可寫的資料多出來的一樣多（`.data` 和 `.data.rel.ro`，0.28 MiB）。
+- **打開它**：第一個畫面晚約 40 ms，因為 GPU process 等它開好才進 sandbox、才開始畫。
+- 執行檔去掉符號後大 4.0 MiB（166.0 到 170.1），壓縮後大 1.3 MiB（44.8 到 46.1，zstd -19）。
+
+**整段的檢查**：`cargo test --workspace` 10,627 個過、0 個失敗、14 個平常不跑；`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` 都過；`ci.py angle --check` 沒有落後。3e 沒有改程式。
