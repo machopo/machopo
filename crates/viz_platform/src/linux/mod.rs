@@ -15,20 +15,24 @@
 mod dmabuf;
 mod dmabuf_host;
 mod nv12;
+mod shared_texture;
 pub mod test_decoder;
 mod vsync;
+mod vulkan;
 mod wayland;
 
 pub use dmabuf::{
-    BufferEvent, BufferReleaser, BufferReleases, CompositorFormats, DmabufPlane, DmabufPresenter,
-    MAX_BUFFERS, buffer_releases, request_device_exporting_sync_files,
+    BufferEvent, BufferReleaser, BufferReleases, CompositorFormats, DmabufPresenter, MAX_BUFFERS,
+    buffer_releases,
 };
 pub use dmabuf_host::{
     DmabufHost, WaylandDmabufWindow, WaylandLack, create_wayland_dmabuf_window,
     wayland_window_supported,
 };
 pub use nv12::{ImportedPlane, PlaneMemory, open_render_node};
+pub use shared_texture::{AcquiredTexture, SharedMemory, SharedTexture, SharedTextures};
 pub use vsync::WaylandVSyncSource;
+pub use vulkan::{DmabufPlane, VulkanDriver, request_device_exporting_sync_files, vulkan_driver};
 pub use wayland::{
     WaylandSubsurfacePresenter, WaylandWindow, WaylandWindowExtent, create_wayland_window,
 };

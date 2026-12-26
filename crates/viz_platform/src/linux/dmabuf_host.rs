@@ -28,8 +28,9 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_feedback_
 };
 use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1;
 
-use super::dmabuf::{CompositorFormats, DmabufPlane, MAX_BUFFERS};
+use super::dmabuf::{CompositorFormats, MAX_BUFFERS};
 use super::vsync::WaylandVSyncSource;
+use super::vulkan::DmabufPlane;
 use super::wayland::{
     Events, SubsurfaceTree, WaylandShared, WaylandWindowExtent, feedback_due, make_subsurface_tree,
     viewport_extent,
