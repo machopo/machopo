@@ -3,6 +3,7 @@
 <!-- 設計理由寫在 README.md，支撐決定的查證和量測寫在 details.md，目前仍然成立的限制寫在 docs/limitations.md。 -->
 
 開始日期：2026-12-26
+完成日期：2026-12-26（Windows 11；macOS 和 Linux 沒有跑過，見「沒有試的」）
 
 ## 步驟
 
@@ -14,23 +15,23 @@
 
 ## 驗收
 
-| 項目 | 怎麼驗證 |
-| --- | --- |
-| 有關的改動重算有 `:has()` 的元素，無關的只重算自己：名稱、屬性的值、compound 的其他名稱、進出的節點、位置、`:empty`、狀態、祖先的 `lang` 和 `dir` | `cargo test -p style --test it has::` |
-| `:has()` 寫在 selector 的哪裡都對：重算的元素和同一個位置寫 class 時一樣（`has::a_has_anywhere_in_a_selector_counts`） | 同上 |
-| 後來才加進來的、因為旁邊的拿掉才輪到的，之後改了找得到上面（`has::what_came_where_a_has_looks_counts_as_it_changes`、`has::what_a_removal_brings_beside_an_element_counts`） | 同上 |
-| 括號裡的清單問到外面的元素（`has::what_a_nested_list_asks_of_may_be_elsewhere`） | 同上 |
-| 沒看過的、只是被問到的元素不多重算（`has::an_element_whose_has_didnt_look_isnt_styled_again`、`has::an_element_an_argument_asks_of_isnt_styled_again`） | 同上 |
-| shadow tree 的 `:has()` 不拖累外面的文件；`:host(:has(…))`、`:has(:host(…))` 看對的那棵樹 | 同上 |
-| shadow tree 的 `:has()` 的樣式表拿掉、或 media 不符合之後就不算數，文件又能平行重算 | `cargo test -p style --test it parallel::` |
-| 不管怎麼改，結果和新的 engine 從頭算的一樣：1,200 組隨機的 `:has()` 規則各做 30 步隨機的 DOM 改動，中途也換規則，四分之一在 shadow tree 裡 | `cargo test -p style --test it has::any_change_styles_what_a_new_engine_does` |
-| 兄弟進出、或改了 `of S` 用到的 class 之後，規則問到祖先的位置的（`li:first-child a`、`.a + .b .c`），底下重算的是規則說的，也不多重算（`place::what_is_below_an_element_that_moved_is_styled_again`、`place::nothing_else_below_an_element_that_moved_is_styled_again`） | `cargo test -p style --test it place::` |
-| `@scope`、`:host()`、`::slotted()`、UA shadow tree 的部件、空的 host 和 slot 也是（`place::` 的其他測試） | 同上 |
-| 樣式表的規則和它配到的元素在同一次更新裡一起改（`place::what_a_rule_gone_with_a_change_matched_is_styled_again`、`place::what_a_rule_gone_with_its_hosts_change_matched_is_styled_again`） | 同上 |
-| 位置的規則不管怎麼改，結果和新的 engine 一樣：1,200 組隨機的規則各做 30 步，每三組有一組關掉 debug build 的檢查 | `cargo test -p style --test it place::any_change_styles_what_a_new_engine_does` |
-| 沒有重算的元素，重新算一次還是一樣 | debug build 每次重算之後都檢查（`check_not_restyled`），所有開網頁的測試都會踩到 |
-| WPT 的 `:has()` | `python3 scripts/test.py wpt css/selectors`（`tests/wpt/include.txt` 的「`:has()`」一節） |
-| 速度 | 沒有自動測試，數字在「做過的檢查」 |
+| 領域 | 項目 | 怎麼驗證 |
+| --- | --- | --- |
+| `:has()` | 有關的改動重算有 `:has()` 的元素，無關的只重算自己：名稱、屬性的值、compound 的其他名稱、進出的節點、位置、`:empty`、狀態、祖先的 `lang` 和 `dir` | `cargo test -p style --test it has::` |
+| | 寫在 selector 的哪裡都對：重算的元素和同一個位置寫 class 時一樣（`has::a_has_anywhere_in_a_selector_counts`） | 同上 |
+| | 後來才加進來的、因為旁邊的拿掉才輪到的，之後改了找得到上面（`has::what_came_where_a_has_looks_counts_as_it_changes`、`has::what_a_removal_brings_beside_an_element_counts`） | 同上 |
+| | 括號裡的清單問到外面的元素（`has::what_a_nested_list_asks_of_may_be_elsewhere`）；設在有 `:has()` 的元素自己身上的 `lang`、`contenteditable`，後面的兄弟也算（`has::an_attribute_of_the_element_with_the_has_counts_after_it`） | 同上 |
+| | 沒看過的、只是被問到的元素不多重算（`has::an_element_whose_has_didnt_look_isnt_styled_again`、`has::an_element_an_argument_asks_of_isnt_styled_again`） | 同上 |
+| | shadow tree 的不拖累外面的文件；`:host(:has(…))`、`:has(:host(…))` 看對的那棵樹 | 同上 |
+| | shadow tree 的樣式表拿掉、或 media 不符合之後就不算數，文件又能平行重算 | `cargo test -p style --test it parallel::` |
+| | WPT 的 | `python3 scripts/test.py wpt css/selectors`（`tests/wpt/include.txt` 的「`:has()`」一節） |
+| 位置 | 兄弟進出、或改了 `of S` 用到的 class 之後，規則問到祖先的位置的（`li:first-child a`、`.a + .b .c`），底下重算的是規則說的，也不多重算（`place::what_is_below_an_element_that_moved_is_styled_again`、`place::nothing_else_below_an_element_that_moved_is_styled_again`） | `cargo test -p style --test it place::` |
+| | `@scope`、`:host()`、`::slotted()`、UA shadow tree 的部件、空的 host 和 slot 也是；從後面數「空的」（`place::` 的其他測試） | 同上 |
+| 其他 | 樣式表的規則和它配到的元素在同一次更新裡一起改（`place::what_a_rule_gone_with_a_change_matched_is_styled_again`、`place::what_a_rule_gone_with_its_hosts_change_matched_is_styled_again`） | 同上 |
+| | `contenteditable`、`lang`、`dir` 改了，問到它的後面的兄弟（`form_states::an_inherited_states_attribute_styles_the_siblings_after_it`） | `cargo test -p style --test it form_states::` |
+| 整體 | 不管怎麼改，結果和新的 engine 從頭算的一樣：`:has()` 和位置各 1,200 組隨機的規則，各做 30 步隨機的 DOM 改動，中途也換規則，四分之一在 shadow tree 裡；位置的每三組有一組關掉 debug build 的檢查 | `cargo test -p style --test it any_change_styles_what_a_new_engine_does` |
+| | 沒有重算的元素，重新算一次還是一樣 | debug build 每次重算之後都檢查（`check_not_restyled`），所有開網頁的測試都會踩到 |
+| | 速度 | 沒有自動測試，數字在「做過的檢查」 |
 
 ## 做過的檢查
 
@@ -52,8 +53,6 @@
 | YouTube 的影片頁 | 10.2 ms | 0 ms | 0 ms |
 | web.dev | 7.4 ms | 0 ms | 0 ms |
 | Wikipedia 的條目 | 6.2 ms | 0 ms | 0 ms |
-
-紐約時報會出現機器人驗證，沒有再量。
 
 有關的改動：把這個網站自己的 `:has()` 括號裡寫到的 class 一個一個切換（切在本來就有它的元素上，沒有的話切在頁面中間的一個），每個取中位數。第 1 段時只要算有關就是整份重算，也就是上表「改之前」那麼久。
 
@@ -109,7 +108,7 @@
 
 `has-complexity.html` 的步驟還是線性的：25,000 個元素全部約 0.13 秒，8,000 個約 0.05 秒。
 
-第 3 段。1,000 個 `<li>`、每個底下 8 個元素的清單，在最前面插入一個，再讀 style（不含排版）；規則設的是 `outline`，不會繼承下去：
+位置寫在前面的規則。1,000 個 `<li>`、每個底下 8 個元素的清單，在最前面插入一個，再讀 style（不含排版）；規則設的是 `outline`，不會繼承下去：
 
 | 規則 | 第 2 段 | 第 3 段 | Chrome |
 | --- | --- | --- | --- |
@@ -128,84 +127,63 @@ YouTube 的影片頁載入的前 5 秒，各量兩次，沒有退步：main thre
 
 ### 測試
 
-第 3 段（第 1、2 段的程式也在裡面）：
+最後的程式（三段都在裡面，接在 `310d4a54` 上）：
 
 | 跑了什麼 | 結果 |
 | --- | --- |
-| `cargo test -p style` | 單元 19 個、整合 730 個都過 |
-| `cargo test --workspace` | 10,540 個通過、0 個失敗、11 個照設計跳過 |
+| `cargo test --workspace` | 10,547 個通過、0 個失敗、12 個照設計跳過 |
 | `cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、`sanity.py` 的八項 | 都過 |
-| 隨機測試另外換 seed 跑，修完之後 112 萬組（位置和 `:has()` 的規則各半） | 都過（中間找到的在「找到的問題」） |
-| `test.py wpt --all`，`css/selectors/` 底下檔名有 `has` 的 101 份 | 和第 2 段一樣：85 份全過，同樣的 16 份沒過 |
-| `test.py wpt css/selectors html/semantics/selectors css/css-shadow css/css-cascade` | 沒有非預期的失敗，非預期的通過還是第 2 段那 7 項 |
-| `test.py reftest tests/reftests/invalidation` | 都過 |
-
-第 2 段：
-
-| 跑了什麼 | 結果 |
-| --- | --- |
-| `cargo test --workspace` | 10,524 個通過、0 個失敗、11 個照設計跳過 |
-| `cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、`sanity.py` 的八項 | 都過 |
-| 隨機測試另外換 seed 跑兩次，各 22.4 萬組（第二次是最後的程式） | 都過（中間找到的在「找到的問題」） |
-| `test.py wpt --all`，`css/selectors/` 底下檔名有 `has` 的 101 份 | 和第 1 段一樣：85 份全過，同樣的 16 份沒過 |
-| `test.py wpt css/selectors html/semantics/selectors` | 沒有非預期的失敗，非預期的通過還是第 1 段那 3 項 |
-| `test.py wpt css/css-shadow css/css-cascade` | 沒有非預期的失敗。4 份非預期的通過：`host-is-002`、`host-is-005`、`host-is-006`、`host-multiple-003.html`，頁面沒有 `:has()`，預期檔是 2026-11-09 寫的，沒有動 |
-| `test.py reftest tests/reftests/invalidation` | 都過 |
-
-第 1 段：
-
-| 跑了什麼 | 結果 |
-| --- | --- |
-| `cargo test --workspace` | 10,516 個通過、0 個失敗、11 個照設計跳過 |
-| 之後只改了註解和一個測試的寫法，再跑 `cargo test -p style -p dom --test it` | 707 個和 523 個都過 |
-| `cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、`sanity.py` 的八項 | 都過 |
+| 隨機測試另外換 seed 跑，`:has()` 和位置的規則各半 | 修完最後一個問題之後 112 萬組都過（中間找到的在「找到的問題」） |
 | `test.py wpt --all`，`css/selectors/` 底下檔名有 `has` 的 101 份 | 85 份全過；沒過的 16 份和改之前一樣（`details.md` 的「WPT」），`has-complexity.html` 還是逾時 |
-| `test.py wpt css/selectors`（清單裡的，多收了 76 份 `:has()` 的） | 沒有非預期的失敗。3 項非預期的通過：`user-valid.html`、`user-invalid.html`、`valid-invalid-form-fieldset.html` 各一項，改之前的 build 也通過，和這份無關，預期檔沒有動 |
-| `test.py wpt html/semantics/selectors` | 都照預期 |
+| `test.py wpt css/selectors html/semantics/selectors css/css-shadow css/css-cascade` | 沒有非預期的失敗，7 項非預期的通過（見下） |
 | `test.py reftest tests/reftests/invalidation` | 8 個都過 |
+
+- 非預期的通過有 7 項：`user-valid.html`、`user-invalid.html`、`valid-invalid-form-fieldset.html` 各一項，和 `css/css-shadow/` 的 `host-is-002`、`host-is-005`、`host-is-006`、`host-multiple-003.html`。前三項改之前的 build 也通過；後四份的頁面沒有 `:has()`，預期檔是 2026-11-09 寫的。預期檔都沒有動。
+- 每一段做完時也各跑過一次整套，都過。
 
 ### mutation test
 
-第 3 段 66 條，在 repo 的副本裡跑：63 條抓到，另外 3 條指出多餘的程式，拿掉了。對照表收什麼、不收什麼（每一種位置、巢狀的 list、`@scope`、`:host()`），怎麼查（id、class、屬性、標籤名稱、都沒有的），哪些元素算換了位置，拿掉的規則，和後來找到的三個問題。
+在 repo 的副本裡跑。
 
-第一次漏了 12 條：
+| 弄壞的 | 條數 | 結果 |
+| --- | ---: | --- |
+| 過濾：拿掉每一種過濾、每一種位置、每一個通知的地方，屬性的值怎麼比（`dom` 的 `has_arguments.rs`、`style.rs`、`directionality.rs`，`style` 的 `has_arguments.rs`、`lib.rs`、`rule_index.rs`、`shadow_sheets.rs`） | 80 | 都抓到 |
+| 往上找：前一段還套得上的，加上往前、往上走的每一個停止條件，抄旗標的每一步，括號裡的東西不留在被看過的元素上的每一處，`HasAround` 的每一種，`HAS` 當成狀態的每一處 | 132 | 130 條抓到，2 條等價 |
+| 位置：對照表收什麼（每一種位置、巢狀的 list、`@scope`、`:host()`），怎麼查（id、class、屬性、標籤名稱、都沒有的），哪些元素算換了位置，拿掉的規則，後來找到的三個問題 | 66 | 63 條抓到，3 條指出多餘的程式，拿掉了 |
 
-- 補了測試的 9 條：祖先寫了兩層以上時多重算、`:nth-child(1 of …)` 的清單裡問到位置、`@scope (:host(…) p)`、空的 slot、id 的大小寫。
-- 證明多餘、拿掉的 3 條：文件的根元素不用另外看（它永遠是第一個也是最後一個）、host 不用查自己的 shadow tree 拿掉的規則（`:host` 的規則拿掉時本來就找得到，或整棵重算）、`:has()` 裡祖先的 `lang` 不用另外算在旁邊。
+等價的 2 條：shadow tree 裡看 host 還是看文件的根是不是已經要整棵重算（`docs/test-gaps.md`）；`:has()` 裡起點的旁邊一定是 combinator，看不看都一樣。
 
-第 2 段 132 條，在 repo 的副本裡跑：130 條抓到，2 條等價（shadow tree 裡看 host 還是看文件的根是不是已經要整棵重算，`docs/test-gaps.md`；`:has()` 裡起點的旁邊一定是 combinator，看不看都一樣）。包括第 1 段還套得上的，加上：往前、往上走的每一個停止條件，抄旗標的每一步，括號裡的東西不留在被看過的元素上的每一處，`HasAround` 的每一種，和 `HAS` 當成狀態的每一處。
+第一次漏掉的，大部分補了測試：
 
-第一次漏了 28 條：
+- 過濾 12 條：`:not()` 裡的當成會進出、`:not()` 裡左邊的 compound 不算進出、每個 `:is()` 清單都算、`:first-child` 和 `:last-child` 看太遠、`:nth-child(… of …)` 的兄弟、剛拿掉的屬性、離開的元素的狀態、文字節點的位置、旁邊的文字、只有問到才算的狀態（radio 的 `:indeterminate`、fieldset 的 `:invalid`），和用 `el.style` 改的 `style` 也去比值。
+- 往上找 28 條：改到的元素本身沒有被看過、但是旁邊或上面的有；新加進來的在旁邊、只有標籤名稱；host 的狀態和 id；剛加進來就 `:checked` 的；被問到的元素自己多重算（`:hover`、`:empty`、`:last-child`、`~`）。shadow tree 的樣式表進出，換成整套 `style` 的測試就抓到。
+- 位置 12 條：祖先寫了兩層以上時多重算、`:nth-child(1 of …)` 的清單裡問到位置、`@scope (:host(…) p)`、空的 slot、id 的大小寫。
 
-- 補了測試的：改到的元素本身沒有被看過、但是旁邊或上面的有；新加進來的在旁邊、只有標籤名稱；host 的狀態和 id；剛加進來就 `:checked` 的；被問到的元素自己多重算（`:hover`、`:empty`、`:last-child`、`~`）。
-- 證明多餘、拿掉的程式：位置變了之後再往上找一次、沒有被看過時先過濾一次、`:host:has(…)` 另外收一份、祖先的 `lang` 多標一次（那棵本來就會重算）、狀態不必記「可能在外面」。
-- 換成整套 `style` 的測試就抓到的：shadow tree 的樣式表進出。
-
-第 1 段 80 條，全部抓到。`dom` 的 `has_arguments.rs`、`style.rs`、`directionality.rs`，和 `style` 的 `has_arguments.rs`、`lib.rs`、`rule_index.rs`、`shadow_sheets.rs`：拿掉每一種過濾、每一種位置、每一個通知的地方，和屬性的值怎麼比。
-
-第一次漏了 12 條，補了測試之後都抓到：`:not()` 裡的當成會進出、`:not()` 裡左邊的 compound 不算進出、每個 `:is()` 清單都算、`:first-child` 和 `:last-child` 看太遠、`:nth-child(… of …)` 的兄弟、剛拿掉的屬性、離開的元素的狀態、文字節點的位置、旁邊的文字、只有問到才算的狀態（radio 的 `:indeterminate`、fieldset 的 `:invalid`），和用 `el.style` 改的 `style` 也去比值。
+漏掉、而且證明是程式多餘的，拿掉那段程式：位置變了之後再往上找一次、沒有被看過時先過濾一次、`:host:has(…)` 另外收一份、祖先的 `lang` 多標一次（那棵本來就會重算）、狀態記「可能在外面」；文件的根元素另外看（它永遠是第一個也是最後一個）、host 查自己的 shadow tree 拿掉的規則（`:host` 的規則拿掉時本來就找得到，或整棵重算）、`:has()` 裡祖先的 `lang` 另外算在旁邊。
 
 ### 找到的問題
 
-第 3 段，都是本來就有的，隨機測試抓到的，都修好了：
+本來就有的，都修好了：
 
+- `li:first-child a` 這種位置不在最後的規則，兄弟進出後 `li` 底下的沒有重算（隨機測試，做往上找時）。這份的第 3 段。
 - `:host(:empty) b`：host 裡放進文字、或清空之後，shadow tree 裡的 `b` 沒有重算。`slot:empty::slotted(b)` 也是。
 - 樣式表的規則和它配到的元素在同一次更新裡一起改（拿掉 `.y *` 這條規則，同時拿掉 class `y`），底下留著舊的樣子（README 的「五」）。修之前跑約 14 萬組，它和上一個一共出現四次。
-- `p:nth-last-child(1 of :empty)`：從後面數「空的」時，後面的元素放進文字或清空，前面的兄弟沒有重算。前兩個修好、又跑了約 28 萬組之後才出現。
-- `div:read-write + p`：在 `div` 上開關 `contenteditable`，後面的 `p` 沒有重算（它底下的本來就對）。再跑約 60 萬組才出現。和位置無關，也一起修了。Chrome 152 也不會更新，其他幾個它都是對的。
+- `p:nth-last-child(1 of :empty)`：後面的元素放進文字或清空，前面的兄弟沒有重算。前兩個修好、又跑了約 28 萬組之後才出現。
+- `div:read-write + p`：在 `div` 上開關 `contenteditable`，後面的 `p` 沒有重算（它底下的本來就對）。再跑約 60 萬組才出現。Chrome 152 也不會更新，上面其他幾個它都是對的。
 - `:first-child`、`:last-child` 的清單，改在中間時也多重算第一個和最後一個：不會錯，只是多做。
-- debug build 的檢查有一種誤報：shadow tree 的樣式表和它外面的元素一起改的時候，把該重算的當成漏掉的。
 
-第 2 段，除了量速度時看到的那個，都是隨機測試抓到的：
-
-- `fieldset:has(:lang(fr)) + p`：`lang` 或 `contenteditable` 就設在有 `:has()` 的那個元素上時，它和底下的重算了，後面的 `p` 沒有。做第 3 段時多跑的隨機測試才抓到，修在第 3 段的程式裡。
-- `E:has(+ .a)` 後面緊接著的元素拿掉之後，新的下一個沒有旗標，它之後變成 `.a` 時找不到 `E`。拿掉時把旗標交給後面那個（README 的「容易漏的地方」）。跑了約 16 萬組才出現一次，另外寫了一個固定的測試。
-- 括號裡的 `+`、`:hover`、位置在被看過的元素上留了旗標，讓那些元素自己多重算：不會錯，只是慢。改成括號裡的都不留。
-- `:has(~ .a)` 找到之後又走回起點（量速度時看到，見「速度」的長清單）。
-- 和 `:has()` 無關、本來就有的：`li:first-child a` 這種位置不在最後的規則，兄弟進出後 `li` 底下的沒有重算，畫面留著舊的（Chrome 是對的）。第 2 段的隨機測試避開它，第 3 段修好之後加了回去。
-
-第 1 段，都是新的檢查抓到的，都修好了：
+這份自己的，也都修好了：
 
 - 祖先的 `dir` 改了，方向跟著變的元素沒有通知 `:has(:dir(…))`（隨機測試）。
 - `:has()` 的括號裡有 `:host(.a)` 時，host 的 class 改了沒有算有關（WPT 的 `host-pseudo-class-in-has.html` 踩到 debug build 的檢查）。
 - 只比屬性的名稱時，MDN 還是每次整份重算、YouTube 換畫質還要 132 ms（重量速度時看到）。改成連值一起比（README 的第 2 條）。
+- `E:has(+ .a)` 後面緊接著的元素拿掉之後，新的下一個沒有旗標，它之後變成 `.a` 時找不到 `E`。拿掉時把旗標交給後面那個（README 的「容易漏的地方」）。跑了約 16 萬組才出現一次，另外寫了一個固定的測試。
+- `fieldset:has(:lang(fr)) + p`：`lang` 或 `contenteditable` 就設在有 `:has()` 的那個元素上時，它和底下的重算了，後面的 `p` 沒有（隨機測試，做位置時）。
+- 括號裡的 `+`、`:hover`、位置在被看過的元素上留了旗標，讓那些元素自己多重算：不會錯，只是慢。改成括號裡的都不留。
+- `:has(~ .a)` 找到之後又走回起點（量速度時看到，見「速度」的長清單）。
+- debug build 的檢查有一種誤報：shadow tree 的樣式表和它外面的元素一起改的時候，把該重算的當成漏掉的。
+
+### 沒有試的
+
+- macOS 和 Linux：改的都是和平台無關的程式（`css`、`dom`、`style`），每天的 CI 在 Linux 上跑。
+- 紐約時報：開它會出現機器人驗證，改完之後沒有再量。

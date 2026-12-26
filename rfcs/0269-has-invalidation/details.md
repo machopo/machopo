@@ -4,7 +4,7 @@
 
 ## 實測
 
-2026-12-26，Windows 11、i9-13900K，`4c24add1` 的 `perf` build，影片用 CPU 解。Chrome 是同一台上的 Chrome for Testing 152（`scripts/bench/common.py` 釘的那一版）。
+做之前量的（做完之後的在 `progress.md`）。2026-12-26，Windows 11、i9-13900K，`4c24add1` 的 `perf` build，影片用 CPU 解。Chrome 是同一台上的 Chrome for Testing 152（`scripts/bench/common.py` 釘的那一版）。
 
 ### 十個網站
 
@@ -51,7 +51,7 @@
 | 拿掉整個 host | 2.6 ms | 0 ms |
 
 - 一棵 shadow tree 的 `:has()` 只看它自己的樹，外面的文件不需要重算。
-- 拿掉之後還慢，是因為 `shadow_sheets.rs` 的 `features` 平常只加，清掉不用的 index 時（`prune`）才從頭算。
+- 拿掉之後還慢，是因為那時 `shadow_sheets.rs` 的 `features` 平常只加，清掉不用的 index 時（`prune`）才從頭算。
 
 ### YouTube 換畫質
 
@@ -59,7 +59,7 @@
 
 | | 舊的影片拿掉 | 新的開始播 |
 | --- | --- | --- |
-| 現在 | 660 ms | 777 ms |
+| 做之前 | 660 ms | 777 ms |
 | 在頁面上刪掉 50 條 `:has()` | 21 ms | 91 ms |
 | Chrome | 21 ms | 97 ms |
 
@@ -67,7 +67,7 @@
 
 | 過濾看什麼 | 62 次裡還要整份重算的 |
 | --- | --- |
-| 沒有過濾（現在） | 62 |
+| 沒有過濾（做之前） | 62 |
 | 有一個名稱（id、class、屬性、標籤）對到就算 | 24 |
 | compound 的名稱要全部對到 | 1 |
 
@@ -88,7 +88,7 @@
 | GitHub | 35 | 15 | 15 | 14 | 15 | 15 | 14 |
 | apple.com | 47 | 3 | 3 | 3 | 2 | 2 | 2 |
 
-- 第 1 段做完時，前三欄的每一批還是整份重算；第 2 段做完時，只剩後三欄，而且只重算找到的元素（GitHub 平均一批 3 到 4 個，其他 1 到 2 個）。
+- 只有過濾時，前三欄的每一批還是整份重算；加上往上找，只剩後三欄，而且只重算找到的元素（GitHub 平均一批 3 到 4 個，其他 1 到 2 個）。
 - C 比 B 幾乎沒有多省：多數有關的改動是加節點，加進來的真的符合，比得再準也擋不掉。
 - C 要多做的：`dom` 不依賴 `style`，改的當下沒有 matcher 可以用。要嘛像 Firefox 記住改之前的屬性值，重算時再比，拿掉的節點另外處理；要嘛讓 `dom` 每次改動都呼叫 `style`。B 只比名稱，可以當成一份資料交給 `dom`。
 - B 比較不容易漏：名稱不齊的 compound 一定不符合，改之前和之後都是。C 要是把改之前的樣子記錯，就會漏。
@@ -97,7 +97,7 @@
 
 ### 重新找一次要多久
 
-第 1 段做完的 `perf` build，量來決定要不要 bloom filter（README 的第 4 條）。那時第 2 段還沒有做，所以是估計：對每個外面的 selector 對得上的元素，用 `element.matches()` 量它的每一條 `:has()`。「一次改動」是挑一個元素，把它上面所有這樣的元素的時間加起來，也就是第 2 段要重新比對的；每個元素都算過，取中位數和最大的。不含比對之後重算 style 的時間，也不含包在 `:is()`、`:where()`、`:not()` 裡的（四個網站查過，沒有掛在 `<body>` 或 `<html>` 上的）。
+第 1 段做完的 `perf` build，量來決定要不要 bloom filter（README 的第 4 條）。那時還沒有往上找，所以是估計：對每個外面的 selector 對得上的元素，用 `element.matches()` 量它的每一條 `:has()`。「一次改動」是挑一個元素，把它上面所有這樣的元素的時間加起來，也就是第 2 段要重新比對的；每個元素都算過，取中位數和最大的。不含比對之後重算 style 的時間，也不含包在 `:is()`、`:where()`、`:not()` 裡的（四個網站查過，沒有掛在 `<body>` 或 `<html>` 上的）。
 
 | | 一次改動，中位數 | 最多 | 最大的那個元素 |
 | --- | --- | --- | --- |
@@ -114,7 +114,7 @@
 
 自己做的頁面，22,002 個元素，`<body>` 上掛 N 條，切換一個 class 讓第一條的結果改變，中位數：
 
-| `<body>` 上的 `:has()` | 現在（整份重算） | 第 2 段估計（只算重新找） | Chrome |
+| `<body>` 上的 `:has()` | 整份重算 | 往上找的估計（只算重新找） | Chrome |
 | --- | --- | --- | --- |
 | 1 條 | 15.7 ms | 0.3 ms | 0.2 ms |
 | 10 條，其他的名稱都不存在 | 17.1 ms | 2.5 ms | 0.2 ms |
@@ -128,7 +128,7 @@
 | 1,000 | 6.8 ms | 12 ms | 6.3 ms | 3.1 ms |
 | 5,000 | 159 ms | 278 ms | 134 ms | 50 ms |
 
-我們的一次改動比第一次算還慢，是因為找到之後又從找到的那個走回起點，等於走兩趟。第 2 段改掉了，那一段實際量到的在 `progress.md` 的「速度」。
+一次改動比第一次算還慢，是因為找到之後又從找到的那個走回起點，等於走兩趟。後來改掉了，做完量到的在 `progress.md` 的「速度」。
 
 ### YouTube 載入
 
@@ -176,7 +176,7 @@
 
 ### B. 過濾再往上找
 
-- 優點：有關的改動也只重算有 `:has()` 的元素。旗標已經在記，重算後代和兄弟用現有的 set。
+- 優點：有關的改動也只重算有 `:has()` 的元素。旗標本來就在記，重算後代和兄弟用現有的 set。
 - 缺點：漏的機會多幾種（README 的「容易漏的地方」）。同一塊裡有別條 `:has()` 的元素會跟著重算。
 
 ### C. 精確到每一條
@@ -192,15 +192,15 @@
 | | 改的當下 | 等到重算時 |
 | --- | --- | --- |
 | 誰這樣做 | Chromium | Firefox（屬性和狀態；節點進出還是當下） |
-| 屬性、class、狀態 | `attribute_changed` 手上有舊值和新值，現在就已經在查 `StyleNames` | 看 `AttributeChanges` 記的名稱 |
+| 屬性、class、狀態 | `attribute_changed` 手上有舊值和新值，本來就在查 `StyleNames` | 看 `AttributeChanges` 記的名稱 |
 | 節點加進來 | `inserted_connected` 本來就會走過整棵子樹 | 重算時走新的子樹 |
 | 節點拿掉 | `removed_connected` 本來就會走過整棵子樹 | 做不到，節點已經不在，還是要當下看 |
 | 同一個元素在重算之前改了好幾次 | 每次都判斷 | 只判斷一次 |
-| 已經要整棵重算的元素 | 照樣判斷，放在提早結束之前 | 現在不記它改了什麼，要改成也記 |
+| 已經要整棵重算的元素 | 照樣判斷，放在提早結束之前 | 本來不記它改了什麼，要改成也記 |
 
 等到重算時會漏的例子：一個元素先拿掉 `on`，再從卡片甲搬到卡片乙。搬走時它已經沒有 `on`，看起來和 `:has(.on)` 無關；重算時從它往上找，找到的是乙。甲就沒有更新。要補的話，拿掉節點時還要翻它之前記下的改動。改的當下判斷時，拿掉 `on` 的那一刻它還在甲裡。
 
-改的當下判斷，重複的成本有兩個東西擋著：過濾先擋掉大部分；第 1 段只要有一次有關，這份文件就已經要整份重算，之後的改動不用再看。
+改的當下判斷，重複的成本有兩個東西擋著：過濾先擋掉大部分；沒有被 `:has()` 看過的地方，看一眼旗標就停。
 
 ## 三家的原始碼
 
@@ -244,19 +244,23 @@ Stylo 的 `style/invalidation/element/relative_selector.rs`。
 - 不在 subject 位置時，會先找最外面的有關元素，再走它底下；有幾種寫法退回走整份文件。
 - 也有 bloom filter（`style/HasSelectorFilter.cpp`），另外記了 `:hover`。什麼時候建沒有直接讀到。
 
-## 要改的地方
+## 改了哪些地方
 
-| 哪裡 | 現在 | 改成 |
+| 哪裡 | 之前 | 之後 |
 | --- | --- | --- |
-| `style` 的 `rule_index.rs`：`add_names`、`Features` | `:has()` 設 `everything`、`has` | 收進括號裡的名稱；另外一份 `:has()` 的 compound |
-| `style` 的 `lib.rs`：`recalc_style` | `force \|= has_has_selector` | 第 1 段：有關的改動才設；第 2 段：不設 |
-| `style` 的 `shadow_sheets.rs`：`features` | 只加，`prune` 才重算 | 樣式表進出時重算 |
+| `dom` 的 `has_arguments.rs`（新的） | | 括號裡的 compound（`HasArguments`、`HasCompound`、`HasAround`），改的當下的過濾，照旗標往上找（`Cx::mark_anchors`） |
+| `style` 的 `has_arguments.rs`（新的） | | 從 selector 收那些 compound |
+| `style` 的 `rule_index.rs`：`add_names`、`Features` | `:has()` 設 `everything`、`has` | 括號裡的另外收（`has`、`host_has`），不混進一般的名稱 |
+| `style` 的 `lib.rs`：`recalc_style` | `force \|= has_has_selector` | 不設 |
+| `style` 的 `shadow_sheets.rs`：`features` | 只加，`prune` 才重算 | 有 index 拿掉或換掉時從頭收 |
 | `dom` 的 `style.rs`：`attribute_changed`、`state_changed`、`data_changed`、`inserted_connected`、`removed_connected` | 記改了什麼 | 加上過濾和往上找；抄旗標 |
-| `dom::AttributeChanges` | 狀態的 bit | 多一個「`:has()` 的結果可能變了」 |
+| `dom::AttributeChanges` | 狀態的 bit | 多一個「`:has()` 的結果可能變了」（`HAS`） |
 | `style` 的 `invalidation.rs`：`AncestorFeatures`、`SiblingInvalidations` | 把括號裡的名稱當成祖先的 | `:has()` 當成一種狀態；括號裡的不算 |
+| 同一個檔案的 `PlaceInvalidations`（新的） | 位置變了，底下不重算；有 `.a + .b .c` 這種規則時整棵重算 | 位置變了的元素用自己的名稱查，底下照查到的找 |
 | `style` 的 `matcher.rs`：`match_has` | 記旗標 | 有 `:has()` 的元素記「看過 `HAS` 這個狀態」，不然 `state_dependencies` 會把它濾掉；括號裡比對時，不在被看過的元素上留狀態和位置的旗標 |
+| `style` 的 `rule_set_invalidation.rs` | 只查現在的規則 | 這次更新裡拿掉的規則的 invalidation set 也查（`gone`） |
 | `dom` 的 `form_state.rs`、`validity.rs` | 看 `everything` | 只看狀態 |
-| debug build 的檢查 | 有 `:has()` 時沒有東西可查 | 沒重算的元素全部重新算一次來比 |
+| debug build 的檢查 | 有 `:has()` 時沒有東西可查 | 沒重算的元素全部重新算一次來比（`check_not_restyled`） |
 
 ## 參考資料
 
