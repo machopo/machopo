@@ -140,6 +140,26 @@ ANGLE 的 repo 替每一版 Chromium 開一條 `chromium/<號碼>` 的分支（c
 - **lavapipe**：ANGLE 自己不給它記號（`vk_renderer.cpp` 的 `!isLavapipe`），改成畫完在 CPU 上等，它唯一的一種排法是對的。別的驅動沒有這個記號時也走這條退路，所以 CI 測得到退路，測不到有記號的那條。
 - 沒有試：在 GPU process 的 sandbox 裡；macOS；Windows。
 
+## 現在的 context
+
+三家怎麼保證指令送到對的 context（2026-12-27，各自的 `main`）：
+
+- **Chromium**：處理一批指令之前切換一次（`CommandBufferStub::PerformWork` 裡的 `MakeCurrent`），之後這一批都不再檢查。
+- **Firefox**：每個函式都經過 `BEFORE_GL_CALL`，先比 thread-local 裡記的是不是自己（`GLContext::MakeCurrent`）。
+- **WebKit**：每個函式開頭呼叫 `makeContextCurrent()`，先比 `currentContext == this`。
+
+這台上量的（Radeon 890M，ANGLE 的 Vulkan 後端，release，各 15 次的中位數，跑兩次）：
+
+| | 時間 |
+| --- | --- |
+| `glUniform4f` | 10.5、14.8 ns |
+| 自己先比 thread-local，再 `glUniform4f` | 11.3、15.2 ns |
+| 每次都 `eglMakeCurrent`（同一個），再 `glUniform4f` | 105、106 ns |
+| `glUniform4f` 加 `glDrawArrays`，同一個 context | 191、234 ns |
+| 同上，每次換一個 context | 9.4、12.3 µs |
+
+所以檢查不貴，真的換才貴：換一次相當於幾十次小的繪圖。
+
 ## 什麼時候打開 ANGLE
 
 - **macOS**：GPU process 一開始就在 sandbox 裡，打開驅動要的東西都在它准許的清單上，所以第一次有網頁用 WebGL 時才開，沒用到的人不付代價【推論，要在 Mac 上確認 ANGLE 要的也在清單上】。
