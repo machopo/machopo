@@ -17,6 +17,8 @@
 
 **誰檢查參數**：WebKit 建 context 時打開 `EGL_CONTEXT_WEBGL_COMPATIBILITY_ANGLE` 和 `EGL_ROBUST_RESOURCE_INITIALIZATION_ANGLE`（`GraphicsContextGLANGLE.cpp`）；Chromium 的 passthrough decoder 建 context 時要求 `GL_ANGLE_webgl_compatibility`，沒有就失敗（`gles2_cmd_decoder_passthrough.cc`）。
 
+**WebGL 模式不夠，還要關掉 client array**：`EGL_CONTEXT_CLIENT_ARRAYS_ENABLED_ANGLE` 預設是開的，這時 `glVertexAttribPointer` 收得下程式自己的指標，WebGL 模式到畫的時候才拒絕（`validationES2.h`、`validationES.cpp`）。關掉之後，設的時候就拒絕。`gl_angle` 建 context 時要關，它的測試要用對齊的位址：沒對齊的會被另一條規則擋下，看起來像是擋對了。
+
 ## Linux 的後端：Vulkan 或系統的 GL
 
 | | Vulkan | 系統的 GL |
@@ -54,7 +56,7 @@ ANGLE 沒有發佈編好的檔案，官方只支援用 GN 和 Chromium 的一套
 - **編 681 步，約 45 秒**（24 條 thread；CPU 時間約 13 分鐘，4 核的 runner 估約 4 分鐘【推論】）。
 - **大小**：`libGLESv2.so` 5.8 MB、`libEGL.so` 0.3 MB（strip 之後），前者壓縮後 2.2 MB。只需要系統的 libc、libm、libgcc；Vulkan 的 loader 執行時才載入。這台編出來的要 glibc 2.43，CI 要在舊的 Ubuntu 上編。
 - **畫出來是對的**：下面「實測」的 dmabuf 測試 8 種都過。
-- 沒有試：macOS、Windows。靜態函式庫在下面「和 V8 撞名」。
+- 靜態函式庫在下面「和 V8 撞名」。
 
 **fork 的腳本**（`machopo/build.py`，2026-12-26 在 `chromium/8195` 的 `afee95e898` 上寫的）和「試編 A」不同的地方：
 
@@ -64,6 +66,17 @@ ANGLE 沒有發佈編好的檔案，官方只支援用 GN 和 Chromium 的一套
 - **留下不改名的只有標頭檔宣告的那 819 個**：EGL、OpenGL ES 3.2 和它們的擴充。OpenGL ES 1 的 WebGL 用不到，也加前綴。
 - **授權**：從每個 `.o` 編譯時讀的檔案找出用到了哪些專案，把它們的授權合成一份；找不到授權就停。
 
+三個平台都編得出來，畫得對（fork 的 CI，2026-12-27）：
+
+| | 函式庫，壓縮後 | CI 上從頭到尾 | 畫圖用的 |
+| --- | --- | --- | --- |
+| Linux | 24 MB，6.1 MB | 5 到 7 分鐘 | lavapipe |
+| macOS | 14 MB，4.1 MB | 約 6 分鐘 | runner 的虛擬 GPU |
+| Windows | 35 MB，8.0 MB | 約 14 分鐘 | WARP |
+
+- **Windows 要 Chromium 指定的那一版 SDK**（10.0.28000），runner 沒有：workflow 下載微軟的安裝程式，核對雜湊再裝。Chromium 換版本時 workflow 會停下來。
+- **GitHub 的 macOS runner 常常排不到**：等 15 分鐘就取消，重跑就好。
+
 ## 和 V8 撞名
 
 `librusty_v8` 的靜態函式庫裡有約 4,000 個 `absl::` 和約 20,000 個 `std::__Cr::` 的符號（`nm -C --defined-only`，數的是有這些名字的行）。ANGLE 用 GN 編的是同樣的名字，版本不一定一樣。直接連結在一起，同名的實體函式會讓連結失敗；同名的 inline 函式和 template，linker 會不說一聲就挑其中一份，另一邊的程式就用到大小不對的型別【推論】。
@@ -71,10 +84,15 @@ ANGLE 沒有發佈編好的檔案，官方只支援用 GN 和 Chromium 的一套
 **在這台上試過的**（2026-12-26，Linux，「試編 A」的同一份，加上 `use_thin_lto = false`，否則物件檔是 LLVM 的中間格式）：
 
 - **只換 namespace 不夠**：libc++ 的改成 `__Mg`、abseil 的改成 `mangle` 之後，還有 620 個和 V8 同名（`operator new`、`std::runtime_error`、`__cxxabiv1`、zlib 的 `Cr_z_*`、llvm-libc），連結失敗。
-- **把 `egl*`、`gl*` 以外的名字全部加前綴**（`llvm-objcopy --redefine-syms`，22,202 個，0.1 秒）：和 V8 同名的剩 0 個。`llvm-objcopy` 對 Windows 和 macOS 的物件檔也做得到（用一小段 C++ 試過，還沒有用整個 ANGLE 試）。
+- **把 `egl*`、`gl*` 以外的名字全部加前綴**（`llvm-objcopy --redefine-syms`，22,202 個，0.1 秒）：和 V8 同名的剩 0 個。`llvm-objcopy` 對 Windows 和 macOS 的物件檔也做得到（先用一小段 C++ 試過；整個 ANGLE 的在下面）。
 - **連結進同一支 Rust 程式，兩邊都跑對**：V8 跑 JavaScript 三次（配置物件、`Intl`、正規表示式），ANGLE 在另一條 thread 和主 thread 各畫一次、讀回來的像素對。
 - **靜態連結的代價**：執行檔 +6.1 MB；沒有用到 ANGLE 的 process 每個多 0.33 MiB 改過的記憶體（連結時要填位址的表）。
 - `angle_use_custom_libvulkan` 要關掉：預設只在自己旁邊找 `libvulkan`，關掉才用系統的。
+
+**三個平台上用整個 ANGLE 試的**（2026-12-27，fork 的 CI 編的，和 machopo 現在的 V8 的 release 比名字）：改名之後，三個平台和 V8 同名的都是 0 個。兩個平台各有一件特別的事：
+
+- **Windows：目的檔裡有給連結器的指示（`.drectve`），用文字寫著名字，`objcopy` 改不到**。clang 24 在用到 `delete[]` 的目的檔裡都要求連結器帶上 `?__empty_global_delete@@YAXPEAX_K@Z`，改了名連結就失敗。這種名字留著不改；它標著「重複時留任何一份」，V8 之後也有的話不衝突。腳本把這樣的名字列出來（兩個），指示裡出現別的就停。
+- **macOS：C++ 最底層的那一套（`__cxa_*`、例外的型別）不在函式庫裡**，Chromium 在那裡用系統的 `libc++abi`（要和系統的 framework 共用同一份狀態）。和 V8 連結在一起時，用到的會是 V8 帶的那一份。這一層的介面是固定的（系統的那份本來就比 ANGLE 用的舊），所以用哪一份都可以。
 
 **別人怎麼做**：
 
