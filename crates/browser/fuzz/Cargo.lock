@@ -1627,6 +1627,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gl_angle"
+version = "0.0.1"
+dependencies = [
+ "prebuilt",
+]
+
+[[package]]
 name = "gl_generator"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5270,6 +5277,7 @@ dependencies = [
  "bytes",
  "crossbeam-channel",
  "gfx",
+ "gl_angle",
  "ipc",
  "media_base",
  "media_ffmpeg",

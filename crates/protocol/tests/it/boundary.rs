@@ -266,6 +266,7 @@ fn what_viz_tells_the_client_and_the_browser_round_trips() {
             protocol::viz::FrameSinkBadMessage::VideoDecoder,
         ),
         VizHostMsg::DecodesVideos(true),
+        VizHostMsg::OpensWebGl(true),
         VizHostMsg::CopyOutputResult(
             CopyOutputRequestId(7),
             CopyOutputResult::new(gfx::Size::new(2, 1), vec![1, 2, 3, 4, 5, 6, 7, 8]),

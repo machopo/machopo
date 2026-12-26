@@ -47,7 +47,9 @@ pub mod trace;
 pub mod url_fixup;
 pub mod windowless;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
+use protocol::gpu_channel::{GpuPreferences, WebGlDrivers};
 
 /// The renderer's script engines (its `ScriptEngineFactory`): V8, and
 /// wasmtime for a document that declares its scripts wasm; V8 for a
@@ -160,16 +162,33 @@ fn picture_decoders() -> Option<Box<dyn viz::PictureDecoderFactory>> {
 /// Only the CPU decodes videos, as Chromium's switch.
 pub const DISABLE_ACCELERATED_VIDEO_DECODE_SWITCH: &str = "--disable-accelerated-video-decode";
 
-/// Whether GPUs may decode videos ([`accelerate_video_decode`]).
-static GPUS_DECODE_VIDEOS: AtomicBool = AtomicBool::new(false);
+/// By what WebGL is drawn, [`parse_webgl`]'s to read.
+pub const WEBGL_SWITCH: &str = "--webgl";
 
-/// The GPU processes that are started from now on may have their GPU decode
-/// videos: said by machopo, unless it is run with
-/// [`DISABLE_ACCELERATED_VIDEO_DECODE_SWITCH`]. A browser in a test's process
-/// doesn't: tests play many videos at once, and what a driver makes of that may
+/// The drivers that `value`, [`WEBGL_SWITCH`]'s, says may draw WebGL.
+pub fn parse_webgl(value: &str) -> Result<WebGlDrivers, String> {
+    match value {
+        "off" => Ok(WebGlDrivers::Off),
+        "gpu" => Ok(WebGlDrivers::Gpu),
+        "any" => Ok(WebGlDrivers::Any),
+        other => Err(format!(
+            "{WEBGL_SWITCH} wants off, gpu or any, not {other:?}"
+        )),
+    }
+}
+
+/// What the GPU processes are told ([`set_gpu_preferences`]).
+static GPU_PREFERENCES: Mutex<GpuPreferences> = Mutex::new(GpuPreferences {
+    decodes_videos: false,
+    webgl: WebGlDrivers::Off,
+});
+
+/// What drivers may do in the GPU processes that are started from now on: said by
+/// machopo, as its switches say. A browser in a test's process has them do nothing but
+/// draw it: tests play many videos at once, and what a driver makes of that may
 /// take the computer's other programs down with it.
-pub fn accelerate_video_decode() {
-    GPUS_DECODE_VIDEOS.store(true, Ordering::Relaxed);
+pub fn set_gpu_preferences(preferences: GpuPreferences) {
+    *GPU_PREFERENCES.lock().unwrap_or_else(|e| e.into_inner()) = preferences;
 }
 
 /// Viz as a GPU process of its own, `executable` started again as one
@@ -179,9 +198,8 @@ pub fn accelerate_video_decode() {
 /// buffers it draws the window into shown by `presentation` where the
 /// browser shows them. It is started in its sandbox, or enters it (unless
 /// the browser was told `--no-sandbox`), has the watchdog the browser's
-/// switches say, may decode videos on its GPU if [they
-/// may](accelerate_video_decode), and has only the listed part of the
-/// browser's environment.
+/// switches say, has drivers do what [they may](set_gpu_preferences), and
+/// has only the listed part of the browser's environment.
 /// Once none can run, Viz is what `fall_back` makes, if there is one.
 pub fn gpu_process_launcher(
     executable: std::path::PathBuf,
@@ -221,7 +239,7 @@ pub fn gpu_process_launcher(
         vsync,
         fall_back,
         presentation,
-        decodes_videos: GPUS_DECODE_VIDEOS.load(Ordering::Relaxed),
+        preferences: *GPU_PREFERENCES.lock().unwrap_or_else(|e| e.into_inner()),
     }
 }
 
@@ -337,18 +355,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_gpu_processes_may_decode_videos_once_that_is_said() {
-        let may_decode = || {
+    fn the_gpu_processes_have_drivers_do_nothing_till_that_is_said() {
+        let told = || {
             let output = protocol::gpu_channel::GpuOutput::Offscreen(gfx::Size::new(1, 1));
             match gpu_process_launcher("machopo".into(), output, None, None, None) {
-                browser::GpuLauncher::Process { decodes_videos, .. } => decodes_videos,
+                browser::GpuLauncher::Process { preferences, .. } => preferences,
                 _ => panic!("a GPU process's"),
             }
         };
-        assert!(!may_decode());
-        accelerate_video_decode();
-        assert!(may_decode());
+        assert_eq!(told(), GpuPreferences::default());
+        let both = GpuPreferences {
+            decodes_videos: true,
+            webgl: WebGlDrivers::Gpu,
+        };
+        set_gpu_preferences(both);
+        assert_eq!(told(), both);
         // For the other tests in this process.
-        GPUS_DECODE_VIDEOS.store(false, Ordering::Relaxed);
+        set_gpu_preferences(GpuPreferences::default());
     }
 }

@@ -453,8 +453,8 @@ impl TexturePool {
 #[cfg(target_os = "linux")]
 use viz_platform::linux::request_device_exporting_sync_files;
 
-/// Only a Wayland window drawn in a GPU process needs a sync_file of a
-/// submission's end, and only Linux has one.
+/// Only Linux has a sync_file of a submission's end: what a Wayland window drawn in a GPU
+/// process needs, and what another driver's pictures come with.
 #[cfg(not(target_os = "linux"))]
 fn request_device_exporting_sync_files(
     _: &wgpu::Adapter,
@@ -667,11 +667,16 @@ impl GpuContext {
             required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
             ..Default::default()
         };
-        let (device, queue) = if needs.exports_sync_files {
-            request_device_exporting_sync_files(&adapter, &descriptor)?
-        } else {
-            pollster::block_on(adapter.request_device(&descriptor))
-                .map_err(|e| format!("request_device failed: {e}"))?
+        // Another driver's pictures need it to, if there are any: no window does without
+        // it if it can.
+        let (device, queue) = match request_device_exporting_sync_files(&adapter, &descriptor) {
+            Ok(made) => made,
+            Err(err) if needs.exports_sync_files => return Err(err),
+            Err(err) => {
+                tracing::debug!(%err, "viz: the device exports no sync_file");
+                pollster::block_on(adapter.request_device(&descriptor))
+                    .map_err(|e| format!("request_device failed: {e}"))?
+            }
         };
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {

@@ -42,6 +42,8 @@ use serde::Serialize;
 use crate::gpu_watchdog::{GpuWatchdog, Watchdog, WatchedThread};
 use crate::thread::{FrameSinkManagerClient, VizThreadsWatched};
 use crate::video_decoders::{ClientVideoDecoders, PastRoom, PictureDecoderFactory, VideoDecoders};
+#[cfg(target_os = "linux")]
+use crate::webgl::WebGl;
 use crate::{GpuSharedImages, SoftwareVSyncSource, VSyncSource, VSyncTick, WgpuRenderer};
 
 /// How many of the browser's display's ticks wait for Viz: as many as the
@@ -173,7 +175,7 @@ impl<P: Platform> Handler<P> for GpuChannel<P> {
                 }
                 let init = self.init.as_ref().ok_or(BadMessage::Rejected)?;
                 let first = message.decode::<GpuInit>()?;
-                if !first.decodes_videos {
+                if !first.preferences.decodes_videos {
                     tracing::debug!("no videos are decoded here, as the browser says");
                     self.video_decoders = None;
                 }
@@ -880,6 +882,25 @@ pub fn run_gpu_process(
         },
     );
     let before_device = around_device(sandbox, renderer_channels);
+    let watched = || match watchdog {
+        Watchdog::On { .. } => WatchedThread::watched(),
+        Watchdog::Off => WatchedThread::default(),
+    };
+    // It is here till the process ends, and ANGLE with it.
+    #[cfg(target_os = "linux")]
+    let (webgl, webgl_watched) = {
+        let to_browser = link.clone();
+        let webgl_watched = watched();
+        let webgl = WebGl::new(Arc::clone(&images), webgl_watched.clone(), move |opens| {
+            send_on(
+                &to_browser,
+                to_browser::HOST,
+                &VizHostMsg::OpensWebGl(opens),
+                "whether WebGL's driver is being opened after the channel",
+            );
+        });
+        (webgl, webgl_watched)
+    };
     // Chromium's `Chrome_ChildIOThread`.
     let Ok(io_thread) = std::thread::Builder::new()
         .name("Chrome_ChildIOThread".into())
@@ -890,18 +911,17 @@ pub fn run_gpu_process(
     tracing::info!("the GPU process has its channel");
     // From now, as Chromium's from `GpuInit::InitializeAndStartSandbox`
     // on: Viz's threads are watched from their start.
-    let watched = match watchdog {
-        Watchdog::On { .. } => VizThreadsWatched {
-            viz: WatchedThread::watched(),
-            gpu_main: WatchedThread::watched(),
-        },
-        Watchdog::Off => VizThreadsWatched::default(),
+    let watched = VizThreadsWatched {
+        viz: watched(),
+        gpu_main: watched(),
     };
     let watching = match watchdog {
         Watchdog::On { timeout } => {
             let threads = vec![
                 ("VizCompositorThread", watched.viz.clone()),
                 ("CrGpuMain", watched.gpu_main.clone()),
+                #[cfg(target_os = "linux")]
+                (crate::webgl::THREAD, webgl_watched),
             ];
             match GpuWatchdog::start(timeout, threads, move |thread| {
                 crate::gpu_watchdog::hung(thread, timeout)
@@ -924,10 +944,12 @@ pub fn run_gpu_process(
             output,
             surfaces,
             forwarded_vsync,
-            // The IO thread heeded it, too, before it read any renderer's channel.
-            decodes_videos,
+            // The IO thread heeded them, too, before it read any renderer's channel.
+            preferences,
         }) => {
-            let video_decoders = all_video_decoders.filter(|_| decodes_videos);
+            let video_decoders = all_video_decoders.filter(|_| preferences.decodes_videos);
+            #[cfg(target_os = "linux")]
+            let webgl = Arc::clone(&webgl);
             type Make = Box<dyn FnOnce() -> Result<WgpuRenderer, String> + Send>;
             let make_renderer = move |make: Make| {
                 let once_made = before_device();
@@ -935,6 +957,8 @@ pub fn run_gpu_process(
                 if let Some(video_decoders) = video_decoders {
                     video_decoders.open_driver();
                 }
+                #[cfg(target_os = "linux")]
+                webgl.open(preferences.webgl);
                 let made = MadeDevice {
                     no_gpu: renderer.found_no_gpu(),
                 };
@@ -1265,7 +1289,10 @@ mod tests {
             output: GpuOutput::Offscreen(gfx::Size::new(8, 8)),
             surfaces: None,
             forwarded_vsync: false,
-            decodes_videos,
+            preferences: gpu_channel::GpuPreferences {
+                decodes_videos,
+                ..Default::default()
+            },
         }
     }
 

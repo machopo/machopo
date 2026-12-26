@@ -6847,6 +6847,7 @@ dependencies = [
  "compositor_paint",
  "crossbeam-channel",
  "gfx",
+ "gl_angle",
  "ipc",
  "media_base",
  "media_ffmpeg",

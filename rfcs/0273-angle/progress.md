@@ -12,7 +12,7 @@
 | 2. crate | ✅ | 2026-12-27 |
 | 3a. `gl_angle`：畫進別人配的 dmabuf，給「畫好了」的記號，指定顯示卡 | ✅ | 2026-12-27 |
 | 3b. `viz_platform`：配兩邊都用的圖，Viz 等記號、還回去 | ✅ | 2026-12-27 |
-| 3c. WebGL 的 thread，GPU process 啟動時打開 ANGLE | | |
+| 3c. WebGL 的 thread，GPU process 啟動時打開 ANGLE | ✅ | 2026-12-27 |
 | 3d. Viz 不複製就畫，在 sandbox 裡 | | |
 | 3e. 啟動的代價，文件，整段的檢查 | | |
 | 4. macOS | | |
@@ -82,3 +82,17 @@
 - **弄壞程式**：22 個，抓到 17 個（第一輪漏了 10 個，補了測試）。其餘 5 個：
   - 換手的兩個方向弄反、紅藍對調：3d 真的畫進去時才看得到，那時再試一次。
   - semaphore 沒有說要匯出、沒有銷毀：RADV 不說也給匯出，沒有銷毀只是多佔一點記憶體，靠審查。
+
+### 3c（2026-12-27，Linux，Radeon 890M）
+
+- **只有 `--webgl` 時才打開**（`off`、`gpu`、`any`，預設 `off`）：第二份做完之前網頁用不到，先打開只是讓每個人多付約 30 ms 和 3 MiB（`details.md`）。第二份把預設改成 `gpu`。
+- **Viz 的 device 能匯出 sync_file 的就都匯出**，不再只有 Wayland 的視窗要：不然沒有視窗時（測試）和別的驅動共用不了圖。
+- **測試**：`viz` 在 RADV 和 lavapipe 上各 323 個過、8 個略過；`browser` 的單元測試 384 個、整合測試 502 個，`protocol`、`shell` 的單元測試和 `gpu_sandbox` 都過。
+  - ANGLE 在進 sandbox 之前打開，重開的 GPU process 也是（`browser` 的 `webgl_is_open_before_the_sandbox`）。
+  - 一整個 `machopo` 帶 `--webgl=any`：開得起來，還截得到畫面（`shell` 的 `webgl`）。
+- `test.py browser fuzz`：五支各 2 分鐘，沒有找到東西。
+- **弄壞程式**：33 個，抓到 31 個（第一輪漏了 5 個，補了 3 個的測試）。其餘 2 個：
+  - `off` 時不先離開：等價，後面看驅動時一樣不收，只差一行 log。
+  - 不先問 Viz 的 device 共用得了圖嗎：這台的兩個驅動都可以，靠審查。
+- WebGL 的 thread 卡住時 watchdog 會發現：要有東西卡住它才測得到，第二份再測。
+- **不穩定的測試，原因還沒找到**：`browser` 的 `audio_element::what_an_element_plays_is_heard_to_its_end` 失敗過一次，聽到 11,105 個 sample（下限 11,500，少約 8 ms），當時同時跑著 7 個 cargo。之後沒有重現：單獨 121 次、另外 48 個空轉的程式佔著 CPU 時 99 次、整套 4 次。這一步沒有動到聲音。

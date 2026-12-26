@@ -99,6 +99,14 @@ pub fn vaapi_driver_goes_wrong(name: &str) -> bool {
     name.starts_with(MESA) && mesa_version(name).is_none_or(|version| version < FIXED)
 }
 
+/// Whether `driver` is one that ANGLE draws WebGL well by, as far as is known: not one
+/// older than Vulkan 1.3, which are "rarely reliable enough", or that doesn't say which it
+/// is (Chromium's `ANGLEVulkanMeetsMinRequirements`).
+#[cfg(target_os = "linux")]
+pub fn draws_webgl(driver: &viz_platform::linux::VulkanDriver) -> bool {
+    driver.version >= (1, 3) && driver.id != 0
+}
+
 /// What the names of Mesa's VA-API drivers start with.
 const MESA: &str = "Mesa Gallium driver ";
 
@@ -135,6 +143,21 @@ mod tests {
         gpu.device = device;
         gpu.driver = driver.into();
         gpu
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn webgl_is_drawn_by_vulkan_1_3_that_says_whose_it_is() {
+        let draws = |version, id| {
+            draws_webgl(&viz_platform::linux::VulkanDriver {
+                version,
+                id,
+                device_uuid: [7; 16],
+            })
+        };
+        assert!(draws((1, 3), 3) && draws((1, 4), 3) && draws((2, 0), 3));
+        assert!(!draws((1, 2), 3) && !draws((1, 1), 3) && !draws((0, 9), 3));
+        assert!(!draws((1, 4), 0));
     }
 
     #[test]

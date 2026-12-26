@@ -1,6 +1,6 @@
 # gl_angle
 
-ANGLE 的 OpenGL ES，照 WebGL 的規則，包成 safe 的 API（Chromium 的 `//ui/gl` 給 `GLES2DecoderPassthroughImpl` 用的那一層）。它只在記憶體裡的圖上畫，不認得網頁、process 和螢幕，執行時不依賴別的 crate（`sanity.py deps` 檢查）。現在還沒有人用它：WebGL 還沒做。
+ANGLE 的 OpenGL ES，照 WebGL 的規則，包成 safe 的 API（Chromium 的 `//ui/gl` 給 `GLES2DecoderPassthroughImpl` 用的那一層）。它只在記憶體裡的圖上畫，不認得網頁、process 和螢幕，執行時不依賴別的 crate（`sanity.py deps` 檢查）。用它的是 `viz` 的 `WebGl`，GPU process 裡自己一條 thread；網頁上還沒有 WebGL。
 
 ANGLE 是 C++，所以這個 crate 可以寫 `unsafe`，論證在 `soundness.md`。
 

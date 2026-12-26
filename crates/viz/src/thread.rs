@@ -1242,7 +1242,8 @@ mod tests {
                     | VizHostMsg::GpuInfo(_)
                     | VizHostMsg::CaLayerParams(_)
                     | VizHostMsg::NeedsVSync(_)
-                    | VizHostMsg::DecodesVideos(_) => hearing.others.lock().unwrap().clone(),
+                    | VizHostMsg::DecodesVideos(_)
+                    | VizHostMsg::OpensWebGl(_) => hearing.others.lock().unwrap().clone(),
                 };
                 if let Some(listener) = listener {
                     listener(msg);

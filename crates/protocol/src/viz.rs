@@ -1764,6 +1764,9 @@ pub enum VizHostMsg {
     /// opens the driver, before it says what it draws with. If the
     /// process ends in between, that may be why.
     DecodesVideos(bool),
+    /// A GPU process is about to open the driver that WebGL is drawn by, or has: before
+    /// it says what it draws with. If the process ends in between, that may be why.
+    OpensWebGl(bool),
 }
 
 /// The number of a Core Animation context (macOS's `CAContextID`,

@@ -12,7 +12,7 @@
 | `CompositorMsg` | Browser/Viz -> Compositor | 5 | 2 | 1 |
 | `RendererHostMsg` | Renderer -> Browser | 101 | 67 | 18 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 8 | 4 | 0 |
-| `VizHostMsg` | Viz -> Browser | 10 | 4 | 0 |
+| `VizHostMsg` | Viz -> Browser | 11 | 4 | 0 |
 | `ToGpu` | Browser -> GPU process | 8 | 2 | 0 |
 | `FromBrowser` | Browser -> Renderer (Viz's way) | 3 | 1 | 0 |
 | `VideoDecoderMsg` | Renderer -> GPU process (video) | 7 | 3 | 0 |
@@ -273,6 +273,7 @@
 | `CaLayerParams` | `fixed` | — | — | — |
 | `NeedsVSync` | `fixed` | — | — | — |
 | `DecodesVideos` | `fixed` | — | — | — |
+| `OpensWebGl` | `fixed` | — | — | — |
 
 ## `ToGpu`（Browser -> GPU process）
 

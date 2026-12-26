@@ -382,6 +382,9 @@ pub fn viz_host_event(msg: VizHostMsg) -> Option<(Option<TabId>, ContentsEvent)>
         VizHostMsg::DecodesVideos(on) => {
             Some((None, ContentsEvent::Gpu(GpuHostEvent::DecodesVideos(on))))
         }
+        VizHostMsg::OpensWebGl(on) => {
+            Some((None, ContentsEvent::Gpu(GpuHostEvent::OpensWebGl(on))))
+        }
     }
 }
 
@@ -18116,6 +18119,10 @@ mod tests {
             assert!(matches!(
                 viz_host_event(VizHostMsg::DecodesVideos(on)),
                 Some((None, ContentsEvent::Gpu(GpuHostEvent::DecodesVideos(o)))) if o == on
+            ));
+            assert!(matches!(
+                viz_host_event(VizHostMsg::OpensWebGl(on)),
+                Some((None, ContentsEvent::Gpu(GpuHostEvent::OpensWebGl(o)))) if o == on
             ));
         }
         let browsers = FrameSinkId {

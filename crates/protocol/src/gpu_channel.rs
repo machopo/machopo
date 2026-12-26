@@ -121,10 +121,33 @@ pub struct GpuInit {
     /// browser has (macOS's display link is the window's view's).
     /// Otherwise Viz ticks itself, at 60 Hz.
     pub forwarded_vsync: bool,
+    pub preferences: GpuPreferences,
+}
+
+/// What a GPU process may have drivers do besides draw the browser's window
+/// (Chromium's `gpu::GpuPreferences`): nothing, unless the browser says so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, MaxWireLen)]
+pub struct GpuPreferences {
     /// Whether the renderers may have its GPU decode their videos
-    /// ([`crate::video_decoder`]; Chromium's `GpuPreferences`'
+    /// ([`crate::video_decoder`]; Chromium's
     /// `disable_accelerated_video_decode`, the other way round).
     pub decodes_videos: bool,
+    /// By what it may draw WebGL.
+    pub webgl: WebGlDrivers,
+}
+
+/// The drivers that WebGL may be drawn by, where they are good enough for it
+/// (Chromium's `--disable-webgl` and `--enable-unsafe-swiftshader`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize, MaxWireLen)]
+pub enum WebGlDrivers {
+    /// None: there is no WebGL.
+    #[default]
+    Off,
+    /// A GPU's.
+    Gpu,
+    /// Also one that draws on the CPU, as where there is no GPU: for tests, as it is
+    /// slow, and a page's shaders are compiled to machine code by it.
+    Any,
 }
 
 /// Browser -> GPU process ([`to_gpu::VSYNC`]): the browser's display

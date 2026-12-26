@@ -92,6 +92,8 @@ mod wasm_documents;
 mod web_animations;
 mod web_fonts;
 mod webdriver;
+#[cfg(target_os = "linux")]
+mod webgl;
 mod websocket;
 mod wheel;
 mod window_apis;

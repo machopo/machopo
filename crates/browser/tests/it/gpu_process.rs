@@ -16,7 +16,7 @@ use gfx::{Color, RectF, Size};
 use ipc::endpoint::{self, Handler, IoLoop, Received};
 use ipc::platform::Channel;
 use protocol::BoundedVec;
-use protocol::gpu_channel::{self, GpuInit, GpuOutput, to_browser, to_gpu};
+use protocol::gpu_channel::{self, GpuInit, GpuOutput, GpuPreferences, to_browser, to_gpu};
 use protocol::viz::{
     AggregatedHitTestRegion, ChildProcessId, CompositorFrame, CompositorFrameMetadata,
     CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, CompositorFrameSinkSender,
@@ -110,6 +110,23 @@ fn child() {
             let sandbox = viz::GpuSandbox::OnceDeviceMade(before);
             let decoders = Box::new(Opens(|| IS_OPEN.store(true, Ordering::SeqCst)));
             let exit = viz::run_gpu_process(channel, viz::Watchdog::Off, sandbox, Some(decoders));
+            std::process::exit(if exit == viz::GpuExit::Ended { 0 } else { 3 });
+        }
+        // Viz, whose sandbox says whether WebGL's thread is there, and can't be entered.
+        #[cfg(target_os = "linux")]
+        Some("viz that says whether WebGL is open") => {
+            let before = Box::new(|| -> viz::EnterSandbox {
+                Box::new(|_| {
+                    let mut names = std::fs::read_dir("/proc/self/task")
+                        .expect("this process's threads")
+                        .filter_map(|thread| {
+                            std::fs::read_to_string(thread.ok()?.path().join("comm")).ok()
+                        });
+                    Err(format!("open: {}", names.any(|name| name == "WebGL\n")))
+                })
+            });
+            let sandbox = viz::GpuSandbox::OnceDeviceMade(before);
+            let exit = viz::run_gpu_process(channel, viz::Watchdog::default(), sandbox, None);
             std::process::exit(if exit == viz::GpuExit::Ended { 0 } else { 3 });
         }
         // Viz, which the driver that decodes videos ends as it is opened.
@@ -220,7 +237,7 @@ impl Handler<Channel> for HearsWhetherItDecodes {
         if message.destination() == to_gpu::INIT {
             let init = message.decode::<GpuInit>()?;
             self.0
-                .send(init.decodes_videos)
+                .send(init.preferences.decodes_videos)
                 .expect("the process waits for it");
         }
         Ok(())
@@ -281,7 +298,10 @@ fn launching_ticked(
         vsync,
         fall_back: None,
         presentation: None,
-        decodes_videos: true,
+        preferences: GpuPreferences {
+            decodes_videos: true,
+            ..Default::default()
+        },
     }
 }
 
@@ -335,7 +355,10 @@ pub(crate) fn launched_falling_back_to(
             })
         })),
         presentation: None,
-        decodes_videos: true,
+        preferences: GpuPreferences {
+            decodes_videos: true,
+            ..Default::default()
+        },
     })
 }
 
@@ -1025,8 +1048,8 @@ fn a_gpu_process_is_told_whether_it_may_decode_videos() {
     assert!(!said(&from_viz));
 
     let mut launcher = launching("decodes", Size::new(1, 1), None);
-    if let GpuLauncher::Process { decodes_videos, .. } = &mut launcher {
-        *decodes_videos = false;
+    if let GpuLauncher::Process { preferences, .. } = &mut launcher {
+        preferences.decodes_videos = false;
     }
     let (_host, from_viz) = launched_by(launcher);
     assert!(!said(&from_viz));
@@ -1039,8 +1062,8 @@ fn a_driver_is_open_before_the_sandbox() {
     for may_decode in [true, false] {
         let role = "viz that says whether a driver is open";
         let mut launcher = launching(role, Size::new(1, 1), None);
-        if let GpuLauncher::Process { decodes_videos, .. } = &mut launcher {
-            *decodes_videos = may_decode;
+        if let GpuLauncher::Process { preferences, .. } = &mut launcher {
+            preferences.decodes_videos = may_decode;
         }
         let (_host, from_viz) = launched_by(launcher);
         let mut said = Vec::new();
@@ -1055,6 +1078,42 @@ fn a_driver_is_open_before_the_sandbox() {
         assert_eq!(failed, format!("open: {may_decode}"));
         let opening: &[bool] = if may_decode { &[true, false] } else { &[] };
         assert_eq!(said, opening);
+    }
+}
+
+/// WebGL's, too, and the browser hears of it: one that draws on the CPU only if any may.
+#[cfg(target_os = "linux")]
+#[test]
+fn webgl_is_open_before_the_sandbox() {
+    use protocol::gpu_channel::WebGlDrivers;
+
+    for drivers in [WebGlDrivers::Any, WebGlDrivers::Off] {
+        let role = "viz that says whether WebGL is open";
+        let mut launcher = launching(role, Size::new(1, 1), None);
+        if let GpuLauncher::Process { preferences, .. } = &mut launcher {
+            preferences.webgl = drivers;
+        }
+        let (mut host, from_viz) = launched_by(launcher);
+        // The one started after it does as it did.
+        for _ in 0..2 {
+            let mut said = Vec::new();
+            let failed = next(&from_viz, |msg| match msg {
+                VizHostMsg::GpuFailed(error) => Some(error.into_inner()),
+                VizHostMsg::OpensWebGl(on) => {
+                    said.push(on);
+                    None
+                }
+                _ => None,
+            });
+            let opens = drivers == WebGlDrivers::Any;
+            assert_eq!(failed, format!("open: {opens}"));
+            let opening: &[bool] = if opens { &[true, false] } else { &[] };
+            assert_eq!(said, opening);
+            let _ = host.on_event(GpuHostEvent::GpuInfo(Default::default()));
+            let outcome = host.on_event(GpuHostEvent::GpuFailed(failed));
+            assert_eq!(outcome, GpuHostOutcome::StartedAgain);
+        }
+        host.shutdown();
     }
 }
 

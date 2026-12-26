@@ -32,6 +32,7 @@ use std::process::ExitCode;
 
 use browser::{HostMappingRules, NetworkContextParams};
 use ipc::platform::InheritError;
+use protocol::gpu_channel::{GpuPreferences, WebGlDrivers};
 use shell::chrome::UiLayout;
 use shell::devtools_http_handler::{self, AllowedOrigins};
 use shell::theme::ColorMode;
@@ -61,7 +62,7 @@ usage: machopo [--ui-layout LAYOUT] [--ui-theme THEME] [--scale F] [--test-fonts
            [--disable-audio-output] [--autoplay-policy=POLICY]
            [--gpu-process | --in-process-gpu]
            [--gpu-watchdog-timeout-seconds N | --disable-gpu-watchdog]
-           [--disable-accelerated-video-decode]
+           [--disable-accelerated-video-decode] [--webgl off|gpu|any]
            [--remote-debugging-port PORT [--remote-allow-origins ORIGINS]]
            [URL|PATH]
        machopo --remote-debugging-pipe [--headless [--hang-timeout MS]
@@ -74,7 +75,7 @@ usage: machopo [--ui-layout LAYOUT] [--ui-theme THEME] [--scale F] [--test-fonts
            [--disable-audio-output] [--autoplay-policy=POLICY]
            [--gpu-process | --in-process-gpu]
            [--gpu-watchdog-timeout-seconds N | --disable-gpu-watchdog]
-           [--disable-accelerated-video-decode]
+           [--disable-accelerated-video-decode] [--webgl off|gpu|any]
            [--remote-debugging-port PORT [--remote-allow-origins ORIGINS]]
 
 Options that take a value take it as --name VALUE or --name=VALUE.";
@@ -152,6 +153,11 @@ Options:
                       The GPU process has its GPU decode no videos, as
                       Chromium's switch: the pages' own processes do, on
                       the CPU.
+  --webgl off|gpu|any
+                      On Linux, the GPU process opens, as it starts, the
+                      driver that WebGL is drawn by: not at all, which is
+                      the default as pages have no WebGL yet; a GPU's; or
+                      also one that draws on the CPU, for tests.
   --no-sandbox        A renderer process isn't put in the operating
                       system's sandbox, nor the GPU process, as
                       Chromium's switch: a page that takes over its
@@ -364,8 +370,9 @@ struct Args {
     no_sandbox: bool,
     /// `--gpu-watchdog-timeout-seconds` or `--disable-gpu-watchdog`.
     gpu_watchdog: viz::Watchdog,
-    /// `--disable-accelerated-video-decode`: only the CPU decodes videos.
-    disable_accelerated_video_decode: bool,
+    /// `--disable-accelerated-video-decode` and `--webgl`: what drivers may do besides
+    /// draw the window.
+    gpu_preferences: GpuPreferences,
     /// `--allow-third-party-modules`: a renderer process and the GPU
     /// process may load DLLs that Microsoft didn't sign.
     allow_third_party_modules: bool,
@@ -449,7 +456,10 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
     let mut in_process_gpu = false;
     let mut gpu_watchdog_timeout = None;
     let mut disable_gpu_watchdog = false;
-    let mut disable_accelerated_video_decode = false;
+    let mut gpu_preferences = GpuPreferences {
+        decodes_videos: true,
+        webgl: WebGlDrivers::Off,
+    };
     let mut allow_third_party_modules = false;
     let mut remote_debugging_port = None;
     let mut remote_allow_origins = None;
@@ -534,7 +544,10 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
             }
             shell::gpu_watchdog::DISABLE_SWITCH => disable_gpu_watchdog = true,
             shell::DISABLE_ACCELERATED_VIDEO_DECODE_SWITCH => {
-                disable_accelerated_video_decode = true;
+                gpu_preferences.decodes_videos = false;
+            }
+            shell::WEBGL_SWITCH => {
+                gpu_preferences.webgl = shell::parse_webgl(&value(shell::WEBGL_SWITCH)?)?;
             }
             "--no-sandbox" => no_sandbox = true,
             "--disable-audio-output" => disable_audio_output = true,
@@ -728,7 +741,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
         gpu_process,
         no_sandbox,
         gpu_watchdog,
-        disable_accelerated_video_decode,
+        gpu_preferences,
         allow_third_party_modules,
         remote_debugging,
         blocked_loopback_ports,
@@ -1111,9 +1124,7 @@ fn main() -> ExitCode {
         shell::renderer_sandbox::disable();
     }
     shell::gpu_watchdog::set(args.gpu_watchdog);
-    if !args.disable_accelerated_video_decode {
-        shell::accelerate_video_decode();
-    }
+    shell::set_gpu_preferences(args.gpu_preferences);
     if args.allow_third_party_modules {
         shell::renderer_sandbox::allow_third_party_modules();
     }
@@ -1580,10 +1591,29 @@ mod tests {
     #[test]
     fn a_gpu_may_decode_videos_unless_told_otherwise() {
         const SWITCH: &str = "--disable-accelerated-video-decode";
-        assert!(!run(&[]).disable_accelerated_video_decode);
-        assert!(run(&[SWITCH]).disable_accelerated_video_decode);
-        assert!(run(&["--remote-debugging-pipe", SWITCH]).disable_accelerated_video_decode);
+        assert!(run(&[]).gpu_preferences.decodes_videos);
+        assert!(!run(&[SWITCH]).gpu_preferences.decodes_videos);
+        let piped = run(&["--remote-debugging-pipe", SWITCH]);
+        assert!(!piped.gpu_preferences.decodes_videos);
         assert!(help().contains(SWITCH));
+    }
+
+    #[test]
+    fn webgl_has_no_driver_unless_told_otherwise() {
+        assert_eq!(run(&[]).gpu_preferences.webgl, WebGlDrivers::Off);
+        for (value, drivers) in [
+            ("off", WebGlDrivers::Off),
+            ("gpu", WebGlDrivers::Gpu),
+            ("any", WebGlDrivers::Any),
+        ] {
+            assert_eq!(run(&["--webgl", value]).gpu_preferences.webgl, drivers);
+            let piped = run(&["--remote-debugging-pipe", &format!("--webgl={value}")]);
+            assert_eq!(piped.gpu_preferences.webgl, drivers);
+            assert!(piped.gpu_preferences.decodes_videos);
+        }
+        assert!(parse(&["--webgl", "on"]).is_err());
+        assert!(parse(&["--webgl"]).is_err());
+        assert!(help().contains("--webgl off|gpu|any"));
     }
 
     /// Pages wait for the user to act on them before they play, as Chrome's do,
