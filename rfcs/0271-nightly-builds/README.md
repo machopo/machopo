@@ -1,8 +1,8 @@
 # RFC 0271：每天編好的 machopo 和下載頁
 
 - 開始日期：2026-12-26
-- 狀態：📝 草稿
-- 細節：`details.md`
+- 狀態：🚧 已排程：2026-12-26
+- 細節：`details.md`；進度和驗收：`progress.md`
 
 ## 摘要
 
@@ -81,18 +81,18 @@ prepare ──┬─ build macOS ───┐
 - 檔名不帶日期，`latest/download/` 的網址才會固定。
 - 每一份都有 `licenses/`：machopo 的、所有 crate 的、V8 和 FFmpeg 的授權全文，和一份寫明 commit、FFmpeg 的 tag 和怎麼換掉它重新編的說明。
 - 每個 Release 另外有 `SHA256SUMS`，和 machopo、`grempreg` 在那個 commit 的原始碼（下面的「授權」）。GitHub 自動附的原始碼是 `nightly-builds` 自己的，不算。
-- 打包和試跑寫在 `scripts/` 底下新的 `dist.py`，在本機也能跑，workflow 只是叫它。
+- 打包和試跑寫在 `scripts/dist.py`，在本機也能跑，workflow 只是叫它。
 
 為了打包，`machopo` 要多幾樣東西：`--version`、圖示、macOS 的 `Info.plist`，和 Windows 上從檔案總管打開時不要跳出 console 視窗（從終端機跑時照樣要印得出來）。
 
 ### 發佈前的試跑
 
-在編它的 runner 上，從下載檔解開來跑（不是 `target/` 裡的），用 `scripts/bench/common.py` 的 pipe headless 開：
+`python3 scripts/dist.py smoke <執行檔>`，在編它的 runner 上，跑從下載檔解開來的（不是 `target/` 裡的；第 1 段還沒有打包，先跑 `target/` 裡的）。用 `scripts/bench/common.py` 的 pipe headless 開，sandbox 和 GPU process 照預設：
 
-1. 一頁 JS：跑一段會進 JIT 的迴圈和一個小的 `WebAssembly` 模組，比對算出來的值。
-2. 一頁 wasm 腳本：和存好的截圖比（`--test-fonts`，三個平台才會用同樣的字型；真的一樣不一樣，第 1 段看）。
+1. 一頁 JS：跑一段會進 JIT 的迴圈和一個小的 `WebAssembly` 模組，比對算出來的值；頁面只有一個底色，看截圖真的是那個顏色。
+2. 一頁 wasm 腳本：用 `DOM.getDocument` 看它加的文字在不在文件裡。原本打算和存好的截圖比，但是三個平台畫出來的字不保證一樣；wasm 文件沒有 `Runtime`，而 `DOM` 讀得到。
 3. `canPlayType()` 對 H.264 和 AAC 說不行，對 VP9 和 Opus 說可以：發佈的真的是關掉的那一種。
-4. 全程沒有 `Target.targetCrashed`，GPU process 沒有重開。
+4. 全程沒有 `Target.targetCrashed`，GPU process 沒有重開，`machopo` 自己正常結束。
 
 **不能只看有沒有截到圖**：renderer 當掉時，截圖照樣成功，拍到的是「This page crashed」（實測遇到的，`details.md` 的「hardened runtime」）。
 
@@ -124,7 +124,7 @@ prepare ──┬─ build macOS ───┐
 
 ### 分階段
 
-1. **三個平台編得出來**：workflow 只編和試跑，不打包、不發佈；量時間、記憶體和大小。macOS 和 Windows 從來沒有在 CI 上編過 machopo，macOS 的 runner 只有 7 GB 記憶體，ThinLTO 可能不夠。這一段的結果可能改變後面的設計。
+1. **三個平台編得出來**：workflow 只編和試跑，不打包、不發佈；用現有的 `perf`；量時間、記憶體和大小。macOS 和 Windows 從來沒有在 CI 上編過 machopo，macOS 的 runner 只有 7 GB 記憶體，ThinLTO 可能不夠。這一段的結果可能改變後面的設計。
 2. **打包**：`proprietary_codecs` 和 `grempreg` 多編的那一份、`dist` profile、`--version`、圖示、`.app`、Windows 的 console、`licenses/`、`dist.py`。
 3. **發佈和下載頁**：`nightly-builds`、寫入的權限、第一個 Release、machopo.org 的頁面、打開排程。
 4. **簽章**：macOS 的 Developer ID 和 notarization；Windows 的看那時的情況。

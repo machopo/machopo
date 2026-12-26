@@ -1,7 +1,7 @@
 # What every job does before it builds machopo: the system libraries the
 # build needs, the pinned toolchain, ../third_party at the commits machopo
-# pins, and the build cache. Only for the Linux runners for now (the
-# packages are Ubuntu's).
+# pins, and the build cache. The system libraries are Ubuntu's packages;
+# macOS's and Windows' runners have what the build needs.
 name: Set up machopo's build
 description: System libraries, toolchain, ../third_party and the cargo cache for one job
 
@@ -20,7 +20,7 @@ inputs:
   gpu:
     description: >-
       Install Mesa's lavapipe too, the CPU adapter wgpu draws with on a
-      runner (which has no GPU)
+      Linux runner (which has no GPU)
     default: "false"
   third-party:
     description: >-
@@ -36,6 +36,7 @@ runs:
     # Skia), whose build script every job runs, clippy's too; ALSA's for
     # `alsa-sys` (`audio`), the same.
     - name: Install system libraries
+      if: runner.os == 'Linux'
       shell: bash
       env:
         GPU: ${{ inputs.gpu }}

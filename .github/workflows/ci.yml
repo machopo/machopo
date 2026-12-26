@@ -1,7 +1,8 @@
 # Every push and pull request, and once a day (a new version of a
 # dependency can break what no commit changed): the lints, the repository's
 # checks and `cargo test --workspace`. The suites too slow for every push are
-# in nightly.yml.
+# in nightly.yml, and machopo is built on macOS and Windows in
+# nightly-release.yml.
 #
 # On GitHub's standard runners (4 CPUs, no GPU), pinned to one Ubuntu
 # release rather than `ubuntu-latest`: WPT's and the reftests' results
@@ -58,6 +59,7 @@ jobs:
       - run: python3 scripts/sanity_boundary_test.py
       - run: python3 scripts/ci_patches_test.py
       - run: python3 scripts/ci_ffmpeg_test.py
+      - run: python3 scripts/dist_test.py
       - run: python3 scripts/mutate_test.py
 
   test:
