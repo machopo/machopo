@@ -114,6 +114,16 @@ pub(crate) fn ffmpeg_codec(codec: VideoCodec) -> media_ffmpeg::VideoCodec {
     }
 }
 
+/// `error`, which a packet came to with a decoder of FFmpeg's, as whoever may make
+/// another decoder for it knows it.
+#[cfg(any(windows, target_os = "linux", test))]
+pub(crate) fn why_not_sent(error: media_ffmpeg::Error) -> CantDecode {
+    match error {
+        media_ffmpeg::Error::SizeChanged => SizeChanged.into(),
+        _ => error.into(),
+    }
+}
+
 /// `time` for what gives the pictures back with a number: its microseconds, or
 /// less than none.
 pub(crate) fn timestamp_of(time: Option<Duration>) -> i64 {

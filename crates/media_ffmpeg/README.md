@@ -31,16 +31,26 @@ decoder.finish(); // 之後 receive 到 None：解碼器還留著的
 - 畫面和聲音可以留著、交給別的 thread，解碼器先關掉也沒關係。留著的畫面是解碼器的記憶體，多留一張就多配置一張。
 - **解碼器關掉、畫面都放掉之後，記憶體還給系統**。Linux 的 glibc 平常會自己留著大部分，所以開影像的解碼器時改它的設定（`src/memory.rs`）：整個 process 裡用 `malloc` 的，128 KiB 以上的都直接向系統要。
 
-### 顯示卡解（Windows）
+### 顯示卡解（Windows、Linux）
 
-`D3d12VideoDecoder` 的用法一樣（`send` 一次、`receive` 到 `None`、`finish`），解析照舊是 FFmpeg，像素由顯示卡的驅動解（Direct3D 12），在 GPU process 裡用。不一樣的：
+`D3d12VideoDecoder`（Direct3D 12）和 `VaapiVideoDecoder`（VA-API）的用法一樣（`send` 一次、`receive` 到 `None`、`finish`），解析照舊是 FFmpeg，像素由顯示卡的驅動解，在 GPU process 裡用。不一樣的：
 
-- **建的時候給它 `ID3D12Device`**，畫面就留在那個 device 上：`D3d12VideoFrame` 拿得到 texture（NV12）和畫面在裡面的哪裡（`visible_rect`：texture 是解碼的大小，比畫面大）。拿著它的時候解碼器不會再寫那張 texture，丟掉就是還回去。
 - **顯示卡解不了的不會改用 CPU 解**，一律說錯：沒有影片解碼器、不是 8 bit 的 4:2:0、大小不行。`is_for_gpu` 由用的人給，每次串流說出大小時都會問，還沒碰到驅動。
 - **VP9 中途換了大小就不能再用**：換大小的那一包，`send` 說 `Error::SizeChanged`，驅動沒有聽到新的大小。之前給的畫面照樣等得到。再建一個、同一包再送一次就接得下去，只要那一包不用前面的畫面（key frame）；要用到的是 `InvalidData`。VP9 換大小之後可以拿之前大小的畫面來畫，FFmpeg 換大小時重建的驅動解碼器卻不認得它們，不會說錯，畫出來是壞的。H.264 只在不用前面畫面的地方換，FFmpeg 自己接得下去。
-- **`receive` 不等顯示卡**：給的是 `UnfinishedVideoFrame`，顯示卡可能還在解。它的 `wait` 才等到做完、給 `D3d12VideoFrame`，所以不要在還有別的事的 thread 上叫。等之前可以先送下一包，顯示卡中間就不會停下來。不要的可以不等、直接丟掉。device 沒了是 `DeviceLost`。
+- **`receive` 不等顯示卡**：給的是 `UnfinishedVideoFrame`，顯示卡可能還在解。它的 `wait` 才等到做完、給畫面，所以不要在還有別的事的 thread 上叫。等之前可以先送下一包，顯示卡中間就不會停下來。不要的可以不等、直接丟掉。
+- **畫面留在顯示卡上**：拿著 `D3d12VideoFrame`、`VaapiVideoFrame` 的時候解碼器不會再寫那一塊，丟掉就是還回去。`visible_rect` 說畫面在裡面的哪裡：解碼的大小比畫面大。
 - **沒有 `flush`**：拖曳時丟掉、重建。FFmpeg 的 `flush` 不重建顯示卡的解碼器，有的驅動之後會解錯。
 - **壞的資料是錯**（`AV_EF_EXPLODE`）：CPU 解時 FFmpeg 會把缺的補起來再交，這裡不要驅動看到壞的。
+
+兩個平台不同的：
+
+- **Windows**：建的時候給它 `ID3D12Device`，畫面就在那個 device 的 texture（NV12）裡。device 沒了是 `DeviceLost`。
+- **Linux**：建的時候給它 `VaDisplay`，一張顯示卡一個，所有解碼器共用。`VaDisplay::open` 收那張顯示卡的 `/dev/dri/renderD*`；它載入 libva 和驅動，要讀檔案，所以要在進 sandbox 之前叫，之後就不再開檔案。`wait` 另外給 `Nv12Memory`：Y 和 UV 各在哪一塊 dmabuf 的哪裡、怎麼排的。拿它做成 texture 是 `viz_platform` 的事。
+  - **系統沒有 libva 照樣能用這個 crate**：執行時才載入（`src/libva.rs`），沒有就是 `CantOpen::NoLibrary`。FFmpeg 自己也叫 libva 的函式，靜態連結時要有人定義，同一個檔案裡的轉接就是。FFmpeg 換版本後多叫了哪一個，連結時會說少了它，加進那張表。
+  - **驅動會什麼看發行版**（`VaDisplay::decodes`）：有的因為專利拿掉了 H.264。
+  - **不知道能不能從好幾條 thread 叫的驅動不用**（`CantOpen::NotForThreads`）：現在收 Mesa 的和 Intel 的 `iHD`。
+  - `wait` 等兩次：先問驅動（`vaSyncSurface`），再問核心那塊 dmabuf 還有沒有人在寫。Mesa 26.3 以前的驅動在解碼器關掉之後（影片中途換大小時 FFmpeg 會關）就忘了還在解的畫面，只問它會拿到解到一半的。
+  - 每個 plane 不是單獨一層的不收（`Unsupported`）：有些驅動會另外附一份壓縮的資訊，Vulkan 沒有驅動讀得懂。
 
 ## FFmpeg 從哪裡來
 
@@ -66,7 +76,7 @@ fuzzer（`--cfg fuzzing`）在 Linux 上連結同一個 release 的另一份（`
 | `decoder_fuzz.rs` | fuzzer 對解碼器做的事，和它自己的測試；重放 `fuzz/regressions/` |
 | `release.rs` | 下載和驗證（`build/prebuilt.rs`），用本機的資料夾代替 GitHub |
 
-顯示卡解的部分，單元測試（`src/d3d12.rs`）只到驅動之前：用 CPU 的 device（WARP），它不會解碼。真的解出來和 CPU 解的比，在 `viz` 的 `drawing_tests::video::decoded::by_the_gpu`，要自己指定才跑（`docs/testing.md` 的「測試的種類」）。
+顯示卡解的部分，單元測試（`src/hardware.rs`、`src/d3d12.rs`、`src/libva.rs`、`src/vaapi.rs`）只到驅動之前：Windows 用 CPU 的 device（WARP），它不會解碼；Linux 上有驅動時打開它、建解碼器再放掉，不送封包。真的解出來和 CPU 解的比，在 `viz` 的 `drawing_tests::video::decoded::by_the_gpu`，要自己指定才跑（`docs/testing.md` 的「測試的種類」）。
 
 FFmpeg 不會給、但是要擋住的畫面（行寬太短或是負的、超出記憶體、對不齊）用手做的 `AVFrame` 測，在 `src/` 各檔案的單元測試。樣本怎麼來的見 `tests/samples/README.md`。renderer 的 sandbox 裡真的解一段在 `shell` 的 `renderer_sandbox*` 測試。
 

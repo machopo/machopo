@@ -19,7 +19,7 @@ workspace = true
 [dependencies]
 base.workspace = true
 
-[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
 
 # The device that the GPU decodes on.

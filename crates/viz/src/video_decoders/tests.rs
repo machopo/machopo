@@ -639,6 +639,17 @@ const fn picture(number: u64, time: u64) -> VideoDecoderClientMsg {
 
 const LOST: VideoDecoderClientMsg = VideoDecoderClientMsg::Lost;
 
+/// Another decoder is made at another size, and for nothing else.
+#[test]
+fn another_size_is_told_from_what_fails() {
+    use media_ffmpeg::Error;
+    assert!(why_not_sent(Error::SizeChanged).is::<SizeChanged>());
+    for error in [Error::Unsupported, Error::InvalidData, Error::DeviceLost] {
+        let why = why_not_sent(error);
+        assert_eq!(why.downcast_ref::<Error>(), Some(&error));
+    }
+}
+
 /// A client hears of each picture in turn, with its packet's time, and then
 /// that the packet is done with. One that is not to be shown is given back, and
 /// a packet with nothing in it isn't the driver's to see.

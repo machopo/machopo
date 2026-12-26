@@ -14,8 +14,8 @@ use viz_platform::windows::{d3d12_device, nv12_texture};
 use crate::decoded_pictures::{DecodedPlanes, DecodingDevice};
 use crate::gpu_driver_bug_list;
 use crate::video_decoders::{
-    CantDecode, Decoded, PictureDecoder, PictureDecoderFactory, SizeChanged, UnfinishedPicture,
-    ffmpeg_codec, time_of, timestamp_of,
+    CantDecode, Decoded, PictureDecoder, PictureDecoderFactory, UnfinishedPicture, ffmpeg_codec,
+    time_of, timestamp_of, why_not_sent,
 };
 
 /// Makes the decoders of H.264 and VP9 that the GPU's driver has.
@@ -90,15 +90,6 @@ impl PictureDecoder for Decoder {
     }
 }
 
-/// `error`, which a packet came to, as whoever may make another decoder for it
-/// knows it.
-fn why_not_sent(error: media_ffmpeg::Error) -> CantDecode {
-    match error {
-        media_ffmpeg::Error::SizeChanged => SizeChanged.into(),
-        _ => error.into(),
-    }
-}
-
 struct Unfinished {
     frame: UnfinishedVideoFrame,
     device: DecodingDevice,
@@ -157,17 +148,6 @@ mod tests {
         let decoders = D3d12VideoDecoders::default();
         assert_eq!(decoders.most(&gpu, VideoCodec::Vp9), 0);
         assert_eq!(decoders.most(&gpu, VideoCodec::H264), MOST_DECODERS);
-    }
-
-    /// Another decoder is made at another size, and for nothing else.
-    #[test]
-    fn another_size_is_told_from_what_fails() {
-        use media_ffmpeg::Error;
-        assert!(why_not_sent(Error::SizeChanged).is::<SizeChanged>());
-        for error in [Error::Unsupported, Error::InvalidData, Error::DeviceLost] {
-            let why = why_not_sent(error);
-            assert_eq!(why.downcast_ref::<Error>(), Some(&error));
-        }
     }
 
     /// Videos that begin at the same moment, of either codec, are all decoded by

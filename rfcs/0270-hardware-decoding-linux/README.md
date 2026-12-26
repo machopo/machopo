@@ -1,7 +1,8 @@
 # RFC 0270：硬體解碼，Linux 的 H.264 和 VP9
 
 - 開始日期：2026-12-26
-- 狀態：👍 已接受：2026-12-26
+- 狀態：🚧 已排程：2026-12-26
+- 進度：`progress.md`
 - 細節：`details.md`
 
 ## 摘要
@@ -69,13 +70,15 @@ renderer ── 一包壓縮的資料 ─► GPU process，解碼的 thread：
 - **執行時才載入 libva**（`dlopen`）：直接連結的話，沒有裝它的電腦連 `machopo` 都打不開。Chromium 和 Firefox 都這樣做。FFmpeg 自己會叫 libva 的函式，所以要給它一份同名的轉接：找得到就轉過去，找不到就說錯（Firefox 的 `mozva`，451 行）。
 - **進 sandbox 之前打開**：驅動是檔案，進去之後就讀不到了。Chromium 也是先打開。每次啟動約 16 到 22 ms、主記憶體多約 5 MiB，不管有沒有影片；和 Vulkan 的 device 同時建，看能不能不讓啟動變慢。
 - **一定是 Viz 用的那張顯示卡**：筆電常有兩張。別張解好的 dmabuf 不一定讀得到，讀得到也慢。用 PCI 位址比對，對不上就不用硬體解碼。
+- **只收知道可以從好幾條 thread 叫的驅動**：Mesa 的和 Intel 的 `iHD`。一個解碼器一條 thread，畫面在 Viz 的 thread 上放掉。Chromium 對其他的加一把鎖；我們不收，照舊用軟體。少掉的是 Intel 舊的 `i965`：2013 年的 Haswell 和更早的只有它。
 - 打開之後，解碼要的系統呼叫看起來 sandbox 都已經允許（`details.md`）；第 1 段在真的 sandbox 裡確認。
 
 ### 畫面怎麼到 Viz
 
 - VA 的 surface 拿得出 dmabuf，Y 和 UV 各是一層。各匯入成一張 texture（`R8Unorm`、`Rg8Unorm`），就是 Viz 為 macOS 做的那一種（`DecodedPlanes::Apart`）。wgpu-hal 的匯入只支援單一 plane，剛好夠用。
-- 一個 surface 只匯入一次，之後同一個 surface 又解了新的一張時直接用。
-- 解碼的 thread 在 CPU 上等一張做完（`vaSyncSurface`），才說有這一張；Viz 讀完才還給解碼器。和 RFC 0265 第 5 條一樣。
+- **每一張都重新匯入**，不記住哪個 surface 對哪張 texture。原本打算一個 surface 只匯入一次，量過之後不值得：匯入一張 40 到 75 µs（`details.md` 的「實測紀錄」），60 fps 時不到一個核心的 0.5%。重新匯入時第一次用的 barrier 自然會丟掉顯示卡 cache 裡舊的內容，不用另外處理。
+- 一個 plane 要剛好是一層、一塊。Intel 的驅動可能多附一份壓縮的資訊，Vulkan 沒有驅動讀得懂，這種不收（`details.md` 的「Intel 的畫面」）。
+- 解碼的 thread 在 CPU 上等一張做完，才說有這一張。先問驅動（`vaSyncSurface`），再問核心那塊 dmabuf 還有沒有人在寫：26.3 以前的 Mesa 在中途換大小時會忘掉還在解的畫面（`details.md` 的「Mesa 關掉解碼器時忘掉還在解的畫面」）；Viz 讀完才還給解碼器。和 RFC 0265 第 5 條一樣。
 - VA-API 用自己的 context，不是 Viz 的 Vulkan device：解碼弄壞它時，Viz 的可能沒事【推論】。還是照 RFC 0265 的規則，看到 device 沒了就整個重開。
 
 ### 擋哪些驅動

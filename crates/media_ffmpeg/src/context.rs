@@ -125,7 +125,7 @@ impl Context {
     }
 
     /// What is in the field that is for its user, which FFmpeg only keeps.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub fn opaque(&self) -> *mut std::ffi::c_void {
         // SAFETY: as for `picture_size`.
         unsafe { self.0.as_ref() }.opaque

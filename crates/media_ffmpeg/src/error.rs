@@ -21,6 +21,9 @@ pub enum Error {
     OutOfMemory,
     /// The GPU's device is gone, which its driver failed on.
     DeviceLost,
+    /// The GPU's driver failed for no reason that is the stream's: its own number
+    /// for that.
+    DriverFailed(c_int),
     /// The pictures are of another size from the packet on, which this decoder
     /// can't go on with. Another may, from that packet.
     SizeChanged,
@@ -42,7 +45,7 @@ impl Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
+        let what = match self {
             Self::Unsupported => "the stream isn't one we decode",
             Self::InvalidData => "the data is broken",
             Self::FramesWaiting => "frames are waiting to be received",
@@ -50,7 +53,9 @@ impl fmt::Display for Error {
             Self::OutOfMemory => "out of memory",
             Self::DeviceLost => "the GPU device was lost",
             Self::SizeChanged => "the pictures are of another size from here on",
-        })
+            Self::DriverFailed(status) => return write!(f, "the GPU's driver failed ({status})"),
+        };
+        f.write_str(what)
     }
 }
 

@@ -11,7 +11,9 @@ use std::ops::Range;
 use std::time::Duration;
 
 use protocol::BoundedBigBuffer;
-use protocol::video_decoder::{DecodedPictureInfo, MAX_PICTURES_HELD, VideoDecoderConfig};
+use protocol::video_decoder::{
+    DecodedPictureInfo, MAX_PICTURES_HELD, VideoCodec, VideoDecoderConfig,
+};
 
 use super::*;
 use crate::test_decoder::{
@@ -26,8 +28,28 @@ use crate::{
 fn decoders() -> impl PictureDecoderFactory {
     #[cfg(windows)]
     return crate::D3d12VideoDecoders::default();
+    #[cfg(target_os = "linux")]
+    return {
+        let needs = viz_platform::DeviceNeeds::default();
+        let gpu = crate::gpu_context::GpuContext::shared(None, &needs).unwrap();
+        crate::VaapiVideoDecoders::open(&gpu.adapter.get_info()).unwrap()
+    };
     #[cfg(target_os = "macos")]
     crate::VideoToolboxDecoders
+}
+
+/// Whether the GPU decodes what `track` is of. On Linux its driver may have been built
+/// without H.264, for the patents on it: nothing is wrong then, but nothing is tested.
+fn has_decoder_of(track: &Track) -> bool {
+    if !cfg!(target_os = "linux") || track.codec != VideoCodec::H264 {
+        return true;
+    }
+    let decoders = decoders();
+    let made = Screen::new(track).maker(&decoders, track).decoder();
+    if let Err(error) = &made {
+        println!("skipped: there is no decoder of H.264: {error}");
+    }
+    made.is_ok()
 }
 
 /// The packet of [`moving`] that decoding may start at too: pictures shown
@@ -192,6 +214,9 @@ fn the_gpu_decodes_what_the_cpu_does() {
     let (hidden, odd) = (hidden(), odd());
     tracks.extend([(&hidden, 0), (&odd, 0), (&hidden, VP9_KEY_MIDWAY)]);
     for (track, from) in tracks {
+        if !has_decoder_of(track) {
+            continue;
+        }
         let times = &track.times();
         let decoders = decoders();
         let mut screen = Screen::new(track);
@@ -240,14 +265,17 @@ fn a_stream_goes_on_as_another() {
 
 fn goes_on(tracks: &[Track]) {
     let track = &Track::joined(tracks);
+    if !has_decoder_of(track) {
+        return;
+    }
     let mut screen = Screen::new(track);
     // Of one that doesn't say what its colors are, FFmpeg says what the one before did,
     // or the next one, once it has read that. So each is decoded by itself, but where
     // FFmpeg reads the packets for the GPU too, and says the same.
-    let parts = if cfg!(windows) {
-        std::slice::from_ref(track)
-    } else {
+    let parts = if cfg!(target_os = "macos") {
         tracks
+    } else {
+        std::slice::from_ref(track)
     };
     let (mut times, mut expected) = (Vec::new(), Vec::new());
     for track in parts {
@@ -279,9 +307,9 @@ fn goes_on(tracks: &[Track]) {
 }
 
 /// A picture of VP9 may be made from ones of another size, which the CPU can, but not
-/// FFmpeg by Direct3D: it is an error, and not another picture instead. The driver has
+/// FFmpeg by the GPU: it is an error, and not another picture instead. The driver has
 /// heard of none of it, and goes on with what it can.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 #[ignore = "the GPU's driver decodes: by hand, one at a time"]
 fn another_size_without_a_key_is_an_error() {
@@ -324,6 +352,23 @@ fn another_size_without_a_key_is_an_error() {
     assert_same(&drawn, &expected);
 }
 
+/// The stream has the last word on how large its pictures are, not the file: the driver
+/// hears nothing of those that aren't for the GPU.
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+#[ignore = "the GPU's driver decodes: by hand, one at a time"]
+fn what_the_stream_says_is_too_small_is_refused() {
+    let _gpu = gpu();
+    let file = include_bytes!("../../../../../../media_ffmpeg/tests/samples/vp9.packets");
+    let track = &Track::read(Size::new(640, 360), file).unwrap();
+    let (times, decoders, screen) = (&track.times(), decoders(), Screen::new(track));
+    let maker = &screen.maker(&decoders, track);
+    let mut decoder = maker.decoder().unwrap();
+    let by = (maker, &mut decoder);
+    let decoded = decode(by, (track, times), 0..1, |_| panic!("it isn't for the GPU"));
+    assert!(decoded.is_err());
+}
+
 /// Those that aren't to be shown are decoded, as others are made from them: a file may
 /// be cut anywhere, and a seek goes to a key of before that.
 #[test]
@@ -331,6 +376,9 @@ fn another_size_without_a_key_is_an_error() {
 fn what_is_shown_may_start_after_a_key() {
     let _gpu = gpu();
     let track = &moving();
+    if !has_decoder_of(track) {
+        return;
+    }
     let mut screen = Screen::new(track);
     let packets = 0..track.packets.len();
     let mut expected = by_the_cpu(&mut screen, track, packets.clone());
@@ -364,6 +412,9 @@ fn as_many_decoders_as_there_may_be_decode_at_once() {
 }
 
 fn decode_at_once(track: &Track) {
+    if !has_decoder_of(track) {
+        return;
+    }
     let times = &track.times();
     let mut screen = Screen::new(track);
     let packets = 0..track.packets.len();

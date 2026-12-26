@@ -470,15 +470,19 @@ fn request_device_exporting_sync_files(
 /// threads as it draws, and LLVM's globals torn down under them crashed it.
 static SHARED: Mutex<Option<Arc<GpuContext>>> = Mutex::new(None);
 
-/// What the device has past what every one does, of what `adapter` can: on
-/// Windows, textures of NV12, which its video decoders leave their pictures
-/// in. Without it there are none of theirs to draw.
+/// What the device has past what every one does, of what `adapter` can: what
+/// its video decoders leave their pictures in, textures of NV12 on Windows, and
+/// memory shared as dmabufs on Linux. Without it there are none of theirs to
+/// draw.
 fn features(adapter: &wgpu::Adapter) -> wgpu::Features {
-    if cfg!(windows) {
-        adapter.features() & wgpu::Features::TEXTURE_FORMAT_NV12
+    let for_decoders = if cfg!(windows) {
+        wgpu::Features::TEXTURE_FORMAT_NV12
+    } else if cfg!(target_os = "linux") {
+        wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF
     } else {
         wgpu::Features::empty()
-    }
+    };
+    adapter.features() & for_decoders
 }
 
 /// Whether a device made for what `made_for` says serves a window that

@@ -13,7 +13,7 @@
 | NVIDIA | 官方的驅動沒有，Chromium 和 Firefox 都擋掉 | 官方的驅動有；開源的 NVK 主線剛有 H.264 | 有 |
 | 驅動 | 另外一套，進 sandbox 之前要先打開 | 就是 Viz 用的那一個 | 兩種 |
 | 每次啟動 | 約 16 到 22 ms、主記憶體約 5 MiB | 建 device 時多要一條 queue【推論：幾乎沒有】 | 同 VA-API |
-| 畫面給 Viz | 匯入 dmabuf，每個 surface 一次 | 同一個 device，直接用 | 兩種接法 |
+| 畫面給 Viz | 匯入 dmabuf | 同一個 device，直接用 | 兩種接法 |
 | 解碼弄壞 device | Viz 的可能沒事【推論】 | Viz 的也沒了，所有分頁重畫 | 看哪一個 |
 | H.264 | 看發行版 | 看發行版 | 看發行版 |
 | 測得到的 | 這台的 AMD | 這台的 AMD | 兩條都是這台的 AMD，NVIDIA 測不到 |
@@ -50,6 +50,8 @@ Linux 的電腦用哪一家的 GPU（linux-hardware.org，2026-11，自願上傳
 - **WebKit**：GStreamer 的 `va` 外掛，優先順序比一般的高一級（`GST_RANK_PRIMARY + 1`）。
 - **Ladybird**：獨立的解碼 process。VA-API 和 Vulkan 都經過 FFmpeg，最多 2 張同時在解；一個 surface 只拿一次 dmabuf。
 
+**從好幾條 thread 叫**：libva 的說明（`va.h` 的「Multithreading Guide」）要求每個驅動都可以，實際上不是。Chromium 的 `IsThreadSafeDriver` 只認 Mesa 的和 Intel 的 `iHD`，其他的（舊的 `i965`）加一把鎖。
+
 擋掉的驅動：
 
 | 擋什麼 | 誰 | 為什麼 |
@@ -59,6 +61,29 @@ Linux 的電腦用哪一家的 GPU（linux-hardware.org，2026-11，自願上傳
 | AMD 上 Mesa 24.2 之前 | Firefox、Ladybird | 解出來會錯（bug 1837140） |
 | Mesa 21.0 之前 | Firefox、Ladybird | 太舊 |
 | `r600` | Firefox | 畫面有雜塊（bug 1824307） |
+
+## Intel 的畫面
+
+沒有 Intel 的電腦可以試，讀原始碼的結論（Mesa 26.3.2 的 `isl_drm.c`、`anv_formats.c`，Intel 的 media-driver 當天的主線）：
+
+- 驅動可以把畫面壓縮著存，那時匯出的每一層有兩個 plane（像素和壓縮的資訊），modifier 是 `*_MC_CCS`。Mesa 的 Vulkan 不取樣這些。
+- 但是解碼用的 surface 預設不壓縮：每一代的 `FtrCompressibleSurfaceDefault` 都是 0。所以平常一層一個 plane，匯入得了。
+- 真的碰到壓縮的就不收，換軟體。
+
+## Mesa 關掉解碼器時忘掉還在解的畫面
+
+26.2 以前（查了 24.2.8 到 26.2.0 的八版），`vaDestroyContext` 把那個 context 還在解的畫面的 fence 一起丟掉，之後的 `vaSyncSurface` 馬上回來，沒有真的等。26.3 起改成畫面自己留著。
+
+FFmpeg 在影片中途換大小時會關掉舊的 context，那時最多有一張還沒等。
+
+有沒有影響，2026-12-26 在 26.3.2 上試：把 `vaSyncSurface` 整個拿掉，等於舊版的情況，用一部 4K 的 VP9 和 CPU 解的比。
+
+| | 結果 |
+| --- | --- |
+| 不等就畫 | 第一張就是壞的（兩次都是，差 1,400 萬個 byte 以上）。核心**不會**替 Viz 的繪製排先後 |
+| 改成 `poll` 那塊 dmabuf，等到沒有人在寫 | 4K 30 張、1080p 90 張都一樣，三次都是 |
+
+所以兩個都等：Intel 的驅動靠 `vaSyncSurface`，舊的 Mesa 靠核心。每張多一個系統呼叫，已經做完時馬上回來。
 
 ## 實測紀錄
 

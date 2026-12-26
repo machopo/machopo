@@ -405,6 +405,9 @@ STATICS_ALLOWED = {
         "a unit test's flag, set as its worker's engine goes (its module is the tests')",
     ("crates/bindings/src/unified_heap.rs", "RECEIVER_UNWRAPS"): "tests' counters (thread-local)",
     ("crates/media_ffmpeg/src/d3d12.rs", "WARP"): "the unit tests' turns with the CPU's device, which a process has one of",
+    ("crates/media_ffmpeg/src/libva.rs", "LIBVA"):
+        "where the system's libva has its functions, looked up once: the same in every process, and only the GPU "
+        "process looks",
     ("crates/renderer/src/frame_view.rs", "NEXT_DOCUMENT_ID"):
         "the renderer's next document id (thread-local: each renderer's thread its own)",
     ("crates/bindings/src/isolate_state.rs", "INFO_SCOPES"): "tests' counters (thread-local)",

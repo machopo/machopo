@@ -30,11 +30,23 @@ mod d3d12;
 mod error;
 mod ffi;
 mod frame;
+#[cfg(any(windows, target_os = "linux"))]
+mod hardware;
+#[cfg(target_os = "linux")]
+mod libva;
 mod memory;
+#[cfg(target_os = "linux")]
+mod vaapi;
 mod video;
 
 pub use audio::{AudioCodec, AudioDecoder, AudioFrame};
 #[cfg(windows)]
-pub use d3d12::{D3d12VideoDecoder, D3d12VideoFrame, IsForGpu, UnfinishedVideoFrame, VisibleRect};
+pub use d3d12::{D3d12VideoDecoder, D3d12VideoFrame, UnfinishedVideoFrame};
 pub use error::Error;
+#[cfg(any(windows, target_os = "linux"))]
+pub use hardware::{IsForGpu, VisibleRect};
+#[cfg(target_os = "linux")]
+pub use libva::{CantOpen, VaDisplay};
+#[cfg(target_os = "linux")]
+pub use vaapi::{Dmabuf, Nv12Memory, UnfinishedVideoFrame, VaapiVideoDecoder, VaapiVideoFrame};
 pub use video::{ColorSpace, VideoCodec, VideoDecoder, VideoFrame, VideoLimits, VideoPlane};

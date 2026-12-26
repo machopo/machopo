@@ -4,9 +4,9 @@
 
 ## 要保證的
 
-**用這個 crate 的 safe 程式，不管怎麼用、不管封包裡是什麼，都不會造成 undefined behavior，只要 FFmpeg 守住下面「相信 FFmpeg 的」那幾條。** 已知有一條它沒有完全守住：A3 的 H.264，見「已知的例外」。
+**用這個 crate 的 safe 程式，不管怎麼用、不管封包裡是什麼，都不會造成 undefined behavior，只要 FFmpeg 守住下面「相信 FFmpeg 的」那幾條，Linux 上由顯示卡解時還有「相信 libva 和驅動的」。** 已知有一條它沒有完全守住：A3 的 H.264，見「已知的例外」。
 
-FFmpeg 自己的記憶體錯誤（解析壞資料時越界）不在這個保證裡，也沒有辦法在這一層擋：解碼在 renderer 裡做，靠 renderer 的 sandbox 關住。顯示卡解的（`d3d12.rs`）在 GPU process 裡做，解析也是 FFmpeg，靠 GPU process 的 sandbox；驅動的錯誤也一樣不在保證裡。
+FFmpeg 自己的記憶體錯誤（解析壞資料時越界）不在這個保證裡，也沒有辦法在這一層擋：解碼在 renderer 裡做，靠 renderer 的 sandbox 關住。顯示卡解的（`d3d12.rs`、`vaapi.rs`）在 GPU process 裡做，解析也是 FFmpeg，靠 GPU process 的 sandbox；驅動的錯誤也一樣不在保證裡。
 
 封包、extradata 和 FFmpeg 從它們讀出來的每一個數字（大小、行寬、sample 數）都當成不可信的。
 
@@ -24,9 +24,23 @@ FFmpeg 自己的記憶體錯誤（解析壞資料時越界）不在這個保證�
 | A6 | 一個 `AVCodecContext` 可以在不同的 thread 之間換手，只要不同時用；它自己開的 thread 由它自己同步，不在呼叫之外寫使用者的那個 `AVCodecContext` | `libavcodec/pthread_frame.c` |
 | A7 | `av_log_set_level` 是 atomic 的寫入 | `libavutil/log.c` |
 | A8 | `av_hwdevice_ctx_init` 之後，`AVHWDeviceContext` 拿著我們給的 device 的一個參考，成功或失敗都由它放掉（只放一次） | `libavutil/hwcontext_d3d12va.c` 的 `d3d12va_device_uninit`、`hwcontext.c` |
+| A8a | VA-API 的 `AVHWDeviceContext`：最後一個參考放掉時叫一次 `free`，在最後一次用 display 之後，init 失敗也一樣；別人給的 display 它自己不 `vaTerminate`；`user_opaque` 只留著，不讀也不寫 | `libavutil/hwcontext.c` 的 `hwdevice_ctx_free`、`hwcontext_vaapi.c` 的 `vaapi_device_init`、`vaapi_device_uninit` |
 | A9 | 格式是 `AV_PIX_FMT_D3D12` 的 frame，`data[0]` 指到一個 `AVD3D12VAFrame`，和它的 texture、fence 都由 `buf[0]` 拿著；交出去之後 `texture`、`sync_ctx` 的欄位不再改 | `libavutil/hwcontext_d3d12va.c`、`libavcodec/d3d12va_decode.c` |
+| A9a | 格式是 `AV_PIX_FMT_VAAPI` 的 frame，`data[3]` 是 surface 的編號（不是位址）；`buf[0]` 拿著它，全部放掉之前 FFmpeg 不拿它解別的，也不銷毀；`hw_frames_ctx` 拿著它的 device（A8a），所以 frame 還在時 display 一定在 | `libavutil/hwcontext_vaapi.c` 的 `vaapi_get_buffer`、`vaapi_buffer_free`、`hwcontext.c` 的 `av_hwframe_get_buffer` |
 | A10 | `get_format` 只在呼叫 `avcodec_send_packet`、`avcodec_receive_frame` 的 thread 上、在呼叫之中被叫（`thread_count` 是 1）；給的清單以 `AV_PIX_FMT_NONE` 結尾 | `libavcodec/decode.c` 的 `ff_get_format` |
 | A11 | 還在解的畫面隨時可以放掉：重用它的 texture 之前，FFmpeg 先等它的 fence；解碼器關掉、換大小或重建時，先等自己的 queue 做完，才放掉 texture 和 command list | `libavcodec/d3d12va_decode.c` 的 `ff_d3d12va_common_end_frame`、`ff_d3d12va_decode_uninit` |
+
+## 相信 libva 和驅動的
+
+只有 Linux。libva 是系統的，執行時才載入（`libva.rs`），驅動由它載入；版本不是我們決定的，所以只列哪一版都該成立的。
+
+| | 假設 | 為什麼相信 |
+| --- | --- | --- |
+| V1 | `libva.so.2`、`libva-drm.so.2` 裡這些名字的函式，型別就是編 FFmpeg 用的標頭檔寫的 | `.so.2` 就是保證介面相容；標頭檔和我們寫的型別在編譯時比對 |
+| V2 | `vaGetDisplayDRM` 給的 display 和 thread 無關，只借用檔案描述符的編號，不關它 | libva 的 `va/drm/va_drm.c` |
+| V3 | 說自己是 `Mesa Gallium driver`、`Intel iHD driver` 的驅動，好幾條 thread 可以同時叫它，同一個 display 上也行；libva 自己在開好之後不改 display | `va/va.h` 的「Multithreading Guide」要求每個驅動都這樣，但不是每個都做到：Chromium 的 `IsThreadSafeDriver` 只對這兩個不加鎖。Mesa 的 `src/gallium/frontends/va/surface.c` 改驅動共用的東西時都拿驅動的鎖 |
+| V4 | 成功的 `vaExportSurfaceHandle` 給的描述符是我們的，之後由我們關；描述符還在，那塊記憶體就在，surface 先銷毀也一樣 | `va/va_drmcommon.h` 的說明；記憶體由核心的 dma-buf 計數 |
+| V5 | 還在解的 surface 可以拿去解下一張，或在它的 context 銷毀之後銷毀：驅動自己排先後，記憶體留到顯示卡做完 | FFmpeg 一直這樣用（`libavcodec/vaapi_decode.c` 重用、銷毀之前都不等）；先銷毀 context 是 `va/va.h` 的「Contexts and Surfaces」要的，FFmpeg 也守著 |
 
 ## 我們守的
 
@@ -56,10 +70,19 @@ FFmpeg 自己的記憶體錯誤（解析壞資料時越界）不在這個保證�
 | `video.rs` | `VideoPlane::row` | 借用 `VideoFrame`（I5） |
 | `memory.rs` | `give_large_blocks_back` 的 `mallopt` | 只有 Linux 的 glibc。man page 說它不是 thread-safe；它在 lock 裡改 glibc 自己的兩個數字（`mp_.mmap_threshold`、`mp_.no_dyn_threshold`），而 `free` 本來就在任何 thread、不加 lock 改第一個、讀第二個（2.44 的 `malloc/malloc.c`）。兩個數字只決定下一塊記憶體從哪裡來，碰巧同時改到時最多是這次的設定沒有用，下一次開解碼器會再設 |
 | `audio.rs` | `AudioFrame` 的 `Send`、`Sync`、`samples` | I3、I5、A2 到 A4；任何 bit 都是合法的 `f32` |
-| `d3d12.rs` | `DeviceContext` 的 `of`、`into_raw`、`drop` | 配置之後檢查 null；型別照我們要的種類（`AV_HWDEVICE_TYPE_D3D12VA`）；init 之前沒有別人拿著它，可以改欄位；device 的參考照 A8。參考交給 codec 的 context 之後由它放掉，沒交的由 `Drop` 放 |
-| `d3d12.rs` | `get_format` | A10，所以那時沒有別人在讀寫 context；`opaque` 是 `new` 在 FFmpeg 拿到 context 之前放的 `IsForGpu`，之後只有 `get_format` 自己改，改成 null（VP9 換了大小）。所以轉回 `Option<IsForGpu>`：null 就是 `None`，不是 null 的是同一個型別的函式指標。FFmpeg 只保留這個欄位，不讀也不寫 |
+| `hardware.rs` | `DeviceContext` 的 `new`、`into_raw`、`drop` | `new` 是 `unsafe fn`：呼叫的人保證 `hwctx` 的型別就是那個種類的，而且 `set` 之後可以 init。配置之後檢查 null；init 之前沒有別人拿著它，可以改欄位。參考交給 codec 的 context 之後由它放掉，沒交的由 `Drop` 放 |
+| `hardware.rs` | `get_format` | A10，所以那時沒有別人在讀寫 context；`opaque` 是 `new` 在 FFmpeg 拿到 context 之前放的 `IsForGpu`，之後只有 `get_format` 自己改，改成 null（VP9 換了大小）。所以轉回 `Option<IsForGpu>`：null 就是 `None`，不是 null 的是同一個型別的函式指標。FFmpeg 只保留這個欄位，不讀也不寫 |
+| `d3d12.rs` | `device_context` | 型別照種類（`AV_HWDEVICE_TYPE_D3D12VA`）；device 的參考照 A8 |
 | `d3d12.rs` | `UnfinishedVideoFrame::new` | 格式先檢查，再照 A9 讀；null 都拒絕；texture 和 fence 各拿自己的參考，之後和 frame 無關。texture 要等 `wait` 等到 fence 之後才拿得到（`D3d12VideoFrame`）；沒等就丟掉的照 A11 |
 | `d3d12.rs` | `wait_for` | `SetEventOnCompletion` 不給 event，就是等到為止；兩個呼叫都可以在任何 thread 上叫 |
+| `libva.rs` | `libva!` 的轉接（`#[unsafe(no_mangle)]` 的函式、`Libva::load` 的 `transmute`） | FFmpeg 叫的 `va*` 由這裡定義，每個只轉給系統的 libva 的同一個函式，參數原樣；找不到就回錯（V1）。型別對不上標頭檔的不能編譯。名字只給靜態連結進來的 FFmpeg：執行檔不把它們給動態連結器看（測試看著），所以 libva 和驅動自己叫的不會繞回這裡 |
+| `libva.rs` | `open_library`、`symbol` | 名字是字串常數；null 的函式庫不拿去 `dlsym`（那會找到整個 process 的）；開了就不關，函式指標一直有效 |
+| `libva.rs` | `VaDisplay::open`、`has_decoder_of`、`drop` | 描述符在 display 之後才關（欄位的順序，V2）；null 的 display 不往下用；驅動給的字串檢查 null，在 display 還在時複製；清單先配置驅動說的最多幾個，才讓它寫；`vaTerminate` 只在最後一個 `Arc` 放掉時叫一次，沒有驅動的也一樣 |
+| `libva.rs` | `VaDisplay` 的 `Send`、`Sync` | V2、V3：`open` 只交出已知可以的驅動 |
+| `vaapi.rs` | `device_context`、`let_go` | A8a：context 自己拿一份 `Arc<VaDisplay>`（`Arc::into_raw`），`free` 時放掉（`Arc::from_raw`），剛好一次。所以 FFmpeg 還會用到 display 時它一定在 |
+| `vaapi.rs` | `UnfinishedVideoFrame::new`、`wait` | 格式先檢查，再照 A9a 讀編號，`VASurfaceID` 放不下的拒絕；叫 libva 時 frame 和 display 都在手上。沒等就丟掉的照 V5 |
+| `vaapi.rs` | `wait_for_writers` | `poll` 一個自己的 `pollfd`，描述符借用著，呼叫完才還 |
+| `vaapi.rs` | `Nv12Memory::of` | `unsafe fn`：呼叫的人保證描述符是剛匯出的（V4）。驅動說的每個數字都檢查過才用：幾塊記憶體、哪一塊、幾層。每個描述符馬上包成 `OwnedFd`，不要的也會關 |
 
 ## 已知的例外
 
@@ -81,4 +104,4 @@ A3 有一種情況不成立：H.264 的畫面交出去之後又被寫。這是 F
 2. `AVFrame`、`AVPacket`、`AVCodecContext` 我們用到的欄位的說明有沒有改。
 3. 新的 `unsafe` 或改了論證：更新這份的表。
 
-測試守不住、要人看的：A2、A3 和 A6 的同步（工具看不到 C 那一側的 data race）；A9 到 A11（CI 上沒有會解碼的顯示卡）。
+測試守不住、要人看的：A2、A3 和 A6 的同步（工具看不到 C 那一側的 data race）；A8a 到 A11（CI 上沒有會解碼的顯示卡）；V3（Mesa 或 Intel 的驅動換了鎖的做法時）。

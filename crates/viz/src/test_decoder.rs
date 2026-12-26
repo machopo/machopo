@@ -374,7 +374,7 @@ pub(crate) fn hidden() -> Track {
 
 /// The third packet of [`hidden`], as if its picture were 8 lower than those that it
 /// is made from, which are reduced for it.
-#[cfg(all(test, any(windows, target_os = "macos")))]
+#[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
 pub(crate) fn lower(packet: &mut Vec<u8>) {
     // How long its header is, which ends in 7 bits that say nothing; and where it says
     // that it is as large as the first that it is made from (`found_ref`).
@@ -489,7 +489,7 @@ impl Track {
 
     /// When the picture of each packet is shown, as a file says: a millisecond after
     /// the one before. The CPU's decoder finds the order in the packets.
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub(crate) fn times(&self) -> Vec<Option<Duration>> {
         let limits = VideoLimits {
             max_side: MAX_TEXTURE_SIZE,

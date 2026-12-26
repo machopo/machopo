@@ -5,7 +5,7 @@
 use super::*;
 use crate::{DecodedPlanes, DecodingDevice, TellClient};
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod by_the_gpu;
 
 /// The textures a decoder left a picture in.

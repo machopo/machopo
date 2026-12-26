@@ -88,6 +88,7 @@ fn of_file(error: FfmpegError) -> Error {
         | FfmpegError::Finished
         | FfmpegError::OutOfMemory
         | FfmpegError::DeviceLost
+        | FfmpegError::DriverFailed(_)
         | FfmpegError::SizeChanged => Error::Malformed,
     }
 }

@@ -64,6 +64,8 @@ mod sink_auth;
 pub mod surface_aggregator;
 pub mod test_decoder;
 mod thread;
+#[cfg(target_os = "linux")]
+mod vaapi_video_decoder;
 mod video;
 mod video_decoders;
 mod video_streams;
@@ -97,6 +99,8 @@ pub use thread::{
     FrameSinkManagerClient, VizThreadsWatched, spawn_viz_compositor_thread,
     spawn_viz_compositor_thread_watched, spawn_viz_compositor_thread_with_vsync,
 };
+#[cfg(target_os = "linux")]
+pub use vaapi_video_decoder::VaapiVideoDecoders;
 pub use video_decoders::{
     CantDecode, ClientVideoDecoders, Decoded, PastRoom, PictureDecoder, PictureDecoderFactory,
     SizeChanged, UnfinishedPicture, VideoDecoders,
