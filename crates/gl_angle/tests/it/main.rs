@@ -14,6 +14,8 @@
 
 mod angle;
 mod contexts;
+#[cfg(target_os = "linux")]
+mod dmabuf;
 mod draw;
 mod open;
 mod refused;

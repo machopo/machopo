@@ -7,7 +7,7 @@ ANGLE 是 C++，所以這個 crate 可以寫 `unsafe`，論證在 `soundness.md`
 ## 用法
 
 ```rust
-let mut display = Display::open()?; // 一個 process 一次
+let mut display = Display::open(Gpu::Any)?; // 一個 process 一次
 let mut context = display.create_context(WebGl::Two)?; // 一個 <canvas> 一個
 let mut gl = display.make_current(&mut context)?;
 gl.clear_color(1.0, 0.0, 0.0, 1.0);
@@ -20,6 +20,8 @@ gl.clear(gl::GL_COLOR_BUFFER_BIT);
 - **函式和 OpenGL ES 一對一**，名字、數字都照它的（`gl` 裡是常數），物件是整數。沒有道理的參數不做事，由 `get_error` 說，不會 panic。編號只在自己的 context 裡有用。
 - **讀過緩衝區的結尾**：讀到的是 0 或同一個緩衝區裡別的數字，不會是別人的，或者整個不畫、說錯（看驅動，WebGL 兩種都准）。
 - **沒畫過的記憶體是 0**，不是別的網頁留下的。
+- **指定顯示卡**（只有 Linux）：`Gpu::Uuid`，給要共用記憶體的另一邊的 `deviceUUID`。找不到時 ANGLE 自己挑，不是錯誤。
+- **畫進別人配的記憶體**（只有 Linux）：`Current::image_target_texture_2d` 收一個 `Dmabuf`，版面要是配它的驅動說的（`soundness.md`），modifier 是 `Display::dmabuf_modifiers` 裡的。**裡面原本有什麼不會清掉，匯入的人自己先清**。畫完叫 `flush_with_fence`：給一個 sync_file，別的驅動等它；`None` 是已經在 CPU 上等完了（lavapipe 沒有）。
 - **GPU 重置之後**，`make_current` 是 `Error::ContextLost`，或 `get_graphics_reset_status` 不是 0；之前的 context 都不能再用。
 
 ## 加一個函式
@@ -46,6 +48,7 @@ gl.clear(gl::GL_COLOR_BUFFER_BIT);
 | `draw.rs` | 三角形的每個像素、texture 的內容、沒畫過的是 0、shader 寫錯時說得出來 |
 | `contexts.rs` | 交錯著畫、一個關掉、拿別人的編號：都不影響別的 context |
 | `refused.rs` | 太短的 slice、程式自己的位址、沒有的編號、讀過緩衝區的結尾、WebGL 沒有的 |
+| `dmabuf.rs` | 不是 dmabuf 的檔案、太小的、不認得的版面都是錯誤；畫完的記號（只有 Linux）。真的畫進去的、指定顯示卡的在 `viz` 的測試：配記憶體的和知道 UUID 的在那裡 |
 | `open.rs` | 只開一次；沒有驅動時是錯誤，不當掉（只有 Linux） |
 
 「同時拿兩個 context」這類編譯不過的，在 `src/lib.rs` 的文件測試。

@@ -21,24 +21,36 @@ pub struct Display {
     pub(crate) display: ffi::EGLDisplay,
 }
 
+/// Which of the computer's GPUs ANGLE is to draw with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gpu {
+    /// Whichever ANGLE picks.
+    Any,
+    /// The one whose `VkPhysicalDeviceIDProperties::deviceUUID` this is: what draws the
+    /// same memory is to be on the same one. Where there is none such, it is as `Any`.
+    #[cfg(target_os = "linux")]
+    Uuid([u8; 16]),
+}
+
 impl Display {
     /// Opens ANGLE and the driver, which reads files: before the sandbox is
     /// entered, but on macOS.
-    pub fn open() -> Result<Self, Error> {
+    pub fn open(gpu: Gpu) -> Result<Self, Error> {
         if OPEN.swap(true, Ordering::Relaxed) {
             return Err(Error::AlreadyOpen);
         }
-        let opened = Self::open_once();
+        let opened = Self::open_once(gpu);
         if opened.is_err() {
             OPEN.store(false, Ordering::Relaxed);
         }
         opened
     }
 
-    fn open_once() -> Result<Self, Error> {
-        let attributes = platform().map(attribute);
+    fn open_once(gpu: Gpu) -> Result<Self, Error> {
+        let attributes = platform(&gpu);
         // SAFETY: the list ends with `EGL_NONE`, and ANGLE reads it only during
-        // the call. No native display is given.
+        // the call, as it does what the list has the address of, which is in `gpu`.
+        // No native display is given.
         let display = unsafe {
             ffi::eglGetPlatformDisplay(
                 ffi::EGL_PLATFORM_ANGLE_ANGLE,
@@ -80,33 +92,45 @@ fn attribute(number: u32) -> ffi::EGLAttrib {
     number as ffi::EGLAttrib
 }
 
-/// Which of ANGLE's backends, and how it finds the driver.
+/// Which of ANGLE's backends, and how it finds the driver. An address among it is in
+/// `gpu`.
 #[cfg(target_os = "linux")]
-fn platform() -> [u32; 5] {
-    [
+fn platform(gpu: &Gpu) -> Vec<ffi::EGLAttrib> {
+    let mut attributes = [
         ffi::EGL_PLATFORM_ANGLE_TYPE_ANGLE,
         ffi::EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE,
         // With no window, and none of the window system's.
         ffi::EGL_PLATFORM_ANGLE_NATIVE_PLATFORM_TYPE_ANGLE,
         ffi::EGL_PLATFORM_SURFACELESS_MESA,
-        ffi::EGL_NONE,
     ]
+    .map(attribute)
+    .to_vec();
+    if let Gpu::Uuid(uuid) = gpu {
+        attributes.extend([
+            attribute(ffi::EGL_PLATFORM_ANGLE_VULKAN_DEVICE_UUID_ANGLE),
+            uuid.as_ptr().expose_provenance().cast_signed(),
+        ]);
+    }
+    attributes.push(attribute(ffi::EGL_NONE));
+    attributes
 }
 
 #[cfg(target_os = "macos")]
-fn platform() -> [u32; 3] {
+fn platform(Gpu::Any: &Gpu) -> [ffi::EGLAttrib; 3] {
     [
         ffi::EGL_PLATFORM_ANGLE_TYPE_ANGLE,
         ffi::EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE,
         ffi::EGL_NONE,
     ]
+    .map(attribute)
 }
 
 #[cfg(windows)]
-fn platform() -> [u32; 3] {
+fn platform(Gpu::Any: &Gpu) -> [ffi::EGLAttrib; 3] {
     [
         ffi::EGL_PLATFORM_ANGLE_TYPE_ANGLE,
         ffi::EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE,
         ffi::EGL_NONE,
     ]
+    .map(attribute)
 }

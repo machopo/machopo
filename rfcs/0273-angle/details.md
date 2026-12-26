@@ -153,6 +153,10 @@ ANGLE 的 repo 替每一版 Chromium 開一條 `chromium/<號碼>` 的分支（c
 
 **圖怎麼還給 ANGLE**：Viz 讀完最後一次、GPU 也做完了，才還（和硬體解碼的畫面同一種做法，`GpuContext::drop_once_read`）。所以這個方向不用記號，也和有沒有 sync_file 無關。
 
+**誰把新的圖清成透明**：匯入的那一邊，用 ANGLE 清，在 WebGL 的 thread 上。新配的記憶體裡可能是別人留下的，ANGLE 的「沒畫過的是 0」不管匯入的圖（`DmaBufImageSiblingVkLinux` 沒有它的初始化）。不由 Viz 配的時候清：ANGLE 第一次用時當它的內容是未定的（`VK_IMAGE_LAYOUT_UNDEFINED`），有壓縮的排法可能把清好的丟掉。
+
+**有些排法 ANGLE 會認錯**：modifier 是 64 位元，EGL 分成兩個 32 位元的數字給，ANGLE 拼回來時把下半當成有正負號的（`DmaBufImageSiblingVkLinux.cpp` 的 `GetModifier`），所以第 31 個位元是 1 的會變成另一個。這台的 8 種都沒有；AMD 的 Vega 有些壓縮的是。`gl_angle` 不列出這種，也不收，就用別種排法。
+
 ## 現在的 context
 
 三家怎麼保證指令送到對的 context（2026-12-27，各自的 `main`）：

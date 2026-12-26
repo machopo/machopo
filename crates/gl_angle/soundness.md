@@ -7,6 +7,8 @@
 1. **用這個 crate 的 safe 程式，不管用什麼參數、什麼順序，都不會造成 undefined behavior**，只要 ANGLE 守住下面「相信 ANGLE 的」。
 2. **一個 context 的指令不會畫到、讀到另一個 context 的東西。** 這不是記憶體安全，但是每個 context 是一個網頁的，弄錯就是把一個網站的內容給另一個。
 
+一個例外：**`Dmabuf`（只有 Linux）說的版面要是真的**，也就是配那塊記憶體的驅動說的。GPU 照它說的位置畫，畫成大小不對的版面會寫到那塊記憶體外面，而壓縮過的版面需要多少記憶體，這一層算不出來。能查的都查（I7）；其餘靠呼叫者：版面只能從同一個 process 裡配記憶體的程式拿，不能從網頁或別的 process 來。
+
 ANGLE 和驅動自己的記憶體錯誤（編譯惡意的 shader 時越界）不在保證裡，也沒有辦法在這一層擋，靠 GPU process 的 sandbox 關住。
 
 參數、shader 的原始碼和像素都當成不可信的：它們是網頁給的。
@@ -27,6 +29,8 @@ ANGLE 和驅動自己的記憶體錯誤（編譯惡意的 shader 時越界）不
 | A8 | `glGetString` 給 null，或以 NUL 結尾、context 還在就在的字串 | `libANGLE/Context.cpp` 的 `Context::getString`、`makeStaticString` |
 | A9 | 不共用的 context，編號各自一套 | `eglCreateContext` 沒有給 `share_context`；測試 `a_number_of_anothers_is_an_error` |
 | A10 | 讀過緩衝區結尾的，ANGLE 或驅動擋住：要了 `EGL_CONTEXT_OPENGL_ROBUST_ACCESS_EXT`，驅動做得到（Vulkan 的 `robustBufferAccess`，D3D11 一直是）就交給它，每個緩衝區照自己的大小綁，不做的（Metal）由 ANGLE 在畫之前算 | `Context.cpp` 的 `mBufferAccessValidationEnabled`、`renderer/vulkan/vk_helpers.cpp` 的 `mBufferWithUserSize`。Chromium 和 Firefox 也這樣要。測試 `a_draw_beyond_the_buffers_end_sees_nothing_of_anothers` 只看得到跑測試的那個驅動 |
+| A11 | `eglCreateImage` 給的 dmabuf，ANGLE 自己複製一份 file descriptor，不關掉給它的；`glEGLImageTargetTexture2DOES` 之後 texture 自己留著那塊記憶體，EGLImage 可以馬上毀掉（只有 Linux） | `libANGLE/renderer/vulkan/linux/DmaBufImageSiblingVkLinux.cpp` 的 `F_DUPFD_CLOEXEC`、`libANGLE/Image.cpp` 的 `ImageSibling::setTargetImage` |
+| A12 | 清單裡 UUID 的位址，只在 `eglGetPlatformDisplay` 之中讀，讀 16 個位元組，留下的是複製的（只有 Linux） | `libANGLE/Display.cpp` 的 `EGLAttribToVulkanUUID`、`Display::setAttributes` |
 
 ## 我們守的
 
@@ -37,13 +41,17 @@ ANGLE 和驅動自己的記憶體錯誤（編譯惡意的 shader 時越界）不
 | I3 | display 一直是開著的 | 開了就不關：沒有 `eglTerminate`。所以 `Context` 裡的 display 一直有效 |
 | I4 | 收數字的函式沒有收位址 | `of_numbers!` 的參數都經過 `number`，只收 `u32`、`i32`、`f32` |
 | I5 | 說的長度不比 slice 長，也不是負的 | 從 `len()` 用 `try_from` 轉，放不下時變小（`i32::MAX`、0）。`glShaderSource` 的長度是負的時候會去找 NUL |
-| I6 | 每個 context 都照 WebGL 的規則、關掉程式自己的陣列、沒寫過的記憶體清成 0 | 只有 `Context::new` 建 context，屬性是固定的一份（`attributes`） |
+| I6 | 每個 context 都照 WebGL 的規則、關掉程式自己的陣列、沒寫過的記憶體清成 0。**`Dmabuf` 的記憶體例外**：ANGLE 不清它，裡面可能是別人留下的，誰匯入誰清 | 只有 `Context::new` 建 context，屬性是固定的一份（`attributes`） |
+| I7 | `Dmabuf` 的像素那一塊每一列都在記憶體裡，其他塊的開頭也在；modifier 是 ANGLE 不會看成另一個的 | `Dmabuf::attributes` 先查，不對就不告訴 ANGLE |
 
 ## 每一處 `unsafe`
 
 | 檔案 | 在哪裡 | 為什麼成立 |
 | --- | --- | --- |
-| `display.rs` | `Display::open_once` | 屬性的清單以 `EGL_NONE` 結尾，活到呼叫完；null 的 display 不往下用 |
+| `display.rs` | `Display::open_once` | 屬性的清單以 `EGL_NONE` 結尾，活到呼叫完；指定顯示卡時裡面有 UUID 的位址，它是 `gpu` 裡的 16 個位元組，也活到呼叫完（A12）；null 的 display 不往下用 |
+| `dmabuf.rs` | `query_modifiers` | I3；陣列有 `room` 個的空間，ANGLE 最多寫那麼多 |
+| `dmabuf.rs` | `image_target_texture_2d` | I2、I3、I7，A11；清單以 `EGL_NONE` 結尾，活到呼叫完；file descriptor 被 `Dmabuf` 借著 |
+| `dmabuf.rs` | `flush_with_fence` | I2、I3；sync 是剛建的，用完就毀掉；給的 file descriptor 是新的，歸呼叫者 |
 | `error.rs` | `Error::last` | 不收東西，給一個數字 |
 | `context.rs` | `Context::new`、`make_current` | I3；清單以 `EGL_NONE` 結尾；null 的 context 不包成 `Context` |
 | `context.rs` | `drop` | I2：沒有 `Current` 借著它；放開之後才毀掉，之後不再用（A7） |
@@ -54,6 +62,7 @@ ANGLE 和驅動自己的記憶體錯誤（編譯惡意的 shader 時越界）不
 | `current.rs` | `get_program_parameter`、`get_shader_parameter` | I2，A2：說只放得下一個 |
 | `current.rs` | `get_program_info_log`、`get_shader_info_log` | I2；ANGLE 最多寫 `size` 個位元組，連同 NUL（`libANGLE/Program.cpp` 的 `InfoLog::getLog`），緩衝區剛好那麼長；之後自己找 NUL，不看它說寫了多少 |
 | `current.rs` | `renderer` | I2，A8；在 context 還借著時複製出來 |
+| `current.rs` | `request_extension` | I2，A3；名字以 NUL 結尾 |
 | `current.rs` | `vertex_attrib_pointer` | I2、I6，A4；位址沒有 provenance，只是數字 |
 
 ## 加函式時

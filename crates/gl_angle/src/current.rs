@@ -201,6 +201,14 @@ impl<'a> Current<'a> {
         text.unwrap_or_default().to_string_lossy().into_owned()
     }
 
+    /// Turns on what only those who use this crate need of OpenGL ES, and no web page.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn request_extension(&mut self, name: &CStr) {
+        // SAFETY: the context is current. ANGLE looks up the name, which ends with a
+        // NUL, during the call.
+        unsafe { ffi::glRequestExtensionANGLE(name.as_ptr()) }
+    }
+
     /// Gives the shader its source, of which what is beyond 2 GiB isn't taken.
     pub fn shader_source(&mut self, shader: u32, source: &str) {
         let length = i32::try_from(source.len()).unwrap_or(i32::MAX);

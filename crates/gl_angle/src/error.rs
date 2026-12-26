@@ -11,6 +11,9 @@ pub enum Error {
     /// The GPU was reset, or its device is gone. No context of before it works
     /// again.
     ContextLost,
+    /// Memory that a picture can't be in as was said.
+    #[cfg(target_os = "linux")]
+    Dmabuf,
     /// EGL's own number for what it is.
     Egl(ffi::EGLint),
 }
@@ -41,6 +44,8 @@ impl fmt::Display for Error {
         match self {
             Self::AlreadyOpen => f.write_str("ANGLE is open already"),
             Self::ContextLost => f.write_str("the GPU was reset"),
+            #[cfg(target_os = "linux")]
+            Self::Dmabuf => f.write_str("no picture is in memory that way"),
             Self::Egl(error) => write!(f, "EGL failed with {error:#x}"),
         }
     }

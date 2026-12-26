@@ -1,13 +1,13 @@
 //! Opening ANGLE.
 
-use gl_angle::{Display, Error, WebGl, gl};
+use gl_angle::{Display, Error, Gpu, WebGl, gl};
 
 use crate::angle::with_angle;
 
 #[test]
 fn it_is_opened_once() {
     with_angle(|display| {
-        assert_eq!(Display::open().err(), Some(Error::AlreadyOpen));
+        assert_eq!(Display::open(Gpu::Any).err(), Some(Error::AlreadyOpen));
         let mut context = display.create_context(WebGl::Two).unwrap();
         let mut gl = display.make_current(&mut context).unwrap();
         let renderer = gl.renderer();
@@ -25,7 +25,7 @@ fn without_a_driver_there_is_none() {
     const INSIDE: &str = "GL_ANGLE_TEST_WITHOUT_A_DRIVER";
     if std::env::var_os(INSIDE).is_some() {
         for _ in 0..2 {
-            let error = Display::open().err();
+            let error = Display::open(Gpu::Any).err();
             assert!(matches!(error, Some(Error::Egl(_))), "{error:?}");
         }
         return;

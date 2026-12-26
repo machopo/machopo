@@ -110,6 +110,7 @@ fn attributes(webgl: WebGl) -> [ffi::EGLint; 17] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Gpu;
 
     /// What the driver sees to is asked for: that isn't seen from outside.
     fn is_robust() {
@@ -132,7 +133,7 @@ mod tests {
     fn a_context_that_goes_is_gone_and_no_longer_the_threads() {
         // SAFETY: it takes nothing.
         let current = || unsafe { ffi::eglGetCurrentContext() };
-        let mut display = Display::open().unwrap();
+        let mut display = Display::open(Gpu::Any).unwrap();
         let [mut one, mut other] =
             [WebGl::One, WebGl::Two].map(|webgl| display.create_context(webgl).unwrap());
         let gone = one.context;

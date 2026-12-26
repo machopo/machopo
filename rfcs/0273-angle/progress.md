@@ -10,7 +10,11 @@
 | 1b. fork 的 CI，三個平台都編得出來、畫得對，和 V8 沒有同名 | ✅ | 2026-12-27 |
 | 1c. 第一個 release | ✅ | 2026-12-27 |
 | 2. crate | ✅ | 2026-12-27 |
-| 3. Linux | | |
+| 3a. `gl_angle`：畫進別人配的 dmabuf，給「畫好了」的記號，指定顯示卡 | ✅ | 2026-12-27 |
+| 3b. `viz_platform`：配兩邊都用的圖，Viz 等記號、還回去 | | |
+| 3c. WebGL 的 thread，GPU process 啟動時打開 ANGLE | | |
+| 3d. Viz 不複製就畫，在 sandbox 裡 | | |
+| 3e. 啟動的代價，文件，整段的檢查 | | |
 | 4. macOS | | |
 | 5. Windows | | |
 
@@ -60,3 +64,12 @@
 - **`ci.py angle --check` 對真的伺服器**：4.6 秒，沒有落後。
 - **整個 workspace**：`cargo test --workspace` 10,605 個過、13 個平常不跑；clippy 和 `cargo fmt --check` 過。
 - **還沒在 Windows 和 macOS 上跑過 `gl_angle` 的測試**：和第 4、5 段一起。
+
+### 3a（2026-12-27，Linux，Radeon 890M）
+
+- `gl_angle`：單元測試 5 個、整合測試 20 個、編譯不過的 5 個，在 RADV 和 lavapipe 上都過。真的畫進 dmabuf、指定顯示卡，要有人配記憶體，在 3d 測。
+- **sync 的擴充不用要**：`GL_OES_EGL_image` 要先跟 ANGLE 要；`GL_OES_EGL_sync` 一直開著，去要反而留下一個錯誤（測試抓到的）。
+- **弄壞程式**：30 個，抓到 24 個（一個是補了測試才抓到：每次給記號都留下一個沒關的檔案）。其餘 6 個：
+  - 畫完沒有 `glFlush`：抓不到，因為 ANGLE 建記號時已經送出；EGL 的規格要呼叫者自己送，留著。
+  - 沒有要 `GL_OES_EGL_image`、沒有記號時沒有等（只有 lavapipe 走這條）：3d 真的畫進去時才看得到，那時再試一次。
+  - 毀掉 EGLImage、記號建好了卻拿不到檔案時的等待、第 31 個位元是 1 的 modifier 沒有濾掉：這兩個驅動上都看不到，靠審查。

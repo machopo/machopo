@@ -5,14 +5,14 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{LazyLock, Mutex};
 
-use gl_angle::{Current, Display, gl};
+use gl_angle::{Current, Display, Gpu, gl};
 
 type Turn = Box<dyn FnOnce(&mut Display) + Send>;
 
 static TURNS: LazyLock<Mutex<Sender<Turn>>> = LazyLock::new(|| {
     let (turns, waiting) = channel::<Turn>();
     std::thread::spawn(move || {
-        let mut display = Display::open().expect("this computer has a driver");
+        let mut display = Display::open(Gpu::Any).expect("this computer has a driver");
         for turn in waiting {
             turn(&mut display);
         }

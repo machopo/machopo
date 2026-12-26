@@ -74,11 +74,15 @@
 mod context;
 mod current;
 mod display;
+#[cfg(target_os = "linux")]
+mod dmabuf;
 mod error;
 mod ffi;
 pub mod gl;
 
 pub use context::{Context, WebGl};
 pub use current::Current;
-pub use display::Display;
+pub use display::{Display, Gpu};
+#[cfg(target_os = "linux")]
+pub use dmabuf::{Dmabuf, DmabufPlane};
 pub use error::Error;
