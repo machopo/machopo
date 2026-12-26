@@ -44,8 +44,8 @@ use protocol::control_channel::{self, SendError};
 use protocol::frame_sink_channel::{self, TILE_REGION_LEN, VizChannel, to_gpu, to_renderer};
 use protocol::gpu_channel::ToClient;
 use protocol::video_decoder::{
-    DecodedPictureInfo, FromVideoDecoder, MAX_PACKETS_ON_THE_WAY, PictureSamples, ToVideoDecoder,
-    VideoCodec, VideoDecoderClientMsg, VideoDecoderMsg,
+    DecodedBy, DecodedPictureInfo, FromVideoDecoder, MAX_PACKETS_ON_THE_WAY, PictureSamples,
+    ToVideoDecoder, VideoCodec, VideoDecoderClientMsg, VideoDecoderMsg,
 };
 use protocol::viz::{
     CompositorFrameSinkMsg, DecodedPictureId, FrameSinkId, Mailbox, SharedImageFormat, ToSink,
@@ -618,9 +618,13 @@ impl Renderer {
                 0 => VideoCodec::H264,
                 _ => VideoCodec::Vp9,
             };
-            let decoder = self
-                .video_decoders
-                .create(codec, PICTURE_INFO.size, rest, wake);
+            let decoder = self.video_decoders.create(
+                DecodedBy::Hardware,
+                codec,
+                PICTURE_INFO.size,
+                rest,
+                wake,
+            );
             assert_eq!(decoder.is_some(), self.gpu.is_some());
             if let (Some(decoder), Some(gpu)) = (decoder, &mut self.gpu) {
                 gpu.hear_decoders();

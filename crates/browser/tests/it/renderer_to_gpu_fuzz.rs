@@ -43,8 +43,8 @@ use ipc::local::{self, Local};
 use protocol::frame_sink_channel::{self, to_renderer};
 use protocol::gpu_channel::{self, RendererChannel, ToGpu, to_browser, to_gpu};
 use protocol::video_decoder::{
-    FromVideoDecoder, PictureSamples, ToVideoDecoder, VideoDecoderClientMsg, VideoDecoderConfig,
-    VideoDecoderMsg,
+    DecodedBy::Hardware, FromVideoDecoder, PictureSamples, ToVideoDecoder, VideoDecoderClientMsg,
+    VideoDecoderConfig, VideoDecoderMsg,
 };
 use protocol::viz::{
     ChildProcessId, DecodedPictureId, FrameSinkBadMessage, FrameSinkId, SinkGrant, ToSink,
@@ -224,11 +224,14 @@ impl Gpu {
         let (gpu, gpu_endpoint) = endpoint::endpoint(gpu_end, gpu_channel::config(false));
         let (to_viz, viz) = unbounded();
         let images = viz::GpuSharedImages::new();
-        let decoders = viz::VideoDecoders::new(images, Box::new(NoDriver), |_| {
+        let decoders = viz::VideoDecoders::new(images, Hardware, Box::new(NoDriver), |_| {
             panic!("something is decoded on no GPU")
         });
         let beside = viz::BesideViz {
-            video_decoders: Some(decoders),
+            video_decoders: viz::AllVideoDecoders {
+                hardware: Some(decoders),
+                software: None,
+            },
             ..viz::BesideViz::default()
         };
         viz::serve_gpu_channel(&handle, gpu_endpoint, gpu, to_viz, beside).open();

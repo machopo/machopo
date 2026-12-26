@@ -1,11 +1,13 @@
-//! A `<video>` whose pictures the computer's GPU decodes, in a whole machopo: its GPU
-//! process is in its sandbox. The other tests' machopos are told not to
-//! ([`shell::DISABLE_ACCELERATED_VIDEO_DECODE_SWITCH`]).
+//! A `<video>` whose pictures the computer's GPU decodes, or the system without it, in a
+//! whole machopo: its GPU process is in its sandbox. The other tests' machopos are told
+//! not to use the GPU ([`shell::DISABLE_ACCELERATED_VIDEO_DECODE_SWITCH`]).
 
+#[cfg(target_os = "macos")]
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use net::test_server::Route;
+use net::test_server::{Route, TestServer};
 use serde_json::{Value, json};
 
 use crate::automation_pipe::{Browser, GPU_PROCESS, script, server};
@@ -33,6 +35,23 @@ const VISITS: &str = "
       return seen;
     })();";
 
+/// What says that there is no decoder in the GPU process that does, of those that were
+/// asked for.
+const HAS_NONE: &str = "a video isn't decoded by the GPU process";
+
+/// The system's software is reached from within the sandbox: only the hardware is found
+/// not to decode it.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_systems_software_decodes_a_video() {
+    let file = "moving.mp4";
+    let (seen, _, said) = visits(&serving(file, "video/mp4"), file, false);
+    let seen: BTreeSet<_> = seen.as_array().unwrap().iter().map(Value::as_str).collect();
+    assert_eq!(seen.len(), 8, "one for each place");
+    assert_eq!(said.matches(HAS_NONE).count(), 1, "{said}");
+    assert!(!said.contains("can't go on"), "{said}");
+}
+
 /// To script, and in the window. On Linux the driver may have been built without H.264,
 /// for the patents on it: that is the CPU's then.
 #[test]
@@ -42,42 +61,51 @@ fn a_video_looks_the_same_whatever_decodes_it() {
     looks_the_same("moving.webm", "video/webm");
 }
 
-fn looks_the_same(file: &str, mime: &str) {
+/// How large it is, and its pixels.
+type Window = ((u64, u64), Vec<u8>);
+
+/// Has a page with the video in `file`.
+fn serving(file: &str, mime: &'static str) -> TestServer {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let video = std::fs::read(dir.join("../media/tests/data").join(file)).unwrap();
     let page = "<!DOCTYPE html><style>body { margin: 0 }</style>
         <video preload=auto src=video></video>";
-    let server = server(&[
+    server(&[
         ("/", Route::ok("text/html", page)),
         ("/video", Route::ok(mime, video)),
-    ]);
-    let of_the_gpu_process = "a video isn't decoded by the GPU process";
+    ])
+}
+
+/// What is seen there, and in the window in the end, and what machopo says.
+fn visits(server: &TestServer, file: &str, by_gpu: bool) -> (Value, Window, String) {
+    let log = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("shell-accelerated-{file}-{by_gpu}.log"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_machopo"));
+    command
+        .args(["--remote-debugging-pipe", "--headless", GPU_PROCESS])
+        .args((!by_gpu).then_some(shell::DISABLE_ACCELERATED_VIDEO_DECODE_SWITCH))
+        .env("RUST_LOG", "viz=info,renderer=info")
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&log).unwrap());
+    let mut browser = Browser::started(&mut command);
+    let session = browser.attach();
+    browser.navigate(&session, &server.url("/"));
+    let seen = script(&mut browser, &session, VISITS, json!([])).unwrap();
+    let window = browser.capture();
+    assert!(browser.end().success());
+    (seen, window, std::fs::read_to_string(&log).unwrap())
+}
+
+fn looks_the_same(file: &str, mime: &'static str) {
     // What Linux's GPU process says that its driver is for, before it is in its sandbox.
     let vp9_alone = "the GPU decodes [Vp9],";
+    // The same for both: the window has the page's address, too, and so its port.
+    let server = serving(file, mime);
     let [by_gpu, by_cpu] = [true, false].map(|by_gpu| {
-        let log = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("shell-accelerated-{file}-{by_gpu}.log"));
-        let mut command = Command::new(env!("CARGO_BIN_EXE_machopo"));
-        command
-            .args(["--remote-debugging-pipe", "--headless", GPU_PROCESS])
-            .args((!by_gpu).then_some(shell::DISABLE_ACCELERATED_VIDEO_DECODE_SWITCH))
-            .env("RUST_LOG", "viz=info,renderer=info")
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&log).unwrap());
-        let mut browser = Browser::started(&mut command);
-        let session = browser.attach();
-        browser.navigate(&session, &server.url("/"));
-        let seen = script(&mut browser, &session, VISITS, json!([])).unwrap();
-        let window = browser.capture();
-        assert!(browser.end().success());
-        let said = std::fs::read_to_string(&log).unwrap();
+        let (seen, window, said) = visits(&server, file, by_gpu);
         // The renderer asks for one, and says so if it has to do without.
         let has_none = !by_gpu || (mime == "video/mp4" && said.contains(vp9_alone));
-        assert_eq!(
-            said.contains(of_the_gpu_process),
-            has_none,
-            "{file}: {said}"
-        );
+        assert_eq!(said.contains(HAS_NONE), has_none, "{file}: {said}");
         assert!(!said.contains("can't go on"), "{file}: {said}");
         (seen, window)
     });

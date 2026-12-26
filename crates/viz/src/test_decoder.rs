@@ -556,6 +556,7 @@ mod tests {
         );
         for track in [vp9, grays()] {
             let config = VideoDecoderConfig {
+                by: protocol::video_decoder::DecodedBy::Hardware,
                 codec: track.codec,
                 extra_data: protocol::BoundedBigBuffer::try_copy_from_slice(track.extra_data)
                     .unwrap(),

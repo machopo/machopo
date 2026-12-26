@@ -20,17 +20,18 @@ use gfx::Size;
 use ipc::LiveTicks;
 use protocol::BoundedBigBuffer;
 use protocol::video_decoder::{
-    DecodedPictureInfo, FromVideoDecoder, MAX_BYTES_ON_THE_WAY, MAX_PACKETS_ON_THE_WAY,
+    DecodedBy, DecodedPictureInfo, FromVideoDecoder, MAX_BYTES_ON_THE_WAY, MAX_PACKETS_ON_THE_WAY,
     MAX_PICTURES_HELD, PictureSamples, ToVideoDecoder, VideoCodec, VideoDecoderClientMsg,
-    VideoDecoderConfig, VideoDecoderMsg, is_for_gpu,
+    VideoDecoderConfig, VideoDecoderMsg,
 };
 use protocol::viz::{ChildProcessId, DecodedPictureId, VideoDecoderId};
 
 use crate::decoded_pictures::{DecodedPicture, DecodingDevice};
 use crate::wgpu_renderer::GpuSharedImages;
 
-/// How many decoders there may be in the process, of all renderers: a page that
-/// has more videos than this decodes the rest by itself. Chromium has 128, and
+/// How many decoders there may be in the process, of all renderers, and as many
+/// that use no hardware: a page that has more videos than this decodes the rest by
+/// itself. Chromium has 128, and
 /// says that 99 in 100 users have no more than 24. NVIDIA's driver is known to
 /// lose the device as a process makes its 51st queue that decodes, and each
 /// decoder has one.
@@ -138,7 +139,7 @@ pub(crate) fn time_of(timestamp: i64) -> Option<Duration> {
 }
 
 /// Makes what decodes on the GPU (Chromium's
-/// `media::GpuMojoMediaClient::CreateVideoDecoder`).
+/// `media::GpuMojoMediaClient::CreateVideoDecoder`), or leaves its pictures there.
 pub trait PictureDecoderFactory: Send + Sync {
     /// How many there may be at once on `gpu`, of any codec, for there to be
     /// another of `_codec`: as many as anywhere, but for a driver that is known to go
@@ -168,9 +169,64 @@ pub trait PictureDecoderFactory: Send + Sync {
     ) -> Result<Box<dyn PictureDecoder>, CantDecode>;
 }
 
-/// All decoders of the process.
+/// What makes the decoders of a process: none where there are none.
+#[derive(Default)]
+pub struct PictureDecoderFactories {
+    pub hardware: Option<Box<dyn PictureDecoderFactory>>,
+    pub software: Option<Box<dyn PictureDecoderFactory>>,
+}
+
+/// All decoders of the process, by what they decode by: each has as many as there may
+/// be, and one that is stuck keeps no one from the others.
+#[derive(Default, Clone)]
+pub struct AllVideoDecoders {
+    pub hardware: Option<Arc<VideoDecoders>>,
+    pub software: Option<Arc<VideoDecoders>>,
+}
+
+impl AllVideoDecoders {
+    /// Those that `factories` make, as [`VideoDecoders::new`] has them.
+    pub fn new(
+        images: &Arc<GpuSharedImages>,
+        factories: PictureDecoderFactories,
+        says_it_decodes: impl Fn(bool) + Clone + Send + Sync + 'static,
+    ) -> Self {
+        let made = |by, factory: Option<_>| {
+            let says_it_decodes = says_it_decodes.clone();
+            Some(VideoDecoders::new(
+                Arc::clone(images),
+                by,
+                factory?,
+                says_it_decodes,
+            ))
+        };
+        let PictureDecoderFactories { hardware, software } = factories;
+        Self {
+            hardware: made(DecodedBy::Hardware, hardware),
+            software: made(DecodedBy::Software, software),
+        }
+    }
+
+    fn that_decode(&self, by: DecodedBy) -> Option<&Arc<VideoDecoders>> {
+        match by {
+            DecodedBy::Hardware => self.hardware.as_ref(),
+            DecodedBy::Software => self.software.as_ref(),
+        }
+    }
+
+    /// Where their pictures are: in one place, whichever it was.
+    fn images(&self) -> Option<&Arc<GpuSharedImages>> {
+        let any = self.hardware.as_ref().or(self.software.as_ref())?;
+        Some(&any.images)
+    }
+}
+
+/// All decoders of the process that decode by one thing.
 pub struct VideoDecoders {
     images: Arc<GpuSharedImages>,
+    /// If it isn't the hardware, the GPU's driver has no part in it: whatever became of
+    /// that doesn't matter, and it is never said that something is decoded.
+    by: DecodedBy,
     factory: Box<dyn PictureDecoderFactory>,
     /// Told that something is decoded on the GPU, before anything is, and that
     /// nothing is any more: not if the GPU was lost meanwhile.
@@ -199,18 +255,20 @@ struct InProcess {
 }
 
 impl VideoDecoders {
-    /// What `factory` makes decodes the renderers' videos, and leaves the
+    /// What `factory` makes decodes the renderers' videos `by` that, and leaves the
     /// pictures on the device that `images` are on. `says_it_decodes` is told
     /// before the driver first has anything to decode, and again once it has
     /// nothing left, if the device is still there: whoever hears of the device,
     /// or of the process, that it has gone then knows what it was doing.
     pub fn new(
         images: Arc<GpuSharedImages>,
+        by: DecodedBy,
         factory: Box<dyn PictureDecoderFactory>,
         says_it_decodes: impl Fn(bool) + Send + Sync + 'static,
     ) -> Arc<Self> {
         Arc::new(Self {
             images,
+            by,
             factory,
             says_it_decodes: Box::new(says_it_decodes),
             stuck: STUCK,
@@ -233,6 +291,11 @@ impl VideoDecoders {
         (self.says_it_decodes)(false);
     }
 
+    /// Whether the GPU's driver decodes by it.
+    fn has_a_driver(&self) -> bool {
+        self.by == DecodedBy::Hardware
+    }
+
     fn state(&self) -> MutexGuard<'_, InProcess> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -240,7 +303,7 @@ impl VideoDecoders {
     /// A place for one more decoder, of `codec` and pictures of `size`, or why
     /// there is none.
     fn admit(self: &Arc<Self>, codec: VideoCodec, size: Size) -> Result<Slot, &'static str> {
-        if !is_for_gpu(size) {
+        if !self.by.is_for(codec, size) {
             return Err("its pictures are too small, or too large");
         }
         let gpu = self.images.gpu().ok_or("there is no GPU")?;
@@ -292,7 +355,7 @@ impl Slot {
     /// is dropped.
     fn decoding_on(&self, device: DecodingDevice) -> Decoding {
         let mut state = self.all.state();
-        if state.decoding == 0 {
+        if state.decoding == 0 && self.all.has_a_driver() {
             (self.all.says_it_decodes)(true);
         }
         state.decoding = state.decoding.saturating_add(1);
@@ -320,7 +383,7 @@ impl Decoding {
     /// It can't go on. Said before it is dropped: that it is then isn't that
     /// all went well.
     fn failed(&self) {
-        if self.device.is_lost() {
+        if self.all.has_a_driver() && self.device.is_lost() {
             self.all.state().lost_the_gpu = true;
         }
     }
@@ -330,7 +393,7 @@ impl Drop for Decoding {
     fn drop(&mut self) {
         let mut state = self.all.state();
         state.decoding = state.decoding.saturating_sub(1);
-        if state.decoding == 0 && !state.lost_the_gpu {
+        if state.decoding == 0 && !state.lost_the_gpu && self.all.has_a_driver() {
             (self.all.says_it_decodes)(false);
         }
     }
@@ -351,8 +414,7 @@ pub struct PastRoom;
 /// no images of.
 pub struct ClientVideoDecoders {
     process: ChildProcessId,
-    /// None if no videos are decoded in this process.
-    all: Option<Arc<VideoDecoders>>,
+    all: AllVideoDecoders,
     tell: Tell,
     give: Give,
     /// It has yet to be given what it asked for.
@@ -393,7 +455,7 @@ impl ClientVideoDecoders {
     /// of their pictures that it asks for.
     pub fn new(
         process: ChildProcessId,
-        all: Option<Arc<VideoDecoders>>,
+        all: AllVideoDecoders,
         tell: impl Fn(FromVideoDecoder) + Send + Sync + 'static,
         give: impl Fn(PictureSamples) + Send + Sync + 'static,
     ) -> Self {
@@ -413,12 +475,12 @@ impl ClientVideoDecoders {
         match msg {
             VideoDecoderMsg::Create(config) => return self.create(id, config),
             VideoDecoderMsg::Release { picture } => {
-                if let Some(all) = &self.all {
+                if let Some(images) = self.all.images() {
                     let id = DecodedPictureId {
                         decoder: id,
                         number: picture,
                     };
-                    all.images.release_decoded_picture(self.process, id);
+                    images.release_decoded_picture(self.process, id);
                 }
             }
             VideoDecoderMsg::Read { picture } => {
@@ -464,7 +526,7 @@ impl ClientVideoDecoders {
             give: Arc::clone(&self.give),
             is_reading: Arc::clone(&self.is_reading),
         };
-        let images = self.all.as_ref().map(|all| &all.images);
+        let images = self.all.images();
         if let Some(picture) =
             images.and_then(|images| images.decoded_picture_to_read(self.process, id))
         {
@@ -503,7 +565,8 @@ impl ClientVideoDecoders {
         id: VideoDecoderId,
         config: VideoDecoderConfig,
     ) -> Result<Arc<Decoder>, &'static str> {
-        let all = self.all.as_ref().ok_or("no video is, in this process")?;
+        let all = self.all.that_decode(config.by);
+        let all = all.ok_or("no video is, in this process")?;
         let slot = all.admit(config.codec, config.size)?;
         let decoder = Arc::new(Decoder::default());
         all.images.decodes(&decoder);
@@ -534,8 +597,8 @@ impl Drop for ClientVideoDecoders {
         for decoder in self.decoders.values() {
             decoder.end();
         }
-        if let Some(all) = &self.all {
-            all.images.release_decoded_pictures_of(self.process);
+        if let Some(images) = self.all.images() {
+            images.release_decoded_pictures_of(self.process);
         }
     }
 }

@@ -16,19 +16,29 @@ pub(crate) struct OutputQueue<T> {
     ready: VecDeque<(Duration, T)>,
     /// When the last that was taken is shown.
     last: Duration,
+    late: Late,
 }
 
-impl<T> Default for OutputQueue<T> {
-    fn default() -> Self {
+/// What becomes of a picture that is shown before the last one was: more came before it
+/// than was said, or the times are anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Late {
+    /// It is an error: another decoder may know better.
+    Fails,
+    /// It is left out: there is no other.
+    IsLeftOut,
+}
+
+impl<T> OutputQueue<T> {
+    pub(crate) fn new(late: Late) -> Self {
         Self {
             waiting: VecDeque::new(),
             ready: VecDeque::new(),
             last: Duration::ZERO,
+            late,
         }
     }
-}
 
-impl<T> OutputQueue<T> {
     /// The next one that is decoded, which is shown at `time`. No more than `depth`
     /// come before one that is shown before them all.
     pub(crate) fn push(&mut self, time: Duration, picture: T, depth: usize) {
@@ -45,18 +55,18 @@ impl<T> OutputQueue<T> {
         self.ready.append(&mut self.waiting);
     }
 
-    /// The next that is shown, if it is known which. It isn't given if it is shown
-    /// before the last one was: more came before it than was said, or the times are
-    /// anything.
+    /// The next that is shown, if it is known which.
     pub(crate) fn pop(&mut self) -> Result<Option<T>, CantDecode> {
-        let Some((time, picture)) = self.ready.pop_front() else {
-            return Ok(None);
-        };
-        if time < self.last {
-            return Err("a picture that is shown before the last one".into());
+        while let Some((time, picture)) = self.ready.pop_front() {
+            if time >= self.last {
+                self.last = time;
+                return Ok(Some(picture));
+            }
+            if self.late == Late::Fails {
+                return Err("a picture that is shown before the last one".into());
+            }
         }
-        self.last = time;
-        Ok(Some(picture))
+        Ok(None)
     }
 }
 
@@ -67,7 +77,11 @@ mod tests {
     /// What comes out as pictures shown at `times` go in, each the number of its
     /// place; and as there are no more.
     fn shown(times: &[u64], depth: usize) -> Result<Vec<Vec<usize>>, String> {
-        let mut queue = OutputQueue::default();
+        shown_if(Late::Fails, times, depth)
+    }
+
+    fn shown_if(late: Late, times: &[u64], depth: usize) -> Result<Vec<Vec<usize>>, String> {
+        let mut queue = OutputQueue::new(late);
         let all = |queue: &mut OutputQueue<usize>| -> Result<_, String> {
             let mut all = Vec::new();
             while let Some(picture) = queue.pop().map_err(|error| error.to_string())? {
@@ -123,10 +137,21 @@ mod tests {
         assert!(shown(&[0, 4, 2, 1], 2).is_ok());
     }
 
+    /// Where no other decoder knows better, the video goes on without it.
+    #[test]
+    fn one_that_should_have_been_out_already_may_be_left_out() {
+        let shown = |times, depth| shown_if(Late::IsLeftOut, times, depth).unwrap().concat();
+        assert_eq!(shown(&[0, 4, 2, 1, 5], 0), [0, 1, 4]);
+        assert_eq!(shown(&[0, 4, 2, 1, 5], 1), [0, 2, 1, 4]);
+        // The last one that is ready may be too late.
+        assert_eq!(shown(&[4, 2], 0), [0]);
+        assert_eq!(shown(&[0, 4, 2, 1, 5], 2), [0, 3, 2, 1, 4]);
+    }
+
     /// As the stream goes on as another.
     #[test]
     fn how_many_wait_may_change() {
-        let mut queue = OutputQueue::default();
+        let mut queue = OutputQueue::new(Late::Fails);
         let at = Duration::from_millis;
         queue.push(at(1), 1, 3);
         queue.push(at(2), 2, 3);

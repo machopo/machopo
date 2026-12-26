@@ -134,6 +134,7 @@ mod tests {
     use std::sync::{Arc, Barrier};
 
     use protocol::BoundedBigBuffer;
+    use protocol::video_decoder::DecodedBy;
 
     use super::*;
     use crate::video_decoders::MOST_DECODERS;
@@ -164,6 +165,7 @@ mod tests {
         let made: Vec<bool> = std::thread::scope(|scope| {
             let make = |codec| {
                 let config = VideoDecoderConfig {
+                    by: DecodedBy::Hardware,
                     codec,
                     extra_data: BoundedBigBuffer::default(),
                     size,

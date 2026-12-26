@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use protocol::BoundedBigBuffer;
 use protocol::video_decoder::{
-    DecodedPictureInfo, MAX_PICTURES_HELD, VideoCodec, VideoDecoderConfig,
+    DecodedBy, DecodedPictureInfo, MAX_PICTURES_HELD, VideoCodec, VideoDecoderConfig,
 };
 
 use super::*;
@@ -23,6 +23,21 @@ use crate::video_decoders::MOST_DECODERS;
 use crate::{
     CantDecode, Decoded, PictureDecoder, PictureDecoderFactory, SizeChanged, UnfinishedPicture,
 };
+
+/// A sample of `media_ffmpeg`'s, and how large its pictures are.
+#[cfg(target_os = "macos")]
+macro_rules! small {
+    ($name:literal, $width:literal, $height:literal) => {{
+        let file = include_bytes!(concat!(
+            "../../../../../../media_ffmpeg/tests/samples/",
+            $name,
+            ".packets"
+        ));
+        Track::read(Size::new($width, $height), file).unwrap()
+    }};
+}
+#[cfg(target_os = "macos")]
+pub(super) use small;
 
 /// What makes this system's decoders.
 fn decoders() -> impl PictureDecoderFactory {
@@ -47,7 +62,8 @@ fn has_decoder_of(track: &Track) -> bool {
         return true;
     }
     let decoders = decoders();
-    let made = Screen::new(track).maker(&decoders, track).decoder();
+    let decoders = (DecodedBy::Hardware, &decoders as &dyn PictureDecoderFactory);
+    let made = Screen::new(track).maker(decoders, track).decoder();
     if let Err(error) = &made {
         println!("skipped: there is no decoder of H.264: {error}");
     }
@@ -71,10 +87,13 @@ fn a_driver_decodes_for_its_own_gpu() {
 
 /// The packet of [`moving`] that decoding may start at too: pictures shown
 /// before its own come after it, and are made from others of before it.
-const KEY_MIDWAY: usize = 9;
+pub(super) const KEY_MIDWAY: usize = 9;
 
 /// That of [`hidden`], which none goes back past.
 const VP9_KEY_MIDWAY: usize = 12;
+
+/// What makes decoders, and what they decode by.
+pub(super) type By<'a> = (DecodedBy, &'a dyn PictureDecoderFactory);
 
 /// Makes the decoders of a track.
 struct Maker<'a> {
@@ -115,11 +134,12 @@ impl Screen {
         }
     }
 
-    fn maker<'a>(&self, of: &'a dyn PictureDecoderFactory, track: &Track) -> Maker<'a> {
+    fn maker<'a>(&self, (by, of): By<'a>, track: &Track) -> Maker<'a> {
         Maker {
             of,
             device: device(&self.display),
             config: VideoDecoderConfig {
+                by,
                 codec: track.codec,
                 extra_data: BoundedBigBuffer::try_copy_from_slice(track.extra_data).unwrap(),
                 size: track.size,
@@ -195,7 +215,7 @@ fn decode(
 fn by_the_cpu(screen: &mut Screen, track: &Track, packets: Range<usize>) -> Vec<Drawn> {
     let textures = PictureTextures::ALL.last().unwrap();
     let decoders = SoftwareDecoders::new(*textures);
-    let maker = &screen.maker(&decoders, track);
+    let maker = &screen.maker((DecodedBy::Hardware, &decoders), track);
     let mut decoder = maker.decoder().unwrap();
     let mut drawn = Vec::new();
     let times = &track.times();
@@ -230,18 +250,33 @@ fn the_gpu_decodes_what_the_cpu_does() {
     tracks.push((&moving, KEY_MIDWAY));
     let (hidden, odd) = (hidden(), odd());
     tracks.extend([(&hidden, 0), (&odd, 0), (&hidden, VP9_KEY_MIDWAY)]);
+    tracks.retain(|(track, _)| has_decoder_of(track));
+    decode_the_same((DecodedBy::Hardware, &decoders()), &tracks);
+}
+
+/// Where this program has no decoder of its own for them, down to the smallest that the
+/// hardware is given.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "the GPU's driver decodes: by hand, one at a time"]
+fn the_gpu_decodes_small_pictures() {
+    let _gpu = gpu();
+    let (small, smallest) = (small!("h264", 178, 146), small!("h264_colors", 64, 64));
+    let tracks = [(&small, 0), (&smallest, 0)];
+    decode_the_same((DecodedBy::Hardware, &decoders()), &tracks);
+}
+
+/// What `decoders` make of each of `tracks`, from that packet on, is what the CPU does.
+pub(super) fn decode_the_same(decoders: By<'_>, tracks: &[(&Track, usize)]) {
     for (track, from) in tracks {
-        if !has_decoder_of(track) {
-            continue;
-        }
+        let (track, from) = (*track, *from);
         let times = &track.times();
-        let decoders = decoders();
         let mut screen = Screen::new(track);
         let packets = from..track.packets.len();
         let expected = by_the_cpu(&mut screen, track, packets.clone());
-        assert!(expected.len() >= packets.len() - 3, "{}", expected.len());
+        assert!(expected.len() + 3 >= packets.len(), "{}", expected.len());
 
-        let maker = &screen.maker(&decoders, track);
+        let maker = &screen.maker(decoders, track);
         let mut decoder = maker.decoder().unwrap();
         let mut drawn = Vec::new();
         let by = (maker, &mut decoder);
@@ -284,7 +319,7 @@ fn a_surface_is_imported_once() {
             continue;
         }
         let (times, decoders, screen) = (&track.times(), decoders(), Screen::new(track));
-        let maker = &screen.maker(&decoders, track);
+        let maker = &screen.maker((DecodedBy::Hardware, &decoders), track);
         let mut decoder = maker.decoder().unwrap();
         let before = textures();
         let (packets, mut pictures) = (0..track.packets.len(), 0);
@@ -306,15 +341,18 @@ fn a_stream_goes_on_as_another() {
     let _gpu = gpu();
     // The second is decoded to as large pictures as the first, but shows more of them,
     // and shows them as they come.
-    goes_on(&[moving(), grays(), full_range(), moving()]);
-    goes_on(&[hidden(), odd(), hidden()]);
+    let h264 = [moving(), grays(), full_range(), moving()];
+    if has_decoder_of(&h264[0]) {
+        goes_on((DecodedBy::Hardware, &decoders()), &h264);
+    }
+    goes_on(
+        (DecodedBy::Hardware, &decoders()),
+        &[hidden(), odd(), hidden()],
+    );
 }
 
-fn goes_on(tracks: &[Track]) {
+pub(super) fn goes_on(decoders: By<'_>, tracks: &[Track]) {
     let track = &Track::joined(tracks);
-    if !has_decoder_of(track) {
-        return;
-    }
     let mut screen = Screen::new(track);
     // Of one that doesn't say what its colors are, FFmpeg says what the one before did,
     // or the next one, once it has read that. So each is decoded by itself, but where
@@ -341,8 +379,7 @@ fn goes_on(tracks: &[Track]) {
     }
     let packets = 0..track.packets.len();
     assert_eq!(expected.len(), packets.len());
-    let decoders = decoders();
-    let maker = &screen.maker(&decoders, track);
+    let maker = &screen.maker(decoders, track);
     let mut decoder = maker.decoder().unwrap();
     let mut drawn = Vec::new();
     let by = (maker, &mut decoder);
@@ -376,7 +413,7 @@ fn another_size_without_a_key_is_an_error() {
     let last = expected.pop().unwrap();
     assert_eq!(last.info.size, Size::new(640, 352));
 
-    let maker = &screen.maker(&decoders, track);
+    let maker = &screen.maker((DecodedBy::Hardware, &decoders), track);
     let mut decoder = maker.decoder().unwrap();
     let mut drawn = Vec::new();
     let by = (maker, &mut decoder);
@@ -409,7 +446,7 @@ fn what_the_stream_says_is_too_small_is_refused() {
     let file = include_bytes!("../../../../../../media_ffmpeg/tests/samples/vp9.packets");
     let track = &Track::read(Size::new(640, 360), file).unwrap();
     let (times, decoders, screen) = (&track.times(), decoders(), Screen::new(track));
-    let maker = &screen.maker(&decoders, track);
+    let maker = &screen.maker((DecodedBy::Hardware, &decoders), track);
     let mut decoder = maker.decoder().unwrap();
     let by = (maker, &mut decoder);
     let decoded = decode(by, (track, times), 0..1, |_| panic!("it isn't for the GPU"));
@@ -422,10 +459,13 @@ fn what_the_stream_says_is_too_small_is_refused() {
 #[ignore = "the GPU's driver decodes: by hand, one at a time"]
 fn what_is_shown_may_start_after_a_key() {
     let _gpu = gpu();
-    let track = &moving();
-    if !has_decoder_of(track) {
-        return;
+    if has_decoder_of(&moving()) {
+        starts_after_a_key((DecodedBy::Hardware, &decoders()));
     }
+}
+
+pub(super) fn starts_after_a_key(decoders: By<'_>) {
+    let track = &moving();
     let mut screen = Screen::new(track);
     let packets = 0..track.packets.len();
     let mut expected = by_the_cpu(&mut screen, track, packets.clone());
@@ -434,8 +474,7 @@ fn what_is_shown_may_start_after_a_key() {
     assert_eq!(expected.len(), packets.len() - 7);
     let times = track.times().into_iter();
     let times: Vec<_> = times.map(|time| time.filter(is_shown)).collect();
-    let decoders = decoders();
-    let maker = &screen.maker(&decoders, track);
+    let maker = &screen.maker(decoders, track);
     let mut decoder = maker.decoder().unwrap();
     let mut drawn = Vec::new();
     let by = (maker, &mut decoder);
@@ -454,20 +493,19 @@ fn what_is_shown_may_start_after_a_key() {
 #[ignore = "the GPU's driver decodes: by hand, one at a time"]
 fn as_many_decoders_as_there_may_be_decode_at_once() {
     let _gpu = gpu();
-    decode_at_once(&moving());
-    decode_at_once(&hidden());
+    for track in [moving(), hidden()] {
+        if has_decoder_of(&track) {
+            decode_at_once((DecodedBy::Hardware, &decoders()), &track);
+        }
+    }
 }
 
-fn decode_at_once(track: &Track) {
-    if !has_decoder_of(track) {
-        return;
-    }
+pub(super) fn decode_at_once(decoders: By<'_>, track: &Track) {
     let times = &track.times();
     let mut screen = Screen::new(track);
     let packets = 0..track.packets.len();
     let expected = by_the_cpu(&mut screen, track, packets.clone());
-    let decoders = decoders();
-    let maker = &screen.maker(&decoders, track);
+    let maker = &screen.maker(decoders, track);
     // None begins before all are there, or goes before all are done, whatever
     // becomes of the others.
     let all_there = std::sync::Barrier::new(MOST_DECODERS);

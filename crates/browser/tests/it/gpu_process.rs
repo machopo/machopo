@@ -64,7 +64,8 @@ fn child() {
         // the end. The watchdog is tried in machopo's own GPU process.
         Some("viz") => {
             let sandbox = viz::GpuSandbox::BeforeViz;
-            let exit = viz::run_gpu_process(channel, viz::Watchdog::Off, sandbox, None);
+            let exit =
+                viz::run_gpu_process(channel, viz::Watchdog::Off, sandbox, Default::default());
             if let Some(ended) = std::env::var_os(ENDED) {
                 std::fs::write(ended, format!("{exit:?}")).expect("how it ended, written");
             }
@@ -75,21 +76,58 @@ fn child() {
             let textures = PictureTextures::ALL.last().expect("this system's");
             let decoders = Box::new(SoftwareDecoders::new(*textures));
             let sandbox = viz::GpuSandbox::BeforeViz;
-            let exit = viz::run_gpu_process(channel, viz::Watchdog::Off, sandbox, Some(decoders));
+            let exit = viz::run_gpu_process(
+                channel,
+                viz::Watchdog::Off,
+                sandbox,
+                in_place_of_hardware(decoders),
+            );
             std::process::exit(if exit == viz::GpuExit::Ended { 0 } else { 3 });
         }
         // The same, but for one codec alone.
         Some("viz that decodes H.264") => {
             let decoders = Box::new(crate::video_element::H264Alone);
             let sandbox = viz::GpuSandbox::BeforeViz;
-            let exit = viz::run_gpu_process(channel, viz::Watchdog::Off, sandbox, Some(decoders));
+            let exit = viz::run_gpu_process(
+                channel,
+                viz::Watchdog::Off,
+                sandbox,
+                in_place_of_hardware(decoders),
+            );
             std::process::exit(if exit == viz::GpuExit::Ended { 0 } else { 3 });
         }
         // Viz, and decoders that see nothing but white.
         Some("viz that sees white") => {
             let decoders = Box::new(crate::video_element::White);
             let sandbox = viz::GpuSandbox::BeforeViz;
-            let exit = viz::run_gpu_process(channel, viz::Watchdog::Off, sandbox, Some(decoders));
+            let exit = viz::run_gpu_process(
+                channel,
+                viz::Watchdog::Off,
+                sandbox,
+                in_place_of_hardware(decoders),
+            );
+            std::process::exit(if exit == viz::GpuExit::Ended { 0 } else { 3 });
+        }
+        // The same without the hardware's: in the place of the system's software.
+        #[cfg(target_os = "macos")]
+        Some("viz whose software sees white") => {
+            let decoders = viz::PictureDecoderFactories {
+                hardware: None,
+                software: Some(Box::new(crate::video_element::White)),
+            };
+            let sandbox = viz::GpuSandbox::BeforeViz;
+            let exit = viz::run_gpu_process(channel, viz::Watchdog::Off, sandbox, decoders);
+            std::process::exit(if exit == viz::GpuExit::Ended { 0 } else { 3 });
+        }
+        // Viz, and the decoder of the system's that uses no hardware.
+        #[cfg(target_os = "macos")]
+        Some("viz with the system's software") => {
+            let decoders = viz::PictureDecoderFactories {
+                hardware: None,
+                software: Some(Box::new(viz::VideoToolboxDecoders)),
+            };
+            let sandbox = viz::GpuSandbox::BeforeViz;
+            let exit = viz::run_gpu_process(channel, viz::Watchdog::Off, sandbox, decoders);
             std::process::exit(if exit == viz::GpuExit::Ended { 0 } else { 3 });
         }
         // Viz, which its sandbox says isn't to draw with the device made.
@@ -98,7 +136,8 @@ fn child() {
                 Box::new(|_| Err("not with this device".to_owned()))
             });
             let sandbox = viz::GpuSandbox::OnceDeviceMade(before);
-            let exit = viz::run_gpu_process(channel, viz::Watchdog::Off, sandbox, None);
+            let exit =
+                viz::run_gpu_process(channel, viz::Watchdog::Off, sandbox, Default::default());
             std::process::exit(if exit == viz::GpuExit::Ended { 0 } else { 3 });
         }
         // Viz, whose sandbox lets it draw with nothing, and says whether the driver
@@ -109,7 +148,12 @@ fn child() {
             });
             let sandbox = viz::GpuSandbox::OnceDeviceMade(before);
             let decoders = Box::new(Opens(|| IS_OPEN.store(true, Ordering::SeqCst)));
-            let exit = viz::run_gpu_process(channel, viz::Watchdog::Off, sandbox, Some(decoders));
+            let exit = viz::run_gpu_process(
+                channel,
+                viz::Watchdog::Off,
+                sandbox,
+                in_place_of_hardware(decoders),
+            );
             std::process::exit(if exit == viz::GpuExit::Ended { 0 } else { 3 });
         }
         // Viz, whose sandbox says whether WebGL's thread is there, and can't be entered.
@@ -133,7 +177,12 @@ fn child() {
         Some("viz whose driver ends it") => {
             let sandbox = viz::GpuSandbox::BeforeViz;
             let decoders = Box::new(Opens(|| std::process::exit(1)));
-            let exit = viz::run_gpu_process(channel, viz::Watchdog::Off, sandbox, Some(decoders));
+            let exit = viz::run_gpu_process(
+                channel,
+                viz::Watchdog::Off,
+                sandbox,
+                in_place_of_hardware(decoders),
+            );
             std::process::exit(if exit == viz::GpuExit::Ended { 0 } else { 3 });
         }
         // Not Viz: what no Viz sends, and then it stays.
@@ -181,6 +230,16 @@ fn child() {
             stay()
         }
         other => panic!("no such role: {other:?}"),
+    }
+}
+
+/// Those that `hardware` makes, and no others.
+fn in_place_of_hardware(
+    hardware: Box<dyn viz::PictureDecoderFactory>,
+) -> viz::PictureDecoderFactories {
+    viz::PictureDecoderFactories {
+        hardware: Some(hardware),
+        software: None,
     }
 }
 

@@ -12,8 +12,8 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use gfx::{Rect, Size};
 use protocol::control_channel::SendError;
 use protocol::video_decoder::{
-    DecodedPictureInfo, FromVideoDecoder, MAX_PICTURES_HELD, PictureSamples, ToVideoDecoder,
-    VideoCodec, VideoDecoderConfig,
+    DecodedBy, DecodedPictureInfo, FromVideoDecoder, MAX_PICTURES_HELD, PictureSamples,
+    ToVideoDecoder, VideoCodec, VideoDecoderConfig,
 };
 use protocol::viz::ChildProcessId;
 use renderer::video_decoder::{
@@ -72,7 +72,12 @@ impl Decoders {
         factory: impl PictureDecoderFactory + 'static,
     ) -> Self {
         wait_until("Viz has a GPU", || images.decoding_device().is_some());
-        let of_viz = VideoDecoders::new(images.clone(), Box::new(factory), |_| ());
+        let of_viz = VideoDecoders::new(
+            images.clone(),
+            DecodedBy::Hardware,
+            Box::new(factory),
+            |_| (),
+        );
         let (to_viz, from_renderer) = unbounded::<Option<ToVideoDecoder>>();
         let (to_renderer, from_viz) = unbounded();
         let process = ChildProcessId::BROWSER;
@@ -81,7 +86,10 @@ impl Decoders {
         let (tell, give) = (say.clone(), say);
         let mut of_client = ClientVideoDecoders::new(
             process,
-            Some(of_viz),
+            viz::AllVideoDecoders {
+                hardware: Some(of_viz),
+                software: None,
+            },
             move |msg| tell(ToRenderer::Said(msg)),
             move |samples| give(ToRenderer::Read(samples)),
         );
@@ -120,7 +128,9 @@ impl Decoders {
             // Who plays it may have gone.
             let _ = wake.send(());
         });
-        let decoder = self.of_renderer.create(codec, size, extra_data, wake);
+        let decoder = self
+            .of_renderer
+            .create(DecodedBy::Hardware, codec, size, extra_data, wake);
         (decoder.expect("one to try"), woken)
     }
 }

@@ -1731,7 +1731,7 @@ fn a_gpu_may_decode_videos_unless_machopo_is_told_otherwise() {
         browser.capture();
         assert!(browser.end().success());
         let said = std::fs::read_to_string(&log).unwrap();
-        let does_not = said.contains("no videos are decoded here, as the browser says");
+        let does_not = said.contains("the GPU decodes no videos, as the browser says");
         assert_eq!(does_not, name == "doesnt", "{said}");
     }
 }

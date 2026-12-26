@@ -88,8 +88,10 @@ impl From<Error> for VideoDecoderError {
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// Makes decoders that do their work elsewhere: whoever plays a file is given
-/// this, as is an [`AudioSinkFactory`](crate::AudioSinkFactory), and tries what
-/// it makes before it [decodes the file itself](crate::video_decoder).
+/// some of these, as an [`AudioSinkFactory`](crate::AudioSinkFactory), and tries
+/// what each makes in its turn before it
+/// [decodes the file itself](crate::video_decoder) (Chromium's
+/// `media::DecoderSelector`).
 pub trait VideoDecoderFactory: Send + Sync {
     /// One for tracks like `config`, if there is one to try. Whether it can do
     /// it may turn out later: it is [`Lost`](VideoDecoderError::Lost) then.

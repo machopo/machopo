@@ -46,7 +46,12 @@ RFC 0271 的下載檔可以直接用這一種，不用另外做一個開關。
 
 ### H.264
 
-**macOS**：已經是 VideoToolbox（RFC 0267），系統自己解析。要改的只有寬 128、高 360 以下的，現在留給 CPU，之後也交給它；RFC 0267 試過 64 × 64 到 1366 × 768，像素都和軟體的一樣。
+**macOS**：已經是 VideoToolbox（RFC 0267），系統自己解析。要加的是它自己的軟體解碼器，和把寬 128、高 360 以下的也交給它：
+
+- 建解碼器的訊息多說由誰解：`DecodedBy::Hardware` 或 `Software`（WebCodecs 的 `HardwareAcceleration`）。player 依序試：硬體、VideoToolbox 的軟體、renderer 裡的 FFmpeg（1d 拿掉），換的時候從上一個 key frame 接著解，和現在從硬體換成 FFmpeg 一樣（Chromium 的 `DecoderSelector`）。不選「GPU process 自己換、renderer 不用知道」：GPU process 要另外留著從上一個 key frame 起的封包，player 本來就留著。
+- 軟體的不經過驅動，所以和硬體的分開算：各有 32 個名額、各自判斷卡住；顯示卡出過錯、`--disable-accelerated-video-decode` 時照樣用，也不對 Browser 說在解影片。
+- 硬體的從 64 × 64 起（RFC 0267 試過 64 × 64 到 1366 × 768，像素都和軟體的一樣），更小的直接用軟體的；交錯的由 GPU process 讀參數時說不行，換成軟體的。軟體的只收 16 × 16 以上：再小的它都說不行（`details.md` 的「VideoToolbox 的軟體解碼器」）。
+- 比上一張還早的畫面，硬體的照舊說不行、換下一個；軟體的丟掉那一張，因為後面沒有別的了。
 
 **Windows 和 Linux**：現在是 FFmpeg 解析、顯示卡解像素（RFC 0265、RFC 0270）。有兩種做法，各自在那一段之前定（「待決定」第 1 條）：FFmpeg 只留解析，或連解析都交給系統（Windows 的 Media Foundation、Linux 使用者裝的 `libavcodec`）。前一種要改的最少，但是專利的疑慮還在，也沒有找到別的瀏覽器為了避開專利而這樣做（`details.md` 的「只留解析有沒有專利的問題」）。
 
@@ -156,7 +161,7 @@ RFC 0258 當時不選「只用系統的硬體解碼，不要軟體」，理由�
 
 6. **macOS 上硬體解不了 H.264 時，用 VideoToolbox 自己的軟體解碼器**（2026-12-27）：先只要硬體的，說不行才放寬。Mac 上的自動測試只用軟體的，照舊不碰顯示卡。
    - 為什麼：RFC 0267 只要硬體的，是因為後面有 FFmpeg；拿掉之後，不用它就沒有退路。同一套呼叫，只差一個設定，不用自己帶任何 H.264 的程式。
-   - 試過：四部測試的影片，和 1080p、4K，像素和 FFmpeg 的相同（`details.md` 的「VideoToolbox 的軟體解碼器」）。壞掉的封包、中途換大小、好幾部同時解還沒有試，做的時候要有測試。
+   - 試過：測試的影片、1080p、4K、16 × 16 起的小影片，像素和 FFmpeg 的相同；壞掉的封包、中途換大小、好幾部同時解都沒有問題（`details.md` 的「VideoToolbox 的軟體解碼器」）。代價是交錯的影片顏色有一小塊不對，是系統的錯，寫在 `docs/limitations.md`。
    - 不選只用硬體：少一條路，但是硬體不收的就播不了，Mac 上的 H.264 測試也只能跳過或用顯示卡跑。
    - CI 不受影響：它只在 Linux 上跑，第 3 段之前 Linux 的 FFmpeg 還有 H.264。
 

@@ -219,6 +219,7 @@ objc2-video-toolbox = { version = "0.3", default-features = false, features = [
     "VTDecompressionProperties",
     "VTDecompressionSession",
     "VTErrors",
+    "VTSession",
     "VTUtilities",
     "block2",
     "objc2",

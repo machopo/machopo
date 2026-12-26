@@ -112,14 +112,14 @@ Renderer 可以是 Browser process 裡的 thread，也可以是自己的 process
 
 **影片可以在 GPU process 裡解碼**（Chromium 的 `MojoVideoDecoder` 和 `MojoVideoDecoderService`；`protocol::video_decoder`）：renderer 把還沒解開的封包從它和 GPU process 之間的通道送過去，解好的畫面留在 Viz 的 device 的 texture 上，renderer 只聽到第幾張、什麼時間，用 `CreateDecodedImage` 把它變成自己的 shared image，像素不經過 CPU。
 
-- 播 `<video>` 的 `media::Player` 先試它（`media::VideoDecoderFactory`），寬 128 高 360 以上才有。renderer 這一側是 `renderer` 的 `video_decoder`（`GpuVideoDecoders`、`GpuVideoDecoder`）：交一包、拿一張，都不等 GPU process；通道斷了、解碼器說不行、10 秒沒有回答，都是同一個 `Lost`，這部影片之後改用 renderer 裡的軟體解碼器，從最後一個 key frame 接著解。一張畫面在 Viz 只能變成一次 shared image，所以 player 還拿著它的時候那個 image 都留著（暫停時不在接下來要顯示的裡面，再播又要用到）。GPU process 那一側是 `viz` 的 `video_decoders`（`ClientVideoDecoders` 在 IO thread 上收，每個解碼器一條 `VideoDecoder` thread），真的解碼器由 `run_gpu_process` 的 `PictureDecoderFactory` 給。
+- 播 `<video>` 的 `media::Player` 先試它（`media::VideoDecoderFactory`，可以有好幾個，照順序試：Chromium 的 `DecoderSelector`）：先是顯示卡的，macOS 的 H.264 再來是系統自己用 CPU 解的，最後才是 renderer 裡的。顯示卡的只收寬 128 高 360 以上的，macOS 的 H.264 是 64 × 64 以上（`protocol` 的 `DecodedBy::is_for`）。renderer 這一側是 `renderer` 的 `video_decoder`（`GpuVideoDecoders`、`GpuVideoDecoder`）：交一包、拿一張，都不等 GPU process；通道斷了、解碼器說不行、10 秒沒有回答，都是同一個 `Lost`，這部影片之後改用下一個，從最後一個 key frame 接著解。一張畫面在 Viz 只能變成一次 shared image，所以 player 還拿著它的時候那個 image 都留著（暫停時不在接下來要顯示的裡面，再播又要用到）。GPU process 那一側是 `viz` 的 `video_decoders`（`ClientVideoDecoders` 在 IO thread 上收，每個解碼器一條 `VideoDecoder` thread），真的解碼器由 `run_gpu_process` 的 `PictureDecoderFactory` 給。顯示卡的和系統用 CPU 解的各是一個 `VideoDecoders`（`AllVideoDecoders`）：各有自己的名額，一邊卡住不影響另一邊；後者不經過驅動，所以不對 Browser 說在解影片，顯示卡出過錯、Browser 說不要用顯示卡解時照樣用。
 - script 畫一張畫面時（`media` 的 `PictureOnGpu::copy`，`renderer` 的 `TrackPicture`），renderer 向 GPU process 要那一張回來（`VideoDecoderMsg::Read`，Firefox 的 `RemoteMediaManager` 的 `Readback`；Chromium 在顯示卡上直接畫進 canvas 的圖片），影片照樣由顯示卡解。要的那條 thread 等它，最多和等解碼器一樣久（10 秒）；一個 process 一次一張，其他 thread 排隊，同一張只讀一次。讀完 script 那邊就不再拿著 GPU 上的那一張；拿了很多張都沒畫時，影像的 thread 先替它讀最舊的，解碼器才有得用。像素放在訊息裡：這個通道只有 renderer 那一端能寫共用記憶體。畫面在 renderer 還回去之前都讀得到，做成 image 之後也是；讀的時候解碼器不會拿回去寫。
 - 上限：在路上 4 包、共 16 MiB，renderer 手上 8 張（滿了解碼停下來等），整個 GPU process 32 個；已知會出錯的顯示卡和驅動少一點或不給（`viz` 的 `gpu_driver_bug_list`，Chromium 的 `GpuDriverBugList`）。
 - 解碼和 Viz 共用一個 device：解碼弄壞它時 GPU process 整個換掉。GPU process 開始和停止解碼時告訴 Browser（`VizHostMsg::DecodesVideos`）；它在解碼時結束的話，這次執行之後的 GPU process 都不解（`GpuPreferences::decodes_videos`），所以影片最多弄掉它一次。`machopo` 預設打開，`--disable-accelerated-video-decode` 關掉；在別的 process 裡（測試）起的瀏覽器預設不解。
-- 建解碼器的訊息說得出格式（`VideoCodec`：H.264 或 VP9）。這個系統的解碼器不會的、或這張顯示卡解那種格式會出錯的，GPU process 說不行，renderer 換成軟體；renderer 不照系統判斷，都先問一次。
+- 建解碼器的訊息說得出格式（`VideoCodec`：H.264 或 VP9）和由誰解（`DecodedBy`）。這個系統的解碼器不會的、或這張顯示卡解那種格式會出錯的，GPU process 說不行，renderer 換下一個；顯示卡的，renderer 不照系統判斷，都先問一次。
 - 真的解碼器，畫面都不複製：
   - Windows：H.264 和 VP9，顯示卡解（`viz` 的 `D3d12VideoDecoders`，Chromium 的 `D3DVideoDecoder`），FFmpeg 解析、經過 D3D12 解像素（`media_ffmpeg` 的 `D3d12VideoDecoder`）。VP9 中途換了大小時（`viz` 的 `SizeChanged`），解碼的 thread 把之前的畫面交出去、另外建一個解碼器、同一包再送一次；那一包要用到前面的畫面時（不是 key frame）新的也解不了，換成軟體。一次只建一個：device 裡解碼的那一半第一次有人要時才建，同時要的會說沒有。
-  - macOS：H.264 和 VP9，VideoToolbox（`viz` 的 `VideoToolboxDecoders`，Chromium 的 `VideoToolboxVideoDecoder`；呼叫系統的在 `viz_platform` 的 `macos::video_toolbox`）。系統另外開的 process 解析和解碼，GPU process 只讀 H.264 的 SPS（`h264_stream`）和 VP9 每張的開頭（`vp9_stream`），H.264 的照封包的時間排出顯示的順序（`video_toolbox_output_queue`）；一張是一塊 IOSurface，兩個 plane 各是一張 Metal texture。解碼不經過 Viz 的 device，出錯時弄不掉它。
+  - macOS：H.264 和 VP9，VideoToolbox（`viz` 的 `VideoToolboxDecoders`，Chromium 的 `VideoToolboxVideoDecoder`；呼叫系統的在 `viz_platform` 的 `macos::video_toolbox`）。系統另外開的 process 解析和解碼，GPU process 只讀 H.264 的 SPS（`h264_stream`）和 VP9 每張的開頭（`vp9_stream`），H.264 的照封包的時間排出顯示的順序（`video_toolbox_output_queue`）；一張是一塊 IOSurface，兩個 plane 各是一張 Metal texture。解碼不經過 Viz 的 device，出錯時弄不掉它。H.264 用 CPU 解的是同一套，只差要系統的哪一種解碼器；它也收交錯的影片，比上一張還早的畫面丟掉那一張（顯示卡的說不行，換下一個）。
   - Linux：H.264 和 VP9，看驅動有哪些（`viz` 的 `VaapiVideoDecoders`，Chromium 的 `VaapiVideoDecoder`），FFmpeg 解析、經過 VA-API 解像素（`media_ffmpeg` 的 `VaapiVideoDecoder`；libva 執行時才載入，沒有裝時由 CPU 解）。解碼器輪流解進幾個 surface，每個是一塊 dmabuf，兩個 plane 第一次用到時各匯入成一個 Vulkan 的 image（`viz_platform` 的 `linux::ImportedPlane`），留到解碼器換一批 surface 或關掉；每張畫面在上面另外包一張 texture。不能每張匯入一次：拿掉一個時，核心要等這個 process 還沒做完的解碼全部做完，下一次畫就晚了。它的驅動和 Viz 畫圖的是兩份：建好 Viz 的 device 之後、進 sandbox 之前打開（`VideoDecoders::open_driver`），用 PCI 位址找同一張顯示卡的。打開也算在解碼：驅動一打開就弄掉 GPU process 時，下一個不打開。
 - 測試用的解碼器在 CPU 上解，把畫面放進一樣的 texture（`viz::test_decoder`）。
 
@@ -333,9 +333,9 @@ canvas 的快照是沒有 mipmap 的雙線性，`<img>` 和背景有 mipmap；2D
 | 拆檔案：MP4、WebM、MP3、`.aac` | `media` 自己的 | 同左 | 同左 |
 | 拆檔案：WAV、FLAC、Ogg | `symphonia` | 同左 | 同左 |
 | 聲音輸出，都經過 `cpal` | WASAPI | Core Audio | PulseAudio 的協定（PipeWire 也說它），沒有聲音伺服器時是 ALSA |
-| 硬體解碼（先試，不行時換成上面的） | H.264 和 VP9，寬 128、高 360 以上：GPU process 裡 FFmpeg 解析、顯示卡經過 Direct3D 12 解 | 一樣的格式和大小，GPU process 直接交給 VideoToolbox | 一樣的大小，GPU process 裡 FFmpeg 解析、顯示卡經過 VA-API 解；H.264 看發行版的驅動有沒有，NVIDIA 和 25.0.5 之前的 Mesa 不用 |
+| 硬體解碼（先試，不行時換成上面的） | H.264 和 VP9，寬 128、高 360 以上：GPU process 裡 FFmpeg 解析、顯示卡經過 Direct3D 12 解 | 一樣的格式，GPU process 直接交給 VideoToolbox；H.264 是 64 × 64 以上，不行時（交錯的也是）再試 VideoToolbox 用 CPU 解的，更小的（16 × 16 以上）直接用它 | 一樣的大小，GPU process 裡 FFmpeg 解析、顯示卡經過 VA-API 解；H.264 看發行版的驅動有沒有，NVIDIA 和 25.0.5 之前的 Mesa 不用 |
 
-除了 macOS 的 AAC，解碼和拆檔案不用系統內建的（AVFoundation、Media Foundation、GStreamer），所以三個平台播得了的格式幾乎一樣（差在哪裡在 `docs/limitations.md` 的「影音」）。加格式、換解碼器、哪個平台接上硬體解碼時，這張表跟著改。為什麼選它們在上面的表；播不了哪些在 `docs/limitations.md` 的「影音」；哪種檔案由誰拆、由誰解的細節在 `crates/media/README.md` 的「拆和解怎麼運作」，各平台的聲音裝置要注意什麼在 `crates/audio/README.md` 的「裝置」。
+除了 macOS 的 AAC 和 H.264，解碼和拆檔案不用系統內建的（AVFoundation、Media Foundation、GStreamer），所以三個平台播得了的格式幾乎一樣（差在哪裡在 `docs/limitations.md` 的「影音」）。加格式、換解碼器、哪個平台接上硬體解碼時，這張表跟著改。為什麼選它們在上面的表；播不了哪些在 `docs/limitations.md` 的「影音」；哪種檔案由誰拆、由誰解的細節在 `crates/media/README.md` 的「拆和解怎麼運作」，各平台的聲音裝置要注意什麼在 `crates/audio/README.md` 的「裝置」。
 
 ## 和 Chromium 刻意不同的地方
 

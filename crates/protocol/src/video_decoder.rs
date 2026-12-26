@@ -49,10 +49,22 @@ pub const MAX_EXTRA_DATA_BYTES: usize = 64 << 10;
 /// they decode them, and don't.
 const MIN_SIZE: Size = Size::new(128, 360);
 
+/// The smallest where only the system decodes them, by its hardware or not: no
+/// smaller one was tried on the hardware.
+const MIN_SIZE_OF_THE_SYSTEMS: Size = Size::new(64, 64);
+
+/// The smallest that the system's software decodes: macOS's fails with any whose
+/// pictures are cropped to less than a block.
+const MIN_SIZE_OF_THE_SOFTWARES: Size = Size::new(16, 16);
+
 /// Whether pictures of `size` are for a GPU to decode: as large as they have
 /// to be, and no larger than Viz draws.
 pub fn is_for_gpu(size: Size) -> bool {
-    size.width >= MIN_SIZE.width && size.height >= MIN_SIZE.height && is_video_size(size)
+    is_between(MIN_SIZE, size)
+}
+
+fn is_between(smallest: Size, size: Size) -> bool {
+    size.width >= smallest.width && size.height >= smallest.height && is_video_size(size)
 }
 
 /// What a track is compressed as (Chromium's `media.mojom.VideoCodec`, of which
@@ -65,10 +77,46 @@ pub enum VideoCodec {
     Vp9,
 }
 
+impl VideoCodec {
+    /// Whether the system has a decoder of it that the CPU runs
+    /// ([`DecodedBy::Software`]), which is to be used, and not this program's:
+    /// macOS's has one of H.264.
+    pub fn has_systems_software(self) -> bool {
+        cfg!(target_os = "macos") && self == Self::H264
+    }
+}
+
+/// What decodes a track in the GPU process (what WebCodecs'
+/// `HardwareAcceleration` asks for).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub enum DecodedBy {
+    /// The GPU's decoder.
+    Hardware,
+    /// The system's own, which the CPU runs, for what the hardware doesn't
+    /// decode. No driver has a part in it. The GPU process has it too, as its
+    /// pictures are such as the hardware's.
+    Software,
+}
+
+impl DecodedBy {
+    /// Whether it may decode `codec`'s pictures of `size`, for all that is known
+    /// before it tries.
+    pub fn is_for(self, codec: VideoCodec, size: Size) -> bool {
+        match self {
+            Self::Hardware if codec.has_systems_software() => {
+                is_between(MIN_SIZE_OF_THE_SYSTEMS, size)
+            }
+            Self::Hardware => is_for_gpu(size),
+            Self::Software => is_between(MIN_SIZE_OF_THE_SOFTWARES, size),
+        }
+    }
+}
+
 /// What a decoder has to know of a track before its first packet (Chromium's
 /// `media.mojom.VideoDecoderConfig`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct VideoDecoderConfig {
+    pub by: DecodedBy,
     pub codec: VideoCodec,
     /// What the file has for the decoder: MP4's `avcC`, for H.264. Nothing for
     /// VP9, whose packets say all.
@@ -217,5 +265,40 @@ mod tests {
             assert!(!is_for_gpu(Size::new(width, height)), "{width}x{height}");
         }
         assert_eq!(4096 * 2304, MAX_VIDEO_PIXELS);
+    }
+
+    /// Where the CPU isn't to decode small ones by this program's own decoder, the
+    /// system has them all.
+    #[test]
+    fn small_pictures_are_the_systems_where_it_has_a_decoder_for_them() {
+        use DecodedBy::{Hardware, Software};
+        use VideoCodec::{H264, Vp9};
+        let is_macos = cfg!(target_os = "macos");
+        assert_eq!(H264.has_systems_software(), is_macos);
+        assert!(!Vp9.has_systems_software());
+        for ((width, height), of_h264, of_others) in [
+            ((640, 360), true, true),
+            ((128, 360), true, true),
+            ((4096, 2304), true, true),
+            ((127, 1080), is_macos, false),
+            ((64, 64), is_macos, false),
+            ((63, 64), false, false),
+            ((64, 63), false, false),
+            ((4096, 2305), false, false),
+        ] {
+            let size = Size::new(width, height);
+            assert_eq!(Hardware.is_for(H264, size), of_h264, "{size:?}");
+            assert_eq!(Hardware.is_for(Vp9, size), of_others, "{size:?}");
+        }
+        for ((width, height), is_drawn) in [
+            ((16, 16), true),
+            ((4096, 2304), true),
+            ((15, 64), false),
+            ((64, 15), false),
+            ((4096, 2305), false),
+        ] {
+            let size = Size::new(width, height);
+            assert_eq!(Software.is_for(H264, size), is_drawn, "{size:?}");
+        }
     }
 }

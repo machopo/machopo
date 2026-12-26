@@ -5,7 +5,8 @@ use std::time::Instant;
 
 use gfx::VideoRotation;
 use ipc::TimeTicks;
-use media::{VideoDecoder, VideoDecoderError, VideoDecoderFactory, VideoSinkFactory};
+use media::{VideoDecoder, VideoDecoderError, VideoSinkFactory};
+use protocol::video_decoder::DecodedBy::{Hardware, Software};
 use protocol::viz::{CompositorFrameSinkMsg, Mailbox, YuvMatrix, YuvRange};
 
 use super::*;
@@ -27,7 +28,7 @@ const INFO: DecodedPictureInfo = DecodedPictureInfo {
 /// What a decoder was told.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Heard {
-    Create(VideoCodec, Size, Vec<u8>),
+    Create(DecodedBy, VideoCodec, Size, Vec<u8>),
     /// When its picture is shown, and how long it is.
     Decode(Option<Duration>, usize),
     Finish,
@@ -55,9 +56,12 @@ impl DecoderChannel for Gpu {
             return Err(SendError::Gone);
         }
         let heard = match &msg.msg {
-            VideoDecoderMsg::Create(config) => {
-                Heard::Create(config.codec, config.size, config.extra_data.to_vec())
-            }
+            VideoDecoderMsg::Create(config) => Heard::Create(
+                config.by,
+                config.codec,
+                config.size,
+                config.extra_data.to_vec(),
+            ),
             VideoDecoderMsg::Decode { time, data } => Heard::Decode(*time, data.len()),
             VideoDecoderMsg::Finish => Heard::Finish,
             VideoDecoderMsg::Reset => Heard::Reset,
@@ -100,10 +104,12 @@ impl Process {
         let wakes = Arc::clone(&woken);
         let wake = Arc::new(move || wakes.store(true, Ordering::SeqCst));
         // One of the two formats here, and the other as a `<video>` plays.
-        let decoder = self.decoders.create(VideoCodec::Vp9, SIZE, b"avcC", wake);
+        let decoder = self
+            .decoders
+            .create(Hardware, VideoCodec::Vp9, SIZE, b"avcC", wake);
         let decoder = decoder.expect("one to try");
         let id = decoder.0.id.0;
-        let created = Heard::Create(VideoCodec::Vp9, SIZE, b"avcC".to_vec());
+        let created = Heard::Create(Hardware, VideoCodec::Vp9, SIZE, b"avcC".to_vec());
         assert_eq!(self.heard(), [(id, created)]);
         Player { decoder, id, woken }
     }
@@ -453,7 +459,7 @@ fn decoders_go_with_their_gpu_process() {
     assert!(
         process
             .decoders
-            .create(VideoCodec::H264, SIZE, &[], Arc::new(|| ()))
+            .create(Hardware, VideoCodec::H264, SIZE, &[], Arc::new(|| ()))
             .is_none()
     );
 }
@@ -467,15 +473,53 @@ fn some_videos_are_not_for_the_gpu() {
         let wake = Arc::new(|| ());
         let decoder = process
             .decoders
-            .create(VideoCodec::H264, size, extra_data, wake);
+            .create(Hardware, VideoCodec::H264, size, extra_data, wake);
         decoder.is_some()
     };
     let most = vec![0; protocol::video_decoder::MAX_EXTRA_DATA_BYTES];
     let more = vec![0; most.len() + 1];
-    assert!(!tried(Size::new(640, 359), &[]));
+    assert!(!tried(Size::new(640, 48), &[]));
     assert!(!tried(SIZE, &more));
     assert_eq!(process.heard(), []);
     assert!(tried(SIZE, &most));
+}
+
+/// A player tries the hardware first, and then the system's software where that is used:
+/// nowhere else is the GPU process asked for it.
+#[test]
+fn a_player_tries_the_systems_software_after_the_hardware() {
+    let process = Process::new();
+    let tried = |codec, size| {
+        let config = VideoConfig {
+            size,
+            ..track(codec)
+        };
+        for factory in process.decoders.factories() {
+            drop(factory.create(&config, Arc::new(|| ())));
+        }
+        let heard = process.heard().into_iter();
+        let by = heard.filter_map(|(_, heard)| match heard {
+            Heard::Create(by, _, its, _) => {
+                assert_eq!(its, size);
+                Some(by)
+            }
+            _ => None,
+        });
+        by.collect::<Vec<_>>()
+    };
+    let small = Size::new(16, 16);
+    let (h264, vp9) = (media::VideoCodec::H264, media::VideoCodec::Vp9);
+    let is_macos = cfg!(target_os = "macos");
+    let expected: &[_] = if is_macos {
+        &[Hardware, Software]
+    } else {
+        &[Hardware]
+    };
+    assert_eq!(tried(h264, SIZE), expected);
+    assert_eq!(tried(vp9, SIZE), [Hardware]);
+    let expected: &[_] = if is_macos { &[Software] } else { &[] };
+    assert_eq!(tried(h264, small), expected);
+    assert_eq!(tried(vp9, small), []);
 }
 
 /// What makes no sense, of a GPU process that something took over, has whoever
@@ -785,10 +829,10 @@ fn track(codec: media::VideoCodec) -> VideoConfig {
 impl Process {
     /// What plays a `<video>`'s track, and the number of the decoder it has.
     fn plays(&self) -> (Box<dyn VideoDecoder>, u64) {
-        let factory: &dyn VideoDecoderFactory = &self.decoders;
+        let factory = &self.decoders.factories()[0];
         let decoder = factory.create(&track(media::VideoCodec::H264), Arc::new(|| ()));
         let decoder = decoder.expect("one to try");
-        let created = Heard::Create(VideoCodec::H264, SIZE, b"avcC".to_vec());
+        let created = Heard::Create(Hardware, VideoCodec::H264, SIZE, b"avcC".to_vec());
         let heard = self.heard();
         let [(id, first)] = &heard[..] else {
             panic!("{heard:?}");
@@ -803,11 +847,11 @@ impl Process {
 #[test]
 fn a_video_is_played_by_it() {
     let process = Process::new();
-    let factory: &dyn VideoDecoderFactory = &process.decoders;
+    let factory = &process.decoders.factories()[0];
     // Whether there is one for it here, only the GPU process knows.
     let vp9 = factory.create(&track(media::VideoCodec::Vp9), Arc::new(|| ()));
     drop(vp9.expect("one to try"));
-    let created = Heard::Create(VideoCodec::Vp9, SIZE, b"avcC".to_vec());
+    let created = Heard::Create(Hardware, VideoCodec::Vp9, SIZE, b"avcC".to_vec());
     assert_eq!(
         process.heard(),
         [created, Heard::Close].map(|heard| (0, heard))

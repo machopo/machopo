@@ -44,6 +44,7 @@ use super::media_source::PagePlayer;
 use crate::compositing::ShownVideo;
 use crate::loader::RequestUrls;
 use crate::task_queue::MainThreadScheduler;
+use crate::video_decoder::GpuVideoDecoders;
 use crate::video_output::VideoOutput;
 
 /// How long one that was paused keeps the connection its file comes by, though
@@ -407,7 +408,7 @@ impl Playback {
             }),
             decoders: scheduler
                 .video_decoders()
-                .map(|decoders| Arc::new(decoders.clone()) as _),
+                .map_or_else(Vec::new, GpuVideoDecoders::factories),
         });
         let player = new(sinks, video, Box::new(self.teller()));
         player.set_volume(self.volume.get());
