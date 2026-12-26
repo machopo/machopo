@@ -275,9 +275,9 @@ pub use lists::{
     DomRect, DomRectList, DomStringMap, DomTokenList, NodeList, StyleTarget,
 };
 pub use media::{
-    DueMediaTask, MediaError, MediaFailure, MediaLoad, MediaNetworkState, MediaPlayer,
-    MediaPlayerEvent, MediaPreload, MediaReadyState, MediaSupport, PlayError, PlaybackQuality,
-    SettledPlays, TimeRanges, VideoPicture, VideoPlaybackQuality,
+    DueMediaTask, MediaDecoders, MediaDecodersNow, MediaError, MediaFailure, MediaLoad,
+    MediaNetworkState, MediaPlayer, MediaPlayerEvent, MediaPreload, MediaReadyState, MediaSupport,
+    PlayError, PlaybackQuality, SettledPlays, TimeRanges, VideoPicture, VideoPlaybackQuality,
 };
 pub use media_controls::{MediaControl, MediaMenuItem};
 pub use media_source::{

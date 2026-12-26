@@ -73,6 +73,7 @@ mod platform_audio_decoder;
 mod player;
 mod source_buffer_stream;
 mod stream_parser;
+mod supported_types;
 mod symphonia_decoder;
 mod symphonia_demuxer;
 mod track_reader;
@@ -113,6 +114,7 @@ use webm_demuxer::WebmDemuxer;
 
 pub use gfx::VideoRotation;
 pub use player::{Player, PlayerClient, PlayerEvent, Preload, Ready, SeenPicture};
+pub use supported_types::Decoders;
 pub use video::{VideoCodec, VideoConfig, VideoInfo, VideoPacket};
 pub use video_decoder::{
     Received, Sent, VideoDecoder, VideoDecoderError, VideoDecoderFactory, Wake,

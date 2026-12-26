@@ -4,7 +4,7 @@ use std::ffi::c_int;
 
 use base::numerics::saturated_cast;
 
-use crate::context::Context;
+use crate::context::{self, Context};
 use crate::error::Error;
 use crate::ffi;
 use crate::frame::{RawFrame, Rows};
@@ -25,6 +25,12 @@ impl VideoCodec {
             Self::H264 => ffi::AVCodecID::AV_CODEC_ID_H264,
             Self::Vp9 => ffi::AVCodecID::AV_CODEC_ID_VP9,
         }
+    }
+
+    /// Whether this FFmpeg decodes it: without, a [`VideoDecoder`] of it is
+    /// [`Error::Unsupported`].
+    pub fn has_decoder(self) -> bool {
+        context::has_decoder(self.id())
     }
 }
 

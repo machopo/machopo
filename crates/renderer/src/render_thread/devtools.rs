@@ -704,6 +704,11 @@ fn make_engine(thread: &ThreadState) -> Box<dyn ScriptEngine> {
     engine
         .dom_mut()
         .set_autoplay_without_gesture(thread.autoplay_without_gesture);
+    let scheduler = thread.scheduler.clone();
+    engine.dom_mut().set_media_decoders(Box::new(move || {
+        let own = media::Decoders::of_this_process();
+        super::media_player::decoders(own, scheduler.video_decoders())
+    }));
     if let Some(terminator) = &thread.terminator {
         terminator.set(engine.terminator());
     }

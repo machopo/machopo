@@ -44,9 +44,15 @@ struct Gpu {
     channel: Arc<Mutex<Option<u64>>>,
     /// What its decoders were told, by their numbers.
     heard: Arc<Mutex<Vec<(u64, Heard)>>>,
+    /// None is started in its place any more.
+    was_the_last: Arc<AtomicBool>,
 }
 
 impl DecoderChannel for Gpu {
+    fn is_to_gpu_process(&self) -> bool {
+        !self.was_the_last.load(Ordering::SeqCst)
+    }
+
     fn open_channel(&self) -> Option<u64> {
         *self.channel.lock().unwrap()
     }
@@ -520,6 +526,21 @@ fn a_player_tries_the_systems_software_after_the_hardware() {
     let expected: &[_] = if is_macos { &[Software] } else { &[] };
     assert_eq!(tried(h264, small), expected);
     assert_eq!(tried(vp9, small), []);
+}
+
+/// It is known before one is made that the system's software decodes H.264, as long as
+/// there is a GPU process, or the next one is coming.
+#[test]
+fn what_the_systems_software_decodes_is_known() {
+    let Process { gpu, decoders } = Process::new();
+    let is_macos = cfg!(target_os = "macos");
+    for channel in [Some(CHANNEL), None] {
+        *gpu.channel.lock().unwrap() = channel;
+        assert_eq!(decoders.can_decode(VideoCodec::H264), is_macos);
+        assert!(!decoders.can_decode(VideoCodec::Vp9));
+    }
+    gpu.was_the_last.store(true, Ordering::SeqCst);
+    assert!(!decoders.can_decode(VideoCodec::H264));
 }
 
 /// What makes no sense, of a GPU process that something took over, has whoever

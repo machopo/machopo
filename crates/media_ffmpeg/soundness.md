@@ -61,6 +61,7 @@ FFmpeg 自己的記憶體錯誤（解析壞資料時越界）不在這個保證�
 | 檔案 | 在哪裡 | 為什麼成立 |
 | --- | --- | --- |
 | `context.rs` | `unsafe impl Send for Context` | A6、I6 |
+| `context.rs` | `find` | 只給一個數字，拿到的是 FFmpeg 自己的常數，或 null（變成 `None`） |
 | `context.rs` | `Context::new`、`set_extradata`、`drop` | 配置之後檢查 null；開之前沒有別人拿著它，可以改欄位（A7 是關掉 log）；extradata 照 I2，由 context 放掉；`drop` 之後不再用（I7） |
 | `context.rs` | `send`、`finish`、`receive`、`flush` | 開好的解碼器（I7），`&mut self`（I6）；封包照 I2；`receive` 給的是自己剛配置、空的 `AVFrame` |
 | `context.rs` | `picture_size`、`opaque` | 只在兩次呼叫之間讀自己的 struct（A6） |

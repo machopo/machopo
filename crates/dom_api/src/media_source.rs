@@ -35,16 +35,17 @@ pub(crate) fn construct<'gc, O: OpFront>(
 
 /// Files of the type `of_type` as a page may give them: the type itself, and its codecs.
 /// None if they can't be played.
-fn supported(of_type: &str) -> Option<(String, String)> {
+fn supported(cx: &ApiCx<'_, '_>, of_type: &str) -> Option<(String, String)> {
     let parsed = site::mime::parse_mime_type(of_type)?;
     let codecs = parsed.param("codecs").unwrap_or_default();
-    let can_be = media::mime::can_be_pushed(&parsed.essence, codecs);
+    let decoders = crate::media_element::decoders(cx);
+    let can_be = media::mime::can_be_pushed(&parsed.essence, codecs, decoders);
     can_be.then(|| (parsed.essence.clone(), codecs.to_owned()))
 }
 
 /// `MediaSource.isTypeSupported()`.
-pub(crate) fn is_type_supported<'gc>(_: &ApiCx<'_, 'gc>, of_type: &str) -> Result<bool, ApiError> {
-    Ok(supported(of_type).is_some())
+pub(crate) fn is_type_supported<'gc>(cx: &ApiCx<'_, 'gc>, of_type: &str) -> Result<bool, ApiError> {
+    Ok(supported(cx, of_type).is_some())
 }
 
 pub(crate) fn source_buffers<'gc>(
@@ -129,7 +130,7 @@ pub(crate) fn add_source_buffer<'gc>(
     if of_type.is_empty() {
         return Err(ApiError::type_error("The type provided is empty"));
     }
-    let Some((essence, codecs)) = supported(of_type) else {
+    let Some((essence, codecs)) = supported(cx, of_type) else {
         return Err(error(
             ExceptionName::NotSupported,
             format!("The type provided ('{of_type}') is unsupported."),
@@ -398,7 +399,7 @@ pub(crate) fn change_type<'gc>(
         return Err(ApiError::type_error("The type provided is empty"));
     }
     check_idle(cx, this)?;
-    let Some((essence, codecs)) = supported(of_type) else {
+    let Some((essence, codecs)) = supported(cx, of_type) else {
         return Err(error(
             ExceptionName::NotSupported,
             format!("Changing to the type provided ('{of_type}') is not supported."),

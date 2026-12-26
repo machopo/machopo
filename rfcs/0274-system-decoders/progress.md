@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | 1a macOS 的 AAC：`media_platform`，接進 `media` 和 renderer 的 sandbox | ✅ | 2026-12-27 |
 | 1b macOS 的 H.264：小影片也交給 VideoToolbox，硬體不行時用它的軟體解碼器 | ✅ | 2026-12-27 |
-| 1c `canPlayType()` 照 GPU process 說的回答 | | |
+| 1c `canPlayType()` 照有沒有解碼器回答 | ✅ | 2026-12-27 |
 | 1d macOS 的 `grempreg` 拿掉 H.264 和 AAC | | |
 | 2 Windows | | |
 | 3 Linux | | |
@@ -35,6 +35,10 @@
 | | 網頁上看到的和 renderer 自己解的一樣，GPU process 沒了之後接著播 | `cargo test -p browser --test it video_element` |
 | | 在 GPU process 的 sandbox 裡解得了 | `cargo test -p shell --test it the_systems_software_decodes_a_video` |
 | macOS 的 H.264，用硬體 | 64 × 64 起的，和以前收的，都和 FFmpeg 解的一樣 | 手動，要顯示卡：`docs/testing.md` 的「測試的種類」裡顯示卡的解碼器那一列 |
+| 網頁問播不播得了 | 22 種寫法，各在三種情形（都有、沒有 AAC、沒有 H.264）下的回答 | `cargo test -p media --lib mime` |
+| | `canPlayType()`、`<source type>`、`isTypeSupported()`、`addSourceBuffer()`、`changeType()` 都照 host 說的，每次重新問 | `cargo test -p dom_api --test it decoders` |
+| | 自己的和 GPU process 的合起來；GPU process 換新的途中照樣算有，退回 Browser 的 process 就沒有 | `cargo test -p renderer --lib decoder`、`cargo test -p protocol --lib frame_sink_channel` |
+| | 真的 `machopo`：有 GPU process、`--in-process-gpu`、`--single-process` 時的回答 | `cargo test -p shell --test it what_can_be_played` |
 
 ## 做過的檢查
 
@@ -122,6 +126,38 @@
 - 硬體的 32 部同時解（`by_the_gpu` 的 `as_many_decoders_as_there_may_be_decode_at_once`）：以前 32 部同時解用光過記憶體。這次沒有改到那一段；系統的軟體解碼器的同一個測試平常就跑。
 - 兩個 field 分開編的交錯影片（PAFF）。
 - `<video>` 裡的耗電；macOS 26 以外的版本，和 Intel 的 Mac。
+
+### 1c：網頁問播不播得了
+
+2026-12-27，macOS 26、M4。FFmpeg 還有兩種，所以網頁現在看到的回答和以前一樣，1d 之後才會不同。
+
+**測試**（最後的程式）
+
+| 跑了什麼 | 結果 |
+| --- | --- |
+| `cargo test`，改到的七個 crate（`media`、`media_ffmpeg`、`protocol`、`dom`、`dom_api`、`renderer`、`shell`），和用到它們的 `dom_js`、`dom_wasm`、`layout`、`browser` | 都過。沒有跑要用顯示卡的 2 個 |
+| 暫時讓 FFmpeg 說自己沒有 H.264，跑 `shell` 的 `what_can_be_played_goes_by_where_it_is_decoded` | 過：有 GPU process 時播得了，`--in-process-gpu` 和 `--single-process` 時播不了 |
+| `python3 scripts/test.py wpt html/semantics/embedded-content/media-elements media-source` | 1,411 項都和預期一樣 |
+| `python3 scripts/test.py players` | 21 個都過 |
+| `ASAN_OPTIONS=symbolize=0 python3 scripts/test.py media_ffmpeg fuzz --minutes 1 --side-by-side` | 四個都沒有失敗，各跑 11 萬到 42 萬次 |
+| `cargo clippy`（改到的七個 crate，連測試）、`cargo fmt --check`、`sanity.py` 的八項 | 都過 |
+
+**mutation test**：27 條，都抓到。
+
+| 在哪裡 | 幾條 |
+| --- | --- |
+| `media`：哪種寫法要哪個解碼器、這個 process 有哪些 | 11 |
+| `media_ffmpeg`：FFmpeg 有沒有 | 2 |
+| `dom`、`dom_api`：每個問的地方都照 host 說的 | 4 |
+| `renderer`、`protocol`：GPU process 的算不算 | 8 |
+| `renderer`：真的接上了沒有（engine 問的是這個，沒有 GPU process 時不當成還在等） | 2 |
+
+最後 2 條要在「FFmpeg 說自己沒有 H.264」的程式上跑才看得出來：現在自己的 FFmpeg 都有，接錯了回答也一樣。1d 之後平常的測試就抓得到。
+
+**沒有試的**
+
+- 沒有 AAC 解碼器的 macOS（系統的載入失敗）：真的 `machopo` 裡做不出來，只有各段自己的測試。
+- Linux 和 Windows 上沒有編過。
 
 ### 留給 1d 的
 

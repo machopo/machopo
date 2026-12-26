@@ -54,6 +54,10 @@ enum ToRenderer {
 struct ToViz(Sender<Option<ToVideoDecoder>>);
 
 impl DecoderChannel for ToViz {
+    fn is_to_gpu_process(&self) -> bool {
+        true
+    }
+
     fn open_channel(&self) -> Option<u64> {
         Some(1)
     }

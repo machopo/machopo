@@ -176,6 +176,19 @@ pub(crate) fn page_of(name: &'static str) -> Page {
     }
 }
 
+/// The decoders that players in `page` have from now on: neither, until it is set.
+pub(crate) fn with_decoders(page: &Page) -> Rc<Cell<dom::MediaDecoders>> {
+    let none = dom::MediaDecoders {
+        aac: false,
+        h264: false,
+    };
+    let has = Rc::new(Cell::new(none));
+    let now = Rc::clone(&has);
+    let mut dom = page.dom.0.borrow_mut();
+    dom.set_media_decoders(Box::new(move || now.get()));
+    has
+}
+
 fn listen(dom: &mut TestDom, node: &Rc<NodeRoot>, event: &'static str) {
     let listener = [Arg::Str(event), Arg::Callback(1), Arg::Undefined];
     method(dom, node, "EventTarget", "addEventListener", &listener).unwrap();
@@ -831,6 +844,48 @@ fn can_play_type() {
         )
         .unwrap();
         assert_eq!(answered.string().to_string(), answer, "{of_type:?}");
+    }
+}
+
+/// Without a decoder of it, H.264 or AAC can't be played: as its host says each time it is
+/// asked, for `canPlayType()` and a `<source>`'s type.
+#[test]
+fn what_is_played_goes_by_the_decoders() {
+    const AAC: &str = "audio/mp4; codecs=\"mp4a.40.2\"";
+    const H264: &str = "video/mp4; codecs=\"avc1.42E01E\"";
+    let mut page = media_page();
+    let audio = page.audio.clone();
+    let has = with_decoders(&page);
+    for (name, of_type) in [("a.m4a", AAC), ("a.mp4", H264), ("a.opus", "audio/ogg")] {
+        page.source(&[("src", name), ("type", of_type)]);
+    }
+    let asked = |page: &mut Page, of_type| {
+        let args = [Arg::Str(of_type)];
+        let answer = method(
+            &mut page.dom,
+            &audio,
+            "HTMLMediaElement",
+            "canPlayType",
+            &args,
+        );
+        answer.unwrap().string().to_string()
+    };
+    for (aac, h264, chosen) in [
+        (false, false, "a.opus"),
+        (false, true, "a.mp4"),
+        (true, false, "a.m4a"),
+    ] {
+        has.set(dom::MediaDecoders { aac, h264 });
+        let answer = |is| if is { "probably" } else { "" };
+        assert_eq!(asked(&mut page, AAC), answer(aac));
+        assert_eq!(asked(&mut page, H264), answer(h264));
+        assert_eq!(asked(&mut page, "audio/ogg; codecs=opus"), "probably");
+        let audio = audio.clone();
+        page.dom.mutate(|cx| cx.load_media(audio.get(cx.gc)));
+        assert_eq!(
+            page.update(),
+            [format!("https://example.test/dir/{chosen}")]
+        );
     }
 }
 

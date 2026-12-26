@@ -93,6 +93,8 @@ impl GpuPicture {
 /// The way to the decoders: a renderer process's to Viz ([`VizChannel`]), or a
 /// test's.
 pub trait DecoderChannel: Send + Sync {
+    /// Whether there is a GPU process, though none of its channels may be open now.
+    fn is_to_gpu_process(&self) -> bool;
     /// The number of the channel that is open, if there is one.
     fn open_channel(&self) -> Option<u64>;
     /// Sends `msg` by channel `channel`: fails once that is over, though another
@@ -101,6 +103,10 @@ pub trait DecoderChannel: Send + Sync {
 }
 
 impl<P: Platform> DecoderChannel for VizChannel<P> {
+    fn is_to_gpu_process(&self) -> bool {
+        VizChannel::is_to_gpu_process(self)
+    }
+
     fn open_channel(&self) -> Option<u64> {
         VizChannel::open_channel(self)
     }
@@ -182,6 +188,13 @@ impl GpuVideoDecoders {
         [DecodedBy::Hardware, DecodedBy::Software]
             .map(that_decode)
             .into()
+    }
+
+    /// Whether they decode `codec` for sure, before any is made: the system's software
+    /// does, where it is used. What the hardware does shows only as it is tried.
+    pub fn can_decode(&self, codec: VideoCodec) -> bool {
+        let Self(all) = self;
+        codec.has_systems_software() && all.channel.is_to_gpu_process()
     }
 
     /// One for a track of `codec`, of pictures of `size`, for which the file has

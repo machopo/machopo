@@ -52,6 +52,36 @@ fn the_systems_software_decodes_a_video() {
     assert!(!said.contains("can't go on"), "{said}");
 }
 
+/// H.264 can be played if this program has a decoder of its own, wherever that runs, or if
+/// there is a GPU process on a system whose software it uses. Sound is the renderer's.
+#[test]
+fn what_can_be_played_goes_by_where_it_is_decoded() {
+    const ASKED: &str = "
+        const h264 = 'video/mp4; codecs=\"avc1.42E01E\"';
+        const aac = 'audio/mp4; codecs=\"mp4a.40.2\"';
+        const video = document.createElement('video');
+        return [h264, aac].map(type =>
+          [video.canPlayType(type) === 'probably', MediaSource.isTypeSupported(type)]);";
+    let has_its_own = media_ffmpeg::VideoCodec::H264.has_decoder();
+    let server = server(&[("/", Route::ok("text/html", "<!DOCTYPE html>"))]);
+    for viz_is in [GPU_PROCESS, "--in-process-gpu", "--single-process"] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_machopo"));
+        command
+            .args(["--remote-debugging-pipe", "--headless", viz_is])
+            .arg(shell::DISABLE_ACCELERATED_VIDEO_DECODE_SWITCH)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut browser = Browser::started(&mut command);
+        let session = browser.attach();
+        browser.navigate(&session, &server.url("/"));
+        let can_be = script(&mut browser, &session, ASKED, json!([])).unwrap();
+        assert!(browser.end().success());
+        let has_the_systems = cfg!(target_os = "macos") && viz_is == GPU_PROCESS;
+        let h264 = has_its_own || has_the_systems;
+        assert_eq!(can_be, json!([[h264, h264], [true, true]]), "{viz_is}");
+    }
+}
+
 /// To script, and in the window. On Linux the driver may have been built without H.264,
 /// for the patents on it: that is the CPU's then.
 #[test]

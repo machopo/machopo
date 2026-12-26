@@ -365,6 +365,12 @@ impl<P: Platform> VizChannel<P> {
         matches!(state.way, Way::Open(_)).then_some(state.channel)
     }
 
+    /// Whether there is a GPU process for this one, though its channel may be
+    /// still to come, or its next: not once what is sent goes by the browser.
+    pub fn is_to_gpu_process(&self) -> bool {
+        !matches!(self.state().way, Way::Browser(_))
+    }
+
     /// Sends a decoder of this process's, in the GPU process at the other end
     /// of channel `channel`, what it is to do. That goes at once: nothing that
     /// waits here has to come before it. Fails once that channel is over: its
@@ -807,6 +813,7 @@ mod tests {
             viz.send_video_decoder(channel, &msg)
         };
         assert_eq!(viz.open_channel(), None);
+        assert!(viz.is_to_gpu_process(), "one is coming");
         assert_eq!(to(0, 1), Err(SendError::Gone), "none has come");
         let first = viz.connect(link, 0);
         assert_eq!(viz.open_channel(), Some(first));
@@ -821,6 +828,7 @@ mod tests {
         // The decoders went with the GPU process.
         viz.gone(first);
         assert_eq!(viz.open_channel(), None);
+        assert!(viz.is_to_gpu_process(), "another is coming");
         assert_eq!(to(first, 3), Err(SendError::Gone));
         let (link, read_again, _browser_again) = ends();
         let second = viz.connect(link, 0);
@@ -830,7 +838,9 @@ mod tests {
         assert_eq!(next(&read_again), Read::VideoDecoder(VideoDecoderId(5)));
         // The browser's process decodes nothing by a driver.
         let (link, _read, _browser) = browser_ends();
+        assert!(viz.is_to_gpu_process());
         viz.via_browser(link);
+        assert!(!viz.is_to_gpu_process());
         assert_eq!(viz.open_channel(), None);
         assert_eq!(to(second, 6), Err(SendError::Gone));
     }
