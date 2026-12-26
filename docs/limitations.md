@@ -251,6 +251,7 @@
   - 緊接在 `</video>` 後面的 script 看到的 `default` 軌還是 `disabled`，下一個 task 才選；Chrome 在那之前就選好了（Firefox 也是用 task）。
 - `<video>` 的影像只播 MP4 裡的 H.264 和 VP9，和 WebM 裡的 VP9，都要是 8 bit、4:2:0 的（VP8、AV1、HEVC 播不了），最大 4096 × 2304 個像素、一邊最多 8192；影像播不了的檔案整個當成載入失敗，不會只播聲音。只有聲音的檔案和 `<audio>` 播一樣的那些。下面 `<audio>` 的限制，`<video>` 也有。
 - `<video>` 沒有子母畫面。
+- 在 YouTube 手動換畫質時，影片會變白將近一秒（Chrome 約 0.1 秒）：它拆掉舊的影片、換一個新的，中間它的 script 一邊改 DOM 一邊讀 layout，而它的樣式表有 `:has()`，machopo 每次都整份重算（「Invalidation」）。
 - `getVideoPlaybackQuality()` 的 `corruptedVideoFrames`（已經不建議用的）一直是 0。
 - `drawImage()`、`createPattern()`、`createImageBitmap()` 拿 `<video>` 的畫面時：
   - 影片看不到、也超過 10 秒沒有人拿，解碼器就放掉了。之後第一次拿到的是停下來時的那一張，再拿才是新的（Chrome 也這樣）。

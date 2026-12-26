@@ -25,7 +25,7 @@
 | 3c 一個指令跑真的播放器 | ✅ | 2026-12-26 |
 | 3d 沒寫色彩的影片 | ✅ | 2026-12-26 |
 | 3e 整段的檢查 | ✅ | 2026-12-26 |
-| 3f Windows 和 macOS 的驗證 | macOS 做完了，Windows 還沒 | |
+| 3f Windows 和 macOS 的驗證 | ✅ | 2026-12-26 |
 
 ## 驗收
 
@@ -126,7 +126,7 @@
 - 跑這幾組時 `FileAPI/url/url-format` 偶爾會讓 renderer 結束（20 次有 5 次），是 `ipc` 原本就有的錯，和 MSE 無關，另外一個 commit 修了：Browser 讀完 renderer 的一段資料時，先標成關掉、再送 `PipeClosed`，IO thread 剛好在這中間醒來就先把那塊共用記憶體收回，renderer 當成壞訊息而結束。TLA+ 的模型本來就有這個反例（`close_after_free`），是程式沒有照做。新的測試在修之前第一輪就失敗；同樣的壓力（同時 24 個瀏覽器，各做 40 次）修之前一輪有 19 個結束，修之後三輪都沒有。`cargo test -p ipc`、fuzz（五組各 3 分鐘）和 process 邊界的壓力測試裡相關的 7 個（整套沒有跑）都過，mutation test 5 個都抓到；協定和模型沒有改。
 - `sanity.py docs` 找 RFC 編號時不看很長的 base64：示範用的檔案裡碰巧有一個像階段代號的。
 - rebase 到有硬體解碼的 `main` 之後：位元的讀法改用 `media_base` 的 `BitReader`，自己的那一份拿掉；整個 workspace 的測試、clippy、八個 `sanity.py`、上面的 WPT 和情境都重跑過，都過。
-- 還沒確認過的：MSE 的 player 和檔案的用同一套解碼器，在 Windows 和 macOS 上會由硬體解；這台 Linux 上沒有硬體解碼，等第 3 段在那兩個平台上驗證。
+- MSE 的 player 和檔案的用同一套解碼器，在 Windows 和 macOS 上會由硬體解；這台 Linux 上沒有硬體解碼，第 3 段在那兩個平台上驗證過（下面的「3f」）。
 
 **2a**：
 
@@ -242,7 +242,7 @@
 - WPT 的 `media-source`、`html/semantics/embedded-content/media-elements`、`html/semantics/interfaces.html`、`html/dom/reflection-embedded.html`、`dom/nodes/Node-cloneNode.html`：229 份、11,416 項，都和預期一樣。
 - 情境 `media-source`、`audio`、`video`、`video-controls` 都過；`test.py players` 21 種都過。
 
-**3f** 要在 Windows 和 macOS 上做的（`ffmpeg` 要在 `PATH` 裡）：
+**3f** 在 Windows 和 macOS 上各做了（`ffmpeg` 要在 `PATH` 裡）：
 
 - `python3 scripts/test.py players`，再加 `--gpu-decode` 跑一次：都要過，加了的那次每一行寫的是不是 `(GPU)`。
 - `python3 scripts/test.py wpt media-source`。
@@ -266,3 +266,37 @@
   - YouTube 的同一部，換了五種畫質，停 0.2 到 0.4 秒；每種畫質的平均顏色和沒有視窗時一樣，由硬體解。
   - 播不到約 5 秒就換畫質會從頭播，是 YouTube 自己的：它不跳回原來的位置。Chrome 也一樣，兩邊收到的事件順序相同；播了 6 秒、14 秒再換，兩邊都接在原來的地方。
   - 使用者在自己開的視窗裡看過、聽過示範頁和 YouTube 的同一部：都正常。
+
+**3f，Windows**（2026-12-26，`5c1a7f76`；Windows 11、i9-13900K、RX 7900 XTX、螢幕 59.94 Hz；沒寫的是 debug build）：`MediaSource` 沒有找到錯，改的只有 `test.py players` 自己。
+
+- **`test.py players`**：第一輪 21 種都過，但是四輪裡有兩輪各失敗一種，都是 dash.js 的「播完」。用 Chrome 跑 dash.js 的三種各 20 次也會，而且比較多：machopo 60 次失敗 4 次，Chrome 12 次。原因在 dash.js：它每 200 ms 看一次到了清單說的結尾沒有，影片的聲音比清單說的多 7 到 10 ms，剛好在那中間看時，它就自己暫停、退回半秒，影片不會 `ended`。改了檢查（下面的「改了什麼」）之後兩個瀏覽器都是 60 次全過，整套 machopo 連跑四輪、Chrome 一輪也都過，一輪約 40 秒。
+- **`test.py players --gpu-decode`**：21 種都過，一次一種，319 秒。20 種是 `(GPU)`，沒有中途換成軟體，每一種最多掉一張，截圖和 CPU 解的一樣，系統也沒有顯示卡出錯的紀錄。只有 `videojs-live` 是 `(CPU)`：直播的那種不換畫質，video.js 照播放器的框選最小的 320 × 180（Chrome 裡也是），高度不到 360 的本來就不交給顯示卡。
+- **`test.py wpt media-source`**：57 份、628 項，都和預期一樣。
+- **`about:demo` 的「Piece by piece」**（視窗，CPU 和顯示卡各一次；影片都小於 128 × 360，所以都是 CPU 解的）：大換小、小換大時，下一張隔 83 到 100 ms，和影片自己的（每秒 10 張）一樣；平的地方顏色沒有變；一次給一秒時停下來等，給了就接著播。`test.py scenarios --window media-source` 也過。
+- **自己做的影片**（hls.js 播 TS，Shaka Player 播 MP4 和 WebM；60 fps，每一張有編號，每秒閃一次、同時嗶一聲）：在視窗裡播 27 秒，1280 → 320 → 1280 → 320 → 1920 換四次，兩次平順地換、兩次當場換，錄下視窗和 machopo 的聲音。
+
+  | | 一張最久停 | 色條 | 嗶聲減閃光的中位數 |
+  | --- | --- | --- | --- |
+  | machopo，CPU（七次） | 33 到 67 ms | 沒有變 | −15 到 −2 ms |
+  | machopo，顯示卡（三次） | 50 到 67 ms | 沒有變 | −12 到 −11 ms |
+  | Chrome 152（三次） | 934 到 1,969 ms（當場換時） | 沒有比 | −49 到 −21 ms |
+
+  - 平順地換，兩個瀏覽器都不停。顯示卡和 CPU 之間換（320 的由 CPU 解）看不出來。
+  - 當場換時，聲音有時小聲 20 到 30 ms，Chrome 也會。
+- **YouTube**（[影音對時的影片](https://www.youtube.com/watch?v=M3aLeoGOiFU)，每秒紅一次、同時嗶一聲；VP9 和 Opus，60 fps）：720p → 240p → 1080p → 144p → 720p，在視窗裡錄。
+  - 影音對得上：嗶聲減閃光的中位數 −21 到 −3 ms，Chrome −20 和 8 ms；換完之後也一樣。畫到 canvas 上的綠色在四種畫質都一樣，也和 Chrome 的一樣；視窗裡也沒有變（Chrome 的視窗在換過去的前 0.1 到 0.2 秒綠色不同）。最佳化的 build 一張都沒掉。
+  - **手動換畫質時會停，影片變白一下**，兩個瀏覽器都是：YouTube 不是接著餵，是拆掉舊的 `MediaSource`、換一個新的，再退回 0.1 到 0.2 秒接著播。我們白得比較久：
+
+    | 影片變白多久（四次換） | 播放器的 API 換 | 在設定選單裡點 |
+    | --- | --- | --- |
+    | machopo，`perf` build | 234 到 450 ms | 684 到 918 ms |
+    | machopo，debug build | 517 到 884 ms | 沒有量 |
+    | Chrome 152 | 50 到 134 ms | 最多約 150 ms |
+
+  - 多出來的時間在 YouTube 自己的 script，不在 `MediaSource`。在選單裡點了之後，到舊的影片說它沒了，machopo 是 634 到 657 ms，Chrome 是 13 到 16 ms；之後新的開始播，machopo 74 到 392 ms，Chrome 20 到 186 ms，差得不多。前面那一段是一個 560 到 577 ms 的 task，網頁在裡面一邊改 DOM 一邊讀 layout 244 次，其中約 58 次要重算，每次約 6 ms 的 style 和 3 ms 的 layout。
+  - 每次都這麼久，是因為 YouTube 的樣式表有 50 條 `:has()`：有它時，任何改動都整份重算（`docs/limitations.md` 的「Invalidation」）。在頁面上把那 50 條刪掉再換一次，從點選單到舊的拿掉是 21 ms、新的開始播是 91 ms，同樣量法的 Chrome 是 21 和 97 ms；沒刪時是 660 和 777 ms。不在這份處理。
+  - YouTube 自己換畫質（沒有手動選）沒有特別試。
+- **改了什麼**（都在 `scripts/players/`）：
+  - dash.js 的「播完」多認一種：它自己停在最後 0.6 秒裡、也不在跳。只看停在哪裡不夠：它跳完之前不理網頁的跳轉，接著的「從頭再播」就會失敗。
+  - `Tab.until` 等 0 秒時至少問一次、只問一次：Windows 的 `time.monotonic()` 約 15 ms 才走一格，原來會多問一次，工具自己的測試因此在 Windows 上失敗。
+  - 工具的測試寫清單時一律用 LF（原來在 Windows 上寫成 CRLF，也失敗）。這兩個改了之後 15 個測試都過。
