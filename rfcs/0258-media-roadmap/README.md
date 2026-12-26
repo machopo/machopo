@@ -79,7 +79,7 @@
 
 照 Chromium 的「三選二」（`details.md` 的「三家的做法」）：不可信的輸入、不安全的語言、高的權限，最多佔兩個。
 
-- **FFmpeg 佔了前兩個，所以只在 renderer 的 sandbox 裡跑**，不進 Browser，也不進 GPU process（第 5 條）。它只收拆好的壓縮資料，不解析檔案的結構。**例外是 Windows 的硬體解碼**：FFmpeg 解析的部分在 GPU process 裡跑，解像素的是顯示卡（2026-12-24，[RFC 0265](../0265-hardware-decoding-windows/README.md) 第 2 條）。
+- **FFmpeg 佔了前兩個，所以只在 renderer 的 sandbox 裡跑**，不進 Browser，也不進 GPU process（第 5 條）。它只收拆好的壓縮資料，不解析檔案的結構。**例外是 Windows 和 Linux 的硬體解碼**：FFmpeg 解析的部分在 GPU process 裡跑，解像素的是顯示卡（2026-12-24，[RFC 0265](../0265-hardware-decoding-windows/README.md) 第 2 條；2026-12-26，[RFC 0270](../0270-hardware-decoding-linux/README.md) 第 2 條）。
 - **Browser 只收固定格式的 PCM**：長度要和它要的一樣，內容怎麼樣都只是聲音。
 - FFmpeg 的 FFI 在自己的 crate，有自己的 `soundness.md`；餵壞資料的 fuzz 在 F 做。
 

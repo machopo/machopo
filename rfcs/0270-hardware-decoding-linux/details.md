@@ -91,13 +91,15 @@ FFmpeg 在影片中途換大小時會關掉舊的 context，那時最多有一�
 
 2026-12-26，Ryzen AI 9 HX 370、Radeon 890M、Fedora 45、Mesa 26.3.2、核心 7.3.9，系統的 `ffmpeg` 9.0.3。影片是 1080p 60 fps 的 VP9。
 
-- **驅動會什麼**：VA-API 和 Vulkan 都有 VP9 和 AV1，都沒有 H.264。
+- **驅動會什麼**：VA-API 和 Vulkan 都有 VP9 和 AV1，都沒有 H.264（那時還沒裝下面的「H.264 的驅動」）。
 - **像素**：前 60 張，VA-API、Vulkan 和 CPU 解的一模一樣。
 - **CPU 的時間**（300 張，畫面留在顯示卡上，整個 `ffmpeg` process，各一次）：CPU 解 1.38 秒，VA-API 0.18 秒，Vulkan 0.20 秒。
-- **打開 VA-API**（載入 libva 到 `vaInitialize` 做完，三次）：22、16、20 ms；自己的記憶體多 4.7 MiB，連同共用的函式庫多 41.5 MiB。這是單獨一個程式；在 `machopo` 的 GPU process 裡少很多（`progress.md` 的「2a，2026-12-26」）。
-- **打開之後的系統呼叫**（`strace` 看 `ffmpeg` 解 120 張）：對照 GPU process 的 sandbox，清單上沒有的只有 `clone3`（建 thread，另外有規則）和 `getrusage`；`ioctl` 都是 DRM 的和問是不是終端機的。讀的檔案有 Mesa 的 shader cache 和 CPU 的資訊（`/sys/devices/system/cpu`），分不出是驅動還是 `ffmpeg` 自己讀的，要在真的 sandbox 裡試。
+- **打開 VA-API**（載入 libva 到 `vaInitialize` 做完，三次）：22、16、20 ms；自己的記憶體多 4.7 MiB，連同共用的函式庫多 41.5 MiB。這是單獨一個程式；在 `machopo` 的 GPU process 裡少很多（`progress.md` 的「量到的」）。
+- **打開之後的系統呼叫**（`strace` 看 `ffmpeg` 解 120 張）：對照 GPU process 的 sandbox，清單上沒有的只有 `clone3`（建 thread，另外有規則）和 `getrusage`；`ioctl` 都是 DRM 的和問是不是終端機的。讀的檔案有 Mesa 的 shader cache 和 CPU 的資訊（`/sys/devices/system/cpu`），分不出是驅動還是 `ffmpeg` 自己讀的；在真的 sandbox 裡不用多開什麼（`progress.md`）。
 
-**有 B-frame 的 4K 60 fps H.264 會掉畫面**。同一個內容、同一個編碼器（顯示卡的，每秒 20 Mb，600 張），只差有沒有 B-frame：
+## 有 B-frame 的 4K 60 fps H.264
+
+會掉畫面，2026-12-26 查的。同一個內容、同一個編碼器（顯示卡的，每秒 20 Mb，600 張），只差有沒有 B-frame：
 
 | | 沒有 B-frame | 有（每兩張參考的之間 2 張） |
 | --- | ---: | ---: |

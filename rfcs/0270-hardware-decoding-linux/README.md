@@ -1,9 +1,8 @@
 # RFC 0270：硬體解碼，Linux 的 H.264 和 VP9
 
 - 開始日期：2026-12-26
-- 狀態：🚧 已排程：2026-12-26
-- 進度：`progress.md`
-- 細節：`details.md`
+- 狀態：✅ 已完成：2026-12-26
+- 細節：`details.md`；進度和驗收：`progress.md`
 
 ## 摘要
 
@@ -11,17 +10,21 @@
 
 FFmpeg 解析，顯示卡經過 VA-API 解像素（「已決定的事項」第 1、2 條）。
 
+畫面和軟體解的一樣，每個像素都是；1080p 60 fps 的 CPU，H.264 從 42% 降到 9%，VP9 從 44% 降到 9%（`progress.md`）。只試過一張 AMD 的內顯；這份也改到 Windows 和 macOS 用的程式，沒有在那兩個平台上跑過（`progress.md` 的「沒有試的」）。
+
 ## 動機
 
-- **Linux 上只有軟體解碼**，Windows 和 macOS 都已經預設用硬體。做完這份，路線圖的 M4（硬體解碼是預設，4K 播得順）在三個平台上都達成，L3（影片直接交給作業系統當一層）才能開始。
-- 粗略量過的（`details.md` 的「實測紀錄」）：同一部 1080p 60 fps 的 VP9，只算解碼，CPU 要的時間約是硬體的 7 倍；像素還不用再經過共用記憶體和上傳。
+做之前：
+
+- **Linux 上只有軟體解碼**，Windows 和 macOS 都已經預設用硬體。路線圖的 M4（硬體解碼是預設，4K 播得順）只差它，L3（影片直接交給作業系統當一層）要等三個平台都有。
+- 同一部 1080p 60 fps 的 VP9，只算解碼，CPU 要的時間約是硬體的 7 倍（`details.md` 的「實測紀錄」）；像素還要再經過共用記憶體和上傳。
 
 目標：
 
 1. Linux 上 H.264 和 VP9 的 `<video>` 預設用硬體解碼，看到的和軟體解的一樣。
 2. 解好的畫面不複製。
 3. 沒有驅動、驅動不會這種格式、出錯、卡住時換成軟體，影片接著播（RFC 0265 的規則）。沒有裝 libva 的電腦照樣打得開 `machopo`。
-4. GPU process 的 sandbox 只多開解碼一定要的，最好什麼都不用多開。
+4. GPU process 的 sandbox 只多開解碼一定要的。做完之後是什麼都沒有多開。
 
 **不在範圍內**：
 
@@ -30,7 +33,7 @@ FFmpeg 解析，顯示卡經過 VA-API 解像素（「已決定的事項」第 1
 - ARM 開發板那類由 V4L2 解碼的。
 - X11。
 
-要解決的 `docs/limitations.md` 裡的限制：「`<video>` 只有 Windows 和 macOS 上會由硬體解碼」。
+解決的 `docs/limitations.md` 裡的限制：「`<video>` 只有 Windows 和 macOS 上會由硬體解碼」。還有的寫在那裡的「影音」。
 
 ## 設計概要
 
@@ -51,17 +54,17 @@ renderer ── 一包壓縮的資料 ─► GPU process，解碼的 thread：
 
 ### 沿用 RFC 0265 和 RFC 0268 的
 
-訊息、上限、個數、一個解碼器一條 thread、最多兩張同時在解、renderer 數 10 秒、換軟體、寬 128 和高 360 以上才用、中途換大小時建新的解碼器、`drawImage` 讀一張回來。這些都不看平台，程式不用改。
+訊息、上限、個數、一個解碼器一條 thread、最多兩張同時在解、renderer 數 10 秒、換軟體、寬 128 和高 360 以上才用、中途換大小時建新的解碼器、`drawImage` 讀一張回來。這些都不看平台。共用的程式只多了一步：進 sandbox 之前打開驅動，只有 Linux 有要打開的。
 
 ### 什麼在哪裡
 
 | 哪裡 | 放什麼 |
 | --- | --- |
-| `media_ffmpeg` | FFmpeg 的 VA-API 解碼器（Windows 的 `d3d12.rs` 的對應）；執行時才載入 libva |
-| `viz_platform` 的 `linux` | 打開顯示卡、問驅動會什麼；把 dmabuf 匯入成 wgpu 的 texture |
-| `viz` | 解碼器的介面在 Linux 上的實作；擋驅動的清單 |
-| `shell` | 進 sandbox 之前先打開；開關 |
-| fork `grempreg` | Linux 的版本多編 H.264 和 VP9 的 VA-API，發一次 release |
+| `media_ffmpeg` | FFmpeg 的 VA-API 解碼器（`vaapi.rs`）；執行時才載入 libva（`libva.rs`）；和 Windows 的 D3D12 一樣的部分搬到 `hardware.rs`，兩邊共用 |
+| `viz_platform` 的 `linux` | 把 dmabuf 匯入成 wgpu 的 texture（`nv12.rs`） |
+| `viz` | 解碼器的介面在 Linux 上的實作，打開驅動、問它會什麼（`vaapi_video_decoder.rs`）；擋驅動的清單（`gpu_driver_bug_list.rs`）；什麼時候打開（`viz_main.rs`） |
+| `browser` | 打開驅動時弄掉 GPU process，換一個不打開的（`gpu_host.rs`） |
+| fork `grempreg` | Linux 的版本多編 H.264 和 VP9 的 VA-API（`machopo-v9.1-4`） |
 
 新的 `unsafe` 在 `media_ffmpeg` 和 `viz_platform`。不加新的 crate 和 process。
 
@@ -71,7 +74,7 @@ renderer ── 一包壓縮的資料 ─► GPU process，解碼的 thread：
 - **進 sandbox 之前打開**：驅動是檔案，進去之後就讀不到了。Chromium 也是先打開。不管有沒有影片，每次啟動都要打開：3 ms，第一張畫面晚約 1 ms，記憶體多約 1 MiB（`progress.md`）。原本打算和 Vulkan 的 device 同時打開，量過之後不值得：單獨量的 16 到 22 ms 大多是載入 Mesa 和 LLVM，而 Viz 挑顯示卡時（Vulkan 和 GL 都問）已經載入了。
 - **一定是 Viz 用的那張顯示卡**：筆電常有兩張。別張解好的 dmabuf 不一定讀得到，讀得到也慢。用 PCI 位址比對，對不上就不用硬體解碼。
 - **只收知道可以從好幾條 thread 叫的驅動**：Mesa 的和 Intel 的 `iHD`。一個解碼器一條 thread，畫面在 Viz 的 thread 上放掉。Chromium 對其他的加一把鎖；我們不收，照舊用軟體。少掉的是 Intel 舊的 `i965`：2013 年的 Haswell 和更早的只有它。
-- 打開之後，解碼要的系統呼叫看起來 sandbox 都已經允許（`details.md`）；第 1 段在真的 sandbox 裡確認。
+- 打開之後，解碼要的系統呼叫 sandbox 本來就都允許。
 
 ### 畫面怎麼到 Viz
 
@@ -99,14 +102,12 @@ renderer ── 一包壓縮的資料 ─► GPU process，解碼的 thread：
 
 - **不用顯示卡的**（CI 上跑）：假的解碼器走完整條路，RFC 0265 和 0268 已經有；沒有 libva、沒有驅動、顯示卡對不上時換軟體；dmabuf 匯入（CI 的 llvmpipe 做得出 dmabuf）。
 - **真的顯示卡**（手動，一次一個）：和軟體解的逐像素比、在真的 sandbox 裡、`test.py players --gpu-decode`、在視窗裡看。
-- 測不到的：Intel 的驅動，只有一台 AMD 的筆電。
+- 沒有測到的：Intel 的驅動，只有一台 AMD 的筆電。
 
 ### 分階段
 
-1. **解得出來，Viz 畫得到**：`grempreg` 的 release；載入 libva；解碼器；dmabuf 匯入；在 sandbox 裡和軟體解的逐像素比。`<video>` 還用不到。
+1. **解得出來，Viz 畫得到**：`grempreg` 的 release；載入 libva；解碼器；dmabuf 匯入；在 sandbox 裡和軟體解的逐像素比。
 2. **接上 `<video>`**：進 sandbox 之前打開、挑顯示卡、擋驅動、換軟體；量；預設打開。
-
-開始前先看 RFC 0265 在 Linux 上沒有弄壞東西：路線圖列的兩項，CI 都有跑，看結果。
 
 ## 缺點
 
@@ -114,7 +115,8 @@ renderer ── 一包壓縮的資料 ─► GPU process，解碼的 thread：
 - **NVIDIA 的使用者用不到**。
 - **發行版不一樣，結果就不一樣**：同一張顯示卡，有的解得了 H.264，有的不行。
 - **只有一張 AMD 的內顯可以試**。Intel 的靠兩家的清單和換軟體。
-- **又發一次 fork 的 release**，三個平台都要換 hash。
+- **又發一次 fork 的 release**，三個平台都要換。
+- **有 B-frame 的 4K 60 fps H.264 在試過的內顯上會掉畫面**：驅動的省電造成的（`details.md` 的「有 B-frame 的 4K 60 fps H.264」）。
 
 ## 理由和其他做法
 
@@ -124,6 +126,7 @@ renderer ── 一包壓縮的資料 ─► GPU process，解碼的 thread：
 - **用 Rust 解析**，自己寫或用 ChromeOS 的 `cros-codecs`：見第 2 條。
 - **GStreamer**：又大又要看電腦裝了什麼，底下一樣是 VA-API。
 - **不做**：Linux 上 4K 一直靠 CPU，L3 開始不了。
+- **把先解好的張數加多**，蓋過上面掉的畫面：只有那一種影片需要，每多一張 4K 多佔 12 MB。
 
 ## 先例
 
