@@ -4737,10 +4737,12 @@ mod tests {
                 None,
             );
         }
-        // Reuse rule 0 via full hit, and rule 1 via partial hit under `p_b`.
-        let b0 = [rule_block(&rules[0])];
-        let s0 = cascade_blocks_l1_l2(
-            &b0,
+        // Reuse rule 18 via full hit, and rule 19 via partial hit under `p_b`.
+        // The set an entry is in goes by its rule's address: only the last two
+        // are sure to be there still, whichever rules share a set.
+        let b18 = [rule_block(&rules[18])];
+        let s18 = cascade_blocks_l1_l2(
+            &b18,
             &p_a,
             &p_a,
             pos,
@@ -4752,9 +4754,9 @@ mod tests {
             None,
         )
         .expect("no local font metrics");
-        let b1 = [rule_block(&rules[1])];
-        let s1_b = cascade_blocks_l1_l2(
-            &b1,
+        let b19 = [rule_block(&rules[19])];
+        let s19_b = cascade_blocks_l1_l2(
+            &b19,
             &p_b,
             &p_b,
             pos,
@@ -4771,23 +4773,23 @@ mod tests {
         l2.merge_hot_from(&l1);
         assert_eq!(l2.hits, 1);
         assert_eq!(l2.partial_hits, 1);
-        // Reused rule 0 (full hit) and rule 1 (partial-hit backfill) are in L2.
-        let k0 = CacheKey {
-            blocks: &b0,
+        // Reused rule 18 (full hit) and rule 19 (partial-hit backfill) are in L2.
+        let k18 = CacheKey {
+            blocks: &b18,
             parent: &p_a,
             shared_parent: Some(&p_a),
             position: pos,
             applies: all_apply,
         };
-        assert_eq!(l2.find_readonly(&k0).as_deref(), Some(&*s0));
-        let k1_b = CacheKey {
-            blocks: &b1,
+        assert_eq!(l2.find_readonly(&k18).as_deref(), Some(&*s18));
+        let k19_b = CacheKey {
+            blocks: &b19,
             parent: &p_b,
             shared_parent: Some(&p_b),
             position: pos,
             applies: all_apply,
         };
-        assert_eq!(l2.find_readonly(&k1_b).as_deref(), Some(&*s1_b));
+        assert_eq!(l2.find_readonly(&k19_b).as_deref(), Some(&*s19_b));
         // One-shot rules (e.g. rule 15) were NOT promoted into L2.
         let b15 = [rule_block(&rules[15])];
         let k15 = CacheKey {
