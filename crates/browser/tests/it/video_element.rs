@@ -13,7 +13,7 @@ use browser::{
 use crossbeam_channel::{Receiver, unbounded};
 use gfx::{Color, Size};
 use ipc::TimeTicks;
-use net::test_server::Route;
+use net::test_server::{Route, TestServer};
 use protocol::gpu_channel::GpuDebug;
 use protocol::renderer::RendererHostMsg;
 use protocol::video_decoder::{DecodedPictureInfo, VideoCodec, VideoDecoderConfig};
@@ -54,21 +54,28 @@ const RATE: u32 = 48_000;
 type Beeps = Arc<Mutex<Vec<TimeTicks>>>;
 
 /// Opens devices that nobody hears but the test.
-struct Listening(audio::FakeAudioManager<fn(&[StereoFrame])>, Beeps);
+struct Listening {
+    manager: audio::FakeAudioManager<fn(&[StereoFrame])>,
+    beeps: Beeps,
+    /// For how long a device is to have nothing to play, once, after the second beep.
+    dry_for: Option<Duration>,
+}
 
 struct ListenedTo {
     device: Box<dyn AudioDevice>,
     /// How many frames of silence came last.
     silent: usize,
     beeps: Beeps,
+    dry_for: Option<Duration>,
 }
 
 impl AudioManager for Listening {
     fn open_output(&mut self, now: TimeTicks) -> Option<Box<dyn AudioDevice>> {
         Some(Box::new(ListenedTo {
-            device: self.0.open_output(now)?,
+            device: self.manager.open_output(now)?,
             silent: usize::MAX,
-            beeps: self.1.clone(),
+            beeps: self.beeps.clone(),
+            dry_for: self.dry_for,
         }))
     }
 }
@@ -83,6 +90,14 @@ impl AudioDevice for ListenedTo {
     }
 
     fn room(&mut self, now: TimeTicks) -> usize {
+        if self.beeps.lock().unwrap().len() == 2
+            && let Some(dry_for) = self.dry_for.take()
+        {
+            // The thread that fills it is late, as a busy machine has it.
+            let runs_out = self.next_heard().saturating_since(TimeTicks::now());
+            std::thread::sleep(runs_out + dry_for);
+            return self.device.room(TimeTicks::now());
+        }
         self.device.room(now)
     }
 
@@ -147,9 +162,53 @@ impl Flashes {
     }
 }
 
-/// Whichever process the page is in, and of whichever kind the file is.
-#[test]
-fn a_flash_is_seen_as_its_beep_is_heard() {
+/// How far from its beep a flash may be: what the audio service lets the time that
+/// sound comes out be off by before it says so (5 ms), and where in its first wave a
+/// beep is one.
+const TOGETHER: Duration = Duration::from_millis(6);
+
+/// How far apart each flash and its beep are, as the file at `path` is played by a page in
+/// a process of `launcher`'s, on a device that is `dry_for` so long.
+///
+/// Not when either came, which a busy machine makes later, but when they were to.
+fn apart(
+    server: &TestServer,
+    launcher: RendererLauncher,
+    path: &str,
+    dry_for: Option<Duration>,
+) -> Vec<Duration> {
+    let beeps = Beeps::default();
+    let nobody: fn(&[StereoFrame]) = |_| {};
+    let manager = Listening {
+        manager: audio::FakeAudioManager::new(RATE, nobody),
+        beeps: beeps.clone(),
+        dry_for,
+    };
+    let partition = in_memory().with_audio(AudioService::new(Box::new(manager)));
+    let flags = browser::RendererFlags {
+        autoplay_without_gesture: true,
+        ..crate::window_open::flags(false)
+    };
+    let flashes = Arc::new(Mutex::new(Flashes::default()));
+    let sees = flashes.clone();
+    let (mut web_contents, host_rx) = tab_shown_to(
+        tab_with_renderer_flags(launcher, flags, partition),
+        move |msg| sees.lock().unwrap().see(msg),
+    );
+    web_contents.navigate(server.url(&format!("/?{path}")));
+    titles_until(&mut web_contents, &host_rx, |title| title == "[]");
+    web_contents.shutdown();
+    let beeps = std::mem::take(&mut *beeps.lock().unwrap());
+    let flashes = std::mem::take(&mut flashes.lock().unwrap().white);
+    let flashes: Vec<_> = flashes.into_values().flatten().collect();
+    assert_eq!((beeps.len(), flashes.len()), (4, 4), "{path}");
+    std::iter::zip(&beeps, &flashes)
+        .map(|(beep, flash)| flash.saturating_since(*beep) + beep.saturating_since(*flash))
+        .collect()
+}
+
+/// Has the files, and a page that plays the one that its URL says.
+fn flash_and_beep_server() -> TestServer {
     const PAGE: &str = r"<!DOCTYPE html><video></video><script>
 const v = document.querySelector('video');
 v.src = location.search.slice(1);
@@ -158,7 +217,13 @@ v.play();
 </script>";
     let mut routes = vec![("/", Route::ok("text/html", PAGE))];
     routes.extend(FLASH_AND_BEEP.map(|(path, of_type, file)| (path, Route::ok(of_type, file))));
-    let server = server(&routes);
+    server(&routes)
+}
+
+/// Whichever process the page is in, and of whichever kind the file is.
+#[test]
+fn a_flash_is_seen_as_its_beep_is_heard() {
+    let server = &flash_and_beep_server();
     std::thread::scope(|scope| {
         for (launcher, (path, ..)) in [
             RendererLauncher::InProcess(SCRIPT_ENGINES),
@@ -167,40 +232,30 @@ v.play();
         .into_iter()
         .flat_map(|launcher| FLASH_AND_BEEP.map(|file| (launcher.clone(), file)))
         {
-            let server = &server;
             scope.spawn(move || {
-                let beeps = Beeps::default();
-                let nobody: fn(&[StereoFrame]) = |_| {};
-                let manager = audio::FakeAudioManager::new(RATE, nobody);
-                let manager = Listening(manager, beeps.clone());
-                let partition = in_memory().with_audio(AudioService::new(Box::new(manager)));
-                let flags = browser::RendererFlags {
-                    autoplay_without_gesture: true,
-                    ..crate::window_open::flags(false)
-                };
-                let flashes = Arc::new(Mutex::new(Flashes::default()));
-                let sees = flashes.clone();
-                let (mut web_contents, host_rx) = tab_shown_to(
-                    tab_with_renderer_flags(launcher, flags, partition),
-                    move |msg| sees.lock().unwrap().see(msg),
-                );
-                web_contents.navigate(server.url(&format!("/?{path}")));
-                titles_until(&mut web_contents, &host_rx, |title| title == "[]");
-                web_contents.shutdown();
-                let beeps = std::mem::take(&mut *beeps.lock().unwrap());
-                let flashes = std::mem::take(&mut flashes.lock().unwrap().white);
-                let flashes: Vec<_> = flashes.into_values().flatten().collect();
-                assert_eq!((beeps.len(), flashes.len()), (4, 4), "{path}");
-                let apart: Vec<_> = std::iter::zip(&beeps, &flashes)
-                    .map(|(beep, flash)| {
-                        flash.saturating_since(*beep) + beep.saturating_since(*flash)
-                    })
-                    .collect();
-                // Not when either came, which a busy machine makes later, but when
-                // they were to: they differ by where in its first wave a beep is one.
+                let apart = apart(server, launcher, path, None);
                 assert!(
-                    apart.iter().all(|apart| *apart < Duration::from_millis(1)),
+                    apart.iter().all(|apart| *apart < TOGETHER),
                     "{path}: {apart:?}"
+                );
+            });
+        }
+    });
+}
+
+/// The sound after a break comes later by as long as that was, and what is seen with it:
+/// by all of it, but for so little that nobody is told.
+#[test]
+fn a_flash_is_seen_as_its_beep_is_heard_after_a_break() {
+    let server = &flash_and_beep_server();
+    std::thread::scope(|scope| {
+        for dry_for in [3, 20].map(Duration::from_millis) {
+            scope.spawn(move || {
+                let launcher = RendererLauncher::InProcess(SCRIPT_ENGINES);
+                let apart = apart(server, launcher, "/mp4", Some(dry_for));
+                assert!(
+                    apart.iter().all(|apart| *apart < TOGETHER),
+                    "{dry_for:?}: {apart:?}"
                 );
             });
         }
