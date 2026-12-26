@@ -415,8 +415,10 @@ fn a_decoder_has_its_textures_again_once_the_gpu_has_read_them() {
         assert_within(0, px(&draw(&mut display), 4, 4), white, "gone");
 
         // One the GPU has yet to draw.
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         {
+            #[cfg(target_os = "linux")]
+            use viz_platform::linux::test_decoder::HeldQueue;
             #[cfg(target_os = "macos")]
             use viz_platform::macos::test_decoder::HeldQueue;
             #[cfg(windows)]

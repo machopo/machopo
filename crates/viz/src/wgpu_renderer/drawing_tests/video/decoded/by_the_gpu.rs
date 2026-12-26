@@ -32,7 +32,9 @@ fn decoders() -> impl PictureDecoderFactory {
     return {
         let needs = viz_platform::DeviceNeeds::default();
         let gpu = crate::gpu_context::GpuContext::shared(None, &needs).unwrap();
-        crate::VaapiVideoDecoders::open(&gpu.adapter.get_info()).unwrap()
+        let decoders = crate::VaapiVideoDecoders::default();
+        decoders.open(&gpu.adapter.get_info());
+        decoders
     };
     #[cfg(target_os = "macos")]
     crate::VideoToolboxDecoders
@@ -50,6 +52,21 @@ fn has_decoder_of(track: &Track) -> bool {
         println!("skipped: there is no decoder of H.264: {error}");
     }
     made.is_ok()
+}
+
+/// Viz may make its device again on another GPU, which can't be left what this one
+/// decodes.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "the GPU's driver decodes: run by hand"]
+fn a_driver_decodes_for_its_own_gpu() {
+    let decoders = decoders();
+    let needs = viz_platform::DeviceNeeds::default();
+    let gpu = crate::gpu_context::GpuContext::shared(None, &needs).unwrap();
+    let mut gpu = gpu.adapter.get_info();
+    assert_eq!(decoders.most(&gpu, VideoCodec::Vp9), MOST_DECODERS);
+    gpu.device_pci_bus_id = "ffff:ff:1f.7".to_owned();
+    assert_eq!(decoders.most(&gpu, VideoCodec::Vp9), 0);
 }
 
 /// The packet of [`moving`] that decoding may start at too: pictures shown

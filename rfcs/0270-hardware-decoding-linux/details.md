@@ -12,7 +12,7 @@
 | Intel | 有 | **預設關著**，要設 `ANV_DEBUG=video-decode`；Mesa 的主線也是 | 有 |
 | NVIDIA | 官方的驅動沒有，Chromium 和 Firefox 都擋掉 | 官方的驅動有；開源的 NVK 主線剛有 H.264 | 有 |
 | 驅動 | 另外一套，進 sandbox 之前要先打開 | 就是 Viz 用的那一個 | 兩種 |
-| 每次啟動 | 約 16 到 22 ms、主記憶體約 5 MiB | 建 device 時多要一條 queue【推論：幾乎沒有】 | 同 VA-API |
+| 每次啟動 | 單獨量約 16 到 22 ms、主記憶體約 5 MiB；在 `machopo` 裡 3 ms、1 MiB | 建 device 時多要一條 queue【推論：幾乎沒有】 | 同 VA-API |
 | 畫面給 Viz | 匯入 dmabuf | 同一個 device，直接用 | 兩種接法 |
 | 解碼弄壞 device | Viz 的可能沒事【推論】 | Viz 的也沒了，所有分頁重畫 | 看哪一個 |
 | H.264 | 看發行版 | 看發行版 | 看發行版 |
@@ -94,7 +94,7 @@ FFmpeg 在影片中途換大小時會關掉舊的 context，那時最多有一�
 - **驅動會什麼**：VA-API 和 Vulkan 都有 VP9 和 AV1，都沒有 H.264。
 - **像素**：前 60 張，VA-API、Vulkan 和 CPU 解的一模一樣。
 - **CPU 的時間**（300 張，畫面留在顯示卡上，整個 `ffmpeg` process，各一次）：CPU 解 1.38 秒，VA-API 0.18 秒，Vulkan 0.20 秒。
-- **打開 VA-API**（載入 libva 到 `vaInitialize` 做完，三次）：22、16、20 ms；自己的記憶體多 4.7 MiB，連同共用的函式庫多 41.5 MiB。
+- **打開 VA-API**（載入 libva 到 `vaInitialize` 做完，三次）：22、16、20 ms；自己的記憶體多 4.7 MiB，連同共用的函式庫多 41.5 MiB。這是單獨一個程式；在 `machopo` 的 GPU process 裡少很多（`progress.md` 的「2a，2026-12-26」）。
 - **打開之後的系統呼叫**（`strace` 看 `ffmpeg` 解 120 張）：對照 GPU process 的 sandbox，清單上沒有的只有 `clone3`（建 thread，另外有規則）和 `getrusage`；`ioctl` 都是 DRM 的和問是不是終端機的。讀的檔案有 Mesa 的 shader cache 和 CPU 的資訊（`/sys/devices/system/cpu`），分不出是驅動還是 `ffmpeg` 自己讀的，要在真的 sandbox 裡試。
 
 **還沒有試的**：在我們的 sandbox 裡解、把 dmabuf 匯入 wgpu、H.264。都在第 1 段。

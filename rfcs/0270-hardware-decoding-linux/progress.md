@@ -13,7 +13,8 @@
 | 1c `viz_platform` 匯入 dmabuf | ✅ | 2026-12-26 |
 | 1d `viz` 的解碼器，VP9：和 CPU 解的逐像素比，在真的 sandbox 裡試 | ✅ | 2026-12-26 |
 | 1e H.264：裝有它的驅動，跑同樣的測試 | | |
-| 2 接上 `<video>`：進 sandbox 之前打開、挑顯示卡、擋驅動、換軟體；量；預設打開 | | |
+| 2a 進 sandbox 之前打開驅動，擋驅動，預設打開；打開時弄掉 GPU process 就換一個不打開的；量啟動和播放的 CPU | ✅ | 2026-12-26 |
+| 2b 在視窗裡看；現成的播放器用 H.264 再跑一次（等 1e） | | |
 
 ## 驗收
 
@@ -25,9 +26,55 @@
 | | 等到沒有人在寫才算解完 | 同上，`writers_are_waited_for` |
 | 誰放掉 | 驅動在最後一個解碼器和畫面都沒有之後才關 | 同上，`a_display_is_let_go_of` |
 | 給 Viz 畫 | 別人寫進 dmabuf 的兩個 plane 照樣讀得到，寫三次都是新的；寫的人沒了還在；驅動沒說收的不給它 | `cargo test -p viz_platform nv12`（有顯示卡時也用它，不然用 llvmpipe） |
-| 真的顯示卡 | 和 CPU 解的逐像素比、中途換大小、32 個同時解、影片說的大小太小時不解 | 手動、一次一個：`cargo test -p viz --lib -- --ignored --test-threads 1 by_the_gpu` |
+| 真的顯示卡 | 和 CPU 解的逐像素比、中途換大小、32 個同時解、影片說的大小太小時不解；驅動只給它自己那張顯示卡解 | 手動、一次一個：`cargo test -p viz --lib -- --ignored --test-threads 1 by_the_gpu` |
+| | 整個 `machopo`，解碼在 sandbox 裡的 GPU process：script 看到的和視窗裡的都和 CPU 解的一樣 | 手動：`cargo test -p shell --test it accelerated_video -- --ignored` |
+| 擋驅動 | Mesa 25.0.5 起才用，還沒發布的和讀不出版本的不用；NVIDIA 的不載入 | `cargo test -p viz --lib gpu_driver_bug_list`、`vaapi` |
+| 打開驅動 | 進 sandbox 之前打開；瀏覽器說不解碼時不打開 | `cargo test -p browser --test it a_driver_is_open_before_the_sandbox` |
+| | 一打開就弄掉 GPU process 時，換一個不打開的 | 同上，`a_driver_that_ends_the_gpu_process_is_opened_once`；`cargo test -p browser --lib gpu_host` |
 
 ## 做過的檢查
+
+### 2a，2026-12-26
+
+同一台電腦。
+
+**啟動**（`perf` profile，headless，`about:blank`，有打開和沒打開輪流各 24 次）
+
+| | 打開驅動 | `--disable-accelerated-video-decode` |
+| --- | ---: | ---: |
+| GPU process 畫第一張，中位數（四分位） | 58.8 ms（56.7 到 60.4） | 58.0 ms（55.7 到 59.3） |
+| GPU process 的記憶體（Pss，5 次的中位數） | 87.9 MiB | 87.0 MiB |
+
+打開本身是 3 ms。不值得為它多開一條 thread。
+
+**播放**（`python3 scripts/bench.py video --files …`，headless，各播一次；CPU 是所有 process 佔一個核心的多少）
+
+| 影片 | 顯示卡解 | `--on-cpu` |
+| --- | ---: | ---: |
+| VP9 1080p 60 fps，20 秒 | 9% | 44% |
+| VP9 4K 60 fps，10 秒 | 10% | 104% |
+
+四次都是每一張都有人看到，沒有停住。
+
+**在顯示卡上**（VP9；一次一個，核心的紀錄裡沒有顯示卡出錯）
+
+- `by_the_gpu.rs` 的七個，和 `accelerated_video`：都過。`accelerated_video` 的 H.264 換成 CPU，結果也一樣。
+- `python3 scripts/test.py players --gpu-decode`：21 種都過，WebM 的 2 種由顯示卡解，其他是 H.264，換成 CPU。
+
+**改到的 crate 的測試**：`viz` 319 個、`viz_platform` 61 個、`protocol` 8 個和 26 個、`browser` 383 個和 519 個、`shell` 138 個、21 個和 1178 個，都過。只有 CPU 的 Vulkan 時（CI 那樣），`viz` 和 `viz_platform` 也都過。
+
+**mutation test**：28 條都抓到。
+
+| 哪裡 | 條數 |
+| --- | ---: |
+| 擋驅動的清單、NVIDIA 不載入、沒打開時沒有解碼器、打開前後說在解碼 | 16 |
+| 顯示卡還沒讀完就把畫面還給解碼器 | 1 |
+| 什麼時候打開、瀏覽器說不解碼、打開時弄掉 GPU process | 7 |
+| 用顯示卡跑的：別張顯示卡、驅動有的格式、Linux 有沒有接上；`LIBVA_` 的環境變數（不用顯示卡） | 4 |
+
+載入之後才擋的太舊的 Mesa 要有那種電腦才測得到，記在 `docs/test-gaps.md`。
+
+**補了一個以前欠的**：顯示卡還沒讀完時不把畫面還給解碼器，Linux 上現在也有測試。`viz_platform` 的 `HeldQueue` 讓 Vulkan 的 queue 停住；只能擋住下一次送出的工作，再多一次 Mesa 會讓送的那條 thread 等。
 
 ### 1b 到 1d，2026-12-26
 

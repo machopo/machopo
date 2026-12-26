@@ -15,6 +15,7 @@
 mod dmabuf;
 mod dmabuf_host;
 mod nv12;
+pub mod test_decoder;
 mod vsync;
 mod wayland;
 

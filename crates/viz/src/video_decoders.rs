@@ -142,10 +142,21 @@ pub(crate) fn time_of(timestamp: i64) -> Option<Duration> {
 pub trait PictureDecoderFactory: Send + Sync {
     /// How many there may be at once on `gpu`, of any codec, for there to be
     /// another of `_codec`: as many as anywhere, but for a driver that is known to go
-    /// wrong (`gpu_driver_bug_list`).
+    /// wrong (`gpu_driver_bug_list`), or to have no decoder of it.
     fn most(&self, _gpu: &wgpu::AdapterInfo, _codec: VideoCodec) -> usize {
         MOST_DECODERS
     }
+
+    /// Whether its driver is another than what draws, and is to be [opened](Self::open)
+    /// before there is a decoder: it is files, and the process may be in a sandbox by
+    /// then.
+    fn has_driver_to_open(&self) -> bool {
+        false
+    }
+
+    /// Loads that driver, for `gpu`, which Viz draws on. Called once at the most,
+    /// before any decoder is asked for.
+    fn open(&self, _gpu: &wgpu::AdapterInfo) {}
 
     /// One for a track like `config`, whose pictures are left on `device`, or why
     /// there is none, as for a codec that they aren't for. On the thread that is
@@ -207,6 +218,21 @@ impl VideoDecoders {
         })
     }
 
+    /// Has the driver loaded that decodes for the device that Viz draws with, if there
+    /// is one to load, before the process enters its sandbox. A driver may take the
+    /// process down there, as it may when it decodes: so this is said to be that.
+    pub fn open_driver(&self) {
+        if !self.factory.has_driver_to_open() {
+            return;
+        }
+        let Some(gpu) = self.images.gpu() else {
+            return;
+        };
+        (self.says_it_decodes)(true);
+        self.factory.open(&gpu.adapter.get_info());
+        (self.says_it_decodes)(false);
+    }
+
     fn state(&self) -> MutexGuard<'_, InProcess> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -220,7 +246,7 @@ impl VideoDecoders {
         let gpu = self.images.gpu().ok_or("there is no GPU")?;
         let most = self.factory.most(&gpu.adapter.get_info(), codec);
         if most == 0 {
-            return Err("the GPU's driver is known to go wrong");
+            return Err("the GPU's driver has no decoder of it, or one known to go wrong");
         }
         let now = LiveTicks::now();
         let mut state = self.state();

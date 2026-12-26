@@ -2,44 +2,90 @@
 //! `media::VaapiVideoDecoder`): each picture is in memory of the GPU's that Viz draws
 //! as it is.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use gfx::{Rect, Size};
 use media_ffmpeg::{Dmabuf, UnfinishedVideoFrame, VaDisplay, VaapiVideoDecoder, VideoLimits};
-use protocol::video_decoder::{DecodedPictureInfo, VideoDecoderConfig, is_for_gpu};
+use protocol::video_decoder::{DecodedPictureInfo, VideoCodec, VideoDecoderConfig, is_for_gpu};
 use protocol::viz::{MAX_TEXTURE_SIZE, MAX_VIDEO_PIXELS, chroma_size};
 use viz_platform::linux::{DmabufPlane, PlaneMemory, open_render_node, plane_texture};
 
 use crate::decoded_pictures::{DecodedPlanes, DecodingDevice};
+use crate::gpu_driver_bug_list::{has_no_good_vaapi_driver, vaapi_driver_goes_wrong};
 use crate::video_decoders::{
-    CantDecode, Decoded, PictureDecoder, PictureDecoderFactory, UnfinishedPicture, ffmpeg_codec,
-    time_of, timestamp_of, why_not_sent,
+    CantDecode, Decoded, MOST_DECODERS, PictureDecoder, PictureDecoderFactory, UnfinishedPicture,
+    ffmpeg_codec, time_of, timestamp_of, why_not_sent,
 };
 
 /// Makes the decoders of H.264 and VP9 that the GPU's driver has.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct VaapiVideoDecoders {
-    display: Arc<VaDisplay>,
+    /// The driver, once it is [opened](PictureDecoderFactory::open), if it is any
+    /// good. It is on `CrGpuMain`, and what is made of it on the decoders' threads.
+    driver: OnceLock<Driver>,
 }
 
-impl VaapiVideoDecoders {
-    /// Those of `gpu`, which Viz draws on: another's pictures would be far from it, if
-    /// it could read them at all. It loads the driver, from files that a sandbox has
-    /// none of.
-    pub fn open(gpu: &wgpu::AdapterInfo) -> Result<Self, CantDecode> {
-        let render_node = open_render_node(&gpu.device_pci_bus_id)?;
-        let display = VaDisplay::open(render_node)?;
-        Ok(Self { display })
+#[derive(Debug)]
+struct Driver {
+    display: Arc<VaDisplay>,
+    /// The PCI address of its GPU.
+    gpu: String,
+}
+
+/// The driver of `gpu`, or why nothing is decoded by it. It is of the GPU that Viz
+/// draws on alone: another's pictures would be far from it, if it could read them at
+/// all.
+fn open_display(gpu: &wgpu::AdapterInfo) -> Result<Arc<VaDisplay>, CantDecode> {
+    if has_no_good_vaapi_driver(gpu) {
+        return Err("none of this GPU's drivers is known to decode well".into());
     }
+    let render_node = open_render_node(&gpu.device_pci_bus_id)?;
+    let display = VaDisplay::open(render_node)?;
+    if vaapi_driver_goes_wrong(display.name()) {
+        return Err(format!("{} is known to go wrong", display.name()).into());
+    }
+    Ok(display)
 }
 
 impl PictureDecoderFactory for VaapiVideoDecoders {
+    fn most(&self, gpu: &wgpu::AdapterInfo, codec: VideoCodec) -> usize {
+        let decodes = self.driver.get().is_some_and(|driver| {
+            // Viz may have made its device again, on another.
+            driver.gpu == gpu.device_pci_bus_id && driver.display.decodes(ffmpeg_codec(codec))
+        });
+        if decodes { MOST_DECODERS } else { 0 }
+    }
+
+    fn has_driver_to_open(&self) -> bool {
+        true
+    }
+
+    fn open(&self, gpu: &wgpu::AdapterInfo) {
+        let _span = trace_event::trace_event!("VaapiVideoDecoders::open");
+        match open_display(gpu) {
+            Ok(display) => {
+                let codecs: Vec<_> = [VideoCodec::H264, VideoCodec::Vp9]
+                    .into_iter()
+                    .filter(|codec| display.decodes(ffmpeg_codec(*codec)))
+                    .collect();
+                let name = display.name();
+                tracing::info!("viz: the GPU decodes {codecs:?}, by {name}");
+                let gpu = gpu.device_pci_bus_id.clone();
+                if self.driver.set(Driver { display, gpu }).is_err() {
+                    tracing::warn!("viz: the driver that decodes is opened already");
+                }
+            }
+            Err(why) => tracing::info!(%why, "viz: the GPU decodes no videos"),
+        }
+    }
+
     fn create(
         &self,
         device: DecodingDevice,
         config: &VideoDecoderConfig,
     ) -> Result<Box<dyn PictureDecoder>, CantDecode> {
+        let driver = self.driver.get().ok_or("the GPU decodes no videos")?;
         let limits = VideoLimits {
             max_side: MAX_TEXTURE_SIZE,
             max_pixels: MAX_VIDEO_PIXELS,
@@ -47,7 +93,7 @@ impl PictureDecoderFactory for VaapiVideoDecoders {
         let decoder = VaapiVideoDecoder::new(
             ffmpeg_codec(config.codec),
             &config.extra_data,
-            &self.display,
+            &driver.display,
             limits,
             // Of another size than the file says, the stream may say later.
             |width, height| is_for_gpu(Size::new(width, height)),
@@ -143,8 +189,23 @@ mod tests {
     #[test]
     fn a_gpu_that_is_nowhere_has_no_decoders() {
         let mut gpu = wgpu::AdapterInfo::new(wgpu::DeviceType::Cpu, wgpu::Backend::Vulkan);
-        assert!(VaapiVideoDecoders::open(&gpu).is_err());
+        for nowhere in ["", "ffff:ff:1f.7"] {
+            gpu.device_pci_bus_id = nowhere.to_owned();
+            assert!(open_display(&gpu).is_err());
+            let decoders = VaapiVideoDecoders::default();
+            decoders.open(&gpu);
+            assert_eq!(decoders.most(&gpu, VideoCodec::Vp9), 0, "{nowhere:?}");
+        }
+    }
+
+    /// Its driver isn't looked for: of a GPU that isn't there, that is another error.
+    #[test]
+    fn a_gpu_with_no_good_driver_has_none_loaded() {
+        let mut gpu = wgpu::AdapterInfo::new(wgpu::DeviceType::Other, wgpu::Backend::Vulkan);
         gpu.device_pci_bus_id = "ffff:ff:1f.7".to_owned();
-        assert!(VaapiVideoDecoders::open(&gpu).is_err());
+        let why = |gpu: &wgpu::AdapterInfo| open_display(gpu).unwrap_err().to_string();
+        let isnt_there = why(&gpu);
+        gpu.vendor = 0x10de;
+        assert_ne!(why(&gpu), isnt_there);
     }
 }

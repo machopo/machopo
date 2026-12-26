@@ -555,7 +555,8 @@ impl GpuHost {
     ///
     /// Viz failing in a GPU process ends the process there and then,
     /// whatever it was doing (it has gone, or sent what it can't have, or
-    /// draws nothing more). One that ran is started again in its place
+    /// draws nothing more). One that ran, or went as it opened the driver that
+    /// decodes videos, is started again in its place
     /// (Chromium's `GpuProcessHost::OnProcessCrashed`, and the next
     /// `GpuProcessHost::Get`), unless that has happened too often lately;
     /// the embedder is to tell the new one what Viz kept. Otherwise, and
@@ -610,15 +611,16 @@ impl GpuHost {
         }
         // That may be what it has gone for, and would again: some drivers take
         // the window, or the whole session, with them after a few times.
-        if std::mem::take(&mut self.decodes_videos)
-            && let Some(again) = &mut self.again
-        {
+        let decoded = std::mem::take(&mut self.decodes_videos);
+        if decoded && let Some(again) = &mut self.again {
             tracing::warn!("a GPU process has gone as it decoded a video: none does any more");
             again.decodes_videos = false;
         }
         let ran = std::mem::take(&mut self.ran);
         let again = match &mut self.again {
-            Some(again) if ran => again.crashes.crashed(Instant::now()),
+            // One that went as it opened the driver that decodes, before it ran, does
+            // without next time.
+            Some(again) if ran || decoded => again.crashes.crashed(Instant::now()),
             Some(_) | None => false,
         };
         let none_again = if again {
@@ -1817,6 +1819,25 @@ mod tests {
         );
         assert!(matches!(gone(&mut host, &told), GpuHostOutcome::Failed(_)));
         gone_for_good(&host);
+    }
+
+    /// The driver that decodes videos is opened before it says what it draws with.
+    /// If that took it down, the next opens none.
+    #[test]
+    fn a_gpu_process_that_went_as_it_opened_a_driver_is_started_again() {
+        let (mut host, told, _viz) = launched_detached();
+        host.again.as_mut().unwrap().decodes_videos = true;
+        let _ = host.on_event(GpuHostEvent::DecodesVideos(true));
+        assert_eq!(gone(&mut host, &told), GpuHostOutcome::StartedAgain);
+        assert!(!host.again.as_ref().unwrap().decodes_videos);
+        assert!(matches!(gone(&mut host, &told), GpuHostOutcome::Failed(_)));
+
+        // One that had it open went for something else.
+        let (mut host, told, _viz) = launched_detached();
+        for on in [true, false] {
+            let _ = host.on_event(GpuHostEvent::DecodesVideos(on));
+        }
+        assert!(matches!(gone(&mut host, &told), GpuHostOutcome::Failed(_)));
     }
 
     /// Viz failing is the last a GPU process's channel says: what comes

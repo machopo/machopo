@@ -33,7 +33,8 @@ const VISITS: &str = "
       return seen;
     })();";
 
-/// To script, and in the window.
+/// To script, and in the window. On Linux the driver may have been built without H.264,
+/// for the patents on it: that is the CPU's then.
 #[test]
 #[ignore = "the GPU's driver decodes: run by hand"]
 fn a_video_looks_the_same_whatever_decodes_it() {
@@ -51,6 +52,8 @@ fn looks_the_same(file: &str, mime: &str) {
         ("/video", Route::ok(mime, video)),
     ]);
     let of_the_gpu_process = "a video isn't decoded by the GPU process";
+    // What Linux's GPU process says that its driver is for, before it is in its sandbox.
+    let vp9_alone = "the GPU decodes [Vp9],";
     let [by_gpu, by_cpu] = [true, false].map(|by_gpu| {
         let log = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("shell-accelerated-{file}-{by_gpu}.log"));
@@ -69,7 +72,12 @@ fn looks_the_same(file: &str, mime: &str) {
         assert!(browser.end().success());
         let said = std::fs::read_to_string(&log).unwrap();
         // The renderer asks for one, and says so if it has to do without.
-        assert_eq!(said.contains(of_the_gpu_process), !by_gpu, "{file}: {said}");
+        let has_none = !by_gpu || (mime == "video/mp4" && said.contains(vp9_alone));
+        assert_eq!(
+            said.contains(of_the_gpu_process),
+            has_none,
+            "{file}: {said}"
+        );
         assert!(!said.contains("can't go on"), "{file}: {said}");
         (seen, window)
     });

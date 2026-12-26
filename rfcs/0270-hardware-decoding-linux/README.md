@@ -68,7 +68,7 @@ renderer ── 一包壓縮的資料 ─► GPU process，解碼的 thread：
 ### 打開驅動
 
 - **執行時才載入 libva**（`dlopen`）：直接連結的話，沒有裝它的電腦連 `machopo` 都打不開。Chromium 和 Firefox 都這樣做。FFmpeg 自己會叫 libva 的函式，所以要給它一份同名的轉接：找得到就轉過去，找不到就說錯（Firefox 的 `mozva`，451 行）。
-- **進 sandbox 之前打開**：驅動是檔案，進去之後就讀不到了。Chromium 也是先打開。每次啟動約 16 到 22 ms、主記憶體多約 5 MiB，不管有沒有影片；和 Vulkan 的 device 同時建，看能不能不讓啟動變慢。
+- **進 sandbox 之前打開**：驅動是檔案，進去之後就讀不到了。Chromium 也是先打開。不管有沒有影片，每次啟動都要打開：3 ms，第一張畫面晚約 1 ms，記憶體多約 1 MiB（`progress.md`）。原本打算和 Vulkan 的 device 同時打開，量過之後不值得：單獨量的 16 到 22 ms 大多是載入 Mesa 和 LLVM，而 Viz 挑顯示卡時（Vulkan 和 GL 都問）已經載入了。
 - **一定是 Viz 用的那張顯示卡**：筆電常有兩張。別張解好的 dmabuf 不一定讀得到，讀得到也慢。用 PCI 位址比對，對不上就不用硬體解碼。
 - **只收知道可以從好幾條 thread 叫的驅動**：Mesa 的和 Intel 的 `iHD`。一個解碼器一條 thread，畫面在 Viz 的 thread 上放掉。Chromium 對其他的加一把鎖；我們不收，照舊用軟體。少掉的是 Intel 舊的 `i965`：2013 年的 Haswell 和更早的只有它。
 - 打開之後，解碼要的系統呼叫看起來 sandbox 都已經允許（`details.md`）；第 1 段在真的 sandbox 裡確認。
@@ -83,7 +83,13 @@ renderer ── 一包壓縮的資料 ─► GPU process，解碼的 thread：
 
 ### 擋哪些驅動
 
-照 Chromium 和 Firefox 已經有的（清單在 `details.md`）：NVIDIA 全部、`r600`、太舊的 Mesa。兩家對 Mesa 的界線不同，做到第 2 段時決定。
+照 Chromium 和 Firefox 已經有的（清單在 `details.md`）：
+
+- NVIDIA 全部：連驅動都不載入。
+- Mesa 25.0.5 之前的，和讀不出版本的（第 4 條）：載入之後看它說的名字。
+- `r600` 不用另外擋：它的顯示卡沒有 Vulkan 的驅動，Viz 本來就不用。
+
+有一個驅動一打開就讓 GPU process 結束時，換一個新的，那一個不再打開它：打開的時候也算「在解碼」（RFC 0265 的規則）。
 
 ### 安全
 
@@ -142,9 +148,15 @@ renderer ── 一包壓縮的資料 ─► GPU process，解碼的 thread：
    - 代價：第 1 段要在這台裝 RPM Fusion 的驅動才驗證得到 H.264。
    - 不選先只做 VP9：不用裝東西就能驗證，但是 H.264 照舊用 CPU 解。Windows 分兩份，是因為當時還沒有 MSE，用得到 VP9 的網站很少。
 
+4. **Mesa 從 25.0.5 起才用**，和 Chromium 一樣。
+   - 為什麼：更舊的在一張的 slice 太多時會寫過陣列的結尾，有幾個由影片決定（`details.md` 的「25.0.5 修了什麼」）。不擋的話，網頁的影片可以弄壞 GPU process 的記憶體。
+   - 代價：24.2 到 25.0.4 解得對，也不用了。現在的發行版沒有停在那中間的：Ubuntu 24.04 和 Debian 13 更新後都在 25.0.5 以上，Ubuntu 22.04 和 Debian 12 比 24.2 還舊。
+   - 不選 Firefox 和 Ladybird 的界線（AMD 24.2、其他 21.0）：只擋解錯的，上面的洞還在。
+   - 不選不擋（WebKitGTK 交給 GStreamer，讀過的檔案裡沒有看到界線）：洞還在，舊的 AMD 還會解錯。
+
 ## 待決定
 
-- 太舊的 Mesa 從哪一版開始擋：第 2 段開始前決定。
+沒有。
 
 ## 之後的可能
 

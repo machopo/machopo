@@ -1760,7 +1760,8 @@ pub enum VizHostMsg {
     /// nothing.
     NeedsVSync(bool),
     /// Whether a GPU process has its GPU decode videos: said before it has a
-    /// driver do any of that, and once the last of its decoders is gone. If the
+    /// driver do any of that, and once the last of its decoders is gone; and as it
+    /// opens the driver, before it says what it draws with. If the
     /// process ends in between, that may be why.
     DecodesVideos(bool),
 }

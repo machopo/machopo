@@ -1,7 +1,7 @@
 //! The decoders with one in the driver's place that does what its packets say,
 //! and leaves real textures on the process's device.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{OnceLock, Weak};
 use std::time::Instant;
 
@@ -70,6 +70,7 @@ enum Does {
 enum Did {
     /// The browser was told whether anything is decoded.
     Said(bool),
+    Opened,
     Made,
     Sent,
     Finished,
@@ -92,6 +93,8 @@ struct FakeDriver {
     most: Arc<AtomicUsize>,
     /// And if the next is of VP9.
     most_with_vp9: Arc<AtomicUsize>,
+    /// Whether it is to be opened first.
+    is_to_open: Arc<AtomicBool>,
     all: Arc<OnceLock<Weak<VideoDecoders>>>,
 }
 
@@ -119,6 +122,14 @@ impl PictureDecoderFactory for FakeDriver {
             VideoCodec::Vp9 => &self.most_with_vp9,
         };
         most.load(Ordering::SeqCst)
+    }
+
+    fn has_driver_to_open(&self) -> bool {
+        self.is_to_open.load(Ordering::SeqCst)
+    }
+
+    fn open(&self, _: &wgpu::AdapterInfo) {
+        self.did.send(Did::Opened).unwrap();
     }
 
     fn create(
@@ -150,10 +161,18 @@ impl PictureDecoderFactory for FakeDriver {
     }
 }
 
-/// Where none is to be asked for a decoder.
+/// Where none is to be opened, or asked for a decoder.
 pub(crate) struct NoDriver;
 
 impl PictureDecoderFactory for NoDriver {
+    fn has_driver_to_open(&self) -> bool {
+        true
+    }
+
+    fn open(&self, _: &wgpu::AdapterInfo) {
+        panic!("opened")
+    }
+
     fn create(
         &self,
         _: DecodingDevice,
@@ -332,6 +351,8 @@ struct Process {
     most: Arc<AtomicUsize>,
     /// And if the next is of VP9.
     most_with_vp9: Arc<AtomicUsize>,
+    /// And whether it is to be opened first.
+    is_to_open: Arc<AtomicBool>,
     // The device is the process's, and one of these tests loses it.
     _gpu: MutexGuard<'static, ()>,
 }
@@ -353,6 +374,7 @@ impl Process {
         let (go_on, goes_on) = bounded(PLENTY);
         let pictures = Arc::default();
         let [most, most_with_vp9] = [(); 2].map(|()| Arc::new(AtomicUsize::new(MOST_DECODERS)));
+        let is_to_open = Arc::<AtomicBool>::default();
         let of = Arc::new(OnceLock::new());
         let driver = FakeDriver {
             did: says.clone(),
@@ -361,6 +383,7 @@ impl Process {
             goes_on,
             most: Arc::clone(&most),
             most_with_vp9: Arc::clone(&most_with_vp9),
+            is_to_open: Arc::clone(&is_to_open),
             all: Arc::clone(&of),
         };
         let mut all = VideoDecoders::new(Arc::clone(&images), Box::new(driver), move |decodes| {
@@ -378,6 +401,7 @@ impl Process {
             goes_on: go_on,
             most,
             most_with_vp9,
+            is_to_open,
             _gpu: gpu,
         }
     }
@@ -1295,6 +1319,19 @@ fn a_decoder_that_is_closed_is_not_lost() {
     process.wait_until_all_is_over();
 }
 
+/// A driver that takes the process with it as it is opened is known by what was said
+/// before. Nothing is said of one that isn't to be opened.
+#[test]
+fn opening_the_driver_is_said_to_be_decoding() {
+    let process = Process::new();
+    process.all.open_driver();
+    assert_eq!(process.did(), []);
+    process.is_to_open.store(true, Ordering::SeqCst);
+    process.all.open_driver();
+    let did = [Did::Said(true), Did::Opened, Did::Said(false)];
+    assert_eq!(process.did(), did);
+}
+
 /// A video isn't decoded here if nothing is, there is no GPU, or its pictures
 /// are too small.
 #[test]
@@ -1307,6 +1344,7 @@ fn some_videos_are_not_decoded_here() {
     let no_gpu = VideoDecoders::new(GpuSharedImages::new(), Box::new(NoDriver), |decodes| {
         panic!("told that something is decoded, or not: {decodes}");
     });
+    no_gpu.open_driver();
     for all in [None, Some(no_gpu)] {
         let mut without = Client::new(RENDERER, all);
         without.create(2);

@@ -255,6 +255,28 @@ impl PictureDecoderFactory for SoftwareDecoders {
     }
 }
 
+/// A driver that decodes nothing, and does this as it is opened.
+#[derive(Debug, Clone, Copy)]
+pub struct Opens(pub fn());
+
+impl PictureDecoderFactory for Opens {
+    fn has_driver_to_open(&self) -> bool {
+        true
+    }
+
+    fn open(&self, _: &wgpu::AdapterInfo) {
+        (self.0)();
+    }
+
+    fn create(
+        &self,
+        _: DecodingDevice,
+        _: &VideoDecoderConfig,
+    ) -> Result<Box<dyn PictureDecoder>, CantDecode> {
+        Err("it decodes nothing".into())
+    }
+}
+
 struct SoftwareDecoder {
     decoder: VideoDecoder,
     device: DecodingDevice,

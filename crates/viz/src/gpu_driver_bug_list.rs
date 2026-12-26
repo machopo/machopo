@@ -2,9 +2,9 @@
 //! that nothing else would tell of: what is decoded isn't checked (Chromium's
 //! `gpu::GpuDriverBugList`).
 //!
-//! They are Direct3D 12's. Chromium decodes by Direct3D 11, and doesn't on those
-//! that its `disable_d3d11_video_decoder` is for: they are here too, as the same
-//! parts of a driver decode for both.
+//! Those of [`most_decoders`] are Direct3D 12's. Chromium decodes by Direct3D 11,
+//! and doesn't on those that its `disable_d3d11_video_decoder` is for: they are here
+//! too, as the same parts of a driver decode for both. The others are VA-API's.
 
 use protocol::video_decoder::VideoCodec;
 
@@ -82,6 +82,48 @@ fn driver_version(driver: &str) -> Option<[u16; 4]> {
     (version != [0; 4]).then_some(version)
 }
 
+/// Whether nothing is known to decode well through VA-API on `gpu`, whatever the
+/// driver there says of itself: it isn't even loaded.
+pub fn has_no_good_vaapi_driver(gpu: &wgpu::AdapterInfo) -> bool {
+    // NVIDIA's own driver has none, and one that others made for it by its own way
+    // to decode doesn't work in a sandbox. Chromium and Firefox take none either.
+    gpu.vendor == NVIDIA
+}
+
+/// Whether the VA-API driver that says it is `name` goes wrong: Mesa's before 25.0.5
+/// write past the end of an array when a picture has more slices than it has room
+/// for, and how many there are is the video's to say (Chromium's
+/// `IsMesaGalliumDecodeBlocked`). One whose version can't be read is taken for such.
+pub fn vaapi_driver_goes_wrong(name: &str) -> bool {
+    const FIXED: [u32; 3] = [25, 0, 5];
+    name.starts_with(MESA) && mesa_version(name).is_none_or(|version| version < FIXED)
+}
+
+/// What the names of Mesa's VA-API drivers start with.
+const MESA: &str = "Mesa Gallium driver ";
+
+/// The version in a name such as `Mesa Gallium driver 25.0.7-2 for AMD Radeon 890M`
+/// (Chromium's `ParseMesaGalliumDriverVersion`): none of one that isn't released,
+/// `25.0.5-rc1` or `25.1.0-devel`, which may be older than the release's fixes. What
+/// a distribution adds is a number, or Arch's `arch1`.
+fn mesa_version(name: &str) -> Option<[u32; 3]> {
+    let version = name.strip_prefix(MESA)?.split_whitespace().next()?;
+    let (version, revision) = match version.split_once('-') {
+        Some((version, revision)) => (version, Some(revision)),
+        None => (version, None),
+    };
+    let is_released = revision.is_none_or(|revision| {
+        let number = revision.strip_prefix("arch").unwrap_or(revision);
+        number.starts_with(|first: char| first.is_ascii_digit())
+    });
+    let numbers: Option<Vec<u32>> = version.split('.').map(|n| n.parse().ok()).collect();
+    match numbers?.as_slice() {
+        [major, minor] if is_released => Some([*major, *minor, 0]),
+        [major, minor, patch] if is_released => Some([*major, *minor, *patch]),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,6 +135,50 @@ mod tests {
         gpu.device = device;
         gpu.driver = driver.into();
         gpu
+    }
+
+    #[test]
+    fn mesa_decodes_from_the_version_that_counts_slices_on() {
+        for (version, goes_wrong) in [
+            ("25.0.5", false),
+            ("25.0.7-2", false),
+            ("25.2.8-0ubuntu0.24.04.1", false),
+            ("26.3.2", false),
+            ("26.0.1-arch1.3", false),
+            ("25.1", false),
+            ("100.0.0", false),
+            ("25.0.4", true),
+            ("25.0.4-9", true),
+            ("25.0", true),
+            ("24.3.9", true),
+            ("9.9.9", true),
+            // Not released, or not known to be.
+            ("25.0.5-rc1", true),
+            ("26.0.0-devel", true),
+            ("26.0.0-arch", true),
+            ("26.0.0-", true),
+            ("26.0-rc1", true),
+            ("26.0.0rc1", true),
+            ("26.0.0.1", true),
+            ("26", true),
+            ("26..0", true),
+            ("99999999999.0.0", true),
+            ("", true),
+        ] {
+            let name = format!("Mesa Gallium driver {version} for AMD Radeon 890M (radeonsi)");
+            assert_eq!(vaapi_driver_goes_wrong(&name), goes_wrong, "{version}");
+        }
+        assert!(vaapi_driver_goes_wrong("Mesa Gallium driver "));
+        // Another's versions are its own.
+        let intel = "Intel iHD driver for Intel(R) Gen Graphics - 23.1.0 ()";
+        assert!(!vaapi_driver_goes_wrong(intel));
+    }
+
+    #[test]
+    fn nothing_decodes_through_vaapi_on_nvidia() {
+        for (vendor, none) in [(NVIDIA, true), (AMD, false), (INTEL, false)] {
+            assert_eq!(has_no_good_vaapi_driver(&gpu("", vendor, 0x2206, "")), none);
+        }
     }
 
     /// Some of Intel's GPUs and drivers decode H.264, and go wrong with VP9.

@@ -27,7 +27,7 @@ use protocol::viz::{
     VideoStreamId, VizHostMsg, VizInit, VizMsg, YuvColorSpace, YuvMatrix, YuvRange,
 };
 
-use viz::test_decoder::{PictureTextures, SoftwareDecoders};
+use viz::test_decoder::{Opens, PictureTextures, SoftwareDecoders};
 
 use crate::navigation::TIMEOUT;
 
@@ -101,6 +101,24 @@ fn child() {
             let exit = viz::run_gpu_process(channel, viz::Watchdog::Off, sandbox, None);
             std::process::exit(if exit == viz::GpuExit::Ended { 0 } else { 3 });
         }
+        // Viz, whose sandbox lets it draw with nothing, and says whether the driver
+        // that decodes videos is open by then.
+        Some("viz that says whether a driver is open") => {
+            let before = Box::new(|| -> viz::EnterSandbox {
+                Box::new(|_| Err(format!("open: {}", IS_OPEN.load(Ordering::SeqCst))))
+            });
+            let sandbox = viz::GpuSandbox::OnceDeviceMade(before);
+            let decoders = Box::new(Opens(|| IS_OPEN.store(true, Ordering::SeqCst)));
+            let exit = viz::run_gpu_process(channel, viz::Watchdog::Off, sandbox, Some(decoders));
+            std::process::exit(if exit == viz::GpuExit::Ended { 0 } else { 3 });
+        }
+        // Viz, which the driver that decodes videos ends as it is opened.
+        Some("viz whose driver ends it") => {
+            let sandbox = viz::GpuSandbox::BeforeViz;
+            let decoders = Box::new(Opens(|| std::process::exit(1)));
+            let exit = viz::run_gpu_process(channel, viz::Watchdog::Off, sandbox, Some(decoders));
+            std::process::exit(if exit == viz::GpuExit::Ended { 0 } else { 3 });
+        }
         // Not Viz: what no Viz sends, and then it stays.
         Some("garbage") => rogue(channel, |link| {
             let _ = link.send(to_browser::HOST, "no message of Viz's");
@@ -148,6 +166,9 @@ fn child() {
         other => panic!("no such role: {other:?}"),
     }
 }
+
+/// Whether the driver was opened in this process.
+static IS_OPEN: AtomicBool = AtomicBool::new(false);
 
 /// `VizHostMsg::AggregatedHitTestRegionListUpdated` as it is on the wire,
 /// without its limit.
@@ -1009,6 +1030,55 @@ fn a_gpu_process_is_told_whether_it_may_decode_videos() {
     }
     let (_host, from_viz) = launched_by(launcher);
     assert!(!said(&from_viz));
+}
+
+/// The driver that decodes videos is open before the GPU process is in its sandbox,
+/// which has none of its files; and isn't opened at all where no video is decoded.
+#[test]
+fn a_driver_is_open_before_the_sandbox() {
+    for may_decode in [true, false] {
+        let role = "viz that says whether a driver is open";
+        let mut launcher = launching(role, Size::new(1, 1), None);
+        if let GpuLauncher::Process { decodes_videos, .. } = &mut launcher {
+            *decodes_videos = may_decode;
+        }
+        let (_host, from_viz) = launched_by(launcher);
+        let mut said = Vec::new();
+        let failed = next(&from_viz, |msg| match msg {
+            VizHostMsg::GpuFailed(error) => Some(error.into_inner()),
+            VizHostMsg::DecodesVideos(on) => {
+                said.push(on);
+                None
+            }
+            _ => None,
+        });
+        assert_eq!(failed, format!("open: {may_decode}"));
+        let opening: &[bool] = if may_decode { &[true, false] } else { &[] };
+        assert_eq!(said, opening);
+    }
+}
+
+/// A driver may take the GPU process down as it is opened, each time: the next
+/// draws without.
+#[test]
+fn a_driver_that_ends_the_gpu_process_is_opened_once() {
+    let (mut host, from_viz) = launched("viz whose driver ends it", Size::new(1, 1));
+    let failed = next(&from_viz, |msg| match msg {
+        VizHostMsg::GpuFailed(error) => Some(error.into_inner()),
+        VizHostMsg::DecodesVideos(on) => {
+            let _ = host.on_event(GpuHostEvent::DecodesVideos(on));
+            None
+        }
+        VizHostMsg::GpuInfo(info) => panic!("it draws: {info:?}"),
+        _ => None,
+    });
+    let outcome = host.on_event(GpuHostEvent::GpuFailed(failed));
+    assert_eq!(outcome, GpuHostOutcome::StartedAgain);
+    next(&from_viz, |msg| match msg {
+        VizHostMsg::GpuInfo(_) => Some(()),
+        other => panic!("{other:?}"),
+    });
+    host.shutdown();
 }
 
 /// A display whose ticks can't be forwarded (a timer's, which Viz polls)

@@ -7,7 +7,8 @@
 //! channel or makes its device: everything the device needs, from
 //! loading the driver on, is then allowed by the list (Chromium's macOS
 //! GPU process enters before `GpuMain` too). On Linux it enters once its
-//! device and its window's presenter are made, every thread at once, as
+//! device and its window's presenter are made, and the driver that decodes
+//! videos is opened, every thread at once, as
 //! Chromium's desktop Linux GPU process does: a driver is one of many
 //! (Mesa's for each GPU, NVIDIA's), each with its own files, devices and
 //! threads to start with, and none of it is needed once drawing. It reads
@@ -49,7 +50,8 @@ const GPU_PREFIXES: &[&str] = &["MTL_", "METAL_", "AGX_", "AGC_", "CA_"];
 /// The same on Linux: Mesa's (its drivers' each: AMD's, Intel's,
 /// NVIDIA's, Qualcomm's, Arm's, Broadcom's, Imagination's, a virtual
 /// machine's, the CPU's; its loader's and its configuration's), the
-/// Vulkan loader's, EGL's and GL's, NVIDIA's own driver's and wgpu's. A
+/// Vulkan loader's, EGL's and GL's, libva's (which loads what decodes
+/// videos), NVIDIA's own driver's and wgpu's. A
 /// driver's setting by its configuration's name in lower case
 /// (`radv_zero_vram`) is read from the environment too, and isn't given:
 /// `~/.drirc` sets it.
@@ -57,7 +59,8 @@ const GPU_PREFIXES: &[&str] = &["MTL_", "METAL_", "AGX_", "AGC_", "CA_"];
 const GPU_PREFIXES: &[&str] = &[
     "MESA_", "VK_", "RADV_", "ACO_", "AMD_", "AMDGPU_", "RADEON_", "R600_", "SI_", "INTEL_",
     "ANV_", "NVK_", "TU_", "FD_", "PAN_", "PANVK_", "V3D_", "V3DV_", "PVR_", "VN_", "GALLIUM_",
-    "LP_", "DRAW_", "LIBGL_", "DRI_", "DRIRC_", "EGL_", "__EGL_", "__GL_", "__GLVND_", "WGPU_",
+    "LP_", "DRAW_", "LIBGL_", "LIBVA_", "DRI_", "DRIRC_", "EGL_", "__EGL_", "__GL_", "__GLVND_",
+    "WGPU_",
 ];
 
 /// The same on Windows: wgpu's. Direct3D and AMD's driver, as this was
@@ -462,8 +465,9 @@ pub mod linux {
     /// error open, which the policy doesn't otherwise let it ask about.
     const IOCTL_TYPES: [u8; 4] = *b"dbuF";
 
-    /// The GPU process's policy, entered once Viz's device and its
-    /// window's presenter are made, with the process's threads running
+    /// The GPU process's policy, entered once Viz's device and its window's
+    /// presenter are made, and libva has loaded what decodes videos, with the
+    /// process's threads running
     /// (`multi_threaded`: its seccomp filters alone, on every thread).
     /// Nothing is opened from then on, nor any path looked at: the
     /// driver's files were read and its devices opened as the device was
@@ -1033,6 +1037,7 @@ mod tests {
             "GALLIUM_DRIVER",
             "LP_NUM_THREADS",
             "LIBGL_ALWAYS_SOFTWARE",
+            "LIBVA_DRIVERS_PATH",
             "__GL_SYNC_TO_VBLANK",
             "__EGL_VENDOR_LIBRARY_DIRS",
             "EGL_LOG_LEVEL",

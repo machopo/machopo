@@ -61,7 +61,8 @@ pub enum GpuSandbox {
     /// Before Viz runs (first thing in the process), or not at all.
     BeforeViz,
     /// On `CrGpuMain`, once it has made Viz's device and its window's
-    /// presenter, before Viz draws: what loading the driver does that the
+    /// presenter, and opened the driver that decodes videos (Linux's is another
+    /// than what draws), before Viz draws: what loading a driver does that the
     /// sandbox wouldn't let it (open its files and devices, start its
     /// threads) is done by then. The renderers' channels are held unread
     /// until it has entered, not just till the device is made, so every byte
@@ -855,7 +856,7 @@ pub fn run_gpu_process(
     let released = None;
     // What the decoders leave is on the device that Viz draws with.
     let images = GpuSharedImages::new();
-    let video_decoders = picture_decoders.map(|factory| {
+    let all_video_decoders = picture_decoders.map(|factory| {
         let to_browser = link.clone();
         VideoDecoders::new(Arc::clone(&images), factory, move |decodes| {
             send_on(
@@ -875,21 +876,10 @@ pub fn run_gpu_process(
             init: Some(init),
             vsync: Some(ticks),
             released,
-            video_decoders,
+            video_decoders: all_video_decoders.clone(),
         },
     );
     let before_device = around_device(sandbox, renderer_channels);
-    let make_renderer = move |make: Box<dyn FnOnce() -> Result<WgpuRenderer, String> + Send>| {
-        let once_made = before_device();
-        let mut renderer = make()?;
-        let made = MadeDevice {
-            no_gpu: renderer.found_no_gpu(),
-        };
-        if !once_made(&made)? {
-            renderer.make_no_device_again();
-        }
-        Ok(renderer)
-    };
     // Chromium's `Chrome_ChildIOThread`.
     let Ok(io_thread) = std::thread::Builder::new()
         .name("Chrome_ChildIOThread".into())
@@ -934,9 +924,25 @@ pub fn run_gpu_process(
             output,
             surfaces,
             forwarded_vsync,
-            // The IO thread heeded it, before it read any renderer's channel.
-            decodes_videos: _,
+            // The IO thread heeded it, too, before it read any renderer's channel.
+            decodes_videos,
         }) => {
+            let video_decoders = all_video_decoders.filter(|_| decodes_videos);
+            type Make = Box<dyn FnOnce() -> Result<WgpuRenderer, String> + Send>;
+            let make_renderer = move |make: Make| {
+                let once_made = before_device();
+                let mut renderer = make()?;
+                if let Some(video_decoders) = video_decoders {
+                    video_decoders.open_driver();
+                }
+                let made = MadeDevice {
+                    no_gpu: renderer.found_no_gpu(),
+                };
+                if !once_made(&made)? {
+                    renderer.make_no_device_again();
+                }
+                Ok(renderer)
+            };
             let host_link = link.clone();
             let host: FrameSinkManagerClient = Arc::new(move |msg: VizHostMsg| {
                 send_on(

@@ -151,7 +151,9 @@ fn picture_decoders() -> Option<Box<dyn viz::PictureDecoderFactory>> {
     return Some(Box::new(viz::D3d12VideoDecoders::default()));
     #[cfg(target_os = "macos")]
     return Some(Box::new(viz::VideoToolboxDecoders));
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    return Some(Box::new(viz::VaapiVideoDecoders::default()));
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     None
 }
 

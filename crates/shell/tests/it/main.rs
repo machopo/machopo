@@ -10,7 +10,6 @@
     reason = "tests"
 )]
 
-#[cfg(any(windows, target_os = "macos"))]
 mod accelerated_video;
 mod automation_pipe;
 mod blob_registry;

@@ -116,9 +116,10 @@ Renderer 可以是 Browser process 裡的 thread，也可以是自己的 process
 - 上限：在路上 4 包、共 16 MiB，renderer 手上 8 張（滿了解碼停下來等），整個 GPU process 32 個；已知會出錯的顯示卡和驅動少一點或不給（`viz` 的 `gpu_driver_bug_list`，Chromium 的 `GpuDriverBugList`）。
 - 解碼和 Viz 共用一個 device：解碼弄壞它時 GPU process 整個換掉。GPU process 開始和停止解碼時告訴 Browser（`VizHostMsg::DecodesVideos`）；它在解碼時結束的話，這次執行之後的 GPU process 都不解（`GpuInit::decodes_videos`），所以影片最多弄掉它一次。`machopo` 預設打開，`--disable-accelerated-video-decode` 關掉；在別的 process 裡（測試）起的瀏覽器預設不解。
 - 建解碼器的訊息說得出格式（`VideoCodec`：H.264 或 VP9）。這個系統的解碼器不會的、或這張顯示卡解那種格式會出錯的，GPU process 說不行，renderer 換成軟體；renderer 不照系統判斷，都先問一次。
-- 真的解碼器 Windows 和 macOS 有，畫面都不複製：
+- 真的解碼器，畫面都不複製：
   - Windows：H.264 和 VP9，顯示卡解（`viz` 的 `D3d12VideoDecoders`，Chromium 的 `D3DVideoDecoder`），FFmpeg 解析、經過 D3D12 解像素（`media_ffmpeg` 的 `D3d12VideoDecoder`）。VP9 中途換了大小時（`viz` 的 `SizeChanged`），解碼的 thread 把之前的畫面交出去、另外建一個解碼器、同一包再送一次；那一包要用到前面的畫面時（不是 key frame）新的也解不了，換成軟體。一次只建一個：device 裡解碼的那一半第一次有人要時才建，同時要的會說沒有。
   - macOS：H.264 和 VP9，VideoToolbox（`viz` 的 `VideoToolboxDecoders`，Chromium 的 `VideoToolboxVideoDecoder`；呼叫系統的在 `viz_platform` 的 `macos::video_toolbox`）。系統另外開的 process 解析和解碼，GPU process 只讀 H.264 的 SPS（`h264_stream`）和 VP9 每張的開頭（`vp9_stream`），H.264 的照封包的時間排出顯示的順序（`video_toolbox_output_queue`）；一張是一塊 IOSurface，兩個 plane 各是一張 Metal texture。解碼不經過 Viz 的 device，出錯時弄不掉它。
+  - Linux：H.264 和 VP9，看驅動有哪些（`viz` 的 `VaapiVideoDecoders`，Chromium 的 `VaapiVideoDecoder`），FFmpeg 解析、經過 VA-API 解像素（`media_ffmpeg` 的 `VaapiVideoDecoder`；libva 執行時才載入，沒有裝時由 CPU 解）。一張是一塊 dmabuf，兩個 plane 各是一張 Vulkan texture（`viz_platform` 的 `linux::plane_texture`）。它的驅動和 Viz 畫圖的是兩份：建好 Viz 的 device 之後、進 sandbox 之前打開（`VideoDecoders::open_driver`），用 PCI 位址找同一張顯示卡的。打開也算在解碼：驅動一打開就弄掉 GPU process 時，下一個不打開。
 - 測試用的解碼器在 CPU 上解，把畫面放進一樣的 texture（`viz::test_decoder`）。
 
 **大的訊息內容不經過 Browser 的記憶體**（Chromium 的 renderer 之間直接有 pipe；這裡 Browser 在中間，所以靠共用記憶體）：訊息的內容是 `protocol::RelayBuffer`，Browser 解碼時拿到的是 renderer 寫的那塊共用記憶體本身，不複製出來。兩個 renderer 之間有一條「通道」（`ipc` 的 lane：Browser 建的共用記憶體，一個 renderer 可寫、另一個唯讀，從建立起就只屬於這一對）時，Browser 轉送只換編號；沒有時（port 的另一端在路上、內容寫在給別的 renderer 的通道裡、window 的 `postMessage`、renderer 是 Browser 的 process 裡的 thread）Browser 從一塊共用記憶體複製到另一塊，一次（收的一方的沒有空的時見下一段）。
@@ -326,7 +327,7 @@ canvas 的快照是沒有 mipmap 的雙線性，`<img>` 和背景有 mipmap；2D
 | 拆檔案：MP4、WebM、MP3、`.aac` | `media` 自己的 | 同左 | 同左 |
 | 拆檔案：WAV、FLAC、Ogg | `symphonia` | 同左 | 同左 |
 | 聲音輸出，都經過 `cpal` | WASAPI | Core Audio | PulseAudio 的協定（PipeWire 也說它），沒有聲音伺服器時是 ALSA |
-| 硬體解碼（先試，不行時換成上面的） | H.264 和 VP9，寬 128、高 360 以上：GPU process 裡 FFmpeg 解析、顯示卡經過 Direct3D 12 解 | 一樣的格式和大小，GPU process 直接交給 VideoToolbox | 沒有 |
+| 硬體解碼（先試，不行時換成上面的） | H.264 和 VP9，寬 128、高 360 以上：GPU process 裡 FFmpeg 解析、顯示卡經過 Direct3D 12 解 | 一樣的格式和大小，GPU process 直接交給 VideoToolbox | 一樣的大小，GPU process 裡 FFmpeg 解析、顯示卡經過 VA-API 解；H.264 看發行版的驅動有沒有，NVIDIA 和 25.0.5 之前的 Mesa 不用 |
 
 解碼和拆檔案不用系統內建的（AVFoundation、Media Foundation、GStreamer），所以三個平台播得了的格式一樣。加格式、換解碼器、哪個平台接上硬體解碼時，這張表跟著改。為什麼選它們在上面的表；播不了哪些在 `docs/limitations.md` 的「影音」；哪種檔案由誰拆、由誰解的細節在 `crates/media/README.md` 的「拆和解怎麼運作」，各平台的聲音裝置要注意什麼在 `crates/audio/README.md` 的「裝置」。
 
