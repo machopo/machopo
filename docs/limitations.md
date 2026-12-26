@@ -273,6 +273,7 @@
   - 發行版常把 H.264 從 Mesa 拿掉（專利），那時 H.264 由 CPU 解，VP9 照舊。Fedora 要另外裝 RPM Fusion 的 `mesa-va-drivers-freeworld`。
   - NVIDIA 的顯示卡、25.0.5 之前的 Mesa（影片可以讓它寫過陣列的結尾）、Intel 舊的 `i965`（2013 年的 Haswell 和更早的只有它）都不用。
   - 只在一張 AMD 的內顯上試過；Intel 的沒有電腦可以試。
+  - 在那張內顯上，有 B-frame 的 4K 60 fps 的 H.264 有時會掉畫面，試過的掉 0% 到 4%：驅動為了省電把記憶體的匯流排降到最低的時脈，解碼單元一陣一陣跟不上，先解好的 4 張不夠用。沒有 B-frame 的、1080p 60 fps 的和 VP9 都沒有掉。
 - 硬體解的 VP9 不是在 key frame 換大小的（少見），從那裡起也由 CPU 解；Chrome 照樣用硬體，但是到下一個 key frame 之前不顯示。
   - Windows 的只在一張 AMD 的顯示卡（RX 7900 XTX）上解過，NVIDIA 和 Intel 的沒有試過；解錯了、驅動卻不說的，看不出來。
   - macOS 的只在一台 M4 上解過，Intel 的 Mac、有兩張顯示卡的 Mac 沒有試過。H.264 的順序照檔案寫的時間，不照影片自己寫的順序（軟體解碼和 Chrome 照後者）：兩個不一致時會前後顛倒，例如把有 B-frame 的 `.h264` 直接裝進 MP4、沒有算時間的。系統負責解碼的 process 突然沒了時，畫面停約 9 秒才換成軟體，之後照常。

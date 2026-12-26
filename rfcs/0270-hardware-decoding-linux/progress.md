@@ -12,9 +12,9 @@
 | 1b 執行時載入 libva；`media_ffmpeg` 的解碼器 | ✅ | 2026-12-26 |
 | 1c `viz_platform` 匯入 dmabuf | ✅ | 2026-12-26 |
 | 1d `viz` 的解碼器，VP9：和 CPU 解的逐像素比，在真的 sandbox 裡試 | ✅ | 2026-12-26 |
-| 1e H.264：裝有它的驅動，跑同樣的測試 | | |
+| 1e H.264：裝有它的驅動，跑同樣的測試 | ✅ | 2026-12-26 |
 | 2a 進 sandbox 之前打開驅動，擋驅動，預設打開；打開時弄掉 GPU process 就換一個不打開的；量啟動和播放的 CPU | ✅ | 2026-12-26 |
-| 2b 在視窗裡看；現成的播放器用 H.264 再跑一次（等 1e） | | |
+| 2b 現成的播放器用 H.264 再跑一次 ✅；在視窗裡看 | | |
 
 ## 驗收
 
@@ -33,6 +33,37 @@
 | | 一打開就弄掉 GPU process 時，換一個不打開的 | 同上，`a_driver_that_ends_the_gpu_process_is_opened_once`；`cargo test -p browser --lib gpu_host` |
 
 ## 做過的檢查
+
+### 1e，2026-12-26
+
+同一台電腦，裝了 RPM Fusion 的 `mesa-va-drivers-freeworld` 26.3.2。程式沒有改。
+
+| 跑了什麼 | 結果 |
+| --- | --- |
+| `cargo test -p viz --lib -- --ignored --test-threads 1 by_the_gpu` | 七個都過，H.264 沒有跳過 |
+| `cargo test -p shell --test it accelerated_video -- --ignored` | 過，H.264 由 sandbox 裡的 GPU process 解 |
+| 1d 剩下的 2 條 mutation：不裁切、最後幾張不拿 | 都抓到。1d 的 12 條全部抓到了 |
+
+核心的紀錄裡沒有顯示卡出錯。
+
+**啟動**：這個驅動自帶一份 Mesa（56 MB），所以重量一次。打開 2.2 到 3.3 ms；畫第一張的中位數 60.2 ms，不打開 57.2 ms（各 24 次）；記憶體多 0.6 MiB。
+
+**播放**（量法和「2a，2026-12-26」一樣）
+
+| 影片 | 顯示卡解 | `--on-cpu` |
+| --- | ---: | ---: |
+| H.264 1080p 60 fps，20 秒 | 9% | 42% |
+| H.264 4K 60 fps，有 B-frame，16 秒 | 9%，少看到 8 到 36 張 | 79%，少看到 4 張 |
+| H.264 4K 60 fps，沒有 B-frame，10 秒 | 8%，每一張都看到 | 沒有量 |
+
+少看到的是驅動的省電造成的：`details.md` 的「實測紀錄」。
+
+**現成的播放器**：`python3 scripts/test.py players --gpu-decode`，21 種都過，20 種由顯示卡解。`videojs-live` 播的是 320×180，本來就由 CPU 解。
+
+**整個 workspace**：`cargo test --workspace` 過 10,529 個，失敗 1 個；`cargo clippy`、`cargo fmt --check` 和 `sanity.py` 的八項都過。失敗的和順便看到的都不是這份 RFC 的，各自 commit：
+
+- `media_ffmpeg` 的 `large_blocks_are_the_systems_again` 不穩定：它看大塊的記憶體是不是向系統要的，但是 glibc 會先用同一個 heap 裡別的測試留下的空位。和別的一起跑時 60 次失敗 7 次，只用一條 thread 時 47 次。改成在自己的 process 裡跑，兩種各 60 次都過；拿掉實作時抓得到。
+- Linux 上開著 `MACHOPO_TRACE` 時，GPU process 結束前要 `fdatasync` 它的 trace，sandbox 沒有放行，所以是被核心結束的。加進清單；拿掉時測試抓得到。
 
 ### 2a，2026-12-26
 
