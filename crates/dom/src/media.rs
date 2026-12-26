@@ -208,6 +208,17 @@ pub struct MediaSupport<'a, 'gc> {
     pub plays: &'a dyn Fn(&str) -> bool,
 }
 
+/// Which decoders there are of what isn't decoded everywhere (`media::Decoders`, which
+/// the DOM knows nothing of).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MediaDecoders {
+    pub aac: bool,
+    pub h264: bool,
+}
+
+/// Says which there are now: that may change as other processes come and go.
+pub type MediaDecodersNow = Box<dyn Fn() -> MediaDecoders>;
+
 /// Why a `play()`'s promise is rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayError {
@@ -527,12 +538,20 @@ pub(crate) struct MediaChanges {
     /// Media plays though the user hasn't acted on its page (Chromium's
     /// `--autoplay-policy=no-user-gesture-required`).
     autoplay_without_gesture: Cell<bool>,
+    /// None if the host doesn't say.
+    decoders: Option<MediaDecodersNow>,
 }
 
 impl Dom {
     /// Whether media plays though the user hasn't acted on its page.
     pub fn set_autoplay_without_gesture(&mut self, allowed: bool) {
         self.changes.media.autoplay_without_gesture.set(allowed);
+    }
+
+    /// Players have the decoders that `now` says, and no others (Chromium's
+    /// `media::SetMediaClient`).
+    pub fn set_media_decoders(&mut self, now: MediaDecodersNow) {
+        self.changes.media.decoders = Some(now);
     }
 
     /// What the elements are to play, for their host to make players for
@@ -553,6 +572,11 @@ struct Media<'a, 'h, 'gc> {
 }
 
 impl<'gc> Cx<'_, 'gc> {
+    /// Which decoders players have, if the host said ([`Dom::set_media_decoders`]).
+    pub fn media_decoders(&self) -> Option<MediaDecoders> {
+        self.changes.media.decoders.as_ref().map(|now| now())
+    }
+
     /// Whether `element` is a media element.
     pub fn is_media(&self, element: NodeRef<'gc>) -> bool {
         self.is_audio(element) || self.is_video(element)

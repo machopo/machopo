@@ -378,6 +378,9 @@ pub fn run_child_process(channel: Channel, script_engine: ScriptEngineFactory) -
                 viz: if gpu_process {
                     CompositorFrameSinkSender::direct(viz)
                 } else {
+                    // No channel to a GPU process comes, which has the videos'
+                    // decoders.
+                    viz.via_browser(link.clone());
                     CompositorFrameSinkSender::over(link.clone())
                 },
             };

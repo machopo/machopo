@@ -10,6 +10,17 @@ fn decoder(clip: &Clip, limits: VideoLimits, threads: u32) -> VideoDecoder {
     VideoDecoder::new(VideoCodec::H264, &clip.extradata, limits, threads).unwrap()
 }
 
+/// As it is built for this program (one built without is `Unsupported`, as `new` says).
+#[test]
+fn it_says_what_it_decodes() {
+    for codec in [VideoCodec::H264, VideoCodec::Vp9] {
+        assert!(codec.has_decoder(), "{codec:?}");
+    }
+    for codec in [AudioCodec::Aac, AudioCodec::Opus] {
+        assert!(codec.has_decoder(), "{codec:?}");
+    }
+}
+
 #[test]
 fn a_frame_outlives_its_decoder_on_another_thread() {
     let clip = clip!("h264");

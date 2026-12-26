@@ -10,9 +10,9 @@ use dom::{
     AppendMode, MediaPlayerEvent, MediaPlayerSource, MediaPlayerSourceBuffer, MediaReadyState,
     ObjectRef, ObjectRoot, ParseStatus,
 };
-use dom_api::{ApiError, MemberKind};
+use dom_api::{ApiError, DomException, ExceptionName, MemberKind};
 
-use crate::media::{Page, media_page};
+use crate::media::{Page, media_page, with_decoders};
 use crate::{Arg, Ret, This, call_on};
 
 /// The host's side of what one `MediaSource` is given: where what was appended is, one
@@ -298,6 +298,39 @@ fn members() {
     page.attribute("src", "");
     page.update();
     assert_eq!(string(&mut page, &source, "readyState"), "closed");
+}
+
+/// Without a decoder of it, H.264 or AAC can't be given: neither a new buffer nor one that
+/// there is takes it.
+#[test]
+fn what_is_given_goes_by_the_decoders() {
+    let (mut page, source, buffer) = open_page();
+    let has = with_decoders(&page);
+    for (aac, h264) in [(false, false), (true, false), (false, true)] {
+        has.set(dom::MediaDecoders { aac, h264 });
+        for (of_type, can_be) in [
+            ("audio/mp4; codecs=\"mp4a.40.2\"", aac),
+            ("video/mp4; codecs=\"avc1.42E01E\"", h264),
+            ("audio/mp4; codecs=\"opus\"", true),
+        ] {
+            let args = [Arg::Str(of_type)];
+            let kind = MemberKind::Method;
+            let said = of_interface(&mut page, "MediaSource", "isTypeSupported", kind, &args);
+            assert!(matches!(said, Ret::Bool(is) if is == can_be), "{of_type}");
+            let changed = method(&mut page, &buffer, "changeType", &args);
+            let added = method(&mut page, &source, "addSourceBuffer", &args);
+            for done in [changed, added] {
+                let is_refused = matches!(
+                    done,
+                    Err(ApiError::Dom(DomException {
+                        name: ExceptionName::NotSupported,
+                        ..
+                    }))
+                );
+                assert_eq!(is_refused, !can_be, "{of_type}");
+            }
+        }
+    }
 }
 
 /// `progress` comes once after what was appended, however much that was, and there is no

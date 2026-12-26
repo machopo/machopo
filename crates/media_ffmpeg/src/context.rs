@@ -14,6 +14,18 @@ pub(crate) struct Context(NonNull<ffi::AVCodecContext>);
 // step.
 unsafe impl Send for Context {}
 
+/// FFmpeg's decoder of `codec`; none if it was built without one.
+fn find(codec: ffi::AVCodecID::Type) -> Option<NonNull<ffi::AVCodec>> {
+    // SAFETY: it takes a number, and gives a constant or null.
+    let codec = unsafe { ffi::avcodec_find_decoder(codec) };
+    NonNull::new(codec.cast_mut())
+}
+
+/// Whether FFmpeg was built with a decoder of `codec`.
+pub(crate) fn has_decoder(codec: ffi::AVCodecID::Type) -> bool {
+    find(codec).is_some()
+}
+
 impl Context {
     /// A decoder of `codec`, which `set_up` may set the fields of before it
     /// is opened.
@@ -27,11 +39,7 @@ impl Context {
         // SAFETY: it sets a number of the process's, atomically.
         unsafe { ffi::av_log_set_level(ffi::AV_LOG_QUIET) };
 
-        // SAFETY: it takes a number, and gives a constant or null.
-        let codec = unsafe { ffi::avcodec_find_decoder(codec) };
-        if codec.is_null() {
-            return Err(Error::Unsupported);
-        }
+        let codec = find(codec).ok_or(Error::Unsupported)?.as_ptr().cast_const();
         // SAFETY: `codec` is a decoder; null is checked.
         let context = unsafe { ffi::avcodec_alloc_context3(codec) };
         let context = NonNull::new(context).ok_or(Error::OutOfMemory)?;
@@ -178,5 +186,16 @@ impl Drop for Packet {
         let mut packet = self.0.as_ptr();
         // SAFETY: allocated by `of`, and not used after this.
         unsafe { ffi::av_packet_free(&mut packet) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn it_has_what_it_was_built_with() {
+        assert!(has_decoder(ffi::AVCodecID::AV_CODEC_ID_OPUS));
+        assert!(!has_decoder(ffi::AVCodecID::AV_CODEC_ID_MP3));
     }
 }

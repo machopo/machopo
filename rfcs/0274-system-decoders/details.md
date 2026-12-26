@@ -189,6 +189,21 @@ Windows 的 Media Foundation 在 GPU process 的 sandbox 裡解 H.264，RFC 0265
 
 - **它不看 H.264 自己寫的範圍**（黑是 0 還是 16），要由格式的描述說（`kCMFormatDescriptionExtension_FullRangeVideo`）。沒說時把全範圍的當成有限範圍的，再換算成要的格式，整張的值都錯。硬體的會自己看，所以 RFC 0267 沒有碰到。是和 CPU 比的測試抓到的。
 
+## 網頁怎麼知道播不播得了
+
+2026-12-27 讀 Chromium 和 Firefox 當天的 `main`。
+
+**Chromium**：renderer 自己回答，要問的時候直接問 GPU process，不經過 Browser。
+
+- 直接說播得了的：H.264 和 AAC（xHE-AAC 除外）。編的時候選了要帶有專利的格式就算有，沒有編 FFmpeg 的解碼器也一樣。VP9 和 AV1 看自己帶了沒有。
+- 要問的：HEVC、Dolby Vision，macOS 和 Windows 的 xHE-AAC、AC-3。renderer 一啟動就問（`RenderMediaClient` 的 `GetSupportedConfigs`）；網頁問的時候還沒有回答，main thread 就停下來等。
+- 回答只分到 profile，不看 level 和大小。
+- GPU process 當掉時清成空的。沒有找到之後再填回去的地方。
+
+**Firefox**：GPU process 告訴主 process，由它轉給每個網頁的 process（`GPUChild::RecvUpdateMediaCodecsSupported`、`ContentParent::BroadcastMediaCodecsSupportedUpdate`）。分硬體和軟體。還沒收到之前 `canPlayType()` 回答什麼沒有查到。
+
+**machopo**（「已決定的事項」第 7 條）：和 Chromium 的 H.264 一樣不問，但是不一律說播得了，因為有兩種情況是 renderer 自己就知道播不了的：沒有 GPU process，和系統的 AAC 解碼器沒有載入成功。
+
 ## Media Foundation：不解 H.264，為什麼解 AAC
 
 RFC 0265 第 2 條不選它解析 H.264。當時的理由放到 AAC 上：
@@ -371,7 +386,7 @@ Ladybird 接 Media Foundation 和 D3D12 時碰到的（`72ac7cfa1d`），做的�
 
 ## 參考資料
 
-- Chromium：`media/base/supported_types.cc`、`media/gpu/h264_decoder.cc`、`media/parsers/h264_parser.cc`（2026-12-26 的 `main`）。
+- Chromium：`media/base/supported_types.cc`、`media/gpu/h264_decoder.cc`、`media/parsers/h264_parser.cc`（2026-12-26 的 `main`）；`content/renderer/media/render_media_client.cc`、`media/base/mime_util_internal.cc`、`media/mojo/services/gpu_mojo_media_client.cc`（2026-12-27 的 `main`）。
 - Ladybird：`Libraries/LibMediaCodecs/`、`Meta/CMake/vcpkg/overlay-ports/ffmpeg/portfile.cmake`、`Meta/CMake/system_ffmpeg_headers.cmake`。
 - Brave 的 `infra/config/gn_args.py`、Electron 的 `build/args/all.gn`、Fedora 的 `chromium.spec`、Servo 的 `python/servo/gstreamer.py`、WebKit 的 `GStreamerRegistryScanner.cpp`。
 - Firefox：`dom/media/platforms/apple/`、`dom/media/platforms/wmf/`、`dom/media/platforms/ffmpeg/`；[支援的影音格式](https://support.mozilla.org/en-US/kb/audio-and-video-firefox)。

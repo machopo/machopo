@@ -59,7 +59,7 @@ RFC 0271 的下載檔可以直接用這一種，不用另外做一個開關。
 
 - **小影片**：X 從 320 × 320 或 270p 開始播，比現在的下限小。要把下限降低，每個驅動都要試。
 - **硬體不收、中途出錯**：現在換成 FFmpeg 接著播。之後換成那個平台的軟體解碼器；沒有的話先重建一個硬體的，再不行就是 `MediaError`。
-- **網頁要先知道**：GPU process 開始時說它會哪些格式，經過 Browser 給每個 renderer，`canPlayType()` 照它回答（Chromium 的 `UpdateDefaultDecoderSupportedVideoProfiles`）。現在的表是寫死的。
+- **網頁要先知道**：每個 renderer 自己判斷有沒有 H.264 和 AAC 的解碼器，`canPlayType()`、`MediaSource.isTypeSupported()` 和 `<source type>` 都照它回答（「已決定的事項」第 7 條）。原本的表是寫死的，一律說播得了。
 
 ### AAC
 
@@ -92,7 +92,7 @@ RFC 0271 的下載檔可以直接用這一種，不用另外做一個開關。
 
 ### 分階段
 
-1. **macOS**：AAC 換成 AudioToolbox（新的 crate `media_platform`），小影片也交給 VideoToolbox，硬體不行時用它的軟體解碼器，`canPlayType()` 照 GPU process 說的回答；macOS 的 `grempreg` 拿掉 H.264 和 AAC。
+1. **macOS**：AAC 換成 AudioToolbox（新的 crate `media_platform`），小影片也交給 VideoToolbox，硬體不行時用它的軟體解碼器，`canPlayType()` 照有沒有解碼器回答；macOS 的 `grempreg` 拿掉 H.264 和 AAC。
 2. **Windows**：AAC 換成 Media Foundation，H.264 照「待決定」第 1 條的結果。
 3. **Linux**：AAC 換成 Symphonia，H.264 照「待決定」第 1 條的結果。
 4. **收尾**：`grempreg` 舊的 release 怎麼處理；RFC 0271 接著做。
@@ -164,6 +164,14 @@ RFC 0258 當時不選「只用系統的硬體解碼，不要軟體」，理由�
    - 試過：測試的影片、1080p、4K、16 × 16 起的小影片，像素和 FFmpeg 的相同；壞掉的封包、中途換大小、好幾部同時解都沒有問題（`details.md` 的「VideoToolbox 的軟體解碼器」）。代價是交錯的影片顏色有一小塊不對，是系統的錯，寫在 `docs/limitations.md`。
    - 不選只用硬體：少一條路，但是硬體不收的就播不了，Mac 上的 H.264 測試也只能跳過或用顯示卡跑。
    - CI 不受影響：它只在 Linux 上跑，第 3 段之前 Linux 的 FFmpeg 還有 H.264。
+
+7. **`canPlayType()` 由 renderer 自己判斷，不加新的訊息**（2026-12-27）：
+   - H.264：自己帶的 FFmpeg 有，或 GPU process 一定有（macOS 的 VideoToolbox 每台都有軟體解碼器）。沒有 GPU process 時就是沒有：`--single-process`、`--in-process-gpu`、GPU process 一直當掉而退回 Browser 的 process。
+   - AAC：這個 process 載入了系統的解碼器，或自己帶的 FFmpeg 有。
+   - 為什麼：macOS 上 GPU process 會說的永遠一樣，用不著問。Chromium 的 H.264 也是直接說播得了，只有 HEVC 這類不一定有的才問（`details.md` 的「網頁怎麼知道播不播得了」）。
+   - 代價：Windows 和 Linux 的 H.264 如果要看顯示卡會不會，renderer 自己不知道，那時要加下一條的做法。回答的地方只有一個，加的時候是多一個來源。
+   - 不選 GPU process 直接告訴 renderer（Chromium 的 HEVC）：三個平台都能用，但是 macOS 上只會傳一個不變的答案，網頁太早問時還要停下來等；Linux 如果用系統的 `libavcodec`，解碼器在 renderer 裡，根本不用問。「待決定」第 1 條定了才知道要不要。
+   - 不選經過 Browser 轉送（這份原本寫的，也是 Firefox 的做法）：後來開的 renderer 不用等，但是多轉一手，第一個還是可能要等。
 
 ## 待決定
 

@@ -7,10 +7,11 @@
 
 use css::media::MediaQueryList;
 use dom::{
-    DueMediaTask, MediaError, MediaSupport, NodeRef, NodeRoot, PlayError, SettledPlays, TargetRoot,
-    TimeRanges, VideoPlaybackQuality, names,
+    DueMediaTask, MediaDecoders, MediaError, MediaSupport, NodeRef, NodeRoot, PlayError,
+    SettledPlays, TargetRoot, TimeRanges, VideoPlaybackQuality, names,
 };
 use elise::Gc;
+use media::Decoders;
 use media::mime::{CanPlay, can_play_type as can_play};
 
 use crate::exception::DomException;
@@ -25,7 +26,7 @@ pub fn run_media_updates<H: ScriptHost>(host: &mut H) {
             matches: &|element, query| {
                 MediaQueryList::parse(query).matches(&crate::image::environment(cx, element))
             },
-            plays: &may_play,
+            plays: &|of_type| may_play(cx, of_type),
         };
         for element in cx.take_media_updates() {
             cx.run_media_update(element, &support);
@@ -115,11 +116,11 @@ fn play_error(error: PlayError) -> ApiError {
 /// Whether a file a `<source>` (or a `data:` URL) says is of type `of_type`
 /// may be played: it is loaded to see for `application/octet-stream`, which
 /// says nothing.
-fn may_play(of_type: &str) -> bool {
+fn may_play(cx: &ApiCx<'_, '_>, of_type: &str) -> bool {
     site::mime::parse_mime_type(of_type).is_some_and(|parsed| {
         let codecs = parsed.param("codecs");
         (parsed.essence == "application/octet-stream" && codecs.is_none())
-            || can_play(&parsed.essence, codecs.unwrap_or_default()) != CanPlay::No
+            || can_play(&parsed.essence, codecs.unwrap_or_default(), decoders(cx)) != CanPlay::No
     })
 }
 
@@ -229,14 +230,24 @@ pub(crate) fn load<'gc>(cx: &ApiCx<'_, 'gc>, this: NodeRef<'gc>) -> Result<(), A
     Ok(())
 }
 
+/// What there is to decode with, for whoever asks whether a type can be played: what the
+/// engine's host says, or, if there is none that does, what this process has.
+pub(crate) fn decoders(cx: &ApiCx<'_, '_>) -> Decoders {
+    match cx.media_decoders() {
+        Some(MediaDecoders { aac, h264 }) => Decoders { aac, h264 },
+        None => Decoders::of_this_process(),
+    }
+}
+
 /// `canPlayType()`: "" for no.
 pub(crate) fn can_play_type<'gc>(
-    _: &ApiCx<'_, 'gc>,
+    cx: &ApiCx<'_, 'gc>,
     _: NodeRef<'gc>,
     of_type: &str,
 ) -> Result<DomStr<'gc>, ApiError> {
     let answer = site::mime::parse_mime_type(of_type).map_or(CanPlay::No, |parsed| {
-        can_play(&parsed.essence, parsed.param("codecs").unwrap_or_default())
+        let codecs = parsed.param("codecs").unwrap_or_default();
+        can_play(&parsed.essence, codecs, decoders(cx))
     });
     Ok(DomStr::fresh(match answer {
         CanPlay::No => "",

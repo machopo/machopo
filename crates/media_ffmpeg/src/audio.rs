@@ -2,7 +2,7 @@
 
 use std::ptr::NonNull;
 
-use crate::context::Context;
+use crate::context::{self, Context};
 use crate::error::Error;
 use crate::ffi;
 use crate::frame::RawFrame;
@@ -17,16 +17,27 @@ pub enum AudioCodec {
     Opus,
 }
 
+impl AudioCodec {
+    fn id(self) -> ffi::AVCodecID::Type {
+        match self {
+            Self::Aac => ffi::AVCodecID::AV_CODEC_ID_AAC,
+            Self::Opus => ffi::AVCodecID::AV_CODEC_ID_OPUS,
+        }
+    }
+
+    /// Whether this FFmpeg decodes it: without, an [`AudioDecoder`] of it is
+    /// [`Error::Unsupported`].
+    pub fn has_decoder(self) -> bool {
+        context::has_decoder(self.id())
+    }
+}
+
 pub struct AudioDecoder(Context);
 
 impl AudioDecoder {
     pub fn new(codec: AudioCodec, extradata: &[u8]) -> Result<Self, Error> {
-        let codec = match codec {
-            AudioCodec::Aac => ffi::AVCodecID::AV_CODEC_ID_AAC,
-            AudioCodec::Opus => ffi::AVCodecID::AV_CODEC_ID_OPUS,
-        };
-        // Neither of these decodes on threads.
-        Context::new(codec, extradata, |context| context.thread_count = 1).map(Self)
+        // Neither of them decodes on threads.
+        Context::new(codec.id(), extradata, |context| context.thread_count = 1).map(Self)
     }
 
     /// Gives the decoder a packet, as the container has it. `timestamp` comes

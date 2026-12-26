@@ -4,7 +4,7 @@
 use crate::audio::AudioCodec;
 use crate::stream_parser::InitSegment;
 use crate::video::VideoCodec;
-use crate::{h264, vp9};
+use crate::{Decoders, h264, vp9};
 
 /// `canPlayType()`'s answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -17,8 +17,8 @@ pub enum CanPlay {
 /// The codecs a type's `codecs` parameter may name.
 #[derive(Clone, Copy)]
 enum Codecs {
-    /// The type says what the codec is, and takes no parameter.
-    Implied,
+    /// The type says that it is this one, and takes no parameter.
+    Implied(AudioCodec),
     /// It says so, and may name it.
     ImpliedOr(&'static [&'static str]),
     /// It is to name some of them.
@@ -27,23 +27,24 @@ enum Codecs {
     OneOfOrPictures(&'static [&'static str], &'static [VideoCodec]),
 }
 
-/// As Chromium has them. What is here is what [`open`](crate::open) opens.
+/// As Chromium has them. What is here is what [`open`](crate::open) opens, and what is
+/// decoded if there is a decoder of it ([`Decoders`]).
 const TYPES: &[(&str, Codecs)] = &[
     (
         "audio/mpeg",
         Codecs::ImpliedOr(&["mp3", "mp4a.69", "mp4a.6B"]),
     ),
-    ("audio/mp3", Codecs::Implied),
-    ("audio/x-mp3", Codecs::Implied),
+    ("audio/mp3", Codecs::Implied(AudioCodec::Mp3)),
+    ("audio/x-mp3", Codecs::Implied(AudioCodec::Mp3)),
     // 1 is PCM's number in a WAVE file.
     ("audio/wav", Codecs::OneOf(&["1"])),
     ("audio/x-wav", Codecs::OneOf(&["1"])),
-    ("audio/flac", Codecs::Implied),
+    ("audio/flac", Codecs::Implied(AudioCodec::Flac)),
     ("audio/ogg", OGG),
     ("application/ogg", OGG),
     ("audio/mp4", Codecs::OneOf(MP4_SOUND)),
     ("audio/x-m4a", Codecs::OneOf(&AAC)),
-    ("audio/aac", Codecs::Implied),
+    ("audio/aac", Codecs::Implied(AudioCodec::Aac)),
     ("audio/webm", Codecs::OneOf(&["opus", "vorbis"])),
     (
         "video/mp4",
@@ -89,27 +90,37 @@ const ANY_MPEG_4: &str = "mp4a.40";
 const OGG: Codecs = Codecs::OneOf(&["vorbis", "flac", "fLaC", "opus"]);
 
 /// Whether a file of the type `essence` (lowercase), with `codecs` as its
-/// `codecs` parameter (empty if there is none), can be played.
-pub fn can_play_type(essence: &str, codecs: &str) -> CanPlay {
+/// `codecs` parameter (empty if there is none), can be played with `decoders`.
+pub fn can_play_type(essence: &str, codecs: &str, decoders: Decoders) -> CanPlay {
     let Some((_, known)) = TYPES.iter().find(|(name, _)| *name == essence) else {
         return CanPlay::No;
     };
     // How sure it is without a parameter, and what that may name.
     let (unnamed, known, pictures) = match known {
-        Codecs::Implied => (CanPlay::Probably, &[][..], &[][..]),
+        Codecs::Implied(codec) if !decoders.can_decode_sound(*codec) => return CanPlay::No,
+        Codecs::Implied(_) => (CanPlay::Probably, &[][..], &[][..]),
         Codecs::ImpliedOr(known) => (CanPlay::Probably, *known, &[][..]),
         Codecs::OneOf(known) => (CanPlay::Maybe, *known, &[][..]),
         Codecs::OneOfOrPictures(known, pictures) => (CanPlay::Maybe, *known, *pictures),
     };
+    let is_decoded =
+        |codec: &str| !AAC.contains(&codec) || decoders.can_decode_sound(AudioCodec::Aac);
+    let pictures = pictures.iter().copied();
+    let pictures = pictures.filter(|pictures| decoders.can_decode_pictures(*pictures));
     if codecs.trim_ascii().is_empty() {
-        return unnamed;
+        // Something that may be in it is decoded.
+        let may_be = known.is_empty()
+            || known.iter().any(|codec| is_decoded(codec))
+            || pictures.clone().next().is_some();
+        return if may_be { unnamed } else { CanPlay::No };
     }
     // As surely as the one that is the least sure.
     let each = codecs.split(',').map(|codec| match codec.trim_ascii() {
+        codec if !is_decoded(codec) => CanPlay::No,
         ANY_MPEG_4 if known.contains(&ANY_MPEG_4) => CanPlay::Maybe,
         codec if known.contains(&codec) => CanPlay::Probably,
         codec => {
-            let of_each = pictures.iter().map(|pictures| match pictures {
+            let of_each = pictures.clone().map(|pictures| match pictures {
                 VideoCodec::H264 => h264::can_play(codec),
                 VideoCodec::Vp9 => vp9::can_play(codec),
             });
@@ -120,11 +131,12 @@ pub fn can_play_type(essence: &str, codecs: &str) -> CanPlay {
 }
 
 /// Whether a page can give files of the type `essence` (lowercase) with `codecs` as its
-/// `codecs` parameter piece by piece: `MediaSource.isTypeSupported()`. It has to say
-/// which codecs are in them, but it may not be sure that they can be played: some pages name
-/// a level that there isn't, which Chromium lets them.
-pub fn can_be_pushed(essence: &str, codecs: &str) -> bool {
-    pushed(essence, codecs).is_some()
+/// `codecs` parameter piece by piece, to be played with `decoders`:
+/// `MediaSource.isTypeSupported()`. It has to say which codecs are in them, but it may not
+/// be sure that they can be played: some pages name a level that there isn't, which
+/// Chromium lets them.
+pub fn can_be_pushed(essence: &str, codecs: &str, decoders: Decoders) -> bool {
+    can_play_type(essence, codecs, decoders) != CanPlay::No && pushed(essence, codecs).is_some()
 }
 
 /// What a page says that it is going to give.
@@ -165,12 +177,12 @@ fn is_one_of<T: PartialEq>(one: Option<T>, all: &[T]) -> bool {
     one.map_or(all.is_empty(), |one| all.contains(&one))
 }
 
-/// See [`can_be_pushed`].
+/// See [`can_be_pushed`], which is asked first: here it doesn't matter who decodes it.
 pub(crate) fn pushed(essence: &str, codecs: &str) -> Option<Pushed> {
     let is_webm = matches!(essence, "audio/webm" | "video/webm");
     let is_one = is_webm || matches!(essence, "audio/mp4" | "video/mp4");
     let is_said = !codecs.trim_ascii().is_empty();
-    if !is_one || !is_said || can_play_type(essence, codecs) == CanPlay::No {
+    if !is_one || !is_said || can_play_type(essence, codecs, Decoders::ALL) == CanPlay::No {
         return None;
     }
     let mut pushed = Pushed {
@@ -203,6 +215,7 @@ pub(crate) fn pushed(essence: &str, codecs: &str) -> Option<Pushed> {
 #[cfg(test)]
 mod tests {
     use super::{CanPlay, can_be_pushed, can_play_type, pushed};
+    use crate::Decoders;
     use crate::audio::AudioCodec;
     use crate::video::VideoCodec;
 
@@ -231,8 +244,10 @@ mod tests {
             ("application/octet-stream", CanPlay::No),
             ("", CanPlay::No),
         ] {
-            assert_eq!(can_play_type(essence, ""), expected, "{essence}");
-            assert_eq!(can_play_type(essence, " "), expected, "{essence}");
+            for codecs in ["", " "] {
+                let can_play = can_play_type(essence, codecs, Decoders::ALL);
+                assert_eq!(can_play, expected, "{essence}");
+            }
         }
     }
 
@@ -309,7 +324,7 @@ mod tests {
             ("video/3gpp", "mp4v.20.8, samr", CanPlay::No),
         ] {
             assert_eq!(
-                can_play_type(essence, codecs),
+                can_play_type(essence, codecs, Decoders::ALL),
                 expected,
                 "{essence}; codecs={codecs:?}"
             );
@@ -365,7 +380,53 @@ mod tests {
             ("video/x-matroska", "vp9", false),
         ] {
             let what = format!("{essence}, {codecs}");
-            assert_eq!(can_be_pushed(essence, codecs), expected, "{what}");
+            let can_be = can_be_pushed(essence, codecs, Decoders::ALL);
+            assert_eq!(can_be, expected, "{what}");
+        }
+    }
+
+    /// With neither decoder, with that of AAC, and with that of H.264: a type is played
+    /// if all that it names is decoded, or else something that may be in it.
+    #[test]
+    fn a_type_that_not_every_computer_decodes() {
+        use CanPlay::{Maybe, No, Probably};
+        for (essence, codecs, expected) in [
+            ("audio/aac", "", [No, Probably, No]),
+            ("audio/x-m4a", "", [No, Maybe, No]),
+            ("video/x-m4v", "", [No, Maybe, Maybe]),
+            ("video/3gpp", "", [No, Maybe, Maybe]),
+            // Something else may be in these, and nothing of either in the others.
+            ("audio/mp4", "", [Maybe; 3]),
+            ("video/mp4", "", [Maybe; 3]),
+            ("video/webm", "", [Maybe; 3]),
+            ("audio/mp3", "", [Probably; 3]),
+            ("audio/mpeg", "", [Probably; 3]),
+            ("audio/flac", "", [Probably; 3]),
+            ("audio/mp4", "mp4a.40.2", [No, Probably, No]),
+            ("audio/mp4", "mp4a.67", [No, Probably, No]),
+            ("audio/mp4", "mp4a.40", [No, Maybe, No]),
+            ("audio/mp4", "opus, mp4a.40.29", [No, Probably, No]),
+            // MP3, of all that MPEG-4 numbers.
+            ("audio/mp4", "mp4a.6B", [Probably; 3]),
+            ("video/mp4", "avc1.42E01E", [No, No, Probably]),
+            ("video/mp4", "avc1", [No, No, Maybe]),
+            ("video/mp4", "avc1.42E01E, opus", [No, No, Probably]),
+            ("video/mp4", "avc1.42E01E, mp4a.40.2", [No; 3]),
+            ("video/mp4", "vp09.00.10.08, mp4a.40.2", [No, Probably, No]),
+            ("video/mp4", "vp09.00.10.08, flac", [Probably; 3]),
+            ("video/webm", "vp9, opus", [Probably; 3]),
+        ] {
+            let what = format!("{essence}, {codecs}");
+            let with = [(false, false), (true, false), (false, true)];
+            let with = with.map(|(aac, h264)| Decoders { aac, h264 });
+            let can_play = with.map(|decoders| can_play_type(essence, codecs, decoders));
+            assert_eq!(can_play, expected, "{what}");
+            // Piece by piece, one of a kind that is said.
+            let is_one = matches!(essence, "audio/mp4" | "video/mp4" | "video/webm");
+            let is_said = !matches!(codecs, "" | "mp4a.40" | "avc1");
+            let pushed = with.map(|decoders| can_be_pushed(essence, codecs, decoders));
+            let expected = expected.map(|can_play| is_one && is_said && can_play != No);
+            assert_eq!(pushed, expected, "{what}");
         }
     }
 

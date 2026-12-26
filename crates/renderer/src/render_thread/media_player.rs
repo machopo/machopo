@@ -23,19 +23,20 @@ use std::time::{Duration, Instant};
 use base::budget::Budget;
 use compositor::{SharedImages, VideoMemory};
 use dom::{
-    MediaFailure, MediaPlayerEvent, MediaPreload, MediaReadyState, NodeId, PlaybackQuality,
-    VideoPicture,
+    MediaDecoders, MediaFailure, MediaPlayerEvent, MediaPreload, MediaReadyState, NodeId,
+    PlaybackQuality, VideoPicture,
 };
 use ipc::TimeTicks;
 use ipc::data_pipe::Consumer;
 use media::{
-    AudioSink, AudioSinkFactory, AudioSource, DataSource, Download, DownloadClient, DownloadEvent,
-    Error, FileInfo, MAX_KEPT, MAX_MEDIA_THREADS, MediaThreads, Player, PlayerClient, PlayerEvent,
-    Preload, Ranges, Ready, VideoRotation,
+    AudioSink, AudioSinkFactory, AudioSource, DataSource, Decoders, Download, DownloadClient,
+    DownloadEvent, Error, FileInfo, MAX_KEPT, MAX_MEDIA_THREADS, MediaThreads, Player,
+    PlayerClient, PlayerEvent, Preload, Ranges, Ready, VideoRotation,
 };
 use protocol::audio::AudioFormat;
 use protocol::control_channel::BrowserSender;
 use protocol::network::{ResourceRequest, ResponseHead, ResponseTainting};
+use protocol::video_decoder::VideoCodec;
 use protocol::viz::VideoStreamId;
 use protocol::{BoundedUrl, LocalFrameToken};
 use site::mixed_content::ResourceKind;
@@ -52,6 +53,16 @@ use crate::video_output::VideoOutput;
 /// that never played doesn't: a server has six for a page, and a page may have
 /// many files.
 const KEEPS_CONNECTION: Duration = Duration::from_secs(15);
+
+/// Which decoders players have (Chromium's `RenderMediaClient`): `own`, those of this
+/// process, and those that it has in the GPU process.
+pub(super) fn decoders(own: Decoders, in_gpu_process: Option<&GpuVideoDecoders>) -> MediaDecoders {
+    let can_decode = |codec| in_gpu_process.is_some_and(|decoders| decoders.can_decode(codec));
+    MediaDecoders {
+        aac: own.aac,
+        h264: own.h264 || can_decode(VideoCodec::H264),
+    }
+}
 
 /// What becomes of a player or its file, for the main thread to tell the
 /// element.
@@ -2356,6 +2367,24 @@ pub(super) mod tests {
             assert_eq!(part(status, 0, &[]), None, "{status}");
         }
         assert!(part(299, 0, &[]).is_some());
+    }
+
+    /// H.264 is decoded here, or in the GPU process, and AAC only here.
+    #[test]
+    fn players_have_the_decoders_of_both_processes() {
+        use protocol::frame_sink_channel::VizChannel;
+        // Its channel is coming.
+        let viz = VizChannel::<ipc::platform::Channel>::new();
+        let in_gpu_process = GpuVideoDecoders::new(viz);
+        let is_macos = cfg!(target_os = "macos");
+        for aac in [false, true] {
+            let of = |h264, others| decoders(Decoders { aac, h264 }, others);
+            let has = |h264| MediaDecoders { aac, h264 };
+            assert_eq!(of(true, None), has(true));
+            assert_eq!(of(false, None), has(false));
+            assert_eq!(of(true, Some(&in_gpu_process)), has(true));
+            assert_eq!(of(false, Some(&in_gpu_process)), has(is_macos));
+        }
     }
 
     #[test]

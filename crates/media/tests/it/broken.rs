@@ -391,7 +391,8 @@ fn the_types_it_says_it_plays_it_plays() {
         ("audio/aac", "", aac()),
         ("video/mp4", "avc1.64000C, mp4a.40.2", data("pictures.mp4")),
     ] {
-        assert_eq!(can_play_type(essence, codecs), CanPlay::Probably);
+        let can_play = can_play_type(essence, codecs, media::Decoders::of_this_process());
+        assert_eq!(can_play, CanPlay::Probably);
         assert!(decode(File::new(bytes)).is_ok(), "{essence}");
     }
 }

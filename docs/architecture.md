@@ -335,6 +335,8 @@ canvas 的快照是沒有 mipmap 的雙線性，`<img>` 和背景有 mipmap；2D
 | 聲音輸出，都經過 `cpal` | WASAPI | Core Audio | PulseAudio 的協定（PipeWire 也說它），沒有聲音伺服器時是 ALSA |
 | 硬體解碼（先試，不行時換成上面的） | H.264 和 VP9，寬 128、高 360 以上：GPU process 裡 FFmpeg 解析、顯示卡經過 Direct3D 12 解 | 一樣的格式，GPU process 直接交給 VideoToolbox；H.264 是 64 × 64 以上，不行時（交錯的也是）再試 VideoToolbox 用 CPU 解的，更小的（16 × 16 以上）直接用它 | 一樣的大小，GPU process 裡 FFmpeg 解析、顯示卡經過 VA-API 解；H.264 看發行版的驅動有沒有，NVIDIA 和 25.0.5 之前的 Mesa 不用 |
 
+**`canPlayType()` 說播得了的，要真的有解碼器**：H.264 是 renderer 自己有，或有一個 GPU process 而且這個系統用它的軟體解碼器（macOS）；AAC 是 renderer 自己有。硬體解不解得了要試了才知道，所以不算在內。renderer 自己判斷，不問 GPU process：macOS 上它的答案永遠一樣（Chromium 的 H.264 也不問，HEVC 才問）。
+
 除了 macOS 的 AAC 和 H.264，解碼和拆檔案不用系統內建的（AVFoundation、Media Foundation、GStreamer），所以三個平台播得了的格式幾乎一樣（差在哪裡在 `docs/limitations.md` 的「影音」）。加格式、換解碼器、哪個平台接上硬體解碼時，這張表跟著改。為什麼選它們在上面的表；播不了哪些在 `docs/limitations.md` 的「影音」；哪種檔案由誰拆、由誰解的細節在 `crates/media/README.md` 的「拆和解怎麼運作」，各平台的聲音裝置要注意什麼在 `crates/audio/README.md` 的「裝置」。
 
 ## 和 Chromium 刻意不同的地方
