@@ -14,7 +14,8 @@
 | 1d `viz` 的解碼器，VP9：和 CPU 解的逐像素比，在真的 sandbox 裡試 | ✅ | 2026-12-26 |
 | 1e H.264：裝有它的驅動，跑同樣的測試 | ✅ | 2026-12-26 |
 | 2a 進 sandbox 之前打開驅動，擋驅動，預設打開；打開時弄掉 GPU process 就換一個不打開的；量啟動和播放的 CPU | ✅ | 2026-12-26 |
-| 2b 現成的播放器用 H.264 再跑一次 ✅；在視窗裡看 | | |
+| 2b 現成的播放器用 H.264 再跑一次；在視窗裡看 | ✅ | 2026-12-26 |
+| Windows 和 macOS 一起驗證（下面的「Windows 和 macOS 要跑的」） | | |
 
 ## 驗收
 
@@ -32,7 +33,30 @@
 | 打開驅動 | 進 sandbox 之前打開；瀏覽器說不解碼時不打開 | `cargo test -p browser --test it a_driver_is_open_before_the_sandbox` |
 | | 一打開就弄掉 GPU process 時，換一個不打開的 | 同上，`a_driver_that_ends_the_gpu_process_is_opened_once`；`cargo test -p browser --lib gpu_host` |
 
+## Windows 和 macOS 要跑的
+
+這份改到了三個平台共用的，和 Windows 的解碼器：
+
+- FFmpeg 換成 `machopo-v9.1-4`（三個平台；原始碼沒有變，只多了 Linux 的編譯設定）。
+- Windows 的解碼器裡和 Linux 一樣的部分搬出來共用（`media_ffmpeg` 的 `d3d12.rs` 到 `hardware.rs`；`viz_platform` 測試 NV12 的部分到 `test_planes.rs`）。
+- 進 sandbox 之前打開驅動的那一步（`video_decoders.rs`、`viz_main.rs`）：Windows 和 macOS 沒有要打開的，應該什麼都不做。
+- 還沒開始跑就沒了的 GPU process，要是那時正在打開驅動，下一個就不解碼（`gpu_host.rs`）。
+
+| 跑什麼 | 應該看到 |
+| --- | --- |
+| `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` | 都過 |
+| `cargo test -p viz --lib -- --ignored --test-threads 1 by_the_gpu`（一次一個） | 都過；Windows 多一個 `what_the_stream_says_is_too_small_is_refused` |
+| `cargo test -p shell --test it accelerated_video -- --ignored` | 過，沒有換成軟體 |
+| `python3 scripts/test.py players --gpu-decode` | 21 種都過；`videojs-live` 由 CPU 解（320×180） |
+| 開視窗播一部 H.264 和一部 VP9 | 和之前一樣 |
+
 ## 做過的檢查
+
+### 2b，2026-12-26
+
+使用者在 GNOME 的 Wayland 視窗裡看過四部，都由顯示卡解、有聲音：H.264 和 VP9，各有 1080p 60 fps 和 4K 60 fps。播放、拖進度條、暫停再播、全螢幕、拉視窗大小、兩部一起播，都沒有問題。紀錄裡沒有警告，沒有換成 CPU，核心也沒有說顯示卡出錯。
+
+現成的播放器在「1e，2026-12-26」。
 
 ### 1e，2026-12-26
 
@@ -144,4 +168,4 @@ Fedora 45，Ryzen AI 9 HX 370，Radeon 890M，Mesa 26.3.2。這台的驅動有 V
 | `cargo test -p shell --test it renderer_sandbox` | 21 個都過 |
 | `python3 scripts/test.py media_ffmpeg fuzz --minutes 1 --side-by-side`，連同用 machopo 連結的 FFmpeg 重放 | 沒有失敗 |
 
-Windows 和 macOS 上，等整份做完再一起跑。
+Windows 和 macOS 上，等整份做完再一起跑（「Windows 和 macOS 要跑的」）。
