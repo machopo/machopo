@@ -33,7 +33,7 @@
   - Windows 的 VP9：在 [RFC 0268](../0268-vp9-hardware-decoding-windows/README.md) 的「已決定的事項」，做完了。建解碼器的訊息說得出是哪一種格式，Linux 直接用。
   - Linux 的開始之前，先驗證 RFC 0265 在那個平台上沒有弄壞東西（macOS 的 2026-12-25 跑過，都過，見 [RFC 0267](../0267-hardware-decoding-macos/README.md) 的 `details.md`）：`cargo test --workspace` 和 `python3 scripts/test.py media_ffmpeg fuzz`（它換了 FFmpeg 的 release，也改了 Viz 畫影片的程式和 renderer 的通道什麼時候開始讀）。CI 跑過前一項（結果在 RFC 0265 的 `progress.md`），後一項每天的 CI 會跑，看結果就好。
   - macOS：直接呼叫 VideoToolbox，不經過 FFmpeg（RFC 0267 第 1 條），H.264 和 VP9 都做完了。
-  - Linux：用哪個 API（VA-API 或 Vulkan Video，驅動支援 VP9 的情況要查；2026-12-24 問過一台 Fedora 45、Radeon 890M 的筆電，VA-API 有 VP9 和 AV1，沒有 H.264），FFmpeg 的硬體解碼能省多少平台的程式；進 sandbox 之前要先載入什麼（Chromium 先初始化 VA-API），GPU process 的 sandbox 裡做不做得到。
+  - Linux：[RFC 0270](../0270-hardware-decoding-linux/README.md)，FFmpeg 解析、VA-API 解像素，H.264 和 VP9 一起做。
 - **L2**（Windows 的在 RFC 0265、macOS 的在 RFC 0267，做完了；下面是 Linux 和 WebGPU 的）：
   - OS buffer 由誰配置（GPU process；Chromium 的 `SharedImage` 也是 GPU process 那一側擁有 backing），解碼器要的配置方式。
   - 合成的 device 怎麼取樣一張 OS buffer：同一個 device 建的直接用；別的 device 建的要用 wgpu-hal 匯入（Firefox 三個平台各一套，Windows 還要求同一張 adapter）。wgpu 30.0.1 的 NV12 在 DX12 和 Vulkan 有、Metal 沒有；wgpu-hal 的 Vulkan 匯入 dmabuf 只支援單一 plane。
