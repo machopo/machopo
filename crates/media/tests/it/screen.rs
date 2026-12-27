@@ -111,15 +111,17 @@ impl Screen {
         Arc::default()
     }
 
-    /// What a player is given to have its pictures decoded by one of `decoders`, or in
-    /// this process, and seen here.
+    /// What a player is given to have its pictures decoded by one of `decoders`, or by
+    /// `own`, and seen here.
     pub(crate) fn output(
         self: &Arc<Self>,
         decoders: Vec<Arc<dyn VideoDecoderFactory>>,
+        own: Arc<dyn VideoDecoderFactory>,
     ) -> VideoOutput {
         VideoOutput {
             sinks: Arc::new(Sinks(self.clone())),
             decoders,
+            own,
         }
     }
 

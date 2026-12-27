@@ -17,7 +17,7 @@ use protocol::video_decoder::{
 };
 use protocol::viz::ChildProcessId;
 use renderer::video_decoder::{
-    DecoderChannel, GpuVideoDecoder, GpuVideoDecoders, HeldPicture, Lost, Received, Sent, Wake,
+    DecoderChannel, GpuVideoDecoder, GpuVideoDecoders, HeldPicture, Over, Received, Sent, Wake,
 };
 use viz::{
     CantDecode, ClientVideoDecoders, Decoded, DecodedPlanes, DecodingDevice, GpuSharedImages,
@@ -296,7 +296,7 @@ impl Video {
 
     /// Sends it a packet of `time`: what gives as many pictures, keeps as many,
     /// and may be one that the driver fails at.
-    fn send(&mut self, time: Duration, gives: u8, keeps: u8, fails: bool) -> Result<(), Lost> {
+    fn send(&mut self, time: Duration, gives: u8, keeps: u8, fails: bool) -> Result<(), Over> {
         let packet = [gives, keeps, u8::from(fails)];
         if self.decoder.send(&packet, Some(time))? == Sent::Full {
             assert!(!self.needs_packet || self.has_finished, "it takes one");
@@ -314,7 +314,7 @@ impl Video {
 
     /// Takes its next picture, if there is one, or comes to be if it is waited
     /// for: whether there was.
-    fn ask(&mut self, waits: bool) -> Result<bool, Lost> {
+    fn ask(&mut self, waits: bool) -> Result<bool, Over> {
         loop {
             match self.decoder.receive()? {
                 Received::Picture(picture) => {
@@ -441,7 +441,8 @@ fn play(decoders: &Decoders, seed: u64, things: u64) -> [usize; 3] {
             match video.ask(true) {
                 Ok(true) => video.pictures.truncate(2),
                 Ok(false) => break,
-                Err(Lost) => {
+                Err(over) => {
+                    assert_eq!(over, Over::Lost);
                     video.end();
                     break;
                 }

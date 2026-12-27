@@ -156,6 +156,7 @@ impl Handler<Channel> for ChildHandler {
                 // all again, by the browser.
                 FromBrowser::ViaBrowser => {
                     self.viz.via_browser(self.link.clone());
+                    self.video_decoders.may_go_on();
                     if let Err(error) = self.to_compositor.deliver(None, CompositorMsg::ContextLost)
                     {
                         tracing::debug!(?error, "Viz by the browser after the compositor thread");
@@ -216,6 +217,7 @@ pub fn serve_viz_channel<P: Platform>(
             to_compositor,
         },
     );
+    video_decoders.may_go_on();
     Some(channel)
 }
 

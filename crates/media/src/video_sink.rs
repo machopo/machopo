@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use ipc::TimeTicks;
 
+use crate::video::VideoConfig;
 use crate::video_decoder::VideoDecoderFactory;
 use crate::video_frame::VideoFrame;
 
@@ -12,8 +13,18 @@ use crate::video_frame::VideoFrame;
 #[derive(Clone)]
 pub struct VideoOutput {
     pub sinks: Arc<dyn VideoSinkFactory>,
-    /// What is tried before the decoder of this process, in this order.
+    /// What is tried first, in this order: decoders of other processes, which may go.
     pub decoders: Vec<Arc<dyn VideoDecoderFactory>>,
+    /// What is tried last, and never goes: [this process's](crate::OwnVideoDecoders).
+    pub own: Arc<dyn VideoDecoderFactory>,
+}
+
+impl VideoOutput {
+    /// Whether anything decodes tracks like `config`.
+    pub(crate) fn can_decode(&self, config: &VideoConfig) -> bool {
+        let mut others = self.decoders.iter();
+        self.own.can_decode(config) || others.any(|factory| factory.can_decode(config))
+    }
 }
 
 /// Makes the sinks that pictures go to.

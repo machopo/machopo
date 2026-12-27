@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use gfx::Size;
 use media::{
-    Error, Packet, Received, Sent, Tracks, VideoCodec, VideoConfig, VideoDecoder,
+    Error, NoDecoder, Packet, Received, Sent, Tracks, VideoCodec, VideoConfig, VideoDecoder,
     VideoDecoderError, VideoDecoderFactory, VideoFrame, VideoPacket, VideoPixels, VideoRotation,
     Wake,
 };
@@ -61,7 +61,7 @@ impl User {
     }
 
     fn of_ffmpeg(config: &VideoConfig) -> Self {
-        Self::of(|_| media::video_decoder(config).unwrap())
+        Self::of(|_| media::ffmpeg_video_decoder(config).unwrap())
     }
 
     fn of_hardware(hardware: &Hardware, config: &VideoConfig) -> Self {
@@ -124,6 +124,20 @@ pub(crate) fn content(frame: &VideoFrame) -> Vec<u8> {
             let rows = frame.planes().unwrap().map(|plane| plane.rows());
             rows.into_iter().flatten().flatten().copied().collect()
         }
+    }
+}
+
+/// Makes FFmpeg's decoders, whichever the system has: what is played by this process's
+/// own is the same on each.
+pub(crate) struct Ffmpegs;
+
+impl VideoDecoderFactory for Ffmpegs {
+    fn can_decode(&self, _: &VideoConfig) -> bool {
+        true
+    }
+
+    fn create(&self, config: &VideoConfig, _: Wake) -> Result<Box<dyn VideoDecoder>, NoDecoder> {
+        media::ffmpeg_video_decoder(config).map_err(NoDecoder::Never)
     }
 }
 
@@ -337,7 +351,7 @@ fn larger_pictures_have_more_threads() {
     let gray = Gray::new(64, 64);
     let cpus = available_parallelism().unwrap().get();
     for (size, threads) in [((320, 240), 2), ((1920, 1080), 3), ((3840, 2160), 12)] {
-        let mut decoder = media::video_decoder(&config(size, gray.record())).unwrap();
+        let mut decoder = media::ffmpeg_video_decoder(&config(size, gray.record())).unwrap();
         let mut sent = 0;
         while matches!(decoder.receive(), Ok(Received::NeedsPacket)) {
             let packet = packet(sent, gray.packet(sent % 2));
@@ -375,9 +389,9 @@ fn packet(at: u32, data: Vec<u8>) -> VideoPacket {
 fn decode(config: &VideoConfig, packets: &[VideoPacket]) -> Result<Vec<VideoFrame>, Error> {
     let of_file = |error| match error {
         VideoDecoderError::File(error) => error,
-        VideoDecoderError::Lost => panic!("lost"),
+        VideoDecoderError::Lost | VideoDecoderError::Gone => panic!("lost"),
     };
-    let mut decoder = media::video_decoder(config)?;
+    let mut decoder = media::ffmpeg_video_decoder(config)?;
     let mut frames = Vec::new();
     let mut receive = |decoder: &mut Box<dyn VideoDecoder>| {
         while let Received::Picture(frame) = decoder.receive().map_err(of_file)? {
@@ -640,5 +654,6 @@ fn hardware_can_be_lost_at_any_time() {
     let mut user = User::of_hardware(&broken, &config);
     assert_eq!(user.send(&packets), Err(VideoDecoderError::Lost));
     let none = Hardware::new(Kind::Missing);
-    assert!(none.create(&config, Arc::new(|| ())).is_none());
+    let refused = none.create(&config, Arc::new(|| ())).err();
+    assert_eq!(refused, Some(NoDecoder::Never(Error::NotSupported)));
 }

@@ -180,7 +180,7 @@ Windows 的 Media Foundation 在 GPU process 的 sandbox 裡解 H.264，RFC 0265
 | 試什麼 | 結果 |
 | --- | --- |
 | 大小：16 × 16、18 × 34、48 × 48、126 × 90、320 × 180、480 × 270 | 和 `ffmpeg` 逐 byte 相同 |
-| 裁切後任一邊小於 16：2 × 2、4 × 4、8 × 8、14 × 14、2 × 16、16 × 2、6 × 130 | 每一包都是 -8969。照編碼的大小（16 × 16）建也一樣，用產品的程式試的 |
+| 裁切後任一邊小於 16：2 × 2、4 × 4、8 × 8、14 × 14、2 × 16、16 × 2、6 × 130 | 每一包都是 -8969。照編碼的大小（16 × 16）建也一樣，用產品的程式試的。**先拿掉參數裡的裁切就解得了**（下面） |
 | 640 × 352，參數說可能是交錯的，其實沒有 | 相同 |
 | 交錯的（MBAFF） | 亮度都對，顏色有一小塊不對。和編碼器（x264）自己的畫面比，`ffmpeg` 40 張都對，VideoToolbox 錯 10 張，一張最多 347 個取樣點（共 112,640 個），到下一個 key frame 為止；每次都一樣。兩個 field 分開編的（PAFF）手邊做不出來，沒有試 |
 | 隨機改壞或截短一包，500 次 | 都有回答，最久 46 ms，沒有卡住或當掉。錯誤多半是 -8969。約一半的次數系統不報錯，給壞掉的畫面 |
@@ -188,6 +188,8 @@ Windows 的 Media Foundation 在 GPU process 的 sandbox 裡解 H.264，RFC 0265
 | 同時解 640 × 352 32 部 | 124 MB，沒有錯誤 |
 
 - **它不看 H.264 自己寫的範圍**（黑是 0 還是 16），要由格式的描述說（`kCMFormatDescriptionExtension_FullRangeVideo`）。沒說時把全範圍的當成有限範圍的，再換算成要的格式，整張的值都錯。硬體的會自己看，所以 RFC 0267 沒有碰到。是和 CPU 比的測試抓到的。
+
+**裁切後不滿 16 的**（2026-12-27，用產品的程式）：SPS 裡「有沒有裁切」只是一個 bit，後面跟著四個數字。把那個 bit 改成 0、四個數字拿掉，其他的照抄，系統就當成 16 × 16 的整塊解，再由 Viz 自己裁。封包裡再說一次的也要改。試了 2 × 2、4 × 4、8 × 8、14 × 14、2 × 16、16 × 2、6 × 130、16 × 18、1920 × 8，各 12 張，經過 Viz 畫出來都和 FFmpeg 解的逐 byte 相同。
 
 ## 網頁怎麼知道播不播得了
 
@@ -203,6 +205,19 @@ Windows 的 Media Foundation 在 GPU process 的 sandbox 裡解 H.264，RFC 0265
 **Firefox**：GPU process 告訴主 process，由它轉給每個網頁的 process（`GPUChild::RecvUpdateMediaCodecsSupported`、`ContentParent::BroadcastMediaCodecsSupportedUpdate`）。分硬體和軟體。還沒收到之前 `canPlayType()` 回答什麼沒有查到。
 
 **machopo**（「已決定的事項」第 7 條）：和 Chromium 的 H.264 一樣不問，但是不一律說播得了，因為有兩種情況是 renderer 自己就知道播不了的：沒有 GPU process，和系統的 AAC 解碼器沒有載入成功。
+
+## GPU process 當掉時，播到一半的影片
+
+2026-12-27 讀 Chromium 和 Firefox 當天的 `main`，沒有真的讓它們當掉來試。
+
+**Chromium**：當成解碼失敗，網頁收到錯誤。連線斷了時 `MojoVideoDecoder` 對還沒解完的都說 `kDisconnected`，它自己不會再連一次。`DecoderStream` 只在一張都還沒解出來時換下一個解碼器，解出過就是錯誤。`WebMediaPlayerImpl::OnError` 只有 Windows 上的「顯示卡重設」會重新開始播；剛重開又錯就放棄。
+
+**Firefox**：換一個新的解碼器接著播（`MediaFormatReader::Update`）。連著當掉最多換 2 次（`media.rdd-process.max-crashes`），解出一張就重新算；超過就是錯誤。
+
+**machopo**：
+
+- 新的 GPU process 本來就會來：第 3 次當掉（隔 5 分鐘少算一次）才退回 Browser 的 process，那裡沒有解碼器。當掉時正在用硬體解影片的話，新的不再用硬體，所以是 VideoToolbox 的軟體解碼器接手。
+- 網頁剛開、和 GPU process 的通道還沒接上時也是同樣的情形：原本馬上換成 FFmpeg。所以就算當掉時選擇報錯，「等通道來」還是要做。
 
 ## Media Foundation：不解 H.264，為什麼解 AAC
 

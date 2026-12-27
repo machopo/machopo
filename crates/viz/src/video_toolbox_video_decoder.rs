@@ -4,6 +4,7 @@
 //! system's; here only what is needed to ask for that is read of it
 //! ([`crate::h264_stream`], [`crate::vp9_stream`]).
 
+use std::borrow::Cow;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -100,6 +101,15 @@ impl From<KeyFrame> for Look {
     }
 }
 
+/// What there is to do for a packet.
+struct Next<'a> {
+    look: Look,
+    /// How many pictures may come before one that is shown before them all.
+    reorder_depth: usize,
+    /// What the session is to have for it.
+    packet: Cow<'a, [u8]>,
+}
+
 struct Decoder {
     stream: Stream,
     kind: DecoderKind,
@@ -113,16 +123,21 @@ struct Decoder {
 }
 
 impl Decoder {
-    /// What the picture of `packet` is, and how many may come before one that is shown
-    /// before them all; with a session that decodes it. None if it isn't to be decoded.
-    fn next(
+    /// What `packet` takes, with a session that decodes it. None if it isn't to be
+    /// decoded.
+    fn next<'a>(
         &mut self,
-        packet: &[u8],
+        packet: &'a [u8],
         time: Option<Duration>,
-    ) -> Result<Option<(Look, usize)>, CantDecode> {
+    ) -> Result<Option<Next<'a>>, CantDecode> {
         match &mut self.stream {
             Stream::H264(stream) => {
-                let Step::Decode { sps, record } = stream.next(packet, time)? else {
+                let Step::Decode {
+                    sps,
+                    record,
+                    packet,
+                } = stream.next(packet, time)?
+                else {
                     return Ok(None);
                 };
                 if let Some(record) = record {
@@ -134,7 +149,11 @@ impl Decoder {
                     let session = DecompressionSession::new(&format, self.kind)?;
                     self.session = Some(Rc::new(session));
                 }
-                Ok(Some((sps.into(), sps.reorder_depth)))
+                Ok(Some(Next {
+                    look: sps.into(),
+                    reorder_depth: sps.reorder_depth,
+                    packet,
+                }))
             }
             Stream::Vp9(stream) => {
                 let (key, takes_another) = stream.next(packet)?;
@@ -147,8 +166,12 @@ impl Decoder {
                     let session = DecompressionSession::new(&format, self.kind)?;
                     self.session = Some(Rc::new(session));
                 }
-                // They are decoded as they are shown.
-                Ok(Some((key.into(), 0)))
+                Ok(Some(Next {
+                    look: key.into(),
+                    // They are decoded as they are shown.
+                    reorder_depth: 0,
+                    packet: Cow::Borrowed(packet),
+                }))
             }
         }
     }
@@ -156,21 +179,21 @@ impl Decoder {
 
 impl PictureDecoder for Decoder {
     fn send(&mut self, packet: &[u8], time: Option<Duration>) -> Result<(), CantDecode> {
-        let Some((look, reorder_depth)) = self.next(packet, time)? else {
+        let Some(next) = self.next(packet, time)? else {
             return Ok(());
         };
         let session = self.session.as_ref().ok_or("nothing to decode by")?;
-        let image = session.decode(packet)?;
+        let image = session.decode(&next.packet)?;
         // One that isn't shown is only there for others to be made from it.
         if let Some(time) = time {
             let picture = Unfinished {
                 image,
                 _session: Rc::clone(session),
                 time,
-                look,
+                look: next.look,
                 device: self.device.clone(),
             };
-            self.pictures.push(time, picture, reorder_depth);
+            self.pictures.push(time, picture, next.reorder_depth);
         }
         Ok(())
     }

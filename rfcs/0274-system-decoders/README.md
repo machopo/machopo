@@ -48,9 +48,10 @@ RFC 0271 的下載檔可以直接用這一種，不用另外做一個開關。
 
 **macOS**：已經是 VideoToolbox（RFC 0267），系統自己解析。要加的是它自己的軟體解碼器，和把寬 128、高 360 以下的也交給它：
 
-- 建解碼器的訊息多說由誰解：`DecodedBy::Hardware` 或 `Software`（WebCodecs 的 `HardwareAcceleration`）。player 依序試：硬體、VideoToolbox 的軟體、renderer 裡的 FFmpeg（1d 拿掉），換的時候從上一個 key frame 接著解，和現在從硬體換成 FFmpeg 一樣（Chromium 的 `DecoderSelector`）。不選「GPU process 自己換、renderer 不用知道」：GPU process 要另外留著從上一個 key frame 起的封包，player 本來就留著。
+- 建解碼器的訊息多說由誰解：`DecodedBy::Hardware` 或 `Software`（WebCodecs 的 `HardwareAcceleration`）。player 依序試：先硬體，再 VideoToolbox 的軟體，換的時候從上一個 key frame 接著解（Chromium 的 `DecoderSelector`）。不選「GPU process 自己換、renderer 不用知道」：GPU process 要另外留著從上一個 key frame 起的封包，player 本來就留著。
 - 軟體的不經過驅動，所以和硬體的分開算：各有 32 個名額、各自判斷卡住；顯示卡出過錯、`--disable-accelerated-video-decode` 時照樣用，也不對 Browser 說在解影片。
-- 硬體的從 64 × 64 起（RFC 0267 試過 64 × 64 到 1366 × 768，像素都和軟體的一樣），更小的直接用軟體的；交錯的由 GPU process 讀參數時說不行，換成軟體的。軟體的只收 16 × 16 以上：再小的它都說不行（`details.md` 的「VideoToolbox 的軟體解碼器」）。
+- 硬體的從 64 × 64 起（RFC 0267 試過 64 × 64 到 1366 × 768，像素都和軟體的一樣），更小的直接用軟體的；交錯的由 GPU process 讀參數時說不行，換成軟體的。軟體的不限大小。裁切後不滿 16 的，它自己裁會失敗，所以先把參數裡的裁切拿掉，畫的時候由 Viz 裁（`details.md` 的「VideoToolbox 的軟體解碼器」）。
+- 一份檔案有好幾組參數時，照每張畫面自己說的那一組（Chromium 的 `H264Parser`）；換了一組就換一個解碼器。參數讀不懂的說不行。
 - 比上一張還早的畫面，硬體的照舊說不行、換下一個；軟體的丟掉那一張，因為後面沒有別的了。
 
 **Windows 和 Linux**：現在是 FFmpeg 解析、顯示卡解像素（RFC 0265、RFC 0270）。有兩種做法，各自在那一段之前定（「待決定」第 1 條）：FFmpeg 只留解析，或連解析都交給系統（Windows 的 Media Foundation、Linux 使用者裝的 `libavcodec`）。前一種要改的最少，但是專利的疑慮還在，也沒有找到別的瀏覽器為了避開專利而這樣做（`details.md` 的「只留解析有沒有專利的問題」）。
@@ -92,12 +93,12 @@ RFC 0271 的下載檔可以直接用這一種，不用另外做一個開關。
 
 ### 分階段
 
-1. **macOS**：AAC 換成 AudioToolbox（新的 crate `media_platform`），小影片也交給 VideoToolbox，硬體不行時用它的軟體解碼器，`canPlayType()` 照有沒有解碼器回答；macOS 的 `grempreg` 拿掉 H.264 和 AAC。
+1. **macOS**：AAC 換成 AudioToolbox（新的 crate `media_platform`），小影片也交給 VideoToolbox，硬體不行時用它的軟體解碼器，`canPlayType()` 照有沒有解碼器回答；macOS 的 machopo 不再用 FFmpeg 的 H.264。
 2. **Windows**：AAC 換成 Media Foundation，H.264 照「待決定」第 1 條的結果。
 3. **Linux**：AAC 換成 Symphonia，H.264 照「待決定」第 1 條的結果。
-4. **收尾**：`grempreg` 舊的 release 怎麼處理；RFC 0271 接著做。
+4. **收尾**：`grempreg` 一次拿掉三個平台的 H.264 和 AAC，發新的 release；舊的 release 怎麼處理；RFC 0271 接著做。
 
-一個平台做好才拿掉那個平台的，所以中途每個平台都播得了。
+一個平台做好，那個平台的 machopo 就不再用 FFmpeg 的這兩種，所以中途每個平台都播得了，沒有退路時的問題也在那一段就碰得到。FFmpeg 裡的到最後才一次拿掉（「已決定的事項」第 8 條）。
 
 ## 缺點
 
@@ -139,7 +140,7 @@ RFC 0258 當時不選「只用系統的硬體解碼，不要軟體」，理由�
 2. **先做這份，RFC 0271 停在第 1 段等它**。
 3. **先做 macOS；Windows 和 Linux 的 H.264 等試過原型再定**，各自在那一段開始之前（「待決定」第 1 條）。
    - 為什麼：macOS 要用的都試過了。Windows 的 Media Foundation 配 D3D12 讓影片引擎當掉過，Linux 系統的 FFmpeg 每個發行版不同，值不值得要真的試過才知道。
-   - 代價：Windows 和 Linux 的 `grempreg` 到做完那一段為止都還有完整的 H.264 和 AAC；RFC 0271 要等到三段都做完。
+   - 代價：RFC 0271 要等到三段都做完。
    - 同一天早先選的是「Linux 上顯示卡解不了 H.264 時先說播不了，Vulkan 解碼之後另外開一份 RFC」。改掉的理由：那是照 FFmpeg 只留解析想的，後來查到只留解析也有專利的疑慮；而且那樣的話，同一台 Fedora 上 Firefox 播得了、machopo 播不了。
 
 4. **系統的解碼器在 renderer 裡解 AAC，進 sandbox 之前先準備好**，三個平台同一種做法：macOS 先載入系統的解碼器（下面）；Windows 先載入 Media Foundation 並開一次；Linux 選了系統的 FFmpeg 的話就先載入它，Symphonia 不用準備。
@@ -172,6 +173,16 @@ RFC 0258 當時不選「只用系統的硬體解碼，不要軟體」，理由�
    - 代價：Windows 和 Linux 的 H.264 如果要看顯示卡會不會，renderer 自己不知道，那時要加下一條的做法。回答的地方只有一個，加的時候是多一個來源。
    - 不選 GPU process 直接告訴 renderer（Chromium 的 HEVC）：三個平台都能用，但是 macOS 上只會傳一個不變的答案，網頁太早問時還要停下來等；Linux 如果用系統的 `libavcodec`，解碼器在 renderer 裡，根本不用問。「待決定」第 1 條定了才知道要不要。
    - 不選經過 Browser 轉送（這份原本寫的，也是 Firefox 的做法）：後來開的 renderer 不用等，但是多轉一手，第一個還是可能要等。
+
+8. **`grempreg` 等三個平台都換好，再一次拿掉 H.264 和 AAC**（2026-12-27；原本是一個平台做好就拿掉那個平台的）：
+   - 為什麼：只要重編、發一次 release；拿 FFmpeg 解的當標準答案的測試，也只要改一次。
+   - 每個平台做完時，machopo 在那個平台上就不再用 FFmpeg 的，和拿掉了一樣，所以該碰到的問題不會拖到最後。測試還是可以用它來比。
+   - 代價：公開放著的 macOS 那一份會多帶一陣子，Windows 和 Linux 的本來就要；「執行檔裡真的沒有」要到最後才能查。RFC 0271 的下載檔本來就要等三段都做完，所以不會提早發出去。
+   - 不選現在就全部拿掉：Windows 和 Linux 還沒有替代的，X 和大部分的 MP4 會播不了。
+
+9. **播到一半 GPU process 沒了，等新的來，從上一個 key frame 接著解**（2026-12-27）：一張都沒解出來就又沒了，連著 2 次之後才是 `MediaError`；解出一張就重新算。退回 Browser 的 process 之後不會再有解碼器，直接是 `MediaError`（第 7 條）。
+   - 為什麼：GPU process 本來就會重新開，使用者只看到畫面停一下。Firefox 這樣做，上限也是 2 次（`details.md` 的「GPU process 當掉時，播到一半的影片」）。
+   - 不選直接報錯（Chromium）：少寫重試的部分，但是影片會停掉，要重新整理或等網站自己重試；而且剛開網頁、通道還沒接上時一樣要等，省不了多少。
 
 ## 待決定
 

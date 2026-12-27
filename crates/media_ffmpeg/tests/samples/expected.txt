@@ -14,3 +14,4 @@ h264_large 24 b16aa09c4019b26c
 h264_full_range 12 accc49d19e3a113d
 vp9_hidden 24 222d3389a24218eb
 vp9_full_range 12 184387b5260fcb58
+h264_narrow 6 05df2fdb86160e53

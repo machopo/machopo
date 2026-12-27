@@ -267,6 +267,13 @@ fn page() -> (Page, Shared) {
     let host = Shared::default();
     host.borrow_mut().room = 2;
     page.engine.set_load_sink(Box::new(Sink(host.clone())));
+    // As its host has them, whatever this process has.
+    let both = dom::MediaDecoders {
+        aac: true,
+        h264: true,
+    };
+    let dom = page.engine.dom_mut();
+    dom.set_media_decoders(Box::new(move || both));
     page.exec(
         "var log = [];
          function watch(target, name, types) {

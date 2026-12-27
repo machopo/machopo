@@ -237,14 +237,9 @@ mod tests {
 
     use super::*;
     use crate::render_thread::media_player::tests::Main;
-    use crate::video_output::tests::Images;
+    use crate::video_output::tests::{Images, file};
 
-    const TYPE: (&str, &str) = ("video/mp4", "avc1.64000c, mp4a.40.2");
-
-    /// Two seconds of sound and pictures, in pieces.
-    fn file() -> Vec<u8> {
-        std::fs::read("../media/tests/data/pictures-fragments.mp4").unwrap()
-    }
+    const TYPE: (&str, &str) = ("video/webm", "vp09.00.10.08, opus");
 
     /// It begins, as the main thread gets to it.
     fn begin(main: &Main, page: &PagePlayer) {
@@ -294,13 +289,14 @@ mod tests {
                 begin(&main, &page);
                 give(&mut *buffer, first);
             }
-            assert_eq!(source.duration(), f64::INFINITY, "the file doesn't say");
+            let says = source.duration();
+            assert!((2.0..2.1).contains(&says), "{says}");
             assert!(source.set_duration(9.0));
             handle.play();
             let told = main.until(&ready(MediaReadyState::EnoughData));
             let metadata = MediaPlayerEvent::Metadata {
                 duration: 9.0,
-                video: Some(Size::new(178, 146)),
+                video: Some(Size::new(177, 145)),
                 has_sound: true,
             };
             assert_eq!(told.first(), Some(&metadata));
@@ -454,7 +450,7 @@ mod tests {
         let (handle, page) = main.page_player(1, true);
         begin(&main, &page);
         let source = handle.source().unwrap();
-        let mut buffer = source.add_buffer(TYPE.0, TYPE.1).unwrap();
+        let mut buffer = source.add_buffer("audio/mp4", "mp4a.40.2").unwrap();
         buffer.push(b"\0\0\0\x01what".to_vec());
         assert_eq!(buffer.parse(), ParseStatus::Failed);
         buffer.reset();

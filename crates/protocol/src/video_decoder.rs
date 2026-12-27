@@ -53,10 +53,6 @@ const MIN_SIZE: Size = Size::new(128, 360);
 /// smaller one was tried on the hardware.
 const MIN_SIZE_OF_THE_SYSTEMS: Size = Size::new(64, 64);
 
-/// The smallest that the system's software decodes: macOS's fails with any whose
-/// pictures are cropped to less than a block.
-const MIN_SIZE_OF_THE_SOFTWARES: Size = Size::new(16, 16);
-
 /// Whether pictures of `size` are for a GPU to decode: as large as they have
 /// to be, and no larger than Viz draws.
 pub fn is_for_gpu(size: Size) -> bool {
@@ -107,7 +103,8 @@ impl DecodedBy {
                 is_between(MIN_SIZE_OF_THE_SYSTEMS, size)
             }
             Self::Hardware => is_for_gpu(size),
-            Self::Software => is_between(MIN_SIZE_OF_THE_SOFTWARES, size),
+            // Nothing else decodes those that are for it.
+            Self::Software => is_video_size(size),
         }
     }
 }
@@ -291,10 +288,11 @@ mod tests {
             assert_eq!(Hardware.is_for(Vp9, size), of_others, "{size:?}");
         }
         for ((width, height), is_drawn) in [
+            ((1, 1), true),
             ((16, 16), true),
             ((4096, 2304), true),
-            ((15, 64), false),
-            ((64, 15), false),
+            ((0, 64), false),
+            ((64, 0), false),
             ((4096, 2305), false),
         ] {
             let size = Size::new(width, height);

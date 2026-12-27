@@ -807,6 +807,10 @@ fn a_muted_video_plays_as_its_observer_sees_it() {
 #[test]
 fn can_play_type() {
     let mut page = media_page();
+    with_decoders(&page).set(dom::MediaDecoders {
+        aac: true,
+        h264: true,
+    });
     let audio = page.audio.clone();
     for (of_type, answer) in [
         ("audio/mpeg", "probably"),

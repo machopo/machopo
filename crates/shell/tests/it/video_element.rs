@@ -19,7 +19,8 @@ fn render(test: &str, body: &str) -> Frame {
 }
 
 /// Where the page is. The file is beside it as `turned.mp4`, and as `unknown.mp4` with
-/// pictures that nobody has heard of.
+/// pictures that nobody has heard of. There is no GPU process, so it is of a codec that a
+/// renderer decodes by itself on every system.
 fn page(test: &str, body: &str) -> String {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("shell-video-element")
@@ -28,7 +29,7 @@ fn page(test: &str, body: &str) -> String {
     let video = Path::new(env!("CARGO_MANIFEST_DIR")).join(TURNED);
     let mut video = std::fs::read(video).unwrap();
     std::fs::write(dir.join("turned.mp4"), &video).unwrap();
-    let kind = video.windows(4).rposition(|at| at == b"avc1").unwrap();
+    let kind = video.windows(4).rposition(|at| at == b"vp09").unwrap();
     video[kind] = b'x';
     std::fs::write(dir.join("unknown.mp4"), &video).unwrap();
     let page = dir.join("index.html");
@@ -266,19 +267,19 @@ fn a_videos_controls_are_over_its_picture() {
 /// Nothing else has the page make a frame: the video isn't even in it.
 #[test]
 fn script_is_told_of_the_pictures_of_a_video() {
-    let video = Path::new(env!("CARGO_MANIFEST_DIR")).join("../media/tests/data/pictures.mp4");
+    let video = Path::new(env!("CARGO_MANIFEST_DIR")).join("../media/tests/data/pictures.webm");
     let video = std::fs::read(video).unwrap();
     let page = page(
         "callbacks",
         &format!(
-            "<canvas width=178 height=146></canvas>
+            "<canvas width=177 height=145></canvas>
              <script>
                const canvas = document.querySelector('canvas');
                const context = canvas.getContext('2d', {{ willReadFrequently: true }});
                const video = document.createElement('video');
                const pixels = () => {{
                  context.drawImage(video, 0, 0);
-                 return context.getImageData(0, 0, 178, 146).data.join();
+                 return context.getImageData(0, 0, 177, 145).data.join();
                }};
                const told = [];
                let same = true;
@@ -300,7 +301,7 @@ fn script_is_told_of_the_pictures_of_a_video() {
                    same,
                    told.length > 2 && told.length < 49,
                    names.filter(rises).length,
-                   told.every(one => one.width === 178 && one.height === 146),
+                   told.every(one => one.width === 177 && one.height === 145),
                    told.some(one => one.now < one.expectedDisplayTime),
                  ].join());
                }};
@@ -320,7 +321,7 @@ fn script_is_told_of_the_pictures_of_a_video() {
 /// There are more of them than the screen has frames, and Viz says which it has shown.
 #[test]
 fn how_many_pictures_nobody_has_seen() {
-    let video = Path::new(env!("CARGO_MANIFEST_DIR")).join("../media/tests/data/pictures.mp4");
+    let video = Path::new(env!("CARGO_MANIFEST_DIR")).join("../media/tests/data/pictures.webm");
     let video = net::file_url(&video.canonicalize().unwrap()).unwrap();
     let page = page(
         "quality",

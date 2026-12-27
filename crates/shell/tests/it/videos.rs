@@ -30,7 +30,7 @@ use protocol::viz::{
     FrameSinkId, LocalSurfaceId, Mailbox, SharedImageLimits, VizHostMsg, VizInit, VizMsg,
     YuvColorSpace, YuvMatrix, YuvRange, chroma_size,
 };
-use renderer::video_decoder::{GpuPicture, GpuVideoDecoder, Lost, Received, Sent};
+use renderer::video_decoder::{GpuPicture, GpuVideoDecoder, Over, Received, Sent};
 use viz::test_decoder::{PictureTextures, SoftwareDecoders, TexturePool, Track, grays, nth_gray};
 use viz::{
     AggregatedFrame, CantDecode, Decoded, DecodingDevice, DirectRenderer, GpuSharedImages,
@@ -405,7 +405,7 @@ impl GpuVideo {
     }
 
     /// The next picture, once there is one.
-    fn next(&mut self) -> Result<GpuPicture, Lost> {
+    fn next(&mut self) -> Result<GpuPicture, Over> {
         loop {
             if let Received::Picture(picture) = self.decoder.receive()? {
                 return Ok(picture);

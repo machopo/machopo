@@ -93,6 +93,12 @@ fn h264_is_cropped_to_the_pixel() {
     );
 }
 
+#[test]
+fn h264_may_be_cropped_to_less_than_a_block() {
+    let clip = clip!("h264_narrow");
+    check_pictures("h264_narrow", VideoCodec::H264, &clip, (6, 130));
+}
+
 /// What a GPU's decoder is held against is itself right.
 #[test]
 fn h264_in_slices_with_pictures_from_others_is_as_ffmpeg_decodes_it() {

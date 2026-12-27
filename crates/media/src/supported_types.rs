@@ -24,10 +24,9 @@ impl Decoders {
         let aac = media_platform::load();
         #[cfg(not(target_os = "macos"))]
         let aac = media_ffmpeg::AudioCodec::Aac.has_decoder();
-        Self {
-            aac,
-            h264: media_ffmpeg::VideoCodec::H264.has_decoder(),
-        }
+        // The system's are in the GPU process, and FFmpeg's isn't used beside them.
+        let h264 = !cfg!(target_os = "macos") && media_ffmpeg::VideoCodec::H264.has_decoder();
+        Self { aac, h264 }
     }
 
     pub(crate) fn can_decode_sound(self, codec: AudioCodec) -> bool {

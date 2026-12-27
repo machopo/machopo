@@ -33,7 +33,9 @@ fn it_decodes_small_pictures_and_those_of_fields() {
     let small = small!("h264", 178, 146);
     let cropped = small!("h264_cropped", 92, 58);
     let interlaced = small!("h264_interlaced", 96, 64);
-    let tracks = [(&small, 0), (&cropped, 0), (&interlaced, 0)];
+    // Less than a block across, which the system doesn't crop to by itself.
+    let narrow = small!("h264_narrow", 6, 130);
+    let tracks = [(&small, 0), (&cropped, 0), (&interlaced, 0), (&narrow, 0)];
     decode_the_same(BY, &tracks);
 }
 
@@ -42,6 +44,9 @@ fn a_stream_goes_on_as_another() {
     let _gpu = gpu();
     let tracks = [moving(), grays(), full_range(), moving()];
     goes_on(BY, &tracks);
+    // The packets say how it is cropped, too.
+    let narrow = || small!("h264_narrow", 6, 130);
+    goes_on(BY, &[small!("h264_cropped", 92, 58), narrow(), narrow()]);
 }
 
 #[test]

@@ -35,6 +35,8 @@ H264, VP9, AAC = 0, 1, 2
 VIDEOS = {
     # 96 by 64, of which 92 by 58 are shown.
     "h264_cropped": (H264, MOVING, "96x64", 4, "yuv420p", [*X264, "crop-rect=2,4,2,2"]),
+    # 16 by 144, of which 6 by 130 are shown: less than a block across.
+    "h264_narrow": (H264, MOVING, "6x130", 6, "yuv420p", [*X264, "bframes=2:b-adapt=0"]),
     "h264_colors": (H264, MOVING, "64x64", 2, "yuv420p", [*X264, "fullrange=on:colorprim=bt2020:transfer=iec61966-2-1:colormatrix=bt709"]),
     "h264_interlaced": (H264, MOVING, "96x64", 6, "yuv420p", [*X264, "tff=1:cabac=0:bframes=1:slices=2"]),
     "h264_10bit": (H264, MOVING, "64x64", 2, "yuv420p10le", [*X264, "bframes=0"]),

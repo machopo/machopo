@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 use gfx::Size;
 use ipc::TimeTicks;
 use media::{
-    AudioEvent, ChunkDemuxer, DataSource, Error, Jumps, MediaThreads, Player, PlayerEvent, Preload,
-    ReadError, Ready, Received, Rendered, Sent, Tracks, VideoConfig, VideoDecoder,
-    VideoDecoderError, VideoDecoderFactory, VideoInfo, VideoPacket, VideoPixels, VideoRotation,
-    Wake,
+    AudioEvent, ChunkDemuxer, DataSource, Error, Jumps, MediaThreads, NoDecoder, Player,
+    PlayerEvent, Preload, ReadError, Ready, Received, Rendered, Sent, Tracks, VideoConfig,
+    VideoDecoder, VideoDecoderError, VideoDecoderFactory, VideoInfo, VideoPacket, VideoPixels,
+    VideoRotation, Wake,
 };
 use protocol::audio::StopReason;
 
@@ -27,7 +27,7 @@ use crate::player::{Kept, at_rest, far_off, player_of, playing, stopped};
 use crate::player_seek::until_sought;
 use crate::screen::{Screen, Shown};
 use crate::speaker::{Call, Sinks, Slow, Speaker, Told, client};
-use crate::video_decoder::{Seen, content, expected, expected_of_vp9, pictures};
+use crate::video_decoder::{Ffmpegs, Seen, content, expected, expected_of_vp9, pictures};
 
 /// How long a picture of a [`Movie`] is seen, and how many frames of its sound that
 /// is.
@@ -57,6 +57,7 @@ pub(crate) struct Parts {
     pub(crate) source: Arc<dyn DataSource>,
     /// What it tries, in this order.
     pub(crate) decoders: Vec<Arc<dyn VideoDecoderFactory>>,
+    pub(crate) own: Arc<dyn VideoDecoderFactory>,
     pub(crate) preload: Preload,
     pub(crate) threads: MediaThreads,
     pub(crate) screen: Arc<Screen>,
@@ -67,6 +68,7 @@ impl Parts {
         Self {
             source: Slow::whole(bytes),
             decoders: decoders.into_iter().collect(),
+            own: Arc::new(Ffmpegs),
             preload: Preload::Auto,
             threads: MediaThreads::new(4),
             screen: Screen::new(),
@@ -93,7 +95,7 @@ impl Parts {
         speaker.has_both.store(of_page, Ordering::Relaxed);
         let (client, told) = client();
         let sinks = Arc::new(Sinks(speaker.clone()));
-        let video = Some(self.screen.output(self.decoders));
+        let video = Some(self.screen.output(self.decoders, self.own));
         let (threads, preload) = (&self.threads, self.preload);
         let player = match chunks {
             None => Player::new(self.source, sinks, video, threads, preload, client),
@@ -1650,8 +1652,12 @@ impl Gate {
 }
 
 impl VideoDecoderFactory for Gateds {
-    fn create(&self, config: &VideoConfig, wake: Wake) -> Option<Box<dyn VideoDecoder>> {
-        Some(Box::new(Gated {
+    fn can_decode(&self, config: &VideoConfig) -> bool {
+        self.1.can_decode(config)
+    }
+
+    fn create(&self, config: &VideoConfig, wake: Wake) -> Result<Box<dyn VideoDecoder>, NoDecoder> {
+        Ok(Box::new(Gated {
             gate: self.0.clone(),
             decoder: self.1.create(config, wake)?,
         }))
@@ -1886,7 +1892,8 @@ impl Device {
     }
 }
 
-/// Whatever is done to it, and at which moment, it shows what it is to in the end.
+/// Whatever is done to it, and at which moment, it shows what it is to in the end. Every
+/// other time, nobody else decodes it when its decoder goes, but another comes.
 #[test]
 fn it_comes_through_anything() {
     let [decoded, sent] = expected(&pictures().1);
@@ -1897,6 +1904,12 @@ fn it_comes_through_anything() {
         let mut parts = Parts::of(Vec::new(), decoders);
         let (source, file) = kept(data("pictures.mp4"));
         parts.source = source;
+        let waits = seed % 2 == 1;
+        if waits {
+            parts.own = crate::player_video::hardware(Kind::Missing);
+        }
+        // More may be too often.
+        let (mut goes, mut is_away) = (2, false);
         let cinema = parts.plays(Vec::new(), RATE);
         let (player, speaker) = (&cinema.player, &cinema.speaker);
         let mut device = Device::default();
@@ -1910,7 +1923,15 @@ fn it_comes_through_anything() {
                 6 => player.set_loop(false),
                 7 => player.set_playback_rate(random.below(40) as f64 / 10.0 + 0.1, true),
                 8 if cinema.screen.is_open() => cinema.screen.lose(),
-                9 if random.below(8) == 0 => hardware.lose(),
+                9 if waits && is_away => {
+                    hardware.comes();
+                    is_away = false;
+                }
+                9 if waits && goes > 0 => {
+                    hardware.goes();
+                    (goes, is_away) = (goes - 1, true);
+                }
+                9 if !waits && random.below(8) == 0 => hardware.lose(),
                 10 if device.is_open => speaker.tell(AudioEvent::NoRoom),
                 11 if device.is_open => speaker.tell(AudioEvent::Room),
                 12 => std::thread::sleep(Duration::from_micros(random.below(3_000) as u64)),
@@ -1918,6 +1939,9 @@ fn it_comes_through_anything() {
             }
         }
 
+        if is_away {
+            hardware.comes();
+        }
         // It is sent to one of them.
         cinema.told.until_known();
         player.pause();

@@ -5,14 +5,14 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use gfx::Size;
 use media::{
-    DecodedInfo, PictureOnGpu, Received, Sent, VideoConfig, VideoDecoder, VideoDecoderError,
-    VideoDecoderFactory, VideoFrame, VideoPacket, VideoPixels, Wake,
+    DecodedInfo, Error, NoDecoder, PictureOnGpu, Received, Sent, VideoConfig, VideoDecoder,
+    VideoDecoderError, VideoDecoderFactory, VideoFrame, VideoPacket, VideoPixels, Wake,
 };
 
 /// How many packets are on their way to one at the most.
@@ -30,6 +30,16 @@ pub(crate) struct Hardware {
     changed: Condvar,
     /// How many there were at once.
     most: AtomicUsize,
+    process: Mutex<Process>,
+}
+
+/// The process that they are in.
+enum Process {
+    Runs,
+    /// There may be another, for which these wait.
+    IsAway(Vec<Weak<dyn Fn() + Send + Sync>>),
+    /// There is no other.
+    IsOver,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,7 +79,8 @@ struct State {
     /// How often it was reset.
     resets: usize,
     is_finished: bool,
-    is_lost: bool,
+    /// Why it does no more.
+    over: Option<VideoDecoderError>,
     is_closed: bool,
 }
 
@@ -110,7 +121,7 @@ impl State {
         let has_room = self.held + self.done.len() < HELD;
         let has_some = self.packets.front().is_some_and(|_| self.may != Some(0))
             || self.packets.is_empty() && self.is_finished && !self.kept_back.is_empty();
-        has_room && has_some && !self.is_lost
+        has_room && has_some && self.over.is_none()
     }
 
     fn step(&mut self) {
@@ -142,6 +153,61 @@ impl Hardware {
             made: Mutex::default(),
             changed: Condvar::new(),
             most: AtomicUsize::new(0),
+            process: Mutex::new(Process::Runs),
+        }
+    }
+
+    /// The process that they are in goes, or isn't there yet, and another may come.
+    pub(crate) fn goes(&self) {
+        *self.process.lock().unwrap() = Process::IsAway(Vec::new());
+        self.each(|state| {
+            state.over.get_or_insert(VideoDecoderError::Gone);
+        });
+    }
+
+    /// It goes, and another is there before anybody asks.
+    pub(crate) fn is_replaced(&self) {
+        self.each(|state| {
+            state.over.get_or_insert(VideoDecoderError::Gone);
+        });
+    }
+
+    /// Another comes.
+    pub(crate) fn comes(&self) {
+        self.becomes(Process::Runs);
+    }
+
+    /// No other comes any more.
+    pub(crate) fn never_comes(&self) {
+        self.becomes(Process::IsOver);
+    }
+
+    fn becomes(&self, process: Process) {
+        let before = std::mem::replace(&mut *self.process.lock().unwrap(), process);
+        let Process::IsAway(waiting) = before else {
+            panic!("nobody waits for one");
+        };
+        for wake in waiting.iter().filter_map(Weak::upgrade) {
+            wake();
+        }
+    }
+
+    /// How many times a decoder was asked for since the process went.
+    pub(crate) fn asked_meanwhile(&self) -> usize {
+        match &*self.process.lock().unwrap() {
+            Process::IsAway(waiting) => waiting.len(),
+            Process::Runs | Process::IsOver => panic!("it has not gone"),
+        }
+    }
+
+    /// Waits until someone waits for another process.
+    pub(crate) fn until_waited_for(&self) {
+        let is_waited_for = || match &*self.process.lock().unwrap() {
+            Process::IsAway(waiting) => waiting.iter().any(|wake| wake.strong_count() > 0),
+            Process::Runs | Process::IsOver => panic!("nobody has to"),
+        };
+        while !is_waited_for() {
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -212,7 +278,7 @@ impl Hardware {
 
     /// All of them are gone.
     pub(crate) fn lose(&self) {
-        self.each(|state| state.is_lost = true);
+        self.each(|state| state.over = Some(VideoDecoderError::Lost));
     }
 
     /// How many pictures of all of them others have.
@@ -264,14 +330,27 @@ impl Hardware {
 }
 
 impl VideoDecoderFactory for Hardware {
-    fn create(&self, config: &VideoConfig, wake: Wake) -> Option<Box<dyn VideoDecoder>> {
+    fn can_decode(&self, _: &VideoConfig) -> bool {
+        let is_over = matches!(*self.process.lock().unwrap(), Process::IsOver);
+        matches!(self.kind, Kind::Works | Kind::Waits) && !is_over
+    }
+
+    fn create(&self, config: &VideoConfig, wake: Wake) -> Result<Box<dyn VideoDecoder>, NoDecoder> {
         if self.kind == Kind::Missing {
-            return None;
+            return Err(NoDecoder::Never(Error::NotSupported));
+        }
+        match &mut *self.process.lock().unwrap() {
+            Process::Runs => {}
+            Process::IsAway(waiting) => {
+                waiting.push(Arc::downgrade(&wake));
+                return Err(NoDecoder::Yet);
+            }
+            Process::IsOver => return Err(NoDecoder::Never(Error::NotSupported)),
         }
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 may: (self.kind == Kind::Waits).then_some(0),
-                is_lost: self.kind == Kind::Broken,
+                over: (self.kind == Kind::Broken).then_some(VideoDecoderError::Lost),
                 ..State::default()
             }),
             changed: Condvar::new(),
@@ -283,7 +362,7 @@ impl VideoDecoderFactory for Hardware {
         self.changed.notify_all();
         let its = shared.clone();
         let thread = Some(std::thread::spawn(move || its.work()));
-        Some(Box::new(Decoder { shared, thread }))
+        Ok(Box::new(Decoder { shared, thread }))
     }
 }
 
@@ -296,8 +375,8 @@ impl VideoDecoder for Decoder {
     fn send(&mut self, packet: &VideoPacket) -> Result<Sent, VideoDecoderError> {
         let mut state = self.shared.lock();
         assert!(!state.is_finished, "a packet after the last");
-        if state.is_lost {
-            return Err(VideoDecoderError::Lost);
+        if let Some(over) = state.over {
+            return Err(over);
         }
         if state.packets.len() == ON_THE_WAY {
             return Ok(Sent::Full);
@@ -309,8 +388,8 @@ impl VideoDecoder for Decoder {
 
     fn receive(&mut self) -> Result<Received, VideoDecoderError> {
         let mut state = self.shared.lock();
-        if state.is_lost {
-            return Err(VideoDecoderError::Lost);
+        if let Some(over) = state.over {
+            return Err(over);
         }
         if let Some((time, data)) = state.done.pop_front() {
             state.held += 1;

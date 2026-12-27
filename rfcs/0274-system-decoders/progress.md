@@ -11,10 +11,10 @@
 | 1a macOS 的 AAC：`media_platform`，接進 `media` 和 renderer 的 sandbox | ✅ | 2026-12-27 |
 | 1b macOS 的 H.264：小影片也交給 VideoToolbox，硬體不行時用它的軟體解碼器 | ✅ | 2026-12-27 |
 | 1c `canPlayType()` 照有沒有解碼器回答 | ✅ | 2026-12-27 |
-| 1d macOS 的 `grempreg` 拿掉 H.264 和 AAC | | |
+| 1d macOS 的 machopo 不再用 FFmpeg 的 H.264 | ✅ | 2026-12-27 |
 | 2 Windows | | |
 | 3 Linux | | |
-| 4 收尾 | | |
+| 4 收尾：`grempreg` 一次拿掉三個平台的 H.264 和 AAC | | |
 
 ## 驗收
 
@@ -34,6 +34,11 @@
 | | player 照順序試，換的時候一張不少 | `cargo test -p media --test it whoever_is_next` |
 | | 網頁上看到的和 renderer 自己解的一樣，GPU process 沒了之後接著播 | `cargo test -p browser --test it video_element` |
 | | 在 GPU process 的 sandbox 裡解得了 | `cargo test -p shell --test it the_systems_software_decodes_a_video` |
+| | 裁切後不滿 16 的；一份檔案有好幾組參數時，每張照自己說的那一組 | `cargo test -p viz --lib by_the_systems_software`、`h264_stream`，`cargo test -p media_base h264` |
+| macOS 的 H.264，GPU process 沒了 | player 等新的、從上一個 key frame 接著解、一張不少；聲音照放；連著第 3 次是錯誤，解出一張就重新算；不會再有時馬上是錯誤；自己解得了的不等 | `cargo test -p media --test it player_waits` |
+| | 隨便什麼時候沒了、又來了，同時在拖曳、暫停，最後的畫面都對 | `cargo test -p media --test it comes_through` |
+| | renderer 這一側：新的通道接上時叫醒等的人，沒有人會來時也是；剛死、還沒聽說的那一個不算 | `cargo test -p renderer --lib video_decoder` |
+| | 整條路：GPU process 沒了、換新的，網頁上接著播；每次都弄掉它的影片、沒有新的會來，都是 `MediaError` | `cargo test -p browser --test it gpu_process` |
 | macOS 的 H.264，用硬體 | 64 × 64 起的，和以前收的，都和 FFmpeg 解的一樣 | 手動，要顯示卡：`docs/testing.md` 的「測試的種類」裡顯示卡的解碼器那一列 |
 | 網頁問播不播得了 | 22 種寫法，各在三種情形（都有、沒有 AAC、沒有 H.264）下的回答 | `cargo test -p media --lib mime` |
 | | `canPlayType()`、`<source type>`、`isTypeSupported()`、`addSourceBuffer()`、`changeType()` 都照 host 說的，每次重新問 | `cargo test -p dom_api --test it decoders` |
@@ -159,11 +164,55 @@
 - 沒有 AAC 解碼器的 macOS（系統的載入失敗）：真的 `machopo` 裡做不出來，只有各段自己的測試。
 - Linux 和 Windows 上沒有編過。
 
-### 留給 1d 的
+### 1d：macOS 不再用 FFmpeg 的 H.264
 
-拿掉 renderer 裡的 FFmpeg 之後才會碰到的，現在都由它接手：
+2026-12-27，macOS 26、M4。
 
-- GPU process 沒了、新的還沒來時，兩種都建不起來：要等新的來了再試，而且不能一直重試。
-- Viz 退回 Browser 的 process 時，那裡沒有任何解碼器。
-- 播不了的：裁切後任一邊小於 16 的（試試拿掉參數裡的裁切再交給系統）；一份檔案有幾組不同的參數，或參數讀不懂；兩種加起來超過 64 部。
-- `media` 等 crate 在 Mac 上的 H.264 測試，要改用 VideoToolbox 的軟體解碼器。
+**測試**（最後的程式）
+
+| 跑了什麼 | 結果 |
+| --- | --- |
+| `cargo test --workspace` | 10,609 個通過；失敗的 21 個是測試自己的問題（下面），改好之後重跑那幾個 crate（`dom_api`、`dom_js`、`renderer`、`viz`、`browser`）都過 |
+| `cargo test -p media --test it player_waits`，同時 10 份、重複 5 次 | 都過 |
+| `python3 scripts/test.py wpt html/semantics/embedded-content/media-elements media-source` | 1,411 項都和預期一樣，其中 1 項標成偶爾失敗（下面） |
+| `python3 scripts/test.py reftest video/v1-pictures` | 8 項都過 |
+| `python3 scripts/test.py players` | 21 個都過 |
+| `ASAN_OPTIONS=symbolize=0 python3 scripts/test.py browser fuzz --minutes 1 --side-by-side` | 五個都沒有失敗，各跑 2 萬到 14 萬次 |
+| `cargo clippy --workspace --all-targets`、`cargo fmt --check`、`sanity.py` 的八項 | 都過 |
+
+**在顯示卡上跑的**（手動，一次一個；沒有跑 32 部同時解）
+
+| 跑了什麼 | 結果 |
+| --- | --- |
+| `viz` 的 `by_the_gpu`（4 個）和 `video_toolbox_video_decoder`（3 個） | 都過，和 FFmpeg 解的逐 byte 相同 |
+| `shell` 的 `a_video_looks_the_same_whatever_decodes_it` | 過 |
+| `python3 scripts/test.py players --gpu-decode` | 21 個都過，影片都是顯示卡解的 |
+
+**mutation test**：62 條。第一次 11 條沒抓到，補了測試之後剩 1 條，是等價的。
+
+| 在哪裡 | 幾條 | 沒抓到的 |
+| --- | --- | --- |
+| `viz` 的 `h264_stream`、`media_base` 的 `h264`、`protocol`：哪一組參數、拿掉裁切、誰收多大的 | 31 | 1 條：兩組參數大小一樣、號碼不同時也要換解碼器 |
+| `media`：player 等、換、放棄 | 14 | 2 條：自己解得了時還去試新的 process；等的時候一直重問（畫面都對，只是白用 CPU，改成數問了幾次） |
+| `renderer`：等通道、錯誤是哪一種、對 player 說什麼 | 14 | 6 條：剛要等時通道就來了；太大的訊息不是 process 沒了；先發生的那個原因才算；說給 player 的是哪一種；硬體的不說一定行；大小超過時不說行 |
+| 接線：新的通道接上、不會再有時叫醒；macOS 不用 FFmpeg 的 | 3 | 2 條叫醒的：換 GPU process 時，每部影片（不在頁面上的也是）都要重新送畫面，順便就再試了一次，從網頁看不出來。新的通道接上那一條改在 `gpu_to_renderer_fuzz.rs` 直接看，抓得到；不會再有那一條一定跟著同樣的事，是等價的（`docs/test-gaps.md`） |
+
+**找到的問題**
+
+- **剛死的 GPU process 會被當成好幾次**：renderer 的 IO thread 還沒聽說它沒了時，馬上再建一個解碼器，又送到同一條斷掉的通道，三次一下子就用完。現在送不出去的那條通道不再試，等下一條。是寫 `a_video_goes_on_with_the_next_gpu_process` 時想到的。
+- **裁切後不滿 16 的，系統不是不會解，是不會裁**：拿掉參數裡的裁切就好，原本打算寫成限制。
+- **一份檔案有好幾組參數時**，原本只要不一樣就說不行（之前後面有 FFmpeg）。現在照每張畫面指的那一組。
+- `dom_api` 和 `dom_js` 的測試（`canPlayType()`、`MediaSource`，21 個）只問這個 process 有哪些解碼器，macOS 上就失敗了：改成由測試的 host 說兩種都有，和真的瀏覽器一樣。跑整個 workspace 才看到，因為程式沒有改到這兩個 crate。
+- **影片比以前晚約 55 ms 開始**：同一支 6.5 秒的小影片，能播的時間從約 13 ms 變成約 67 ms，多半是系統建一個解碼器的時間（`details.md`）。所以 WPT 的 `mediasource-getvideoplaybackquality.html` 偶爾失敗（22 次有 2 次，之前的執行檔 15 次都過）：播完的時刻剛好碰上每 250 ms 一次的 `timeupdate`，兩次事件在同一個 0.1 ms。行為照規格，標成已知偶爾失敗。
+- 兩個新的測試寫錯：以為一開始播聲音就會馬上出來（畫面還沒好時聲音會等）、以為暫停時一定還要再解（夠了就不解）。機器忙的時候才卡住，改成等得到的條件，同時跑 10 份、重複 5 次都過。
+- 編到一半停掉 `rustc`，會弄壞增量編譯的暫存，之後連結時少符號：刪掉那一份暫存重編就好，不是程式的錯。
+
+**測試影片換掉的**：在自己的 process 裡解的測試改用 VP9 的檔案（每一點都和原來的一樣），H.264 的留給有 GPU process 的測試。
+
+**沒有試的**
+
+- Linux 和 Windows 上沒有編過；改到的 `media`、`renderer`、`viz` 三個平台都用。
+- GPU process 當掉後畫面停多久：沒有好好量。測試裡新的通道約 2 ms 就來，但是那裡的 GPU process 很小。
+- 真的有好幾組參數的影片檔：手邊沒有，用自己組的參數試的。
+
+**限制**：沒有 GPU process 就播不了、同時最多 64 部、參數寫壞的播不了，寫在 `docs/limitations.md`。
