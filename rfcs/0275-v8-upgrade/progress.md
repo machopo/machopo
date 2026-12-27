@@ -10,7 +10,7 @@
 | 2. machopo 用上它（Linux），第一次量 Speedometer | ✅ | 2026-12-27 |
 | 3. 三個平台都編得過（fork 的 CI 試編） | ✅ | 2026-12-27 |
 | 4. 每天的 CI 提醒 V8 舊了 | ✅ | 2026-12-27 |
-| 5. 打開 V8 的 sandbox，第二次量 Speedometer；release，Windows 和 macOS 一次測完，merge 回 `main` | Linux 上做完、量完，release 發了，接在新的 `main` 後面；等 Windows 和 macOS | |
+| 5. 打開 V8 的 sandbox，第二次量 Speedometer；release，Windows 和 macOS 一次測完，merge 回 `main` | Linux 上做完、量完，release 發了，接在新的 `main` 後面；Windows 過了（2026-12-28）；等 macOS | |
 
 ## 驗收
 
@@ -31,10 +31,10 @@
 
 | 要跑的 | 為什麼 | Windows 11 | macOS |
 | --- | --- | --- | --- |
-| `cargo test --workspace` | V8 換了版本、開了 sandbox；`renderer_sandbox`、`gpu_sandbox` 和配置器的測試都在裡面 | | |
+| `cargo test --workspace` | V8 換了版本、開了 sandbox；`renderer_sandbox`、`gpu_sandbox` 和配置器的測試都在裡面 | ✅ 2026-12-28：10,723 項過，0 失敗，12 項略過。第一次有一項失敗，和 V8 無關，修好了（「Windows」） | |
 | `V8_FORCE_DEBUG=1 CARGO_TARGET_DIR=<絕對路徑，另一個目錄> cargo test -p bindings -p dom_js` | V8 的 `DCHECK` 只在 debug 的 V8 有 | 沒有 debug 的 V8，不用跑 | |
-| 開視窗用幾個平常的網站 | 三個平台的 V8 是分開編的 | | |
-| `perf` 的 `machopo` 開 `rfcs/0275-v8-upgrade/copies.html`，`main` 的和 `0275` 的各兩次，輪流 | 配置器向系統拿、還記憶體的方式每個系統不同，Linux 上和 `main` 差不多（下面的「真的頁面」） | | |
+| 開視窗用幾個平常的網站 | 三個平台的 V8 是分開編的 | ✅ 2026-12-28：15 個網站，沒有當掉；和 `main` 比過的畫面一樣（「Windows」） | |
+| `perf` 的 `machopo` 開 `rfcs/0275-v8-upgrade/copies.html`，`main` 的和 `0275` 的各兩次，輪流 | 配置器向系統拿、還記憶體的方式每個系統不同，Linux 上和 `main` 差不多（下面的「真的頁面」） | ✅ 2026-12-28：沒有變慢，4K 的和 30 MB 的 `fetch` 比較快（「Windows」） | |
 
 ## 做過的檢查
 
@@ -184,3 +184,39 @@ fork 的 CI 試編一次（`0a99206`，沒有開 sandbox），不發 release：
 | `fetch` 30 MB | 7.2 | 20 | 8.0 | 20 |
 
 300×150 以下的 `getImageData` 和 1 KB 的 `fetch` 都量不出差別。原本想過讓 `getImageData` 直接寫進 V8 的記憶體，少複製一次；換了配置器之後和 `main` 差不多，不做。
+
+### Windows（2026-12-28）
+
+Windows 11（build 26300，32 條 thread，RX 7900 XTX），下載的 V8。
+
+**`cargo test --workspace`**：第一次 10,721 項過、1 項失敗，修好之後 10,723 項都過。`renderer_sandbox`、`gpu_sandbox` 和配置器的都在第一次就過。
+
+- 失敗的是 `media` 的 `player_video::a_file_may_have_pictures_that_are_broken`，和 V8 無關，每次都失敗：RFC 0274 換了 FFmpeg 之後，這是整套測試第一次在 Windows 上跑。畫面全部是壞的 H.264，Linux 的解碼器說出錯，Media Foundation 什麼都不說，網頁於是以為播得了。
+- 改法：送完了、一張都沒有解出來過，就是檔案壞了。中間壞幾包照舊跳過去。補了 `nothing_but_broken_packets_is_an_error`；mutation test（`mutants-windows.toml`）6 個全部抓到。
+
+**`copies.html`**（毫秒，每次的中位數；`perf`，`main` 是 `c8058b4b`，輪流各兩次）：
+
+| | `main` | `0275` |
+| --- | ---: | ---: |
+| `getImageData` 1920×1080 | 1.3、1.3 | 1.1、1.1 |
+| `new ImageData` 1920×1080 | 0.5、0.5 | 0.4、0.4 |
+| `getImageData` 3840×2160 | 8.5、8.5 | 7.6、6.0 |
+| `new ImageData` 3840×2160 | 5.1、5.1 | 2.9、2.1 |
+| `fetch` 1 MB | 0.6、0.6 | 0.4、0.4 |
+| `fetch` 30 MB | 18.2、18.3 | 10.5、10.7 |
+
+300×150 的和 1 KB 的 `fetch` 都不到 0.1，看不出差別。
+
+**平常的網站**：`perf` 的 `machopo` 開真的視窗，由 CDP 操作，影片由 CPU 解。
+
+- 14 個網站載入之後捲動：維基百科（中、英）、Hacker News、GitHub、rust-lang.org、doc.rust-lang.org、MDN、BBC News、DuckDuckGo、OpenStreetMap、three.js、React、Excalidraw、python.org。
+- 接著和 `main` 做一樣的操作，看視窗的畫面：DuckDuckGo 打字搜尋、上一頁、OpenStreetMap 拖曳和縮放、sql.js（WebAssembly）跑查詢；另外在頁面裡把 200 個 1 MB 的 buffer 交給 `structuredClone`，壓縮再解開，內容都對。
+- 沒有當掉，log 沒有錯誤，關掉時都自己結束，畫面和 `main` 一樣。
+- 碰到、`main` 也一樣、沒有改的：GitHub 點資料夾不會換頁（少了 `performance.clearResourceTimings`，它的 script 丟出 `TypeError`）；GitHub 部分的字是襯線體；Excalidraw 裡拖曳畫不出圖形，沒有查是它還是操作的方式。
+
+**RFC 0274 的「沒有試的」**：
+
+- `test.py media_ffmpeg fuzz --minutes 2`：VP9 約 10.5 萬次、Opus 約 7.1 萬次，都過，留下的輸入用平常的 FFmpeg 再跑也過。Windows 上 FFmpeg 沒有帶 AddressSanitizer，檢查的只有我們這邊。
+- 用顯示卡解碼的兩項（`viz` 的 `by_the_gpu`、`shell` 的 `accelerated_video`）還沒有跑。
+
+clippy、`cargo fmt --check`、八個 `sanity.py` 都過。
