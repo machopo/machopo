@@ -2,16 +2,16 @@
 
 use media_platform::{AacDecoder, AacFormat, AacKind, Error};
 
-use crate::clip::{
-    HIGH_EFFICIENCY, HIGH_EFFICIENCY_V2, LOW_COMPLEXITY, apart, clip, decode, own_packets,
-};
+use crate::clip::{HIGH_EFFICIENCY, HIGH_EFFICIENCY_V2, LOW_COMPLEXITY, clip, next, own_packets};
+#[cfg(target_os = "macos")]
+use crate::clip::{apart, decode};
 
 /// Numbers that look random and are the same each run (xorshift).
-struct Random(u64);
+pub struct Random(pub u64);
 
 impl Random {
     /// Under `end`.
-    fn below(&mut self, end: usize) -> usize {
+    pub fn below(&mut self, end: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -20,7 +20,7 @@ impl Random {
 }
 
 /// A few of its bytes others, or its end cut off or made longer.
-fn broken(packet: &[u8], random: &mut Random) -> Vec<u8> {
+pub fn broken(packet: &[u8], random: &mut Random) -> Vec<u8> {
     let mut packet = packet.to_vec();
     match random.below(8) {
         0 => packet.truncate(random.below(packet.len())),
@@ -78,16 +78,22 @@ fn nothing_comes_of_them_but_sound_or_an_error() {
                     0 => packet.clone(),
                     _ => broken(packet, &mut random),
                 };
-                match decoder.decode(&packet) {
-                    Ok(samples) => {
+                match next(&mut decoder, &packet) {
+                    None => {}
+                    Some(Ok(samples)) => {
                         sounds += 1;
                         let len = format.frames() * format.channels().unwrap();
                         assert_eq!(samples.len(), len);
                         assert!(samples.iter().all(|sample| sample.is_finite()));
+                        // Windows' has some that are far too loud.
+                        let is_loud = samples.iter().any(|sample| sample.abs() > 8.0);
+                        assert!(!(cfg!(windows) && is_loud));
                     }
-                    Err(error) => {
+                    Some(Err(error)) => {
                         errors += 1;
-                        assert_eq!(error, Error::InvalidData);
+                        // Windows' decoder makes of a packet what shows as it is decoded.
+                        let is_other = cfg!(windows) && error == Error::NotSupported;
+                        assert!(is_other || error == Error::InvalidData);
                     }
                 }
                 if random.below(16) == 0 {
@@ -116,6 +122,7 @@ fn arranged(format: AacFormat, arrangement: u8) -> AacFormat {
 }
 
 /// A sound goes on after a broken one as it would if it started there.
+#[cfg(target_os = "macos")]
 #[test]
 fn it_goes_on_after_a_broken_packet() {
     for (format, (packets, _)) in [
@@ -150,6 +157,7 @@ fn it_goes_on_after_a_broken_packet() {
 }
 
 /// A decoder that only ever had broken ones is as good as a new one.
+#[cfg(target_os = "macos")]
 #[test]
 fn broken_ones_come_first() {
     let (packets, expected) = clip!("he_aac");

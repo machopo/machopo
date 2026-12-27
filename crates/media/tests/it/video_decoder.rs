@@ -1,4 +1,4 @@
-//! Decoders of pictures: the one in this process, and one that behaves as those
+//! Decoders of pictures: those in this process, and one that behaves as those
 //! of hardware do.
 
 use std::collections::{HashSet, VecDeque};
@@ -12,6 +12,8 @@ use media::{
     VideoDecoderError, VideoDecoderFactory, VideoFrame, VideoPacket, VideoPixels, VideoRotation,
     Wake,
 };
+#[cfg(windows)]
+use media_base::h264::ParameterSets;
 use media_ffmpeg::VideoLimits;
 use protocol::viz::{YuvColorSpace, YuvMatrix, YuvRange};
 
@@ -41,6 +43,17 @@ impl Bell {
         *self.changed.wait_while(rung, |rung| !*rung).unwrap() = false;
     }
 }
+
+/// What makes a decoder.
+type Make = fn(&VideoConfig) -> Result<Box<dyn VideoDecoder>, Error>;
+
+/// The decoders of H.264 in this process: FFmpeg's, and the system's where that is what
+/// this process has it decoded by.
+const OF_H264: &[(&str, Make)] = &[
+    ("FFmpeg's", media::ffmpeg_video_decoder),
+    #[cfg(windows)]
+    ("the system's", media::video_decoder),
+];
 
 /// Whoever has a decoder, as a player does.
 struct User {
@@ -211,7 +224,9 @@ fn expected_of(
 fn each(test: impl Fn(User, &[VideoPacket], &[Seen])) {
     let (config, packets) = pictures();
     let [decoded, shown] = expected(&packets);
-    test(User::of_ffmpeg(&config), &packets, &decoded);
+    for (_, make) in OF_H264 {
+        test(User::of(|_| make(&config).unwrap()), &packets, &decoded);
+    }
     let (vp9, of_vp9) = pictures_of("pictures.webm");
     test(User::of_ffmpeg(&vp9), &of_vp9, &expected_of_vp9()[0]);
     let hardware = Hardware::new(Kind::Works);
@@ -263,6 +278,33 @@ fn it_starts_anew_at_a_key() {
         user.decoder.reset();
         assert_same(&user.send_all(packets).unwrap(), expected);
     });
+}
+
+/// Not even those that kept it from taking another packet.
+#[test]
+fn nothing_of_before_comes_after_it_starts_anew() {
+    each(|mut user, packets, expected| {
+        let mut all = packets.iter();
+        while user.decoder.send(all.next().unwrap()).unwrap() != Sent::Full {}
+        user.decoder.reset();
+        assert!(matches!(user.decoder.receive(), Ok(Received::NeedsPacket)));
+        assert_same(&user.send_all(&packets[24..]).unwrap(), &expected[24..]);
+    });
+}
+
+/// Those that are shown before the key are made of others that it wasn't sent.
+#[cfg(windows)]
+#[test]
+fn the_system_gives_none_of_before_the_key() {
+    let (config, packets) = pictures();
+    let mut user = User::of(|_| media::video_decoder(&config).unwrap());
+    user.send_all(&packets[..24]).unwrap();
+    user.decoder.reset();
+    let (key, mut next) = (&packets[24], packets[25].clone());
+    next.time = key.time.map(|time| time - Duration::from_millis(1));
+    let seen = user.send_all(&[key.clone(), next]).unwrap();
+    let times: Vec<_> = seen.iter().map(|(time, _)| Some(*time)).collect();
+    assert_eq!(times, [key.time]);
 }
 
 /// Nobody has to ask for them in time.
@@ -386,12 +428,16 @@ fn packet(at: u32, data: Vec<u8>) -> VideoPacket {
 }
 
 /// What becomes of `packets`, each a picture of its own.
-fn decode(config: &VideoConfig, packets: &[VideoPacket]) -> Result<Vec<VideoFrame>, Error> {
+fn decode(
+    make: Make,
+    config: &VideoConfig,
+    packets: &[VideoPacket],
+) -> Result<Vec<VideoFrame>, Error> {
     let of_file = |error| match error {
         VideoDecoderError::File(error) => error,
         VideoDecoderError::Lost | VideoDecoderError::Gone => panic!("lost"),
     };
-    let mut decoder = media::ffmpeg_video_decoder(config)?;
+    let mut decoder = make(config)?;
     let mut frames = Vec::new();
     let mut receive = |decoder: &mut Box<dyn VideoDecoder>| {
         while let Received::Picture(frame) = decoder.receive().map_err(of_file)? {
@@ -410,136 +456,226 @@ fn decode(config: &VideoConfig, packets: &[VideoPacket]) -> Result<Vec<VideoFram
 
 #[test]
 fn a_picture_is_what_its_stream_says() {
-    let decoded = |gray: &Gray| {
-        let config = config(gray.size, gray.record());
-        let mut frames = decode(&config, &[packet(3, gray.packet(0))]).unwrap();
-        assert_eq!(frames.len(), 1);
-        frames.remove(0)
-    };
-    let plain = Gray::new(178, 146);
-    let frame = decoded(&plain);
-    assert_eq!(frame.time, Duration::from_secs(3));
-    assert_eq!(frame.size, Size::new(178, 146));
-    let planes = frame.planes().unwrap();
-    let sizes = planes.map(|plane| (plane.width(), plane.height()));
-    assert_eq!(sizes, [(178, 146), (89, 73), (89, 73)]);
-    assert!(content(&frame).iter().all(|byte| *byte == 128));
-
-    let natural = |aspect| {
-        let gray = Gray {
-            aspect,
-            ..plain.clone()
+    for &(of, make) in OF_H264 {
+        let decoded = |gray: &Gray| {
+            let config = config(gray.size, gray.record());
+            let mut frames = decode(make, &config, &[packet(3, gray.packet(0))]).unwrap();
+            assert_eq!(frames.len(), 1, "{of}");
+            frames.remove(0)
         };
-        decoded(&gray).natural_size
-    };
-    assert_eq!(natural(None), Size::new(178, 146));
-    assert_eq!(natural(Some((2, 1))), Size::new(356, 146));
-    assert_eq!(natural(Some((1, 3))), Size::new(178, 438));
-    assert_eq!(natural(Some((0, 3))), Size::new(178, 146));
+        let plain = Gray::new(178, 146);
+        let frame = decoded(&plain);
+        assert_eq!(frame.time, Duration::from_secs(3));
+        assert_eq!(frame.size, Size::new(178, 146));
+        let planes = frame.planes().unwrap();
+        let sizes = planes.map(|plane| (plane.width(), plane.height()));
+        assert_eq!(sizes, [(178, 146), (89, 73), (89, 73)]);
+        assert!(content(&frame).iter().all(|byte| *byte == 128));
 
-    let (sd, hd) = (YuvMatrix::Bt601, YuvMatrix::Bt709);
-    let (limited, full) = (YuvRange::Limited, YuvRange::Full);
-    for (said, matrix, range) in [
-        (None, sd, limited),
-        (Some((false, None)), sd, limited),
-        (Some((true, None)), sd, full),
-        (Some((false, Some([1, 1, 1]))), hd, limited),
-        (Some((true, Some([1, 13, 1]))), hd, full),
-        (Some((true, Some([1, 13, 0]))), hd, limited),
-        // Of its matrix alone.
-        (Some((false, Some([2, 2, 1]))), hd, limited),
-        (Some((false, Some([1, 1, 6]))), sd, limited),
-        (Some((true, Some([1, 1, 2]))), sd, full),
-    ] {
-        let gray = Gray {
-            colors: said,
-            ..plain.clone()
+        let natural = |aspect| {
+            let gray = Gray {
+                aspect,
+                ..plain.clone()
+            };
+            decoded(&gray).natural_size
         };
-        let expected = YuvColorSpace { matrix, range };
-        assert_eq!(decoded(&gray).color_space, expected, "{said:?}");
+        assert_eq!(natural(None), Size::new(178, 146));
+        assert_eq!(natural(Some((2, 1))), Size::new(356, 146));
+        assert_eq!(natural(Some((1, 3))), Size::new(178, 438));
+        assert_eq!(natural(Some((0, 3))), Size::new(178, 146));
+
+        let (sd, hd) = (YuvMatrix::Bt601, YuvMatrix::Bt709);
+        let (limited, full) = (YuvRange::Limited, YuvRange::Full);
+        for (said, matrix, range) in [
+            (None, sd, limited),
+            (Some((false, None)), sd, limited),
+            (Some((true, None)), sd, full),
+            (Some((false, Some([1, 1, 1]))), hd, limited),
+            (Some((true, Some([1, 13, 1]))), hd, full),
+            (Some((true, Some([1, 13, 0]))), hd, limited),
+            // Of its matrix alone.
+            (Some((false, Some([2, 2, 1]))), hd, limited),
+            (Some((false, Some([1, 1, 6]))), sd, limited),
+            (Some((true, Some([1, 1, 2]))), sd, full),
+        ] {
+            let gray = Gray {
+                colors: said,
+                ..plain.clone()
+            };
+            let expected = YuvColorSpace { matrix, range };
+            assert_eq!(decoded(&gray).color_space, expected, "{said:?}");
+        }
     }
 }
 
 /// Its track may have been put together from several.
 #[test]
 fn a_picture_may_be_of_another_size_than_the_last() {
-    let (one, other) = (Gray::new(178, 146), Gray::new(64, 200));
-    let packets = [
-        one.packet(0),
-        one.packet(1),
-        other.packet_after_others(0),
-        other.packet(1),
-        one.packet_after_others(0),
-    ];
-    let packets: Vec<_> = (0..)
-        .zip(packets)
-        .map(|(at, data)| packet(at, data))
-        .collect();
-    let frames = decode(&config(one.size, one.record()), &packets).unwrap();
-    let found: Vec<_> = frames
-        .iter()
-        .map(|frame| (frame.time.as_secs(), (frame.size.width, frame.size.height)))
-        .collect();
-    let (one, other) = (one.size, other.size);
-    assert_eq!(
-        found,
-        [(0, one), (1, one), (2, other), (3, other), (4, one)]
-    );
+    for &(of, make) in OF_H264 {
+        let (one, other) = (Gray::new(178, 146), Gray::new(64, 200));
+        let packets = [
+            one.packet(0),
+            one.packet(1),
+            other.packet_after_others(0),
+            other.packet(1),
+            one.packet_after_others(0),
+        ];
+        let packets: Vec<_> = (0..)
+            .zip(packets)
+            .map(|(at, data)| packet(at, data))
+            .collect();
+        let frames = decode(make, &config(one.size, one.record()), &packets).unwrap();
+        let found: Vec<_> = frames
+            .iter()
+            .map(|frame| (frame.time.as_secs(), (frame.size.width, frame.size.height)))
+            .collect();
+        let (one, other) = (one.size, other.size);
+        let expected = [(0, one), (1, one), (2, other), (3, other), (4, one)];
+        assert_eq!(found, expected, "{of}");
+    }
 }
 
 #[test]
 fn what_can_be_drawn_can_be_decoded() {
-    for (size, is) in [
-        ((4_096, 2_304), true),
-        ((2_304, 4_096), true),
-        ((8_192, 1_152), true),
-        ((1_152, 8_192), true),
-        // A row of these is longer in memory than those have pixels.
-        ((4_082, 2_310), true),
-        ((1_026, 8_192), true),
-        ((2, 2), true),
-        ((4_098, 2_304), false),
-        ((4_096, 2_306), false),
-        ((8_194, 16), false),
-        ((16, 8_194), false),
-        ((8_192, 8_192), false),
-    ] {
-        let gray = Gray::new(size.0, size.1);
-        // Though the file says that it is small.
-        let config = config((320, 240), gray.record());
-        let decoded = decode(&config, &[packet(0, gray.packet(0))]).map(|frames| {
-            let sizes = frames.iter().map(|frame| frame.size);
-            sizes.collect::<Vec<_>>()
-        });
-        let expected = if is {
-            Ok(vec![Size::new(size.0, size.1)])
-        } else {
-            Err(Error::NotSupported)
-        };
-        assert_eq!(decoded, expected, "{size:?}");
+    for &(of, make) in OF_H264 {
+        for (size, is) in [
+            ((4_096, 2_304), true),
+            ((2_304, 4_096), true),
+            ((8_192, 1_152), true),
+            ((1_152, 8_192), true),
+            // A row of these is longer in memory than those have pixels.
+            ((4_082, 2_310), true),
+            ((1_026, 8_192), true),
+            ((34, 18), true),
+            ((32, 18), true),
+            ((34, 16), true),
+            ((2, 2), true),
+            ((4_098, 2_304), false),
+            ((4_096, 2_306), false),
+            ((8_194, 16), false),
+            ((16, 8_194), false),
+            ((8_192, 8_192), false),
+        ] {
+            let gray = Gray::new(size.0, size.1);
+            // Though the file says that it is small.
+            let config = config((320, 240), gray.record());
+            let decoded = decode(make, &config, &[packet(0, gray.packet(0))]).map(|frames| {
+                let sizes = frames.iter().map(|frame| frame.size);
+                sizes.collect::<Vec<_>>()
+            });
+            // The system's gives none that are of fewer blocks than 3 by 2.
+            let is_too_small = of == "the system's" && (size.0 <= 32 || size.1 <= 16);
+            let expected = if is && !is_too_small {
+                Ok(vec![Size::new(size.0, size.1)])
+            } else {
+                Err(Error::NotSupported)
+            };
+            assert_eq!(decoded, expected, "{of}, {size:?}");
+        }
     }
 }
 
 #[test]
 fn a_file_may_be_one_that_no_decoder_makes_anything_of() {
-    let error = |said, packets: Vec<Vec<u8>>| {
-        let packets: Vec<_> = (0..)
-            .zip(packets)
-            .map(|(at, data)| packet(at, data))
-            .collect();
-        decode(&config((320, 240), said), &packets).err()
-    };
-    let (said, packets) = clip("h264");
-    // One that is empty is as good as none.
-    let mut with_none = packets.clone();
-    with_none.insert(3, Vec::new());
-    assert_eq!(error(said.clone(), with_none), None);
-    // One that has no slice of a picture, and one that nothing is known of.
-    let broken = vec![b"\0\0\0\x02\x0c\xff".to_vec()];
-    assert_eq!(error(said, broken), Some(Error::Malformed));
-    assert_eq!(error(vec![1, 2, 3], packets), Some(Error::Malformed));
-    let (said, packets) = clip("h264_10bit");
-    assert_eq!(error(said, packets), Some(Error::NotSupported));
+    for &(of, make) in OF_H264 {
+        let error = |said, packets: Vec<Vec<u8>>| {
+            let packets: Vec<_> = (0..)
+                .zip(packets)
+                .map(|(at, data)| packet(at, data))
+                .collect();
+            decode(make, &config((320, 240), said), &packets).err()
+        };
+        let (said, packets) = clip("h264");
+        // One that is empty is as good as none.
+        let mut with_none = packets.clone();
+        with_none.insert(3, Vec::new());
+        assert_eq!(error(said.clone(), with_none), None, "{of}");
+        // One that has no slice of a picture, and one that nothing is known of.
+        let broken = vec![b"\0\0\0\x02\x0c\xff".to_vec()];
+        assert_eq!(error(said, broken), Some(Error::Malformed));
+        assert_eq!(error(vec![1, 2, 3], packets), Some(Error::Malformed));
+        let (said, packets) = clip("h264_10bit");
+        assert_eq!(error(said, packets), Some(Error::NotSupported));
+    }
+}
+
+/// Whatever the stream says, and wherever it says it: FFmpeg's and the system's make the
+/// same of it, to the byte.
+#[cfg(windows)]
+#[test]
+fn the_systems_pictures_are_ffmpegs() {
+    for names in [
+        &["h264"][..],
+        &["h264_colors"],
+        &["h264_cropped"],
+        &["h264_full_range"],
+        &["h264_interlaced"],
+        &["h264_large"],
+        &[
+            "h264_large",
+            "h264_cropped",
+            "h264",
+            "h264_full_range",
+            "h264_colors",
+            "h264",
+        ],
+    ] {
+        // One after the other, each with its sets before its first packet. FFmpeg has each
+        // by itself: the last ones of a clip it has in the colors of the next.
+        let (mut packets, mut expected) = (Vec::new(), Vec::new());
+        for name in names {
+            let (said, mut its_packets) = clip(name);
+            let config = config((320, 240), said);
+            let sets = ParameterSets::of_record(&config.extra_data).unwrap();
+            let sets = sets.sps.iter().chain(&sets.pps).map(|set| {
+                let len = u32::try_from(set.len()).unwrap().to_be_bytes();
+                [&len, *set].concat()
+            });
+            let sets: Vec<_> = sets.flatten().collect();
+            its_packets[0].splice(0..0, sets);
+            let first = u32::try_from(packets.len()).unwrap();
+            let its_packets: Vec<_> = (first..)
+                .zip(its_packets)
+                .map(|(at, data)| packet(at, data))
+                .collect();
+            expected.extend(decode(media::ffmpeg_video_decoder, &config, &its_packets).unwrap());
+            packets.extend(its_packets);
+        }
+        let config = config((320, 240), clip(names[0]).0);
+        let frames = decode(media::video_decoder, &config, &packets).unwrap();
+        assert_eq!(expected.len(), packets.len());
+        assert_eq!(frames.len(), packets.len());
+        for (at, (one, other)) in frames.iter().zip(&expected).enumerate() {
+            let said = |frame: &VideoFrame| {
+                let (size, natural) = (frame.size, frame.natural_size);
+                (frame.time, size, natural, frame.rotation, frame.color_space)
+            };
+            assert_eq!(said(one), said(other), "{names:?}, {at}");
+            assert!(content(one) == content(other), "{names:?}, {at}");
+        }
+    }
+}
+
+/// What a packet said holds for those from before it, too, once it was there.
+#[test]
+fn it_starts_anew_with_what_was_said_last() {
+    for &(of, make) in OF_H264 {
+        let (one, other) = (Gray::new(178, 146), Gray::new(64, 200));
+        let mut decoder = make(&config(one.size, one.record())).unwrap();
+        let mut size = |data| {
+            decoder.reset();
+            assert_eq!(decoder.send(&packet(0, data)), Ok(Sent::Taken));
+            decoder.finish();
+            match decoder.receive() {
+                Ok(Received::Picture(frame)) => (frame.size.width, frame.size.height),
+                _ => panic!("{of}: no picture"),
+            }
+        };
+        assert_eq!(size(one.packet(0)), one.size);
+        assert_eq!(size(other.packet_after_others(0)), other.size);
+        assert_eq!(size(other.packet(0)), other.size);
+        assert_eq!(size(one.packet_after_others(0)), one.size);
+    }
 }
 
 /// It is only told how it went.

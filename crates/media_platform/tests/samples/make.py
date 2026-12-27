@@ -65,6 +65,9 @@ def main() -> None:
         late = "sine=frequency=700:sample_rate=32000:duration=1,adelay=400"
         run("ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", late, "-c:a", "aac", "-b:a", "64k", coded)
         write("starts.packets", packets(coded), STARTING)
+        slow = "sine=frequency=375:sample_rate=16000:duration=1"
+        run("ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", slow, "-c:a", "aac", "-aac_pns", "0", "-b:a", "40k", coded)
+        write("slow.packets", packets(coded))
 
 
 if __name__ == "__main__":

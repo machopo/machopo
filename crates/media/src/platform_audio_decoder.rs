@@ -1,4 +1,5 @@
-//! AAC decoded by the system (Chromium's `media::AudioToolboxAudioDecoder`).
+//! AAC decoded by the system (Chromium's `media::AudioToolboxAudioDecoder` and
+//! `media::MediaFoundationAudioDecoder`).
 //!
 //! The system's decoder isn't given what a file has for it, but what was understood
 //! of that, and it decodes to what it is told to. So a sound is known here before it
@@ -12,13 +13,48 @@ use crate::audio::{AudioBuffer, AudioConfig, AudioDecoder, AudioPacket};
 
 pub(crate) struct PlatformAudioDecoder {
     decoder: AacDecoder,
+    track: Track,
+    /// The packet that it was sent last, without its data: Windows' decoder gives the
+    /// sound of one as it is sent the next.
+    #[cfg(windows)]
+    late: Option<AudioPacket>,
+    decoded: Option<AudioBuffer>,
+}
+
+/// How what is decoded is a track's sound.
+#[derive(Clone, Copy)]
+struct Track {
     /// How many it decodes to.
     channels: usize,
     /// The track has two channels, and both are the one that there is.
     is_one_for_both: bool,
     /// It decodes to what the track is said to be. If not, no packet is of use.
     is_as_said: bool,
-    decoded: Option<AudioBuffer>,
+}
+
+impl Track {
+    /// The sound of `packet`, which the system has as `samples`, if any of it is played.
+    fn played(
+        self,
+        samples: Result<&[f32], media_platform::Error>,
+        packet: &AudioPacket,
+    ) -> Result<Option<AudioBuffer>, Error> {
+        let samples = match samples {
+            Ok(samples) if self.is_as_said => samples,
+            // A broken one gives no sound.
+            Err(media_platform::Error::InvalidData) => return Ok(None),
+            Ok(_) | Err(media_platform::Error::NotSupported) => return Err(Error::Malformed),
+        };
+        let played = &samples[packet.played(samples.len(), self.channels)];
+        Ok((!played.is_empty()).then(|| AudioBuffer {
+            start: packet.start,
+            samples: if self.is_one_for_both {
+                played.iter().flat_map(|sample| [*sample; 2]).collect()
+            } else {
+                played.to_vec()
+            },
+        }))
+    }
 }
 
 impl PlatformAudioDecoder {
@@ -39,10 +75,14 @@ impl PlatformAudioDecoder {
         let is_one_for_both = channels == 1 && wanted == 2;
         Ok(Self {
             decoder: AacDecoder::new(format).map_err(|_| Error::NotSupported)?,
-            channels,
-            is_one_for_both,
-            is_as_said: format.sample_rate() == config.sample_rate
-                && (channels == wanted || is_one_for_both),
+            track: Track {
+                channels,
+                is_one_for_both,
+                is_as_said: format.sample_rate() == config.sample_rate
+                    && (channels == wanted || is_one_for_both),
+            },
+            #[cfg(windows)]
+            late: None,
             decoded: None,
         })
     }
@@ -68,19 +108,20 @@ impl AacForm {
     /// Of `packet`, of a track with `extra_data`; none if it is broken.
     pub(crate) fn of(extra_data: &[u8], packet: &[u8]) -> Option<Self> {
         let config = supported(extra_data)?;
+        let has_no_more = config.whole.is_some_and(|whole| whole <= config.lower);
         let kind = match config.whole {
-            Some(_) => AacKind::HighEfficiency,
-            None => AacKind::LowComplexity,
+            Some(_) if !has_no_more => AacKind::HighEfficiency,
+            _ => AacKind::LowComplexity,
         };
         let said = format(&config, kind);
-        let decoder = match config.whole {
-            // The upper half would be of no use at the lower one's rate.
-            Some(whole) if whole <= config.lower => {
-                let mut decoder = AacDecoder::new(format(&config, AacKind::LowComplexity)).ok()?;
-                decoder.decode(packet).ok()?;
-                decoder
-            }
-            _ => AacDecoder::of_packet(said, packet).ok()?,
+        let decoder = if cfg!(target_os = "macos") && has_no_more {
+            // The upper half would be of no use at the lower one's rate. Windows' decoder
+            // has it wherever it is.
+            let mut decoder = AacDecoder::new(said).ok()?;
+            decoder.decode(packet).ok()?;
+            decoder
+        } else {
+            AacDecoder::of_packet(said, packet).ok()?
         };
         let format = decoder.format();
         Some(Self {
@@ -92,24 +133,22 @@ impl AacForm {
 }
 
 impl AudioDecoder for PlatformAudioDecoder {
+    #[cfg(target_os = "macos")]
     fn send(&mut self, packet: &AudioPacket) -> Result<(), Error> {
-        // A broken one gives no sound.
-        let Ok(samples) = self.decoder.decode(&packet.data) else {
-            return Ok(());
-        };
-        if !self.is_as_said {
-            return Err(Error::Malformed);
-        }
-        let played = &samples[packet.played(samples.len(), self.channels)];
-        if !played.is_empty() {
-            self.decoded = Some(AudioBuffer {
-                start: packet.start,
-                samples: if self.is_one_for_both {
-                    played.iter().flat_map(|sample| [*sample; 2]).collect()
-                } else {
-                    played.to_vec()
-                },
-            });
+        let samples = self.decoder.decode(&packet.data);
+        self.decoded = self.track.played(samples, packet)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn send(&mut self, packet: &AudioPacket) -> Result<(), Error> {
+        let before = self.late.replace(AudioPacket {
+            data: Box::default(),
+            ..*packet
+        });
+        let samples = self.decoder.decode(&packet.data).transpose();
+        if let (Some(samples), Some(before)) = (samples, before) {
+            self.decoded = self.track.played(samples, &before)?;
         }
         Ok(())
     }
@@ -118,8 +157,31 @@ impl AudioDecoder for PlatformAudioDecoder {
         Ok(self.decoded.take())
     }
 
+    #[cfg(windows)]
+    fn held(&self) -> u32 {
+        let frames = u32::try_from(self.decoder.format().frames()).unwrap_or(u32::MAX);
+        self.late.as_ref().map_or(0, |packet| {
+            frames
+                .saturating_sub(packet.skip_start)
+                .saturating_sub(packet.skip_end)
+        })
+    }
+
+    #[cfg(windows)]
+    fn finish(&mut self) -> Result<bool, Error> {
+        let samples = self.decoder.finish().transpose();
+        if let (Some(samples), Some(last)) = (samples, self.late.take()) {
+            self.decoded = self.track.played(samples, &last)?;
+        }
+        Ok(self.decoded.is_some())
+    }
+
     fn reset(&mut self) {
         self.decoder.reset();
+        #[cfg(windows)]
+        {
+            self.late = None;
+        }
         self.decoded = None;
     }
 }
@@ -159,7 +221,7 @@ mod tests {
         Some((form.sample_rate, form.frames, form.channels))
     }
 
-    /// How many samples come of a packet with `data`.
+    /// How many samples come of a packet with `data`, that nothing follows.
     fn decoded(decoder: &mut PlatformAudioDecoder, data: &[u8]) -> Result<Option<usize>, Error> {
         decoder.send(&AudioPacket {
             data: data.into(),
@@ -167,6 +229,7 @@ mod tests {
             skip_start: 0,
             skip_end: 0,
         })?;
+        decoder.finish()?;
         Ok(decoder.receive()?.map(|buffer| buffer.samples.len()))
     }
 
@@ -211,6 +274,65 @@ mod tests {
                 Ok(Some(2 * 2_048))
             );
         }
+    }
+
+    /// What isn't played of a packet is of its own sound, whenever that comes.
+    #[cfg(windows)]
+    #[test]
+    fn a_sound_is_of_the_packet_before() {
+        let mut decoder = decoder(48_000, LOW_COMPLEXITY).unwrap();
+        let data = packet("aac");
+        let mut next = |start, skip_start, skip_end| {
+            let packet = AudioPacket {
+                data: data.clone().into(),
+                start,
+                skip_start,
+                skip_end,
+            };
+            decoder.send(&packet).unwrap();
+            let sound = decoder.receive().unwrap();
+            assert_eq!(decoder.receive(), Ok(None));
+            let came = sound.map(|sound| (sound.start, sound.samples.len() / 2));
+            (came, decoder.held())
+        };
+        assert_eq!(next(5, 1_000, 0), (None, 24));
+        assert_eq!(next(29, 0, 0), (Some((5, 24)), 1_024));
+        // None of it is played.
+        assert_eq!(next(1_053, 1_024, 0), (Some((29, 1_024)), 0));
+        assert_eq!(next(1_053, 0, 1_022), (None, 2));
+
+        assert_eq!(decoder.finish(), Ok(true));
+        assert_eq!(decoder.held(), 0);
+        let last = decoder.receive().unwrap().unwrap();
+        assert_eq!((last.start, last.samples.len()), (1_053, 4));
+        // There is no more, nor is there after one that has nothing.
+        assert_eq!(decoder.finish(), Ok(false));
+        for bad in [false, true] {
+            let packet = AudioPacket {
+                data: if bad {
+                    [0xff; 300].into()
+                } else {
+                    data.clone().into()
+                },
+                start: 0,
+                skip_start: 0,
+                skip_end: 1_024,
+            };
+            decoder.send(&packet).unwrap();
+            assert_eq!(decoder.finish(), Ok(false), "{bad}");
+        }
+        // It is forgotten, sent elsewhere.
+        decoder
+            .send(&AudioPacket {
+                data: data.into(),
+                start: 0,
+                skip_start: 0,
+                skip_end: 0,
+            })
+            .unwrap();
+        decoder.reset();
+        assert_eq!((decoder.held(), decoder.finish()), (0, Ok(false)));
+        assert_eq!(decoder.receive(), Ok(None));
     }
 
     /// The track has a rate that its sound hasn't: it would be too slow or too fast.

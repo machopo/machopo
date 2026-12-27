@@ -6,11 +6,11 @@ use std::time::Duration;
 
 use base::numerics::clamp_round;
 use gfx::{ImageData, Size, VideoRotation};
-use media_ffmpeg::VideoPlane;
 use protocol::viz::{YuvColorSpace, YuvMatrix, YuvRange};
 
 use crate::video::{VideoConfig, color_space};
 use crate::video_image::GpuImage;
+use crate::video_planes::{PictureInMemory, VideoPlane};
 
 /// A decoded picture (Chromium's `media::VideoFrame`). It may be kept for as long
 /// as it takes, on any thread, and after its decoder is gone. Dropped, it goes
@@ -42,7 +42,7 @@ pub struct VideoFrame {
 /// Where a picture's pixels are.
 pub enum VideoPixels {
     /// In memory.
-    InMemory(media_ffmpeg::VideoFrame),
+    InMemory(PictureInMemory),
     /// On the GPU, and nowhere else.
     // The image has it too, for as long as it needs it.
     OnGpu(Arc<dyn PictureOnGpu>),
@@ -135,7 +135,7 @@ impl VideoFrame {
     /// may be others when they are read again.
     pub fn planes(&self) -> Option<[VideoPlane<'_>; 3]> {
         match &self.pixels {
-            VideoPixels::InMemory(frame) => Some([frame.y(), frame.u(), frame.v()]),
+            VideoPixels::InMemory(picture) => Some(picture.planes()),
             VideoPixels::OnGpu(_) => None,
         }
     }

@@ -5,7 +5,7 @@ use media_ffmpeg::{
     AudioCodec as Codec, AudioDecoder as Decoder, AudioFrame, Error as FfmpegError,
 };
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 use crate::aac::AacForm;
 use crate::audio::{AudioBuffer, AudioCodec, AudioConfig, AudioDecoder, AudioPacket};
 use crate::{Error, opus};
@@ -97,7 +97,7 @@ impl FfmpegAudioDecoder {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 impl AacForm {
     /// Of `packet`, of a track with `extra_data`; none if it is broken.
     pub(crate) fn of(extra_data: &[u8], packet: &[u8]) -> Option<Self> {

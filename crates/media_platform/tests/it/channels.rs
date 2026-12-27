@@ -21,6 +21,26 @@ fn loudness(samples: &[f32], turns: f32) -> f32 {
     f32::hypot(sin, cos) * 2.0 / samples.len() as f32
 }
 
+/// At a low rate, too, where some take for granted that there is an upper half.
+#[test]
+fn a_slow_one_is_what_it_is() {
+    let format = AacFormat {
+        kind: AacKind::LowComplexity,
+        core_rate: 16_000,
+        arrangement: 1,
+    };
+    let packets = own_packets(include_bytes!("../samples/slow.packets"));
+    for packet in &packets {
+        let decoder = AacDecoder::of_packet(format, packet).unwrap();
+        assert_eq!(decoder.format(), &format);
+    }
+    let decoded = decode(&mut AacDecoder::new(format).unwrap(), &packets);
+    assert_eq!(decoded.len(), packets.len() * 1_024);
+    // 375 Hz, of a loudness of 1/8.
+    let loudness = loudness(&decoded[2 * 1_024..], 24.0);
+    assert!((0.1..0.15).contains(&loudness), "{loudness}");
+}
+
 fn check(name: &str, clip: &[u8], format: AacFormat) {
     let packets = own_packets(clip);
     assert_eq!(packets.len(), 8, "{name}");
@@ -54,6 +74,7 @@ fn each_channel_is_where_wave_has_it() {
         (4, include_bytes!("../samples/channels_4.packets")),
         (5, include_bytes!("../samples/channels_5.packets")),
         (6, include_bytes!("../samples/channels_6.packets")),
+        #[cfg(target_os = "macos")]
         (7, include_bytes!("../samples/channels_7.packets")),
     ];
     for (arrangement, clip) in clips {

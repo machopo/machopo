@@ -59,6 +59,19 @@ pub fn length_bytes(record: &[u8]) -> usize {
     usize::from(less_one).saturating_add(1)
 }
 
+/// `packet`, or what of its units isn't cut short, as decoders have it that go by no
+/// lengths: with a mark before each unit that is in none of them (annex B).
+pub fn to_annex_b(packet: &[u8], length_bytes: usize) -> Vec<u8> {
+    let mut stream = Vec::with_capacity(packet.len().saturating_add(16));
+    units(packet, length_bytes).for_each(|unit| push_marked(&mut stream, unit));
+    stream
+}
+
+fn push_marked(stream: &mut Vec<u8>, unit: &[u8]) {
+    stream.extend([0, 0, 0, 1]);
+    stream.extend(unit);
+}
+
 /// The sets of parameters that a stream is decoded by, each a unit.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParameterSets<'a> {
@@ -102,6 +115,14 @@ impl<'a> ParameterSets<'a> {
             }
         }
         sets
+    }
+
+    /// These sets, as [`to_annex_b`] has a packet.
+    pub fn to_annex_b(&self) -> Vec<u8> {
+        let mut stream = Vec::new();
+        let sets = self.sps.iter().chain(&self.pps);
+        sets.for_each(|set| push_marked(&mut stream, set));
+        stream
     }
 
     /// A record with these sets, for packets whose lengths have so many bytes. None if
@@ -167,8 +188,7 @@ fn sps_number(bits: &mut BitReader<'_>) -> Option<u32> {
 pub struct Sps {
     /// Its number, which there are others besides.
     pub number: u32,
-    /// Whether the samples are 4:2:0 of 8 bits.
-    pub is_8_bit_420: bool,
+    pub samples: Samples,
     /// Whether a picture may be of two fields, each every other row.
     pub has_fields: bool,
     /// Of all that is coded, in whole blocks.
@@ -276,7 +296,7 @@ impl Sps {
         };
         let sps = Self {
             number,
-            is_8_bit_420: samples.is_8_bit_420(),
+            samples,
             has_fields,
             coded_size,
             visible_rect,
@@ -331,6 +351,11 @@ impl Samples {
     /// Whether they are 4:2:0 of 8 bits.
     pub fn is_8_bit_420(self) -> bool {
         self.chroma_format == 1 && self.more_bits == [0, 0]
+    }
+
+    /// Whether they are that, or have no colors, which decoders make gray ones of.
+    pub fn is_8_bit_420_or_gray(self) -> bool {
+        self.chroma_format <= 1 && self.more_bits == [0, 0]
     }
 
     /// How many pixels a picture without fields is cropped by at a time, across and
@@ -837,9 +862,11 @@ mod tests {
                 }
                 .read();
                 assert_eq!(
-                    sps.is_8_bit_420, is,
+                    sps.samples.is_8_bit_420(),
+                    is,
                     "{profile}, {chroma_format}, {more_bits:?}"
                 );
+                assert_eq!(sps.samples.is_8_bit_420_or_gray(), is || chroma_format == 0);
                 assert_eq!(sps.coded_size, Size::new(1920, 1088));
             }
             let samples = samples(4, [0, 0]);
@@ -850,7 +877,7 @@ mod tests {
             assert_eq!(Sps::read(&set.unit()), None);
         }
         for profile in [66, 77, 88] {
-            assert!(Set::new(profile).read().is_8_bit_420);
+            assert!(Set::new(profile).read().samples.is_8_bit_420());
         }
     }
 
@@ -1211,6 +1238,35 @@ mod tests {
             assert_eq!(with_escapes(data), escaped);
             assert_eq!(without_escapes(escaped), data);
         }
+    }
+
+    /// Whatever the lengths are written in; and nothing is left of what is cut short.
+    #[test]
+    fn units_may_be_told_apart_by_marks() {
+        for length_bytes in 1..=4 {
+            let length = |of: u8| [&[0; 3][4 - length_bytes..], &[of]].concat();
+            let packet = [
+                &length(2)[..],
+                &[0x65, 9],
+                &length(1),
+                &[7],
+                &length(5),
+                &[1],
+            ]
+            .concat();
+            let expected = [0, 0, 0, 1, 0x65, 9, 0, 0, 0, 1, 7];
+            assert_eq!(to_annex_b(&packet, length_bytes), expected);
+        }
+        let sets = ParameterSets {
+            sps: vec![&[0x67, 1], &[0x67, 2]],
+            pps: vec![&[0x68]],
+        };
+        let expected = [
+            [0, 0, 0, 1, 0x67, 1].as_slice(),
+            &[0, 0, 0, 1, 0x67, 2],
+            &[0, 0, 0, 1, 0x68],
+        ];
+        assert_eq!(sets.to_annex_b(), expected.concat());
     }
 
     /// A slice names a picture parameter set, and that the other: by numbers.

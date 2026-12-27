@@ -184,6 +184,17 @@ pub(crate) fn is_same_aac(one: &[f32], other: &[f32]) -> bool {
     one.len() == other.len() && both.all(|(one, other)| (one - other).abs() <= ROUNDED)
 }
 
+/// Sends `packet`, or that there is no more.
+pub(crate) fn send(
+    decoder: &mut dyn AudioDecoder,
+    packet: Option<&AudioPacket>,
+) -> Result<(), Error> {
+    match packet {
+        Some(packet) => decoder.send(packet),
+        None => decoder.finish().map(|_| ()),
+    }
+}
+
 /// All there is in `file`.
 pub(crate) fn decode(file: File) -> Result<Decoded, Error> {
     let mut demuxer = open_sound(Arc::new(file))?;
@@ -196,19 +207,17 @@ pub(crate) fn decode(file: File) -> Result<Decoded, Error> {
         silent: 0,
         end: Ok(()),
     };
-    loop {
-        let packet = match demuxer.next_sound() {
-            Ok(Some(packet)) => packet,
-            Ok(None) => break,
-            Err(error) => {
-                decoded.end = Err(error);
-                break;
-            }
-        };
-        if let Err(error) = decoder.send(&packet) {
+    let mut has_more = true;
+    while has_more {
+        let packet = demuxer.next_sound().unwrap_or_else(|error| {
+            decoded.end = Err(error);
+            None
+        });
+        if let Err(error) = send(&mut *decoder, packet.as_ref()) {
             decoded.end = Err(error);
             break;
         }
+        has_more = packet.is_some();
         while let Some(buffer) = decoder.receive()? {
             assert_eq!(buffer.samples.len() % channels, 0);
             assert!(!buffer.samples.is_empty());
@@ -261,8 +270,9 @@ impl Seeking {
         let channels = usize::from(all.track.config.channels);
         let mut next = to as usize;
         while next < (to as usize + 6_000).min(all.frames()) {
-            let packet = self.demuxer.next_sound().unwrap().expect(&what);
-            self.decoder.send(&packet).unwrap();
+            let packet = self.demuxer.next_sound().unwrap();
+            let before = next;
+            send(&mut *self.decoder, packet.as_ref()).unwrap();
             while let Some(buffer) = self.decoder.receive().unwrap() {
                 let start = buffer.start as usize;
                 let end = start + buffer.samples.len() / channels;
@@ -280,6 +290,7 @@ impl Seeking {
                 );
                 next = end;
             }
+            assert!(packet.is_some() || next > before, "{what}: no more");
         }
         // Something that is left, for the next one to be without.
         if let Some(packet) = self.demuxer.next_sound().unwrap() {

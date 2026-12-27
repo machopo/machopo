@@ -43,7 +43,7 @@ fn a_set_says_what_ffmpeg_does() {
             let colors = (sps.matrix, sps.is_full_range);
             assert_eq!(colors, (matrix, full_range), "{name}");
         }
-        assert!(sps.is_8_bit_420, "{name}");
+        assert!(sps.samples.is_8_bit_420(), "{name}");
         assert_eq!(sps.has_fields, name == "h264_interlaced", "{name}");
         // Each has its packet's place for a time.
         let shown: Vec<_> = frames
@@ -59,5 +59,5 @@ fn a_set_says_what_ffmpeg_does() {
     }
     let clip = clip!("h264_10bit");
     let sets = ParameterSets::of_record(&clip.extradata).unwrap();
-    assert!(!Sps::read(sets.sps[0]).unwrap().is_8_bit_420);
+    assert!(!Sps::read(sets.sps[0]).unwrap().samples.is_8_bit_420());
 }

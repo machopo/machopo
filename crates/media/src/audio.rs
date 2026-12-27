@@ -103,13 +103,26 @@ pub struct AudioBuffer {
 
 /// Decodes a track (Chromium's `media::AudioDecoder`).
 pub trait AudioDecoder: Send {
-    /// Takes the next packet. One that is broken gives no sound, and the next
-    /// ones do again. After an error the decoder is of no use.
+    /// Takes the next packet. One that is broken gives no sound, or what the decoder
+    /// makes up for it, and the next ones do again. After an error the decoder is of
+    /// no use.
     fn send(&mut self, packet: &AudioPacket) -> Result<(), Error>;
 
     /// What there is of the packets so far, without the frames that aren't
     /// played: a buffer at a time, until there is none.
     fn receive(&mut self) -> Result<Option<AudioBuffer>, Error>;
+
+    /// How many frames of what it was sent are still to come: with the next packet, or
+    /// once it is told that there is none.
+    fn held(&self) -> u32 {
+        0
+    }
+
+    /// Nothing follows what it was sent, and the next packet is from elsewhere: whether
+    /// there is more to receive (Chromium's `DecoderBuffer::CreateEOSBuffer`).
+    fn finish(&mut self) -> Result<bool, Error> {
+        Ok(false)
+    }
 
     /// What it was sent is forgotten: the next packet is from elsewhere.
     fn reset(&mut self);

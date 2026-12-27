@@ -1,6 +1,6 @@
 //! The sounds that the tests decode, and what they decode them with.
 
-use media_platform::{AacDecoder, AacFormat, AacKind};
+use media_platform::{AacDecoder, AacFormat, AacKind, Error};
 
 pub const LOW_COMPLEXITY: AacFormat = AacFormat {
     kind: AacKind::LowComplexity,
@@ -68,12 +68,27 @@ macro_rules! clip {
 }
 pub(crate) use clip;
 
+/// What comes as a decoder is sent `packet`: its sound, or that of the one before it.
+pub fn next(decoder: &mut AacDecoder, packet: &[u8]) -> Option<Result<Vec<f32>, Error>> {
+    #[cfg(target_os = "macos")]
+    let sound = decoder.decode(packet).map(Some);
+    #[cfg(windows)]
+    let sound = decoder.decode(packet);
+    sound.map(|sound| sound.map(<[f32]>::to_vec)).transpose()
+}
+
+/// What comes of `packets`, though more may follow.
+pub fn decode_some(decoder: &mut AacDecoder, packets: &[Vec<u8>]) -> Vec<f32> {
+    let sounds = packets.iter().filter_map(|packet| next(decoder, packet));
+    sounds.flat_map(Result::unwrap).collect()
+}
+
 /// All of a sound.
 pub fn decode(decoder: &mut AacDecoder, packets: &[Vec<u8>]) -> Vec<f32> {
-    let mut all = Vec::new();
-    for packet in packets {
-        all.extend_from_slice(decoder.decode(packet).unwrap());
-    }
+    #[cfg_attr(target_os = "macos", expect(unused_mut, reason = "it has given all"))]
+    let mut all = decode_some(decoder, packets);
+    #[cfg(windows)]
+    all.extend_from_slice(decoder.finish().unwrap().unwrap_or_default());
     all
 }
 

@@ -160,6 +160,8 @@
 | `media_ffmpeg` 改 glibc 的設定時（`crates/media_ffmpeg/src/memory.rs` 的 `mallopt`），別的 thread 正在 `malloc`、`free` | man page 說它不是 thread-safe；glibc 沒有 ThreadSanitizer 的標記，碰巧同時發生時也看不出來 | `crates/media_ffmpeg/soundness.md` 寫著讀過 glibc 的哪裡：`free` 本來就在任何 thread 不加 lock 改同樣的數字 | 換到別的 libc（例如 musl），或 glibc 改寫 `malloc` 時重看 |
 | FFmpeg 的解碼器的四個 fuzzer（`python3 scripts/test.py media_ffmpeg fuzz`） | 每天的 CI 只跑 20 分鐘，一種格式一個 process；帶檢查的 FFmpeg 沒有組合語言，組合語言裡的越界只在剛好當掉時看得到；同一個 struct 裡面的越界、讀到封包後面 64 個零裡面的，AddressSanitizer 看不到；data race 看不到 | 語料每天留下來接著用；找到的輸入全部再用平常的那一份跑一次；上游自己的 fuzz（OSS-Fuzz）也在找同樣的東西；renderer 的 sandbox 關住剩下的 | 有新的功能（交錯、多個 slice 這類）沒有走到時加一個用到它的樣本 |
 | `media_platform` 相信系統的 AAC 解碼器的部分裡，開失敗時自己放掉記憶體、可以換 thread（`crates/media_platform/soundness.md` 的 A2、A3） | 系統的程式沒有原始碼，也沒有 AddressSanitizer 和 ThreadSanitizer 的標記 | 開失敗時不再碰它，猜錯只是漏一塊記憶體；換 thread 的測試跑過 8 條 | 系統換大版本時照 `soundness.md` 的「換了系統版本時」重看 |
+| Windows 的 AAC 和 H.264 解碼器可以換 thread、不會寫到給它的空間以外（`crates/media_platform/soundness.md` 的 W3、W5） | 同上。空間裡面多寫了什麼看得到，外面看不到 | 給的空間至少是最多會用到的，解碼器也說得出空間多大；改壞的封包 AAC 和 H.264 都跑過約 5 萬次，沒有當掉 | 同上 |
+| Windows 11 以外的版本，和 N 版上的 AAC 和 H.264 | 只有一台 Windows | 找不到解碼器時是播不了，不是當掉 | 有別的版本時跑 `cargo test -p media_platform`；N 版在虛擬機器裡試 |
 | macOS 26 以外的版本上有沒有同樣的 AAC 解碼器（`crates/media_platform/src/macos/library.rs` 的三個名字） | 只有一台 Mac，CI 沒有 macOS | 找不到時是播不了，不是當掉；在那個版本上跑 `cargo test -p media_platform` 就看得出來 | 有別的版本的 Mac 時跑一次 |
 | FFmpeg 有沒有我們還沒有的修正（每天的 CI 的 `ffmpeg-release`） | 只看出了的修正版：已經在 `release/9.1` 分支上、還沒出版的看不到，只在 `master` 上、還沒有拿進那個分支的也看不到（2026-12-24 看過一次，有 17 條在我們編進去的部分，幾條是越界和 use-after-free，都拿進 `machopo-v9.1-2` 了）；也不說那一版修的東西在不在我們編進去的部分；這個系列不再出修正版時沒有東西會說 | 失敗時印出兩版之間的 commit 的網址；新的系列每天都印在 log 裡 | 看到 FFmpeg 公布的漏洞碰到這四個解碼器、修正還沒出版時，照 fork 的 `README.machopo.md` 只拿那一個；fork 每次發 release 之前，看一遍 `master` 在那個系列之後改過這些檔案的 commit |
 | 網頁讀過緩衝區結尾時看不到別人的資料（`gl_angle` 的 `EGL_CONTEXT_OPENGL_ROBUST_ACCESS_EXT`），在每一種顯示卡上 | Linux 和 Windows 上是驅動守的，測試只看得到跑測試的那一個；CI 上是 lavapipe | `crates/gl_angle/soundness.md` 的 A10；`a_draw_beyond_the_buffers_end_sees_nothing_of_anothers`，在 AMD（Linux 的 Mesa、Windows）和 lavapipe 上過 | 換到沒試過的顯示卡時跑一次 `cargo test -p gl_angle` |
@@ -461,6 +463,15 @@
 
 - 不看 `ProduceOutputPackets` 的回傳值時看不出：出錯時它不寫 `status`，留著的 0 一樣當成壞封包，只是多重設一次，而它出錯時本來就會重設自己。
 - 要的 frame 數說少了也看不出：它不看，照那一種的長度給。
+
+**Windows 的系統解碼器收到的訊息和給的東西（`media_platform` 的 `windows/transform.rs`、`windows/aac_decoder.rs`、`windows/h264_decoder.rs`）**
+
+- 開始和結束的通知（`MFT_MESSAGE_NOTIFY_START_OF_STREAM`、`MFT_MESSAGE_NOTIFY_END_OF_STREAM`）、重新開始後第一包的 `MFSampleExtension_Discontinuity`：少了或多了，解出來的都一樣。照 Media Foundation 的說明留著，別的版本可能要看。
+- AAC 一包出來兩段算錯誤（`receive_sound`）、要的空間太大就不開（`Samples::room`）：它從來不這樣做，防著不照說明的版本。
+- H.264 用幾條 thread（`CODECAPI_AVDecNumWorkerThreads`）只差在快慢；說不要用顯示卡（`CODECAPI_AVDecVideoAcceleration_H264`）、說可能是交錯的（`MF_MT_INTERLACE_MODE`）少了也一樣：沒有給它顯示卡，交錯與否它自己從 SPS 看。
+- H.264 的裁切不先拿掉（`media` 的 `platform_video_decoder` 的 `is_uncropped`）：要 I420 時系統照樣給整張；拿掉是不想靠這個說明裡沒寫的。重新開始時不叫它忘掉（`reset`）、不清掉還沒來的（`coming`）：之前的畫面還是會來，但是號碼對不上，一樣丟掉。
+- 畫面有沒有寫滿，buffer 的大小和裡面有多少兩個都看（`VideoFrame::new`）：少看前一個也一樣，裡面的不會比 buffer 多。
+- 畫面用完沒有 `Unlock`：它的 buffer 是一般的記憶體，鎖著一樣能寫。別種 buffer 不是這樣。
 
 **聲音的通道的 renderer 那一端說 Browser 可以附 handle（`protocol` 的 `audio.rs` 的 `config` 的 `peer_may_attach`）**
 

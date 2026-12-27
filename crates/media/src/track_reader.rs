@@ -11,7 +11,7 @@ use crate::Error;
 use crate::audio::{AudioBuffer, AudioConfig, AudioDecoder, AudioPacket};
 use crate::audio_converter::AudioConverter;
 use crate::demuxer::{Demuxer, Packet, Sought};
-use crate::packet_times::{most_off, ticks_by, ticks_until};
+use crate::packet_times::{most_off, scale, ticks_by, ticks_until};
 use crate::video::{VideoConfig, VideoPacket};
 
 /// The most silence that is made up at once, in frames: what is missing may be
@@ -188,11 +188,8 @@ impl Sound {
     }
 
     /// What it is sent from now on is of `config`. All that its decoder had to give was
-    /// received.
+    /// received, after nothing was to follow.
     fn change(&mut self, config: AudioConfig) -> Result<(), Error> {
-        if config == self.config {
-            return Ok(());
-        }
         let own = format_of(&config)?;
         self.decoder = crate::audio_decoder(&config)?;
         self.config = config;
@@ -218,10 +215,19 @@ impl Sound {
         }
     }
 
+    /// See [`AudioDecoder::held`]: so many frames as they are played.
+    fn held(&self) -> u64 {
+        let held = self.decoder.held().into();
+        scale(held, self.format.sample_rate, self.config.sample_rate)
+    }
+
     /// Nothing follows what it was sent: whether there is more to receive.
-    fn finish(&mut self) -> bool {
+    fn finish(&mut self) -> Result<bool, Error> {
+        if self.decoder.finish()? {
+            return Ok(true);
+        }
         let converter = self.converter.as_mut();
-        converter.is_some_and(AudioConverter::finish)
+        Ok(converter.is_some_and(AudioConverter::finish))
     }
 
     fn reset(&mut self) {
@@ -375,13 +381,28 @@ impl Open {
                             sound.decoder.send(&packet)?;
                             continue;
                         }
+                        Some(Kept::Config(config)) if config == sound.config => continue,
                         Some(Kept::Config(config)) => {
-                            sound.change(config)?;
+                            if sound.decoder.finish()? {
+                                self.packets.push_front(Kept::Config(config));
+                            } else {
+                                sound.change(config)?;
+                            }
                             continue;
                         }
-                        // A page may still give more of it, which is only not known yet.
-                        None if self.demuxer.audio_to().is_none() && sound.finish() => continue,
-                        None => return Ok(self.is_silent(from)),
+                        None => {
+                            let to = from.saturating_add(sound.held());
+                            let is_last = match self.demuxer.audio_to() {
+                                _ if self.is_over => true,
+                                Some(next) => !follows(next, to, self.demuxer.rate()),
+                                // Of a file that has only sound it isn't known.
+                                None => self.demuxer.video().is_some(),
+                            };
+                            if is_last && sound.finish()? {
+                                continue;
+                            }
+                            return Ok(self.is_silent(from));
+                        }
                     },
                 },
             };
@@ -404,10 +425,11 @@ impl Open {
     fn is_silent(&self, from: u64) -> Option<Read> {
         let rate = self.demuxer.rate();
         let sound = self.sound.as_ref().filter(|_| !self.is_over);
+        let held = sound.map_or(0, Sound::held);
         let to = match sound.and_then(|_| self.demuxer.audio_to()) {
-            // It may follow all the same, or the decoder may have some of it left.
-            Some(sound) if sound.saturating_sub(from) <= most_off(rate) => return None,
-            Some(sound) => sound,
+            // The decoder may have some of it left, too.
+            Some(next) if follows(next, from.saturating_add(held), rate) => return None,
+            Some(next) => next,
             // It is over: as far as there are pictures.
             None => ticks_by(self.video_to()?, rate),
         };
@@ -446,6 +468,12 @@ impl Open {
     }
 }
 
+/// Whether sound that a file has from `next` on may follow what ends at frame `to`: some
+/// files aren't that exact.
+fn follows(next: u64, to: u64, rate: u32) -> bool {
+    next.saturating_sub(to) <= most_off(rate)
+}
+
 /// How many samples `frames` have.
 fn samples(frames: u64, channels: usize) -> usize {
     usize::try_from(frames)
@@ -455,6 +483,9 @@ fn samples(frames: u64, channels: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
     use gfx::{Size, VideoRotation};
 
     use super::*;
@@ -510,6 +541,56 @@ mod tests {
         fn reset(&mut self) {}
     }
 
+    /// The same, but the sound of a packet comes with the next one, or once there is
+    /// none: how often it was told so.
+    #[derive(Default)]
+    struct Late {
+        ready: Option<AudioBuffer>,
+        late: Option<AudioPacket>,
+        finished: Arc<AtomicU32>,
+    }
+
+    impl Late {
+        fn next(&mut self, packet: Option<AudioPacket>) {
+            assert_eq!(self.ready, None);
+            if let Some(packet) = std::mem::replace(&mut self.late, packet) {
+                let mut numbers = Numbers(None);
+                numbers.send(&packet).unwrap();
+                self.ready = numbers.0;
+            }
+        }
+    }
+
+    impl AudioDecoder for Late {
+        fn send(&mut self, packet: &AudioPacket) -> Result<(), Error> {
+            self.next(Some(packet.clone()));
+            Ok(())
+        }
+
+        fn receive(&mut self) -> Result<Option<AudioBuffer>, Error> {
+            Ok(self.ready.take())
+        }
+
+        fn held(&self) -> u32 {
+            self.late
+                .as_ref()
+                .map_or(0, |packet| packet.data.len() as u32)
+        }
+
+        #[expect(clippy::disallowed_methods, reason = "it is told a few times")]
+        fn finish(&mut self) -> Result<bool, Error> {
+            if self.late.is_some() {
+                self.finished.fetch_add(1, Ordering::Relaxed);
+            }
+            self.next(None);
+            Ok(self.ready.is_some())
+        }
+
+        fn reset(&mut self) {
+            (self.ready, self.late) = (None, None);
+        }
+    }
+
     /// How the tests' sound is coded: so many frames a second, of one channel.
     const RATE: u32 = 8_000;
 
@@ -535,6 +616,20 @@ mod tests {
             decoder: Box::new(Numbers(None)),
             converter: None,
         }
+    }
+
+    /// By a [`Late`] one, and how often it was told that nothing follows.
+    fn late() -> (Sound, Arc<AtomicU32>) {
+        let decoder = Late::default();
+        let finished = Arc::clone(&decoder.finished);
+        let decoder = Box::new(decoder);
+        (
+            Sound {
+                decoder,
+                ..numbers()
+            },
+            finished,
+        )
     }
 
     fn reader_of(demuxer: impl Demuxer + 'static, sound: Option<Sound>) -> TrackReader {
@@ -568,6 +663,47 @@ mod tests {
             all.push(samples);
         }
         all
+    }
+
+    /// A decoder starts anew where it is told that nothing follows, which is heard: so it
+    /// isn't told so where it isn't known.
+    #[test]
+    fn sound_may_come_a_packet_late() {
+        let (sound, finished) = late();
+        let buffers = vec![(0, 4), (4, 3), (10_000, 2), (10_002, 2)];
+        let demuxer = Buffers(buffers.into_iter(), self::sound());
+        let mut reader = reader_of(demuxer, Some(sound));
+        let (mut from, mut all) = (0, Vec::new());
+        while let Ok(samples) = next(&mut reader, from) {
+            from += samples.len() as u64;
+            all.push(samples.len());
+        }
+        assert_eq!(all, [4, 3, 4_096, 4_096, 1_801, 2, 2]);
+        assert_eq!(finished.load(Ordering::Relaxed), 1);
+        assert_eq!(next(&mut reader, from), Err(Some(10_004)));
+
+        // Nor is what it still had heard after it was sent elsewhere.
+        let (sound, _) = late();
+        let demuxer = Buffers(vec![(0, 4), (4, 4), (100, 2)].into_iter(), self::sound());
+        let mut reader = reader_of(demuxer, Some(sound));
+        assert_eq!(next(&mut reader, 0).map(|samples| samples.len()), Ok(4));
+        reader.seek(100).unwrap();
+        assert_eq!(next(&mut reader, 100), Ok(vec![100.0, 101.0]));
+    }
+
+    #[test]
+    fn what_is_held_is_as_long_as_it_is_played() {
+        let (mut sound, _) = late();
+        sound.format.sample_rate = 6 * RATE;
+        assert_eq!(sound.held(), 0);
+        let packet = AudioPacket {
+            data: vec![0; 10].into(),
+            start: 0,
+            skip_start: 0,
+            skip_end: 0,
+        };
+        sound.decoder.send(&packet).unwrap();
+        assert_eq!(sound.held(), 60);
     }
 
     #[test]
@@ -915,6 +1051,40 @@ mod tests {
         assert_eq!(all(both(packets)), expected);
     }
 
+    /// What the decoder still has is no silence. It is told to give that if it is known
+    /// that nothing follows it, and not only thought so.
+    #[test]
+    fn late_sound_comes_before_the_silence_after_it() {
+        let read = |packets: &[Of]| {
+            let (sound, finished) = late();
+            let mut reader = reader_of(both(packets.iter().copied()), Some(sound));
+            let all = all_from(&mut reader, 0);
+            (all, finished.load(Ordering::Relaxed))
+        };
+        // What is missing is less than a twentieth of a second.
+        let packets = [Heard(0), Picture(0), Heard(2), Picture(1)];
+        let expected = vec![
+            Got::Picture(0),
+            Got::Samples(0, SHOWN),
+            Got::Silence(SHOWN),
+            Got::Samples(2 * SHOWN, SHOWN),
+            Got::Picture(1),
+            Got::End(Some(3 * SHOWN)),
+        ];
+        assert_eq!(read(&packets), (expected, 1));
+        // Here it is more, and nobody has to read on to know it.
+        let packets = [Heard(0), Picture(0), Heard(3), Picture(1)];
+        let expected = vec![
+            Got::Samples(0, SHOWN),
+            Got::Silence(2 * SHOWN),
+            Got::Picture(0),
+            Got::Samples(3 * SHOWN, SHOWN),
+            Got::Picture(1),
+            Got::End(Some(4 * SHOWN)),
+        ];
+        assert_eq!(read(&packets), (expected, 2));
+    }
+
     /// Its time goes on all the same, in one piece: that takes no room.
     #[test]
     fn a_file_may_have_only_pictures() {
@@ -989,6 +1159,11 @@ mod tests {
             self.left[0].video()
         }
 
+        /// What a page has yet to give goes on where the sound ends.
+        fn audio_to(&self) -> Option<u64> {
+            self.left.iter().find_map(Both::audio_to)
+        }
+
         fn next_packet(&mut self) -> Result<Option<Packet>, Error> {
             let packet = self.left[0].next_packet()?;
             self.is_waiting = packet.is_none() && self.left.len() > 1;
@@ -1008,11 +1183,15 @@ mod tests {
     }
 
     fn pieces<const N: usize>(pieces: [&[Of]; N]) -> TrackReader {
+        pieces_by(numbers(), pieces)
+    }
+
+    fn pieces_by<const N: usize>(sound: Sound, pieces: [&[Of]; N]) -> TrackReader {
         let pieces = Pieces {
             left: pieces.map(|piece| both(piece.iter().copied())).into(),
             is_waiting: false,
         };
-        reader_of(pieces, Some(numbers()))
+        reader_of(pieces, Some(sound))
     }
 
     #[test]
@@ -1044,6 +1223,27 @@ mod tests {
             Got::End(Some(3 * SHOWN)),
         ];
         assert_eq!(all, expected);
+    }
+
+    /// What follows is only not known yet: the decoder isn't told that nothing does.
+    #[test]
+    fn late_sound_waits_for_what_is_not_there_yet() {
+        let (sound, finished) = late();
+        let of: [&[Of]; 3] = [&[Heard(0), Heard(1), Picture(0)], &[], &[Heard(2)]];
+        let mut reader = pieces_by(sound, of);
+        assert_eq!(got(&mut reader, 0, true), Got::Samples(0, SHOWN));
+        assert_eq!(got(&mut reader, SHOWN, true), Got::Picture(0));
+        for _ in 0..2 {
+            assert_eq!(got(&mut reader, SHOWN, true), Got::NotYet);
+        }
+        assert_eq!(finished.load(Ordering::Relaxed), 0);
+        let expected = [
+            Got::Samples(SHOWN, SHOWN),
+            Got::Samples(2 * SHOWN, SHOWN),
+            Got::End(Some(3 * SHOWN)),
+        ];
+        assert_eq!(all_from(&mut reader, SHOWN), expected);
+        assert_eq!(finished.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -1185,6 +1385,7 @@ mod tests {
     /// What a page gives.
     struct Page {
         track: AudioTrack,
+        played_at: Option<u32>,
         packets: VecDeque<Packet>,
         all: VecDeque<Packet>,
     }
@@ -1203,6 +1404,7 @@ mod tests {
             let all = packets.clone();
             Self {
                 track,
+                played_at: Some(48_000),
                 packets,
                 all,
             }
@@ -1220,7 +1422,7 @@ mod tests {
         }
 
         fn played_at(&self) -> Option<u32> {
-            Some(48_000)
+            self.played_at
         }
 
         fn next_packet(&mut self) -> Result<Option<Packet>, Error> {
@@ -1306,6 +1508,43 @@ mod tests {
         let first = next(&mut reader, 0).unwrap();
         reader.seek(0).unwrap();
         assert_eq!(next(&mut reader, 0), Ok(first));
+    }
+
+    /// A page may say again what it is, which changes nothing.
+    #[test]
+    fn late_sound_comes_before_what_it_changes_to() {
+        let packet = |start, data: Vec<u8>| {
+            Packet::Audio(AudioPacket {
+                data: data.into(),
+                start,
+                skip_start: 0,
+                skip_end: 0,
+            })
+        };
+        let same = sound().config;
+        let other = AudioConfig {
+            codec: AudioCodec::PcmS16,
+            ..same.clone()
+        };
+        let packets = [
+            Packet::AudioConfig(same.clone()),
+            packet(0, vec![0; 4]),
+            Packet::AudioConfig(same),
+            packet(4, vec![0; 3]),
+            Packet::AudioConfig(other),
+            packet(7, 0x4000_i16.to_le_bytes().repeat(2)),
+        ];
+        let (sound, finished) = late();
+        let page = Page {
+            played_at: None,
+            ..Page::of(packets)
+        };
+        let mut reader = reader_of(page, Some(sound));
+        assert_eq!(next(&mut reader, 0), Ok(vec![0.0, 1.0, 2.0, 3.0]));
+        assert_eq!(next(&mut reader, 4), Ok(vec![4.0, 5.0, 6.0]));
+        assert_eq!(finished.load(Ordering::Relaxed), 1);
+        assert_eq!(next(&mut reader, 7), Ok(vec![0.5; 2]));
+        assert_eq!(next(&mut reader, 9), Err(Some(9)));
     }
 
     /// Nothing of a config that no decoder takes is played, nor is it left out.

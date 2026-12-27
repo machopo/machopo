@@ -16,7 +16,7 @@ use sunaba::windows::{
 };
 
 use crate::automation_pipe::{Browser, renderer_pids, script};
-use crate::renderer_process::{MACHOPO, RunningRenderer, decode_four_pictures};
+use crate::renderer_process::{MACHOPO, RunningRenderer, decode_four_pictures, packets_of};
 
 /// The flags of mitigation `which` of the process `id`.
 pub(crate) fn flags(id: u32, which: Mitigation) -> u32 {
@@ -524,12 +524,47 @@ fn a_renderer_ends_on_a_dll_it_cant_load_and_says_which() {
     );
 }
 
-/// A renderer decodes the page's video itself: FFmpeg starts its threads and
-/// asks what the processor can do, inside. It has the executable import a DLL
+/// A renderer has FFmpeg decode what the system doesn't: that starts its threads
+/// and asks what the processor can do, inside. It has the executable import a DLL
 /// of the system's, `bcrypt.dll`, which has to load there too.
 #[test]
 fn a_video_is_decoded_in_the_sandbox() {
     let attempt = decode_four_pictures();
     let attempt: Vec<&str> = attempt.iter().map(String::as_str).collect();
     assert_eq!(probe(&attempt), Outcome::Ok(4));
+}
+
+/// H.264 is the system's to decode, which it does inside with nothing but what was
+/// loaded before, on threads of its own.
+#[test]
+fn a_video_is_decoded_by_the_system_in_the_sandbox() {
+    use base64::prelude::{BASE64_STANDARD, Engine as _};
+    use media_base::h264::{ParameterSets, length_bytes, to_annex_b};
+
+    let clip = include_bytes!("../../../media_ffmpeg/tests/samples/h264_cropped.packets");
+    let (extradata, packets) = packets_of(clip);
+    let bytes = |base64: &String| BASE64_STANDARD.decode(base64).unwrap();
+    let extradata = bytes(&extradata);
+    let mut stream = ParameterSets::of_record(&extradata).unwrap().to_annex_b();
+    let mut attempt = vec!["decode-by-system".to_owned()];
+    for packet in &packets {
+        stream.extend(to_annex_b(&bytes(packet), length_bytes(&extradata)));
+        attempt.push(BASE64_STANDARD.encode(&stream));
+        stream.clear();
+    }
+    let attempt: Vec<&str> = attempt.iter().map(String::as_str).collect();
+    assert_eq!(probe(&attempt), Outcome::Ok(4));
+}
+
+/// So is AAC, which it decodes inside with nothing but what was
+/// loaded before: this one has all that there is to it, two channels made from one
+/// and the upper half from the lower.
+#[test]
+fn a_sound_is_decoded_in_the_sandbox() {
+    let clip = include_bytes!("../../../media_ffmpeg/tests/samples/he_aac_v2.packets");
+    let (_, packets) = packets_of(clip);
+    assert_eq!(packets.len(), 12);
+    let mut attempt = vec!["decode-sound"];
+    attempt.extend(packets.iter().map(String::as_str));
+    assert_eq!(probe(&attempt), Outcome::Ok(12 * 2_048));
 }

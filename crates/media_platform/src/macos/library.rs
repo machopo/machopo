@@ -25,10 +25,15 @@ struct Library {
 
 static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
 
-/// Finds the decoders, and says whether they are there. It reads a file, so it is
-/// for before the process goes into a sandbox where it no longer can; what is
-/// decoded after that needs nothing else. Whoever is in no sandbox needn't call it.
-pub fn load() -> bool {
+/// Finds the decoders. It reads a file, so it is for before the process goes into a
+/// sandbox where it no longer can; what is decoded after that needs nothing else.
+/// Whoever is in no sandbox needn't call it.
+pub fn load() {
+    library();
+}
+
+/// Whether there are decoders of AAC.
+pub fn has_aac() -> bool {
     library().is_some()
 }
 

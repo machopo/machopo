@@ -10,4 +10,4 @@ mod decoder;
 mod library;
 
 pub use decoder::AacDecoder;
-pub use library::load;
+pub use library::{has_aac, load};

@@ -52,8 +52,9 @@ fn the_systems_software_decodes_a_video() {
     assert!(!said.contains("can't go on"), "{said}");
 }
 
-/// H.264 can be played where this program has a decoder of its own, wherever that runs, and
-/// on macOS, whose decoders are used, if there is a GPU process. Sound is the renderer's.
+/// H.264 can be played where the renderer has a decoder of it, this program's own or
+/// Windows', wherever that runs, and on macOS if there is a GPU process, whose system's are
+/// used. Sound is the renderer's.
 #[test]
 fn what_can_be_played_goes_by_where_it_is_decoded() {
     const ASKED: &str = "
@@ -62,7 +63,8 @@ fn what_can_be_played_goes_by_where_it_is_decoded() {
         const video = document.createElement('video');
         return [h264, aac].map(type =>
           [video.canPlayType(type) === 'probably', MediaSource.isTypeSupported(type)]);";
-    let has_its_own = !cfg!(target_os = "macos") && media_ffmpeg::VideoCodec::H264.has_decoder();
+    let has_ffmpegs = !cfg!(target_os = "macos") && media_ffmpeg::VideoCodec::H264.has_decoder();
+    let has_its_own = cfg!(windows) || has_ffmpegs;
     let server = server(&[("/", Route::ok("text/html", "<!DOCTYPE html>"))]);
     for viz_is in [GPU_PROCESS, "--in-process-gpu", "--single-process"] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_machopo"));

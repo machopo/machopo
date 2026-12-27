@@ -14,6 +14,7 @@ use crate::Error;
 use crate::video::{VideoCodec, VideoConfig, VideoPacket};
 use crate::video_decoder::{Received, Sent, VideoDecoder, VideoDecoderError};
 use crate::video_frame::{DecodedInfo, VideoFrame, VideoPixels};
+use crate::video_planes::PictureInMemory;
 
 /// What can be drawn, and a little more, as FFmpeg takes a row for up to 63
 /// pixels longer than it is.
@@ -61,7 +62,7 @@ impl FfmpegVideoDecoder {
             return Err(Error::NotSupported.into());
         }
         let time = Duration::from_micros(time);
-        let pixels = VideoPixels::InMemory(frame);
+        let pixels = VideoPixels::InMemory(PictureInMemory::of_ffmpeg(frame));
         Ok(Some(VideoFrame::new(&self.config, time, &info, pixels)))
     }
 }
