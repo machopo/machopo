@@ -10,7 +10,7 @@
 | 2. machopo 用上它（Linux），第一次量 Speedometer | ✅ | 2026-12-27 |
 | 3. 三個平台都編得過（fork 的 CI 試編） | ✅ | 2026-12-27 |
 | 4. 每天的 CI 提醒 V8 舊了 | ✅ | 2026-12-27 |
-| 5. 打開 V8 的 sandbox，第二次量 Speedometer；release，Windows 和 macOS 一次測完，merge 回 `main` | | |
+| 5. 打開 V8 的 sandbox，第二次量 Speedometer；release，Windows 和 macOS 一次測完，merge 回 `main` | Linux 上做完、量完；等 release | |
 
 ## 驗收
 
@@ -100,7 +100,7 @@ fork 的 CI 試編一次（`0a99206`，沒有開 sandbox），不發 release：
 - **測試**：`ci_v8_test.py` 5 項、`ci_angle_test.py` 7 項，都過。
 - **mutation test**（`mutants-4.toml`）：10 個全部抓到。
 
-### 第 5 步（進行中）
+### 第 5 步（進行中；Linux 上做完了）
 
 本機編的、開了 sandbox 的 V8（release 和 debug），`Cargo.toml` 要等 release 才改。
 
@@ -121,6 +121,10 @@ fork 的 CI 試編一次（`0a99206`，沒有開 sandbox），不發 release：
   - 新的空位拿少了、同一種長度的空位沒有先看：各加一個檢查。
   - 系統沒有記憶體時，拿過的位址沒有還回來：解除上限之後把每一份都用滿一次。
   - 那個測試原本給固定的 1200 MB，V8 的 thread 的 stack 也算在裡面，CPU 多的機器會不夠；改成照當時用掉的加。
+
+**整個 workspace**：10,655 項都過，0 失敗；clippy 乾淨。
+
+**Speedometer**：和沒開 sandbox 的 16.0 比，20 個 suite 的幾何平均 −0.3%，分不出差別；記憶體的峰值 +2.9%。每個 suite 的數字在 RFC 0012 的 `progress.md`。
 
 **每次呼叫 DOM**（`bench.py calls`，沒開 → 開了，連同字串改成複製和自己的配置器）：
 
