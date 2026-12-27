@@ -12,7 +12,10 @@
 | 1b macOS 的 H.264：小影片也交給 VideoToolbox，硬體不行時用它的軟體解碼器 | ✅ | 2026-12-27 |
 | 1c `canPlayType()` 照有沒有解碼器回答 | ✅ | 2026-12-27 |
 | 1d macOS 的 machopo 不再用 FFmpeg 的 H.264 | ✅ | 2026-12-27 |
-| 2 Windows | | |
+| 2 Windows，動手之前：三個原型（AAC、只用 CPU 的 H.264、用顯示卡的 H.264） | ✅ 位置和做法定了（「已決定的事項」第 4、10、11 條） | 2026-12-27 |
+| 2a Windows 的 AAC：`media_platform` 的 Media Foundation，接進 `media` 和 renderer 的 sandbox | ✅ | 2026-12-27 |
+| 2b Windows 的 H.264，用 CPU：`media_platform` 的 Media Foundation，接進 `media` 和 renderer 的 sandbox | ✅ | 2026-12-27 |
+| 2c Windows 的 H.264，用顯示卡 | | |
 | 3 Linux | | |
 | 4 收尾：`grempreg` 一次拿掉三個平台的 H.264 和 AAC | | |
 
@@ -25,6 +28,14 @@
 | | 檔案沒說自己是 HE-AAC 時看得出來，5.1 的也是 | 同上，`a_packet_shows_what_it_is` |
 | | 改壞的封包：是錯誤，或一樣長、都是有限的數的聲音；之後照樣解 | 同上，`bad_data.rs` |
 | | 解碼器只寫它該寫的那麼多 | 同上，`nothing_is_written_but_what_was_said` |
+| | MP4、`.aac` 裡的 AAC 播得了，拖曳、開頭和結尾要丟掉的都和以前一樣 | `cargo test -p media` |
+| | 在 renderer 的 sandbox 裡解得了，sandbox 的設定沒有改 | `cargo test -p shell --test it a_sound_is_decoded_in_the_sandbox` |
+| Windows 的 AAC | LC、HE-AAC 兩版和 FFmpeg 解出來的一樣（LC 裡只說是雜音的部分除外） | `cargo test -p media_platform`，`decode.rs` |
+| | 3 到 6 個聲道，每個在對的位置；取樣率低的 LC 不會被當成 HE-AAC | 同上，`channels.rs` |
+| | 聲音是哪一包的、結尾、拖曳；壞封包之後像沒有壞過，或像從那裡重新開始 | 同上，`late.rs` |
+| | 改壞的封包：是錯誤，或一樣長、不太大聲的聲音 | 同上，`bad_data.rs` |
+| | 解碼器只寫它說的那麼多 | 同上，`nothing_is_written_but_what_is_said` |
+| | 晚一包的聲音不會變成靜音，也不會在還有後續時就收尾；換設定時前一種的最後一段不漏 | `cargo test -p media --lib late_sound`、`sound_may_come_a_packet_late` |
 | | MP4、`.aac` 裡的 AAC 播得了，拖曳、開頭和結尾要丟掉的都和以前一樣 | `cargo test -p media` |
 | | 在 renderer 的 sandbox 裡解得了，sandbox 的設定沒有改 | `cargo test -p shell --test it a_sound_is_decoded_in_the_sandbox` |
 | macOS 的 H.264，不用硬體 | 每一張和 FFmpeg 解的逐 byte 相同：從頭、從中間的 key frame、留著 8 張、中途換大小和範圍、前幾張不顯示、32 部同時解；小的、裁切的、交錯的也是 | `cargo test -p viz --lib by_the_systems_software` |
@@ -40,6 +51,13 @@
 | | renderer 這一側：新的通道接上時叫醒等的人，沒有人會來時也是；剛死、還沒聽說的那一個不算 | `cargo test -p renderer --lib video_decoder` |
 | | 整條路：GPU process 沒了、換新的，網頁上接著播；每次都弄掉它的影片、沒有新的會來，都是 `MediaError` | `cargo test -p browser --test it gpu_process` |
 | macOS 的 H.264，用硬體 | 64 × 64 起的，和以前收的，都和 FFmpeg 解的一樣 | 手動，要顯示卡：`docs/testing.md` 的「測試的種類」裡顯示卡的解碼器那一列 |
+| Windows 的 H.264，用 CPU | 每一張和 FFmpeg 解的逐 byte 相同：1 條和 3 條 thread、小的、裁切的、交錯的、黑白的、中途換大小、重新開始、留著畫面 | `cargo test -p media_platform`，`h264.rs` |
+| | 畫面是哪一包的；有了就給，最多壓著兩張；太小、太大、別種的都說不行 | 同上 |
+| | 改壞的封包：是錯誤，或完整的畫面 | 同上，`nothing_comes_of_broken_packets_but_pictures_or_an_error` |
+| | 解碼器只寫那張畫面那麼多，空間不夠時不寫 | 同上，`nothing_is_written_but_the_picture`、`nothing_is_written_where_there_is_no_room` |
+| | 播放流程拿到的（時間、大小、比例、顏色、裁切）和 FFmpeg 的一樣；不顯示的不出現；沒有畫面的封包是錯誤 | `cargo test -p media --test it video_decoder` |
+| | 逐包讀參數的那一份，macOS 和 Windows 的規則各自照自己的 | `cargo test -p media_base h264_stream`、`cargo test -p viz --lib h264_stream` |
+| | 在 renderer 的 sandbox 裡解得了，sandbox 的設定沒有改 | `cargo test -p shell --test it a_video_is_decoded_by_the_system_in_the_sandbox` |
 | 網頁問播不播得了 | 22 種寫法，各在三種情形（都有、沒有 AAC、沒有 H.264）下的回答 | `cargo test -p media --lib mime` |
 | | `canPlayType()`、`<source type>`、`isTypeSupported()`、`addSourceBuffer()`、`changeType()` 都照 host 說的，每次重新問 | `cargo test -p dom_api --test it decoders` |
 | | 自己的和 GPU process 的合起來；GPU process 換新的途中照樣算有，退回 Browser 的 process 就沒有 | `cargo test -p renderer --lib decoder`、`cargo test -p protocol --lib frame_sink_channel` |
@@ -223,3 +241,104 @@
 - 真的有好幾組參數的影片檔：手邊沒有，用自己組的參數試的。
 
 **限制**：沒有 GPU process 就播不了、同時最多 64 部、參數寫壞的播不了，寫在 `docs/limitations.md`。
+
+### 2：Windows，動手之前
+
+2026-12-27，Windows 11（build 26300），RX 7900 XTX。
+
+**第 1 段的 branch 在 Windows 上**（`346c805c`）
+
+- `cargo test --workspace`：10,613 個通過，1 個失敗，12 個略過。失敗的是 `gl_angle` 的 `a_draw_beyond_the_buffers_end_sees_nothing_of_anothers`（`GL_CONTEXT_LOST`，單獨跑 3 次都一樣），是 RFC 0273 的，這份沒有動到，記在那邊。
+- `test.py scenarios` 169 次都過；`cargo fmt --check`、clippy 和 `sanity.py` 都過。
+- Linux 編不過：`crates/browser/tests/it/gpu_process.rs` 只有 Linux 才編的一段少了參數。改了，還沒有在 Linux 上編過。
+
+**原型**（`prototype/windows/`；結果在 `details.md` 的「Media Foundation 的 AAC」和「Media Foundation 的 H.264，只用 CPU」）
+
+- 兩個都沒有碰顯示卡：沒有給解碼器 device，process 裡也沒有載入顯示卡的 DLL。
+- 查過的疑點：
+  - 3 到 6 個聲道的 AAC 整段比起來差很多，分段看只有第一段不同。
+  - 兩部左邊、上面有裁切的 H.264，每次解出來不完全一樣：先把輸出的空間填滿固定的值，看到它只寫裁切後那麼大的一塊，其餘沒有寫。
+  - 一部多個 slice 的 H.264 改壞之後，十幾次裡有一次差 199 個 byte。都在兩個 slice 的交界，差一點點，是它自己平行處理的先後，不是記憶體裡留下的東西。
+- 用顯示卡解的（`mf12`，經過電腦的主人同意）：跑了 57 次，一次一個，56 次之後影片引擎都是好的，最後一次換大小時當掉（12:36，`LiveKernelEvent` 141）：原型漏了 Ladybird 換大小前先收完的那一步，當掉之後對照它的程式才發現。重新開機、補上之後，再經過同意跑了 15 次，10,500 張，換大小 374 次，全部正常，事件記錄沒有新的（12:42 之後的三筆是重開機之前 12:40 那次的報告，重開機後才送出）。
+  - 中途以為順序錯了，是原型自己把最後幾張交錯了，改好就對。
+  - 同一天再經過同意，試好幾個解碼器同時（`--many`）：12 次，2 到 32 個，換大小 495 次，每次之後影片引擎都是好的，事件記錄沒有新的。比過的 31,140 張都和 CPU 解的相同。弄壞的封包試到一半先停下來，還沒有結論。
+  - 沒叫 `MFStartup` 會卡住：一開始只解 5 張看不出來，以為是偶爾才有；改成 60 張、兩種交錯各跑 10 次才確定。
+
+### 2a：Windows 的 AAC
+
+2026-12-27，Windows 11（build 26300）。不碰顯示卡。
+
+**測試**（最後的程式）
+
+| 跑了什麼 | 結果 |
+| --- | --- |
+| `cargo test --workspace`（顯示卡解碼的照平常略過） | 10,633 個通過，1 個失敗，12 個略過。失敗的是 `gl_angle` 的那一個，動手之前就這樣（上面） |
+| 其中 `media_platform` | 單元 4 個、整合 18 個；整合的連跑 30 次都過 |
+| 其中 `media` | 單元 247 個（新的 6 個）、整合 425 個 |
+| `python3 scripts/test.py players`（不用顯示卡解） | 21 個都過，裡面的聲音多半是 AAC |
+| `python3 scripts/test.py wpt html/semantics/embedded-content/media-elements media-source` | 1,411 項都和預期一樣 |
+| `python3 scripts/test.py scenarios video video-controls media-source audio` | 7 次都過 |
+| 用 `ffmpeg` 做的 LC，8,000 到 48,000 Hz、一個和兩個聲道，14 種 | 都看成 LC，長度和響度都對 |
+| `cargo clippy --workspace --all-targets`、`cargo fmt --check`、`sanity.py` 的八項 | 都過 |
+| `media_platform` 和 `media` 給 macOS、Linux 編的部分（`cargo clippy --target`，連測試） | 都過。沒有在那裡跑 |
+
+**mutation test**：57 條。6 條是等價的，2 條改寫之後就沒有了，其他的最後都抓到（其中兩條是卡住：封包太長時系統的解碼器不回來）。
+
+| 在哪裡 | 幾條 | 沒抓到的 |
+| --- | --- | --- |
+| `media_platform`：呼叫解碼器、晚的那一包、壞封包、是哪一種 | 32 | 第一次 11 條沒抓到：兩條補了樣本 `slow.packets`（取樣率低的 LC）；一條補了檢查（太大聲的值）；兩條是多餘的，改寫後就沒有了；六條是等價的（`docs/test-gaps.md` 的「等價、不用處理的 mutation」） |
+| `media`：什麼時候說後面沒有了、換設定、靜音、哪一段要播 | 24 | 第一次 2 條沒抓到：一條補了測試，另一條是那次沒有跑整合測試，加跑就抓到 |
+| `shell`：降權之前載入 | 1 | 抓到：`a_sound_is_decoded_in_the_sandbox` |
+
+**找到的問題**
+
+- **解碼前要先把輸出的 buffer 說成是空的**（`SetCurrentLength(0)`）：不然它說「還沒有東西」，什麼聲音都沒有。
+- **取樣率低的 LC 差點沒有人顧**：24,000 Hz 以下的，解碼器打開時先說自己是兩倍的取樣率，解了第一包才改回來。程式有照著改，但是沒有測試，是 mutation test 看出來的。
+- **封包的上限原本太高**：設成 65,536 個 byte，剛好那麼長的會讓系統的解碼器一直不回來。改成 8,192，規格裡 6 個聲道最多 4,608。也是 mutation test 看出來的。
+- **壞掉的封包，聲音會算到隔壁那一包**：叫它吐出留著的那一段時，那可能是壞封包後面那一包的。改成再單獨解一次確認。
+
+**沒有試的**
+
+- Windows 11 以外的版本，和沒有 Media Foundation 的 N 版。
+- 在視窗裡用耳朵聽。
+- 在 macOS 和 Linux 上跑。`media` 的播放流程多了「晚一包」的部分，那兩個平台也走得到，但是它們的解碼器不留東西。
+
+### 2b：Windows 的 H.264，用 CPU
+
+2026-12-27，Windows 11（build 26300）。不碰顯示卡。
+
+**測試**（最後的程式）
+
+| 跑了什麼 | 結果 |
+| --- | --- |
+| `cargo test --workspace`（顯示卡解碼的照平常略過） | 10,673 個通過，1 個失敗，12 個略過。失敗的是 `gl_angle` 的那一個，動手之前就這樣（上面） |
+| 其中 `media_platform` | 單元 8 個、整合 29 個 |
+| 其中 `media` | 單元 251 個、整合 429 個 |
+| `python3 scripts/test.py players`（不用顯示卡解） | 21 個都過，裡面的影像多半是 H.264 |
+| `python3 scripts/test.py wpt html/semantics/embedded-content/media-elements media-source` | 1,411 項都和預期一樣 |
+| `python3 scripts/test.py scenarios video video-controls media-source audio` | 7 次都過 |
+| `cargo clippy --workspace --all-targets`、`cargo fmt --check`、`sanity.py` 的八項 | 都過 |
+| `viz`、`media_base`、`media_platform`、`media` 給 macOS、Linux 編的部分（`cargo clippy --target`，連測試） | 都過。沒有在那裡跑 |
+
+**mutation test**：71 條。8 條是等價的，其他的最後都抓到。
+
+| 在哪裡 | 幾條 | 沒抓到的 |
+| --- | --- | --- |
+| `media_base`：逐包讀參數、Annex B | 9 | 都抓到 |
+| `media_platform`：呼叫解碼器、畫面的記憶體 | 26 | 第一次 7 條：兩條補了測試（不滿 16 的大小、沒寫滿的畫面）；五條是等價的（`docs/test-gaps.md` 的「等價、不用處理的 mutation」） |
+| `media`：哪些收、畫面是哪一包的、重新開始、裁切 | 30 | 第一次 5 條：兩條補了測試（重新開始之後不出現之前的畫面，或要靠之前的才解得出來的）；三條是等價的 |
+| `viz`：VideoToolbox 的規則 | 5 | 第一次 1 條，是改得太少：下限 16 改成 15，但是寬高只會是雙數。改成 14 就抓到 |
+| `shell`：降權之前載入 | 1 | 抓到：`a_video_is_decoded_by_the_system_in_the_sandbox` |
+
+**找到的問題**
+
+- **剛好最大的影片差點播不了**：解碼器要的空間比它寫的多（每個 pixel 2 個 byte，只寫 1.5 個），照寫的大小當上限就被拒絕。
+- **沒有畫面的封包它不說**：自己看出來，當成錯誤，和 FFmpeg 一樣。
+- **壞封包之後，緊接著的那一張有時算成第一個壞封包的時間**：一點都沒解出來的壞封包，它當成還沒開始，下一張就接在那個時間上。再後面的都對；壞的連著超過 64 個時少那一張。沒有處理：那一張早一點出現，看不出來。
+- **裁切放錯位置，只有要 NV12 時才會**：原型用的是 NV12，所以以為一定要先拿掉裁切。是 mutation test 看出來的：不拿掉也抓不到，查了才知道 I420 是對的。照樣拿掉（`details.md`）。
+
+**沒有試的**
+
+- Windows 11 以外的版本，和沒有 Media Foundation 的 N 版。
+- 真的網站上的影片，和只有 2 到 4 個核心的電腦（多花的 CPU 在那裡比較有感覺）。
+- 在 macOS 和 Linux 上跑。macOS 逐包讀參數的程式搬到了 `media_base`，規則沒有改；下次在 macOS 上跑 `cargo test -p viz --lib by_the_systems_software` 確認。

@@ -3355,8 +3355,10 @@ name = "media_platform"
 version = "0.0.1"
 dependencies = [
  "libc",
+ "media_base",
  "objc2-audio-toolbox",
  "objc2-core-audio-types",
+ "windows",
 ]
 
 [[package]]
@@ -5576,6 +5578,7 @@ dependencies = [
  "hyper-util",
  "ipc",
  "libc",
+ "media_base",
  "media_ffmpeg",
  "media_platform",
  "mimalloc",

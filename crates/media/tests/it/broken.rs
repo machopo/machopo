@@ -3,7 +3,7 @@ use std::sync::Arc;
 use media::mime::{CanPlay, can_play_type};
 use media::{DataSource, Error, Jumps, ReadError, Sought, Tracks};
 
-use crate::files::{File, Seeking, Sound, counting, data, decode, jumps_if, open_sound};
+use crate::files::{File, Seeking, Sound, counting, data, decode, jumps_if, open_sound, send};
 use crate::mp4::Index;
 use crate::webm::Cues;
 
@@ -286,9 +286,13 @@ fn sounds(file: File) -> usize {
     let Ok(mut decoder) = media::audio_decoder(&demuxer.sound().config) else {
         return all;
     };
-    while let Ok(Some(packet)) = demuxer.next_sound()
-        && decoder.send(&packet).is_ok()
-    {
+    let mut has_more = true;
+    while has_more {
+        let packet = demuxer.next_sound().unwrap_or(None);
+        if send(&mut *decoder, packet.as_ref()).is_err() {
+            break;
+        }
+        has_more = packet.is_some();
         while let Some(buffer) = decoder.receive().unwrap() {
             all += buffer.samples.len();
         }
@@ -371,6 +375,9 @@ fn one_that_is_damaged_does_no_harm() {
                         break;
                     }
                     while decoder.receive().unwrap().is_some() {}
+                    if packet.start % 8 == 0 && decoder.finish() == Ok(true) {
+                        assert!(decoder.receive().unwrap().is_some());
+                    }
                 }
             }
         }

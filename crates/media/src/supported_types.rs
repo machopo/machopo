@@ -20,11 +20,14 @@ impl Decoders {
     /// Those that [`audio_decoder`](crate::audio_decoder) and
     /// [`video_decoder`](crate::video_decoder) make.
     pub fn of_this_process() -> Self {
-        #[cfg(target_os = "macos")]
-        let aac = media_platform::load();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(any(target_os = "macos", windows))]
+        let aac = media_platform::has_aac();
+        #[cfg(not(any(target_os = "macos", windows)))]
         let aac = media_ffmpeg::AudioCodec::Aac.has_decoder();
-        // The system's are in the GPU process, and FFmpeg's isn't used beside them.
+        #[cfg(windows)]
+        let h264 = media_platform::has_h264();
+        // On macOS the system's are in the GPU process, and FFmpeg's isn't used beside them.
+        #[cfg(not(windows))]
         let h264 = !cfg!(target_os = "macos") && media_ffmpeg::VideoCodec::H264.has_decoder();
         Self { aac, h264 }
     }

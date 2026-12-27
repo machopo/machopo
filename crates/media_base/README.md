@@ -1,6 +1,6 @@
 # `media_base`
 
-影音裡，renderer 的播放流程（`media`）和別的 process 都要用的部分（對應 Chromium 的 `media/base/`）：Browser 的聲音輸出（`audio`）也要用的混音和轉取樣率，和 GPU process 的解碼器（`viz`）也要讀的 H.264 的參數、VP9 每張的開頭。只算數字、讀位元組：不認得檔案、stream 和裝置，只依賴 `gfx`（大小和範圍的型別）。不是兩邊都要用的不放這裡。
+影音裡，renderer 的播放流程（`media`）和別的 process 都要用的部分（對應 Chromium 的 `media/base/`）：Browser 的聲音輸出（`audio`）也要用的混音和轉取樣率，和 GPU process 的解碼器（`viz`）也要讀的 H.264 的參數、VP9 每張的開頭，和系統的 H.264 解碼器每一包要另外知道的。只算數字、讀位元組：不認得檔案、stream 和裝置，只依賴 `gfx`（大小和範圍的型別）。不是兩邊都要用的不放這裡。
 
 ## `SincKernel`
 
@@ -32,6 +32,23 @@ resampler.finish();                                        // 後面沒有了：
 
 - 位置用整數記，播多久都不會漂。
 - `to_stereo` 不管數字合不合理：`audio` 先把不是數字的當 0、離譜地大的夾住。
+
+## `H264Stream`
+
+系統的 H.264 解碼器會自己拆封包，但是要先告訴它畫面是什麼樣子，有些封包給了它反而會出錯。`H264Stream` 一包一包看，說每一包要不要給、給之前要先說什麼：`viz` 給 VideoToolbox、`media` 給 Media Foundation 用的是同一份。
+
+```rust
+let mut stream = H264Stream::new(avcc, rules)?;            // 哪些收、要不要拿掉裁切，由解碼器的 `H264Rules` 說
+match stream.next(packet, time)? {
+    H264Step::Skip => {}                                   // 比開始解的那個 key 還早顯示，要靠更前面的：不給
+    H264Step::Decode { sps, record, packet } => {}         // `record` 有的時候，要先給它這一組參數
+}
+stream.restart();                                          // 下一包是別的地方的
+```
+
+- **用哪一組參數看每張畫面自己說的**：一份檔案可以有好幾組，後來的會蓋掉同號碼的。
+- **參數最多留 64 KiB**（`MOST_BYTES_OF_SETS`），超過是 `NotSupported`。
+- 解碼器吃的是沒有長度、只有記號的（Annex B）時，用 `h264` 的 `to_annex_b` 轉。
 
 ## `h264` 和 `BitReader`
 

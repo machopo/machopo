@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use media::{AudioCodec, AudioConfig, Error, Jumps};
 
-use crate::files::{self, Decoded, File, Seeking, Sound, data, decode, is_same_aac, open_sound};
+use crate::files::{
+    self, Decoded, File, Seeking, Sound, data, decode, is_same_aac, open_sound, send,
+};
 use crate::mp4::{Index, Mp4, counting, entry, esds, jumps};
 
 fn whole(bytes: Vec<u8>) -> Decoded {
@@ -88,7 +90,7 @@ pub(crate) fn packets(name: &str) -> (Vec<u8>, Vec<Vec<u8>>, Vec<f32>) {
 /// kind's is only said to be noise, which another decoder makes its own way.
 pub(crate) fn most_off(name: &str) -> f32 {
     match name {
-        "aac" if cfg!(target_os = "macos") => 0.1,
+        "aac" if cfg!(any(target_os = "macos", windows)) => 0.1,
         _ => 0.0001,
     }
 }
@@ -148,8 +150,8 @@ fn one_channel_may_be_taken_for_two() {
             let config = config.clone();
             let mut decoder = media::audio_decoder(&AudioConfig { channels, ..config }).unwrap();
             let (mut starts, mut samples) = (Vec::new(), Vec::new());
-            for packet in &packets {
-                decoder.send(packet)?;
+            for packet in packets.iter().map(Some).chain([None]) {
+                send(&mut *decoder, packet)?;
                 while let Some(buffer) = decoder.receive()? {
                     starts.push(buffer.start);
                     samples.extend(buffer.samples);
@@ -198,6 +200,14 @@ fn broken_packets_are_looked_past() {
         assert_eq!(decoded.silent, broken * 2_048);
         assert_eq!(decoded.frames(), count * 2_048);
     }
+    // Nor is the sound of those next to them heard in their place.
+    let (mut mp4, _) = clip("he_aac", 24_000, None);
+    for (sample, _) in &mut mp4.samples[4..6] {
+        sample.fill(0xff);
+    }
+    let decoded = decode(File::new(mp4.file(Index::First, 0))).unwrap();
+    assert_eq!(decoded.silent, 2 * 2_048);
+    assert_eq!(decoded.frames(), count * 2_048);
     for (sample, _) in &mut mp4.samples {
         sample.fill(0xff);
     }

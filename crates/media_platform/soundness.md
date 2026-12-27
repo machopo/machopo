@@ -8,7 +8,7 @@
 
 系統的解碼器自己的記憶體錯誤（解析壞資料時越界）不在這個保證裡，也沒有辦法在這一層擋：解碼在 renderer 裡做，靠 renderer 的 sandbox 關住。
 
-封包和 `AacFormat` 裡的每一個數字都當成不可信的。
+封包、`AacFormat` 裡的每一個數字，和系統說的畫面大小，都當成不可信的。
 
 ## 相信系統的（macOS）
 
@@ -23,7 +23,7 @@
 | A5 | `AppendInputData` 在呼叫中把封包複製走，只讀不寫，不超過說的長度 | `AudioCodec.h` 說它把資料放進解碼器自己的 input buffer、參數是 const pointer；在 Guard Malloc 底下約 50 萬個改壞的封包沒有讀過頭 |
 | A6 | `ProduceOutputPackets` 最多寫「那一種的一個封包有幾個 frame（1,024 或 2,048）× cookie 說的聲道數」個 `float`。**它不看我們說空間有多大，也不看我們要幾個 frame** | 量的：兩個都說小了照樣寫那麼多。所以永遠給最多會用到的（下面 I1）。約 140 萬個改壞的封包，沒有寫到那以外；單元測試 `nothing_is_written_but_what_was_said` 每次都看 |
 
-## 我們守的
+## 我們守的（macOS）
 
 | | 不變式 | 怎麼守 |
 | --- | --- | --- |
@@ -34,7 +34,9 @@
 | I5 | 同一個解碼器不會同時用 | `Codec` 是 `Send`、不是 `Sync`，每個呼叫系統的方法都要 `&mut self` |
 | I6 | 函式指標一直有效 | `dlopen` 之後從不 `dlclose` |
 
-## 每一處 `unsafe`
+## 每一處 `unsafe`（macOS）
+
+`src/macos/` 底下的。
 
 | 檔案 | 在哪裡 | 為什麼成立 |
 | --- | --- | --- |
@@ -49,11 +51,59 @@
 | `decoder.rs` | `produce` | A6、I1、I3；`&mut self.room` 只有我們有 |
 | `decoder.rs` | `reset` | 設定好的解碼器（I4） |
 
+## 相信系統的（Windows）
+
+介面都是公開的（Windows SDK 的 `mfapi.h`、`mftransform.h`、`mfobjects.h`），由 `windows` crate 綁定。量的都在 Windows 11（build 26300）上。
+
+| | 假設 | 為什麼相信 |
+| --- | --- | --- |
+| W1 | `library.rs` 查的函式的型別是標頭檔寫的；說成功時，給的是 null 或要的那種 COM 物件，多一個引用是我們的 | 前三個是公開的 API；`DllGetClassObject` 是 COM 規定每個元件都要有的，系統自己也這樣叫它 |
+| W2 | 物件記著自己的引用數：`ProcessInput`、`AddBuffer`、`SetInputType` 要留著給它的東西時自己加 | COM 的規則 |
+| W3 | 解碼器和它用的 sample、buffer 可以在不同的 thread 之間換手，只要不同時用；不同的解碼器可以同時用 | Media Foundation 說 MFT 的呼叫者要自己排隊，沒有說要在哪一條 thread；它們不經過 COM 的 apartment（直接向 DLL 要，沒有 marshal）。`they_are_used_on_any_thread` 跑過 |
+| W4 | `MFCreateMemoryBuffer(len)` 的 buffer，`Lock` 到 `Unlock` 之間給的指標有 `len` 個 byte 可以讀寫，記憶體不會搬走 | `IMFMediaBuffer::Lock` 的說明 |
+| W5 | `ProcessOutput` 不寫到 buffer 的大小以外，回來之後不再碰它 | 它知道 buffer 多大（`GetMaxLength`）：給得比它要的少一個 byte 時，量到的是什麼都不寫、說還沒有東西。有餘的時候只寫說的那一段，HE-AAC 的另外在 buffer 的最後一個 byte 寫一個 0；單元測試 `nothing_is_written_but_what_is_said` 每次都看，封包多半是改壞的。H.264 的只寫一張畫面那麼多（它要的空間比那多三分之一），給得比一張畫面少一個 byte 時也什麼都不寫，由 `nothing_is_written_but_the_picture`、`nothing_is_written_where_there_is_no_room` 看；它用好幾條 thread 解，回來之後畫面不再變，由 `a_picture_may_be_kept` 看 |
+| W6 | `ProcessInput` 不寫封包，也不讀過 `SetCurrentLength` 說的長度 | `IMFTransform::ProcessInput` 的說明：輸入的 sample 不能改 |
+
+## 我們守的（Windows）
+
+| | 不變式 | 怎麼守 |
+| --- | --- | --- |
+| J1 | 解碼的空間夠大、只有解碼器和我們有 | `Room::new` 照它要的（`cbSize`）給，AAC 的至少 65,536 個 byte（8 個聲道 × 2,048 個 frame 的 `f32`），要超過 16 倍的當成打不開；H.264 的超過說好最多幾個 pixel 的也是。`sample`、`buffer` 不交給別人。交出去的 `VideoFrame` 帶著自己的 `Room`，解碼器先換到另一個（`take_room`） |
+| J2 | 讀的都寫過 | `Room::new` 先整塊填 0；讀的長度不超過它的大小，不管解碼器說多少 |
+| J3 | 沒有檔案的 bytes 會到系統那裡，除了封包 | AAC 的設定由 `AacFormat` 組（`input_type`），聲道的排法只有 1 到 6，取樣率只有標準的 12 個；H.264 的只有大小 |
+| J4 | AAC 的封包不超過 8,192 個 byte，不是空的 | `send_packet` 先擋。規格裡 6 個聲道最多 4,608 個；更長的不交給系統，它不一定處理得完 |
+| J5 | 同一個解碼器不會同時用 | `Transform` 是 `Send`、不是 `Sync`，用到它的都從 `AacDecoder`、`H264Decoder` 的 `&mut self` 來 |
+| J6 | 函式指標一直有效 | `LoadLibraryExW` 之後從不 `FreeLibrary` |
+| J7 | `VideoFrame` 的 bytes 都在、不會變、放掉之後沒有人再讀 | `new` 先看寬高是 16 的倍數，一張的大小不超過 `Room` 的大小、也不超過系統說寫了多少；`Lock` 一直到 `drop` 才 `Unlock`，`planes` 借的是 `&self`；`Unlock` 之後 `Room` 才還給別張用 |
+
+## 每一處 `unsafe`（Windows）
+
+`src/windows/` 底下的。只是讀寫一個值的 COM 呼叫（`SetGUID`、`GetUINT32`、`SetCurrentLength`、`GetOutputStreamInfo`……）靠 W2 和物件還在，不一一列。
+
+| 檔案 | 在哪裡 | 為什麼成立 |
+| --- | --- | --- |
+| `library.rs` | `dll` | 名字是字串常數，只在 System32 裡找；那裡只有系統和管理員改得動 |
+| `library.rs` | `made`，和叫它的三處 | W1；null 先檢查 |
+| `library.rs` | `find` 的 `GetProcAddress`，`class_object`、`Library::open` 的 `transmute` | W1、J6；沒有的是 `None` |
+| `library.rs` | `decoder` 的 `CreateInstance` | W1；型別由要的介面決定（`IID`），不是我們說的 |
+| `library.rs` | `sample` 的 `AddBuffer` | W2 |
+| `transform.rs` | `unsafe impl Send for Room`、`unsafe impl Send for Transform` | W3、J1、J5 |
+| `transform.rs` | `locked`，和叫它的 `Room::new`、`fill` | W4；放不下的不寫；回來之前就 `Unlock` |
+| `transform.rs` | `set_output`、`room`、`Transform::open`、`tell` | W2；訊息都是沒有帶東西的那幾種 |
+| `transform.rs` | `send` 的 `ProcessInput` | W2、W6；給了之後不再碰那個 sample |
+| `transform.rs` | `receive` 的 `ProcessOutput` | W5、J1；`pSample` 和 `pEvents` 用 `ManuallyDrop` 包著，回來之後各放一次 |
+| `aac_decoder.rs` | `read` | W4、W5、J1、J2；複製出來之後才 `Unlock` |
+| `aac_decoder.rs` | `input_type`、`Samples::shape` | W2 |
+| `h264_decoder.rs` | `unsafe impl Send for VideoFrame`、`Sync` | J7；`Unlock` 在哪一條 thread 都可以（W3），`&self` 只讀記憶體，不叫系統 |
+| `h264_decoder.rs` | `VideoFrame::new`、`planes`、`drop` | W4、W5、J2、J7；中途不成的也由 `drop` 來 `Unlock` |
+| `h264_decoder.rs` | `input_type`、`set_up`、`Pictures::shape` | W2 |
+
 ## 換了系統版本時
 
 新的大版本出來時，在上面跑 `cargo test -p media_platform` 和 `cargo test -p shell --test it renderer_sandbox`：
 
-- `the_decoders_are_there` 失敗：檔案搬了或函式換名字了。看 `/System/Library/Components/AudioCodecs.component/Contents/Info.plist` 裡 `adec` 的 `factoryFunction`。
-- `nothing_is_written_but_what_was_said` 失敗：A6 不成立，不能再用這個做法。
+- `the_decoders_are_there` 失敗：檔案搬了或函式換名字了。macOS 看 `/System/Library/Components/AudioCodecs.component/Contents/Info.plist` 裡 `adec` 的 `factoryFunction`；Windows 看登錄檔的 `HKLM\SOFTWARE\Classes\CLSID\{32d186a7-218f-4c75-8876-dd77273a8999}\InprocServer32`（AAC）和 `{62CE7E72-4C71-4D20-B15D-452831A87D9D}`（H.264）。
+- `nothing_is_written_but_what_was_said`（macOS）失敗：A6 不成立，不能再用這個做法。
+- `nothing_is_written_but_what_is_said`、`nothing_is_written_but_the_picture`、`nothing_is_written_where_there_is_no_room`（Windows）失敗：看多寫的在哪裡。在 buffer 裡面還是安全的（W5），寫到外面測試看不到。
 
-測試守不住、要人看的：A2、A3（工具看不到系統那一側）。
+測試守不住、要人看的：A2、A3、W3，和 W5 的「寫到外面」（工具看不到系統那一側）。

@@ -26,5 +26,5 @@ symphonia.workspace = true
 tracing.workspace = true
 
 # The system's decoder of AAC.
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
 media_platform.workspace = true

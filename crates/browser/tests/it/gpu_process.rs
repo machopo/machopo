@@ -170,7 +170,8 @@ fn child() {
                 })
             });
             let sandbox = viz::GpuSandbox::OnceDeviceMade(before);
-            let exit = viz::run_gpu_process(channel, viz::Watchdog::default(), sandbox, None);
+            let watchdog = viz::Watchdog::default();
+            let exit = viz::run_gpu_process(channel, watchdog, sandbox, Default::default());
             std::process::exit(if exit == viz::GpuExit::Ended { 0 } else { 3 });
         }
         // Viz, which the driver that decodes videos ends as it is opened.

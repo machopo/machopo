@@ -271,8 +271,8 @@ impl ChildSwitches {
 
 /// A renderer process enters its sandbox, unless told not to: nothing
 /// comes first, whatever its fonts (the browser hands it the system's),
-/// but the system's code that decodes AAC, on macOS. Called before the
-/// process has a second thread.
+/// but the system's decoders, on macOS and Windows. Called
+/// before the process has a second thread.
 ///
 /// An error is why the process isn't in a sandbox, and it is not to go on.
 pub fn enter(switches: &ChildSwitches) -> Result<(), String> {
@@ -293,10 +293,15 @@ pub fn enter(switches: &ChildSwitches) -> Result<(), String> {
         let browser = std::os::unix::process::parent_id();
         sunaba::macos::enter(&macos::profile(browser)).map_err(|error| error.to_string())?;
     }
-    // The renderer was started in its sandbox; it gives up what it could
-    // only be started with.
     #[cfg(windows)]
-    sunaba::windows::lower().map_err(|error| error.to_string())?;
+    {
+        // Once lowered, it can't. A Windows that was sold without them (the N
+        // editions) has none, which is no reason not to go on.
+        media_platform::load();
+        // The renderer was started in its sandbox; it gives up what it could
+        // only be started with.
+        sunaba::windows::lower().map_err(|error| error.to_string())?;
+    }
     Ok(())
 }
 
@@ -324,7 +329,7 @@ pub fn probe(arguments: impl IntoIterator<Item = OsString>) -> ! {
         Ok(_) if !switches.no_sandbox => {
             let attempt = words(arguments);
             decode_and_exit(&attempt);
-            macos::decode_sound_and_exit(&attempt);
+            decode_sound_and_exit(&attempt);
             sunaba::macos::probe::attempt_and_exit(attempt)
         }
         Ok(_) => eprintln!("machopo: {NO_SANDBOX_SWITCH}: there is no sandbox to probe"),
@@ -341,6 +346,8 @@ pub fn probe(arguments: impl IntoIterator<Item = OsString>) -> ! {
                 Ok(_) => {
                     let attempt = words(attempt.into_iter().skip(1));
                     decode_and_exit(&attempt);
+                    decode_sound_and_exit(&attempt);
+                    decode_by_system_and_exit(&attempt);
                     sunaba::windows::probe::attempt_and_exit(attempt)
                 }
                 Err(error) => eprintln!("machopo: the sandbox wasn't entered: {error}"),
@@ -419,6 +426,115 @@ fn decode(extradata: &str, packets: &[String]) -> Result<usize, Box<dyn std::err
     }
     decoder.finish();
     take(&mut decoder)?;
+    Ok(pictures)
+}
+
+/// Another attempt that `sunaba`'s probe doesn't know: `decode-sound PACKET...`,
+/// AAC in base64 of one channel at 24,000 Hz, as far as its file would say. The
+/// number is how many frames came of it. Returns when `attempt` is another one.
+#[cfg(any(target_os = "macos", windows))]
+fn decode_sound_and_exit(attempt: &[String]) {
+    let Some((_, packets)) = attempt
+        .split_first()
+        .filter(|(word, _)| *word == "decode-sound")
+    else {
+        return;
+    };
+    match decode_sound(packets) {
+        Ok(frames) => println!("ok {frames}"),
+        Err(error) => {
+            eprintln!("machopo: it didn't decode: {error}");
+            std::process::exit(2);
+        }
+    }
+    std::process::exit(0);
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn decode_sound(packets: &[String]) -> Result<usize, Box<dyn std::error::Error>> {
+    use base64::prelude::{BASE64_STANDARD, Engine as _};
+    use media_platform::{AacDecoder, AacFormat, AacKind};
+
+    let packets: Vec<_> = packets
+        .iter()
+        .map(|packet| BASE64_STANDARD.decode(packet))
+        .collect::<Result<_, _>>()?;
+    let said = AacFormat {
+        kind: AacKind::LowComplexity,
+        core_rate: 24_000,
+        arrangement: 1,
+    };
+    let first = packets.first().ok_or("there is nothing")?;
+    let mut decoder = AacDecoder::of_packet(said, first).map_err(|error| format!("{error:?}"))?;
+    let channels = decoder.format().channels().unwrap_or(0);
+    let (mut frames, mut is_heard) = (0_usize, false);
+    let mut take = |samples: &[f32]| {
+        is_heard |= samples.iter().any(|sample| sample.abs() > 0.1);
+        let more = samples.len().checked_div(channels).unwrap_or(0);
+        frames = frames.saturating_add(more);
+    };
+    for packet in &packets {
+        let samples = decoder.decode(packet);
+        // That of a packet comes with the next one.
+        #[cfg(windows)]
+        let samples = samples.map(Option::unwrap_or_default);
+        take(samples.map_err(|error| format!("{error:?}"))?);
+    }
+    #[cfg(windows)]
+    take(
+        decoder
+            .finish()
+            .map_err(|error| format!("{error:?}"))?
+            .unwrap_or_default(),
+    );
+    is_heard.then_some(frames).ok_or("it is silent".into())
+}
+
+/// The last that `sunaba`'s probe doesn't know: `decode-by-system PACKET...`, H.264 in
+/// base64, with a mark before each unit, that the system decodes on three threads. The
+/// number is how many pictures came of it that aren't of one color. Returns when `attempt`
+/// is another one.
+#[cfg(windows)]
+fn decode_by_system_and_exit(attempt: &[String]) {
+    let Some((_, packets)) = attempt
+        .split_first()
+        .filter(|(word, _)| *word == "decode-by-system")
+    else {
+        return;
+    };
+    match decode_by_system(packets) {
+        Ok(pictures) => println!("ok {pictures}"),
+        Err(error) => {
+            eprintln!("machopo: it didn't decode: {error}");
+            std::process::exit(2);
+        }
+    }
+    std::process::exit(0);
+}
+
+#[cfg(windows)]
+fn decode_by_system(packets: &[String]) -> Result<usize, Box<dyn std::error::Error>> {
+    use base64::prelude::{BASE64_STANDARD, Engine as _};
+    use media_platform::{Error, H264Decoder};
+
+    let why = |error: Error| format!("{error:?}");
+    let mut decoder = H264Decoder::new((96, 64), 1024 * 1024, 3).map_err(why)?;
+    let mut pictures: usize = 0;
+    let mut take = |decoder: &mut H264Decoder| {
+        while let Some(frame) = decoder.receive()? {
+            let [y, ..] = frame.planes();
+            let is_seen = y.iter().any(|byte| Some(byte) != y.first());
+            pictures = pictures.saturating_add(is_seen.into());
+        }
+        Ok(())
+    };
+    for packet in packets {
+        let packet = BASE64_STANDARD.decode(packet)?;
+        decoder.send(&packet, 0).map_err(why)?;
+        take(&mut decoder).map_err(why)?;
+    }
+    decoder.finish().map_err(why)?;
+    take(&mut decoder).map_err(why)?;
     Ok(pictures)
 }
 
@@ -676,54 +792,6 @@ pub mod macos {
         let mut profile = Profile::new(SOURCE);
         profile.parameter("BROWSER_PID", browser.to_string());
         profile
-    }
-
-    /// Another attempt that `sunaba`'s probe doesn't know: `decode-sound
-    /// PACKET...`, AAC in base64 of one channel at 24,000 Hz, as far as its file
-    /// would say. The number is how many frames came of it. Returns when
-    /// `attempt` is another one.
-    pub(super) fn decode_sound_and_exit(attempt: &[String]) {
-        let Some((_, packets)) = attempt
-            .split_first()
-            .filter(|(word, _)| *word == "decode-sound")
-        else {
-            return;
-        };
-        match decode_sound(packets) {
-            Ok(frames) => println!("ok {frames}"),
-            Err(error) => {
-                eprintln!("machopo: it didn't decode: {error}");
-                std::process::exit(2);
-            }
-        }
-        std::process::exit(0);
-    }
-
-    fn decode_sound(packets: &[String]) -> Result<usize, Box<dyn std::error::Error>> {
-        use base64::prelude::{BASE64_STANDARD, Engine as _};
-        use media_platform::{AacDecoder, AacFormat, AacKind};
-
-        let packets: Vec<_> = packets
-            .iter()
-            .map(|packet| BASE64_STANDARD.decode(packet))
-            .collect::<Result<_, _>>()?;
-        let said = AacFormat {
-            kind: AacKind::LowComplexity,
-            core_rate: 24_000,
-            arrangement: 1,
-        };
-        let first = packets.first().ok_or("there is nothing")?;
-        let mut decoder =
-            AacDecoder::of_packet(said, first).map_err(|error| format!("{error:?}"))?;
-        let (mut frames, mut is_heard) = (0_usize, false);
-        for packet in &packets {
-            let samples = decoder
-                .decode(packet)
-                .map_err(|error| format!("{error:?}"))?;
-            is_heard |= samples.iter().any(|sample| sample.abs() > 0.1);
-            frames = frames.saturating_add(decoder.format().frames());
-        }
-        is_heard.then_some(frames).ok_or("it is silent".into())
     }
 }
 

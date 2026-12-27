@@ -8,6 +8,9 @@ the middle of the sound: a packet's length (a little-endian `u32`), then its byt
 `starts.packets` is one channel at 32,000 Hz, six packets around where its tone
 starts: such a packet has much that is only heard with the one after it.
 
+`slow.packets` is a tone in one channel at 16,000 Hz, eight packets of it: of a sound at
+24,000 Hz or less some decoders expect an upper half, which this one doesn't have.
+
 All of them are made by `make.py` from generated tones, which needs an `ffmpeg` and
 macOS's `afconvert`. Encoders of another version write other bytes, so run it to add
 a sound, not to check these:

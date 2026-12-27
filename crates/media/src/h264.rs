@@ -35,8 +35,7 @@ fn says_so(record: &[u8]) -> Option<bool> {
     let mut bits = BitReader::new(set.0);
     bits.unsigned()?;
     let samples = Samples::read(profile, &mut bits)?;
-    // Those without colors are decoded to gray ones.
-    Some(samples.chroma_format <= 1 && samples.more_bits == [0, 0])
+    Some(samples.is_8_bit_420_or_gray())
 }
 
 /// Whether H.264 that a type's `codecs` parameter calls `codec` can be played

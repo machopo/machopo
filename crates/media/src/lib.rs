@@ -68,8 +68,10 @@ mod ogg;
 mod opus;
 mod packet_times;
 mod places;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod platform_audio_decoder;
+#[cfg(windows)]
+mod platform_video_decoder;
 mod player;
 mod source_buffer_stream;
 mod stream_parser;
@@ -81,6 +83,7 @@ mod video;
 mod video_decoder;
 mod video_frame;
 mod video_image;
+mod video_planes;
 mod video_renderer_algorithm;
 mod video_sink;
 mod vorbis;
@@ -106,8 +109,10 @@ pub use frame_processor::AppendMode;
 pub use media_threads::{MAX_MEDIA_THREADS, MediaThreads};
 use mp4_demuxer::Mp4Demuxer;
 use mpeg_audio_demuxer::MpegAudioDemuxer;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use platform_audio_decoder::PlatformAudioDecoder;
+#[cfg(windows)]
+use platform_video_decoder::PlatformVideoDecoder;
 use symphonia_decoder::SymphoniaDecoder;
 use symphonia_demuxer::{Format, SymphoniaDemuxer};
 use webm_demuxer::WebmDemuxer;
@@ -121,6 +126,7 @@ pub use video_decoder::{
     VideoDecoderFactory, Wake,
 };
 pub use video_frame::{DecodedInfo, PictureOnGpu, VideoFrame, VideoPixels};
+pub use video_planes::{PictureInMemory, VideoPlane};
 pub use video_renderer_algorithm::PlaybackQuality;
 pub use video_sink::{VideoEvent, VideoOutput, VideoSink, VideoSinkFactory, VideoSource};
 
@@ -163,9 +169,9 @@ pub fn open(source: Arc<dyn DataSource>, tracks: Tracks) -> Result<Box<dyn Demux
 /// A decoder of tracks like `config`.
 pub fn audio_decoder(config: &AudioConfig) -> Result<Box<dyn AudioDecoder>, Error> {
     Ok(match config.codec {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         AudioCodec::Aac => Box::new(PlatformAudioDecoder::new(config)?),
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         AudioCodec::Aac => Box::new(FfmpegAudioDecoder::new(config)?),
         AudioCodec::Opus => Box::new(FfmpegAudioDecoder::new(config)?),
         _ => Box::new(or_malformed(|| SymphoniaDecoder::new(config))?),
@@ -176,6 +182,10 @@ pub fn audio_decoder(config: &AudioConfig) -> Result<Box<dyn AudioDecoder>, Erro
 pub fn video_decoder(config: &VideoConfig) -> Result<Box<dyn VideoDecoder>, Error> {
     if !Decoders::of_this_process().can_decode_pictures(config.codec) {
         return Err(Error::NotSupported);
+    }
+    #[cfg(windows)]
+    if config.codec == VideoCodec::H264 {
+        return Ok(Box::new(PlatformVideoDecoder::new(config)?));
     }
     ffmpeg_video_decoder(config)
 }

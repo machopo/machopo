@@ -6,6 +6,7 @@
 //! - [`SincKernel`]: sound between two of its frames.
 //! - [`Resampler`], [`to_stereo`]: sound at another rate, and as left and right.
 //! - [`h264`], [`vp9`]: what a video says of its pictures, read by [`BitReader`].
+//! - [`H264Stream`]: what a decoder is to have of H.264, packet by packet.
 
 #![warn(
     clippy::unwrap_used,
@@ -33,12 +34,14 @@
 mod bit_reader;
 mod channel_mixer;
 pub mod h264;
+mod h264_stream;
 mod resampler;
 mod sinc_kernel;
 pub mod vp9;
 
 pub use bit_reader::BitReader;
 pub use channel_mixer::to_stereo;
+pub use h264_stream::{H264Error, H264Rules, H264Step, H264Stream, MOST_BYTES_OF_SETS};
 pub use resampler::Resampler;
 pub use sinc_kernel::SincKernel;
 

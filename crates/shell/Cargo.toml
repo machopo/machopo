@@ -97,6 +97,8 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 
 # The system colors (`system_colors`): the registry, through a safe API.
 [target.'cfg(windows)'.dependencies]
+# The decoders that a renderer loads before it lowers itself.
+media_platform.workspace = true
 # The sandbox a renderer process is started in, and lowers itself in.
 sunaba.workspace = true
 windows-registry = "0.6"
@@ -107,6 +109,10 @@ libc.workspace = true
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # What a page would draw by, for the test that draws in the GPU process's sandbox.
 gl_angle.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+# H.264 as the system's decoder has it, for the test that it decodes in the sandbox.
+media_base.workspace = true
 
 [dev-dependencies]
 base.workspace = true

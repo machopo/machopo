@@ -1,6 +1,6 @@
 [package]
 name = "media_platform"
-description = "The decoders of sound that the system has, behind a safe API (//media/filters/mac)."
+description = "The system's own decoders that run on the CPU, behind a safe API (//media/filters/mac, //media/filters/win)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -18,3 +18,12 @@ workspace = true
 libc.workspace = true
 objc2-audio-toolbox.workspace = true
 objc2-core-audio-types.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+media_base.workspace = true

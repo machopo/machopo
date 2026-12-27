@@ -2,7 +2,7 @@
 //! `media::VideoToolboxVideoDecoder`): each picture is memory of the system's that
 //! Viz draws as it is. What a page wrote is taken apart in a process of the
 //! system's; here only what is needed to ask for that is read of it
-//! ([`crate::h264_stream`], [`crate::vp9_stream`]).
+//! ([`H264Stream`], [`crate::vp9_stream`]).
 
 use std::borrow::Cow;
 use std::rc::Rc;
@@ -11,11 +11,12 @@ use std::time::Duration;
 use gfx::{Rect, Size};
 use media_base::h264::Sps;
 use media_base::vp9::KeyFrame;
+use media_base::{H264Step, H264Stream};
 use protocol::video_decoder::{DecodedBy, DecodedPictureInfo, VideoCodec, VideoDecoderConfig};
 use viz_platform::macos::{self, DecoderKind, DecompressionSession, UnfinishedImage, VideoFormat};
 
 use crate::decoded_pictures::{DecodedPlanes, DecodingDevice};
-use crate::h264_stream::{H264Stream, Step};
+use crate::h264_stream::Rules;
 use crate::video_decoders::{
     CantDecode, Decoded, PictureDecoder, PictureDecoderFactory, UnfinishedPicture,
 };
@@ -39,7 +40,7 @@ impl PictureDecoderFactory for VideoToolboxDecoders {
     ) -> Result<Box<dyn PictureDecoder>, CantDecode> {
         let by = config.by;
         let stream = match config.codec {
-            VideoCodec::H264 => Stream::H264(H264Stream::new(&config.extra_data, by)?),
+            VideoCodec::H264 => Stream::H264(H264Stream::new(&config.extra_data, Rules(by))?),
             VideoCodec::Vp9 if by == DecodedBy::Software => {
                 return Err("a codec that the system has no software for".into());
             }
@@ -61,7 +62,7 @@ impl PictureDecoderFactory for VideoToolboxDecoders {
 
 /// What is known of a stream, up to the packet that is next.
 enum Stream {
-    H264(H264Stream),
+    H264(H264Stream<Rules>),
     Vp9(Vp9Stream),
 }
 
@@ -132,7 +133,7 @@ impl Decoder {
     ) -> Result<Option<Next<'a>>, CantDecode> {
         match &mut self.stream {
             Stream::H264(stream) => {
-                let Step::Decode {
+                let H264Step::Decode {
                     sps,
                     record,
                     packet,

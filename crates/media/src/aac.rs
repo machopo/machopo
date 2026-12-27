@@ -33,10 +33,10 @@ pub(crate) struct AacForm {
 
 /// What a config says.
 #[cfg_attr(
-    not(target_os = "macos"),
+    not(any(target_os = "macos", windows)),
     expect(
         dead_code,
-        reason = "FFmpeg reads the config itself, so only macOS asks all of it"
+        reason = "FFmpeg reads the config itself, so only the systems' decoders ask all of it"
     )
 )]
 pub(crate) struct SpecificConfig {

@@ -1,14 +1,18 @@
 //! What each kind is decoded to is what FFmpeg decodes it to.
 
-use media_platform::{AacDecoder, AacFormat, AacKind, Error, load};
+use media_platform::{AacDecoder, AacFormat, AacKind, Error, has_aac, load};
 
 use crate::clip::{
-    HIGH_EFFICIENCY, HIGH_EFFICIENCY_V2, LOW_COMPLEXITY, apart, clip, decode, own_packets,
+    HIGH_EFFICIENCY, HIGH_EFFICIENCY_V2, LOW_COMPLEXITY, apart, clip, decode, decode_some,
+    own_packets,
 };
 
 #[test]
 fn the_decoders_are_there() {
-    assert!(load());
+    load();
+    assert!(has_aac());
+    #[cfg(windows)]
+    assert!(media_platform::has_h264());
 }
 
 #[test]
@@ -41,14 +45,17 @@ fn it_starts_anew() {
         let from = |decoder: &mut AacDecoder| decode(decoder, &packets[5..]);
         let fresh = from(&mut AacDecoder::new(format).unwrap());
         let mut decoder = AacDecoder::new(format).unwrap();
-        decode(&mut decoder, &packets[..3]);
+        decode_some(&mut decoder, &packets[..3]);
         decoder.reset();
         let again = from(&mut decoder);
         assert!(apart(&fresh, &again) < 0.000_001, "{format:?}");
         // Without it, it does.
         let mut decoder = AacDecoder::new(format).unwrap();
-        decode(&mut decoder, &packets[..3]);
-        assert!(apart(&fresh, &from(&mut decoder)) > 0.01, "{format:?}");
+        decode_some(&mut decoder, &packets[..3]);
+        // Of what came before, too, there may be some left.
+        let on = from(&mut decoder);
+        let on = &on[on.len() - fresh.len()..];
+        assert!(apart(&fresh, on) > 0.01, "{format:?}");
     }
 }
 
@@ -114,14 +121,15 @@ fn what_a_file_says_is_believed() {
     let (packets, _) = clip!("he_aac_v2");
     let said = shown(HIGH_EFFICIENCY_V2, AacKind::HighEfficiency, &packets[0]);
     assert_eq!(said, Ok(HIGH_EFFICIENCY_V2));
-    // Where the system has no decoder of all of it, there is one of the lower half.
+    // Where macOS has no decoder of all of it, there is one of the lower half.
     let three = AacFormat {
         arrangement: 3,
         ..LOW_COMPLEXITY
     };
     let packets = own_packets(include_bytes!("../samples/channels_3.packets"));
-    let said = shown(three, AacKind::HighEfficiency, &packets[0]);
-    assert_eq!(said, Ok(three));
+    let said = shown(three, AacKind::HighEfficiency, &packets[0]).unwrap();
+    let is_whole = said.kind == AacKind::HighEfficiency;
+    assert_eq!(is_whole, cfg!(windows));
 
     // Broken ones say nothing, nor does a rate that there is no decoder of.
     for packet in [&[][..], &[0xff; 300], &[0; 9_000]] {
@@ -147,14 +155,17 @@ fn a_decoder_by_a_packet_is_a_new_one() {
 /// Of the first kind, decoded as a later one: nothing is made up for it.
 #[test]
 fn a_kind_that_it_is_not() {
-    let (packets, _) = clip!("he_aac_v2");
-    let mut decoder = AacDecoder::new(AacFormat {
-        kind: AacKind::HighEfficiency,
-        ..HIGH_EFFICIENCY_V2
-    })
-    .unwrap();
-    let one = decode(&mut decoder, &packets);
-    assert_eq!(one.len(), packets.len() * 2_048);
+    #[cfg(target_os = "macos")]
+    {
+        let (packets, _) = clip!("he_aac_v2");
+        let mut decoder = AacDecoder::new(AacFormat {
+            kind: AacKind::HighEfficiency,
+            ..HIGH_EFFICIENCY_V2
+        })
+        .unwrap();
+        let one = decode(&mut decoder, &packets);
+        assert_eq!(one.len(), packets.len() * 2_048);
+    }
     let (packets, _) = clip!("aac");
     let as_later = AacFormat {
         kind: AacKind::HighEfficiency,
@@ -188,16 +199,23 @@ fn what_there_is_a_decoder_of() {
     ] {
         for arrangement in 0..=9 {
             let what = format!("{rate}, {arrangement}");
-            let is_one = (1..=7).contains(&arrangement);
+            // Windows has none of eight channels.
+            let is_one = (1..=if cfg!(windows) { 6 } else { 7 }).contains(&arrangement);
             assert_eq!(is_there(LowComplexity, rate, arrangement), is_one, "{what}");
-            // Of three and five channels, the system has none.
-            let is_one = is_one && !matches!(arrangement, 3 | 5);
+            // Of three and five channels, macOS has none; and Windows' go up to 96,000 Hz.
+            let is_too_fast = rate > 48_000;
+            let is_one = is_one
+                && if cfg!(windows) {
+                    !is_too_fast
+                } else {
+                    !matches!(arrangement, 3 | 5)
+                };
             assert_eq!(
                 is_there(HighEfficiency, rate, arrangement),
                 is_one,
                 "{what}"
             );
-            let is_one = arrangement == 1;
+            let is_one = is_one && arrangement == 1;
             assert_eq!(
                 is_there(HighEfficiencyV2, rate, arrangement),
                 is_one,
@@ -221,7 +239,7 @@ fn they_are_used_on_any_thread() {
                 for _ in 0..4 {
                     let mut decoder = AacDecoder::new(HIGH_EFFICIENCY).unwrap();
                     let (first, second) = packets.split_at(4);
-                    let mut decoded = decode(&mut decoder, first);
+                    let mut decoded = decode_some(&mut decoder, first);
                     let rest = scope.spawn(move || decode(&mut decoder, second));
                     decoded.extend(rest.join().unwrap());
                     assert!(apart(&decoded, &expected) < 0.0001);

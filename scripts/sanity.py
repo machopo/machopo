@@ -120,7 +120,7 @@ UI_DEPENDENCIES = {"base", "gfx", "compositor_paint", "text", "taffy"}
 MEDIA_FFMPEG_DEPENDENCIES = {"base", "libc", "windows"}
 # So does `media_platform`, with the system's decoders: what it depends on are the
 # system's interfaces.
-MEDIA_PLATFORM_DEPENDENCIES = {"libc", "objc2-audio-toolbox", "objc2-core-audio-types"}
+MEDIA_PLATFORM_DEPENDENCIES = {"libc", "objc2-audio-toolbox", "objc2-core-audio-types", "windows"}
 # `gl_angle` only draws, and nothing but ANGLE is behind its `unsafe`.
 GL_ANGLE_DEPENDENCIES: set[str] = set()
 # The crates whose [dependencies] are only these.
@@ -424,6 +424,7 @@ STATICS_ALLOWED = {
     ("crates/media_platform/src/macos/library.rs", "LIBRARY"):
         "where the system's decoders of AAC are, looked up once: the same in every process, and each renderer process "
         "looks before it is in its sandbox",
+    ("crates/media_platform/src/windows/library.rs", "LIBRARY"): "the same, of Windows'",
     ("crates/media_ffmpeg/src/libva.rs", "LIBVA"):
         "where the system's libva has its functions, looked up once: the same in every process, and only the GPU "
         "process looks",
