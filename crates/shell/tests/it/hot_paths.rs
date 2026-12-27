@@ -1137,7 +1137,10 @@ fn a_large_message_to_another_sites_frame() {
     // The frame on the server's other name: another site, so another
     // renderer. Once it has loaded and been laid out, one message goes
     // first: the first large one of a renderer's is pulled from it, as it
-    // hasn't a region yet (it asks for one then).
+    // hasn't a region yet (it asks for one then). Another goes once the
+    // frame has been drawn: what the page's renderer has told of the
+    // frame's size, the browser and the other renderer have heeded by its
+    // answer, however busy they are.
     let setup = "const frame = document.createElement('iframe');
         const url = new URL('/child', location.href);
         url.hostname = 'localhost';
@@ -1151,7 +1154,8 @@ fn a_large_message_to_another_sites_frame() {
             frame.contentWindow.postMessage(new ArrayBuffer(1024 * 1024), '*');
         });
         await post();
-        await new Promise(drawn => requestAnimationFrame(() => requestAnimationFrame(drawn)))";
+        await new Promise(drawn => requestAnimationFrame(() => requestAnimationFrame(drawn)));
+        await post()";
     let body = "await post()";
     let body = between_marks_after(setup, body);
     let counted = count("large-message", PROCESS, &routes, "/", MARKS, &body);
