@@ -185,6 +185,37 @@
 
 新的在前。2026-10-13 的盤點時，Complex-DOM 和 NewsSite 在 kun 上還少算了用 `var()` 的 style 和 `::before`、`::after` 的 box，那時以前的比較表裡它們的比值偏低；「2d-2 之後的 trace」的 `ParseHTML` 被高估，以最後一次為準。
 
+### V8 從 15.2 升到 16.0（2026-12-27，Fedora 45，接電源）
+
+RFC 0275 的兩次量測的第一次：升級之後和現在的 `main` 比。Ryzen AI 9 HX 370，瀏覽器在 CPU 0-3、12-15，兩邊都是 `perf` profile。`main` 是 `421a2cdb`（V8 15.2.124.1），升級之後是 `c145eafd` 加上本機編的 V8（16.0.141.32）。`bench.py speedometer --against main`，輪流各 3 次；對 Chrome 160.0.8195.19 的比值是同一天另外跑的一次。每個 iteration 的 ms，括號裡是 95% 區間：
+
+| suite | `main`（V8 15.2） | V8 16.0 | 變化 | 對 Chrome 160 |
+| --- | ---: | ---: | ---: | ---: |
+| TodoMVC-JavaScript-ES5 | 27.2 (26.6 到 27.9) | 27.0 (25.9 到 27.7) | −0.7% | 1.05 |
+| TodoMVC-JavaScript-ES6-Webpack-Complex-DOM | 36.6 (36.0 到 37.6) | 34.2 (33.1 到 35.4) | −6.6% | 1.35 |
+| TodoMVC-WebComponents | 17.1 (16.8 到 17.6) | 17.3 (17.1 到 17.7) | +1.5% | 1.28 |
+| TodoMVC-React-Complex-DOM | 29.5 (29.0 到 30.4) | 29.0 (28.7 到 30.4) | −1.7% | 1.12 |
+| TodoMVC-React-Redux | 27.5 (26.5 到 28.6) | 28.1 (27.3 到 28.8) | +2.0% | 1.09 |
+| TodoMVC-Backbone | 22.2 (21.6 到 22.9) | 21.7 (21.3 到 22.1) | −2.3% | 1.13 |
+| TodoMVC-Angular-Complex-DOM | 28.8 (28.0 到 29.8) | 27.3 (26.8 到 28.5) | −4.9% | 1.05 |
+| TodoMVC-Vue | 19.1 (18.7 到 19.6) | 19.6 (19.4 到 19.9) | +2.6% | 1.10 |
+| TodoMVC-jQuery | 91.4 (88.3 到 93.5) | 89.5 (86.1 到 91.7) | −2.0% | 1.22 |
+| TodoMVC-Preact-Complex-DOM | 13.9 (13.6 到 14.2) | 13.2 (12.8 到 13.7) | −5.0% | 1.21 |
+| TodoMVC-Svelte-Complex-DOM | 12.7 (12.4 到 12.9) | 12.4 (12.0 到 12.6) | −2.4% | 1.25 |
+| TodoMVC-Lit-Complex-DOM | 17.6 (17.1 到 18.2) | 17.7 (17.4 到 18.9) | +0.6% | 1.23 |
+| NewsSite-Next | 62.1 (60.7 到 63.2) | 59.2 (57.6 到 60.7) | −4.7% | 1.09 |
+| NewsSite-Nuxt | 50.2 (49.8 到 51.2) | 49.4 (48.4 到 50.6) | −1.6% | 1.09 |
+| Editor-CodeMirror | 21.1 (20.4 到 21.9) | 19.6 (19.0 到 20.5) | −7.1% | 1.18 |
+| Editor-TipTap | 32.8 (32.1 到 33.7) | 33.1 (32.4 到 34.3) | +1.1% | 0.85 |
+| Charts-observable-plot | 36.6 (34.9 到 37.4) | 36.0 (35.1 到 36.9) | −1.8% | 0.99 |
+| Charts-chartjs | 53.1 (50.2 到 55.4) | 49.9 (48.3 到 51.2) | −6.0% | 0.91 |
+| React-Stockcharts-SVG | 74.7 (73.0 到 77.5) | 71.1 (70.5 到 72.3) | −4.7% | 1.26 |
+| Perf-Dashboard | 44.9 (43.8 到 45.9) | 44.5 (43.8 到 45.9) | −1.0% | 1.08 |
+
+- **總時間的幾何平均 −2.3%**，合計 719.1 → 699.8 ms。兩邊的區間分得開的只有兩個，都變快：ES6-Webpack-Complex-DOM −6.6%、React-Stockcharts-SVG −4.7%。變慢的 5 個（最多 Vue +2.6%）區間都重疊。
+- **記憶體的峰值**：每個 suite −4.6% 到 +9.7%，幾何平均 +1.4%。多最多的是 Perf-Dashboard 的 renderer（320 → 369 MB），沒有查。
+- **對 Chrome 160**：幾何平均 1.12（702.4 對 634.3 ms）。`main` 的時間除以同一次的 Chrome 是 1.14。2026-12-10 對 Chrome 152 是 1.06（704.2 對 677.3 ms），差距變大主要在 Chrome 這一側（677.3 → 634.3 ms）；不同天的數字，只看方向。Chrome for Testing 開著 Chrome 正在試的設定，Turbolev 也在裡面，machopo 沒開（RFC 0275 的已決定的事項第 6 條）；它佔多少沒有量。
+
 ### GPU process 是 Windows 的預設之後：canvas 和 raster（2026-12-22，Windows 11 build 26300、i9-13900K、AMD Radeon RX 7900 XTX（driver 32.0.32031.5009）、3840×2160 144 Hz）
 
 RFC 0250 的第 7e 段讓 Windows 上 Viz 也預設在自己的 GPU process 裡，照它的已決定的事項第 81 條量，GPU process 和 thread（`--in-process-gpu`）各一輪。machopo 是 `4bbffdd`（RFC 0250 的 7d2）加上 7e 的工作目錄，`perf` profile。這台沒有 Chrome for Testing，沒有和 Chrome 比。
