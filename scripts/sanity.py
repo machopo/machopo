@@ -1721,6 +1721,8 @@ def cmd_numerics(args: argparse.Namespace) -> int:
 # The documentation docs/README.md governs.
 DOC_GLOBS = [
     "README.md",
+    "CONTRIBUTING.md",
+    "CODE_OF_CONDUCT.md",
     "CLAUDE.md",
     "AGENTS.md",
     ".claude/skills/*/SKILL.md",

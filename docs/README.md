@@ -25,6 +25,8 @@
 | `crates/gl_angle/soundness.md` | `gl_angle` 的安全論證：相信 ANGLE 什麼、我們守什麼、每一處 `unsafe`、加函式和升級 ANGLE 時要重看的 | API 和用法（在它的 README） |
 | `../third_party/*/README.machopo.md` | 放在 machopo 旁邊、各自是 git repo 的第三方專案裡，上游的 fork（`machopo` 分支；`../third_party/wpt` 是上游本身、不改，沒有這個檔，見 `tests/wpt/README.md`）：上游和分支的起點、為什麼 fork、本地的修改（`machopo` 分支上的 commit；taffy 和 vello 的另外標明上游的狀態，每個也是 machopo 的 `patches/<名稱>/` 底下的 patch）、怎麼更新。用英文 | 設計理由（寫在對應的 RFC） |
 | repo 根目錄的 `README.md` | 入口，英文：這是什麼、從哪幾份文件讀起、怎麼 build 和跑、常用的測試指令、依賴和 fork 從哪來、怎麼改、哪些部分用哪一種授權（條文在 `LICENSE-MIT`、`LICENSE-APACHE`） | 設計、細節（寫在各自的文件） |
+| repo 根目錄的 `CONTRIBUTING.md` | 給外面的人，英文：歡迎開 issue、目前還不開放所有人開 PR，回報要附什麼，安全問題怎麼私下回報 | 怎麼 build、怎麼跑測試（在 `README.md` 和 `docs/testing.md`） |
+| repo 根目錄的 `CODE_OF_CONDUCT.md` | 行為準則，英文：從 Contributor Covenant 3.0 改的，行為的條目照原文，怎麼檢舉、怎麼處理、適用哪裡是我們寫的 | 怎麼回報 bug（在 `CONTRIBUTING.md`） |
 | repo 根目錄的 `CLAUDE.md`、`AGENTS.md` | 給 AI 助手的常駐核心約定（先讀導覽、怎麼做決定、不要做的事、程式碼紅線）；`AGENTS.md` 直接引入 `CLAUDE.md` 供支援它的工具共用，不另存副本。在 repo 裡，`sanity.py docs` 也檢查它 | 設計、進度、特定任務的長篇操作手冊（寫在 `.claude/skills/` 或它指向的文件裡） |
 | `.claude/skills/*/SKILL.md`、`.agents/skills.json` | 按任務載入的操作手冊與檢查清單（測試、RFC 流程、soundness、第三方 fork、效能基準、新增 Web 平台功能）；`.agents/skills.json` 指向 `.claude/skills` 讓不同 AI 工具共用同一份。`sanity.py docs` 同樣檢查其中的路徑與章節引用 | 重複抄寫 `docs/` 或 `soundness.md` 的正文（只寫觸發條件與步驟、指向唯一來源） |
 | `tests/*/README.md`、`resources/*/README.md` | 測試和資源的格式、來源、固定的 commit、license、怎麼更新 | 結果統計以外的進度 |

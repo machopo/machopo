@@ -87,6 +87,12 @@ python3 scripts/ci.py v8                 # after `fork rusty_v8`: build V8 from 
 python3 scripts/ci.py ffmpeg TAG         # link another release of our FFmpeg
 ```
 
+## Contributing
+
+Issues are welcome from everyone; pull requests aren't open to everyone yet.
+`CONTRIBUTING.md` says what a good report has in it, and how to report a
+security problem; everyone who takes part keeps to `CODE_OF_CONDUCT.md`.
+
 ## License
 
 machopo is licensed under either of MIT or Apache 2.0, at your option
@@ -94,7 +100,8 @@ machopo is licensed under either of MIT or Apache 2.0, at your option
 scripts (`crates/dom_wasm/wit/machopo-dom.wit`). The FFmpeg it links is
 under the LGPL 2.1 or later. Files copied from other
 projects keep their licenses: `crates/dom/fixed_names.txt` is from
-web_atoms (`MIT OR Apache-2.0`); the fonts and pages used in tests are
+web_atoms (`MIT OR Apache-2.0`); `CODE_OF_CONDUCT.md` is adapted from the
+Contributor Covenant (CC BY-SA 4.0); the fonts and pages used in tests are
 listed in `resources/test_fonts/README.md` and `tests/sites/README.md`.
 
 [ci-badge]: https://img.shields.io/github/actions/workflow/status/machopo/machopo/ci.yml?branch=main&label=CI
