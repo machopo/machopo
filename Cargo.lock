@@ -6870,6 +6870,7 @@ dependencies = [
  "ipc",
  "media_base",
  "media_ffmpeg",
+ "media_platform",
  "pollster",
  "protocol",
  "raster",

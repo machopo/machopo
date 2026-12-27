@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::rc::Rc;
 use std::time::Duration;
 
-use gfx::{Rect, Size};
+use gfx::Rect;
 use media_base::h264::Sps;
 use media_base::vp9::KeyFrame;
 use media_base::{H264Step, H264Stream};
@@ -16,7 +16,7 @@ use protocol::video_decoder::{DecodedBy, DecodedPictureInfo, VideoCodec, VideoDe
 use viz_platform::macos::{self, DecoderKind, DecompressionSession, UnfinishedImage, VideoFormat};
 
 use crate::decoded_pictures::{DecodedPlanes, DecodingDevice};
-use crate::h264_stream::Rules;
+use crate::h264_stream::{Rules, info_of};
 use crate::video_decoders::{
     CantDecode, Decoded, PictureDecoder, PictureDecoderFactory, UnfinishedPicture,
 };
@@ -78,12 +78,7 @@ impl From<Sps> for Look {
     fn from(sps: Sps) -> Self {
         Self {
             visible_rect: sps.visible_rect,
-            info: DecodedPictureInfo {
-                size: Size::new(sps.visible_rect.width, sps.visible_rect.height),
-                pixel_aspect: sps.pixel_aspect,
-                matrix: sps.matrix,
-                is_full_range: sps.is_full_range,
-            },
+            info: info_of(&sps),
         }
     }
 }
@@ -247,6 +242,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Instant;
 
+    use gfx::Size;
     use protocol::BoundedBigBuffer;
 
     use super::*;

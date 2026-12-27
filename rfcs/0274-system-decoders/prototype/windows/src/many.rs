@@ -25,8 +25,8 @@ impl H264Rules for Rules {
     fn is_uncropped(&self, _: &Sps) -> bool { false }
 }
 
-/// A device may be used on any thread.
-struct Shared(ID3D12Device);
+/// Devices may be used on any thread: Direct3D 11's is protected (`eleven::device`).
+struct Shared(ID3D12Device, Option<ID3D11Device>);
 unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
 
@@ -114,21 +114,21 @@ fn look(pts: i64, got: &[u8], should: &[u8], shape: Shape, waited: f64) -> Strin
     format!("{} ms, decoded in {waited:.1} ms: {count} of {} pixels differ, by at most {most}, in the rows {rows:?} and the columns {columns:?}", pts / 10000, width * height)
 }
 
-struct Worker<'a> { options: &'a Options, gpu: Gpu, decoder: Option<Decoder>, pending: VecDeque<Taken>, held: VecDeque<IMFSample>, planes: Option<&'a Expected>, last_sps: Option<Vec<u8>>, known: Known, report: Report }
+struct Worker<'a> { options: &'a Options, is_spared: bool, cpu: Option<mf::Decoder>, gpu: Gpu, decoder: Option<Decoder>, pending: VecDeque<Taken>, held: VecDeque<Picture>, planes: Option<&'a Expected>, last_sps: Option<Vec<u8>>, known: Known, report: Report }
 
 impl<'a> Worker<'a> {
     /// Hung, or gone: that is the end. Anything else is only this stream's.
     fn fatal(&self, error: &str) -> bool { error.contains("STALLED") || error.contains("GONE") || self.gpu.is_well().is_err() }
 
-    fn finish(decoder: &Decoder, gpu: &mut Gpu, one: Taken, known: &Known, planes: Option<&Expected>, report: &mut Report, held: &mut VecDeque<IMFSample>, options: &Options) -> Told<()> {
-        let (texture, slice) = decoder.wait(&one.sample)?;
+    fn finish(decoder: &Decoder, gpu: &mut Gpu, mut one: Taken, known: &Known, planes: Option<&Expected>, report: &mut Report, held: &mut VecDeque<Picture>, options: &Options) -> Told<()> {
+        let (texture, slice) = decoder.wait(gpu, &mut one.picture)?;
         let waited = ms(one.given);
         report.waits.push(waited);
         report.out += 1;
         gpu.is_well()?;
-        let pts = unsafe { one.sample.GetSampleTime() }.unwrap_or(-1);
+        let pts = one.picture.pts;
         if waited > 8.0 { report.slow.push((pts / 10000, waited)); }
-        report.said_corrupt += usize::from(unsafe { one.sample.GetUINT32(&MFSampleExtension_FrameCorruption) }.unwrap_or(0) != 0);
+        report.said_corrupt += usize::from(one.picture.is_corrupt);
         *report.sizes.entry((one.shape.width, one.shape.height)).or_default() += 1;
         if !options.has("--leave") {
             let (data, stride, coded_height) = gpu.read(&texture, slice).map_err(step("reading it back"))?;
@@ -145,7 +145,7 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        held.push_back(one.sample);
+        held.push_back(one.picture);
         while held.len() > options.number("--hold", 0) { held.pop_front(); }
         Ok(())
     }
@@ -157,9 +157,29 @@ impl<'a> Worker<'a> {
         Ok(())
     }
 
+    /// With `--cpu`, the CPU's decoder is given all that the GPU's would be: what it makes of the same damage is no fault of the GPU's.
+    fn cpu_gives(&mut self) -> Told<bool> {
+        let mut gave = false;
+        while let Some(picture) = self.cpu.as_mut().unwrap().receive()? {
+            gave = true;
+            self.report.out += 1;
+            let Some(Some(expected)) = self.known.get(&picture.pts) else { continue };
+            let got = picture.planes();
+            if hash(&got) == *expected { self.report.same += 1; continue; }
+            self.report.other.push(picture.pts / 10000);
+            if let Some((_, should)) = self.planes.and_then(|planes| planes.get(&picture.pts)) { self.report.looks.push(look(picture.pts, &got, should, picture.shape, 0.0)); }
+        }
+        Ok(gave)
+    }
+
     /// Everything out, waited for, and forgotten.
     fn settle(&mut self) -> Told<()> {
         let t = Instant::now();
+        if self.cpu.is_some() {
+            self.cpu.as_mut().unwrap().finish()?;
+            self.cpu_gives()?;
+            return self.cpu.as_mut().unwrap().flush();
+        }
         let Self { options, gpu, decoder, pending, held, known, planes, report, .. } = self;
         let Some(decoder) = decoder else { return Ok(()) };
         let done = settle(decoder, gpu, pending, 0, &mut |decoder, gpu, one| Self::finish(decoder, gpu, one, known, *planes, report, held, options));
@@ -177,16 +197,24 @@ impl<'a> Worker<'a> {
             if self.fatal(&error) { return Err(error); }
             *self.report.errors.entry(format!("as it was let go: {error}")).or_default() += 1;
             // What is left has to be waited for all the same.
-            if let Some(decoder) = &self.decoder { for one in self.pending.drain(..) { decoder.wait(&one.sample)?; } }
+            if let Some(decoder) = &self.decoder { for mut one in self.pending.drain(..) { decoder.wait(&self.gpu, &mut one.picture)?; } }
         }
         self.pending.clear();
         self.held.clear();
         self.last_sps = None;
-        self.decoder = None;
+        (self.decoder, self.cpu) = (None, None);
         Ok(())
     }
 
     fn give(&mut self, data: &[u8], pts: i64) -> Told<()> {
+        if self.cpu.is_some() {
+            loop {
+                let took = self.cpu.as_mut().unwrap().send(data, pts)?;
+                let gave = self.cpu_gives()?;
+                if took { return Ok(()); }
+                if !gave { return Err("neither takes nor gives".into()); }
+            }
+        }
         let decoding = self.options.number("--decoding", 1).clamp(1, 2);
         self.take_out(decoding - 1)?;
         let given = Instant::now();
@@ -194,9 +222,9 @@ impl<'a> Worker<'a> {
             let decoder = self.decoder.as_mut().unwrap();
             let took = decoder.send(data, pts)?;
             let mut gave = false;
-            while let Some((sample, shape)) = self.decoder.as_mut().unwrap().receive()? {
+            while let Some((picture, shape)) = self.decoder.as_mut().unwrap().receive(&self.gpu)? {
                 gave = true;
-                self.pending.push_back(Taken { sample, shape, given, after: 0 });
+                self.pending.push_back(Taken { picture, shape, given, after: 0 });
                 self.take_out(decoding)?;
             }
             if took { break; }
@@ -234,7 +262,7 @@ impl<'a> Worker<'a> {
             if let Some(pace) = pace { std::thread::sleep((pace * i as u32).saturating_sub(began.elapsed())); }
             self.report.given += 1;
             let mut data = packet.data.clone();
-            if !kind.is_empty() && random.below(every) == 0 {
+            if !kind.is_empty() && !self.is_spared && random.below(every) == 0 {
                 self.report.damaged += 1;
                 is_whole = false;
                 if kind == "drop" || kind == "all" && random.below(7) == 0 { continue; }
@@ -253,17 +281,21 @@ impl<'a> Worker<'a> {
             // Whatever is new in the sets, however little: the decoder may let its textures go.
             let new = sps(&data).map(<[u8]>::to_vec);
             let is_other = new.is_some() && self.last_sps.is_some() && new != self.last_sps;
-            if self.decoder.is_some() && (is_other || record.is_some() && self.last_sps.is_some()) && let Err(e) = self.settle() {
+            if (self.decoder.is_some() || self.cpu.is_some()) && (is_other || record.is_some() && self.last_sps.is_some()) && let Err(e) = self.settle() {
                 self.lose(e)?;
             }
+            // As Firefox, which has another decoder for another size.
+            if is_other && self.gpu.eleven.is_some() && !self.options.has("--keep") { (self.decoder, self.cpu) = (None, None); }
             self.last_sps = new.or(self.last_sps.take());
             let mut all = record.as_deref().and_then(ParameterSets::of_record).map_or_else(Vec::new, |sets| sets.to_annex_b());
             all.extend(data);
             self.known.insert(packet.pts, is_whole.then(|| expected.get(&packet.pts).map(|(hash, _)| *hash)).flatten());
             let done = (|| {
-                if self.decoder.is_none() {
+                if self.options.has("--cpu") {
+                    if self.cpu.is_none() { self.cpu = Some(mf::Decoder::new(&mf::Config { codec: 0, a: size.0, b: size.1, extra: &[], low_latency: true, threads: 1, by_com: false, fill: None, leave: false })?); }
+                } else if self.decoder.is_none() {
                     self.report.made += 1;
-                    self.decoder = Some(Decoder::new(&self.gpu, size, self.options.number("--extra", 6) as u32)?);
+                    self.decoder = Some(Decoder::new(&self.gpu, size, self.options.number("--extra", if self.gpu.eleven.is_some() { 0 } else { 6 }) as u32)?);
                 }
                 self.give(&all, packet.pts)
             })();
@@ -274,13 +306,13 @@ impl<'a> Worker<'a> {
         }
         if let Err(e) = self.settle() { self.lose(e)?; }
         self.held.clear();
-        self.decoder = None;
+        (self.decoder, self.cpu) = (None, None);
         Ok(())
     }
 }
 
 fn worker<'a>(options: &'a Options, device: &Shared) -> Told<Worker<'a>> {
-    Ok(Worker { options, gpu: Gpu::on(device.0.clone()).map_err(step("a queue"))?, decoder: None, pending: VecDeque::new(), held: VecDeque::new(), planes: None, last_sps: None, known: HashMap::new(), report: Report::default() })
+    Ok(Worker { options, is_spared: false, cpu: None, gpu: Gpu::on(device.0.clone(), device.1.clone()).map_err(step("a queue"))?, decoder: None, pending: VecDeque::new(), held: VecDeque::new(), planes: None, last_sps: None, known: HashMap::new(), report: Report::default() })
 }
 
 fn say(name: &str, report: &mut Report, wall: f64) {
@@ -303,13 +335,14 @@ pub fn run(options: &Options, clip: &Clip, gpu: &Gpu, mut out: Option<File>) -> 
     let keys: Vec<usize> = packets.iter().enumerate().filter(|(_, p)| p.key).map(|(i, _)| i).collect();
     println!("  the CPU decoded {} of {} packets in {:.0} ms; {} keys", expected.len(), packets.len(), ms(t), keys.len());
     let (many, rounds, seed) = (options.number("--decoders", 1), options.number("--rounds", 1), options.number("--seed", 1) as u64);
-    let device = &Shared(gpu.device.clone());
+    let device = &Shared(gpu.device.clone(), gpu.eleven.as_ref().map(|eleven| eleven.device.clone()));
     let (began, private) = (Instant::now(), stats::private());
     let mut reports = std::thread::scope(|scope| {
         let threads: Vec<_> = (0..many).map(|i| {
             let from = keys[i * options.number("--apart", 1) % keys.len()];
             scope.spawn(move || {
                 let mut worker = worker(options, device)?;
+                worker.is_spared = i < options.number("--whole", 0);
                 let done = worker.play(packets, expected, from, rounds, seed * 1000 + i as u64);
                 if let Err(e) = &done { STOP.store(true, Relaxed); println!("  DECODER {i} FAILED: {e}"); }
                 done.map(|()| std::mem::take(&mut worker.report))
@@ -332,7 +365,7 @@ pub fn run(options: &Options, clip: &Clip, gpu: &Gpu, mut out: Option<File>) -> 
     // aren't as the CPU has them go to `--out=`, each before the one that it should be.
     if options.get("--damage").is_some() {
         std::thread::sleep(Duration::from_millis(options.number("--rest", 0) as u64));
-        let whole = Options(if options.has("--look") { vec!["--look".to_owned()] } else { Vec::new() });
+        let whole = Options(["--look", "--cpu"].into_iter().filter(|name| options.has(name)).map(str::to_owned).collect());
         let mut wrong = 0;
         for i in 0..=options.number("--again", 0) {
             let mut last = worker(&whole, device)?.play_whole(packets, expected)?;

@@ -18,7 +18,7 @@ use windows::core::{GUID, HRESULT, Interface, PCSTR, PCWSTR, s, w};
 const AAC_DECODER: GUID = GUID::from_u128(0x32d186a7_218f_4c75_8876_dd77273a8999);
 
 /// Any function, as `GetProcAddress` has it.
-type Found = unsafe extern "system" fn() -> isize;
+pub(super) type Found = unsafe extern "system" fn() -> isize;
 /// `MFCreateMediaType` and `MFCreateSample` (`mfapi.h`).
 type Create = unsafe extern "system" fn(*mut *mut c_void) -> HRESULT;
 /// `MFCreateMemoryBuffer`.
@@ -63,14 +63,14 @@ pub(super) fn library() -> Option<&'static Library> {
 }
 
 /// The system's file of that name.
-fn dll(name: PCWSTR) -> Option<HMODULE> {
+pub(super) fn dll(name: PCWSTR) -> Option<HMODULE> {
     // SAFETY: the name is a constant that ends in a 0, and it is only looked for where the
     // system has its own. It is never freed: what is found in it stays valid.
     unsafe { LoadLibraryExW(name, None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok()
 }
 
 /// The function of that name in a module that is loaded.
-fn find(module: HMODULE, name: PCSTR) -> Option<Found> {
+pub(super) fn find(module: HMODULE, name: PCSTR) -> Option<Found> {
     // SAFETY: nothing unloads the module, and `name` is a constant that ends in a 0.
     unsafe { GetProcAddress(module, name) }
 }
@@ -87,7 +87,9 @@ fn class_object(name: PCWSTR) -> Option<GetClassObject> {
 /// # Safety
 ///
 /// If it says that all went well, what it puts there is null, or a `T` that is ours.
-unsafe fn made<T: Interface>(call: impl FnOnce(*mut *mut c_void) -> HRESULT) -> Option<T> {
+pub(super) unsafe fn made<T: Interface>(
+    call: impl FnOnce(*mut *mut c_void) -> HRESULT,
+) -> Option<T> {
     let mut made = null_mut();
     if call(&raw mut made).is_err() || made.is_null() {
         return None;

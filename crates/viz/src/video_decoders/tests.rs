@@ -96,6 +96,8 @@ struct FakeDriver {
     most_with_vp9: Arc<AtomicUsize>,
     /// Whether it is to be opened first.
     is_to_open: Arc<AtomicBool>,
+    /// Whether what it decodes on is lost, which isn't Viz's device.
+    is_lost: Arc<AtomicBool>,
     all: Arc<OnceLock<Weak<VideoDecoders>>>,
 }
 
@@ -129,8 +131,12 @@ impl PictureDecoderFactory for FakeDriver {
         self.is_to_open.load(Ordering::SeqCst)
     }
 
-    fn open(&self, _: &wgpu::AdapterInfo) {
+    fn open(&self, _: &DecodingDevice) {
         self.did.send(Did::Opened).unwrap();
+    }
+
+    fn is_lost(&self) -> bool {
+        self.is_lost.load(Ordering::SeqCst)
     }
 
     fn create(
@@ -170,7 +176,7 @@ impl PictureDecoderFactory for NoDriver {
         true
     }
 
-    fn open(&self, _: &wgpu::AdapterInfo) {
+    fn open(&self, _: &DecodingDevice) {
         panic!("opened")
     }
 
@@ -353,6 +359,8 @@ struct Fakes {
     most_with_vp9: Arc<AtomicUsize>,
     /// And whether it is to be opened first.
     is_to_open: Arc<AtomicBool>,
+    /// And whether what it decodes on is lost.
+    is_lost: Arc<AtomicBool>,
 }
 
 impl Fakes {
@@ -364,6 +372,7 @@ impl Fakes {
         let pictures = Arc::default();
         let [most, most_with_vp9] = [(); 2].map(|()| Arc::new(AtomicUsize::new(MOST_DECODERS)));
         let is_to_open = Arc::<AtomicBool>::default();
+        let is_lost = Arc::<AtomicBool>::default();
         let of = Arc::new(OnceLock::new());
         let driver = FakeDriver {
             did: says.clone(),
@@ -373,6 +382,7 @@ impl Fakes {
             most: Arc::clone(&most),
             most_with_vp9: Arc::clone(&most_with_vp9),
             is_to_open: Arc::clone(&is_to_open),
+            is_lost: Arc::clone(&is_lost),
             all: Arc::clone(&of),
         };
         let mut all =
@@ -391,6 +401,7 @@ impl Fakes {
             most,
             most_with_vp9,
             is_to_open,
+            is_lost,
         }
     }
 
@@ -1680,6 +1691,26 @@ fn a_lost_device_takes_the_decoders_with_it() {
         process.wait_until_all_is_over();
         assert_eq!(process.did(), []);
     }
+}
+
+/// Viz's own device may still be there as the one is lost that a driver decodes on.
+#[test]
+fn a_driver_that_loses_its_own_device_is_given_nothing_more() {
+    let process = Process::new();
+    let mut client = process.client(RENDERER);
+    client.create(1);
+    client.decode(1, 0, Does::Fails, 1);
+    client.assert_told(1, &[LOST]);
+    process.wait_until_all_is_over();
+    assert_eq!(process.did().last(), Some(&Did::Said(false)));
+
+    client.create(2);
+    process.is_lost.store(true, Ordering::SeqCst);
+    client.decode(2, 0, Does::Fails, 1);
+    client.assert_told(2, &[LOST]);
+    assert!(!client.creates(3));
+    process.wait_until_all_is_over();
+    assert!(!process.did().contains(&Did::Said(false)));
 }
 
 /// A driver that fails may have taken the device with it, be it as it decodes or

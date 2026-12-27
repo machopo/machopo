@@ -24,6 +24,12 @@ pub trait H264Rules {
     /// Whether it is to have a stream of `sps` as if nothing were cropped of its pictures:
     /// it would go wrong with what is said of that.
     fn is_uncropped(&self, sps: &Sps) -> bool;
+
+    /// Whether it goes on by itself as the pictures' sequence parameter set is another than
+    /// it was made for, if they are as large: it may have to hold back more of them.
+    fn takes_other_sets(&self) -> bool {
+        true
+    }
 }
 
 /// Why a stream isn't for its decoder.
@@ -57,10 +63,16 @@ pub struct H264Stream<R> {
     start: Start,
 }
 
-/// What a decoder is made for: the number of its sequence parameter set, how large what is
-/// coded is, and whether it is of the full range. It takes the rest from the packets by
-/// itself.
-type MadeFor = (u32, Size, bool);
+/// What a decoder is made for. It takes the rest from the packets by itself.
+#[derive(PartialEq, Eq)]
+struct MadeFor {
+    /// Of its sequence parameter set.
+    number: u32,
+    coded_size: Size,
+    is_full_range: bool,
+    /// The set itself, if it [takes no other](H264Rules::takes_other_sets).
+    set: Option<Vec<u8>>,
+}
 
 const NO_SETS: H264Error = H264Error::Malformed("no set of parameters");
 
@@ -221,7 +233,13 @@ impl<R: H264Rules> H264Stream<R> {
         self.sps = Some(sps);
 
         let is_uncropped = self.rules.is_uncropped(&sps);
-        let made_for = Some((number, sps.coded_size, sps.is_full_range));
+        let set = self.sets.sps.get(&number).map(|(_, set)| set);
+        let made_for = Some(MadeFor {
+            number,
+            coded_size: sps.coded_size,
+            is_full_range: sps.is_full_range,
+            set: set.filter(|_| !self.rules.takes_other_sets()).cloned(),
+        });
         let record = if self.made_for == made_for {
             None
         } else {
@@ -290,7 +308,7 @@ impl<R: H264Rules> H264Stream<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use Rules::{Hardware, Software};
+    use Rules::{Hardware, OneSet, Software};
 
     /// As the decoders have them that this is for.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -299,6 +317,8 @@ mod tests {
         Hardware,
         /// None that are cropped to less than a block.
         Software,
+        /// None that goes on with another set of parameters.
+        OneSet,
     }
 
     impl H264Rules for Rules {
@@ -312,6 +332,10 @@ mod tests {
 
         fn is_uncropped(&self, sps: &Sps) -> bool {
             sps.visible_rect.width.min(sps.visible_rect.height) < 16
+        }
+
+        fn takes_other_sets(&self) -> bool {
+            *self != OneSet
         }
     }
 
@@ -577,6 +601,35 @@ mod tests {
             assert_eq!(Some(sps), Sps::read(sets.sps[0]));
             assert_eq!(record, is_made.then_some(then));
             assert_eq!(given, packet);
+        }
+    }
+
+    /// One that says how many pictures it holds back, among other things, and nothing of
+    /// how large they are.
+    #[test]
+    fn some_decoders_take_no_other_set_however_little_is_new() {
+        let sets = |cropped| {
+            let record = record((640, 368), cropped, false);
+            let sets = ParameterSets::of_record(&record).unwrap();
+            let packet = packet(&[sets.sps[0].to_vec(), sets.pps[0].to_vec()]);
+            (record, packet)
+        };
+        let (first, again) = sets((0, 8));
+        let (then, other) = sets((4, 6));
+        let mut stream = H264Stream::new(&first, OneSet).unwrap();
+        for (time, (packet, expected)) in [
+            (&[][..], Some(&first)),
+            // It is said again, as each key may.
+            (&again, None),
+            (&other, Some(&then)),
+            (&[], None),
+            (&again, Some(&first)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (_, record, _) = taken(stream.next(packet, at(time as u64)).unwrap());
+            assert_eq!(record.as_ref(), expected, "{time}");
         }
     }
 

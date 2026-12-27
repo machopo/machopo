@@ -15,7 +15,7 @@
 | 2 Windows，動手之前：三個原型（AAC、只用 CPU 的 H.264、用顯示卡的 H.264） | ✅ 位置和做法定了（「已決定的事項」第 4、10、11 條） | 2026-12-27 |
 | 2a Windows 的 AAC：`media_platform` 的 Media Foundation，接進 `media` 和 renderer 的 sandbox | ✅ | 2026-12-27 |
 | 2b Windows 的 H.264，用 CPU：`media_platform` 的 Media Foundation，接進 `media` 和 renderer 的 sandbox | ✅ | 2026-12-27 |
-| 2c Windows 的 H.264，用顯示卡 | | |
+| 2c Windows 的 H.264，用顯示卡：Media Foundation 配 D3D11，接進 `viz` | ✅ | 2026-12-27 |
 | 3 Linux | | |
 | 4 收尾：`grempreg` 一次拿掉三個平台的 H.264 和 AAC | | |
 
@@ -58,6 +58,12 @@
 | | 播放流程拿到的（時間、大小、比例、顏色、裁切）和 FFmpeg 的一樣；不顯示的不出現；沒有畫面的封包是錯誤 | `cargo test -p media --test it video_decoder` |
 | | 逐包讀參數的那一份，macOS 和 Windows 的規則各自照自己的 | `cargo test -p media_base h264_stream`、`cargo test -p viz --lib h264_stream` |
 | | 在 renderer 的 sandbox 裡解得了，sandbox 的設定沒有改 | `cargo test -p shell --test it a_video_is_decoded_by_the_system_in_the_sandbox` |
+| Windows 的 H.264，用顯示卡 | 每張複製到 Viz 的 device 也打得開的 texture，每個 byte 都對；還有人在看的不會被蓋掉，解碼器放掉之後也在 | `cargo test -p media_platform --lib d3d11`（CPU 的 device） |
+| | 不是畫面的 texture、太大的、別張顯示卡的不收；不解影片的 device 會報錯、不卡住 | 同上 |
+| | 換了一組參數就換一個解碼器：前一個先收完、交出去、放掉，才建下一個 | `cargo test -p viz --lib media_foundation`（假的解碼器） |
+| | 沒有那個 device 時說沒有，有的時候最多 8 個；那個 device 壞了之後不再給任何東西 | `cargo test -p viz --lib d3d_video`、`loses_its_own` |
+| | 像素、時間、大小和色彩都和 CPU 解的一樣；換大小、從中間開始、8 個同時 | 手動，一次一個：`cargo test -p viz --lib by_the_gpu -- --ignored` 的四個有 H.264 的 |
+| | 真的 `machopo`，解碼在 sandbox 裡的 GPU process | 手動：`cargo test -p shell --test it accelerated_video -- --ignored` |
 | 網頁問播不播得了 | 22 種寫法，各在三種情形（都有、沒有 AAC、沒有 H.264）下的回答 | `cargo test -p media --lib mime` |
 | | `canPlayType()`、`<source type>`、`isTypeSupported()`、`addSourceBuffer()`、`changeType()` 都照 host 說的，每次重新問 | `cargo test -p dom_api --test it decoders` |
 | | 自己的和 GPU process 的合起來；GPU process 換新的途中照樣算有，退回 Browser 的 process 就沒有 | `cargo test -p renderer --lib decoder`、`cargo test -p protocol --lib frame_sink_channel` |
@@ -259,10 +265,13 @@
   - 3 到 6 個聲道的 AAC 整段比起來差很多，分段看只有第一段不同。
   - 兩部左邊、上面有裁切的 H.264，每次解出來不完全一樣：先把輸出的空間填滿固定的值，看到它只寫裁切後那麼大的一塊，其餘沒有寫。
   - 一部多個 slice 的 H.264 改壞之後，十幾次裡有一次差 199 個 byte。都在兩個 slice 的交界，差一點點，是它自己平行處理的先後，不是記憶體裡留下的東西。
-- 用顯示卡解的（`mf12`，經過電腦的主人同意）：跑了 57 次，一次一個，56 次之後影片引擎都是好的，最後一次換大小時當掉（12:36，`LiveKernelEvent` 141）：原型漏了 Ladybird 換大小前先收完的那一步，當掉之後對照它的程式才發現。重新開機、補上之後，再經過同意跑了 15 次，10,500 張，換大小 374 次，全部正常，事件記錄沒有新的（12:42 之後的三筆是重開機之前 12:40 那次的報告，重開機後才送出）。
+- 用顯示卡解的，D3D12（`mfgpu --api=12`，當時叫 `mf12`，經過電腦的主人同意）：跑了 57 次，一次一個，56 次之後影片引擎都是好的，最後一次換大小時當掉（12:36，`LiveKernelEvent` 141）：原型漏了 Ladybird 換大小前先收完的那一步，當掉之後對照它的程式才發現。重新開機、補上之後，再經過同意跑了 15 次，10,500 張，換大小 374 次，全部正常，事件記錄沒有新的（12:42 之後的三筆是重開機之前 12:40 那次的報告，重開機後才送出）。
   - 中途以為順序錯了，是原型自己把最後幾張交錯了，改好就對。
-  - 同一天再經過同意，試好幾個解碼器同時（`--many`）：12 次，2 到 32 個，換大小 495 次，每次之後影片引擎都是好的，事件記錄沒有新的。比過的 31,140 張都和 CPU 解的相同。弄壞的封包試到一半先停下來，還沒有結論。
+  - 同一天再經過同意，試好幾個解碼器同時（`--many`）：12 次，2 到 32 個，換大小 495 次，每次之後影片引擎都是好的，事件記錄沒有新的。比過的 31,140 張都和 CPU 解的相同。
+  - 弄壞的封包，也經過同意：影片引擎又當掉一次（15:34，`LiveKernelEvent` 141），重新開機才好。那時保護都在。
   - 沒叫 `MFStartup` 會卡住：一開始只解 5 張看不出來，以為是偶爾才有；改成 60 張、兩種交錯各跑 10 次才確定。
+- 用顯示卡解的，D3D11（`mfgpu --api=11`，經過電腦的主人同意，16:46 到 16:52）：35 次，一次一個，每次之後影片引擎都是好的，事件記錄沒有新的。完整的影片比過 15,480 張，都和 CPU 解的相同，換大小約 550 次。弄壞的封包 3,651 個，沒有當掉。
+  - 弄壞的影片裡有幾張和預期的不同：同一串封包改給 CPU 解就對，所以不是比的方法錯。還沒有查完。
 
 ### 2a：Windows 的 AAC
 
@@ -342,3 +351,48 @@
 - Windows 11 以外的版本，和沒有 Media Foundation 的 N 版。
 - 真的網站上的影片，和只有 2 到 4 個核心的電腦（多花的 CPU 在那裡比較有感覺）。
 - 在 macOS 和 Linux 上跑。macOS 逐包讀參數的程式搬到了 `media_base`，規則沒有改；下次在 macOS 上跑 `cargo test -p viz --lib by_the_systems_software` 確認。
+
+### 2c：Windows 的 H.264，用顯示卡
+
+2026-12-27，Windows 11（build 26300）、RX 7900 XTX。
+
+**測試**（最後的程式，不碰影片引擎）
+
+| 跑了什麼 | 結果 |
+| --- | --- |
+| `cargo test --workspace`（顯示卡解碼的照平常略過） | 10,691 個通過，1 個失敗，12 個略過。失敗的是 `gl_angle` 的那一個，動手之前就這樣（上面） |
+| 其中 `media_platform` | 單元 16 個（新的 8 個）、整合 29 個 |
+| `python3 scripts/test.py wpt html/semantics/embedded-content/media-elements media-source` | 1,411 項都和預期一樣 |
+| `python3 scripts/test.py scenarios video media-source audio` | 7 次都過 |
+| 真的 `machopo` 啟動 6 次，沒有影片 | 每次都在降權之前開好解 H.264 的 device，41 到 44 ms，之後照常進 sandbox |
+| `cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、`sanity.py` 的八項 | 都過 |
+| `viz`、`media_base`、`media_platform` 給 macOS、Linux 編的部分（`cargo clippy --target`，連測試） | 都過。沒有在那裡跑。第一次抓到兩個：macOS 的測試少一個 `use`，Linux 上多一個 |
+
+**在顯示卡上跑的**（手動，經過電腦的主人同意，17:46 到 17:54，一次一個，都是完整的影片）
+
+| 跑了什麼 | 結果 |
+| --- | --- |
+| `viz` 的 `the_gpu_decodes_what_the_cpu_does`、`a_stream_goes_on_as_another`、`what_is_shown_may_start_after_a_key` | 都過，和 FFmpeg 解的逐 byte 相同 |
+| `viz` 的 `as_many_decoders_as_there_may_be_decode_at_once` | 過：H.264 8 個同時，之後 VP9（D3D12，照舊的路）32 個同時 |
+| `shell` 的 `a_video_looks_the_same_whatever_decodes_it` | 過，解碼在 sandbox 裡的 GPU process |
+| `python3 scripts/test.py players --gpu-decode` | 21 種都過，20 種由顯示卡解；`videojs-live` 播的是 320×180，本來就由 CPU 解（在 Chrome 上也停在這個大小） |
+
+每一個（播放器是每一種）之後都看系統的事件記錄，再用另外裝的 `ffmpeg` 比顯示卡和 CPU 解的五張：影片引擎每次都是好的，沒有新的事件。
+
+**mutation test**：33 條，都抓到（兩條第一次寫得編不過，改寫後重跑）。
+
+| 在哪裡 | 幾條 |
+| --- | --- |
+| `media_platform`：複製哪一張、哪些不收、texture 重複用、等顯示卡 | 15 |
+| `media_base`：畫面是哪一包的、換了參數能不能接著解 | 5 |
+| `viz`：換解碼器的順序、給系統的參數、畫面的大小、最多幾個、device 壞了 | 12 |
+| `media`：畫面是哪一包的（改成用共用的那一份） | 1 |
+
+叫解碼器的順序（低延遲、前一張做完才給下一包、丟掉之前先收完）沒有弄壞來試：要真的顯示卡，弄壞了可能要重新開機（`docs/test-gaps.md`）。
+
+**沒有試的**
+
+- `by_the_gpu` 只有 VP9 的兩個（`another_size_without_a_key_is_an_error`、`what_the_stream_says_is_too_small_is_refused`）：VP9 的解法沒有改。
+- 改壞的封包用正式的程式解：驅動可能因此出錯。原型試過（`details.md`）。
+- NVIDIA 和 Intel：正式發布前各試一次。
+- 播好幾個小時、Viz 自己畫得很重時。

@@ -2,9 +2,10 @@
 //! that nothing else would tell of: what is decoded isn't checked (Chromium's
 //! `gpu::GpuDriverBugList`).
 //!
-//! Those of [`most_decoders`] are Direct3D 12's. Chromium decodes by Direct3D 11,
-//! and doesn't on those that its `disable_d3d11_video_decoder` is for: they are here
-//! too, as the same parts of a driver decode for both. The others are VA-API's.
+//! Those of [`most_decoders`] are Windows': VP9 is decoded by Direct3D 12 there, and
+//! H.264 by Direct3D 11. Chromium decodes by the latter, and doesn't on those that its
+//! `disable_d3d11_video_decoder` is for: they are here for both, as the same parts of a
+//! driver decode for either. The others are VA-API's.
 
 use protocol::video_decoder::VideoCodec;
 

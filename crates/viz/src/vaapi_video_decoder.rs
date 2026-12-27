@@ -53,20 +53,9 @@ fn open_display(gpu: &wgpu::AdapterInfo) -> Result<Arc<VaDisplay>, CantDecode> {
     Ok(display)
 }
 
-impl PictureDecoderFactory for VaapiVideoDecoders {
-    fn most(&self, gpu: &wgpu::AdapterInfo, codec: VideoCodec) -> usize {
-        let decodes = self.driver.get().is_some_and(|driver| {
-            // Viz may have made its device again, on another.
-            driver.gpu == gpu.device_pci_bus_id && driver.display.decodes(ffmpeg_codec(codec))
-        });
-        if decodes { MOST_DECODERS } else { 0 }
-    }
-
-    fn has_driver_to_open(&self) -> bool {
-        true
-    }
-
-    fn open(&self, gpu: &wgpu::AdapterInfo) {
+impl VaapiVideoDecoders {
+    /// Opens the driver of `gpu`.
+    fn open_of(&self, gpu: &wgpu::AdapterInfo) {
         let _span = trace_event::trace_event!("VaapiVideoDecoders::open");
         match open_display(gpu) {
             Ok(display) => {
@@ -83,6 +72,24 @@ impl PictureDecoderFactory for VaapiVideoDecoders {
             }
             Err(why) => tracing::info!(%why, "viz: the GPU decodes no videos"),
         }
+    }
+}
+
+impl PictureDecoderFactory for VaapiVideoDecoders {
+    fn most(&self, gpu: &wgpu::AdapterInfo, codec: VideoCodec) -> usize {
+        let decodes = self.driver.get().is_some_and(|driver| {
+            // Viz may have made its device again, on another.
+            driver.gpu == gpu.device_pci_bus_id && driver.display.decodes(ffmpeg_codec(codec))
+        });
+        if decodes { MOST_DECODERS } else { 0 }
+    }
+
+    fn has_driver_to_open(&self) -> bool {
+        true
+    }
+
+    fn open(&self, device: &DecodingDevice) {
+        self.open_of(&device.adapter_info());
     }
 
     fn create(
@@ -290,7 +297,7 @@ mod tests {
             gpu.device_pci_bus_id = nowhere.to_owned();
             assert!(open_display(&gpu).is_err());
             let decoders = VaapiVideoDecoders::default();
-            decoders.open(&gpu);
+            decoders.open_of(&gpu);
             assert_eq!(decoders.most(&gpu, VideoCodec::Vp9), 0, "{nowhere:?}");
         }
     }

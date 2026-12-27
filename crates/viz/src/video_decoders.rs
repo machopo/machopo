@@ -148,16 +148,21 @@ pub trait PictureDecoderFactory: Send + Sync {
         MOST_DECODERS
     }
 
-    /// Whether its driver is another than what draws, and is to be [opened](Self::open)
-    /// before there is a decoder: it is files, and the process may be in a sandbox by
-    /// then.
+    /// Whether its driver is another than what draws, or has a device of its own, and is
+    /// to be [opened](Self::open) before there is a decoder: the process may be in a
+    /// sandbox by then, where there are no files, and no device can be made.
     fn has_driver_to_open(&self) -> bool {
         false
     }
 
-    /// Loads that driver, for `gpu`, which Viz draws on. Called once at the most,
-    /// before any decoder is asked for.
-    fn open(&self, _gpu: &wgpu::AdapterInfo) {}
+    /// Loads that driver, for the GPU of `_device`, which Viz draws with. Called once at
+    /// the most, before any decoder is asked for.
+    fn open(&self, _device: &DecodingDevice) {}
+
+    /// Whether a device of its own is lost that it decodes on, whatever became of Viz's.
+    fn is_lost(&self) -> bool {
+        false
+    }
 
     /// One for a track like `config`, whose pictures are left on `device`, or why
     /// there is none, as for a codec that they aren't for. On the thread that is
@@ -283,11 +288,11 @@ impl VideoDecoders {
         if !self.factory.has_driver_to_open() {
             return;
         }
-        let Some(gpu) = self.images.gpu() else {
+        let Some(device) = self.images.decoding_device() else {
             return;
         };
         (self.says_it_decodes)(true);
-        self.factory.open(&gpu.adapter.get_info());
+        self.factory.open(&device);
         (self.says_it_decodes)(false);
     }
 
@@ -383,7 +388,7 @@ impl Decoding {
     /// It can't go on. Said before it is dropped: that it is then isn't that
     /// all went well.
     fn failed(&self) {
-        if self.all.has_a_driver() && self.device.is_lost() {
+        if self.all.has_a_driver() && (self.device.is_lost() || self.all.factory.is_lost()) {
             self.all.state().lost_the_gpu = true;
         }
     }

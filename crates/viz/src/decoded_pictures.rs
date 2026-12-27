@@ -107,6 +107,12 @@ impl DecodingDevice {
         &self.0.device
     }
 
+    /// What is known of the GPU that it is of.
+    #[cfg(any(windows, target_os = "linux", test))]
+    pub(crate) fn adapter_info(&self) -> wgpu::AdapterInfo {
+        self.0.adapter.get_info()
+    }
+
     /// For what stands in for a decoder in tests to write its textures by. A
     /// decoder has a queue of its own: what is submitted to this one isn't
     /// kept from coming in between as Viz makes a window's surface anew.

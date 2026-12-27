@@ -47,6 +47,7 @@ struct Samples {
 
 impl Output for Samples {
     type Shape = Shape;
+    type Room = Room;
 
     const SUBTYPE: GUID = MFAudioFormat_Float;
 
@@ -68,8 +69,8 @@ impl Output for Samples {
         })
     }
 
-    fn room(&self, len: u32) -> Option<Room> {
-        let len = len.max(ROOM);
+    fn room(&self, asks_for: Option<u32>) -> Option<Room> {
+        let len = asks_for?.max(ROOM);
         (len <= MOST_ROOM).then(|| Room::new(len))?
     }
 }

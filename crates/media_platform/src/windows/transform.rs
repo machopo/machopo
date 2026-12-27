@@ -26,15 +26,18 @@ pub(super) trait Output {
     /// What is known of it before any comes.
     type Shape: Copy;
 
+    /// Where it goes.
+    type Room;
+
     /// `MF_MT_SUBTYPE`'s.
     const SUBTYPE: GUID;
 
     /// What it is, as `kind` says. None if that isn't what is known here.
     fn shape(&self, kind: &IMFMediaType) -> Option<Self::Shape>;
 
-    /// Where the next one goes, for which the decoder asks for `len` bytes. None if that is
-    /// too much.
-    fn room(&self, len: u32) -> Option<Room>;
+    /// Where the next one goes, for which the decoder asks for so many bytes, or for none if
+    /// it has room of its own. None if it can't be that.
+    fn room(&self, asks_for: Option<u32>) -> Option<Self::Room>;
 }
 
 /// Where a decoder writes to.
@@ -99,7 +102,7 @@ pub(super) struct Transform<O: Output> {
     pub(super) output: O,
     pub(super) shape: O::Shape,
     /// Where the next of what it makes goes, and the last one is until then.
-    pub(super) room: Room,
+    pub(super) room: O::Room,
     /// The next packet doesn't go on from one before it.
     is_first: bool,
 }
@@ -107,7 +110,22 @@ pub(super) struct Transform<O: Output> {
 // SAFETY: a decoder of the system's is a C++ object that has nothing of the thread it was
 // made on, and may be used on one thread after another (W3). Nothing here hands it out, and
 // each call to it takes `&mut` of what has it. What is told of its `output` may be moved too.
-unsafe impl<O: Output + Send> Send for Transform<O> where O::Shape: Send {}
+unsafe impl<O: Output + Send> Send for Transform<O>
+where
+    O::Shape: Send,
+    O::Room: Send,
+{
+}
+
+/// What a decoder comes to that is to make the next.
+enum Made {
+    /// It is where it was to go. One of the decoder's own, if that has room for it.
+    Next(Option<IMFSample>),
+    /// It takes another packet.
+    Nothing,
+    /// Only as it decodes does it know what it makes, which is another now.
+    OtherShape,
+}
 
 /// Has it make what is wanted, and says what that is.
 fn set_output<O: Output>(transform: &IMFTransform, output: &O) -> Option<O::Shape> {
@@ -124,13 +142,17 @@ fn set_output<O: Output>(transform: &IMFTransform, output: &O) -> Option<O::Shap
     None
 }
 
-/// Where it writes to next.
-fn room<O: Output>(transform: &IMFTransform, output: &O) -> Option<Room> {
+/// How many bytes it asks for to write the next to: none if it has room of its own.
+fn asks_for(transform: &IMFTransform) -> Option<Option<u32>> {
     // SAFETY: it only says something.
     let info = unsafe { transform.GetOutputStreamInfo(0) }.ok()?;
     let own = u32::try_from(MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0).ok()?;
-    // One that would have its own isn't what is known here.
-    (info.dwFlags & own == 0).then(|| output.room(info.cbSize))?
+    Some((info.dwFlags & own == 0).then_some(info.cbSize))
+}
+
+/// Where it writes to next.
+fn room<O: Output>(transform: &IMFTransform, output: &O) -> Option<O::Room> {
+    output.room(asks_for(transform)?)
 }
 
 impl<O: Output> Transform<O> {
@@ -183,6 +205,62 @@ impl<O: Output> Transform<O> {
         took
     }
 
+    /// Has it make the next: in `sample`, or in one of its own if there is none. None if
+    /// something is wrong.
+    ///
+    /// # Safety
+    ///
+    /// Nobody else has the `sample` or its buffer, or has that locked.
+    unsafe fn make_next(&mut self, sample: Option<IMFSample>) -> Option<Made> {
+        let mut output = [MFT_OUTPUT_DATA_BUFFER {
+            pSample: ManuallyDrop::new(sample),
+            ..Default::default()
+        }];
+        let mut status = 0;
+        // SAFETY: it writes to the sample's buffer, if there is one, as the caller says, no
+        // more than there is room for (W5), and to `output` and `status`, which are ours. It
+        // keeps nothing of them.
+        let result = unsafe { self.transform.ProcessOutput(0, &mut output, &mut status) };
+        let [output] = output;
+        // The reference that it was given is still ours, or the one that it has put there,
+        // and so are the events that it may have made.
+        let sample = ManuallyDrop::into_inner(output.pSample);
+        drop(ManuallyDrop::into_inner(output.pEvents));
+        match result {
+            Ok(()) => Some(Made::Next(sample)),
+            Err(error) if error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Some(Made::Nothing),
+            Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                self.shape = set_output(&self.transform, &self.output)?;
+                self.room = room(&self.transform, &self.output)?;
+                Some(Made::OtherShape)
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// Nothing follows what it was sent: it gives all that it has left. None if it can't. It
+    /// takes no packet until a [`reset`](Self::reset).
+    pub(super) fn finish(&mut self) -> Option<()> {
+        self.tell(MFT_MESSAGE_NOTIFY_END_OF_STREAM)?;
+        self.tell(MFT_MESSAGE_COMMAND_DRAIN)
+    }
+
+    /// It forgets all that it was sent.
+    pub(super) fn flush(&mut self) {
+        // If it can't, it still is what it was, which only shows in what it makes.
+        let _ = self.tell(MFT_MESSAGE_COMMAND_FLUSH);
+        self.is_first = true;
+    }
+
+    /// The next packet is from elsewhere.
+    pub(super) fn reset(&mut self) {
+        self.flush();
+        let _ = self.tell(MFT_MESSAGE_NOTIFY_START_OF_STREAM);
+    }
+}
+
+/// One that writes where it is told to.
+impl<O: Output<Room = Room>> Transform<O> {
     /// Has the next that it makes in its room. Whether there was more; none if something is
     /// wrong.
     pub(super) fn receive(&mut self) -> Option<bool> {
@@ -190,29 +268,12 @@ impl<O: Output> Transform<O> {
             // What a buffer already has is left there, and there is no room but after it.
             // SAFETY: it only sets a number, which is no more than there is room for.
             unsafe { self.room.buffer.SetCurrentLength(0) }.ok()?;
-            let mut output = [MFT_OUTPUT_DATA_BUFFER {
-                pSample: ManuallyDrop::new(Some(self.room.sample.clone())),
-                ..Default::default()
-            }];
-            let mut status = 0;
-            // SAFETY: it writes to the sample's buffer, which nobody else has or has locked, no
-            // more than there is room for (W5), and to `output` and `status`, which are ours. It
-            // keeps nothing of them.
-            let result = unsafe { self.transform.ProcessOutput(0, &mut output, &mut status) };
-            let [output] = output;
-            // The reference it was given is still ours, and so are the events that it may
-            // have made.
-            drop(ManuallyDrop::into_inner(output.pSample));
-            drop(ManuallyDrop::into_inner(output.pEvents));
-            match result {
-                Ok(()) => return Some(true),
-                Err(error) if error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Some(false),
-                // Only as it decodes does it know what it makes.
-                Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                    self.shape = set_output(&self.transform, &self.output)?;
-                    self.room = room(&self.transform, &self.output)?;
-                }
-                Err(_) => return None,
+            let sample = self.room.sample.clone();
+            // SAFETY: only the room has them, and only we have that.
+            match unsafe { self.make_next(Some(sample)) }? {
+                Made::Next(_) => return Some(true),
+                Made::Nothing => return Some(false),
+                Made::OtherShape => {}
             }
         }
         None
@@ -223,19 +284,24 @@ impl<O: Output> Transform<O> {
         let next = room(&self.transform, &self.output)?;
         Some(std::mem::replace(&mut self.room, next))
     }
+}
 
-    /// Nothing follows what it was sent: it gives all that it has left. None if it can't. It
-    /// takes no packet until a [`reset`](Self::reset).
-    pub(super) fn finish(&mut self) -> Option<()> {
-        self.tell(MFT_MESSAGE_NOTIFY_END_OF_STREAM)?;
-        self.tell(MFT_MESSAGE_COMMAND_DRAIN)
-    }
-
-    /// The next packet is from elsewhere.
-    pub(super) fn reset(&mut self) {
-        // If it can't, it still is what it was, which only shows in what it makes.
-        let _ = self.tell(MFT_MESSAGE_COMMAND_FLUSH);
-        let _ = self.tell(MFT_MESSAGE_NOTIFY_START_OF_STREAM);
-        self.is_first = true;
+/// One that has room of its own.
+impl<O: Output<Room = ()>> Transform<O> {
+    /// The next that it makes, or that there is none without another packet. None if
+    /// something is wrong, or it wants to be given room after all.
+    pub(super) fn receive_its_own(&mut self) -> Option<Option<IMFSample>> {
+        for _ in 0..MOST_CHANGES {
+            if asks_for(&self.transform)?.is_some() {
+                return None;
+            }
+            // SAFETY: there is none.
+            match unsafe { self.make_next(None) }? {
+                Made::Next(sample) => return sample.map(Some),
+                Made::Nothing => return Some(None),
+                Made::OtherShape => {}
+            }
+        }
+        None
     }
 }

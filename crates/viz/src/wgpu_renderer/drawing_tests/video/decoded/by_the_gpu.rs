@@ -19,6 +19,7 @@ use super::*;
 use crate::test_decoder::{
     PictureTextures, SoftwareDecoders, Track, full_range, grays, hidden, moving, odd,
 };
+#[cfg(target_os = "linux")]
 use crate::video_decoders::MOST_DECODERS;
 use crate::{
     CantDecode, Decoded, PictureDecoder, PictureDecoderFactory, SizeChanged, UnfinishedPicture,
@@ -42,17 +43,16 @@ pub(super) use small;
 /// What makes this system's decoders.
 fn decoders() -> impl PictureDecoderFactory {
     #[cfg(windows)]
-    return crate::D3d12VideoDecoders::default();
+    let decoders = crate::D3dVideoDecoders::default();
     #[cfg(target_os = "linux")]
-    return {
-        let needs = viz_platform::DeviceNeeds::default();
-        let gpu = crate::gpu_context::GpuContext::shared(None, &needs).unwrap();
-        let decoders = crate::VaapiVideoDecoders::default();
-        decoders.open(&gpu.adapter.get_info());
-        decoders
-    };
+    let decoders = crate::VaapiVideoDecoders::default();
     #[cfg(target_os = "macos")]
-    crate::VideoToolboxDecoders
+    let decoders = crate::VideoToolboxDecoders;
+    if decoders.has_driver_to_open() {
+        // Any other is on the same GPU.
+        decoders.open(&device(&display(Size::new(8, 8))));
+    }
+    decoders
 }
 
 /// Whether the GPU decodes what `track` is of. On Linux its driver may have been built
@@ -357,7 +357,11 @@ pub(super) fn goes_on(decoders: By<'_>, tracks: &[Track]) {
     // Of one that doesn't say what its colors are, FFmpeg says what the one before did,
     // or the next one, once it has read that. So each is decoded by itself, but where
     // FFmpeg reads the packets for the GPU too, and says the same.
-    let parts = if cfg!(target_os = "macos") {
+    let reads_it_too = match track.codec {
+        VideoCodec::H264 => cfg!(target_os = "linux"),
+        VideoCodec::Vp9 => cfg!(any(windows, target_os = "linux")),
+    };
+    let parts = if !reads_it_too {
         tracks
     } else {
         std::slice::from_ref(track)
@@ -506,11 +510,13 @@ pub(super) fn decode_at_once(decoders: By<'_>, track: &Track) {
     let packets = 0..track.packets.len();
     let expected = by_the_cpu(&mut screen, track, packets.clone());
     let maker = &screen.maker(decoders, track);
+    let most = maker.of.most(&maker.device.adapter_info(), track.codec);
+    assert!(most > 1);
     // None begins before all are there, or goes before all are done, whatever
     // becomes of the others.
-    let all_there = std::sync::Barrier::new(MOST_DECODERS);
+    let all_there = std::sync::Barrier::new(most);
     let last_of_each: Vec<Decoded> = std::thread::scope(|scope| {
-        let threads: Vec<_> = (0..MOST_DECODERS)
+        let threads: Vec<_> = (0..most)
             .map(|_| {
                 scope.spawn(|| {
                     let mut made = maker.decoder();

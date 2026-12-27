@@ -36,6 +36,10 @@ trace_event.workspace = true
 crossbeam-channel.workspace = true
 vello_common.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+# What decodes H.264 on the GPU.
+media_platform.workspace = true
+
 # What draws WebGL (`webgl`).
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 gl_angle.workspace = true

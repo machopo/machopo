@@ -1,26 +1,25 @@
-//! Decodes the renderers' videos through Direct3D 12 (Chromium's
-//! `media::D3DVideoDecoder`): each picture is a texture that Viz draws as it
-//! is, on the device that Viz draws with.
+//! Decodes the renderers' videos of VP9 through Direct3D 12 (Chromium's
+//! `media::D3D12VideoDecoderWrapper`): each picture is a texture that Viz draws as
+//! it is, on the device that Viz draws with.
 
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use gfx::{Rect, Size};
 use media_ffmpeg::{D3d12VideoDecoder, UnfinishedVideoFrame, VideoLimits};
-use protocol::video_decoder::{DecodedPictureInfo, VideoCodec, VideoDecoderConfig, is_for_gpu};
+use protocol::video_decoder::{DecodedPictureInfo, VideoDecoderConfig, is_for_gpu};
 use protocol::viz::{MAX_TEXTURE_SIZE, MAX_VIDEO_PIXELS};
 use viz_platform::windows::{d3d12_device, nv12_texture};
 
 use crate::decoded_pictures::{DecodedPlanes, DecodingDevice};
-use crate::gpu_driver_bug_list;
 use crate::video_decoders::{
-    CantDecode, Decoded, PictureDecoder, PictureDecoderFactory, UnfinishedPicture, ffmpeg_codec,
-    time_of, timestamp_of, why_not_sent,
+    CantDecode, Decoded, PictureDecoder, UnfinishedPicture, ffmpeg_codec, time_of, timestamp_of,
+    why_not_sent,
 };
 
-/// Makes the decoders of H.264 and VP9 that the GPU's driver has.
+/// Makes the decoders that the GPU's driver has.
 #[derive(Debug, Default)]
-pub struct D3d12VideoDecoders {
+pub(crate) struct D3d12VideoDecoders {
     /// Held as one is made. A device makes the half of it that decodes when it
     /// is first asked for it, and tells whoever else asks meanwhile that it has
     /// none (`E_NOINTERFACE`): of two videos that begin together one would be
@@ -28,24 +27,12 @@ pub struct D3d12VideoDecoders {
     making: Mutex<()>,
 }
 
-impl PictureDecoderFactory for D3d12VideoDecoders {
-    fn most(&self, gpu: &wgpu::AdapterInfo, codec: VideoCodec) -> usize {
-        gpu_driver_bug_list::most_decoders(gpu, codec)
-    }
-
-    fn create(
+impl D3d12VideoDecoders {
+    pub(crate) fn create(
         &self,
         device: DecodingDevice,
         config: &VideoDecoderConfig,
     ) -> Result<Box<dyn PictureDecoder>, CantDecode> {
-        // What would draw none of its pictures.
-        if !device
-            .device()
-            .features()
-            .contains(wgpu::Features::TEXTURE_FORMAT_NV12)
-        {
-            return Err("the GPU samples no NV12".into());
-        }
         let limits = VideoLimits {
             max_side: MAX_TEXTURE_SIZE,
             max_pixels: MAX_VIDEO_PIXELS,
@@ -134,25 +121,15 @@ mod tests {
     use std::sync::{Arc, Barrier};
 
     use protocol::BoundedBigBuffer;
-    use protocol::video_decoder::DecodedBy;
+    use protocol::video_decoder::{DecodedBy, VideoCodec};
 
     use super::*;
     use crate::video_decoders::MOST_DECODERS;
     use crate::wgpu_renderer::drawing_tests::gpu;
     use crate::{GpuSharedImages, WgpuRenderer};
 
-    /// A driver that goes wrong with one codec alone is known to: Broadwell's, here.
-    #[test]
-    fn a_driver_is_asked_for_what_it_is_good_at() {
-        let mut gpu = wgpu::AdapterInfo::new(wgpu::DeviceType::Other, wgpu::Backend::Dx12);
-        (gpu.vendor, gpu.device) = (0x8086, 0x1616);
-        let decoders = D3d12VideoDecoders::default();
-        assert_eq!(decoders.most(&gpu, VideoCodec::Vp9), 0);
-        assert_eq!(decoders.most(&gpu, VideoCodec::H264), MOST_DECODERS);
-    }
-
-    /// Videos that begin at the same moment, of either codec, are all decoded by
-    /// the GPU, or none is, where it decodes none. Nothing is decoded here.
+    /// Videos that begin at the same moment are all decoded by the GPU, or none is,
+    /// where it decodes none. Nothing is decoded here.
     #[test]
     fn decoders_are_made_at_once() {
         let _gpu = gpu();
@@ -163,10 +140,10 @@ mod tests {
         let decoders = D3d12VideoDecoders::default();
         let all_there = Barrier::new(MOST_DECODERS);
         let made: Vec<bool> = std::thread::scope(|scope| {
-            let make = |codec| {
+            let make = |_| {
                 let config = VideoDecoderConfig {
                     by: DecodedBy::Hardware,
-                    codec,
+                    codec: VideoCodec::Vp9,
                     extra_data: BoundedBigBuffer::default(),
                     size,
                 };
@@ -176,8 +153,7 @@ mod tests {
                     decoders.create(device, &config).is_ok()
                 })
             };
-            let codecs = [VideoCodec::H264, VideoCodec::Vp9].into_iter().cycle();
-            let threads: Vec<_> = codecs.take(MOST_DECODERS).map(make).collect();
+            let threads: Vec<_> = (0..MOST_DECODERS).map(make).collect();
             let joined = threads.into_iter().map(|thread| thread.join().unwrap());
             joined.collect()
         });

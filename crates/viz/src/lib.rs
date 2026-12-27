@@ -47,6 +47,8 @@ mod begin_frame_source;
 mod bsp_tree;
 #[cfg(windows)]
 mod d3d12_video_decoder;
+#[cfg(windows)]
+mod d3d_video_decoders;
 mod decoded_pictures;
 mod display;
 mod display_scheduler;
@@ -55,9 +57,11 @@ mod filters;
 pub mod gpu_context;
 pub mod gpu_driver_bug_list;
 mod gpu_watchdog;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod h264_stream;
 pub mod hit_test;
+#[cfg(windows)]
+mod media_foundation_video_decoder;
 mod picture_reader;
 mod rounded_corner;
 mod sink_auth;
@@ -82,7 +86,7 @@ mod wgpu_renderer;
 
 pub use begin_frame_source::{BeginFrameClient, BeginFrameSource};
 #[cfg(windows)]
-pub use d3d12_video_decoder::D3d12VideoDecoders;
+pub use d3d_video_decoders::D3dVideoDecoders;
 pub use decoded_pictures::{DecodedPicture, DecodedPlanes, DecodingDevice};
 pub use display::{
     CopyFailure, DirectRenderer, Display, HitTestObserver, Pixels, SharedImageFailure, TellClient,
