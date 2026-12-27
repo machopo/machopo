@@ -27,7 +27,7 @@
 
 拉 `0275`，V8 會自己下載，不用設定什麼。修了東西就 commit 在 `0275`；結果填在這裡。
 
-它接在 RFC 0274 的後面，那份的最後一段在這兩台上只查過編得過：第一項順便就跑到了，方便的話把它的 `progress.md` 的「沒有試的」裡其他的指令也跑一次。
+它接在 RFC 0274 的後面，那份的最後一段在這兩台上只查過編得過：第一項順便就跑到了，方便的話把 `../0274-system-decoders/progress.md` 的「沒有試的」裡其他的指令也跑一次。
 
 | 要跑的 | 為什麼 | Windows 11 | macOS |
 | --- | --- | --- | --- |
@@ -40,7 +40,7 @@
 
 ### 第 1 步（2026-12-27，Linux）
 
-`rusty_v8` 的 fork：上游 `v158.1.0` 加 24 個 commit，每個只做一件事；V8 的 fork：Chromium 的 `01ea1430edb`（16.0.141.32）加 4 個。兩個都還只在本機。
+`rusty_v8` 的 fork：上游 `v158.1.0` 加 24 個 commit，每個只做一件事；V8 的 fork：Chromium 的 `01ea1430edb`（16.0.141.32）加 4 個。
 
 - **fork 自己的測試**，release：22 個測試檔和文件裡的範例都過（`test_api` 339 項過，2 項標成 `#[ignore]`）。debug（V8 的 `DCHECK` 全開）：也都過，但 `test_api` 要把 `isolate_drop_order` 分開跑。它是應該 panic 的測試，會留下一個沒釋放的 isolate；之後同一個 process 做 snapshot，V8 的 debug 檢查發現 snapshot 和還活著的 isolate 用的不同，就中止。上游的 CI 用 nextest，每個測試一個 process，所以碰不到。
 - **每個 commit 單獨檢查**：24 個都用 `cargo check` 編過 Rust、用 clang 檢查過 `binding.cc` 的語法。前三個有上游本來就有的一個警告，第四個 commit 修掉。最後一個 commit 的內容和跑過測試的檔案完全一樣。
