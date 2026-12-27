@@ -17,5 +17,7 @@ mod h264_fields;
 mod h264_parser;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod memory;
+#[cfg(target_os = "linux")]
+mod system_h264;
 mod use_of_it;
 mod vp9_parser;

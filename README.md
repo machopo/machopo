@@ -19,7 +19,10 @@ and `rfcs/README.md` (the features since the MVP, each an RFC);
 
 The toolchain is pinned (`rust-toolchain.toml`); rustup installs it. On Linux
 it also takes the headers of fontconfig and ALSA (`libfontconfig1-dev` and
-`libasound2-dev`, or `fontconfig-devel` and `alsa-lib-devel`).
+`libasound2-dev`, or `fontconfig-devel` and `alsa-lib-devel`). H.264 and AAC
+are played there by the system's FFmpeg, of versions 6 to 9 (`libavcodec60`
+to `libavcodec63`, or `libavcodec-free`; RPM Fusion's `libavcodec-freeworld`
+plays more), which the tests need too.
 
 ```sh
 cargo run                                  # a window with the built-in demo page

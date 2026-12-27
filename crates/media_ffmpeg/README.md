@@ -2,6 +2,8 @@
 
 FFmpeg 的 H.264、VP9、AAC、Opus 解碼器，包成 safe 的 API（Chromium 的 `//media/ffmpeg`，和它的 `FFmpegVideoDecoder`、`FFmpegAudioDecoder` 對封包做的事）。它只解碼：壓縮的封包進來，畫面或聲音出去；不認得檔案格式（MP4、WebM）、網頁和畫面怎麼顯示，只依賴 `base`，Windows 上另外有 `windows`，Linux 上有 `libc`（`sanity.py deps` 檢查）。
 
+連結進來的 FFmpeg 是我們的 fork 編的。Linux 上的 H.264（用 CPU 解的）和 AAC 不用它，是執行時載入使用者裝的那一份（下面的「系統的 FFmpeg」）。
+
 FFmpeg 是 C，所以這個 crate 可以寫 `unsafe`，論證在 `soundness.md`。
 
 ## 用法
@@ -30,6 +32,17 @@ decoder.finish(); // 之後 receive 到 None：解碼器還留著的
 - **`flush`** 用在拖曳：之前送的都忘掉，下一包要是 key frame。例外是 HE-AAC：FFmpeg 只清掉 AAC 的，它的上半部（SBR）還在，下一包有前面的聲音。不要的話重開一個解碼器（約 0.1 ms）。
 - 畫面和聲音可以留著、交給別的 thread，解碼器先關掉也沒關係。留著的畫面是解碼器的記憶體，多留一張就多配置一張。
 - **解碼器關掉、畫面都放掉之後，記憶體還給系統**。Linux 的 glibc 平常會自己留著大部分，所以開影像的解碼器時改它的設定（`src/memory.rs`）：整個 process 裡用 `malloc` 的，128 KiB 以上的都直接向系統要。
+
+### 系統的 FFmpeg（Linux）
+
+H.264 和 AAC 有專利，所以在 Linux 上用使用者自己裝的 `libavcodec`，不用連結進來的這一份（`src/system/`）。
+
+- **`load` 在進 sandbox 之前叫一次**：它找 `libavcodec.so` 的 60 到 63，要讀檔案；之後的解碼什麼都不用再開。沒有叫的話，第一次用到時才找。
+- **AAC 還是 `AudioDecoder`**，用法和結果都一樣。
+- **H.264 是 `SystemH264Decoder`**：封包是 Annex B，第一包（和換參數時）前面要帶著 SPS、PPS。它只說畫面多大、是第幾包的，已經照串流裁好；色彩、像素的形狀由用的人自己讀串流，因為 OpenH264 不說。
+- **它用哪個解碼器看系統**：先用 FFmpeg 自己的，沒有時用 OpenH264（Fedora 自己的那一份只有它）。`takes_fields` 說會不會解交錯的，也就是是不是前者。
+- **換大小、拖曳時換一個**（換大小時先 `finish`、收完）：OpenH264 會丟掉留著的，或忘不掉之前的。
+- **沒有裝、版本不認得、裝了卻打不開，都是沒有這種解碼器**（`SystemH264Decoder::is_there`、`AudioCodec::has_decoder`），`new` 是 `Unsupported`。
 
 ### 顯示卡解（Windows、Linux）
 
@@ -68,6 +81,7 @@ fuzzer（`--cfg fuzzing`）在 Linux 上連結同一個 release 的另一份（`
 | --- | --- |
 | `decode.rs` | 每種格式解出來的和 `ffmpeg` 的相同：畫面逐位元組（1 條和 4 條執行緒），聲音差在 16 bit 的 2 階以內 |
 | `use_of_it.rs` | 用的人能做的事：關掉解碼器之後的畫面、`flush`、沒收就再送、上限、不支援的格式 |
+| `system_h264.rs` | 系統的 FFmpeg 解的 H.264：和 `ffmpeg` 的相同、太大的和 10 bit 的是錯誤、改壞的封包（只有 Linux）。AAC 的在其他幾個檔案裡，那裡的 `AudioCodec::Aac` 在 Linux 上就是系統的 |
 | `memory.rs` | 放掉的大塊記憶體還給系統（只有 Linux 的 glibc） |
 | `h264_fields.rs` | 自己寫出來的 H.264 小串流，單數行和雙數行分開送、少了一半、中途換大小：交出去的畫面不會再變，除了 FFmpeg 的一個已知的 bug（`soundness.md` 的「已知的例外」） |
 | `bad_data.rs` | 固定的幾百組改壞的封包 |

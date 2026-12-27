@@ -1,30 +1,33 @@
-//! H.264 decoded by the system, on the CPU of this process. (Chromium has FFmpeg do that
+//! H.264 decoded by the system, on the CPU of this process: by Media Foundation on Windows,
+//! and by the FFmpeg that is installed on Linux. (Chromium has its own FFmpeg do that
 //! everywhere, and the system's decoders only what the GPU does.)
 //!
 //! The system's decoder says nothing of what a picture looks like but how large it is, and
-//! nothing at all of those that it can't do. So what a stream says of its pictures is read
-//! here, and each is known by a number.
+//! may say nothing at all of those that it can't do. So what a stream says of its pictures
+//! is read here, and each is known by a number.
 
-use std::thread::available_parallelism;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(windows)]
+mod windows;
+
 use std::time::Duration;
 
 use gfx::{Rect, Size};
 use media_base::h264::{ParameterSets, Sps, UnitKind, length_bytes, to_annex_b, units};
 use media_base::{ComingPictures, H264Error, H264Rules, H264Step, H264Stream};
-use media_platform::H264Decoder;
 use protocol::viz::{MAX_TEXTURE_SIZE, MAX_VIDEO_PIXELS, is_video_size};
 
+#[cfg(target_os = "linux")]
+use self::linux as system;
+#[cfg(windows)]
+use self::windows as system;
 use crate::Error;
 use crate::video::{VideoConfig, VideoPacket};
 use crate::video_decoder::{Received, Sent, VideoDecoder, VideoDecoderError};
 use crate::video_frame::{DecodedInfo, VideoFrame, VideoPixels};
-use crate::video_planes::PictureInMemory;
 
-/// The least that is coded of the pictures that it decodes: it gives none of the others, and
-/// doesn't say so.
-const LEAST_CODED: Size = Size::new(48, 32);
-
-/// The most: what can be drawn, and what is added to that for whole blocks.
+/// The most that is coded of a picture: what can be drawn, and what is added to that for whole blocks.
 const MOST_PIXELS: u32 = MAX_VIDEO_PIXELS + 16 * 2 * MAX_TEXTURE_SIZE;
 
 /// What the decoder takes.
@@ -36,8 +39,12 @@ impl H264Rules for Rules {
         if !sps.samples.is_8_bit_420_or_gray() {
             return Err("samples that aren't 4:2:0 of 8 bits");
         }
-        if coded.width < LEAST_CODED.width || coded.height < LEAST_CODED.height {
+        let least = system::LEAST_CODED;
+        if coded.width < least.width || coded.height < least.height {
             return Err("its pictures are too small");
+        }
+        if sps.has_fields && !system::takes_fields() {
+            return Err("its pictures may be of two fields");
         }
         let is_drawn = is_video_size(Size::new(visible.width, visible.height));
         let is_too_long = coded.width.max(coded.height) > MAX_TEXTURE_SIZE;
@@ -48,12 +55,17 @@ impl H264Rules for Rules {
         Ok(())
     }
 
-    /// What it writes as NV12 is out of place if something is cropped at the left or above.
-    /// As I420, as here, it isn't; but nothing says so, and it needn't know: what is seen is
-    /// for whoever draws it.
     fn is_uncropped(&self, _: &Sps) -> bool {
-        true
+        !system::CROPS
     }
+}
+
+/// A packet as the decoder takes it.
+struct Next {
+    /// How much is coded of its picture.
+    coded_size: Size,
+    stream: Vec<u8>,
+    number: i64,
 }
 
 /// What is known of a packet's picture before it comes.
@@ -68,7 +80,11 @@ pub(crate) struct PlatformVideoDecoder {
     length_bytes: usize,
     stream: H264Stream<Rules>,
     /// None before the first packet: only then is it sure how large the pictures are.
-    decoder: Option<H264Decoder>,
+    decoder: Option<system::Decoder>,
+    /// What another decoder is to be made for, once this one has given what it has left.
+    next: Option<Next>,
+    /// There are no more packets.
+    is_finished: bool,
     coming: ComingPictures<Coming>,
     /// One that came as a packet was sent.
     ready: Option<VideoFrame>,
@@ -76,7 +92,7 @@ pub(crate) struct PlatformVideoDecoder {
 
 impl PlatformVideoDecoder {
     pub(crate) fn new(config: &VideoConfig) -> Result<Self, Error> {
-        if !media_platform::has_h264() {
+        if !system::is_there() {
             return Err(Error::NotSupported);
         }
         Ok(Self {
@@ -84,6 +100,8 @@ impl PlatformVideoDecoder {
             length_bytes: length_bytes(&config.extra_data),
             config: config.clone(),
             decoder: None,
+            next: None,
+            is_finished: false,
             coming: ComingPictures::default(),
             ready: None,
         })
@@ -91,16 +109,41 @@ impl PlatformVideoDecoder {
 
     /// The next picture that is shown.
     fn next_picture(&mut self) -> Result<Option<VideoFrame>, Error> {
+        loop {
+            let picture = self.next_of_decoder()?;
+            if picture.is_some() {
+                return Ok(picture);
+            }
+            let Some(next) = self.next.take() else {
+                return Ok(None);
+            };
+            self.decoder = None;
+            self.decode(&next)?;
+            if self.is_finished {
+                self.finish();
+            }
+        }
+    }
+
+    /// Gives the decoder `next`, or one that is made for it.
+    fn decode(&mut self, next: &Next) -> Result<(), Error> {
+        let decoder = match &mut self.decoder {
+            Some(decoder) => decoder,
+            none => none.insert(system::open(next.coded_size)?),
+        };
+        system::send(decoder, &next.stream, next.number)
+    }
+
+    /// The next picture that is shown of those that the decoder has.
+    fn next_of_decoder(&mut self) -> Result<Option<VideoFrame>, Error> {
         let Some(decoder) = &mut self.decoder else {
             return Ok(None);
         };
-        while let Some(frame) = decoder.receive().map_err(of_decoder)? {
-            let Some(Coming { time, sps }) = self.coming.take(frame.time()) else {
+        while let Some((number, frame)) = system::receive(decoder)? {
+            let Some(Coming { time, sps }) = self.coming.take(number) else {
                 continue;
             };
-            if Size::new(frame.width(), frame.height()) != sps.coded_size {
-                return Err(Error::Malformed);
-            }
+            let picture = system::seen(frame, &sps).ok_or(Error::Malformed)?;
             let Some(time) = time else {
                 continue;
             };
@@ -111,33 +154,17 @@ impl PlatformVideoDecoder {
                 matrix: sps.matrix,
                 is_full_range: sps.is_full_range,
             };
-            let picture = PictureInMemory::of_platform(frame, sps.visible_rect);
-            let pixels = VideoPixels::InMemory(picture.ok_or(Error::Malformed)?);
+            let pixels = VideoPixels::InMemory(picture);
             return Ok(Some(VideoFrame::new(&self.config, time, &info, pixels)));
         }
         Ok(None)
     }
 }
 
-/// How many threads decode pictures of `size` where there are so many `cpus`. More gain
-/// nothing, and small pictures have nothing to share out.
-fn threads(size: Size, cpus: u32) -> u32 {
-    let is_large = size.width.saturating_mul(size.height) >= 1280 * 720;
-    if is_large { cpus.clamp(1, 3) } else { 1 }
-}
-
 fn of_stream(error: H264Error) -> Error {
     match error {
         H264Error::Malformed(_) => Error::Malformed,
         H264Error::NotSupported(_) => Error::NotSupported,
-    }
-}
-
-/// What `error` says of the file.
-fn of_decoder(error: media_platform::Error) -> Error {
-    match error {
-        media_platform::Error::InvalidData => Error::Malformed,
-        media_platform::Error::NotSupported => Error::NotSupported,
     }
 }
 
@@ -169,25 +196,26 @@ impl VideoDecoder for PlatformVideoDecoder {
         }
         // What the packet's picture is decoded by, if the decoder doesn't have it.
         let mut stream = Vec::new();
+        let is_for_another = record.is_some() && !system::TAKES_OTHER_SIZES;
         if let Some(record) = record {
             let sets = ParameterSets::of_record(&record).ok_or(Error::Malformed)?;
             stream = sets.to_annex_b();
         }
         stream.extend(to_annex_b(&data, self.length_bytes));
 
-        let decoder = match &mut self.decoder {
-            Some(decoder) => decoder,
-            none => {
-                let size = sps.coded_size;
-                let cpus = available_parallelism().map_or(1, |cpus| cpus.get());
-                let threads = threads(size, cpus.try_into().unwrap_or(u32::MAX));
-                let made = H264Decoder::new((size.width, size.height), MOST_PIXELS, threads);
-                none.insert(made.map_err(of_decoder)?)
-            }
-        };
         let time = packet.time;
-        let number = self.coming.push(Coming { time, sps });
-        decoder.send(&stream, number).map_err(of_decoder)?;
+        let next = Next {
+            coded_size: sps.coded_size,
+            stream,
+            number: self.coming.push(Coming { time, sps }),
+        };
+        match &mut self.decoder {
+            Some(decoder) if is_for_another => {
+                system::finish(decoder);
+                self.next = Some(next);
+            }
+            _ => self.decode(&next)?,
+        }
         Ok(Sent::Taken)
     }
 
@@ -200,16 +228,17 @@ impl VideoDecoder for PlatformVideoDecoder {
     }
 
     fn finish(&mut self) {
-        // If it can't, those that it has left don't come.
+        self.is_finished = true;
+        // If another is to be made, it is told then.
         if let Some(decoder) = &mut self.decoder {
-            let _ = decoder.finish();
+            system::finish(decoder);
         }
     }
 
     fn reset(&mut self) {
-        if let Some(decoder) = &mut self.decoder {
-            decoder.reset();
-        }
+        system::reset(&mut self.decoder);
+        self.next = None;
+        self.is_finished = false;
         self.stream.restart();
         self.coming.clear();
         self.ready = None;
@@ -221,7 +250,7 @@ impl VideoDecoder for PlatformVideoDecoder {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use std::path::Path;
 
@@ -229,22 +258,6 @@ mod tests {
 
     use super::*;
     use crate::video::VideoCodec;
-
-    #[test]
-    fn small_pictures_are_decoded_by_one_thread() {
-        for (size, expected) in [
-            ((48, 32), 1),
-            ((1280, 704), 1),
-            ((1280, 720), 3),
-            ((720, 1280), 3),
-            ((4096, 2304), 3),
-        ] {
-            assert_eq!(threads(Size::new(size.0, size.1), 99), expected, "{size:?}");
-        }
-        for (cpus, expected) in [(0, 1), (1, 1), (2, 2), (3, 3), (4, 3)] {
-            assert_eq!(threads(Size::new(1920, 1088), cpus), expected, "{cpus}");
-        }
-    }
 
     /// Nothing is said of those that no picture comes of, however many there are.
     #[test]

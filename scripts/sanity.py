@@ -425,6 +425,10 @@ STATICS_ALLOWED = {
         "where the system's decoders of AAC are, looked up once: the same in every process, and each renderer process "
         "looks before it is in its sandbox",
     ("crates/media_platform/src/windows/library.rs", "LIBRARY"): "the same, of Windows'",
+    ("crates/media_ffmpeg/src/system/library.rs", "LIBRARY"):
+        "what the system's FFmpeg decodes, looked up once: the same in every process, and each renderer process looks "
+        "before it is in its sandbox",
+    ("crates/media_ffmpeg/src/system/library.rs", "FUNCTIONS"): "where that has its functions, the same",
     ("crates/media_ffmpeg/src/libva.rs", "LIBVA"):
         "where the system's libva has its functions, looked up once: the same in every process, and only the GPU "
         "process looks",

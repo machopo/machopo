@@ -11,6 +11,8 @@ enum Memory {
     /// All that is coded, of which this is seen.
     #[cfg(windows)]
     Platform(media_platform::VideoFrame, Rect),
+    #[cfg(target_os = "linux")]
+    SystemFfmpeg(media_ffmpeg::SystemVideoFrame),
 }
 
 /// A plane of a picture: a byte for each pixel, or for each two by two of them in the color
@@ -71,6 +73,11 @@ impl PictureInMemory {
         Self(Memory::Ffmpeg(frame))
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn of_system_ffmpeg(frame: media_ffmpeg::SystemVideoFrame) -> Self {
+        Self(Memory::SystemFfmpeg(frame))
+    }
+
     /// The pixels of `frame` that are `visible`. None if it doesn't have them all.
     #[cfg(windows)]
     pub(crate) fn of_platform(frame: media_platform::VideoFrame, visible: Rect) -> Option<Self> {
@@ -83,6 +90,10 @@ impl PictureInMemory {
         match &self.0 {
             Memory::Ffmpeg(frame) => {
                 [frame.y(), frame.u(), frame.v()].map(|plane| VideoPlane(Plane::Ffmpeg(plane)))
+            }
+            #[cfg(target_os = "linux")]
+            Memory::SystemFfmpeg(frame) => {
+                frame.planes().map(|plane| VideoPlane(Plane::Ffmpeg(plane)))
             }
             #[cfg(windows)]
             Memory::Platform(frame, visible) => cropped(frame, *visible)

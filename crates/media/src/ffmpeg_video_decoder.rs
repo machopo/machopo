@@ -18,7 +18,7 @@ use crate::video_planes::PictureInMemory;
 
 /// What can be drawn, and a little more, as FFmpeg takes a row for up to 63
 /// pixels longer than it is.
-const LIMITS: VideoLimits = VideoLimits {
+pub(crate) const LIMITS: VideoLimits = VideoLimits {
     max_side: MAX_TEXTURE_SIZE,
     max_pixels: MAX_VIDEO_PIXELS + 63 * MAX_TEXTURE_SIZE,
 };
@@ -70,7 +70,7 @@ impl FfmpegVideoDecoder {
 /// How many threads decode pictures of `size` where there are so many `cpus`: 3
 /// for 1080p, more for larger ones, but always some, as they wait for each other
 /// (Chromium's `GetFFmpegVideoDecoderThreadCount` for H.264).
-fn threads(size: Size, cpus: u32) -> u32 {
+pub(crate) fn threads(size: Size, cpus: u32) -> u32 {
     let pixels = u64::from(size.width).saturating_mul(size.height.into());
     let threads = pixels.saturating_mul(3) / (1920 * 1080);
     u32::try_from(threads)
@@ -81,7 +81,7 @@ fn threads(size: Size, cpus: u32) -> u32 {
 
 /// What `error` says of the file. (No device is lost where the CPU decodes, and
 /// the pictures may be of any size there.)
-fn of_file(error: FfmpegError) -> Error {
+pub(crate) fn of_file(error: FfmpegError) -> Error {
     match error {
         FfmpegError::Unsupported => Error::NotSupported,
         FfmpegError::InvalidData

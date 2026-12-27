@@ -6,7 +6,7 @@ use media_ffmpeg::{AudioCodec, AudioDecoder, VideoCodec, VideoDecoder};
 use crate::clip::{Clip, LIMITS, Random, bytes, clip};
 
 /// `clip` with bytes changed, packets cut short, left out or repeated.
-fn broken(clip: &Clip, random: &mut Random) -> Clip {
+pub(crate) fn broken(clip: &Clip, random: &mut Random) -> Clip {
     let mut packets = clip.packets.clone();
     let mut extradata = clip.extradata.clone();
     for _ in 0..=random.below(12) {

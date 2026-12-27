@@ -266,3 +266,34 @@ fn decoders_are_send_and_frames_are_sync() {
     sync::<VideoFrame>();
     sync::<AudioFrame>();
 }
+
+/// Libfaac starts with 1,024 samples that aren't of the sound, and says its name. How many
+/// to leave out is for whoever reads the file, all the same.
+#[test]
+fn no_sound_is_left_out_for_who_made_it() {
+    let clip = clip!("aac");
+    // An element to fill up space: its type, its size of 15, the type of what is in it and
+    // 13 bits that say nothing.
+    let mut bits = format!("110{:04b}{:08b}{:04b}{:013b}", 15, 1, 0, 0);
+    let text = b"libfaac 1.28";
+    bits.extend(text.iter().map(|byte| format!("{byte:08b}")));
+    bits += "0000000";
+    // Then the packet as it is.
+    bits.extend(clip.packets[0].iter().map(|byte| format!("{byte:08b}")));
+    while bits.len() % 8 != 0 {
+        bits.push('0');
+    }
+    let packet: Vec<_> = bits
+        .as_bytes()
+        .chunks(8)
+        .map(|bits| u8::from_str_radix(str::from_utf8(bits).unwrap(), 2).unwrap())
+        .collect();
+    let first = |packet: &[u8]| {
+        let mut decoder = AudioDecoder::new(AudioCodec::Aac, &clip.extradata).unwrap();
+        decoder.send(packet, 0).unwrap();
+        let sound = decoder.receive().unwrap().expect("sound");
+        [0, 1].map(|channel| sound.samples(channel).unwrap().to_vec())
+    };
+    assert_eq!(first(&packet)[0].len(), 1_024);
+    assert_eq!(first(&packet), first(&clip.packets[0]));
+}

@@ -52,9 +52,9 @@ fn the_systems_software_decodes_a_video() {
     assert!(!said.contains("can't go on"), "{said}");
 }
 
-/// H.264 can be played where the renderer has a decoder of it, this program's own or
-/// Windows', wherever that runs, and on macOS if there is a GPU process, whose system's are
-/// used. Sound is the renderer's.
+/// H.264 can be played where the renderer has the system's decoder of it, wherever that
+/// runs, and on macOS if there is a GPU process, whose system's are used. Sound is the
+/// renderer's.
 #[test]
 fn what_can_be_played_goes_by_where_it_is_decoded() {
     const ASKED: &str = "
@@ -63,8 +63,7 @@ fn what_can_be_played_goes_by_where_it_is_decoded() {
         const video = document.createElement('video');
         return [h264, aac].map(type =>
           [video.canPlayType(type) === 'probably', MediaSource.isTypeSupported(type)]);";
-    let has_ffmpegs = !cfg!(target_os = "macos") && media_ffmpeg::VideoCodec::H264.has_decoder();
-    let has_its_own = cfg!(windows) || has_ffmpegs;
+    let has_its_own = !cfg!(target_os = "macos");
     let server = server(&[("/", Route::ok("text/html", "<!DOCTYPE html>"))]);
     for viz_is in [GPU_PROCESS, "--in-process-gpu", "--single-process"] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_machopo"));
@@ -82,6 +81,50 @@ fn what_can_be_played_goes_by_where_it_is_decoded() {
         let h264 = has_its_own || has_the_systems;
         assert_eq!(can_be, json!([[h264, h264], [true, true]]), "{viz_is}");
     }
+}
+
+/// Who installed Linux may have it without an FFmpeg. A page is told so, and its video
+/// plays from another source.
+#[cfg(target_os = "linux")]
+#[test]
+fn without_the_systems_ffmpeg_there_is_vp9() {
+    const PLAYED: &str = "
+        const video = document.querySelector('video');
+        const can = ['video/mp4; codecs=\"avc1.42E01E\"', 'audio/mp4; codecs=\"mp4a.40.2\"']
+          .map(type => [video.canPlayType(type), MediaSource.isTypeSupported(type)]);
+        return new Promise(resolve => {
+          const say = () => resolve([can, video.currentSrc.split('/').pop()]);
+          if (video.readyState >= 2) say(); else video.onloadeddata = say;
+        });";
+    // The linker looks here first, and what it finds is no library.
+    let none = Path::new(env!("CARGO_TARGET_TMPDIR")).join("shell-no-ffmpeg");
+    std::fs::create_dir_all(&none).unwrap();
+    for version in 60..=63 {
+        std::fs::write(none.join(format!("libavcodec.so.{version}")), "").unwrap();
+    }
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../media/tests/data");
+    let file = |name, kind| Route::ok(kind, std::fs::read(data.join(name)).unwrap());
+    let page = "<!DOCTYPE html><video muted><source src=moving.mp4><source src=pictures.webm>";
+    let server = server(&[
+        ("/", Route::ok("text/html", page)),
+        ("/moving.mp4", file("moving.mp4", "video/mp4")),
+        ("/pictures.webm", file("pictures.webm", "video/webm")),
+    ]);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_machopo"));
+    command
+        .args(["--remote-debugging-pipe", "--headless"])
+        .arg(shell::DISABLE_ACCELERATED_VIDEO_DECODE_SWITCH)
+        .env("LD_LIBRARY_PATH", &none)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut browser = Browser::started(&mut command);
+    let session = browser.attach();
+    browser.navigate(&session, &server.url("/"));
+    let played = script(&mut browser, &session, PLAYED, json!([])).unwrap();
+    assert!(browser.end().success());
+    std::fs::remove_dir_all(&none).unwrap();
+    let no = json!(["", false]);
+    assert_eq!(played, json!([[no, no], "pictures.webm"]));
 }
 
 /// To script, and in the window. On Linux the driver may have been built without H.264,

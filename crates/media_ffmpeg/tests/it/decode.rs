@@ -5,7 +5,7 @@ use media_ffmpeg::{AudioCodec, AudioDecoder, VideoCodec, VideoDecoder, VideoPlan
 use crate::clip::{Clip, LIMITS, bytes, clip, pictures, sounds};
 
 /// Its line of `expected.txt`: how many, and the pictures' hash.
-fn expected(name: &str) -> (usize, Option<u64>) {
+pub(crate) fn expected(name: &str) -> (usize, Option<u64>) {
     let line = include_str!("../samples/expected.txt").lines();
     let line = line
         .map(|line| line.split(' ').collect::<Vec<_>>())
@@ -18,9 +18,16 @@ fn expected(name: &str) -> (usize, Option<u64>) {
     )
 }
 
+/// That of pictures: FNV-1a 64.
+pub(crate) fn hash(bytes: impl Iterator<Item = u8>) -> u64 {
+    bytes.fold(0xcbf2_9ce4_8422_2325, |hash: u64, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+    })
+}
+
 /// H.264 and VP9 say every decoder's pictures are the same to the byte.
 fn check_pictures(name: &str, codec: VideoCodec, clip: &Clip, size: (u32, u32)) {
-    let (count, hash) = expected(name);
+    let (count, wanted) = expected(name);
     for threads in [1, 4] {
         let mut decoder = VideoDecoder::new(codec, &clip.extradata, LIMITS, threads).unwrap();
         let frames = pictures(&mut decoder, clip).unwrap();
@@ -31,14 +38,8 @@ fn check_pictures(name: &str, codec: VideoCodec, clip: &Clip, size: (u32, u32)) 
                 .all(|frame| (frame.width(), frame.height()) == size),
             "{name}"
         );
-        // FNV-1a 64.
-        let found = frames
-            .iter()
-            .flat_map(bytes)
-            .fold(0xcbf2_9ce4_8422_2325, |hash: u64, byte| {
-                (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
-            });
-        assert_eq!(Some(found), hash, "{name}, {threads} threads");
+        let found = hash(frames.iter().flat_map(bytes));
+        assert_eq!(Some(found), wanted, "{name}, {threads} threads");
         // Each packet's timestamp came back with its picture.
         let mut times: Vec<_> = frames.iter().map(|frame| frame.timestamp()).collect();
         times.sort_unstable();

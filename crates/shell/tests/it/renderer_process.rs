@@ -373,10 +373,40 @@ pub(crate) fn decode_four_pictures() -> Vec<String> {
     attempt
 }
 
+/// The one that has the system decode them.
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) fn decode_four_by_system() -> Vec<String> {
+    use base64::prelude::{BASE64_STANDARD, Engine as _};
+    use media_base::h264::{ParameterSets, length_bytes, to_annex_b};
+
+    let clip = include_bytes!("../../../media_ffmpeg/tests/samples/h264_cropped.packets");
+    let (extradata, packets) = packets_of(clip);
+    let bytes = |base64: &String| BASE64_STANDARD.decode(base64).unwrap();
+    let extradata = bytes(&extradata);
+    let mut stream = ParameterSets::of_record(&extradata).unwrap().to_annex_b();
+    let mut attempt = vec!["decode-by-system".to_owned()];
+    for packet in &packets {
+        stream.extend(to_annex_b(&bytes(packet), length_bytes(&extradata)));
+        attempt.push(BASE64_STANDARD.encode(&stream));
+        stream.clear();
+    }
+    attempt
+}
+
+/// The one that has it decode twelve packets of sound, of 2,048 frames each.
+pub(crate) fn decode_twelve_packets() -> Vec<String> {
+    let clip = include_bytes!("../../../media_ffmpeg/tests/samples/he_aac_v2.packets");
+    let (_, packets) = packets_of(clip);
+    assert_eq!(packets.len(), 12);
+    let mut attempt = vec!["decode-sound".to_owned()];
+    attempt.extend(packets);
+    attempt
+}
+
 /// The extradata and the packets of `clip`, in base64. It is in the format
 /// `media_ffmpeg`'s tests have: five numbers, the last two how long the one is and
 /// how many the others are, then the bytes, each packet's after their length.
-pub(crate) fn packets_of(mut clip: &[u8]) -> (String, Vec<String>) {
+fn packets_of(mut clip: &[u8]) -> (String, Vec<String>) {
     use base64::prelude::{BASE64_STANDARD, Engine as _};
 
     let mut take = |len: usize| clip.split_off(..len).expect("a whole clip");

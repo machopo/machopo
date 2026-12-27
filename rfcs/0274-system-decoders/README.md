@@ -6,7 +6,7 @@
 
 ## 摘要
 
-machopo 不再自己帶解 H.264 像素的程式和 FFmpeg 的 AAC，改用作業系統和顯示卡的。macOS 用 VideoToolbox 和 AudioToolbox；Windows 兩種都用 Media Foundation；Linux 的 AAC 用 Symphonia，H.264 用使用者裝的 FFmpeg（系統沒有固定的可以用）。先做 macOS，Windows 和 Linux 的 H.264 各自試過原型再定。自己編的和下載的是同一種。VP9、Opus 和其他格式不變。
+machopo 不再自己帶解 H.264 像素的程式和 FFmpeg 的 AAC，改用作業系統和顯示卡的。macOS 用 VideoToolbox 和 AudioToolbox；Windows 兩種都用 Media Foundation；Linux 兩種都用使用者裝的 FFmpeg（系統沒有固定的可以用）。先做 macOS，Windows 和 Linux 各自試過原型再定。自己編的和下載的是同一種。VP9、Opus 和其他格式不變。
 
 ## 動機
 
@@ -38,7 +38,7 @@ machopo 不再自己帶解 H.264 像素的程式和 FFmpeg 的 AAC，改用作�
 | --- | --- | --- |
 | macOS | H.264 和 AAC 都播得了 | 一樣 |
 | Windows | 一樣 | 一樣；沒有顯示卡可以解 H.264 時用系統的軟體解碼器，比現在多用一些 CPU。N 版要先裝 Microsoft 的 Media Feature Pack 才有 AAC，和用 CPU 解的 H.264。7.1 的 AAC、寬不到 48 的 H.264 播不了 |
-| Linux | 一樣 | H.264 用系統裝的 FFmpeg，沒裝的播不了，YouTube 這類有 VP9 的照常；用顯示卡解的，FFmpeg 要是完整的（Fedora 預設的不是）；AAC-LC 只有單聲道和雙聲道；HE-AAC 和 5.1 看「待決定」第 1 條 |
+| Linux | 一樣 | 用系統裝的 FFmpeg，沒裝的兩種都播不了，YouTube 這類有 VP9 和 Opus 的照常；用顯示卡解的，FFmpeg 要是完整的（Fedora 預設的不是） |
 
 RFC 0271 的下載檔可以直接用這一種，不用另外做一個開關。
 
@@ -68,21 +68,21 @@ RFC 0271 的下載檔可以直接用這一種，不用另外做一個開關。
 | --- | --- | --- |
 | macOS | 系統的 `AudioCodecs.component`（AudioToolbox 的解碼器） | LC、HE-AAC（兩版）、5.1 |
 | Windows | Media Foundation 的 AAC 解碼器 | LC、HE-AAC（兩版）、5.1（試過；7.1 不收） |
-| Linux | Symphonia 的 `aac` | LC 的單聲道和雙聲道；HE-AAC 看檔案怎麼寫，只有下半部的聲音或不收；5.1 不行 |
+| Linux | 系統的 `libavcodec` 的 `aac` | LC、HE-AAC（兩版）、5.1；沒裝的都不行 |
 
-三個都放在 `media` 的 `AudioDecoder` 後面，和現在的 `FfmpegAudioDecoder` 同一個位置。系統的要寫 `unsafe`，放在新的 crate `media_platform`（「已決定的事項」第 5 條）。
+三個都放在 `media` 的 `AudioDecoder` 後面，和現在的 `FfmpegAudioDecoder` 同一個位置。macOS 和 Windows 的 `unsafe` 放在新的 crate `media_platform`，Linux 的放在 `media_ffmpeg`（「已決定的事項」第 5 條）。
 
 **Windows 的 AAC 用 Media Foundation**：RFC 0265 第 2 條不選它，是為了 H.264，理由大多和顯示卡有關，AAC 只在 CPU 上解，碰不到。只用 CPU 解的 H.264 也改用它（「已決定的事項」第 10 條）；用顯示卡解的也是（第 11 條）。逐條的對照在 `details.md` 的「Media Foundation：不解 H.264，為什麼解 AAC」。
 
-**Symphonia 夠好**：和 FFmpeg 解同樣的 LC 檔案，差別比聲音小 130 dB 以上，聽不出來；速度也差不多，約是播放的 1,600 倍（`details.md` 的「Symphonia 和 FFmpeg 的 AAC」）。
+**Linux 的 AAC 用系統的 `libavcodec`**：renderer 裡本來就載入了它（「已決定的事項」第 14、15 條）。Fedora 預設的那一份也解得出 HE-AAC 兩版和 5.1（`details.md` 的「系統的 `libavcodec`：原型」）。
 
 **AudioToolbox 在我們的 sandbox 裡**：直接用會失敗，renderer 和 GPU process 都是。所以進 sandbox 之前只載入系統的解碼器，之後直接呼叫它，不經過 `AudioConverter`。什麼服務都不連，sandbox 的設定不變。試過的別的做法在 `details.md` 的「AudioToolbox 在 sandbox 裡」，為什麼不選在「已決定的事項」第 4 條。
 
 ### 安全
 
-- 少了 FFmpeg 的 AAC 和 H.264 算像素的部分，renderer 裡少一份解析網頁資料的 C。
-- 換成的 AudioToolbox 和 Media Foundation 也是不安全的語言，但是安全更新跟著系統來。Symphonia 是 Rust，它的 AAC 解碼器和核心都 `forbid(unsafe_code)`。
-- 解析 H.264 的 C，在 Windows 和 Linux 上換成系統的（「已決定的事項」第 11、13 條）。Linux 的跟著發行版更新，我們的 fork 先挑進來的修正它不一定有；它也帶進一百多個別的函式庫。
+- 少了自己帶的 FFmpeg 的 AAC 和 H.264，換成系統的。
+- 換成的 AudioToolbox 和 Media Foundation 也是不安全的語言，但是安全更新跟著系統來。
+- Linux 的 `libavcodec` 跟著發行版更新，我們的 fork 先挑進來的修正它不一定有；它也帶進一百多個別的函式庫。
 
 ### 測試
 
@@ -95,7 +95,7 @@ RFC 0271 的下載檔可以直接用這一種，不用另外做一個開關。
 
 1. **macOS**：AAC 換成 AudioToolbox（新的 crate `media_platform`），小影片也交給 VideoToolbox，硬體不行時用它的軟體解碼器，`canPlayType()` 照有沒有解碼器回答；macOS 的 machopo 不再用 FFmpeg 的 H.264。
 2. **Windows**：AAC 和用 CPU 解的 H.264 換成 Media Foundation，都在 renderer；用顯示卡解的 H.264 換成 Media Foundation 配 D3D11（「已決定的事項」第 11 條），在 GPU process。分三小段：2a AAC，2b 用 CPU 解的 H.264，2c 用顯示卡解的。
-3. **Linux**：AAC 換成 Symphonia，H.264 換成系統的 `libavcodec`（「已決定的事項」第 13 條），先接用 CPU 解的，再接用顯示卡解的。
+3. **Linux**：AAC 和 H.264 都換成系統的 `libavcodec`（「已決定的事項」第 13、15 條），先接用 CPU 解的，再接用顯示卡解的。
 4. **收尾**：`grempreg` 一次拿掉三個平台的 H.264 和 AAC，發新的 release；舊的 release 怎麼處理；RFC 0271 接著做。
 
 一個平台做好，那個平台的 machopo 就不再用 FFmpeg 的這兩種，所以中途每個平台都播得了，沒有退路時的問題也在那一段就碰得到。FFmpeg 裡的到最後才一次拿掉（「已決定的事項」第 8 條）。
@@ -103,12 +103,11 @@ RFC 0271 的下載檔可以直接用這一種，不用另外做一個開關。
 ## 缺點
 
 - **三個平台播得了的不再一樣**。`docs/architecture.md` 的「影音在各平台用什麼」原本就是為了這個，才不用系統的解碼器。
-- **Linux 上有人會播不了**：現在 H.264 至少有 CPU 可以解，之後沒裝系統的 FFmpeg、或它的版本不是 60 到 63 的，H.264 都播不了，顯示卡解得了的也是。
+- **Linux 上有人會播不了**：現在 H.264 至少有 CPU 可以解，之後沒裝系統的 FFmpeg、或它的版本不是 60 到 63 的，H.264 和 AAC 都播不了，顯示卡解得了的也是。
 - **驅動出錯時不一定有退路**：macOS 有 VideoToolbox 的軟體解碼器，Windows 有 Media Foundation 的（N 版沒有），Linux 有系統的 `libavcodec`；它是 Fedora 預設的那種時，交錯的影片播不了，4K 跟不上。
 - **AAC 的行為要維護三套**，每一套留幾個 frame、開頭要丟多少都不一樣。
 - **專利的風險變小，不是沒有**：
   - 沒有找到「程式呼叫系統的解碼器就有授權」的明文，只有 Firefox 這樣做的先例。
-  - Linux 的 AAC 還是我們自己帶的軟體解碼器。AAC-LC 的專利沒有定論；Fedora 也只帶 LC（`../0271-nightly-builds/details.md` 的「H.264 和 AAC」）。
   - H.264 的解析如果留著，疑慮就還在：Fedora 認為把顯示卡和軟體湊成一套能用的人就要負責（`details.md` 的「只留解析有沒有專利的問題」）。
 
 ## 理由和其他做法
@@ -117,15 +116,15 @@ RFC 0271 的下載檔可以直接用這一種，不用另外做一個開關。
 - **Windows 用顯示卡解的 H.264 照舊由 FFmpeg 解析**：沒有選，改用 Media Foundation 配 D3D11（「已決定的事項」第 11 條）。RFC 0265 沒有選它（第 2 條）：它最後用的是同一張顯示卡，Chromium 在 2023 年整個換掉它。那時沒有考慮專利。
 - **用 Rust 解析 H.264**：最安全，也不用留 FFmpeg 的 H.264。Chromium 的約 3,900 行；`cros-codecs` 有現成的，但是 2025-03 之後幾乎沒有改動。之後想收緊時可以只換這一塊。
 - **Linux 自己從 Cisco 下載 OpenH264**：編好的那一份有明文的授權。不選：有 B-frame 時和 FFmpeg 解的差一點、交錯的不會、只用一條 thread（`details.md` 的「系統的 `libavcodec`：原型」），還要自己下載、驗證和更新。Fedora 預設的 `libavcodec` 裡就是它，用系統的時自然會用到。
-- **三個平台的 AAC 都用 Symphonia**：只有一套，又是 Rust。不選：macOS 和 Windows 會少掉 HE-AAC 和 5.1，而那兩個平台有系統的可以用。
+- **三個平台的 AAC 都用 Symphonia**：只有一套，又是 Rust。不選：會少掉 HE-AAC 和 5.1，而三個平台都有系統的可以用；AAC-LC 的專利也沒有定論（「已決定的事項」第 15 條）。
 - **不做**：RFC 0271 的下載檔播不了大部分的影片。
 
 RFC 0258 當時不選「只用系統的硬體解碼，不要軟體」，理由是三個平台都要先寫好才看得到第一部影片、沒有硬體的機器播不了、CI 測不到。第一個現在不成立了，後兩個還在，寫在「缺點」和「待決定」。
 
 ## 先例
 
-- **Ladybird**：2026-09 到 10 月剛做完同一件事，理由也一樣。和這份不同的是 Linux 的 AAC：它也用系統裝的 `libavcodec`，自己什麼都不帶。
-- **Firefox**：照做，除了 Linux 的 AAC（它用使用者裝的 FFmpeg）。
+- **Ladybird**：2026-09 到 10 月剛做完同一件事，理由也一樣，Linux 上也用系統裝的 `libavcodec`，自己什麼都不帶。
+- **Firefox**：照做。
 - **Chrome**：自己帶 FFmpeg 的兩種。AAC 只有 xHE-AAC 用系統的（AudioToolbox、Media Foundation），放在 GPU process 裡。
 - **Chromium**（預設）：兩種都不帶，連硬體的 H.264 也不用。
 
@@ -135,7 +134,7 @@ RFC 0258 當時不選「只用系統的硬體解碼，不要軟體」，理由�
 
 2026-12-26 確認：
 
-1. **macOS 和 Windows 用系統的解碼器，Linux 的 AAC 用 Symphonia**；自己編的和下載的都一樣，不留軟體的那一種。
+1. **macOS 和 Windows 用系統的解碼器，Linux 的 AAC 用 Symphonia**（Linux 的後來改成系統的 `libavcodec`，第 15 條）；自己編的和下載的都一樣，不留軟體的那一種。
 2. **先做這份，RFC 0271 停在第 1 段等它**。
 3. **先做 macOS；Windows 和 Linux 的 H.264 等試過原型再定**，各自在那一段開始之前。兩個都定了（第 11、13 條）。
    - 為什麼：macOS 要用的都試過了。Windows 的 Media Foundation 配 D3D12 讓影片引擎當掉過，Linux 系統的 FFmpeg 每個發行版不同，值不值得要真的試過才知道。
@@ -220,15 +219,16 @@ RFC 0258 當時不選「只用系統的硬體解碼，不要軟體」，理由�
    - 不選 GPU process（macOS 的做法；同一天先選了它）：整個瀏覽器只載入一次。改掉的理由：選的時候只比了啟動的時間，而且用的是原型單獨量的 14 ms；HE-AAC 和 5.1 會因此播不好，還要另外做「有沒有裝」的通知，和把畫面傳上顯示卡的部分。
    - 不選解碼專用的 process（Firefox、Ladybird）：隔離最好，但是要多一種只有 Linux 用的 process，第 4 條也沒有選。
 
+15. **Linux 的 AAC 全部由系統的 `libavcodec` 解，不帶 Symphonia 的**（2026-12-27；Firefox、Ladybird 和 Fedora 打包的 Chromium 的做法）。沒裝的電腦沒有 AAC，`canPlayType()` 說不能播。
+   - 為什麼：第 14 條之後 renderer 裡本來就有它；LC、HE-AAC 兩版和 5.1 都解得了；自己不帶任何 AAC 解碼器，AAC-LC 的專利沒有定論這件事就和我們無關（`../0271-nightly-builds/details.md` 的「H.264 和 AAC」）。
+   - 代價：沒裝的電腦連 AAC-LC 都沒有。那些電腦本來就沒有 H.264，多播不了的主要是純聲音的檔案。
+   - 不選沒裝時退到 Symphonia，也不選 AAC-LC 一律用 Symphonia（第 1 條原本的）：沒裝的電腦還有 AAC-LC，但是要維護兩條路，執行檔裡還是帶著它。沒有找到這樣做的瀏覽器。
+
 ## 待決定
-
-第 3 段之前：
-
-1. **Linux 的 AAC 由誰解**。原本定的是 Symphonia（「已決定的事項」第 1 條），那時還不知道 renderer 裡會有系統的 `libavcodec`（第 14 條）。它有 HE-AAC 和 5.1，也可以連 AAC-LC 都交給它，自己不帶任何 AAC。
 
 第 4 段之前：
 
-2. **`grempreg` 舊的 release 要不要刪**：刪了，以前的 commit 就編不過。
+1. **`grempreg` 舊的 release 要不要刪**：刪了，以前的 commit 就編不過。
 
 ## 之後的可能
 

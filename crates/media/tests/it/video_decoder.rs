@@ -12,7 +12,6 @@ use media::{
     VideoDecoderError, VideoDecoderFactory, VideoFrame, VideoPacket, VideoPixels, VideoRotation,
     Wake,
 };
-#[cfg(windows)]
 use media_base::h264::ParameterSets;
 use media_ffmpeg::VideoLimits;
 use protocol::viz::{YuvColorSpace, YuvMatrix, YuvRange};
@@ -51,7 +50,7 @@ type Make = fn(&VideoConfig) -> Result<Box<dyn VideoDecoder>, Error>;
 /// this process has it decoded by.
 const OF_H264: &[(&str, Make)] = &[
     ("FFmpeg's", media::ffmpeg_video_decoder),
-    #[cfg(windows)]
+    #[cfg(any(target_os = "linux", windows))]
     ("the system's", media::video_decoder),
 ];
 
@@ -234,12 +233,39 @@ fn each(test: impl Fn(User, &[VideoPacket], &[Seen])) {
     assert_eq!(hardware.held(), 0);
 }
 
-/// Not `assert_eq`: there are too many bytes to look at.
+/// Whether the system's decoder is OpenH264, as on some Linuxes: what it makes of a picture
+/// that is made from later ones is a little off.
+fn is_a_little_off() -> bool {
+    #[cfg(target_os = "linux")]
+    return !media_ffmpeg::SystemH264Decoder::takes_fields();
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+/// Whether `found` is `expected`: to the byte, where every decoder has it so.
+fn is_same(found: &[u8], expected: &[u8]) -> bool {
+    if found == expected || !is_a_little_off() || found.len() != expected.len() {
+        return found == expected;
+    }
+    let off = found
+        .iter()
+        .zip(expected)
+        .map(|(one, other)| one.abs_diff(*other));
+    let off: u64 = off.map(u64::from).sum();
+    // Two pictures of a clip are ten times as far from each other.
+    off * 4 < found.len() as u64
+}
+
 #[track_caller]
 fn assert_same(found: &[Seen], expected: &[Seen]) {
     let times = |seen: &[Seen]| -> Vec<_> { seen.iter().map(|(time, _)| *time).collect() };
     assert_eq!(times(found), times(expected));
-    assert!(found == expected, "other pictures");
+    let mut both = found.iter().zip(expected);
+    // There are too many bytes to look at.
+    assert!(
+        both.all(|(one, other)| is_same(&one.1, &other.1)),
+        "other pictures"
+    );
 }
 
 #[test]
@@ -293,7 +319,7 @@ fn nothing_of_before_comes_after_it_starts_anew() {
 }
 
 /// Those that are shown before the key are made of others that it wasn't sent.
-#[cfg(windows)]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn the_system_gives_none_of_before_the_key() {
     let (config, packets) = pictures();
@@ -336,8 +362,9 @@ fn a_picture_may_be_kept() {
         user.send(&packets[..10]).unwrap();
         let User { decoder, kept, .. } = user;
         drop(decoder);
-        let last = kept.back().map(|frame| (frame.time, content(frame)));
-        assert!(expected.contains(&last.unwrap()));
+        let last = kept.back().unwrap();
+        let mut its = expected.iter().filter(|(time, _)| *time == last.time);
+        assert!(its.any(|(_, expected)| is_same(&content(last), expected)));
         let was: Vec<_> = kept.iter().map(content).collect();
         let kept = std::thread::spawn(move || kept.iter().map(content).collect::<Vec<_>>());
         assert!(kept.join().unwrap() == was);
@@ -563,8 +590,14 @@ fn what_can_be_drawn_can_be_decoded() {
                 let sizes = frames.iter().map(|frame| frame.size);
                 sizes.collect::<Vec<_>>()
             });
-            // The system's gives none that are of fewer blocks than 3 by 2.
-            let is_too_small = of == "the system's" && (size.0 <= 32 || size.1 <= 16);
+            let is_systems = of == "the system's";
+            // Windows' gives none that are of fewer blocks than 3 by 2.
+            let is_too_small = cfg!(windows) && is_systems && (size.0 <= 32 || size.1 <= 16);
+            // OpenH264 doesn't know the level that has as many blocks as these.
+            if is_systems && is_a_little_off() && size == (4_082, 2_310) {
+                assert_eq!(decoded, Err(Error::Malformed));
+                continue;
+            }
             let expected = if is && !is_too_small {
                 Ok(vec![Size::new(size.0, size.1)])
             } else {
@@ -601,7 +634,7 @@ fn a_file_may_be_one_that_no_decoder_makes_anything_of() {
 
 /// Whatever the stream says, and wherever it says it: FFmpeg's and the system's make the
 /// same of it, to the byte.
-#[cfg(windows)]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn the_systems_pictures_are_ffmpegs() {
     for names in [
@@ -620,19 +653,24 @@ fn the_systems_pictures_are_ffmpegs() {
             "h264",
         ],
     ] {
+        // It has none of two fields, and nobody is to wait for it to say so.
+        if is_a_little_off() && names.contains(&"h264_interlaced") {
+            let (said, packets) = clip(names[0]);
+            let config = config((320, 240), said);
+            let packets: Vec<_> = (0..)
+                .zip(packets)
+                .map(|(at, data)| packet(at, data))
+                .collect();
+            let decoded = decode(media::video_decoder, &config, &packets);
+            assert_eq!(decoded.err(), Some(Error::NotSupported));
+            continue;
+        }
         // One after the other, each with its sets before its first packet. FFmpeg has each
         // by itself: the last ones of a clip it has in the colors of the next.
         let (mut packets, mut expected) = (Vec::new(), Vec::new());
         for name in names {
-            let (said, mut its_packets) = clip(name);
-            let config = config((320, 240), said);
-            let sets = ParameterSets::of_record(&config.extra_data).unwrap();
-            let sets = sets.sps.iter().chain(&sets.pps).map(|set| {
-                let len = u32::try_from(set.len()).unwrap().to_be_bytes();
-                [&len, *set].concat()
-            });
-            let sets: Vec<_> = sets.flatten().collect();
-            its_packets[0].splice(0..0, sets);
+            let config = config((320, 240), clip(name).0);
+            let its_packets = with_sets(name);
             let first = u32::try_from(packets.len()).unwrap();
             let its_packets: Vec<_> = (first..)
                 .zip(its_packets)
@@ -651,8 +689,94 @@ fn the_systems_pictures_are_ffmpegs() {
                 (frame.time, size, natural, frame.rotation, frame.color_space)
             };
             assert_eq!(said(one), said(other), "{names:?}, {at}");
-            assert!(content(one) == content(other), "{names:?}, {at}");
+            assert!(is_same(&content(one), &content(other)), "{names:?}, {at}");
         }
+    }
+}
+
+/// The packets of `name`, the first with the sets of all.
+fn with_sets(name: &str) -> Vec<Vec<u8>> {
+    let (said, mut packets) = clip(name);
+    let sets = ParameterSets::of_record(&said).unwrap();
+    let sets = sets.sps.iter().chain(&sets.pps).map(|set| {
+        let len = u32::try_from(set.len()).unwrap().to_be_bytes();
+        [&len, *set].concat()
+    });
+    let sets: Vec<_> = sets.flatten().collect();
+    packets[0].splice(0..0, sets);
+    packets
+}
+
+/// When that is shown, and how large it is.
+fn size_of(received: Received) -> Option<(u64, u32, u32)> {
+    match received {
+        Received::Picture(frame) => {
+            Some((frame.time.as_secs(), frame.size.width, frame.size.height))
+        }
+        _ => None,
+    }
+}
+
+/// It may take another decoder for the last packet.
+#[test]
+fn what_is_left_comes_after_the_last_packet() {
+    for &(of, make) in OF_H264 {
+        let (one, other) = (Gray::new(178, 146), Gray::new(64, 200));
+        let mut decoder = make(&config(one.size, one.record())).unwrap();
+        let mut sizes = |packets: Vec<Vec<u8>>| {
+            decoder.reset();
+            let mut sizes = Vec::new();
+            for (at, data) in (0..).zip(packets) {
+                let packet = packet(at, data);
+                while decoder.send(&packet).unwrap() == Sent::Full {
+                    sizes.extend(size_of(decoder.receive().unwrap()));
+                }
+            }
+            decoder.finish();
+            while let Some(size) = size_of(decoder.receive().unwrap()) {
+                sizes.push(size);
+            }
+            sizes
+        };
+        let both = [(0, 178, 146), (1, 64, 200)];
+        let packets = || vec![one.packet_after_others(0), other.packet_after_others(0)];
+        assert_eq!(sizes(packets()), both, "{of}");
+        // It is told anew that there are no more, and not before.
+        let mut more = packets();
+        more.push(other.packet(1));
+        assert_eq!(sizes(more), [&both[..], &[(2, 64, 200)]].concat(), "{of}");
+        // One that isn't shown before the next is known.
+        let cropped = with_sets("h264_cropped").swap_remove(0);
+        let both = [(0, 178, 146), (1, 92, 58)];
+        assert_eq!(
+            sizes(vec![one.packet_after_others(0), cropped]),
+            both,
+            "{of}"
+        );
+    }
+}
+
+#[test]
+fn one_that_waits_for_its_decoder_is_forgotten_too() {
+    for &(of, make) in OF_H264 {
+        let (one, other) = (Gray::new(178, 146), Gray::new(64, 200));
+        let mut decoder = make(&config(one.size, one.record())).unwrap();
+        for (at, data) in (0..).zip([one.packet(0), other.packet_after_others(0)]) {
+            let packet = packet(at, data);
+            while decoder.send(&packet).unwrap() == Sent::Full {
+                decoder.receive().unwrap();
+            }
+        }
+        decoder.reset();
+        assert!(
+            matches!(decoder.receive(), Ok(Received::NeedsPacket)),
+            "{of}"
+        );
+        decoder.finish();
+        assert!(
+            matches!(decoder.receive(), Ok(Received::NeedsPacket)),
+            "{of}"
+        );
     }
 }
 

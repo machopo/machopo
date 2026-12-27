@@ -16,8 +16,9 @@
 | 2a Windows 的 AAC：`media_platform` 的 Media Foundation，接進 `media` 和 renderer 的 sandbox | ✅ | 2026-12-27 |
 | 2b Windows 的 H.264，用 CPU：`media_platform` 的 Media Foundation，接進 `media` 和 renderer 的 sandbox | ✅ | 2026-12-27 |
 | 2c Windows 的 H.264，用顯示卡：Media Foundation 配 D3D11，接進 `viz` | ✅ | 2026-12-27 |
-| 3 Linux，動手之前：系統的 `libavcodec` 的原型 | 🚧 H.264 由誰解、放在哪裡定了（「已決定的事項」第 13、14 條），AAC 由誰解還沒 | |
-| 3 Linux | | |
+| 3 Linux，動手之前：系統的 `libavcodec` 的原型 | ✅ 由誰解、放在哪裡都定了（「已決定的事項」第 13 到 15 條） | 2026-12-27 |
+| 3a Linux 的 AAC，和用 CPU 解的 H.264：系統的 `libavcodec`，接進 `media` 和 renderer 的 sandbox | ✅ | 2026-12-27 |
+| 3b Linux 的 H.264，用顯示卡：系統的 `libavcodec` 配 VA-API，接進 `viz` | | |
 | 4 收尾：`grempreg` 一次拿掉三個平台的 H.264 和 AAC | | |
 
 ## 驗收
@@ -65,6 +66,13 @@
 | | 沒有那個 device 時說沒有，有的時候最多 8 個；那個 device 壞了之後不再給任何東西 | `cargo test -p viz --lib d3d_video`、`loses_its_own` |
 | | 像素、時間、大小和色彩都和 CPU 解的一樣；換大小、從中間開始、8 個同時 | 手動，一次一個：`cargo test -p viz --lib by_the_gpu -- --ignored` 的四個有 H.264 的 |
 | | 真的 `machopo`，解碼在 sandbox 裡的 GPU process | 手動：`cargo test -p shell --test it accelerated_video -- --ignored` |
+| Linux 的 AAC | LC、HE-AAC 兩版和 `ffmpeg` 解出來的一樣；取樣率、聲道、開頭和結尾要丟掉的都和以前一樣 | `cargo test -p media_ffmpeg`、`cargo test -p media` |
+| Linux 的 H.264，用 CPU | 每一張和 FFmpeg 解的一樣（OpenH264 解有 B-frame 的，平均差不到 0.25 / 255） | `cargo test -p media_ffmpeg`，`system_h264.rs`；`cargo test -p media --test it video_decoder` |
+| | 中途換大小、換參數，拖曳，結尾：留著的都交出來，之前的不再出現 | `cargo test -p media --test it video_decoder` |
+| | 改壞的封包：是錯誤，或完整的畫面；交出去的之後不變 | `cargo test -p media_ffmpeg broken_packets` |
+| Linux 的兩種 | 在 renderer 的 sandbox 裡解得了，sandbox 的設定沒有改 | `cargo test -p shell --test it renderer_sandbox` |
+| | 沒裝 `libavcodec` 時網頁問得到播不了，VP9 照播 | `cargo test -p shell --test it without_the_systems_ffmpeg` |
+| | 四個大版本都能用 | 手動，換版本用 `LD_LIBRARY_PATH`（下面「3a」） |
 | 網頁問播不播得了 | 22 種寫法，各在三種情形（都有、沒有 AAC、沒有 H.264）下的回答 | `cargo test -p media --lib mime` |
 | | `canPlayType()`、`<source type>`、`isTypeSupported()`、`addSourceBuffer()`、`changeType()` 都照 host 說的，每次重新問 | `cargo test -p dom_api --test it decoders` |
 | | 自己的和 GPU process 的合起來；GPU process 換新的途中照樣算有，退回 Browser 的 process 就沒有 | `cargo test -p renderer --lib decoder`、`cargo test -p protocol --lib frame_sink_channel` |
@@ -404,3 +412,55 @@
 
 - **1、2 兩段的程式在 Linux 上**（`3f3afbd9`；那兩段只用 `cargo clippy --target` 看過 Linux 的部分）：`cargo test --workspace` 10,686 個通過，0 個失敗，13 個略過。沒有要修的。
 - 系統的 `libavcodec` 的原型：`details.md` 的「系統的 `libavcodec`：原型」。
+
+### 3a：Linux 的 AAC，和用 CPU 解的 H.264
+
+2026-12-27，同一台。不碰顯示卡。
+
+**測試**（最後的程式；`libavcodec` 是 Fedora 預設的 9.0.3，H.264 由 OpenH264 2.6.0 解）
+
+| 跑了什麼 | 結果 |
+| --- | --- |
+| `media_ffmpeg` | 單元 39 個、整合 55 個 |
+| `media` | 單元 243 個、整合 431 個 |
+| `shell` | 單元 138 個、整合 1,185 個，略過 2 個 |
+| `python3 scripts/test.py players`（不用顯示卡解） | 21 種都過 |
+| `python3 scripts/test.py wpt html/semantics/embedded-content/media-elements media-source` | 1,411 項都和預期一樣 |
+| `python3 scripts/test.py scenarios video video-controls media-source audio` | 7 次都過 |
+| `cargo clippy`（這三個 crate，連測試）、`cargo fmt --check`、`sanity.py` 的八項 | 都過 |
+| `media`、`media_ffmpeg` 給 macOS、Windows 編的部分（`cargo clippy --target`，連測試） | 都過。沒有在那裡跑。第一次抓到一個：macOS 的測試少一個 `use` |
+
+`cargo test --workspace` 等 3b 做完再跑。
+
+**別的版本**（從發行版的套件拆出來，不安裝；細節在 `details.md` 的「系統的 `libavcodec`：每個版本」）
+
+| | `media_ffmpeg` | `media` 的 `video_decoder` | `shell` 的 sandbox 和影片的 |
+| --- | --- | --- | --- |
+| Fedora 45，RPM Fusion 的 9.0.3 | 都過 | 都過，WPT 和情境也是 | 40 個都過 |
+| Ubuntu 26.04 的 8.0.1 | 都過 | 都過 | 35 個過 34 個 |
+| Debian 13 的 7.1.5 | 都過 | 都過 | 35 個過 34 個 |
+| Ubuntu 24.04 的 6.1.1 | 都過 | 都過 | 不用顯示卡的才算 |
+
+`shell` 沒過的是測法造成的：`LD_LIBRARY_PATH` 連測試用的 `mount` 和 Mesa 的函式庫都換掉了。
+
+**mutation test**：60 條，第一輪 45 條，補了測試、拿掉多餘的程式之後再跑 12 條，加上 `shell` 3 條。
+
+| 在哪裡 | 沒抓到的，最後怎麼處理 |
+| --- | --- |
+| `media_ffmpeg`：找函式庫、選解碼器、設選項、檢查畫面和聲音 | 補測試：不照編碼器的名字丟掉開頭（`+skip_manual`）、晚一點才說的錯誤。拿掉：`extradata` 的種類，每個版本都不看。樣本做不出來：超過 8 個聲道（`docs/test-gaps.md`）。分不出來：AAC 改用我們自己的 FFmpeg，要等 `grempreg` 拿掉它 |
+| `media`：換解碼器、留著的畫面、哪些收 | 補測試：最後一包剛好換大小、收完又重新開始。拿掉：一條多餘的規則和一個多餘的條件。等價的：重新開始時不丟掉還在等的那一包（`docs/test-gaps.md` 的「等價、不用處理的 mutation」） |
+| `shell`：降權之前載入；播不播得了 | 都抓到 |
+
+**找到的問題**
+
+- **OpenH264 中途換大小時，留著的幾張會不見**：換大小就換一個解碼器，舊的先收完。只換參數、大小一樣時不會。
+- **FFmpeg 7.1 的 OpenH264 沒有 `flush`**，拖曳之後會出現之前的畫面：拖曳時也換一個。
+- **Fedora 有一個空殼的 OpenH264**，載入得了，什麼都解不了：有沒有 H.264，要真的開一次才知道。
+- **FFmpeg 看到 AAC 說自己是 `libfaac` 做的，會多丟 1,024 個 sample**：要丟多少由我們自己算，所以叫它不要丟。
+- **OpenH264 不認得 5.2 以上的 level**：測試自己組的影片原本都寫 6.2，改成照大小寫。
+
+**沒有試的**
+
+- 別的發行版，和使用者自己編的 FFmpeg。版本認不得時當作沒裝。
+- 電視錄影那種交錯的影片，在 Fedora 預設的上面播不了（`docs/limitations.md`）；完整的試過。
+- 在 macOS 和 Windows 上跑。`media` 的 `platform_video_decoder` 拆成每個平台一個檔案，Windows 的規則沒有改；`shell` 的 `renderer_sandbox_macos.rs`、`renderer_sandbox_windows.rs` 改用共用的樣本，這裡連編都編不了（有依賴要那個平台的 C 編譯器），只用眼睛對過。下次在那兩個平台上跑 `cargo test -p media`、`cargo test -p shell --test it renderer_sandbox` 確認。

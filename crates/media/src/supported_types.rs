@@ -26,9 +26,11 @@ impl Decoders {
         let aac = media_ffmpeg::AudioCodec::Aac.has_decoder();
         #[cfg(windows)]
         let h264 = media_platform::has_h264();
-        // On macOS the system's are in the GPU process, and FFmpeg's isn't used beside them.
-        #[cfg(not(windows))]
-        let h264 = !cfg!(target_os = "macos") && media_ffmpeg::VideoCodec::H264.has_decoder();
+        #[cfg(target_os = "linux")]
+        let h264 = media_ffmpeg::SystemH264Decoder::is_there();
+        // On macOS the system's are in the GPU process.
+        #[cfg(not(any(target_os = "linux", windows)))]
+        let h264 = false;
         Self { aac, h264 }
     }
 

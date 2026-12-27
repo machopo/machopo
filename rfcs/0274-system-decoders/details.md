@@ -603,6 +603,32 @@ Ladybird 接 Media Foundation 和 D3D12 時碰到的（`72ac7cfa1d`），做的�
 
 畫面的大小、裁切、比例和色彩不用問它：`media_base` 的 `H264Stream` 從參數讀得到，macOS 和 Windows 就是這樣做的。`thread` 的數量、最大的 pixel 數、`flags` 用 `av_opt_set_int` 設。
 
+## 系統的 `libavcodec`：每個版本
+
+2026-12-27，同一台電腦，正式的程式。別的發行版的從它們的套件拆出來，用 `LD_LIBRARY_PATH` 指過去。載入的時間是另外寫的小程式量的，每種 21 次取中位數。
+
+| 來自 | FFmpeg | `libavcodec` | H.264 由誰解 | 載入 |
+| --- | --- | --- | --- | --- |
+| Ubuntu 24.04 | 6.1.1 | 60 | FFmpeg | 14.2 ms |
+| Debian 13 | 7.1.5 | 61 | FFmpeg | 16.6 ms |
+| Ubuntu 26.04 | 8.0.1 | 62 | FFmpeg | 9.9 ms |
+| Fedora 45 | 9.0.3 | 63 | OpenH264 2.6.0 | 13.7 ms |
+| Fedora 45，RPM Fusion | 9.0.3 | 63 | FFmpeg | 16.0 ms |
+
+載入之後都只有原本的一條 thread。
+
+**怎麼同時用四個版本**：只讀寫每一版都在同一個地方的欄位（上面的表，加上 `AVFrame` 的 `extended_data`、`nb_samples` 和 `AVCodecParameters` 的 `extradata`）。其他的叫它的函式：`av_opt_set_int` 設 thread 的數量和最大的 pixel 數，`av_opt_get_int` 問取樣率，`av_frame_get_plane_buffer` 問每個聲道在哪塊記憶體，數到沒有為止就是有幾個聲道。用 CPU 解的因此不用照版本分的表。
+
+**OpenH264 和 FFmpeg 的解碼器用起來不一樣的**：
+
+| | OpenH264（經過 FFmpeg） |
+| --- | --- |
+| 中途換大小 | 留著還沒給的幾張不見了；只換參數、大小一樣時不會 |
+| 重新開始 | FFmpeg 7.1 的沒有 `flush` |
+| level | 認到 5.2，寫 6 以上的不解 |
+| 像素 | 後面的畫面要參考前面的影片，平均最多差 0.08 / 255；沒有那種參考的完全一樣 |
+| 裁切 | FFmpeg 要設 `+unaligned` 才裁到剛好的 pixel，兩種都一樣 |
+
 ## 其他格式也有這個問題嗎
 
 2026-12-26 查的，不是法律意見。標【照記憶】的沒有查。

@@ -36,6 +36,8 @@ mod hardware;
 mod libva;
 mod memory;
 #[cfg(target_os = "linux")]
+mod system;
+#[cfg(target_os = "linux")]
 mod vaapi;
 mod video;
 
@@ -47,6 +49,8 @@ pub use error::Error;
 pub use hardware::{IsForGpu, VisibleRect};
 #[cfg(target_os = "linux")]
 pub use libva::{CantOpen, VaDisplay};
+#[cfg(target_os = "linux")]
+pub use system::{SystemH264Decoder, SystemVideoFrame, load};
 #[cfg(target_os = "linux")]
 pub use vaapi::{
     Dmabuf, Nv12Memory, SurfaceId, UnfinishedVideoFrame, VaapiVideoDecoder, VaapiVideoFrame,
