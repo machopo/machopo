@@ -110,10 +110,9 @@ DOM 的 heap（`elise`）和 wasm 的 heap 都在 V8 的 sandbox 外面，和 Bl
 - 常數：故意改錯一個，確認編不過。
 - machopo：`cargo test --workspace`；WPT 跑和 JavaScript 引擎有關的目錄；其他由每天的 CI 跑。
 - `CVE-2026-85046`：V8 的修正帶著它自己的回歸測試（`regress-crbug-542403045.js`），換之前和換之後各跑一次，看得出差別。`CVE-2026-87491` 的要開 V8 的 sandbox 才能跑，只確認修正在原始碼裡。
-- V8 的 sandbox：編一份帶 V8 測試用 API（可以從 script 改自己的 heap）的 machopo，跑 V8 自己的 `test/mjsunit/sandbox`，和 `attack/` 的隨機攻擊頁：一邊呼叫 DOM，一邊亂改物件、字串和緩衝區。當掉沒關係，碰到 sandbox 外面才算失敗，V8 的 crash filter 分得出來。用手跑，不放 CI：要多編一份 V8，改到這些 `unsafe` 或換 V8 的分支時才需要（怎麼跑在 `attack/run.py`）。
+- V8 的 sandbox：編一份帶 V8 測試用 API（可以從 script 改自己的 heap）的 machopo，跑 V8 自己的 `test/mjsunit/sandbox`（包括 `regress-543557673.js`），和 `attack/` 的隨機攻擊頁：一邊呼叫 DOM，一邊亂改物件、字串和緩衝區。當掉沒關係，碰到 sandbox 外面才算失敗，V8 的 crash filter 分得出來。用手跑，不放 CI：要多編一份 V8，改到這些 `unsafe` 或換 V8 的分支時才需要（怎麼跑在 `attack/run.py`）。
 - 快慢：升級前後用 `bench.py calls` 比 binding 的呼叫（內聯的讀法都在這條路上）。
 - **Speedometer 量兩次**（使用者要求，2026-12-27）：升級之後和現在的 `main` 比，打開 sandbox 之後和升級之後比，三個版本再一起和 Chrome 比。用 `bench.py speedometer --against` 兩個版本輪流跑，不拿不同天的數字比。數字記在 RFC 0012 的 `progress.md`。
-- V8 的 sandbox：用 V8 測試專用的 `--sandbox-testing` 編一份，跑它自己的回歸測試（包括 `regress-543557673.js`），加上我們的：把 wrapper 的欄位改壞，確認拿不到別的型別的物件。
 - 三個平台：fork 的 CI 編三個平台；Windows 和 macOS 的測試在最後一次做完。
 
 ### 分階段
@@ -122,7 +121,6 @@ DOM 的 heap（`elise`）和 wasm 的 heap 都在 V8 的 sandbox 外面，和 Bl
 2. **machopo 用上它**（Linux）：其他 crate 跟著改，`soundness.md` 逐條重看，版本號換成 160，全部的測試，量快慢。
 3. **三個平台都編得過**：fork 的 CI 試編一次，不發 release。
 4. **每天的 CI 提醒 V8 舊了**，和 `docs/` 的升級步驟。
-
 5. **打開 V8 的 sandbox**，第二次量 Speedometer；發 release，machopo 換過去；Windows 和 macOS 的測試，連同升級的一次做完。
 
 整份做完才 merge 回 `main`（「已決定的事項」第 3 條）。sandbox 的改動不和升級混在一起，出錯或變慢時才分得出是哪一個造成的。在那之前 machopo 連結本機編的 V8。第一次的 Speedometer 在第 2 段做完時量。
