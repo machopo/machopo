@@ -176,10 +176,10 @@ fn a_names_v8_string_is_made_once() {
     assert_eq!(env.names_made(), 2);
 }
 
-/// A member's string argument of each kind V8 has is read whole: an ASCII
-/// one in place (a literal, one made at run time), the others copied (a
-/// cons string, two-byte, Latin-1, a lone surrogate, as U+FFFD); every
-/// loan is over once the call returns, so V8's GCs run after it.
+/// A member's string argument of each kind V8 has is read whole: a flat
+/// one-byte one as the operation reads it (a literal, one made at run time,
+/// a long one, Latin-1), the others before (a cons string, two-byte, a lone
+/// surrogate, as U+FFFD).
 #[test]
 fn string_arguments_of_each_kind_are_read() {
     let mut env = Env::new();
@@ -188,6 +188,10 @@ fn string_arguments_of_each_kind_are_read() {
         ("'literal'", "literal"),
         ("String.fromCharCode(105, 100)", "id"),
         ("'cons-' + 'x'.repeat(20)", "cons-xxxxxxxxxxxxxxxxxxxx"),
+        (
+            "'long-literal-longer-than-the-64-bytes-of-a-text-kept-with-its-argument'",
+            "long-literal-longer-than-the-64-bytes-of-a-text-kept-with-its-argument",
+        ),
         ("'文字'", "文字"),
         ("'caf\\u00e9'", "café"),
         ("'a\\ud800b'", "a\u{fffd}b"),
@@ -195,7 +199,6 @@ fn string_arguments_of_each_kind_are_read() {
     for (argument, text) in cases {
         let source = format!("e.setAttribute('data-x', {argument}); e.getAttribute('data-x')");
         assert_eq!(env.eval(&source), text, "{argument}");
-        assert_eq!(bindings::borrowed_texts(), 0, "{argument}");
         // Its name too, and a method making a node from one.
         let source = format!("e.setAttribute({argument}, 'v'); e.hasAttribute({argument})");
         let lowercased = text.to_lowercase();
@@ -204,7 +207,6 @@ fn string_arguments_of_each_kind_are_read() {
         }
         let source = format!("d.createTextNode({argument}).data");
         assert_eq!(env.eval(&source), text, "{argument} as data");
-        assert_eq!(bindings::borrowed_texts(), 0, "{argument}");
     }
     env.full_gc();
     env.minor_gc();

@@ -269,7 +269,6 @@ pub fn call_remote_navigate<F: crate::typed::Front>(front: &mut F, method: bool,
         let url = <crate::window::NavigationUrl as ArgType>::param(op, cx, &url, 0)?;
         remote_navigate(op, cx, this, url, replace)
     });
-    crate::typed::release(url);
     match result {
         Ok(()) => front.finish(),
         Err(error) => front.throw(error),

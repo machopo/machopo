@@ -181,8 +181,8 @@ unsafe impl v8::cppgc::GarbageCollected for Tagged {
     }
 }
 
-/// With pointer compression (`v8_enable_pointer_compression`, which machopo
-/// builds V8 with), `unwrap` checks the tag `wrap` was given: an object
+/// With pointer compression (which V8's sandbox, `v8_enable_sandbox`, comes
+/// with), `unwrap` checks the tag `wrap` was given: an object
 /// wrapped with one tag unwraps to nothing with another. Without it, V8
 /// returns the raw field whatever the tag. (`V8PerIsolateData::new` checks
 /// the same at startup.) Our fork's `is_wrapping` sees a wrap whatever the

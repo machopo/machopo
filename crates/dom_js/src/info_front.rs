@@ -1402,15 +1402,15 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
             || self.with_scoped(|scoped| scoped.has_args(name, required))
     }
 
-    /// A string that lends its text in place (most: an ASCII literal) is
-    /// taken with the isolate alone.
+    /// A flat one-byte string (most: a literal) is taken with the isolate
+    /// alone.
     #[inline(always)]
     fn string_arg(&mut self, index: usize) -> Option<ArgString<'s>> {
         let value = K::arg(&self.info, index);
         if let Some(string) = v8::machopo::as_string(value)
-            && let Some(string) = bindings::LentString::lending(string, self.info.isolate())
+            && let Some(string) = ArgString::flat(self.info.isolate(), string)
         {
-            return Some(ArgString::lent(string));
+            return Some(string);
         }
         self.converted_string_arg(index)
     }
@@ -3030,7 +3030,7 @@ impl<'s, K: InfoKind<'s>> dom_api::typed::ScriptFront for InfoFront<'s, K> {
 impl<'s, K: InfoKind<'s>> OpFront for InfoOp<'_, 's, K> {
     #[inline(always)]
     fn str_param<'a>(&mut self, string: &'a ArgString<'s>) -> &'a str {
-        string.text_lent(&mut self.no_gc)
+        string.text_in_info(&mut self.no_gc)
     }
 
     #[inline(always)]

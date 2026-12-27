@@ -2505,8 +2505,6 @@ fn setter(iface: &Ident, ty: &Type, set: &Path, with_front: bool, ce_reactions: 
             let #result = #front.mutate(|#cx, #op| {
                 #op_body
             });
-            // As a method's.
-            #api::typed::release(#value);
             #ce_invoke
             match #result {
                 ::std::result::Result::Ok(()) => #front.finish(),
@@ -2689,9 +2687,6 @@ fn method(
             let #result = #front.mutate(|#cx, #op| {
                 #op_body
             });
-            // Before the engine may allocate again (`finish`, `throw`): a
-            // string argument may lend its own characters.
-            #(#api::typed::release(#names);)*
             #ce_invoke
             match #result {
                 ::std::result::Result::Ok(#value) => {
@@ -2766,7 +2761,6 @@ fn then_script_method(
                 let #value = #call?;
                 ::std::result::Result::Ok(#value.map(|#value| #api::typed::Root::root(#value, #cx)))
             });
-            #(#api::typed::release(#names);)*
             match #result {
                 ::std::result::Result::Ok(::std::option::Option::None) => #front.finish(),
                 ::std::result::Result::Ok(::std::option::Option::Some(#value)) => {
@@ -2829,7 +2823,6 @@ fn script_method(
                             .map(|#value| <#ret as #api::typed::RetType>::give(#op, #cx, #value)),
                     )
                 });
-                #(#api::typed::release(#names);)*
                 match #result {
                     ::std::result::Result::Ok(::std::option::Option::Some(#value)) => {
                         <#ret as #api::typed::RetType>::finish(#front, #value);
@@ -2907,7 +2900,6 @@ fn script_method(
                     #(#api::typed::Root::root(#names, #cx),)*
                 ))
             });
-            #(#api::typed::release(#names);)*
             let (#this_, #(#names,)*) = match #result {
                 ::std::result::Result::Ok(#value) => #value,
                 ::std::result::Result::Err(#error) => {
@@ -2982,7 +2974,6 @@ fn constructor(
                 let #value = #function(#front_arg #cx #window_arg #(, #names)*)?;
                 ::std::result::Result::Ok(#api::typed::Constructed::construct(#value, #op, #cx))
             });
-            #(#api::typed::release(#names);)*
             match #result {
                 ::std::result::Result::Ok(#value) => {
                     #api::typed::finish_constructed(#front, #value);
@@ -3043,7 +3034,6 @@ fn script_constructor(iface: &Ident, args: &[Arg], function: &Path) -> Tokens {
                     )*
                     ::std::result::Result::Ok((#(#api::typed::Root::root(#names, #cx),)*))
                 });
-                #(#api::typed::release(#names);)*
                 let (#(#names,)*) = match #result {
                     ::std::result::Result::Ok(#value) => #value,
                     ::std::result::Result::Err(#error) => {

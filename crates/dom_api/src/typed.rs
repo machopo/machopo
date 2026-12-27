@@ -4427,12 +4427,6 @@ impl<'gc, D: Dictionary + Clone> Root<'gc> for &D {
     }
 }
 
-/// Drops a taken argument (`Copy` or not), as a call does once its
-/// operation is over: a string argument may lend the engine's own
-/// characters, which the engine's GC may not move while they are lent.
-#[inline]
-pub fn release<T>(_: T) {}
-
 /// How a type of the table crosses a call as an argument: what is taken
 /// from the front end before the operation (`Taken`), and what the
 /// member's function gets of it in the operation (`Param`).

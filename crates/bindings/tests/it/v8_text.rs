@@ -1,8 +1,12 @@
-//! A V8 string's text lent in place (`LentString`): a flat one-byte ASCII
-//! string's, on an isolate whose GCs check loans (or peeked at, lent for
-//! a call); a GC while one is lent aborts.
+//! A V8 string's text copied out of V8's heap (`StringText`): once, as it
+//! is first read, and only the copy looked at, as whoever broke V8 may
+//! write its heap at any time.
 
-use bindings::{LentString, V8PerIsolateData, borrowed_texts};
+#![allow(unsafe_code, reason = "writes a V8 string's characters in place")]
+
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+use bindings::{StringText, V8PerIsolateData};
 
 /// `source`'s value, run in a new context of `scope`'s isolate.
 fn eval<'s>(scope: &mut v8::PinScope<'s, '_>, source: &str) -> v8::Local<'s, v8::String> {
@@ -14,203 +18,157 @@ fn eval<'s>(scope: &mut v8::PinScope<'s, '_>, source: &str) -> v8::Local<'s, v8:
     value.to_string(scope).unwrap()
 }
 
-#[test]
-fn a_flat_ascii_string_lends_its_text() {
+/// `f` in a new context of an isolate of machopo's.
+fn with_scope<R>(f: impl FnOnce(&mut v8::PinScope<'_, '_>) -> R) -> R {
     let mut data = V8PerIsolateData::new();
     let isolate = data.isolate();
     v8::scope!(let scope, isolate);
     let context = v8::Context::new(scope, Default::default());
     let scope = &mut v8::ContextScope::new(scope, context);
-    let before = borrowed_texts();
-    // A literal (internalized, sequential), a string made at run time, and
-    // a property key made of parts (a cons string, made a forward to the
-    // internalized one once it is a key).
-    for (source, text) in [
-        ("'class-name'", "class-name"),
-        ("String.fromCharCode(105, 100)", "id"),
-        (
-            "var key = 'thin-key-' + 'abc'.repeat(3); ({})[key] = 1; key",
-            "thin-key-abcabcabc",
-        ),
-    ] {
-        let string = LentString::new(eval(scope, source));
-        assert!(string.lends(scope), "{source}");
-        assert_eq!(borrowed_texts(), before, "asking lends nothing");
-        assert_eq!(string.ascii(scope), Some(text), "{source}");
-        assert_eq!(string.ascii(scope), Some(text), "{source}, again");
-        assert_eq!(
-            borrowed_texts(),
-            before + 1,
-            "lent once, however often read"
-        );
-        drop(string);
-        assert_eq!(borrowed_texts(), before);
+    f(scope)
+}
+
+/// `string`'s characters in V8's heap, as whoever broke V8 has them.
+fn chars_of<'s>(scope: &v8::PinScope<'s, '_>, string: v8::Local<'s, v8::String>) -> &'s [AtomicU8] {
+    // SAFETY: the string is the scope's isolate's, and flat; the callers
+    // run nothing that collects while they have the slice.
+    unsafe {
+        let chars = v8::machopo::one_byte_chars(scope, &string).unwrap();
+        std::slice::from_raw_parts(chars.cast(), chars.len())
     }
 }
 
-/// A peek lends the text for its call alone: counted while it runs, not
-/// after; none for a string that lends nothing.
+/// Strings of every length about the words and the buffer they are copied
+/// in, and long ones: ASCII, and with one Latin-1 character anywhere.
 #[test]
-fn a_peek_lends_for_its_call() {
-    let mut data = V8PerIsolateData::new();
-    let isolate = data.isolate();
-    v8::scope!(let scope, isolate);
-    let context = v8::Context::new(scope, Default::default());
-    let scope = &mut v8::ContextScope::new(scope, context);
-    let before = borrowed_texts();
-    let string = LentString::new(eval(scope, "'div'"));
-    let peeked = string.peek_ascii(scope, |text| (text.to_owned(), borrowed_texts()));
-    assert_eq!(peeked, Some(("div".to_owned(), before + 1)));
-    assert_eq!(borrowed_texts(), before, "lent no longer");
-    let other = LentString::new(eval(scope, "'文字'"));
-    assert_eq!(other.peek_ascii(scope, |_| ()), None);
-    assert_eq!(borrowed_texts(), before);
-}
-
-/// A string found ASCII (`lends`, as an argument is converted) lends its
-/// characters after with no scan again: where they are is read anew, as a
-/// GC may have moved them.
-#[test]
-fn a_string_is_scanned_for_ascii_once() {
-    let mut data = V8PerIsolateData::new();
-    let isolate = data.isolate();
-    v8::scope!(let scope, isolate);
-    let context = v8::Context::new(scope, Default::default());
-    let scope = &mut v8::ContextScope::new(scope, context);
-    let scans = bindings::ascii_scans_for_testing().expect("a debug build");
-    let string = LentString::new(eval(scope, "'scanned-once'"));
-    assert!(string.lends(scope));
-    assert!(string.lends(scope));
-    assert_eq!(string.ascii(scope), Some("scanned-once"));
-    assert_eq!(bindings::ascii_scans_for_testing().unwrap() - scans, 1);
-    // One not ASCII is scanned each time, and lends nothing.
-    let other = LentString::new(eval(scope, "'caf\\u00e9'"));
-    assert!(!other.lends(scope));
-    assert_eq!(other.ascii(scope), None);
-    assert_eq!(bindings::ascii_scans_for_testing().unwrap() - scans, 3);
-}
-
-/// `lending` is `new` and `lends` in one: a string that would lend its
-/// text, known ASCII from the start (scanned once, by `lending`), lending
-/// none until it is read and counted once; nothing for a string that
-/// lends none, or on an isolate that checks no loans.
-#[test]
-fn a_string_taken_lending_is_scanned_once_and_lends_as_any() {
-    let mut data = V8PerIsolateData::new();
-    let isolate = data.isolate();
-    v8::scope!(let scope, isolate);
-    let context = v8::Context::new(scope, Default::default());
-    let scope = &mut v8::ContextScope::new(scope, context);
-    let before = borrowed_texts();
-    let scans = bindings::ascii_scans_for_testing().expect("a debug build");
-    let string = LentString::lending(eval(scope, "'taken-lending'"), scope).expect("it lends");
-    assert_eq!(borrowed_texts(), before, "taking it lends nothing");
-    assert!(string.lends(scope));
-    assert_eq!(string.ascii(scope), Some("taken-lending"));
-    assert_eq!(string.ascii(scope), Some("taken-lending"));
-    assert_eq!(bindings::ascii_scans_for_testing().unwrap() - scans, 1);
-    assert_eq!(borrowed_texts(), before + 1);
-    drop(string);
-    assert_eq!(borrowed_texts(), before);
-    for source in [
-        "'文字'",
-        "'caf\\u00e9'",
-        "'cons-string-' + String.fromCharCode(97).repeat(20)",
-    ] {
-        assert!(
-            LentString::lending(eval(scope, source), scope).is_none(),
-            "{source}"
-        );
-    }
-    assert_eq!(borrowed_texts(), before);
-}
-
-/// As `an_unguarded_isolate_lends_nothing`, taken with `lending`.
-#[test]
-fn an_unguarded_isolates_string_isnt_taken_lending() {
-    bindings::initialize();
-    let mut isolate = v8::Isolate::new(v8::CreateParams::default());
-    v8::scope!(let scope, &mut isolate);
-    let string = v8::String::new(scope, "ascii").unwrap();
-    assert!(LentString::lending(string, scope).is_none());
-}
-
-#[test]
-fn another_string_lends_nothing() {
-    let mut data = V8PerIsolateData::new();
-    let isolate = data.isolate();
-    v8::scope!(let scope, isolate);
-    let context = v8::Context::new(scope, Default::default());
-    let scope = &mut v8::ContextScope::new(scope, context);
-    let before = borrowed_texts();
-    for source in [
-        // Two-byte; one-byte but Latin-1; a cons string not yet flat.
-        "'文字'",
-        "'caf\\u00e9'",
-        "'cons-string-' + String.fromCharCode(97).repeat(20)",
-    ] {
-        let string = LentString::new(eval(scope, source));
-        assert!(!string.lends(scope), "{source}");
-        assert_eq!(string.ascii(scope), None, "{source}");
-        drop(string);
-        assert_eq!(borrowed_texts(), before, "{source}");
-    }
-}
-
-/// An isolate machopo didn't make (`V8PerIsolateData` gives its isolates the
-/// GC prologue that checks loans) lends nothing.
-#[test]
-fn an_unguarded_isolate_lends_nothing() {
-    bindings::initialize();
-    let mut isolate = v8::Isolate::new(v8::CreateParams::default());
-    v8::scope!(let scope, &mut isolate);
-    let string = LentString::new(v8::String::new(scope, "ascii").unwrap());
-    assert!(!string.lends(scope));
-    assert_eq!(string.ascii(scope), None);
-}
-
-/// A GC while a text is lent aborts (in a process of its own); once the
-/// string drops, GCs run.
-#[test]
-fn a_gc_while_a_text_is_lent_aborts() {
-    if std::env::var_os("MACHOPO_LENT_GC").is_some() {
-        let mut data = V8PerIsolateData::new();
-        let isolate = data.isolate();
-        v8::scope!(let scope, isolate);
-        let string = LentString::new(v8::String::new(scope, "lent").unwrap());
-        assert_eq!(string.ascii(scope), Some("lent"));
-        if std::env::var_os("MACHOPO_LENT_GC_DROP").is_some() {
-            drop(string);
+fn a_flat_one_byte_strings_text_is_its_characters() {
+    with_scope(|scope| {
+        for len in (0..=80).chain([127, 128, 1000, 100_003]) {
+            let ascii: String = ('a'..='z').cycle().take(len).collect();
+            let string = v8::String::new(scope, &ascii).unwrap();
+            let text = StringText::flat(string, scope).expect("flat");
+            assert_eq!(text.text(scope), ascii, "{len}");
+            assert_eq!(text.text(scope), ascii, "{len}, again");
+            assert!(text.string() == string);
+            for at in (0..len.min(80)).chain(len.checked_sub(1)) {
+                let mut latin1: Vec<char> = ascii.chars().collect();
+                latin1[at] = 'é';
+                let latin1: String = latin1.into_iter().collect();
+                let string = v8::String::new(scope, &latin1).unwrap();
+                let text = StringText::flat(string, scope).expect("flat");
+                assert_eq!(text.text(scope), latin1, "{len}, {at}");
+                assert_eq!(text.text(scope), latin1, "{len}, {at}, again");
+            }
         }
-        scope.request_garbage_collection_for_testing(v8::GarbageCollectionType::Minor);
-        return;
-    }
-    let run = |drop_first: bool| {
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command
-            .args([
-                "--exact",
-                "v8_text::a_gc_while_a_text_is_lent_aborts",
-                "--nocapture",
-            ])
-            .env("MACHOPO_LENT_GC", "1");
-        if drop_first {
-            command.env("MACHOPO_LENT_GC_DROP", "1");
+    });
+}
+
+/// A string made at run time, and a property key made of parts (a cons
+/// string, made a forward to the internalized one once it is a key).
+#[test]
+fn strings_made_by_script_are_flat() {
+    with_scope(|scope| {
+        for (source, expected) in [
+            ("'class-name'", "class-name"),
+            ("String.fromCharCode(105, 100)", "id"),
+            (
+                "var key = 'thin-key-' + 'abc'.repeat(3); ({})[key] = 1; key",
+                "thin-key-abcabcabc",
+            ),
+        ] {
+            let string = eval(scope, source);
+            let text = StringText::flat(string, scope).expect(source);
+            assert_eq!(text.text(scope), expected);
         }
-        command.output().unwrap()
-    };
-    let lent = run(false);
-    assert!(!lent.status.success());
-    assert!(
-        String::from_utf8_lossy(&lent.stderr)
-            .contains("V8 collects garbage while a string's text is borrowed in place"),
-        "{}",
-        String::from_utf8_lossy(&lent.stderr)
-    );
-    let dropped = run(true);
-    assert!(
-        dropped.status.success(),
-        "{}",
-        String::from_utf8_lossy(&dropped.stderr)
-    );
+    });
+}
+
+/// What isn't flat or one-byte is read by V8, before: the text given stays.
+#[test]
+fn another_string_has_the_text_given() {
+    with_scope(|scope| {
+        for source in [
+            "'文字'",
+            "'cons-string-' + String.fromCharCode(97).repeat(20)",
+        ] {
+            let string = eval(scope, source);
+            assert!(StringText::flat(string, scope).is_none(), "{source}");
+            let text = StringText::with_text(string, "given".to_owned());
+            assert_eq!(text.text(scope), "given");
+            assert!(text.string() == string);
+        }
+        // Of a flat one too: it isn't read again.
+        let text = StringText::with_text(eval(scope, "'flat'"), "given".to_owned());
+        assert_eq!(text.text(scope), "given");
+    });
+}
+
+/// Characters written after the text was read change nothing of it: what
+/// was checked is what is lent.
+#[test]
+fn a_text_read_is_a_copy() {
+    with_scope(|scope| {
+        for len in [3, 12, 64, 65, 300] {
+            let source = format!("String.fromCharCode(...Array({len}).fill(97))");
+            let string = eval(scope, &source);
+            let text = StringText::flat(string, scope).expect("flat");
+            assert_eq!(text.text(scope), "a".repeat(len));
+            for char in chars_of(scope, string) {
+                char.store(0xff, Ordering::Relaxed);
+            }
+            assert_eq!(text.text(scope), "a".repeat(len), "{len}");
+        }
+    });
+}
+
+/// Sets its flag as it drops: a writer ends if the reader panics too.
+struct Done<'a>(&'a AtomicBool);
+
+impl Drop for Done<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Characters another thread writes as they are read: whichever were read,
+/// the text is UTF-8.
+#[test]
+fn a_text_written_while_read_is_still_utf_8() {
+    with_scope(|scope| {
+        for len in [12, 64, 300] {
+            let source = format!("String.fromCharCode(...Array({len}).fill(97))");
+            let string = eval(scope, &source);
+            let chars = chars_of(scope, string);
+            let done = AtomicBool::new(false);
+            let (mut ascii, mut latin1) = (0, 0);
+            std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    while !done.load(Ordering::Relaxed) {
+                        for value in [0xe9, 0x61] {
+                            for char in chars {
+                                char.store(value, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                });
+                let _done = Done(&done);
+                let mut rounds = 0;
+                // Until both were seen, for the writer to have run.
+                while rounds < 20_000 || ((ascii == 0 || latin1 == 0) && rounds < 20_000_000) {
+                    rounds += 1;
+                    let text = StringText::flat(string, scope).expect("flat");
+                    let text = text.text(scope);
+                    let read = std::str::from_utf8(text.as_bytes()).expect("UTF-8");
+                    assert!(read.chars().all(|char| char == 'a' || char == 'é'));
+                    assert_eq!(read.chars().count(), len);
+                    if text.len() == len {
+                        ascii += 1;
+                    } else {
+                        latin1 += 1;
+                    }
+                }
+            });
+            assert!(ascii > 0 && latin1 > 0, "{len}: {ascii}, {latin1}");
+        }
+    });
 }
