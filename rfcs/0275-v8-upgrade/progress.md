@@ -8,9 +8,9 @@
 | --- | --- | --- |
 | 1. 兩個 fork 搬到 16.0（Linux） | ✅ | 2026-12-27 |
 | 2. machopo 用上它（Linux），第一次量 Speedometer | ✅ | 2026-12-27 |
-| 3. release，machopo 換過去（Linux） | | |
+| 3. 三個平台都編得過（fork 的 CI 試編） | | |
 | 4. 每天的 CI 提醒 V8 舊了 | ✅ | 2026-12-27 |
-| 5. 打開 V8 的 sandbox，第二次量 Speedometer；Windows 和 macOS 一次測完，merge 回 `main` | | |
+| 5. 打開 V8 的 sandbox，第二次量 Speedometer；release，Windows 和 macOS 一次測完，merge 回 `main` | | |
 
 ## 驗收
 
@@ -38,7 +38,7 @@
 
 ### 第 2 步（2026-12-27，Linux）
 
-machopo 連結本機編的 V8 16.0（`RUSTY_V8_ARCHIVE`）。`Cargo.toml` 和 `Cargo.lock` 要等第 3 步的 release 才換，在那之前這條 branch 只能這樣編。
+machopo 連結本機編的 V8 16.0（`RUSTY_V8_ARCHIVE`）。`Cargo.toml` 和 `Cargo.lock` 要等第 5 步的 release 才換，在那之前這條 branch 只能這樣編。
 
 - **漏洞**：V8 的 `regress-crbug-542403045.js` 做成一頁，加上 `--allow-natives-syntax --maglev`：舊的 `machopo`（V8 15.2.124.1）`assertFalse` 失敗，新的全過。
 - **測試**：`cargo test --workspace` 10,632 項過、2 項失敗：一項是新寫的 sandbox 測試自己寫錯，改好之後過；另一項不穩定，和 V8 無關（見下面）。debug 的 V8（`DCHECK` 全開）跑 `bindings` 和 `dom_js`，1,231 項全過。
@@ -88,6 +88,6 @@ machopo 連結本機編的 V8 16.0（`RUSTY_V8_ARCHIVE`）。`Cargo.toml` 和 `C
 `ci.py v8 --check`，每天的 CI 的 `v8-release` 跑它。和 `angle --check` 共用同一段程式和期限（31 天），ANGLE 的那一份改成也用它。趁第 3 步等 fork 的 CI 時做的。
 
 - **對真的 V8 跑**：說連結的是 16.0.141.32 時過；16.0.141.22 時列出 10 條修正，最舊的 12 天，過；15.2.124.1（升級前的）時列出 45 條，最舊的 148 天，加上 Extended Stable 已經是 160，失敗。一次 9 到 17 秒。
-- **現在的 `Cargo.toml` 跑它會失敗**：釘的 release 叫 `machopo-v152.2.0-37`，看不出是哪一版 V8。第 3 步換到 `machopo-v16.0.141.32-1` 之後才過。
+- **現在的 `Cargo.toml` 跑它會失敗**：釘的 release 叫 `machopo-v152.2.0-37`，看不出是哪一版 V8。第 5 步換到新的 release（`machopo-v16.0.141.32-1` 這樣的名字）之後才過。
 - **測試**：`ci_v8_test.py` 5 項、`ci_angle_test.py` 7 項，都過。
 - **mutation test**（`mutants-4.toml`）：10 個全部抓到。
