@@ -54,8 +54,8 @@ mod v8_text;
 
 pub use buffer::{
     BufferKind, classify_array_buffer, classify_shared_array_buffer, classify_view,
-    copy_backing_store_bytes, fixed_unshared_view_byte_length, new_resizable_backing_store,
-    with_view_bytes, write_backing_store_bytes,
+    copy_backing_store_bytes, fixed_unshared_view_byte_length, new_array_buffer, new_backing_store,
+    new_resizable_backing_store, with_view_bytes, write_backing_store_bytes,
 };
 pub use gc_platform::gc_platform;
 pub use isolate_state::{

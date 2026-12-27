@@ -1606,15 +1606,13 @@ pub(super) fn copy_buffer_source(
     Err(())
 }
 
-/// Wraps `bytes` in a freshly allocated `Uint8Array` belonging to `scope`'s
-/// current realm without copying the vector payload.
+/// A `Uint8Array` of `bytes`, of `scope`'s current realm.
 pub(super) fn make_uint8_array<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     bytes: Vec<u8>,
 ) -> Option<v8::Local<'s, v8::Uint8Array>> {
     let len = bytes.len();
-    let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
-    let ab = v8::ArrayBuffer::with_backing_store(scope, &store);
+    let ab = bindings::new_array_buffer(scope, &bytes);
     v8::Uint8Array::new(scope, ab, 0, len)
 }
 

@@ -1563,11 +1563,7 @@ pub(crate) fn idb_key_to_js_value<'s>(
             IdbKey::Number(n) => v8::Number::new(scope, *n).into(),
             IdbKey::Date(ms) => v8::Date::new(scope, *ms)?.into(),
             IdbKey::String(s) => new_utf16_string(scope, s.as_units())?.into(),
-            IdbKey::Binary(bytes) => {
-                let store =
-                    v8::ArrayBuffer::new_backing_store_from_vec(bytes.clone()).make_shared();
-                v8::ArrayBuffer::with_backing_store(scope, &store).into()
-            }
+            IdbKey::Binary(bytes) => bindings::new_array_buffer(scope, bytes).into(),
             IdbKey::Array(_) => return None,
         };
 

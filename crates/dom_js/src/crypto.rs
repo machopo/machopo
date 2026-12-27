@@ -1032,9 +1032,7 @@ fn build_key_algorithm<'s>(
             let name_val = v8::String::new(scope, name)?;
             let mod_val = v8::Integer::new_from_unsigned(scope, *modulus_length);
             let len = public_exponent.len();
-            let store =
-                v8::ArrayBuffer::new_backing_store_from_vec(public_exponent.clone()).make_shared();
-            let buf = v8::ArrayBuffer::with_backing_store(scope, &store);
+            let buf = bindings::new_array_buffer(scope, public_exponent);
             let exp_val = v8::Uint8Array::new(scope, buf, 0, len)?;
             let hash_obj = build_hash_object(scope, *hash)?;
             set_prop(scope, obj, "name", name_val.into())?;
@@ -1138,8 +1136,7 @@ pub(crate) fn settle_promise(scope: &mut Scope<'_, '_, '_>, promise: u64, outcom
     match outcome {
         Ok(CryptoResult::Bytes(bytes)) => {
             let s = scope.scope();
-            let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
-            let buffer = v8::ArrayBuffer::with_backing_store(s, &store);
+            let buffer = bindings::new_array_buffer(s, &bytes);
             let resolver = v8::Local::new(s, resolver);
             resolver.resolve(s, buffer.into());
         }

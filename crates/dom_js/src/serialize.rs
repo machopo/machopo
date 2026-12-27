@@ -2143,7 +2143,7 @@ fn deserialize_message_bytes<'s>(
             TransferredBuffer::Pending(dom_api::TransferredArrayBuffer {
                 bytes,
                 max_byte_length: None,
-            }) => v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared(),
+            }) => bindings::new_backing_store(tc, &bytes),
             TransferredBuffer::Pending(dom_api::TransferredArrayBuffer {
                 bytes,
                 max_byte_length: Some(max),

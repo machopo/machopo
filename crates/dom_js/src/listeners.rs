@@ -523,8 +523,7 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
                 Some(wrap(&mut scope, have).into())
             }
             dom_api::typed::WebSocketMessageData::ArrayBuffer(bytes) => {
-                let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
-                Some(v8::ArrayBuffer::with_backing_store(scope, &store).into())
+                Some(bindings::new_array_buffer(scope, &bytes).into())
             }
         }
     }

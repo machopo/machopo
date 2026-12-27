@@ -15,6 +15,7 @@
 //!   `Ordering::Relaxed`.
 
 use std::cell::Cell;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// WebIDL classification of an `ArrayBuffer`, `SharedArrayBuffer`, or the
@@ -225,6 +226,44 @@ pub fn with_view_bytes<R>(view: &v8::ArrayBufferView, f: impl FnOnce(&[u8]) -> R
     }
     let mut storage = [0u8; v8::TYPED_ARRAY_MAX_SIZE_IN_HEAP];
     f(view.get_contents(&mut storage))
+}
+
+/// A backing store of `bytes`' own copy. V8's sandbox holds every buffer's
+/// bytes, so nothing of ours can be handed over to be one: they are collected
+/// outside and copied once, as Blink's `fetch` and `XMLHttpRequest` do.
+///
+/// V8 allocates it, and ends the process if it can't, after a GC.
+pub fn new_backing_store(
+    isolate: &mut v8::Isolate,
+    bytes: &[u8],
+) -> v8::SharedRef<v8::BackingStore> {
+    // SAFETY: nothing reads the store before all of it is written, below.
+    let store = unsafe {
+        v8::ArrayBuffer::new_backing_store_uninitialized(
+            isolate,
+            bytes.len(),
+            v8::BackingStoreOnFailureMode::OutOfMemory,
+        )
+    }
+    .expect("V8 ends the process rather than give none");
+    if let Some(data) = store.data() {
+        // SAFETY: the store is `bytes.len()` bytes long, new and no one
+        // else's, so `bytes` isn't in it.
+        unsafe {
+            data.cast::<u8>()
+                .copy_from_nonoverlapping(NonNull::from(bytes).cast(), bytes.len())
+        };
+    }
+    store.make_shared()
+}
+
+/// An `ArrayBuffer` of `bytes`' own copy (`new_backing_store`).
+pub fn new_array_buffer<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    bytes: &[u8],
+) -> v8::Local<'s, v8::ArrayBuffer> {
+    let store = new_backing_store(scope, bytes);
+    v8::ArrayBuffer::with_backing_store(scope, &store)
 }
 
 /// Allocates a resizable standalone `v8::BackingStore` with initial contents
