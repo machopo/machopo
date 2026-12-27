@@ -48,6 +48,7 @@ UNSAFE_ALLOWED = [
     "crates/bindings/tests/",
     "crates/ipc/tests/",
     "crates/viz_platform/tests/",
+    "crates/gl_angle/tests/",
 ]
 
 ALLOW_UNSAFE = re.compile(r"#!?\[\s*(?:allow|expect)\s*\([^\]]*\bunsafe_code\b", re.S)
@@ -116,8 +117,9 @@ UI_DEPENDENCIES = {"base", "gfx", "compositor_paint", "text", "taffy"}
 # `unsafe` is read without the rest of machopo. `windows` is for the device that it
 # has the GPU decode on, `libc` for what it tells the platform's `malloc`.
 MEDIA_FFMPEG_DEPENDENCIES = {"base", "libc", "windows"}
-# `gl_angle` only draws, and nothing but ANGLE is behind its `unsafe`.
-GL_ANGLE_DEPENDENCIES: set[str] = set()
+# `gl_angle` only draws, and nothing but ANGLE is behind its `unsafe`. The two are the
+# types of a texture and an event of Metal's, which others make and it hands to ANGLE.
+GL_ANGLE_DEPENDENCIES = {"objc2", "objc2-metal"}
 # The crates whose [dependencies] are only these.
 ONLY_DEPENDENCIES = {
     "ui": UI_DEPENDENCIES,
@@ -180,7 +182,7 @@ def cmd_deps(args: argparse.Namespace) -> int:
     The crates that pick an engine may depend on `dom_js`
     (`ENGINE_PICKERS` in this script). `ui` depends only on
     `UI_DEPENDENCIES`, `media_ffmpeg` on `MEDIA_FFMPEG_DEPENDENCIES`,
-    `gl_angle` on nothing. `ipc`'s core names nothing that makes a system
+    `gl_angle` on `GL_ANGLE_DEPENDENCIES`. `ipc`'s core names nothing that makes a system
     call or tells platforms apart (`IPC_CORE_FORBIDDEN`)."""
     problems = []
     for manifest in sorted((ROOT / "crates").glob("*/Cargo.toml")):
@@ -188,7 +190,7 @@ def cmd_deps(args: argparse.Namespace) -> int:
         if (only := ONLY_DEPENDENCIES.get(crate)) is not None:
             for name, section in sorted(set(dependencies(manifest))):
                 if section == "dependencies" and name not in only:
-                    problems.append(f"crates/{crate}/Cargo.toml: `{name}` in [{section}], but {crate} depends only on {', '.join(sorted(only)) or 'ANGLE'}")
+                    problems.append(f"crates/{crate}/Cargo.toml: `{name}` in [{section}], but {crate} depends only on {', '.join(sorted(only))}")
         if crate == "viz_platform":
             for name, section in sorted(set(dependencies(manifest))):
                 if name in VIZ_PLATFORM_FORBIDDEN:

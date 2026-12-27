@@ -30,6 +30,10 @@ pub enum Gpu {
     /// same memory is to be on the same one. Where there is none such, it is as `Any`.
     #[cfg(target_os = "linux")]
     Uuid([u8; 16]),
+    /// The one whose `MTLDevice.registryID` this is, for the same: ANGLE's `MTLDevice` is
+    /// then the one that whoever else has of it. Where there is none such, it is as `Any`.
+    #[cfg(target_os = "macos")]
+    RegistryId(u64),
 }
 
 impl Display {
@@ -116,13 +120,24 @@ fn platform(gpu: &Gpu) -> Vec<ffi::EGLAttrib> {
 }
 
 #[cfg(target_os = "macos")]
-fn platform(Gpu::Any: &Gpu) -> [ffi::EGLAttrib; 3] {
-    [
+fn platform(gpu: &Gpu) -> Vec<ffi::EGLAttrib> {
+    let mut attributes = [
         ffi::EGL_PLATFORM_ANGLE_TYPE_ANGLE,
         ffi::EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE,
-        ffi::EGL_NONE,
     ]
     .map(attribute)
+    .to_vec();
+    if let Gpu::RegistryId(id) = gpu {
+        let [low, high] = crate::metal::halves(*id);
+        attributes.extend([
+            attribute(ffi::EGL_PLATFORM_ANGLE_DEVICE_ID_HIGH_ANGLE),
+            high,
+            attribute(ffi::EGL_PLATFORM_ANGLE_DEVICE_ID_LOW_ANGLE),
+            low,
+        ]);
+    }
+    attributes.push(attribute(ffi::EGL_NONE));
+    attributes
 }
 
 #[cfg(windows)]

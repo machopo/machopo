@@ -1,6 +1,6 @@
 # gl_angle
 
-ANGLE 的 OpenGL ES，照 WebGL 的規則，包成 safe 的 API（Chromium 的 `//ui/gl` 給 `GLES2DecoderPassthroughImpl` 用的那一層）。它只在記憶體裡的圖上畫，不認得網頁、process 和螢幕，執行時不依賴別的 crate（`sanity.py deps` 檢查）。用它的是 `viz` 的 `WebGl`，GPU process 裡自己一條 thread；網頁上還沒有 WebGL。
+ANGLE 的 OpenGL ES，照 WebGL 的規則，包成 safe 的 API（Chromium 的 `//ui/gl` 給 `GLES2DecoderPassthroughImpl` 用的那一層）。它只在記憶體裡的圖上畫，不認得網頁、process 和螢幕，不依賴 machopo 別的 crate，外面的只有 macOS 上的 `objc2`、`objc2-metal`（`sanity.py deps` 檢查）。用它的是 `viz` 的 `WebGl`，GPU process 裡自己一條 thread；網頁上還沒有 WebGL。
 
 ANGLE 是 C++，所以這個 crate 可以寫 `unsafe`，論證在 `soundness.md`。
 
@@ -14,14 +14,15 @@ gl.clear_color(1.0, 0.0, 0.0, 1.0);
 gl.clear(gl::GL_COLOR_BUFFER_BIT);
 ```
 
-- **`Display::open` 一個 process 只開一次、不關**，第二次是 `Error::AlreadyOpen`。它找驅動、讀檔案，所以 Linux 和 Windows 上要在進 sandbox 之前叫；失敗的話可以再試。`Display`、`Context`、`Current` 都只能留在開它的 thread 上。
+- **`Display::open` 一個 process 只開一次、不關**，第二次是 `Error::AlreadyOpen`。它找驅動、讀檔案，所以 Linux 和 Windows 上要在進 sandbox 之前叫（macOS 的 sandbox 准許）；失敗的話可以再試。`Display`、`Context`、`Current` 都只能留在開它的 thread 上。
 - **先拿起一個 context 才畫得了**：OpenGL 的函式沒有說是給哪個 context 的，一律是「這條 thread 現在的」。所以它們都在 `Current` 上，拿著它的時候借走 `Display` 和那個 `Context`：同時拿兩個、丟掉正在用的，都編譯不過。
 - **換 context 很貴**（一次抵得上幾十次小的繪圖）：同一個的指令一次做完再換。
 - **函式和 OpenGL ES 一對一**，名字、數字都照它的（`gl` 裡是常數），物件是整數。沒有道理的參數不做事，由 `get_error` 說，不會 panic。編號只在自己的 context 裡有用。
 - **讀過緩衝區的結尾**：讀到的是 0 或同一個緩衝區裡別的數字，不會是別人的，或者整個不畫、說錯（看驅動，WebGL 兩種都准）。
 - **沒畫過的記憶體是 0**，不是別的網頁留下的。
-- **指定顯示卡**（只有 Linux）：`Gpu::Uuid`，給要共用記憶體的另一邊的 `deviceUUID`。找不到時 ANGLE 自己挑，不是錯誤。
-- **畫進別人配的記憶體**（只有 Linux）：`Current::create_texture_in` 收一個 `Dmabuf`，給一個 texture，版面要是配它的驅動說的（`soundness.md`），modifier 是 `Display::dmabuf_modifiers` 裡的。**匯入時就清成透明**，裡面原本有什麼（可能是別的程式的畫面）看不到。OpenGL 的第 0 列在下面，它在記憶體裡是第一列。畫完叫 `flush_with_fence`：給一個 sync_file，別的驅動等它；`None` 是已經在 CPU 上等完了（lavapipe 沒有）。
+- **指定顯示卡**：給要共用記憶體的另一邊的，Linux 上是 `Gpu::Uuid`（`deviceUUID`），macOS 上是 `Gpu::RegistryId`（`MTLDevice.registryID`）。找不到時 ANGLE 自己挑，不是錯誤。
+- **畫進別人配的記憶體，Linux**：`Current::create_texture_in` 收一個 `Dmabuf`，給一個 texture，版面要是配它的驅動說的（`soundness.md`），modifier 是 `Display::dmabuf_modifiers` 裡的。**匯入時就清成透明**，裡面原本有什麼（可能是別的程式的畫面）看不到。OpenGL 的第 0 列在下面，它在記憶體裡是第一列。畫完叫 `flush_with_fence`：給一個 sync_file，別的驅動等它；`None` 是已經在 CPU 上等完了（lavapipe 沒有）。
+- **畫進別人配的記憶體，macOS**：`Current::create_texture_in` 收一個 `MTLTexture`，要是 ANGLE 那張顯示卡的同一個 `MTLDevice` 做的、BGRA8 或 RGBA8、能畫也能取樣；不是的話是錯誤。**這裡不清**：ANGLE 的 Metal 後端沒有清 texture 的函式，由配它的人先清好。畫完叫 `flush_and_signal`：GPU 做完時把那個 `MTLSharedEvent` 設成說的數字；`false` 是已經在 CPU 上等完了，不會設。
 - **GPU 重置之後**，`make_current` 是 `Error::ContextLost`，或 `get_graphics_reset_status` 不是 0；之前的 context 都不能再用。
 
 ## 加一個函式
@@ -49,6 +50,7 @@ gl.clear(gl::GL_COLOR_BUFFER_BIT);
 | `contexts.rs` | 交錯著畫、一個關掉、拿別人的編號：都不影響別的 context |
 | `refused.rs` | 太短的 slice、程式自己的位址、沒有的編號、讀過緩衝區的結尾、WebGL 沒有的 |
 | `dmabuf.rs` | 不是 dmabuf 的檔案、太小的、不認得的版面都是錯誤；畫完的記號（只有 Linux）。真的畫進去的、匯入時清掉的、指定顯示卡的在 `viz` 的測試：配記憶體的和知道 UUID 的在那裡 |
+| `metal.rs` | 畫進別人的 `MTLTexture`，讀回來每個像素都對；不能畫的是錯誤；event 真的會設；照號碼指定顯示卡（只有 macOS） |
 | `open.rs` | 只開一次；沒有驅動時是錯誤，不當掉（只有 Linux） |
 
 「同時拿兩個 context」這類編譯不過的，在 `src/lib.rs` 的文件測試。

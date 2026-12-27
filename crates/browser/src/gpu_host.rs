@@ -1878,6 +1878,14 @@ mod tests {
         assert_eq!(host.again.as_ref().unwrap().preferences, without);
         assert!(matches!(gone(&mut host, &told), GpuHostOutcome::Failed(_)));
 
+        // It may be opened only when a page draws.
+        let (mut host, told, _viz) = launched_detached();
+        host.again.as_mut().unwrap().preferences = both;
+        let _ = host.on_event(GpuHostEvent::GpuInfo(GpuInfo::default()));
+        let _ = host.on_event(GpuHostEvent::OpensWebGl(true));
+        assert_eq!(gone(&mut host, &told), GpuHostOutcome::StartedAgain);
+        assert_eq!(host.again.as_ref().unwrap().preferences, without);
+
         // One that had it open, and ran, went for something else.
         let (mut host, told, _viz) = launched_detached();
         host.again.as_mut().unwrap().preferences = both;

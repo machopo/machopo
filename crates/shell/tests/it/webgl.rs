@@ -16,6 +16,14 @@ use viz::DirectRenderer as _;
 
 use crate::automation_pipe::{Browser, GPU_PROCESS};
 
+/// What is said of ANGLE as machopo starts, if it is to be opened: on macOS it is only
+/// once a page draws.
+const OPENS: &str = if cfg!(target_os = "macos") {
+    "WebGL is opened once there is something to draw"
+} else {
+    "WebGL can be drawn"
+};
+
 /// ANGLE is opened if a switch says so, and machopo goes on in either case.
 #[test]
 fn webgls_driver_is_opened_if_a_switch_says_so() {
@@ -34,13 +42,16 @@ fn webgls_driver_is_opened_if_a_switch_says_so() {
         browser.capture();
         assert!(browser.end().success());
         let said = std::fs::read_to_string(&log).unwrap();
-        assert_eq!(said.contains("WebGL can be drawn"), opens, "{said}");
+        assert_eq!(said.contains(OPENS), opens, "{said}");
+        let is_open = said.contains("WebGL can be drawn");
+        assert_eq!(is_open, opens && !cfg!(target_os = "macos"), "{said}");
         assert!(!said.contains("there is no WebGL"), "{said}");
     }
 }
 
-/// Both drivers are open when the process enters its sandbox. In there WebGL's compiles a
-/// shader, makes a context and is given memory of Viz's, and Viz draws what is in it.
+/// On Linux both drivers are open when the process enters its sandbox, on macOS none is.
+/// In there WebGL's compiles a shader, makes a context and is given memory of Viz's, and
+/// Viz draws what is in it.
 #[test]
 fn webgl_is_drawn_and_shown_in_the_sandbox() {
     const INSIDE: &str = "MACHOPO_TEST_IN_THE_GPU_SANDBOX";
@@ -54,11 +65,17 @@ fn webgl_is_drawn_and_shown_in_the_sandbox() {
         assert!(status.success(), "{status}");
         return;
     }
+    #[cfg(target_os = "macos")]
+    assert!(matches!(
+        shell::gpu_sandbox::enter([]),
+        Ok(viz::GpuSandbox::BeforeViz)
+    ));
     const SIZE: Size = Size::new(64, 48);
     let images = viz::GpuSharedImages::new();
     let mut renderer = viz::WgpuRenderer::offscreen(SIZE, Arc::clone(&images)).unwrap();
     let webgl = viz::WebGl::new(Arc::clone(&images), viz::WatchedThread::default(), |_| {});
     webgl.open(WebGlDrivers::Any);
+    #[cfg(target_os = "linux")]
     shell::gpu_sandbox::linux::enter_or_end();
     assert!(std::fs::File::open("/etc/passwd").is_err(), "it is outside");
 

@@ -4,6 +4,10 @@
 //! They draw with this computer's driver, or on Linux with whichever
 //! `VK_DRIVER_FILES` names (Mesa's lavapipe, where there is no GPU).
 
+#![cfg_attr(
+    target_os = "macos",
+    allow(unsafe_code, reason = "textures of Metal's, for ANGLE to draw to")
+)]
 #![allow(
     clippy::arithmetic_side_effects,
     clippy::cast_possible_truncation,
@@ -17,5 +21,7 @@ mod contexts;
 #[cfg(target_os = "linux")]
 mod dmabuf;
 mod draw;
+#[cfg(target_os = "macos")]
+mod metal;
 mod open;
 mod refused;

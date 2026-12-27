@@ -1,0 +1,426 @@
+//! Textures that ANGLE draws to and this device samples, one after the other: WebGL's
+//! pictures (Chromium's `gpu::IOSurfaceImageBacking`). They are in memory that the system
+//! can also show by itself.
+//!
+//! A texture is a [`SharedTexture`] while it is the other's, and an [`AcquiredTexture`]
+//! while it is this device's. Each is had by whoever may use it then, so that neither
+//! draws to it while the other reads.
+
+use gfx::Size;
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::ProtocolObject;
+use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType};
+use objc2_io_surface::{
+    IOSurfaceRef, kIOSurfaceBytesPerElement, kIOSurfaceHeight, kIOSurfacePixelFormat,
+    kIOSurfaceWidth,
+};
+use objc2_metal::{
+    MTLClearColor, MTLCommandBuffer as _, MTLCommandBufferStatus, MTLCommandEncoder as _,
+    MTLCommandQueue as _, MTLDevice as _, MTLLoadAction, MTLPixelFormat, MTLRenderPassDescriptor,
+    MTLResource as _, MTLSharedEvent, MTLStoreAction, MTLTexture, MTLTextureUsage,
+};
+use wgpu::hal::api::Metal;
+
+use super::io_surface::SurfaceTexture;
+
+/// `kCVPixelFormatType_32BGRA`: what the system shows on every GPU, and WebGL's 8 bits
+/// each of red, green, blue and alpha in another order, which nobody has to know of.
+const BGRA: u32 = u32::from_be_bytes(*b"BGRA");
+
+/// The bytes of a pixel of it.
+const PIXEL: u32 = 4;
+
+/// The number of the GPU that `device` is on, for the other to be on the same: its
+/// `MTLDevice.registryID`. None if it isn't one of Metal's.
+pub fn registry_id(device: &wgpu::Device) -> Option<u64> {
+    // SAFETY: nothing is destroyed through it.
+    let hal = unsafe { device.as_hal::<Metal>() }?;
+    Some(hal.raw_device().registryID())
+}
+
+/// Makes them, all on one device.
+pub struct SharedTextures {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+}
+
+impl SharedTextures {
+    /// Of `device`, whose `queue` samples them.
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        Self {
+            device: device.clone(),
+            queue: queue.clone(),
+        }
+    }
+
+    /// One of `size`, which is transparent. It is the other's first.
+    pub fn make(&self, size: Size) -> Result<SharedTexture, String> {
+        // Before there is memory for it, which may be a lot.
+        let sides = 1..=self.device.limits().max_texture_dimension_2d;
+        if !sides.contains(&size.width) || !sides.contains(&size.height) {
+            return Err(format!("no texture is {size:?}"));
+        }
+        autoreleasepool(|_| {
+            let surface = surface(size)?;
+            self.of(&surface)
+        })
+    }
+
+    /// The memory of `surface`, one of [`surface`]'s, whatever is in it.
+    fn of(&self, surface: &IOSurfaceRef) -> Result<SharedTexture, String> {
+        let size = (surface.width(), surface.height());
+        // SAFETY: `surface` made it of one plane, whose pixels are of 4 bytes.
+        let texture = unsafe {
+            SurfaceTexture::new(
+                &self.device,
+                surface,
+                0,
+                size,
+                MTLPixelFormat::BGRA8Unorm,
+                MTLTextureUsage::ShaderRead | MTLTextureUsage::RenderTarget,
+            )
+        }?;
+        clear(&texture.raw)?;
+        let event = texture.raw.device().newSharedEvent().ok_or("no event")?;
+        // SAFETY: it was made for this device, of that format, and is clear.
+        let sampled = unsafe {
+            let format = wgpu::TextureFormat::Bgra8Unorm;
+            texture.to_sample(&self.device, format, "viz shared texture")
+        };
+        Ok(SharedTexture(Shared {
+            queue: self.queue.clone(),
+            texture: sampled,
+            metal: OfMetal {
+                texture: texture.raw,
+                event,
+            },
+            drawn: 1,
+        }))
+    }
+}
+
+/// A texture that is the other's to draw to.
+pub struct SharedTexture(Shared);
+
+/// A texture that is this device's to sample.
+pub struct AcquiredTexture(Shared);
+
+struct Shared {
+    queue: wgpu::Queue,
+    texture: wgpu::Texture,
+    metal: OfMetal,
+    /// What the event is set to when the other has drawn to it the next time. Each
+    /// texture has an event of its own: what is drawn to two of them may be done in any
+    /// order.
+    drawn: u64,
+}
+
+struct OfMetal {
+    texture: Retained<ProtocolObject<dyn MTLTexture>>,
+    event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+}
+
+// SAFETY: Metal's objects are used by any thread, but for the encoders, and these two are
+// for just that: an event is what threads and processes tell each other by, and what is
+// in the texture is only the GPU's to write and to read, in turns that the event keeps.
+// Nothing sets anything of them otherwise. wgpu has its own go to other threads as well.
+unsafe impl Send for OfMetal {}
+// SAFETY: as above.
+unsafe impl Sync for OfMetal {}
+
+impl SharedTexture {
+    /// What the other draws to.
+    pub fn memory(&self) -> &ProtocolObject<dyn MTLTexture> {
+        &self.0.metal.texture
+    }
+
+    /// The event, and what the other is to have the GPU set it to once what it draws from
+    /// now on is drawn.
+    pub fn to_signal(&self) -> (&ProtocolObject<dyn MTLSharedEvent>, u64) {
+        (&self.0.metal.event, self.0.drawn)
+    }
+
+    /// Has it be this device's, in what is submitted from now on. The GPU waits for the
+    /// other to have drawn first, if `is_signalled`, as [`to_signal`](Self::to_signal)
+    /// says; without, that is done already.
+    pub fn acquire(self, is_signalled: bool) -> AcquiredTexture {
+        let mut shared = self.0;
+        if is_signalled {
+            shared.wait();
+            // 2^64 times are never drawn: at 1000 each second they are half a billion
+            // years.
+            shared.drawn = shared.drawn.saturating_add(1);
+        }
+        AcquiredTexture(shared)
+    }
+}
+
+impl AcquiredTexture {
+    /// To be sampled only by what is submitted before it is released.
+    pub fn texture(&self) -> &wgpu::Texture {
+        &self.0.texture
+    }
+
+    /// Has it be the other's again, once the GPU has done all that was submitted till
+    /// now: before that, the other isn't to be given it.
+    pub fn release(self) -> SharedTexture {
+        SharedTexture(self.0)
+    }
+}
+
+impl Shared {
+    /// Has the queue wait for the event: Metal does nothing that comes after such a wait
+    /// on a queue before the event is set, of whatever is submitted. If it never is, as
+    /// when the GPU was reset, the system goes on after five seconds.
+    fn wait(&self) {
+        autoreleasepool(|_| {
+            // SAFETY: nothing is destroyed through it.
+            let queue = unsafe { self.queue.as_hal::<Metal>() };
+            let commands = queue.and_then(|queue| queue.as_raw().commandBuffer());
+            let Some(commands) = commands else {
+                // The device is lost, as wgpu has it.
+                tracing::debug!("viz_platform: a picture was not acquired");
+                return;
+            };
+            let event = ProtocolObject::from_ref(&*self.metal.event);
+            commands.encodeWaitForEvent_value(event, self.drawn);
+            commands.commit();
+        });
+    }
+}
+
+/// Memory for a picture of `size`. What is in it is mostly zeros, but where a GPU has
+/// memory of its own it may be what another program left there.
+fn surface(size: Size) -> Result<CFRetained<IOSurfaceRef>, String> {
+    let numbers =
+        [size.width, size.height, PIXEL, BGRA].map(|number| CFNumber::new_i64(i64::from(number)));
+    // SAFETY: constants of the framework's.
+    let names = unsafe {
+        [
+            kIOSurfaceWidth,
+            kIOSurfaceHeight,
+            kIOSurfaceBytesPerElement,
+            kIOSurfacePixelFormat,
+        ]
+    };
+    let numbers = numbers.each_ref().map(|number| -> &CFType { number });
+    let properties = CFDictionary::<CFString, CFType>::from_slices(&names, &numbers);
+    // SAFETY: each of the names is a string, and wants a number.
+    let surface = unsafe { IOSurfaceRef::new(properties.as_opaque()) };
+    surface.ok_or_else(|| format!("no memory for a picture of {size:?}"))
+}
+
+/// Has all of `texture` be transparent, and waits till it is: on a queue of its own, as
+/// the one that draws the window may have a lot to do.
+fn clear(texture: &ProtocolObject<dyn MTLTexture>) -> Result<(), String> {
+    let queue = texture.device().newCommandQueue().ok_or("no queue")?;
+    let commands = queue.commandBuffer().ok_or("no command buffer")?;
+    let pass = MTLRenderPassDescriptor::renderPassDescriptor();
+    // SAFETY: a pass may draw to one texture at least.
+    let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+    color.setTexture(Some(texture));
+    color.setLoadAction(MTLLoadAction::Clear);
+    color.setClearColor(MTLClearColor {
+        red: 0.0,
+        green: 0.0,
+        blue: 0.0,
+        alpha: 0.0,
+    });
+    color.setStoreAction(MTLStoreAction::Store);
+    let encoder = commands.renderCommandEncoderWithDescriptor(&pass);
+    encoder.ok_or("no encoder")?.endEncoding();
+    commands.commit();
+    commands.waitUntilCompleted();
+    if commands.status() != MTLCommandBufferStatus::Completed {
+        return Err(format!("a picture isn't cleared: {:?}", commands.error()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use objc2::Message as _;
+    use objc2_io_surface::IOSurfaceLockOptions;
+
+    use super::*;
+
+    struct Gpu {
+        instance: wgpu::Instance,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+    }
+
+    impl Gpu {
+        fn new() -> Self {
+            let instance = wgpu::Instance::default();
+            let adapter = instance.request_adapter(&wgpu::RequestAdapterOptions::default());
+            let adapter = pollster::block_on(adapter).unwrap();
+            let device = adapter.request_device(&wgpu::DeviceDescriptor::default());
+            let (device, queue) = pollster::block_on(device).unwrap();
+            Self {
+                instance,
+                device,
+                queue,
+            }
+        }
+
+        fn textures(&self) -> SharedTextures {
+            SharedTextures::new(&self.device, &self.queue)
+        }
+
+        /// Something for the GPU to do that has nothing to do with any picture.
+        fn work(&self) -> wgpu::CommandBuffer {
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 4096,
+                usage: wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            encoder.clear_buffer(&buffer, 0, None);
+            encoder.finish()
+        }
+
+        /// Whether all that was submitted is done within `time`.
+        fn is_done_within(&self, time: Duration) -> bool {
+            let wait = wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(time),
+            };
+            self.device.poll(wait).is_ok()
+        }
+    }
+
+    /// Longer than anything here takes on a machine as busy as it gets.
+    const TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// Has `what` look at the bytes of `surface`.
+    fn with_bytes(surface: &IOSurfaceRef, what: impl FnOnce(&mut [u8])) {
+        let mut seed = 0;
+        // SAFETY: let go of below, once nobody looks at the bytes any more, which are
+        // there and nobody else's meanwhile.
+        unsafe {
+            assert_eq!(
+                surface.lock(IOSurfaceLockOptions::empty(), &raw mut seed),
+                0
+            );
+            let bytes = surface.base_address().cast::<u8>().as_ptr();
+            let length = surface.bytes_per_row() * surface.height();
+            what(std::slice::from_raw_parts_mut(bytes, length));
+            surface.unlock(IOSurfaceLockOptions::empty(), &raw mut seed);
+        }
+    }
+
+    #[test]
+    fn a_texture_is_transparent_whatever_its_memory_had() {
+        let gpu = Gpu::new();
+        let surface = surface(Size::new(61, 37)).unwrap();
+        with_bytes(&surface, |bytes| bytes.fill(0x5a));
+        let texture = gpu.textures().of(&surface).unwrap();
+        with_bytes(&surface, |bytes| {
+            for row in bytes.chunks(surface.bytes_per_row()) {
+                assert!(row[..61 * 4].iter().all(|byte| *byte == 0));
+            }
+        });
+        let texture = texture.memory();
+        assert_eq!((texture.width(), texture.height()), (61, 37));
+        assert_eq!(
+            registry_id(&gpu.device),
+            Some(texture.device().registryID())
+        );
+    }
+
+    #[test]
+    fn a_texture_is_as_large_as_was_asked_for() {
+        let gpu = Gpu::new();
+        let textures = gpu.textures();
+        for size in [Size::new(1, 1), Size::new(65, 3), Size::new(1920, 1080)] {
+            let texture = textures.make(size).unwrap().acquire(false);
+            let texture = texture.texture();
+            assert_eq!(
+                (texture.width(), texture.height()),
+                (size.width, size.height)
+            );
+            assert_eq!(texture.format(), wgpu::TextureFormat::Bgra8Unorm);
+        }
+        let most = gpu.device.limits().max_texture_dimension_2d;
+        for size in [(0, 8), (8, 0), (most + 1, 8), (8, u32::MAX)] {
+            let error = textures.make(Size::new(size.0, size.1)).err().unwrap();
+            assert!(error.starts_with("no texture is"), "{error}");
+        }
+    }
+
+    /// It is seen from what the CPU has the event be.
+    #[test]
+    fn the_gpu_waits_for_what_the_other_draws() {
+        let gpu = Gpu::new();
+        let is_held = || !gpu.is_done_within(Duration::from_millis(100));
+        let mut texture = gpu.textures().make(Size::new(8, 8)).unwrap();
+        let mut last = 0;
+        for _ in 0..2 {
+            let (event, value) = texture.to_signal();
+            let event = event.retain();
+            // The time before isn't this one.
+            assert!(event.signaledValue() < value && value > last);
+            last = value;
+            // Also what was begun before.
+            let work = gpu.work();
+            let acquired = texture.acquire(true);
+            gpu.queue.submit([work]);
+            assert!(is_held());
+            gpu.queue.submit([gpu.work()]);
+            assert!(is_held());
+            event.setSignaledValue(value);
+            assert!(gpu.is_done_within(TIMEOUT));
+            texture = acquired.release();
+        }
+        // It is waited for only where it is to be set: else that is the next time's.
+        let (_, next) = texture.to_signal();
+        let texture = texture.acquire(false).release();
+        gpu.queue.submit([gpu.work()]);
+        assert!(gpu.is_done_within(TIMEOUT));
+        let (event, value) = texture.to_signal();
+        assert!(event.signaledValue() < value);
+        assert_eq!(value, next);
+    }
+
+    /// What is drawn to one says nothing of another.
+    #[test]
+    fn each_texture_has_an_event_of_its_own() {
+        let gpu = Gpu::new();
+        let [one, other] = [(); 2].map(|()| gpu.textures().make(Size::new(8, 8)).unwrap());
+        let (event, value) = one.to_signal();
+        event.setSignaledValue(value);
+        let (event, value) = other.to_signal();
+        assert!(event.signaledValue() < value);
+    }
+
+    /// Back and forth, on other threads, and gone in either's hands: nothing is left.
+    #[test]
+    fn a_texture_goes_from_one_to_the_other() {
+        let gpu = Gpu::new();
+        let there = || {
+            let report = gpu.instance.generate_report().unwrap();
+            report.hub_report().textures.num_kept_from_user
+        };
+        let textures = gpu.textures();
+        let [one, other] = [(); 2].map(|()| textures.make(Size::new(64, 64)).unwrap());
+        assert_eq!(there(), 2);
+        let (one, other) = std::thread::spawn(move || {
+            let mut one = one;
+            for _ in 0..8 {
+                one = one.acquire(false).release();
+            }
+            (one, other.acquire(false))
+        })
+        .join()
+        .unwrap();
+        drop(textures);
+        drop(one);
+        assert_eq!(there(), 1);
+        drop(other);
+        assert_eq!(there(), 0);
+    }
+}

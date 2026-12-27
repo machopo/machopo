@@ -6,14 +6,18 @@
 
 mod pictures;
 
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, OnceLock};
 
-use crossbeam_channel::{Receiver, Sender, bounded};
 use gl_angle::{Display, Gpu};
 use protocol::gpu_channel::WebGlDrivers;
+#[cfg(target_os = "linux")]
 use viz_platform::linux::{SharedTextures, VulkanDriver, vulkan_driver};
+#[cfg(target_os = "macos")]
+use viz_platform::macos::registry_id;
 
 use crate::gpu_context::GpuContext;
+#[cfg(target_os = "linux")]
 use crate::gpu_driver_bug_list::draws_webgl;
 use crate::gpu_watchdog::WatchedThread;
 use crate::wgpu_renderer::GpuSharedImages;
@@ -37,10 +41,13 @@ type Task = Box<dyn FnOnce(&mut Display) + Send>;
 /// touches ANGLE.
 pub struct WebGl {
     images: Arc<GpuSharedImages>,
-    says_it_opens: Box<dyn Fn(bool) + Send + Sync>,
+    says_it_opens: Arc<dyn Fn(bool) + Send + Sync>,
     watched: WatchedThread,
-    /// Once it is open.
-    tasks: OnceLock<Sender<Task>>,
+    /// What may draw it, to be opened when there is something to draw.
+    #[cfg(target_os = "macos")]
+    drivers: OnceLock<WebGlDrivers>,
+    /// Once it is open, or being opened; none if it can't be.
+    tasks: OnceLock<Option<SyncSender<Task>>>,
 }
 
 impl WebGl {
@@ -55,8 +62,10 @@ impl WebGl {
     ) -> Arc<Self> {
         Arc::new(Self {
             images,
-            says_it_opens: Box::new(says_it_opens),
+            says_it_opens: Arc::new(says_it_opens),
             watched,
+            #[cfg(target_os = "macos")]
+            drivers: OnceLock::new(),
             tasks: OnceLock::new(),
         })
     }
@@ -65,40 +74,72 @@ impl WebGl {
     /// waits till they are: called once, when Viz has its device and before the process
     /// enters its sandbox, which has the driver's files out of reach. There is no WebGL
     /// if it can't be.
+    #[cfg(target_os = "linux")]
     pub fn open(&self, drivers: WebGlDrivers) {
-        if drivers == WebGlDrivers::Off {
-            return;
+        let opening = self.start(drivers);
+        let opened = opening.filter(|(_, is_open)| is_open.recv() == Ok(true));
+        if let Some((tasks, _)) = opened
+            && self.tasks.set(Some(tasks)).is_err()
+        {
+            tracing::error!("viz: WebGL was open already");
         }
-        let opened = self.images.gpu().ok_or("there is no GPU".to_owned());
-        let opened = opened.and_then(|gpu| {
-            let gpu = gpu_for_angle(&gpu, drivers)?;
-            (self.says_it_opens)(true);
-            let opened = start(gpu, self.watched.clone());
-            (self.says_it_opens)(false);
-            opened
-        });
-        match opened {
-            Ok(tasks) => {
-                tracing::info!("viz: WebGL can be drawn");
-                if self.tasks.set(tasks).is_err() {
-                    tracing::error!("viz: WebGL was open already");
-                }
-            }
-            Err(why) => tracing::info!(why, "viz: there is no WebGL"),
+    }
+
+    /// Has ANGLE opened when the first task comes, if `drivers` may be: called once, when
+    /// Viz has its device. The sandbox has within reach what that takes, which is some
+    /// dozens of milliseconds, for whoever never sees a page with WebGL to be spared.
+    #[cfg(target_os = "macos")]
+    pub fn open(&self, drivers: WebGlDrivers) {
+        if self.drivers.set(drivers).is_err() {
+            tracing::error!("viz: WebGL was open already");
+        } else if drivers != WebGlDrivers::Off {
+            tracing::info!("viz: WebGL is opened once there is something to draw");
         }
     }
 
     /// Has `task` done with ANGLE after those before it, and doesn't wait for it, but for
-    /// room if there are many. Whether it will be: not where there is no WebGL.
+    /// room if there are many. Whether it will be, as far as is known by now: not where
+    /// there is no WebGL. If that turns out only as ANGLE is opened for it, it is dropped.
     pub fn post(&self, task: impl FnOnce(&mut Display) + Send + 'static) -> bool {
-        self.tasks
-            .get()
+        self.tasks()
             .is_some_and(|tasks| tasks.send(Box::new(task)).is_ok())
     }
+
+    #[cfg(target_os = "linux")]
+    fn tasks(&self) -> Option<&SyncSender<Task>> {
+        self.tasks.get()?.as_ref()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn tasks(&self) -> Option<&SyncSender<Task>> {
+        let drivers = *self.drivers.get()?;
+        let start = || Some(self.start(drivers)?.0);
+        self.tasks.get_or_init(start).as_ref()
+    }
+
+    /// Starts the thread, which opens ANGLE if one of `drivers` can draw WebGL for Viz to
+    /// show, and then does its tasks. It tells once whether it is open. None if it isn't
+    /// even tried.
+    fn start(&self, drivers: WebGlDrivers) -> Option<(SyncSender<Task>, Receiver<bool>)> {
+        if drivers == WebGlDrivers::Off {
+            return None;
+        }
+        let gpu = self.images.gpu().ok_or("there is no GPU".to_owned());
+        let started = gpu.and_then(|gpu| {
+            let gpu = gpu_for_angle(&gpu, drivers)?;
+            start(gpu, self.watched.clone(), Arc::clone(&self.says_it_opens))
+        });
+        started.inspect_err(|why| there_is_none(why)).ok()
+    }
+}
+
+fn there_is_none(why: &str) {
+    tracing::info!(why, "viz: there is no WebGL");
 }
 
 /// Which GPU ANGLE is to draw WebGL on for Viz to sample it on `gpu`, if one of `drivers`
 /// is its driver, or why none.
+#[cfg(target_os = "linux")]
 fn gpu_for_angle(gpu: &GpuContext, drivers: WebGlDrivers) -> Result<Gpu, String> {
     let driver = vulkan_driver(&gpu.adapter).ok_or("Viz doesn't draw by Vulkan")?;
     let on_the_cpu = gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu;
@@ -112,6 +153,7 @@ fn gpu_for_angle(gpu: &GpuContext, drivers: WebGlDrivers) -> Result<Gpu, String>
 
 /// Whether `driver`, which draws `on_the_cpu` or a GPU, is one of `drivers`, and good
 /// enough.
+#[cfg(target_os = "linux")]
 fn may_draw(driver: &VulkanDriver, on_the_cpu: bool, drivers: WebGlDrivers) -> bool {
     let is_one = match drivers {
         WebGlDrivers::Off => false,
@@ -121,29 +163,44 @@ fn may_draw(driver: &VulkanDriver, on_the_cpu: bool, drivers: WebGlDrivers) -> b
     is_one && draws_webgl(driver)
 }
 
-/// Starts the thread, and waits till it has ANGLE open.
-fn start(gpu: Gpu, watched: WatchedThread) -> Result<Sender<Task>, String> {
-    let (tasks, to_do) = bounded::<Task>(TASKS);
-    let (tell, opened) = bounded(1);
+/// Which GPU ANGLE is to draw WebGL on for Viz to sample it on `gpu`, or why none. All of
+/// Metal's are good enough, as far as is known: those that Chromium's
+/// `software_rendering_list.json` has for macOS are older than Metal.
+#[cfg(target_os = "macos")]
+fn gpu_for_angle(gpu: &GpuContext, _: WebGlDrivers) -> Result<Gpu, String> {
+    let id = registry_id(&gpu.device).ok_or("Viz doesn't draw by Metal")?;
+    Ok(Gpu::RegistryId(id))
+}
+
+/// Starts the thread, which has ANGLE opened on `gpu` first and tells whether it is.
+fn start(
+    gpu: Gpu,
+    watched: WatchedThread,
+    says_it_opens: Arc<dyn Fn(bool) + Send + Sync>,
+) -> Result<(SyncSender<Task>, Receiver<bool>), String> {
+    // The standard library's drops what is in it when nobody is left to do it.
+    let (tasks, to_do) = sync_channel::<Task>(TASKS);
+    let (tell, is_open) = sync_channel(1);
     std::thread::Builder::new()
         .name(THREAD.into())
         .stack_size(STACK_SIZE)
         .spawn(move || {
             let task = watched.task();
+            says_it_opens(true);
             let display = Display::open(gpu);
-            let (display, told) = match display {
-                Ok(display) => (Some(display), tell.send(Ok(()))),
-                Err(err) => (None, tell.send(Err(format!("ANGLE: {err}")))),
-            };
-            if let (Some(display), Ok(())) = (display, told) {
-                run(display, &to_do, &task);
+            says_it_opens(false);
+            // There is room for it, also if nobody waits.
+            tell.send(display.is_ok()).ok();
+            match display {
+                Ok(display) => {
+                    tracing::info!("viz: WebGL can be drawn");
+                    run(display, &to_do, &task);
+                }
+                Err(err) => there_is_none(&format!("ANGLE: {err}")),
             }
         })
         .map_err(|err| format!("its thread didn't start: {err}"))?;
-    opened
-        .recv()
-        .unwrap_or_else(|_| Err("its thread ended as it opened ANGLE".to_owned()))?;
-    Ok(tasks)
+    Ok((tasks, is_open))
 }
 
 /// Does what there is to do, till whoever has it done is gone.
@@ -159,6 +216,7 @@ mod tests {
     use std::process::Command;
     use std::time::{Duration, Instant};
 
+    use crossbeam_channel::bounded;
     use viz_platform::DeviceNeeds;
 
     use super::*;
@@ -173,14 +231,14 @@ mod tests {
         task: impl FnOnce(&mut Display) -> R + Send + 'static,
     ) -> R {
         // Not all of `WebGl`, which would hold on to Viz's device.
-        static ANGLE: OnceLock<Sender<Task>> = OnceLock::new();
+        static ANGLE: OnceLock<SyncSender<Task>> = OnceLock::new();
         let angle = ANGLE.get_or_init(|| {
             let images = GpuSharedImages::new();
             let size = gfx::Size::new(1, 1);
             let _renderer = WgpuRenderer::offscreen(size, Arc::clone(&images)).unwrap();
             let webgl = WebGl::new(images, WatchedThread::default(), |_| {});
             webgl.open(WebGlDrivers::Any);
-            webgl.tasks.get().unwrap().clone()
+            webgl.tasks().unwrap().clone()
         });
         let (done, was_done) = bounded(1);
         // The thread goes on for the other tests, whatever this one finds.
@@ -210,21 +268,38 @@ mod tests {
         let images = GpuSharedImages::new();
         let (say, said) = crossbeam_channel::unbounded();
         let watched = WatchedThread::watched();
-        let webgl = WebGl::new(Arc::clone(&images), watched.clone(), move |opens| {
-            say.send(opens).unwrap();
-        });
+        let new = || {
+            let say = say.clone();
+            WebGl::new(Arc::clone(&images), watched.clone(), move |opens| {
+                // That is an error once it is open.
+                let is_open = !opens && Display::open(Gpu::Any).is_err();
+                say.send((opens, is_open)).unwrap();
+            })
+        };
+        let opened = [(true, false), (false, true)];
         // Viz has no device yet.
+        let webgl = new();
+        assert!(!webgl.post(|_| panic!("done")));
         webgl.open(WebGlDrivers::Any);
         assert!(!webgl.post(|_| panic!("done")));
 
         let size = gfx::Size::new(1, 1);
         let _renderer = WgpuRenderer::offscreen(size, Arc::clone(&images)).unwrap();
+        let webgl = new();
         webgl.open(WebGlDrivers::Off);
         assert!(!webgl.post(|_| panic!("done")));
         assert!(said.is_empty(), "nothing was opened");
 
+        let webgl = new();
         webgl.open(WebGlDrivers::Any);
-        assert_eq!(said.try_iter().collect::<Vec<_>>(), [true, false]);
+        if cfg!(target_os = "macos") {
+            assert!(webgl.tasks.get().is_none(), "there is nothing to draw yet");
+            assert!(webgl.post(|_| {}));
+            let wait = || said.recv_timeout(TIMEOUT).unwrap();
+            assert_eq!([wait(), wait()], opened);
+        } else {
+            assert_eq!(said.try_iter().collect::<Vec<_>>(), opened);
+        }
         let (done, was_done) = crossbeam_channel::unbounded();
         for n in 0..2 * TASKS {
             let done = done.clone();
@@ -267,8 +342,16 @@ mod tests {
         }));
         was_done.recv_timeout(TIMEOUT).unwrap();
 
-        // There is one ANGLE in a process.
-        assert!(start(Gpu::Any, WatchedThread::default()).is_err());
+        // There is one ANGLE in a process. What was to be done with another is dropped.
+        let other = new();
+        other.open(WebGlDrivers::Any);
+        let (done, was_done) = bounded::<()>(1);
+        let is_taken = other.post(move |_| done.send(()).unwrap());
+        assert_eq!(is_taken, cfg!(target_os = "macos"));
+        let dropped = crossbeam_channel::RecvTimeoutError::Disconnected;
+        assert_eq!(was_done.recv_timeout(TIMEOUT), Err(dropped));
+        assert!(!other.post(|_| panic!("done")));
+        assert!(said.try_iter().eq(opened));
     }
 
     /// Takes so many bytes of the stack at once.
@@ -281,7 +364,19 @@ mod tests {
         std::hint::black_box(&mut taken);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn angle_draws_on_vizs_gpu() {
+        let _gpu = drawing_tests::gpu();
+        let gpu = GpuContext::shared(None, &DeviceNeeds::default()).unwrap();
+        let id = registry_id(&gpu.device).unwrap();
+        for drivers in [WebGlDrivers::Any, WebGlDrivers::Gpu] {
+            assert_eq!(gpu_for_angle(&gpu, drivers), Ok(Gpu::RegistryId(id)));
+        }
+    }
+
     /// One that draws on the CPU is a test's.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_driver_on_the_cpu_is_for_those_who_ask_for_any() {
         let _gpu = drawing_tests::gpu();

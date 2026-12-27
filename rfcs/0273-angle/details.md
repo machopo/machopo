@@ -162,6 +162,33 @@ ANGLE 的 repo 替每一版 Chromium 開一條 `chromium/<號碼>` 的分支（c
 
 **有些排法 ANGLE 會認錯**：modifier 是 64 位元，EGL 分成兩個 32 位元的數字給，ANGLE 拼回來時把下半當成有正負號的（`DmaBufImageSiblingVkLinux.cpp` 的 `GetModifier`），所以第 31 個位元是 1 的會變成另一個。這台的 8 種都沒有；AMD 的 Vega 有些壓縮的是。`gl_angle` 不列出這種，也不收，就用別種排法。
 
+### macOS 上的記憶體
+
+2026-12-27，M4（macOS 26），`gl_angle` 用的那一份 ANGLE 和 wgpu 30.0.1 在同一個 process，release 的小程式（沒有留）。
+
+| | A. IOSurface | B. 同一張顯示卡上直接共用的 Metal texture |
+| --- | --- | --- |
+| 誰這樣做 | Chromium（`IOSurfaceImageBacking`）、Firefox（`SharedSurfaceIO.cpp`）、WebKit（`GraphicsContextGLCocoa.mm`） | 三家的 WebGL 都沒有；WebKit 只在 WebXR 用 |
+| 之後能不能直接交給系統當一層，不經過 Viz 合成 | 能 | 不能，Core Animation 只收 IOSurface |
+| ANGLE 和 Viz 要不要是同一個 `MTLDevice` | 照這裡的接法要；IOSurface 本身不用 | 要 |
+| 新的圖裡有什麼 | 系統多半給 0，不保證（Chromium 的 `ui/gfx/mac/io_surface.cc` 為此自己清），要清 | 可能是這個 process 以前的東西，要清 |
+| 畫滿一次（1080p／4K） | 0.08 ms／0.31 ms | 0.06 ms／0.16 ms |
+| Viz 讀一次（1080p／4K） | 0.44 ms／0.99 ms | 0.31 ms／0.78 ms |
+| 一張的大小（1080p／4K） | 約 4／16 MiB | 約 4／16 MiB |
+
+- B 比較快，推測是 GPU 可以壓縮它【推論】。畫滿一次是一個 frame 裡多半只有一次的事：開了反鋸齒時，場景畫在另一塊記憶體，最後才寫進這一張【推論】。
+- **兩種都對**：61×37 和 1080p，各四種顏色輪流，每個像素都比；故意畫得慢（約 15 ms），Viz 送出時 ANGLE 都還在畫。
+- **交接每個 frame 的 CPU 時間**：ANGLE 畫和給記號 0.01 到 0.03 ms，Viz 等和送出 0.02 到 0.04 ms，兩種一樣。
+- **記號是 `MTLSharedEvent`**（`EGL_ANGLE_metal_shared_event_sync`），三家也是。給了之後一定要 `glFlush`，不然它不會來。
+- **不等也是對的**，和 Linux 的那張卡一樣，所以測試不能靠「故意畫得慢」。這裡比較好測：記號可以由 CPU 給，所以交一個還沒來的給 Viz，看它有沒有先做。
+- **Viz 怎麼等**：直接在 Viz 的 `MTLCommandQueue` 上送一個只有「等這個 event」的 command buffer。Apple 的文件說 queue 在 event 來之前不做它後面的（「Synchronizing events within a single device」、「About synchronization events」），所以之後送的不管是什麼都等。
+  - 不用 wgpu 的 `add_wait_event`：畫、compute、複製、隔一次才送的，各試 10 次都有擋住，但它的文件說 Metal 准許同一條 queue 上的工作重疊，要打開 `enable_strict_event_sync` 才保證；看它的原始碼，那個保證到不了下一次送出，而且打開之後每次送出都多一個 command buffer，沒有 WebGL 的也是。
+- **記號一直不來時**（例如 GPU 重置），系統 5 秒後放行，後面的照樣做（M4、macOS 26，試過一次）。這 5 秒視窗不動。
+- **每張圖自己一個 event**，數字往上數。共用一個的話，不同的圖誰先畫完不一定，後面的先到會讓前面的提早放行。
+- **新的圖由配它的人（`viz_platform`）清成透明**，不像 Linux 由 `gl_angle` 匯入時清：ANGLE 的 Metal 後端沒有 `GL_EXT_clear_texture`，用 framebuffer 清要先存、後還原網頁設的一堆狀態，漏一個就是清不乾淨或弄壞網頁的設定。清的那一次在自己新開的 queue 上做、等它做完：排在 Viz 的 queue 後面的話，Viz 忙的時候要一張新的圖就得等。
+- **IOSurface 給 ANGLE 的兩種接法**都對：做成 pbuffer 再 `eglBindTexImage`（WebKit），或由 Viz 做成 `MTLTexture` 再變成 EGLImage（`EGL_ANGLE_metal_texture_client_buffer`）。用後一種：和 Linux 的 `create_texture_in` 是同一條路，不用多管一個 EGL surface。它要求 texture 是 ANGLE 的 `MTLDevice` 做的；用 `registryID` 指定顯示卡（`EGL_ANGLE_platform_angle_device_id`），兩邊拿到的是同一個。
+- 沒有試：Intel 的 Mac 和有兩張顯示卡的；GPU 重置。
+
 ## 現在的 context
 
 三家怎麼保證指令送到對的 context（2026-12-27，各自的 `main`）：
@@ -207,7 +234,7 @@ ANGLE 的 repo 替每一版 Chromium 開一條 `chromium/<號碼>` 的分支（c
 
 ## 什麼時候打開 ANGLE
 
-- **macOS**：GPU process 一開始就在 sandbox 裡，打開驅動要的東西都在它准許的清單上，所以第一次有網頁用 WebGL 時才開，沒用到的人不付代價【推論，要在 Mac 上確認 ANGLE 要的也在清單上】。
+- **macOS**：GPU process 一開始就在 sandbox 裡，打開驅動要的東西都在它准許的清單上，所以第一次有網頁用 WebGL 時才開，沒用到的人不付代價。ANGLE 要的也都在清單上：用 GPU process 真正的 profile（從 `gpu_sandbox.rs` 抄出來的）試過，進去之後才打開、建 context、編 shader、畫、交給 wgpu 都對（2026-12-27，M4）；做好之後 `shell` 的測試在同一個 sandbox 裡也這樣跑。打開 26 到 57 ms；Viz 已經畫過時，從打開到畫完第一張共多約 3 MiB。
 - **Linux、Windows**：GPU process 開好 Viz 的 device 才進 sandbox，之後打不開檔案、載不了驅動。
 
 | | A. 啟動時就打開 | B. 第一次用到時換一個 GPU process | C. WebGL 自己一個 process |
@@ -240,6 +267,7 @@ ANGLE 的 repo 替每一版 Chromium 開一條 `chromium/<號碼>` 的分支（c
 - **已知有問題的**：Chromium 的 `software_rendering_list.json` 照顯示卡和驅動的版本關掉 WebGL。Windows 的多半是 2010 年前後的驅動。Linux 的是照 OpenGL 的驅動寫的，對 Vulkan 沒有用。
 - **沒有顯示卡時**：Chromium 在 Linux 上預設沒有 WebGL，要 `--enable-unsafe-swiftshader` 才有（在 GPU process 裡把網頁的 shader 編成 CPU 的程式，它說不安全）；Windows 上預設用 WARP（`kAllowD3D11WarpFallback`）。Firefox 每個平台預設都沒有（`webgl.forbid-software`），理由是讓網頁改用 2D canvas 比較好。
 - machopo 已經有一份這樣的清單，給硬體解碼用（`viz` 的 `gpu_driver_bug_list`）。
+- **macOS 的是空的**：Chromium 在 macOS 上關掉 WebGL 的只有 VMware 的虛擬顯示卡、Intel 的 HD 3000 和 945、NVIDIA 的 FX 5200，和一種用改裝工具硬裝驅動的 AMD FirePro D300。前面幾種沒有 Metal，machopo 要的 macOS 14 也都跑不了；最後一種 Apple 不支援。ANGLE 自己會拒絕太舊的顯示卡，那時就沒有 WebGL。要加的話另外要寫怎麼認出顯示卡：wgpu 在 Metal 上不說廠牌和型號。
 
 ## 實測
 

@@ -3,15 +3,18 @@
 //! machine reads (Chromium's `gpu::IOSurfaceImageBacking`).
 
 use gfx::Size;
-use objc2::rc::autoreleasepool;
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::ProtocolObject;
 use objc2_core_foundation::CFRetained;
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferGetIOSurface, CVPixelBufferGetPixelFormatType,
     kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
 };
+use objc2_io_surface::IOSurfaceRef;
 use objc2_metal::{
-    MTLDevice as _, MTLPixelFormat, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
+    MTLDevice as _, MTLPixelFormat, MTLTexture, MTLTextureDescriptor, MTLTextureType,
+    MTLTextureUsage,
 };
 use wgpu::hal::api::Metal;
 
@@ -67,16 +70,59 @@ impl DecodedImage {
         if plane >= surface.plane_count() || surface.bytes_per_element_of_plane(plane) != bytes {
             return Err(format!("no plane {plane} of {bytes} bytes a sample"));
         }
-        let (width, height) = (
+        let size = (
             surface.width_of_plane(plane),
             surface.height_of_plane(plane),
         );
+        // SAFETY: the surface has the plane, whose samples are as large as the format's.
+        let texture = unsafe {
+            SurfaceTexture::new(
+                device,
+                &surface,
+                plane,
+                size,
+                format,
+                MTLTextureUsage::ShaderRead,
+            )
+        }?;
+        let format = if bytes == 1 {
+            wgpu::TextureFormat::R8Unorm
+        } else {
+            wgpu::TextureFormat::Rg8Unorm
+        };
+        // SAFETY: it was made for `device`, which `format` is one of the names of, and has
+        // its samples: the system says that a picture is there once it wrote it.
+        Ok(unsafe { texture.to_sample(device, format, "a decoder's picture") })
+    }
+}
+
+/// A plane of an `IOSurface` as a texture of Metal's: the same memory, which it holds on
+/// to.
+pub(super) struct SurfaceTexture {
+    pub(super) raw: Retained<ProtocolObject<dyn MTLTexture>>,
+    size: Size,
+}
+
+impl SurfaceTexture {
+    /// `plane` of `surface`, which is of `size`, for `device` to use as `usage` says.
+    ///
+    /// # Safety
+    ///
+    /// `surface` has such a plane, and a sample of it is as large as one of `format`: if
+    /// not, the system ends the process.
+    pub(super) unsafe fn new(
+        device: &wgpu::Device,
+        surface: &IOSurfaceRef,
+        plane: usize,
+        (width, height): (usize, usize),
+        format: MTLPixelFormat,
+        usage: MTLTextureUsage,
+    ) -> Result<Self, String> {
         let side = |side: usize| {
             let side = u32::try_from(side).ok();
             side.filter(|side| (1..=device.limits().max_texture_dimension_2d).contains(side))
         };
         let size = side(width).zip(side(height)).ok_or("too large a picture")?;
-        let size = Size::new(size.0, size.1);
         // SAFETY: nothing is destroyed through it.
         let hal = unsafe { device.as_hal::<Metal>() }.ok_or("not a device of Metal's")?;
         // SAFETY: `width` and `height` are sides of a texture that there may be.
@@ -85,22 +131,33 @@ impl DecodedImage {
                 format, width, height, false,
             )
         };
-        descriptor.setUsage(MTLTextureUsage::ShaderRead);
+        descriptor.setUsage(usage);
         // Where it is stays as the system says, which is right for each kind of GPU.
         let raw = hal
             .raw_device()
-            .newTextureWithDescriptor_iosurface_plane(&descriptor, &surface, plane)
+            .newTextureWithDescriptor_iosurface_plane(&descriptor, surface, plane)
             .ok_or("no texture of a picture")?;
-        let format = if bytes == 1 {
-            wgpu::TextureFormat::R8Unorm
-        } else {
-            wgpu::TextureFormat::Rg8Unorm
-        };
+        let size = Size::new(size.0, size.1);
+        Ok(Self { raw, size })
+    }
+
+    /// As one of `device`'s, for wgpu to sample.
+    ///
+    /// # Safety
+    ///
+    /// It was made for `device`, `format` is wgpu's name of its own, and there is
+    /// something in it.
+    pub(super) unsafe fn to_sample(
+        &self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        label: &str,
+    ) -> wgpu::Texture {
         let descriptor = wgpu::TextureDescriptor {
-            label: Some("a decoder's picture"),
+            label: Some(label),
             size: wgpu::Extent3d {
-                width: size.width,
-                height: size.height,
+                width: self.size.width,
+                height: self.size.height,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -110,12 +167,11 @@ impl DecodedImage {
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         };
-        // SAFETY: that is what `raw` was made as, just now. The reference to it goes
-        // with the texture, which wgpu keeps as long as anything submitted samples
-        // it.
+        // SAFETY: that is what it was made as (`new`). The reference to it goes with the
+        // texture, which wgpu keeps as long as anything submitted samples it.
         let texture = unsafe {
             wgpu::hal::metal::Device::texture_from_raw(
-                raw,
+                self.raw.clone(),
                 format,
                 MTLTextureType::Type2D,
                 1,
@@ -124,15 +180,15 @@ impl DecodedImage {
                 None,
             )
         };
-        // SAFETY: it is of this device, as `descriptor` says, and has its samples:
-        // the system says that a picture is there once it wrote it.
-        Ok(unsafe {
+        // SAFETY: it is of this device, as `descriptor` says, and there is something in
+        // it, as the caller says.
+        unsafe {
             device.create_texture_from_hal::<Metal>(
                 texture,
                 &descriptor,
                 wgpu::TextureUses::RESOURCE,
             )
-        })
+        }
     }
 }
 
@@ -181,6 +237,10 @@ mod tests {
                 (320, 184, wgpu::TextureFormat::Rg8Unorm),
             ];
             assert_eq!(kinds, expected);
+            for (plane, bytes) in [(2, 1), (0, 2), (1, 1)] {
+                let error = image.texture(&device, plane, MTLPixelFormat::R8Unorm, bytes);
+                assert!(error.is_err(), "{plane}, {bytes}");
+            }
         }
     }
 

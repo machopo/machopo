@@ -12,5 +12,15 @@ links = "mangle"
 [lints]
 workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# The types of what Metal has, for ANGLE to draw to a texture of another's: nothing is
+# asked of Metal but what a texture is.
+objc2.workspace = true
+objc2-metal.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# To look at what was drawn.
+objc2-metal = { workspace = true, features = ["MTLTypes"] }
+
 [build-dependencies]
 prebuilt.workspace = true

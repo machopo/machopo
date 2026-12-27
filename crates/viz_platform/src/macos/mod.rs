@@ -7,6 +7,7 @@
 pub mod ca;
 mod io_surface;
 pub mod remote_layer;
+mod shared_texture;
 pub mod test_decoder;
 mod video_toolbox;
 pub mod vsync;
@@ -34,6 +35,7 @@ use crate::presenter::{
 pub use ca::{MacOSCoreAnimationPresenter, create_ca_presenter, visual_top_left_gravity};
 pub use io_surface::DecodedImage;
 pub use remote_layer::{RemoteLayerHost, RemoteLayerPresenter, remote_layer_api_supported};
+pub use shared_texture::{AcquiredTexture, SharedTexture, SharedTextures, registry_id};
 pub use video_toolbox::{DecompressionSession, UnfinishedImage, VideoCodec, VideoFormat};
 pub use vsync::{MacOSVSyncSource, create_macos_vsync_source, preferred_frame_rate_range_values};
 

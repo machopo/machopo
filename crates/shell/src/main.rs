@@ -154,10 +154,11 @@ Options:
                       Chromium's switch: the pages' own processes do, on
                       the CPU.
   --webgl off|gpu|any
-                      On Linux, the GPU process opens, as it starts, the
-                      driver that WebGL is drawn by: not at all, which is
-                      the default as pages have no WebGL yet; a GPU's; or
-                      also one that draws on the CPU, for tests.
+                      On Linux and macOS, the GPU process opens the driver
+                      that WebGL is drawn by, on Linux as it starts and on
+                      macOS once a page draws: not at all, which is the
+                      default as pages have no WebGL yet; a GPU's; or also
+                      one that draws on the CPU, for tests.
   --no-sandbox        A renderer process isn't put in the operating
                       system's sandbox, nor the GPU process, as
                       Chromium's switch: a page that takes over its

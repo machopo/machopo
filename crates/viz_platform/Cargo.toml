@@ -52,5 +52,9 @@ objc2-video-toolbox.workspace = true
 [target.'cfg(windows)'.dev-dependencies]
 windows = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
 
+# To look at the bytes of a surface.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-io-surface = { workspace = true, features = ["IOSurfaceTypes", "bitflags", "libc"] }
+
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
 pollster.workspace = true
