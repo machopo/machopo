@@ -220,23 +220,25 @@ fn a_chain_of_wrappers_through_incremental_markings() {
         eprintln!("skipped: V8 doesn't mark incrementally in this run");
         return;
     }
-    const NODES: u32 = 3000;
     let mut env = setup();
     let first = env.push(0, None);
     let mut last = env.push(1, Some(&first));
-    for value in 2..NODES {
-        last = env.push(value, Some(&last));
-        if value % 50 == 0 {
+    // Until a marking ran and ended meanwhile: V8 ends it when its schedule
+    // says, not after so many allocations. Bounded, so that one that never
+    // ends fails.
+    let mut nodes = 2;
+    while nodes < 3000 || (env.markings.get() == 0 && nodes < 30_000) {
+        last = env.push(nodes, Some(&last));
+        if nodes % 50 == 0 {
             env.churn();
         }
+        nodes += 1;
     }
     assert!(
         env.markings.get() > 0,
         "V8 ran markings of the heap meanwhile"
     );
-    // V8 ends a marking when its schedule says, not after so many
-    // allocations: bounded generously, so only a marking that never ends
-    // fails.
+    // (Bounded generously, for the same reason.)
     let markings = env.markings.get();
     for _ in 0..200 {
         if env.markings.get() > markings {
@@ -245,7 +247,7 @@ fn a_chain_of_wrappers_through_incremental_markings() {
         env.churn();
     }
     assert!(env.markings.get() > markings, "and afterwards");
-    let expected = u64::from(NODES) * u64::from(NODES - 1) / 2;
+    let expected = u64::from(nodes) * u64::from(nodes - 1) / 2;
     assert_eq!(env.sum_of_indices(), expected);
     assert!(env.alive(&first));
     env.eval("kept = undefined");
