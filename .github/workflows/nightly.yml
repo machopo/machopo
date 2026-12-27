@@ -7,9 +7,9 @@
 # tests are never all stable on a runner, and a run that always has some
 # unexpected result checks nothing.
 #
-# And `ffmpeg-release` and `angle-release`, no suites: whether FFmpeg has fixed
-# something since the release machopo links, and whether its ANGLE is over a
-# month behind.
+# And `ffmpeg-release`, `angle-release` and `v8-release`, no suites: whether
+# FFmpeg has fixed something since the release machopo links, and whether its
+# ANGLE or its V8 is over a month behind.
 #
 # Each suite is a job of its own, so they run side by side, each in a
 # runner's 6 hours, and wptserve's fixed port is never wanted by two at
@@ -39,7 +39,7 @@ on:
       run:
         description: Which suites
         type: choice
-        options: [all, scenarios, reftest, wdspec, gc, browser-fuzz, media-fuzz, ffmpeg-release, angle-release]
+        options: [all, scenarios, reftest, wdspec, gc, browser-fuzz, media-fuzz, ffmpeg-release, angle-release, v8-release]
         default: all
       single_process:
         description: Each tab's renderer in machopo's own process (reftest, wdspec)
@@ -297,3 +297,13 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: python3 scripts/ci.py angle --check
+
+  # The same of the V8 that machopo links (the release that the `v8` crate
+  # `Cargo.toml` pins goes with): it runs any page's scripts.
+  v8-release:
+    if: contains(fromJSON('["all", "v8-release"]'), inputs.run || 'all')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - run: python3 scripts/ci.py v8 --check

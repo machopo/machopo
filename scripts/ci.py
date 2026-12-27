@@ -3,6 +3,7 @@
 ANGLE, and the wasm guests.
 
     python scripts/ci.py v8        # build V8 (debug and release) from our rusty_v8 fork, to work on the fork
+    python scripts/ci.py v8 --check   # fail if the V8 machopo links is over a month behind its branch of Chrome's
     python scripts/ci.py third-party  # sync ../third_party (WPT, Speedometer) to the commits machopo pins
     python scripts/ci.py fork [NAME] [--off]
                                       # check out a fork (rusty_v8, taffy, vello, wasmtime) to work on, and build
@@ -12,9 +13,10 @@ ANGLE, and the wasm guests.
                                       # check that patches/<name>/ on upstream_rev gives the commit Cargo.toml pins
     python scripts/ci.py ffmpeg TAG   # link that release of our FFmpeg (grempreg): download it, and write its hashes down
     python scripts/ci.py ffmpeg --check
-    python scripts/ci.py angle TAG    # the same for our ANGLE (mangle)
-    python scripts/ci.py angle --check
                                       # fail if FFmpeg has a point release newer than the one machopo links
+    python scripts/ci.py angle TAG    # link that release of our ANGLE (mangle), as `ffmpeg` does
+    python scripts/ci.py angle --check
+                                      # fail if it is over a month behind its branch of Chrome's
     python scripts/ci.py guests    # rebuild the wasm guests (C) with wasi-sdk and wit-bindgen
 
 Everything runs against the V8 that `.cargo/config.toml` names: the prebuilt
@@ -90,6 +92,33 @@ def v8_feature_suffix() -> str:
     return suffix
 
 
+# V8's own repository, the upstream of our fork of it.
+V8 = "https://chromium.googlesource.com/v8/v8.git"
+
+
+def linked_v8() -> tuple[str, str]:
+    """The release of our rusty_v8 fork whose V8 machopo links (which the crate
+    commit that `Cargo.toml` pins names), and the version of V8 it is of:
+    `machopo-v16.0.141.32-1` is of `16.0.141.32`."""
+    pin = fork_pins()["rusty_v8"]
+    files = pin.repository.replace("https://github.com/", "https://raw.githubusercontent.com/")
+    tag = downloaded(f"{files}/{pin.ref}/{PREBUILT_TAG_FILE}").decode().strip()
+    match = re.fullmatch(r"machopo-v(\d+\.\d+\.\d+\.\d+)-\d+", tag)
+    if match is None:
+        raise SystemExit(f"{tag} isn't named for its V8: the releases are machopo-v<V8's version>-<n>")
+    return tag, match[1]
+
+
+def check_v8() -> int:
+    tag, version = linked_v8()
+    branch = ".".join(version.split(".")[:2])
+    # V8 tags each version, and its branch has a commit for it after each fix.
+    commits = commits_since((V8, f"refs/tags/{version}"), (V8, f"refs/branch-heads/{branch}"))
+    fixes = [(when, title) for when, title in commits if not re.fullmatch(r"Version [\d.]+", title)]
+    to_move = "\"Updating\" in our V8 fork's README.machopo.md and in rusty_v8's, then `v8` in Cargo.toml."
+    return check_behind(tag, "v8", branch, fixes, to_move)
+
+
 def cmd_v8(args: argparse.Namespace) -> int:
     """Builds V8 from the rusty_v8 fork (`V8_FROM_SOURCE=1`) and copies the
     static library and generated binding to `../third_party/rusty_v8_artifacts`
@@ -102,6 +131,8 @@ def cmd_v8(args: argparse.Namespace) -> int:
     in `../third_party/rusty_v8_build`, so ninja rebuilds only what changed;
     with sccache on the `PATH`, V8 compiles through it, so a build directory
     removed since comes back mostly from its cache."""
+    if args.check:
+        return check_v8()
     # Cargo builds the crate commit Cargo.toml pins, which has none of V8's
     # build: the fork's checkout has to be patched in.
     if "rusty_v8" not in patched_forks():
@@ -1036,30 +1067,18 @@ def cmd_ffmpeg(args: argparse.Namespace) -> int:
     return link_release(GREMPREG, args.tag)
 
 
-# --- angle ------------------------------------------------------------------
+# --- chrome's branches ---------------------------------------------------------
 
-MANGLE = ROOT / "crates" / "gl_angle" / "mangle.txt"
-# ANGLE's mirror of its own, the upstream the fork is rebased on.
-ANGLE = "https://github.com/google/angle.git"
-# Which version of Chrome is out, and on which branch of ANGLE's each is.
+# Which version of Chrome is out, and on which branch of each project's it is.
 CHROMIUM_DASH = "https://chromiumdash.appspot.com"
-# How long a fix of ANGLE's may wait. There is one nearly every week, and each
+# How long a fix of theirs may wait. There is one nearly every week, and each
 # is another release of ours to try on three platforms.
-ANGLE_DAYS = 31
+FIX_DAYS = 31
 
 
-def mangle_branch(tag: str) -> int:
-    """The number of ANGLE's branch that our release `tag` is of:
-    `machopo-v8195-1` is of `chromium/8195`."""
-    match = re.fullmatch(r"machopo-v(\d+)-\d+", tag)
-    if match is None:
-        raise SystemExit(f"{tag} isn't a release of mangle: they are machopo-v<ANGLE's branch>-<n>")
-    return int(match[1])
-
-
-def angle_fixes(tag: str, branch: int) -> list[tuple[float, str]]:
-    """What ANGLE's `branch` has got since our release `tag`: when each went in,
-    and its title, the oldest first."""
+def commits_since(ours: tuple[str, str], theirs: tuple[str, str]) -> list[tuple[float, str]]:
+    """What `theirs` (a repository, and a ref of it) has that `ours` hasn't:
+    when each commit went in, and its title, the oldest first."""
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as scratch:
 
         def git(*command: str) -> str:
@@ -1075,61 +1094,82 @@ def angle_fixes(tag: str, branch: int) -> list[tuple[float, str]]:
                 raise OSError(out.stderr.strip())
             return out.stdout
 
-        def fetch(url: str, ref: str, name: str) -> None:
+        git("init", "--quiet", "--bare")
+        for name, (url, ref) in (("theirs", theirs), ("ours", ours)):
             # The commits alone, without a file: some seconds.
             command = ["fetch", "--quiet", "--no-tags", "--filter=tree:0", url, f"{ref}:refs/heads/{name}"]
-            tried(f"{url} {ref}", lambda: git(*command))
-
-        git("init", "--quiet", "--bare")
-        fetch(ANGLE, f"refs/heads/chromium/{branch}", "theirs")
-        fetch(f"{OUR_FORKS}/mangle", f"refs/tags/{tag}", "ours")
+            tried(f"{url} {ref}", lambda command=command: git(*command))
         log = git("log", "--reverse", "--topo-order", "--format=%ct %s", "ours..theirs")
-    fixes = [line.split(" ", 1) for line in log.splitlines()]
-    return [(float(when), title) for when, title in fixes]
+    commits = [line.split(" ", 1) for line in log.splitlines()]
+    return [(float(when), title) for when, title in commits]
 
 
 def chromium_dash(question: str) -> list[dict[str, Any]]:
     return json.loads(downloaded(f"{CHROMIUM_DASH}/{question}"))
 
 
-def extended_stable() -> tuple[int, int, float]:
-    """Chrome's Extended Stable: its version, the branch of ANGLE's it is on, and
-    since when that version is out."""
+def extended_stable(project: str) -> tuple[int, str, float]:
+    """Chrome's Extended Stable: its version, the branch of `project`'s (`angle`,
+    `v8`) it is on, and since when that version is out."""
     releases = chromium_dash("fetch_releases?channel=Extended&platform=Windows&num=100&offset=0")
     milestone = max(release["milestone"] for release in releases)
     since = min(release["time"] for release in releases if release["milestone"] == milestone)
     [details] = chromium_dash(f"fetch_milestones?mstone={milestone}")
-    return milestone, int(details["angle_branch"]), since / 1000
+    return milestone, details[f"{project}_branch"], since / 1000
 
 
 def days_ago(when: float) -> int:
     return int((time.time() - when) // 86400)
 
 
-def check_angle() -> int:
-    """Whether the ANGLE that machopo links is over `ANGLE_DAYS` behind: a fix on
-    its branch, or the branch that Chrome's Extended Stable went on to, is that
-    old. Later than that is only told of."""
-    tag = linked_release(MANGLE)
-    branch = mangle_branch(tag)
+def check_behind(tag: str, project: str, branch: str, fixes: list[tuple[float, str]], to_move: str) -> int:
+    """Whether our release `tag`, which machopo links, is over `FIX_DAYS` behind:
+    one of the `fixes` that `project`'s `branch` has got since, or the branch
+    that Chrome's Extended Stable went on to, is that old. Later than that is
+    only told of."""
+
+    def number(branch: str) -> list[int]:
+        return [int(part) for part in branch.split(".")]
+
     # Since when each thing that ours lacks was there.
     lacks: list[float] = []
-    if fixes := angle_fixes(tag, branch):
+    if fixes:
         lacks.append(min(when for when, _ in fixes))
-        print(f"chromium/{branch} has what {tag} lacks, the oldest from {days_ago(lacks[-1])} days ago:")
+        print(f"{project}'s branch {branch} has what {tag} lacks, the oldest from {days_ago(lacks[-1])} days ago:")
         print("\n".join(f"  {title}" for _, title in fixes))
-    milestone, theirs, since = extended_stable()
-    if theirs > branch:
+    milestone, theirs, since = extended_stable(project)
+    if number(theirs) > number(branch):
         lacks.append(since)
-        print(f"Chrome's Extended Stable is {milestone}, on chromium/{theirs}, since {days_ago(since)} days ago")
-    if all(days_ago(when) <= ANGLE_DAYS for when in lacks):
-        print(f"{tag}, which machopo links, is no more than {ANGLE_DAYS} days behind")
+        print(f"Chrome's Extended Stable is {milestone}, on branch {theirs}, since {days_ago(since)} days ago")
+    if all(days_ago(when) <= FIX_DAYS for when in lacks):
+        print(f"{tag}, which machopo links, is no more than {FIX_DAYS} days behind")
         return 0
-    print(
-        f"{tag}, which machopo links, is over {ANGLE_DAYS} days behind.\n"
-        'To move: "Updating ANGLE" in mangle\'s README.machopo.md, then `ci.py angle` with its new release.'
-    )
+    print(f"{tag}, which machopo links, is over {FIX_DAYS} days behind.\nTo move: {to_move}")
     return 1
+
+
+# --- angle ------------------------------------------------------------------
+
+MANGLE = ROOT / "crates" / "gl_angle" / "mangle.txt"
+# ANGLE's mirror of its own, the upstream the fork is rebased on.
+ANGLE = "https://github.com/google/angle.git"
+
+
+def mangle_branch(tag: str) -> str:
+    """The number of ANGLE's branch that our release `tag` is of:
+    `machopo-v8195-1` is of `chromium/8195`."""
+    match = re.fullmatch(r"machopo-v(\d+)-\d+", tag)
+    if match is None:
+        raise SystemExit(f"{tag} isn't a release of mangle: they are machopo-v<ANGLE's branch>-<n>")
+    return match[1]
+
+
+def check_angle() -> int:
+    tag = linked_release(MANGLE)
+    branch = mangle_branch(tag)
+    fixes = commits_since((f"{OUR_FORKS}/mangle", f"refs/tags/{tag}"), (ANGLE, f"refs/heads/chromium/{branch}"))
+    to_move = '"Updating ANGLE" in mangle\'s README.machopo.md, then `ci.py angle` with its new release.'
+    return check_behind(tag, "angle", branch, fixes, to_move)
 
 
 def cmd_angle(args: argparse.Namespace) -> int:
@@ -1257,8 +1297,17 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    v8 = sub.add_parser("v8", help="build V8 from the rusty_v8 fork, to link with RUSTY_V8_ARCHIVE")
-    v8.add_argument(
+    v8 = sub.add_parser(
+        "v8",
+        help="build V8 from the rusty_v8 fork, to link with RUSTY_V8_ARCHIVE, or --check that the linked one isn't too old",
+    )
+    which = v8.add_mutually_exclusive_group()
+    which.add_argument(
+        "--check",
+        action="store_true",
+        help=f"fail if V8 has a fix, or Chrome's Extended Stable a later branch, over {FIX_DAYS} days old (asks GitHub, V8's repository and chromiumdash)",
+    )
+    which.add_argument(
         "--profile",
         choices=["both", "debug", "release"],
         default="both",
@@ -1313,7 +1362,7 @@ def main() -> int:
     which.add_argument(
         "--check",
         action="store_true",
-        help=f"fail if ANGLE has a fix, or Chrome's Extended Stable a later branch, over {ANGLE_DAYS} days old (asks GitHub and chromiumdash)",
+        help=f"fail if ANGLE has a fix, or Chrome's Extended Stable a later branch, over {FIX_DAYS} days old (asks GitHub and chromiumdash)",
     )
     angle.set_defaults(func=cmd_angle)
     guests = sub.add_parser("guests", help="rebuild dom_wasm's test guests (C) with wasi-sdk and wit-bindgen")

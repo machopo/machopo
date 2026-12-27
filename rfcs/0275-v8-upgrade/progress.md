@@ -9,7 +9,7 @@
 | 1. 兩個 fork 搬到 16.0（Linux） | ✅ | 2026-12-27 |
 | 2. machopo 用上它（Linux），第一次量 Speedometer | ✅ | 2026-12-27 |
 | 3. release 和三個平台，merge 回 `main` | | |
-| 4. 每天的 CI 提醒 V8 舊了 | | |
+| 4. 每天的 CI 提醒 V8 舊了 | ✅ | 2026-12-27 |
 | 5. 打開 V8 的 sandbox，第二次量 Speedometer | | |
 
 ## 驗收
@@ -82,3 +82,12 @@ machopo 連結本機編的 V8 16.0（`RUSTY_V8_ARCHIVE`）。`Cargo.toml` 和 `C
 - `browser` 的 `render_process_host::tests::a_sync_loads_body_comes_by_its_pipe_and_answers_its_wait_once` 不穩定：它要一個沒有人聽的埠，做法是開一個再關掉，同時跑的別的測試可能剛好拿到同一個。之後單獨跑 8 次都過。
 - WPT 的「A subclass instance will be received as its closest transferable superclass」4 個變體，預期是 `PRECONDITION_FAILED`，實際上過了；舊的 V8 也過，是預期過時。
 - 沒有 `Content-Type` 的空回應，`Network.responseReceived` 的 `mimeType` 我們是空字串，Chrome 是 `text/plain`；Chrome 152 和舊的 machopo 也是這樣。
+
+### 第 4 步（2026-12-27）
+
+`ci.py v8 --check`，每天的 CI 的 `v8-release` 跑它。和 `angle --check` 共用同一段程式和期限（31 天），ANGLE 的那一份改成也用它。趁第 3 步等 fork 的 CI 時做的。
+
+- **對真的 V8 跑**：說連結的是 16.0.141.32 時過；16.0.141.22 時列出 10 條修正，最舊的 12 天，過；15.2.124.1（升級前的）時列出 45 條，最舊的 148 天，加上 Extended Stable 已經是 160，失敗。一次 9 到 17 秒。
+- **現在的 `Cargo.toml` 跑它會失敗**：釘的 release 叫 `machopo-v152.2.0-37`，看不出是哪一版 V8。第 3 步換到 `machopo-v16.0.141.32-1` 之後才過，所以要一起 merge。
+- **測試**：`ci_v8_test.py` 5 項、`ci_angle_test.py` 7 項，都過。
+- **mutation test**（`mutants-4.toml`）：10 個全部抓到。

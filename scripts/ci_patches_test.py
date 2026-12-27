@@ -494,7 +494,7 @@ class Forks(unittest.TestCase):
         # Nothing is built, whatever it decides.
         build = mock.Mock(side_effect=AssertionError("it built V8"))
         with mock.patch.object(ci.subprocess, "run", build), contextlib.redirect_stdout(out):
-            code = ci.cmd_v8(argparse.Namespace(profile="both"))
+            code = ci.cmd_v8(argparse.Namespace(profile="both", check=False))
         self.assertEqual(code, 1)
         self.assertIn("ci.py fork rusty_v8", out.getvalue())
 
