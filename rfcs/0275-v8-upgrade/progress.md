@@ -10,7 +10,7 @@
 | 2. machopo 用上它（Linux），第一次量 Speedometer | ✅ | 2026-12-27 |
 | 3. 三個平台都編得過（fork 的 CI 試編） | ✅ | 2026-12-27 |
 | 4. 每天的 CI 提醒 V8 舊了 | ✅ | 2026-12-27 |
-| 5. 打開 V8 的 sandbox，第二次量 Speedometer；release，Windows 和 macOS 一次測完，merge 回 `main` | Linux 上做完、量完，release 發了，接在新的 `main` 後面；Windows 過了（2026-12-28）；等 macOS | |
+| 5. 打開 V8 的 sandbox，第二次量 Speedometer；release，Windows 和 macOS 一次測完，merge 回 `main` | Linux 上做完、量完，release 發了，接在新的 `main` 後面；Windows 和 macOS 過了（2026-12-28）；還沒 merge 回 `main` | |
 
 ## 驗收
 
@@ -31,10 +31,10 @@
 
 | 要跑的 | 為什麼 | Windows 11 | macOS |
 | --- | --- | --- | --- |
-| `cargo test --workspace` | V8 換了版本、開了 sandbox；`renderer_sandbox`、`gpu_sandbox` 和配置器的測試都在裡面 | ✅ 2026-12-28：10,723 項過，0 失敗，12 項略過。第一次有一項失敗，和 V8 無關，修好了（「Windows」） | |
-| `V8_FORCE_DEBUG=1 CARGO_TARGET_DIR=<絕對路徑，另一個目錄> cargo test -p bindings -p dom_js` | V8 的 `DCHECK` 只在 debug 的 V8 有 | 沒有 debug 的 V8，不用跑 | |
-| 開視窗用幾個平常的網站 | 三個平台的 V8 是分開編的 | ✅ 2026-12-28：15 個網站，沒有當掉；和 `main` 比過的畫面一樣（「Windows」） | |
-| `perf` 的 `machopo` 開 `rfcs/0275-v8-upgrade/copies.html`，`main` 的和 `0275` 的各兩次，輪流 | 配置器向系統拿、還記憶體的方式每個系統不同，Linux 上和 `main` 差不多（下面的「真的頁面」） | ✅ 2026-12-28：沒有變慢，4K 的和 30 MB 的 `fetch` 比較快（「Windows」） | |
+| `cargo test --workspace` | V8 換了版本、開了 sandbox；`renderer_sandbox`、`gpu_sandbox` 和配置器的測試都在裡面 | ✅ 2026-12-28：10,723 項過，0 失敗，12 項略過。第一次有一項失敗，和 V8 無關，修好了（「Windows」） | ✅ 2026-12-28，M4，macOS 26.7.3：10,689 項過，0 失敗，14 項略過；先修了連結（下面的「macOS」） |
+| `V8_FORCE_DEBUG=1 CARGO_TARGET_DIR=<絕對路徑，另一個目錄> cargo test -p bindings -p dom_js` | V8 的 `DCHECK` 只在 debug 的 V8 有 | 沒有 debug 的 V8，不用跑 | ✅ 2026-12-28，同一台：1,249 項過，0 失敗，1 項略過；同樣要先修連結 |
+| 開視窗用幾個平常的網站 | 三個平台的 V8 是分開編的 | ✅ 2026-12-28：15 個網站，沒有當掉；和 `main` 比過的畫面一樣（「Windows」） | ✅ 2026-12-28，同一台：8 個網站，和 `main` 的一樣；是腳本操作真的視窗、看截圖，還沒有人用手逛過 |
+| `perf` 的 `machopo` 開 `rfcs/0275-v8-upgrade/copies.html`，`main` 的和 `0275` 的各兩次，輪流 | 配置器向系統拿、還記憶體的方式每個系統不同，Linux 上和 `main` 差不多（下面的「真的頁面」） | ✅ 2026-12-28：沒有變慢，4K 的和 30 MB 的 `fetch` 比較快（「Windows」） | ✅ 2026-12-28，同一台：4K 的快約兩成，30 MB 的 `fetch` 慢約一成（多 0.5 毫秒），其他差不到 0.2 毫秒（下面的「macOS」） |
 
 ## 做過的檢查
 
@@ -141,6 +141,33 @@ fork 的 CI 試編一次（`0a99206`，沒有開 sandbox），不發 release：
 **換到 release**（`machopo-v16.0.141.32-1`，三個平台的 release、Linux 和 macOS 的 debug；接在 `main` 的 `c8058b4b` 後面）：下載的 V8 上，整個 workspace 10,736 項都過，0 失敗，13 項略過；clippy、`cargo fmt --check`、八個 `sanity.py`、`ci.py patches --check`、`ci.py v8 --check` 都過。下載的 debug V8 跑 `bindings` 和 `dom_js`，1,252 項都過。
 
 - `browser` 的 `audio_element::what_an_element_plays_is_heard_to_its_end` 在換之前的一輪失敗過一次：250 毫秒的聲音少聽到約 19 毫秒（測試容許約 10 毫秒），那時同時在編別的東西。之後加上兩倍半的 CPU 負載跑 72 次都過，原因沒有確定；它量的是即時播放的聲音，接上 `main` 之前也出現過一次。
+
+**macOS**（2026-12-28，M4、24 GB，macOS 26.7.3；連結下載的 `machopo-v16.0.141.32-1`）：
+
+- **debug 的 V8 連結不了**，`bindings` 和 `dom_js` 的測試編不出來；release 的函式庫缺同樣的東西。缺兩樣，`main` 的 V8 15.2 都沒有這個問題：
+  - `libc++abi`（`___cxa_throw`、`std::runtime_error`……，48 個符號）：Chromium 的 `buildtools` 在 Apple 的平台上改用系統的，不再編進函式庫；GN 記下要連結它，但我們拿到的是靜態的函式庫，`rusty_v8` 的 `build.rs` 沒有跟著說。fork 的 CI 只編函式庫、不連結成執行檔，所以沒有看到。
+  - `___arm_tpidr2_save`：V8 用 SME2 做 `Uint8Array.prototype.toHex` 的程式要，在 clang 自己的執行環境（`libclang_rt.osx.a`）裡，rustc 用 `-nodefaultlibs` 連結，不會帶它。
+  - 修在 fork 的 `build.rs`（`2896a5514a90`），由它連結這兩個。只改了 Rust 這邊，函式庫沒有變，所以還是同一個 release，只換了精簡 commit（`8aba0a74c61a`）。
+- **`cargo test --workspace`**：編一次，之後 `--lib --bins`、`--test '*'`、`--doc` 分成三份同時跑；編出來的 84 個測試執行檔都跑到了。
+- **換到新的精簡 commit、接上 Windows 的修改之後**，這兩項再跑一次。debug 的 V8 1,249 項都過。`--workspace` 10,688 項過、1 項失敗：`shell` 的 `automation_pipe::a_signal_ends_machopo_as_closing_it_does`，是跑的方式造成的，不是 machopo：這次從 script 的 `&` 啟動，子程式會忽略 SIGINT，測試正是送它。單獨跑，SIGINT 照預設時 5 次都過，忽略時 5 次都失敗。
+- **`unified_heap_marking` 的 `a_chain_of_wrappers_through_incremental_markings` 在 debug 的 V8 上偶爾失敗**（111 次有 3 次），是測試的上限太緊：等第二次標記結束只等 200 輪，在這台上中位數就要 193 輪（量了 98 次，最多 200）。標記每次都有結束。改成 2,000 輪，之後 99 次都過，連同整個 `bindings` 和 `dom_js` 再跑一次。
+- **`toHex`**：這台有 SME2。`perf` 的 `machopo` 的 renderer 裡，19 種長度（0 到 1,000,003）、3 種起點，結果都對，`fromHex` 轉得回來。
+- **網站**：`perf` 的 `machopo`，真的視窗，每個網站載入、捲動、點一個連結：維基百科、Hacker News、GitHub、MDN、BBC、Rust 的文件、Apple、YouTube。沒有當掉，也沒有停住的。碰到、`main` 上也一樣的：
+  - BBC 上有 renderer 因為 `UnknownLocalRoot` 被 Browser 結束。
+  - GitHub 的檔案連結和 MDN 側邊的連結，點了 8 秒內沒有換頁。
+- **`copies.html`**（毫秒，中位數；`main` 的 `c8058b4b` 和 `0275` 輪流，各兩次，接著電源）：
+
+  | | `main` | `0275` |
+  | --- | ---: | ---: |
+  | `getImageData` 1920×1080 | 0.9、0.8 | 0.9、0.9 |
+  | `new ImageData` 1920×1080 | 0.1、0.2 | 0.3、0.3 |
+  | `getImageData` 3840×2160 | 4.2、3.9 | 3.4、3.3 |
+  | `new ImageData` 3840×2160 | 1.4、1.3 | 1.1、1.1 |
+  | `fetch` 1 MB | 0.2、0.2 | 0.2、0.2 |
+  | `fetch` 30 MB | 4.9、5.0 | 5.4、5.5 |
+
+  300×150 的兩個和 1 KB 的 `fetch` 都是 0.0：頁面的時鐘一格是 0.1 毫秒。
+- **RFC 0274 的「沒有試的」**：記在那份的 `progress.md`。
 
 **WPT**：第 2 步的目錄加上 `fetch`、`FileAPI`、`xhr`、`encoding`、`compression`、`url`、`media-source`、`beacon`、`html/canvas`，5,024 個測試，沒有退步。和預期不同的 11 個在 `main`（V8 15.2）上也一樣，是預期過時（第 2 步的「碰到、和 V8 無關、還沒改的」）。
 
