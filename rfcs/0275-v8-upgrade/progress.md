@@ -10,7 +10,7 @@
 | 2. machopo 用上它（Linux），第一次量 Speedometer | ✅ | 2026-12-27 |
 | 3. 三個平台都編得過（fork 的 CI 試編） | ✅ | 2026-12-27 |
 | 4. 每天的 CI 提醒 V8 舊了 | ✅ | 2026-12-27 |
-| 5. 打開 V8 的 sandbox，第二次量 Speedometer；release，Windows 和 macOS 一次測完，merge 回 `main` | Linux 上做完、量完；等 release | |
+| 5. 打開 V8 的 sandbox，第二次量 Speedometer；release，Windows 和 macOS 一次測完，merge 回 `main` | Linux 上做完、量完，release 發了，接在新的 `main` 後面；等 Windows 和 macOS | |
 
 ## 驗收
 
@@ -26,6 +26,8 @@
 ## Windows 和 macOS 要測的
 
 拉 `0275`，V8 會自己下載，不用設定什麼。修了東西就 commit 在 `0275`；結果填在這裡。
+
+它接在 RFC 0274 的後面，那份的最後一段在這兩台上只查過編得過：第一項順便就跑到了，方便的話把它的 `progress.md` 的「沒有試的」裡其他的指令也跑一次。
 
 | 要跑的 | 為什麼 | Windows 11 | macOS |
 | --- | --- | --- | --- |
@@ -49,7 +51,7 @@
 
 ### 第 2 步（2026-12-27，Linux）
 
-machopo 連結本機編的 V8 16.0（`RUSTY_V8_ARCHIVE`）。`Cargo.toml` 和 `Cargo.lock` 要等第 5 步的 release 才換，在那之前這條 branch 只能這樣編。
+machopo 連結本機編的 V8 16.0（`RUSTY_V8_ARCHIVE`）。`Cargo.toml` 和 `Cargo.lock` 到第 5 步有了 release 才換，所以這之前的 commit 只能這樣編。
 
 - **漏洞**：V8 的 `regress-crbug-542403045.js` 做成一頁，加上 `--allow-natives-syntax --maglev`：舊的 `machopo`（V8 15.2.124.1）`assertFalse` 失敗，新的全過。
 - **測試**：`cargo test --workspace` 10,632 項過、2 項失敗：一項是新寫的 sandbox 測試自己寫錯，改好之後過；另一項不穩定，和 V8 無關（見下面）。debug 的 V8（`DCHECK` 全開）跑 `bindings` 和 `dom_js`，1,231 項全過。
@@ -101,20 +103,20 @@ fork 的 CI 試編一次（`0a99206`，沒有開 sandbox），不發 release：
 
 - 編得過（這個 workflow 只編，不跑測試）：Linux release（47 分）和 debug（62 分）、macOS debug（68 分）、Windows release（103 分）。
 - macOS release 沒有編：GitHub 一直沒有給它機器，自己取消了。和 debug 用的是同一份程式和工具，差別只在最佳化，發 release 時再編（使用者同意，2026-12-27）。
-- 開了 sandbox 的還沒有在 Windows 和 macOS 上編過，第 5 步發 release 時一起。
+- 開了 sandbox 的在第 5 步發 release 時才編，三個平台都編得過，連同這次沒有編到的 macOS release。
 
 ### 第 4 步（2026-12-27）
 
 `ci.py v8 --check`，每天的 CI 的 `v8-release` 跑它。和 `angle --check` 共用同一段程式和期限（31 天），ANGLE 的那一份改成也用它。趁第 3 步等 fork 的 CI 時做的。
 
 - **對真的 V8 跑**：說連結的是 16.0.141.32 時過；16.0.141.22 時列出 10 條修正，最舊的 12 天，過；15.2.124.1（升級前的）時列出 45 條，最舊的 148 天，加上 Extended Stable 已經是 160，失敗。一次 9 到 17 秒。
-- **現在的 `Cargo.toml` 跑它會失敗**：釘的 release 叫 `machopo-v152.2.0-37`，看不出是哪一版 V8。第 5 步換到新的 release（`machopo-v16.0.141.32-1` 這樣的名字）之後才過。
+- **釘著舊的 release 時會失敗**：`machopo-v152.2.0-37` 看不出是哪一版 V8。第 5 步換到 `machopo-v16.0.141.32-1` 之後過了。
 - **測試**：`ci_v8_test.py` 5 項、`ci_angle_test.py` 7 項，都過。
 - **mutation test**（`mutants-4.toml`）：10 個全部抓到。
 
 ### 第 5 步（進行中；Linux 上做完了）
 
-本機編的、開了 sandbox 的 V8（release 和 debug），`Cargo.toml` 要等 release 才改。
+除了「換到 release」，都是用本機編的、開了 sandbox 的 V8（release 和 debug）做的；release 是同一份原始碼。
 
 - **`bindings` 和 fork 的 `unsafe` 逐個看過**：假設 V8 的 heap 可能隨時被改掉，還成不成立。要改的有四個（README 的「打開 V8 的 sandbox」），其他的只靠 sandbox 外面的東西。結論寫在 `soundness.md`。
 - **四個都有測試**：
@@ -135,6 +137,10 @@ fork 的 CI 試編一次（`0a99206`，沒有開 sandbox），不發 release：
   - 那個測試原本給固定的 1200 MB，V8 的 thread 的 stack 也算在裡面，CPU 多的機器會不夠；改成照當時用掉的加。
 
 **整個 workspace**：10,655 項都過，0 失敗；clippy 乾淨。
+
+**換到 release**（`machopo-v16.0.141.32-1`，三個平台的 release、Linux 和 macOS 的 debug；接在 `main` 的 `c8058b4b` 後面）：下載的 V8 上，整個 workspace 10,736 項都過，0 失敗，13 項略過；clippy、`cargo fmt --check`、八個 `sanity.py`、`ci.py patches --check`、`ci.py v8 --check` 都過。下載的 debug V8 跑 `bindings` 和 `dom_js`，1,252 項都過。
+
+- `browser` 的 `audio_element::what_an_element_plays_is_heard_to_its_end` 在換之前的一輪失敗過一次：250 毫秒的聲音少聽到約 19 毫秒（測試容許約 10 毫秒），那時同時在編別的東西。之後加上兩倍半的 CPU 負載跑 72 次都過，原因沒有確定；它量的是即時播放的聲音，接上 `main` 之前也出現過一次。
 
 **WPT**：第 2 步的目錄加上 `fetch`、`FileAPI`、`xhr`、`encoding`、`compression`、`url`、`media-source`、`beacon`、`html/canvas`，5,024 個測試，沒有退步。和預期不同的 11 個在 `main`（V8 15.2）上也一樣，是預期過時（第 2 步的「碰到、和 V8 無關、還沒改的」）。
 
