@@ -7,16 +7,13 @@ static PLATFORM: OnceLock<v8::SharedRef<v8::Platform>> = OnceLock::new();
 
 /// What Chrome's renderers give V8 that machopo's would otherwise lack, as
 /// Blink's `gin::V8Initializer` sets V8's flags from Chrome's features
-/// (Chrome for Testing's renderer's, by `--print-flag-values`): Sparkplug
-/// calling the IC builtin its feedback picks and comparing and adding
-/// inline, not through the generic builtins (`--sparkplug-plus`); the
-/// inline caches' handlers shared across maps, and up to 10 maps before an
-/// IC goes megamorphic; additions' feedback as Chrome records it. First, so
-/// that a caller's flags and `MACHOPO_V8_FLAGS` can undo any. V8's heap's
-/// settings (old space, compaction, the memory reducer) stay V8's own:
-/// Chrome's trade memory for time otherwise, and measured alike.
-const CHROME_FLAGS: &str = "--sparkplug-plus --homomorphic-ic \
-    --max-valid-polymorphic-map-count=10 --no-additive-safe-int-feedback";
+/// (Chrome for Testing's renderer's, by `--print-flag-values`): up to 10
+/// maps before an IC goes megamorphic. First, so that a caller's flags and
+/// `MACHOPO_V8_FLAGS` can undo it. The rest is left to V8: its heap's
+/// settings (old space, compaction, the memory reducer) are Chrome's trade
+/// of memory for time, and measured alike; what V8 itself doesn't turn on
+/// yet, its Turbolev compiler among it, is a trial of Chrome's.
+const CHROME_FLAGS: &str = "--max-valid-polymorphic-map-count=10";
 
 /// Appended after every other flag, so neither a test's flags nor
 /// `MACHOPO_V8_FLAGS` can undo it.

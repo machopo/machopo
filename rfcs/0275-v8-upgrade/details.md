@@ -92,12 +92,31 @@ V8 16.0 新用了 BoringSSL（只為了 SHA-256）：用 V8 給的開關關掉�
 - context 的 embedder data 固定 5 格（V8 的 `v8_embedder_data_array_size`），不再自動長大；`rusty_v8` 自己用掉兩格。machopo 只用 `rusty_v8` 的 slot，不受影響。
 - `v8::External` 的指標帶型別的標記，V8 會檢查，fast API 只認其中一個：`binding.cc` 一律用那一個。machopo 兩樣都沒用。
 - 串流編譯 WebAssembly 完成時，V8 改在自己的 task 裡通知，不在 `finish()` 裡。machopo 不用串流編譯。
+- **V8 不准執行 JS 的地方，也不准從 C++ 建構或呼叫 API 的 function**（`Builtins::InvokeApiFunction`），否則中止 process；15.2 只擋 JS 的。讀 structured clone 時建 `DOMException` 就碰到了：網頁把它 `postMessage` 出去，收的 renderer 就中止。template 標成沒有副作用的可以建構，所以 `dom_js` 的 `DOMException` 和 `QuotaExceededError` 都標了，它們只寫自己剛建的物件；Blink 160 也這樣（`V8ObjectConstructor::NewInstance` 用 `kHasNoSideEffect`）。其他從 structured clone 讀回來的物件用 `ObjectTemplate` 建，不經過這個檢查。
+- **打斷 script 的 callback（`RequestInterrupt`）裡也不准執行 JS**（`v8_disallow_js_in_api_interrupts_is_checked`，預設開）。我們只有 DevTools 用它，會打斷 script 的命令和 Blink 160 的一樣，都不執行網頁的 JS。
+
+- **Linux 上 V8 多用了三個系統呼叫**，renderer 的 sandbox 都不准，process 一碰到就結束，每個頁面都打不開。`shell` 的 `renderer_sandbox` 放行，參數和 Chromium 的 sandbox 限得一樣（`RestrictGetSetpriority`、`RestrictArchPrctl`）：
+  - `getpriority`、`setpriority`（`default-worker-threads-task-runner.cc`）：worker 改成有工作才開，開的時候看自己的優先權和送工作來的 thread 的，不對就改回來。只准對自己這個 thread。
+  - `arch_prctl(ARCH_GET_UNTAG_MASK)`（x64）：每個 isolate 建指標表時（`ExternalEntityTable::Initialize`）確認處理器不會忽略標籤用的位元。只准問這一項。
 
 上游 `rusty_v8` 在 152.2.0 到 158.1.0 之間加的、可能擋下我們用法的：
 
 - **handle 屬於哪個 isolate 的檢查**（#2090，451 行）：debug build 檢查每個 `Local`；`TracedReference` 和 `Eternal` 記住自己在哪個 isolate 設的，release 也檢查。我們的 `TracedSlot` 是自己的型別，不受影響；不經過 scope 就拿 handle 的路（`*_in_callback`），要確認過得了，也要看多出來的檢查貴不貴。
-- `BackingStore::deref` 對 resizable 的回空的（#2118）：`bindings` 的 `src/buffer.rs` 靠它。
+- `BackingStore::deref` 對 resizable 的回空的（#2118），因為 script 可以在借用期間縮小它。`bindings` 的 `src/buffer.rs` 改用 `as_slice_unchecked`：借用期間只複製 bytes，不執行 script。
 - cppgc 的 `Member` 的對齊（#2092）。
+
+### 給 V8 的 flag
+
+Chrome for Testing 160 的 renderer（`--print-flag-values`）和 V8 16.0 的預設比。它會套用 Chrome 正在試的設定，加上 `--disable-field-trial-config` 才是 Chrome 的預設；兩者差 7 項：
+
+| flag | V8 16.0、Chrome 的預設 | Chrome 正在試的 |
+| --- | --- | --- |
+| `max-valid-polymorphic-map-count` | 4 | 10 |
+| `turbolev`，和跟著它的 `forin-enumerator-holder` | 關 | 開 |
+| `always-specialize-for-script-context`、`fast-null-proto-literals` | 關 | 開 |
+| `scavenger-fast-growth`、`shrink-string-table` | 關 | 開 |
+
+原本照 Chrome 152 給的四項：`sparkplug-plus` 和 `homomorphic-ic` 已經是 V8 的預設，`no-additive-safe-int-feedback` Chrome 不給了，只剩 `max-valid-polymorphic-map-count=10`。換完之後 machopo 和 Chrome 的預設只差兩項：這一項，和我們固定關著的 `single-threaded-gc-in-background`（理由在 `bindings` 的 `platform.rs`）。Turbolev（用 Maglev 的前半和 Turboshaft 的後半，取代 TurboFan 當最高的一層）在 V8 的 `main` 上從 2026-12-15 起預設開，會跟著下一條 Extended Stable 的分支進來。
 
 ## 安全的假設
 

@@ -94,6 +94,19 @@ fn worker_eval(kind: dom::WorkerKind, url: &str, setup: &str, expr: &str) -> Str
     engine.take_harness_results().expect("worker result")
 }
 
+/// V8 `16.0.…` is Chrome 160's.
+#[test]
+fn chrome_major_is_the_linked_v8s() {
+    let version = bindings::v8_version();
+    let mut parts = version.split('.').map(|part| part.parse::<u32>().ok());
+    let (major, minor) = (parts.next().flatten(), parts.next().flatten());
+    assert_eq!(
+        major.zip(minor).map(|(major, minor)| major * 10 + minor),
+        Some(CHROME_MAJOR),
+        "V8 {version}"
+    );
+}
+
 #[test]
 fn user_agent_data_secure_and_insecure_window() {
     let meta = UserAgentMetadata::default_for_platform();

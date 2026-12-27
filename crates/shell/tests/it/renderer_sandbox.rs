@@ -485,6 +485,26 @@ fn a_renderers_calls_are_allowed_for_the_arguments_it_uses() {
     ));
     assert_eq!(syscall(libc::SYS_prlimit64, &[0, stack, 1, 0]), SIGSYS);
     assert_eq!(syscall(libc::SYS_prlimit64, &[1, stack, 0, 0]), SIGSYS);
+    // `getpriority` and `setpriority`: a thread's own nice value, not
+    // another's (its browser's), nor its process group's.
+    let (thread, group) = (i64::from(libc::PRIO_PROCESS), i64::from(libc::PRIO_PGRP));
+    for call in [libc::SYS_getpriority, libc::SYS_setpriority] {
+        assert!(
+            matches!(syscall(call, &[thread, 0, 19]), Outcome::Ok(_)),
+            "{call}"
+        );
+        assert_eq!(syscall(call, &[thread, 1, 19]), SIGSYS, "{call}");
+        assert_eq!(syscall(call, &[group, 0, 19]), SIGSYS, "{call}");
+    }
+    // `arch_prctl`: no register is set. What V8 asks with it as it makes
+    // an isolate, it asks in every renderer that shows a page here; the
+    // probe can't tell the answer of a kernel without address masking
+    // (`EINVAL`) from an attempt it doesn't know.
+    #[cfg(target_arch = "x86_64")]
+    {
+        let set_fs = 0x1002;
+        assert_eq!(syscall(libc::SYS_arch_prctl, &[set_fs, 0]), SIGSYS);
+    }
 }
 
 /// A page's `crypto.subtle` generates a key in a renderer process's

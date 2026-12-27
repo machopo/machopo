@@ -110,13 +110,6 @@ def cmd_v8(args: argparse.Namespace) -> int:
     env = {**os.environ, "V8_FROM_SOURCE": "1", "CARGO_TARGET_DIR": str(V8_BUILD)}
     if not (env.get("SCCACHE") or env.get("CCACHE") or shutil.which("sccache") or shutil.which("ccache")):
         print(f"No sccache or ccache: if {V8_BUILD} is removed, V8 is built again from scratch (`brew install sccache`)")
-    if "LIBCLANG_PATH" not in env and sys.platform == "darwin":
-        # bindgen needs libclang 21.1+; Chromium doesn't ship it for macOS.
-        prefix = subprocess.run(["brew", "--prefix", "llvm"], capture_output=True, text=True)
-        if prefix.returncode != 0:
-            print("libclang 21.1+ is needed: `brew install llvm`, or set LIBCLANG_PATH")
-            return 1
-        env["LIBCLANG_PATH"] = prefix.stdout.strip() + "/lib"
     target = next(
         l.split(": ", 1)[1]
         for l in subprocess.run(["rustc", "-vV"], capture_output=True, text=True).stdout.splitlines()

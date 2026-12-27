@@ -65,23 +65,24 @@ fn check(v8_crate: &Path) {
     expect(
         "v8/include/v8-traced-handle.h",
         &[
-            "void SetSlotThreadSafe(internal::Address* new_val) { reinterpret_cast<std::atomic<internal::Address*>*>(&slot())->store( new_val, std::memory_order_relaxed); }",
+            "void SetSlotThreadSafe(internal::Address* new_val, std::memory_order order = std::memory_order_relaxed) { reinterpret_cast<std::atomic<internal::Address*>*>(&slot())->store(new_val, order); }",
             "const internal::Address* GetSlotThreadSafe() const { return reinterpret_cast<const std::atomic<internal::Address*>*>(&slot()) ->load(std::memory_order_relaxed); }",
             // `Reset(isolate, local)` is an assigning store: it marks the
             // value if marking is running.
-            "this->SetSlotThreadSafe(this->NewFromNonEmptyValue( isolate, *other, &this->slot(), internal::TracedReferenceStoreMode::kAssigningStore, internal::TracedReferenceHandling::kDefault));",
+            "this->SetSlotThreadSafe( this->NewFromNonEmptyValue( isolate, *other, &this->slot(), internal::TracedReferenceStoreMode::kAssigningStore, internal::TracedReferenceHandling::kDefault), std::memory_order_release);",
         ],
     );
-    // `v8::Object::wrap` tags: the embedder's start at 1 and V8's own (for
-    // the objects V8 itself wraps) at 0x6000. This crate's tags (the elise
-    // heap's objects', `check_wrap_tags`'s probe) stay between, so with tag
-    // checks (`check_wrap_tags` in `src/script_state.rs`) nothing V8 wraps
-    // unwraps as a DOM object.
+    // `v8::Object::wrap` tags: the embedder's are 1 to 0x6eff, below V8's own
+    // (for the objects V8 itself wraps). This crate's tags (the elise heap's
+    // objects', `check_wrap_tags`'s probe) are among them, so with tag checks
+    // (`check_wrap_tags` in `src/script_state.rs`) nothing V8 wraps unwraps as
+    // a DOM object.
     expect(
         "v8/include/v8-sandbox.h",
         &[
-            "kFirstObjectWrappableTag = 1,",
-            "kFirstV8InternalTag = 0x6000,",
+            "kFirstObjectWrappableTag = 1, kFirstEmbedderWrappableTag = kFirstObjectWrappableTag,",
+            "kLastEmbedderWrappableTag = 0x6eff,",
+            "kFirstV8InternalWrappableTag = 0x6f00,",
         ],
     );
     // How V8 makes `TracedSlot` safe to trace concurrently, and to destroy
@@ -91,7 +92,7 @@ fn check(v8_crate: &Path) {
         &[
             "reinterpret_cast<std::atomic<Address>*>(&object_)->store( object.ptr(), std::memory_order_release);",
             "const bool needs_black_allocation = is_marking_ && store_mode != TracedReferenceStoreMode::kInitializingStore;",
-            "if (needs_black_allocation) { WriteBarrier::MarkingFromTracedHandle(object); }",
+            "if (needs_black_allocation) { WriteBarrier::MarkingFromTracedHandle(isolate_, object); }",
         ],
     );
     expect(

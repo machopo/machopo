@@ -42,8 +42,8 @@ SUMMARY_FILE = Path(__file__).resolve().parent / "summary.mjs"
 SUMMARY = "/__machopo__/summary.mjs"
 
 
-# Chrome for Testing of the V8 milestone machopo links (V8 15.2: Chrome 152).
-CHROME_VERSION = "152.0.7977.82"
+# Chrome for Testing of the V8 milestone machopo links (V8 16.0: Chrome 160).
+CHROME_VERSION = "160.0.8195.19"
 
 
 CHROME_DIR = ROOT / "target" / "chrome-for-testing" / CHROME_VERSION

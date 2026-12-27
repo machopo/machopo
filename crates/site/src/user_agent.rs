@@ -35,9 +35,9 @@ pub const PRODUCT_BRAND: &str = "Machopo";
 pub const PRODUCT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The Chrome milestone of the V8 machopo links: V8 `M.m` ships in Chrome
-/// `M m`, which is the `v8` crate's major version. A unit test holds this
-/// constant to the workspace `Cargo.toml`'s `v8` dependency.
-pub const CHROME_MAJOR: u32 = 152;
+/// `M m`. A test of `dom_js`'s holds this constant to the version V8 says it
+/// is.
+pub const CHROME_MAJOR: u32 = 160;
 
 /// Default language preference list shared by `navigator.language`,
 /// `navigator.languages`, and HTTP `Accept-Language`.
@@ -553,17 +553,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn user_agent_matches_v8_milestone_in_workspace_manifest() {
-        let manifest = include_str!("../../../Cargo.toml");
-        let v8 = manifest
-            .lines()
-            .find_map(|line| line.strip_prefix("v8 = { version = \"="))
-            .expect("the workspace depends on v8 at one version");
-        assert_eq!(
-            v8.split('.').next(),
-            Some(CHROME_MAJOR.to_string().as_str())
-        );
-
+    fn user_agent_names_machopo_and_the_chrome_of_its_v8() {
         let agent = user_agent();
         assert!(agent.starts_with("Mozilla/5.0 ("), "{agent}");
         assert!(
@@ -599,6 +589,13 @@ mod tests {
         let full = generate_brand_version_list(152, "Google Chrome", "152.0.0.0", true);
         assert_eq!(full[1].version, "24.0.0.0");
 
+        // Chrome for Testing 160's `navigator.userAgentData` has this one.
+        let grease = &generate_brand_version_list(160, "Google Chrome", "160", false)[2];
+        assert_eq!(
+            (grease.brand.as_str(), grease.version.as_str()),
+            ("Not)A;Brand", "99")
+        );
+
         // All 6 permutations & 11 char slots remain distinct, non-empty, and < 32 chars.
         for seed in 0..66_u32 {
             let entries = generate_brand_version_list(seed, "Google Chrome", "152", false);
@@ -611,7 +608,14 @@ mod tests {
 
     #[test]
     fn format_all_eleven_client_hint_headers() {
-        let meta = UserAgentMetadata::default_for_platform();
+        // A given version's: the brands' order and the made-up one among them
+        // go by the version.
+        let meta = UserAgentMetadata {
+            brands: generate_brand_version_list(152, PRODUCT_BRAND, "152", false),
+            full_version_list: generate_brand_version_list(152, PRODUCT_BRAND, "152.0.0.0", true),
+            full_version: "152.0.0.0".to_owned(),
+            ..UserAgentMetadata::default_for_platform()
+        };
         assert_eq!(
             meta.format_header(ClientHint::Ua),
             "\"Chromium\";v=\"152\", \"Not?A_Brand\";v=\"24\", \"Machopo\";v=\"152\""

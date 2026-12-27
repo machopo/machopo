@@ -442,8 +442,8 @@ extern "C" fn promise_reject_callback(message: v8::PromiseRejectMessage) {
 
 /// The `v8::Object::wrap` tag `check_wrap_tags` wraps with; it unwraps
 /// with the next one as well. Both are embedder tags, below V8's own
-/// (`kFirstV8InternalTag`, 0x6000); the probe never reaches JS, so they may
-/// equal tags the DOM uses.
+/// (`kFirstV8InternalWrappableTag`, 0x6f00); the probe never reaches JS, so
+/// they may equal tags the DOM uses.
 const CHECK_TAG: u16 = 0x5ffe;
 
 /// The cppgc object `check_wrap_tags` wraps.
