@@ -859,14 +859,15 @@ def cmd_scenarios(args: argparse.Namespace) -> int:
 
     Viz is a GPU process of its own (machopo's, started again), with
     `--in-process-gpu` threads of the browser's: of the test's own process
-    without `--window`. What the window itself shows on Windows is checked
+    without `--window`, which the browser is in there, its renderers processes
+    all the same. What the window itself shows on Windows is checked
     both ways, and as machopo has it by default, unless one is said."""
     if gpu_process_with_single_process(args):
         return 2
     env = gpu_process_env(args.gpu_process, not args.single_process)
     if not args.window:
         if args.single_process:
-            print("--single-process is for --window: without it the scenarios run in the test's own process")
+            print("--single-process is for --window: without it each tab's renderer is always a process of its own")
             return 1
         return run_slow_test("scenarios", args.filter, env)
     # The display stays on while this runs (macOS): once it sleeps, the

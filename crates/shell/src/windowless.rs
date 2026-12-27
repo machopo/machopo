@@ -8,7 +8,7 @@
 //! drawing without waiting for the main thread. So time is real, and checks
 //! wait for what they expect.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use base::numerics::clamp_round;
 use browser::{ContentsEvent, ContentsEventCallback};
@@ -40,16 +40,20 @@ pub struct Options {
     /// back to threads of this process, if it may, once none can run);
     /// `None`: threads of this process.
     pub gpu_process: Option<crate::GpuProcess>,
+    /// Each tab's renderer is a process of its own, this executable (machopo's)
+    /// started as one; `None`: threads of this process.
+    pub renderer_process: Option<PathBuf>,
 }
 
 impl Default for Options {
-    /// 800×600 at 1x, as WPT's window, Viz in this process.
+    /// 800×600 at 1x, as WPT's window, Viz and the renderers in this process.
     fn default() -> Self {
         Self {
             width: 800.0,
             height: 600.0,
             scale: 1.0,
             gpu_process: None,
+            renderer_process: None,
         }
     }
 }
@@ -144,10 +148,16 @@ fn fall_back() -> browser::GpuFallBack {
     })
 }
 
-/// The browser window a scenario's `window` settings ask for: the test
-/// fonts, automated.
-fn browser_options(window: &scenario::WindowSettings) -> browser_window::Options {
+/// The browser window a scenario's `window` settings ask for, its renderers
+/// `renderer_process` started as processes ([`Options::renderer_process`]): the
+/// test fonts, automated.
+fn browser_options(
+    window: &scenario::WindowSettings,
+    renderer_process: Option<PathBuf>,
+) -> browser_window::Options {
     browser_window::Options {
+        process_per_tab: renderer_process.is_some(),
+        renderer_executable: renderer_process,
         test_fonts: true,
         automation: true,
         caret_blink_interval: window.caret_blink,
@@ -172,11 +182,12 @@ pub fn run(scenario: &Scenario, context: &Context, options: &Options) -> Result<
         height: window.size.map_or(options.height, |(_, height)| height),
         scale: window.scale.unwrap_or(options.scale),
         gpu_process: options.gpu_process.clone(),
+        renderer_process: options.renderer_process.clone(),
     };
     let size = physical(options.width, options.height, options.scale);
     let (host_tx, host_rx) = unbounded();
     let (mut browser, ui_frame_sink) = start(
-        browser_options(&window),
+        browser_options(&window, options.renderer_process),
         size,
         options.scale,
         options.gpu_process,
@@ -481,7 +492,7 @@ mod tests {
             caret_blink: Some(Duration::from_millis(500)),
             ..Default::default()
         };
-        let browser = browser_options(&window);
+        let browser = browser_options(&window, None);
         assert!(browser.test_fonts && browser.automation);
         assert_eq!(
             browser.caret_blink_interval,

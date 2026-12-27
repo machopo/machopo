@@ -285,6 +285,33 @@ fn viz_in_a_gpu_process_draws_the_window() {
     window.shutdown();
 }
 
+/// Renderers that are processes of their own, machopo started as them, as the runs of
+/// the scenarios have: they reach the GPU process by themselves, so every system's
+/// decoders are there for what a page plays.
+#[test]
+fn renderer_processes_have_the_gpu_processs_decoders() {
+    let asks = "<!DOCTYPE html><p id=out></p><script>\
+        out.textContent = document.createElement('video')\
+            .canPlayType('video/mp4; codecs=\"avc1.42c00a, mp4a.40.2\"');</script>";
+    let temp = pages("renderer-process", &[("asks.html", asks)]);
+    let dir = temp.path();
+    let shell::GpuProcess { executable, .. } = machopo(false);
+    let processes = Options {
+        renderer_process: Some(executable),
+        ..options()
+    };
+    let scenario = "navigate asks.html\nwait-loaded\nwait-text #out \"probably\"";
+    run_with_options(dir, scenario, false, &processes).unwrap();
+
+    // The run starts what it is told: there is none at this path.
+    let missing = Options {
+        renderer_process: Some(dir.join("no machopo")),
+        ..options()
+    };
+    let scenario = "timeout 1\nnavigate asks.html\nwait-loaded";
+    assert!(run_with_options(dir, scenario, false, &missing).is_err());
+}
+
 /// A GPU process by default that has gone too often lately falls back to
 /// Viz threads of the browser's: the window has no GPU process from then
 /// on, and its page is drawn as before, by the same renderer process,

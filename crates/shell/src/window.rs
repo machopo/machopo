@@ -740,6 +740,7 @@ impl App {
                 num_style_threads: self.num_style_threads,
                 num_image_decode_threads: self.num_image_decode_threads,
                 process_per_tab: self.process_per_tab,
+                renderer_executable: None,
                 wait_for_all_pipeline_stages_before_draw: false,
                 caret_blink_interval,
                 hide_scrollbars: false,
