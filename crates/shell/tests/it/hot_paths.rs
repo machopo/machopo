@@ -309,11 +309,13 @@ fn between_marks(body: &str) -> String {
 }
 
 /// [`between_marks`], after `setup` (which may `await`, and declare what
-/// `body` uses).
+/// `body` uses). Quiet before the mark too: it may be put up to 0.2 ms
+/// earlier than it was made, and what `setup` last heard isn't counted.
 fn between_marks_after(setup: &str, body: &str) -> String {
     format!(
         "return new Promise(async resolve => {{
             {setup};
+            await new Promise(quiet => setTimeout(quiet, 5));
             performance.mark('before');
             setTimeout(async () => {{
                 {body};
