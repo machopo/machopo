@@ -94,7 +94,7 @@ RFC 0271 的下載檔可以直接用這一種，不用另外做一個開關。
 ### 分階段
 
 1. **macOS**：AAC 換成 AudioToolbox（新的 crate `media_platform`），小影片也交給 VideoToolbox，硬體不行時用它的軟體解碼器，`canPlayType()` 照有沒有解碼器回答；macOS 的 machopo 不再用 FFmpeg 的 H.264。
-2. **Windows**：AAC 和用 CPU 解的 H.264 換成 Media Foundation，都在 renderer；用顯示卡解的 H.264 換成 Media Foundation 配 D3D12（「已決定的事項」第 11 條），在 GPU process。分三小段：2a AAC，2b 用 CPU 解的 H.264，2c 用顯示卡解的。
+2. **Windows**：AAC 和用 CPU 解的 H.264 換成 Media Foundation，都在 renderer；用顯示卡解的 H.264 換成 Media Foundation 配 D3D11（「已決定的事項」第 11 條），在 GPU process。分三小段：2a AAC，2b 用 CPU 解的 H.264，2c 用顯示卡解的。
 3. **Linux**：AAC 換成 Symphonia，H.264 照「待決定」第 1 條的結果。
 4. **收尾**：`grempreg` 一次拿掉三個平台的 H.264 和 AAC，發新的 release；舊的 release 怎麼處理；RFC 0271 接著做。
 
@@ -114,7 +114,7 @@ RFC 0271 的下載檔可以直接用這一種，不用另外做一個開關。
 ## 理由和其他做法
 
 - **下載檔不帶、自己編的帶**（RFC 0271 原本的做法）：最省事，但是下載的播不了 X 和大部分的 MP4，`grempreg` 還是公開放著。
-- **Windows 用顯示卡解的 H.264 照舊由 FFmpeg 解析**：沒有選，改用 Media Foundation 配 D3D12（「已決定的事項」第 11 條）。RFC 0265 沒有選它（第 2 條）：它最後用的是同一張顯示卡，Chromium 在 2023 年整個換掉它。那時沒有考慮專利。
+- **Windows 用顯示卡解的 H.264 照舊由 FFmpeg 解析**：沒有選，改用 Media Foundation 配 D3D11（「已決定的事項」第 11 條）。RFC 0265 沒有選它（第 2 條）：它最後用的是同一張顯示卡，Chromium 在 2023 年整個換掉它。那時沒有考慮專利。
 - **用 Rust 解析 H.264**：最安全，也不用留 FFmpeg 的 H.264。Chromium 的約 3,900 行；`cros-codecs` 有現成的，但是 2025-03 之後幾乎沒有改動。之後想收緊時可以只換這一塊。
 - **Linux 用 OpenH264**：Cisco 編好的那一份有明文的授權，但是只保證 Baseline，而 X 用的是 Main 和 High；要在執行時從 Cisco 下載。
 - **Linux 借用使用者裝的 FFmpeg**（Firefox 的做法）：還沒決定（「待決定」第 1 條）。H.264、HE-AAC 和 5.1 都有。但是每一版的結構都不一樣，Firefox 從 53 版起每一版各編一份，Ladybird 顧四版；sandbox 要多放行；沒裝的還是播不了。
@@ -192,14 +192,20 @@ RFC 0258 當時不選「只用系統的硬體解碼，不要軟體」，理由�
    - 不選 GPU process（macOS 的做法）：要多一組不用顯示卡的解碼器和訊息，看得到所有分頁畫面的 process 要多解析一種資料，它沒了就要等。macOS 放在那裡，是因為 VideoToolbox 的硬體和軟體是同一套呼叫，畫面也是同一種。
    - 不選不要軟體解碼：虛擬機、遠端桌面、顯示卡出過錯的電腦上，X 和大部分的 MP4 會播不了。
 
-11. **Windows 上用顯示卡解的 H.264，用 Media Foundation 配 D3D12**（2026-12-27；Ladybird 的做法）：
-   - 為什麼：解析也交給系統，不用自己帶 H.264 的解析，專利的疑慮就沒有了；用的是 Viz 的 device，畫面不用多複製一次，後面的路和現在的一樣。
-   - 試過：像素和 CPU 解的相同，4K 也沒事（`details.md` 的「Media Foundation 的 H.264，用顯示卡」）。少了保護時讓影片引擎當掉過兩次，整台電腦要重新開機，所以三個都不能漏：開低延遲、同時在解的不到 2 張、換大小和跳轉之前先收完。
-   - 開始做之前，先試弄壞的封包和好幾個同時，兩樣都可能再當掉，要先問過。不行的話再重新決定。NVIDIA 和 Intel 的顯示卡，正式發布前各試一次。
-   - 代價：用這種的瀏覽器只有 Ladybird，沒有別人先碰過各家驅動的問題。
-   - 不選 Media Foundation 配 D3D11（Firefox）：用的人多，但是每張要多複製一次才到得了 D3D12；換大小也沒試過。
+11. **Windows 上用顯示卡解的 H.264，用 Media Foundation 配 D3D11**（2026-12-27；Firefox 的做法）：Viz 照舊是 D3D12，解碼器另外開一個 D3D11 的 device，每張在顯示卡上複製到兩邊都打得開的 texture，Viz 畫那一份。
+   - 為什麼：解析也交給系統，不用自己帶 H.264 的解析，專利的疑慮就沒有了。Firefox 用了很多年，Chromium 解像素也是走 D3D11，各家的驅動在這條路上都有人先碰過。
+   - 試過：完整的影片和 CPU 解的相同，到 4K、換大小約 550 次、最多 8 個同時；弄壞的封包約 3,650 個，影片引擎沒有當掉（`details.md` 的「Media Foundation 的 H.264，用顯示卡，D3D11」）。
+   - 保護照舊三個都要：開低延遲、同時在解的不到 2 張、換大小和跳轉之前先收完。換大小時換一個新的解碼器，和 Firefox 一樣。
+   - 代價：多一個 device（開起來的中位數是 63 ms，約 30 MiB），每張多複製一次。1080p、每秒 60 張共用掉一個核心的 5%，只用 CPU 要 41%。
+   - 還不知道的：只試過一張 AMD，弄壞的影片也只試了幾分鐘。NVIDIA 和 Intel 的顯示卡，正式發布前各試一次。
+   - 不選 Media Foundation 配 D3D12（Ladybird；同一天先選了它）：用的是 Viz 的 device，不用複製，也不用多開一個。改掉的理由：三個保護都在，解弄壞的封包時還是讓影片引擎當掉，整台電腦要重新開機；網頁可以自己給這種封包。同樣的組合，D3D11 沒有事。
    - 不選 FFmpeg 只留解析（現在的做法）：已經做好，換大小也試過，但是專利的疑慮還在。Chromium 也自己解析，但是它有授權。
    - 不選不用顯示卡：1080p、每秒 60 張要用掉一個核心的四成。
+
+12. **第 11 條怎麼接進來**（2026-12-27，2c 開始時確認的三件事）：
+   - **D3D11 的 device 在 Viz 的建好之後接著建，每次啟動都建**。進了 sandbox 就建不出來，所以不管之後有沒有影片都要付：每次啟動慢約 42 ms（這次的原型中位數 63 ms），主記憶體多約 30 MiB。這樣最簡單，約 200 次啟動都沒出過錯。不選另一條 thread 同時建：等 Viz 挑好顯示卡才開始，啟動只慢約 28 ms，但是只有 4 條硬體執行緒時幾乎一樣慢（43 ms），兩個同時建偶爾會讓 Viz 找不到顯示卡，`sunaba` 也要多發一版。之後 WebGL 在 Windows 上也要一個 D3D11 的 device，那時再看能不能共用。
+   - **同時最多 8 個**（在解的 VP9 也算在內），再多的由 renderer 用 CPU 解，照樣播得了。D3D11 的原型最多就試到 8 個，Firefox 的上限也是 8。不選 32 個（VP9 的上限）：沒有試過 8 個以上，要先在顯示卡上多試一輪，那可能又要重新開機。
+   - **呼叫 Media Foundation 和 D3D11 的 `unsafe` 放在 `media_platform`**：2a、2b 的程式已經在這裡，載入 DLL、送封包、收畫面都共用。給它 Viz 的 device，拿回 D3D12 的 texture，和 FFmpeg 的解碼器同一種介面。代價是這個 crate 不再只有用 CPU 解的，`soundness.md` 多一段。不選 `viz_platform`（和 macOS 的 VideoToolbox 放在一起）：呼叫 Media Foundation 的部分要再寫一份，或讓它依賴 `media_platform`。
 
 ## 待決定
 

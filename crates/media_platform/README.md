@@ -1,6 +1,6 @@
 # media_platform
 
-系統自己的、在 CPU 上解的解碼器，包成 safe 的 API：AAC（Chromium 的 `media::AudioToolboxAudioDecoder` 在 macOS 上、`media::MediaFoundationAudioDecoder` 在 Windows 上做的事），Windows 的還有 H.264。它只解碼：壓縮的封包進來，聲音或畫面出去；不認得檔案格式、網頁和播放流程，只依賴系統的介面的綁定（`sanity.py deps` 檢查）。
+系統自己的解碼器，包成 safe 的 API：AAC（Chromium 的 `media::AudioToolboxAudioDecoder` 在 macOS 上、`media::MediaFoundationAudioDecoder` 在 Windows 上做的事），Windows 的還有 H.264，用 CPU 解的和用顯示卡解的。它只解碼：壓縮的封包進來，聲音或畫面出去；不認得檔案格式、網頁和播放流程，只依賴系統的介面的綁定（`sanity.py deps` 檢查）。
 
 目前有 macOS 和 Windows 的，在其他平台上這個 crate 是空的。macOS 的 H.264 不在這裡：系統的解碼器在 GPU process 裡用（`viz` 的 `video_toolbox_video_decoder`）。
 
@@ -48,6 +48,19 @@ decoder.finish()?;                         // 沒有下一包了：接著 `recei
 decoder.reset();                           // 接下來的封包是別的地方的，要再帶一次 SPS 和 PPS
 ```
 
+用顯示卡解的 H.264（Windows）：
+
+```rust
+let device = Arc::new(D3d11Device::open(&d3d12)?);     // 進 sandbox 之前，在畫畫面的 device 旁邊開一個
+let mut decoder = D3d11H264Decoder::new(&device, &d3d12, (640, 368), 4096 * 2304)?;
+decoder.send(&packet, 7)?;                 // 和上面一樣；會先等前面的都解完
+while let Some(picture) = decoder.receive()? {
+    let picture = picture.wait()?;         // 等顯示卡做完。不等也可以先放著，或丟掉
+    picture.texture();                     // D3D12 的 NV12，畫面在左上角。`picture` 還在就不會被蓋掉
+}
+decoder.finish()?;
+```
+
 ## AAC
 
 兩邊都是這樣的：
@@ -73,7 +86,7 @@ decoder.reset();                           // 接下來的封包是別的地方�
 - **壞掉的封包有兩種**：它自己補一段，或是什麼都不出來。後一種可能從此都沒有聲音（雙聲道的 HE-AAC 裡混進一個聲道的），所以只要送了一包、前一包的聲音沒出來，就叫它吐出前一包的，從這一包重新開始。重新開始之後，HE-AAC 的上半部要等檔案再說一次怎麼還原，在那之前比較悶。
 - **檔案的取樣率不是標準的那 12 個時**，照標準（ISO/IEC 14496-3 的表 4.82）換成最近的那一個給它，它不收別的；聲音一樣，只是播的速度由用的人照檔案說的。
 
-## H.264（Windows）
+## H.264，用 CPU（Windows）
 
 Media Foundation 的軟體解碼器。解出來的和 FFmpeg 逐 byte 相同（規格規定的），除了下面說的矮的。用的人（`media` 的 `platform_video_decoder`）要知道的：
 
@@ -87,6 +100,17 @@ Media Foundation 的軟體解碼器。解出來的和 FFmpeg 逐 byte 相同（�
 - **畫面用的記憶體會重複用**：`VideoFrame` 丟掉之後，那一塊給同樣大小的下一張。1080p 比每張都要新的快一成，4K 快兩成。
 - **10 bit、4:2:2、4:4:4 沒有**（`InvalidData`），沒有顏色的可以。
 
+## H.264，用顯示卡（Windows）
+
+同一個 Media Foundation 的解碼器，給它一個 D3D11 的 device 它就用顯示卡解，解析也是它做（Firefox 的做法）。上面說的多半一樣，不一樣的：
+
+- **它解進自己的 texture，別的 device 用不了**，所以每一張由顯示卡複製一次，到 D3D11 和 D3D12 都打得開的 texture。
+- **`D3d11Device::open` 要在進 sandbox 之前叫**：之後建不了 device，而且沒有先叫過 `MFStartup` 的話，解碼器會一直等不到畫面。整個 process 開一個，每個解碼器共用，中位數約 60 ms。
+- **一個解碼器只解一種大小、一組參數**：換了就 `finish`、`receive` 到沒有、丟掉，再建一個。
+- **前一張沒做完不給下一包，丟掉之前也先等完**：驅動一次收到太多，或還在解時 texture 就沒了，可能讓整台電腦的影片引擎停住，要重新開機。這兩件事由這個 crate 守，用的人不用管；**同時有幾個解碼器由用的人管**，試過的最多是 8 個。
+- **顯示卡不解的是錯誤**，不會悄悄換成 CPU：建不起來，或第一次 `receive` 時說。
+- **device 壞了是錯誤，之後都是**（`is_lost`），等的也不會卡住。device 還在、顯示卡卻一直不做完時會一直等，由用的人發現（`viz` 看每個呼叫花了多久）。
+
 ## 怎麼找到解碼器（macOS）
 
 一般的程式用 `AudioConverter`。它要向別的 process 問系統和使用者裝了哪些解碼器，renderer 的 sandbox 不准；進去之前先問，問到的連線會一直留著，進去之後照樣有人回答，sandbox 就多了一個洞。所以這裡直接載入系統放解碼器的那個檔案（`AudioCodecs.component`），用 `AudioCodec.h` 公開的介面叫它，誰都不問：
@@ -98,7 +122,7 @@ Media Foundation 的軟體解碼器。解出來的和 FFmpeg 逐 byte 相同（�
 
 ## 怎麼找到解碼器（Windows）
 
-一般的程式用 COM 找：它要讀登錄檔，還要先叫 `MFStartup`，那會讓 process 一直留著使用者登錄機碼的 handle。renderer 進了 sandbox 之後兩樣都做不到，也不該留著。所以這裡直接載入放解碼器的檔案（AAC 是 `MSAudDecMFT.dll`，H.264 是 `msmpeg2vdec.dll`），向它的 `DllGetClassObject` 要（介面都是公開的，解出來的和一般的找法一樣）：
+一般的程式用 COM 找：它要讀登錄檔，還要先叫 `MFStartup`，那會讓 process 一直留著使用者登錄機碼的 handle。renderer 進了 sandbox 之後兩樣都做不到，也不該留著（只有用顯示卡解的要 `MFStartup`，那在 GPU process 裡）。所以這裡直接載入放解碼器的檔案（AAC 是 `MSAudDecMFT.dll`，H.264 是 `msmpeg2vdec.dll`），向它的 `DllGetClassObject` 要（介面都是公開的，解出來的和一般的找法一樣）：
 
 - 載入要讀檔案，只能在進 sandbox 之前（`load`，約 4 ms）；之後建解碼器、解碼都不用別的東西。
 - 函式都在執行時才查，不連結 `mfplat.dll`：有的 Windows 沒有它（N 版），而且它會帶進 `user32.dll`，renderer 的 sandbox 不給，連結了每一個 renderer 都會起不來。
@@ -116,5 +140,6 @@ Media Foundation 的軟體解碼器。解出來的和 FFmpeg 逐 byte 相同（�
 - `h264.rs`（Windows）：和 FFmpeg 解出來的比（用 `media_ffmpeg` 的樣本和它的 `expected.txt`），數字跟著對的畫面回來，中途換大小、重設、畫面留著、記憶體重複用，太小、太大、別種的，改壞的封包。
 - `src/sbr.rs` 的單元測試（macOS）：從封包找出上半部，用假的解碼器。
 - `src/macos/decoder.rs`、`src/windows/aac_decoder.rs`、`src/windows/h264_decoder.rs` 的單元測試：解碼器只寫它該寫的那麼多，`soundness.md` 靠這件事。
+- `src/windows/d3d11/tests.rs`：複製到兩個 device 共用的 texture、等顯示卡、texture 重複用，和不收的，用 CPU 的 device（WARP），不碰顯示卡。真的用顯示卡解的在 `viz` 的 `by_the_gpu.rs`，手動跑（`docs/testing.md`）。
 
 在 renderer 的 sandbox 裡解：`cargo test -p shell --test it decoded_`。

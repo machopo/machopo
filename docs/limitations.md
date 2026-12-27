@@ -284,6 +284,8 @@
   - 在那張內顯上，4K 60 fps 的 H.264 偶爾掉幾張，一半是因為連著幾張都解得慢，先解好的 4 張不夠用（Chrome 不夠用時會加到 8 張）。試過三部，掉得最多的一部在視窗裡多半掉 0.1%，最多 0.6%；同一台的 Chrome 最多 0.2%。
 - 硬體解的 VP9 不是在 key frame 換大小的（少見），從那裡起也由 CPU 解；Chrome 照樣用硬體，但是到下一個 key frame 之前不顯示。
   - Windows 的只在一張 AMD 的顯示卡（RX 7900 XTX）上解過，NVIDIA 和 Intel 的沒有試過；解錯了、驅動卻不說的，看不出來。
+  - Windows 上顯示卡已經同時在解 8 部影片時（所有分頁合起來，VP9 也算），再來的 H.264 由 CPU 解；VP9 是 32 部。停著或看不到 10 秒的不算。
+  - Windows 上 GPU process 每次啟動都多花約 40 到 60 ms、30 MiB 開解 H.264 的 device，不管之後有沒有影片：進了 sandbox 就開不了。`--disable-accelerated-video-decode` 時不開。
   - macOS 的只在一台 M4 上解過，Intel 的 Mac、有兩張顯示卡的 Mac 沒有試過。H.264 的順序照檔案寫的時間，不照影片自己寫的順序（FFmpeg 和 Chrome 照後者）：兩個不一致時會前後顛倒或少幾張，例如把有 B-frame 的 `.h264` 直接裝進 MP4、沒有算時間的。系統負責解碼的 process 突然沒了時，畫面停約 9 秒才換下一個，之後照常。
   - macOS 上硬體不解的 H.264 由系統自己的軟體解碼器解，也在 GPU process 裡，machopo 沒有別的。所以：
     - 沒有 GPU process 就播不了 H.264：`--single-process`、`--in-process-gpu`，和它 5 分鐘內當掉 3 次、改在 Browser 的 process 裡畫之後（重開 machopo 才恢復）。`canPlayType()` 這時回答空字串。

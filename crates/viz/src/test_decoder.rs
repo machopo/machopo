@@ -264,7 +264,7 @@ impl PictureDecoderFactory for Opens {
         true
     }
 
-    fn open(&self, _: &wgpu::AdapterInfo) {
+    fn open(&self, _: &DecodingDevice) {
         (self.0)();
     }
 

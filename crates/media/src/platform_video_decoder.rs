@@ -5,13 +5,12 @@
 //! nothing at all of those that it can't do. So what a stream says of its pictures is read
 //! here, and each is known by a number.
 
-use std::collections::VecDeque;
 use std::thread::available_parallelism;
 use std::time::Duration;
 
 use gfx::{Rect, Size};
 use media_base::h264::{ParameterSets, Sps, UnitKind, length_bytes, to_annex_b, units};
-use media_base::{H264Error, H264Rules, H264Step, H264Stream};
+use media_base::{ComingPictures, H264Error, H264Rules, H264Step, H264Stream};
 use media_platform::H264Decoder;
 use protocol::viz::{MAX_TEXTURE_SIZE, MAX_VIDEO_PIXELS, is_video_size};
 
@@ -27,10 +26,6 @@ const LEAST_CODED: Size = Size::new(48, 32);
 
 /// The most: what can be drawn, and what is added to that for whole blocks.
 const MOST_PIXELS: u32 = MAX_VIDEO_PIXELS + 16 * 2 * MAX_TEXTURE_SIZE;
-
-/// How many pictures may be coming at once: the decoder holds back fewer, and there is none
-/// of a packet that was broken.
-const MOST_COMING: usize = 64;
 
 /// What the decoder takes.
 struct Rules;
@@ -63,7 +58,6 @@ impl H264Rules for Rules {
 
 /// What is known of a packet's picture before it comes.
 struct Coming {
-    number: i64,
     /// None if it isn't shown.
     time: Option<Duration>,
     sps: Sps,
@@ -75,10 +69,7 @@ pub(crate) struct PlatformVideoDecoder {
     stream: H264Stream<Rules>,
     /// None before the first packet: only then is it sure how large the pictures are.
     decoder: Option<H264Decoder>,
-    /// By their packets.
-    coming: VecDeque<Coming>,
-    /// The next packet's.
-    number: i64,
+    coming: ComingPictures<Coming>,
     /// One that came as a packet was sent.
     ready: Option<VideoFrame>,
 }
@@ -93,8 +84,7 @@ impl PlatformVideoDecoder {
             length_bytes: length_bytes(&config.extra_data),
             config: config.clone(),
             decoder: None,
-            coming: VecDeque::new(),
-            number: 0,
+            coming: ComingPictures::default(),
             ready: None,
         })
     }
@@ -105,13 +95,7 @@ impl PlatformVideoDecoder {
             return Ok(None);
         };
         while let Some(frame) = decoder.receive().map_err(of_decoder)? {
-            let number = frame.time();
-            // One that isn't known is of what was missing of a packet, or of the first of
-            // more broken ones than are kept: the system gives the next picture its time.
-            let Some(at) = self.coming.iter().position(|one| one.number == number) else {
-                continue;
-            };
-            let Some(Coming { time, sps, .. }) = self.coming.remove(at) else {
+            let Some(Coming { time, sps }) = self.coming.take(frame.time()) else {
                 continue;
             };
             if Size::new(frame.width(), frame.height()) != sps.coded_size {
@@ -201,20 +185,9 @@ impl VideoDecoder for PlatformVideoDecoder {
                 none.insert(made.map_err(of_decoder)?)
             }
         };
-        let number = self.number;
+        let time = packet.time;
+        let number = self.coming.push(Coming { time, sps });
         decoder.send(&stream, number).map_err(of_decoder)?;
-        #[expect(clippy::arithmetic_side_effects, reason = "a packet each, for 64 bits")]
-        {
-            self.number += 1;
-        }
-        if self.coming.len() == MOST_COMING {
-            self.coming.pop_front();
-        }
-        self.coming.push_back(Coming {
-            number,
-            time: packet.time,
-            sps,
-        });
         Ok(Sent::Taken)
     }
 
@@ -307,20 +280,17 @@ mod tests {
                 is_key: at == 0,
             };
             assert_eq!(decoder.send(&packet), Ok(Sent::Taken));
-            let picture = decoder.next_picture().unwrap().map(|frame| frame.time);
-            (picture, decoder.coming.len())
+            decoder.next_picture().unwrap().map(|frame| frame.time)
         };
         // A slice of a picture, of which nothing else is there.
         for at in 0..200 {
-            let (picture, coming) = send(at, &[0, 0, 0, 2, 0x65, 0x88]);
-            assert_eq!(picture, None);
-            assert!(coming <= MOST_COMING, "{coming}");
+            assert_eq!(send(at, &[0, 0, 0, 2, 0x65, 0x88]), None);
         }
         // The first picture after them has the time of the first of them, which nobody
         // knows any more. The others come as ever.
         let mut found = Vec::new();
         for (at, packet) in (200..).zip(&packets) {
-            found.extend(send(at, packet).0);
+            found.extend(send(at, packet));
         }
         decoder.finish();
         while let Some(frame) = decoder.next_picture().unwrap() {

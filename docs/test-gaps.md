@@ -161,6 +161,8 @@
 | FFmpeg 的解碼器的四個 fuzzer（`python3 scripts/test.py media_ffmpeg fuzz`） | 每天的 CI 只跑 20 分鐘，一種格式一個 process；帶檢查的 FFmpeg 沒有組合語言，組合語言裡的越界只在剛好當掉時看得到；同一個 struct 裡面的越界、讀到封包後面 64 個零裡面的，AddressSanitizer 看不到；data race 看不到 | 語料每天留下來接著用；找到的輸入全部再用平常的那一份跑一次；上游自己的 fuzz（OSS-Fuzz）也在找同樣的東西；renderer 的 sandbox 關住剩下的 | 有新的功能（交錯、多個 slice 這類）沒有走到時加一個用到它的樣本 |
 | `media_platform` 相信系統的 AAC 解碼器的部分裡，開失敗時自己放掉記憶體、可以換 thread（`crates/media_platform/soundness.md` 的 A2、A3） | 系統的程式沒有原始碼，也沒有 AddressSanitizer 和 ThreadSanitizer 的標記 | 開失敗時不再碰它，猜錯只是漏一塊記憶體；換 thread 的測試跑過 8 條 | 系統換大版本時照 `soundness.md` 的「換了系統版本時」重看 |
 | Windows 的 AAC 和 H.264 解碼器可以換 thread、不會寫到給它的空間以外（`crates/media_platform/soundness.md` 的 W3、W5） | 同上。空間裡面多寫了什麼看得到，外面看不到 | 給的空間至少是最多會用到的，解碼器也說得出空間多大；改壞的封包 AAC 和 H.264 都跑過約 5 萬次，沒有當掉 | 同上 |
+| Windows 上解 H.264 的 D3D11 device 自己壞了（`media_platform` 的 `d3d11.rs` 的 `check`、`wait_for`，`viz` 的 `D3dVideoDecoders::is_lost`） | D3D11 沒有 D3D12 的 `RemoveDevice`，測試弄不壞它；驅動真的出錯時整台電腦的影片引擎可能要重開機才會好 | 壞了之後不再給它東西有測試（`viz` 的 `a_driver_that_loses_its_own_device_is_given_nothing_more`，用假的）；問 device 的那一句和等的迴圈靠審查，device 還在時等得到有測試（`the_gpu_is_waited_for`） | 不處理 |
+| Windows 的 `D3d11H264Decoder` 呼叫解碼器的順序：低延遲、前一張做完才給下一包、丟掉之前先收完、換成 CPU 解時報錯（`receive_its_own`） | 要真的顯示卡；少了前三個多半也看不出來，只是比較容易讓驅動出錯，而試一次的代價是重開機。解碼器自己換成 CPU 解的情形，在試過的顯示卡上沒有發生過 | 審查：和 `viz` 的 `media_foundation_video_decoder` 一起看；解得對由手動的 `by_the_gpu.rs` 看，用 WARP 時看得到不解影片的 device 會報錯（`a_device_that_decodes_no_video_is_an_error`） | 不把這幾個弄壞來試；換到沒試過的顯示卡時手動跑 `by_the_gpu.rs` |
 | Windows 11 以外的版本，和 N 版上的 AAC 和 H.264 | 只有一台 Windows | 找不到解碼器時是播不了，不是當掉 | 有別的版本時跑 `cargo test -p media_platform`；N 版在虛擬機器裡試 |
 | macOS 26 以外的版本上有沒有同樣的 AAC 解碼器（`crates/media_platform/src/macos/library.rs` 的三個名字） | 只有一台 Mac，CI 沒有 macOS | 找不到時是播不了，不是當掉；在那個版本上跑 `cargo test -p media_platform` 就看得出來 | 有別的版本的 Mac 時跑一次 |
 | FFmpeg 有沒有我們還沒有的修正（每天的 CI 的 `ffmpeg-release`） | 只看出了的修正版：已經在 `release/9.1` 分支上、還沒出版的看不到，只在 `master` 上、還沒有拿進那個分支的也看不到（2026-12-24 看過一次，有 17 條在我們編進去的部分，幾條是越界和 use-after-free，都拿進 `machopo-v9.1-2` 了）；也不說那一版修的東西在不在我們編進去的部分；這個系列不再出修正版時沒有東西會說 | 失敗時印出兩版之間的 commit 的網址；新的系列每天都印在 log 裡 | 看到 FFmpeg 公布的漏洞碰到這四個解碼器、修正還沒出版時，照 fork 的 `README.machopo.md` 只拿那一個；fork 每次發 release 之前，看一遍 `master` 在那個系列之後改過這些檔案的 commit |
@@ -468,6 +470,7 @@
 - H.264 的裁切不先拿掉（`media` 的 `platform_video_decoder` 的 `is_uncropped`）：要 I420 時系統照樣給整張；拿掉是不想靠這個說明裡沒寫的。重新開始時不叫它忘掉（`reset`）、不清掉還沒來的（`coming`）：之前的畫面還是會來，但是號碼對不上，一樣丟掉。
 - 畫面有沒有寫滿，buffer 的大小和裡面有多少兩個都看（`VideoFrame::new`）：少看前一個也一樣，裡面的不會比 buffer 多。
 - 畫面用完沒有 `Unlock`：它的 buffer 是一般的記憶體，鎖著一樣能寫。別種 buffer 不是這樣。
+- 用顯示卡解的，texture 有幾個 mip、幾個 sample 不看（`d3d11.rs` 的 `copy_layer`）：解碼器只給一個的，防著別的驅動。
 
 **聲音的通道的 renderer 那一端說 Browser 可以附 handle（`protocol` 的 `audio.rs` 的 `config` 的 `peer_may_attach`）**
 

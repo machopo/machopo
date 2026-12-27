@@ -1,9 +1,12 @@
-//! A prototype: Media Foundation's H.264 with the GPU, through Direct3D 12, in the sandbox of machopo's GPU process. IT HAS HUNG THE
-//! GPU'S VIDEO ENGINE for the whole computer, until a restart, before it had `settle`: read `../../README.md` before running it.
-//! What the ones that hung it lacked is always done here: low latency, no packet given while as many pictures as `--decoding`
+//! A prototype: Media Foundation's H.264 with the GPU, in the sandbox of machopo's GPU process: `--api=12` through Viz's Direct3D 12
+//! device, as Ladybird, or `--api=11` through a Direct3D 11 one beside it, as Firefox. `--api=12` HAS HUNG THE GPU'S VIDEO ENGINE for
+//! the whole computer, until a restart: read `../../README.md` before running either.
+//! What the ones that hung it first lacked is always done here: low latency, no packet given while as many pictures as `--decoding`
 //! are still being decoded, and before a new size or a flush everything taken out and waited for (`settle`).
 #[path = "../clip.rs"]
 mod clip;
+#[path = "../eleven.rs"]
+mod eleven;
 #[path = "../many.rs"]
 mod many;
 #[allow(dead_code)]
@@ -14,6 +17,8 @@ mod mf;
 mod stats;
 
 use clip::{Clip, Packet};
+use eleven::{Copied, Eleven};
+use media_base::h264::Sps;
 use mf::Shape;
 use std::collections::VecDeque;
 use std::fs::File;
@@ -24,6 +29,7 @@ use std::time::{Duration, Instant};
 use sunaba::windows::{Command, InitialToken, Policy, probe};
 use windows::Win32::Foundation::{E_FAIL, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory6};
 use windows::Win32::Media::MediaFoundation::*;
@@ -49,9 +55,11 @@ fn doing(what: &'static str) { *DOING.lock().unwrap() = what; }
 /// How long anything is waited for: after 2 seconds the system gives an engine up.
 const PATIENCE: u32 = 4000;
 
-/// `<clip.pk> [options]`, in the sandbox unless `--no-sandbox`.
+/// `<clip.pk> --api=11|12 [options]`, in the sandbox unless `--no-sandbox`.
 fn main() {
     let mut arguments: Vec<String> = std::env::args().skip(1).collect();
+    // Neither is what you get by leaving it out: one of them has hung this computer's GPU.
+    assert!(arguments.iter().any(|a| a == "--api=11" || a == "--api=12"), "--api=11 or --api=12?");
     let handed = |value: &str| match value { "none" => None, value => Some(unsafe { File::from_raw_handle(std::ptr::with_exposed_provenance_mut(value.parse().unwrap())) }) };
     if arguments[0] == "inside" {
         let (clip, out) = (handed(&arguments[1]).unwrap(), handed(&arguments[2]));
@@ -66,7 +74,7 @@ fn main() {
     let out = arguments.iter().find_map(|a| a.strip_prefix("--out=")).map(|path| File::create(path).unwrap());
     let file = File::open(&arguments[0]).unwrap();
     if arguments.iter().any(|a| a == "--no-sandbox") { return run(&Options(arguments), &Clip::read(file), out, || ()); }
-    let mut policy = Policy::new(format!("machopo.mf12.{}", std::process::id()));
+    let mut policy = Policy::new(format!("machopo.mfgpu.{}", std::process::id()));
     policy.allow_win32k().hand_over_initial_token();
     let mut command = Command::new(std::env::current_exe().unwrap());
     command.env_clear();
@@ -82,30 +90,37 @@ fn main() {
     if !status.success() { println!("  ENDED: {status}"); std::process::exit(1); }
 }
 
-/// Viz's device in what matters here, and what reads a picture back to compare it.
-struct Gpu { device: ID3D12Device, queue: ID3D12CommandQueue, allocator: ID3D12CommandAllocator, list: ID3D12GraphicsCommandList, fence: ID3D12Fence, value: u64, event: HANDLE, back: Option<(ID3D12Resource, u64)> }
+/// Viz's device in what matters here, and what reads a picture back to compare it; and with `--api=11` the decoder's own.
+struct Gpu { eleven: Option<Eleven>, device: ID3D12Device, queue: ID3D12CommandQueue, allocator: ID3D12CommandAllocator, list: ID3D12GraphicsCommandList, fence: ID3D12Fence, value: u64, event: HANDLE, back: Option<(ID3D12Resource, u64)> }
 
 impl Gpu {
-    fn new() -> Result<Self> { unsafe {
+    fn new(has_11: bool) -> Result<Self> { unsafe {
         let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
         let adapter: IDXGIAdapter1 = factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)?;
         let name = adapter.GetDesc1()?.Description;
         println!("  on {}", String::from_utf16_lossy(&name[..name.iter().position(|c| *c == 0).unwrap_or(name.len())]));
         let mut device: Option<ID3D12Device> = None;
         D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)?;
-        Self::on(device.ok_or(E_FAIL)?)
+        let t = Instant::now();
+        let on_11 = if has_11 { Some(eleven::device(&adapter)?) } else { None };
+        if has_11 { print!("  Direct3D 11's {:.0} ms", ms(t)); }
+        Self::on(device.ok_or(E_FAIL)?, on_11)
     } }
 
     /// Another queue of `device`, for a thread of its own.
-    fn on(device: ID3D12Device) -> Result<Self> { unsafe {
+    fn on(device: ID3D12Device, on_11: Option<ID3D11Device>) -> Result<Self> { unsafe {
+        let eleven = on_11.map(|on_11| Eleven::on(on_11, device.clone())).transpose()?;
         let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })?;
         let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
         let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
         list.Close()?;
-        Ok(Self { fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?, event: CreateEventW(None, false, false, None)?, device, queue, allocator, list, value: 0, back: None })
+        Ok(Self { eleven, fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?, event: CreateEventW(None, false, false, None)?, device, queue, allocator, list, value: 0, back: None })
     } }
 
-    fn is_well(&self) -> Told<()> { unsafe { self.device.GetDeviceRemovedReason() }.map_err(step("THE DEVICE IS GONE")) }
+    fn is_well(&self) -> Told<()> { unsafe {
+        if let Some(eleven) = &self.eleven { eleven.device.GetDeviceRemovedReason().map_err(step("DIRECT3D 11'S DEVICE IS GONE"))?; }
+        self.device.GetDeviceRemovedReason().map_err(step("THE DEVICE IS GONE"))
+    } }
 
     /// Both planes, each row after the other.
     fn read(&mut self, texture: &ID3D12Resource, slice: u32) -> Result<(Vec<u8>, u32, u32)> { unsafe {
@@ -152,9 +167,29 @@ impl Gpu {
     } }
 }
 
-struct Taken { sample: IMFSample, shape: Shape, given: Instant, after: usize }
+/// What came out: the decoder's texture, and with Direct3D 11 our copy of it.
+struct Picture { sample: Option<IMFSample>, copied: Option<Copied>, pts: i64, is_corrupt: bool }
 
-struct Decoder { transform: IMFTransform, _manager: IMFDXGIDeviceManager, shape: Shape, ready: HANDLE, discontinuous: bool }
+impl Picture {
+    fn new(sample: IMFSample, gpu: &Gpu) -> Result<Self> { unsafe {
+        let copied = match &gpu.eleven {
+            Some(eleven) => {
+                doing("copying a picture");
+                let buffer: IMFDXGIBuffer = sample.GetBufferByIndex(0)?.cast()?;
+                let mut texture = std::ptr::null_mut();
+                buffer.GetResource(&ID3D11Texture2D::IID, &mut texture)?;
+                Some(eleven.copy(&ID3D11Texture2D::from_raw(texture), buffer.GetSubresourceIndex()?)?)
+            }
+            None => None,
+        };
+        let is_corrupt = sample.GetUINT32(&MFSampleExtension_FrameCorruption).unwrap_or(0) != 0;
+        Ok(Self { pts: sample.GetSampleTime().unwrap_or(-1), sample: Some(sample), copied, is_corrupt })
+    } }
+}
+
+struct Taken { picture: Picture, shape: Shape, given: Instant, after: usize }
+
+struct Decoder { transform: IMFTransform, _manager: IMFDXGIDeviceManager, shape: Shape, ready: HANDLE, discontinuous: bool, is_12: bool }
 
 impl Decoder {
     fn new(gpu: &Gpu, size: (u32, u32), extra: u32) -> Told<Self> { unsafe {
@@ -165,11 +200,14 @@ impl Decoder {
         MFCreateDXGIDeviceManager(&mut token, &mut manager).map_err(step("MFCreateDXGIDeviceManager"))?;
         let manager: IMFDXGIDeviceManager = manager.ok_or("no manager")?;
         doing("ResetDevice");
-        manager.ResetDevice(&gpu.device, token).map_err(step("ResetDevice"))?;
+        let device: windows::core::IUnknown = match &gpu.eleven { Some(eleven) => eleven.device.cast(), None => gpu.device.cast() }.map_err(step("the device"))?;
+        manager.ResetDevice(&device, token).map_err(step("ResetDevice"))?;
         let set = || -> Result<()> {
             let attributes = transform.GetAttributes()?;
-            attributes.SetUINT32(&MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT, extra)?;
-            attributes.SetUINT32(&MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT_PROGRESSIVE, extra)?;
+            if extra > 0 {
+                attributes.SetUINT32(&MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT, extra)?;
+                attributes.SetUINT32(&MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT_PROGRESSIVE, extra)?;
+            }
             attributes.SetUINT32(&MF_LOW_LATENCY, 1)?;
             doing("SET_D3D_MANAGER");
             transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
@@ -183,7 +221,7 @@ impl Decoder {
         };
         set().map_err(step("setting it up"))?;
         let ready = CreateEventW(None, false, false, None).map_err(step("an event"))?;
-        let mut this = Self { transform, _manager: manager, shape: Shape::default(), ready, discontinuous: false };
+        let mut this = Self { transform, _manager: manager, shape: Shape::default(), ready, discontinuous: false, is_12: gpu.eleven.is_none() };
         doing("SetOutputType");
         this.set_output().map_err(step("SetOutputType"))?;
         doing("BEGIN_STREAMING");
@@ -196,7 +234,7 @@ impl Decoder {
         for i in 0.. {
             let kind = self.transform.GetOutputAvailableType(0, i)?;
             if kind.GetGUID(&MF_MT_SUBTYPE)? != MFVideoFormat_NV12 { continue; }
-            kind.SetUINT32(&MF_MT_D3D_RESOURCE_VERSION, MF_D3D12_RESOURCE.0 as u32)?;
+            if self.is_12 { kind.SetUINT32(&MF_MT_D3D_RESOURCE_VERSION, MF_D3D12_RESOURCE.0 as u32)?; }
             self.transform.SetOutputType(0, &kind, 0)?;
             let size = kind.GetUINT64(&MF_MT_FRAME_SIZE)?;
             let mut area = MFVideoArea::default();
@@ -230,7 +268,7 @@ impl Decoder {
         }
     } }
 
-    fn receive(&mut self) -> Told<Option<(IMFSample, Shape)>> { unsafe {
+    fn receive(&mut self, gpu: &Gpu) -> Told<Option<(Picture, Shape)>> { unsafe {
         for _ in 0..16 {
             let info = self.transform.GetOutputStreamInfo(0).map_err(step("GetOutputStreamInfo"))?;
             if info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 == 0 { return Err("it doesn't decode into textures".into()); }
@@ -241,7 +279,7 @@ impl Decoder {
             let sample = ManuallyDrop::take(&mut output[0].pSample);
             drop(ManuallyDrop::take(&mut output[0].pEvents));
             match result {
-                Ok(()) => return Ok(Some((sample.ok_or("no sample")?, self.shape))),
+                Ok(()) => return Ok(Some((Picture::new(sample.ok_or("no sample")?, gpu).map_err(step("the picture"))?, self.shape))),
                 Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => self.set_output().map_err(step("a new SetOutputType"))?,
                 Err(e) => return Err(step("ProcessOutput")(e)),
@@ -250,8 +288,16 @@ impl Decoder {
         Err("it keeps changing its type".into())
     } }
 
-    /// Waits until the picture is decoded: its texture, and which of an array.
-    fn wait(&self, sample: &IMFSample) -> Told<(ID3D12Resource, u32)> { unsafe {
+    /// Waits until the picture is decoded, and copied if it is: its texture, and which of an array.
+    fn wait(&self, gpu: &Gpu, picture: &mut Picture) -> Told<(ID3D12Resource, u32)> { unsafe {
+        if let (Some(eleven), Some(copied)) = (&gpu.eleven, &picture.copied) {
+            doing("waiting for a picture");
+            if !eleven.wait(copied).map_err(step("SetEventOnCompletion"))? { return Err("STALLED: a picture is never decoded".into()); }
+            // The decoder's texture is its own again.
+            picture.sample = None;
+            return Ok((copied.on_12(), 0));
+        }
+        let sample = picture.sample.as_ref().unwrap();
         let get = || -> Result<(IMFD3D12SynchronizationObjectCommands, ID3D12Resource, u32)> {
             let buffer: IMFDXGIBuffer = sample.GetBufferByIndex(0)?.cast()?;
             let (mut commands, mut resource) = (std::ptr::null_mut(), std::ptr::null_mut());
@@ -282,7 +328,7 @@ fn settle(decoder: &mut Decoder, gpu: &mut Gpu, pending: &mut VecDeque<Taken>, a
     while let Some(one) = pending.pop_front() { finish(decoder, gpu, one)?; }
     unsafe { decoder.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0) }.map_err(step("END_OF_STREAM"))?;
     unsafe { decoder.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) }.map_err(step("DRAIN"))?;
-    while let Some((sample, shape)) = decoder.receive()? { finish(decoder, gpu, Taken { sample, shape, given, after })?; }
+    while let Some((picture, shape)) = decoder.receive(gpu)? { finish(decoder, gpu, Taken { picture, shape, given, after })?; }
     unsafe { decoder.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) }.map_err(step("FLUSH"))?;
     decoder.discontinuous = true;
     gpu.is_well()
@@ -297,14 +343,21 @@ fn run(options: &Options, clip: &Clip, out: Option<File>, lower: impl FnOnce()) 
         std::process::exit(4);
     });
     let t = Instant::now();
-    let mut gpu = Gpu::new().unwrap();
-    print!("  the device {:.0} ms", ms(t));
+    let mut gpu = Gpu::new(options.get("--api") == Some("11")).unwrap();
+    print!("  all devices {:.0} ms", ms(t));
     let t = Instant::now();
     for dll in [w!("mfplat.dll"), mf::dll(0), w!("oleaut32.dll")] { mf::load(dll).unwrap(); }
     // Without it a decoder in the sandbox comes to wait for ever.
     if !options.has("--no-start") { mf::start(false).unwrap(); }
     print!(", the DLLs {:.1} ms", ms(t));
-    let extra = options.number("--extra", 6) as u32;
+    if options.has("--share") {
+        lower();
+        let shared = share(&mut gpu);
+        println!("\n  {}", shared.as_ref().map_or_else(|e| format!("FAILED: {e}"), String::clone));
+        std::process::exit(i32::from(shared.is_err()));
+    }
+    // Copied, a picture is the decoder's again at once.
+    let extra = options.number("--extra", if gpu.eleven.is_some() { 0 } else { 6 }) as u32;
     let mut made = None;
     if options.get("--warm") != Some("load") {
         // Made before the sandbox is entered; `decoder` lets it go, `kept` decodes by it.
@@ -339,16 +392,16 @@ fn decode(options: &Options, clip: &Clip, gpu: &mut Gpu, made: Option<Decoder>, 
     let flush = options.number("--flush", usize::MAX);
     if flush < limit { let mut again = packets[..flush].to_vec(); again.extend(&packets); packets = again; }
 
-    let (mut pending, mut held) = (VecDeque::<Taken>::new(), VecDeque::<IMFSample>::new());
+    let (mut pending, mut held) = (VecDeque::<Taken>::new(), VecDeque::<Picture>::new());
     let (mut n, mut taken, mut first, mut slowest, mut waits, mut most_held, mut order, mut last, mut shapes) = (0usize, 0usize, None, 0f64, Vec::new(), 0usize, true, i64::MIN, Vec::new());
     let mut times = Vec::new();
-    let mut finish = |decoder: &Decoder, gpu: &mut Gpu, one: Taken| -> Told<()> {
-        let (texture, slice) = decoder.wait(&one.sample)?;
+    let mut finish = |decoder: &Decoder, gpu: &mut Gpu, mut one: Taken| -> Told<()> {
+        let (texture, slice) = decoder.wait(gpu, &mut one.picture)?;
         waits.push(ms(one.given));
         first.get_or_insert_with(|| ms(start));
         n += 1;
         gpu.is_well()?;
-        let pts = unsafe { one.sample.GetSampleTime() }.unwrap_or(-1);
+        let pts = one.picture.pts;
         if options.has("--times") { times.push(format!("{}@{}", pts / 10000, one.after)); }
         order &= pts > last;
         last = pts;
@@ -360,7 +413,7 @@ fn decode(options: &Options, clip: &Clip, gpu: &mut Gpu, made: Option<Decoder>, 
             let picture = mf::Output { pts, duration: 0, discontinuous: false, data, shape: Shape { stride, coded_height, ..one.shape } };
             if let Some(out) = &mut out { out.write_all(&picture.planes()).unwrap(); }
         }
-        held.push_back(one.sample);
+        held.push_back(one.picture);
         while held.len() > hold { held.pop_front(); }
         Ok(())
     };
@@ -376,6 +429,11 @@ fn decode(options: &Options, clip: &Clip, gpu: &mut Gpu, made: Option<Decoder>, 
             changes += usize::from(another);
             (since, taken) = (i, 0);
             CHANGES.store(changes, std::sync::atomic::Ordering::Relaxed);
+            // As Firefox, which has another decoder for another size.
+            if another && gpu.eleven.is_some() && !options.has("--keep") {
+                let size = new.and_then(Sps::read).map_or((clip.a, clip.b), |sps| (sps.coded_size.width, sps.coded_size.height));
+                decoder = Decoder::new(gpu, size, extra)?;
+            }
         }
         size = new.or(size);
         if let Some(every) = every { std::thread::sleep((every * i as u32).saturating_sub(began.elapsed())); }
@@ -384,9 +442,9 @@ fn decode(options: &Options, clip: &Clip, gpu: &mut Gpu, made: Option<Decoder>, 
         loop {
             let accepted = decoder.send(&packet.data, packet.pts)?;
             let mut gave = false;
-            while let Some((sample, shape)) = decoder.receive()? {
+            while let Some((picture, shape)) = decoder.receive(gpu)? {
                 (gave, taken) = (true, taken + 1);
-                pending.push_back(Taken { sample, shape, given, after: i });
+                pending.push_back(Taken { picture, shape, given, after: i });
                 while pending.len() > decoding { let one = pending.pop_front().unwrap(); finish(&decoder, gpu, one)?; }
             }
             most_held = most_held.max((i + 1 - since).saturating_sub(taken));
@@ -404,9 +462,32 @@ fn decode(options: &Options, clip: &Clip, gpu: &mut Gpu, made: Option<Decoder>, 
     if changes > 0 { println!("  {changes} changes of size; settling before one took at most {settling:.1} ms"); }
     println!("  {:.0} ms of CPU, private {private:.0} -> {:.0} MiB", stats::cpu() - cpu, stats::private());
     for (shape, width, height, slices, flags) in &shapes { println!("  {}x{} at {},{} in textures of {width}x{height}x{slices}, flags {flags:#x}", shape.width, shape.height, shape.x, shape.y); }
+    if let Some(eleven) = &gpu.eleven { println!("  copied into {} textures", eleven.made.get()); }
     doing("letting the decoder go");
     if !times.is_empty() { println!("  the time in ms, and after which packet: {}", times.join(" ")); }
     unsafe { decoder.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0) }.map_err(step("END_STREAMING"))?;
     drop(decoder);
     Ok(())
+}
+
+/// The way from Direct3D 11 to 12 by itself, without a decoder: nothing here is for the GPU's video engine.
+fn share(gpu: &mut Gpu) -> Told<String> {
+    let mut random = clip::Random(0x9E37_79B9_7F4A_7C15);
+    let (mut waits, sizes) = (Vec::new(), [(320, 180), (1920, 1088), (854, 480), (3840, 2160)]);
+    for i in 0..80 {
+        // Four of each, so that textures are used again and thrown away.
+        let size: (u32, u32) = sizes[i / 4 % sizes.len()];
+        let nv12: Vec<u8> = (0..(size.0 * size.1 * 3 / 2).div_ceil(8)).flat_map(|_| random.next().to_le_bytes()).take((size.0 * size.1 * 3 / 2) as usize).collect();
+        let eleven = gpu.eleven.as_ref().ok_or("only with --api=11")?;
+        let from = eleven.uploaded(size, &nv12).map_err(step("a texture to copy from"))?;
+        let t = Instant::now();
+        let copied = eleven.copy(&from, 0).map_err(step("copying"))?;
+        if !eleven.wait(&copied).map_err(step("SetEventOnCompletion"))? { return Err("STALLED: a copy is never done".into()); }
+        waits.push(ms(t));
+        let (got, width, height) = gpu.read(&copied.on_12(), 0).map_err(step("reading it back"))?;
+        if (width, height) != size || got != nv12 { return Err(format!("copy {i}, {size:?}: OTHER PIXELS")); }
+        gpu.is_well()?;
+    }
+    waits.sort_by(f64::total_cmp);
+    Ok(format!("80 copies are the same on Direct3D 12, in {} textures; one took {:.2} ms, at most {:.2}", gpu.eleven.as_ref().unwrap().made.get(), waits[40], waits[79]))
 }

@@ -1,13 +1,14 @@
-//! The system's own decoders that run on the CPU, behind a safe API: of AAC (what
-//! Chromium's `media::AudioToolboxAudioDecoder` is on macOS, and
-//! `media::MediaFoundationAudioDecoder` on Windows), and on Windows of H.264. A packet
-//! in, sound or a picture out. It knows no container and no web page.
+//! The system's own decoders, behind a safe API: of AAC (what Chromium's
+//! `media::AudioToolboxAudioDecoder` is on macOS, and
+//! `media::MediaFoundationAudioDecoder` on Windows), and on Windows of H.264, by the CPU
+//! or by the GPU. A packet in, sound or a picture out. It knows no container and no web
+//! page.
 //!
 //! `unsafe` is allowed here: the decoders are the system's, and speak C.
 //! Whatever a caller does with this crate, and whatever the packets hold, there
 //! is no undefined behaviour as long as the system keeps its own word;
 //! `soundness.md` says what that takes. A bug of the system's own is the
-//! renderer's sandbox's to hold.
+//! sandbox's to hold: the renderer's, or the GPU process' where that decodes.
 //!
 //! There are macOS's and Windows' so far: elsewhere this crate is empty.
 
@@ -40,4 +41,7 @@ pub use aac::{AacFormat, AacKind, Error};
 #[cfg(target_os = "macos")]
 pub use macos::{AacDecoder, has_aac, load};
 #[cfg(windows)]
-pub use windows::{AacDecoder, H264Decoder, VideoFrame, has_aac, has_h264, load};
+pub use windows::{
+    AacDecoder, D3d11Device, D3d11H264Decoder, D3d11Picture, GpuError, H264Decoder,
+    UnfinishedPicture, VideoFrame, has_aac, has_h264, load,
+};

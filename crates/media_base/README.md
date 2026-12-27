@@ -35,10 +35,10 @@ resampler.finish();                                        // 後面沒有了：
 
 ## `H264Stream`
 
-系統的 H.264 解碼器會自己拆封包，但是要先告訴它畫面是什麼樣子，有些封包給了它反而會出錯。`H264Stream` 一包一包看，說每一包要不要給、給之前要先說什麼：`viz` 給 VideoToolbox、`media` 給 Media Foundation 用的是同一份。
+系統的 H.264 解碼器會自己拆封包，但是要先告訴它畫面是什麼樣子，有些封包給了它反而會出錯。`H264Stream` 一包一包看，說每一包要不要給、給之前要先說什麼：`viz` 給 VideoToolbox 和 Media Foundation（用顯示卡解的）、`media` 給 Media Foundation（用 CPU 解的）用的是同一份。
 
 ```rust
-let mut stream = H264Stream::new(avcc, rules)?;            // 哪些收、要不要拿掉裁切，由解碼器的 `H264Rules` 說
+let mut stream = H264Stream::new(avcc, rules)?;            // 哪些收、要不要拿掉裁切、換了參數能不能接著解，由解碼器的 `H264Rules` 說
 match stream.next(packet, time)? {
     H264Step::Skip => {}                                   // 比開始解的那個 key 還早顯示，要靠更前面的：不給
     H264Step::Decode { sps, record, packet } => {}         // `record` 有的時候，要先給它這一組參數
@@ -49,6 +49,7 @@ stream.restart();                                          // 下一包是別的
 - **用哪一組參數看每張畫面自己說的**：一份檔案可以有好幾組，後來的會蓋掉同號碼的。
 - **參數最多留 64 KiB**（`MOST_BYTES_OF_SETS`），超過是 `NotSupported`。
 - 解碼器吃的是沒有長度、只有記號的（Annex B）時，用 `h264` 的 `to_annex_b` 轉。
+- 解碼器給的畫面只帶著一個數字，順序也和封包不同。`ComingPictures` 記著每個數字是哪一包的：`push` 給下一包的數字，`take` 拿回那一包的。不會來的（壞封包）最多記 64 個。
 
 ## `h264` 和 `BitReader`
 

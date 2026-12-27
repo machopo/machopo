@@ -17,12 +17,22 @@ use crate::Error;
 
 /// How large a picture is, in pixels: whole blocks of 16 by 16.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Shape {
-    width: u32,
-    height: u32,
+pub(super) struct Shape {
+    pub(super) width: u32,
+    pub(super) height: u32,
 }
 
 impl Shape {
+    /// Of the pictures that `kind` says.
+    pub(super) fn of(kind: &IMFMediaType) -> Option<Self> {
+        // SAFETY: it only reads, and what it reads is copied.
+        let size = unsafe { kind.GetUINT64(&MF_MT_FRAME_SIZE) }.ok()?;
+        Some(Self {
+            width: u32::try_from(size >> 32).ok()?,
+            height: u32::try_from(size & u64::from(u32::MAX)).ok()?,
+        })
+    }
+
     /// How many bytes a picture has, and how many of them are Y's, which are first. Those
     /// of U and then of V follow, one for each two by two of the pixels, nothing between
     /// them. None if it isn't of whole blocks.
@@ -67,28 +77,22 @@ impl Rooms {
 
 impl Output for Pictures {
     type Shape = Shape;
+    type Room = Room;
 
     const SUBTYPE: GUID = MFVideoFormat_I420;
 
     fn shape(&self, kind: &IMFMediaType) -> Option<Shape> {
-        // SAFETY: they only read, and what they read is copied.
-        let (size, stride) = unsafe {
-            (
-                kind.GetUINT64(&MF_MT_FRAME_SIZE).ok()?,
-                kind.GetUINT32(&MF_MT_DEFAULT_STRIDE).ok(),
-            )
-        };
-        let shape = Shape {
-            width: u32::try_from(size >> 32).ok()?,
-            height: u32::try_from(size & u64::from(u32::MAX)).ok()?,
-        };
+        let shape = Shape::of(kind)?;
+        // SAFETY: it only reads, and what it reads is copied.
+        let stride = unsafe { kind.GetUINT32(&MF_MT_DEFAULT_STRIDE) }.ok();
         // Nothing is known of rows with something between them.
         stride
             .is_none_or(|stride| stride == shape.width)
             .then_some(shape)
     }
 
-    fn room(&self, len: u32) -> Option<Room> {
+    fn room(&self, asks_for: Option<u32>) -> Option<Room> {
+        let len = asks_for?;
         (len <= self.most_bytes).then(|| self.rooms.take(len))?
     }
 }
@@ -124,7 +128,7 @@ unsafe impl Send for VideoFrame {}
 unsafe impl Sync for VideoFrame {}
 
 /// What a decoder is told of a video.
-fn input_type(width: u32, height: u32) -> Option<IMFMediaType> {
+pub(super) fn input_type(width: u32, height: u32) -> Option<IMFMediaType> {
     let kind = library()?.media_type()?;
     let mixed = u32::try_from(MFVideoInterlace_MixedInterlaceOrProgressive.0).ok()?;
     let size = u64::from(width) << 32 | u64::from(height);
@@ -279,7 +283,7 @@ impl Drop for VideoFrame {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use media_base::h264::{ParameterSets, length_bytes, to_annex_b};
 
     use super::*;
@@ -330,7 +334,7 @@ mod tests {
     }
 
     /// The packets of `h264_large`, the first with what is known of them all.
-    fn packets() -> Vec<Vec<u8>> {
+    pub(in crate::windows) fn packets() -> Vec<Vec<u8>> {
         let mut clip =
             &include_bytes!("../../../media_ffmpeg/tests/samples/h264_large.packets")[12..];
         let mut take = |len: usize| clip.split_off(..len).unwrap();

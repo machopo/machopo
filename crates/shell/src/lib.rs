@@ -151,7 +151,7 @@ pub fn gpu_main(start: GpuStart) -> u8 {
 fn picture_decoders() -> viz::PictureDecoderFactories {
     #[cfg(windows)]
     return viz::PictureDecoderFactories {
-        hardware: Some(Box::new(viz::D3d12VideoDecoders::default())),
+        hardware: Some(Box::new(viz::D3dVideoDecoders::default())),
         software: None,
     };
     #[cfg(target_os = "macos")]
