@@ -13,9 +13,6 @@
 name: Nightly release
 
 on:
-  push:
-    # Before it is on `main`, only a push can start it.
-    branches: ["0271"]
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -236,7 +233,7 @@ jobs:
           cat > notes.md <<END
           Machopo as its \`main\` was on $DAY, at machopo/machopo@$SHA. It is an experiment, built every day and tried only for whether it runs: don't use it as your main browser. What it needs and how to open it the first time: https://machopo.org/download/
 
-          | | |
+          | For | File |
           | --- | --- |
           | macOS, Apple silicon | \`machopo-aarch64-apple-darwin.dmg\` |
           | Windows 11, x86-64 | \`machopo-x86_64-pc-windows-msvc.zip\` |

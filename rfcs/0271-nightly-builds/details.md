@@ -101,7 +101,7 @@ workflow 的 `GITHUB_TOKEN` 只能寫自己的 repo。
 | fine-grained PAT | 設定最快 | 綁在建的人身上；有期限的話到期那天會停（最長 366 天，也可以不設） |
 | 整個 workflow 放在 `nightly-builds` | 不用任何鑰匙 | 打包的改動和程式不在同一個 commit；60 天的問題同上 |
 
-選的那一種靠 GitHub 文件寫明的三件事（2026-12-28 查的，還沒有試過）：
+選的那一種靠 GitHub 文件寫明的三件事（2026-12-28 查的，當天試發佈過，都對）：
 
 - 公開的 repo 的 workflow，別的 repo 可以用 `workflow_call` 呼叫。
 - 被呼叫的拿到呼叫那一方的 `github.token`，權限只能往下減、不能加。所以那邊給 `contents: write`，主 repo 的 workflow 裡除了 publish 都減成唯讀。
@@ -127,14 +127,14 @@ workflow 的 `GITHUB_TOKEN` 只能寫自己的 repo。
 | `windows-2025` | 29 分 | 量不到（page file 最多用了 1.0 GB） | `VCRUNTIME140.dll`、`VCRUNTIME140_1.dll` 要附，其他的 Windows 都有 |
 | `ubuntu-22.04` | 20 分 | 5.8 GB | glibc 2.35、`libasound.so.2`、`libfontconfig.so.1`、`libgcc_s.so.1` |
 
-第 2 段再編一次（連同打包）：macOS 33 分、Windows 36 分、Linux 15 分，每次差好幾分鐘。
+第 2 段再編一次（連同打包）：macOS 33 分、Windows 36 分、Linux 15 分。第 3 段又編了兩次，整個 job 是 macOS 24、28 分，Windows 22、25 分，Linux 14、22 分：每次差好幾分鐘。
 
 - **macOS 的 7 GB 夠**，不用少幾條 thread、調高 `codegen-units` 或拿掉 LTO。
 - **為什麼是 `ubuntu-22.04`**：在哪一版編，要的 glibc 就差不多是那一版的。Debian 12（2.36）【推論】和 Ubuntu 22.04 打得開；在 24.04 上編最高可能要到 2.39【推論】，這兩個就打不開了。`libavcodec` 是執行時才找的，和在哪裡編無關；這兩個發行版自己的都比 60 舊（22.04 的是 58），打得開但播不了 H.264 和 AAC。
 - **`ubuntu-22.04` 之後會被拿掉**：GitHub 最多留兩個正式的版本（`runner-images` 的 README，2026-12-27），而 26.04 已經有了；還沒有查到公告的日期。到時候在新的 runner 上用 Ubuntu 22.04 的容器編。
-- **macOS 的 runner 會等不到**：2026-12-27 連續兩次排了 15 分鐘沒有空的機器，GitHub 把那個 job 取消了，另外兩個平台照樣做完；第三次才排到。這是 GitHub 的機器不夠（[runner-images#15291](https://github.com/actions/runner-images/issues/15291)，2026-11-10 開的，GitHub 的人回答是容量的問題，重跑不一定有用；`macos-15` 和 `macos-26` 都會）。那裡有人統計自己三個公開 repo 的 macOS job：11 月有 2% 等不到，12 月到 22 日是 13%。
+- **macOS 的 runner 會等不到**：2026-12-27 連續兩次排了 15 分鐘沒有空的機器，GitHub 把那個 job 取消了，另外兩個平台照樣做完；第三次才排到。2026-12-28 試發佈時又遇到一次，前後 8 次有 3 次。這是 GitHub 的機器不夠（[runner-images#15291](https://github.com/actions/runner-images/issues/15291)，2026-11-10 開的，GitHub 的人回答是容量的問題，重跑不一定有用；`macos-15` 和 `macos-26` 都會）。那裡有人統計自己三個公開 repo 的 macOS job：11 月有 2% 等不到，12 月到 22 日是 13%。
 
-branch 上試的時候，`workflow_dispatch` 要那個檔案已經在 `main` 上才按得到，所以第 1 段先加上 `push` 到 `0271` 的觸發，merge 前拿掉。
+接回 `main` 之前，`workflow_dispatch` 按不到（要那個檔案已經在 `main` 上），所以在 branch 上是靠 `push` 觸發的，接回時拿掉了。之後在 branch 上改這個 workflow，直接手動開始、選那個 branch。
 
 ## Servo 的做法
 

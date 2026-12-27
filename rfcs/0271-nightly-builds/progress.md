@@ -12,10 +12,11 @@
 | 1b `nightly-release.yml`：三個平台編、試跑、量時間、記憶體和大小 | ✅ 接到 RFC 0273、0274 之後的 `main` 再跑過一次 | 2026-12-27 |
 | 2a `--version`、圖示、Windows 的 console（manifest） | ✅ | 2026-12-27 |
 | 2b 授權全文、`dist.py package`，試跑解開的下載檔 | ✅ 三個平台都在 runner 上打包、試跑過 | 2026-12-27 |
-| 3a 發佈的 workflow 和要附的原始碼：`nightly-release.yml` 的 prepare、publish，`dist.py sources` | ✅ 只在本機試過 | 2026-12-28 |
+| 3a 發佈的 workflow 和要附的原始碼：`nightly-release.yml` 的 prepare、publish，`dist.py sources` | ✅ | 2026-12-28 |
 | 3b 下載頁（`machopo.org` 的 repo） | ✅ 只在本機看過，還沒有上線 | 2026-12-28 |
-| 3c 建 `nightly-builds`，試著發佈一次，確認完刪掉 | | |
-| 3d 接回 `main`，第一次真的發佈，下載頁上線，打開排程 | | |
+| 3c 建 `nightly-builds`，試著發佈一次，確認完刪掉 | ✅ | 2026-12-28 |
+| 3d 接回 `main` | ✅ | 2026-12-28 |
+| 3e 第一次真的發佈，下載頁上線，打開排程 | | |
 | 4 簽章 | | |
 
 ## 驗收
@@ -63,7 +64,7 @@
 
 ### 第 3 段
 
-2026-12-28，Windows 11。都在本機，還沒有 push、也還沒有建 `nightly-builds`。
+2026-12-28。前面幾項在 Windows 11 上，試發佈在 runner 上。
 
 - **測試**：`dist_test.py` 28 個都過。真的包了一次原始碼（6 秒），兩份都有該有的檔案。
 - **mutation test**：`mutants-3.toml` 9 條，都抓到。第一次漏了一條：該有的檔案換成同名的資料夾也算數，補進了測試。
@@ -71,5 +72,14 @@
   - prepare：不發佈時不問 GitHub；第一次發佈；和上一個 Release 同一個 commit 就結束；那一天有別的 commit 的 Release 就失敗。讀 Release 的那幾行另外用真的 `gh` 對 `grempreg` 跑過。
   - publish：少一個或多一個檔案都停在建 draft 之前；先傳完、再 commit、最後才發佈；上次留下的 draft 會刪掉重來，已經發佈的不動；`SHA256SUMS` 對得上。
 - **下載頁**：在本機用編好的網站看過三種情形。GitHub 有回答時有日期、commit、大小和 SHA-256；回答 403 時這些都不出現，連結照樣在；不准跑 JS 時三個連結都在。Windows、macOS、Linux 的 user agent 各自排在前面，手機、iPad 和 ChromeOS 不排。寬度 1280、375、320 都沒有超出去；導覽列多了一項，所以手機上「Web Platform Tests」縮成「WPT」。
-- **沒有試的**：從另一個 repo 呼叫、`job.workflow_sha`、真的建 Release 和 commit，都要等 `nightly-builds` 建好（3c）；下載頁的連結要等第一次發佈。
-- **上線時才改的**：根目錄的 `README.md` 加下載頁的連結；`docs/limitations.md` 寫 machopo 不會自己更新；拿掉 workflow 裡 push 到 `0271` 就跑的那幾行。
+- **push 到 `0271`**（`9cc62c25`，run 52134519027）：三個平台都打包、試跑過，publish 照設計跳過；CI（run 52134518920）也過。
+- **從 `nightly-builds` 真的發佈**（那個 repo 的 run 52134553669）：
+  - 第一次 macOS 等了 15 分鐘沒有排到機器。publish 沒有跑，沒有留下 Release、draft 或 commit。
+  - 按「Re-run failed jobs」只重編 macOS，另外兩個平台和日期用第一次的，24 分鐘後自己發佈。
+  - Release 的 7 個檔案都在，tag 指到 `latest.txt` 的那個 commit。照 `latest/download/` 的網址下載回來，`SHA256SUMS` 都對；Windows 的用 `dist.py smoke` 過；原始碼的資料夾名是 `9cc62c25`。
+  - 再手動開始一次：認出是同一個 commit，不到一分鐘就成功結束，沒有重編。
+  - 下載頁在本機讀 GitHub 真的 API（跨網域），日期、commit、大小和 SHA-256 都對。
+  - 確認完把 Release 和 tag 刪掉，`latest.txt` 改回 `none yet`。
+- **接回 `main` 前**（Windows 11，2026-12-28）：`main` 沒有新的 commit，不用 rebase。`cargo test --workspace` 10,707 個過、1 個失敗，就是第 2 段寫的 `player_video::a_file_may_have_pictures_that_are_broken`，`main` 上本來就這樣，修正在 `0275`。`hot_paths` 的那個這次過了。clippy、fmt、`sanity.py` 的八項和 CI 跑的其他腳本都過。
+- **沒有試的**：排程；`github-actions[bot]` 的 commit 算不算 60 天的活動（文件沒有說）；從瀏覽器下載之後 Gatekeeper 和 SmartScreen 的樣子（頁面照文件寫的）。
+- **上線時才改的**：`nightly-builds` 的 workflow 從 `@0271` 改成 `@main`，README 最上面「還沒有發佈東西」那一行拿掉；根目錄的 `README.md` 加下載頁的連結；`docs/limitations.md` 寫 machopo 不會自己更新。
