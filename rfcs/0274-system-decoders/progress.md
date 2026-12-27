@@ -16,6 +16,7 @@
 | 2a Windows 的 AAC：`media_platform` 的 Media Foundation，接進 `media` 和 renderer 的 sandbox | ✅ | 2026-12-27 |
 | 2b Windows 的 H.264，用 CPU：`media_platform` 的 Media Foundation，接進 `media` 和 renderer 的 sandbox | ✅ | 2026-12-27 |
 | 2c Windows 的 H.264，用顯示卡：Media Foundation 配 D3D11，接進 `viz` | ✅ | 2026-12-27 |
+| 3 Linux，動手之前：系統的 `libavcodec` 的原型 | 🚧 由誰解定了（「已決定的事項」第 13 條），放在哪裡還沒 | |
 | 3 Linux | | |
 | 4 收尾：`grempreg` 一次拿掉三個平台的 H.264 和 AAC | | |
 
@@ -396,3 +397,10 @@
 - 改壞的封包用正式的程式解：驅動可能因此出錯。原型試過（`details.md`）。
 - NVIDIA 和 Intel：正式發布前各試一次。
 - 播好幾個小時、Viz 自己畫得很重時。
+
+### 3：Linux，動手之前
+
+2026-12-27，Fedora 45、Radeon 890M。
+
+- **1、2 兩段的程式在 Linux 上**（`3f3afbd9`；那兩段只用 `cargo clippy --target` 看過 Linux 的部分）：`cargo test --workspace` 10,686 個通過，0 個失敗，13 個略過。沒有要修的。
+- 系統的 `libavcodec` 的原型：`details.md` 的「系統的 `libavcodec`：原型」。

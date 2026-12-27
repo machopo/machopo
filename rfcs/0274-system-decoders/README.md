@@ -6,7 +6,7 @@
 
 ## 摘要
 
-machopo 不再自己帶解 H.264 像素的程式和 FFmpeg 的 AAC，改用作業系統和顯示卡的。macOS 用 VideoToolbox 和 AudioToolbox；AAC 在 Windows 用 Media Foundation，在 Linux 用 Symphonia（系統沒有固定的可以用）。先做 macOS；Windows 和 Linux 的 H.264 各自試過原型再定（「待決定」第 1 條）。自己編的和下載的是同一種。VP9、Opus 和其他格式不變。
+machopo 不再自己帶解 H.264 像素的程式和 FFmpeg 的 AAC，改用作業系統和顯示卡的。macOS 用 VideoToolbox 和 AudioToolbox；Windows 兩種都用 Media Foundation；Linux 的 AAC 用 Symphonia，H.264 用使用者裝的 FFmpeg（系統沒有固定的可以用）。先做 macOS，Windows 和 Linux 的 H.264 各自試過原型再定。自己編的和下載的是同一種。VP9、Opus 和其他格式不變。
 
 ## 動機
 
@@ -18,7 +18,7 @@ machopo 不再自己帶解 H.264 像素的程式和 FFmpeg 的 AAC，改用作�
 
 1. `grempreg` 的 release 和 machopo 的執行檔裡，沒有 FFmpeg 的 AAC，也沒有算 H.264 像素的程式。
 2. macOS 上，現在播得了的 H.264 和 AAC 還是播得了；Windows 上有顯示卡可以解的也是。
-3. Linux 上，AAC-LC 的單聲道和雙聲道播得了；H.264 在哪些電腦上播得了，等第 3 段之前定（「待決定」第 1 條）。
+3. Linux 上，AAC-LC 的單聲道和雙聲道播得了；H.264 在裝了 FFmpeg 的 `libavcodec` 的電腦上播得了（「已決定的事項」第 13 條）。
 4. 這台電腦播不了的，`canPlayType()` 和 `MediaSource.isTypeSupported()` 要說播不了，網站才會改給別的格式。
 
 **不在範圍內**：
@@ -38,7 +38,7 @@ machopo 不再自己帶解 H.264 像素的程式和 FFmpeg 的 AAC，改用作�
 | --- | --- | --- |
 | macOS | H.264 和 AAC 都播得了 | 一樣 |
 | Windows | 一樣 | 一樣；沒有顯示卡可以解 H.264 時用系統的軟體解碼器，比現在多用一些 CPU。N 版要先裝 Microsoft 的 Media Feature Pack 才有 AAC，和用 CPU 解的 H.264。7.1 的 AAC、寬不到 48 的 H.264 播不了 |
-| Linux | 一樣 | H.264 還沒定：傾向用系統裝的 FFmpeg，沒裝的播不了（「待決定」第 1 條），YouTube 這類有 VP9 的照常；AAC-LC 只有單聲道和雙聲道；HE-AAC 和 5.1 看「待決定」第 2 條 |
+| Linux | 一樣 | H.264 用系統裝的 FFmpeg，沒裝的播不了，YouTube 這類有 VP9 的照常；用顯示卡解的，FFmpeg 要是完整的（Fedora 預設的不是）；AAC-LC 只有單聲道和雙聲道；HE-AAC 和 5.1 看「待決定」第 2 條 |
 
 RFC 0271 的下載檔可以直接用這一種，不用另外做一個開關。
 
@@ -54,9 +54,9 @@ RFC 0271 的下載檔可以直接用這一種，不用另外做一個開關。
 - 一份檔案有好幾組參數時，照每張畫面自己說的那一組（Chromium 的 `H264Parser`）；換了一組就換一個解碼器。參數讀不懂的說不行。
 - 比上一張還早的畫面，硬體的照舊說不行、換下一個；軟體的丟掉那一張，因為後面沒有別的了。
 
-**Windows 和 Linux 的顯示卡**：現在是 FFmpeg 解析、顯示卡解像素（RFC 0265、RFC 0270）。有兩種做法：FFmpeg 只留解析，或連解析都交給系統（Windows 的 Media Foundation、Linux 使用者裝的 `libavcodec`）。Windows 選後一種（「已決定的事項」第 11 條），Linux 的還沒定（「待決定」第 1 條）。前一種要改的最少，但是專利的疑慮還在，也沒有找到別的瀏覽器為了避開專利而這樣做（`details.md` 的「只留解析有沒有專利的問題」）。
+**Windows 和 Linux 的顯示卡**：原本是自己帶的 FFmpeg 解析、顯示卡解像素（RFC 0265、RFC 0270）。有兩種做法：FFmpeg 只留解析，或連解析都交給系統（Windows 的 Media Foundation、Linux 使用者裝的 `libavcodec`）。兩個平台都選後一種（「已決定的事項」第 11、13 條）；Linux 解像素的照舊是 VA-API，只是換成系統的 `libavcodec` 去叫它。前一種要改的最少，但是專利的疑慮還在，也沒有找到別的瀏覽器為了避開專利而這樣做（`details.md` 的「只留解析有沒有專利的問題」）。
 
-**沒有 FFmpeg 可以退的時候**，要處理的有三種。macOS 上退到 VideoToolbox 的軟體解碼器（「已決定的事項」第 6 條）；Windows 上退到 Media Foundation 的，在 renderer 裡（第 10 條），逐包讀參數的那一份和 macOS 共用（`media_base` 的 `H264Stream`）；Linux 的看「待決定」第 1 條：
+**沒有 FFmpeg 可以退的時候**，要處理的有三種。macOS 上退到 VideoToolbox 的軟體解碼器（「已決定的事項」第 6 條）；Windows 上退到 Media Foundation 的，在 renderer 裡（第 10 條），逐包讀參數的那一份和 macOS 共用（`media_base` 的 `H264Stream`）；Linux 上退到系統的 `libavcodec` 用 CPU 解（第 13 條）：
 
 - **小影片**：X 從 320 × 320 或 270p 開始播，比現在的下限小。要把下限降低，每個驅動都要試。
 - **硬體不收、中途出錯**：現在換成 FFmpeg 接著播。之後換成那個平台的軟體解碼器；沒有的話先重建一個硬體的，再不行就是 `MediaError`。
@@ -82,20 +82,20 @@ RFC 0271 的下載檔可以直接用這一種，不用另外做一個開關。
 
 - 少了 FFmpeg 的 AAC 和 H.264 算像素的部分，renderer 裡少一份解析網頁資料的 C。
 - 換成的 AudioToolbox 和 Media Foundation 也是不安全的語言，但是安全更新跟著系統來。Symphonia 是 Rust，它的 AAC 解碼器和核心都 `forbid(unsafe_code)`。
-- 解析 H.264 的 C，在 Windows 上換成系統的（「已決定的事項」第 11 條）；Linux 上留不留在 GPU process 裡，看「待決定」第 1 條。
+- 解析 H.264 的 C，在 Windows 和 Linux 上換成系統的（「已決定的事項」第 11、13 條）。Linux 的跟著發行版更新，我們的 fork 先挑進來的修正它不一定有；它也帶進一百多個別的函式庫。
 
 ### 測試
 
 - AAC：和現在 `ffmpeg` 解出來的比，差別要在一個範圍內。每個平台各有自己的數字，因為系統的解碼器不會逐位元相同。
 - H.264 在有顯示卡的機器上手動跑，和 RFC 0265、0267、0270 一樣。
-- **現在的 H.264 測試靠 FFmpeg 的軟體解碼**。CI 只在 Linux 上跑，第 3 段之前不受影響；Mac 上的改用 VideoToolbox 的軟體解碼器（「已決定的事項」第 6 條）。第 3 段如果選了系統的 `libavcodec`，CI 的機器裝上它就照樣測得到。
+- **現在的 H.264 測試靠 FFmpeg 的軟體解碼**。CI 只在 Linux 上跑，第 3 段之前不受影響；Mac 上的改用 VideoToolbox 的軟體解碼器（「已決定的事項」第 6 條）。第 3 段之後 CI 的機器裝上系統的 `libavcodec`，照樣測得到用 CPU 解的。
 - 執行檔裡真的沒有：查符號，和 `grempreg` 的 `build.py` 檢查編了哪些元件一樣。
 
 ### 分階段
 
 1. **macOS**：AAC 換成 AudioToolbox（新的 crate `media_platform`），小影片也交給 VideoToolbox，硬體不行時用它的軟體解碼器，`canPlayType()` 照有沒有解碼器回答；macOS 的 machopo 不再用 FFmpeg 的 H.264。
 2. **Windows**：AAC 和用 CPU 解的 H.264 換成 Media Foundation，都在 renderer；用顯示卡解的 H.264 換成 Media Foundation 配 D3D11（「已決定的事項」第 11 條），在 GPU process。分三小段：2a AAC，2b 用 CPU 解的 H.264，2c 用顯示卡解的。
-3. **Linux**：AAC 換成 Symphonia，H.264 照「待決定」第 1 條的結果。
+3. **Linux**：AAC 換成 Symphonia，H.264 換成系統的 `libavcodec`（「已決定的事項」第 13 條），先接用 CPU 解的，再接用顯示卡解的。
 4. **收尾**：`grempreg` 一次拿掉三個平台的 H.264 和 AAC，發新的 release；舊的 release 怎麼處理；RFC 0271 接著做。
 
 一個平台做好，那個平台的 machopo 就不再用 FFmpeg 的這兩種，所以中途每個平台都播得了，沒有退路時的問題也在那一段就碰得到。FFmpeg 裡的到最後才一次拿掉（「已決定的事項」第 8 條）。
@@ -103,8 +103,8 @@ RFC 0271 的下載檔可以直接用這一種，不用另外做一個開關。
 ## 缺點
 
 - **三個平台播得了的不再一樣**。`docs/architecture.md` 的「影音在各平台用什麼」原本就是為了這個，才不用系統的解碼器。
-- **Linux 上有人會播不了**：現在 H.264 至少有 CPU 可以解，之後看「待決定」第 1 條的結果：沒裝系統的 FFmpeg 的，或驅動不會 H.264 的。
-- **驅動出錯時不一定有退路**：macOS 有 VideoToolbox 的軟體解碼器，Windows 有 Media Foundation 的（N 版沒有），Linux 看「待決定」第 1 條。
+- **Linux 上有人會播不了**：現在 H.264 至少有 CPU 可以解，之後沒裝系統的 FFmpeg、或它的版本不是 60 到 63 的，H.264 都播不了，顯示卡解得了的也是。
+- **驅動出錯時不一定有退路**：macOS 有 VideoToolbox 的軟體解碼器，Windows 有 Media Foundation 的（N 版沒有），Linux 有系統的 `libavcodec`；它是 Fedora 預設的那種時，交錯的影片播不了，4K 跟不上。
 - **AAC 的行為要維護三套**，每一套留幾個 frame、開頭要丟多少都不一樣。
 - **專利的風險變小，不是沒有**：
   - 沒有找到「程式呼叫系統的解碼器就有授權」的明文，只有 Firefox 這樣做的先例。
@@ -116,8 +116,7 @@ RFC 0271 的下載檔可以直接用這一種，不用另外做一個開關。
 - **下載檔不帶、自己編的帶**（RFC 0271 原本的做法）：最省事，但是下載的播不了 X 和大部分的 MP4，`grempreg` 還是公開放著。
 - **Windows 用顯示卡解的 H.264 照舊由 FFmpeg 解析**：沒有選，改用 Media Foundation 配 D3D11（「已決定的事項」第 11 條）。RFC 0265 沒有選它（第 2 條）：它最後用的是同一張顯示卡，Chromium 在 2023 年整個換掉它。那時沒有考慮專利。
 - **用 Rust 解析 H.264**：最安全，也不用留 FFmpeg 的 H.264。Chromium 的約 3,900 行；`cros-codecs` 有現成的，但是 2025-03 之後幾乎沒有改動。之後想收緊時可以只換這一塊。
-- **Linux 用 OpenH264**：Cisco 編好的那一份有明文的授權，但是只保證 Baseline，而 X 用的是 Main 和 High；要在執行時從 Cisco 下載。
-- **Linux 借用使用者裝的 FFmpeg**（Firefox 的做法）：還沒決定（「待決定」第 1 條）。H.264、HE-AAC 和 5.1 都有。但是每一版的結構都不一樣，Firefox 從 53 版起每一版各編一份，Ladybird 顧四版；sandbox 要多放行；沒裝的還是播不了。
+- **Linux 自己從 Cisco 下載 OpenH264**：編好的那一份有明文的授權。不選：有 B-frame 時和 FFmpeg 解的差一點、交錯的不會、只用一條 thread（`details.md` 的「系統的 `libavcodec`：原型」），還要自己下載、驗證和更新。Fedora 預設的 `libavcodec` 裡就是它，用系統的時自然會用到。
 - **三個平台的 AAC 都用 Symphonia**：只有一套，又是 Rust。不選：macOS 和 Windows 會少掉 HE-AAC 和 5.1，而那兩個平台有系統的可以用。
 - **不做**：RFC 0271 的下載檔播不了大部分的影片。
 
@@ -125,8 +124,8 @@ RFC 0258 當時不選「只用系統的硬體解碼，不要軟體」，理由�
 
 ## 先例
 
-- **Ladybird**：2026-09 到 10 月剛做完同一件事，理由也一樣。和這份不同的是 Linux：H.264 和 AAC 都用系統裝的 `libavcodec`，自己什麼都不帶。
-- **Firefox**：照做，除了 Linux 的 AAC（它用使用者裝的 FFmpeg）和 Windows 的 H.264（它用 Media Foundation）。
+- **Ladybird**：2026-09 到 10 月剛做完同一件事，理由也一樣。和這份不同的是 Linux 的 AAC：它也用系統裝的 `libavcodec`，自己什麼都不帶。
+- **Firefox**：照做，除了 Linux 的 AAC（它用使用者裝的 FFmpeg）。
 - **Chrome**：自己帶 FFmpeg 的兩種。AAC 只有 xHE-AAC 用系統的（AudioToolbox、Media Foundation），放在 GPU process 裡。
 - **Chromium**（預設）：兩種都不帶，連硬體的 H.264 也不用。
 
@@ -138,7 +137,7 @@ RFC 0258 當時不選「只用系統的硬體解碼，不要軟體」，理由�
 
 1. **macOS 和 Windows 用系統的解碼器，Linux 的 AAC 用 Symphonia**；自己編的和下載的都一樣，不留軟體的那一種。
 2. **先做這份，RFC 0271 停在第 1 段等它**。
-3. **先做 macOS；Windows 和 Linux 的 H.264 等試過原型再定**，各自在那一段開始之前。Windows 的定了（第 11 條），Linux 的還沒有（「待決定」第 1 條）。
+3. **先做 macOS；Windows 和 Linux 的 H.264 等試過原型再定**，各自在那一段開始之前。兩個都定了（第 11、13 條）。
    - 為什麼：macOS 要用的都試過了。Windows 的 Media Foundation 配 D3D12 讓影片引擎當掉過，Linux 系統的 FFmpeg 每個發行版不同，值不值得要真的試過才知道。
    - 代價：RFC 0271 要等到三段都做完。
    - 同一天早先選的是「Linux 上顯示卡解不了 H.264 時先說播不了，Vulkan 解碼之後另外開一份 RFC」。改掉的理由：那是照 FFmpeg 只留解析想的，後來查到只留解析也有專利的疑慮；而且那樣的話，同一台 Fedora 上 Firefox 播得了、machopo 播不了。
@@ -171,7 +170,7 @@ RFC 0258 當時不選「只用系統的硬體解碼，不要軟體」，理由�
    - AAC：這個 process 載入了系統的解碼器，或自己帶的 FFmpeg 有。
    - 為什麼：macOS 上 GPU process 會說的永遠一樣，用不著問。Chromium 的 H.264 也是直接說播得了，只有 HEVC 這類不一定有的才問（`details.md` 的「網頁怎麼知道播不播得了」）。
    - 代價：Windows 和 Linux 的 H.264 如果要看顯示卡會不會，renderer 自己不知道，那時要加下一條的做法。回答的地方只有一個，加的時候是多一個來源。
-   - 不選 GPU process 直接告訴 renderer（Chromium 的 HEVC）：三個平台都能用，但是 macOS 上只會傳一個不變的答案，網頁太早問時還要停下來等；Linux 如果用系統的 `libavcodec`，解碼器在 renderer 裡，根本不用問。「待決定」第 1 條定了才知道要不要。
+   - 不選 GPU process 直接告訴 renderer（Chromium 的 HEVC）：三個平台都能用，但是 macOS 上只會傳一個不變的答案，網頁太早問時還要停下來等；Linux 用系統的 `libavcodec`（第 13 條），要不要問看它放在哪裡（「待決定」第 1 條）：在 renderer 裡就不用。
    - 不選經過 Browser 轉送（這份原本寫的，也是 Firefox 的做法）：後來開的 renderer 不用等，但是多轉一手，第一個還是可能要等。
 
 8. **`grempreg` 等三個平台都換好，再一次拿掉 H.264 和 AAC**（2026-12-27；原本是一個平台做好就拿掉那個平台的）：
@@ -207,14 +206,21 @@ RFC 0258 當時不選「只用系統的硬體解碼，不要軟體」，理由�
    - **同時最多 8 個**（在解的 VP9 也算在內），再多的由 renderer 用 CPU 解，照樣播得了。D3D11 的原型最多就試到 8 個，Firefox 的上限也是 8。不選 32 個（VP9 的上限）：沒有試過 8 個以上，要先在顯示卡上多試一輪，那可能又要重新開機。
    - **呼叫 Media Foundation 和 D3D11 的 `unsafe` 放在 `media_platform`**：2a、2b 的程式已經在這裡，載入 DLL、送封包、收畫面都共用。給它 Viz 的 device，拿回 D3D12 的 texture，和 FFmpeg 的解碼器同一種介面。代價是這個 crate 不再只有用 CPU 解的，`soundness.md` 多一段。不選 `viz_platform`（和 macOS 的 VideoToolbox 放在一起）：呼叫 Media Foundation 的部分要再寫一份，或讓它依賴 `media_platform`。
 
+13. **Linux 的 H.264 用使用者裝的 `libavcodec`，連解析都交給它；顯示卡解得了的用 VA-API，不然用 CPU**（2026-12-27；Firefox 和 Ladybird 的做法）：
+   - 為什麼：machopo 自己不帶任何 H.264 的程式，專利的疑慮最小。NVIDIA 和虛擬機用 CPU 也播得了，AMD 和 Intel 照舊用顯示卡。RFC 0270 接 VA-API 的程式大部分照用，換掉的是解析的那一份。
+   - 試過：在 renderer 現在的 sandbox 設定裡就能用，不用放寬；四個大版本（60 到 63）要用的欄位，位置不同的只有幾個，一份程式加一張表就夠（`details.md` 的「系統的 `libavcodec`：原型」）。
+   - 代價：沒裝的播不了 H.264。用顯示卡解的要 FFmpeg 自己的 H.264 解碼器，加上會 H.264 的驅動；Fedora 預設的兩個都沒有，退回 CPU（OpenH264）。FFmpeg 每出一個大版本都要看過那張表。顯示卡的那一半 CI 測不到，和現在一樣。
+   - 不選只用 CPU（原本傾向的）：以為用顯示卡解的要每一版各寫一份，量過才知道不用。只用 CPU 的話，現在用顯示卡解的電腦會退步，1080p 用的 CPU 是用顯示卡的九倍。
+   - 不選 FFmpeg 只留解析：要改的最少，也不用另外裝東西，但是專利的疑慮還在，NVIDIA 和虛擬機要等 Vulkan 解碼。
+   - 不選不支援（Chromium 的預設）：X 和大部分的 MP4 都播不了。
+
 ## 待決定
 
 第 3 段之前：
 
-1. **Linux 的 H.264 由誰解**。2026-12-26 的看法：連解析都交給系統，自己什麼都不帶，先用原型確認；不行才退回「FFmpeg 只留解析」（`details.md` 的「只留解析有沒有專利的問題」）。
-   - Linux：使用者裝的 `libavcodec`，先只用 CPU 解：一份程式就夠每一版用，用顯示卡解的要每一版各一份（`details.md` 的「Linux 系統的 FFmpeg 不是同一個」）。NVIDIA 和虛擬機也播得了；Fedora 預設的經過 OpenH264，X 用的 Main 和 High 解不解得對要在原型裡試。代價是沒裝的人播不了，AMD 和 Intel 的 H.264 從顯示卡退回 CPU，比較耗電，每出一個大版本都要檢查過。備案的「FFmpeg 只留解析」時，NVIDIA 要等 Vulkan 解碼，小影片的下限也要一種驅動一種驅動試著降。
+1. **Linux 上用 CPU 解的 H.264 放在哪個 process**。用顯示卡解的照舊在 GPU process，那裡一定要載入系統的 `libavcodec`。每個 renderer 也載入的話，啟動多約 14 ms、3 MB（`details.md` 的「系統的 `libavcodec`：原型」）；第 4 條說太貴時要重新考慮的就是這個。
 
-2. **Linux 的 HE-AAC 和 5.1**。2026-12-26 的看法：第 1 條選了系統的 `libavcodec` 就交給它，沒裝的說播不了；AAC-LC 一律用 Symphonia，不用另外裝。
+2. **Linux 的 HE-AAC 和 5.1**。2026-12-26 的看法：交給系統的 `libavcodec`，沒裝的說播不了；AAC-LC 一律用 Symphonia，不用另外裝。renderer 裡沒有載入它的話（第 1 條）就不行。
 
 第 4 段之前：
 
@@ -223,4 +229,4 @@ RFC 0258 當時不選「只用系統的硬體解碼，不要軟體」，理由�
 ## 之後的可能
 
 - 用系統的解碼器播 HEVC 和 AV1。
-- Linux 的 Vulkan 解碼（RFC 0270 的「之後的可能」），另外開一份 RFC：NVIDIA 的 VP9 能用顯示卡解；「待決定」第 1 條選了只留解析時，NVIDIA 的 H.264 也要靠它。
+- Linux 的 Vulkan 解碼（RFC 0270 的「之後的可能」），另外開一份 RFC：NVIDIA 的 VP9 和 H.264 能用顯示卡解。
