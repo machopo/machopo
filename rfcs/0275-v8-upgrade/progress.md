@@ -8,9 +8,9 @@
 | --- | --- | --- |
 | 1. 兩個 fork 搬到 16.0（Linux） | ✅ | 2026-12-27 |
 | 2. machopo 用上它（Linux），第一次量 Speedometer | ✅ | 2026-12-27 |
-| 3. release 和三個平台，merge 回 `main` | | |
+| 3. release，machopo 換過去（Linux） | | |
 | 4. 每天的 CI 提醒 V8 舊了 | ✅ | 2026-12-27 |
-| 5. 打開 V8 的 sandbox，第二次量 Speedometer | | |
+| 5. 打開 V8 的 sandbox，第二次量 Speedometer；Windows 和 macOS 一次測完，merge 回 `main` | | |
 
 ## 驗收
 
@@ -34,7 +34,7 @@
 - **V8 內部的位置**：`static_assert` 在 release 和 debug 都編過；bindgen 用 V8 帶的 libclang 和 Fedora 的 libclang，產生的 `src_binding.rs` 一樣。
 - **函式庫的大小**：153 MB（release，沒有壓縮），15.2 的是 217 MB。機器碼差不多（43.1 MB，原本 42.9 MB）；少的主要是除錯資訊和符號。
 - **`machopo/make_crate_test.py`**：9 項過。
-- **還沒有做的**：Windows 和 macOS 的（第 3 步）；`machopo-release.yml` 的改動要等 push 才跑得到。
+- **還沒有做的**：在 Windows 和 macOS 上編（第 3 步）；`machopo-release.yml` 的改動要等 push 才跑得到。
 
 ### 第 2 步（2026-12-27，Linux）
 
@@ -75,7 +75,7 @@ machopo 連結本機編的 V8 16.0（`RUSTY_V8_ARCHIVE`）。`Cargo.toml` 和 `C
 
 **Speedometer**：和升級之前的 `main` 比，20 個 suite 的幾何平均 −2.3%，沒有一個確定變慢；每個 suite 的數字、記憶體和對 Chrome 160 的比值在 RFC 0012 的 `progress.md`。
 
-還沒做的：Windows 和 macOS（第 3 步）。
+還沒做的：Windows 和 macOS（第 5 步，最後一次測完）。
 
 碰到、和 V8 無關、還沒改的：
 
@@ -88,6 +88,6 @@ machopo 連結本機編的 V8 16.0（`RUSTY_V8_ARCHIVE`）。`Cargo.toml` 和 `C
 `ci.py v8 --check`，每天的 CI 的 `v8-release` 跑它。和 `angle --check` 共用同一段程式和期限（31 天），ANGLE 的那一份改成也用它。趁第 3 步等 fork 的 CI 時做的。
 
 - **對真的 V8 跑**：說連結的是 16.0.141.32 時過；16.0.141.22 時列出 10 條修正，最舊的 12 天，過；15.2.124.1（升級前的）時列出 45 條，最舊的 148 天，加上 Extended Stable 已經是 160，失敗。一次 9 到 17 秒。
-- **現在的 `Cargo.toml` 跑它會失敗**：釘的 release 叫 `machopo-v152.2.0-37`，看不出是哪一版 V8。第 3 步換到 `machopo-v16.0.141.32-1` 之後才過，所以要一起 merge。
+- **現在的 `Cargo.toml` 跑它會失敗**：釘的 release 叫 `machopo-v152.2.0-37`，看不出是哪一版 V8。第 3 步換到 `machopo-v16.0.141.32-1` 之後才過。
 - **測試**：`ci_v8_test.py` 5 項、`ci_angle_test.py` 7 項，都過。
 - **mutation test**（`mutants-4.toml`）：10 個全部抓到。
