@@ -1,0 +1,65 @@
+# Step 4: the daily check that V8 isn't too old, and what it shares with ANGLE's.
+test = ["python3", "scripts/ci_v8_test.py"]
+timeout = 60
+
+[[mutant]]
+name = "V8's version commits count as fixes"
+file = "scripts/ci.py"
+from = '''if not re.fullmatch(r"Version [\d.]+", title)]'''
+to = '''if title]'''
+
+[[mutant]]
+name = "branches compared as strings"
+file = "scripts/ci.py"
+from = '''    if number(theirs) > number(branch):'''
+to = '''    if theirs > branch:'''
+
+[[mutant]]
+name = "a later Extended Stable doesn't count"
+file = "scripts/ci.py"
+from = '''        lacks.append(since)'''
+to = '''        pass'''
+
+[[mutant]]
+name = "a fix doesn't count"
+file = "scripts/ci.py"
+from = '''        lacks.append(min(when for when, _ in fixes))'''
+to = '''        lacks.append(time.time())'''
+
+[[mutant]]
+name = "the newest fix's age, not the oldest's"
+file = "scripts/ci.py"
+from = '''        lacks.append(min(when for when, _ in fixes))'''
+to = '''        lacks.append(max(when for when, _ in fixes))'''
+test = ["python3", "scripts/ci_angle_test.py"]
+
+[[mutant]]
+name = "ANGLE's branch asked for V8's"
+file = "scripts/ci.py"
+from = '''    return milestone, details[f"{project}_branch"], since / 1000'''
+to = '''    return milestone, details["angle_branch"], since / 1000'''
+
+[[mutant]]
+name = "V8's branch asked for ANGLE's"
+file = "scripts/ci.py"
+from = '''    return milestone, details[f"{project}_branch"], since / 1000'''
+to = '''    return milestone, details["v8_branch"], since / 1000'''
+test = ["python3", "scripts/ci_angle_test.py"]
+
+[[mutant]]
+name = "a month and a day"
+file = "scripts/ci.py"
+from = '''FIX_DAYS = 31'''
+to = '''FIX_DAYS = 32'''
+
+[[mutant]]
+name = "a month less a day"
+file = "scripts/ci.py"
+from = '''FIX_DAYS = 31'''
+to = '''FIX_DAYS = 30'''
+
+[[mutant]]
+name = "any release's name is taken"
+file = "scripts/ci.py"
+from = '''    match = re.fullmatch(r"machopo-v(\d+\.\d+\.\d+\.\d+)-\d+", tag)'''
+to = '''    match = re.match(r"machopo-v([\d.]+)-\d+", tag)'''

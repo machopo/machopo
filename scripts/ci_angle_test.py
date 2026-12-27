@@ -122,7 +122,7 @@ class Angle(unittest.TestCase):
             self.chrome[164] = (8290, days)
             found, out = self.check()
             self.assertEqual(found, code, out)
-            self.assertIn(f"Extended Stable is 164, on chromium/8290, since {int(days)} days ago", out)
+            self.assertIn(f"Extended Stable is 164, on branch 8290, since {int(days)} days ago", out)
 
     def test_an_extended_stable_on_our_branch(self) -> None:
         self.chrome[160] = (8195, 40)
