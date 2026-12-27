@@ -84,7 +84,7 @@ driver = { path = "crates/driver" }
 # script downloads (`machopo-prebuilt-tag`; the mirror is in
 # `.cargo/config.toml`). V8's sandbox keeps whoever broke V8 in its heap; the
 # pointer compression it needs makes V8 check `Object::wrap` tags on unwrap.
-v8 = { version = "=158.1.0", git = "https://github.com/wusyong/rusty_v8", rev = "00fd78f2e3ca15529beaab35b9aaa93e793eb315", features = ["v8_enable_sandbox"] }
+v8 = { version = "=158.1.0", git = "https://github.com/wusyong/rusty_v8", rev = "8aba0a74c61a62b56e4fa2d09b2c1fc891a45a9f", features = ["v8_enable_sandbox"] }
 # wasm scripts, in `dom_wasm` only: our fork (github.com/wusyong/wasmtime, its
 # `machopo` branch, from upstream's tag v50.0.1), with elise as a collector (`gc-elise`: `dom_wasm`
 # chooses it, its stores borrowing the DOM's heap). Pinned: the Component Model's async ABI
