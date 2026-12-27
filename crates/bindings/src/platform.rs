@@ -88,6 +88,7 @@ pub fn initialize_with_flags(flags: &str) {
         // cppgc must be up before any `cppgc::Heap` (and so any isolate).
         v8::cppgc::initialize_process(platform.clone());
         v8::V8::initialize();
+        crate::sandbox_allocator::install();
         tracing::info!(
             version = v8::V8::get_version(),
             flags = flags.trim(),
