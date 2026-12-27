@@ -88,13 +88,21 @@ V8 的分支在那一版 Chrome 退役之後就慢慢沒有人補：15.2 最後�
 
 V8 的 sandbox 假設攻擊的人已經能任意改 V8 的 heap，要守的是不讓他碰到 heap 以外的。編 V8 時多一個開關，加上我們自己的三件事：
 
-- **`ArrayBuffer` 的記憶體要放在 sandbox 裡**。現在把 Rust 的 `Vec` 直接交給 V8 當 `ArrayBuffer`，`dom_js` 有 14 處；開了之後這種做法不存在，要向 V8 要一塊再放進去。能直接寫進那一塊的就直接寫，不能的多一次複製。
-- **從 V8 的 heap 讀到的東西不能當真**。callback 的 receiver 現在相信 V8 檢查過，不再看它是不是 wrapper（`unwrap_receiver`）；heap 被改壞時這個檢查不算數，所以 fork 在開 sandbox 時故意不編這個函式。要改成只靠 sandbox 外面的表和型別標籤就夠安全。`crates/bindings/soundness.md` 裡「V8 只會……」的假設，逐條看在 heap 被改壞時還成不成立。
-- **配置 `ArrayBuffer` 的方式**：V8 內建的那一個是一把 lock 加一個簡單的配置器，一個 process 全部最多 16 GB；Chrome 用自己的 PartitionAlloc。先用內建的，量了再說。
+- **`ArrayBuffer` 的記憶體要放在 sandbox 裡**。以前把 Rust 的 `Vec` 直接交給 V8 當 `ArrayBuffer`，`dom_js` 有 14 處；開了之後這種做法不存在，改成向 V8 要一塊、複製一次進去（`bindings::new_backing_store`）。Blink 的 `fetch` 和 `XMLHttpRequest` 也是收完再複製一次進 `ArrayBuffer`。
+- **從 V8 的 heap 讀到的東西不能當真**，而且可能同時被另一個 thread 改（worker 和頁面在同一個 sandbox 裡）。`bindings` 和 fork 的 `unsafe` 逐個看過，只靠 sandbox 外面的東西（isolate、stack、handle、指標的表和它的型別標籤）的不用改，包括 `unwrap_receiver`：改壞的 handle 只拿得到同型別、活著的物件。要改的有四個：
+  - **字串**：以前就地借出 V8 的字元當 Rust 的 `&str`，檢查完是 UTF-8 之後字元可能被改掉，那就是 undefined behavior。改成先複製出來，只檢查、只用複製品（`bindings::StringText`；短的放在 stack 上，不配置）。每次呼叫約多 4 個 cycle。Blink 就地讀，它的字串型別不要求內容合法，讀到什麼都不會出錯。
+  - **fork 的 `String` 轉成 Rust 的**：上游的寫法先量長度再轉一次，兩次之間字元變了就寫過頭。同樣改成從複製品轉。
+  - **context 的 slot**：V8 的 heap 說哪一個 Rust 物件是這個 context 的；改壞之後可以指到已經釋放的。fork 在 isolate 裡記著還活著的，不在裡面的不認。
+  - **V8 的 scavenge 丟掉 wrapper 時要清的參照**：從 wrapper 找到 DOM 物件，再找它指著 wrapper 的那一格。以前比「指的物件一樣」，改壞之後可能清到別人的，而那一塊正由另一個 thread 處理。改成比是不是 V8 交來的那一格。
+- **配置 `ArrayBuffer` 的方式**：V8 內建的那一個是一把 lock 加一個簡單的配置器，正式使用時要換掉（「已決定的事項」第 7 條）。換成 `bindings` 裡用 Rust 寫的：
+  - 在 sandbox 裡保留一大段位址，分成 16 份，每份一把 lock；每條 thread 固定用其中一份，所以 worker 之間不用排隊。
+  - 哪裡有空位的帳本放在 sandbox 外面，網頁改不到。找空位、還空位、和旁邊的空位合併都是固定的步數（TLSF 的做法）。
+  - 清零在 lock 外面做；從來沒用過的頁本來就是零，不用清。
+  - 還回來的先留著給下一次用。超過 64 MB 時開一條 thread，每 4 秒看一次，把這段時間都沒有人用到的還給系統，沒有可以還的就結束；和 PartitionAlloc、WebKit 的 libpas 一樣是定時清理。原本寫的是一超過 64 MB 就還，量了之後改掉：GC 一次放掉的常常比 64 MB 多，下一輪又要重新拿，大塊慢約 3 倍。
 
 DOM 的 heap（`elise`）和 wasm 的 heap 都在 V8 的 sandbox 外面，和 Blink 的 DOM 一樣，不用搬。
 
-這一段的細節（每一種緩衝區怎麼處理、`soundness.md` 哪幾條要改寫）在那一段開始前列出來決定。
+每一種讀法為什麼成立寫在 `crates/bindings/soundness.md` 的「V8 的 heap 不能相信（V8 的 sandbox）」。
 
 ### 測試
 
@@ -102,6 +110,7 @@ DOM 的 heap（`elise`）和 wasm 的 heap 都在 V8 的 sandbox 外面，和 Bl
 - 常數：故意改錯一個，確認編不過。
 - machopo：`cargo test --workspace`；WPT 跑和 JavaScript 引擎有關的目錄；其他由每天的 CI 跑。
 - `CVE-2026-85046`：V8 的修正帶著它自己的回歸測試（`regress-crbug-542403045.js`），換之前和換之後各跑一次，看得出差別。`CVE-2026-87491` 的要開 V8 的 sandbox 才能跑，只確認修正在原始碼裡。
+- V8 的 sandbox：編一份帶 V8 測試用 API（可以從 script 改自己的 heap）的 machopo，跑 V8 自己的 `test/mjsunit/sandbox`，和 `attack/` 的隨機攻擊頁：一邊呼叫 DOM，一邊亂改物件、字串和緩衝區。當掉沒關係，碰到 sandbox 外面才算失敗，V8 的 crash filter 分得出來。用手跑，不放 CI：要多編一份 V8，改到這些 `unsafe` 或換 V8 的分支時才需要（怎麼跑在 `attack/run.py`）。
 - 快慢：升級前後用 `bench.py calls` 比 binding 的呼叫（內聯的讀法都在這條路上）。
 - **Speedometer 量兩次**（使用者要求，2026-12-27）：升級之後和現在的 `main` 比，打開 sandbox 之後和升級之後比，三個版本再一起和 Chrome 比。用 `bench.py speedometer --against` 兩個版本輪流跑，不拿不同天的數字比。數字記在 RFC 0012 的 `progress.md`。
 - V8 的 sandbox：用 V8 測試專用的 `--sandbox-testing` 編一份，跑它自己的回歸測試（包括 `regress-543557673.js`），加上我們的：把 wrapper 的欄位改壞，確認拿不到別的型別的物件。
@@ -122,7 +131,7 @@ DOM 的 heap（`elise`）和 wasm 的 heap 都在 V8 的 sandbox 外面，和 Bl
 
 - 自己接 15.8 到 16.0 的那一段，以後上游接了要換掉，等於做兩次。
 - 約每 8 週要換一次分支；`rusty_v8` 上游 152 之後隔了三個多月才出 158，所以大概每次都要自己接一段。
-- 打開 sandbox 會慢一點：V8 的團隊說一般的工作約 1% 以內，我們的要量了才知道；每個 renderer 多保留約 1 TB 的位址（不是記憶體）。
+- 打開 sandbox 會慢一點，不嚴重就接受（使用者決定，2026-12-27）；明顯變慢才回來重新決定：V8 的團隊說一般的工作約 1% 以內，我們的要量了才知道；每個 renderer 多保留約 1 TB 的位址（不是記憶體）。
 - 新的 V8 可能帶來新的 bug 或變慢，要靠測試和量測發現。
 
 ## 理由和其他做法
@@ -148,10 +157,11 @@ DOM 的 heap（`elise`）和 wasm 的 heap 都在 V8 的 sandbox 外面，和 Bl
 4. **`rusty_v8` 的 90 個 commit 整理成一件事一個，再放到新版上**（第 1 段）。90 個加起來動了約 1 萬行，留下的約 4,500 行；照原樣搬有 11 個會衝突，有些是後來已經刪掉的程式，而且約每 8 週換一次分支時都要再來一遍。不選照原樣搬，也不選全部壓成一個（看不出哪段是為了什麼，上游接了其中一項也難單獨拿掉）。舊的頂端打 tag 留著，machopo 之前的 commit 釘的版本照樣拿得到。V8 的 fork 照同樣的做法。
 5. **V8 的 fork 自己維護，直接從 Chromium 的分支來，不再以 Deno 的 fork 為底**（2026-12-27，使用者決定）。`build` 也換回 Chromium 原樣的。Deno 在 V8 上的 4 個修改只留 Apple Silicon 的 `mprotect` 那一個；理由在 `details.md` 的「和 Deno 脫鉤」。`rusty_v8` 照舊以上游為底：它的 Rust 介面是上游在維護的，我們用得上。
 6. **Turbolev（V8 新的最高一級編譯器）照 V8 16.0 的預設，不開**（2026-12-27）。它在 V8 的 `main` 上從 2026-12-15 起預設開，下一次換分支時就有。不選現在打開：Chrome 160 自己的預設也沒開，只在試；編譯器的錯誤常常就是漏洞，預設關著的功能，修正不一定送回 16.0。不選先量再決定：變快了風險也還在。Chrome for Testing 會套用 Chrome 正在試的設定，所以和它比的數字，它那一側是開著的。
+7. **`ArrayBuffer` 的記憶體由自己用 Rust 寫的配置器管**（第 5 段，2026-12-27）。先量了四種（`progress.md` 第 5 步的「配置 `ArrayBuffer`」）：原型和沒開 sandbox 時差不多快。不選 V8 內建的（Node、Cloudflare 的 workerd）：大塊慢約 5 倍，8 個 worker 同時用時慢 10 倍以上，它自己的註解也說正式使用要換掉。不選 PartitionAlloc（Chrome、Electron）：有人維護，但大塊只比內建的好一點，還要三個平台都編得過。WebKit 也用自己的配置器。
 
 ## 待決定
 
-無。第 5 段的細節在那一段開始前決定。
+無。
 
 ## 之後的可能
 
