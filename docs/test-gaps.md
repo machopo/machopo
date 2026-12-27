@@ -820,6 +820,7 @@
 - `paint` 的 `lib.rs` 的 `border_ring` 把一條一條的邊框（`double`、`groove`）切成梯形時給裡面那一圈的圓角：不給也一樣，走到那裡的外圈沒有圓角，裡面也就沒有。
 - `media` 的 `player/video_renderer.rs` 的 `picture_at` 先比畫面的時間，再看它什麼時候該出現：時間剛好相等時算不算都一樣，那時該出現的時間也到了。
 - `media` 的 `player/video_renderer.rs` 的 `is_looked_at` 只在解碼器放掉過時說要叫醒影像的 thread：每次都叫也看不出，只是每拿一次畫面多看一次。
+- `renderer` 的 `child_process.rs` 在 Viz 退回 Browser 的 process 時叫醒等 GPU process 的影片（`FromBrowser::ViaBrowser` 的 `may_go_on`）：拿掉也看不出，緊接著的 `ContextLost` 會要每部影片重新送畫面，順便就再試一次。留著是因為叫醒是 `VideoDecoderFactory` 答應的事，不該靠別的訊息剛好在後面。
 - `viz` 的 `video_toolbox_video_decoder.rs` 裡，還沒解完的畫面拿著它的 session：先放掉也看不出，macOS 26 關掉 session 時會等手上的解完。留著是因為 Apple 的文件沒有這樣寫。
 - `viz` 的 `video_toolbox_video_decoder.rs` 告訴系統 VP9 的範圍是 full 還是 video：一律說 video 也看不出，`vpcC` 和要的輸出格式說的一樣時系統就不換算（只有其中一個錯才看得出，有測試）。照實說，是因為 Apple 的文件沒有這樣寫。
 - `viz_platform` 的 `video_toolbox.rs` 先看系統說的號碼，再看有沒有畫面：不看號碼也看不出，報錯的那幾張系統都沒有給畫面，照樣是錯。

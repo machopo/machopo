@@ -420,6 +420,7 @@ impl Playback {
             decoders: scheduler
                 .video_decoders()
                 .map_or_else(Vec::new, GpuVideoDecoders::factories),
+            own: Arc::new(media::OwnVideoDecoders),
         });
         let player = new(sinks, video, Box::new(self.teller()));
         player.set_volume(self.volume.get());
@@ -1421,7 +1422,7 @@ pub(super) mod tests {
                 }
                 _ => None,
             };
-            let size = is_video.then_some(Size::new(178, 146));
+            let size = is_video.then_some(Size::new(177, 145));
             assert_eq!(told.iter().find_map(is_size), Some(size), "{what}");
             // It is for whoever else draws it too.
             let picture = handle.picture().map(|picture| picture.size);

@@ -1147,6 +1147,10 @@ impl Shared {
             video.pictures.set_read_to(video_to.map(in_round));
         }
         match read {
+            // Not even its sound: whoever has another file for it is to go on to that.
+            Ok(Read::Track(_, Some(pictures))) if !self.can_decode(&pictures) => {
+                self.fail(state, Error::NotSupported);
+            }
             Ok(Read::Track(track, pictures)) => {
                 state.track = Some(track);
                 // It keeps the time of one that has no sound, too.

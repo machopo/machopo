@@ -108,12 +108,12 @@ fn child() {
             );
             std::process::exit(if exit == viz::GpuExit::Ended { 0 } else { 3 });
         }
-        // The same without the hardware's: in the place of the system's software.
+        // Viz, which ends as a video is to be decoded.
         #[cfg(target_os = "macos")]
-        Some("viz whose software sees white") => {
+        Some("viz that a video ends") => {
             let decoders = viz::PictureDecoderFactories {
                 hardware: None,
-                software: Some(Box::new(crate::video_element::White)),
+                software: Some(Box::new(crate::video_element::EndsIt)),
             };
             let sandbox = viz::GpuSandbox::BeforeViz;
             let exit = viz::run_gpu_process(channel, viz::Watchdog::Off, sandbox, decoders);
@@ -233,12 +233,15 @@ fn child() {
     }
 }
 
-/// Those that `hardware` makes, and no others.
+/// Those that `hardware` makes, and the system's own where they are for more than that.
 fn in_place_of_hardware(
     hardware: Box<dyn viz::PictureDecoderFactory>,
 ) -> viz::PictureDecoderFactories {
     viz::PictureDecoderFactories {
         hardware: Some(hardware),
+        #[cfg(target_os = "macos")]
+        software: Some(Box::new(viz::VideoToolboxDecoders)),
+        #[cfg(not(target_os = "macos"))]
         software: None,
     }
 }
@@ -385,14 +388,16 @@ fn launched_noting_its_end(
     launched_by(launching(role, size, ended))
 }
 
-/// A `GpuHost` with Viz in a process as [`launched`]'s, ticked by `vsync`
+/// A `GpuHost` with Viz in a process, as [`launched`]'s, ticked by `vsync`
 /// if it is given, in place of which none starts again: the host falls
 /// back to `sent`, which stands in for Viz threads of the browser's.
 pub(crate) fn launched_falling_back_to(
+    role: &'static str,
+    size: Size,
     sent: Sender<VizMsg>,
     vsync: Option<Box<dyn viz::VSyncSource>>,
 ) -> (GpuHost, Receiver<VizHostMsg>) {
-    let GpuLauncher::Process { start, output, .. } = launching("viz", Size::new(1, 1), None) else {
+    let GpuLauncher::Process { start, output, .. } = launching(role, size, None) else {
         unreachable!("a process's launcher");
     };
     let started = AtomicBool::new(false);
@@ -791,7 +796,8 @@ fn a_gpu_process_that_crashed_is_started_again_and_draws() {
 fn a_gpu_process_none_starts_again_in_place_of_falls_back_without_its_display() {
     let (display, seen) = Display::watched(true);
     let (fallen_back_to, sent) = unbounded();
-    let (mut host, from_viz) = launched_falling_back_to(fallen_back_to, Some(display));
+    let (mut host, from_viz) =
+        launched_falling_back_to("viz", Size::new(1, 1), fallen_back_to, Some(display));
     let forward = seen
         .forwarding
         .try_recv()

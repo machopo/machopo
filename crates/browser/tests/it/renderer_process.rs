@@ -1420,7 +1420,12 @@ fn a_renderer_is_given_a_channel_to_a_gpu_process_started_again_with_its_grants(
 #[test]
 fn once_no_gpu_process_runs_renderers_send_by_the_browser() {
     let (fallen_back_to, sent) = crossbeam_channel::unbounded();
-    let (mut gpu, from_viz) = crate::gpu_process::launched_falling_back_to(fallen_back_to, None);
+    let (mut gpu, from_viz) = crate::gpu_process::launched_falling_back_to(
+        "viz",
+        gfx::Size::new(1, 1),
+        fallen_back_to,
+        None,
+    );
     // Viz's queue, noting each process whose channel it hears is over.
     let (sent, channels_gone) = {
         let (to_check, checked) = crossbeam_channel::unbounded();

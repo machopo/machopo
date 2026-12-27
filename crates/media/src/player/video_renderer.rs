@@ -18,7 +18,7 @@ use crate::audio_clock::{duration_of, frames};
 use crate::packet_times::time_of;
 use crate::video::{VideoConfig, VideoInfo, VideoPacket};
 use crate::video_decoder::{
-    Received, Sent, VideoDecoder, VideoDecoderError, VideoDecoderFactory, Wake,
+    NoDecoder, Received, Sent, VideoDecoder, VideoDecoderError, VideoDecoderFactory, Wake,
 };
 use crate::video_frame::VideoFrame;
 use crate::video_image::GpuImage;
@@ -37,6 +37,11 @@ const NEAR: Duration = Duration::from_millis(1);
 /// others. Who comes back sooner notices nothing. (Chromium keeps one that is
 /// paused for 15 seconds, and Firefox for 5.)
 const LEFT: Duration = Duration::from_secs(10);
+
+/// How many times in a row the process may go that has the decoder, before that has
+/// given a picture, and another is waited for: it may be for what is in the file that
+/// it goes. (Firefox's `media.rdd-process.max-crashes`.)
+const MOST_GONE: u32 = 2;
 
 /// The pictures of a file that has some, if anybody is to see them.
 pub(super) struct Video {
@@ -72,6 +77,13 @@ struct Worker {
     decoders: Vec<Arc<dyn VideoDecoderFactory>>,
     /// Which of them the decoder is of, if it is of any.
     made_by: Option<usize>,
+    /// What makes the one of this process.
+    own: Arc<dyn VideoDecoderFactory>,
+    /// There is no decoder till there is a process that has one: this is called once
+    /// that may be so, for as long as it is kept.
+    waits: Option<Wake>,
+    /// How many times such a process has gone since a decoder gave a picture.
+    gone: u32,
     answer: Answer,
     /// What the decoder didn't take.
     unsent: Option<Arc<Coded>>,
@@ -155,6 +167,9 @@ impl Video {
                 given: Vec::new(),
                 decoders: output.decoders.clone(),
                 made_by: None,
+                own: Arc::clone(&output.own),
+                waits: None,
+                gone: 0,
                 answer: Answer::None,
                 unsent: None,
                 is_finished: false,
@@ -197,31 +212,45 @@ impl Video {
 /// All of this may take as long as it takes to decode a picture, or longer.
 impl Worker {
     /// Another decoder. Returns how many of its pictures others may have, and
-    /// whether it may be lost.
+    /// whether it may be lost; or none, if it has to wait for one.
     fn open_decoder(
         &mut self,
         config: Arc<VideoConfig>,
         signal: &Arc<Signal>,
-    ) -> Result<(usize, bool), Error> {
+    ) -> Result<Option<(usize, bool)>, Error> {
         // There may be only so many at a time.
         self.decoder = None;
         let signal = Arc::clone(signal);
         let wake: Wake = Arc::new(move || signal.ring());
-        let mut theirs = self.decoders.iter().enumerate();
-        let made = theirs.find_map(|(at, factory)| {
-            let decoder = factory.create(&config, Arc::clone(&wake))?;
-            Some((at, decoder))
-        });
+        let is_own = self.own.can_decode(&config);
+        let mut made = None;
+        for (at, factory) in self.decoders.iter().enumerate() {
+            match factory.create(&config, Arc::clone(&wake)) {
+                Ok(decoder) => {
+                    made = Some((at, decoder));
+                    break;
+                }
+                // It isn't waited for where there is one that never goes.
+                Err(NoDecoder::Yet) if !is_own => {
+                    self.waits = Some(wake);
+                    return Ok(None);
+                }
+                Err(NoDecoder::Yet | NoDecoder::Never(_)) => {}
+            }
+        }
         self.made_by = made.as_ref().map(|(at, _)| *at);
         let may_be_lost = made.is_some();
         let decoder = match made {
             Some((_, decoder)) => decoder,
-            None => crate::video_decoder(&config)?,
+            None => self.own.create(&config, wake).map_err(|none| match none {
+                NoDecoder::Never(error) => error,
+                NoDecoder::Yet => Error::NotSupported,
+            })?,
         };
         let most_held = decoder.most_held();
         (self.decoder, self.config) = (Some(decoder), Some(config));
         self.forget();
-        Ok((most_held, may_be_lost))
+        Ok(Some((most_held, may_be_lost)))
     }
 
     /// The decoder has nothing by now.
@@ -243,6 +272,7 @@ impl Worker {
         let received = self.decoder.as_mut().map(|decoder| decoder.receive());
         match received.transpose().map_err(|error| self.failed(error))? {
             Some(Received::Picture(frame)) => {
+                self.gone = 0;
                 self.given
                     .extend(frame.gpu_image.as_ref().map(Arc::downgrade));
                 return Ok(Some(frame));
@@ -298,12 +328,23 @@ impl Worker {
     /// The decoder is of no use any more.
     fn failed(&mut self, error: VideoDecoderError) -> VideoDecoderError {
         self.decoder = None;
-        if error == VideoDecoderError::Lost
-            && let Some(at) = self.made_by.take()
-        {
-            // Another one of the same would be too, most likely; and those before it
-            // had none.
-            self.decoders.drain(..=at);
+        let made_by = self.made_by.take();
+        match (error, made_by) {
+            (VideoDecoderError::Lost, Some(at)) => {
+                // Another one of the same would be too, most likely; and those before it
+                // had none.
+                self.decoders.drain(..=at);
+            }
+            (VideoDecoderError::Gone, Some(_)) => {
+                self.gone = self.gone.saturating_add(1);
+                let config = self.config.as_ref();
+                let is_own = config.is_some_and(|config| self.own.can_decode(config));
+                if is_own || self.gone > MOST_GONE {
+                    self.decoders.clear();
+                }
+            }
+            (VideoDecoderError::Lost | VideoDecoderError::Gone, None)
+            | (VideoDecoderError::File(_), _) => {}
         }
         error
     }
@@ -425,6 +466,12 @@ impl State {
 }
 
 impl Shared {
+    /// Whether tracks like `config` are decoded, as far as is known before they are.
+    pub(super) fn can_decode(&self, config: &VideoConfig) -> bool {
+        let output = self.video.as_ref();
+        output.is_none_or(|output| output.can_decode(config))
+    }
+
     /// Something has changed that the pictures go by.
     pub(super) fn see_to_pictures(self: &Arc<Self>, state: &mut State) {
         let now = TimeTicks::now();
@@ -519,7 +566,7 @@ impl Shared {
                     let mut state = self.lock();
                     let time = state.seen_at(TimeTicks::now());
                     match (opened, &mut state.video) {
-                        (Some(Ok((most_held, may_be_lost))), Some(video)) => {
+                        (Some(Ok(Some((most_held, may_be_lost)))), Some(video)) => {
                             let pictures = &mut video.pictures;
                             pictures.set_decoder(most_held, may_be_lost, time);
                         }
@@ -587,6 +634,8 @@ impl Shared {
                     drop(state);
                     let most = until.map(|until| until.saturating_since(now));
                     self.signal.wait(most);
+                    // It may be that which it was woken for.
+                    worker.waits = None;
                     if matches!(worker.answer, Answer::Working | Answer::Full) {
                         worker.answer = Answer::None;
                     }
@@ -657,7 +706,7 @@ impl Shared {
             return;
         };
         match error {
-            VideoDecoderError::Lost => video.pictures.lost(),
+            VideoDecoderError::Lost | VideoDecoderError::Gone => video.pictures.lost(),
             // Where it was sent meanwhile, the file may be as it should.
             VideoDecoderError::File(_) if video.pictures.needs_reset() => {}
             VideoDecoderError::File(error) => self.fail(state, error),
@@ -698,6 +747,7 @@ fn next_step(state: &State, worker: &Worker, now: TimeTicks) -> Step {
         let is_of_another = !has_own && worker.config.as_ref() != Some(pictures.config());
         let has_packet = has_own || (pictures.has_packets() && !is_of_another);
         match worker.answer {
+            _ if worker.waits.is_some() => {}
             _ if worker.decoder.is_none() => return Step::OpenDecoder,
             // This one has given all that it had, and is of no more use.
             _ if is_of_another && pictures.is_drained() => return Step::OpenDecoder,

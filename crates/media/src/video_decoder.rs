@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use crate::Error;
+use crate::supported_types::Decoders;
 use crate::video::{VideoConfig, VideoPacket};
 use crate::video_frame::VideoFrame;
 
@@ -74,6 +75,9 @@ pub enum VideoDecoderError {
     /// another decoder may take over. It can't always start at the last key that
     /// was sent, as this one may still have owed pictures from before that.
     Lost,
+    /// The process that it was in has gone, whatever the decoder could do: another
+    /// of the same may do it, once there is such a process again.
+    Gone,
 }
 
 impl From<Error> for VideoDecoderError {
@@ -87,13 +91,39 @@ impl From<Error> for VideoDecoderError {
 /// too often does no harm.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
-/// Makes decoders that do their work elsewhere: whoever plays a file is given
-/// some of these, as an [`AudioSinkFactory`](crate::AudioSinkFactory), and tries
-/// what each makes in its turn before it
-/// [decodes the file itself](crate::video_decoder) (Chromium's
-/// `media::DecoderSelector`).
+/// Makes decoders of one kind: whoever plays a file is given some of these, as an
+/// [`AudioSinkFactory`](crate::AudioSinkFactory), and tries what each makes in its
+/// turn (Chromium's `media::DecoderSelector`).
 pub trait VideoDecoderFactory: Send + Sync {
+    /// Whether it has decoders for tracks like `config`, though there may be none
+    /// yet: only if that is sure before any has tried.
+    fn can_decode(&self, config: &VideoConfig) -> bool;
+
     /// One for tracks like `config`, if there is one to try. Whether it can do
     /// it may turn out later: it is [`Lost`](VideoDecoderError::Lost) then.
-    fn create(&self, config: &VideoConfig, wake: Wake) -> Option<Box<dyn VideoDecoder>>;
+    fn create(&self, config: &VideoConfig, wake: Wake) -> Result<Box<dyn VideoDecoder>, NoDecoder>;
+}
+
+/// Why a factory makes no decoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoDecoder {
+    /// It has none for such a track, and won't.
+    Never(Error),
+    /// There is no process now that would have it, but there may be one soon. Once
+    /// that may have changed, the [`Wake`] is called that was given for the decoder,
+    /// if whoever gave it still keeps it.
+    Yet,
+}
+
+/// Those of [this process](crate::video_decoder).
+pub struct OwnVideoDecoders;
+
+impl VideoDecoderFactory for OwnVideoDecoders {
+    fn can_decode(&self, config: &VideoConfig) -> bool {
+        Decoders::of_this_process().can_decode_pictures(config.codec)
+    }
+
+    fn create(&self, config: &VideoConfig, _: Wake) -> Result<Box<dyn VideoDecoder>, NoDecoder> {
+        crate::video_decoder(config).map_err(NoDecoder::Never)
+    }
 }

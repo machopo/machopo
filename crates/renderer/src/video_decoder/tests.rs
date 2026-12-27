@@ -46,6 +46,14 @@ struct Gpu {
     heard: Arc<Mutex<Vec<(u64, Heard)>>>,
     /// None is started in its place any more.
     was_the_last: Arc<AtomicBool>,
+    /// It has gone, though its channel is taken to be open yet.
+    is_dead: Arc<AtomicBool>,
+    /// The same, till someone tells it something: another has come by then.
+    is_replaced: Arc<AtomicBool>,
+    /// It comes only as someone has asked for it.
+    is_late: Arc<AtomicBool>,
+    /// Its channel takes no message, as if each were too large.
+    refuses: Arc<AtomicBool>,
 }
 
 impl DecoderChannel for Gpu {
@@ -54,12 +62,21 @@ impl DecoderChannel for Gpu {
     }
 
     fn open_channel(&self) -> Option<u64> {
+        if self.is_late.swap(false, Ordering::SeqCst) {
+            return None;
+        }
         *self.channel.lock().unwrap()
     }
 
     fn send(&self, channel: u64, msg: &ToVideoDecoder) -> Result<(), SendError> {
-        if self.open_channel() != Some(channel) {
+        if self.is_replaced.swap(false, Ordering::SeqCst) {
+            *self.channel.lock().unwrap() = Some(channel + 1);
+        }
+        if self.open_channel() != Some(channel) || self.is_dead.load(Ordering::SeqCst) {
             return Err(SendError::Gone);
+        }
+        if self.refuses.load(Ordering::SeqCst) {
+            return Err(SendError::Refused);
         }
         let heard = match &msg.msg {
             VideoDecoderMsg::Create(config) => Heard::Create(
@@ -164,11 +181,11 @@ enum Answered {
     Picture(u64),
     NeedsPacket,
     Working,
-    Lost,
+    Over(Over),
 }
 
 impl Player {
-    fn send(&mut self) -> Result<Sent, Lost> {
+    fn send(&mut self) -> Result<Sent, Over> {
         self.decoder.send(&[7], None)
     }
 
@@ -180,7 +197,7 @@ impl Player {
             }
             Ok(Received::NeedsPacket) => (Answered::NeedsPacket, None),
             Ok(Received::Working) => (Answered::Working, None),
-            Err(Lost) => (Answered::Lost, None),
+            Err(over) => (Answered::Over(over), None),
         }
     }
 
@@ -247,9 +264,9 @@ fn a_packet_that_is_too_long_is_for_another_decoder() {
     assert_eq!(player.send(), Ok(Sent::Taken));
     process.heard();
     let too_long = vec![0; MAX_PACKET_BYTES + 1];
-    assert_eq!(player.decoder.send(&too_long, None), Err(Lost));
-    assert_eq!(player.send(), Err(Lost));
-    player.assert_answers(Answered::Lost);
+    assert_eq!(player.decoder.send(&too_long, None), Err(Over::Lost));
+    assert_eq!(player.send(), Err(Over::Lost));
+    player.assert_answers(Answered::Over(Over::Lost));
     assert_eq!(process.heard(), []);
 }
 
@@ -405,11 +422,11 @@ fn one_that_cant_go_on_is_lost() {
     process.says(id, VideoDecoderClientMsg::Lost);
     assert!(player.was_woken());
     process.heard();
-    assert_eq!(player.send(), Err(Lost));
+    assert_eq!(player.send(), Err(Over::Lost));
     let shown = player.takes(0);
-    player.assert_answers(Answered::Lost);
+    player.assert_answers(Answered::Over(Over::Lost));
     process.has_picture(id, 0, 1);
-    player.assert_answers(Answered::Lost);
+    player.assert_answers(Answered::Over(Over::Lost));
     assert_eq!(process.heard(), [(id, Heard::Release(1))]);
     drop(shown);
     assert_eq!(process.heard(), [(id, Heard::Release(0))]);
@@ -432,13 +449,13 @@ fn decoders_go_with_their_gpu_process() {
 
     // Known before the IO thread has heard it, by who has something to say.
     *process.gpu.channel.lock().unwrap() = Some(CHANNEL + 1);
-    assert_eq!(second.send(), Err(Lost));
+    assert_eq!(second.send(), Err(Over::Gone));
     process.heard();
     let mut third = process.player();
     process.decoders.gone(CHANNEL);
     for player in [&mut first, &mut second] {
         assert!(player.was_woken());
-        player.assert_answers(Answered::Lost);
+        player.assert_answers(Answered::Over(Over::Gone));
     }
     assert!(!third.was_woken());
     assert_eq!(third.send(), Ok(Sent::Taken));
@@ -459,15 +476,128 @@ fn decoders_go_with_their_gpu_process() {
     assert!(!first.was_woken());
     drop((shown, first, second));
     assert_eq!(process.heard(), [], "of no use to the next");
+}
 
-    // None has come yet, or none ever will.
-    *process.gpu.channel.lock().unwrap() = None;
-    assert!(
-        process
-            .decoders
-            .create(Hardware, VideoCodec::H264, SIZE, &[], Arc::new(|| ()))
-            .is_none()
-    );
+/// Until there is a GPU process, someone who plays a video waits for it, and is woken
+/// once it comes, or once none will: if they still wait.
+#[test]
+fn a_video_waits_for_a_gpu_process() {
+    let process = Process::new();
+    let come = |channel| *process.gpu.channel.lock().unwrap() = channel;
+    let try_one = |woken: &Arc<AtomicBool>| {
+        let wakes = Arc::clone(woken);
+        let wake: Wake = Arc::new(move || wakes.store(true, Ordering::SeqCst));
+        let made =
+            process
+                .decoders
+                .create(Hardware, VideoCodec::H264, SIZE, &[], Arc::clone(&wake));
+        (made, wake)
+    };
+    let [first, second, third] = [(); 3].map(|()| Arc::<AtomicBool>::default());
+    let was_woken = |woken: &Arc<AtomicBool>| woken.swap(false, Ordering::SeqCst);
+
+    // Before the first has come.
+    come(None);
+    let (none, waits) = try_one(&first);
+    assert_eq!(none.err(), Some(NoDecoder::Yet));
+    let (none, has_left) = try_one(&second);
+    assert_eq!(none.err(), Some(NoDecoder::Yet));
+    drop(has_left);
+    assert_eq!(process.heard(), []);
+    come(Some(CHANNEL));
+    process.decoders.may_go_on();
+    assert!(was_woken(&first));
+    assert!(!was_woken(&second));
+    // Once.
+    process.decoders.may_go_on();
+    assert!(!was_woken(&first));
+    drop(waits);
+    let (made, _) = try_one(&first);
+    let decoder = made.expect("one to try");
+    process.heard();
+
+    // It has gone, which nobody has heard yet, but who tells it something.
+    process.gpu.is_dead.store(true, Ordering::SeqCst);
+    let (none, waits) = try_one(&third);
+    assert_eq!(none.err(), Some(NoDecoder::Yet));
+    process.decoders.gone(CHANNEL);
+    drop(decoder);
+    assert!(!was_woken(&third));
+    process.gpu.is_dead.store(false, Ordering::SeqCst);
+    come(Some(CHANNEL + 1));
+    process.decoders.may_go_on();
+    assert!(was_woken(&third));
+    drop(waits);
+    process.heard();
+    assert!(try_one(&third).0.is_ok());
+    assert_eq!(process.heard().len(), 2, "made, and closed");
+
+    // Many who come and go leave nothing behind.
+    come(None);
+    for _ in 0..9 {
+        assert_eq!(try_one(&third).0.err(), Some(NoDecoder::Yet));
+    }
+    assert_eq!(process.decoders.0.state().waiting.len(), 1);
+    // There is no other.
+    let (none, waits) = try_one(&first);
+    assert_eq!(none.err(), Some(NoDecoder::Yet));
+    process.gpu.was_the_last.store(true, Ordering::SeqCst);
+    process.decoders.may_go_on();
+    assert!(was_woken(&first));
+    drop(waits);
+    let never = NoDecoder::Never(media::Error::NotSupported);
+    assert_eq!(try_one(&first).0.err(), Some(never));
+}
+
+/// The next has come by the time that someone finds that the last has gone.
+#[test]
+fn a_video_goes_on_with_the_next_gpu_process() {
+    let process = Process::new();
+    process.gpu.is_replaced.store(true, Ordering::SeqCst);
+    let made = process
+        .decoders
+        .create(Hardware, VideoCodec::H264, SIZE, &[], Arc::new(|| ()));
+    assert_eq!(made.expect("one to try").0.channel, CHANNEL + 1);
+}
+
+/// Nobody is told of one that came as it was asked for: it is there already.
+#[test]
+fn a_gpu_process_may_come_as_it_is_asked_for() {
+    let process = Process::new();
+    process.gpu.is_late.store(true, Ordering::SeqCst);
+    let made = process
+        .decoders
+        .create(Hardware, VideoCodec::H264, SIZE, &[], Arc::new(|| ()));
+    assert!(made.is_ok());
+}
+
+/// Whoever plays a video is told whether another may do it once there is another process:
+/// what comes first counts.
+#[test]
+fn a_decoder_that_cant_isnt_one_whose_process_has_gone() {
+    let process = Process::new();
+    let packet = VideoPacket {
+        data: [7; 5].as_slice().into(),
+        time: None,
+        duration: Duration::from_millis(40),
+        is_key: true,
+    };
+    let (mut decoder, _) = process.plays();
+    process.gpu.refuses.store(true, Ordering::SeqCst);
+    assert_eq!(decoder.send(&packet), Err(VideoDecoderError::Lost));
+    process.gpu.refuses.store(false, Ordering::SeqCst);
+    let (mut other, id) = process.plays();
+    process.says(id, VideoDecoderClientMsg::Lost);
+    let (mut third, _) = process.plays();
+    process.decoders.gone(CHANNEL);
+    for (decoder, error) in [
+        (&mut decoder, VideoDecoderError::Lost),
+        (&mut other, VideoDecoderError::Lost),
+        (&mut third, VideoDecoderError::Gone),
+    ] {
+        assert_eq!(decoder.receive().err(), Some(error));
+        assert_eq!(decoder.send(&packet), Err(error));
+    }
 }
 
 /// There is no decoder to try for a video that is too small, or whose file has
@@ -480,7 +610,7 @@ fn some_videos_are_not_for_the_gpu() {
         let decoder = process
             .decoders
             .create(Hardware, VideoCodec::H264, size, extra_data, wake);
-        decoder.is_some()
+        decoder.is_ok()
     };
     let most = vec![0; protocol::video_decoder::MAX_EXTRA_DATA_BYTES];
     let more = vec![0; most.len() + 1];
@@ -513,7 +643,7 @@ fn a_player_tries_the_systems_software_after_the_hardware() {
         });
         by.collect::<Vec<_>>()
     };
-    let small = Size::new(16, 16);
+    let small = Size::new(2, 2);
     let (h264, vp9) = (media::VideoCodec::H264, media::VideoCodec::Vp9);
     let is_macos = cfg!(target_os = "macos");
     let expected: &[_] = if is_macos {
@@ -539,8 +669,24 @@ fn what_the_systems_software_decodes_is_known() {
         assert_eq!(decoders.can_decode(VideoCodec::H264), is_macos);
         assert!(!decoders.can_decode(VideoCodec::Vp9));
     }
+    // Of what makes a player's, the first is the hardware, which may refuse any.
+    let sure = |codec, size| {
+        let config = VideoConfig {
+            size,
+            ..track(codec)
+        };
+        let factories = decoders.factories().into_iter();
+        factories
+            .map(|factory| factory.can_decode(&config))
+            .collect::<Vec<_>>()
+    };
+    let (h264, vp9) = (media::VideoCodec::H264, media::VideoCodec::Vp9);
+    assert_eq!(sure(h264, SIZE), [false, is_macos]);
+    assert_eq!(sure(vp9, SIZE), [false, false]);
+    assert_eq!(sure(h264, Size::new(8200, 16)), [false, false]);
     gpu.was_the_last.store(true, Ordering::SeqCst);
     assert!(!decoders.can_decode(VideoCodec::H264));
+    assert_eq!(sure(h264, SIZE), [false, false]);
 }
 
 /// What makes no sense, of a GPU process that something took over, has whoever
@@ -601,11 +747,11 @@ fn one_that_doesnt_answer_is_lost() {
     assert_eq!(other.send(), Ok(Sent::Taken));
     look(&process, 1);
     assert!(player.was_woken());
-    player.assert_answers(Answered::Lost);
+    player.assert_answers(Answered::Over(Over::Lost));
     assert!(!other.was_woken());
     other.assert_answers(Answered::Working);
     look(&process, MOST_SILENT_LOOKS);
-    other.assert_answers(Answered::Lost);
+    other.assert_answers(Answered::Over(Over::Lost));
 }
 
 /// The ten seconds are counted from when it is its turn: not while whoever plays
@@ -642,7 +788,7 @@ fn it_is_only_waited_for_when_it_is_its_turn() {
     look(MOST_SILENT_LOOKS);
     player.assert_answers(Answered::Working);
     look(1);
-    player.assert_answers(Answered::Lost);
+    player.assert_answers(Answered::Over(Over::Lost));
 }
 
 /// Someone looks while a decoder is waited for, and no longer.
@@ -678,7 +824,7 @@ fn no_one_looks_when_there_is_nothing_to_see() {
             }
         };
         wait_until(&mut || player.was_woken());
-        player.assert_answers(Answered::Lost);
+        player.assert_answers(Answered::Over(Over::Lost));
         wait_until(&mut || watch(&process) == Watch::None);
         drop(player);
         process.heard();

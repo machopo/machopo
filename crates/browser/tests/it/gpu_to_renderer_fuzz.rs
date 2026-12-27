@@ -17,14 +17,15 @@
 //! browser's grants Viz has, or sends bytes as they come, to whichever
 //! destination; the browser tells the renderer of grants, or gives it a
 //! channel to another GPU process; the renderer sends a sink a message, or a
-//! tile's pixels in a region, or plays a video.
+//! tile's pixels in a region, or plays a video, which waits while there is no
+//! GPU process.
 //!
 //! What it looks for: a panic, on the renderer's IO thread or its compositor
 //! thread; a channel that is over for a message the renderer takes, or isn't
 //! for one it doesn't; a message of the renderer's that waits though the GPU
 //! process said Viz has the grants; a decoder that is sent what an honest
 //! renderer would be ended for, or that doesn't have each of its pictures back
-//! once; and a renderer that, whatever a GPU process sent it, no longer hears
+//! once; a video that waits, and doesn't hear of the next GPU process; and a renderer that, whatever a GPU process sent it, no longer hears
 //! its browser, or doesn't draw by the next GPU process.
 
 use std::collections::HashMap;
@@ -52,7 +53,7 @@ use protocol::viz::{
     VideoDecoderId,
 };
 use renderer::video_decoder::{
-    GpuVideoDecoder, GpuVideoDecoders, HeldPicture, Lost, Received as Answer, Sent,
+    GpuVideoDecoder, GpuVideoDecoders, HeldPicture, Received as Answer, Sent,
 };
 use serde::Serialize;
 use serde::ser::SerializeTuple;
@@ -82,6 +83,9 @@ const MOST_TILES: u32 = 64;
 /// The most videos the renderer has at a time.
 const MOST_VIDEOS: usize = 3;
 
+/// What a decoder calls whenever it has another answer.
+type Wake = Arc<dyn Fn() + Send + Sync>;
+
 /// What an input came to.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Outcome {
@@ -96,6 +100,8 @@ pub struct Outcome {
     pub pictures: usize,
     /// How many of them it read.
     pub read: usize,
+    /// How many videos waited for a GPU process, and heard of one.
+    pub waited: usize,
 }
 
 /// `bytes` as they are, with nothing around them: a tuple of bytes is
@@ -263,10 +269,10 @@ impl Video {
                 Ok(Answer::Picture(picture)) => pictures.push(picture.held),
                 Ok(Answer::NeedsPacket) if !self.has_finished => {
                     let sent = self.decoder.send(&[1], None);
-                    assert!(matches!(sent, Ok(Sent::Taken) | Err(Lost)), "{sent:?}");
+                    assert!(matches!(sent, Ok(Sent::Taken) | Err(_)), "{sent:?}");
                     return pictures;
                 }
-                Ok(Answer::NeedsPacket | Answer::Working) | Err(Lost) => return pictures,
+                Ok(Answer::NeedsPacket | Answer::Working) | Err(_) => return pictures,
             }
         }
     }
@@ -334,6 +340,8 @@ struct Renderer {
     videos: Vec<Video>,
     /// Pictures that its videos show.
     shown: Vec<HeldPicture>,
+    /// What wakes the videos that wait for a GPU process, and what hears of it.
+    waiting: Vec<(Wake, Receiver<()>)>,
     /// The renderer as whom the browser gives its ends of the channels.
     given_ends: local::Child,
     /// The browser's end of its channel to the renderer, and what the
@@ -382,6 +390,7 @@ impl Renderer {
             compositor,
             videos: Vec::new(),
             shown: Vec::new(),
+            waiting: Vec::new(),
             given_ends,
             browser,
             echoed,
@@ -438,6 +447,10 @@ impl Renderer {
         )
         .expect("an end it was given");
         assert!(channel > self.channel, "{channel}, after {}", self.channel);
+        for (_wake, woken) in self.waiting.drain(..) {
+            assert_eq!(woken.try_recv(), Ok(()), "one that waits hears of it");
+            self.outcome.waited += 1;
+        }
         self.channel = channel;
         (self.known, self.granted) = (grants, 0);
         (self.posted, self.heard) = (0, 0);
@@ -611,7 +624,7 @@ impl Renderer {
         let Some(video) = self.videos.get_mut(which) else {
             let (wake, woken) = unbounded();
             // The video may have gone.
-            let wake = Arc::new(move || {
+            let wake: Wake = Arc::new(move || {
                 wake.send(()).ok();
             });
             let codec = match does % 2 {
@@ -623,10 +636,14 @@ impl Renderer {
                 codec,
                 PICTURE_INFO.size,
                 rest,
-                wake,
+                Arc::clone(&wake),
             );
-            assert_eq!(decoder.is_some(), self.gpu.is_some());
-            if let (Some(decoder), Some(gpu)) = (decoder, &mut self.gpu) {
+            assert_eq!(decoder.is_ok(), self.gpu.is_some());
+            if decoder.is_err() {
+                self.waiting.push((wake, woken));
+                return;
+            }
+            if let (Ok(decoder), Some(gpu)) = (decoder, &mut self.gpu) {
                 gpu.hear_decoders();
                 let id = gpu.made.take().expect("the GPU process is to make one");
                 self.videos.push(Video {
@@ -851,6 +868,7 @@ fn an_inputs_steps_are_taken() {
         sent,
         pictures: 0,
         read: 0,
+        waited: 0,
     };
     assert_eq!(run(&[]), Outcome::default());
     // What Viz tells a sink's client, and how many grants it has.
@@ -971,6 +989,24 @@ fn a_video_is_played_whatever_its_decoder_says() {
     // The next one says that it has one of theirs: it has that back.
     let input = [&begins, &another, &picture_of_first, &asks];
     assert_eq!(run_all(&input), (1, 0));
+}
+
+/// One that begins while there is no GPU process hears of the next, once.
+#[test]
+fn a_video_that_waits_hears_of_the_next_gpu_process() {
+    let begins = step(9, &[0, 0, 1]);
+    let another = step(7, &[0]);
+    let ends_the_channel = step(3, &[3, 7]);
+    let input = [
+        &ends_the_channel,
+        &begins,
+        &begins,
+        &another,
+        &another,
+        &begins,
+    ];
+    let outcome = run(&input.map(Vec::as_slice).concat());
+    assert_eq!((outcome.ended, outcome.waited), (1, 2), "{outcome:?}");
 }
 
 /// A picture is read as the GPU process that has it says, whatever that says before;

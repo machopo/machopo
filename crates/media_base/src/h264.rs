@@ -3,6 +3,8 @@
 //! may come before one that is shown earlier. By the numbers of ITU-T H.264's
 //! sections.
 
+use std::ops::Range;
+
 use gfx::{Rect, Size};
 
 use crate::BitReader;
@@ -131,9 +133,40 @@ impl<'a> ParameterSets<'a> {
     }
 }
 
+/// Which picture parameter set `slice` is decoded by: its number (7.3.3).
+pub fn pps_of_slice(slice: &[u8]) -> Option<u32> {
+    // Three numbers of 32 bits, as long as they can be, and what is escaped of them.
+    const LONGEST: usize = 40;
+    let data = slice.get(1..)?;
+    let data = without_escapes(data.get(..LONGEST).unwrap_or(data));
+    let mut bits = BitReader::new(&data);
+    // Its first block, and of what kind it is.
+    bits.unsigned()?;
+    bits.unsigned()?;
+    pps_number(&mut bits)
+}
+
+/// The number of `pps`, a picture parameter set, and that of the sequence parameter set
+/// that it goes with (7.3.2.2).
+pub fn numbers_of_pps(pps: &[u8]) -> Option<(u32, u32)> {
+    let data = without_escapes(pps.get(1..)?);
+    let mut bits = BitReader::new(&data);
+    Some((pps_number(&mut bits)?, sps_number(&mut bits)?))
+}
+
+fn pps_number(bits: &mut BitReader<'_>) -> Option<u32> {
+    bits.unsigned().filter(|number| *number <= 255)
+}
+
+fn sps_number(bits: &mut BitReader<'_>) -> Option<u32> {
+    bits.unsigned().filter(|number| *number <= 31)
+}
+
 /// What a sequence parameter set says of the pictures after it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sps {
+    /// Its number, which there are others besides.
+    pub number: u32,
     /// Whether the samples are 4:2:0 of 8 bits.
     pub is_8_bit_420: bool,
     /// Whether a picture may be of two fields, each every other row.
@@ -155,16 +188,44 @@ pub struct Sps {
 impl Sps {
     /// What `unit` says. None if it isn't one, or says what can't be.
     pub fn read(unit: &[u8]) -> Option<Self> {
-        if UnitKind::of(unit) != UnitKind::Sps {
-            return None;
+        let (_, data) = split_set(unit)?;
+        Self::read_data(&data).map(|(sps, _)| sps)
+    }
+
+    /// `unit` as if nothing were cropped of its pictures. None if it can't be read.
+    pub fn uncropped(unit: &[u8]) -> Option<Vec<u8>> {
+        let (head, data) = split_set(unit)?;
+        let (_, crop) = Self::read_data(&data)?;
+        let mut rest = BitReader::new(&data);
+        let mut bits = Vec::with_capacity(data.len().saturating_mul(8));
+        while let Some(bit) = rest.flag() {
+            // The first of them says whether there are others.
+            let at = rest.position().saturating_sub(1);
+            if at == crop.start {
+                bits.push(false);
+            } else if !crop.contains(&at) {
+                bits.push(bit);
+            }
         }
-        let data = without_escapes(unit.get(1..)?);
-        let mut bits = BitReader::new(&data);
+        let byte = |bits: &[bool]| {
+            let byte = bits
+                .iter()
+                .fold(0_u8, |byte, bit| byte << 1 | u8::from(*bit));
+            byte << 8_usize.saturating_sub(bits.len())
+        };
+        let mut data: Vec<u8> = bits.chunks(8).map(byte).collect();
+        // The last bit that is 1 is its end.
+        while data.pop_if(|byte| *byte == 0).is_some() {}
+        Some([&[head], &*with_escapes(&data)].concat())
+    }
+
+    /// What a set whose bytes are `data` says, and which of its bits say what is cropped.
+    fn read_data(data: &[u8]) -> Option<(Self, Range<usize>)> {
+        let mut bits = BitReader::new(data);
         let profile = u8::try_from(bits.bits(8)?).ok()?;
         let limits = bits.bits(8)?;
         let level = bits.bits(8)?;
-        // Its number.
-        bits.unsigned()?;
+        let number = sps_number(&mut bits)?;
         let samples = Samples::read(profile, &mut bits)?;
         // There are no more kinds.
         if samples.chroma_format > 3 {
@@ -191,12 +252,14 @@ impl Sps {
         // How motion is said.
         bits.flag()?;
         let coded_size = Size::new(blocks_across.checked_mul(16)?, blocks_down.checked_mul(16)?);
+        let crop = bits.position();
         let visible_rect = if bits.flag()? {
             let (across, down) = samples.crop_unit();
             read_crop(&mut bits, coded_size, (across, down.checked_mul(fields)?))?
         } else {
             Rect::new(0, 0, coded_size.width, coded_size.height)
         };
+        let crop = crop..bits.position();
         let vui = if bits.flag()? {
             Vui::read(&mut bits)?
         } else {
@@ -211,7 +274,8 @@ impl Sps {
             let said = vui.reorder_depth.or(is_intra_only.then_some(0));
             said.unwrap_or(most).min(most)
         };
-        Some(Self {
+        let sps = Self {
+            number,
             is_8_bit_420: samples.is_8_bit_420(),
             has_fields,
             coded_size,
@@ -220,8 +284,18 @@ impl Sps {
             matrix: vui.matrix.unwrap_or(2),
             is_full_range: vui.is_full_range,
             reorder_depth: usize::try_from(reorder_depth).ok()?,
-        })
+        };
+        Some((sps, crop))
     }
+}
+
+/// The head of `unit`, and what is in it. None if it isn't a sequence parameter set.
+fn split_set(unit: &[u8]) -> Option<(u8, Vec<u8>)> {
+    if UnitKind::of(unit) != UnitKind::Sps {
+        return None;
+    }
+    let (head, data) = unit.split_first()?;
+    Some((*head, without_escapes(data)))
 }
 
 /// Of what kind samples are: the first that a sequence parameter set says after its
@@ -288,6 +362,25 @@ fn without_escapes(data: &[u8]) -> Vec<u8> {
         kept.push(byte);
     }
     kept
+}
+
+/// `data` with those bytes, after its first.
+fn with_escapes(data: &[u8]) -> Vec<u8> {
+    let mut escaped = Vec::with_capacity(data.len());
+    let mut zeros = 0_u32;
+    for &byte in data {
+        if zeros >= 2 && byte <= 3 {
+            escaped.push(3);
+            zeros = 0;
+        }
+        zeros = if byte == 0 {
+            zeros.saturating_add(1)
+        } else {
+            0
+        };
+        escaped.push(byte);
+    }
+    escaped
 }
 
 /// Past what follows `samples` in the profiles that say what those are.
@@ -1070,6 +1163,98 @@ mod tests {
         assert_eq!(Sps::read(&unit).unwrap().reorder_depth, 1);
     }
 
+    /// All else is as it was, bit by bit, wherever it is by then.
+    #[test]
+    fn a_set_is_as_if_nothing_were_cropped() {
+        let said = Said {
+            and_more: true,
+            reorder: Some(1),
+            ..Said::default()
+        };
+        for vui in [None, Some(said.writer())] {
+            for blocks in [[1, 1], [120, 68]] {
+                let of = |crop| {
+                    let set = Set {
+                        crop,
+                        blocks,
+                        vui: vui.clone(),
+                        ..Set::new(77)
+                    };
+                    set.unit()
+                };
+                let whole = of(None);
+                assert_eq!(Sps::uncropped(&whole).unwrap(), whole);
+                for last in 0..=7 {
+                    let set = of(Some([0, last, 2, 3]));
+                    assert_ne!(set, whole);
+                    assert_eq!(Sps::uncropped(&set).unwrap(), whole, "{last}");
+                }
+            }
+        }
+        // It is still of the kind that it was.
+        let mut other = Set::new(77).unit();
+        other[0] = 0x27;
+        assert_eq!(Sps::uncropped(&other).unwrap(), other);
+        assert_eq!(Sps::read(&other).unwrap().number, 0);
+        assert_eq!(Sps::uncropped(&other[..5]), None);
+        assert_eq!(Sps::uncropped(&[]), None);
+    }
+
+    #[test]
+    fn what_is_written_is_escaped() {
+        for (data, escaped) in [
+            (&[0, 0, 0, 0, 0][..], &[0, 0, 3, 0, 0, 3, 0][..]),
+            (&[0, 0, 1, 0, 0, 2], &[0, 0, 3, 1, 0, 0, 3, 2]),
+            (&[0, 0, 3, 0, 3], &[0, 0, 3, 3, 0, 3]),
+            (&[0, 0, 4, 0, 1], &[0, 0, 4, 0, 1]),
+        ] {
+            assert_eq!(with_escapes(data), escaped);
+            assert_eq!(without_escapes(escaped), data);
+        }
+    }
+
+    /// A slice names a picture parameter set, and that the other: by numbers.
+    #[test]
+    fn sets_are_found_by_their_numbers() {
+        let unit = |head: u8, writer: Writer| {
+            let mut unit = writer.unit();
+            unit[0] = head;
+            unit
+        };
+        let numbers = |pps, sps| Writer::default().unsigned(pps).unsigned(sps);
+        for (pps, sps, is) in [
+            (0, 0, true),
+            (3, 1, true),
+            (255, 31, true),
+            (256, 0, false),
+            (0, 32, false),
+        ] {
+            let found = numbers_of_pps(&unit(0x68, numbers(pps, sps)));
+            assert_eq!(found, is.then_some((pps, sps)));
+        }
+        let slice = |block, kind, pps| {
+            let start = Writer::default().unsigned(block).unsigned(kind);
+            // More than is looked at.
+            let more = (0..20).fold(Writer::default().unsigned(pps), |all, _| all.bits(0, 32));
+            unit(0x65, start.all(more))
+        };
+        for (block, kind, pps, found) in [
+            (0, 7, 0, Some(0)),
+            (0, 2, 5, Some(5)),
+            // Which has bytes that are only there to escape others.
+            ((1 << 23) - 1, 9, 255, Some(255)),
+            (0, 7, 256, None),
+        ] {
+            assert_eq!(pps_of_slice(&slice(block, kind, pps)), found, "{pps}");
+        }
+        let escaped = slice((1 << 23) - 1, 9, 255);
+        assert_eq!(escaped[1..5], [0, 0, 3, 1]);
+        for cut_short in [&[][..], &[0x65], &[0x65, 0x80]] {
+            assert_eq!(pps_of_slice(cut_short), None);
+            assert_eq!(numbers_of_pps(cut_short), None);
+        }
+    }
+
     #[test]
     fn only_a_set_is_read() {
         let mut unit = Set::new(77).unit();
@@ -1125,6 +1310,19 @@ mod tests {
                 assert!(height > 0 && y as u32 + height <= sps.coded_size.height);
                 assert!(sps.reorder_depth <= 16);
             }
+            // Whatever becomes of its end, there is one after all that is read.
+            let ended = [&unit[..], &[0xff; 16]].concat();
+            let (read, uncropped) = (Sps::read(&ended), Sps::uncropped(&ended));
+            assert_eq!(read.is_some(), uncropped.is_some());
+            if let (Some(read), Some(uncropped)) = (read, uncropped) {
+                let Size { width, height } = read.coded_size;
+                let expected = Sps {
+                    visible_rect: Rect::new(0, 0, width, height),
+                    ..read
+                };
+                assert_eq!(Sps::read(&uncropped), Some(expected));
+            }
+            let _ = (pps_of_slice(&unit), numbers_of_pps(&unit));
             let _ = ParameterSets::of_record(&unit);
             let _ = ParameterSets::of_packet(&unit, 1 + unit.len() % 4);
         }

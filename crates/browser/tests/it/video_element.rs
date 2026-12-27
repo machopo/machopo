@@ -27,7 +27,9 @@ use viz::{
 };
 
 use crate::dom_storage::titles_until;
-use crate::gpu_process::{ROOT, copy_hearing, frame, launched, next};
+#[cfg(target_os = "macos")]
+use crate::gpu_process::launched_falling_back_to;
+use crate::gpu_process::{ROOT, copy_hearing, frame, launched};
 use crate::navigation::{
     SCRIPT_ENGINES, TIMEOUT, TestTab, in_memory, next_tab_id, renderer_message, server,
     tab_shown_to, tab_with_renderer_flags,
@@ -315,6 +317,21 @@ impl PictureDecoder for WhiteDecoder {
     }
 }
 
+/// What ends its process in the place of making a decoder.
+#[cfg(target_os = "macos")]
+pub(crate) struct EndsIt;
+
+#[cfg(target_os = "macos")]
+impl PictureDecoderFactory for EndsIt {
+    fn create(
+        &self,
+        _: DecodingDevice,
+        _: &VideoDecoderConfig,
+    ) -> Result<Box<dyn PictureDecoder>, CantDecode> {
+        std::process::exit(1);
+    }
+}
+
 /// What decodes videos of H.264, and turns down the others.
 pub(crate) struct H264Alone;
 
@@ -342,6 +359,7 @@ const GRAYS: &str = r"<!DOCTYPE html>
 <video src=/grays></video><script>
 const v = document.querySelector('video');
 v.onended = () => document.title = 'ended';
+v.onerror = () => document.title = `error ${v.error.code}`;
 onpopstate = () => v.play();
 function look() {
   if (v.currentTime < 0.25) return requestAnimationFrame(look);
@@ -351,6 +369,16 @@ function look() {
 }
 v.play();
 look();
+</script>";
+
+/// One that is on no page: nothing but its player hears of the GPU process.
+#[cfg(target_os = "macos")]
+const UNSEEN: &str = r"<!DOCTYPE html><script>
+const v = document.createElement('video');
+v.onloadeddata = () => document.title = 'loaded';
+v.onerror = () => document.title = `error ${v.error.code}`;
+v.preload = 'auto';
+v.src = '/grays';
 </script>";
 
 /// What the `n`th of them is on the screen, or the last.
@@ -377,7 +405,11 @@ struct Drawn {
 impl Drawn {
     /// The GPU process is what `role` says.
     fn new(role: &'static str) -> Self {
-        let (gpu, from_viz) = launched(role, TAB);
+        Self::by(launched(role, TAB))
+    }
+
+    /// The GPU process is that of `gpu`, whose Viz says things there.
+    fn by((gpu, from_viz): (GpuHost, Receiver<VizHostMsg>)) -> Self {
         let (tell, from_tab) = unbounded();
         let tell = Arc::new(tell);
         let viz_host = Arc::downgrade(&tell);
@@ -488,16 +520,45 @@ impl Drawn {
 
     fn gpu_process_crashes(&mut self) {
         self.gpu.viz().debug_gpu_process(GpuDebug::Crash).unwrap();
-        let failed = next(&self.from_viz, |msg| match msg {
-            VizHostMsg::GpuFailed(error) => Some(error.into_inner()),
-            _ => None,
-        });
+        assert_eq!(self.gpu_process_goes(), GpuHostOutcome::StartedAgain);
+    }
+
+    /// Waits until the GPU process has gone, and has another take its place, or whatever
+    /// the browser has in the place of that.
+    fn gpu_process_goes(&mut self) -> GpuHostOutcome {
+        let deadline = Instant::now() + TIMEOUT;
+        let (from_tab, from_viz) = (self.from_tab.clone(), self.from_viz.clone());
+        // It may only come to that once the tab has got further.
+        let failed = loop {
+            crossbeam_channel::select! {
+                recv(from_tab) -> event => self.hears(event.expect("the tab's")),
+                recv(from_viz) -> msg => match msg.expect("the GPU process's") {
+                    VizHostMsg::GpuFailed(error) => break error.into_inner(),
+                    msg => if let Some((_, event)) = browser::viz_host_event(msg) {
+                        self.hears(event);
+                    }
+                },
+                recv(crossbeam_channel::at(deadline)) -> _ => panic!("the GPU process stays"),
+            }
+        };
         let outcome = self.gpu.on_event(GpuHostEvent::GpuFailed(failed));
-        assert_eq!(outcome, GpuHostOutcome::StartedAgain);
-        self.register();
-        self.tab.contents.gpu_process_started_again();
-        self.tab.hosts.gpu_process_started_again();
-        self.shows = None;
+        if let GpuHostOutcome::StartedAgain | GpuHostOutcome::FellBack = outcome {
+            self.register();
+            self.tab.contents.gpu_process_started_again();
+            self.tab.hosts.gpu_process_started_again();
+            self.shows = None;
+        }
+        outcome
+    }
+
+    /// Goes on until its title is `title`, whatever is on the screen.
+    #[cfg(target_os = "macos")]
+    fn until_title(&mut self, title: &str) {
+        let deadline = Instant::now() + TIMEOUT;
+        while self.title != title {
+            let event = self.from_tab.recv_deadline(deadline);
+            self.hears(event.unwrap_or_else(|_| panic!("{:?}, not {title}", self.title)));
+        }
     }
 }
 
@@ -535,9 +596,21 @@ fn grays() -> net::test_server::TestServer {
 
 /// The video, and a page that has it.
 fn grays_on(page: &'static str) -> net::test_server::TestServer {
-    let file = include_bytes!("../../../media/tests/data/grays.mp4");
+    // A renderer decodes it by itself on every system.
+    let file = include_bytes!("../../../media/tests/data/grays.webm");
     server(&[
         ("/", Route::ok("text/html", page)),
+        ("/grays", Route::ok("video/webm", file)),
+    ])
+}
+
+/// The same as H.264, which only the GPU process decodes here.
+#[cfg(target_os = "macos")]
+fn grays_of_h264() -> net::test_server::TestServer {
+    let file = include_bytes!("../../../media/tests/data/grays.mp4");
+    server(&[
+        ("/", Route::ok("text/html", GRAYS)),
+        ("/unseen", Route::ok("text/html", UNSEEN)),
         ("/grays", Route::ok("video/mp4", file)),
     ])
 }
@@ -547,25 +620,12 @@ fn grays_on(page: &'static str) -> net::test_server::TestServer {
 /// paused, and it goes on from there to its end.
 #[test]
 fn a_video_outlives_the_gpu_process_that_decodes_it() {
-    outlives("viz that sees white", Some(true));
-}
-
-/// Where the hardware doesn't, the system's software does, in the same place. The
-/// browser hears nothing of it: no driver has a part in it.
-#[cfg(target_os = "macos")]
-#[test]
-fn a_video_outlives_the_gpu_process_whose_software_decodes_it() {
-    outlives("viz whose software sees white", None);
-}
-
-/// What the browser hears first of what `role` decodes is `said`.
-fn outlives(role: &'static str, said: Option<bool>) {
     const WHITE: [u8; 3] = [255; 3];
     let server = grays();
-    let mut drawn = Drawn::new(role);
+    let mut drawn = Drawn::new("viz that sees white");
     drawn.tab.navigate(server.url("/"));
     drawn.until("the GPU process decodes it", |_, pixel| pixel == WHITE);
-    assert_eq!(drawn.decodes.first().copied(), said);
+    assert_eq!(drawn.decodes.first(), Some(&true));
     drawn.until("it waits", |title, pixel| {
         assert_eq!(pixel, WHITE);
         title.parse::<f64>().is_ok()
@@ -583,6 +643,86 @@ fn outlives(role: &'static str, said: Option<bool>) {
         title == "ended" && is_gray(23, pixel)
     });
     assert!(!drawn.tab.is_crashed());
+    drawn.tab.shutdown();
+}
+
+/// What the renderer can't decode by itself waits for the next GPU process, and goes on
+/// there. Where the hardware doesn't decode it, the system's software does, of which the
+/// browser hears nothing: no driver has a part in it.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_video_goes_on_in_the_next_gpu_process() {
+    let server = grays_of_h264();
+    for (role, said) in [
+        ("viz that sees white", Some(true)),
+        ("viz with the system's software", None),
+    ] {
+        let mut drawn = Drawn::new(role);
+        drawn.tab.navigate(server.url("/"));
+        drawn.until("it waits", |title, _| title.parse::<f64>().is_ok());
+        assert_eq!(drawn.decodes.first().copied(), said, "{role}");
+        let nth = (drawn.title.parse::<f64>().unwrap() * 24.0) as usize;
+        // The first time by the software after the hardware, and then by the same again.
+        for _ in 0..2 {
+            drawn.decodes.clear();
+            drawn.gpu_process_crashes();
+            drawn.until("another decodes it", |_, pixel| {
+                (nth - 1..=nth + 1).any(|n| is_gray(n, pixel))
+            });
+            assert!(drawn.decodes.is_empty(), "{role}: {:?}", drawn.decodes);
+        }
+        assert!(drawn.tab.go_back());
+        drawn.until("its end", |title, pixel| {
+            title == "ended" && is_gray(23, pixel)
+        });
+        drawn.tab.shutdown();
+    }
+}
+
+/// One that the GPU process goes for each time isn't played, and that is all: its page
+/// goes on.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_video_that_ends_each_gpu_process_is_an_error() {
+    let server = grays_of_h264();
+    for page in ["/", "/unseen"] {
+        let mut drawn = Drawn::new("viz that a video ends");
+        drawn.tab.navigate(server.url(page));
+        for _ in 0..2 {
+            assert_eq!(drawn.gpu_process_goes(), GpuHostOutcome::StartedAgain);
+        }
+        // The browser would do without any by then.
+        let outcome = drawn.gpu_process_goes();
+        assert!(matches!(outcome, GpuHostOutcome::Failed(_)), "{outcome:?}");
+        drawn.until_title("error 3");
+        assert!(!drawn.tab.is_crashed());
+        drawn.tab.shutdown();
+    }
+}
+
+/// Nor is one that waits for a GPU process when it turns out that there is no other.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_video_that_no_gpu_process_comes_for_is_an_error() {
+    let server = grays_of_h264();
+    let (fallen_back_to, _viz) = unbounded();
+    let role = "viz with the system's software";
+    let mut drawn = Drawn::by(launched_falling_back_to(role, TAB, fallen_back_to, None));
+    drawn.tab.navigate(server.url("/"));
+    drawn.until("it waits", |title, _| title.parse::<f64>().is_ok());
+    drawn.gpu.viz().debug_gpu_process(GpuDebug::Crash).unwrap();
+    assert_eq!(drawn.gpu_process_goes(), GpuHostOutcome::FellBack);
+    drawn.until_title("error 3");
+    assert!(!drawn.tab.is_crashed());
+    drawn.tab.shutdown();
+
+    // It has nothing yet, and is on no page.
+    let (fallen_back_to, _viz) = unbounded();
+    let role = "viz that a video ends";
+    let mut drawn = Drawn::by(launched_falling_back_to(role, TAB, fallen_back_to, None));
+    drawn.tab.navigate(server.url("/unseen"));
+    assert_eq!(drawn.gpu_process_goes(), GpuHostOutcome::FellBack);
+    drawn.until_title("error 3");
     drawn.tab.shutdown();
 }
 
@@ -630,7 +770,8 @@ v.src = location.search.slice(1);
 
 /// Of either codec, the GPU process is sent the video, and what comes back is what the
 /// renderer makes of it by itself: as it does once the GPU process is gone, and from the
-/// start if that has no decoder of the codec.
+/// start if that has no decoder of the codec. What the renderer doesn't decode, as macOS
+/// does that, is the same by all that the system has, and before and after.
 #[test]
 fn a_video_looks_the_same_whichever_process_decodes_it() {
     let mp4 = include_bytes!("../../../media/tests/data/moving.mp4");
@@ -666,15 +807,20 @@ fn a_video_looks_the_same_whichever_process_decodes_it() {
             drawn.tab.shutdown();
             drawn.title
         };
-        let by_the_renderer = seen("viz");
-        let different: BTreeSet<_> = by_the_renderer.split(',').collect();
-        assert_eq!(different.len(), 8, "{path}: {by_the_renderer}");
+        let the_systems = "viz with the system's software";
+        let is_macos = cfg!(target_os = "macos");
+        let expected = seen(match path {
+            "/h264" if is_macos => the_systems,
+            _ => "viz",
+        });
+        let different: BTreeSet<_> = expected.split(',').collect();
+        assert_eq!(different.len(), 8, "{path}: {expected}");
         let mut roles = vec!["viz that decodes", "viz that decodes H.264"];
-        if cfg!(target_os = "macos") {
-            roles.push("viz with the system's software");
+        if is_macos {
+            roles.push(the_systems);
         }
         for role in roles {
-            assert_eq!(seen(role), by_the_renderer, "{path}, {role}");
+            assert_eq!(seen(role), expected, "{path}, {role}");
         }
     }
 }

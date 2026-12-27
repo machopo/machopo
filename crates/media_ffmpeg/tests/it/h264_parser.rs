@@ -18,9 +18,10 @@ fn depth(shown: &[usize]) -> usize {
 
 #[test]
 fn a_set_says_what_ffmpeg_does() {
-    let clips: [(&str, Clip, usize); 7] = [
+    let clips: [(&str, Clip, usize); 8] = [
         ("h264", clip!("h264"), 2),
         ("h264_cropped", clip!("h264_cropped"), 2),
+        ("h264_narrow", clip!("h264_narrow"), 2),
         ("h264_colors", clip!("h264_colors"), 2),
         ("h264_interlaced", clip!("h264_interlaced"), 1),
         ("h264_grays", clip!("h264_grays"), 0),

@@ -117,7 +117,8 @@ pub use player::{Player, PlayerClient, PlayerEvent, Preload, Ready, SeenPicture}
 pub use supported_types::Decoders;
 pub use video::{VideoCodec, VideoConfig, VideoInfo, VideoPacket};
 pub use video_decoder::{
-    Received, Sent, VideoDecoder, VideoDecoderError, VideoDecoderFactory, Wake,
+    NoDecoder, OwnVideoDecoders, Received, Sent, VideoDecoder, VideoDecoderError,
+    VideoDecoderFactory, Wake,
 };
 pub use video_frame::{DecodedInfo, PictureOnGpu, VideoFrame, VideoPixels};
 pub use video_renderer_algorithm::PlaybackQuality;
@@ -173,6 +174,16 @@ pub fn audio_decoder(config: &AudioConfig) -> Result<Box<dyn AudioDecoder>, Erro
 
 /// A decoder of tracks like `config`, in this process.
 pub fn video_decoder(config: &VideoConfig) -> Result<Box<dyn VideoDecoder>, Error> {
+    if !Decoders::of_this_process().can_decode_pictures(config.codec) {
+        return Err(Error::NotSupported);
+    }
+    ffmpeg_video_decoder(config)
+}
+
+/// The same by FFmpeg, though it isn't to be used for that where the system has a
+/// decoder: tests see by it what the others are to make of a file.
+#[doc(hidden)]
+pub fn ffmpeg_video_decoder(config: &VideoConfig) -> Result<Box<dyn VideoDecoder>, Error> {
     Ok(Box::new(FfmpegVideoDecoder::new(config)?))
 }
 

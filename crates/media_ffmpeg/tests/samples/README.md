@@ -17,6 +17,7 @@ Short clips, taken out of their container (the crate reads none), and what an
 | `h264`, `vp9`, `aac`, `opus` | One of each format: 24 pictures or 0.4 seconds. `h264` has B-frames and a height that is cropped; `vp9` has odd sides |
 | `he_aac`, `he_aac_v2` | AAC with the high half of its frequencies described (SBR), and with one channel described by the other as well (PS) |
 | `h264_cropped` | 96 by 64, of which 92 by 58 are shown, two pixels in from the left |
+| `h264_narrow` | 16 by 144, of which 6 by 130 are shown: less than a block across, which macOS's own decoder doesn't crop to |
 | `h264_colors` | The full range, and primaries, transfer and matrix that differ from each other |
 | `h264_interlaced` | The even and the odd rows coded apart where that is shorter (MBAFF), each picture in two slices, and CAVLC in place of the others' CABAC |
 | `h264_grays` | 640 by 360, which some GPUs' decoders take: each picture is of one gray (Y is 30, 38 and so on), and comes with its own packet. Tests of other crates play it too |

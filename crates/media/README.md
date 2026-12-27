@@ -25,7 +25,7 @@ player.pause();                                            // 丟掉 player 就�
 | `DataSource` | 給檔案裡任何位置的位元組，還沒來就等；`available` 說從一個位置起不用等的到哪裡；`can_jump` 說能不能直接讀別的地方，不用先等前面的全部（`Jumps`：能、不能、試了才知道）；`kept_from` 說不知道多長的檔案開頭丟到哪裡了；`set_byte_rate` 是 player 告訴它播一秒平均要讀多少（在播、或 `Preload::Auto` 時才說）；`interrupt` 讓等著的人先放手，去做別的；`abort` 是不要了 | `Download`（下面） |
 | `AudioSinkFactory`、`AudioSink` | 出聲音：播、暫停、清掉、音量 | `renderer` 的 `AudioOutput`、`AudioStream` |
 | `VideoSinkFactory`、`VideoSink`（`VideoOutput`） | 出畫面：`show` 說現在是哪一張、接下來各在什麼時間，每次都換掉之前說的全部；空的是留在現在這一張。它說畫面不見了（`VideoEvent::Lost`）時會重說一次。在不在螢幕上由它說（`VideoEvent::Visible`），沒說過就是不在；哪一張上了螢幕也是（`VideoEvent::Shown`） | `renderer` 的 `VideoOutput`、`Pictures` |
-| `VideoDecoderFactory`（也在 `VideoOutput` 裡，幾個都可以，也可以沒有） | 先試的解碼器，照順序，例如顯示卡的；建不出來、中途不行了就換下一個，最後是這個 process 裡的 | `renderer` 的 `GpuVideoDecoders::factories`（GPU process 裡的）；測試的是 `tests/it/hardware.rs` |
+| `VideoDecoderFactory`（也在 `VideoOutput` 裡，幾個都可以，也可以沒有） | `decoders` 是先試的解碼器，照順序，例如顯示卡的；建不出來、中途不行了就換下一個，最後是 `own`，這個 process 裡的 | `renderer` 的 `GpuVideoDecoders::factories`（GPU process 裡的），`own` 是 `media::OwnVideoDecoders`；測試的是 `tests/it/hardware.rs` |
 | `PlayerClient` | 聽 player 說發生了什麼：長度、`Ready`（`readyState` 的後四級）、播完、錯誤。每件事都帶著那之前 `seek` 過幾次：和元素自己數的不一樣，就是跳之前的事 | 元素的那一邊。呼叫時 player 的鎖還拿著，所以不能回頭呼叫 player，排一個 task 就好 |
 
 聲音是輸出來要的：`AudioSink` 向 `AudioSource`（player 自己）要接下來幾個 frame，沒有就先回 `NotYet`，有了再用 `ready` 叫它。
@@ -117,7 +117,8 @@ decoder.finish();                                          // 沒有下一包了
 - **聲音的時間都是 frame**：從聲音的開頭數，照檔案的取樣率。編碼器在前後多補的那些不算，解碼器會拿掉。
 - **影像的時間是從檔案開頭起的微秒**（`VideoPacket::time`），解碼的順序和顯示的不一樣。沒有時間的不顯示，但是別張要用到它，照樣交給解碼器。`seek` 用的還是聲音的 frame；沒有聲音的檔案一個 frame 是一微秒（`Demuxer::rate`）。
 - **影像的解碼器可能在別的地方做事**（顯示卡，在別的 process），所以和聲音的不同：問它的 thread 不會在裡面等，沒有答案時它說 `Working` 或 `Full`，有了就叫醒。那一種由外面給（`VideoDecoderFactory`，和 `AudioSinkFactory` 一樣），建的時候拿到叫醒的方法（`Wake`）：在哪條 thread、拿著什麼鎖都可以叫，多叫幾次也沒關係。
-- **影像的解碼器有兩種錯誤**（`VideoDecoderError`）：`File` 是檔案的錯，換誰解都一樣；`Lost` 是這個解碼器不行了，隨時可能，換一個接著解就好。不能從最後交給它的 key frame 接，它可能還欠那之前的畫面。
+- **那個 process 可能沒了，新的還沒來**：解碼器中途說 `Gone`（不是它解不了；解不了是 `Lost`），建的時候說 `NoDecoder::Yet`，來了再叫醒。這個 process 自己解得了的話不等，自己接手；解不了才等，聲音照放。還沒解出一張就又沒了、連著第 3 次就不再等。`can_decode` 是不用試就知道解得了的：都說不行的檔案在 `Metadata` 之前就是播不了，網頁才會換下一個 `<source>`。
+- **影像的解碼器有三種錯誤**（`VideoDecoderError`）：`File` 是檔案的錯，換誰解都一樣；`Lost` 是這個解碼器不行了，隨時可能，換一個接著解就好；`Gone` 是它所在的 process 沒了（上一條）。不能從最後交給它的 key frame 接，它可能還欠那之前的畫面。
 - **一張畫面（`VideoFrame`）可以留著、交給別的 thread**，解碼器先關掉也沒關係，丟掉就是還給解碼器。`most_held` 是它最多讓人拿著幾張，拿滿了就不再給（FFmpeg 的沒有上限）。只在 GPU 上的（`VideoPixels::OnGpu`）`planes()` 是 `None`；`image()` 是給 canvas 的圖片，兩種都有，像素在畫到時才拿：GPU 上的由 `PictureOnGpu::copy` 抄回來，等得到為止，一張最多一次；抄完那張圖片就不再拿著 GPU 上的畫面。網頁留著很多張都沒畫時（圖案，或畫在還沒有人看到的 canvas 上），影像的 thread 先抄最舊的，只留 `most_held` 減掉播放要用的 5 張那麼多：不然解碼器沒有畫面可用，影片會停住。像素只拿來複製或上傳，不拿來算位置：壞掉的串流，同一個位元組讀兩次可能不一樣。
 - **`Error`**：`Read` 是資料來不了（不要了，或斷線），`NotSupported` 是播不了的檔案，`Malformed` 是壞掉的。出錯之後那個 demuxer 或 decoder 就不能再用。
 
@@ -162,14 +163,14 @@ decoder.finish();                                          // 沒有下一包了
 - **沒有人等下一張 10 秒後就放掉解碼器**（`LEFT`，`State::see_who_watches`）：暫停、播完，或在播但是不在螢幕上（捲出去、分頁在背景）。看得到的那一張留著，聲音和時間照走。要找的那一張還沒解好時不算，所以沒有人看時拖曳照樣會有新的一張。
 - **之後換一個解碼器從最後一個時間已經到了的 key frame 接**，所以那之後的封包都留著，不用重新讀檔案。趕到現在的位置之前，原本那一張不換；中間沒有別張用到的不解。
 - **要趕的超過 300 張時不放**（`is_far_from_key`；1080p 約 0.5 到 0.7 秒），那之後的封包超過 75 MiB 時也一樣：照有人看時那樣解，等下一個 key frame 的時間到了再放。
-- **解碼器不行了（`Lost`）就換這個 process 裡的**，也從那個 key frame 接。只在 GPU 上的畫面和 GPU process 一起不見時，清空同一個解碼器再解一次。
+- **解碼器不行了（`Lost`）就換下一個，所在的 process 沒了（`Gone`）就等新的，或換這個 process 裡的**，也從那個 key frame 接。只在 GPU 上的畫面和 GPU process 一起不見時，清空同一個解碼器再解一次。
 - **關掉 player 不等解碼器**：影像的 thread 自己收，解碼器卡住時也只有它卡住。
 
 ## 拆和解怎麼運作
 
 - **`Demuxer` 和 `AudioDecoder` 是自己的介面**：解碼的是 Symphonia（`symphonia_decoder`），AAC 和 Opus 是 FFmpeg（`ffmpeg_audio_decoder`），macOS 的 AAC 是系統的（`platform_audio_decoder`）；拆檔案的 WAV、FLAC、Ogg 是 Symphonia（`symphonia_demuxer`），MP3 和 `.aac`（`mpeg_audio_demuxer`、`mp3_frame`、`adts`）、MP4（`mp4_demuxer`）和 WebM（`webm_demuxer`）是自己的。同一種檔案可以換解碼器，也可以換拆檔案的。
 - **認檔案看開頭 8 個位元組**：認不得的當成 MP3 或 `.aac`，在前 64 KiB 找得到連續兩個同一種的 frame 才算（和 FFmpeg 一樣），找不到就是播不了的檔案。
-- **影像的由 FFmpeg 解**（`ffmpeg_video_decoder`），開幾條 thread 照畫面的大小（Chromium 對 H.264 的算法，VP9 也用它）。每條各拿到一包之後才會有第一張。
+- **影像的由 FFmpeg 解**（`ffmpeg_video_decoder`；macOS 的 H.264 不在這個 process 裡解），開幾條 thread 照畫面的大小（Chromium 對 H.264 的算法，VP9 也用它）。每條各拿到一包之後才會有第一張。
 - **畫面怎麼顯示只在 `VideoFrame::new` 決定**：解碼器說的是串流寫了什麼，顯示時多大、什麼色彩由它算，誰解的看起來才會一樣。像素的形狀先聽檔案的，色彩先聽串流的（Chromium 的順序）；色彩都沒說時，開檔案的照高度猜，不到 720 是 BT.601，其他的是 BT.709；網頁一段一段給的一律是 BT.709（`VideoConfig::is_pushed`），中途換大小時顏色才不會跳。
 - **一張畫面也是一張圖片**（`VideoFrame::image`，`video_image`）：轉正的 RGBA，raster 第一次畫到時才轉，留到沒有人拿著那張為止，所以同一張不管畫幾次、問幾次都只轉一次。像素不是正方形的不在這裡拉開，由畫的人照 `shown_size` 縮放。一次做 16 個像素，用 `i16` 的整數，1080p 一張約 3 ms。
 - **FFmpeg 的聲音解碼器跳了之後重開一個**（約 0.1 ms）：它自己的 `flush` 會留著 HE-AAC 的一點聲音，回到檔案開頭時聽得到（最大到 0.5，43 ms）。跳到別的地方有多解的那 1 秒蓋過去。
@@ -222,7 +223,7 @@ decoder.finish();                                          // 沒有下一包了
 
 在 `mime`，和 Chromium 的 `media::MimeUtil` 一樣。H.264 的 `codecs` 寫著 profile、限制和 level（`avc1.640028`），由 `h264::can_play` 看：Chrome 解得了的裡面，10 bit、4:2:2、4:4:4 的這裡解不了，回答空字串。VP9 的寫著 profile、level 和位元數（`vp09.00.10.08`），由 `vp9::can_play` 看，只有 profile 0 播得了；`vp9` 這種舊的寫法只有 `video/webm` 認得。VP8 和 AV1 是空字串。加一種格式時，`Cargo.toml` 的 `symphonia` 的 feature、`AudioCodec`、這張表和測試一起改。
 
-**H.264 和 AAC 要有解碼器才播得了**（`Decoders`，Chromium 的 `media::MediaClient` 回答的那一部分）：這兩種不是每台電腦、每種跑法都有。`Decoders::of_this_process()` 是這個 process 自己有的：FFmpeg 編的時候有沒有帶，macOS 的 AAC 是系統的有沒有載入成功。GPU process 裡有沒有 H.264 的，由 `renderer` 加上去（`render_thread::media_player::decoders`）。`codecs` 裡有一個沒有解碼器就是空字串；沒寫 `codecs` 的類型，裡面可能有的都解不了才是空字串（沒有 AAC 時的 `audio/aac`）。給 `<video>` 多一種 H.264 或 AAC 的解碼器時，這裡和 `media_player::decoders` 要一起改，不然網頁以為播不了。
+**H.264 和 AAC 要有解碼器才播得了**（`Decoders`，Chromium 的 `media::MediaClient` 回答的那一部分）：這兩種不是每台電腦、每種跑法都有。`Decoders::of_this_process()` 是這個 process 自己有的：FFmpeg 編的時候有沒有帶；macOS 的 AAC 是系統的有沒有載入成功，H.264 一律沒有。GPU process 裡有沒有 H.264 的，由 `renderer` 加上去（`render_thread::media_player::decoders`）。`codecs` 裡有一個沒有解碼器就是空字串；沒寫 `codecs` 的類型，裡面可能有的都解不了才是空字串（沒有 AAC 時的 `audio/aac`）。給 `<video>` 多一種 H.264 或 AAC 的解碼器時，這裡和 `media_player::decoders` 要一起改，不然網頁以為播不了。
 
 `mime::can_be_pushed` 是一段一段給時的（`MediaSource.isTypeSupported()`）：一定要說 `codecs`，每一個都要播得了；只有 MP4 和 WebM。MP4 裡的 MP3 收，Chromium 不收：瀏覽器不收 `audio/mpeg` 時，hls.js 就是這樣包的。
 

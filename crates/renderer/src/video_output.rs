@@ -168,9 +168,10 @@ pub(crate) mod tests {
     /// How long what should come soon is waited for: much longer than it takes.
     const LONG: Duration = Duration::from_secs(60);
 
-    /// A file of two seconds that has sound and pictures.
+    /// A file of two seconds that has sound and pictures, of a codec that a renderer
+    /// decodes by itself on every system.
     pub(crate) fn file() -> Vec<u8> {
-        let path = "../media/tests/data/pictures.mp4";
+        let path = "../media/tests/data/pictures.webm";
         std::fs::read(path).unwrap()
     }
 

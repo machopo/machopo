@@ -379,6 +379,11 @@ fn one_that_is_damaged_does_no_harm() {
 
 #[test]
 fn the_types_it_says_it_plays_it_plays() {
+    // Its pictures may be for another process to decode.
+    let decoders = media::Decoders {
+        h264: true,
+        ..media::Decoders::of_this_process()
+    };
     for (essence, codecs, bytes) in [
         ("audio/mpeg", "mp3", data("cbr.mp3")),
         ("audio/wav", "1", wav()),
@@ -391,7 +396,7 @@ fn the_types_it_says_it_plays_it_plays() {
         ("audio/aac", "", aac()),
         ("video/mp4", "avc1.64000C, mp4a.40.2", data("pictures.mp4")),
     ] {
-        let can_play = can_play_type(essence, codecs, media::Decoders::of_this_process());
+        let can_play = can_play_type(essence, codecs, decoders);
         assert_eq!(can_play, CanPlay::Probably);
         assert!(decode(File::new(bytes)).is_ok(), "{essence}");
     }

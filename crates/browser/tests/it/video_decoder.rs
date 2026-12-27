@@ -25,7 +25,7 @@ use protocol::viz::{
     YuvColorSpace, YuvMatrix, YuvRange,
 };
 use renderer::video_decoder::{
-    GpuPicture, GpuVideoDecoder, GpuVideoDecoders, HeldPicture, Lost, Received as Answer, Sent,
+    GpuPicture, GpuVideoDecoder, GpuVideoDecoders, HeldPicture, Over, Received as Answer, Sent,
 };
 use viz::test_decoder::{Track, grays, nth_gray};
 
@@ -191,7 +191,7 @@ pub(crate) fn measures() -> ! {
                         match decoder.receive() {
                             Ok(Answer::Picture(picture)) => break picture,
                             Ok(_) => woken.recv_timeout(TIMEOUT).expect("it answers"),
-                            Err(Lost) => panic!("its decoder is lost"),
+                            Err(over) => panic!("its decoder: {over:?}"),
                         }
                     };
                     let started = Instant::now();
@@ -262,7 +262,7 @@ impl Player {
 
     /// The next picture, once there is one. After the last there is none, till
     /// the decoder is lost.
-    fn next(&mut self) -> Result<GpuPicture, Lost> {
+    fn next(&mut self) -> Result<GpuPicture, Over> {
         loop {
             if let Answer::Picture(picture) = self.decoder.receive()? {
                 return Ok(picture);

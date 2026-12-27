@@ -33,6 +33,7 @@ mod player_rate;
 mod player_seek;
 mod player_unwatched;
 mod player_video;
+mod player_waits;
 mod screen;
 mod speaker;
 mod video_decoder;
